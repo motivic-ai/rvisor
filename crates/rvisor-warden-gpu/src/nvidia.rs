@@ -20,7 +20,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Condvar, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use rvisor_kernel_core::{ExtentRun, Prot};
@@ -36,10 +36,10 @@ use crate::object_tree::{
 use crate::passthrough::{
     BrokerFdId, BrokerTransport, CapabilityIoctlFilter, CapabilityMask, GuestFd, GuestFdTable,
     GuestMemory, IoctlCopyPolicy, IoctlTranslator, MAX_IOCTL_PARAM_BYTES, PassthroughDevice,
-    PassthroughError, PassthroughFd, TransientMapId, TransientMapping, VirtualDeviceKind,
-    identity_fd_table,
+    PassthroughError, PassthroughFd, PollNotifier, TransientMapId, TransientMapping,
+    VirtualDeviceKind, identity_fd_table,
 };
-use crate::pinned::PinId;
+use crate::pinned::{PinId, PinnedExtentTracker};
 
 mod controls;
 mod os_desc;
@@ -668,7 +668,12 @@ pub enum DeniedCall {
     Alloc(u32),
     /// `/dev/nvidia-uvm` command.
     Uvm(u32),
+    /// Every refusal once [`MAX_DENIED_KINDS`] distinct calls are counted.
+    Other,
 }
+
+/// Distinct refused calls counted one by one; the guest chooses the keys.
+pub const MAX_DENIED_KINDS: usize = 256;
 
 /// Identifies whether an ioctl originates from untrusted guest threads or the
 /// trusted checkpoint/restore helper.
@@ -1118,10 +1123,9 @@ const fn is_implemented_rm_alloc_custom(h_class: u32) -> bool {
     )
 }
 
-/// Returns `true` ONLY for `IoctlKind::Custom` UVM ioctls explicitly translated
-/// by `NvidiaTranslator`. Untranslated FD/pointer-bearing UVM ioctls (such as
-/// `UVM_MAP_EXTERNAL_ALLOCATION`, `UVM_REGISTER_CHANNEL`,
-/// `UVM_REGISTER_GPU_VASPACE`, `UVM_MM_INITIALIZE`) fail closed.
+/// Returns `true` ONLY for `IoctlKind::Custom` UVM ioctls the flat translator handles.
+/// On an ABI-wired proxy the descriptor- and UUID-bearing ones are handled before it
+/// (`nvidia/staged.rs`, `nvidia/uvm.rs`); here they fail closed.
 const fn is_implemented_uvm_custom(cmd: u32) -> bool {
     use crate::abi::constants as c;
     matches!(
@@ -1130,20 +1134,19 @@ const fn is_implemented_uvm_custom(cmd: u32) -> bool {
     )
 }
 
-/// Returns `true` ONLY for audited pointer/FD-free `IoctlKind::Simple` UVM
-/// ioctls that neither accept untranslated host GPU UUIDs nor allocate
-/// untracked UVM ranges outside `RmObjectTree`/`SnapshotGate`.
+/// Returns `true` ONLY for audited pointer/FD/UUID-free `IoctlKind::Simple` UVM
+/// ioctls; those that create VA ranges or groups also go through the snapshot gate
+/// (`is_state_creating_ioctl`).
 const fn is_safe_uvm_simple(cmd: u32) -> bool {
     use crate::abi::constants as c;
-    // Note: `UVM_UNREGISTER_CHANNEL` is intentionally excluded because its
-    // R550..R580 `UvmUnregisterChannelParams` (28 B) carries an untranslated
-    // `gpu_uuid: NvUuid` field.
+    // A UUID-bearing ioctl is never Simple in the tables (`UvmHasUuid`); from R595
+    // `UVM_UNREGISTER_CHANNEL` carries none.
     matches!(
         cmd,
         c::UVM_PAGEABLE_MEM_ACCESS
+            | c::UVM_UNREGISTER_CHANNEL
             | c::UVM_CREATE_RANGE_GROUP
             | c::UVM_SET_RANGE_GROUP
-            | c::UVM_MIGRATE_RANGE_GROUP
             | c::UVM_CREATE_EXTERNAL_RANGE
             | c::UVM_VALIDATE_VA_RANGE
             | c::UVM_FREE
@@ -1172,10 +1175,13 @@ pub struct NvidiaProxy<B: BrokerTransport> {
     device_instances: Mutex<BTreeMap<u32, u32>>,
     denied: Mutex<BTreeMap<DeniedCall, u64>>,
     /// Length of the mapping a frontend fd was readied for (gVisor `mmapLength`).
-    mmap_contexts: Mutex<BTreeMap<GuestFd, u64>>,
-    /// Broker mappings of OS-descriptor objects, by `(client, object)`.
-    os_desc_pins: Mutex<BTreeMap<(u32, u32), os_desc::OsDescPin>>,
-    next_pin: AtomicU64,
+    /// `None` while the call that readies it is in flight.
+    mmap_contexts: Mutex<BTreeMap<GuestFd, Option<u64>>>,
+    os_desc: Mutex<os_desc::OsDescriptors>,
+    /// Guest extents drivers hold pinned.
+    pinned: Mutex<PinnedExtentTracker>,
+    /// The descriptor each root client was allocated through, which owns it in the driver.
+    client_fds: Mutex<BTreeMap<u32, BrokerFdId>>,
 }
 
 impl<B: BrokerTransport> NvidiaProxy<B> {
@@ -1274,8 +1280,9 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
             device_instances: Mutex::new(BTreeMap::new()),
             denied: Mutex::new(BTreeMap::new()),
             mmap_contexts: Mutex::new(BTreeMap::new()),
-            os_desc_pins: Mutex::new(BTreeMap::new()),
-            next_pin: AtomicU64::new(1),
+            os_desc: Mutex::new(os_desc::OsDescriptors::default()),
+            pinned: Mutex::new(PinnedExtentTracker::new()),
+            client_fds: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -1283,7 +1290,17 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
     /// allocation) readied `fd` for, if any.
     pub fn mmap_length(&self, fd: GuestFd) -> Option<u64> {
         let contexts = self.mmap_contexts.lock().unwrap_or_else(|e| e.into_inner());
-        contexts.get(&fd).copied()
+        contexts.get(&fd).copied().flatten()
+    }
+
+    fn client_fd(&self, client: u32) -> Option<BrokerFdId> {
+        let fds = self.client_fds.lock().unwrap_or_else(|e| e.into_inner());
+        fds.get(&client).copied()
+    }
+
+    fn forget_client_fd(&self, client: u32) {
+        let mut fds = self.client_fds.lock().unwrap_or_else(|e| e.into_inner());
+        fds.remove(&client);
     }
 
     /// Every call refused so far, with how often.
@@ -1294,7 +1311,10 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
 
     fn record_denied(&self, call: DeniedCall) {
         let mut denied = self.denied.lock().unwrap_or_else(|e| e.into_inner());
-        *denied.entry(call).or_default() += 1;
+        let full = denied.len() >= MAX_DENIED_KINDS && !denied.contains_key(&call);
+        *denied
+            .entry(if full { DeniedCall::Other } else { call })
+            .or_default() += 1;
     }
 
     /// Return the resolved generated [`DriverAbi`] if this proxy was configured
@@ -1590,7 +1610,21 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
     /// Close a guest GPU FD.
     pub fn close_fd(&self, guest_fd: GuestFd) -> Result<PassthroughFd, PassthroughError> {
         let closed = self.passthrough.close_fd(guest_fd)?;
-        self.release_os_descriptors_of(closed.broker_fd);
+        // The driver freed the clients this descriptor owned, and all under them.
+        let clients: Vec<u32> = {
+            let mut fds = self.client_fds.lock().unwrap_or_else(|e| e.into_inner());
+            let owned = fds.iter().filter(|(_, fd)| **fd == closed.broker_fd);
+            let clients: Vec<u32> = owned.map(|(c, _)| *c).collect();
+            fds.retain(|_, fd| *fd != closed.broker_fd);
+            clients
+        };
+        for client in clients {
+            if let Ok(report) = self.with_object_tree_mut(|t| t.free_client(RmClientHandle(client)))
+            {
+                self.release_os_descriptors(&report);
+            }
+        }
+        self.release_pins_of(closed.broker_fd);
         self.uvm_sharing_added
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1608,6 +1642,7 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
         client: RmClientHandle,
     ) -> Result<CascadeFreeReport, crate::object_tree::ObjectTreeError> {
         let report = self.with_object_tree_mut(|t| t.free_client(client))?;
+        self.forget_client_fd(client.0);
         self.release_os_descriptors(&report);
         Ok(report)
     }
@@ -1795,6 +1830,13 @@ fn is_state_creating_ioctl(request: u64, device_kind: Option<VirtualDeviceKind>)
                 | c::UVM_REGISTER_CHANNEL
                 | c::UVM_MAP_EXTERNAL_ALLOCATION
                 | c::UVM_MM_INITIALIZE
+                | c::UVM_CREATE_RANGE_GROUP
+                | c::UVM_SET_RANGE_GROUP
+                | c::UVM_CREATE_EXTERNAL_RANGE
+                | c::UVM_ALLOC_SEMAPHORE_POOL
+                | c::UVM_MAP_DYNAMIC_PARALLELISM_REGION
+                | c::UVM_MAP_EXTERNAL_SPARSE
+                | c::UVM_ENABLE_PEER_ACCESS
         )
     });
     match device_kind {
@@ -2959,6 +3001,39 @@ impl<B: BrokerTransport> IoctlTranslator for NvidiaTranslator<'_, B> {
 // Deterministic Mock NVIDIA Broker (for end-to-end testing without host GPUs)
 // ---------------------------------------------------------------------------
 
+/// [`MockNvidiaBroker`] notification state: a sequence bumped per injected event and a
+/// closed flag set when the mock is dropped.
+#[derive(Default)]
+struct MockPollNotify {
+    state: Mutex<(u64, bool)>,
+    cv: Condvar,
+}
+
+impl MockPollNotify {
+    fn update(&self, f: impl FnOnce(&mut (u64, bool))) {
+        f(&mut self.state.lock().unwrap_or_else(|e| e.into_inner()));
+        self.cv.notify_all();
+    }
+}
+
+struct MockPollNotifier {
+    shared: Arc<MockPollNotify>,
+    seen: u64,
+}
+
+impl PollNotifier for MockPollNotifier {
+    fn wait(&mut self) -> bool {
+        let guard = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = self
+            .shared
+            .cv
+            .wait_while(guard, |(seq, closed)| *seq == self.seen && !*closed)
+            .unwrap_or_else(|e| e.into_inner());
+        self.seen = guard.0;
+        !guard.1
+    }
+}
+
 /// Recorded audit entry of one ioctl received by [`MockNvidiaBroker`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RecordedBrokerIoctl {
@@ -2983,6 +3058,8 @@ pub struct MockNvidiaBroker {
     open_fds: RwLock<BTreeMap<BrokerFdId, String>>,
     transient_maps: RwLock<BTreeMap<TransientMapId, (ExtentRun, Prot)>>,
     poll_latches: Mutex<BTreeMap<BrokerFdId, u32>>,
+    poll_notify: Option<Arc<MockPollNotify>>,
+    poll_notifier_taken: AtomicBool,
     ioctl_log: Mutex<Vec<RecordedBrokerIoctl>>,
     record_log: AtomicBool,
     audit_hook: RwLock<Option<DriverByteAuditHook>>,
@@ -3011,6 +3088,8 @@ impl MockNvidiaBroker {
             open_fds: RwLock::new(BTreeMap::new()),
             transient_maps: RwLock::new(BTreeMap::new()),
             poll_latches: Mutex::new(BTreeMap::new()),
+            poll_notify: Some(Arc::default()),
+            poll_notifier_taken: AtomicBool::new(false),
             ioctl_log: Mutex::new(Vec::new()),
             record_log: AtomicBool::new(true),
             audit_hook: RwLock::new(None),
@@ -3019,6 +3098,13 @@ impl MockNvidiaBroker {
             last_uvm_init_flags: AtomicU64::new(0),
             checkpoint_helper_calls: AtomicU64::new(0),
         }
+    }
+
+    /// Behave like an `N - 1` broker that never sends poll-readiness notifications.
+    #[must_use]
+    pub fn without_poll_notifier(mut self) -> Self {
+        self.poll_notify = None;
+        self
     }
 
     /// Add additional MIG slices visible to the host driver (e.g. belonging to another tenant).
@@ -3080,11 +3166,25 @@ impl MockNvidiaBroker {
             .len()
     }
 
-    /// Inject a simulated edge-triggered poll event onto `fd`.
+    /// Inject a simulated edge-triggered poll event onto `fd`, then notify like the broker.
     pub fn inject_poll_event(&self, fd: BrokerFdId, events: u32) {
-        let mut latches = self.poll_latches.lock().unwrap_or_else(|e| e.into_inner());
-        let entry = latches.entry(fd).or_insert(0);
-        *entry |= events;
+        *self
+            .poll_latches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(fd)
+            .or_insert(0) |= events;
+        if let Some(notify) = &self.poll_notify {
+            notify.update(|(seq, _)| *seq += 1);
+        }
+    }
+}
+
+impl Drop for MockNvidiaBroker {
+    fn drop(&mut self) {
+        if let Some(notify) = &self.poll_notify {
+            notify.update(|(_, closed)| *closed = true);
+        }
     }
 }
 
@@ -3376,6 +3476,19 @@ impl BrokerTransport for MockNvidiaBroker {
             .entry(fd)
             .or_insert(0);
         Ok(())
+    }
+
+    fn poll_notifier(&self) -> Result<Option<Box<dyn PollNotifier>>, PassthroughError> {
+        let Some(shared) = self.poll_notify.clone() else {
+            return Ok(None);
+        };
+        if self.poll_notifier_taken.swap(true, Ordering::AcqRel) {
+            return Err(PassthroughError::InvalidArgument(
+                "poll notifier already taken".into(),
+            ));
+        }
+        let seen = shared.state.lock().unwrap_or_else(|e| e.into_inner()).0;
+        Ok(Some(Box::new(MockPollNotifier { shared, seen })))
     }
 
     fn take_poll_latch(&self, fd: BrokerFdId) -> Result<u32, PassthroughError> {

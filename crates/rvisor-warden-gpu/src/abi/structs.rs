@@ -4879,6 +4879,166 @@ const _: () = {
     assert!(core::mem::offset_of!(Nv2080CtrlBusGetInfoParams, bus_info_list) == 8);
 };
 
+/// Generated from NVIDIA C struct `NVXXXX_CTRL_XXX_INFO` (verified from `550.54.15`, size=8, align=4).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NvxxxxCtrlXxxInfo {
+    pub index: u32,
+    pub data: u32,
+}
+
+impl Default for NvxxxxCtrlXxxInfo {
+    fn default() -> Self {
+        Self {
+            index: 0u32,
+            data: 0u32,
+        }
+    }
+}
+
+impl NvxxxxCtrlXxxInfo {
+    pub const C_NAME: &'static str = "NVXXXX_CTRL_XXX_INFO";
+    pub const SIZE: usize = 8;
+    pub const ALIGN: usize = 4;
+
+    /// Safely decodes from a little-endian byte slice of at least `Self::SIZE` bytes.
+    #[allow(clippy::needless_range_loop, clippy::identity_op)]
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, AbiError> {
+        if bytes.len() < Self::SIZE {
+            return Err(AbiError::BufferTooShort {
+                expected: Self::SIZE,
+                actual: bytes.len(),
+            });
+        }
+        let mut out = Self::default();
+        out.index = read_u32(bytes, 0);
+        out.data = read_u32(bytes, 4);
+        Ok(out)
+    }
+
+    /// Safely decodes from a byte slice whose length equals `Self::SIZE`.
+    pub fn from_bytes_exact(bytes: &[u8]) -> Result<Self, AbiError> {
+        if bytes.len() != Self::SIZE {
+            return Err(AbiError::BufferSizeMismatch {
+                expected: Self::SIZE,
+                actual: bytes.len(),
+            });
+        }
+        Self::from_bytes(bytes)
+    }
+
+    /// Safely encodes into `dst` in little-endian wire format, deterministically zeroing padding.
+    #[allow(clippy::needless_range_loop, clippy::identity_op)]
+    pub fn write_bytes(&self, dst: &mut [u8]) -> Result<(), AbiError> {
+        if dst.len() < Self::SIZE {
+            return Err(AbiError::BufferTooShort {
+                expected: Self::SIZE,
+                actual: dst.len(),
+            });
+        }
+        dst[..Self::SIZE].fill(0);
+        write_u32(dst, 0, self.index);
+        write_u32(dst, 4, self.data);
+        Ok(())
+    }
+
+    /// Encodes into a freshly allocated `Vec<u8>` of length `Self::SIZE`.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut buf = vec![0u8; Self::SIZE];
+        let _ = self.write_bytes(&mut buf);
+        buf
+    }
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<NvxxxxCtrlXxxInfo>() == 8);
+    assert!(core::mem::align_of::<NvxxxxCtrlXxxInfo>() == 4);
+    assert!(core::mem::offset_of!(NvxxxxCtrlXxxInfo, index) == 0);
+    assert!(core::mem::offset_of!(NvxxxxCtrlXxxInfo, data) == 4);
+};
+
+/// Generated from NVIDIA C struct `NV2080_CTRL_BUS_GET_INFO_V2_PARAMS` (verified from `550.54.15`, size=420, align=4).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Nv2080CtrlBusGetInfoV2Params {
+    pub bus_info_list_size: u32,
+    pub bus_info_list: [NvxxxxCtrlXxxInfo; 52],
+}
+
+impl Default for Nv2080CtrlBusGetInfoV2Params {
+    fn default() -> Self {
+        Self {
+            bus_info_list_size: 0u32,
+            bus_info_list: [NvxxxxCtrlXxxInfo::default(); 52],
+        }
+    }
+}
+
+impl Nv2080CtrlBusGetInfoV2Params {
+    pub const C_NAME: &'static str = "NV2080_CTRL_BUS_GET_INFO_V2_PARAMS";
+    pub const SIZE: usize = 420;
+    pub const ALIGN: usize = 4;
+
+    /// Safely decodes from a little-endian byte slice of at least `Self::SIZE` bytes.
+    #[allow(clippy::needless_range_loop, clippy::identity_op)]
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, AbiError> {
+        if bytes.len() < Self::SIZE {
+            return Err(AbiError::BufferTooShort {
+                expected: Self::SIZE,
+                actual: bytes.len(),
+            });
+        }
+        let mut out = Self::default();
+        out.bus_info_list_size = read_u32(bytes, 0);
+        for i1 in 0..52 {
+            out.bus_info_list[i1] = NvxxxxCtrlXxxInfo::from_bytes(&bytes[4 + i1 * 8..])?;
+        }
+        Ok(out)
+    }
+
+    /// Safely decodes from a byte slice whose length equals `Self::SIZE`.
+    pub fn from_bytes_exact(bytes: &[u8]) -> Result<Self, AbiError> {
+        if bytes.len() != Self::SIZE {
+            return Err(AbiError::BufferSizeMismatch {
+                expected: Self::SIZE,
+                actual: bytes.len(),
+            });
+        }
+        Self::from_bytes(bytes)
+    }
+
+    /// Safely encodes into `dst` in little-endian wire format, deterministically zeroing padding.
+    #[allow(clippy::needless_range_loop, clippy::identity_op)]
+    pub fn write_bytes(&self, dst: &mut [u8]) -> Result<(), AbiError> {
+        if dst.len() < Self::SIZE {
+            return Err(AbiError::BufferTooShort {
+                expected: Self::SIZE,
+                actual: dst.len(),
+            });
+        }
+        dst[..Self::SIZE].fill(0);
+        write_u32(dst, 0, self.bus_info_list_size);
+        for i1 in 0..52 {
+            self.bus_info_list[i1].write_bytes(&mut dst[4 + i1 * 8..])?;
+        }
+        Ok(())
+    }
+
+    /// Encodes into a freshly allocated `Vec<u8>` of length `Self::SIZE`.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut buf = vec![0u8; Self::SIZE];
+        let _ = self.write_bytes(&mut buf);
+        buf
+    }
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<Nv2080CtrlBusGetInfoV2Params>() == 420);
+    assert!(core::mem::align_of::<Nv2080CtrlBusGetInfoV2Params>() == 4);
+    assert!(core::mem::offset_of!(Nv2080CtrlBusGetInfoV2Params, bus_info_list_size) == 0);
+    assert!(core::mem::offset_of!(Nv2080CtrlBusGetInfoV2Params, bus_info_list) == 4);
+};
+
 /// Generated from NVIDIA C struct `NV2080_CTRL_NVLINK_DEVICE_INFO` (verified from `550.54.15`, size=48, align=8).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -6596,84 +6756,6 @@ const _: () = {
             b_nvle_mode_ready
         ) == 27696
     );
-};
-
-/// Generated from NVIDIA C struct `NVXXXX_CTRL_XXX_INFO` (verified from `550.54.15`, size=8, align=4).
-#[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct NvxxxxCtrlXxxInfo {
-    pub index: u32,
-    pub data: u32,
-}
-
-impl Default for NvxxxxCtrlXxxInfo {
-    fn default() -> Self {
-        Self {
-            index: 0u32,
-            data: 0u32,
-        }
-    }
-}
-
-impl NvxxxxCtrlXxxInfo {
-    pub const C_NAME: &'static str = "NVXXXX_CTRL_XXX_INFO";
-    pub const SIZE: usize = 8;
-    pub const ALIGN: usize = 4;
-
-    /// Safely decodes from a little-endian byte slice of at least `Self::SIZE` bytes.
-    #[allow(clippy::needless_range_loop, clippy::identity_op)]
-    pub fn from_bytes(bytes: &[u8]) -> Result<Self, AbiError> {
-        if bytes.len() < Self::SIZE {
-            return Err(AbiError::BufferTooShort {
-                expected: Self::SIZE,
-                actual: bytes.len(),
-            });
-        }
-        let mut out = Self::default();
-        out.index = read_u32(bytes, 0);
-        out.data = read_u32(bytes, 4);
-        Ok(out)
-    }
-
-    /// Safely decodes from a byte slice whose length equals `Self::SIZE`.
-    pub fn from_bytes_exact(bytes: &[u8]) -> Result<Self, AbiError> {
-        if bytes.len() != Self::SIZE {
-            return Err(AbiError::BufferSizeMismatch {
-                expected: Self::SIZE,
-                actual: bytes.len(),
-            });
-        }
-        Self::from_bytes(bytes)
-    }
-
-    /// Safely encodes into `dst` in little-endian wire format, deterministically zeroing padding.
-    #[allow(clippy::needless_range_loop, clippy::identity_op)]
-    pub fn write_bytes(&self, dst: &mut [u8]) -> Result<(), AbiError> {
-        if dst.len() < Self::SIZE {
-            return Err(AbiError::BufferTooShort {
-                expected: Self::SIZE,
-                actual: dst.len(),
-            });
-        }
-        dst[..Self::SIZE].fill(0);
-        write_u32(dst, 0, self.index);
-        write_u32(dst, 4, self.data);
-        Ok(())
-    }
-
-    /// Encodes into a freshly allocated `Vec<u8>` of length `Self::SIZE`.
-    pub fn to_bytes(&self) -> Vec<u8> {
-        let mut buf = vec![0u8; Self::SIZE];
-        let _ = self.write_bytes(&mut buf);
-        buf
-    }
-}
-
-const _: () = {
-    assert!(core::mem::size_of::<NvxxxxCtrlXxxInfo>() == 8);
-    assert!(core::mem::align_of::<NvxxxxCtrlXxxInfo>() == 4);
-    assert!(core::mem::offset_of!(NvxxxxCtrlXxxInfo, index) == 0);
-    assert!(core::mem::offset_of!(NvxxxxCtrlXxxInfo, data) == 4);
 };
 
 /// Generated from NVIDIA C struct `NV2080_CTRL_FB_GET_INFO_V2_PARAMS` (verified from `550.54.15`, size=444, align=4).
@@ -20082,6 +20164,58 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         ],
     },
     StructLayoutMeta {
+        rust_name: "NvxxxxCtrlXxxInfo",
+        c_name: "NVXXXX_CTRL_XXX_INFO",
+        tags: &[
+            "550.54.15",
+            "570.133.07",
+            "580.196.11",
+            "595.112.13",
+            "615.78.08",
+            "620.70.10",
+        ],
+        size: core::mem::size_of::<NvxxxxCtrlXxxInfo>(),
+        align: core::mem::align_of::<NvxxxxCtrlXxxInfo>(),
+        fields: &[
+            FieldLayoutMeta {
+                c_name: "index",
+                rust_name: "index",
+                offset: core::mem::offset_of!(NvxxxxCtrlXxxInfo, index),
+            },
+            FieldLayoutMeta {
+                c_name: "data",
+                rust_name: "data",
+                offset: core::mem::offset_of!(NvxxxxCtrlXxxInfo, data),
+            },
+        ],
+    },
+    StructLayoutMeta {
+        rust_name: "Nv2080CtrlBusGetInfoV2Params",
+        c_name: "NV2080_CTRL_BUS_GET_INFO_V2_PARAMS",
+        tags: &[
+            "550.54.15",
+            "570.133.07",
+            "580.196.11",
+            "595.112.13",
+            "615.78.08",
+            "620.70.10",
+        ],
+        size: core::mem::size_of::<Nv2080CtrlBusGetInfoV2Params>(),
+        align: core::mem::align_of::<Nv2080CtrlBusGetInfoV2Params>(),
+        fields: &[
+            FieldLayoutMeta {
+                c_name: "busInfoListSize",
+                rust_name: "bus_info_list_size",
+                offset: core::mem::offset_of!(Nv2080CtrlBusGetInfoV2Params, bus_info_list_size),
+            },
+            FieldLayoutMeta {
+                c_name: "busInfoList",
+                rust_name: "bus_info_list",
+                offset: core::mem::offset_of!(Nv2080CtrlBusGetInfoV2Params, bus_info_list),
+            },
+        ],
+    },
+    StructLayoutMeta {
         rust_name: "Nv2080CtrlNvlinkDeviceInfo",
         c_name: "NV2080_CTRL_NVLINK_DEVICE_INFO",
         tags: &["550.54.15"],
@@ -21099,32 +21233,6 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
                     Nv2080CtrlCmdNvlinkGetNvlinkStatusParamsV620,
                     b_nvle_mode_ready
                 ),
-            },
-        ],
-    },
-    StructLayoutMeta {
-        rust_name: "NvxxxxCtrlXxxInfo",
-        c_name: "NVXXXX_CTRL_XXX_INFO",
-        tags: &[
-            "550.54.15",
-            "570.133.07",
-            "580.196.11",
-            "595.112.13",
-            "615.78.08",
-            "620.70.10",
-        ],
-        size: core::mem::size_of::<NvxxxxCtrlXxxInfo>(),
-        align: core::mem::align_of::<NvxxxxCtrlXxxInfo>(),
-        fields: &[
-            FieldLayoutMeta {
-                c_name: "index",
-                rust_name: "index",
-                offset: core::mem::offset_of!(NvxxxxCtrlXxxInfo, index),
-            },
-            FieldLayoutMeta {
-                c_name: "data",
-                rust_name: "data",
-                offset: core::mem::offset_of!(NvxxxxCtrlXxxInfo, data),
             },
         ],
     },
