@@ -224,47 +224,169 @@ Nothing is decided. Clone p50 is 55–71 ms and cold boot p50 is 62–83 ms; the
 
 ## No-GPU start-up with and without the GPU wiring (`gpu_startup`)
 
-The question is whether linking `rvisor-warden-gpu` into the warden, and the GPU hook in `SandboxFs::build`, costs a sandbox without GPUs anything. Each run is timed from spawn to exit of `rvisor-warden --run <probe> -- none`, where the probe is `tests/guests/gpu_probe.rs`, which lists `/dev` and exits; the platform is the default, `SeccompTrapPlatform`. Two binaries are compared: the one `cargo bench` builds, and a baseline built from the same tree with this change reverted. They alternate run by run within each round, after one warm-up run each.
+The question: what does linking `rvisor-warden-gpu` into the warden cost a sandbox without GPUs? Two cases are measured. `rvisor-warden --version` covers exec, dynamic loading and relocation, with no sandbox. `rvisor-warden --run <probe> -- none` is the smallest sandbox without GPUs: the default `SeccompTrapPlatform`, and a probe (`tests/guests/gpu_probe.rs`) that prints `start`, lists `/dev` and exits.
 
-- **Command:** `RVISOR_WARDEN_BASELINE=<baseline binary> cargo bench -p rvisor-warden --bench gpu_startup -- <runs> 3`. The baseline is `cargo build --release -p rvisor-warden` of the tree of `main` at `ebf36dd` merged with PR #375 at `9f8aded`, which is this branch's tree without its own diff.
-- **Commit:** `8670215` (the bench and the with-GPU-code binary); baseline as above.
-- **Toolchain & build profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `bench` profile (inherits `release`, no workspace overrides) and `--release` for the baseline.
-- **Machine:** x86-64, AMD Ryzen 9 9950X3D 16C/32T, Ubuntu 24.04 under WSL2, Linux 6.18. The host was heavily shared: the 1-minute load average was 101 to 124 on 32 hardware threads during all three invocations.
-- **Binary size:** `9,651,336` bytes with the GPU code, `8,882,664` bytes for the baseline (`+768,672`, `+8.7 %`; most of it is the NVIDIA ABI tables in `.rodata`, which a no-GPU start never touches).
-- **Exit status:** `0` for each invocation.
+Two binaries are compared:
+- **with-gpu-code:** the binary `cargo bench` builds;
+- **baseline:** the same tree with this change reverted.
+
+They alternate run by run within each round. Each run is timed bare, from spawn to exit, and then repeated under `perf stat -e instructions:u,page-faults:u,task-clock:u`. `perf_event_paranoid` is 2, so only user-space instructions are counted; page faults and task clock are counted in task context. perf follows children, so a sandbox run includes the platform's stub processes.
+
+- **Command:** `PERF=<perf> RVISOR_WARDEN_BASELINE=<baseline binary> cargo bench -p rvisor-warden --bench gpu_startup -- 300 100 3`, run twice back to back. The arguments are 300 `--version` runs and 100 sandbox runs per binary per round, 3 rounds.
+- **Baseline binary:** `cargo build --release -p rvisor-warden` of `main` at `f7ea4cb`, which is this branch's merge base, so the branch minus its own diff.
+- **Commit:** `0db346f` (the bench and the with-gpu-code binary).
+- **Toolchain and build profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`; the `bench` profile (inherits `release`, no workspace overrides), `--release` for the baseline.
+- **perf:** `linux-tools-generic` 6.8.0-151 (`perf` 6.8 on kernel 6.18).
+- **Machine:** x86-64, AMD Ryzen 9 9950X3D 16C/32T, Ubuntu 24.04 under WSL2, Linux 6.18, a shared host. The 1-minute load average was 34 at the start and 28 at the end.
+- **Exit status:** `0` for both invocations.
+
+### Where the bytes are
+
+The binary grows by `+779,152` B (`9,028,224` to `9,807,376`). Section deltas, from `readelf -S`:
+
+| Section | Delta | Loaded? |
+|---|---|---|
+| `.text` | `+307,136` B | yes |
+| `.symtab` + `.strtab` | `+181,139` B | no |
+| `.data.rel.ro` | `+91,344` B | yes |
+| `.rela.dyn` | `+81,408` B | yes |
+| `.rodata` | `+60,544` B | yes |
+
+Both binaries are `BIND_NOW` PIEs. `R_X86_64_RELATIVE` relocations go from `8,832` to `12,220` (`+3,388`). `ld.so` applies them at every exec, before `main`, writing into the extra `.data.rel.ro`. No Rust code runs at load time: `.init_array` is the same 16 B in both.
 
 ### Raw Output
 
 ```text
-# invocation 1 (-- 30 3)
-round 1 with-gpu-code: median=33648 us p10=22581 us p90=47275 us (n=30)
-round 1 baseline: median=32141 us p10=26366 us p90=38277 us (n=30)
-round 2 with-gpu-code: median=35895 us p10=27186 us p90=51752 us (n=30)
-round 2 baseline: median=31844 us p10=24427 us p90=58337 us (n=30)
-round 3 with-gpu-code: median=32399 us p10=21962 us p90=41511 us (n=30)
-round 3 baseline: median=32850 us p10=23642 us p90=42426 us (n=30)
-# invocation 2 (-- 50 3)
-round 1 with-gpu-code: median=32151 us p10=25361 us p90=49339 us (n=50)
-round 1 baseline: median=32552 us p10=24256 us p90=55247 us (n=50)
-round 2 with-gpu-code: median=32689 us p10=23739 us p90=47494 us (n=50)
-round 2 baseline: median=33927 us p10=25623 us p90=45598 us (n=50)
-round 3 with-gpu-code: median=36273 us p10=26780 us p90=53399 us (n=50)
-round 3 baseline: median=33678 us p10=26801 us p90=46579 us (n=50)
-# invocation 3 (-- 50 3)
-round 1 with-gpu-code: median=31323 us p10=23584 us p90=46949 us (n=50)
-round 1 baseline: median=30918 us p10=23298 us p90=43643 us (n=50)
-round 2 with-gpu-code: median=43188 us p10=31891 us p90=66493 us (n=50)
-round 2 baseline: median=41328 us p10=32093 us p90=56048 us (n=50)
-round 3 with-gpu-code: median=45568 us p10=33430 us p90=74529 us (n=50)
-round 3 baseline: median=44514 us p10=32288 us p90=68106 us (n=50)
+# invocation 1, load average: 33.89, 30.77, 43.62
+with-gpu-code: target/release/rvisor-warden (9807376 bytes)
+baseline: target/gpu-bench/rvisor-warden-baseline (9028224 bytes)
+perf: /usr/lib/linux-tools/6.8.0-151-generic/perf stat -e instructions:u,page-faults:u,task-clock:u
+== --version: 300 runs per binary per round, alternating
+round 1 with-gpu-code wall_us: median=1288.2 p10=1011.8 p90=1680.4 min=919.5 max=3769.7
+round 1 with-gpu-code instructions: median=486597.0 p10=486223.0 p90=487002.0 min=483986.0 max=487550.0
+round 1 with-gpu-code page_faults: median=142.0 p10=141.0 p90=143.0 min=140.0 max=145.0
+round 1 with-gpu-code task_clock_ms: median=0.9 p10=0.7 p90=1.2 min=0.6 max=2.2
+round 1 baseline wall_us: median=1075.5 p10=904.1 p90=1454.1 min=817.7 max=6252.6
+round 1 baseline instructions: median=439994.0 p10=439660.0 p90=440425.0 min=437712.0 max=440886.0
+round 1 baseline page_faults: median=115.0 p10=114.0 p90=117.0 min=112.0 max=119.0
+round 1 baseline task_clock_ms: median=0.8 p10=0.6 p90=1.1 min=0.5 max=2.3
+round 2 with-gpu-code wall_us: median=1553.9 p10=1139.7 p90=1873.9 min=977.0 max=10562.0
+round 2 with-gpu-code instructions: median=486615.0 p10=486215.0 p90=487003.0 min=483897.0 max=487469.0
+round 2 with-gpu-code page_faults: median=142.0 p10=141.0 p90=143.0 min=140.0 max=145.0
+round 2 with-gpu-code task_clock_ms: median=1.1 p10=0.7 p90=1.4 min=0.6 max=2.1
+round 2 baseline wall_us: median=1329.2 p10=1010.6 p90=1666.0 min=898.9 max=8419.7
+round 2 baseline instructions: median=440032.0 p10=439611.0 p90=440477.0 min=437057.0 max=441057.0
+round 2 baseline page_faults: median=115.0 p10=114.0 p90=117.0 min=112.0 max=119.0
+round 2 baseline task_clock_ms: median=0.9 p10=0.6 p90=1.2 min=0.5 max=1.6
+round 3 with-gpu-code wall_us: median=1544.0 p10=1115.9 p90=2029.7 min=929.5 max=5034.3
+round 3 with-gpu-code instructions: median=486637.0 p10=486224.0 p90=487023.0 min=483910.0 max=487600.0
+round 3 with-gpu-code page_faults: median=142.0 p10=141.0 p90=143.0 min=140.0 max=146.0
+round 3 with-gpu-code task_clock_ms: median=1.1 p10=0.7 p90=1.4 min=0.6 max=2.1
+round 3 baseline wall_us: median=1349.1 p10=1002.4 p90=1669.7 min=854.4 max=5226.9
+round 3 baseline instructions: median=440005.0 p10=439652.0 p90=440442.0 min=439379.0 max=440934.0
+round 3 baseline page_faults: median=115.0 p10=114.0 p90=117.0 min=112.0 max=120.0
+round 3 baseline task_clock_ms: median=0.9 p10=0.7 p90=1.2 min=0.5 max=1.8
+== --run none: 100 runs per binary per round, alternating
+round 1 with-gpu-code wall_us: median=15022.1 p10=12771.7 p90=20036.2 min=11501.5 max=27364.8
+round 1 with-gpu-code instructions: median=4154679.0 p10=4018656.0 p90=4255346.0 min=3910335.0 max=4758510.0
+round 1 with-gpu-code page_faults: median=2111.0 p10=2108.0 p90=2115.0 min=2106.0 max=2155.0
+round 1 with-gpu-code task_clock_ms: median=18.2 p10=15.4 p90=23.8 min=14.1 max=31.0
+round 1 baseline wall_us: median=13986.9 p10=11743.0 p90=18480.3 min=10959.0 max=22506.3
+round 1 baseline instructions: median=4098767.0 p10=3940928.0 p90=4168565.0 min=3846676.0 max=4297535.0
+round 1 baseline page_faults: median=2059.0 p10=2054.0 p90=2067.0 min=2042.0 max=2087.0
+round 1 baseline task_clock_ms: median=17.8 p10=15.0 p90=22.5 min=13.5 max=29.4
+round 2 with-gpu-code wall_us: median=13864.2 p10=12164.9 p90=17005.0 min=10747.5 max=24248.1
+round 2 with-gpu-code instructions: median=4126324.0 p10=3977222.0 p90=4219774.0 min=3896780.0 max=4607526.0
+round 2 with-gpu-code page_faults: median=2112.0 p10=2107.0 p90=2115.0 min=2095.0 max=2153.0
+round 2 with-gpu-code task_clock_ms: median=17.2 p10=14.3 p90=21.1 min=13.5 max=27.1
+round 2 baseline wall_us: median=13257.8 p10=11289.1 p90=15517.2 min=10819.2 max=20447.1
+round 2 baseline instructions: median=4013470.0 p10=3897011.0 p90=4143462.0 min=3841350.0 max=4193488.0
+round 2 baseline page_faults: median=2059.0 p10=2054.0 p90=2066.0 min=2049.0 max=2083.0
+round 2 baseline task_clock_ms: median=16.5 p10=13.9 p90=19.7 min=13.2 max=23.7
+round 3 with-gpu-code wall_us: median=12992.2 p10=11725.6 p90=17297.4 min=10429.9 max=28153.5
+round 3 with-gpu-code instructions: median=4085534.0 p10=3933553.0 p90=4213747.0 min=3876000.0 max=4561527.0
+round 3 with-gpu-code page_faults: median=2111.0 p10=2108.0 p90=2115.0 min=2097.0 max=2153.0
+round 3 with-gpu-code task_clock_ms: median=15.7 p10=13.8 p90=20.9 min=12.1 max=25.1
+round 3 baseline wall_us: median=12010.8 p10=10866.2 p90=16338.4 min=10031.2 max=33846.4
+round 3 baseline instructions: median=3993999.0 p10=3871351.0 p90=4139205.0 min=3821004.0 max=4500832.0
+round 3 baseline page_faults: median=2060.0 p10=2055.0 p90=2066.0 min=2041.0 max=2100.0
+round 3 baseline task_clock_ms: median=15.3 p10=13.4 p90=20.5 min=11.6 max=24.6
+# invocation 2, load average: 30.34, 30.36, 42.88
+with-gpu-code: target/release/rvisor-warden (9807376 bytes)
+baseline: target/gpu-bench/rvisor-warden-baseline (9028224 bytes)
+perf: /usr/lib/linux-tools/6.8.0-151-generic/perf stat -e instructions:u,page-faults:u,task-clock:u
+== --version: 300 runs per binary per round, alternating
+round 1 with-gpu-code wall_us: median=1081.5 p10=964.7 p90=1286.8 min=900.1 max=2505.7
+round 1 with-gpu-code instructions: median=486615.0 p10=486234.0 p90=487014.0 min=485951.0 max=487464.0
+round 1 with-gpu-code page_faults: median=142.0 p10=141.0 p90=143.0 min=140.0 max=145.0
+round 1 with-gpu-code task_clock_ms: median=0.7 p10=0.6 p90=0.9 min=0.6 max=1.6
+round 1 baseline wall_us: median=935.8 p10=851.7 p90=1121.4 min=781.3 max=1802.7
+round 1 baseline instructions: median=440037.0 p10=439617.0 p90=440429.0 min=439281.0 max=440932.0
+round 1 baseline page_faults: median=115.0 p10=114.0 p90=117.0 min=112.0 max=119.0
+round 1 baseline task_clock_ms: median=0.6 p10=0.6 p90=0.8 min=0.5 max=1.1
+round 2 with-gpu-code wall_us: median=1025.9 p10=924.9 p90=1166.3 min=866.7 max=1545.5
+round 2 with-gpu-code instructions: median=486623.0 p10=486229.0 p90=487067.0 min=483731.0 max=487564.0
+round 2 with-gpu-code page_faults: median=142.0 p10=141.0 p90=143.0 min=140.0 max=145.0
+round 2 with-gpu-code task_clock_ms: median=0.7 p10=0.6 p90=0.8 min=0.6 max=1.6
+round 2 baseline wall_us: median=891.1 p10=804.0 p90=1034.5 min=763.7 max=2256.2
+round 2 baseline instructions: median=440024.0 p10=439639.0 p90=440423.0 min=439326.0 max=440872.0
+round 2 baseline page_faults: median=115.0 p10=114.0 p90=117.0 min=112.0 max=119.0
+round 2 baseline task_clock_ms: median=0.6 p10=0.5 p90=0.7 min=0.5 max=1.1
+round 3 with-gpu-code wall_us: median=1172.3 p10=987.7 p90=1654.6 min=894.1 max=6999.3
+round 3 with-gpu-code instructions: median=486618.0 p10=486194.0 p90=487100.0 min=484407.0 max=487518.0
+round 3 with-gpu-code page_faults: median=142.0 p10=141.0 p90=143.0 min=140.0 max=145.0
+round 3 with-gpu-code task_clock_ms: median=0.8 p10=0.7 p90=1.2 min=0.6 max=1.6
+round 3 baseline wall_us: median=1006.7 p10=869.3 p90=1437.5 min=811.4 max=11687.3
+round 3 baseline instructions: median=440010.0 p10=439658.0 p90=440456.0 min=439348.0 max=440905.0
+round 3 baseline page_faults: median=115.0 p10=114.0 p90=116.0 min=112.0 max=119.0
+round 3 baseline task_clock_ms: median=0.7 p10=0.6 p90=1.0 min=0.5 max=1.4
+== --run none: 100 runs per binary per round, alternating
+round 1 with-gpu-code wall_us: median=13492.6 p10=11643.0 p90=24216.9 min=11036.2 max=39386.2
+round 1 with-gpu-code instructions: median=4130965.0 p10=3980309.0 p90=4352804.0 min=3866747.0 max=4720394.0
+round 1 with-gpu-code page_faults: median=2111.0 p10=2105.0 p90=2116.0 min=2091.0 max=2140.0
+round 1 with-gpu-code task_clock_ms: median=16.4 p10=14.0 p90=23.8 min=12.9 max=28.8
+round 1 baseline wall_us: median=12772.0 p10=11142.5 p90=25389.9 min=10326.2 max=31071.8
+round 1 baseline instructions: median=4037974.0 p10=3890768.0 p90=4343857.0 min=3840897.0 max=4847863.0
+round 1 baseline page_faults: median=2060.0 p10=2054.0 p90=2078.0 min=2038.0 max=2098.0
+round 1 baseline task_clock_ms: median=16.2 p10=13.3 p90=23.4 min=12.3 max=28.9
+round 2 with-gpu-code wall_us: median=19507.8 p10=13600.1 p90=47543.2 min=11462.2 max=103991.5
+round 2 with-gpu-code instructions: median=4268186.0 p10=4076853.0 p90=4666642.0 min=3929578.0 max=5007129.0
+round 2 with-gpu-code page_faults: median=2109.0 p10=2092.0 p90=2123.0 min=2090.0 max=2154.0
+round 2 with-gpu-code task_clock_ms: median=22.8 p10=16.1 p90=28.0 min=13.3 max=32.4
+round 2 baseline wall_us: median=18289.9 p10=12745.7 p90=44999.6 min=10794.9 max=87447.1
+round 2 baseline instructions: median=4202190.0 p10=3999771.0 p90=4751783.0 min=3796703.0 max=5347906.0
+round 2 baseline page_faults: median=2058.0 p10=2044.0 p90=2080.0 min=2036.0 max=2123.0
+round 2 baseline task_clock_ms: median=22.7 p10=16.4 p90=27.9 min=13.5 max=32.4
+round 3 with-gpu-code wall_us: median=17226.5 p10=14546.9 p90=21742.6 min=12966.7 max=62470.4
+round 3 with-gpu-code instructions: median=4184852.0 p10=4110240.0 p90=4341061.0 min=3992486.0 max=5195685.0
+round 3 with-gpu-code page_faults: median=2111.0 p10=2106.0 p90=2116.0 min=2093.0 max=2153.0
+round 3 with-gpu-code task_clock_ms: median=21.3 p10=17.5 p90=24.2 min=15.9 max=32.6
+round 3 baseline wall_us: median=16243.8 p10=12882.5 p90=20080.4 min=12313.3 max=47428.9
+round 3 baseline instructions: median=4139511.0 p10=3990386.0 p90=4407847.0 min=3900871.0 max=5037252.0
+round 3 baseline page_faults: median=2059.0 p10=2052.0 p90=2070.0 min=2041.0 max=2123.0
+round 3 baseline task_clock_ms: median=19.9 p10=16.9 p90=23.6 min=13.8 max=31.2
+# end, load average: 27.69, 29.49, 41.91
 ```
 
 ### Decision
 
-The measurement decides nothing. Per round, the median gap (with the GPU code minus the baseline) runs from `-1.2` to `+4.1 ms`, while p10 to p90 within a round spans `15` to `41 ms`. The spread is several times wider than any gap, so on this host the benchmark cannot tell whether a cost of a few milliseconds exists. The claim that a sandbox without GPUs pays nothing therefore rests on the code, not on these numbers:
+**The no-GPU start does pay for the GPU code. The load-time cost is resolved; its wall-time size on a sandbox start is not pinned down.**
 
-- the hook is a single `if let Some` on a `None` field;
-- no GPU type is constructed, no broker is connected, and no thread is started;
-- the extra `.rodata` is mapped lazily and never read.
+`--version` (exec plus load and relocation):
+- **Instructions:** `+46.6k` user instructions per exec (`440.0k` to `486.6k`, `+10.6 %`). In every round, the p10 to p90 range of one binary lies entirely outside the other's.
+- **Page faults:** `+27` minor page faults per exec (`115` to `142`, no overlap).
+- **Wall time:** the median is `+135` to `+225 µs` (`+14` to `+20 %`) in each of the 6 rounds. The minimum is `+75` to `+119 µs` higher in each round. The direction holds in every round, and the gap is wider than the run-to-run noise of the minima.
 
-To be re-run on a quiet host; a gap that comes out wider than the spread there reopens this.
+`--run none` (the smallest no-GPU sandbox, `~12` to `20 ms`):
+- **Page faults:** `+51` per start (`2,059` to `2,111`, no overlap). That is more than the `+27` of a bare exec. The sandbox's stub processes appear to take part of it; this was not investigated.
+- **Instructions:** the median is `+45k` to `+113k` per round, but the per-round ranges overlap.
+- **Wall time:** the median is `+0.6` to `+1.2 ms` higher in each of the 6 rounds. But round medians move by `6 ms` from one round to the next, and p10 to p90 spans `4` to `34 ms`. So the sign is consistent, but this host cannot pin the size.
+
+The earlier record at `8670215` measured wall time only, at load average 101 to 124. It said the extra data was "never touched" and that the spread spanned `15` to `41 ms`. Both were wrong: the extra data is relocated at every exec, and the smallest p10 to p90 range in that output was `11.9 ms`.
+
+Ways out for the kernel lead to weigh. None of them is built here.
+- **A cargo feature on `rvisor-warden`** (`gpu`, pulling in `rvisor-warden-gpu` and gating the hook in `fs_mount.rs` and the CLI arms). A warden built without it pays nothing. GPU hosts would run a warden built with it.
+- **A non-PIE warden** (`-C relocation-model=static` with static linking, or `-no-pie`). This removes every `R_X86_64_RELATIVE` relocation of the whole binary, the `8,832` that exist today and the `3,388` added here. It is a build-wide change, and it gives up ASLR of the warden image.
+- **Lazy binding does not help.** These are relative relocations, which `ld.so` always applies eagerly. `BIND_NOW` only governs symbol (PLT) relocations.
+
+To be re-run on a quiet host or bare metal, to put a number on the sandbox-start wall time.
