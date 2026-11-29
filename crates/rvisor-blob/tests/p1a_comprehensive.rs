@@ -657,6 +657,25 @@ fn local_dir_store_concurrency_versioning_delete_range_and_sidecar() {
     f.read_to_end(&mut read_back).unwrap();
     assert_eq!(read_back, range_data);
 
+    // `get_range_into` reads through the cached open file; `put` and `delete` drop it.
+    assert!(store.ranges_are_local());
+    let mut into = [0u8; 6];
+    store.get_range_into(&range_id, 10, &mut into).unwrap();
+    assert_eq!(&into, b"abcdef");
+    assert!(matches!(
+        store.get_range_into(&range_id, 11, &mut into),
+        Err(BlobError::OutOfBounds { .. })
+    ));
+    store.put(&range_id, b"ABCDEFGHIJKLMNOPQRST").unwrap();
+    store.get_range_into(&range_id, 16, &mut into[..4]).unwrap();
+    assert_eq!(&into[..4], b"QRST");
+    assert!(store.delete(&range_id, None).unwrap());
+    assert!(matches!(
+        store.get_range_into(&range_id, 0, &mut into),
+        Err(BlobError::NotFound(_))
+    ));
+    store.put(&range_id, &range_data).unwrap();
+
     // 4. `list` filtering by class.
     let env = IndexEnvelope::new(IndexKind::BuildIndex, vec![range_id], vec![1, 2, 3]);
     let (idx_id, _) = store.put_index(&env).unwrap();
