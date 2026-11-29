@@ -1,0 +1,462 @@
+//! Envelope-only mark and dedupe-safe blob garbage collector (`A:F12`, `A:F18.1`, `B:F13`).
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::Arc;
+
+use rvisor_blob::{BlobClass, BlobError, BlobId, BlobStore, IndexEnvelope};
+
+use crate::clock::Clock;
+use crate::error::{DanglingReason, DanglingRef, RegistryError};
+use crate::registry::{ManifestRegistry, MarkLease};
+use crate::roots::{LiveRootSource, VolumeRootSource};
+
+/// Timing and safety configuration for [`GarbageCollector`].
+///
+/// Enforces the dedupe-vs-GC safety invariant (`A:F12`):
+/// `grace_period_g_ms > freshness_window_f_ms + max_commit_time_ms + clock_slack_ms`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GcConfig {
+    /// Maximum age `F` (ms) an existence-cache entry or store `head` result may be trusted
+    /// to skip an upload without rewriting.
+    pub freshness_window_f_ms: u64,
+    /// Longest time (ms) between an upload/dedupe check and manifest root commit.
+    pub max_commit_time_ms: u64,
+    /// Clock skew margin (ms) between uploaders, store timestamps, and collector.
+    pub clock_slack_ms: u64,
+    /// Grace period `G` (ms) relative to `mark_start_ms` before an unmarked blob may be deleted.
+    pub grace_period_g_ms: u64,
+    /// When `true`, abort the sweep (deleting zero blobs) if mark encounters any missing or
+    /// unreadable `BlobClass::Index` blob.
+    pub abort_on_missing_index: bool,
+    /// When `true`, verify each fetched `BlobClass::Index` blob's content digest against its
+    /// `BlobId` before parsing its envelope references.
+    pub verify_index_blobs: bool,
+}
+
+impl Default for GcConfig {
+    fn default() -> Self {
+        Self {
+            freshness_window_f_ms: 15 * 60 * 1000, // 15 minutes
+            max_commit_time_ms: 5 * 60 * 1000,     // 5 minutes
+            clock_slack_ms: 60 * 1000,             // 1 minute
+            grace_period_g_ms: 30 * 60 * 1000,     // 30 minutes (> 21 minutes)
+            abort_on_missing_index: true,
+            verify_index_blobs: false,
+        }
+    }
+}
+
+impl GcConfig {
+    /// Construct and validate a [`GcConfig`] with `abort_on_missing_index = true`.
+    pub fn new(
+        freshness_window_f_ms: u64,
+        max_commit_time_ms: u64,
+        clock_slack_ms: u64,
+        grace_period_g_ms: u64,
+    ) -> Result<Self, RegistryError> {
+        let cfg = Self {
+            freshness_window_f_ms,
+            max_commit_time_ms,
+            clock_slack_ms,
+            grace_period_g_ms,
+            abort_on_missing_index: true,
+            verify_index_blobs: false,
+        };
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// Validate that `grace_period_g_ms > freshness_window_f_ms + max_commit_time_ms + clock_slack_ms`.
+    pub fn validate(&self) -> Result<(), RegistryError> {
+        let min_exclusive = self
+            .freshness_window_f_ms
+            .checked_add(self.max_commit_time_ms)
+            .and_then(|sum| sum.checked_add(self.clock_slack_ms))
+            .ok_or_else(|| {
+                RegistryError::InvalidGcConfig(
+                    "freshness_window_f_ms + max_commit_time_ms + clock_slack_ms overflows u64"
+                        .into(),
+                )
+            })?;
+
+        if self.grace_period_g_ms <= min_exclusive {
+            return Err(RegistryError::InvalidGcConfig(format!(
+                "grace_period_g_ms ({}) must strictly exceed freshness_window_f_ms ({}) + max_commit_time_ms ({}) + clock_slack_ms ({}) = {min_exclusive}",
+                self.grace_period_g_ms,
+                self.freshness_window_f_ms,
+                self.max_commit_time_ms,
+                self.clock_slack_ms,
+            )));
+        }
+
+        Ok(())
+    }
+}
+
+/// Output of the GC mark phase, passed into [`GarbageCollector::sweep`].
+#[derive(Clone, Debug)]
+pub struct MarkResult {
+    /// Timestamp captured BEFORE enumerating any roots or store objects.
+    pub mark_start_ms: u64,
+    /// Number of unique root `BlobId`s gathered across registry, live jobs, and live volumes.
+    pub root_count: usize,
+    /// All `BlobId`s reachable from roots via `IndexEnvelope` reference lists.
+    pub marked: HashSet<BlobId>,
+    /// Missing or unreadable `BlobClass::Index` blobs observed during mark traversal.
+    pub dangling_refs: Vec<DanglingRef>,
+    /// Active mark lease keeping released-reservation protection intact until sweep finishes.
+    mark_lease: Arc<MarkLease>,
+    /// Parent pointer for each marked blob (for reporting missing data blobs during sweep).
+    parent_of: HashMap<BlobId, Option<BlobId>>,
+    /// Set of `BlobId`s already recorded in `dangling_refs` during mark.
+    dangling_ids: HashSet<BlobId>,
+}
+
+impl MarkResult {
+    /// Return the monotonic registry mark epoch associated with this mark phase.
+    pub fn mark_epoch(&self) -> u64 {
+        self.mark_lease.epoch()
+    }
+}
+
+/// Summary report returned after a completed mark-and-sweep GC cycle.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GcReport {
+    pub mark_start_ms: u64,
+    pub root_count: usize,
+    pub marked_count: usize,
+    pub scanned_count: usize,
+    pub deleted_count: usize,
+    pub deleted_bytes: u64,
+    pub skipped_fresh_count: usize,
+    pub skipped_reserved_count: usize,
+    pub skipped_version_race_count: usize,
+    pub dangling_refs: Vec<DanglingRef>,
+}
+
+/// Envelope-only mark and dedupe-safe sweep garbage collector.
+pub struct GarbageCollector {
+    config: GcConfig,
+    registry: Arc<ManifestRegistry>,
+    store: Arc<dyn BlobStore>,
+    live_roots: Arc<dyn LiveRootSource>,
+    volume_roots: Arc<dyn VolumeRootSource>,
+    clock: Arc<dyn Clock>,
+}
+
+impl std::fmt::Debug for GarbageCollector {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GarbageCollector")
+            .field("config", &self.config)
+            .finish()
+    }
+}
+
+impl GarbageCollector {
+    /// Construct a new [`GarbageCollector`] after validating [`GcConfig`].
+    pub fn new(
+        config: GcConfig,
+        registry: Arc<ManifestRegistry>,
+        store: Arc<dyn BlobStore>,
+        live_roots: Arc<dyn LiveRootSource>,
+        volume_roots: Arc<dyn VolumeRootSource>,
+        clock: Arc<dyn Clock>,
+    ) -> Result<Self, RegistryError> {
+        config.validate()?;
+        Ok(Self {
+            config,
+            registry,
+            store,
+            live_roots,
+            volume_roots,
+            clock,
+        })
+    }
+
+    /// Return the active [`GcConfig`].
+    pub fn config(&self) -> &GcConfig {
+        &self.config
+    }
+
+    /// Run the mark phase only.
+    ///
+    /// 1. Captures `mark_start_ms` BEFORE gathering roots or touching the blob store.
+    /// 2. Gathers roots from `registry`, `live_roots`, and `volume_roots` (fail-closed on any error).
+    /// 3. Traverses every `BlobClass::Index` blob via [`IndexEnvelope::parse_refs`] without ever
+    ///    parsing opaque payloads.
+    pub fn mark(&self) -> Result<MarkResult, RegistryError> {
+        // Step 0: register active mark epoch BEFORE reading roots so any reservation
+        // released after mark begins remains protected for this sweep.
+        let mark_lease = Arc::new(self.registry.begin_mark());
+
+        // Step 1: record mark_start_ms strictly BEFORE listing roots or store objects.
+        let mark_start_ms = self.clock.now_unix_ms();
+
+        // Step 2: gather all roots fail-closed.
+        let mut root_ids = self.registry.collect_roots(mark_start_ms);
+        let live_job_roots = self.live_roots.live_job_roots()?;
+        let volume_roots = self.volume_roots.live_volume_roots()?;
+
+        root_ids.extend(live_job_roots);
+        root_ids.extend(volume_roots.iter_all());
+
+        // Step 3: envelope-only BFS traversal with cycle/DAG deduplication.
+        let mut marked: HashSet<BlobId> = HashSet::new();
+        let mut parent_of: HashMap<BlobId, Option<BlobId>> = HashMap::new();
+        let mut queue: VecDeque<(Option<BlobId>, BlobId)> = VecDeque::new();
+        let mut root_count = 0usize;
+
+        for id in root_ids {
+            if marked.insert(id) {
+                root_count += 1;
+                parent_of.insert(id, None);
+                queue.push_back((None, id));
+            }
+        }
+
+        let mut dangling_refs = Vec::new();
+        let mut dangling_ids = HashSet::new();
+
+        while let Some((parent, id)) = queue.pop_front() {
+            if id.tag.class() != BlobClass::Index {
+                continue;
+            }
+
+            let bytes = if self.config.verify_index_blobs {
+                self.store.get_verified(&id)
+            } else {
+                self.store.get(&id)
+            };
+
+            match bytes {
+                Ok(raw) => match IndexEnvelope::parse_refs(&raw) {
+                    Ok((_kind, refs)) => {
+                        for child in refs {
+                            if marked.insert(child) {
+                                parent_of.insert(child, Some(id));
+                                queue.push_back((Some(id), child));
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        dangling_ids.insert(id);
+                        dangling_refs.push(DanglingRef {
+                            parent,
+                            missing: id,
+                            reason: DanglingReason::InvalidIndexEnvelope(err.to_string()),
+                        });
+                    }
+                },
+                Err(BlobError::NotFound(_)) => {
+                    dangling_ids.insert(id);
+                    dangling_refs.push(DanglingRef {
+                        parent,
+                        missing: id,
+                        reason: DanglingReason::MissingIndexBlob,
+                    });
+                }
+                Err(err @ BlobError::BlobIdMismatch { .. }) if self.config.verify_index_blobs => {
+                    dangling_ids.insert(id);
+                    dangling_refs.push(DanglingRef {
+                        parent,
+                        missing: id,
+                        reason: DanglingReason::InvalidIndexEnvelope(err.to_string()),
+                    });
+                }
+                Err(other) => {
+                    // Fail closed on transient store/I/O errors.
+                    return Err(RegistryError::Blob(other));
+                }
+            }
+        }
+
+        sort_dangling_refs(&mut dangling_refs);
+
+        if self.config.abort_on_missing_index && !dangling_refs.is_empty() {
+            return Err(RegistryError::MarkAborted { dangling_refs });
+        }
+
+        Ok(MarkResult {
+            mark_start_ms,
+            root_count,
+            marked,
+            dangling_refs,
+            mark_lease,
+            parent_of,
+            dangling_ids,
+        })
+    }
+
+    /// Run the sweep phase against a completed [`MarkResult`].
+    ///
+    /// Skips every blob that is:
+    /// - in `mark.marked`,
+    /// - pinned by a live reservation in `registry` (serialized per-blob via `delete_if_unreserved`),
+    /// - younger than `grace_period_g_ms` relative to `mark.mark_start_ms`, or
+    /// - concurrently rewritten between `list` and `delete` (`BlobError::VersionMismatch`).
+    pub fn sweep(&self, mark: &MarkResult) -> Result<GcReport, RegistryError> {
+        if self.config.abort_on_missing_index && !mark.dangling_refs.is_empty() {
+            return Err(RegistryError::MarkAborted {
+                dangling_refs: mark.dangling_refs.clone(),
+            });
+        }
+
+        let objects = self.store.list(None)?;
+        let scanned_count = objects.len();
+
+        let mut present_ids = HashSet::with_capacity(scanned_count);
+        let mut deleted_count = 0usize;
+        let mut deleted_bytes = 0u64;
+        let mut skipped_fresh_count = 0usize;
+        let mut skipped_reserved_count = 0usize;
+        let mut skipped_version_race_count = 0usize;
+
+        for (id, meta) in objects {
+            present_ids.insert(id);
+
+            if mark.marked.contains(&id) {
+                continue;
+            }
+
+            // Re-check live reservations (and reservations released after this mark began).
+            let mark_epoch = mark.mark_epoch();
+            if self.registry.is_blob_protected_for_mark(&id, mark_epoch) {
+                skipped_reserved_count += 1;
+                continue;
+            }
+
+            // Enforce grace period G against mark_start_ms.
+            let grace_deadline = meta
+                .last_written_unix_ms
+                .saturating_add(self.config.grace_period_g_ms);
+            if grace_deadline >= mark.mark_start_ms {
+                skipped_fresh_count += 1;
+                continue;
+            }
+
+            // Serialize against concurrent reserve_blobs, mark-epoch release protection, and versioned rewrites.
+            let delete_outcome =
+                self.registry
+                    .delete_if_unreserved_for_mark(&id, mark_epoch, || {
+                        self.store
+                            .delete(&id, meta.version_id.as_deref())
+                            .map_err(RegistryError::Blob)
+                    });
+
+            match delete_outcome {
+                Ok(None) => {
+                    // Reserved concurrently just before delete.
+                    skipped_reserved_count += 1;
+                }
+                Ok(Some(true)) => {
+                    deleted_count += 1;
+                    deleted_bytes = deleted_bytes.saturating_add(meta.size);
+                }
+                Ok(Some(false)) => {
+                    // Already absent.
+                }
+                Err(RegistryError::Blob(BlobError::VersionMismatch { .. })) => {
+                    // Rewritten/refreshed concurrently between list and delete: preserve!
+                    skipped_version_race_count += 1;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+
+        // Detect any marked data (or unrecorded) blobs missing from the store listing.
+        let mut dangling_refs = mark.dangling_refs.clone();
+        for (&id, &parent) in &mark.parent_of {
+            if !present_ids.contains(&id) && !mark.dangling_ids.contains(&id) {
+                let reason = if id.tag.class() == BlobClass::Index {
+                    DanglingReason::MissingIndexBlob
+                } else {
+                    DanglingReason::MissingDataBlob
+                };
+                dangling_refs.push(DanglingRef {
+                    parent,
+                    missing: id,
+                    reason,
+                });
+            }
+        }
+        sort_dangling_refs(&mut dangling_refs);
+
+        Ok(GcReport {
+            mark_start_ms: mark.mark_start_ms,
+            root_count: mark.root_count,
+            marked_count: mark.marked.len(),
+            scanned_count,
+            deleted_count,
+            deleted_bytes,
+            skipped_fresh_count,
+            skipped_reserved_count,
+            skipped_version_race_count,
+            dangling_refs,
+        })
+    }
+
+    /// Run a complete fail-closed mark-and-sweep cycle.
+    pub fn collect(&self) -> Result<GcReport, RegistryError> {
+        let mark = self.mark()?;
+        self.sweep(&mark)
+    }
+}
+
+/// Verify that every blob reachable from `roots` (transitively across `IndexEnvelope` refs)
+/// currently exists in `store`. Returns a sorted list of any broken/missing references.
+pub fn verify_reachable_closure<S: BlobStore + ?Sized>(
+    store: &S,
+    roots: &[BlobId],
+) -> Result<Vec<DanglingRef>, RegistryError> {
+    let mut visited = HashSet::new();
+    let mut queue = VecDeque::new();
+    let mut dangling = Vec::new();
+
+    for &root in roots {
+        if visited.insert(root) {
+            queue.push_back((None, root));
+        }
+    }
+
+    while let Some((parent, id)) = queue.pop_front() {
+        match id.tag.class() {
+            BlobClass::Index => match store.get(&id) {
+                Ok(raw) => match IndexEnvelope::parse_refs(&raw) {
+                    Ok((_kind, refs)) => {
+                        for child in refs {
+                            if visited.insert(child) {
+                                queue.push_back((Some(id), child));
+                            }
+                        }
+                    }
+                    Err(err) => dangling.push(DanglingRef {
+                        parent,
+                        missing: id,
+                        reason: DanglingReason::InvalidIndexEnvelope(err.to_string()),
+                    }),
+                },
+                Err(BlobError::NotFound(_)) => dangling.push(DanglingRef {
+                    parent,
+                    missing: id,
+                    reason: DanglingReason::MissingIndexBlob,
+                }),
+                Err(err) => return Err(RegistryError::Blob(err)),
+            },
+            BlobClass::Data => match store.head(&id)? {
+                Some(_) => {}
+                None => dangling.push(DanglingRef {
+                    parent,
+                    missing: id,
+                    reason: DanglingReason::MissingDataBlob,
+                }),
+            },
+        }
+    }
+
+    sort_dangling_refs(&mut dangling);
+    Ok(dangling)
+}
+
+fn sort_dangling_refs(refs: &mut [DanglingRef]) {
+    refs.sort_by_key(|r| (r.missing, r.parent));
+}
