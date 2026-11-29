@@ -1049,10 +1049,16 @@ fn start_real_components(
         .arg(&api_state)
         .arg("--addr-file")
         .arg(&api_addr_file);
-    match opts.api_key {
-        Some(ref key) => api_cmd.env("RVISOR_API_KEY", key),
-        None => api_cmd.env_remove("RVISOR_API_KEY"),
-    };
+    api_cmd.env_remove("RVISOR_API_KEY");
+    if let Some(ref path) = opts.api_key_file {
+        api_cmd
+            .arg("--api-key-file")
+            .arg(fs::canonicalize(path).unwrap_or_else(|_| path.clone()));
+    } else if let Some(ref key) = opts.api_key {
+        api_cmd.env("RVISOR_API_KEY", key);
+    } else if !opts.bind_host.is_loopback() {
+        api_cmd.arg("--allow-unauthenticated");
+    }
     let mut api_child = ChildGuard::spawn(&mut api_cmd, "rvisor-infra-api")?;
     let bound_api_addr = wait_for_addr_or_stdout(
         &api_addr_file,

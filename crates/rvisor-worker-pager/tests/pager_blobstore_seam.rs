@@ -254,7 +254,8 @@ fn extent_tree_snapshot_manifest_blob_profile_and_family_overlay_over_pager_clie
         &profile,
         1024 * 1024,
     )
-    .expect("build hot hint");
+    .expect("build hot hint")
+    .expect("non-empty hot set");
 
     // 4. Restore the delta snapshot through a real PagerDaemon + PagerClientBlobStore (for
     //    shared base blobs) combined with FamilyOverlayStore (for family 42 delta blobs)!

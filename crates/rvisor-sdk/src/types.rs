@@ -171,6 +171,7 @@ pub const fn job_tier_str(tier: JobTier) -> &'static str {
     match tier {
         JobTier::OnDemand => "on-demand",
         JobTier::Spot => "spot",
+        JobTier::Batch => "batch",
     }
 }
 
@@ -179,8 +180,9 @@ pub fn parse_job_tier(s: &str) -> Result<JobTier> {
     match s.trim().to_ascii_lowercase().as_str() {
         "on-demand" => Ok(JobTier::OnDemand),
         "spot" => Ok(JobTier::Spot),
+        "batch" => Ok(JobTier::Batch),
         other => Err(Error::InvalidInput(format!(
-            "invalid tier `{other}`: expected `on-demand` or `spot`"
+            "invalid tier `{other}`: expected `on-demand`, `spot` or `batch`"
         ))),
     }
 }
