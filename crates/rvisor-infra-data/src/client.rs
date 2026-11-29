@@ -8,6 +8,8 @@ use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::Duration;
 
+use rvisor_blob::BlobId;
+
 use crate::error::{DataError, StatusCode};
 use crate::proto::{
     BinReader, BinWriter, CounterCasResp, CounterDeltaSlot, CreateOrOpenReq, CreateOrOpenResp,
@@ -361,6 +363,48 @@ impl DataClient {
         }
         r.finish()?;
         Ok(items)
+    }
+
+    /// One `BlobRoots` page: the server's live spilled blob ids above `after`, ascending, and
+    /// whether none remain past them. `limit == 0` asks for the server maximum.
+    pub fn blob_roots_page(
+        &mut self,
+        after: BlobId,
+        limit: u32,
+    ) -> Result<(Vec<BlobId>, bool), DataError> {
+        self.req_buf.clear();
+        self.req_buf.write_raw(&after.to_bytes());
+        self.req_buf.write_u32(limit);
+        self.call_unary(Opcode::BlobRoots, 0)?;
+        let mut r = BinReader::new(&self.resp_buf);
+        let done = r.read_bool_u8("done")?;
+        let count = r.read_checked_count(BlobId::WIRE_LEN)?;
+        let mut ids = Vec::with_capacity(count);
+        for _ in 0..count {
+            ids.push(r.read_blob_id()?);
+        }
+        r.finish()?;
+        Ok((ids, done))
+    }
+
+    /// Every spilled blob id the server's state references, read page by page on this connection.
+    pub fn blob_roots(&mut self) -> Result<Vec<BlobId>, DataError> {
+        let mut all = Vec::new();
+        let mut after = BlobId::ZERO;
+        loop {
+            let (ids, done) = self.blob_roots_page(after, 0)?;
+            if done {
+                all.extend(ids);
+                return Ok(all);
+            }
+            let Some(&last) = ids.last() else {
+                return Err(DataError::InvalidFrame(
+                    "BlobRoots page is empty but not done".into(),
+                ));
+            };
+            after = last;
+            all.extend(ids);
+        }
     }
 
     pub fn cancel_stream(&mut self, target_stream_id: u64) -> Result<bool, DataError> {

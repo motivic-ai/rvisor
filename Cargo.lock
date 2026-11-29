@@ -1020,6 +1020,7 @@ version = "0.1.0"
 dependencies = [
  "rvisor-blob",
  "rvisor-infra-log",
+ "rvisor-infra-registry",
  "rvisor-lease",
  "rvisor-protocol",
  "rvisor-rpc",

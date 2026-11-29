@@ -48,6 +48,7 @@ rvisor-infra-log = { path = "crates/rvisor-infra-log" }
 rvisor-infra-membership = { path = "crates/rvisor-infra-membership" }
 rvisor-infra-scheduler = { path = "crates/rvisor-infra-scheduler" }
 rvisor-infra-data = { path = "crates/rvisor-infra-data" }
+rvisor-infra-registry = { path = "crates/rvisor-infra-registry" }
 
 # Shared tier
 rvisor-protocol = { path = "crates/rvisor-protocol" }

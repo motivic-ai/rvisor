@@ -86,6 +86,9 @@ Shared contract between `rvisor-infra-data` (Rust server/client), `rvisor-worker
 - `0x0009` `CancelStream`:
   - Req: `target_stream_id: u64`
   - Resp: `cancelled: u8`
+- `0x000A` `BlobRoots` (section 8):
+  - Req: `after: blob_id` (33 bytes: `tag: u8, digest: [u8; 32]`; all zero = from the start), `limit: u32` (`0` or more than `65536` = `65536`)
+  - Resp: `done: u8, count: u32` + `count * blob_id`, ascending, every one greater than `after`; `done = 1` when nothing above the last one remains
 
 ### Ring (`0x01xx`)
 - `0x0101` `RingAppend`:
@@ -223,3 +226,12 @@ Replication within a region runs on `rvisor_infra_log::raft` over its own `RVRF`
 - Errors: `END_STREAM.aux` carries the `RVRP` status (`InvalidFrame`/`InvalidArgument` → `InvalidArgument`, `Unauthorized` → `PermissionDenied`, `Timeout` → `DeadlineExceeded`, `InternalError` → `Internal`, the others by name, domain codes `256..=266`); `details` carries the section 3 error payload unchanged.
 - Single frame only: a unary call opened without `FLAG_HALF_CLOSE` (request body in later `DATA` frames) is rejected with `InvalidArgument`. `RvrpServer` would run it on its own thread, outside the connection's order and `CancelStream` scope.
 - Ordering: a connection executes its calls in order. Calls that may block run on a per-connection worker; once one is queued, later calls on that connection queue behind it, so replies also arrive in order.
+
+## 8. Blob GC roots (`BlobRoots`)
+
+A value larger than `--blob-spill-threshold` is written to the blob store (`--blob-dir`) and the state keeps its id. A collector that sweeps that store, such as the registry's `GarbageCollector`, must treat those ids as roots. `BlobRoots` lists them: the ids that Dict values, Ring and Queue entries (queued and in flight) and Future results reference in this server's state at the moment the page is built.
+
+- Paging: the collector starts from `after` = all zero, then sends the last id of each page until `done = 1`. Pages are built independently. An id that stays referenced the whole time appears exactly once; an id that is dropped or first referenced during the walk may or may not appear.
+- New blobs: a value is written to the store before the state references it (and, for durable writes, before the WAL record naming it is committed), so a walk may miss a blob that is in the store. The collector must spare blobs younger than its grace period, as the registry's `GcConfig::grace_period_g_ms` does, and that period must exceed the longest time from a blob write to the reference being applied. A store write of an existing id refreshes its timestamp, so a value that reuses an old blob is fresh too.
+- Failure: a collector that cannot finish the walk on every member must not delete anything.
+- Raft: `BlobRoots` is not leader-checked. Every member answers from its own applied state, so the collector asks every member that writes to the store and takes the union. A member that is behind lists the blobs its state still references, which its `FLAG_STALE_OK` reads need. Raft entries and snapshots carry spilled values inline, and a member writes each value to the store again when it applies one, so anything it references after catching up or restarting is fresh.
