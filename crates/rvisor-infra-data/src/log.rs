@@ -66,7 +66,7 @@ pub enum DurabilityMode {
 
 /// How concurrent durable writers share one `fdatasync` in
 /// [`DurabilityMode::WalFdatasyncGroupCommit`]. [`LocalWalDataLog::open`] reads it from
-/// `RVISOR_DATA_WAL_COMMIT` (`leader`, `relay`, `hybrid`, `thread`) so benchmarks can compare
+/// `RVISOR_DATA_WAL_COMMIT` (`leader`, `patient`, `relay`, `hybrid`, `thread`) so benchmarks can compare
 /// them in one build.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
 pub enum WalCommitter {
@@ -74,10 +74,13 @@ pub enum WalCommitter {
     /// arrive meanwhile wait, and one of them leads the next batch. No thread.
     #[default]
     Leader,
+    /// `Leader`, but a batch held open for more writers waits up to `HARD_COALESCE_CAP` as
+    /// `Thread` does, not at most as long as the last sync took. No thread.
+    Patient,
     /// `Leader`, but a leader that finds records queued when its sync completes leads
     /// `RELAY_ROUNDS` more batches before returning. No thread.
     Relay,
-    /// `Leader` while writers are alone; when records are queued as a sync completes, a helper
+    /// `Patient` while writers are alone; when records are queued as a sync completes, a helper
     /// thread leads the batches that follow until a sync completes with nothing queued. The
     /// thread starts on first need and exits after `HELPER_IDLE` without work.
     Hybrid,
@@ -87,12 +90,19 @@ pub enum WalCommitter {
 
 impl WalCommitter {
     /// Every committer, in the order benchmarks run them.
-    pub const ALL: [Self; 4] = [Self::Leader, Self::Relay, Self::Hybrid, Self::Thread];
+    pub const ALL: [Self; 5] = [
+        Self::Leader,
+        Self::Patient,
+        Self::Relay,
+        Self::Hybrid,
+        Self::Thread,
+    ];
 
     /// The `RVISOR_DATA_WAL_COMMIT` value that selects this committer.
     pub fn name(self) -> &'static str {
         match self {
             Self::Leader => "leader",
+            Self::Patient => "patient",
             Self::Relay => "relay",
             Self::Hybrid => "hybrid",
             Self::Thread => "thread",
@@ -138,6 +148,17 @@ pub struct CommitStats {
 
 fn nanos(d: Duration) -> u64 {
     u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)
+}
+
+/// `write` + `fdatasync`, then any extra latency [`LocalWalDataLog::set_bench_sync_delay`] set.
+fn write_and_sync(file: &mut File, buf: &[u8], extra_ns: &AtomicU64) -> std::io::Result<()> {
+    file.write_all(buf)?;
+    file.sync_data()?;
+    let extra = extra_ns.load(Ordering::Relaxed);
+    if extra > 0 {
+        std::thread::sleep(Duration::from_nanos(extra));
+    }
+    Ok(())
 }
 
 /// Single committed entry in a [`DataLog`].
@@ -450,6 +471,7 @@ struct GroupCommitHandle {
     helper: Mutex<Option<JoinHandle<()>>>,
     io: Mutex<LeaderIo>,
     synced_seq_atomic: AtomicU64,
+    extra_sync_ns: AtomicU64,
     #[cfg(test)]
     panic_in_lead: std::sync::atomic::AtomicBool,
 }
@@ -494,6 +516,7 @@ impl GroupCommitHandle {
                 stats: CommitStats::default(),
             }),
             synced_seq_atomic: AtomicU64::new(0),
+            extra_sync_ns: AtomicU64::new(0),
             #[cfg(test)]
             panic_in_lead: std::sync::atomic::AtomicBool::new(false),
         }
@@ -612,7 +635,10 @@ impl GroupCommitHandle {
             s.leading = true;
             drop(s);
             let unwind = LeaderUnwind(self);
-            let (mut led_seq, mut keep) = self.lead(self.committer != WalCommitter::Leader);
+            let (mut led_seq, mut keep) = self.lead(matches!(
+                self.committer,
+                WalCommitter::Relay | WalCommitter::Hybrid
+            ));
             match self.committer {
                 WalCommitter::Relay => {
                     for round in 1..=RELAY_ROUNDS {
@@ -756,10 +782,7 @@ impl GroupCommitHandle {
                 panic!("injected leader panic");
             }
             let started = Instant::now();
-            let res = io
-                .file
-                .write_all(&io.buf)
-                .and_then(|()| io.file.sync_data());
+            let res = write_and_sync(&mut io.file, &io.buf, &self.extra_sync_ns);
             io.last_sync = started.elapsed();
             io.stats.syncs += 1;
             io.stats.records += seq - io.led_seq;
@@ -807,7 +830,8 @@ impl GroupCommitHandle {
 
     /// Hold the batch open for bounded settle/idle windows while recent batches show more
     /// concurrent writers than are queued, so split waves share one `fdatasync`. Never waits
-    /// longer than the last sync took: past that, a second sync is cheaper than the wait.
+    /// longer than the last sync took (past that, a second sync is cheaper than the wait),
+    /// unless the committer is patient.
     fn coalesce<'a>(
         &self,
         mut q: MutexGuard<'a, PendingWrites>,
@@ -815,7 +839,11 @@ impl GroupCommitHandle {
         last_sync: Duration,
     ) -> MutexGuard<'a, PendingWrites> {
         let now = Instant::now();
-        let hard_deadline = now + HARD_COALESCE_CAP.min(last_sync);
+        let cap = match self.committer {
+            WalCommitter::Patient | WalCommitter::Hybrid => HARD_COALESCE_CAP,
+            _ => HARD_COALESCE_CAP.min(last_sync),
+        };
+        let hard_deadline = now + cap;
         let mut idle_deadline = now + INITIAL_SETTLE_WAIT;
         let mut seen = q.writers;
         q.leader_waiting = true;
@@ -1234,6 +1262,19 @@ impl LocalWalDataLog {
     /// Group-commit counters since open (`None` in the other modes).
     pub fn commit_stats(&self) -> Option<CommitStats> {
         self.group_commit.as_ref().map(Committer::stats)
+    }
+
+    /// Benchmarks only: sleep `delay` after every group-commit `fdatasync`, to stand in for a
+    /// slower disk on one that syncs for free (tmpfs).
+    #[doc(hidden)]
+    pub fn set_bench_sync_delay(&self, delay: Duration) {
+        if let Some(c) = &self.group_commit {
+            let ns = match c {
+                Committer::Inline(gc) => &gc.extra_sync_ns,
+                Committer::Thread(t) => t.extra_sync_ns(),
+            };
+            ns.store(nanos(delay), Ordering::Relaxed);
+        }
     }
 }
 

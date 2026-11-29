@@ -4,7 +4,6 @@
 //! synced before the log was poisoned stays `Ok`, and an unissued token is an error.
 
 use std::fs::File;
-use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
@@ -13,7 +12,7 @@ use std::time::Instant;
 use super::{
     COALESCE_FLUSH_BYTES, CommitStats, HARD_COALESCE_CAP, IDLE_GAP_WAIT, INITIAL_SETTLE_WAIT,
     REC_KIND_ENTRY, WAL_RECORD_HEADER_LEN, encode_record_header, encode_record_header_parts, lock,
-    nanos,
+    nanos, write_and_sync,
 };
 use crate::error::DataError;
 
@@ -53,6 +52,7 @@ struct GroupCommitShared {
     synced_seq_atomic: AtomicU64,
     poisoned_atomic: AtomicBool,
     stats: Mutex<CommitStats>,
+    extra_sync_ns: AtomicU64,
     #[cfg(test)]
     panic_in_commit: AtomicBool,
 }
@@ -112,6 +112,7 @@ impl ThreadGroupCommit {
             }),
             synced_cv: Condvar::new(),
             synced_seq_atomic: AtomicU64::new(0),
+            extra_sync_ns: AtomicU64::new(0),
             poisoned_atomic: AtomicBool::new(false),
             stats: Mutex::new(CommitStats::default()),
             #[cfg(test)]
@@ -256,7 +257,7 @@ impl ThreadGroupCommit {
                             panic!("injected committer panic");
                         }
                         let started = Instant::now();
-                        let res = file.write_all(&local_buf).and_then(|()| file.sync_data());
+                        let res = write_and_sync(&mut file, &local_buf, &bg.extra_sync_ns);
                         let sync_ns = nanos(started.elapsed());
                         recent_enqueues = [recent_enqueues[1], batch_enqueues];
 
@@ -593,6 +594,10 @@ impl ThreadGroupCommit {
             q.paused = false;
         }
         self.shared.commit_cv.notify_one();
+    }
+
+    pub(super) fn extra_sync_ns(&self) -> &AtomicU64 {
+        &self.shared.extra_sync_ns
     }
 
     pub(super) fn stats(&self) -> CommitStats {

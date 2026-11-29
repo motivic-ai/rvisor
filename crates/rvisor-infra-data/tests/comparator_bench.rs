@@ -19,17 +19,19 @@ use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Barrier;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use rvisor_blob::MemoryStore;
 use rvisor_infra_data::proto::{
     BinReader, BinWriter, FrameHeader, decode_error_payload, read_raw_frame, write_frame,
 };
 use rvisor_infra_data::{
-    Consistency, CreateOrOpenReq, DataClient, FLAG_DURABLE, LockMode, OBJ_FLAG_SINGLE_READER,
-    ObjectKind, Opcode, StatusCode,
+    BoundAddress, CommitStats, Consistency, CreateOrOpenReq, DataClient, DataServer, DataService,
+    DataServiceConfig, DurabilityMode, FLAG_DURABLE, ListenEndpoint, LocalWalDataLog, LockMode,
+    OBJ_FLAG_SINGLE_READER, ObjectKind, Opcode, StatusCode, SystemClock, WalCommitter,
 };
 
 const IO_BUF_CAP: usize = 256 * 1024;
@@ -145,6 +147,8 @@ enum RvisorMode {
     Memory,
     Buffered,
     Fdatasync,
+    /// `fdatasync` with the group committer named in `RVISOR_DATA_WAL_COMMIT`.
+    FdatasyncWith(WalCommitter),
 }
 
 impl RvisorMode {
@@ -152,7 +156,7 @@ impl RvisorMode {
         match self {
             Self::Memory => "memory",
             Self::Buffered => "buffered",
-            Self::Fdatasync => "fdatasync",
+            Self::Fdatasync | Self::FdatasyncWith(_) => "fdatasync",
         }
     }
 }
@@ -185,6 +189,10 @@ impl RvisorServerGuard {
             fs::create_dir_all(&state_dir).expect("create rvisor state dir");
             cmd.args(["--state-dir", state_dir.to_str().expect("utf8 state dir")]);
         }
+        match mode {
+            RvisorMode::FdatasyncWith(c) => cmd.env("RVISOR_DATA_WAL_COMMIT", c.name()),
+            _ => cmd.env_remove("RVISOR_DATA_WAL_COMMIT"),
+        };
         cmd.stdin(Stdio::null()).stdout(stdout).stderr(stderr);
 
         let mut child = ChildGuard::new(cmd.spawn().expect("spawn rvisor"));
@@ -3280,6 +3288,134 @@ fn bench_4_ring_and_queue_vs_nats() {
 // Benchmark 5: durable write rows only, rvisor WAL against Valkey appendfsync=always
 // ============================================================================
 
+const BENCH_5_ROWS: usize = 5;
+const BENCH_5_CONNS: [usize; 3] = [1, 4, 16];
+
+/// `(ops per client for P=1 rows, waves for P=16, 64-key batches, lock cycles)`.
+fn bench_5_sizes(conns: usize) -> (usize, usize, usize, usize) {
+    match conns {
+        1 => (2_000, 300, 300, 500),
+        4 => (1_000, 200, 250, 300),
+        _ => (600, 150, 200, 150),
+    }
+}
+
+fn bench_5_trial() -> usize {
+    env::var("RVISOR_BENCH_TRIAL")
+        .ok()
+        .and_then(|t| t.parse().ok())
+        .unwrap_or(0)
+}
+
+fn create_bench_5_objects(addr: SocketAddr) -> (u64, u64) {
+    let mut c = connect_rvisor(addr);
+    let cnt = c
+        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Counter, "bench", "c5"))
+        .expect("create counter")
+        .object_id;
+    let dict = c
+        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Dict, "bench", "d5"))
+        .expect("create dict")
+        .object_id;
+    (cnt, dict)
+}
+
+/// Run `row` of bench 5 against an rvisor server; returns `(row name, unit, result, latency
+/// label)`.
+fn bench_5_rvisor_row(
+    row: usize,
+    conns: usize,
+    addr: SocketAddr,
+    (cnt, dict): (u64, u64),
+    lock_tag: &str,
+) -> (String, &'static str, BenchResult, &'static str) {
+    let (p1, p16, batches, cycles) = bench_5_sizes(conns);
+    match row {
+        0 => (
+            format!("CounterAdd {conns}c P=1 "),
+            "ops/s",
+            bench_rvisor_counter(addr, cnt, conns, 1, true, p1, p1 / 10),
+            "op",
+        ),
+        1 => (
+            format!("CounterAdd {conns}c P=16"),
+            "ops/s",
+            bench_rvisor_counter(addr, cnt, conns, 16, true, p16, p16 / 10),
+            "wave",
+        ),
+        2 => (
+            format!("DictPut    {conns}c P=1 "),
+            "ops/s",
+            bench_rvisor_dict_single(addr, dict, conns, 1, 64, true, false, p1, p1 / 10),
+            "op",
+        ),
+        3 => (
+            format!("DictPut    {conns}c B=64"),
+            "keys/s",
+            bench_rvisor_dict_batch(
+                addr,
+                dict,
+                conns,
+                64,
+                64,
+                true,
+                false,
+                batches,
+                batches / 10,
+            ),
+            "batch",
+        ),
+        _ => (
+            format!("Lock       {conns}c     "),
+            "cyc/s",
+            bench_rvisor_lock_cycles(addr, lock_tag, conns, cycles, cycles / 10),
+            "cycle",
+        ),
+    }
+}
+
+fn bench_5_valkey_row(
+    row: usize,
+    conns: usize,
+    addr: SocketAddr,
+) -> (String, &'static str, BenchResult, &'static str) {
+    let (p1, p16, batches, cycles) = bench_5_sizes(conns);
+    match row {
+        0 => (
+            format!("INCRBY     {conns}c P=1 "),
+            "ops/s",
+            bench_valkey_incrby(addr, b"c5", conns, 1, p1, p1 / 10),
+            "op",
+        ),
+        1 => (
+            format!("INCRBY     {conns}c P=16"),
+            "ops/s",
+            bench_valkey_incrby(addr, b"c5", conns, 16, p16, p16 / 10),
+            "wave",
+        ),
+        2 => (
+            format!("SET        {conns}c P=1 "),
+            "ops/s",
+            bench_valkey_single(addr, conns, 1, 64, false, p1, p1 / 10),
+            "op",
+        ),
+        3 => (
+            format!("MSET       {conns}c B=64"),
+            "keys/s",
+            bench_valkey_mset_mget(addr, conns, 64, 64, false, batches, batches / 10),
+            "batch",
+        ),
+        _ => (
+            format!("Lock       {conns}c     "),
+            "cyc/s",
+            bench_valkey_lock_cycles(addr, &format!("c5-{conns}c"), conns, cycles, cycles / 10),
+            "cycle",
+        ),
+    }
+}
+
+/// Every durable write row, with each WAL group committer (`RVISOR_DATA_WAL_COMMIT`) in its
+/// own server process, against Valkey `appendfsync=always`.
 #[test]
 #[ignore = "benchmark: requires valkey-server"]
 fn bench_5_durable_writes() {
@@ -3289,182 +3425,147 @@ fn bench_5_durable_writes() {
         );
         return;
     };
-    let rvisor = [
-        (
-            "rvisor WAL buffered ",
-            RvisorServerGuard::spawn("c5-buf", RvisorMode::Buffered),
-        ),
-        (
-            "rvisor WAL fdatasync",
-            RvisorServerGuard::spawn("c5-fsync", RvisorMode::Fdatasync),
-        ),
-    ];
+    let mut rvisor = vec![(
+        "rvisor WAL buffered".to_string(),
+        RvisorServerGuard::spawn("c5-buf", RvisorMode::Buffered),
+    )];
+    for c in WalCommitter::ALL {
+        rvisor.push((
+            format!("rvisor fsync {}", c.name()),
+            RvisorServerGuard::spawn(&format!("c5-{}", c.name()), RvisorMode::FdatasyncWith(c)),
+        ));
+    }
     let vk = ValkeyServerGuard::spawn(&valkey_bin, "c5-aof", ValkeyMode::AofAlways);
     let ids: Vec<(u64, u64)> = rvisor
         .iter()
-        .map(|(_, srv)| {
-            let mut c = connect_rvisor(srv.addr());
-            let cnt = c
-                .create_or_open(&CreateOrOpenReq::named(ObjectKind::Counter, "bench", "c5"))
-                .expect("create counter")
-                .object_id;
-            let dict = c
-                .create_or_open(&CreateOrOpenReq::named(ObjectKind::Dict, "bench", "d5"))
-                .expect("create dict")
-                .object_id;
-            (cnt, dict)
-        })
+        .map(|(_, srv)| create_bench_5_objects(srv.addr()))
         .collect();
     let vk_label = "valkey appendfsync=always";
-    let trial: usize = env::var("RVISOR_BENCH_TRIAL")
-        .ok()
-        .and_then(|t| t.parse().ok())
-        .unwrap_or(0);
+    let trial = bench_5_trial();
     let servers = rvisor.len() + 1;
     let mut rows_run = trial;
-    let mut order = || {
-        let first = rows_run % servers;
-        rows_run += 1;
-        (0..servers).map(move |i| (first + i) % servers)
-    };
 
     println!(
-        "\n=== [5] Durable writes: rvisor WAL buffered and fdatasync vs Valkey appendfsync=always ==="
+        "\n=== [5] Durable writes: rvisor WAL buffered and fdatasync per group committer vs Valkey appendfsync=always ==="
     );
     println!("(server order rotates one place per row, starting at RVISOR_BENCH_TRIAL={trial})");
-    for conns in [1usize, 16] {
-        let (p1, p16, batches, cycles) = if conns == 1 {
-            (2_000, 300, 300, 500)
-        } else {
-            (600, 150, 200, 150)
-        };
+    for conns in BENCH_5_CONNS {
         println!("\n--- [5] {conns} client(s) ---");
-        for i in order() {
-            if let Some(((label, srv), &(cnt, _))) = rvisor.get(i).zip(ids.get(i)) {
-                let r = bench_rvisor_counter(srv.addr(), cnt, conns, 1, true, p1, p1 / 10);
-                print_kv_row(
-                    &format!("CounterAdd {conns}c P=1   {label}"),
-                    "ops/s",
-                    r,
-                    "op",
-                );
-            } else {
-                let v = bench_valkey_incrby(vk.addr(), b"c5", conns, 1, p1, p1 / 10);
-                print_kv_row(
-                    &format!("INCRBY     {conns}c P=1   {vk_label}"),
-                    "ops/s",
-                    v,
-                    "op",
-                );
-            }
-        }
-
-        for i in order() {
-            if let Some(((label, srv), &(cnt, _))) = rvisor.get(i).zip(ids.get(i)) {
-                let r = bench_rvisor_counter(srv.addr(), cnt, conns, 16, true, p16, p16 / 10);
-                print_kv_row(
-                    &format!("CounterAdd {conns}c P=16  {label}"),
-                    "ops/s",
-                    r,
-                    "wave",
-                );
-            } else {
-                let v = bench_valkey_incrby(vk.addr(), b"c5", conns, 16, p16, p16 / 10);
-                print_kv_row(
-                    &format!("INCRBY     {conns}c P=16  {vk_label}"),
-                    "ops/s",
-                    v,
-                    "wave",
-                );
-            }
-        }
-
-        for i in order() {
-            if let Some(((label, srv), &(_, dict))) = rvisor.get(i).zip(ids.get(i)) {
-                let r = bench_rvisor_dict_single(
-                    srv.addr(),
-                    dict,
-                    conns,
-                    1,
-                    64,
-                    true,
-                    false,
-                    p1,
-                    p1 / 10,
-                );
-                print_kv_row(
-                    &format!("DictPut    {conns}c P=1   {label}"),
-                    "ops/s",
-                    r,
-                    "op",
-                );
-            } else {
-                let v = bench_valkey_single(vk.addr(), conns, 1, 64, false, p1, p1 / 10);
-                print_kv_row(
-                    &format!("SET        {conns}c P=1   {vk_label}"),
-                    "ops/s",
-                    v,
-                    "op",
-                );
-            }
-        }
-
-        for i in order() {
-            if let Some(((label, srv), &(_, dict))) = rvisor.get(i).zip(ids.get(i)) {
-                let r = bench_rvisor_dict_batch(
-                    srv.addr(),
-                    dict,
-                    conns,
-                    64,
-                    64,
-                    true,
-                    false,
-                    batches,
-                    batches / 10,
-                );
-                print_kv_row(
-                    &format!("DictPut    {conns}c B=64  {label}"),
-                    "keys/s",
-                    r,
-                    "batch",
-                );
-            } else {
-                let v =
-                    bench_valkey_mset_mget(vk.addr(), conns, 64, 64, false, batches, batches / 10);
-                print_kv_row(
-                    &format!("MSET       {conns}c B=64  {vk_label}"),
-                    "keys/s",
-                    v,
-                    "batch",
-                );
-            }
-        }
-
-        for i in order() {
-            if let Some((label, srv)) = rvisor.get(i) {
-                let tag = format!("c5-{i}-{conns}c");
-                let r = bench_rvisor_lock_cycles(srv.addr(), &tag, conns, cycles, cycles / 10);
-                print_kv_row(
-                    &format!("Lock       {conns}c       {label}"),
-                    "cyc/s",
-                    r,
-                    "cycle",
-                );
-            } else {
-                let v = bench_valkey_lock_cycles(
-                    vk.addr(),
-                    &format!("c5-{conns}c"),
-                    conns,
-                    cycles,
-                    cycles / 10,
-                );
-                print_kv_row(
-                    &format!("Lock       {conns}c       {vk_label}"),
-                    "cyc/s",
-                    v,
-                    "cycle",
-                );
+        for row in 0..BENCH_5_ROWS {
+            let first = rows_run % servers;
+            rows_run += 1;
+            for i in (0..servers).map(|i| (first + i) % servers) {
+                let (name, unit, res, lat, label) = match rvisor.get(i) {
+                    Some((label, srv)) => {
+                        let tag = format!("c5-{i}-{conns}c");
+                        let (name, unit, res, lat) =
+                            bench_5_rvisor_row(row, conns, srv.addr(), ids[i], &tag);
+                        (name, unit, res, lat, label.as_str())
+                    }
+                    None => {
+                        let (name, unit, res, lat) = bench_5_valkey_row(row, conns, vk.addr());
+                        (name, unit, res, lat, vk_label)
+                    }
+                };
+                print_kv_row(&format!("{name}  {label}"), unit, res, lat);
             }
         }
     }
+}
+
+/// Group-commit counters per committer and bench 5 row. Each committer runs in an in-process
+/// server (client and server threads share the process, unlike `bench_5_durable_writes`), so
+/// read the throughput columns there and the counters here. Counts include each row's warm-up.
+#[test]
+#[ignore = "benchmark: group-commit counters"]
+fn bench_5_commit_counters() {
+    let extra_sync_us: u64 = env::var("RVISOR_BENCH_SYNC_DELAY_US")
+        .ok()
+        .and_then(|t| t.parse().ok())
+        .unwrap_or(0);
+    let servers: Vec<_> = WalCommitter::ALL
+        .into_iter()
+        .map(|c| {
+            let tmp = TempDirGuard::new(&format!("c5-counters-{}", c.name()));
+            let log = Arc::new(
+                LocalWalDataLog::open_with_committer(
+                    tmp.path(),
+                    DurabilityMode::WalFdatasyncGroupCommit,
+                    c,
+                )
+                .expect("open WAL"),
+            );
+            log.set_bench_sync_delay(Duration::from_micros(extra_sync_us));
+            let svc = Arc::new(
+                DataService::open(
+                    DataServiceConfig::default(),
+                    log.clone(),
+                    Arc::new(MemoryStore::new()),
+                    Arc::new(SystemClock::new()),
+                )
+                .expect("open service"),
+            );
+            let handle = DataServer::bind(ListenEndpoint::Tcp("127.0.0.1:0".into()), svc)
+                .expect("bind server")
+                .spawn();
+            let BoundAddress::Tcp(addr) = handle.bound_addr() else {
+                unreachable!("bound a TCP listener")
+            };
+            let addr = *addr;
+            let ids = create_bench_5_objects(addr);
+            (c, log, handle, addr, ids, tmp)
+        })
+        .collect();
+    let trial = bench_5_trial();
+    let mut rows_run = trial;
+    println!(
+        "\n=== [5] Group-commit counters per committer (in-process servers, RVISOR_BENCH_SYNC_DELAY_US={extra_sync_us} after each fdatasync) ==="
+    );
+    println!("(committer order rotates one place per row, starting at RVISOR_BENCH_TRIAL={trial})");
+    println!(
+        "(syncs per second of the whole row, warm-up included; per sync: records, writers, write+fdatasync us; coalesce: share of syncs that waited, mean wait; gap: share of syncs that found records queued at the previous completion, mean time to start; wake: mean time from a sync's completion to each waiter it covered running)"
+    );
+    for conns in BENCH_5_CONNS {
+        println!("\n--- [5] {conns} client(s) ---");
+        for row in 0..BENCH_5_ROWS {
+            let first = rows_run % servers.len();
+            rows_run += 1;
+            for i in (0..servers.len()).map(|i| (first + i) % servers.len()) {
+                let (c, log, _, addr, ids, _) = &servers[i];
+                let before = log.commit_stats().expect("group commit");
+                let t0 = Instant::now();
+                let tag = format!("c5-{conns}c-{row}");
+                let (name, unit, res, lat) = bench_5_rvisor_row(row, conns, *addr, *ids, &tag);
+                let secs = t0.elapsed().as_secs_f64();
+                let st = log.commit_stats().expect("group commit");
+                print_kv_row(&format!("{name}  {}", c.name()), unit, res, lat);
+                print_commit_counters(&before, &st, secs);
+            }
+        }
+    }
+}
+
+fn print_commit_counters(before: &CommitStats, after: &CommitStats, secs: f64) {
+    let d = |f: fn(&CommitStats) -> u64| f(after) - f(before);
+    let syncs = d(|s| s.syncs).max(1) as f64;
+    let mean_us = |ns: u64, n: u64| {
+        if n == 0 {
+            0.0
+        } else {
+            ns as f64 / n as f64 / 1e3
+        }
+    };
+    let (coalesces, gaps, wakes) = (d(|s| s.coalesces), d(|s| s.gaps), d(|s| s.wakes));
+    println!(
+        "      syncs/s={:>7.0} rec/sync={:>6.2} wr/sync={:>5.2} sync={:>7.1}us coalesce={:>3.0}% {:>6.1}us gap={:>3.0}% {:>6.1}us wake={:>6.1}us",
+        syncs / secs,
+        d(|s| s.records) as f64 / syncs,
+        d(|s| s.writers) as f64 / syncs,
+        d(|s| s.sync_ns) as f64 / syncs / 1e3,
+        coalesces as f64 * 100.0 / syncs,
+        mean_us(d(|s| s.coalesce_ns), coalesces),
+        gaps as f64 * 100.0 / syncs,
+        mean_us(d(|s| s.gap_ns), gaps),
+        mean_us(d(|s| s.wake_ns), wakes),
+    );
 }
