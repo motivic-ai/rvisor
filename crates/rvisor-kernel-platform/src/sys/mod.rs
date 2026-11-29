@@ -1,0 +1,336 @@
+//! Raw Linux syscall wrappers shared by `LinuxHost` and `ptrace` backends.
+//!
+//! Architecture-specific syscall numbers and `asm!` traps live in [`aarch64`]
+//! and [`x86_64`].
+
+#![allow(dead_code)]
+
+use rvisor_kernel_abi::errno::Errno;
+use rvisor_kernel_abi::time::Timespec;
+
+#[cfg(target_arch = "aarch64")]
+mod aarch64;
+#[cfg(target_arch = "aarch64")]
+pub use aarch64::*;
+
+#[cfg(target_arch = "x86_64")]
+mod x86_64;
+#[cfg(target_arch = "x86_64")]
+pub use x86_64::*;
+
+// Common Linux constants (`uapi/linux/*.h`, identical on aarch64 and x86_64).
+pub const AT_FDCWD: isize = -100;
+pub const O_RDONLY: usize = 0;
+pub const O_CLOEXEC: usize = 0o200_0000;
+pub const MFD_CLOEXEC: usize = 0x0001;
+
+pub const WNOHANG: usize = 0x0000_0001;
+pub const WUNTRACED: usize = 0x0000_0002;
+pub const __WALL: usize = 0x4000_0000;
+
+pub const CLONE_VM: usize = 0x0000_0100;
+pub const CLONE_FS: usize = 0x0000_0200;
+pub const CLONE_FILES: usize = 0x0000_0400;
+pub const CLONE_SIGHAND: usize = 0x0000_0800;
+pub const CLONE_PTRACE: usize = 0x0000_2000;
+pub const CLONE_THREAD: usize = 0x0001_0000;
+
+pub const PR_SET_PDEATHSIG: usize = 1;
+
+pub const PTRACE_CONT: usize = 7;
+pub const PTRACE_ATTACH: usize = 16;
+pub const PTRACE_DETACH: usize = 17;
+pub const PTRACE_SYSEMU: usize = 31;
+pub const PTRACE_SYSEMU_SINGLESTEP: usize = 32;
+pub const PTRACE_SETOPTIONS: usize = 0x4200;
+pub const PTRACE_GETSIGINFO: usize = 0x4202;
+pub const PTRACE_GETREGSET: usize = 0x4204;
+pub const PTRACE_SETREGSET: usize = 0x4205;
+
+pub const PTRACE_O_TRACESYSGOOD: usize = 1;
+pub const PTRACE_O_TRACEEXIT: usize = 1 << 6;
+pub const PTRACE_O_EXITKILL: usize = 1 << 20;
+
+/// Linux `struct iovec` for `PTRACE_GETREGSET` / `PTRACE_SETREGSET`.
+#[repr(C)]
+pub struct IoVec {
+    pub iov_base: *mut u8,
+    pub iov_len: usize,
+}
+
+/// Decode a raw Linux syscall return value using Linux's `IS_ERR_VALUE` range `[-4095, -1]`.
+#[inline]
+pub fn decode_ret(ret: isize) -> Result<usize, i32> {
+    if (-4095..0).contains(&ret) {
+        Err((-ret) as i32)
+    } else {
+        Ok(ret as usize)
+    }
+}
+
+#[inline]
+pub fn getpid() -> i32 {
+    // SAFETY: `getpid` takes no arguments and never fails.
+    unsafe { syscall0(SYS_GETPID) as i32 }
+}
+
+#[inline]
+pub fn gettid() -> i32 {
+    // SAFETY: `gettid` takes no arguments and never fails.
+    unsafe { syscall0(SYS_GETTID) as i32 }
+}
+
+#[inline]
+pub fn close(fd: i32) -> Result<(), i32> {
+    // SAFETY: Closing a file descriptor is safe for the kernel ABI; caller owns `fd`.
+    decode_ret(unsafe { syscall1(SYS_CLOSE, fd as isize as usize) }).map(|_| ())
+}
+
+/// Create an anonymous memory-backed file descriptor via `memfd_create(2)`.
+pub fn memfd_create(name_nul: &[u8], flags: usize) -> Result<i32, i32> {
+    debug_assert!(name_nul.ends_with(&[0]));
+    // SAFETY: `name_nul` is NUL-terminated and valid for the duration of the syscall.
+    decode_ret(unsafe { syscall2(SYS_MEMFD_CREATE, name_nul.as_ptr() as usize, flags) })
+        .map(|fd| fd as i32)
+}
+
+pub fn ftruncate(fd: i32, len: i64) -> Result<(), i32> {
+    // SAFETY: Valid `ftruncate` syscall arguments.
+    decode_ret(unsafe { syscall2(SYS_FTRUNCATE, fd as isize as usize, len as usize) }).map(|_| ())
+}
+
+/// Map memory via `mmap(2)`.
+///
+/// # Safety
+/// Caller must ensure `addr` and `flags` (especially `MAP_FIXED`) do not corrupt
+/// active host memory.
+pub unsafe fn mmap(
+    addr: usize,
+    len: usize,
+    prot: usize,
+    flags: usize,
+    fd: i32,
+    offset: u64,
+) -> Result<usize, i32> {
+    decode_ret(unsafe {
+        syscall6(
+            SYS_MMAP,
+            addr,
+            len,
+            prot,
+            flags,
+            fd as isize as usize,
+            offset as usize,
+        )
+    })
+}
+
+/// Unmap memory via `munmap(2)`.
+///
+/// # Safety
+/// Caller must ensure `[addr, addr + len)` is no longer referenced by any Rust code.
+pub unsafe fn munmap(addr: usize, len: usize) -> Result<(), i32> {
+    decode_ret(unsafe { syscall2(SYS_MUNMAP, addr, len) }).map(|_| ())
+}
+
+/// Change memory protection via `mprotect(2)`.
+///
+/// # Safety
+/// Caller must ensure changing protection of `[addr, addr + len)` upholds Rust memory invariants.
+pub unsafe fn mprotect(addr: usize, len: usize, prot: usize) -> Result<(), i32> {
+    decode_ret(unsafe { syscall3(SYS_MPROTECT, addr, len, prot) }).map(|_| ())
+}
+
+/// Open a NUL-terminated path via `openat(2)`.
+pub fn openat(dirfd: isize, path_nul: &[u8], flags: usize, mode: usize) -> Result<i32, i32> {
+    debug_assert!(path_nul.ends_with(&[0]));
+    // SAFETY: `path_nul` is NUL-terminated and valid for the duration of the syscall.
+    decode_ret(unsafe {
+        syscall4(
+            SYS_OPENAT,
+            dirfd as usize,
+            path_nul.as_ptr() as usize,
+            flags,
+            mode,
+        )
+    })
+    .map(|fd| fd as i32)
+}
+
+/// Positional read via `pread64(2)`, retrying `EINTR`.
+pub fn pread64(fd: i32, buf: &mut [u8], offset: u64) -> Result<usize, i32> {
+    loop {
+        // SAFETY: `buf` points to writable memory of length `buf.len()`.
+        let res = decode_ret(unsafe {
+            syscall4(
+                SYS_PREAD64,
+                fd as isize as usize,
+                buf.as_mut_ptr() as usize,
+                buf.len(),
+                offset as usize,
+            )
+        });
+        match res {
+            Err(e) if e == Errno::EINTR.raw() => continue,
+            other => return other,
+        }
+    }
+}
+
+/// Write bytes via `write(2)`, retrying `EINTR`.
+pub fn write_all(fd: i32, mut bytes: &[u8]) -> Result<(), i32> {
+    while !bytes.is_empty() {
+        // SAFETY: `bytes` points to readable memory of length `bytes.len()`.
+        let res = decode_ret(unsafe {
+            syscall3(
+                SYS_WRITE,
+                fd as isize as usize,
+                bytes.as_ptr() as usize,
+                bytes.len(),
+            )
+        });
+        match res {
+            Ok(0) => return Err(Errno::EIO.raw()),
+            Ok(n) => bytes = &bytes[n..],
+            Err(e) if e == Errno::EINTR.raw() => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// Read a Linux clock via `clock_gettime(2)`.
+pub fn clock_gettime(clock_id: i32) -> Result<Timespec, i32> {
+    let mut ts = Timespec::default();
+    // SAFETY: `&mut ts` is a valid, aligned `struct timespec` output buffer.
+    decode_ret(unsafe {
+        syscall2(
+            SYS_CLOCK_GETTIME,
+            clock_id as isize as usize,
+            (&mut ts as *mut Timespec) as usize,
+        )
+    })?;
+    Ok(ts)
+}
+
+#[inline]
+pub fn kill(pid: i32, sig: i32) -> Result<(), i32> {
+    // SAFETY: `kill(2)` takes integer arguments.
+    decode_ret(unsafe { syscall2(SYS_KILL, pid as isize as usize, sig as isize as usize) })
+        .map(|_| ())
+}
+
+#[inline]
+pub fn tgkill(tgid: i32, tid: i32, sig: i32) -> Result<(), i32> {
+    // SAFETY: `tgkill(2)` takes integer arguments.
+    decode_ret(unsafe {
+        syscall3(
+            SYS_TGKILL,
+            tgid as isize as usize,
+            tid as isize as usize,
+            sig as isize as usize,
+        )
+    })
+    .map(|_| ())
+}
+
+/// Wait for child/tracee state change via `wait4(2)`, retrying `EINTR`.
+pub fn wait4(pid: i32, options: usize) -> Result<(i32, i32), i32> {
+    let mut status: i32 = 0;
+    loop {
+        // SAFETY: `&mut status` is a valid aligned `i32` output location.
+        let res = decode_ret(unsafe {
+            syscall4(
+                SYS_WAIT4,
+                pid as isize as usize,
+                (&mut status as *mut i32) as usize,
+                options,
+                0,
+            )
+        });
+        match res {
+            Ok(r) => return Ok((r as i32, status)),
+            Err(e) if e == Errno::EINTR.raw() => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Raw `ptrace(2)` syscall wrapper.
+///
+/// # Safety
+/// Caller must uphold the `ptrace(2)` ABI contract for `request`, `addr`, and `data`.
+#[inline]
+pub unsafe fn ptrace(request: usize, pid: i32, addr: usize, data: usize) -> Result<usize, i32> {
+    decode_ret(unsafe { syscall4(SYS_PTRACE, request, pid as isize as usize, addr, data) })
+}
+
+// Linux wait-status helpers (matching `<bits/waitstatus.h>`).
+#[inline]
+pub const fn wifexited(status: i32) -> bool {
+    (status & 0x7f) == 0
+}
+
+#[inline]
+pub const fn wifsignaled(status: i32) -> bool {
+    let term = status & 0x7f;
+    term != 0 && term != 0x7f
+}
+
+#[inline]
+pub const fn wifstopped(status: i32) -> bool {
+    (status & 0xff) == 0x7f
+}
+
+#[inline]
+pub const fn wstopsig(status: i32) -> i32 {
+    (status >> 8) & 0xff
+}
+
+/// Query host OS page size from `/proc/self/auxv` (`AT_PAGESZ = 6`), cached once.
+pub fn host_page_size() -> usize {
+    use std::sync::OnceLock;
+    static PAGE_SIZE: OnceLock<usize> = OnceLock::new();
+    *PAGE_SIZE.get_or_init(|| {
+        const AT_NULL: usize = 0;
+        const AT_PAGESZ: usize = 6;
+        let Ok(fd) = openat(AT_FDCWD, b"/proc/self/auxv\0", O_RDONLY | O_CLOEXEC, 0) else {
+            return 4096;
+        };
+        let mut buf = [0u8; 512];
+        let mut off = 0u64;
+        let mut found = 4096usize;
+        'outer: loop {
+            match pread64(fd, &mut buf, off) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let pair_size = 2 * core::mem::size_of::<usize>();
+                    let pairs = n / pair_size;
+                    for i in 0..pairs {
+                        let base = i * pair_size;
+                        let key = usize::from_ne_bytes(
+                            buf[base..base + core::mem::size_of::<usize>()]
+                                .try_into()
+                                .unwrap(),
+                        );
+                        let val = usize::from_ne_bytes(
+                            buf[base + core::mem::size_of::<usize>()..base + pair_size]
+                                .try_into()
+                                .unwrap(),
+                        );
+                        if key == AT_NULL {
+                            break 'outer;
+                        }
+                        if key == AT_PAGESZ && val >= 4096 && val.is_power_of_two() {
+                            found = val;
+                            break 'outer;
+                        }
+                    }
+                    off = off.saturating_add((pairs * pair_size) as u64);
+                }
+            }
+        }
+        let _ = close(fd);
+        found
+    })
+}

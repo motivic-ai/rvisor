@@ -1,0 +1,818 @@
+//! Additional unit, edge-case, concurrency, and measurement tests for Package R3.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use rvisor_kernel_core::{Host, HostError};
+use rvisor_kernel_platform::{BackingRegistry, PortableHost};
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(prefix: &str) -> Self {
+        let pid = std::process::id();
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("rvisor-{prefix}-{pid}-{seq}"));
+        fs::create_dir_all(&path).expect("create unique temp dir");
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+#[test]
+fn portable_host_alloc_private_dirty_clocks_and_console() {
+    let captured = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let cap_clone = Arc::clone(&captured);
+    let host = PortableHost::new().with_console_sink(Arc::new(move |bytes| {
+        cap_clone.lock().unwrap().extend_from_slice(bytes);
+    }));
+
+    assert_eq!(host.page_size(), 4096);
+    assert_eq!(host.alloc_region(0), Err(HostError::InvalidArgument));
+
+    let anon = host.alloc_region(123).expect("alloc rounds up to page");
+    assert_eq!(anon.len, 4096);
+    assert_eq!(anon.base % 4096, 0);
+
+    let mut bm = [u64::MAX];
+    assert_eq!(host.dirty_pages(anon.id, 0, 1, &mut bm), Ok(0));
+    assert_eq!(bm[0] & 1, 0);
+    // SAFETY: `anon.base` points to 4096 writable bytes.
+    unsafe { *(anon.base as *mut u8) = 42 };
+    assert_eq!(host.dirty_pages(anon.id, 0, 1, &mut bm), Ok(1));
+    assert_eq!(bm[0] & 1, 1);
+
+    // Private read-only source mapping from temp file.
+    let tmp = TempDir::new("portable-host");
+    let path = tmp.path().join("data.bin");
+    let mut bytes = vec![0x11u8; 4096 * 3];
+    bytes[4096..8192].fill(0x22);
+    bytes[8192..].fill(0x33);
+    fs::write(&path, &bytes).expect("write temp file");
+
+    let src = host.register_readonly_path(&path).expect("register path");
+    let priv_r = host
+        .map_readonly_private(src, 0, 4096 * 3)
+        .expect("map_readonly_private");
+
+    // Read page 1, write page 2.
+    let b1 = unsafe { *((priv_r.base as *const u8).add(4096)) };
+    assert_eq!(b1, 0x22);
+    unsafe { *((priv_r.base as *mut u8).add(8192 + 7)) = 0x99 };
+
+    let mut pbm = [u64::MAX];
+    assert_eq!(host.dirty_pages(priv_r.id, 0, 3, &mut pbm), Ok(1));
+    assert_eq!(pbm[0] & 0b111, 0b100);
+
+    // Out-of-bounds and short-bitmap validation.
+    assert_eq!(
+        host.dirty_pages(priv_r.id, 2, 2, &mut pbm),
+        Err(HostError::InvalidArgument)
+    );
+    assert_eq!(
+        host.dirty_pages(priv_r.id, 0, 3, &mut []),
+        Err(HostError::InvalidArgument)
+    );
+
+    // Console sink + clocks.
+    host.write_console(b"hello portable");
+    assert_eq!(&*captured.lock().unwrap(), b"hello portable");
+    let m1 = host.monotonic_nanos();
+    let m2 = host.monotonic_nanos();
+    assert!(m2 >= m1);
+    assert!(host.realtime_nanos() > 1_500_000_000_000_000_000);
+
+    host.release_region(priv_r.id).expect("release priv");
+    host.release_region(anon.id).expect("release anon");
+    host.unregister_source(src).expect("unregister source");
+}
+
+#[test]
+fn backing_registry_ids_are_globally_unique_across_hosts() {
+    let h1 = PortableHost::new();
+    let h2 = PortableHost::new();
+    let r1 = h1.alloc_region(4096).expect("r1");
+    let r2 = h2.alloc_region(4096).expect("r2");
+    assert_ne!(r1.id, r2.id);
+    assert!(r1.id.0 >= 1 && r2.id.0 > r1.id.0);
+    assert!(BackingRegistry::next_id() > r2.id.0);
+    h1.release_region(r1.id).unwrap();
+    h2.release_region(r2.id).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_host_validation_multiword_bitmap_console_and_drop_cleanup() {
+    use rvisor_kernel_core::BackingId;
+    use rvisor_kernel_platform::LinuxHost;
+
+    let captured = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let cap_clone = Arc::clone(&captured);
+    let registry = Arc::new(BackingRegistry::new());
+
+    let region_id;
+    {
+        let host = LinuxHost::with_registry(Arc::clone(&registry)).with_console_sink(Arc::new(
+            move |bytes| {
+                cap_clone.lock().unwrap().extend_from_slice(bytes);
+            },
+        ));
+        host.write_console(b"linux-console");
+        assert_eq!(&*captured.lock().unwrap(), b"linux-console");
+
+        // Zero-length rejection.
+        assert_eq!(host.alloc_region(0), Err(HostError::InvalidArgument));
+
+        // Multi-word bitmap (> 64 pages = 70 pages) on a private file mapping.
+        let tmp = TempDir::new("linux-multiword");
+        let path = tmp.path().join("big.bin");
+        let ps = host.page_size();
+        let num_host_pages = 70;
+        let data = vec![0x7Au8; ps * num_host_pages];
+        fs::write(&path, &data).expect("write big file");
+
+        let src = host.register_readonly_path(&path).expect("register big");
+        let reg = host
+            .map_readonly_private(src, 0, ps * num_host_pages)
+            .expect("map big private");
+        region_id = reg.id;
+        assert!(registry.get(BackingId(reg.id.0)).is_some());
+
+        // Dirty host pages 0, 63, and 69.
+        for hp in [0usize, 63, 69] {
+            unsafe { *((reg.base as *mut u8).add(hp * ps)) = 0xFF };
+        }
+        // Read-only touch host page 5 (must remain clean).
+        let _ = unsafe { *((reg.base as *const u8).add(5 * ps)) };
+
+        let pages_per_hp = ps / 4096;
+        let total_4k = num_host_pages * pages_per_hp;
+        let mut bm = vec![u64::MAX; total_4k.div_ceil(64)];
+        let count = host
+            .dirty_pages(reg.id, 0, total_4k, &mut bm)
+            .expect("dirty_pages multiword");
+        assert_eq!(count, 3 * pages_per_hp);
+
+        for hp in 0..num_host_pages {
+            let p = hp * pages_per_hp;
+            let bit = (bm[p / 64] >> (p % 64)) & 1;
+            let expected = u64::from(matches!(hp, 0 | 63 | 69));
+            assert_eq!(bit, expected, "host page {hp} dirty bit mismatch");
+        }
+
+        // Validation errors.
+        assert_eq!(
+            host.dirty_pages(reg.id, total_4k, 1, &mut bm),
+            Err(HostError::InvalidArgument)
+        );
+        assert_eq!(
+            host.dirty_pages(reg.id, 0, total_4k, &mut bm[..1]),
+            Err(HostError::InvalidArgument)
+        );
+        assert_eq!(
+            host.dirty_pages(rvisor_kernel_core::RegionId(u64::MAX), 0, 1, &mut bm),
+            Err(HostError::NotFound)
+        );
+
+        // Intentionally drop `host` without calling `release_region` to verify
+        // Drop deregisters and cleans up every owned region and source.
+    }
+
+    assert!(
+        registry.get(BackingId(region_id.0)).is_none(),
+        "LinuxHost::drop must deregister all owned regions"
+    );
+    assert!(registry.is_empty());
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+mod arm64_ptrace_tests {
+    use super::*;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use rvisor_kernel_abi::errno::Errno;
+    use rvisor_kernel_arch::arm64::ARM64_LAYOUT;
+    use rvisor_kernel_arch::Regs;
+    use rvisor_kernel_core::{
+        Access, BackingId, Exit, ExtentRun, GuestRange, Host, HostRegion, MapSource, Platform,
+        Prot, VcpuConfig, VcpuId,
+    };
+    use rvisor_kernel_platform::{LinuxHost, PtraceAddressSpace, PtracePlatform};
+
+    const INSN_SVC0: u32 = 0xD400_0001;
+    const INSN_NOP: u32 = 0xD503_201F;
+    const INSN_B_SELF: u32 = 0x1400_0000;
+    const INSN_B_BACK1: u32 = 0x17FF_FFFF;
+    const INSN_ADD_X0_1: u32 = 0x9100_0400;
+    const INSN_LDR_X1_X0: u32 = 0xF940_0001;
+    const INSN_STR_X1_X0: u32 = 0xF900_0001;
+
+    fn write_insns(region: &HostRegion, insns: &[u32]) {
+        let dst = region.base as *mut u32;
+        for (i, &w) in insns.iter().enumerate() {
+            unsafe { dst.add(i).write_volatile(w) };
+        }
+    }
+
+    fn map_code(
+        host: &LinuxHost,
+        platform: &PtracePlatform,
+        space: &PtraceAddressSpace,
+        addr: u64,
+        insns: &[u32],
+    ) -> HostRegion {
+        let region = host.alloc_region(4096).expect("alloc code");
+        write_insns(&region, insns);
+        platform
+            .map(
+                space,
+                GuestRange::new(addr, 4096),
+                MapSource::Extents(ExtentRun {
+                    backing: BackingId(region.id.0),
+                    offset: 0,
+                    len: 4096,
+                }),
+                Prot::READ.union(Prot::EXEC),
+            )
+            .expect("map code");
+        region
+    }
+
+    #[test]
+    fn arm64_ptrace_preserves_x7_across_svc() {
+        let host = LinuxHost::new();
+        let platform = PtracePlatform::new().expect("PtracePlatform::new");
+        let space = platform.new_address_space().expect("space");
+        let mut vcpu = platform
+            .new_vcpu(&VcpuConfig {
+                id: VcpuId(100),
+                cpu_feature_mask: [0; 4],
+            })
+            .expect("vcpu");
+
+        let code_addr = 0x0000_0000_0100_0000u64;
+        let code = map_code(&host, &platform, &space, code_addr, &[INSN_SVC0, INSN_SVC0]);
+
+        let mut regs = Regs::default();
+        regs.general.pt.pc = code_addr;
+        regs.general.pt.x[8] = 172; // getpid
+        regs.general.pt.x[7] = 0x7777_7777_7777_7777;
+
+        let exit = platform.run(&mut vcpu, &space, &mut regs).expect("run 1");
+        assert_eq!(exit, Exit::Syscall);
+        assert_eq!(regs.general.pt.pc, code_addr + 4);
+        assert_eq!(
+            regs.general.pt.x[7], 0x7777_7777_7777_7777,
+            "arm64 PTRACE_SYSEMU must preserve x7 via signal-delivery workaround"
+        );
+
+        // Also check resuming into a second `svc #0` keeps x7 intact.
+        regs.general.pt.x[7] = 0xAABB_CCDD_EEFF_0011;
+        let exit2 = platform.run(&mut vcpu, &space, &mut regs).expect("run 2");
+        assert_eq!(exit2, Exit::Syscall);
+        assert_eq!(regs.general.pt.pc, code_addr + 8);
+        assert_eq!(regs.general.pt.x[7], 0xAABB_CCDD_EEFF_0011);
+
+        host.release_region(code.id).unwrap();
+    }
+
+    #[test]
+    fn arm64_ptrace_prevents_false_pc_rewind_on_restart_errnos() {
+        let host = LinuxHost::new();
+        let platform = PtracePlatform::new().expect("PtracePlatform::new");
+        let space = platform.new_address_space().expect("space");
+        let mut vcpu = platform
+            .new_vcpu(&VcpuConfig {
+                id: VcpuId(101),
+                cpu_feature_mask: [0; 4],
+            })
+            .expect("vcpu");
+
+        let code_addr = 0x0000_0000_0101_0000u64;
+        // Two consecutive `svc #0` instructions so we can also test resuming after each.
+        let code = map_code(
+            &host,
+            &platform,
+            &space,
+            code_addr,
+            &[INSN_SVC0, INSN_NOP, INSN_SVC0],
+        );
+
+        let restart_values = [
+            (-Errno::ERESTARTSYS.raw() as i64) as u64,          // -512 (sign-extended)
+            ((-Errno::ERESTARTSYS.raw()) as u32) as u64,        // -512 (zero-extended 32-bit!)
+            (-Errno::ERESTARTNOINTR.raw() as i64) as u64,       // -513
+            (-Errno::ERESTARTNOHAND.raw() as i64) as u64,       // -514
+            (-Errno::ERESTART_RESTARTBLOCK.raw() as i64) as u64, // -516
+        ];
+
+        for (idx, &x0_val) in restart_values.iter().enumerate() {
+            let mut regs = Regs::default();
+            regs.general.pt.pc = code_addr;
+            regs.general.pt.x[8] = 172; // non-negative syscall number
+            regs.general.pt.x[0] = x0_val;
+            regs.general.pt.x[7] = 0x1234_5678_9ABC_DEF0;
+
+            let exit = platform.run(&mut vcpu, &space, &mut regs).expect("run 1");
+            assert_eq!(exit, Exit::Syscall);
+            assert_eq!(
+                regs.general.pt.pc,
+                code_addr + 4,
+                "case {idx} (x0={x0_val:#x}): pc must remain right after svc #0, not rewound!"
+            );
+            assert_eq!(regs.general.pt.x[0], x0_val);
+            assert_eq!(regs.general.pt.x[7], 0x1234_5678_9ABC_DEF0);
+            assert_eq!(regs.general.pt.x[8], 172);
+
+            // Emulate syscall returning 0 and resume to the second `svc #0` at +8.
+            regs.general.pt.x[0] = 0;
+            let exit2 = platform.run(&mut vcpu, &space, &mut regs).expect("run 2");
+            assert_eq!(exit2, Exit::Syscall);
+            assert_eq!(
+                regs.general.pt.pc,
+                code_addr + 12,
+                "case {idx}: resuming after restart-code syscall must advance to second svc #0"
+            );
+            assert_eq!(
+                regs.general.pt.x[8], 172,
+                "case {idx}: x8 must not be overwritten on subsequent run"
+            );
+        }
+
+        host.release_region(code.id).unwrap();
+    }
+
+    #[test]
+    fn arm64_ptrace_multi_vcpu_concurrent_and_protect_unmap_visibility() {
+        let host = LinuxHost::new();
+        let platform = PtracePlatform::new().expect("PtracePlatform::new");
+        let space = platform.new_address_space().expect("space");
+
+        let mut vcpu1 = platform
+            .new_vcpu(&VcpuConfig {
+                id: VcpuId(110),
+                cpu_feature_mask: [0; 4],
+            })
+            .expect("vcpu1");
+        let mut vcpu2 = platform
+            .new_vcpu(&VcpuConfig {
+                id: VcpuId(111),
+                cpu_feature_mask: [0; 4],
+            })
+            .expect("vcpu2");
+
+        let code_addr = 0x0000_0000_0102_0000u64;
+        let data_addr = 0x0000_0000_0103_0000u64;
+
+        // Offset 0: `str x1, [x0]; b #-4` (tight store loop into `[x0]`)
+        // Offset 8: `ldr x1, [x0]; b #-4` (tight load loop from `[x0]`)
+        let code = map_code(
+            &host,
+            &platform,
+            &space,
+            code_addr,
+            &[
+                INSN_STR_X1_X0,
+                INSN_B_BACK1,
+                INSN_LDR_X1_X0,
+                INSN_B_BACK1,
+            ],
+        );
+
+        let data = host.alloc_region(4096).expect("alloc data");
+        platform
+            .map(
+                &space,
+                GuestRange::new(data_addr, 4096),
+                MapSource::Extents(ExtentRun {
+                    backing: BackingId(data.id.0),
+                    offset: 0,
+                    len: 4096,
+                }),
+                Prot::READ.union(Prot::WRITE),
+            )
+            .expect("map data RW");
+
+        let mut regs1 = Regs::default();
+        regs1.general.pt.pc = code_addr;
+        regs1.general.pt.x[0] = data_addr;
+        regs1.general.pt.x[1] = 0xBEEF_CAFE;
+
+        let mut regs2 = Regs::default();
+        regs2.general.pt.pc = code_addr + 8;
+        regs2.general.pt.x[0] = data_addr;
+
+        // Run vcpu1 (writer) and vcpu2 (reader) CONCURRENTLY in the same AddressSpace.
+        // While both are spinning, downgrade `data_addr` to READ -> vcpu1 MUST fault
+        // while vcpu2 keeps reading; then unmap `data_addr` -> vcpu2 MUST fault!
+        thread::scope(|s| {
+            let t1 = s.spawn(|| platform.run(&mut vcpu1, &space, &mut regs1));
+            let t2 = s.spawn(|| platform.run(&mut vcpu2, &space, &mut regs2));
+
+            // Wait until vcpu1 has executed at least one write into shared memory.
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while unsafe { *(data.base as *const u64) } != 0xBEEF_CAFE {
+                assert!(Instant::now() < deadline, "vcpu1 did not write shared memory");
+                thread::sleep(Duration::from_millis(1));
+            }
+
+            // Downgrade to READ-only: vcpu1 (writer) must fault immediately.
+            platform
+                .protect(&space, GuestRange::new(data_addr, 4096), Prot::READ)
+                .expect("protect READ");
+            let e1 = t1.join().expect("t1 join").expect("vcpu1 run");
+            assert_eq!(
+                e1,
+                Exit::Fault {
+                    addr: data_addr,
+                    access: Access::UNKNOWN,
+                }
+            );
+
+            // Now unmap: vcpu2 (reader) must fault immediately.
+            platform
+                .unmap(&space, GuestRange::new(data_addr, 4096))
+                .expect("unmap");
+            let e2 = t2.join().expect("t2 join").expect("vcpu2 run");
+            assert_eq!(
+                e2,
+                Exit::Fault {
+                    addr: data_addr,
+                    access: Access::UNKNOWN,
+                }
+            );
+            assert_eq!(regs2.general.pt.x[1], 0xBEEF_CAFE);
+        });
+
+        host.release_region(data.id).unwrap();
+        host.release_region(code.id).unwrap();
+    }
+
+    #[test]
+    fn arm64_ptrace_vcpu_moves_across_threads_kicks_reuses_and_reaps_cleanly() {
+        let host = LinuxHost::new();
+        let platform = PtracePlatform::new().expect("PtracePlatform::new");
+        let space = platform.new_address_space().expect("space");
+        let stub_pid = space.stub_pid();
+
+        let vcpu_id = VcpuId(120);
+        let mut vcpu = platform
+            .new_vcpu(&VcpuConfig {
+                id: vcpu_id,
+                cpu_feature_mask: [0; 4],
+            })
+            .expect("vcpu");
+
+        let code_addr = 0x0000_0000_0104_0000u64;
+        // Offset 0: `add x0, x0, #1; b #-4` (incrementing spin loop)
+        // Offset 8: `svc #0`
+        let code = map_code(
+            &host,
+            &platform,
+            &space,
+            code_addr,
+            &[INSN_ADD_X0_1, INSN_B_BACK1, INSN_SVC0],
+        );
+
+        // 1. Pre-kick before `run()` starts: must return `Exit::Kicked` immediately.
+        platform.kick(vcpu_id).expect("pre-kick");
+        let mut regs = Regs::default();
+        regs.general.pt.pc = code_addr + 8;
+        assert_eq!(platform.run(&mut vcpu, &space, &mut regs), Ok(Exit::Kicked));
+        assert_eq!(regs.general.pt.pc, code_addr + 8);
+
+        // 2. Move `vcpu` into a scoped worker thread (which exits after scope!),
+        //    kick it from the main thread, then verify it keeps working on main thread.
+        regs.general.pt.pc = code_addr;
+        regs.general.pt.x[0] = 0;
+
+        thread::scope(|s| {
+            let worker = s.spawn(|| platform.run(&mut vcpu, &space, &mut regs));
+            thread::sleep(Duration::from_millis(10));
+            platform.kick(vcpu_id).expect("kick worker");
+            let res = worker.join().expect("worker join").expect("worker run");
+            assert_eq!(res, Exit::Kicked);
+        });
+        assert!(regs.general.pt.x[0] > 0, "guest loop must have made progress before kick");
+
+        // 3. Reuse the exact same `vcpu` back on the main thread AFTER the scoped
+        //    worker OS thread has already exited! (Proves no PTRACE_O_EXITKILL death.)
+        regs.general.pt.pc = code_addr + 8;
+        regs.general.pt.x[8] = 172;
+        regs.general.pt.x[7] = 0x4242_4242;
+        assert_eq!(platform.run(&mut vcpu, &space, &mut regs), Ok(Exit::Syscall));
+        assert_eq!(regs.general.pt.pc, code_addr + 12);
+        assert_eq!(regs.general.pt.x[7], 0x4242_4242);
+
+        // 4. Drop `space` and `vcpu` and verify `/proc/<stub_pid>` is gone.
+        drop(vcpu);
+        drop(space);
+        assert!(
+            !Path::new(&format!("/proc/{stub_pid}")).exists(),
+            "/proc/{stub_pid} must disappear immediately after drop"
+        );
+
+        host.release_region(code.id).unwrap();
+    }
+
+    #[test]
+    fn arm64_ptrace_maps_readonly_source_private_without_mutating_file() {
+        let host = LinuxHost::new();
+        let platform = PtracePlatform::new().expect("PtracePlatform::new");
+        let space = platform.new_address_space().expect("space");
+        let mut vcpu = platform
+            .new_vcpu(&VcpuConfig {
+                id: VcpuId(130),
+                cpu_feature_mask: [0; 4],
+            })
+            .expect("vcpu");
+
+        let tmp = TempDir::new("ptrace-ro-src");
+        let file_path = tmp.path().join("ro.bin");
+        let mut file_bytes = vec![0u8; 4096];
+        file_bytes[0..8].copy_from_slice(&0x1122_3344_5566_7788u64.to_le_bytes());
+        fs::write(&file_path, &file_bytes).expect("write ro file");
+
+        let source_id = host.register_readonly_path(&file_path).expect("register ro");
+
+        let code_addr = 0x0000_0000_0105_0000u64;
+        let ro_addr = 0x0000_0000_0106_0000u64;
+
+        let code = map_code(
+            &host,
+            &platform,
+            &space,
+            code_addr,
+            &[INSN_LDR_X1_X0, INSN_STR_X1_X0, INSN_SVC0],
+        );
+
+        // Map the registered read-only source via BackingId(source_id) as RW (MAP_PRIVATE):
+        // guest reads initial file bytes and writes privately without modifying the file!
+        platform
+            .map(
+                &space,
+                GuestRange::new(ro_addr, 4096),
+                MapSource::Extents(ExtentRun {
+                    backing: BackingId(source_id),
+                    offset: 0,
+                    len: 4096,
+                }),
+                Prot::READ.union(Prot::WRITE),
+            )
+            .expect("map readonly source via BackingId");
+
+        let mut regs = Regs::default();
+        regs.general.pt.pc = code_addr;
+        regs.general.pt.x[0] = ro_addr;
+        assert_eq!(platform.run(&mut vcpu, &space, &mut regs), Ok(Exit::Syscall));
+        assert_eq!(regs.general.pt.x[1], 0x1122_3344_5566_7788);
+
+        // Overwrite privately with a new value, then verify on-disk file is untouched.
+        regs.general.pt.pc = code_addr + 4; // `str x1, [x0]; svc #0`
+        regs.general.pt.x[1] = 0x9999_8888_7777_6666;
+        assert_eq!(platform.run(&mut vcpu, &space, &mut regs), Ok(Exit::Syscall));
+
+        let on_disk = fs::read(&file_path).expect("re-read ro file");
+        assert_eq!(
+            u64::from_le_bytes(on_disk[0..8].try_into().unwrap()),
+            0x1122_3344_5566_7788,
+            "registered readonly source file must NEVER be modified by guest writes"
+        );
+
+        host.release_region(code.id).unwrap();
+        host.unregister_source(source_id).unwrap();
+    }
+
+    #[test]
+    fn arm64_ptrace_stub_address_space_is_strictly_rule_h2_clean() {
+        let platform = PtracePlatform::new().expect("PtracePlatform::new");
+        let space = platform.new_address_space().expect("space");
+        let stub_pid = space.stub_pid();
+
+        let maps = fs::read_to_string(format!("/proc/{stub_pid}/maps"))
+            .expect("read /proc/<stub_pid>/maps");
+        let mut count = 0usize;
+        for line in maps.lines() {
+            let Some(range) = line.split_whitespace().next() else {
+                continue;
+            };
+            let (lo_s, hi_s) = range.split_once('-').expect("range format");
+            let lo = u64::from_str_radix(lo_s, 16).unwrap();
+            let hi = u64::from_str_radix(hi_s, 16).unwrap();
+            assert!(
+                ARM64_LAYOUT.stub_reserved.contains_range(lo, hi - lo),
+                "unexpected mapping outside ARM64_LAYOUT.stub_reserved: {line}"
+            );
+            assert!(
+                lo >= ARM64_LAYOUT.guest_max_addr,
+                "guest VA space [0, guest_max_addr) must be 100% empty before mapping: {line}"
+            );
+            count += 1;
+        }
+        assert_eq!(
+            count, 1,
+            "stub should have exactly 1 mapping (the RX stub code page), got:\n{maps}"
+        );
+    }
+
+    #[test]
+    #[ignore = "benchmark: measure arm64 ptrace and LinuxHost latency/throughput"]
+    fn bench_arm64_ptrace_and_linux_host_metrics() {
+        let host = LinuxHost::new();
+        let platform = PtracePlatform::new().expect("PtracePlatform::new");
+        let space = platform.new_address_space().expect("space");
+        let mut vcpu = platform
+            .new_vcpu(&VcpuConfig {
+                id: VcpuId(900),
+                cpu_feature_mask: [0; 4],
+            })
+            .expect("vcpu");
+
+        let code_addr = 0x0000_0000_0200_0000u64;
+        let data_addr = 0x0000_0000_0201_0000u64;
+        // Offset 0: `svc #0; b #-4`
+        // Offset 8: `b .`
+        let code = map_code(
+            &host,
+            &platform,
+            &space,
+            code_addr,
+            &[INSN_SVC0, INSN_B_BACK1, INSN_B_SELF],
+        );
+
+        let mut regs = Regs::default();
+        regs.general.pt.pc = code_addr;
+        regs.general.pt.x[8] = 172;
+        regs.general.pt.x[7] = 0x7777;
+
+        // Warm up runner thread & stub caches.
+        for _ in 0..50 {
+            regs.general.pt.pc = code_addr;
+            assert_eq!(platform.run(&mut vcpu, &space, &mut regs), Ok(Exit::Syscall));
+        }
+
+        // 1. Syscall round-trip WITH x7 workaround (production path).
+        let syscall_iters = 2_000usize;
+        let mut samples_with = Vec::with_capacity(syscall_iters);
+        for _ in 0..syscall_iters {
+            regs.general.pt.pc = code_addr;
+            let t0 = Instant::now();
+            let exit = platform.run(&mut vcpu, &space, &mut regs).expect("run");
+            samples_with.push(t0.elapsed().as_nanos() as u64);
+            debug_assert_eq!(exit, Exit::Syscall);
+        }
+
+        // 2. Syscall round-trip WITHOUT x7 workaround (to measure workaround delta).
+        let mut samples_without = Vec::with_capacity(syscall_iters);
+        for _ in 0..syscall_iters {
+            regs.general.pt.pc = code_addr;
+            let t0 = Instant::now();
+            let exit = platform
+                .run_without_x7_workaround_for_bench(&mut vcpu, &space, &mut regs)
+                .expect("run without x7");
+            samples_without.push(t0.elapsed().as_nanos() as u64);
+            debug_assert_eq!(exit, Exit::Syscall);
+        }
+
+        // 3. Platform::map, protect, unmap latencies.
+        let data = host.alloc_region(4096).expect("alloc data");
+        let extent = MapSource::Extents(ExtentRun {
+            backing: BackingId(data.id.0),
+            offset: 0,
+            len: 4096,
+        });
+        let map_iters = 500usize;
+        let mut map_ns = Vec::with_capacity(map_iters);
+        let mut prot_ns = Vec::with_capacity(map_iters);
+        let mut unmap_ns = Vec::with_capacity(map_iters);
+        for _ in 0..map_iters {
+            let t0 = Instant::now();
+            platform
+                .map(&space, GuestRange::new(data_addr, 4096), extent, Prot::READ.union(Prot::WRITE))
+                .expect("map");
+            map_ns.push(t0.elapsed().as_nanos() as u64);
+
+            let t1 = Instant::now();
+            platform
+                .protect(&space, GuestRange::new(data_addr, 4096), Prot::READ)
+                .expect("protect");
+            prot_ns.push(t1.elapsed().as_nanos() as u64);
+
+            let t2 = Instant::now();
+            platform
+                .unmap(&space, GuestRange::new(data_addr, 4096))
+                .expect("unmap");
+            unmap_ns.push(t2.elapsed().as_nanos() as u64);
+        }
+
+        // 4. Cross-thread Platform::kick wake latency.
+        let kick_iters = 50usize;
+        let mut kick_ns = Vec::with_capacity(kick_iters);
+        for _ in 0..kick_iters {
+            let mut spin_regs = Regs::default();
+            spin_regs.general.pt.pc = code_addr + 8; // `b .`
+            let elapsed = thread::scope(|s| {
+                let h = s.spawn(|| platform.run(&mut vcpu, &space, &mut spin_regs));
+                thread::sleep(Duration::from_millis(1));
+                let t0 = Instant::now();
+                platform.kick(VcpuId(900)).expect("kick");
+                let exit = h.join().expect("join").expect("run");
+                let dt = t0.elapsed().as_nanos() as u64;
+                assert_eq!(exit, Exit::Kicked);
+                dt
+            });
+            kick_ns.push(elapsed);
+        }
+
+        // 5. LinuxHost::dirty_pages throughput over a 16 MiB private file mapping.
+        let tmp = TempDir::new("bench-pagemap");
+        let file_path = tmp.path().join("16m.bin");
+        let file_size = 16 * 1024 * 1024;
+        fs::write(&file_path, vec![0x5Au8; file_size]).expect("write 16 MiB");
+        let src_id = host.register_readonly_path(&file_path).expect("register 16M");
+        let priv_reg = host
+            .map_readonly_private(src_id, 0, file_size)
+            .expect("map 16M private");
+        // Dirty every 16th page (256 dirty pages out of 4096).
+        let num_pages = file_size / 4096;
+        for p in (0..num_pages).step_by(16) {
+            unsafe { *((priv_reg.base as *mut u8).add(p * 4096)) = 0xAA };
+        }
+        let mut bm = vec![0u64; num_pages.div_ceil(64)];
+        let dirty_iters = 100usize;
+        let t_pm = Instant::now();
+        let mut last_dirty = 0usize;
+        for _ in 0..dirty_iters {
+            last_dirty = host
+                .dirty_pages(priv_reg.id, 0, num_pages, &mut bm)
+                .expect("dirty_pages");
+        }
+        let pm_total_ns = t_pm.elapsed().as_nanos() as f64;
+        let pm_per_scan_us = (pm_total_ns / dirty_iters as f64) / 1_000.0;
+        let pm_mib_per_s = (16.0 * dirty_iters as f64) / (pm_total_ns / 1e9);
+
+        fn stats(mut v: Vec<u64>) -> (f64, f64, f64) {
+            v.sort_unstable();
+            let avg = (v.iter().sum::<u64>() as f64 / v.len() as f64) / 1_000.0;
+            let p50 = v[v.len() / 2] as f64 / 1_000.0;
+            let p95 = v[(v.len() * 95) / 100] as f64 / 1_000.0;
+            (avg, p50, p95)
+        }
+
+        let (w_avg, w_p50, w_p95) = stats(samples_with);
+        let (wo_avg, wo_p50, wo_p95) = stats(samples_without);
+        let (m_avg, m_p50, m_p95) = stats(map_ns);
+        let (p_avg, p_p50, p_p95) = stats(prot_ns);
+        let (u_avg, u_p50, u_p95) = stats(unmap_ns);
+        let (k_avg, k_p50, k_p95) = stats(kick_ns);
+
+        println!("=== R3 arm64 Linux PtracePlatform & LinuxHost Benchmarks ===");
+        println!(
+            "svc #0 round-trip (WITH x7 workaround, n={syscall_iters}):    avg={w_avg:.2} us, p50={w_p50:.2} us, p95={w_p95:.2} us"
+        );
+        println!(
+            "svc #0 round-trip (WITHOUT x7 workaround, n={syscall_iters}): avg={wo_avg:.2} us, p50={wo_p50:.2} us, p95={wo_p95:.2} us"
+        );
+        println!(
+            "x7 workaround delta:                                    avg={:.2} us, p50={:.2} us",
+            w_avg - wo_avg,
+            w_p50 - wo_p50
+        );
+        println!(
+            "Platform::map     (4 KiB, n={map_iters}):                     avg={m_avg:.2} us, p50={m_p50:.2} us, p95={m_p95:.2} us"
+        );
+        println!(
+            "Platform::protect (4 KiB, n={map_iters}):                     avg={p_avg:.2} us, p50={p_p50:.2} us, p95={p_p95:.2} us"
+        );
+        println!(
+            "Platform::unmap   (4 KiB, n={map_iters}):                     avg={u_avg:.2} us, p50={u_p50:.2} us, p95={u_p95:.2} us"
+        );
+        println!(
+            "Platform::kick    (cross-thread, n={kick_iters}):              avg={k_avg:.2} us, p50={k_p50:.2} us, p95={k_p95:.2} us"
+        );
+        println!(
+            "LinuxHost::dirty_pages (16 MiB / {num_pages} pages, {last_dirty} dirty, n={dirty_iters}): avg={pm_per_scan_us:.2} us/scan ({pm_mib_per_s:.1} MiB/s)"
+        );
+
+        host.release_region(priv_reg.id).unwrap();
+        host.unregister_source(src_id).unwrap();
+        host.release_region(data.id).unwrap();
+        host.release_region(code.id).unwrap();
+    }
+}
