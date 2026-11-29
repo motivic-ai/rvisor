@@ -620,7 +620,7 @@ mod embedded_fds {
             &[b"/bin/gpu_guest", b"fds"],
             GUEST_TIMEOUT,
             |vfs, thread, dev| {
-                install_nvidia_devices(vfs, thread, dev, Arc::clone(&proxy)).unwrap()
+                install_nvidia_devices(vfs, thread, dev, Arc::clone(&proxy)).unwrap();
             },
             |_| {},
         );
