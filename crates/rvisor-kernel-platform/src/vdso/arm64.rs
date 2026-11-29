@@ -98,11 +98,11 @@ const TEXT_SIZE_GETTIMEOFDAY: usize = 0x0AC;
 
 /// Verified AArch64 instruction stream for `.text` (119 instructions = 476 bytes).
 const ARM64_VDSO_TEXT_INSNS: [u32; 119] = [
-    // ---- 0x000: __kernel_rt_sigreturn (8 bytes + 8 bytes NOP padding) ----
+    // ---- 0x000: __kernel_rt_sigreturn (8 bytes + 8 bytes UDF #0 padding) ----
     MOV_X8_RT_SIGRETURN_INSN, // 0x000: mov  x8, #139 (SYS_rt_sigreturn)
     SVC_0_INSN,               // 0x004: svc  #0
-    0xD503_201F,              // 0x008: nop
-    0xD503_201F,              // 0x00c: nop
+    0x0000_0000,              // 0x008: udf  #0 (trap SIGILL if rt_sigreturn ever falls through)
+    0x0000_0000,              // 0x00c: udf  #0
     // ---- 0x010: __kernel_clock_gettime(int clk_id [w0], struct timespec *tp [x1]) ----
     0xB400_0101, // 0x010: cbz  x1, +0x20 (.Lgt_fallback = 0x030)
     0x7100_041F, // 0x014: cmp  w0, #1 (CLOCK_MONOTONIC)
@@ -289,7 +289,7 @@ const TEXT_OFF: usize = 0x300; // 16-byte aligned (0x300..0x4DC)
 const SHSTRTAB_BYTES: &[u8] =
     b"\0.hash\0.dynsym\0.dynstr\0.gnu.version\0.gnu.version_d\0.dynamic\0.text\0.shstrtab\0";
 const SHSTRTAB_OFF: usize = 0x500;
-const SHSTRTAB_SIZE: usize = SHSTRTAB_BYTES.len(); // 75 bytes (0x500..0x54B)
+const SHSTRTAB_SIZE: usize = SHSTRTAB_BYTES.len(); // 76 bytes (0x500..0x54C)
 
 const SHNAME_HASH: u32 = 1;
 const SHNAME_DYNSYM: u32 = 7;
@@ -819,6 +819,10 @@ pub const fn build_arm64_vdso_image() -> [u8; VDSO_PAGE_SIZE] {
 
 /// Read the AArch64 virtual counter (`CNTVCT_EL0`) with a preceding `isb` so the
 /// counter read cannot be speculatively hoisted across surrounding barriers.
+///
+/// Intentionally omits `nomem` so the compiler treats this `asm!` block as a memory
+/// ordering barrier and never hoists/sinks surrounding host clock reads or seqlock
+/// accesses across the counter sample (matching Linux `arch_counter_get_cntvct`).
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 #[inline]
 pub fn read_cntvct_el0() -> u64 {
@@ -829,7 +833,7 @@ pub fn read_cntvct_el0() -> u64 {
             "isb",
             "mrs {val}, cntvct_el0",
             val = out(reg) val,
-            options(nomem, nostack, preserves_flags),
+            options(nostack, preserves_flags),
         );
     }
     val
@@ -895,29 +899,92 @@ impl std::error::Error for VdsoInstallError {}
 
 /// Installed arm64 vDSO + `vvar` mapping handles and warden-side [`VvarUpdater`].
 ///
-/// The caller must release `vvar_region` and `vdso_region` via [`Self::release`]
-/// (or `Host::release_region`) only after no guest address space references them
-/// and after dropping `updater`.
+/// Fields are encapsulated so external code cannot silently alias or prematurely
+/// release the `vvar` region while `updater` holds a pointer to it. Use
+/// [`Self::uninstall`] to unmap from a live address space and release both backing
+/// regions, or [`Self::release`] after the guest address space has already been dropped.
 pub struct InstalledArm64Vdso {
-    pub vvar_region: HostRegion,
-    pub vdso_region: HostRegion,
-    pub updater: VvarUpdater,
+    vvar_region: HostRegion,
+    vdso_region: HostRegion,
+    updater: VvarUpdater,
 }
 
 impl InstalledArm64Vdso {
-    /// Guest virtual address of the read-only `vvar` page.
+    /// Backing [`HostRegion`] of the `vvar` data page.
+    ///
+    /// Callers must NOT pass `vvar_region().id` to `Host::release_region` while this
+    /// [`InstalledArm64Vdso`] is alive; use [`Self::uninstall`] or [`Self::release`].
     #[inline]
-    pub const fn vvar_addr(&self) -> u64 {
+    pub const fn vvar_region(&self) -> HostRegion {
+        self.vvar_region
+    }
+
+    /// Backing [`HostRegion`] of the ELF64 vDSO code page.
+    #[inline]
+    pub const fn vdso_region(&self) -> HostRegion {
+        self.vdso_region
+    }
+
+    /// Guest virtual address of the read-only `vvar` page ([`ARM64_VVAR_PAGE`]).
+    #[inline]
+    pub const fn vvar_guest_addr(&self) -> u64 {
         ARM64_VVAR_PAGE
     }
 
-    /// Guest virtual address of the read+exec vDSO ELF64 image (`AT_SYSINFO_EHDR`).
+    /// Guest virtual address of the read+exec vDSO ELF64 image (`AT_SYSINFO_EHDR`,
+    /// [`ARM64_VDSO_PAGE`]).
     #[inline]
-    pub const fn vdso_addr(&self) -> u64 {
+    pub const fn vdso_guest_addr(&self) -> u64 {
         ARM64_VDSO_PAGE
     }
 
+    /// Borrow the warden-side [`VvarUpdater`] (for snapshots / inspection).
+    #[inline]
+    pub fn updater(&self) -> &VvarUpdater {
+        &self.updater
+    }
+
+    /// Mutably borrow the warden-side [`VvarUpdater`] (for calibration, clone generation
+    /// bumps, snapshot freezing, or syscall-fallback toggling).
+    #[inline]
+    pub fn updater_mut(&mut self) -> &mut VvarUpdater {
+        &mut self.updater
+    }
+
+    /// Unmap both `vdso` and `vvar` pages from a still-live `space`, consume `updater`,
+    /// and release both backing [`HostRegion`]s back to `host`.
+    pub fn uninstall<H: Host, P: Platform>(
+        self,
+        host: &H,
+        platform: &P,
+        space: &P::AddressSpace,
+    ) -> Result<(), VdsoInstallError> {
+        let Self {
+            vvar_region,
+            vdso_region,
+            updater: _,
+        } = self;
+        let u1 = platform.unmap(
+            space,
+            GuestRange::new(ARM64_VDSO_PAGE, VDSO_PAGE_SIZE as u64),
+        );
+        let u2 = platform.unmap(
+            space,
+            GuestRange::new(ARM64_VVAR_PAGE, VDSO_PAGE_SIZE as u64),
+        );
+        let r1 = host.release_region(vvar_region.id);
+        let r2 = host.release_region(vdso_region.id);
+        u1?;
+        u2?;
+        r1?;
+        r2?;
+        Ok(())
+    }
+
     /// Release both backing [`HostRegion`]s back to `host` after consuming the updater.
+    ///
+    /// Use this when the guest address space has already been dropped; for a live
+    /// address space, prefer [`Self::uninstall`].
     pub fn release(self, host: &dyn Host) -> Result<(), HostError> {
         let Self {
             vvar_region,
@@ -935,7 +1002,15 @@ impl InstalledArm64Vdso {
 ///
 /// On Linux arm64, also performs an initial [`VvarUpdater::calibrate_from_host`] so
 /// the guest can immediately execute zero-trap `__kernel_clock_gettime` / `__kernel_gettimeofday`.
-pub fn install_arm64_vdso<H: Host, P: Platform>(
+///
+/// # Safety
+/// The returned [`InstalledArm64Vdso`] contains a [`VvarUpdater`] holding a raw pointer
+/// into the `vvar` [`HostRegion`] allocated from `host`. Callers must ensure:
+/// - `host` outlives the returned [`InstalledArm64Vdso`], and
+/// - `host.release_region(vdso.vvar_region().id)` is NOT called (and the `vvar` region is
+///   not mutated via another writer) while [`InstalledArm64Vdso`] is alive; tear down via
+///   [`InstalledArm64Vdso::uninstall`] or [`InstalledArm64Vdso::release`].
+pub unsafe fn install_arm64_vdso<H: Host, P: Platform>(
     host: &H,
     platform: &P,
     space: &P::AddressSpace,
@@ -949,14 +1024,26 @@ pub fn install_arm64_vdso<H: Host, P: Platform>(
         }
     };
 
+    if vdso_region.base == 0 {
+        let _ = host.release_region(vvar_region.id);
+        let _ = host.release_region(vdso_region.id);
+        return Err(VvarError::NullBase.into());
+    }
+    if vdso_region.len < VDSO_PAGE_SIZE {
+        let _ = host.release_region(vvar_region.id);
+        let _ = host.release_region(vdso_region.id);
+        return Err(VvarError::RegionTooSmall.into());
+    }
+
     let image = build_arm64_vdso_image();
-    // SAFETY: `vdso_region.base` is freshly allocated RW memory of at least `VDSO_PAGE_SIZE` bytes.
+    // SAFETY: `vdso_region.base` was checked non-null and `vdso_region.len >= VDSO_PAGE_SIZE`,
+    // pointing to freshly allocated RW memory owned by `host`.
     unsafe {
         core::ptr::copy_nonoverlapping(image.as_ptr(), vdso_region.base as *mut u8, VDSO_PAGE_SIZE);
     }
 
-    // SAFETY: `vvar_region` is owned by the returned `InstalledArm64Vdso` and remains
-    // live until `InstalledArm64Vdso::release` consumes `updater` first.
+    // SAFETY: Caller guarantees `host` outlives `InstalledArm64Vdso` and `vvar_region` is
+    // not released or aliased while `InstalledArm64Vdso` is alive.
     #[allow(unused_mut)]
     let mut updater = match unsafe { VvarUpdater::from_host_region(&vvar_region) } {
         Ok(u) => u,

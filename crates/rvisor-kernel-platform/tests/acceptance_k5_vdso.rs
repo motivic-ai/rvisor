@@ -16,13 +16,13 @@ use rvisor_kernel_arch::arm64::{ARM64_LAYOUT, SIGRETURN_TRAMPOLINE_BYTES};
 use rvisor_kernel_core::{GuestRange, PlatformError};
 use rvisor_kernel_platform::ptrace::validate_guest_range;
 use rvisor_kernel_platform::vdso::arm64::{
-    ARM64_VDSO_PAGE, ARM64_VDSO_SONAME, ARM64_VVAR_PAGE, SYM_CLOCK_GETRES, SYM_CLOCK_GETTIME,
-    SYM_GETTIMEOFDAY, SYM_RT_SIGRETURN, build_arm64_vdso_image,
+    ARM64_VDSO_PAGE, ARM64_VDSO_SONAME, ARM64_VDSO_VERSION, ARM64_VVAR_PAGE, SYM_CLOCK_GETRES,
+    SYM_CLOCK_GETTIME, SYM_GETTIMEOFDAY, SYM_RT_SIGRETURN, build_arm64_vdso_image,
 };
 use rvisor_kernel_platform::vdso::{
-    VDSO_PAGE_SIZE, VvarData, VvarError, VvarPage, VvarUpdater, compute_mult_shift,
-    lookup_vdso_soname, lookup_vdso_symbol, ticks_to_nanos, vdso_page_for_layout,
-    vvar_page_for_layout,
+    VDSO_PAGE_SIZE, VvarData, VvarError, VvarPage, VvarUpdater, compute_mult_shift, elf_sysv_hash,
+    lookup_vdso_soname, lookup_vdso_symbol, ticks_to_nanos, ticks_to_nanos_ceil,
+    vdso_page_for_layout, vvar_page_for_layout,
 };
 
 // ============================================================================
@@ -34,52 +34,115 @@ fn k5_vdso_elf64_headers_dynamic_hash_and_symbol_resolution() {
     let img = build_arm64_vdso_image();
     assert_eq!(img.len(), VDSO_PAGE_SIZE);
 
+    let r_u16 = |off: usize| u16::from_le_bytes(img[off..off + 2].try_into().unwrap());
+    let r_u32 = |off: usize| u32::from_le_bytes(img[off..off + 4].try_into().unwrap());
+    let r_u64 = |off: usize| u64::from_le_bytes(img[off..off + 8].try_into().unwrap());
+
     // 1. Verify Elf64_Ehdr.
     assert_eq!(&img[0..4], &ELF_MAGIC);
     assert_eq!(img[4], ELFCLASS64);
     assert_eq!(img[5], ELFDATA2LSB);
     assert_eq!(img[6], EV_CURRENT);
-    let e_type = u16::from_le_bytes(img[16..18].try_into().unwrap());
-    let e_machine = u16::from_le_bytes(img[18..20].try_into().unwrap());
-    let e_phoff = u64::from_le_bytes(img[32..40].try_into().unwrap());
-    let e_ehsize = u16::from_le_bytes(img[52..54].try_into().unwrap());
-    let e_phentsize = u16::from_le_bytes(img[54..56].try_into().unwrap());
-    let e_phnum = u16::from_le_bytes(img[56..58].try_into().unwrap());
-    assert_eq!(e_type, ET_DYN);
-    assert_eq!(e_machine, EM_AARCH64);
+    assert_eq!(r_u16(16), ET_DYN);
+    assert_eq!(r_u16(18), EM_AARCH64);
+    let e_phoff = r_u64(32) as usize;
     assert_eq!(e_phoff, 64);
-    assert_eq!(e_ehsize, 64);
-    assert_eq!(e_phentsize, 56);
-    assert_eq!(e_phnum, 2);
+    assert_eq!(r_u16(52), 64);
+    assert_eq!(r_u16(54), 56);
+    assert_eq!(r_u16(56), 2);
 
     // 2. Verify PT_LOAD (RX) and PT_DYNAMIC (R).
-    let ph0 = e_phoff as usize;
+    let ph0 = e_phoff;
     let ph1 = ph0 + 56;
-    assert_eq!(
-        u32::from_le_bytes(img[ph0..ph0 + 4].try_into().unwrap()),
-        PT_LOAD
-    );
-    assert_eq!(
-        u32::from_le_bytes(img[ph0 + 4..ph0 + 8].try_into().unwrap()),
-        PF_R | PF_X
-    );
-    assert_eq!(
-        u64::from_le_bytes(img[ph0 + 32..ph0 + 40].try_into().unwrap()),
-        VDSO_PAGE_SIZE as u64
-    );
-    assert_eq!(
-        u32::from_le_bytes(img[ph1..ph1 + 4].try_into().unwrap()),
-        PT_DYNAMIC
-    );
-    assert_eq!(
-        u32::from_le_bytes(img[ph1 + 4..ph1 + 8].try_into().unwrap()),
-        PF_R
-    );
+    assert_eq!(r_u32(ph0), PT_LOAD);
+    assert_eq!(r_u32(ph0 + 4), PF_R | PF_X);
+    assert_eq!(r_u64(ph0 + 32), VDSO_PAGE_SIZE as u64);
+    assert_eq!(r_u32(ph1), PT_DYNAMIC);
+    assert_eq!(r_u32(ph1 + 4), PF_R);
 
-    // 3. Verify DT_SONAME.
+    let dyn_off = r_u64(ph1 + 8) as usize;
+    let dyn_sz = r_u64(ph1 + 32) as usize;
+
+    // 3. Verify DT_SONAME and GNU symbol versioning tags (DT_VERSYM, DT_VERDEF, DT_VERDEFNUM).
     assert_eq!(lookup_vdso_soname(&img), Some(ARM64_VDSO_SONAME));
 
-    // 4. Resolve all 4 exported __kernel_* symbols via SysV .hash / .dynsym lookup.
+    const DT_NULL: u64 = 0;
+    const DT_STRTAB: u64 = 5;
+    const DT_STRSZ: u64 = 10;
+    const DT_VERSYM: u64 = 0x6FFF_FFF0;
+    const DT_VERDEF: u64 = 0x6FFF_FFFC;
+    const DT_VERDEFNUM: u64 = 0x6FFF_FFFD;
+    const VER_FLG_BASE: u16 = 1;
+
+    let mut strtab_off = None;
+    let mut strsz = None;
+    let mut versym_off = None;
+    let mut verdef_off = None;
+    let mut verdefnum = None;
+
+    for i in 0..(dyn_sz / 16) {
+        let tag = r_u64(dyn_off + i * 16);
+        let val = r_u64(dyn_off + i * 16 + 8);
+        match tag {
+            DT_NULL => break,
+            DT_STRTAB => strtab_off = Some(val as usize),
+            DT_STRSZ => strsz = Some(val as usize),
+            DT_VERSYM => versym_off = Some(val as usize),
+            DT_VERDEF => verdef_off = Some(val as usize),
+            DT_VERDEFNUM => verdefnum = Some(val),
+            _ => {}
+        }
+    }
+
+    let strtab_off = strtab_off.expect("DT_STRTAB");
+    let strsz = strsz.expect("DT_STRSZ");
+    let versym_off = versym_off.expect("DT_VERSYM");
+    let verdef_off = verdef_off.expect("DT_VERDEF");
+    assert_eq!(verdefnum, Some(2), "DT_VERDEFNUM must be 2");
+
+    let strtab = &img[strtab_off..strtab_off + strsz];
+    let cstr_at = |off: usize| -> &str {
+        let end = strtab[off..].iter().position(|&b| b == 0).unwrap();
+        core::str::from_utf8(&strtab[off..off + end]).unwrap()
+    };
+
+    // `.gnu.version`: 6 entries = [0 (*local*), 2, 2, 2, 2, 2]
+    let versyms: Vec<u16> = (0..6).map(|i| r_u16(versym_off + i * 2)).collect();
+    assert_eq!(versyms, vec![0, 2, 2, 2, 2, 2]);
+
+    // `.gnu.version_d`: Entry 0 (BASE "linux-vdso.so.1", hash 0x0deebfa1) +
+    // Entry 1 ("LINUX_2.6.39", hash 0x075fcb89).
+    assert_eq!(elf_sysv_hash(ARM64_VDSO_SONAME.as_bytes()), 0x0DEE_BFA1);
+    assert_eq!(elf_sysv_hash(ARM64_VDSO_VERSION.as_bytes()), 0x075F_CB89);
+
+    assert_eq!(r_u16(verdef_off), 1); // vd_version
+    assert_eq!(r_u16(verdef_off + 2), VER_FLG_BASE); // vd_flags
+    assert_eq!(r_u16(verdef_off + 4), 1); // vd_ndx
+    assert_eq!(r_u16(verdef_off + 6), 1); // vd_cnt
+    assert_eq!(r_u32(verdef_off + 8), 0x0DEE_BFA1); // vd_hash
+    let vd0_aux = r_u32(verdef_off + 12) as usize;
+    let vd0_next = r_u32(verdef_off + 16) as usize;
+    assert_eq!(vd0_aux, 20);
+    assert_eq!(vd0_next, 28);
+    assert_eq!(
+        cstr_at(r_u32(verdef_off + vd0_aux) as usize),
+        ARM64_VDSO_SONAME
+    );
+    assert_eq!(r_u32(verdef_off + vd0_aux + 4), 0);
+
+    let vd1 = verdef_off + vd0_next;
+    assert_eq!(r_u16(vd1), 1); // vd_version
+    assert_eq!(r_u16(vd1 + 2), 0); // vd_flags
+    assert_eq!(r_u16(vd1 + 4), 2); // vd_ndx
+    assert_eq!(r_u16(vd1 + 6), 1); // vd_cnt
+    assert_eq!(r_u32(vd1 + 8), 0x075F_CB89); // vd_hash
+    let vd1_aux = r_u32(vd1 + 12) as usize;
+    assert_eq!(vd1_aux, 20);
+    assert_eq!(r_u32(vd1 + 16), 0); // vd_next == 0 (end of list)
+    assert_eq!(cstr_at(r_u32(vd1 + vd1_aux) as usize), ARM64_VDSO_VERSION);
+    assert_eq!(r_u32(vd1 + vd1_aux + 4), 0);
+
+    // 4. Resolve all 4 exported __kernel_* function symbols via SysV .hash / .dynsym lookup.
     let sigret = lookup_vdso_symbol(&img, SYM_RT_SIGRETURN).expect("__kernel_rt_sigreturn");
     let gettime = lookup_vdso_symbol(&img, SYM_CLOCK_GETTIME).expect("__kernel_clock_gettime");
     let getres = lookup_vdso_symbol(&img, SYM_CLOCK_GETRES).expect("__kernel_clock_getres");
@@ -95,14 +158,25 @@ fn k5_vdso_elf64_headers_dynamic_hash_and_symbol_resolution() {
     }
     assert!(sigret < gettime && gettime < getres && getres < gtod);
 
-    // __kernel_rt_sigreturn must start with exact `mov x8, #139; svc #0`.
+    // __kernel_rt_sigreturn must start with exact `mov x8, #139; svc #0` followed by `udf #0` padding.
     let sigret_idx = sigret as usize;
     assert_eq!(
         &img[sigret_idx..sigret_idx + SIGRETURN_TRAMPOLINE_BYTES.len()],
         &SIGRETURN_TRAMPOLINE_BYTES
     );
+    assert_eq!(
+        &img[sigret_idx + 8..sigret_idx + 16],
+        &[0u8; 8],
+        "padding after __kernel_rt_sigreturn must be `udf #0` (0x0000_0000)"
+    );
 
-    // 5. Missing symbols and malformed images cleanly return None.
+    // 5. Non-function / SHN_ABS version symbols (`LINUX_2.6.39`), missing symbols, and
+    //    malformed images cleanly return None.
+    assert_eq!(
+        lookup_vdso_symbol(&img, ARM64_VDSO_VERSION),
+        None,
+        "SHN_ABS STT_OBJECT version tag must not resolve as a callable vDSO symbol"
+    );
     assert_eq!(lookup_vdso_symbol(&img, "__kernel_does_not_exist"), None);
     assert_eq!(lookup_vdso_symbol(&img, ""), None);
     assert_eq!(lookup_vdso_symbol(&img[..32], SYM_CLOCK_GETTIME), None);
@@ -213,7 +287,7 @@ fn k5_vvar_calibration_precision_and_overflow_across_frequencies() {
         (1, true),             // Extreme low frequency (1 Hz)
     ];
 
-    let mut page = VvarPage::new();
+    let page = VvarPage::new();
     // SAFETY: `page` stays alive and exclusively written by `updater` for the test scope.
     let mut updater = unsafe { VvarUpdater::from_raw(page.as_mut_ptr()) }.expect("updater");
     assert_eq!(
@@ -233,8 +307,9 @@ fn k5_vvar_calibration_precision_and_overflow_across_frequencies() {
 
         // 0 ticks -> 0 ns.
         assert_eq!(ticks_to_nanos(0, mult, shift), 0);
+        assert_eq!(ticks_to_nanos_ceil(0, mult, shift), 0);
 
-        // Short & medium deltas: 1 tick, 1 us, 1 ms, 1 s -> < 1 ns error relative to exact floor.
+        // Short & medium deltas: 1 tick, 1 us, 1 ms, 1 s -> <= 1 ns error relative to exact floor.
         let test_ticks = [1u64, (freq / 1_000_000).max(1), (freq / 1_000).max(1), freq];
         for ticks in test_ticks {
             let approx_ns = ticks_to_nanos(ticks, mult, shift);
@@ -244,7 +319,6 @@ fn k5_vvar_calibration_precision_and_overflow_across_frequencies() {
                 diff <= 1,
                 "freq={freq} ticks={ticks}: approx={approx_ns} exact={exact_floor_ns} diff={diff} > 1 ns"
             );
-            // Monotonicity across adjacent tick.
             assert!(ticks_to_nanos(ticks + 1, mult, shift) >= approx_ns);
         }
 
@@ -265,6 +339,21 @@ fn k5_vvar_calibration_precision_and_overflow_across_frequencies() {
             );
         }
 
+        // Extreme delta overflow saturation: `u64::MAX` ticks at 24 MHz (~24,000 years!)
+        // must saturate cleanly to `u64::MAX` instead of truncating/wrapping.
+        if freq < 1_000_000_000 {
+            assert_eq!(
+                ticks_to_nanos_ceil(u64::MAX, mult, shift),
+                u64::MAX,
+                "ticks_to_nanos_ceil must saturate on overflow for freq={freq}"
+            );
+            assert_eq!(
+                ticks_to_nanos(u64::MAX, mult, shift),
+                u64::MAX,
+                "ticks_to_nanos must saturate on overflow for freq={freq}"
+            );
+        }
+
         // Verify VvarUpdater::calibrate publishes the exact same (mult, shift, cntfrq_hz).
         let snap = updater
             .calibrate(1_000_000, 1_700_000_000_000_000_000, 500, freq)
@@ -279,7 +368,7 @@ fn k5_vvar_calibration_precision_and_overflow_across_frequencies() {
 #[test]
 fn k5_vvar_monotonic_clamping_never_steps_backward() {
     let freq = 24_000_000u64; // fractional ns/tick (41.666... ns/tick)
-    let mut page = VvarPage::new();
+    let page = VvarPage::new();
     // SAFETY: `page` stays alive and exclusively written by `updater`.
     let mut updater = unsafe { VvarUpdater::from_raw(page.as_mut_ptr()) }.expect("updater");
 
@@ -319,35 +408,135 @@ fn k5_vvar_monotonic_clamping_never_steps_backward() {
         prev = next;
     }
 
-    // Counter reset (e.g., restore onto another host with lower CNTVCT_EL0):
-    // mono_base_ns MUST still stay >= previous mono_clamp_ns!
+    // Backward CLOCK_REALTIME adjustment (e.g. NTP step -3600s) MUST be allowed to step
+    // backward while CLOCK_MONOTONIC stays monotonically clamped!
     let prev_clamp = prev.mono_clamp_ns;
-    let restored = updater
-        .calibrate(1234, r0, 10, freq)
-        .expect("calibrate after counter reset");
-    assert!(restored.mono_base_ns >= prev_clamp);
-    assert!(restored.mono_clamp_ns >= prev_clamp);
+    let ntp_back_real = r0 - 3_600_000_000_000;
+    let after_ntp = updater
+        .calibrate(prev_clamp - 5_000_000_000, ntp_back_real, c0 + 201, freq)
+        .expect("ntp backward step");
+    assert_eq!(
+        after_ntp.real_base_ns, ntp_back_real,
+        "CLOCK_REALTIME must reflect backward NTP adjustment"
+    );
+    assert!(
+        after_ntp.mono_base_ns >= prev.monotonic_at(c0 + 201),
+        "CLOCK_MONOTONIC must stay monotonically clamped across backward NTP step"
+    );
 
-    // Simulated snapshot restore attaching `from_existing_raw` preserves clamp and clone_gen.
+    // Same-host live-upgrade reattach via `from_existing_raw` preserves clamp, clone_gen,
+    // and same-host counter domain.
+    let clamp_before_reattach = after_ntp.mono_clamp_ns;
     let clone_gen = updater.bump_clone_generation();
     assert_eq!(clone_gen, 1);
     let _ = updater;
     // SAFETY: previous updater dropped; sole owner of `page`.
-    let mut restored_updater =
+    let mut reattached =
         unsafe { VvarUpdater::from_existing_raw(page.as_mut_ptr()) }.expect("from_existing_raw");
-    assert_eq!(restored_updater.clone_generation(), 1);
-    assert!(restored_updater.mono_clamp_ns() >= prev_clamp);
-    let after_restore = restored_updater
-        .calibrate(0, r0, 5, freq)
+    assert_eq!(reattached.clone_generation(), 1);
+    assert!(reattached.mono_clamp_ns() >= clamp_before_reattach);
+    let after_reattach = reattached
+        .calibrate(0, ntp_back_real, c0 + 202, freq)
         .expect("calibrate after from_existing_raw");
-    assert!(after_restore.mono_base_ns >= prev_clamp);
-    assert_eq!(after_restore.clone_generation, 1);
+    assert!(after_reattach.mono_base_ns >= after_ntp.monotonic_at(c0 + 202));
+    assert_eq!(after_reattach.clone_generation, 1);
+}
+
+#[test]
+fn k5_vvar_cross_host_snapshot_restore_prevents_clock_corruption() {
+    // Source host: 24 MHz counter starting at 10_000 ticks, mono = 50s.
+    let src_freq = 24_000_000u64;
+    let page = VvarPage::new();
+    // SAFETY: `page` stays alive and exclusively written by one updater at a time.
+    let mut src_updater = unsafe { VvarUpdater::from_raw(page.as_mut_ptr()) }.expect("src updater");
+    src_updater
+        .calibrate(50_000_000_000, 1_700_000_000_000_000_000, 10_000, src_freq)
+        .expect("src calibrate");
+    assert_eq!(src_updater.bump_clone_generation(), 1);
+
+    // Guest executes for 1 second on source host (24_000_000 ticks -> counter = 24_010_000).
+    // Warden pauses guest and freezes vvar before capturing snapshot.
+    let frozen = src_updater.freeze_for_snapshot(24_010_000);
+    assert!(
+        frozen.mono_clamp_ns >= 51_000_000_000,
+        "freeze_for_snapshot must advance mono_clamp_ns to source guest's current time"
+    );
+    assert_eq!(frozen.mono_base_ns, frozen.mono_clamp_ns);
+    assert_eq!(frozen.cntvct_base, 24_010_000);
+    assert!(frozen.is_calibrated()); // Source sandbox could still resume at full vDSO speed.
+    let _ = src_updater;
+
+    // Destination Host A: MUCH HIGHER CNTVCT_EL0 (+10^15 ticks -> would corrupt mono forward
+    // by ~482 days if subtracted against source cntvct_base!) AND different CNTFRQ_EL0 (100 MHz).
+    // SAFETY: previous updater consumed; sole writer to `page`.
+    let mut dest_a =
+        unsafe { VvarUpdater::from_restored_raw(page.as_mut_ptr()) }.expect("from_restored_raw A");
+    let pre_cal_a = page.snapshot();
+    assert_eq!(
+        pre_cal_a.mult, 0,
+        "from_restored_raw must enable syscall fallback until calibrated"
+    );
+    assert_eq!(pre_cal_a.shift, 0);
+    assert_eq!(dest_a.clone_generation(), 1);
+    assert_eq!(dest_a.mono_clamp_ns(), frozen.mono_clamp_ns);
+
+    let dest_a_mono = 60_000_000_000u64;
+    let dest_a_cntvct = 1_000_000_000_000_000u64; // +10^15 ticks!
+    let dest_a_freq = 100_000_000u64;
+    let cal_a = dest_a
+        .calibrate(
+            dest_a_mono,
+            1_700_000_010_000_000_000,
+            dest_a_cntvct,
+            dest_a_freq,
+        )
+        .expect("dest A calibrate");
+    assert_eq!(
+        cal_a.mono_base_ns, dest_a_mono,
+        "cross-host restore MUST NOT extrapolate foreign CNTVCT_EL0 (+10^15 ticks -> +482 days!)"
+    );
+    assert!(cal_a.mono_base_ns >= frozen.mono_clamp_ns);
+    assert_eq!(cal_a.cntvct_base, dest_a_cntvct);
+    assert_eq!(cal_a.cntfrq_hz, dest_a_freq);
+    assert_eq!(cal_a.clone_generation, 1);
+
+    // Frequency change guard inside `calibrate()`: even without `from_restored_raw`,
+    // changing `counter_freq_hz` must NOT extrapolate using the old frequency's (mult, shift).
+    let freq_switch = dest_a
+        .calibrate(
+            65_000_000_000,
+            1_700_000_015_000_000_000,
+            dest_a_cntvct + 1_000_000_000_000_000,
+            50_000_000,
+        )
+        .expect("freq switch calibrate");
+    assert_eq!(
+        freq_switch.mono_base_ns, 65_000_000_000,
+        "different counter_freq_hz must not extrapolate against previous domain's counter"
+    );
+    let _ = dest_a;
+
+    // Destination Host B: LOWER host CLOCK_MONOTONIC (1 ms) and LOWER CNTVCT_EL0 (500 ticks):
+    // must clamp to `freq_switch.mono_clamp_ns` (never step backward!).
+    // SAFETY: previous updater consumed; sole writer to `page`.
+    let mut dest_b =
+        unsafe { VvarUpdater::from_restored_raw(page.as_mut_ptr()) }.expect("from_restored_raw B");
+    let cal_b = dest_b
+        .calibrate(1_000_000, 1_700_000_020_000_000_000, 500, 62_500_000)
+        .expect("dest B calibrate");
+    assert_eq!(
+        cal_b.mono_base_ns, freq_switch.mono_clamp_ns,
+        "destination host with lower host_mono_ns must clamp at source mono_clamp_ns"
+    );
+    assert_eq!(cal_b.mono_clamp_ns, freq_switch.mono_clamp_ns);
 }
 
 #[test]
 fn k5_vvar_clone_generation_and_odd_seqlock_torn_read_prevention() {
-    let mut page = VvarPage::new();
-    // SAFETY: `page` stays alive for the test scope.
+    // Wrap `VvarPage` in `Arc` BEFORE deriving the raw pointer for `VvarUpdater`
+    // so the inner `Box<AlignedPage>` is never moved after capturing the raw pointer.
+    let page = Arc::new(VvarPage::new());
+    // SAFETY: `page` stays alive inside `Arc` (never moved) and `updater` is the sole writer.
     let mut updater = unsafe { VvarUpdater::from_raw(page.as_mut_ptr()) }.expect("updater");
 
     let snap0 = updater
@@ -373,7 +562,6 @@ fn k5_vvar_clone_generation_and_odd_seqlock_torn_read_prevention() {
     // Multi-threaded concurrent seqlock stress test:
     // Writer updates correlated fields (cntvct_base = k, mono = base + k*1000, real = mono + 777)
     // and bumps clone_generation; reader verifies ZERO torn snapshots across 10,000 updates!
-    let page = Arc::new(page);
     let stop = Arc::new(AtomicBool::new(false));
     let reads = Arc::new(AtomicU64::new(0));
 
@@ -436,11 +624,11 @@ fn k5_vvar_clone_generation_and_odd_seqlock_torn_read_prevention() {
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 mod arm64_live_tests {
     use super::*;
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
 
     use rvisor_kernel_abi::time::{
-        CLOCK_MONOTONIC, CLOCK_MONOTONIC_COARSE, CLOCK_PROCESS_CPUTIME_ID, CLOCK_REALTIME,
-        CLOCK_REALTIME_COARSE, Timespec,
+        CLOCK_BOOTTIME, CLOCK_MONOTONIC, CLOCK_MONOTONIC_COARSE, CLOCK_MONOTONIC_RAW,
+        CLOCK_PROCESS_CPUTIME_ID, CLOCK_REALTIME, CLOCK_REALTIME_COARSE, Timespec,
     };
     use rvisor_kernel_arch::Regs;
     use rvisor_kernel_arch::arm64::syscall::{
@@ -454,6 +642,8 @@ mod arm64_live_tests {
         install_arm64_vdso, read_cntfrq_el0, read_cntvct_el0,
     };
     use rvisor_kernel_platform::{LinuxHost, PtraceAddressSpace, PtracePlatform};
+
+    const SYS_GETTIMEOFDAY: u64 = 169;
 
     // Verified AArch64 guest harness sequences (assembled via GNU `as` + `objdump -d -r`, 0 relocs).
     const HARNESS_CALL_ONCE: [u32; 3] = [
@@ -575,10 +765,17 @@ mod arm64_live_tests {
             })
             .expect("vcpu");
 
-        let vdso = install_arm64_vdso(&host, &platform, &space).expect("install_arm64_vdso");
+        // SAFETY: `host` outlives `vdso`, and we tear down via `vdso.uninstall`.
+        let vdso =
+            unsafe { install_arm64_vdso(&host, &platform, &space) }.expect("install_arm64_vdso");
+        assert_eq!(vdso.vvar_guest_addr(), ARM64_VVAR_PAGE);
+        assert_eq!(vdso.vdso_guest_addr(), ARM64_VDSO_PAGE);
+        assert_eq!(vdso.vvar_region().len, VDSO_PAGE_SIZE);
+        assert_eq!(vdso.vdso_region().len, VDSO_PAGE_SIZE);
+
         let img = build_arm64_vdso_image();
         let gettime_off = lookup_vdso_symbol(&img, SYM_CLOCK_GETTIME).unwrap();
-        let gettime_addr = vdso.vdso_addr() + gettime_off;
+        let gettime_addr = vdso.vdso_guest_addr() + gettime_off;
 
         let code_addr = 0x0000_0000_0050_0000u64;
         let fault_code_addr = 0x0000_0000_0051_0000u64;
@@ -643,9 +840,11 @@ mod arm64_live_tests {
             "guest monotonic {guest_final_ns} outside host window [{lower}, {upper}]"
         );
 
+        // Exercise `InstalledArm64Vdso::uninstall` on a live address space before dropping `space`.
+        vdso.uninstall(&host, &platform, &space)
+            .expect("uninstall vdso");
         drop(vcpu);
         drop(space);
-        vdso.release(&host).expect("release vdso");
         host.release_region(data.id).unwrap();
         host.release_region(fault_code.id).unwrap();
         host.release_region(code.id).unwrap();
@@ -663,12 +862,18 @@ mod arm64_live_tests {
             })
             .expect("vcpu");
 
-        let vdso = install_arm64_vdso(&host, &platform, &space).expect("install_arm64_vdso");
+        // SAFETY: `host` outlives `vdso`, and we tear down via `vdso.release` after dropping `space`.
+        let mut vdso =
+            unsafe { install_arm64_vdso(&host, &platform, &space) }.expect("install_arm64_vdso");
         let img = build_arm64_vdso_image();
-        let sigret_addr = vdso.vdso_addr() + lookup_vdso_symbol(&img, SYM_RT_SIGRETURN).unwrap();
-        let gettime_addr = vdso.vdso_addr() + lookup_vdso_symbol(&img, SYM_CLOCK_GETTIME).unwrap();
-        let getres_addr = vdso.vdso_addr() + lookup_vdso_symbol(&img, SYM_CLOCK_GETRES).unwrap();
-        let gtod_addr = vdso.vdso_addr() + lookup_vdso_symbol(&img, SYM_GETTIMEOFDAY).unwrap();
+        let sigret_addr =
+            vdso.vdso_guest_addr() + lookup_vdso_symbol(&img, SYM_RT_SIGRETURN).unwrap();
+        let gettime_addr =
+            vdso.vdso_guest_addr() + lookup_vdso_symbol(&img, SYM_CLOCK_GETTIME).unwrap();
+        let getres_addr =
+            vdso.vdso_guest_addr() + lookup_vdso_symbol(&img, SYM_CLOCK_GETRES).unwrap();
+        let gtod_addr =
+            vdso.vdso_guest_addr() + lookup_vdso_symbol(&img, SYM_GETTIMEOFDAY).unwrap();
 
         let code_addr = 0x0000_0000_0054_0000u64;
         let data_addr = 0x0000_0000_0055_0000u64;
@@ -738,10 +943,9 @@ mod arm64_live_tests {
             assert_eq!(regs.general.pt.x[0], 0);
         }
 
-        // 4. __kernel_gettimeofday(&tv, &tz) and (NULL, &tz).
+        // 4. __kernel_gettimeofday combinations: (tv, tz), (tv, NULL), (NULL, tz), (NULL, NULL).
         {
             let tz_addr = data_addr + 32;
-            // Pre-fill tz with non-zero sentinel to confirm vDSO zeroes both i32s.
             unsafe {
                 ((data.base + 32) as *mut [i32; 2]).write_volatile([42, 99]);
             }
@@ -763,7 +967,20 @@ mod arm64_live_tests {
             let tz = unsafe { ((data.base + 32) as *const [i32; 2]).read_volatile() };
             assert_eq!(tz, [0, 0]);
 
-            // NULL tv with non-NULL tz still zeroes tz and returns 0.
+            // (tv, NULL) fills tv with zero traps and does not fault on NULL tz.
+            let h0_us2 = host.realtime_nanos() / 1_000;
+            let (exit_tv_only, regs_tv_only) = call_vdso(gtod_addr, data_addr, 0);
+            let h1_us2 = host.realtime_nanos() / 1_000;
+            assert_eq!(exit_tv_only, Exit::Syscall);
+            assert_eq!(regs_tv_only.general.pt.x[8], SYS_GETPID);
+            assert_eq!(regs_tv_only.general.pt.x[0], 0);
+            let tv2 = read_timespec(&data, 0);
+            let g_us2 = (tv2.tv_sec as u64) * 1_000_000 + (tv2.tv_nsec as u64);
+            assert!(
+                g_us2 >= h0_us2.saturating_sub(10_000) && g_us2 <= h1_us2.saturating_add(10_000)
+            );
+
+            // (NULL, tz) zeroes tz and returns 0.
             unsafe {
                 ((data.base + 32) as *mut [i32; 2]).write_volatile([-7, 13]);
             }
@@ -773,18 +990,59 @@ mod arm64_live_tests {
             assert_eq!(regs2.general.pt.x[0], 0);
             let tz2 = unsafe { ((data.base + 32) as *const [i32; 2]).read_volatile() };
             assert_eq!(tz2, [0, 0]);
+
+            // (NULL, NULL) returns 0 with zero traps and no fault.
+            let (exit3, regs3) = call_vdso(gtod_addr, 0, 0);
+            assert_eq!(exit3, Exit::Syscall);
+            assert_eq!(regs3.general.pt.x[8], SYS_GETPID);
+            assert_eq!(regs3.general.pt.x[0], 0);
         }
 
-        // 5. Unsupported clk_id (`CLOCK_PROCESS_CPUTIME_ID = 2`) MUST fall back to SYS_CLOCK_GETTIME (113).
-        {
-            let (exit, regs) = call_vdso(gettime_addr, CLOCK_PROCESS_CPUTIME_ID as u64, data_addr);
-            assert_eq!(exit, Exit::Syscall);
-            assert_eq!(regs.general.pt.x[8], SYS_CLOCK_GETTIME);
-            assert_eq!(regs.general.pt.x[0], CLOCK_PROCESS_CPUTIME_ID as u64);
-            assert_eq!(regs.general.pt.x[1], data_addr);
+        // 5. Upper-32-bit garbage in `x0` (AAPCS64 C `int` argument only defines `w0`):
+        //    both `__kernel_clock_gettime` and `__kernel_clock_getres` must handle it zero-trap!
+        for &(dirty_x0, expected_res_ns) in &[
+            (0xDEAD_BEEF_0000_0001u64, 1i64), // CLOCK_MONOTONIC with upper garbage
+            (0xFFFF_FFFF_0000_0000u64, 1i64), // CLOCK_REALTIME with upper garbage
+        ] {
+            let (exit_gt, regs_gt) = call_vdso(gettime_addr, dirty_x0, data_addr);
+            assert_eq!(exit_gt, Exit::Syscall);
+            assert_eq!(
+                regs_gt.general.pt.x[8], SYS_GETPID,
+                "dirty upper-32 x0={dirty_x0:#x} must take vDSO fast path"
+            );
+            assert_eq!(regs_gt.general.pt.x[0], 0);
+            assert!(read_timespec(&data, 0).is_valid());
+
+            let (exit_gr, regs_gr) = call_vdso(getres_addr, dirty_x0, data_addr);
+            assert_eq!(exit_gr, Exit::Syscall);
+            assert_eq!(regs_gr.general.pt.x[8], SYS_GETPID);
+            assert_eq!(regs_gr.general.pt.x[0], 0);
+            let res = read_timespec(&data, 0);
+            assert_eq!((res.tv_sec, res.tv_nsec), (0, expected_res_ns));
         }
 
-        // 6. NULL tp in `__kernel_clock_gettime` MUST fall back to SYS_CLOCK_GETTIME (113) so kernel returns -EFAULT.
+        // 6. Unsupported / invalid clock IDs MUST fall back to SYS_CLOCK_GETTIME (113)
+        //    and SYS_CLOCK_GETRES (114) with `x0` and `x1` intact.
+        for &unsupported_clk in &[
+            CLOCK_PROCESS_CPUTIME_ID as u32 as u64,
+            CLOCK_MONOTONIC_RAW as u32 as u64,
+            CLOCK_BOOTTIME as u32 as u64,
+            (-1i32) as u32 as u64,
+        ] {
+            let (exit_gt, regs_gt) = call_vdso(gettime_addr, unsupported_clk, data_addr);
+            assert_eq!(exit_gt, Exit::Syscall);
+            assert_eq!(regs_gt.general.pt.x[8], SYS_CLOCK_GETTIME);
+            assert_eq!(regs_gt.general.pt.x[0], unsupported_clk);
+            assert_eq!(regs_gt.general.pt.x[1], data_addr);
+
+            let (exit_gr, regs_gr) = call_vdso(getres_addr, unsupported_clk, data_addr);
+            assert_eq!(exit_gr, Exit::Syscall);
+            assert_eq!(regs_gr.general.pt.x[8], SYS_CLOCK_GETRES);
+            assert_eq!(regs_gr.general.pt.x[0], unsupported_clk);
+            assert_eq!(regs_gr.general.pt.x[1], data_addr);
+        }
+
+        // 7. NULL tp in `__kernel_clock_gettime` MUST fall back to SYS_CLOCK_GETTIME (113).
         {
             let (exit, regs) = call_vdso(gettime_addr, CLOCK_MONOTONIC as u64, 0);
             assert_eq!(exit, Exit::Syscall);
@@ -793,28 +1051,16 @@ mod arm64_live_tests {
             assert_eq!(regs.general.pt.x[1], 0);
         }
 
-        // 7. Unsupported clk_id in `__kernel_clock_getres` MUST fall back to SYS_CLOCK_GETRES (114).
-        {
-            let (exit, regs) = call_vdso(getres_addr, CLOCK_PROCESS_CPUTIME_ID as u64, data_addr);
-            assert_eq!(exit, Exit::Syscall);
-            assert_eq!(regs.general.pt.x[8], SYS_CLOCK_GETRES);
-            assert_eq!(regs.general.pt.x[0], CLOCK_PROCESS_CPUTIME_ID as u64);
-            assert_eq!(regs.general.pt.x[1], data_addr);
-        }
-
-        let mut vdso = vdso;
-
         // 8. Live 128-bit `mul + umulh` hardware verification:
         //    Force a huge tick delta (`delta = 2^36` ticks) whose product `delta * mult`
         //    exceeds `u64::MAX`, exercising the high 64-bit `umulh` path on live ARM64
         //    silicon and verifying it matches `VvarData::monotonic_at`.
         {
-            const SYS_GETTIMEOFDAY: u64 = 169;
             let freq = read_cntfrq_el0();
             let now_cnt = read_cntvct_el0();
             let huge_delta_base = now_cnt.saturating_sub(1u64 << 36);
             let snap = vdso
-                .updater
+                .updater_mut()
                 .calibrate(
                     1_000_000_000,
                     1_700_000_000_000_000_000,
@@ -837,12 +1083,69 @@ mod arm64_live_tests {
                 (expected_lo..=expected_hi).contains(&guest_ns),
                 "128-bit mul+umulh mismatch: guest={guest_ns} not in [{expected_lo}, {expected_hi}]"
             );
+        }
 
-            // 9. Uncalibrated zeroed `vvar` cleanly falls back to syscalls (113 and 169)
-            //    without dividing by zero or clobbering `x0`/`x1`.
-            // SAFETY: sole writer to `vdso.vvar_region` while guest is stopped.
-            let _zeroed = unsafe { VvarUpdater::from_host_region(&vdso.vvar_region) }
-                .expect("reset vvar to zero");
+        // 9. Live AArch64 counter regression (`cntvct_base > CNTVCT_EL0`) + backward
+        //    CLOCK_REALTIME step while CLOCK_MONOTONIC stays clamped:
+        //    `subs; csel ..., lo` must clamp delta to 0 (preventing unsigned wraparound!)
+        //    for BOTH `__kernel_clock_gettime` and `__kernel_gettimeofday`.
+        {
+            let freq = read_cntfrq_el0();
+            let prev_clamp = vdso.updater().mono_clamp_ns();
+            let future_cntvct = read_cntvct_el0().saturating_add(1_000_000);
+            let earlier_real_ns = 1_600_000_000_123_456_000u64;
+            let snap = vdso
+                .updater_mut()
+                .calibrate(
+                    prev_clamp.saturating_sub(50_000_000),
+                    earlier_real_ns,
+                    future_cntvct,
+                    freq,
+                )
+                .expect("calibrate future cntvct_base");
+            assert!(snap.mono_base_ns >= prev_clamp);
+            assert_eq!(snap.real_base_ns, earlier_real_ns);
+
+            let (exit_m, regs_m) = call_vdso(gettime_addr, CLOCK_MONOTONIC as u64, data_addr);
+            assert_eq!(exit_m, Exit::Syscall);
+            assert_eq!(regs_m.general.pt.x[8], SYS_GETPID);
+            assert_eq!(regs_m.general.pt.x[0], 0);
+            let ts_m = read_timespec(&data, 0);
+            let mono_ns = (ts_m.tv_sec as u64) * 1_000_000_000 + (ts_m.tv_nsec as u64);
+            assert_eq!(
+                mono_ns, snap.mono_base_ns,
+                "negative counter delta must clamp to 0 (no unsigned wrap)"
+            );
+
+            let (exit_g, regs_g) = call_vdso(gtod_addr, data_addr, 0);
+            assert_eq!(exit_g, Exit::Syscall);
+            assert_eq!(regs_g.general.pt.x[8], SYS_GETPID);
+            assert_eq!(regs_g.general.pt.x[0], 0);
+            let tv = read_timespec(&data, 0);
+            assert_eq!(tv.tv_sec, (earlier_real_ns / 1_000_000_000) as i64);
+            assert_eq!(
+                tv.tv_nsec,
+                ((earlier_real_ns % 1_000_000_000) / 1_000) as i64
+            );
+
+            // Restore live calibration for subsequent checks.
+            vdso.updater_mut()
+                .calibrate_from_host(&host)
+                .expect("re-calibrate from host");
+        }
+
+        // 10. Seqlock-safe fallback mode (`set_fallback_required`) preserves clamp & clone_gen
+        //     and causes both `__kernel_clock_gettime` and `__kernel_gettimeofday` to trap
+        //     cleanly to SYS_CLOCK_GETTIME (113) and SYS_GETTIMEOFDAY (169).
+        {
+            let expected_clamp = vdso.updater().mono_clamp_ns();
+            let expected_gen = vdso.updater_mut().bump_clone_generation();
+            let fb_snap = vdso.updater_mut().set_fallback_required();
+            assert_eq!(fb_snap.mult, 0);
+            assert_eq!(fb_snap.shift, 0);
+            assert_eq!(fb_snap.mono_clamp_ns, expected_clamp);
+            assert_eq!(fb_snap.clone_generation, expected_gen);
+
             let (exit_gt, regs_gt) = call_vdso(gettime_addr, CLOCK_MONOTONIC as u64, data_addr);
             assert_eq!(exit_gt, Exit::Syscall);
             assert_eq!(regs_gt.general.pt.x[8], SYS_CLOCK_GETTIME);
@@ -854,9 +1157,68 @@ mod arm64_live_tests {
             assert_eq!(regs_gtod.general.pt.x[8], SYS_GETTIMEOFDAY);
             assert_eq!(regs_gtod.general.pt.x[0], data_addr);
             assert_eq!(regs_gtod.general.pt.x[1], data_addr + 32);
+
+            // Re-enable fast path via `calibrate_from_host`.
+            vdso.updater_mut()
+                .calibrate_from_host(&host)
+                .expect("re-enable fast path");
         }
 
-        // 10. `__kernel_rt_sigreturn` MUST trigger Exit::Syscall with x8 == 139 (SYS_RT_SIGRETURN).
+        // Release closure borrow on `vcpu` before direct `platform.run` calls below.
+        let _ = call_vdso;
+
+        // 11. Callee-saved GPRs (`x18..=x29`, `sp`) and FP/SIMD (`v0..=v31`, `fpsr`, `fpcr`)
+        //     MUST be bit-for-bit preserved across BOTH vDSO fast paths and `svc #0` fallback.
+        for &(fn_addr, x0, x1, expected_syscall) in &[
+            (gettime_addr, CLOCK_MONOTONIC as u64, data_addr, SYS_GETPID),
+            (getres_addr, CLOCK_MONOTONIC as u64, data_addr, SYS_GETPID),
+            (gtod_addr, data_addr, data_addr + 32, SYS_GETPID),
+            (
+                gettime_addr,
+                CLOCK_PROCESS_CPUTIME_ID as u64,
+                data_addr,
+                SYS_CLOCK_GETTIME,
+            ),
+        ] {
+            let mut regs = Regs::default();
+            regs.general.pt.pc = code_addr;
+            regs.general.pt.sp = 0x0000_0000_0077_FFF0; // non-zero unmapped SP (proves stack-free!)
+            regs.general.pt.x[0] = x0;
+            regs.general.pt.x[1] = x1;
+            regs.general.pt.x[18] = 0x1818_1818_1818_1818;
+            regs.general.pt.x[19] = fn_addr;
+            for (offset, slot) in regs.general.pt.x[20..=29].iter_mut().enumerate() {
+                let r = (20 + offset) as u64;
+                *slot = 0xAA00_0000_0000_0000u64 | (r * 0x0101_0101);
+            }
+            for (i, slot) in regs.fp.vregs.iter_mut().enumerate() {
+                *slot = [
+                    0x1000_0000_0000_0001u64.wrapping_mul((i + 1) as u64),
+                    0x2000_0000_0000_0003u64.wrapping_mul((i + 1) as u64),
+                ];
+            }
+            regs.fp.fpsr = 0x0800_0010;
+            regs.fp.fpcr = 0x01C0_0000;
+            let expected_saved_x = regs.general.pt.x;
+            let expected_sp = regs.general.pt.sp;
+            let expected_fp = regs.fp;
+
+            let exit = platform
+                .run(&mut vcpu, &space, &mut regs)
+                .expect("callee-saved run");
+            assert_eq!(exit, Exit::Syscall);
+            assert_eq!(regs.general.pt.x[8], expected_syscall);
+            assert_eq!(regs.general.pt.sp, expected_sp, "sp clobbered");
+            for r in 18..=29usize {
+                assert_eq!(
+                    regs.general.pt.x[r], expected_saved_x[r],
+                    "callee-saved register x{r} clobbered (fn={fn_addr:#x})"
+                );
+            }
+            assert_eq!(regs.fp, expected_fp, "FP/SIMD state clobbered");
+        }
+
+        // 12. `__kernel_rt_sigreturn` MUST trigger Exit::Syscall with x8 == 139 (SYS_RT_SIGRETURN).
         {
             let mut regs = Regs::default();
             regs.general.pt.pc = sigret_addr;
@@ -885,9 +1247,12 @@ mod arm64_live_tests {
             })
             .expect("vcpu");
 
-        let mut vdso = install_arm64_vdso(&host, &platform, &space).expect("install_arm64_vdso");
+        // SAFETY: `host` outlives `vdso`, and we release `vdso` after dropping `space`.
+        let mut vdso =
+            unsafe { install_arm64_vdso(&host, &platform, &space) }.expect("install_arm64_vdso");
         let img = build_arm64_vdso_image();
-        let gettime_addr = vdso.vdso_addr() + lookup_vdso_symbol(&img, SYM_CLOCK_GETTIME).unwrap();
+        let gettime_addr =
+            vdso.vdso_guest_addr() + lookup_vdso_symbol(&img, SYM_CLOCK_GETTIME).unwrap();
 
         let code_addr = 0x0000_0000_0056_0000u64;
         let data_addr = 0x0000_0000_0057_0000u64;
@@ -908,7 +1273,7 @@ mod arm64_live_tests {
         let bumps = AtomicU64::new(0);
 
         let exit = thread::scope(|s| {
-            let updater = &mut vdso.updater;
+            let updater = vdso.updater_mut();
             let host_ref = &host;
             let done_ref = &done;
             let cal_ref = &calibrations;
@@ -949,7 +1314,7 @@ mod arm64_live_tests {
             "concurrent writer must have performed recalibrations"
         );
         assert_eq!(
-            vdso.updater.snapshot().clone_generation,
+            vdso.updater().snapshot().clone_generation,
             bumps.load(Ordering::Relaxed)
         );
 
@@ -977,9 +1342,12 @@ mod arm64_live_tests {
             })
             .expect("vcpu");
 
-        let vdso = install_arm64_vdso(&host, &platform, &space).expect("install_arm64_vdso");
+        // SAFETY: `host` outlives `vdso`, and we tear down via `vdso.release` after dropping `space`.
+        let vdso =
+            unsafe { install_arm64_vdso(&host, &platform, &space) }.expect("install_arm64_vdso");
         let img = build_arm64_vdso_image();
-        let gettime_addr = vdso.vdso_addr() + lookup_vdso_symbol(&img, SYM_CLOCK_GETTIME).unwrap();
+        let gettime_addr =
+            vdso.vdso_guest_addr() + lookup_vdso_symbol(&img, SYM_CLOCK_GETTIME).unwrap();
 
         let vdso_code_addr = 0x0000_0000_0060_0000u64;
         let trap_code_addr = 0x0000_0000_0061_0000u64;
@@ -1039,15 +1407,16 @@ mod arm64_live_tests {
         let mut trap_samples_ns = Vec::with_capacity(TRAP_CALLS);
         let mut trap_regs = Regs::default();
         trap_regs.general.pt.pc = trap_code_addr;
-        trap_regs.general.pt.x[0] = CLOCK_MONOTONIC as u64;
         trap_regs.general.pt.x[1] = data_addr;
         for _ in 0..TRAP_CALLS {
+            trap_regs.general.pt.x[0] = CLOCK_MONOTONIC as u64;
             let t0 = Instant::now();
             let exit = platform
                 .run(&mut vcpu, &space, &mut trap_regs)
                 .expect("trap run");
             debug_assert_eq!(exit, Exit::Syscall);
             debug_assert_eq!(trap_regs.general.pt.x[8], SYS_CLOCK_GETTIME);
+            debug_assert_eq!(trap_regs.general.pt.x[0], CLOCK_MONOTONIC as u64);
             let now_ns = host.monotonic_nanos();
             let ts = Timespec::from_nanos(now_ns);
             // SAFETY: `data.base` is mapped RW in the warden.
@@ -1122,8 +1491,6 @@ mod arm64_live_tests {
         );
         println!("Speedup (rvisor arm64 vDSO vs ptrace svc #0): {speedup_vs_ptrace:.1}x");
 
-        // Sanity check: sleep 1 ms to ensure benchmark code exercised live clock cleanly.
-        let _ = Duration::from_millis(1);
         drop(vcpu);
         drop(space);
         vdso.release(&host).expect("release vdso");

@@ -202,7 +202,7 @@ mod tests {
             validate_guest_range(&ARM64_LAYOUT, GuestRange::new(0xF000, 0x2000)),
             Err(PlatformError::InvalidAddress)
         );
-        // Non-trampoline vdso_reserved -> InvalidAddress.
+        // Page 1 guard page inside vdso_reserved -> InvalidAddress.
         assert_eq!(
             validate_guest_range(
                 &ARM64_LAYOUT,

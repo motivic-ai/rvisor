@@ -33,6 +33,7 @@
 
 pub mod arm64;
 
+use core::cell::UnsafeCell;
 use core::mem::{align_of, offset_of, size_of};
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
@@ -164,8 +165,12 @@ impl VvarData {
         self.mult != 0 && self.shift >= 1 && self.shift <= 63 && self.cntfrq_hz != 0
     }
 
-    /// Compute `CLOCK_MONOTONIC` nanoseconds at `raw_counter` using the exact
-    /// same saturating-delta fixed-point formula executed by the guest vDSO.
+    /// Compute `CLOCK_MONOTONIC` nanoseconds at `raw_counter` using the saturating-delta
+    /// fixed-point formula mirrored by the guest vDSO.
+    ///
+    /// Note: this Rust helper saturates at `u64::MAX`, whereas the AArch64 vDSO uses
+    /// 64-bit wrapping `add` (identical for all timestamps up to `u64::MAX` ns, i.e.
+    /// ~584 years of monotonic uptime / Unix epoch year 2554).
     #[inline]
     pub const fn monotonic_at(&self, raw_counter: u64) -> u64 {
         let delta = raw_counter.saturating_sub(self.cntvct_base);
@@ -173,8 +178,11 @@ impl VvarData {
             .saturating_add(ticks_to_nanos(delta, self.mult, self.shift))
     }
 
-    /// Compute `CLOCK_REALTIME` nanoseconds at `raw_counter` using the exact
-    /// same saturating-delta fixed-point formula executed by the guest vDSO.
+    /// Compute `CLOCK_REALTIME` nanoseconds at `raw_counter` using the saturating-delta
+    /// fixed-point formula mirrored by the guest vDSO.
+    ///
+    /// Note: this Rust helper saturates at `u64::MAX`, whereas the AArch64 vDSO uses
+    /// 64-bit wrapping `add` (identical for all Unix timestamps prior to year 2554).
     #[inline]
     pub const fn realtime_at(&self, raw_counter: u64) -> u64 {
         let delta = raw_counter.saturating_sub(self.cntvct_base);
@@ -295,23 +303,37 @@ pub const fn compute_mult_shift(freq_hz: u64) -> Option<(u32, u32)> {
     None
 }
 
-/// Convert `delta_ticks` to nanoseconds using fixed-point `(mult, shift)`:
-/// `((delta_ticks as u128 * mult as u128) >> shift) as u64`.
+/// Convert `delta_ticks` to nanoseconds using fixed-point `(mult, shift)`,
+/// saturating at `u64::MAX` if `(delta_ticks as u128 * mult as u128) >> shift`
+/// exceeds `u64::MAX`.
 #[inline]
 pub const fn ticks_to_nanos(delta_ticks: u64, mult: u32, shift: u32) -> u64 {
     if shift == 0 || shift >= 64 {
         return 0;
     }
     let prod = (delta_ticks as u128) * (mult as u128);
-    (prod >> shift) as u64
+    let shifted = prod >> shift;
+    if shifted > u64::MAX as u128 {
+        u64::MAX
+    } else {
+        shifted as u64
+    }
 }
 
-/// Convert `delta_ticks` to nanoseconds, rounding UP on any non-zero fractional remainder.
+/// Convert `delta_ticks` to nanoseconds, rounding UP on any non-zero fractional remainder
+/// and saturating at `u64::MAX` on overflow.
 ///
-/// Used by [`VvarUpdater::calibrate`] when computing the monotonic clamping floor so that
-/// splitting a tick interval at recalibration (`floor(a) + floor(b)`) can never dip 1 ns
-/// below the unsplit extrapolation (`floor(a + b)`): `ceil(a) + floor(b) >= floor(a + b)`
-/// holds identically for all `a, b >= 0`.
+/// Used by [`VvarUpdater::calibrate`] and [`VvarUpdater::freeze_for_snapshot`] when computing
+/// the monotonic clamping floor so that splitting a tick interval at recalibration
+/// (`floor(a) + floor(b)`) can never dip 1 ns below the unsplit extrapolation
+/// (`floor(a + b)`): `ceil(a) + floor(b) >= floor(a + b)` holds identically for all `a, b >= 0`.
+///
+/// **Recalibration cadence note:** On non-integer-ns frequencies (such as 24 MHz Apple Silicon,
+/// where 1 tick = `41.666...` ns), each recalibration whose `delta` has a non-zero fractional
+/// remainder can ratchet `mono_clamp_ns` forward by at most `+1 ns` relative to true floor.
+/// At a normal warden recalibration cadence (e.g. `<= 1 Hz` NTP/drift sync), this adds at most
+/// `1 ppb` (well below oscillator drift); production wardens should not recalibrate in a
+/// high-frequency tight loop.
 #[inline]
 pub const fn ticks_to_nanos_ceil(delta_ticks: u64, mult: u32, shift: u32) -> u64 {
     if shift == 0 || shift >= 64 {
@@ -319,7 +341,11 @@ pub const fn ticks_to_nanos_ceil(delta_ticks: u64, mult: u32, shift: u32) -> u64
     }
     let prod = (delta_ticks as u128) * (mult as u128);
     let mask = (1u128 << shift) - 1;
-    let floor = (prod >> shift) as u64;
+    let shifted = prod >> shift;
+    if shifted > u64::MAX as u128 {
+        return u64::MAX;
+    }
+    let floor = shifted as u64;
     if (prod & mask) != 0 {
         floor.saturating_add(1)
     } else {
@@ -362,8 +388,10 @@ pub struct VvarUpdater {
     calibrated: bool,
     last_cntvct_base: u64,
     last_mono_base_ns: u64,
+    last_real_base_ns: u64,
     last_mult: u32,
     last_shift: u32,
+    last_cntfrq_hz: u64,
     last_mono_clamp_ns: u64,
     clone_generation: u64,
 }
@@ -377,6 +405,8 @@ unsafe impl Send for VvarUpdater {}
 impl VvarUpdater {
     /// Initialize a fresh zeroed [`VvarData`] slot at `base` and construct a [`VvarUpdater`].
     ///
+    /// Zeroes all payload fields first and publishes `seq = 0` with `Ordering::Release`.
+    ///
     /// # Safety
     /// - `base` must point to at least 64 bytes of valid, writable, 64-byte-aligned memory
     ///   (typically a 4 KiB page allocated via `Host::alloc_region`).
@@ -386,7 +416,6 @@ impl VvarUpdater {
         let ptr = validate_vvar_ptr(base)?;
         // SAFETY: Caller guarantees exclusive write access to at least 64 aligned bytes.
         let slot = unsafe { ptr.as_ref() };
-        slot.seq.store(0, Ordering::Relaxed);
         slot._pad0.store(0, Ordering::Relaxed);
         slot.cntvct_base.store(0, Ordering::Relaxed);
         slot.mono_base_ns.store(0, Ordering::Relaxed);
@@ -396,23 +425,28 @@ impl VvarUpdater {
         slot.cntfrq_hz.store(0, Ordering::Relaxed);
         slot.clone_generation.store(0, Ordering::Relaxed);
         slot.mono_clamp_ns.store(0, Ordering::Relaxed);
-        fence(Ordering::Release);
+        slot.seq.store(0, Ordering::Release);
 
         Ok(Self {
             ptr,
             calibrated: false,
             last_cntvct_base: 0,
             last_mono_base_ns: 0,
+            last_real_base_ns: 0,
             last_mult: 0,
             last_shift: 0,
+            last_cntfrq_hz: 0,
             last_mono_clamp_ns: 0,
             clone_generation: 0,
         })
     }
 
-    /// Attach a [`VvarUpdater`] to an already-populated [`VvarData`] slot (for example
-    /// after restoring a sandbox snapshot), preserving its `mono_clamp_ns` floor and
-    /// `clone_generation` counter.
+    /// Reattach a [`VvarUpdater`] to an already-populated [`VvarData`] slot on the
+    /// **same host** (for example during a live warden upgrade where the hardware counter
+    /// domain `CNTVCT_EL0` / `CNTFRQ_EL0` is unchanged).
+    ///
+    /// For cross-host snapshot restore (where the destination host's counter origin or
+    /// frequency may differ), use [`Self::from_restored_raw`] instead.
     ///
     /// # Safety
     /// Same lifetime and exclusive-writer invariants as [`Self::from_raw`].
@@ -429,11 +463,53 @@ impl VvarUpdater {
             calibrated: snap.is_calibrated(),
             last_cntvct_base: snap.cntvct_base,
             last_mono_base_ns: snap.mono_base_ns,
+            last_real_base_ns: snap.real_base_ns,
             last_mult: snap.mult,
             last_shift: snap.shift,
+            last_cntfrq_hz: snap.cntfrq_hz,
             last_mono_clamp_ns: snap.mono_clamp_ns.max(snap.mono_base_ns),
             clone_generation: snap.clone_generation,
         })
+    }
+
+    /// Attach a [`VvarUpdater`] to a restored snapshot's [`VvarData`] page on a
+    /// (potentially different) destination host.
+    ///
+    /// Preserves `mono_clamp_ns` (high-water mark from the source host; call
+    /// [`Self::freeze_for_snapshot`] on the source host before capturing memory) and
+    /// `clone_generation`, while marking the counter uncalibrated (`calibrated = false`)
+    /// and switching the page into syscall-fallback mode (`mult = 0, shift = 0`) until
+    /// the destination host calls [`Self::calibrate`] or `calibrate_from_host`.
+    ///
+    /// This guarantees that the source host's `cntvct_base` is NEVER subtracted from the
+    /// destination host's `CNTVCT_EL0` (preventing multi-day/year forward clock jumps or
+    /// backward dips across host migrations).
+    ///
+    /// # Safety
+    /// Same lifetime and exclusive-writer invariants as [`Self::from_raw`].
+    pub unsafe fn from_restored_raw(base: *mut u8) -> Result<Self, VvarError> {
+        let ptr = validate_vvar_ptr(base)?;
+        // SAFETY: Caller guarantees valid memory and exclusive writer ownership.
+        let slot = unsafe { ptr.as_ref() };
+        let snap = slot
+            .try_read_consistent()
+            .ok_or(VvarError::InconsistentSeqlock)?;
+
+        let clamp = snap.mono_clamp_ns.max(snap.mono_base_ns);
+        let mut updater = Self {
+            ptr,
+            calibrated: false,
+            last_cntvct_base: 0,
+            last_mono_base_ns: clamp,
+            last_real_base_ns: snap.real_base_ns,
+            last_mult: 0,
+            last_shift: 0,
+            last_cntfrq_hz: 0,
+            last_mono_clamp_ns: clamp,
+            clone_generation: snap.clone_generation,
+        };
+        updater.set_fallback_required();
+        Ok(updater)
     }
 
     /// Initialize a [`VvarUpdater`] over a [`HostRegion`] allocated with `Host::alloc_region`.
@@ -479,13 +555,105 @@ impl VvarUpdater {
         self.clone_generation
     }
 
+    /// Switch the `vvar` page into syscall-fallback mode (`mult = 0, shift = 0`) under the
+    /// seqlock protocol while preserving `mono_clamp_ns` and `clone_generation`.
+    ///
+    /// While fallback mode is active, guest `__kernel_clock_gettime` and
+    /// `__kernel_gettimeofday` automatically trap to `SYS_clock_gettime` / `SYS_gettimeofday`
+    /// until [`Self::calibrate`] re-enables the zero-trap fast path.
+    pub fn set_fallback_required(&mut self) -> VvarData {
+        let slot = self.slot();
+        let old_seq = slot.seq.load(Ordering::Relaxed);
+        debug_assert_eq!(old_seq & 1, 0, "seqlock must be even before write");
+        let new_seq = old_seq.wrapping_add(2);
+
+        slot.seq.store(old_seq.wrapping_add(1), Ordering::Relaxed);
+        fence(Ordering::Release);
+
+        slot.mult.store(0, Ordering::Relaxed);
+        slot.shift.store(0, Ordering::Relaxed);
+        slot.mono_clamp_ns
+            .store(self.last_mono_clamp_ns, Ordering::Relaxed);
+
+        slot.seq.store(new_seq, Ordering::Release);
+
+        self.calibrated = false;
+        self.last_mult = 0;
+        self.last_shift = 0;
+
+        self.snapshot()
+    }
+
+    /// Freeze and advance `mono_clamp_ns` (and `mono_base_ns` / `real_base_ns` / `cntvct_base`)
+    /// using the source host's `raw_counter` right before capturing a sandbox snapshot.
+    ///
+    /// Call this on the source host after pausing guest vCPUs and before copying guest memory,
+    /// so that a subsequent restore onto a host with a lower `CNTVCT_EL0` or lower host
+    /// `CLOCK_MONOTONIC` (via [`Self::from_restored_raw`] + [`Self::calibrate`]) can never
+    /// observe monotonic time step backward. Keeps `(mult, shift, cntfrq_hz)` intact so
+    /// resuming the same sandbox on the source host continues at full vDSO speed.
+    pub fn freeze_for_snapshot(&mut self, raw_counter: u64) -> VvarData {
+        let mut frozen_mono = self.last_mono_clamp_ns;
+        let mut frozen_real = self.last_real_base_ns;
+        if self.calibrated && raw_counter >= self.last_cntvct_base {
+            let delta = raw_counter - self.last_cntvct_base;
+            let extrapolated_mono = self.last_mono_base_ns.saturating_add(ticks_to_nanos_ceil(
+                delta,
+                self.last_mult,
+                self.last_shift,
+            ));
+            if extrapolated_mono > frozen_mono {
+                frozen_mono = extrapolated_mono;
+            }
+            frozen_real = self.last_real_base_ns.saturating_add(ticks_to_nanos(
+                delta,
+                self.last_mult,
+                self.last_shift,
+            ));
+        }
+
+        let slot = self.slot();
+        let old_seq = slot.seq.load(Ordering::Relaxed);
+        debug_assert_eq!(old_seq & 1, 0, "seqlock must be even before write");
+        let new_seq = old_seq.wrapping_add(2);
+
+        slot.seq.store(old_seq.wrapping_add(1), Ordering::Relaxed);
+        fence(Ordering::Release);
+
+        if self.calibrated {
+            slot.cntvct_base.store(raw_counter, Ordering::Relaxed);
+        }
+        slot.mono_base_ns.store(frozen_mono, Ordering::Relaxed);
+        slot.real_base_ns.store(frozen_real, Ordering::Relaxed);
+        slot.mono_clamp_ns.store(frozen_mono, Ordering::Relaxed);
+
+        slot.seq.store(new_seq, Ordering::Release);
+
+        if self.calibrated {
+            self.last_cntvct_base = raw_counter;
+        }
+        self.last_mono_base_ns = frozen_mono;
+        self.last_real_base_ns = frozen_real;
+        self.last_mono_clamp_ns = frozen_mono;
+
+        self.snapshot()
+    }
+
+    /// Freeze `vvar` for snapshot using the live Linux arm64 `CNTVCT_EL0` counter.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub fn freeze_for_snapshot_from_host(&mut self) -> VvarData {
+        self.freeze_for_snapshot(arm64::read_cntvct_el0())
+    }
+
     /// Recalibrate the `vvar` timekeeping state under the seqlock protocol.
     ///
     /// Computes optimal `(mult, shift)` for `counter_freq_hz` and enforces monotonic
     /// clamping so that `mono_base_ns` never drops below either the previous
-    /// `mono_clamp_ns` or what a guest reading `raw_counter` right before calibration
-    /// would have extrapolated (rounded up via [`ticks_to_nanos_ceil`] to eliminate
-    /// 1 ns floor-splitting dips across concurrent reads).
+    /// `mono_clamp_ns` or (when recalibrating in the same counter frequency domain)
+    /// what a guest reading `raw_counter` right before calibration would have extrapolated
+    /// (rounded up via [`ticks_to_nanos_ceil`] to eliminate 1 ns floor-splitting dips across
+    /// concurrent reads). `CLOCK_REALTIME` (`real_base_ns`) is intentionally NOT clamped so
+    /// wall-clock NTP adjustments can step backward when required.
     pub fn calibrate(
         &mut self,
         host_mono_ns: u64,
@@ -497,7 +665,10 @@ impl VvarUpdater {
             compute_mult_shift(counter_freq_hz).ok_or(VvarError::InvalidFrequency)?;
 
         let mut floor_mono = self.last_mono_clamp_ns;
-        if self.calibrated && raw_counter >= self.last_cntvct_base {
+        if self.calibrated
+            && counter_freq_hz == self.last_cntfrq_hz
+            && raw_counter >= self.last_cntvct_base
+        {
             let delta = raw_counter - self.last_cntvct_base;
             let extrapolated = self.last_mono_base_ns.saturating_add(ticks_to_nanos_ceil(
                 delta,
@@ -534,8 +705,10 @@ impl VvarUpdater {
         self.calibrated = true;
         self.last_cntvct_base = raw_counter;
         self.last_mono_base_ns = clamped_mono;
+        self.last_real_base_ns = host_real_ns;
         self.last_mult = mult;
         self.last_shift = shift;
+        self.last_cntfrq_hz = counter_freq_hz;
         self.last_mono_clamp_ns = clamped_mono;
 
         Ok(VvarData {
@@ -597,9 +770,16 @@ fn validate_vvar_ptr(base: *mut u8) -> Result<NonNull<VvarAtomic>, VvarError> {
     Ok(NonNull::new(base.cast::<VvarAtomic>()).expect("checked non-null"))
 }
 
-/// 4 KiB page-aligned backing buffer for safe cross-platform `vvar` unit testing.
+/// 4 KiB page-aligned interior-mutable backing buffer for cross-platform `vvar` testing.
+///
+/// Wrapped in [`UnsafeCell`] so all raw pointers to the [`VvarAtomic`] header are derived
+/// strictly via `UnsafeCell::get()` without ever forming `&[u8; 4096]` aliases.
 #[repr(C, align(4096))]
-struct AlignedPage([u8; VDSO_PAGE_SIZE]);
+struct AlignedPage(UnsafeCell<[u8; VDSO_PAGE_SIZE]>);
+
+// SAFETY: All reads and writes to `AlignedPage` synchronize through the lock-free
+// atomic seqlock header (`VvarAtomic`) with at most one writer (`VvarUpdater`).
+unsafe impl Sync for AlignedPage {}
 
 /// Owned 4 KiB page-aligned `vvar` allocation with safe accessors for cross-platform tests.
 pub struct VvarPage {
@@ -616,36 +796,46 @@ impl VvarPage {
     /// Allocate a zero-initialized, 4 KiB-aligned `vvar` page on the heap.
     pub fn new() -> Self {
         Self {
-            buf: Box::new(AlignedPage([0u8; VDSO_PAGE_SIZE])),
+            buf: Box::new(AlignedPage(UnsafeCell::new([0u8; VDSO_PAGE_SIZE]))),
         }
     }
 
-    /// Return a raw read-only pointer to the [`VvarData`] header at offset 0.
+    /// Return a raw read-only pointer to the [`VvarData`] header at offset 0,
+    /// derived strictly through [`UnsafeCell::get`].
     pub fn as_vvar_ptr(&self) -> *const VvarData {
-        self.buf.0.as_ptr().cast::<VvarData>()
+        self.buf.0.get().cast::<VvarData>().cast_const()
     }
 
-    /// Return a raw mutable pointer to the start of the 4 KiB page.
-    pub fn as_mut_ptr(&mut self) -> *mut u8 {
-        self.buf.0.as_mut_ptr()
+    /// Return a raw mutable pointer to the start of the 4 KiB page,
+    /// derived strictly through [`UnsafeCell::get`].
+    ///
+    /// Callers sharing this `VvarPage` across threads (e.g. via `Arc<VvarPage>`) should
+    /// wrap the `VvarPage` in `Arc` *before* calling `as_mut_ptr()` so the inner `Box`
+    /// is never moved after capturing the raw pointer, and must ensure at most one
+    /// [`VvarUpdater`] writes through it.
+    pub fn as_mut_ptr(&self) -> *mut u8 {
+        self.buf.0.get().cast::<u8>()
     }
 
     /// Read a consistent [`VvarData`] snapshot using the seqlock protocol.
     pub fn snapshot(&self) -> VvarData {
-        // SAFETY: `self.buf` is 4096-byte aligned (>= 64) and owned for `&self`.
+        // SAFETY: `self.buf` is 4096-byte aligned (>= 64), backed by `UnsafeCell`,
+        // and owned for `&self`.
         unsafe { read_vvar_consistent(self.as_vvar_ptr()) }
     }
 
     /// Perform a single non-blocking seqlock read attempt.
     pub fn try_snapshot(&self) -> Option<VvarData> {
-        // SAFETY: `self.buf` is 4096-byte aligned (>= 64) and owned for `&self`.
+        // SAFETY: `self.buf` is 4096-byte aligned (>= 64), backed by `UnsafeCell`,
+        // and owned for `&self`.
         unsafe { try_read_vvar_consistent(self.as_vvar_ptr()) }
     }
 
     /// Directly set the raw `seq` word (intended for testing odd-seqlock torn-read rejection).
     pub fn store_raw_seq_for_test(&self, seq: u32) {
-        // SAFETY: `self.buf` is 4096-byte aligned and starts with `VvarAtomic.seq`.
-        let slot = unsafe { &*self.buf.0.as_ptr().cast::<VvarAtomic>() };
+        // SAFETY: `self.buf` is 4096-byte aligned, backed by `UnsafeCell`, and starts
+        // with `VvarAtomic.seq`; pointer derived strictly via `UnsafeCell::get()`.
+        let slot = unsafe { &*self.buf.0.get().cast::<VvarAtomic>() };
         slot.seq.store(seq, Ordering::Release);
     }
 }
@@ -667,6 +857,10 @@ const ELF64_PHDR_SIZE: usize = 56;
 const ELF64_DYN_SIZE: usize = 16;
 const ELF64_SYM_SIZE: usize = 24;
 const SHN_UNDEF: u16 = 0;
+const SHN_ABS: u16 = 0xFFF1;
+const STB_GLOBAL: u8 = 1;
+const STB_WEAK: u8 = 2;
+const STT_FUNC: u8 = 2;
 
 /// Standard SysV ELF symbol hash function (`elf_hash` from System V gABI).
 pub const fn elf_sysv_hash(name: &[u8]) -> u32 {
@@ -818,11 +1012,15 @@ fn read_cstr(strtab: &[u8], off: usize) -> Option<&[u8]> {
     Some(&tail[..nul])
 }
 
-/// Resolve a dynamic symbol in an ELF64 `ET_DYN` vDSO image via `PT_DYNAMIC`,
+/// Resolve a dynamic function symbol in an ELF64 `ET_DYN` vDSO image via `PT_DYNAMIC`,
 /// SysV `.hash`, `.dynsym`, and `.dynstr` (matching glibc/musl `AT_SYSINFO_EHDR` lookup).
 ///
-/// Returns `Some(st_value)` (the offset of the symbol relative to the vDSO load base)
-/// if found and defined (`st_shndx != SHN_UNDEF`), or `None` otherwise.
+/// Requires a defined non-absolute function symbol (`st_shndx != SHN_UNDEF`,
+/// `st_shndx != SHN_ABS`, `STT_FUNC`, and `STB_GLOBAL` or `STB_WEAK`), rejecting version
+/// tag markers such as `LINUX_2.6.39`.
+///
+/// Returns `Some(st_value)` (the offset of the function relative to the vDSO load base)
+/// if found, or `None` otherwise.
 pub fn lookup_vdso_symbol(image: &[u8], name: &str) -> Option<u64> {
     let dyn_info = parse_vdso_dynamic(image)?;
     let strtab = image.get(dyn_info.strtab_off..dyn_info.strtab_off + dyn_info.strsz)?;
@@ -856,10 +1054,18 @@ pub fn lookup_vdso_symbol(image: &[u8], name: &str) -> Option<u64> {
             .symtab_off
             .checked_add(sym_idx.checked_mul(ELF64_SYM_SIZE)?)?;
         let st_name = usize::try_from(read_u32_le(image, sym_off)?).ok()?;
+        let st_info = *image.get(sym_off + 4)?;
         let st_shndx = read_u16_le(image, sym_off + 6)?;
         let st_value = read_u64_le(image, sym_off + 8)?;
 
-        if st_shndx != SHN_UNDEF && read_cstr(strtab, st_name) == Some(target) {
+        let bind = st_info >> 4;
+        let sym_type = st_info & 0x0F;
+        if st_shndx != SHN_UNDEF
+            && st_shndx != SHN_ABS
+            && sym_type == STT_FUNC
+            && (bind == STB_GLOBAL || bind == STB_WEAK)
+            && read_cstr(strtab, st_name) == Some(target)
+        {
             return Some(st_value);
         }
 
