@@ -13,8 +13,9 @@ pub mod warden;
 pub mod worker;
 
 pub use ids::{
-    Attempt, BlobClass, BlobId, BlobTag, Digest, HashAlgorithm, JobId, LeaderTerm, LeaseTerm,
-    PlacementEpoch, PolicyId, RequestId, ShapeClassId, ShardId, TenantId, WorkerId,
+    Attempt, BlobClass, BlobId, BlobTag, CRON_FIRING_ID_DOMAIN, Digest, HashAlgorithm, JobId,
+    LeaderTerm, LeaseTerm, PlacementEpoch, PolicyId, RequestId, ShapeClassId, ShardId, TenantId,
+    WorkerId, deterministic_cron_firing_id,
 };
 pub use records::{
     AffinityHint, CreateFlags, CreateMode, ExitReason, ExitRecord, JobCreateRequest, JobKind,
