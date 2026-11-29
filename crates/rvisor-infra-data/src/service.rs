@@ -639,7 +639,11 @@ impl DataService {
     /// Returns `true` if dispatching `(opcode, flags, req_payload)` may block or perform slow
     /// disk/network I/O (so the server MUST flush any buffered pipelined responses beforehand).
     pub fn may_block_or_slow_op(&self, opcode: Opcode, flags: u16, req_payload: &[u8]) -> bool {
-        if (flags & FLAG_DURABLE) != 0 {
+        if (flags & FLAG_DURABLE) != 0
+            || (self.log.is_replicated()
+                && (is_replicated_mutating_opcode(opcode)
+                    || is_replicated_read_opcode(opcode) && (flags & FLAG_STALE_OK) == 0))
+        {
             return true;
         }
         match opcode {
@@ -1154,7 +1158,8 @@ impl DataService {
             );
         }
 
-        let durable_flag = (flags & FLAG_DURABLE) != 0;
+        // In Raft mode every mutation is proposed; a leader-local write would be lost on failover.
+        let durable_flag = (flags & FLAG_DURABLE) != 0 || self.log.is_replicated();
         let stale_ok = (flags & FLAG_STALE_OK) != 0;
 
         if self.log.is_replicated() {
@@ -1168,7 +1173,15 @@ impl DataService {
                 }
             } else if is_replicated_read_opcode(opcode) {
                 if self.log.is_leader() {
-                    if let Err(err) = self.ensure_leader_synced() {
+                    // ReadIndex: a deposed leader still believes it leads until check_quorum fires.
+                    let synced = self.ensure_leader_synced().and_then(|()| {
+                        if stale_ok {
+                            Ok(())
+                        } else {
+                            self.log.linearize_barrier().map(drop)
+                        }
+                    });
+                    if let Err(err) = synced {
                         return (Err(err), req_payload);
                     }
                 } else if stale_ok {

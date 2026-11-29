@@ -72,8 +72,11 @@ fn usage() -> &'static str {
        --raft-listen <host:port>        Raft peer listen address (default: 127.0.0.1:0)\n\
        --raft-addr-file <path>          Atomically write the bound Raft address once listening\n\
        --raft-peer <id>=<raft>[,<client>]  Another member (repeatable); <client> is returned in NotLeader redirects; either address may be @<path> to wait up to 60s for that member's --raft-addr-file / --addr-file\n\n\
-     In Raft mode a follower answers writes and non-stale reads with NotLeader carrying the\n\
-     leader's client address (empty while no leader is known).\n"
+     Each node deletes its own addr files at startup; a peer's file must not survive from an\n\
+     earlier run (use a fresh directory per launch). Only the Raft address is needed to start.\n\
+     In Raft mode every write is proposed to Raft whatever FLAG_DURABLE says, leader reads pay a\n\
+     ReadIndex round unless FLAG_STALE_OK, and a follower answers writes and non-stale reads with\n\
+     NotLeader carrying the leader's client address (empty while no leader is known).\n"
 }
 
 fn parse_raft_peer(spec: &str) -> Result<RaftPeer, String> {
@@ -341,6 +344,19 @@ fn run() -> Result<(), String> {
         print!("{}", usage());
         return Ok(());
     };
+    // A peer waiting on `@<path>` must never read the address of a previous run.
+    let raft_addr_file = cli.raft.as_ref().and_then(|r| r.addr_file.as_ref());
+    for path in cli.addr_file.iter().chain(raft_addr_file) {
+        match fs::remove_file(path) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                return Err(format!(
+                    "failed to remove stale addr file {}: {e}",
+                    path.display()
+                ));
+            }
+            _ => {}
+        }
+    }
 
     let raft_log = match cli.raft {
         Some(ref raft) => Some(start_raft(&cli, raft)?),
@@ -396,9 +412,16 @@ fn run() -> Result<(), String> {
     if let (Some(raft_log), Some(raft)) = (&raft_log, &cli.raft) {
         raft_log.set_peer_addr(raft.node_id, bound.clone());
         for p in &raft.peers {
-            if let Some(ref spec) = p.client_addr {
-                raft_log.set_peer_addr(p.id, resolve_addr_spec(spec)?);
-            }
+            let Some(spec) = p.client_addr.clone() else {
+                continue;
+            };
+            let (raft_log, id) = (Arc::clone(raft_log), p.id);
+            thread::spawn(move || match resolve_addr_spec(&spec) {
+                Ok(addr) => raft_log.set_peer_addr(id, addr),
+                Err(e) => eprintln!(
+                    "rvisor-infra-data: redirects to Raft node {id} carry no address: {e}"
+                ),
+            });
         }
     }
 

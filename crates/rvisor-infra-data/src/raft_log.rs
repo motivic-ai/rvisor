@@ -270,14 +270,14 @@ impl<L: ReplicatedLog + ?Sized> RaftDataLog<L> {
         }
     }
 
-    /// A proposal that fails with `NotLeader` after it was handed to Raft may still commit under
-    /// the next leader, so it is reported as an ambiguous `Timeout`, never as a clean redirect.
+    /// Once a proposal is handed to Raft it may commit whatever error comes back, so only
+    /// rejections of the request itself stay definite; everything else is an ambiguous `Timeout`.
     fn map_propose_error(&self, err: RaftError) -> DataError {
         match err {
-            RaftError::NotLeader { .. } | RaftError::StaleLeaderTerm { .. } => DataError::Timeout(
-                format!("leadership lost before commit, outcome unknown: {err}"),
-            ),
-            other => self.map_raft_error(other),
+            RaftError::InvalidConfig(_) | RaftError::ConfChangeInProgress => {
+                self.map_raft_error(err)
+            }
+            other => DataError::Timeout(format!("proposal outcome unknown: {other}")),
         }
     }
 

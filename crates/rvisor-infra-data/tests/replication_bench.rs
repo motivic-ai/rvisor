@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
-//! Durable 3-node Raft regional replication: write throughput and latency.
+//! 3-node Raft regional replication: durable write and leader read throughput and latency.
+//! `CounterGet` pays a ReadIndex round per read; `CounterGetStale` is the leader-local read.
 //!
 //! The hand-rolled `ReplicateLogBatch` path this was compared against was removed after the
 //! measurement recorded in `BENCHMARKS.md`.
@@ -61,7 +62,16 @@ impl Drop for TempDirGuard {
 enum Op {
     CounterAdd,
     RingAppend,
+    CounterGet,
+    CounterGetStale,
 }
+
+const OPS: [Op; 4] = [
+    Op::CounterAdd,
+    Op::RingAppend,
+    Op::CounterGet,
+    Op::CounterGetStale,
+];
 
 /// A running 3-node group; `leader` is the client address that accepts writes.
 struct Group {
@@ -210,10 +220,10 @@ impl Writer {
     }
 }
 
-/// `clients` threads, each on its own object, issue one durable op at a time.
+/// `clients` threads, each on its own object, issue one op at a time; writes are durable.
 fn run_cell(group: &Group, op: Op, clients: usize) -> Cell {
     let kind = match op {
-        Op::CounterAdd => ObjectKind::Counter,
+        Op::CounterAdd | Op::CounterGet | Op::CounterGetStale => ObjectKind::Counter,
         Op::RingAppend => ObjectKind::Ring,
     };
     let start = Arc::new(Barrier::new(clients + 1));
@@ -232,6 +242,8 @@ fn run_cell(group: &Group, op: Op, clients: usize) -> Cell {
                     Op::RingAppend => w
                         .call(|c| c.ring_append_batch(obj, &[PAYLOAD], true))
                         .is_some(),
+                    Op::CounterGet => w.call(|c| c.counter_get(obj, false)).is_some(),
+                    Op::CounterGetStale => w.call(|c| c.counter_get(obj, true)).is_some(),
                 };
                 start.wait();
                 let warm_until = Instant::now() + WARMUP;
@@ -284,10 +296,10 @@ fn run_cell(group: &Group, op: Op, clients: usize) -> Cell {
 
 #[test]
 #[ignore = "benchmark: run with --release --ignored --nocapture"]
-fn bench_durable_3node_raft() {
+fn bench_3node_raft() {
     let mut results: HashMap<(Op, usize), Vec<Cell>> = HashMap::new();
     for trial in 1..=TRIALS {
-        for op in [Op::CounterAdd, Op::RingAppend] {
+        for op in OPS {
             for clients in CLIENTS {
                 let group = start_raft();
                 let cell = run_cell(&group, op, clients);
@@ -302,7 +314,7 @@ fn bench_durable_3node_raft() {
 
     println!("\n| op | clients | ops/s (min-max) | p50 us (min-max) | p99 us (min-max) | errors |");
     println!("|---|---:|---:|---:|---:|---:|");
-    for op in [Op::CounterAdd, Op::RingAppend] {
+    for op in OPS {
         for clients in CLIENTS {
             let cells = &results[&(op, clients)];
             let span = |f: &dyn Fn(&Cell) -> f64| {

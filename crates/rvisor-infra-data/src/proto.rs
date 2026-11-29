@@ -1,6 +1,6 @@
 //! `RVDT` v1 binary wire protocol framing, codecs, and reusable zero-allocation helpers.
 //!
-//! Strictly implements `WIRE_PROTOCOL.md` (24-byte little-endian header, opcodes `0x0001..=0x0703`,
+//! Strictly implements `WIRE_PROTOCOL.md` (24-byte little-endian header, opcodes `0x0001..=0x0702`,
 //! status codes `0..=20`, payload cap `16 MiB`, unknown-flag rejection, trailing-byte rejection).
 
 use std::io::{self, ErrorKind, Read, Write};

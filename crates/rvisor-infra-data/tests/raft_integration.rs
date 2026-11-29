@@ -6,7 +6,7 @@
 //! Uses ephemeral TCP ports (`127.0.0.1:0`), unique per-test temporary directories cleaned up on
 //! drop, and RAII cluster teardown so tests are 100% isolated on shared hosts.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -1251,9 +1251,10 @@ fn raft_cli_three_process_leader_kill_failover() {
         }
     }
 
-    let t1 = acquire_lock(&mut cli, lock.object_id, "holder-1", 30_000, None);
+    let t1 = acquire_lock(&mut cli, lock.object_id, "holder-1");
     release_lock(&mut cli, lock.object_id, "holder-1", t1);
-    let t2 = acquire_lock(&mut cli, lock.object_id, "holder-2", 1_000, None);
+    let holder2_sent = Instant::now();
+    let t2 = acquire_lock(&mut cli, lock.object_id, "holder-2");
     let mut tokens = vec![t1, t2];
 
     let stop = Arc::new(AtomicBool::new(false));
@@ -1267,14 +1268,16 @@ fn raft_cli_three_process_leader_kill_failover() {
             let mut wc = FailoverClient::new(addrs);
             let mut n = 0u64;
             while !stop.load(Ordering::Relaxed) {
+                // Without FLAG_DURABLE a Raft write must still be proposed, not applied locally.
+                let durable = n.is_multiple_of(2);
                 log.lock().unwrap().counter_sent += 1;
-                if wc.call(|c| c.counter_add(ctr_id, 1, true)).is_ok() {
+                if wc.call(|c| c.counter_add(ctr_id, 1, durable)).is_ok() {
                     log.lock().unwrap().counter_acked += 1;
                 }
                 let payload = format!("event-{n}").into_bytes();
                 n += 1;
                 log.lock().unwrap().ring_sent += 1;
-                if let Ok(r) = wc.call(|c| c.ring_append_batch(ring_id, &[&payload], true)) {
+                if let Ok(r) = wc.call(|c| c.ring_append_batch(ring_id, &[&payload], durable)) {
                     log.lock().unwrap().ring_acked.push((r.first_seq, payload));
                 }
             }
@@ -1329,6 +1332,8 @@ fn raft_cli_three_process_leader_kill_failover() {
         from = resp.next_seq;
     }
     assert!(items.len() as u64 <= log.ring_sent);
+    let distinct: HashSet<&Vec<u8>> = items.values().collect();
+    assert_eq!(distinct.len(), items.len(), "duplicate ring payloads");
     for (seq, payload) in &log.ring_acked {
         assert_eq!(
             items.get(seq),
@@ -1337,8 +1342,32 @@ fn raft_cli_three_process_leader_kill_failover() {
         );
     }
 
-    // holder-2's lease survives the failover until it expires; the next grant is fenced above it.
-    let t3 = acquire_lock(&mut cli, lock.object_id, "holder-3", 30_000, Some(t2));
+    // holder-2's lease survives the failover: the new leader refuses holder-3 while it is live.
+    let holder2_live_until = holder2_sent + Duration::from_millis(LOCK_TTL_MS);
+    loop {
+        match cli.call(|c| {
+            c.lock_acquire(
+                lock.object_id,
+                "holder-3",
+                LockMode::Exclusive,
+                LOCK_TTL_MS,
+                0,
+            )
+        }) {
+            Err(DataError::LockContended { current_token, .. }) => {
+                assert_eq!(current_token, t2);
+                break;
+            }
+            Ok(g) => panic!("holder-3 granted token {} over holder-2", g.fencing_token),
+            Err(_) => thread::sleep(Duration::from_millis(20)),
+        }
+        assert!(
+            Instant::now() < holder2_live_until,
+            "holder-2's lease expired before the new leader answered"
+        );
+    }
+    release_lock(&mut cli, lock.object_id, "holder-2", t2);
+    let t3 = acquire_lock(&mut cli, lock.object_id, "holder-3");
     tokens.push(t3);
     assert!(
         tokens.windows(2).all(|w| w[0] < w[1]),
@@ -1359,37 +1388,23 @@ fn raft_cli_three_process_leader_kill_failover() {
     }
 }
 
-/// Acquire `holder`'s exclusive lock, resending only after an ambiguous failure and recognising
-/// a grant that an earlier ambiguous attempt committed. `blocked_by` is the token of a grant
-/// expected to hold the lock until it expires.
-fn acquire_lock(
-    cli: &mut FailoverClient,
-    obj: u64,
-    holder: &str,
-    ttl_ms: u64,
-    blocked_by: Option<u64>,
-) -> u64 {
+const LOCK_TTL_MS: u64 = 15_000;
+
+/// Acquire a free lock for `holder`, resending only after an ambiguous failure and recognising
+/// a grant that an earlier ambiguous attempt committed.
+fn acquire_lock(cli: &mut FailoverClient, obj: u64, holder: &str) -> u64 {
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         assert!(
             Instant::now() < deadline,
             "{holder} never acquired the lock"
         );
-        match cli.call(|c| c.lock_acquire(obj, holder, LockMode::Exclusive, ttl_ms, 0)) {
+        match cli.call(|c| c.lock_acquire(obj, holder, LockMode::Exclusive, LOCK_TTL_MS, 0)) {
             Ok(g) => return g.fencing_token,
             Err(DataError::LockContended { current_token, .. }) => {
-                if cli
-                    .call(|c| c.lock_check(obj, holder, current_token))
-                    .is_ok()
-                {
-                    return current_token;
-                }
-                assert_eq!(
-                    Some(current_token),
-                    blocked_by,
-                    "{holder} contended by an unexpected grant"
-                );
-                thread::sleep(Duration::from_millis(50));
+                cli.call(|c| c.lock_check(obj, holder, current_token))
+                    .unwrap_or_else(|err| panic!("{holder} contended on a free lock: {err}"));
+                return current_token;
             }
             Err(_) => thread::sleep(Duration::from_millis(20)),
         }
