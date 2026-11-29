@@ -451,7 +451,7 @@ The lease read is an atomic load and a clock read; `applied_index()` stands in f
 ### What was decided
 
 - The reply change stays. On this host the old rule lost leadership in 3 of 24 fsync write cells (20-2586 redirects in the affected cells, the shape issue 301 reported), the new one in none of 24. With 24 cells each that is suggestive, not statistically settled; the mechanism is shown by the DST tests (`dst_stalled_follower_disks_do_not_depose_leader` fails on the old rule). Throughput: the before and after ranges overlap, so nothing is claimed about it.
-- The lease stays: a lease check costs more than 5,000x less than a ReadIndex round here (172-213M against 27-32k reads/s). What a service gains depends on its own read path (issue 301 reports 24.7-25.8k ops/s ReadIndex reads against 196-580k leader-local reads in `rvisor-infra-data`).
+- The lease stays, opt-in (`RaftConfig::lease_reads`, off by default; the read cell turns it on). The figure above is the cost of the gate alone (172-213M against 27-32k reads/s) and is not the reason for it: what a service gains depends on its own read path (issue 301 reports 24.7-25.8k ops/s ReadIndex reads against 196-580k leader-local reads in `rvisor-infra-data`). The read cell ran at `02f90cd`, before lease reads became opt-in.
 - Not measured: real NVMe `fdatasync`, separate machines, the lease under a real network partition outside the tests.
 
 ### Raw Output: `replication_bench`
