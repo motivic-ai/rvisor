@@ -18,6 +18,8 @@
 //!    asynchronous background hash & commit time across 16 MiB and 64 MiB sandboxes.
 //! 4. **STW pause and manifest size with one live task** (one-page address space, so the
 //!    task record dominates), with default and with populated signal state.
+//! 5. **Clean `MAP_PRIVATE` file pages**: STW pause of a Full snapshot of a read-faulted
+//!    private file mapping, and the first `pwrite` over the whole file after it.
 
 use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::collections::{BTreeMap, HashMap};
@@ -1026,6 +1028,85 @@ fn run_live_task_bench(label: &str, signal_state: bool) {
     println!("{label:<34} | {med:>7.1} us [{min:.1}..{max:.1}] | {manifest_bytes:>9}");
 }
 
+// ===========================================================================
+// Bench 5: clean MAP_PRIVATE file pages (issue 347)
+// ===========================================================================
+
+fn run_private_file_bench(pages: usize) {
+    let mut stw_us_list = Vec::with_capacity(TASK_TRIALS);
+    let mut pwrite_us_list = Vec::with_capacity(TASK_TRIALS);
+    let va = 0x5000_0000u64;
+    let len = pages * PAGE_SIZE;
+
+    for _ in 0..TASK_TRIALS {
+        let store: Arc<dyn BlobStore> = Arc::new(MemoryStore::new());
+        let q = QuiescenceDomain::new();
+        let ts = TableSet::new(Arc::clone(&q));
+        let tasks = TaskTables::new(Arc::clone(&q)).unwrap();
+        let stw = StopTheWorldCoordinator::new();
+        let mm = MmManager::new(
+            &ts,
+            Arc::new(ExtentPool::new()),
+            BenchPlatform::new(),
+            MmConfig::default(),
+        )
+        .unwrap();
+        let reg = q.register();
+        let as_h = mm.create_address_space(&reg).unwrap();
+        let fc = mm.create_file_content(&reg).unwrap();
+        mm.write_file(fc, 0, &vec![1u8; len]).unwrap();
+        mm.mmap_file(
+            &reg,
+            as_h,
+            va,
+            len as u64,
+            Prot::READ,
+            MAP_PRIVATE | MAP_FIXED,
+            fc,
+            0,
+        )
+        .unwrap();
+        let mut buf = vec![0u8; len];
+        mm.copy_in(as_h, va, &mut buf).unwrap();
+
+        let input = CaptureInput {
+            tasks: &tasks,
+            stw: &stw,
+            quiescence: &q,
+            clock_rebase: None,
+            mm: Some(&mm),
+            address_spaces: &[(1, as_h)],
+            file_contents: &[],
+            tables: &[],
+            secrets_provider: None,
+        };
+        let committed = SnapshotEngine::capture_snapshot(
+            &input,
+            &store,
+            CaptureOptions::durable_full(JobId::new(1, 1), HostArch::Arm64),
+            &mut SnapshotLineage::new(),
+            |_| {},
+        )
+        .unwrap();
+        stw_us_list.push((committed.stats.stw_pause_ns as f64) / 1_000.0);
+
+        let data = vec![2u8; len];
+        let t0 = Instant::now();
+        mm.write_file(fc, 0, &data).unwrap();
+        pwrite_us_list.push(t0.elapsed().as_secs_f64() * 1e6);
+
+        mm.destroy_address_space(&reg, as_h).unwrap();
+        let _ = mm.destroy_file_content(&reg, fc);
+    }
+
+    let (s_med, s_min, s_max) = median_f64(&mut stw_us_list);
+    let (w_med, w_min, w_max) = median_f64(&mut pwrite_us_list);
+    println!(
+        "{:<8} | {s_med:>7.1} us [{s_min:.1}..{s_max:.1}] | {w_med:>8.1} us [{w_min:.1}..{w_max:.1}]",
+        format!("{} KiB", len / 1024)
+    );
+}
+
 fn main() {
     static HOST: OnceLock<BenchHost> = OnceLock::new();
     let h = HOST.get_or_init(BenchHost::new);
@@ -1100,4 +1181,15 @@ fn main() {
     println!("{:-<34}-+-{:-<26}-+-{:-<9}", "", "", "");
     run_live_task_bench("default signal state", false);
     run_live_task_bench("15 handlers, 3 blocked, 10 pending", true);
+
+    println!(
+        "\n--- Section 5: Clean MAP_PRIVATE File Mapping, Then pwrite Over It ({TASK_TRIALS} trials) ---"
+    );
+    println!(
+        "{:<8} | {:<26} | {:<28}",
+        "Mapped", "Total STW (med [spread])", "First pwrite (med [spread])"
+    );
+    println!("{:-<8}-+-{:-<26}-+-{:-<28}", "", "", "");
+    run_private_file_bench(16);
+    run_private_file_bench(1024);
 }
