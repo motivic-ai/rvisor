@@ -454,3 +454,78 @@ rvisor PtracePlatform                | syscall= 17860.20 ns (17.860 us) | lazy_p
    On demand-paged 4 KiB traps (`lazy_pf`), `SeccompTrapPlatform` pays `6.92 µs` p50 per pure `#PF -> map -> resume -> next #PF` round trip (`8.751 µs/page` end-to-end including host zero-fill), whereas installing a sparse `memfd` backing eagerly at `SYS_mmap` time drops `mmap`+fault to **`1.979 µs/page`** (`4.4×` faster, strictly non-overlapping `1.901–2.291` vs `8.544–9.469`) because host Linux zero-fills touched pages inside the stub without trapping back to the warden — while untouched pages remain uncommitted in the sparse `memfd`. On `PtracePlatform`, the same optimization drops `mmap`+fault from `106.542 µs/page` to **`1.950 µs/page`** (`55×` faster). This directly informs `rvisor-kernel-mm`'s anonymous mapping policy for non-KVM platforms (similar in effect to how `runsc` avoids per-4 KiB platform traps on sequential anonymous touches).
 4. **Why `runsc --platform=kvm` beats host-warden `KvmPlatform` on nested syscalls (`0.694 µs` vs `7.965 µs`):**
    gVisor's KVM Sentry runs inside guest Ring 0 (`bluepill`), avoiding VMEXIT on guest syscalls even under nested virtualization; rvisor's host-warden `KvmPlatform` pays one nested AMD-V VMEXIT per syscall (`~7.7 µs`) and one nested `#PF` VMEXIT per lazy fault (`~9.2 µs`). On eager anonymous `mmap`+touch under nested virtualization, `rvisor KvmPlatform` (`9.318 µs/page`, `8.932–10.387`) and `runsc --platform=kvm` (`8.417 µs/page`, `8.191–9.093`) have overlapping 5-run spreads. Bare-metal KVM numbers remain to be measured on non-nested Linux hardware.
+
+---
+
+# Package K2: Ring-0 KVM Prototypes (`K1` vs `K2(a)` vs `K2(b)` vs `runsc` vs Native)
+
+Recorded to evaluate the two Package K2 Ring-0 KVM designs in `docs/designs/k2-ring0-kvm.md` using minimal working prototypes of **both** arrangements running the **exact same freestanding static x86-64 ELF64 binary** (`benches/guests/scoreboard_guest.c`, `9,760` bytes) in one run on the same machine:
+
+- **`rvisor K1` (`KvmPlatform`, host warden):** Existing K1 backend — every guest syscall, `#PF`, and host I/O call exits to host userspace.
+- **`rvisor K2(a)` (hosted Rust in KVM guest Ring 0, `bluepill`-style):** Maps the hosted Rust benchmark binary's own `/proc/self/exe` `.text`/`.rodata` segments and a 48 MiB RW arena **1:1 (`Guest VA == Host VA`)** into KVM; `MSR_LSTAR` and `IDT[14]` (`#PF`) point directly to hosted Rust functions (`k2a_lstar_trampoline` / `k2a_handle_syscall` / `k2a_handle_pagefault`). Pure syscalls (`getpid`, `clock_gettime`, `mmap`, `munmap`) and demand `#PF` run in guest Ring 0 (**0 VMEXITs**); host-crossing `SYS_write` triggers a `bluepill` VMEXIT (`out 0x81, al`) to the host thread and resumes.
+- **`rvisor K2(b)` (freestanding Ring-0 kernel + lock-free shared-memory Host I/O Ring):** Compiles standalone freestanding `benches/guests/k2b_kernel.c` (`-ffreestanding -nostdlib -mcmodel=kernel -mno-sse -mno-sse2`, `2,682` bytes) linked strictly in the high canonical kernel half (`0xffff_ffff_8020_0000`) with zero host `.text` mapped. Pure syscalls and demand `#PF` run in Ring 0 (**0 VMEXITs**), AND host-crossing `SYS_write` crosses over a cache-line-padded SPSC shared-memory Host I/O Ring served by a dedicated host I/O poller thread (**0 VMEXITs**).
+
+## Environment
+
+- **Host hardware:** AMD Ryzen 9 9950X3D (16 cores / 32 threads), 80 GiB RAM
+- **Host environment:** Ubuntu 24.04 (`x86_64`) under WSL 3.0.5 (Hyper-V guest VM, **nested AMD-V virtualization**, not bare-metal Linux)
+- **Kernel:** `Linux 6.18.58.1-microsoft-standard-WSL2 x86_64 GNU/Linux` (4 KiB host pages, 64-byte cache lines, `/dev/kvm` via nested AMD-V, `KVM_GET_TSC_KHZ = 4,291,834 kHz`)
+- **Comparator:** `/usr/local/bin/runsc` — **`runsc version release-20261123.2; spec: 1.2.1`** (`--rootless --network=none --platform=<kvm|systrap> do`)
+- **Toolchain & profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cc (Ubuntu 13.3.0-6ubuntu2~24.04.1)`, `bench` profile (`--release` optimized)
+- **Measured commit:** `f424350` (branch `platform-x86-k2-ring0`, 5 back-to-back runs in one shell loop)
+
+> **Nested KVM Caveat (What This Measurement Can and Cannot Settle):**
+> All KVM rows (`runsc --platform=kvm`, `K1`, `K2(a)`, `K2(b)`) ran under **nested AMD-V** (Hyper-V L0 -> WSL2 L1 -> KVM L2). Nested virtualization inflates L1<->L2 VMEXIT cost by ~7–15× (~5.7–8.0 µs nested vs ~0.5–1.2 µs bare metal) and inflates lazy nested NPT faults (~5 µs nested vs ~0.4–0.8 µs bare metal).
+> - **Settled here:** Ring 3 <-> Ring 0 `syscall`/`sysretq` transition & handler cost in Rust/freestanding Ring 0 (**23.0–23.4 ns**, verified directly against host `Instant::now()` over 500k iterations: `11.69–12.03 ms` wall clock vs `11.43–11.76 ms` guest TSC), 0-VMEXIT mechanics of both K2(a) and K2(b) on pure syscalls and demand `#PF`, and 0-VMEXIT shared-memory Host I/O Ring latency (**313.6 ns** cross-core round trip including host `write(/dev/null)`).
+> - **NOT settled here (requires bare-metal KVM):** Exact production latency ratio between K2(a)'s host-crossing VMEXIT and K2(b)'s shared-memory Host I/O Ring (on bare metal, K2(a)'s VMEXIT drops from ~5.7 µs toward ~0.6–1.2 µs, narrowing the gap with K2(b)'s ~314 ns ring + polling CPU cost), bare-metal EPT/NPT demand-fault cost, and multi-vCPU LAPIC IPI TLB shootdown cost.
+
+## Reproducible Command
+
+```sh
+cargo bench -p rvisor-kernel-platform --bench k2_ring0
+```
+
+## Five-Run Summary (`f424350`, `--release`, Unpinned 32-Thread Host)
+
+Workloads executed by `scoreboard_guest`:
+- **`syscall`:** 500 warmup + 20,000 measured `SYS_getpid` calls.
+- **`pagefault`:** `mmap(NULL, 4 MiB, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0)` + 1,024 × 4 KiB write touches (demand-faulted 4 KiB pages).
+- **`writeio`:** 500 warmup + 20,000 measured `SYS_write(2, payload, 16)` calls to `/dev/null` (host-crossing I/O).
+
+| Runtime / Backend | `getpid` ns/call median (min–max) | Demand `#PF` µs/4KiB median (min–max) | Host `write(2, 16B)` ns/call median (min–max) | VMEXITs (`sys` / `#PF` / `io`) |
+|---|---:|---:|---:|---:|
+| **native Linux** | **81.5** (78.9–81.7) | **1.20** (1.03–1.57) | **136.9** (129.3–144.2) | — |
+| **`runsc --platform=kvm` (nested)** | **708.2** (705.5–717.6) | **8.55** (8.37–8.87) | **8,930.4** (8,778.7–9,205.5) | — |
+| **`runsc --platform=systrap`** | **2,306.7** (2,228.6–2,677.5) | **2.20** (2.14–2.36) | **2,919.8** (2,840.2–3,197.8) | — |
+| **`rvisor K1` (`KvmPlatform`, host warden, nested)** | **7,991.6** (7,796.2–8,632.0) | **20.01** (19.15–20.15) | **8,288.4** (8,145.8–9,466.7) | 20,504 / 1,031 / 20,504 |
+| **`rvisor K2(a)` (hosted Rust Ring-0, bluepill, nested)** | **23.4** (22.5–28.5) | **6.69** (6.63–7.94)* | **5,704.6** (5,679.9–6,292.9) | 2 / 2 / 20,502 |
+| **`rvisor K2(b)` (freestanding Ring-0 + shm ring, nested)** | **23.0** (22.5–23.4) | **6.42** (6.34–6.59)* | **313.6** (299.1–327.5) | **1 / 1 / 1** |
+
+\* Even with pre-touched host RAM slabs (warm-slab sub-measurement: K2(a) median `5.56 µs` [`5.34–6.91`], K2(b) median `5.12 µs` [`5.10–5.59`]), KVM lazily populates L1->L2 nested NPT entries on first guest write to each new GPA, so ~5 µs of the ~6.5 µs demand `#PF` latency is nested NPT overhead rather than Ring-0 page-table installation.
+
+## Representative Raw Output (Run 1 of 5, `f424350`, `--release`)
+
+```text
+=== Package K2 Same-Run Comparison (K1 vs K2(a) vs K2(b) vs runsc vs native) ===
+guest: freestanding scoreboard_guest.c (9760 B) | syscall_iters=20000 | pagefault_pages=1024 | writeio_iters=20000
+runsc: runsc version release-20261123.2; spec: 1.2.1
+NOTE: All KVM rows (runsc --platform=kvm, K1, K2a, K2b) reflect this host's KVM (nested AMD-V under WSL2/Hyper-V if virtualized).
+
+| Runtime / Backend | `getpid` (ns/call) | Demand `#PF` (us/4KiB) | Host `write(2,16B)` (ns/call) | VMEXITs (sys / #PF / io) | Notes |
+|---|---:|---:|---:|---:|---|
+| native Linux | 81.7 ns | 1.21 us | 144.2 ns | - / - / - | host kernel directly |
+| runsc --platform=kvm | 707.1 ns | 8.37 us | 9205.5 ns | - / - / - | gVisor Ring-0 Sentry (nested AMD-V); runsc version release-20261123.2; spec: 1.2.1 |
+| runsc --platform=systrap | 2306.7 ns | 2.20 us | 2890.8 ns | - / - / - | gVisor systrap (non-KVM comparator); runsc version release-20261123.2; spec: 1.2.1 |
+| rvisor K1 (KvmPlatform, host warden) | 8632.0 ns | 20.15 us | 8314.8 ns | 20504 / 1031 / 20504 | nested KVM; 1 VMEXIT per syscall, #PF, and write |
+| rvisor K2(a) (hosted Rust Ring-0, bluepill) | 23.4 ns | 6.75 us | 5944.9 ns | 2 / 2 / 20502 | nested KVM; Ring-0 Rust syscalls=20504/7/20504, #PFs=1024 (warm-slab #PF=5.40us), 500k-wall=12.03ms/guest=11.76ms |
+| rvisor K2(b) (freestanding Ring-0 + shm ring) | 23.0 ns | 6.59 us | 313.6 ns | 1 / 1 / 1 | nested KVM; Ring-0 syscalls=20504/7/20504, #PFs=1024 (warm-slab #PF=5.36us), ring-IOs=20501, k2b=2682B, 500k-wall=11.92ms/guest=11.68ms |
+```
+
+## Decisions & Engineering Takeaways Driven by These Measurements
+
+1. **Moving pure syscalls into KVM guest Ring 0 delivers a ~345× win over K1 (`23.0–23.4 ns` vs `7,991.6 ns`) and beats `runsc --platform=kvm` (`708.2 ns`) by ~30×:**
+   Both K2(a) and K2(b) execute hardware `syscall` -> `MSR_LSTAR` -> `sysretq` with 0 VMEXITs, no KPTI page-table switch, and no Go runtime/scheduler switch overhead (`~100` cycles on AMD Zen 5, cross-checked against host `Instant::now()` over 500k iterations: `11.69–12.03 ms` wall clock). This settles the case for K2 over K1 unconditionally.
+2. **Demand `#PF` in guest Ring 0 beats K1 by `3.0–3.1×` (`6.42–6.69 µs` vs `20.01 µs`) and beats `runsc --platform=kvm` (`8.55 µs`) by `1.28–1.33×` even under nested NPT:**
+   Both K2(a) and K2(b) resolve all 1,024 demand page faults with **0 VMEXITs**, proving that once `ExtentPool` backs anonymous mappings from pre-registered KVM slabs (instead of 1 memslot per 4 KiB page), Ring-0 demand paging eliminates the entire `#PF` VMEXIT tax.
+3. **K2(a) vs K2(b) is indistinguishable on pure syscalls (`23.4 ns` vs `23.0 ns`) and `#PF` (`6.69 µs` vs `6.42 µs`), and diverges sharply on host-crossing I/O (`5,704.6 ns` vs `313.6 ns` nested — interim, NOT settled for bare metal):**
+   `runsc --platform=kvm` (`8,930.4 ns` on `write(2, 16B)`) confirms Arrangement (a)'s fundamental behavior: every host-crossing syscall pays a VMEXIT round trip. K2(b)'s lock-free shared-memory Host I/O Ring eliminates VMEXITs on steady-state host I/O completely (`1` total VMEXIT for the entire run, `313.6 ns/write`, only `2.29×` native Linux `136.9 ns`). However, because nested AMD-V inflates K2(a)'s VMEXIT cost by ~7–15×, **selecting Arrangement (a) vs Arrangement (b) for production K2 remains interim** until `cargo bench -p rvisor-kernel-platform --bench k2_ring0` is re-run on a bare-metal Linux KVM host and weighed against K2(b)'s `no_std` + green-thread scheduler + polling-CPU cost (`docs/designs/k2-ring0-kvm.md`).

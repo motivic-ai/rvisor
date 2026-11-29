@@ -126,4 +126,24 @@ All KVM measurements on the current x86-64 development machine run **nested AMD-
 2. **`pagefault` (1,024 × 4 KiB anonymous demand faults):** fault-driven 4 KiB PTE installation from a pre-mapped KVM memslot slab (0 VMEXITs in K2a & K2b; 1 VMEXIT/page in K1).
 3. **`writeio` (20,000 × 16-byte `write(2, ...)` to `/dev/null`):** host-crossing I/O syscall (1 VMEXIT/call in K1 and K2a; **0 VMEXITs** via lock-free shared-memory Host I/O Ring + Host I/O poller thread in K2b).
 
-*(See `crates/rvisor-kernel-platform/BENCHMARKS.md` "Package K2: Ring-0 KVM Prototypes" for exact 5-run median + min–max measurements, VMEXIT counts, raw output, and the resulting interim recommendation.)*
+*(See `crates/rvisor-kernel-platform/BENCHMARKS.md` "Package K2: Ring-0 KVM Prototypes" for full 5-run raw output at commit `f424350`.)*
+
+### 6.1 Measured 5-Run Medians (`f424350`, Nested AMD-V, `--release`)
+
+| Runtime / Backend | `getpid` (ns/call) | Demand `#PF` (µs/4KiB) | Host `write(2, 16B)` (ns/call) | VMEXITs (`sys` / `#PF` / `io`) |
+|---|---:|---:|---:|---:|
+| native Linux | 81.5 (78.9–81.7) | 1.20 (1.03–1.57) | 136.9 (129.3–144.2) | — |
+| `runsc --platform=kvm` (nested) | 708.2 (705.5–717.6) | 8.55 (8.37–8.87) | 8,930.4 (8,778.7–9,205.5) | — |
+| `runsc --platform=systrap` | 2,306.7 (2,228.6–2,677.5) | 2.20 (2.14–2.36) | 2,919.8 (2,840.2–3,197.8) | — |
+| `rvisor K1` (`KvmPlatform`, nested) | 7,991.6 (7,796.2–8,632.0) | 20.01 (19.15–20.15) | 8,288.4 (8,145.8–9,466.7) | 20,504 / 1,031 / 20,504 |
+| `rvisor K2(a)` (hosted Rust Ring-0, nested) | **23.4** (22.5–28.5) | **6.69** (6.63–7.94) | 5,704.6 (5,679.9–6,292.9) | 2 / 2 / 20,502 |
+| `rvisor K2(b)` (freestanding Ring-0 + shm ring, nested) | **23.0** (22.5–23.4) | **6.42** (6.34–6.59) | **313.6** (299.1–327.5) | **1 / 1 / 1** |
+
+## 7. Interim Recommendation (Pending Bare-Metal KVM Verification)
+
+1. **Settled:** Package K2 is essential on KVM. Moving syscalls and slab-backed demand `#PF` into guest Ring 0 cuts pure syscall latency from `7,991.6 ns` (K1) to `23.0–23.4 ns` (**~345×** faster than K1, **~30×** faster than `runsc --platform=kvm`, and `3.5×` faster than native Linux `getpid` because guest Ring 0 avoids KPTI/seccomp/audit overhead; cross-checked directly against host `Instant::now()` over 500k calls).
+2. **Interim choice between (a) and (b) — NOT final until bare-metal KVM runs:**
+   - **If bare-metal VMEXIT is ~0.6–1.2 µs** and workloads are predominantly compute + in-sandbox syscalls (`getpid`, `clock_gettime`, `futex`, `mmap`, in-memory pipes/tmpfs, short bursts of I/O), **Arrangement (a) with a dedicated Ring-0-safe slab allocator and Ring-0 lock discipline** avoids restoring `#![no_std]` across the entire kernel+warden tier (`B:F6.1`) and avoids building an M:N green-thread scheduler + LAPIC IPI shootdown layer (`B:F6.3`), while delivering identical `~23 ns` pure-syscall performance.
+   - **If I/O-intensive workloads** (high-rate host sockets, proxy pipes, small-block storage, GPU command rings) or **nested-virtualization cloud VMs** (where VMEXIT stays ~5–8 µs, e.g. virtualized cloud instances with nested KVM) are primary deployment targets, **Arrangement (b)** — or a **hybrid K2(a) + optional K2(b) shared-memory Host I/O Ring** for hot I/O queues — delivers **`313.6 ns`** zero-VMEXIT host I/O (**18×** faster than K2(a) and **28×** faster than `runsc --platform=kvm` under nested AMD-V) without burning a VMEXIT per I/O call.
+   - Notably, **a shared-memory Host I/O Ring does not strictly require `#![no_std]`**: the host-crossing I/O ring from K2(b) can be layered onto Arrangement (a)'s `Host` trait for hot I/O paths, while full Arrangement (b) remains the cleanest architectural choice once bare-metal KVM + M10 GPU requirements are measured together.
+   - **Next gate:** Re-run `cargo bench -p rvisor-kernel-platform --bench k2_ring0` on a bare-metal Linux KVM host before locking in the full K2 implementation crate layout.
