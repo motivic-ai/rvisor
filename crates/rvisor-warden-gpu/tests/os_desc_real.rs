@@ -1,0 +1,271 @@
+#![forbid(unsafe_code)]
+
+//! `NV_ESC_RM_ALLOC_MEMORY` of `NV01_MEMORY_SYSTEM_OS_DESCRIPTOR` against a driver
+//! stand-in: the driver gets the broker's mapping of the region backing the guest range,
+//! never the guest address, and the mapping lives exactly as long as the object.
+
+#[path = "support/real_rm.rs"]
+mod real_rm;
+
+use real_rm::{A, MAP_BASE, MEM_BASE, MEM_LEN, Rig, nv_iowr};
+use rvisor_kernel_core::{ExtentRun, Prot, RegionId};
+use rvisor_warden_gpu::abi::constants as c;
+use rvisor_warden_gpu::abi::structs::{NvIoctlNvos02ParametersWithFd, Nvos02Parameters};
+use rvisor_warden_gpu::abi::{NvHandle, NvP64};
+use rvisor_warden_gpu::nvidia::IoctlCaller;
+use rvisor_warden_gpu::object_tree::{RmClientHandle, RmObjectHandle, RmObjectKind};
+use rvisor_warden_gpu::passthrough::{
+    AtomicGuestMemory, GuestMemory, PassthroughError, PassthroughFd,
+};
+
+const DEVICE: u32 = 0xD1;
+const SIZE: usize = NvIoctlNvos02ParametersWithFd::SIZE;
+/// Guest range backed by two extent runs: `[RUN, RUN + 0x4000)` in region 7 and the next
+/// 0x4000 in region 8.
+const RUN: u64 = MEM_BASE + 0x1_0000;
+
+/// Guest memory whose pages are backed by region extents.
+struct RegionMem {
+    inner: AtomicGuestMemory,
+    runs: Vec<(u64, ExtentRun)>,
+}
+
+impl RegionMem {
+    fn new() -> Self {
+        let run = |region, offset| ExtentRun {
+            region: RegionId(region),
+            offset,
+            len: 0x4000,
+        };
+        Self {
+            inner: AtomicGuestMemory::new(MEM_BASE, MEM_LEN),
+            runs: vec![(RUN, run(7, 0x2000)), (RUN + 0x4000, run(8, 0))],
+        }
+    }
+}
+
+impl GuestMemory for RegionMem {
+    fn read_bytes(&self, addr: u64, buf: &mut [u8]) -> Result<(), PassthroughError> {
+        self.inner.read_bytes(addr, buf)
+    }
+    fn write_bytes(&self, addr: u64, data: &[u8]) -> Result<(), PassthroughError> {
+        self.inner.write_bytes(addr, data)
+    }
+    fn backing(&self, addr: u64, len: u64, _write: bool) -> Result<ExtentRun, PassthroughError> {
+        self.runs
+            .iter()
+            .find(|(start, run)| addr >= *start && addr + len <= start + run.len)
+            .map(|(start, run)| ExtentRun {
+                offset: run.offset + (addr - start),
+                len,
+                ..*run
+            })
+            .ok_or_else(|| PassthroughError::InvalidArgument("not one extent run".into()))
+    }
+}
+
+struct Os {
+    rig: Rig,
+    mem: RegionMem,
+    client: u32,
+}
+
+impl Os {
+    fn new() -> Self {
+        let rig = Rig::new();
+        let client = rig.client();
+        rig.proxy.with_object_tree_mut(|t| {
+            t.alloc_object(
+                RmClientHandle(client),
+                RmObjectHandle(client),
+                RmObjectHandle(DEVICE),
+                RmObjectKind::Device {
+                    virtual_gpu_index: 0,
+                },
+            )
+            .unwrap();
+        });
+        Self {
+            rig,
+            mem: RegionMem::new(),
+            client,
+        }
+    }
+
+    fn alloc_on(
+        &self,
+        fd: &PassthroughFd,
+        new: u32,
+        addr: u64,
+        limit: u64,
+        flags: u32,
+    ) -> (Result<i32, PassthroughError>, NvIoctlNvos02ParametersWithFd) {
+        let p = NvIoctlNvos02ParametersWithFd {
+            params: Nvos02Parameters {
+                h_root: NvHandle(self.client),
+                h_object_parent: NvHandle(DEVICE),
+                h_object_new: NvHandle(new),
+                h_class: c::NV01_MEMORY_SYSTEM_OS_DESCRIPTOR,
+                flags,
+                p_memory: NvP64(addr),
+                limit,
+                status: 0,
+            },
+            fd: 1234,
+        };
+        self.mem.write_bytes(A, &p.to_bytes()).unwrap();
+        let req = nv_iowr(c::NV_ESC_RM_ALLOC_MEMORY, SIZE);
+        let ret = self
+            .rig
+            .proxy
+            .ioctl(IoctlCaller::Guest, fd.guest_fd, req, A, SIZE, &self.mem);
+        let mut out = vec![0u8; SIZE];
+        self.mem.read_bytes(A, &mut out).unwrap();
+        (
+            ret,
+            NvIoctlNvos02ParametersWithFd::from_bytes(&out).unwrap(),
+        )
+    }
+
+    fn alloc(&self, new: u32, addr: u64, limit: u64) -> (Result<i32, PassthroughError>, u32) {
+        let (ret, out) = self.alloc_on(&self.rig.ctl, new, addr, limit, 0);
+        (ret, out.params.status)
+    }
+
+    fn maps(&self) -> Vec<(ExtentRun, Prot)> {
+        let maps = self.rig.driver().maps.lock().unwrap();
+        maps.values().map(|&(e, p, _)| (e, p)).collect()
+    }
+
+    fn kind(&self, object: u32) -> Option<RmObjectKind> {
+        self.rig.proxy.with_object_tree(|t| {
+            t.get(RmClientHandle(self.client), RmObjectHandle(object))
+                .map(|n| n.kind)
+        })
+    }
+}
+
+#[test]
+fn the_driver_pins_the_brokers_mapping_of_the_backing_extent() {
+    let os = Os::new();
+    let (ret, out) = os.alloc_on(&os.rig.ctl, 0x7101, RUN + 0x1000, 0x2FFF, 0);
+    assert_eq!((ret, out.params.status), (Ok(0), 0));
+    // The guest gets its own address and descriptor back.
+    assert_eq!((out.params.p_memory.0, out.fd), (RUN + 0x1000, 1234));
+
+    let extent = ExtentRun {
+        region: RegionId(7),
+        offset: 0x3000,
+        len: 0x3000,
+    };
+    assert_eq!(os.maps(), [(extent, Prot::READ.union(Prot::WRITE))]);
+    let seen = NvIoctlNvos02ParametersWithFd::from_bytes(&os.rig.last_seen().block).unwrap();
+    assert!(
+        seen.params.p_memory.0 >= MAP_BASE,
+        "{:#x}",
+        seen.params.p_memory.0
+    );
+    assert_eq!(seen.fd, -1);
+    assert!(matches!(
+        os.kind(0x7101),
+        Some(RmObjectKind::HostPinnedMemory { .. })
+    ));
+    assert_eq!(os.rig.proxy.os_descriptor_mappings(), 1);
+
+    // A read-only pin is mapped read-only.
+    let ro = c::NVOS02_FLAGS_ALLOC_USER_READ_ONLY_YES << c::NVOS02_FLAGS_ALLOC_USER_READ_ONLY_SHIFT;
+    let (ret, _) = os.alloc_on(&os.rig.ctl, 0x7102, RUN + 0x4000, 0xFFF, ro);
+    assert_eq!(ret, Ok(0));
+    assert!(os.maps().contains(&(
+        ExtentRun {
+            region: RegionId(8),
+            offset: 0,
+            len: 0x1000
+        },
+        Prot::READ
+    )));
+}
+
+#[test]
+fn free_of_the_object_or_its_ancestors_or_close_of_the_descriptor_unmaps() {
+    let os = Os::new();
+    assert_eq!(os.alloc(0x7101, RUN, 0xFFF), (Ok(0), 0));
+    assert_eq!(os.maps().len(), 1);
+    assert_eq!(os.rig.free(os.client, 0x7101), (Ok(0), 0));
+    assert!(os.maps().is_empty());
+
+    // The device's teardown takes the descriptor with it.
+    assert_eq!(os.alloc(0x7102, RUN, 0xFFF), (Ok(0), 0));
+    assert_eq!(os.rig.free(os.client, DEVICE), (Ok(0), 0));
+    assert!(os.maps().is_empty());
+    assert_eq!(os.kind(0x7102), None);
+
+    // So does the client's.
+    os.rig.proxy.with_object_tree_mut(|t| {
+        t.alloc_object(
+            RmClientHandle(os.client),
+            RmObjectHandle(os.client),
+            RmObjectHandle(DEVICE),
+            RmObjectKind::Device {
+                virtual_gpu_index: 0,
+            },
+        )
+        .unwrap();
+    });
+    assert_eq!(os.alloc(0x7103, RUN, 0xFFF), (Ok(0), 0));
+    assert_eq!(os.rig.free(os.client, os.client), (Ok(0), 0));
+    assert!(os.maps().is_empty());
+
+    // Closing the descriptor it was allocated through releases it as well.
+    let os = Os::new();
+    let ctl2 = os.rig.proxy.open_ctl(2).unwrap();
+    assert_eq!(os.alloc_on(&ctl2, 0x7104, RUN, 0xFFF, 0).0, Ok(0));
+    assert_eq!(os.maps().len(), 1);
+    os.rig.proxy.close_fd(os.rig.ctl.guest_fd).unwrap();
+    assert_eq!(os.maps().len(), 1);
+    os.rig.proxy.close_fd(ctl2.guest_fd).unwrap();
+    assert!(os.maps().is_empty());
+    assert_eq!(os.rig.proxy.os_descriptor_mappings(), 0);
+}
+
+#[test]
+fn ranges_the_driver_or_the_proxy_refuses_leave_nothing_mapped() {
+    let os = Os::new();
+    let before = os.rig.dispatched();
+    // As the driver answers them (gVisor `pinOSDescriptor`).
+    assert_eq!(
+        os.alloc(0, RUN, 0xFFF),
+        (Ok(0), c::NV_ERR_INVALID_OBJECT_HANDLE)
+    );
+    assert_eq!(
+        os.alloc(0x7101, RUN + 8, 0xFFF),
+        (Ok(0), c::NV_ERR_NOT_SUPPORTED)
+    );
+    assert_eq!(
+        os.alloc(0x7101, RUN, u64::MAX),
+        (Ok(0), c::NV_ERR_INVALID_LIMIT)
+    );
+    assert_eq!(
+        os.alloc(0x7101, RUN, u64::MAX - 1),
+        (Ok(0), c::NV_ERR_INVALID_ADDRESS)
+    );
+    // Two extent runs, or memory no region backs.
+    assert!(os.alloc(0x7101, RUN + 0x3000, 0x1FFF).0.is_err());
+    assert!(os.alloc(0x7101, MEM_BASE, 0xFFF).0.is_err());
+    assert_eq!(os.rig.dispatched(), before);
+    assert!(os.maps().is_empty());
+
+    // A driver status or an ioctl error unmaps too.
+    os.rig.hook(|req, buf| {
+        ((req & 0xFF) as u32 == c::NV_ESC_RM_ALLOC_MEMORY).then(|| {
+            let status = core::mem::offset_of!(Nvos02Parameters, status);
+            buf[status..status + 4].copy_from_slice(&0x1Fu32.to_le_bytes());
+            0
+        })
+    });
+    assert_eq!(os.alloc(0x7101, RUN, 0xFFF), (Ok(0), 0x1F));
+    os.rig.hook(|_, _| Some(-14));
+    assert_eq!(os.alloc(0x7101, RUN, 0xFFF).0, Ok(-14));
+    assert!(os.maps().is_empty());
+    assert_eq!(os.kind(0x7101), None);
+}

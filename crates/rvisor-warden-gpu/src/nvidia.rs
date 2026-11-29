@@ -42,6 +42,7 @@ use crate::passthrough::{
 use crate::pinned::PinId;
 
 mod controls;
+mod os_desc;
 mod rm_alloc;
 mod staged;
 mod uvm;
@@ -1153,6 +1154,11 @@ pub struct NvidiaProxy<B: BrokerTransport> {
     /// Host device instance per virtual GPU index, as the driver last reported it.
     device_instances: Mutex<BTreeMap<u32, u32>>,
     denied: Mutex<BTreeMap<DeniedCall, u64>>,
+    /// Length of the mapping a frontend fd was readied for (gVisor `mmapLength`).
+    mmap_contexts: Mutex<BTreeMap<GuestFd, u64>>,
+    /// Broker mappings of OS-descriptor objects, by `(client, object)`.
+    os_desc_pins: Mutex<BTreeMap<(u32, u32), os_desc::OsDescPin>>,
+    next_pin: AtomicU64,
 }
 
 impl<B: BrokerTransport> NvidiaProxy<B> {
@@ -1248,7 +1254,17 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
             uvm_sharing_added: Mutex::new(BTreeSet::new()),
             device_instances: Mutex::new(BTreeMap::new()),
             denied: Mutex::new(BTreeMap::new()),
+            mmap_contexts: Mutex::new(BTreeMap::new()),
+            os_desc_pins: Mutex::new(BTreeMap::new()),
+            next_pin: AtomicU64::new(1),
         }
+    }
+
+    /// Length of the mapping `NV_ESC_RM_MAP_MEMORY` (or a mapped `NV01_MEMORY_SYSTEM`
+    /// allocation) readied `fd` for, if any.
+    pub fn mmap_length(&self, fd: GuestFd) -> Option<u64> {
+        let contexts = self.mmap_contexts.lock().unwrap_or_else(|e| e.into_inner());
+        contexts.get(&fd).copied()
     }
 
     /// Every call refused so far, with how often.
@@ -1555,7 +1571,12 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
     /// Close a guest GPU FD.
     pub fn close_fd(&self, guest_fd: GuestFd) -> Result<PassthroughFd, PassthroughError> {
         let closed = self.passthrough.close_fd(guest_fd)?;
+        self.release_os_descriptors_of(closed.broker_fd);
         self.uvm_sharing_added
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&guest_fd);
+        self.mmap_contexts
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&guest_fd);
@@ -1567,7 +1588,9 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
         &self,
         client: RmClientHandle,
     ) -> Result<CascadeFreeReport, crate::object_tree::ObjectTreeError> {
-        self.with_object_tree_mut(|t| t.free_client(client))
+        let report = self.with_object_tree_mut(|t| t.free_client(client))?;
+        self.release_os_descriptors(&report);
+        Ok(report)
     }
 
     /// Execute an NVIDIA ioctl through the [`SnapshotGate`] and TOCTOU-immune

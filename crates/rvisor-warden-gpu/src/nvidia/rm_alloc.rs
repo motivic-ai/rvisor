@@ -513,13 +513,16 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
         if out.status == 0 {
             let (client, object) = (RmClientHandle(p.h_root.0), RmObjectHandle(p.h_object_old.0));
             // Objects the driver made on its own are not in the tree; that is not an error.
-            self.with_object_tree_mut(|t| {
-                let _ = if object.0 == client.0 {
+            let report = self.with_object_tree_mut(|t| {
+                if object.0 == client.0 {
                     t.free_client(client)
                 } else {
                     t.free_object(client, object)
-                };
+                }
             });
+            if let Ok(report) = report {
+                self.release_os_descriptors(&report);
+            }
         }
         mem.write_bytes(addr, &block.bytes)?;
         Ok(ret)
@@ -561,14 +564,15 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
         deps: &[u32],
     ) -> Result<()> {
         let err = |e: crate::object_tree::ObjectTreeError| invalid(e.to_string());
-        self.with_object_tree_mut(|t| {
+        let mut stale = None;
+        let r = self.with_object_tree_mut(|t| {
             let Some(kind) = kind else {
                 let c = RmClientHandle(new);
-                let _ = t.free_client(c);
+                stale = t.free_client(c).ok();
                 return t.create_client(c).map(|_| ()).map_err(err);
             };
             let (c, o) = (RmClientHandle(client), RmObjectHandle(new));
-            let _ = t.free_object(c, o);
+            stale = t.free_object(c, o).ok();
             t.alloc_object(c, RmObjectHandle(parent), o, kind)
                 .map_err(err)?;
             for &dep in deps {
@@ -578,6 +582,10 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
                 }
             }
             Ok(())
-        })
+        });
+        if let Some(report) = stale {
+            self.release_os_descriptors(&report);
+        }
+        r
     }
 }
