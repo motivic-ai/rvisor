@@ -2539,9 +2539,13 @@ impl<P: Platform> MmManager<P> {
                             .slice
                             .subrange(rel_start_page, page_count)
                             .map_err(MmError::from)?;
-                        if run.flags.is_private()
+                        // Also a run that is no longer shared but that the platform still
+                        // maps without write (write-protected by an earlier fork): the
+                        // break grants write first, so the platform sees the change.
+                        if (run.flags.is_private()
                             && ((run.file_content.is_valid() && !run.is_cow_private)
-                                || self.pool.is_shared(target_slice))
+                                || self.pool.is_shared(target_slice)))
+                            || run.installed_prot.is_some_and(|p| !p.write())
                         {
                             any_shared = true;
                         }
@@ -3135,7 +3139,47 @@ impl<P: Platform> MmManager<P> {
             }
         }
 
-        if !old_slices_to_release.is_empty() {
+        // Runs that are not shared but that the platform still maps without write
+        // (write-protected by an earlier fork whose sharing has ended) get write back before
+        // the in-place write: a platform may keep its own view of a page it maps without
+        // write. MAP_SHARED file runs take the fault path instead (the write loop stops at them).
+        let write_protected: Vec<ActiveRun> = {
+            let mut active = slot
+                .active
+                .try_write()
+                .expect("active_lock guarantees exclusivity");
+            let range = active.split_boundaries(start_va, end_va);
+            active.runs()[range]
+                .iter()
+                .copied()
+                .filter(|r| {
+                    r.installed_prot.is_some_and(|p| !p.write())
+                        && !(r.file_content.is_valid() && r.flags.is_shared())
+                })
+                .collect()
+        };
+        for run in &write_protected {
+            let _ = self.pool.mark_slice_dirty(run.slice);
+            if let Err(e) =
+                self.platform
+                    .protect(slot.platform_space, run.guest_range(), run.vma_prot)
+            {
+                drop(active_w);
+                self.release_slices(old_slices_to_release);
+                return Err(MmError::from(e));
+            }
+            let mut active = slot
+                .active
+                .try_write()
+                .expect("active_lock guarantees exclusivity");
+            let range = active.split_boundaries(run.start_va, run.end_va());
+            for r in &mut active.runs_mut()[range.clone()] {
+                r.installed_prot = Some(run.vma_prot);
+            }
+            active.coalesce_around(range);
+        }
+
+        if !old_slices_to_release.is_empty() || !write_protected.is_empty() {
             let (backed, installed) = {
                 let active = slot
                     .active

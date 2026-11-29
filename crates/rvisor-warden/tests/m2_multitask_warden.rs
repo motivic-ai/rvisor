@@ -155,6 +155,28 @@ fn warden_runs_threads_and_forked_processes_leak_free() {
     }
 }
 
+/// A syscall result the kernel writes into a writable and executable private page reaches
+/// the guest after a fork write-protected that page, also when the page holds a hot
+/// syscall site (x86-64 `SeccompTrapPlatform` patches such sites in its own copy of a
+/// page it maps without write).
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn warden_kernel_writes_reach_a_write_protected_exec_page_after_fork() {
+    let dir = TempDir::new();
+    let elf = proc_model(&dir);
+    for backend in [PlatformBackend::SeccompTrap, PlatformBackend::Ptrace] {
+        let console = Console::capture();
+        let mut sb = RunningSandbox::launch_on_backend(backend, boot(elf.clone(), "rwx-fork"))
+            .expect("launch proc-model");
+        let done = sb
+            .recv_completion_timeout(Duration::from_secs(60))
+            .expect("guest finished");
+        assert_eq!(console.text(), "rwx-fork ok\n", "{backend:?}");
+        assert_eq!(done.result, Ok(TaskExit::GroupExited(0)), "{backend:?}");
+        assert_eq!(done.live_frames_after_teardown, 0, "{backend:?}");
+    }
+}
+
 /// A live snapshot of a multi-task guest (two threads blocked in `futex`, a
 /// spinning child process, a parent in `wait4`) is refused before stop-the-world
 /// instead of describing only init's address space (multi-process snapshot is
