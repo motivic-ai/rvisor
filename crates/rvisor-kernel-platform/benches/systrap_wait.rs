@@ -28,7 +28,8 @@
 //!   warden's `map` of the page), then a `getpid` after which the warden unmaps them,
 //! - `mm`: no guest code; one event is one `map`, `protect` or `unmap` RPC of a 4 KiB page.
 //!
-//! `cargo bench -p rvisor-kernel-platform --bench systrap_wait [-- --cpus 1,2,4,32]`
+//! `cargo bench -p rvisor-kernel-platform --bench systrap_wait [-- --cpus 1,2,4,32] [--sigsys]`
+//! (`--sigsys`: syscall-site patching off, so every `getpid` takes the `SIGSYS` path)
 
 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
 fn main() {
@@ -78,8 +79,18 @@ mod bench {
     const FAULT_PAGES: u64 = 64;
     const FAULT_VA: u64 = 0x80_0000;
 
+    /// `--sigsys`: syscall-site patching off, so every `getpid` is a `SIGSYS` trap.
+    fn sigsys() -> bool {
+        std::env::args().any(|a| a == "--sigsys")
+    }
+
     fn policies() -> Vec<(&'static str, SeccompTrapConfig)> {
-        vec![
+        let patch = if sigsys() {
+            0
+        } else {
+            SeccompTrapConfig::DEFAULT_PATCH_THRESHOLD
+        };
+        let all = vec![
             ("spin 50us", SeccompTrapConfig::with_spin_ns(50_000)),
             ("spin 10us", SeccompTrapConfig::with_spin_ns(10_000)),
             ("spin 5us", SeccompTrapConfig::with_spin_ns(5_000)),
@@ -89,7 +100,10 @@ mod bench {
             ("adapt 20us", SeccompTrapConfig::adaptive_spin_ns(20_000)),
             ("adapt 10us", SeccompTrapConfig::adaptive_spin_ns(10_000)),
             ("adapt 5us", SeccompTrapConfig::adaptive_spin_ns(5_000)),
-        ]
+        ];
+        all.into_iter()
+            .map(|(label, c)| (label, c.with_patch_threshold(patch)))
+            .collect()
     }
 
     // -----------------------------------------------------------------------
@@ -311,6 +325,8 @@ mod bench {
         samples: Vec<u64>,
         warden_cpu_ns: u64,
         stub_cpu_ns: u64,
+        /// Syscall exits through a patched site, and all syscall exits.
+        patched: (u64, u64),
     }
 
     fn extent(region: RegionId, offset: u64, len: u64) -> MapSource {
@@ -428,6 +444,11 @@ mod bench {
         }
         let warden_cpu_ns = thread_cpu_ns() - warden0;
         let stub_cpu_ns = process_cpu_ns(stub) - stub0;
+        let ut = plat.debug_usertrap_stats(space).unwrap_or_default();
+        let patched = (
+            ut.patched_exits,
+            ut.patched_exits + ut.sigsys_exits + ut.ud_exits,
+        );
 
         plat.destroy_vcpu(vcpu).expect("destroy_vcpu");
         plat.destroy_address_space(space)
@@ -436,6 +457,7 @@ mod bench {
             samples,
             warden_cpu_ns,
             stub_cpu_ns,
+            patched,
         }
     }
 
@@ -473,8 +495,10 @@ mod bench {
         let mean = samples.iter().sum::<u64>() as f64 / n as f64 / 1e3;
         let warden: u64 = results.iter().map(|r| r.warden_cpu_ns).sum();
         let stub: u64 = results.iter().map(|r| r.stub_cpu_ns).sum();
+        let patched: u64 = results.iter().map(|r| r.patched.0).sum();
+        let syscalls: u64 = results.iter().map(|r| r.patched.1).sum();
         println!(
-            "{cell} | {policy:<12} | p50={:9.2} us | p99={:9.2} us | mean={:9.2} us | cpu/trap={:8.2} us (warden {:7.2} + stub {:7.2}) | traps/s={:9.0}",
+            "{cell} | {policy:<12} | p50={:9.2} us | p99={:9.2} us | mean={:9.2} us | cpu/trap={:8.2} us (warden {:7.2} + stub {:7.2}) | traps/s={:9.0} | patched {:3.0}%",
             us(samples[n / 2]),
             us(samples[n * 99 / 100]),
             mean,
@@ -482,6 +506,7 @@ mod bench {
             warden as f64 / n as f64 / 1e3,
             stub as f64 / n as f64 / 1e3,
             n as f64 / WINDOW.as_secs_f64(),
+            100.0 * patched as f64 / syscalls.max(1) as f64,
         );
     }
 
@@ -716,6 +741,17 @@ mod bench {
             "runsc: {}",
             runsc.as_deref().unwrap_or("not found (rows skipped)")
         );
+        println!(
+            "rvisor syscall path: {}",
+            if sigsys() {
+                "SIGSYS trap only (--sigsys)".to_string()
+            } else {
+                format!(
+                    "patched after {} traps when the host has FSGSBASE",
+                    SeccompTrapConfig::DEFAULT_PATCH_THRESHOLD
+                )
+            }
+        );
 
         let exe = std::env::current_exe().expect("current_exe");
         let mut sizes = match args.iter().position(|a| a == "--cpus") {
@@ -747,6 +783,9 @@ mod bench {
             );
             pin_to(set);
             let mut cmd = Command::new(&exe);
+            if sigsys() {
+                cmd.arg("--sigsys");
+            }
             cmd.arg("--cell");
             if let Some(guest) = &guest {
                 cmd.arg(guest);

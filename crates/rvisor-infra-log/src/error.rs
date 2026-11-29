@@ -3,7 +3,8 @@
 use std::fmt;
 
 use rvisor_protocol::{
-    Attempt, JobId, JobKind, LeaderTerm, PlacementEpoch, RequestId, ShardId, WireError, WorkerId,
+    Attempt, JobId, JobKind, JobRuntime, LeaderTerm, PlacementEpoch, RequestId, ShardId, WireError,
+    WorkerId,
 };
 
 /// Errors returned by [`crate::ShardLog`] mutations, recovery, and compaction.
@@ -41,6 +42,12 @@ pub enum LogError {
         job_id: JobId,
         expected: JobKind,
         got: JobKind,
+    },
+    /// `CreateMode::Resume` carried a different [`JobRuntime`] than the job was created with.
+    JobRuntimeMismatch {
+        job_id: JobId,
+        expected: JobRuntime,
+        got: JobRuntime,
     },
     /// Referenced `JobId` is invalid (for example, sequence 0).
     InvalidJobId(JobId),
@@ -135,6 +142,15 @@ impl fmt::Display for LogError {
             } => write!(
                 f,
                 "job kind mismatch for {}:{}: expected={expected:?}, got={got:?}",
+                job_id.shard, job_id.sequence
+            ),
+            Self::JobRuntimeMismatch {
+                job_id,
+                expected,
+                got,
+            } => write!(
+                f,
+                "job runtime mismatch for {}:{}: expected={expected:?}, got={got:?}",
                 job_id.shard, job_id.sequence
             ),
             Self::InvalidJobId(id) => {

@@ -37,19 +37,23 @@ pub struct SeccompTrapConfig {
     /// cannot run at once (one CPU, CPU quota, oversubscribed host; `BENCHMARKS.md`,
     /// `systrap_wait`). x86-64 only; arm64 ignores it and always spins.
     pub adaptive: bool,
+    /// x86-64 syscall-site patching: a `mov $nr, %eax; syscall` site that traps this many
+    /// times is rewritten into a jump to stub code that skips `SIGSYS` + `rt_sigreturn`.
+    /// `0` disables patching (also when the host lacks `FSGSBASE`). arm64 ignores it.
+    pub patch_threshold: u32,
 }
 
 impl SeccompTrapConfig {
     /// Default spin window before futex fallback (`systrap_wait` in `BENCHMARKS.md`).
     pub const DEFAULT_SPIN_NS: u64 = 50_000;
 
+    /// Default number of traps before a syscall site is patched.
+    pub const DEFAULT_PATCH_THRESHOLD: u32 = 16;
+
     /// Pure-futex configuration (`spin_ns = 0`, zero busy-spinning).
     #[inline]
     pub const fn pure_futex() -> Self {
-        Self {
-            spin_ns: 0,
-            adaptive: false,
-        }
+        Self::with_spin_ns(0)
     }
 
     /// Fixed spin-then-futex configuration with an explicit spin window in nanoseconds.
@@ -58,6 +62,7 @@ impl SeccompTrapConfig {
         Self {
             spin_ns,
             adaptive: false,
+            patch_threshold: Self::DEFAULT_PATCH_THRESHOLD,
         }
     }
 
@@ -65,15 +70,33 @@ impl SeccompTrapConfig {
     #[inline]
     pub const fn adaptive_spin_ns(spin_ns: u64) -> Self {
         Self {
-            spin_ns,
             adaptive: true,
+            ..Self::with_spin_ns(spin_ns)
+        }
+    }
+
+    /// The same configuration with syscall-site patching after `threshold` traps
+    /// (`0` = off).
+    #[inline]
+    pub const fn with_patch_threshold(self, threshold: u32) -> Self {
+        Self {
+            patch_threshold: threshold,
+            ..self
         }
     }
 }
 
 impl Default for SeccompTrapConfig {
+    /// Adaptive spin window [`Self::DEFAULT_SPIN_NS`] and patching after
+    /// [`Self::DEFAULT_PATCH_THRESHOLD`] traps; `RVISOR_SYSTRAP_PATCH=0` in the
+    /// environment turns patching off (A/B runs of the whole warden).
     fn default() -> Self {
-        Self::adaptive_spin_ns(Self::DEFAULT_SPIN_NS)
+        let off = std::env::var_os("RVISOR_SYSTRAP_PATCH").is_some_and(|v| v == "0");
+        Self::adaptive_spin_ns(Self::DEFAULT_SPIN_NS).with_patch_threshold(if off {
+            0
+        } else {
+            Self::DEFAULT_PATCH_THRESHOLD
+        })
     }
 }
 
@@ -89,5 +112,15 @@ mod tests {
         assert!(!SeccompTrapConfig::with_spin_ns(10_000).adaptive);
         assert_eq!(SeccompTrapConfig::pure_futex().spin_ns, 0);
         assert_eq!(SeccompTrapConfig::with_spin_ns(10_000).spin_ns, 10_000);
+        assert_eq!(
+            SeccompTrapConfig::pure_futex().patch_threshold,
+            SeccompTrapConfig::DEFAULT_PATCH_THRESHOLD
+        );
+        assert_eq!(
+            SeccompTrapConfig::pure_futex()
+                .with_patch_threshold(0)
+                .patch_threshold,
+            0
+        );
     }
 }
