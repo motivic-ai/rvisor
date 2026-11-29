@@ -2436,6 +2436,10 @@
     "NV01_ROOT": 0,
     "NV01_ROOT_CLIENT": 65,
     "NV01_ROOT_NON_PRIV": 1,
+    "NV2080_CTRL_BUS_INFO_INDEX_BUS_NUMBER": 15,
+    "NV2080_CTRL_BUS_INFO_INDEX_DEVICE_NUMBER": 16,
+    "NV2080_CTRL_BUS_INFO_INDEX_DOMAIN_NUMBER": 44,
+    "NV2080_CTRL_BUS_INFO_INDEX_INTLINE": 1,
     "NV2080_CTRL_CMD_BIOS_GET_INFO": 545261570,
     "NV2080_CTRL_CMD_BUS_GET_C2C_INFO": 545265707,
     "NV2080_CTRL_CMD_BUS_GET_INFO": 545265666,
@@ -2584,6 +2588,8 @@
     "NVOS32_ALLOC_SIZE_SIZE_OFFSET": 88,
     "NVOS32_FUNCTION_ALLOC_OS_DESCRIPTOR": 27,
     "NVOS32_FUNCTION_ALLOC_SIZE": 2,
+    "NVOS54_FLAGS_FINN_SERIALIZED": 4,
+    "NVOS64_FLAGS_FINN_SERIALIZED": 1,
     "NV_CONFIDENTIAL_COMPUTE": 52019,
     "NV_CONF_COMPUTE_CTRL_CMD_GPU_GET_NUM_SECURE_CHANNELS": 3409117451,
     "NV_CONF_COMPUTE_CTRL_CMD_GPU_GET_VIDMEM_SIZE": 3409117446,
@@ -6176,8 +6182,36 @@
       "has_unresolved_record": false,
       "is_simple_safe": true
      },
-     "codegen": false,
+     "codegen": true,
      "domain": "non_uvm",
+     "fields": [
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "busInfoListSize",
+       "offset": 0,
+       "size": 4
+      },
+      {
+       "align": 4,
+       "array_dims": [
+        52
+       ],
+       "base_c_type": "NV2080_CTRL_BUS_INFO",
+       "base_canonical_type": "struct NVXXXX_CTRL_XXX_INFO",
+       "c_type": "NV2080_CTRL_BUS_INFO[52]",
+       "canonical_type": "NV2080_CTRL_BUS_INFO[52]",
+       "is_union": false,
+       "name": "busInfoList",
+       "offset": 4,
+       "record_ref": "NVXXXX_CTRL_XXX_INFO",
+       "size": 416
+      }
+     ],
      "is_union": false,
      "size": 420
     },
@@ -19324,6 +19358,10 @@
     "NV01_ROOT": 0,
     "NV01_ROOT_CLIENT": 65,
     "NV01_ROOT_NON_PRIV": 1,
+    "NV2080_CTRL_BUS_INFO_INDEX_BUS_NUMBER": 15,
+    "NV2080_CTRL_BUS_INFO_INDEX_DEVICE_NUMBER": 16,
+    "NV2080_CTRL_BUS_INFO_INDEX_DOMAIN_NUMBER": 44,
+    "NV2080_CTRL_BUS_INFO_INDEX_INTLINE": 1,
     "NV2080_CTRL_CMD_BIOS_GET_INFO": 545261570,
     "NV2080_CTRL_CMD_BUS_GET_C2C_INFO": 545265707,
     "NV2080_CTRL_CMD_BUS_GET_INFO": 545265666,
@@ -19480,6 +19518,8 @@
     "NVOS32_ALLOC_SIZE_SIZE_OFFSET": 88,
     "NVOS32_FUNCTION_ALLOC_OS_DESCRIPTOR": 27,
     "NVOS32_FUNCTION_ALLOC_SIZE": 2,
+    "NVOS54_FLAGS_FINN_SERIALIZED": 4,
+    "NVOS64_FLAGS_FINN_SERIALIZED": 1,
     "NV_CONFIDENTIAL_COMPUTE": 52019,
     "NV_CONF_COMPUTE_CTRL_CMD_GPU_GET_KEY_ROTATION_STATE": 3409117452,
     "NV_CONF_COMPUTE_CTRL_CMD_GPU_GET_NUM_SECURE_CHANNELS": 3409117451,
@@ -23120,8 +23160,36 @@
       "has_unresolved_record": false,
       "is_simple_safe": true
      },
-     "codegen": false,
+     "codegen": true,
      "domain": "non_uvm",
+     "fields": [
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "busInfoListSize",
+       "offset": 0,
+       "size": 4
+      },
+      {
+       "align": 4,
+       "array_dims": [
+        52
+       ],
+       "base_c_type": "NV2080_CTRL_BUS_INFO",
+       "base_canonical_type": "struct NVXXXX_CTRL_XXX_INFO",
+       "c_type": "NV2080_CTRL_BUS_INFO[52]",
+       "canonical_type": "NV2080_CTRL_BUS_INFO[52]",
+       "is_union": false,
+       "name": "busInfoList",
+       "offset": 4,
+       "record_ref": "NVXXXX_CTRL_XXX_INFO",
+       "size": 416
+      }
+     ],
      "is_union": false,
      "size": 420
     },
@@ -36729,6 +36797,10 @@
     "NV01_ROOT": 0,
     "NV01_ROOT_CLIENT": 65,
     "NV01_ROOT_NON_PRIV": 1,
+    "NV2080_CTRL_BUS_INFO_INDEX_BUS_NUMBER": 15,
+    "NV2080_CTRL_BUS_INFO_INDEX_DEVICE_NUMBER": 16,
+    "NV2080_CTRL_BUS_INFO_INDEX_DOMAIN_NUMBER": 44,
+    "NV2080_CTRL_BUS_INFO_INDEX_INTLINE": 1,
     "NV2080_CTRL_CMD_BIOS_GET_INFO": 545261570,
     "NV2080_CTRL_CMD_BUS_GET_C2C_INFO": 545265707,
     "NV2080_CTRL_CMD_BUS_GET_INFO": 545265666,
@@ -36891,6 +36963,8 @@
     "NVOS32_ALLOC_SIZE_SIZE_OFFSET": 88,
     "NVOS32_FUNCTION_ALLOC_OS_DESCRIPTOR": 27,
     "NVOS32_FUNCTION_ALLOC_SIZE": 2,
+    "NVOS54_FLAGS_FINN_SERIALIZED": 4,
+    "NVOS64_FLAGS_FINN_SERIALIZED": 1,
     "NV_CONFIDENTIAL_COMPUTE": 52019,
     "NV_CONF_COMPUTE_CTRL_CMD_GPU_GET_KEY_ROTATION_STATE": 3409117452,
     "NV_CONF_COMPUTE_CTRL_CMD_GPU_GET_NUM_SECURE_CHANNELS": 3409117451,
@@ -40544,8 +40618,36 @@
       "has_unresolved_record": false,
       "is_simple_safe": true
      },
-     "codegen": false,
+     "codegen": true,
      "domain": "non_uvm",
+     "fields": [
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "busInfoListSize",
+       "offset": 0,
+       "size": 4
+      },
+      {
+       "align": 4,
+       "array_dims": [
+        52
+       ],
+       "base_c_type": "NV2080_CTRL_BUS_INFO",
+       "base_canonical_type": "struct NVXXXX_CTRL_XXX_INFO",
+       "c_type": "NV2080_CTRL_BUS_INFO[52]",
+       "canonical_type": "NV2080_CTRL_BUS_INFO[52]",
+       "is_union": false,
+       "name": "busInfoList",
+       "offset": 4,
+       "record_ref": "NVXXXX_CTRL_XXX_INFO",
+       "size": 416
+      }
+     ],
      "is_union": false,
      "size": 420
     },
@@ -54438,6 +54540,10 @@
     "NV01_ROOT": 0,
     "NV01_ROOT_CLIENT": 65,
     "NV01_ROOT_NON_PRIV": 1,
+    "NV2080_CTRL_BUS_INFO_INDEX_BUS_NUMBER": 15,
+    "NV2080_CTRL_BUS_INFO_INDEX_DEVICE_NUMBER": 16,
+    "NV2080_CTRL_BUS_INFO_INDEX_DOMAIN_NUMBER": 44,
+    "NV2080_CTRL_BUS_INFO_INDEX_INTLINE": 1,
     "NV2080_CTRL_CMD_BIOS_GET_INFO": 545261570,
     "NV2080_CTRL_CMD_BUS_GET_C2C_INFO": 545265707,
     "NV2080_CTRL_CMD_BUS_GET_INFO": 545265666,
@@ -54602,6 +54708,8 @@
     "NVOS32_ALLOC_SIZE_SIZE_OFFSET": 88,
     "NVOS32_FUNCTION_ALLOC_OS_DESCRIPTOR": 27,
     "NVOS32_FUNCTION_ALLOC_SIZE": 2,
+    "NVOS54_FLAGS_FINN_SERIALIZED": 4,
+    "NVOS64_FLAGS_FINN_SERIALIZED": 1,
     "NV_CONFIDENTIAL_COMPUTE": 52019,
     "NV_CONF_COMPUTE_CTRL_CMD_GPU_GET_KEY_ROTATION_STATE": 3409117452,
     "NV_CONF_COMPUTE_CTRL_CMD_GPU_GET_NUM_SECURE_CHANNELS": 3409117451,
@@ -58255,8 +58363,36 @@
       "has_unresolved_record": false,
       "is_simple_safe": true
      },
-     "codegen": false,
+     "codegen": true,
      "domain": "non_uvm",
+     "fields": [
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "busInfoListSize",
+       "offset": 0,
+       "size": 4
+      },
+      {
+       "align": 4,
+       "array_dims": [
+        52
+       ],
+       "base_c_type": "NV2080_CTRL_BUS_INFO",
+       "base_canonical_type": "struct NVXXXX_CTRL_XXX_INFO",
+       "c_type": "NV2080_CTRL_BUS_INFO[52]",
+       "canonical_type": "NV2080_CTRL_BUS_INFO[52]",
+       "is_union": false,
+       "name": "busInfoList",
+       "offset": 4,
+       "record_ref": "NVXXXX_CTRL_XXX_INFO",
+       "size": 416
+      }
+     ],
      "is_union": false,
      "size": 420
     },
@@ -72276,6 +72412,10 @@
     "NV01_ROOT": 0,
     "NV01_ROOT_CLIENT": 65,
     "NV01_ROOT_NON_PRIV": 1,
+    "NV2080_CTRL_BUS_INFO_INDEX_BUS_NUMBER": 15,
+    "NV2080_CTRL_BUS_INFO_INDEX_DEVICE_NUMBER": 16,
+    "NV2080_CTRL_BUS_INFO_INDEX_DOMAIN_NUMBER": 44,
+    "NV2080_CTRL_BUS_INFO_INDEX_INTLINE": 1,
     "NV2080_CTRL_CMD_BIOS_GET_INFO": 545261570,
     "NV2080_CTRL_CMD_BUS_GET_C2C_INFO": 545265707,
     "NV2080_CTRL_CMD_BUS_GET_INFO": 545265666,
@@ -72441,6 +72581,8 @@
     "NVOS32_ALLOC_SIZE_SIZE_OFFSET": 88,
     "NVOS32_FUNCTION_ALLOC_OS_DESCRIPTOR": 27,
     "NVOS32_FUNCTION_ALLOC_SIZE": 2,
+    "NVOS54_FLAGS_FINN_SERIALIZED": 4,
+    "NVOS64_FLAGS_FINN_SERIALIZED": 1,
     "NV_CONFIDENTIAL_COMPUTE": 52019,
     "NV_CONF_COMPUTE_CTRL_CMD_GPU_GET_KEY_ROTATION_STATE": 3409117452,
     "NV_CONF_COMPUTE_CTRL_CMD_GPU_GET_NUM_SECURE_CHANNELS": 3409117451,
@@ -76130,8 +76272,36 @@
       "has_unresolved_record": false,
       "is_simple_safe": true
      },
-     "codegen": false,
+     "codegen": true,
      "domain": "non_uvm",
+     "fields": [
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "busInfoListSize",
+       "offset": 0,
+       "size": 4
+      },
+      {
+       "align": 4,
+       "array_dims": [
+        52
+       ],
+       "base_c_type": "NV2080_CTRL_BUS_INFO",
+       "base_canonical_type": "struct NVXXXX_CTRL_XXX_INFO",
+       "c_type": "NV2080_CTRL_BUS_INFO[52]",
+       "canonical_type": "NV2080_CTRL_BUS_INFO[52]",
+       "is_union": false,
+       "name": "busInfoList",
+       "offset": 4,
+       "record_ref": "NVXXXX_CTRL_XXX_INFO",
+       "size": 416
+      }
+     ],
      "is_union": false,
      "size": 420
     },
@@ -89994,6 +90164,10 @@
     "NV01_ROOT": 0,
     "NV01_ROOT_CLIENT": 65,
     "NV01_ROOT_NON_PRIV": 1,
+    "NV2080_CTRL_BUS_INFO_INDEX_BUS_NUMBER": 15,
+    "NV2080_CTRL_BUS_INFO_INDEX_DEVICE_NUMBER": 16,
+    "NV2080_CTRL_BUS_INFO_INDEX_DOMAIN_NUMBER": 44,
+    "NV2080_CTRL_BUS_INFO_INDEX_INTLINE": 1,
     "NV2080_CTRL_CMD_BIOS_GET_INFO": 545261570,
     "NV2080_CTRL_CMD_BUS_GET_C2C_INFO": 545265707,
     "NV2080_CTRL_CMD_BUS_GET_INFO": 545265666,
@@ -90159,6 +90333,8 @@
     "NVOS32_ALLOC_SIZE_SIZE_OFFSET": 88,
     "NVOS32_FUNCTION_ALLOC_OS_DESCRIPTOR": 27,
     "NVOS32_FUNCTION_ALLOC_SIZE": 2,
+    "NVOS54_FLAGS_FINN_SERIALIZED": 4,
+    "NVOS64_FLAGS_FINN_SERIALIZED": 1,
     "NV_CONFIDENTIAL_COMPUTE": 52019,
     "NV_CONF_COMPUTE_CTRL_CMD_GPU_GET_KEY_ROTATION_STATE": 3409117452,
     "NV_CONF_COMPUTE_CTRL_CMD_GPU_GET_NUM_SECURE_CHANNELS": 3409117451,
@@ -93848,8 +94024,36 @@
       "has_unresolved_record": false,
       "is_simple_safe": true
      },
-     "codegen": false,
+     "codegen": true,
      "domain": "non_uvm",
+     "fields": [
+      {
+       "align": 4,
+       "array_dims": [],
+       "base_c_type": "NvU32",
+       "base_canonical_type": "unsigned int",
+       "c_type": "NvU32",
+       "canonical_type": "unsigned int",
+       "name": "busInfoListSize",
+       "offset": 0,
+       "size": 4
+      },
+      {
+       "align": 4,
+       "array_dims": [
+        52
+       ],
+       "base_c_type": "NV2080_CTRL_BUS_INFO",
+       "base_canonical_type": "struct NVXXXX_CTRL_XXX_INFO",
+       "c_type": "NV2080_CTRL_BUS_INFO[52]",
+       "canonical_type": "NV2080_CTRL_BUS_INFO[52]",
+       "is_union": false,
+       "name": "busInfoList",
+       "offset": 4,
+       "record_ref": "NVXXXX_CTRL_XXX_INFO",
+       "size": 416
+      }
+     ],
      "is_union": false,
      "size": 420
     },
