@@ -411,6 +411,7 @@ pub fn run_guest(
         fd_table: Some(&fds),
         fs_ctx: Some(fs_ctx),
         net: None,
+        kernel: None,
     };
     let outcome = thread::scope(|s| {
         s.spawn(|| {
