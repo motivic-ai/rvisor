@@ -1191,10 +1191,10 @@ global_asm!(
     ".globl __rvisor_systrap_spawner_loop",
     ".hidden __rvisor_systrap_spawner_loop",
     "__rvisor_systrap_spawner_loop:",
-    ".Lspawner_wait:",
+    ".Lsystrap_spawner_wait:",
     "mov eax, dword ptr [r15 + {REQ_STATE}]",
     "cmp eax, 1",
-    "je .Lspawner_clone",
+    "je .Lsystrap_spawner_clone",
     "mov eax, 202",                                 // SYS_FUTEX
     "mov rdi, r15",
     "mov esi, 128",                                 // FUTEX_WAIT_PRIVATE
@@ -1203,9 +1203,9 @@ global_asm!(
     "xor r8d, r8d",
     "xor r9d, r9d",
     "syscall",
-    "jmp .Lspawner_wait",
+    "jmp .Lsystrap_spawner_wait",
 
-    ".Lspawner_clone:",
+    ".Lsystrap_spawner_clone:",
     "mov eax, 56",                                  // SYS_CLONE
     "mov edi, 17",                                  // SIGCHLD
     "xor esi, esi",
@@ -1214,7 +1214,7 @@ global_asm!(
     "xor r8d, r8d",
     "syscall",
     "test rax, rax",
-    "jz .Lspawner_child",
+    "jz .Lsystrap_spawner_child",
 
     // Parent (spawner thread): store pid/-errno, release state=0, wake caller.
     "mov qword ptr [r15 + {REQ_RESULT}], rax",
@@ -1228,10 +1228,10 @@ global_asm!(
     "xor r8d, r8d",
     "xor r9d, r9d",
     "syscall",
-    "jmp .Lspawner_wait",
+    "jmp .Lsystrap_spawner_wait",
 
     // Child process: pure-asm bootstrap (zero Rust code, zero glibc/rseq/TLS).
-    ".Lspawner_child:",
+    ".Lsystrap_spawner_child:",
     // 1. PR_SET_PDEATHSIG(SIGKILL) + verify ppid == warden_pid.
     "mov eax, 157",                                 // SYS_PRCTL
     "mov edi, 1",                                   // PR_SET_PDEATHSIG
