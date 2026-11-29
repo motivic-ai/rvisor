@@ -7,6 +7,7 @@ use rvisor_blob::{BlobClass, BlobError, BlobId, BlobStore, IndexEnvelope};
 
 use crate::clock::Clock;
 use crate::error::{DanglingReason, DanglingRef, RegistryError};
+use crate::family::FamilyRegistry;
 use crate::registry::{ManifestRegistry, MarkLease};
 use crate::roots::{LiveRootSource, VolumeRootSource};
 
@@ -152,6 +153,7 @@ pub struct GarbageCollector {
     store: Arc<dyn BlobStore>,
     live_roots: Arc<dyn LiveRootSource>,
     volume_roots: Arc<dyn VolumeRootSource>,
+    families: Option<Arc<FamilyRegistry>>,
     clock: Arc<dyn Clock>,
 }
 
@@ -159,6 +161,7 @@ impl std::fmt::Debug for GarbageCollector {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("GarbageCollector")
             .field("config", &self.config)
+            .field("has_family_registry", &self.families.is_some())
             .finish()
     }
 }
@@ -180,8 +183,17 @@ impl GarbageCollector {
             store,
             live_roots,
             volume_roots,
+            families: None,
             clock,
         })
+    }
+
+    /// Attach a [`FamilyRegistry`] so global mark protects every active family's `base_image`,
+    /// every active `BlobProfile` / `HotSetHintIndex` hint blob, and every live non-family
+    /// snapshot (`FamilyRegistry::global_roots`).
+    pub fn with_family_registry(mut self, families: Arc<FamilyRegistry>) -> Self {
+        self.families = Some(families);
+        self
     }
 
     /// Return the active [`GcConfig`].
@@ -192,7 +204,8 @@ impl GarbageCollector {
     /// Run the mark phase only.
     ///
     /// 1. Captures `mark_start_ms` BEFORE gathering roots or touching the blob store.
-    /// 2. Gathers roots from `registry`, `live_roots`, and `volume_roots` (fail-closed on any error).
+    /// 2. Gathers roots from `registry`, optional `families`, `live_roots`, and `volume_roots`
+    ///    (fail-closed on any error).
     /// 3. Traverses every `BlobClass::Index` blob via [`IndexEnvelope::parse_refs`] without ever
     ///    parsing opaque payloads.
     pub fn mark(&self) -> Result<MarkResult, RegistryError> {
@@ -204,9 +217,13 @@ impl GarbageCollector {
         let mark_start_ms = self.clock.now_unix_ms();
 
         // Step 2: atomically gather committed registry roots and pre-upload reservation pins
-        // under a single lock acquisition, then gather external live job and volume roots fail-closed.
+        // under a single lock acquisition, then gather external live job, volume, and family roots
+        // fail-closed.
         let (mut root_ids, reserved_ids) =
             self.registry.collect_committed_and_reserved(mark_start_ms);
+        if let Some(families) = &self.families {
+            root_ids.extend(families.global_roots());
+        }
         let live_job_roots = self.live_roots.live_job_roots()?;
         let volume_roots = self.volume_roots.live_volume_roots()?;
 
@@ -453,6 +470,11 @@ impl GarbageCollector {
     pub fn collect(&self) -> Result<GcReport, RegistryError> {
         let mark = self.mark()?;
         self.sweep(&mark)
+    }
+
+    /// Alias for [`Self::collect`]: run one complete fail-closed mark-and-sweep GC cycle.
+    pub fn run_cycle(&self) -> Result<GcReport, RegistryError> {
+        self.collect()
     }
 }
 

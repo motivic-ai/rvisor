@@ -1,0 +1,1139 @@
+#![forbid(unsafe_code)]
+
+//! Integration tests for durable `FamilyRegistry` persistence (`families.bin`),
+//! `CompositeLiveRootSource`, global GC protection of family base images & `BlobProfile`s,
+//! `RegistryHttpServer` family/profile routes, and `ShardLogLiveRootSource` family protection.
+
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use rvisor_blob::{
+    BlobId, BlobStore, ColdBootSpec, DEFAULT_BLOB_CAP, ExtentTree, FamilyArenaStore, FamilyId,
+    IndexEnvelope, IndexKind, LocalDirStore, SnapshotKind, SnapshotManifest, SnapshotMode,
+    SnapshotParts, format_key, hash_data, hash_index, hex_encode,
+};
+use rvisor_infra_log::{ShardLog, SharedShardLog};
+use rvisor_infra_registry::{
+    CompositeLiveRootSource, FAMILY_STATE_FILE_NAME, FAMILY_STATE_MAGIC, FAMILY_STATE_VERSION,
+    FamilyCollector, FamilyRegistry, GarbageCollector, GcConfig, HttpRequest,
+    InMemoryLiveRootSource, InMemoryVolumeRootSource, LiveRootSource, ManifestRegistry,
+    ManualClock, ProfileHintKey, RegistryError, RegistryHttpHandler, RegistryHttpServer,
+    ShardLogLiveRootSource,
+};
+use rvisor_protocol::{
+    AffinityHint, Attempt, CreateFlags, ExitReason, ExitRecord, JobCreateRequest, JobId, JobKind,
+    LeaderTerm, PlacementEpoch, PlacementRecord, RECORD_VERSION,
+};
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "rvisor-reg-fam-http-{label}-{}-{n}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&path).expect("create temp dir");
+        Self(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+struct ChildGuard(Child);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn fill_bytes(seed: u64, len: usize) -> Vec<u8> {
+    let mut out = vec![0u8; len];
+    let mut s = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    for (i, b) in out.iter_mut().enumerate() {
+        if i % 8 == 0 {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+        }
+        *b = ((s >> ((i & 7) * 8)) & 0xff) as u8;
+    }
+    out
+}
+
+fn http_request(addr: SocketAddr, method: &str, path: &str, body: &str) -> (u16, String) {
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(5)).expect("connect");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("read timeout");
+    let req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(req.as_bytes()).expect("write request");
+    let mut raw = String::new();
+    stream.read_to_string(&mut raw).expect("read response");
+    let status_line = raw.lines().next().unwrap_or("");
+    let code = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .expect("parse HTTP status");
+    let resp_body = raw
+        .split_once("\r\n\r\n")
+        .map(|(_, b)| b.to_owned())
+        .unwrap_or_default();
+    (code, resp_body)
+}
+
+fn job_create_req(
+    manifest: Option<BlobId>,
+    spec: Option<BlobId>,
+    req_seq: u64,
+    now_ms: u64,
+) -> JobCreateRequest {
+    let tag = manifest
+        .or(spec)
+        .expect("at least one of manifest/spec")
+        .tag;
+    JobCreateRequest {
+        record_version: RECORD_VERSION,
+        blob_tag: tag,
+        kind: JobKind::Sandbox,
+        shape_class: 1,
+        tenant_id: 42,
+        request_id: [req_seq as u8; 16],
+        manifest_digest: manifest.map_or([0u8; 32], |b| b.digest),
+        spec_digest: spec.map_or([0u8; 32], |b| b.digest),
+        cpu_millis: 1000,
+        memory_mib: 256,
+        deadline_unix_ms: now_ms + 60_000,
+        flags: CreateFlags(0),
+        policy_id: 0,
+        affinity_hint: AffinityHint::default(),
+        job_id: JobId::ZERO,
+    }
+}
+
+fn resign_state_checksum(buf: &mut [u8]) {
+    let body_len = buf.len() - 32;
+    let digest = hash_data(&buf[..body_len]).digest;
+    buf[body_len..].copy_from_slice(&digest);
+}
+
+#[test]
+fn family_registry_persistence_reload_and_corruption_rejection() {
+    let tmp = TempDir::new("persist");
+    let state_dir = tmp.path().join("state");
+    let clock = Arc::new(ManualClock::new(50_000));
+
+    let base_a = hash_index(b"base-image-a");
+    let base_b = hash_index(b"base-image-b");
+    let snap_pinned = hash_index(b"snap-pinned");
+    let snap_leased = hash_index(b"snap-leased");
+    let snap_dropped = hash_index(b"snap-dropped");
+    let snap_standalone = hash_index(b"snap-standalone");
+    let prof_t1 = hash_index(b"profile-tenant-1");
+    let hot_t1 = hash_index(b"hotset-tenant-1");
+    let prof_t2 = hash_index(b"profile-tenant-2");
+
+    let (f1, f2, f3, writes_before) = {
+        let reg = FamilyRegistry::open_or_create(&state_dir, clock.clone()).unwrap();
+        assert_eq!(reg.next_family_id(), 1);
+        assert_eq!(reg.family_count(), 0);
+
+        let f1 = reg.try_create_family(Some(base_a)).unwrap();
+        let f2 = reg.try_create_family(Some(base_b)).unwrap();
+        let f3 = reg.try_create_family(None).unwrap();
+        assert_eq!(f1, FamilyId(1));
+        assert_eq!(f2, FamilyId(2));
+        assert_eq!(f3, FamilyId(3));
+
+        // Multi-pinned snapshot (pin_count == 2 -> drop once -> pin_count == 1).
+        reg.register_pinned_snapshot(snap_pinned, Some(f1), 8192)
+            .unwrap();
+        reg.register_pinned_snapshot(snap_pinned, Some(f1), 8192)
+            .unwrap();
+        assert!(reg.try_drop_snapshot(&snap_pinned).unwrap());
+
+        // Leased snapshot + dropped snapshot to populate dead_snapshot_bytes & death timestamps.
+        reg.register_leased_snapshot(snap_leased, Some(f1), 20_000, 12_288)
+            .unwrap();
+        reg.register_leased_snapshot(snap_dropped, Some(f1), 5_000, 4_096)
+            .unwrap();
+        clock.advance(1_500);
+        assert!(reg.try_drop_family_snapshot(f1, &snap_dropped).unwrap());
+
+        // Non-family standalone snapshot (protected by global_roots).
+        reg.register_leased_snapshot(snap_standalone, None, 30_000, 0)
+            .unwrap();
+
+        // Tenant-isolated profile hints (with and without hot_set_hint_blob_id).
+        reg.try_put_profile_hint(
+            ProfileHintKey {
+                target_blob: base_a,
+                workload_key: "fn:infer".into(),
+                tenant_id: 1,
+            },
+            prof_t1,
+            Some(hot_t1),
+            3,
+            40_000,
+        )
+        .unwrap();
+        reg.try_put_profile_hint(
+            ProfileHintKey {
+                target_blob: base_a,
+                workload_key: "fn:infer".into(),
+                tenant_id: 2,
+            },
+            prof_t2,
+            None,
+            1,
+            40_000,
+        )
+        .unwrap();
+
+        // Explicit save() is idempotent and ensures families.bin exists beside registry state.
+        reg.save().unwrap();
+        assert!(state_dir.join(FAMILY_STATE_FILE_NAME).exists());
+        (f1, f2, f3, reg.total_registry_writes())
+    };
+
+    // Reopen from disk and verify every single record survived intact.
+    let reloaded = FamilyRegistry::open_or_create(&state_dir, clock.clone()).unwrap();
+    assert_eq!(reloaded.next_family_id(), 4);
+    assert_eq!(reloaded.family_count(), 3);
+    assert_eq!(reloaded.total_registry_writes(), writes_before);
+
+    // Monotonic next_family_id across restart.
+    let f4 = reloaded.try_create_family(None).unwrap();
+    assert_eq!(f4, FamilyId(4));
+    assert_eq!(reloaded.next_family_id(), 5);
+
+    let rec1 = reloaded.get_family(f1).expect("f1 reloaded");
+    assert_eq!(rec1.base_image, Some(base_a));
+    assert_eq!(rec1.live_snapshots.len(), 2);
+    assert!(rec1.live_snapshots.contains(&snap_pinned));
+    assert!(rec1.live_snapshots.contains(&snap_leased));
+    assert_eq!(rec1.total_written_bytes, 8192 + 12_288 + 4_096);
+    assert_eq!(rec1.dead_snapshot_bytes, 4_096);
+    assert_eq!(rec1.created_unix_ms, 50_000);
+    assert_eq!(rec1.earliest_death_ms, Some(51_500));
+    assert_eq!(rec1.last_death_ms, Some(51_500));
+
+    let rec2 = reloaded.get_family(f2).expect("f2 reloaded");
+    assert_eq!(rec2.base_image, Some(base_b));
+    let rec3 = reloaded.get_family(f3).expect("f3 reloaded");
+    assert_eq!(rec3.base_image, None);
+
+    let lease_pinned = reloaded
+        .get_snapshot_lease(&snap_pinned)
+        .expect("pinned lease reloaded");
+    assert!(lease_pinned.pinned);
+    assert_eq!(lease_pinned.pin_count, 1);
+    assert_eq!(lease_pinned.lease_expires_ms, u64::MAX);
+    assert_eq!(lease_pinned.added_delta_bytes, 8192);
+    assert_eq!(lease_pinned.family_id, Some(f1));
+
+    let lease_ephemeral = reloaded
+        .get_snapshot_lease(&snap_leased)
+        .expect("leased snapshot reloaded");
+    assert!(!lease_ephemeral.pinned);
+    assert_eq!(lease_ephemeral.pin_count, 0);
+    assert_eq!(lease_ephemeral.lease_expires_ms, 70_000);
+    assert_eq!(lease_ephemeral.added_delta_bytes, 12_288);
+
+    // Profile hints & tenant isolation preserved across reload.
+    let h1 = reloaded
+        .get_profile_hint(&ProfileHintKey {
+            target_blob: base_a,
+            workload_key: "fn:infer".into(),
+            tenant_id: 1,
+        })
+        .expect("tenant 1 hint");
+    assert_eq!(h1.profile_blob_id, prof_t1);
+    assert_eq!(h1.hot_set_hint_blob_id, Some(hot_t1));
+    assert_eq!(h1.generation, 3);
+    assert_eq!(h1.lease_expires_ms, 91_500);
+
+    let h2 = reloaded
+        .get_profile_hint(&ProfileHintKey {
+            target_blob: base_a,
+            workload_key: "fn:infer".into(),
+            tenant_id: 2,
+        })
+        .expect("tenant 2 hint");
+    assert_eq!(h2.profile_blob_id, prof_t2);
+    assert_eq!(h2.hot_set_hint_blob_id, None);
+    assert!(
+        reloaded
+            .get_profile_hint(&ProfileHintKey {
+                target_blob: base_a,
+                workload_key: "fn:infer".into(),
+                tenant_id: 999,
+            })
+            .is_none()
+    );
+
+    // global_roots() returns family base_images, active profiles + hot hints, and standalone
+    // non-family snapshots — and excludes family-scoped snapshots!
+    let groots = reloaded.global_roots();
+    for expected in [base_a, base_b, prof_t1, hot_t1, prof_t2, snap_standalone] {
+        assert!(
+            groots.contains(&expected),
+            "global_roots must include {expected:?}"
+        );
+    }
+    assert!(
+        !groots.contains(&snap_pinned),
+        "family-scoped snapshot must not be included in global_roots"
+    );
+    assert!(
+        !groots.contains(&snap_leased),
+        "family-scoped snapshot must not be included in global_roots"
+    );
+
+    // Corrupt file rejection tests.
+    let file_path = state_dir.join(FAMILY_STATE_FILE_NAME);
+    let valid_bytes = fs::read(&file_path).expect("read families.bin");
+    assert_eq!(&valid_bytes[0..4], &FAMILY_STATE_MAGIC);
+    assert_eq!(
+        u16::from_le_bytes([valid_bytes[4], valid_bytes[5]]),
+        FAMILY_STATE_VERSION
+    );
+
+    // 1. Single bit-flip -> checksum mismatch.
+    let mut flipped = valid_bytes.clone();
+    flipped[12] ^= 0x01;
+    fs::write(&file_path, &flipped).unwrap();
+    assert!(matches!(
+        FamilyRegistry::open_or_create(&state_dir, clock.clone()),
+        Err(RegistryError::StateFormat(_))
+    ));
+
+    // 2. Truncated file.
+    fs::write(&file_path, &valid_bytes[..16]).unwrap();
+    assert!(matches!(
+        FamilyRegistry::open_or_create(&state_dir, clock.clone()),
+        Err(RegistryError::StateFormat(_))
+    ));
+
+    // 3. Bad magic with recomputed checksum.
+    let mut bad_magic = valid_bytes.clone();
+    bad_magic[0..4].copy_from_slice(b"NOPE");
+    resign_state_checksum(&mut bad_magic);
+    fs::write(&file_path, &bad_magic).unwrap();
+    assert!(matches!(
+        FamilyRegistry::open_or_create(&state_dir, clock.clone()),
+        Err(RegistryError::StateFormat(_))
+    ));
+
+    // 4. Unsupported version with recomputed checksum.
+    let mut bad_ver = valid_bytes.clone();
+    bad_ver[4..6].copy_from_slice(&99u16.to_le_bytes());
+    resign_state_checksum(&mut bad_ver);
+    fs::write(&file_path, &bad_ver).unwrap();
+    assert!(matches!(
+        FamilyRegistry::open_or_create(&state_dir, clock.clone()),
+        Err(RegistryError::StateFormat(_))
+    ));
+
+    // 5. Non-zero reserved flags with recomputed checksum.
+    let mut bad_flags = valid_bytes.clone();
+    bad_flags[6..8].copy_from_slice(&1u16.to_le_bytes());
+    resign_state_checksum(&mut bad_flags);
+    fs::write(&file_path, &bad_flags).unwrap();
+    assert!(matches!(
+        FamilyRegistry::open_or_create(&state_dir, clock.clone()),
+        Err(RegistryError::StateFormat(_))
+    ));
+
+    // 6. Trailing garbage bytes before checksum with recomputed checksum.
+    let mut trailing = Vec::with_capacity(valid_bytes.len() + 4);
+    trailing.extend_from_slice(&valid_bytes[..valid_bytes.len() - 32]);
+    trailing.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+    trailing.extend_from_slice(&[0u8; 32]);
+    resign_state_checksum(&mut trailing);
+    fs::write(&file_path, &trailing).unwrap();
+    assert!(matches!(
+        FamilyRegistry::open_or_create(&state_dir, clock),
+        Err(RegistryError::StateFormat(_))
+    ));
+}
+
+#[test]
+fn composite_live_root_source_merges_dedupes_and_fails_closed() {
+    let tmp = TempDir::new("composite");
+    let store = Arc::new(LocalDirStore::open(tmp.path().join("blobs")).unwrap());
+    let reg_dir = tmp.path().join("registry");
+
+    let (data_job, _) = store.put_data(b"job-rootfs-bytes").unwrap();
+    let spec = ColdBootSpec {
+        image: data_job,
+        argv: vec!["/bin/fn".into()],
+        env: vec![],
+    };
+    let (spec_id, _) = store.put_cold_boot_spec(&spec).unwrap();
+    let (data_spilled, _) = store.put_data(b"data-service-spilled-blob").unwrap();
+    let (orphan_1, _) = store.put_data(b"orphan-1").unwrap();
+
+    // Source 1: real SharedShardLog holding a live job referencing `spec_id`.
+    let term = LeaderTerm(1);
+    let shared_log = SharedShardLog::new(ShardLog::in_memory(0, term));
+    shared_log
+        .append_create(
+            Some(term),
+            job_create_req(None, Some(spec_id), 1, 1_000),
+            1_000,
+        )
+        .expect("append_create");
+    let log_src = Arc::new(ShardLogLiveRootSource::single(shared_log));
+
+    // Source 2: extra root provider holding `data_spilled` AND a duplicate of `spec_id`.
+    let extra_src = Arc::new(InMemoryLiveRootSource::new());
+    extra_src.set_job_roots(JobId::new(9, 1), vec![spec_id, data_spilled]);
+
+    let composite = Arc::new(
+        CompositeLiveRootSource::new(vec![log_src])
+            .with_source(Arc::clone(&extra_src) as Arc<dyn LiveRootSource>),
+    );
+    assert_eq!(composite.len(), 2);
+    assert!(!composite.is_empty());
+
+    // Direct query deduplicates overlapping roots across both sources.
+    let merged = composite.live_job_roots().unwrap();
+    assert_eq!(merged, vec![spec_id, data_spilled]);
+
+    // Global GC preserves roots from BOTH providers and deletes orphan_1.
+    let future_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+        + 10_000_000;
+    let clock = Arc::new(ManualClock::new(future_ms));
+    let registry = Arc::new(ManifestRegistry::open_with_clock(&reg_dir, clock.clone()).unwrap());
+    let vol_roots = Arc::new(InMemoryVolumeRootSource::new());
+    let gc = GarbageCollector::new(
+        GcConfig::new(100, 100, 100, 1_000).unwrap(),
+        registry,
+        store.clone(),
+        composite,
+        vol_roots,
+        clock,
+    )
+    .unwrap();
+
+    let report = gc.run_cycle().unwrap();
+    assert_eq!(report.root_count, 2);
+    assert_eq!(report.deleted_count, 1);
+    assert!(store.head(&orphan_1).unwrap().is_none());
+    assert!(store.head(&spec_id).unwrap().is_some());
+    assert!(store.head(&data_job).unwrap().is_some());
+    assert!(store.head(&data_spilled).unwrap().is_some());
+
+    // Fail-closed: if ANY underlying source returns an error, composite fails closed and GC
+    // deletes zero blobs!
+    let (orphan_2, _) = store.put_data(b"must-survive-outage").unwrap();
+    extra_src.set_error(Some("spilled-root provider unreachable".into()));
+    let err = gc.run_cycle().unwrap_err();
+    assert!(
+        matches!(err, RegistryError::RootSource { .. }),
+        "expected fail-closed RootSource error, got {err:?}"
+    );
+    assert!(store.head(&orphan_2).unwrap().is_some());
+
+    // Once the outage clears, orphan_2 is collected cleanly.
+    extra_src.set_error(None);
+    let report2 = gc.run_cycle().unwrap();
+    assert_eq!(report2.deleted_count, 1);
+    assert!(store.head(&orphan_2).unwrap().is_none());
+}
+
+#[test]
+fn http_server_family_profile_global_gc_and_shard_log_lifecycle() {
+    let tmp = TempDir::new("e2e-http");
+    let arena = Arc::new(FamilyArenaStore::open(tmp.path().join("arena")).unwrap());
+    let shared = arena.shared_store();
+    let state_dir = tmp.path().join("state");
+
+    // Populate base image + profile + hot-set hint + orphan in the global shared store.
+    let (base_data, _) = shared.put_data(b"python-runtime-base-image-bytes").unwrap();
+    let (base_image, _) = shared
+        .put_index(&IndexEnvelope::new(
+            IndexKind::ImageIndex,
+            vec![base_data],
+            b"RVIM-base".to_vec(),
+        ))
+        .unwrap();
+    let (profile_blob, _) = shared
+        .put_index(&IndexEnvelope::new(
+            IndexKind::WorkingSetList,
+            vec![],
+            b"RVBP-payload".to_vec(),
+        ))
+        .unwrap();
+    let (hot_data, _) = shared.put_data(b"contiguous-hot-working-set").unwrap();
+    let (hot_hint_blob, _) = shared
+        .put_index(&IndexEnvelope::new(
+            IndexKind::WorkingSetList,
+            vec![hot_data],
+            b"RVHS-payload".to_vec(),
+        ))
+        .unwrap();
+    let (shared_orphan, _) = shared.put_data(b"unreferenced-shared-orphan").unwrap();
+
+    // Place clock strictly past filesystem mtimes + GC grace.
+    let start_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+        + 10_000_000;
+    let clock = Arc::new(ManualClock::new(start_ms));
+
+    let manifest_reg =
+        Arc::new(ManifestRegistry::open_with_clock(&state_dir, clock.clone()).unwrap());
+    let family_reg = Arc::new(FamilyRegistry::open_or_create(&state_dir, clock.clone()).unwrap());
+
+    let term = LeaderTerm(1);
+    let shared_log = SharedShardLog::new(ShardLog::in_memory(0, term));
+    let live_roots: Arc<dyn LiveRootSource> =
+        Arc::new(ShardLogLiveRootSource::single(shared_log.clone()));
+    let vol_roots = Arc::new(InMemoryVolumeRootSource::new());
+
+    let gc = Arc::new(
+        GarbageCollector::new(
+            GcConfig::new(100, 100, 100, 1_000).unwrap(),
+            Arc::clone(&manifest_reg),
+            shared.clone(),
+            Arc::clone(&live_roots),
+            vol_roots,
+            clock.clone(),
+        )
+        .unwrap()
+        .with_family_registry(Arc::clone(&family_reg)),
+    );
+
+    let family_collector = Arc::new(
+        FamilyCollector::new(
+            Arc::clone(&family_reg),
+            Arc::clone(&arena),
+            clock.clone(),
+            500,
+            0.20,
+        )
+        .unwrap()
+        .with_live_roots(Arc::clone(&live_roots)),
+    );
+
+    let server = RegistryHttpServer::bind("127.0.0.1:0", manifest_reg, gc)
+        .unwrap()
+        .with_families(Arc::clone(&family_reg), family_collector);
+    let addr = server.local_addr().unwrap();
+    thread::spawn(move || {
+        let _ = server.serve_forever();
+    });
+
+    // 1. POST /v1/families with base_image -> returns family_id: 1.
+    let base_key = format_key(&base_image).unwrap();
+    let (code, body) = http_request(
+        addr,
+        "POST",
+        "/v1/families",
+        &format!("{{\"base_image\":\"{base_key}\"}}"),
+    );
+    assert_eq!(code, 200, "POST /v1/families body: {body}");
+    assert!(body.contains("\"family_id\":1"), "body: {body}");
+
+    let (code, body) = http_request(addr, "GET", "/v1/families", "");
+    assert_eq!(code, 200, "GET /v1/families body: {body}");
+    assert!(
+        body.contains("\"count\":1") && body.contains(&base_key),
+        "body: {body}"
+    );
+
+    // 2. Write pinned template snapshot & leased invocation delta snapshot into Family 1's arena.
+    let fam_id = FamilyId(1);
+    let overlay = arena.overlay_store(fam_id).unwrap();
+    let base_mem = fill_bytes(7, 64 * 1024);
+    let (base_tree, _) =
+        ExtentTree::write_full(shared.as_ref(), &base_mem, DEFAULT_BLOB_CAP, &[]).unwrap();
+    let (tpl_tree, tpl_stats) = base_tree
+        .write_delta(
+            overlay.as_ref(),
+            &[(0, &fill_bytes(11, 4096))],
+            None,
+            DEFAULT_BLOB_CAP,
+        )
+        .unwrap();
+    let tpl_manifest = SnapshotManifest {
+        parts: SnapshotParts::FILESYSTEM.union(SnapshotParts::MEMORY),
+        mode: SnapshotMode::Delta,
+        kind: SnapshotKind::Durable,
+        family_id: Some(fam_id),
+        parent_snapshot: None,
+        base_image: Some(base_image),
+        fs_root: base_image,
+        memory_tree_root: Some(tpl_tree.root_blob()),
+        memory_size: base_mem.len() as u64,
+        gpu_tree_root: None,
+        gpu_size: 0,
+        schema_epoch: 1,
+        arch: 1,
+        created_unix_ms: start_ms,
+    };
+    let (tpl_snap_id, _) = tpl_manifest.store_to(overlay.as_ref()).unwrap();
+
+    let (inv_tree, inv_stats) = tpl_tree
+        .write_delta(
+            overlay.as_ref(),
+            &[(4096, &fill_bytes(22, 4096))],
+            None,
+            DEFAULT_BLOB_CAP,
+        )
+        .unwrap();
+    let inv_manifest = SnapshotManifest {
+        parts: SnapshotParts::FILESYSTEM.union(SnapshotParts::MEMORY),
+        mode: SnapshotMode::Delta,
+        kind: SnapshotKind::Durable,
+        family_id: Some(fam_id),
+        parent_snapshot: Some(tpl_snap_id),
+        base_image: Some(base_image),
+        fs_root: base_image,
+        memory_tree_root: Some(inv_tree.root_blob()),
+        memory_size: base_mem.len() as u64,
+        gpu_tree_root: None,
+        gpu_size: 0,
+        schema_epoch: 1,
+        arch: 1,
+        created_unix_ms: start_ms,
+    };
+    let (inv_snap_id, _) = inv_manifest.store_to(overlay.as_ref()).unwrap();
+
+    // Register pinned template snapshot via POST /v1/families/1/snapshots.
+    let tpl_key = format_key(&tpl_snap_id).unwrap();
+    let (code, body) = http_request(
+        addr,
+        "POST",
+        "/v1/families/1/snapshots",
+        &format!(
+            "{{\"snapshot_id\":\"{tpl_key}\",\"pinned\":true,\"added_delta_bytes\":{}}}",
+            tpl_stats.total_bytes_written()
+        ),
+    );
+    assert_eq!(code, 200, "pin template body: {body}");
+    assert!(
+        body.contains("\"pinned\":true") && body.contains("\"pin_count\":1"),
+        "body: {body}"
+    );
+
+    // Register leased invocation snapshot via POST /v1/families/1/snapshots.
+    let inv_key = format_key(&inv_snap_id).unwrap();
+    let (code, body) = http_request(
+        addr,
+        "POST",
+        "/v1/families/1/snapshots",
+        &format!(
+            "{{\"snapshot_id\":\"{inv_key}\",\"pinned\":false,\"ttl_ms\":500,\"added_delta_bytes\":{}}}",
+            inv_stats.total_bytes_written()
+        ),
+    );
+    assert_eq!(code, 200, "lease invocation body: {body}");
+    assert!(body.contains("\"pinned\":false"), "body: {body}");
+
+    // 3. Attach tenant-isolated BlobProfile via PUT /v1/profiles.
+    let prof_key = format_key(&profile_blob).unwrap();
+    let hot_key = format_key(&hot_hint_blob).unwrap();
+    let (code, body) = http_request(
+        addr,
+        "PUT",
+        "/v1/profiles",
+        &format!(
+            "{{\"target_blob\":\"{base_key}\",\"workload_key\":\"fn:predict\",\"tenant_id\":42,\"profile_blob_id\":\"{prof_key}\",\"hot_set_hint_blob_id\":\"{hot_key}\",\"generation\":2,\"ttl_ms\":5000}}"
+        ),
+    );
+    assert_eq!(code, 200, "PUT /v1/profiles body: {body}");
+    assert!(
+        body.contains(&prof_key) && body.contains(&hot_key) && body.contains("\"generation\":2"),
+        "body: {body}"
+    );
+
+    // GET /v1/profiles returns the profile for owning tenant 42 (works with BOTH percent-encoded
+    // key format and 66-char lowercase wire hex!).
+    let base_hex66 = hex_encode(&base_image.to_bytes());
+    let (code, body) = http_request(
+        addr,
+        "GET",
+        &format!("/v1/profiles?target_blob={base_hex66}&workload_key=fn%3Apredict&tenant_id=42"),
+        "",
+    );
+    assert_eq!(code, 200, "GET /v1/profiles tenant 42 body: {body}");
+    assert!(
+        body.contains(&prof_key) && body.contains(&hot_key),
+        "body: {body}"
+    );
+
+    // Strict tenant isolation: tenant 99 MUST receive 404!
+    let (code, body) = http_request(
+        addr,
+        "GET",
+        &format!("/v1/profiles?target_blob={base_hex66}&workload_key=fn%3Apredict&tenant_id=99"),
+        "",
+    );
+    assert_eq!(code, 404, "different tenant must get 404, got: {body}");
+
+    // 4. Global GC (POST /v1/gc/run) MUST preserve family base_image (+ base_data) and attached
+    //    BlobProfile (+ HotSetHintIndex + hot_data), while deleting shared_orphan!
+    let (code, body) = http_request(addr, "POST", "/v1/gc/run", "");
+    assert_eq!(code, 200, "POST /v1/gc/run body: {body}");
+    assert!(
+        body.contains("\"dangling_ref_count\":0"),
+        "global GC must have 0 dangling refs: {body}"
+    );
+    assert!(
+        shared.head(&shared_orphan).unwrap().is_none(),
+        "unreferenced shared orphan must be deleted"
+    );
+    for protected in [base_image, base_data, profile_blob, hot_hint_blob, hot_data] {
+        assert!(
+            shared.head(&protected).unwrap().is_some(),
+            "global GC must preserve {protected:?}"
+        );
+    }
+
+    // 5. Drop the pinned template snapshot via DELETE /v1/families/1/snapshots/<blob_id>.
+    //    First check wrong family returns 404 without dropping from family 1.
+    let (code, _) = http_request(
+        addr,
+        "DELETE",
+        &format!("/v1/families/999/snapshots/{tpl_key}"),
+        "",
+    );
+    assert_eq!(code, 404);
+    let (code, body) = http_request(
+        addr,
+        "DELETE",
+        &format!("/v1/families/1/snapshots/{tpl_key}"),
+        "",
+    );
+    assert_eq!(code, 200, "DELETE family snapshot body: {body}");
+    assert!(body.contains("\"dropped\":true"), "body: {body}");
+
+    // 6. Place an active running job in SharedShardLog referencing `inv_snap_id`, then advance
+    //    clock well past BOTH the 500 ms snapshot TTL and 500 ms family grace!
+    let create_out = shared_log
+        .append_create(
+            Some(term),
+            job_create_req(Some(inv_snap_id), None, 7, start_ms),
+            start_ms,
+        )
+        .expect("append_create");
+    let job_id = create_out.job_id;
+    let placement = PlacementRecord::assigned(job_id, 1, Attempt(1), PlacementEpoch(1), 1, 0);
+    shared_log
+        .append_placement(term, placement)
+        .expect("append_placement");
+
+    clock.advance(20_000); // far past 500 ms TTL, 500 ms grace, and 5_000 ms profile TTL!
+
+    // Expired profile must now return 404.
+    let (code, _) = http_request(
+        addr,
+        "GET",
+        &format!("/v1/profiles?target_blob={base_hex66}&workload_key=fn%3Apredict&tenant_id=42"),
+        "",
+    );
+    assert_eq!(code, 404, "expired profile hint must return 404");
+
+    // POST /v1/gc/families/run MUST NOT purge Family 1 while the job in ShardLog is live!
+    let (code, body) = http_request(addr, "POST", "/v1/gc/families/run", "");
+    assert_eq!(code, 200, "POST /v1/gc/families/run while job live: {body}");
+    assert!(
+        body.contains("\"dead_families_purged\":0"),
+        "active job in ShardLog must pin family arena: {body}"
+    );
+    assert!(arena.family_dir(fam_id).exists());
+
+    // 7. Job exits in SharedShardLog -> POST /v1/gc/families/run purges dead Family 1 in O(1)
+    //    with 0 index blobs read!
+    shared_log
+        .append_exit(
+            term,
+            ExitRecord {
+                record_version: RECORD_VERSION,
+                job_id,
+                reason: ExitReason::Exited,
+                worker_id: 1,
+                epoch: PlacementEpoch(1),
+                attempt: Attempt(1),
+                exit_code: 0,
+                exited_at_unix_ms: start_ms + 20_000,
+            },
+        )
+        .expect("append_exit");
+
+    let (code, body) = http_request(addr, "POST", "/v1/gc/families/run", "");
+    assert_eq!(code, 200, "POST /v1/gc/families/run after exit: {body}");
+    assert!(
+        body.contains("\"dead_families_purged\":1")
+            && body.contains("\"index_blobs_read\":0")
+            && body.contains("\"metadata_bytes_read\":0"),
+        "dead family must be prefix-purged in O(1) with 0 index reads: {body}"
+    );
+    assert!(!arena.family_dir(fam_id).exists());
+
+    let (code, body) = http_request(addr, "GET", "/v1/families", "");
+    assert_eq!(code, 200);
+    assert!(body.contains("\"count\":0"), "body: {body}");
+
+    // 8. Now that Family 1 is purged and the profile expired, global GC reclaims base_image and
+    //    profile blobs cleanly!
+    let (code, body) = http_request(addr, "POST", "/v1/gc/run", "");
+    assert_eq!(code, 200, "final global GC body: {body}");
+    assert!(shared.head(&base_image).unwrap().is_none());
+    assert!(shared.head(&profile_blob).unwrap().is_none());
+    assert!(shared.head(&hot_hint_blob).unwrap().is_none());
+}
+
+#[test]
+fn http_input_validation_and_binary_family_restart_persistence() {
+    let tmp = TempDir::new("val-bin");
+    let arena = Arc::new(FamilyArenaStore::open(tmp.path().join("arena")).unwrap());
+    let state_dir = tmp.path().join("state");
+    let clock = Arc::new(ManualClock::new(100_000));
+
+    let manifest_reg =
+        Arc::new(ManifestRegistry::open_with_clock(&state_dir, clock.clone()).unwrap());
+    let family_reg = Arc::new(FamilyRegistry::open_or_create(&state_dir, clock.clone()).unwrap());
+    let gc = Arc::new(
+        GarbageCollector::new(
+            GcConfig::new(100, 100, 100, 1_000).unwrap(),
+            Arc::clone(&manifest_reg),
+            arena.shared_store(),
+            Arc::new(InMemoryLiveRootSource::new()),
+            Arc::new(InMemoryVolumeRootSource::new()),
+            clock.clone(),
+        )
+        .unwrap(),
+    );
+    let collector =
+        Arc::new(FamilyCollector::new(Arc::clone(&family_reg), arena, clock, 500, 0.20).unwrap());
+
+    // Handler WITHOUT with_families returns 503 cleanly.
+    let no_fam_handler = RegistryHttpHandler::new(Arc::clone(&manifest_reg), Arc::clone(&gc));
+    let resp = no_fam_handler.handle(&HttpRequest {
+        method: "GET".into(),
+        path: "/v1/families".into(),
+        query: None,
+        body: vec![],
+    });
+    assert_eq!(resp.status, 503);
+
+    // Handler WITH families strictly rejects all malformed inputs with 400/405 and never panics.
+    let handler = RegistryHttpHandler::new(manifest_reg, gc).with_families(family_reg, collector);
+    let valid_blob = format_key(&hash_index(b"valid")).unwrap();
+    struct BadRequestCase<'a> {
+        method: &'a str,
+        path: &'a str,
+        query: Option<&'a str>,
+        body: &'a [u8],
+        expected_status: u16,
+    }
+    let bad_requests = [
+        BadRequestCase {
+            method: "POST",
+            path: "/v1/families",
+            query: None,
+            body: b"not-json",
+            expected_status: 400,
+        },
+        BadRequestCase {
+            method: "POST",
+            path: "/v1/families",
+            query: None,
+            body: b"{\"base_image\":\"not-a-blob\"}",
+            expected_status: 400,
+        },
+        BadRequestCase {
+            method: "POST",
+            path: "/v1/families",
+            query: None,
+            body: b"{\"base_image\":\"i/0000000000000000000000000000000000000000000000000000000000000000\"}",
+            expected_status: 400,
+        },
+        BadRequestCase {
+            method: "DELETE",
+            path: "/v1/families",
+            query: None,
+            body: b"",
+            expected_status: 405,
+        },
+        BadRequestCase {
+            method: "POST",
+            path: "/v1/families/0/snapshots",
+            query: None,
+            body: b"{}",
+            expected_status: 400,
+        },
+        BadRequestCase {
+            method: "POST",
+            path: "/v1/families/abc/snapshots",
+            query: None,
+            body: b"{}",
+            expected_status: 400,
+        },
+        BadRequestCase {
+            method: "POST",
+            path: "/v1/families/1/snapshots",
+            query: None,
+            body: b"{\"snapshot_id\":\"bad\"}",
+            expected_status: 400,
+        },
+        BadRequestCase {
+            method: "DELETE",
+            path: "/v1/families/1/snapshots/../../etc/passwd",
+            query: None,
+            body: b"",
+            expected_status: 400,
+        },
+        BadRequestCase {
+            method: "DELETE",
+            path: "/v1/families/1/snapshots/i%2",
+            query: None,
+            body: b"",
+            expected_status: 400,
+        },
+        BadRequestCase {
+            method: "PUT",
+            path: "/v1/profiles",
+            query: None,
+            body: b"{}",
+            expected_status: 400,
+        },
+        BadRequestCase {
+            method: "PUT",
+            path: "/v1/profiles",
+            query: None,
+            body: b"{\"target_blob\":\"i/ZZZZ\",\"workload_key\":\"x\",\"tenant_id\":1,\"profile_blob_id\":\"i/ZZZZ\",\"ttl_ms\":10}",
+            expected_status: 400,
+        },
+        BadRequestCase {
+            method: "GET",
+            path: "/v1/profiles",
+            query: None,
+            body: b"",
+            expected_status: 400,
+        },
+        BadRequestCase {
+            method: "GET",
+            path: "/v1/profiles",
+            query: Some("target_blob=bad&workload_key=fn&tenant_id=1"),
+            body: b"",
+            expected_status: 400,
+        },
+        BadRequestCase {
+            method: "GET",
+            path: "/v1/profiles",
+            query: Some("target_blob=i%2F00&workload_key=&tenant_id=1"),
+            body: b"",
+            expected_status: 400,
+        },
+        BadRequestCase {
+            method: "GET",
+            path: "/v1/profiles",
+            query: Some("target_blob=bad&workload_key=fn&tenant_id=not-u64"),
+            body: b"",
+            expected_status: 400,
+        },
+        BadRequestCase {
+            method: "GET",
+            path: "/v1/gc/families/run",
+            query: None,
+            body: b"",
+            expected_status: 405,
+        },
+        BadRequestCase {
+            method: "POST",
+            path: "/v1/families/1/snapshots",
+            query: None,
+            body: &[0xFF, 0xFE],
+            expected_status: 400,
+        },
+    ];
+    for case in &bad_requests {
+        let resp = handler.handle(&HttpRequest {
+            method: case.method.into(),
+            path: case.path.into(),
+            query: case.query.map(str::to_owned),
+            body: case.body.to_vec(),
+        });
+        assert_eq!(
+            resp.status,
+            case.expected_status,
+            "request {} {} query={:?} expected {}, got {} ({})",
+            case.method,
+            case.path,
+            case.query,
+            case.expected_status,
+            resp.status,
+            String::from_utf8_lossy(&resp.body)
+        );
+    }
+
+    // Missing ttl_ms for unpinned snapshot -> 400.
+    let resp = handler.handle(&HttpRequest {
+        method: "POST".into(),
+        path: "/v1/families/1/snapshots".into(),
+        query: None,
+        body: format!("{{\"snapshot_id\":\"{valid_blob}\",\"pinned\":false}}").into_bytes(),
+    });
+    assert_eq!(resp.status, 400);
+
+    // Duplicate tenant_id query param -> 400 (parameter pollution rejected).
+    let resp = handler.handle(&HttpRequest {
+        method: "GET".into(),
+        path: "/v1/profiles".into(),
+        query: Some(format!(
+            "target_blob={valid_blob}&workload_key=fn&tenant_id=1&tenant_id=2"
+        )),
+        body: vec![],
+    });
+    assert_eq!(resp.status, 400);
+
+    // Spawn the REAL `rvisor-infra-registry` binary, create family + profile, restart it, and
+    // verify durable reload via `families.bin`!
+    let bin = env!("CARGO_BIN_EXE_rvisor-infra-registry");
+    let bin_blob_dir = tmp.path().join("bin-blobs");
+    let bin_state_dir = tmp.path().join("bin-state");
+    let bin_store = LocalDirStore::open(&bin_blob_dir).unwrap();
+    let (img_id, _) = bin_store
+        .put_index(&IndexEnvelope::new(
+            IndexKind::ImageIndex,
+            vec![],
+            b"bin-base".to_vec(),
+        ))
+        .unwrap();
+    let (prof_id, _) = bin_store
+        .put_index(&IndexEnvelope::new(
+            IndexKind::WorkingSetList,
+            vec![],
+            b"bin-prof".to_vec(),
+        ))
+        .unwrap();
+    let img_key = format_key(&img_id).unwrap();
+    let prof_key = format_key(&prof_id).unwrap();
+    let img_hex66 = hex_encode(&img_id.to_bytes());
+
+    let spawn_registry = |addr_file: &Path| -> (ChildGuard, SocketAddr) {
+        let mut child = Command::new(bin)
+            .args([
+                "--listen",
+                "127.0.0.1:0",
+                "--blob-dir",
+                bin_blob_dir.to_str().unwrap(),
+                "--state-dir",
+                bin_state_dir.to_str().unwrap(),
+                "--addr-file",
+                addr_file.to_str().unwrap(),
+                "--freshness-ms",
+                "10",
+                "--max-commit-ms",
+                "10",
+                "--clock-slack-ms",
+                "10",
+                "--grace-ms",
+                "50",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("spawn rvisor-infra-registry");
+        let stdout = child.stdout.take().expect("piped stdout");
+        let guard = ChildGuard(child);
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        reader.read_line(&mut line).expect("read listening");
+        let bound: SocketAddr = line
+            .trim()
+            .strip_prefix("listening=")
+            .expect("listening prefix")
+            .parse()
+            .expect("parse SocketAddr");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !addr_file.exists() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        (guard, bound)
+    };
+
+    // Run 1: create family and attach profile.
+    {
+        let (_guard, bound) = spawn_registry(&tmp.path().join("reg1.addr"));
+        let (code, body) = http_request(
+            bound,
+            "POST",
+            "/v1/families",
+            &format!("{{\"base_image\":\"{img_key}\"}}"),
+        );
+        assert_eq!(code, 200, "run1 POST /v1/families: {body}");
+        assert!(body.contains("\"family_id\":1"));
+
+        let (code, body) = http_request(
+            bound,
+            "PUT",
+            "/v1/profiles",
+            &format!(
+                "{{\"target_blob\":\"{img_key}\",\"workload_key\":\"fn:boot\",\"tenant_id\":7,\"profile_blob_id\":\"{prof_key}\",\"generation\":1,\"ttl_ms\":60000}}"
+            ),
+        );
+        assert_eq!(code, 200, "run1 PUT /v1/profiles: {body}");
+        assert!(bin_state_dir.join(FAMILY_STATE_FILE_NAME).exists());
+    }
+
+    // Run 2: restart against same --state-dir -> family & profile survive and next family_id == 2!
+    {
+        let (_guard, bound) = spawn_registry(&tmp.path().join("reg2.addr"));
+        let (code, body) = http_request(bound, "GET", "/v1/families", "");
+        assert_eq!(code, 200, "run2 GET /v1/families: {body}");
+        assert!(
+            body.contains("\"count\":1") && body.contains(&img_key),
+            "reloaded families: {body}"
+        );
+
+        let (code, body) = http_request(
+            bound,
+            "GET",
+            &format!("/v1/profiles?target_blob={img_hex66}&workload_key=fn%3Aboot&tenant_id=7"),
+            "",
+        );
+        assert_eq!(code, 200, "run2 GET /v1/profiles: {body}");
+        assert!(body.contains(&prof_key), "reloaded profile: {body}");
+
+        let (code, body) = http_request(bound, "POST", "/v1/families", "{}");
+        assert_eq!(code, 200);
+        assert!(
+            body.contains("\"family_id\":2"),
+            "next_family_id must remain monotonic across restart: {body}"
+        );
+    }
+}

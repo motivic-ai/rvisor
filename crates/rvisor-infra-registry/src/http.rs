@@ -8,7 +8,14 @@
 //! - `POST /v1/snapshots/<id>`
 //! - `GET /v1/snapshots/<id>`
 //! - `DELETE /v1/snapshots/<id>`
+//! - `POST /v1/families`
+//! - `GET /v1/families`
+//! - `POST /v1/families/<id>/snapshots`
+//! - `DELETE /v1/families/<id>/snapshots/<blob_id>`
+//! - `PUT /v1/profiles`
+//! - `GET /v1/profiles?target_blob=<hex>&workload_key=<str>&tenant_id=<u64>`
 //! - `POST /v1/gc/run`
+//! - `POST /v1/gc/families/run`
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -19,12 +26,18 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
-use rvisor_blob::{format_key, parse_key};
+use rvisor_blob::{BlobId, FamilyId, format_key, hex_decode_32, parse_key};
 
 use crate::error::RegistryError;
+use crate::family::{
+    FamilyCollector, FamilyGcReport, FamilyRecord, FamilyRegistry, LeasedProfileHint,
+    ProfileHintKey, SnapshotLease,
+};
 use crate::gc::{GarbageCollector, GcReport};
 use crate::registry::ManifestRegistry;
-use crate::state::{ManifestMetadata, SnapshotEntry, TemplateEntry, write_atomic_synced};
+use crate::state::{
+    ManifestMetadata, SnapshotEntry, TemplateEntry, validate_blob_id, write_atomic_synced,
+};
 
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
@@ -90,12 +103,31 @@ impl HttpResponse {
 pub struct RegistryHttpHandler {
     registry: Arc<ManifestRegistry>,
     gc: Arc<GarbageCollector>,
+    families: Option<Arc<FamilyRegistry>>,
+    family_collector: Option<Arc<FamilyCollector>>,
 }
 
 impl RegistryHttpHandler {
     /// Create a new HTTP handler backed by `registry` and `gc`.
     pub fn new(registry: Arc<ManifestRegistry>, gc: Arc<GarbageCollector>) -> Self {
-        Self { registry, gc }
+        Self {
+            registry,
+            gc,
+            families: None,
+            family_collector: None,
+        }
+    }
+
+    /// Attach a [`FamilyRegistry`] and [`FamilyCollector`] to serve `/v1/families`,
+    /// `/v1/profiles`, and `/v1/gc/families/run`.
+    pub fn with_families(
+        mut self,
+        families: Arc<FamilyRegistry>,
+        collector: Arc<FamilyCollector>,
+    ) -> Self {
+        self.families = Some(families);
+        self.family_collector = Some(collector);
+        self
     }
 
     /// Dispatch a parsed [`HttpRequest`] into an [`HttpResponse`].
@@ -103,6 +135,34 @@ impl RegistryHttpHandler {
         match (req.method.as_str(), req.path.as_str()) {
             ("GET", "/healthz") => HttpResponse::text(200, "OK", "ok\n"),
             ("POST", "/v1/gc/run") => self.handle_gc_run(),
+            (_, "/v1/gc/run") => HttpResponse::json_error(
+                405,
+                "Method Not Allowed",
+                "unsupported method for /v1/gc/run",
+            ),
+            ("POST", "/v1/gc/families/run") => self.handle_family_gc_run(),
+            (_, "/v1/gc/families/run") => HttpResponse::json_error(
+                405,
+                "Method Not Allowed",
+                "unsupported method for /v1/gc/families/run",
+            ),
+            ("POST", "/v1/families") => self.handle_post_family(&req.body),
+            ("GET", "/v1/families") => self.handle_get_families(),
+            (_, "/v1/families") => HttpResponse::json_error(
+                405,
+                "Method Not Allowed",
+                "unsupported method for /v1/families",
+            ),
+            ("PUT", "/v1/profiles") => self.handle_put_profile(&req.body),
+            ("GET", "/v1/profiles") => self.handle_get_profile(req.query.as_deref()),
+            (_, "/v1/profiles") => HttpResponse::json_error(
+                405,
+                "Method Not Allowed",
+                "unsupported method for /v1/profiles",
+            ),
+            (method, path) if path.starts_with("/v1/families/") => {
+                self.handle_family_subpath(method, &path["/v1/families/".len()..], &req.body)
+            }
             (method, path) if path.starts_with("/v1/templates/") => {
                 let name = &path["/v1/templates/".len()..];
                 if !is_valid_segment(name) {
@@ -442,12 +502,472 @@ impl RegistryHttpHandler {
             Err(err) => map_registry_error(err),
         }
     }
+
+    fn require_families(&self) -> Result<&Arc<FamilyRegistry>, HttpResponse> {
+        self.families.as_ref().ok_or_else(|| {
+            HttpResponse::json_error(503, "Service Unavailable", "family registry not configured")
+        })
+    }
+
+    fn require_family_collector(&self) -> Result<&Arc<FamilyCollector>, HttpResponse> {
+        self.family_collector.as_ref().ok_or_else(|| {
+            HttpResponse::json_error(
+                503,
+                "Service Unavailable",
+                "family collector not configured",
+            )
+        })
+    }
+
+    fn handle_post_family(&self, body: &[u8]) -> HttpResponse {
+        let families = match self.require_families() {
+            Ok(f) => f,
+            Err(resp) => return resp,
+        };
+
+        let base_image = if body.iter().all(|b| b.is_ascii_whitespace()) {
+            None
+        } else {
+            let obj = match parse_json_object(body) {
+                Ok(map) => map,
+                Err(msg) => return HttpResponse::json_error(400, "Bad Request", &msg),
+            };
+            match obj.get("base_image") {
+                None | Some(JsonVal::Null) => None,
+                Some(JsonVal::Str(s)) => match parse_blob_id_param(s) {
+                    Ok(id) => Some(id),
+                    Err(msg) => return HttpResponse::json_error(400, "Bad Request", &msg),
+                },
+                Some(_) => {
+                    return HttpResponse::json_error(
+                        400,
+                        "Bad Request",
+                        "field 'base_image' must be a blob id string or null",
+                    );
+                }
+            }
+        };
+
+        match families.try_create_family(base_image) {
+            Ok(fid) => {
+                let base_json = match base_image {
+                    Some(id) => {
+                        format!("\"{}\"", json_escape(&format_key(&id).unwrap_or_default()))
+                    }
+                    None => "null".to_owned(),
+                };
+                HttpResponse::json(
+                    200,
+                    "OK",
+                    format!("{{\"family_id\":{},\"base_image\":{base_json}}}\n", fid.0),
+                )
+            }
+            Err(err) => map_registry_error(err),
+        }
+    }
+
+    fn handle_get_families(&self) -> HttpResponse {
+        let families = match self.require_families() {
+            Ok(f) => f,
+            Err(resp) => return resp,
+        };
+        let list = families.list_families();
+        HttpResponse::json(200, "OK", format_families_json(&list))
+    }
+
+    fn handle_family_subpath(&self, method: &str, rest: &str, body: &[u8]) -> HttpResponse {
+        let Some((id_str, after_id)) = rest.split_once('/') else {
+            return HttpResponse::json_error(400, "Bad Request", "invalid /v1/families/ path");
+        };
+        let family_id = match parse_family_id_segment(id_str) {
+            Ok(fid) => fid,
+            Err(msg) => return HttpResponse::json_error(400, "Bad Request", &msg),
+        };
+
+        if after_id == "snapshots" {
+            return match method {
+                "POST" => self.handle_post_family_snapshot(family_id, body),
+                _ => HttpResponse::json_error(
+                    405,
+                    "Method Not Allowed",
+                    "unsupported method for /v1/families/<id>/snapshots",
+                ),
+            };
+        }
+
+        if let Some(raw_blob) = after_id.strip_prefix("snapshots/") {
+            if raw_blob.is_empty() {
+                return HttpResponse::json_error(400, "Bad Request", "missing snapshot blob id");
+            }
+            return match method {
+                "DELETE" => self.handle_delete_family_snapshot(family_id, raw_blob),
+                _ => HttpResponse::json_error(
+                    405,
+                    "Method Not Allowed",
+                    "unsupported method for /v1/families/<id>/snapshots/<blob_id>",
+                ),
+            };
+        }
+
+        HttpResponse::json_error(404, "Not Found", "unknown /v1/families endpoint")
+    }
+
+    fn handle_post_family_snapshot(&self, family_id: FamilyId, body: &[u8]) -> HttpResponse {
+        let families = match self.require_families() {
+            Ok(f) => f,
+            Err(resp) => return resp,
+        };
+        let obj = match parse_json_object(body) {
+            Ok(map) => map,
+            Err(msg) => return HttpResponse::json_error(400, "Bad Request", &msg),
+        };
+
+        let snapshot_str = match obj.get("snapshot_id") {
+            Some(JsonVal::Str(s)) => s.as_str(),
+            _ => {
+                return HttpResponse::json_error(
+                    400,
+                    "Bad Request",
+                    "missing string field 'snapshot_id'",
+                );
+            }
+        };
+        let snapshot_id = match parse_blob_id_param(snapshot_str) {
+            Ok(id) => id,
+            Err(msg) => return HttpResponse::json_error(400, "Bad Request", &msg),
+        };
+
+        let pinned = match obj.get("pinned") {
+            None => false,
+            Some(JsonVal::Bool(b)) => *b,
+            Some(_) => {
+                return HttpResponse::json_error(
+                    400,
+                    "Bad Request",
+                    "field 'pinned' must be a boolean",
+                );
+            }
+        };
+
+        let ttl_ms = match obj.get("ttl_ms") {
+            None | Some(JsonVal::Null) => None,
+            Some(JsonVal::Num(n)) => Some(*n),
+            Some(_) => {
+                return HttpResponse::json_error(
+                    400,
+                    "Bad Request",
+                    "field 'ttl_ms' must be an unsigned integer",
+                );
+            }
+        };
+
+        let added_delta_bytes = match obj.get("added_delta_bytes") {
+            None => 0u64,
+            Some(JsonVal::Num(n)) => *n,
+            Some(_) => {
+                return HttpResponse::json_error(
+                    400,
+                    "Bad Request",
+                    "field 'added_delta_bytes' must be an unsigned integer",
+                );
+            }
+        };
+
+        let res = if pinned {
+            families.register_pinned_snapshot(snapshot_id, Some(family_id), added_delta_bytes)
+        } else {
+            let Some(ttl) = ttl_ms else {
+                return HttpResponse::json_error(
+                    400,
+                    "Bad Request",
+                    "missing unsigned integer field 'ttl_ms' for unpinned snapshot",
+                );
+            };
+            families.register_leased_snapshot(snapshot_id, Some(family_id), ttl, added_delta_bytes)
+        };
+
+        match res {
+            Ok(()) => match families.get_snapshot_lease(&snapshot_id) {
+                Some(lease) => HttpResponse::json(200, "OK", format_snapshot_lease_json(&lease)),
+                None => HttpResponse::json_error(
+                    500,
+                    "Internal Server Error",
+                    "registered snapshot lease disappeared",
+                ),
+            },
+            Err(err) => map_registry_error(err),
+        }
+    }
+
+    fn handle_delete_family_snapshot(&self, family_id: FamilyId, raw_blob: &str) -> HttpResponse {
+        let families = match self.require_families() {
+            Ok(f) => f,
+            Err(resp) => return resp,
+        };
+        let decoded = match percent_decode(raw_blob) {
+            Ok(s) => s,
+            Err(msg) => return HttpResponse::json_error(400, "Bad Request", &msg),
+        };
+        if decoded.contains("..") {
+            return HttpResponse::json_error(400, "Bad Request", "invalid snapshot blob path");
+        }
+        let snapshot_id = match parse_blob_id_param(&decoded) {
+            Ok(id) => id,
+            Err(msg) => return HttpResponse::json_error(400, "Bad Request", &msg),
+        };
+        let key_str = format_key(&snapshot_id).unwrap_or_default();
+        match families.try_drop_family_snapshot(family_id, &snapshot_id) {
+            Ok(true) => HttpResponse::json(
+                200,
+                "OK",
+                format!(
+                    "{{\"dropped\":true,\"family_id\":{},\"snapshot_id\":\"{}\"}}\n",
+                    family_id.0,
+                    json_escape(&key_str)
+                ),
+            ),
+            Ok(false) => HttpResponse::json(
+                404,
+                "Not Found",
+                format!(
+                    "{{\"dropped\":false,\"family_id\":{},\"snapshot_id\":\"{}\"}}\n",
+                    family_id.0,
+                    json_escape(&key_str)
+                ),
+            ),
+            Err(err) => map_registry_error(err),
+        }
+    }
+
+    fn handle_put_profile(&self, body: &[u8]) -> HttpResponse {
+        let families = match self.require_families() {
+            Ok(f) => f,
+            Err(resp) => return resp,
+        };
+        let obj = match parse_json_object(body) {
+            Ok(map) => map,
+            Err(msg) => return HttpResponse::json_error(400, "Bad Request", &msg),
+        };
+
+        let target_blob = match obj.get("target_blob") {
+            Some(JsonVal::Str(s)) => match parse_blob_id_param(s) {
+                Ok(id) => id,
+                Err(msg) => return HttpResponse::json_error(400, "Bad Request", &msg),
+            },
+            _ => {
+                return HttpResponse::json_error(
+                    400,
+                    "Bad Request",
+                    "missing string field 'target_blob'",
+                );
+            }
+        };
+
+        let workload_key = match obj.get("workload_key") {
+            Some(JsonVal::Str(s)) if !s.is_empty() => s.clone(),
+            Some(JsonVal::Str(_)) => {
+                return HttpResponse::json_error(
+                    400,
+                    "Bad Request",
+                    "field 'workload_key' must not be empty",
+                );
+            }
+            _ => {
+                return HttpResponse::json_error(
+                    400,
+                    "Bad Request",
+                    "missing string field 'workload_key'",
+                );
+            }
+        };
+
+        let tenant_id = match obj.get("tenant_id") {
+            Some(JsonVal::Num(n)) => *n,
+            _ => {
+                return HttpResponse::json_error(
+                    400,
+                    "Bad Request",
+                    "missing unsigned integer field 'tenant_id'",
+                );
+            }
+        };
+
+        let profile_blob_id = match obj.get("profile_blob_id") {
+            Some(JsonVal::Str(s)) => match parse_blob_id_param(s) {
+                Ok(id) => id,
+                Err(msg) => return HttpResponse::json_error(400, "Bad Request", &msg),
+            },
+            _ => {
+                return HttpResponse::json_error(
+                    400,
+                    "Bad Request",
+                    "missing string field 'profile_blob_id'",
+                );
+            }
+        };
+
+        let hot_set_hint_blob_id = match obj.get("hot_set_hint_blob_id") {
+            None | Some(JsonVal::Null) => None,
+            Some(JsonVal::Str(s)) => match parse_blob_id_param(s) {
+                Ok(id) => Some(id),
+                Err(msg) => return HttpResponse::json_error(400, "Bad Request", &msg),
+            },
+            Some(_) => {
+                return HttpResponse::json_error(
+                    400,
+                    "Bad Request",
+                    "field 'hot_set_hint_blob_id' must be a blob id string or null",
+                );
+            }
+        };
+
+        let generation = match obj.get("generation") {
+            None => 1u32,
+            Some(JsonVal::Num(n)) => match u32::try_from(*n) {
+                Ok(v) => v,
+                Err(_) => {
+                    return HttpResponse::json_error(
+                        400,
+                        "Bad Request",
+                        "field 'generation' exceeds u32",
+                    );
+                }
+            },
+            Some(_) => {
+                return HttpResponse::json_error(
+                    400,
+                    "Bad Request",
+                    "field 'generation' must be an unsigned integer",
+                );
+            }
+        };
+
+        let ttl_ms = match obj.get("ttl_ms") {
+            Some(JsonVal::Num(n)) => *n,
+            _ => {
+                return HttpResponse::json_error(
+                    400,
+                    "Bad Request",
+                    "missing unsigned integer field 'ttl_ms'",
+                );
+            }
+        };
+
+        let key = ProfileHintKey {
+            target_blob,
+            workload_key,
+            tenant_id,
+        };
+        match families.try_put_profile_hint(
+            key.clone(),
+            profile_blob_id,
+            hot_set_hint_blob_id,
+            generation,
+            ttl_ms,
+        ) {
+            Ok(hint) => HttpResponse::json(200, "OK", format_profile_hint_json(&key, &hint)),
+            Err(err) => map_registry_error(err),
+        }
+    }
+
+    fn handle_get_profile(&self, query: Option<&str>) -> HttpResponse {
+        let families = match self.require_families() {
+            Ok(f) => f,
+            Err(resp) => return resp,
+        };
+
+        let raw_target = match strict_query_param(query, "target_blob") {
+            Ok(Some(v)) => v,
+            Ok(None) => {
+                return HttpResponse::json_error(
+                    400,
+                    "Bad Request",
+                    "missing required query parameter 'target_blob'",
+                );
+            }
+            Err(msg) => return HttpResponse::json_error(400, "Bad Request", &msg),
+        };
+        let target_decoded = match percent_decode(raw_target) {
+            Ok(s) => s,
+            Err(msg) => return HttpResponse::json_error(400, "Bad Request", &msg),
+        };
+        let target_blob = match parse_blob_id_param(&target_decoded) {
+            Ok(id) => id,
+            Err(msg) => return HttpResponse::json_error(400, "Bad Request", &msg),
+        };
+
+        let raw_workload = match strict_query_param(query, "workload_key") {
+            Ok(Some(v)) => v,
+            Ok(None) => {
+                return HttpResponse::json_error(
+                    400,
+                    "Bad Request",
+                    "missing required query parameter 'workload_key'",
+                );
+            }
+            Err(msg) => return HttpResponse::json_error(400, "Bad Request", &msg),
+        };
+        let workload_key = match percent_decode(raw_workload) {
+            Ok(s) if !s.is_empty() => s,
+            Ok(_) => {
+                return HttpResponse::json_error(
+                    400,
+                    "Bad Request",
+                    "query parameter 'workload_key' must not be empty",
+                );
+            }
+            Err(msg) => return HttpResponse::json_error(400, "Bad Request", &msg),
+        };
+
+        let raw_tenant = match strict_query_param(query, "tenant_id") {
+            Ok(Some(v)) => v,
+            Ok(None) => {
+                return HttpResponse::json_error(
+                    400,
+                    "Bad Request",
+                    "missing required query parameter 'tenant_id'",
+                );
+            }
+            Err(msg) => return HttpResponse::json_error(400, "Bad Request", &msg),
+        };
+        let tenant_id = match raw_tenant.parse::<u64>() {
+            Ok(v) => v,
+            Err(_) => {
+                return HttpResponse::json_error(
+                    400,
+                    "Bad Request",
+                    "invalid query parameter 'tenant_id'",
+                );
+            }
+        };
+
+        let key = ProfileHintKey {
+            target_blob,
+            workload_key,
+            tenant_id,
+        };
+        match families.get_profile_hint(&key) {
+            Some(hint) => HttpResponse::json(200, "OK", format_profile_hint_json(&key, &hint)),
+            None => HttpResponse::json_error(404, "Not Found", "profile hint not found"),
+        }
+    }
+
+    fn handle_family_gc_run(&self) -> HttpResponse {
+        let collector = match self.require_family_collector() {
+            Ok(c) => c,
+            Err(resp) => return resp,
+        };
+        match collector.collect_direct() {
+            Ok(report) => HttpResponse::json(200, "OK", format_family_gc_report_json(&report)),
+            Err(err) => map_registry_error(err),
+        }
+    }
 }
 
 /// Listening HTTP/1.1 server for `rvisor-infra-registry`.
 pub struct RegistryHttpServer {
     listener: TcpListener,
-    handler: Arc<RegistryHttpHandler>,
+    handler: RegistryHttpHandler,
 }
 
 impl RegistryHttpServer {
@@ -458,8 +978,19 @@ impl RegistryHttpServer {
         gc: Arc<GarbageCollector>,
     ) -> Result<Self, RegistryError> {
         let listener = TcpListener::bind(listen_addr)?;
-        let handler = Arc::new(RegistryHttpHandler::new(registry, gc));
+        let handler = RegistryHttpHandler::new(registry, gc);
         Ok(Self { listener, handler })
+    }
+
+    /// Attach a [`FamilyRegistry`] and [`FamilyCollector`] to serve `/v1/families`,
+    /// `/v1/profiles`, and `/v1/gc/families/run`.
+    pub fn with_families(
+        mut self,
+        families: Arc<FamilyRegistry>,
+        collector: Arc<FamilyCollector>,
+    ) -> Self {
+        self.handler = self.handler.with_families(families, collector);
+        self
     }
 
     /// Return the bound local socket address.
@@ -480,10 +1011,11 @@ impl RegistryHttpServer {
 
     /// Accept connections and serve HTTP/1.1 requests until the process exits or listener errors.
     pub fn serve_forever(self) -> Result<(), RegistryError> {
+        let handler = Arc::new(self.handler);
         for incoming in self.listener.incoming() {
             match incoming {
                 Ok(stream) => {
-                    let handler = Arc::clone(&self.handler);
+                    let handler = Arc::clone(&handler);
                     thread::spawn(move || {
                         handle_connection(stream, &handler);
                     });
@@ -637,6 +1169,80 @@ fn is_valid_segment(seg: &str) -> bool {
     !seg.is_empty() && !seg.contains('/') && seg != "." && seg != ".."
 }
 
+fn parse_family_id_segment(seg: &str) -> Result<FamilyId, String> {
+    if seg.is_empty() || !seg.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("invalid family id {seg:?}"));
+    }
+    let id = seg
+        .parse::<u64>()
+        .map_err(|_| format!("family id {seg:?} exceeds u64"))?;
+    if id == 0 {
+        return Err("family id must be >= 1".into());
+    }
+    Ok(FamilyId(id))
+}
+
+fn parse_blob_id_param(raw: &str) -> Result<BlobId, String> {
+    let id = if raw.starts_with("d/") || raw.starts_with("i/") {
+        parse_key(raw).map_err(|err| format!("invalid blob key: {err}"))?
+    } else if raw.len() == 66 {
+        let bytes = raw.as_bytes();
+        let tag_hi = decode_lower_hex_nibble(bytes[0])?;
+        let tag_lo = decode_lower_hex_nibble(bytes[1])?;
+        let digest = hex_decode_32(&raw[2..]).map_err(|err| format!("invalid blob hex: {err}"))?;
+        let mut wire = [0u8; BlobId::WIRE_LEN];
+        wire[0] = (tag_hi << 4) | tag_lo;
+        wire[1..].copy_from_slice(&digest);
+        BlobId::from_bytes(wire)
+    } else {
+        return Err(format!(
+            "invalid blob id {raw:?}: expected 'd/<64-hex>', 'i/<64-hex>', or 66 lowercase hex chars"
+        ));
+    };
+    validate_blob_id(&id).map_err(|err| err.to_string())?;
+    Ok(id)
+}
+
+fn decode_lower_hex_nibble(b: u8) -> Result<u8, String> {
+    match b {
+        b'0'..=b'9' => Ok(b - b'0'),
+        b'a'..=b'f' => Ok(b - b'a' + 10),
+        _ => Err(format!(
+            "invalid lowercase hex byte {b:#04x} (expected '0'-'9' or 'a'-'f')"
+        )),
+    }
+}
+
+fn decode_any_hex_nibble(b: u8) -> Result<u8, String> {
+    match b {
+        b'0'..=b'9' => Ok(b - b'0'),
+        b'a'..=b'f' => Ok(b - b'a' + 10),
+        b'A'..=b'F' => Ok(b - b'A' + 10),
+        _ => Err(format!("invalid hex escape byte {b:#04x}")),
+    }
+}
+
+fn percent_decode(raw: &str) -> Result<String, String> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err("truncated percent-escape in URL".into());
+            }
+            let hi = decode_any_hex_nibble(bytes[i + 1])?;
+            let lo = decode_any_hex_nibble(bytes[i + 2])?;
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| "percent-decoded URL component is not valid UTF-8".into())
+}
+
 fn query_param<'a>(query: Option<&'a str>, key: &str) -> Option<&'a str> {
     let q = query?;
     for pair in q.split('&') {
@@ -647,6 +1253,24 @@ fn query_param<'a>(query: Option<&'a str>, key: &str) -> Option<&'a str> {
         }
     }
     None
+}
+
+fn strict_query_param<'a>(query: Option<&'a str>, key: &str) -> Result<Option<&'a str>, String> {
+    let Some(q) = query else {
+        return Ok(None);
+    };
+    let mut found: Option<&'a str> = None;
+    for pair in q.split('&') {
+        if let Some((k, v)) = pair.split_once('=')
+            && k == key
+        {
+            if found.is_some() {
+                return Err(format!("duplicate query parameter '{key}'"));
+            }
+            found = Some(v);
+        }
+    }
+    Ok(found)
 }
 
 fn map_registry_error(err: RegistryError) -> HttpResponse {
@@ -660,6 +1284,88 @@ fn map_registry_error(err: RegistryError) -> HttpResponse {
         }
         other => HttpResponse::json_error(500, "Internal Server Error", &other.to_string()),
     }
+}
+
+fn format_opt_blob_json(id: Option<BlobId>) -> String {
+    match id {
+        Some(blob) => format!(
+            "\"{}\"",
+            json_escape(&format_key(&blob).unwrap_or_default())
+        ),
+        None => "null".to_owned(),
+    }
+}
+
+fn format_opt_u64_json(val: Option<u64>) -> String {
+    match val {
+        Some(v) => v.to_string(),
+        None => "null".to_owned(),
+    }
+}
+
+fn format_families_json(families: &[FamilyRecord]) -> String {
+    let mut out = format!("{{\"count\":{},\"families\":[", families.len());
+    for (idx, fam) in families.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push_str(&format!(
+            "{{\"family_id\":{},\"base_image\":{},\"live_snapshot_count\":{},\"total_written_bytes\":{},\"dead_snapshot_bytes\":{},\"created_unix_ms\":{},\"earliest_death_ms\":{},\"last_death_ms\":{}}}",
+            fam.family_id.0,
+            format_opt_blob_json(fam.base_image),
+            fam.live_snapshots.len(),
+            fam.total_written_bytes,
+            fam.dead_snapshot_bytes,
+            fam.created_unix_ms,
+            format_opt_u64_json(fam.earliest_death_ms),
+            format_opt_u64_json(fam.last_death_ms),
+        ));
+    }
+    out.push_str("]}\n");
+    out
+}
+
+fn format_snapshot_lease_json(lease: &SnapshotLease) -> String {
+    let snap = format_key(&lease.snapshot_id).unwrap_or_default();
+    let fid = format_opt_u64_json(lease.family_id.map(|f| f.0));
+    format!(
+        "{{\"family_id\":{fid},\"snapshot_id\":\"{}\",\"pinned\":{},\"pin_count\":{},\"lease_expires_ms\":{},\"added_delta_bytes\":{}}}\n",
+        json_escape(&snap),
+        lease.pinned,
+        lease.pin_count,
+        lease.lease_expires_ms,
+        lease.added_delta_bytes,
+    )
+}
+
+fn format_profile_hint_json(key: &ProfileHintKey, hint: &LeasedProfileHint) -> String {
+    let target = format_key(&key.target_blob).unwrap_or_default();
+    let prof = format_key(&hint.profile_blob_id).unwrap_or_default();
+    let hot = format_opt_blob_json(hint.hot_set_hint_blob_id);
+    format!(
+        "{{\"target_blob\":\"{}\",\"workload_key\":\"{}\",\"tenant_id\":{},\"profile_blob_id\":\"{}\",\"hot_set_hint_blob_id\":{hot},\"generation\":{},\"lease_expires_ms\":{}}}\n",
+        json_escape(&target),
+        json_escape(&key.workload_key),
+        key.tenant_id,
+        json_escape(&prof),
+        hint.generation,
+        hint.lease_expires_ms,
+    )
+}
+
+fn format_family_gc_report_json(report: &FamilyGcReport) -> String {
+    format!(
+        "{{\"dead_families_purged\":{},\"live_families_swept\":{},\"blobs_deleted\":{},\"bytes_deleted\":{},\"blobs_condemned_to_staging\":{},\"bytes_condemned_to_staging\":{},\"metadata_bytes_read\":{},\"index_blobs_read\":{},\"max_reclaim_lag_ms\":{}}}\n",
+        report.dead_families_purged,
+        report.live_families_swept,
+        report.blobs_deleted,
+        report.bytes_deleted,
+        report.blobs_condemned_to_staging,
+        report.bytes_condemned_to_staging,
+        report.metadata_bytes_read,
+        report.index_blobs_read,
+        report.max_reclaim_lag_ms,
+    )
 }
 
 fn format_template_json(entry: &TemplateEntry, meta: Option<&ManifestMetadata>) -> String {

@@ -86,6 +86,7 @@ use rvisor_blob::{
 
 use crate::clock::{Clock, SystemClock};
 use crate::error::{DanglingReason, DanglingRef, RegistryError};
+use crate::family::FamilyRegistry;
 use crate::gc::{GarbageCollector, GcReport};
 use crate::registry::ManifestRegistry;
 use crate::roots::{LiveRootSource, VolumeRootSource};
@@ -1434,6 +1435,7 @@ pub struct StagingGarbageCollector {
     store: StagingBlobStore<dyn StagingTier>,
     live_roots: Arc<dyn LiveRootSource>,
     volume_roots: Arc<dyn VolumeRootSource>,
+    families: Option<Arc<FamilyRegistry>>,
     clock: Arc<dyn Clock>,
     collect_lock: Mutex<()>,
 }
@@ -1442,6 +1444,7 @@ impl std::fmt::Debug for StagingGarbageCollector {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("StagingGarbageCollector")
             .field("config", &self.config)
+            .field("has_family_registry", &self.families.is_some())
             .finish()
     }
 }
@@ -1465,9 +1468,17 @@ impl StagingGarbageCollector {
             store,
             live_roots,
             volume_roots,
+            families: None,
             clock,
             collect_lock: Mutex::new(()),
         })
+    }
+
+    /// Attach a [`FamilyRegistry`] so staging mark protects every active family's `base_image`,
+    /// active profile / hot-set hint blobs, and live non-family snapshots.
+    pub fn with_family_registry(mut self, families: Arc<FamilyRegistry>) -> Self {
+        self.families = Some(families);
+        self
     }
 
     /// Return the active [`StagingGcConfig`].
@@ -1490,6 +1501,9 @@ impl StagingGarbageCollector {
 
         // Gather ONLY committed roots — no pre-upload reservations or MarkLease needed!
         let mut root_ids = self.registry.collect_committed_roots(mark_start_ms);
+        if let Some(families) = &self.families {
+            root_ids.extend(families.global_roots());
+        }
         let live_job_roots = self.live_roots.live_job_roots()?;
         let volume_roots = self.volume_roots.live_volume_roots()?;
 

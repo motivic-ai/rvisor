@@ -18,21 +18,27 @@
 //! backing cache file is evicted or quarantined and recreated with a new `(dev, ino)` or
 //! `total_len`, stale spans are discarded immediately.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io;
 use std::os::unix::fs::{FileExt, MetadataExt};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use rvisor_blob::{BlobClass, BlobError, BlobId, BlobMeta, BlobStore, ExtentTree};
-use rvisor_protocol::JobId;
+use rvisor_blob::{
+    BlobClass, BlobError, BlobId, BlobMeta, BlobStore, DEFAULT_LEAF_SIZE, ExtentSource, ExtentTree,
+    LeafManifest,
+};
+use rvisor_protocol::{JobId, TenantId};
 use rvisor_ring::MemfdRegion;
 
-use crate::cache::PagerCache;
+use crate::cache::{PagerBlobStore, PagerCache};
 use crate::client::PagerClient;
 use crate::error::{ErrorCode, PagerError};
-use crate::profile::BlobProfile;
+use crate::profile::{
+    BlobProfile, BlobProfileKey, BlobProfileRecorder, HotSetHintIndex, LogicalRange, LogicalSpace,
+    ProfileTrigger,
+};
 use crate::proto::PrefetchRange;
 
 /// Default maximum number of cached open read-only blob cache FDs held by [`PagerClientBlobStore`].
@@ -715,6 +721,420 @@ impl BlobStore for PagerCacheBlobStore {
 
     fn list(&self, class: Option<BlobClass>) -> Result<Vec<(BlobId, BlobMeta)>, BlobError> {
         self.cache.store().list(class)
+    }
+}
+
+/// Uploads through [`PagerClientBlobStore::put`] traverse `PagerDaemon`'s uploader, which
+/// automatically computes and persists verified [`LeafManifest`] sidecars on the backing store.
+impl PagerBlobStore for PagerClientBlobStore {}
+
+impl PagerBlobStore for PagerCacheBlobStore {
+    fn get_leaf_manifest_sidecar(&self, id: &BlobId) -> Result<Option<LeafManifest>, BlobError> {
+        self.cache.store().get_leaf_manifest_sidecar(id)
+    }
+
+    fn put_leaf_manifest_sidecar(
+        &self,
+        id: &BlobId,
+        manifest: &LeafManifest,
+    ) -> Result<(), BlobError> {
+        self.cache.store().put_leaf_manifest_sidecar(id, manifest)
+    }
+}
+
+/// Physical blob range read observed on [`ProfileRecordingBlobStore`].
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub struct PhysicalReadRange {
+    pub blob_id: BlobId,
+    pub offset: u64,
+    pub len: u64,
+}
+
+/// Artifacts persisted when finalizing a [`ProfileRecordingBlobStore`] session.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RecordedProfileArtifacts {
+    /// Content-addressed [`BlobId`] of the stored [`BlobProfile`] (`RVBP`,
+    /// `IndexKind::WorkingSetList`).
+    pub profile_blob_id: BlobId,
+    /// Finalized logical first-touch [`BlobProfile`].
+    pub profile: BlobProfile,
+    /// Optional content-addressed [`BlobId`] of the stored contiguous [`HotSetHintIndex`]
+    /// (`RVHS`, `IndexKind::WorkingSetList`).
+    pub hot_set_hint_blob_id: Option<BlobId>,
+    /// Optional materialized contiguous [`HotSetHintIndex`].
+    pub hot_set_hint: Option<HotSetHintIndex>,
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+struct ReverseExtentEntry {
+    blob_offset: u64,
+    len: u64,
+    space: LogicalSpace,
+    logical_offset: u64,
+}
+
+#[derive(Debug)]
+struct ProfileRecordingState {
+    recorder: BlobProfileRecorder,
+    reverse_map: HashMap<BlobId, Vec<ReverseExtentEntry>>,
+    seen_physical: HashSet<PhysicalReadRange>,
+    physical_reads: Vec<PhysicalReadRange>,
+}
+
+impl ProfileRecordingState {
+    fn insert_reverse_entry(&mut self, blob_id: BlobId, entry: ReverseExtentEntry) {
+        if entry.len == 0 {
+            return;
+        }
+        let list = self.reverse_map.entry(blob_id).or_default();
+        list.push(entry);
+        list.sort_unstable_by_key(|e| (e.blob_offset, e.logical_offset, e.len));
+        list.dedup();
+    }
+
+    fn note_physical_read(&mut self, blob_id: BlobId, offset: u64, len: u64) {
+        if len == 0 {
+            return;
+        }
+        let phys = PhysicalReadRange {
+            blob_id,
+            offset,
+            len,
+        };
+        if self.seen_physical.insert(phys) {
+            self.physical_reads.push(phys);
+        }
+        let Some(read_end) = offset.checked_add(len) else {
+            return;
+        };
+        let Some(entries) = self.reverse_map.get(&blob_id) else {
+            return;
+        };
+        for entry in entries {
+            if entry.blob_offset >= read_end {
+                break;
+            }
+            let entry_end = entry.blob_offset.saturating_add(entry.len);
+            if entry_end <= offset {
+                continue;
+            }
+            let ov_start = offset.max(entry.blob_offset);
+            let ov_end = read_end.min(entry_end);
+            if ov_start < ov_end {
+                let logical_offset = entry
+                    .logical_offset
+                    .saturating_add(ov_start - entry.blob_offset);
+                let logical_len = ov_end - ov_start;
+                self.recorder
+                    .record(entry.space, logical_offset, logical_len);
+            }
+        }
+    }
+}
+
+/// [`BlobStore`] wrapper recording first-touch working sets into a tenant-isolated
+/// [`BlobProfile`] (`RVBP`, `IndexKind::WorkingSetList`) and optional contiguous
+/// [`HotSetHintIndex`] (`RVHS`).
+///
+/// Wraps [`PagerClientBlobStore`], [`PagerCacheBlobStore`], or any other [`BlobStore`].
+/// Callers can record touches in two complementary ways:
+/// 1. **Automatic recording on `get` / `get_range`:** register an [`ExtentTree`] (via
+///    [`Self::with_memory_tree`] / [`Self::register_memory_tree`]) and/or filesystem blobs
+///    (via [`Self::with_filesystem_blob`] / [`Self::register_filesystem_blob`]) so every
+///    physical `(blob_id, offset, len)` read maps directly back to its logical
+///    [`LogicalRange`] in strict first-touch order.
+/// 2. **Explicit logical recording:** invoke [`Self::record_memory`], [`Self::record_filesystem`],
+///    or [`Self::record`] directly from page-fault or guest-fs handlers.
+///
+/// Once the capture window closes (for example [`ProfileTrigger::FunctionBootToServed`]),
+/// [`Self::stop_recording`] or any `finish_*` method flips an `AtomicBool` so subsequent reads
+/// bypass the recording lock completely.
+#[derive(Debug)]
+pub struct ProfileRecordingBlobStore<S> {
+    inner: S,
+    recording: AtomicBool,
+    state: Mutex<ProfileRecordingState>,
+}
+
+impl<S> ProfileRecordingBlobStore<S> {
+    /// Wrap `inner` and start recording a [`BlobProfile`] under `(key, trigger)`.
+    pub fn new(inner: S, key: BlobProfileKey, trigger: ProfileTrigger) -> Self {
+        Self {
+            inner,
+            recording: AtomicBool::new(true),
+            state: Mutex::new(ProfileRecordingState {
+                recorder: BlobProfileRecorder::new(key, trigger),
+                reverse_map: HashMap::new(),
+                seen_physical: HashSet::new(),
+                physical_reads: Vec::new(),
+            }),
+        }
+    }
+
+    /// Convenience constructor for serverless function cold-boot profiling
+    /// (`ProfileTrigger::FunctionBootToServed`) scoped strictly to `tenant_id`.
+    pub fn for_function_boot(
+        inner: S,
+        target_blob: BlobId,
+        workload_key: impl Into<String>,
+        tenant_id: TenantId,
+    ) -> Self {
+        Self::new(
+            inner,
+            BlobProfileKey::new(target_blob, workload_key, tenant_id),
+            ProfileTrigger::FunctionBootToServed,
+        )
+    }
+
+    /// Index all `ExtentSource::Blob` runs from `tree` so `get` / `get_range` reads against those
+    /// backing blobs automatically record [`LogicalSpace::Memory`] ranges (builder pattern).
+    pub fn with_memory_tree(self, tree: &ExtentTree) -> Self {
+        self.register_memory_tree(tree);
+        self
+    }
+
+    /// Index all `ExtentSource::Blob` runs from `tree` into the reverse physical-to-logical map.
+    pub fn register_memory_tree(&self, tree: &ExtentTree) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        for run in tree.all_runs() {
+            if let ExtentSource::Blob {
+                blob_id,
+                blob_offset,
+            } = run.source
+            {
+                st.insert_reverse_entry(
+                    blob_id,
+                    ReverseExtentEntry {
+                        blob_offset: u64::from(blob_offset),
+                        len: run.len,
+                        space: LogicalSpace::Memory,
+                        logical_offset: run.guest_offset,
+                    },
+                );
+            }
+        }
+    }
+
+    /// Map reads of `blob_id` (`[0, len)`) to [`LogicalSpace::Filesystem`]`(mount_idx)` starting
+    /// at `logical_offset` (builder pattern).
+    pub fn with_filesystem_blob(
+        self,
+        mount_idx: u32,
+        blob_id: BlobId,
+        logical_offset: u64,
+        len: u64,
+    ) -> Self {
+        self.register_filesystem_blob(mount_idx, blob_id, logical_offset, len);
+        self
+    }
+
+    /// Map reads of `blob_id` (`[0, len)`) to [`LogicalSpace::Filesystem`]`(mount_idx)` starting
+    /// at `logical_offset`.
+    pub fn register_filesystem_blob(
+        &self,
+        mount_idx: u32,
+        blob_id: BlobId,
+        logical_offset: u64,
+        len: u64,
+    ) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.insert_reverse_entry(
+            blob_id,
+            ReverseExtentEntry {
+                blob_offset: 0,
+                len,
+                space: LogicalSpace::Filesystem(mount_idx),
+                logical_offset,
+            },
+        );
+    }
+
+    /// Explicitly record a logical range access while recording is active.
+    pub fn record(&self, space: LogicalSpace, offset: u64, len: u64) -> bool {
+        if !self.recording.load(Ordering::Acquire) {
+            return false;
+        }
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.recording.load(Ordering::Acquire) {
+            return false;
+        }
+        st.recorder.record(space, offset, len)
+    }
+
+    /// Explicitly record a guest memory range touch while recording is active.
+    pub fn record_memory(&self, guest_offset: u64, len: u64) -> bool {
+        self.record(LogicalSpace::Memory, guest_offset, len)
+    }
+
+    /// Explicitly record a filesystem mount range touch while recording is active.
+    pub fn record_filesystem(&self, mount_idx: u32, offset: u64, len: u64) -> bool {
+        self.record(LogicalSpace::Filesystem(mount_idx), offset, len)
+    }
+
+    /// Return `true` while first-touch recording is active.
+    pub fn is_recording(&self) -> bool {
+        self.recording.load(Ordering::Acquire)
+    }
+
+    /// Freeze recording so subsequent reads bypass the recording lock with zero overhead.
+    pub fn stop_recording(&self) {
+        self.recording.store(false, Ordering::Release);
+    }
+
+    /// Resume recording after [`Self::stop_recording`].
+    pub fn resume_recording(&self) {
+        self.recording.store(true, Ordering::Release);
+    }
+
+    /// Snapshot all recorded logical ranges in strict first-touch order.
+    pub fn recorded_ranges(&self) -> Vec<LogicalRange> {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.recorder.ranges().to_vec()
+    }
+
+    /// Snapshot all unique physical `(blob_id, offset, len)` reads observed in first-touch order.
+    pub fn physical_reads(&self) -> Vec<PhysicalReadRange> {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.physical_reads.clone()
+    }
+
+    /// Snapshot the current [`BlobProfile`] without stopping recording.
+    pub fn snapshot_profile(&self) -> BlobProfile {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.recorder.snapshot()
+    }
+
+    /// Stop recording and return the finalized [`BlobProfile`].
+    pub fn finish_profile(&self) -> BlobProfile {
+        self.stop_recording();
+        self.snapshot_profile()
+    }
+
+    /// Borrow the wrapped inner store.
+    pub fn inner(&self) -> &S {
+        &self.inner
+    }
+
+    /// Consume the wrapper and return the underlying store.
+    pub fn into_inner(self) -> S {
+        self.inner
+    }
+}
+
+impl<S: BlobStore> ProfileRecordingBlobStore<S> {
+    /// Stop recording, build the tenant-isolated [`BlobProfile`] (`RVBP`,
+    /// `IndexKind::WorkingSetList`), and write it into the wrapped store.
+    pub fn finish_and_store_profile(&self) -> Result<(BlobId, BlobProfile), PagerError> {
+        self.finish_and_store_profile_to(&self.inner)
+    }
+
+    /// Stop recording, build the tenant-isolated [`BlobProfile`] (`RVBP`,
+    /// `IndexKind::WorkingSetList`), and write it into `dest`.
+    pub fn finish_and_store_profile_to<D: BlobStore + ?Sized>(
+        &self,
+        dest: &D,
+    ) -> Result<(BlobId, BlobProfile), PagerError> {
+        let profile = self.finish_profile();
+        let (profile_blob_id, _) = profile.store_to(dest)?;
+        Ok((profile_blob_id, profile))
+    }
+
+    /// Stop recording, persist the tenant-isolated [`BlobProfile`] (`RVBP`,
+    /// `IndexKind::WorkingSetList`) into `hint_store` (with its verified [`LeafManifest`] sidecar),
+    /// and optionally materialize and store a contiguous [`HotSetHintIndex`] (`RVHS`) packed from
+    /// `tree` up to `max_hot_set_bytes`.
+    pub fn finish_and_store_with_hot_set<H: PagerBlobStore + ?Sized>(
+        &self,
+        hint_store: &H,
+        tree: &ExtentTree,
+        max_hot_set_bytes: usize,
+    ) -> Result<RecordedProfileArtifacts, PagerError> {
+        let profile = self.finish_profile();
+        let env = profile.to_envelope()?;
+        let env_bytes = env.encode()?;
+        let (profile_blob_id, profile_manifest) =
+            LeafManifest::compute(BlobClass::Index, &env_bytes, DEFAULT_LEAF_SIZE)?;
+        hint_store.put(&profile_blob_id, &env_bytes)?;
+        hint_store.put_leaf_manifest_sidecar(&profile_blob_id, &profile_manifest)?;
+
+        let has_memory_ranges = profile
+            .ranges
+            .iter()
+            .any(|r| r.space == LogicalSpace::Memory);
+        let (hot_set_hint_blob_id, hot_set_hint) = if max_hot_set_bytes > 0 && has_memory_ranges {
+            let (hid, hint) = HotSetHintIndex::build_and_store(
+                &self.inner,
+                hint_store,
+                profile.key.target_blob,
+                tree,
+                &profile,
+                max_hot_set_bytes,
+            )?;
+            (Some(hid), Some(hint))
+        } else {
+            (None, None)
+        };
+
+        Ok(RecordedProfileArtifacts {
+            profile_blob_id,
+            profile,
+            hot_set_hint_blob_id,
+            hot_set_hint,
+        })
+    }
+}
+
+impl<S: BlobStore> BlobStore for ProfileRecordingBlobStore<S> {
+    fn put(&self, id: &BlobId, data: &[u8]) -> Result<BlobMeta, BlobError> {
+        self.inner.put(id, data)
+    }
+
+    fn get(&self, id: &BlobId) -> Result<Vec<u8>, BlobError> {
+        let bytes = self.inner.get(id)?;
+        if self.recording.load(Ordering::Acquire) && !bytes.is_empty() {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if self.recording.load(Ordering::Acquire) {
+                st.note_physical_read(*id, 0, bytes.len() as u64);
+            }
+        }
+        Ok(bytes)
+    }
+
+    fn get_range(&self, id: &BlobId, offset: u64, len: usize) -> Result<Vec<u8>, BlobError> {
+        let bytes = self.inner.get_range(id, offset, len)?;
+        if self.recording.load(Ordering::Acquire) && !bytes.is_empty() {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if self.recording.load(Ordering::Acquire) {
+                st.note_physical_read(*id, offset, bytes.len() as u64);
+            }
+        }
+        Ok(bytes)
+    }
+
+    fn head(&self, id: &BlobId) -> Result<Option<BlobMeta>, BlobError> {
+        self.inner.head(id)
+    }
+
+    fn delete(&self, id: &BlobId, expected_version: Option<&str>) -> Result<bool, BlobError> {
+        self.inner.delete(id, expected_version)
+    }
+
+    fn list(&self, class: Option<BlobClass>) -> Result<Vec<(BlobId, BlobMeta)>, BlobError> {
+        self.inner.list(class)
+    }
+}
+
+impl<S: PagerBlobStore> PagerBlobStore for ProfileRecordingBlobStore<S> {
+    fn get_leaf_manifest_sidecar(&self, id: &BlobId) -> Result<Option<LeafManifest>, BlobError> {
+        self.inner.get_leaf_manifest_sidecar(id)
+    }
+
+    fn put_leaf_manifest_sidecar(
+        &self,
+        id: &BlobId,
+        manifest: &LeafManifest,
+    ) -> Result<(), BlobError> {
+        self.inner.put_leaf_manifest_sidecar(id, manifest)
     }
 }
 

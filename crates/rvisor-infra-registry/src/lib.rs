@@ -58,15 +58,15 @@ pub mod uploader;
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use error::{DanglingReason, DanglingRef, RegistryError};
 pub use family::{
-    FamilyCollector, FamilyGcReport, FamilyRecord, FamilyRegistry, LeasedProfileHint,
-    ProfileHintKey, SnapshotLease,
+    FAMILY_STATE_FILE_NAME, FAMILY_STATE_MAGIC, FAMILY_STATE_VERSION, FamilyCollector,
+    FamilyGcReport, FamilyRecord, FamilyRegistry, LeasedProfileHint, ProfileHintKey, SnapshotLease,
 };
 pub use gc::{GarbageCollector, GcConfig, GcReport, MarkResult, verify_reachable_closure};
 pub use http::{HttpRequest, HttpResponse, RegistryHttpHandler, RegistryHttpServer};
 pub use registry::{ManifestRegistry, MarkLease};
 pub use roots::{
-    InMemoryLiveRootSource, InMemoryVolumeRootSource, LiveRootSource, LogClientLiveRootSource,
-    ShardLogLiveRootSource, VolumeRootSource, VolumeRoots,
+    CompositeLiveRootSource, InMemoryLiveRootSource, InMemoryVolumeRootSource, LiveRootSource,
+    LogClientLiveRootSource, ShardLogLiveRootSource, VolumeRootSource, VolumeRoots,
 };
 pub use staging::{
     BlobCollector, CollectionSummary, CondemnOutcome, CondemnPhaseResult, LocalStagingTier,
