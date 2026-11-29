@@ -22,7 +22,7 @@ use std::time::Duration;
 use rvisor_kernel_core::kind::Task;
 use rvisor_kernel_table::{Handle, PrivateOwner, RegisteredThread};
 
-use crate::clock::Deadline;
+use crate::clock::{ClockRebase, Deadline};
 
 /// Maximum single `Condvar::wait_timeout` slice (1 hour) so huge user deadlines
 /// near `u64::MAX` never overflow `std::time::Instant` inside the host stdlib.
@@ -105,6 +105,9 @@ pub(crate) struct TaskWaiter {
     in_interruptible_wait: AtomicBool,
     /// `true` while the owning thread is blocked in [`WaitKind::Short`].
     in_short_wait: AtomicBool,
+    /// `true` while the owning task has parked at a stop-the-world safe point
+    /// (having surrendered `PrivateOwner<Task>` via `park_owner`).
+    parked_for_stop: AtomicBool,
     /// Leaf mutex guarding wait sequence counters (never takes any `LockLevel` lock).
     inner: Mutex<WaiterInner>,
     cvar: Condvar,
@@ -116,6 +119,7 @@ impl TaskWaiter {
             generation: AtomicU32::new(0),
             in_interruptible_wait: AtomicBool::new(false),
             in_short_wait: AtomicBool::new(false),
+            parked_for_stop: AtomicBool::new(false),
             inner: Mutex::new(WaiterInner {
                 event_seq: 0,
                 signal_seq: 0,
@@ -128,6 +132,7 @@ impl TaskWaiter {
     fn bind(&self, generation: u32) {
         self.in_interruptible_wait.store(false, Ordering::Relaxed);
         self.in_short_wait.store(false, Ordering::Relaxed);
+        self.parked_for_stop.store(false, Ordering::Relaxed);
         let mut inner = self.inner.lock().unwrap();
         inner.event_seq = inner.event_seq.wrapping_add(1);
         inner.signal_seq = inner.signal_seq.wrapping_add(1);
@@ -141,6 +146,7 @@ impl TaskWaiter {
             .compare_exchange(generation, 0, Ordering::AcqRel, Ordering::Relaxed)
             .is_ok()
         {
+            self.parked_for_stop.store(false, Ordering::Release);
             let mut inner = self.inner.lock().unwrap();
             inner.event_seq = inner.event_seq.wrapping_add(1);
             self.cvar.notify_all();
@@ -413,6 +419,26 @@ impl TaskWaiterTable {
         .unwrap_or(false)
     }
 
+    /// Record whether `handle` is currently parked at a stop-the-world safe point.
+    #[inline]
+    pub(crate) fn set_parked_for_stop(&self, handle: Handle<Task>, parked: bool) {
+        let _ = self.with_waiter(handle.index, |w| {
+            if w.generation.load(Ordering::Acquire) == handle.generation {
+                w.parked_for_stop.store(parked, Ordering::Release);
+            }
+        });
+    }
+
+    /// Returns `true` if `handle` is currently parked at a stop-the-world safe point.
+    #[inline]
+    pub fn is_parked_for_stop(&self, handle: Handle<Task>) -> bool {
+        self.with_waiter(handle.index, |w| {
+            w.generation.load(Ordering::Acquire) == handle.generation
+                && w.parked_for_stop.load(Ordering::Acquire)
+        })
+        .unwrap_or(false)
+    }
+
     /// Core wait engine shared by `wait_with_ticket` and `sleep_interruptible`.
     ///
     /// Goes offline for quiescence via `thread.go_offline()` (asserting zero
@@ -426,6 +452,7 @@ impl TaskWaiterTable {
         ticket: Option<WaitTicket>,
         kind: WaitKind,
         deadline: Option<Deadline>,
+        clock_rebase: &ClockRebase,
         mut is_stop_requested: impl FnMut() -> bool,
         mut has_deliverable_signal: impl FnMut() -> bool,
     ) -> WaitResult {
@@ -444,6 +471,7 @@ impl TaskWaiterTable {
                 ticket,
                 kind,
                 deadline,
+                clock_rebase,
                 &mut is_stop_requested,
                 &mut has_deliverable_signal,
             )
@@ -460,6 +488,7 @@ impl TaskWaiterTable {
                 ticket,
                 kind,
                 deadline,
+                clock_rebase,
                 &mut is_stop_requested,
                 &mut has_deliverable_signal,
             )
@@ -471,6 +500,7 @@ impl TaskWaiterTable {
         ticket: Option<WaitTicket>,
         kind: WaitKind,
         deadline: Option<Deadline>,
+        clock_rebase: &ClockRebase,
         is_stop_requested: &mut dyn FnMut() -> bool,
         has_deliverable_signal: &mut dyn FnMut() -> bool,
     ) -> WaitResult {
@@ -511,7 +541,7 @@ impl TaskWaiterTable {
             }
 
             if let Some(dl) = deadline {
-                let rem = dl.remaining_nanos();
+                let rem = clock_rebase.remaining_nanos(dl);
                 if rem == 0 {
                     return WaitResult::TimedOut;
                 }

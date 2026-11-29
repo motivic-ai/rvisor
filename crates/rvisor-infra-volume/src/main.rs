@@ -3,6 +3,7 @@
 //! Runnable shared volume metadata service binary (`rvisor-infra-volume`).
 
 use std::env;
+use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -23,7 +24,7 @@ struct CliArgs {
 
 fn print_usage() {
     eprintln!(
-        "Usage: rvisor-infra-volume --listen <host:port|unix:///path> --blob-dir <dir> --state-dir <dir> [--addr-file <path>] [--recall-silence-ms <ms>] [--leader-grace-ms <ms>]"
+        "Usage: rvisor-infra-volume --blob-dir <dir> --state-dir <dir> [--listen <host:port|unix:///path>] [--addr-file <path>] [--recall-silence-ms <ms>] [--leader-grace-ms <ms>]"
     );
 }
 
@@ -85,7 +86,7 @@ fn parse_args(args: &[String]) -> Result<CliArgs, String> {
     }
 
     Ok(CliArgs {
-        listen: listen.ok_or("missing required --listen <host:port|unix:///path>")?,
+        listen: listen.unwrap_or_else(|| "127.0.0.1:0".into()),
         blob_dir: blob_dir.ok_or("missing required --blob-dir <dir>")?,
         state_dir: state_dir.ok_or("missing required --state-dir <dir>")?,
         addr_file,
@@ -128,6 +129,9 @@ fn run() -> Result<(), String> {
             .write_addr_file(addr_file)
             .map_err(|e| format!("failed to write addr file {}: {e}", addr_file.display()))?;
     }
+
+    println!("listening={}", server.bound_addr());
+    let _ = std::io::stdout().flush();
 
     server
         .serve_forever()

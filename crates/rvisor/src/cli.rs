@@ -804,11 +804,13 @@ fn cmd_local_up(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit
         return Ok(EXIT_OK);
     };
 
-    let mut stack = LocalStack::start(&opts).map_err(CliExit::err)?;
+    let shutdown = crate::local::install_termination_flag();
+    let mut stack =
+        LocalStack::start_with_shutdown(&opts, Some(&shutdown)).map_err(CliExit::err)?;
     stack.print_ready_banner();
-    stack
-        .wait_foreground(opts.exit_on_stdin_eof)
-        .map_err(CliExit::err)?;
+    let res = stack.wait_foreground_until(opts.exit_on_stdin_eof, &shutdown);
+    stack.stop();
+    res.map_err(CliExit::err)?;
     Ok(EXIT_OK)
 }
 
