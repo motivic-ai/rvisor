@@ -13,7 +13,7 @@ Talk to this swath in an issue titled `[to:platform-arm64] ...`. Shapes shared w
 | Role | the arm64 warden's default | fallback, `RVISOR_PLATFORM=ptrace` |
 | How a guest syscall is caught | `SECCOMP_RET_TRAP` in a stub process, hand-off over shared memory | `PTRACE_SYSEMU` |
 | `caps().precise_fault_access` | `true` (read, write or execute from `ESR_EL1`) | `false` (`Access::UNKNOWN`; the memory manager infers) |
-| `caps().device_mapping` | `false` | `false` on `main`; `true` once the gpu swath's #364 merges |
+| `caps().device_mapping` | `false` | `true` (the gpu swath's #364) |
 | `caps().cpu_feature_masking`, `native_dirty_tracking` | `false`, `false` | `false`, `false` |
 | `caps().vcpu_thread_movable` | `true` | `true` |
 | FP state carried | FPSIMD, 528 bytes (`DEFAULT_FP_LAYOUT`) | the same |
@@ -28,7 +28,7 @@ Three limits a caller will meet:
 
 - **A guest is told nothing about the CPU.** `AT_HWCAP` and `AT_HWCAP2` are 0 on arm64 (`ElfLoadSpec` in `rvisor-kernel-sys` defaults to 0 and the warden does not set them). glibc and libgcc then take baseline code: no LSE atomics, no AES or SHA instructions. Correct, slower, and a cost any benchmark of a real workload carries. The policy is being defined (roadmap, step 5; issue #407).
 - **SVE state is not carried.** Only the FPSIMD image is saved and restored. What happens to `z`, `p` and `FFR` state on a host that has SVE is not verified; a guest that obeys its auxv does not use SVE today because of the point above.
-- **The host needs a 48-bit user address space.** `ARM64_LAYOUT` puts the stub at `0x7f00_0000_0000` and above. The constructors check only the page size, so a 39-bit host fails later, at the first mapping. Read from the layout; not run on such a host.
+- **The host needs a 48-bit user address space.** `ARM64_LAYOUT` puts the stub at `0x7f00_0000_0000` and above. The constructors check only the page size, so a 39-bit host fails later, when the first address space is created. Read from the layout; not run on such a host.
 
 ### Host (`LinuxHost`, `PortableHost`, `BackingRegistry`)
 
