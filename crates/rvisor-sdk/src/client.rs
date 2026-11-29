@@ -8,6 +8,7 @@ use rvisor_rpc::edge::{
     SandboxRecord, TerminateSandboxRequest,
 };
 
+use crate::console::{AttachOptions, CONSOLE_PROTOCOL, ConsoleSession, SandboxOutput};
 use crate::error::{Error, Result};
 use crate::http::{HttpResponse, HttpTransport, ParsedBaseUrl};
 use crate::json::{JsonObject, JsonValue, parse_json};
@@ -516,6 +517,45 @@ impl Client {
                 .unwrap_or(TerminateOutcome::Delivered);
             Ok(TerminateResponse { job_id: id, status })
         }
+    }
+
+    /// `GET /v1/sandboxes/<shard>:<sequence>/attach`, upgraded to `rvisor-console/1`.
+    ///
+    /// The session owns its own connection. A sandbox without a console or not yet placed
+    /// answers `409`; a server without the route answers `404` or `501`.
+    pub fn attach_console(&self, id: JobId, options: &AttachOptions) -> Result<ConsoleSession> {
+        let path = format!(
+            "/v1/sandboxes/{}/attach?offset={}&kill_on_close={}",
+            format_job_id(id),
+            options.offset,
+            u8::from(options.kill_on_close)
+        );
+        match self.http()?.upgrade(&path, CONSOLE_PROTOCOL)? {
+            Ok(reader) => ConsoleSession::new(reader),
+            Err(resp) => {
+                ensure_success(&path, &resp, &[])?;
+                Err(Error::Protocol(format!(
+                    "HTTP {} instead of switching protocols",
+                    resp.status
+                )))
+            }
+        }
+    }
+
+    /// `GET /v1/sandboxes/<shard>:<sequence>/output?offset=<n>`: what the sandbox wrote, from
+    /// `offset`, while it runs and after it exits for as long as the worker remembers it.
+    pub fn sandbox_output(&self, id: JobId, offset: u64) -> Result<SandboxOutput> {
+        let path = format!("/v1/sandboxes/{}/output?offset={offset}", format_job_id(id));
+        let resp = self.http()?.request("GET", &path, &[], None)?;
+        ensure_success(&path, &resp, &[200])?;
+        let header_u64 = |name: &str| resp.header(name).and_then(|v| v.trim().parse::<u64>().ok());
+        let offset = header_u64("x-rvisor-output-offset").unwrap_or(offset);
+        let next = header_u64("x-rvisor-output-next").unwrap_or(offset + resp.body.len() as u64);
+        Ok(SandboxOutput {
+            offset,
+            next,
+            data: resp.body,
+        })
     }
 
     /// Poll `GET /v1/sandboxes/<id>` until the sandbox reports a terminal exit state

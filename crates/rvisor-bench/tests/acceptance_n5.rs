@@ -132,6 +132,7 @@ fn n5_null_worker_full_protocol_lifecycle() {
                 memory_mib: 128,
             },
             deadline_unix_ms: 4_000_000_000_000,
+            tenant_id: 0,
         }],
     });
     conn.write_all(&batch.encode_frame(2).unwrap()).unwrap();
@@ -209,6 +210,7 @@ fn n5_null_worker_full_protocol_lifecycle() {
             mode: SpawnMode::Clone,
             limits: JobLimits::default(),
             deadline_unix_ms: 4_000_000_000_000,
+            tenant_id: 0,
         }],
     });
     conn.write_all(&refused_batch.encode_frame(6).unwrap())

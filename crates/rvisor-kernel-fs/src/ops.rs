@@ -72,6 +72,22 @@ pub trait ReadinessListener: Send + Sync {
 pub trait GuestMemoryIo: Send + Sync {
     fn copy_in(&self, addr: u64, dst: &mut [u8]) -> Result<(), Errno>;
     fn copy_out(&self, addr: u64, src: &[u8]) -> Result<(), Errno>;
+
+    /// The open file description behind descriptor `fd` of the calling task, for
+    /// parameter blocks that name other descriptors. It stays pinned (a concurrent
+    /// `close` or `dup2` cannot release it) until the ioctl returns.
+    fn pin_fd(&self, _fd: u32) -> Result<CallerFile, Errno> {
+        Err(Errno::EBADF)
+    }
+}
+
+/// What [`GuestMemoryIo::pin_fd`] reports about an open file description.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct CallerFile {
+    pub kind: FileKind,
+    pub flags: OpenFlags,
+    pub backend_id: u64,
+    pub backend_aux: u64,
 }
 
 /// Context passed into every [`FileOps`] dispatch call.
