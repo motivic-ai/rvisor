@@ -2,6 +2,7 @@
 //! handle (`TaskControl`) for `rvisor-warden` and tests.
 //!
 //! # Invariants
+//! - Supports both `ArchKind::Arm64` and `ArchKind::X86_64` guests cleanly.
 //! - Accepts the object-safe [`Platform`] boundary (`&dyn Platform`) and opaque
 //!   [`SpaceId`] / [`VcpuId`] handles alongside [`GuestMm`].
 //! - Marks the host task thread **offline** for quiescence via
@@ -24,7 +25,8 @@ use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_abi::signal::{
     SIG_DFL, SIG_IGN, SIGCONT, SIGKILL, SIGSEGV, SIGSTOP, SIGTERM, SigInfo, SigSet,
 };
-use rvisor_kernel_arch::arm64::{Arm64, FpState, Regs as Arm64Regs, SYSCALL_INSN_LEN};
+use rvisor_kernel_arch::arm64::{Arm64, FpState as Arm64FpState, Regs as Arm64Regs};
+use rvisor_kernel_arch::x86_64::{FpState as X86_64FpState, Regs as X86_64Regs, X86_64};
 use rvisor_kernel_arch::{Arch, ArchKind, Regs as PlatformRegs, SignalFrameLayout};
 use rvisor_kernel_core::kind::{AddressSpace, Task, ThreadGroup};
 use rvisor_kernel_core::{Exit, Platform, PlatformError, SpaceId, VcpuId};
@@ -32,9 +34,13 @@ use rvisor_kernel_mm::FaultError;
 use rvisor_kernel_table::{DeferredList, Handle, PrivateOwner, RegisteredThread, held_lock_count};
 use rvisor_kernel_task::{DeferredAction, SignalDisposition, TaskTables, WaitKind, WaitResult};
 
+use crate::arch_regs::{
+    load_x86_64_fp_state, load_x86_64_general_regs, store_x86_64_fp_state,
+    store_x86_64_general_regs, syscall_insn_len,
+};
 use crate::signal::{
-    SignalDeliveryResult, arm_syscall_restart, decode_group_exit_status, deliver_pending_signals,
-    encode_signal_exit_status, restart_record_matches,
+    SignalDeliveryResult, arm_syscall_restart_for_arch, decode_group_exit_status,
+    deliver_pending_signals, encode_signal_exit_status, restart_record_matches,
 };
 use crate::{
     GuestMm, RestartKind, SyscallArgs, SyscallCtx, SyscallOutcome, dispatch_syscall_arm64,
@@ -138,6 +144,17 @@ pub trait RunLoopHooks {
     ) {
     }
 
+    /// Invoked right before dispatching an x86-64 guest syscall with native
+    /// [`X86_64Regs`] (in addition to [`Self::on_syscall_enter`]).
+    fn on_x86_64_syscall_enter(
+        &mut self,
+        _nr: u64,
+        _args: &SyscallArgs,
+        _regs: &X86_64Regs,
+        _bypass_seccomp: bool,
+    ) {
+    }
+
     /// Invoked right after a syscall handler returns its [`SyscallOutcome`].
     fn on_syscall_exit(&mut self, _nr: u64, _outcome: SyscallOutcome) {}
 
@@ -148,6 +165,16 @@ pub trait RunLoopHooks {
         _signo: i32,
         _layout: &SignalFrameLayout,
         _handler_regs: &Arm64Regs,
+    ) {
+    }
+
+    /// Invoked right after a caught signal handler frame is delivered to an x86-64
+    /// guest with native [`X86_64Regs`] (in addition to [`Self::on_signal_delivered`]).
+    fn on_x86_64_signal_delivered(
+        &mut self,
+        _signo: i32,
+        _layout: &SignalFrameLayout,
+        _handler_regs: &X86_64Regs,
     ) {
     }
 
@@ -352,6 +379,7 @@ pub fn run_task_loop_with_hooks<H: RunLoopHooks>(
     hooks: &mut H,
 ) -> Result<RunLoopOutcome, RunLoopError> {
     let guest_arch = platform.caps().arch;
+    let insn_len = syscall_insn_len(guest_arch);
     let mut stats = RunLoopStats::default();
 
     // Load any initial or restored FP/SIMD state from the task's `TaskFpState`
@@ -389,18 +417,18 @@ pub fn run_task_loop_with_hooks<H: RunLoopHooks>(
         // 3. Deliver any pending unblocked signal before entering guest execution.
         //
         // When unparking from a transparent `RestartKind::StopTheWorld` unwind
-        // with the PC still positioned on the rewound `svc #0` instruction (and
-        // no uncatchable `SIGKILL` pending), let the rewound syscall re-enter
-        // BEFORE delivering non-fatal caught signals. That way a syscall like
-        // `nanosleep` immediately observes the pending signal, writes `rem`,
-        // and returns `-EINTR` cleanly per Linux `nanosleep(2)` instead of
-        // restarting after the handler returns.
+        // with the PC/RIP still positioned on the rewound syscall instruction
+        // (and no uncatchable `SIGKILL` pending), let the rewound syscall
+        // re-enter BEFORE delivering non-fatal caught signals. That way a
+        // syscall like `nanosleep` immediately observes the pending signal,
+        // writes `rem`, and returns `-EINTR` cleanly per Linux `nanosleep(2)`
+        // instead of restarting after the handler returns.
         let defer_signals_for_stw_restart = {
             let rec = tasks.restart_record(&owner);
             let cur_pc = tasks.general_regs(&owner).pc;
             rec.is_active()
                 && rec.kind() == rvisor_kernel_task::RestartKind::StopTheWorld
-                && cur_pc == rec.pinned_aux.wrapping_sub(SYSCALL_INSN_LEN)
+                && cur_pc == rec.pinned_aux.wrapping_sub(insn_len)
                 && !tasks.pending_signals(&owner, thread).contains(SIGKILL)
         };
         if !defer_signals_for_stw_restart {
@@ -420,8 +448,9 @@ pub fn run_task_loop_with_hooks<H: RunLoopHooks>(
                         stats.signals_delivered += 1;
                         // Signal handler enters with clean default FP/SIMD state.
                         sync_fp_to_platform(platform, vcpu, tasks, &owner)?;
-                        let (handler_regs, _) = tasks.load_regs(&owner);
-                        hooks.on_signal_delivered(signo, &layout, &handler_regs);
+                        notify_signal_delivered_hooks(
+                            hooks, guest_arch, tasks, &owner, signo, &layout,
+                        );
                     }
                     SignalDeliveryResult::Terminated { signo, core_dump } => {
                         drain_task_deferred_with_hooks(
@@ -465,35 +494,73 @@ pub fn run_task_loop_with_hooks<H: RunLoopHooks>(
 
         // 5. Run guest code while marked OFFLINE for quiescence (retaining PrivateOwner!).
         //    Only general registers cross `Platform::run`; FP state stays lazy on the vCPU.
-        let mut regs = tasks.general_regs(&owner).to_arch();
-        let mut plat_regs = arm64_to_platform_regs(regs);
         debug_assert_eq!(
             held_lock_count(),
             0,
             "task thread must hold zero kernel locks before entering Platform::run"
         );
-        let exit = thread.while_offline(|| platform.run(vcpu, space, &mut plat_regs))?;
-        apply_platform_to_arm64_regs(&mut regs, &plat_regs);
-        tasks.store_general_regs(&mut owner, regs);
+        let exit = match guest_arch {
+            ArchKind::Arm64 => {
+                let mut regs = tasks.general_regs(&owner).to_arch();
+                let mut plat_regs = arm64_to_platform_regs(regs);
+                let exit = thread.while_offline(|| platform.run(vcpu, space, &mut plat_regs))?;
+                apply_platform_to_arm64_regs(&mut regs, &plat_regs);
+                tasks.store_general_regs(&mut owner, regs);
+                exit
+            }
+            ArchKind::X86_64 => {
+                let regs = load_x86_64_general_regs(tasks, &owner);
+                let mut plat_regs = x86_64_to_platform_regs(regs);
+                let exit = thread.while_offline(|| platform.run(vcpu, space, &mut plat_regs))?;
+                let out_regs = platform_to_x86_64_regs(&plat_regs);
+                store_x86_64_general_regs(tasks, &mut owner, out_regs);
+                exit
+            }
+        };
 
         // 6. Handle the platform exit reason.
         match exit {
             Exit::Syscall => {
                 stats.syscalls += 1;
-                tasks.general_regs_mut(&mut owner).save_orig_x0();
 
-                let nr = Arm64::syscall_nr(&regs);
-                let args = SyscallArgs {
-                    args: Arm64::syscall_args(&regs),
+                let (nr, args, orig_arg0, post_svc_pc, bypass_seccomp) = match guest_arch {
+                    ArchKind::Arm64 => {
+                        tasks.general_regs_mut(&mut owner).save_orig_x0();
+                        let regs = tasks.general_regs(&owner).to_arch();
+                        let nr = Arm64::syscall_nr(&regs);
+                        let args = SyscallArgs {
+                            args: Arm64::syscall_args(&regs),
+                        };
+                        let orig_arg0 = regs.pt.x[0];
+                        let post_svc_pc = regs.pt.pc;
+                        let bypass_seccomp = {
+                            let rec = tasks.restart_record(&owner);
+                            restart_record_matches(rec, nr, post_svc_pc) && rec.bypass_seccomp()
+                        };
+                        hooks.on_syscall_enter(nr, &args, &regs, bypass_seccomp);
+                        (nr, args, orig_arg0, post_svc_pc, bypass_seccomp)
+                    }
+                    ArchKind::X86_64 => {
+                        // On x86-64, `Platform::run` returning `Exit::Syscall` guarantees
+                        // `orig_rax` already holds the syscall number (stored in `orig_x0`).
+                        let x86_regs = load_x86_64_general_regs(tasks, &owner);
+                        let nr = X86_64::syscall_nr(&x86_regs);
+                        let args = SyscallArgs {
+                            args: X86_64::syscall_args(&x86_regs),
+                        };
+                        let orig_arg0 = x86_regs.rdi;
+                        let post_svc_pc = x86_regs.rip;
+                        let bypass_seccomp = {
+                            let rec = tasks.restart_record(&owner);
+                            restart_record_matches(rec, nr, post_svc_pc) && rec.bypass_seccomp()
+                        };
+                        let compat_regs = tasks.general_regs(&owner).to_arch();
+                        hooks.on_syscall_enter(nr, &args, &compat_regs, bypass_seccomp);
+                        hooks.on_x86_64_syscall_enter(nr, &args, &x86_regs, bypass_seccomp);
+                        (nr, args, orig_arg0, post_svc_pc, bypass_seccomp)
+                    }
                 };
-                let orig_arg0 = regs.pt.x[0];
-                let post_svc_pc = regs.pt.pc;
-
-                let bypass_seccomp = {
-                    let rec = tasks.restart_record(&owner);
-                    restart_record_matches(rec, nr, post_svc_pc) && rec.bypass_seccomp()
-                };
-                hooks.on_syscall_enter(nr, &args, &regs, bypass_seccomp);
+                let _ = bypass_seccomp;
 
                 // Move the task's table-backed deferred list into the syscall context so
                 // both pre-existing and newly queued deferred work drains on syscall exit.
@@ -502,6 +569,7 @@ pub fn run_task_loop_with_hooks<H: RunLoopHooks>(
                     DeferredList::new(),
                 );
 
+                let nr_usize = usize::try_from(nr).unwrap_or(usize::MAX);
                 let (outcome, fp_restored) = {
                     let mut ctx = SyscallCtx {
                         mm,
@@ -516,8 +584,8 @@ pub fn run_task_loop_with_hooks<H: RunLoopHooks>(
                         fp_restored: false,
                     };
                     let outcome = match guest_arch {
-                        ArchKind::Arm64 => dispatch_syscall_arm64(nr as usize, &mut ctx, &args),
-                        ArchKind::X86_64 => dispatch_syscall_x86_64(nr as usize, &mut ctx, &args),
+                        ArchKind::Arm64 => dispatch_syscall_arm64(nr_usize, &mut ctx, &args),
+                        ArchKind::X86_64 => dispatch_syscall_x86_64(nr_usize, &mut ctx, &args),
                     };
                     (outcome, ctx.fp_restored)
                 };
@@ -534,18 +602,18 @@ pub fn run_task_loop_with_hooks<H: RunLoopHooks>(
                         if restart_record_matches(rec, nr, post_svc_pc) {
                             rec.clear();
                         }
-                        tasks.general_regs_mut(&mut owner).x[0] = val;
+                        set_syscall_return(guest_arch, tasks, &mut owner, val);
                     }
                     SyscallOutcome::Error(errno) => {
                         let rec = tasks.restart_record_mut(&mut owner);
                         if restart_record_matches(rec, nr, post_svc_pc) {
                             rec.clear();
                         }
-                        tasks.general_regs_mut(&mut owner).x[0] = errno.to_syscall_ret();
+                        set_syscall_return(guest_arch, tasks, &mut owner, errno.to_syscall_ret());
                     }
                     SyscallOutcome::NoWriteReturn => {
-                        // Intentionally preserve restored `x0` (`rt_sigreturn`) and keep any
-                        // outer interrupted syscall's `RestartRecord` intact. Only push
+                        // Intentionally preserve restored `x0`/`rax` (`rt_sigreturn`) and keep
+                        // any outer interrupted syscall's `RestartRecord` intact. Only push
                         // `TaskFpState` onto the live vCPU when `rt_sigreturn` actually
                         // parsed and restored FP state (a faulting `rt_sigreturn` leaves live
                         // vCPU FP untouched for any `SA_ONSTACK` `SIGSEGV` handler!).
@@ -572,7 +640,12 @@ pub fn run_task_loop_with_hooks<H: RunLoopHooks>(
                         });
                     }
                     SyscallOutcome::Restart(RestartKind::StopTheWorld) => {
-                        arm_syscall_restart(tasks, &mut owner, RestartKind::StopTheWorld);
+                        arm_syscall_restart_for_arch(
+                            guest_arch,
+                            tasks,
+                            &mut owner,
+                            RestartKind::StopTheWorld,
+                        );
                         sync_fp_from_platform(platform, vcpu, tasks, &mut owner)?;
                         let (returned_owner, parked) = tasks.park_if_stop_requested(owner, thread);
                         owner = returned_owner;
@@ -599,8 +672,9 @@ pub fn run_task_loop_with_hooks<H: RunLoopHooks>(
                             SignalDeliveryResult::DeliveredHandler { signo, layout } => {
                                 stats.signals_delivered += 1;
                                 sync_fp_to_platform(platform, vcpu, tasks, &owner)?;
-                                let (handler_regs, _) = tasks.load_regs(&owner);
-                                hooks.on_signal_delivered(signo, &layout, &handler_regs);
+                                notify_signal_delivered_hooks(
+                                    hooks, guest_arch, tasks, &owner, signo, &layout,
+                                );
                             }
                             SignalDeliveryResult::Terminated { signo, core_dump } => {
                                 thread.quiesce();
@@ -679,8 +753,40 @@ pub fn run_task_loop_with_hooks<H: RunLoopHooks>(
     }
 }
 
-/// Pull live arm64 FP/SIMD state from `vcpu` into `TaskFpState` when the
-/// platform advertises a 528-byte arm64 FPSIMD state buffer.
+#[inline]
+fn set_syscall_return(
+    arch: ArchKind,
+    tasks: &TaskTables,
+    owner: &mut PrivateOwner<Task>,
+    val: u64,
+) {
+    match arch {
+        ArchKind::Arm64 | ArchKind::X86_64 => {
+            // `x[0]` stores `x0` on arm64 and `rax` on x86-64.
+            tasks.general_regs_mut(owner).x[0] = val;
+        }
+    }
+}
+
+#[inline]
+fn notify_signal_delivered_hooks<H: RunLoopHooks>(
+    hooks: &mut H,
+    guest_arch: ArchKind,
+    tasks: &TaskTables,
+    owner: &PrivateOwner<Task>,
+    signo: i32,
+    layout: &SignalFrameLayout,
+) {
+    let compat_regs = tasks.general_regs(owner).to_arch();
+    hooks.on_signal_delivered(signo, layout, &compat_regs);
+    if guest_arch == ArchKind::X86_64 {
+        let x86_regs = load_x86_64_general_regs(tasks, owner);
+        hooks.on_x86_64_signal_delivered(signo, layout, &x86_regs);
+    }
+}
+
+/// Pull live FP/SIMD state from `vcpu` into `TaskFpState` using the platform's
+/// architecture-native layout (528-byte arm64 FPSIMD or 512-byte x86-64 FXSAVE).
 #[inline]
 fn sync_fp_from_platform(
     platform: &dyn Platform,
@@ -688,16 +794,28 @@ fn sync_fp_from_platform(
     tasks: &TaskTables,
     owner: &mut PrivateOwner<Task>,
 ) -> Result<(), PlatformError> {
-    if platform.caps().fp_state.size as usize == FpState::SIZE {
-        let mut buf = [0u8; FpState::SIZE];
-        platform.get_fp_state(vcpu, &mut buf)?;
-        tasks.store_fp_state(owner, FpState::from_le_bytes(&buf));
+    let caps = platform.caps();
+    match caps.arch {
+        ArchKind::Arm64 => {
+            if caps.fp_state.size as usize == Arm64FpState::SIZE {
+                let mut buf = [0u8; Arm64FpState::SIZE];
+                platform.get_fp_state(vcpu, &mut buf)?;
+                tasks.store_fp_state(owner, Arm64FpState::from_le_bytes(&buf));
+            }
+        }
+        ArchKind::X86_64 => {
+            if caps.fp_state.size as usize == X86_64FpState::FXSAVE_SIZE {
+                let mut buf = [0u8; X86_64FpState::FXSAVE_SIZE];
+                platform.get_fp_state(vcpu, &mut buf)?;
+                store_x86_64_fp_state(tasks, owner, X86_64FpState::from_le_bytes(&buf));
+            }
+        }
     }
     Ok(())
 }
 
-/// Push `TaskFpState` onto `vcpu` when the platform advertises a 528-byte
-/// arm64 FPSIMD state buffer.
+/// Push `TaskFpState` onto `vcpu` using the platform's architecture-native
+/// layout (528-byte arm64 FPSIMD or 512-byte x86-64 FXSAVE).
 #[inline]
 fn sync_fp_to_platform(
     platform: &dyn Platform,
@@ -705,9 +823,20 @@ fn sync_fp_to_platform(
     tasks: &TaskTables,
     owner: &PrivateOwner<Task>,
 ) -> Result<(), PlatformError> {
-    if platform.caps().fp_state.size as usize == FpState::SIZE {
-        let fp = tasks.fp_state(owner).to_arch();
-        platform.set_fp_state(vcpu, &fp.to_le_bytes())?;
+    let caps = platform.caps();
+    match caps.arch {
+        ArchKind::Arm64 => {
+            if caps.fp_state.size as usize == Arm64FpState::SIZE {
+                let fp = tasks.fp_state(owner).to_arch();
+                platform.set_fp_state(vcpu, &fp.to_le_bytes())?;
+            }
+        }
+        ArchKind::X86_64 => {
+            if caps.fp_state.size as usize == X86_64FpState::FXSAVE_SIZE {
+                let fp = load_x86_64_fp_state(tasks, owner);
+                platform.set_fp_state(vcpu, &fp.to_le_bytes())?;
+            }
+        }
     }
     Ok(())
 }
@@ -724,11 +853,23 @@ fn apply_platform_to_arm64_regs(dst: &mut Arm64Regs, src: &PlatformRegs) {
     *dst = *src;
 }
 
+#[cfg(not(target_arch = "x86_64"))]
+#[inline]
+fn x86_64_to_platform_regs(regs: X86_64Regs) -> PlatformRegs {
+    crate::arch_regs::x86_64_to_task_general_regs(regs).to_arch()
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+#[inline]
+fn platform_to_x86_64_regs(src: &PlatformRegs) -> X86_64Regs {
+    let g = rvisor_kernel_task::TaskGeneralRegs::from_arch(*src);
+    crate::arch_regs::task_general_regs_to_x86_64(&g)
+}
+
 /// On x86-64 hosts, `Platform::run` exchanges `x86_64::UserRegs` (`ActiveArch::Regs`)
-/// while Gate G1 `rvisor-kernel-task` stores arm64 `TaskGeneralRegs`. Project the
+/// while portable arm64 mock platforms store arm64 `TaskGeneralRegs`. Project the
 /// syscall / control registers cleanly across the boundary so portable arm64 mock
-/// platforms run identically on x86-64 hosts until x86-64 guest support lands in
-/// `rvisor-kernel-task`.
+/// platforms run identically on x86-64 hosts.
 #[cfg(target_arch = "x86_64")]
 #[inline]
 fn arm64_to_platform_regs(regs: Arm64Regs) -> PlatformRegs {
@@ -769,6 +910,18 @@ fn apply_platform_to_arm64_regs(dst: &mut Arm64Regs, src: &PlatformRegs) {
     dst.pt.pstate = src.eflags;
     dst.tpidr_el0 = src.fs_base;
     dst.orig_x0 = src.gs_base;
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn x86_64_to_platform_regs(regs: X86_64Regs) -> PlatformRegs {
+    regs
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn platform_to_x86_64_regs(src: &PlatformRegs) -> X86_64Regs {
+    *src
 }
 
 fn drain_deferred_list_with_hooks<H: RunLoopHooks>(
