@@ -40,6 +40,26 @@ impl JobKind {
 }
 
 /// What isolates a job on its worker. One byte of the create record.
+///
+/// # Rollout rule for a new value
+///
+/// A new value is written under the unchanged [`crate::RECORD_VERSION`], and a build that does
+/// not know it refuses the whole record on decode. Nothing negotiates a record, so the order of
+/// the upgrade is the operator's to keep:
+///
+/// - **Log first, and no way back.** Every voter of every log group runs a build that knows the
+///   value before the first create that carries it, and no write-ahead log holding such a record
+///   is afterwards opened by an older build. An older replica does not stop: it answers the
+///   committed record with an item error while the others create the job, so job tables and
+///   sequence counters differ between replicas, and an older leader later hands out a `JobId`
+///   that is already taken.
+/// - **Then the API** that admits the value, which is what writes the first such record.
+/// - **Workers in any order.** The runtime reaches a worker as a spawn source that exists only
+///   from a wire version ([`crate::SPAWN_BARE_PROTOCOL_VERSION`] for `Bare`), and the scheduler
+///   places such a job only on a worker whose session negotiated that version. Until one with
+///   room has joined, the job stays pending.
+///
+/// `Bare` (value 1) is the first value added this way.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
 #[repr(u8)]
 pub enum JobRuntime {

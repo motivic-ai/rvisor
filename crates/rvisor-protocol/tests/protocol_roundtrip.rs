@@ -2,17 +2,17 @@
 
 use rvisor_protocol::{
     AdmitDecision, AffinityHint, Attempt, BlobClass, BlobId, BlobTag, CancelRequest,
-    CancelResponse, CancelStatus, CreateFlags, CreateMode, DrainRequest, DrainResponse, ExitReason,
-    ExitRecord, ExitReport, FrameHeader, HashAlgorithm, HostArch, HostProbe, JobCreateRequest,
-    JobId, JobKind, JobLimits, JobRuntime, JobTier, JoinRequest, JoinResponse, LeaderTerm,
-    LeaseTerm, MAX_FRAME_PAYLOAD_LEN, MIN_SUPPORTED_PROTOCOL_VERSION, MIN_SUPPORTED_RECORD_VERSION,
-    PROTOCOL_VERSION, PlacementEpoch, PlacementKind, PlacementRecord, PreemptionOutcome,
-    RECORD_VERSION, ReadyOutcome, RefusalReason, SnapshotMode, SnapshotParts, SpawnAdmitReply,
-    SpawnBatch, SpawnItem, SpawnMode, SpawnReadyEvent, SpawnSource, TerminateRequest,
-    TerminateResponse, TerminateStatus, WardenControlMessage, WardenSnapshot,
-    WardenSnapshotCommitted, WardenStartColdBoot, WardenStartFromManifest, WardenStatus,
-    WardenTerminate, WireError, WorkerMessage, is_supported_record_version, is_supported_version,
-    negotiate_protocol_version,
+    CancelResponse, CancelStatus, CreateFlags, CreateMode, DEFAULT_FRAME_VERSION, DrainRequest,
+    DrainResponse, ExitReason, ExitRecord, ExitReport, FrameHeader, HashAlgorithm, HostArch,
+    HostProbe, JobCreateRequest, JobId, JobKind, JobLimits, JobRuntime, JobTier, JoinRequest,
+    JoinResponse, LeaderTerm, LeaseTerm, MAX_FRAME_PAYLOAD_LEN, MIN_SUPPORTED_PROTOCOL_VERSION,
+    MIN_SUPPORTED_RECORD_VERSION, PROTOCOL_VERSION, PlacementEpoch, PlacementKind, PlacementRecord,
+    PreemptionOutcome, RECORD_VERSION, ReadyOutcome, RefusalReason, SPAWN_BARE_PROTOCOL_VERSION,
+    SnapshotMode, SnapshotParts, SpawnAdmitReply, SpawnBatch, SpawnItem, SpawnMode,
+    SpawnReadyEvent, SpawnSource, TerminateRequest, TerminateResponse, TerminateStatus,
+    WardenControlMessage, WardenSnapshot, WardenSnapshotCommitted, WardenStartColdBoot,
+    WardenStartFromManifest, WardenStatus, WardenTerminate, WireError, WorkerMessage,
+    is_supported_record_version, is_supported_version, negotiate_protocol_version,
 };
 
 #[test]
@@ -204,6 +204,48 @@ fn placement_and_exit_records_fixed_64_bytes() {
     assert_eq!(ExitRecord::decode(&e_bytes).unwrap(), e);
 }
 
+/// Raising `PROTOCOL_VERSION` must not change a frame built without naming a version: a peer one
+/// version behind reads those before, or without, any negotiation.
+#[test]
+fn default_frames_stay_one_version_behind() {
+    assert_eq!(DEFAULT_FRAME_VERSION, PROTOCOL_VERSION - 1);
+    let previous_build_reads = |frame: &[u8]| {
+        let version = u16::from_le_bytes([frame[4], frame[5]]);
+        (MIN_SUPPORTED_PROTOCOL_VERSION..PROTOCOL_VERSION).contains(&version)
+    };
+
+    let terminate = WorkerMessage::TerminateRequest(TerminateRequest {
+        leader_term: LeaderTerm(1),
+        lease_term: LeaseTerm(2),
+        job_id: JobId::new(1, 3),
+        epoch: PlacementEpoch(1),
+        grace_ms: 4,
+    });
+    let frame = terminate.encode_frame(7).unwrap();
+    assert_eq!(
+        frame,
+        terminate
+            .encode_frame_with_version(DEFAULT_FRAME_VERSION, 7)
+            .unwrap()
+    );
+    assert!(previous_build_reads(&frame));
+    assert!(!previous_build_reads(
+        &terminate
+            .encode_frame_with_version(PROTOCOL_VERSION, 7)
+            .unwrap()
+    ));
+
+    let ready = WardenControlMessage::Ready;
+    let frame = ready.encode_frame(7).unwrap();
+    assert_eq!(
+        frame,
+        ready
+            .encode_frame_with_version(DEFAULT_FRAME_VERSION, 7)
+            .unwrap()
+    );
+    assert!(previous_build_reads(&frame));
+}
+
 #[test]
 fn spawn_source_bare_has_its_own_wire_tag() {
     let item = SpawnItem {
@@ -226,11 +268,30 @@ fn spawn_source_bare_has_its_own_wire_tag() {
         lease_term: LeaseTerm(1),
         items: vec![item],
     });
-    let frame = batch.encode_frame(1).unwrap();
+    let frame = batch.encode_frame_with_version(3, 1).unwrap();
     // Header, two terms, count, request id, job id, attempt, epoch, then the source tag.
     let tag_at = FrameHeader::WIRE_LEN + 8 + 8 + 4 + 16 + 10 + 4 + 8;
     assert_eq!(frame[tag_at], 2);
     assert_eq!(WorkerMessage::decode_frame(&frame).unwrap().1, batch);
+
+    // The tag exists from version 3: no older frame is built with it or read with it.
+    assert_eq!(SPAWN_BARE_PROTOCOL_VERSION, 3);
+    assert_eq!(batch.encode_frame(1), Err(WireError::UnsupportedVersion(2)));
+    for version in [1, 2] {
+        assert_eq!(
+            batch.encode_frame_with_version(version, 1),
+            Err(WireError::UnsupportedVersion(version))
+        );
+        let mut older = frame.clone();
+        older[4..6].copy_from_slice(&version.to_le_bytes());
+        assert_eq!(
+            WorkerMessage::decode_frame(&older),
+            Err(WireError::InvalidDiscriminant {
+                field: "spawn_item.source",
+                value: 2
+            })
+        );
+    }
     let mut unknown = frame.clone();
     unknown[tag_at] = 3;
     assert_eq!(
@@ -565,8 +626,9 @@ fn protocol_v2_messages_round_trip_and_v1_rejects_v2_only_messages() {
         SnapshotStatus, TelemetryBatch,
     };
 
-    assert_eq!(PROTOCOL_VERSION, 2);
+    assert_eq!(PROTOCOL_VERSION, 3);
     assert_eq!(MIN_SUPPORTED_PROTOCOL_VERSION, 1);
+    assert_eq!(negotiate_protocol_version(1, 3), Some(3));
     assert_eq!(negotiate_protocol_version(1, 1), Some(1));
     assert_eq!(negotiate_protocol_version(1, 2), Some(2));
     assert_eq!(negotiate_protocol_version(2, 2), Some(2));

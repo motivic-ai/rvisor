@@ -20,8 +20,10 @@ use rvisor_protocol::{
 };
 
 const JOURNAL_MAGIC: [u8; 4] = *b"RVWJ";
+/// Version 3 ends each active job with its runtime byte. It is written only while a bare job
+/// is active, so a worker without one keeps a journal the previous build still loads.
 const JOURNAL_VERSION: u16 = 3;
-/// Version 2 lacks the runtime byte of an active job; its jobs are all `rvisor`.
+/// Version 2 has no runtime byte; its jobs are all `rvisor`.
 const JOURNAL_VERSION_NO_RUNTIME: u16 = 2;
 const JOURNAL_FILENAME: &str = "worker-journal.bin";
 
@@ -177,6 +179,15 @@ pub fn read_exit_journal(path: &Path) -> Option<ExitRecord> {
 }
 
 fn encode_journal(data: &JournalData) -> io::Result<Vec<u8>> {
+    let version = if data
+        .active_jobs
+        .iter()
+        .all(|s| s.runtime == JobRuntime::Rvisor)
+    {
+        JOURNAL_VERSION_NO_RUNTIME
+    } else {
+        JOURNAL_VERSION
+    };
     let mut payload = Vec::with_capacity(256);
     payload.extend_from_slice(&data.highest_leader_term.0.to_le_bytes());
 
@@ -203,7 +214,9 @@ fn encode_journal(data: &JournalData) -> io::Result<Vec<u8>> {
         payload.extend_from_slice(&s.deadline_unix_ms.to_le_bytes());
         put_path(&mut payload, &s.control_socket_path)?;
         put_path(&mut payload, &s.exit_journal_path)?;
-        payload.push(s.runtime as u8);
+        if version == JOURNAL_VERSION {
+            payload.push(s.runtime as u8);
+        }
     }
 
     let completed_len = u32::try_from(data.completed_requests.len())
@@ -233,7 +246,7 @@ fn encode_journal(data: &JournalData) -> io::Result<Vec<u8>> {
     let checksum = crc32_ieee(&payload);
     let mut out = Vec::with_capacity(12 + payload.len());
     out.extend_from_slice(&JOURNAL_MAGIC);
-    out.extend_from_slice(&JOURNAL_VERSION.to_le_bytes());
+    out.extend_from_slice(&version.to_le_bytes());
     out.extend_from_slice(&0u16.to_le_bytes());
     out.extend_from_slice(&checksum.to_le_bytes());
     out.extend_from_slice(&payload);
@@ -565,6 +578,19 @@ mod tests {
 
         store.save(&sample).unwrap();
         assert_eq!(store.load().unwrap(), sample);
+        let raw = fs::read(tmp.0.join(JOURNAL_FILENAME)).unwrap();
+        assert_eq!(raw[4..6], JOURNAL_VERSION.to_le_bytes());
+
+        // With no bare job active the journal is the previous version, byte for byte
+        // what a build without the runtime byte wrote, and its jobs load as `rvisor`.
+        let mut sandboxes = sample.clone();
+        sandboxes.active_jobs[0].runtime = JobRuntime::Rvisor;
+        store.save(&sandboxes).unwrap();
+        let v2 = fs::read(tmp.0.join(JOURNAL_FILENAME)).unwrap();
+        assert_eq!(v2[4..6], JOURNAL_VERSION_NO_RUNTIME.to_le_bytes());
+        assert_eq!(v2.len() + 1, raw.len());
+        assert_eq!(store.load().unwrap(), sandboxes);
+        store.save(&sample).unwrap();
 
         // Corrupt a payload byte and confirm CRC detection rejects it.
         let mut raw = fs::read(tmp.0.join(JOURNAL_FILENAME)).unwrap();

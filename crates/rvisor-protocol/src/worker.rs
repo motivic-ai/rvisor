@@ -7,7 +7,8 @@ use crate::ids::{
 };
 use crate::records::ExitRecord;
 use crate::{
-    FRAME_MAGIC, MAX_FRAME_PAYLOAD_LEN, PROTOCOL_VERSION, WireError, is_supported_version,
+    DEFAULT_FRAME_VERSION, FRAME_MAGIC, MAX_FRAME_PAYLOAD_LEN, SPAWN_BARE_PROTOCOL_VERSION,
+    WireError, is_supported_version,
 };
 
 /// Fixed 20-byte frame header preceding every binary protocol message.
@@ -133,6 +134,7 @@ pub enum SpawnSource {
     ColdBoot { spec: BlobId },
     /// Run a [`crate::JobRuntime::Bare`] job: the spec index blob is a cold-boot spec whose image
     /// is a data blob holding the executable, started directly by the worker with no warden.
+    /// On the wire from [`SPAWN_BARE_PROTOCOL_VERSION`]; an older frame cannot carry it.
     Bare { spec: BlobId },
 }
 
@@ -534,9 +536,9 @@ impl WorkerMessage {
     const MSG_SNAPSHOT_REQ: u16 = 17;
     const MSG_SNAPSHOT_RESP: u16 = 18;
 
-    /// Encode this message with a versioned [`FrameHeader`] at [`PROTOCOL_VERSION`].
+    /// Encode this message with a versioned [`FrameHeader`] at [`DEFAULT_FRAME_VERSION`].
     pub fn encode_frame(&self, correlation_id: u64) -> Result<Vec<u8>, WireError> {
-        self.encode_frame_with_version(PROTOCOL_VERSION, correlation_id)
+        self.encode_frame_with_version(DEFAULT_FRAME_VERSION, correlation_id)
     }
 
     /// Encode this message with an explicit supported wire protocol `version`.
@@ -602,6 +604,9 @@ impl WorkerMessage {
                             payload.extend_from_slice(&spec.to_bytes());
                         }
                         SpawnSource::Bare { spec } => {
+                            if version < SPAWN_BARE_PROTOCOL_VERSION {
+                                return Err(WireError::UnsupportedVersion(version));
+                            }
                             payload.push(2);
                             payload.extend_from_slice(&spec.to_bytes());
                         }
@@ -899,7 +904,7 @@ impl WorkerMessage {
                             let spec = BlobId::from_bytes(cur.get_array::<33>()?);
                             SpawnSource::ColdBoot { spec }
                         }
-                        2 => {
+                        2 if version >= SPAWN_BARE_PROTOCOL_VERSION => {
                             let spec = BlobId::from_bytes(cur.get_array::<33>()?);
                             SpawnSource::Bare { spec }
                         }

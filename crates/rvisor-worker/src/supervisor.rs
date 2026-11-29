@@ -15,9 +15,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use rvisor_protocol::{
-    ExitReason, ExitRecord, JobRuntime, MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION,
-    RECORD_VERSION, ReadyOutcome, SpawnItem, SpawnReadyEvent, SpawnSource, WorkerId, WorkerMessage,
-    is_supported_version,
+    DEFAULT_FRAME_VERSION, ExitReason, ExitRecord, JobRuntime, MIN_SUPPORTED_PROTOCOL_VERSION,
+    PROTOCOL_VERSION, RECORD_VERSION, ReadyOutcome, SpawnItem, SpawnReadyEvent, SpawnSource,
+    WorkerId, WorkerMessage, is_supported_version,
 };
 use rvisor_warden_control::{
     WardenControlMessage, WardenSnapshot, WardenSnapshotCommitted, WardenStartColdBoot,
@@ -42,6 +42,7 @@ const MONITOR_IDLE_POLL: Duration = Duration::from_millis(25);
 const MONITOR_TERMINATING_POLL: Duration = Duration::from_millis(20);
 const CHILD_EXIT_GRACE_AFTER_MSG: Duration = Duration::from_millis(500);
 const TERMINATE_HARD_KILL_SLACK: Duration = Duration::from_millis(100);
+const BARE_GROUP_KILL_WAIT: Duration = Duration::from_millis(100);
 
 /// Result of routing a `TerminateRequest` to a sandbox's [`SandboxControl`].
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -101,13 +102,13 @@ pub struct SandboxControl {
 
 impl Default for SandboxControl {
     fn default() -> Self {
-        Self::new_with_version(PROTOCOL_VERSION)
+        Self::new_with_version(DEFAULT_FRAME_VERSION)
     }
 }
 
 impl SandboxControl {
     pub fn new() -> Self {
-        Self::new_with_version(PROTOCOL_VERSION)
+        Self::new_with_version(DEFAULT_FRAME_VERSION)
     }
 
     pub fn new_with_version(warden_protocol_version: u16) -> Self {
@@ -124,7 +125,7 @@ impl SandboxControl {
     }
 
     pub fn with_stream(stream: UnixStream) -> Self {
-        Self::with_stream_and_version(stream, PROTOCOL_VERSION)
+        Self::with_stream_and_version(stream, DEFAULT_FRAME_VERSION)
     }
 
     pub fn with_stream_and_version(stream: UnixStream, warden_protocol_version: u16) -> Self {
@@ -273,18 +274,19 @@ impl SandboxControl {
 
     /// Phase 2 of self-fencing: best-effort short-timeout `Terminate(grace_ms=0)`
     /// notification over the control socket (handles re-attached wardens where
-    /// the worker does not own the child PID handle).
-    pub fn notify_fence_terminate(&self) {
+    /// the worker does not own the child PID handle). Returns whether it was written.
+    pub fn notify_fence_terminate(&self) -> bool {
         let ver = self.protocol_version();
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if guard.closed {
-            return;
+            return false;
         }
-        if let Some(ref mut stream) = guard.write_stream {
-            let _ = stream.set_write_timeout(Some(FENCE_NOTIFY_WRITE_TIMEOUT));
-            let msg = WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 });
-            let _ = write_warden_frame_with_version(stream, ver, &msg, 2);
-        }
+        let Some(ref mut stream) = guard.write_stream else {
+            return false;
+        };
+        let _ = stream.set_write_timeout(Some(FENCE_NOTIFY_WRITE_TIMEOUT));
+        let msg = WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 });
+        write_warden_frame_with_version(stream, ver, &msg, 2).is_ok()
     }
 
     /// Convenience wrapper invoking both phases of self-fencing.
@@ -532,7 +534,7 @@ pub enum RecoveryOutcome {
 /// unstarted `Idle` warden, reads the follow-up `Exited(ExitRecord)` frame /
 /// exit journal on `Exited`, or synthesizes a terminal failure/kill `ExitRecord`.
 pub fn probe_and_reattach(active: &ActiveSandboxRecord) -> RecoveryOutcome {
-    probe_and_reattach_with_version(active, PROTOCOL_VERSION)
+    probe_and_reattach_with_version(active, DEFAULT_FRAME_VERSION)
 }
 
 /// Inspect a persisted active sandbox after a worker restart using an explicit
@@ -1168,11 +1170,13 @@ fn fail_startup(
     code: i32,
     message: String,
 ) {
+    let runtime = if spec.bare_job_dir.is_some() {
+        JobRuntime::Bare
+    } else {
+        JobRuntime::Rvisor
+    };
+    kill_supervised(&spec.control, runtime, child);
     spec.control.mark_closed();
-    if let Some(mut c) = child {
-        let _ = c.kill();
-        let _ = c.wait();
-    }
     let _ = fs::remove_file(&spec.socket_path);
     let _ = fs::remove_file(&spec.exit_journal_path);
     if let Some(ref dir) = spec.bare_job_dir {
@@ -1219,10 +1223,7 @@ fn monitor_warden_until_exit(
                     .is_some_and(|deadline| Instant::now() >= deadline))
         {
             forced_kill = true;
-            if let Some(mut c) = child.take() {
-                let _ = c.kill();
-                child_status = c.wait().ok();
-            }
+            child_status = kill_supervised(&control, active.runtime, child.take());
             break;
         }
         let poll = if control.terminate_deadline().is_some() {
@@ -1295,10 +1296,7 @@ fn monitor_warden_until_exit(
                             .is_some_and(|deadline| Instant::now() >= deadline))
                 {
                     forced_kill = true;
-                    if let Some(mut c) = child.take() {
-                        let _ = c.kill();
-                        child_status = c.wait().ok();
-                    }
+                    child_status = kill_supervised(&control, active.runtime, child.take());
                     break;
                 }
             }
@@ -1351,6 +1349,21 @@ fn monitor_warden_until_exit(
         &active.exit_journal_path,
     );
     control.mark_exited(exit_record.reason);
+}
+
+/// SIGKILL the process supervising a job and reap it. A bare job's supervisor is first asked
+/// to kill the job's process group and given [`BARE_GROUP_KILL_WAIT`] to do it: killed
+/// outright, it takes only the job's leader with it (PDEATHSIG) and leaves the helpers.
+fn kill_supervised(
+    control: &SandboxControl,
+    runtime: JobRuntime,
+    child: Option<Child>,
+) -> Option<ExitStatus> {
+    let grace = match runtime {
+        JobRuntime::Bare if control.notify_fence_terminate() => BARE_GROUP_KILL_WAIT,
+        JobRuntime::Bare | JobRuntime::Rvisor => Duration::ZERO,
+    };
+    wait_child_with_grace(child, grace)
 }
 
 fn try_read_followup_exited(

@@ -18,8 +18,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use rvisor_protocol::{
-    AdmitDecision, Attempt, BlobId, CancelRequest, CancelResponse, CancelStatus, DrainRequest,
-    DrainResponse, ExitReason, ExitRecord, ExitReport, JobId, JobLimits, JobRuntime, JoinRequest,
+    AdmitDecision, Attempt, BlobId, CancelRequest, CancelResponse, CancelStatus,
+    DEFAULT_FRAME_VERSION, DrainRequest, DrainResponse, ExitReason, ExitRecord, ExitReport, JobId, JobLimits, JobRuntime, JoinRequest,
     LeaderTerm, LeaseRenewRequest, LeaseRenewResponse, LeaseTerm, MIN_SUPPORTED_PROTOCOL_VERSION,
     PROTOCOL_VERSION, PlacementEpoch, PreemptionOutcome, ReadyOutcome, RefusalReason, RequestId,
     SnapshotMode, SnapshotParts, SnapshotRequest, SnapshotResponse, SnapshotStatus,
@@ -804,7 +804,7 @@ pub fn run(config: WorkerConfig) -> io::Result<()> {
 
     let mut recovered_sandboxes: HashMap<JobId, ActiveSandboxEntry> = HashMap::new();
     let mut reattached_wardens: Vec<ReattachedWarden> = Vec::new();
-    let mut consumed_exit_journals: Vec<(PathBuf, Option<PathBuf>)> = Vec::new();
+    let mut consumed_exit_journals: Vec<(PathBuf, PathBuf, bool)> = Vec::new();
     let mut used_cpu_millis: u32 = 0;
     let mut used_memory_mib: u32 = 0;
 
@@ -865,12 +865,11 @@ pub fn run(config: WorkerConfig) -> io::Result<()> {
                     }
                 }
                 exit_outbox.insert((record.job_id, record.attempt, record.epoch), record);
-                if consume_exit_journal {
-                    consumed_exit_journals
-                        .push((active.control_socket_path, Some(active.exit_journal_path)));
-                } else {
-                    consumed_exit_journals.push((active.control_socket_path, None));
-                }
+                consumed_exit_journals.push((
+                    active.control_socket_path,
+                    active.exit_journal_path,
+                    consume_exit_journal,
+                ));
             }
         }
     }
@@ -1007,11 +1006,11 @@ pub fn run(config: WorkerConfig) -> io::Result<()> {
 
     if journal_dirty {
         journal.save(&worker_state.snapshot_journal())?;
-        for (sock, ej) in consumed_exit_journals {
+        for (sock, exit_journal, consumed) in consumed_exit_journals {
             let _ = fs::remove_file(sock);
-            if let Some(ej_path) = ej {
-                let _ = fs::remove_dir_all(bare::job_dir(&ej_path));
-                let _ = fs::remove_file(ej_path);
+            let _ = fs::remove_dir_all(bare::job_dir(&exit_journal));
+            if consumed {
+                let _ = fs::remove_file(exit_journal);
             }
         }
     }
@@ -1122,10 +1121,12 @@ pub fn run(config: WorkerConfig) -> io::Result<()> {
     );
 
     // Spawn inbound `--listen` accept loop so direct control callers (e.g. terminate) also work.
+    // A peer there negotiated nothing, so it is answered at a version an N-1 caller reads.
     let listener_shared = Arc::clone(&shared);
+    let peer_version = negotiated_protocol_version.min(DEFAULT_FRAME_VERSION);
     match thread::Builder::new()
         .name("worker-listen".into())
-        .spawn(move || run_inbound_listener(listener, listener_shared, negotiated_protocol_version))
+        .spawn(move || run_inbound_listener(listener, listener_shared, peer_version))
     {
         Ok(h) => bg_threads.push(h),
         Err(err) => {
@@ -1417,9 +1418,13 @@ fn run_connection_loop(
                 }
             }
             WorkerMessage::TerminateRequest(req) => {
-                if let Err(err) =
-                    handle_terminate_request(&shared, &writer, hdr.correlation_id, req)
-                {
+                if let Err(err) = handle_terminate_request(
+                    &shared,
+                    &writer,
+                    hdr.correlation_id,
+                    req,
+                    is_inbound_peer,
+                ) {
                     eprintln!(
                         "rvisor-worker: journal persistence error during TerminateRequest: {err}"
                     );
@@ -1983,11 +1988,14 @@ fn handle_cancel_request(
     Ok(())
 }
 
+/// An inbound `--listen` peer is unauthenticated, so its request never moves the worker's
+/// leader term, and a wrong lease term is answered like an unknown job.
 fn handle_terminate_request(
     shared: &WorkerShared,
     writer: &FrameWriter,
     correlation_id: u64,
     req: TerminateRequest,
+    inbound: bool,
 ) -> io::Result<()> {
     enum Lookup {
         Immediate(TerminateStatus),
@@ -1997,14 +2005,16 @@ fn handle_terminate_request(
     let lookup = {
         let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
-        if state.self_fenced
-            || req.lease_term != state.lease_term
-            || state.lease_expired(now)
+        if state.self_fenced || state.lease_expired(now) {
+            Lookup::Immediate(TerminateStatus::StaleTerm)
+        } else if inbound && req.lease_term != state.lease_term {
+            Lookup::Immediate(TerminateStatus::NotFound)
+        } else if req.lease_term != state.lease_term
             || req.leader_term < state.highest_leader_term
         {
             Lookup::Immediate(TerminateStatus::StaleTerm)
         } else {
-            if req.leader_term > state.highest_leader_term {
+            if !inbound && req.leader_term > state.highest_leader_term {
                 let prev = state.highest_leader_term;
                 state.highest_leader_term = req.leader_term;
                 if let Err(err) = shared.persist_locked(&state) {
