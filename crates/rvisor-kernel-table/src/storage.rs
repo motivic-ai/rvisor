@@ -269,6 +269,34 @@ impl<T> ChunkedArray<T> {
         chunk_idx: usize,
         mut init_slot: impl FnMut(*mut T, usize),
     ) -> Result<*mut T, HostError> {
+        self.ensure_chunk_impl(chunk_idx, Some(&mut init_slot))
+    }
+
+    /// Allocate chunk `chunk_idx` if absent with every slot all-zero bytes. When
+    /// the host guarantees zero-filled regions (`Host::alloc_region_zero_filled`)
+    /// no slot is written, so pages stay unfaulted until a slot in them is used.
+    ///
+    /// # Safety
+    /// The all-zero bit pattern must be a valid `T` equal to the slot's initial
+    /// value (true for `Plain::zeroed`, `AtomicRow::new_zeroed` and `RowLock`).
+    pub(crate) unsafe fn ensure_zeroed_chunk(&self, chunk_idx: usize) -> Result<*mut T, HostError> {
+        if host().alloc_region_zero_filled() {
+            return self.ensure_chunk_impl(chunk_idx, None);
+        }
+        self.ensure_chunk_impl(
+            chunk_idx,
+            Some(&mut |slot_ptr: *mut T, _| {
+                // SAFETY: fresh unshared slot; all-zero bytes are a valid `T` (caller contract).
+                unsafe { ptr::write_bytes(slot_ptr, 0, 1) }
+            }),
+        )
+    }
+
+    fn ensure_chunk_impl(
+        &self,
+        chunk_idx: usize,
+        init_slot: Option<&mut dyn FnMut(*mut T, usize)>,
+    ) -> Result<*mut T, HostError> {
         assert!(
             chunk_idx < MAX_CHUNKS,
             "chunk_idx {chunk_idx} exceeds MAX_CHUNKS ({MAX_CHUNKS})"
@@ -309,13 +337,15 @@ impl<T> ChunkedArray<T> {
         );
 
         let base = region.base as *mut T;
-        for i in 0..self.chunk_len {
-            // SAFETY: `base` points to freshly allocated, non-null, exclusively
-            // owned region memory of at least `chunk_len * size_of::<T>()`
-            // bytes, aligned to `align_of::<T>()`, not yet published to any
-            // reader. If `init_slot` panics, `guard` releases `region`.
-            unsafe {
-                init_slot(base.add(i), i);
+        if let Some(init_slot) = init_slot {
+            for i in 0..self.chunk_len {
+                // SAFETY: `base` points to freshly allocated, non-null, exclusively
+                // owned region memory of at least `chunk_len * size_of::<T>()`
+                // bytes, aligned to `align_of::<T>()`, not yet published to any
+                // reader. If `init_slot` panics, `guard` releases `region`.
+                unsafe {
+                    init_slot(base.add(i), i);
+                }
             }
         }
 
@@ -864,12 +894,8 @@ impl<A: crate::plain::AtomicRow> SparseRadixArray<A> {
         let idx = index as usize;
         let chunk_idx = idx >> self.inner.chunk_shift;
         let offset = idx & self.inner.chunk_mask;
-        let base = self.inner.ensure_chunk_with(chunk_idx, |slot_ptr, _| {
-            // SAFETY: `slot_ptr` points to freshly allocated, unshared memory.
-            unsafe {
-                ptr::write(slot_ptr, A::new_zeroed());
-            }
-        })?;
+        // SAFETY: `AtomicRow::new_zeroed` is the all-zero bit pattern.
+        let base = unsafe { self.inner.ensure_zeroed_chunk(chunk_idx)? };
         // SAFETY: `offset < chunk_len` and chunk is initialized and published.
         Ok(unsafe { &*base.add(offset) })
     }

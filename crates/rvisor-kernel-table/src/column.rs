@@ -339,14 +339,8 @@ impl<A: AtomicRow> ColumnChunkOps for AtomicStorage<A> {
     }
 
     fn ensure_chunk(&self, chunk_idx: usize) -> Result<(), HostError> {
-        self.chunks
-            .ensure_chunk_with(chunk_idx, |slot_ptr, _| {
-                // SAFETY: Fresh unshared region slot.
-                unsafe {
-                    ptr::write(slot_ptr, A::new_zeroed());
-                }
-            })
-            .map(|_| ())
+        // SAFETY: `AtomicRow::new_zeroed` is the all-zero bit pattern.
+        unsafe { self.chunks.ensure_zeroed_chunk(chunk_idx) }.map(|_| ())
     }
 
     fn detach_chunk(&self, chunk_idx: usize) -> Option<HostRegion> {
@@ -1031,14 +1025,8 @@ impl<T: Plain> ColumnChunkOps for PlainStorage<T> {
     }
 
     fn ensure_chunk(&self, chunk_idx: usize) -> Result<(), HostError> {
-        self.chunks
-            .ensure_chunk_with(chunk_idx, |slot_ptr, _| {
-                // SAFETY: Fresh unshared region slot.
-                unsafe {
-                    ptr::write(slot_ptr, UnsafeCell::new(T::zeroed()));
-                }
-            })
-            .map(|_| ())
+        // SAFETY: `Plain::zeroed` is the all-zero bit pattern.
+        unsafe { self.chunks.ensure_zeroed_chunk(chunk_idx) }.map(|_| ())
     }
 
     fn detach_chunk(&self, chunk_idx: usize) -> Option<HostRegion> {
@@ -1374,14 +1362,8 @@ impl ColumnChunkOps for DenseLockStorage {
     }
 
     fn ensure_chunk(&self, chunk_idx: usize) -> Result<(), HostError> {
-        self.chunks
-            .ensure_chunk_with(chunk_idx, |slot_ptr, _| {
-                // SAFETY: Fresh unshared region slot.
-                unsafe {
-                    ptr::write(slot_ptr, RowLock::new());
-                }
-            })
-            .map(|_| ())
+        // SAFETY: an unlocked `RowLock` is a zero `AtomicU32`.
+        unsafe { self.chunks.ensure_zeroed_chunk(chunk_idx) }.map(|_| ())
     }
 
     fn detach_chunk(&self, chunk_idx: usize) -> Option<HostRegion> {
@@ -1519,14 +1501,8 @@ impl ColumnChunkOps for PaddedLockStorage {
     }
 
     fn ensure_chunk(&self, chunk_idx: usize) -> Result<(), HostError> {
-        self.chunks
-            .ensure_chunk_with(chunk_idx, |slot_ptr, _| {
-                // SAFETY: Fresh unshared region slot.
-                unsafe {
-                    ptr::write(slot_ptr, CachePadded::new(RowLock::new()));
-                }
-            })
-            .map(|_| ())
+        // SAFETY: an unlocked `RowLock` is a zero `AtomicU32`; padding is free.
+        unsafe { self.chunks.ensure_zeroed_chunk(chunk_idx) }.map(|_| ())
     }
 
     fn detach_chunk(&self, chunk_idx: usize) -> Option<HostRegion> {

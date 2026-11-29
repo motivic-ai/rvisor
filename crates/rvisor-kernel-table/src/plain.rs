@@ -133,7 +133,9 @@ pub trait Plain: Copy + Send + Sync + 'static {
     #[doc(hidden)]
     const __DIRECT_MAP_SEAL: __seal::DirectMapSeal = __seal::DirectMapSeal::DISABLED;
 
-    /// Deterministic all-zero instance.
+    /// Deterministic all-zero instance. Its in-memory representation MUST be the
+    /// all-zero bit pattern: fresh column chunks are zero-filled host memory that
+    /// is published without writing each slot.
     fn zeroed() -> Self;
 
     /// Serialize `self` into `dst` (`dst.len() == Self::PLAIN_SIZE`) with
@@ -174,8 +176,9 @@ pub trait AtomicRow: Sized + Send + Sync + 'static {
     #[doc(hidden)]
     const __DIRECT_MAP_SEAL: __seal::DirectMapSeal = __seal::DirectMapSeal::DISABLED;
 
-    /// Create a freshly zero-initialized atomic row value (used when
-    /// initializing a newly allocated chunk before publication).
+    /// Create a freshly zero-initialized atomic row value. Its in-memory
+    /// representation MUST be the all-zero bit pattern: fresh column chunks are
+    /// zero-filled host memory that is published without writing each slot.
     fn new_zeroed() -> Self;
 
     /// Reset every atomic field to zero using atomic stores through `&self`

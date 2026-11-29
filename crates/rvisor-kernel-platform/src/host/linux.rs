@@ -276,6 +276,10 @@ impl Host for LinuxHost {
         self.page_size
     }
 
+    fn alloc_region_zero_filled(&self) -> bool {
+        true
+    }
+
     fn alloc_region(&self, len: usize) -> Result<HostRegion, HostError> {
         if len == 0 {
             return Err(HostError::InvalidArgument);

@@ -4,6 +4,57 @@ This file records the reproducible Spike 1 measurements that settle the object-m
 
 ---
 
+## Table setup: lazy zero-filled chunk publication (`table_setup`, measured at `7c53abd`; the code is the same in this PR's head)
+
+- **Command:** `cargo bench -p rvisor-kernel-table --bench table_setup` (`[[bench]] harness = false`, bench profile, rustc 1.100.0), run 3 times back to back.
+- **Machine:** x86-64 WSL2, Linux 6.18.58, 16 cores / 32 threads, load average 28 to 40 from parallel builds.
+- **What it measures:** one `rvisor-kernel-fs` `Filesystem`'s worth of tables: dentry, inode and string tables with the same column kinds, a 4096/64 child hash, and one live row per table.
+  - The host does `mmap` + `madvise(MADV_NOHUGEPAGE)`, like `LinuxHost`.
+  - Eager and lazy run in the same process by toggling `Host::alloc_region_zero_filled`.
+  - Eager writes every slot (a memset here; before this change it was a typed per-slot write). Lazy publishes the zero-filled region untouched.
+
+### Raw output (run 1)
+
+## Part 1: fs-like table set (100 sets kept alive per round, 5 rounds)
+| config | chunk init | us/set (median, min..max) | host regions/set | RssAnon KiB/set (median) |
+|---|---|---|---|---|
+| small (256 slots, 16 shards), hash 4096/64 | eager (write every slot) | 148.8 (142.3..234.4) | 23 | 168.0 |
+| small (256 slots, 16 shards), hash 4096/64 | lazy (host zero-filled) | 140.3 (110.1..149.5) | 23 | 120.0 |
+| default (1024 slots, 64 shards), hash 4096/64 | eager (write every slot) | 282.7 (250.3..296.2) | 23 | 364.0 |
+| default (1024 slots, 64 shards), hash 4096/64 | lazy (host zero-filled) | 143.8 (125.8..156.1) | 23 | 120.0 |
+
+## Part 2: one host region, 2000 regions per row
+| region | ns/region: map only | + touch first page | + touch every page |
+|---|---|---|---|
+| 4 KiB | 2490 | 4138 | 4366 |
+| 16 KiB | 2422 | 4119 | 8735 |
+| 64 KiB | 2058 | 4487 | 31681 |
+
+### Part 1 rows from runs 2 and 3
+
+| small (256 slots, 16 shards), hash 4096/64 | eager (write every slot) | 154.1 (146.4..213.5) | 23 | 168.0 |
+| small (256 slots, 16 shards), hash 4096/64 | lazy (host zero-filled) | 121.3 (108.8..176.7) | 23 | 120.0 |
+| default (1024 slots, 64 shards), hash 4096/64 | eager (write every slot) | 275.6 (229.7..307.4) | 23 | 364.0 |
+| default (1024 slots, 64 shards), hash 4096/64 | lazy (host zero-filled) | 157.5 (126.6..179.5) | 23 | 120.0 |
+| small (256 slots, 16 shards), hash 4096/64 | eager (write every slot) | 163.9 (127.0..223.1) | 23 | 168.0 |
+| small (256 slots, 16 shards), hash 4096/64 | lazy (host zero-filled) | 159.2 (147.0..169.0) | 23 | 120.0 |
+| default (1024 slots, 64 shards), hash 4096/64 | eager (write every slot) | 301.7 (244.3..317.3) | 23 | 364.0 |
+| default (1024 slots, 64 shards), hash 4096/64 | lazy (host zero-filled) | 160.1 (153.2..191.4) | 23 | 120.0 |
+
+### Decided
+
+- **Memory: settled.** Lazy publication cuts resident memory per table set from 168 to 120 KiB (`TableConfig::small`) and from 364 to 120 KiB (default). The figures are identical in all 3 runs.
+  - In-process, a full warden sandbox VFS (PR #299, 9 filesystems) drops from about 1848 to 1216 KiB `RssAnon`, about 630 KiB per sandbox. That was measured with an uncommitted micro-test, so treat it as interim. The table-level rows above are the committed evidence.
+- **Time: unchanged where it matters.**
+  - At table level, default-config sets get about 2x faster (276-302 us down to 140-160 us medians, no overlap in the spread).
+  - Small-config sets are within the spread (149-164 us vs 121-159 us).
+  - The sandbox VFS build stays at about 2.0-2.2 ms, and `cargo xtask bench runtime` start-up did not move.
+- **What still costs start-up time:** the 23 host regions per filesystem. Part 2 puts each at about 2.4 us for `mmap` + `madvise` plus about 2 us for the first-page fault.
+  - Packing a table's columns into fewer regions is the follow-up for start-up.
+  - It is not done here because persistence (dump, `MAP_PRIVATE` restore, dirty tracking) works per column chunk region.
+
+---
+
 ## Authoritative Run (Linux 6.18.58, Commit `e80c7cd`)
 
 - **Command:** `cargo bench -p rvisor-kernel-table --bench spike1`
