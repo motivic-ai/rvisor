@@ -247,8 +247,13 @@ fi
 
 section "audit"
 ARGS=()
+GVISOR_TSV="$TOOLS/native_gpu_trace/gvisor_nvproxy_$DRIVER.tsv"
+# The self-test exercises the split with whichever table there is.
+[ "$SELF_TEST" = 1 ] && GVISOR_TSV=$(ls "$TOOLS"/native_gpu_trace/gvisor_nvproxy_*.tsv 2>/dev/null | tail -n 1)
+if [ -f "$GVISOR_TSV" ]; then ARGS=(--gvisor "$GVISOR_TSV")
+else echo "no gVisor table for driver $DRIVER: the worklist is not split by what gVisor allows"; fi
 for l in ${LABELS[@]+"${LABELS[@]}"}; do ARGS+=(--label "$l" "$TRACE_DIR/$l.trace"); done
-if [ "${#ARGS[@]}" -eq 0 ]; then
+if [ "${#LABELS[@]}" -eq 0 ]; then
     echo "no trace recorded: nothing to audit"
 else
     run "nv_trace_audit" 300 "$AUDIT" --driver "$DRIVER" ${ALIASES[@]+"${ALIASES[@]}"} "${ARGS[@]}" \
@@ -258,7 +263,9 @@ fi
 if [ "$SELF_TEST" = 1 ]; then
     # The worklist lines the stand-in program must produce.
     for want in 'RM_ALLOC class 0x0041' 'RM_ALLOC class 0x0080' 'RM_ALLOC class 0xdead00' \
-        'RM_CONTROL 0x000001f0' 'NV_ESC_REGISTER_FD' 'UVM_INITIALIZE' '^denied: [1-9]'; do
+        'RM_CONTROL 0x000001f0' 'NV_ESC_REGISTER_FD' 'UVM_INITIALIZE' '^denied: [1-9]' \
+        'RM_ALLOC class 0xdead00 .*\| \(c\) denies \(not in table\): status NV_ERR_INVALID_CLASS \|$' \
+        '^denied where gVisor allows: [0-9]+ of [1-9][0-9]*; gVisor denies too: [0-9]+; in neither table: [1-9]'; do
         grep -q -E "$want" "$WORK/audit.txt" 2>/dev/null || { echo "self-test: report lacks: $want"; STATUS=1; }
     done
 fi
@@ -266,7 +273,7 @@ fi
 section "summary"
 echo "raw traces are not posted: they stay in \$TRACE_DIR on the host that recorded them"
 printf '%s\n' ${SUMMARY[@]+"${SUMMARY[@]}"}
-grep -E '^denied: ' "$WORK/audit.txt" 2>/dev/null
+grep -E '^denied' "$WORK/audit.txt" 2>/dev/null
 if [ "$SELF_TEST" = 1 ]; then
     [ "$STATUS" = 0 ] && echo "native_gpu_trace.sh --self-test: PASS" || echo "native_gpu_trace.sh --self-test: FAIL"
 fi

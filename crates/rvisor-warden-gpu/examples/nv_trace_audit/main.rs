@@ -2,8 +2,10 @@
 //! recorded through an ABI-wired `NvidiaProxy` and prints what the proxy handled, denied
 //! and changed. Also emits the layout tables the recorder is compiled with. Driven by
 //! `crates/rvisor-warden-gpu/tools/native_gpu_trace.sh`.
+#![forbid(unsafe_code)]
 
 mod audit;
+mod gvisor;
 mod trace;
 
 use std::mem::offset_of;
@@ -18,7 +20,7 @@ use rvisor_warden_gpu::abi::{DriverAbi, DriverVersion, IoctlKind};
 
 const USAGE: &str = "\
 Usage: nv_trace_audit (--driver VER | --proc-version FILE) [--abi-profile VER]
-                      (--shim-tables | [--alias FROM=TO]... ([--label NAME] TRACE)...)
+                      (--shim-tables | [--gvisor TSV] [--alias FROM=TO]... ([--label NAME] TRACE)...)
 
   --driver VER         driver version the trace was recorded on (e.g. 580.95.05)
   --proc-version FILE  read it from a copy of /proc/driver/nvidia/version
@@ -26,6 +28,8 @@ Usage: nv_trace_audit (--driver VER | --proc-version FILE) [--abi-profile VER]
   --shim-tables        print the C layout tables for the recorder and exit
   --newest-profile     print the newest driver version in the version tree and exit
   --label NAME         workload name of the next TRACE in the reports
+  --gvisor TSV         gVisor nvproxy's allow tables for the trace's driver version
+                       (tools/native_gpu_trace/gvisor_nvproxy_<version>.tsv)
   --alias FROM=TO      treat recorded paths starting with FROM as NVIDIA node TO
                        (e.g. /dev/null=/dev/nvidiactl), for traces of stand-in devices";
 
@@ -203,6 +207,7 @@ fn shim_tables(abi: &DriverAbi) -> String {
 fn run(args: &[String]) -> Result<String, String> {
     let (mut driver, mut profile, mut tables) = (None, None, false);
     let (mut label, mut aliases, mut traces) = (None, Vec::new(), Vec::new());
+    let mut gvisor = None;
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         let mut value = || it.next().ok_or(format!("{arg} needs a value"));
@@ -217,6 +222,12 @@ fn run(args: &[String]) -> Result<String, String> {
             "--driver" => driver = Some(version(value()?)?),
             "--abi-profile" => profile = Some(version(value()?)?),
             "--label" => label = Some(value()?.clone()),
+            "--gvisor" => {
+                let path = value()?;
+                let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+                let name = path.rsplit('/').next().unwrap_or(path);
+                gvisor = Some(gvisor::Gvisor::parse(name, &text)?);
+            }
             "--proc-version" => {
                 let path = value()?;
                 let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
@@ -254,7 +265,7 @@ fn run(args: &[String]) -> Result<String, String> {
         out += &report;
         all.push((label, rows));
     }
-    Ok(out + &audit::combined(&all))
+    Ok(out + &audit::combined(&all, gvisor.as_ref()))
 }
 
 fn main() -> ExitCode {
