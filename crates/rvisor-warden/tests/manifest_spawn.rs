@@ -123,11 +123,13 @@ fn assert_sigterm_exit(rec: &ExitRecord, job_id: JobId, epoch: PlacementEpoch) {
 struct Warden {
     child: Option<Child>,
     conn: UnixStream,
+    stdout: PathBuf,
 }
 
 impl Warden {
     fn spawn(dir: &Path, name: &str, blob_dir: &Path) -> Self {
         let sock = dir.join(format!("{name}.sock"));
+        let stdout = dir.join(format!("{name}.out"));
         let child = Command::new(env!("CARGO_BIN_EXE_rvisor-warden"))
             .arg("--control-socket")
             .arg(&sock)
@@ -137,7 +139,7 @@ impl Warden {
             .arg(dir.join(format!("{name}.exit")))
             .env_remove("RVISOR_PLATFORM")
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
+            .stdout(fs::File::create(&stdout).expect("create warden stdout"))
             .stderr(Stdio::inherit())
             .spawn()
             .expect("spawn rvisor-warden");
@@ -158,7 +160,21 @@ impl Warden {
         };
         conn.set_read_timeout(Some(Duration::from_secs(30)))
             .unwrap();
-        Self { child, conn }
+        Self {
+            child,
+            conn,
+            stdout,
+        }
+    }
+
+    /// Wait until the cold-booted spinloop printed `ready` (its SIGTERM handler is
+    /// installed), so a snapshot taken now carries the handler.
+    fn wait_guest_ready(&self) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !fs::read_to_string(&self.stdout).is_ok_and(|out| out.contains("ready")) {
+            assert!(Instant::now() < deadline, "the guest never printed ready");
+            thread::sleep(Duration::from_millis(5));
+        }
     }
 
     fn send(&mut self, msg: &WardenControlMessage, corr: u64) {
@@ -295,6 +311,7 @@ fn warden_snapshot_then_resume_and_clone_from_manifest() {
         1,
     );
     assert_eq!(a.recv(), (1, WardenControlMessage::Ready));
+    a.wait_guest_ready();
     a.send(
         &WardenControlMessage::Snapshot(WardenSnapshot {
             epoch: PlacementEpoch(9),
@@ -356,6 +373,7 @@ fn warden_answers_snapshot_before_exit_when_killed_mid_commit() {
         1,
     );
     assert_eq!(a.recv(), (1, WardenControlMessage::Ready));
+    a.wait_guest_ready();
     // Aim the kill at the middle of the commit using one timed snapshot. The
     // assertions below hold whichever side wins.
     let t0 = Instant::now();
@@ -384,8 +402,16 @@ fn warden_answers_snapshot_before_exit_when_killed_mid_commit() {
         }
     };
     a.wait_exit_success();
-    assert_eq!((rec.reason, rec.exit_code), (ExitReason::Killed, SIGKILL));
     let reply = reply.expect("the snapshot reply must arrive before Exited");
+    // A Terminate that lands after the commit is the stop the worker sends, so the
+    // committed snapshot claims the exit as Moved; before it, the kill wins.
+    assert!(
+        matches!(
+            ((rec.reason, rec.exit_code), &reply),
+            ((ExitReason::Killed, SIGKILL), _) | ((ExitReason::Moved, 0), Ok(_))
+        ),
+        "{rec:?} after {reply:?}"
+    );
     eprintln!("snapshot raced with a kill {half:?} in: {reply:?}");
     if let Ok(done) = reply {
         assert_eq!(manifest_job_id(&blob_dir, &done.manifest), job);
@@ -424,6 +450,8 @@ fn warden_stop_snapshot_ends_the_sandbox_as_moved() {
             1,
         );
         assert_eq!(a.recv(), (1, WardenControlMessage::Ready));
+        a.wait_guest_ready();
+        a.wait_guest_ready();
         let mode = if terminate {
             SnapshotMode::Stop
         } else {
@@ -504,6 +532,7 @@ fn warden_refuses_bad_manifest_starts_and_stays_idle() {
         1,
     );
     assert_eq!(a.recv(), (1, WardenControlMessage::Ready));
+    a.wait_guest_ready();
     let manifest = a.snapshot(PlacementEpoch(1), 4);
     a.terminate();
 
@@ -923,8 +952,21 @@ fn worker_snapshots_then_resumes_and_clones_through_real_warden() {
 
     cp.terminate(job, e2);
     cp.terminate(clone_job, e1);
-    assert_sigterm_exit(&cp.exit_of(job, e2), job, e2);
-    assert_sigterm_exit(&cp.exit_of(clone_job, e1), clone_job, e1);
+    // The worker snapshots as soon as the warden is Ready, possibly before the
+    // spinloop installed its SIGTERM handler, so either exit is the snapshot's.
+    for (rec, id, epoch) in [
+        (cp.exit_of(job, e2), job, e2),
+        (cp.exit_of(clone_job, e1), clone_job, e1),
+    ] {
+        assert_eq!((rec.job_id, rec.epoch), (id, epoch), "{rec:?}");
+        assert!(
+            matches!(
+                (rec.reason, rec.exit_code),
+                (ExitReason::Exited, 0) | (ExitReason::Signaled, 15)
+            ),
+            "unexpected exit {rec:?}"
+        );
+    }
 
     let missing_job = JobId::new(3, 3);
     let missing = SpawnSource::Manifest {
