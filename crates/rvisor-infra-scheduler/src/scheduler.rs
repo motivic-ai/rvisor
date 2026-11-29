@@ -21,10 +21,10 @@ use rvisor_infra_log::{
 use rvisor_protocol::{
     AdmitDecision, Attempt, BlobId, CancelRequest, CancelResponse, CancelStatus, CreateMode,
     DrainRequest, DrainResponse, ExitReport, FRAME_MAGIC, HostProbe, JobCreateRequest, JobId,
-    JobKind, JobLimits, JoinResponse, LeaderTerm, LeaseTerm, PlacementEpoch, PlacementRecord,
-    ReadyOutcome, RefusalReason, RequestId, ShapeClassId, ShardId, SpawnAdmitReply, SpawnBatch,
-    SpawnItem, SpawnMode, SpawnReadyEvent, SpawnSource, TerminateRequest, TerminateResponse,
-    WorkerId, WorkerMessage, negotiate_protocol_version,
+    JobKind, JobLimits, JoinResponse, LeaderTerm, LeaseRenewRequest, LeaseRenewResponse, LeaseTerm,
+    PlacementEpoch, PlacementRecord, ReadyOutcome, RefusalReason, RequestId, ShapeClassId, ShardId,
+    SpawnAdmitReply, SpawnBatch, SpawnItem, SpawnMode, SpawnReadyEvent, SpawnSource,
+    TerminateRequest, TerminateResponse, WorkerId, WorkerMessage, negotiate_protocol_version,
 };
 
 use crate::log_handle::{ExitAppendResult, LogHandle, PlacementAppendResult, RemoteLogHandle};
@@ -446,7 +446,6 @@ enum JobPhase {
 struct ActivePlacement {
     worker_id: WorkerId,
     lease_term: LeaseTerm,
-    worker_lease_expires_at: Instant,
     leader_term: LeaderTerm,
     attempt: Attempt,
     epoch: PlacementEpoch,
@@ -518,6 +517,7 @@ struct SchedulerState {
     pending_cancels: HashMap<RpcWaiterKey, PendingCancel>,
     pending_drains: HashMap<RpcWaiterKey, Arc<ReplySlot<DrainResponse>>>,
     pending_terminates: HashMap<RpcWaiterKey, Arc<ReplySlot<TerminateResponse>>>,
+    session_leases: HashMap<(WorkerId, LeaseTerm), Instant>,
 }
 
 impl SchedulerState {
@@ -537,7 +537,30 @@ impl SchedulerState {
             pending_cancels: HashMap::new(),
             pending_drains: HashMap::new(),
             pending_terminates: HashMap::new(),
+            session_leases: HashMap::new(),
         }
+    }
+
+    /// When the lease of session `(worker_id, lease_term)` ends; `None` once it has.
+    fn session_lease_expires_at(
+        &self,
+        worker_id: WorkerId,
+        lease_term: LeaseTerm,
+    ) -> Option<Instant> {
+        self.session_leases.get(&(worker_id, lease_term)).copied()
+    }
+
+    fn extend_session_lease(
+        &mut self,
+        worker_id: WorkerId,
+        lease_term: LeaseTerm,
+        expires_at: Instant,
+    ) {
+        let entry = self
+            .session_leases
+            .entry((worker_id, lease_term))
+            .or_insert(expires_at);
+        *entry = (*entry).max(expires_at);
     }
 
     /// Record a permanently refused job in the bounded FIFO refusal history
@@ -802,10 +825,10 @@ impl SchedulerState {
                     continue;
                 };
 
-                let Some((lease_term, worker_lease_expires_at, outbound)) = self
+                let Some((lease_term, outbound)) = self
                     .workers
                     .get(&worker_id)
-                    .map(|w| (w.lease_term, w.lease_expires_at, Arc::clone(&w.outbound)))
+                    .map(|w| (w.lease_term, Arc::clone(&w.outbound)))
                 else {
                     self.pending_queue.push_back(cand.job_id);
                     continue;
@@ -860,7 +883,6 @@ impl SchedulerState {
                 job.active_placement = Some(ActivePlacement {
                     worker_id,
                     lease_term,
-                    worker_lease_expires_at,
                     leader_term,
                     attempt,
                     epoch,
@@ -1354,6 +1376,8 @@ impl MembershipWorkerSink for SchedulerBridgeSink {
             }
             if lease_expires_at > worker.lease_expires_at {
                 worker.lease_expires_at = lease_expires_at;
+                let lease_term = worker.lease_term;
+                state.extend_session_lease(record.worker_id, lease_term, lease_expires_at);
             }
         }
     }
@@ -1860,7 +1884,10 @@ impl SchedulerServer {
             let request_id = job.request.request_id;
             let deadline_unix_ms = job.request.deadline_unix_ms;
 
-            if now >= active.worker_lease_expires_at {
+            let lease_expires_at = state
+                .session_lease_expires_at(active.worker_id, active.lease_term)
+                .unwrap_or(now);
+            if now >= lease_expires_at {
                 CancelPlan::LeaseAlreadyExpired {
                     worker_id: active.worker_id,
                     lease_term: active.lease_term,
@@ -1888,7 +1915,7 @@ impl SchedulerServer {
                     lease_term: active.lease_term,
                     attempt: active.attempt,
                     epoch: active.epoch,
-                    lease_expires_at: active.worker_lease_expires_at,
+                    lease_expires_at,
                     corr,
                     outbound,
                     req: CancelRequest {
@@ -1906,7 +1933,7 @@ impl SchedulerServer {
                     lease_term: active.lease_term,
                     attempt: active.attempt,
                     epoch: active.epoch,
-                    lease_expires_at: active.worker_lease_expires_at,
+                    lease_expires_at,
                 }
             }
         };
@@ -2023,6 +2050,13 @@ impl SchedulerServer {
     ) -> CancelPlacementOutcome {
         let (requeued, summary) = {
             let mut state = self.shared.lock_state();
+            if outcome == CancelPlacementOutcome::LeaseExpiredAndRequeued
+                && state
+                    .session_lease_expires_at(worker_id, lease_term)
+                    .is_some_and(|at| Instant::now() < at)
+            {
+                return CancelPlacementOutcome::TimedOutLeaseLive;
+            }
             let release_res = {
                 let Some(job) = state.jobs.get_mut(&job_id) else {
                     return CancelPlacementOutcome::NotPlaced;
@@ -2509,6 +2543,9 @@ fn handle_worker_connection(
             let host_meta = WorkerHostMeta::from_probe(&join_req.probe, lease_expires_at);
             state.worker_table.upsert(row, host_meta);
             state.reservations.advance_lease_term(worker_id, lease_term);
+            let now = Instant::now();
+            state.session_leases.retain(|_, at| now < *at);
+            state.extend_session_lease(worker_id, lease_term, lease_expires_at);
 
             let entry = WorkerEntry {
                 worker_id,
@@ -2564,6 +2601,16 @@ fn handle_worker_connection(
         };
         let (frame_hdr, msg) = frame;
         match msg {
+            WorkerMessage::LeaseRenewRequest(req) => {
+                handle_lease_renew_request(
+                    &shared,
+                    worker_id,
+                    lease_term,
+                    &outbound,
+                    frame_hdr.correlation_id,
+                    req,
+                );
+            }
             WorkerMessage::SpawnAdmitReply(reply) => {
                 handle_spawn_admit_reply(&shared, worker_id, lease_term, reply);
             }
@@ -2615,6 +2662,64 @@ fn handle_worker_connection(
     outbound.shutdown();
     let _ = writer_handle.join();
     cleanup_worker_disconnect(&shared, worker_id, lease_term);
+}
+
+/// Renews only the live lease of this session's current term, and never one that has lapsed here.
+///
+/// The worker counts its new lease from the moment it sent this request and fences
+/// `fence_margin_ms` before it ends; the scheduler counts from the later moment it handles the
+/// request and frees the lease only after the full `lease_duration_ms`, so the scheduler's view
+/// always ends after the worker has fenced, never before.
+fn handle_lease_renew_request(
+    shared: &SchedulerShared,
+    worker_id: WorkerId,
+    lease_term: LeaseTerm,
+    outbound: &WorkerOutbound,
+    correlation_id: u64,
+    req: LeaseRenewRequest,
+) {
+    let now = Instant::now();
+    let expires_at = now.checked_add(Duration::from_millis(shared.lease_duration_ms));
+    let renewed = {
+        let mut state = shared.lock_state();
+        let worker = state.workers.get_mut(&worker_id).filter(|w| {
+            req.worker_id == worker_id
+                && req.current_lease_term == lease_term
+                && w.lease_term == lease_term
+                && now < w.lease_expires_at
+        });
+        match (worker, expires_at) {
+            (Some(worker), Some(expires_at)) => {
+                worker.lease_expires_at = expires_at;
+                let newly_draining = req.draining && !worker.draining;
+                worker.draining |= req.draining;
+                state
+                    .worker_table
+                    .set_lease_expires_at(worker_id, expires_at);
+                state.extend_session_lease(worker_id, lease_term, expires_at);
+                if newly_draining {
+                    state.worker_table.set_draining(worker_id, true);
+                }
+                Some(
+                    newly_draining
+                        .then(|| state.worker_summary(worker_id))
+                        .flatten(),
+                )
+            }
+            _ => None,
+        }
+    };
+    let reply = WorkerMessage::LeaseRenewResponse(LeaseRenewResponse {
+        worker_id: req.worker_id,
+        lease_term,
+        lease_duration_ms: shared.lease_duration_ms,
+        fence_margin_ms: shared.fence_margin_ms,
+        accepted: renewed.is_some(),
+    });
+    let _ = outbound.enqueue_urgent(&reply, correlation_id);
+    if let Some(Some(summary)) = renewed {
+        let _ = shared.log.register_worker(summary);
+    }
 }
 
 fn cleanup_worker_disconnect(shared: &SchedulerShared, worker_id: WorkerId, lease_term: LeaseTerm) {

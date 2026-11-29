@@ -33,9 +33,10 @@ use rvisor_protocol::{
     AdmitDecision, AffinityHint, Attempt, BlobClass, BlobId, BlobTag, CancelResponse, CancelStatus,
     CreateFlags, CreateMode, DrainResponse, ExitReason, ExitRecord, ExitReport, FRAME_MAGIC,
     FrameHeader, HashAlgorithm, HostArch, HostProbe, JobCreateRequest, JobId, JobKind, JobTier,
-    JoinRequest, JoinResponse, LeaderTerm, PlacementEpoch, PreemptionOutcome, RECORD_VERSION,
-    ReadyOutcome, RefusalReason, RequestId, SpawnAdmitReply, SpawnMode, SpawnReadyEvent,
-    SpawnSource, TerminateResponse, TerminateStatus, WorkerMessage,
+    JoinRequest, JoinResponse, LeaderTerm, LeaseRenewRequest, LeaseRenewResponse, LeaseTerm,
+    PlacementEpoch, PreemptionOutcome, RECORD_VERSION, ReadyOutcome, RefusalReason, RequestId,
+    SpawnAdmitReply, SpawnMode, SpawnReadyEvent, SpawnSource, TerminateResponse, TerminateStatus,
+    WorkerMessage,
 };
 
 struct TempDir(PathBuf);
@@ -1927,4 +1928,111 @@ fn refuses_function_and_workflow_job_kinds_by_name_without_spawning_or_blocking_
             Err(UnsupportedJobKind::new(kind))
         );
     }
+}
+
+fn renew(
+    stream: &mut TcpStream,
+    worker_id: u64,
+    lease_term: LeaseTerm,
+    corr: u64,
+) -> LeaseRenewResponse {
+    send_frame(
+        stream,
+        &WorkerMessage::LeaseRenewRequest(LeaseRenewRequest {
+            worker_id,
+            current_lease_term: lease_term,
+            draining: false,
+            drain_until_ms: 0,
+        }),
+        corr,
+    );
+    loop {
+        if let (hdr, WorkerMessage::LeaseRenewResponse(resp)) = read_frame_with_hdr(stream)
+            && hdr.correlation_id == corr
+        {
+            return resp;
+        }
+    }
+}
+
+#[test]
+fn lease_renewal_keeps_a_session_live_and_refuses_stale_foreign_or_lapsed_terms() {
+    const LEASE_MS: u64 = 600;
+    let mut cfg = SchedulerConfig::embedded_in_memory("127.0.0.1:0");
+    cfg.lease_duration_ms = LEASE_MS;
+    cfg.fence_margin_ms = 150;
+    let sched = SchedulerServer::start(cfg).expect("start scheduler");
+    let shared_log = sched.shared_log().expect("embedded log").clone();
+    let probe = default_probe(HostArch::Arm64, false);
+    let (mut w, join) = join_worker(sched.local_addr(), "renew-a", probe.clone());
+    wait_for_worker_count(&sched, 1, Duration::from_secs(1));
+    let (wid, term) = (join.worker_id, join.lease_term);
+
+    assert_eq!(
+        renew(&mut w, wid, term, 100),
+        LeaseRenewResponse {
+            worker_id: wid,
+            lease_term: term,
+            lease_duration_ms: LEASE_MS,
+            fence_margin_ms: 150,
+            accepted: true,
+        }
+    );
+    assert!(!renew(&mut w, wid, LeaseTerm(term.0 + 1), 101).accepted);
+    assert!(!renew(&mut w, wid + 1000, term, 102).accepted);
+
+    let mut corr = 200;
+    let mut keep_renewing = |w: &mut TcpStream, periods: u64| {
+        let until = Instant::now() + Duration::from_millis(periods * LEASE_MS);
+        while Instant::now() < until {
+            corr += 1;
+            assert!(renew(w, wid, term, corr).accepted, "live session refused");
+            thread::sleep(Duration::from_millis(LEASE_MS / 4));
+        }
+    };
+    keep_renewing(&mut w, 3);
+
+    let now = now_unix_ms();
+    let job = shared_log
+        .append_create(
+            None,
+            make_create([0xE1; 16], JobTier::OnDemand, now + 60_000),
+            now,
+        )
+        .expect("create after three lease periods")
+        .job_id;
+    match read_frame(&mut w) {
+        WorkerMessage::SpawnBatch(b) => assert_eq!(b.items[0].job_id, job),
+        other => panic!("a renewed worker must still be placed on, got {other:?}"),
+    }
+
+    keep_renewing(&mut w, 2);
+    assert_eq!(
+        sched
+            .cancel_placement(job, Duration::from_millis(100))
+            .unwrap(),
+        CancelPlacementOutcome::TimedOutLeaseLive,
+        "a placement on a renewed session must not be freed on its placement-time lease"
+    );
+
+    thread::sleep(Duration::from_millis(LEASE_MS + 200));
+    assert!(
+        !renew(&mut w, wid, term, 999).accepted,
+        "a lease that lapsed here is not revived"
+    );
+    assert_eq!(
+        sched
+            .cancel_placement(job, Duration::from_millis(100))
+            .unwrap(),
+        CancelPlacementOutcome::LeaseExpiredAndRequeued
+    );
+
+    let (mut w2, join2) = join_worker(sched.local_addr(), "renew-a", probe);
+    assert_eq!(join2.worker_id, wid);
+    assert!(join2.lease_term > term);
+    assert!(
+        !renew(&mut w2, wid, term, 1000).accepted,
+        "old term is void"
+    );
+    assert!(renew(&mut w2, wid, join2.lease_term, 1001).accepted);
 }
