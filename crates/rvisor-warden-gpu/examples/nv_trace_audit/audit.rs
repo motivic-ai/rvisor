@@ -24,6 +24,7 @@ use rvisor_warden_gpu::passthrough::{
     TransientMapId, TransientMapping, staged_nested_offset,
 };
 
+use crate::gvisor::{Gvisor, Verdict, refusal};
 use crate::trace::{Event, Region, parse};
 
 pub struct Config {
@@ -206,6 +207,21 @@ enum Key {
     VidHeap(u32),
     Uvm(u64),
     Foreign(String, u64),
+}
+
+impl Key {
+    /// Table and value of this call in gVisor's nvproxy tables.
+    fn gvisor(&self) -> Option<(&'static str, u64)> {
+        Some(match self {
+            Self::Escape(nr) => ("frontend", u64::from(*nr)),
+            Self::Control(cmd) => ("control", u64::from(*cmd)),
+            Self::Alloc(class) => ("alloc", u64::from(*class)),
+            Self::AllocMemory(class) => ("alloc_memory", u64::from(*class)),
+            Self::VidHeap(function) => ("vid_heap", u64::from(*function)),
+            Self::Uvm(request) => ("uvm", *request),
+            Self::Foreign(..) => return None,
+        })
+    }
 }
 
 #[derive(Default)]
@@ -838,6 +854,23 @@ impl Audit<'_> {
         );
     }
 
+    fn in_abi(&self, key: &Key) -> bool {
+        let abi = &self.cfg.abi;
+        match key {
+            Key::Escape(nr) => abi.frontend_ioctl(*nr).is_some(),
+            Key::Control(cmd) => abi.rm_control(*cmd).is_some(),
+            Key::Alloc(class) | Key::AllocMemory(class) => {
+                abi.rm_alloc(ClassId::new(*class)).is_some()
+            }
+            Key::VidHeap(_) => abi.frontend_ioctl(c::NV_ESC_RM_VID_HEAP_CONTROL).is_some(),
+            Key::Uvm(request) => u32::try_from(*request)
+                .ok()
+                .and_then(|cmd| abi.uvm_ioctl(cmd))
+                .is_some(),
+            Key::Foreign(..) => false,
+        }
+    }
+
     fn describe(&self, key: &Key) -> String {
         let abi = &self.cfg.abi;
         match key {
@@ -1000,6 +1033,8 @@ pub struct Row {
     pub params: String,
     pub verdicts: String,
     pub handled: bool,
+    gvisor: Option<(&'static str, u64)>,
+    in_abi: bool,
 }
 
 pub fn audit(text: &str, cfg: &Config) -> (String, Vec<Row>) {
@@ -1190,6 +1225,8 @@ pub fn audit(text: &str, cfg: &Config) -> (String, Vec<Row>) {
                 params: list(&s.nested_sizes),
                 verdicts: counts(&s.verdicts),
                 handled: s.verdicts.keys().all(|v| v.starts_with("handled")),
+                gvisor: key.gvisor(),
+                in_abi: a.in_abi(key),
             }
         })
         .collect();
@@ -1197,7 +1234,7 @@ pub fn audit(text: &str, cfg: &Config) -> (String, Vec<Row>) {
 }
 
 /// The worklist over all traces as one table, and the line the roadmap quotes.
-pub fn combined(traces: &[(String, Vec<Row>)]) -> String {
+pub fn combined(traces: &[(String, Vec<Row>)], gvisor: Option<&Gvisor>) -> String {
     let mut order: Vec<&str> = Vec::new();
     for (_, rows) in traces {
         for r in rows {
@@ -1212,13 +1249,26 @@ pub fn combined(traces: &[(String, Vec<Row>)]) -> String {
         traces.len(),
         order.len()
     );
+    match gvisor {
+        Some(g) => {
+            let _ = writeln!(
+                o,
+                "gVisor column: {}; (a) denied here, gVisor allows; (b) denied by both; \
+                 (c) denied by both and in neither table; the proxy refuses with EINVAL",
+                g.source
+            );
+        }
+        None => {
+            let _ = writeln!(o, "gVisor column: no gVisor table for this driver");
+        }
+    }
     let _ = writeln!(
         o,
-        "| # | call | n: {} | block B | params B | proxy |",
+        "| # | call | n: {} | block B | params B | proxy | gVisor |",
         labels.join(" / ")
     );
-    let _ = writeln!(o, "|---|---|---|---|---|---|");
-    let mut denied = 0;
+    let _ = writeln!(o, "|---|---|---|---|---|---|---|");
+    let (mut denied, mut split, mut looser) = (0, [0; 3], 0);
     for (i, call) in order.iter().enumerate() {
         let hits: Vec<Option<&Row>> = traces
             .iter()
@@ -1249,10 +1299,48 @@ pub fn combined(traces: &[(String, Vec<Row>)]) -> String {
                 }
             }
         }
-        denied += usize::from(hits.iter().flatten().any(|r| !r.handled));
+        let first = hits
+            .iter()
+            .flatten()
+            .next()
+            .expect("a call comes from some trace");
+        let is_denied = hits.iter().flatten().any(|r| !r.handled);
+        denied += usize::from(is_denied);
+        let gv = match (gvisor, first.gvisor) {
+            (None, _) => "-".to_string(),
+            (Some(_), None) => "not an NVIDIA call".to_string(),
+            (Some(g), Some((table, value))) => {
+                let verdict = g.verdict(table, value);
+                let known = first.in_abi || !matches!(verdict, Verdict::Denies(None));
+                let (allows, text) = match verdict {
+                    Verdict::Allows(symbol) => (true, format!("allows {symbol}")),
+                    Verdict::Denies(Some((symbol, caps))) => (
+                        false,
+                        format!("denies {symbol} ({caps} only): {}", refusal(table)),
+                    ),
+                    Verdict::Denies(None) => {
+                        (false, format!("denies (not in table): {}", refusal(table)))
+                    }
+                };
+                match (is_denied, allows) {
+                    (true, true) => split[0] += 1,
+                    (true, false) => split[if known { 1 } else { 2 }] += 1,
+                    (false, false) => looser += 1,
+                    (false, true) => {}
+                }
+                let tag = match (is_denied, allows, known) {
+                    (true, true, _) => "(a) ",
+                    (true, false, true) => "(b) ",
+                    (true, false, false) => "(c) ",
+                    (false, false, _) => "HANDLED HERE ONLY: ",
+                    (false, true, _) => "",
+                };
+                format!("{tag}{text}")
+            }
+        };
         let _ = writeln!(
             o,
-            "| {} | {call} | {} | {} | {} | {} |",
+            "| {} | {call} | {} | {} | {} | {} | {gv} |",
             i + 1,
             n.join(" / "),
             merge(|r| &r.sizes, ","),
@@ -1261,5 +1349,13 @@ pub fn combined(traces: &[(String, Vec<Row>)]) -> String {
         );
     }
     let _ = writeln!(o, "denied: {denied} of {} distinct calls", order.len());
+    if gvisor.is_some() {
+        let [a, b, c] = split;
+        let _ = writeln!(
+            o,
+            "denied where gVisor allows: {a} of {denied}; gVisor denies too: {b}; \
+             in neither table: {c}; handled here where gVisor denies: {looser}"
+        );
+    }
     o
 }

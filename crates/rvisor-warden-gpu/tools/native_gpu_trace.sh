@@ -247,8 +247,11 @@ fi
 
 section "audit"
 ARGS=()
+GVISOR_TSV="$TOOLS/native_gpu_trace/gvisor_nvproxy_$DRIVER.tsv"
+if [ -f "$GVISOR_TSV" ]; then ARGS=(--gvisor "$GVISOR_TSV")
+else echo "no gVisor table for driver $DRIVER: the worklist is not split by what gVisor allows"; fi
 for l in ${LABELS[@]+"${LABELS[@]}"}; do ARGS+=(--label "$l" "$TRACE_DIR/$l.trace"); done
-if [ "${#ARGS[@]}" -eq 0 ]; then
+if [ "${#LABELS[@]}" -eq 0 ]; then
     echo "no trace recorded: nothing to audit"
 else
     run "nv_trace_audit" 300 "$AUDIT" --driver "$DRIVER" ${ALIASES[@]+"${ALIASES[@]}"} "${ARGS[@]}" \
@@ -266,7 +269,7 @@ fi
 section "summary"
 echo "raw traces are not posted: they stay in \$TRACE_DIR on the host that recorded them"
 printf '%s\n' ${SUMMARY[@]+"${SUMMARY[@]}"}
-grep -E '^denied: ' "$WORK/audit.txt" 2>/dev/null
+grep -E '^denied' "$WORK/audit.txt" 2>/dev/null
 if [ "$SELF_TEST" = 1 ]; then
     [ "$STATUS" = 0 ] && echo "native_gpu_trace.sh --self-test: PASS" || echo "native_gpu_trace.sh --self-test: FAIL"
 fi
