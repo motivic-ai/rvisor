@@ -5,6 +5,8 @@
 //! - [`LeaseTerm`]: worker membership lease term.
 //! - [`PlacementEpoch`]: per-job placement epoch.
 
+use sha2::{Digest as _, Sha256};
+
 use crate::WireError;
 
 /// 32-byte content digest.
@@ -13,16 +15,23 @@ pub type Digest = [u8; 32];
 /// 16-byte client idempotency key for a create or resume request.
 pub type RequestId = [u8; 16];
 
-/// Request id of one firing of a cron schedule: `schedule_id` then `scheduled_unix_sec` (wall-clock
-/// seconds of the slot, not of the dispatch), both little-endian. A dispatcher that fires a slot
-/// more than once produces one id, so the log's request-id dedup starts one run per slot.
-pub const fn deterministic_cron_firing_id(schedule_id: u64, scheduled_unix_sec: u64) -> RequestId {
-    let a = schedule_id.to_le_bytes();
-    let b = scheduled_unix_sec.to_le_bytes();
-    [
-        a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], b[0], b[1], b[2], b[3], b[4], b[5], b[6],
-        b[7],
-    ]
+/// Domain tag hashed in front of every cron firing id.
+pub const CRON_FIRING_ID_DOMAIN: &[u8] = b"rvisor.cron-firing.v1";
+
+/// Request id of one firing of a cron schedule: the first 16 bytes of
+/// `SHA-256(CRON_FIRING_ID_DOMAIN || schedule_id LE || scheduled_unix_sec LE)`, where
+/// `scheduled_unix_sec` is the slot's wall-clock second, not the dispatch time. A dispatcher that
+/// fires a slot more than once produces one id, so the log's request-id dedup starts one run per
+/// slot; the tag keeps it apart from client request ids and other derivations.
+pub fn deterministic_cron_firing_id(schedule_id: u64, scheduled_unix_sec: u64) -> RequestId {
+    let digest = Sha256::new()
+        .chain_update(CRON_FIRING_ID_DOMAIN)
+        .chain_update(schedule_id.to_le_bytes())
+        .chain_update(scheduled_unix_sec.to_le_bytes())
+        .finalize();
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&digest[..16]);
+    out
 }
 
 /// Tenant identifier.

@@ -2720,7 +2720,10 @@ mod tests {
                 policy_id: 0,
                 affinity_hint: AffinityHint::default(),
                 job_id: JobId::ZERO,
-                batch_start_deadline_unix_ms: 0,
+                batch_start_deadline_unix_ms: match tier {
+                    JobTier::Batch => 9_999_999_999,
+                    JobTier::OnDemand | JobTier::Spot => 0,
+                },
             },
         )
     }
@@ -2762,10 +2765,10 @@ mod tests {
 
         let requests: Vec<BatchPlacementRequest> = (1..=16)
             .map(|i| {
-                let tier = if i % 2 == 0 {
-                    JobTier::Spot
-                } else {
-                    JobTier::OnDemand
+                let tier = match i % 3 {
+                    0 => JobTier::Spot,
+                    1 => JobTier::OnDemand,
+                    _ => JobTier::Batch,
                 };
                 make_req(i, tier, 500, 512, 1)
             })
@@ -2783,7 +2786,7 @@ mod tests {
                 for &seed in &[0u64, 0xCAFE_BABE_1234_5678] {
                     // Test homogeneous OnDemand & homogeneous Spot batches for exact bit-parity
                     // (mixed batches split into two Wasm buckets so OnDemand never sees spot workers).
-                    for tier in [JobTier::OnDemand, JobTier::Spot] {
+                    for tier in [JobTier::OnDemand, JobTier::Spot, JobTier::Batch] {
                         let reqs: Vec<BatchPlacementRequest> = requests
                             .iter()
                             .filter(|r| r.request.flags.tier().unwrap() == tier)

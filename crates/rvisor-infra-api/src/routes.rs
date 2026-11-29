@@ -721,6 +721,11 @@ fn handle_create_sandbox(
             );
         }
     };
+    // Rollout rule: every decoder of create records (log replicas, schedulers, API fronts) must run
+    // a build that knows `Function`, `Workflow` and `Batch` before any such record is accepted, and
+    // nothing may be downgraded once one is committed. An N-1 follower skips the record and its
+    // sequence diverges; an N-1 scheduler stalls its poller; N-1 WAL replay refuses at startup.
+    // Step 6 must enforce this mechanically before lifting these refusals.
     match parsed.tier {
         JobTier::OnDemand | JobTier::Spot => {}
         JobTier::Batch => {

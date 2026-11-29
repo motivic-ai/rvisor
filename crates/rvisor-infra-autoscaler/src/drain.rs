@@ -155,7 +155,7 @@ impl HostedJob {
     /// [`JobTier::OnDemand`] jobs are never ended by preemption policy and always take `Move`
     /// during planned drains. Non-checkpointable [`JobTier::Spot`] jobs can only take `Terminate`.
     pub fn effective_outcome(&self) -> PreemptionOutcome {
-        if self.tier == JobTier::OnDemand {
+        if !self.tier.is_reclaimable() {
             PreemptionOutcome::Move
         } else if !self.checkpointable {
             PreemptionOutcome::Terminate
@@ -911,7 +911,7 @@ impl DrainOrchestrator {
 
         for job in non_terminate {
             // `JobTier::OnDemand` never accepts silent rollback to a spot pass (Minor 3).
-            if job.tier == JobTier::OnDemand {
+            if !job.tier.is_reclaimable() {
                 report.lost += 1;
                 report.outcomes.push(JobDrainOutcome {
                     job_id: job.job_id,
@@ -1219,7 +1219,7 @@ fn apply_pass_fallback<B: DrainBackend>(
     report: &mut DrainReport,
 ) -> Result<(), AutoscalerError> {
     // `spot.md`: On-demand jobs NEVER roll back through spot pass fallback (Minor 3).
-    if job.tier == JobTier::OnDemand {
+    if !job.tier.is_reclaimable() {
         return Err(AutoscalerError::Drain(format!(
             "planned drain could not ship JobTier::OnDemand job {:?} before cutoff; refusing rollback",
             job.job_id
@@ -1348,7 +1348,7 @@ fn batch_place_moves(
                 continue;
             }
             // Non-bypassable job-tier filter: OnDemand jobs never land on reclaimable workers.
-            if job.tier == JobTier::OnDemand && target.probe.reclaimable {
+            if !job.tier.is_reclaimable() && target.probe.reclaimable {
                 continue;
             }
             // Hardware compatibility (supports cross-pool Spot -> OnDemand spillover; M4).

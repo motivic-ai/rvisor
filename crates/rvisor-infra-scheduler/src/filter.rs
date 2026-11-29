@@ -193,10 +193,7 @@ pub const fn compute_placement_score(
         BuiltinPolicy::Spread => (clamped_rem, 65_535 - clamped_active),
     };
 
-    let spot_pref = match tier {
-        JobTier::Spot if reclaimable => 1u64,
-        _ => 0u64,
-    };
+    let spot_pref = (tier.is_reclaimable() && reclaimable) as u64;
     let tie = deterministic_tie_breaker(seed, req_idx, worker_id);
 
     let packed = ((affinity as u64) << 56)
@@ -551,6 +548,35 @@ mod tests {
                 None
             );
         }
+    }
+
+    #[test]
+    fn batch_tier_scores_reclaimable_workers_like_spot() {
+        let score = |tier, reclaimable| {
+            compute_placement_score(
+                BuiltinPolicy::Pack,
+                AffinityTier::None,
+                tier,
+                reclaimable,
+                2000,
+                4000,
+                4096,
+                8192,
+                1,
+                500,
+                256,
+                7,
+                0xCAFE,
+                0,
+            )
+        };
+        assert_eq!(score(JobTier::Batch, true), score(JobTier::Spot, true));
+        assert_eq!(score(JobTier::Batch, false), score(JobTier::Spot, false));
+        assert!(score(JobTier::Batch, true) > score(JobTier::Batch, false));
+        assert_eq!(
+            score(JobTier::OnDemand, true),
+            score(JobTier::OnDemand, false)
+        );
     }
 
     #[test]

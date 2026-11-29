@@ -285,8 +285,18 @@ fn v1_records_written_before_the_batch_field_still_decode() {
 #[test]
 fn cron_firing_id_is_one_id_per_schedule_slot() {
     let id = deterministic_cron_firing_id(0x0102_0304_0506_0708, 1_800_000_000);
-    assert_eq!(&id[0..8], &0x0102_0304_0506_0708u64.to_le_bytes());
-    assert_eq!(&id[8..16], &1_800_000_000u64.to_le_bytes());
+    // Python: hashlib.sha256(b"rvisor.cron-firing.v1" + struct.pack("<QQ", s, t)).digest()[:16]
+    assert_eq!(
+        id,
+        [
+            0x93, 0xb2, 0xc3, 0xd6, 0xb3, 0x3c, 0xbe, 0xe3, 0x95, 0x85, 0x37, 0x4b, 0x7e, 0xdc,
+            0x60, 0x98
+        ]
+    );
+    let mut packed = [0u8; 16];
+    packed[0..8].copy_from_slice(&0x0102_0304_0506_0708u64.to_le_bytes());
+    packed[8..16].copy_from_slice(&1_800_000_000u64.to_le_bytes());
+    assert_ne!(id, packed);
     assert_eq!(
         id,
         deterministic_cron_firing_id(0x0102_0304_0506_0708, 1_800_000_000)
