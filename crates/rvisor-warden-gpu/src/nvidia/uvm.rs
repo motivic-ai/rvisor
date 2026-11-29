@@ -1,8 +1,8 @@
 //! `/dev/nvidia-uvm` ioctls without descriptors whose parameters name GPUs by UUID.
 //!
 //! gVisor forwards them unexamined (`uvm.go` `uvmIoctlSimple`). Here every UUID must be
-//! an assigned GPU's guest-visible one (or zero, the CPU) and reaches the driver as the
-//! host UUID; copy-out restores the guest's. Addresses are the guest's, as in gVisor:
+//! an assigned GPU's guest-visible one (or the CPU's, `NV_PROCESSOR_UUID_CPU_DEFAULT`)
+//! and reaches the driver as the host UUID; copy-out restores the guest's. Addresses are the guest's, as in gVisor:
 //! the driver interprets them in the UVM VA space, not as pointers to dereference.
 
 use core::mem::{offset_of, size_of};
@@ -110,8 +110,7 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
             let mut primary = guest.clone();
             for &off in &offsets {
                 let uuid = NvUuid::from_bytes(&guest[off..]).map_err(super::staged::abi_err)?;
-                // A zero UUID names the CPU.
-                if uuid.uuid != [0; 16] {
+                if uuid.uuid != c::NV_PROCESSOR_UUID_CPU_DEFAULT {
                     let host = self.host_uuid(&uuid)?;
                     primary[off..off + NvUuid::SIZE].copy_from_slice(&host.uuid);
                 }
