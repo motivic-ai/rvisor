@@ -45,3 +45,77 @@ Host where arm64 verification ran: Apple M3 Pro (arm64, 11 cores, 18 GiB, macOS 
 
 4. **PR #247 (this handover PR) — branch `platform-arm64-roadmap` (worktree `/Users/jackieliu/proj/rvisor-worktrees/platform-arm64-roadmap`):**
    - **What:** `docs/roadmap/platform-arm64.md` only.
+
+---
+
+## Next steps, in order
+
+1. **Merge PR #77 (`platform-arm64-k3`, Package K3 — arm64 `SeccompTrapPlatform`)**
+   - **Goal:** Land the already-approved hardened arm64 `SeccompTrapPlatform` and arm64 `benches/trap_cost.rs` onto `main` and remove the `platform-arm64-k3` worktree.
+   - **Touches:** Already complete in PR #77 (`crates/rvisor-kernel-platform/src/{lib.rs,sys/aarch64.rs,systrap/{mod,arm64}.rs}`, `tests/acceptance_systrap_arm64.rs`, `benches/trap_cost.rs`, `BENCHMARKS.md`).
+   - **Done when:** `gh pr checks 77` reports `CI/Linux (arm64)` and `CI/Linux (x86_64)` green, `gh pr merge 77 --merge --delete-branch` succeeds, and on `main` `docker run --rm --init --platform linux/arm64 -v "$(pwd):/work" -w /work -e CARGO_TARGET_DIR=/work/target/linux-arm64 rvisor-dev:arm64 timeout 180 cargo test -p rvisor-kernel-platform` prints `49 passed; 0 failed`.
+   - **Depends on:** Nothing (independent non-author `APPROVE` already posted on `eb21a8e`).
+   - **Size:** `small`.
+
+2. **Finish, review, and merge PR #214 (`platform-arm64-scoreboard` — Issue #200 arm64 scoreboard & consolidated `BENCHMARKS.md`)**
+   - **Goal:** Wire arm64 `SeccompTrapPlatform` (`spin_ns=50us` and `spin_ns=0`) into `benches/runsc_scoreboard.rs`, record 5-run arm64 `runsc_scoreboard` and `dirty_pages` medians + spreads in `BENCHMARKS.md`, and fold `BENCHMARKS_VDSO.md` into `BENCHMARKS.md`.
+   - **Touches:** `crates/rvisor-kernel-platform/benches/guests/scoreboard_guest.c`, `crates/rvisor-kernel-platform/benches/runsc_scoreboard.rs`, `crates/rvisor-kernel-platform/BENCHMARKS.md`, delete `crates/rvisor-kernel-platform/BENCHMARKS_VDSO.md`. (Keep PR #77's `benches/trap_cost.rs` on merge.)
+   - **Done when:** Independent non-author `APPROVE`, CI green on arm64 + x86-64, and `docker run --rm --init --platform linux/arm64 -v "$(pwd):/work" -w /work -e CARGO_TARGET_DIR=/work/target/linux-arm64 rvisor-dev:arm64 timeout 180 cargo bench -p rvisor-kernel-platform --bench runsc_scoreboard` prints all 3 columns (`native Linux`, `runsc` [detected or explicitly marked unavailable], `rvisor SeccompTrap (spin_ns=50us)`, `rvisor SeccompTrap (spin_ns=0)`, `rvisor PtracePlatform`) with exit 0.
+   - **Depends on:** Step 1 (PR #77).
+   - **Size:** `small`.
+
+3. **Wire arm64 `SeccompTrapPlatform` into `rvisor-warden` and `rvisor-kernel-sys` Gate G1 tests (Issue #172 seam PR for `kernel` review)**
+   - **Goal:** Enable arm64 `SeccompTrapPlatform` as the Linux `aarch64` default in `rvisor-warden` (`PlatformBackend::{Auto, SeccompTrap, Ptrace}` + `RVISOR_PLATFORM` selection, mirroring x86-64 PR #217), add arm64 `SeccompTrapPlatform` coverage alongside `PtracePlatform` in `rvisor-kernel-sys` live tests, and measure end-to-end `rvisor-warden --run` on arm64 `SeccompTrapPlatform`.
+   - **Touches:** `crates/rvisor-warden/src/runtime.rs`, `crates/rvisor-warden/tests/acceptance_r8.rs`, `crates/rvisor-kernel-sys/tests/{common/mod.rs,acceptance_r6_delivery.rs,acceptance_r7a.rs}`. (Cross-swath into `kernel`: open PR for `kernel` lead review; do not self-merge.)
+   - **Done when:** Inside `rvisor-dev:arm64` (`timeout 180`), `cargo test -p rvisor-kernel-sys`, `cargo test -p rvisor-warden` (verified with both `RVISOR_PLATFORM=systrap` and `RVISOR_PLATFORM=ptrace`), and `cargo test -p rvisor-conformance --test acceptance_i1` all exit 0 with 0 failures, AND `cargo xtask bench runtime --startup-iters 5 --syscall-iters 20000 --pagefault-pages 256 --warden-bin target/linux-arm64/release/rvisor-warden` completes cleanly on arm64 `SeccompTrapPlatform`.
+   - **Depends on:** Step 1 (PR #77) and PR #217 (coordinate with `kernel` on Issue #172 to avoid conflicts in `rvisor-warden/src/runtime.rs`).
+   - **Size:** `medium`.
+
+4. **Measure true 3-column arm64 scoreboard (`native | runsc | rvisor-warden`) and `UFFD_FEATURE_WP_ASYNC` on rented native arm64 Linux (Issues #14, #200, #229)**
+   - **Goal:** Replace empty `runsc` and `UFFD_FEATURE_WP_ASYNC` cells on arm64 with same-machine, same-run numbers on a native 4-vCPU arm64 Linux host with `runsc` and `CONFIG_USERFAULTFD` (available now per Issue #229).
+   - **Touches:** Comment on Issue #14 requesting the rented run (exact commands below); then commit verbatim output to `crates/rvisor-kernel-platform/BENCHMARKS.md` (and `crates/rvisor-bench/BENCHMARKS.md` with `devex`).
+   - **Done when:** On a native arm64 Linux >= 6.10 host with `runsc` installed, `cargo bench -p rvisor-kernel-platform --bench runsc_scoreboard`, `cargo bench -p rvisor-kernel-platform --bench trap_cost`, `cargo bench -p rvisor-kernel-platform --bench dirty_pages`, and `cargo xtask bench runtime --warden-bin target/release/rvisor-warden` all print non-empty `native`, `runsc --platform=systrap`, `runsc --platform=ptrace`, and `rvisor` columns (plus `UFFD_FEATURE_WP_ASYNC` rows), and verbatim 5-run medians + spreads are committed in `BENCHMARKS.md`.
+   - **Depends on:** Steps 2 and 3; Issue #229 orchestrator run.
+   - **Size:** `small`.
+
+5. **Wire K5 arm64 vDSO into `rvisor-kernel-sys` / `rvisor-warden` (M2/M3/M7 seam PR for `kernel` review)**
+   - **Goal:** Map `ARM64_VVAR_PAGE` + `ARM64_VDSO_PAGE` via `install_arm64_vdso`, emit `AT_SYSINFO_EHDR = ARM64_VDSO_PAGE` in `load_static_elf64`, periodically recalibrate via `VvarUpdater::calibrate_from_host`, and hook `freeze_for_snapshot` / `from_restored_raw` + `bump_clone_generation` into M3 snapshot/restore/clone.
+   - **Touches:** `crates/rvisor-kernel-sys/src/elf.rs`, `crates/rvisor-warden/src/runtime.rs`, `crates/rvisor-warden-snapshot` (hooks), plus a live arm64 test in `rvisor-kernel-sys`. (Cross-swath: open for `kernel` lead review.)
+   - **Done when:** A live arm64 static musl or freestanding guest calling `clock_gettime(CLOCK_MONOTONIC)` through `AT_SYSINFO_EHDR` under `rvisor-warden` executes 10,000 calls with 0 `SYS_clock_gettime` exits, and snapshot/restore across a shifted `CNTVCT_EL0` preserves monotonic time.
+   - **Depends on:** Step 3 (and PR #170 / M3 snapshot hooks).
+   - **Size:** `medium`.
+
+6. **Refresh `docs/swaths/platform-arm64.md` and close/update Issues #7, #172, #200**
+   - **Goal:** Bring the swath handbook up to date with merged K5 (PR #82), PR #208, K3 (PR #77), PR #214, and arm64 Gate G1 `SeccompTrapPlatform` status.
+   - **Touches:** `docs/swaths/platform-arm64.md`.
+   - **Done when:** PR touching `docs/swaths/platform-arm64.md` is reviewed and merged with CI green, and every command/number matches `BENCHMARKS.md`.
+   - **Depends on:** Steps 1–3.
+   - **Size:** `small`.
+
+7. **Concurrent multi-vCPU threads in `SeccompTrapPlatform` (unblocks M2 `F7` multi-threaded guests: Go, Python, Rust threads)**
+   - **Goal:** Extend the hardened 2-thread stub (`Thread 0 MM` + `Thread 1 vCPU`) so multiple vCPUs in one `SpaceId` execute concurrently across cores without serializing on `stub.rpc_lock` (while preserving separate MM vs vCPU seccomp filters, RO `MmReqPage`, and `KICK_SIG = 64` isolation). Coordinate symmetrically with `platform-x86` on Issue #7.
+   - **Touches:** `crates/rvisor-kernel-platform/src/systrap/{arm64.rs,x86_64.rs}`, `crates/rvisor-kernel-platform/tests/acceptance_systrap_arm64.rs`.
+   - **Done when:** A live test in `acceptance_systrap_arm64` runs vCPU 0 spinning on an atomic flag in guest memory while vCPU 1 in the **same** `SpaceId` writes the flag concurrently on another host thread, completing without kicking vCPU 0; all existing security tests stay green.
+   - **Depends on:** Step 1; coordinate on Issue #7 with `platform-x86`.
+   - **Size:** `medium`.
+
+8. **K3 syscall-site patching experiment & M7 application scoreboard (K3/K7)**
+   - **Goal:** Benchmark patching frequent `svc #0` call sites to jump to an in-stub trampoline against plain `SECCOMP_RET_TRAP` on arm64 (keeping snapshots unpatched per Hazard B:F7.2), and run M7 microbenchmarks + applications (Python/Node startup, SQLite, Redis, nginx) vs native and `runsc` on native arm64 Linux.
+   - **Touches:** `crates/rvisor-kernel-platform/src/systrap/arm64.rs`, `crates/rvisor-kernel-platform/BENCHMARKS.md`, `crates/rvisor-bench/`.
+   - **Done when:** Reproducible bench committed comparing unpatched vs patched arm64 `SeccompTrapPlatform` (keep only if speedup justifies complexity) and M7 arm64 3-column application numbers committed.
+   - **Depends on:** Steps 3, 4, 7, and M2 (`F5` dynamic ELF / `W3` syscalls).
+   - **Size:** `large`.
+
+9. **Arm64 host-mode KVM backend (Package K1)**
+   - **Goal:** Implement `crates/rvisor-kernel-platform/src/kvm/arm64.rs` mirroring `kvm/x86_64.rs` (`KVM_CREATE_VM`, 48-bit 4-level stage-1 guest page tables with 2 MiB block descriptors, fixed guest-physical memslots, minimal EL1 exception vector table leaving to EL2/host via HVC/MMIO, dirty-log translation to `(RegionId, page_offset, page_count)`).
+   - **Touches:** `crates/rvisor-kernel-platform/src/{kvm/{mod,arm64}.rs,lib.rs}`, `tests/acceptance_kvm_arm64.rs`, `benches/{trap_cost,runsc_scoreboard}.rs`, `BENCHMARKS.md`.
+   - **Done when:** On a bare-metal arm64 Linux host with `/dev/kvm`, `cargo test -p rvisor-kernel-platform --test acceptance_kvm_arm64` passes all tests and `cargo bench -p rvisor-kernel-platform --bench runsc_scoreboard` reports non-empty `rvisor KvmPlatform` vs `runsc --platform=kvm` columns.
+   - **Depends on:** Rented bare-metal arm64 Linux with `/dev/kvm` (Issue #14 & Issue #229 quota increase).
+   - **Size:** `large`.
+
+10. **Arm64 ring-0 KVM (Package K2) and M10 device mapping (`MapSource::Device`)**
+    - **Goal:** Follow `platform-x86`'s PR #226 K2(a)/K2(b) design and benchmark methodology on arm64 bare-metal KVM once K1 lands; implement `MapSource::Device` in arm64 `SeccompTrapPlatform` / `KvmPlatform` when M10 D2 lands.
+    - **Touches:** `crates/rvisor-kernel-platform/src/{kvm/,systrap/arm64.rs}`.
+    - **Done when:** K2(a) vs K2(b) arm64 prototype numbers settled in `BENCHMARKS.md` on bare-metal arm64 KVM; `MapSource::Device` passes M10 D2 acceptance tests.
+    - **Depends on:** Step 9, PR #226 K2 decision, Issue #229 bare-metal KVM / M10 D2.
+    - **Size:** `large`.
