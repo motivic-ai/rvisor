@@ -8,7 +8,7 @@ Implement `rvisor-worker` v0, shipped as the single static bundle executable (ex
 - **Batched `spawn` with two per-item answers:** Enforce fencing against both `LeaderTerm` and `LeaseTerm`, check tombstones and draining state, check capacity, reply `SpawnAdmitReply` immediately per item (never waiting for other items in the batch), launch `rvisor-warden` (connecting to the warden's control socket), and emit `SpawnReadyEvent` per item once the warden reports `Ready` (or `Failed`).
 - **Idempotency and `cancel`:** Keep `(request_id, attempt)` idempotent until the request deadline. Answer `CancelRequest` with `Cancelled`, `Running`, or `Exited`, recording a tombstone on cancellation so delayed `SpawnBatch` pushes for the same `(request_id, attempt)` are refused with `RefusalReason::Tombstoned`.
 - **`terminate` and `drain`:** Route `TerminateRequest` to the hosting warden (respecting `LeaderTerm`/`LeaseTerm`/`PlacementEpoch`), and on `DrainRequest` cordon immediately (refusing new spawns with `RefusalReason::Draining`) and flush the exit outbox.
-- **Restart-surviving journal and re-attach:** Persist tombstones, highest seen `LeaderTerm`, active sandbox metadata, and the undelivered exit outbox in `--journal-dir` (memory-backed/tmpfs-safe atomic files are enough — survives worker process restart, not host reboot). On restart, reload the journal, re-attach to live warden control sockets, read any warden exit journals written while the worker was down, and keep delivering exit outbox entries until `ExitAck`.
+- **Restart-surviving journal and re-attach:** Persist tombstones, highest seen `LeaderTerm`, active job metadata, and the undelivered exit outbox in `--journal-dir` (memory-backed/tmpfs-safe atomic files are enough — survives worker process restart, not host reboot). On restart, reload the journal, re-attach to live warden control sockets, read any warden exit journals written while the worker was down, and keep delivering exit outbox entries until `ExitAck`.
 - **Single-bundle personality dispatch:** Support running as `--personality worker|pager|switch|gpuio` (or via `argv[0]` basename) so one static executable carries all host daemons.
 
 Keep the crate `#![forbid(unsafe_code)]`.
@@ -39,7 +39,7 @@ cargo xtask test rvisor-worker acceptance_n4
 
 ## Known Hazards
 
-- **Stale pushes on sandboxes the worker never hosted:** A worker holds no `PlacementEpoch` for a sandbox it has never seen, so delayed pushes can only be stopped by checking `LeaderTerm`, `LeaseTerm`, and `(request_id, attempt)` tombstones.
+- **Stale pushes on jobs the worker never hosted:** A worker holds no `PlacementEpoch` for a job it has never seen, so delayed pushes can only be stopped by checking `LeaderTerm`, `LeaseTerm`, and `(request_id, attempt)` tombstones.
 - **Two independent answers per batch item:** Never wait for all items in a `SpawnBatch` to admit or become ready before replying; answer each item immediately as its admission and readiness complete.
 - **Worker process restarts:** Tombstones, highest leader terms, and undelivered exits must survive a worker process restart without losing exits or admitting a previously cancelled `(request_id, attempt)`.
 - **Lease deadline and fence margin:** Track the lease on a monotonic clock (never wall clock) and pass each warden its fenced deadline (`lease_duration_ms - fence_margin_ms`).

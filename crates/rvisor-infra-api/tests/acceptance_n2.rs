@@ -135,11 +135,11 @@ fn n2_create_idempotent_retry_and_terminate_routing() {
         "create failed: {status1} {body1}"
     );
     assert!(
-        body1.contains("sandbox_id="),
-        "expected log-assigned sandbox_id in response, got: {body1}"
+        body1.contains("job_id="),
+        "expected log-assigned job_id in response, got: {body1}"
     );
 
-    // Idempotent retry with identical request_id must return the exact same sandbox_id.
+    // Idempotent retry with identical request_id must return the exact same job_id.
     let (status2, body2) = http_request(api_addr, "POST", "/v1/sandboxes", create_body);
     assert!(status2 == 200 || status2 == 201);
     assert_eq!(body1.trim(), body2.trim());
