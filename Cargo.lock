@@ -548,6 +548,9 @@ dependencies = [
 name = "rvisor-worker-switch"
 version = "0.1.0"
 dependencies = [
+ "ring",
+ "rvisor-infra-edge",
+ "rvisor-kernel-net",
  "rvisor-protocol",
  "rvisor-ring",
 ]
