@@ -709,14 +709,14 @@ pub(crate) fn openat_impl(
 /// Convert a Linux millisecond `timeout` (`< 0` infinite, `== 0` immediate, `> 0` relative)
 /// into an optional [`Deadline`].
 #[inline]
-pub(crate) fn millis_to_deadline(timeout_ms: i32) -> Option<Deadline> {
+pub(crate) fn millis_to_deadline(tasks: &TaskTables, timeout_ms: i32) -> Option<Deadline> {
     if timeout_ms < 0 {
         None
     } else if timeout_ms == 0 {
         Some(Deadline::new(ClockId::Monotonic, 0))
     } else {
         let ns = (timeout_ms as u64).saturating_mul(1_000_000);
-        Some(ClockId::Monotonic.deadline_after(ns))
+        Some(tasks.clock_rebase().deadline_after(ClockId::Monotonic, ns))
     }
 }
 
@@ -755,8 +755,8 @@ pub(crate) fn epoll_wait_impl(
     }
 
     let current_pc = ctx.tasks.general_regs(ctx.owner).pc;
-    let deadline =
-        resumed_restart_deadline(ctx, current_pc).or_else(|| millis_to_deadline(timeout_ms));
+    let deadline = resumed_restart_deadline(ctx, current_pc)
+        .or_else(|| millis_to_deadline(ctx.tasks, timeout_ms));
 
     let installed_sigmask = if sigmask_ptr != 0 {
         if sigsetsize != 8 {

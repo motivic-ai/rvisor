@@ -14,8 +14,8 @@ pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
     let nfds = args.args[1];
     let timeout_ms = args.args[2] as i32;
     let current_pc = ctx.tasks.general_regs(ctx.owner).pc;
-    let deadline =
-        resumed_restart_deadline(ctx, current_pc).or_else(|| millis_to_deadline(timeout_ms));
+    let deadline = resumed_restart_deadline(ctx, current_pc)
+        .or_else(|| millis_to_deadline(ctx.tasks, timeout_ms));
 
     poll_impl(ctx, fds_ptr, nfds, deadline, 0, 8)
 }

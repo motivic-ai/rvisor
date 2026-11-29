@@ -11,6 +11,8 @@
 //! - `vdso_clock watch <ms>`: prints `ready`, reads through musl until its own
 //!   clock has advanced `ms` milliseconds, then prints
 //!   `ok reads=<n> max_gap_ns=<g>` (exit 0), or `backward` (exit 3).
+//! - `vdso_clock nap <ms>`: prints `ready`, spins on its clock for 500 ms, sleeps `ms`
+//!   milliseconds with `nanosleep`, then prints `ok slept_ns=<ns>` as its clock saw it.
 
 #![no_main]
 
@@ -34,6 +36,7 @@ unsafe extern "C" {
     fn clock_gettime(clk: c_int, ts: *mut Timespec) -> c_int;
     fn syscall(nr: c_long, ...) -> c_long;
     fn getauxval(kind: u64) -> u64;
+    fn nanosleep(req: *const Timespec, rem: *mut Timespec) -> c_int;
     fn write(fd: c_int, buf: *const c_void, count: usize) -> isize;
 }
 
@@ -120,6 +123,21 @@ fn watch(ms: u64) -> c_int {
     0
 }
 
+fn nap(ms: u64) -> c_int {
+    emit(format_args!("ready\n"));
+    let spin_end = libc_now() + 500_000_000;
+    while libc_now() < spin_end {}
+    let req = Timespec {
+        sec: (ms / 1000) as i64,
+        nsec: (ms % 1000 * 1_000_000) as i64,
+    };
+    let start = libc_now();
+    unsafe { nanosleep(&req, std::ptr::null_mut()) };
+    let slept = libc_now() - start;
+    emit(format_args!("ok slept_ns={slept}\n"));
+    0
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn main(argc: c_int, argv: *const *const c_char) -> c_int {
     let mode = if argc > 1 { arg(argv, 1) } else { b"libc" };
@@ -135,6 +153,7 @@ pub extern "C" fn main(argc: c_int, argv: *const *const c_char) -> c_int {
         b"libc" => timed(n, libc_now),
         b"syscall" => timed(n, syscall_now),
         b"watch" => watch(n),
+        b"nap" => nap(n),
         _ => 2,
     }
 }
