@@ -2272,7 +2272,7 @@ fn regression_futex_unqueue_vs_concurrent_requeue_stress() {
             let keys = [key_a, key_same, key_diff];
             let mut i = 0usize;
             t_bar.wait();
-            while !t_done.load(Ordering::Acquire) {
+            while i == 0 || !t_done.load(Ordering::Acquire) {
                 let k = keys[(idx + i) % keys.len()];
                 // Ultra-short 50-150 us timeout forces constant `unqueue_waiter` racing requeues!
                 let dl = ClockId::Monotonic.deadline_after(50_000 + ((i as u64 % 3) * 50_000));
@@ -2288,7 +2288,7 @@ fn regression_futex_unqueue_vs_concurrent_requeue_stress() {
                 if res == Err(FutexError::InterruptedForStop) {
                     t_tasks.clear_task_stop(w.task);
                 }
-                t_cnt.fetch_add(1, Ordering::Relaxed);
+                t_cnt.fetch_add(1, Ordering::Release);
                 i += 1;
                 if (i & 31) == 0 {
                     reg.quiesce();
@@ -2305,6 +2305,7 @@ fn regression_futex_unqueue_vs_concurrent_requeue_stress() {
         let t_mem = Arc::clone(&mem);
         let t_bar = Arc::clone(&barrier);
         let t_ops = Arc::clone(&requeue_ops);
+        let t_cnt = Arc::clone(&waiter_unqueues);
         let t_wh = Arc::clone(&waiter_handles);
         joins.push(thread::spawn(move || {
             let _reg = t_domain.register();
@@ -2315,7 +2316,8 @@ fn regression_futex_unqueue_vs_concurrent_requeue_stress() {
                 _ => [(key_diff, key_same), (key_a, key_diff)],
             };
             t_bar.wait();
-            for iter in 0..400usize {
+            let mut iter = 0usize;
+            while iter < 400 || (t_cnt.load(Ordering::Acquire) < 6 && iter < 4000) {
                 let (src, dst) = pairs[iter & 1];
                 // Mix pure requeue (`max_wake = 0`) and wake+requeue (`max_wake = 1`).
                 let max_wake = (iter & 1) as u32;
@@ -2333,6 +2335,10 @@ fn regression_futex_unqueue_vs_concurrent_requeue_stress() {
                     t_tasks.request_task_stop(target);
                 }
                 t_ops.fetch_add(1, Ordering::Relaxed);
+                iter += 1;
+                if iter >= 400 && (iter & 15) == 0 {
+                    thread::yield_now();
+                }
             }
         }));
     }
@@ -2350,8 +2356,8 @@ fn regression_futex_unqueue_vs_concurrent_requeue_stress() {
     for j in joins {
         j.join().unwrap();
     }
-    assert_eq!(requeue_ops.load(Ordering::Acquire), 1600);
-    assert!(waiter_unqueues.load(Ordering::Acquire) > 0);
+    assert!(requeue_ops.load(Ordering::Acquire) >= 1600);
+    assert!(waiter_unqueues.load(Ordering::Acquire) >= 6);
     assert_eq!(tasks.futex_table().live_waiter_count(), 0);
 
     // Low #12: Shared-futex `InterruptedForStop` preserves guest virtual `uaddr` in `args[0]`

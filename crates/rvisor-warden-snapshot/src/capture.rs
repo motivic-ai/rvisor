@@ -26,8 +26,9 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use rvisor_blob::{BlobId, BlobStore, DEFAULT_BLOB_CAP, ExtentPacker, split_fixed};
+use rvisor_kernel_abi::mm::{MAP_ANONYMOUS, MAP_FIXED, MAP_PRIVATE, MAP_SHARED};
 use rvisor_kernel_core::kind::{AddressSpace, FileContent, Task};
-use rvisor_kernel_core::{ObjectKind, Platform, host};
+use rvisor_kernel_core::{ObjectKind, Platform, Prot, host};
 use rvisor_kernel_frames::{DirtyPageSet, ExtentId, ExtentPool, ExtentSlice, PAGE_SIZE};
 use rvisor_kernel_mm::{MappingFlags, MmManager};
 use rvisor_kernel_table::{
@@ -198,6 +199,23 @@ pub struct TableLineage {
     pub last_dir_free_digest: u64,
 }
 
+/// Exact page range backed lazily by [`SnapshotLineage::last_memory_tree_root`]
+/// through a specific [`FileContent`] handle created by
+/// [`SnapshotEngine::restore_snapshot`].
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct LazyBackedRange {
+    /// Starting logical 4 KiB page in the snapshot extent tree (`vma.start / PAGE_SIZE`
+    /// for an `AddressSpace`, `0` for a `FileContent`).
+    pub page_start: u64,
+    /// Exclusive ending logical 4 KiB page (`page_end > page_start`).
+    pub page_end: u64,
+    /// Exact `Handle<FileContent>` created by `restore_snapshot` (`lazy_fc` for
+    /// address-space VMAs; the restored `FileContent` handle for `FileContent` objects).
+    pub file_content: Handle<FileContent>,
+    /// Expected `file_offset / PAGE_SIZE` inside `file_content` at `page_start`.
+    pub base_file_page: u64,
+}
+
 /// Incremental snapshot lineage tracked by a warden across successive snapshots.
 #[derive(Clone, Debug)]
 pub struct SnapshotLineage {
@@ -205,11 +223,17 @@ pub struct SnapshotLineage {
     pub last_manifest: Option<BlobId>,
     pub last_memory_tree_root: Option<BlobId>,
     pub tables: HashMap<String, TableLineage>,
-    /// Per-object map of `page -> CleanPageRecord` from the last committed snapshot.
+    /// Per-object map of `page -> CleanPageRecord` from the last committed snapshot
+    /// (tracks only resident/faulted pages — never materialized eagerly on restore).
     pub clean_pages: HashMap<u64, HashMap<u64, CleanPageRecord>>,
-    /// Objects lazily restored from `last_memory_tree_root` whose unfaulted pages
-    /// remain live in that tree until explicitly overwritten or unmapped.
+    /// Objects lazily restored from `last_memory_tree_root` that still carry at
+    /// least one unfaulted lazy range in `lazy_backed_ranges`.
     pub lazy_backed_objects: HashSet<u64>,
+    /// Exact per-object unfaulted lazy page ranges with backing identity
+    /// (`Handle<FileContent>` + aligned `base_file_page`) so `munmap`, `MAP_FIXED`
+    /// replacement, `brk` shrink, and `truncate_file` shrink+regrow invalidate the
+    /// exact affected intervals cleanly.
+    pub lazy_backed_ranges: HashMap<u64, Vec<LazyBackedRange>>,
 }
 
 impl Default for SnapshotLineage {
@@ -233,6 +257,7 @@ impl SnapshotLineage {
             tables: HashMap::new(),
             clean_pages: HashMap::new(),
             lazy_backed_objects: HashSet::new(),
+            lazy_backed_ranges: HashMap::new(),
         }
     }
 }
@@ -389,13 +414,73 @@ enum FrozenRunSource {
     CopiedBytes(Vec<u8>),
 }
 
+/// RAII rollback guard pairing [`FrozenExtentHold`] with the drained STW
+/// `dirty_pages` and `frozen_runs`.
+///
+/// If [`FrozenSnapshot`] is dropped without committing — or if `commit_to_store`
+/// returns `Err(...)` or panics before the manifest commits — `Drop::drop` runs
+/// strictly BEFORE `self.hold` drops, re-marking every drained dirty page back
+/// into `ExtentPool` while every extent is still pinned resident so the next
+/// delta snapshot never loses modified pages.
+struct FrozenMemoryGuard {
+    hold: FrozenExtentHold,
+    frozen_runs: Vec<FrozenPageRun>,
+    dirty_pages: DirtyPageSet,
+    committed: bool,
+}
+
+impl FrozenMemoryGuard {
+    fn mark_committed(&mut self) {
+        self.committed = true;
+    }
+
+    fn rollback_dirty_if_uncommitted(&mut self) {
+        if self.committed || self.dirty_pages.is_empty() {
+            return;
+        }
+        let pool = self.hold.pool();
+        for run in &self.frozen_runs {
+            let FrozenRunSource::Extent(slice) = &run.source else {
+                continue;
+            };
+            let mut dirty_start: Option<u32> = None;
+            for rel in 0..slice.page_count {
+                let ext_page = slice.start_page + rel;
+                let is_dirty = pool
+                    .dirty_page_for(slice.extent, ext_page)
+                    .is_ok_and(|dp| self.dirty_pages.contains(dp));
+                if is_dirty {
+                    if dirty_start.is_none() {
+                        dirty_start = Some(ext_page);
+                    }
+                } else if let Some(ds) = dirty_start.take() {
+                    let _ =
+                        pool.mark_slice_dirty(ExtentSlice::new(slice.extent, ds, ext_page - ds));
+                }
+            }
+            if let Some(ds) = dirty_start {
+                let end = slice.start_page + slice.page_count;
+                let _ = pool.mark_slice_dirty(ExtentSlice::new(slice.extent, ds, end - ds));
+            }
+        }
+    }
+}
+
+impl Drop for FrozenMemoryGuard {
+    fn drop(&mut self) {
+        self.rollback_dirty_if_uncommitted();
+    }
+}
+
 /// Self-contained frozen snapshot state produced by [`SnapshotEngine::prepare_snapshot_stw`].
 ///
 /// The guest sandbox is **already resumed** when this struct is returned!
 /// Calling [`Self::commit_to_store`] or [`Self::commit_in_background`] performs
 /// all hashing, false-dirt checks, CoW extent-tree updates, and blob writes
 /// concurrently with live guest execution, and releases [`FrozenExtentHold`]
-/// automatically on completion, error, or drop.
+/// automatically on completion, error, or drop. Dropping an uncommitted
+/// `FrozenSnapshot` (or failing during commit) automatically rolls back the
+/// drained dirty-page state into `ExtentPool` before releasing frozen holds.
 pub struct FrozenSnapshot {
     options: CaptureOptions,
     lineage: SnapshotLineage,
@@ -404,11 +489,13 @@ pub struct FrozenSnapshot {
     tables: Vec<CapturedTablePayload>,
     memory_spaces: Vec<MemorySpaceDesc>,
     file_contents: Vec<FileContentDesc>,
-    frozen_runs: Vec<FrozenPageRun>,
-    /// Live mapped page ranges per `object_id` (used to detect unmapped pages).
-    live_mapped_ranges: HashMap<u64, Vec<(u64, u64)>>,
-    dirty_pages: DirtyPageSet,
-    hold: FrozenExtentHold,
+    /// Lazy ranges from `lineage.lazy_backed_ranges` whose exact `(file_content, file_offset)`
+    /// backing identity remained valid at STW time.
+    surviving_lazy_ranges: HashMap<u64, Vec<LazyBackedRange>>,
+    /// Lazy page intervals invalidated by `munmap`, `MAP_FIXED` replacement, `brk` shrink,
+    /// or `truncate_file` shrink since the last snapshot.
+    invalidated_lazy_ranges: HashMap<u64, Vec<(u64, u64)>>,
+    mem_guard: FrozenMemoryGuard,
     transient_secrets: Option<Vec<u8>>,
     live_tasks: Vec<CapturedTaskState>,
     stw_pause_ns: u64,
@@ -420,13 +507,13 @@ impl FrozenSnapshot {
     /// Number of 4 KiB pages currently pinned in this snapshot's [`FrozenExtentHold`].
     #[inline]
     pub fn held_page_count(&self) -> usize {
-        self.hold.held_page_count()
+        self.mem_guard.hold.held_page_count()
     }
 
     /// Number of coalesced extent slices currently held frozen.
     #[inline]
     pub fn held_slice_count(&self) -> usize {
-        self.hold.held_slice_count()
+        self.mem_guard.hold.held_slice_count()
     }
 
     /// Stop-the-world pause duration in nanoseconds.
@@ -449,14 +536,16 @@ impl FrozenSnapshot {
 
     /// Hash frozen extents, filter false dirt, pack dirty data blobs, update
     /// the persistent CoW extent tree, commit table/manifest blobs into `store`,
-    /// and release every frozen extent hold (even on error or panic).
+    /// and release every frozen extent hold (rolling back drained dirty state
+    /// automatically on error or panic).
     pub fn commit_to_store(
         self,
         store: &Arc<dyn BlobStore>,
     ) -> Result<CommittedSnapshot, SnapshotError> {
         let commit_start_ns = host().monotonic_nanos();
-        // Destructure so `hold` drops deterministically at the end of this scope
-        // (and on any early `?` error return or unwind).
+        // Destructure keeping `mem_guard` armed until `manifest.commit` succeeds;
+        // any early `?` error return or unwind drops `mem_guard` while uncommitted,
+        // restoring dirty bits into `ExtentPool` before releasing `hold`.
         let Self {
             options,
             mut lineage,
@@ -465,10 +554,9 @@ impl FrozenSnapshot {
             tables,
             memory_spaces,
             file_contents,
-            frozen_runs,
-            live_mapped_ranges,
-            dirty_pages,
-            hold,
+            surviving_lazy_ranges,
+            invalidated_lazy_ranges,
+            mut mem_guard,
             transient_secrets,
             live_tasks,
             stw_pause_ns,
@@ -565,22 +653,23 @@ impl FrozenSnapshot {
             let root = if is_full {
                 commit_memory_full(
                     store,
-                    hold.pool(),
+                    mem_guard.hold.pool(),
                     &options,
                     &mut lineage,
-                    &frozen_runs,
-                    &live_mapped_ranges,
+                    &mem_guard.frozen_runs,
+                    &surviving_lazy_ranges,
                     &mut stats,
                 )?
             } else {
                 commit_memory_delta(
                     store,
-                    hold.pool(),
+                    mem_guard.hold.pool(),
                     &options,
                     &mut lineage,
-                    &frozen_runs,
-                    &live_mapped_ranges,
-                    &dirty_pages,
+                    &mem_guard.frozen_runs,
+                    &surviving_lazy_ranges,
+                    &invalidated_lazy_ranges,
+                    &mem_guard.dirty_pages,
                     &mut stats,
                 )?
             };
@@ -618,8 +707,10 @@ impl FrozenSnapshot {
         stats.index_bytes_written += manifest_meta.size;
         lineage.last_manifest = Some(manifest_id);
 
-        // Explicitly release all frozen extent holds now that every blob is committed.
-        drop(hold);
+        // Disarm dirty rollback and explicitly release all frozen extent holds now
+        // that every blob and the manifest are durably committed.
+        mem_guard.mark_committed();
+        drop(mem_guard);
 
         stats.background_commit_ns = host().monotonic_nanos().saturating_sub(commit_start_ns);
 
@@ -710,10 +801,11 @@ impl SnapshotEngine {
                 "gpu_meta supplied without SnapshotParts::GPU".into(),
             ));
         }
-        if options.blob_cap == 0 {
-            return Err(SnapshotError::InvalidArgument(
-                "CaptureOptions.blob_cap must be > 0".into(),
-            ));
+        if options.blob_cap < PAGE_SIZE || !options.blob_cap.is_multiple_of(PAGE_SIZE) {
+            return Err(SnapshotError::InvalidArgument(format!(
+                "CaptureOptions.blob_cap ({}) must be >= PAGE_SIZE ({PAGE_SIZE}) and page-aligned",
+                options.blob_cap
+            )));
         }
 
         // Durable snapshots MUST NEVER capture or embed TLS/transient secrets!
@@ -765,12 +857,25 @@ impl SnapshotEngine {
                         p.index.delta_layers.len() >= options.max_table_delta_layers
                     }));
 
-            let (bytes, dumped_full) = if need_full {
+            let (mut bytes, mut dumped_full) = if need_full {
                 (tbl.dump_full()?, true)
             } else {
                 (tbl.dump_dirty_delta()?, false)
             };
-            let info = inspect_snapshot(&bytes)?;
+            let mut info = inspect_snapshot(&bytes)?;
+
+            // If an earlier STW capture advanced this table's baseline (and consumed
+            // host dirty bits) but was aborted/dropped before committing into `lineage`,
+            // `info.parent_digest` diverges from `prev.last_digest`. Fall back cleanly
+            // to `dump_full()` so zero table row mutations are ever lost.
+            if !dumped_full
+                && let Some(prev) = prev_tbl
+                && info.parent_digest != prev.last_digest
+            {
+                bytes = tbl.dump_full()?;
+                dumped_full = true;
+                info = inspect_snapshot(&bytes)?;
+            }
 
             // Check if a DirtyDelta emitted zero chunk records and identical metadata
             // compared to the previous baseline; if so, skip writing a redundant layer
@@ -801,17 +906,20 @@ impl SnapshotEngine {
         }
         let table_dump_ns = host().monotonic_nanos().saturating_sub(t_dump_start);
 
-        // 4. Write-protect memory, take frozen extent holds, and drain dirty pages.
+        // 4. Write-protect memory, take frozen extent holds, compute exact lazy-range
+        //    survival/invalidation, and drain dirty pages.
         let wp_start = host().monotonic_nanos();
         let mut memory_spaces = Vec::new();
         let mut file_contents = Vec::new();
         let mut frozen_runs = Vec::new();
-        let mut live_mapped_ranges: HashMap<u64, Vec<(u64, u64)>> = HashMap::new();
+        let mut surviving_lazy_ranges: HashMap<u64, Vec<LazyBackedRange>> = HashMap::new();
+        let mut invalidated_lazy_ranges: HashMap<u64, Vec<(u64, u64)>> = HashMap::new();
         let mut dirty_pages = DirtyPageSet::new();
 
         let hold = if let Some(mm) = input.mm {
             let mut hold = FrozenExtentHold::new(Arc::clone(mm.pool()));
             if options.parts.contains(SnapshotParts::MEMORY) {
+                let mut seen_oids: HashSet<u64> = HashSet::new();
                 // Build map from Handle<FileContent> -> logical file object_id.
                 let fc_handle_to_oid: HashMap<Handle<FileContent>, u64> = input
                     .file_contents
@@ -824,17 +932,41 @@ impl SnapshotEngine {
                     mm.write_protect_file_content(fc_handle)?;
                     let info = mm.file_content_info(fc_handle)?;
                     let oid = file_content_object_id(raw_id);
+                    seen_oids.insert(oid);
                     file_contents.push(FileContentDesc {
                         object_id: oid,
                         size: info.size,
                     });
                     let total_pages = info.size.div_ceil(PAGE_SIZE_U64);
-                    if total_pages > 0 {
-                        live_mapped_ranges
-                            .entry(oid)
-                            .or_default()
-                            .push((0, total_pages));
+
+                    // Compute exact lazy backing survival & invalidation for this FileContent
+                    // (including `truncate_file` shrink + regrow via `backing_valid_bytes`).
+                    if let Some(prev_ranges) = lineage.lazy_backed_ranges.get(&oid) {
+                        let valid_bytes = mm.file_content_backing_valid_bytes(fc_handle)?;
+                        let valid_lazy_pages = valid_bytes.min(info.size).div_ceil(PAGE_SIZE_U64);
+                        let mut kept = Vec::new();
+                        for &prev in prev_ranges {
+                            if prev.file_content == fc_handle && prev.base_file_page == 0 {
+                                let end = prev.page_end.min(valid_lazy_pages);
+                                if prev.page_start < end {
+                                    kept.push(LazyBackedRange {
+                                        page_start: prev.page_start,
+                                        page_end: end,
+                                        file_content: prev.file_content,
+                                        base_file_page: prev.base_file_page,
+                                    });
+                                }
+                            }
+                        }
+                        let inv = compute_invalidated_intervals(prev_ranges, &kept);
+                        if !kept.is_empty() {
+                            surviving_lazy_ranges.insert(oid, kept);
+                        }
+                        if !inv.is_empty() {
+                            invalidated_lazy_ranges.insert(oid, inv);
+                        }
                     }
+
                     if info.cached_pages > 0 {
                         capture_file_content_runs(
                             mm,
@@ -851,9 +983,12 @@ impl SnapshotEngine {
                 for &(raw_id, as_handle) in input.address_spaces {
                     mm.write_protect_address_space(as_handle)?;
                     let oid = address_space_object_id(raw_id);
+                    seen_oids.insert(oid);
                     let vmas = mm.list_vmas(as_handle)?;
                     let brk_current = mm.current_brk(as_handle).unwrap_or(0);
                     let mut vma_descs = Vec::with_capacity(vmas.len());
+                    let mut active_lazy_vmas: Vec<(u64, u64, Handle<FileContent>, u64)> =
+                        Vec::new();
 
                     for vma in &vmas {
                         if vma.flags.is_immutable() {
@@ -882,12 +1017,14 @@ impl SnapshotEngine {
                             continue;
                         }
 
-                        let start_page = vma.start / PAGE_SIZE_U64;
-                        let end_page = vma.end / PAGE_SIZE_U64;
-                        live_mapped_ranges
-                            .entry(oid)
-                            .or_default()
-                            .push((start_page, end_page));
+                        if vma.is_file_backed() {
+                            active_lazy_vmas.push((
+                                vma.start / PAGE_SIZE_U64,
+                                vma.end / PAGE_SIZE_U64,
+                                vma.file_content,
+                                vma.file_offset / PAGE_SIZE_U64,
+                            ));
+                        }
 
                         let is_anon_shared =
                             !vma.is_file_backed() && vma.flags.contains(MappingFlags::SHARED);
@@ -901,6 +1038,56 @@ impl SnapshotEngine {
                             &mut hold,
                             &mut frozen_runs,
                         )?;
+                    }
+
+                    // Compute exact surviving vs invalidated lazy ranges by matching live VMA
+                    // `(file_content, aligned file_offset)` identity against `lineage.lazy_backed_ranges`.
+                    if let Some(prev_ranges) = lineage.lazy_backed_ranges.get(&oid) {
+                        let mut fc_valid_cache: HashMap<Handle<FileContent>, u64> = HashMap::new();
+                        let mut kept = Vec::new();
+                        for &prev in prev_ranges {
+                            for &(vma_s, vma_e, vma_fc, vma_fp) in &active_lazy_vmas {
+                                if vma_fc != prev.file_content {
+                                    continue;
+                                }
+                                let ov_s = prev.page_start.max(vma_s);
+                                let ov_e = prev.page_end.min(vma_e);
+                                if ov_s >= ov_e {
+                                    continue;
+                                }
+                                let expected_fp =
+                                    prev.base_file_page.checked_add(ov_s - prev.page_start);
+                                let actual_fp = vma_fp.checked_add(ov_s - vma_s);
+                                if expected_fp.is_none() || expected_fp != actual_fp {
+                                    continue;
+                                }
+                                let exp_fp = expected_fp.unwrap();
+                                let fc_valid_pages =
+                                    *fc_valid_cache.entry(vma_fc).or_insert_with(|| {
+                                        mm.file_content_backing_valid_bytes(vma_fc)
+                                            .unwrap_or(0)
+                                            .div_ceil(PAGE_SIZE_U64)
+                                    });
+                                let max_valid_end =
+                                    ov_s.saturating_add(fc_valid_pages.saturating_sub(exp_fp));
+                                let clamped_e = ov_e.min(max_valid_end);
+                                if ov_s < clamped_e {
+                                    kept.push(LazyBackedRange {
+                                        page_start: ov_s,
+                                        page_end: clamped_e,
+                                        file_content: prev.file_content,
+                                        base_file_page: exp_fp,
+                                    });
+                                }
+                            }
+                        }
+                        let inv = compute_invalidated_intervals(prev_ranges, &kept);
+                        if !kept.is_empty() {
+                            surviving_lazy_ranges.insert(oid, kept);
+                        }
+                        if !inv.is_empty() {
+                            invalidated_lazy_ranges.insert(oid, inv);
+                        }
                     }
 
                     let brk_start = mm
@@ -920,6 +1107,17 @@ impl SnapshotEngine {
                         brk_current,
                         vmas: vma_descs,
                     });
+                }
+
+                // Any lazily-backed object that disappeared entirely since the last snapshot
+                // has all of its lazy ranges invalidated.
+                for (&oid, prev_ranges) in &lineage.lazy_backed_ranges {
+                    if !seen_oids.contains(&oid) {
+                        let inv = compute_invalidated_intervals(prev_ranges, &[]);
+                        if !inv.is_empty() {
+                            invalidated_lazy_ranges.insert(oid, inv);
+                        }
+                    }
                 }
 
                 // Drain hardware (Platform::take_dirty) + software (ExtentPool) dirty sets.
@@ -981,10 +1179,14 @@ impl SnapshotEngine {
             tables: captured_tables,
             memory_spaces,
             file_contents,
-            frozen_runs,
-            live_mapped_ranges,
-            dirty_pages,
-            hold,
+            surviving_lazy_ranges,
+            invalidated_lazy_ranges,
+            mem_guard: FrozenMemoryGuard {
+                hold,
+                frozen_runs,
+                dirty_pages,
+                committed: false,
+            },
             transient_secrets,
             live_tasks,
             stw_pause_ns,
@@ -1045,37 +1247,212 @@ impl SnapshotEngine {
             }
         };
 
-        let mut child_files = Vec::with_capacity(parent_files.len());
+        struct ForkCleanupGuard<'a, P: Platform> {
+            mm: &'a MmManager<P>,
+            thread: &'a RegisteredThread,
+            child_spaces: Vec<(u64, Handle<AddressSpace>)>,
+            child_files: Vec<(u64, Handle<FileContent>)>,
+            armed: bool,
+        }
+
+        impl<P: Platform> Drop for ForkCleanupGuard<'_, P> {
+            fn drop(&mut self) {
+                if !self.armed {
+                    return;
+                }
+                // Destroy AddressSpaces before FileContents so all rmap entries detach cleanly.
+                for (_, as_h) in self.child_spaces.drain(..) {
+                    let _ = self.mm.destroy_address_space(self.thread, as_h);
+                }
+                for (_, fc_h) in self.child_files.drain(..) {
+                    let _ = self.mm.destroy_file_content(self.thread, fc_h);
+                }
+            }
+        }
+
+        let mut guard = ForkCleanupGuard {
+            mm,
+            thread,
+            child_spaces: Vec::with_capacity(parent_spaces.len()),
+            child_files: Vec::with_capacity(parent_files.len()),
+            armed: true,
+        };
+        let mut parent_fc_to_child_fc: HashMap<Handle<FileContent>, Handle<FileContent>> =
+            HashMap::with_capacity(parent_files.len());
         let mut shared_pages = 0usize;
+
         for &(raw_id, fc) in parent_files {
             let info = mm.file_content_info(fc)?;
             shared_pages += info.cached_pages as usize;
             let cloned = mm.clone_file_content(thread, fc)?;
-            child_files.push((raw_id, cloned));
+            parent_fc_to_child_fc.insert(fc, cloned);
+            guard.child_files.push((raw_id, cloned));
         }
 
-        let mut child_spaces = Vec::with_capacity(parent_spaces.len());
+        let rw_prot = Prot::READ.union(Prot::WRITE);
         for &(raw_id, as_h) in parent_spaces {
+            let parent_vmas = mm.list_vmas(as_h)?;
+
+            struct SharedAnonSnapshot {
+                vma_idx: usize,
+                runs: Vec<(u64, Vec<u8>)>,
+            }
+
+            // Snapshot pre-fork resident slices for anonymous MAP_SHARED VMAs BEFORE
+            // `fork_cow` materializes gaps so we deep-copy only live pages into isolated
+            // child extents (preventing cross-sandbox shared mutations!).
+            let mut anon_shared_snapshots: Vec<SharedAnonSnapshot> = Vec::new();
+            for (vma_idx, vma) in parent_vmas.iter().enumerate() {
+                if !vma.flags.is_immutable() && !vma.is_file_backed() && vma.flags.is_shared() {
+                    let runs = mm.resident_runs_in_range(as_h, vma.start, vma.end)?;
+                    let mut copied = Vec::with_capacity(runs.len());
+                    for (run_va, slice) in runs {
+                        let byte_len = (slice.page_count as usize) * PAGE_SIZE;
+                        let mut buf = vec![0u8; byte_len];
+                        mm.pool()
+                            .copy_from_guest(slice.extent, slice.byte_offset(), &mut buf)
+                            .map_err(|_| {
+                                SnapshotError::InvalidArgument(
+                                    "failed reading parent anonymous MAP_SHARED extent".into(),
+                                )
+                            })?;
+                        copied.push((run_va, buf));
+                    }
+                    anon_shared_snapshots.push(SharedAnonSnapshot {
+                        vma_idx,
+                        runs: copied,
+                    });
+                }
+            }
+
             let child_as = mm.fork_cow(thread, as_h)?;
-            let vmas = mm.list_vmas(child_as)?;
-            for vma in &vmas {
-                if !vma.flags.is_immutable() {
-                    let mut va = vma.start;
-                    while va < vma.end {
-                        if mm.backing_slice_for_page(child_as, va)?.is_some() {
-                            shared_pages += 1;
+            guard.child_spaces.push((raw_id, child_as));
+
+            for (vma_idx, vma) in parent_vmas.iter().enumerate() {
+                if vma.flags.is_immutable() {
+                    continue;
+                }
+
+                if vma.is_file_backed() && vma.flags.is_shared() {
+                    if let Some(&child_fc) = parent_fc_to_child_fc.get(&vma.file_content) {
+                        // Rebind child's file-backed MAP_SHARED VMA to the CoW-cloned child FileContent
+                        // so parent and child sandboxes never mutate each other's file cache.
+                        mm.mmap_file(
+                            thread,
+                            child_as,
+                            vma.start,
+                            vma.len(),
+                            vma.prot,
+                            MAP_SHARED | MAP_FIXED,
+                            child_fc,
+                            vma.file_offset,
+                        )?;
+                    } else {
+                        // Unenumerated file-backed MAP_SHARED VMA: isolate by copying its mapped
+                        // bytes into a fresh anonymous MAP_SHARED VMA so mutations never leak back
+                        // into the parent sandbox and zero orphaned FileContent handles leak.
+                        let copied_runs = read_file_vma_pages_for_isolation(
+                            mm,
+                            vma.file_content,
+                            vma.start,
+                            vma.file_offset,
+                            vma.len(),
+                        )?;
+                        mm.mmap_anonymous(
+                            thread,
+                            child_as,
+                            vma.start,
+                            vma.len(),
+                            rw_prot,
+                            MAP_SHARED | MAP_ANONYMOUS | MAP_FIXED,
+                        )?;
+                        for (va, bytes) in copied_runs {
+                            mm.copy_out(child_as, va, &bytes)?;
                         }
-                        va += PAGE_SIZE_U64;
+                        if vma.prot != rw_prot {
+                            mm.mprotect(thread, child_as, vma.start, vma.len(), vma.prot)?;
+                        }
+                    }
+                } else if vma.is_file_backed() && !vma.flags.is_shared() {
+                    if let Some(&child_fc) = parent_fc_to_child_fc.get(&vma.file_content) {
+                        // Rebind child's MAP_PRIVATE file VMA to `child_fc` while preserving
+                        // any CoW-broken private pages inherited from `parent_as`.
+                        let cow_runs = mm.resident_runs_in_range(child_as, vma.start, vma.end)?;
+                        let mut cow_bytes = Vec::with_capacity(cow_runs.len());
+                        for (run_va, slice) in cow_runs {
+                            let byte_len = (slice.page_count as usize) * PAGE_SIZE;
+                            let mut buf = vec![0u8; byte_len];
+                            mm.pool()
+                                .copy_from_guest(slice.extent, slice.byte_offset(), &mut buf)
+                                .map_err(|_| {
+                                    SnapshotError::InvalidArgument(
+                                        "failed reading CoW-broken MAP_PRIVATE extent".into(),
+                                    )
+                                })?;
+                            cow_bytes.push((run_va, buf));
+                        }
+                        let install_prot = if cow_bytes.is_empty() {
+                            vma.prot
+                        } else {
+                            rw_prot
+                        };
+                        mm.mmap_file(
+                            thread,
+                            child_as,
+                            vma.start,
+                            vma.len(),
+                            install_prot,
+                            MAP_PRIVATE | MAP_FIXED,
+                            child_fc,
+                            vma.file_offset,
+                        )?;
+                        for (va, bytes) in cow_bytes {
+                            mm.copy_out(child_as, va, &bytes)?;
+                        }
+                        if install_prot != vma.prot {
+                            mm.mprotect(thread, child_as, vma.start, vma.len(), vma.prot)?;
+                        }
+                    } else {
+                        for (_, slice) in mm.resident_runs_in_range(child_as, vma.start, vma.end)? {
+                            shared_pages += slice.page_count as usize;
+                        }
+                    }
+                } else if !vma.is_file_backed() && vma.flags.is_shared() {
+                    // Isolate anonymous MAP_SHARED VMA across sandboxes by replacing the shared
+                    // mapping in `child_as` with fresh private-to-child anonymous MAP_SHARED extents.
+                    mm.mmap_anonymous(
+                        thread,
+                        child_as,
+                        vma.start,
+                        vma.len(),
+                        rw_prot,
+                        MAP_SHARED | MAP_ANONYMOUS | MAP_FIXED,
+                    )?;
+                    if let Some(snap) = anon_shared_snapshots
+                        .iter()
+                        .find(|snap| snap.vma_idx == vma_idx)
+                    {
+                        for (va, bytes) in &snap.runs {
+                            mm.copy_out(child_as, *va, bytes)?;
+                        }
+                    }
+                    if vma.prot != rw_prot {
+                        mm.mprotect(thread, child_as, vma.start, vma.len(), vma.prot)?;
+                    }
+                } else {
+                    // Anonymous MAP_PRIVATE VMA: already 100% CoW-shared and isolated by `fork_cow`.
+                    for (_, slice) in mm.resident_runs_in_range(child_as, vma.start, vma.end)? {
+                        shared_pages += slice.page_count as usize;
                     }
                 }
             }
-            child_spaces.push((raw_id, child_as));
         }
 
         let stw_pause_ns = host().monotonic_nanos().saturating_sub(pause_start_ns);
         let _ = stw_guard.resume();
 
         // Post-STW clone specialization (zero blob hashing/upload!).
+        // `guard` remains armed until all hooks succeed so any error releases all child resources!
         let mut reseeded_rng_seed = [0u8; 32];
         host().fill_random(&mut reseeded_rng_seed)?;
 
@@ -1102,6 +1479,10 @@ impl SnapshotEngine {
             hook.on_clone_reset(&clone_ctx)?;
         }
 
+        guard.armed = false;
+        let child_spaces = core::mem::take(&mut guard.child_spaces);
+        let child_files = core::mem::take(&mut guard.child_files);
+
         Ok(InMemoryForkResult {
             new_job_id,
             child_spaces,
@@ -1118,8 +1499,72 @@ impl SnapshotEngine {
     }
 }
 
+/// Read mapped bytes for an unenumerated file-backed `MAP_SHARED` VMA so `fork_in_memory`
+/// can isolate it in the child without leaking a `FileContent` handle or cross-sandbox writes.
+fn read_file_vma_pages_for_isolation<P: Platform>(
+    mm: &MmManager<P>,
+    fc: Handle<FileContent>,
+    vma_start: u64,
+    file_offset: u64,
+    vma_len: u64,
+) -> Result<Vec<(u64, Vec<u8>)>, SnapshotError> {
+    let info = mm.file_content_info(fc)?;
+    let start_file_page = file_offset / PAGE_SIZE_U64;
+    let vma_pages = vma_len / PAGE_SIZE_U64;
+    let end_file_page = start_file_page.saturating_add(vma_pages);
+    let mut out = Vec::new();
+
+    if info.has_backing {
+        // Lazily-backed file: read up to EOF so unfaulted pages are preserved too.
+        let eof_end = info.size.min(file_offset.saturating_add(vma_len));
+        if eof_end > file_offset {
+            let mut cursor = file_offset;
+            while cursor < eof_end {
+                let chunk_len = ((eof_end - cursor) as usize).min(64 * PAGE_SIZE);
+                let mut buf = vec![0u8; chunk_len];
+                let n = mm.read_file(fc, cursor, &mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                buf.truncate(n);
+                if !is_all_zero(&buf) {
+                    let va = vma_start + (cursor - file_offset);
+                    out.push((va, buf));
+                }
+                cursor += n as u64;
+            }
+        }
+        return Ok(out);
+    }
+
+    // Pure in-memory FileContent: iterate ONLY cached resident extents in O(resident)!
+    for (ext_fp, slice, _cow) in mm.file_content_resident_extents(fc)? {
+        let ext_end = ext_fp.saturating_add(u64::from(slice.page_count));
+        let ov_start = ext_fp.max(start_file_page);
+        let ov_end = ext_end.min(end_file_page);
+        if ov_start >= ov_end {
+            continue;
+        }
+        let rel_page = (ov_start - ext_fp) as u32;
+        let count = (ov_end - ov_start) as u32;
+        let sub = slice.subrange(rel_page, count)?;
+        let byte_len = (count as usize) * PAGE_SIZE;
+        let mut buf = vec![0u8; byte_len];
+        mm.pool()
+            .copy_from_guest(sub.extent, sub.byte_offset(), &mut buf)
+            .map_err(|_| {
+                SnapshotError::InvalidArgument(
+                    "failed reading MAP_SHARED FileContent extent".into(),
+                )
+            })?;
+        let va = vma_start + (ov_start - start_file_page) * PAGE_SIZE_U64;
+        out.push((va, buf));
+    }
+    Ok(out)
+}
+
 // ===========================================================================
-// STW extent enumeration helpers (coalescing contiguous slices before share_range)
+// STW O(resident) extent enumeration helpers (coalescing contiguous slices)
 // ===========================================================================
 
 fn capture_file_content_runs<P: Platform>(
@@ -1130,29 +1575,32 @@ fn capture_file_content_runs<P: Platform>(
     hold: &mut FrozenExtentHold,
     out: &mut Vec<FrozenPageRun>,
 ) -> Result<(), SnapshotError> {
+    let extents = mm.file_content_resident_extents(fc)?;
     let mut cur: Option<(u64, ExtentSlice)> = None;
-    for page in 0..total_pages {
-        if let Some((slice, _cow)) = mm.file_content_extent_for_page(fc, page)? {
-            if let Some((run_start, ref mut run_slice)) = cur
-                && run_start + (run_slice.page_count as u64) == page
-                && run_slice.extent == slice.extent
-                && run_slice.start_page + run_slice.page_count == slice.start_page
-                && run_slice.page_count.checked_add(slice.page_count).is_some()
-            {
-                run_slice.page_count += slice.page_count;
-                continue;
-            }
-            if let Some((run_start, run_slice)) = cur.take() {
-                hold.acquire(run_slice)?;
-                out.push(FrozenPageRun {
-                    object_id: oid,
-                    page_start: run_start,
-                    page_count: run_slice.page_count,
-                    source: FrozenRunSource::Extent(run_slice),
-                });
-            }
-            cur = Some((page, slice));
-        } else if let Some((run_start, run_slice)) = cur.take() {
+
+    for (file_page, slice, _cow) in extents {
+        if file_page >= total_pages {
+            break;
+        }
+        let avail = (total_pages - file_page).min(u64::from(slice.page_count)) as u32;
+        if avail == 0 {
+            continue;
+        }
+        let clipped = if avail < slice.page_count {
+            slice.subrange(0, avail)?
+        } else {
+            slice
+        };
+        if let Some((run_start, ref mut run_slice)) = cur
+            && run_start.checked_add(u64::from(run_slice.page_count)) == Some(file_page)
+            && run_slice.extent == clipped.extent
+            && run_slice.start_page.checked_add(run_slice.page_count) == Some(clipped.start_page)
+            && let Some(new_cnt) = run_slice.page_count.checked_add(clipped.page_count)
+        {
+            run_slice.page_count = new_cnt;
+            continue;
+        }
+        if let Some((run_start, run_slice)) = cur.take() {
             hold.acquire(run_slice)?;
             out.push(FrozenPageRun {
                 object_id: oid,
@@ -1161,7 +1609,9 @@ fn capture_file_content_runs<P: Platform>(
                 source: FrozenRunSource::Extent(run_slice),
             });
         }
+        cur = Some((file_page, clipped));
     }
+
     if let Some((run_start, run_slice)) = cur {
         hold.acquire(run_slice)?;
         out.push(FrozenPageRun {
@@ -1185,8 +1635,8 @@ fn capture_vma_runs<P: Platform>(
     hold: &mut FrozenExtentHold,
     out: &mut Vec<FrozenPageRun>,
 ) -> Result<(), SnapshotError> {
+    let resident_runs = mm.resident_runs_in_range(as_handle, vma_start, vma_end)?;
     let mut cur: Option<(u64, ExtentSlice)> = None;
-    let mut va = vma_start;
 
     let flush_run = |run_start: u64,
                      run_slice: ExtentSlice,
@@ -1217,27 +1667,21 @@ fn capture_vma_runs<P: Platform>(
         Ok(())
     };
 
-    while va < vma_end {
-        let page = va / PAGE_SIZE_U64;
-        if let Some(slice) = mm.backing_slice_for_page(as_handle, va)? {
-            if let Some((run_start, ref mut run_slice)) = cur
-                && run_start + (run_slice.page_count as u64) == page
-                && run_slice.extent == slice.extent
-                && run_slice.start_page + run_slice.page_count == slice.start_page
-                && run_slice.page_count.checked_add(slice.page_count).is_some()
-            {
-                run_slice.page_count += slice.page_count;
-                va += PAGE_SIZE_U64;
-                continue;
-            }
-            if let Some((run_start, run_slice)) = cur.take() {
-                flush_run(run_start, run_slice, hold, out)?;
-            }
-            cur = Some((page, slice));
-        } else if let Some((run_start, run_slice)) = cur.take() {
+    for (run_va, slice) in resident_runs {
+        let page = run_va / PAGE_SIZE_U64;
+        if let Some((run_start, ref mut run_slice)) = cur
+            && run_start.checked_add(u64::from(run_slice.page_count)) == Some(page)
+            && run_slice.extent == slice.extent
+            && run_slice.start_page.checked_add(run_slice.page_count) == Some(slice.start_page)
+            && let Some(new_cnt) = run_slice.page_count.checked_add(slice.page_count)
+        {
+            run_slice.page_count = new_cnt;
+            continue;
+        }
+        if let Some((run_start, run_slice)) = cur.take() {
             flush_run(run_start, run_slice, hold, out)?;
         }
-        va += PAGE_SIZE_U64;
+        cur = Some((page, slice));
     }
 
     if let Some((run_start, run_slice)) = cur {
@@ -1257,7 +1701,8 @@ fn commit_memory_delta(
     options: &CaptureOptions,
     lineage: &mut SnapshotLineage,
     frozen_runs: &[FrozenPageRun],
-    live_mapped_ranges: &HashMap<u64, Vec<(u64, u64)>>,
+    surviving_lazy_ranges: &HashMap<u64, Vec<LazyBackedRange>>,
+    invalidated_lazy_ranges: &HashMap<u64, Vec<(u64, u64)>>,
     dirty_pages: &DirtyPageSet,
     stats: &mut SnapshotCommitStats,
 ) -> Result<BlobId, SnapshotError> {
@@ -1269,17 +1714,39 @@ fn commit_memory_delta(
         bytes: Vec<u8>,
     }
 
+    // Lazily open the prior tree ONLY for on-demand lookup of faulted/dirty pages
+    // that have no local `CleanPageRecord` yet (never calling `collect_all()`).
+    let prev_tree = lineage
+        .last_memory_tree_root
+        .map(|root| ExtentTreeReader::new(Arc::clone(store), root));
+
+    let mut updates: Vec<ExtentUpdate> = Vec::new();
+
+    // Emit removals for invalidated lazy ranges FIRST (chronological order in
+    // `normalize_updates` ensures any newly allocated/faulted pages at the same VA
+    // cleanly override these removals below).
+    for (&oid, ranges) in invalidated_lazy_ranges {
+        for &(s, e) in ranges {
+            push_remove_range(&mut updates, oid, s, e);
+        }
+    }
+
     let mut pending_packs: Vec<PendingPackRun> = Vec::new();
     let mut zero_updates: Vec<(u64, u64, Option<ExtentId>, u32)> = Vec::new();
+    let mut preserved_reused_updates: Vec<(u64, u64, ExtentBacking)> = Vec::new();
     let mut visited_pages: HashMap<u64, HashSet<u64>> = HashMap::new();
     let mut page_buf = [0u8; PAGE_SIZE];
 
     for run in frozen_runs {
         let obj_clean = lineage.clean_pages.entry(run.object_id).or_default();
         let visited = visited_pages.entry(run.object_id).or_default();
+        let inv_ranges = invalidated_lazy_ranges.get(&run.object_id);
 
         for rel in 0..run.page_count {
-            let logical_page = run.page_start + (rel as u64);
+            let logical_page = run
+                .page_start
+                .checked_add(u64::from(rel))
+                .ok_or_else(|| SnapshotError::InvalidExtentTree("logical page overflow".into()))?;
             visited.insert(logical_page);
 
             let (cur_ext_id, cur_ext_page, is_in_dirty_set) = match &run.source {
@@ -1295,9 +1762,15 @@ fn commit_memory_delta(
             };
 
             let prev_rec = obj_clean.get(&logical_page).copied();
+            let in_invalidated = inv_ranges.is_some_and(|rs| {
+                rs.iter()
+                    .any(|&(s, e)| logical_page >= s && logical_page < e)
+            });
 
-            // Fast clean-page check: exact same (ExtentId, extent_page) and NOT in dirty_pages!
-            if let Some(prev) = prev_rec
+            // Fast clean-page check: exact same (ExtentId, extent_page), NOT in dirty_pages,
+            // and NOT inside an invalidated lazy range!
+            if !in_invalidated
+                && let Some(prev) = prev_rec
                 && prev.extent_id.is_some()
                 && prev.extent_id == cur_ext_id
                 && prev.extent_page == cur_ext_page
@@ -1311,22 +1784,35 @@ fn commit_memory_delta(
             stats.dirty_pages_scanned += 1;
             read_frozen_page(pool, &run.source, rel, &mut page_buf)?;
 
-            // False-dirt filtering (Issue #100): compare against base page range when available.
-            if options.filter_false_dirty
-                && let Some(prev) = prev_rec
-                && page_matches_backing(store.as_ref(), &page_buf, prev.backing)?
-            {
-                stats.false_dirty_pages += 1;
-                // Update clean tracking to current (ExtentId, extent_page) keeping old blob pointer!
-                obj_clean.insert(
-                    logical_page,
-                    CleanPageRecord {
-                        extent_id: cur_ext_id,
-                        extent_page: cur_ext_page,
-                        backing: prev.backing,
-                    },
-                );
-                continue;
+            // False-dirt filtering (Issue #100): resolve base backing from `clean_pages`
+            // or on-demand from `prev_tree` (O(log N), zero eager full-tree scan!).
+            if options.filter_false_dirty {
+                let base_backing = if let Some(prev) = prev_rec {
+                    Some(prev.backing)
+                } else if let Some(ref tree) = prev_tree {
+                    lookup_single_page_backing(tree, run.object_id, logical_page)?
+                } else {
+                    None
+                };
+                if let Some(base_b) = base_backing
+                    && page_matches_backing(store.as_ref(), &page_buf, base_b)?
+                {
+                    stats.false_dirty_pages += 1;
+                    // Update clean tracking to current (ExtentId, extent_page) keeping old blob pointer!
+                    obj_clean.insert(
+                        logical_page,
+                        CleanPageRecord {
+                            extent_id: cur_ext_id,
+                            extent_page: cur_ext_page,
+                            backing: base_b,
+                        },
+                    );
+                    if in_invalidated {
+                        // Override the earlier invalidated-range removal while still uploading 0 data bytes!
+                        preserved_reused_updates.push((run.object_id, logical_page, base_b));
+                    }
+                    continue;
+                }
             }
 
             // Zero-page folding: avoid packing 4 KiB of zeros.
@@ -1341,7 +1827,7 @@ fn commit_memory_delta(
             stats.dirty_pages_committed += 1;
             if let Some(last) = pending_packs.last_mut()
                 && last.object_id == run.object_id
-                && last.page_start + (last.extents.len() as u64) == logical_page
+                && last.page_start.checked_add(last.extents.len() as u64) == Some(logical_page)
             {
                 last.extents.push((cur_ext_id, cur_ext_page));
                 last.bytes.extend_from_slice(&page_buf);
@@ -1365,9 +1851,7 @@ fn commit_memory_delta(
     }
     let data_blobs_written = packer.blobs_written() as u64;
     let packed_slices = packer.finish()?;
-    // Count blobs written including final flush.
     let mut unique_blobs_written: HashSet<BlobId> = HashSet::new();
-    let mut updates: Vec<ExtentUpdate> = Vec::new();
 
     for (run, slices) in pending_packs.into_iter().zip(packed_slices) {
         let obj_clean = lineage.clean_pages.entry(run.object_id).or_default();
@@ -1410,6 +1894,12 @@ fn commit_memory_delta(
     stats.memory_data_blobs_written =
         unique_blobs_written.len().max(data_blobs_written as usize) as u64;
 
+    // Emit preserved-backing overrides for pages inside invalidated ranges whose new
+    // bytes matched prior backing (0 new data bytes uploaded).
+    for (oid, page, backing) in preserved_reused_updates {
+        updates.push(ExtentUpdate::set(oid, page, 1, backing));
+    }
+
     // Emit zero-folded updates.
     for (oid, page, ext_id, ext_page) in zero_updates {
         let backing = ExtentBacking::Zero {
@@ -1426,21 +1916,19 @@ fn commit_memory_delta(
         );
     }
 
-    // Detect pages that were previously in `clean_pages` and are now unmapped
-    // (skipping untouched pages inside live VMAs of lazily-backed objects!).
+    // Detect pages that were previously in `clean_pages` and are now unmapped or zapped
+    // (preserving only pages covered by a surviving exact-identity lazy range).
     let mut removed_keys: Vec<(u64, u64)> = Vec::new();
     for (&oid, pages_map) in &lineage.clean_pages {
         let visited = visited_pages.get(&oid);
-        let mapped_ranges = live_mapped_ranges.get(&oid);
-        let is_lazy = lineage.lazy_backed_objects.contains(&oid);
+        let lazy_ranges = surviving_lazy_ranges.get(&oid);
         for &page in pages_map.keys() {
             if visited.is_some_and(|v| v.contains(&page)) {
                 continue;
             }
-            let still_mapped = mapped_ranges
-                .is_some_and(|ranges| ranges.iter().any(|&(s, e)| page >= s && page < e));
-            if is_lazy && still_mapped {
-                // Untouched lazy page in a restored sandbox: remains valid in tree!
+            if lazy_ranges
+                .is_some_and(|rs| rs.iter().any(|r| page >= r.page_start && page < r.page_end))
+            {
                 stats.clean_pages_reused += 1;
                 continue;
             }
@@ -1453,6 +1941,10 @@ fn commit_memory_delta(
         }
         updates.push(ExtentUpdate::remove(oid, page, 1));
     }
+
+    // Update `lineage.lazy_backed_ranges` to strictly the surviving unfaulted intervals
+    // (promoting all visited/faulted runs into `clean_pages` so the two sets stay disjoint).
+    update_lineage_lazy_ranges(lineage, surviving_lazy_ranges, frozen_runs);
 
     let writer = ExtentTreeWriter::new(store.as_ref(), options.tree_config)?;
     let (new_root, tree_stats) = writer.apply_updates(lineage.last_memory_tree_root, &updates)?;
@@ -1471,23 +1963,27 @@ fn commit_memory_full(
     options: &CaptureOptions,
     lineage: &mut SnapshotLineage,
     frozen_runs: &[FrozenPageRun],
-    live_mapped_ranges: &HashMap<u64, Vec<(u64, u64)>>,
+    surviving_lazy_ranges: &HashMap<u64, Vec<LazyBackedRange>>,
     stats: &mut SnapshotCommitStats,
 ) -> Result<BlobId, SnapshotError> {
     struct LivePageData {
         extent_id: Option<ExtentId>,
         extent_page: u32,
+        is_resident: bool,
         bytes: Vec<u8>,
     }
 
     // Collect all live pages `(object_id, page) -> LivePageData`,
-    // including untouched lazy pages streamed from `lineage.last_memory_tree_root`.
+    // including untouched lazy pages streamed from `surviving_lazy_ranges` ONLY.
     let mut live_pages: BTreeMap<(u64, u64), LivePageData> = BTreeMap::new();
     let mut page_buf = [0u8; PAGE_SIZE];
 
     for run in frozen_runs {
         for rel in 0..run.page_count {
-            let logical_page = run.page_start + (rel as u64);
+            let logical_page = run
+                .page_start
+                .checked_add(u64::from(rel))
+                .ok_or_else(|| SnapshotError::InvalidExtentTree("logical page overflow".into()))?;
             let (extent_id, extent_page) = match &run.source {
                 FrozenRunSource::Extent(slice) => (Some(slice.extent), slice.start_page + rel),
                 FrozenRunSource::CopiedBytes(_) => (None, 0),
@@ -1500,43 +1996,49 @@ fn commit_memory_full(
                 LivePageData {
                     extent_id,
                     extent_page,
+                    is_resident: true,
                     bytes: page_buf.to_vec(),
                 },
             );
         }
     }
 
-    // Materialize untouched lazy pages from prior tree so Full snapshot has ZERO
-    // dependency on any earlier family!
-    if !lineage.lazy_backed_objects.is_empty()
+    // Materialize untouched lazy pages strictly from `surviving_lazy_ranges` so Full
+    // snapshots have ZERO dependency on any earlier family AND never resurrect
+    // unmapped / replaced / truncated lazy ranges!
+    if !surviving_lazy_ranges.is_empty()
         && let Some(prev_root) = lineage.last_memory_tree_root
     {
         let reader = ExtentTreeReader::new(Arc::clone(store), prev_root);
-        for (&oid, ranges) in live_mapped_ranges {
-            if !lineage.lazy_backed_objects.contains(&oid) {
-                continue;
-            }
-            for &(s, e) in ranges {
-                let len = u32::try_from(e.saturating_sub(s)).unwrap_or(u32::MAX);
-                for ext in reader.lookup_range(oid, s, len)? {
-                    for rel in 0..ext.page_count {
-                        let p = ext.page_start + (rel as u64);
-                        if live_pages.contains_key(&(oid, p)) {
-                            continue;
-                        }
-                        if let Some(bytes) = reader.read_page_bytes(oid, p)? {
-                            stats.dirty_pages_scanned += 1;
-                            stats.dirty_pages_committed += 1;
-                            live_pages.insert(
-                                (oid, p),
-                                LivePageData {
-                                    extent_id: None,
-                                    extent_page: 0,
-                                    bytes,
-                                },
-                            );
+        for (&oid, ranges) in surviving_lazy_ranges {
+            for r in ranges {
+                let mut cursor = r.page_start;
+                while cursor < r.page_end {
+                    let span = (r.page_end - cursor).min(u64::from(u32::MAX)) as u32;
+                    for ext in reader.lookup_range(oid, cursor, span)? {
+                        for rel in 0..ext.page_count {
+                            let Some(p) = ext.page_start.checked_add(u64::from(rel)) else {
+                                break;
+                            };
+                            if live_pages.contains_key(&(oid, p)) {
+                                continue;
+                            }
+                            if let Some(bytes) = reader.read_page_bytes(oid, p)? {
+                                stats.dirty_pages_scanned += 1;
+                                stats.dirty_pages_committed += 1;
+                                live_pages.insert(
+                                    (oid, p),
+                                    LivePageData {
+                                        extent_id: None,
+                                        extent_page: 0,
+                                        is_resident: false,
+                                        bytes,
+                                    },
+                                );
+                            }
                         }
                     }
+                    cursor = cursor.saturating_add(u64::from(span));
                 }
             }
         }
@@ -1551,7 +2053,7 @@ fn commit_memory_full(
     // contiguously at the front of fresh data blobs in exact first-touch order!
     if let Some(ref profile) = options.layout_profile {
         let mut packer = ExtentPacker::new(store.as_ref(), options.blob_cap)?;
-        let mut hot_order: Vec<(u64, u64, Option<ExtentId>, u32)> = Vec::new();
+        let mut hot_order: Vec<(u64, u64, Option<ExtentId>, u32, bool)> = Vec::new();
 
         for &range in &profile.entries {
             for rel in 0..range.page_count {
@@ -1572,23 +2074,33 @@ fn commit_memory_full(
                         len: PAGE_SIZE as u32,
                     };
                     entries.push(ExtentEntry::new(key.0, key.1, 1, backing));
-                    new_clean.entry(key.0).or_default().insert(
-                        key.1,
-                        CleanPageRecord {
-                            extent_id: page_data.extent_id,
-                            extent_page: page_data.extent_page,
-                            backing,
-                        },
-                    );
+                    if page_data.is_resident {
+                        new_clean.entry(key.0).or_default().insert(
+                            key.1,
+                            CleanPageRecord {
+                                extent_id: page_data.extent_id,
+                                extent_page: page_data.extent_page,
+                                backing,
+                            },
+                        );
+                    }
                     continue;
                 }
                 let _ = packer.push(&page_data.bytes)?;
-                hot_order.push((key.0, key.1, page_data.extent_id, page_data.extent_page));
+                hot_order.push((
+                    key.0,
+                    key.1,
+                    page_data.extent_id,
+                    page_data.extent_page,
+                    page_data.is_resident,
+                ));
             }
         }
 
         let packed_hot = packer.finish()?;
-        for ((oid, page, ext_id, ext_page), slices) in hot_order.into_iter().zip(packed_hot) {
+        for ((oid, page, ext_id, ext_page, is_resident), slices) in
+            hot_order.into_iter().zip(packed_hot)
+        {
             if let Some(slice) = slices.into_iter().next() {
                 written_blobs.insert(slice.blob_id);
                 stats.data_bytes_written += slice.len as u64;
@@ -1599,14 +2111,16 @@ fn commit_memory_full(
                     len: slice.len,
                 };
                 entries.push(ExtentEntry::new(oid, page, 1, backing));
-                new_clean.entry(oid).or_default().insert(
-                    page,
-                    CleanPageRecord {
-                        extent_id: ext_id,
-                        extent_page: ext_page,
-                        backing,
-                    },
-                );
+                if is_resident {
+                    new_clean.entry(oid).or_default().insert(
+                        page,
+                        CleanPageRecord {
+                            extent_id: ext_id,
+                            extent_page: ext_page,
+                            backing,
+                        },
+                    );
+                }
             }
         }
     }
@@ -1616,7 +2130,7 @@ fn commit_memory_full(
     struct ContigRun {
         object_id: u64,
         page_start: u64,
-        extents: Vec<(Option<ExtentId>, u32)>,
+        extents: Vec<(Option<ExtentId>, u32, bool)>,
         bytes: Vec<u8>,
     }
 
@@ -1631,28 +2145,37 @@ fn commit_memory_full(
                 len: PAGE_SIZE as u32,
             };
             entries.push(ExtentEntry::new(oid, page, 1, backing));
-            new_clean.entry(oid).or_default().insert(
-                page,
-                CleanPageRecord {
-                    extent_id: page_data.extent_id,
-                    extent_page: page_data.extent_page,
-                    backing,
-                },
-            );
+            if page_data.is_resident {
+                new_clean.entry(oid).or_default().insert(
+                    page,
+                    CleanPageRecord {
+                        extent_id: page_data.extent_id,
+                        extent_page: page_data.extent_page,
+                        backing,
+                    },
+                );
+            }
             continue;
         }
         if let Some(last) = contig_runs.last_mut()
             && last.object_id == oid
-            && last.page_start + (last.extents.len() as u64) == page
+            && last.page_start.checked_add(last.extents.len() as u64) == Some(page)
         {
-            last.extents
-                .push((page_data.extent_id, page_data.extent_page));
+            last.extents.push((
+                page_data.extent_id,
+                page_data.extent_page,
+                page_data.is_resident,
+            ));
             last.bytes.extend_from_slice(&page_data.bytes);
         } else {
             contig_runs.push(ContigRun {
                 object_id: oid,
                 page_start: page,
-                extents: vec![(page_data.extent_id, page_data.extent_page)],
+                extents: vec![(
+                    page_data.extent_id,
+                    page_data.extent_page,
+                    page_data.is_resident,
+                )],
                 bytes: page_data.bytes.clone(),
             });
         }
@@ -1679,19 +2202,21 @@ fn commit_memory_full(
                 backing,
             ));
             for i in 0..count {
-                let (ext_id, ext_page) = run.extents[rel_page + i];
-                obj_clean.insert(
-                    run.page_start + ((rel_page + i) as u64),
-                    CleanPageRecord {
-                        extent_id: ext_id,
-                        extent_page: ext_page,
-                        backing: ExtentBacking::Blob {
-                            blob_id: slice.blob_id,
-                            blob_offset: slice.offset + ((i * PAGE_SIZE) as u32),
-                            len: PAGE_SIZE as u32,
+                let (ext_id, ext_page, is_resident) = run.extents[rel_page + i];
+                if is_resident {
+                    obj_clean.insert(
+                        run.page_start + ((rel_page + i) as u64),
+                        CleanPageRecord {
+                            extent_id: ext_id,
+                            extent_page: ext_page,
+                            backing: ExtentBacking::Blob {
+                                blob_id: slice.blob_id,
+                                blob_offset: slice.offset + ((i * PAGE_SIZE) as u32),
+                                len: PAGE_SIZE as u32,
+                            },
                         },
-                    },
-                );
+                    );
+                }
             }
             rel_page += count;
         }
@@ -1700,12 +2225,7 @@ fn commit_memory_full(
     entries.sort_by_key(|e| (e.object_id, e.page_start));
     stats.memory_data_blobs_written = written_blobs.len() as u64;
     lineage.clean_pages = new_clean;
-    // Retain still-live lazily restored objects: `MmManager` still holds unfaulted
-    // `SnapshotExtentBacking` VMAs after a Full snapshot, so clearing this set
-    // would cause subsequent snapshots to delete or omit unfaulted live pages.
-    lineage
-        .lazy_backed_objects
-        .retain(|oid| live_mapped_ranges.contains_key(oid));
+    update_lineage_lazy_ranges(lineage, surviving_lazy_ranges, frozen_runs);
 
     let writer = ExtentTreeWriter::new(store.as_ref(), options.tree_config)?;
     let (root, tree_stats) = writer.build_from_sorted(&entries)?;
@@ -1714,6 +2234,164 @@ fn commit_memory_full(
     stats.extent_tree_nodes_written += tree_stats.index_nodes_written;
 
     Ok(root)
+}
+
+fn lookup_single_page_backing(
+    tree: &ExtentTreeReader,
+    object_id: u64,
+    page: u64,
+) -> Result<Option<ExtentBacking>, SnapshotError> {
+    let Some(entry) = tree.lookup_page(object_id, page)? else {
+        return Ok(None);
+    };
+    let next_page = page
+        .checked_add(1)
+        .ok_or_else(|| SnapshotError::InvalidExtentTree("page index u64::MAX overflow".into()))?;
+    Ok(Some(entry.slice_pages(page, next_page)?.backing))
+}
+
+fn push_remove_range(updates: &mut Vec<ExtentUpdate>, oid: u64, start: u64, end: u64) {
+    let mut cur = start;
+    while cur < end {
+        let len = (end - cur).min(u64::from(u32::MAX)) as u32;
+        updates.push(ExtentUpdate::remove(oid, cur, len));
+        cur = cur.saturating_add(u64::from(len));
+    }
+}
+
+/// Compute exact sorted disjoint page intervals present in `prev` that are NOT
+/// covered by `kept`.
+fn compute_invalidated_intervals(
+    prev: &[LazyBackedRange],
+    kept: &[LazyBackedRange],
+) -> Vec<(u64, u64)> {
+    let mut orig: Vec<(u64, u64)> = prev
+        .iter()
+        .filter(|r| r.page_start < r.page_end)
+        .map(|r| (r.page_start, r.page_end))
+        .collect();
+    let mut keep: Vec<(u64, u64)> = kept
+        .iter()
+        .filter(|r| r.page_start < r.page_end)
+        .map(|r| (r.page_start, r.page_end))
+        .collect();
+    merge_intervals(&mut orig);
+    merge_intervals(&mut keep);
+
+    let mut out = Vec::new();
+    let mut ki = 0usize;
+    for (mut os, oe) in orig {
+        while ki < keep.len() && keep[ki].1 <= os {
+            ki += 1;
+        }
+        let mut j = ki;
+        while j < keep.len() && keep[j].0 < oe {
+            let (ks, ke) = keep[j];
+            if ks > os {
+                out.push((os, ks.min(oe)));
+            }
+            if ke >= oe {
+                os = oe;
+                break;
+            }
+            os = ke;
+            j += 1;
+        }
+        if os < oe {
+            out.push((os, oe));
+        }
+    }
+    out
+}
+
+fn merge_intervals(intervals: &mut Vec<(u64, u64)>) {
+    if intervals.len() < 2 {
+        return;
+    }
+    intervals.sort_unstable();
+    let mut write = 0usize;
+    for i in 1..intervals.len() {
+        let (s, e) = intervals[i];
+        if s <= intervals[write].1 {
+            intervals[write].1 = intervals[write].1.max(e);
+        } else {
+            write += 1;
+            intervals[write] = (s, e);
+        }
+    }
+    intervals.truncate(write + 1);
+}
+
+/// Update `lineage.lazy_backed_ranges` and `lineage.lazy_backed_objects` to hold
+/// strictly the surviving unfaulted intervals (subtracting all resident `frozen_runs`
+/// that have now been promoted into `lineage.clean_pages`).
+fn update_lineage_lazy_ranges(
+    lineage: &mut SnapshotLineage,
+    surviving: &HashMap<u64, Vec<LazyBackedRange>>,
+    frozen_runs: &[FrozenPageRun],
+) {
+    let mut visited_by_oid: HashMap<u64, Vec<(u64, u64)>> = HashMap::new();
+    for run in frozen_runs {
+        if let Some(end) = run.page_start.checked_add(u64::from(run.page_count))
+            && run.page_start < end
+        {
+            visited_by_oid
+                .entry(run.object_id)
+                .or_default()
+                .push((run.page_start, end));
+        }
+    }
+    for v in visited_by_oid.values_mut() {
+        merge_intervals(v);
+    }
+
+    let mut next_ranges: HashMap<u64, Vec<LazyBackedRange>> = HashMap::new();
+    for (&oid, ranges) in surviving {
+        let visited = visited_by_oid.get(&oid).map(Vec::as_slice).unwrap_or(&[]);
+        let mut remaining = Vec::new();
+        for &r in ranges {
+            if visited.is_empty() {
+                remaining.push(r);
+                continue;
+            }
+            let mut cur_s = r.page_start;
+            let cur_e = r.page_end;
+            let start_idx = visited.partition_point(|&(_, ve)| ve <= cur_s);
+            for &(vs, ve) in &visited[start_idx..] {
+                if vs >= cur_e {
+                    break;
+                }
+                if vs > cur_s {
+                    let sub_e = vs.min(cur_e);
+                    remaining.push(LazyBackedRange {
+                        page_start: cur_s,
+                        page_end: sub_e,
+                        file_content: r.file_content,
+                        base_file_page: r.base_file_page + (cur_s - r.page_start),
+                    });
+                }
+                if ve >= cur_e {
+                    cur_s = cur_e;
+                    break;
+                }
+                cur_s = ve;
+            }
+            if cur_s < cur_e {
+                remaining.push(LazyBackedRange {
+                    page_start: cur_s,
+                    page_end: cur_e,
+                    file_content: r.file_content,
+                    base_file_page: r.base_file_page + (cur_s - r.page_start),
+                });
+            }
+        }
+        if !remaining.is_empty() {
+            next_ranges.insert(oid, remaining);
+        }
+    }
+
+    lineage.lazy_backed_objects = next_ranges.keys().copied().collect();
+    lineage.lazy_backed_ranges = next_ranges;
 }
 
 fn read_frozen_page(

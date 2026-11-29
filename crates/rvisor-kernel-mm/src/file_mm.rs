@@ -2978,4 +2978,53 @@ impl<P: Platform> MmManager<P> {
         };
         fc_w.write(&self.fc_meta).rmap_count = rmap_len as u32;
     }
+
+    /// Snapshot all currently cached (resident) extents of `fc` in ascending
+    /// `file_page` order as `(file_page, slice, cow_on_write)` tuples in
+    /// `O(resident_extents)` time (never scanning sparse holes).
+    pub fn file_content_resident_extents(
+        &self,
+        fc: Handle<FileContent>,
+    ) -> Result<Vec<(u64, ExtentSlice, bool)>, MmError> {
+        let fc_slot = self.get_fc_slot(fc)?;
+        let _fc_r = self
+            .fc_lock
+            .read(&self.fc_table, fc)
+            .ok_or(MmError::InvalidFileContent)?;
+        let st = fc_slot
+            .state
+            .try_read()
+            .expect("fc_lock guarantees reader safety");
+        if st.destroyed {
+            return Err(MmError::InvalidFileContent);
+        }
+        Ok(st
+            .extents
+            .extents()
+            .iter()
+            .map(|e| (e.file_page, e.slice, e.cow_on_write))
+            .collect())
+    }
+
+    /// Return the current upper byte bound (`backing_valid_bytes`) up to which
+    /// `fc`'s lazy [`FileBacking`] remains valid (clamped downward on
+    /// `truncate_file` shrink so shrink+regrow never resurrects truncated bytes).
+    pub fn file_content_backing_valid_bytes(
+        &self,
+        fc: Handle<FileContent>,
+    ) -> Result<u64, MmError> {
+        let fc_slot = self.get_fc_slot(fc)?;
+        let _fc_r = self
+            .fc_lock
+            .read(&self.fc_table, fc)
+            .ok_or(MmError::InvalidFileContent)?;
+        let st = fc_slot
+            .state
+            .try_read()
+            .expect("fc_lock guarantees reader safety");
+        if st.destroyed {
+            return Err(MmError::InvalidFileContent);
+        }
+        Ok(st.backing_valid_bytes)
+    }
 }

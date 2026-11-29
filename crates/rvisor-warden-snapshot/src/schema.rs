@@ -10,7 +10,7 @@
 //! unchanged columns.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use rvisor_kernel_table::{
     AdditiveZeroUpgrade, ColumnDescriptor, ColumnUpgradePlan, PersistError, SourceRowView,
@@ -419,8 +419,18 @@ impl SchemaRegistry {
             }
         }
 
-        Ok(Some(Box::new(ChainedTableUpgrade { hops: chain })))
+        Ok(Some(Box::new(ChainedTableUpgrade {
+            hops: chain,
+            cached: RwLock::new(None),
+        })))
     }
+}
+
+#[derive(Clone)]
+struct CachedChainPlan {
+    source_schema: TableSchemaDescriptor,
+    schemas: Vec<TableSchemaDescriptor>,
+    hop_plans: Vec<Vec<ColumnUpgradePlan>>,
 }
 
 /// Composed multi-hop [`TableSchemaUpgrade`] executing `v_0 -> v_1 -> ... -> v_k`
@@ -428,6 +438,7 @@ impl SchemaRegistry {
 /// for columns untouched across the entire chain.
 struct ChainedTableUpgrade {
     hops: Vec<RegisteredStep>,
+    cached: RwLock<Option<CachedChainPlan>>,
 }
 
 impl ChainedTableUpgrade {
@@ -458,13 +469,54 @@ impl ChainedTableUpgrade {
     ) -> Result<Vec<Vec<ColumnUpgradePlan>>, PersistError> {
         let mut all = Vec::with_capacity(self.hops.len());
         for (i, hop) in self.hops.iter().enumerate() {
-            let p = hop.kind.plan(&schemas[i], &schemas[i + 1])?;
-            if p.len() != schemas[i + 1].columns.len() {
+            let src_schema =
+                schemas
+                    .get(i)
+                    .ok_or_else(|| PersistError::UnsupportedSchemaUpgrade {
+                        from_version: hop.from_epoch,
+                        to_version: hop.to_epoch,
+                        reason: "upgrade chain missing source schema".into(),
+                    })?;
+            let dst_schema =
+                schemas
+                    .get(i + 1)
+                    .ok_or_else(|| PersistError::UnsupportedSchemaUpgrade {
+                        from_version: hop.from_epoch,
+                        to_version: hop.to_epoch,
+                        reason: "upgrade chain missing target schema".into(),
+                    })?;
+            let p = hop.kind.plan(src_schema, dst_schema)?;
+            if p.len() != dst_schema.columns.len() {
                 return Err(PersistError::UnsupportedSchemaUpgrade {
                     from_version: hop.from_epoch,
                     to_version: hop.to_epoch,
                     reason: "upgrade step returned wrong column plan length".into(),
                 });
+            }
+            for (dst_col_idx, plan) in p.iter().enumerate() {
+                if let ColumnUpgradePlan::DirectFromSource { source_col_idx } = *plan {
+                    let src_col = src_schema.columns.get(source_col_idx).ok_or_else(|| {
+                        PersistError::UnsupportedSchemaUpgrade {
+                            from_version: hop.from_epoch,
+                            to_version: hop.to_epoch,
+                            reason: format!(
+                                "DirectFromSource source_col_idx {source_col_idx} out of bounds (source has {} columns)",
+                                src_schema.columns.len()
+                            ),
+                        }
+                    })?;
+                    let dst_col = &dst_schema.columns[dst_col_idx];
+                    if src_col.elem_size != dst_col.elem_size {
+                        return Err(PersistError::UnsupportedSchemaUpgrade {
+                            from_version: hop.from_epoch,
+                            to_version: hop.to_epoch,
+                            reason: format!(
+                                "DirectFromSource elem_size mismatch for column `{}` ({} != {})",
+                                dst_col.name, src_col.elem_size, dst_col.elem_size
+                            ),
+                        });
+                    }
+                }
             }
             all.push(p);
         }
@@ -508,8 +560,28 @@ impl TableSchemaUpgrade for ChainedTableUpgrade {
             let mut all_direct = true;
 
             for hop_idx in (0..hop_plans.len()).rev() {
-                match hop_plans[hop_idx][cur_col] {
+                let hop = &self.hops[hop_idx];
+                let plan = hop_plans[hop_idx].get(cur_col).copied().ok_or_else(|| {
+                    PersistError::UnsupportedSchemaUpgrade {
+                        from_version: hop.from_epoch,
+                        to_version: hop.to_epoch,
+                        reason: format!(
+                            "column index {cur_col} out of bounds for hop plan (len {})",
+                            hop_plans[hop_idx].len()
+                        ),
+                    }
+                })?;
+                match plan {
                     ColumnUpgradePlan::DirectFromSource { source_col_idx } => {
+                        if source_col_idx >= schemas[hop_idx].columns.len() {
+                            return Err(PersistError::UnsupportedSchemaUpgrade {
+                                from_version: hop.from_epoch,
+                                to_version: hop.to_epoch,
+                                reason: format!(
+                                    "DirectFromSource index {source_col_idx} out of bounds"
+                                ),
+                            });
+                        }
                         cur_col = source_col_idx;
                     }
                     ColumnUpgradePlan::ZeroDefault => {
@@ -534,6 +606,13 @@ impl TableSchemaUpgrade for ChainedTableUpgrade {
             }
         }
 
+        // Cache the real target schema and precomputed hop plans for `transform_row`.
+        *self.cached.write().unwrap_or_else(|e| e.into_inner()) = Some(CachedChainPlan {
+            source_schema: source.clone(),
+            schemas,
+            hop_plans,
+        });
+
         Ok(composed)
     }
 
@@ -544,55 +623,128 @@ impl TableSchemaUpgrade for ChainedTableUpgrade {
         source_row: &SourceRowView<'_>,
         dst: &mut [u8],
     ) -> Result<(), PersistError> {
-        // Synthesize final target schema descriptor minimally for the tail hop:
-        // note that intermediate schemas are known and the final hop only needs
-        // `target_col` at `target_col_idx`.
         let source_schema = source_row.source_schema();
 
-        // Collect all hop-0 source bytes into owned buffers.
-        let mut current_cols: Vec<Vec<u8>> = (0..source_schema.columns.len())
-            .map(|i| source_row.column_bytes(i).unwrap_or(&[]).to_vec())
-            .collect();
-        let mut current_schema = source_schema.clone();
+        // Use the real target schema and validated hop plans captured by `plan()`.
+        // If `transform_row` is invoked directly without `plan()`, require an explicit
+        // `target_schema` on the final hop rather than synthesizing a partial fake schema.
+        let (schemas, hop_plans) = {
+            let cached_guard = self.cached.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(ref c) = *cached_guard
+                && c.source_schema == *source_schema
+            {
+                (c.schemas.clone(), c.hop_plans.clone())
+            } else {
+                drop(cached_guard);
+                let last_hop =
+                    self.hops
+                        .last()
+                        .ok_or_else(|| PersistError::UnsupportedSchemaUpgrade {
+                            from_version: source_schema.schema_version,
+                            to_version: source_schema.schema_version,
+                            reason: "empty multi-hop upgrade chain".into(),
+                        })?;
+                let final_target = last_hop.target_schema.as_ref().ok_or_else(|| {
+                    PersistError::UnsupportedSchemaUpgrade {
+                        from_version: last_hop.from_epoch,
+                        to_version: last_hop.to_epoch,
+                        reason: "ChainedTableUpgrade::transform_row requires plan() or explicit final target_schema".into(),
+                    }
+                })?;
+                let schemas = self.build_schemas(source_schema, final_target)?;
+                let hop_plans = self.compute_hop_plans(&schemas)?;
+                (schemas, hop_plans)
+            }
+        };
+
+        let final_schema =
+            schemas
+                .last()
+                .ok_or_else(|| PersistError::UnsupportedSchemaUpgrade {
+                    from_version: source_schema.schema_version,
+                    to_version: source_schema.schema_version,
+                    reason: "upgrade chain missing final target schema".into(),
+                })?;
+        let final_col_desc = final_schema.columns.get(target_col_idx).ok_or_else(|| {
+            PersistError::UnsupportedSchemaUpgrade {
+                from_version: source_schema.schema_version,
+                to_version: final_schema.schema_version,
+                reason: format!(
+                    "target_col_idx {target_col_idx} out of bounds for target schema (len {})",
+                    final_schema.columns.len()
+                ),
+            }
+        })?;
+        if final_col_desc.elem_size != target_col.elem_size
+            || dst.len() != (target_col.elem_size as usize)
+        {
+            return Err(PersistError::UnsupportedSchemaUpgrade {
+                from_version: source_schema.schema_version,
+                to_version: final_schema.schema_version,
+                reason: format!(
+                    "target column `{}` byte width mismatch (schema {}, arg {}, dst {})",
+                    target_col.name,
+                    final_col_desc.elem_size,
+                    target_col.elem_size,
+                    dst.len()
+                ),
+            });
+        }
+
+        // Collect all hop-0 source bytes into owned buffers with bounds checks.
+        let mut current_cols: Vec<Vec<u8>> = Vec::with_capacity(source_schema.columns.len());
+        for i in 0..source_schema.columns.len() {
+            let bytes = source_row.column_bytes(i).ok_or_else(|| {
+                PersistError::UnsupportedSchemaUpgrade {
+                    from_version: source_schema.schema_version,
+                    to_version: final_schema.schema_version,
+                    reason: format!("source row missing column index {i}"),
+                }
+            })?;
+            current_cols.push(bytes.to_vec());
+        }
 
         for (hop_idx, hop) in self.hops.iter().enumerate() {
             let is_last = hop_idx + 1 == self.hops.len();
-            let next_schema = if is_last {
-                // Build a final schema matching `hop.target_schema` if supplied,
-                // or synthesize a minimal one with `target_col` at `target_col_idx`.
-                if let Some(ref ts) = hop.target_schema {
-                    ts.clone()
-                } else {
-                    let mut cols = current_schema.columns.clone();
-                    if target_col_idx < cols.len() {
-                        cols[target_col_idx] = target_col.clone();
-                    } else {
-                        cols.resize(target_col_idx + 1, target_col.clone());
-                    }
-                    TableSchemaDescriptor {
-                        schema_version: hop.to_epoch,
-                        columns: cols,
-                        ..current_schema.clone()
-                    }
-                }
-            } else {
-                hop.target_schema
-                    .clone()
-                    .ok_or_else(|| PersistError::UnsupportedSchemaUpgrade {
-                        from_version: hop.from_epoch,
-                        to_version: hop.to_epoch,
-                        reason: "missing intermediate target_schema".into(),
-                    })?
-            };
-
-            let plans = hop.kind.plan(&current_schema, &next_schema)?;
+            let current_schema = &schemas[hop_idx];
+            let next_schema = &schemas[hop_idx + 1];
+            let plans = &hop_plans[hop_idx];
 
             if is_last {
-                match plans[target_col_idx] {
+                let col_plan = plans.get(target_col_idx).copied().ok_or_else(|| {
+                    PersistError::UnsupportedSchemaUpgrade {
+                        from_version: hop.from_epoch,
+                        to_version: hop.to_epoch,
+                        reason: format!(
+                            "target_col_idx {target_col_idx} out of bounds for final hop plan (len {})",
+                            plans.len()
+                        ),
+                    }
+                })?;
+                match col_plan {
                     ColumnUpgradePlan::DirectFromSource { source_col_idx } => {
-                        let src = &current_cols[source_col_idx];
-                        let n = dst.len().min(src.len());
-                        dst[..n].copy_from_slice(&src[..n]);
+                        let src = current_cols.get(source_col_idx).ok_or_else(|| {
+                            PersistError::UnsupportedSchemaUpgrade {
+                                from_version: hop.from_epoch,
+                                to_version: hop.to_epoch,
+                                reason: format!(
+                                    "DirectFromSource source_col_idx {source_col_idx} out of bounds (len {})",
+                                    current_cols.len()
+                                ),
+                            }
+                        })?;
+                        if src.len() != dst.len() {
+                            return Err(PersistError::UnsupportedSchemaUpgrade {
+                                from_version: hop.from_epoch,
+                                to_version: hop.to_epoch,
+                                reason: format!(
+                                    "DirectFromSource byte length mismatch ({} != {})",
+                                    src.len(),
+                                    dst.len()
+                                ),
+                            });
+                        }
+                        dst.copy_from_slice(src);
                     }
                     ColumnUpgradePlan::ZeroDefault => {
                         dst.fill(0);
@@ -600,7 +752,7 @@ impl TableSchemaUpgrade for ChainedTableUpgrade {
                     ColumnUpgradePlan::TransformRow => {
                         let slices: Vec<&[u8]> = current_cols.iter().map(Vec::as_slice).collect();
                         let view = MigrationRowView::from_slices(
-                            &current_schema,
+                            current_schema,
                             source_row.row_index(),
                             source_row.generation(),
                             slices,
@@ -628,19 +780,37 @@ impl TableSchemaUpgrade for ChainedTableUpgrade {
             let mut next_cols: Vec<Vec<u8>> = Vec::with_capacity(next_schema.columns.len());
             let slices: Vec<&[u8]> = current_cols.iter().map(Vec::as_slice).collect();
             let view = MigrationRowView::from_slices(
-                &current_schema,
+                current_schema,
                 source_row.row_index(),
                 source_row.generation(),
                 slices,
             );
-            for (c_idx, (col_desc, col_plan)) in next_schema.columns.iter().zip(&plans).enumerate()
-            {
+            for (c_idx, (col_desc, col_plan)) in next_schema.columns.iter().zip(plans).enumerate() {
                 let mut buf = vec![0u8; col_desc.elem_size as usize];
                 match *col_plan {
                     ColumnUpgradePlan::DirectFromSource { source_col_idx } => {
-                        let src = &current_cols[source_col_idx];
-                        let n = buf.len().min(src.len());
-                        buf[..n].copy_from_slice(&src[..n]);
+                        let src = current_cols.get(source_col_idx).ok_or_else(|| {
+                            PersistError::UnsupportedSchemaUpgrade {
+                                from_version: hop.from_epoch,
+                                to_version: hop.to_epoch,
+                                reason: format!(
+                                    "DirectFromSource source_col_idx {source_col_idx} out of bounds (len {})",
+                                    current_cols.len()
+                                ),
+                            }
+                        })?;
+                        if src.len() != buf.len() {
+                            return Err(PersistError::UnsupportedSchemaUpgrade {
+                                from_version: hop.from_epoch,
+                                to_version: hop.to_epoch,
+                                reason: format!(
+                                    "DirectFromSource byte length mismatch ({} != {})",
+                                    src.len(),
+                                    buf.len()
+                                ),
+                            });
+                        }
+                        buf.copy_from_slice(src);
                     }
                     ColumnUpgradePlan::ZeroDefault => {}
                     ColumnUpgradePlan::TransformRow => match &hop.kind {
@@ -662,7 +832,6 @@ impl TableSchemaUpgrade for ChainedTableUpgrade {
                 next_cols.push(buf);
             }
             current_cols = next_cols;
-            current_schema = next_schema;
         }
 
         Ok(())
