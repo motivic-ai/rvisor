@@ -186,3 +186,36 @@ Host where arm64 verification ran: Apple M3 Pro (arm64, 11 cores, 18 GiB, macOS 
   - **Single-CGU `global_asm!` label collisions:** Prefix all local labels uniquely per module (`.Lst_arm64_...`) and verify with `RUSTFLAGS="-C codegen-units=1"`.
   - **Live M3 Pro ARMv8.6-A EL0 `pstate`:** Includes `SSBS` (bit 12, `0x6000_1000`); keep `pstate::FORBIDDEN_MASK = 0xFFFF_FFFF_0CFF_E3FF` (rejecting `SS_BIT` bit 21, non-EL0t modes, `MODE32`, `DAIF`, `RES0`).
 - **Unrelated workspace CI flakes:** Issue #149 (raft cluster test) and Issue #150 (two `rvisor-kernel-task` stop-the-world tests) can fail intermittently in workspace runs; re-run if hit outside `rvisor-kernel-platform`.
+
+---
+
+## Asked of others
+
+### Waiting on other swaths / owner
+
+- **`kernel` swath (Issue #172, PR #217):** Review and merge PR #217 (which wires `PlatformBackend::{Auto, SeccompTrap, Kvm, Ptrace}` into `rvisor-warden`), then review our follow-up arm64 seam PR (Next Step 3) enabling `SeccompTrapPlatform` as the Linux `aarch64` default in `rvisor-warden` and adding arm64 `SeccompTrapPlatform` live tests in `rvisor-kernel-sys`, plus K5 vDSO integration (Next Step 5).
+- **`devex` swath (Issue #200):** Wire the freestanding 6-syscall guest pattern from `crates/rvisor-kernel-platform/benches/guests/scoreboard_guest.c` (x86-64 + arm64 once PR #214 merges) into `crates/rvisor-bench/src/runtime.rs` so `cargo xtask bench runtime` runs cleanly on both architectures without waiting on glibc CRT syscalls.
+- **`platform-x86` swath (Issue #7, PR #226):** Coordinate on symmetric multi-vCPU `SeccompTrapPlatform` thread-pool design (Next Step 7) and the K2(a) vs K2(b) ring-0 KVM benchmark decision (PR #226) so arm64 stays a strict peer implementation.
+- **Orchestrator / owner (Issue #14, Issue #229):** Merge this handover PR (#247), and run the rented arm64 hardware measurements below once Steps 1–3 land on `main`.
+
+### Hardware asks (per Issue #229, tracked on Issue #14)
+
+1. **Available now — 1× small native arm64 Linux VM (4 vCPUs, kernel `>= 6.10` with `CONFIG_USERFAULTFD`, `Seccomp_filters: 0`, no KVM needed, ~15 minutes):**
+   - **Needs installed:** `rustc 1.100.0` (via `rustup`), `cc` (gcc/clang with static linking), and gVisor `runsc` (arm64 release binary on `$PATH` or `/usr/local/bin/runsc`).
+   - **When to request:** Immediately after Next Steps 1–3 merge to `main`.
+   - **One command from a clean checkout of `main` (5 back-to-back runs, prints raw output):**
+     ```sh
+     cargo build --release -p rvisor-warden && \
+     for i in 1 2 3 4 5; do
+       echo "=== RUN $i ==="
+       cargo bench -p rvisor-kernel-platform --bench dirty_pages
+       cargo bench -p rvisor-kernel-platform --bench trap_cost
+       cargo bench -p rvisor-kernel-platform --bench runsc_scoreboard
+       cargo xtask bench runtime --startup-iters 5 --syscall-iters 20000 --pagefault-pages 256 --warden-bin target/release/rvisor-warden
+     done
+     ```
+   - **Settles:** True arm64 3-column (`native | runsc --platform=systrap|ptrace | rvisor`) platform & `rvisor-warden` numbers without Docker VM jitter, `UFFD_FEATURE_WP_ASYNC` incremental dirty-page tracking on arm64 Linux 6.10+, and bare-seccomp (`Seccomp_filters == 0`) verification of arm64 `SeccompTrapPlatform`.
+
+2. **Pending quota — 1× bare-metal arm64 Linux host with non-nested `/dev/kvm` (kernel `>= 6.10`, `runsc` installed):**
+   - **Purpose:** Development and same-run benchmarking of arm64 `KvmPlatform` (Package K1, Next Step 9) and ring-0 KVM (Package K2, Next Step 10) head-to-head against `runsc --platform=kvm` and `SeccompTrapPlatform`, plus 64-thread bare-metal scaling (cannot be run or extrapolated on the 11-vCPU macOS Docker VM).
+   - **Arrangement:** Needs iterative dev access (or short multi-hour blocks during K1/K2 implementation), then a ~15-minute clean 5-run benchmark pass via `cargo bench -p rvisor-kernel-platform --bench trap_cost` and `--bench runsc_scoreboard`.
