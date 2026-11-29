@@ -284,15 +284,20 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
                 let cmd = u32::try_from(request).ok()?;
                 let spec = abi.uvm_ioctl(cmd)?;
                 let caps = capability_mask_to_driver_caps(fd.capabilities);
+                if spec.kind == IoctlKind::Custom(HandlerKind::UvmHasUuid) {
+                    return Some(
+                        abi.check_uvm_ioctl(cmd, caps, len as u32)
+                            .map_err(|e| map_abi_error(request, e))
+                            .and_then(|spec| {
+                                self.uvm_uuid_ioctl(spec, fd, cmd, request, addr, len, mem)
+                            }),
+                    );
+                }
                 let IoctlKind::Custom(
                     kind @ (HandlerKind::UvmHasFrontendFd | HandlerKind::UvmMmInitialize),
                 ) = spec.kind
                 else {
-                    super::uvm::uuid_layout(cmd)?;
-                    return match abi.check_uvm_ioctl(cmd, caps, len as u32) {
-                        Ok(spec) => self.uvm_uuid_ioctl(spec, fd, cmd, request, addr, len, mem),
-                        Err(e) => Some(Err(map_abi_error(request, e))),
-                    };
+                    return None;
                 };
                 Some(
                     abi.check_uvm_ioctl(cmd, caps, len as u32)
@@ -585,8 +590,8 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
     }
 
     /// `NV_ESC_RM_ALLOC_MEMORY`. gVisor `frontend.go` `rmAllocMemory`,
-    /// `rmAllocMemorySystem`, `rmAllocMemorySimple`. `NV01_MEMORY_SYSTEM_OS_DESCRIPTOR`
-    /// (`rmAllocOSDescriptor`) needs guest page pinning and stays refused.
+    /// `rmAllocMemorySystem`, `rmAllocMemorySimple`; `NV01_MEMORY_SYSTEM_OS_DESCRIPTOR` is
+    /// `nvidia/os_desc.rs`.
     fn rm_alloc_memory<M: GuestMemory>(
         &self,
         fd: &PassthroughFd,

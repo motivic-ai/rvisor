@@ -1123,10 +1123,9 @@ const fn is_implemented_rm_alloc_custom(h_class: u32) -> bool {
     )
 }
 
-/// Returns `true` ONLY for `IoctlKind::Custom` UVM ioctls explicitly translated
-/// by `NvidiaTranslator`. Untranslated FD/pointer-bearing UVM ioctls (such as
-/// `UVM_MAP_EXTERNAL_ALLOCATION`, `UVM_REGISTER_CHANNEL`,
-/// `UVM_REGISTER_GPU_VASPACE`, `UVM_MM_INITIALIZE`) fail closed.
+/// Returns `true` ONLY for `IoctlKind::Custom` UVM ioctls the flat translator handles.
+/// On an ABI-wired proxy the descriptor- and UUID-bearing ones are handled before it
+/// (`nvidia/staged.rs`, `nvidia/uvm.rs`); here they fail closed.
 const fn is_implemented_uvm_custom(cmd: u32) -> bool {
     use crate::abi::constants as c;
     matches!(
@@ -1135,20 +1134,19 @@ const fn is_implemented_uvm_custom(cmd: u32) -> bool {
     )
 }
 
-/// Returns `true` ONLY for audited pointer/FD-free `IoctlKind::Simple` UVM
-/// ioctls that neither accept untranslated host GPU UUIDs nor allocate
-/// untracked UVM ranges outside `RmObjectTree`/`SnapshotGate`.
+/// Returns `true` ONLY for audited pointer/FD/UUID-free `IoctlKind::Simple` UVM
+/// ioctls; those that create VA ranges or groups also go through the snapshot gate
+/// (`is_state_creating_ioctl`).
 const fn is_safe_uvm_simple(cmd: u32) -> bool {
     use crate::abi::constants as c;
-    // Note: `UVM_UNREGISTER_CHANNEL` is intentionally excluded because its
-    // R550..R580 `UvmUnregisterChannelParams` (28 B) carries an untranslated
-    // `gpu_uuid: NvUuid` field.
+    // A UUID-bearing ioctl is never Simple in the tables (`UvmHasUuid`); from R595
+    // `UVM_UNREGISTER_CHANNEL` carries none.
     matches!(
         cmd,
         c::UVM_PAGEABLE_MEM_ACCESS
+            | c::UVM_UNREGISTER_CHANNEL
             | c::UVM_CREATE_RANGE_GROUP
             | c::UVM_SET_RANGE_GROUP
-            | c::UVM_MIGRATE_RANGE_GROUP
             | c::UVM_CREATE_EXTERNAL_RANGE
             | c::UVM_VALIDATE_VA_RANGE
             | c::UVM_FREE
@@ -1803,6 +1801,13 @@ fn is_state_creating_ioctl(request: u64, device_kind: Option<VirtualDeviceKind>)
                 | c::UVM_REGISTER_CHANNEL
                 | c::UVM_MAP_EXTERNAL_ALLOCATION
                 | c::UVM_MM_INITIALIZE
+                | c::UVM_CREATE_RANGE_GROUP
+                | c::UVM_SET_RANGE_GROUP
+                | c::UVM_CREATE_EXTERNAL_RANGE
+                | c::UVM_ALLOC_SEMAPHORE_POOL
+                | c::UVM_MAP_DYNAMIC_PARALLELISM_REGION
+                | c::UVM_MAP_EXTERNAL_SPARSE
+                | c::UVM_ENABLE_PEER_ACCESS
         )
     });
     match device_kind {
