@@ -1307,6 +1307,7 @@ fn argv0_dispatch_addr_file_boot_error_and_hard_kill_fallback() {
         ("rvisor-worker-pager", "pager"),
         ("rvisor-worker-switch", "switch"),
         ("rvisor-warden-gpuio", "gpuio"),
+        ("rvisor-worker-data", "rvisor-worker-data"),
     ] {
         let link = tmp.0.join(link_name);
         symlink(worker_bin, &link).expect("create personality symlink");
@@ -1357,6 +1358,23 @@ fn argv0_dispatch_addr_file_boot_error_and_hard_kill_fallback() {
         switch_out.status.success(),
         "bundled switch --self-check failed: {}",
         String::from_utf8_lossy(&switch_out.stderr)
+    );
+
+    // - data: starts and exits cleanly via --personality data --exit-after-ms
+    let data_sock = tmp.0.join("data-relay.sock");
+    let data_out = Command::new(worker_bin)
+        .arg("--personality")
+        .arg("data")
+        .arg("--socket")
+        .arg(&data_sock)
+        .arg("--exit-after-ms")
+        .arg("10")
+        .output()
+        .expect("run bundled data personality");
+    assert!(
+        data_out.status.success(),
+        "bundled data relay failed: {}",
+        String::from_utf8_lossy(&data_out.stderr)
     );
 
     // - gpuio: rejects missing required --socket cleanly with non-zero status

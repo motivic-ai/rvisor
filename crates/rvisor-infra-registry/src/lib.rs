@@ -70,9 +70,9 @@ pub use roots::{
 };
 pub use staging::{
     BlobCollector, CollectionSummary, CondemnOutcome, CondemnPhaseResult, LocalStagingTier,
-    ResurrectOutcome, StagingBlobStore, StagingGarbageCollector, StagingGcConfig, StagingGcReport,
-    StagingLookupStats, StagingMarkResult, StagingTier, StagingUploadOutcome, StoreStagingTier,
-    UploaderCheckOutcome,
+    ResurrectOutcome, S3StagingTier, StagingBlobStore, StagingGarbageCollector, StagingGcConfig,
+    StagingGcReport, StagingLookupStats, StagingMarkResult, StagingTier, StagingUploadOutcome,
+    StoreStagingTier, UploaderCheckOutcome,
 };
 pub use state::{
     BuildEntry, ManifestMetadata, RegistryState, ReservationEntry, ReservationId, STATE_FILE_NAME,

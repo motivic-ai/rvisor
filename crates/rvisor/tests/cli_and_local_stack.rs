@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use rvisor_sdk::parse_json;
+use rvisor_sdk::{JsonValue, parse_json};
 
 static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -63,6 +63,20 @@ impl ChildGuard {
 impl Drop for ChildGuard {
     fn drop(&mut self) {
         if let Some(mut child) = self.0.take() {
+            // Close stdin first so supervisors launched with `--exit-on-stdin-eof`
+            // (such as `rvisor local up`) can tear down grandchild daemons cleanly
+            // via `LocalStack::drop` before we fall back to SIGKILL.
+            drop(child.stdin.take());
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                match child.try_wait() {
+                    Ok(Some(_)) => return,
+                    Ok(None) if Instant::now() < deadline => {
+                        thread::sleep(Duration::from_millis(20));
+                    }
+                    _ => break,
+                }
+            }
             let _ = child.kill();
             let _ = child.wait();
         }
@@ -582,5 +596,409 @@ fn local_up_prints_and_writes_rvisor_data_url_when_data_bin_available() {
 
     drop(stack.inner_mut().stdin.take());
     let status = stack.inner_mut().wait().expect("wait clean exit");
+    assert!(status.success());
+}
+
+#[test]
+fn cli_and_sdk_frontend_readonly_surface() {
+    let server =
+        rvisor::sim::SimServer::start(rvisor::sim::SimConfig::default()).expect("start sim server");
+    let url = server.api_url();
+
+    let create_out = run_cli(
+        &url,
+        None,
+        &[
+            "--json",
+            "create",
+            "--tier",
+            "on-demand",
+            "--cpu-millis",
+            "750",
+            "--memory-mib",
+            "512",
+        ],
+    );
+    assert!(create_out.status.success());
+    let created = parse_json(std::str::from_utf8(&create_out.stdout).unwrap()).unwrap();
+    let job_id_str = created
+        .as_object()
+        .unwrap()
+        .get("job_id")
+        .and_then(JsonValue::as_str)
+        .unwrap()
+        .to_owned();
+    let job_id = rvisor_sdk::parse_job_id(&job_id_str).unwrap();
+
+    // SDK client methods
+    let client =
+        rvisor_sdk::Client::new(rvisor_sdk::ClientConfig::new(&url)).expect("create sdk client");
+    let fe_sbs = client.frontend_sandboxes().expect("frontend_sandboxes");
+    assert_eq!(fe_sbs.surface, "frontend_readonly_v1");
+    assert_eq!(fe_sbs.summary.total, 1);
+    assert_eq!(fe_sbs.summary.running, 1);
+    assert_eq!(fe_sbs.sandboxes.len(), 1);
+    assert_eq!(fe_sbs.sandboxes[0].info.job_id, job_id);
+
+    let fe_one = client.frontend_sandbox(job_id).expect("frontend_sandbox");
+    assert_eq!(fe_one.surface, "frontend_readonly_v1");
+    assert_eq!(fe_one.sandbox.tenant_id, Some(1));
+    assert_eq!(fe_one.sandbox.cpu_millis, Some(750));
+    assert_eq!(fe_one.sandbox.memory_mib, Some(512));
+
+    let fe_workers = client.frontend_workers().expect("frontend_workers");
+    assert_eq!(fe_workers.surface, "frontend_readonly_v1");
+    assert_eq!(fe_workers.summary.total, 1);
+    assert_eq!(fe_workers.summary.ready, 1);
+
+    let fe_quotas = client.frontend_quotas(Some(1)).expect("frontend_quotas");
+    assert_eq!(fe_quotas.surface, "frontend_readonly_v1");
+    assert_eq!(fe_quotas.quotas.len(), 1);
+    assert_eq!(fe_quotas.quotas[0].tenant_id, 1);
+    assert_eq!(fe_quotas.quotas[0].on_demand.active_jobs, 1);
+    assert_eq!(fe_quotas.quotas[0].on_demand.active_memory_mib, 512);
+
+    // tenant_id=0 is forbidden on the real server (`DEFAULT_TENANT_ID = 1`), so 404.
+    assert!(matches!(
+        client.frontend_quotas(Some(0)),
+        Err(rvisor_sdk::Error::NotFound { .. })
+    ));
+
+    // CLI commands (`frontend sandboxes|sandbox|workers|quotas` and `quotas` shorthand)
+    let cli_sbs = run_cli(&url, None, &["--json", "frontend", "sandboxes"]);
+    assert!(cli_sbs.status.success());
+    let cli_sbs_json = parse_json(std::str::from_utf8(&cli_sbs.stdout).unwrap()).unwrap();
+    assert_eq!(
+        cli_sbs_json
+            .as_object()
+            .unwrap()
+            .get("surface")
+            .and_then(JsonValue::as_str),
+        Some("frontend_readonly_v1")
+    );
+
+    let cli_one = run_cli(&url, None, &["--json", "frontend", "sandbox", &job_id_str]);
+    assert!(cli_one.status.success());
+
+    let cli_workers = run_cli(&url, None, &["frontend", "workers"]);
+    assert!(cli_workers.status.success());
+    assert!(String::from_utf8_lossy(&cli_workers.stdout).contains("frontend_readonly_v1"));
+
+    let cli_quotas = run_cli(&url, None, &["--json", "quotas", "--tenant-id", "1"]);
+    assert!(cli_quotas.status.success());
+    let cli_quotas_json = parse_json(std::str::from_utf8(&cli_quotas.stdout).unwrap()).unwrap();
+    assert_eq!(
+        cli_quotas_json
+            .as_object()
+            .unwrap()
+            .get("quotas")
+            .and_then(JsonValue::as_array)
+            .map(<[_]>::len),
+        Some(1)
+    );
+
+    // Bare `?tenant_id` without value must return 400 Bad Request (`invalid_request`).
+    let mut bad_q = TcpStream::connect(server.addr()).expect("connect sim");
+    bad_q
+        .write_all(b"GET /v1/frontend/quotas?tenant_id HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .expect("write bad query");
+    let mut bad_raw = String::new();
+    bad_q.read_to_string(&mut bad_raw).expect("read 400");
+    assert!(bad_raw.starts_with("HTTP/1.1 400 "), "response: {bad_raw}");
+
+    // Read-only enforcement: POST /v1/frontend/sandboxes returns 405 with Allow: GET, HEAD.
+    let mut stream = TcpStream::connect(server.addr()).expect("connect sim");
+    stream
+        .write_all(
+            b"POST /v1/frontend/sandboxes HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+        )
+        .expect("write POST");
+    let mut raw = String::new();
+    stream.read_to_string(&mut raw).expect("read 405");
+    assert!(raw.starts_with("HTTP/1.1 405 "), "response: {raw}");
+    assert!(
+        raw.to_ascii_lowercase().contains("allow: get, head"),
+        "missing Allow header in: {raw}"
+    );
+}
+
+#[test]
+fn cli_and_sdk_m5_aliases_tenants_and_ingress_against_real_stack() {
+    // Only run against real binaries if built in the sibling target profile directory;
+    // CI builds all control-plane binaries in step 10, and developers can run via `cargo xtask`.
+    let bin_dir = std::path::Path::new(rvisor_bin())
+        .ancestors()
+        .skip(1)
+        .find(|p| {
+            matches!(
+                p.file_name().and_then(|s| s.to_str()),
+                Some("debug" | "release")
+            )
+        })
+        .or_else(|| std::path::Path::new(rvisor_bin()).parent())
+        .expect("rvisor target profile dir")
+        .to_path_buf();
+    let required = ["rvisor-infra-scheduler", "rvisor-infra-api", "rvisor-bench"];
+    if !required.iter().all(|b| bin_dir.join(b).is_file()) {
+        return;
+    }
+
+    let tmp = TempDir::new("m5-real-cli");
+    let addr_file = tmp.path().join("api.addr");
+    let state_dir = tmp.path().join("state");
+    let admin_key = "rvk_test_m5_cli_admin_key";
+
+    let mut stack = ChildGuard::new(
+        Command::new(rvisor_bin())
+            .args([
+                "local",
+                "up",
+                "--mode",
+                "real",
+                "--worker",
+                "null",
+                "--port",
+                "0",
+                "--state-dir",
+                state_dir.to_str().unwrap(),
+                "--bin-dir",
+                bin_dir.to_str().unwrap(),
+                "--addr-file",
+                addr_file.to_str().unwrap(),
+                "--api-key",
+                admin_key,
+                "--startup-timeout-ms",
+                "15000",
+                "--exit-on-stdin-eof",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn real local up"),
+    );
+
+    let addr = wait_for_nonempty_file(&addr_file, Duration::from_secs(15));
+    let url = format!("http://{addr}");
+
+    // Create a sandbox via CLI first.
+    let created = run_cli(&url, Some(admin_key), &["--json", "create"]);
+    assert!(
+        created.status.success(),
+        "create failed: {}",
+        String::from_utf8_lossy(&created.stderr)
+    );
+    let job_id_str = parse_json(std::str::from_utf8(&created.stdout).unwrap())
+        .unwrap()
+        .as_object()
+        .unwrap()
+        .get("job_id")
+        .and_then(JsonValue::as_str)
+        .unwrap()
+        .to_owned();
+
+    // 1. CLI `rvisor alias set|get|list|delete`
+    let set_out = run_cli(
+        &url,
+        Some(admin_key),
+        &["--json", "alias", "set", "api-v1", &job_id_str],
+    );
+    assert!(
+        set_out.status.success(),
+        "alias set: {}",
+        String::from_utf8_lossy(&set_out.stderr)
+    );
+    let get_out = run_cli(&url, Some(admin_key), &["--json", "alias", "get", "api-v1"]);
+    assert!(get_out.status.success());
+    assert_eq!(
+        parse_json(std::str::from_utf8(&get_out.stdout).unwrap())
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .get("job_id")
+            .and_then(JsonValue::as_str),
+        Some(job_id_str.as_str())
+    );
+    let list_out = run_cli(&url, Some(admin_key), &["alias", "list"]);
+    assert!(list_out.status.success());
+    assert!(String::from_utf8_lossy(&list_out.stdout).contains("api-v1"));
+    let del_out = run_cli(
+        &url,
+        Some(admin_key),
+        &["--json", "alias", "delete", "api-v1"],
+    );
+    assert!(del_out.status.success());
+    let missing_alias = run_cli(&url, Some(admin_key), &["alias", "get", "api-v1"]);
+    assert_eq!(missing_alias.status.code(), Some(3));
+
+    // 2. CLI `rvisor tenant create|list|get|issue-key|keys|quotas`
+    let t_create = run_cli(
+        &url,
+        Some(admin_key),
+        &[
+            "--json",
+            "tenant",
+            "create",
+            "77",
+            "--name",
+            "cli-acme",
+            "--issue-key",
+        ],
+    );
+    assert!(
+        t_create.status.success(),
+        "tenant create: {}",
+        String::from_utf8_lossy(&t_create.stderr)
+    );
+    let t_list = run_cli(&url, Some(admin_key), &["tenant", "list"]);
+    assert!(t_list.status.success());
+    assert!(String::from_utf8_lossy(&t_list.stdout).contains("cli-acme"));
+    let t_issue = run_cli(
+        &url,
+        Some(admin_key),
+        &["--json", "tenant", "issue-key", "77", "--label", "ci"],
+    );
+    assert!(t_issue.status.success());
+    let t_keys = run_cli(&url, Some(admin_key), &["--json", "tenant", "keys", "77"]);
+    assert!(t_keys.status.success());
+    assert_eq!(
+        parse_json(std::str::from_utf8(&t_keys.stdout).unwrap())
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .get("keys")
+            .and_then(JsonValue::as_array)
+            .map(<[_]>::len),
+        Some(2)
+    );
+    let t_get = run_cli(&url, Some(admin_key), &["--json", "tenant", "get", "77"]);
+    assert!(t_get.status.success());
+    let t_quotas = run_cli(&url, Some(admin_key), &["tenant", "quotas", "77"]);
+    assert!(t_quotas.status.success());
+    assert!(String::from_utf8_lossy(&t_quotas.stdout).contains("tenant_id=77"));
+
+    // 3. CLI `rvisor ingress domain-register|domain-get|domain-verify|route-set|lookup|route-delete|domain-revoke`
+    let host = "cli-m5.example.com";
+    let d_reg = run_cli(
+        &url,
+        Some(admin_key),
+        &["--json", "ingress", "domain-register", host],
+    );
+    assert!(
+        d_reg.status.success(),
+        "domain-register: {}",
+        String::from_utf8_lossy(&d_reg.stderr)
+    );
+    let txt_token = parse_json(std::str::from_utf8(&d_reg.stdout).unwrap())
+        .unwrap()
+        .as_object()
+        .unwrap()
+        .get("txt_token")
+        .and_then(JsonValue::as_str)
+        .unwrap()
+        .to_owned();
+    let d_get = run_cli(
+        &url,
+        Some(admin_key),
+        &["--json", "ingress", "domain-get", host],
+    );
+    assert!(d_get.status.success());
+    let d_ver = run_cli(
+        &url,
+        Some(admin_key),
+        &[
+            "--json",
+            "ingress",
+            "domain-verify",
+            host,
+            "--txt-token",
+            &txt_token,
+        ],
+    );
+    assert!(
+        d_ver.status.success(),
+        "domain-verify: {}",
+        String::from_utf8_lossy(&d_ver.stderr)
+    );
+    let r_set = run_cli(
+        &url,
+        Some(admin_key),
+        &[
+            "--json",
+            "ingress",
+            "route-set",
+            host,
+            "--job-id",
+            &job_id_str,
+            "--port",
+            "8080",
+        ],
+    );
+    assert!(
+        r_set.status.success(),
+        "route-set: {}",
+        String::from_utf8_lossy(&r_set.stderr)
+    );
+    let r_lk = run_cli(
+        &url,
+        Some(admin_key),
+        &["--json", "ingress", "lookup", host],
+    );
+    assert!(
+        r_lk.status.success(),
+        "lookup: {}",
+        String::from_utf8_lossy(&r_lk.stderr)
+    );
+    let lk_json = parse_json(std::str::from_utf8(&r_lk.stdout).unwrap()).unwrap();
+    assert_eq!(
+        lk_json
+            .as_object()
+            .unwrap()
+            .get("routable")
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        lk_json
+            .as_object()
+            .unwrap()
+            .get("target")
+            .and_then(JsonValue::as_object)
+            .and_then(|t| t.get("port"))
+            .and_then(JsonValue::as_u64),
+        Some(8080)
+    );
+    let r_lk_text = run_cli(&url, Some(admin_key), &["ingress", "lookup", host]);
+    assert!(r_lk_text.status.success());
+    let r_lk_stdout = String::from_utf8_lossy(&r_lk_text.stdout);
+    assert!(
+        r_lk_stdout.contains("port=8080") && !r_lk_stdout.contains("Some("),
+        "unexpected lookup text output: {r_lk_stdout}"
+    );
+    let r_del = run_cli(
+        &url,
+        Some(admin_key),
+        &["--json", "ingress", "route-delete", host],
+    );
+    assert!(r_del.status.success());
+    let d_rev = run_cli(
+        &url,
+        Some(admin_key),
+        &["--json", "ingress", "domain-revoke", host],
+    );
+    assert!(d_rev.status.success());
+
+    // Usage error exit code 2 on forbidden URL chars and path traversal segments.
+    for bad in ["../bad", ".", ".."] {
+        let bad_alias = run_cli(&url, Some(admin_key), &["alias", "get", bad]);
+        assert_eq!(
+            bad_alias.status.code(),
+            Some(2),
+            "expected exit 2 for alias {bad:?}"
+        );
+    }
+
+    drop(stack.inner_mut().stdin.take());
+    let status = stack.inner_mut().wait().expect("wait real local up");
     assert!(status.success());
 }

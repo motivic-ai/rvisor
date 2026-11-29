@@ -690,8 +690,20 @@ impl VvarUpdater {
     /// clobbered with `0`).
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     pub fn freeze_for_snapshot_from_host(&mut self) -> VvarData {
-        if x86_64::has_invariant_tsc() {
-            self.freeze_for_snapshot(x86_64::read_tsc())
+        self.freeze_for_snapshot_with_tsc(x86_64::has_invariant_tsc(), x86_64::read_tsc)
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) fn freeze_for_snapshot_with_tsc<FRead>(
+        &mut self,
+        invariant_tsc: bool,
+        read_tsc_fn: FRead,
+    ) -> VvarData
+    where
+        FRead: FnOnce() -> u64,
+    {
+        if invariant_tsc {
+            self.freeze_for_snapshot(read_tsc_fn())
         } else {
             self.set_fallback_required()
         }
@@ -822,14 +834,28 @@ impl VvarUpdater {
         &mut self,
         host: &dyn rvisor_kernel_core::Host,
     ) -> Result<VvarData, VvarError> {
-        let Some(freq_hz) = x86_64::calibrate_tsc_freq_hz(host) else {
+        self.calibrate_from_host_with_tsc(host, x86_64::calibrate_tsc_freq_hz, x86_64::read_tsc)
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) fn calibrate_from_host_with_tsc<FCal, FRead>(
+        &mut self,
+        host: &dyn rvisor_kernel_core::Host,
+        calibrate_fn: FCal,
+        mut read_tsc_fn: FRead,
+    ) -> Result<VvarData, VvarError>
+    where
+        FCal: FnOnce(&dyn rvisor_kernel_core::Host) -> Option<u64>,
+        FRead: FnMut() -> u64,
+    {
+        let Some(freq_hz) = calibrate_fn(host) else {
             self.set_fallback_required();
             return Err(VvarError::InvalidFrequency);
         };
-        let c0 = x86_64::read_tsc();
+        let c0 = read_tsc_fn();
         let mono_ns = host.monotonic_nanos();
         let real_ns = host.realtime_nanos();
-        let c1 = x86_64::read_tsc();
+        let c1 = read_tsc_fn();
         // Midpoint brackets both host clock reads while strictly preceding our seqlock
         // Release store, guaranteeing any guest reading after Release observes `tsc >= counter`.
         let counter = c0.wrapping_add(c1.wrapping_sub(c0) / 2);

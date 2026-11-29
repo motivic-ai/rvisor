@@ -75,18 +75,39 @@ from .errors import (
     UnsupportedOperationError,
 )
 from .types import (
+    AliasBinding,
+    AliasListResponse,
+    ApiKeyMetadata,
     CreateMode,
+    CustomDomainRecord,
+    DeleteAliasResponse,
+    DeleteIngressRouteResponse,
     ExecResult,
     ExitReason,
+    FrontendQuotasResponse,
+    FrontendSandboxItem,
+    FrontendSandboxResponse,
+    FrontendSandboxesResponse,
+    FrontendSandboxesSummary,
+    FrontendWorkersResponse,
+    FrontendWorkersSummary,
     HealthStatus,
+    IngressLookupResponse,
+    IngressRouteRecord,
+    IssuedApiKey,
     JobTier,
     PreemptionOutcome,
     SandboxExit,
     SandboxInfo,
+    ShardQuotaUsage,
     Snapshot,
     SnapshotMode,
+    TenantQuotaSnapshot,
+    TenantRecord,
     TerminateOutcome,
     TerminateResponse,
+    TierQuotaConfig,
+    TierQuotaUsage,
     WorkerInfo,
     validate_digest,
     validate_job_id,
@@ -538,6 +559,10 @@ class Sandbox:
             return info.exit.exit_code
         return None
 
+    def bind_alias(self, alias: str, *, network_id: int | None = None) -> AliasBinding:
+        """Bind a tenant-scoped alias (`PUT /v1/aliases/<alias>`) to this sandbox."""
+        return self._client.set_alias(alias, self._info.job_id, network_id=network_id)
+
     def exec(
         self,
         *cmd: str | Sequence[str],
@@ -777,8 +802,173 @@ class App:
         return self.function(fn)
 
 
+class _FrontendNamespace:
+    """Read-only `/v1/frontend/*` JSON display namespace (`rvisor.frontend.*`)."""
+
+    @staticmethod
+    def sandboxes(*, client: Client | None = None) -> FrontendSandboxesResponse:
+        """Read-only JSON display summary of sandboxes (`GET /v1/frontend/sandboxes`)."""
+        return _get_default_client(client=client).frontend_sandboxes()
+
+    @staticmethod
+    def sandbox(job_id: str, *, client: Client | None = None) -> FrontendSandboxResponse:
+        """Read-only JSON display view of one sandbox (`GET /v1/frontend/sandboxes/<id>`)."""
+        return _get_default_client(client=client).frontend_sandbox(job_id)
+
+    @staticmethod
+    def workers(*, client: Client | None = None) -> FrontendWorkersResponse:
+        """Read-only JSON display summary of workers (`GET /v1/frontend/workers`)."""
+        return _get_default_client(client=client).frontend_workers()
+
+    @staticmethod
+    def quotas(
+        *,
+        tenant_id: int | None = None,
+        client: Client | None = None,
+    ) -> FrontendQuotasResponse:
+        """Read-only JSON display of tenant quotas (`GET /v1/frontend/quotas`)."""
+        return _get_default_client(client=client).frontend_quotas(tenant_id=tenant_id)
+
+
+class _AliasesNamespace:
+    """Tenant-scoped sandbox alias directory (`rvisor.aliases.*`)."""
+
+    @staticmethod
+    def list(*, client: Client | None = None) -> AliasListResponse:
+        return _get_default_client(client=client).list_aliases()
+
+    @staticmethod
+    def get(alias: str, *, client: Client | None = None) -> AliasBinding:
+        return _get_default_client(client=client).get_alias(alias)
+
+    @staticmethod
+    def set(
+        alias: str,
+        job_id: str,
+        *,
+        network_id: int | None = None,
+        client: Client | None = None,
+    ) -> AliasBinding:
+        return _get_default_client(client=client).set_alias(alias, job_id, network_id=network_id)
+
+    @staticmethod
+    def delete(alias: str, *, client: Client | None = None) -> DeleteAliasResponse:
+        return _get_default_client(client=client).delete_alias(alias)
+
+
+class _TenantsNamespace:
+    """Tenant, API key, and quota management (`rvisor.tenants.*`)."""
+
+    @staticmethod
+    def create(
+        tenant_id: int,
+        *,
+        name: str | None = None,
+        quota_mode: str | None = None,
+        enabled: bool | None = None,
+        issue_key: bool = False,
+        api_key: str | None = None,
+        client: Client | None = None,
+    ) -> TenantRecord:
+        return _get_default_client(client=client).create_tenant(
+            tenant_id,
+            name=name,
+            quota_mode=quota_mode,
+            enabled=enabled,
+            issue_key=issue_key,
+            api_key=api_key,
+        )
+
+    @staticmethod
+    def list(*, client: Client | None = None) -> list[TenantRecord]:
+        return _get_default_client(client=client).list_tenants()
+
+    @staticmethod
+    def get(tenant_id: int, *, client: Client | None = None) -> TenantRecord:
+        return _get_default_client(client=client).get_tenant(tenant_id)
+
+    @staticmethod
+    def issue_key(
+        tenant_id: int,
+        *,
+        label: str | None = None,
+        api_key: str | None = None,
+        client: Client | None = None,
+    ) -> IssuedApiKey:
+        return _get_default_client(client=client).issue_tenant_key(
+            tenant_id, label=label, api_key=api_key
+        )
+
+    @staticmethod
+    def keys(tenant_id: int, *, client: Client | None = None) -> list[ApiKeyMetadata]:
+        return _get_default_client(client=client).list_tenant_keys(tenant_id)
+
+    @staticmethod
+    def quotas(tenant_id: int, *, client: Client | None = None) -> TenantQuotaSnapshot:
+        return _get_default_client(client=client).get_tenant_quotas(tenant_id)
+
+
+class _IngressNamespace:
+    """Shared-address ingress route & custom-domain directory (`rvisor.ingress.*`)."""
+
+    @staticmethod
+    def upsert_route(
+        hostname: str,
+        *,
+        job_id: str,
+        port: int = 8080,
+        network_id: int | None = None,
+        exposure_mode: str = "shared_proxy",
+        tls_mode: str = "terminate",
+        cert_id: int | None = None,
+        tenant_id: int | None = None,
+        client: Client | None = None,
+    ) -> IngressRouteRecord:
+        return _get_default_client(client=client).upsert_ingress_route(
+            hostname,
+            job_id=job_id,
+            port=port,
+            network_id=network_id,
+            exposure_mode=exposure_mode,
+            tls_mode=tls_mode,
+            cert_id=cert_id,
+            tenant_id=tenant_id,
+        )
+
+    @staticmethod
+    def delete_route(hostname: str, *, client: Client | None = None) -> DeleteIngressRouteResponse:
+        return _get_default_client(client=client).delete_ingress_route(hostname)
+
+    @staticmethod
+    def lookup(hostname: str, *, client: Client | None = None) -> IngressLookupResponse:
+        return _get_default_client(client=client).lookup_ingress(hostname)
+
+    @staticmethod
+    def register_domain(hostname: str, *, client: Client | None = None) -> CustomDomainRecord:
+        return _get_default_client(client=client).register_ingress_domain(hostname)
+
+    @staticmethod
+    def get_domain(hostname: str, *, client: Client | None = None) -> CustomDomainRecord:
+        return _get_default_client(client=client).get_ingress_domain(hostname)
+
+    @staticmethod
+    def verify_domain(
+        hostname: str, txt_token: str, *, client: Client | None = None
+    ) -> CustomDomainRecord:
+        return _get_default_client(client=client).verify_ingress_domain(hostname, txt_token)
+
+    @staticmethod
+    def revoke_domain(hostname: str, *, client: Client | None = None) -> CustomDomainRecord:
+        return _get_default_client(client=client).revoke_ingress_domain(hostname)
+
+
 class _RvisorNamespace:
     """Namespace exposed via `from rvisor import rvisor`."""
+
+    frontend = _FrontendNamespace()
+    aliases = _AliasesNamespace()
+    tenants = _TenantsNamespace()
+    ingress = _IngressNamespace()
 
     App = App
     Sandbox = Sandbox
@@ -797,6 +987,27 @@ class _RvisorNamespace:
     WorkerInfo = WorkerInfo
     TerminateResponse = TerminateResponse
     HealthStatus = HealthStatus
+    FrontendSandboxesSummary = FrontendSandboxesSummary
+    FrontendSandboxItem = FrontendSandboxItem
+    FrontendSandboxesResponse = FrontendSandboxesResponse
+    FrontendSandboxResponse = FrontendSandboxResponse
+    FrontendWorkersSummary = FrontendWorkersSummary
+    FrontendWorkersResponse = FrontendWorkersResponse
+    TierQuotaConfig = TierQuotaConfig
+    ShardQuotaUsage = ShardQuotaUsage
+    TierQuotaUsage = TierQuotaUsage
+    TenantQuotaSnapshot = TenantQuotaSnapshot
+    FrontendQuotasResponse = FrontendQuotasResponse
+    AliasBinding = AliasBinding
+    AliasListResponse = AliasListResponse
+    DeleteAliasResponse = DeleteAliasResponse
+    ApiKeyMetadata = ApiKeyMetadata
+    IssuedApiKey = IssuedApiKey
+    TenantRecord = TenantRecord
+    IngressRouteRecord = IngressRouteRecord
+    DeleteIngressRouteResponse = DeleteIngressRouteResponse
+    IngressLookupResponse = IngressLookupResponse
+    CustomDomainRecord = CustomDomainRecord
 
     # Data primitives & client
     Ring = Ring

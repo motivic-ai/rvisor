@@ -6,17 +6,18 @@ use rvisor_infra_log::JobState;
 use rvisor_protocol::{JobId, TenantId};
 
 use crate::directory::{
-    BalancingPolicy, CertificateMetadata, CustomDomainRecord, DirectoryError, DomainOwnership,
-    ExposureMode, IngressLookupOutcome, IngressLookupRecord, IngressRouteRecord, IngressTarget,
-    IngressTlsMode, PrivateKeyBytes, ReplicaEndpoint, ReplicaState,
+    BalancingPolicy, CertificateMetadata, CustomDomainRecord, DirectoryError, DomainKind,
+    DomainOwnership, ExposureMode, IngressLookupOutcome, IngressLookupRecord, IngressRouteRecord,
+    IngressTarget, IngressTlsMode, PLATFORM_WILDCARD_TENANT_ID, PrivateKeyBytes, ReplicaEndpoint,
+    ReplicaState,
 };
 use crate::http::{HttpRequest, HttpResponse};
 use crate::json::{JsonObject, JsonValue, parse_json};
 use crate::router::TenantQuotaMode;
 use crate::routes::{
     ApiState, DEFAULT_TENANT_ID, SandboxView, backend_unavailable_response, format_job_id,
-    get_non_null, job_summary_to_json, now_unix_ms, parse_job_id, parse_json_u32,
-    worker_summary_to_json,
+    get_non_null, job_summary_to_json, membership_unavailable_response, membership_worker_to_json,
+    now_unix_ms, parse_job_id, parse_json_u32, worker_summary_to_json,
 };
 use crate::tenancy::{
     ApiKeyMetadata, AuthIdentity, TenancyError, TenantQuotaSnapshot, TenantRecord, TenantRegistry,
@@ -175,6 +176,38 @@ fn handle_frontend_get_sandbox(id_str: &str, auth: AuthIdentity, state: &ApiStat
 }
 
 fn handle_frontend_list_workers(state: &ApiState) -> HttpResponse {
+    if let Some(ref membership) = state.membership {
+        let workers = match membership.list_membership_workers() {
+            Ok(w) => w,
+            Err(err) => return membership_unavailable_response(&err, true),
+        };
+        let mut ready = 0u64;
+        let mut draining = 0u64;
+        let mut reclaimable = 0u64;
+        for w in &workers {
+            if w.draining {
+                draining += 1;
+            } else {
+                ready += 1;
+            }
+            if w.reclaimable {
+                reclaimable += 1;
+            }
+        }
+        let mut summary = JsonObject::new();
+        summary.insert("total".into(), JsonValue::from(workers.len() as u64));
+        summary.insert("ready".into(), JsonValue::from(ready));
+        summary.insert("draining".into(), JsonValue::from(draining));
+        summary.insert("reclaimable".into(), JsonValue::from(reclaimable));
+
+        let items: Vec<JsonValue> = workers.iter().map(membership_worker_to_json).collect();
+        let mut obj = JsonObject::new();
+        obj.insert("surface".into(), JsonValue::from("frontend_readonly_v1"));
+        obj.insert("workers".into(), JsonValue::Array(items));
+        obj.insert("summary".into(), JsonValue::Object(summary));
+        return HttpResponse::json(200, "OK", &JsonValue::Object(obj));
+    }
+
     let workers = match state.backend.list_workers() {
         Ok(w) => w,
         Err(err) => return backend_unavailable_response(&err, true),
@@ -1448,7 +1481,16 @@ fn handle_ingress_lookup(req: &HttpRequest, state: &ApiState) -> HttpResponse {
     };
 
     match state.ingress.lookup(host) {
-        IngressLookupOutcome::Resolved(rec) => {
+        IngressLookupOutcome::Resolved(mut rec) => {
+            if rec.domain_kind == DomainKind::PlatformWildcard
+                && rec.cert_tenant_id == PLATFORM_WILDCARD_TENANT_ID
+                && state.ingress.explicit_wildcard_cert_id().is_none()
+                && let Some(active_cid) = state
+                    .certs
+                    .active_wildcard_cert_id(&state.ingress.apps_domain())
+            {
+                rec.cert_id = active_cid;
+            }
             HttpResponse::json(200, "OK", &ingress_lookup_to_json(&rec))
         }
         IngressLookupOutcome::InvalidHostname { directory_version } => {
@@ -1584,7 +1626,10 @@ fn handle_ingress_store_cert(
             PrivateKeyBytes::new(private_key_str.as_bytes()),
             expires_at,
         ) {
-            Ok(meta) => HttpResponse::json(201, "Created", &cert_metadata_to_json(&meta)),
+            Ok(meta) => {
+                let _ = state.ingress.set_active_wildcard_cert_id(cert_id);
+                HttpResponse::json(201, "Created", &cert_metadata_to_json(&meta))
+            }
             Err(err) => map_directory_error(&err),
         };
     }
@@ -1639,7 +1684,7 @@ fn is_admin_identity(auth: AuthIdentity) -> bool {
     matches!(auth, AuthIdentity::Admin)
 }
 
-fn require_admin(
+pub(crate) fn require_admin(
     auth: AuthIdentity,
     wants_json: bool,
     tenant_msg: &str,
@@ -1705,7 +1750,7 @@ fn parse_tenant_id(raw: &str) -> Result<TenantId, String> {
     Ok(tid)
 }
 
-fn parse_json_body_object(req: &HttpRequest) -> Result<JsonObject, String> {
+pub(crate) fn parse_json_body_object(req: &HttpRequest) -> Result<JsonObject, String> {
     let body_str = std::str::from_utf8(&req.body)
         .map_err(|_| "request body must be valid UTF-8".to_owned())?
         .trim();

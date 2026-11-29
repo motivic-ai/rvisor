@@ -2657,6 +2657,29 @@ impl KvmPlatform {
 
     /// Create a [`KvmPlatform`] wired to a specific [`BackingRegistry`].
     pub fn with_registry(registry: Arc<BackingRegistry>) -> Result<Self, PlatformError> {
+        Self::with_registry_inner(registry, true)
+    }
+
+    /// Create a [`KvmPlatform`] with `KVM_CAP_SYNC_REGS` forced off so every
+    /// vCPU entry/exit exercises the `KVM_SET_REGS` / `KVM_GET_REGS` /
+    /// `KVM_SET_SREGS` ioctl fallback path. Intended for fallback-path testing.
+    #[doc(hidden)]
+    pub fn with_registry_without_sync_regs(
+        registry: Arc<BackingRegistry>,
+    ) -> Result<Self, PlatformError> {
+        Self::with_registry_inner(registry, false)
+    }
+
+    /// Return whether `KVM_CAP_SYNC_REGS` is enabled on this instance.
+    #[doc(hidden)]
+    pub fn has_sync_regs(&self) -> bool {
+        self.has_sync_regs
+    }
+
+    fn with_registry_inner(
+        registry: Arc<BackingRegistry>,
+        allow_sync_regs: bool,
+    ) -> Result<Self, PlatformError> {
         if crate::sys::host_page_size() != PAGE_SIZE_USIZE {
             return Err(PlatformError::Unsupported);
         }
@@ -2721,8 +2744,9 @@ impl KvmPlatform {
             .filter(|&n| n >= PAGE_SIZE_USIZE)
             .ok_or(PlatformError::Unsupported)?;
 
-        let has_sync_regs = ((sync_regs_cap as u64) & (KVM_SYNC_X86_REGS | KVM_SYNC_X86_SREGS))
-            == (KVM_SYNC_X86_REGS | KVM_SYNC_X86_SREGS)
+        let has_sync_regs = allow_sync_regs
+            && ((sync_regs_cap as u64) & (KVM_SYNC_X86_REGS | KVM_SYNC_X86_SREGS))
+                == (KVM_SYNC_X86_REGS | KVM_SYNC_X86_SREGS)
             && vcpu_mmap_size >= KVM_RUN_MIN_SYNC_MMAP_SIZE;
 
         let supported_cpuid = query_supported_cpuid(kvm_fd.as_raw_fd())?;
