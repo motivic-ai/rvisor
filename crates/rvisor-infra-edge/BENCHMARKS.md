@@ -2604,3 +2604,222 @@ Two-process loopback, switch role:
 role=switch waiting up to 900s for the edge
 role=switch done
 ```
+
+### Two-host run (Issue #319, rented machines)
+
+- **Command:** the two per-machine commands in "Commands" above (switch role on one machine with `RVISOR_LISTEN=0.0.0.0:$PORT`, edge role on the other with `RVISOR_NET_PEER_ADDR`), then the single-host loopback mode on the edge machine in the same session, each with `cargo bench -q -p rvisor-infra-edge --bench multihost_tunnel`. Run unattended by the orchestrator; addresses came from the environment and appear nowhere in the output.
+- **Commit:** branch `net-multihost-bench` at `f9080b4` (the bench as merged in PR #318), `rustc 1.100.0`, bench profile.
+- **Machines:** two rented x86-64 virtual machines, 4 vCPUs each (Intel Xeon Platinum 8488C), 16 GiB, Ubuntu 24.04.5, kernel 7.0 (cloud build), interface MTU 9001, one zone, one private subnet, no placement group, nothing else running; `net.core.rmem_max` / `wmem_max` = 4194304.
+
+| Two hosts (median `[min-max]`, 3 trials) | native UDP | tunnel (RVTN v2 HMAC) | native TCP |
+|---|---:|---:|---:|
+| 64 B RTT p50 | 452.73 [438.62-494.41] us | 321.77 [311.31-418.92] us | 491.00 [450.35-512.63] us |
+| 64 B RTT p99 | 727.34 [725.96-747.15] us | 549.52 [496.59-788.26] us | 715.61 [699.16-738.47] us |
+| Bulk switch -> edge | 4.84 [4.11-4.84] Gbit/s | 1.79 [1.67-1.91] Gbit/s | 4.96 [4.96-4.97] Gbit/s |
+
+Same edge machine, loopback mode, same session: tunnel bulk 2.03 [1.97-2.10] Gbit/s against native UDP 3.49 [3.45-3.84]; RTT p50 22.48 [19.77-23.28] us tunnel, 8.43 [8.20-8.63] us native UDP.
+
+**What it shows:**
+- **Bulk:** across a real network the tunnel carries 1.79 Gbit/s against 4.84 for native UDP of the same datagram rate class. In trials 1 and 2 the edge's tunnel socket dropped 123,221 and 232,504 datagrams to receive-buffer overflow (24.47% and 39.40% loss), and the peer socket dropped none; in trial 3 the switch sent fewer datagrams (330,125) and nothing was dropped. Every datagram left the switch (`on_wire == sent`). The limit is the edge's receive path, as in the loopback runs; PR #348 targets it.
+- **RTT:** the tunnel's 64 B p50 is below native UDP's. That is not a property of the tunnel: the tunnel path busy-polls on both hosts while the native echoes run their own spin-then-back-off loop, on 4-vCPU guests that also host the switch's and guest's spinning threads, so the columns are not comparable for latency on this shape. Nothing is decided from the RTT column.
+- **Not verified:** arm64 (not in this run), bare metal, the edge receive changes of PR #348, more than one worker.
+
+Raw output, edge machine (unedited, as posted on the issue):
+
+```text
+step=apt exit=0
+step=sysctl exit=0
+step=rustup exit=0
+step=clone exit=0
+role edge ref net-multihost-bench commit f9080b4888dc563362280ac400e8d98d5ec6b257
+step=toolchain exit=0
+warning: unused workspace dependency `rvisor-infra-data`
+  --> Cargo.toml:49:1
+   |
+49 | rvisor-infra-data = { path = "crates/rvisor-infra-data" }
+   | ^^^^^^^^^^^^^^^^^
+   |
+   = note: `cargo::unused_workspace_dependencies` is set to `warn` by default
+help: consider removing the workspace dependency `rvisor-infra-data`
+warning: unused workspace dependency `rvisor-warden-guestfs`
+  --> Cargo.toml:36:1
+   |
+36 | rvisor-warden-guestfs = { path = "crates/rvisor-warden-guestfs" }
+   | ^^^^^^^^^^^^^^^^^^^^^
+   |
+help: consider removing the workspace dependency `rvisor-warden-guestfs`
+step=build exit=0
+7.0.0-1018-aws
+Ubuntu 24.04.5 LTS
+CPU(s):                                  4
+Model name:                              Intel(R) Xeon(R) Platinum 8488C
+               total        used        free      shared  buff/cache   available
+Mem:              15           0          11           0           3          14
+      1 mtu 65536
+      1 mtu 9001
+=== multihost.txt
+warning: unused workspace dependency `rvisor-infra-data`
+  --> Cargo.toml:49:1
+   |
+49 | rvisor-infra-data = { path = "crates/rvisor-infra-data" }
+   | ^^^^^^^^^^^^^^^^^
+   |
+   = note: `cargo::unused_workspace_dependencies` is set to `warn` by default
+help: consider removing the workspace dependency `rvisor-infra-data`
+warning: unused workspace dependency `rvisor-warden-guestfs`
+  --> Cargo.toml:36:1
+   |
+36 | rvisor-warden-guestfs = { path = "crates/rvisor-warden-guestfs" }
+   | ^^^^^^^^^^^^^^^^^^^^^
+   |
+help: consider removing the workspace dependency `rvisor-warden-guestfs`
+=== multihost_tunnel: Switch <-> EdgeUdpNode RVTN v2 tunnel vs native UDP/TCP ===
+mode=multi-host trials=3 rtt_rounds=10000 warmup=1000 bulk_secs=2 rtt_payload=64B bulk_payload=1264B tunnel_outer=1400B cpus=4
+role=edge connecting to the switch (deadline 600s)
+socket buffers rcv/snd bytes (kernel-reported): edge 8388608/8388608, switch tunnel 8388608/8388608, peer 8388608/8388608
+mtu: edge host 9001, switch host 9001 (lo if loopback, else smallest up non-loopback interface); tunnel bulk datagram 1400 B, native UDP bulk datagram 1292 B
+--- trial 1/3 ---
+  rtt 64 B  native UDP             p50=  452.73 us  p99=  727.34 us  n=10000  timeouts=0
+  rtt 64 B  tunnel (RVTN v2 HMAC)  p50=  418.92 us  p99=  549.52 us  n=10000  timeouts=0
+  rtt 64 B  native TCP             p50=  512.63 us  p99=  699.16 us  n=10000  timeouts=0
+  bulk switch->edge  native UDP             goodput=  4.111 Gbit/s  sent=812992  on_wire=812992  received=812992  loss=0.00%
+  bulk switch->edge  tunnel (RVTN v2 HMAC)  goodput=  1.909 Gbit/s  sent=503629  on_wire=503629  received=380408  loss=24.47%
+  bulk switch->edge  native TCP             goodput=  4.964 Gbit/s
+  kernel rcvbuf drops this trial (/proc/net/udp): native UDP receiver 0, edge tunnel socket 123221, tunnel peer socket 0
+--- trial 2/3 ---
+  rtt 64 B  native UDP             p50=  438.62 us  p99=  725.96 us  n=10000  timeouts=0
+  rtt 64 B  tunnel (RVTN v2 HMAC)  p50=  311.31 us  p99=  496.59 us  n=10000  timeouts=0
+  rtt 64 B  native TCP             p50=  450.35 us  p99=  715.61 us  n=10000  timeouts=0
+  bulk switch->edge  native UDP             goodput=  4.843 Gbit/s  sent=961216  on_wire=961216  received=961216  loss=0.00%
+  bulk switch->edge  tunnel (RVTN v2 HMAC)  goodput=  1.794 Gbit/s  sent=590093  on_wire=590093  received=357589  loss=39.40%
+  bulk switch->edge  native TCP             goodput=  4.966 Gbit/s
+  kernel rcvbuf drops this trial (/proc/net/udp): native UDP receiver 0, edge tunnel socket 232504, tunnel peer socket 0
+--- trial 3/3 ---
+  rtt 64 B  native UDP             p50=  494.41 us  p99=  747.15 us  n=10000  timeouts=0
+  rtt 64 B  tunnel (RVTN v2 HMAC)  p50=  321.77 us  p99=  788.26 us  n=10000  timeouts=0
+  rtt 64 B  native TCP             p50=  491.00 us  p99=  738.47 us  n=10000  timeouts=0
+  bulk switch->edge  native UDP             goodput=  4.843 Gbit/s  sent=960640  on_wire=960640  received=960640  loss=0.00%
+  bulk switch->edge  tunnel (RVTN v2 HMAC)  goodput=  1.667 Gbit/s  sent=330125  on_wire=330125  received=330125  loss=0.00%
+  bulk switch->edge  native TCP             goodput=  4.962 Gbit/s
+  kernel rcvbuf drops this trial (/proc/net/udp): native UDP receiver 0, edge tunnel socket 0, tunnel peer socket 0
+=== summary over 3 trials: median [min-max] ===
+  rtt 64 B  native UDP             p50 452.73 [438.62-494.41] us  p99 727.34 [725.96-747.15] us
+  rtt 64 B  tunnel (RVTN v2 HMAC)  p50 321.77 [311.31-418.92] us  p99 549.52 [496.59-788.26] us
+  rtt 64 B  native TCP             p50 491.00 [450.35-512.63] us  p99 715.61 [699.16-738.47] us
+  bulk switch->edge  native UDP             goodput 4.84 [4.11-4.84] Gbit/s
+  bulk switch->edge  tunnel (RVTN v2 HMAC)  goodput 1.79 [1.67-1.91] Gbit/s
+  bulk switch->edge  native TCP             goodput 4.96 [4.96-4.97] Gbit/s
+edge metrics: EdgeRouterMetrics { dedicated_ingress_routed: 0, dedicated_fragments_forwarded: 0, egress_returns_routed: 33000, icmp_errors_routed: 0, non_first_fragments_dropped: 0, packets_held: 0, held_packets_delivered: 0, hold_overflow_drops: 0, hold_timeout_drops: 0, cache_hits: 65996, cache_misses: 4, moved_updates_applied: 0, unknown_sandbox_evictions: 0, worker_departure_evictions: 0, stale_epochs_rejected: 0, hairpin_return_sent: 0, hairpin_return_received: 0, hairpin_outbound_sent: 0, hairpin_outbound_emitted: 0, hairpin_auth_failures: 0, hairpin_replay_rejects: 0, malformed_packets_dropped: 0 }
+role=edge done
+step=edge exit=0
+=== loopback.txt
+warning: unused workspace dependency `rvisor-infra-data`
+  --> Cargo.toml:49:1
+   |
+49 | rvisor-infra-data = { path = "crates/rvisor-infra-data" }
+   | ^^^^^^^^^^^^^^^^^
+   |
+   = note: `cargo::unused_workspace_dependencies` is set to `warn` by default
+help: consider removing the workspace dependency `rvisor-infra-data`
+warning: unused workspace dependency `rvisor-warden-guestfs`
+  --> Cargo.toml:36:1
+   |
+36 | rvisor-warden-guestfs = { path = "crates/rvisor-warden-guestfs" }
+   | ^^^^^^^^^^^^^^^^^^^^^
+   |
+help: consider removing the workspace dependency `rvisor-warden-guestfs`
+=== multihost_tunnel: Switch <-> EdgeUdpNode RVTN v2 tunnel vs native UDP/TCP ===
+mode=single-host loopback trials=3 rtt_rounds=10000 warmup=1000 bulk_secs=2 rtt_payload=64B bulk_payload=1264B tunnel_outer=1400B cpus=4
+role=switch waiting up to 900s for the edge
+role=edge connecting to the switch (deadline 600s)
+socket buffers rcv/snd bytes (kernel-reported): edge 8388608/8388608, switch tunnel 8388608/8388608, peer 8388608/8388608
+mtu: edge host 65536, switch host 65536 (lo if loopback, else smallest up non-loopback interface); tunnel bulk datagram 1400 B, native UDP bulk datagram 1292 B
+--- trial 1/3 ---
+  rtt 64 B  native UDP             p50=    8.63 us  p99=   19.81 us  n=10000  timeouts=0
+  rtt 64 B  tunnel (RVTN v2 HMAC)  p50=   23.28 us  p99=   36.89 us  n=10000  timeouts=0
+  rtt 64 B  native TCP             p50=   12.03 us  p99=   23.17 us  n=10000  timeouts=0
+  bulk switch->edge  native UDP             goodput=  3.454 Gbit/s  sent=683136  on_wire=683136  received=683136  loss=0.00%
+  bulk switch->edge  tunnel (RVTN v2 HMAC)  goodput=  2.035 Gbit/s  sent=471437  on_wire=471437  received=405449  loss=14.00%
+  bulk switch->edge  native TCP             goodput= 30.137 Gbit/s
+  kernel rcvbuf drops this trial (/proc/net/udp): native UDP receiver 0, edge tunnel socket 65988, tunnel peer socket 0
+--- trial 2/3 ---
+  rtt 64 B  native UDP             p50=    8.20 us  p99=   16.30 us  n=10000  timeouts=0
+  rtt 64 B  tunnel (RVTN v2 HMAC)  p50=   19.77 us  p99=   32.88 us  n=10000  timeouts=0
+  rtt 64 B  native TCP             p50=   11.97 us  p99=   22.08 us  n=10000  timeouts=0
+  bulk switch->edge  native UDP             goodput=  3.842 Gbit/s  sent=759936  on_wire=759936  received=759936  loss=0.00%
+  bulk switch->edge  tunnel (RVTN v2 HMAC)  goodput=  2.105 Gbit/s  sent=479181  on_wire=479181  received=419386  loss=12.48%
+  bulk switch->edge  native TCP             goodput= 36.332 Gbit/s
+  kernel rcvbuf drops this trial (/proc/net/udp): native UDP receiver 0, edge tunnel socket 59795, tunnel peer socket 0
+--- trial 3/3 ---
+  rtt 64 B  native UDP             p50=    8.43 us  p99=   18.13 us  n=10000  timeouts=0
+  rtt 64 B  tunnel (RVTN v2 HMAC)  p50=   22.48 us  p99=   34.57 us  n=10000  timeouts=0
+  rtt 64 B  native TCP             p50=   12.06 us  p99=   22.57 us  n=10000  timeouts=0
+  bulk switch->edge  native UDP             goodput=  3.492 Gbit/s  sent=690688  on_wire=690688  received=690688  loss=0.00%
+  bulk switch->edge  tunnel (RVTN v2 HMAC)  goodput=  1.969 Gbit/s  sent=485197  on_wire=485197  received=392988  loss=19.00%
+  bulk switch->edge  native TCP             goodput= 34.528 Gbit/s
+  kernel rcvbuf drops this trial (/proc/net/udp): native UDP receiver 0, edge tunnel socket 92209, tunnel peer socket 0
+=== summary over 3 trials: median [min-max] ===
+  rtt 64 B  native UDP             p50 8.43 [8.20-8.63] us  p99 18.13 [16.30-19.81] us
+  rtt 64 B  tunnel (RVTN v2 HMAC)  p50 22.48 [19.77-23.28] us  p99 34.57 [32.88-36.89] us
+  rtt 64 B  native TCP             p50 12.03 [11.97-12.06] us  p99 22.57 [22.08-23.17] us
+  bulk switch->edge  native UDP             goodput 3.49 [3.45-3.84] Gbit/s
+  bulk switch->edge  tunnel (RVTN v2 HMAC)  goodput 2.03 [1.97-2.10] Gbit/s
+  bulk switch->edge  native TCP             goodput 34.53 [30.14-36.33] Gbit/s
+edge metrics: EdgeRouterMetrics { dedicated_ingress_routed: 0, dedicated_fragments_forwarded: 0, egress_returns_routed: 33000, icmp_errors_routed: 0, non_first_fragments_dropped: 0, packets_held: 0, held_packets_delivered: 0, hold_overflow_drops: 0, hold_timeout_drops: 0, cache_hits: 65998, cache_misses: 2, moved_updates_applied: 0, unknown_sandbox_evictions: 0, worker_departure_evictions: 0, stale_epochs_rejected: 0, hairpin_return_sent: 0, hairpin_return_received: 0, hairpin_outbound_sent: 0, hairpin_outbound_emitted: 0, hairpin_auth_failures: 0, hairpin_replay_rejects: 0, malformed_packets_dropped: 0 }
+role=edge done
+role=switch done
+step=loopback exit=0
+```
+
+Raw output, switch machine (unedited):
+
+```text
+step=apt exit=0
+step=sysctl exit=0
+step=rustup exit=0
+step=clone exit=0
+role switch ref net-multihost-bench commit f9080b4888dc563362280ac400e8d98d5ec6b257
+step=toolchain exit=0
+warning: unused workspace dependency `rvisor-infra-data`
+  --> Cargo.toml:49:1
+   |
+49 | rvisor-infra-data = { path = "crates/rvisor-infra-data" }
+   | ^^^^^^^^^^^^^^^^^
+   |
+   = note: `cargo::unused_workspace_dependencies` is set to `warn` by default
+help: consider removing the workspace dependency `rvisor-infra-data`
+warning: unused workspace dependency `rvisor-warden-guestfs`
+  --> Cargo.toml:36:1
+   |
+36 | rvisor-warden-guestfs = { path = "crates/rvisor-warden-guestfs" }
+   | ^^^^^^^^^^^^^^^^^^^^^
+   |
+help: consider removing the workspace dependency `rvisor-warden-guestfs`
+step=build exit=0
+7.0.0-1018-aws
+Ubuntu 24.04.5 LTS
+CPU(s):                                  4
+Model name:                              Intel(R) Xeon(R) Platinum 8488C
+               total        used        free      shared  buff/cache   available
+Mem:              15           0          11           0           3          14
+      1 mtu 65536
+      1 mtu 9001
+warning: unused workspace dependency `rvisor-infra-data`
+  --> Cargo.toml:49:1
+   |
+49 | rvisor-infra-data = { path = "crates/rvisor-infra-data" }
+   | ^^^^^^^^^^^^^^^^^
+   |
+   = note: `cargo::unused_workspace_dependencies` is set to `warn` by default
+help: consider removing the workspace dependency `rvisor-infra-data`
+warning: unused workspace dependency `rvisor-warden-guestfs`
+  --> Cargo.toml:36:1
+   |
+36 | rvisor-warden-guestfs = { path = "crates/rvisor-warden-guestfs" }
+   | ^^^^^^^^^^^^^^^^^^^^^
+   |
+help: consider removing the workspace dependency `rvisor-warden-guestfs`
+role=switch waiting up to 900s for the edge
+role=switch done
+step=switch exit=0
+```
