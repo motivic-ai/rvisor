@@ -25,7 +25,8 @@ use crate::crypto::{hmac_sha256, verify_hmac_sha256};
 use crate::router::{LocationLookup, LookupResult};
 
 /// Default dedicated `/48` IPv6 prefix for warden control endpoints (distinct from guest data prefix).
-pub const DEFAULT_CONTROL_PREFIX_48: [u8; 6] = [0xfd, 0x00, 0xc7, 0x41, 0x00, 0x01];
+/// Matches `rvisor-kernel-net`'s `DEFAULT_CONTROL_PREFIX` (`fd00:7276:0001::/48`).
+pub const DEFAULT_CONTROL_PREFIX_48: [u8; 6] = [0xfd, 0x00, 0x72, 0x76, 0x00, 0x01];
 
 /// Default bounded replay buffer capacity per stream direction (1 MiB).
 pub const DEFAULT_MAX_REPLAY_BYTES: usize = 1024 * 1024;
@@ -34,9 +35,10 @@ pub const DEFAULT_MAX_REPLAY_BYTES: usize = 1024 * 1024;
 pub const MAX_CONTROL_FRAME_PAYLOAD: usize = 256 * 1024;
 
 /// Derive a sandbox's dedicated control-plane IPv6 address from `control_prefix_48` (6 bytes)
-/// and `job_id` (10 bytes = 80 bits).
+/// and `job_id` (10 bytes = 80 bits in big-endian network byte order: `shard_be || sequence_be`).
 pub const fn derive_control_ipv6(control_prefix_48: [u8; 6], job_id: JobId) -> Ipv6Addr {
-    let sid = job_id.to_le_bytes();
+    let shard = job_id.shard.to_be_bytes();
+    let seq = job_id.sequence.to_be_bytes();
     Ipv6Addr::from_bits(u128::from_be_bytes([
         control_prefix_48[0],
         control_prefix_48[1],
@@ -44,16 +46,16 @@ pub const fn derive_control_ipv6(control_prefix_48: [u8; 6], job_id: JobId) -> I
         control_prefix_48[3],
         control_prefix_48[4],
         control_prefix_48[5],
-        sid[0],
-        sid[1],
-        sid[2],
-        sid[3],
-        sid[4],
-        sid[5],
-        sid[6],
-        sid[7],
-        sid[8],
-        sid[9],
+        shard[0],
+        shard[1],
+        seq[0],
+        seq[1],
+        seq[2],
+        seq[3],
+        seq[4],
+        seq[5],
+        seq[6],
+        seq[7],
     ]))
 }
 
@@ -66,8 +68,12 @@ pub fn extract_sandbox_from_control_ipv6(
     if octets[0..6] != control_prefix_48 {
         return None;
     }
-    let sid_bytes: [u8; 10] = octets[6..16].try_into().unwrap();
-    Some(JobId::from_le_bytes(sid_bytes))
+    let shard = u16::from_be_bytes([octets[6], octets[7]]);
+    let sequence = u64::from_be_bytes([
+        octets[8], octets[9], octets[10], octets[11], octets[12], octets[13], octets[14],
+        octets[15],
+    ]);
+    Some(JobId::new(shard, sequence))
 }
 
 /// Kind of interactive control stream attached to a sandbox.
