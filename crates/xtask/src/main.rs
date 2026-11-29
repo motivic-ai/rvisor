@@ -12,6 +12,7 @@
 //! - `local-stack [args...]`: runs the one-command local stack (`rvisor local up`)
 //! - `e2e [args...]`: runs the Python SDK unit tests and unified `e2e/run_e2e.py` suite
 //! - `fixtures [--arch arm64|x86_64|all]`: builds the musl-static gate test binaries under `target/fixtures/`
+//!   and fetches a pinned static musl `busybox` (choice and costs in `BENCHMARKS.md`)
 
 use std::env;
 use std::fs;
@@ -26,6 +27,16 @@ const DEV_IMAGE_TAG: &str = "rvisor-dev:arm64";
 const DEV_DOCKERFILE: &str = "docker/dev.Dockerfile";
 const MUSL_ARM64_TARGET: &str = "aarch64-unknown-linux-musl";
 const MUSL_X86_64_TARGET: &str = "x86_64-unknown-linux-musl";
+
+/// Alpine's `busybox-static` from v3.21, an end-of-life branch whose mirror no longer changes.
+const BUSYBOX_APK_URL: &str = "https://dl-cdn.alpinelinux.org/alpine/v3.21/main";
+const BUSYBOX_APK: &str = "busybox-static-1.37.0-r14.apk";
+const BUSYBOX_APK_SHA256_AARCH64: &str =
+    "6fd7ea97062beb51fa785ba858f823e1dfe4daf6bfa91ff4d5359b1061988c69";
+const BUSYBOX_APK_SHA256_X86_64: &str =
+    "feef45f02f31ee30b6b47eed9b643a0f99e63a21a08a90e7c680066a712405bd";
+const EM_X86_64: u16 = 62;
+const EM_AARCH64: u16 = 183;
 
 /// Crates permitted to contain `unsafe` code (repo rule 4).
 const UNSAFE_ALLOWLIST: &[&str] = &[
@@ -349,7 +360,17 @@ fn build_local_stack_bins(root: &Path, include_warden: bool) -> Result<(), Strin
         build.args(["--bin", "rvisor-worker", "--bin", "rvisor-warden"]);
     }
     println!("==> Building fresh local-stack binaries");
-    run_checked(&mut build, "build local-stack binaries")
+    run_checked(&mut build, "build local-stack binaries")?;
+    if include_warden {
+        // `rvisor local up --worker real` seeds these guests into the worker blob dir.
+        let dir = if cfg!(target_arch = "aarch64") {
+            build_arm64_fixtures(root)?
+        } else {
+            build_x86_64_fixtures(root)?
+        };
+        println!("==> Built real-worker guest fixtures in {}", dir.display());
+    }
+    Ok(())
 }
 
 fn cmd_local_stack(root: &Path, args: &[String]) -> Result<(), String> {
@@ -417,8 +438,8 @@ fn cmd_e2e(root: &Path, args: &[String]) -> Result<(), String> {
     if !no_build && !is_help && forwarded.iter().any(|a| a == "--local-stack") {
         let is_sim =
             flag_value(&forwarded, "--local-mode").is_some_and(|m| m.eq_ignore_ascii_case("sim"));
-        let include_warden =
-            flag_value(&forwarded, "--worker").is_some_and(|w| w.eq_ignore_ascii_case("warden"));
+        let include_warden = flag_value(&forwarded, "--worker")
+            .is_some_and(|w| w.eq_ignore_ascii_case("real") || w.eq_ignore_ascii_case("warden"));
         if !is_sim {
             build_local_stack_bins(root, include_warden)?;
         } else {
@@ -645,6 +666,7 @@ fn build_arm64_fixtures_with_targets(root: &Path, installed: &[String]) -> Resul
             "fixtures/spinloop_raw_sigaction.rs",
             "spinloop-raw-sigaction",
         ),
+        ("fixtures/proc_model.rs", "proc-model"),
     ];
 
     if installed.iter().any(|t| t == MUSL_ARM64_TARGET) {
@@ -653,6 +675,13 @@ fn build_arm64_fixtures_with_targets(root: &Path, installed: &[String]) -> Resul
         for (src_rel, bin_name) in fixtures {
             compile_musl_fixture(root, MUSL_ARM64_TARGET, src_rel, &out_dir.join(bin_name))?;
         }
+        fetch_busybox(
+            root,
+            &out_dir,
+            "aarch64",
+            BUSYBOX_APK_SHA256_AARCH64,
+            EM_AARCH64,
+        )?;
         return Ok(out_dir);
     }
 
@@ -669,6 +698,13 @@ fn build_arm64_fixtures_with_targets(root: &Path, installed: &[String]) -> Resul
                 bin_name,
             )?;
         }
+        fetch_busybox(
+            root,
+            &out_dir,
+            "aarch64",
+            BUSYBOX_APK_SHA256_AARCH64,
+            EM_AARCH64,
+        )?;
         return Ok(out_dir);
     }
 
@@ -697,6 +733,7 @@ fn build_x86_64_fixtures_with_targets(
             "fixtures/spinloop_raw_sigaction.rs",
             "spinloop-raw-sigaction",
         ),
+        ("fixtures/proc_model.rs", "proc-model"),
     ];
 
     if installed.iter().any(|t| t == MUSL_X86_64_TARGET) {
@@ -705,6 +742,13 @@ fn build_x86_64_fixtures_with_targets(
         for (src_rel, bin_name) in fixtures {
             compile_musl_fixture(root, MUSL_X86_64_TARGET, src_rel, &out_dir.join(bin_name))?;
         }
+        fetch_busybox(
+            root,
+            &out_dir,
+            "x86_64",
+            BUSYBOX_APK_SHA256_X86_64,
+            EM_X86_64,
+        )?;
         return Ok(out_dir);
     }
 
@@ -726,6 +770,13 @@ fn build_x86_64_fixtures_with_targets(
                 )
             })?;
         }
+        fetch_busybox(
+            root,
+            &out_dir,
+            "x86_64",
+            BUSYBOX_APK_SHA256_X86_64,
+            EM_X86_64,
+        )?;
         return Ok(out_dir);
     }
 
@@ -877,6 +928,121 @@ fn compile_musl_fixture(
             dst.display()
         )
     })
+}
+
+fn fetch_busybox(
+    root: &Path,
+    out_dir: &Path,
+    arch: &str,
+    sha256: &str,
+    machine: u16,
+) -> Result<(), String> {
+    let cache_dir = root.join("target").join("fixtures").join("downloads");
+    fs::create_dir_all(&cache_dir)
+        .map_err(|e| format!("failed to create {}: {e}", cache_dir.display()))?;
+    let apk = cache_dir.join(format!("{arch}-{BUSYBOX_APK}"));
+    if !apk.is_file() || sha256_file(&apk)? != sha256 {
+        let url = format!("{BUSYBOX_APK_URL}/{arch}/{BUSYBOX_APK}");
+        let tmp = unique_tmp_path(&apk);
+        let mut curl = Command::new("curl");
+        curl.args(["-fsSL", "--retry", "3", "--max-time", "300", "-o"])
+            .arg(&tmp)
+            .arg(&url);
+        let res = run_checked(&mut curl, &format!("download {url}")).and_then(|()| {
+            let got = sha256_file(&tmp)?;
+            if got != sha256 {
+                return Err(format!(
+                    "sha256 mismatch for {url}: expected {sha256}, got {got}"
+                ));
+            }
+            fs::rename(&tmp, &apk)
+                .map_err(|e| format!("failed to rename to {}: {e}", apk.display()))
+        });
+        if res.is_err() {
+            let _ = fs::remove_file(&tmp);
+            return res;
+        }
+    }
+
+    let dst = out_dir.join("busybox");
+    if fixture_is_up_to_date(&apk, &dst) {
+        return Ok(());
+    }
+    let tmp_dir = unique_tmp_path(&dst);
+    let res = extract_busybox(&apk, &tmp_dir, machine).and_then(|bin| {
+        fs::rename(&bin, &dst).map_err(|e| format!("failed to rename to {}: {e}", dst.display()))
+    });
+    let _ = fs::remove_dir_all(&tmp_dir);
+    res
+}
+
+fn extract_busybox(apk: &Path, tmp_dir: &Path, machine: u16) -> Result<PathBuf, String> {
+    fs::create_dir_all(tmp_dir)
+        .map_err(|e| format!("failed to create {}: {e}", tmp_dir.display()))?;
+    let out = Command::new("tar")
+        .arg("-xmzf")
+        .arg(apk)
+        .arg("-C")
+        .arg(tmp_dir)
+        .arg("bin/busybox.static")
+        .output()
+        .map_err(|e| format!("failed to spawn tar: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "failed to extract {}: {}",
+            apk.display(),
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+    let bin = tmp_dir.join("bin").join("busybox.static");
+    let bytes = fs::read(&bin).map_err(|e| format!("failed to read {}: {e}", bin.display()))?;
+    check_static_elf(&bytes, machine)
+        .map_err(|e| format!("{} is not a static ELF64 executable: {e}", bin.display()))?;
+    Ok(bin)
+}
+
+fn sha256_file(path: &Path) -> Result<String, String> {
+    let out = Command::new("sha256sum")
+        .arg(path)
+        .output()
+        .or_else(|_| {
+            Command::new("shasum")
+                .args(["-a", "256"])
+                .arg(path)
+                .output()
+        })
+        .map_err(|e| format!("failed to spawn sha256sum or shasum: {e}"))?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    match text.split_whitespace().next() {
+        Some(hex) if out.status.success() => Ok(hex.to_owned()),
+        _ => Err(format!("failed to hash {}", path.display())),
+    }
+}
+
+/// Requires a little-endian ELF64 of `machine` with no `PT_INTERP` and no `PT_DYNAMIC`.
+fn check_static_elf(b: &[u8], machine: u16) -> Result<(), String> {
+    let le = |off: u64, len: usize| -> Option<u64> {
+        let s = b.get(usize::try_from(off).ok()?..)?.get(..len)?;
+        Some(s.iter().rev().fold(0, |acc, &x| acc << 8 | u64::from(x)))
+    };
+    if b.get(..6) != Some(b"\x7fELF\x02\x01") {
+        return Err("not a little-endian ELF64".into());
+    }
+    if le(18, 2) != Some(u64::from(machine)) {
+        return Err(format!("e_machine {:?}, expected {machine}", le(18, 2)));
+    }
+    let (Some(phoff), Some(phentsize), Some(phnum)) = (le(32, 8), le(54, 2), le(56, 2)) else {
+        return Err("truncated header".into());
+    };
+    for i in 0..phnum {
+        match phoff.checked_add(i * phentsize).and_then(|off| le(off, 4)) {
+            None => return Err("truncated program headers".into()),
+            Some(2) => return Err("has PT_DYNAMIC".into()),
+            Some(3) => return Err("has PT_INTERP".into()),
+            Some(_) => {}
+        }
+    }
+    Ok(())
 }
 
 fn installed_rust_targets() -> Vec<String> {
@@ -1980,6 +2146,25 @@ mod tests {
             FixtureArch::All
         );
         assert!(parse_fixture_arch(&["--arch".into(), "riscv64".into()]).is_err());
+    }
+
+    #[test]
+    fn check_static_elf_rejects_interp_dynamic_and_wrong_machine() {
+        let elf = |machine: u16, p_type: u32| {
+            let mut b = vec![0u8; 64 + 56];
+            b[..6].copy_from_slice(b"\x7fELF\x02\x01");
+            b[18..20].copy_from_slice(&machine.to_le_bytes());
+            b[32..40].copy_from_slice(&64u64.to_le_bytes());
+            b[54..56].copy_from_slice(&56u16.to_le_bytes());
+            b[56..58].copy_from_slice(&1u16.to_le_bytes());
+            b[64..68].copy_from_slice(&p_type.to_le_bytes());
+            b
+        };
+        assert!(check_static_elf(&elf(EM_X86_64, 1), EM_X86_64).is_ok());
+        assert!(check_static_elf(&elf(EM_X86_64, 1), EM_AARCH64).is_err());
+        assert!(check_static_elf(&elf(EM_AARCH64, 2), EM_AARCH64).is_err());
+        assert!(check_static_elf(&elf(EM_AARCH64, 3), EM_AARCH64).is_err());
+        assert!(check_static_elf(&elf(EM_AARCH64, 1)[..66], EM_AARCH64).is_err());
     }
 
     #[test]

@@ -7,9 +7,10 @@ use std::io::Read;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// Pure-Rust slice-by-4 CRC32C (Castagnoli, polynomial `0x82F6_3B78`) lookup tables.
-const CRC32C_TABLES: [[u32; 256]; 4] = {
-    let mut tables = [[0u32; 256]; 4];
+/// Pure-Rust slice-by-16 CRC32C (Castagnoli, polynomial `0x82F6_3B78`) lookup tables (16 KiB,
+/// L1d-resident on modern x86_64/arm64 CPUs).
+const CRC32C_TABLES: [[u32; 256]; 16] = {
+    let mut tables = [[0u32; 256]; 16];
     let mut i = 0usize;
     while i < 256 {
         let mut c = i as u32;
@@ -26,7 +27,7 @@ const CRC32C_TABLES: [[u32; 256]; 4] = {
         i += 1;
     }
     let mut t = 1usize;
-    while t < 4 {
+    while t < 16 {
         let mut j = 0usize;
         while j < 256 {
             let prev = tables[t - 1][j];
@@ -44,17 +45,45 @@ pub fn crc32c(data: &[u8]) -> u32 {
     crc32c_update(0, data)
 }
 
-/// Update an existing CRC32C checksum with `data`.
+/// Update an existing CRC32C checksum with `data` using pure-Rust slice-by-16 lookup tables.
 #[inline]
 pub fn crc32c_update(initial: u32, data: &[u8]) -> u32 {
     let mut crc = !initial;
-    let (chunks, remainder) = data.as_chunks::<4>();
-    for &chunk in chunks {
-        let word = u32::from_le_bytes(chunk) ^ crc;
-        crc = CRC32C_TABLES[3][(word & 0xFF) as usize]
-            ^ CRC32C_TABLES[2][((word >> 8) & 0xFF) as usize]
-            ^ CRC32C_TABLES[1][((word >> 16) & 0xFF) as usize]
-            ^ CRC32C_TABLES[0][((word >> 24) & 0xFF) as usize];
+    let (chunks16, tail) = data.as_chunks::<16>();
+    for &c in chunks16 {
+        let w0 = u32::from_le_bytes([c[0], c[1], c[2], c[3]]) ^ crc;
+        let w1 = u32::from_le_bytes([c[4], c[5], c[6], c[7]]);
+        let w2 = u32::from_le_bytes([c[8], c[9], c[10], c[11]]);
+        let w3 = u32::from_le_bytes([c[12], c[13], c[14], c[15]]);
+        crc = CRC32C_TABLES[15][(w0 & 0xFF) as usize]
+            ^ CRC32C_TABLES[14][((w0 >> 8) & 0xFF) as usize]
+            ^ CRC32C_TABLES[13][((w0 >> 16) & 0xFF) as usize]
+            ^ CRC32C_TABLES[12][((w0 >> 24) & 0xFF) as usize]
+            ^ CRC32C_TABLES[11][(w1 & 0xFF) as usize]
+            ^ CRC32C_TABLES[10][((w1 >> 8) & 0xFF) as usize]
+            ^ CRC32C_TABLES[9][((w1 >> 16) & 0xFF) as usize]
+            ^ CRC32C_TABLES[8][((w1 >> 24) & 0xFF) as usize]
+            ^ CRC32C_TABLES[7][(w2 & 0xFF) as usize]
+            ^ CRC32C_TABLES[6][((w2 >> 8) & 0xFF) as usize]
+            ^ CRC32C_TABLES[5][((w2 >> 16) & 0xFF) as usize]
+            ^ CRC32C_TABLES[4][((w2 >> 24) & 0xFF) as usize]
+            ^ CRC32C_TABLES[3][(w3 & 0xFF) as usize]
+            ^ CRC32C_TABLES[2][((w3 >> 8) & 0xFF) as usize]
+            ^ CRC32C_TABLES[1][((w3 >> 16) & 0xFF) as usize]
+            ^ CRC32C_TABLES[0][((w3 >> 24) & 0xFF) as usize];
+    }
+    let (chunks8, remainder) = tail.as_chunks::<8>();
+    for &c in chunks8 {
+        let lo = u32::from_le_bytes([c[0], c[1], c[2], c[3]]) ^ crc;
+        let hi = u32::from_le_bytes([c[4], c[5], c[6], c[7]]);
+        crc = CRC32C_TABLES[7][(lo & 0xFF) as usize]
+            ^ CRC32C_TABLES[6][((lo >> 8) & 0xFF) as usize]
+            ^ CRC32C_TABLES[5][((lo >> 16) & 0xFF) as usize]
+            ^ CRC32C_TABLES[4][((lo >> 24) & 0xFF) as usize]
+            ^ CRC32C_TABLES[3][(hi & 0xFF) as usize]
+            ^ CRC32C_TABLES[2][((hi >> 8) & 0xFF) as usize]
+            ^ CRC32C_TABLES[1][((hi >> 16) & 0xFF) as usize]
+            ^ CRC32C_TABLES[0][((hi >> 24) & 0xFF) as usize];
     }
     for &b in remainder {
         crc = (crc >> 8) ^ CRC32C_TABLES[0][((crc ^ u32::from(b)) & 0xFF) as usize];
@@ -266,4 +295,61 @@ pub fn generate_server_id() -> u64 {
     let tok = generate_capability_token();
     let id = (tok as u64) ^ ((tok >> 64) as u64);
     if id == 0 { 1 } else { id }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn crc32c_reference(initial: u32, data: &[u8]) -> u32 {
+        let mut crc = !initial;
+        for &b in data {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                if crc & 1 != 0 {
+                    crc = (crc >> 1) ^ 0x82F6_3B78;
+                } else {
+                    crc >>= 1;
+                }
+            }
+        }
+        !crc
+    }
+
+    #[test]
+    fn crc32c_slice_by_16_matches_castagnoli_vector_and_reference() {
+        // Standard RFC 3720 / Castagnoli check value for ASCII "123456789".
+        assert_eq!(crc32c(b"123456789"), 0xE306_9283);
+        assert_eq!(crc32c(b""), 0);
+
+        // Deterministic PRNG buffers across all tail lengths 0..=64 plus 4 KiB + unaligned chunks.
+        let mut state = 0x1234_5678_9ABC_DEF0u64;
+        let mut buf = Vec::with_capacity(4109);
+        for _ in 0..4109 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            buf.push((state & 0xFF) as u8);
+        }
+
+        for len in (0usize..=65).chain([127, 128, 255, 1024, 4096, 4109]) {
+            let slice = &buf[..len];
+            assert_eq!(
+                crc32c(slice),
+                crc32c_reference(0, slice),
+                "mismatch at length {len}"
+            );
+        }
+
+        // Incremental multi-chunk update MUST match single-shot CRC32C.
+        let mut inc = 0u32;
+        let mut off = 0usize;
+        for step in [3usize, 11, 8, 17, 64, 513, 1024, 2469] {
+            let end = (off + step).min(buf.len());
+            inc = crc32c_update(inc, &buf[off..end]);
+            off = end;
+        }
+        assert_eq!(inc, crc32c(&buf));
+        assert_eq!(inc, crc32c_reference(0, &buf));
+    }
 }

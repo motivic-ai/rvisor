@@ -440,7 +440,22 @@ EXTRA_NON_UVM_MACRO_CONSTS: List[str] = [
     "NV_DMABUF_EXPORT_MAX_HANDLES",
     "NVOS32_FUNCTION_ALLOC_SIZE",
     "NVOS32_FUNCTION_ALLOC_OS_DESCRIPTOR",
+    "NVOS32_ALLOC_FLAGS_VIRTUAL",
     "NV_MEMORY_VIRTUAL_SYSMEM_DYNAMIC_HVASPACE",
+]
+
+# Extra non-UVM enum constants (e.g. `NV_STATUS` codes) to extract from real headers
+EXTRA_NON_UVM_ENUM_CONSTS: List[str] = [
+    "NV_WARN_NOTHING_TO_DO",
+]
+
+# Byte offsets of members nested inside anonymous unions/structs, emitted as
+# `<name>: u32` constants: (constant name, parent struct, member designator path).
+EXTRA_NON_UVM_FIELD_OFFSETS: List[Tuple[str, str, str]] = [
+    ("NVOS32_ALLOC_SIZE_HMEMORY_OFFSET", "NVOS32_PARAMETERS", "data.AllocSize.hMemory"),
+    ("NVOS32_ALLOC_SIZE_FLAGS_OFFSET", "NVOS32_PARAMETERS", "data.AllocSize.flags"),
+    ("NVOS32_ALLOC_SIZE_SIZE_OFFSET", "NVOS32_PARAMETERS", "data.AllocSize.size"),
+    ("NVOS32_ALLOC_SIZE_ADDRESS_OFFSET", "NVOS32_PARAMETERS", "data.AllocSize.address"),
 ]
 
 # Extra UVM scalar/enum constants to extract from real headers
@@ -1217,8 +1232,10 @@ def extract_domain(
     extra_macro_consts: List[str],
     extra_enum_consts: List[str],
     denied_controls: List[Tuple[str, str]],
+    field_offsets: Optional[List[Tuple[str, str, str]]] = None,
 ) -> Dict[str, Any]:
     """Extracts AST metadata, pointer/FD audits, and cross-target layouts for one header domain."""
+    field_offsets = field_offsets or []
     preamble = "\n".join(f'#include "{h}"' for h in header_includes) + "\n"
 
     # Pass 1: Full Clang AST on x86_64 to discover all records, fields, nested structs, and audits.
@@ -1292,6 +1309,12 @@ def extract_domain(
 
     for ename in extra_enum_consts:
         eval_lines.append(f"  __E_{ename} = (unsigned long long)({ename}),")
+
+    for oname, ostruct, opath in field_offsets:
+        if idx.resolve_record_by_name(ostruct) is None:
+            raise RuntimeError(f"field offset {oname}: struct `{ostruct}` not found")
+        o_type = ostruct if ostruct in idx.typedefs_by_name else f"struct {ostruct}"
+        eval_lines.append(f"  __O_{oname} = __builtin_offsetof({o_type}, {opath}),")
 
     # Struct size, align, and field offsets/sizes/aligns
     # Map sanitized C identifier keys back to (struct_name, field_idx, field_name, sub_field_name)
@@ -1380,6 +1403,8 @@ def extract_domain(
         k = f"__E_{ename}"
         if k in base_eval:
             constants[ename] = base_eval[k]
+    for oname, _, _ in field_offsets:
+        constants[oname] = base_eval[f"__O_{oname}"]
 
     # Assemble struct records + field layouts + audits
     structs_out: Dict[str, Any] = {}
@@ -1502,8 +1527,9 @@ def extract_tag(tag: str, checkout: Path) -> Dict[str, Any]:
         commands=non_uvm_cmds,
         codegen_structs=CODEGEN_NON_UVM_STRUCTS,
         extra_macro_consts=EXTRA_NON_UVM_MACRO_CONSTS,
-        extra_enum_consts=[],
+        extra_enum_consts=EXTRA_NON_UVM_ENUM_CONSTS,
         denied_controls=DENIED_UNBOUNDED_CONTROLS,
+        field_offsets=EXTRA_NON_UVM_FIELD_OFFSETS,
     )
 
     uvm_hdrs = [

@@ -14,6 +14,7 @@ use rvisor_kernel_abi::errno::Errno;
 pub mod arch_regs;
 pub mod ctx;
 pub mod elf;
+pub mod process;
 pub mod runloop;
 pub mod signal;
 
@@ -25,8 +26,12 @@ pub use arch_regs::{
 };
 pub use ctx::{GuestMm, SyscallCtx};
 pub use elf::{
-    DEFAULT_STACK_SIZE, ElfLoadError, ElfLoadSpec, LoadedElf, load_static_elf64,
-    load_static_elf64_for_arch,
+    DEFAULT_STACK_SIZE, ElfImage, ElfLoadError, ElfLoadSpec, ElfMm, InterpResolver, LoadedElf,
+    NoInterp, load_elf64, load_elf64_for_arch, load_static_elf64, load_static_elf64_for_arch,
+};
+pub use process::{
+    CloneArgs, Kernel, KernelConfig, NewTask, TaskSpawner, VcpuRegistry, do_clone, do_execve,
+    run_guest_task,
 };
 pub use runloop::{
     NoopHooks, RunLoopError, RunLoopHooks, RunLoopOutcome, RunLoopServices, RunLoopStats,
@@ -175,7 +180,9 @@ impl core::fmt::Debug for SyscallSpec {
 
 /// Build-time generated syscall module list and multi-arch dispatch tables.
 pub mod sys {
+    pub(crate) mod _fs;
     pub(crate) mod _sock;
+    pub(crate) mod _task;
 
     include!(concat!(env!("OUT_DIR"), "/sys_generated.rs"));
 }

@@ -1,11 +1,11 @@
-//! Pure-Rust cryptographic primitives (`#![forbid(unsafe_code)]`) for
-//! inter-region tunnel encryption, intra-region tunnel authentication,
-//! and HMAC-authenticated switch policy state tokens.
+//! Cryptographic primitives (`#![forbid(unsafe_code)]`) for inter-region tunnel
+//! encryption, intra-region tunnel authentication, and HMAC-authenticated switch
+//! policy state tokens.
 //!
-//! Implemented standards:
-//! - FIPS 180-4 SHA-256
-//! - RFC 2104 HMAC-SHA256
-//! - RFC 8439 ChaCha20, Poly1305, and ChaCha20-Poly1305 AEAD
+//! Standards:
+//! - FIPS 180-4 SHA-256 (pure Rust)
+//! - RFC 2104 HMAC-SHA256 (`ring::hmac`)
+//! - RFC 8439 ChaCha20, Poly1305, and ChaCha20-Poly1305 AEAD (pure Rust)
 
 /// Size of a SHA-256 / HMAC-SHA256 digest in bytes.
 pub const SHA256_LEN: usize = 32;
@@ -287,33 +287,16 @@ pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; SHA256_LEN] {
 }
 
 /// Compute RFC 2104 HMAC-SHA256 over multiple concatenated message slices.
+///
+/// Backed by `ring::hmac` (SHA-NI / ARMv8 SHA2 when the CPU has them); see
+/// `benches/tunnel_mac_bench.rs` and `BENCHMARKS.md` for why.
 pub fn hmac_sha256_parts(key: &[u8], parts: &[&[u8]]) -> [u8; SHA256_LEN] {
-    let mut key_block = [0u8; 64];
-    if key.len() > 64 {
-        let hashed = sha256(key);
-        key_block[..SHA256_LEN].copy_from_slice(&hashed);
-    } else {
-        key_block[..key.len()].copy_from_slice(key);
-    }
-
-    let mut ipad = [0x36u8; 64];
-    let mut opad = [0x5cu8; 64];
-    for i in 0..64 {
-        ipad[i] ^= key_block[i];
-        opad[i] ^= key_block[i];
-    }
-
-    let mut inner = Sha256::new();
-    inner.update(&ipad);
+    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, key);
+    let mut ctx = ring::hmac::Context::with_key(&key);
     for part in parts {
-        inner.update(part);
+        ctx.update(part);
     }
-    let inner_hash = inner.finalize();
-
-    let mut outer = Sha256::new();
-    outer.update(&opad);
-    outer.update(&inner_hash);
-    outer.finalize()
+    ctx.sign().as_ref().try_into().unwrap()
 }
 
 /// Verify an HMAC-SHA256 tag in constant time.
