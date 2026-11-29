@@ -405,6 +405,7 @@ impl TaskTables {
             .unwrap_or_else(|| *self.fp_state(parent_owner));
 
         let mut spawned = self.clone_thread(tg, blocked, thread, handles)?;
+        self.set_comm(spawned.task, &self.comm(parent_task));
         *self.general_regs_mut(&mut spawned.owner) = child_regs;
         *self.fp_state_mut(&mut spawned.owner) = child_fp;
         {
@@ -473,6 +474,7 @@ impl TaskTables {
             thread,
             options.handles,
         )?;
+        self.set_comm(spawned.task, &self.comm(parent_task));
 
         *self.general_regs_mut(&mut spawned.owner) = child_regs;
         *self.fp_state_mut(&mut spawned.owner) = child_fp;
@@ -1732,8 +1734,8 @@ impl TaskTables {
 
     /// Create a new session (`setsid`): sets both `sid` and `pgid` to `tg.tgid`.
     ///
-    /// Returns `Err(Errno::EPERM)` if `tg` is already a process group leader
-    /// (`pgid == tgid`).
+    /// Returns `Err(Errno::EPERM)` if any process group (not only `tg`'s own)
+    /// already has `pgid == tg.tgid`, as Linux does.
     pub fn set_sid(&self, tg: Handle<ThreadGroup>) -> Result<u32, Errno> {
         let mut pt_guard = self.process_tree_lock.write();
         let tgid = self
@@ -1741,13 +1743,20 @@ impl TaskTables {
             .read_with(&pt_guard, &self.thread_groups, tg)
             .ok_or(Errno::ESRCH)?
             .tgid;
+        let mut group_exists = false;
+        self.thread_groups.for_each_live(|other| {
+            group_exists |= self
+                .tg_tree
+                .read_with(&pt_guard, &self.thread_groups, other)
+                .is_some_and(|l| l.pgid == tgid);
+        });
+        if group_exists {
+            return Err(Errno::EPERM);
+        }
         let links = self
             .tg_tree
             .write_with(&mut pt_guard, &self.thread_groups, tg)
             .ok_or(Errno::ESRCH)?;
-        if links.pgid == tgid {
-            return Err(Errno::EPERM);
-        }
         links.pgid = tgid;
         links.sid = tgid;
         Ok(tgid)

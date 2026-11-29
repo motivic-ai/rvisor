@@ -498,8 +498,10 @@ fn demo_4_restart_presence_recovery_pin_redeclare_and_budget_eviction() {
     let b1_ino_before = res_a1_before.file.metadata().unwrap().ino();
     let b1_cache_path = daemon1.cache().blob_file_path(&b1).unwrap();
 
-    // Sandbox B resolves b2 unit 0 (256 KiB), then disconnects -> b2 becomes unpinned in cache!
-    let _res_b2 = client_b.resolve_blob(b2, 0, 4096).unwrap();
+    // Sandbox B resolves b2 unit 0 (256 KiB), then exits (closing its descriptor) -> b2 becomes
+    // unpinned and unheld in cache!
+    let res_b2 = client_b.resolve_blob(b2, 0, 4096).unwrap();
+    drop(res_b2);
     drop(client_b);
     // Wait briefly for daemon1 session thread to release job_b's pins.
     for _ in 0..50 {
@@ -539,7 +541,12 @@ fn demo_4_restart_presence_recovery_pin_redeclare_and_budget_eviction() {
     assert!(!boot_stats.boot_cache_discarded);
     assert_eq!(boot_stats.recovered_blobs, 2);
     assert_eq!(boot_stats.recovered_units, 2);
+    // The torn unit is not present, but its bytes occupy disk and are accounted: 512 KiB for b1
+    // plus 256 KiB for b2 is over budget, so opening evicts b2 (unpinned, unheld) right away,
+    // while b1's still-open descriptor keeps it.
     assert_eq!(boot_stats.accounted_bytes, 512 * 1024);
+    assert_eq!(boot_stats.evictions, 1);
+    assert!(!daemon2.cache().contains_blob(&b2));
 
     daemon2.bind_unix(&sock_path).unwrap();
     daemon2
@@ -576,8 +583,8 @@ fn demo_4_restart_presence_recovery_pin_redeclare_and_budget_eviction() {
         data1[256 * 1024..]
     );
 
-    // (c & d) Budget held: committing b1 unit 1 pushed total to 768 KiB > 512 KiB, so unpinned b2
-    // MUST have been evicted (both blob file and .pres unlinked), while pinned b1 survived!
+    // (c & d) Budget held: unpinned b2 was evicted at open (both blob file and .pres unlinked),
+    // while pinned b1 survived, and re-fetching its torn unit added no disk bytes!
     assert!(daemon2.cache().contains_blob(&b1));
     assert!(!daemon2.cache().contains_blob(&b2));
     assert!(!daemon2.cache().blob_file_path(&b2).unwrap().exists());
@@ -606,8 +613,14 @@ fn demo_4_restart_presence_recovery_pin_redeclare_and_budget_eviction() {
         .collect();
     assert_eq!(blob_files.len(), 2);
 
-    // Unpin b1 -> b1 (512 KiB, LRU) is evicted immediately, leaving b4 (256 KiB) <= 512 KiB!
+    // Unpinned but still mapped, b1 is not unlinked: that would free nothing and store it twice.
     client_a.unpin_blob(b1).unwrap();
+    assert!(daemon2.cache().contains_blob(&b1));
+
+    // Sandbox A drops its b1 descriptors -> b1 (512 KiB, LRU) is evicted on the next eviction
+    // pass, leaving b4 (256 KiB) <= 512 KiB!
+    drop((res_a1_before, res_a1_u0_after, res_a1_u1_after));
+    daemon2.cache().evict_to_budget();
     assert!(!daemon2.cache().contains_blob(&b1));
     assert!(daemon2.cache().contains_blob(&b4));
     assert_eq!(daemon2.cache_stats().accounted_bytes, 256 * 1024);
@@ -625,6 +638,103 @@ fn demo_4_restart_presence_recovery_pin_redeclare_and_budget_eviction() {
     assert!(reboot_stats.boot_cache_discarded);
     assert_eq!(reboot_stats.recovered_blobs, 0);
     assert_eq!(reboot_stats.accounted_bytes, 0);
+}
+
+fn budget_cfg(cache_dir: &Path, max_cache_bytes: u64) -> PagerConfig {
+    let mut cfg = PagerConfig::new(cache_dir);
+    cfg.max_cache_bytes = max_cache_bytes;
+    cfg.fetch_unit_bytes = 256 * 1024;
+    cfg.boot_id_override = Some("boot-held".to_owned());
+    cfg
+}
+
+#[test]
+fn held_blobs_may_exceed_budget_until_their_descriptors_close() {
+    let tmp = TempDir::new("held-over-budget");
+    let store: Arc<dyn PagerBlobStore> = Arc::new(MemoryStore::new());
+    let blobs: Vec<BlobId> = (0..3)
+        .map(|i| seed_blob_with_sidecar(store.as_ref(), &deterministic_bytes(512 * 1024, 0xC0 + i)))
+        .collect();
+    let budget = 512 * 1024;
+    let daemon = PagerDaemon::new(budget_cfg(&tmp.path().join("cache"), budget), store).unwrap();
+    let cache = daemon.cache();
+    let job = JobId::new(5, 1);
+
+    let mut held: Vec<File> = blobs
+        .iter()
+        .map(|b| cache.resolve(job, *b, 0, 512 * 1024).unwrap().file)
+        .collect();
+    for b in &blobs {
+        cache.unpin_blob(job, *b);
+    }
+
+    let s = cache.stats();
+    assert_eq!(s.accounted_bytes, 3 * 512 * 1024);
+    assert!(s.accounted_bytes > s.max_cache_bytes);
+    assert_eq!((s.held_blobs, s.held_bytes), (3, 3 * 512 * 1024));
+    assert_eq!(s.evictions, 0);
+    for (b, f) in blobs.iter().zip(&held) {
+        assert!(f.metadata().unwrap().nlink() > 0, "held blob unlinked");
+        let again = cache.resolve(job, *b, 0, 4096).unwrap();
+        assert_eq!(
+            again.file.metadata().unwrap().ino(),
+            f.metadata().unwrap().ino()
+        );
+        cache.unpin_blob(job, *b);
+    }
+
+    let last = held.pop().unwrap();
+    drop(held);
+    cache.evict_to_budget();
+    let s = cache.stats();
+    assert_eq!(s.accounted_bytes, budget);
+    assert_eq!((s.held_blobs, s.held_bytes), (0, 0));
+    assert!(cache.contains_blob(&blobs[2]));
+
+    drop(last);
+    cache.evict_to_budget();
+    assert!(cache.stats().accounted_bytes <= budget);
+}
+
+#[test]
+fn eviction_and_recovery_keep_a_blob_whose_file_cannot_be_probed() {
+    let tmp = TempDir::new("probe-error");
+    let cache_dir = tmp.path().join("cache");
+    let store: Arc<dyn PagerBlobStore> = Arc::new(MemoryStore::new());
+    let blob = seed_blob_with_sidecar(store.as_ref(), &deterministic_bytes(512 * 1024, 0xD1));
+    let job = JobId::new(5, 2);
+
+    let daemon = PagerDaemon::new(budget_cfg(&cache_dir, 256 * 1024), Arc::clone(&store)).unwrap();
+    let cache = daemon.cache();
+    drop(cache.resolve(job, blob, 0, 512 * 1024).unwrap());
+    // A self-referential symlink makes open fail with ELOOP: not NotFound, so it proves nothing.
+    let path = cache.blob_file_path(&blob).unwrap();
+    fs::remove_file(&path).unwrap();
+    std::os::unix::fs::symlink(&path, &path).unwrap();
+
+    cache.unpin_blob(job, blob);
+    assert!(cache.contains_blob(&blob));
+    assert_eq!(cache.stats().held_blobs, 1);
+    drop(daemon);
+
+    let daemon = PagerDaemon::new(budget_cfg(&cache_dir, 256 * 1024), store).unwrap();
+    assert!(!daemon.cache().contains_blob(&blob));
+    assert!(
+        fs::symlink_metadata(&path).is_ok(),
+        "recovery removed an unprobed blob file"
+    );
+}
+
+#[test]
+fn second_pager_on_one_cache_dir_is_refused() {
+    let tmp = TempDir::new("dir-lock");
+    let cache_dir = tmp.path().join("cache");
+    let store: Arc<dyn PagerBlobStore> = Arc::new(MemoryStore::new());
+    let first = PagerDaemon::new(budget_cfg(&cache_dir, 1 << 20), Arc::clone(&store)).unwrap();
+    let second = PagerDaemon::new(budget_cfg(&cache_dir, 1 << 20), Arc::clone(&store));
+    assert!(matches!(second, Err(PagerError::InvalidConfig(_))));
+    drop(first);
+    PagerDaemon::new(budget_cfg(&cache_dir, 1 << 20), store).unwrap();
 }
 
 // ---------------------------------------------------------------------------

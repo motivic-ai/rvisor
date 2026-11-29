@@ -151,8 +151,15 @@ Ordered to get real guest workloads running and measured against `runsc` soonest
    - **What would reopen it:** Hardware NIC `AF_XDP` / `io_uring` zero-copy benchmarks on bare-metal Linux outperforming UDP sockets + `socket2` on multi-host 25–100 Gbps links.
 
 6. **Per-service auth default switch (`DEFAULT_SERVICE_AUTH_REQUIRED`, PR `#235`):**
-   - **Choice (interim pending owner answer on Issue `#210`):** Implemented as one constant `pub const DEFAULT_SERVICE_AUTH_REQUIRED: bool = true;` in `crates/rvisor-infra-edge/src/service_router.rs` (fail-closed `BearerTokens(vec![])` -> `401` before pool/scale-from-zero), so flipping to public-by-default is a one-line change.
-   - **What would reopen it:** Owner decision on Issue `#210`.
+   - **Choice (owner decided on Issue `#210`: authenticated by default):** One constant `pub const DEFAULT_SERVICE_AUTH_REQUIRED: bool = true;` in `crates/rvisor-infra-edge/src/service_router.rs` (fail-closed `BearerTokens(vec![])` -> `401` before pool/scale-from-zero), so flipping to public-by-default is a one-line change.
+   - **What would reopen it:** The owner reversing the default on Issue `#210` (a one-line change).
+
+7. **Where the service token check sits — the pool's `ServiceRouter`, up whenever the server is, including at zero replicas (Issue `#210`; taken on CPU and the owner's rule, interim on memory):**
+   - **Choice:** The bearer-token check stays in `ServiceRouter`, before the pool and scale-from-zero, and not in the replica's warden, so a refused request never wakes a replica (the owner's rule on `#210`: a request that will be refused should not start a replica).
+   - **Settled on CPU by:** `crates/rvisor-infra-edge/BENCHMARKS.md` (`## 9. Where the Service Auth Check Sits`), `cargo bench -p rvisor-infra-edge --bench auth_wake_bench`, six trials at `e40e240`: an idle router uses `0 us` CPU and `0` context switches per minute; refusing a stranger on a new TLS 1.3 connection costs `0.36–0.48 ms` router CPU, against `3.3–4.1 ms` (`systrap`) / `4.8–7.5 ms` (`kvm`) for the floor of a wake (bare `rvisor-warden` boot + teardown, no TLS); `0` of `127,200` refusals reached the scale-from-zero hook. CPU break-even is `0` strangers per minute.
+   - **Interim on memory:** the router holds `2,783–2,872 KiB` PSS (`2,082–2,154 KiB` over an empty process). The measured wake floor uses less memory-time than that below `10,156–20,683` strangers/min (`systrap`) or `452–909` (`kvm`) in every trial, so at low stranger rates the measured numbers favour the wake on memory; the choice accepts about `2 MiB` PSS per authenticated server. The floor excludes warden TLS, placement, image and linger, so the real break-even is lower.
+   - **Measurement that settles memory:** a full refused wake's memory-time, with TLS terminated and the token checked in the warden, from placement through the replica's linger until scale-down (once a replica scale-down window exists), in the same run as this router.
+   - **What would reopen it:** That measurement showing a full refused wake still cheaper in memory-time than a standing router at the stranger rates servers actually see, or routers shared across servers changing the per-server cost.
 
 ### Open
 
@@ -200,7 +207,14 @@ Ordered to get real guest workloads running and measured against `runsc` soonest
     - When stacking branch B on branch A and branch A is squash-merged to `main`, `git merge origin/main` in B produces `add/add` conflicts; use `git rebase --onto origin/main <A-tip>` instead.
     - Every crate root, `tests/*.rs`, and `benches/*.rs` in the network swath must start with `#![forbid(unsafe_code)]`; `cargo xtask check` enforces the allowlist. (In `guest_tcp_3col.rs` and `live_guest_4layer_e2e.rs`, `unsafe` appears only inside raw string literals compiled externally as the guest musl ELF.)
     - Always check `cargo tree -p <crate>` when adding external workspace deps to ensure **0 proc-macros** and **0 CMake / `aws-lc`** builds (`tokio` without `macros`, `tokio-rustls` with `default-features = false, features = ["ring", "tls12"]`).
-
+11. **Inter-region AEAD nonces must be unique per sender instance, never derived from ids alone (Issue `#320`):** `(nonce_salt, seq)` built from `worker_id`/`region_id` with `seq` starting at 1 repeated nonces on every restart, on peer re-registration, and between senders sharing a key. Now:
+    - Switch: `NonceGenerator::new()` draws a random 32-bit salt and a random starting `seq` below `2^63` per process. Switch receivers keep no replay window, so `seq` needs no order. Two instances reuse a nonce only if their salts match and their `seq` ranges overlap.
+    - Edge sender: each `PeerState` draws a random 32-bit salt and starts `seq` at wall-clock nanoseconds, so a restarted edge lands above every `seq` its last run sent. Re-registering a peer keeps salt and `seq`.
+    - Edge salt bound: concurrent edges in one region sharing a tx key are separated only by that random salt (busy edges' `seq` ranges overlap). The chance that some pair collides is about `C(E,2) * 2^-32` per set of E concurrently running edges (E=16: ~2.8e-8; E=64: ~4.7e-7). Making it unique by construction needs a membership-assigned edge index in the salt, or per-sender subkeys from key provisioning. Neither exists yet.
+    - Edge receiver: replay windows are keyed by `(source region, salt)`, so several edges in a region each get through. At most `MAX_RX_SALTS_PER_REGION` (64) salts have a live window. Beyond that, the least recently accepted salt is evicted into a `retired` map (salt -> highest delivered `seq`, at most `MAX_RETIRED_SALTS_PER_REGION` = 4096 entries). A returning salt only gets `seq` above its retired value, also after it re-enters the live table. A brand-new salt is a new sender instance with nothing delivered, so it needs no bound. When `retired` overflows, its lowest entry is folded into a per-region floor that applies only to salts in neither map.
+    - Key changes: re-registration keeps this state unless `rx_key` or `key_id` changes; then it resets, since old-key frames no longer authenticate. That is the recovery when a future-stamped frame (sender clock far ahead) pushed a window ahead.
+    - Never re-register a retired `(key_id, rx_key)`: its replay state is gone, so every frame captured under it would be accepted once more. A rollback of a key rotation needs a fresh key.
+    - Residual: a sender idle long enough to be evicted from the live table **and** pushed out of `retired` (more than 4096 other salts retired since) is bounded by the floor, and may be rejected until its `seq` passes it.
 ---
 
 ## 6. Asked of others
