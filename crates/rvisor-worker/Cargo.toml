@@ -23,6 +23,9 @@ socket2 = { workspace = true }
 rvisor-infra-api = { workspace = true }
 rvisor-infra-log = { workspace = true }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { workspace = true }
+
 [lints]
 workspace = true
 

@@ -4,8 +4,9 @@
 //!
 //! # Soundness summary
 //! - [`AtomicColumn<K, A>`]: exposes only `&A` (never `&mut A`). Every slot in
-//!   a published chunk is initialized via `A::new_zeroed()` before publication,
-//!   and reuse resets via `A::reset_atomic(&self)`.
+//!   a published chunk holds `A::new_zeroed()` before publication (written per
+//!   slot, or a zero-filled host region for the types the crate certifies as
+//!   all-zero), and reuse resets via `A::reset_atomic(&self)`.
 //! - [`GuardedColumn<K, T>`]: exposes `&T` / `&mut T` **only** through a
 //!   matching lock guard (`RowReadGuard`, `RowWriteGuard`, `Sharded*Guard`, or
 //!   `Global*Guard`) whose [`LockDomainId`] equals the column's lock domain.
@@ -339,14 +340,7 @@ impl<A: AtomicRow> ColumnChunkOps for AtomicStorage<A> {
     }
 
     fn ensure_chunk(&self, chunk_idx: usize) -> Result<(), HostError> {
-        self.chunks
-            .ensure_chunk_with(chunk_idx, |slot_ptr, _| {
-                // SAFETY: Fresh unshared region slot.
-                unsafe {
-                    ptr::write(slot_ptr, A::new_zeroed());
-                }
-            })
-            .map(|_| ())
+        self.chunks.ensure_atomic_chunk(chunk_idx).map(|_| ())
     }
 
     fn detach_chunk(&self, chunk_idx: usize) -> Option<HostRegion> {
@@ -668,7 +662,7 @@ impl<K: ObjectKind, A: AtomicRow> AtomicColumn<K, A> {
             .chunks
             .slot_ptr_split(slot.chunk_idx, slot.slot_in_chunk)
             .expect("column chunk must be present for live slot");
-        // SAFETY: Chunk was initialized with `A::new_zeroed()` before Release
+        // SAFETY: Every slot of the chunk held a valid `A` before Release
         // publication and `slot` borrows from an `OnlinePin` preventing unmap.
         unsafe { &*ptr }
     }
@@ -686,7 +680,7 @@ impl<K: ObjectKind, A: AtomicRow> AtomicColumn<K, A> {
         row_index: u32,
     ) -> Option<&'a A> {
         let ptr = self.storage.chunks.slot_ptr(row_index)?;
-        // SAFETY: Chunk was initialized with `A::new_zeroed()` before Release
+        // SAFETY: Every slot of the chunk held a valid `A` before Release
         // publication and `_pin` guarantees the chunk cannot be unmapped while
         // the returned reference is alive.
         Some(unsafe { &*ptr })
@@ -1031,14 +1025,7 @@ impl<T: Plain> ColumnChunkOps for PlainStorage<T> {
     }
 
     fn ensure_chunk(&self, chunk_idx: usize) -> Result<(), HostError> {
-        self.chunks
-            .ensure_chunk_with(chunk_idx, |slot_ptr, _| {
-                // SAFETY: Fresh unshared region slot.
-                unsafe {
-                    ptr::write(slot_ptr, UnsafeCell::new(T::zeroed()));
-                }
-            })
-            .map(|_| ())
+        self.chunks.ensure_plain_chunk(chunk_idx).map(|_| ())
     }
 
     fn detach_chunk(&self, chunk_idx: usize) -> Option<HostRegion> {
@@ -1374,14 +1361,8 @@ impl ColumnChunkOps for DenseLockStorage {
     }
 
     fn ensure_chunk(&self, chunk_idx: usize) -> Result<(), HostError> {
-        self.chunks
-            .ensure_chunk_with(chunk_idx, |slot_ptr, _| {
-                // SAFETY: Fresh unshared region slot.
-                unsafe {
-                    ptr::write(slot_ptr, RowLock::new());
-                }
-            })
-            .map(|_| ())
+        // SAFETY: an unlocked `RowLock` is a zero `AtomicU32`.
+        unsafe { self.chunks.ensure_zeroed_chunk(chunk_idx) }.map(|_| ())
     }
 
     fn detach_chunk(&self, chunk_idx: usize) -> Option<HostRegion> {
@@ -1519,14 +1500,8 @@ impl ColumnChunkOps for PaddedLockStorage {
     }
 
     fn ensure_chunk(&self, chunk_idx: usize) -> Result<(), HostError> {
-        self.chunks
-            .ensure_chunk_with(chunk_idx, |slot_ptr, _| {
-                // SAFETY: Fresh unshared region slot.
-                unsafe {
-                    ptr::write(slot_ptr, CachePadded::new(RowLock::new()));
-                }
-            })
-            .map(|_| ())
+        // SAFETY: an unlocked `RowLock` is a zero `AtomicU32`; padding is free.
+        unsafe { self.chunks.ensure_zeroed_chunk(chunk_idx) }.map(|_| ())
     }
 
     fn detach_chunk(&self, chunk_idx: usize) -> Option<HostRegion> {

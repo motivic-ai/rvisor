@@ -53,6 +53,7 @@ fn make_request(seq: u64, tier: JobTier, cpu: u32, mem: u32, shape_class: u32) -
         record_version: RECORD_VERSION,
         blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
         kind: JobKind::Sandbox,
+        runtime: rvisor_protocol::JobRuntime::Rvisor,
         shape_class,
         tenant_id: 7,
         request_id: req_id,
