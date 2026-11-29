@@ -1043,4 +1043,1681 @@ ckpt uvm (expect refusal): exit=0
 ckpt custom 256 MiB: exit=0
 ckpt custom 256 MiB, target frozen during copies: exit=0
 ipc_bench: exit=0
+
+## Native NVIDIA ioctl trace and offline proxy audit (2026-11-29, driver 580.95.05)
+
+### What it is and how to run it
+
+`crates/rvisor-warden-gpu/tools/native_gpu_trace.sh` is one command from a clean checkout. It
+builds an `LD_PRELOAD` recorder (`tools/native_gpu_trace/nvtrace.c`, compiled on the target
+with layout tables that `nv_trace_audit --shim-tables` generates from `rvisor-warden-gpu::abi`)
+and records `nvidia-smi`, `nvidia-smi -q`, `nvidia-smi --query-gpu=... --format=csv`,
+`tools/native_gpu_probe/cuda_plain.cu` (`cudaMalloc`, kernel, `cudaMemcpy`) and
+`tools/native_gpu_probe/cuda_uvm.cu` (unified memory). Each runs natively under `strace -f -y`
+as a cross-check, then again inside `runsc --nvproxy` (systrap), when `runsc` and root are
+present. Then it replays every trace offline through an ABI-wired `NvidiaProxy` (the
+`nv_trace_audit` example; no unsafe code, runs anywhere) and measures what the recorder costs.
+The report has counts, names, sizes and verdicts only. Raw traces and program output stay on
+the host that recorded them (sizes and SHA-256 are printed). `--self-test` needs no GPU and is
+kept alive in CI by `tests/native_trace_selftest.rs`.
+
+It needs what the confirmation probe needs: `gcc`, the CUDA toolkit (`nvcc`), rustup, and the
+driver. `strace` and `runsc` are optional. `NVIDIA_USERSPACE_ROOT=<dir>` points at
+`<version>/` trees unpacked from NVIDIA's `.run` installer. It is used only when the installed
+userspace does not match the loaded module, which was the case on this machine; the script
+picks the userspace by `/sys/module/nvidia/version` and prints which one it used.
+
+The gVisor column comes from `tools/native_gpu_trace/gvisor_nvproxy_580.95.05.tsv`, gVisor
+nvproxy's allow tables for exactly this driver: `version.go` and `frontend.go` at gVisor commit
+`bed29d1f9a74`. The audit also applies gVisor's own rule that `rmControl` forwards every legacy
+GSS control (`cmd & 0x8000`) and every `NV2081_BINAPI` control before its table lookup. When gVisor
+refuses, it answers an RM control with `NV_ERR_NOT_SUPPORTED`, an allocation class with
+`NV_ERR_INVALID_CLASS` (both with return 0), and everything else with `EINVAL`. A call the
+proxy answers itself with a nonzero status counts as denied. A call whose memory the recorder
+did not capture (a pointer inside the control's parameters) is counted apart as "not judged".
+
+### The run
+
+- **Command:** `NVIDIA_USERSPACE_ROOT=<dir> crates/rvisor-warden-gpu/tools/native_gpu_trace.sh`. Exit 0.
+- **Commit:** `472777c`. Release profile, rustc 1.100.0, gcc 11.4.0, CUDA 13.0 (`nvcc` 13.0.88), strace 5.16, `runsc release-20261123.2`.
+- **Machine:** a KVM virtual machine with one GeForce RTX 5090 (32 GiB) passed through. 15 vCPUs, 47 GiB RAM, Ubuntu 22.04.5, Linux 6.8.0-59. NVIDIA open kernel module 580.95.05 with the matching unpacked 580.95.05 userspace. Layouts come from the R580 profile (`580.196.11`, same-branch fallback).
+- **Time:** the timed steps (build with a warm cache, recordings, audit) add up to 17.0 s of wall time. The overhead section adds 15 runs of `cuda_plain` and 15 loop runs. The whole run was not timed end to end.
+
+### Results
+
+- **Nothing missed.** Recorder ioctl count against `strace -f -y` on `/dev/nvidia*`: `nvidia-smi` 95/95, `-q` 178/178, csv 55/55, `cuda_plain` 414/414, `cuda_uvm` 416/416. No ioctl went through `syscall(2)`.
+- **Under `runsc --nvproxy` everything passes.** All five workloads exit 0 and both CUDA programs report `mismatches=0`. The recorder works inside the sandbox: 83, 168, 52, 411 and 413 ioctls.
+- **What gVisor refuses in practice while the workloads still pass.** These are the "refused natively" counts of the `-runsc` traces, where the same call is not refused natively. `NV_ESC_NUMA_INFO` is refused by errno in all five workloads. `0x0080028e`, `0x00800294`, `NV04_DISPLAY_COMMON` (0x73) and 13 graphics-only `nvidia-smi -q` calls are refused by status. Under runsc, `nvidia-smi` also issues the BINAPI controls `0x20810110` and `0x20810111`, which it never issues natively.
+- **Recorder overhead,** 5 interleaved rounds each, with three modes per round: without the shim, statistics only (`NVTRACE_STATS`) and full trace.
+
+  | workload | no shim | statistics only | full trace |
+  |---|---|---|---|
+  | control-shaped ioctl on `/dev/null`, ns per call (100000 calls) | 37 (37–38) | 294 (293–296) | 3455 (3424–3483) |
+  | `cuda_plain` wall time, us | 1377622 (1376946–1387978) | 1377616 (1375986–1383839) | 1385629 (1380814–1388824) |
+
+  Medians, with min–max in brackets. Per call, statistics mode adds about 257 ns, mostly the `process_vm_readv` that reads the control command or allocation class, and the full trace adds about 3.4 us. On the whole CUDA program the spread of each mode is wider than the gap between modes, so **no whole-program overhead was resolved**, neither for statistics nor for the full trace.
+- **Worklist,** the same 10 traces audited against two proxies:
+
+  | proxy | denied of 180 distinct calls | denied where gVisor allows | gVisor denies too | in neither table | not judged | handled here where gVisor denies |
+  |---|---|---|---|---|---|---|
+  | `origin/main` as merged into `472777c` | 115 | 91 | 16 | 8 | 0 | 1 |
+  | `472777c` merged with `gpu-rm-alloc` `a18f022` | 34 | 11 | 15 | 8 | 5 | 2 |
+
+  The second row's table is below. It was recorded with that merge's own layout tables.
+
+### What it decides
+
+- Roadmap step 5 has a measured worklist. Against `gpu-rm-alloc` `a18f022`, the calls CUDA needs that gVisor allows and the proxy still denies are UVM `0x17`, `0x49`, `0x21`, `0x1b`, `0x44` and `0x41` (`0x1f` and `0x2f` with unified memory only) and `RM_ALLOC_MEMORY` class `0x71`. `NV_ESC_NUMA_INFO` and `NV2080_CTRL_CMD_GPU_GET_PIDS` are refused on purpose: gVisor refuses NUMA_INFO in practice while CUDA passes, and GET_PIDS reports host PIDs.
+- The 15 "gVisor denies too" rows and the 8 "in neither table" rows are refused by gVisor as well while `nvidia-smi` and CUDA pass under runsc. They need nothing beyond the same refusal by status.
+- The recorder's statistics mode costs about 0.3 us per call and nothing resolvable on a whole CUDA program, so it serves as the common measuring stick for the native, `runsc` and interposed columns.
+
+### Not verified
+
+- 5 calls are not judged: `NV2080_CTRL_CMD_BUS_GET_INFO`, `..._BIOS_GET_INFO`, `..._GR_GET_INFO`, `NV0080_CTRL_CMD_FIFO_GET_CHANNELLIST` and `NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION`. The proxy follows pointers inside their parameters, and the recorder follows one level of nesting only.
+- The replay judges each call alone. The broker answers with the recorded driver output, and the proxy's object tree is seeded from native results. No proxied call reached a real driver.
+- A native trace names GPUs by host id. The audit replays NV0000 controls with the virtual ids a guest would use, so these rows depend on that rewrite.
+- The copy-out differences printed (card-info PCI bytes, the OS-event fd field) are the expected translations. No other difference appeared.
+- PyTorch is not on the machine, and no driver-API-only program was recorded.
+
+### Worklist against `gpu-rm-alloc` `a18f022` (the run of `472777c` merged with it, same machine)
+
+```text
+==== worklist over 10 trace(s): 180 distinct calls, first-seen order ====
+gVisor column: gvisor_nvproxy_580.95.05.tsv; (a) denied here, gVisor allows; (b) denied by both; (c) denied by both and in neither table
+| # | call | n: nvidia-smi / nvidia-smi-q / nvidia-smi-csv / cuda_plain / cuda_uvm / nvidia-smi-runsc / nvidia-smi-q-runsc / nvidia-smi-csv-runsc / cuda_plain-runsc / cuda_uvm-runsc | refused natively: nvidia-smi / nvidia-smi-q / nvidia-smi-csv / cuda_plain / cuda_uvm / nvidia-smi-runsc / nvidia-smi-q-runsc / nvidia-smi-csv-runsc / cuda_plain-runsc / cuda_uvm-runsc | block B | params B | proxy | gVisor |
+|---|---|---|---|---|---|---|---|
+| 1 | NV_ESC_CHECK_VERSION_STR (0xd2) [simple, 72 B] | 1 / 1 / 1 / - / - / 1 / 1 / 1 / - / - | 0 / 0 / 0 / - / - / 0 / 0 / 0 / - / - | 72 |  | handled | allows NV_ESC_CHECK_VERSION_STR |
+| 2 | NV_ESC_SYS_PARAMS (0xd6) [simple, 8 B] | 1 / 1 / 1 / 2 / 2 / - / - / - / - / - | 0 / 0 / 0 / 0 / 0 / - / - / - / - / - | 8 |  | handled | allows NV_ESC_SYS_PARAMS |
+| 3 | NV_ESC_CARD_INFO (0xc8) [custom FrontendBytes] | 1 / 1 / 1 / 2 / 2 / 1 / 1 / 1 / 2 / 2 | 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 | 2304 |  | handled | allows NV_ESC_CARD_INFO |
+| 4 | RM_ALLOC class 0x0000 NV01_ROOT [custom RmAllocRootClient] | 1 / 1 / 1 / 2 / 2 / 1 / 1 / 1 / 2 / 2 | 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 | 48 | 0 | handled | allows NV01_ROOT |
+| 5 | RM_CONTROL 0x00000214 NV0000_CTRL_CMD_GPU_GET_PROBED_IDS [simple, 384 B] | 2 / 2 / 2 / 1 / 1 / 2 / 2 / 2 / 1 / 1 | 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 | 32 | 384 | handled | allows NV0000_CTRL_CMD_GPU_GET_PROBED_IDS |
+| 6 | RM_CONTROL 0x0000021b NV0000_CTRL_CMD_GPU_GET_PCI_INFO [simple, 12 B] | 1 / 1 / 1 / - / - / 1 / 1 / 1 / - / - | 0 / 0 / 0 / - / - / 0 / 0 / 0 / - / - | 32 | 12 | handled | allows NV0000_CTRL_CMD_GPU_GET_PCI_INFO |
+| 7 | RM_CONTROL 0x00000279 NV0000_CTRL_CMD_GPU_QUERY_DRAIN_STATE [simple, 12 B] | 1 / 1 / 1 / - / - / 1 / 1 / 1 / - / - | 0 / 0 / 0 / - / - / 0 / 0 / 0 / - / - | 32 | 12 | handled | allows NV0000_CTRL_CMD_GPU_QUERY_DRAIN_STATE |
+| 8 | RM_CONTROL 0x00000289 NV0000_CTRL_CMD_GPU_ASYNC_ATTACH_ID [simple, 4 B] | 1 / 1 / 1 / - / - / 1 / 1 / 1 / - / - | 0 / 0 / 0 / - / - / 0 / 0 / 0 / - / - | 32 | 4 | handled | allows NV0000_CTRL_CMD_GPU_ASYNC_ATTACH_ID |
+| 9 | NV_ESC_WAIT_OPEN_COMPLETE (0xda) [simple, 8 B] | 1 / 1 / 1 / - / - / 1 / 1 / 1 / - / - | 0 / 0 / 0 / - / - / 0 / 0 / 0 / - / - | 8 |  | handled | allows NV_ESC_WAIT_OPEN_COMPLETE |
+| 10 | RM_ALLOC class 0xc639 [not in ABI table] | 1 / 1 / 1 / - / - / - / - / - / - / - | 0 / 0 / 0 / - / - / - / - / - / - / - | 48 | 0 | DENIED (status 0x22, without the driver) | (c) denies (not in table): status NV_ERR_INVALID_CLASS |
+| 11 | RM_ALLOC class 0xc640 [not in ABI table] | 1 / 1 / 1 / - / - / - / - / - / - / - | 0 / 0 / 0 / - / - / - / - / - / - / - | 48 | 0 | DENIED (status 0x22, without the driver) | (c) denies (not in table): status NV_ERR_INVALID_CLASS |
+| 12 | UVM 0x30000001 UVM_INITIALIZE [custom UvmInitialize] | 1 / 1 / 1 / 1 / 1 / 1 / 1 / 1 / 1 / 1 | 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 | 16 |  | handled | allows UVM_INITIALIZE |
+| 13 | UVM 0x4b UVM_MM_INITIALIZE [custom UvmMmInitialize] | 1 / 1 / 1 / 1 / 1 / 1 / 1 / 1 / 1 / 1 | 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 | 8 |  | handled | allows UVM_MM_INITIALIZE |
+| 14 | RM_CONTROL 0x00000215 NV0000_CTRL_CMD_GPU_ATTACH_IDS [simple, 132 B] | 1 / 1 / 1 / 1 / 1 / 1 / 1 / 1 / 1 / 1 | 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 | 32 | 132 | handled | allows NV0000_CTRL_CMD_GPU_ATTACH_IDS |
+| 15 | RM_CONTROL 0x00000202 NV0000_CTRL_CMD_GPU_GET_ID_INFO [custom RmControlHasEmbeddedPtr] | 4 / 5 / 4 / 3 / 3 / 4 / 5 / 4 / 3 / 3 | 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 | 32 | 40 | handled | allows NV0000_CTRL_CMD_GPU_GET_ID_INFO |
+| 16 | RM_CONTROL 0x00000201 NV0000_CTRL_CMD_GPU_GET_ATTACHED_IDS [simple, 128 B] | 2 / 2 / 2 / 2 / 2 / 2 / 2 / 2 / 2 / 2 | 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 | 32 | 128 | handled | allows NV0000_CTRL_CMD_GPU_GET_ATTACHED_IDS |
+| 17 | NV_ESC_REGISTER_FD (0xc9) [custom FrontendRegisterFd] | 2 / 2 / 2 / 10 / 10 / 2 / 2 / 2 / 10 / 10 | 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 | 4 |  | handled | allows NV_ESC_REGISTER_FD |
+| 18 | NV_ESC_NUMA_INFO (0xd7) [custom FrontendNumaInfo] | 1 / 1 / 1 / 1 / 1 / 1 / 1 / 1 / 1 / 1 | 0 / 0 / 0 / 0 / 0 / 1 / 1 / 1 / 1 / 1 | 560 |  | REJECTED before the driver: ValidationFailed: NV_ESC_NUMA_INFO: host NUMA topology is not shown | (a) allows NV_ESC_NUMA_INFO |
+| 19 | RM_ALLOC class 0x0080 NV01_DEVICE_0 [custom RmAllocDevice] | 1 / 1 / 1 / 1 / 1 / 1 / 1 / 1 / 1 / 1 | 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 | 48 | 0 | handled | allows NV01_DEVICE_0 |
+| 20 | RM_CONTROL 0x00800289 NV0080_CTRL_CMD_GPU_GET_VIRTUALIZATION_MODE [simple, 8 B] | 1 / 1 / 1 / 1 / 1 / 1 / 1 / 1 / 1 / 1 | 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 | 32 | 8 | handled | allows NV0080_CTRL_CMD_GPU_GET_VIRTUALIZATION_MODE |
+| 21 | RM_ALLOC class 0x2080 NV20_SUBDEVICE_0 [custom RmAllocSubdevice] | 1 / 1 / 1 / 1 / 1 / 1 / 1 / 1 / 1 / 1 | 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 | 48 | 0 | handled | allows NV20_SUBDEVICE_0 |
+| 22 | RM_CONTROL 0x20800406 NV2080_CTRL_CMD_TIMER_GET_GPU_CPU_TIME_CORRELATION_INFO [simple, 264 B] | 2 / 2 / 2 / - / - / 2 / 2 / 2 / - / - | 0 / 0 / 0 / - / - / 0 / 0 / 0 / - / - | 32 | 264 | handled | allows NV2080_CTRL_CMD_TIMER_GET_GPU_CPU_TIME_CORRELATION_INFO |
+| 23 | RM_CONTROL 0x20801701 NV2080_CTRL_CMD_MC_GET_ARCH_INFO [simple, 16 B] | 1 / 1 / 1 / 1 / 1 / 1 / 1 / 1 / 1 / 1 | 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 | 32 | 16 | handled | allows NV2080_CTRL_CMD_MC_GET_ARCH_INFO |
+| 24 | RM_CONTROL 0x2080014a NV2080_CTRL_CMD_GPU_GET_GID_INFO [simple, 268 B] | 1 / 2 / 1 / 2 / 2 / 1 / 2 / 1 / 2 / 2 | 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 | 32 | 268 | handled | allows NV2080_CTRL_CMD_GPU_GET_GID_INFO |
+| 25 | RM_CONTROL 0x20800102 NV2080_CTRL_CMD_GPU_GET_INFO_V2 [simple, 564 B] | 5 / 9 / 1 / 1 / 1 / 5 / 9 / 1 / 1 / 1 | 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 | 32 | 564 | handled | allows NV2080_CTRL_CMD_GPU_GET_INFO_V2 |
+| 26 | RM_CONTROL 0x00000101 NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION [custom RmControlGetBuildVersion] | 1 / 1 / 1 / 1 / 1 / 1 / 1 / 1 / 1 / 1 | 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 | 32 | 40 | NOT CAPTURED (proxy read memory the recorder did not follow, after the driver) | (not judged) allows NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION |
+| 27 | RM_CONTROL 0x20800110 NV2080_CTRL_CMD_GPU_GET_NAME_STRING [simple, 132 B] | 1 / 1 / 1 / 2 / 2 / 1 / 1 / 1 / 2 / 2 | 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 | 32 | 132 | handled | allows NV2080_CTRL_CMD_GPU_GET_NAME_STRING |
+| 28 | RM_CONTROL 0x20801802 NV2080_CTRL_CMD_BUS_GET_INFO [custom RmControlHasInfoList] | 1 / 3 / - / - / - / 1 / 3 / - / - / - | 0 / 0 / - / - / - / 0 / 0 / - / - / - | 32 | 16 | NOT CAPTURED (proxy read memory the recorder did not follow, before the driver) | (not judged) allows NV2080_CTRL_CMD_BUS_GET_INFO |
+| 29 | RM_CONTROL 0x20801801 NV2080_CTRL_CMD_BUS_GET_PCI_INFO [simple, 16 B] | 1 / 1 / 1 / 1 / 1 / 1 / 1 / 1 / 1 / 1 | 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 | 32 | 16 | handled | allows NV2080_CTRL_CMD_BUS_GET_PCI_INFO |
+| 30 | RM_CONTROL 0x00800288 NV0080_CTRL_CMD_GPU_QUERY_SW_STATE_PERSISTENCE [simple, 4 B] | 1 / 1 / - / - / - / 1 / 1 / - / - / - | 0 / 0 / - / - / - / 0 / 0 / - / - / - | 32 | 4 | handled | allows NV0080_CTRL_CMD_GPU_QUERY_SW_STATE_PERSISTENCE |
+| 31 | RM_CONTROL 0x0080028e [not in ABI table] | 1 / 1 / 1 / - / - / 1 / 1 / 1 / - / - | 0 / 0 / 0 / - / - / 1 / 1 / 1 / - / - | 32 | 1 | DENIED (status 0x56, without the driver) | (c) denies (not in table): status NV_ERR_NOT_SUPPORTED |
+| 32 | RM_CONTROL 0x00800294 [not in ABI table] | 1 / 1 / 1 / - / - / 1 / 1 / 1 / - / - | 0 / 0 / 0 / - / - / 1 / 1 / 1 / - / - | 32 | 4 | DENIED (status 0x56, without the driver) | (c) denies (not in table): status NV_ERR_NOT_SUPPORTED |
+| 33 | RM_ALLOC class 0x2081 NV2081_BINAPI [simple, 4 B] | 1 / 1 / 1 / 1 / 1 / 1 / 1 / 1 / 1 / 1 | 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 | 48 | 0 | handled | allows NV2081_BINAPI |
+| 34 | RM_CONTROL 0x20810108 [not in ABI table] | 1 / 2 / 1 / 1 / 1 / 1 / 2 / 1 / 1 / 1 | 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 | 32 | 992 | handled | allows NV2081_BINAPI control (any cmd of class 0x2081) |
+| 35 | RM_ALLOC class 0x0073 [not in ABI table] | 1 / 1 / - / - / - / 1 / 1 / - / - / - | 0 / 0 / - / - / - / 1 / 1 / - / - / - | 48 | 0 | DENIED (status 0x22, without the driver) | (b) denies NV04_DISPLAY_COMMON (graphics only): status NV_ERR_INVALID_CLASS |
+| 36 | RM_CONTROL 0x00730102 [not in ABI table] | 2 / 1 / - / - / - / - / - / - / - / - | 0 / 0 / - / - / - / - / - / - / - / - | 32 | 12 | DENIED (status 0x56, without the driver) | (c) denies (not in table): status NV_ERR_NOT_SUPPORTED |
+| 37 | RM_CONTROL 0x0073010c [not in ABI table] | 8 / 4 / - / - / - / - / - / - / - / - | 0 / 0 / - / - / - / - / - / - / - / - | 32 | 16 | DENIED (status 0x56, without the driver) | (c) denies (not in table): status NV_ERR_NOT_SUPPORTED |
+| 38 | RM_CONTROL 0x2080014b NV2080_CTRL_CMD_GPU_GET_INFOROM_OBJECT_VERSION [simple, 5 B] | 6 / 6 / - / - / - / 6 / 6 / - / - / - | 4 / 4 / - / - / - / 4 / 4 / - / - / - | 32 | 5 | handled | allows NV2080_CTRL_CMD_GPU_GET_INFOROM_OBJECT_VERSION |
+| 39 | RM_CONTROL 0x20800157 NV2080_CTRL_CMD_GPU_QUERY_INFOROM_ECC_SUPPORT [simple, 0 B] | 1 / 1 / - / - / - / 1 / 1 / - / - / - | 1 / 1 / - / - / - / 1 / 1 / - / - / - | 32 | 0 | handled | allows NV2080_CTRL_CMD_GPU_QUERY_INFOROM_ECC_SUPPORT |
+| 40 | RM_CONTROL 0x20801357 NV2080_CTRL_CMD_FB_QUERY_DRAM_ENCRYPTION_INFOROM_SUPPORT [simple, 4 B] | 1 / 1 / - / - / - / 1 / 1 / - / - / - | 0 / 0 / - / - / - / 0 / 0 / - / - / - | 32 | 4 | handled | allows NV2080_CTRL_CMD_FB_QUERY_DRAM_ENCRYPTION_INFOROM_SUPPORT_V575 |
+| 41 | RM_CONTROL 0x2080852e [not in ABI table] | 1 / 1 / - / - / - / 1 / 1 / - / - / - | 0 / 0 / - / - / - / 0 / 0 / - / - / - | 32 | 528 | handled | allows legacy GSS control (any cmd & 0x8000) |
+| 42 | RM_CONTROL 0x2080852f [not in ABI table] | 1 / 1 / - / - / - / 1 / 1 / - / - / - | 0 / 0 / - / - / - / 0 / 0 / - / - / - | 32 | 776 | handled | allows legacy GSS control (any cmd & 0x8000) |
+| 43 | RM_ALLOC class 0x00de RM_USER_SHARED_DATA [simple, 8 B] | 1 / 1 / 1 / 1 / 1 / 1 / 1 / 1 / 1 / 1 | 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 | 48 | 0 | handled | allows RM_USER_SHARED_DATA |
+| 44 | RM_CONTROL 0x00000d01 NV0000_CTRL_CMD_CLIENT_GET_ADDR_SPACE_TYPE [simple, 12 B] | 1 / 1 / 1 / 26 / 26 / 1 / 1 / 1 / 26 / 26 | 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 | 32 | 12 | handled | allows NV0000_CTRL_CMD_CLIENT_GET_ADDR_SPACE_TYPE |
+| 45 | NV_ESC_RM_MAP_MEMORY (0x4e) [custom RmMapMemory] | 1 / 1 / 1 / 26 / 26 / 1 / 1 / 1 / 26 / 26 | 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 | 56 |  | handled | allows NV_ESC_RM_MAP_MEMORY |
+| 46 | RM_CONTROL 0x00de0001 NV00DE_CTRL_CMD_REQUEST_DATA_POLL [simple, 8 B] | 3 / 6 / 1 / - / - / 3 / 6 / 1 / - / - | 0 / 0 / 0 / - / - / 0 / 0 / 0 / - / - | 32 | 8 | handled | allows NV00DE_CTRL_CMD_REQUEST_DATA_POLL |
+| 47 | RM_CONTROL 0x2080a618 [not in ABI table] | 1 / 1 / - / - / - / 1 / 1 / - / - / - | 0 / 0 / - / - / - / 0 / 0 / - / - / - | 32 | 8620 | handled | allows legacy GSS control (any cmd & 0x8000) |
+| 48 | RM_CONTROL 0x2080a612 [not in ABI table] | 1 / 1 / - / - / - / 1 / 1 / - / - / - | 0 / 0 / - / - / - / 0 / 0 / - / - / - | 32 | 11680 | handled | allows legacy GSS control (any cmd & 0x8000) |
+| 49 | RM_CONTROL 0x20801303 NV2080_CTRL_CMD_FB_GET_INFO_V2 [simple, 1028 B] | 1 / 3 / 2 / 5 / 5 / 1 / 3 / 2 / 5 / 5 | 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 | 32 | 1028 | handled | allows NV2080_CTRL_CMD_FB_GET_INFO_V2 |
+| 50 | RM_CONTROL 0x20809009 [not in ABI table] | 1 / 1 / 1 / - / - / 1 / 1 / 1 / - / - | 0 / 0 / 0 / - / - / 0 / 0 / 0 / - / - | 32 | 8 | handled | allows legacy GSS control (any cmd & 0x8000) |
+| 51 | RM_CONTROL 0x20809064 [not in ABI table] | 4 / 4 / 4 / - / - / 4 / 4 / 4 / - / - | 0 / 0 / 0 / - / - / 0 / 0 / 0 / - / - | 32 | 520 | handled | allows legacy GSS control (any cmd & 0x8000) |
+| 52 | RM_CONTROL 0x20800131 NV2080_CTRL_CMD_GPU_QUERY_COMPUTE_MODE_RULES [simple, 4 B] | 1 / 1 / - / 1 / 1 / 1 / 1 / - / 1 / 1 | 0 / 0 / - / 0 / 0 / 0 / 0 / - / 0 / 0 | 32 | 4 | handled | allows NV2080_CTRL_CMD_GPU_QUERY_COMPUTE_MODE_RULES |
+| 53 | RM_CONTROL 0x00800292 NV0080_CTRL_CMD_GPU_GET_CLASSLIST_V2 [simple, 804 B] | 2 / 2 / - / 1 / 1 / 2 / 2 / - / 1 / 1 | 0 / 0 / - / 0 / 0 / 0 / 0 / - / 0 / 0 | 32 | 804 | handled | allows NV0080_CTRL_CMD_GPU_GET_CLASSLIST_V2 |
+| 54 | RM_CONTROL 0x2080018d NV2080_CTRL_CMD_GPU_GET_PIDS [simple, 3812 B] | 3 / 3 / - / - / - / 3 / 3 / - / - / - | 0 / 0 / - / - / - / 0 / 0 / - / - / - | 32 | 3812 | DENIED (status 0x56, without the driver) | (a) allows NV2080_CTRL_CMD_GPU_GET_PIDS |
+| 55 | RM_ALLOC class 0x208f NV20_SUBDEVICE_DIAG [simple, 0 B] | 1 / - / - / - / - / 1 / 1 / - / - / - | 0 / - / - / - / - / 0 / 0 / - / - / - | 48 | 0 | handled | allows NV20_SUBDEVICE_DIAG |
+| 56 | RM_CONTROL 0x208f1105 NV208F_CTRL_CMD_GPU_VERIFY_INFOROM [simple, 8 B] | 1 / - / - / - / - / 1 / 1 / - / - / - | 0 / - / - / - / - / 0 / 0 / - / - / - | 32 | 8 | handled | allows NV208F_CTRL_CMD_GPU_VERIFY_INFOROM |
+| 57 | UVM 0x30000002 UVM_DEINITIALIZE [custom UvmNoParams] | 1 / 1 / 1 / - / - / 1 / 1 / 1 / - / - | 0 / 0 / 0 / - / - / 0 / 0 / 0 / - / - | 1024 |  | handled | allows UVM_DEINITIALIZE |
+| 58 | NV_ESC_RM_FREE (0x29) [custom RmFree] | 5 / 4 / 3 / 3 / 2 / 4 / 4 / 3 / 3 / 2 | 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 | 16 |  | handled | allows NV_ESC_RM_FREE |
+| 59 | RM_CONTROL 0x00000216 NV0000_CTRL_CMD_GPU_DETACH_IDS [simple, 128 B] | 1 / 1 / 1 / - / - / 1 / 1 / 1 / - / - | 0 / 0 / 0 / - / - / 0 / 0 / 0 / - / - | 32 | 128 | handled | allows NV0000_CTRL_CMD_GPU_DETACH_IDS |
+| 60 | RM_CONTROL 0x00730107 [not in ABI table] | - / 1 / - / - / - / - / - / - / - / - | - / 0 / - / - / - / - / - / - / - / - | 32 | 12 | DENIED (status 0x56, without the driver) | (c) denies (not in table): status NV_ERR_NOT_SUPPORTED |
+| 61 | RM_CONTROL 0x00730108 [not in ABI table] | - / 1 / - / - / - / - / - / - / - / - | - / 0 / - / - / - / - / - / - / - / - | 32 | 16 | DENIED (status 0x56, without the driver) | (c) denies (not in table): status NV_ERR_NOT_SUPPORTED |
+| 62 | RM_CONTROL 0x00000205 NV0000_CTRL_CMD_GPU_GET_ID_INFO_V2 [simple, 32 B] | - / 1 / - / 1 / 1 / - / 1 / - / 1 / 1 | - / 0 / - / 0 / 0 / - / 0 / - / 0 / 0 | 32 | 32 | handled | allows NV0000_CTRL_CMD_GPU_GET_ID_INFO_V2 |
+| 63 | UVM 0x27 UVM_PAGEABLE_MEM_ACCESS [simple, 8 B] | - / 1 / - / 1 / 1 / - / 1 / - / 1 / 1 | - / 0 / - / 0 / 0 / - / 0 / - / 0 / 0 | 8 |  | handled | allows UVM_PAGEABLE_MEM_ACCESS |
+| 64 | RM_CONTROL 0x00000b02 [not in ABI table] | - / 1 / - / - / - / - / 1 / - / - / - | - / 0 / - / - / - / - / 1 / - / - / - | 32 | 12 | DENIED (status 0x56, without the driver) | (b) denies NV0000_CTRL_CMD_GPUACCT_GET_ACCOUNTING_STATE (graphics only): status NV_ERR_NOT_SUPPORTED |
+| 65 | RM_CONTROL 0x2080013f NV2080_CTRL_CMD_GPU_GET_OEM_BOARD_INFO [simple, 136 B] | - / 3 / - / - / - / - / 3 / - / - / - | - / 0 / - / - / - / - / 0 / - / - / - | 32 | 136 | handled | allows NV2080_CTRL_CMD_GPU_GET_OEM_BOARD_INFO |
+| 66 | RM_CONTROL 0x20800802 NV2080_CTRL_CMD_BIOS_GET_INFO [custom RmControlHasInfoList] | - / 1 / - / - / - / - / 1 / - / - / - | - / 0 / - / - / - / - / 0 / - / - / - | 32 | 16 | NOT CAPTURED (proxy read memory the recorder did not follow, before the driver) | (not judged) allows NV2080_CTRL_CMD_BIOS_GET_INFO |
+| 67 | RM_CONTROL 0x208001a4 [not in ABI table] | - / 1 / - / - / - / - / 1 / - / - / - | - / 0 / - / - / - / - / 1 / - / - / - | 32 | 16 | DENIED (status 0x56, without the driver) | (b) denies NV2080_CTRL_CMD_GPU_GET_CHIP_DETAILS (graphics only): status NV_ERR_NOT_SUPPORTED |
+| 68 | RM_CONTROL 0x20803083 [not in ABI table] | - / 1 / - / - / - / - / 1 / - / - / - | - / 0 / - / - / - / - / 1 / - / - / - | 32 | 39 | DENIED (status 0x56, without the driver) | (b) denies NV2080_CTRL_CMD_NVLINK_GET_PLATFORM_INFO (fabric-imex|graphics only): status NV_ERR_NOT_SUPPORTED |
+| 69 | RM_CONTROL 0x20800156 NV2080_CTRL_CMD_GPU_GET_INFOROM_IMAGE_VERSION [simple, 16 B] | - / 1 / - / - / - / - / 1 / - / - / - | - / 0 / - / - / - / - / 0 / - / - / - | 32 | 16 | handled | allows NV2080_CTRL_CMD_GPU_GET_INFOROM_IMAGE_VERSION |
+| 70 | RM_ALLOC class 0x90e7 GF100_SUBDEVICE_INFOROM [simple, 0 B] | - / 1 / - / - / - / - / 1 / - / - / - | - / 0 / - / - / - / - / 1 / - / - / - | 48 | 0 | handled | HANDLED HERE ONLY: denies GF100_SUBDEVICE_INFOROM (graphics only): status NV_ERR_INVALID_CLASS |
+| 71 | RM_CONTROL 0x90e70113 [not in ABI table] | - / 1 / - / - / - / - / - / - / - / - | - / 1 / - / - / - / - / - / - / - / - | 32 | 16 | DENIED (status 0x56, without the driver) | (b) denies NV90E7_CTRL_CMD_BBX_GET_LAST_FLUSH_TIME (graphics only): status NV_ERR_NOT_SUPPORTED |
+| 72 | RM_CONTROL 0x2080182b NV2080_CTRL_CMD_BUS_GET_C2C_INFO [simple, 28 B] | - / 1 / - / 1 / 1 / - / 1 / - / 1 / 1 | - / 0 / - / 0 / 0 / - / 0 / - / 0 / 0 | 32 | 28 | handled | allows NV2080_CTRL_CMD_BUS_GET_C2C_INFO |
+| 73 | RM_CONTROL 0x208001b2 NV2080_CTRL_CMD_GPU_GET_RECOVERY_ACTION [simple, 4 B] | - / 1 / - / - / - / - / 1 / - / - / - | - / 0 / - / - / - / - / 1 / - / - / - | 32 | 4 | handled | HANDLED HERE ONLY: denies NV2080_CTRL_CMD_GPU_GET_RECOVERY_ACTION (graphics only): status NV_ERR_NOT_SUPPORTED |
+| 74 | RM_CONTROL 0x20803601 NV2080_CTRL_CMD_GSP_GET_FEATURES [simple, 72 B] | - / 1 / - / 2 / 2 / - / 1 / - / 2 / 2 | - / 0 / - / 0 / 0 / - / 0 / - / 0 / 0 | 32 | 72 | handled | allows NV2080_CTRL_CMD_GSP_GET_FEATURES |
+| 75 | RM_CONTROL 0x20801813 [not in ABI table] | - / 2 / - / - / - / - / 2 / - / - / - | - / 0 / - / - / - / - / 2 / - / - / - | 32 | 76 | DENIED (status 0x56, without the driver) | (b) denies NV2080_CTRL_CMD_BUS_GET_PEX_COUNTERS (graphics only): status NV_ERR_NOT_SUPPORTED |
+| 76 | RM_CONTROL 0x20801819 [not in ABI table] | - / 4 / - / - / - / - / 2 / - / - / - | - / 0 / - / - / - / - / 2 / - / - / - | 32 | 32 | DENIED (status 0x56, without the driver) | (b) denies NV2080_CTRL_CMD_BUS_GET_PEX_UTIL_COUNTERS (graphics only): status NV_ERR_NOT_SUPPORTED |
+| 77 | RM_CONTROL 0x20801829 [not in ABI table] | - / 1 / - / - / - / - / 1 / - / - / - | - / 0 / - / - / - / - / 1 / - / - / - | 32 | 12 | DENIED (status 0x56, without the driver) | (b) denies NV2080_CTRL_CMD_BUS_GET_PCIE_REQ_ATOMICS_CAPS (graphics only): status NV_ERR_NOT_SUPPORTED |
+| 78 | RM_CONTROL 0x20801830 [not in ABI table] | - / 1 / - / - / - / - / 1 / - / - / - | - / 0 / - / - / - / - / 1 / - / - / - | 32 | 4 | DENIED (status 0x56, without the driver) | (b) denies NV2080_CTRL_CMD_BUS_GET_PCIE_CPL_ATOMICS_CAPS (graphics only): status NV_ERR_NOT_SUPPORTED |
+| 79 | RM_CONTROL 0x2080a080 [not in ABI table] | - / 2 / - / - / - / - / 2 / - / - / - | - / 0 / - / - / - / - / 0 / - / - / - | 32 | 52 | handled | allows legacy GSS control (any cmd & 0x8000) |
+| 80 | RM_CONTROL 0x20808546 [not in ABI table] | - / 17 / - / - / - / - / 17 / - / - / - | - / 15 / - / - / - / - / 15 / - / - / - | 32 | 24 | handled | allows legacy GSS control (any cmd & 0x8000) |
+| 81 | RM_CONTROL 0x20808542 [not in ABI table] | - / 1 / - / - / - / - / 1 / - / - / - | - / 0 / - / - / - / - / 0 / - / - / - | 32 | 504 | handled | allows legacy GSS control (any cmd & 0x8000) |
+| 82 | RM_CONTROL 0x20809038 [not in ABI table] | - / 1 / - / - / - / - / 1 / - / - / - | - / 1 / - / - / - / - / 1 / - / - / - | 32 | 4 | handled | allows legacy GSS control (any cmd & 0x8000) |
+| 83 | RM_CONTROL 0x2080016d [not in ABI table] | - / 1 / - / - / - / - / 1 / - / - / - | - / 0 / - / - / - / - / 1 / - / - / - | 32 | 12 | DENIED (status 0x56, without the driver) | (b) denies NV2080_CTRL_CMD_GPU_GET_NVENC_SW_SESSION_STATS (graphics only): status NV_ERR_NOT_SUPPORTED |
+| 84 | RM_CONTROL 0x2080017b [not in ABI table] | - / 1 / - / - / - / - / 1 / - / - / - | - / 0 / - / - / - / - / 1 / - / - / - | 32 | 12 | DENIED (status 0x56, without the driver) | (b) denies NV2080_CTRL_CMD_GPU_GET_NVFBC_SW_SESSION_STATS (graphics only): status NV_ERR_NOT_SUPPORTED |
+| 85 | RM_CONTROL 0x20801355 [not in ABI table] | - / 1 / - / - / - / - / 1 / - / - / - | - / 0 / - / - / - / - / 1 / - / - / - | 32 | 4 | DENIED (status 0x56, without the driver) | (b) denies NV2080_CTRL_CMD_FB_QUERY_DRAM_ENCRYPTION_PENDING_CONFIGURATION (graphics only): status NV_ERR_NOT_SUPPORTED |
+| 86 | RM_CONTROL 0x20801358 NV2080_CTRL_CMD_FB_QUERY_DRAM_ENCRYPTION_STATUS [simple, 4 B] | - / 1 / - / - / - / - / - / - / - / - | - / 0 / - / - / - / - / - / - / - / - | 32 | 4 | handled | allows NV2080_CTRL_CMD_FB_QUERY_DRAM_ENCRYPTION_STATUS_V575 |
+| 87 | RM_CONTROL 0x20803401 NV2080_CTRL_CMD_ECC_GET_VOLATILE_COUNTS [simple, 40 B] | - / 1 / - / - / - / - / 1 / - / - / - | - / 0 / - / - / - / - / 0 / - / - / - | 32 | 40 | handled | allows NV2080_CTRL_CMD_ECC_GET_ECI_COUNTERS |
+| 88 | RM_CONTROL 0x20803400 NV2080_CTRL_CMD_ECC_GET_CLIENT_EXPOSED_COUNTERS [simple, 96 B] | - / 1 / - / - / - / - / 1 / - / - / - | - / 1 / - / - / - / - / 1 / - / - / - | 32 | 96 | handled | allows NV2080_CTRL_CMD_ECC_GET_CLIENT_EXPOSED_COUNTERS |
+| 89 | RM_CONTROL 0x2080012f NV2080_CTRL_CMD_GPU_QUERY_ECC_STATUS [simple, 1464 B] | - / 1 / - / 1 / 1 / - / 1 / - / 1 / 1 | - / 1 / - / 1 / 1 / - / 1 / - / 1 / 1 | 32 | 1464 | handled | allows NV2080_CTRL_CMD_GPU_QUERY_ECC_STATUS |
+| 90 | RM_CONTROL 0x20803404 [not in ABI table] | - / 1 / - / - / - / - / 1 / - / - / - | - / 0 / - / - / - / - / 1 / - / - / - | 32 | 2 | DENIED (status 0x56, without the driver) | (b) denies NV2080_CTRL_CMD_ECC_GET_REPAIR_STATUS (graphics only): status NV_ERR_NOT_SUPPORTED |
+| 91 | RM_CONTROL 0x20801322 [not in ABI table] | - / 1 / - / - / - / - / 1 / - / - / - | - / 1 / - / - / - / - / 1 / - / - / - | 32 | 2056 | DENIED (status 0x56, without the driver) | (b) denies NV2080_CTRL_CMD_FB_GET_OFFLINED_PAGES (graphics only): status NV_ERR_NOT_SUPPORTED |
+| 92 | RM_CONTROL 0x20801344 NV2080_CTRL_CMD_FB_GET_REMAPPED_ROWS [simple, 6152 B] | - / 1 / - / - / - / - / 1 / - / - / - | - / 1 / - / - / - / - / 1 / - / - / - | 32 | 6152 | handled | allows NV2080_CTRL_CMD_FB_GET_REMAPPED_ROWS |
+| 93 | RM_CONTROL 0x2080852a [not in ABI table] | - / 3 / - / - / - / - / 3 / - / - / - | - / 0 / - / - / - / - / 0 / - / - / - | 32 | 1784 | handled | allows legacy GSS control (any cmd & 0x8000) |
+| 94 | RM_CONTROL 0x2080852b [not in ABI table] | - / 1 / - / - / - / - / 1 / - / - / - | - / 0 / - / - / - / - / 0 / - / - / - | 32 | 2836 | handled | allows legacy GSS control (any cmd & 0x8000) |
+| 95 | RM_CONTROL 0x2080852c [not in ABI table] | - / 2 / - / - / - / - / 2 / - / - / - | - / 0 / - / - / - / - / 0 / - / - / - | 32 | 1440 | handled | allows legacy GSS control (any cmd & 0x8000) |
+| 96 | RM_CONTROL 0x20808536 [not in ABI table] | - / 1 / - / - / - / - / 1 / - / - / - | - / 0 / - / - / - / - / 0 / - / - / - | 32 | 1812 | handled | allows legacy GSS control (any cmd & 0x8000) |
+| 97 | RM_CONTROL 0x2080853a [not in ABI table] | - / 1 / - / - / - / - / 1 / - / - / - | - / 0 / - / - / - / - / 0 / - / - / - | 32 | 1456 | handled | allows legacy GSS control (any cmd & 0x8000) |
+| 98 | RM_CONTROL 0x2080a63c [not in ABI table] | - / 1 / - / - / - / - / 1 / - / - / - | - / 1 / - / - / - / - / 1 / - / - / - | 32 | 16 | handled | allows legacy GSS control (any cmd & 0x8000) |
+| 99 | RM_CONTROL 0x2080a0f2 [not in ABI table] | - / 1 / - / - / - / - / 1 / - / - / - | - / 1 / - / - / - / - / 1 / - / - / - | 32 | 96 | handled | allows legacy GSS control (any cmd & 0x8000) |
+| 100 | RM_CONTROL 0x2080a084 [not in ABI table] | - / 1 / - / - / - / - / 1 / - / - / - | - / 0 / - / - / - / - / 0 / - / - / - | 32 | 4 | handled | allows legacy GSS control (any cmd & 0x8000) |
+| 101 | RM_CONTROL 0x2080a06e [not in ABI table] | - / 1 / - / - / - / - / 1 / - / - / - | - / 0 / - / - / - / - / 0 / - / - / - | 32 | 1 | handled | allows legacy GSS control (any cmd & 0x8000) |
+| 102 | RM_CONTROL 0x2080a0a7 [not in ABI table] | - / 1 / - / - / - / - / 1 / - / - / - | - / 0 / - / - / - / - / 0 / - / - / - | 32 | 14988 | handled | allows legacy GSS control (any cmd & 0x8000) |
+| 103 | RM_CONTROL 0x2080a060 [not in ABI table] | - / 1 / - / - / - / - / 1 / - / - / - | - / 0 / - / - / - / - / 0 / - / - / - | 32 | 28 | handled | allows legacy GSS control (any cmd & 0x8000) |
+| 104 | RM_CONTROL 0x20809019 [not in ABI table] | - / 1 / - / - / - / - / 1 / - / - / - | - / 0 / - / - / - / - / 0 / - / - / - | 32 | 10800 | handled | allows legacy GSS control (any cmd & 0x8000) |
+| 105 | RM_CONTROL 0x2080a0a8 [not in ABI table] | - / 4 / - / - / - / - / 4 / - / - / - | - / 0 / - / - / - / - / 0 / - / - / - | 32 | 19724 | handled | allows legacy GSS control (any cmd & 0x8000) |
+| 106 | RM_CONTROL 0x2080a0a4 [not in ABI table] | - / 1 / - / - / - / - / 1 / - / - / - | - / 0 / - / - / - / - / 0 / - / - / - | 32 | 67396 | handled | allows legacy GSS control (any cmd & 0x8000) |
+| 107 | RM_CONTROL 0x208001a3 NV2080_CTRL_CMD_GET_GPU_FABRIC_PROBE_INFO [simple, 56 B] | - / 1 / - / 1 / 1 / - / 1 / - / 1 / 1 | - / 0 / - / 0 / 0 / - / 0 / - / 0 / 0 | 32 | 56 | handled | allows NV2080_CTRL_CMD_GET_GPU_FABRIC_PROBE_INFO |
+| 108 | RM_CONTROL 0x00000d04 NV0000_CTRL_CMD_CLIENT_SET_INHERITED_SHARE_POLICY [simple, 12 B] | - / - / - / 2 / 2 / - / - / - / 2 / 2 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 12 | handled | allows NV0000_CTRL_CMD_CLIENT_SET_INHERITED_SHARE_POLICY |
+| 109 | RM_ALLOC class 0xcb33 NV_CONFIDENTIAL_COMPUTE [simple, 4 B] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 48 | 0 | handled | allows NV_CONFIDENTIAL_COMPUTE |
+| 110 | RM_CONTROL 0x000001f0 NV0000_CTRL_CMD_SYSTEM_GET_FEATURES [simple, 4 B] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 4 | handled | allows NV0000_CTRL_CMD_SYSTEM_GET_FEATURES |
+| 111 | RM_CONTROL 0x00000a04 NV0000_CTRL_CMD_SYNC_GPU_BOOST_GROUP_INFO [simple, 2244 B] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 2244 | handled | allows NV0000_CTRL_CMD_SYNC_GPU_BOOST_GROUP_INFO |
+| 112 | RM_CONTROL 0xcb330101 NV_CONF_COMPUTE_CTRL_CMD_SYSTEM_GET_CAPABILITIES [simple, 6 B] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 6 | handled | allows NV_CONF_COMPUTE_CTRL_CMD_SYSTEM_GET_CAPABILITIES |
+| 113 | RM_CONTROL 0x00000288 NV0000_CTRL_CMD_GPU_GET_ACTIVE_DEVICE_IDS [simple, 3076 B] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 3076 | handled | allows NV0000_CTRL_CMD_GPU_GET_ACTIVE_DEVICE_IDS |
+| 114 | RM_CONTROL 0x00801402 NV0080_CTRL_CMD_HOST_GET_CAPS_V2 [simple, 3 B] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 3 | handled | allows NV0080_CTRL_CMD_HOST_GET_CAPS_V2 |
+| 115 | RM_CONTROL 0x00800280 NV0080_CTRL_CMD_GPU_GET_NUM_SUBDEVICES [simple, 4 B] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 4 | handled | allows NV0080_CTRL_CMD_GPU_GET_NUM_SUBDEVICES |
+| 116 | RM_CONTROL 0x20801823 NV2080_CTRL_CMD_BUS_GET_INFO_V2 [simple, 420 B] | - / - / - / 2 / 2 / - / - / - / 2 / 2 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 420 | handled | allows NV2080_CTRL_CMD_BUS_GET_INFO_V2 |
+| 117 | RM_CONTROL 0x20801803 NV2080_CTRL_CMD_BUS_GET_PCI_BAR_INFO [simple, 200 B] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 200 | handled | allows NV2080_CTRL_CMD_BUS_GET_PCI_BAR_INFO |
+| 118 | RM_CONTROL 0x2080182a NV2080_CTRL_CMD_BUS_GET_PCIE_SUPPORTED_GPU_ATOMICS [simple, 112 B] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 112 | handled | allows NV2080_CTRL_CMD_BUS_GET_PCIE_SUPPORTED_GPU_ATOMICS |
+| 119 | RM_CONTROL 0x20800170 NV2080_CTRL_CMD_GPU_GET_ENGINES_V2 [simple, 340 B] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 340 | handled | allows NV2080_CTRL_CMD_GPU_GET_ENGINES_V2 |
+| 120 | RM_CONTROL 0x20800119 NV2080_CTRL_CMD_GPU_GET_SIMULATION_INFO [simple, 4 B] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 4 | handled | allows NV2080_CTRL_CMD_GPU_GET_SIMULATION_INFO |
+| 121 | RM_CONTROL 0x0000027b NV0000_CTRL_CMD_GPU_GET_MEMOP_ENABLE [simple, 4 B] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 4 | handled | allows NV0000_CTRL_CMD_GPU_GET_MEMOP_ENABLE |
+| 122 | NV_ESC_ALLOC_OS_EVENT (0xce) [custom FrontendHasFd] | - / - / - / 8 / 8 / - / - / - / 8 / 8 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 16 |  | handled | allows NV_ESC_ALLOC_OS_EVENT |
+| 123 | RM_CONTROL 0x20801201 NV2080_CTRL_CMD_GR_GET_INFO [custom RmControlHasInfoList] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 32 | NOT CAPTURED (proxy read memory the recorder did not follow, before the driver) | (not judged) allows NV2080_CTRL_CMD_GR_GET_INFO |
+| 124 | RM_CONTROL 0x2080122a NV2080_CTRL_CMD_GR_GET_GPC_MASK [simple, 24 B] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 24 | handled | allows NV2080_CTRL_CMD_GR_GET_GPC_MASK |
+| 125 | RM_CONTROL 0x2080122b NV2080_CTRL_CMD_GR_GET_TPC_MASK [simple, 24 B] | - / - / - / 11 / 11 / - / - / - / 11 / 11 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 24 | handled | allows NV2080_CTRL_CMD_GR_GET_TPC_MASK |
+| 126 | RM_CONTROL 0x20801227 NV2080_CTRL_CMD_GR_GET_CAPS_V2 [simple, 48 B] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 48 | handled | allows NV2080_CTRL_CMD_GR_GET_CAPS_V2 |
+| 127 | RM_CONTROL 0x20802a0a NV2080_CTRL_CMD_CE_GET_ALL_CAPS [simple, 136 B] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 136 | handled | allows NV2080_CTRL_CMD_CE_GET_ALL_CAPS |
+| 128 | RM_CONTROL 0x20801230 NV2080_CTRL_CMD_GR_GET_SM_ISSUE_RATE_MODIFIER [simple, 32 B] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 32 | handled | allows NV2080_CTRL_CMD_GR_GET_SM_ISSUE_RATE_MODIFIER |
+| 129 | RM_CONTROL 0x2080121b NV2080_CTRL_CMD_GR_GET_GLOBAL_SM_ORDER [simple, 9240 B] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 9240 | handled | allows NV2080_CTRL_CMD_GR_GET_GLOBAL_SM_ORDER |
+| 130 | RM_CONTROL 0x20803801 NV2080_CTRL_CMD_GRMGR_GET_GR_FS_INFO [simple, 1928 B] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 1928 | handled | allows NV2080_CTRL_CMD_GRMGR_GET_GR_FS_INFO |
+| 131 | RM_CONTROL 0x00801307 NV0080_CTRL_CMD_FB_GET_CAPS_V2 [simple, 3 B] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 3 | handled | allows NV0080_CTRL_CMD_FB_GET_CAPS_V2 |
+| 132 | RM_ALLOC class 0xc661 HOPPER_USERMODE_A [simple, 2 B] | - / - / - / 2 / 2 / - / - / - / 2 / 2 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 48 | 0 | handled | allows HOPPER_USERMODE_A |
+| 133 | NV_ESC_RM_UPDATE_DEVICE_MAPPING_INFO (0x5e) [custom RmUpdateDeviceMappingInfo] | - / - / - / 2 / 2 / - / - / - / 2 / 2 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 40 |  | handled | allows NV_ESC_RM_UPDATE_DEVICE_MAPPING_INFO |
+| 134 | RM_ALLOC class 0x90f1 FERMI_VASPACE_A [custom RmAllocVaspace] | - / - / - / 2 / 2 / - / - / - / 2 / 2 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 48 | 0 | handled | allows FERMI_VASPACE_A |
+| 135 | RM_CONTROL 0x20800111 NV2080_CTRL_CMD_GPU_GET_SHORT_NAME_STRING [simple, 64 B] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 64 | handled | allows NV2080_CTRL_CMD_GPU_GET_SHORT_NAME_STRING |
+| 136 | RM_CONTROL 0x20808159 [not in ABI table] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 332 | handled | allows legacy GSS control (any cmd & 0x8000) |
+| 137 | RM_CONTROL 0x2080220c NV2080_CTRL_CMD_RC_RELEASE_WATCHDOG_REQUESTS [simple, 0 B] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 0 | handled | allows NV2080_CTRL_CMD_RC_RELEASE_WATCHDOG_REQUESTS |
+| 138 | RM_CONTROL 0x20802210 NV2080_CTRL_CMD_RC_SOFT_DISABLE_WATCHDOG [simple, 0 B] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 0 | handled | allows NV2080_CTRL_CMD_RC_SOFT_DISABLE_WATCHDOG |
+| 139 | RM_CONTROL 0x0000013a NV0000_CTRL_CMD_SYSTEM_GET_P2P_CAPS_MATRIX [simple, 1352 B] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 1352 | handled | allows NV0000_CTRL_CMD_SYSTEM_GET_P2P_CAPS_MATRIX |
+| 140 | RM_CONTROL 0x20808162 [not in ABI table] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 1 | handled | allows legacy GSS control (any cmd & 0x8000) |
+| 141 | RM_CONTROL 0x20803002 NV2080_CTRL_CMD_NVLINK_GET_NVLINK_STATUS [simple, 13344 B] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 13344 | handled | allows NV2080_CTRL_CMD_NVLINK_GET_NVLINK_STATUS |
+| 142 | UVM 0x25 UVM_REGISTER_GPU [custom UvmHasFrontendFd] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 40 |  | handled | allows UVM_REGISTER_GPU |
+| 143 | UVM 0x46 UVM_PAGEABLE_MEM_ACCESS_ON_GPU [simple, 24 B] | - / - / - / 1 / 1 / - / - / - / - / - | - / - / - / 0 / 0 / - / - / - / - / - | 24 |  | DENIED (capability 0x8 not granted) | (b) denies UVM_PAGEABLE_MEM_ACCESS_ON_GPU (video only): EINVAL |
+| 144 | UVM 0x17 UVM_CREATE_RANGE_GROUP [simple, 16 B] | - / - / - / 8 / 8 / - / - / - / 8 / 8 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 16 |  | DENIED (no handler, id 0x17) | (a) allows UVM_CREATE_RANGE_GROUP |
+| 145 | RM_ALLOC class 0x50a0 NV50_MEMORY_VIRTUAL [custom RmAllocMemoryParams] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 48 | 0 | handled | allows NV50_MEMORY_VIRTUAL |
+| 146 | RM_CONTROL 0x2080200a NV2080_CTRL_CMD_PERF_BOOST [simple, 8 B] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 8 | handled | allows NV2080_CTRL_CMD_PERF_BOOST |
+| 147 | RM_CONTROL 0x20800145 NV2080_CTRL_CMD_GPU_ACQUIRE_COMPUTE_MODE_RESERVATION [simple, 0 B] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 0 | handled | allows NV2080_CTRL_CMD_GPU_ACQUIRE_COMPUTE_MODE_RESERVATION |
+| 148 | UVM 0x19 UVM_REGISTER_GPU_VASPACE [custom UvmHasFrontendFd] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 |  | handled | allows UVM_REGISTER_GPU_VASPACE |
+| 149 | RM_ALLOC class 0x0040 NV01_MEMORY_LOCAL_USER [custom RmAllocMemoryParams] | - / - / - / 18 / 17 / - / - / - / 18 / 17 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 48 | 0 | handled | allows NV01_MEMORY_LOCAL_USER |
+| 150 | UVM 0x49 UVM_CREATE_EXTERNAL_RANGE [simple, 24 B] | - / - / - / 28 / 27 / - / - / - / 28 / 27 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 24 |  | DENIED (no handler, id 0x49) | (a) allows UVM_CREATE_EXTERNAL_RANGE |
+| 151 | UVM 0x21 UVM_MAP_EXTERNAL_ALLOCATION [custom UvmHasFrontendFd] | - / - / - / 28 / 27 / - / - / - / 28 / 27 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 9264 |  | DENIED (no handler, id 0x21) | (a) allows UVM_MAP_EXTERNAL_ALLOCATION |
+| 152 | RM_ALLOC class 0xa06c KEPLER_CHANNEL_GROUP_A [custom RmAllocChannelGroup] | - / - / - / 3 / 3 / - / - / - / 3 / 3 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 48 | 0 | handled | allows KEPLER_CHANNEL_GROUP_A |
+| 153 | RM_ALLOC class 0x9067 FERMI_CONTEXT_SHARE_A [custom RmAllocContextShare] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 48 | 0 | handled | allows FERMI_CONTEXT_SHARE_A |
+| 154 | RM_ALLOC class 0x003e NV01_MEMORY_SYSTEM [custom RmAllocMemoryParams] | - / - / - / 22 / 22 / - / - / - / 22 / 22 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 48 | 0 | handled | allows NV01_MEMORY_SYSTEM |
+| 155 | RM_ALLOC class 0xc96f BLACKWELL_CHANNEL_GPFIFO_A [custom RmAllocChannelGpfifo] | - / - / - / 16 / 16 / - / - / - / 16 / 16 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 48 | 0 | handled | allows BLACKWELL_CHANNEL_GPFIFO_A |
+| 156 | RM_CONTROL 0x0080170d NV0080_CTRL_CMD_FIFO_GET_CHANNELLIST [custom RmControlHasEmbeddedPtr] | - / - / - / 16 / 16 / - / - / - / 16 / 16 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 24 | NOT CAPTURED (proxy read memory the recorder did not follow, before the driver) | (not judged) allows NV0080_CTRL_CMD_FIFO_GET_CHANNELLIST |
+| 157 | RM_ALLOC class 0xcec0 BLACKWELL_COMPUTE_B [simple, 16 B] | - / - / - / 8 / 8 / - / - / - / 8 / 8 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 48 | 0 | handled | allows BLACKWELL_COMPUTE_B |
+| 158 | RM_CONTROL 0x906f0101 NV906F_CTRL_GET_CLASS_ENGINEID [simple, 16 B] | - / - / - / 20 / 20 / - / - / - / 20 / 20 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 16 | handled | allows NV906F_CTRL_GET_CLASS_ENGINEID |
+| 159 | RM_ALLOC class 0xcab5 BLACKWELL_DMA_COPY_B [simple, 8 B] | - / - / - / 12 / 12 / - / - / - / 12 / 12 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 48 | 0 | handled | allows BLACKWELL_DMA_COPY_B |
+| 160 | RM_CONTROL 0xc36f0108 NVC36F_CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN [simple, 4 B] | - / - / - / 16 / 16 / - / - / - / 16 / 16 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 4 | handled | allows NVC36F_CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN |
+| 161 | RM_CONTROL 0x20801218 NV2080_CTRL_CMD_GR_GET_CTX_BUFFER_SIZE [simple, 16 B] | - / - / - / 8 / 8 / - / - / - / 8 / 8 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 16 | handled | allows NV2080_CTRL_CMD_GR_GET_CTX_BUFFER_SIZE |
+| 162 | UVM 0x1b UVM_REGISTER_CHANNEL [custom UvmHasFrontendFd] | - / - / - / 16 / 16 / - / - / - / 16 / 16 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 56 |  | DENIED (no handler, id 0x1b) | (a) allows UVM_REGISTER_CHANNEL |
+| 163 | RM_CONTROL 0xa06c0101 NVA06C_CTRL_CMD_GPFIFO_SCHEDULE [simple, 3 B] | - / - / - / 3 / 3 / - / - / - / 3 / 3 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 3 | handled | allows NVA06C_CTRL_CMD_GPFIFO_SCHEDULE |
+| 164 | RM_ALLOC class 0x0079 NV01_EVENT_OS_EVENT [custom RmAllocEventOsEvent] | - / - / - / 7 / 7 / - / - / - / 7 / 7 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 48 | 0 | handled | allows NV01_EVENT_OS_EVENT |
+| 165 | UVM 0x44 UVM_ALLOC_SEMAPHORE_POOL [simple, 9248 B] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 9248 |  | DENIED (no handler, id 0x44) | (a) allows UVM_ALLOC_SEMAPHORE_POOL |
+| 166 | UVM 0x48 UVM_VALIDATE_VA_RANGE [simple, 24 B] | - / - / - / 1 / 2 / - / - / - / 1 / 2 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 24 |  | handled | allows UVM_VALIDATE_VA_RANGE |
+| 167 | RM_ALLOC_MEMORY class 0x0071 | - / - / - / 4 / 4 / - / - / - / 4 / 4 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 56 |  | DENIED (no handler, id 0x71) | (a) allows NV01_MEMORY_SYSTEM_OS_DESCRIPTOR |
+| 168 | UVM 0x41 UVM_MAP_DYNAMIC_PARALLELISM_REGION [simple, 40 B] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 40 |  | DENIED (no handler, id 0x41) | (a) allows UVM_MAP_DYNAMIC_PARALLELISM_REGION |
+| 169 | RM_ALLOC class 0x83de GT200_DEBUGGER [simple, 12 B] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 48 | 0 | handled | allows GT200_DEBUGGER |
+| 170 | RM_CONTROL 0x83de0309 NV83DE_CTRL_CMD_DEBUG_SET_EXCEPTION_MASK [simple, 4 B] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 4 | handled | allows NV83DE_CTRL_CMD_DEBUG_SET_EXCEPTION_MASK |
+| 171 | RM_CONTROL 0x20801210 NV2080_CTRL_CMD_GR_SET_CTXSW_PREEMPTION_MODE [simple, 32 B] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 32 | handled | allows NV2080_CTRL_CMD_GR_SET_CTXSW_PREEMPTION_MODE |
+| 172 | RM_CONTROL 0xa06c0103 NVA06C_CTRL_CMD_SET_TIMESLICE [simple, 8 B] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 8 | handled | allows NVA06C_CTRL_CMD_SET_TIMESLICE |
+| 173 | RM_CONTROL 0x00801909 NV0080_CTRL_CMD_PERF_CUDA_LIMIT_SET_CONTROL [simple, 1 B] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 1 | handled | allows NV0080_CTRL_CMD_PERF_CUDA_LIMIT_SET_CONTROL |
+| 174 | UVM 0x22 UVM_FREE [simple, 24 B] | - / - / - / 1 / - / - / - / - / 1 / - | - / - / - / 0 / - / - / - / - / 0 / - | 24 |  | handled | allows UVM_FREE |
+| 175 | UVM 0x2d UVM_DISABLE_READ_DUPLICATION [simple, 24 B] | - / - / - / - / 2 / - / - / - / - / 2 | - / - / - / - / 0 / - / - / - / - / 0 | 24 |  | handled | allows UVM_DISABLE_READ_DUPLICATION |
+| 176 | UVM 0x1f UVM_SET_RANGE_GROUP [simple, 32 B] | - / - / - / - / 1 / - / - / - / - / 1 | - / - / - / - / 0 / - / - / - / - / 0 | 32 |  | DENIED (no handler, id 0x1f) | (a) allows UVM_SET_RANGE_GROUP |
+| 177 | UVM 0x2f UVM_UNSET_ACCESSED_BY [simple, 40 B] | - / - / - / - / 2 / - / - / - / - / 2 | - / - / - / - / 0 / - / - / - / - / 0 | 40 |  | DENIED (no handler, id 0x2f) | (a) allows UVM_UNSET_ACCESSED_BY |
+| 178 | UVM 0x2b UVM_UNSET_PREFERRED_LOCATION [simple, 24 B] | - / - / - / - / 1 / - / - / - / - / 1 | - / - / - / - / 0 / - / - / - / - / 0 | 24 |  | handled | allows UVM_UNSET_PREFERRED_LOCATION |
+| 179 | RM_CONTROL 0x20810110 [not in ABI table] | - / - / - / - / - / 2 / 1 / - / - / - | - / - / - / - / - / 2 / 1 / - / - / - | 32 | 1 | handled | allows NV2081_BINAPI control (any cmd of class 0x2081) |
+| 180 | RM_CONTROL 0x20810111 [not in ABI table] | - / - / - / - / - / - / 1 / - / - / - | - / - / - / - / - / - / 1 / - / - / - | 32 | 4 | handled | allows NV2081_BINAPI control (any cmd of class 0x2081) |
+denied: 34 of 180 distinct calls; not judged (not captured): 5
+denied where gVisor allows: 11 of 34; gVisor denies too: 15; in neither table: 8; handled here where gVisor denies: 2
+```
+
+### Raw output of the run at `472777c`
+
+```text
+
+######## native_gpu_trace.sh ########
+date_utc: 2026-11-29T20:52:07Z
+commit: 472777c8868ef0336b58b106bcd61bc05842105d
+mode: trace
+kernel: Linux 6.8.0-59-generic x86_64
+PRETTY_NAME="Ubuntu 22.04.5 LTS"
+rustc 1.100.0 (0ef1bc386 2026-11-09)
+cc (Ubuntu 11.4.0-1ubuntu1~22.04.3) 11.4.0
+strace -- version 5.16
+
+######## driver and userspace ########
+loaded module: 580.95.05
+/dev/nvidia-uvm
+/dev/nvidia-uvm-tools
+/dev/nvidia0
+/dev/nvidiactl
+installed userspace: 580.178.04
+userspace used: 580.95.05 (unpacked under $NVIDIA_USERSPACE_ROOT, selected by LD_LIBRARY_PATH)
+Cuda compilation tools, release 13.0, V13.0.88
+Build cuda_13.0.r13.0/compiler.36424714_0
+
+######## build ########
+--- cargo build nv_trace_audit nv_trace_selftest
+$ cargo build --quiet --release --manifest-path ./Cargo.toml -p rvisor-warden-gpu --example nv_trace_audit -p rvisor-warden-gpuio --example nv_trace_selftest
+warning: unused workspace dependency `rvisor-infra-data`
+  --> Cargo.toml:50:1
+   |
+50 | rvisor-infra-data = { path = "crates/rvisor-infra-data" }
+   | ^^^^^^^^^^^^^^^^^
+   |
+   = note: `cargo::unused_workspace_dependencies` is set to `warn` by default
+help: consider removing the workspace dependency `rvisor-infra-data`
+warning: unused workspace dependency `rvisor-warden-guestfs`
+  --> Cargo.toml:36:1
+   |
+36 | rvisor-warden-guestfs = { path = "crates/rvisor-warden-guestfs" }
+   | ^^^^^^^^^^^^^^^^^^^^^
+   |
+help: consider removing the workspace dependency `rvisor-warden-guestfs`
+--- cargo build nv_trace_audit nv_trace_selftest: exit=0 wall_ms=1159
+driver version for layouts: 580.95.05
+--- layout tables
+$ sh -c "$0" --driver "$1" --shim-tables > "$2" $BIN/nv_trace_audit 580.95.05 $WORK/nvtrace_tables.h
+--- layout tables: exit=0 wall_ms=1
+--- cc nvtrace.c
+$ cc -O2 -Wall -Wextra -fPIC -shared -pthread -DNVT_TABLES="nvtrace_tables.h" -I$WORK -o $WORK/libnvtrace.so ./crates/rvisor-warden-gpu/tools/native_gpu_trace/nvtrace.c -ldl
+--- cc nvtrace.c: exit=0 wall_ms=207
+--- nvcc cuda_plain.cu
+$ /usr/local/cuda/bin/nvcc -O2 -o $WORK/cuda_plain ./crates/rvisor-warden-gpu/tools/native_gpu_probe/cuda_plain.cu
+--- nvcc cuda_plain.cu: exit=0 wall_ms=415
+--- nvcc cuda_uvm.cu
+$ /usr/local/cuda/bin/nvcc -O2 -o $WORK/cuda_uvm ./crates/rvisor-warden-gpu/tools/native_gpu_probe/cuda_uvm.cu
+--- nvcc cuda_uvm.cu: exit=0 wall_ms=362
+
+######## record ########
+--- record nvidia-smi
+$ sh -c out=$0; exec "$@" > "$out" 2>&1 $TRACE_DIR/nvidia-smi.out strace -f -y -qq -e trace=ioctl -o $TRACE_DIR/nvidia-smi.strace env LD_LIBRARY_PATH=$WORK/nvlib:/usr/local/cuda/lib64: NVTRACE_OUT=$TRACE_DIR/nvidia-smi.trace LD_PRELOAD=$WORK/libnvtrace.so $NVIDIA_USERSPACE_ROOT/580.95.05/nvidia-smi
+--- record nvidia-smi: exit=0 wall_ms=1248
+program output: 20 lines (kept in $TRACE_DIR/nvidia-smi.out)
+cross-check nvidia-smi: recorder ioctls=95; strace ioctls on the recorded nodes=95 (all ioctls=95); missed by the recorder=0
+raw trace: 209548 bytes, sha256 eff3eb380baabb05035ec745235dde1e34859a1bd4ef078a9db9123c455c4e5c
+--- record nvidia-smi-q
+$ sh -c out=$0; exec "$@" > "$out" 2>&1 $TRACE_DIR/nvidia-smi-q.out strace -f -y -qq -e trace=ioctl -o $TRACE_DIR/nvidia-smi-q.strace env LD_LIBRARY_PATH=$WORK/nvlib:/usr/local/cuda/lib64: NVTRACE_OUT=$TRACE_DIR/nvidia-smi-q.trace LD_PRELOAD=$WORK/libnvtrace.so $NVIDIA_USERSPACE_ROOT/580.95.05/nvidia-smi -q
+--- record nvidia-smi-q: exit=0 wall_ms=1367
+program output: 243 lines (kept in $TRACE_DIR/nvidia-smi-q.out)
+cross-check nvidia-smi-q: recorder ioctls=178; strace ioctls on the recorded nodes=178 (all ioctls=178); missed by the recorder=0
+raw trace: 1043586 bytes, sha256 357a4a763616f9f04be09387b982e4fc138d939534ec7b675c4f5f1e12774681
+--- record nvidia-smi-csv
+$ sh -c out=$0; exec "$@" > "$out" 2>&1 $TRACE_DIR/nvidia-smi-csv.out strace -f -y -qq -e trace=ioctl -o $TRACE_DIR/nvidia-smi-csv.strace env LD_LIBRARY_PATH=$WORK/nvlib:/usr/local/cuda/lib64: NVTRACE_OUT=$TRACE_DIR/nvidia-smi-csv.trace LD_PRELOAD=$WORK/libnvtrace.so $NVIDIA_USERSPACE_ROOT/580.95.05/nvidia-smi --query-gpu=name,driver_version,memory.total,memory.used,utilization.gpu --format=csv
+--- record nvidia-smi-csv: exit=0 wall_ms=1235
+program output: 2 lines (kept in $TRACE_DIR/nvidia-smi-csv.out)
+cross-check nvidia-smi-csv: recorder ioctls=55; strace ioctls on the recorded nodes=55 (all ioctls=55); missed by the recorder=0
+raw trace: 56617 bytes, sha256 62ef42874b41c3af7eb32279edc626bcf3a97486b916c7d733a1c431d98b22aa
+--- record cuda_plain
+$ sh -c out=$0; exec "$@" > "$out" 2>&1 $TRACE_DIR/cuda_plain.out strace -f -y -qq -e trace=ioctl -o $TRACE_DIR/cuda_plain.strace env LD_LIBRARY_PATH=$WORK/nvlib:/usr/local/cuda/lib64: NVTRACE_OUT=$TRACE_DIR/cuda_plain.trace LD_PRELOAD=$WORK/libnvtrace.so $WORK/cuda_plain
+--- record cuda_plain: exit=0 wall_ms=1446
+program output: 1 lines (kept in $TRACE_DIR/cuda_plain.out)
+cuda_plain: OK n=4194304 mismatches=0
+cross-check cuda_plain: recorder ioctls=414; strace ioctls on the recorded nodes=414 (all ioctls=414); missed by the recorder=0
+raw trace: 1421431 bytes, sha256 6ff9cfd3562af91fa356c0f7b746f694289a509bd5fed9719781568cd1c7ef31
+--- record cuda_uvm
+$ sh -c out=$0; exec "$@" > "$out" 2>&1 $TRACE_DIR/cuda_uvm.out strace -f -y -qq -e trace=ioctl -o $TRACE_DIR/cuda_uvm.strace env LD_LIBRARY_PATH=$WORK/nvlib:/usr/local/cuda/lib64: NVTRACE_OUT=$TRACE_DIR/cuda_uvm.trace LD_PRELOAD=$WORK/libnvtrace.so $WORK/cuda_uvm
+--- record cuda_uvm: exit=0 wall_ms=1440
+program output: 1 lines (kept in $TRACE_DIR/cuda_uvm.out)
+cuda_uvm: OK n=4194304 mismatches=0 device="NVIDIA GeForce RTX 5090" sm_120
+cross-check cuda_uvm: recorder ioctls=416; strace ioctls on the recorded nodes=416 (all ioctls=416); missed by the recorder=0
+raw trace: 1384489 bytes, sha256 a1bb8321bd18b03be50890792ff0ad792e9a391bfb2808e2afa6caf8332515e4
+
+######## record under runsc --nvproxy ########
+runsc version release-20261123.2
+runsc flags: --platform=systrap --nvproxy
+--- record nvidia-smi-runsc
+$ sh -c out=$0; exec "$@" > "$out" 2>&1 $TRACE_DIR/nvidia-smi-runsc.out /usr/bin/runsc --root $WORK/runsc/root --platform=systrap --network=none --ignore-cgroups --nvproxy run --bundle $WORK/runsc/bundle rvisor-trace-272449-nvidia-smi-runsc
+--- record nvidia-smi-runsc: exit=0 wall_ms=1268
+program output: 20 lines (kept in $TRACE_DIR/nvidia-smi-runsc.out); exit=0
+recorder ioctls: 83
+raw trace: 204923 bytes, sha256 adc4d3c2fa93a60e564a28d9241d180e51d83a1293f29d40f4872fffbf51d8db
+--- record nvidia-smi-q-runsc
+$ sh -c out=$0; exec "$@" > "$out" 2>&1 $TRACE_DIR/nvidia-smi-q-runsc.out /usr/bin/runsc --root $WORK/runsc/root --platform=systrap --network=none --ignore-cgroups --nvproxy run --bundle $WORK/runsc/bundle rvisor-trace-272449-nvidia-smi-q-runsc
+--- record nvidia-smi-q-runsc: exit=0 wall_ms=1305
+program output: 243 lines (kept in $TRACE_DIR/nvidia-smi-q-runsc.out); exit=0
+recorder ioctls: 168
+raw trace: 1038150 bytes, sha256 526b480000548aa082b56493883fe5aa2ebfa6bfa5136aeaecab9753d50059bd
+--- record nvidia-smi-csv-runsc
+$ sh -c out=$0; exec "$@" > "$out" 2>&1 $TRACE_DIR/nvidia-smi-csv-runsc.out /usr/bin/runsc --root $WORK/runsc/root --platform=systrap --network=none --ignore-cgroups --nvproxy run --bundle $WORK/runsc/bundle rvisor-trace-272449-nvidia-smi-csv-runsc
+--- record nvidia-smi-csv-runsc: exit=0 wall_ms=1253
+program output: 2 lines (kept in $TRACE_DIR/nvidia-smi-csv-runsc.out); exit=0
+recorder ioctls: 52
+raw trace: 54857 bytes, sha256 14416a9cd25f8a65703b5396b3419c3132686f98e2d386763c08ad254ebd4b56
+--- record cuda_plain-runsc
+$ sh -c out=$0; exec "$@" > "$out" 2>&1 $TRACE_DIR/cuda_plain-runsc.out /usr/bin/runsc --root $WORK/runsc/root --platform=systrap --network=none --ignore-cgroups --nvproxy run --bundle $WORK/runsc/bundle rvisor-trace-272449-cuda-plain-runsc
+--- record cuda_plain-runsc: exit=0 wall_ms=1449
+program output: 1 lines (kept in $TRACE_DIR/cuda_plain-runsc.out); exit=0
+cuda_plain: OK n=4194304 mismatches=0
+recorder ioctls: 411
+raw trace: 1414151 bytes, sha256 2be99c2e15d7eda33d79bbe2ef90ea29e45ca9b19784a41b5087aba2c2dac865
+--- record cuda_uvm-runsc
+$ sh -c out=$0; exec "$@" > "$out" 2>&1 $TRACE_DIR/cuda_uvm-runsc.out /usr/bin/runsc --root $WORK/runsc/root --platform=systrap --network=none --ignore-cgroups --nvproxy run --bundle $WORK/runsc/bundle rvisor-trace-272449-cuda-uvm-runsc
+--- record cuda_uvm-runsc: exit=0 wall_ms=1451
+program output: 1 lines (kept in $TRACE_DIR/cuda_uvm-runsc.out); exit=0
+cuda_uvm: OK n=4194304 mismatches=0 device="NVIDIA GeForce RTX 5090" sm_120
+recorder ioctls: 413
+raw trace: 1377235 bytes, sha256 529e1a572e80e76ba619969dd2a2bca21e1763f43a68a776b90cfd85e3929f72
+
+######## recorder overhead ########
+per-call cost: ns per control-shaped ioctl on /dev/null (fails in the kernel at once), 100000 calls
+overhead loop (ns per ioctl) round 1: none=37 stats=295 trace=3483
+overhead loop (ns per ioctl) round 2: none=37 stats=296 trace=3424
+overhead loop (ns per ioctl) round 3: none=37 stats=293 trace=3425
+overhead loop (ns per ioctl) round 4: none=37 stats=294 trace=3455
+overhead loop (ns per ioctl) round 5: none=38 stats=293 trace=3482
+overhead loop (ns per ioctl) none: median=37 min=37 max=38 n=5
+overhead loop (ns per ioctl) stats: median=294 min=293 max=296 n=5
+overhead loop (ns per ioctl) trace: median=3455 min=3424 max=3483 n=5
+whole program: wall time of cuda_plain in microseconds
+overhead cuda_plain (wall us) round 1: none=1383844 stats=1377117 trace=1387061
+overhead cuda_plain (wall us) round 2: none=1377456 stats=1375986 trace=1380814
+overhead cuda_plain (wall us) round 3: none=1387978 stats=1377616 trace=1385629
+overhead cuda_plain (wall us) round 4: none=1376946 stats=1378273 trace=1388824
+overhead cuda_plain (wall us) round 5: none=1377622 stats=1383839 trace=1384605
+overhead cuda_plain (wall us) none: median=1377622 min=1376946 max=1387978 n=5
+overhead cuda_plain (wall us) stats: median=1377616 min=1375986 max=1383839 n=5
+overhead cuda_plain (wall us) trace: median=1385629 min=1380814 max=1388824 n=5
+--- statistics of one cuda_plain run
+$ env LD_LIBRARY_PATH=$WORK/nvlib:/usr/local/cuda/lib64: NVTRACE_STATS=$WORK/stats LD_PRELOAD=$WORK/libnvtrace.so $WORK/cuda_plain
+cuda_plain: OK n=4194304 mismatches=0
+--- statistics of one cuda_plain run: exit=0 wall_ms=1384
+busiest five by total time (of 102 kinds):
+nvstat 1 pid=N mode=native ioctls=414 ioctl_ns=101483693 samples=414 dropped=0
+K uvm 0x25 0x0 count=1 total_ns=48110609 p50_ns=48110609 p99_ns=48110609 max_ns=48110609
+K uvm 0x1b 0x0 count=16 total_ns=14183914 p50_ns=946197 p99_ns=1507451 max_ns=1507451
+K ctl 0x2b 0xc96f count=16 total_ns=10173654 p50_ns=590613 p99_ns=907558 max_ns=907558
+K ctl 0x2b 0x3e count=22 total_ns=5491570 p50_ns=5720 p99_ns=4410893 max_ns=4410893
+K ctl 0x2b 0xcec0 count=8 total_ns=2752471 p50_ns=287301 p99_ns=726596 max_ns=726596
+
+######## audit ########
+--- nv_trace_audit
+$ $BIN/nv_trace_audit --driver 580.95.05 --gvisor ./crates/rvisor-warden-gpu/tools/native_gpu_trace/gvisor_nvproxy_580.95.05.tsv --label nvidia-smi $TRACE_DIR/nvidia-smi.trace --label nvidia-smi-q $TRACE_DIR/nvidia-smi-q.trace --label nvidia-smi-csv $TRACE_DIR/nvidia-smi-csv.trace --label cuda_plain $TRACE_DIR/cuda_plain.trace --label cuda_uvm $TRACE_DIR/cuda_uvm.trace --label nvidia-smi-runsc $TRACE_DIR/nvidia-smi-runsc.trace --label nvidia-smi-q-runsc $TRACE_DIR/nvidia-smi-q-runsc.trace --label nvidia-smi-csv-runsc $TRACE_DIR/nvidia-smi-csv-runsc.trace --label cuda_plain-runsc $TRACE_DIR/cuda_plain-runsc.trace --label cuda_uvm-runsc $TRACE_DIR/cuda_uvm-runsc.trace
+==== nv_trace_audit: nvidia-smi ====
+driver 580.95.05 -> ABI profile R580 (same-branch fallback to 580.196.11 (unqualified))
+recorder layout tables: 580.196.11
+records=116 unparsed_lines=0 processes=1 ioctls_on_unknown_fd=0
+proxy: capabilities COMPUTE|UTILITY, 1 assigned GPU(s), object tree seeded from 9 native results
+device nodes:
+  nvidia-caps/*: native open ok=2 failed=0 adopted=0; proxy open: REJECTED before the driver: DeviceNotAssigned (a native trace carries host ids) x2
+  nvidia-uvm: native open ok=2 failed=0 adopted=0; proxy open: ok x2
+  nvidia0: native open ok=3 failed=0 adopted=0; proxy open: ok x3
+  nvidiactl: native open ok=2 failed=0 adopted=0; proxy open: ok x2
+ioctls: 95 (nvidia-uvm=3 nvidia0=4 nvidiactl=88)
+ioctl size source: _IOC_SIZE=92 guessed=1 layout_table=2; through the syscall(2) wrapper: 0; return value differs from native: 0
+verdicts: DENIED=55 handled=40
+worklist (59 distinct requests, first-seen order):
+    1. NV_ESC_CHECK_VERSION_STR (0xd2) [simple, 72 B] n=1 size=72 => handled x1
+    2. NV_ESC_SYS_PARAMS (0xd6) [simple, 8 B] n=1 size=8 => handled x1
+    3. NV_ESC_CARD_INFO (0xc8) [custom FrontendBytes] n=1 size=2304 => handled x1
+    4. RM_ALLOC class 0x0000 NV01_ROOT [custom RmAllocRootClient] n=1 size=48 params=0 => DENIED (no handler, id 0x0) x1
+    5. RM_CONTROL 0x00000214 NV0000_CTRL_CMD_GPU_GET_PROBED_IDS [simple, 384 B] n=2 size=32 params=384 => DENIED (no handler, id 0x214) x2
+    6. RM_CONTROL 0x0000021b NV0000_CTRL_CMD_GPU_GET_PCI_INFO [simple, 12 B] n=1 size=32 params=12 => DENIED (no handler, id 0x21b) x1
+    7. RM_CONTROL 0x00000279 NV0000_CTRL_CMD_GPU_QUERY_DRAIN_STATE [simple, 12 B] n=1 size=32 params=12 => DENIED (no handler, id 0x279) x1
+    8. RM_CONTROL 0x00000289 NV0000_CTRL_CMD_GPU_ASYNC_ATTACH_ID [simple, 4 B] n=1 size=32 params=4 => DENIED (no handler, id 0x289) x1
+    9. NV_ESC_WAIT_OPEN_COMPLETE (0xda) [simple, 8 B] n=1 size=8 => handled x1
+   10. RM_ALLOC class 0xc639 [not in ABI table] n=1 size=48 params=0 => DENIED (no handler, id 0xc639) x1
+   11. RM_ALLOC class 0xc640 [not in ABI table] n=1 size=48 params=0 => DENIED (no handler, id 0xc640) x1
+   12. UVM 0x30000001 UVM_INITIALIZE [custom UvmInitialize] n=1 size=16 => handled x1
+   13. UVM 0x4b UVM_MM_INITIALIZE [custom UvmMmInitialize] n=1 size=8 => handled x1
+   14. RM_CONTROL 0x00000215 NV0000_CTRL_CMD_GPU_ATTACH_IDS [simple, 132 B] n=1 size=32 params=132 => DENIED (no handler, id 0x215) x1
+   15. RM_CONTROL 0x00000202 NV0000_CTRL_CMD_GPU_GET_ID_INFO [custom RmControlHasEmbeddedPtr] n=4 size=32 params=40 => DENIED (no handler, id 0x202) x4
+   16. RM_CONTROL 0x00000201 NV0000_CTRL_CMD_GPU_GET_ATTACHED_IDS [simple, 128 B] n=2 size=32 params=128 => DENIED (no handler, id 0x201) x2
+   17. NV_ESC_REGISTER_FD (0xc9) [custom FrontendRegisterFd] n=2 size=4 => handled x2
+   18. NV_ESC_NUMA_INFO (0xd7) [custom FrontendNumaInfo] n=1 size=560 => DENIED (no handler, id 0xc23046d7) x1
+   19. RM_ALLOC class 0x0080 NV01_DEVICE_0 [custom RmAllocDevice] n=1 size=48 params=0 => DENIED (no handler, id 0x80) x1
+   20. RM_CONTROL 0x00800289 NV0080_CTRL_CMD_GPU_GET_VIRTUALIZATION_MODE [simple, 8 B] n=1 size=32 params=8 => handled x1
+   21. RM_ALLOC class 0x2080 NV20_SUBDEVICE_0 [custom RmAllocSubdevice] n=1 size=48 params=0 => DENIED (no handler, id 0x2080) x1
+   22. RM_CONTROL 0x20800406 NV2080_CTRL_CMD_TIMER_GET_GPU_CPU_TIME_CORRELATION_INFO [simple, 264 B] n=2 size=32 params=264 => handled x2
+   23. RM_CONTROL 0x20801701 NV2080_CTRL_CMD_MC_GET_ARCH_INFO [simple, 16 B] n=1 size=32 params=16 => handled x1
+   24. RM_CONTROL 0x2080014a NV2080_CTRL_CMD_GPU_GET_GID_INFO [simple, 268 B] n=1 size=32 params=268 => DENIED (no handler, id 0x2080014a) x1
+   25. RM_CONTROL 0x20800102 NV2080_CTRL_CMD_GPU_GET_INFO_V2 [simple, 564 B] n=5 size=32 params=564 => handled x5
+   26. RM_CONTROL 0x00000101 NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION [custom RmControlGetBuildVersion] n=1 size=32 params=40 => DENIED (no handler, id 0x101) x1
+   27. RM_CONTROL 0x20800110 NV2080_CTRL_CMD_GPU_GET_NAME_STRING [simple, 132 B] n=1 size=32 params=132 => handled x1
+   28. RM_CONTROL 0x20801802 NV2080_CTRL_CMD_BUS_GET_INFO [custom RmControlHasInfoList] n=1 size=32 params=16 => DENIED (no handler, id 0x20801802) x1
+   29. RM_CONTROL 0x20801801 NV2080_CTRL_CMD_BUS_GET_PCI_INFO [simple, 16 B] n=1 size=32 params=16 => handled x1
+   30. RM_CONTROL 0x00800288 NV0080_CTRL_CMD_GPU_QUERY_SW_STATE_PERSISTENCE [simple, 4 B] n=1 size=32 params=4 => handled x1
+   31. RM_CONTROL 0x0080028e [not in ABI table] n=1 size=32 params=1 => DENIED (no handler, id 0x80028e) x1
+   32. RM_CONTROL 0x00800294 [not in ABI table] n=1 size=32 params=4 => DENIED (no handler, id 0x800294) x1
+   33. RM_ALLOC class 0x2081 [not in ABI table] n=1 size=48 params=0 => DENIED (no handler, id 0x2081) x1
+   34. RM_CONTROL 0x20810108 [not in ABI table] n=1 size=32 params=992 => DENIED (no handler, id 0x20810108) x1
+   35. RM_ALLOC class 0x0073 [not in ABI table] n=1 size=48 params=0 => DENIED (no handler, id 0x73) x1
+   36. RM_CONTROL 0x00730102 [not in ABI table] n=2 size=32 params=12 => DENIED (no handler, id 0x730102) x2
+   37. RM_CONTROL 0x0073010c [not in ABI table] n=8 size=32 params=16 => DENIED (no handler, id 0x73010c) x8
+   38. RM_CONTROL 0x2080014b NV2080_CTRL_CMD_GPU_GET_INFOROM_OBJECT_VERSION [simple, 5 B] n=6 size=32 params=5 native_errno=0 native_status_nonzero=4 => handled x6
+   39. RM_CONTROL 0x20800157 NV2080_CTRL_CMD_GPU_QUERY_INFOROM_ECC_SUPPORT [simple, 0 B] n=1 size=32 params=0 native_errno=0 native_status_nonzero=1 => handled x1
+   40. RM_CONTROL 0x20801357 NV2080_CTRL_CMD_FB_QUERY_DRAM_ENCRYPTION_INFOROM_SUPPORT [simple, 4 B] n=1 size=32 params=4 => handled x1
+   41. RM_CONTROL 0x2080852e [not in ABI table] n=1 size=32 params=528 => DENIED (no handler, id 0x2080852e) x1
+   42. RM_CONTROL 0x2080852f [not in ABI table] n=1 size=32 params=776 => DENIED (no handler, id 0x2080852f) x1
+   43. RM_ALLOC class 0x00de RM_USER_SHARED_DATA [simple, 8 B] n=1 size=48 params=0 => DENIED (no handler, id 0xde) x1
+   44. RM_CONTROL 0x00000d01 NV0000_CTRL_CMD_CLIENT_GET_ADDR_SPACE_TYPE [simple, 12 B] n=1 size=32 params=12 => handled x1
+   45. NV_ESC_RM_MAP_MEMORY (0x4e) [custom RmMapMemory] n=1 size=56 => handled x1
+   46. RM_CONTROL 0x00de0001 [not in ABI table] n=3 size=32 params=8 => DENIED (no handler, id 0xde0001) x3
+   47. RM_CONTROL 0x2080a618 [not in ABI table] n=1 size=32 params=8620 => DENIED (no handler, id 0x2080a618) x1
+   48. RM_CONTROL 0x2080a612 [not in ABI table] n=1 size=32 params=11680 => DENIED (no handler, id 0x2080a612) x1
+   49. RM_CONTROL 0x20801303 NV2080_CTRL_CMD_FB_GET_INFO_V2 [simple, 1028 B] n=1 size=32 params=1028 => handled x1
+   50. RM_CONTROL 0x20809009 [not in ABI table] n=1 size=32 params=8 => DENIED (no handler, id 0x20809009) x1
+   51. RM_CONTROL 0x20809064 [not in ABI table] n=4 size=32 params=520 => DENIED (no handler, id 0x20809064) x4
+   52. RM_CONTROL 0x20800131 NV2080_CTRL_CMD_GPU_QUERY_COMPUTE_MODE_RULES [simple, 4 B] n=1 size=32 params=4 => handled x1
+   53. RM_CONTROL 0x00800292 NV0080_CTRL_CMD_GPU_GET_CLASSLIST_V2 [simple, 804 B] n=2 size=32 params=804 => handled x2
+   54. RM_CONTROL 0x2080018d NV2080_CTRL_CMD_GPU_GET_PIDS [simple, 3812 B] n=3 size=32 params=3812 => DENIED (no handler, id 0x2080018d) x3
+   55. RM_ALLOC class 0x208f [not in ABI table] n=1 size=48 params=0 => DENIED (no handler, id 0x208f) x1
+   56. RM_CONTROL 0x208f1105 [not in ABI table] n=1 size=32 params=8 => DENIED (no handler, id 0x208f1105) x1
+   57. UVM 0x30000002 UVM_DEINITIALIZE [custom UvmNoParams] n=1 size=1024 => handled x1
+   58. NV_ESC_RM_FREE (0x29) [custom RmFree] n=5 size=16 => handled x5
+   59. RM_CONTROL 0x00000216 NV0000_CTRL_CMD_GPU_DETACH_IDS [simple, 128 B] n=1 size=32 params=128 => DENIED (no handler, id 0x216) x1
+copy-out differences (proxy output vs driver output, handled calls):
+  NV_ESC_CARD_INFO (0xc8) [custom FrontendBytes]: block [14..17)[18..19)[20..21)[35..36)[45..46)[52..53) of 2304 B x1
+mmap on device nodes:
+  nvidiactl len=4096 prot=R flags=MAP_SHARED no address hint, offset 0; after RM_MAP_MEMORY on this fd (length differs); ok x1
+poll on device nodes:
+  none
+==== nv_trace_audit: nvidia-smi-q ====
+driver 580.95.05 -> ABI profile R580 (same-branch fallback to 580.196.11 (unqualified))
+recorder layout tables: 580.196.11
+records=199 unparsed_lines=0 processes=1 ioctls_on_unknown_fd=0
+proxy: capabilities COMPUTE|UTILITY, 1 assigned GPU(s), object tree seeded from 9 native results
+device nodes:
+  nvidia-caps/*: native open ok=2 failed=0 adopted=0; proxy open: REJECTED before the driver: DeviceNotAssigned (a native trace carries host ids) x2
+  nvidia-uvm: native open ok=2 failed=0 adopted=0; proxy open: ok x2
+  nvidia0: native open ok=3 failed=0 adopted=0; proxy open: ok x3
+  nvidiactl: native open ok=2 failed=0 adopted=0; proxy open: ok x2
+ioctls: 178 (nvidia-uvm=4 nvidia0=4 nvidiactl=170)
+ioctl size source: _IOC_SIZE=174 guessed=1 layout_table=3; through the syscall(2) wrapper: 0; return value differs from native: 0
+verdicts: DENIED=121 handled=57
+worklist (105 distinct requests, first-seen order):
+    1. NV_ESC_CHECK_VERSION_STR (0xd2) [simple, 72 B] n=1 size=72 => handled x1
+    2. NV_ESC_SYS_PARAMS (0xd6) [simple, 8 B] n=1 size=8 => handled x1
+    3. NV_ESC_CARD_INFO (0xc8) [custom FrontendBytes] n=1 size=2304 => handled x1
+    4. RM_ALLOC class 0x0000 NV01_ROOT [custom RmAllocRootClient] n=1 size=48 params=0 => DENIED (no handler, id 0x0) x1
+    5. RM_CONTROL 0x00000214 NV0000_CTRL_CMD_GPU_GET_PROBED_IDS [simple, 384 B] n=2 size=32 params=384 => DENIED (no handler, id 0x214) x2
+    6. RM_CONTROL 0x0000021b NV0000_CTRL_CMD_GPU_GET_PCI_INFO [simple, 12 B] n=1 size=32 params=12 => DENIED (no handler, id 0x21b) x1
+    7. RM_CONTROL 0x00000279 NV0000_CTRL_CMD_GPU_QUERY_DRAIN_STATE [simple, 12 B] n=1 size=32 params=12 => DENIED (no handler, id 0x279) x1
+    8. RM_CONTROL 0x00000289 NV0000_CTRL_CMD_GPU_ASYNC_ATTACH_ID [simple, 4 B] n=1 size=32 params=4 => DENIED (no handler, id 0x289) x1
+    9. NV_ESC_WAIT_OPEN_COMPLETE (0xda) [simple, 8 B] n=1 size=8 => handled x1
+   10. RM_ALLOC class 0xc639 [not in ABI table] n=1 size=48 params=0 => DENIED (no handler, id 0xc639) x1
+   11. RM_ALLOC class 0xc640 [not in ABI table] n=1 size=48 params=0 => DENIED (no handler, id 0xc640) x1
+   12. UVM 0x30000001 UVM_INITIALIZE [custom UvmInitialize] n=1 size=16 => handled x1
+   13. UVM 0x4b UVM_MM_INITIALIZE [custom UvmMmInitialize] n=1 size=8 => handled x1
+   14. RM_CONTROL 0x00000215 NV0000_CTRL_CMD_GPU_ATTACH_IDS [simple, 132 B] n=1 size=32 params=132 => DENIED (no handler, id 0x215) x1
+   15. RM_CONTROL 0x00000202 NV0000_CTRL_CMD_GPU_GET_ID_INFO [custom RmControlHasEmbeddedPtr] n=5 size=32 params=40 => DENIED (no handler, id 0x202) x5
+   16. RM_CONTROL 0x00000201 NV0000_CTRL_CMD_GPU_GET_ATTACHED_IDS [simple, 128 B] n=2 size=32 params=128 => DENIED (no handler, id 0x201) x2
+   17. NV_ESC_REGISTER_FD (0xc9) [custom FrontendRegisterFd] n=2 size=4 => handled x2
+   18. NV_ESC_NUMA_INFO (0xd7) [custom FrontendNumaInfo] n=1 size=560 => DENIED (no handler, id 0xc23046d7) x1
+   19. RM_ALLOC class 0x0080 NV01_DEVICE_0 [custom RmAllocDevice] n=1 size=48 params=0 => DENIED (no handler, id 0x80) x1
+   20. RM_CONTROL 0x00800289 NV0080_CTRL_CMD_GPU_GET_VIRTUALIZATION_MODE [simple, 8 B] n=1 size=32 params=8 => handled x1
+   21. RM_ALLOC class 0x2080 NV20_SUBDEVICE_0 [custom RmAllocSubdevice] n=1 size=48 params=0 => DENIED (no handler, id 0x2080) x1
+   22. RM_CONTROL 0x20800406 NV2080_CTRL_CMD_TIMER_GET_GPU_CPU_TIME_CORRELATION_INFO [simple, 264 B] n=2 size=32 params=264 => handled x2
+   23. RM_CONTROL 0x20801701 NV2080_CTRL_CMD_MC_GET_ARCH_INFO [simple, 16 B] n=1 size=32 params=16 => handled x1
+   24. RM_CONTROL 0x2080014a NV2080_CTRL_CMD_GPU_GET_GID_INFO [simple, 268 B] n=2 size=32 params=268 => DENIED (no handler, id 0x2080014a) x2
+   25. RM_CONTROL 0x00000101 NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION [custom RmControlGetBuildVersion] n=1 size=32 params=40 => DENIED (no handler, id 0x101) x1
+   26. RM_CONTROL 0x20800102 NV2080_CTRL_CMD_GPU_GET_INFO_V2 [simple, 564 B] n=9 size=32 params=564 => handled x9
+   27. RM_CONTROL 0x0080028e [not in ABI table] n=1 size=32 params=1 => DENIED (no handler, id 0x80028e) x1
+   28. RM_CONTROL 0x00800294 [not in ABI table] n=1 size=32 params=4 => DENIED (no handler, id 0x800294) x1
+   29. RM_ALLOC class 0x2081 [not in ABI table] n=1 size=48 params=0 => DENIED (no handler, id 0x2081) x1
+   30. RM_CONTROL 0x20810108 [not in ABI table] n=2 size=32 params=992 => DENIED (no handler, id 0x20810108) x2
+   31. RM_CONTROL 0x20801801 NV2080_CTRL_CMD_BUS_GET_PCI_INFO [simple, 16 B] n=1 size=32 params=16 => handled x1
+   32. RM_CONTROL 0x20801802 NV2080_CTRL_CMD_BUS_GET_INFO [custom RmControlHasInfoList] n=3 size=32 params=16 => DENIED (no handler, id 0x20801802) x3
+   33. RM_CONTROL 0x20800110 NV2080_CTRL_CMD_GPU_GET_NAME_STRING [simple, 132 B] n=1 size=32 params=132 => handled x1
+   34. RM_ALLOC class 0x0073 [not in ABI table] n=1 size=48 params=0 => DENIED (no handler, id 0x73) x1
+   35. RM_CONTROL 0x00730107 [not in ABI table] n=1 size=32 params=12 => DENIED (no handler, id 0x730107) x1
+   36. RM_CONTROL 0x00730108 [not in ABI table] n=1 size=32 params=16 => DENIED (no handler, id 0x730108) x1
+   37. RM_CONTROL 0x00730102 [not in ABI table] n=1 size=32 params=12 => DENIED (no handler, id 0x730102) x1
+   38. RM_CONTROL 0x0073010c [not in ABI table] n=4 size=32 params=16 => DENIED (no handler, id 0x73010c) x4
+   39. RM_CONTROL 0x00800288 NV0080_CTRL_CMD_GPU_QUERY_SW_STATE_PERSISTENCE [simple, 4 B] n=1 size=32 params=4 => handled x1
+   40. RM_CONTROL 0x00000205 NV0000_CTRL_CMD_GPU_GET_ID_INFO_V2 [simple, 32 B] n=1 size=32 params=32 => DENIED (no handler, id 0x205) x1
+   41. UVM 0x27 UVM_PAGEABLE_MEM_ACCESS [simple, 8 B] n=1 size=8 => handled x1
+   42. RM_CONTROL 0x00000b02 [not in ABI table] n=1 size=32 params=12 => DENIED (no handler, id 0xb02) x1
+   43. RM_CONTROL 0x2080013f NV2080_CTRL_CMD_GPU_GET_OEM_BOARD_INFO [simple, 136 B] n=3 size=32 params=136 => handled x3
+   44. RM_CONTROL 0x20800802 [not in ABI table] n=1 size=32 params=16 => DENIED (no handler, id 0x20800802) x1
+   45. RM_CONTROL 0x208001a4 [not in ABI table] n=1 size=32 params=16 => DENIED (no handler, id 0x208001a4) x1
+   46. RM_CONTROL 0x20803083 [not in ABI table] n=1 size=32 params=39 => DENIED (no handler, id 0x20803083) x1
+   47. RM_CONTROL 0x20800156 NV2080_CTRL_CMD_GPU_GET_INFOROM_IMAGE_VERSION [simple, 16 B] n=1 size=32 params=16 => handled x1
+   48. RM_CONTROL 0x2080014b NV2080_CTRL_CMD_GPU_GET_INFOROM_OBJECT_VERSION [simple, 5 B] n=6 size=32 params=5 native_errno=0 native_status_nonzero=4 => handled x6
+   49. RM_CONTROL 0x20800157 NV2080_CTRL_CMD_GPU_QUERY_INFOROM_ECC_SUPPORT [simple, 0 B] n=1 size=32 params=0 native_errno=0 native_status_nonzero=1 => handled x1
+   50. RM_CONTROL 0x20801357 NV2080_CTRL_CMD_FB_QUERY_DRAM_ENCRYPTION_INFOROM_SUPPORT [simple, 4 B] n=1 size=32 params=4 => handled x1
+   51. RM_CONTROL 0x00800292 NV0080_CTRL_CMD_GPU_GET_CLASSLIST_V2 [simple, 804 B] n=2 size=32 params=804 => handled x2
+   52. RM_ALLOC class 0x90e7 GF100_SUBDEVICE_INFOROM [simple, 0 B] n=1 size=48 params=0 => DENIED (no handler, id 0x90e7) x1
+   53. RM_CONTROL 0x90e70113 [not in ABI table] n=1 size=32 params=16 native_errno=0 native_status_nonzero=1 => DENIED (no handler, id 0x90e70113) x1
+   54. RM_CONTROL 0x2080182b NV2080_CTRL_CMD_BUS_GET_C2C_INFO [simple, 28 B] n=1 size=32 params=28 => handled x1
+   55. RM_CONTROL 0x208001b2 NV2080_CTRL_CMD_GPU_GET_RECOVERY_ACTION [simple, 4 B] n=1 size=32 params=4 => handled x1
+   56. RM_CONTROL 0x20803601 [not in ABI table] n=1 size=32 params=72 => DENIED (no handler, id 0x20803601) x1
+   57. RM_ALLOC class 0x00de RM_USER_SHARED_DATA [simple, 8 B] n=1 size=48 params=0 => DENIED (no handler, id 0xde) x1
+   58. RM_CONTROL 0x00000d01 NV0000_CTRL_CMD_CLIENT_GET_ADDR_SPACE_TYPE [simple, 12 B] n=1 size=32 params=12 => handled x1
+   59. NV_ESC_RM_MAP_MEMORY (0x4e) [custom RmMapMemory] n=1 size=56 => handled x1
+   60. RM_CONTROL 0x00de0001 [not in ABI table] n=6 size=32 params=8 => DENIED (no handler, id 0xde0001) x6
+   61. RM_CONTROL 0x20801813 [not in ABI table] n=2 size=32 params=76 => DENIED (no handler, id 0x20801813) x2
+   62. RM_CONTROL 0x20801819 [not in ABI table] n=4 size=32 params=32 => DENIED (no handler, id 0x20801819) x4
+   63. RM_CONTROL 0x20801829 [not in ABI table] n=1 size=32 params=12 => DENIED (no handler, id 0x20801829) x1
+   64. RM_CONTROL 0x20801830 [not in ABI table] n=1 size=32 params=4 => DENIED (no handler, id 0x20801830) x1
+   65. RM_CONTROL 0x2080852e [not in ABI table] n=1 size=32 params=528 => DENIED (no handler, id 0x2080852e) x1
+   66. RM_CONTROL 0x2080852f [not in ABI table] n=1 size=32 params=776 => DENIED (no handler, id 0x2080852f) x1
+   67. RM_CONTROL 0x2080a080 [not in ABI table] n=2 size=32 params=52 => DENIED (no handler, id 0x2080a080) x2
+   68. RM_CONTROL 0x20808546 [not in ABI table] n=17 size=32 params=24 native_errno=0 native_status_nonzero=15 => DENIED (no handler, id 0x20808546) x17
+   69. RM_CONTROL 0x20808542 [not in ABI table] n=1 size=32 params=504 => DENIED (no handler, id 0x20808542) x1
+   70. RM_CONTROL 0x20809038 [not in ABI table] n=1 size=32 params=4 native_errno=0 native_status_nonzero=1 => DENIED (no handler, id 0x20809038) x1
+   71. RM_CONTROL 0x20801303 NV2080_CTRL_CMD_FB_GET_INFO_V2 [simple, 1028 B] n=3 size=32 params=1028 => handled x3
+   72. RM_CONTROL 0x20800131 NV2080_CTRL_CMD_GPU_QUERY_COMPUTE_MODE_RULES [simple, 4 B] n=1 size=32 params=4 => handled x1
+   73. RM_CONTROL 0x20809009 [not in ABI table] n=1 size=32 params=8 => DENIED (no handler, id 0x20809009) x1
+   74. RM_CONTROL 0x20809064 [not in ABI table] n=4 size=32 params=520 => DENIED (no handler, id 0x20809064) x4
+   75. RM_CONTROL 0x2080016d [not in ABI table] n=1 size=32 params=12 => DENIED (no handler, id 0x2080016d) x1
+   76. RM_CONTROL 0x2080017b [not in ABI table] n=1 size=32 params=12 => DENIED (no handler, id 0x2080017b) x1
+   77. RM_CONTROL 0x20801355 [not in ABI table] n=1 size=32 params=4 => DENIED (no handler, id 0x20801355) x1
+   78. RM_CONTROL 0x20801358 NV2080_CTRL_CMD_FB_QUERY_DRAM_ENCRYPTION_STATUS [simple, 4 B] n=1 size=32 params=4 => handled x1
+   79. RM_CONTROL 0x20803401 NV2080_CTRL_CMD_ECC_GET_VOLATILE_COUNTS [simple, 40 B] n=1 size=32 params=40 => handled x1
+   80. RM_CONTROL 0x20803400 NV2080_CTRL_CMD_ECC_GET_CLIENT_EXPOSED_COUNTERS [simple, 96 B] n=1 size=32 params=96 native_errno=0 native_status_nonzero=1 => handled x1
+   81. RM_CONTROL 0x2080012f NV2080_CTRL_CMD_GPU_QUERY_ECC_STATUS [simple, 1464 B] n=1 size=32 params=1464 native_errno=0 native_status_nonzero=1 => handled x1
+   82. RM_CONTROL 0x20803404 [not in ABI table] n=1 size=32 params=2 => DENIED (no handler, id 0x20803404) x1
+   83. RM_CONTROL 0x20801322 [not in ABI table] n=1 size=32 params=2056 native_errno=0 native_status_nonzero=1 => DENIED (no handler, id 0x20801322) x1
+   84. RM_CONTROL 0x20801344 NV2080_CTRL_CMD_FB_GET_REMAPPED_ROWS [simple, 6152 B] n=1 size=32 params=6152 native_errno=0 native_status_nonzero=1 => handled x1
+   85. RM_CONTROL 0x2080852a [not in ABI table] n=3 size=32 params=1784 => DENIED (no handler, id 0x2080852a) x3
+   86. RM_CONTROL 0x2080852b [not in ABI table] n=1 size=32 params=2836 => DENIED (no handler, id 0x2080852b) x1
+   87. RM_CONTROL 0x2080852c [not in ABI table] n=2 size=32 params=1440 => DENIED (no handler, id 0x2080852c) x2
+   88. RM_CONTROL 0x20808536 [not in ABI table] n=1 size=32 params=1812 => DENIED (no handler, id 0x20808536) x1
+   89. RM_CONTROL 0x2080853a [not in ABI table] n=1 size=32 params=1456 => DENIED (no handler, id 0x2080853a) x1
+   90. RM_CONTROL 0x2080a618 [not in ABI table] n=1 size=32 params=8620 => DENIED (no handler, id 0x2080a618) x1
+   91. RM_CONTROL 0x2080a612 [not in ABI table] n=1 size=32 params=11680 => DENIED (no handler, id 0x2080a612) x1
+   92. RM_CONTROL 0x2080a63c [not in ABI table] n=1 size=32 params=16 native_errno=0 native_status_nonzero=1 => DENIED (no handler, id 0x2080a63c) x1
+   93. RM_CONTROL 0x2080a0f2 [not in ABI table] n=1 size=32 params=96 native_errno=0 native_status_nonzero=1 => DENIED (no handler, id 0x2080a0f2) x1
+   94. RM_CONTROL 0x2080a084 [not in ABI table] n=1 size=32 params=4 => DENIED (no handler, id 0x2080a084) x1
+   95. RM_CONTROL 0x2080a06e [not in ABI table] n=1 size=32 params=1 => DENIED (no handler, id 0x2080a06e) x1
+   96. RM_CONTROL 0x2080a0a7 [not in ABI table] n=1 size=32 params=14988 => DENIED (no handler, id 0x2080a0a7) x1
+   97. RM_CONTROL 0x2080a060 [not in ABI table] n=1 size=32 params=28 => DENIED (no handler, id 0x2080a060) x1
+   98. RM_CONTROL 0x20809019 [not in ABI table] n=1 size=32 params=10800 => DENIED (no handler, id 0x20809019) x1
+   99. RM_CONTROL 0x2080a0a8 [not in ABI table] n=4 size=32 params=19724 => DENIED (no handler, id 0x2080a0a8) x4
+  100. RM_CONTROL 0x2080a0a4 [not in ABI table] n=1 size=32 params=67396 => DENIED (no handler, id 0x2080a0a4) x1
+  101. RM_CONTROL 0x208001a3 [not in ABI table] n=1 size=32 params=56 => DENIED (no handler, id 0x208001a3) x1
+  102. RM_CONTROL 0x2080018d NV2080_CTRL_CMD_GPU_GET_PIDS [simple, 3812 B] n=3 size=32 params=3812 => DENIED (no handler, id 0x2080018d) x3
+  103. UVM 0x30000002 UVM_DEINITIALIZE [custom UvmNoParams] n=1 size=1024 => handled x1
+  104. NV_ESC_RM_FREE (0x29) [custom RmFree] n=4 size=16 => handled x4
+  105. RM_CONTROL 0x00000216 NV0000_CTRL_CMD_GPU_DETACH_IDS [simple, 128 B] n=1 size=32 params=128 => DENIED (no handler, id 0x216) x1
+copy-out differences (proxy output vs driver output, handled calls):
+  NV_ESC_CARD_INFO (0xc8) [custom FrontendBytes]: block [14..17)[18..19)[20..21)[35..36)[45..46)[52..53) of 2304 B x1
+mmap on device nodes:
+  nvidiactl len=4096 prot=R flags=MAP_SHARED no address hint, offset 0; after RM_MAP_MEMORY on this fd (length differs); ok x1
+poll on device nodes:
+  none
+==== nv_trace_audit: nvidia-smi-csv ====
+driver 580.95.05 -> ABI profile R580 (same-branch fallback to 580.196.11 (unqualified))
+recorder layout tables: 580.196.11
+records=76 unparsed_lines=0 processes=1 ioctls_on_unknown_fd=0
+proxy: capabilities COMPUTE|UTILITY, 1 assigned GPU(s), object tree seeded from 7 native results
+device nodes:
+  nvidia-caps/*: native open ok=2 failed=0 adopted=0; proxy open: REJECTED before the driver: DeviceNotAssigned (a native trace carries host ids) x2
+  nvidia-uvm: native open ok=2 failed=0 adopted=0; proxy open: ok x2
+  nvidia0: native open ok=3 failed=0 adopted=0; proxy open: ok x3
+  nvidiactl: native open ok=2 failed=0 adopted=0; proxy open: ok x2
+ioctls: 55 (nvidia-uvm=3 nvidia0=4 nvidiactl=48)
+ioctl size source: _IOC_SIZE=52 guessed=1 layout_table=2; through the syscall(2) wrapper: 0; return value differs from native: 0
+verdicts: DENIED=32 handled=23
+worklist (42 distinct requests, first-seen order):
+    1. NV_ESC_CHECK_VERSION_STR (0xd2) [simple, 72 B] n=1 size=72 => handled x1
+    2. NV_ESC_SYS_PARAMS (0xd6) [simple, 8 B] n=1 size=8 => handled x1
+    3. NV_ESC_CARD_INFO (0xc8) [custom FrontendBytes] n=1 size=2304 => handled x1
+    4. RM_ALLOC class 0x0000 NV01_ROOT [custom RmAllocRootClient] n=1 size=48 params=0 => DENIED (no handler, id 0x0) x1
+    5. RM_CONTROL 0x00000214 NV0000_CTRL_CMD_GPU_GET_PROBED_IDS [simple, 384 B] n=2 size=32 params=384 => DENIED (no handler, id 0x214) x2
+    6. RM_CONTROL 0x0000021b NV0000_CTRL_CMD_GPU_GET_PCI_INFO [simple, 12 B] n=1 size=32 params=12 => DENIED (no handler, id 0x21b) x1
+    7. RM_CONTROL 0x00000279 NV0000_CTRL_CMD_GPU_QUERY_DRAIN_STATE [simple, 12 B] n=1 size=32 params=12 => DENIED (no handler, id 0x279) x1
+    8. RM_CONTROL 0x00000289 NV0000_CTRL_CMD_GPU_ASYNC_ATTACH_ID [simple, 4 B] n=1 size=32 params=4 => DENIED (no handler, id 0x289) x1
+    9. NV_ESC_WAIT_OPEN_COMPLETE (0xda) [simple, 8 B] n=1 size=8 => handled x1
+   10. RM_ALLOC class 0xc639 [not in ABI table] n=1 size=48 params=0 => DENIED (no handler, id 0xc639) x1
+   11. RM_ALLOC class 0xc640 [not in ABI table] n=1 size=48 params=0 => DENIED (no handler, id 0xc640) x1
+   12. UVM 0x30000001 UVM_INITIALIZE [custom UvmInitialize] n=1 size=16 => handled x1
+   13. UVM 0x4b UVM_MM_INITIALIZE [custom UvmMmInitialize] n=1 size=8 => handled x1
+   14. RM_CONTROL 0x00000215 NV0000_CTRL_CMD_GPU_ATTACH_IDS [simple, 132 B] n=1 size=32 params=132 => DENIED (no handler, id 0x215) x1
+   15. RM_CONTROL 0x00000202 NV0000_CTRL_CMD_GPU_GET_ID_INFO [custom RmControlHasEmbeddedPtr] n=4 size=32 params=40 => DENIED (no handler, id 0x202) x4
+   16. RM_CONTROL 0x00000201 NV0000_CTRL_CMD_GPU_GET_ATTACHED_IDS [simple, 128 B] n=2 size=32 params=128 => DENIED (no handler, id 0x201) x2
+   17. NV_ESC_REGISTER_FD (0xc9) [custom FrontendRegisterFd] n=2 size=4 => handled x2
+   18. NV_ESC_NUMA_INFO (0xd7) [custom FrontendNumaInfo] n=1 size=560 => DENIED (no handler, id 0xc23046d7) x1
+   19. RM_ALLOC class 0x0080 NV01_DEVICE_0 [custom RmAllocDevice] n=1 size=48 params=0 => DENIED (no handler, id 0x80) x1
+   20. RM_CONTROL 0x00800289 NV0080_CTRL_CMD_GPU_GET_VIRTUALIZATION_MODE [simple, 8 B] n=1 size=32 params=8 => handled x1
+   21. RM_ALLOC class 0x2080 NV20_SUBDEVICE_0 [custom RmAllocSubdevice] n=1 size=48 params=0 => DENIED (no handler, id 0x2080) x1
+   22. RM_CONTROL 0x20800406 NV2080_CTRL_CMD_TIMER_GET_GPU_CPU_TIME_CORRELATION_INFO [simple, 264 B] n=2 size=32 params=264 => handled x2
+   23. RM_CONTROL 0x20801701 NV2080_CTRL_CMD_MC_GET_ARCH_INFO [simple, 16 B] n=1 size=32 params=16 => handled x1
+   24. RM_CONTROL 0x2080014a NV2080_CTRL_CMD_GPU_GET_GID_INFO [simple, 268 B] n=1 size=32 params=268 => DENIED (no handler, id 0x2080014a) x1
+   25. RM_CONTROL 0x20800110 NV2080_CTRL_CMD_GPU_GET_NAME_STRING [simple, 132 B] n=1 size=32 params=132 => handled x1
+   26. RM_CONTROL 0x00000101 NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION [custom RmControlGetBuildVersion] n=1 size=32 params=40 => DENIED (no handler, id 0x101) x1
+   27. RM_CONTROL 0x20801303 NV2080_CTRL_CMD_FB_GET_INFO_V2 [simple, 1028 B] n=2 size=32 params=1028 => handled x2
+   28. RM_CONTROL 0x20800102 NV2080_CTRL_CMD_GPU_GET_INFO_V2 [simple, 564 B] n=1 size=32 params=564 => handled x1
+   29. RM_CONTROL 0x0080028e [not in ABI table] n=1 size=32 params=1 => DENIED (no handler, id 0x80028e) x1
+   30. RM_CONTROL 0x00800294 [not in ABI table] n=1 size=32 params=4 => DENIED (no handler, id 0x800294) x1
+   31. RM_ALLOC class 0x2081 [not in ABI table] n=1 size=48 params=0 => DENIED (no handler, id 0x2081) x1
+   32. RM_CONTROL 0x20810108 [not in ABI table] n=1 size=32 params=992 => DENIED (no handler, id 0x20810108) x1
+   33. RM_CONTROL 0x20801801 NV2080_CTRL_CMD_BUS_GET_PCI_INFO [simple, 16 B] n=1 size=32 params=16 => handled x1
+   34. RM_ALLOC class 0x00de RM_USER_SHARED_DATA [simple, 8 B] n=1 size=48 params=0 => DENIED (no handler, id 0xde) x1
+   35. RM_CONTROL 0x00000d01 NV0000_CTRL_CMD_CLIENT_GET_ADDR_SPACE_TYPE [simple, 12 B] n=1 size=32 params=12 => handled x1
+   36. NV_ESC_RM_MAP_MEMORY (0x4e) [custom RmMapMemory] n=1 size=56 => handled x1
+   37. RM_CONTROL 0x00de0001 [not in ABI table] n=1 size=32 params=8 => DENIED (no handler, id 0xde0001) x1
+   38. RM_CONTROL 0x20809009 [not in ABI table] n=1 size=32 params=8 => DENIED (no handler, id 0x20809009) x1
+   39. RM_CONTROL 0x20809064 [not in ABI table] n=4 size=32 params=520 => DENIED (no handler, id 0x20809064) x4
+   40. UVM 0x30000002 UVM_DEINITIALIZE [custom UvmNoParams] n=1 size=1024 => handled x1
+   41. NV_ESC_RM_FREE (0x29) [custom RmFree] n=3 size=16 => handled x3
+   42. RM_CONTROL 0x00000216 NV0000_CTRL_CMD_GPU_DETACH_IDS [simple, 128 B] n=1 size=32 params=128 => DENIED (no handler, id 0x216) x1
+copy-out differences (proxy output vs driver output, handled calls):
+  NV_ESC_CARD_INFO (0xc8) [custom FrontendBytes]: block [14..17)[18..19)[20..21)[35..36)[45..46)[52..53) of 2304 B x1
+mmap on device nodes:
+  nvidiactl len=4096 prot=R flags=MAP_SHARED no address hint, offset 0; after RM_MAP_MEMORY on this fd (length differs); ok x1
+poll on device nodes:
+  none
+==== nv_trace_audit: cuda_plain ====
+driver 580.95.05 -> ABI profile R580 (same-branch fallback to 580.196.11 (unqualified))
+recorder layout tables: 580.196.11
+records=526 unparsed_lines=0 processes=1 ioctls_on_unknown_fd=0
+proxy: capabilities COMPUTE|UTILITY, 1 assigned GPU(s), object tree seeded from 97 native results
+device nodes:
+  nvidia-uvm: native open ok=2 failed=0 adopted=0; proxy open: ok x2
+  nvidia0: native open ok=14 failed=0 adopted=0; proxy open: ok x14
+  nvidiactl: native open ok=25 failed=0 adopted=0; proxy open: ok x25
+ioctls: 414 (nvidia-uvm=90 nvidia0=30 nvidiactl=294)
+ioctl size source: _IOC_SIZE=324 layout_table=90; through the syscall(2) wrapper: 0; return value differs from native: 0
+verdicts: DENIED=249 REJECTED=1 handled=164
+worklist (102 distinct requests, first-seen order):
+    1. NV_ESC_SYS_PARAMS (0xd6) [simple, 8 B] n=2 size=8 => handled x2
+    2. NV_ESC_CARD_INFO (0xc8) [custom FrontendBytes] n=2 size=2304 => handled x2
+    3. RM_ALLOC class 0x0000 NV01_ROOT [custom RmAllocRootClient] n=2 size=48 params=0 => DENIED (no handler, id 0x0) x2
+    4. RM_CONTROL 0x00000101 NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION [custom RmControlGetBuildVersion] n=1 size=32 params=40 => DENIED (no handler, id 0x101) x1
+    5. NV_ESC_RM_FREE (0x29) [custom RmFree] n=3 size=16 => REJECTED after the driver: ValidationFailed: unknown RM object (N, N) [object the trace never shows created] x1; handled x2
+    6. RM_CONTROL 0x00000d04 NV0000_CTRL_CMD_CLIENT_SET_INHERITED_SHARE_POLICY [simple, 12 B] n=2 size=32 params=12 => DENIED (no handler, id 0xd04) x2
+    7. RM_ALLOC class 0xcb33 NV_CONFIDENTIAL_COMPUTE [simple, 4 B] n=1 size=48 params=0 => DENIED (no handler, id 0xcb33) x1
+    8. RM_CONTROL 0x000001f0 NV0000_CTRL_CMD_SYSTEM_GET_FEATURES [simple, 4 B] n=1 size=32 params=4 => handled x1
+    9. UVM 0x30000001 UVM_INITIALIZE [custom UvmInitialize] n=1 size=16 => handled x1
+   10. UVM 0x4b UVM_MM_INITIALIZE [custom UvmMmInitialize] n=1 size=8 => handled x1
+   11. UVM 0x27 UVM_PAGEABLE_MEM_ACCESS [simple, 8 B] n=1 size=8 => handled x1
+   12. RM_CONTROL 0x00000214 NV0000_CTRL_CMD_GPU_GET_PROBED_IDS [simple, 384 B] n=1 size=32 params=384 => DENIED (no handler, id 0x214) x1
+   13. RM_CONTROL 0x00000a04 NV0000_CTRL_CMD_SYNC_GPU_BOOST_GROUP_INFO [simple, 2244 B] n=1 size=32 params=2244 => DENIED (no handler, id 0xa04) x1
+   14. RM_CONTROL 0x00000215 NV0000_CTRL_CMD_GPU_ATTACH_IDS [simple, 132 B] n=1 size=32 params=132 => DENIED (no handler, id 0x215) x1
+   15. RM_CONTROL 0xcb330101 NV_CONF_COMPUTE_CTRL_CMD_SYSTEM_GET_CAPABILITIES [simple, 6 B] n=1 size=32 params=6 => handled x1
+   16. RM_CONTROL 0x00000288 NV0000_CTRL_CMD_GPU_GET_ACTIVE_DEVICE_IDS [simple, 3076 B] n=1 size=32 params=3076 => DENIED (no handler, id 0x288) x1
+   17. RM_CONTROL 0x00000205 NV0000_CTRL_CMD_GPU_GET_ID_INFO_V2 [simple, 32 B] n=1 size=32 params=32 => DENIED (no handler, id 0x205) x1
+   18. RM_CONTROL 0x00000201 NV0000_CTRL_CMD_GPU_GET_ATTACHED_IDS [simple, 128 B] n=2 size=32 params=128 => DENIED (no handler, id 0x201) x2
+   19. RM_CONTROL 0x00000202 NV0000_CTRL_CMD_GPU_GET_ID_INFO [custom RmControlHasEmbeddedPtr] n=3 size=32 params=40 => DENIED (no handler, id 0x202) x3
+   20. NV_ESC_REGISTER_FD (0xc9) [custom FrontendRegisterFd] n=10 size=4 => handled x10
+   21. NV_ESC_NUMA_INFO (0xd7) [custom FrontendNumaInfo] n=1 size=560 => DENIED (no handler, id 0xc23046d7) x1
+   22. RM_ALLOC class 0x0080 NV01_DEVICE_0 [custom RmAllocDevice] n=1 size=48 params=0 => DENIED (no handler, id 0x80) x1
+   23. RM_CONTROL 0x00801402 NV0080_CTRL_CMD_HOST_GET_CAPS_V2 [simple, 3 B] n=1 size=32 params=3 => handled x1
+   24. RM_CONTROL 0x00800292 NV0080_CTRL_CMD_GPU_GET_CLASSLIST_V2 [simple, 804 B] n=1 size=32 params=804 => handled x1
+   25. RM_CONTROL 0x00800280 NV0080_CTRL_CMD_GPU_GET_NUM_SUBDEVICES [simple, 4 B] n=1 size=32 params=4 => handled x1
+   26. RM_ALLOC class 0x2080 NV20_SUBDEVICE_0 [custom RmAllocSubdevice] n=1 size=48 params=0 => DENIED (no handler, id 0x2080) x1
+   27. RM_CONTROL 0x20801303 NV2080_CTRL_CMD_FB_GET_INFO_V2 [simple, 1028 B] n=5 size=32 params=1028 => handled x5
+   28. RM_ALLOC class 0x2081 [not in ABI table] n=1 size=48 params=0 => DENIED (no handler, id 0x2081) x1
+   29. RM_CONTROL 0x2080014a NV2080_CTRL_CMD_GPU_GET_GID_INFO [simple, 268 B] n=2 size=32 params=268 => DENIED (no handler, id 0x2080014a) x2
+   30. RM_CONTROL 0x00800289 NV0080_CTRL_CMD_GPU_GET_VIRTUALIZATION_MODE [simple, 8 B] n=1 size=32 params=8 => handled x1
+   31. RM_CONTROL 0x20810108 [not in ABI table] n=1 size=32 params=992 => DENIED (no handler, id 0x20810108) x1
+   32. RM_CONTROL 0x20800102 NV2080_CTRL_CMD_GPU_GET_INFO_V2 [simple, 564 B] n=1 size=32 params=564 => handled x1
+   33. RM_CONTROL 0x20801701 NV2080_CTRL_CMD_MC_GET_ARCH_INFO [simple, 16 B] n=1 size=32 params=16 => handled x1
+   34. RM_CONTROL 0x20801823 NV2080_CTRL_CMD_BUS_GET_INFO_V2 [simple, 420 B] n=2 size=32 params=420 => handled x2
+   35. RM_CONTROL 0x20801801 NV2080_CTRL_CMD_BUS_GET_PCI_INFO [simple, 16 B] n=1 size=32 params=16 => handled x1
+   36. RM_CONTROL 0x20801803 NV2080_CTRL_CMD_BUS_GET_PCI_BAR_INFO [simple, 200 B] n=1 size=32 params=200 => handled x1
+   37. RM_CONTROL 0x2080182a NV2080_CTRL_CMD_BUS_GET_PCIE_SUPPORTED_GPU_ATOMICS [simple, 112 B] n=1 size=32 params=112 => handled x1
+   38. RM_CONTROL 0x2080012f NV2080_CTRL_CMD_GPU_QUERY_ECC_STATUS [simple, 1464 B] n=1 size=32 params=1464 native_errno=0 native_status_nonzero=1 => handled x1
+   39. RM_CONTROL 0x20800170 NV2080_CTRL_CMD_GPU_GET_ENGINES_V2 [simple, 340 B] n=1 size=32 params=340 => handled x1
+   40. RM_CONTROL 0x20800119 NV2080_CTRL_CMD_GPU_GET_SIMULATION_INFO [simple, 4 B] n=1 size=32 params=4 => handled x1
+   41. RM_CONTROL 0x0000027b NV0000_CTRL_CMD_GPU_GET_MEMOP_ENABLE [simple, 4 B] n=1 size=32 params=4 => handled x1
+   42. RM_CONTROL 0x208001a3 [not in ABI table] n=1 size=32 params=56 => DENIED (no handler, id 0x208001a3) x1
+   43. NV_ESC_ALLOC_OS_EVENT (0xce) [custom FrontendHasFd] n=8 size=16 => handled x8
+   44. RM_CONTROL 0x20801201 NV2080_CTRL_CMD_GR_GET_INFO [custom RmControlHasInfoList] n=1 size=32 params=32 => DENIED (no handler, id 0x20801201) x1
+   45. RM_CONTROL 0x2080122a NV2080_CTRL_CMD_GR_GET_GPC_MASK [simple, 24 B] n=1 size=32 params=24 => handled x1
+   46. RM_CONTROL 0x2080122b NV2080_CTRL_CMD_GR_GET_TPC_MASK [simple, 24 B] n=11 size=32 params=24 => handled x11
+   47. RM_CONTROL 0x20801227 NV2080_CTRL_CMD_GR_GET_CAPS_V2 [simple, 48 B] n=1 size=32 params=48 => handled x1
+   48. RM_CONTROL 0x20802a0a NV2080_CTRL_CMD_CE_GET_ALL_CAPS [simple, 136 B] n=1 size=32 params=136 => handled x1
+   49. RM_CONTROL 0x20801230 [not in ABI table] n=1 size=32 params=32 => DENIED (no handler, id 0x20801230) x1
+   50. RM_CONTROL 0x2080121b NV2080_CTRL_CMD_GR_GET_GLOBAL_SM_ORDER [simple, 9240 B] n=1 size=32 params=9240 => handled x1
+   51. RM_CONTROL 0x20803801 [not in ABI table] n=1 size=32 params=1928 => DENIED (no handler, id 0x20803801) x1
+   52. RM_CONTROL 0x00801307 NV0080_CTRL_CMD_FB_GET_CAPS_V2 [simple, 3 B] n=1 size=32 params=3 => handled x1
+   53. RM_ALLOC class 0xc661 HOPPER_USERMODE_A [simple, 2 B] n=2 size=48 params=0 => DENIED (no handler, id 0xc661) x2
+   54. RM_CONTROL 0x00000d01 NV0000_CTRL_CMD_CLIENT_GET_ADDR_SPACE_TYPE [simple, 12 B] n=26 size=32 params=12 => handled x26
+   55. NV_ESC_RM_MAP_MEMORY (0x4e) [custom RmMapMemory] n=26 size=56 => handled x26
+   56. NV_ESC_RM_UPDATE_DEVICE_MAPPING_INFO (0x5e) [custom RmUpdateDeviceMappingInfo] n=2 size=40 => DENIED (no handler, id 0xc028465e) x2
+   57. RM_ALLOC class 0x00de RM_USER_SHARED_DATA [simple, 8 B] n=1 size=48 params=0 => DENIED (no handler, id 0xde) x1
+   58. RM_CONTROL 0x20803601 [not in ABI table] n=2 size=32 params=72 => DENIED (no handler, id 0x20803601) x2
+   59. RM_ALLOC class 0x90f1 FERMI_VASPACE_A [custom RmAllocVaspace] n=2 size=48 params=0 => DENIED (no handler, id 0x90f1) x2
+   60. RM_CONTROL 0x20800111 NV2080_CTRL_CMD_GPU_GET_SHORT_NAME_STRING [simple, 64 B] n=1 size=32 params=64 => handled x1
+   61. RM_CONTROL 0x20800110 NV2080_CTRL_CMD_GPU_GET_NAME_STRING [simple, 132 B] n=2 size=32 params=132 => handled x2
+   62. RM_CONTROL 0x20800131 NV2080_CTRL_CMD_GPU_QUERY_COMPUTE_MODE_RULES [simple, 4 B] n=1 size=32 params=4 => handled x1
+   63. RM_CONTROL 0x20808159 [not in ABI table] n=1 size=32 params=332 => DENIED (no handler, id 0x20808159) x1
+   64. RM_CONTROL 0x2080220c [not in ABI table] n=1 size=32 params=0 => DENIED (no handler, id 0x2080220c) x1
+   65. RM_CONTROL 0x20802210 [not in ABI table] n=1 size=32 params=0 => DENIED (no handler, id 0x20802210) x1
+   66. RM_CONTROL 0x0000013a NV0000_CTRL_CMD_SYSTEM_GET_P2P_CAPS_MATRIX [simple, 1352 B] n=1 size=32 params=1352 => DENIED (no handler, id 0x13a) x1
+   67. RM_CONTROL 0x20808162 [not in ABI table] n=1 size=32 params=1 => DENIED (no handler, id 0x20808162) x1
+   68. RM_CONTROL 0x2080182b NV2080_CTRL_CMD_BUS_GET_C2C_INFO [simple, 28 B] n=1 size=32 params=28 => handled x1
+   69. RM_CONTROL 0x20803002 NV2080_CTRL_CMD_NVLINK_GET_NVLINK_STATUS [simple, 13344 B] n=1 size=32 params=13344 => DENIED (no handler, id 0x20803002) x1
+   70. UVM 0x25 UVM_REGISTER_GPU [custom UvmHasFrontendFd] n=1 size=40 => handled x1
+   71. UVM 0x46 UVM_PAGEABLE_MEM_ACCESS_ON_GPU [simple, 24 B] n=1 size=24 => DENIED (capability 0x8 not granted) x1
+   72. UVM 0x17 UVM_CREATE_RANGE_GROUP [simple, 16 B] n=8 size=16 => DENIED (no handler, id 0x17) x8
+   73. RM_ALLOC class 0x50a0 NV50_MEMORY_VIRTUAL [custom RmAllocMemoryParams] n=1 size=48 params=0 => DENIED (no handler, id 0x50a0) x1
+   74. RM_CONTROL 0x2080200a NV2080_CTRL_CMD_PERF_BOOST [simple, 8 B] n=1 size=32 params=8 => handled x1
+   75. RM_CONTROL 0x20800145 [not in ABI table] n=1 size=32 params=0 => DENIED (no handler, id 0x20800145) x1
+   76. UVM 0x19 UVM_REGISTER_GPU_VASPACE [custom UvmHasFrontendFd] n=1 size=32 => handled x1
+   77. RM_ALLOC class 0x0040 NV01_MEMORY_LOCAL_USER [custom RmAllocMemoryParams] n=18 size=48 params=0 => DENIED (no handler, id 0x40) x18
+   78. UVM 0x49 UVM_CREATE_EXTERNAL_RANGE [simple, 24 B] n=28 size=24 => DENIED (no handler, id 0x49) x28
+   79. UVM 0x21 UVM_MAP_EXTERNAL_ALLOCATION [custom UvmHasFrontendFd] n=28 size=9264 => DENIED (no handler, id 0x21) x28
+   80. RM_ALLOC class 0xa06c KEPLER_CHANNEL_GROUP_A [custom RmAllocChannelGroup] n=3 size=48 params=0 => DENIED (no handler, id 0xa06c) x3
+   81. RM_ALLOC class 0x9067 FERMI_CONTEXT_SHARE_A [custom RmAllocContextShare] n=1 size=48 params=0 => DENIED (no handler, id 0x9067) x1
+   82. RM_ALLOC class 0x003e NV01_MEMORY_SYSTEM [custom RmAllocMemoryParams] n=22 size=48 params=0 => DENIED (no handler, id 0x3e) x22
+   83. RM_ALLOC class 0xc96f BLACKWELL_CHANNEL_GPFIFO_A [custom RmAllocChannelGpfifo] n=16 size=48 params=0 => DENIED (no handler, id 0xc96f) x16
+   84. RM_CONTROL 0x0080170d NV0080_CTRL_CMD_FIFO_GET_CHANNELLIST [custom RmControlHasEmbeddedPtr] n=16 size=32 params=24 => DENIED (no handler, id 0x80170d) x16
+   85. RM_ALLOC class 0xcec0 BLACKWELL_COMPUTE_B [simple, 16 B] n=8 size=48 params=0 => DENIED (no handler, id 0xcec0) x8
+   86. RM_CONTROL 0x906f0101 [not in ABI table] n=20 size=32 params=16 => DENIED (no handler, id 0x906f0101) x20
+   87. RM_ALLOC class 0xcab5 BLACKWELL_DMA_COPY_B [simple, 8 B] n=12 size=48 params=0 => DENIED (no handler, id 0xcab5) x12
+   88. RM_CONTROL 0xc36f0108 NVC36F_CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN [simple, 4 B] n=16 size=32 params=4 => handled x16
+   89. RM_CONTROL 0x20801218 NV2080_CTRL_CMD_GR_GET_CTX_BUFFER_SIZE [simple, 16 B] n=8 size=32 params=16 => handled x8
+   90. UVM 0x1b UVM_REGISTER_CHANNEL [custom UvmHasFrontendFd] n=16 size=56 => DENIED (no handler, id 0x1b) x16
+   91. RM_CONTROL 0xa06c0101 NVA06C_CTRL_CMD_GPFIFO_SCHEDULE [simple, 3 B] n=3 size=32 params=3 => handled x3
+   92. RM_ALLOC class 0x0079 NV01_EVENT_OS_EVENT [custom RmAllocEventOsEvent] n=7 size=48 params=0 => handled x7
+   93. UVM 0x44 UVM_ALLOC_SEMAPHORE_POOL [simple, 9248 B] n=1 size=9248 => DENIED (no handler, id 0x44) x1
+   94. UVM 0x48 UVM_VALIDATE_VA_RANGE [simple, 24 B] n=1 size=24 => handled x1
+   95. RM_ALLOC_MEMORY class 0x0071 n=4 size=56 => DENIED (no handler, id 0x71) x4
+   96. UVM 0x41 UVM_MAP_DYNAMIC_PARALLELISM_REGION [simple, 40 B] n=1 size=40 => DENIED (no handler, id 0x41) x1
+   97. RM_ALLOC class 0x83de GT200_DEBUGGER [simple, 12 B] n=1 size=48 params=0 => DENIED (no handler, id 0x83de) x1
+   98. RM_CONTROL 0x83de0309 [not in ABI table] n=1 size=32 params=4 => DENIED (no handler, id 0x83de0309) x1
+   99. RM_CONTROL 0x20801210 NV2080_CTRL_CMD_GR_SET_CTXSW_PREEMPTION_MODE [simple, 32 B] n=1 size=32 params=32 => handled x1
+  100. RM_CONTROL 0xa06c0103 NVA06C_CTRL_CMD_SET_TIMESLICE [simple, 8 B] n=1 size=32 params=8 => handled x1
+  101. RM_CONTROL 0x00801909 NV0080_CTRL_CMD_PERF_CUDA_LIMIT_SET_CONTROL [simple, 1 B] n=1 size=32 params=1 => handled x1
+  102. UVM 0x22 UVM_FREE [simple, 24 B] n=1 size=24 => handled x1
+copy-out differences (proxy output vs driver output, handled calls):
+  NV_ESC_CARD_INFO (0xc8) [custom FrontendBytes]: block [14..17)[18..19)[20..21)[35..36)[45..46)[52..53) of 2304 B x2
+  RM_ALLOC class 0x0079 NV01_EVENT_OS_EVENT [custom RmAllocEventOsEvent]: nested [16..20) of 24 B x7
+mmap on device nodes:
+  nvidia-uvm len=2097152 prot=RW flags=MAP_SHARED|MAP_FIXED offset == address; no RM_MAP_MEMORY pending on this fd; ok x1
+  nvidia0 len=2097152 prot=RW flags=MAP_SHARED|MAP_FIXED address hint, offset != address; after RM_MAP_MEMORY on this fd (same length); ok x1
+  nvidia0 len=65536 prot=W flags=MAP_SHARED no address hint, offset 0; after RM_MAP_MEMORY on this fd (same length); ok x2
+  nvidiactl len=2097152 prot=RW flags=MAP_SHARED|MAP_FIXED address hint, offset != address; after RM_MAP_MEMORY on this fd (same length); ok x4
+  nvidiactl len=4096 prot=R flags=MAP_SHARED no address hint, offset 0; after RM_MAP_MEMORY on this fd (length differs); ok x1
+  nvidiactl len=4096 prot=RW flags=MAP_SHARED|MAP_FIXED address hint, offset != address; after RM_MAP_MEMORY on this fd (same length); ok x16
+  nvidiactl len=41943040 prot=RW flags=MAP_SHARED|MAP_FIXED address hint, offset != address; after RM_MAP_MEMORY on this fd (same length); ok x1
+  nvidiactl len=6209536 prot=RW flags=MAP_SHARED|MAP_FIXED address hint, offset != address; after RM_MAP_MEMORY on this fd (length differs); ok x1
+poll on device nodes:
+  poll nvidia0 with other descriptors events=0x1 blocking (timeout 1..10 ms): other descriptor ready x3
+  poll nvidia0 with other descriptors events=0x1 blocking (timeout 1..10 ms): timed out x1
+  poll nvidia0 with other descriptors events=0x1 blocking (timeout 11..100 ms): other descriptor ready x5
+==== nv_trace_audit: cuda_uvm ====
+driver 580.95.05 -> ABI profile R580 (same-branch fallback to 580.196.11 (unqualified))
+recorder layout tables: 580.196.11
+records=530 unparsed_lines=0 processes=1 ioctls_on_unknown_fd=0
+proxy: capabilities COMPUTE|UTILITY, 1 assigned GPU(s), object tree seeded from 96 native results
+device nodes:
+  nvidia-uvm: native open ok=2 failed=0 adopted=0; proxy open: ok x2
+  nvidia0: native open ok=14 failed=0 adopted=0; proxy open: ok x14
+  nvidiactl: native open ok=25 failed=0 adopted=0; proxy open: ok x25
+ioctls: 416 (nvidia-uvm=94 nvidia0=30 nvidiactl=292)
+ioctl size source: _IOC_SIZE=322 layout_table=94; through the syscall(2) wrapper: 0; return value differs from native: 0
+verdicts: DENIED=249 REJECTED=1 handled=166
+worklist (105 distinct requests, first-seen order):
+    1. NV_ESC_SYS_PARAMS (0xd6) [simple, 8 B] n=2 size=8 => handled x2
+    2. NV_ESC_CARD_INFO (0xc8) [custom FrontendBytes] n=2 size=2304 => handled x2
+    3. RM_ALLOC class 0x0000 NV01_ROOT [custom RmAllocRootClient] n=2 size=48 params=0 => DENIED (no handler, id 0x0) x2
+    4. RM_CONTROL 0x00000101 NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION [custom RmControlGetBuildVersion] n=1 size=32 params=40 => DENIED (no handler, id 0x101) x1
+    5. NV_ESC_RM_FREE (0x29) [custom RmFree] n=2 size=16 => REJECTED after the driver: ValidationFailed: unknown RM object (N, N) [object the trace never shows created] x1; handled x1
+    6. RM_CONTROL 0x00000d04 NV0000_CTRL_CMD_CLIENT_SET_INHERITED_SHARE_POLICY [simple, 12 B] n=2 size=32 params=12 => DENIED (no handler, id 0xd04) x2
+    7. RM_ALLOC class 0xcb33 NV_CONFIDENTIAL_COMPUTE [simple, 4 B] n=1 size=48 params=0 => DENIED (no handler, id 0xcb33) x1
+    8. RM_CONTROL 0x000001f0 NV0000_CTRL_CMD_SYSTEM_GET_FEATURES [simple, 4 B] n=1 size=32 params=4 => handled x1
+    9. UVM 0x30000001 UVM_INITIALIZE [custom UvmInitialize] n=1 size=16 => handled x1
+   10. UVM 0x4b UVM_MM_INITIALIZE [custom UvmMmInitialize] n=1 size=8 => handled x1
+   11. UVM 0x27 UVM_PAGEABLE_MEM_ACCESS [simple, 8 B] n=1 size=8 => handled x1
+   12. RM_CONTROL 0x00000214 NV0000_CTRL_CMD_GPU_GET_PROBED_IDS [simple, 384 B] n=1 size=32 params=384 => DENIED (no handler, id 0x214) x1
+   13. RM_CONTROL 0x00000a04 NV0000_CTRL_CMD_SYNC_GPU_BOOST_GROUP_INFO [simple, 2244 B] n=1 size=32 params=2244 => DENIED (no handler, id 0xa04) x1
+   14. RM_CONTROL 0x00000215 NV0000_CTRL_CMD_GPU_ATTACH_IDS [simple, 132 B] n=1 size=32 params=132 => DENIED (no handler, id 0x215) x1
+   15. RM_CONTROL 0xcb330101 NV_CONF_COMPUTE_CTRL_CMD_SYSTEM_GET_CAPABILITIES [simple, 6 B] n=1 size=32 params=6 => handled x1
+   16. RM_CONTROL 0x00000288 NV0000_CTRL_CMD_GPU_GET_ACTIVE_DEVICE_IDS [simple, 3076 B] n=1 size=32 params=3076 => DENIED (no handler, id 0x288) x1
+   17. RM_CONTROL 0x00000205 NV0000_CTRL_CMD_GPU_GET_ID_INFO_V2 [simple, 32 B] n=1 size=32 params=32 => DENIED (no handler, id 0x205) x1
+   18. RM_CONTROL 0x00000201 NV0000_CTRL_CMD_GPU_GET_ATTACHED_IDS [simple, 128 B] n=2 size=32 params=128 => DENIED (no handler, id 0x201) x2
+   19. RM_CONTROL 0x00000202 NV0000_CTRL_CMD_GPU_GET_ID_INFO [custom RmControlHasEmbeddedPtr] n=3 size=32 params=40 => DENIED (no handler, id 0x202) x3
+   20. NV_ESC_REGISTER_FD (0xc9) [custom FrontendRegisterFd] n=10 size=4 => handled x10
+   21. NV_ESC_NUMA_INFO (0xd7) [custom FrontendNumaInfo] n=1 size=560 => DENIED (no handler, id 0xc23046d7) x1
+   22. RM_ALLOC class 0x0080 NV01_DEVICE_0 [custom RmAllocDevice] n=1 size=48 params=0 => DENIED (no handler, id 0x80) x1
+   23. RM_CONTROL 0x00801402 NV0080_CTRL_CMD_HOST_GET_CAPS_V2 [simple, 3 B] n=1 size=32 params=3 => handled x1
+   24. RM_CONTROL 0x00800292 NV0080_CTRL_CMD_GPU_GET_CLASSLIST_V2 [simple, 804 B] n=1 size=32 params=804 => handled x1
+   25. RM_CONTROL 0x00800280 NV0080_CTRL_CMD_GPU_GET_NUM_SUBDEVICES [simple, 4 B] n=1 size=32 params=4 => handled x1
+   26. RM_ALLOC class 0x2080 NV20_SUBDEVICE_0 [custom RmAllocSubdevice] n=1 size=48 params=0 => DENIED (no handler, id 0x2080) x1
+   27. RM_CONTROL 0x20801303 NV2080_CTRL_CMD_FB_GET_INFO_V2 [simple, 1028 B] n=5 size=32 params=1028 => handled x5
+   28. RM_ALLOC class 0x2081 [not in ABI table] n=1 size=48 params=0 => DENIED (no handler, id 0x2081) x1
+   29. RM_CONTROL 0x2080014a NV2080_CTRL_CMD_GPU_GET_GID_INFO [simple, 268 B] n=2 size=32 params=268 => DENIED (no handler, id 0x2080014a) x2
+   30. RM_CONTROL 0x00800289 NV0080_CTRL_CMD_GPU_GET_VIRTUALIZATION_MODE [simple, 8 B] n=1 size=32 params=8 => handled x1
+   31. RM_CONTROL 0x20810108 [not in ABI table] n=1 size=32 params=992 => DENIED (no handler, id 0x20810108) x1
+   32. RM_CONTROL 0x20800102 NV2080_CTRL_CMD_GPU_GET_INFO_V2 [simple, 564 B] n=1 size=32 params=564 => handled x1
+   33. RM_CONTROL 0x20801701 NV2080_CTRL_CMD_MC_GET_ARCH_INFO [simple, 16 B] n=1 size=32 params=16 => handled x1
+   34. RM_CONTROL 0x20801823 NV2080_CTRL_CMD_BUS_GET_INFO_V2 [simple, 420 B] n=2 size=32 params=420 => handled x2
+   35. RM_CONTROL 0x20801801 NV2080_CTRL_CMD_BUS_GET_PCI_INFO [simple, 16 B] n=1 size=32 params=16 => handled x1
+   36. RM_CONTROL 0x20801803 NV2080_CTRL_CMD_BUS_GET_PCI_BAR_INFO [simple, 200 B] n=1 size=32 params=200 => handled x1
+   37. RM_CONTROL 0x2080182a NV2080_CTRL_CMD_BUS_GET_PCIE_SUPPORTED_GPU_ATOMICS [simple, 112 B] n=1 size=32 params=112 => handled x1
+   38. RM_CONTROL 0x2080012f NV2080_CTRL_CMD_GPU_QUERY_ECC_STATUS [simple, 1464 B] n=1 size=32 params=1464 native_errno=0 native_status_nonzero=1 => handled x1
+   39. RM_CONTROL 0x20800170 NV2080_CTRL_CMD_GPU_GET_ENGINES_V2 [simple, 340 B] n=1 size=32 params=340 => handled x1
+   40. RM_CONTROL 0x20800119 NV2080_CTRL_CMD_GPU_GET_SIMULATION_INFO [simple, 4 B] n=1 size=32 params=4 => handled x1
+   41. RM_CONTROL 0x0000027b NV0000_CTRL_CMD_GPU_GET_MEMOP_ENABLE [simple, 4 B] n=1 size=32 params=4 => handled x1
+   42. RM_CONTROL 0x208001a3 [not in ABI table] n=1 size=32 params=56 => DENIED (no handler, id 0x208001a3) x1
+   43. NV_ESC_ALLOC_OS_EVENT (0xce) [custom FrontendHasFd] n=8 size=16 => handled x8
+   44. RM_CONTROL 0x20801201 NV2080_CTRL_CMD_GR_GET_INFO [custom RmControlHasInfoList] n=1 size=32 params=32 => DENIED (no handler, id 0x20801201) x1
+   45. RM_CONTROL 0x2080122a NV2080_CTRL_CMD_GR_GET_GPC_MASK [simple, 24 B] n=1 size=32 params=24 => handled x1
+   46. RM_CONTROL 0x2080122b NV2080_CTRL_CMD_GR_GET_TPC_MASK [simple, 24 B] n=11 size=32 params=24 => handled x11
+   47. RM_CONTROL 0x20801227 NV2080_CTRL_CMD_GR_GET_CAPS_V2 [simple, 48 B] n=1 size=32 params=48 => handled x1
+   48. RM_CONTROL 0x20802a0a NV2080_CTRL_CMD_CE_GET_ALL_CAPS [simple, 136 B] n=1 size=32 params=136 => handled x1
+   49. RM_CONTROL 0x20801230 [not in ABI table] n=1 size=32 params=32 => DENIED (no handler, id 0x20801230) x1
+   50. RM_CONTROL 0x2080121b NV2080_CTRL_CMD_GR_GET_GLOBAL_SM_ORDER [simple, 9240 B] n=1 size=32 params=9240 => handled x1
+   51. RM_CONTROL 0x20803801 [not in ABI table] n=1 size=32 params=1928 => DENIED (no handler, id 0x20803801) x1
+   52. RM_CONTROL 0x00801307 NV0080_CTRL_CMD_FB_GET_CAPS_V2 [simple, 3 B] n=1 size=32 params=3 => handled x1
+   53. RM_ALLOC class 0xc661 HOPPER_USERMODE_A [simple, 2 B] n=2 size=48 params=0 => DENIED (no handler, id 0xc661) x2
+   54. RM_CONTROL 0x00000d01 NV0000_CTRL_CMD_CLIENT_GET_ADDR_SPACE_TYPE [simple, 12 B] n=26 size=32 params=12 => handled x26
+   55. NV_ESC_RM_MAP_MEMORY (0x4e) [custom RmMapMemory] n=26 size=56 => handled x26
+   56. NV_ESC_RM_UPDATE_DEVICE_MAPPING_INFO (0x5e) [custom RmUpdateDeviceMappingInfo] n=2 size=40 => DENIED (no handler, id 0xc028465e) x2
+   57. RM_ALLOC class 0x00de RM_USER_SHARED_DATA [simple, 8 B] n=1 size=48 params=0 => DENIED (no handler, id 0xde) x1
+   58. RM_CONTROL 0x20803601 [not in ABI table] n=2 size=32 params=72 => DENIED (no handler, id 0x20803601) x2
+   59. RM_ALLOC class 0x90f1 FERMI_VASPACE_A [custom RmAllocVaspace] n=2 size=48 params=0 => DENIED (no handler, id 0x90f1) x2
+   60. RM_CONTROL 0x20800111 NV2080_CTRL_CMD_GPU_GET_SHORT_NAME_STRING [simple, 64 B] n=1 size=32 params=64 => handled x1
+   61. RM_CONTROL 0x20800110 NV2080_CTRL_CMD_GPU_GET_NAME_STRING [simple, 132 B] n=2 size=32 params=132 => handled x2
+   62. RM_CONTROL 0x20800131 NV2080_CTRL_CMD_GPU_QUERY_COMPUTE_MODE_RULES [simple, 4 B] n=1 size=32 params=4 => handled x1
+   63. RM_CONTROL 0x20808159 [not in ABI table] n=1 size=32 params=332 => DENIED (no handler, id 0x20808159) x1
+   64. RM_CONTROL 0x2080220c [not in ABI table] n=1 size=32 params=0 => DENIED (no handler, id 0x2080220c) x1
+   65. RM_CONTROL 0x20802210 [not in ABI table] n=1 size=32 params=0 => DENIED (no handler, id 0x20802210) x1
+   66. RM_CONTROL 0x0000013a NV0000_CTRL_CMD_SYSTEM_GET_P2P_CAPS_MATRIX [simple, 1352 B] n=1 size=32 params=1352 => DENIED (no handler, id 0x13a) x1
+   67. RM_CONTROL 0x20808162 [not in ABI table] n=1 size=32 params=1 => DENIED (no handler, id 0x20808162) x1
+   68. RM_CONTROL 0x2080182b NV2080_CTRL_CMD_BUS_GET_C2C_INFO [simple, 28 B] n=1 size=32 params=28 => handled x1
+   69. RM_CONTROL 0x20803002 NV2080_CTRL_CMD_NVLINK_GET_NVLINK_STATUS [simple, 13344 B] n=1 size=32 params=13344 => DENIED (no handler, id 0x20803002) x1
+   70. UVM 0x25 UVM_REGISTER_GPU [custom UvmHasFrontendFd] n=1 size=40 => handled x1
+   71. UVM 0x46 UVM_PAGEABLE_MEM_ACCESS_ON_GPU [simple, 24 B] n=1 size=24 => DENIED (capability 0x8 not granted) x1
+   72. UVM 0x17 UVM_CREATE_RANGE_GROUP [simple, 16 B] n=8 size=16 => DENIED (no handler, id 0x17) x8
+   73. RM_ALLOC class 0x50a0 NV50_MEMORY_VIRTUAL [custom RmAllocMemoryParams] n=1 size=48 params=0 => DENIED (no handler, id 0x50a0) x1
+   74. RM_CONTROL 0x2080200a NV2080_CTRL_CMD_PERF_BOOST [simple, 8 B] n=1 size=32 params=8 => handled x1
+   75. RM_CONTROL 0x20800145 [not in ABI table] n=1 size=32 params=0 => DENIED (no handler, id 0x20800145) x1
+   76. UVM 0x19 UVM_REGISTER_GPU_VASPACE [custom UvmHasFrontendFd] n=1 size=32 => handled x1
+   77. RM_ALLOC class 0x0040 NV01_MEMORY_LOCAL_USER [custom RmAllocMemoryParams] n=17 size=48 params=0 => DENIED (no handler, id 0x40) x17
+   78. UVM 0x49 UVM_CREATE_EXTERNAL_RANGE [simple, 24 B] n=27 size=24 => DENIED (no handler, id 0x49) x27
+   79. UVM 0x21 UVM_MAP_EXTERNAL_ALLOCATION [custom UvmHasFrontendFd] n=27 size=9264 => DENIED (no handler, id 0x21) x27
+   80. RM_ALLOC class 0xa06c KEPLER_CHANNEL_GROUP_A [custom RmAllocChannelGroup] n=3 size=48 params=0 => DENIED (no handler, id 0xa06c) x3
+   81. RM_ALLOC class 0x9067 FERMI_CONTEXT_SHARE_A [custom RmAllocContextShare] n=1 size=48 params=0 => DENIED (no handler, id 0x9067) x1
+   82. RM_ALLOC class 0x003e NV01_MEMORY_SYSTEM [custom RmAllocMemoryParams] n=22 size=48 params=0 => DENIED (no handler, id 0x3e) x22
+   83. RM_ALLOC class 0xc96f BLACKWELL_CHANNEL_GPFIFO_A [custom RmAllocChannelGpfifo] n=16 size=48 params=0 => DENIED (no handler, id 0xc96f) x16
+   84. RM_CONTROL 0x0080170d NV0080_CTRL_CMD_FIFO_GET_CHANNELLIST [custom RmControlHasEmbeddedPtr] n=16 size=32 params=24 => DENIED (no handler, id 0x80170d) x16
+   85. RM_ALLOC class 0xcec0 BLACKWELL_COMPUTE_B [simple, 16 B] n=8 size=48 params=0 => DENIED (no handler, id 0xcec0) x8
+   86. RM_CONTROL 0x906f0101 [not in ABI table] n=20 size=32 params=16 => DENIED (no handler, id 0x906f0101) x20
+   87. RM_ALLOC class 0xcab5 BLACKWELL_DMA_COPY_B [simple, 8 B] n=12 size=48 params=0 => DENIED (no handler, id 0xcab5) x12
+   88. RM_CONTROL 0xc36f0108 NVC36F_CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN [simple, 4 B] n=16 size=32 params=4 => handled x16
+   89. RM_CONTROL 0x20801218 NV2080_CTRL_CMD_GR_GET_CTX_BUFFER_SIZE [simple, 16 B] n=8 size=32 params=16 => handled x8
+   90. UVM 0x1b UVM_REGISTER_CHANNEL [custom UvmHasFrontendFd] n=16 size=56 => DENIED (no handler, id 0x1b) x16
+   91. RM_CONTROL 0xa06c0101 NVA06C_CTRL_CMD_GPFIFO_SCHEDULE [simple, 3 B] n=3 size=32 params=3 => handled x3
+   92. RM_ALLOC class 0x0079 NV01_EVENT_OS_EVENT [custom RmAllocEventOsEvent] n=7 size=48 params=0 => handled x7
+   93. UVM 0x44 UVM_ALLOC_SEMAPHORE_POOL [simple, 9248 B] n=1 size=9248 => DENIED (no handler, id 0x44) x1
+   94. UVM 0x48 UVM_VALIDATE_VA_RANGE [simple, 24 B] n=2 size=24 => handled x2
+   95. RM_ALLOC_MEMORY class 0x0071 n=4 size=56 => DENIED (no handler, id 0x71) x4
+   96. UVM 0x41 UVM_MAP_DYNAMIC_PARALLELISM_REGION [simple, 40 B] n=1 size=40 => DENIED (no handler, id 0x41) x1
+   97. RM_ALLOC class 0x83de GT200_DEBUGGER [simple, 12 B] n=1 size=48 params=0 => DENIED (no handler, id 0x83de) x1
+   98. RM_CONTROL 0x83de0309 [not in ABI table] n=1 size=32 params=4 => DENIED (no handler, id 0x83de0309) x1
+   99. RM_CONTROL 0x20801210 NV2080_CTRL_CMD_GR_SET_CTXSW_PREEMPTION_MODE [simple, 32 B] n=1 size=32 params=32 => handled x1
+  100. RM_CONTROL 0xa06c0103 NVA06C_CTRL_CMD_SET_TIMESLICE [simple, 8 B] n=1 size=32 params=8 => handled x1
+  101. RM_CONTROL 0x00801909 NV0080_CTRL_CMD_PERF_CUDA_LIMIT_SET_CONTROL [simple, 1 B] n=1 size=32 params=1 => handled x1
+  102. UVM 0x2d UVM_DISABLE_READ_DUPLICATION [simple, 24 B] n=2 size=24 => handled x2
+  103. UVM 0x1f UVM_SET_RANGE_GROUP [simple, 32 B] n=1 size=32 => DENIED (no handler, id 0x1f) x1
+  104. UVM 0x2f UVM_UNSET_ACCESSED_BY [simple, 40 B] n=2 size=40 => DENIED (no handler, id 0x2f) x2
+  105. UVM 0x2b UVM_UNSET_PREFERRED_LOCATION [simple, 24 B] n=1 size=24 => handled x1
+copy-out differences (proxy output vs driver output, handled calls):
+  NV_ESC_CARD_INFO (0xc8) [custom FrontendBytes]: block [14..17)[18..19)[20..21)[35..36)[45..46)[52..53) of 2304 B x2
+  RM_ALLOC class 0x0079 NV01_EVENT_OS_EVENT [custom RmAllocEventOsEvent]: nested [16..20) of 24 B x7
+mmap on device nodes:
+  nvidia-uvm len=16777216 prot=RW flags=MAP_SHARED|MAP_FIXED offset == address; no RM_MAP_MEMORY pending on this fd; ok x1
+  nvidia-uvm len=2097152 prot=RW flags=MAP_SHARED|MAP_FIXED offset == address; no RM_MAP_MEMORY pending on this fd; ok x1
+  nvidia0 len=2097152 prot=RW flags=MAP_SHARED|MAP_FIXED address hint, offset != address; after RM_MAP_MEMORY on this fd (same length); ok x1
+  nvidia0 len=65536 prot=W flags=MAP_SHARED no address hint, offset 0; after RM_MAP_MEMORY on this fd (same length); ok x2
+  nvidiactl len=2097152 prot=RW flags=MAP_SHARED|MAP_FIXED address hint, offset != address; after RM_MAP_MEMORY on this fd (same length); ok x4
+  nvidiactl len=4096 prot=R flags=MAP_SHARED no address hint, offset 0; after RM_MAP_MEMORY on this fd (length differs); ok x1
+  nvidiactl len=4096 prot=RW flags=MAP_SHARED|MAP_FIXED address hint, offset != address; after RM_MAP_MEMORY on this fd (same length); ok x16
+  nvidiactl len=41943040 prot=RW flags=MAP_SHARED|MAP_FIXED address hint, offset != address; after RM_MAP_MEMORY on this fd (same length); ok x1
+  nvidiactl len=6209536 prot=RW flags=MAP_SHARED|MAP_FIXED address hint, offset != address; after RM_MAP_MEMORY on this fd (length differs); ok x1
+poll on device nodes:
+  poll nvidia0 with other descriptors events=0x1 blocking (timeout 1..10 ms): other descriptor ready x4
+  poll nvidia0 with other descriptors events=0x1 blocking (timeout 1..10 ms): timed out x1
+  poll nvidia0 with other descriptors events=0x1 blocking (timeout 11..100 ms): other descriptor ready x4
+==== nv_trace_audit: nvidia-smi-runsc ====
+driver 580.95.05 -> ABI profile R580 (same-branch fallback to 580.196.11 (unqualified))
+recorder layout tables: 580.196.11
+records=100 unparsed_lines=0 processes=1 ioctls_on_unknown_fd=0
+proxy: capabilities COMPUTE|UTILITY, 1 assigned GPU(s), object tree seeded from 6 native results
+device nodes:
+  nvidia-uvm: native open ok=2 failed=0 adopted=0; proxy open: ok x2
+  nvidia0: native open ok=3 failed=0 adopted=0; proxy open: ok x3
+  nvidiactl: native open ok=2 failed=0 adopted=0; proxy open: ok x2
+ioctls: 83 (nvidia-uvm=3 nvidia0=4 nvidiactl=76)
+ioctl size source: _IOC_SIZE=80 guessed=1 layout_table=2; through the syscall(2) wrapper: 0; return value differs from native: 0
+verdicts: DENIED=45 handled=38
+worklist (55 distinct requests, first-seen order):
+    1. NV_ESC_CHECK_VERSION_STR (0xd2) [simple, 72 B] n=1 size=72 => handled x1
+    2. NV_ESC_CARD_INFO (0xc8) [custom FrontendBytes] n=1 size=2304 => handled x1
+    3. RM_ALLOC class 0x0000 NV01_ROOT [custom RmAllocRootClient] n=1 size=48 params=0 => DENIED (no handler, id 0x0) x1
+    4. RM_CONTROL 0x00000214 NV0000_CTRL_CMD_GPU_GET_PROBED_IDS [simple, 384 B] n=2 size=32 params=384 => DENIED (no handler, id 0x214) x2
+    5. RM_CONTROL 0x0000021b NV0000_CTRL_CMD_GPU_GET_PCI_INFO [simple, 12 B] n=1 size=32 params=12 => DENIED (no handler, id 0x21b) x1
+    6. RM_CONTROL 0x00000279 NV0000_CTRL_CMD_GPU_QUERY_DRAIN_STATE [simple, 12 B] n=1 size=32 params=12 => DENIED (no handler, id 0x279) x1
+    7. RM_CONTROL 0x00000289 NV0000_CTRL_CMD_GPU_ASYNC_ATTACH_ID [simple, 4 B] n=1 size=32 params=4 => DENIED (no handler, id 0x289) x1
+    8. NV_ESC_WAIT_OPEN_COMPLETE (0xda) [simple, 8 B] n=1 size=8 => handled x1
+    9. UVM 0x30000001 UVM_INITIALIZE [custom UvmInitialize] n=1 size=16 => handled x1
+   10. UVM 0x4b UVM_MM_INITIALIZE [custom UvmMmInitialize] n=1 size=8 => handled x1
+   11. RM_CONTROL 0x00000215 NV0000_CTRL_CMD_GPU_ATTACH_IDS [simple, 132 B] n=1 size=32 params=132 => DENIED (no handler, id 0x215) x1
+   12. RM_CONTROL 0x00000202 NV0000_CTRL_CMD_GPU_GET_ID_INFO [custom RmControlHasEmbeddedPtr] n=4 size=32 params=40 => DENIED (no handler, id 0x202) x4
+   13. RM_CONTROL 0x00000201 NV0000_CTRL_CMD_GPU_GET_ATTACHED_IDS [simple, 128 B] n=2 size=32 params=128 => DENIED (no handler, id 0x201) x2
+   14. NV_ESC_REGISTER_FD (0xc9) [custom FrontendRegisterFd] n=2 size=4 => handled x2
+   15. NV_ESC_NUMA_INFO (0xd7) [custom FrontendNumaInfo] n=1 size=560 native_errno=1 native_status_nonzero=0 => DENIED (no handler, id 0xc23046d7) x1
+   16. RM_ALLOC class 0x0080 NV01_DEVICE_0 [custom RmAllocDevice] n=1 size=48 params=0 => DENIED (no handler, id 0x80) x1
+   17. RM_CONTROL 0x00800289 NV0080_CTRL_CMD_GPU_GET_VIRTUALIZATION_MODE [simple, 8 B] n=1 size=32 params=8 => handled x1
+   18. RM_ALLOC class 0x2080 NV20_SUBDEVICE_0 [custom RmAllocSubdevice] n=1 size=48 params=0 => DENIED (no handler, id 0x2080) x1
+   19. RM_CONTROL 0x20800406 NV2080_CTRL_CMD_TIMER_GET_GPU_CPU_TIME_CORRELATION_INFO [simple, 264 B] n=2 size=32 params=264 => handled x2
+   20. RM_CONTROL 0x20801701 NV2080_CTRL_CMD_MC_GET_ARCH_INFO [simple, 16 B] n=1 size=32 params=16 => handled x1
+   21. RM_CONTROL 0x2080014a NV2080_CTRL_CMD_GPU_GET_GID_INFO [simple, 268 B] n=1 size=32 params=268 => DENIED (no handler, id 0x2080014a) x1
+   22. RM_CONTROL 0x20800102 NV2080_CTRL_CMD_GPU_GET_INFO_V2 [simple, 564 B] n=5 size=32 params=564 => handled x5
+   23. RM_CONTROL 0x00000101 NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION [custom RmControlGetBuildVersion] n=1 size=32 params=40 => DENIED (no handler, id 0x101) x1
+   24. RM_CONTROL 0x20800110 NV2080_CTRL_CMD_GPU_GET_NAME_STRING [simple, 132 B] n=1 size=32 params=132 => handled x1
+   25. RM_CONTROL 0x20801802 NV2080_CTRL_CMD_BUS_GET_INFO [custom RmControlHasInfoList] n=1 size=32 params=16 => DENIED (no handler, id 0x20801802) x1
+   26. RM_CONTROL 0x20801801 NV2080_CTRL_CMD_BUS_GET_PCI_INFO [simple, 16 B] n=1 size=32 params=16 => handled x1
+   27. RM_CONTROL 0x00800288 NV0080_CTRL_CMD_GPU_QUERY_SW_STATE_PERSISTENCE [simple, 4 B] n=1 size=32 params=4 => handled x1
+   28. RM_CONTROL 0x0080028e [not in ABI table] n=1 size=32 params=1 native_errno=0 native_status_nonzero=1 => DENIED (no handler, id 0x80028e) x1
+   29. RM_CONTROL 0x00800294 [not in ABI table] n=1 size=32 params=4 native_errno=0 native_status_nonzero=1 => DENIED (no handler, id 0x800294) x1
+   30. RM_ALLOC class 0x2081 [not in ABI table] n=1 size=48 params=0 => DENIED (no handler, id 0x2081) x1
+   31. RM_CONTROL 0x20810108 [not in ABI table] n=1 size=32 params=992 => DENIED (no handler, id 0x20810108) x1
+   32. RM_ALLOC class 0x0073 [not in ABI table] n=1 size=48 params=0 native_errno=0 native_status_nonzero=1 => DENIED (no handler, id 0x73) x1
+   33. RM_CONTROL 0x20810110 [not in ABI table] n=2 size=32 params=1 native_errno=0 native_status_nonzero=2 => DENIED (no handler, id 0x20810110) x2
+   34. RM_CONTROL 0x2080014b NV2080_CTRL_CMD_GPU_GET_INFOROM_OBJECT_VERSION [simple, 5 B] n=6 size=32 params=5 native_errno=0 native_status_nonzero=4 => handled x6
+   35. RM_CONTROL 0x20800157 NV2080_CTRL_CMD_GPU_QUERY_INFOROM_ECC_SUPPORT [simple, 0 B] n=1 size=32 params=0 native_errno=0 native_status_nonzero=1 => handled x1
+   36. RM_CONTROL 0x20801357 NV2080_CTRL_CMD_FB_QUERY_DRAM_ENCRYPTION_INFOROM_SUPPORT [simple, 4 B] n=1 size=32 params=4 => handled x1
+   37. RM_CONTROL 0x2080852e [not in ABI table] n=1 size=32 params=528 => DENIED (no handler, id 0x2080852e) x1
+   38. RM_CONTROL 0x2080852f [not in ABI table] n=1 size=32 params=776 => DENIED (no handler, id 0x2080852f) x1
+   39. RM_ALLOC class 0x00de RM_USER_SHARED_DATA [simple, 8 B] n=1 size=48 params=0 => DENIED (no handler, id 0xde) x1
+   40. RM_CONTROL 0x00000d01 NV0000_CTRL_CMD_CLIENT_GET_ADDR_SPACE_TYPE [simple, 12 B] n=1 size=32 params=12 => handled x1
+   41. NV_ESC_RM_MAP_MEMORY (0x4e) [custom RmMapMemory] n=1 size=56 => handled x1
+   42. RM_CONTROL 0x00de0001 [not in ABI table] n=3 size=32 params=8 => DENIED (no handler, id 0xde0001) x3
+   43. RM_CONTROL 0x2080a618 [not in ABI table] n=1 size=32 params=8620 => DENIED (no handler, id 0x2080a618) x1
+   44. RM_CONTROL 0x2080a612 [not in ABI table] n=1 size=32 params=11680 => DENIED (no handler, id 0x2080a612) x1
+   45. RM_CONTROL 0x20801303 NV2080_CTRL_CMD_FB_GET_INFO_V2 [simple, 1028 B] n=1 size=32 params=1028 => handled x1
+   46. RM_CONTROL 0x20809009 [not in ABI table] n=1 size=32 params=8 => DENIED (no handler, id 0x20809009) x1
+   47. RM_CONTROL 0x20809064 [not in ABI table] n=4 size=32 params=520 => DENIED (no handler, id 0x20809064) x4
+   48. RM_CONTROL 0x20800131 NV2080_CTRL_CMD_GPU_QUERY_COMPUTE_MODE_RULES [simple, 4 B] n=1 size=32 params=4 => handled x1
+   49. RM_CONTROL 0x00800292 NV0080_CTRL_CMD_GPU_GET_CLASSLIST_V2 [simple, 804 B] n=2 size=32 params=804 => handled x2
+   50. RM_CONTROL 0x2080018d NV2080_CTRL_CMD_GPU_GET_PIDS [simple, 3812 B] n=3 size=32 params=3812 => DENIED (no handler, id 0x2080018d) x3
+   51. RM_ALLOC class 0x208f [not in ABI table] n=1 size=48 params=0 => DENIED (no handler, id 0x208f) x1
+   52. RM_CONTROL 0x208f1105 [not in ABI table] n=1 size=32 params=8 => DENIED (no handler, id 0x208f1105) x1
+   53. UVM 0x30000002 UVM_DEINITIALIZE [custom UvmNoParams] n=1 size=1024 => handled x1
+   54. NV_ESC_RM_FREE (0x29) [custom RmFree] n=4 size=16 => handled x4
+   55. RM_CONTROL 0x00000216 NV0000_CTRL_CMD_GPU_DETACH_IDS [simple, 128 B] n=1 size=32 params=128 => DENIED (no handler, id 0x216) x1
+copy-out differences (proxy output vs driver output, handled calls):
+  NV_ESC_CARD_INFO (0xc8) [custom FrontendBytes]: block [14..17)[18..19)[20..21)[35..36)[45..46)[52..53) of 2304 B x1
+mmap on device nodes:
+  nvidiactl len=4096 prot=R flags=MAP_SHARED no address hint, offset 0; after RM_MAP_MEMORY on this fd (length differs); ok x1
+poll on device nodes:
+  none
+==== nv_trace_audit: nvidia-smi-q-runsc ====
+driver 580.95.05 -> ABI profile R580 (same-branch fallback to 580.196.11 (unqualified))
+recorder layout tables: 580.196.11
+records=185 unparsed_lines=0 processes=1 ioctls_on_unknown_fd=0
+proxy: capabilities COMPUTE|UTILITY, 1 assigned GPU(s), object tree seeded from 6 native results
+device nodes:
+  nvidia-uvm: native open ok=2 failed=0 adopted=0; proxy open: ok x2
+  nvidia0: native open ok=3 failed=0 adopted=0; proxy open: ok x3
+  nvidiactl: native open ok=2 failed=0 adopted=0; proxy open: ok x2
+ioctls: 168 (nvidia-uvm=4 nvidia0=4 nvidiactl=160)
+ioctl size source: _IOC_SIZE=164 guessed=1 layout_table=3; through the syscall(2) wrapper: 0; return value differs from native: 0
+verdicts: DENIED=113 handled=55
+worklist (100 distinct requests, first-seen order):
+    1. NV_ESC_CHECK_VERSION_STR (0xd2) [simple, 72 B] n=1 size=72 => handled x1
+    2. NV_ESC_CARD_INFO (0xc8) [custom FrontendBytes] n=1 size=2304 => handled x1
+    3. RM_ALLOC class 0x0000 NV01_ROOT [custom RmAllocRootClient] n=1 size=48 params=0 => DENIED (no handler, id 0x0) x1
+    4. RM_CONTROL 0x00000214 NV0000_CTRL_CMD_GPU_GET_PROBED_IDS [simple, 384 B] n=2 size=32 params=384 => DENIED (no handler, id 0x214) x2
+    5. RM_CONTROL 0x0000021b NV0000_CTRL_CMD_GPU_GET_PCI_INFO [simple, 12 B] n=1 size=32 params=12 => DENIED (no handler, id 0x21b) x1
+    6. RM_CONTROL 0x00000279 NV0000_CTRL_CMD_GPU_QUERY_DRAIN_STATE [simple, 12 B] n=1 size=32 params=12 => DENIED (no handler, id 0x279) x1
+    7. RM_CONTROL 0x00000289 NV0000_CTRL_CMD_GPU_ASYNC_ATTACH_ID [simple, 4 B] n=1 size=32 params=4 => DENIED (no handler, id 0x289) x1
+    8. NV_ESC_WAIT_OPEN_COMPLETE (0xda) [simple, 8 B] n=1 size=8 => handled x1
+    9. UVM 0x30000001 UVM_INITIALIZE [custom UvmInitialize] n=1 size=16 => handled x1
+   10. UVM 0x4b UVM_MM_INITIALIZE [custom UvmMmInitialize] n=1 size=8 => handled x1
+   11. RM_CONTROL 0x00000215 NV0000_CTRL_CMD_GPU_ATTACH_IDS [simple, 132 B] n=1 size=32 params=132 => DENIED (no handler, id 0x215) x1
+   12. RM_CONTROL 0x00000202 NV0000_CTRL_CMD_GPU_GET_ID_INFO [custom RmControlHasEmbeddedPtr] n=5 size=32 params=40 => DENIED (no handler, id 0x202) x5
+   13. RM_CONTROL 0x00000201 NV0000_CTRL_CMD_GPU_GET_ATTACHED_IDS [simple, 128 B] n=2 size=32 params=128 => DENIED (no handler, id 0x201) x2
+   14. NV_ESC_REGISTER_FD (0xc9) [custom FrontendRegisterFd] n=2 size=4 => handled x2
+   15. NV_ESC_NUMA_INFO (0xd7) [custom FrontendNumaInfo] n=1 size=560 native_errno=1 native_status_nonzero=0 => DENIED (no handler, id 0xc23046d7) x1
+   16. RM_ALLOC class 0x0080 NV01_DEVICE_0 [custom RmAllocDevice] n=1 size=48 params=0 => DENIED (no handler, id 0x80) x1
+   17. RM_CONTROL 0x00800289 NV0080_CTRL_CMD_GPU_GET_VIRTUALIZATION_MODE [simple, 8 B] n=1 size=32 params=8 => handled x1
+   18. RM_ALLOC class 0x2080 NV20_SUBDEVICE_0 [custom RmAllocSubdevice] n=1 size=48 params=0 => DENIED (no handler, id 0x2080) x1
+   19. RM_CONTROL 0x20800406 NV2080_CTRL_CMD_TIMER_GET_GPU_CPU_TIME_CORRELATION_INFO [simple, 264 B] n=2 size=32 params=264 => handled x2
+   20. RM_CONTROL 0x20801701 NV2080_CTRL_CMD_MC_GET_ARCH_INFO [simple, 16 B] n=1 size=32 params=16 => handled x1
+   21. RM_CONTROL 0x2080014a NV2080_CTRL_CMD_GPU_GET_GID_INFO [simple, 268 B] n=2 size=32 params=268 => DENIED (no handler, id 0x2080014a) x2
+   22. RM_CONTROL 0x00000101 NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION [custom RmControlGetBuildVersion] n=1 size=32 params=40 => DENIED (no handler, id 0x101) x1
+   23. RM_CONTROL 0x20800102 NV2080_CTRL_CMD_GPU_GET_INFO_V2 [simple, 564 B] n=9 size=32 params=564 => handled x9
+   24. RM_CONTROL 0x0080028e [not in ABI table] n=1 size=32 params=1 native_errno=0 native_status_nonzero=1 => DENIED (no handler, id 0x80028e) x1
+   25. RM_CONTROL 0x00800294 [not in ABI table] n=1 size=32 params=4 native_errno=0 native_status_nonzero=1 => DENIED (no handler, id 0x800294) x1
+   26. RM_ALLOC class 0x2081 [not in ABI table] n=1 size=48 params=0 => DENIED (no handler, id 0x2081) x1
+   27. RM_CONTROL 0x20810108 [not in ABI table] n=2 size=32 params=992 => DENIED (no handler, id 0x20810108) x2
+   28. RM_CONTROL 0x20801801 NV2080_CTRL_CMD_BUS_GET_PCI_INFO [simple, 16 B] n=1 size=32 params=16 => handled x1
+   29. RM_CONTROL 0x20801802 NV2080_CTRL_CMD_BUS_GET_INFO [custom RmControlHasInfoList] n=3 size=32 params=16 => DENIED (no handler, id 0x20801802) x3
+   30. RM_CONTROL 0x20800110 NV2080_CTRL_CMD_GPU_GET_NAME_STRING [simple, 132 B] n=1 size=32 params=132 => handled x1
+   31. RM_ALLOC class 0x0073 [not in ABI table] n=1 size=48 params=0 native_errno=0 native_status_nonzero=1 => DENIED (no handler, id 0x73) x1
+   32. RM_CONTROL 0x20810111 [not in ABI table] n=1 size=32 params=4 native_errno=0 native_status_nonzero=1 => DENIED (no handler, id 0x20810111) x1
+   33. RM_CONTROL 0x20810110 [not in ABI table] n=1 size=32 params=1 native_errno=0 native_status_nonzero=1 => DENIED (no handler, id 0x20810110) x1
+   34. RM_CONTROL 0x00800288 NV0080_CTRL_CMD_GPU_QUERY_SW_STATE_PERSISTENCE [simple, 4 B] n=1 size=32 params=4 => handled x1
+   35. RM_CONTROL 0x00000205 NV0000_CTRL_CMD_GPU_GET_ID_INFO_V2 [simple, 32 B] n=1 size=32 params=32 => DENIED (no handler, id 0x205) x1
+   36. UVM 0x27 UVM_PAGEABLE_MEM_ACCESS [simple, 8 B] n=1 size=8 => handled x1
+   37. RM_CONTROL 0x00000b02 [not in ABI table] n=1 size=32 params=12 native_errno=0 native_status_nonzero=1 => DENIED (no handler, id 0xb02) x1
+   38. RM_CONTROL 0x2080013f NV2080_CTRL_CMD_GPU_GET_OEM_BOARD_INFO [simple, 136 B] n=3 size=32 params=136 => handled x3
+   39. RM_CONTROL 0x20800802 [not in ABI table] n=1 size=32 params=16 => DENIED (no handler, id 0x20800802) x1
+   40. RM_CONTROL 0x208001a4 [not in ABI table] n=1 size=32 params=16 native_errno=0 native_status_nonzero=1 => DENIED (no handler, id 0x208001a4) x1
+   41. RM_CONTROL 0x20803083 [not in ABI table] n=1 size=32 params=39 native_errno=0 native_status_nonzero=1 => DENIED (no handler, id 0x20803083) x1
+   42. RM_CONTROL 0x20800156 NV2080_CTRL_CMD_GPU_GET_INFOROM_IMAGE_VERSION [simple, 16 B] n=1 size=32 params=16 => handled x1
+   43. RM_CONTROL 0x2080014b NV2080_CTRL_CMD_GPU_GET_INFOROM_OBJECT_VERSION [simple, 5 B] n=6 size=32 params=5 native_errno=0 native_status_nonzero=4 => handled x6
+   44. RM_CONTROL 0x20800157 NV2080_CTRL_CMD_GPU_QUERY_INFOROM_ECC_SUPPORT [simple, 0 B] n=1 size=32 params=0 native_errno=0 native_status_nonzero=1 => handled x1
+   45. RM_CONTROL 0x20801357 NV2080_CTRL_CMD_FB_QUERY_DRAM_ENCRYPTION_INFOROM_SUPPORT [simple, 4 B] n=1 size=32 params=4 => handled x1
+   46. RM_CONTROL 0x00800292 NV0080_CTRL_CMD_GPU_GET_CLASSLIST_V2 [simple, 804 B] n=2 size=32 params=804 => handled x2
+   47. RM_ALLOC class 0x90e7 GF100_SUBDEVICE_INFOROM [simple, 0 B] n=1 size=48 params=0 native_errno=0 native_status_nonzero=1 => DENIED (no handler, id 0x90e7) x1
+   48. RM_ALLOC class 0x208f [not in ABI table] n=1 size=48 params=0 => DENIED (no handler, id 0x208f) x1
+   49. RM_CONTROL 0x208f1105 [not in ABI table] n=1 size=32 params=8 => DENIED (no handler, id 0x208f1105) x1
+   50. RM_CONTROL 0x2080182b NV2080_CTRL_CMD_BUS_GET_C2C_INFO [simple, 28 B] n=1 size=32 params=28 => handled x1
+   51. RM_CONTROL 0x208001b2 NV2080_CTRL_CMD_GPU_GET_RECOVERY_ACTION [simple, 4 B] n=1 size=32 params=4 native_errno=0 native_status_nonzero=1 => handled x1
+   52. RM_CONTROL 0x20803601 [not in ABI table] n=1 size=32 params=72 => DENIED (no handler, id 0x20803601) x1
+   53. RM_ALLOC class 0x00de RM_USER_SHARED_DATA [simple, 8 B] n=1 size=48 params=0 => DENIED (no handler, id 0xde) x1
+   54. RM_CONTROL 0x00000d01 NV0000_CTRL_CMD_CLIENT_GET_ADDR_SPACE_TYPE [simple, 12 B] n=1 size=32 params=12 => handled x1
+   55. NV_ESC_RM_MAP_MEMORY (0x4e) [custom RmMapMemory] n=1 size=56 => handled x1
+   56. RM_CONTROL 0x00de0001 [not in ABI table] n=6 size=32 params=8 => DENIED (no handler, id 0xde0001) x6
+   57. RM_CONTROL 0x20801813 [not in ABI table] n=2 size=32 params=76 native_errno=0 native_status_nonzero=2 => DENIED (no handler, id 0x20801813) x2
+   58. RM_CONTROL 0x20801819 [not in ABI table] n=2 size=32 params=32 native_errno=0 native_status_nonzero=2 => DENIED (no handler, id 0x20801819) x2
+   59. RM_CONTROL 0x20801829 [not in ABI table] n=1 size=32 params=12 native_errno=0 native_status_nonzero=1 => DENIED (no handler, id 0x20801829) x1
+   60. RM_CONTROL 0x20801830 [not in ABI table] n=1 size=32 params=4 native_errno=0 native_status_nonzero=1 => DENIED (no handler, id 0x20801830) x1
+   61. RM_CONTROL 0x2080852e [not in ABI table] n=1 size=32 params=528 => DENIED (no handler, id 0x2080852e) x1
+   62. RM_CONTROL 0x2080852f [not in ABI table] n=1 size=32 params=776 => DENIED (no handler, id 0x2080852f) x1
+   63. RM_CONTROL 0x2080a080 [not in ABI table] n=2 size=32 params=52 => DENIED (no handler, id 0x2080a080) x2
+   64. RM_CONTROL 0x20808546 [not in ABI table] n=17 size=32 params=24 native_errno=0 native_status_nonzero=15 => DENIED (no handler, id 0x20808546) x17
+   65. RM_CONTROL 0x20808542 [not in ABI table] n=1 size=32 params=504 => DENIED (no handler, id 0x20808542) x1
+   66. RM_CONTROL 0x20809038 [not in ABI table] n=1 size=32 params=4 native_errno=0 native_status_nonzero=1 => DENIED (no handler, id 0x20809038) x1
+   67. RM_CONTROL 0x20801303 NV2080_CTRL_CMD_FB_GET_INFO_V2 [simple, 1028 B] n=3 size=32 params=1028 => handled x3
+   68. RM_CONTROL 0x20800131 NV2080_CTRL_CMD_GPU_QUERY_COMPUTE_MODE_RULES [simple, 4 B] n=1 size=32 params=4 => handled x1
+   69. RM_CONTROL 0x20809009 [not in ABI table] n=1 size=32 params=8 => DENIED (no handler, id 0x20809009) x1
+   70. RM_CONTROL 0x20809064 [not in ABI table] n=4 size=32 params=520 => DENIED (no handler, id 0x20809064) x4
+   71. RM_CONTROL 0x2080016d [not in ABI table] n=1 size=32 params=12 native_errno=0 native_status_nonzero=1 => DENIED (no handler, id 0x2080016d) x1
+   72. RM_CONTROL 0x2080017b [not in ABI table] n=1 size=32 params=12 native_errno=0 native_status_nonzero=1 => DENIED (no handler, id 0x2080017b) x1
+   73. RM_CONTROL 0x20801355 [not in ABI table] n=1 size=32 params=4 native_errno=0 native_status_nonzero=1 => DENIED (no handler, id 0x20801355) x1
+   74. RM_CONTROL 0x20803401 NV2080_CTRL_CMD_ECC_GET_VOLATILE_COUNTS [simple, 40 B] n=1 size=32 params=40 => handled x1
+   75. RM_CONTROL 0x20803400 NV2080_CTRL_CMD_ECC_GET_CLIENT_EXPOSED_COUNTERS [simple, 96 B] n=1 size=32 params=96 native_errno=0 native_status_nonzero=1 => handled x1
+   76. RM_CONTROL 0x2080012f NV2080_CTRL_CMD_GPU_QUERY_ECC_STATUS [simple, 1464 B] n=1 size=32 params=1464 native_errno=0 native_status_nonzero=1 => handled x1
+   77. RM_CONTROL 0x20803404 [not in ABI table] n=1 size=32 params=2 native_errno=0 native_status_nonzero=1 => DENIED (no handler, id 0x20803404) x1
+   78. RM_CONTROL 0x20801322 [not in ABI table] n=1 size=32 params=2056 native_errno=0 native_status_nonzero=1 => DENIED (no handler, id 0x20801322) x1
+   79. RM_CONTROL 0x20801344 NV2080_CTRL_CMD_FB_GET_REMAPPED_ROWS [simple, 6152 B] n=1 size=32 params=6152 native_errno=0 native_status_nonzero=1 => handled x1
+   80. RM_CONTROL 0x2080852a [not in ABI table] n=3 size=32 params=1784 => DENIED (no handler, id 0x2080852a) x3
+   81. RM_CONTROL 0x2080852b [not in ABI table] n=1 size=32 params=2836 => DENIED (no handler, id 0x2080852b) x1
+   82. RM_CONTROL 0x2080852c [not in ABI table] n=2 size=32 params=1440 => DENIED (no handler, id 0x2080852c) x2
+   83. RM_CONTROL 0x20808536 [not in ABI table] n=1 size=32 params=1812 => DENIED (no handler, id 0x20808536) x1
+   84. RM_CONTROL 0x2080853a [not in ABI table] n=1 size=32 params=1456 => DENIED (no handler, id 0x2080853a) x1
+   85. RM_CONTROL 0x2080a618 [not in ABI table] n=1 size=32 params=8620 => DENIED (no handler, id 0x2080a618) x1
+   86. RM_CONTROL 0x2080a612 [not in ABI table] n=1 size=32 params=11680 => DENIED (no handler, id 0x2080a612) x1
+   87. RM_CONTROL 0x2080a63c [not in ABI table] n=1 size=32 params=16 native_errno=0 native_status_nonzero=1 => DENIED (no handler, id 0x2080a63c) x1
+   88. RM_CONTROL 0x2080a0f2 [not in ABI table] n=1 size=32 params=96 native_errno=0 native_status_nonzero=1 => DENIED (no handler, id 0x2080a0f2) x1
+   89. RM_CONTROL 0x2080a084 [not in ABI table] n=1 size=32 params=4 => DENIED (no handler, id 0x2080a084) x1
+   90. RM_CONTROL 0x2080a06e [not in ABI table] n=1 size=32 params=1 => DENIED (no handler, id 0x2080a06e) x1
+   91. RM_CONTROL 0x2080a0a7 [not in ABI table] n=1 size=32 params=14988 => DENIED (no handler, id 0x2080a0a7) x1
+   92. RM_CONTROL 0x2080a060 [not in ABI table] n=1 size=32 params=28 => DENIED (no handler, id 0x2080a060) x1
+   93. RM_CONTROL 0x20809019 [not in ABI table] n=1 size=32 params=10800 => DENIED (no handler, id 0x20809019) x1
+   94. RM_CONTROL 0x2080a0a8 [not in ABI table] n=4 size=32 params=19724 => DENIED (no handler, id 0x2080a0a8) x4
+   95. RM_CONTROL 0x2080a0a4 [not in ABI table] n=1 size=32 params=67396 => DENIED (no handler, id 0x2080a0a4) x1
+   96. RM_CONTROL 0x208001a3 [not in ABI table] n=1 size=32 params=56 => DENIED (no handler, id 0x208001a3) x1
+   97. RM_CONTROL 0x2080018d NV2080_CTRL_CMD_GPU_GET_PIDS [simple, 3812 B] n=3 size=32 params=3812 => DENIED (no handler, id 0x2080018d) x3
+   98. UVM 0x30000002 UVM_DEINITIALIZE [custom UvmNoParams] n=1 size=1024 => handled x1
+   99. NV_ESC_RM_FREE (0x29) [custom RmFree] n=4 size=16 => handled x4
+  100. RM_CONTROL 0x00000216 NV0000_CTRL_CMD_GPU_DETACH_IDS [simple, 128 B] n=1 size=32 params=128 => DENIED (no handler, id 0x216) x1
+copy-out differences (proxy output vs driver output, handled calls):
+  NV_ESC_CARD_INFO (0xc8) [custom FrontendBytes]: block [14..17)[18..19)[20..21)[35..36)[45..46)[52..53) of 2304 B x1
+mmap on device nodes:
+  nvidiactl len=4096 prot=R flags=MAP_SHARED no address hint, offset 0; after RM_MAP_MEMORY on this fd (length differs); ok x1
+poll on device nodes:
+  none
+==== nv_trace_audit: nvidia-smi-csv-runsc ====
+driver 580.95.05 -> ABI profile R580 (same-branch fallback to 580.196.11 (unqualified))
+recorder layout tables: 580.196.11
+records=69 unparsed_lines=0 processes=1 ioctls_on_unknown_fd=0
+proxy: capabilities COMPUTE|UTILITY, 1 assigned GPU(s), object tree seeded from 5 native results
+device nodes:
+  nvidia-uvm: native open ok=2 failed=0 adopted=0; proxy open: ok x2
+  nvidia0: native open ok=3 failed=0 adopted=0; proxy open: ok x3
+  nvidiactl: native open ok=2 failed=0 adopted=0; proxy open: ok x2
+ioctls: 52 (nvidia-uvm=3 nvidia0=4 nvidiactl=45)
+ioctl size source: _IOC_SIZE=49 guessed=1 layout_table=2; through the syscall(2) wrapper: 0; return value differs from native: 0
+verdicts: DENIED=30 handled=22
+worklist (39 distinct requests, first-seen order):
+    1. NV_ESC_CHECK_VERSION_STR (0xd2) [simple, 72 B] n=1 size=72 => handled x1
+    2. NV_ESC_CARD_INFO (0xc8) [custom FrontendBytes] n=1 size=2304 => handled x1
+    3. RM_ALLOC class 0x0000 NV01_ROOT [custom RmAllocRootClient] n=1 size=48 params=0 => DENIED (no handler, id 0x0) x1
+    4. RM_CONTROL 0x00000214 NV0000_CTRL_CMD_GPU_GET_PROBED_IDS [simple, 384 B] n=2 size=32 params=384 => DENIED (no handler, id 0x214) x2
+    5. RM_CONTROL 0x0000021b NV0000_CTRL_CMD_GPU_GET_PCI_INFO [simple, 12 B] n=1 size=32 params=12 => DENIED (no handler, id 0x21b) x1
+    6. RM_CONTROL 0x00000279 NV0000_CTRL_CMD_GPU_QUERY_DRAIN_STATE [simple, 12 B] n=1 size=32 params=12 => DENIED (no handler, id 0x279) x1
+    7. RM_CONTROL 0x00000289 NV0000_CTRL_CMD_GPU_ASYNC_ATTACH_ID [simple, 4 B] n=1 size=32 params=4 => DENIED (no handler, id 0x289) x1
+    8. NV_ESC_WAIT_OPEN_COMPLETE (0xda) [simple, 8 B] n=1 size=8 => handled x1
+    9. UVM 0x30000001 UVM_INITIALIZE [custom UvmInitialize] n=1 size=16 => handled x1
+   10. UVM 0x4b UVM_MM_INITIALIZE [custom UvmMmInitialize] n=1 size=8 => handled x1
+   11. RM_CONTROL 0x00000215 NV0000_CTRL_CMD_GPU_ATTACH_IDS [simple, 132 B] n=1 size=32 params=132 => DENIED (no handler, id 0x215) x1
+   12. RM_CONTROL 0x00000202 NV0000_CTRL_CMD_GPU_GET_ID_INFO [custom RmControlHasEmbeddedPtr] n=4 size=32 params=40 => DENIED (no handler, id 0x202) x4
+   13. RM_CONTROL 0x00000201 NV0000_CTRL_CMD_GPU_GET_ATTACHED_IDS [simple, 128 B] n=2 size=32 params=128 => DENIED (no handler, id 0x201) x2
+   14. NV_ESC_REGISTER_FD (0xc9) [custom FrontendRegisterFd] n=2 size=4 => handled x2
+   15. NV_ESC_NUMA_INFO (0xd7) [custom FrontendNumaInfo] n=1 size=560 native_errno=1 native_status_nonzero=0 => DENIED (no handler, id 0xc23046d7) x1
+   16. RM_ALLOC class 0x0080 NV01_DEVICE_0 [custom RmAllocDevice] n=1 size=48 params=0 => DENIED (no handler, id 0x80) x1
+   17. RM_CONTROL 0x00800289 NV0080_CTRL_CMD_GPU_GET_VIRTUALIZATION_MODE [simple, 8 B] n=1 size=32 params=8 => handled x1
+   18. RM_ALLOC class 0x2080 NV20_SUBDEVICE_0 [custom RmAllocSubdevice] n=1 size=48 params=0 => DENIED (no handler, id 0x2080) x1
+   19. RM_CONTROL 0x20800406 NV2080_CTRL_CMD_TIMER_GET_GPU_CPU_TIME_CORRELATION_INFO [simple, 264 B] n=2 size=32 params=264 => handled x2
+   20. RM_CONTROL 0x20801701 NV2080_CTRL_CMD_MC_GET_ARCH_INFO [simple, 16 B] n=1 size=32 params=16 => handled x1
+   21. RM_CONTROL 0x2080014a NV2080_CTRL_CMD_GPU_GET_GID_INFO [simple, 268 B] n=1 size=32 params=268 => DENIED (no handler, id 0x2080014a) x1
+   22. RM_CONTROL 0x20800110 NV2080_CTRL_CMD_GPU_GET_NAME_STRING [simple, 132 B] n=1 size=32 params=132 => handled x1
+   23. RM_CONTROL 0x00000101 NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION [custom RmControlGetBuildVersion] n=1 size=32 params=40 => DENIED (no handler, id 0x101) x1
+   24. RM_CONTROL 0x20801303 NV2080_CTRL_CMD_FB_GET_INFO_V2 [simple, 1028 B] n=2 size=32 params=1028 => handled x2
+   25. RM_CONTROL 0x20800102 NV2080_CTRL_CMD_GPU_GET_INFO_V2 [simple, 564 B] n=1 size=32 params=564 => handled x1
+   26. RM_CONTROL 0x0080028e [not in ABI table] n=1 size=32 params=1 native_errno=0 native_status_nonzero=1 => DENIED (no handler, id 0x80028e) x1
+   27. RM_CONTROL 0x00800294 [not in ABI table] n=1 size=32 params=4 native_errno=0 native_status_nonzero=1 => DENIED (no handler, id 0x800294) x1
+   28. RM_ALLOC class 0x2081 [not in ABI table] n=1 size=48 params=0 => DENIED (no handler, id 0x2081) x1
+   29. RM_CONTROL 0x20810108 [not in ABI table] n=1 size=32 params=992 => DENIED (no handler, id 0x20810108) x1
+   30. RM_CONTROL 0x20801801 NV2080_CTRL_CMD_BUS_GET_PCI_INFO [simple, 16 B] n=1 size=32 params=16 => handled x1
+   31. RM_ALLOC class 0x00de RM_USER_SHARED_DATA [simple, 8 B] n=1 size=48 params=0 => DENIED (no handler, id 0xde) x1
+   32. RM_CONTROL 0x00000d01 NV0000_CTRL_CMD_CLIENT_GET_ADDR_SPACE_TYPE [simple, 12 B] n=1 size=32 params=12 => handled x1
+   33. NV_ESC_RM_MAP_MEMORY (0x4e) [custom RmMapMemory] n=1 size=56 => handled x1
+   34. RM_CONTROL 0x00de0001 [not in ABI table] n=1 size=32 params=8 => DENIED (no handler, id 0xde0001) x1
+   35. RM_CONTROL 0x20809009 [not in ABI table] n=1 size=32 params=8 => DENIED (no handler, id 0x20809009) x1
+   36. RM_CONTROL 0x20809064 [not in ABI table] n=4 size=32 params=520 => DENIED (no handler, id 0x20809064) x4
+   37. UVM 0x30000002 UVM_DEINITIALIZE [custom UvmNoParams] n=1 size=1024 => handled x1
+   38. NV_ESC_RM_FREE (0x29) [custom RmFree] n=3 size=16 => handled x3
+   39. RM_CONTROL 0x00000216 NV0000_CTRL_CMD_GPU_DETACH_IDS [simple, 128 B] n=1 size=32 params=128 => DENIED (no handler, id 0x216) x1
+copy-out differences (proxy output vs driver output, handled calls):
+  NV_ESC_CARD_INFO (0xc8) [custom FrontendBytes]: block [14..17)[18..19)[20..21)[35..36)[45..46)[52..53) of 2304 B x1
+mmap on device nodes:
+  nvidiactl len=4096 prot=R flags=MAP_SHARED no address hint, offset 0; after RM_MAP_MEMORY on this fd (length differs); ok x1
+poll on device nodes:
+  none
+==== nv_trace_audit: cuda_plain-runsc ====
+driver 580.95.05 -> ABI profile R580 (same-branch fallback to 580.196.11 (unqualified))
+recorder layout tables: 580.196.11
+records=522 unparsed_lines=0 processes=1 ioctls_on_unknown_fd=0
+proxy: capabilities COMPUTE|UTILITY, 1 assigned GPU(s), object tree seeded from 97 native results
+device nodes:
+  nvidia-uvm: native open ok=2 failed=0 adopted=0; proxy open: ok x2
+  nvidia0: native open ok=14 failed=0 adopted=0; proxy open: ok x14
+  nvidiactl: native open ok=25 failed=0 adopted=0; proxy open: ok x25
+ioctls: 411 (nvidia-uvm=89 nvidia0=30 nvidiactl=292)
+ioctl size source: _IOC_SIZE=322 layout_table=89; through the syscall(2) wrapper: 0; return value differs from native: 0
+verdicts: DENIED=248 REJECTED=1 handled=162
+worklist (100 distinct requests, first-seen order):
+    1. NV_ESC_CARD_INFO (0xc8) [custom FrontendBytes] n=2 size=2304 => handled x2
+    2. RM_ALLOC class 0x0000 NV01_ROOT [custom RmAllocRootClient] n=2 size=48 params=0 => DENIED (no handler, id 0x0) x2
+    3. RM_CONTROL 0x00000101 NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION [custom RmControlGetBuildVersion] n=1 size=32 params=40 => DENIED (no handler, id 0x101) x1
+    4. NV_ESC_RM_FREE (0x29) [custom RmFree] n=3 size=16 => REJECTED after the driver: ValidationFailed: unknown RM object (N, N) [object the trace never shows created] x1; handled x2
+    5. RM_CONTROL 0x00000d04 NV0000_CTRL_CMD_CLIENT_SET_INHERITED_SHARE_POLICY [simple, 12 B] n=2 size=32 params=12 => DENIED (no handler, id 0xd04) x2
+    6. RM_ALLOC class 0xcb33 NV_CONFIDENTIAL_COMPUTE [simple, 4 B] n=1 size=48 params=0 => DENIED (no handler, id 0xcb33) x1
+    7. RM_CONTROL 0x000001f0 NV0000_CTRL_CMD_SYSTEM_GET_FEATURES [simple, 4 B] n=1 size=32 params=4 => handled x1
+    8. UVM 0x30000001 UVM_INITIALIZE [custom UvmInitialize] n=1 size=16 => handled x1
+    9. UVM 0x4b UVM_MM_INITIALIZE [custom UvmMmInitialize] n=1 size=8 => handled x1
+   10. UVM 0x27 UVM_PAGEABLE_MEM_ACCESS [simple, 8 B] n=1 size=8 => handled x1
+   11. RM_CONTROL 0x00000214 NV0000_CTRL_CMD_GPU_GET_PROBED_IDS [simple, 384 B] n=1 size=32 params=384 => DENIED (no handler, id 0x214) x1
+   12. RM_CONTROL 0x00000a04 NV0000_CTRL_CMD_SYNC_GPU_BOOST_GROUP_INFO [simple, 2244 B] n=1 size=32 params=2244 => DENIED (no handler, id 0xa04) x1
+   13. RM_CONTROL 0x00000215 NV0000_CTRL_CMD_GPU_ATTACH_IDS [simple, 132 B] n=1 size=32 params=132 => DENIED (no handler, id 0x215) x1
+   14. RM_CONTROL 0xcb330101 NV_CONF_COMPUTE_CTRL_CMD_SYSTEM_GET_CAPABILITIES [simple, 6 B] n=1 size=32 params=6 => handled x1
+   15. RM_CONTROL 0x00000288 NV0000_CTRL_CMD_GPU_GET_ACTIVE_DEVICE_IDS [simple, 3076 B] n=1 size=32 params=3076 => DENIED (no handler, id 0x288) x1
+   16. RM_CONTROL 0x00000205 NV0000_CTRL_CMD_GPU_GET_ID_INFO_V2 [simple, 32 B] n=1 size=32 params=32 => DENIED (no handler, id 0x205) x1
+   17. RM_CONTROL 0x00000201 NV0000_CTRL_CMD_GPU_GET_ATTACHED_IDS [simple, 128 B] n=2 size=32 params=128 => DENIED (no handler, id 0x201) x2
+   18. RM_CONTROL 0x00000202 NV0000_CTRL_CMD_GPU_GET_ID_INFO [custom RmControlHasEmbeddedPtr] n=3 size=32 params=40 => DENIED (no handler, id 0x202) x3
+   19. NV_ESC_REGISTER_FD (0xc9) [custom FrontendRegisterFd] n=10 size=4 => handled x10
+   20. NV_ESC_NUMA_INFO (0xd7) [custom FrontendNumaInfo] n=1 size=560 native_errno=1 native_status_nonzero=0 => DENIED (no handler, id 0xc23046d7) x1
+   21. RM_ALLOC class 0x0080 NV01_DEVICE_0 [custom RmAllocDevice] n=1 size=48 params=0 => DENIED (no handler, id 0x80) x1
+   22. RM_CONTROL 0x00801402 NV0080_CTRL_CMD_HOST_GET_CAPS_V2 [simple, 3 B] n=1 size=32 params=3 => handled x1
+   23. RM_CONTROL 0x00800292 NV0080_CTRL_CMD_GPU_GET_CLASSLIST_V2 [simple, 804 B] n=1 size=32 params=804 => handled x1
+   24. RM_CONTROL 0x00800280 NV0080_CTRL_CMD_GPU_GET_NUM_SUBDEVICES [simple, 4 B] n=1 size=32 params=4 => handled x1
+   25. RM_ALLOC class 0x2080 NV20_SUBDEVICE_0 [custom RmAllocSubdevice] n=1 size=48 params=0 => DENIED (no handler, id 0x2080) x1
+   26. RM_CONTROL 0x20801303 NV2080_CTRL_CMD_FB_GET_INFO_V2 [simple, 1028 B] n=5 size=32 params=1028 => handled x5
+   27. RM_ALLOC class 0x2081 [not in ABI table] n=1 size=48 params=0 => DENIED (no handler, id 0x2081) x1
+   28. RM_CONTROL 0x2080014a NV2080_CTRL_CMD_GPU_GET_GID_INFO [simple, 268 B] n=2 size=32 params=268 => DENIED (no handler, id 0x2080014a) x2
+   29. RM_CONTROL 0x00800289 NV0080_CTRL_CMD_GPU_GET_VIRTUALIZATION_MODE [simple, 8 B] n=1 size=32 params=8 => handled x1
+   30. RM_CONTROL 0x20810108 [not in ABI table] n=1 size=32 params=992 => DENIED (no handler, id 0x20810108) x1
+   31. RM_CONTROL 0x20800102 NV2080_CTRL_CMD_GPU_GET_INFO_V2 [simple, 564 B] n=1 size=32 params=564 => handled x1
+   32. RM_CONTROL 0x20801701 NV2080_CTRL_CMD_MC_GET_ARCH_INFO [simple, 16 B] n=1 size=32 params=16 => handled x1
+   33. RM_CONTROL 0x20801823 NV2080_CTRL_CMD_BUS_GET_INFO_V2 [simple, 420 B] n=2 size=32 params=420 => handled x2
+   34. RM_CONTROL 0x20801801 NV2080_CTRL_CMD_BUS_GET_PCI_INFO [simple, 16 B] n=1 size=32 params=16 => handled x1
+   35. RM_CONTROL 0x20801803 NV2080_CTRL_CMD_BUS_GET_PCI_BAR_INFO [simple, 200 B] n=1 size=32 params=200 => handled x1
+   36. RM_CONTROL 0x2080182a NV2080_CTRL_CMD_BUS_GET_PCIE_SUPPORTED_GPU_ATOMICS [simple, 112 B] n=1 size=32 params=112 => handled x1
+   37. RM_CONTROL 0x2080012f NV2080_CTRL_CMD_GPU_QUERY_ECC_STATUS [simple, 1464 B] n=1 size=32 params=1464 native_errno=0 native_status_nonzero=1 => handled x1
+   38. RM_CONTROL 0x20800170 NV2080_CTRL_CMD_GPU_GET_ENGINES_V2 [simple, 340 B] n=1 size=32 params=340 => handled x1
+   39. RM_CONTROL 0x20800119 NV2080_CTRL_CMD_GPU_GET_SIMULATION_INFO [simple, 4 B] n=1 size=32 params=4 => handled x1
+   40. RM_CONTROL 0x0000027b NV0000_CTRL_CMD_GPU_GET_MEMOP_ENABLE [simple, 4 B] n=1 size=32 params=4 => handled x1
+   41. RM_CONTROL 0x208001a3 [not in ABI table] n=1 size=32 params=56 => DENIED (no handler, id 0x208001a3) x1
+   42. NV_ESC_ALLOC_OS_EVENT (0xce) [custom FrontendHasFd] n=8 size=16 => handled x8
+   43. RM_CONTROL 0x20801201 NV2080_CTRL_CMD_GR_GET_INFO [custom RmControlHasInfoList] n=1 size=32 params=32 => DENIED (no handler, id 0x20801201) x1
+   44. RM_CONTROL 0x2080122a NV2080_CTRL_CMD_GR_GET_GPC_MASK [simple, 24 B] n=1 size=32 params=24 => handled x1
+   45. RM_CONTROL 0x2080122b NV2080_CTRL_CMD_GR_GET_TPC_MASK [simple, 24 B] n=11 size=32 params=24 => handled x11
+   46. RM_CONTROL 0x20801227 NV2080_CTRL_CMD_GR_GET_CAPS_V2 [simple, 48 B] n=1 size=32 params=48 => handled x1
+   47. RM_CONTROL 0x20802a0a NV2080_CTRL_CMD_CE_GET_ALL_CAPS [simple, 136 B] n=1 size=32 params=136 => handled x1
+   48. RM_CONTROL 0x20801230 [not in ABI table] n=1 size=32 params=32 => DENIED (no handler, id 0x20801230) x1
+   49. RM_CONTROL 0x2080121b NV2080_CTRL_CMD_GR_GET_GLOBAL_SM_ORDER [simple, 9240 B] n=1 size=32 params=9240 => handled x1
+   50. RM_CONTROL 0x20803801 [not in ABI table] n=1 size=32 params=1928 => DENIED (no handler, id 0x20803801) x1
+   51. RM_CONTROL 0x00801307 NV0080_CTRL_CMD_FB_GET_CAPS_V2 [simple, 3 B] n=1 size=32 params=3 => handled x1
+   52. RM_ALLOC class 0xc661 HOPPER_USERMODE_A [simple, 2 B] n=2 size=48 params=0 => DENIED (no handler, id 0xc661) x2
+   53. RM_CONTROL 0x00000d01 NV0000_CTRL_CMD_CLIENT_GET_ADDR_SPACE_TYPE [simple, 12 B] n=26 size=32 params=12 => handled x26
+   54. NV_ESC_RM_MAP_MEMORY (0x4e) [custom RmMapMemory] n=26 size=56 => handled x26
+   55. NV_ESC_RM_UPDATE_DEVICE_MAPPING_INFO (0x5e) [custom RmUpdateDeviceMappingInfo] n=2 size=40 => DENIED (no handler, id 0xc028465e) x2
+   56. RM_ALLOC class 0x00de RM_USER_SHARED_DATA [simple, 8 B] n=1 size=48 params=0 => DENIED (no handler, id 0xde) x1
+   57. RM_CONTROL 0x20803601 [not in ABI table] n=2 size=32 params=72 => DENIED (no handler, id 0x20803601) x2
+   58. RM_ALLOC class 0x90f1 FERMI_VASPACE_A [custom RmAllocVaspace] n=2 size=48 params=0 => DENIED (no handler, id 0x90f1) x2
+   59. RM_CONTROL 0x20800111 NV2080_CTRL_CMD_GPU_GET_SHORT_NAME_STRING [simple, 64 B] n=1 size=32 params=64 => handled x1
+   60. RM_CONTROL 0x20800110 NV2080_CTRL_CMD_GPU_GET_NAME_STRING [simple, 132 B] n=2 size=32 params=132 => handled x2
+   61. RM_CONTROL 0x20800131 NV2080_CTRL_CMD_GPU_QUERY_COMPUTE_MODE_RULES [simple, 4 B] n=1 size=32 params=4 => handled x1
+   62. RM_CONTROL 0x20808159 [not in ABI table] n=1 size=32 params=332 => DENIED (no handler, id 0x20808159) x1
+   63. RM_CONTROL 0x2080220c [not in ABI table] n=1 size=32 params=0 => DENIED (no handler, id 0x2080220c) x1
+   64. RM_CONTROL 0x20802210 [not in ABI table] n=1 size=32 params=0 => DENIED (no handler, id 0x20802210) x1
+   65. RM_CONTROL 0x0000013a NV0000_CTRL_CMD_SYSTEM_GET_P2P_CAPS_MATRIX [simple, 1352 B] n=1 size=32 params=1352 => DENIED (no handler, id 0x13a) x1
+   66. RM_CONTROL 0x20808162 [not in ABI table] n=1 size=32 params=1 => DENIED (no handler, id 0x20808162) x1
+   67. RM_CONTROL 0x2080182b NV2080_CTRL_CMD_BUS_GET_C2C_INFO [simple, 28 B] n=1 size=32 params=28 => handled x1
+   68. RM_CONTROL 0x20803002 NV2080_CTRL_CMD_NVLINK_GET_NVLINK_STATUS [simple, 13344 B] n=1 size=32 params=13344 => DENIED (no handler, id 0x20803002) x1
+   69. UVM 0x25 UVM_REGISTER_GPU [custom UvmHasFrontendFd] n=1 size=40 => handled x1
+   70. UVM 0x17 UVM_CREATE_RANGE_GROUP [simple, 16 B] n=8 size=16 => DENIED (no handler, id 0x17) x8
+   71. RM_ALLOC class 0x50a0 NV50_MEMORY_VIRTUAL [custom RmAllocMemoryParams] n=1 size=48 params=0 => DENIED (no handler, id 0x50a0) x1
+   72. RM_CONTROL 0x2080200a NV2080_CTRL_CMD_PERF_BOOST [simple, 8 B] n=1 size=32 params=8 => handled x1
+   73. RM_CONTROL 0x20800145 [not in ABI table] n=1 size=32 params=0 => DENIED (no handler, id 0x20800145) x1
+   74. UVM 0x19 UVM_REGISTER_GPU_VASPACE [custom UvmHasFrontendFd] n=1 size=32 => handled x1
+   75. RM_ALLOC class 0x0040 NV01_MEMORY_LOCAL_USER [custom RmAllocMemoryParams] n=18 size=48 params=0 => DENIED (no handler, id 0x40) x18
+   76. UVM 0x49 UVM_CREATE_EXTERNAL_RANGE [simple, 24 B] n=28 size=24 => DENIED (no handler, id 0x49) x28
+   77. UVM 0x21 UVM_MAP_EXTERNAL_ALLOCATION [custom UvmHasFrontendFd] n=28 size=9264 => DENIED (no handler, id 0x21) x28
+   78. RM_ALLOC class 0xa06c KEPLER_CHANNEL_GROUP_A [custom RmAllocChannelGroup] n=3 size=48 params=0 => DENIED (no handler, id 0xa06c) x3
+   79. RM_ALLOC class 0x9067 FERMI_CONTEXT_SHARE_A [custom RmAllocContextShare] n=1 size=48 params=0 => DENIED (no handler, id 0x9067) x1
+   80. RM_ALLOC class 0x003e NV01_MEMORY_SYSTEM [custom RmAllocMemoryParams] n=22 size=48 params=0 => DENIED (no handler, id 0x3e) x22
+   81. RM_ALLOC class 0xc96f BLACKWELL_CHANNEL_GPFIFO_A [custom RmAllocChannelGpfifo] n=16 size=48 params=0 => DENIED (no handler, id 0xc96f) x16
+   82. RM_CONTROL 0x0080170d NV0080_CTRL_CMD_FIFO_GET_CHANNELLIST [custom RmControlHasEmbeddedPtr] n=16 size=32 params=24 => DENIED (no handler, id 0x80170d) x16
+   83. RM_ALLOC class 0xcec0 BLACKWELL_COMPUTE_B [simple, 16 B] n=8 size=48 params=0 => DENIED (no handler, id 0xcec0) x8
+   84. RM_CONTROL 0x906f0101 [not in ABI table] n=20 size=32 params=16 => DENIED (no handler, id 0x906f0101) x20
+   85. RM_ALLOC class 0xcab5 BLACKWELL_DMA_COPY_B [simple, 8 B] n=12 size=48 params=0 => DENIED (no handler, id 0xcab5) x12
+   86. RM_CONTROL 0xc36f0108 NVC36F_CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN [simple, 4 B] n=16 size=32 params=4 => handled x16
+   87. RM_CONTROL 0x20801218 NV2080_CTRL_CMD_GR_GET_CTX_BUFFER_SIZE [simple, 16 B] n=8 size=32 params=16 => handled x8
+   88. UVM 0x1b UVM_REGISTER_CHANNEL [custom UvmHasFrontendFd] n=16 size=56 => DENIED (no handler, id 0x1b) x16
+   89. RM_CONTROL 0xa06c0101 NVA06C_CTRL_CMD_GPFIFO_SCHEDULE [simple, 3 B] n=3 size=32 params=3 => handled x3
+   90. RM_ALLOC class 0x0079 NV01_EVENT_OS_EVENT [custom RmAllocEventOsEvent] n=7 size=48 params=0 => handled x7
+   91. UVM 0x44 UVM_ALLOC_SEMAPHORE_POOL [simple, 9248 B] n=1 size=9248 => DENIED (no handler, id 0x44) x1
+   92. UVM 0x48 UVM_VALIDATE_VA_RANGE [simple, 24 B] n=1 size=24 => handled x1
+   93. RM_ALLOC_MEMORY class 0x0071 n=4 size=56 => DENIED (no handler, id 0x71) x4
+   94. UVM 0x41 UVM_MAP_DYNAMIC_PARALLELISM_REGION [simple, 40 B] n=1 size=40 => DENIED (no handler, id 0x41) x1
+   95. RM_ALLOC class 0x83de GT200_DEBUGGER [simple, 12 B] n=1 size=48 params=0 => DENIED (no handler, id 0x83de) x1
+   96. RM_CONTROL 0x83de0309 [not in ABI table] n=1 size=32 params=4 => DENIED (no handler, id 0x83de0309) x1
+   97. RM_CONTROL 0x20801210 NV2080_CTRL_CMD_GR_SET_CTXSW_PREEMPTION_MODE [simple, 32 B] n=1 size=32 params=32 => handled x1
+   98. RM_CONTROL 0xa06c0103 NVA06C_CTRL_CMD_SET_TIMESLICE [simple, 8 B] n=1 size=32 params=8 => handled x1
+   99. RM_CONTROL 0x00801909 NV0080_CTRL_CMD_PERF_CUDA_LIMIT_SET_CONTROL [simple, 1 B] n=1 size=32 params=1 => handled x1
+  100. UVM 0x22 UVM_FREE [simple, 24 B] n=1 size=24 => handled x1
+copy-out differences (proxy output vs driver output, handled calls):
+  NV_ESC_CARD_INFO (0xc8) [custom FrontendBytes]: block [14..17)[18..19)[20..21)[35..36)[45..46)[52..53) of 2304 B x2
+mmap on device nodes:
+  nvidia-uvm len=2097152 prot=RW flags=MAP_SHARED|MAP_FIXED offset == address; no RM_MAP_MEMORY pending on this fd; ok x1
+  nvidia0 len=2097152 prot=RW flags=MAP_SHARED|MAP_FIXED address hint, offset != address; after RM_MAP_MEMORY on this fd (same length); ok x1
+  nvidia0 len=65536 prot=W flags=MAP_SHARED no address hint, offset 0; after RM_MAP_MEMORY on this fd (same length); ok x2
+  nvidiactl len=2097152 prot=RW flags=MAP_SHARED|MAP_FIXED address hint, offset != address; after RM_MAP_MEMORY on this fd (same length); ok x4
+  nvidiactl len=4096 prot=R flags=MAP_SHARED no address hint, offset 0; after RM_MAP_MEMORY on this fd (length differs); ok x1
+  nvidiactl len=4096 prot=RW flags=MAP_SHARED|MAP_FIXED address hint, offset != address; after RM_MAP_MEMORY on this fd (same length); ok x16
+  nvidiactl len=41943040 prot=RW flags=MAP_SHARED|MAP_FIXED address hint, offset != address; after RM_MAP_MEMORY on this fd (same length); ok x1
+  nvidiactl len=6209536 prot=RW flags=MAP_SHARED|MAP_FIXED address hint, offset != address; after RM_MAP_MEMORY on this fd (length differs); ok x1
+poll on device nodes:
+  poll nvidia0 with other descriptors events=0x1 blocking (timeout 11..100 ms): other descriptor ready x8
+==== nv_trace_audit: cuda_uvm-runsc ====
+driver 580.95.05 -> ABI profile R580 (same-branch fallback to 580.196.11 (unqualified))
+recorder layout tables: 580.196.11
+records=527 unparsed_lines=0 processes=1 ioctls_on_unknown_fd=0
+proxy: capabilities COMPUTE|UTILITY, 1 assigned GPU(s), object tree seeded from 96 native results
+device nodes:
+  nvidia-uvm: native open ok=2 failed=0 adopted=0; proxy open: ok x2
+  nvidia0: native open ok=14 failed=0 adopted=0; proxy open: ok x14
+  nvidiactl: native open ok=25 failed=0 adopted=0; proxy open: ok x25
+ioctls: 413 (nvidia-uvm=93 nvidia0=30 nvidiactl=290)
+ioctl size source: _IOC_SIZE=320 layout_table=93; through the syscall(2) wrapper: 0; return value differs from native: 0
+verdicts: DENIED=248 REJECTED=1 handled=164
+worklist (103 distinct requests, first-seen order):
+    1. NV_ESC_CARD_INFO (0xc8) [custom FrontendBytes] n=2 size=2304 => handled x2
+    2. RM_ALLOC class 0x0000 NV01_ROOT [custom RmAllocRootClient] n=2 size=48 params=0 => DENIED (no handler, id 0x0) x2
+    3. RM_CONTROL 0x00000101 NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION [custom RmControlGetBuildVersion] n=1 size=32 params=40 => DENIED (no handler, id 0x101) x1
+    4. NV_ESC_RM_FREE (0x29) [custom RmFree] n=2 size=16 => REJECTED after the driver: ValidationFailed: unknown RM object (N, N) [object the trace never shows created] x1; handled x1
+    5. RM_CONTROL 0x00000d04 NV0000_CTRL_CMD_CLIENT_SET_INHERITED_SHARE_POLICY [simple, 12 B] n=2 size=32 params=12 => DENIED (no handler, id 0xd04) x2
+    6. RM_ALLOC class 0xcb33 NV_CONFIDENTIAL_COMPUTE [simple, 4 B] n=1 size=48 params=0 => DENIED (no handler, id 0xcb33) x1
+    7. RM_CONTROL 0x000001f0 NV0000_CTRL_CMD_SYSTEM_GET_FEATURES [simple, 4 B] n=1 size=32 params=4 => handled x1
+    8. UVM 0x30000001 UVM_INITIALIZE [custom UvmInitialize] n=1 size=16 => handled x1
+    9. UVM 0x4b UVM_MM_INITIALIZE [custom UvmMmInitialize] n=1 size=8 => handled x1
+   10. UVM 0x27 UVM_PAGEABLE_MEM_ACCESS [simple, 8 B] n=1 size=8 => handled x1
+   11. RM_CONTROL 0x00000214 NV0000_CTRL_CMD_GPU_GET_PROBED_IDS [simple, 384 B] n=1 size=32 params=384 => DENIED (no handler, id 0x214) x1
+   12. RM_CONTROL 0x00000a04 NV0000_CTRL_CMD_SYNC_GPU_BOOST_GROUP_INFO [simple, 2244 B] n=1 size=32 params=2244 => DENIED (no handler, id 0xa04) x1
+   13. RM_CONTROL 0x00000215 NV0000_CTRL_CMD_GPU_ATTACH_IDS [simple, 132 B] n=1 size=32 params=132 => DENIED (no handler, id 0x215) x1
+   14. RM_CONTROL 0xcb330101 NV_CONF_COMPUTE_CTRL_CMD_SYSTEM_GET_CAPABILITIES [simple, 6 B] n=1 size=32 params=6 => handled x1
+   15. RM_CONTROL 0x00000288 NV0000_CTRL_CMD_GPU_GET_ACTIVE_DEVICE_IDS [simple, 3076 B] n=1 size=32 params=3076 => DENIED (no handler, id 0x288) x1
+   16. RM_CONTROL 0x00000205 NV0000_CTRL_CMD_GPU_GET_ID_INFO_V2 [simple, 32 B] n=1 size=32 params=32 => DENIED (no handler, id 0x205) x1
+   17. RM_CONTROL 0x00000201 NV0000_CTRL_CMD_GPU_GET_ATTACHED_IDS [simple, 128 B] n=2 size=32 params=128 => DENIED (no handler, id 0x201) x2
+   18. RM_CONTROL 0x00000202 NV0000_CTRL_CMD_GPU_GET_ID_INFO [custom RmControlHasEmbeddedPtr] n=3 size=32 params=40 => DENIED (no handler, id 0x202) x3
+   19. NV_ESC_REGISTER_FD (0xc9) [custom FrontendRegisterFd] n=10 size=4 => handled x10
+   20. NV_ESC_NUMA_INFO (0xd7) [custom FrontendNumaInfo] n=1 size=560 native_errno=1 native_status_nonzero=0 => DENIED (no handler, id 0xc23046d7) x1
+   21. RM_ALLOC class 0x0080 NV01_DEVICE_0 [custom RmAllocDevice] n=1 size=48 params=0 => DENIED (no handler, id 0x80) x1
+   22. RM_CONTROL 0x00801402 NV0080_CTRL_CMD_HOST_GET_CAPS_V2 [simple, 3 B] n=1 size=32 params=3 => handled x1
+   23. RM_CONTROL 0x00800292 NV0080_CTRL_CMD_GPU_GET_CLASSLIST_V2 [simple, 804 B] n=1 size=32 params=804 => handled x1
+   24. RM_CONTROL 0x00800280 NV0080_CTRL_CMD_GPU_GET_NUM_SUBDEVICES [simple, 4 B] n=1 size=32 params=4 => handled x1
+   25. RM_ALLOC class 0x2080 NV20_SUBDEVICE_0 [custom RmAllocSubdevice] n=1 size=48 params=0 => DENIED (no handler, id 0x2080) x1
+   26. RM_CONTROL 0x20801303 NV2080_CTRL_CMD_FB_GET_INFO_V2 [simple, 1028 B] n=5 size=32 params=1028 => handled x5
+   27. RM_ALLOC class 0x2081 [not in ABI table] n=1 size=48 params=0 => DENIED (no handler, id 0x2081) x1
+   28. RM_CONTROL 0x2080014a NV2080_CTRL_CMD_GPU_GET_GID_INFO [simple, 268 B] n=2 size=32 params=268 => DENIED (no handler, id 0x2080014a) x2
+   29. RM_CONTROL 0x00800289 NV0080_CTRL_CMD_GPU_GET_VIRTUALIZATION_MODE [simple, 8 B] n=1 size=32 params=8 => handled x1
+   30. RM_CONTROL 0x20810108 [not in ABI table] n=1 size=32 params=992 => DENIED (no handler, id 0x20810108) x1
+   31. RM_CONTROL 0x20800102 NV2080_CTRL_CMD_GPU_GET_INFO_V2 [simple, 564 B] n=1 size=32 params=564 => handled x1
+   32. RM_CONTROL 0x20801701 NV2080_CTRL_CMD_MC_GET_ARCH_INFO [simple, 16 B] n=1 size=32 params=16 => handled x1
+   33. RM_CONTROL 0x20801823 NV2080_CTRL_CMD_BUS_GET_INFO_V2 [simple, 420 B] n=2 size=32 params=420 => handled x2
+   34. RM_CONTROL 0x20801801 NV2080_CTRL_CMD_BUS_GET_PCI_INFO [simple, 16 B] n=1 size=32 params=16 => handled x1
+   35. RM_CONTROL 0x20801803 NV2080_CTRL_CMD_BUS_GET_PCI_BAR_INFO [simple, 200 B] n=1 size=32 params=200 => handled x1
+   36. RM_CONTROL 0x2080182a NV2080_CTRL_CMD_BUS_GET_PCIE_SUPPORTED_GPU_ATOMICS [simple, 112 B] n=1 size=32 params=112 => handled x1
+   37. RM_CONTROL 0x2080012f NV2080_CTRL_CMD_GPU_QUERY_ECC_STATUS [simple, 1464 B] n=1 size=32 params=1464 native_errno=0 native_status_nonzero=1 => handled x1
+   38. RM_CONTROL 0x20800170 NV2080_CTRL_CMD_GPU_GET_ENGINES_V2 [simple, 340 B] n=1 size=32 params=340 => handled x1
+   39. RM_CONTROL 0x20800119 NV2080_CTRL_CMD_GPU_GET_SIMULATION_INFO [simple, 4 B] n=1 size=32 params=4 => handled x1
+   40. RM_CONTROL 0x0000027b NV0000_CTRL_CMD_GPU_GET_MEMOP_ENABLE [simple, 4 B] n=1 size=32 params=4 => handled x1
+   41. RM_CONTROL 0x208001a3 [not in ABI table] n=1 size=32 params=56 => DENIED (no handler, id 0x208001a3) x1
+   42. NV_ESC_ALLOC_OS_EVENT (0xce) [custom FrontendHasFd] n=8 size=16 => handled x8
+   43. RM_CONTROL 0x20801201 NV2080_CTRL_CMD_GR_GET_INFO [custom RmControlHasInfoList] n=1 size=32 params=32 => DENIED (no handler, id 0x20801201) x1
+   44. RM_CONTROL 0x2080122a NV2080_CTRL_CMD_GR_GET_GPC_MASK [simple, 24 B] n=1 size=32 params=24 => handled x1
+   45. RM_CONTROL 0x2080122b NV2080_CTRL_CMD_GR_GET_TPC_MASK [simple, 24 B] n=11 size=32 params=24 => handled x11
+   46. RM_CONTROL 0x20801227 NV2080_CTRL_CMD_GR_GET_CAPS_V2 [simple, 48 B] n=1 size=32 params=48 => handled x1
+   47. RM_CONTROL 0x20802a0a NV2080_CTRL_CMD_CE_GET_ALL_CAPS [simple, 136 B] n=1 size=32 params=136 => handled x1
+   48. RM_CONTROL 0x20801230 [not in ABI table] n=1 size=32 params=32 => DENIED (no handler, id 0x20801230) x1
+   49. RM_CONTROL 0x2080121b NV2080_CTRL_CMD_GR_GET_GLOBAL_SM_ORDER [simple, 9240 B] n=1 size=32 params=9240 => handled x1
+   50. RM_CONTROL 0x20803801 [not in ABI table] n=1 size=32 params=1928 => DENIED (no handler, id 0x20803801) x1
+   51. RM_CONTROL 0x00801307 NV0080_CTRL_CMD_FB_GET_CAPS_V2 [simple, 3 B] n=1 size=32 params=3 => handled x1
+   52. RM_ALLOC class 0xc661 HOPPER_USERMODE_A [simple, 2 B] n=2 size=48 params=0 => DENIED (no handler, id 0xc661) x2
+   53. RM_CONTROL 0x00000d01 NV0000_CTRL_CMD_CLIENT_GET_ADDR_SPACE_TYPE [simple, 12 B] n=26 size=32 params=12 => handled x26
+   54. NV_ESC_RM_MAP_MEMORY (0x4e) [custom RmMapMemory] n=26 size=56 => handled x26
+   55. NV_ESC_RM_UPDATE_DEVICE_MAPPING_INFO (0x5e) [custom RmUpdateDeviceMappingInfo] n=2 size=40 => DENIED (no handler, id 0xc028465e) x2
+   56. RM_ALLOC class 0x00de RM_USER_SHARED_DATA [simple, 8 B] n=1 size=48 params=0 => DENIED (no handler, id 0xde) x1
+   57. RM_CONTROL 0x20803601 [not in ABI table] n=2 size=32 params=72 => DENIED (no handler, id 0x20803601) x2
+   58. RM_ALLOC class 0x90f1 FERMI_VASPACE_A [custom RmAllocVaspace] n=2 size=48 params=0 => DENIED (no handler, id 0x90f1) x2
+   59. RM_CONTROL 0x20800111 NV2080_CTRL_CMD_GPU_GET_SHORT_NAME_STRING [simple, 64 B] n=1 size=32 params=64 => handled x1
+   60. RM_CONTROL 0x20800110 NV2080_CTRL_CMD_GPU_GET_NAME_STRING [simple, 132 B] n=2 size=32 params=132 => handled x2
+   61. RM_CONTROL 0x20800131 NV2080_CTRL_CMD_GPU_QUERY_COMPUTE_MODE_RULES [simple, 4 B] n=1 size=32 params=4 => handled x1
+   62. RM_CONTROL 0x20808159 [not in ABI table] n=1 size=32 params=332 => DENIED (no handler, id 0x20808159) x1
+   63. RM_CONTROL 0x2080220c [not in ABI table] n=1 size=32 params=0 => DENIED (no handler, id 0x2080220c) x1
+   64. RM_CONTROL 0x20802210 [not in ABI table] n=1 size=32 params=0 => DENIED (no handler, id 0x20802210) x1
+   65. RM_CONTROL 0x0000013a NV0000_CTRL_CMD_SYSTEM_GET_P2P_CAPS_MATRIX [simple, 1352 B] n=1 size=32 params=1352 => DENIED (no handler, id 0x13a) x1
+   66. RM_CONTROL 0x20808162 [not in ABI table] n=1 size=32 params=1 => DENIED (no handler, id 0x20808162) x1
+   67. RM_CONTROL 0x2080182b NV2080_CTRL_CMD_BUS_GET_C2C_INFO [simple, 28 B] n=1 size=32 params=28 => handled x1
+   68. RM_CONTROL 0x20803002 NV2080_CTRL_CMD_NVLINK_GET_NVLINK_STATUS [simple, 13344 B] n=1 size=32 params=13344 => DENIED (no handler, id 0x20803002) x1
+   69. UVM 0x25 UVM_REGISTER_GPU [custom UvmHasFrontendFd] n=1 size=40 => handled x1
+   70. UVM 0x17 UVM_CREATE_RANGE_GROUP [simple, 16 B] n=8 size=16 => DENIED (no handler, id 0x17) x8
+   71. RM_ALLOC class 0x50a0 NV50_MEMORY_VIRTUAL [custom RmAllocMemoryParams] n=1 size=48 params=0 => DENIED (no handler, id 0x50a0) x1
+   72. RM_CONTROL 0x2080200a NV2080_CTRL_CMD_PERF_BOOST [simple, 8 B] n=1 size=32 params=8 => handled x1
+   73. RM_CONTROL 0x20800145 [not in ABI table] n=1 size=32 params=0 => DENIED (no handler, id 0x20800145) x1
+   74. UVM 0x19 UVM_REGISTER_GPU_VASPACE [custom UvmHasFrontendFd] n=1 size=32 => handled x1
+   75. RM_ALLOC class 0x0040 NV01_MEMORY_LOCAL_USER [custom RmAllocMemoryParams] n=17 size=48 params=0 => DENIED (no handler, id 0x40) x17
+   76. UVM 0x49 UVM_CREATE_EXTERNAL_RANGE [simple, 24 B] n=27 size=24 => DENIED (no handler, id 0x49) x27
+   77. UVM 0x21 UVM_MAP_EXTERNAL_ALLOCATION [custom UvmHasFrontendFd] n=27 size=9264 => DENIED (no handler, id 0x21) x27
+   78. RM_ALLOC class 0xa06c KEPLER_CHANNEL_GROUP_A [custom RmAllocChannelGroup] n=3 size=48 params=0 => DENIED (no handler, id 0xa06c) x3
+   79. RM_ALLOC class 0x9067 FERMI_CONTEXT_SHARE_A [custom RmAllocContextShare] n=1 size=48 params=0 => DENIED (no handler, id 0x9067) x1
+   80. RM_ALLOC class 0x003e NV01_MEMORY_SYSTEM [custom RmAllocMemoryParams] n=22 size=48 params=0 => DENIED (no handler, id 0x3e) x22
+   81. RM_ALLOC class 0xc96f BLACKWELL_CHANNEL_GPFIFO_A [custom RmAllocChannelGpfifo] n=16 size=48 params=0 => DENIED (no handler, id 0xc96f) x16
+   82. RM_CONTROL 0x0080170d NV0080_CTRL_CMD_FIFO_GET_CHANNELLIST [custom RmControlHasEmbeddedPtr] n=16 size=32 params=24 => DENIED (no handler, id 0x80170d) x16
+   83. RM_ALLOC class 0xcec0 BLACKWELL_COMPUTE_B [simple, 16 B] n=8 size=48 params=0 => DENIED (no handler, id 0xcec0) x8
+   84. RM_CONTROL 0x906f0101 [not in ABI table] n=20 size=32 params=16 => DENIED (no handler, id 0x906f0101) x20
+   85. RM_ALLOC class 0xcab5 BLACKWELL_DMA_COPY_B [simple, 8 B] n=12 size=48 params=0 => DENIED (no handler, id 0xcab5) x12
+   86. RM_CONTROL 0xc36f0108 NVC36F_CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN [simple, 4 B] n=16 size=32 params=4 => handled x16
+   87. RM_CONTROL 0x20801218 NV2080_CTRL_CMD_GR_GET_CTX_BUFFER_SIZE [simple, 16 B] n=8 size=32 params=16 => handled x8
+   88. UVM 0x1b UVM_REGISTER_CHANNEL [custom UvmHasFrontendFd] n=16 size=56 => DENIED (no handler, id 0x1b) x16
+   89. RM_CONTROL 0xa06c0101 NVA06C_CTRL_CMD_GPFIFO_SCHEDULE [simple, 3 B] n=3 size=32 params=3 => handled x3
+   90. RM_ALLOC class 0x0079 NV01_EVENT_OS_EVENT [custom RmAllocEventOsEvent] n=7 size=48 params=0 => handled x7
+   91. UVM 0x44 UVM_ALLOC_SEMAPHORE_POOL [simple, 9248 B] n=1 size=9248 => DENIED (no handler, id 0x44) x1
+   92. UVM 0x48 UVM_VALIDATE_VA_RANGE [simple, 24 B] n=2 size=24 => handled x2
+   93. RM_ALLOC_MEMORY class 0x0071 n=4 size=56 => DENIED (no handler, id 0x71) x4
+   94. UVM 0x41 UVM_MAP_DYNAMIC_PARALLELISM_REGION [simple, 40 B] n=1 size=40 => DENIED (no handler, id 0x41) x1
+   95. RM_ALLOC class 0x83de GT200_DEBUGGER [simple, 12 B] n=1 size=48 params=0 => DENIED (no handler, id 0x83de) x1
+   96. RM_CONTROL 0x83de0309 [not in ABI table] n=1 size=32 params=4 => DENIED (no handler, id 0x83de0309) x1
+   97. RM_CONTROL 0x20801210 NV2080_CTRL_CMD_GR_SET_CTXSW_PREEMPTION_MODE [simple, 32 B] n=1 size=32 params=32 => handled x1
+   98. RM_CONTROL 0xa06c0103 NVA06C_CTRL_CMD_SET_TIMESLICE [simple, 8 B] n=1 size=32 params=8 => handled x1
+   99. RM_CONTROL 0x00801909 NV0080_CTRL_CMD_PERF_CUDA_LIMIT_SET_CONTROL [simple, 1 B] n=1 size=32 params=1 => handled x1
+  100. UVM 0x2d UVM_DISABLE_READ_DUPLICATION [simple, 24 B] n=2 size=24 => handled x2
+  101. UVM 0x1f UVM_SET_RANGE_GROUP [simple, 32 B] n=1 size=32 => DENIED (no handler, id 0x1f) x1
+  102. UVM 0x2f UVM_UNSET_ACCESSED_BY [simple, 40 B] n=2 size=40 => DENIED (no handler, id 0x2f) x2
+  103. UVM 0x2b UVM_UNSET_PREFERRED_LOCATION [simple, 24 B] n=1 size=24 => handled x1
+copy-out differences (proxy output vs driver output, handled calls):
+  NV_ESC_CARD_INFO (0xc8) [custom FrontendBytes]: block [14..17)[18..19)[20..21)[35..36)[45..46)[52..53) of 2304 B x2
+mmap on device nodes:
+  nvidia-uvm len=16777216 prot=RW flags=MAP_SHARED|MAP_FIXED offset == address; no RM_MAP_MEMORY pending on this fd; ok x1
+  nvidia-uvm len=2097152 prot=RW flags=MAP_SHARED|MAP_FIXED offset == address; no RM_MAP_MEMORY pending on this fd; ok x1
+  nvidia0 len=2097152 prot=RW flags=MAP_SHARED|MAP_FIXED address hint, offset != address; after RM_MAP_MEMORY on this fd (same length); ok x1
+  nvidia0 len=65536 prot=W flags=MAP_SHARED no address hint, offset 0; after RM_MAP_MEMORY on this fd (same length); ok x2
+  nvidiactl len=2097152 prot=RW flags=MAP_SHARED|MAP_FIXED address hint, offset != address; after RM_MAP_MEMORY on this fd (same length); ok x4
+  nvidiactl len=4096 prot=R flags=MAP_SHARED no address hint, offset 0; after RM_MAP_MEMORY on this fd (length differs); ok x1
+  nvidiactl len=4096 prot=RW flags=MAP_SHARED|MAP_FIXED address hint, offset != address; after RM_MAP_MEMORY on this fd (same length); ok x16
+  nvidiactl len=41943040 prot=RW flags=MAP_SHARED|MAP_FIXED address hint, offset != address; after RM_MAP_MEMORY on this fd (same length); ok x1
+  nvidiactl len=6209536 prot=RW flags=MAP_SHARED|MAP_FIXED address hint, offset != address; after RM_MAP_MEMORY on this fd (length differs); ok x1
+poll on device nodes:
+  poll nvidia0 with other descriptors events=0x1 blocking (timeout 11..100 ms): other descriptor ready x8
+  poll nvidia0 with other descriptors events=0x1 blocking (timeout 11..100 ms): timed out x1
+==== worklist over 10 trace(s): 180 distinct calls, first-seen order ====
+gVisor column: gvisor_nvproxy_580.95.05.tsv; (a) denied here, gVisor allows; (b) denied by both; (c) denied by both and in neither table
+| # | call | n: nvidia-smi / nvidia-smi-q / nvidia-smi-csv / cuda_plain / cuda_uvm / nvidia-smi-runsc / nvidia-smi-q-runsc / nvidia-smi-csv-runsc / cuda_plain-runsc / cuda_uvm-runsc | refused natively: nvidia-smi / nvidia-smi-q / nvidia-smi-csv / cuda_plain / cuda_uvm / nvidia-smi-runsc / nvidia-smi-q-runsc / nvidia-smi-csv-runsc / cuda_plain-runsc / cuda_uvm-runsc | block B | params B | proxy | gVisor |
+|---|---|---|---|---|---|---|---|
+| 1 | NV_ESC_CHECK_VERSION_STR (0xd2) [simple, 72 B] | 1 / 1 / 1 / - / - / 1 / 1 / 1 / - / - | 0 / 0 / 0 / - / - / 0 / 0 / 0 / - / - | 72 |  | handled | allows NV_ESC_CHECK_VERSION_STR |
+| 2 | NV_ESC_SYS_PARAMS (0xd6) [simple, 8 B] | 1 / 1 / 1 / 2 / 2 / - / - / - / - / - | 0 / 0 / 0 / 0 / 0 / - / - / - / - / - | 8 |  | handled | allows NV_ESC_SYS_PARAMS |
+| 3 | NV_ESC_CARD_INFO (0xc8) [custom FrontendBytes] | 1 / 1 / 1 / 2 / 2 / 1 / 1 / 1 / 2 / 2 | 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 | 2304 |  | handled | allows NV_ESC_CARD_INFO |
+| 4 | RM_ALLOC class 0x0000 NV01_ROOT [custom RmAllocRootClient] | 1 / 1 / 1 / 2 / 2 / 1 / 1 / 1 / 2 / 2 | 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 | 48 | 0 | DENIED (no handler, id 0x0) | (a) allows NV01_ROOT |
+| 5 | RM_CONTROL 0x00000214 NV0000_CTRL_CMD_GPU_GET_PROBED_IDS [simple, 384 B] | 2 / 2 / 2 / 1 / 1 / 2 / 2 / 2 / 1 / 1 | 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 | 32 | 384 | DENIED (no handler, id 0x214) | (a) allows NV0000_CTRL_CMD_GPU_GET_PROBED_IDS |
+| 6 | RM_CONTROL 0x0000021b NV0000_CTRL_CMD_GPU_GET_PCI_INFO [simple, 12 B] | 1 / 1 / 1 / - / - / 1 / 1 / 1 / - / - | 0 / 0 / 0 / - / - / 0 / 0 / 0 / - / - | 32 | 12 | DENIED (no handler, id 0x21b) | (a) allows NV0000_CTRL_CMD_GPU_GET_PCI_INFO |
+| 7 | RM_CONTROL 0x00000279 NV0000_CTRL_CMD_GPU_QUERY_DRAIN_STATE [simple, 12 B] | 1 / 1 / 1 / - / - / 1 / 1 / 1 / - / - | 0 / 0 / 0 / - / - / 0 / 0 / 0 / - / - | 32 | 12 | DENIED (no handler, id 0x279) | (a) allows NV0000_CTRL_CMD_GPU_QUERY_DRAIN_STATE |
+| 8 | RM_CONTROL 0x00000289 NV0000_CTRL_CMD_GPU_ASYNC_ATTACH_ID [simple, 4 B] | 1 / 1 / 1 / - / - / 1 / 1 / 1 / - / - | 0 / 0 / 0 / - / - / 0 / 0 / 0 / - / - | 32 | 4 | DENIED (no handler, id 0x289) | (a) allows NV0000_CTRL_CMD_GPU_ASYNC_ATTACH_ID |
+| 9 | NV_ESC_WAIT_OPEN_COMPLETE (0xda) [simple, 8 B] | 1 / 1 / 1 / - / - / 1 / 1 / 1 / - / - | 0 / 0 / 0 / - / - / 0 / 0 / 0 / - / - | 8 |  | handled | allows NV_ESC_WAIT_OPEN_COMPLETE |
+| 10 | RM_ALLOC class 0xc639 [not in ABI table] | 1 / 1 / 1 / - / - / - / - / - / - / - | 0 / 0 / 0 / - / - / - / - / - / - / - | 48 | 0 | DENIED (no handler, id 0xc639) | (c) denies (not in table): status NV_ERR_INVALID_CLASS |
+| 11 | RM_ALLOC class 0xc640 [not in ABI table] | 1 / 1 / 1 / - / - / - / - / - / - / - | 0 / 0 / 0 / - / - / - / - / - / - / - | 48 | 0 | DENIED (no handler, id 0xc640) | (c) denies (not in table): status NV_ERR_INVALID_CLASS |
+| 12 | UVM 0x30000001 UVM_INITIALIZE [custom UvmInitialize] | 1 / 1 / 1 / 1 / 1 / 1 / 1 / 1 / 1 / 1 | 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 | 16 |  | handled | allows UVM_INITIALIZE |
+| 13 | UVM 0x4b UVM_MM_INITIALIZE [custom UvmMmInitialize] | 1 / 1 / 1 / 1 / 1 / 1 / 1 / 1 / 1 / 1 | 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 | 8 |  | handled | allows UVM_MM_INITIALIZE |
+| 14 | RM_CONTROL 0x00000215 NV0000_CTRL_CMD_GPU_ATTACH_IDS [simple, 132 B] | 1 / 1 / 1 / 1 / 1 / 1 / 1 / 1 / 1 / 1 | 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 | 32 | 132 | DENIED (no handler, id 0x215) | (a) allows NV0000_CTRL_CMD_GPU_ATTACH_IDS |
+| 15 | RM_CONTROL 0x00000202 NV0000_CTRL_CMD_GPU_GET_ID_INFO [custom RmControlHasEmbeddedPtr] | 4 / 5 / 4 / 3 / 3 / 4 / 5 / 4 / 3 / 3 | 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 | 32 | 40 | DENIED (no handler, id 0x202) | (a) allows NV0000_CTRL_CMD_GPU_GET_ID_INFO |
+| 16 | RM_CONTROL 0x00000201 NV0000_CTRL_CMD_GPU_GET_ATTACHED_IDS [simple, 128 B] | 2 / 2 / 2 / 2 / 2 / 2 / 2 / 2 / 2 / 2 | 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 | 32 | 128 | DENIED (no handler, id 0x201) | (a) allows NV0000_CTRL_CMD_GPU_GET_ATTACHED_IDS |
+| 17 | NV_ESC_REGISTER_FD (0xc9) [custom FrontendRegisterFd] | 2 / 2 / 2 / 10 / 10 / 2 / 2 / 2 / 10 / 10 | 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 | 4 |  | handled | allows NV_ESC_REGISTER_FD |
+| 18 | NV_ESC_NUMA_INFO (0xd7) [custom FrontendNumaInfo] | 1 / 1 / 1 / 1 / 1 / 1 / 1 / 1 / 1 / 1 | 0 / 0 / 0 / 0 / 0 / 1 / 1 / 1 / 1 / 1 | 560 |  | DENIED (no handler, id 0xc23046d7) | (a) allows NV_ESC_NUMA_INFO |
+| 19 | RM_ALLOC class 0x0080 NV01_DEVICE_0 [custom RmAllocDevice] | 1 / 1 / 1 / 1 / 1 / 1 / 1 / 1 / 1 / 1 | 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 | 48 | 0 | DENIED (no handler, id 0x80) | (a) allows NV01_DEVICE_0 |
+| 20 | RM_CONTROL 0x00800289 NV0080_CTRL_CMD_GPU_GET_VIRTUALIZATION_MODE [simple, 8 B] | 1 / 1 / 1 / 1 / 1 / 1 / 1 / 1 / 1 / 1 | 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 | 32 | 8 | handled | allows NV0080_CTRL_CMD_GPU_GET_VIRTUALIZATION_MODE |
+| 21 | RM_ALLOC class 0x2080 NV20_SUBDEVICE_0 [custom RmAllocSubdevice] | 1 / 1 / 1 / 1 / 1 / 1 / 1 / 1 / 1 / 1 | 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 | 48 | 0 | DENIED (no handler, id 0x2080) | (a) allows NV20_SUBDEVICE_0 |
+| 22 | RM_CONTROL 0x20800406 NV2080_CTRL_CMD_TIMER_GET_GPU_CPU_TIME_CORRELATION_INFO [simple, 264 B] | 2 / 2 / 2 / - / - / 2 / 2 / 2 / - / - | 0 / 0 / 0 / - / - / 0 / 0 / 0 / - / - | 32 | 264 | handled | allows NV2080_CTRL_CMD_TIMER_GET_GPU_CPU_TIME_CORRELATION_INFO |
+| 23 | RM_CONTROL 0x20801701 NV2080_CTRL_CMD_MC_GET_ARCH_INFO [simple, 16 B] | 1 / 1 / 1 / 1 / 1 / 1 / 1 / 1 / 1 / 1 | 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 | 32 | 16 | handled | allows NV2080_CTRL_CMD_MC_GET_ARCH_INFO |
+| 24 | RM_CONTROL 0x2080014a NV2080_CTRL_CMD_GPU_GET_GID_INFO [simple, 268 B] | 1 / 2 / 1 / 2 / 2 / 1 / 2 / 1 / 2 / 2 | 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 | 32 | 268 | DENIED (no handler, id 0x2080014a) | (a) allows NV2080_CTRL_CMD_GPU_GET_GID_INFO |
+| 25 | RM_CONTROL 0x20800102 NV2080_CTRL_CMD_GPU_GET_INFO_V2 [simple, 564 B] | 5 / 9 / 1 / 1 / 1 / 5 / 9 / 1 / 1 / 1 | 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 | 32 | 564 | handled | allows NV2080_CTRL_CMD_GPU_GET_INFO_V2 |
+| 26 | RM_CONTROL 0x00000101 NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION [custom RmControlGetBuildVersion] | 1 / 1 / 1 / 1 / 1 / 1 / 1 / 1 / 1 / 1 | 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 | 32 | 40 | DENIED (no handler, id 0x101) | (a) allows NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION |
+| 27 | RM_CONTROL 0x20800110 NV2080_CTRL_CMD_GPU_GET_NAME_STRING [simple, 132 B] | 1 / 1 / 1 / 2 / 2 / 1 / 1 / 1 / 2 / 2 | 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 | 32 | 132 | handled | allows NV2080_CTRL_CMD_GPU_GET_NAME_STRING |
+| 28 | RM_CONTROL 0x20801802 NV2080_CTRL_CMD_BUS_GET_INFO [custom RmControlHasInfoList] | 1 / 3 / - / - / - / 1 / 3 / - / - / - | 0 / 0 / - / - / - / 0 / 0 / - / - / - | 32 | 16 | DENIED (no handler, id 0x20801802) | (a) allows NV2080_CTRL_CMD_BUS_GET_INFO |
+| 29 | RM_CONTROL 0x20801801 NV2080_CTRL_CMD_BUS_GET_PCI_INFO [simple, 16 B] | 1 / 1 / 1 / 1 / 1 / 1 / 1 / 1 / 1 / 1 | 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 | 32 | 16 | handled | allows NV2080_CTRL_CMD_BUS_GET_PCI_INFO |
+| 30 | RM_CONTROL 0x00800288 NV0080_CTRL_CMD_GPU_QUERY_SW_STATE_PERSISTENCE [simple, 4 B] | 1 / 1 / - / - / - / 1 / 1 / - / - / - | 0 / 0 / - / - / - / 0 / 0 / - / - / - | 32 | 4 | handled | allows NV0080_CTRL_CMD_GPU_QUERY_SW_STATE_PERSISTENCE |
+| 31 | RM_CONTROL 0x0080028e [not in ABI table] | 1 / 1 / 1 / - / - / 1 / 1 / 1 / - / - | 0 / 0 / 0 / - / - / 1 / 1 / 1 / - / - | 32 | 1 | DENIED (no handler, id 0x80028e) | (c) denies (not in table): status NV_ERR_NOT_SUPPORTED |
+| 32 | RM_CONTROL 0x00800294 [not in ABI table] | 1 / 1 / 1 / - / - / 1 / 1 / 1 / - / - | 0 / 0 / 0 / - / - / 1 / 1 / 1 / - / - | 32 | 4 | DENIED (no handler, id 0x800294) | (c) denies (not in table): status NV_ERR_NOT_SUPPORTED |
+| 33 | RM_ALLOC class 0x2081 [not in ABI table] | 1 / 1 / 1 / 1 / 1 / 1 / 1 / 1 / 1 / 1 | 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 | 48 | 0 | DENIED (no handler, id 0x2081) | (a) allows NV2081_BINAPI |
+| 34 | RM_CONTROL 0x20810108 [not in ABI table] | 1 / 2 / 1 / 1 / 1 / 1 / 2 / 1 / 1 / 1 | 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 | 32 | 992 | DENIED (no handler, id 0x20810108) | (a) allows NV2081_BINAPI control (any cmd of class 0x2081) |
+| 35 | RM_ALLOC class 0x0073 [not in ABI table] | 1 / 1 / - / - / - / 1 / 1 / - / - / - | 0 / 0 / - / - / - / 1 / 1 / - / - / - | 48 | 0 | DENIED (no handler, id 0x73) | (b) denies NV04_DISPLAY_COMMON (graphics only): status NV_ERR_INVALID_CLASS |
+| 36 | RM_CONTROL 0x00730102 [not in ABI table] | 2 / 1 / - / - / - / - / - / - / - / - | 0 / 0 / - / - / - / - / - / - / - / - | 32 | 12 | DENIED (no handler, id 0x730102) | (c) denies (not in table): status NV_ERR_NOT_SUPPORTED |
+| 37 | RM_CONTROL 0x0073010c [not in ABI table] | 8 / 4 / - / - / - / - / - / - / - / - | 0 / 0 / - / - / - / - / - / - / - / - | 32 | 16 | DENIED (no handler, id 0x73010c) | (c) denies (not in table): status NV_ERR_NOT_SUPPORTED |
+| 38 | RM_CONTROL 0x2080014b NV2080_CTRL_CMD_GPU_GET_INFOROM_OBJECT_VERSION [simple, 5 B] | 6 / 6 / - / - / - / 6 / 6 / - / - / - | 4 / 4 / - / - / - / 4 / 4 / - / - / - | 32 | 5 | handled | allows NV2080_CTRL_CMD_GPU_GET_INFOROM_OBJECT_VERSION |
+| 39 | RM_CONTROL 0x20800157 NV2080_CTRL_CMD_GPU_QUERY_INFOROM_ECC_SUPPORT [simple, 0 B] | 1 / 1 / - / - / - / 1 / 1 / - / - / - | 1 / 1 / - / - / - / 1 / 1 / - / - / - | 32 | 0 | handled | allows NV2080_CTRL_CMD_GPU_QUERY_INFOROM_ECC_SUPPORT |
+| 40 | RM_CONTROL 0x20801357 NV2080_CTRL_CMD_FB_QUERY_DRAM_ENCRYPTION_INFOROM_SUPPORT [simple, 4 B] | 1 / 1 / - / - / - / 1 / 1 / - / - / - | 0 / 0 / - / - / - / 0 / 0 / - / - / - | 32 | 4 | handled | allows NV2080_CTRL_CMD_FB_QUERY_DRAM_ENCRYPTION_INFOROM_SUPPORT_V575 |
+| 41 | RM_CONTROL 0x2080852e [not in ABI table] | 1 / 1 / - / - / - / 1 / 1 / - / - / - | 0 / 0 / - / - / - / 0 / 0 / - / - / - | 32 | 528 | DENIED (no handler, id 0x2080852e) | (a) allows legacy GSS control (any cmd & 0x8000) |
+| 42 | RM_CONTROL 0x2080852f [not in ABI table] | 1 / 1 / - / - / - / 1 / 1 / - / - / - | 0 / 0 / - / - / - / 0 / 0 / - / - / - | 32 | 776 | DENIED (no handler, id 0x2080852f) | (a) allows legacy GSS control (any cmd & 0x8000) |
+| 43 | RM_ALLOC class 0x00de RM_USER_SHARED_DATA [simple, 8 B] | 1 / 1 / 1 / 1 / 1 / 1 / 1 / 1 / 1 / 1 | 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 | 48 | 0 | DENIED (no handler, id 0xde) | (a) allows RM_USER_SHARED_DATA |
+| 44 | RM_CONTROL 0x00000d01 NV0000_CTRL_CMD_CLIENT_GET_ADDR_SPACE_TYPE [simple, 12 B] | 1 / 1 / 1 / 26 / 26 / 1 / 1 / 1 / 26 / 26 | 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 | 32 | 12 | handled | allows NV0000_CTRL_CMD_CLIENT_GET_ADDR_SPACE_TYPE |
+| 45 | NV_ESC_RM_MAP_MEMORY (0x4e) [custom RmMapMemory] | 1 / 1 / 1 / 26 / 26 / 1 / 1 / 1 / 26 / 26 | 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 | 56 |  | handled | allows NV_ESC_RM_MAP_MEMORY |
+| 46 | RM_CONTROL 0x00de0001 [not in ABI table] | 3 / 6 / 1 / - / - / 3 / 6 / 1 / - / - | 0 / 0 / 0 / - / - / 0 / 0 / 0 / - / - | 32 | 8 | DENIED (no handler, id 0xde0001) | (a) allows NV00DE_CTRL_CMD_REQUEST_DATA_POLL |
+| 47 | RM_CONTROL 0x2080a618 [not in ABI table] | 1 / 1 / - / - / - / 1 / 1 / - / - / - | 0 / 0 / - / - / - / 0 / 0 / - / - / - | 32 | 8620 | DENIED (no handler, id 0x2080a618) | (a) allows legacy GSS control (any cmd & 0x8000) |
+| 48 | RM_CONTROL 0x2080a612 [not in ABI table] | 1 / 1 / - / - / - / 1 / 1 / - / - / - | 0 / 0 / - / - / - / 0 / 0 / - / - / - | 32 | 11680 | DENIED (no handler, id 0x2080a612) | (a) allows legacy GSS control (any cmd & 0x8000) |
+| 49 | RM_CONTROL 0x20801303 NV2080_CTRL_CMD_FB_GET_INFO_V2 [simple, 1028 B] | 1 / 3 / 2 / 5 / 5 / 1 / 3 / 2 / 5 / 5 | 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 | 32 | 1028 | handled | allows NV2080_CTRL_CMD_FB_GET_INFO_V2 |
+| 50 | RM_CONTROL 0x20809009 [not in ABI table] | 1 / 1 / 1 / - / - / 1 / 1 / 1 / - / - | 0 / 0 / 0 / - / - / 0 / 0 / 0 / - / - | 32 | 8 | DENIED (no handler, id 0x20809009) | (a) allows legacy GSS control (any cmd & 0x8000) |
+| 51 | RM_CONTROL 0x20809064 [not in ABI table] | 4 / 4 / 4 / - / - / 4 / 4 / 4 / - / - | 0 / 0 / 0 / - / - / 0 / 0 / 0 / - / - | 32 | 520 | DENIED (no handler, id 0x20809064) | (a) allows legacy GSS control (any cmd & 0x8000) |
+| 52 | RM_CONTROL 0x20800131 NV2080_CTRL_CMD_GPU_QUERY_COMPUTE_MODE_RULES [simple, 4 B] | 1 / 1 / - / 1 / 1 / 1 / 1 / - / 1 / 1 | 0 / 0 / - / 0 / 0 / 0 / 0 / - / 0 / 0 | 32 | 4 | handled | allows NV2080_CTRL_CMD_GPU_QUERY_COMPUTE_MODE_RULES |
+| 53 | RM_CONTROL 0x00800292 NV0080_CTRL_CMD_GPU_GET_CLASSLIST_V2 [simple, 804 B] | 2 / 2 / - / 1 / 1 / 2 / 2 / - / 1 / 1 | 0 / 0 / - / 0 / 0 / 0 / 0 / - / 0 / 0 | 32 | 804 | handled | allows NV0080_CTRL_CMD_GPU_GET_CLASSLIST_V2 |
+| 54 | RM_CONTROL 0x2080018d NV2080_CTRL_CMD_GPU_GET_PIDS [simple, 3812 B] | 3 / 3 / - / - / - / 3 / 3 / - / - / - | 0 / 0 / - / - / - / 0 / 0 / - / - / - | 32 | 3812 | DENIED (no handler, id 0x2080018d) | (a) allows NV2080_CTRL_CMD_GPU_GET_PIDS |
+| 55 | RM_ALLOC class 0x208f [not in ABI table] | 1 / - / - / - / - / 1 / 1 / - / - / - | 0 / - / - / - / - / 0 / 0 / - / - / - | 48 | 0 | DENIED (no handler, id 0x208f) | (a) allows NV20_SUBDEVICE_DIAG |
+| 56 | RM_CONTROL 0x208f1105 [not in ABI table] | 1 / - / - / - / - / 1 / 1 / - / - / - | 0 / - / - / - / - / 0 / 0 / - / - / - | 32 | 8 | DENIED (no handler, id 0x208f1105) | (a) allows NV208F_CTRL_CMD_GPU_VERIFY_INFOROM |
+| 57 | UVM 0x30000002 UVM_DEINITIALIZE [custom UvmNoParams] | 1 / 1 / 1 / - / - / 1 / 1 / 1 / - / - | 0 / 0 / 0 / - / - / 0 / 0 / 0 / - / - | 1024 |  | handled | allows UVM_DEINITIALIZE |
+| 58 | NV_ESC_RM_FREE (0x29) [custom RmFree] | 5 / 4 / 3 / 3 / 2 / 4 / 4 / 3 / 3 / 2 | 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 | 16 |  | handled; REJECTED after the driver: ValidationFailed: unknown RM object (N, N) [object the trace never shows created] | (a) allows NV_ESC_RM_FREE |
+| 59 | RM_CONTROL 0x00000216 NV0000_CTRL_CMD_GPU_DETACH_IDS [simple, 128 B] | 1 / 1 / 1 / - / - / 1 / 1 / 1 / - / - | 0 / 0 / 0 / - / - / 0 / 0 / 0 / - / - | 32 | 128 | DENIED (no handler, id 0x216) | (a) allows NV0000_CTRL_CMD_GPU_DETACH_IDS |
+| 60 | RM_CONTROL 0x00730107 [not in ABI table] | - / 1 / - / - / - / - / - / - / - / - | - / 0 / - / - / - / - / - / - / - / - | 32 | 12 | DENIED (no handler, id 0x730107) | (c) denies (not in table): status NV_ERR_NOT_SUPPORTED |
+| 61 | RM_CONTROL 0x00730108 [not in ABI table] | - / 1 / - / - / - / - / - / - / - / - | - / 0 / - / - / - / - / - / - / - / - | 32 | 16 | DENIED (no handler, id 0x730108) | (c) denies (not in table): status NV_ERR_NOT_SUPPORTED |
+| 62 | RM_CONTROL 0x00000205 NV0000_CTRL_CMD_GPU_GET_ID_INFO_V2 [simple, 32 B] | - / 1 / - / 1 / 1 / - / 1 / - / 1 / 1 | - / 0 / - / 0 / 0 / - / 0 / - / 0 / 0 | 32 | 32 | DENIED (no handler, id 0x205) | (a) allows NV0000_CTRL_CMD_GPU_GET_ID_INFO_V2 |
+| 63 | UVM 0x27 UVM_PAGEABLE_MEM_ACCESS [simple, 8 B] | - / 1 / - / 1 / 1 / - / 1 / - / 1 / 1 | - / 0 / - / 0 / 0 / - / 0 / - / 0 / 0 | 8 |  | handled | allows UVM_PAGEABLE_MEM_ACCESS |
+| 64 | RM_CONTROL 0x00000b02 [not in ABI table] | - / 1 / - / - / - / - / 1 / - / - / - | - / 0 / - / - / - / - / 1 / - / - / - | 32 | 12 | DENIED (no handler, id 0xb02) | (b) denies NV0000_CTRL_CMD_GPUACCT_GET_ACCOUNTING_STATE (graphics only): status NV_ERR_NOT_SUPPORTED |
+| 65 | RM_CONTROL 0x2080013f NV2080_CTRL_CMD_GPU_GET_OEM_BOARD_INFO [simple, 136 B] | - / 3 / - / - / - / - / 3 / - / - / - | - / 0 / - / - / - / - / 0 / - / - / - | 32 | 136 | handled | allows NV2080_CTRL_CMD_GPU_GET_OEM_BOARD_INFO |
+| 66 | RM_CONTROL 0x20800802 [not in ABI table] | - / 1 / - / - / - / - / 1 / - / - / - | - / 0 / - / - / - / - / 0 / - / - / - | 32 | 16 | DENIED (no handler, id 0x20800802) | (a) allows NV2080_CTRL_CMD_BIOS_GET_INFO |
+| 67 | RM_CONTROL 0x208001a4 [not in ABI table] | - / 1 / - / - / - / - / 1 / - / - / - | - / 0 / - / - / - / - / 1 / - / - / - | 32 | 16 | DENIED (no handler, id 0x208001a4) | (b) denies NV2080_CTRL_CMD_GPU_GET_CHIP_DETAILS (graphics only): status NV_ERR_NOT_SUPPORTED |
+| 68 | RM_CONTROL 0x20803083 [not in ABI table] | - / 1 / - / - / - / - / 1 / - / - / - | - / 0 / - / - / - / - / 1 / - / - / - | 32 | 39 | DENIED (no handler, id 0x20803083) | (b) denies NV2080_CTRL_CMD_NVLINK_GET_PLATFORM_INFO (fabric-imex|graphics only): status NV_ERR_NOT_SUPPORTED |
+| 69 | RM_CONTROL 0x20800156 NV2080_CTRL_CMD_GPU_GET_INFOROM_IMAGE_VERSION [simple, 16 B] | - / 1 / - / - / - / - / 1 / - / - / - | - / 0 / - / - / - / - / 0 / - / - / - | 32 | 16 | handled | allows NV2080_CTRL_CMD_GPU_GET_INFOROM_IMAGE_VERSION |
+| 70 | RM_ALLOC class 0x90e7 GF100_SUBDEVICE_INFOROM [simple, 0 B] | - / 1 / - / - / - / - / 1 / - / - / - | - / 0 / - / - / - / - / 1 / - / - / - | 48 | 0 | DENIED (no handler, id 0x90e7) | (b) denies GF100_SUBDEVICE_INFOROM (graphics only): status NV_ERR_INVALID_CLASS |
+| 71 | RM_CONTROL 0x90e70113 [not in ABI table] | - / 1 / - / - / - / - / - / - / - / - | - / 1 / - / - / - / - / - / - / - / - | 32 | 16 | DENIED (no handler, id 0x90e70113) | (b) denies NV90E7_CTRL_CMD_BBX_GET_LAST_FLUSH_TIME (graphics only): status NV_ERR_NOT_SUPPORTED |
+| 72 | RM_CONTROL 0x2080182b NV2080_CTRL_CMD_BUS_GET_C2C_INFO [simple, 28 B] | - / 1 / - / 1 / 1 / - / 1 / - / 1 / 1 | - / 0 / - / 0 / 0 / - / 0 / - / 0 / 0 | 32 | 28 | handled | allows NV2080_CTRL_CMD_BUS_GET_C2C_INFO |
+| 73 | RM_CONTROL 0x208001b2 NV2080_CTRL_CMD_GPU_GET_RECOVERY_ACTION [simple, 4 B] | - / 1 / - / - / - / - / 1 / - / - / - | - / 0 / - / - / - / - / 1 / - / - / - | 32 | 4 | handled | HANDLED HERE ONLY: denies NV2080_CTRL_CMD_GPU_GET_RECOVERY_ACTION (graphics only): status NV_ERR_NOT_SUPPORTED |
+| 74 | RM_CONTROL 0x20803601 [not in ABI table] | - / 1 / - / 2 / 2 / - / 1 / - / 2 / 2 | - / 0 / - / 0 / 0 / - / 0 / - / 0 / 0 | 32 | 72 | DENIED (no handler, id 0x20803601) | (a) allows NV2080_CTRL_CMD_GSP_GET_FEATURES |
+| 75 | RM_CONTROL 0x20801813 [not in ABI table] | - / 2 / - / - / - / - / 2 / - / - / - | - / 0 / - / - / - / - / 2 / - / - / - | 32 | 76 | DENIED (no handler, id 0x20801813) | (b) denies NV2080_CTRL_CMD_BUS_GET_PEX_COUNTERS (graphics only): status NV_ERR_NOT_SUPPORTED |
+| 76 | RM_CONTROL 0x20801819 [not in ABI table] | - / 4 / - / - / - / - / 2 / - / - / - | - / 0 / - / - / - / - / 2 / - / - / - | 32 | 32 | DENIED (no handler, id 0x20801819) | (b) denies NV2080_CTRL_CMD_BUS_GET_PEX_UTIL_COUNTERS (graphics only): status NV_ERR_NOT_SUPPORTED |
+| 77 | RM_CONTROL 0x20801829 [not in ABI table] | - / 1 / - / - / - / - / 1 / - / - / - | - / 0 / - / - / - / - / 1 / - / - / - | 32 | 12 | DENIED (no handler, id 0x20801829) | (b) denies NV2080_CTRL_CMD_BUS_GET_PCIE_REQ_ATOMICS_CAPS (graphics only): status NV_ERR_NOT_SUPPORTED |
+| 78 | RM_CONTROL 0x20801830 [not in ABI table] | - / 1 / - / - / - / - / 1 / - / - / - | - / 0 / - / - / - / - / 1 / - / - / - | 32 | 4 | DENIED (no handler, id 0x20801830) | (b) denies NV2080_CTRL_CMD_BUS_GET_PCIE_CPL_ATOMICS_CAPS (graphics only): status NV_ERR_NOT_SUPPORTED |
+| 79 | RM_CONTROL 0x2080a080 [not in ABI table] | - / 2 / - / - / - / - / 2 / - / - / - | - / 0 / - / - / - / - / 0 / - / - / - | 32 | 52 | DENIED (no handler, id 0x2080a080) | (a) allows legacy GSS control (any cmd & 0x8000) |
+| 80 | RM_CONTROL 0x20808546 [not in ABI table] | - / 17 / - / - / - / - / 17 / - / - / - | - / 15 / - / - / - / - / 15 / - / - / - | 32 | 24 | DENIED (no handler, id 0x20808546) | (a) allows legacy GSS control (any cmd & 0x8000) |
+| 81 | RM_CONTROL 0x20808542 [not in ABI table] | - / 1 / - / - / - / - / 1 / - / - / - | - / 0 / - / - / - / - / 0 / - / - / - | 32 | 504 | DENIED (no handler, id 0x20808542) | (a) allows legacy GSS control (any cmd & 0x8000) |
+| 82 | RM_CONTROL 0x20809038 [not in ABI table] | - / 1 / - / - / - / - / 1 / - / - / - | - / 1 / - / - / - / - / 1 / - / - / - | 32 | 4 | DENIED (no handler, id 0x20809038) | (a) allows legacy GSS control (any cmd & 0x8000) |
+| 83 | RM_CONTROL 0x2080016d [not in ABI table] | - / 1 / - / - / - / - / 1 / - / - / - | - / 0 / - / - / - / - / 1 / - / - / - | 32 | 12 | DENIED (no handler, id 0x2080016d) | (b) denies NV2080_CTRL_CMD_GPU_GET_NVENC_SW_SESSION_STATS (graphics only): status NV_ERR_NOT_SUPPORTED |
+| 84 | RM_CONTROL 0x2080017b [not in ABI table] | - / 1 / - / - / - / - / 1 / - / - / - | - / 0 / - / - / - / - / 1 / - / - / - | 32 | 12 | DENIED (no handler, id 0x2080017b) | (b) denies NV2080_CTRL_CMD_GPU_GET_NVFBC_SW_SESSION_STATS (graphics only): status NV_ERR_NOT_SUPPORTED |
+| 85 | RM_CONTROL 0x20801355 [not in ABI table] | - / 1 / - / - / - / - / 1 / - / - / - | - / 0 / - / - / - / - / 1 / - / - / - | 32 | 4 | DENIED (no handler, id 0x20801355) | (b) denies NV2080_CTRL_CMD_FB_QUERY_DRAM_ENCRYPTION_PENDING_CONFIGURATION (graphics only): status NV_ERR_NOT_SUPPORTED |
+| 86 | RM_CONTROL 0x20801358 NV2080_CTRL_CMD_FB_QUERY_DRAM_ENCRYPTION_STATUS [simple, 4 B] | - / 1 / - / - / - / - / - / - / - / - | - / 0 / - / - / - / - / - / - / - / - | 32 | 4 | handled | allows NV2080_CTRL_CMD_FB_QUERY_DRAM_ENCRYPTION_STATUS_V575 |
+| 87 | RM_CONTROL 0x20803401 NV2080_CTRL_CMD_ECC_GET_VOLATILE_COUNTS [simple, 40 B] | - / 1 / - / - / - / - / 1 / - / - / - | - / 0 / - / - / - / - / 0 / - / - / - | 32 | 40 | handled | allows NV2080_CTRL_CMD_ECC_GET_ECI_COUNTERS |
+| 88 | RM_CONTROL 0x20803400 NV2080_CTRL_CMD_ECC_GET_CLIENT_EXPOSED_COUNTERS [simple, 96 B] | - / 1 / - / - / - / - / 1 / - / - / - | - / 1 / - / - / - / - / 1 / - / - / - | 32 | 96 | handled | allows NV2080_CTRL_CMD_ECC_GET_CLIENT_EXPOSED_COUNTERS |
+| 89 | RM_CONTROL 0x2080012f NV2080_CTRL_CMD_GPU_QUERY_ECC_STATUS [simple, 1464 B] | - / 1 / - / 1 / 1 / - / 1 / - / 1 / 1 | - / 1 / - / 1 / 1 / - / 1 / - / 1 / 1 | 32 | 1464 | handled | allows NV2080_CTRL_CMD_GPU_QUERY_ECC_STATUS |
+| 90 | RM_CONTROL 0x20803404 [not in ABI table] | - / 1 / - / - / - / - / 1 / - / - / - | - / 0 / - / - / - / - / 1 / - / - / - | 32 | 2 | DENIED (no handler, id 0x20803404) | (b) denies NV2080_CTRL_CMD_ECC_GET_REPAIR_STATUS (graphics only): status NV_ERR_NOT_SUPPORTED |
+| 91 | RM_CONTROL 0x20801322 [not in ABI table] | - / 1 / - / - / - / - / 1 / - / - / - | - / 1 / - / - / - / - / 1 / - / - / - | 32 | 2056 | DENIED (no handler, id 0x20801322) | (b) denies NV2080_CTRL_CMD_FB_GET_OFFLINED_PAGES (graphics only): status NV_ERR_NOT_SUPPORTED |
+| 92 | RM_CONTROL 0x20801344 NV2080_CTRL_CMD_FB_GET_REMAPPED_ROWS [simple, 6152 B] | - / 1 / - / - / - / - / 1 / - / - / - | - / 1 / - / - / - / - / 1 / - / - / - | 32 | 6152 | handled | allows NV2080_CTRL_CMD_FB_GET_REMAPPED_ROWS |
+| 93 | RM_CONTROL 0x2080852a [not in ABI table] | - / 3 / - / - / - / - / 3 / - / - / - | - / 0 / - / - / - / - / 0 / - / - / - | 32 | 1784 | DENIED (no handler, id 0x2080852a) | (a) allows legacy GSS control (any cmd & 0x8000) |
+| 94 | RM_CONTROL 0x2080852b [not in ABI table] | - / 1 / - / - / - / - / 1 / - / - / - | - / 0 / - / - / - / - / 0 / - / - / - | 32 | 2836 | DENIED (no handler, id 0x2080852b) | (a) allows legacy GSS control (any cmd & 0x8000) |
+| 95 | RM_CONTROL 0x2080852c [not in ABI table] | - / 2 / - / - / - / - / 2 / - / - / - | - / 0 / - / - / - / - / 0 / - / - / - | 32 | 1440 | DENIED (no handler, id 0x2080852c) | (a) allows legacy GSS control (any cmd & 0x8000) |
+| 96 | RM_CONTROL 0x20808536 [not in ABI table] | - / 1 / - / - / - / - / 1 / - / - / - | - / 0 / - / - / - / - / 0 / - / - / - | 32 | 1812 | DENIED (no handler, id 0x20808536) | (a) allows legacy GSS control (any cmd & 0x8000) |
+| 97 | RM_CONTROL 0x2080853a [not in ABI table] | - / 1 / - / - / - / - / 1 / - / - / - | - / 0 / - / - / - / - / 0 / - / - / - | 32 | 1456 | DENIED (no handler, id 0x2080853a) | (a) allows legacy GSS control (any cmd & 0x8000) |
+| 98 | RM_CONTROL 0x2080a63c [not in ABI table] | - / 1 / - / - / - / - / 1 / - / - / - | - / 1 / - / - / - / - / 1 / - / - / - | 32 | 16 | DENIED (no handler, id 0x2080a63c) | (a) allows legacy GSS control (any cmd & 0x8000) |
+| 99 | RM_CONTROL 0x2080a0f2 [not in ABI table] | - / 1 / - / - / - / - / 1 / - / - / - | - / 1 / - / - / - / - / 1 / - / - / - | 32 | 96 | DENIED (no handler, id 0x2080a0f2) | (a) allows legacy GSS control (any cmd & 0x8000) |
+| 100 | RM_CONTROL 0x2080a084 [not in ABI table] | - / 1 / - / - / - / - / 1 / - / - / - | - / 0 / - / - / - / - / 0 / - / - / - | 32 | 4 | DENIED (no handler, id 0x2080a084) | (a) allows legacy GSS control (any cmd & 0x8000) |
+| 101 | RM_CONTROL 0x2080a06e [not in ABI table] | - / 1 / - / - / - / - / 1 / - / - / - | - / 0 / - / - / - / - / 0 / - / - / - | 32 | 1 | DENIED (no handler, id 0x2080a06e) | (a) allows legacy GSS control (any cmd & 0x8000) |
+| 102 | RM_CONTROL 0x2080a0a7 [not in ABI table] | - / 1 / - / - / - / - / 1 / - / - / - | - / 0 / - / - / - / - / 0 / - / - / - | 32 | 14988 | DENIED (no handler, id 0x2080a0a7) | (a) allows legacy GSS control (any cmd & 0x8000) |
+| 103 | RM_CONTROL 0x2080a060 [not in ABI table] | - / 1 / - / - / - / - / 1 / - / - / - | - / 0 / - / - / - / - / 0 / - / - / - | 32 | 28 | DENIED (no handler, id 0x2080a060) | (a) allows legacy GSS control (any cmd & 0x8000) |
+| 104 | RM_CONTROL 0x20809019 [not in ABI table] | - / 1 / - / - / - / - / 1 / - / - / - | - / 0 / - / - / - / - / 0 / - / - / - | 32 | 10800 | DENIED (no handler, id 0x20809019) | (a) allows legacy GSS control (any cmd & 0x8000) |
+| 105 | RM_CONTROL 0x2080a0a8 [not in ABI table] | - / 4 / - / - / - / - / 4 / - / - / - | - / 0 / - / - / - / - / 0 / - / - / - | 32 | 19724 | DENIED (no handler, id 0x2080a0a8) | (a) allows legacy GSS control (any cmd & 0x8000) |
+| 106 | RM_CONTROL 0x2080a0a4 [not in ABI table] | - / 1 / - / - / - / - / 1 / - / - / - | - / 0 / - / - / - / - / 0 / - / - / - | 32 | 67396 | DENIED (no handler, id 0x2080a0a4) | (a) allows legacy GSS control (any cmd & 0x8000) |
+| 107 | RM_CONTROL 0x208001a3 [not in ABI table] | - / 1 / - / 1 / 1 / - / 1 / - / 1 / 1 | - / 0 / - / 0 / 0 / - / 0 / - / 0 / 0 | 32 | 56 | DENIED (no handler, id 0x208001a3) | (a) allows NV2080_CTRL_CMD_GET_GPU_FABRIC_PROBE_INFO |
+| 108 | RM_CONTROL 0x00000d04 NV0000_CTRL_CMD_CLIENT_SET_INHERITED_SHARE_POLICY [simple, 12 B] | - / - / - / 2 / 2 / - / - / - / 2 / 2 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 12 | DENIED (no handler, id 0xd04) | (a) allows NV0000_CTRL_CMD_CLIENT_SET_INHERITED_SHARE_POLICY |
+| 109 | RM_ALLOC class 0xcb33 NV_CONFIDENTIAL_COMPUTE [simple, 4 B] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 48 | 0 | DENIED (no handler, id 0xcb33) | (a) allows NV_CONFIDENTIAL_COMPUTE |
+| 110 | RM_CONTROL 0x000001f0 NV0000_CTRL_CMD_SYSTEM_GET_FEATURES [simple, 4 B] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 4 | handled | allows NV0000_CTRL_CMD_SYSTEM_GET_FEATURES |
+| 111 | RM_CONTROL 0x00000a04 NV0000_CTRL_CMD_SYNC_GPU_BOOST_GROUP_INFO [simple, 2244 B] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 2244 | DENIED (no handler, id 0xa04) | (a) allows NV0000_CTRL_CMD_SYNC_GPU_BOOST_GROUP_INFO |
+| 112 | RM_CONTROL 0xcb330101 NV_CONF_COMPUTE_CTRL_CMD_SYSTEM_GET_CAPABILITIES [simple, 6 B] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 6 | handled | allows NV_CONF_COMPUTE_CTRL_CMD_SYSTEM_GET_CAPABILITIES |
+| 113 | RM_CONTROL 0x00000288 NV0000_CTRL_CMD_GPU_GET_ACTIVE_DEVICE_IDS [simple, 3076 B] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 3076 | DENIED (no handler, id 0x288) | (a) allows NV0000_CTRL_CMD_GPU_GET_ACTIVE_DEVICE_IDS |
+| 114 | RM_CONTROL 0x00801402 NV0080_CTRL_CMD_HOST_GET_CAPS_V2 [simple, 3 B] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 3 | handled | allows NV0080_CTRL_CMD_HOST_GET_CAPS_V2 |
+| 115 | RM_CONTROL 0x00800280 NV0080_CTRL_CMD_GPU_GET_NUM_SUBDEVICES [simple, 4 B] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 4 | handled | allows NV0080_CTRL_CMD_GPU_GET_NUM_SUBDEVICES |
+| 116 | RM_CONTROL 0x20801823 NV2080_CTRL_CMD_BUS_GET_INFO_V2 [simple, 420 B] | - / - / - / 2 / 2 / - / - / - / 2 / 2 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 420 | handled | allows NV2080_CTRL_CMD_BUS_GET_INFO_V2 |
+| 117 | RM_CONTROL 0x20801803 NV2080_CTRL_CMD_BUS_GET_PCI_BAR_INFO [simple, 200 B] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 200 | handled | allows NV2080_CTRL_CMD_BUS_GET_PCI_BAR_INFO |
+| 118 | RM_CONTROL 0x2080182a NV2080_CTRL_CMD_BUS_GET_PCIE_SUPPORTED_GPU_ATOMICS [simple, 112 B] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 112 | handled | allows NV2080_CTRL_CMD_BUS_GET_PCIE_SUPPORTED_GPU_ATOMICS |
+| 119 | RM_CONTROL 0x20800170 NV2080_CTRL_CMD_GPU_GET_ENGINES_V2 [simple, 340 B] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 340 | handled | allows NV2080_CTRL_CMD_GPU_GET_ENGINES_V2 |
+| 120 | RM_CONTROL 0x20800119 NV2080_CTRL_CMD_GPU_GET_SIMULATION_INFO [simple, 4 B] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 4 | handled | allows NV2080_CTRL_CMD_GPU_GET_SIMULATION_INFO |
+| 121 | RM_CONTROL 0x0000027b NV0000_CTRL_CMD_GPU_GET_MEMOP_ENABLE [simple, 4 B] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 4 | handled | allows NV0000_CTRL_CMD_GPU_GET_MEMOP_ENABLE |
+| 122 | NV_ESC_ALLOC_OS_EVENT (0xce) [custom FrontendHasFd] | - / - / - / 8 / 8 / - / - / - / 8 / 8 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 16 |  | handled | allows NV_ESC_ALLOC_OS_EVENT |
+| 123 | RM_CONTROL 0x20801201 NV2080_CTRL_CMD_GR_GET_INFO [custom RmControlHasInfoList] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 32 | DENIED (no handler, id 0x20801201) | (a) allows NV2080_CTRL_CMD_GR_GET_INFO |
+| 124 | RM_CONTROL 0x2080122a NV2080_CTRL_CMD_GR_GET_GPC_MASK [simple, 24 B] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 24 | handled | allows NV2080_CTRL_CMD_GR_GET_GPC_MASK |
+| 125 | RM_CONTROL 0x2080122b NV2080_CTRL_CMD_GR_GET_TPC_MASK [simple, 24 B] | - / - / - / 11 / 11 / - / - / - / 11 / 11 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 24 | handled | allows NV2080_CTRL_CMD_GR_GET_TPC_MASK |
+| 126 | RM_CONTROL 0x20801227 NV2080_CTRL_CMD_GR_GET_CAPS_V2 [simple, 48 B] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 48 | handled | allows NV2080_CTRL_CMD_GR_GET_CAPS_V2 |
+| 127 | RM_CONTROL 0x20802a0a NV2080_CTRL_CMD_CE_GET_ALL_CAPS [simple, 136 B] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 136 | handled | allows NV2080_CTRL_CMD_CE_GET_ALL_CAPS |
+| 128 | RM_CONTROL 0x20801230 [not in ABI table] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 32 | DENIED (no handler, id 0x20801230) | (a) allows NV2080_CTRL_CMD_GR_GET_SM_ISSUE_RATE_MODIFIER |
+| 129 | RM_CONTROL 0x2080121b NV2080_CTRL_CMD_GR_GET_GLOBAL_SM_ORDER [simple, 9240 B] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 9240 | handled | allows NV2080_CTRL_CMD_GR_GET_GLOBAL_SM_ORDER |
+| 130 | RM_CONTROL 0x20803801 [not in ABI table] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 1928 | DENIED (no handler, id 0x20803801) | (a) allows NV2080_CTRL_CMD_GRMGR_GET_GR_FS_INFO |
+| 131 | RM_CONTROL 0x00801307 NV0080_CTRL_CMD_FB_GET_CAPS_V2 [simple, 3 B] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 3 | handled | allows NV0080_CTRL_CMD_FB_GET_CAPS_V2 |
+| 132 | RM_ALLOC class 0xc661 HOPPER_USERMODE_A [simple, 2 B] | - / - / - / 2 / 2 / - / - / - / 2 / 2 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 48 | 0 | DENIED (no handler, id 0xc661) | (a) allows HOPPER_USERMODE_A |
+| 133 | NV_ESC_RM_UPDATE_DEVICE_MAPPING_INFO (0x5e) [custom RmUpdateDeviceMappingInfo] | - / - / - / 2 / 2 / - / - / - / 2 / 2 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 40 |  | DENIED (no handler, id 0xc028465e) | (a) allows NV_ESC_RM_UPDATE_DEVICE_MAPPING_INFO |
+| 134 | RM_ALLOC class 0x90f1 FERMI_VASPACE_A [custom RmAllocVaspace] | - / - / - / 2 / 2 / - / - / - / 2 / 2 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 48 | 0 | DENIED (no handler, id 0x90f1) | (a) allows FERMI_VASPACE_A |
+| 135 | RM_CONTROL 0x20800111 NV2080_CTRL_CMD_GPU_GET_SHORT_NAME_STRING [simple, 64 B] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 64 | handled | allows NV2080_CTRL_CMD_GPU_GET_SHORT_NAME_STRING |
+| 136 | RM_CONTROL 0x20808159 [not in ABI table] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 332 | DENIED (no handler, id 0x20808159) | (a) allows legacy GSS control (any cmd & 0x8000) |
+| 137 | RM_CONTROL 0x2080220c [not in ABI table] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 0 | DENIED (no handler, id 0x2080220c) | (a) allows NV2080_CTRL_CMD_RC_RELEASE_WATCHDOG_REQUESTS |
+| 138 | RM_CONTROL 0x20802210 [not in ABI table] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 0 | DENIED (no handler, id 0x20802210) | (a) allows NV2080_CTRL_CMD_RC_SOFT_DISABLE_WATCHDOG |
+| 139 | RM_CONTROL 0x0000013a NV0000_CTRL_CMD_SYSTEM_GET_P2P_CAPS_MATRIX [simple, 1352 B] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 1352 | DENIED (no handler, id 0x13a) | (a) allows NV0000_CTRL_CMD_SYSTEM_GET_P2P_CAPS_MATRIX |
+| 140 | RM_CONTROL 0x20808162 [not in ABI table] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 1 | DENIED (no handler, id 0x20808162) | (a) allows legacy GSS control (any cmd & 0x8000) |
+| 141 | RM_CONTROL 0x20803002 NV2080_CTRL_CMD_NVLINK_GET_NVLINK_STATUS [simple, 13344 B] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 13344 | DENIED (no handler, id 0x20803002) | (a) allows NV2080_CTRL_CMD_NVLINK_GET_NVLINK_STATUS |
+| 142 | UVM 0x25 UVM_REGISTER_GPU [custom UvmHasFrontendFd] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 40 |  | handled | allows UVM_REGISTER_GPU |
+| 143 | UVM 0x46 UVM_PAGEABLE_MEM_ACCESS_ON_GPU [simple, 24 B] | - / - / - / 1 / 1 / - / - / - / - / - | - / - / - / 0 / 0 / - / - / - / - / - | 24 |  | DENIED (capability 0x8 not granted) | (b) denies UVM_PAGEABLE_MEM_ACCESS_ON_GPU (video only): EINVAL |
+| 144 | UVM 0x17 UVM_CREATE_RANGE_GROUP [simple, 16 B] | - / - / - / 8 / 8 / - / - / - / 8 / 8 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 16 |  | DENIED (no handler, id 0x17) | (a) allows UVM_CREATE_RANGE_GROUP |
+| 145 | RM_ALLOC class 0x50a0 NV50_MEMORY_VIRTUAL [custom RmAllocMemoryParams] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 48 | 0 | DENIED (no handler, id 0x50a0) | (a) allows NV50_MEMORY_VIRTUAL |
+| 146 | RM_CONTROL 0x2080200a NV2080_CTRL_CMD_PERF_BOOST [simple, 8 B] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 8 | handled | allows NV2080_CTRL_CMD_PERF_BOOST |
+| 147 | RM_CONTROL 0x20800145 [not in ABI table] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 0 | DENIED (no handler, id 0x20800145) | (a) allows NV2080_CTRL_CMD_GPU_ACQUIRE_COMPUTE_MODE_RESERVATION |
+| 148 | UVM 0x19 UVM_REGISTER_GPU_VASPACE [custom UvmHasFrontendFd] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 |  | handled | allows UVM_REGISTER_GPU_VASPACE |
+| 149 | RM_ALLOC class 0x0040 NV01_MEMORY_LOCAL_USER [custom RmAllocMemoryParams] | - / - / - / 18 / 17 / - / - / - / 18 / 17 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 48 | 0 | DENIED (no handler, id 0x40) | (a) allows NV01_MEMORY_LOCAL_USER |
+| 150 | UVM 0x49 UVM_CREATE_EXTERNAL_RANGE [simple, 24 B] | - / - / - / 28 / 27 / - / - / - / 28 / 27 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 24 |  | DENIED (no handler, id 0x49) | (a) allows UVM_CREATE_EXTERNAL_RANGE |
+| 151 | UVM 0x21 UVM_MAP_EXTERNAL_ALLOCATION [custom UvmHasFrontendFd] | - / - / - / 28 / 27 / - / - / - / 28 / 27 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 9264 |  | DENIED (no handler, id 0x21) | (a) allows UVM_MAP_EXTERNAL_ALLOCATION |
+| 152 | RM_ALLOC class 0xa06c KEPLER_CHANNEL_GROUP_A [custom RmAllocChannelGroup] | - / - / - / 3 / 3 / - / - / - / 3 / 3 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 48 | 0 | DENIED (no handler, id 0xa06c) | (a) allows KEPLER_CHANNEL_GROUP_A |
+| 153 | RM_ALLOC class 0x9067 FERMI_CONTEXT_SHARE_A [custom RmAllocContextShare] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 48 | 0 | DENIED (no handler, id 0x9067) | (a) allows FERMI_CONTEXT_SHARE_A |
+| 154 | RM_ALLOC class 0x003e NV01_MEMORY_SYSTEM [custom RmAllocMemoryParams] | - / - / - / 22 / 22 / - / - / - / 22 / 22 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 48 | 0 | DENIED (no handler, id 0x3e) | (a) allows NV01_MEMORY_SYSTEM |
+| 155 | RM_ALLOC class 0xc96f BLACKWELL_CHANNEL_GPFIFO_A [custom RmAllocChannelGpfifo] | - / - / - / 16 / 16 / - / - / - / 16 / 16 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 48 | 0 | DENIED (no handler, id 0xc96f) | (a) allows BLACKWELL_CHANNEL_GPFIFO_A |
+| 156 | RM_CONTROL 0x0080170d NV0080_CTRL_CMD_FIFO_GET_CHANNELLIST [custom RmControlHasEmbeddedPtr] | - / - / - / 16 / 16 / - / - / - / 16 / 16 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 24 | DENIED (no handler, id 0x80170d) | (a) allows NV0080_CTRL_CMD_FIFO_GET_CHANNELLIST |
+| 157 | RM_ALLOC class 0xcec0 BLACKWELL_COMPUTE_B [simple, 16 B] | - / - / - / 8 / 8 / - / - / - / 8 / 8 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 48 | 0 | DENIED (no handler, id 0xcec0) | (a) allows BLACKWELL_COMPUTE_B |
+| 158 | RM_CONTROL 0x906f0101 [not in ABI table] | - / - / - / 20 / 20 / - / - / - / 20 / 20 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 16 | DENIED (no handler, id 0x906f0101) | (a) allows NV906F_CTRL_GET_CLASS_ENGINEID |
+| 159 | RM_ALLOC class 0xcab5 BLACKWELL_DMA_COPY_B [simple, 8 B] | - / - / - / 12 / 12 / - / - / - / 12 / 12 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 48 | 0 | DENIED (no handler, id 0xcab5) | (a) allows BLACKWELL_DMA_COPY_B |
+| 160 | RM_CONTROL 0xc36f0108 NVC36F_CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN [simple, 4 B] | - / - / - / 16 / 16 / - / - / - / 16 / 16 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 4 | handled | allows NVC36F_CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN |
+| 161 | RM_CONTROL 0x20801218 NV2080_CTRL_CMD_GR_GET_CTX_BUFFER_SIZE [simple, 16 B] | - / - / - / 8 / 8 / - / - / - / 8 / 8 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 16 | handled | allows NV2080_CTRL_CMD_GR_GET_CTX_BUFFER_SIZE |
+| 162 | UVM 0x1b UVM_REGISTER_CHANNEL [custom UvmHasFrontendFd] | - / - / - / 16 / 16 / - / - / - / 16 / 16 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 56 |  | DENIED (no handler, id 0x1b) | (a) allows UVM_REGISTER_CHANNEL |
+| 163 | RM_CONTROL 0xa06c0101 NVA06C_CTRL_CMD_GPFIFO_SCHEDULE [simple, 3 B] | - / - / - / 3 / 3 / - / - / - / 3 / 3 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 3 | handled | allows NVA06C_CTRL_CMD_GPFIFO_SCHEDULE |
+| 164 | RM_ALLOC class 0x0079 NV01_EVENT_OS_EVENT [custom RmAllocEventOsEvent] | - / - / - / 7 / 7 / - / - / - / 7 / 7 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 48 | 0 | handled | allows NV01_EVENT_OS_EVENT |
+| 165 | UVM 0x44 UVM_ALLOC_SEMAPHORE_POOL [simple, 9248 B] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 9248 |  | DENIED (no handler, id 0x44) | (a) allows UVM_ALLOC_SEMAPHORE_POOL |
+| 166 | UVM 0x48 UVM_VALIDATE_VA_RANGE [simple, 24 B] | - / - / - / 1 / 2 / - / - / - / 1 / 2 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 24 |  | handled | allows UVM_VALIDATE_VA_RANGE |
+| 167 | RM_ALLOC_MEMORY class 0x0071 | - / - / - / 4 / 4 / - / - / - / 4 / 4 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 56 |  | DENIED (no handler, id 0x71) | (a) allows NV01_MEMORY_SYSTEM_OS_DESCRIPTOR |
+| 168 | UVM 0x41 UVM_MAP_DYNAMIC_PARALLELISM_REGION [simple, 40 B] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 40 |  | DENIED (no handler, id 0x41) | (a) allows UVM_MAP_DYNAMIC_PARALLELISM_REGION |
+| 169 | RM_ALLOC class 0x83de GT200_DEBUGGER [simple, 12 B] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 48 | 0 | DENIED (no handler, id 0x83de) | (a) allows GT200_DEBUGGER |
+| 170 | RM_CONTROL 0x83de0309 [not in ABI table] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 4 | DENIED (no handler, id 0x83de0309) | (a) allows NV83DE_CTRL_CMD_DEBUG_SET_EXCEPTION_MASK |
+| 171 | RM_CONTROL 0x20801210 NV2080_CTRL_CMD_GR_SET_CTXSW_PREEMPTION_MODE [simple, 32 B] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 32 | handled | allows NV2080_CTRL_CMD_GR_SET_CTXSW_PREEMPTION_MODE |
+| 172 | RM_CONTROL 0xa06c0103 NVA06C_CTRL_CMD_SET_TIMESLICE [simple, 8 B] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 8 | handled | allows NVA06C_CTRL_CMD_SET_TIMESLICE |
+| 173 | RM_CONTROL 0x00801909 NV0080_CTRL_CMD_PERF_CUDA_LIMIT_SET_CONTROL [simple, 1 B] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 1 | handled | allows NV0080_CTRL_CMD_PERF_CUDA_LIMIT_SET_CONTROL |
+| 174 | UVM 0x22 UVM_FREE [simple, 24 B] | - / - / - / 1 / - / - / - / - / 1 / - | - / - / - / 0 / - / - / - / - / 0 / - | 24 |  | handled | allows UVM_FREE |
+| 175 | UVM 0x2d UVM_DISABLE_READ_DUPLICATION [simple, 24 B] | - / - / - / - / 2 / - / - / - / - / 2 | - / - / - / - / 0 / - / - / - / - / 0 | 24 |  | handled | allows UVM_DISABLE_READ_DUPLICATION |
+| 176 | UVM 0x1f UVM_SET_RANGE_GROUP [simple, 32 B] | - / - / - / - / 1 / - / - / - / - / 1 | - / - / - / - / 0 / - / - / - / - / 0 | 32 |  | DENIED (no handler, id 0x1f) | (a) allows UVM_SET_RANGE_GROUP |
+| 177 | UVM 0x2f UVM_UNSET_ACCESSED_BY [simple, 40 B] | - / - / - / - / 2 / - / - / - / - / 2 | - / - / - / - / 0 / - / - / - / - / 0 | 40 |  | DENIED (no handler, id 0x2f) | (a) allows UVM_UNSET_ACCESSED_BY |
+| 178 | UVM 0x2b UVM_UNSET_PREFERRED_LOCATION [simple, 24 B] | - / - / - / - / 1 / - / - / - / - / 1 | - / - / - / - / 0 / - / - / - / - / 0 | 24 |  | handled | allows UVM_UNSET_PREFERRED_LOCATION |
+| 179 | RM_CONTROL 0x20810110 [not in ABI table] | - / - / - / - / - / 2 / 1 / - / - / - | - / - / - / - / - / 2 / 1 / - / - / - | 32 | 1 | DENIED (no handler, id 0x20810110) | (a) allows NV2081_BINAPI control (any cmd of class 0x2081) |
+| 180 | RM_CONTROL 0x20810111 [not in ABI table] | - / - / - / - / - / - / 1 / - / - / - | - / - / - / - / - / - / 1 / - / - / - | 32 | 4 | DENIED (no handler, id 0x20810111) | (a) allows NV2081_BINAPI control (any cmd of class 0x2081) |
+denied: 115 of 180 distinct calls; not judged (not captured): 0
+denied where gVisor allows: 91 of 115; gVisor denies too: 16; in neither table: 8; handled here where gVisor denies: 1
+--- nv_trace_audit: exit=0 wall_ms=19
+
+######## summary ########
+raw traces are not posted: they stay in $TRACE_DIR on the host that recorded them
+cargo build nv_trace_audit nv_trace_selftest: exit=0
+layout tables: exit=0
+cc nvtrace.c: exit=0
+nvcc cuda_plain.cu: exit=0
+nvcc cuda_uvm.cu: exit=0
+record nvidia-smi: exit=0
+record nvidia-smi-q: exit=0
+record nvidia-smi-csv: exit=0
+record cuda_plain: exit=0
+record cuda_uvm: exit=0
+record nvidia-smi-runsc: exit=0
+record nvidia-smi-q-runsc: exit=0
+record nvidia-smi-csv-runsc: exit=0
+record cuda_plain-runsc: exit=0
+record cuda_uvm-runsc: exit=0
+statistics of one cuda_plain run: exit=0
+denied: 115 of 180 distinct calls; not judged (not captured): 0
+denied where gVisor allows: 91 of 115; gVisor denies too: 16; in neither table: 8; handled here where gVisor denies: 1
 ```
