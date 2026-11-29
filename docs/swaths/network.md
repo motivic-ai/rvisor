@@ -1,12 +1,13 @@
 # Network Swath Status & Architecture
 
 **Crates owned:** `rvisor-kernel-net`, `rvisor-worker-switch`, `rvisor-infra-edge` (all strictly `#![forbid(unsafe_code)]` across every crate root, test, benchmark, and evaluation harness)
-**Permanent test suite on `main`:** 0 ignored tests across the 3 crates; counts and the command that proves each are in `docs/roadmap/network.md` section 1, which is the current source of truth for state, in-flight work and next steps. This handbook keeps the longer history.
+**Permanent test suite on `main`:** 0 ignored tests across the 3 crates; the command that proves it is in `docs/roadmap/network.md` section 1, which is the current source of truth for state, in-flight work and next steps. This handbook keeps the longer history.
 
-**Cross-swath tracking issues** (state at 2026-11-29 22:00Z; `docs/roadmap/network.md` section 6 is kept current):
+**Cross-swath tracking issues** (read at 2026-11-29 22:05Z; `docs/roadmap/network.md` section 6 is kept current):
 - `#12` (`[to:control]`) — open: the worker registers each sandbox with the switch and hands the warden its NIC (PR `#486`, in review); `export_sandbox_state` / `import_sandbox_state` from the worker; `egress_block_used` in the exit record
-- `#249` (`[to:kernel]`) — `NetSubsystem` and the switch NIC in the `rvisor-warden` binary: PR `#265`, ready, awaiting kernel's review (issue `#494`)
+- `#249` (`[to:kernel]`) — `NetSubsystem` and the switch NIC in the `rvisor-warden` binary: PR `#265`; kernel's reviewer asked for one blocking fix (an unbounded transmit queue when no NIC is attached), in progress (issue `#494`)
 - `#278` (`[to:network]`) — `ServiceRouter` consumes the API's service auth and domain state: PR `#349`; the scoped router credential is issue `#433` (`[to:control]`)
+- `#451`, `#481` (`[to:network]`) — the macOS build of `rvisor-infra-edge`; the Raft `OutcomeUnknown` doc line once PR `#434` merges
 - `#192` (`[to:devex]`) — `cargo xtask bench net` runs `guest_tcp_3col` (PR `#345`); warden rows wait on `#265`
 - `#356` (`[to:all]`) — `rvisor shell`: network's part is `eth0` through the real worker, internet egress (PR `#411`) and name resolution; none of it blocks the first prompt
 - Closed: `#11`, `#13`, `#55`, `#101`, `#105` (endpoints and signer live), `#319`, `#373`
