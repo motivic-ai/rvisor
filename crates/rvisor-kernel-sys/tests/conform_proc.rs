@@ -30,7 +30,8 @@ use rvisor_kernel_sys::{
 };
 use rvisor_kernel_table::{DeferredList, Handle, PrivateOwner, QuiescenceDomain, RegisteredThread};
 use rvisor_kernel_task::{
-    CAP_FULL_SET, ForkOptions, SpawnedTask, TaskHandleSet, TaskTables, ThreadCloneOptions,
+    CAP_FULL_SET, ForkOptions, ItimerValue, SpawnedTask, TaskHandleSet, TaskTables,
+    ThreadCloneOptions,
 };
 
 const ARCHES: [ArchKind; 2] = [ArchKind::Arm64, ArchKind::X86_64];
@@ -1019,9 +1020,186 @@ fn proc_comm_follows_the_task_name() {
     }
 }
 
+// ============================================================================
+// getitimer / setitimer / alarm
+// ============================================================================
+
+const ITIMER_REAL: u64 = 0;
+const ITIMER_VIRTUAL: u64 = 1;
+const ITIMER_PROF: u64 = 2;
+
+fn put_itimerval(env: &Env, interval_us: i64, value_us: i64) -> u64 {
+    let mut b = Vec::new();
+    for us in [interval_us, value_us] {
+        b.extend_from_slice(&(us / 1_000_000).to_le_bytes());
+        b.extend_from_slice(&(us % 1_000_000).to_le_bytes());
+    }
+    env.put(&b)
+}
+
+/// `(interval, value)` in microseconds.
+fn itimerval_at(env: &Env, at: u64) -> (u64, u64) {
+    let tv = |a: u64| env.u64_at(a) * 1_000_000 + env.u64_at(a + 8);
+    (tv(at), tv(at + 16))
+}
+
+fn getitimer(env: &mut Env, which: u64) -> (u64, u64) {
+    let cur = env.alloc(32);
+    env.ok("getitimer", &[which, cur]);
+    itimerval_at(env, cur)
+}
+
+#[test]
+fn setitimer_reports_remaining_time_and_the_old_setting() {
+    for arch in ARCHES {
+        let mut env = Env::new(arch);
+        assert_eq!(getitimer(&mut env, ITIMER_REAL), (0, 0));
+
+        let new = put_itimerval(&env, 250_000, 2_500_000);
+        let old = env.alloc(32);
+        env.ok("setitimer", &[ITIMER_REAL, new, old]);
+        assert_eq!(itimerval_at(&env, old), (0, 0));
+        let (interval, left) = getitimer(&mut env, ITIMER_REAL);
+        assert_eq!(interval, 250_000);
+        assert!(left > 2_000_000 && left <= 2_500_000, "{arch:?}: {left}");
+
+        // A null new value disarms and still reports the old one.
+        env.ok("setitimer", &[ITIMER_REAL, 0, old]);
+        let (interval, left) = itimerval_at(&env, old);
+        assert_eq!(interval, 250_000);
+        assert!(left > 2_000_000 && left <= 2_500_000);
+        assert_eq!(getitimer(&mut env, ITIMER_REAL), (0, 0), "interval cleared");
+
+        // A disarmed CPU timer keeps its interval, as on Linux.
+        let only_interval = put_itimerval(&env, 40_000, 0);
+        env.ok("setitimer", &[ITIMER_PROF, only_interval, 0]);
+        assert_eq!(getitimer(&mut env, ITIMER_PROF), (40_000, 0));
+
+        let bad_usec = put_itimerval(&env, 0, 0);
+        env.write(bad_usec + 24, &1_000_000i64.to_le_bytes());
+        assert_eq!(
+            env.err("setitimer", &[ITIMER_REAL, bad_usec, 0]),
+            Errno::EINVAL
+        );
+        let bad_sec = put_itimerval(&env, 0, 0);
+        env.write(bad_sec, &(-1i64).to_le_bytes());
+        assert_eq!(
+            env.err("setitimer", &[ITIMER_REAL, bad_sec, 0]),
+            Errno::EINVAL
+        );
+        assert_eq!(env.err("setitimer", &[3, new, 0]), Errno::EINVAL);
+        assert_eq!(env.err("setitimer", &[ITIMER_REAL, 8, 0]), Errno::EFAULT);
+        assert_eq!(env.err("setitimer", &[ITIMER_REAL, new, 8]), Errno::EFAULT);
+        assert_eq!(env.err("getitimer", &[3, old]), Errno::EINVAL);
+        assert_eq!(env.err("getitimer", &[ITIMER_REAL, 8]), Errno::EFAULT);
+    }
+}
+
+#[test]
+fn cpu_itimers_count_running_time_only() {
+    for arch in ARCHES {
+        let mut env = Env::new(arch);
+        env.tasks.cpu_clock_start(env.task);
+        let new = put_itimerval(&env, 0, 30_000);
+        env.ok("setitimer", &[ITIMER_VIRTUAL, new, 0]);
+        env.ok("setitimer", &[ITIMER_PROF, new, 0]);
+        // System time advances PROF but not VIRTUAL.
+        spin_for(Duration::from_millis(10));
+        let virt = getitimer(&mut env, ITIMER_VIRTUAL).1;
+        let prof = getitimer(&mut env, ITIMER_PROF).1;
+        assert!(virt > 29_000, "{arch:?}: virtual {virt}");
+        assert!(prof <= 20_000, "{arch:?}: prof {prof}");
+
+        env.tasks.cpu_clock_stop(env.task);
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(
+            getitimer(&mut env, ITIMER_PROF).1 >= prof - 1_000,
+            "blocked time not counted"
+        );
+        assert!(!env.tasks.fire_due_itimers(env.thread_group, &env.thread));
+
+        env.tasks.cpu_clock_start(env.task);
+        env.tasks
+            .in_user_mode(env.task, || spin_for(Duration::from_millis(35)));
+        assert!(env.tasks.fire_due_itimers(env.thread_group, &env.thread));
+        assert_eq!(
+            getitimer(&mut env, ITIMER_VIRTUAL),
+            (0, 0),
+            "one-shot disarmed"
+        );
+        assert_eq!(getitimer(&mut env, ITIMER_PROF), (0, 0));
+        let pending = env
+            .tasks
+            .pending_signals(env.owner.as_ref().unwrap(), &env.thread);
+        assert!(
+            pending.contains(26) && pending.contains(27),
+            "SIGVTALRM and SIGPROF"
+        );
+    }
+}
+
+#[test]
+fn interval_itimer_reloads_and_fork_children_start_disarmed() {
+    for arch in ARCHES {
+        let mut env = Env::new(arch);
+        let new = put_itimerval(&env, 20_000, 5_000);
+        env.ok("setitimer", &[ITIMER_REAL, new, 0]);
+        std::thread::sleep(Duration::from_millis(10));
+        assert!(env.tasks.fire_due_itimers(env.thread_group, &env.thread));
+        let (interval, left) = getitimer(&mut env, ITIMER_REAL);
+        assert_eq!(interval, 20_000);
+        assert!(left > 0 && left <= 20_000, "{arch:?}: reloaded {left}");
+        assert!(env.tasks.itimer_check_at(env.thread_group).is_some());
+
+        let owner = env.owner.as_ref().unwrap();
+        let child = env
+            .tasks
+            .fork_process(owner, ForkOptions::default(), &env.thread)
+            .unwrap();
+        let child_tg = env
+            .tasks
+            .task_meta(&env.thread, child.task)
+            .unwrap()
+            .thread_group;
+        assert_eq!(
+            env.tasks.itimer(child_tg, ITIMER_REAL as u32).unwrap(),
+            ItimerValue::default()
+        );
+        assert_eq!(env.tasks.itimer_check_at(child_tg), None);
+        env.tasks.exit_task(child.owner, 0, &env.thread);
+    }
+}
+
+#[test]
+fn alarm_returns_the_previous_seconds_rounded() {
+    let mut env = Env::new(ArchKind::X86_64);
+    assert_eq!(env.ok("alarm", &[10]), 0);
+    // 9.9x s left rounds up to 10.
+    assert_eq!(env.ok("alarm", &[3]), 10);
+    let (interval, left) = getitimer(&mut env, ITIMER_REAL);
+    assert_eq!(interval, 0);
+    assert!(left > 2_900_000 && left <= 3_000_000);
+    // Less than one second left still reports 1.
+    let short = put_itimerval(&env, 0, 300_000);
+    env.ok("setitimer", &[ITIMER_REAL, short, 0]);
+    assert_eq!(env.ok("alarm", &[0]), 1);
+    assert_eq!(getitimer(&mut env, ITIMER_REAL), (0, 0));
+    assert_eq!(env.ok("alarm", &[0]), 0);
+}
+
 #[test]
 fn every_added_syscall_is_registered_on_both_tables() {
-    for (name, arm64, x86) in [("capget", 90, 125), ("capset", 91, 126)] {
+    let alarm = sys::REGISTERED_SYSCALLS
+        .iter()
+        .find(|s| s.name == "alarm")
+        .unwrap();
+    assert_eq!((alarm.nr_arm64, alarm.nr_x86_64), (None, Some(37)));
+    for (name, arm64, x86) in [
+        ("capget", 90, 125),
+        ("capset", 91, 126),
+        ("getitimer", 102, 36),
+        ("setitimer", 103, 38),
+    ] {
         let spec = sys::REGISTERED_SYSCALLS
             .iter()
             .find(|s| s.name == name)

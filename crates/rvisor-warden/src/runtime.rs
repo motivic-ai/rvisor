@@ -807,6 +807,7 @@ impl RunningSandbox {
             net: None,
             spawner: Arc::clone(&spawner) as Arc<dyn TaskSpawner>,
         });
+        kernel.watch_itimers(thread_group);
         let vcpus = Arc::clone(kernel.vcpus());
         let exited = Arc::new(AtomicBool::new(false));
         let teardown_gate = Arc::new(RwLock::new(true));

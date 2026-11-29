@@ -3,11 +3,9 @@
 //! Expiries are absolute and live in a thread-group column, so a snapshot or a
 //! stop-the-world pause never stretches them: `ITIMER_REAL` counts guest
 //! monotonic time (rebased on restore), `ITIMER_VIRTUAL` the group's user time
-//! and `ITIMER_PROF` its total CPU time. A timer fires from a task of its own
-//! group at a safe point ([`TaskTables::fire_due_itimers`]); something that can
-//! kick a running vCPU must call that task back by the wall-clock time
-//! [`TaskTables::itimer_check_at`] reports, and blocking waits wake by then on
-//! their own.
+//! and `ITIMER_PROF` its total CPU time. Whoever can kick the group's vCPUs
+//! calls [`TaskTables::fire_due_itimers`] by the time
+//! [`TaskTables::itimer_check_at`] reports; queuing the signal wakes a blocked task.
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -121,16 +119,15 @@ impl TaskTables {
                 .saturating_add(new.value_ns)
                 .max(1)
         };
-        interval.store(
-            if next == 0 { 0 } else { new.interval_ns },
-            Ordering::Release,
-        );
+        // Linux keeps a disarmed CPU timer's interval but clears `ITIMER_REAL`'s.
+        let keep = next != 0 || which != ITIMER_REAL;
+        interval.store(if keep { new.interval_ns } else { 0 }, Ordering::Release);
         expiry.store(next, Ordering::Release);
         Ok(old)
     }
 
     /// Queue the signal of every expired timer of `tg` and reload or disarm it.
-    /// Call from a task of `tg` at a safe point; returns whether any fired.
+    /// Call with no lock held; returns whether any fired.
     pub fn fire_due_itimers(&self, tg: Handle<ThreadGroup>, thread: &RegisteredThread) -> bool {
         let Some(t) = self.tg_itimers.get_guarded(&self.thread_groups, tg) else {
             return false;
@@ -171,14 +168,16 @@ impl TaskTables {
         fired
     }
 
-    /// Guest monotonic time by which a task of `tg` must run [`Self::fire_due_itimers`],
-    /// or `None` if no timer is armed. CPU-time timers report the earliest moment
-    /// they could expire (one thread running flat out).
+    /// Guest monotonic time by which [`Self::fire_due_itimers`] must run for `tg`,
+    /// or `None` if no timer is armed or the group is exiting. CPU-time timers
+    /// report the earliest moment they could expire (every live thread running).
     pub fn itimer_check_at(&self, tg: Handle<ThreadGroup>) -> Option<u64> {
         let t = self.tg_itimers.get_guarded(&self.thread_groups, tg)?;
-        if !t.is_armed() {
+        let a = self.tg_atomics.get_guarded(&self.thread_groups, tg)?;
+        if !t.is_armed() || a.group_exiting.load(Ordering::Acquire) != 0 {
             return None;
         }
+        let threads = u64::from(a.live_tasks.load(Ordering::Acquire).max(1));
         let mono = self.now_nanos(ClockId::Monotonic);
         [ITIMER_REAL, ITIMER_VIRTUAL, ITIMER_PROF]
             .into_iter()
@@ -188,7 +187,9 @@ impl TaskTables {
                     if which == ITIMER_REAL {
                         due
                     } else {
-                        mono.saturating_add(due.saturating_sub(self.itimer_now(tg, which)))
+                        mono.saturating_add(
+                            due.saturating_sub(self.itimer_now(tg, which)) / threads,
+                        )
                     }
                 })
             })

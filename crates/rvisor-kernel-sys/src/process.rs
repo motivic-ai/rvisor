@@ -23,6 +23,7 @@ use rvisor_kernel_task::{
 };
 
 use crate::elf::{ElfImage, ElfLoadSpec, InterpResolver, load_elf64};
+use crate::itimer::ItimerTicker;
 use crate::runloop::{RunLoopServices, sync_fp_from_platform};
 use crate::{
     GuestMm, GuestMmProcView, NoopHooks, RunLoopError, RunLoopStats, SyscallCtx, SyscallOutcome,
@@ -88,6 +89,12 @@ pub struct NewTask {
 /// failure the task is handed back so the caller can discard it.
 pub trait TaskSpawner: Send + Sync {
     fn spawn(&self, kernel: Arc<Kernel>, task: NewTask) -> Result<(), NewTask>;
+
+    /// Start a host thread running kernel housekeeping `f` (the interval-timer
+    /// ticker). `false` if this spawner provides none.
+    fn spawn_service(&self, _name: &'static str, _f: Box<dyn FnOnce() + Send>) -> bool {
+        false
+    }
 }
 
 /// Task to vCPU map used to kick guests out of [`Platform::run`].
@@ -167,6 +174,7 @@ pub struct Kernel {
     net: Option<Arc<NetSubsystem>>,
     spawner: Arc<dyn TaskSpawner>,
     vcpus: Arc<VcpuRegistry>,
+    itimers: Arc<ItimerTicker>,
     /// Parent task -> `CLONE_VFORK` child it waits on.
     vforks: Mutex<HashMap<Handle<Task>, Handle<Task>>>,
     /// Thread group -> the thread running `execve` in it. Every other thread of
@@ -191,6 +199,7 @@ impl Kernel {
             net: cfg.net,
             spawner: cfg.spawner,
             vcpus,
+            itimers: Arc::default(),
             vforks: Mutex::new(HashMap::new()),
             execing: Mutex::new(HashMap::new()),
             exec_count: AtomicUsize::new(0),
@@ -217,6 +226,22 @@ impl Kernel {
 
     pub fn vcpus(&self) -> &Arc<VcpuRegistry> {
         &self.vcpus
+    }
+
+    /// `tg` armed an interval timer: have the ticker fire it.
+    pub fn watch_itimers(&self, tg: Handle<ThreadGroup>) {
+        if self.tasks.itimer_check_at(tg).is_none() || !self.itimers.watch(tg) {
+            return;
+        }
+        let (ticker, tasks, vcpus) = (
+            Arc::clone(&self.itimers),
+            Arc::clone(&self.tasks),
+            Arc::clone(&self.vcpus),
+        );
+        let _ = self.spawner.spawn_service(
+            "rvisor-itimer",
+            Box::new(move || ticker.run(&tasks, &vcpus)),
+        );
     }
 
     /// Exit of the init process's last thread, once it has exited.
@@ -443,6 +468,7 @@ impl Kernel {
             }
             if is_init {
                 *self.init_exit.lock().unwrap_or_else(|e| e.into_inner()) = Some(exit);
+                self.itimers.shutdown();
                 self.kill_all(thread);
             }
         }
@@ -491,6 +517,12 @@ impl Kernel {
             self.tasks
                 .drain_deferred_list(&mut deferred, thread, |_| {});
         }
+    }
+}
+
+impl Drop for Kernel {
+    fn drop(&mut self) {
+        self.itimers.shutdown();
     }
 }
 

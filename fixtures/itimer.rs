@@ -22,6 +22,12 @@ struct Timeval {
 }
 
 #[repr(C)]
+struct Timespec {
+    sec: i64,
+    nsec: i64,
+}
+
+#[repr(C)]
 #[derive(Clone, Copy, Default)]
 struct Itimerval {
     interval: Timeval,
@@ -41,8 +47,10 @@ unsafe extern "C" {
     fn getitimer(which: c_int, cur: *mut Itimerval) -> c_int;
     fn sigaction(sig: c_int, act: *const Sigaction, old: *mut Sigaction) -> c_int;
     fn pause() -> c_int;
-    fn nanosleep(req: *const Timeval, rem: *mut Timeval) -> c_int;
+    fn nanosleep(req: *const Timespec, rem: *mut Timespec) -> c_int;
     fn pipe(fds: *mut c_int) -> c_int;
+    fn fcntl(fd: c_int, cmd: c_int, arg: c_int) -> c_int;
+    fn close(fd: c_int) -> c_int;
     fn read(fd: c_int, buf: *mut c_void, n: usize) -> isize;
     fn write(fd: c_int, buf: *const c_void, n: usize) -> isize;
     fn fork() -> c_int;
@@ -61,6 +69,7 @@ const SIGVTALRM: c_int = 26;
 const SIGPROF: c_int = 27;
 const SA_RESTART: c_int = 0x1000_0000;
 const EINTR: c_int = 4;
+const F_DUPFD: c_int = 0;
 const MS: i64 = 1000;
 
 static FIRED: AtomicU32 = AtomicU32::new(0);
@@ -183,9 +192,9 @@ fn mode_cpu() -> c_int {
         FIRED.store(0, Ordering::SeqCst);
         handle(sig, 0);
         arm(which, 20 * MS, 0);
-        let nap = Timeval {
+        let nap = Timespec {
             sec: 0,
-            usec: 150_000_000,
+            nsec: 150_000_000,
         };
         if unsafe { nanosleep(&nap, std::ptr::null_mut()) } != 0 {
             return 30;
@@ -206,6 +215,12 @@ fn mode_restart() -> c_int {
     let mut fds = [0 as c_int; 2];
     if unsafe { pipe(fds.as_mut_ptr()) } != 0 {
         return 40;
+    }
+    // Keep clear of stdout when the sandbox starts without stdio descriptors.
+    for fd in &mut fds {
+        let high = unsafe { fcntl(*fd, F_DUPFD, 10) };
+        unsafe { close(*fd) };
+        *fd = high;
     }
     let mut byte = 0u8;
 

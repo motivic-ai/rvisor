@@ -2030,9 +2030,7 @@ impl ProcFs {
         ) = match config.process_provider {
             Some(custom) => (custom, None),
             None => {
-                let reg = config
-                    .process_registry
-                    .unwrap_or_else(ProcProcessRegistry::new);
+                let reg = config.process_registry.unwrap_or_default();
                 (Arc::clone(&reg) as Arc<dyn ProcProcessProvider>, Some(reg))
             }
         };

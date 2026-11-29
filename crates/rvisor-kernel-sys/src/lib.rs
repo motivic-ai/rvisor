@@ -14,6 +14,7 @@ use rvisor_kernel_abi::errno::Errno;
 pub mod arch_regs;
 pub mod ctx;
 pub mod elf;
+mod itimer;
 pub mod process;
 pub mod runloop;
 pub mod signal;
@@ -183,6 +184,7 @@ pub mod sys {
     pub(crate) mod _caps;
     pub(crate) mod _cputime;
     pub(crate) mod _fs;
+    pub(crate) mod _itimer;
     pub(crate) mod _sock;
     pub(crate) mod _task;
 
