@@ -1,0 +1,42 @@
+//! Production pure-Rust, zero-dependency, `#![forbid(unsafe_code)]` Multi-Raft
+//! consensus engine (`rvisor-infra-log` M5 Package C1).
+//!
+//! Architecture:
+//! - [`core`]: 100% pure sans-I/O [`RaftCore`] state machine (PreVote, pipelined
+//!   `AppendEntries` with O(1)-RTT conflict hints, linearizable `ReadIndex`,
+//!   Raft §6 dynamic membership changes, and log compaction / `InstallSnapshot`).
+//! - [`wal`]: Dedicated async group-commit WAL writer thread + atomic snapshot
+//!   persistence (`RVLW` / `RVLS` CRC-32 framed format).
+//! - [`wire`] & [`transport`]: Stream-safe `RVRF` v1 binary wire framing and
+//!   persistent `TCP_NODELAY` transport with bounded per-peer outbound queues.
+//! - [`node`]: Generic reusable [`RaftNode<S>`] and [`ReplicatedLog`] trait shared
+//!   across request-log shards (C1), worker membership (C0), and volumes (M9).
+//! - [`shard`]: [`ReplicatedShardLog`] wrapping N1's [`crate::ShardLog`] with
+//!   compact binary [`ShardCommand`] batches.
+
+pub mod core;
+pub mod node;
+pub mod shard;
+pub mod transport;
+pub mod wal;
+pub mod wire;
+
+pub use core::{
+    CommittedEntry, DEFAULT_ELECTION_TIMEOUT_MAX_MS, DEFAULT_ELECTION_TIMEOUT_MIN_MS,
+    DEFAULT_HEARTBEAT_INTERVAL_MS, HardState, PersistAck, PersistRequest, RaftCore, RaftCoreConfig,
+    RaftEffect, RaftError, RecoveredState, Role, Snapshot,
+};
+pub use node::{
+    BoundRaftNode, CommitReceipt, NoopStateMachine, RaftConfig, RaftNode, ReplicatedLog,
+    StateMachine,
+};
+pub use shard::{
+    CreateBatchItem, CreateBatchOutcome, ReplicatedShardLog, ShardCommand, ShardStateMachine,
+};
+pub use transport::{PartitionControl, TcpTransport};
+pub use wal::{RaftWal, WalDurability, WalWriter};
+pub use wire::{
+    ClusterConfig, ConfChange, EntryKind, LogEntry, MAX_RAFT_FRAME_PAYLOAD, NodeId,
+    RAFT_FRAME_HEADER_LEN, RAFT_FRAME_MAGIC, RAFT_WIRE_VERSION, RaftFrameHeader, RaftRpc,
+    RaftWireError, read_raft_frame, write_raft_frame,
+};

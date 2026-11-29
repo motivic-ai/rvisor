@@ -25,6 +25,111 @@ const DEFAULT_WAL_BUFFER_BYTES: usize = 64 * 1024;
 const SNAPSHOT_HEADER_LEN: usize = 24;
 const MIN_DEDUP_ENTRY_LEN: usize = 16 + JobId::WIRE_LEN + 8;
 const MIN_JOB_ENTRY_LEN: usize = JobId::WIRE_LEN + 1 + 1 + 6 * 8 + JobCreateRequest::WIRE_LEN;
+const JOB_SLAB_SHIFT: usize = 12;
+const JOB_SLAB_CHUNK_LEN: usize = 1 << JOB_SLAB_SHIFT; // 4,096 entries per chunk
+const JOB_SLAB_MASK: usize = JOB_SLAB_CHUNK_LEN - 1;
+/// Maximum dense sequence stored in the chunked slab (`~64M` jobs/shard); any sparse
+/// snapshot sequence above this falls back transparently to a keyed `HashMap`.
+const MAX_DENSE_JOB_SEQ: u64 = 64 * 1024 * 1024;
+
+/// Chunked O(1) dense job table keyed by 1-based `job_id.sequence`, with a sparse
+/// `HashMap` fallback for arbitrary non-dense snapshot sequences.
+///
+/// Eliminates multi-hundred-megabyte `HashMap<u64, JobEntry>` rehashing pauses on
+/// high-throughput replicated shards because fixed 4,096-entry chunks never move
+/// or rehash previously inserted `JobEntry`s.
+struct JobTable {
+    chunks: Vec<Vec<Option<JobEntry>>>,
+    sparse: HashMap<u64, JobEntry, FastBuildHasher>,
+    len: usize,
+}
+
+impl JobTable {
+    fn new() -> Self {
+        Self {
+            chunks: Vec::new(),
+            sparse: HashMap::with_hasher(FastBuildHasher::new()),
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    fn dense_coords(seq: u64) -> Option<(usize, usize)> {
+        if seq == 0 || seq > MAX_DENSE_JOB_SEQ {
+            return None;
+        }
+        let idx = (seq - 1) as usize;
+        Some((idx >> JOB_SLAB_SHIFT, idx & JOB_SLAB_MASK))
+    }
+
+    #[inline]
+    fn get(&self, seq: &u64) -> Option<&JobEntry> {
+        if let Some((ci, slot)) = Self::dense_coords(*seq)
+            && let Some(chunk) = self.chunks.get(ci)
+            && let Some(entry) = chunk.get(slot).and_then(Option::as_ref)
+        {
+            return Some(entry);
+        }
+        if self.sparse.is_empty() {
+            return None;
+        }
+        self.sparse.get(seq)
+    }
+
+    #[inline]
+    fn get_mut(&mut self, seq: &u64) -> Option<&mut JobEntry> {
+        if let Some((ci, slot)) = Self::dense_coords(*seq)
+            && let Some(chunk) = self.chunks.get_mut(ci)
+            && let Some(slot_ref) = chunk.get_mut(slot)
+            && slot_ref.is_some()
+        {
+            return slot_ref.as_mut();
+        }
+        if self.sparse.is_empty() {
+            return None;
+        }
+        self.sparse.get_mut(seq)
+    }
+
+    #[inline]
+    fn contains_key(&self, seq: &u64) -> bool {
+        self.get(seq).is_some()
+    }
+
+    #[inline]
+    fn insert(&mut self, seq: u64, entry: JobEntry) {
+        if let Some((ci, slot)) = Self::dense_coords(seq)
+            && ci <= self.chunks.len()
+        {
+            if ci == self.chunks.len() {
+                let mut chunk = Vec::with_capacity(JOB_SLAB_CHUNK_LEN);
+                chunk.resize_with(JOB_SLAB_CHUNK_LEN, || None);
+                self.chunks.push(chunk);
+            }
+            if self.chunks[ci][slot].replace(entry).is_none()
+                && (self.sparse.is_empty() || self.sparse.remove(&seq).is_none())
+            {
+                self.len += 1;
+            }
+            return;
+        }
+        if self.sparse.insert(seq, entry).is_none() {
+            self.len += 1;
+        }
+    }
+
+    fn values(&self) -> impl Iterator<Item = &JobEntry> {
+        self.chunks
+            .iter()
+            .flat_map(|c| c.iter().filter_map(Option::as_ref))
+            .chain(self.sparse.values())
+    }
+}
 
 /// Lifecycle state of a job tracked by the shard log and control-plane RPC.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
@@ -225,7 +330,7 @@ pub struct ShardLog {
     placements: HashMap<u64, PlacementRecord, FastBuildHasher>,
     /// Sequences with an open `MoveIntent` so `advance_leader_term` runs in O(open moves).
     open_move_sequences: Vec<u64>,
-    jobs: HashMap<u64, JobEntry, FastBuildHasher>,
+    jobs: JobTable,
     wal: Option<WalStorage>,
 }
 
@@ -240,7 +345,7 @@ impl ShardLog {
             dedup: HashMap::with_hasher(FastBuildHasher::new()),
             placements: HashMap::with_hasher(FastBuildHasher::new()),
             open_move_sequences: Vec::new(),
-            jobs: HashMap::with_hasher(FastBuildHasher::new()),
+            jobs: JobTable::new(),
             wal: None,
         }
     }
@@ -484,6 +589,102 @@ impl ShardLog {
 
         let aborted = self.apply_term_advance_committed(next_index, new_term);
         Ok(aborted)
+    }
+
+    /// Reserve hash table capacity ahead of applying a replicated create batch.
+    #[inline]
+    pub(crate) fn reserve_for_creates(&mut self, additional: usize) {
+        self.dedup.reserve(additional);
+    }
+
+    /// Fast-path create apply for an already wire-validated [`JobCreateRequest`] inside an
+    /// in-memory replicated `ShardLog` (avoids duplicate validation and double dedup hashing).
+    #[inline]
+    pub(crate) fn append_validated_create_in_memory(
+        &mut self,
+        request: JobCreateRequest,
+        now_unix_ms: u64,
+    ) -> Result<CreateOutcome, LogError> {
+        debug_assert!(self.wal.is_none());
+        use std::collections::hash_map::Entry;
+        match self.dedup.entry(request.request_id) {
+            Entry::Occupied(occ) => {
+                let existing = *occ.get();
+                if now_unix_ms > existing.deadline_unix_ms || now_unix_ms > request.deadline_unix_ms
+                {
+                    return Err(LogError::RequestExpired {
+                        request_id: request.request_id,
+                        deadline_unix_ms: existing.deadline_unix_ms.min(request.deadline_unix_ms),
+                        now_unix_ms,
+                    });
+                }
+                if request.flags.mode() == CreateMode::Resume && existing.job_id != request.job_id {
+                    return Err(LogError::RequestIdConflict {
+                        request_id: request.request_id,
+                        existing_job_id: existing.job_id,
+                        requested_job_id: request.job_id,
+                    });
+                }
+                Ok(CreateOutcome {
+                    job_id: existing.job_id,
+                    deduplicated: true,
+                    log_index: self.log_index,
+                })
+            }
+            Entry::Vacant(vac) => {
+                if now_unix_ms > request.deadline_unix_ms {
+                    return Err(LogError::RequestExpired {
+                        request_id: request.request_id,
+                        deadline_unix_ms: request.deadline_unix_ms,
+                        now_unix_ms,
+                    });
+                }
+                match request.flags.mode() {
+                    CreateMode::Create => {
+                        let seq = self.next_sequence;
+                        let next_seq = seq
+                            .checked_add(1)
+                            .ok_or(LogError::CounterOverflow("job_sequence"))?;
+                        let next_index = self
+                            .log_index
+                            .checked_add(1)
+                            .ok_or(LogError::CounterOverflow("log_index"))?;
+                        let assigned_job_id = JobId::new(self.shard_id, seq);
+                        vac.insert(DedupEntry {
+                            job_id: assigned_job_id,
+                            deadline_unix_ms: request.deadline_unix_ms,
+                        });
+                        self.log_index = next_index;
+                        self.next_sequence = next_seq;
+                        self.jobs.insert(
+                            seq,
+                            JobEntry {
+                                job_id: assigned_job_id,
+                                create_request: request,
+                                state: JobState::Pending,
+                                current_placement: None,
+                                open_move_intent: None,
+                                next_epoch: PlacementEpoch(1),
+                                last_exit: None,
+                                exit_count: 0,
+                                total_exits: 0,
+                                incarnation: 1,
+                                created_log_index: next_index,
+                                updated_log_index: next_index,
+                            },
+                        );
+                        Ok(CreateOutcome {
+                            job_id: assigned_job_id,
+                            deduplicated: false,
+                            log_index: next_index,
+                        })
+                    }
+                    CreateMode::Resume => {
+                        self.append_create(self.leader_term, request, now_unix_ms)
+                    }
+                }
+            }
+        }
     }
 
     /// Append a [`JobCreateRequest`] (`CreateMode::Create` or `CreateMode::Resume`).
@@ -1065,8 +1266,7 @@ impl ShardLog {
                 cur.remaining()
             )));
         }
-        let mut jobs =
-            HashMap::with_capacity_and_hasher(job_count.min(65_536), FastBuildHasher::new());
+        let mut jobs = JobTable::new();
         let mut placements = HashMap::with_hasher(FastBuildHasher::new());
         let mut open_move_sequences = Vec::new();
 

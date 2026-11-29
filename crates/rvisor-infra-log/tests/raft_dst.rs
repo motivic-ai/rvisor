@@ -1,0 +1,1394 @@
+#![forbid(unsafe_code)]
+
+//! Deterministic Simulation Testing (DST) for the pure sans-I/O `RaftCore`.
+//!
+//! Drives the EXACT production `RaftCore` across **10,000 distinct seeds**
+//! spanning 3-to-5-node clusters, asymmetric network partitions, packet drops,
+//! reordering, duplication, delayed/coalesced async WAL persistence, crashes
+//! (including crashes before WAL durability completes), restarts, PreVote on/off,
+//! linearizable `ReadIndex`, snapshot compaction + `InstallSnapshot`, and
+//! mid-reconfig dynamic membership changes (`AddLearner`/`PromoteLearner`/`RemoveVoter`).
+//!
+//! Asserts ALL 5 Raft safety invariants on every step of every seed:
+//! 1. Election Safety
+//! 2. Leader Append-Only
+//! 3. Log Matching
+//! 4. Leader Completeness
+//! 5. State Machine Safety
+//!
+//! Also verifies `ReadIndex` linearizability and post-heal liveness convergence!
+
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+use rvisor_infra_log::raft::{
+    ClusterConfig, ConfChange, EntryKind, HardState, LogEntry, NodeId, PersistAck, PersistRequest,
+    RaftCore, RaftCoreConfig, RaftEffect, RaftRpc, RecoveredState, Role, Snapshot,
+};
+use rvisor_protocol::LeaderTerm;
+
+// --- Deterministic PRNG ---
+
+#[derive(Clone)]
+struct SimRng {
+    state: u64,
+}
+
+impl SimRng {
+    fn new(seed: u64) -> Self {
+        let mut s = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xBF58_476D_1CE4_E5B9;
+        if s == 0 {
+            s = 0xDEAD_BEEF_CAFE_BABE;
+        }
+        Self { state: s }
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.state;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.state = x;
+        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+
+    fn range(&mut self, max_exclusive: u64) -> u64 {
+        if max_exclusive <= 1 {
+            return 0;
+        }
+        self.next_u64() % max_exclusive
+    }
+
+    fn chance_pct(&mut self, pct: u64) -> bool {
+        pct > 0 && self.range(100) < pct
+    }
+}
+
+// --- Simulated Deterministic State Machine ---
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+struct SimSm {
+    last_applied: u64,
+    hash: u64,
+    count: u64,
+}
+
+impl SimSm {
+    fn apply(&mut self, index: u64, term: LeaderTerm, payload: &[u8]) {
+        if index <= self.last_applied {
+            return;
+        }
+        self.last_applied = index;
+        self.count += 1;
+        // Deterministic rolling mix over (index, term, payload).
+        let mut h = self.hash ^ index.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9) ^ term.0;
+        for &b in payload {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01B3);
+        }
+        self.hash = h ^ (h >> 31);
+    }
+
+    fn encode_snapshot(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(24);
+        out.extend_from_slice(&self.last_applied.to_le_bytes());
+        out.extend_from_slice(&self.hash.to_le_bytes());
+        out.extend_from_slice(&self.count.to_le_bytes());
+        out
+    }
+
+    fn decode_snapshot(bytes: &[u8]) -> Self {
+        assert_eq!(bytes.len(), 24, "corrupt SimSm snapshot");
+        Self {
+            last_applied: u64::from_le_bytes(bytes[0..8].try_into().unwrap()),
+            hash: u64::from_le_bytes(bytes[8..16].try_into().unwrap()),
+            count: u64::from_le_bytes(bytes[16..24].try_into().unwrap()),
+        }
+    }
+}
+
+// --- Simulated Durable WAL/Snapshot Disk ---
+
+#[derive(Clone, Debug, Default)]
+struct SimDisk {
+    hard_state: HardState,
+    snapshot: Option<Snapshot>,
+    entries: Vec<LogEntry>,
+    pending_wal: VecDeque<(u64, PersistRequest)>,
+}
+
+impl SimDisk {
+    fn apply_persist(&mut self, req: &PersistRequest) {
+        if let Some(snap) = &req.snapshot {
+            if let Some(hs) = req.hard_state {
+                self.hard_state = hs;
+            }
+            self.snapshot = Some(snap.clone());
+            self.entries = req
+                .snapshot_suffix
+                .iter()
+                .filter(|e| e.index > snap.last_included_index)
+                .cloned()
+                .collect();
+            return;
+        }
+        if let Some(hs) = req.hard_state {
+            self.hard_state = hs;
+        }
+        if let Some(keep) = req.truncate_after {
+            self.entries.retain(|e| e.index <= keep);
+        }
+        let snap_idx = self.snapshot.as_ref().map_or(0, |s| s.last_included_index);
+        for entry in &req.entries {
+            if entry.index <= snap_idx {
+                continue;
+            }
+            let expected = self.entries.last().map_or(snap_idx + 1, |e| e.index + 1);
+            assert_eq!(
+                entry.index, expected,
+                "SimDisk non-contiguous persist entry: expected {expected}, got {}",
+                entry.index
+            );
+            self.entries.push(entry.clone());
+        }
+    }
+
+    fn recovered(&self) -> RecoveredState {
+        RecoveredState {
+            hard_state: self.hard_state,
+            snapshot: self.snapshot.clone(),
+            entries: self.entries.clone(),
+        }
+    }
+}
+
+struct SimNode {
+    id: NodeId,
+    core: Option<RaftCore>,
+    sm: SimSm,
+    disk: SimDisk,
+    core_cfg: RaftCoreConfig,
+    initial_config: ClusterConfig,
+}
+
+struct InFlightRpc {
+    deliver_at_ms: u64,
+    from: NodeId,
+    to: NodeId,
+    rpc: RaftRpc,
+}
+
+#[derive(Clone, Copy)]
+struct Scenario {
+    node_count: usize,
+    pre_vote: bool,
+    check_quorum: bool,
+    drop_pct: u64,
+    dup_pct: u64,
+    max_net_delay_ms: u64,
+    max_wal_delay_ms: u64,
+    enable_partitions: bool,
+    enable_crashes: bool,
+    enable_snapshots: bool,
+    enable_reconfig: bool,
+    enable_read_index: bool,
+    chaos_steps: usize,
+}
+
+fn node_addr(id: NodeId) -> SocketAddr {
+    SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 20_000 + id as u16)
+}
+
+type EntrySnapshot = (LeaderTerm, EntryKind, Vec<u8>);
+type LeaderLogHistory = HashMap<(NodeId, LeaderTerm), BTreeMap<u64, EntrySnapshot>>;
+
+struct Simulator {
+    seed: u64,
+    rng: SimRng,
+    now_ms: u64,
+    scenario: Scenario,
+    nodes: BTreeMap<NodeId, SimNode>,
+    blocked: HashMap<(NodeId, NodeId), bool>,
+    net: Vec<InFlightRpc>,
+    next_proposal_seq: u64,
+    next_read_req_id: u64,
+    next_extra_node_id: NodeId,
+    reconfig_stage: u8,
+    reconfig_new_node: Option<NodeId>,
+    reconfig_victim: Option<NodeId>,
+
+    // Safety oracle trackers
+    leaders_by_term: HashMap<LeaderTerm, NodeId>,
+    leader_logs: LeaderLogHistory,
+    committed_truth: BTreeMap<u64, EntrySnapshot>,
+    applied_truth: BTreeMap<u64, (LeaderTerm, Vec<u8>)>,
+    snapshot_truth: BTreeMap<u64, Vec<u8>>,
+    truth_sm: SimSm,
+    truth_sm_index: u64,
+    max_committed_index: u64,
+    pending_read_min_index: HashMap<u64, u64>,
+    completed_reads: u64,
+    committed_normal_count: u64,
+}
+
+impl Simulator {
+    fn new(seed: u64, scenario: Scenario) -> Self {
+        let mut rng = SimRng::new(seed);
+        let initial_pairs: Vec<(NodeId, SocketAddr)> = (1..=scenario.node_count as u64)
+            .map(|id| (id, node_addr(id)))
+            .collect();
+        let initial_config = ClusterConfig::voters_only(initial_pairs);
+
+        let mut nodes = BTreeMap::new();
+        for id in 1..=scenario.node_count as u64 {
+            let mut core_cfg = RaftCoreConfig::new(id);
+            core_cfg.pre_vote = scenario.pre_vote;
+            core_cfg.check_quorum = scenario.check_quorum;
+            core_cfg.heartbeat_interval_ms = 20;
+            core_cfg.election_timeout_min_ms = 80;
+            core_cfg.election_timeout_max_ms = 160;
+            core_cfg.check_quorum_timeout_ms = 200;
+            core_cfg.rng_seed = rng.next_u64() | 1;
+
+            let core = RaftCore::new(
+                core_cfg.clone(),
+                initial_config.clone(),
+                RecoveredState::default(),
+                0,
+            );
+            nodes.insert(
+                id,
+                SimNode {
+                    id,
+                    core: Some(core),
+                    sm: SimSm::default(),
+                    disk: SimDisk::default(),
+                    core_cfg,
+                    initial_config: initial_config.clone(),
+                },
+            );
+        }
+
+        let mut snapshot_truth = BTreeMap::new();
+        snapshot_truth.insert(0, SimSm::default().encode_snapshot());
+
+        Self {
+            seed,
+            rng,
+            now_ms: 0,
+            scenario,
+            nodes,
+            blocked: HashMap::new(),
+            net: Vec::new(),
+            next_proposal_seq: 1,
+            next_read_req_id: 1,
+            next_extra_node_id: scenario.node_count as u64 + 1,
+            reconfig_stage: 0,
+            reconfig_new_node: None,
+            reconfig_victim: None,
+            leaders_by_term: HashMap::new(),
+            leader_logs: HashMap::new(),
+            committed_truth: BTreeMap::new(),
+            applied_truth: BTreeMap::new(),
+            snapshot_truth,
+            truth_sm: SimSm::default(),
+            truth_sm_index: 0,
+            max_committed_index: 0,
+            pending_read_min_index: HashMap::new(),
+            completed_reads: 0,
+            committed_normal_count: 0,
+        }
+    }
+
+    fn is_blocked(&self, from: NodeId, to: NodeId) -> bool {
+        *self.blocked.get(&(from, to)).unwrap_or(&false)
+    }
+
+    fn process_effects(&mut self, from: NodeId, effects: Vec<RaftEffect>) {
+        let mut queue = VecDeque::from(effects);
+        while let Some(eff) = queue.pop_front() {
+            match eff {
+                RaftEffect::SendRpc { to, rpc } => {
+                    self.enqueue_net(from, to, rpc);
+                }
+                RaftEffect::BroadcastRpc { targets, rpc } => {
+                    for to in targets {
+                        self.enqueue_net(from, to, rpc.clone());
+                    }
+                }
+                RaftEffect::Persist(req) => {
+                    let delay = if self.scenario.max_wal_delay_ms == 0 {
+                        0
+                    } else {
+                        self.rng.range(self.scenario.max_wal_delay_ms + 1)
+                    };
+                    let queue_empty = self
+                        .nodes
+                        .get(&from)
+                        .is_none_or(|n| n.disk.pending_wal.is_empty());
+                    if delay == 0 && queue_empty {
+                        let pid = req.persist_id;
+                        let mut next_eff = Vec::new();
+                        if let Some(node) = self.nodes.get_mut(&from) {
+                            node.disk.apply_persist(&req);
+                            if let Some(core) = node.core.as_mut() {
+                                core.on_persisted(
+                                    PersistAck { persist_id: pid },
+                                    self.now_ms,
+                                    &mut next_eff,
+                                );
+                            }
+                        }
+                        queue.extend(next_eff);
+                    } else if let Some(node) = self.nodes.get_mut(&from) {
+                        let prev_due = node
+                            .disk
+                            .pending_wal
+                            .back()
+                            .map_or(self.now_ms, |&(due, _)| due);
+                        let deliver_at = (self.now_ms + delay).max(prev_due);
+                        node.disk.pending_wal.push_back((deliver_at, req));
+                    }
+                }
+                RaftEffect::InstallLocalSnapshot(snap) => {
+                    if let Some(expected) = self.snapshot_truth.get(&snap.last_included_index) {
+                        assert_eq!(
+                            &snap.data, expected,
+                            "seed {}: State Machine Safety violation on InstallSnapshot at idx {}",
+                            self.seed, snap.last_included_index
+                        );
+                    }
+                    if let Some(node) = self.nodes.get_mut(&from) {
+                        node.sm = SimSm::decode_snapshot(&snap.data);
+                    }
+                }
+                RaftEffect::ApplyCommitted {
+                    up_to_index,
+                    entries,
+                } => {
+                    for entry in entries {
+                        self.record_committed_entry(&entry);
+                        if entry.kind == EntryKind::Normal {
+                            if let Some((exp_term, exp_payload)) =
+                                self.applied_truth.get(&entry.index)
+                            {
+                                assert_eq!(
+                                    (*exp_term, exp_payload.as_slice()),
+                                    (entry.term, entry.payload.as_slice()),
+                                    "seed {}: State Machine Safety violation at idx {}",
+                                    self.seed,
+                                    entry.index
+                                );
+                            } else {
+                                self.applied_truth
+                                    .insert(entry.index, (entry.term, entry.payload.clone()));
+                                self.committed_normal_count += 1;
+                            }
+                            if let Some(node) = self.nodes.get_mut(&from) {
+                                node.sm.apply(entry.index, entry.term, &entry.payload);
+                            }
+                        }
+                        // Advance global truth SM monotonically so snapshot oracle stays exact.
+                        self.advance_truth_sm(entry.index);
+                    }
+                    let mut next_eff = Vec::new();
+                    if let Some(node) = self.nodes.get_mut(&from)
+                        && let Some(core) = node.core.as_mut()
+                    {
+                        core.on_applied(up_to_index, &mut next_eff);
+                    }
+                    queue.extend(next_eff);
+                }
+                RaftEffect::CompleteReadIndex { req_id, result } => {
+                    if let Some(min_required) = self.pending_read_min_index.remove(&req_id)
+                        && let Ok(read_idx) = result
+                    {
+                        assert!(
+                            read_idx >= min_required,
+                            "seed {}: ReadIndex linearizability violation: got {read_idx} < required {min_required}",
+                            self.seed
+                        );
+                        self.completed_reads += 1;
+                    }
+                }
+                RaftEffect::ConfigChanged(_) | RaftEffect::LeadershipLost { .. } => {}
+            }
+        }
+    }
+
+    fn record_committed_entry(&mut self, entry: &LogEntry) {
+        if entry.index > self.max_committed_index {
+            self.max_committed_index = entry.index;
+        }
+        if let Some((t, k, p)) = self.committed_truth.get(&entry.index) {
+            assert_eq!(
+                (*t, *k, p.as_slice()),
+                (entry.term, entry.kind, entry.payload.as_slice()),
+                "seed {}: committed log divergence at index {}",
+                self.seed,
+                entry.index
+            );
+        } else {
+            self.committed_truth
+                .insert(entry.index, (entry.term, entry.kind, entry.payload.clone()));
+        }
+    }
+
+    fn advance_truth_sm(&mut self, up_to: u64) {
+        while self.truth_sm_index < up_to {
+            let next = self.truth_sm_index + 1;
+            let Some((term, kind, payload)) = self.committed_truth.get(&next) else {
+                break;
+            };
+            if *kind == EntryKind::Normal {
+                self.truth_sm.apply(next, *term, payload);
+            }
+            self.truth_sm_index = next;
+            self.snapshot_truth
+                .insert(next, self.truth_sm.encode_snapshot());
+        }
+    }
+
+    fn enqueue_net(&mut self, from: NodeId, to: NodeId, rpc: RaftRpc) {
+        if self.is_blocked(from, to) {
+            return;
+        }
+        if self.rng.chance_pct(self.scenario.drop_pct) {
+            return;
+        }
+        let delay = 1 + self.rng.range(self.scenario.max_net_delay_ms.max(1));
+        self.net.push(InFlightRpc {
+            deliver_at_ms: self.now_ms + delay,
+            from,
+            to,
+            rpc: rpc.clone(),
+        });
+        if self.rng.chance_pct(self.scenario.dup_pct) {
+            let extra = 1 + self.rng.range(self.scenario.max_net_delay_ms.max(1) * 2);
+            self.net.push(InFlightRpc {
+                deliver_at_ms: self.now_ms + extra,
+                from,
+                to,
+                rpc,
+            });
+        }
+    }
+
+    fn deliver_ready_wal(&mut self) {
+        let node_ids: Vec<NodeId> = self.nodes.keys().copied().collect();
+        for id in node_ids {
+            let mut last_pid: Option<u64> = None;
+            let mut effects = Vec::new();
+            if let Some(node) = self.nodes.get_mut(&id) {
+                if node.core.is_none() {
+                    continue;
+                }
+                while let Some((due, _)) = node.disk.pending_wal.front() {
+                    if *due > self.now_ms {
+                        break;
+                    }
+                    let (_, req) = node.disk.pending_wal.pop_front().unwrap();
+                    last_pid = Some(req.persist_id);
+                    node.disk.apply_persist(&req);
+                }
+                if let Some(pid) = last_pid
+                    && let Some(core) = node.core.as_mut()
+                {
+                    core.on_persisted(PersistAck { persist_id: pid }, self.now_ms, &mut effects);
+                }
+            }
+            if !effects.is_empty() {
+                self.process_effects(id, effects);
+            }
+        }
+    }
+
+    fn deliver_ready_net(&mut self) {
+        let mut due = Vec::new();
+        let mut later = Vec::with_capacity(self.net.len());
+        for msg in self.net.drain(..) {
+            if msg.deliver_at_ms <= self.now_ms {
+                due.push(msg);
+            } else {
+                later.push(msg);
+            }
+        }
+        self.net = later;
+
+        // Deterministic Fisher-Yates shuffle of same-tick arrivals to stress reordering.
+        let len = due.len();
+        if len > 1 {
+            for i in (1..len).rev() {
+                let j = self.rng.range((i + 1) as u64) as usize;
+                due.swap(i, j);
+            }
+        }
+
+        for msg in due {
+            if self.is_blocked(msg.from, msg.to) {
+                continue;
+            }
+            let mut effects = Vec::new();
+            if let Some(node) = self.nodes.get_mut(&msg.to)
+                && let Some(core) = node.core.as_mut()
+            {
+                core.handle_rpc(msg.rpc, self.now_ms, &mut effects);
+            }
+            if !effects.is_empty() {
+                self.process_effects(msg.to, effects);
+            }
+        }
+    }
+
+    fn tick_all(&mut self) {
+        let node_ids: Vec<NodeId> = self.nodes.keys().copied().collect();
+        for id in node_ids {
+            let mut effects = Vec::new();
+            if let Some(node) = self.nodes.get_mut(&id)
+                && let Some(core) = node.core.as_mut()
+            {
+                core.tick(self.now_ms, &mut effects);
+            }
+            if !effects.is_empty() {
+                self.process_effects(id, effects);
+            }
+        }
+    }
+
+    fn current_leaders(&self) -> Vec<NodeId> {
+        self.nodes
+            .values()
+            .filter_map(|n| n.core.as_ref().and_then(|c| c.is_leader().then_some(n.id)))
+            .collect()
+    }
+
+    fn propose_on_any_leader(&mut self) -> Option<u64> {
+        let leaders = self.current_leaders();
+        if leaders.is_empty() {
+            return None;
+        }
+        let target = leaders[self.rng.range(leaders.len() as u64) as usize];
+        let seq = self.next_proposal_seq;
+        self.next_proposal_seq += 1;
+        let payload = seq.to_le_bytes().to_vec();
+        let mut effects = Vec::new();
+        let assigned = if let Some(node) = self.nodes.get_mut(&target)
+            && let Some(core) = node.core.as_mut()
+        {
+            core.propose_batch(vec![payload], None, self.now_ms, &mut effects)
+                .ok()
+                .and_then(|v| v.first().map(|&(idx, _)| idx))
+        } else {
+            None
+        };
+        if !effects.is_empty() {
+            self.process_effects(target, effects);
+        }
+        assigned
+    }
+
+    fn issue_read_index_on_leader(&mut self, target: NodeId) -> u64 {
+        let req_id = self.next_read_req_id;
+        self.next_read_req_id += 1;
+        // Record the highest index committed across the entire cluster right before this ReadIndex.
+        self.pending_read_min_index
+            .insert(req_id, self.max_committed_index);
+        let mut effects = Vec::new();
+        if let Some(node) = self.nodes.get_mut(&target)
+            && let Some(core) = node.core.as_mut()
+        {
+            core.read_index(req_id, self.now_ms, &mut effects);
+        }
+        if !effects.is_empty() {
+            self.process_effects(target, effects);
+        }
+        req_id
+    }
+
+    fn crash_node(&mut self, id: NodeId) {
+        if let Some(node) = self.nodes.get_mut(&id) {
+            node.core = None;
+            // Unpersisted WAL batches are LOST on hard crash!
+            node.disk.pending_wal.clear();
+        }
+    }
+
+    fn restart_node(&mut self, id: NodeId) {
+        if let Some(node) = self.nodes.get_mut(&id) {
+            if node.core.is_some() {
+                return;
+            }
+            let recovered = node.disk.recovered();
+            node.sm = match &recovered.snapshot {
+                Some(snap) => SimSm::decode_snapshot(&snap.data),
+                None => SimSm::default(),
+            };
+            let mut cfg = node.core_cfg.clone();
+            cfg.rng_seed = self.rng.next_u64() | 1;
+            node.core = Some(RaftCore::new(
+                cfg,
+                node.initial_config.clone(),
+                recovered,
+                self.now_ms,
+            ));
+        }
+    }
+
+    fn maybe_inject_snapshot(&mut self) {
+        let live: Vec<NodeId> = self
+            .nodes
+            .values()
+            .filter_map(|n| n.core.as_ref().map(|_| n.id))
+            .collect();
+        if live.is_empty() {
+            return;
+        }
+        let id = live[self.rng.range(live.len() as u64) as usize];
+        let mut effects = Vec::new();
+        if let Some(node) = self.nodes.get_mut(&id)
+            && let Some(core) = node.core.as_mut()
+        {
+            let target = core.applied_index().min(core.persisted_index());
+            if target > core.snapshot_index() && node.sm.last_applied <= target {
+                // Only snapshot when `applied_index <= persisted_index` so `node.sm` matches exact `applied_index`.
+                if core.applied_index() <= core.persisted_index() {
+                    let exact_idx = core.applied_index();
+                    let snap_bytes = node.sm.encode_snapshot();
+                    let _ = core.compact(exact_idx, snap_bytes, &mut effects);
+                }
+            }
+        }
+        if !effects.is_empty() {
+            self.process_effects(id, effects);
+        }
+    }
+
+    fn maybe_step_reconfig(&mut self) {
+        let leaders = self.current_leaders();
+        if leaders.is_empty() {
+            return;
+        }
+        let leader_id = leaders[0];
+        let mut effects = Vec::new();
+        match self.reconfig_stage {
+            0 => {
+                // Spawn a new node and propose AddLearner.
+                let new_id = self.next_extra_node_id;
+                let leader_cfg = self.nodes[&leader_id]
+                    .core
+                    .as_ref()
+                    .unwrap()
+                    .config()
+                    .clone();
+                let mut learner_init = leader_cfg.clone();
+                learner_init.learners.push(new_id);
+                learner_init.addrs.push((new_id, node_addr(new_id)));
+
+                let mut res = Err(());
+                if let Some(leader) = self.nodes.get_mut(&leader_id)
+                    && let Some(core) = leader.core.as_mut()
+                    && core
+                        .propose_conf_change(
+                            ConfChange::AddLearner {
+                                node_id: new_id,
+                                addr: node_addr(new_id),
+                            },
+                            self.now_ms,
+                            &mut effects,
+                        )
+                        .is_ok()
+                {
+                    res = Ok(());
+                }
+                if res.is_ok() {
+                    self.next_extra_node_id += 1;
+                    let mut core_cfg = RaftCoreConfig::new(new_id);
+                    core_cfg.pre_vote = self.scenario.pre_vote;
+                    core_cfg.check_quorum = self.scenario.check_quorum;
+                    core_cfg.heartbeat_interval_ms = 20;
+                    core_cfg.election_timeout_min_ms = 80;
+                    core_cfg.election_timeout_max_ms = 160;
+                    core_cfg.check_quorum_timeout_ms = 200;
+                    core_cfg.rng_seed = self.rng.next_u64() | 1;
+                    let new_core = RaftCore::new(
+                        core_cfg.clone(),
+                        learner_init.clone(),
+                        RecoveredState::default(),
+                        self.now_ms,
+                    );
+                    self.nodes.insert(
+                        new_id,
+                        SimNode {
+                            id: new_id,
+                            core: Some(new_core),
+                            sm: SimSm::default(),
+                            disk: SimDisk::default(),
+                            core_cfg,
+                            initial_config: learner_init,
+                        },
+                    );
+                    self.reconfig_new_node = Some(new_id);
+                    self.reconfig_stage = 1;
+                }
+            }
+            1 => {
+                // Promote learner once it is a learner in leader's config and caught up (or ready).
+                if let Some(new_id) = self.reconfig_new_node
+                    && let Some(leader) = self.nodes.get_mut(&leader_id)
+                    && let Some(core) = leader.core.as_mut()
+                    && core.config().is_learner(new_id)
+                    && core
+                        .propose_conf_change(
+                            ConfChange::PromoteLearner { node_id: new_id },
+                            self.now_ms,
+                            &mut effects,
+                        )
+                        .is_ok()
+                {
+                    self.reconfig_stage = 2;
+                }
+            }
+            2 => {
+                // Remove a voter (including sometimes removing the leader itself!).
+                let candidate_victim = {
+                    let core = self.nodes[&leader_id].core.as_ref().unwrap();
+                    let voters = &core.config().voters;
+                    if voters.len() > 3 {
+                        let pick_self = self.rng.chance_pct(35);
+                        if pick_self && voters.contains(&leader_id) {
+                            Some(leader_id)
+                        } else {
+                            voters.iter().copied().find(|&v| v != leader_id)
+                        }
+                    } else {
+                        None
+                    }
+                };
+                if let Some(victim) = candidate_victim
+                    && let Some(leader) = self.nodes.get_mut(&leader_id)
+                    && let Some(core) = leader.core.as_mut()
+                    && core
+                        .propose_conf_change(
+                            ConfChange::RemoveVoter { node_id: victim },
+                            self.now_ms,
+                            &mut effects,
+                        )
+                        .is_ok()
+                {
+                    self.reconfig_victim = Some(victim);
+                    self.reconfig_stage = 3;
+                }
+            }
+            _ => {}
+        }
+        if !effects.is_empty() {
+            self.process_effects(leader_id, effects);
+        }
+    }
+
+    fn inject_faults(&mut self) {
+        let all_ids: Vec<NodeId> = self.nodes.keys().copied().collect();
+
+        // Asymmetric partitions & heals.
+        if self.scenario.enable_partitions && self.rng.chance_pct(15) {
+            let mode = self.rng.range(4);
+            match mode {
+                0 => {
+                    // Heal all partitions.
+                    self.blocked.clear();
+                }
+                1 => {
+                    // Isolate one random node symmetrically.
+                    self.blocked.clear();
+                    let target = all_ids[self.rng.range(all_ids.len() as u64) as usize];
+                    for &other in &all_ids {
+                        if other != target {
+                            self.blocked.insert((target, other), true);
+                            self.blocked.insert((other, target), true);
+                        }
+                    }
+                }
+                2 => {
+                    // Asymmetric one-way block between two random nodes.
+                    let a = all_ids[self.rng.range(all_ids.len() as u64) as usize];
+                    let b = all_ids[self.rng.range(all_ids.len() as u64) as usize];
+                    if a != b {
+                        self.blocked.insert((a, b), true);
+                    }
+                }
+                _ => {
+                    // Split into two groups (minority vs majority).
+                    self.blocked.clear();
+                    let cut = (all_ids.len() / 2).max(1);
+                    for &a in &all_ids[..cut] {
+                        for &b in &all_ids[cut..] {
+                            self.blocked.insert((a, b), true);
+                            self.blocked.insert((b, a), true);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Crashes and restarts.
+        if self.scenario.enable_crashes && self.rng.chance_pct(12) {
+            let target = all_ids[self.rng.range(all_ids.len() as u64) as usize];
+            let is_up = self.nodes[&target].core.is_some();
+            if is_up {
+                // Keep at least 1 node alive during chaos.
+                let up_count = self.nodes.values().filter(|n| n.core.is_some()).count();
+                if up_count > 1 {
+                    self.crash_node(target);
+                }
+            } else {
+                self.restart_node(target);
+            }
+        }
+
+        // Periodic snapshots.
+        if self.scenario.enable_snapshots && self.rng.chance_pct(18) {
+            self.maybe_inject_snapshot();
+        }
+
+        // Dynamic membership reconfigurations.
+        if self.scenario.enable_reconfig && self.rng.chance_pct(12) {
+            self.maybe_step_reconfig();
+        }
+
+        // Client proposals.
+        if self.rng.chance_pct(35) {
+            let _ = self.propose_on_any_leader();
+        }
+
+        // Linearizable ReadIndex probes.
+        if self.scenario.enable_read_index && self.rng.chance_pct(25) {
+            let leaders = self.current_leaders();
+            if !leaders.is_empty() {
+                let target = leaders[self.rng.range(leaders.len() as u64) as usize];
+                let _ = self.issue_read_index_on_leader(target);
+            }
+        }
+    }
+
+    /// Assert ALL 5 Raft safety invariants across every live node.
+    fn assert_invariants(&mut self) {
+        // First capture any newly committed entries directly from every live node's commit_index.
+        let node_ids: Vec<NodeId> = self.nodes.keys().copied().collect();
+        let mut newly_committed = Vec::new();
+        for &id in &node_ids {
+            if let Some(core) = self.nodes[&id].core.as_ref() {
+                let ci = core.commit_index();
+                if ci > self.max_committed_index {
+                    self.max_committed_index = ci;
+                }
+                let start = core.snapshot_index() + 1;
+                for idx in start..=ci {
+                    if let Some(e) = core.entry_at(idx) {
+                        newly_committed.push(e.clone());
+                    }
+                }
+            }
+        }
+        for e in newly_committed {
+            self.record_committed_entry(&e);
+            self.advance_truth_sm(e.index);
+        }
+
+        // 1. Election Safety & 2. Leader Append-Only & 4. Leader Completeness.
+        for &id in &node_ids {
+            let Some(core) = self.nodes[&id].core.as_ref() else {
+                continue;
+            };
+            if core.role() == Role::Leader {
+                let term = core.current_term();
+
+                // Invariant 1: Election Safety (at most one leader per term).
+                if let Some(&prev_leader) = self.leaders_by_term.get(&term) {
+                    assert_eq!(
+                        prev_leader, id,
+                        "seed {}: Election Safety violation in term {}: both node {} and node {} led",
+                        self.seed, term.0, prev_leader, id
+                    );
+                } else {
+                    self.leaders_by_term.insert(term, id);
+                }
+
+                // Invariant 2: Leader Append-Only.
+                let seen = self.leader_logs.entry((id, term)).or_default();
+                let snap_idx = core.snapshot_index();
+                for (&idx, (prev_term, prev_kind, prev_payload)) in seen.iter() {
+                    if idx > snap_idx {
+                        let cur = core.entry_at(idx).unwrap_or_else(|| {
+                            panic!(
+                                "seed {}: Leader Append-Only violation: node {} deleted index {} in term {}",
+                                self.seed, id, idx, term.0
+                            )
+                        });
+                        assert_eq!(
+                            (cur.term, cur.kind, cur.payload.as_slice()),
+                            (*prev_term, *prev_kind, prev_payload.as_slice()),
+                            "seed {}: Leader Append-Only violation: node {} mutated index {} in term {}",
+                            self.seed,
+                            id,
+                            idx,
+                            term.0
+                        );
+                    }
+                }
+                for idx in (snap_idx + 1)..=core.last_log_index() {
+                    if let Some(e) = core.entry_at(idx) {
+                        seen.entry(idx)
+                            .or_insert_with(|| (e.term, e.kind, e.payload.clone()));
+                    }
+                }
+
+                // Invariant 4: Leader Completeness.
+                // A leader in `term` MUST contain every entry committed in any term `<= term`.
+                for (&c_idx, (c_term, c_kind, c_payload)) in &self.committed_truth {
+                    if *c_term > term {
+                        continue;
+                    }
+                    if c_idx > snap_idx {
+                        let e = core.entry_at(c_idx).unwrap_or_else(|| {
+                            panic!(
+                                "seed {}: Leader Completeness violation: leader {} (term {}) missing committed idx {} (snap={})",
+                                self.seed, id, term.0, c_idx, snap_idx
+                            )
+                        });
+                        assert_eq!(
+                            (e.term, e.kind, e.payload.as_slice()),
+                            (*c_term, *c_kind, c_payload.as_slice()),
+                            "seed {}: Leader Completeness violation: leader {} (term {}) disagrees on committed idx {}",
+                            self.seed,
+                            id,
+                            term.0,
+                            c_idx
+                        );
+                    } else if c_idx == snap_idx {
+                        assert_eq!(
+                            core.snapshot_term(),
+                            *c_term,
+                            "seed {}: Leader Completeness snapshot_term mismatch at idx {}",
+                            self.seed,
+                            c_idx
+                        );
+                    }
+                }
+            }
+        }
+
+        // 3. Log Matching across every pair of live nodes.
+        let live_ids: Vec<NodeId> = node_ids
+            .iter()
+            .copied()
+            .filter(|id| self.nodes[id].core.is_some())
+            .collect();
+        for i in 0..live_ids.len() {
+            for j in (i + 1)..live_ids.len() {
+                let a = self.nodes[&live_ids[i]].core.as_ref().unwrap();
+                let b = self.nodes[&live_ids[j]].core.as_ref().unwrap();
+                let lo = a.snapshot_index().max(b.snapshot_index()) + 1;
+                let hi = a.last_log_index().min(b.last_log_index());
+                if lo > hi {
+                    continue;
+                }
+                let mut matched_hi = None;
+                for idx in (lo..=hi).rev() {
+                    if a.term_at(idx) == b.term_at(idx) {
+                        matched_hi = Some(idx);
+                        break;
+                    }
+                }
+                if let Some(m) = matched_hi {
+                    for idx in lo..=m {
+                        assert_eq!(
+                            a.entry_at(idx),
+                            b.entry_at(idx),
+                            "seed {}: Log Matching violation between node {} and node {} at idx {} (matched up to {})",
+                            self.seed,
+                            live_ids[i],
+                            live_ids[j],
+                            idx,
+                            m
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn run(mut self) {
+        // Phase 1: Chaos with fault injection.
+        for _ in 0..self.scenario.chaos_steps {
+            self.now_ms += 20;
+            self.deliver_ready_wal();
+            self.deliver_ready_net();
+            self.tick_all();
+            self.inject_faults();
+            self.assert_invariants();
+        }
+
+        // Phase 2: Heal everything and verify Liveness + Convergence!
+        self.blocked.clear();
+        self.scenario.drop_pct = 0;
+        self.scenario.dup_pct = 0;
+        self.scenario.max_net_delay_ms = 4;
+        self.scenario.max_wal_delay_ms = 2;
+
+        let all_ids: Vec<NodeId> = self.nodes.keys().copied().collect();
+        for id in all_ids {
+            self.restart_node(id);
+        }
+
+        let mut post_heal_proposal: Option<(NodeId, LeaderTerm, u64)> = None;
+        let mut post_heal_read_baseline: Option<u64> = None;
+        let mut post_heal_read_req_leader: Option<(NodeId, LeaderTerm)> = None;
+        let mut converged = false;
+
+        for _ in 0..250 {
+            self.now_ms += 20;
+            self.deliver_ready_wal();
+            self.deliver_ready_net();
+            self.tick_all();
+            self.assert_invariants();
+
+            let leaders = self.current_leaders();
+            let best_leader = leaders
+                .iter()
+                .copied()
+                .max_by_key(|id| self.nodes[id].core.as_ref().unwrap().current_term());
+
+            if let Some(best_lid) = best_leader {
+                let best_term = self.nodes[&best_lid].core.as_ref().unwrap().current_term();
+                let best_applied = self.nodes[&best_lid].core.as_ref().unwrap().applied_index();
+                let need_propose = match post_heal_proposal {
+                    None => true,
+                    Some((orig_lid, orig_term, orig_idx)) => {
+                        best_applied < orig_idx && (orig_lid != best_lid || orig_term != best_term)
+                    }
+                };
+                if need_propose {
+                    let seq = self.next_proposal_seq;
+                    self.next_proposal_seq += 1;
+                    let mut effects = Vec::new();
+                    let assigned = self.nodes.get_mut(&best_lid).and_then(|n| {
+                        n.core
+                            .as_mut()?
+                            .propose_batch(
+                                vec![seq.to_le_bytes().to_vec()],
+                                None,
+                                self.now_ms,
+                                &mut effects,
+                            )
+                            .ok()
+                            .and_then(|v| v.first().map(|&(idx, _)| idx))
+                    });
+                    if !effects.is_empty() {
+                        self.process_effects(best_lid, effects);
+                    }
+                    if let Some(idx) = assigned {
+                        post_heal_proposal = Some((best_lid, best_term, idx));
+                        post_heal_read_baseline = None;
+                        post_heal_read_req_leader = None;
+                    }
+                }
+            }
+
+            if let Some((_, _, target_idx)) = post_heal_proposal
+                && let Some(lid) = best_leader
+            {
+                let (leader_term, leader_applied, voters, leader_sm) = {
+                    let node = &self.nodes[&lid];
+                    let core = node.core.as_ref().unwrap();
+                    (
+                        core.current_term(),
+                        core.applied_index(),
+                        core.config().voters.clone(),
+                        node.sm.clone(),
+                    )
+                };
+                if leader_applied >= target_idx {
+                    let need_read = post_heal_read_baseline.is_none()
+                        || post_heal_read_req_leader != Some((lid, leader_term));
+                    if need_read {
+                        post_heal_read_baseline = Some(self.completed_reads);
+                        post_heal_read_req_leader = Some((lid, leader_term));
+                        let _ = self.issue_read_index_on_leader(lid);
+                    }
+                    let read_ok =
+                        post_heal_read_baseline.is_some_and(|base| self.completed_reads > base);
+                    let all_voters_match = voters.iter().all(|vid| {
+                        self.nodes.get(vid).is_some_and(|n| {
+                            n.core
+                                .as_ref()
+                                .is_some_and(|c| c.applied_index() >= target_idx)
+                                && n.sm == leader_sm
+                        })
+                    });
+                    if all_voters_match && read_ok {
+                        converged = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if !converged {
+            let mut summary = String::new();
+            for (&id, n) in &self.nodes {
+                if let Some(c) = n.core.as_ref() {
+                    let peers_info: Vec<(NodeId, Option<u64>)> = c
+                        .config()
+                        .all_peers(id)
+                        .into_iter()
+                        .map(|pid| (pid, c.peer_match_index(pid)))
+                        .collect();
+                    summary.push_str(&format!(
+                        "\n  node {id}: role={:?} term={} last={} persisted={} commit={} applied={} snap={} voters={:?} learners={:?} peers={peers_info:?} sm={:?}",
+                        c.role(),
+                        c.current_term().0,
+                        c.last_log_index(),
+                        c.persisted_index(),
+                        c.commit_index(),
+                        c.applied_index(),
+                        c.snapshot_index(),
+                        c.config().voters,
+                        c.config().learners,
+                        n.sm
+                    ));
+                }
+            }
+            panic!(
+                "seed {}: cluster failed liveness/convergence after partition heal (post_heal_proposal={post_heal_proposal:?}, completed_reads={}, leaders={:?}){summary}",
+                self.seed,
+                self.completed_reads,
+                self.current_leaders()
+            );
+        }
+    }
+}
+
+fn run_seed_range(start: u64, count: u64, make_scenario: impl Fn(u64) -> Scenario) {
+    for seed in start..(start + count) {
+        let sim = Simulator::new(seed, make_scenario(seed));
+        sim.run();
+    }
+}
+
+#[test]
+fn dst_basic_elections_and_commits_1000_seeds() {
+    run_seed_range(0, 1_000, |seed| Scenario {
+        node_count: if seed % 2 == 0 { 3 } else { 5 },
+        pre_vote: seed % 3 != 0,
+        check_quorum: true,
+        drop_pct: 10,
+        dup_pct: 5,
+        max_net_delay_ms: 25,
+        max_wal_delay_ms: 10,
+        enable_partitions: false,
+        enable_crashes: false,
+        enable_snapshots: false,
+        enable_reconfig: false,
+        enable_read_index: false,
+        chaos_steps: 45,
+    });
+}
+
+#[test]
+fn dst_asymmetric_partitions_and_heal_1500_seeds() {
+    run_seed_range(1_000, 1_500, |seed| Scenario {
+        node_count: if seed % 2 == 0 { 3 } else { 5 },
+        pre_vote: seed % 2 == 0,
+        check_quorum: true,
+        drop_pct: 12,
+        dup_pct: 8,
+        max_net_delay_ms: 30,
+        max_wal_delay_ms: 12,
+        enable_partitions: true,
+        enable_crashes: false,
+        enable_snapshots: false,
+        enable_reconfig: false,
+        enable_read_index: false,
+        chaos_steps: 55,
+    });
+}
+
+#[test]
+fn dst_crash_restart_and_async_wal_1500_seeds() {
+    run_seed_range(2_500, 1_500, |seed| Scenario {
+        node_count: if seed % 2 == 0 { 3 } else { 5 },
+        pre_vote: seed % 3 != 0,
+        check_quorum: true,
+        drop_pct: 8,
+        dup_pct: 5,
+        max_net_delay_ms: 20,
+        max_wal_delay_ms: 30,
+        enable_partitions: seed % 2 == 0,
+        enable_crashes: true,
+        enable_snapshots: false,
+        enable_reconfig: false,
+        enable_read_index: false,
+        chaos_steps: 55,
+    });
+}
+
+#[test]
+fn dst_snapshots_and_install_snapshot_1500_seeds() {
+    run_seed_range(4_000, 1_500, |seed| Scenario {
+        node_count: if seed % 2 == 0 { 3 } else { 5 },
+        pre_vote: true,
+        check_quorum: true,
+        drop_pct: 10,
+        dup_pct: 6,
+        max_net_delay_ms: 25,
+        max_wal_delay_ms: 15,
+        enable_partitions: true,
+        enable_crashes: true,
+        enable_snapshots: true,
+        enable_reconfig: false,
+        enable_read_index: false,
+        chaos_steps: 60,
+    });
+}
+
+#[test]
+fn dst_dynamic_membership_reconfig_1500_seeds() {
+    run_seed_range(5_500, 1_500, |seed| Scenario {
+        node_count: 3,
+        pre_vote: seed % 4 != 0,
+        check_quorum: true,
+        drop_pct: 8,
+        dup_pct: 4,
+        max_net_delay_ms: 20,
+        max_wal_delay_ms: 12,
+        enable_partitions: seed % 2 == 0,
+        enable_crashes: true,
+        enable_snapshots: seed % 2 == 1,
+        enable_reconfig: true,
+        enable_read_index: false,
+        chaos_steps: 65,
+    });
+}
+
+#[test]
+fn dst_read_index_linearizability_1500_seeds() {
+    run_seed_range(7_000, 1_500, |seed| Scenario {
+        node_count: if seed % 2 == 0 { 3 } else { 5 },
+        pre_vote: seed % 2 == 0,
+        check_quorum: true,
+        drop_pct: 10,
+        dup_pct: 6,
+        max_net_delay_ms: 25,
+        max_wal_delay_ms: 15,
+        enable_partitions: true,
+        enable_crashes: true,
+        enable_snapshots: seed % 3 == 0,
+        enable_reconfig: false,
+        enable_read_index: true,
+        chaos_steps: 55,
+    });
+}
+
+#[test]
+fn dst_prevote_prevents_partitioned_term_inflation() {
+    let mut sim = Simulator::new(
+        42_4242,
+        Scenario {
+            node_count: 3,
+            pre_vote: true,
+            check_quorum: true,
+            drop_pct: 0,
+            dup_pct: 0,
+            max_net_delay_ms: 4,
+            max_wal_delay_ms: 2,
+            enable_partitions: false,
+            enable_crashes: false,
+            enable_snapshots: false,
+            enable_reconfig: false,
+            enable_read_index: false,
+            chaos_steps: 0,
+        },
+    );
+
+    // Elect initial leader cleanly.
+    let mut initial_leader = None;
+    for _ in 0..40 {
+        sim.now_ms += 20;
+        sim.deliver_ready_wal();
+        sim.deliver_ready_net();
+        sim.tick_all();
+        sim.assert_invariants();
+        if let Some(&lid) = sim.current_leaders().first() {
+            initial_leader = Some(lid);
+            break;
+        }
+    }
+    let leader_id = initial_leader.expect("initial leader elected");
+    let term_before = sim.nodes[&leader_id].core.as_ref().unwrap().current_term();
+    let victim = [1u64, 2, 3]
+        .into_iter()
+        .find(|&id| id != leader_id)
+        .unwrap();
+
+    // Partition `victim` for 2,000 ms (many election timeouts).
+    for other in [1u64, 2, 3] {
+        if other != victim {
+            sim.blocked.insert((victim, other), true);
+            sim.blocked.insert((other, victim), true);
+        }
+    }
+    for _ in 0..100 {
+        sim.now_ms += 20;
+        sim.deliver_ready_wal();
+        sim.deliver_ready_net();
+        sim.tick_all();
+        sim.assert_invariants();
+    }
+
+    // Victim must NOT have inflated its term while isolated!
+    assert_eq!(
+        sim.nodes[&victim].core.as_ref().unwrap().current_term(),
+        term_before,
+        "PreVote must prevent partitioned node from inflating its term"
+    );
+
+    // Heal partition and run for another 600 ms: healthy leader must keep leadership at same term!
+    sim.blocked.clear();
+    for _ in 0..30 {
+        sim.now_ms += 20;
+        sim.deliver_ready_wal();
+        sim.deliver_ready_net();
+        sim.tick_all();
+        sim.assert_invariants();
+    }
+    assert_eq!(
+        sim.nodes[&leader_id].core.as_ref().unwrap().role(),
+        Role::Leader,
+        "reconnecting partitioned node must not disrupt healthy leader"
+    );
+    assert_eq!(
+        sim.nodes[&leader_id].core.as_ref().unwrap().current_term(),
+        term_before,
+        "cluster term must remain unchanged after partitioned node reconnects"
+    );
+}
+
+#[test]
+fn dst_chaos_all_faults_combined_1500_seeds() {
+    run_seed_range(8_500, 1_500, |seed| Scenario {
+        node_count: if seed % 2 == 0 { 3 } else { 5 },
+        pre_vote: seed % 2 == 0,
+        check_quorum: true,
+        drop_pct: 15,
+        dup_pct: 10,
+        max_net_delay_ms: 35,
+        max_wal_delay_ms: 25,
+        enable_partitions: true,
+        enable_crashes: true,
+        enable_snapshots: true,
+        enable_reconfig: true,
+        enable_read_index: true,
+        chaos_steps: 65,
+    });
+}
