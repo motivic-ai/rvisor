@@ -10,6 +10,8 @@ This document consolidates the reproducible benchmarks for `rvisor-warden-gpu`
    live NVIDIA GeForce RTX 5090 hardware.
 3. **Guest `/dev/dxg` ioctl through the character-device seam** — a real guest
    on `PtracePlatform` against the host-side `DxgProxy` call, same proxy and broker.
+4. **Guest blocking `poll` wake latency on `/dev/nvidiactl`** — a host driver event
+   to the guest returning from `poll(fd, -1)`, mock driver against a real broker child.
 
 ---
 
@@ -276,4 +278,86 @@ LX_DXQUERYADAPTERINFO      | broker_uds_arena   |    173.85 | 118.24..182.06  | 
 LX_DXQUERYVIDEOMEMORYINFO  | direct_ioctl       |     72.51 |  69.86..72.57   |     93.79 |    131.91 |    baseline
 LX_DXQUERYVIDEOMEMORYINFO  | broker_shm_ring    |    130.83 | 126.70..154.33  |    163.56 |    212.88 |   +58.32 us
 LX_DXQUERYVIDEOMEMORYINFO  | broker_uds_arena   |    183.69 | 174.14..188.72  |    230.54 |    286.03 |  +111.18 us
+```
+
+---
+
+## 4. Guest Blocking `poll` Wake Latency on `/dev/nvidiactl` (`bench_gpu_poll_wake`)
+
+A real static musl x86-64 guest on `PtracePlatform` sits in `poll(nvidiactl, -1)`.
+The host stamps `host().monotonic_nanos()` and raises one driver event; the guest
+stamps `clock_gettime(CLOCK_MONOTONIC)` (the same host clock) as soon as `poll`
+returns, acks with one ioctl, prints the stamp, and polls again. The host waits 2 ms
+after each ack before the next event so the guest is asleep in `poll` again. Two
+notification paths alternate per round in one invocation:
+
+- **mock driver (in-process):** `MockNvidiaBroker::inject_poll_event` -> mock
+  `PollNotifier` (condvar) -> `gpu-poll-wake` thread -> `TaskWakeBridge` -> guest
+  re-check (`take_poll_latch`, in-process) -> `poll` returns.
+- **gpuio broker (pipe):** a byte written to one end of a socket pair whose other end
+  is imported into a real `rvisor-warden-gpuio` child and armed (`tests/support/socket_nvidia.rs`;
+  no NVIDIA driver on this host) -> broker `epoll` thread latches -> 1 byte on the
+  `PollNotifier` pipe -> `gpu-poll-wake` thread -> guest re-check (`TakePollLatch`
+  over the UDS) -> `poll` returns.
+
+The guest stamp includes the entry half of its `clock_gettime` trap (no vDSO in the
+guest yet; a whole `getppid` trap costs 12-15 us on this host, section 3).
+
+- **Command:** `cargo run --release -p rvisor-warden-gpu --example bench_gpu_poll_wake`
+  (defaults 500 events per round, 3 rounds), run as 2 back-to-back invocations.
+- **Commit measured:** `b40ade2` (branch `gpu-poll-wakeup`, stacked on `gpu-chardev-seam`, merged with `main`).
+- **Machine:** the section 2 host (x86-64, 16C/32T), Ubuntu 24.04 under WSL2, `Linux 6.18.58.1-microsoft-standard-WSL2`, nested virtualisation; host shared with other agents' builds and tests (load average 12-17 during the runs).
+- **Toolchain / profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `--release`; guest built by the bench with `rustc -O --target x86_64-unknown-linux-musl`.
+- **Not measured here:** a real `nvidia.ko` event (no `/dev/nvidia*` on this host), seccomp-trap and KVM platforms, arm64, `epoll_wait` (same wake path; covered functionally by `tests/gpu_chardev.rs`).
+
+### Result (p50 per round, us)
+
+| Invocation | mock driver | gpuio broker | broker - mock (median rounds) |
+|---|---|---|---:|
+| 1 | 91.47, 106.54, 122.28 | 203.06, 204.18, 206.99 | +97.64 |
+| 2 | 98.98, 106.44, 123.58 | 215.66, 218.63, 215.98 | +109.54 |
+
+### Decision
+
+The broker path costs about 100 us more than the in-process mock at p50 on this host,
+and the round spreads do not overlap (mock 91.47..123.58 us, broker 203.06..218.63 us
+across both invocations). That gap is the cross-process part: the broker's `epoll`
+thread wakeup, the pipe wakeup of the warden thread (each about 30 us here, see
+`crates/rvisor-warden-gpuio/BENCHMARKS.md`, `wake_bench`) and the `TakePollLatch` UDS
+round trip. No budget is set from these numbers: WSL2 nested-virtualisation timings
+are not representative of bare metal; re-run on a quiet native Linux host with a real
+NVIDIA driver before using them as one.
+
+### Raw output (`b40ade2`)
+
+```text
+### invocation 1
+=== rvisor-warden-gpu bench_gpu_poll_wake: event raised -> guest poll(-1) returns ===
+iters=500/round, rounds=3, settle=2ms between events
+the wake stamp is the guest's clock_gettime, so it includes that trap's entry half
+
+notification path          | round | p50 (us) | p95 (us) | p99 (us) | mean (us)
+mock driver (in-process)   |     1 |    91.47 |   156.78 |   189.89 |    100.78
+gpuio broker (pipe)        |     1 |   203.06 |   338.86 |   409.79 |    224.43
+mock driver (in-process)   |     2 |   106.54 |   173.34 |   221.01 |    115.80
+gpuio broker (pipe)        |     2 |   204.18 |   326.88 |   385.42 |    220.40
+mock driver (in-process)   |     3 |   122.28 |   185.34 |   226.34 |    130.64
+gpuio broker (pipe)        |     3 |   206.99 |   310.36 |   371.21 |    220.21
+
+p50 spread across rounds: mock 91.47..122.28 us, gpuio broker 203.06..206.99 us
+
+### invocation 2
+=== rvisor-warden-gpu bench_gpu_poll_wake: event raised -> guest poll(-1) returns ===
+iters=500/round, rounds=3, settle=2ms between events
+the wake stamp is the guest's clock_gettime, so it includes that trap's entry half
+
+notification path          | round | p50 (us) | p95 (us) | p99 (us) | mean (us)
+mock driver (in-process)   |     1 |    98.98 |   154.65 |   195.60 |    105.51
+gpuio broker (pipe)        |     1 |   215.66 |   312.92 |   355.69 |    225.44
+mock driver (in-process)   |     2 |   106.44 |   164.20 |   252.82 |    116.05
+gpuio broker (pipe)        |     2 |   218.63 |   323.02 |   395.42 |    231.30
+mock driver (in-process)   |     3 |   123.58 |   188.43 |   263.60 |    133.73
+gpuio broker (pipe)        |     3 |   215.98 |   319.14 |   418.79 |    229.65
+
+p50 spread across rounds: mock 98.98..123.58 us, gpuio broker 215.66..218.63 us
 ```
