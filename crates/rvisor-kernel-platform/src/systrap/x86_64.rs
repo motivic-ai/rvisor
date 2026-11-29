@@ -1249,13 +1249,14 @@ global_asm!(
     "syscall",
     "jmp .Lst_mm_done_zero",
 
+    // The msghdr lives on a guest-writable stack: a failed `recvmsg` may leave the fd
+    // queued (the next request would get it) and an empty one may install it on fd 0.
+    // Either way the socket is out of step with the requests, so die.
     ".Lst_mm_mmap_recv_err:",
-    "test rax, rax",
-    "jnz .Lst_mm_mmap_store_err",
-    "mov rax, -5",                                  // -EIO on EOF
-    ".Lst_mm_mmap_store_err:",
-    "add rsp, 128",
-    "jmp .Lst_mm_err",
+    "mov eax, 231",                                 // SYS_EXIT_GROUP
+    "mov edi, 123",
+    "syscall",
+    "ud2",
 
     ".Lst_mm_mmap_bad_cmsg:",
     "add rsp, 128",
@@ -5434,8 +5435,10 @@ impl Platform for SeccompTrapPlatform {
                     let _ = stub.ut_restore(u, &self.registry, page);
                 }
             }
-            u.remove(at.start, end);
+            // On failure keep the old entries: the old mapping may still be there, and a
+            // stale entry only makes `writable_alias` more conservative.
             if res.is_ok() {
+                u.remove(at.start, end);
                 let src = match src {
                     MapSource::Extents(run) => Some((run.region, run.offset)),
                     MapSource::Device(_) => None,

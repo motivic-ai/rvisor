@@ -3211,7 +3211,7 @@ Same-run `map` p50 difference, device minus extents, at 4 KiB / 2 MiB / 256 MiB:
 
 systrap `unmap` p50 (both sources take the same `CMD_MUNMAP`): medians 7.20 / 7.32 (4 KiB extents / device), 6.36 / 6.49 (2 MiB), 7.03 / 7.15 (256 MiB) µs; the same-run difference is −1.13 to +0.22 µs (negative only in the slow-regime run 3).
 
-Raw output, run 4 of 5 (cargo warnings removed):
+Raw output, run 4 of 5 in full (cargo warnings removed):
 
 ```text
 === PtracePlatform map + unmap, untouched shared memfd (warmup=200, n=2000) ===
@@ -3244,6 +3244,90 @@ size     | source                         | map p50 us | map p99 us | unmap p50 
 256 MiB  | passed with each map           |      18.06 |     143.59 |        22.90 |       141.49
 256 MiB  | held by the mapping process    |      15.64 |     144.94 |        22.73 |       148.96
 install one held descriptor in one process (replacing the last): p50 14.41 us | p99 129.83 us
+```
+
+Run 1 of 5, platform tables (1-minute load average 57.90 at the start):
+
+```text
+=== PtracePlatform map + unmap, untouched shared memfd (warmup=200, n=2000) ===
+size     | source                         | map p50 us | map p99 us | unmap p50 us | unmap p99 us
+4 KiB    | extents                        |      95.82 |     160.68 |        94.86 |       146.92
+4 KiB    | device                         |      96.16 |     146.77 |        94.88 |       154.40
+2 MiB    | extents                        |      94.70 |     140.48 |        93.01 |       145.14
+2 MiB    | device                         |      94.66 |     134.73 |        93.59 |       136.47
+256 MiB  | extents                        |      94.54 |     144.61 |        94.11 |       153.11
+256 MiB  | device                         |      94.87 |     149.26 |        93.96 |       141.73
+=== SeccompTrapPlatform map + unmap, untouched shared memfd (warmup=200, n=2000) ===
+size     | source                         | map p50 us | map p99 us | unmap p50 us | unmap p99 us
+4 KiB    | extents                        |       2.83 |       4.83 |         3.62 |        11.85
+4 KiB    | device                         |       7.05 |      18.18 |         3.73 |        10.12
+2 MiB    | extents                        |       2.87 |       5.90 |         5.32 |        10.99
+2 MiB    | device                         |       6.91 |      18.87 |         5.41 |        14.55
+256 MiB  | extents                        |       2.81 |       6.58 |         4.43 |        10.71
+256 MiB  | device                         |       7.01 |      19.70 |         4.53 |        14.55
+```
+
+Run 2 of 5, platform tables (1-minute load average 55.72 at the start):
+
+```text
+=== PtracePlatform map + unmap, untouched shared memfd (warmup=200, n=2000) ===
+size     | source                         | map p50 us | map p99 us | unmap p50 us | unmap p99 us
+4 KiB    | extents                        |      73.25 |     136.52 |        72.19 |       151.33
+4 KiB    | device                         |      73.69 |     137.13 |        72.47 |       147.93
+2 MiB    | extents                        |      84.20 |     141.39 |        84.12 |       136.74
+2 MiB    | device                         |      84.70 |     147.99 |        84.77 |       147.42
+256 MiB  | extents                        |      15.47 |      46.45 |        19.93 |        48.30
+256 MiB  | device                         |      15.36 |      41.46 |        19.87 |        53.87
+=== SeccompTrapPlatform map + unmap, untouched shared memfd (warmup=200, n=2000) ===
+size     | source                         | map p50 us | map p99 us | unmap p50 us | unmap p99 us
+4 KiB    | extents                        |       3.53 |     128.69 |         7.20 |       132.55
+4 KiB    | device                         |      10.56 |     141.71 |         7.32 |       133.49
+2 MiB    | extents                        |       3.27 |     131.75 |         6.36 |       142.10
+2 MiB    | device                         |       9.43 |     149.32 |         6.49 |       136.43
+256 MiB  | extents                        |       3.54 |     134.06 |         7.03 |       176.55
+256 MiB  | device                         |      10.22 |     158.73 |         7.15 |       147.67
+```
+
+Run 3 of 5, platform tables (1-minute load average 52.78 at the start):
+
+```text
+=== PtracePlatform map + unmap, untouched shared memfd (warmup=200, n=2000) ===
+size     | source                         | map p50 us | map p99 us | unmap p50 us | unmap p99 us
+4 KiB    | extents                        |      14.85 |      48.08 |        16.30 |        53.56
+4 KiB    | device                         |      14.84 |      62.71 |        16.25 |        46.52
+2 MiB    | extents                        |      15.48 |      58.69 |        16.59 |        50.29
+2 MiB    | device                         |      15.57 |      51.23 |        16.60 |        49.86
+256 MiB  | extents                        |      15.51 |      51.29 |        16.77 |        72.16
+256 MiB  | device                         |      15.66 |      60.25 |        16.72 |        53.21
+=== SeccompTrapPlatform map + unmap, untouched shared memfd (warmup=200, n=2000) ===
+size     | source                         | map p50 us | map p99 us | unmap p50 us | unmap p99 us
+4 KiB    | extents                        |     116.49 |    3835.72 |       120.41 |      4695.06
+4 KiB    | device                         |     126.33 |    3579.76 |       120.21 |      4602.77
+2 MiB    | extents                        |     114.86 |    5150.31 |       118.48 |      3591.67
+2 MiB    | device                         |     123.11 |    3994.36 |       117.35 |      3062.38
+256 MiB  | extents                        |     113.26 |     167.19 |        79.63 |       416.74
+256 MiB  | device                         |     119.04 |     577.65 |        78.78 |      3230.16
+```
+
+Run 5 of 5, platform tables (1-minute load average 53.68 at the start):
+
+```text
+=== PtracePlatform map + unmap, untouched shared memfd (warmup=200, n=2000) ===
+size     | source                         | map p50 us | map p99 us | unmap p50 us | unmap p99 us
+4 KiB    | extents                        |      14.94 |      40.12 |        16.21 |        44.34
+4 KiB    | device                         |      15.12 |      50.08 |        16.22 |        46.73
+2 MiB    | extents                        |      15.17 |      68.98 |        16.82 |        72.91
+2 MiB    | device                         |      15.13 |      45.59 |        16.83 |        48.48
+256 MiB  | extents                        |      16.56 |     137.89 |        19.19 |       141.69
+256 MiB  | device                         |      16.53 |     138.72 |        19.17 |       143.37
+=== SeccompTrapPlatform map + unmap, untouched shared memfd (warmup=200, n=2000) ===
+size     | source                         | map p50 us | map p99 us | unmap p50 us | unmap p99 us
+4 KiB    | extents                        |       3.39 |      10.68 |         6.30 |        19.78
+4 KiB    | device                         |       9.23 |      30.64 |         6.49 |        24.80
+2 MiB    | extents                        |       3.48 |       7.31 |         6.04 |        22.36
+2 MiB    | device                         |       9.66 |      29.19 |         6.26 |        21.90
+256 MiB  | extents                        |       3.39 |      19.13 |         5.98 |        22.18
+256 MiB  | device                         |       9.48 |      38.32 |         6.10 |        22.66
 ```
 
 Decisions:

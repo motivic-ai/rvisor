@@ -172,11 +172,12 @@ impl Backend for rvisor_kernel_platform::SeccompTrapPlatform {
     }
 
     fn stub_fds_are_its_own(fds: &[String]) -> Option<bool> {
-        // The control socket, the MM reply memfd, and the cached extent backings
-        // (`LinuxHost::alloc_backing`).
+        // The control socket, the MM reply memfd, the usertrap memfd (once a site is
+        // patched) and the cached extent backings (`LinuxHost::alloc_backing`).
         let own = |fd: &String| {
             fd.starts_with("socket:")
                 || fd.starts_with("/memfd:rvisor-systrap-reply ")
+                || fd.starts_with("/memfd:rvisor-usertrap ")
                 || fd.starts_with("/memfd:rvisor-backing ")
         };
         Some(fds.iter().all(own))
@@ -513,6 +514,14 @@ fn device_mmio_protect_and_unmap_while_another_vcpu_runs<P: Backend>() {
             exit_tx.send(exit).expect("send exit");
         });
         let spinner = vcpu_rx.recv().expect("spinner vcpu");
+        // A failed assertion below must not leave the scope waiting on the spinner.
+        struct KickOnDrop<'a, P: Platform>(&'a P, VcpuId);
+        impl<P: Platform> Drop for KickOnDrop<'_, P> {
+            fn drop(&mut self) {
+                let _ = self.0.kick(self.1);
+            }
+        }
+        let _stop = KickOnDrop(&sb.plat, spinner);
         let running = || {
             let before = sb.host_read(page(3));
             (0..1000).any(|_| {
@@ -549,11 +558,10 @@ fn device_mmio_protect_and_unmap_while_another_vcpu_runs<P: Backend>() {
         sb.plat
             .protect(sb.space, GuestRange::new(page(3), PAGE), Prot::READ)
             .expect("protect the spinner's page");
-        let exit = exit_rx.recv_timeout(Duration::from_secs(60)).or_else(|_| {
-            sb.plat.kick(spinner).expect("kick");
-            exit_rx.recv()
-        });
-        assert_fault(exit.expect("spinner exit").expect("run"), page(3));
+        let exit = exit_rx
+            .recv_timeout(Duration::from_secs(60))
+            .expect("the spinning vCPU did not stop");
+        assert_fault(exit.expect("run"), page(3));
         let frozen = sb.host_read(page(3));
         std::thread::sleep(Duration::from_millis(20));
         assert_eq!(sb.host_read(page(3)), frozen);
