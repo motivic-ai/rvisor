@@ -1,11 +1,16 @@
 //! Linux arm64 (`aarch64`) `SECCOMP_RET_TRAP` (`SeccompTrapPlatform`) execution backend.
 //!
 //! Architecture overview (strict peer of `systrap/x86_64.rs`):
-//! - Each guest [`SpaceId`] owns an isolated two-thread stub child process
-//!   whose entire runtime footprint (sealed RX PIC assembly text, read-only
-//!   MM request & user-notif handoff page, RW shared-memory control page,
-//!   `PROT_NONE` guard pages, 64 KiB `sigaltstack`, MM thread stack, and vCPU
-//!   bootstrap stack) lives strictly inside [`ARM64_LAYOUT.stub_reserved`]
+//! - Each guest [`SpaceId`] owns an isolated stub child process: an MM thread,
+//!   a register-only spawner thread, and one vCPU thread per bound vCPU slot
+//!   (up to `MAX_VCPU_SLOTS`), each vCPU thread its own thread group sharing the
+//!   stub's mm (`CLONE_VM` without `CLONE_THREAD | CLONE_SIGHAND`, so traps on
+//!   different vCPUs never share a `siglock`). vCPUs in one space run truly
+//!   concurrently; MM RPCs serialize only against each other. The entire runtime
+//!   footprint (sealed RX PIC assembly text, read-only MM request page and
+//!   per-slot user-notif handoff, RW shared-memory control pages, `PROT_NONE`
+//!   guard pages, per-slot 64 KiB `sigaltstack`s, MM and spawner stacks) lives
+//!   strictly inside [`ARM64_LAYOUT.stub_reserved`]
 //!   (`[0x0000_7f00_0000_0000, 0x0001_0000_0000_0000)`, probing 4096 slots at
 //!   256 MiB stride in `[0x7f00_0000_0000, 0x8000_0000_0000)`). All mappings
 //!   outside the stub window are unmapped before seccomp installation and guest
@@ -24,9 +29,21 @@
 //!   `F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE | F_SEAL_SEAL` before any stub
 //!   maps it `MAP_SHARED | PROT_READ | PROT_EXEC` (`VM_MAYWRITE` cleared).
 //!   The per-space [`MmReqPage`] (`mm_seq`, `mm_cmd`, `spin_ticks`, `mm_arg0..4`,
-//!   and `USER_NOTIF` handoff `run_gen`/`notif_gen`/`notif_x0`/`notif_pc`) is
-//!   likewise mapped `PROT_READ` only in the stub via an `O_RDONLY`
+//!   spawn request, stub pid, no-clone filter) and the per-slot [`SlotRo`]
+//!   (`USER_NOTIF` handoff `run_gen`/`notif_gen`/`notif_x0`/`notif_pc`)
+//!   are likewise mapped `PROT_READ` only in the stub via an `O_RDONLY`
 //!   `/proc/self/fd/<fd>` (`VM_MAYWRITE` cleared) and RW in the warden.
+//! - Trust: every vCPU of a space can run guest code while the warden waits on any other
+//!   stub thread, and all RW stub memory is guest-writable. So nothing that reaches outside
+//!   the space comes from RW memory: MM RPC completions arrive as datagrams the MM thread
+//!   sends from registers on `STUB_SOCK_FD` (vCPU threads cannot send), the MM thread
+//!   reads its inputs only from stub-RO memory and its received fd number is fixed, and
+//!   vCPU process identities come from `pidfd_open` plus `/proc/<tid>/status` (`PPid`,
+//!   `Tgid`). RW exit reports (`state`, `regs`, `sig_*`) remain guest-forgeable: a
+//!   `run()` return does not prove that guest code of the space has stopped, and the
+//!   handler's slot (derived from `sp`) can be steered onto a sibling slot. Both only
+//!   affect the guest's own vCPUs in that space; confirming either from the kernel costs a
+//!   syscall or more per trap.
 //! - The PIC stub text is partitioned into three strictly ordered regions, each
 //!   terminated with `udf #0` (`0x0000_0000`):
 //!   1. Bootstrap-only (`[__rvisor_arm64_stub_code_start .. __rvisor_arm64_stub_mm_start)`):
@@ -38,12 +55,14 @@
 //!      allowing ONLY `{futex, mmap, mprotect, munmap, recvmsg, close, exit_group}`
 //!      and killing the process (`SECCOMP_RET_KILL_PROCESS`) otherwise.
 //!   3. vCPU-thread runtime (`[__rvisor_arm64_stub_vcpu_start .. __rvisor_arm64_stub_code_end)`):
-//!      executed by Thread 1 (runs guest code). Its dedicated seccomp filter is
+//!      executed by the spawner and every vCPU thread (runs guest code). Its dedicated seccomp filter is
 //!      installed via `SYS_seccomp(SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_NEW_LISTENER, ...)`:
 //!      - Requires `AUDIT_ARCH_AARCH64` (else `SECCOMP_RET_KILL_PROCESS`).
 //!      - Inside `ip_hi == stub_hi && (vcpu_start + 4) <= ip_lo < code_end`:
-//!        allows ONLY `{rt_sigreturn, futex, rt_sigtimedwait, exit_group}`, else
-//!        `SECCOMP_RET_KILL_PROCESS`.
+//!        allows ONLY `{rt_sigreturn, futex, rt_sigtimedwait, exit_group, getppid}` plus
+//!        exact-argument `clone`, `prctl(PR_SET_PDEATHSIG, SIGKILL)` and `seccomp`
+//!        (which each vCPU thread revokes for itself with a stacked no-clone filter),
+//!        else `SECCOMP_RET_KILL_PROCESS`.
 //!      - Outside that exact window (including guest code, TBI0 tagged PCs such as
 //!        `0x0100_0000_0040_0000`, bootstrap code, and MM code):
 //!        - Normal guest `svc #0` takes the fast `SECCOMP_RET_TRAP` path.
@@ -119,31 +138,49 @@ const STUB_BASE_SLOT_MASK: u64 = STUB_BASE_SLOTS - 1;
 /// Probe every 256 MiB slot before giving up.
 const STUB_BASE_PROBES: u64 = STUB_BASE_SLOTS;
 
-/// Total virtual footprint of one stub process inside `stub_reserved` (256 KiB).
-const STUB_REGION_SIZE: u64 = 0x4_0000;
+/// Maximum vCPU threads (slots) per stub; a slot is bound to one vCPU until `destroy_vcpu`.
+const MAX_VCPU_SLOTS: u64 = 1024;
+
 /// Sealed read+exec PIC stub code mapping (`+0x00000..+0x04000`, 16 KiB).
 const STUB_CODE_OFFSET: u64 = 0x0_0000;
 const STUB_CODE_SIZE: u64 = 0x0_4000;
-/// Stub read-only MM request, immutable config, & `USER_NOTIF` handoff page (`+0x04000..+0x05000`).
+/// Stub read-only memfd at `+0x04000`: the global [`MmReqPage`] followed by one
+/// 128-byte [`SlotRo`] per vCPU slot.
 const MM_REQ_OFFSET: u64 = 0x0_4000;
 const MM_REQ_SIZE: usize = 0x0_1000;
-/// RW shared-memory control block (`+0x05000..+0x08000`, 12 KiB).
-const SHM_OFFSET: u64 = 0x0_5000;
-const SHM_SIZE: usize = 0x0_3000;
-/// 4 KiB `PROT_NONE` guard page (`+0x08000..+0x09000`) below `STUB_ALTSTACK`,
-/// followed by the 64 KiB `sigaltstack` (`+0x09000..+0x19000`).
-const STUB_ALTSTACK_OFFSET: u64 = 0x0_9000;
-const STUB_ALTSTACK_SIZE: u64 = 0x1_0000;
-/// 4 KiB `PROT_NONE` guard page (`+0x19000..+0x1a000`) below `STUB_MM_STACK`,
-/// followed by the 32 KiB MM/bootstrap stack (`+0x1a000..+0x22000`).
-const STUB_MM_STACK_OFFSET: u64 = 0x1_a000;
+const SLOT_RO_SHIFT: u32 = 7;
+const SLOT_RO_STRIDE: u64 = 1 << SLOT_RO_SHIFT;
+const SLOT_RO_OFFSET: u64 = MM_REQ_OFFSET + MM_REQ_SIZE as u64;
+const RO_SIZE: usize = MM_REQ_SIZE + (MAX_VCPU_SLOTS * SLOT_RO_STRIDE) as usize;
+/// RW shared memfd: the global [`ShmControl`] page followed by one [`VcpuShm`] page per slot.
+const SHM_OFFSET: u64 = MM_REQ_OFFSET + RO_SIZE as u64;
+const SHM_GLOBAL_SIZE: usize = 0x0_1000;
+const SLOT_SHM_SHIFT: u32 = 12;
+const SLOT_SHM_STRIDE: u64 = 1 << SLOT_SHM_SHIFT;
+const SLOT_SHM_OFFSET: u64 = SHM_OFFSET + SHM_GLOBAL_SIZE as u64;
+const SHM_SIZE: usize = SHM_GLOBAL_SIZE + (MAX_VCPU_SLOTS * SLOT_SHM_STRIDE) as usize;
+/// 4 KiB `PROT_NONE` guard page below the 32 KiB MM/bootstrap stack.
+const STUB_MM_STACK_OFFSET: u64 = SHM_OFFSET + SHM_SIZE as u64 + 0x1000;
 const STUB_MM_STACK_SIZE: u64 = 0x0_8000;
 const STUB_MM_STACK_TOP: u64 = STUB_MM_STACK_OFFSET + STUB_MM_STACK_SIZE;
-/// 4 KiB `PROT_NONE` guard page (`+0x22000..+0x23000`) below `STUB_VCPU_BOOT_STACK`,
-/// followed by the 32 KiB vCPU bootstrap stack (`+0x23000..+0x2b000`).
-const STUB_VCPU_BOOT_STACK_OFFSET: u64 = 0x2_3000;
-const STUB_VCPU_BOOT_STACK_SIZE: u64 = 0x0_8000;
-const STUB_VCPU_BOOT_STACK_TOP: u64 = STUB_VCPU_BOOT_STACK_OFFSET + STUB_VCPU_BOOT_STACK_SIZE;
+/// 4 KiB `PROT_NONE` guard page below the 32 KiB spawner-thread stack.
+const STUB_SPAWNER_STACK_OFFSET: u64 = STUB_MM_STACK_TOP + 0x1000;
+const STUB_SPAWNER_STACK_SIZE: u64 = 0x0_8000;
+const STUB_SPAWNER_STACK_TOP: u64 = STUB_SPAWNER_STACK_OFFSET + STUB_SPAWNER_STACK_SIZE;
+/// Per-slot `sigaltstack`s: slot `k` owns `[ALTSTACKS + k * 64 KiB, +64 KiB)`, a 4 KiB
+/// `PROT_NONE` guard followed by a 60 KiB stack made RW (MM `mprotect`) when the slot spawns.
+/// The signal handler recovers `k` from `sp`.
+const ALTSTACKS_OFFSET: u64 = 0x0100_0000;
+const ALTSTACK_SHIFT: u32 = 16;
+const ALTSTACK_STRIDE: u64 = 1 << ALTSTACK_SHIFT;
+const ALTSTACK_GUARD: u64 = 0x1000;
+const ALTSTACK_SIZE: u64 = ALTSTACK_STRIDE - ALTSTACK_GUARD;
+/// Total virtual footprint of one stub process inside `stub_reserved` (80 MiB, reserved
+/// `PROT_NONE` and populated lazily).
+const STUB_REGION_SIZE: u64 = ALTSTACKS_OFFSET + MAX_VCPU_SLOTS * ALTSTACK_STRIDE;
+/// `rt_sigframe` (4,688 bytes) plus a 16-byte frame record, built by a freshly spawned
+/// vCPU thread at the top of its altstack so its first `rt_sigreturn` enters the guest.
+const FAKE_SIGFRAME_SIZE: u64 = 4704;
 
 /// 48-bit Linux arm64 `TASK_SIZE` (`1 << 48`).
 const LINUX_TASK_SIZE_MAX: u64 = 0x0001_0000_0000_0000;
@@ -163,6 +200,13 @@ const CLONE_THREAD_FLAGS: usize = sys::CLONE_VM
     | sys::CLONE_SIGHAND
     | sys::CLONE_THREAD
     | sys::CLONE_SETTLS;
+/// Exact `clone` flags the stub spawner thread uses for vCPU threads (`movz/movk 0x0008_0700`):
+/// `CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SETTLS`, exit signal 0. Without
+/// `CLONE_THREAD | CLONE_SIGHAND` every vCPU thread is its own thread group with its own
+/// `sighand`, so SIGSYS delivery and `rt_sigreturn` never contend on one `siglock`.
+const CLONE_VCPU_FLAGS: usize =
+    sys::CLONE_VM | sys::CLONE_FS | sys::CLONE_FILES | sys::CLONE_SETTLS;
+const _: () = assert!(CLONE_VCPU_FLAGS == 0x0008_0700);
 
 // Exhaustively verify every candidate slot inside `ARM64_LAYOUT.stub_reserved` at compile time:
 // - strictly within `stub_reserved` and below `LINUX_TASK_SIZE_MAX`,
@@ -171,11 +215,13 @@ const CLONE_THREAD_FLAGS: usize = sys::CLONE_VM
 const _: () = {
     assert!(STUB_CODE_OFFSET == 0);
     assert!(STUB_CODE_OFFSET + STUB_CODE_SIZE == MM_REQ_OFFSET);
-    assert!(MM_REQ_OFFSET + (MM_REQ_SIZE as u64) == SHM_OFFSET);
-    assert!(SHM_OFFSET + (SHM_SIZE as u64) + 0x1000 == STUB_ALTSTACK_OFFSET);
-    assert!(STUB_ALTSTACK_OFFSET + STUB_ALTSTACK_SIZE + 0x1000 == STUB_MM_STACK_OFFSET);
-    assert!(STUB_MM_STACK_TOP + 0x1000 == STUB_VCPU_BOOT_STACK_OFFSET);
-    assert!(STUB_VCPU_BOOT_STACK_TOP <= STUB_REGION_SIZE);
+    assert!(SLOT_RO_OFFSET + MAX_VCPU_SLOTS * SLOT_RO_STRIDE == SHM_OFFSET);
+    assert!(SLOT_SHM_OFFSET + MAX_VCPU_SLOTS * SLOT_SHM_STRIDE + 0x1000 == STUB_MM_STACK_OFFSET);
+    assert!(STUB_SPAWNER_STACK_TOP <= ALTSTACKS_OFFSET);
+    assert!(STUB_REGION_SIZE <= STUB_BASE_STEP);
+    assert!(STUB_CODE_SIZE.is_multiple_of(0x1000) && SHM_OFFSET.is_multiple_of(0x1000));
+    assert!(ALTSTACKS_OFFSET.is_multiple_of(ALTSTACK_STRIDE));
+    assert!(FAKE_SIGFRAME_SIZE.is_multiple_of(16) && FAKE_SIGFRAME_SIZE < ALTSTACK_SIZE);
     assert!(STUB_BASE_SLOTS.is_power_of_two());
     assert!(
         STUB_BASE_SLOTS * STUB_BASE_STEP
@@ -270,6 +316,8 @@ const FUTEX_POLL_NS: i64 = 50_000_000;
 /// `mm_ack_seq`). Internal RPCs normally finish in ~2 µs; exceeding 500 ms
 /// indicates a compromised or wedged stub, which warden kills and reaps fail-closed.
 const INTERNAL_RPC_TIMEOUT_NS: u64 = 500_000_000;
+/// A running vCPU that has not stopped this long after a kick is killed with its space.
+const KICK_DEADLINE_NS: u64 = 2_000_000_000;
 
 const RLIMIT_NOFILE: usize = 7;
 const FALLBACK_MAX_FD_CAP: u64 = 65_536;
@@ -350,6 +398,8 @@ const SECCOMP_DATA_IP_LO: u32 = 8;
 const SECCOMP_DATA_IP_HI: u32 = 12;
 const SECCOMP_DATA_ARGS0_LO: u32 = 16;
 const SECCOMP_DATA_ARGS0_HI: u32 = 20;
+const SECCOMP_DATA_ARGS1_LO: u32 = 24;
+const SECCOMP_DATA_ARGS1_HI: u32 = 28;
 
 /// `SECCOMP_RET_TRAP | tag` codes delivered in `siginfo.si_errno` for sign-extended
 /// and zero-extended `-514` (`-ERESTARTNOHAND`) / `-516` (`-ERESTART_RESTARTBLOCK`).
@@ -377,15 +427,20 @@ const EFD_NONBLOCK: usize = 0x800;
 const NOTIF_TOKEN_NONE: u64 = 0;
 const NOTIF_SHUTDOWN_TOKEN: u64 = u64::MAX;
 
-const MAX_BPF_INSNS: usize = 32;
+const MAX_BPF_INSNS: usize = 64;
+const NOCLONE_BPF_INSNS: usize = 16;
 
-/// Minimal syscall allowlist for the vCPU thread inside `[vcpu_start + 4 .. code_end)`.
-/// Zero MM, fd, exec, or prctl syscalls are allowed on the vCPU thread.
+/// Minimal syscall allowlist for vCPU-filtered threads inside `[vcpu_start + 4 .. code_end)`.
+/// Zero MM, fd, or exec syscalls are allowed. Besides these, the vCPU filter admits only
+/// `clone(CLONE_VCPU_FLAGS, ..)`, `prctl(PR_SET_PDEATHSIG, SIGKILL)` and
+/// `seccomp(SECCOMP_SET_MODE_FILTER, 0, ..)` for the spawner and the first instructions of a
+/// fresh vCPU thread, which then stacks the no-clone filter that kills all three.
 const VCPU_ALLOWED_SYSCALLS: &[u32] = &[
     sys::SYS_RT_SIGRETURN as u32,    // 139
     sys::SYS_FUTEX as u32,           // 98
     sys::SYS_RT_SIGTIMEDWAIT as u32, // 137 (drain raced KICK_SIG)
     sys::SYS_EXIT_GROUP as u32,      // 94
+    sys::SYS_GETPPID as u32,         // 173 (fresh vCPU thread checks its spawner is alive)
 ];
 
 /// Minimal syscall allowlist for the dedicated MM thread (all signals blocked,
@@ -397,6 +452,7 @@ const MM_ALLOWED_SYSCALLS: &[u32] = &[
     sys::SYS_MPROTECT as u32,   // 226
     sys::SYS_MUNMAP as u32,     // 215
     sys::SYS_RECVMSG as u32,    // 212
+    sys::SYS_SENDTO as u32,     // 206 (MM reply datagram)
     sys::SYS_CLOSE as u32,      // 57
     sys::SYS_EXIT_GROUP as u32, // 94
 ];
@@ -485,12 +541,14 @@ struct RLimit {
 
 /// Warden-writable, stub-read-only page (`MM_REQ_SIZE = 4 KiB`) mapped
 /// `MAP_SHARED | PROT_READ` (via an `O_RDONLY` fd so `VM_MAYWRITE` is cleared)
-/// in the stub process at `stub_base + MM_REQ_OFFSET`.
+/// in the stub process at `stub_base + MM_REQ_OFFSET`, followed in the same memfd
+/// by one [`SlotRo`] per vCPU slot.
 ///
-/// Holding MM RPC inputs (`mm_seq`, `mm_cmd`, `spin_ticks`, `mm_arg0..4`) AND
-/// `USER_NOTIF` handoff state (`run_gen`, `notif_gen`, `notif_x0`, `notif_pc`)
-/// on this stub-RO page guarantees an untrusted guest on Thread 1 can never
-/// forge an MM RPC, tamper with spin timeouts, or spoof `notif_gen == run_gen`.
+/// Holding MM RPC inputs (`mm_seq`, `mm_cmd`, `spin_ticks`, `mm_arg0..4`), spawn
+/// requests (`spawn_seq`, `spawn_slot`), the no-clone filter, AND every slot's
+/// `USER_NOTIF` handoff state on stub-RO memory guarantees an untrusted guest can
+/// never forge an MM RPC or spawn, tamper with spin timeouts, or spoof
+/// `notif_gen == run_gen`.
 /// Accessed exclusively through raw pointers — never `&MmReqPage` / `&mut MmReqPage`.
 #[repr(C, align(4096))]
 struct MmReqPage {
@@ -506,22 +564,31 @@ struct MmReqPage {
     mm_arg4: u64,
     _pad_cl0: [u8; 0x40],
 
-    // Cache line 1 (0x080..0x100): race-free `USER_NOTIF` handoff (stub RO, warden + watcher RW)
+    // Cache line 1 (0x080..0x100): spawner-thread request
+    spawn_seq: AtomicU32,
+    spawn_slot: u32,
+    stub_pid: u32,
+    _pad_cl1: [u8; 0x74],
+
+    // 0x100..0x190: no-clone filter every spawned vCPU thread installs on itself
+    noclone_fprog: SockFprog,
+    noclone_filters: [SockFilter; NOCLONE_BPF_INSNS],
+    _pad_tail: [u8; MM_REQ_SIZE - 0x190],
+}
+
+/// Per-slot stub-RO `USER_NOTIF` handoff (warden + `NotifWatcher` RW).
+#[repr(C, align(128))]
+struct SlotRo {
     run_gen: AtomicU64,
     notif_gen: AtomicU64,
     notif_x0: u64,
     notif_pc: u64,
-    _pad_cl1: [u8; 0x60],
+    _pad: [u8; 0x60],
 }
 
-/// Shared-memory control block mapped RW in both warden and stub (`SHM_SIZE = 12 KiB`).
-///
-/// Accessed exclusively through raw pointers (`&raw const`/`&raw mut` + volatile
-/// reads/writes for non-atomic fields, and `raw_atomic(&raw const (*ptr).field)`
-/// for atomic words) — never via `&mut ShmControl` or `&ShmControl`.
-#[repr(C, align(4096))]
-struct ShmControl {
-    // Cache line 0 (0x000..0x080): vCPU synchronization & bootstrap notif_fd handoff
+/// Command/handshake header shared by the global [`ShmControl`] and every [`VcpuShm`].
+#[repr(C)]
+struct ShmHeader {
     state: AtomicU32,
     stub_sleeping: AtomicU32,
     warden_sleeping: AtomicU32,
@@ -529,20 +596,50 @@ struct ShmControl {
     stub_base: u64,
     rpc_ret: i64,
     stub_err: i64,
-    boot_notif_fd: AtomicU32,
-    _pad_cl0_u32: u32,
-    _pad_cl0: [u8; 0x50],
+}
 
-    // Cache line 1 (0x080..0x100): MM-thread response channel (disjoint 128B cache line)
+/// Global RW shared-memory page (boot handshake, MM and spawn channels, BPF templates).
+///
+/// Accessed exclusively through raw pointers (`&raw const`/`&raw mut` + volatile
+/// reads/writes for non-atomic fields, and `raw_atomic(&raw const (*ptr).field)`
+/// for atomic words) — never via `&mut ShmControl` or `&ShmControl`.
+#[repr(C, align(4096))]
+struct ShmControl {
+    // Cache line 0 (0x000..0x080): boot handshake & bootstrap notif_fd handoff
+    hdr: ShmHeader,
+    boot_notif_fd: AtomicU32,
+    _pad_cl0: [u8; 0x54],
+
+    // Cache line 1 (0x080..0x100): MM-thread response channel
     mm_ack_seq: AtomicU32,
     mm_sleeping: AtomicU32,
     mm_warden_sleeping: AtomicU32,
     _pad_mm0: u32,
-    mm_ret: i64,
+    _pad_mm_ret: i64,
     mm_err: i64,
     _pad_mm1: [u8; 0x60],
 
-    // Cache line 2 (0x100..0x180): signal / fault metadata
+    // Cache line 2 (0x100..0x180): spawner-thread response channel
+    spawn_ack_seq: AtomicU32,
+    spawn_warden_sleeping: AtomicU32,
+    spawn_ret: i64,
+    _pad_spawn: [u8; 0x70],
+
+    // Pre-built seccomp BPF programs installed during bootstrap (0x180..0x5a0).
+    // Linux copies each filter into kernel memory before any guest instruction executes.
+    vcpu_bpf_fprog: SockFprog,
+    vcpu_bpf_filters: [SockFilter; MAX_BPF_INSNS],
+    mm_bpf_fprog: SockFprog,
+    mm_bpf_filters: [SockFilter; MAX_BPF_INSNS],
+}
+
+/// Per-slot RW page owned by one vCPU thread (registers, trap metadata, FP transfer).
+#[repr(C, align(4096))]
+struct VcpuShm {
+    hdr: ShmHeader,
+    _pad_hdr: [u8; 0x100 - 0x28],
+
+    // 0x100..0x180: signal / fault metadata
     sig_exit_kind: u32,
     sig_signo: i32,
     sig_code: i32,
@@ -557,16 +654,9 @@ struct ShmControl {
     regs: Regs,
     _pad_after_regs: [u8; 0x60],
 
-    // 528-byte FPSIMD transfer buffer (0x300..0x510, 16-byte aligned; used ONLY on GET_FP/SET_FP)
+    // 528-byte FPSIMD transfer buffer (0x300..0x510; used ONLY on GET_FP/SET_FP)
     fp_buf: [u8; FpState::SIZE],
-    _pad_after_fp: [u8; 0x600 - (0x300 + FpState::SIZE)],
-
-    // Pre-built seccomp BPF programs installed during bootstrap (0x600..0x820).
-    // Linux copies each filter into kernel memory before any guest instruction executes.
-    vcpu_bpf_fprog: SockFprog,
-    vcpu_bpf_filters: [SockFilter; MAX_BPF_INSNS],
-    mm_bpf_fprog: SockFprog,
-    mm_bpf_filters: [SockFilter; MAX_BPF_INSNS],
+    _pad_after_fp: [u8; 0x1000 - (0x300 + FpState::SIZE)],
 }
 
 /// Request block shared between callers and the raw-cloned process-lifetime
@@ -597,6 +687,9 @@ const _: () = {
     assert!(core::mem::size_of::<CmsgFdBuf>() == 24);
     assert!(core::mem::size_of::<Regs>() == 288);
     assert!(core::mem::size_of::<MmReqPage>() == MM_REQ_SIZE);
+    assert!(core::mem::size_of::<SlotRo>() as u64 == SLOT_RO_STRIDE);
+    assert!(core::mem::size_of::<ShmControl>() == SHM_GLOBAL_SIZE);
+    assert!(core::mem::size_of::<VcpuShm>() as u64 == SLOT_SHM_STRIDE);
 
     assert!(offset_of!(MmReqPage, mm_seq) == 0x000);
     assert!(offset_of!(MmReqPage, mm_cmd) == 0x004);
@@ -606,42 +699,46 @@ const _: () = {
     assert!(offset_of!(MmReqPage, mm_arg2) == 0x028);
     assert!(offset_of!(MmReqPage, mm_arg3) == 0x030);
     assert!(offset_of!(MmReqPage, mm_arg4) == 0x038);
-    assert!(offset_of!(MmReqPage, run_gen) == 0x080);
-    assert!(offset_of!(MmReqPage, notif_gen) == 0x088);
-    assert!(offset_of!(MmReqPage, notif_x0) == 0x090);
-    assert!(offset_of!(MmReqPage, notif_pc) == 0x098);
+    assert!(offset_of!(MmReqPage, spawn_seq) == 0x080);
+    assert!(offset_of!(MmReqPage, spawn_slot) == 0x084);
+    assert!(offset_of!(MmReqPage, stub_pid) == 0x088);
+    assert!(offset_of!(MmReqPage, noclone_fprog) == 0x100);
+    assert!(offset_of!(MmReqPage, noclone_filters) == 0x110);
+    assert!(offset_of!(SlotRo, run_gen) == 0x00);
+    assert!(offset_of!(SlotRo, notif_gen) == 0x08);
+    assert!(offset_of!(SlotRo, notif_x0) == 0x10);
+    assert!(offset_of!(SlotRo, notif_pc) == 0x18);
 
-    assert!(core::mem::size_of::<ShmControl>() <= SHM_SIZE);
-    assert!(offset_of!(ShmControl, state) == 0x000);
-    assert!(offset_of!(ShmControl, stub_sleeping) == 0x004);
-    assert!(offset_of!(ShmControl, warden_sleeping) == 0x008);
-    assert!(offset_of!(ShmControl, cmd) == 0x00c);
-    assert!(offset_of!(ShmControl, stub_base) == 0x010);
-    assert!(offset_of!(ShmControl, rpc_ret) == 0x018);
-    assert!(offset_of!(ShmControl, stub_err) == 0x020);
+    assert!(core::mem::size_of::<ShmHeader>() == 0x28);
+    assert!(offset_of!(ShmHeader, state) == 0x000);
+    assert!(offset_of!(ShmHeader, stub_sleeping) == 0x004);
+    assert!(offset_of!(ShmHeader, warden_sleeping) == 0x008);
+    assert!(offset_of!(ShmHeader, cmd) == 0x00c);
+    assert!(offset_of!(ShmHeader, stub_base) == 0x010);
+    assert!(offset_of!(ShmHeader, rpc_ret) == 0x018);
+    assert!(offset_of!(ShmHeader, stub_err) == 0x020);
+    assert!(offset_of!(ShmControl, hdr) == 0 && offset_of!(VcpuShm, hdr) == 0);
     assert!(offset_of!(ShmControl, boot_notif_fd) == 0x028);
     assert!(offset_of!(ShmControl, mm_ack_seq) == 0x080);
     assert!(offset_of!(ShmControl, mm_sleeping) == 0x084);
     assert!(offset_of!(ShmControl, mm_warden_sleeping) == 0x088);
-    assert!(offset_of!(ShmControl, mm_ret) == 0x090);
     assert!(offset_of!(ShmControl, mm_err) == 0x098);
-    assert!(offset_of!(ShmControl, sig_exit_kind) == 0x100);
-    assert!(offset_of!(ShmControl, sig_signo) == 0x104);
-    assert!(offset_of!(ShmControl, sig_code) == 0x108);
-    assert!(offset_of!(ShmControl, sig_arch) == 0x10c);
-    assert!(offset_of!(ShmControl, sig_addr) == 0x110);
-    assert!(offset_of!(ShmControl, sig_esr) == 0x118);
-    assert!(offset_of!(ShmControl, sig_errno) == 0x120);
-    assert!(offset_of!(ShmControl, regs) == 0x180);
+    assert!(offset_of!(ShmControl, spawn_ack_seq) == 0x100);
+    assert!(offset_of!(ShmControl, spawn_ret) == 0x108);
+    assert!(offset_of!(ShmControl, vcpu_bpf_fprog) == 0x180);
+    assert!(offset_of!(VcpuShm, sig_exit_kind) == 0x100);
+    assert!(offset_of!(VcpuShm, sig_signo) == 0x104);
+    assert!(offset_of!(VcpuShm, sig_code) == 0x108);
+    assert!(offset_of!(VcpuShm, sig_arch) == 0x10c);
+    assert!(offset_of!(VcpuShm, sig_addr) == 0x110);
+    assert!(offset_of!(VcpuShm, sig_esr) == 0x118);
+    assert!(offset_of!(VcpuShm, sig_errno) == 0x120);
+    assert!(offset_of!(VcpuShm, regs) == 0x180);
     assert!(offset_of!(Regs, pt) == 0);
     assert!(offset_of!(Regs, tpidr_el0) == 272);
     assert!(offset_of!(Regs, orig_x0) == 280);
-    assert!(offset_of!(ShmControl, fp_buf) == 0x300);
-    assert!(offset_of!(ShmControl, vcpu_bpf_fprog) == 0x600);
-    assert!(offset_of!(ShmControl, vcpu_bpf_filters) == 0x610);
-    assert!(offset_of!(ShmControl, mm_bpf_fprog) == 0x710);
-    assert!(offset_of!(ShmControl, mm_bpf_filters) == 0x720);
-    assert!(VCPU_ALLOWED_SYSCALLS.len() + 25 <= MAX_BPF_INSNS);
+    assert!(offset_of!(VcpuShm, fp_buf) == 0x300);
+    assert!(VCPU_ALLOWED_SYSCALLS.len() + 48 <= MAX_BPF_INSNS);
     assert!(MM_ALLOWED_SYSCALLS.len() + 10 <= MAX_BPF_INSNS);
 
     assert!(offset_of!(SpawnRequest, state) == 0);
@@ -742,7 +839,8 @@ global_asm!(
     "tbnz x0, #63, .Lst_arm64_boot_fatal",
 
     // 4. Unmap [stub_base + STUB_REGION_SIZE, LINUX_TASK_SIZE_MAX).
-    "add x0, x19, #{STUB_REGION_SIZE}",
+    "mov x9, #{STUB_REGION_SIZE}",
+    "add x0, x19, x9",
     "movz x1, #1, lsl #48",                 // LINUX_TASK_SIZE_MAX (1 << 48)
     "subs x1, x1, x0",
     "b.ls .Lst_arm64_entry_upper_done",
@@ -808,19 +906,19 @@ global_asm!(
     "mov w0, #5",                           // SIGTRAP
     "bl .Lst_arm64_install_sigact",
 
-    // 7. Raw-clone Thread 1 (vCPU thread) BEFORE installing Thread 0's MM seccomp filter,
+    // 7. Raw-clone Thread 1 (spawner thread) BEFORE installing Thread 0's MM seccomp filter,
     //    so Thread 1 starts with zero inherited seccomp filter, rseq == NULL, tpidr_el0 == 0,
-    //    and all maskable signals blocked.
+    //    and all maskable signals blocked (permanently: it never handles a signal).
     "movz x0, #0x0F00",                     // CLONE_VM|CLONE_FS|CLONE_FILES|CLONE_SIGHAND
     "movk x0, #0x0009, lsl #16",            // |CLONE_THREAD|CLONE_SETTLS
-    "add x1, x19, #{VCPU_BOOT_STACK_TOP}",
+    "add x1, x19, #{SPAWNER_STACK_TOP}",
     "mov x2, #0",
     "mov x3, #0",                           // tls = 0 -> rseq == NULL
     "mov x4, #0",
     "mov x8, #220",                         // SYS_CLONE
     "svc #0",
     "tbnz x0, #63, .Lst_arm64_boot_fatal",
-    "cbz x0, .Lst_arm64_boot_vcpu_thread",
+    "cbz x0, .Lst_arm64_boot_spawner_thread",
 
     // 8. Thread 0: wait for Thread 1 to publish `boot_notif_fd` (`!= u32::MAX`).
     "add x22, x20, #{OFF_BOOT_NOTIF_FD}",
@@ -923,54 +1021,12 @@ global_asm!(
     "ret",
 
     // -----------------------------------------------------------------------
-    // Thread 1 (vCPU thread) bootstrap: configure 64 KiB sigaltstack, unmask
-    // ONLY KICK_SIG (64), and tgkill(pid, tid, 64) to enter
-    // `__rvisor_arm64_stub_sighandler` on `sigaltstack`.
+    // Thread 1 (spawner thread) bootstrap: installs `vcpu_bpf_fprog` with
+    // `SECCOMP_FILTER_FLAG_NEW_LISTENER` (inherited by every vCPU thread it later
+    // clones, so one listener covers them all), publishes `boot_notif_fd` (no
+    // syscalls after `SYS_SECCOMP` in Section 1!), and branches into Section 3.
     // -----------------------------------------------------------------------
-    ".Lst_arm64_boot_vcpu_thread:",
-    "sub sp, sp, #64",
-    "add x9, x19, #{ALTSTACK_OFF}",
-    "mov x10, #0",                          // ss_flags = 0, pad = 0
-    "mov x11, #{ALTSTACK_SIZE}",            // 64 KiB
-    "stp x9, x10, [sp, #0]",
-    "str x11, [sp, #16]",
-    "mov x0, sp",
-    "mov x1, #0",
-    "mov x8, #132",                         // SYS_SIGALTSTACK
-    "svc #0",
-    "tbnz x0, #63, .Lst_arm64_boot_fatal",
-
-    // Unmask ONLY KICK_SIG (64): `!(1u64 << 63) == 0x7fff_ffff_ffff_ffff`.
-    "movn x9, #0x8000, lsl #48",
-    "str x9, [sp, #32]",
-    "mov x0, #2",                           // SIG_SETMASK
-    "add x1, sp, #32",
-    "mov x2, #0",
-    "mov x3, #8",
-    "mov x8, #135",                         // SYS_RT_SIGPROCMASK
-    "svc #0",
-    "tbnz x0, #63, .Lst_arm64_boot_fatal",
-
-    "mov x8, #172",                         // SYS_GETPID
-    "svc #0",
-    "tbnz x0, #63, .Lst_arm64_boot_fatal",
-    "mov x22, x0",                          // tgid
-    "mov x8, #178",                         // SYS_GETTID
-    "svc #0",
-    "tbnz x0, #63, .Lst_arm64_boot_fatal",
-    "mov x1, x0",                           // tid
-    "mov x0, x22",                          // tgid
-    "mov x2, #{KICK_SIG}",                  // SIGRTMAX (64)
-    "mov x8, #131",                         // SYS_TGKILL
-    "svc #0",
-    "mov x0, #-1001",
-    "b .Lst_arm64_boot_fatal",
-
-    // --- Thread 1 signal-handler bootstrap (runs in Section 1 BEFORE vCPU seccomp!) ---
-    // Installs `vcpu_bpf_fprog` with `SECCOMP_FILTER_FLAG_NEW_LISTENER`, publishes
-    // `boot_notif_fd` (no syscalls after `SYS_SECCOMP` in Section 1!), and branches
-    // immediately into Section 3 (`.Lst_arm64_sig_bootstrap_done`).
-    ".Lst_arm64_sig_bootstrap:",
+    ".Lst_arm64_boot_spawner_thread:",
     "mov x0, #38",                          // PR_SET_NO_NEW_PRIVS
     "mov x1, #1",
     "mov x2, #0",
@@ -987,11 +1043,9 @@ global_asm!(
     "svc #0",
     "tbnz x0, #63, .Lst_arm64_boot_fatal",
 
-    // vCPU seccomp filter is now ACTIVE! Do ZERO syscalls in Section 1: publish
-    // `notif_fd` with Release store and branch immediately into Section 3.
     "add x9, x20, #{OFF_BOOT_NOTIF_FD}",
     "stlr w0, [x9]",
-    "b .Lst_arm64_sig_bootstrap_done",
+    "b .Lst_arm64_vspawn_start",
 
     // Pre-seccomp fatal error path (still in Section 1).
     ".Lst_arm64_boot_fatal:",
@@ -1025,7 +1079,7 @@ global_asm!(
     // Executed exclusively by Thread 0 under `mm_bpf_filters`.
     // Registers: x19 = stub_base, x20 = shm (RW), x21 = mm_req (RO), w23 = last_seq.
     // Allowed syscalls ONLY: futex(98), mmap(222), mprotect(226), munmap(215),
-    // recvmsg(212), close(57), exit_group(94).
+    // recvmsg(212), sendto(206), close(57), exit_group(94).
     // =======================================================================
     ".balign 16",
     ".globl __rvisor_arm64_stub_mm_start",
@@ -1096,11 +1150,12 @@ global_asm!(
     "b.eq .Lst_arm64_mm_cmd_mprotect",
     "cmp w9, #{CMD_MUNMAP}",
     "b.eq .Lst_arm64_mm_cmd_munmap",
-    "mov x9, #-22",                         // -EINVAL
-    "str x9, [x20, #{OFF_MM_RET}]",
-    "b .Lst_arm64_mm_publish_ack",
+    "mov x0, #-22",                         // -EINVAL
+    "b .Lst_arm64_mm_reply_ret",
 
-    // --- CMD_MMAP: recvmsg(fd=3) SCM_RIGHTS fd, mmap, close(fd) ---
+    // --- CMD_MMAP: recvmsg(fd=3) one SCM_RIGHTS fd, mmap, close(fd) ---
+    // Guest vCPUs can rewrite this RW stack at any time, so nothing is read back from it:
+    // the stub's only fd besides 3 is the one just received, which is therefore fd 0.
     ".Lst_arm64_mm_cmd_mmap:",
     "sub sp, sp, #128",
     ".Lst_arm64_mm_mmap_recv:",
@@ -1129,52 +1184,28 @@ global_asm!(
     "svc #0",
     "cmn x0, #4",                           // -EINTR
     "b.eq .Lst_arm64_mm_mmap_recv",
+    // Any failure may leave the warden's message queued and the fd queue out of step: die.
     "cmp x0, #0",
-    "b.le .Lst_arm64_mm_mmap_recv_err",
-
-    "ldr x9, [sp, #40]",                    // msg_controllen >= CMSG_LEN(4) (20)
-    "cmp x9, #20",
-    "b.lo .Lst_arm64_mm_mmap_bad_cmsg",
-    "ldr x9, [sp, #80]",                    // cmsg_len >= 20
-    "cmp x9, #20",
-    "b.lo .Lst_arm64_mm_mmap_bad_cmsg",
-    "ldr w9, [sp, #88]",                    // cmsg_level == SOL_SOCKET (1)
-    "cmp w9, #1",
-    "b.ne .Lst_arm64_mm_mmap_bad_cmsg",
-    "ldr w9, [sp, #92]",                    // cmsg_type == SCM_RIGHTS (1)
-    "cmp w9, #1",
-    "b.ne .Lst_arm64_mm_mmap_bad_cmsg",
-    "ldrsw x24, [sp, #96]",                 // hold received fd in callee-saved x24
+    "b.le .Lst_arm64_mm_fatal",
+    "add sp, sp, #128",
 
     "ldr x0, [x21, #{OFF_MM_ARG0}]",        // addr (from RO MmReqPage)
     "ldr x1, [x21, #{OFF_MM_ARG1}]",        // len
     "ldr x2, [x21, #{OFF_MM_ARG2}]",        // prot
     "ldr x3, [x21, #{OFF_MM_ARG3}]",        // flags
-    "mov x4, x24",                          // fd
+    "mov x4, #0",                           // fd 0 (EBADF if the cmsg was dropped)
     "ldr x5, [x21, #{OFF_MM_ARG4}]",        // offset
     "mov x8, #222",                         // SYS_MMAP
     "svc #0",
-    "str x0, [x20, #{OFF_MM_RET}]",
-
-    "mov w0, w24",
+    "mov x24, x0",
+    "mov x0, #0",
     "mov x8, #57",                          // SYS_CLOSE
     "svc #0",
-    "add sp, sp, #128",
-    "b .Lst_arm64_mm_publish_ack",
-
-    ".Lst_arm64_mm_mmap_recv_err:",
-    "cbnz x0, .Lst_arm64_mm_mmap_store_err",
-    "mov x0, #-5",                          // -EIO on EOF
-    ".Lst_arm64_mm_mmap_store_err:",
-    "str x0, [x20, #{OFF_MM_RET}]",
-    "add sp, sp, #128",
-    "b .Lst_arm64_mm_publish_ack",
-
-    ".Lst_arm64_mm_mmap_bad_cmsg:",
-    "mov x9, #-5",                          // -EIO
-    "str x9, [x20, #{OFF_MM_RET}]",
-    "add sp, sp, #128",
-    "b .Lst_arm64_mm_publish_ack",
+    "mov x0, x24",
+    "ldr x9, [x21, #{OFF_MM_ARG0}]",
+    "cmp x0, x9",                           // MAP_FIXED succeeds only at `addr`
+    "b.eq .Lst_arm64_mm_reply_ok",
+    "b .Lst_arm64_mm_reply_ret",
 
     // --- CMD_MPROTECT ---
     ".Lst_arm64_mm_cmd_mprotect:",
@@ -1183,8 +1214,7 @@ global_asm!(
     "ldr x2, [x21, #{OFF_MM_ARG2}]",
     "mov x8, #226",                         // SYS_MPROTECT
     "svc #0",
-    "str x0, [x20, #{OFF_MM_RET}]",
-    "b .Lst_arm64_mm_publish_ack",
+    "b .Lst_arm64_mm_reply_ret",
 
     // --- CMD_MUNMAP ---
     ".Lst_arm64_mm_cmd_munmap:",
@@ -1192,7 +1222,32 @@ global_asm!(
     "ldr x1, [x21, #{OFF_MM_ARG1}]",
     "mov x8, #215",                         // SYS_MUNMAP
     "svc #0",
-    "str x0, [x20, #{OFF_MM_RET}]",
+
+    // --- Reply: the warden trusts only this datagram, sent from registers. Its length
+    // is `1 + errno` (errno 0 = success, anything but 0 / -1..-4095 = EIO); the
+    // payload is stub code and is ignored. Guest vCPUs cannot send on fd 3.
+    ".Lst_arm64_mm_reply_ret:",
+    "cbz x0, .Lst_arm64_mm_reply_ok",
+    "neg x10, x0",
+    "sub x11, x10, #1",
+    "cmp x11, #4095",
+    "b.lo .Lst_arm64_mm_reply_len",
+    "mov x10, #5",                          // EIO
+    ".Lst_arm64_mm_reply_len:",
+    "add x2, x10, #1",
+    "b .Lst_arm64_mm_reply_send",
+    ".Lst_arm64_mm_reply_ok:",
+    "mov x2, #1",
+    ".Lst_arm64_mm_reply_send:",
+    "mov x0, #{STUB_SOCK_FD}",
+    "mov x1, x19",                          // any readable stub bytes
+    "mov x3, #0x4000",                      // MSG_NOSIGNAL
+    "mov x4, #0",
+    "mov x5, #0",
+    "mov x8, #206",                         // SYS_SENDTO
+    "svc #0",
+    "cmp x0, x2",
+    "b.ne .Lst_arm64_mm_fatal",
 
     ".Lst_arm64_mm_publish_ack:",
     "add x9, x20, #{OFF_MM_ACK_SEQ}",
@@ -1239,9 +1294,12 @@ global_asm!(
 
     // =======================================================================
     // SECTION 3: vCPU-thread runtime (`__rvisor_arm64_stub_vcpu_start .. __rvisor_arm64_stub_code_end`)
-    // Executed by Thread 1 under `vcpu_bpf_filters`.
+    // Executed by the spawner thread and every vCPU thread under `vcpu_bpf_filters`.
     // Allowed syscalls ONLY: rt_sigreturn(139), futex(98), rt_sigtimedwait(137),
-    // exit_group(94). ZERO mmap/mprotect/munmap/recvmsg/close/prctl syscalls.
+    // exit_group(94), getppid(173), plus `clone(CLONE_VCPU_FLAGS)`,
+    // `prctl(PR_SET_PDEATHSIG, SIGKILL)` and `seccomp(SET_MODE_FILTER, 0)`, which every
+    // vCPU thread revokes for itself with the no-clone filter.
+    // ZERO mmap/mprotect/munmap/recvmsg/close syscalls.
     // =======================================================================
     ".balign 16",
     ".globl __rvisor_arm64_stub_vcpu_start",
@@ -1258,9 +1316,11 @@ global_asm!(
 
     // -----------------------------------------------------------------------
     // __rvisor_arm64_stub_sighandler(x0 = signo, x1 = siginfo*, x2 = ucontext*)
-    // Always executes on `sigaltstack` with all maskable signals blocked by
-    // `sa_mask = -1`, so `ucontext_t*` is always valid and `KICK_SIG` can never
-    // interrupt stub execution.
+    // Always executes on the vCPU thread's own slot `sigaltstack` with all maskable
+    // signals blocked by `sa_mask = -1`, so `ucontext_t*` is always valid and
+    // `KICK_SIG` can never interrupt stub execution. The slot index comes from `sp`; a
+    // guest can steer it onto another slot of the same space with a hand-built
+    // `rt_sigreturn` frame, which cross-wires only that space's own vCPUs.
     // -----------------------------------------------------------------------
     ".balign 16",
     "__rvisor_arm64_stub_sighandler:",
@@ -1271,23 +1331,36 @@ global_asm!(
     "stp x25, x26, [sp, #64]",
 
     "adr x19, __rvisor_arm64_stub_code_start", // x19 = stub_base (PC-relative)
-    "add x20, x19, #{SHM_OFFSET}",             // x20 = shm (RW)
-    "add x21, x19, #{MM_REQ_OFFSET}",          // x21 = mm_req (RO)
+    "mov x9, sp",
+    "sub x9, x9, x19",
+    "mov x10, #{ALTSTACKS_OFFSET}",
+    "subs x9, x9, x10",
+    "b.lo .Lst_arm64_sig_bad_slot",
+    "lsr x9, x9, #{ALTSTACK_SHIFT}",           // x9 = slot
+    "cmp x9, #{MAX_VCPU_SLOTS}",
+    "b.hs .Lst_arm64_sig_bad_slot",
+    "add x20, x19, #{SLOT_SHM_OFFSET}",
+    "add x20, x20, x9, lsl #{SLOT_SHM_SHIFT}", // x20 = slot VcpuShm (RW)
+    "add x21, x19, #{SLOT_RO_OFFSET}",
+    "add x21, x21, x9, lsl #{SLOT_RO_SHIFT}",  // x21 = slot SlotRo (RO)
     "mov x22, x2",                             // x22 = ucontext_t*
     "mov x23, x1",                             // x23 = siginfo_t*
     "mov w24, w0",                             // w24 = signo
-
-    // First-time bootstrap? (branches to Section 1 before vCPU seccomp is active).
-    // Fail-closed invariant: if a hostile guest writes `STATE_BOOTING` into RW SHM
-    // after bootstrap, jumping back to `.Lst_arm64_sig_bootstrap` executes `prctl`
-    // outside Section 3 with `sa_mask = -1` (SIGSYS blocked), causing Linux to
-    // force-kill the entire stub process.
-    "ldar w9, [x20]",
-    "cmp w9, #{STATE_BOOTING}",
-    "b.eq .Lst_arm64_sig_bootstrap",
     "b .Lst_arm64_sig_guest_trap",
 
-    ".Lst_arm64_sig_bootstrap_done:",
+    ".Lst_arm64_sig_bad_slot:",
+    "mov x0, #125",
+    "mov x8, #94",                          // SYS_EXIT_GROUP
+    "svc #0",
+    "udf #0",
+
+    // -----------------------------------------------------------------------
+    // Spawner thread (Thread 1): x19 = stub_base, x20 = global shm, x21 = mm_req (RO).
+    // Register-only loop: control flow depends only on registers and stub-RO
+    // `MmReqPage`, so guest writes to RW memory can never steer it. Each request
+    // clones one vCPU thread on slot `spawn_slot`'s altstack and acks with its tid.
+    // -----------------------------------------------------------------------
+    ".Lst_arm64_vspawn_start:",
     // Wake Thread 0 waiting on `shm.boot_notif_fd` from INSIDE Section 3!
     "dmb ish",
     "add x0, x20, #{OFF_BOOT_NOTIF_FD}",
@@ -1298,6 +1371,117 @@ global_asm!(
     "mov x5, #0",
     "mov x8, #98",                          // SYS_FUTEX
     "svc #0",
+    "mov w0, #{STATE_STUB_READY}",
+    "bl .Lst_arm64_publish_and_wake_warden",
+    "mov w23, #0",                          // last spawn_seq
+
+    ".Lst_arm64_vspawn_wait:",
+    "add x9, x21, #{OFF_MM_SPAWN_SEQ}",
+    "ldar w10, [x9]",
+    "cmp w10, w23",
+    "b.ne .Lst_arm64_vspawn_go",
+    "mov x0, x9",                           // &mm_req.spawn_seq (RO shared futex)
+    "mov x1, #0",                           // FUTEX_WAIT (shared)
+    "mov w2, w23",
+    "mov x3, #0",
+    "mov x4, #0",
+    "mov x5, #0",
+    "mov x8, #98",                          // SYS_FUTEX
+    "svc #0",
+    "b .Lst_arm64_vspawn_wait",
+
+    ".Lst_arm64_vspawn_go:",
+    "mov w23, w10",
+    "ldr w25, [x21, #{OFF_MM_SPAWN_SLOT}]", // x25 = slot (zero-extended)
+    "mov x0, #-22",                         // -EINVAL
+    "cmp x25, #{MAX_VCPU_SLOTS}",
+    "b.hs .Lst_arm64_vspawn_ack",
+    "mov x1, #{ALTSTACKS_OFFSET}",
+    "add x1, x19, x1",
+    "add x1, x1, x25, lsl #{ALTSTACK_SHIFT}",
+    "add x1, x1, #{ALTSTACK_STRIDE}",       // child sp = top of slot altstack
+    "movz x0, #0x0700",                     // CLONE_VM|CLONE_FS|CLONE_FILES, exit signal 0
+    "movk x0, #0x0008, lsl #16",            // |CLONE_SETTLS (tls = 0); own thread group
+    "mov x2, #0",
+    "mov x3, #0",
+    "mov x4, #0",
+    "mov x8, #220",                         // SYS_CLONE
+    "svc #0",
+    "cbz x0, .Lst_arm64_spawn_child",
+
+    ".Lst_arm64_vspawn_ack:",
+    "str x0, [x20, #{OFF_SPAWN_RET}]",      // child tid or -errno
+    "add x9, x20, #{OFF_SPAWN_ACK_SEQ}",
+    "stlr w23, [x9]",
+    "dmb ish",
+    "mov x0, x9",
+    "mov x1, #1",                           // FUTEX_WAKE (shared)
+    "mov x2, #1",
+    "mov x3, #0",
+    "mov x4, #0",
+    "mov x5, #0",
+    "mov x8, #98",                          // SYS_FUTEX
+    "svc #0",
+    "b .Lst_arm64_vspawn_wait",
+
+    // -----------------------------------------------------------------------
+    // Fresh vCPU thread (x0 = 0 from clone): its own thread group with a copy of the
+    // stub's handlers, registers inherited from the spawner, all signals blocked, no
+    // altstack, sp = slot altstack top.
+    // 1. Die with the stub: `PR_SET_PDEATHSIG(SIGKILL)`, then `getppid() == stub_pid`.
+    // 2. Revoke clone + prctl + seccomp for this thread with the stub-RO no-clone filter.
+    // 3. Build a minimal `rt_sigframe` whose `uc_stack` names the slot altstack, so the
+    //    first `CMD_RESUME` enters the guest through `rt_sigreturn` exactly like a
+    //    returning signal handler (restoring `sigaltstack` and the guest signal mask).
+    // -----------------------------------------------------------------------
+    ".Lst_arm64_spawn_child:",
+    "mov x0, #1",                           // PR_SET_PDEATHSIG
+    "mov x1, #9",                           // SIGKILL
+    "mov x8, #167",                         // SYS_PRCTL
+    "svc #0",
+    "cbnz x0, .Lst_arm64_sig_bad_slot",
+    "mov x8, #173",                         // SYS_GETPPID
+    "svc #0",
+    "ldr w9, [x21, #{OFF_MM_STUB_PID}]",
+    "cmp w0, w9",
+    "b.ne .Lst_arm64_sig_bad_slot",
+    "mov x0, #{SECCOMP_SET_MODE_FILTER}",
+    "mov x1, #0",
+    "add x2, x21, #{OFF_MM_NOCLONE_FPROG}",
+    "mov x8, #277",                         // SYS_SECCOMP
+    "svc #0",
+    "cbnz x0, .Lst_arm64_sig_bad_slot",
+
+    "add x20, x19, #{SLOT_SHM_OFFSET}",
+    "add x20, x20, x25, lsl #{SLOT_SHM_SHIFT}", // x20 = slot VcpuShm (RW)
+    "add x21, x19, #{SLOT_RO_OFFSET}",
+    "add x21, x21, x25, lsl #{SLOT_RO_SHIFT}",  // x21 = slot SlotRo (RO)
+
+    "mov x11, #{FAKE_SIGFRAME_SIZE}",
+    "sub x10, sp, x11",                     // x10 = rt_sigframe
+    "mov x11, x10",
+    "mov x12, #{FAKE_SIGFRAME_PAIRS}",
+    ".Lst_arm64_child_zero_frame:",
+    "stp xzr, xzr, [x11], #16",
+    "subs x12, x12, #1",
+    "b.ne .Lst_arm64_child_zero_frame",
+    "add x22, x10, #128",                   // x22 = &frame.uc
+    "mov x11, #{ALTSTACKS_OFFSET}",
+    "add x11, x19, x11",
+    "add x11, x11, x25, lsl #{ALTSTACK_SHIFT}",
+    "add x11, x11, #{ALTSTACK_GUARD}",
+    "str x11, [x22, #16]",                  // uc_stack.ss_sp
+    "mov x11, #{ALTSTACK_SIZE}",
+    "str x11, [x22, #32]",                  // uc_stack.ss_size
+    "movz w11, #0x8001",
+    "movk w11, #0x4650, lsl #16",           // FPSIMD_MAGIC
+    "mov w12, #528",
+    "add x13, x22, #{UC_RESERVED}",
+    "stp w11, w12, [x13]",                  // zeroed fpsimd_context + zero end marker
+    // Handler-shaped save area: `ret` from the resume path lands on the restorer.
+    "sub sp, x10, #80",
+    "adr x11, __rvisor_arm64_stub_sigrestorer",
+    "stp xzr, x11, [sp]",
 
     "mov w0, #{STATE_STUB_READY}",
     "bl .Lst_arm64_publish_and_wake_warden",
@@ -1393,14 +1577,14 @@ global_asm!(
     "str w13, [x20, #{OFF_SIG_EXIT_KIND}]",
     "b .Lst_arm64_sig_publish_exit",
 
-    // 3. KICK_SIG (64 = SIGRTMAX): check RO `MmReqPage` `notif_gen == run_gen` (odd)
+    // 3. KICK_SIG (64 = SIGRTMAX): check the slot's RO `notif_gen == run_gen` (odd)
     //    to distinguish `USER_NOTIF` `-514`/`-516` syscall interruption from async kick!
     ".Lst_arm64_sig_not_segv:",
     "cmp w24, #{KICK_SIG}",
     "b.ne .Lst_arm64_sig_other",
-    "add x9, x21, #{OFF_MM_NOTIF_GEN}",
+    "add x9, x21, #{OFF_SLOT_NOTIF_GEN}",
     "ldar x10, [x9]",
-    "add x9, x21, #{OFF_MM_RUN_GEN}",
+    "add x9, x21, #{OFF_SLOT_RUN_GEN}",
     "ldar x11, [x9]",
     "tbz x11, #0, .Lst_arm64_sig_is_kicked",
     "cmp x10, x11",
@@ -1457,7 +1641,7 @@ global_asm!(
 
     // -----------------------------------------------------------------------
     // vCPU command loop: .Lst_arm64_stub_cmd_loop
-    // (x19 = stub_base, x20 = shm, x21 = mm_req, x22 = ucontext_t*)
+    // (x19 = stub_base, x20 = slot shm, x21 = slot RO, x22 = ucontext_t*)
     // Spins briefly (`spin_ticks` from RO MmReqPage) then sleeps on `FUTEX_WAIT`.
     // Executes ONLY vCPU commands (RESUME, GET_FP, SET_FP, DRAIN_KICK).
     // -----------------------------------------------------------------------
@@ -1471,7 +1655,8 @@ global_asm!(
     "b.eq .Lst_arm64_cmd_dispatch",
 
     // Spin phase (reads immutable spin_ticks from RO MmReqPage).
-    "ldr x12, [x21, #{OFF_MM_SPIN_TICKS}]",
+    "add x12, x19, #{MM_REQ_OFFSET}",
+    "ldr x12, [x12, #{OFF_MM_SPIN_TICKS}]",
     "cbz x12, .Lst_arm64_cmd_futex_loop",
     "mrs x10, cntvct_el0",
     ".Lst_arm64_cmd_spin_outer:",
@@ -1774,10 +1959,12 @@ global_asm!(
     "cmp x0, x20",
     "b.ne .Lst_arm64_child_die_104",
 
-    // 4. Map `MmReqPage` READ-ONLY at stub_base + MM_REQ_OFFSET (`O_RDONLY` fd -> no VM_MAYWRITE).
+    // 4. Map `MmReqPage` + per-slot `SlotRo` READ-ONLY at stub_base + MM_REQ_OFFSET
+    //    (`O_RDONLY` fd -> no VM_MAYWRITE).
     "add x9, x20, #{MM_REQ_OFFSET}",
     "mov x0, x9",
-    "mov x1, #{MM_REQ_SIZE}",
+    "movz x1, #{RO_SIZE_LO}",
+    "movk x1, #{RO_SIZE_HI}, lsl #16",
     "mov x2, #{PROT_R}",
     "mov x3, #{MAP_SHARED_FIXED}",
     "ldrsw x4, [x19, #{REQ_MM_REQ_FD}]",
@@ -1788,10 +1975,11 @@ global_asm!(
     "cmp x0, x9",
     "b.ne .Lst_arm64_child_die_108",
 
-    // 5. Map RW shared-memory control block at stub_base + SHM_OFFSET.
+    // 5. Map RW global `ShmControl` + per-slot `VcpuShm` pages at stub_base + SHM_OFFSET.
     "add x21, x20, #{SHM_OFFSET}",
     "mov x0, x21",
-    "mov x1, #{SHM_SIZE}",
+    "movz x1, #{SHM_SIZE_LO}",
+    "movk x1, #{SHM_SIZE_HI}, lsl #16",
     "mov x2, #{PROT_RW}",
     "mov x3, #{MAP_SHARED_FIXED}",
     "ldrsw x4, [x19, #{REQ_SHM_FD}]",
@@ -1801,19 +1989,7 @@ global_asm!(
     "cmp x0, x21",
     "b.ne .Lst_arm64_child_die_105",
 
-    // 6. Map 64 KiB sigaltstack RW at stub_base + STUB_ALTSTACK_OFFSET (4 KiB guard below).
-    "add x9, x20, #{ALTSTACK_OFF}",
-    "mov x0, x9",
-    "mov x1, #{ALTSTACK_SIZE}",
-    "mov x2, #{PROT_RW}",
-    "mov x3, #{MAP_ANON_FIXED}",
-    "mov x4, #-1",
-    "mov x5, #0",
-    "mov x8, #222",                         // SYS_MMAP
-    "svc #0",
-    "add x9, x20, #{ALTSTACK_OFF}",
-    "cmp x0, x9",
-    "b.ne .Lst_arm64_child_die_106",
+    // 6. Slot altstacks stay `PROT_NONE` until the warden spawns that slot.
 
     // 7. Map 32 KiB MM/bootstrap stack RW at stub_base + STUB_MM_STACK_OFFSET (4 KiB guard below).
     "add x9, x20, #{MM_STACK_OFF}",
@@ -1829,17 +2005,17 @@ global_asm!(
     "cmp x0, x9",
     "b.ne .Lst_arm64_child_die_107",
 
-    // 8. Map 32 KiB vCPU bootstrap stack RW at stub_base + STUB_VCPU_BOOT_STACK_OFFSET (4 KiB guard below).
-    "add x9, x20, #{VCPU_BOOT_STACK_OFF}",
+    // 8. Map 32 KiB spawner-thread stack RW at stub_base + STUB_SPAWNER_STACK_OFFSET (4 KiB guard below).
+    "add x9, x20, #{SPAWNER_STACK_OFF}",
     "mov x0, x9",
-    "mov x1, #{VCPU_BOOT_STACK_SIZE}",
+    "mov x1, #{SPAWNER_STACK_SIZE}",
     "mov x2, #{PROT_RW}",
     "mov x3, #{MAP_ANON_FIXED}",
     "mov x4, #-1",
     "mov x5, #0",
     "mov x8, #222",                         // SYS_MMAP
     "svc #0",
-    "add x9, x20, #{VCPU_BOOT_STACK_OFF}",
+    "add x9, x20, #{SPAWNER_STACK_OFF}",
     "cmp x0, x9",
     "b.ne .Lst_arm64_child_die_110",
 
@@ -1958,7 +2134,6 @@ global_asm!(
     ".Lst_arm64_child_die_103: mov x0, #103; b .Lst_arm64_child_die",
     ".Lst_arm64_child_die_104: mov x0, #104; b .Lst_arm64_child_die",
     ".Lst_arm64_child_die_105: mov x0, #105; b .Lst_arm64_child_die",
-    ".Lst_arm64_child_die_106: mov x0, #106; b .Lst_arm64_child_die",
     ".Lst_arm64_child_die_107: mov x0, #107; b .Lst_arm64_child_die",
     ".Lst_arm64_child_die_108: mov x0, #108; b .Lst_arm64_child_die",
     ".Lst_arm64_child_die_109: mov x0, #109; b .Lst_arm64_child_die",
@@ -1970,22 +2145,34 @@ global_asm!(
     ".popsection",
 
     MM_REQ_OFFSET = const MM_REQ_OFFSET,
-    MM_REQ_SIZE = const MM_REQ_SIZE,
+    RO_SIZE_LO = const (RO_SIZE & 0xffff),
+    RO_SIZE_HI = const (RO_SIZE >> 16),
     SHM_OFFSET = const SHM_OFFSET,
-    SHM_SIZE = const SHM_SIZE,
+    SHM_SIZE_LO = const (SHM_SIZE & 0xffff),
+    SHM_SIZE_HI = const (SHM_SIZE >> 16),
+    SLOT_RO_OFFSET = const SLOT_RO_OFFSET,
+    SLOT_RO_SHIFT = const SLOT_RO_SHIFT,
+    SLOT_SHM_OFFSET = const SLOT_SHM_OFFSET,
+    SLOT_SHM_SHIFT = const SLOT_SHM_SHIFT,
+    MAX_VCPU_SLOTS = const MAX_VCPU_SLOTS,
+    ALTSTACKS_OFFSET = const ALTSTACKS_OFFSET,
+    ALTSTACK_SHIFT = const ALTSTACK_SHIFT,
+    ALTSTACK_STRIDE = const ALTSTACK_STRIDE,
+    ALTSTACK_GUARD = const ALTSTACK_GUARD,
+    ALTSTACK_SIZE = const ALTSTACK_SIZE,
+    FAKE_SIGFRAME_SIZE = const FAKE_SIGFRAME_SIZE,
+    FAKE_SIGFRAME_PAIRS = const (FAKE_SIGFRAME_SIZE / 16),
     STUB_BASE_PROBES = const STUB_BASE_PROBES,
     STUB_BASE_SLOT_MASK = const STUB_BASE_SLOT_MASK,
     STUB_BASE_STEP_SHIFT = const STUB_BASE_STEP_SHIFT,
     STUB_REGION_SIZE = const STUB_REGION_SIZE,
     STUB_CODE_SIZE = const STUB_CODE_SIZE,
-    ALTSTACK_OFF = const STUB_ALTSTACK_OFFSET,
-    ALTSTACK_SIZE = const STUB_ALTSTACK_SIZE,
     MM_STACK_OFF = const STUB_MM_STACK_OFFSET,
     MM_STACK_SIZE = const STUB_MM_STACK_SIZE,
     MM_STACK_TOP = const STUB_MM_STACK_TOP,
-    VCPU_BOOT_STACK_OFF = const STUB_VCPU_BOOT_STACK_OFFSET,
-    VCPU_BOOT_STACK_SIZE = const STUB_VCPU_BOOT_STACK_SIZE,
-    VCPU_BOOT_STACK_TOP = const STUB_VCPU_BOOT_STACK_TOP,
+    SPAWNER_STACK_OFF = const STUB_SPAWNER_STACK_OFFSET,
+    SPAWNER_STACK_SIZE = const STUB_SPAWNER_STACK_SIZE,
+    SPAWNER_STACK_TOP = const STUB_SPAWNER_STACK_TOP,
     STUB_SOCK_FD = const STUB_SOCK_FD,
     STUB_SOCK_FD_NEXT = const (STUB_SOCK_FD + 1),
     SECCOMP_SET_MODE_FILTER = const SECCOMP_SET_MODE_FILTER,
@@ -2002,7 +2189,6 @@ global_asm!(
     PROT_RX = const PROT_RX,
     PROT_RW = const PROT_RW,
 
-    STATE_BOOTING = const STATE_BOOTING,
     STATE_STUB_READY = const STATE_STUB_READY,
     STATE_WARDEN_CMD = const STATE_WARDEN_CMD,
     STATE_STUB_RUNNING = const STATE_STUB_RUNNING,
@@ -2034,32 +2220,37 @@ global_asm!(
     OFF_MM_ARG2 = const offset_of!(MmReqPage, mm_arg2),
     OFF_MM_ARG3 = const offset_of!(MmReqPage, mm_arg3),
     OFF_MM_ARG4 = const offset_of!(MmReqPage, mm_arg4),
-    OFF_MM_RUN_GEN = const offset_of!(MmReqPage, run_gen),
-    OFF_MM_NOTIF_GEN = const offset_of!(MmReqPage, notif_gen),
+    OFF_MM_SPAWN_SEQ = const offset_of!(MmReqPage, spawn_seq),
+    OFF_MM_SPAWN_SLOT = const offset_of!(MmReqPage, spawn_slot),
+    OFF_MM_STUB_PID = const offset_of!(MmReqPage, stub_pid),
+    OFF_MM_NOCLONE_FPROG = const offset_of!(MmReqPage, noclone_fprog),
+    OFF_SLOT_RUN_GEN = const offset_of!(SlotRo, run_gen),
+    OFF_SLOT_NOTIF_GEN = const offset_of!(SlotRo, notif_gen),
 
-    OFF_STUB_SLEEPING = const offset_of!(ShmControl, stub_sleeping),
-    OFF_WARDEN_SLEEPING = const offset_of!(ShmControl, warden_sleeping),
-    OFF_CMD = const offset_of!(ShmControl, cmd),
-    OFF_STUB_BASE = const offset_of!(ShmControl, stub_base),
-    OFF_RPC_RET = const offset_of!(ShmControl, rpc_ret),
-    OFF_STUB_ERR = const offset_of!(ShmControl, stub_err),
+    OFF_STUB_SLEEPING = const offset_of!(ShmHeader, stub_sleeping),
+    OFF_WARDEN_SLEEPING = const offset_of!(ShmHeader, warden_sleeping),
+    OFF_CMD = const offset_of!(ShmHeader, cmd),
+    OFF_STUB_BASE = const offset_of!(ShmHeader, stub_base),
+    OFF_RPC_RET = const offset_of!(ShmHeader, rpc_ret),
+    OFF_STUB_ERR = const offset_of!(ShmHeader, stub_err),
     OFF_BOOT_NOTIF_FD = const offset_of!(ShmControl, boot_notif_fd),
     OFF_MM_ACK_SEQ = const offset_of!(ShmControl, mm_ack_seq),
     OFF_MM_SLEEPING = const offset_of!(ShmControl, mm_sleeping),
     OFF_MM_WARDEN_SLEEPING = const offset_of!(ShmControl, mm_warden_sleeping),
-    OFF_MM_RET = const offset_of!(ShmControl, mm_ret),
     OFF_MM_ERR = const offset_of!(ShmControl, mm_err),
-    OFF_SIG_EXIT_KIND = const offset_of!(ShmControl, sig_exit_kind),
-    OFF_SIG_SIGNO = const offset_of!(ShmControl, sig_signo),
-    OFF_SIG_CODE = const offset_of!(ShmControl, sig_code),
-    OFF_SIG_ARCH = const offset_of!(ShmControl, sig_arch),
-    OFF_SIG_ADDR = const offset_of!(ShmControl, sig_addr),
-    OFF_SIG_ESR = const offset_of!(ShmControl, sig_esr),
-    OFF_SIG_ERRNO = const offset_of!(ShmControl, sig_errno),
-    OFF_REGS = const offset_of!(ShmControl, regs),
-    OFF_REGS_TPIDR_EL0 = const (offset_of!(ShmControl, regs) + offset_of!(Regs, tpidr_el0)),
-    OFF_REGS_ORIG_X0 = const (offset_of!(ShmControl, regs) + offset_of!(Regs, orig_x0)),
-    OFF_FP_BUF = const offset_of!(ShmControl, fp_buf),
+    OFF_SPAWN_ACK_SEQ = const offset_of!(ShmControl, spawn_ack_seq),
+    OFF_SPAWN_RET = const offset_of!(ShmControl, spawn_ret),
+    OFF_SIG_EXIT_KIND = const offset_of!(VcpuShm, sig_exit_kind),
+    OFF_SIG_SIGNO = const offset_of!(VcpuShm, sig_signo),
+    OFF_SIG_CODE = const offset_of!(VcpuShm, sig_code),
+    OFF_SIG_ARCH = const offset_of!(VcpuShm, sig_arch),
+    OFF_SIG_ADDR = const offset_of!(VcpuShm, sig_addr),
+    OFF_SIG_ESR = const offset_of!(VcpuShm, sig_esr),
+    OFF_SIG_ERRNO = const offset_of!(VcpuShm, sig_errno),
+    OFF_REGS = const offset_of!(VcpuShm, regs),
+    OFF_REGS_TPIDR_EL0 = const (offset_of!(VcpuShm, regs) + offset_of!(Regs, tpidr_el0)),
+    OFF_REGS_ORIG_X0 = const (offset_of!(VcpuShm, regs) + offset_of!(Regs, orig_x0)),
+    OFF_FP_BUF = const offset_of!(VcpuShm, fp_buf),
 
     OFF_VCPU_BPF_FPROG = const offset_of!(ShmControl, vcpu_bpf_fprog),
     OFF_VCPU_BPF_FPROG_FILTER = const (offset_of!(ShmControl, vcpu_bpf_fprog) + offset_of!(SockFprog, filter)),
@@ -2307,8 +2498,9 @@ fn stub_section_offsets() -> (u64, u64, u64, u64) {
 /// - Requires `arch == AUDIT_ARCH_AARCH64` (else `SECCOMP_RET_KILL_PROCESS`).
 /// - Checks exact window `ip_hi == stub_hi && (stub_lo + vcpu_start_off + 4) <= ip_lo < (stub_lo + vcpu_end_off)`
 ///   (killing TBI0 tagged-PC bypasses such as `0x0100_0000_0040_0000`).
-/// - Inside window: allows ONLY `{rt_sigreturn (139), futex (98), rt_sigtimedwait (137),
-///   exit_group (94)}`, else `SECCOMP_RET_KILL_PROCESS`.
+/// - Inside window: allows ONLY `VCPU_ALLOWED_SYSCALLS` plus exact-argument `clone`,
+///   `prctl(PR_SET_PDEATHSIG, SIGKILL)` and `seccomp(SECCOMP_SET_MODE_FILTER, 0)`, else
+///   `SECCOMP_RET_KILL_PROCESS`.
 /// - Outside window (guest `svc #0`, bootstrap code, MM code):
 ///   - Normal guest `svc #0` (`args[0]_lo != -514 && args[0]_lo != -516`) ->
 ///     `SECCOMP_RET_TRAP | TRAP_DATA_NORMAL` (fast path).
@@ -2338,7 +2530,13 @@ fn build_vcpu_bpf(
     vcpu_end_off: u32,
 ) -> ([SockFilter; MAX_BPF_INSNS], u16) {
     let n = VCPU_ALLOWED_SYSCALLS.len();
-    let kill_idx = 8 + n;
+    let clone_nr_idx = 8 + n;
+    let prctl_nr_idx = clone_nr_idx + 1;
+    let seccomp_nr_idx = prctl_nr_idx + 1;
+    let clone_chk_idx = seccomp_nr_idx + 1;
+    let prctl_chk_idx = clone_chk_idx + 4;
+    let seccomp_chk_idx = prctl_chk_idx + 8;
+    let kill_idx = seccomp_chk_idx + 8;
     let guest_idx = kill_idx + 1;
     let trap_normal_idx = guest_idx + 3;
     let hi_514_idx = guest_idx + 4;
@@ -2422,6 +2620,68 @@ fn build_vcpu_bpf(
             jt: (allow_idx - idx - 1) as u8,
             jf: 0,
             k: nr,
+        };
+    }
+    // Spawner-only syscalls (revoked on every vCPU thread by the no-clone filter):
+    f[clone_nr_idx] = SockFilter {
+        code: BPF_JMP_JEQ_K,
+        jt: (clone_chk_idx - clone_nr_idx - 1) as u8,
+        jf: 0,
+        k: sys::SYS_CLONE as u32,
+    };
+    f[prctl_nr_idx] = SockFilter {
+        code: BPF_JMP_JEQ_K,
+        jt: (prctl_chk_idx - prctl_nr_idx - 1) as u8,
+        jf: 0,
+        k: sys::SYS_PRCTL as u32,
+    };
+    f[seccomp_nr_idx] = SockFilter {
+        code: BPF_JMP_JEQ_K,
+        jt: (seccomp_chk_idx - seccomp_nr_idx - 1) as u8,
+        jf: (kill_idx - seccomp_nr_idx - 1) as u8,
+        k: sys::SYS_SECCOMP as u32,
+    };
+    // clone: args[0] == CLONE_VCPU_FLAGS exactly.
+    let checks: [(usize, u32, u32); 10] = [
+        (
+            clone_chk_idx,
+            SECCOMP_DATA_ARGS0_LO,
+            CLONE_VCPU_FLAGS as u32,
+        ),
+        (clone_chk_idx + 2, SECCOMP_DATA_ARGS0_HI, 0),
+        // prctl: args[0] == PR_SET_PDEATHSIG and args[1] == SIGKILL.
+        (
+            prctl_chk_idx,
+            SECCOMP_DATA_ARGS0_LO,
+            sys::PR_SET_PDEATHSIG as u32,
+        ),
+        (prctl_chk_idx + 2, SECCOMP_DATA_ARGS0_HI, 0),
+        (prctl_chk_idx + 4, SECCOMP_DATA_ARGS1_LO, SIGKILL as u32),
+        (prctl_chk_idx + 6, SECCOMP_DATA_ARGS1_HI, 0),
+        // seccomp: args[0] == SECCOMP_SET_MODE_FILTER and args[1] (flags) == 0.
+        (
+            seccomp_chk_idx,
+            SECCOMP_DATA_ARGS0_LO,
+            SECCOMP_SET_MODE_FILTER as u32,
+        ),
+        (seccomp_chk_idx + 2, SECCOMP_DATA_ARGS0_HI, 0),
+        (seccomp_chk_idx + 4, SECCOMP_DATA_ARGS1_LO, 0),
+        (seccomp_chk_idx + 6, SECCOMP_DATA_ARGS1_HI, 0),
+    ];
+    for (idx, off, val) in checks {
+        f[idx] = SockFilter {
+            code: BPF_LD_W_ABS,
+            jt: 0,
+            jf: 0,
+            k: off,
+        };
+        let last =
+            idx == clone_chk_idx + 2 || idx == prctl_chk_idx + 6 || idx == seccomp_chk_idx + 6;
+        f[idx + 1] = SockFilter {
+            code: BPF_JMP_JEQ_K,
+            jt: if last { (allow_idx - idx - 2) as u8 } else { 0 },
+            jf: (kill_idx - idx - 2) as u8,
+            k: val,
         };
     }
     // kill_idx: forbidden arch or forbidden syscall inside vCPU window
@@ -2639,6 +2899,78 @@ fn build_mm_bpf(
     (f, total as u16)
 }
 
+/// Build the no-clone filter every spawned vCPU thread stacks on itself: `clone`, `prctl`
+/// and `seccomp` inside `[base + vcpu_start_off + 4 .. base + vcpu_end_off)` kill the
+/// process; everything else returns `SECCOMP_RET_ALLOW` so the vCPU filter alone decides.
+fn build_noclone_bpf(
+    base: u64,
+    vcpu_start_off: u32,
+    vcpu_end_off: u32,
+) -> ([SockFilter; NOCLONE_BPF_INSNS], u16) {
+    let kill_idx = 9;
+    let allow_idx = 10;
+    let lo = base as u32;
+    let mut f = [SockFilter::default(); NOCLONE_BPF_INSNS];
+    let ld = |k| SockFilter {
+        code: BPF_LD_W_ABS,
+        jt: 0,
+        jf: 0,
+        k,
+    };
+    f[0] = ld(SECCOMP_DATA_IP_HI);
+    f[1] = SockFilter {
+        code: BPF_JMP_JEQ_K,
+        jt: 0,
+        jf: (allow_idx - 2) as u8,
+        k: (base >> 32) as u32,
+    };
+    f[2] = ld(SECCOMP_DATA_IP_LO);
+    f[3] = SockFilter {
+        code: BPF_JMP_JGE_K,
+        jt: 0,
+        jf: (allow_idx - 4) as u8,
+        k: lo.wrapping_add(vcpu_start_off + 4),
+    };
+    f[4] = SockFilter {
+        code: BPF_JMP_JGE_K,
+        jt: (allow_idx - 5) as u8,
+        jf: 0,
+        k: lo.wrapping_add(vcpu_end_off),
+    };
+    f[5] = ld(SECCOMP_DATA_NR);
+    f[6] = SockFilter {
+        code: BPF_JMP_JEQ_K,
+        jt: (kill_idx - 7) as u8,
+        jf: 0,
+        k: sys::SYS_CLONE as u32,
+    };
+    f[7] = SockFilter {
+        code: BPF_JMP_JEQ_K,
+        jt: (kill_idx - 8) as u8,
+        jf: 0,
+        k: sys::SYS_PRCTL as u32,
+    };
+    f[8] = SockFilter {
+        code: BPF_JMP_JEQ_K,
+        jt: 0,
+        jf: (allow_idx - 9) as u8,
+        k: sys::SYS_SECCOMP as u32,
+    };
+    f[kill_idx] = SockFilter {
+        code: BPF_RET_K,
+        jt: 0,
+        jf: 0,
+        k: SECCOMP_RET_KILL_PROCESS,
+    };
+    f[allow_idx] = SockFilter {
+        code: BPF_RET_K,
+        jt: 0,
+        jf: 0,
+        k: SECCOMP_RET_ALLOW,
+    };
+    (f, (allow_idx + 1) as u16)
+}
+
 /// Pre-populate both the vCPU and MM seccomp BPF templates into `shm` before spawning a stub.
 fn init_seccomp_bpf_templates(shm: *mut ShmControl) {
     let (_, mm_start, vcpu_start, code_end) = stub_section_offsets();
@@ -2777,6 +3109,66 @@ fn pidfd_send_signal(pidfd: i32, sig: i32) -> Result<(), i32> {
         )
     })
     .map(|_| ())
+}
+
+/// Non-blocking: has the process behind `pidfd` exited (`POLLIN`)?
+fn pidfd_exited(pidfd: &OwnedFd) -> bool {
+    poll_in(pidfd.as_raw_fd(), 0)
+}
+
+/// Wait up to `timeout_ns` for `fd` to become readable.
+fn poll_in(fd: i32, timeout_ns: u64) -> bool {
+    const SYS_PPOLL: usize = 73;
+    const POLLIN: i16 = 1;
+    #[repr(C)]
+    struct PollFd {
+        fd: i32,
+        events: i16,
+        revents: i16,
+    }
+    let mut pfd = PollFd {
+        fd,
+        events: POLLIN,
+        revents: 0,
+    };
+    let ts = Timespec {
+        tv_sec: (timeout_ns / 1_000_000_000) as _,
+        tv_nsec: (timeout_ns % 1_000_000_000) as _,
+    };
+    // SAFETY: `pfd` and `ts` are valid for the duration of the call.
+    let r = sys::decode_ret(unsafe {
+        sys::syscall4(
+            SYS_PPOLL,
+            (&raw mut pfd) as usize,
+            1,
+            (&raw const ts) as usize,
+            0,
+        )
+    });
+    matches!(r, Ok(n) if n > 0) && (pfd.revents & POLLIN) != 0
+}
+
+/// Non-blocking receive of one MM reply datagram; its length is `1 + errno`.
+fn recv_mm_reply(sock_fd: i32) -> Result<i32, i32> {
+    const MSG_TRUNC: usize = 0x20;
+    let mut buf = [0u8; 8];
+    // SAFETY: `buf` is a valid writable 8-byte buffer; `MSG_TRUNC` reports the full length.
+    let n = sys::decode_ret(unsafe {
+        sys::syscall6(
+            sys::SYS_RECVFROM,
+            sock_fd as isize as usize,
+            buf.as_mut_ptr() as usize,
+            buf.len(),
+            MSG_DONTWAIT | MSG_TRUNC,
+            0,
+            0,
+        )
+    })?;
+    match n {
+        0 => Err(Errno::ESRCH.raw()), // EOF: every stub thread has exited
+        1..=4096 => Ok(n as i32 - 1),
+        _ => Err(Errno::EIO.raw()),
+    }
 }
 
 fn create_socketpair() -> Result<(OwnedFd, OwnedFd), PlatformError> {
@@ -3319,29 +3711,33 @@ fn notif_watcher_loop(shared: &NotifWatcherShared) {
     }
 }
 
-/// Synchronized `USER_NOTIF` handler (lock order: `stub.notif_mu` -> `stub.reap_lock`).
+/// Synchronized `USER_NOTIF` handler (serialized with `run()` exit by `slot.notif_mu`).
 ///
-/// Holding `stub.notif_mu` across `NOTIF_ID_VALID`, `notif_x0`/`notif_pc`/`notif_gen`
-/// publication, and `stub.send_signal(KICK_SIG)` ensures `NotifWatcher` can NEVER
-/// send a stray `KICK_SIG (64)` after `Platform::run` has exited and drained kicks,
-/// and can NEVER overwrite `notif_x0`/`notif_pc` belonging to a later `run_gen`.
+/// `req.pid` names the notifying vCPU thread. Holding that slot's `notif_mu` across
+/// `NOTIF_ID_VALID`, `notif_x0`/`notif_pc`/`notif_gen` publication, and the
+/// thread-directed `KICK_SIG` ensures `NotifWatcher` can NEVER send a stray
+/// `KICK_SIG (64)` after `Platform::run` has exited and drained kicks, and can NEVER
+/// overwrite `notif_x0`/`notif_pc` belonging to a later `run_gen`.
 fn handle_user_notif(stub: &StubProcess, notif_fd: i32, req: &SeccompNotif) {
-    let _guard = stub
+    let Some(slot) = stub.slot_by_tid(req.pid as i32) else {
+        return;
+    };
+    let _guard = slot
         .notif_mu
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
 
-    let g = stub.mm_req_run_gen().load(Ordering::Acquire);
+    let g = stub.slot_run_gen(slot.index).load(Ordering::Acquire);
     // Only act while a `run()` is actively in guest code (`run_gen` is odd).
     if (g & 1) == 0 {
         return;
     }
     // Idempotent guard: at most one notification per `run_gen`.
-    if stub.mm_req_notif_gen().load(Ordering::Acquire) == g {
+    if stub.slot_notif_gen(slot.index).load(Ordering::Acquire) == g {
         return;
     }
 
-    // Confirm Thread 1 is STILL blocked inside `seccomp_do_user_notification`
+    // Confirm the vCPU thread is STILL blocked inside `seccomp_do_user_notification`
     // (if an async `kick()` or `SIGKILL` already interrupted it, `ID_VALID` fails `ENOENT`).
     let mut id = req.id;
     // SAFETY: `notif_fd` is kept live by `fd_arc` and `id` is a valid `u64`.
@@ -3357,23 +3753,22 @@ fn handle_user_notif(stub: &StubProcess, notif_fd: i32, req: &SeccompNotif) {
         return;
     }
 
-    // SAFETY: `stub.mm_req_ptr` is mapped RW in warden (RO in stub) and serialized by `notif_mu`
-    // while `run_gen == g` (odd); warden reads `notif_x0`/`notif_pc` only after acquiring `notif_mu`
-    // on exit.
+    let ro = stub.slot_ro(slot.index);
+    // SAFETY: `ro` is mapped RW in warden (RO in stub) and serialized by `notif_mu`
+    // while `run_gen == g` (odd); warden reads `notif_x0`/`notif_pc` only after acquiring
+    // `notif_mu` on exit.
     unsafe {
-        core::ptr::write_volatile(&raw mut (*stub.mm_req_ptr).notif_x0, req.data.args[0]);
-        core::ptr::write_volatile(
-            &raw mut (*stub.mm_req_ptr).notif_pc,
-            req.data.instruction_pointer,
-        );
+        core::ptr::write_volatile(&raw mut (*ro).notif_x0, req.data.args[0]);
+        core::ptr::write_volatile(&raw mut (*ro).notif_pc, req.data.instruction_pointer);
     }
-    stub.mm_req_notif_gen().store(g, Ordering::Release);
-    let _ = stub.send_signal(KICK_SIG);
+    stub.slot_notif_gen(slot.index).store(g, Ordering::Release);
+    let _ = slot.signal(KICK_SIG);
 }
 
 // ---------------------------------------------------------------------------
 // Per-space stub process (sealed code, reap_lock + pidfd, raw shm/mm_req,
-// RO MmReqPage + dedicated MM thread with split vCPU/MM seccomp filters)
+// RO MmReqPage, dedicated MM thread, register-only spawner thread, and one
+// vCPU thread per bound slot under split vCPU/MM seccomp filters)
 // ---------------------------------------------------------------------------
 
 struct StubMmapArgs {
@@ -3396,15 +3791,60 @@ struct StubExitState {
     errno: i32,
 }
 
-struct StubInner {
-    /// Which vCPU's live FP state currently resides on this stub's signal stack.
-    current_fp_owner: Option<VcpuId>,
-    /// Monotonic sequence number of the last MM RPC submitted to Thread 0.
-    mm_seq: u32,
-    /// Last even `run_gen` published in `mm_req.run_gen` (0, 2, 4, ...).
+/// One vCPU thread (its own thread group sharing the stub's mm) inside a stub, bound to
+/// at most one vCPU at a time.
+struct Slot {
+    index: u32,
+    tid: i32,
+    /// Process handle of the vCPU thread: kicks never reach a recycled tid, and `POLLIN`
+    /// reports its death.
+    pidfd: OwnedFd,
+    /// `monotonic_nanos()` of the first `kick()` of the current `run()`, 0 if none.
+    kicked_at: AtomicU64,
+    /// Held across `run()` and every vCPU-thread RPC on this slot.
+    run: Mutex<SlotRun>,
+    /// Serializes `run_gen` transitions against `NotifWatcher` so late notifications
+    /// can never send a stray `KICK_SIG (64)` after `run()` exits.
+    notif_mu: Mutex<()>,
+}
+
+impl Slot {
+    fn signal(&self, sig: i32) -> Result<(), i32> {
+        pidfd_send_signal(self.pidfd.as_raw_fd(), sig)
+    }
+
+    fn exited(&self) -> bool {
+        pidfd_exited(&self.pidfd)
+    }
+}
+
+struct SlotRun {
+    /// Which vCPU's live FP state currently resides on this slot's signal frame.
+    fp_owner: Option<VcpuId>,
+    /// Last even `run_gen` published in this slot's `SlotRo` (0, 2, 4, ...).
     run_gen: u64,
 }
 
+#[derive(Default)]
+struct SlotTable {
+    slots: Vec<Arc<Slot>>,
+    by_vcpu: HashMap<VcpuId, u32>,
+    free: Vec<u32>,
+}
+
+struct MmInner {
+    /// Monotonic sequence number of the last MM RPC submitted to Thread 0.
+    mm_seq: u32,
+    /// Monotonic sequence number of the last spawn submitted to the spawner thread.
+    spawn_seq: u32,
+}
+
+/// Lock order:
+/// `vcpu.binding` -> `stub.mm_lock` -> `stub.slots`, and
+/// `slot.run` -> `vcpu.kick_mu` -> `slot.notif_mu`; `vcpu.inner` and `stub.reap_lock` are leaves.
+/// `mm_lock` is never held across `run()`, so `map`/`protect`/`unmap` proceed while vCPUs
+/// execute; Linux `mmap`/`mprotect`/`munmap` in the stub return only after the TLB
+/// shootdown that hides the previous mapping from every vCPU thread.
 struct StubProcess {
     pid: i32,
     /// Chosen base address of this stub inside `ARM64_LAYOUT.stub_reserved`.
@@ -3412,29 +3852,26 @@ struct StubProcess {
     /// Kernel process handle (Linux 5.3+) preventing PID-reuse signal delivery even
     /// at the kernel level; always combined with `reap_lock`.
     pidfd: Option<OwnedFd>,
-    /// Gates ALL `kill`/`pidfd_send_signal` and `wait4` operations on `pid` so
-    /// `kick()`, `NotifWatcher`, `poll_stub_exited()`, and `terminate_and_reap()`
-    /// can never race on or signal a reaped PID.
+    /// Gates every signal and `wait4` on `pid` so `poll_stub_exited()` and
+    /// `terminate_and_reap()` can never race on or signal a reaped PID. vCPU threads are
+    /// signalled through their own `Slot::pidfd`.
     reap_lock: Mutex<bool>,
-    /// Serializes `run_gen` transitions against `NotifWatcher` so late notifications
-    /// can never send a stray `KICK_SIG (64)` after `run()` exits.
-    /// Lock order: `stub.rpc_lock` -> `vcpu.kick_mu` -> `stub.notif_mu` -> `stub.reap_lock`.
-    notif_mu: Mutex<()>,
     notif_watcher: Arc<NotifWatcherShared>,
     /// Monotonic token registered with `NotifWatcherShared` (`NOTIF_TOKEN_NONE = 0` when unregistered).
     notif_token: AtomicU64,
     spin_ticks: u64,
     parent_sock: OwnedFd,
-    _mm_req_fd: OwnedFd,
-    mm_req_ptr: *mut MmReqPage,
+    _ro_fd: OwnedFd,
+    ro_ptr: *mut u8,
     _shm_fd: OwnedFd,
-    shm_ptr: *mut ShmControl,
-    rpc_lock: Mutex<StubInner>,
+    shm_ptr: *mut u8,
+    mm_lock: Mutex<MmInner>,
+    slots: Mutex<SlotTable>,
 }
 
-// SAFETY: `mm_req_ptr` and `shm_ptr` stay mapped for the lifetime of `StubProcess`;
-// all non-atomic IPC accesses are serialized by `rpc_lock`/`notif_mu` and performed
-// via raw volatile pointers without forming `&MmReqPage` / `&ShmControl` references.
+// SAFETY: `ro_ptr` and `shm_ptr` stay mapped for the lifetime of `StubProcess`;
+// all non-atomic IPC accesses are serialized by `mm_lock`/`slot.run`/`slot.notif_mu`
+// and performed via raw volatile pointers without forming references to IPC structs.
 unsafe impl Send for StubProcess {}
 unsafe impl Sync for StubProcess {}
 
@@ -3445,26 +3882,21 @@ impl StubProcess {
     ) -> Result<Arc<Self>, PlatformError> {
         let code_fd = stub_code_memfd()?;
         let spawner = global_spawner()?;
-        let mm_req_fd = create_memfd(
-            b"rvisor-arm64-systrap-mmreq\0",
-            sys::MFD_CLOEXEC,
-            MM_REQ_SIZE,
-        )?;
+        let ro_fd = create_memfd(b"rvisor-arm64-systrap-mmreq\0", sys::MFD_CLOEXEC, RO_SIZE)?;
         let shm_fd = create_memfd(b"rvisor-arm64-systrap-shm\0", sys::MFD_CLOEXEC, SHM_SIZE)?;
 
-        // SAFETY: Map `mm_req_fd` RW in warden (stub maps it `PROT_READ` via `O_RDONLY` fd).
-        let mm_req_raw = unsafe {
+        // SAFETY: Map `ro_fd` RW in warden (stub maps it `PROT_READ` via `O_RDONLY` fd).
+        let ro_raw = unsafe {
             sys::mmap(
                 0,
-                MM_REQ_SIZE,
+                RO_SIZE,
                 (PROT_READ | PROT_WRITE) as usize,
                 MAP_SHARED as usize,
-                mm_req_fd.as_raw_fd(),
+                ro_fd.as_raw_fd(),
                 0,
             )
         }
         .map_err(errno_to_platform_error)?;
-        let mm_req_ptr = mm_req_raw as *mut MmReqPage;
 
         // SAFETY: Map `shm_fd` RW in warden.
         let shm_raw = match unsafe {
@@ -3479,94 +3911,74 @@ impl StubProcess {
         } {
             Ok(ptr) => ptr,
             Err(e) => {
-                // SAFETY: Clean up `mm_req_raw` on partial failure.
+                // SAFETY: Clean up `ro_raw` on partial failure.
                 unsafe {
-                    let _ = sys::munmap(mm_req_raw, MM_REQ_SIZE);
+                    let _ = sys::munmap(ro_raw, RO_SIZE);
                 }
                 return Err(errno_to_platform_error(e));
             }
         };
-        let shm_ptr = shm_raw as *mut ShmControl;
+        let unmap_both = || {
+            // SAFETY: Both mappings were created above and are not yet owned by a `StubProcess`.
+            unsafe {
+                let _ = sys::munmap(shm_raw, SHM_SIZE);
+                let _ = sys::munmap(ro_raw, RO_SIZE);
+            }
+        };
 
         let (parent_sock, child_sock) = match create_socketpair() {
             Ok(pair) => pair,
             Err(e) => {
-                // SAFETY: Clean up mappings on partial failure.
-                unsafe {
-                    let _ = sys::munmap(shm_raw, SHM_SIZE);
-                    let _ = sys::munmap(mm_req_raw, MM_REQ_SIZE);
-                }
+                unmap_both();
                 return Err(e);
             }
         };
 
-        // Open a read-only file description for `mm_req_fd` so the stub's mapping has
+        // Open a read-only file description for `ro_fd` so the stub's mapping has
         // `VM_MAYWRITE` cleared at the kernel level (fails closed if unavailable).
-        let mm_req_ro = match open_readonly_memfd(mm_req_fd.as_raw_fd()) {
+        let ro_ro = match open_readonly_memfd(ro_fd.as_raw_fd()) {
             Ok(fd) => fd,
             Err(e) => {
-                // SAFETY: Clean up mappings on partial failure.
-                unsafe {
-                    let _ = sys::munmap(shm_raw, SHM_SIZE);
-                    let _ = sys::munmap(mm_req_raw, MM_REQ_SIZE);
-                }
+                unmap_both();
                 return Err(e);
             }
         };
-        let child_mm_req_fd = mm_req_ro.as_raw_fd();
 
         let spin_ticks = spin_ns_to_ticks(config.spin_ns);
+        let mm_req_ptr = ro_raw as *mut MmReqPage;
+        let shm_ptr = shm_raw as *mut ShmControl;
 
-        // Initialize RO MM request page, RW shared control block, and both seccomp BPF templates.
+        // Initialize the RO MM request page, global RW control page, and both seccomp
+        // BPF templates. Fresh memfd pages are zero, so only non-zero fields are written.
         // SAFETY: Both pages are uniquely accessed by warden before `clone`.
         unsafe {
-            raw_atomic(&raw const (*mm_req_ptr).mm_seq).store(0, Ordering::Relaxed);
-            core::ptr::write_volatile(&raw mut (*mm_req_ptr).mm_cmd, 0);
             core::ptr::write_volatile(&raw mut (*mm_req_ptr).spin_ticks, spin_ticks);
-            core::ptr::write_volatile(&raw mut (*mm_req_ptr).mm_arg0, 0);
-            core::ptr::write_volatile(&raw mut (*mm_req_ptr).mm_arg1, 0);
-            core::ptr::write_volatile(&raw mut (*mm_req_ptr).mm_arg2, 0);
-            core::ptr::write_volatile(&raw mut (*mm_req_ptr).mm_arg3, 0);
-            core::ptr::write_volatile(&raw mut (*mm_req_ptr).mm_arg4, 0);
-            raw_atomic_u64(&raw const (*mm_req_ptr).run_gen).store(0, Ordering::Relaxed);
-            raw_atomic_u64(&raw const (*mm_req_ptr).notif_gen).store(0, Ordering::Relaxed);
-            core::ptr::write_volatile(&raw mut (*mm_req_ptr).notif_x0, 0);
-            core::ptr::write_volatile(&raw mut (*mm_req_ptr).notif_pc, 0);
-
-            raw_atomic(&raw const (*shm_ptr).state).store(STATE_BOOTING, Ordering::Relaxed);
-            raw_atomic(&raw const (*shm_ptr).stub_sleeping).store(0, Ordering::Relaxed);
-            raw_atomic(&raw const (*shm_ptr).warden_sleeping).store(0, Ordering::Relaxed);
+            raw_atomic(&raw const (*shm_ptr).hdr.state).store(STATE_BOOTING, Ordering::Relaxed);
             raw_atomic(&raw const (*shm_ptr).boot_notif_fd)
                 .store(BOOT_NOTIF_FD_PENDING, Ordering::Relaxed);
             raw_atomic(&raw const (*shm_ptr).mm_ack_seq).store(MM_ACK_BOOTING, Ordering::Relaxed);
-            raw_atomic(&raw const (*shm_ptr).mm_sleeping).store(0, Ordering::Relaxed);
-            raw_atomic(&raw const (*shm_ptr).mm_warden_sleeping).store(0, Ordering::Relaxed);
-            core::ptr::write_volatile(&raw mut (*shm_ptr).stub_base, 0);
-            core::ptr::write_volatile(&raw mut (*shm_ptr).stub_err, 0);
-            core::ptr::write_volatile(&raw mut (*shm_ptr).mm_err, 0);
         }
         init_seccomp_bpf_templates(shm_ptr);
 
         let pid = match spawner.spawn_stub(
             code_fd.as_raw_fd(),
-            child_mm_req_fd,
+            ro_ro.as_raw_fd(),
             shm_fd.as_raw_fd(),
             parent_sock.as_raw_fd(),
             child_sock.as_raw_fd(),
         ) {
             Ok(pid) => pid,
             Err(e) => {
-                // SAFETY: Clean up mappings on spawn failure.
-                unsafe {
-                    let _ = sys::munmap(shm_raw, SHM_SIZE);
-                    let _ = sys::munmap(mm_req_raw, MM_REQ_SIZE);
-                }
+                unmap_both();
                 return Err(e);
             }
         };
+        // SAFETY: `mm_req_ptr` is our RW mapping of the stub-RO page; vCPU threads read
+        // `stub_pid` only after the first spawn request.
+        unsafe { core::ptr::write_volatile(&raw mut (*mm_req_ptr).stub_pid, pid as u32) };
         // Parent no longer needs the child's socket end or the temporary RO fd.
         drop(child_sock);
-        drop(mm_req_ro);
+        drop(ro_ro);
 
         // Open `pidfd` immediately while `pid` is owned by us and unreaped.
         let pidfd = try_pidfd_open(pid);
@@ -3576,28 +3988,30 @@ impl StubProcess {
             stub_base: 0,
             pidfd,
             reap_lock: Mutex::new(false),
-            notif_mu: Mutex::new(()),
             notif_watcher,
             notif_token: AtomicU64::new(NOTIF_TOKEN_NONE),
             spin_ticks,
             parent_sock,
-            _mm_req_fd: mm_req_fd,
-            mm_req_ptr,
+            _ro_fd: ro_fd,
+            ro_ptr: ro_raw as *mut u8,
             _shm_fd: shm_fd,
-            shm_ptr,
-            rpc_lock: Mutex::new(StubInner {
-                current_fp_owner: None,
+            shm_ptr: shm_raw as *mut u8,
+            mm_lock: Mutex::new(MmInner {
                 mm_seq: 0,
-                run_gen: 0,
+                spawn_seq: 0,
             }),
+            slots: Mutex::new(SlotTable::default()),
         };
 
-        // Wait until BOTH threads finish seccomp installation and enter their runtime loops:
-        // - Thread 1 (vCPU) installs `vcpu_bpf_fprog` with `NEW_LISTENER`, publishes
+        // Wait until BOTH boot threads finish seccomp installation and enter their loops:
+        // - Thread 1 (spawner) installs `vcpu_bpf_fprog` with `NEW_LISTENER`, publishes
         //   `boot_notif_fd` to Thread 0, and publishes `STATE_STUB_READY`.
         // - Thread 0 (MM) sends `notif_fd` over `STUB_SOCK_FD`, closes `notif_fd`,
         //   installs `mm_bpf_fprog`, and publishes `mm_ack_seq == 0`.
-        if let Err(e) = stub.wait_for_stub_ready() {
+        let hdr = stub.global_hdr();
+        if let Err(e) =
+            stub.wait_for_state_inner(hdr, STATE_STUB_READY, Some(INTERNAL_RPC_TIMEOUT_NS), None)
+        {
             stub.terminate_and_reap();
             return Err(e);
         }
@@ -3607,7 +4021,7 @@ impl StubProcess {
         }
 
         // SAFETY: Stub published `STATE_STUB_READY` with Release semantics after writing `stub_base`.
-        let stub_base = unsafe { core::ptr::read_volatile(&raw const (*stub.shm_ptr).stub_base) };
+        let stub_base = unsafe { core::ptr::read_volatile(&raw const (*hdr).stub_base) };
         if !ARM64_LAYOUT
             .stub_reserved
             .contains_range(stub_base, STUB_REGION_SIZE)
@@ -3616,8 +4030,9 @@ impl StubProcess {
             return Err(PlatformError::InvalidAddress);
         }
         stub.stub_base = stub_base;
+        stub.write_noclone_filter();
 
-        // Receive Thread 1's `SECCOMP_FILTER_FLAG_NEW_LISTENER` fd queued by Thread 0.
+        // Receive the spawner's `SECCOMP_FILTER_FLAG_NEW_LISTENER` fd queued by Thread 0.
         let notif_fd = match recv_fd_over_socket_nonblock(stub.parent_sock.as_raw_fd()) {
             Ok(fd) => fd,
             Err(e) => {
@@ -3643,66 +4058,111 @@ impl StubProcess {
         Ok(stub_arc)
     }
 
+    /// Publish the no-clone filter (absolute IP window and `fprog.filter`) in stub-RO memory.
+    fn write_noclone_filter(&self) {
+        let (_, _, vcpu_off, end_off) = stub_section_offsets();
+        let (filters, len) = build_noclone_bpf(self.stub_base, vcpu_off as u32, end_off as u32);
+        let fprog = SockFprog {
+            len,
+            _pad: [0; 3],
+            filter: self.stub_base + MM_REQ_OFFSET + offset_of!(MmReqPage, noclone_filters) as u64,
+        };
+        let req = self.mm_req();
+        // SAFETY: Warden-only writable page; no vCPU thread exists yet to read it.
+        unsafe {
+            core::ptr::write_volatile(&raw mut (*req).noclone_filters, filters);
+            core::ptr::write_volatile(&raw mut (*req).noclone_fprog, fprog);
+        }
+    }
+
+    #[inline]
+    fn mm_req(&self) -> *mut MmReqPage {
+        self.ro_ptr.cast()
+    }
+
+    #[inline]
+    fn shm(&self) -> *mut ShmControl {
+        self.shm_ptr.cast()
+    }
+
+    #[inline]
+    fn global_hdr(&self) -> *mut ShmHeader {
+        self.shm_ptr.cast()
+    }
+
+    #[inline]
+    fn slot_ro(&self, index: u32) -> *mut SlotRo {
+        self.ro_ptr
+            .wrapping_add(MM_REQ_SIZE + index as usize * SLOT_RO_STRIDE as usize)
+            .cast()
+    }
+
+    #[inline]
+    fn slot_shm(&self, index: u32) -> *mut VcpuShm {
+        self.shm_ptr
+            .wrapping_add(SHM_GLOBAL_SIZE + index as usize * SLOT_SHM_STRIDE as usize)
+            .cast()
+    }
+
+    #[inline]
+    fn slot_hdr(&self, index: u32) -> *mut ShmHeader {
+        self.slot_shm(index).cast()
+    }
+
     #[inline]
     fn mm_req_seq(&self) -> &AtomicU32 {
-        // SAFETY: `mm_req_ptr` stays mapped and page-aligned for the lifetime of `StubProcess`.
-        unsafe { raw_atomic(&raw const (*self.mm_req_ptr).mm_seq) }
+        // SAFETY: `ro_ptr` stays mapped and page-aligned for the lifetime of `StubProcess`.
+        unsafe { raw_atomic(&raw const (*self.mm_req()).mm_seq) }
     }
 
     #[inline]
-    fn mm_req_run_gen(&self) -> &AtomicU64 {
-        // SAFETY: `mm_req_ptr` stays mapped and page-aligned for the lifetime of `StubProcess`.
-        unsafe { raw_atomic_u64(&raw const (*self.mm_req_ptr).run_gen) }
+    fn spawn_seq(&self) -> &AtomicU32 {
+        // SAFETY: `ro_ptr` stays mapped and page-aligned for the lifetime of `StubProcess`.
+        unsafe { raw_atomic(&raw const (*self.mm_req()).spawn_seq) }
     }
 
     #[inline]
-    fn mm_req_notif_gen(&self) -> &AtomicU64 {
-        // SAFETY: `mm_req_ptr` stays mapped and page-aligned for the lifetime of `StubProcess`.
-        unsafe { raw_atomic_u64(&raw const (*self.mm_req_ptr).notif_gen) }
+    fn slot_run_gen(&self, index: u32) -> &AtomicU64 {
+        // SAFETY: `index < MAX_VCPU_SLOTS` lies inside the RO mapping owned by `self`.
+        unsafe { raw_atomic_u64(&raw const (*self.slot_ro(index)).run_gen) }
     }
 
     #[inline]
-    fn shm_state(&self) -> &AtomicU32 {
+    fn slot_notif_gen(&self, index: u32) -> &AtomicU64 {
+        // SAFETY: `index < MAX_VCPU_SLOTS` lies inside the RO mapping owned by `self`.
+        unsafe { raw_atomic_u64(&raw const (*self.slot_ro(index)).notif_gen) }
+    }
+
+    #[inline]
+    fn global_state(&self) -> &AtomicU32 {
         // SAFETY: `shm_ptr` stays mapped and page-aligned for the lifetime of `StubProcess`.
-        unsafe { raw_atomic(&raw const (*self.shm_ptr).state) }
-    }
-
-    #[inline]
-    fn shm_stub_sleeping(&self) -> &AtomicU32 {
-        // SAFETY: `shm_ptr` stays mapped and page-aligned for the lifetime of `StubProcess`.
-        unsafe { raw_atomic(&raw const (*self.shm_ptr).stub_sleeping) }
-    }
-
-    #[inline]
-    fn shm_warden_sleeping(&self) -> &AtomicU32 {
-        // SAFETY: `shm_ptr` stays mapped and page-aligned for the lifetime of `StubProcess`.
-        unsafe { raw_atomic(&raw const (*self.shm_ptr).warden_sleeping) }
+        unsafe { raw_atomic(&raw const (*self.global_hdr()).state) }
     }
 
     #[inline]
     fn shm_mm_ack_seq(&self) -> &AtomicU32 {
         // SAFETY: `shm_ptr` stays mapped and page-aligned for the lifetime of `StubProcess`.
-        unsafe { raw_atomic(&raw const (*self.shm_ptr).mm_ack_seq) }
+        unsafe { raw_atomic(&raw const (*self.shm()).mm_ack_seq) }
     }
 
     #[inline]
     fn shm_mm_sleeping(&self) -> &AtomicU32 {
         // SAFETY: `shm_ptr` stays mapped and page-aligned for the lifetime of `StubProcess`.
-        unsafe { raw_atomic(&raw const (*self.shm_ptr).mm_sleeping) }
+        unsafe { raw_atomic(&raw const (*self.shm()).mm_sleeping) }
     }
 
+    /// Publish `STATE_WARDEN_CMD` (SeqCst) on `hdr` and wake its thread via `FUTEX_WAKE` only if sleeping.
     #[inline]
-    fn shm_mm_warden_sleeping(&self) -> &AtomicU32 {
-        // SAFETY: `shm_ptr` stays mapped and page-aligned for the lifetime of `StubProcess`.
-        unsafe { raw_atomic(&raw const (*self.shm_ptr).mm_warden_sleeping) }
-    }
-
-    /// Publish `STATE_WARDEN_CMD` (SeqCst) and wake vCPU thread via `FUTEX_WAKE` only if sleeping.
-    #[inline]
-    fn signal_cmd_to_stub(&self) {
-        let state = self.shm_state();
+    fn signal_cmd_to_stub(&self, hdr: *mut ShmHeader) {
+        // SAFETY: `hdr` is a header page inside `shm_ptr`, mapped for the lifetime of `self`.
+        let (state, stub_sleeping) = unsafe {
+            (
+                raw_atomic(&raw const (*hdr).state),
+                raw_atomic(&raw const (*hdr).stub_sleeping),
+            )
+        };
         state.store(STATE_WARDEN_CMD, Ordering::SeqCst);
-        if self.shm_stub_sleeping().load(Ordering::SeqCst) != 0 {
+        if stub_sleeping.load(Ordering::SeqCst) != 0 {
             futex_wake_shared(state, 1);
         }
     }
@@ -3717,31 +4177,29 @@ impl StubProcess {
         }
     }
 
-    /// Wait (unbounded, until guest traps/kicks or stub dies) for Thread 1 to publish `STATE_STUB_EXIT`.
-    fn wait_for_guest_exit(&self) -> Result<(), PlatformError> {
-        self.wait_for_state_inner(STATE_STUB_EXIT, None)
-    }
-
-    /// Bounded internal RPC wait for Thread 1 to publish `STATE_STUB_READY`.
-    fn wait_for_stub_ready(&self) -> Result<(), PlatformError> {
-        self.wait_for_state_inner(STATE_STUB_READY, Some(INTERNAL_RPC_TIMEOUT_NS))
-    }
-
-    /// Wait for Thread 1 (vCPU) to transition `shm.state` to `expected` (spin-before-futex).
+    /// Wait for the thread behind `hdr` to transition `state` to `expected` (spin-before-futex).
+    /// `max_wait_ns = None` waits until the guest traps/kicks or the stub dies.
     fn wait_for_state_inner(
         &self,
+        hdr: *mut ShmHeader,
         expected: u32,
         max_wait_ns: Option<u64>,
+        slot: Option<&Slot>,
     ) -> Result<(), PlatformError> {
-        let state = self.shm_state();
-        let warden_sleeping = self.shm_warden_sleeping();
+        // SAFETY: `hdr` is a header page inside `shm_ptr`, mapped for the lifetime of `self`.
+        let (state, warden_sleeping) = unsafe {
+            (
+                raw_atomic(&raw const (*hdr).state),
+                raw_atomic(&raw const (*hdr).warden_sleeping),
+            )
+        };
 
         let cur = state.load(Ordering::Acquire);
         if cur == expected {
             return Ok(());
         }
         if cur == STATE_STUB_DEAD {
-            let err = self.stub_dead_error();
+            let err = self.stub_dead_error(hdr);
             self.terminate_and_reap();
             return Err(err);
         }
@@ -3757,7 +4215,7 @@ impl StubProcess {
                         return Ok(());
                     }
                     if s == STATE_STUB_DEAD {
-                        let err = self.stub_dead_error();
+                        let err = self.stub_dead_error(hdr);
                         self.terminate_and_reap();
                         return Err(err);
                     }
@@ -3776,7 +4234,7 @@ impl StubProcess {
                 return Ok(());
             }
             if s == STATE_STUB_DEAD {
-                let err = self.stub_dead_error();
+                let err = self.stub_dead_error(hdr);
                 self.terminate_and_reap();
                 return Err(err);
             }
@@ -3789,7 +4247,7 @@ impl StubProcess {
             }
             if s2 == STATE_STUB_DEAD {
                 warden_sleeping.store(0, Ordering::Release);
-                let err = self.stub_dead_error();
+                let err = self.stub_dead_error(hdr);
                 self.terminate_and_reap();
                 return Err(err);
             }
@@ -3802,16 +4260,29 @@ impl StubProcess {
                 return Ok(());
             }
             if s3 == STATE_STUB_DEAD {
-                let dead_err = self.stub_dead_error();
+                let dead_err = self.stub_dead_error(hdr);
                 self.terminate_and_reap();
                 return Err(dead_err);
             }
 
             // Poll stub exit on BOTH `ETIMEDOUT` and `EINTR`, and unconditionally
-            // wake Thread 1 if our command is still unconsumed (`stub_sleeping = 0` defense).
+            // wake the thread if our command is still unconsumed (`stub_sleeping = 0` defense).
             if err == Errno::ETIMEDOUT.raw() || err == Errno::EINTR.raw() {
                 if self.poll_stub_exited() {
                     return Err(PlatformError::Backend(Errno::ESRCH.raw()));
+                }
+                if let Some(slot) = slot {
+                    // A dead vCPU process, or one that ignores a kick (a guest can block
+                    // `KICK_SIG` with a hand-built `rt_sigreturn` frame), kills the space.
+                    let kicked = slot.kicked_at.load(Ordering::Acquire);
+                    if slot.exited()
+                        || (max_wait_ns.is_none()
+                            && kicked != 0
+                            && monotonic_nanos().saturating_sub(kicked) >= KICK_DEADLINE_NS)
+                    {
+                        self.terminate_and_reap();
+                        return Err(PlatformError::Backend(Errno::ESRCH.raw()));
+                    }
                 }
                 if s3 == STATE_WARDEN_CMD {
                     futex_wake_shared(state, 1);
@@ -3831,15 +4302,33 @@ impl StubProcess {
 
     /// Bounded internal RPC wait for Thread 0 (MM) to publish `shm.mm_ack_seq == expected_seq`.
     fn wait_for_mm_ack(&self, expected_seq: u32) -> Result<(), PlatformError> {
-        let ack = self.shm_mm_ack_seq();
-        let state = self.shm_state();
-        let warden_sleeping = self.shm_mm_warden_sleeping();
+        // SAFETY: `shm_ptr` stays mapped and page-aligned for the lifetime of `StubProcess`.
+        let sleeping = unsafe { raw_atomic(&raw const (*self.shm()).mm_warden_sleeping) };
+        self.wait_for_ack(
+            self.shm_mm_ack_seq(),
+            sleeping,
+            self.mm_req_seq(),
+            expected_seq,
+        )
+    }
+
+    /// Bounded internal RPC wait for a stub boot thread to publish `ack == expected_seq`,
+    /// re-waking `request` on every poll even if a hostile guest cleared its sleeping flag.
+    fn wait_for_ack(
+        &self,
+        ack: &AtomicU32,
+        warden_sleeping: &AtomicU32,
+        request: &AtomicU32,
+        expected_seq: u32,
+    ) -> Result<(), PlatformError> {
+        let state = self.global_state();
+        let hdr = self.global_hdr();
 
         if ack.load(Ordering::Acquire) == expected_seq {
             return Ok(());
         }
         if state.load(Ordering::Acquire) == STATE_STUB_DEAD {
-            let err = self.stub_dead_error();
+            let err = self.stub_dead_error(hdr);
             self.terminate_and_reap();
             return Err(err);
         }
@@ -3853,7 +4342,7 @@ impl StubProcess {
                         return Ok(());
                     }
                     if state.load(Ordering::Acquire) == STATE_STUB_DEAD {
-                        let err = self.stub_dead_error();
+                        let err = self.stub_dead_error(hdr);
                         self.terminate_and_reap();
                         return Err(err);
                     }
@@ -3871,7 +4360,7 @@ impl StubProcess {
                 return Ok(());
             }
             if state.load(Ordering::Acquire) == STATE_STUB_DEAD {
-                let err = self.stub_dead_error();
+                let err = self.stub_dead_error(hdr);
                 self.terminate_and_reap();
                 return Err(err);
             }
@@ -3884,7 +4373,7 @@ impl StubProcess {
             }
             if state.load(Ordering::SeqCst) == STATE_STUB_DEAD {
                 warden_sleeping.store(0, Ordering::Release);
-                let err = self.stub_dead_error();
+                let err = self.stub_dead_error(hdr);
                 self.terminate_and_reap();
                 return Err(err);
             }
@@ -3896,7 +4385,7 @@ impl StubProcess {
                 return Ok(());
             }
             if state.load(Ordering::Acquire) == STATE_STUB_DEAD {
-                let dead_err = self.stub_dead_error();
+                let dead_err = self.stub_dead_error(hdr);
                 self.terminate_and_reap();
                 return Err(dead_err);
             }
@@ -3905,8 +4394,7 @@ impl StubProcess {
                 if self.poll_stub_exited() {
                     return Err(PlatformError::Backend(Errno::ESRCH.raw()));
                 }
-                // Unconditionally wake Thread 0 even if a hostile guest cleared `mm_sleeping`.
-                futex_wake_shared(self.mm_req_seq(), 1);
+                futex_wake_shared(request, 1);
             }
 
             if monotonic_nanos().saturating_sub(wait_start_ns) >= INTERNAL_RPC_TIMEOUT_NS {
@@ -3916,30 +4404,10 @@ impl StubProcess {
         }
     }
 
-    fn stub_dead_error(&self) -> PlatformError {
+    fn stub_dead_error(&self, hdr: *mut ShmHeader) -> PlatformError {
         // SAFETY: Stub wrote `stub_err` before publishing `STATE_STUB_DEAD`.
-        let code = unsafe { core::ptr::read_volatile(&raw const (*self.shm_ptr).stub_err) };
+        let code = unsafe { core::ptr::read_volatile(&raw const (*hdr).stub_err) };
         decode_stub_dead_error(code)
-    }
-
-    /// Send `sig` to the stub child under `reap_lock` (using `pidfd_send_signal` when
-    /// available) so a signal can never be delivered to a reaped or reused PID.
-    ///
-    /// Thread 0 (MM) keeps all maskable signals permanently blocked (`-1`), so
-    /// process-directed `KICK_SIG (64)` is delivered exclusively to Thread 1 (vCPU).
-    fn send_signal(&self, sig: i32) -> Result<(), i32> {
-        let reaped = self
-            .reap_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if *reaped {
-            return Err(Errno::ESRCH.raw());
-        }
-        if let Some(ref pidfd) = self.pidfd {
-            pidfd_send_signal(pidfd.as_raw_fd(), sig)
-        } else {
-            sys::kill(self.pid, sig)
-        }
     }
 
     /// Non-blocking check whether the stub child has exited; reaps under `reap_lock`.
@@ -3964,166 +4432,368 @@ impl StubProcess {
         }
     }
 
-    fn write_resume_cmd(&self, guest_regs: &Regs) {
-        // SAFETY: Caller holds `rpc_lock` and stub is parked waiting for a command.
-        // Uses raw volatile pointers exclusively — never `&mut ShmControl`.
+    fn write_resume_cmd(&self, slot: u32, guest_regs: &Regs) {
+        let shm = self.slot_shm(slot);
+        // SAFETY: Caller holds `slot.run` and the vCPU thread is parked waiting for a command.
         unsafe {
-            core::ptr::write_volatile(&raw mut (*self.shm_ptr).regs, *guest_regs);
-            core::ptr::write_volatile(&raw mut (*self.shm_ptr).cmd, CMD_RESUME);
+            core::ptr::write_volatile(&raw mut (*shm).regs, *guest_regs);
+            core::ptr::write_volatile(&raw mut (*shm).hdr.cmd, CMD_RESUME);
         }
     }
 
-    fn read_exit_state(&self) -> StubExitState {
-        // SAFETY: Stub published `STATE_STUB_EXIT` with Release semantics after writing
-        // `regs` and `sig_*`; raw volatile reads avoid forming shared references over IPC memory.
+    fn read_exit_state(&self, slot: u32) -> StubExitState {
+        let shm = self.slot_shm(slot);
+        // SAFETY: The vCPU thread published `STATE_STUB_EXIT` with Release semantics after
+        // writing `regs` and `sig_*`; raw volatile reads avoid forming references over IPC memory.
         unsafe {
             StubExitState {
-                regs: core::ptr::read_volatile(&raw const (*self.shm_ptr).regs),
-                exit_kind: core::ptr::read_volatile(&raw const (*self.shm_ptr).sig_exit_kind),
-                signo: core::ptr::read_volatile(&raw const (*self.shm_ptr).sig_signo),
-                code: core::ptr::read_volatile(&raw const (*self.shm_ptr).sig_code),
-                arch: core::ptr::read_volatile(&raw const (*self.shm_ptr).sig_arch),
-                addr: core::ptr::read_volatile(&raw const (*self.shm_ptr).sig_addr),
-                esr: core::ptr::read_volatile(&raw const (*self.shm_ptr).sig_esr),
-                errno: core::ptr::read_volatile(&raw const (*self.shm_ptr).sig_errno),
+                regs: core::ptr::read_volatile(&raw const (*shm).regs),
+                exit_kind: core::ptr::read_volatile(&raw const (*shm).sig_exit_kind),
+                signo: core::ptr::read_volatile(&raw const (*shm).sig_signo),
+                code: core::ptr::read_volatile(&raw const (*shm).sig_code),
+                arch: core::ptr::read_volatile(&raw const (*shm).sig_arch),
+                addr: core::ptr::read_volatile(&raw const (*shm).sig_addr),
+                esr: core::ptr::read_volatile(&raw const (*shm).sig_esr),
+                errno: core::ptr::read_volatile(&raw const (*shm).sig_errno),
             }
         }
     }
 
-    fn rpc_mmap_locked(
-        &self,
-        guard: &mut StubInner,
-        req: StubMmapArgs,
-    ) -> Result<(), PlatformError> {
-        let prev_seq = guard.mm_seq;
-        let next_seq = prev_seq.wrapping_add(1);
-        // Reset `mm_ack_seq` to `prev_seq != next_seq` while Thread 1 is parked under `rpc_lock`,
-        // defeating any pre-written `mm_ack_seq` left in RW SHM by a hostile guest.
-        self.shm_mm_ack_seq().store(prev_seq, Ordering::Relaxed);
-        // SAFETY: Caller holds `rpc_lock`; Thread 0 is parked waiting on `mm_req.mm_seq != prev_seq`.
-        unsafe {
-            core::ptr::write_volatile(&raw mut (*self.shm_ptr).mm_ret, -(Errno::EIO.raw() as i64));
-            core::ptr::write_volatile(&raw mut (*self.mm_req_ptr).mm_cmd, CMD_MMAP);
-            core::ptr::write_volatile(&raw mut (*self.mm_req_ptr).mm_arg0, req.addr);
-            core::ptr::write_volatile(&raw mut (*self.mm_req_ptr).mm_arg1, req.len);
-            core::ptr::write_volatile(&raw mut (*self.mm_req_ptr).mm_arg2, req.prot);
-            core::ptr::write_volatile(&raw mut (*self.mm_req_ptr).mm_arg3, req.flags);
-            core::ptr::write_volatile(&raw mut (*self.mm_req_ptr).mm_arg4, req.offset);
-        }
-        send_fd_over_socket(self.parent_sock.as_raw_fd(), req.fd)?;
-        guard.mm_seq = next_seq;
+    /// Submit one MM RPC (`mm_cmd` + args already written) and wait for its reply.
+    fn rpc_mm_submit_locked(&self, mm: &mut MmInner) -> Result<(), PlatformError> {
+        let next_seq = mm.mm_seq.wrapping_add(1);
+        mm.mm_seq = next_seq;
         self.signal_mm_to_stub(next_seq);
-        self.wait_for_mm_ack(next_seq)?;
-        // SAFETY: Thread 0 published `mm_ack_seq == next_seq` with full barrier after writing `mm_ret`.
-        let ret = unsafe { core::ptr::read_volatile(&raw const (*self.shm_ptr).mm_ret) };
-        let mapped = decode_rpc_i64(ret)?;
-        if mapped != req.addr {
-            return Err(PlatformError::InvalidAddress);
+        self.wait_for_mm_reply(next_seq)
+    }
+
+    /// Wait for the MM thread's reply datagram on `parent_sock`, the only completion the warden
+    /// trusts: guest vCPUs run concurrently and can forge everything in RW shm. The RW
+    /// `mm_ack_seq` only tells the spin phase when to look. One RPC is in flight at a time
+    /// under `mm_lock`, and any failure kills the stub, so replies never drift.
+    fn wait_for_mm_reply(&self, seq: u32) -> Result<(), PlatformError> {
+        let ack = self.shm_mm_ack_seq();
+        if self.spin_ticks != 0 {
+            let t0 = read_cntvct();
+            while ack.load(Ordering::Acquire) != seq
+                && read_cntvct().wrapping_sub(t0) < self.spin_ticks
+            {
+                core::hint::spin_loop();
+            }
         }
-        Ok(())
+        let sock = self.parent_sock.as_raw_fd();
+        let start = monotonic_nanos();
+        let mut woke = false;
+        loop {
+            match recv_mm_reply(sock) {
+                Ok(0) => return Ok(()),
+                Ok(errno) => return Err(errno_to_platform_error(errno)),
+                Err(e) if e == Errno::EAGAIN.raw() || e == Errno::EINTR.raw() => {}
+                Err(e) => {
+                    self.terminate_and_reap();
+                    let e = if e == Errno::ESRCH.raw() {
+                        e
+                    } else {
+                        Errno::EIO.raw()
+                    };
+                    return Err(PlatformError::Backend(e));
+                }
+            }
+            if !woke {
+                // A hostile guest may have cleared `mm_sleeping`.
+                futex_wake_shared(self.mm_req_seq(), 1);
+                woke = true;
+            }
+            if self.poll_stub_exited() {
+                return Err(PlatformError::Backend(Errno::ESRCH.raw()));
+            }
+            let elapsed = monotonic_nanos().saturating_sub(start);
+            if elapsed >= INTERNAL_RPC_TIMEOUT_NS {
+                self.terminate_and_reap();
+                return Err(PlatformError::Backend(Errno::EIO.raw()));
+            }
+            poll_in(
+                sock,
+                (INTERNAL_RPC_TIMEOUT_NS - elapsed).min(FUTEX_POLL_NS as u64),
+            );
+        }
+    }
+
+    /// Reset `mm_ack_seq` and write `cmd` + args into stub-RO `MmReqPage`.
+    fn rpc_mm_prepare_locked(&self, mm: &MmInner, cmd: u32, args: [u64; 5]) {
+        self.shm_mm_ack_seq().store(mm.mm_seq, Ordering::Relaxed);
+        let req = self.mm_req();
+        // SAFETY: Caller holds `mm_lock`; Thread 0 is parked waiting on `mm_req.mm_seq != prev_seq`.
+        unsafe {
+            core::ptr::write_volatile(&raw mut (*req).mm_cmd, cmd);
+            core::ptr::write_volatile(&raw mut (*req).mm_arg0, args[0]);
+            core::ptr::write_volatile(&raw mut (*req).mm_arg1, args[1]);
+            core::ptr::write_volatile(&raw mut (*req).mm_arg2, args[2]);
+            core::ptr::write_volatile(&raw mut (*req).mm_arg3, args[3]);
+            core::ptr::write_volatile(&raw mut (*req).mm_arg4, args[4]);
+        }
+    }
+
+    fn rpc_mmap_locked(&self, mm: &mut MmInner, req: StubMmapArgs) -> Result<(), PlatformError> {
+        self.rpc_mm_prepare_locked(
+            mm,
+            CMD_MMAP,
+            [req.addr, req.len, req.prot, req.flags, req.offset],
+        );
+        send_fd_over_socket(self.parent_sock.as_raw_fd(), req.fd)?;
+        self.rpc_mm_submit_locked(mm)
     }
 
     fn rpc_mprotect_locked(
         &self,
-        guard: &mut StubInner,
+        mm: &mut MmInner,
         addr: u64,
         len: u64,
         prot: u64,
     ) -> Result<(), PlatformError> {
-        let prev_seq = guard.mm_seq;
-        let next_seq = prev_seq.wrapping_add(1);
-        self.shm_mm_ack_seq().store(prev_seq, Ordering::Relaxed);
-        // SAFETY: Caller holds `rpc_lock`; Thread 0 is parked waiting on `mm_req.mm_seq != prev_seq`.
-        unsafe {
-            core::ptr::write_volatile(&raw mut (*self.shm_ptr).mm_ret, -(Errno::EIO.raw() as i64));
-            core::ptr::write_volatile(&raw mut (*self.mm_req_ptr).mm_cmd, CMD_MPROTECT);
-            core::ptr::write_volatile(&raw mut (*self.mm_req_ptr).mm_arg0, addr);
-            core::ptr::write_volatile(&raw mut (*self.mm_req_ptr).mm_arg1, len);
-            core::ptr::write_volatile(&raw mut (*self.mm_req_ptr).mm_arg2, prot);
-        }
-        guard.mm_seq = next_seq;
-        self.signal_mm_to_stub(next_seq);
-        self.wait_for_mm_ack(next_seq)?;
-        // SAFETY: Thread 0 published `mm_ack_seq == next_seq` after writing `mm_ret`.
-        let ret = unsafe { core::ptr::read_volatile(&raw const (*self.shm_ptr).mm_ret) };
-        decode_rpc_i64(ret)?;
-        Ok(())
+        self.rpc_mm_prepare_locked(mm, CMD_MPROTECT, [addr, len, prot, 0, 0]);
+        self.rpc_mm_submit_locked(mm)
     }
 
     fn rpc_munmap_locked(
         &self,
-        guard: &mut StubInner,
+        mm: &mut MmInner,
         addr: u64,
         len: u64,
     ) -> Result<(), PlatformError> {
-        let prev_seq = guard.mm_seq;
-        let next_seq = prev_seq.wrapping_add(1);
-        self.shm_mm_ack_seq().store(prev_seq, Ordering::Relaxed);
-        // SAFETY: Caller holds `rpc_lock`; Thread 0 is parked waiting on `mm_req.mm_seq != prev_seq`.
-        unsafe {
-            core::ptr::write_volatile(&raw mut (*self.shm_ptr).mm_ret, -(Errno::EIO.raw() as i64));
-            core::ptr::write_volatile(&raw mut (*self.mm_req_ptr).mm_cmd, CMD_MUNMAP);
-            core::ptr::write_volatile(&raw mut (*self.mm_req_ptr).mm_arg0, addr);
-            core::ptr::write_volatile(&raw mut (*self.mm_req_ptr).mm_arg1, len);
-        }
-        guard.mm_seq = next_seq;
-        self.signal_mm_to_stub(next_seq);
-        self.wait_for_mm_ack(next_seq)?;
-        // SAFETY: Thread 0 published `mm_ack_seq == next_seq` after writing `mm_ret`.
-        let ret = unsafe { core::ptr::read_volatile(&raw const (*self.shm_ptr).mm_ret) };
-        decode_rpc_i64(ret)?;
-        Ok(())
+        self.rpc_mm_prepare_locked(mm, CMD_MUNMAP, [addr, len, 0, 0, 0]);
+        self.rpc_mm_submit_locked(mm)
     }
 
-    fn rpc_get_fp_locked(&self, _guard: &mut StubInner) -> Result<FpState, PlatformError> {
-        // SAFETY: Caller holds `rpc_lock` and Thread 1 is parked in command loop.
+    /// Issue one vCPU-thread command on `slot` and wait (bounded) for `STATE_STUB_READY`.
+    fn rpc_slot_cmd(&self, slot: u32, cmd: u32) -> Result<i64, PlatformError> {
+        let hdr = self.slot_hdr(slot);
+        // SAFETY: Caller holds `slot.run` and the vCPU thread is parked in its command loop.
         unsafe {
-            core::ptr::write_volatile(&raw mut (*self.shm_ptr).cmd, CMD_GET_FP);
-            core::ptr::write_volatile(&raw mut (*self.shm_ptr).rpc_ret, 0);
+            core::ptr::write_volatile(&raw mut (*hdr).cmd, cmd);
+            core::ptr::write_volatile(&raw mut (*hdr).rpc_ret, 0);
         }
-        self.signal_cmd_to_stub();
-        self.wait_for_stub_ready()?;
-        // SAFETY: Stub published `STATE_STUB_READY` after writing `fp_buf`.
-        let (ret, fp_bytes) = unsafe {
-            (
-                core::ptr::read_volatile(&raw const (*self.shm_ptr).rpc_ret),
-                core::ptr::read_volatile(&raw const (*self.shm_ptr).fp_buf),
-            )
-        };
-        decode_rpc_i64(ret)?;
+        self.signal_cmd_to_stub(hdr);
+        let s = self.slot_at(slot);
+        self.wait_for_state_inner(
+            hdr,
+            STATE_STUB_READY,
+            Some(INTERNAL_RPC_TIMEOUT_NS),
+            s.as_deref(),
+        )?;
+        // SAFETY: The vCPU thread published `STATE_STUB_READY` after writing `rpc_ret`.
+        Ok(unsafe { core::ptr::read_volatile(&raw const (*hdr).rpc_ret) })
+    }
+
+    fn rpc_get_fp_locked(&self, slot: u32, _run: &mut SlotRun) -> Result<FpState, PlatformError> {
+        decode_rpc_i64(self.rpc_slot_cmd(slot, CMD_GET_FP)?)?;
+        // SAFETY: The vCPU thread published `STATE_STUB_READY` after writing `fp_buf`.
+        let fp_bytes =
+            unsafe { core::ptr::read_volatile(&raw const (*self.slot_shm(slot)).fp_buf) };
         Ok(FpState::from_le_bytes(&fp_bytes))
     }
 
-    fn rpc_set_fp_locked(&self, _guard: &mut StubInner, fp: &FpState) -> Result<(), PlatformError> {
+    fn rpc_set_fp_locked(
+        &self,
+        slot: u32,
+        _run: &mut SlotRun,
+        fp: &FpState,
+    ) -> Result<(), PlatformError> {
         let mut sanitized = *fp;
         sanitized._reserved = [0; 2];
-        // SAFETY: Caller holds `rpc_lock` and Thread 1 is parked in command loop.
+        // SAFETY: Caller holds `slot.run` and the vCPU thread is parked in its command loop.
         unsafe {
-            core::ptr::write_volatile(&raw mut (*self.shm_ptr).fp_buf, sanitized.to_le_bytes());
-            core::ptr::write_volatile(&raw mut (*self.shm_ptr).cmd, CMD_SET_FP);
-            core::ptr::write_volatile(&raw mut (*self.shm_ptr).rpc_ret, 0);
+            core::ptr::write_volatile(
+                &raw mut (*self.slot_shm(slot)).fp_buf,
+                sanitized.to_le_bytes(),
+            );
         }
-        self.signal_cmd_to_stub();
-        self.wait_for_stub_ready()?;
-        // SAFETY: Stub published `STATE_STUB_READY` after writing `rpc_ret`.
-        let ret = unsafe { core::ptr::read_volatile(&raw const (*self.shm_ptr).rpc_ret) };
-        decode_rpc_i64(ret)?;
+        decode_rpc_i64(self.rpc_slot_cmd(slot, CMD_SET_FP)?)?;
         Ok(())
     }
 
-    fn rpc_drain_kick_locked(&self, _guard: &mut StubInner) -> Result<(), PlatformError> {
-        // SAFETY: Caller holds `rpc_lock` and Thread 1 is parked in command loop.
-        unsafe {
-            core::ptr::write_volatile(&raw mut (*self.shm_ptr).cmd, CMD_DRAIN_KICK);
-            core::ptr::write_volatile(&raw mut (*self.shm_ptr).rpc_ret, 0);
-        }
-        self.signal_cmd_to_stub();
-        self.wait_for_stub_ready()?;
-        Ok(())
+    fn rpc_drain_kick_locked(&self, slot: u32, _run: &mut SlotRun) -> Result<(), PlatformError> {
+        self.rpc_slot_cmd(slot, CMD_DRAIN_KICK).map(|_| ())
     }
 
-    /// Kill (`SIGKILL`) and synchronously reap (`wait4`) the stub child under `reap_lock`. Idempotent.
+    /// Return `vcpu`'s slot in this stub, binding a free slot or spawning a new vCPU thread.
+    fn bind_slot(&self, vcpu: VcpuId) -> Result<Arc<Slot>, PlatformError> {
+        let mut mm = self
+            .mm_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let index = {
+            let mut table = self
+                .slots
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(&i) = table.by_vcpu.get(&vcpu) {
+                return Ok(Arc::clone(&table.slots[i as usize]));
+            }
+            if let Some(i) = table.free.pop() {
+                table.by_vcpu.insert(vcpu, i);
+                return Ok(Arc::clone(&table.slots[i as usize]));
+            }
+            if table.slots.len() as u64 >= MAX_VCPU_SLOTS {
+                return Err(PlatformError::OutOfMemory);
+            }
+            table.slots.len() as u32
+        };
+        let slot = self.spawn_slot_locked(&mut mm, index)?;
+        let mut table = self
+            .slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        table.slots.push(Arc::clone(&slot));
+        table.by_vcpu.insert(vcpu, index);
+        Ok(slot)
+    }
+
+    /// Make slot `index`'s altstack RW, ask the spawner thread to clone its vCPU thread,
+    /// and wait until that thread parks in its command loop.
+    fn spawn_slot_locked(&self, mm: &mut MmInner, index: u32) -> Result<Arc<Slot>, PlatformError> {
+        let stack_lo =
+            self.stub_base + ALTSTACKS_OFFSET + (index as u64) * ALTSTACK_STRIDE + ALTSTACK_GUARD;
+        self.rpc_mprotect_locked(mm, stack_lo, ALTSTACK_SIZE, PROT_RW as u64)?;
+
+        let hdr = self.slot_hdr(index);
+        let shm = self.shm();
+        let prev = mm.spawn_seq;
+        let next = prev.wrapping_add(1);
+        // SAFETY: Slot `index` has no thread yet; the global spawn channel is serialized by
+        // `mm_lock`. Resetting `spawn_ack_seq` defeats a value pre-written by a hostile guest.
+        let ack = unsafe {
+            raw_atomic(&raw const (*hdr).state).store(STATE_BOOTING, Ordering::Relaxed);
+            raw_atomic(&raw const (*hdr).stub_sleeping).store(0, Ordering::Relaxed);
+            raw_atomic(&raw const (*hdr).warden_sleeping).store(0, Ordering::Relaxed);
+            core::ptr::write_volatile(&raw mut (*hdr).stub_err, 0);
+            self.slot_run_gen(index).store(0, Ordering::Relaxed);
+            self.slot_notif_gen(index).store(0, Ordering::Relaxed);
+            core::ptr::write_volatile(&raw mut (*shm).spawn_ret, -(Errno::EIO.raw() as i64));
+            core::ptr::write_volatile(&raw mut (*self.mm_req()).spawn_slot, index);
+            let ack = raw_atomic(&raw const (*shm).spawn_ack_seq);
+            ack.store(prev, Ordering::Relaxed);
+            ack
+        };
+        // SAFETY: `shm_ptr` stays mapped and page-aligned for the lifetime of `StubProcess`.
+        let sleeping = unsafe { raw_atomic(&raw const (*shm).spawn_warden_sleeping) };
+        mm.spawn_seq = next;
+        let request = self.spawn_seq();
+        request.store(next, Ordering::SeqCst);
+        futex_wake_shared(request, 1);
+        // From here on a vCPU thread may exist for this slot: any failure kills the stub, so
+        // no unadopted thread is left on the slot's altstack and `VcpuShm`.
+        let slot = self.adopt_spawned(ack, sleeping, request, next, index);
+        if slot.is_err() {
+            let died = self.poll_stub_exited();
+            self.terminate_and_reap();
+            if died {
+                return Err(PlatformError::Backend(Errno::ESRCH.raw()));
+            }
+        }
+        slot
+    }
+
+    fn adopt_spawned(
+        &self,
+        ack: &AtomicU32,
+        sleeping: &AtomicU32,
+        request: &AtomicU32,
+        next: u32,
+        index: u32,
+    ) -> Result<Arc<Slot>, PlatformError> {
+        let eio = PlatformError::Backend(Errno::EIO.raw());
+        self.wait_for_ack(ack, sleeping, request, next)?;
+        // SAFETY: `shm_ptr` stays mapped for the lifetime of `StubProcess`.
+        let ret = unsafe { core::ptr::read_volatile(&raw const (*self.shm()).spawn_ret) };
+        // `spawn_ret` is RW and a running guest vCPU can forge it: it only names a candidate.
+        let tid = i32::try_from(decode_rpc_i64(ret)?)
+            .ok()
+            .filter(|&t| t > 0)
+            .ok_or(eio)?;
+        let pidfd = self.verify_vcpu_process(tid).ok_or(eio)?;
+        let slot = Arc::new(Slot {
+            index,
+            tid,
+            pidfd,
+            kicked_at: AtomicU64::new(0),
+            run: Mutex::new(SlotRun {
+                fp_owner: None,
+                run_gen: 0,
+            }),
+            notif_mu: Mutex::new(()),
+        });
+        self.wait_for_state_inner(
+            self.slot_hdr(index),
+            STATE_STUB_READY,
+            Some(INTERNAL_RPC_TIMEOUT_NS),
+            Some(&slot),
+        )?;
+        Ok(slot)
+    }
+
+    /// Ask the kernel whether `tid` is a vCPU process of this stub that is not a slot yet:
+    /// its own thread group, a child of the stub (only the spawner clones), and still alive
+    /// after `/proc` was read, so the pidfd and the `/proc` entry name the same process.
+    fn verify_vcpu_process(&self, tid: i32) -> Option<OwnedFd> {
+        let pidfd = try_pidfd_open(tid)?;
+        let status = std::fs::read_to_string(format!("/proc/{tid}/status")).ok()?;
+        let field = |key: &str| {
+            status
+                .lines()
+                .find_map(|l| l.strip_prefix(key))
+                .map(str::trim)
+                .and_then(|v| v.parse::<i32>().ok())
+        };
+        let ours = field("Tgid:") == Some(tid)
+            && field("PPid:") == Some(self.pid)
+            && self.slot_by_tid(tid).is_none()
+            && !pidfd_exited(&pidfd);
+        ours.then_some(pidfd)
+    }
+
+    /// Release `vcpu`'s slot (its thread stays parked for the next binder).
+    fn unbind_slot(&self, vcpu: VcpuId) -> Option<Arc<Slot>> {
+        let mut table = self
+            .slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let index = table.by_vcpu.remove(&vcpu)?;
+        table.free.push(index);
+        Some(Arc::clone(&table.slots[index as usize]))
+    }
+
+    fn slot_at(&self, index: u32) -> Option<Arc<Slot>> {
+        let table = self
+            .slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        table.slots.get(index as usize).cloned()
+    }
+
+    fn slot_by_tid(&self, tid: i32) -> Option<Arc<Slot>> {
+        let table = self
+            .slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        table.slots.iter().find(|s| s.tid == tid).cloned()
+    }
+
+    fn all_slots(&self) -> Vec<Arc<Slot>> {
+        self.slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .slots
+            .clone()
+    }
+
+    /// Kill (`SIGKILL`) every vCPU process and the stub, and synchronously reap (`wait4`)
+    /// the stub child under `reap_lock`. Idempotent. vCPU processes are children of the
+    /// spawner thread; once the stub is gone they are reparented to the reaper with `SIGCHLD`.
     fn terminate_and_reap(&self) {
+        for slot in self.all_slots() {
+            let _ = slot.signal(SIGKILL);
+        }
         let mut reaped = self
             .reap_lock
             .lock()
@@ -4157,14 +4827,35 @@ impl StubProcess {
     }
 }
 
+/// Lock `slot.run`, killing the stub if a `run()` holds it past `INTERNAL_RPC_TIMEOUT_NS`
+/// (a guest that blocked `KICK_SIG` must not wedge teardown); its `run()` then fails.
+fn lock_or_kill<'a>(
+    m: &'a Mutex<SlotRun>,
+    stub: &StubProcess,
+) -> std::sync::MutexGuard<'a, SlotRun> {
+    let start = monotonic_nanos();
+    loop {
+        match m.try_lock() {
+            Ok(g) => return g,
+            Err(std::sync::TryLockError::Poisoned(p)) => return p.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {}
+        }
+        if monotonic_nanos().saturating_sub(start) >= INTERNAL_RPC_TIMEOUT_NS {
+            stub.terminate_and_reap();
+            return m.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
 impl Drop for StubProcess {
     fn drop(&mut self) {
         self.unregister_notif();
         self.terminate_and_reap();
-        // SAFETY: `shm_ptr` and `mm_req_ptr` came from successful `mmap`s owned by `StubProcess`.
+        // SAFETY: `shm_ptr` and `ro_ptr` came from successful `mmap`s owned by `StubProcess`.
         unsafe {
             let _ = sys::munmap(self.shm_ptr as usize, SHM_SIZE);
-            let _ = sys::munmap(self.mm_req_ptr as usize, MM_REQ_SIZE);
+            let _ = sys::munmap(self.ro_ptr as usize, RO_SIZE);
         }
     }
 }
@@ -4178,22 +4869,31 @@ struct VcpuKickState {
     pending: bool,
     /// True while a thread is currently inside `Platform::run` for this vCPU.
     running: bool,
-    /// Stub currently executing this vCPU. Populated ONLY after acquiring `stub.rpc_lock`
-    /// and ALWAYS cleared before releasing `stub.rpc_lock`.
-    active_stub: Option<Arc<StubProcess>>,
+    /// vCPU thread currently executing this vCPU. Populated ONLY after acquiring
+    /// `slot.run` and ALWAYS cleared before releasing it.
+    active: Option<Arc<Slot>>,
 }
 
 struct VcpuInner {
     fp: FpState,
     fp_dirty_to_stub: bool,
-    live_space: Option<SpaceId>,
+    /// `(space, slot)` whose signal frame holds this vCPU's live FP state.
+    live: Option<(SpaceId, u32)>,
+}
+
+#[derive(Default)]
+struct VcpuBinding {
+    /// Slot used by the most recent `run()`, keyed by space.
+    last: Option<(SpaceId, Arc<Slot>)>,
+    /// Every space holding a slot bound to this vCPU.
+    spaces: Vec<SpaceId>,
 }
 
 struct VcpuState {
-    /// Lock order: `stub.rpc_lock` -> `vcpu.kick_mu` -> `stub.notif_mu` -> `stub.reap_lock`.
     kick_mu: Mutex<VcpuKickState>,
     /// Leaf lock: never acquires any other lock while held.
     inner: Mutex<VcpuInner>,
+    binding: Mutex<VcpuBinding>,
 }
 
 impl VcpuState {
@@ -4202,13 +4902,14 @@ impl VcpuState {
             kick_mu: Mutex::new(VcpuKickState {
                 pending: false,
                 running: false,
-                active_stub: None,
+                active: None,
             }),
             inner: Mutex::new(VcpuInner {
                 fp: FpState::default(),
                 fp_dirty_to_stub: false,
-                live_space: None,
+                live: None,
             }),
+            binding: Mutex::new(VcpuBinding::default()),
         }
     }
 }
@@ -4229,6 +4930,26 @@ pub struct StubLayout {
     pub code_map_end: u64,
     pub mm_req_addr: u64,
     pub shm_addr: u64,
+    /// Slot 0's RO `USER_NOTIF` handoff; slot `k` is at `+ k * slot_ro_stride`.
+    pub slot_ro_addr: u64,
+    pub slot_ro_stride: u64,
+    /// Slot 0's RW `VcpuShm`; slot `k` is at `+ k * slot_shm_stride`.
+    pub slot_shm_addr: u64,
+    pub slot_shm_stride: u64,
+    /// Top of the MM thread's RW stack (its `recvmsg` `msghdr` sits just below).
+    pub mm_stack_top: u64,
+}
+
+/// White-box view of the stub vCPU thread a vCPU is bound to in one space.
+#[doc(hidden)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct VcpuSlotLayout {
+    pub index: u32,
+    pub tid: i32,
+    pub shm_addr: u64,
+    pub ro_addr: u64,
+    pub altstack_lo: u64,
+    pub altstack_hi: u64,
 }
 
 /// Linux arm64 (`aarch64`) `SECCOMP_RET_TRAP` execution platform implementing [`Platform`].
@@ -4308,13 +5029,7 @@ impl SeccompTrapPlatform {
     /// Intended for white-box sandbox-boundary and adversarial tests.
     #[doc(hidden)]
     pub fn debug_stub_layout(&self, space: SpaceId) -> Option<StubLayout> {
-        let stub = {
-            let guard = self
-                .spaces
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.get(&space).cloned()?
-        };
+        let stub = self.get_space(space).ok()?;
         let (_, mm_off, vcpu_off, end_off) = stub_section_offsets();
         Some(StubLayout {
             stub_base: stub.stub_base,
@@ -4325,6 +5040,34 @@ impl SeccompTrapPlatform {
             code_map_end: stub.stub_base + STUB_CODE_SIZE,
             mm_req_addr: stub.stub_base + MM_REQ_OFFSET,
             shm_addr: stub.stub_base + SHM_OFFSET,
+            slot_ro_addr: stub.stub_base + SLOT_RO_OFFSET,
+            slot_ro_stride: SLOT_RO_STRIDE,
+            slot_shm_addr: stub.stub_base + SLOT_SHM_OFFSET,
+            slot_shm_stride: SLOT_SHM_STRIDE,
+            mm_stack_top: stub.stub_base + STUB_MM_STACK_TOP,
+        })
+    }
+
+    /// Return the stub vCPU thread `vcpu` is bound to in `space` (after its first `run`).
+    #[doc(hidden)]
+    pub fn debug_vcpu_slot(&self, space: SpaceId, vcpu: VcpuId) -> Option<VcpuSlotLayout> {
+        let stub = self.get_space(space).ok()?;
+        let index = *stub
+            .slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .by_vcpu
+            .get(&vcpu)?;
+        let slot = stub.slot_at(index)?;
+        let altstack_lo =
+            stub.stub_base + ALTSTACKS_OFFSET + (index as u64) * ALTSTACK_STRIDE + ALTSTACK_GUARD;
+        Some(VcpuSlotLayout {
+            index,
+            tid: slot.tid,
+            shm_addr: stub.stub_base + SLOT_SHM_OFFSET + (index as u64) * SLOT_SHM_STRIDE,
+            ro_addr: stub.stub_base + SLOT_RO_OFFSET + (index as u64) * SLOT_RO_STRIDE,
+            altstack_lo,
+            altstack_hi: altstack_lo + ALTSTACK_SIZE,
         })
     }
 
@@ -4409,37 +5152,36 @@ impl Platform for SeccompTrapPlatform {
             return Err(PlatformError::InvalidArgument);
         };
 
-        // If a vCPU's live FP state sits on this stub's signal stack, pull it out before killing.
-        // Skip immediately if the stub is already dead/reaped; otherwise `rpc_get_fp_locked`
-        // enforces `INTERNAL_RPC_TIMEOUT_NS` so a hostile guest can never wedge teardown.
-        let owner_to_save = {
-            let mut inner = stub
-                .rpc_lock
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let owner = inner.current_fp_owner.take();
-            let can_pull = owner.is_some()
-                && stub.shm_state().load(Ordering::Acquire) != STATE_STUB_DEAD
-                && !stub.poll_stub_exited();
-            let fp_opt = if can_pull {
-                stub.rpc_get_fp_locked(&mut inner).ok()
-            } else {
-                None
+        // Pull every vCPU's live FP state out of this stub's signal frames before killing.
+        // Skip once the stub is dead/reaped; otherwise `rpc_get_fp_locked` enforces
+        // `INTERNAL_RPC_TIMEOUT_NS` so a hostile guest can never wedge teardown.
+        for slot in stub.all_slots() {
+            let saved = {
+                let mut run = lock_or_kill(&slot.run, &stub);
+                let owner = run.fp_owner.take();
+                let can_pull = owner.is_some()
+                    && stub.global_state().load(Ordering::Acquire) != STATE_STUB_DEAD
+                    && !stub.poll_stub_exited();
+                let fp = if can_pull {
+                    stub.rpc_get_fp_locked(slot.index, &mut run).ok()
+                } else {
+                    None
+                };
+                owner.zip(fp)
             };
-            (owner, fp_opt)
-        };
-        if let (Some(vcpu_id), Some(fp)) = owner_to_save
-            && let Ok(vcpu) = self.get_vcpu(vcpu_id)
-        {
-            let mut vi = vcpu
-                .inner
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if vi.live_space == Some(space) {
-                if !vi.fp_dirty_to_stub {
-                    vi.fp = fp;
+            if let Some((vcpu_id, fp)) = saved
+                && let Ok(vcpu) = self.get_vcpu(vcpu_id)
+            {
+                let mut vi = vcpu
+                    .inner
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if vi.live == Some((space, slot.index)) {
+                    if !vi.fp_dirty_to_stub {
+                        vi.fp = fp;
+                    }
+                    vi.live = None;
                 }
-                vi.live_space = None;
             }
         }
 
@@ -4447,6 +5189,28 @@ impl Platform for SeccompTrapPlatform {
         // doesn't generate spurious `EPOLLHUP` wakeups on `NotifWatcher`.
         stub.unregister_notif();
         stub.terminate_and_reap();
+
+        let bound: Vec<VcpuId> = stub
+            .slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .by_vcpu
+            .keys()
+            .copied()
+            .collect();
+        for vcpu in bound {
+            let Ok(state) = self.get_vcpu(vcpu) else {
+                continue;
+            };
+            let mut binding = state
+                .binding
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            binding.spaces.retain(|&s| s != space);
+            if binding.last.as_ref().is_some_and(|(s, _)| *s == space) {
+                binding.last = None;
+            }
+        }
         Ok(())
     }
 
@@ -4483,21 +5247,30 @@ impl Platform for SeccompTrapPlatform {
         let Some(state) = removed else {
             return Err(PlatformError::InvalidArgument);
         };
-        let live_space = state
+        state
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .live_space
-            .take();
-        if let Some(space_id) = live_space
-            && let Ok(stub) = self.get_space(space_id)
-        {
-            let mut inner = stub
-                .rpc_lock
+            .live = None;
+        let spaces = core::mem::take(
+            &mut *state
+                .binding
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if inner.current_fp_owner == Some(vcpu) {
-                inner.current_fp_owner = None;
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+        .spaces;
+        for space in spaces {
+            let Ok(stub) = self.get_space(space) else {
+                continue;
+            };
+            if let Some(slot) = stub.unbind_slot(vcpu) {
+                let mut run = slot
+                    .run
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if run.fp_owner == Some(vcpu) {
+                    run.fp_owner = None;
+                }
             }
         }
         Ok(())
@@ -4517,12 +5290,12 @@ impl Platform for SeccompTrapPlatform {
         let linux_prot = prot_to_linux(prot) as u64;
         let linux_flags = resolved.flags as u64;
 
-        let mut inner = stub
-            .rpc_lock
+        let mut mm = stub
+            .mm_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let res = stub.rpc_mmap_locked(
-            &mut inner,
+            &mut mm,
             StubMmapArgs {
                 addr: at.start,
                 len: at.len,
@@ -4539,29 +5312,29 @@ impl Platform for SeccompTrapPlatform {
     fn protect(&self, space: SpaceId, at: GuestRange, prot: Prot) -> Result<(), PlatformError> {
         validate_guest_range(&ARM64_LAYOUT, at)?;
         let stub = self.get_space(space)?;
-        let mut inner = stub
-            .rpc_lock
+        let mut mm = stub
+            .mm_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        stub.rpc_mprotect_locked(&mut inner, at.start, at.len, prot_to_linux(prot) as u64)
+        stub.rpc_mprotect_locked(&mut mm, at.start, at.len, prot_to_linux(prot) as u64)
     }
 
     fn unmap(&self, space: SpaceId, at: GuestRange) -> Result<(), PlatformError> {
         validate_guest_range(&ARM64_LAYOUT, at)?;
         let stub = self.get_space(space)?;
-        let mut inner = stub
-            .rpc_lock
+        let mut mm = stub
+            .mm_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        stub.rpc_munmap_locked(&mut inner, at.start, at.len)
+        stub.rpc_munmap_locked(&mut mm, at.start, at.len)
     }
 
     fn run(&self, vcpu: VcpuId, space: SpaceId, regs: &mut Regs) -> Result<Exit, PlatformError> {
         let vcpu_state = self.get_vcpu(vcpu)?;
         let stub = self.get_space(space)?;
 
-        // 1. Mark vCPU running & consume pre-latched kick BEFORE blocking on `stub.rpc_lock`
-        //    (without publishing `active_stub` yet, preventing cross-vCPU spurious kicks).
+        // 1. Mark vCPU running & consume pre-latched kick BEFORE blocking on `slot.run`
+        //    (without publishing `active` yet, preventing cross-vCPU spurious kicks).
         {
             let mut ks = vcpu_state
                 .kick_mu
@@ -4584,7 +5357,7 @@ impl Platform for SeccompTrapPlatform {
                     .kick_mu
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                ks.active_stub = None;
+                ks.active = None;
                 ks.running = false;
             }
         }
@@ -4607,12 +5380,13 @@ impl Platform for SeccompTrapPlatform {
             });
         }
 
-        // 3. Pull `vcpu`'s live FP state from any previous space BEFORE acquiring
-        //    `stub.rpc_lock` so two `rpc_lock`s are never held simultaneously (B6).
+        // 3. Pull `vcpu`'s live FP state from any previous space BEFORE acquiring this
+        //    space's slot so two `slot.run` locks are never held simultaneously (B6).
         self.pull_fp_from_other_space(vcpu, &vcpu_state, space)?;
 
-        // 4. Execute inside target `stub`.
-        self.run_in_stub(vcpu, &vcpu_state, space, &stub, regs)
+        // 4. Execute on `vcpu`'s own stub thread in `space`.
+        let slot = self.slot_for(vcpu, &vcpu_state, space, &stub)?;
+        self.run_in_slot(vcpu, &vcpu_state, space, &stub, &slot, regs)
     }
 
     fn get_fp_state(&self, vcpu: VcpuId, out: &mut [u8]) -> Result<(), PlatformError> {
@@ -4621,24 +5395,25 @@ impl Platform for SeccompTrapPlatform {
             return Err(PlatformError::InvalidArgument);
         }
         let vcpu_state = self.get_vcpu(vcpu)?;
-        let (live_space, dirty, cached_fp) = {
+        let (live, dirty, cached_fp) = {
             let vi = vcpu_state
                 .inner
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            (vi.live_space, vi.fp_dirty_to_stub, vi.fp)
+            (vi.live, vi.fp_dirty_to_stub, vi.fp)
         };
 
-        let fp = if let Some(space_id) = live_space
+        let fp = if let Some((space_id, index)) = live
             && !dirty
             && let Ok(stub) = self.get_space(space_id)
+            && let Some(slot) = stub.slot_at(index)
         {
-            let mut inner = stub
-                .rpc_lock
+            let mut run = slot
+                .run
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if inner.current_fp_owner == Some(vcpu) {
-                let live_fp = stub.rpc_get_fp_locked(&mut inner)?;
+            if run.fp_owner == Some(vcpu) {
+                let live_fp = stub.rpc_get_fp_locked(index, &mut run)?;
                 let mut vi = vcpu_state
                     .inner
                     .lock()
@@ -4685,9 +5460,9 @@ impl Platform for SeccompTrapPlatform {
 
     fn kick(&self, vcpu: VcpuId) -> Result<(), PlatformError> {
         let vcpu_state = self.get_vcpu(vcpu)?;
-        // Hold `kick_mu` across `stub.send_signal(KICK_SIG)` (lock order: `kick_mu` -> `reap_lock`)
+        // Hold `kick_mu` across the pidfd-directed `KICK_SIG`
         // so `run()` exit + `rpc_drain_kick_locked()` can never run before `KICK_SIG` is enqueued,
-        // and `stub.send_signal()` under `reap_lock` + `pidfd` can never signal a reaped PID.
+        // and the slot pidfd can never signal a recycled tid.
         let mut ks = vcpu_state
             .kick_mu
             .lock()
@@ -4696,8 +5471,14 @@ impl Platform for SeccompTrapPlatform {
             return Ok(());
         }
         ks.pending = true;
-        if let Some(ref stub) = ks.active_stub {
-            match stub.send_signal(KICK_SIG) {
+        if let Some(ref slot) = ks.active {
+            let _ = slot.kicked_at.compare_exchange(
+                0,
+                monotonic_nanos().max(1),
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            );
+            match slot.signal(KICK_SIG) {
                 Ok(()) => {}
                 Err(e) if e == Errno::ESRCH.raw() => {}
                 Err(e) => return Err(errno_to_platform_error(e)),
@@ -4716,25 +5497,50 @@ impl Platform for SeccompTrapPlatform {
 }
 
 impl SeccompTrapPlatform {
+    /// Return `vcpu`'s slot in `space`, hitting the per-vCPU cache on the hot path.
+    fn slot_for(
+        &self,
+        vcpu: VcpuId,
+        vcpu_state: &VcpuState,
+        space: SpaceId,
+        stub: &StubProcess,
+    ) -> Result<Arc<Slot>, PlatformError> {
+        let mut binding = vcpu_state
+            .binding
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((cached_space, ref slot)) = binding.last
+            && cached_space == space
+        {
+            return Ok(Arc::clone(slot));
+        }
+        let slot = stub.bind_slot(vcpu)?;
+        if !binding.spaces.contains(&space) {
+            binding.spaces.push(space);
+        }
+        binding.last = Some((space, Arc::clone(&slot)));
+        Ok(slot)
+    }
+
     /// Pull `vcpu`'s live FP state out of a different space BEFORE acquiring the target
-    /// space's `rpc_lock`, eliminating AB-BA deadlocks during concurrent A<->B migrations (B6).
+    /// space's slot, eliminating AB-BA deadlocks during concurrent A<->B migrations (B6).
     fn pull_fp_from_other_space(
         &self,
         vcpu: VcpuId,
         vcpu_state: &VcpuState,
         target_space: SpaceId,
     ) -> Result<(), PlatformError> {
-        let (dirty, prev_space) = {
+        let (dirty, live) = {
             let vi = vcpu_state
                 .inner
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            (vi.fp_dirty_to_stub, vi.live_space)
+            (vi.fp_dirty_to_stub, vi.live)
         };
         if dirty {
             return Ok(());
         }
-        let Some(other_space) = prev_space else {
+        let Some((other_space, index)) = live else {
             return Ok(());
         };
         if other_space == target_space {
@@ -4743,15 +5549,18 @@ impl SeccompTrapPlatform {
         let Ok(other_stub) = self.get_space(other_space) else {
             return Ok(());
         };
+        let Some(slot) = other_stub.slot_at(index) else {
+            return Ok(());
+        };
 
         let pulled_opt = {
-            let mut other_inner = other_stub
-                .rpc_lock
+            let mut run = slot
+                .run
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if other_inner.current_fp_owner == Some(vcpu) {
-                let pulled = other_stub.rpc_get_fp_locked(&mut other_inner)?;
-                other_inner.current_fp_owner = None;
+            if run.fp_owner == Some(vcpu) {
+                let pulled = other_stub.rpc_get_fp_locked(index, &mut run)?;
+                run.fp_owner = None;
                 Some(pulled)
             } else {
                 None
@@ -4763,30 +5572,31 @@ impl SeccompTrapPlatform {
                 .inner
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if vi.live_space == Some(other_space) {
+            if vi.live == Some((other_space, index)) {
                 if !vi.fp_dirty_to_stub {
                     vi.fp = pulled;
                 }
-                vi.live_space = None;
+                vi.live = None;
             }
         }
         Ok(())
     }
 
-    fn run_in_stub(
+    fn run_in_slot(
         &self,
         vcpu: VcpuId,
         vcpu_state: &VcpuState,
         space: SpaceId,
         stub: &Arc<StubProcess>,
+        slot: &Arc<Slot>,
         regs: &mut Regs,
     ) -> Result<Exit, PlatformError> {
-        let mut inner = stub
-            .rpc_lock
+        let mut run = slot
+            .run
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
 
-        // Re-check pending kick immediately after acquiring `stub.rpc_lock` (M1).
+        // Re-check pending kick immediately after acquiring `slot.run` (M1).
         {
             let mut ks = vcpu_state
                 .kick_mu
@@ -4798,10 +5608,10 @@ impl SeccompTrapPlatform {
             }
         }
 
-        // Lazily synchronize FP state on target `stub` ONLY on vCPU switch or explicit `set_fp_state`.
-        self.sync_fp_on_target_stub(vcpu, vcpu_state, space, stub, &mut inner)?;
+        // Lazily synchronize FP state ONLY on first run in this slot or explicit `set_fp_state`.
+        self.sync_fp_on_slot(vcpu, vcpu_state, space, stub, slot.index, &mut run)?;
 
-        // Publish `active_stub` ONLY now that we own `stub.rpc_lock` and are entering the stub;
+        // Publish `active` ONLY now that we own `slot.run` and are entering the stub;
         // re-check `pending` atomically under `kick_mu` so no kick during FP sync is ever lost.
         {
             let mut ks = vcpu_state
@@ -4812,46 +5622,51 @@ impl SeccompTrapPlatform {
                 ks.pending = false;
                 return Ok(Exit::Kicked);
             }
-            ks.active_stub = Some(Arc::clone(stub));
+            slot.kicked_at.store(0, Ordering::Release);
+            ks.active = Some(Arc::clone(slot));
         }
 
-        // Publish odd `run_gen` in stub-RO `MmReqPage` under `notif_mu` before `CMD_RESUME`.
+        // Publish odd `run_gen` in the slot's stub-RO `SlotRo` under `notif_mu` before `CMD_RESUME`.
         let odd_gen = {
-            let _ng = stub
+            let _ng = slot
                 .notif_mu
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let mut g = inner.run_gen.wrapping_add(1);
+            let mut g = run.run_gen.wrapping_add(1);
             if (g & 1) == 0 {
                 g = g.wrapping_add(1);
             }
-            stub.mm_req_run_gen().store(g, Ordering::Release);
+            stub.slot_run_gen(slot.index).store(g, Ordering::Release);
             g
         };
 
-        stub.write_resume_cmd(regs);
-        stub.signal_cmd_to_stub();
-        let wait_res = stub.wait_for_guest_exit();
+        let hdr = stub.slot_hdr(slot.index);
+        stub.write_resume_cmd(slot.index, regs);
+        stub.signal_cmd_to_stub(hdr);
+        let wait_res = stub.wait_for_state_inner(hdr, STATE_STUB_EXIT, None, Some(slot));
+        slot.kicked_at.store(0, Ordering::Release);
 
         // Transition `run_gen` to even under `notif_mu` so `NotifWatcher` cannot send a late
         // `KICK_SIG (64)` after we exit, and snapshot whether `NotifWatcher` fired for `odd_gen`.
         let (notif_fired, notif_x0, notif_pc) = {
-            let _ng = stub
+            let _ng = slot
                 .notif_mu
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let next_even = odd_gen.wrapping_add(1);
-            stub.mm_req_run_gen().store(next_even, Ordering::Release);
-            inner.run_gen = next_even;
-            let fired = stub.mm_req_notif_gen().load(Ordering::Acquire) == odd_gen;
+            stub.slot_run_gen(slot.index)
+                .store(next_even, Ordering::Release);
+            run.run_gen = next_even;
+            let fired = stub.slot_notif_gen(slot.index).load(Ordering::Acquire) == odd_gen;
             if fired {
+                let ro = stub.slot_ro(slot.index);
                 // SAFETY: `NotifWatcher` wrote `notif_x0`/`notif_pc` before Release-storing
                 // `notif_gen = odd_gen`, and we hold `notif_mu`.
                 unsafe {
                     (
                         true,
-                        core::ptr::read_volatile(&raw const (*stub.mm_req_ptr).notif_x0),
-                        core::ptr::read_volatile(&raw const (*stub.mm_req_ptr).notif_pc),
+                        core::ptr::read_volatile(&raw const (*ro).notif_x0),
+                        core::ptr::read_volatile(&raw const (*ro).notif_pc),
                     )
                 }
             } else {
@@ -4862,7 +5677,7 @@ impl SeccompTrapPlatform {
         let mut exit_kind_opt: Option<u32> = None;
         let result = match wait_res {
             Ok(()) => {
-                let st = stub.read_exit_state();
+                let st = stub.read_exit_state(slot.index);
                 let mut out_regs = st.regs;
                 exit_kind_opt = Some(st.exit_kind);
                 match st.exit_kind {
@@ -4954,7 +5769,7 @@ impl SeccompTrapPlatform {
             Err(e) => Err(e),
         };
 
-        // Clear `active_stub` BEFORE releasing `stub.rpc_lock` (B5 + M1).
+        // Clear `active` BEFORE releasing `slot.run` (B5 + M1).
         // If `kick()` raced with a non-Kicked exit (including `EXIT_NOTIF_SYSCALL`!),
         // leave `ks.pending = true` so the next `run()` returns `Exit::Kicked`.
         let kick_fired = {
@@ -4962,7 +5777,7 @@ impl SeccompTrapPlatform {
                 .kick_mu
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            ks.active_stub = None;
+            ks.active = None;
             let was_pending = ks.pending;
             if matches!(result, Ok(Exit::Kicked)) {
                 ks.pending = false;
@@ -4970,7 +5785,7 @@ impl SeccompTrapPlatform {
             was_pending
         };
 
-        // Drain any excess queued `KICK_SIG (64)` signals before releasing `rpc_lock`:
+        // Drain any excess queued `KICK_SIG (64)` signals before releasing `slot.run`:
         // - If `kick()` raced with a non-Kicked exit, or
         // - If both `kick()` and `NotifWatcher` sent `KICK_SIG (64)` in the same `run_gen`.
         let signals_sent = u8::from(kick_fired) + u8::from(notif_fired);
@@ -4979,21 +5794,21 @@ impl SeccompTrapPlatform {
             Some(EXIT_KICKED | EXIT_NOTIF_SYSCALL)
         ));
         if signals_sent > signals_consumed && result.is_ok() {
-            let _ = stub.rpc_drain_kick_locked(&mut inner);
+            let _ = stub.rpc_drain_kick_locked(slot.index, &mut run);
         }
 
         result
     }
 
-    fn sync_fp_on_target_stub(
+    fn sync_fp_on_slot(
         &self,
         vcpu: VcpuId,
         vcpu_state: &VcpuState,
         space: SpaceId,
         stub: &StubProcess,
-        inner: &mut StubInner,
+        index: u32,
+        run: &mut SlotRun,
     ) -> Result<(), PlatformError> {
-        let current_owner = inner.current_fp_owner;
         let (dirty, fp_to_load) = {
             let vi = vcpu_state
                 .inner
@@ -5002,44 +5817,22 @@ impl SeccompTrapPlatform {
             (vi.fp_dirty_to_stub, vi.fp)
         };
 
-        // Hot path: same vCPU, same space, FP untouched by warden -> zero syscalls, zero copies!
-        if current_owner == Some(vcpu) && !dirty {
+        // Hot path: same vCPU, same slot, FP untouched by warden -> zero syscalls, zero copies!
+        if run.fp_owner == Some(vcpu) && !dirty {
             return Ok(());
         }
 
-        // 1. If a DIFFERENT vCPU currently owns this stub's FPU, save its live FP state first.
-        if let Some(other_id) = current_owner
-            && other_id != vcpu
-        {
-            let saved = stub.rpc_get_fp_locked(inner)?;
-            inner.current_fp_owner = None;
-            if let Ok(other_vcpu) = self.get_vcpu(other_id) {
-                let mut ovi = other_vcpu
-                    .inner
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if ovi.live_space == Some(space) {
-                    if !ovi.fp_dirty_to_stub {
-                        ovi.fp = saved;
-                    }
-                    ovi.live_space = None;
-                }
-            }
-        }
-
-        // 2. Push `vcpu`'s FP state into this stub (overwriting `__reserved` cleanly).
-        if dirty || inner.current_fp_owner != Some(vcpu) {
-            stub.rpc_set_fp_locked(inner, &fp_to_load)?;
-        }
-
-        inner.current_fp_owner = Some(vcpu);
+        // A slot is rebound only after its previous vCPU was destroyed, so a foreign owner's
+        // state is discarded; `vcpu`'s state is pushed cleanly over `__reserved`.
+        stub.rpc_set_fp_locked(index, run, &fp_to_load)?;
+        run.fp_owner = Some(vcpu);
         let mut vi = vcpu_state
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         vi.fp = fp_to_load;
         vi.fp_dirty_to_stub = false;
-        vi.live_space = Some(space);
+        vi.live = Some((space, index));
         Ok(())
     }
 }
@@ -5054,6 +5847,17 @@ mod tests {
 
     /// Exact classic-BPF evaluator matching Linux `seccomp_run_filters` for `seccomp_data`.
     fn eval_bpf(prog: &[SockFilter], nr: u32, arch: u32, ip: u64, arg0: u64) -> u32 {
+        eval_bpf_args(prog, nr, arch, ip, arg0, 0)
+    }
+
+    fn eval_bpf_args(
+        prog: &[SockFilter],
+        nr: u32,
+        arch: u32,
+        ip: u64,
+        arg0: u64,
+        arg1: u64,
+    ) -> u32 {
         let mut acc: u32 = 0;
         let mut pc: usize = 0;
         let ip_lo = ip as u32;
@@ -5071,6 +5875,8 @@ mod tests {
                         SECCOMP_DATA_IP_HI => ip_hi,
                         SECCOMP_DATA_ARGS0_LO => arg0_lo,
                         SECCOMP_DATA_ARGS0_HI => arg0_hi,
+                        SECCOMP_DATA_ARGS1_LO => arg1 as u32,
+                        SECCOMP_DATA_ARGS1_HI => (arg1 >> 32) as u32,
                         other => panic!("unexpected BPF_LD_W_ABS offset {other}"),
                     };
                     pc += 1;
@@ -5190,6 +5996,10 @@ mod tests {
 
     #[test]
     fn drain_kick_loop_drains_multiple_queued_rt_kicks_in_one_rpc() {
+        use rvisor_kernel_arch::Arch;
+        use rvisor_kernel_arch::arm64::Arm64;
+        use rvisor_kernel_core::Host;
+
         let plat = SeccompTrapPlatform::new().expect("create SeccompTrapPlatform");
         let space = plat.new_address_space().expect("new_address_space");
         let vcpu = plat
@@ -5200,23 +6010,6 @@ mod tests {
             .expect("new_vcpu");
         let stub = plat.get_space(space).expect("get_space");
 
-        // Enqueue 3 real-time KICK_SIG (64) signals on the parked stub (Linux queues all 3
-        // without coalescing), then invoke `rpc_drain_kick_locked` ONCE.
-        for _ in 0..3 {
-            stub.send_signal(KICK_SIG).expect("send KICK_SIG");
-        }
-        {
-            let mut inner = stub
-                .rpc_lock
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            stub.rpc_drain_kick_locked(&mut inner)
-                .expect("rpc_drain_kick_locked");
-        }
-
-        // Now run a single guest `svc #0` (`SYS_GETPID`); if any of the 3 queued `KICK_SIG`
-        // instances survived `.Lst_arm64_cmd_drain_kick_loop`, `run()` would return `Exit::Kicked`!
-        use rvisor_kernel_core::Host;
         let host = crate::LinuxHost::with_registry(plat.registry());
         let mem = host.alloc_backing(4096).expect("alloc_backing");
         let code_va = 0x00d0_0000u64;
@@ -5238,11 +6031,28 @@ mod tests {
         )
         .expect("map code");
 
-        let mut regs =
-            <rvisor_kernel_arch::arm64::Arm64 as rvisor_kernel_arch::Arch>::init_user_regs(
-                code_va,
-                code_va + 4096,
-            );
+        // First run binds slot 0 and spawns its vCPU thread.
+        let mut regs = Arm64::init_user_regs(code_va, code_va + 4096);
+        assert_eq!(plat.run(vcpu, space, &mut regs), Ok(Exit::Syscall));
+        let slot = stub.slot_at(0).expect("slot 0 bound");
+
+        // Enqueue 3 real-time KICK_SIG (64) signals on the parked vCPU thread (Linux queues
+        // all 3 without coalescing), then invoke `rpc_drain_kick_locked` ONCE.
+        for _ in 0..3 {
+            slot.signal(KICK_SIG).expect("send KICK_SIG");
+        }
+        {
+            let mut run = slot
+                .run
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            stub.rpc_drain_kick_locked(slot.index, &mut run)
+                .expect("rpc_drain_kick_locked");
+        }
+
+        // If any of the 3 queued `KICK_SIG` instances survived `.Lst_arm64_cmd_drain_kick_loop`,
+        // `run()` would return `Exit::Kicked`!
+        let mut regs = Arm64::init_user_regs(code_va, code_va + 4096);
         assert_eq!(
             plat.run(vcpu, space, &mut regs),
             Ok(Exit::Syscall),
@@ -5366,6 +6176,128 @@ mod tests {
                     SECCOMP_RET_KILL_PROCESS,
                     "expected KILL_PROCESS for forbidden vCPU nr={forbidden} at ip={ip:#x}"
                 );
+            }
+            // Spawner-only: `clone` with exactly `CLONE_VCPU_FLAGS`,
+            // `prctl(PR_SET_PDEATHSIG, SIGKILL)` and `seccomp(SET_MODE_FILTER, 0)`.
+            let flags = CLONE_VCPU_FLAGS as u64;
+            assert_eq!(
+                eval_bpf(prog, 220, AUDIT_ARCH_AARCH64, ip, flags),
+                SECCOMP_RET_ALLOW
+            );
+            for bad in [
+                flags | (1 << 32),
+                flags | (sys::CLONE_THREAD | sys::CLONE_SIGHAND) as u64,
+                flags & !(sys::CLONE_VM as u64),
+                flags | SIGKILL as u64,
+                0x11,
+            ] {
+                assert_eq!(
+                    eval_bpf(prog, 220, AUDIT_ARCH_AARCH64, ip, bad),
+                    SECCOMP_RET_KILL_PROCESS,
+                    "clone flags {bad:#x} must be killed"
+                );
+            }
+            assert_eq!(
+                eval_bpf_args(prog, 167, AUDIT_ARCH_AARCH64, ip, 1, 9),
+                SECCOMP_RET_ALLOW
+            );
+            for (a0, a1) in [
+                (1u64, 0u64),
+                (1, 10),
+                (1, 9 | (1 << 32)),
+                (2, 9),
+                (22, 9),
+                (0, 0),
+            ] {
+                assert_eq!(
+                    eval_bpf_args(prog, 167, AUDIT_ARCH_AARCH64, ip, a0, a1),
+                    SECCOMP_RET_KILL_PROCESS,
+                    "prctl({a0:#x}, {a1:#x}) must be killed"
+                );
+            }
+            assert_eq!(
+                eval_bpf_args(prog, 277, AUDIT_ARCH_AARCH64, ip, 1, 0),
+                SECCOMP_RET_ALLOW
+            );
+            for (a0, a1) in [
+                (1u64, SECCOMP_FILTER_FLAG_NEW_LISTENER as u64),
+                (1, 1),
+                (1, 1 << 32),
+                (0, 0),
+                (2, 0),
+                (1 | (1 << 32), 0),
+            ] {
+                assert_eq!(
+                    eval_bpf_args(prog, 277, AUDIT_ARCH_AARCH64, ip, a0, a1),
+                    SECCOMP_RET_KILL_PROCESS,
+                    "seccomp({a0:#x}, {a1:#x}) must be killed"
+                );
+            }
+        }
+    }
+
+    /// Linux `seccomp_run_filters`: the lowest action wins across stacked filters.
+    fn eval_stack(progs: &[&[SockFilter]], nr: u32, ip: u64, arg0: u64, arg1: u64) -> u32 {
+        progs
+            .iter()
+            .map(|p| eval_bpf_args(p, nr, AUDIT_ARCH_AARCH64, ip, arg0, arg1))
+            .min_by_key(|&ret| (ret & 0xffff_0000) as i32)
+            .expect("at least one filter")
+    }
+
+    #[test]
+    fn noclone_filter_revokes_spawner_syscalls_and_defers_everything_else_to_vcpu_filter() {
+        let (_, _, vcpu_off, end_off) = stub_section_offsets();
+        let stub_base = STUB_RESERVED_START + (321u64 << STUB_BASE_STEP_SHIFT);
+        let (mut vf, vlen) = build_vcpu_bpf(0, vcpu_off as u32, end_off as u32);
+        vf[3].k = (stub_base >> 32) as u32;
+        vf[5].k = vf[5].k.wrapping_add(stub_base as u32);
+        vf[6].k = vf[6].k.wrapping_add(stub_base as u32);
+        let (nf, nlen) = build_noclone_bpf(stub_base, vcpu_off as u32, end_off as u32);
+        let vcpu = &vf[..vlen as usize];
+        let noclone = &nf[..nlen as usize];
+        let both = [noclone, vcpu];
+        let vcpu_start = stub_base + vcpu_off;
+        let vcpu_end = stub_base + end_off;
+        let flags = CLONE_VCPU_FLAGS as u64;
+
+        // Inside the vCPU window: clone, prctl and seccomp die on vCPU threads; the rest is
+        // unchanged.
+        for ip in [vcpu_start + 4, vcpu_end - 4] {
+            assert_eq!(
+                eval_stack(&both, 220, ip, flags, 0),
+                SECCOMP_RET_KILL_PROCESS
+            );
+            assert_eq!(eval_stack(&both, 167, ip, 1, 9), SECCOMP_RET_KILL_PROCESS);
+            assert_eq!(eval_stack(&both, 277, ip, 1, 0), SECCOMP_RET_KILL_PROCESS);
+            for &nr in VCPU_ALLOWED_SYSCALLS {
+                assert_eq!(eval_stack(&both, nr, ip, 0, 0), SECCOMP_RET_ALLOW);
+            }
+        }
+        // Outside the window the vCPU filter's action (including `TRAP | tag` and
+        // `USER_NOTIF`) must survive the stack untouched, for guest clone/seccomp too.
+        for ip in [
+            0x0040_0004u64,
+            vcpu_start,
+            vcpu_end,
+            stub_base + 16,
+            (vcpu_start + 8) | (0x01u64 << 56),
+            (vcpu_start + 8) ^ (1u64 << 32),
+        ] {
+            for nr in [172u32, 167, 220, 277] {
+                for x0 in [
+                    0u64,
+                    flags,
+                    (-514i64) as u64,
+                    0x0000_0000_FFFF_FDFC,
+                    0x0000_7EFD_FFFF_FDFE,
+                ] {
+                    assert_eq!(
+                        eval_stack(&both, nr, ip, x0, 0),
+                        eval_bpf(vcpu, nr, AUDIT_ARCH_AARCH64, ip, x0),
+                        "nr={nr} ip={ip:#x} x0={x0:#x}"
+                    );
+                }
             }
         }
     }
