@@ -33,3 +33,7 @@ workspace = true
 [[bench]]
 name = "platform_dispatch"
 harness = false
+
+[[bench]]
+name = "vdso_clock"
+harness = false
