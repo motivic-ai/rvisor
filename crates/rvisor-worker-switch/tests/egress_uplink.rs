@@ -28,7 +28,7 @@ use rvisor_worker_switch::{
     TransportMeta, UdpUpstreamResolver, build_ipv4_tcp_packet, build_tls_client_hello,
     parse_ip_packet, tcp_flags,
 };
-use support::{EAGAIN, WAIT, World, wait_until};
+use support::{EAGAIN, REGION, WAIT, World, wait_until};
 
 /// What the sandbox dials to reach this host's loopback.
 const DIALLED: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 10);
@@ -702,10 +702,16 @@ fn an_idle_uplink_does_not_wake() {
 
     // An established connection with nothing to say: the loop waits on its sockets.
     thread::sleep(Duration::from_millis(300));
-    let before = world.stats().loop_passes;
+    let (before, switch_before) = (world.stats().loop_passes, world.switch.stats().loop_passes);
     thread::sleep(Duration::from_millis(1000));
     let passes = world.stats().loop_passes - before;
-    assert!(passes <= 2, "{passes} loop passes in an idle second");
+    assert!(passes <= 2, "{passes} uplink loop passes in an idle second");
+    // The switch's own loop (`Switch::run`) sleeps as well, with an uplink attached.
+    let switch_passes = world.switch.stats().loop_passes - switch_before;
+    assert!(
+        switch_passes <= 2,
+        "{switch_passes} switch loop passes in an idle second"
+    );
 }
 
 /// Unread bytes in the receive queue of the loopback TCP socket `local` -> `remote`, from
@@ -1000,6 +1006,35 @@ fn an_expired_lease_resets_the_sandboxs_host_connections() {
     // The next frame towards the fenced sandbox tells the uplink it is gone.
     conn.write_all(b"anyone there?").unwrap();
     wait_until("the uplink to drop the fenced sandbox", || {
+        world.stats().tcp_open == 0
+    });
+    conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut buf = [0u8; 1];
+    let err = conn.read(&mut buf).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::ConnectionReset);
+}
+
+#[test]
+fn moving_a_sandbox_out_resets_its_host_connections() {
+    let world = loopback_world();
+    let sandbox = world.sandbox(allow_dialled());
+    let (listener, port) = host_listener();
+
+    let _sock = sandbox.connect(dialled(port));
+    let mut conn = accept(&listener);
+    let consumed = sandbox.pump.rx_consumer_idx();
+    world
+        .switch
+        .begin_move_out(
+            sandbox.job_id,
+            consumed,
+            2,
+            "127.0.0.1:9".parse().unwrap(),
+            REGION,
+            rvisor_protocol::PlacementEpoch(2),
+        )
+        .unwrap();
+    wait_until("the uplink to drop the moved sandbox", || {
         world.stats().tcp_open == 0
     });
     conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();

@@ -5,7 +5,7 @@
 #![allow(dead_code)]
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -307,22 +307,14 @@ impl Sandbox {
 pub struct World {
     pub switch: Arc<Switch>,
     pub uplink: Arc<HostSocketUplink>,
-    stop: Arc<AtomicBool>,
     switch_loop: Option<JoinHandle<()>>,
     next_sequence: AtomicU64,
 }
 
 impl World {
+    /// A switch driven by [`Switch::run`], as the worker drives it: one epoll set, blocking
+    /// when idle.
     pub fn new(uplink: HostUplinkConfig, upstream: Arc<dyn UpstreamResolver>) -> Self {
-        Self::with_switch_idle(uplink, upstream, Some(Duration::from_micros(200)))
-    }
-
-    /// `idle` is how long the switch loop sleeps after a pass that moved nothing; `None` yields.
-    pub fn with_switch_idle(
-        uplink: HostUplinkConfig,
-        upstream: Arc<dyn UpstreamResolver>,
-        idle: Option<Duration>,
-    ) -> Self {
         let transport = Arc::new(UdpTunnelTransport::bind("127.0.0.1:0".parse().unwrap()).unwrap());
         let switch = Arc::new(
             Switch::new(
@@ -337,25 +329,14 @@ impl World {
             .unwrap(),
         );
         let uplink = HostSocketUplink::attach(&switch, uplink).unwrap();
-        let stop = Arc::new(AtomicBool::new(false));
-        let (sw, stop_bg) = (Arc::clone(&switch), Arc::clone(&stop));
+        let sw = Arc::clone(&switch);
         let switch_loop = thread::Builder::new()
             .name("switch-loop".to_owned())
-            .spawn(move || {
-                while !stop_bg.load(Ordering::Acquire) {
-                    if sw.poll_once() == 0 {
-                        match idle {
-                            Some(d) => thread::sleep(d),
-                            None => thread::yield_now(),
-                        }
-                    }
-                }
-            })
+            .spawn(move || sw.run())
             .unwrap();
         Self {
             switch,
             uplink,
-            stop,
             switch_loop: Some(switch_loop),
             next_sequence: AtomicU64::new(1),
         }
@@ -423,7 +404,7 @@ impl World {
 
 impl Drop for World {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
+        self.switch.stop();
         if let Some(h) = self.switch_loop.take() {
             let _ = h.join();
         }

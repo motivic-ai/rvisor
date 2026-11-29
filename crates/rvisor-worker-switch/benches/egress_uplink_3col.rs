@@ -8,7 +8,8 @@
 //!   `10.200.0.1` over a veth pair (mtu 1500), inside `unshare -Urn`.
 //! - `runsc --platform=systrap --network=sandbox`: the same client binary inside gVisor in that
 //!   peer namespace, reaching the server over the same veth.
-//! - rvisor: a guest-side `NetStack` behind its shared-memory NIC, the `Switch`, and the
+//! - rvisor: a guest-side `NetStack` behind its shared-memory NIC, the `Switch` (driven by
+//!   `Switch::run`, one epoll set), and the
 //!   host-socket uplink, which connects to the server on `127.0.0.1`. The guest is driven
 //!   in-process (no warden, no syscall platform) and polls instead of blocking.
 //!
@@ -658,13 +659,12 @@ fn run() {
     thread::spawn(move || serve(listener));
     let loopback = StdSocketAddr::from((Ipv4Addr::LOCALHOST, port));
 
-    let world = World::with_switch_idle(
+    let world = World::new(
         HostUplinkConfig {
             redirects: vec![(IpAddr::V4(DIALLED), IpAddr::V4(Ipv4Addr::LOCALHOST))],
             ..HostUplinkConfig::default()
         },
         Arc::new(MockUpstreamResolver::new()),
-        None,
     );
     let sandbox =
         world.sandbox_with_ports(EgressPolicy::allow_cidrs([IpCidr::v4(DIALLED, 32)]), 16_384);
