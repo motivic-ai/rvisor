@@ -7,28 +7,35 @@
 //!
 //! Not scoped: the file is a transparent pipe to whatever the socket serves. Frame headers are
 //! not parsed on this path (so not even the server-to-server opcode range is refused here), and
-//! a guest can send any `RVDT` opcode, `ListObjects`,
-//! `DeleteObject` and the server-to-server sync opcodes included, to any namespace. Before
-//! [`DataFile::install`] is wired into a warden that runs untrusted guests, the endpoint behind
-//! the socket must be per-sandbox and scoped (namespace pinned, opcode allowlist). That is a
-//! tracked roadmap step, not done here.
+//! a guest can send any `RVDT` opcode, `ListObjects`, `DeleteObject` and the server-to-server
+//! sync opcodes included, to any namespace. Before [`DataFile::install`] is wired into a warden
+//! that runs untrusted guests, the endpoint behind the socket must be per-sandbox and scoped
+//! (namespace pinned, opcode allowlist). That is a tracked roadmap step, not done here.
 //!
 //! No call waits in the host. The socket is non-blocking; `read` and `write` return `EAGAIN`
 //! when it is not ready, and the syscall layer then parks the task on the description's wait
 //! queue ([`FileOps::wait_queues`]) the way it does for a pipe: offline for quiescence and
 //! interruptible by a signal. One `data-file-wake` thread per [`DataFile`] waits on every
 //! connection (edge-triggered) and notifies that queue, which serves `poll`, `select` and
-//! `epoll` as well. A read that takes the last queued byte clears `POLLIN`; when it filled the
-//! caller's buffer, the connection is re-armed so the wake thread reports any bytes left.
+//! `epoll` as well.
 //!
-//! A blocking `write` completes: the tail the socket does not take is kept (up to
-//! [`MAX_WRITE`], the syscall layer's per-call cap) and sent by the wake thread, and `POLLOUT`
-//! stays clear until it is. A non-blocking `write` may return a short count, as on a socket.
+//! Reads go through a per-connection buffer of [`RX_BUF`] bytes, filled from the socket under
+//! the connection's lock (by the wake thread on an edge, by a read or a readiness query that
+//! finds it empty), until the socket would block or the buffer is full. `POLLIN` is "the buffer
+//! holds bytes, or the socket reached EOF or an error": a state of the buffer, never a cached
+//! edge, so it is exact by construction. A stale edge only makes the wake thread try a fill
+//! that finds nothing.
+//!
+//! A write sends what the socket takes and returns that count; nothing is kept in the host. A
+//! blocking `write` larger than the room in the socket therefore returns a short count where
+//! Linux would block until it is all sent: `FileOps` has no hook to park the caller between
+//! partial writes, and keeping the tail would hold guest bytes in host memory that `close`
+//! could lose. Callers loop, as `write_all` does.
 //!
 //! `open(2)` makes the connection ([`FileOps::on_open`]), so a dead server fails the open
 //! (`ENOENT`, `ECONNREFUSED`, or `EAGAIN` when its accept backlog is full). At most
 //! [`MAX_CONNS`] descriptions per [`DataFile`] hold a connection; the next open fails with
-//! `ENFILE`.
+//! `ENFILE`. Host memory per connection is the receive buffer.
 //!
 //! Host writes use `write(2)`, which std and mio give no `MSG_NOSIGNAL` for. `SIGPIPE` cannot
 //! fire: Rust's runtime sets it to `SIG_IGN` before `main`, and nothing in the warden restores
@@ -40,11 +47,11 @@
 //!
 //! Limits:
 //! - A parked reader is woken through the wake thread, one host thread hop more than a thread
-//!   sleeping in `recv` itself.
-//! - Between a read that fills the caller's buffer and the wake thread's report, `poll` can miss
-//!   bytes still queued; a waiting `poll` or `read` is woken by that report.
-//! - After a blocking write was cut short and its tail kept, `POLLOUT` waits for the tail. A
-//!   write that the socket takes whole leaves `POLLOUT` set, even if it filled the buffer.
+//!   sleeping in `recv` itself, and reply bytes are copied once more, through the buffer.
+//! - `POLLOUT` is still a cached edge: a write that fills the socket clears it, but a writable
+//!   edge the wake thread handles after that write sets it again, and the next write then
+//!   returns `EAGAIN`. Telling free room in the socket without writing needs `SIOCOUTQ`, which
+//!   safe std and mio do not offer.
 
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
@@ -72,8 +79,8 @@ pub const DATA_FILE_PATH: &[u8] = b"/run/rvisor/data";
 pub const DATA_FILE_KIND: FileKind = FileKind(FileKind::CUSTOM_BASE + 24);
 /// Open descriptions per [`DataFile`] that may hold a host connection.
 pub const MAX_CONNS: usize = 64;
-/// Bytes of one blocking write the file keeps when the socket does not take them.
-pub const MAX_WRITE: usize = 4 << 20;
+/// Receive buffer per connection.
+pub const RX_BUF: usize = 64 << 10;
 
 const NODE_NAME: &[u8] = b"data";
 /// Major 240 is the first of Linux's local/experimental character majors.
@@ -86,69 +93,101 @@ const FAILED: PollEvents =
 
 struct State {
     stream: UnixStream,
+    /// `OUT`, `RDHUP`, `HUP`, `ERR` as last reported; `IN` only once the file has failed.
     ready: PollEvents,
-    /// Tail of a blocking write the socket did not take; the wake thread sends it.
-    unsent: Vec<u8>,
+    rx: Box<[u8]>,
+    start: usize,
+    end: usize,
+    /// The last fill stopped at `WouldBlock`, so anything newer raises an edge.
+    drained: bool,
+    eof: bool,
+    rx_err: Option<Errno>,
+}
+
+impl State {
+    fn readable(&self) -> bool {
+        self.start < self.end || self.eof || self.rx_err.is_some()
+    }
+
+    fn events(&self) -> PollEvents {
+        if self.readable() {
+            self.ready | PollEvents::IN
+        } else {
+            self.ready
+        }
+    }
+
+    /// Move what the socket holds into the buffer, until it would block or the buffer is full.
+    fn fill(&mut self) {
+        if self.start == self.end {
+            (self.start, self.end) = (0, 0);
+        } else if self.end == self.rx.len() {
+            self.rx.copy_within(self.start..self.end, 0);
+            (self.start, self.end) = (0, self.end - self.start);
+        }
+        self.drained = false;
+        while self.end < self.rx.len() && !self.eof && self.rx_err.is_none() {
+            match self.stream.read(&mut self.rx[self.end..]) {
+                Ok(0) => self.eof = true,
+                Ok(n) => self.end += n,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    self.drained = true;
+                    return;
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => self.rx_err = Some(errno(&e)),
+            }
+        }
+    }
 }
 
 struct Conn {
-    id: u64,
     queue: Handle<WaitQueue>,
     state: Mutex<State>,
 }
 
 impl Conn {
-    /// The host calls run under this lock, so the wake thread cannot set a bit between a call
-    /// finding the socket not ready and the bit being cleared.
+    /// Every host call on the socket runs under this lock.
     fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn read(&self, buf: &mut [u8], registry: &Registry) -> Result<usize, Errno> {
+    fn read(&self, buf: &mut [u8]) -> Result<usize, Errno> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
         let mut st = self.state();
-        match st.stream.read(buf) {
+        if st.start == st.end {
+            st.fill();
+        }
+        if st.start < st.end {
+            let n = buf.len().min(st.end - st.start);
+            buf[..n].copy_from_slice(&st.rx[st.start..st.start + n]);
+            st.start += n;
+            if !st.drained && st.start == st.end {
+                st.fill();
+            }
+            return Ok(n);
+        }
+        if let Some(e) = st.rx_err.take() {
+            st.eof = true;
+            return Err(e);
+        }
+        if st.eof {
+            return Ok(0);
+        }
+        Err(Errno::EAGAIN)
+    }
+
+    fn write(&self, data: &[u8]) -> Result<usize, Errno> {
+        let mut st = self.state();
+        match st.stream.write(data) {
             Ok(n) => {
-                if n > 0 && !st.ready.contains(PollEvents::RDHUP) {
-                    st.ready.0 &= !PollEvents::IN.0;
-                    // A full buffer may have left bytes behind, and they raise no new edge:
-                    // re-registering makes epoll report what is still queued.
-                    let token = Token(self.id as usize);
-                    if n == buf.len()
-                        && registry
-                            .reregister(&mut st.stream, token, INTEREST)
-                            .is_err()
-                    {
-                        st.ready |= PollEvents::IN;
-                    }
+                if n < data.len() {
+                    st.ready.0 &= !PollEvents::OUT.0;
                 }
                 Ok(n)
             }
-            Err(e) => {
-                if e.kind() == io::ErrorKind::WouldBlock {
-                    st.ready.0 &= !PollEvents::IN.0;
-                }
-                Err(errno(&e))
-            }
-        }
-    }
-
-    fn write(&self, data: &[u8], blocking: bool) -> Result<usize, Errno> {
-        let mut st = self.state();
-        if !st.unsent.is_empty() {
-            st.ready.0 &= !PollEvents::OUT.0;
-            return Err(Errno::EAGAIN);
-        }
-        match st.stream.write(data) {
-            Ok(n) if n < data.len() => {
-                st.ready.0 &= !PollEvents::OUT.0;
-                if !blocking {
-                    return Ok(n);
-                }
-                let kept = (data.len() - n).min(MAX_WRITE);
-                st.unsent.extend_from_slice(&data[n..n + kept]);
-                Ok(n + kept)
-            }
-            Ok(n) => Ok(n),
             Err(e) => {
                 if e.kind() == io::ErrorKind::WouldBlock {
                     st.ready.0 &= !PollEvents::OUT.0;
@@ -158,23 +197,12 @@ impl Conn {
         }
     }
 
-    /// Send the kept tail; true once nothing is left. On an error the tail is dropped and the
-    /// next write meets the error itself.
-    fn flush(&self, st: &mut State) -> bool {
-        while !st.unsent.is_empty() {
-            let State { stream, unsent, .. } = &mut *st;
-            match stream.write(unsent) {
-                Ok(0) => return false,
-                Ok(n) => {
-                    unsent.drain(..n);
-                }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return false,
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                Err(_) => break,
-            }
+    fn readiness(&self) -> PollEvents {
+        let mut st = self.state();
+        if !st.readable() {
+            st.fill();
         }
-        st.unsent = Vec::new();
-        true
+        st.events()
     }
 }
 
@@ -240,9 +268,6 @@ impl Shared {
 
 fn guest_events(event: &mio::event::Event) -> PollEvents {
     let mut ev = PollEvents::EMPTY;
-    if event.is_readable() || event.is_read_closed() {
-        ev |= PollEvents::IN;
-    }
     if event.is_read_closed() {
         ev |= PollEvents::RDHUP;
     }
@@ -282,10 +307,13 @@ fn wake_loop(mut poll: Poll, shared: &Shared, domain: &Arc<QuiescenceDomain>) {
             let mut ev = guest_events(event);
             {
                 let mut st = conn.state();
-                if ev.contains(PollEvents::OUT) && !conn.flush(&mut st) {
-                    ev.0 &= !PollEvents::OUT.0;
-                }
                 st.ready |= ev;
+                if event.is_readable() || event.is_read_closed() || event.is_error() {
+                    st.fill();
+                    if st.readable() {
+                        ev |= PollEvents::IN;
+                    }
+                }
             }
             if ev != PollEvents::EMPTY {
                 shared.notify(&conn, ev, &thread);
@@ -396,19 +424,18 @@ impl FileOps for DataFile {
         if !ctx.flags.is_readable() {
             return Err(Errno::EBADF);
         }
-        self.conn(ctx)?.read(buf, &self.registry)
+        self.conn(ctx)?.read(buf)
     }
 
     fn write(&self, ctx: &FileOpContext<'_>, data: &[u8]) -> Result<usize, Errno> {
         if !ctx.flags.is_writable() {
             return Err(Errno::EBADF);
         }
-        let blocking = !ctx.flags.contains(OpenFlags::NONBLOCK);
-        self.conn(ctx)?.write(data, blocking)
+        self.conn(ctx)?.write(data)
     }
 
     fn poll_readiness(&self, ctx: &FileOpContext<'_>) -> PollEvents {
-        self.conn(ctx).map_or(FAILED, |c| c.state().ready)
+        self.conn(ctx).map_or(FAILED, |c| c.readiness())
     }
 
     fn wait_queues(&self, ctx: &FileOpContext<'_>) -> Vec<Handle<WaitQueue>> {
@@ -453,12 +480,16 @@ impl FileOps for DataFile {
             return Err(errno(&e));
         }
         let conn = Conn {
-            id,
             queue,
             state: Mutex::new(State {
                 stream,
                 ready: PollEvents::OUT,
-                unsent: Vec::new(),
+                rx: vec![0u8; RX_BUF].into_boxed_slice(),
+                start: 0,
+                end: 0,
+                drained: false,
+                eof: false,
+                rx_err: None,
             }),
         };
         conns.insert(id, Arc::new(conn));

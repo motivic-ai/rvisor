@@ -22,7 +22,7 @@ use rvisor_kernel_fs::{
 use rvisor_kernel_platform::{BackingRegistry, LinuxHost};
 use rvisor_kernel_table::{Handle, PrivateOwner, QuiescenceDomain, RegisteredThread};
 use rvisor_kernel_task::{ClockId, Deadline, TaskHandleSet, TaskTables};
-use rvisor_warden_data::{DATA_FILE_DIR, DATA_FILE_PATH, DataFile, MAX_CONNS};
+use rvisor_warden_data::{DATA_FILE_DIR, DATA_FILE_PATH, DataFile, MAX_CONNS, RX_BUF};
 
 const ECONNREFUSED: Errno = Errno(111);
 const ECONNRESET: Errno = Errno(104);
@@ -124,10 +124,18 @@ impl Env {
         }
     }
 
-    /// Whether reclamation still moves: with a thread asleep online it stops after one step.
+    /// Whether reclamation still moves within [`WAIT`]: with a thread asleep online it stops
+    /// after one step. A waiter is online for a moment after it is marked as waiting.
     fn epoch_advances(&mut self) -> bool {
         let first = self.thread.quiesce_and_advance();
-        (0..3).map(|_| self.thread.quiesce_and_advance()).last() > Some(first)
+        let deadline = Instant::now() + WAIT;
+        while Instant::now() < deadline {
+            if self.thread.quiesce_and_advance() > first + 1 {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        false
     }
 }
 
@@ -328,24 +336,113 @@ fn nonblocking_write_is_short_then_eagain_while_the_server_does_not_read() {
 }
 
 #[test]
-fn blocking_write_completes_and_the_tail_reaches_the_server() {
+fn blocking_write_returns_what_the_socket_took_and_close_loses_none_of_it() {
     let dir = TempDir::new();
     let path = dir.0.join("data.sock");
     let listener = UnixListener::bind(&path).unwrap();
     let env = Env::new(&path);
     let fd = env.open();
+    let mut server = accept(&listener);
 
     let data: Vec<u8> = (0..4u32 << 20).map(|i| (i % 251) as u8).collect();
-    assert_eq!(env.write(fd, &data), Ok(data.len()));
-    assert_eq!(env.write(fd, b"x"), Err(Errno::EAGAIN));
-    assert!(!env.ready(fd).contains(PollEvents::OUT));
+    let n = env.write(fd, &data).unwrap();
+    assert!(0 < n && n < data.len(), "{n}");
+    env.vfs.close(&env.thread, &env.fds, fd).unwrap();
 
+    let mut got = Vec::new();
+    server.read_to_end(&mut got).unwrap();
+    assert_eq!(got.len(), n);
+    assert!(got == data[..n], "server got different bytes");
+}
+
+fn rss_bytes() -> usize {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap();
+    let line = status.lines().find(|l| l.starts_with("VmRSS:")).unwrap();
+    let kb: usize = line.split_whitespace().nth(1).unwrap().parse().unwrap();
+    kb * 1024
+}
+
+#[test]
+fn host_memory_per_connection_stays_bounded_when_the_server_never_reads() {
+    let dir = TempDir::new();
+    let path = dir.0.join("data.sock");
+    let listener = UnixListener::bind(&path).unwrap();
+    let env = Env::new(&path);
+    let data = vec![7u8; 4 << 20];
+    let before = rss_bytes();
+    let mut held = Vec::new();
+    for _ in 0..MAX_CONNS {
+        let fd = env.open();
+        held.push(accept(&listener));
+        let n = env.write(fd, &data).unwrap();
+        assert!(n < data.len(), "{n}");
+    }
+    let grown = rss_bytes().saturating_sub(before);
+    let bound = MAX_CONNS * RX_BUF + (16 << 20);
+    assert!(grown < bound, "RSS grew {grown} B, bound {bound} B");
+}
+
+/// The reviewer's race: the reader drains a reply before the wake thread has handled the edge
+/// the reply raised. `POLLIN` must not be left set, and a timed `poll` after a drain must wait.
+#[test]
+fn a_drain_that_beats_the_wake_thread_leaves_no_stale_pollin() {
+    let dir = TempDir::new();
+    let path = dir.0.join("data.sock");
+    let listener = UnixListener::bind(&path).unwrap();
+    let env = Env::new(&path);
+    let fd = env.open();
     let mut server = accept(&listener);
-    let mut got = vec![0u8; data.len()];
-    server.read_exact(&mut got).unwrap();
-    assert!(got == data, "server got different bytes");
-    env.wait_ready(fd, PollEvents::OUT);
-    assert_eq!(env.write(fd, b"x"), Ok(1));
+
+    let (go_tx, go_rx) = mpsc::channel::<()>();
+    let (out_tx, out_rx) = mpsc::channel();
+    let (domain, tasks) = (Arc::clone(&env.domain), Arc::clone(&env.tasks));
+    let (vfs, fds) = (Arc::clone(&env.vfs), Arc::clone(&env.fds));
+    let poller = thread::spawn(move || {
+        let mut reg = domain.register();
+        let spawned = tasks
+            .spawn_init_process(&reg, TaskHandleSet::default())
+            .unwrap();
+        while go_rx.recv().is_ok() {
+            let mut pfds = poll_in(fd);
+            let out = vfs.poll_fds(
+                &fds,
+                &mut pfds,
+                Some(after_ms(30)),
+                &spawned.owner,
+                &mut reg,
+            );
+            out_tx.send(out).unwrap();
+        }
+        tasks.exit_task(spawned.owner, 0, &reg);
+    });
+
+    let mut buf = [0u8; 64];
+    let mut stale = 0;
+    for i in 0..2000 {
+        server.write_all(b"pong").unwrap();
+        let deadline = Instant::now() + WAIT;
+        loop {
+            match env.read(fd, &mut buf) {
+                Ok(4) => break,
+                Err(Errno::EAGAIN) => assert!(Instant::now() < deadline, "reply never came"),
+                other => panic!("{other:?}"),
+            }
+        }
+        thread::sleep(Duration::from_millis(2));
+        if env.ready(fd).contains(PollEvents::IN) {
+            stale += 1;
+        }
+        if i % 200 == 0 {
+            go_tx.send(()).unwrap();
+            assert_eq!(
+                out_rx.recv_timeout(WAIT).unwrap(),
+                Ok(PollOutcome::TimedOut)
+            );
+        }
+    }
+    drop(go_tx);
+    join(poller);
+    assert_eq!(stale, 0, "POLLIN left set with nothing queued");
 }
 
 #[test]

@@ -32,9 +32,7 @@ pub use guardian::{
     BreachCallback, DeadlineBreachEvent, HeldLeaseRecord, LeaseGuardian, LeaseKind,
     LeaseWatchdogHandle, LocalLeaseStatus,
 };
-pub use guest_file::{
-    DATA_FILE_DIR, DATA_FILE_KIND, DATA_FILE_PATH, DataFile, MAX_CONNS, MAX_WRITE,
-};
+pub use guest_file::{DATA_FILE_DIR, DATA_FILE_KIND, DATA_FILE_PATH, DataFile, MAX_CONNS, RX_BUF};
 pub use proto::{
     DEFAULT_WARDEN_SPIN_ITERS, FrameHeader, MAX_BATCH_ITEMS, MAX_NAME_LEN,
     MIN_WORKER_DATA_PROTO_VERSION, QueueDelivery, RVDR_HEADER_LEN, RingEntry, SeekTarget,
