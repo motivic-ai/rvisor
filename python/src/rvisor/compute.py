@@ -196,6 +196,8 @@ def _parse_cron_field(
             start = int(base)
             if start < lo or start > max_input:
                 raise ValueError(f"cron {field_name} value out of bounds [{lo}..{max_input}]: {part!r}")
+            if allow_sunday_7 and start == 7 and "/" in part:
+                start = 0
             end = hi if "/" in part else start
 
         for v in range(start, end + 1, step):
@@ -279,8 +281,8 @@ class Cron:
         """Return the next matching UTC Unix timestamp (integer seconds, minute-aligned) strictly after `unix_ts`."""
         base_min = (int(math.floor(unix_ts)) // 60 + 1) * 60
         cur = _dt.datetime.fromtimestamp(base_min, tz=_dt.timezone.utc)
-        # Search up to 4 years (covers leap-day Feb 29 schedules) by jumping months/days/hours cleanly.
-        limit = cur + _dt.timedelta(days=366 * 4 + 2)
+        # Search up to 8 years (covers Feb 29 even across non-leap century boundaries like 2096 -> 2104).
+        limit = cur + _dt.timedelta(days=366 * 8 + 2)
         while cur <= limit:
             if cur.month not in self._months:
                 ny = cur.year + (1 if cur.month == 12 else 0)
@@ -305,7 +307,7 @@ class Cron:
                 cur = cur + _dt.timedelta(minutes=1)
                 continue
             return int(cur.timestamp())
-        raise ValueError(f"Cron expression {self.expr!r} has no matching fire time within 4 years")
+        raise ValueError(f"Cron expression {self.expr!r} has no matching fire time within 8 years")
 
     @staticmethod
     def firing_id(schedule_key: str, scheduled_unix_sec: int) -> str:
@@ -747,17 +749,18 @@ class FunctionHandle:
 
         self._lock = threading.Lock()
         self._queues: dict[tuple[int, int], Queue] = {}
-        self._worker_stop: threading.Event | None = None
-        self._worker_threads: list[threading.Thread] = []
-        self._worker_client_key: tuple[int, int] | None = None
+        self._workers: dict[tuple[int, int], tuple[threading.Event, list[threading.Thread]]] = {}
 
     def _queue_name(self) -> str | None:
         if self.ephemeral:
             return None
         return f"fnq:{self.qualified_name}"
 
-    def _get_queue(self, data_client: DataClient | None = None) -> tuple[Queue, DataClient]:
-        dc = data_client if data_client is not None else get_default_data_client()
+    def _get_queue(
+        self,
+        data_client: DataClient | None = None,
+    ) -> tuple[Queue, DataClient, tuple[int, int]]:
+        dc = data_client if data_client is not None else get_default_data_client(app=self._app)
         frame = _get_active_app_frame()
         frame_key = id(frame) if (frame is not None and (self._app is None or frame.app is self._app)) else 0
         key = (id(dc), frame_key)
@@ -774,56 +777,63 @@ class FunctionHandle:
                 self._queues[key] = q
                 if frame is not None and (self._app is None or frame.app is self._app):
                     def _cleanup_queue(cache_key: tuple[int, int] = key) -> None:
-                        self.stop_worker()
+                        self.stop_worker(_cache_key=cache_key)
                         with self._lock:
                             self._queues.pop(cache_key, None)
 
                     frame.register_cleanup(_cleanup_queue)
-            return q, dc
+            return q, dc, key
 
-    def _ensure_auto_worker(self, q: Queue, dc: DataClient) -> None:
+    def _ensure_auto_worker(self, q: Queue, dc: DataClient, cache_key: tuple[int, int]) -> None:
         if not self._auto_worker:
             return
-        key = (id(dc), q.object_id)
         with self._lock:
-            if self._worker_stop is not None and not self._worker_stop.is_set() and self._worker_client_key == key:
+            existing = self._workers.get(cache_key)
+            if existing is not None and not existing[0].is_set():
                 return
-        self.stop_worker()
-        stop_ev = threading.Event()
-        threads: list[threading.Thread] = []
-        for idx in range(self._worker_concurrency):
-            t = threading.Thread(
-                target=self._worker_loop,
-                args=(q, dc, stop_ev),
-                name=f"rvisor-fn-{self.name}-{idx}",
-                daemon=True,
-            )
-            t.start()
-            threads.append(t)
-        with self._lock:
-            self._worker_stop = stop_ev
-            self._worker_threads = threads
-            self._worker_client_key = key
-
-    def stop_worker(self) -> None:
-        """Stop any local auto-worker threads cleanly and join them."""
-        with self._lock:
-            stop_ev = self._worker_stop
-            threads = list(self._worker_threads)
-            self._worker_stop = None
-            self._worker_threads.clear()
-            self._worker_client_key = None
-        if stop_ev is not None:
-            stop_ev.set()
+            stop_ev = threading.Event()
+            threads: list[threading.Thread] = []
+            for idx in range(self._worker_concurrency):
+                t = threading.Thread(
+                    target=self._worker_loop,
+                    args=(q, dc, stop_ev),
+                    name=f"rvisor-fn-{self.name}-{idx}",
+                    daemon=True,
+                )
+                threads.append(t)
+            self._workers[cache_key] = (stop_ev, threads)
         for t in threads:
-            if t is not threading.current_thread():
-                t.join(timeout=2.0)
+            t.start()
+
+    def stop_worker(self, *, _cache_key: tuple[int, int] | None = None) -> None:
+        """Stop local auto-worker threads (for one frame key or all keys) and join them."""
+        pools: list[tuple[threading.Event, list[threading.Thread]]] = []
+        with self._lock:
+            if _cache_key is not None:
+                entry = self._workers.pop(_cache_key, None)
+                if entry is not None:
+                    pools.append(entry)
+            else:
+                pools.extend(self._workers.values())
+                self._workers.clear()
+        for stop_ev, _ in pools:
+            stop_ev.set()
+        for _, threads in pools:
+            for t in threads:
+                if t is not threading.current_thread():
+                    t.join(timeout=2.0)
 
     def _execute_envelope(self, raw_env: bytes, dc: DataClient) -> None:
-        env = pickle.loads(raw_env)
-        future_oid: int = env["future_oid"]
-        write_token: int = env["write_token"]
-        args_bytes: bytes = env["args_bytes"]
+        try:
+            env = pickle.loads(raw_env)
+            future_oid: int = env["future_oid"]
+            write_token: int = env["write_token"]
+            args_bytes: bytes = env["args_bytes"]
+        except BaseException as exc:
+            if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+                raise
+            # Malformed queue envelope: ignore safely without killing the worker thread.
+            return
         ctrl = FutureControl(
             client=dc,
             object_id=future_oid,
@@ -872,7 +882,7 @@ class FunctionHandle:
         data_client: DataClient | None = None,
     ) -> bool:
         """Pull and execute at most one queued invocation from `rvisor-infra-data`."""
-        q, dc = self._get_queue(data_client=data_client)
+        q, dc, _ = self._get_queue(data_client=data_client)
         msg = q.get(timeout=timeout, visibility_timeout=30.0)
         if msg is None:
             return False
@@ -892,7 +902,7 @@ class FunctionHandle:
         """Run `concurrency` worker threads draining this function's real `rvisor.Queue`."""
         if concurrency < 1:
             raise ValueError(f"concurrency must be >= 1, got {concurrency}")
-        q, dc = self._get_queue(data_client=data_client)
+        q, dc, _ = self._get_queue(data_client=data_client)
         stop_ev = threading.Event()
         threads: list[threading.Thread] = []
         for idx in range(concurrency):
@@ -925,7 +935,7 @@ class FunctionHandle:
             within=self.within if _within is None else _within,
         )
         args_bytes = _encode_call_args(args, kwargs, self.serialize)
-        q, dc = self._get_queue(data_client=_data_client)
+        q, dc, cache_key = self._get_queue(data_client=_data_client)
         f_kwargs: dict[str, Any] = {"codec": "bytes", "data_client": dc}
         if self._app is not None:
             f_kwargs["app"] = self._app
@@ -946,7 +956,7 @@ class FunctionHandle:
             protocol=pickle.HIGHEST_PROTOCOL,
         )
         q.put(envelope)
-        self._ensure_auto_worker(q, dc)
+        self._ensure_auto_worker(q, dc, cache_key)
         return FunctionCall(
             call_id=call_id,
             future_handle=handle,
@@ -1167,11 +1177,17 @@ def _decode_run_status(raw: bytes) -> WorkflowRunStatus:
     )
 
 
-class _ActiveWorkflowContext:
-    """Thread-safe execution context bound to a running `WorkflowRun`."""
+_STEP_ERR_PAUSED = 1001
+_STEP_ERR_CANCELLED = 1002
+_CRON_LATEST_KEY = "__latest_cron_run_id__"
 
-    def __init__(self, run: WorkflowRun) -> None:
+
+class _ActiveWorkflowContext:
+    """Thread-safe execution context bound to a running `WorkflowRun` attempt."""
+
+    def __init__(self, run: WorkflowRun, *, attempt: int) -> None:
         self.run = run
+        self.attempt = int(attempt)
         self._lock = threading.Lock()
         self._step_counters: dict[str, int] = {}
 
@@ -1201,7 +1217,14 @@ class StepCall:
         self._serialize = _validate_serialize(serialize)
 
     def get(self, *, timeout: float | None = 30.0) -> Any:
-        raw = self.future.get(timeout=timeout)
+        try:
+            raw = self.future.get(timeout=timeout)
+        except FutureError as exc:
+            if exc.error_code == _STEP_ERR_PAUSED:
+                raise _WorkflowPausedSignal() from None
+            if exc.error_code == _STEP_ERR_CANCELLED:
+                raise _WorkflowCancelledSignal() from None
+            raise
         return _decode_result_value(raw, self._serialize)
 
     def done(self) -> bool:
@@ -1209,7 +1232,14 @@ class StepCall:
 
     def __await__(self) -> Any:
         async def _wait() -> Any:
-            raw = await self.future
+            try:
+                raw = await self.future
+            except FutureError as exc:
+                if exc.error_code == _STEP_ERR_PAUSED:
+                    raise _WorkflowPausedSignal() from None
+                if exc.error_code == _STEP_ERR_CANCELLED:
+                    raise _WorkflowCancelledSignal() from None
+                raise
             return _decode_result_value(raw, self._serialize)
 
         return _wait().__await__()
@@ -1262,10 +1292,10 @@ class StepHandle:
         run = ctx.run
         # 1. Check current run state & committed step snapshot in one O(1) read.
         cur = run.status()
-        if cur.state == "paused":
-            raise _WorkflowPausedSignal()
         if cur.state == "cancelled":
             raise _WorkflowCancelledSignal()
+        if cur.state != "running" or cur.attempt != ctx.attempt:
+            raise _WorkflowPausedSignal()
         existing = cur.steps.get(step_key)
         if existing is not None and existing.state == "completed":
             return existing.decode_result(self.serialize)
@@ -1277,12 +1307,12 @@ class StepHandle:
         succeeded = False
         for attempt_idx in range(self.retry_policy.max_retries + 1):
             attempts = attempt_idx + 1
-            # Re-check pause/cancel before each attempt.
+            # Re-check pause/cancel/attempt fence before each attempt.
             st_check = run.status()
-            if st_check.state == "paused":
-                raise _WorkflowPausedSignal()
             if st_check.state == "cancelled":
                 raise _WorkflowCancelledSignal()
+            if st_check.state != "running" or st_check.attempt != ctx.attempt:
+                raise _WorkflowPausedSignal()
             if step_key in st_check.steps and st_check.steps[step_key].state == "completed":
                 return st_check.steps[step_key].decode_result(self.serialize)
             try:
@@ -1307,16 +1337,18 @@ class StepHandle:
                 step_name=self.name,
                 attempt_count=attempts,
                 error=f"{type(last_exc).__name__}: {last_exc}",
+                expected_attempt=ctx.attempt,
             )
             raise last_exc
 
-        # 3. Commit atomically via CAS (first commit wins!).
+        # 3. Commit atomically via CAS (first commit wins, fenced on active attempt).
         res_bytes = _encode_result_value(result, self.serialize)
         winner_bytes = run._commit_step_result(
             step_key=step_key,
             step_name=self.name,
             attempt_count=attempts,
             result_bytes=res_bytes,
+            expected_attempt=ctx.attempt,
         )
         return _decode_result_value(winner_bytes, self.serialize)
 
@@ -1337,13 +1369,26 @@ class StepHandle:
             raise RuntimeError("Step.spawn() must be called inside a running @Workflow")
         step_key = ctx.next_step_key(self.name, key)
         run = ctx.run
-        handle, control = Future(codec="bytes", data_client=run._data_client)
+        f_kwargs: dict[str, Any] = {"codec": "bytes", "data_client": run._data_client}
+        if run._workflow._app is not None:
+            f_kwargs["app"] = run._workflow._app
+        handle, control = Future(**f_kwargs)
 
         def _worker() -> None:
             try:
                 val = self._run_with_journal(ctx, step_key, args, kwargs)
                 try:
                     control.result(_encode_result_value(val, self.serialize))
+                except FutureResolvedError:
+                    pass
+            except _WorkflowPausedSignal:
+                try:
+                    control.err("workflow run paused", error_code=_STEP_ERR_PAUSED)
+                except FutureResolvedError:
+                    pass
+            except _WorkflowCancelledSignal:
+                try:
+                    control.err("workflow run cancelled", error_code=_STEP_ERR_CANCELLED)
                 except FutureResolvedError:
                     pass
             except BaseException as exc:
@@ -1382,7 +1427,7 @@ class WorkflowRun:
         self._future_control = future_control
         self._executor = ThreadPoolExecutor(max_workers=8, thread_name_prefix=f"rvisor-wf-{run_id[:8]}")
         self._thread_lock = threading.Lock()
-        self._runner_thread: threading.Thread | None = None
+        self._runner_threads: list[threading.Thread] = []
 
     def status(self) -> WorkflowRunStatus:
         """Resolve complete workflow run + step graph state in **O(1)** (`1` `Dict.get` call)."""
@@ -1417,15 +1462,23 @@ class WorkflowRun:
         step_name: str,
         attempt_count: int,
         result_bytes: bytes,
+        expected_attempt: int | None = None,
     ) -> bytes:
         """Atomically commit a step result via CAS (first commit wins) and append to `Ring`."""
         now_ms = int(time.time() * 1000)
 
-        def mutate(cur: WorkflowRunStatus) -> tuple[WorkflowRunStatus | None, tuple[bool, bytes]]:
+        def mutate(cur: WorkflowRunStatus) -> tuple[WorkflowRunStatus | None, tuple[str, bytes]]:
+            if cur.state == "cancelled":
+                return None, ("cancelled", b"")
+            if expected_attempt is not None and (cur.state != "running" or cur.attempt != expected_attempt):
+                return None, ("paused", b"")
             existing = cur.steps.get(step_key)
             if existing is not None and existing.state == "completed" and existing.result_bytes is not None:
                 # First commit wins: do NOT overwrite or double-record!
-                return None, (False, existing.result_bytes)
+                return None, ("existing", existing.result_bytes)
+            if expected_attempt is None and cur.state == "paused":
+                return None, ("paused", b"")
+            next_seq = max((s.journal_seq for s in cur.steps.values()), default=0) + 1
             new_steps = dict(cur.steps)
             new_steps[step_key] = StepRecord(
                 step_key=step_key,
@@ -1435,13 +1488,17 @@ class WorkflowRun:
                 result_bytes=result_bytes,
                 error=None,
                 committed_at_unix_ms=now_ms,
-                journal_seq=len(new_steps) + 1,
+                journal_seq=next_seq,
             )
             nxt = replace(cur, updated_at_unix_ms=now_ms, steps=new_steps)
-            return nxt, (True, result_bytes)
+            return nxt, ("committed", result_bytes)
 
-        _, (committed_by_us, winner_bytes) = self._cas_update(mutate)
-        if committed_by_us:
+        _, (outcome, winner_bytes) = self._cas_update(mutate)
+        if outcome == "cancelled":
+            raise _WorkflowCancelledSignal()
+        if outcome == "paused":
+            raise _WorkflowPausedSignal()
+        if outcome == "committed":
             event = json.dumps(
                 {
                     "run_id": self.run_id,
@@ -1463,13 +1520,21 @@ class WorkflowRun:
         step_name: str,
         attempt_count: int,
         error: str,
+        expected_attempt: int | None = None,
     ) -> None:
         now_ms = int(time.time() * 1000)
 
-        def mutate(cur: WorkflowRunStatus) -> tuple[WorkflowRunStatus | None, bool]:
+        def mutate(cur: WorkflowRunStatus) -> tuple[WorkflowRunStatus | None, str]:
+            if cur.state == "cancelled":
+                return None, "cancelled"
+            if expected_attempt is not None and (cur.state != "running" or cur.attempt != expected_attempt):
+                return None, "paused"
             existing = cur.steps.get(step_key)
             if existing is not None and existing.state == "completed":
-                return None, False
+                return None, "noop"
+            if expected_attempt is None and cur.state == "paused":
+                return None, "paused"
+            next_seq = max((s.journal_seq for s in cur.steps.values()), default=0) + 1
             new_steps = dict(cur.steps)
             new_steps[step_key] = StepRecord(
                 step_key=step_key,
@@ -1479,13 +1544,17 @@ class WorkflowRun:
                 result_bytes=None,
                 error=error,
                 committed_at_unix_ms=now_ms,
-                journal_seq=len(new_steps) + 1,
+                journal_seq=next_seq,
             )
             nxt = replace(cur, updated_at_unix_ms=now_ms, steps=new_steps)
-            return nxt, True
+            return nxt, "committed"
 
-        _, recorded = self._cas_update(mutate)
-        if recorded:
+        _, outcome = self._cas_update(mutate)
+        if outcome == "cancelled":
+            raise _WorkflowCancelledSignal()
+        if outcome == "paused":
+            raise _WorkflowPausedSignal()
+        if outcome == "committed":
             event = json.dumps(
                 {
                     "run_id": self.run_id,
@@ -1499,13 +1568,18 @@ class WorkflowRun:
             ).encode("utf-8")
             self._journal_ring.append(event)
 
-    def _launch_body(self) -> None:
+    def _launch_body(self, expected_attempt: int) -> None:
+        # Capture caller ContextVars (including active `_AppRunFrame`) and the attempt's
+        # own FutureControl so stale attempts can never escape frames or resolve newer attempts.
+        caller_ctx = copy_context()
+        attempt_future_ctrl = self._future_control
+
         def _target() -> None:
-            ctx = _ActiveWorkflowContext(self)
+            ctx = _ActiveWorkflowContext(self, attempt=expected_attempt)
             token = _ACTIVE_WORKFLOW_CTX.set(ctx)
             try:
                 cur = self.status()
-                if cur.state in ("paused", "cancelled", "completed"):
+                if cur.state != "running" or cur.attempt != expected_attempt:
                     return
                 args, kwargs = _decode_call_args(cur.args_bytes, cur.serialize)
                 out = self._workflow._fn(*args, **kwargs)
@@ -1513,7 +1587,7 @@ class WorkflowRun:
                 now_ms = int(time.time() * 1000)
 
                 def finish_ok(st: WorkflowRunStatus) -> tuple[WorkflowRunStatus | None, bool]:
-                    if st.state in ("cancelled", "completed"):
+                    if st.state != "running" or st.attempt != expected_attempt:
                         return None, False
                     return (
                         replace(
@@ -1529,14 +1603,14 @@ class WorkflowRun:
                 _, swapped = self._cas_update(finish_ok)
                 if swapped:
                     try:
-                        self._future_control.result(out_bytes)
+                        attempt_future_ctrl.result(out_bytes)
                     except FutureResolvedError:
                         pass
             except _WorkflowPausedSignal:
                 return
             except _WorkflowCancelledSignal:
                 try:
-                    self._future_control.err("workflow run cancelled")
+                    attempt_future_ctrl.err("workflow run cancelled")
                 except FutureResolvedError:
                     pass
             except BaseException as exc:
@@ -1546,7 +1620,7 @@ class WorkflowRun:
                 now_ms = int(time.time() * 1000)
 
                 def finish_err(st: WorkflowRunStatus) -> tuple[WorkflowRunStatus | None, bool]:
-                    if st.state in ("cancelled", "completed"):
+                    if st.state != "running" or st.attempt != expected_attempt:
                         return None, False
                     return (
                         replace(
@@ -1562,15 +1636,21 @@ class WorkflowRun:
                 _, swapped = self._cas_update(finish_err)
                 if swapped:
                     try:
-                        self._future_control.err(exc)
+                        attempt_future_ctrl.err(exc)
                     except FutureResolvedError:
                         pass
             finally:
                 _ACTIVE_WORKFLOW_CTX.reset(token)
 
-        t = threading.Thread(target=_target, name=f"rvisor-wf-run-{self.run_id[:8]}", daemon=True)
+        t = threading.Thread(
+            target=caller_ctx.run,
+            args=(_target,),
+            name=f"rvisor-wf-run-{self.run_id[:8]}-a{expected_attempt}",
+            daemon=True,
+        )
         with self._thread_lock:
-            self._runner_thread = t
+            self._runner_threads = [th for th in self._runner_threads if th.is_alive()]
+            self._runner_threads.append(t)
         t.start()
 
     def wait(self, *, timeout: float | None = 30.0) -> Any:
@@ -1607,7 +1687,10 @@ class WorkflowRun:
             used_alloc: tuple[FutureHandle, FutureControl] | None = None
             if st.state == "failed":
                 if allocated is None:
-                    allocated = Future(codec="bytes", data_client=self._data_client)
+                    f_kwargs: dict[str, Any] = {"codec": "bytes", "data_client": self._data_client}
+                    if self._workflow._app is not None:
+                        f_kwargs["app"] = self._workflow._app
+                    allocated = Future(**f_kwargs)
                 used_alloc = allocated
                 f_oid = used_alloc[1].object_id
                 f_rtok = used_alloc[0].read_token
@@ -1631,7 +1714,7 @@ class WorkflowRun:
         if restarted:
             if new_fut is not None:
                 self._future_handle, self._future_control = new_fut
-            self._launch_body()
+            self._launch_body(updated.attempt)
         return updated
 
     def fork(
@@ -1706,10 +1789,13 @@ class WorkflowRun:
 
     def close(self) -> None:
         with self._thread_lock:
-            t = self._runner_thread
-        if t is not None and t is not threading.current_thread():
-            t.join(timeout=2.0)
-        self._executor.shutdown(wait=False)
+            threads = list(self._runner_threads)
+            self._runner_threads.clear()
+        cur_thread = threading.current_thread()
+        for t in threads:
+            if t is not cur_thread:
+                t.join(timeout=2.0)
+        self._executor.shutdown(wait=False, cancel_futures=True)
 
 
 class WorkflowHandle:
@@ -1747,13 +1833,13 @@ class WorkflowHandle:
         self._lock = threading.Lock()
         self._stores: dict[tuple[int, int], tuple[Dict, Ring, Dict]] = {}
         self._runs: dict[str, WorkflowRun] = {}
-        self._latest_cron_run_id: str | None = None
+        self._runs_by_key: dict[tuple[int, int], list[str]] = {}
 
     def _get_stores(
         self,
         data_client: DataClient | None = None,
-    ) -> tuple[Dict, Ring, Dict, DataClient]:
-        dc = data_client if data_client is not None else get_default_data_client()
+    ) -> tuple[Dict, Ring, Dict, DataClient, tuple[int, int]]:
+        dc = data_client if data_client is not None else get_default_data_client(app=self._app)
         frame = _get_active_app_frame()
         frame_key = id(frame) if (frame is not None and (self._app is None or frame.app is self._app)) else 0
         key = (id(dc), frame_key)
@@ -1773,21 +1859,86 @@ class WorkflowHandle:
                 self._stores[key] = pair
                 if frame is not None and (self._app is None or frame.app is self._app):
                     def _cleanup_stores(cache_key: tuple[int, int] = key) -> None:
-                        self.close_runs()
+                        self.close_runs(_cache_key=cache_key, cancel_ephemeral=True)
                         with self._lock:
                             self._stores.pop(cache_key, None)
 
                     frame.register_cleanup(_cleanup_stores)
-            return pair[0], pair[1], pair[2], dc
+            return pair[0], pair[1], pair[2], dc, key
 
-    def close_runs(self) -> None:
+    def close_runs(
+        self,
+        *,
+        _cache_key: tuple[int, int] | None = None,
+        cancel_ephemeral: bool = False,
+    ) -> None:
+        runs: list[WorkflowRun] = []
         with self._lock:
-            runs = list(self._runs.values())
-            self._runs.clear()
+            if _cache_key is not None:
+                rids = self._runs_by_key.pop(_cache_key, [])
+                for rid in rids:
+                    r = self._runs.pop(rid, None)
+                    if r is not None:
+                        runs.append(r)
+            else:
+                runs.extend(self._runs.values())
+                self._runs.clear()
+                self._runs_by_key.clear()
         for r in runs:
+            if cancel_ephemeral and self.ephemeral:
+                try:
+                    r.cancel()
+                except (KeyError, RvisorError):
+                    pass
             r.close()
 
-    def _start_with_initial_steps(
+    def _register_run(self, cache_key: tuple[int, int], run: WorkflowRun) -> None:
+        with self._lock:
+            self._runs[run.run_id] = run
+            self._runs_by_key.setdefault(cache_key, []).append(run.run_id)
+
+    def _reattach_run(
+        self,
+        run_id: str,
+        *,
+        summary_dict: Dict,
+        journal_ring: Ring,
+        dc: DataClient,
+        cache_key: tuple[int, int],
+    ) -> WorkflowRun | None:
+        with self._lock:
+            existing = self._runs.get(run_id)
+        if existing is not None:
+            return existing
+        raw = summary_dict.get(run_id)
+        if raw is None:
+            return None
+        st = _decode_run_status(raw)
+        handle = FutureHandle(
+            object_id=st.future_object_id,
+            read_token=st.future_read_token,
+            codec="bytes",
+            data_client=dc,
+        )
+        ctrl = FutureControl(
+            client=dc,
+            object_id=st.future_object_id,
+            write_token=st.future_write_token,
+            codec="bytes",
+        )
+        run = WorkflowRun(
+            workflow=self,
+            run_id=run_id,
+            summary_dict=summary_dict,
+            journal_ring=journal_ring,
+            data_client=dc,
+            future_handle=handle,
+            future_control=ctrl,
+        )
+        self._register_run(cache_key, run)
+        return run
+
+    def _create_run_record(
         self,
         *,
         args_bytes: bytes,
@@ -1797,11 +1948,11 @@ class WorkflowHandle:
         parent_run_id: str | None,
         firing_id: str | None,
         initial_steps: Mapping[str, StepRecord],
+        initial_state: str,
         data_client: DataClient | None = None,
-        start_paused: bool = False,
-    ) -> WorkflowRun:
+    ) -> tuple[WorkflowRun, tuple[int, int]]:
         tier, within_s = validate_schedule(schedule, within=within)
-        summary_dict, journal_ring, _, dc = self._get_stores(data_client=data_client)
+        summary_dict, journal_ring, _, dc, cache_key = self._get_stores(data_client=data_client)
         rid = run_id or f"run-{secrets.token_hex(8)}"
         f_kwargs: dict[str, Any] = {"codec": "bytes", "data_client": dc}
         if self._app is not None:
@@ -1812,7 +1963,7 @@ class WorkflowHandle:
             run_id=rid,
             workflow_name=self.qualified_name,
             app_name=self._app.name if self._app is not None else None,
-            state="paused" if start_paused else "running",
+            state=initial_state,
             schedule=tier.value,
             within_s=within_s,
             runtime=self.runtime.value,
@@ -1832,6 +1983,10 @@ class WorkflowHandle:
         )
         cas_res = summary_dict.cas(rid, expected=ABSENT, new_value=_encode_run_status(init_status))
         if not cas_res.swapped:
+            try:
+                control.delete()
+            except RvisorError:
+                pass
             raise ValueError(f"workflow run_id {rid!r} already exists")
 
         run = WorkflowRun(
@@ -1843,10 +1998,35 @@ class WorkflowHandle:
             future_handle=handle,
             future_control=control,
         )
-        with self._lock:
-            self._runs[rid] = run
+        return run, cache_key
+
+    def _start_with_initial_steps(
+        self,
+        *,
+        args_bytes: bytes,
+        schedule: str | JobTier,
+        within: float | None,
+        run_id: str | None,
+        parent_run_id: str | None,
+        firing_id: str | None,
+        initial_steps: Mapping[str, StepRecord],
+        data_client: DataClient | None = None,
+        start_paused: bool = False,
+    ) -> WorkflowRun:
+        run, cache_key = self._create_run_record(
+            args_bytes=args_bytes,
+            schedule=schedule,
+            within=within,
+            run_id=run_id,
+            parent_run_id=parent_run_id,
+            firing_id=firing_id,
+            initial_steps=initial_steps,
+            initial_state="paused" if start_paused else "running",
+            data_client=data_client,
+        )
+        self._register_run(cache_key, run)
         if not start_paused:
-            run._launch_body()
+            run._launch_body(1)
         return run
 
     def start(
@@ -1881,7 +2061,7 @@ class WorkflowHandle:
         data_client: DataClient | None = None,
     ) -> WorkflowRunStatus:
         """Resolve any run's complete status in **O(1)** (`1` `Dict.get` call)."""
-        summary_dict, _, _, _ = self._get_stores(data_client=data_client)
+        summary_dict, _, _, _, _ = self._get_stores(data_client=data_client)
         raw = summary_dict.get(run_id)
         if raw is None:
             raise KeyError(f"workflow run {run_id!r} not found")
@@ -1894,7 +2074,7 @@ class WorkflowHandle:
         data_client: DataClient | None = None,
     ) -> list[dict[str, Any]]:
         """Read step commit events from the workflow's append-only `Ring` journal."""
-        _, journal_ring, _, _ = self._get_stores(data_client=data_client)
+        _, journal_ring, _, _, _ = self._get_stores(data_client=data_client)
         reader_id = f"inspect-{secrets.token_hex(6)}"
         journal_ring.seek_earliest(reader=reader_id)
         entries = journal_ring.read(reader=reader_id, max_items=limit, timeout=0.0)
@@ -1913,72 +2093,102 @@ class WorkflowHandle:
 
         Respects the two orthogonal `Cron` settings independently:
         - `at_least_once`: deduplicates `(qualified_name, scheduled_unix_sec)` via CAS on
-          `firing_id` so re-delivering the same slot returns the existing `WorkflowRun`.
-        - `cancel_existing_run`: if True, cancels any still-running prior cron run before
-          starting the new firing; if False, lets prior runs continue concurrently.
+          `firing_id` (only after persisting the candidate run record so concurrent same-slot
+          callers never observe a missing run or poison the slot on validation errors).
+        - `cancel_existing_run`: if True, cancels any still-running prior cron run tracked in
+          `cron_dict` (working across frames and processes) before starting the new firing;
+          if False, lets prior runs continue concurrently.
         """
         if self.trigger is None:
             raise ValueError(f"workflow {self.qualified_name!r} has no Cron trigger configured")
-        _, _, cron_dict, dc = self._get_stores(data_client=_data_client)
+        eff_schedule = self.schedule if schedule is None else schedule
+        eff_within = self.within if within is None else within
+        validate_schedule(eff_schedule, within=eff_within)
+        args_bytes = _encode_call_args(args, kwargs, self.serialize)
+
+        summary_dict, journal_ring, cron_dict, dc, cache_key = self._get_stores(
+            data_client=_data_client
+        )
         fid = self.trigger.firing_id(self.qualified_name, int(scheduled_unix_sec))
         candidate_run_id = f"run-{secrets.token_hex(8)}"
 
+        # Persist the candidate run record in `summary_dict` BEFORE publishing `candidate_run_id`
+        # into `cron_dict[fid]` so a concurrent CAS loser can always reattach cleanly.
+        candidate_run, cache_key = self._create_run_record(
+            args_bytes=args_bytes,
+            schedule=eff_schedule,
+            within=eff_within,
+            run_id=candidate_run_id,
+            parent_run_id=None,
+            firing_id=fid,
+            initial_steps={},
+            initial_state="pending",
+            data_client=dc,
+        )
+
         if self.trigger.at_least_once:
-            cas_res = cron_dict.cas(fid, expected=ABSENT, new_value=candidate_run_id.encode("utf-8"))
+            cas_res = cron_dict.cas(
+                fid,
+                expected=ABSENT,
+                new_value=candidate_run_id.encode("utf-8"),
+            )
             if not cas_res.swapped:
-                existing_rid_b = cron_dict.get(fid)
-                if existing_rid_b is not None:
-                    existing_rid = existing_rid_b.decode("utf-8")
-                    with self._lock:
-                        existing_run = self._runs.get(existing_rid)
-                    if existing_run is not None:
-                        return existing_run
-                    # Reattach lightweight handle if created elsewhere.
-                    summary_dict, journal_ring, _, _ = self._get_stores(data_client=dc)
-                    st = self.get_run_status(existing_rid, data_client=dc)
-                    handle = FutureHandle(
-                        object_id=st.future_object_id,
-                        read_token=st.future_read_token,
-                        codec="bytes",
-                        data_client=dc,
-                    )
-                    ctrl = FutureControl(
-                        client=dc,
-                        object_id=st.future_object_id,
-                        write_token=st.future_write_token,
-                        codec="bytes",
-                    )
-                    return WorkflowRun(
-                        workflow=self,
-                        run_id=existing_rid,
-                        summary_dict=summary_dict,
-                        journal_ring=journal_ring,
-                        data_client=dc,
-                        future_handle=handle,
-                        future_control=ctrl,
-                    )
+                # Discard unused candidate record + completion future.
+                try:
+                    summary_dict.delete_key(candidate_run_id)
+                except RvisorError:
+                    pass
+                try:
+                    candidate_run._future_control.delete()
+                except RvisorError:
+                    pass
+                candidate_run.close()
+                existing_rid_b = cas_res.current if cas_res.present else cron_dict.get(fid)
+                if existing_rid_b is None:
+                    raise RuntimeError(f"cron slot {fid!r} vanished during CAS dedup")
+                existing_rid = existing_rid_b.decode("utf-8")
+                attached = self._reattach_run(
+                    existing_rid,
+                    summary_dict=summary_dict,
+                    journal_ring=journal_ring,
+                    dc=dc,
+                    cache_key=cache_key,
+                )
+                if attached is None:
+                    raise KeyError(f"workflow run {existing_rid!r} not found")
+                return attached
 
         if self.trigger.cancel_existing_run:
-            with self._lock:
-                prev_rid = self._latest_cron_run_id
-                prev_run = self._runs.get(prev_rid) if prev_rid else None
-            if prev_run is not None:
-                prev_st = prev_run.status()
-                if prev_st.state in ("pending", "running", "paused"):
-                    prev_run.cancel()
+            prev_rid_b = cron_dict.get(_CRON_LATEST_KEY)
+            if prev_rid_b is not None:
+                prev_rid = prev_rid_b.decode("utf-8")
+                if prev_rid and prev_rid != candidate_run_id:
+                    prev_run = self._reattach_run(
+                        prev_rid,
+                        summary_dict=summary_dict,
+                        journal_ring=journal_ring,
+                        dc=dc,
+                        cache_key=cache_key,
+                    )
+                    if prev_run is not None:
+                        prev_st = prev_run.status()
+                        if prev_st.state in ("pending", "running", "paused"):
+                            prev_run.cancel()
 
-        run = self.start(
-            *args,
-            schedule=schedule,
-            within=within,
-            run_id=candidate_run_id,
-            firing_id=fid,
-            _data_client=dc,
-            **kwargs,
-        )
-        with self._lock:
-            self._latest_cron_run_id = run.run_id
-        return run
+        cron_dict.put(_CRON_LATEST_KEY, candidate_run_id.encode("utf-8"))
+
+        now_ms = int(time.time() * 1000)
+
+        def activate(st: WorkflowRunStatus) -> tuple[WorkflowRunStatus | None, bool]:
+            if st.state != "pending":
+                return None, False
+            return replace(st, state="running", updated_at_unix_ms=now_ms), True
+
+        updated, activated = candidate_run._cas_update(activate)
+        self._register_run(cache_key, candidate_run)
+        if activated:
+            candidate_run._launch_body(updated.attempt)
+        return candidate_run
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
         """Start and wait for the workflow run synchronously."""

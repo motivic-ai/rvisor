@@ -8,6 +8,7 @@ Exercises `Function`, `Workflow`, `Step`, `Cron`, `JobTier.BATCH` + `within`,
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import datetime as _dt
 import os
 import threading
@@ -387,8 +388,9 @@ class TestFunctionsWorkflowsStepsAndCronOnRvdt(unittest.TestCase):
             self.assertIn("s1", paused_st.steps)
             self.assertNotIn("s2", paused_st.steps)
             gate_after_s1.set()
-            assert run._runner_thread is not None
-            run._runner_thread.join(timeout=5.0)
+            assert run._runner_threads
+            for t in list(run._runner_threads):
+                t.join(timeout=5.0)
             self.assertEqual(counts["s2"], 0)
             # Resuming must carry s1 forward from journal (never re-running s1) and finish s2+s3.
             run.resume()
@@ -459,6 +461,169 @@ class TestFunctionsWorkflowsStepsAndCronOnRvdt(unittest.TestCase):
             self.assertEqual(o2.wait(timeout=5.0), "ok:b")
             # Re-delivering slot1 still deduplicates because at_least_once=True!
             self.assertEqual(overlap_wf.trigger_cron(slot1, "a").run_id, o1.run_id)
+
+    def test_pr222_review_regressions_concurrency_fencing_cron_and_image(self) -> None:
+        # Blocking #7 + Nit #1: Cron Sunday-7 step syntax and leap-century Feb 29 (2096 -> 2104).
+        c7_1 = Cron("0 0 * * 7/1")
+        self.assertEqual(c7_1._dows, frozenset({0, 1, 2, 3, 4, 5, 6}))
+        c7_2 = Cron("0 0 * * 7/2")
+        self.assertEqual(c7_2._dows, frozenset({0, 2, 4, 6}))
+        c_leap = Cron("0 0 29 2 *")
+        after_2096 = _dt.datetime(2096, 3, 1, 0, 0, tzinfo=_dt.timezone.utc).timestamp()
+        nxt_leap = _dt.datetime.fromtimestamp(c_leap.next_fire_after(after_2096), tz=_dt.timezone.utc)
+        self.assertEqual((nxt_leap.year, nxt_leap.month, nxt_leap.day), (2104, 2, 29))
+
+        # Nit #3: Image.pip_install quotes version specs & rejects embedded newlines.
+        img = rvisor.Image.debian_slim().pip_install("numpy>=1.26", "requests<3")
+        assert img.build_recipe is not None
+        df_quoted = img.build_recipe.to_dockerfile()
+        self.assertIn("'numpy>=1.26'", df_quoted)
+        self.assertIn("'requests<3'", df_quoted)
+        with self.assertRaises(ValueError):
+            rvisor.Image.debian_slim().run_commands("echo ok\nRUN rm -rf /")
+        with self.assertRaises(ValueError):
+            rvisor.Image.debian_slim().env({"BAD\nKEY": "1"})
+        with self.assertRaises(ValueError):
+            rvisor.Image.debian_slim().copy("a.txt", "/app\nRUN bad")
+
+        # Blocking #1 & #6: Concurrent Function.spawn spawns only one worker pool per frame key
+        # and honors explicit App(data_url=...) even when RVISOR_DATA_URL is unset outside app.run().
+        saved_env = os.environ.pop("RVISOR_DATA_URL", None)
+        rvisor.reset_default_data_client()
+        app_direct = rvisor.App("fn-direct-url", data_url=self._srv.url)
+
+        @app_direct.function(worker_concurrency=2)
+        def double(x: int) -> int:
+            return x * 2
+
+        try:
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                futs = [pool.submit(double.spawn, i) for i in range(16)]
+                calls = [f.result(timeout=5.0) for f in futs]
+            self.assertEqual(sorted(c.get(timeout=5.0) for c in calls), [i * 2 for i in range(16)])
+            self.assertEqual(len(double._workers), 1)
+            only_pool = next(iter(double._workers.values()))
+            self.assertEqual(len(only_pool[1]), 2)
+        finally:
+            double.stop_worker()
+            self.assertEqual(len(double._workers), 0)
+            if saved_env is not None:
+                os.environ["RVISOR_DATA_URL"] = saved_env
+            rvisor.reset_default_data_client()
+
+        # Blocking #3 & #4: Pausing during a Step.spawn fan-out pauses cleanly (NOT state='failed'),
+        # and cancelling a run prevents in-flight steps from mutating summary_dict or journal_ring.
+        app_wf = rvisor.App("wf-fanout-pause")
+        in_step = threading.Event()
+        release_step = threading.Event()
+        after_s1 = threading.Event()
+        continue_after_s1 = threading.Event()
+
+        @app_wf.step()
+        def fan_step(v: int) -> int:
+            in_step.set()
+            release_step.wait(timeout=5.0)
+            return v * 10
+
+        @app_wf.workflow()
+        def fan_wf() -> list[int]:
+            h1 = fan_step.spawn(1, key="f1")
+            h2 = fan_step.spawn(2, key="f2")
+            return [h1.get(timeout=5.0), h2.get(timeout=5.0)]
+
+        @app_wf.step()
+        def gate_step() -> str:
+            after_s1.set()
+            continue_after_s1.wait(timeout=5.0)
+            return "gated"
+
+        @app_wf.workflow()
+        def cancel_fenced_wf() -> str:
+            return gate_step(key="only")
+
+        with app_wf.run():
+            run_p = fan_wf.start()
+            self.assertTrue(in_step.wait(timeout=5.0))
+            run_p.pause()
+            release_step.set()
+            # Give runner thread a brief moment to unwind cleanly on _WorkflowPausedSignal.
+            for _ in range(50):
+                if all(not t.is_alive() for t in list(run_p._runner_threads)):
+                    break
+                time.sleep(0.01)
+            self.assertEqual(run_p.status().state, "paused")
+            run_p.resume()
+            self.assertEqual(run_p.wait(timeout=5.0), [10, 20])
+            self.assertEqual(run_p.status().state, "completed")
+
+            # Blocking #2: journal_seq stays strictly monotonic even after a sparse-seq fork.
+            st_p = run_p.status()
+            first_key = min(st_p.steps.values(), key=lambda s: s.journal_seq).step_key
+            forked_p = run_p.fork(from_step=first_key)
+            self.assertEqual(forked_p.wait(timeout=5.0), [10, 20])
+            f_seqs = sorted(s.journal_seq for s in forked_p.status().steps.values())
+            self.assertEqual(len(f_seqs), len(set(f_seqs)))
+            self.assertGreater(f_seqs[-1], f_seqs[0])
+
+            # Cancelled run: late-finishing step must NOT commit into summary_dict or journal_ring.
+            j_before = len(cancel_fenced_wf.read_journal())
+            run_c = cancel_fenced_wf.start()
+            self.assertTrue(after_s1.wait(timeout=5.0))
+            run_c.cancel()
+            continue_after_s1.set()
+            for _ in range(50):
+                if all(not t.is_alive() for t in list(run_c._runner_threads)):
+                    break
+                time.sleep(0.01)
+            st_c = run_c.status()
+            self.assertEqual(st_c.state, "cancelled")
+            self.assertEqual(len(st_c.steps), 0)
+            self.assertEqual(len(cancel_fenced_wf.read_journal()), j_before)
+
+        # Blocking #5: Concurrent same-slot trigger_cron (zero KeyError), no slot poisoning
+        # on validation error, and cross-frame cancel_existing_run.
+        app_cron = rvisor.App("wf-cron-race")
+        cron_hold = threading.Event()
+        cron_entered = threading.Event()
+
+        @app_cron.step()
+        def block_step(tag: str) -> str:
+            cron_entered.set()
+            cron_hold.wait(timeout=5.0)
+            return f"ok:{tag}"
+
+        @app_cron.workflow(trigger=Cron("*/5 * * * *", at_least_once=True, cancel_existing_run=True))
+        def race_wf(tag: str) -> str:
+            return block_step(tag, key="b")
+
+        slot_bad = 1_764_420_000
+        slot_race = 1_764_420_300
+        slot_next = 1_764_420_600
+        with app_cron.run():
+            # Validation error (`within` is only allowed on `batch`) must NOT poison slot_bad.
+            with self.assertRaises(ValueError):
+                race_wf.trigger_cron(slot_bad, "x", schedule="spot", within=60.0)
+            cron_hold.set()
+            good = race_wf.trigger_cron(slot_bad, "ok-after-err", schedule="spot")
+            self.assertEqual(good.wait(timeout=5.0), "ok:ok-after-err")
+
+            # Concurrent same-slot deliveries all resolve to the exact same run_id without KeyError.
+            cron_hold.clear()
+            cron_entered.clear()
+            with ThreadPoolExecutor(max_workers=6) as pool:
+                futs = [pool.submit(race_wf.trigger_cron, slot_race, "concurrent") for _ in range(6)]
+                runs = [f.result(timeout=5.0) for f in futs]
+            self.assertEqual(len({r.run_id for r in runs}), 1)
+            first_rid = runs[0].run_id
+            self.assertTrue(cron_entered.wait(timeout=5.0))
+            # Even after closing local run cache (simulating a new app.run() frame / process),
+            # cancel_existing_run=True cancels first_rid via cron_dict!
+            race_wf.close_runs()
+            r_next = race_wf.trigger_cron(slot_next, "next")
+            self.assertNotEqual(r_next.run_id, first_rid)
+            self.assertEqual(race_wf.get_run_status(first_rid).state, "cancelled")
+            cron_hold.set()
+            self.assertEqual(r_next.wait(timeout=5.0), "ok:next")
 
 
 if __name__ == "__main__":

@@ -464,6 +464,9 @@ fn cli_maintenance_hold_snapshot_fork_lifetime_and_limits() {
 
     let load_bad = fx.run_cli(&["load", "set", "not-a-number"]);
     assert_eq!(load_bad.status.code(), Some(2));
+    let load_missing_arg = fx.run_cli(&["load", "set"]);
+    assert_eq!(load_missing_arg.status.code(), Some(2));
+    assert!(stderr_str(&load_missing_arg).contains("requires a `<u64-score>`"));
 
     // `limits` (also works when RVISOR_GUEST_DIR points to a non-existent path!)
     let limits = Command::new(bin_path())

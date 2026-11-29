@@ -7,6 +7,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from functools import wraps
 import math
+import shlex
 import threading
 from typing import Any, Callable, Iterator, Mapping, Sequence, TypeVar
 
@@ -420,14 +421,28 @@ class Image:
         """Append shell `RUN` delta-snapshot steps to this image's build recipe."""
         if not commands:
             raise ValueError("run_commands requires at least one command")
-        steps = [ImageBuildStep("RUN", cmd.strip(), snapshot_mode="delta") for cmd in commands if cmd.strip()]
+        steps: list[ImageBuildStep] = []
+        for cmd in commands:
+            cleaned = cmd.strip()
+            if not cleaned:
+                continue
+            if "\n" in cleaned or "\r" in cleaned:
+                raise ValueError("run_commands entries must not contain embedded newlines")
+            steps.append(ImageBuildStep("RUN", cleaned, snapshot_mode="delta"))
         if not steps:
             raise ValueError("run_commands commands must not be blank")
         return self._with_steps(steps)
 
     def pip_install(self, *packages: str) -> Image:
         """Append a `pip install` delta-snapshot step to this image's build recipe."""
-        pkgs = [p.strip() for p in packages if p.strip()]
+        pkgs: list[str] = []
+        for p in packages:
+            cleaned = p.strip()
+            if not cleaned:
+                continue
+            if "\n" in cleaned or "\r" in cleaned:
+                raise ValueError("pip_install package specs must not contain embedded newlines")
+            pkgs.append(shlex.quote(cleaned))
         if not pkgs:
             raise ValueError("pip_install requires at least one package")
         return self._with_steps([ImageBuildStep("RUN", "pip install --no-cache-dir " + " ".join(pkgs))])
@@ -436,14 +451,24 @@ class Image:
         """Append `ENV` delta-snapshot steps to this image's build recipe."""
         if not variables:
             return self
-        steps = [ImageBuildStep("ENV", f"{k}={v}") for k, v in variables.items()]
+        steps: list[ImageBuildStep] = []
+        for k, v in variables.items():
+            if not k or any(ch in k for ch in ("\n", "\r", "=", " ", "\t")):
+                raise ValueError(f"invalid ENV variable name: {k!r}")
+            if "\n" in v or "\r" in v:
+                raise ValueError(f"ENV value for {k!r} must not contain embedded newlines")
+            steps.append(ImageBuildStep("ENV", f"{k}={v}"))
         return self._with_steps(steps)
 
     def copy(self, src: str, dst: str) -> Image:
         """Append a `COPY` delta-snapshot step to this image's build recipe."""
-        if not src.strip() or not dst.strip():
+        s = src.strip()
+        d = dst.strip()
+        if not s or not d:
             raise ValueError("copy requires non-empty src and dst paths")
-        return self._with_steps([ImageBuildStep("COPY", f"{src.strip()} {dst.strip()}")])
+        if any(ch in s or ch in d for ch in ("\n", "\r")):
+            raise ValueError("copy paths must not contain embedded newlines")
+        return self._with_steps([ImageBuildStep("COPY", f"{s} {d}")])
 
     @classmethod
     def from_digest(

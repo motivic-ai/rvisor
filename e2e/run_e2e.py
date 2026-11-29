@@ -1143,8 +1143,13 @@ def run_compute_tier(*, strict: bool) -> list[CaseResult]:
 
     def case_workflow_o1_durable_fanout_and_fork() -> str:
         app = rvisor.App(f"e2e-wf-{tag}")
-        counts = {"load": 0, "transform": 0}
+        counts = {"prepare": 0, "load": 0, "transform": 0}
         flaky = {"fail_once": True}
+
+        @app.step()
+        def prepare(items: list[int]) -> list[int]:
+            counts["prepare"] += 1
+            return list(items)
 
         @app.step()
         def load(x: int) -> int:
@@ -1161,7 +1166,8 @@ def run_compute_tier(*, strict: bool) -> list[CaseResult]:
 
         @app.workflow()
         def etl(items: list[int]) -> int:
-            handles = [load.spawn(v, key=f"load-{i}") for i, v in enumerate(items)]
+            prepared = prepare(items, key="prepare")
+            handles = [load.spawn(v, key=f"load-{i}") for i, v in enumerate(prepared)]
             loaded = [h.get(timeout=5.0) for h in handles]
             return transform(loaded, key="transform")
 
@@ -1171,13 +1177,19 @@ def run_compute_tier(*, strict: bool) -> list[CaseResult]:
             if out != 112:
                 raise AssertionError(f"workflow output mismatch: {out}")
             st = run.status()
-            if st.state != "completed" or len(st.steps) != 4 or st.schedule != "batch":
+            if st.state != "completed" or len(st.steps) != 5 or st.schedule != "batch":
                 raise AssertionError(f"unexpected O(1) workflow status: {st}")
+            # Fork from the deterministic sequential `prepare` prefix step (must NOT re-run `prepare`,
+            # while re-running the parallel `load-*` fan-out and `transform` downstream).
+            prepares_before = counts["prepare"]
             loads_before = counts["load"]
-            forked = run.fork(from_step="load-2")
+            forked = run.fork(from_step="prepare")
             fork_out = forked.wait(timeout=10.0)
-            if fork_out != 112 or counts["load"] != loads_before:
-                raise AssertionError(f"fork replay failed: out={fork_out}, loads={counts['load']} vs {loads_before}")
+            if fork_out != 112 or counts["prepare"] != prepares_before or counts["load"] != loads_before + 3:
+                raise AssertionError(
+                    f"fork replay failed: out={fork_out}, prepare={counts['prepare']} vs {prepares_before}, "
+                    f"loads={counts['load']} vs {loads_before + 3}"
+                )
             return f"out={out}, steps={len(st.steps)}, fork_skipped_prefix=ok"
 
     def case_cron_and_service_spec() -> str:

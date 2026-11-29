@@ -678,6 +678,9 @@ fn cmd_load(guest: &GuestInterface, args: &[String], json: bool) -> Result<(), C
             }
             Ok(())
         }
+        ["set"] => Err(CliError::Usage(
+            "`load set` requires a `<u64-score>`".into(),
+        )),
         [raw] | ["set", raw] => {
             let score = parse_u64_flag("load score", raw)?;
             guest.set_load_score(score)?;
