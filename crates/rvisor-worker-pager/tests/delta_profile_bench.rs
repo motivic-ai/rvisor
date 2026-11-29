@@ -425,7 +425,7 @@ fn bench_2_restore_depth_1_10_100_vs_full_and_blob_profile() {
 
     let tmp = TempDir::new("b2");
     let local_store = LocalDirStore::open(tmp.path().join("local-blobs")).unwrap();
-    let mock_s3 = MockS3Server::start_with_bucket("rvisor-bench", false).unwrap();
+    let mock_s3 = MockS3Server::start_with_bucket("bench", false).unwrap();
     let s3_reqs = Arc::new(AtomicU64::new(0));
     let s3_transport = Arc::new(DelayedCountingTransport {
         inner: PlainHttpTransport::new(Duration::from_secs(10), Duration::from_secs(30)),
@@ -756,7 +756,7 @@ fn bench_3_and_4_cross_worker_function_profile_and_copy_out() {
     };
 
     let tmp = TempDir::new("b3");
-    let mock_s3 = MockS3Server::start_with_bucket("rvisor-bench", false).unwrap();
+    let mock_s3 = MockS3Server::start_with_bucket("bench", false).unwrap();
     let s3_setup = S3Store::with_transport(
         S3Config::new(
             mock_s3.endpoint(),
