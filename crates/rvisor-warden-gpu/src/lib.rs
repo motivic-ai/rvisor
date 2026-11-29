@@ -8,8 +8,15 @@
 //! This crate is strictly `#![forbid(unsafe_code)]`. All low-level host OS
 //! device descriptors, shared memory arenas, and ioctl syscalls sit behind the
 //! [`passthrough::BrokerTransport`] boundary implemented by `rvisor-warden-gpuio`.
+//!
+//! `broker_transport` (`GpuioBrokerTransport`) is compiled on `target_os = "linux"`,
+//! matching the Linux-only `rvisor-warden-gpuio` runtime. All protocol, ABI, proxy,
+//! object-tree, pinned-extent, snapshot, and scrub modules are platform-independent.
 
 pub mod abi;
+#[cfg(target_os = "linux")]
+pub mod broker_transport;
+pub mod dxg;
 pub mod nvidia;
 pub mod object_tree;
 pub mod passthrough;

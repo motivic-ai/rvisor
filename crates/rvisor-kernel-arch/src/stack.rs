@@ -397,6 +397,41 @@ impl Elf64Phdr {
     pub const fn is_executable(&self) -> bool {
         (self.p_flags & PF_X) != 0
     }
+
+    /// Validate that a `PT_LOAD` segment loaded at page-aligned `load_base`
+    /// (`0` for `ET_EXEC`, PIE base for `ET_DYN`) falls strictly inside
+    /// `A::LAYOUT.user_mappable` without wrapping.
+    pub fn validate_mapped_range_for<A: Arch>(
+        &self,
+        index: usize,
+        load_base: u64,
+    ) -> Result<Range<u64>, ElfError> {
+        if !load_base.is_multiple_of(A::PAGE_SIZE) {
+            return Err(ElfError::InvalidProgramHeader { index });
+        }
+        let start = self
+            .p_vaddr
+            .checked_add(load_base)
+            .ok_or(ElfError::InvalidProgramHeader { index })?;
+        let end = start
+            .checked_add(self.p_memsz)
+            .ok_or(ElfError::InvalidProgramHeader { index })?;
+        let page_start = start & !(A::PAGE_SIZE - 1);
+        let page_end = end
+            .checked_next_multiple_of(A::PAGE_SIZE)
+            .ok_or(ElfError::InvalidProgramHeader { index })?;
+        let mapped_len = page_end
+            .checked_sub(page_start)
+            .ok_or(ElfError::InvalidProgramHeader { index })?;
+        if mapped_len == 0 {
+            if !A::LAYOUT.user_mappable.contains(start) {
+                return Err(ElfError::InvalidProgramHeader { index });
+            }
+        } else if !A::LAYOUT.is_user_mappable(page_start, mapped_len) {
+            return Err(ElfError::InvalidProgramHeader { index });
+        }
+        Ok(page_start..page_end)
+    }
 }
 
 /// Validated ELF64 file header paired with all parsed program headers.

@@ -43,23 +43,24 @@ fn write_u64_le(buf: &mut [u8], off: usize, val: u64) {
 #[test]
 fn a1_signal_frame_roundtrip_general_and_fp_state() {
     let mut interrupted = Regs::default();
-    for (i, reg) in interrupted.general.pt.x.iter_mut().enumerate() {
+    for (i, reg) in interrupted.pt.x.iter_mut().enumerate() {
         *reg = 0x0123_4567_89ab_c000u64.wrapping_add((i as u64 + 1) * 0x10_0001);
     }
     // Use an unaligned SP (+8) to confirm frame placement aligns down to 16 bytes.
-    interrupted.general.pt.sp = ARM64_LAYOUT.default_stack_top - 8;
-    interrupted.general.pt.pc = 0x0000_0000_0040_2240;
+    interrupted.pt.sp = ARM64_LAYOUT.default_stack_top - 8;
+    interrupted.pt.pc = 0x0000_0000_0040_2240;
     // Live ARMv8.6-A EL0t user pstate (NZCV + SSBS bit 12).
-    interrupted.general.pt.pstate = 0x6000_1000;
-    interrupted.general.tpidr_el0 = 0x0000_7efe_1234_5670;
-    for (i, vreg) in interrupted.fp.vregs.iter_mut().enumerate() {
+    interrupted.pt.pstate = 0x6000_1000;
+    interrupted.tpidr_el0 = 0x0000_7efe_1234_5670;
+    let mut interrupted_fp = FpState::default();
+    for (i, vreg) in interrupted_fp.vregs.iter_mut().enumerate() {
         *vreg = [
             0x1111_0000_0000_0000 | ((i as u64) << 16) | 0x0001,
             0x2222_0000_0000_0000 | ((i as u64) << 16) | 0x0002,
         ];
     }
-    interrupted.fp.fpsr = 0x0800_0017;
-    interrupted.fp.fpcr = 0x0340_0000;
+    interrupted_fp.fpsr = 0x0800_0017;
+    interrupted_fp.fpcr = 0x0340_0000;
 
     let siginfo = SigInfo::fault(SIGSEGV, SEGV_MAPERR, 0x0000_0000_dead_beef);
     let action = KernelSigAction {
@@ -76,8 +77,15 @@ fn a1_signal_frame_roundtrip_general_and_fp_state() {
         size: 0x1_0000,
     };
 
-    let built = build_rt_sigframe(&interrupted, &siginfo, &action, old_mask, altstack)
-        .expect("arm64 rt_sigframe build must succeed");
+    let built = build_rt_sigframe(
+        &interrupted,
+        &interrupted_fp,
+        &siginfo,
+        &action,
+        old_mask,
+        altstack,
+    )
+    .expect("arm64 rt_sigframe build must succeed");
 
     // Exact Linux 6.12 arm64 frame size and 16-byte alignments.
     assert_eq!(built.bytes.len(), RT_SIGFRAME_SIZE);
@@ -95,25 +103,18 @@ fn a1_signal_frame_roundtrip_general_and_fp_state() {
         0
     );
 
-    // Handler entry registers: x0=signo, x1=info, x2=ucontext, x30=trampoline, clean EL0t + FP.
-    assert_eq!(built.handler_regs.general.pt.x[0], SIGSEGV as u64);
-    assert_eq!(built.handler_regs.general.pt.x[1], built.layout.info_addr);
+    // Handler entry registers: x0=signo, x1=info, x2=ucontext, x30=trampoline, clean EL0t.
+    assert_eq!(built.handler_regs.pt.x[0], SIGSEGV as u64);
+    assert_eq!(built.handler_regs.pt.x[1], built.layout.info_addr);
+    assert_eq!(built.handler_regs.pt.x[2], built.layout.ucontext_addr);
     assert_eq!(
-        built.handler_regs.general.pt.x[2],
-        built.layout.ucontext_addr
-    );
-    assert_eq!(
-        built.handler_regs.general.pt.x[30],
+        built.handler_regs.pt.x[30],
         ARM64_LAYOUT.sigreturn_trampoline_addr
     );
-    assert_eq!(built.handler_regs.general.pt.sp, built.layout.frame_addr);
-    assert_eq!(built.handler_regs.general.pt.pc, action.handler);
-    assert_eq!(built.handler_regs.general.pt.pstate, pstate::MODE_EL0T);
-    assert_eq!(
-        built.handler_regs.general.tpidr_el0,
-        interrupted.general.tpidr_el0
-    );
-    assert_eq!(built.handler_regs.fp, FpState::default());
+    assert_eq!(built.handler_regs.pt.sp, built.layout.frame_addr);
+    assert_eq!(built.handler_regs.pt.pc, action.handler);
+    assert_eq!(built.handler_regs.pt.pstate, pstate::MODE_EL0T);
+    assert_eq!(built.handler_regs.tpidr_el0, interrupted.tpidr_el0);
 
     // Verify fpsimd_context magic (0x46508001), size (528), field order, and (0, 0) end marker.
     let res = RT_SIGFRAME_UC_OFFSET + UC_MCONTEXT_OFFSET + SC_RESERVED_OFFSET;
@@ -124,13 +125,13 @@ fn a1_signal_frame_roundtrip_general_and_fp_state() {
     );
     assert_eq!(
         read_u32_le(&built.bytes, res + FPSIMD_FPSR_OFFSET),
-        interrupted.fp.fpsr
+        interrupted_fp.fpsr
     );
     assert_eq!(
         read_u32_le(&built.bytes, res + FPSIMD_FPCR_OFFSET),
-        interrupted.fp.fpcr
+        interrupted_fp.fpcr
     );
-    for (i, vreg) in interrupted.fp.vregs.iter().enumerate() {
+    for (i, vreg) in interrupted_fp.vregs.iter().enumerate() {
         assert_eq!(
             read_u64_le(&built.bytes, res + FPSIMD_VREGS_OFFSET + i * 16),
             vreg[0]
@@ -144,18 +145,12 @@ fn a1_signal_frame_roundtrip_general_and_fp_state() {
     assert_eq!(read_u32_le(&built.bytes, res + END_MARKER_OFFSET + 4), 0);
 
     // Parse back and verify exact restoration of all general regs, tpidr_el0, mask, altstack, FpState.
-    let restored = parse_rt_sigframe_at(
-        built.layout.frame_addr,
-        &built.bytes,
-        interrupted.general.tpidr_el0,
-    )
-    .expect("arm64 rt_sigframe parse must succeed");
-    assert_eq!(restored.regs.general.pt, interrupted.general.pt);
-    assert_eq!(
-        restored.regs.general.tpidr_el0,
-        interrupted.general.tpidr_el0
-    );
-    assert_eq!(restored.regs.fp, interrupted.fp);
+    let restored =
+        parse_rt_sigframe_at(built.layout.frame_addr, &built.bytes, interrupted.tpidr_el0)
+            .expect("arm64 rt_sigframe parse must succeed");
+    assert_eq!(restored.regs.pt, interrupted.pt);
+    assert_eq!(restored.regs.tpidr_el0, interrupted.tpidr_el0);
+    assert_eq!(restored.fp, interrupted_fp);
     assert_eq!(restored.sigmask, old_mask);
     assert_eq!(restored.altstack, altstack);
 
@@ -167,10 +162,11 @@ fn a1_signal_frame_roundtrip_general_and_fp_state() {
 #[test]
 fn a1_signal_frame_rejects_or_sanitizes_privileged_pstate() {
     let mut interrupted = Regs::default();
-    interrupted.general.pt.sp = ARM64_LAYOUT.default_stack_top;
-    interrupted.general.pt.pc = 0x40_1000;
-    interrupted.general.pt.pstate = 0x6000_1000;
-    interrupted.general.tpidr_el0 = 0x7efe_0000_1000;
+    interrupted.pt.sp = ARM64_LAYOUT.default_stack_top;
+    interrupted.pt.pc = 0x40_1000;
+    interrupted.pt.pstate = 0x6000_1000;
+    interrupted.tpidr_el0 = 0x7efe_0000_1000;
+    let interrupted_fp = FpState::default();
 
     let siginfo = SigInfo::fault(SIGUSR1, 0, 0);
     let action = KernelSigAction {
@@ -181,6 +177,7 @@ fn a1_signal_frame_rejects_or_sanitizes_privileged_pstate() {
     };
     let built = build_rt_sigframe(
         &interrupted,
+        &interrupted_fp,
         &siginfo,
         &action,
         SigSet::EMPTY,
@@ -210,7 +207,7 @@ fn a1_signal_frame_rejects_or_sanitizes_privileged_pstate() {
         let mut frame = built.bytes.clone();
         write_u64_le(&mut frame, pstate_off, tampered_pstate);
         assert_eq!(
-            parse_rt_sigframe(&frame, interrupted.general.tpidr_el0),
+            parse_rt_sigframe(&frame, interrupted.tpidr_el0),
             Err(SignalFrameError::InvalidProcessorState(tampered_pstate)),
             "forged pstate {tampered_pstate:#018x} must be rejected"
         );
@@ -223,9 +220,9 @@ fn a1_signal_frame_rejects_or_sanitizes_privileged_pstate() {
 
     // Real EL0t hardware pstate with SSBS bit 12 remains valid.
     assert_eq!(validate_user_pstate(0x6000_1000), Ok(0x6000_1000));
-    let restored = parse_rt_sigframe(&built.bytes, interrupted.general.tpidr_el0)
+    let restored = parse_rt_sigframe(&built.bytes, interrupted.tpidr_el0)
         .expect("real EL0t hardware pstate must parse");
-    assert_eq!(restored.regs.general.pt.pstate, 0x6000_1000);
+    assert_eq!(restored.regs.pt.pstate, 0x6000_1000);
 }
 
 #[test]
@@ -431,7 +428,8 @@ fn a1_syscall_table_matches_arm64_without_x86_legacy_numbers() {
     assert_eq!(syscall::SYS_MMAP, 222);
     assert_eq!(syscall::SYS_MPROTECT, 226);
 
-    // Top-level re-export matches active arm64 syscall module.
+    // Top-level re-export matches active arm64 syscall module on non-x86-64 hosts.
+    #[cfg(not(target_arch = "x86_64"))]
     assert_eq!(
         rvisor_kernel_arch::syscall::SYS_RT_SIGRETURN,
         syscall::SYS_RT_SIGRETURN
@@ -445,15 +443,15 @@ fn a1_syscall_table_matches_arm64_without_x86_legacy_numbers() {
     let mut regs = Arm64::init_user_regs(0x0040_1004, ARM64_LAYOUT.default_stack_top);
     assert_eq!(Arm64::ip(&regs), 0x0040_1004);
     assert_eq!(Arm64::sp(&regs), ARM64_LAYOUT.default_stack_top);
-    assert_eq!(regs.general.pt.pstate, pstate::MODE_EL0T);
+    assert_eq!(regs.pt.pstate, pstate::MODE_EL0T);
 
-    regs.general.pt.x[8] = syscall::SYS_NANOSLEEP;
-    regs.general.pt.x[0] = 0x1111;
-    regs.general.pt.x[1] = 0x2222;
-    regs.general.pt.x[2] = 0x3333;
-    regs.general.pt.x[3] = 0x4444;
-    regs.general.pt.x[4] = 0x5555;
-    regs.general.pt.x[5] = 0x6666;
+    regs.pt.x[8] = syscall::SYS_NANOSLEEP;
+    regs.pt.x[0] = 0x1111;
+    regs.pt.x[1] = 0x2222;
+    regs.pt.x[2] = 0x3333;
+    regs.pt.x[3] = 0x4444;
+    regs.pt.x[4] = 0x5555;
+    regs.pt.x[5] = 0x6666;
     assert_eq!(Arm64::syscall_nr(&regs), syscall::SYS_NANOSLEEP);
     assert_eq!(
         Arm64::syscall_args(&regs),
@@ -462,13 +460,13 @@ fn a1_syscall_table_matches_arm64_without_x86_legacy_numbers() {
 
     // Snapshot orig_x0, overwrite x0 with an error return, then restart: pc rewinds by 4 and x0 restores.
     Arm64::save_syscall_restart_state(&mut regs);
-    assert_eq!(regs.general.orig_x0, 0x1111);
+    assert_eq!(regs.orig_x0, 0x1111);
     Arm64::set_syscall_ret(&mut regs, (-512i64) as u64);
     assert_eq!(Arm64::syscall_ret(&regs), (-512i64) as u64);
 
     Arm64::prepare_syscall_restart(&mut regs);
     assert_eq!(Arm64::ip(&regs), 0x0040_1000);
-    assert_eq!(regs.general.pt.x[0], 0x1111);
+    assert_eq!(regs.pt.x[0], 0x1111);
     assert_eq!(Arm64::syscall_nr(&regs), syscall::SYS_NANOSLEEP);
 
     // Restart-block rewinds pc by 4, restores x0 from orig_x0, and sets x8 = SYS_RESTART_SYSCALL.
@@ -476,10 +474,12 @@ fn a1_syscall_table_matches_arm64_without_x86_legacy_numbers() {
     Arm64::set_syscall_ret(&mut regs, (-516i64) as u64);
     Arm64::prepare_restart_syscall_block(&mut regs);
     assert_eq!(Arm64::ip(&regs), 0x0040_2000);
-    assert_eq!(regs.general.pt.x[0], 0x1111);
+    assert_eq!(regs.pt.x[0], 0x1111);
     assert_eq!(Arm64::syscall_nr(&regs), syscall::SYS_RESTART_SYSCALL);
 
-    // FP state accessors via Arch trait.
-    Arm64::fp_state_mut(&mut regs).fpsr = 0x0000_001f;
-    assert_eq!(Arm64::fp_state(&regs).fpsr, 0x0000_001f);
+    // FP state is separate from Regs (Issue #20) and described by DEFAULT_FP_LAYOUT.
+    assert_eq!(Arm64::DEFAULT_FP_LAYOUT.size, 528);
+    assert_eq!(Arm64::DEFAULT_FP_LAYOUT.align, 16);
+    assert_eq!(core::mem::size_of::<Regs>(), 288);
+    assert_eq!(core::mem::size_of::<FpState>(), 528);
 }

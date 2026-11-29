@@ -14,3 +14,7 @@ rvisor-kernel-core = { workspace = true }
 
 [lints]
 workspace = true
+
+[[bench]]
+name = "dirty_pages"
+harness = false

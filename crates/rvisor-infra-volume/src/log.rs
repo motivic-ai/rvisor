@@ -58,7 +58,12 @@ pub trait VolumeLog: Send + Sync {
     fn leader_term(&self) -> LeaderTerm;
 
     /// Advance the leader term monotonically (for leader-change and grace-timer tests).
-    fn advance_term_for_test(&self) -> LeaderTerm;
+    ///
+    /// Production consensus-backed [`VolumeLog`] implementations (e.g. `rvisor-infra-log` Raft
+    /// groups) advance terms strictly through leader election and may rely on this default no-op.
+    fn advance_term_for_test(&self) -> LeaderTerm {
+        self.leader_term()
+    }
 
     /// Discard retained log entries with `index <= up_to_index` while preserving the last index
     /// and current leader term.
