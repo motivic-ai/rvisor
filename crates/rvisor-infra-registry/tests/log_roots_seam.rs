@@ -81,6 +81,7 @@ fn cold_boot_create_req(
         policy_id: 0,
         affinity_hint: AffinityHint::default(),
         job_id: JobId::ZERO,
+        batch_start_deadline_unix_ms: 0,
     }
 }
 

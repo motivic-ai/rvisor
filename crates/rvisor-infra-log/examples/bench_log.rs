@@ -78,6 +78,7 @@ fn make_create(i: u64) -> JobCreateRequest {
         policy_id: 1,
         affinity_hint: AffinityHint::default(),
         job_id: JobId::ZERO,
+        batch_start_deadline_unix_ms: 0,
     }
 }
 

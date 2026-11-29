@@ -20,6 +20,12 @@ pub enum JobKind {
     Sandbox = 0,
     /// A job that builds a content-addressed image from an `ImageBuildSpec` (`RVBS`) spec blob.
     ImageBuild = 1,
+    /// One replica of a function's pool: started from the function's template, serves calls taken
+    /// from the pool's queue, and is scaled by the autoscaler. A workflow step runs as a call here.
+    Function = 2,
+    /// One run of a workflow: its body awaits steps, journals their results, and is paused,
+    /// resumed and forked as one job.
+    Workflow = 3,
 }
 
 impl JobKind {
@@ -31,6 +37,8 @@ impl JobKind {
         match value {
             0 => Ok(Self::Sandbox),
             1 => Ok(Self::ImageBuild),
+            2 => Ok(Self::Function),
+            3 => Ok(Self::Workflow),
             _ => Err(WireError::InvalidDiscriminant {
                 field: "create_record.kind",
                 value: value as u64,
@@ -116,9 +124,22 @@ pub enum JobTier {
     OnDemand = 0,
     /// May run on any worker (reclaimable preferred) with the chosen [`PreemptionOutcome`].
     Spot = 1,
+    /// Spot that may wait for low fleet utilization to start, and starts as spot no later than
+    /// [`JobCreateRequest::batch_start_deadline_unix_ms`].
+    Batch = 2,
 }
 
-/// Behaviour requested by a [`JobTier::Spot`] job on reclaim or preemption.
+impl JobTier {
+    /// Whether jobs of this tier may run on reclaimable workers and be preempted for capacity.
+    pub const fn is_reclaimable(self) -> bool {
+        match self {
+            Self::OnDemand => false,
+            Self::Spot | Self::Batch => true,
+        }
+    }
+}
+
+/// Behaviour requested by a reclaimable-tier ([`JobTier::is_reclaimable`]) job on reclaim or preemption.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
 #[repr(u8)]
 pub enum PreemptionOutcome {
@@ -197,6 +218,7 @@ impl CreateFlags {
         match ((self.0 & Self::TIER_MASK) >> Self::TIER_SHIFT) as u8 {
             0 => Ok(JobTier::OnDemand),
             1 => Ok(JobTier::Spot),
+            2 => Ok(JobTier::Batch),
             v => Err(WireError::InvalidDiscriminant {
                 field: "create_flags.tier",
                 value: v as u64,
@@ -282,7 +304,9 @@ impl AffinityHint {
 /// - `120..136`: `affinity_hint: [u8; 16]` ([`AffinityHint`])
 /// - `136..146`: `job_id: [u8; 10]` (zero for Create; existing target ID for Resume)
 /// - `146..147`: `runtime: u8` ([`JobRuntime`])
-/// - `147..192`: `reserved: [u8; 45]` (must be zero)
+/// - `147..152`: `reserved: [u8; 5]` (must be zero)
+/// - `152..160`: `batch_start_deadline_unix_ms: u64` (non-zero iff the tier is [`JobTier::Batch`])
+/// - `160..192`: `reserved: [u8; 32]` (must be zero)
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct JobCreateRequest {
     pub record_version: u16,
@@ -301,6 +325,11 @@ pub struct JobCreateRequest {
     pub policy_id: PolicyId,
     pub affinity_hint: AffinityHint,
     pub job_id: JobId,
+    /// Wall-clock Unix ms by which a [`JobTier::Batch`] job starts, as spot if the fleet is still
+    /// busy. The API sets it once from the caller's relative `within`, so replays and failovers see
+    /// one value. Zero for every other tier. Unrelated to `deadline_unix_ms`, which bounds when the
+    /// log still accepts this request.
+    pub batch_start_deadline_unix_ms: u64,
 }
 
 impl JobCreateRequest {
@@ -314,6 +343,7 @@ impl JobCreateRequest {
         }
         validate_create_blob_tag(self.blob_tag, &self.manifest_digest, &self.spec_digest)?;
         self.flags.validate()?;
+        validate_batch_start_deadline(self.flags, self.batch_start_deadline_unix_ms)?;
         match self.flags.mode() {
             CreateMode::Create if !self.job_id.is_zero() => {
                 return Err(WireError::InvalidField(
@@ -346,7 +376,7 @@ impl JobCreateRequest {
         buf[120..136].copy_from_slice(&self.affinity_hint.to_le_bytes());
         buf[136..146].copy_from_slice(&self.job_id.to_le_bytes());
         buf[146] = self.runtime as u8;
-        // buf[147..192] stays zeroed.
+        buf[152..160].copy_from_slice(&self.batch_start_deadline_unix_ms.to_le_bytes());
         Ok(buf)
     }
 
@@ -365,7 +395,11 @@ impl JobCreateRequest {
         let blob_tag = BlobTag(bytes[2]);
         let kind = JobKind::from_u8(bytes[3])?;
         let runtime = JobRuntime::from_u8(bytes[146])?;
-        if bytes[147..192].iter().any(|&b| b != 0) {
+        if bytes[147..152]
+            .iter()
+            .chain(&bytes[160..192])
+            .any(|&b| b != 0)
+        {
             return Err(WireError::NonZeroReserved("create_record.reserved"));
         }
 
@@ -375,6 +409,8 @@ impl JobCreateRequest {
 
         let flags = CreateFlags(u32::from_le_bytes(bytes[112..116].try_into().unwrap()));
         flags.validate()?;
+        let batch_start_deadline_unix_ms = u64::from_le_bytes(bytes[152..160].try_into().unwrap());
+        validate_batch_start_deadline(flags, batch_start_deadline_unix_ms)?;
 
         let job_id = JobId::from_le_bytes(bytes[136..146].try_into().unwrap());
         match flags.mode() {
@@ -409,7 +445,20 @@ impl JobCreateRequest {
             policy_id: u32::from_le_bytes(bytes[116..120].try_into().unwrap()),
             affinity_hint: AffinityHint::from_le_bytes(bytes[120..136].try_into().unwrap()),
             job_id,
+            batch_start_deadline_unix_ms,
         })
+    }
+}
+
+fn validate_batch_start_deadline(flags: CreateFlags, deadline: u64) -> Result<(), WireError> {
+    match (flags.tier()?, deadline) {
+        (JobTier::Batch, 0) => Err(WireError::InvalidField(
+            "batch_start_deadline_unix_ms must be non-zero for JobTier::Batch",
+        )),
+        (JobTier::Batch, _) | (JobTier::OnDemand | JobTier::Spot, 0) => Ok(()),
+        (JobTier::OnDemand | JobTier::Spot, _) => Err(WireError::InvalidField(
+            "batch_start_deadline_unix_ms must be zero unless the tier is JobTier::Batch",
+        )),
     }
 }
 

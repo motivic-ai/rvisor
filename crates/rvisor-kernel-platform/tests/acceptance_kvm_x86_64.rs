@@ -937,8 +937,13 @@ fn kvm_x86_64_revoke_and_kick_racing_a_faulting_vcpu_report_the_real_fault() {
                 done.store(true, Ordering::SeqCst);
                 (res, kicks)
             });
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
             while !done.load(Ordering::SeqCst) {
                 vm.kvm.kick(vm.vcpu).expect("kick");
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "round {round}: run never returned a fault under kicks"
+                );
             }
             let (res, kicks) = runner.join().expect("runner");
             assert_eq!(

@@ -1133,7 +1133,7 @@ fn execute_slot_batch(
     // spurious `fallback_count`, and zero Wasmtime instance reset/teardown.
     let has_unsupported_kind = requests.iter().any(|r| match r.request.kind {
         JobKind::Sandbox => false,
-        JobKind::ImageBuild => true,
+        JobKind::ImageBuild | JobKind::Function | JobKind::Workflow => true,
     });
     if has_unsupported_kind {
         let mut schedulable_indices = Vec::with_capacity(b);
@@ -1158,7 +1158,7 @@ fn execute_slot_batch(
                         fallback_reason: FallbackReason::None,
                     });
                 }
-                JobKind::ImageBuild => {
+                JobKind::ImageBuild | JobKind::Function | JobKind::Workflow => {
                     decisions.push(PlacementDecision {
                         job_id: req.job_id,
                         worker_id: None,
@@ -1259,9 +1259,10 @@ fn execute_slot_batch(
     let mut has_on_demand = false;
     let mut has_spot = false;
     for req in requests {
-        match req.request.flags.tier() {
-            Ok(JobTier::Spot) => has_spot = true,
-            _ => has_on_demand = true,
+        if req.request.flags.tier().is_ok_and(JobTier::is_reclaimable) {
+            has_spot = true;
+        } else {
+            has_on_demand = true;
         }
     }
 
@@ -1316,7 +1317,7 @@ fn execute_mixed_tier_buckets(
     let mut spot_reqs = Vec::new();
 
     for (idx, req) in requests.iter().enumerate() {
-        if matches!(req.request.flags.tier(), Ok(JobTier::Spot)) {
+        if req.request.flags.tier().is_ok_and(JobTier::is_reclaimable) {
             spot_indices.push(idx);
             spot_reqs.push(req.clone());
         } else {
@@ -1506,7 +1507,7 @@ fn execute_single_wasm_bucket(
         };
 
         let mut pref_rf = pref_reg as u32;
-        if matches!(r.flags.tier(), Ok(JobTier::Spot)) {
+        if r.flags.tier().is_ok_and(JobTier::is_reclaimable) {
             pref_rf |= REQ_FLAG_IS_SPOT;
         }
         if r.flags.region_pinned() {
@@ -2105,9 +2106,10 @@ fn place_batch_native_with_extra(
     let mut has_on_demand = false;
     let mut has_spot = false;
     for req in requests {
-        match req.request.flags.tier() {
-            Ok(JobTier::Spot) => has_spot = true,
-            _ => has_on_demand = true,
+        if req.request.flags.tier().is_ok_and(JobTier::is_reclaimable) {
+            has_spot = true;
+        } else {
+            has_on_demand = true;
         }
     }
     if has_on_demand && has_spot {
@@ -2182,7 +2184,7 @@ fn place_mixed_tier_native_buckets(
     let mut spot_reqs = Vec::new();
 
     for (idx, req) in requests.iter().enumerate() {
-        if matches!(req.request.flags.tier(), Ok(JobTier::Spot)) {
+        if req.request.flags.tier().is_ok_and(JobTier::is_reclaimable) {
             spot_indices.push(idx);
             spot_reqs.push(req.clone());
         } else {
@@ -2719,6 +2721,10 @@ mod tests {
                 policy_id: 0,
                 affinity_hint: AffinityHint::default(),
                 job_id: JobId::ZERO,
+                batch_start_deadline_unix_ms: match tier {
+                    JobTier::Batch => 9_999_999_999,
+                    JobTier::OnDemand | JobTier::Spot => 0,
+                },
             },
         )
     }
@@ -2760,10 +2766,10 @@ mod tests {
 
         let requests: Vec<BatchPlacementRequest> = (1..=16)
             .map(|i| {
-                let tier = if i % 2 == 0 {
-                    JobTier::Spot
-                } else {
-                    JobTier::OnDemand
+                let tier = match i % 3 {
+                    0 => JobTier::Spot,
+                    1 => JobTier::OnDemand,
+                    _ => JobTier::Batch,
                 };
                 make_req(i, tier, 500, 512, 1)
             })
@@ -2779,9 +2785,9 @@ mod tests {
         ] {
             for &sample_k in &[0u32, 16] {
                 for &seed in &[0u64, 0xCAFE_BABE_1234_5678] {
-                    // Test homogeneous OnDemand & homogeneous Spot batches for exact bit-parity
-                    // (mixed batches split into two Wasm buckets so OnDemand never sees spot workers).
-                    for tier in [JobTier::OnDemand, JobTier::Spot] {
+                    // One tier per bucket (OnDemand, Spot, Batch) for exact bit-parity; mixed
+                    // requests split into two Wasm buckets so OnDemand never sees spot workers.
+                    for tier in [JobTier::OnDemand, JobTier::Spot, JobTier::Batch] {
                         let reqs: Vec<BatchPlacementRequest> = requests
                             .iter()
                             .filter(|r| r.request.flags.tier().unwrap() == tier)

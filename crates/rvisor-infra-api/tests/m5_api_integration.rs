@@ -2430,6 +2430,7 @@ fn security_b5_fail_closed_resume_and_cross_tenant_request_id_isolation() {
                 policy_id: 0,
                 affinity_hint: AffinityHint::default(),
                 job_id: JobId::ZERO,
+                batch_start_deadline_unix_ms: 0,
             },
             1_000,
         )
