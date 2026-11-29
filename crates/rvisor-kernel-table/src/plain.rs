@@ -10,6 +10,7 @@
 //! (`size_of::<Self>() == sum(size_of::<Field>())`), guaranteeing that
 //! identical logical rows serialize to identical bytes and identical digests.
 
+use core::any::TypeId;
 use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{
     AtomicI32, AtomicI64, AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering,
@@ -40,11 +41,15 @@ pub trait DirectMapSafe: sealed::Sealed {}
 /// `define_plain!` and `define_atomic_row!` statically enforce `#[repr(C)]`,
 /// zero internal/trailing padding (`size_of::<Self>() == PLAIN_SIZE`), and
 /// that every field is itself sealed and dense before constructing an enabled
-/// [`DirectMapSeal`](__seal::DirectMapSeal).
+/// [`DirectMapSeal`](__seal::DirectMapSeal). Enabling one by hand takes an
+/// `unsafe` block, which a `#![forbid(unsafe_code)]` crate cannot write; the
+/// macros' own `unsafe` is not subject to the caller's lint level.
 #[doc(hidden)]
 pub mod __seal {
-    /// Opaque internal witness proving a [`Plain`](crate::Plain) or
-    /// [`AtomicRow`](crate::AtomicRow) type's direct-map eligibility was
+    use core::marker::PhantomData;
+
+    /// Opaque internal witness proving the [`Plain`](crate::Plain) or
+    /// [`AtomicRow`](crate::AtomicRow) type `T`'s direct-map eligibility was
     /// certified by `rvisor-kernel-table` (built-in [`DirectMapSafe`](super::DirectMapSafe)
     /// impls, [`CachePadded`](super::CachePadded) over a dense certified inner
     /// type, or `define_plain!` / `define_atomic_row!` on a `#[repr(C)]`
@@ -52,37 +57,90 @@ pub mod __seal {
     ///
     /// External manual `impl Plain` / `impl AtomicRow` implementations inherit
     /// [`Self::DISABLED`] so safe code cannot inject raw unvalidated bytes into
-    /// `UnsafeCell<T>` via `restore_mapped_base` or staged delta page overlays.
-    #[derive(Copy, Clone, Debug, Eq, PartialEq)]
-    pub struct DirectMapSeal(bool);
+    /// `UnsafeCell<T>` via `restore_mapped_base` or staged delta page overlays,
+    /// nor have a zero-filled chunk published as initialized rows.
+    ///
+    /// Safe code cannot enable it by hand. The seal of another type is a
+    /// different type:
+    /// ```compile_fail,E0308
+    /// use core::num::NonZeroU32;
+    /// use rvisor_kernel_table::{Plain, plain::__seal::DirectMapSeal};
+    ///
+    /// #[derive(Copy, Clone)]
+    /// struct Tag(NonZeroU32);
+    ///
+    /// impl Plain for Tag {
+    ///     const __DIRECT_MAP_SEAL: DirectMapSeal<Self> = <u32 as Plain>::__DIRECT_MAP_SEAL;
+    ///     fn zeroed() -> Self {
+    ///         Tag(NonZeroU32::MIN)
+    ///     }
+    ///     fn write_plain(&self, _: &mut [u8]) {}
+    ///     fn read_plain(_: &[u8]) -> Self {
+    ///         Self::zeroed()
+    ///     }
+    /// }
+    /// ```
+    /// and the constructor the macros use is `unsafe`:
+    /// ```compile_fail,E0133
+    /// use core::num::NonZeroU32;
+    /// use rvisor_kernel_table::{Plain, plain::__seal::DirectMapSeal};
+    ///
+    /// #[derive(Copy, Clone)]
+    /// struct Tag(NonZeroU32);
+    ///
+    /// impl Plain for Tag {
+    ///     const __DIRECT_MAP_SEAL: DirectMapSeal<Self> = DirectMapSeal::__from_macro_repr_c(true);
+    ///     fn zeroed() -> Self {
+    ///         Tag(NonZeroU32::MIN)
+    ///     }
+    ///     fn write_plain(&self, _: &mut [u8]) {}
+    ///     fn read_plain(_: &[u8]) -> Self {
+    ///         Self::zeroed()
+    ///     }
+    /// }
+    /// ```
+    pub struct DirectMapSeal<T>(bool, PhantomData<fn() -> T>);
 
-    impl DirectMapSeal {
+    impl<T> DirectMapSeal<T> {
         /// Direct mapping disabled (default for all manual trait impls).
-        pub const DISABLED: Self = Self(false);
+        pub const DISABLED: Self = Self(false, PhantomData);
 
         #[inline]
-        #[allow(clippy::extra_unused_type_parameters)]
-        pub(crate) const fn from_sealed<T: super::DirectMapSafe>() -> Self {
-            Self(cfg!(target_endian = "little"))
+        pub(crate) const fn from_sealed() -> Self
+        where
+            T: super::DirectMapSafe,
+        {
+            Self(cfg!(target_endian = "little"), PhantomData)
         }
 
         #[inline]
         pub(crate) const fn from_inner(ok: bool) -> Self {
-            Self(cfg!(target_endian = "little") && ok)
+            Self(cfg!(target_endian = "little") && ok, PhantomData)
         }
 
         /// Internal constructor invoked ONLY by `define_plain!` and
         /// `define_atomic_row!` after verifying `#[repr(C)]`, zero padding
         /// (`size_of::<Self>() == PLAIN_SIZE`), and that every field is itself
         /// sealed and dense.
+        ///
+        /// # Safety
+        /// When `all_fields_certified_and_no_padding` is `true`, `T` must be a
+        /// `#[repr(C)]` struct without padding whose every field holds an
+        /// enabled seal, and whose `zeroed()` / `new_zeroed()` is that of its
+        /// fields. Unsafe code trusts an enabled seal to mean that every bit
+        /// pattern of `size_of::<T>()` bytes is a valid `T` and that the
+        /// all-zero one is its zero value.
         #[doc(hidden)]
         #[inline]
-        pub const fn __from_macro_repr_c(all_fields_certified_and_no_padding: bool) -> Self {
-            Self(cfg!(target_endian = "little") && all_fields_certified_and_no_padding)
+        pub const unsafe fn __from_macro_repr_c(all_fields_certified_and_no_padding: bool) -> Self {
+            Self(
+                cfg!(target_endian = "little") && all_fields_certified_and_no_padding,
+                PhantomData,
+            )
         }
 
         #[inline]
-        pub const fn is_enabled(self) -> bool {
+        pub const fn is_enabled(&self) -> bool {
             self.0
         }
     }
@@ -108,6 +166,27 @@ pub(crate) const fn is_atomic_direct_map_compatible<A: AtomicRow>() -> bool {
         && core::mem::size_of::<A>() >= A::PLAIN_SIZE
 }
 
+/// Whether a zero-filled host region is already a chunk of `T::zeroed()`, so it
+/// may be published without writing its slots. True only for types the crate
+/// certifies for direct mapping: every bit pattern is a valid `T`, and their
+/// `zeroed()` (integers, `Handle::INVALID`, and structs of those) is all-zero.
+#[inline]
+pub(crate) const fn is_plain_zero_fill_init<T: Plain>() -> bool {
+    is_plain_direct_map_compatible::<T>()
+}
+
+/// Whether a zero-filled host region is already a chunk of `A::new_zeroed()`.
+/// True for the direct-map certified types, plus [`crate::SeqLock`] and
+/// [`crate::OwnershipWord`]: one zero-initialised `AtomicU32` each, kept out of
+/// direct mapping only because their restore sanitises non-zero values.
+#[inline]
+pub(crate) fn is_atomic_zero_fill_init<A: AtomicRow>() -> bool {
+    let a = TypeId::of::<A>();
+    is_atomic_direct_map_compatible::<A>()
+        || a == TypeId::of::<crate::SeqLock>()
+        || a == TypeId::of::<crate::OwnershipWord>()
+}
+
 /// Plain, position-independent, zero-padding column row payload.
 ///
 /// Implementors must contain no heap pointers, references, or uninitialized
@@ -131,9 +210,15 @@ pub trait Plain: Copy + Send + Sync + 'static {
 
     /// Internal seal checked alongside [`Self::DIRECT_MAP_COMPATIBLE`].
     #[doc(hidden)]
-    const __DIRECT_MAP_SEAL: __seal::DirectMapSeal = __seal::DirectMapSeal::DISABLED;
+    const __DIRECT_MAP_SEAL: __seal::DirectMapSeal<Self> = __seal::DirectMapSeal::DISABLED;
 
-    /// Deterministic all-zero instance.
+    /// Deterministic all-zero instance: the value of every slot of a fresh
+    /// chunk, and of a row when it is allocated.
+    ///
+    /// A fresh chunk of a type the crate certifies for direct mapping (the
+    /// built-in impls and [`define_plain!`] structs of them) is zero-filled host
+    /// memory published without writing each slot. For any other impl every
+    /// slot is written with `zeroed()`, whose bytes need not be zero.
     fn zeroed() -> Self;
 
     /// Serialize `self` into `dst` (`dst.len() == Self::PLAIN_SIZE`) with
@@ -172,10 +257,16 @@ pub trait AtomicRow: Sized + Send + Sync + 'static {
 
     /// Internal seal checked alongside [`Self::DIRECT_MAP_COMPATIBLE`].
     #[doc(hidden)]
-    const __DIRECT_MAP_SEAL: __seal::DirectMapSeal = __seal::DirectMapSeal::DISABLED;
+    const __DIRECT_MAP_SEAL: __seal::DirectMapSeal<Self> = __seal::DirectMapSeal::DISABLED;
 
-    /// Create a freshly zero-initialized atomic row value (used when
-    /// initializing a newly allocated chunk before publication).
+    /// Create a freshly zero-initialized atomic row value: the value of every
+    /// slot of a fresh chunk.
+    ///
+    /// A fresh chunk of a type the crate certifies (the built-in impls and
+    /// [`define_atomic_row!`] structs of direct-map certified fields) is
+    /// zero-filled host memory published without writing each slot. For any
+    /// other impl every slot is written with `new_zeroed()`, whose bytes need
+    /// not be zero.
     fn new_zeroed() -> Self;
 
     /// Reset every atomic field to zero using atomic stores through `&self`
@@ -209,8 +300,8 @@ macro_rules! impl_plain_int {
 
             impl Plain for $ty {
                 const PLAIN_SIZE: usize = core::mem::size_of::<Self>();
-                const __DIRECT_MAP_SEAL: __seal::DirectMapSeal =
-                    __seal::DirectMapSeal::from_sealed::<Self>();
+                const __DIRECT_MAP_SEAL: __seal::DirectMapSeal<Self> =
+                    __seal::DirectMapSeal::from_sealed();
                 const DIRECT_MAP_COMPATIBLE: bool = Self::__DIRECT_MAP_SEAL.is_enabled();
 
                 #[inline]
@@ -245,7 +336,7 @@ impl DirectMapSafe for () {}
 
 impl Plain for () {
     const PLAIN_SIZE: usize = 0;
-    const __DIRECT_MAP_SEAL: __seal::DirectMapSeal = __seal::DirectMapSeal::from_sealed::<Self>();
+    const __DIRECT_MAP_SEAL: __seal::DirectMapSeal<Self> = __seal::DirectMapSeal::from_sealed();
     const DIRECT_MAP_COMPATIBLE: bool = Self::__DIRECT_MAP_SEAL.is_enabled();
 
     #[inline]
@@ -267,7 +358,7 @@ impl<T: DirectMapSafe, const N: usize> DirectMapSafe for [T; N] {}
 
 impl<T: Plain, const N: usize> Plain for [T; N] {
     const PLAIN_SIZE: usize = T::PLAIN_SIZE * N;
-    const __DIRECT_MAP_SEAL: __seal::DirectMapSeal = __seal::DirectMapSeal::from_inner(
+    const __DIRECT_MAP_SEAL: __seal::DirectMapSeal<Self> = __seal::DirectMapSeal::from_inner(
         T::DIRECT_MAP_COMPATIBLE
             && T::__DIRECT_MAP_SEAL.is_enabled()
             && core::mem::size_of::<T>() == T::PLAIN_SIZE,
@@ -304,8 +395,8 @@ macro_rules! impl_atomic_int {
 
             impl AtomicRow for $atomic {
                 const PLAIN_SIZE: usize = core::mem::size_of::<$prim>();
-                const __DIRECT_MAP_SEAL: __seal::DirectMapSeal =
-                    __seal::DirectMapSeal::from_sealed::<Self>();
+                const __DIRECT_MAP_SEAL: __seal::DirectMapSeal<Self> =
+                    __seal::DirectMapSeal::from_sealed();
                 const DIRECT_MAP_COMPATIBLE: bool = Self::__DIRECT_MAP_SEAL.is_enabled();
 
                 #[inline]
@@ -343,7 +434,7 @@ impl_atomic_int!(
 
 impl<A: AtomicRow, const N: usize> AtomicRow for [A; N] {
     const PLAIN_SIZE: usize = A::PLAIN_SIZE * N;
-    const __DIRECT_MAP_SEAL: __seal::DirectMapSeal = __seal::DirectMapSeal::from_inner(
+    const __DIRECT_MAP_SEAL: __seal::DirectMapSeal<Self> = __seal::DirectMapSeal::from_inner(
         A::DIRECT_MAP_COMPATIBLE
             && A::__DIRECT_MAP_SEAL.is_enabled()
             && core::mem::size_of::<A>() == A::PLAIN_SIZE,
@@ -437,7 +528,7 @@ impl<T> DerefMut for CachePadded<T> {
 
 impl<T: Plain> Plain for CachePadded<T> {
     const PLAIN_SIZE: usize = T::PLAIN_SIZE;
-    const __DIRECT_MAP_SEAL: __seal::DirectMapSeal = __seal::DirectMapSeal::from_inner(
+    const __DIRECT_MAP_SEAL: __seal::DirectMapSeal<Self> = __seal::DirectMapSeal::from_inner(
         T::DIRECT_MAP_COMPATIBLE
             && T::__DIRECT_MAP_SEAL.is_enabled()
             && core::mem::size_of::<T>() == T::PLAIN_SIZE,
@@ -464,7 +555,7 @@ impl<T: Plain> Plain for CachePadded<T> {
 
 impl<A: AtomicRow> AtomicRow for CachePadded<A> {
     const PLAIN_SIZE: usize = A::PLAIN_SIZE;
-    const __DIRECT_MAP_SEAL: __seal::DirectMapSeal = __seal::DirectMapSeal::from_inner(
+    const __DIRECT_MAP_SEAL: __seal::DirectMapSeal<Self> = __seal::DirectMapSeal::from_inner(
         A::DIRECT_MAP_COMPATIBLE
             && A::__DIRECT_MAP_SEAL.is_enabled()
             && core::mem::size_of::<A>() == A::PLAIN_SIZE,
@@ -566,15 +657,20 @@ macro_rules! define_plain {
             };
 
             #[doc(hidden)]
-            const __DIRECT_MAP_SEAL: $crate::plain::__seal::DirectMapSeal =
-                $crate::plain::__seal::DirectMapSeal::__from_macro_repr_c(
-                    ::core::mem::size_of::<Self>() == <Self as $crate::Plain>::PLAIN_SIZE
-                        $(
-                            && <$fty as $crate::Plain>::DIRECT_MAP_COMPATIBLE
-                            && <$fty as $crate::Plain>::__DIRECT_MAP_SEAL.is_enabled()
-                            && ::core::mem::size_of::<$fty>() == <$fty as $crate::Plain>::PLAIN_SIZE
-                        )*
-                );
+            const __DIRECT_MAP_SEAL: $crate::plain::__seal::DirectMapSeal<Self> =
+                // SAFETY: `Self` is the `#[repr(C)]` struct declared above from
+                // exactly these fields, and `zeroed()` below is fieldwise; the
+                // argument is true only without padding and with every field sealed.
+                unsafe {
+                    $crate::plain::__seal::DirectMapSeal::__from_macro_repr_c(
+                        ::core::mem::size_of::<Self>() == <Self as $crate::Plain>::PLAIN_SIZE
+                            $(
+                                && <$fty as $crate::Plain>::DIRECT_MAP_COMPATIBLE
+                                && <$fty as $crate::Plain>::__DIRECT_MAP_SEAL.is_enabled()
+                                && ::core::mem::size_of::<$fty>() == <$fty as $crate::Plain>::PLAIN_SIZE
+                            )*
+                    )
+                };
 
             const DIRECT_MAP_COMPATIBLE: bool =
                 <Self as $crate::Plain>::__DIRECT_MAP_SEAL.is_enabled();
@@ -647,15 +743,20 @@ macro_rules! define_atomic_row {
             const PLAIN_SIZE: usize = 0usize $( + <$fty as $crate::AtomicRow>::PLAIN_SIZE )*;
 
             #[doc(hidden)]
-            const __DIRECT_MAP_SEAL: $crate::plain::__seal::DirectMapSeal =
-                $crate::plain::__seal::DirectMapSeal::__from_macro_repr_c(
-                    ::core::mem::size_of::<Self>() == <Self as $crate::AtomicRow>::PLAIN_SIZE
-                        $(
-                            && <$fty as $crate::AtomicRow>::DIRECT_MAP_COMPATIBLE
-                            && <$fty as $crate::AtomicRow>::__DIRECT_MAP_SEAL.is_enabled()
-                            && ::core::mem::size_of::<$fty>() == <$fty as $crate::AtomicRow>::PLAIN_SIZE
-                        )*
-                );
+            const __DIRECT_MAP_SEAL: $crate::plain::__seal::DirectMapSeal<Self> =
+                // SAFETY: `Self` is the `#[repr(C)]` struct declared above from
+                // exactly these fields, and `new_zeroed()` below is fieldwise; the
+                // argument is true only without padding and with every field sealed.
+                unsafe {
+                    $crate::plain::__seal::DirectMapSeal::__from_macro_repr_c(
+                        ::core::mem::size_of::<Self>() == <Self as $crate::AtomicRow>::PLAIN_SIZE
+                            $(
+                                && <$fty as $crate::AtomicRow>::DIRECT_MAP_COMPATIBLE
+                                && <$fty as $crate::AtomicRow>::__DIRECT_MAP_SEAL.is_enabled()
+                                && ::core::mem::size_of::<$fty>() == <$fty as $crate::AtomicRow>::PLAIN_SIZE
+                            )*
+                    )
+                };
 
             const DIRECT_MAP_COMPATIBLE: bool =
                 <Self as $crate::AtomicRow>::__DIRECT_MAP_SEAL.is_enabled();
