@@ -200,12 +200,15 @@ fn gtest_event(line: &str, running: Option<&str>) -> Option<Event> {
     // GoogleTest 1.18 repeats skipped and failed names in a footer (`N tests, listed
     // below:`); only a line that ends the running case or carries `(N ms)` is a result.
     let trimmed = rest.trim();
-    if trimmed.contains(" test,") || trimmed.contains(" tests,") || trimmed.ends_with("listed below:")
+    if trimmed.contains(" test,")
+        || trimmed.contains(" tests,")
+        || trimmed.ends_with("listed below:")
     {
         return None;
     }
     let (name, ms) = split_name_and_ms(trimmed);
-    (running == Some(name.as_str()) || rest.contains(" ms)")).then_some(Event::End(name, status, ms))
+    (running == Some(name.as_str()) || rest.contains(" ms)"))
+        .then_some(Event::End(name, status, ms))
 }
 
 fn is_gtest_tag(line: &str) -> bool {
@@ -319,7 +322,11 @@ pub fn parse_gtest_stdout(
         .collect();
     subtests.extend(seen.into_iter().flatten());
 
-    let source = if marked { "case_markers" } else { "gtest_stdout" };
+    let source = if marked {
+        "case_markers"
+    } else {
+        "gtest_stdout"
+    };
     ParsedGtestOutput::from_subtests(source, subtests)
 }
 

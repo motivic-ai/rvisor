@@ -1475,11 +1475,11 @@ fn classify_binary_status(exec: &ExecOutcome, parsed: &ParsedGtestOutput) -> Bin
     if parsed.crashed > 0 {
         return BinaryStatus::Crashed;
     }
-    if parsed.failed > 0 {
+    if parsed.failed > 0 || parsed.not_run > 0 {
         return BinaryStatus::Failed;
     }
     if exec.exit_code == Some(0) {
-        if parsed.total() > 0 && parsed.passed == 0 && parsed.skipped == parsed.total() {
+        if parsed.passed == 0 && parsed.skipped == parsed.total() {
             BinaryStatus::Skipped
         } else {
             BinaryStatus::Passed

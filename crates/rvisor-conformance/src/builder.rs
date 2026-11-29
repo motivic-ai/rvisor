@@ -1269,9 +1269,16 @@ fn build_single_binary(
     freshness_inputs.push(gmock_a.to_path_buf());
     freshness_inputs.extend(absl_libs.iter().cloned());
 
-    // Fast path: reuse existing verified static binary if no source or link input changed.
+    // Fast path: reuse existing verified static binary if the link inputs are the same
+    // list as last time and none is newer.
+    let inputs_stamp = obj_dir.join(format!("{}.inputs", bin.name));
+    let inputs_text: String = freshness_inputs
+        .iter()
+        .map(|p| format!("{}\n", p.display()))
+        .collect();
     if !force
         && out_bin.is_file()
+        && fs::read_to_string(&inputs_stamp).is_ok_and(|s| s == inputs_text)
         && !any_newer(&freshness_inputs, &out_bin)
         && verify_static_elf(&out_bin, Some(arch)).is_ok()
     {
@@ -1427,6 +1434,7 @@ fn build_single_binary(
         };
     }
 
+    let _ = fs::write(&inputs_stamp, &inputs_text);
     let sz = fs::metadata(&out_bin).ok().map(|m| m.len());
     TargetBuildOutcome {
         name: bin.name.clone(),

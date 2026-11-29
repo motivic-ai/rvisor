@@ -119,7 +119,7 @@ fn json_roundtrip_and_escapes() {
 fn build_parser_and_catalog_classify_tiers_and_categories() {
     let sample_linux_build = r#"
 load("//tools:arch.bzl", "select_arch")
-load("//tools:defs.bzl", "cc_binary", "cc_library", "select_gtest")
+load("//tools:defs.bzl", "cc_binary", "cc_library", "select_gtest", "select_system")
 
 cc_binary(
     name = "exec_basic_workload",
@@ -208,6 +208,16 @@ cc_binary(
         "//test/util:test_main",
     ],
 )
+
+cc_binary(
+    name = "sync_test",
+    testonly = 1,
+    srcs = select_system(linux = ["sync.cc"]),
+    linkstatic = 1,
+    deps = select_gtest() + [
+        "//test/util:test_main",
+    ],
+)
 "#;
 
     let build_x86 = LinuxSyscallBuild::parse_linux_build(sample_linux_build, Arch::X86_64)
@@ -215,7 +225,7 @@ cc_binary(
     let catalog = Catalog::from_build(&build_x86, None, Arch::X86_64);
 
     assert_eq!(catalog.helper_binaries, vec!["exec_basic_workload"]);
-    assert_eq!(catalog.tests.len(), 6);
+    assert_eq!(catalog.tests.len(), 7);
 
     let find = |name: &str| catalog.tests.iter().find(|t| t.name == name).unwrap();
 
@@ -251,6 +261,9 @@ cc_binary(
     assert_eq!(pauth.supported_arches, vec![Arch::Aarch64]);
     assert!(!pauth.supports_arch(Arch::X86_64));
     assert!(pauth.supports_arch(Arch::Aarch64));
+
+    // `select_system(linux = [...])` is the linux list, not a placeholder.
+    assert_eq!(find("sync_test").srcs, vec!["sync.cc"]);
 
     // Verify arm64 select_arch picks up pointer_auth.cc.
     let build_arm = LinuxSyscallBuild::parse_linux_build(sample_linux_build, Arch::Aarch64)
@@ -344,7 +357,9 @@ DISABLED_Whole.
             "Typed/0.Works",
         ]
     );
-    assert!(parse_gtest_list("[ RUN      ] Suite.Case\n[       OK ] Suite.Case (1 ms)\n").is_empty());
+    assert!(
+        parse_gtest_list("[ RUN      ] Suite.Case\n[       OK ] Suite.Case (1 ms)\n").is_empty()
+    );
 
     // Pid 7 is the test process. Pid 9 is a child forked in `Forks` that ran on into
     // the GoogleTest loop: it fails `Forks`, passes `AfterFork` and `Last`, and exits
@@ -759,7 +774,7 @@ fn native_runner_executes_synthetic_tests_in_parallel_and_enforces_timeouts() {
         r#"#!/bin/sh
 set -e
 if [ "$1" = "--gtest_list_tests" ]; then
-  printf 'MockSuite.\n  OkCase\n  SkipCase\n  NeverRun\n'
+  printf 'MockSuite.\n  OkCase\n  SkipCase\n'
   exit 0
 fi
 test -d "$TEST_TMPDIR"
@@ -773,7 +788,35 @@ exit 0
 "#,
     );
 
-    // 2. Failing mock gtest binary emitting stdout only.
+    // 2. Exits 0 but never reports one listed case.
+    write_exec_script(
+        &bins.join("mock_partial_test"),
+        r#"#!/bin/sh
+if [ "$1" = "--gtest_list_tests" ]; then
+  printf 'PartialSuite.\n  OkCase\n  NeverRun\n'
+  exit 0
+fi
+echo "[rvisor-case] 100 run PartialSuite.OkCase 0"
+echo "[rvisor-case] 100 ok PartialSuite.OkCase 1"
+exit 0
+"#,
+    );
+
+    // 3. Linked with no test cases, as four binaries were before `select_system(linux = ...)`.
+    write_exec_script(
+        &bins.join("mock_empty_test"),
+        r#"#!/bin/sh
+if [ "$1" = "--gtest_list_tests" ]; then
+  exit 0
+fi
+echo "This test program does NOT link in any test case."
+echo "[==========] 0 tests from 0 test suites ran. (0 ms total)"
+echo "[  PASSED  ] 0 tests."
+exit 0
+"#,
+    );
+
+    // 4. Failing mock gtest binary emitting stdout only.
     write_exec_script(
         &bins.join("mock_fail_test"),
         r#"#!/bin/sh
@@ -786,7 +829,7 @@ exit 1
 "#,
     );
 
-    // 3. Hanging mock binary to test timeout + descendant cleanup.
+    // 5. Hanging mock binary to test timeout + descendant cleanup.
     write_exec_script(
         &bins.join("mock_hang_test"),
         r#"#!/bin/sh
@@ -811,16 +854,32 @@ wait
     };
 
     let (results, _wall_ms) = run_suite(&cfg).expect("run synthetic suite");
-    assert_eq!(results.len(), 3);
+    assert_eq!(results.len(), 5);
 
     let pass = results.iter().find(|r| r.name == "mock_pass_test").unwrap();
     assert_eq!(pass.status, BinaryStatus::Passed);
     assert_eq!(pass.passed, 1);
     assert_eq!(pass.skipped, 1);
     assert_eq!(pass.failed, 0);
-    assert_eq!(pass.not_run, 1);
-    assert_eq!(pass.total_subtests(), 3);
+    assert_eq!(pass.not_run, 0);
+    assert_eq!(pass.total_subtests(), 2);
     assert_eq!(pass.parser_source, "case_markers");
+
+    let partial = results
+        .iter()
+        .find(|r| r.name == "mock_partial_test")
+        .unwrap();
+    assert_eq!(partial.status, BinaryStatus::Failed);
+    assert_eq!(partial.passed, 1);
+    assert_eq!(partial.not_run, 1);
+
+    let empty = results
+        .iter()
+        .find(|r| r.name == "mock_empty_test")
+        .unwrap();
+    assert_ne!(empty.status, BinaryStatus::Passed);
+    assert_eq!(empty.status, BinaryStatus::Skipped);
+    assert_eq!(empty.total_subtests(), 0);
 
     let fail = results.iter().find(|r| r.name == "mock_fail_test").unwrap();
     assert_eq!(fail.status, BinaryStatus::Failed);
