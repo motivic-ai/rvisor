@@ -17,9 +17,9 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rvisor_infra_log::raft::{
-    BoundRaftNode, ClusterConfig, CreateBatchItem, MAX_PROPOSAL_BYTES, NodeId, NoopStateMachine,
-    RaftConfig, RaftError, RaftNode, RaftRpc, ReplicatedLog, ReplicatedShardLog, ShardStateMachine,
-    StateMachine, WalDurability, read_raft_frame, write_raft_frame,
+    BoundRaftNode, ClusterConfig, CreateBatchItem, MAX_PROPOSAL_BYTES, MIN_LEASE_MARGIN_MS, NodeId,
+    NoopStateMachine, RaftConfig, RaftError, RaftNode, RaftRpc, ReplicatedLog, ReplicatedShardLog,
+    ShardStateMachine, StateMachine, WalDurability, read_raft_frame, write_raft_frame,
 };
 use rvisor_infra_log::{ExitOutcome, JobState};
 use rvisor_protocol::{
@@ -1232,7 +1232,7 @@ fn cluster_appended_proposal_on_deposed_leader_reports_outcome_unknown() {
 /// followers stops holding it before the new leader's first write commits.
 #[test]
 fn cluster_partitioned_leader_drops_lease_before_new_leader_commits() {
-    let nodes = spawn_noop_cluster(|_| {});
+    let nodes = spawn_noop_cluster(|c| c.lease_reads = true);
     let old = wait_noop_leader(&nodes, None);
     old.propose(b"before".to_vec()).expect("commit");
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -1264,4 +1264,24 @@ fn cluster_partitioned_leader_drops_lease_before_new_leader_commits() {
         lease_end < committed,
         "old leader held its lease until after the new leader committed"
     );
+}
+
+/// Lease reads are opt-in, and a lease margin below the rounding the lease needs is refused.
+#[test]
+fn cluster_lease_reads_are_off_by_default_and_margin_is_checked() {
+    let nodes = spawn_noop_cluster(|_| {});
+    let leader = wait_noop_leader(&nodes, None);
+    leader.propose(b"x".to_vec()).expect("commit");
+    thread::sleep(Duration::from_millis(100));
+    assert!(!leader.has_lease(), "no lease unless lease_reads is on");
+
+    let bound = BoundRaftNode::<NoopStateMachine>::bind_ephemeral().expect("bind");
+    let cfg = ClusterConfig::voters_only(vec![(1, bound.addr)]);
+    let mut rcfg = RaftConfig::new(1, cfg, WalDurability::InMemory, None);
+    rcfg.lease_reads = true;
+    rcfg.lease_margin_ms = MIN_LEASE_MARGIN_MS - 1;
+    assert!(matches!(
+        RaftNode::spawn(rcfg, NoopStateMachine, Some(bound)),
+        Err(RaftError::InvalidConfig(_))
+    ));
 }

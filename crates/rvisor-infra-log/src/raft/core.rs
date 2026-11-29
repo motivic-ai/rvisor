@@ -23,8 +23,10 @@ pub const DEFAULT_ELECTION_TIMEOUT_MIN_MS: u64 = 120;
 /// Default maximum election timeout in milliseconds.
 pub const DEFAULT_ELECTION_TIMEOUT_MAX_MS: u64 = 240;
 /// Default part of `election_timeout_min_ms` the leader lease leaves for clock drift and
-/// millisecond rounding (at least 2 ms of it).
+/// millisecond rounding.
 pub const DEFAULT_LEASE_MARGIN_MS: u64 = 30;
+/// Millisecond rounding on the leader's send time and on a voter's receive time.
+pub const MIN_LEASE_MARGIN_MS: u64 = 2;
 /// Maximum pipelined `AppendEntries` RPCs in flight per peer in Replicate mode.
 const MAX_INFLIGHT_RPCS: usize = 32;
 /// Maximum entries sent per `AppendEntries` during Probe mode.
@@ -211,8 +213,12 @@ pub struct RaftCoreConfig {
     pub check_quorum: bool,
     /// Quorum liveness window in milliseconds before CheckQuorum steps the leader down.
     pub check_quorum_timeout_ms: u64,
+    /// Serve leader leases ([`RaftCore::lease_until_ms`]). Off by default: turn it on only once
+    /// every voter runs a build with the start-up vote refusal and the same
+    /// `election_timeout_min_ms` and `lease_margin_ms`.
+    pub lease_reads: bool,
     /// The leader lease lasts `election_timeout_min_ms - lease_margin_ms` from the send time of
-    /// the latest heartbeat a quorum answered; see [`RaftCore::lease_until_ms`].
+    /// the latest heartbeat a quorum answered; values below [`MIN_LEASE_MARGIN_MS`] count as it.
     pub lease_margin_ms: u64,
     /// Deterministic PRNG seed for election timeout jitter.
     pub rng_seed: u64,
@@ -229,6 +235,7 @@ impl RaftCoreConfig {
             pre_vote: true,
             check_quorum: true,
             check_quorum_timeout_ms: DEFAULT_ELECTION_TIMEOUT_MAX_MS * 2,
+            lease_reads: false,
             lease_margin_ms: DEFAULT_LEASE_MARGIN_MS,
             rng_seed: if seed == 0 { 1 } else { seed },
         }
@@ -550,15 +557,25 @@ impl RaftCore {
     /// CheckQuorum) `RequestVote` for `election_timeout_min_ms` after it, and a freshly
     /// started voter does the same, so nobody can win an election within that time of the
     /// send of any heartbeat a quorum answered. The lease is dated from the send time of the
-    /// newest heartbeat a quorum (counting this leader) answered, and lasts the election
-    /// timeout minus `lease_margin_ms`, capped at `check_quorum_timeout_ms` so that this
-    /// leader, too, refuses votes while it holds it. It therefore ends before another leader
-    /// can exist, provided every voter runs the same timeouts and the margin covers clock
-    /// drift over one election timeout plus 2 ms of rounding. Requires CheckQuorum, and the
-    /// leader's no-op applied, so the local state holds every entry committed before this
-    /// term.
+    /// newest heartbeat a quorum answered, and lasts the election timeout minus
+    /// `lease_margin_ms`, so it ends before another leader can exist. This leader counts
+    /// itself because it can only vote after stepping down, which ends its lease.
+    ///
+    /// Requirements, none of which the code can check:
+    /// - `lease_reads` is on only once every voter runs a build with the start-up refusal
+    ///   (not during a rolling upgrade or rollback across it), with the same
+    ///   `election_timeout_min_ms` and `lease_margin_ms`;
+    /// - the margin covers [`MIN_LEASE_MARGIN_MS`] of rounding plus the clock-rate difference
+    ///   between any two voters over one election timeout (the simulation tests ±10% rates);
+    /// - the leader's monotonic clock keeps running in real time: no lease reads on a host
+    ///   that can suspend, or a VM that can be paused or live-migrated, since
+    ///   `CLOCK_MONOTONIC` stops there and the lease would outlive real time.
+    ///
+    /// Also requires CheckQuorum and the leader's no-op applied, so the local state holds
+    /// every entry committed before this term.
     pub fn lease_until_ms(&self) -> Option<u64> {
-        if self.role != Role::Leader
+        if !self.cfg.lease_reads
+            || self.role != Role::Leader
             || !self.cfg.check_quorum
             || self.applied_index < self.leader_noop_index
         {
@@ -567,7 +584,7 @@ impl RaftCore {
         let lease = self
             .cfg
             .election_timeout_min_ms
-            .saturating_sub(self.cfg.lease_margin_ms)
+            .saturating_sub(self.cfg.lease_margin_ms.max(MIN_LEASE_MARGIN_MS))
             .min(self.cfg.check_quorum_timeout_ms);
         if lease == 0 {
             return None;

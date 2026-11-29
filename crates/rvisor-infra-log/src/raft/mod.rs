@@ -27,8 +27,9 @@ pub mod wire;
 
 pub use core::{
     CommittedEntry, DEFAULT_ELECTION_TIMEOUT_MAX_MS, DEFAULT_ELECTION_TIMEOUT_MIN_MS,
-    DEFAULT_HEARTBEAT_INTERVAL_MS, DEFAULT_LEASE_MARGIN_MS, HardState, PersistAck, PersistRequest,
-    RaftCore, RaftCoreConfig, RaftEffect, RaftError, RecoveredState, Role, Snapshot,
+    DEFAULT_HEARTBEAT_INTERVAL_MS, DEFAULT_LEASE_MARGIN_MS, HardState, MIN_LEASE_MARGIN_MS,
+    PersistAck, PersistRequest, RaftCore, RaftCoreConfig, RaftEffect, RaftError, RecoveredState,
+    Role, Snapshot,
 };
 pub use node::{
     BoundRaftNode, CommitReceipt, NoopStateMachine, RaftConfig, RaftNode, ReplicatedLog,

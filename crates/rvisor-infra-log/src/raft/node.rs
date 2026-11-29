@@ -20,8 +20,8 @@ use rvisor_protocol::LeaderTerm;
 
 use crate::raft::core::{
     CommittedEntry, DEFAULT_ELECTION_TIMEOUT_MAX_MS, DEFAULT_ELECTION_TIMEOUT_MIN_MS,
-    DEFAULT_HEARTBEAT_INTERVAL_MS, DEFAULT_LEASE_MARGIN_MS, PersistAck, RaftCore, RaftCoreConfig,
-    RaftEffect, RaftError, RecoveredState, Role,
+    DEFAULT_HEARTBEAT_INTERVAL_MS, DEFAULT_LEASE_MARGIN_MS, MIN_LEASE_MARGIN_MS, PersistAck,
+    RaftCore, RaftCoreConfig, RaftEffect, RaftError, RecoveredState, Role,
 };
 use crate::raft::transport::{PartitionControl, TcpTransport};
 use crate::raft::wal::{RaftWal, WalDurability, WalWriter};
@@ -103,8 +103,9 @@ pub trait ReplicatedLog: Send + Sync {
     fn remove_voter(&self, node_id: NodeId) -> Result<u64, RaftError>;
     fn is_leader(&self) -> bool;
     /// `true` while a read of this leader's applied state is linearizable without a ReadIndex
-    /// round (see [`RaftCore::lease_until_ms`]). Read right after asking; `false` means use
-    /// [`ReplicatedLog::read_index`].
+    /// round. Read right after asking; `false` means use [`ReplicatedLog::read_index`].
+    /// Always `false` unless [`RaftConfig::lease_reads`] is on; see
+    /// [`RaftCore::lease_until_ms`] for when that is safe.
     fn has_lease(&self) -> bool {
         false
     }
@@ -129,7 +130,11 @@ pub struct RaftConfig {
     pub pre_vote: bool,
     pub check_quorum: bool,
     pub check_quorum_timeout_ms: u64,
-    /// See [`RaftCoreConfig::lease_margin_ms`]; must be the same on every voter.
+    /// Off by default. See [`RaftCoreConfig::lease_reads`] and [`RaftCore::lease_until_ms`]:
+    /// only once every voter runs a build with the start-up vote refusal and the same timeouts.
+    pub lease_reads: bool,
+    /// See [`RaftCoreConfig::lease_margin_ms`]; must be the same on every voter and at least
+    /// [`MIN_LEASE_MARGIN_MS`] when `lease_reads` is on.
     pub lease_margin_ms: u64,
     pub default_timeout: Duration,
     pub rng_seed: Option<u64>,
@@ -153,6 +158,7 @@ impl RaftConfig {
             pre_vote: true,
             check_quorum: true,
             check_quorum_timeout_ms: DEFAULT_ELECTION_TIMEOUT_MAX_MS * 2,
+            lease_reads: false,
             lease_margin_ms: DEFAULT_LEASE_MARGIN_MS,
             default_timeout: DEFAULT_OP_TIMEOUT,
             rng_seed: None,
@@ -267,6 +273,11 @@ impl<S: StateMachine> RaftNode<S> {
         if config.node_id == 0 {
             return Err(RaftError::InvalidConfig("node_id must be >= 1".into()));
         }
+        if config.lease_reads && config.lease_margin_ms < MIN_LEASE_MARGIN_MS {
+            return Err(RaftError::InvalidConfig(format!(
+                "lease_margin_ms must be >= {MIN_LEASE_MARGIN_MS} with lease_reads"
+            )));
+        }
         config
             .initial_config
             .validate()
@@ -321,6 +332,7 @@ impl<S: StateMachine> RaftNode<S> {
             pre_vote: config.pre_vote,
             check_quorum: config.check_quorum,
             check_quorum_timeout_ms: config.check_quorum_timeout_ms,
+            lease_reads: config.lease_reads,
             lease_margin_ms: config.lease_margin_ms,
             rng_seed,
         };
@@ -1452,6 +1464,8 @@ impl<S: StateMachine> RaftActor<S> {
                         leader_hint,
                         current_term,
                     } => {
+                        // Before the Persist that carries any vote this step-down allows.
+                        self.lease_until_ms.store(0, Ordering::Release);
                         self.fail_proposal_waiters(RaftError::OutcomeUnknown {
                             leader_hint,
                             current_term,

@@ -174,6 +174,10 @@ struct SimNode {
     disk: SimDisk,
     core_cfg: RaftCoreConfig,
     initial_config: ClusterConfig,
+    /// This node's clock rate in parts per thousand of simulated real time, and the
+    /// `(real, local)` instant it last changed at.
+    clock_permille: u64,
+    clock_base: (u64, u64),
 }
 
 struct InFlightRpc {
@@ -238,6 +242,9 @@ struct Simulator {
     leadership_lost: Vec<NodeId>,
     disk_stall_until: HashMap<NodeId, u64>,
     disk_stall_pct: u64,
+    /// Hold the next `AppendEntriesResp` from `.0` to `.1` in the network `.2` ms longer.
+    hold_reply: Option<(NodeId, NodeId, u64)>,
+    held_replies: u64,
     durable_checked: u64,
 }
 
@@ -258,6 +265,7 @@ impl Simulator {
             core_cfg.election_timeout_min_ms = 80;
             core_cfg.election_timeout_max_ms = 160;
             core_cfg.check_quorum_timeout_ms = 200;
+            core_cfg.lease_reads = true;
             core_cfg.rng_seed = rng.next_u64() | 1;
 
             let core = RaftCore::new(
@@ -275,6 +283,8 @@ impl Simulator {
                     disk: SimDisk::default(),
                     core_cfg,
                     initial_config: initial_config.clone(),
+                    clock_permille: 1000,
+                    clock_base: (0, 0),
                 },
             );
         }
@@ -311,6 +321,8 @@ impl Simulator {
             leadership_lost: Vec::new(),
             disk_stall_until: HashMap::new(),
             disk_stall_pct: 0,
+            hold_reply: None,
+            held_replies: 0,
             durable_checked: 0,
         }
     }
@@ -345,7 +357,7 @@ impl Simulator {
 
     fn propose_on(&mut self, id: NodeId, payload: &[u8]) -> u64 {
         let mut effects = Vec::new();
-        let now = self.now_ms;
+        let now = self.local_ms(id);
         let assigned = self
             .nodes
             .get_mut(&id)
@@ -360,6 +372,29 @@ impl Simulator {
     fn block_both(&mut self, a: NodeId, b: NodeId) {
         self.blocked.insert((a, b), true);
         self.blocked.insert((b, a), true);
+    }
+
+    /// `id`'s own clock: every `RaftCore` call on a node uses it, so the margin meets drift.
+    fn local_ms(&self, id: NodeId) -> u64 {
+        self.nodes.get(&id).map_or(self.now_ms, |n| {
+            n.clock_base.1 + (self.now_ms - n.clock_base.0) * n.clock_permille / 1000
+        })
+    }
+
+    fn set_clock_rate(&mut self, id: NodeId, permille: u64) {
+        let local = self.local_ms(id);
+        let node = self.nodes.get_mut(&id).unwrap();
+        node.clock_base = (self.now_ms, local);
+        node.clock_permille = permille;
+    }
+
+    /// Give every node a clock rate within ±`max_off_permille` of real time.
+    fn skew_clocks(&mut self, max_off_permille: u64) {
+        let ids: Vec<NodeId> = self.nodes.keys().copied().collect();
+        for id in ids {
+            let rate = 1000 - max_off_permille + self.rng.range(2 * max_off_permille + 1);
+            self.set_clock_rate(id, rate);
+        }
     }
 
     fn stall_disk(&mut self, id: NodeId, for_ms: u64) {
@@ -413,13 +448,14 @@ impl Simulator {
                         .is_none_or(|n| n.disk.pending_wal.is_empty());
                     if delay == 0 && queue_empty && !self.disk_stalled(from) {
                         let pid = req.persist_id;
+                        let now = self.local_ms(from);
                         let mut next_eff = Vec::new();
                         if let Some(node) = self.nodes.get_mut(&from) {
                             node.disk.apply_persist(&req);
                             if let Some(core) = node.core.as_mut() {
                                 core.on_persisted(
                                     PersistAck { persist_id: pid },
-                                    self.now_ms,
+                                    now,
                                     &mut next_eff,
                                 );
                             }
@@ -542,7 +578,15 @@ impl Simulator {
         if self.rng.chance_pct(self.scenario.drop_pct) {
             return;
         }
-        let delay = 1 + self.rng.range(self.scenario.max_net_delay_ms.max(1));
+        let mut delay = 1 + self.rng.range(self.scenario.max_net_delay_ms.max(1));
+        if let Some((hf, ht, extra)) = self.hold_reply
+            && (hf, ht) == (from, to)
+            && matches!(rpc, RaftRpc::AppendEntriesResp { .. })
+        {
+            delay += extra;
+            self.hold_reply = None;
+            self.held_replies += 1;
+        }
         self.net.push(InFlightRpc {
             deliver_at_ms: self.now_ms + delay,
             from,
@@ -568,6 +612,7 @@ impl Simulator {
             }
             let mut last_pid: Option<u64> = None;
             let mut effects = Vec::new();
+            let now = self.local_ms(id);
             if let Some(node) = self.nodes.get_mut(&id) {
                 if node.core.is_none() {
                     continue;
@@ -583,7 +628,7 @@ impl Simulator {
                 if let Some(pid) = last_pid
                     && let Some(core) = node.core.as_mut()
                 {
-                    core.on_persisted(PersistAck { persist_id: pid }, self.now_ms, &mut effects);
+                    core.on_persisted(PersistAck { persist_id: pid }, now, &mut effects);
                 }
             }
             if !effects.is_empty() {
@@ -618,10 +663,11 @@ impl Simulator {
                 continue;
             }
             let mut effects = Vec::new();
+            let now = self.local_ms(msg.to);
             if let Some(node) = self.nodes.get_mut(&msg.to)
                 && let Some(core) = node.core.as_mut()
             {
-                core.handle_rpc(msg.rpc, self.now_ms, &mut effects);
+                core.handle_rpc(msg.rpc, now, &mut effects);
             }
             if !effects.is_empty() {
                 self.process_effects(msg.to, effects);
@@ -633,10 +679,11 @@ impl Simulator {
         let node_ids: Vec<NodeId> = self.nodes.keys().copied().collect();
         for id in node_ids {
             let mut effects = Vec::new();
+            let now = self.local_ms(id);
             if let Some(node) = self.nodes.get_mut(&id)
                 && let Some(core) = node.core.as_mut()
             {
-                core.tick(self.now_ms, &mut effects);
+                core.tick(now, &mut effects);
             }
             if !effects.is_empty() {
                 self.process_effects(id, effects);
@@ -661,10 +708,11 @@ impl Simulator {
         self.next_proposal_seq += 1;
         let payload = seq.to_le_bytes().to_vec();
         let mut effects = Vec::new();
+        let now = self.local_ms(target);
         let assigned = if let Some(node) = self.nodes.get_mut(&target)
             && let Some(core) = node.core.as_mut()
         {
-            core.propose_batch(vec![payload], None, self.now_ms, &mut effects)
+            core.propose_batch(vec![payload], None, now, &mut effects)
                 .ok()
                 .and_then(|v| v.first().map(|&(idx, _)| idx))
         } else {
@@ -683,10 +731,11 @@ impl Simulator {
         self.pending_read_min_index
             .insert(req_id, self.max_committed_index);
         let mut effects = Vec::new();
+        let now = self.local_ms(target);
         if let Some(node) = self.nodes.get_mut(&target)
             && let Some(core) = node.core.as_mut()
         {
-            core.read_index(req_id, self.now_ms, &mut effects);
+            core.read_index(req_id, now, &mut effects);
         }
         if !effects.is_empty() {
             self.process_effects(target, effects);
@@ -703,6 +752,7 @@ impl Simulator {
     }
 
     fn restart_node(&mut self, id: NodeId) {
+        let now = self.local_ms(id);
         if let Some(node) = self.nodes.get_mut(&id) {
             if node.core.is_some() {
                 return;
@@ -718,7 +768,7 @@ impl Simulator {
                 cfg,
                 node.initial_config.clone(),
                 recovered,
-                self.now_ms,
+                now,
             ));
         }
     }
@@ -758,6 +808,7 @@ impl Simulator {
             return;
         }
         let leader_id = leaders[0];
+        let leader_now = self.local_ms(leader_id);
         let mut effects = Vec::new();
         match self.reconfig_stage {
             0 => {
@@ -789,7 +840,7 @@ impl Simulator {
                                 node_id: new_id,
                                 addr: node_addr(new_id),
                             },
-                            self.now_ms,
+                            leader_now,
                             &mut effects,
                         )
                         .is_ok()
@@ -805,6 +856,7 @@ impl Simulator {
                     core_cfg.election_timeout_min_ms = 80;
                     core_cfg.election_timeout_max_ms = 160;
                     core_cfg.check_quorum_timeout_ms = 200;
+                    core_cfg.lease_reads = true;
                     core_cfg.rng_seed = self.rng.next_u64() | 1;
                     let new_core = RaftCore::new(
                         core_cfg.clone(),
@@ -821,6 +873,8 @@ impl Simulator {
                             disk: SimDisk::default(),
                             core_cfg,
                             initial_config: learner_init,
+                            clock_permille: 1000,
+                            clock_base: (self.now_ms, self.now_ms),
                         },
                     );
                     self.reconfig_new_node = Some(new_id);
@@ -836,7 +890,7 @@ impl Simulator {
                     && core
                         .propose_conf_change(
                             ConfChange::PromoteLearner { node_id: new_id },
-                            self.now_ms,
+                            leader_now,
                             &mut effects,
                         )
                         .is_ok()
@@ -866,7 +920,7 @@ impl Simulator {
                     && core
                         .propose_conf_change(
                             ConfChange::RemoveVoter { node_id: victim },
-                            self.now_ms,
+                            leader_now,
                             &mut effects,
                         )
                         .is_ok()
@@ -1184,7 +1238,7 @@ impl Simulator {
             .core
             .as_ref()
             .and_then(RaftCore::lease_until_ms)
-            .is_some_and(|until| self.now_ms < until)
+            .is_some_and(|until| self.local_ms(id) < until)
     }
 
     fn run(mut self) {
@@ -1242,13 +1296,14 @@ impl Simulator {
                     let seq = self.next_proposal_seq;
                     self.next_proposal_seq += 1;
                     let mut effects = Vec::new();
+                    let best_now = self.local_ms(best_lid);
                     let assigned = self.nodes.get_mut(&best_lid).and_then(|n| {
                         n.core
                             .as_mut()?
                             .propose_batch(
                                 vec![seq.to_le_bytes().to_vec()],
                                 None,
-                                self.now_ms,
+                                best_now,
                                 &mut effects,
                             )
                             .ok()
@@ -2320,7 +2375,8 @@ fn dst_restarted_follower_does_not_break_the_lease() {
     }
 }
 
-/// Lease Safety over the partition and crash seed mix, with ReadIndex and disk stalls.
+/// Lease Safety over the partition and crash seed mix, with ReadIndex, disk stalls and
+/// clocks within ±10% of real time (the 30 ms margin of 80 ms covers that).
 #[test]
 fn dst_lease_safety_partitions_and_crashes_1000_seeds() {
     for seed in 21_000..22_000 {
@@ -2343,13 +2399,15 @@ fn dst_lease_safety_partitions_and_crashes_1000_seeds() {
             },
         );
         sim.disk_stall_pct = 5;
+        sim.skew_clocks(100);
         sim.run();
     }
 }
 
-/// The lease is dated from when the leader sent what a follower answered, not from when the
-/// answer arrived: an acknowledgement held back by a slow disk arrives after the follower's
-/// vote-refusal window has already run out.
+/// The lease is not dated from the arrival of any reply: an acknowledgement held back by a
+/// slow disk (echoing a context the leader already had) arrives after the follower's
+/// vote-refusal window has run out. A held reply with a new context is in
+/// `dst_lease_ends_before_the_earliest_possible_election`.
 #[test]
 fn dst_lease_is_dated_from_the_send_not_the_reply() {
     for seed in 0..300 {
@@ -2378,4 +2436,85 @@ fn dst_lease_is_dated_from_the_send_not_the_reply() {
         });
         assert!(elected, "seed {seed}: no new leader was elected");
     }
+}
+
+/// The adversary for the lease: 1 ms network and steps, synchronous disks, clocks within
+/// ±10% of real time, and a candidate that retries every few ms. The old leader is cut off
+/// from the anchor follower right after the anchor's last acknowledgement, which in odd seeds
+/// is held in the network for longer than the margin. Half the seeds put the leader's clock
+/// at -10% and the anchor's at +10%. A new leader is then elected as soon as the anchor's
+/// refusal window allows. The 14 ms margin is about the least ±10% needs over 80 ms, so the
+/// closest seed has a few ms of slack: a lease 5 ms longer, or one dated from when a reply
+/// arrived, fails here.
+#[test]
+fn dst_lease_ends_before_the_earliest_possible_election() {
+    const LEASE_MARGIN_MS: u64 = 14;
+    let mut min_slack = i64::MAX;
+    for seed in 0..400u64 {
+        let mut sim = Simulator::new(
+            301_800 + seed,
+            Scenario {
+                max_net_delay_ms: 1,
+                max_wal_delay_ms: 0,
+                ..quiet_scenario()
+            },
+        );
+        sim.skew_clocks(100);
+        for id in 1..=3 {
+            sim.nodes.get_mut(&id).unwrap().core_cfg.lease_margin_ms = LEASE_MARGIN_MS;
+            sim.crash_node(id);
+            sim.restart_node(id);
+        }
+        let leader = sim.run_until_leader();
+        let term = sim.core(leader).current_term();
+        settle(&mut sim, leader);
+        let followers = others(leader);
+        let (anchor, eager) = (followers[0], followers[1]);
+        if seed % 4 < 2 {
+            sim.set_clock_rate(leader, 900);
+            sim.set_clock_rate(anchor, 1100);
+        }
+
+        sim.block_both(leader, eager);
+        let node = sim.nodes.get_mut(&eager).unwrap();
+        node.core_cfg.election_timeout_min_ms = 2;
+        node.core_cfg.election_timeout_max_ms = 4;
+        sim.crash_node(eager);
+        sim.restart_node(eager);
+        for _ in 0..seed % 40 {
+            sim.step_ms(1);
+        }
+
+        sim.hold_reply = Some((anchor, leader, if seed % 2 == 1 { 60 } else { 0 }));
+        while sim.held_replies == 0 {
+            sim.step_ms(1);
+        }
+        sim.blocked.insert((leader, anchor), true);
+
+        let mut lease_end = None;
+        let elected_at = (0..3_000).find_map(|_| {
+            sim.step_ms(1);
+            if lease_end.is_none() && !sim.holds_lease(leader) {
+                lease_end = Some(sim.now_ms);
+            }
+            sim.current_leaders()
+                .iter()
+                .any(|&id| sim.core(id).current_term() > term)
+                .then_some(sim.now_ms)
+        });
+        let elected_at = elected_at.unwrap_or_else(|| panic!("seed {seed}: no new leader"));
+        let lease_end = lease_end.unwrap_or_else(|| panic!("seed {seed}: lease never ended"));
+        let slack = elected_at as i64 - lease_end as i64;
+        assert!(
+            slack >= 0,
+            "seed {seed}: lease outlived the election by {}",
+            -slack
+        );
+        min_slack = min_slack.min(slack);
+    }
+    eprintln!("minimum slack between lease end and the next leader: {min_slack} ms");
+    assert!(
+        min_slack <= 5,
+        "the adversary no longer elects close to the lease end"
+    );
 }

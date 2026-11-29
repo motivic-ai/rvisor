@@ -672,7 +672,8 @@ fn run_read_trial(trial: usize, clients: usize, secs: f64) {
     let nodes: Vec<Arc<RaftNode<NoopStateMachine>>> = (1..=3u64)
         .zip(bounds)
         .map(|(id, b)| {
-            let rcfg = RaftConfig::new(id, cfg.clone(), WalDurability::InMemory, None);
+            let mut rcfg = RaftConfig::new(id, cfg.clone(), WalDurability::InMemory, None);
+            rcfg.lease_reads = true;
             Arc::new(RaftNode::spawn(rcfg, NoopStateMachine, Some(b)).expect("spawn"))
         })
         .collect();
