@@ -1,0 +1,2303 @@
+//! M5 C8 tenancy admin/inspection, tenant alias directory, Issue #105 shared-address
+//! ingress name/certificate directory, and Issue #98 read-only `/v1/frontend/*` JSON
+//! display routes.
+
+use rvisor_infra_log::JobState;
+use rvisor_protocol::{JobId, TenantId};
+
+use crate::directory::{
+    BalancingPolicy, CertificateMetadata, CustomDomainRecord, DirectoryError, DomainKind,
+    DomainOwnership, ExposureMode, IngressLookupOutcome, IngressLookupRecord, IngressRouteRecord,
+    IngressTarget, IngressTlsMode, PLATFORM_WILDCARD_TENANT_ID, PrivateKeyBytes, ReplicaEndpoint,
+    ReplicaState,
+};
+use crate::http::{HttpRequest, HttpResponse};
+use crate::json::{JsonObject, JsonValue, parse_json};
+use crate::router::TenantQuotaMode;
+use crate::routes::{
+    ApiState, DEFAULT_TENANT_ID, SandboxView, backend_unavailable_response, format_job_id,
+    get_non_null, job_summary_to_json, membership_unavailable_response, membership_worker_to_json,
+    now_unix_ms, parse_job_id, parse_json_u32, worker_summary_to_json,
+};
+use crate::tenancy::{
+    ApiKeyMetadata, AuthIdentity, TenancyError, TenantQuotaSnapshot, TenantRecord, TenantRegistry,
+    TierQuota, TierQuotaUsage,
+};
+
+// ============================================================================
+// 1. Read-Only `/v1/frontend/*` JSON Display Surface (Issue #98)
+// ============================================================================
+
+/// Dispatch read-only `/v1/frontend/*` requests.
+///
+/// Guarantees:
+/// - ALWAYS returns `Content-Type: application/json` regardless of `Accept`.
+/// - Strictly read-only: rejects every non-`GET`/`HEAD` method with `405 Method Not Allowed`.
+pub(crate) fn dispatch_frontend(
+    req: &HttpRequest,
+    auth: AuthIdentity,
+    state: &ApiState,
+) -> HttpResponse {
+    if req.method != "GET" && req.method != "HEAD" {
+        return HttpResponse::error(
+            true,
+            405,
+            "Method Not Allowed",
+            "method_not_allowed",
+            "/v1/frontend/* is read-only; use GET",
+        )
+        .with_header("Allow", "GET, HEAD");
+    }
+
+    if req.path == "/v1/frontend/sandboxes" {
+        return handle_frontend_list_sandboxes(auth, state);
+    }
+    if let Some(id_str) = req.path.strip_prefix("/v1/frontend/sandboxes/") {
+        if id_str.is_empty() || id_str.contains('/') {
+            return HttpResponse::error(true, 404, "Not Found", "not_found", "unknown route");
+        }
+        return handle_frontend_get_sandbox(id_str, auth, state);
+    }
+    if req.path == "/v1/frontend/workers" {
+        if matches!(auth, AuthIdentity::Tenant(_)) {
+            return HttpResponse::error(
+                true,
+                403,
+                "Forbidden",
+                "forbidden",
+                "tenant API keys cannot list cluster workers",
+            );
+        }
+        return handle_frontend_list_workers(state);
+    }
+    if req.path == "/v1/frontend/quotas" {
+        return handle_frontend_quotas(req, auth, state);
+    }
+
+    HttpResponse::error(
+        true,
+        404,
+        "Not Found",
+        "not_found",
+        "unknown frontend route",
+    )
+}
+
+fn handle_frontend_list_sandboxes(auth: AuthIdentity, state: &ApiState) -> HttpResponse {
+    let mut jobs = match state.backend.list_jobs() {
+        Ok(j) => j,
+        Err(err) => return backend_unavailable_response(&err, true),
+    };
+    if let AuthIdentity::Tenant(tid) = auth {
+        jobs.retain(|j| j.tenant_id == tid);
+    }
+
+    let mut pending = 0u64;
+    let mut placed = 0u64;
+    let mut running = 0u64;
+    let mut exited = 0u64;
+    let mut items = Vec::with_capacity(jobs.len());
+    for job in &jobs {
+        match job.state {
+            JobState::Pending => pending += 1,
+            JobState::Placed => placed += 1,
+            JobState::Running => running += 1,
+            JobState::Exited => exited += 1,
+        }
+        let mut val = job_summary_to_json(job);
+        if let JsonValue::Object(ref mut map) = val {
+            map.insert("tenant_id".into(), JsonValue::from(job.tenant_id));
+        }
+        items.push(val);
+    }
+
+    let mut summary = JsonObject::new();
+    summary.insert("total".into(), JsonValue::from(jobs.len() as u64));
+    summary.insert("pending".into(), JsonValue::from(pending));
+    summary.insert("placed".into(), JsonValue::from(placed));
+    summary.insert("running".into(), JsonValue::from(running));
+    summary.insert("exited".into(), JsonValue::from(exited));
+    summary.insert(
+        "shard_count".into(),
+        JsonValue::from(u64::from(state.backend.shard_count())),
+    );
+
+    let mut obj = JsonObject::new();
+    obj.insert("surface".into(), JsonValue::from("frontend_readonly_v1"));
+    obj.insert("sandboxes".into(), JsonValue::Array(items));
+    obj.insert("summary".into(), JsonValue::Object(summary));
+    HttpResponse::json(200, "OK", &JsonValue::Object(obj))
+}
+
+fn handle_frontend_get_sandbox(id_str: &str, auth: AuthIdentity, state: &ApiState) -> HttpResponse {
+    let job_id = match parse_job_id(id_str) {
+        Ok(id) => id,
+        Err(msg) => {
+            return HttpResponse::error(true, 400, "Bad Request", "invalid_job_id", &msg);
+        }
+    };
+
+    let status = match state.backend.query_job(job_id) {
+        Ok(st) => st,
+        Err(err) => return backend_unavailable_response(&err, true),
+    };
+    if !status.found {
+        return HttpResponse::error(
+            true,
+            404,
+            "Not Found",
+            "not_found",
+            &format!("sandbox {} not found", format_job_id(job_id)),
+        );
+    }
+    if let AuthIdentity::Tenant(tid) = auth
+        && status.create_request.is_none_or(|r| r.tenant_id != tid)
+    {
+        return HttpResponse::error(
+            true,
+            404,
+            "Not Found",
+            "not_found",
+            &format!("sandbox {} not found", format_job_id(job_id)),
+        );
+    }
+
+    let view = SandboxView::from_query_status(&status);
+    let mut val = view.to_json_value();
+    if let JsonValue::Object(ref mut map) = val {
+        map.insert("surface".into(), JsonValue::from("frontend_readonly_v1"));
+        if let Some(cr) = status.create_request {
+            map.insert("tenant_id".into(), JsonValue::from(cr.tenant_id));
+            map.insert("cpu_millis".into(), JsonValue::from(cr.cpu_millis));
+            map.insert("memory_mib".into(), JsonValue::from(cr.memory_mib));
+        }
+    }
+    HttpResponse::json(200, "OK", &val)
+}
+
+fn handle_frontend_list_workers(state: &ApiState) -> HttpResponse {
+    if let Some(ref membership) = state.membership {
+        let workers = match membership.list_membership_workers() {
+            Ok(w) => w,
+            Err(err) => return membership_unavailable_response(&err, true),
+        };
+        let mut ready = 0u64;
+        let mut draining = 0u64;
+        let mut reclaimable = 0u64;
+        for w in &workers {
+            if w.draining {
+                draining += 1;
+            } else {
+                ready += 1;
+            }
+            if w.reclaimable {
+                reclaimable += 1;
+            }
+        }
+        let mut summary = JsonObject::new();
+        summary.insert("total".into(), JsonValue::from(workers.len() as u64));
+        summary.insert("ready".into(), JsonValue::from(ready));
+        summary.insert("draining".into(), JsonValue::from(draining));
+        summary.insert("reclaimable".into(), JsonValue::from(reclaimable));
+
+        let items: Vec<JsonValue> = workers.iter().map(membership_worker_to_json).collect();
+        let mut obj = JsonObject::new();
+        obj.insert("surface".into(), JsonValue::from("frontend_readonly_v1"));
+        obj.insert("workers".into(), JsonValue::Array(items));
+        obj.insert("summary".into(), JsonValue::Object(summary));
+        return HttpResponse::json(200, "OK", &JsonValue::Object(obj));
+    }
+
+    let workers = match state.backend.list_workers() {
+        Ok(w) => w,
+        Err(err) => return backend_unavailable_response(&err, true),
+    };
+
+    let mut ready = 0u64;
+    let mut draining = 0u64;
+    let mut reclaimable = 0u64;
+    for w in &workers {
+        if w.draining {
+            draining += 1;
+        } else {
+            ready += 1;
+        }
+        if w.reclaimable {
+            reclaimable += 1;
+        }
+    }
+
+    let mut summary = JsonObject::new();
+    summary.insert("total".into(), JsonValue::from(workers.len() as u64));
+    summary.insert("ready".into(), JsonValue::from(ready));
+    summary.insert("draining".into(), JsonValue::from(draining));
+    summary.insert("reclaimable".into(), JsonValue::from(reclaimable));
+
+    let items: Vec<JsonValue> = workers.iter().map(worker_summary_to_json).collect();
+    let mut obj = JsonObject::new();
+    obj.insert("surface".into(), JsonValue::from("frontend_readonly_v1"));
+    obj.insert("workers".into(), JsonValue::Array(items));
+    obj.insert("summary".into(), JsonValue::Object(summary));
+    HttpResponse::json(200, "OK", &JsonValue::Object(obj))
+}
+
+fn handle_frontend_quotas(req: &HttpRequest, auth: AuthIdentity, state: &ApiState) -> HttpResponse {
+    let shard_ids = reconcile_all_shards(state);
+
+    match auth {
+        AuthIdentity::Tenant(tid) => {
+            let Some(snap) = state.tenants.quota_snapshot(tid, &shard_ids) else {
+                return HttpResponse::error(
+                    true,
+                    404,
+                    "Not Found",
+                    "not_found",
+                    &format!("tenant {tid} not found"),
+                );
+            };
+            let mut obj = JsonObject::new();
+            obj.insert("surface".into(), JsonValue::from("frontend_readonly_v1"));
+            obj.insert(
+                "quotas".into(),
+                JsonValue::Array(vec![quota_snapshot_to_json(&snap)]),
+            );
+            HttpResponse::json(200, "OK", &JsonValue::Object(obj))
+        }
+        AuthIdentity::Admin | AuthIdentity::Unauthenticated => {
+            if let Some(raw_tid) = req.query_param("tenant_id") {
+                let Ok(tid) = raw_tid.trim().parse::<u64>() else {
+                    return HttpResponse::error(
+                        true,
+                        400,
+                        "Bad Request",
+                        "invalid_request",
+                        "invalid tenant_id query parameter",
+                    );
+                };
+                let Some(snap) = state.tenants.quota_snapshot(tid, &shard_ids) else {
+                    return HttpResponse::error(
+                        true,
+                        404,
+                        "Not Found",
+                        "not_found",
+                        &format!("tenant {tid} not found"),
+                    );
+                };
+                let mut obj = JsonObject::new();
+                obj.insert("surface".into(), JsonValue::from("frontend_readonly_v1"));
+                obj.insert(
+                    "quotas".into(),
+                    JsonValue::Array(vec![quota_snapshot_to_json(&snap)]),
+                );
+                return HttpResponse::json(200, "OK", &JsonValue::Object(obj));
+            }
+            let tenants = state.tenants.list_tenants();
+            let mut items = Vec::with_capacity(tenants.len());
+            for t in tenants {
+                if let Some(snap) = state.tenants.quota_snapshot(t.tenant_id, &shard_ids) {
+                    items.push(quota_snapshot_to_json(&snap));
+                }
+            }
+            let mut obj = JsonObject::new();
+            obj.insert("surface".into(), JsonValue::from("frontend_readonly_v1"));
+            obj.insert("quotas".into(), JsonValue::Array(items));
+            HttpResponse::json(200, "OK", &JsonValue::Object(obj))
+        }
+    }
+}
+
+// ============================================================================
+// 2. Tenancy Admin & Inspection (`/v1/tenants*`)
+// ============================================================================
+
+pub(crate) fn dispatch_tenants(
+    req: &HttpRequest,
+    auth: AuthIdentity,
+    state: &ApiState,
+    wants_json: bool,
+) -> HttpResponse {
+    if req.path == "/v1/tenants" {
+        return match req.method.as_str() {
+            "POST" => handle_create_tenant(req, auth, state),
+            "GET" | "HEAD" => {
+                if let Err(resp) = require_authenticated(auth, true) {
+                    return resp;
+                }
+                handle_list_tenants(auth, state)
+            }
+            _ => HttpResponse::error(
+                wants_json,
+                405,
+                "Method Not Allowed",
+                "method_not_allowed",
+                "supported methods: GET, POST",
+            ),
+        };
+    }
+
+    let Some(rest) = req.path.strip_prefix("/v1/tenants/") else {
+        return HttpResponse::error(wants_json, 404, "Not Found", "not_found", "unknown route");
+    };
+    if rest.is_empty() {
+        return HttpResponse::error(wants_json, 404, "Not Found", "not_found", "unknown route");
+    }
+
+    if let Err(resp) = require_authenticated(auth, true) {
+        return resp;
+    }
+
+    if let Some((id_str, action)) = rest.split_once('/') {
+        let tenant_id = match parse_tenant_id(id_str) {
+            Ok(id) => id,
+            Err(msg) => {
+                return HttpResponse::error(true, 400, "Bad Request", "invalid_tenant_id", &msg);
+            }
+        };
+        if let AuthIdentity::Tenant(caller_tid) = auth
+            && caller_tid != tenant_id
+        {
+            return HttpResponse::error(
+                true,
+                403,
+                "Forbidden",
+                "forbidden",
+                "cannot access another tenant's resources",
+            );
+        }
+        return match action {
+            "keys" => match req.method.as_str() {
+                "POST" => {
+                    if let Err(resp) = require_admin(
+                        auth,
+                        true,
+                        "only admin can issue or register tenant API keys",
+                    ) {
+                        return resp;
+                    }
+                    handle_create_tenant_key(tenant_id, req, state)
+                }
+                "GET" | "HEAD" => handle_list_tenant_keys(tenant_id, state),
+                _ => HttpResponse::error(
+                    true,
+                    405,
+                    "Method Not Allowed",
+                    "method_not_allowed",
+                    "supported methods: GET, POST",
+                ),
+            },
+            "quotas" => match req.method.as_str() {
+                "GET" | "HEAD" => handle_get_tenant_quotas(tenant_id, state),
+                _ => HttpResponse::error(
+                    true,
+                    405,
+                    "Method Not Allowed",
+                    "method_not_allowed",
+                    "use GET",
+                ),
+            },
+            _ => HttpResponse::error(true, 404, "Not Found", "not_found", "unknown tenant route"),
+        };
+    }
+
+    let tenant_id = match parse_tenant_id(rest) {
+        Ok(id) => id,
+        Err(msg) => {
+            return HttpResponse::error(true, 400, "Bad Request", "invalid_tenant_id", &msg);
+        }
+    };
+    if let AuthIdentity::Tenant(caller_tid) = auth
+        && caller_tid != tenant_id
+    {
+        return HttpResponse::error(
+            true,
+            403,
+            "Forbidden",
+            "forbidden",
+            "cannot access another tenant's record",
+        );
+    }
+
+    match req.method.as_str() {
+        "GET" | "HEAD" => handle_get_tenant(tenant_id, state),
+        _ => HttpResponse::error(
+            true,
+            405,
+            "Method Not Allowed",
+            "method_not_allowed",
+            "use GET",
+        ),
+    }
+}
+
+fn handle_create_tenant(req: &HttpRequest, auth: AuthIdentity, state: &ApiState) -> HttpResponse {
+    if let Err(resp) = require_admin(auth, true, "tenant API keys cannot create tenants") {
+        return resp;
+    }
+    let obj = match parse_json_body_object(req) {
+        Ok(o) => o,
+        Err(msg) => return HttpResponse::error(true, 400, "Bad Request", "invalid_request", &msg),
+    };
+
+    let Some(tenant_id) = get_non_null(&obj, "tenant_id").and_then(JsonValue::as_u64) else {
+        return HttpResponse::error(
+            true,
+            400,
+            "Bad Request",
+            "invalid_request",
+            "`tenant_id` must be a non-zero unsigned integer",
+        );
+    };
+    let name = get_non_null(&obj, "name")
+        .and_then(JsonValue::as_str)
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| format!("tenant-{tenant_id}"));
+
+    let quota_mode = match get_non_null(&obj, "quota_mode").and_then(JsonValue::as_str) {
+        Some(raw) => match TenantQuotaMode::parse(raw) {
+            Ok(m) => m,
+            Err(msg) => {
+                return HttpResponse::error(true, 400, "Bad Request", "invalid_request", &msg);
+            }
+        },
+        None => TenantQuotaMode::HomeShard,
+    };
+    let enabled = get_non_null(&obj, "enabled")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(true);
+
+    let on_demand = match get_non_null(&obj, "on_demand") {
+        Some(v) => match parse_tier_quota_json(v, TierQuota::default_on_demand()) {
+            Ok(q) => q,
+            Err(msg) => {
+                return HttpResponse::error(true, 400, "Bad Request", "invalid_request", &msg);
+            }
+        },
+        None => TierQuota::default_on_demand(),
+    };
+    let spot = match get_non_null(&obj, "spot") {
+        Some(v) => match parse_tier_quota_json(v, TierQuota::default_spot()) {
+            Ok(q) => q,
+            Err(msg) => {
+                return HttpResponse::error(true, 400, "Bad Request", "invalid_request", &msg);
+            }
+        },
+        None => TierQuota::default_spot(),
+    };
+    let global_rate_limit = match get_non_null(&obj, "global_rate_limit") {
+        Some(v) => match v.as_object() {
+            Some(gobj) => {
+                let rate = get_non_null(gobj, "rate_per_sec")
+                    .and_then(|x| parse_json_u32(x, "rate_per_sec").ok());
+                let Some(rate) = rate else {
+                    return HttpResponse::error(
+                        true,
+                        400,
+                        "Bad Request",
+                        "invalid_request",
+                        "`global_rate_limit.rate_per_sec` must be a u32",
+                    );
+                };
+                let burst = get_non_null(gobj, "burst")
+                    .and_then(|x| parse_json_u32(x, "burst").ok())
+                    .unwrap_or(rate);
+                Some((rate, burst))
+            }
+            None => {
+                return HttpResponse::error(
+                    true,
+                    400,
+                    "Bad Request",
+                    "invalid_request",
+                    "`global_rate_limit` must be a JSON object",
+                );
+            }
+        },
+        None => None,
+    };
+
+    // Validate optional initial `api_key` BEFORE creating the tenant so an invalid key
+    // format never leaves behind a half-created tenant (Minor 4).
+    let validated_initial_key = match get_non_null(&obj, "api_key") {
+        Some(v) => {
+            let Some(raw) = v.as_str() else {
+                return HttpResponse::error(
+                    true,
+                    400,
+                    "Bad Request",
+                    "invalid_request",
+                    "`api_key` must be a string",
+                );
+            };
+            match TenantRegistry::validate_api_key_format(raw) {
+                Ok(valid) => Some(valid),
+                Err(err) => return map_tenancy_error(&err),
+            }
+        }
+        None => None,
+    };
+
+    let record = TenantRecord {
+        tenant_id,
+        name,
+        quota_mode,
+        enabled,
+        on_demand,
+        spot,
+        global_rate_limit,
+        created_at_unix_ms: now_unix_ms(),
+    };
+    let created = match state.tenants.create_tenant(record) {
+        Ok(r) => r,
+        Err(err) => return map_tenancy_error(&err),
+    };
+
+    let mut out = tenant_record_to_json_obj(&created);
+    if let Some(raw_key) = validated_initial_key {
+        match state
+            .tenants
+            .register_api_key(tenant_id, "initial", raw_key)
+        {
+            Ok(issued) => {
+                out.insert("key_id".into(), JsonValue::from(issued.metadata.key_id));
+                out.insert("api_key".into(), JsonValue::from(issued.plaintext_key));
+            }
+            Err(err) => return map_tenancy_error(&err),
+        }
+    } else if get_non_null(&obj, "issue_key").and_then(JsonValue::as_bool) == Some(true) {
+        match state.tenants.issue_api_key(tenant_id, "initial") {
+            Ok(issued) => {
+                out.insert("key_id".into(), JsonValue::from(issued.metadata.key_id));
+                out.insert("api_key".into(), JsonValue::from(issued.plaintext_key));
+            }
+            Err(err) => return map_tenancy_error(&err),
+        }
+    }
+
+    HttpResponse::json(201, "Created", &JsonValue::Object(out))
+}
+
+fn handle_list_tenants(auth: AuthIdentity, state: &ApiState) -> HttpResponse {
+    let tenants = match auth {
+        AuthIdentity::Tenant(tid) => state.tenants.get_tenant(tid).into_iter().collect(),
+        AuthIdentity::Admin | AuthIdentity::Unauthenticated => state.tenants.list_tenants(),
+    };
+    let items: Vec<JsonValue> = tenants
+        .iter()
+        .map(|t| JsonValue::Object(tenant_record_to_json_obj(t)))
+        .collect();
+    let mut obj = JsonObject::new();
+    obj.insert("tenants".into(), JsonValue::Array(items));
+    HttpResponse::json(200, "OK", &JsonValue::Object(obj))
+}
+
+fn handle_get_tenant(tenant_id: TenantId, state: &ApiState) -> HttpResponse {
+    let Some(tenant) = state.tenants.get_tenant(tenant_id) else {
+        return HttpResponse::error(
+            true,
+            404,
+            "Not Found",
+            "not_found",
+            &format!("tenant {tenant_id} not found"),
+        );
+    };
+    let keys = state.tenants.list_api_keys(tenant_id).unwrap_or_default();
+    let mut obj = tenant_record_to_json_obj(&tenant);
+    obj.insert(
+        "keys".into(),
+        JsonValue::Array(keys.iter().map(api_key_metadata_to_json).collect()),
+    );
+    HttpResponse::json(200, "OK", &JsonValue::Object(obj))
+}
+
+fn handle_create_tenant_key(
+    tenant_id: TenantId,
+    req: &HttpRequest,
+    state: &ApiState,
+) -> HttpResponse {
+    let body_obj = if req.body.iter().all(u8::is_ascii_whitespace) {
+        JsonObject::new()
+    } else {
+        match parse_json_body_object(req) {
+            Ok(o) => o,
+            Err(msg) => {
+                return HttpResponse::error(true, 400, "Bad Request", "invalid_request", &msg);
+            }
+        }
+    };
+
+    let label = get_non_null(&body_obj, "label")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("default")
+        .to_owned();
+
+    let issued = match get_non_null(&body_obj, "key")
+        .or_else(|| get_non_null(&body_obj, "api_key"))
+        .and_then(JsonValue::as_str)
+    {
+        Some(custom) => state.tenants.register_api_key(tenant_id, label, custom),
+        None => state.tenants.issue_api_key(tenant_id, label),
+    };
+
+    match issued {
+        Ok(k) => {
+            let mut obj = JsonObject::new();
+            obj.insert("key_id".into(), JsonValue::from(k.metadata.key_id));
+            obj.insert("tenant_id".into(), JsonValue::from(k.metadata.tenant_id));
+            obj.insert("label".into(), JsonValue::from(k.metadata.label));
+            obj.insert("api_key".into(), JsonValue::from(k.plaintext_key));
+            obj.insert(
+                "created_at_unix_ms".into(),
+                JsonValue::from(k.metadata.created_at_unix_ms),
+            );
+            HttpResponse::json(201, "Created", &JsonValue::Object(obj))
+        }
+        Err(err) => map_tenancy_error(&err),
+    }
+}
+
+fn handle_list_tenant_keys(tenant_id: TenantId, state: &ApiState) -> HttpResponse {
+    match state.tenants.list_api_keys(tenant_id) {
+        Ok(keys) => {
+            let mut obj = JsonObject::new();
+            obj.insert("tenant_id".into(), JsonValue::from(tenant_id));
+            obj.insert(
+                "keys".into(),
+                JsonValue::Array(keys.iter().map(api_key_metadata_to_json).collect()),
+            );
+            HttpResponse::json(200, "OK", &JsonValue::Object(obj))
+        }
+        Err(err) => map_tenancy_error(&err),
+    }
+}
+
+fn handle_get_tenant_quotas(tenant_id: TenantId, state: &ApiState) -> HttpResponse {
+    let shard_ids = reconcile_all_shards(state);
+    let Some(snap) = state.tenants.quota_snapshot(tenant_id, &shard_ids) else {
+        return HttpResponse::error(
+            true,
+            404,
+            "Not Found",
+            "not_found",
+            &format!("tenant {tenant_id} not found"),
+        );
+    };
+    HttpResponse::json(200, "OK", &quota_snapshot_to_json(&snap))
+}
+
+fn reconcile_all_shards(state: &ApiState) -> Vec<u16> {
+    let shard_ids = state.backend.shard_ids();
+    let now_ms = now_unix_ms();
+    for &sid in &shard_ids {
+        // Capture commit_gen BEFORE snapshotting the shard log so concurrent commits
+        // occurring after this snapshot are preserved during reconciliation (B8).
+        let snapshot_gen = state.tenants.current_commit_gen();
+        if let Ok(summaries) = state.backend.list_jobs_for_shard(sid) {
+            state
+                .tenants
+                .reconcile_shard_with_gen(sid, &summaries, snapshot_gen, now_ms, |jid| {
+                    state.backend.query_job(jid).ok()
+                });
+        }
+    }
+    shard_ids
+}
+
+// ============================================================================
+// 3. Tenant Alias Directory (`/v1/aliases*`)
+// ============================================================================
+
+pub(crate) fn dispatch_aliases(
+    req: &HttpRequest,
+    auth: AuthIdentity,
+    state: &ApiState,
+    wants_json: bool,
+) -> HttpResponse {
+    if let Err(resp) = require_authenticated(auth, true) {
+        return resp;
+    }
+
+    if req.path == "/v1/aliases" {
+        if req.method != "GET" && req.method != "HEAD" {
+            return HttpResponse::error(
+                wants_json,
+                405,
+                "Method Not Allowed",
+                "method_not_allowed",
+                "use GET",
+            );
+        }
+        let tenant_id = resolve_caller_tenant_id(auth, req, None);
+        let bindings = state.aliases.list_for_tenant(tenant_id);
+        let items: Vec<JsonValue> = bindings.iter().map(alias_binding_to_json).collect();
+        let mut obj = JsonObject::new();
+        obj.insert("tenant_id".into(), JsonValue::from(tenant_id));
+        obj.insert("aliases".into(), JsonValue::Array(items));
+        return HttpResponse::json(200, "OK", &JsonValue::Object(obj));
+    }
+
+    let Some(alias) = req.path.strip_prefix("/v1/aliases/") else {
+        return HttpResponse::error(wants_json, 404, "Not Found", "not_found", "unknown route");
+    };
+    if alias.is_empty() || alias.contains('/') {
+        return HttpResponse::error(
+            wants_json,
+            404,
+            "Not Found",
+            "not_found",
+            "unknown alias path",
+        );
+    }
+
+    match req.method.as_str() {
+        "PUT" => handle_put_alias(alias, req, auth, state),
+        "GET" | "HEAD" => handle_get_alias(alias, req, auth, state),
+        "DELETE" => handle_delete_alias(alias, req, auth, state),
+        _ => HttpResponse::error(
+            true,
+            405,
+            "Method Not Allowed",
+            "method_not_allowed",
+            "supported methods: GET, PUT, DELETE",
+        ),
+    }
+}
+
+fn handle_put_alias(
+    alias: &str,
+    req: &HttpRequest,
+    auth: AuthIdentity,
+    state: &ApiState,
+) -> HttpResponse {
+    let obj = match parse_json_body_object(req) {
+        Ok(o) => o,
+        Err(msg) => return HttpResponse::error(true, 400, "Bad Request", "invalid_request", &msg),
+    };
+    let Some(job_id_str) = get_non_null(&obj, "job_id")
+        .or_else(|| get_non_null(&obj, "sandbox_id"))
+        .and_then(JsonValue::as_str)
+    else {
+        return HttpResponse::error(
+            true,
+            400,
+            "Bad Request",
+            "invalid_request",
+            "`job_id` is required",
+        );
+    };
+    let job_id = match parse_job_id(job_id_str) {
+        Ok(id) => id,
+        Err(msg) => return HttpResponse::error(true, 400, "Bad Request", "invalid_job_id", &msg),
+    };
+
+    let body_tid = get_non_null(&obj, "tenant_id").and_then(JsonValue::as_u64);
+    if let (AuthIdentity::Tenant(auth_tid), Some(req_tid)) = (auth, body_tid)
+        && req_tid != auth_tid
+    {
+        return HttpResponse::error(
+            true,
+            403,
+            "Forbidden",
+            "forbidden",
+            "cannot bind alias for another tenant",
+        );
+    }
+    let tenant_id = resolve_caller_tenant_id(auth, req, body_tid);
+    let body_network_id = get_non_null(&obj, "network_id").and_then(JsonValue::as_u64);
+
+    // Fail-closed sandbox & network ownership check for tenant callers (B4):
+    // NEVER allow aliasing a nonexistent/foreign JobId or claiming a foreign network_id.
+    let network_id = match auth {
+        AuthIdentity::Tenant(auth_tid) => {
+            let status = match state.backend.query_job(job_id) {
+                Ok(st) => st,
+                Err(err) => return backend_unavailable_response(&err, true),
+            };
+            if !status.found
+                || status
+                    .create_request
+                    .is_none_or(|r| r.tenant_id != auth_tid)
+            {
+                return HttpResponse::error(
+                    true,
+                    404,
+                    "Not Found",
+                    "not_found",
+                    &format!("sandbox {} not found", format_job_id(job_id)),
+                );
+            }
+            let allowed_network_id = status
+                .placement
+                .map(|p| p.network_id)
+                .filter(|&nid| nid != 0)
+                .unwrap_or(auth_tid);
+            if let Some(req_net) = body_network_id {
+                if req_net != allowed_network_id {
+                    return HttpResponse::error(
+                        true,
+                        403,
+                        "Forbidden",
+                        "forbidden",
+                        "network_id does not match tenant's owned sandbox network",
+                    );
+                }
+                req_net
+            } else {
+                allowed_network_id
+            }
+        }
+        AuthIdentity::Admin | AuthIdentity::Unauthenticated => body_network_id.unwrap_or(tenant_id),
+    };
+
+    match state.aliases.set(tenant_id, network_id, alias, job_id) {
+        Ok(binding) => HttpResponse::json(200, "OK", &alias_binding_to_json(&binding)),
+        Err(err) => map_directory_error(&err),
+    }
+}
+
+fn handle_get_alias(
+    alias: &str,
+    req: &HttpRequest,
+    auth: AuthIdentity,
+    state: &ApiState,
+) -> HttpResponse {
+    let tenant_id = resolve_caller_tenant_id(auth, req, None);
+    let Some(binding) = state.aliases.get(tenant_id, alias) else {
+        return HttpResponse::error(
+            true,
+            404,
+            "Not Found",
+            "not_found",
+            &format!("alias `{alias}` not found"),
+        );
+    };
+    HttpResponse::json(200, "OK", &alias_binding_to_json(&binding))
+}
+
+fn handle_delete_alias(
+    alias: &str,
+    req: &HttpRequest,
+    auth: AuthIdentity,
+    state: &ApiState,
+) -> HttpResponse {
+    let tenant_id = resolve_caller_tenant_id(auth, req, None);
+    let Some(removed) = state.aliases.delete(tenant_id, alias) else {
+        return HttpResponse::error(
+            true,
+            404,
+            "Not Found",
+            "not_found",
+            &format!("alias `{alias}` not found"),
+        );
+    };
+    let mut obj = JsonObject::new();
+    obj.insert("deleted".into(), JsonValue::from(true));
+    obj.insert("alias".into(), JsonValue::from(removed.alias));
+    obj.insert("tenant_id".into(), JsonValue::from(removed.tenant_id));
+    obj.insert(
+        "job_id".into(),
+        JsonValue::from(format_job_id(removed.job_id)),
+    );
+    HttpResponse::json(200, "OK", &JsonValue::Object(obj))
+}
+
+// ============================================================================
+// 4. Shared-Address Ingress Name & Certificate Directory (`/v1/ingress/*`)
+// ============================================================================
+
+pub(crate) fn dispatch_ingress(
+    req: &HttpRequest,
+    auth: AuthIdentity,
+    state: &ApiState,
+) -> HttpResponse {
+    if req.path == "/v1/ingress/lookup" {
+        if let Err(resp) = require_admin(auth, true, "only admin/edge can query ingress lookup") {
+            return resp;
+        }
+        if req.method != "GET" && req.method != "HEAD" {
+            return HttpResponse::error(
+                true,
+                405,
+                "Method Not Allowed",
+                "method_not_allowed",
+                "use GET",
+            );
+        }
+        return handle_ingress_lookup(req, state);
+    }
+
+    if let Err(resp) = require_authenticated(auth, true) {
+        return resp;
+    }
+
+    if req.path == "/v1/ingress/routes" {
+        return match req.method.as_str() {
+            "POST" | "PUT" => handle_ingress_upsert_route(req, auth, state),
+            "DELETE" => handle_ingress_delete_route(req, auth, state),
+            _ => HttpResponse::error(
+                true,
+                405,
+                "Method Not Allowed",
+                "method_not_allowed",
+                "supported methods: POST, PUT, DELETE",
+            ),
+        };
+    }
+
+    if req.path == "/v1/ingress/domains" {
+        return match req.method.as_str() {
+            "POST" => handle_ingress_register_domain(req, auth, state),
+            _ => HttpResponse::error(
+                true,
+                405,
+                "Method Not Allowed",
+                "method_not_allowed",
+                "use POST",
+            ),
+        };
+    }
+
+    if let Some(rest) = req.path.strip_prefix("/v1/ingress/domains/") {
+        if let Some((host, action)) = rest.split_once('/') {
+            if action.contains('/') {
+                return HttpResponse::error(true, 404, "Not Found", "not_found", "unknown route");
+            }
+            return match action {
+                "verify" => {
+                    if req.method != "POST" {
+                        return HttpResponse::error(
+                            true,
+                            405,
+                            "Method Not Allowed",
+                            "method_not_allowed",
+                            "use POST",
+                        );
+                    }
+                    handle_ingress_verify_domain(host, req, auth, state)
+                }
+                "revoke" => {
+                    if req.method != "POST" {
+                        return HttpResponse::error(
+                            true,
+                            405,
+                            "Method Not Allowed",
+                            "method_not_allowed",
+                            "use POST",
+                        );
+                    }
+                    handle_ingress_revoke_domain(host, auth, state)
+                }
+                _ => HttpResponse::error(true, 404, "Not Found", "not_found", "unknown action"),
+            };
+        }
+        if req.method != "GET" && req.method != "HEAD" {
+            return HttpResponse::error(
+                true,
+                405,
+                "Method Not Allowed",
+                "method_not_allowed",
+                "use GET",
+            );
+        }
+        return handle_ingress_get_domain(rest, auth, state);
+    }
+
+    if let Some(rest) = req.path.strip_prefix("/v1/ingress/acme/")
+        && let Some((host, token)) = rest.split_once('/')
+        && !token.is_empty()
+        && !token.contains('/')
+    {
+        return match req.method.as_str() {
+            "PUT" => handle_ingress_set_acme(host, token, req, auth, state),
+            "GET" | "HEAD" => {
+                if let Err(resp) = require_admin(
+                    auth,
+                    true,
+                    "only admin/edge can query ACME HTTP-01 challenges",
+                ) {
+                    return resp;
+                }
+                handle_ingress_lookup_acme(host, token, state)
+            }
+            _ => HttpResponse::error(
+                true,
+                405,
+                "Method Not Allowed",
+                "method_not_allowed",
+                "supported methods: GET, PUT",
+            ),
+        };
+    }
+
+    if req.path == "/v1/ingress/certs" {
+        return match req.method.as_str() {
+            "POST" | "PUT" => handle_ingress_store_cert(req, auth, state),
+            "GET" | "HEAD" => {
+                let tid = resolve_caller_tenant_id(auth, req, None);
+                let items: Vec<JsonValue> = state
+                    .certs
+                    .list_metadata_for_tenant(tid)
+                    .iter()
+                    .map(cert_metadata_to_json)
+                    .collect();
+                let mut obj = JsonObject::new();
+                obj.insert("tenant_id".into(), JsonValue::from(tid));
+                obj.insert("certificates".into(), JsonValue::Array(items));
+                HttpResponse::json(200, "OK", &JsonValue::Object(obj))
+            }
+            _ => HttpResponse::error(
+                true,
+                405,
+                "Method Not Allowed",
+                "method_not_allowed",
+                "supported methods: GET, POST, PUT",
+            ),
+        };
+    }
+
+    if let Some(cert_id_str) = req.path.strip_prefix("/v1/ingress/certs/") {
+        if req.method != "GET" && req.method != "HEAD" {
+            return HttpResponse::error(
+                true,
+                405,
+                "Method Not Allowed",
+                "method_not_allowed",
+                "use GET",
+            );
+        }
+        let Ok(cert_id) = cert_id_str.trim().parse::<u64>() else {
+            return HttpResponse::error(
+                true,
+                400,
+                "Bad Request",
+                "invalid_request",
+                "cert_id must be a u64",
+            );
+        };
+        let tid = resolve_caller_tenant_id(auth, req, None);
+        let Some(meta) = state.certs.get_metadata(tid, cert_id) else {
+            return HttpResponse::error(
+                true,
+                404,
+                "Not Found",
+                "not_found",
+                "certificate not found",
+            );
+        };
+        return HttpResponse::json(200, "OK", &cert_metadata_to_json(&meta));
+    }
+
+    HttpResponse::error(true, 404, "Not Found", "not_found", "unknown ingress route")
+}
+
+fn handle_ingress_register_domain(
+    req: &HttpRequest,
+    auth: AuthIdentity,
+    state: &ApiState,
+) -> HttpResponse {
+    let obj = match parse_json_body_object(req) {
+        Ok(o) => o,
+        Err(msg) => return HttpResponse::error(true, 400, "Bad Request", "invalid_request", &msg),
+    };
+    let Some(host) = get_non_null(&obj, "hostname")
+        .or_else(|| get_non_null(&obj, "host"))
+        .and_then(JsonValue::as_str)
+    else {
+        return HttpResponse::error(
+            true,
+            400,
+            "Bad Request",
+            "invalid_request",
+            "`hostname` is required",
+        );
+    };
+    let body_tid = get_non_null(&obj, "tenant_id").and_then(JsonValue::as_u64);
+    if let (AuthIdentity::Tenant(auth_tid), Some(req_tid)) = (auth, body_tid)
+        && req_tid != auth_tid
+    {
+        return HttpResponse::error(
+            true,
+            403,
+            "Forbidden",
+            "forbidden",
+            "cannot register custom domain for another tenant",
+        );
+    }
+    let tenant_id = resolve_caller_tenant_id(auth, req, body_tid);
+
+    match state.ingress.register_custom_domain(tenant_id, host) {
+        Ok(rec) => HttpResponse::json(201, "Created", &custom_domain_to_json(&rec)),
+        Err(err) => map_directory_error(&err),
+    }
+}
+
+fn handle_ingress_get_domain(host: &str, auth: AuthIdentity, state: &ApiState) -> HttpResponse {
+    let Some(rec) = state.ingress.get_custom_domain(host) else {
+        return HttpResponse::error(
+            true,
+            404,
+            "Not Found",
+            "not_found",
+            &format!("domain `{host}` not found"),
+        );
+    };
+    if let AuthIdentity::Tenant(tid) = auth
+        && rec.tenant_id != tid
+    {
+        return HttpResponse::error(
+            true,
+            404,
+            "Not Found",
+            "not_found",
+            &format!("domain `{host}` not found"),
+        );
+    }
+    HttpResponse::json(200, "OK", &custom_domain_to_json(&rec))
+}
+
+fn handle_ingress_verify_domain(
+    host: &str,
+    req: &HttpRequest,
+    auth: AuthIdentity,
+    state: &ApiState,
+) -> HttpResponse {
+    // B7: Custom domain ownership verification attests out-of-band DNS TXT proof and
+    // MUST require Admin privileges so tenants cannot self-verify arbitrary domains.
+    if let Err(resp) = require_admin(
+        auth,
+        true,
+        "custom domain verification requires admin DNS TXT attestation",
+    ) {
+        return resp;
+    }
+    let obj = match parse_json_body_object(req) {
+        Ok(o) => o,
+        Err(msg) => return HttpResponse::error(true, 400, "Bad Request", "invalid_request", &msg),
+    };
+    let Some(txt_token) = get_non_null(&obj, "txt_token").and_then(JsonValue::as_str) else {
+        return HttpResponse::error(
+            true,
+            400,
+            "Bad Request",
+            "invalid_request",
+            "`txt_token` is required",
+        );
+    };
+    let is_admin = is_admin_identity(auth);
+    let tenant_id = resolve_caller_tenant_id(auth, req, None);
+    match state
+        .ingress
+        .verify_custom_domain(tenant_id, is_admin, host, txt_token)
+    {
+        Ok(rec) => HttpResponse::json(200, "OK", &custom_domain_to_json(&rec)),
+        Err(err) => map_directory_error(&err),
+    }
+}
+
+fn handle_ingress_revoke_domain(host: &str, auth: AuthIdentity, state: &ApiState) -> HttpResponse {
+    let is_admin = is_admin_identity(auth);
+    let tenant_id = match auth {
+        AuthIdentity::Tenant(tid) => tid,
+        AuthIdentity::Admin | AuthIdentity::Unauthenticated => DEFAULT_TENANT_ID,
+    };
+    match state
+        .ingress
+        .revoke_custom_domain(tenant_id, is_admin, host)
+    {
+        Ok(rec) => HttpResponse::json(200, "OK", &custom_domain_to_json(&rec)),
+        Err(err) => map_directory_error(&err),
+    }
+}
+
+fn handle_ingress_set_acme(
+    host: &str,
+    token: &str,
+    req: &HttpRequest,
+    auth: AuthIdentity,
+    state: &ApiState,
+) -> HttpResponse {
+    let obj = match parse_json_body_object(req) {
+        Ok(o) => o,
+        Err(msg) => return HttpResponse::error(true, 400, "Bad Request", "invalid_request", &msg),
+    };
+    let Some(key_auth) = get_non_null(&obj, "key_authorization").and_then(JsonValue::as_str) else {
+        return HttpResponse::error(
+            true,
+            400,
+            "Bad Request",
+            "invalid_request",
+            "`key_authorization` is required",
+        );
+    };
+    let is_admin = is_admin_identity(auth);
+    let tenant_id = resolve_caller_tenant_id(auth, req, None);
+    match state
+        .ingress
+        .set_acme_http01(tenant_id, is_admin, host, token, key_auth)
+    {
+        Ok(ch) => {
+            let mut out = JsonObject::new();
+            out.insert("hostname".into(), JsonValue::from(ch.hostname));
+            out.insert("token".into(), JsonValue::from(ch.token));
+            out.insert(
+                "key_authorization".into(),
+                JsonValue::from(ch.key_authorization),
+            );
+            out.insert("directory_version".into(), JsonValue::from(ch.version));
+            HttpResponse::json(200, "OK", &JsonValue::Object(out))
+        }
+        Err(err) => map_directory_error(&err),
+    }
+}
+
+fn handle_ingress_lookup_acme(host: &str, token: &str, state: &ApiState) -> HttpResponse {
+    let dir_ver = state.ingress.directory_version();
+    let Some(ch) = state.ingress.lookup_acme_http01(host, token) else {
+        let mut obj = JsonObject::new();
+        obj.insert("error".into(), JsonValue::from("not_found"));
+        obj.insert(
+            "message".into(),
+            JsonValue::from("ACME HTTP-01 challenge not found or domain revoked"),
+        );
+        obj.insert("directory_version".into(), JsonValue::from(dir_ver));
+        return HttpResponse::json(404, "Not Found", &JsonValue::Object(obj));
+    };
+    let mut obj = JsonObject::new();
+    obj.insert("hostname".into(), JsonValue::from(ch.hostname));
+    obj.insert("token".into(), JsonValue::from(ch.token));
+    obj.insert(
+        "key_authorization".into(),
+        JsonValue::from(ch.key_authorization),
+    );
+    obj.insert("directory_version".into(), JsonValue::from(dir_ver));
+    HttpResponse::json(200, "OK", &JsonValue::Object(obj))
+}
+
+fn handle_ingress_upsert_route(
+    req: &HttpRequest,
+    auth: AuthIdentity,
+    state: &ApiState,
+) -> HttpResponse {
+    let obj = match parse_json_body_object(req) {
+        Ok(o) => o,
+        Err(msg) => return HttpResponse::error(true, 400, "Bad Request", "invalid_request", &msg),
+    };
+    let Some(host) = get_non_null(&obj, "hostname")
+        .or_else(|| get_non_null(&obj, "host"))
+        .and_then(JsonValue::as_str)
+    else {
+        return HttpResponse::error(
+            true,
+            400,
+            "Bad Request",
+            "invalid_request",
+            "`hostname` is required",
+        );
+    };
+
+    let body_tid = get_non_null(&obj, "tenant_id").and_then(JsonValue::as_u64);
+    if let (AuthIdentity::Tenant(auth_tid), Some(req_tid)) = (auth, body_tid)
+        && req_tid != auth_tid
+    {
+        return HttpResponse::error(
+            true,
+            403,
+            "Forbidden",
+            "forbidden",
+            "cannot register ingress route for another tenant",
+        );
+    }
+    let tenant_id = resolve_caller_tenant_id(auth, req, body_tid);
+    let is_admin = is_admin_identity(auth);
+
+    let exposure_mode = match get_non_null(&obj, "exposure_mode").and_then(JsonValue::as_str) {
+        Some(raw) => match ExposureMode::parse(raw) {
+            Ok(m) => m,
+            Err(msg) => {
+                return HttpResponse::error(true, 400, "Bad Request", "invalid_request", &msg);
+            }
+        },
+        None => ExposureMode::SharedProxy,
+    };
+    let cert_id = get_non_null(&obj, "cert_id").and_then(JsonValue::as_u64);
+    let target = match parse_ingress_target_json(&obj, tenant_id) {
+        Ok(t) => t,
+        Err(msg) => return HttpResponse::error(true, 400, "Bad Request", "invalid_request", &msg),
+    };
+
+    // B3: Fail-closed target ownership & network validation for tenant callers.
+    if let AuthIdentity::Tenant(auth_tid) = auth {
+        match &target {
+            IngressTarget::SingleJob {
+                job_id, network_id, ..
+            } => {
+                if let Err(resp) =
+                    verify_tenant_job_and_network(state, auth_tid, *job_id, *network_id)
+                {
+                    return resp;
+                }
+            }
+            IngressTarget::ReplicaPool {
+                tenant_id: pool_tid,
+                network_id,
+                replicas,
+                ..
+            } => {
+                if *pool_tid != auth_tid {
+                    return HttpResponse::error(
+                        true,
+                        403,
+                        "Forbidden",
+                        "forbidden",
+                        "replica_pool target tenant_id does not match authenticated tenant",
+                    );
+                }
+                if replicas.is_empty() {
+                    if *network_id != auth_tid {
+                        return HttpResponse::error(
+                            true,
+                            403,
+                            "Forbidden",
+                            "forbidden",
+                            "network_id does not match tenant's owned network",
+                        );
+                    }
+                } else {
+                    for rep in replicas {
+                        if let Err(resp) =
+                            verify_tenant_job_and_network(state, auth_tid, rep.job_id, *network_id)
+                        {
+                            return resp;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    match state
+        .ingress
+        .upsert_route(tenant_id, is_admin, host, exposure_mode, target, cert_id)
+    {
+        Ok(rec) => HttpResponse::json(201, "Created", &ingress_route_to_json(&rec)),
+        Err(err) => map_directory_error(&err),
+    }
+}
+
+/// Fail-closed verification that `job_id` exists, belongs to `auth_tid`, and `network_id`
+/// matches the sandbox's placement network (or `auth_tid` when unplaced/default network 0).
+fn verify_tenant_job_and_network(
+    state: &ApiState,
+    auth_tid: TenantId,
+    job_id: JobId,
+    network_id: u64,
+) -> Result<(), HttpResponse> {
+    let status = state
+        .backend
+        .query_job(job_id)
+        .map_err(|err| backend_unavailable_response(&err, true))?;
+    if !status.found
+        || status
+            .create_request
+            .is_none_or(|r| r.tenant_id != auth_tid)
+    {
+        return Err(HttpResponse::error(
+            true,
+            404,
+            "Not Found",
+            "not_found",
+            &format!("sandbox {} not found", format_job_id(job_id)),
+        ));
+    }
+    let allowed_network_id = status
+        .placement
+        .map(|p| p.network_id)
+        .filter(|&nid| nid != 0)
+        .unwrap_or(auth_tid);
+    if network_id != allowed_network_id {
+        return Err(HttpResponse::error(
+            true,
+            403,
+            "Forbidden",
+            "forbidden",
+            "network_id does not match tenant's owned sandbox network",
+        ));
+    }
+    Ok(())
+}
+
+fn handle_ingress_delete_route(
+    req: &HttpRequest,
+    auth: AuthIdentity,
+    state: &ApiState,
+) -> HttpResponse {
+    let Some(host) = req
+        .query_param("host")
+        .or_else(|| req.query_param("hostname"))
+    else {
+        return HttpResponse::error(
+            true,
+            400,
+            "Bad Request",
+            "invalid_request",
+            "missing `host` query parameter",
+        );
+    };
+    let is_admin = is_admin_identity(auth);
+    let tenant_id = resolve_caller_tenant_id(auth, req, None);
+    match state.ingress.delete_route(tenant_id, is_admin, host) {
+        Ok(Some(rec)) => {
+            let mut obj = JsonObject::new();
+            obj.insert("deleted".into(), JsonValue::from(true));
+            obj.insert("hostname".into(), JsonValue::from(rec.hostname));
+            obj.insert(
+                "directory_version".into(),
+                JsonValue::from(state.ingress.directory_version()),
+            );
+            HttpResponse::json(200, "OK", &JsonValue::Object(obj))
+        }
+        Ok(None) => HttpResponse::error(
+            true,
+            404,
+            "Not Found",
+            "not_found",
+            &format!("route for `{host}` not found"),
+        ),
+        Err(err) => map_directory_error(&err),
+    }
+}
+
+fn handle_ingress_lookup(req: &HttpRequest, state: &ApiState) -> HttpResponse {
+    let Some(host) = req
+        .query_param("host")
+        .or_else(|| req.query_param("hostname"))
+    else {
+        return HttpResponse::error(
+            true,
+            400,
+            "Bad Request",
+            "invalid_request",
+            "missing `host` query parameter",
+        );
+    };
+
+    match state.ingress.lookup(host) {
+        IngressLookupOutcome::Resolved(mut rec) => {
+            if rec.domain_kind == DomainKind::PlatformWildcard
+                && rec.cert_tenant_id == PLATFORM_WILDCARD_TENANT_ID
+                && state.ingress.explicit_wildcard_cert_id().is_none()
+                && let Some(active_cid) = state
+                    .certs
+                    .active_wildcard_cert_id(&state.ingress.apps_domain())
+            {
+                rec.cert_id = active_cid;
+            }
+            HttpResponse::json(200, "OK", &ingress_lookup_to_json(&rec))
+        }
+        IngressLookupOutcome::InvalidHostname { directory_version } => {
+            let mut obj = JsonObject::new();
+            obj.insert("error".into(), JsonValue::from("invalid_hostname"));
+            obj.insert("routable".into(), JsonValue::from(false));
+            obj.insert(
+                "directory_version".into(),
+                JsonValue::from(directory_version),
+            );
+            HttpResponse::json(400, "Bad Request", &JsonValue::Object(obj))
+        }
+        IngressLookupOutcome::ReservedDomain {
+            hostname,
+            directory_version,
+        } => {
+            let mut obj = JsonObject::new();
+            obj.insert("error".into(), JsonValue::from("reserved_domain"));
+            obj.insert("hostname".into(), JsonValue::from(hostname));
+            obj.insert("routable".into(), JsonValue::from(false));
+            obj.insert(
+                "directory_version".into(),
+                JsonValue::from(directory_version),
+            );
+            HttpResponse::json(403, "Forbidden", &JsonValue::Object(obj))
+        }
+        IngressLookupOutcome::BlockedUnverified {
+            hostname,
+            directory_version,
+            reason,
+        } => {
+            let mut obj = JsonObject::new();
+            obj.insert("error".into(), JsonValue::from("domain_not_verified"));
+            obj.insert("reason".into(), JsonValue::from(reason));
+            obj.insert("hostname".into(), JsonValue::from(hostname));
+            obj.insert("routable".into(), JsonValue::from(false));
+            obj.insert(
+                "directory_version".into(),
+                JsonValue::from(directory_version),
+            );
+            HttpResponse::json(403, "Forbidden", &JsonValue::Object(obj))
+        }
+        IngressLookupOutcome::BlockedRevoked {
+            hostname,
+            directory_version,
+        } => {
+            let mut obj = JsonObject::new();
+            obj.insert("error".into(), JsonValue::from("domain_revoked"));
+            obj.insert("hostname".into(), JsonValue::from(hostname));
+            obj.insert("routable".into(), JsonValue::from(false));
+            obj.insert(
+                "directory_version".into(),
+                JsonValue::from(directory_version),
+            );
+            HttpResponse::json(403, "Forbidden", &JsonValue::Object(obj))
+        }
+        IngressLookupOutcome::NotFound {
+            hostname,
+            directory_version,
+        } => {
+            let mut obj = JsonObject::new();
+            obj.insert("error".into(), JsonValue::from("not_found"));
+            obj.insert("hostname".into(), JsonValue::from(hostname));
+            obj.insert("routable".into(), JsonValue::from(false));
+            obj.insert(
+                "directory_version".into(),
+                JsonValue::from(directory_version),
+            );
+            HttpResponse::json(404, "Not Found", &JsonValue::Object(obj))
+        }
+    }
+}
+
+fn handle_ingress_store_cert(
+    req: &HttpRequest,
+    auth: AuthIdentity,
+    state: &ApiState,
+) -> HttpResponse {
+    let obj = match parse_json_body_object(req) {
+        Ok(o) => o,
+        Err(msg) => return HttpResponse::error(true, 400, "Bad Request", "invalid_request", &msg),
+    };
+    let Some(cert_id) = get_non_null(&obj, "cert_id").and_then(JsonValue::as_u64) else {
+        return HttpResponse::error(
+            true,
+            400,
+            "Bad Request",
+            "invalid_request",
+            "`cert_id` must be a non-zero u64",
+        );
+    };
+    let Some(cert_chain_pem) = get_non_null(&obj, "cert_chain_pem")
+        .and_then(JsonValue::as_str)
+        .map(ToOwned::to_owned)
+    else {
+        return HttpResponse::error(
+            true,
+            400,
+            "Bad Request",
+            "invalid_request",
+            "`cert_chain_pem` is required",
+        );
+    };
+    let Some(private_key_str) = get_non_null(&obj, "private_key").and_then(JsonValue::as_str)
+    else {
+        return HttpResponse::error(
+            true,
+            400,
+            "Bad Request",
+            "invalid_request",
+            "`private_key` is required",
+        );
+    };
+    let expires_at = get_non_null(&obj, "expires_at_unix_ms").and_then(JsonValue::as_u64);
+    let is_wildcard = get_non_null(&obj, "is_wildcard")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(false);
+    let hostname = get_non_null(&obj, "hostname").and_then(JsonValue::as_str);
+
+    if is_wildcard {
+        if let Err(resp) = require_admin(
+            auth,
+            true,
+            "only admin can configure platform wildcard certificates",
+        ) {
+            return resp;
+        }
+        let apps_domain = state.ingress.apps_domain();
+        return match state.certs.store_wildcard_certificate(
+            cert_id,
+            &apps_domain,
+            cert_chain_pem,
+            PrivateKeyBytes::new(private_key_str.as_bytes()),
+            expires_at,
+        ) {
+            Ok(meta) => {
+                let _ = state.ingress.set_active_wildcard_cert_id(cert_id);
+                HttpResponse::json(201, "Created", &cert_metadata_to_json(&meta))
+            }
+            Err(err) => map_directory_error(&err),
+        };
+    }
+
+    let body_tid = get_non_null(&obj, "tenant_id").and_then(JsonValue::as_u64);
+    if let (AuthIdentity::Tenant(auth_tid), Some(req_tid)) = (auth, body_tid)
+        && req_tid != auth_tid
+    {
+        return HttpResponse::error(
+            true,
+            403,
+            "Forbidden",
+            "forbidden",
+            "cannot store certificate for another tenant",
+        );
+    }
+    let tenant_id = resolve_caller_tenant_id(auth, req, body_tid);
+    let res = if let Some(host) = hostname {
+        state.certs.store_verified_custom_cert(
+            &state.ingress,
+            tenant_id,
+            cert_id,
+            host,
+            cert_chain_pem,
+            PrivateKeyBytes::new(private_key_str.as_bytes()),
+            expires_at,
+        )
+    } else {
+        state.certs.store_certificate(
+            tenant_id,
+            cert_id,
+            None,
+            false,
+            cert_chain_pem,
+            PrivateKeyBytes::new(private_key_str.as_bytes()),
+            expires_at,
+        )
+    };
+
+    match res {
+        Ok(meta) => HttpResponse::json(201, "Created", &cert_metadata_to_json(&meta)),
+        Err(err) => map_directory_error(&err),
+    }
+}
+
+// ============================================================================
+// Parsing & JSON Serialization Helpers
+// ============================================================================
+
+/// Strictly true ONLY for an authenticated `Admin` principal — NEVER for `Unauthenticated` (B2).
+fn is_admin_identity(auth: AuthIdentity) -> bool {
+    matches!(auth, AuthIdentity::Admin)
+}
+
+pub(crate) fn require_admin(
+    auth: AuthIdentity,
+    wants_json: bool,
+    tenant_msg: &str,
+) -> Result<(), HttpResponse> {
+    match auth {
+        AuthIdentity::Admin => Ok(()),
+        AuthIdentity::Unauthenticated => Err(HttpResponse::error(
+            wants_json,
+            401,
+            "Unauthorized",
+            "unauthorized",
+            "admin Authorization: Bearer <key> required",
+        )
+        .with_header("WWW-Authenticate", "Bearer")),
+        AuthIdentity::Tenant(_) => Err(HttpResponse::error(
+            wants_json,
+            403,
+            "Forbidden",
+            "forbidden",
+            tenant_msg,
+        )),
+    }
+}
+
+fn require_authenticated(auth: AuthIdentity, wants_json: bool) -> Result<(), HttpResponse> {
+    match auth {
+        AuthIdentity::Admin | AuthIdentity::Tenant(_) => Ok(()),
+        AuthIdentity::Unauthenticated => Err(HttpResponse::error(
+            wants_json,
+            401,
+            "Unauthorized",
+            "unauthorized",
+            "missing or invalid Authorization: Bearer <key>",
+        )
+        .with_header("WWW-Authenticate", "Bearer")),
+    }
+}
+
+fn resolve_caller_tenant_id(
+    auth: AuthIdentity,
+    req: &HttpRequest,
+    body_tenant_id: Option<TenantId>,
+) -> TenantId {
+    match auth {
+        AuthIdentity::Tenant(tid) => tid,
+        AuthIdentity::Admin | AuthIdentity::Unauthenticated => body_tenant_id
+            .or_else(|| {
+                req.query_param("tenant_id")
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+            })
+            .unwrap_or(DEFAULT_TENANT_ID),
+    }
+}
+
+fn parse_tenant_id(raw: &str) -> Result<TenantId, String> {
+    let tid = raw
+        .trim()
+        .parse::<u64>()
+        .map_err(|_| format!("invalid tenant_id `{raw}`"))?;
+    if tid == 0 {
+        return Err("tenant_id must be non-zero".to_owned());
+    }
+    Ok(tid)
+}
+
+pub(crate) fn parse_json_body_object(req: &HttpRequest) -> Result<JsonObject, String> {
+    let body_str = std::str::from_utf8(&req.body)
+        .map_err(|_| "request body must be valid UTF-8".to_owned())?
+        .trim();
+    if body_str.is_empty() {
+        return Err("request body must be a JSON object".to_owned());
+    }
+    let val = parse_json(body_str).map_err(|e| format!("invalid JSON: {e}"))?;
+    val.as_object()
+        .cloned()
+        .ok_or_else(|| "request body must be a JSON object".to_owned())
+}
+
+fn parse_tier_quota_json(val: &JsonValue, defaults: TierQuota) -> Result<TierQuota, String> {
+    let obj = val
+        .as_object()
+        .ok_or_else(|| "tier quota must be a JSON object".to_owned())?;
+    let max_concurrent_jobs = match get_non_null(obj, "max_concurrent_jobs") {
+        Some(v) => parse_json_u32(v, "max_concurrent_jobs")?,
+        None => defaults.max_concurrent_jobs,
+    };
+    let max_create_rate_per_sec = match get_non_null(obj, "max_create_rate_per_sec") {
+        Some(v) => parse_json_u32(v, "max_create_rate_per_sec")?,
+        None => defaults.max_create_rate_per_sec,
+    };
+    let burst_override = match get_non_null(obj, "burst") {
+        Some(v) => Some(parse_json_u32(v, "burst")?),
+        None => defaults.burst_override,
+    };
+    let max_memory_mib = match get_non_null(obj, "max_memory_mib") {
+        Some(v) => v
+            .as_u64()
+            .ok_or_else(|| "`max_memory_mib` must be a u64".to_owned())?,
+        None => defaults.max_memory_mib,
+    };
+    Ok(TierQuota {
+        max_concurrent_jobs,
+        max_create_rate_per_sec,
+        burst_override,
+        max_memory_mib,
+    })
+}
+
+fn parse_ingress_target_json(
+    root: &JsonObject,
+    tenant_id: TenantId,
+) -> Result<IngressTarget, String> {
+    let target_obj = match get_non_null(root, "target") {
+        Some(v) => v
+            .as_object()
+            .ok_or_else(|| "`target` must be a JSON object".to_owned())?,
+        None => root,
+    };
+
+    let kind = get_non_null(target_obj, "kind")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("single_job")
+        .trim()
+        .to_ascii_lowercase();
+
+    match kind.as_str() {
+        "single_job" | "single-job" => {
+            let job_id_str = get_non_null(target_obj, "job_id")
+                .and_then(JsonValue::as_str)
+                .ok_or_else(|| "`target.job_id` is required for single_job target".to_owned())?;
+            let job_id = parse_job_id(job_id_str)?;
+            let network_id = get_non_null(target_obj, "network_id")
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(tenant_id);
+            let port_u64 = get_non_null(target_obj, "port")
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(8080);
+            let port = u16::try_from(port_u64).map_err(|_| "`port` must fit in u16".to_owned())?;
+            let tls_mode = match get_non_null(target_obj, "tls_mode").and_then(JsonValue::as_str) {
+                Some(s) => IngressTlsMode::parse(s)?,
+                None => IngressTlsMode::Terminate,
+            };
+            Ok(IngressTarget::SingleJob {
+                job_id,
+                network_id,
+                port,
+                tls_mode,
+            })
+        }
+        "replica_pool" | "replica-pool" => {
+            let service_id = get_non_null(target_obj, "service_id")
+                .and_then(JsonValue::as_str)
+                .ok_or_else(|| "`target.service_id` is required for replica_pool".to_owned())?
+                .to_owned();
+            let pool_tid = get_non_null(target_obj, "tenant_id")
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(tenant_id);
+            let network_id = get_non_null(target_obj, "network_id")
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(pool_tid);
+            let balancing_policy =
+                parse_balancing_policy(get_non_null(target_obj, "balancing_policy"))?;
+            let scale_from_zero = get_non_null(target_obj, "scale_from_zero")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(false);
+            let drain_timeout_ms = match get_non_null(target_obj, "drain_timeout_ms") {
+                Some(v) => parse_json_u32(v, "drain_timeout_ms")?,
+                None => 10_000,
+            };
+            let mut replicas = Vec::new();
+            if let Some(arr) = get_non_null(target_obj, "replicas") {
+                let items = arr
+                    .as_array()
+                    .ok_or_else(|| "`replicas` must be a JSON array".to_owned())?;
+                for item in items {
+                    let robj = item
+                        .as_object()
+                        .ok_or_else(|| "replica entry must be a JSON object".to_owned())?;
+                    let job_id_str = get_non_null(robj, "job_id")
+                        .and_then(JsonValue::as_str)
+                        .ok_or_else(|| "replica `job_id` is required".to_owned())?;
+                    let job_id = parse_job_id(job_id_str)?;
+                    let endpoint = get_non_null(robj, "endpoint")
+                        .and_then(JsonValue::as_str)
+                        .ok_or_else(|| "replica `endpoint` is required".to_owned())?
+                        .to_owned();
+                    let state = match get_non_null(robj, "state").and_then(JsonValue::as_str) {
+                        Some(s) => ReplicaState::parse(s)?,
+                        None => ReplicaState::Ready,
+                    };
+                    let reported_load_score = match get_non_null(robj, "reported_load_score") {
+                        Some(v) => parse_json_u32(v, "reported_load_score")?,
+                        None => 0,
+                    };
+                    replicas.push(ReplicaEndpoint {
+                        job_id,
+                        endpoint,
+                        state,
+                        reported_load_score,
+                    });
+                }
+            }
+            Ok(IngressTarget::ReplicaPool {
+                service_id,
+                tenant_id: pool_tid,
+                network_id,
+                balancing_policy,
+                scale_from_zero,
+                drain_timeout_ms,
+                replicas,
+            })
+        }
+        other => Err(format!(
+            "invalid target kind `{other}`: expected `single_job` or `replica_pool`"
+        )),
+    }
+}
+
+fn parse_balancing_policy(val: Option<&JsonValue>) -> Result<BalancingPolicy, String> {
+    let Some(v) = val else {
+        return Ok(BalancingPolicy::RoundRobin);
+    };
+    if let Some(s) = v.as_str() {
+        return match s.trim().to_ascii_lowercase().as_str() {
+            "round_robin" | "round-robin" => Ok(BalancingPolicy::RoundRobin),
+            "least_in_flight" | "least-in-flight" => Ok(BalancingPolicy::LeastInFlight),
+            "least_loaded_reported" | "least-loaded-reported" => {
+                Ok(BalancingPolicy::LeastLoadedReported)
+            }
+            other => Err(format!("invalid balancing_policy `{other}`")),
+        };
+    }
+    if let Some(obj) = v.as_object() {
+        let kind = get_non_null(obj, "kind")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if kind == "bounded_consistent_hash" {
+            let key = get_non_null(obj, "key")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("default")
+                .to_owned();
+            let load_bound = match get_non_null(obj, "load_bound") {
+                Some(b) => parse_json_u32(b, "load_bound")?,
+                None => 125,
+            };
+            return Ok(BalancingPolicy::BoundedConsistentHash { key, load_bound });
+        }
+        return Err(format!("invalid balancing_policy object kind `{kind}`"));
+    }
+    Err("`balancing_policy` must be a string or object".to_owned())
+}
+
+fn tenant_record_to_json_obj(t: &TenantRecord) -> JsonObject {
+    let mut obj = JsonObject::new();
+    obj.insert("tenant_id".into(), JsonValue::from(t.tenant_id));
+    obj.insert("name".into(), JsonValue::from(t.name.as_str()));
+    obj.insert("quota_mode".into(), JsonValue::from(t.quota_mode.as_str()));
+    obj.insert("enabled".into(), JsonValue::from(t.enabled));
+    obj.insert("on_demand".into(), tier_quota_to_json(&t.on_demand));
+    obj.insert("spot".into(), tier_quota_to_json(&t.spot));
+    if let Some((rate, burst)) = t.global_rate_limit {
+        let mut g = JsonObject::new();
+        g.insert("rate_per_sec".into(), JsonValue::from(rate));
+        g.insert("burst".into(), JsonValue::from(burst));
+        obj.insert("global_rate_limit".into(), JsonValue::Object(g));
+    }
+    obj.insert(
+        "created_at_unix_ms".into(),
+        JsonValue::from(t.created_at_unix_ms),
+    );
+    obj
+}
+
+fn tier_quota_to_json(q: &TierQuota) -> JsonValue {
+    let mut obj = JsonObject::new();
+    obj.insert(
+        "max_concurrent_jobs".into(),
+        JsonValue::from(q.max_concurrent_jobs),
+    );
+    obj.insert(
+        "max_create_rate_per_sec".into(),
+        JsonValue::from(q.max_create_rate_per_sec),
+    );
+    obj.insert("burst".into(), JsonValue::from(q.effective_burst()));
+    obj.insert("max_memory_mib".into(), JsonValue::from(q.max_memory_mib));
+    JsonValue::Object(obj)
+}
+
+fn api_key_metadata_to_json(m: &ApiKeyMetadata) -> JsonValue {
+    let mut obj = JsonObject::new();
+    obj.insert("key_id".into(), JsonValue::from(m.key_id.as_str()));
+    obj.insert("tenant_id".into(), JsonValue::from(m.tenant_id));
+    obj.insert("label".into(), JsonValue::from(m.label.as_str()));
+    obj.insert("revoked".into(), JsonValue::from(m.revoked));
+    obj.insert(
+        "created_at_unix_ms".into(),
+        JsonValue::from(m.created_at_unix_ms),
+    );
+    JsonValue::Object(obj)
+}
+
+fn tier_quota_usage_to_json(u: &TierQuotaUsage) -> JsonValue {
+    let mut obj = JsonObject::new();
+    obj.insert("configured".into(), tier_quota_to_json(&u.configured));
+    obj.insert(
+        "per_shard_max_concurrent_jobs".into(),
+        JsonValue::from(u.per_shard_max_concurrent_jobs),
+    );
+    obj.insert(
+        "per_shard_max_memory_mib".into(),
+        JsonValue::from(u.per_shard_max_memory_mib),
+    );
+    obj.insert("active_jobs".into(), JsonValue::from(u.total_active_jobs));
+    obj.insert(
+        "active_memory_mib".into(),
+        JsonValue::from(u.total_active_memory_mib),
+    );
+    let mut shards_obj = JsonObject::new();
+    for (&sid, usage) in &u.per_shard {
+        let mut s = JsonObject::new();
+        s.insert("active_jobs".into(), JsonValue::from(usage.active_jobs));
+        s.insert(
+            "active_memory_mib".into(),
+            JsonValue::from(usage.active_memory_mib),
+        );
+        shards_obj.insert(sid.to_string(), JsonValue::Object(s));
+    }
+    obj.insert("per_shard".into(), JsonValue::Object(shards_obj));
+    JsonValue::Object(obj)
+}
+
+fn quota_snapshot_to_json(snap: &TenantQuotaSnapshot) -> JsonValue {
+    let mut obj = JsonObject::new();
+    obj.insert("tenant_id".into(), JsonValue::from(snap.tenant_id));
+    obj.insert("name".into(), JsonValue::from(snap.name.as_str()));
+    obj.insert(
+        "quota_mode".into(),
+        JsonValue::from(snap.quota_mode.as_str()),
+    );
+    obj.insert("enabled".into(), JsonValue::from(snap.enabled));
+    obj.insert(
+        "shard_count".into(),
+        JsonValue::from(u64::from(snap.shard_count)),
+    );
+    if let Some(hs) = snap.home_shard {
+        obj.insert("home_shard".into(), JsonValue::from(u64::from(hs)));
+    }
+    obj.insert(
+        "on_demand".into(),
+        tier_quota_usage_to_json(&snap.on_demand),
+    );
+    obj.insert("spot".into(), tier_quota_usage_to_json(&snap.spot));
+    JsonValue::Object(obj)
+}
+
+fn alias_binding_to_json(b: &crate::directory::AliasBinding) -> JsonValue {
+    let mut obj = JsonObject::new();
+    obj.insert("alias".into(), JsonValue::from(b.alias.as_str()));
+    obj.insert("tenant_id".into(), JsonValue::from(b.tenant_id));
+    obj.insert("network_id".into(), JsonValue::from(b.network_id));
+    obj.insert("job_id".into(), JsonValue::from(format_job_id(b.job_id)));
+    obj.insert(
+        "updated_at_unix_ms".into(),
+        JsonValue::from(b.updated_at_unix_ms),
+    );
+    JsonValue::Object(obj)
+}
+
+fn custom_domain_to_json(rec: &CustomDomainRecord) -> JsonValue {
+    let mut obj = JsonObject::new();
+    obj.insert("hostname".into(), JsonValue::from(rec.hostname.as_str()));
+    obj.insert("tenant_id".into(), JsonValue::from(rec.tenant_id));
+    obj.insert(
+        "ownership_state".into(),
+        JsonValue::from(rec.ownership.state_str()),
+    );
+    match &rec.ownership {
+        DomainOwnership::PendingOwnership { txt_token } => {
+            obj.insert("txt_token".into(), JsonValue::from(txt_token.as_str()));
+        }
+        DomainOwnership::Verified {
+            owner_since_unix_ms,
+            ..
+        } => {
+            obj.insert(
+                "owner_since_unix_ms".into(),
+                JsonValue::from(*owner_since_unix_ms),
+            );
+        }
+        DomainOwnership::Revoked => {}
+    }
+    obj.insert("directory_version".into(), JsonValue::from(rec.version));
+    obj.insert(
+        "updated_at_unix_ms".into(),
+        JsonValue::from(rec.updated_at_unix_ms),
+    );
+    JsonValue::Object(obj)
+}
+
+fn ingress_target_to_json(target: &IngressTarget) -> JsonValue {
+    let mut obj = JsonObject::new();
+    match target {
+        IngressTarget::SingleJob {
+            job_id,
+            network_id,
+            port,
+            tls_mode,
+        } => {
+            obj.insert("kind".into(), JsonValue::from("single_job"));
+            obj.insert("job_id".into(), JsonValue::from(format_job_id(*job_id)));
+            obj.insert("network_id".into(), JsonValue::from(*network_id));
+            obj.insert("port".into(), JsonValue::from(u64::from(*port)));
+            obj.insert("tls_mode".into(), JsonValue::from(tls_mode.as_str()));
+        }
+        IngressTarget::ReplicaPool {
+            service_id,
+            tenant_id,
+            network_id,
+            balancing_policy,
+            scale_from_zero,
+            drain_timeout_ms,
+            replicas,
+        } => {
+            obj.insert("kind".into(), JsonValue::from("replica_pool"));
+            obj.insert("service_id".into(), JsonValue::from(service_id.as_str()));
+            obj.insert("tenant_id".into(), JsonValue::from(*tenant_id));
+            obj.insert("network_id".into(), JsonValue::from(*network_id));
+            let mut bp = JsonObject::new();
+            bp.insert("kind".into(), JsonValue::from(balancing_policy.kind_str()));
+            if let BalancingPolicy::BoundedConsistentHash { key, load_bound } = balancing_policy {
+                bp.insert("key".into(), JsonValue::from(key.as_str()));
+                bp.insert("load_bound".into(), JsonValue::from(*load_bound));
+            }
+            obj.insert("balancing_policy".into(), JsonValue::Object(bp));
+            obj.insert("scale_from_zero".into(), JsonValue::from(*scale_from_zero));
+            obj.insert(
+                "drain_timeout_ms".into(),
+                JsonValue::from(*drain_timeout_ms),
+            );
+            let reps: Vec<JsonValue> = replicas
+                .iter()
+                .map(|r| {
+                    let mut ro = JsonObject::new();
+                    ro.insert("job_id".into(), JsonValue::from(format_job_id(r.job_id)));
+                    ro.insert("endpoint".into(), JsonValue::from(r.endpoint.as_str()));
+                    ro.insert("state".into(), JsonValue::from(r.state.as_str()));
+                    ro.insert(
+                        "reported_load_score".into(),
+                        JsonValue::from(r.reported_load_score),
+                    );
+                    JsonValue::Object(ro)
+                })
+                .collect();
+            obj.insert("replicas".into(), JsonValue::Array(reps));
+        }
+    }
+    JsonValue::Object(obj)
+}
+
+fn ingress_route_to_json(rec: &IngressRouteRecord) -> JsonValue {
+    let mut obj = JsonObject::new();
+    obj.insert("hostname".into(), JsonValue::from(rec.hostname.as_str()));
+    obj.insert("tenant_id".into(), JsonValue::from(rec.tenant_id));
+    obj.insert(
+        "domain_kind".into(),
+        JsonValue::from(rec.domain_kind.as_str()),
+    );
+    obj.insert(
+        "exposure_mode".into(),
+        JsonValue::from(rec.exposure_mode.as_str()),
+    );
+    obj.insert("target".into(), ingress_target_to_json(&rec.target));
+    if let Some(cid) = rec.cert_id {
+        obj.insert("cert_id".into(), JsonValue::from(cid));
+    }
+    obj.insert("directory_version".into(), JsonValue::from(rec.version));
+    obj.insert(
+        "updated_at_unix_ms".into(),
+        JsonValue::from(rec.updated_at_unix_ms),
+    );
+    JsonValue::Object(obj)
+}
+
+fn ingress_lookup_to_json(rec: &IngressLookupRecord) -> JsonValue {
+    let mut obj = JsonObject::new();
+    obj.insert("routable".into(), JsonValue::from(true));
+    obj.insert("hostname".into(), JsonValue::from(rec.hostname.as_str()));
+    obj.insert(
+        "directory_version".into(),
+        JsonValue::from(rec.directory_version),
+    );
+    obj.insert("tenant_id".into(), JsonValue::from(rec.tenant_id));
+    obj.insert(
+        "domain_kind".into(),
+        JsonValue::from(rec.domain_kind.as_str()),
+    );
+    obj.insert(
+        "exposure_mode".into(),
+        JsonValue::from(rec.exposure_mode.as_str()),
+    );
+    obj.insert("target".into(), ingress_target_to_json(&rec.target));
+    obj.insert("cert_id".into(), JsonValue::from(rec.cert_id));
+    obj.insert("cert_tenant_id".into(), JsonValue::from(rec.cert_tenant_id));
+    if let Some(ref own) = rec.ownership {
+        obj.insert("ownership_state".into(), JsonValue::from(own.state_str()));
+    } else {
+        obj.insert(
+            "ownership_state".into(),
+            JsonValue::from("platform_wildcard"),
+        );
+    }
+    JsonValue::Object(obj)
+}
+
+fn cert_metadata_to_json(meta: &CertificateMetadata) -> JsonValue {
+    let mut obj = JsonObject::new();
+    obj.insert("tenant_id".into(), JsonValue::from(meta.tenant_id));
+    obj.insert("cert_id".into(), JsonValue::from(meta.cert_id));
+    if let Some(ref h) = meta.hostname {
+        obj.insert("hostname".into(), JsonValue::from(h.as_str()));
+    }
+    obj.insert("is_wildcard".into(), JsonValue::from(meta.is_wildcard));
+    obj.insert(
+        "cert_chain_pem".into(),
+        JsonValue::from(meta.cert_chain_pem.as_str()),
+    );
+    obj.insert(
+        "private_key".into(),
+        JsonValue::from("<redacted-private-key>"),
+    );
+    obj.insert(
+        "created_at_unix_ms".into(),
+        JsonValue::from(meta.created_at_unix_ms),
+    );
+    if let Some(exp) = meta.expires_at_unix_ms {
+        obj.insert("expires_at_unix_ms".into(), JsonValue::from(exp));
+    }
+    JsonValue::Object(obj)
+}
+
+fn map_tenancy_error(err: &TenancyError) -> HttpResponse {
+    match err {
+        TenancyError::TenantNotFound(_) => {
+            HttpResponse::error(true, 404, "Not Found", "not_found", &err.to_string())
+        }
+        TenancyError::TenantAlreadyExists(_) => {
+            HttpResponse::error(true, 409, "Conflict", "conflict", &err.to_string())
+        }
+        TenancyError::InvalidInput(_) => HttpResponse::error(
+            true,
+            400,
+            "Bad Request",
+            "invalid_request",
+            &err.to_string(),
+        ),
+        TenancyError::RngFailed(_) => HttpResponse::error(
+            true,
+            500,
+            "Internal Server Error",
+            "internal_error",
+            &err.to_string(),
+        ),
+    }
+}
+
+fn map_directory_error(err: &DirectoryError) -> HttpResponse {
+    match err {
+        DirectoryError::InvalidAlias(_)
+        | DirectoryError::InvalidHostname(_)
+        | DirectoryError::InvalidPlatformLabel(_)
+        | DirectoryError::InvalidInput(_) => HttpResponse::error(
+            true,
+            400,
+            "Bad Request",
+            "invalid_request",
+            &err.to_string(),
+        ),
+        DirectoryError::ReservedControlPlaneDomain(_) => {
+            HttpResponse::error(true, 403, "Forbidden", "reserved_domain", &err.to_string())
+        }
+        DirectoryError::InvalidVerificationToken => HttpResponse::error(
+            true,
+            403,
+            "Forbidden",
+            "invalid_verification_token",
+            &err.to_string(),
+        ),
+        DirectoryError::DomainNotVerified(_) => HttpResponse::error(
+            true,
+            403,
+            "Forbidden",
+            "domain_not_verified",
+            &err.to_string(),
+        ),
+        DirectoryError::DomainRevoked(_) => {
+            HttpResponse::error(true, 403, "Forbidden", "domain_revoked", &err.to_string())
+        }
+        DirectoryError::Forbidden(_) | DirectoryError::UnauthorizedSigner => {
+            HttpResponse::error(true, 403, "Forbidden", "forbidden", &err.to_string())
+        }
+        DirectoryError::DomainNotFound(_) | DirectoryError::CertificateNotFound { .. } => {
+            HttpResponse::error(true, 404, "Not Found", "not_found", &err.to_string())
+        }
+        DirectoryError::DomainAlreadyClaimed(_) => {
+            HttpResponse::error(true, 409, "Conflict", "domain_claimed", &err.to_string())
+        }
+        DirectoryError::RngFailed(_) => HttpResponse::error(
+            true,
+            500,
+            "Internal Server Error",
+            "internal_error",
+            &err.to_string(),
+        ),
+    }
+}

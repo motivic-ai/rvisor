@@ -1,5 +1,490 @@
 #![forbid(unsafe_code)]
 
-//! Public API front: create ingest, terminate routing, tenants, keys, and quotas.
-//!
-//! Step 0 workspace stub.
+//! Public HTTP/1.1 API front (`rvisor-infra-api` — Packages N2, C2 & C8):
+//! - Multi-shard deterministic routing (`HomeShard` / `SplitAcrossShards`, resume pinned
+//!   to `job_id.shard`) and batched pipelined leader submission with automatic failover
+//!   on `NotLeader` / `StaleLeaderTerm` ([`router`]).
+//! - Multi-tenancy with salted SHA-256 API keys, per-tenant/per-tier token-bucket rate
+//!   limiting (`429` + `Retry-After`), and per-shard/per-tier (`on-demand` vs `spot`)
+//!   concurrent-job & memory quotas ([`tenancy`]).
+//! - Tenant-isolated sandbox alias directory, Issue #105 shared-address ingress name &
+//!   custom-domain ownership directory (fail-closed), and redacted certificate key source
+//!   ([`directory`]).
+//! - Issue #98 read-only `/v1/frontend/*` JSON display surface cleanly separated from
+//!   `/v1/sandboxes`.
+//! - Direct `WorkerMessage::TerminateRequest` (`RVSP` frame) routing to hosting workers.
+
+mod backend;
+pub mod directory;
+mod http;
+pub mod internal_ingress;
+mod json;
+pub mod membership_bridge;
+pub mod router;
+mod routes;
+mod routes_m5;
+pub mod tenancy;
+mod worker_rpc;
+
+use std::fmt;
+use std::io::{self, ErrorKind};
+use std::net::{SocketAddr, TcpListener};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+pub use backend::{ApiBackend, BackendError, probe_remote_log};
+pub use directory::{
+    AcmeHttp01Challenge, AliasBinding, BalancingPolicy, CertificateKeySource, CertificateMaterial,
+    CertificateMetadata, CustomDomainRecord, DEFAULT_APPS_DOMAIN, DirectoryError, DomainKind,
+    DomainOwnership, ExposureMode, IngressDirectory, IngressLookupOutcome, IngressLookupRecord,
+    IngressRouteRecord, IngressServiceLookup, IngressTarget, IngressTlsMode,
+    PLATFORM_WILDCARD_CERT_ID, PLATFORM_WILDCARD_TENANT_ID, PrivateKeyBytes, ReplicaEndpoint,
+    ReplicaState, TenantAliasDirectory,
+};
+pub use internal_ingress::{
+    DEFAULT_INGRESS_SIGN_BURST, DEFAULT_INGRESS_SIGN_RATE_PER_SEC, DEFAULT_WAKEUP_TIMEOUT_MS,
+    DefaultIngressWakeupHandler, IngressRemoteSigner, IngressSignError, IngressSignRateLimit,
+    IngressSignRequest, IngressSignScheme, IngressWakeupError, IngressWakeupHandler,
+    IngressWakeupRequest, IngressWakeupResult, MAX_SIGN_RATE_LIMITER_BUCKETS,
+    MAX_WAKEUP_TIMEOUT_MS, TLS13_CERT_VERIFY_SPACES, TLS13_SERVER_CERT_VERIFY_CONTEXT,
+    TLS13_SERVER_CERT_VERIFY_PREFIX_LEN, TLS13_SERVER_CERT_VERIFY_SHA256_LEN,
+    TLS13_SERVER_CERT_VERIFY_SHA384_LEN, build_tls13_server_cert_verify_payload,
+    validate_tls13_server_cert_verify_payload,
+};
+pub use membership_bridge::{
+    MembershipApiBridge, MembershipApiBridgeConfig, MembershipApiError, MembershipWorkerView,
+    ShardEndpointConfig,
+};
+pub use router::{
+    BatchMetrics, DEFAULT_BATCH_WINDOW, DEFAULT_LEADER_RETRY_BACKOFF, DEFAULT_MAX_BATCH_SIZE,
+    DEFAULT_MAX_LEADER_RETRIES, MultiShardBackend, MultiShardConfig, ShardEndpoint,
+    TenantQuotaMode, home_shard, route_create, route_request, route_resume,
+};
+pub use tenancy::{
+    ApiKeyMetadata, AuthIdentity, IssuedApiKey, QuotaDenial, QuotaReservation, ShardUsage,
+    TenancyError, TenantQuotaSnapshot, TenantRecord, TenantRegistry, TierQuota, TierQuotaUsage,
+};
+
+use backend::LogBackend;
+use internal_ingress::SignRateLimiter;
+use routes::{AdminKeyHash, ApiState, DEFAULT_WAIT_TIMEOUT_MS, dispatch_request};
+
+/// Default maximum number of concurrently handled HTTP/1.1 client connections.
+pub const DEFAULT_MAX_CONNECTIONS: usize = 256;
+
+const ACCEPT_POLL_SLEEP: Duration = Duration::from_millis(5);
+const SHUTDOWN_JOIN_TIMEOUT: Duration = Duration::from_secs(5);
+const DEFAULT_LOG_RPC_TIMEOUT: Duration = Duration::from_secs(5);
+const DEFAULT_WORKER_RPC_TIMEOUT: Duration = Duration::from_secs(5);
+const DEFAULT_TERMINATE_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Configuration for [`ApiServer`].
+///
+/// `Debug` redacts `api_key` and `ingress_signer_token` so bearer secrets never leak into logs or diagnostics.
+#[derive(Clone)]
+pub struct ApiConfig {
+    /// Local TCP address to bind (supports ephemeral port `127.0.0.1:0`).
+    pub listen_addr: SocketAddr,
+    /// Backing request log (single remote/embedded shard or multi-shard cluster).
+    pub backend: ApiBackend,
+    /// Optional legacy/admin API key required as `Authorization: Bearer <key>` on `/v1/*`.
+    /// `/healthz` is always unauthenticated.
+    pub api_key: Option<String>,
+    /// Optional dedicated bearer token authorizing internal ingress certificate fetch
+    /// (`POST /v1/internal/ingress/certs/fetch`) and remote signing
+    /// (`POST /v1/internal/ingress/sign`). Never grants admin access to other `/v1/*` routes.
+    pub ingress_signer_token: Option<String>,
+    /// Multi-tenant registry (API keys, token-bucket rate limiters, per-tier quotas).
+    pub tenants: TenantRegistry,
+    /// Per-tenant sandbox alias directory (`(tenant_id, alias) -> JobId`).
+    pub aliases: TenantAliasDirectory,
+    /// Shared-address ingress name & custom-domain ownership directory (Issue #105).
+    pub ingress: IngressDirectory,
+    /// Certificate & private key source keyed by `(tenant_id, cert_id)` (Issue #105).
+    pub certs: CertificateKeySource,
+    /// Optional pluggable scale-from-zero wakeup handler for `POST /v1/internal/ingress/wakeup`.
+    pub ingress_wakeup_handler: Option<Arc<dyn IngressWakeupHandler>>,
+    /// Optional pluggable remote TLS 1.3 signer for `POST /v1/internal/ingress/sign`.
+    pub ingress_remote_signer: Option<Arc<dyn IngressRemoteSigner>>,
+    /// Per-tenant token-bucket rate limit enforced on `POST /v1/internal/ingress/sign`.
+    pub ingress_sign_rate_limit: IngressSignRateLimit,
+    /// Optional live C0 membership bridge for replicated worker listing and shard discovery.
+    pub membership: Option<MembershipApiBridge>,
+    /// Hard cap on concurrently serviced HTTP client connections.
+    pub max_connections: usize,
+    /// Overall per-request read deadline covering headers + body (prevents slowloris stalls).
+    pub request_read_timeout: Duration,
+    /// Per-RPC connect/read/write timeout when calling a remote `LogServer`.
+    pub log_rpc_timeout: Duration,
+    /// Connect/read/write timeout when delivering direct `TerminateRequest` frames to workers.
+    pub worker_rpc_timeout: Duration,
+    /// Maximum time `POST /v1/sandboxes/<id>/terminate` waits for a `Pending` job to be placed.
+    pub terminate_wait_timeout: Duration,
+    /// Default wait timeout (ms) for `POST /v1/sandboxes?wait=true` when caller omits `wait_timeout_ms`.
+    pub default_wait_timeout_ms: u64,
+}
+
+impl fmt::Debug for ApiConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ApiConfig")
+            .field("listen_addr", &self.listen_addr)
+            .field("backend", &self.backend)
+            .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
+            .field(
+                "ingress_signer_token",
+                &self.ingress_signer_token.as_ref().map(|_| "<redacted>"),
+            )
+            .field("tenants", &self.tenants)
+            .field("aliases", &self.aliases)
+            .field("ingress", &self.ingress)
+            .field("certs", &self.certs)
+            .field(
+                "ingress_wakeup_handler",
+                &self.ingress_wakeup_handler.as_ref().map(|_| "<custom>"),
+            )
+            .field(
+                "ingress_remote_signer",
+                &self.ingress_remote_signer.as_ref().map(|_| "<custom>"),
+            )
+            .field("ingress_sign_rate_limit", &self.ingress_sign_rate_limit)
+            .field("membership", &self.membership)
+            .field("max_connections", &self.max_connections)
+            .field("request_read_timeout", &self.request_read_timeout)
+            .field("log_rpc_timeout", &self.log_rpc_timeout)
+            .field("worker_rpc_timeout", &self.worker_rpc_timeout)
+            .field("terminate_wait_timeout", &self.terminate_wait_timeout)
+            .field("default_wait_timeout_ms", &self.default_wait_timeout_ms)
+            .finish()
+    }
+}
+
+impl ApiConfig {
+    /// Construct a configuration with sensible production and test defaults.
+    pub fn new(listen_addr: SocketAddr, backend: ApiBackend) -> Self {
+        Self {
+            listen_addr,
+            backend,
+            api_key: None,
+            ingress_signer_token: None,
+            tenants: TenantRegistry::new(),
+            aliases: TenantAliasDirectory::new(),
+            ingress: IngressDirectory::default(),
+            certs: CertificateKeySource::new(),
+            ingress_wakeup_handler: None,
+            ingress_remote_signer: None,
+            ingress_sign_rate_limit: IngressSignRateLimit::default(),
+            membership: None,
+            max_connections: DEFAULT_MAX_CONNECTIONS,
+            request_read_timeout: http::DEFAULT_REQUEST_READ_TIMEOUT,
+            log_rpc_timeout: DEFAULT_LOG_RPC_TIMEOUT,
+            worker_rpc_timeout: DEFAULT_WORKER_RPC_TIMEOUT,
+            terminate_wait_timeout: DEFAULT_TERMINATE_WAIT_TIMEOUT,
+            default_wait_timeout_ms: DEFAULT_WAIT_TIMEOUT_MS,
+        }
+    }
+
+    /// Configure an optional legacy/admin Bearer API key (empty or whitespace-only keys are treated as unset).
+    pub fn with_api_key(mut self, api_key: Option<String>) -> Self {
+        self.api_key = normalize_api_key(api_key);
+        self
+    }
+
+    /// Configure an optional dedicated Bearer token for internal ingress certificate fetch
+    /// and remote TLS signing (empty or whitespace-only tokens are treated as unset).
+    pub fn with_ingress_signer_token(mut self, token: Option<String>) -> Self {
+        self.ingress_signer_token = normalize_api_key(token);
+        self
+    }
+
+    /// Supply a pre-populated [`TenantRegistry`].
+    pub fn with_tenants(mut self, tenants: TenantRegistry) -> Self {
+        self.tenants = tenants;
+        self
+    }
+
+    /// Supply a pre-populated [`TenantAliasDirectory`].
+    pub fn with_aliases(mut self, aliases: TenantAliasDirectory) -> Self {
+        self.aliases = aliases;
+        self
+    }
+
+    /// Supply a custom [`IngressDirectory`] (for example with a custom platform apps domain).
+    pub fn with_ingress(mut self, ingress: IngressDirectory) -> Self {
+        self.ingress = ingress;
+        self
+    }
+
+    /// Supply a pre-populated [`CertificateKeySource`].
+    pub fn with_certs(mut self, certs: CertificateKeySource) -> Self {
+        self.certs = certs;
+        self
+    }
+
+    /// Attach a custom [`IngressWakeupHandler`] for `POST /v1/internal/ingress/wakeup`.
+    pub fn with_ingress_wakeup_handler(mut self, handler: Arc<dyn IngressWakeupHandler>) -> Self {
+        self.ingress_wakeup_handler = Some(handler);
+        self
+    }
+
+    /// Attach a custom [`IngressRemoteSigner`] for `POST /v1/internal/ingress/sign`.
+    pub fn with_ingress_remote_signer(mut self, signer: Arc<dyn IngressRemoteSigner>) -> Self {
+        self.ingress_remote_signer = Some(signer);
+        self
+    }
+
+    /// Override the per-tenant token-bucket rate limit enforced on `POST /v1/internal/ingress/sign`.
+    pub fn with_ingress_sign_rate_limit(mut self, rate_limit: IngressSignRateLimit) -> Self {
+        self.ingress_sign_rate_limit = rate_limit;
+        self
+    }
+
+    /// Attach a live [`MembershipApiBridge`] so worker listing endpoints serve live C0 state.
+    pub fn with_membership(mut self, membership: MembershipApiBridge) -> Self {
+        self.membership = Some(membership);
+        self
+    }
+
+    /// Override the maximum concurrent HTTP client connections.
+    pub fn with_max_connections(mut self, max_connections: usize) -> Self {
+        self.max_connections = max_connections.max(1);
+        self
+    }
+
+    /// Override the overall per-request HTTP header+body read timeout.
+    pub fn with_request_read_timeout(mut self, timeout: Duration) -> Self {
+        self.request_read_timeout = timeout;
+        self
+    }
+
+    /// Override the timeout for remote `LogClient` RPCs.
+    pub fn with_log_rpc_timeout(mut self, timeout: Duration) -> Self {
+        self.log_rpc_timeout = timeout;
+        self
+    }
+
+    /// Override the timeout for direct worker `TerminateRequest` TCP calls.
+    pub fn with_worker_rpc_timeout(mut self, timeout: Duration) -> Self {
+        self.worker_rpc_timeout = timeout;
+        self
+    }
+
+    /// Override the maximum time `terminate` waits for a newly created job to be placed.
+    pub fn with_terminate_wait_timeout(mut self, timeout: Duration) -> Self {
+        self.terminate_wait_timeout = timeout;
+        self
+    }
+
+    /// Override the default wait-ready timeout for `POST /v1/sandboxes?wait=true`.
+    pub fn with_default_wait_timeout(mut self, timeout: Duration) -> Self {
+        self.default_wait_timeout_ms =
+            u64::try_from(timeout.as_millis()).unwrap_or(DEFAULT_WAIT_TIMEOUT_MS);
+        self
+    }
+}
+
+fn normalize_api_key(key: Option<String>) -> Option<String> {
+    key.and_then(|k| {
+        let trimmed = k.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_owned())
+        }
+    })
+}
+
+struct ClientSlotGuard {
+    active_clients: Arc<(Mutex<usize>, Condvar)>,
+}
+
+impl Drop for ClientSlotGuard {
+    fn drop(&mut self) {
+        let (lock, cv) = &*self.active_clients;
+        let mut count = lock.lock().unwrap_or_else(|p| p.into_inner());
+        *count = count.saturating_sub(1);
+        cv.notify_all();
+    }
+}
+
+/// Running HTTP/1.1 API v1 server instance with bounded worker threads and clean shutdown.
+pub struct ApiServer {
+    addr: SocketAddr,
+    stop: Arc<AtomicBool>,
+    state: Arc<ApiState>,
+    accept_thread: Option<JoinHandle<()>>,
+    active_clients: Arc<(Mutex<usize>, Condvar)>,
+}
+
+impl ApiServer {
+    /// Bind `config.listen_addr` and start serving HTTP/1.1 API v1 requests.
+    pub fn start(config: ApiConfig) -> io::Result<Self> {
+        let backend = LogBackend::from_config(config.backend, config.log_rpc_timeout)?;
+        let listener = TcpListener::bind(config.listen_addr)?;
+        let local_addr = listener.local_addr()?;
+        listener.set_nonblocking(true)?;
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let active_clients = Arc::new((Mutex::new(0usize), Condvar::new()));
+        let max_connections = config.max_connections.max(1);
+        let request_read_timeout = config.request_read_timeout;
+        let admin_key = normalize_api_key(config.api_key)
+            .map(|k| AdminKeyHash::from_plaintext(&k))
+            .transpose()
+            .map_err(io::Error::other)?;
+        let ingress_signer_key = normalize_api_key(config.ingress_signer_token)
+            .map(|k| AdminKeyHash::from_plaintext(&k))
+            .transpose()
+            .map_err(io::Error::other)?;
+
+        let state = Arc::new(ApiState {
+            backend,
+            admin_key,
+            ingress_signer_key,
+            tenants: config.tenants,
+            aliases: config.aliases,
+            ingress: config.ingress,
+            certs: config.certs,
+            ingress_wakeup_handler: config.ingress_wakeup_handler,
+            ingress_remote_signer: config.ingress_remote_signer,
+            ingress_sign_limiter: SignRateLimiter::new(config.ingress_sign_rate_limit),
+            membership: config.membership,
+            worker_rpc_timeout: config.worker_rpc_timeout,
+            terminate_wait_timeout: config.terminate_wait_timeout,
+            default_wait_timeout_ms: config.default_wait_timeout_ms,
+            stop: Arc::clone(&stop),
+        });
+
+        let accept_stop = Arc::clone(&stop);
+        let accept_clients = Arc::clone(&active_clients);
+        let accept_state = Arc::clone(&state);
+
+        let accept_thread = thread::Builder::new()
+            .name("rvisor-api-accept".into())
+            .spawn(move || {
+                while !accept_stop.load(Ordering::Acquire) {
+                    match listener.accept() {
+                        Ok((stream, _peer)) => {
+                            let (lock, _) = &*accept_clients;
+                            let mut count = lock.lock().unwrap_or_else(|p| p.into_inner());
+                            if *count >= max_connections {
+                                drop(count);
+                                drop(stream);
+                                continue;
+                            }
+                            *count += 1;
+                            drop(count);
+
+                            let client_stop = Arc::clone(&accept_stop);
+                            let client_state = Arc::clone(&accept_state);
+                            let client_slots = Arc::clone(&accept_clients);
+                            let spawn_res = thread::Builder::new()
+                                .name("rvisor-api-conn".into())
+                                .spawn(move || {
+                                    let _slot = ClientSlotGuard {
+                                        active_clients: client_slots,
+                                    };
+                                    if stream.set_nonblocking(false).is_ok() {
+                                        http::serve_connection(
+                                            stream,
+                                            &client_stop,
+                                            request_read_timeout,
+                                            |req| dispatch_request(req, &client_state),
+                                        );
+                                    }
+                                });
+                            if spawn_res.is_err() {
+                                let (lock, cv) = &*accept_clients;
+                                let mut count = lock.lock().unwrap_or_else(|p| p.into_inner());
+                                *count = count.saturating_sub(1);
+                                cv.notify_all();
+                            }
+                        }
+                        Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                            thread::sleep(ACCEPT_POLL_SLEEP);
+                        }
+                        Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                        Err(_) => {
+                            if accept_stop.load(Ordering::Acquire) {
+                                break;
+                            }
+                            thread::sleep(ACCEPT_POLL_SLEEP);
+                        }
+                    }
+                }
+            })?;
+
+        Ok(Self {
+            addr: local_addr,
+            stop,
+            state,
+            accept_thread: Some(accept_thread),
+            active_clients,
+        })
+    }
+
+    /// Return the actual bound socket address (useful when binding port `0`).
+    pub fn local_addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    /// Access the server's live [`TenantRegistry`].
+    pub fn tenants(&self) -> &TenantRegistry {
+        &self.state.tenants
+    }
+
+    /// Access the server's live [`TenantAliasDirectory`].
+    pub fn aliases(&self) -> &TenantAliasDirectory {
+        &self.state.aliases
+    }
+
+    /// Access the server's live [`IngressDirectory`].
+    pub fn ingress(&self) -> &IngressDirectory {
+        &self.state.ingress
+    }
+
+    /// Access the server's live [`CertificateKeySource`].
+    pub fn certs(&self) -> &CertificateKeySource {
+        &self.state.certs
+    }
+
+    /// Block until the accept loop terminates (used by the standalone CLI binary).
+    pub fn wait(&mut self) {
+        if let Some(handle) = self.accept_thread.take() {
+            let _ = handle.join();
+        }
+    }
+
+    /// Stop accepting new connections and wait cleanly for active client threads and
+    /// per-shard batching submitters to finish.
+    pub fn shutdown(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(handle) = self.accept_thread.take() {
+            let _ = handle.join();
+        }
+        let (lock, cv) = &*self.active_clients;
+        let deadline = Instant::now() + SHUTDOWN_JOIN_TIMEOUT;
+        let mut count = lock.lock().unwrap_or_else(|p| p.into_inner());
+        while *count > 0 {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let (next_count, wait_res) = cv
+                .wait_timeout(count, deadline.saturating_duration_since(now))
+                .unwrap_or_else(|p| p.into_inner());
+            count = next_count;
+            if wait_res.timed_out() {
+                break;
+            }
+        }
+        self.state.backend.shutdown();
+    }
+}
+
+impl Drop for ApiServer {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}

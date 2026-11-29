@@ -133,15 +133,22 @@ fn accept_with_timeout(listener: &TcpListener, timeout: Duration) -> TcpStream {
 }
 
 fn read_worker_frame(stream: &mut TcpStream) -> (FrameHeader, WorkerMessage) {
-    let mut hdr_buf = [0u8; FrameHeader::WIRE_LEN];
-    stream.read_exact(&mut hdr_buf).expect("read frame header");
-    let hdr = FrameHeader::decode(&hdr_buf).expect("decode frame header");
-    let mut full = Vec::with_capacity(FrameHeader::WIRE_LEN + hdr.payload_len as usize);
-    full.extend_from_slice(&hdr_buf);
-    let mut payload = vec![0u8; hdr.payload_len as usize];
-    stream.read_exact(&mut payload).expect("read frame payload");
-    full.extend_from_slice(&payload);
-    WorkerMessage::decode_frame(&full).expect("decode WorkerMessage")
+    loop {
+        let mut hdr_buf = [0u8; FrameHeader::WIRE_LEN];
+        stream.read_exact(&mut hdr_buf).expect("read frame header");
+        let hdr = FrameHeader::decode(&hdr_buf).expect("decode frame header");
+        let mut full = Vec::with_capacity(FrameHeader::WIRE_LEN + hdr.payload_len as usize);
+        full.extend_from_slice(&hdr_buf);
+        let mut payload = vec![0u8; hdr.payload_len as usize];
+        stream.read_exact(&mut payload).expect("read frame payload");
+        full.extend_from_slice(&payload);
+        let (hdr, msg) = WorkerMessage::decode_frame(&full).expect("decode WorkerMessage");
+        // Ignore periodic v2 TelemetryBatch heartbeats in the N4 mock control plane.
+        if matches!(msg, WorkerMessage::TelemetryBatch(_)) {
+            continue;
+        }
+        return (hdr, msg);
+    }
 }
 
 fn write_worker_msg(stream: &mut TcpStream, msg: &WorkerMessage, corr: u64) {
@@ -1295,7 +1302,7 @@ fn argv0_dispatch_addr_file_boot_error_and_hard_kill_fallback() {
     let tmp = TempDir::new("rvisor-n4-misc");
     let worker_bin = Path::new(env!("CARGO_BIN_EXE_rvisor-worker"));
 
-    // 1. argv[0] symlink personality dispatch (--help exits 0; bare stub exits 1 cleanly).
+    // 1. argv[0] symlink dispatch to real bundled daemon personalities.
     for (link_name, expected_word) in [
         ("rvisor-worker-pager", "pager"),
         ("rvisor-worker-switch", "switch"),
@@ -1308,23 +1315,63 @@ fn argv0_dispatch_addr_file_boot_error_and_hard_kill_fallback() {
             .arg("--help")
             .output()
             .expect("run symlink --help");
-        assert!(help_out.status.success(), "{link_name} --help failed");
+        assert!(
+            help_out.status.success(),
+            "{link_name} --help failed: {}",
+            String::from_utf8_lossy(&help_out.stderr)
+        );
         assert!(
             String::from_utf8_lossy(&help_out.stdout).contains(expected_word),
             "{link_name} --help missing `{expected_word}`"
         );
-
-        let stub_out = Command::new(&link).output().expect("run stub personality");
-        assert!(
-            !stub_out.status.success(),
-            "{link_name} stub should exit non-zero"
-        );
-        let stderr = String::from_utf8_lossy(&stub_out.stderr);
-        assert!(
-            stderr.contains("not yet implemented") && stderr.contains(expected_word),
-            "unexpected stub stderr for {link_name}: {stderr}"
-        );
     }
+
+    // Exercise real personality execution through the single static bundle:
+    // - pager: starts and exits cleanly via --exit-after-ms
+    let pager_cache = tmp.0.join("pager-cache");
+    let pager_sock = tmp.0.join("pager.sock");
+    fs::create_dir_all(&pager_cache).unwrap();
+    let pager_out = Command::new(tmp.0.join("rvisor-worker-pager"))
+        .arg("--cache-dir")
+        .arg(&pager_cache)
+        .arg("--socket")
+        .arg(&pager_sock)
+        .arg("--exit-after-ms")
+        .arg("10")
+        .output()
+        .expect("run bundled pager personality");
+    assert!(
+        pager_out.status.success(),
+        "bundled pager failed: {}",
+        String::from_utf8_lossy(&pager_out.stderr)
+    );
+
+    // - switch: runs real --self-check via --personality switch
+    let switch_out = Command::new(worker_bin)
+        .arg("--personality")
+        .arg("switch")
+        .arg("--self-check")
+        .output()
+        .expect("run bundled switch personality");
+    assert!(
+        switch_out.status.success(),
+        "bundled switch --self-check failed: {}",
+        String::from_utf8_lossy(&switch_out.stderr)
+    );
+
+    // - gpuio: rejects missing required --socket cleanly with non-zero status
+    let gpuio_err = Command::new(tmp.0.join("rvisor-warden-gpuio"))
+        .output()
+        .expect("run bundled gpuio personality without --socket");
+    assert!(
+        !gpuio_err.status.success(),
+        "bundled gpuio without --socket should fail"
+    );
+    let gpuio_stderr = String::from_utf8_lossy(&gpuio_err.stderr);
+    assert!(
+        gpuio_stderr.contains("--socket"),
+        "expected missing --socket error from real gpuio broker, got: {gpuio_stderr}"
+    );
 
     // 2. Startup error (`WardenControlMessage::Error`) emits Failed and releases capacity.
     let blob_dir = tmp.0.join("blobs-err");

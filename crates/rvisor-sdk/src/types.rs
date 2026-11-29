@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::collections::hash_map::RandomState;
+use std::fmt;
 use std::hash::{BuildHasher, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -166,7 +167,7 @@ pub fn parse_create_mode(s: &str) -> Result<CreateMode> {
 /// Convert [`JobTier`] to its wire string.
 pub const fn job_tier_str(tier: JobTier) -> &'static str {
     match tier {
-        JobTier::General => "general",
+        JobTier::OnDemand => "on-demand",
         JobTier::Spot => "spot",
     }
 }
@@ -174,10 +175,10 @@ pub const fn job_tier_str(tier: JobTier) -> &'static str {
 /// Parse [`JobTier`] from its wire string.
 pub fn parse_job_tier(s: &str) -> Result<JobTier> {
     match s.trim().to_ascii_lowercase().as_str() {
-        "general" => Ok(JobTier::General),
+        "on-demand" => Ok(JobTier::OnDemand),
         "spot" => Ok(JobTier::Spot),
         other => Err(Error::InvalidInput(format!(
-            "invalid tier `{other}`: expected `general` or `spot`"
+            "invalid tier `{other}`: expected `on-demand` or `spot`"
         ))),
     }
 }
@@ -1205,6 +1206,1507 @@ impl WaitOptions {
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = Some(timeout);
         self
+    }
+}
+
+/// Read-only `/v1/frontend/sandboxes` summary counters (Issue #98 / M5 C2/C8).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FrontendSandboxesSummary {
+    pub total: u64,
+    pub pending: u64,
+    pub placed: u64,
+    pub running: u64,
+    pub exited: u64,
+    pub shard_count: u32,
+}
+
+impl Default for FrontendSandboxesSummary {
+    fn default() -> Self {
+        Self {
+            total: 0,
+            pending: 0,
+            placed: 0,
+            running: 0,
+            exited: 0,
+            shard_count: 1,
+        }
+    }
+}
+
+impl FrontendSandboxesSummary {
+    pub fn to_json_value(&self) -> JsonValue {
+        let mut obj = JsonObject::new();
+        obj.insert("total".into(), JsonValue::from(self.total));
+        obj.insert("pending".into(), JsonValue::from(self.pending));
+        obj.insert("placed".into(), JsonValue::from(self.placed));
+        obj.insert("running".into(), JsonValue::from(self.running));
+        obj.insert("exited".into(), JsonValue::from(self.exited));
+        obj.insert("shard_count".into(), JsonValue::from(self.shard_count));
+        JsonValue::Object(obj)
+    }
+
+    pub fn from_json_value(val: &JsonValue) -> Result<Self> {
+        let obj = val.as_object().ok_or_else(|| {
+            Error::Protocol("expected JSON object for frontend sandboxes summary".into())
+        })?;
+        Ok(Self {
+            total: obj.get("total").and_then(JsonValue::as_u64).unwrap_or(0),
+            pending: obj.get("pending").and_then(JsonValue::as_u64).unwrap_or(0),
+            placed: obj.get("placed").and_then(JsonValue::as_u64).unwrap_or(0),
+            running: obj.get("running").and_then(JsonValue::as_u64).unwrap_or(0),
+            exited: obj.get("exited").and_then(JsonValue::as_u64).unwrap_or(0),
+            shard_count: obj
+                .get("shard_count")
+                .and_then(JsonValue::as_u64)
+                .and_then(|v| u32::try_from(v).ok())
+                .unwrap_or(1),
+        })
+    }
+}
+
+/// Sandbox display view returned by `/v1/frontend/sandboxes` and `/v1/frontend/sandboxes/<id>`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FrontendSandboxItem {
+    pub info: SandboxInfo,
+    pub tenant_id: Option<u64>,
+    pub cpu_millis: Option<u32>,
+    pub memory_mib: Option<u32>,
+}
+
+impl FrontendSandboxItem {
+    pub fn to_json_value(&self) -> JsonValue {
+        let mut val = self.info.to_json_value();
+        if let JsonValue::Object(ref mut obj) = val {
+            if let Some(tid) = self.tenant_id {
+                obj.insert("tenant_id".into(), JsonValue::from(tid));
+            }
+            if let Some(cpu) = self.cpu_millis {
+                obj.insert("cpu_millis".into(), JsonValue::from(cpu));
+            }
+            if let Some(mem) = self.memory_mib {
+                obj.insert("memory_mib".into(), JsonValue::from(mem));
+            }
+        }
+        val
+    }
+
+    pub fn from_json_value(val: &JsonValue) -> Result<Self> {
+        let obj = val
+            .as_object()
+            .ok_or_else(|| Error::Protocol("expected JSON object for frontend sandbox".into()))?;
+        let info = SandboxInfo::from_json_value(val)?;
+        let tenant_id = obj.get("tenant_id").and_then(JsonValue::as_u64);
+        let cpu_millis = obj
+            .get("cpu_millis")
+            .and_then(JsonValue::as_u64)
+            .and_then(|v| u32::try_from(v).ok());
+        let memory_mib = obj
+            .get("memory_mib")
+            .and_then(JsonValue::as_u64)
+            .and_then(|v| u32::try_from(v).ok());
+        Ok(Self {
+            info,
+            tenant_id,
+            cpu_millis,
+            memory_mib,
+        })
+    }
+}
+
+/// Response from `GET /v1/frontend/sandboxes`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FrontendSandboxesResponse {
+    pub surface: String,
+    pub sandboxes: Vec<FrontendSandboxItem>,
+    pub summary: FrontendSandboxesSummary,
+}
+
+impl FrontendSandboxesResponse {
+    pub fn to_json_value(&self) -> JsonValue {
+        let mut obj = JsonObject::new();
+        obj.insert("surface".into(), JsonValue::from(self.surface.as_str()));
+        obj.insert(
+            "sandboxes".into(),
+            JsonValue::Array(self.sandboxes.iter().map(|s| s.to_json_value()).collect()),
+        );
+        obj.insert("summary".into(), self.summary.to_json_value());
+        JsonValue::Object(obj)
+    }
+
+    pub fn from_json_value(val: &JsonValue) -> Result<Self> {
+        let obj = val.as_object().ok_or_else(|| {
+            Error::Protocol("expected JSON object for /v1/frontend/sandboxes".into())
+        })?;
+        let surface = obj
+            .get("surface")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("frontend_readonly_v1")
+            .to_owned();
+        let sandboxes = obj
+            .get("sandboxes")
+            .and_then(JsonValue::as_array)
+            .ok_or_else(|| Error::Protocol("missing `sandboxes` array".into()))?
+            .iter()
+            .map(FrontendSandboxItem::from_json_value)
+            .collect::<Result<Vec<_>>>()?;
+        let summary = obj
+            .get("summary")
+            .map(FrontendSandboxesSummary::from_json_value)
+            .transpose()?
+            .unwrap_or_default();
+        Ok(Self {
+            surface,
+            sandboxes,
+            summary,
+        })
+    }
+}
+
+/// Response from `GET /v1/frontend/sandboxes/<id>`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FrontendSandboxResponse {
+    pub surface: String,
+    pub sandbox: FrontendSandboxItem,
+}
+
+impl FrontendSandboxResponse {
+    pub fn to_json_value(&self) -> JsonValue {
+        let mut val = self.sandbox.to_json_value();
+        if let JsonValue::Object(ref mut obj) = val {
+            obj.insert("surface".into(), JsonValue::from(self.surface.as_str()));
+        }
+        val
+    }
+
+    pub fn from_json_value(val: &JsonValue) -> Result<Self> {
+        let obj = val.as_object().ok_or_else(|| {
+            Error::Protocol("expected JSON object for /v1/frontend/sandboxes/<id>".into())
+        })?;
+        let surface = obj
+            .get("surface")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("frontend_readonly_v1")
+            .to_owned();
+        let sandbox = FrontendSandboxItem::from_json_value(val)?;
+        Ok(Self { surface, sandbox })
+    }
+}
+
+/// Read-only `/v1/frontend/workers` summary counters.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct FrontendWorkersSummary {
+    pub total: u64,
+    pub ready: u64,
+    pub draining: u64,
+    pub reclaimable: u64,
+}
+
+impl FrontendWorkersSummary {
+    pub fn to_json_value(&self) -> JsonValue {
+        let mut obj = JsonObject::new();
+        obj.insert("total".into(), JsonValue::from(self.total));
+        obj.insert("ready".into(), JsonValue::from(self.ready));
+        obj.insert("draining".into(), JsonValue::from(self.draining));
+        obj.insert("reclaimable".into(), JsonValue::from(self.reclaimable));
+        JsonValue::Object(obj)
+    }
+
+    pub fn from_json_value(val: &JsonValue) -> Result<Self> {
+        let obj = val.as_object().ok_or_else(|| {
+            Error::Protocol("expected JSON object for frontend workers summary".into())
+        })?;
+        Ok(Self {
+            total: obj.get("total").and_then(JsonValue::as_u64).unwrap_or(0),
+            ready: obj.get("ready").and_then(JsonValue::as_u64).unwrap_or(0),
+            draining: obj.get("draining").and_then(JsonValue::as_u64).unwrap_or(0),
+            reclaimable: obj
+                .get("reclaimable")
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(0),
+        })
+    }
+}
+
+/// Response from `GET /v1/frontend/workers`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FrontendWorkersResponse {
+    pub surface: String,
+    pub workers: Vec<WorkerInfo>,
+    pub summary: FrontendWorkersSummary,
+}
+
+impl FrontendWorkersResponse {
+    pub fn to_json_value(&self) -> JsonValue {
+        let mut obj = JsonObject::new();
+        obj.insert("surface".into(), JsonValue::from(self.surface.as_str()));
+        obj.insert(
+            "workers".into(),
+            JsonValue::Array(self.workers.iter().map(WorkerInfo::to_json_value).collect()),
+        );
+        obj.insert("summary".into(), self.summary.to_json_value());
+        JsonValue::Object(obj)
+    }
+
+    pub fn from_json_value(val: &JsonValue) -> Result<Self> {
+        let obj = val.as_object().ok_or_else(|| {
+            Error::Protocol("expected JSON object for /v1/frontend/workers".into())
+        })?;
+        let surface = obj
+            .get("surface")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("frontend_readonly_v1")
+            .to_owned();
+        let workers = obj
+            .get("workers")
+            .and_then(JsonValue::as_array)
+            .ok_or_else(|| Error::Protocol("missing `workers` array".into()))?
+            .iter()
+            .map(WorkerInfo::from_json_value)
+            .collect::<Result<Vec<_>>>()?;
+        let summary = obj
+            .get("summary")
+            .map(FrontendWorkersSummary::from_json_value)
+            .transpose()?
+            .unwrap_or_default();
+        Ok(Self {
+            surface,
+            workers,
+            summary,
+        })
+    }
+}
+
+/// Configured quota limits for one job tier (`on-demand` or `spot`).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct TierQuotaConfig {
+    pub max_concurrent_jobs: u64,
+    pub max_create_rate_per_sec: u64,
+    pub burst: u64,
+    pub max_memory_mib: u64,
+}
+
+impl TierQuotaConfig {
+    pub fn to_json_value(&self) -> JsonValue {
+        let mut obj = JsonObject::new();
+        obj.insert(
+            "max_concurrent_jobs".into(),
+            JsonValue::from(self.max_concurrent_jobs),
+        );
+        obj.insert(
+            "max_create_rate_per_sec".into(),
+            JsonValue::from(self.max_create_rate_per_sec),
+        );
+        obj.insert("burst".into(), JsonValue::from(self.burst));
+        obj.insert(
+            "max_memory_mib".into(),
+            JsonValue::from(self.max_memory_mib),
+        );
+        JsonValue::Object(obj)
+    }
+
+    pub fn from_json_value(val: &JsonValue) -> Result<Self> {
+        let obj = val
+            .as_object()
+            .ok_or_else(|| Error::Protocol("expected JSON object for tier quota config".into()))?;
+        Ok(Self {
+            max_concurrent_jobs: obj
+                .get("max_concurrent_jobs")
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(0),
+            max_create_rate_per_sec: obj
+                .get("max_create_rate_per_sec")
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(0),
+            burst: obj.get("burst").and_then(JsonValue::as_u64).unwrap_or(0),
+            max_memory_mib: obj
+                .get("max_memory_mib")
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(0),
+        })
+    }
+}
+
+/// Per-shard active quota usage counters.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ShardQuotaUsage {
+    pub active_jobs: u64,
+    pub active_memory_mib: u64,
+}
+
+impl ShardQuotaUsage {
+    pub fn to_json_value(&self) -> JsonValue {
+        let mut obj = JsonObject::new();
+        obj.insert("active_jobs".into(), JsonValue::from(self.active_jobs));
+        obj.insert(
+            "active_memory_mib".into(),
+            JsonValue::from(self.active_memory_mib),
+        );
+        JsonValue::Object(obj)
+    }
+
+    pub fn from_json_value(val: &JsonValue) -> Result<Self> {
+        let obj = val
+            .as_object()
+            .ok_or_else(|| Error::Protocol("expected JSON object for shard quota usage".into()))?;
+        Ok(Self {
+            active_jobs: obj
+                .get("active_jobs")
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(0),
+            active_memory_mib: obj
+                .get("active_memory_mib")
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(0),
+        })
+    }
+}
+
+/// Quota configuration and live usage for one tier of a tenant.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct TierQuotaUsage {
+    pub configured: TierQuotaConfig,
+    pub per_shard_max_concurrent_jobs: u64,
+    pub per_shard_max_memory_mib: u64,
+    pub active_jobs: u64,
+    pub active_memory_mib: u64,
+    pub per_shard: BTreeMap<u32, ShardQuotaUsage>,
+}
+
+impl TierQuotaUsage {
+    pub fn to_json_value(&self) -> JsonValue {
+        let mut obj = JsonObject::new();
+        obj.insert("configured".into(), self.configured.to_json_value());
+        obj.insert(
+            "per_shard_max_concurrent_jobs".into(),
+            JsonValue::from(self.per_shard_max_concurrent_jobs),
+        );
+        obj.insert(
+            "per_shard_max_memory_mib".into(),
+            JsonValue::from(self.per_shard_max_memory_mib),
+        );
+        obj.insert("active_jobs".into(), JsonValue::from(self.active_jobs));
+        obj.insert(
+            "active_memory_mib".into(),
+            JsonValue::from(self.active_memory_mib),
+        );
+        let mut shards = JsonObject::new();
+        for (&sid, usage) in &self.per_shard {
+            shards.insert(sid.to_string(), usage.to_json_value());
+        }
+        obj.insert("per_shard".into(), JsonValue::Object(shards));
+        JsonValue::Object(obj)
+    }
+
+    pub fn from_json_value(val: &JsonValue) -> Result<Self> {
+        let obj = val
+            .as_object()
+            .ok_or_else(|| Error::Protocol("expected JSON object for tier quota usage".into()))?;
+        let configured = obj
+            .get("configured")
+            .map(TierQuotaConfig::from_json_value)
+            .transpose()?
+            .unwrap_or_default();
+        let mut per_shard = BTreeMap::new();
+        if let Some(shards) = obj.get("per_shard").and_then(JsonValue::as_object) {
+            for (k, v) in shards {
+                if let Ok(sid) = k.parse::<u32>() {
+                    per_shard.insert(sid, ShardQuotaUsage::from_json_value(v)?);
+                }
+            }
+        }
+        Ok(Self {
+            configured,
+            per_shard_max_concurrent_jobs: obj
+                .get("per_shard_max_concurrent_jobs")
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(0),
+            per_shard_max_memory_mib: obj
+                .get("per_shard_max_memory_mib")
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(0),
+            active_jobs: obj
+                .get("active_jobs")
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(0),
+            active_memory_mib: obj
+                .get("active_memory_mib")
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(0),
+            per_shard,
+        })
+    }
+}
+
+/// Snapshot of one tenant's configured and active quotas from `GET /v1/frontend/quotas`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TenantQuotaSnapshot {
+    pub tenant_id: u64,
+    pub name: String,
+    pub quota_mode: String,
+    pub enabled: bool,
+    pub shard_count: u32,
+    pub home_shard: Option<u32>,
+    pub on_demand: TierQuotaUsage,
+    pub spot: TierQuotaUsage,
+}
+
+impl TenantQuotaSnapshot {
+    pub fn to_json_value(&self) -> JsonValue {
+        let mut obj = JsonObject::new();
+        obj.insert("tenant_id".into(), JsonValue::from(self.tenant_id));
+        obj.insert("name".into(), JsonValue::from(self.name.as_str()));
+        obj.insert(
+            "quota_mode".into(),
+            JsonValue::from(self.quota_mode.as_str()),
+        );
+        obj.insert("enabled".into(), JsonValue::from(self.enabled));
+        obj.insert("shard_count".into(), JsonValue::from(self.shard_count));
+        if let Some(hs) = self.home_shard {
+            obj.insert("home_shard".into(), JsonValue::from(hs));
+        }
+        obj.insert("on_demand".into(), self.on_demand.to_json_value());
+        obj.insert("spot".into(), self.spot.to_json_value());
+        JsonValue::Object(obj)
+    }
+
+    pub fn from_json_value(val: &JsonValue) -> Result<Self> {
+        let obj = val.as_object().ok_or_else(|| {
+            Error::Protocol("expected JSON object for tenant quota snapshot".into())
+        })?;
+        let tenant_id = obj
+            .get("tenant_id")
+            .and_then(JsonValue::as_u64)
+            .ok_or_else(|| Error::Protocol("missing `tenant_id` in quota snapshot".into()))?;
+        let name = obj
+            .get("name")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("default")
+            .to_owned();
+        let quota_mode = obj
+            .get("quota_mode")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("home_shard")
+            .to_owned();
+        let enabled = obj
+            .get("enabled")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(true);
+        let shard_count = obj
+            .get("shard_count")
+            .and_then(JsonValue::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
+            .unwrap_or(1);
+        let home_shard = obj
+            .get("home_shard")
+            .and_then(JsonValue::as_u64)
+            .and_then(|v| u32::try_from(v).ok());
+        let on_demand = obj
+            .get("on_demand")
+            .map(TierQuotaUsage::from_json_value)
+            .transpose()?
+            .unwrap_or_default();
+        let spot = obj
+            .get("spot")
+            .map(TierQuotaUsage::from_json_value)
+            .transpose()?
+            .unwrap_or_default();
+        Ok(Self {
+            tenant_id,
+            name,
+            quota_mode,
+            enabled,
+            shard_count,
+            home_shard,
+            on_demand,
+            spot,
+        })
+    }
+}
+
+/// Response from `GET /v1/frontend/quotas`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FrontendQuotasResponse {
+    pub surface: String,
+    pub quotas: Vec<TenantQuotaSnapshot>,
+}
+
+impl FrontendQuotasResponse {
+    pub fn to_json_value(&self) -> JsonValue {
+        let mut obj = JsonObject::new();
+        obj.insert("surface".into(), JsonValue::from(self.surface.as_str()));
+        obj.insert(
+            "quotas".into(),
+            JsonValue::Array(
+                self.quotas
+                    .iter()
+                    .map(TenantQuotaSnapshot::to_json_value)
+                    .collect(),
+            ),
+        );
+        JsonValue::Object(obj)
+    }
+
+    pub fn from_json_value(val: &JsonValue) -> Result<Self> {
+        let obj = val.as_object().ok_or_else(|| {
+            Error::Protocol("expected JSON object for /v1/frontend/quotas".into())
+        })?;
+        let surface = obj
+            .get("surface")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("frontend_readonly_v1")
+            .to_owned();
+        let quotas = obj
+            .get("quotas")
+            .and_then(JsonValue::as_array)
+            .ok_or_else(|| Error::Protocol("missing `quotas` array".into()))?
+            .iter()
+            .map(TenantQuotaSnapshot::from_json_value)
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Self { surface, quotas })
+    }
+}
+
+/// Validate a single URL path segment (such as an alias or hostname) against path/query injection.
+pub fn validate_path_segment(value: &str, field: &str) -> Result<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(Error::InvalidInput(format!("{field} must not be empty")));
+    }
+    if trimmed == "." || trimmed == ".." {
+        return Err(Error::InvalidInput(format!(
+            "{field} must not be `.` or `..`"
+        )));
+    }
+    if trimmed
+        .bytes()
+        .any(|b| b <= 0x20 || b >= 0x7f || matches!(b, b'/' | b'\\' | b'?' | b'#' | b'%' | b'&'))
+    {
+        return Err(Error::InvalidInput(format!(
+            "{field} contains forbidden URL characters: `{trimmed}`"
+        )));
+    }
+    Ok(trimmed.to_owned())
+}
+
+// ---------------------------------------------------------------------------
+// M5 Control-Plane Types: Aliases (`/v1/aliases*`), Tenants (`/v1/tenants*`),
+// and Shared-Address Ingress (`/v1/ingress/*`)
+// ---------------------------------------------------------------------------
+
+/// A tenant-scoped sandbox alias binding from `/v1/aliases`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AliasBinding {
+    pub alias: String,
+    pub tenant_id: u64,
+    pub network_id: u64,
+    pub job_id: JobId,
+    pub updated_at_unix_ms: u64,
+}
+
+impl AliasBinding {
+    pub fn to_json_value(&self) -> JsonValue {
+        let mut obj = JsonObject::new();
+        obj.insert("alias".into(), JsonValue::from(self.alias.as_str()));
+        obj.insert("tenant_id".into(), JsonValue::from(self.tenant_id));
+        obj.insert("network_id".into(), JsonValue::from(self.network_id));
+        obj.insert("job_id".into(), JsonValue::from(format_job_id(self.job_id)));
+        obj.insert(
+            "updated_at_unix_ms".into(),
+            JsonValue::from(self.updated_at_unix_ms),
+        );
+        JsonValue::Object(obj)
+    }
+
+    pub fn from_json_value(val: &JsonValue) -> Result<Self> {
+        let obj = val
+            .as_object()
+            .ok_or_else(|| Error::Protocol("expected JSON object for alias binding".into()))?;
+        let alias = obj
+            .get("alias")
+            .and_then(JsonValue::as_str)
+            .ok_or_else(|| Error::Protocol("missing `alias` in alias binding".into()))?
+            .to_owned();
+        let tenant_id = obj
+            .get("tenant_id")
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(1);
+        let network_id = obj
+            .get("network_id")
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(tenant_id);
+        let job_id_str = obj
+            .get("job_id")
+            .and_then(JsonValue::as_str)
+            .ok_or_else(|| Error::Protocol("missing `job_id` in alias binding".into()))?;
+        let job_id = parse_job_id(job_id_str)?;
+        let updated_at_unix_ms = obj
+            .get("updated_at_unix_ms")
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(0);
+        Ok(Self {
+            alias,
+            tenant_id,
+            network_id,
+            job_id,
+            updated_at_unix_ms,
+        })
+    }
+}
+
+/// Response from `GET /v1/aliases`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AliasListResponse {
+    pub tenant_id: u64,
+    pub aliases: Vec<AliasBinding>,
+}
+
+impl AliasListResponse {
+    pub fn to_json_value(&self) -> JsonValue {
+        let mut obj = JsonObject::new();
+        obj.insert("tenant_id".into(), JsonValue::from(self.tenant_id));
+        obj.insert(
+            "aliases".into(),
+            JsonValue::Array(
+                self.aliases
+                    .iter()
+                    .map(AliasBinding::to_json_value)
+                    .collect(),
+            ),
+        );
+        JsonValue::Object(obj)
+    }
+
+    pub fn from_json_value(val: &JsonValue) -> Result<Self> {
+        let obj = val
+            .as_object()
+            .ok_or_else(|| Error::Protocol("expected JSON object for /v1/aliases".into()))?;
+        let tenant_id = obj
+            .get("tenant_id")
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(1);
+        let aliases = obj
+            .get("aliases")
+            .and_then(JsonValue::as_array)
+            .ok_or_else(|| Error::Protocol("missing `aliases` array".into()))?
+            .iter()
+            .map(AliasBinding::from_json_value)
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Self { tenant_id, aliases })
+    }
+}
+
+/// Response from `DELETE /v1/aliases/<alias>`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DeleteAliasResponse {
+    pub deleted: bool,
+    pub alias: String,
+    pub tenant_id: u64,
+    pub job_id: JobId,
+}
+
+impl DeleteAliasResponse {
+    pub fn to_json_value(&self) -> JsonValue {
+        let mut obj = JsonObject::new();
+        obj.insert("deleted".into(), JsonValue::from(self.deleted));
+        obj.insert("alias".into(), JsonValue::from(self.alias.as_str()));
+        obj.insert("tenant_id".into(), JsonValue::from(self.tenant_id));
+        obj.insert("job_id".into(), JsonValue::from(format_job_id(self.job_id)));
+        JsonValue::Object(obj)
+    }
+
+    pub fn from_json_value(val: &JsonValue) -> Result<Self> {
+        let obj = val.as_object().ok_or_else(|| {
+            Error::Protocol("expected JSON object for delete alias response".into())
+        })?;
+        let deleted = obj
+            .get("deleted")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false);
+        let alias = obj
+            .get("alias")
+            .and_then(JsonValue::as_str)
+            .ok_or_else(|| Error::Protocol("missing `alias` in delete alias response".into()))?
+            .to_owned();
+        let tenant_id = obj
+            .get("tenant_id")
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(1);
+        let job_id_str = obj
+            .get("job_id")
+            .and_then(JsonValue::as_str)
+            .ok_or_else(|| Error::Protocol("missing `job_id` in delete alias response".into()))?;
+        let job_id = parse_job_id(job_id_str)?;
+        Ok(Self {
+            deleted,
+            alias,
+            tenant_id,
+            job_id,
+        })
+    }
+}
+
+/// Request payload for `POST /v1/tenants`.
+#[derive(Clone, Eq, PartialEq)]
+pub struct CreateTenantRequest {
+    pub tenant_id: u64,
+    pub name: Option<String>,
+    pub quota_mode: Option<String>,
+    pub enabled: Option<bool>,
+    pub issue_key: bool,
+    pub api_key: Option<String>,
+}
+
+impl fmt::Debug for CreateTenantRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CreateTenantRequest")
+            .field("tenant_id", &self.tenant_id)
+            .field("name", &self.name)
+            .field("quota_mode", &self.quota_mode)
+            .field("enabled", &self.enabled)
+            .field("issue_key", &self.issue_key)
+            .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
+}
+
+impl CreateTenantRequest {
+    pub fn new(tenant_id: u64) -> Self {
+        Self {
+            tenant_id,
+            name: None,
+            quota_mode: None,
+            enabled: None,
+            issue_key: false,
+            api_key: None,
+        }
+    }
+
+    pub fn to_json_value(&self) -> Result<JsonValue> {
+        if self.tenant_id == 0 {
+            return Err(Error::InvalidInput(
+                "tenant_id must be a non-zero unsigned integer".into(),
+            ));
+        }
+        let mut obj = JsonObject::new();
+        obj.insert("tenant_id".into(), JsonValue::from(self.tenant_id));
+        if let Some(ref name) = self.name {
+            obj.insert("name".into(), JsonValue::from(name.as_str()));
+        }
+        if let Some(ref mode) = self.quota_mode {
+            obj.insert("quota_mode".into(), JsonValue::from(mode.as_str()));
+        }
+        if let Some(enabled) = self.enabled {
+            obj.insert("enabled".into(), JsonValue::from(enabled));
+        }
+        if self.issue_key {
+            obj.insert("issue_key".into(), JsonValue::from(true));
+        }
+        if let Some(ref key) = self.api_key {
+            obj.insert("api_key".into(), JsonValue::from(key.as_str()));
+        }
+        Ok(JsonValue::Object(obj))
+    }
+}
+
+/// Non-secret metadata for a tenant API key from `/v1/tenants/<id>/keys`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ApiKeyMetadata {
+    pub key_id: String,
+    pub tenant_id: u64,
+    pub label: String,
+    pub revoked: bool,
+    pub created_at_unix_ms: u64,
+}
+
+impl ApiKeyMetadata {
+    pub fn to_json_value(&self) -> JsonValue {
+        let mut obj = JsonObject::new();
+        obj.insert("key_id".into(), JsonValue::from(self.key_id.as_str()));
+        obj.insert("tenant_id".into(), JsonValue::from(self.tenant_id));
+        obj.insert("label".into(), JsonValue::from(self.label.as_str()));
+        obj.insert("revoked".into(), JsonValue::from(self.revoked));
+        obj.insert(
+            "created_at_unix_ms".into(),
+            JsonValue::from(self.created_at_unix_ms),
+        );
+        JsonValue::Object(obj)
+    }
+
+    pub fn from_json_value(val: &JsonValue) -> Result<Self> {
+        let obj = val
+            .as_object()
+            .ok_or_else(|| Error::Protocol("expected JSON object for API key metadata".into()))?;
+        let key_id = obj
+            .get("key_id")
+            .and_then(JsonValue::as_str)
+            .ok_or_else(|| Error::Protocol("missing `key_id` in API key metadata".into()))?
+            .to_owned();
+        let tenant_id = obj
+            .get("tenant_id")
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(0);
+        let label = obj
+            .get("label")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("default")
+            .to_owned();
+        let revoked = obj
+            .get("revoked")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false);
+        let created_at_unix_ms = obj
+            .get("created_at_unix_ms")
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(0);
+        Ok(Self {
+            key_id,
+            tenant_id,
+            label,
+            revoked,
+            created_at_unix_ms,
+        })
+    }
+}
+
+/// Newly issued API key response from `POST /v1/tenants/<id>/keys`.
+#[derive(Clone, Eq, PartialEq)]
+pub struct IssuedApiKey {
+    pub key_id: String,
+    pub tenant_id: u64,
+    pub label: String,
+    pub api_key: String,
+    pub created_at_unix_ms: u64,
+}
+
+impl fmt::Debug for IssuedApiKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IssuedApiKey")
+            .field("key_id", &self.key_id)
+            .field("tenant_id", &self.tenant_id)
+            .field("label", &self.label)
+            .field("api_key", &"<redacted>")
+            .field("created_at_unix_ms", &self.created_at_unix_ms)
+            .finish()
+    }
+}
+
+impl IssuedApiKey {
+    pub fn to_json_value(&self) -> JsonValue {
+        let mut obj = JsonObject::new();
+        obj.insert("key_id".into(), JsonValue::from(self.key_id.as_str()));
+        obj.insert("tenant_id".into(), JsonValue::from(self.tenant_id));
+        obj.insert("label".into(), JsonValue::from(self.label.as_str()));
+        obj.insert("api_key".into(), JsonValue::from(self.api_key.as_str()));
+        obj.insert(
+            "created_at_unix_ms".into(),
+            JsonValue::from(self.created_at_unix_ms),
+        );
+        JsonValue::Object(obj)
+    }
+
+    pub fn from_json_value(val: &JsonValue) -> Result<Self> {
+        let obj = val
+            .as_object()
+            .ok_or_else(|| Error::Protocol("expected JSON object for issued API key".into()))?;
+        let key_id = obj
+            .get("key_id")
+            .and_then(JsonValue::as_str)
+            .ok_or_else(|| Error::Protocol("missing `key_id` in issued API key".into()))?
+            .to_owned();
+        let tenant_id = obj
+            .get("tenant_id")
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(0);
+        let label = obj
+            .get("label")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("default")
+            .to_owned();
+        let api_key = obj
+            .get("api_key")
+            .and_then(JsonValue::as_str)
+            .ok_or_else(|| Error::Protocol("missing `api_key` in issued API key".into()))?
+            .to_owned();
+        let created_at_unix_ms = obj
+            .get("created_at_unix_ms")
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(0);
+        Ok(Self {
+            key_id,
+            tenant_id,
+            label,
+            api_key,
+            created_at_unix_ms,
+        })
+    }
+}
+
+/// Tenant record returned by `/v1/tenants` and `/v1/tenants/<id>`.
+#[derive(Clone, Eq, PartialEq)]
+pub struct TenantRecord {
+    pub tenant_id: u64,
+    pub name: String,
+    pub quota_mode: String,
+    pub enabled: bool,
+    pub on_demand: TierQuotaConfig,
+    pub spot: TierQuotaConfig,
+    pub created_at_unix_ms: u64,
+    pub key_id: Option<String>,
+    pub api_key: Option<String>,
+    pub keys: Vec<ApiKeyMetadata>,
+}
+
+impl fmt::Debug for TenantRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TenantRecord")
+            .field("tenant_id", &self.tenant_id)
+            .field("name", &self.name)
+            .field("quota_mode", &self.quota_mode)
+            .field("enabled", &self.enabled)
+            .field("on_demand", &self.on_demand)
+            .field("spot", &self.spot)
+            .field("created_at_unix_ms", &self.created_at_unix_ms)
+            .field("key_id", &self.key_id)
+            .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
+            .field("keys", &self.keys)
+            .finish()
+    }
+}
+
+impl TenantRecord {
+    pub fn to_json_value(&self) -> JsonValue {
+        let mut obj = JsonObject::new();
+        obj.insert("tenant_id".into(), JsonValue::from(self.tenant_id));
+        obj.insert("name".into(), JsonValue::from(self.name.as_str()));
+        obj.insert(
+            "quota_mode".into(),
+            JsonValue::from(self.quota_mode.as_str()),
+        );
+        obj.insert("enabled".into(), JsonValue::from(self.enabled));
+        obj.insert("on_demand".into(), self.on_demand.to_json_value());
+        obj.insert("spot".into(), self.spot.to_json_value());
+        obj.insert(
+            "created_at_unix_ms".into(),
+            JsonValue::from(self.created_at_unix_ms),
+        );
+        if let Some(ref kid) = self.key_id {
+            obj.insert("key_id".into(), JsonValue::from(kid.as_str()));
+        }
+        if let Some(ref k) = self.api_key {
+            obj.insert("api_key".into(), JsonValue::from(k.as_str()));
+        }
+        if !self.keys.is_empty() {
+            obj.insert(
+                "keys".into(),
+                JsonValue::Array(
+                    self.keys
+                        .iter()
+                        .map(ApiKeyMetadata::to_json_value)
+                        .collect(),
+                ),
+            );
+        }
+        JsonValue::Object(obj)
+    }
+
+    pub fn from_json_value(val: &JsonValue) -> Result<Self> {
+        let obj = val
+            .as_object()
+            .ok_or_else(|| Error::Protocol("expected JSON object for tenant record".into()))?;
+        let tenant_id = obj
+            .get("tenant_id")
+            .and_then(JsonValue::as_u64)
+            .ok_or_else(|| Error::Protocol("missing `tenant_id` in tenant record".into()))?;
+        let name = obj
+            .get("name")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("default")
+            .to_owned();
+        let quota_mode = obj
+            .get("quota_mode")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("home_shard")
+            .to_owned();
+        let enabled = obj
+            .get("enabled")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(true);
+        let on_demand = obj
+            .get("on_demand")
+            .map(TierQuotaConfig::from_json_value)
+            .transpose()?
+            .unwrap_or_default();
+        let spot = obj
+            .get("spot")
+            .map(TierQuotaConfig::from_json_value)
+            .transpose()?
+            .unwrap_or_default();
+        let created_at_unix_ms = obj
+            .get("created_at_unix_ms")
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(0);
+        let key_id = obj
+            .get("key_id")
+            .and_then(JsonValue::as_str)
+            .map(ToOwned::to_owned);
+        let api_key = obj
+            .get("api_key")
+            .and_then(JsonValue::as_str)
+            .map(ToOwned::to_owned);
+        let keys = match obj.get("keys").and_then(JsonValue::as_array) {
+            Some(arr) => arr
+                .iter()
+                .map(ApiKeyMetadata::from_json_value)
+                .collect::<Result<Vec<_>>>()?,
+            None => Vec::new(),
+        };
+        Ok(Self {
+            tenant_id,
+            name,
+            quota_mode,
+            enabled,
+            on_demand,
+            spot,
+            created_at_unix_ms,
+            key_id,
+            api_key,
+            keys,
+        })
+    }
+}
+
+/// Request payload for `POST /v1/ingress/routes` targeting a single sandbox job.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UpsertIngressRouteRequest {
+    pub hostname: String,
+    pub job_id: JobId,
+    pub port: u16,
+    pub network_id: Option<u64>,
+    pub exposure_mode: String,
+    pub tls_mode: String,
+    pub cert_id: Option<u64>,
+    pub tenant_id: Option<u64>,
+}
+
+impl UpsertIngressRouteRequest {
+    pub fn single_job(hostname: impl Into<String>, job_id: JobId, port: u16) -> Self {
+        Self {
+            hostname: hostname.into(),
+            job_id,
+            port,
+            network_id: None,
+            exposure_mode: "shared_proxy".to_owned(),
+            tls_mode: "terminate".to_owned(),
+            cert_id: None,
+            tenant_id: None,
+        }
+    }
+
+    pub fn to_json_value(&self) -> Result<JsonValue> {
+        let host = validate_path_segment(&self.hostname, "hostname")?;
+        let mut obj = JsonObject::new();
+        obj.insert("hostname".into(), JsonValue::from(host.as_str()));
+        if let Some(tid) = self.tenant_id {
+            obj.insert("tenant_id".into(), JsonValue::from(tid));
+        }
+        obj.insert(
+            "exposure_mode".into(),
+            JsonValue::from(self.exposure_mode.as_str()),
+        );
+        if let Some(cid) = self.cert_id {
+            obj.insert("cert_id".into(), JsonValue::from(cid));
+        }
+        let mut target = JsonObject::new();
+        target.insert("kind".into(), JsonValue::from("single_job"));
+        target.insert("job_id".into(), JsonValue::from(format_job_id(self.job_id)));
+        target.insert("port".into(), JsonValue::from(u64::from(self.port)));
+        target.insert("tls_mode".into(), JsonValue::from(self.tls_mode.as_str()));
+        if let Some(nid) = self.network_id {
+            target.insert("network_id".into(), JsonValue::from(nid));
+        }
+        obj.insert("target".into(), JsonValue::Object(target));
+        Ok(JsonValue::Object(obj))
+    }
+}
+
+/// Ingress route record from `POST /v1/ingress/routes`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct IngressRouteRecord {
+    pub hostname: String,
+    pub tenant_id: u64,
+    pub domain_kind: String,
+    pub exposure_mode: String,
+    pub target_kind: String,
+    pub job_id: Option<JobId>,
+    pub service_id: Option<String>,
+    pub network_id: u64,
+    pub port: Option<u16>,
+    pub tls_mode: Option<String>,
+    pub cert_id: Option<u64>,
+    pub directory_version: u64,
+    pub updated_at_unix_ms: u64,
+}
+
+impl IngressRouteRecord {
+    pub fn to_json_value(&self) -> JsonValue {
+        let mut obj = JsonObject::new();
+        obj.insert("hostname".into(), JsonValue::from(self.hostname.as_str()));
+        obj.insert("tenant_id".into(), JsonValue::from(self.tenant_id));
+        obj.insert(
+            "domain_kind".into(),
+            JsonValue::from(self.domain_kind.as_str()),
+        );
+        obj.insert(
+            "exposure_mode".into(),
+            JsonValue::from(self.exposure_mode.as_str()),
+        );
+        let mut target = JsonObject::new();
+        target.insert("kind".into(), JsonValue::from(self.target_kind.as_str()));
+        if let Some(jid) = self.job_id {
+            target.insert("job_id".into(), JsonValue::from(format_job_id(jid)));
+        }
+        if let Some(ref sid) = self.service_id {
+            target.insert("service_id".into(), JsonValue::from(sid.as_str()));
+        }
+        target.insert("network_id".into(), JsonValue::from(self.network_id));
+        if let Some(p) = self.port {
+            target.insert("port".into(), JsonValue::from(u64::from(p)));
+        }
+        if let Some(ref tm) = self.tls_mode {
+            target.insert("tls_mode".into(), JsonValue::from(tm.as_str()));
+        }
+        obj.insert("target".into(), JsonValue::Object(target));
+        if let Some(cid) = self.cert_id {
+            obj.insert("cert_id".into(), JsonValue::from(cid));
+        }
+        obj.insert(
+            "directory_version".into(),
+            JsonValue::from(self.directory_version),
+        );
+        obj.insert(
+            "updated_at_unix_ms".into(),
+            JsonValue::from(self.updated_at_unix_ms),
+        );
+        JsonValue::Object(obj)
+    }
+
+    pub fn from_json_value(val: &JsonValue) -> Result<Self> {
+        let obj = val
+            .as_object()
+            .ok_or_else(|| Error::Protocol("expected JSON object for ingress route".into()))?;
+        let hostname = obj
+            .get("hostname")
+            .and_then(JsonValue::as_str)
+            .ok_or_else(|| Error::Protocol("missing `hostname` in ingress route".into()))?
+            .to_owned();
+        let tenant_id = obj
+            .get("tenant_id")
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(1);
+        let domain_kind = obj
+            .get("domain_kind")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("platform_wildcard")
+            .to_owned();
+        let exposure_mode = obj
+            .get("exposure_mode")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("shared_proxy")
+            .to_owned();
+        let target = obj.get("target").and_then(JsonValue::as_object);
+        let target_kind = target
+            .and_then(|t| t.get("kind"))
+            .and_then(JsonValue::as_str)
+            .unwrap_or("single_job")
+            .to_owned();
+        let job_id = target
+            .and_then(|t| t.get("job_id"))
+            .and_then(JsonValue::as_str)
+            .map(parse_job_id)
+            .transpose()?;
+        let service_id = target
+            .and_then(|t| t.get("service_id"))
+            .and_then(JsonValue::as_str)
+            .map(ToOwned::to_owned);
+        let network_id = target
+            .and_then(|t| t.get("network_id"))
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(tenant_id);
+        let port = target
+            .and_then(|t| t.get("port"))
+            .and_then(JsonValue::as_u64)
+            .and_then(|p| u16::try_from(p).ok());
+        let tls_mode = target
+            .and_then(|t| t.get("tls_mode"))
+            .and_then(JsonValue::as_str)
+            .map(ToOwned::to_owned);
+        let cert_id = obj.get("cert_id").and_then(JsonValue::as_u64);
+        let directory_version = obj
+            .get("directory_version")
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(0);
+        let updated_at_unix_ms = obj
+            .get("updated_at_unix_ms")
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(0);
+        Ok(Self {
+            hostname,
+            tenant_id,
+            domain_kind,
+            exposure_mode,
+            target_kind,
+            job_id,
+            service_id,
+            network_id,
+            port,
+            tls_mode,
+            cert_id,
+            directory_version,
+            updated_at_unix_ms,
+        })
+    }
+}
+
+/// Response from `DELETE /v1/ingress/routes?host=<hostname>`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DeleteIngressRouteResponse {
+    pub deleted: bool,
+    pub hostname: String,
+    pub directory_version: u64,
+}
+
+impl DeleteIngressRouteResponse {
+    pub fn to_json_value(&self) -> JsonValue {
+        let mut obj = JsonObject::new();
+        obj.insert("deleted".into(), JsonValue::from(self.deleted));
+        obj.insert("hostname".into(), JsonValue::from(self.hostname.as_str()));
+        obj.insert(
+            "directory_version".into(),
+            JsonValue::from(self.directory_version),
+        );
+        JsonValue::Object(obj)
+    }
+
+    pub fn from_json_value(val: &JsonValue) -> Result<Self> {
+        let obj = val.as_object().ok_or_else(|| {
+            Error::Protocol("expected JSON object for delete ingress route response".into())
+        })?;
+        let deleted = obj
+            .get("deleted")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false);
+        let hostname = obj
+            .get("hostname")
+            .and_then(JsonValue::as_str)
+            .ok_or_else(|| Error::Protocol("missing `hostname` in delete route response".into()))?
+            .to_owned();
+        let directory_version = obj
+            .get("directory_version")
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(0);
+        Ok(Self {
+            deleted,
+            hostname,
+            directory_version,
+        })
+    }
+}
+
+/// Resolution record from `GET /v1/ingress/lookup?host=<hostname>`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct IngressLookupResponse {
+    pub routable: bool,
+    pub hostname: String,
+    pub directory_version: u64,
+    pub tenant_id: Option<u64>,
+    pub domain_kind: Option<String>,
+    pub exposure_mode: Option<String>,
+    pub target_kind: Option<String>,
+    pub job_id: Option<JobId>,
+    pub port: Option<u16>,
+    pub cert_id: Option<u64>,
+    pub ownership_state: Option<String>,
+}
+
+impl IngressLookupResponse {
+    pub fn to_json_value(&self) -> JsonValue {
+        let mut obj = JsonObject::new();
+        obj.insert("routable".into(), JsonValue::from(self.routable));
+        obj.insert("hostname".into(), JsonValue::from(self.hostname.as_str()));
+        obj.insert(
+            "directory_version".into(),
+            JsonValue::from(self.directory_version),
+        );
+        if let Some(tid) = self.tenant_id {
+            obj.insert("tenant_id".into(), JsonValue::from(tid));
+        }
+        if let Some(ref dk) = self.domain_kind {
+            obj.insert("domain_kind".into(), JsonValue::from(dk.as_str()));
+        }
+        if let Some(ref em) = self.exposure_mode {
+            obj.insert("exposure_mode".into(), JsonValue::from(em.as_str()));
+        }
+        if self.target_kind.is_some() || self.job_id.is_some() || self.port.is_some() {
+            let mut target = JsonObject::new();
+            if let Some(ref tk) = self.target_kind {
+                target.insert("kind".into(), JsonValue::from(tk.as_str()));
+            }
+            if let Some(jid) = self.job_id {
+                target.insert("job_id".into(), JsonValue::from(format_job_id(jid)));
+            }
+            if let Some(p) = self.port {
+                target.insert("port".into(), JsonValue::from(u64::from(p)));
+            }
+            obj.insert("target".into(), JsonValue::Object(target));
+        }
+        if let Some(cid) = self.cert_id {
+            obj.insert("cert_id".into(), JsonValue::from(cid));
+        }
+        if let Some(ref own) = self.ownership_state {
+            obj.insert("ownership_state".into(), JsonValue::from(own.as_str()));
+        }
+        JsonValue::Object(obj)
+    }
+
+    pub fn from_json_value(val: &JsonValue) -> Result<Self> {
+        let obj = val
+            .as_object()
+            .ok_or_else(|| Error::Protocol("expected JSON object for ingress lookup".into()))?;
+        let routable = obj
+            .get("routable")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false);
+        let hostname = obj
+            .get("hostname")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let directory_version = obj
+            .get("directory_version")
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(0);
+        let tenant_id = obj.get("tenant_id").and_then(JsonValue::as_u64);
+        let domain_kind = obj
+            .get("domain_kind")
+            .and_then(JsonValue::as_str)
+            .map(ToOwned::to_owned);
+        let exposure_mode = obj
+            .get("exposure_mode")
+            .and_then(JsonValue::as_str)
+            .map(ToOwned::to_owned);
+        let target = obj.get("target").and_then(JsonValue::as_object);
+        let target_kind = target
+            .and_then(|t| t.get("kind"))
+            .and_then(JsonValue::as_str)
+            .map(ToOwned::to_owned);
+        let job_id = target
+            .and_then(|t| t.get("job_id"))
+            .and_then(JsonValue::as_str)
+            .map(parse_job_id)
+            .transpose()?;
+        let port = target
+            .and_then(|t| t.get("port"))
+            .and_then(JsonValue::as_u64)
+            .and_then(|p| u16::try_from(p).ok());
+        let cert_id = obj.get("cert_id").and_then(JsonValue::as_u64);
+        let ownership_state = obj
+            .get("ownership_state")
+            .and_then(JsonValue::as_str)
+            .map(ToOwned::to_owned);
+        Ok(Self {
+            routable,
+            hostname,
+            directory_version,
+            tenant_id,
+            domain_kind,
+            exposure_mode,
+            target_kind,
+            job_id,
+            port,
+            cert_id,
+            ownership_state,
+        })
+    }
+}
+
+/// Custom domain ownership record from `/v1/ingress/domains*`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CustomDomainRecord {
+    pub hostname: String,
+    pub tenant_id: u64,
+    pub ownership_state: String,
+    pub txt_token: Option<String>,
+    pub owner_since_unix_ms: Option<u64>,
+    pub directory_version: u64,
+    pub updated_at_unix_ms: u64,
+}
+
+impl CustomDomainRecord {
+    pub fn to_json_value(&self) -> JsonValue {
+        let mut obj = JsonObject::new();
+        obj.insert("hostname".into(), JsonValue::from(self.hostname.as_str()));
+        obj.insert("tenant_id".into(), JsonValue::from(self.tenant_id));
+        obj.insert(
+            "ownership_state".into(),
+            JsonValue::from(self.ownership_state.as_str()),
+        );
+        if let Some(ref tok) = self.txt_token {
+            obj.insert("txt_token".into(), JsonValue::from(tok.as_str()));
+        }
+        if let Some(since) = self.owner_since_unix_ms {
+            obj.insert("owner_since_unix_ms".into(), JsonValue::from(since));
+        }
+        obj.insert(
+            "directory_version".into(),
+            JsonValue::from(self.directory_version),
+        );
+        obj.insert(
+            "updated_at_unix_ms".into(),
+            JsonValue::from(self.updated_at_unix_ms),
+        );
+        JsonValue::Object(obj)
+    }
+
+    pub fn from_json_value(val: &JsonValue) -> Result<Self> {
+        let obj = val
+            .as_object()
+            .ok_or_else(|| Error::Protocol("expected JSON object for custom domain".into()))?;
+        let hostname = obj
+            .get("hostname")
+            .and_then(JsonValue::as_str)
+            .ok_or_else(|| Error::Protocol("missing `hostname` in custom domain".into()))?
+            .to_owned();
+        let tenant_id = obj
+            .get("tenant_id")
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(1);
+        let ownership_state = obj
+            .get("ownership_state")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("pending_ownership")
+            .to_owned();
+        let txt_token = obj
+            .get("txt_token")
+            .and_then(JsonValue::as_str)
+            .map(ToOwned::to_owned);
+        let owner_since_unix_ms = obj.get("owner_since_unix_ms").and_then(JsonValue::as_u64);
+        let directory_version = obj
+            .get("directory_version")
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(0);
+        let updated_at_unix_ms = obj
+            .get("updated_at_unix_ms")
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(0);
+        Ok(Self {
+            hostname,
+            tenant_id,
+            ownership_state,
+            txt_token,
+            owner_since_unix_ms,
+            directory_version,
+            updated_at_unix_ms,
+        })
     }
 }
 

@@ -352,15 +352,30 @@ fn pick_ephemeral_port() -> Result<u16, String> {
     Ok(port)
 }
 
+/// Install process-wide Unix `SIGTERM` and `SIGINT` handlers that set the returned
+/// flag to `true`, allowing `rvisor local up` to exit cleanly and drop every tracked
+/// [`ChildGuard`] (killing and reaping all spawned child PIDs without killing by name).
+pub fn install_termination_flag() -> Arc<AtomicBool> {
+    let flag = Arc::new(AtomicBool::new(false));
+    #[cfg(unix)]
+    {
+        let _ = signal_hook::flag::register(signal_hook::consts::SIGTERM, Arc::clone(&flag));
+        let _ = signal_hook::flag::register(signal_hook::consts::SIGINT, Arc::clone(&flag));
+    }
+    flag
+}
+
 /// Running local stack handle. Dropping this handle reaps every child PID and cleans up
 /// any temporary state directory created by `LocalStack::start`.
 pub struct LocalStack {
     api_addr: SocketAddr,
     api_url: String,
+    data_addr: Option<SocketAddr>,
+    data_url: Option<String>,
     backend: EffectiveBackend,
     strict_g1: bool,
     state_dir: PathBuf,
-    // Drop order is declaration order: stop worker/api/scheduler children before removing temp dir.
+    // Drop order is declaration order: stop worker/api/scheduler/data children before removing temp dir.
     children: Vec<ChildGuard>,
     _docker_cid: Option<DockerCidGuard>,
     sim: Option<SimServer>,
@@ -370,6 +385,18 @@ pub struct LocalStack {
 impl LocalStack {
     /// Start the local stack according to `opts`.
     pub fn start(opts: &LocalUpOptions) -> Result<Self, String> {
+        Self::start_with_shutdown(opts, None)
+    }
+
+    /// Start the local stack according to `opts`, aborting cleanly and reaping any
+    /// already-spawned children if `shutdown` becomes `true` during startup.
+    pub fn start_with_shutdown(
+        opts: &LocalUpOptions,
+        shutdown: Option<&AtomicBool>,
+    ) -> Result<Self, String> {
+        if shutdown.is_some_and(|s| s.load(Ordering::Acquire)) {
+            return Err("interrupted by shutdown signal before startup".to_owned());
+        }
         let (state_dir, owned_temp_dir) = match &opts.state_dir {
             Some(dir) => {
                 fs::create_dir_all(dir).map_err(|e| {
@@ -387,11 +414,13 @@ impl LocalStack {
 
         let mut stack = match opts.mode {
             LocalMode::Sim => Self::start_sim(opts, state_dir, owned_temp_dir)?,
-            LocalMode::Real => Self::start_real(opts, state_dir, owned_temp_dir)?,
-            LocalMode::Auto => match Self::try_start_real_for_auto(opts, &state_dir) {
+            LocalMode::Real => Self::start_real(opts, state_dir, owned_temp_dir, shutdown)?,
+            LocalMode::Auto => match Self::try_start_real_for_auto(opts, &state_dir, shutdown) {
                 Ok(real_parts) => Self {
                     api_addr: real_parts.api_addr,
                     api_url: format!("http://{}", real_parts.api_addr),
+                    data_addr: None,
+                    data_url: None,
                     backend: real_parts.backend,
                     strict_g1: opts.strict_g1,
                     state_dir,
@@ -401,6 +430,9 @@ impl LocalStack {
                     _owned_temp_dir: owned_temp_dir,
                 },
                 Err(reason) => {
+                    if shutdown.is_some_and(|s| s.load(Ordering::Acquire)) {
+                        return Err(reason);
+                    }
                     eprintln!(
                         "[rvisor local] real stack binaries not ready ({reason}); falling back to SIMULATOR mode."
                     );
@@ -408,6 +440,16 @@ impl LocalStack {
                 }
             },
         };
+
+        // Start `rvisor-infra-data` natively in real, sim, and auto modes when available.
+        if stack.backend != EffectiveBackend::RealMacosDocker
+            && let Some((data_addr, data_child)) =
+                try_start_data_service(opts, &stack.state_dir, shutdown)?
+        {
+            stack.data_addr = Some(data_addr);
+            stack.data_url = Some(data_addr.to_string());
+            stack.children.push(data_child);
+        }
 
         // Atomically write requested --addr-file and --env-file.
         if let Some(ref addr_file) = opts.addr_file {
@@ -417,6 +459,9 @@ impl LocalStack {
             let mut content = format!("RVISOR_API_URL={}\n", stack.api_url);
             if let Some(ref key) = opts.api_key {
                 content.push_str(&format!("RVISOR_API_KEY={key}\n"));
+            }
+            if let Some(ref data_url) = stack.data_url {
+                content.push_str(&format!("RVISOR_DATA_URL={data_url}\n"));
             }
             write_file_atomic(env_file, &content)?;
         }
@@ -434,6 +479,14 @@ impl LocalStack {
         &self.api_url
     }
 
+    pub fn data_addr(&self) -> Option<SocketAddr> {
+        self.data_addr
+    }
+
+    pub fn data_url(&self) -> Option<&str> {
+        self.data_url.as_deref()
+    }
+
     pub fn backend(&self) -> EffectiveBackend {
         self.backend
     }
@@ -446,7 +499,8 @@ impl LocalStack {
         &self.state_dir
     }
 
-    /// Print the startup banner (stderr) and canonical `RVISOR_API_URL=...` line (stdout).
+    /// Print the startup banner (stderr) and canonical `RVISOR_API_URL=...` (and optional
+    /// `RVISOR_DATA_URL=...`) lines (stdout).
     pub fn print_ready_banner(&self) {
         if self.backend.is_sim() {
             eprintln!(
@@ -466,12 +520,30 @@ impl LocalStack {
                 self.state_dir.display()
             );
         }
+        if let Some(ref data_url) = self.data_url {
+            eprintln!("[rvisor local] data service (RVDT v1) at {data_url}");
+        }
         println!("RVISOR_API_URL={}", self.api_url);
+        if let Some(ref data_url) = self.data_url {
+            println!("RVISOR_DATA_URL={data_url}");
+        }
         let _ = io::Write::flush(&mut io::stdout());
     }
 
-    /// Block until a critical child exits unexpectedly or (if `exit_on_stdin_eof` is set) stdin closes.
+    /// Block until a termination signal (`SIGTERM`/`SIGINT`), an unexpected child exit,
+    /// or (if `exit_on_stdin_eof` is set) stdin closes.
     pub fn wait_foreground(&mut self, exit_on_stdin_eof: bool) -> Result<(), String> {
+        let shutdown = install_termination_flag();
+        self.wait_foreground_until(exit_on_stdin_eof, &shutdown)
+    }
+
+    /// Block until `shutdown` becomes `true`, a critical child exits unexpectedly,
+    /// or (if `exit_on_stdin_eof` is set) stdin closes.
+    pub fn wait_foreground_until(
+        &mut self,
+        exit_on_stdin_eof: bool,
+        shutdown: &AtomicBool,
+    ) -> Result<(), String> {
         let stdin_closed = Arc::new(AtomicBool::new(false));
         if exit_on_stdin_eof {
             let flag = Arc::clone(&stdin_closed);
@@ -491,11 +563,17 @@ impl LocalStack {
         }
 
         loop {
+            if shutdown.load(Ordering::Acquire) {
+                return Ok(());
+            }
             if exit_on_stdin_eof && stdin_closed.load(Ordering::Acquire) {
                 return Ok(());
             }
             for child in &mut self.children {
                 if let Ok(Some(status)) = child.try_wait() {
+                    if shutdown.load(Ordering::Acquire) {
+                        return Ok(());
+                    }
                     let stderr = child.stderr_snapshot();
                     let detail = stderr.trim();
                     return Err(format!(
@@ -509,7 +587,7 @@ impl LocalStack {
                     ));
                 }
             }
-            thread::sleep(Duration::from_millis(100));
+            thread::sleep(Duration::from_millis(20));
         }
     }
 
@@ -545,6 +623,8 @@ impl LocalStack {
         Ok(Self {
             api_addr,
             api_url,
+            data_addr: None,
+            data_url: None,
             backend: EffectiveBackend::Sim,
             strict_g1: opts.strict_g1,
             state_dir,
@@ -559,11 +639,14 @@ impl LocalStack {
         opts: &LocalUpOptions,
         state_dir: PathBuf,
         owned_temp_dir: Option<TempDirGuard>,
+        shutdown: Option<&AtomicBool>,
     ) -> Result<Self, String> {
-        let parts = start_real_components(opts, &state_dir)?;
+        let parts = start_real_components(opts, &state_dir, shutdown)?;
         Ok(Self {
             api_addr: parts.api_addr,
             api_url: format!("http://{}", parts.api_addr),
+            data_addr: None,
+            data_url: None,
             backend: parts.backend,
             strict_g1: opts.strict_g1,
             state_dir,
@@ -577,13 +660,14 @@ impl LocalStack {
     fn try_start_real_for_auto(
         opts: &LocalUpOptions,
         state_dir: &Path,
+        shutdown: Option<&AtomicBool>,
     ) -> Result<RealParts, String> {
         if cfg!(target_os = "macos") && opts.bin_dir.is_none() {
             return Err(
                 "macOS host requires `rvisor-dev:arm64` Docker container (--mode real)".into(),
             );
         }
-        start_real_components(opts, state_dir)
+        start_real_components(opts, state_dir, shutdown)
     }
 }
 
@@ -594,7 +678,11 @@ struct RealParts {
     docker_cid: Option<DockerCidGuard>,
 }
 
-fn start_real_components(opts: &LocalUpOptions, state_dir: &Path) -> Result<RealParts, String> {
+fn start_real_components(
+    opts: &LocalUpOptions,
+    state_dir: &Path,
+    shutdown: Option<&AtomicBool>,
+) -> Result<RealParts, String> {
     // On macOS (unless an explicit --bin-dir was provided for testing), delegate real mode
     // into the `rvisor-dev:arm64` Linux container.
     if cfg!(target_os = "macos") && opts.bin_dir.is_none() {
@@ -613,6 +701,7 @@ fn start_real_components(opts: &LocalUpOptions, state_dir: &Path) -> Result<Real
             &mut [(&mut child)],
             opts.startup_timeout,
             opts.api_key.as_deref(),
+            shutdown,
         )?;
         return Ok(RealParts {
             api_addr: spec.api_addr,
@@ -640,6 +729,7 @@ fn start_real_components(opts: &LocalUpOptions, state_dir: &Path) -> Result<Real
             &mut child,
             "rvisor-local-stack",
             opts.startup_timeout,
+            shutdown,
         )?;
         let api_addr = client_addr_for_bind(bound_addr);
         wait_for_health(
@@ -647,6 +737,7 @@ fn start_real_components(opts: &LocalUpOptions, state_dir: &Path) -> Result<Real
             &mut [&mut child],
             opts.startup_timeout,
             opts.api_key.as_deref(),
+            shutdown,
         )?;
         return Ok(RealParts {
             api_addr,
@@ -709,6 +800,7 @@ fn start_real_components(opts: &LocalUpOptions, state_dir: &Path) -> Result<Real
         &mut sched_child,
         "rvisor-infra-scheduler",
         opts.startup_timeout,
+        shutdown,
     )?;
 
     let mut api_cmd = Command::new(&api_bin);
@@ -721,12 +813,16 @@ fn start_real_components(opts: &LocalUpOptions, state_dir: &Path) -> Result<Real
         .arg(&api_state)
         .arg("--addr-file")
         .arg(&api_addr_file);
+    if let Some(ref key) = opts.api_key {
+        api_cmd.arg("--api-key").arg(key);
+    }
     let mut api_child = ChildGuard::spawn(&mut api_cmd, "rvisor-infra-api")?;
     let bound_api_addr = wait_for_addr_or_stdout(
         &api_addr_file,
         &mut api_child,
         "rvisor-infra-api",
         opts.startup_timeout,
+        shutdown,
     )?;
     let api_addr = client_addr_for_bind(bound_api_addr);
 
@@ -768,6 +864,7 @@ fn start_real_components(opts: &LocalUpOptions, state_dir: &Path) -> Result<Real
         &mut [&mut sched_child, &mut api_child, &mut worker_child],
         opts.startup_timeout,
         opts.api_key.as_deref(),
+        shutdown,
     )?;
 
     Ok(RealParts {
@@ -788,14 +885,86 @@ enum WorkerBins {
     },
 }
 
+fn try_start_data_service(
+    opts: &LocalUpOptions,
+    state_dir: &Path,
+    shutdown: Option<&AtomicBool>,
+) -> Result<Option<(SocketAddr, ChildGuard)>, String> {
+    if shutdown.is_some_and(|s| s.load(Ordering::Acquire)) {
+        return Err(
+            "interrupted by shutdown signal before starting `rvisor-infra-data`".to_string(),
+        );
+    }
+
+    let Some(data_bin) = find_binary("rvisor-infra-data", opts.bin_dir.as_deref()) else {
+        eprintln!(
+            "[rvisor local] `rvisor-infra-data` binary not found; continuing without data service."
+        );
+        return Ok(None);
+    };
+
+    let data_state = state_dir.join("data-state");
+    if let Err(e) = fs::create_dir_all(&data_state) {
+        eprintln!(
+            "[rvisor local] failed to create `{}` ({e}); continuing without data service.",
+            data_state.display()
+        );
+        return Ok(None);
+    }
+    let data_addr_file = state_dir.join("data.addr");
+
+    let mut cmd = Command::new(&data_bin);
+    cmd.arg("--listen")
+        .arg("127.0.0.1:0")
+        .arg("--state-dir")
+        .arg(&data_state)
+        .arg("--addr-file")
+        .arg(&data_addr_file);
+
+    let mut child = match ChildGuard::spawn(&mut cmd, "rvisor-infra-data") {
+        Ok(c) => c,
+        Err(reason) => {
+            eprintln!(
+                "[rvisor local] failed to spawn `rvisor-infra-data` ({reason}); continuing without data service."
+            );
+            return Ok(None);
+        }
+    };
+
+    match wait_for_addr_or_stdout(
+        &data_addr_file,
+        &mut child,
+        "rvisor-infra-data",
+        opts.startup_timeout,
+        shutdown,
+    ) {
+        Ok(bound_addr) => Ok(Some((client_addr_for_bind(bound_addr), child))),
+        Err(reason) => {
+            if shutdown.is_some_and(|s| s.load(Ordering::Acquire)) {
+                return Err(reason);
+            }
+            eprintln!(
+                "[rvisor local] `rvisor-infra-data` not ready ({reason}); continuing without data service."
+            );
+            Ok(None)
+        }
+    }
+}
+
 fn wait_for_addr_or_stdout(
     addr_file: &Path,
     child: &mut ChildGuard,
     label: &str,
     timeout: Duration,
+    shutdown: Option<&AtomicBool>,
 ) -> Result<SocketAddr, String> {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
+        if shutdown.is_some_and(|s| s.load(Ordering::Acquire)) {
+            return Err(format!(
+                "interrupted by shutdown signal while starting `{label}`"
+            ));
+        }
         if let Ok(content) = fs::read_to_string(addr_file)
             && let Some(addr) = parse_addr_hint(&content)
         {
@@ -853,6 +1022,16 @@ pub fn parse_addr_hint(text: &str) -> Option<SocketAddr> {
         {
             return Some(addr);
         }
+        if let Some(val) = line.strip_prefix("RVISOR_DATA_URL=") {
+            let trimmed = val.trim();
+            let host_port = trimmed
+                .strip_prefix("rvdt://")
+                .or_else(|| trimmed.strip_prefix("tcp://"))
+                .unwrap_or(trimmed);
+            if let Ok(addr) = host_port.trim_end_matches('/').parse::<SocketAddr>() {
+                return Some(addr);
+            }
+        }
     }
     None
 }
@@ -862,6 +1041,7 @@ fn wait_for_health(
     children: &mut [&mut ChildGuard],
     timeout: Duration,
     api_key: Option<&str>,
+    shutdown: Option<&AtomicBool>,
 ) -> Result<(), String> {
     let mut cfg = ClientConfig::new(format!("http://{api_addr}"))
         .with_connect_timeout(Duration::from_millis(300))
@@ -873,6 +1053,9 @@ fn wait_for_health(
 
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
+        if shutdown.is_some_and(|s| s.load(Ordering::Acquire)) {
+            return Err("interrupted by shutdown signal while waiting for /healthz".to_owned());
+        }
         for child in children.iter_mut() {
             if let Ok(Some(status)) = child.try_wait() {
                 let stderr = child.stderr_snapshot();
@@ -1047,7 +1230,8 @@ impl SmokeReport {
 /// Run an end-to-end smoke suite against a fresh ephemeral local stack and cleanly tear it down.
 pub fn run_local_smoke(opts: &LocalUpOptions) -> Result<SmokeReport, String> {
     let start = Instant::now();
-    let stack = LocalStack::start(opts)?;
+    let shutdown = install_termination_flag();
+    let stack = LocalStack::start_with_shutdown(opts, Some(&shutdown))?;
 
     if stack.backend().is_sim() {
         eprintln!(
@@ -1083,7 +1267,7 @@ pub fn run_local_smoke(opts: &LocalUpOptions) -> Result<SmokeReport, String> {
     let create_req = CreateSandboxRequest::new()
         .with_request_id(req_id)
         .with_image("rvisor/smoke")
-        .with_tier(JobTier::General)
+        .with_tier(JobTier::OnDemand)
         .with_preemption_outcome(PreemptionOutcome::Move);
     let created = client
         .create_sandbox(&create_req)
@@ -1257,7 +1441,188 @@ mod tests {
             parse_addr_hint("RVISOR_API_URL=http://127.0.0.1:7777/\n"),
             Some(SocketAddr::from(([127, 0, 0, 1], 7777)))
         );
+        assert_eq!(
+            parse_addr_hint("RVISOR_DATA_URL=127.0.0.1:8888\n"),
+            Some(SocketAddr::from(([127, 0, 0, 1], 8888)))
+        );
+        assert_eq!(
+            parse_addr_hint("RVISOR_DATA_URL=rvdt://127.0.0.1:8889/\n"),
+            Some(SocketAddr::from(([127, 0, 0, 1], 8889)))
+        );
+        assert_eq!(
+            parse_addr_hint("RVISOR_DATA_URL=tcp://127.0.0.1:8890\n"),
+            Some(SocketAddr::from(([127, 0, 0, 1], 8890)))
+        );
         assert_eq!(parse_addr_hint("no address here"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_stack_starts_and_stops_data_service_when_present() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDirGuard::new("rvisor-data-local-test").expect("temp dir");
+        let bin_dir = tmp.path().join("bin");
+        let state_dir = tmp.path().join("state");
+        let env_file = tmp.path().join("stack.env");
+        let argv_file = tmp.path().join("data.argv");
+        fs::create_dir_all(&bin_dir).expect("create bin_dir");
+
+        let fake_data = bin_dir.join("rvisor-infra-data");
+        // Use `exec` so ChildGuard::drop kills the exact process with no orphan child.
+        let script = format!(
+            "#!/bin/sh\n\
+             printf '%s\\n' \"$@\" > \"{}\"\n\
+             addr_file=\"\"\n\
+             while [ \"$#\" -gt 0 ]; do\n\
+               if [ \"$1\" = \"--addr-file\" ]; then\n\
+                 addr_file=\"$2\"\n\
+                 shift 2\n\
+                 continue\n\
+               fi\n\
+               shift\n\
+             done\n\
+             exec python3 -c \"import socket, sys, time; s = socket.socket(); s.bind(('127.0.0.1', 0)); s.listen(4); h, p = s.getsockname(); open(sys.argv[1], 'w').write(f'{{h}}:{{p}}\\n'); time.sleep(60)\" \"$addr_file\"\n",
+            argv_file.display()
+        );
+        fs::write(&fake_data, script).expect("write fake rvisor-infra-data");
+        let mut perms = fs::metadata(&fake_data).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&fake_data, perms).expect("chmod fake rvisor-infra-data");
+
+        let opts = LocalUpOptions {
+            mode: LocalMode::Sim,
+            state_dir: Some(state_dir.clone()),
+            env_file: Some(env_file.clone()),
+            bin_dir: Some(bin_dir),
+            startup_timeout: Duration::from_secs(5),
+            ..LocalUpOptions::default()
+        };
+
+        let stack = LocalStack::start(&opts).expect("start local stack with fake data service");
+        let data_addr = stack.data_addr().expect("expected data_addr to be set");
+        let data_url = stack.data_url().expect("expected data_url to be set");
+        assert_eq!(data_url, data_addr.to_string());
+
+        // Verify TCP listener is actually reachable while LocalStack is alive.
+        assert!(
+            std::net::TcpStream::connect_timeout(&data_addr, Duration::from_secs(1)).is_ok(),
+            "expected fake data service to listen at {data_addr}"
+        );
+
+        // Verify --env-file contains both RVISOR_API_URL and RVISOR_DATA_URL.
+        let env_text = fs::read_to_string(&env_file).expect("read env file");
+        assert!(env_text.contains(&format!("RVISOR_API_URL={}", stack.api_url())));
+        assert!(env_text.contains(&format!("RVISOR_DATA_URL={data_url}")));
+
+        // Verify expected CLI flags passed to rvisor-infra-data.
+        let argv_text = fs::read_to_string(&argv_file).expect("read argv file");
+        let args: Vec<&str> = argv_text.lines().collect();
+        assert!(args.windows(2).any(|w| w == ["--listen", "127.0.0.1:0"]));
+        let expected_state = state_dir.join("data-state").display().to_string();
+        let expected_addr_file = state_dir.join("data.addr").display().to_string();
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--state-dir", expected_state.as_str()]),
+            "args={args:?}"
+        );
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--addr-file", expected_addr_file.as_str()]),
+            "args={args:?}"
+        );
+
+        // Dropping LocalStack kills and reaps the rvisor-infra-data child.
+        drop(stack);
+        assert!(
+            std::net::TcpStream::connect_timeout(&data_addr, Duration::from_millis(200)).is_err(),
+            "expected fake data service at {data_addr} to stop after LocalStack drop"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_stack_continues_when_data_binary_missing_or_skeleton() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // 1. Missing binary in bin_dir.
+        let tmp_empty = TempDirGuard::new("rvisor-data-missing").expect("temp dir");
+        let opts_missing = LocalUpOptions {
+            mode: LocalMode::Sim,
+            bin_dir: Some(tmp_empty.path().to_path_buf()),
+            startup_timeout: Duration::from_secs(2),
+            ..LocalUpOptions::default()
+        };
+        let stack_missing = LocalStack::start(&opts_missing).expect("start without data bin");
+        assert!(stack_missing.data_addr().is_none());
+        assert!(stack_missing.data_url().is_none());
+        drop(stack_missing);
+
+        // 2. Skeleton binary that exits 0 immediately without writing addr-file.
+        let tmp_skel = TempDirGuard::new("rvisor-data-skel").expect("temp dir");
+        let skel = tmp_skel.path().join("rvisor-infra-data");
+        fs::write(
+            &skel,
+            "#!/bin/sh\necho 'rvisor-infra-data skeleton' >&2\nexit 0\n",
+        )
+        .expect("write skeleton");
+        let mut perms = fs::metadata(&skel).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&skel, perms).expect("chmod skeleton");
+
+        let opts_skel = LocalUpOptions {
+            mode: LocalMode::Sim,
+            bin_dir: Some(tmp_skel.path().to_path_buf()),
+            startup_timeout: Duration::from_secs(2),
+            ..LocalUpOptions::default()
+        };
+        let stack_skel = LocalStack::start(&opts_skel).expect("start with skeleton data bin");
+        assert!(stack_skel.data_addr().is_none());
+        assert!(stack_skel.data_url().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn try_start_data_service_aborts_immediately_when_shutdown_already_set() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDirGuard::new("rvisor-data-shutdown").expect("temp dir");
+        let bin_dir = tmp.path().join("bin");
+        let state_dir = tmp.path().join("state");
+        let marker = tmp.path().join("spawned.marker");
+        fs::create_dir_all(&bin_dir).expect("create bin_dir");
+
+        let fake_data = bin_dir.join("rvisor-infra-data");
+        fs::write(
+            &fake_data,
+            format!("#!/bin/sh\ntouch \"{}\"\nexit 0\n", marker.display()),
+        )
+        .expect("write fake rvisor-infra-data");
+        let mut perms = fs::metadata(&fake_data).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&fake_data, perms).expect("chmod fake rvisor-infra-data");
+
+        let opts = LocalUpOptions {
+            mode: LocalMode::Sim,
+            state_dir: Some(state_dir.clone()),
+            bin_dir: Some(bin_dir),
+            startup_timeout: Duration::from_secs(2),
+            ..LocalUpOptions::default()
+        };
+        let shutdown = AtomicBool::new(true);
+        let err = match try_start_data_service(&opts, &state_dir, Some(&shutdown)) {
+            Err(e) => e,
+            Ok(_) => panic!("expected immediate shutdown error"),
+        };
+        assert!(err.contains("shutdown"), "unexpected error: {err}");
+        assert!(
+            !state_dir.join("data-state").exists(),
+            "data-state directory must not be created when shutdown is already set"
+        );
+        assert!(
+            !marker.exists(),
+            "rvisor-infra-data must not be spawned when shutdown is already set"
+        );
     }
 
     #[test]

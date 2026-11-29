@@ -132,6 +132,21 @@ impl Default for RecvControlLimit {
     }
 }
 
+/// Summary row for `/proc/net/unix` formatting.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UnixProcEntry {
+    pub id: EndpointId,
+    pub ref_count: u32,
+    pub protocol: u32,
+    /// Socket flags (`0x0001_0000` = `SO_ACCEPTCON` when listening).
+    pub flags: u32,
+    pub sock_type: u16,
+    /// Linux `socket_state` (`1` = `SS_UNCONNECTED`, `3` = `SS_CONNECTED`).
+    pub state: u8,
+    pub inode: u64,
+    pub local_addr: UnixAddr,
+}
+
 /// Snapshot of an endpoint's three explicit reference counts (for diagnostics and GC tests).
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
 pub struct UnixRefCounts {

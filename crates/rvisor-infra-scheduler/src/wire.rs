@@ -1,0 +1,550 @@
+//! Bounded framed binary I/O helpers and non-blocking per-worker outbound writer
+//! for `rvisor_protocol::WorkerMessage`.
+//!
+//! - Enforces strict handshake and cumulative per-frame deadlines so silent or
+//!   slowloris peers cannot pin handler threads or stall shutdown.
+//! - Reads frame payloads incrementally in fixed chunks capped at
+//!   [`rvisor_protocol::MAX_FRAME_PAYLOAD_LEN`] without eager multi-megabyte allocations.
+//! - Shuts down the underlying TCP stream on any write error so partial frames
+//!   never corrupt subsequent wire framing.
+
+use std::collections::VecDeque;
+use std::io::{self, ErrorKind, Read, Write};
+use std::net::{Shutdown, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use rvisor_protocol::{
+    FRAME_MAGIC, FrameHeader, MAX_FRAME_PAYLOAD_LEN, PROTOCOL_VERSION, WorkerMessage,
+};
+
+/// Maximum permitted payload length on a wire frame (16 MiB).
+pub const MAX_FRAME_PAYLOAD: usize = MAX_FRAME_PAYLOAD_LEN as usize;
+
+/// Cap for initial frame buffer pre-allocation before payload bytes arrive.
+const INITIAL_FRAME_CAPACITY: usize = 4096;
+
+/// Bounded chunk size used when reading frame payloads incrementally.
+const READ_CHUNK_SIZE: usize = 8192;
+
+/// Short poll timeout while waiting for frame bytes so shutdown and deadlines fire promptly.
+pub const IDLE_READ_POLL: Duration = Duration::from_millis(50);
+
+/// Maximum wall-clock duration allowed for an accepted connection to complete its
+/// leading protocol magic and initial `JoinRequest` handshake.
+pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Maximum cumulative wall-clock duration allowed to receive a complete frame once
+/// its leading bytes have started arriving, and write timeout for outbound frames.
+pub const ACTIVE_FRAME_DEADLINE: Duration = Duration::from_secs(10);
+
+/// Maximum number of queued outbound frames per worker before disconnecting the stalled peer.
+pub const MAX_OUTBOUND_FRAMES: usize = 256;
+
+struct OutboundQueue {
+    frames: VecDeque<Vec<u8>>,
+    closed: bool,
+}
+
+/// Non-blocking bounded outbound frame queue backed by a dedicated writer thread.
+///
+/// Enqueueing never blocks on socket I/O, so one stalled worker cannot stall the
+/// shared placement loop. Queue overflow or any write error immediately closes
+/// both halves of the TCP stream so partial bytes never corrupt framing.
+pub struct WorkerOutbound {
+    stream: TcpStream,
+    protocol_version: u16,
+    queue: Mutex<OutboundQueue>,
+    cv: Condvar,
+}
+
+impl WorkerOutbound {
+    /// Spawn a dedicated outbound writer thread for `stream` using `protocol_version`.
+    ///
+    /// Caller MUST call [`Self::shutdown`] and join the returned [`JoinHandle`] when
+    /// the worker session ends so no writer threads ever leak.
+    pub fn spawn(
+        stream: TcpStream,
+        protocol_version: u16,
+    ) -> io::Result<(Arc<Self>, JoinHandle<()>)> {
+        let _ = stream.set_write_timeout(Some(ACTIVE_FRAME_DEADLINE));
+        let writer_stream = stream.try_clone()?;
+        let outbound = Arc::new(Self {
+            stream,
+            protocol_version,
+            queue: Mutex::new(OutboundQueue {
+                frames: VecDeque::new(),
+                closed: false,
+            }),
+            cv: Condvar::new(),
+        });
+        let thread_outbound = Arc::clone(&outbound);
+        let handle = thread::Builder::new()
+            .name("rvisor-sched-writer".into())
+            .spawn(move || run_outbound_writer(writer_stream, thread_outbound))?;
+        Ok((outbound, handle))
+    }
+
+    /// Return the negotiated protocol version used by this outbound channel.
+    pub fn protocol_version(&self) -> u16 {
+        self.protocol_version
+    }
+
+    /// Shut down both halves of the underlying socket and wake the writer thread.
+    pub fn shutdown(&self) {
+        {
+            let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+            q.closed = true;
+            q.frames.clear();
+        }
+        let _ = self.stream.shutdown(Shutdown::Both);
+        self.cv.notify_all();
+    }
+
+    /// Encode `msg` and enqueue it without blocking on socket I/O.
+    ///
+    /// If the outbound queue is closed or full (`>= MAX_OUTBOUND_FRAMES`), shuts
+    /// down the connection immediately and returns an I/O error.
+    pub fn enqueue(&self, msg: &WorkerMessage, correlation_id: u64) -> io::Result<()> {
+        let bytes = msg
+            .encode_frame_with_version(self.protocol_version, correlation_id)
+            .map_err(|e| io::Error::new(ErrorKind::InvalidData, e.to_string()))?;
+
+        let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        if q.closed {
+            return Err(io::Error::new(
+                ErrorKind::BrokenPipe,
+                "worker outbound queue is closed",
+            ));
+        }
+        if q.frames.len() >= MAX_OUTBOUND_FRAMES {
+            q.closed = true;
+            q.frames.clear();
+            drop(q);
+            let _ = self.stream.shutdown(Shutdown::Both);
+            self.cv.notify_all();
+            return Err(io::Error::new(
+                ErrorKind::WouldBlock,
+                "worker outbound queue overflow; closing stalled worker",
+            ));
+        }
+        q.frames.push_back(bytes);
+        drop(q);
+        self.cv.notify_one();
+        Ok(())
+    }
+}
+
+fn run_outbound_writer(mut stream: TcpStream, outbound: Arc<WorkerOutbound>) {
+    loop {
+        let frame = {
+            let mut q = outbound.queue.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if let Some(frame) = q.frames.pop_front() {
+                    break frame;
+                }
+                if q.closed {
+                    return;
+                }
+                q = outbound.cv.wait(q).unwrap_or_else(|e| e.into_inner());
+            }
+        };
+
+        if write_all_retry(&mut stream, &frame).is_err() {
+            // Shut down socket immediately on any write error so partial bytes
+            // can never corrupt subsequent framing.
+            outbound.shutdown();
+            return;
+        }
+    }
+}
+
+/// Synchronously encode and write a single [`WorkerMessage`] directly to `stream`
+/// (used for 1-RTT `JoinResponse` before the worker session is published).
+///
+/// Shuts down `stream` immediately on any write error so partial frames never linger.
+pub fn write_worker_frame_sync(
+    stream: &mut TcpStream,
+    version: u16,
+    msg: &WorkerMessage,
+    correlation_id: u64,
+    timeout: Duration,
+) -> io::Result<()> {
+    let bytes = msg
+        .encode_frame_with_version(version, correlation_id)
+        .map_err(|e| io::Error::new(ErrorKind::InvalidData, e.to_string()))?;
+    let _ = stream.set_write_timeout(Some(timeout));
+    if let Err(err) = write_all_retry(stream, &bytes) {
+        let _ = stream.shutdown(Shutdown::Both);
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// Read the leading 4-byte protocol magic from `stream`, checking `stop` periodically.
+///
+/// When `handshake_deadline` is `Some(dl)`, returns `Err(TimedOut)` if the leading
+/// magic does not arrive before `dl` (defending against silent TCP DoS).
+/// When `handshake_deadline` is `None` (idle established worker connection), waits
+/// until either bytes arrive, EOF occurs, or `stop` is signaled; once the first byte
+/// arrives, the remaining 3 magic bytes must arrive within [`ACTIVE_FRAME_DEADLINE`].
+pub fn read_leading_magic(
+    stream: &mut TcpStream,
+    stop: &AtomicBool,
+    handshake_deadline: Option<Instant>,
+) -> io::Result<Option<[u8; 4]>> {
+    let mut first = [0u8; 1];
+    loop {
+        if stop.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        let poll = match handshake_deadline {
+            Some(dl) => {
+                let now = Instant::now();
+                if now >= dl {
+                    return Err(io::Error::new(
+                        ErrorKind::TimedOut,
+                        "handshake deadline exceeded before protocol magic",
+                    ));
+                }
+                dl.saturating_duration_since(now).min(IDLE_READ_POLL)
+            }
+            None => IDLE_READ_POLL,
+        };
+        let _ = stream.set_read_timeout(Some(poll.max(Duration::from_millis(1))));
+        match stream.read(&mut first) {
+            Ok(0) => return Ok(None),
+            Ok(_) => break,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+                ) =>
+            {
+                continue;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+
+    let rest_deadline =
+        handshake_deadline.unwrap_or_else(|| Instant::now() + ACTIVE_FRAME_DEADLINE);
+    let mut rest = [0u8; 3];
+    read_exact_deadline(stream, &mut rest, rest_deadline, stop)?;
+    Ok(Some([first[0], rest[0], rest[1], rest[2]]))
+}
+
+/// Read the remainder of a [`WorkerMessage`] frame on a `TcpStream` after `b"RVSP"`
+/// has been consumed, enforcing a cumulative `deadline` and checking `stop` across
+/// every read tick (defending against slowloris mid-frame stalls).
+pub fn read_worker_frame_after_magic_deadline(
+    stream: &mut TcpStream,
+    magic: [u8; 4],
+    deadline: Instant,
+    stop: &AtomicBool,
+) -> io::Result<(FrameHeader, WorkerMessage)> {
+    if magic != FRAME_MAGIC {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            format!("invalid worker frame magic: {magic:?}"),
+        ));
+    }
+    let mut hdr_buf = [0u8; FrameHeader::WIRE_LEN];
+    hdr_buf[0..4].copy_from_slice(&magic);
+    read_exact_deadline(stream, &mut hdr_buf[4..], deadline, stop)?;
+
+    let hdr = FrameHeader::decode(&hdr_buf)
+        .map_err(|e| io::Error::new(ErrorKind::InvalidData, e.to_string()))?;
+    let payload_len = hdr.payload_len as usize;
+    if payload_len > MAX_FRAME_PAYLOAD {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            format!("frame payload length {payload_len} exceeds limit {MAX_FRAME_PAYLOAD}"),
+        ));
+    }
+
+    let mut payload = Vec::with_capacity(payload_len.min(INITIAL_FRAME_CAPACITY));
+    let mut remaining = payload_len;
+    let mut chunk = [0u8; READ_CHUNK_SIZE];
+    while remaining > 0 {
+        if stop.load(Ordering::Acquire) {
+            return Err(io::Error::new(ErrorKind::Interrupted, "scheduler shutdown"));
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(io::Error::new(
+                ErrorKind::TimedOut,
+                "frame read deadline exceeded mid-payload",
+            ));
+        }
+        let poll = deadline
+            .saturating_duration_since(now)
+            .min(IDLE_READ_POLL)
+            .max(Duration::from_millis(1));
+        let _ = stream.set_read_timeout(Some(poll));
+
+        let to_read = remaining.min(chunk.len());
+        match stream.read(&mut chunk[..to_read]) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    ErrorKind::UnexpectedEof,
+                    "unexpected EOF mid-payload",
+                ));
+            }
+            Ok(n) => {
+                payload.extend_from_slice(&chunk[..n]);
+                remaining -= n;
+            }
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+                ) =>
+            {
+                continue;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+
+    let msg = WorkerMessage::decode_payload(hdr.version, hdr.msg_type, &payload)
+        .map_err(|e| io::Error::new(ErrorKind::InvalidData, e.to_string()))?;
+    Ok((hdr, msg))
+}
+
+/// Read the next [`WorkerMessage`] frame on an established worker TCP connection,
+/// polling `stop` while idle and enforcing [`ACTIVE_FRAME_DEADLINE`] once a frame begins.
+///
+/// Returns `Ok(None)` on clean EOF at a frame boundary or when `stop` is signaled.
+pub fn read_worker_frame_polling(
+    stream: &mut TcpStream,
+    stop: &AtomicBool,
+) -> io::Result<Option<(FrameHeader, WorkerMessage)>> {
+    let Some(magic) = read_leading_magic(stream, stop, None)? else {
+        return Ok(None);
+    };
+    let deadline = Instant::now() + ACTIVE_FRAME_DEADLINE;
+    let frame = read_worker_frame_after_magic_deadline(stream, magic, deadline, stop)?;
+    Ok(Some(frame))
+}
+
+/// Generic `Read` variant for reading a frame after `b"RVSP"` (used in tests).
+pub fn read_worker_frame_after_magic<R: Read>(
+    reader: &mut R,
+    magic: [u8; 4],
+) -> io::Result<(FrameHeader, WorkerMessage)> {
+    if magic != FRAME_MAGIC {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            format!("invalid worker frame magic: {magic:?}"),
+        ));
+    }
+    let mut hdr_buf = [0u8; FrameHeader::WIRE_LEN];
+    hdr_buf[0..4].copy_from_slice(&magic);
+    read_exact_retry(reader, &mut hdr_buf[4..])?;
+
+    let hdr = FrameHeader::decode(&hdr_buf)
+        .map_err(|e| io::Error::new(ErrorKind::InvalidData, e.to_string()))?;
+    let payload_len = hdr.payload_len as usize;
+    if payload_len > MAX_FRAME_PAYLOAD {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            format!("frame payload length {payload_len} exceeds limit {MAX_FRAME_PAYLOAD}"),
+        ));
+    }
+
+    let mut payload = Vec::with_capacity(payload_len.min(INITIAL_FRAME_CAPACITY));
+    let mut remaining = payload_len;
+    let mut chunk = [0u8; READ_CHUNK_SIZE];
+    while remaining > 0 {
+        let to_read = remaining.min(chunk.len());
+        match reader.read(&mut chunk[..to_read]) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    ErrorKind::UnexpectedEof,
+                    "unexpected EOF mid-payload",
+                ));
+            }
+            Ok(n) => {
+                payload.extend_from_slice(&chunk[..n]);
+                remaining -= n;
+            }
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+
+    let msg = WorkerMessage::decode_payload(hdr.version, hdr.msg_type, &payload)
+        .map_err(|e| io::Error::new(ErrorKind::InvalidData, e.to_string()))?;
+    Ok((hdr, msg))
+}
+
+/// Write a single [`WorkerMessage`] frame using the default [`PROTOCOL_VERSION`].
+#[allow(dead_code)]
+pub fn write_worker_frame<W: Write>(
+    writer: &mut W,
+    msg: &WorkerMessage,
+    correlation_id: u64,
+) -> io::Result<()> {
+    let bytes = msg
+        .encode_frame_with_version(PROTOCOL_VERSION, correlation_id)
+        .map_err(|e| io::Error::new(ErrorKind::InvalidData, e.to_string()))?;
+    write_all_retry(writer, &bytes)
+}
+
+fn read_exact_deadline(
+    stream: &mut TcpStream,
+    mut buf: &mut [u8],
+    deadline: Instant,
+    stop: &AtomicBool,
+) -> io::Result<()> {
+    while !buf.is_empty() {
+        if stop.load(Ordering::Acquire) {
+            return Err(io::Error::new(ErrorKind::Interrupted, "scheduler shutdown"));
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(io::Error::new(
+                ErrorKind::TimedOut,
+                "frame read deadline exceeded",
+            ));
+        }
+        let poll = deadline
+            .saturating_duration_since(now)
+            .min(IDLE_READ_POLL)
+            .max(Duration::from_millis(1));
+        let _ = stream.set_read_timeout(Some(poll));
+
+        match stream.read(buf) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    ErrorKind::UnexpectedEof,
+                    "unexpected EOF mid-frame",
+                ));
+            }
+            Ok(n) => buf = &mut buf[n..],
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+                ) =>
+            {
+                continue;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
+}
+
+fn read_exact_retry<R: Read>(reader: &mut R, mut buf: &mut [u8]) -> io::Result<()> {
+    while !buf.is_empty() {
+        match reader.read(buf) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    ErrorKind::UnexpectedEof,
+                    "unexpected EOF mid-frame",
+                ));
+            }
+            Ok(n) => buf = &mut buf[n..],
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
+}
+
+fn write_all_retry<W: Write>(writer: &mut W, mut buf: &[u8]) -> io::Result<()> {
+    while !buf.is_empty() {
+        match writer.write(buf) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    ErrorKind::WriteZero,
+                    "failed to write whole frame",
+                ));
+            }
+            Ok(n) => buf = &buf[n..],
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+    use std::net::TcpListener;
+
+    use rvisor_protocol::{Attempt, JobId, PlacementEpoch};
+
+    #[test]
+    fn read_after_magic_roundtrips_and_rejects_oversized_header() {
+        let msg = WorkerMessage::ExitAck {
+            job_id: JobId::new(1, 42),
+            attempt: Attempt(2),
+            epoch: PlacementEpoch(3),
+        };
+        let encoded = msg.encode_frame(99).unwrap();
+        let magic: [u8; 4] = encoded[0..4].try_into().unwrap();
+        let mut cursor = Cursor::new(&encoded[4..]);
+        let (hdr, decoded) = read_worker_frame_after_magic(&mut cursor, magic).unwrap();
+        assert_eq!(hdr.correlation_id, 99);
+        assert_eq!(decoded, msg);
+
+        // Craft an oversized payload_len header and verify immediate rejection without OOM.
+        let mut bad = [0u8; FrameHeader::WIRE_LEN];
+        bad[0..4].copy_from_slice(&FRAME_MAGIC);
+        bad[4..6].copy_from_slice(&PROTOCOL_VERSION.to_le_bytes());
+        bad[6..8].copy_from_slice(&1u16.to_le_bytes());
+        bad[8..12].copy_from_slice(&(MAX_FRAME_PAYLOAD_LEN + 1).to_le_bytes());
+        let mut bad_cursor = Cursor::new(&bad[4..]);
+        let err = read_worker_frame_after_magic(&mut bad_cursor, FRAME_MAGIC).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn handshake_deadline_rejects_silent_tcp_peer_promptly() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _silent_client = TcpStream::connect(addr).unwrap();
+        let (mut server_stream, _) = listener.accept().unwrap();
+
+        let stop = AtomicBool::new(false);
+        let start = Instant::now();
+        let err = read_leading_magic(
+            &mut server_stream,
+            &stop,
+            Some(Instant::now() + Duration::from_millis(80)),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::TimedOut);
+        assert!(start.elapsed() < Duration::from_millis(500));
+    }
+
+    #[test]
+    fn mid_frame_deadline_rejects_slowloris_peer() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = TcpStream::connect(addr).unwrap();
+        let (mut server_stream, _) = listener.accept().unwrap();
+
+        // Send magic + partial header only, then stall.
+        client.write_all(&FRAME_MAGIC).unwrap();
+        client.write_all(&[1, 0, 1, 0]).unwrap();
+
+        let stop = AtomicBool::new(false);
+        let dl = Instant::now() + Duration::from_millis(120);
+        let magic = read_leading_magic(&mut server_stream, &stop, Some(dl))
+            .unwrap()
+            .unwrap();
+        assert_eq!(magic, FRAME_MAGIC);
+
+        let err = read_worker_frame_after_magic_deadline(&mut server_stream, magic, dl, &stop)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::TimedOut);
+    }
+}

@@ -1,0 +1,2905 @@
+//! VFS and socket syscall seam plugging [`NetStack`], [`UnixTable`],
+//! [`NetlinkSocket`], and `/proc/net` + `/proc/sys/net` into `rvisor-kernel-fs`
+//! (`Vfs`, `FdTable`, `FileOps`, `AttrOps`, `ReadinessListener`).
+//!
+//! # Lock Discipline (Hazard O:D6.2 & Issue #13)
+//! - `ReadinessListener::on_ready` callbacks, `tx_waker` notifications, and
+//!   `Vfs` / `FileDescriptionTable` teardown (`remove_inflight` / `finish_release`)
+//!   are **never** invoked while holding any `NetSubsystem`, `NetStack`, `UnixTable`,
+//!   `NetlinkTable`, or kernel `GlobalLock` (`held_lock_count() == 0`).
+//! - `NetSubsystem` holds only a `Weak<Vfs>` back-reference (installed by
+//!   [`NetSubsystem::register_with_vfs`]), preventing `Arc` reference cycles while
+//!   allowing `FileOps::release` and `FIONBIO` to update `FileDescriptionTable`
+//!   cleanly.
+
+use core::cell::{Cell, RefCell};
+use core::sync::atomic::{AtomicU64, Ordering};
+use std::collections::{HashMap, VecDeque};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::{Arc, Mutex, RwLock, Weak};
+
+use rvisor_kernel_core::kind::{FileDescription, FsContext, WaitQueue};
+use rvisor_kernel_fs::{
+    AttrOps, AttrReadMode, AttrTree, EpollRegistry, FdTable, FileDescDropAction, FileKind,
+    FileOpContext, FileOps, MountFlags, O_NONBLOCK, OpenFlags, PinnedFile, PollEvents,
+    ReadOnlyAttr, ReadWriteAttr, ReadinessListener, S_IFSOCK, Stat, Vfs,
+};
+use rvisor_kernel_table::{DeferredList, Handle, RegisteredThread, held_lock_count};
+use rvisor_kernel_task::TaskTables;
+
+use crate::abi::{
+    AF_INET, AF_INET6, AF_NETLINK, AF_UNIX, DeferredActions, EndpointId, Errno, FdHandle,
+    IPPROTO_TCP, IPPROTO_UDP, MsgFlags, PeerCredentials, Readiness, SCM_MAX_FD, SOCK_DGRAM,
+    SOCK_STREAM, ShutdownHow, WaitToken, net_errno,
+};
+use crate::addr::SandboxId;
+use crate::icmp::{IPPROTO_ICMP, IPPROTO_ICMPV6, IcmpSocketId};
+use crate::netlink::{NetlinkAddr, NetlinkPortTable, NetlinkRecvResult, NetlinkSocket};
+use crate::sockabi::{
+    FIONBIO, FIONREAD, IFNAMSIZ, IFREQ_LEN, LinuxCmsg, LinuxSockAddr, SIOCGIFADDR, SIOCGIFFLAGS,
+    SIOCGIFHWADDR, SIOCGIFINDEX, SIOCGIFMTU, SIOCGIFNETMASK, decode_accept4_flags,
+    decode_sock_type, encode_sockaddr,
+};
+use crate::sockopt;
+use crate::stack::NetStack;
+use crate::tcp::{ConnHandle, SocketAddr, TcpSocketId, TcpState};
+use crate::udp::UdpSocketId;
+use crate::unix::UnixTable;
+use crate::unix::types::{RecvControlLimit, SendControl, UnixAddr, UnixSockType};
+use crate::wire::icmp::ICMP_HDR_LEN;
+use crate::wire::ip::IpAddrBytes;
+use crate::wire::nic::{NicFrameMeta, TxFrameSink};
+
+// Compile-time verification that `Readiness` and `PollEvents` share identical Linux bit values.
+const _: () = {
+    assert!(Readiness::IN.bits() == PollEvents::IN.bits());
+    assert!(Readiness::PRI.bits() == PollEvents::PRI.bits());
+    assert!(Readiness::OUT.bits() == PollEvents::OUT.bits());
+    assert!(Readiness::ERR.bits() == PollEvents::ERR.bits());
+    assert!(Readiness::HUP.bits() == PollEvents::HUP.bits());
+    assert!(Readiness::NVAL.bits() == PollEvents::NVAL.bits());
+    assert!(Readiness::RDHUP.bits() == PollEvents::RDHUP.bits());
+};
+
+/// Convert `rvisor-kernel-net` [`Readiness`] bits into `rvisor-kernel-fs` [`PollEvents`].
+#[inline]
+pub const fn readiness_to_poll_events(r: Readiness) -> PollEvents {
+    PollEvents(r.bits())
+}
+
+/// Convert `rvisor-kernel-fs` [`PollEvents`] into `rvisor-kernel-net` [`Readiness`].
+#[inline]
+pub const fn poll_events_to_readiness(ev: PollEvents) -> Readiness {
+    Readiness(ev.bits())
+}
+
+// ============================================================================
+// Socket Handle Encoding into `FileDescMeta::{backend_id, backend_aux}`
+// ============================================================================
+
+const INET_TRANSPORT_TCP_CONTROL: u8 = 1;
+const INET_TRANSPORT_TCP_CONN: u8 = 2;
+const INET_TRANSPORT_UDP: u8 = 3;
+const INET_TRANSPORT_ICMP: u8 = 4;
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum InetSocketKey {
+    TcpControl { id: u32, domain: u8 },
+    TcpConn { handle: ConnHandle, domain: u8 },
+    Udp { id: UdpSocketId, domain: u8 },
+    Icmp { id: IcmpSocketId, domain: u8 },
+}
+
+impl InetSocketKey {
+    #[inline]
+    const fn encode(self) -> (u64, u64) {
+        match self {
+            Self::TcpControl { id, domain } => {
+                let aux = (INET_TRANSPORT_TCP_CONTROL as u64)
+                    | ((domain as u64) << 8)
+                    | ((IPPROTO_TCP as u16 as u64) << 32);
+                (id as u64, aux)
+            }
+            Self::TcpConn { handle, domain } => {
+                let backend_id = ((handle.generation as u64) << 32) | (handle.index as u64);
+                let aux = (INET_TRANSPORT_TCP_CONN as u64)
+                    | ((domain as u64) << 8)
+                    | ((handle.shard as u64) << 16)
+                    | ((IPPROTO_TCP as u16 as u64) << 32);
+                (backend_id, aux)
+            }
+            Self::Udp { id, domain } => {
+                let backend_id = ((id.generation as u64) << 32) | (id.index as u64);
+                let aux = (INET_TRANSPORT_UDP as u64)
+                    | ((domain as u64) << 8)
+                    | ((IPPROTO_UDP as u16 as u64) << 32);
+                (backend_id, aux)
+            }
+            Self::Icmp { id, domain } => {
+                let proto = if domain == AF_INET as u8 {
+                    IPPROTO_ICMP as u16
+                } else {
+                    IPPROTO_ICMPV6 as u16
+                };
+                let backend_id = ((id.generation as u64) << 32) | (id.index as u64);
+                let aux =
+                    (INET_TRANSPORT_ICMP as u64) | ((domain as u64) << 8) | ((proto as u64) << 32);
+                (backend_id, aux)
+            }
+        }
+    }
+
+    #[inline]
+    const fn decode(backend_id: u64, backend_aux: u64) -> Result<Self, Errno> {
+        let transport = (backend_aux & 0xff) as u8;
+        let domain = ((backend_aux >> 8) & 0xff) as u8;
+        match transport {
+            INET_TRANSPORT_TCP_CONTROL => Ok(Self::TcpControl {
+                id: backend_id as u32,
+                domain,
+            }),
+            INET_TRANSPORT_TCP_CONN => {
+                let shard = ((backend_aux >> 16) & 0xffff) as u16;
+                let index = backend_id as u32;
+                let generation = (backend_id >> 32) as u32;
+                Ok(Self::TcpConn {
+                    handle: ConnHandle::new(shard, index, generation),
+                    domain,
+                })
+            }
+            INET_TRANSPORT_UDP => Ok(Self::Udp {
+                id: UdpSocketId::new(backend_id as u32, (backend_id >> 32) as u32),
+                domain,
+            }),
+            INET_TRANSPORT_ICMP => Ok(Self::Icmp {
+                id: IcmpSocketId::new(backend_id as u32, (backend_id >> 32) as u32),
+                domain,
+            }),
+            _ => Err(Errno::EBADF),
+        }
+    }
+
+    #[inline]
+    const fn wait_token(self) -> WaitToken {
+        match self {
+            Self::TcpControl { id, .. } => TcpSocketId::Control(id).wait_token(),
+            Self::TcpConn { handle, .. } => handle.wait_token(),
+            Self::Udp { id, .. } => id.wait_token(),
+            Self::Icmp { id, .. } => id.wait_token(),
+        }
+    }
+}
+
+#[inline]
+const fn encode_unix_endpoint(ep: EndpointId) -> u64 {
+    ((ep.generation as u64) << 32) | (ep.index as u64)
+}
+
+#[inline]
+const fn decode_unix_endpoint(backend_id: u64) -> EndpointId {
+    EndpointId::new(backend_id as u32, (backend_id >> 32) as u32)
+}
+
+/// Unique identifier for an `AF_NETLINK` socket managed by [`NetlinkTable`].
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash, Ord, PartialOrd)]
+pub struct NetlinkSocketId(pub u64);
+
+impl NetlinkSocketId {
+    /// Derive a globally unique [`WaitToken`] (domain tag `0x4E` = `'N'` in high byte).
+    #[inline]
+    pub const fn wait_token(self) -> WaitToken {
+        WaitToken((0x4Eu64 << 56) | (self.0 & 0x00ff_ffff_ffff_ffff))
+    }
+}
+
+#[inline]
+const fn encode_netlink_aux(sock_type: i32, protocol: i32) -> u64 {
+    (((sock_type as u32) as u64) << 32) | ((protocol as u32) as u64)
+}
+
+// ============================================================================
+// Netlink Socket Table
+// ============================================================================
+
+/// Per-sandbox table of active `AF_NETLINK` sockets and their port-ID allocator.
+#[derive(Default)]
+pub struct NetlinkTable {
+    ports: NetlinkPortTable,
+    sockets: HashMap<u64, NetlinkSocket>,
+    next_id: u64,
+}
+
+impl NetlinkTable {
+    pub fn new() -> Self {
+        Self {
+            ports: NetlinkPortTable::new(),
+            sockets: HashMap::new(),
+            next_id: 1,
+        }
+    }
+
+    pub fn create(&mut self, sock_type: i32, protocol: i32) -> Result<NetlinkSocketId, Errno> {
+        let id = NetlinkSocketId(self.next_id);
+        let sock = NetlinkSocket::new(sock_type, protocol, id.wait_token())?;
+        self.next_id = self.next_id.checked_add(1).ok_or(Errno::ENOSPC)?;
+        self.sockets.insert(id.0, sock);
+        Ok(id)
+    }
+
+    pub fn bind(&mut self, id: NetlinkSocketId, addr: NetlinkAddr) -> Result<NetlinkAddr, Errno> {
+        let sock = self.sockets.get_mut(&id.0).ok_or(Errno::EBADF)?;
+        sock.bind(addr, &mut self.ports)
+    }
+
+    pub fn getsockname(&self, id: NetlinkSocketId) -> Result<NetlinkAddr, Errno> {
+        let sock = self.sockets.get(&id.0).ok_or(Errno::EBADF)?;
+        Ok(sock.getsockname())
+    }
+
+    pub fn send(
+        &mut self,
+        id: NetlinkSocketId,
+        data: &[u8],
+        ifaces: &crate::iface::InterfaceTable,
+        deferred: &mut DeferredActions,
+    ) -> Result<usize, Errno> {
+        let sock = self.sockets.get_mut(&id.0).ok_or(Errno::EBADF)?;
+        sock.send(data, &mut self.ports, ifaces, deferred)
+    }
+
+    pub fn recv(
+        &mut self,
+        id: NetlinkSocketId,
+        out: &mut [u8],
+        flags: MsgFlags,
+    ) -> Result<NetlinkRecvResult, Errno> {
+        let sock = self.sockets.get_mut(&id.0).ok_or(Errno::EBADF)?;
+        sock.recv(out, flags)
+    }
+
+    pub fn poll_readiness(&self, id: NetlinkSocketId) -> Readiness {
+        self.sockets
+            .get(&id.0)
+            .map_or(Readiness::NVAL, NetlinkSocket::poll_readiness)
+    }
+
+    pub fn unread_bytes(&self, id: NetlinkSocketId) -> Result<usize, Errno> {
+        let sock = self.sockets.get(&id.0).ok_or(Errno::EBADF)?;
+        Ok(sock.unread_bytes())
+    }
+
+    pub fn getsockopt(
+        &mut self,
+        id: NetlinkSocketId,
+        level: i32,
+        optname: i32,
+        out: &mut [u8],
+    ) -> Result<usize, Errno> {
+        let sock = self.sockets.get_mut(&id.0).ok_or(Errno::EBADF)?;
+        sockopt::getsockopt(sock, level, optname, out)
+    }
+
+    pub fn setsockopt(
+        &mut self,
+        id: NetlinkSocketId,
+        level: i32,
+        optname: i32,
+        val: &[u8],
+    ) -> Result<(), Errno> {
+        let sock = self.sockets.get_mut(&id.0).ok_or(Errno::EBADF)?;
+        sockopt::setsockopt(sock, level, optname, val)
+    }
+
+    pub fn close(&mut self, id: NetlinkSocketId) {
+        if let Some(mut sock) = self.sockets.remove(&id.0) {
+            sock.close(&mut self.ports);
+        }
+    }
+
+    pub fn live_count(&self) -> usize {
+        self.sockets.len()
+    }
+}
+
+// ============================================================================
+// Ancillary Control Types for `sendmsg` / `recvmsg`
+// ============================================================================
+
+/// Ancillary control data input to [`NetSubsystem::sendmsg`].
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct SendMsgControl {
+    /// Guest file descriptors passed via `SCM_RIGHTS`.
+    pub rights_fds: Vec<i32>,
+    /// Optional explicit `SCM_CREDENTIALS` (`None` uses caller's credentials).
+    pub creds: Option<PeerCredentials>,
+}
+
+impl SendMsgControl {
+    /// Extract `SCM_RIGHTS` and `SCM_CREDENTIALS` from decoded [`LinuxCmsg`] entries.
+    pub fn from_cmsgs(cmsgs: &[LinuxCmsg]) -> Result<Self, Errno> {
+        let mut out = Self::default();
+        for cmsg in cmsgs {
+            match cmsg {
+                LinuxCmsg::Rights(fds) => {
+                    if out.rights_fds.len().saturating_add(fds.len()) > SCM_MAX_FD {
+                        return Err(Errno::EINVAL);
+                    }
+                    out.rights_fds.extend_from_slice(fds);
+                }
+                LinuxCmsg::Credentials(c) => {
+                    out.creds = Some(*c);
+                }
+                LinuxCmsg::Raw { .. } => {
+                    return Err(Errno::EINVAL);
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Output of [`NetSubsystem::recvmsg`].
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct RecvMsgOutput {
+    pub bytes: usize,
+    pub flags: MsgFlags,
+    pub src_addr: Option<LinuxSockAddr>,
+    /// Guest file descriptors newly installed into the receiver's `FdTable` via `SCM_RIGHTS`.
+    pub rights_fds: Vec<i32>,
+    /// Received `SCM_CREDENTIALS` (populated when `SO_PASSCRED` is enabled).
+    pub creds: Option<PeerCredentials>,
+}
+
+impl RecvMsgOutput {
+    /// Convert received ancillary data into [`LinuxCmsg`] entries ready for `sockabi::encode_cmsgs`.
+    pub fn to_cmsgs(&self) -> Vec<LinuxCmsg> {
+        let mut out = Vec::new();
+        if let Some(creds) = self.creds {
+            out.push(LinuxCmsg::Credentials(creds));
+        }
+        if !self.rights_fds.is_empty() {
+            out.push(LinuxCmsg::Rights(self.rights_fds.clone()));
+        }
+        out
+    }
+}
+
+// ============================================================================
+// Readiness Listener Registry & Iterative Deferred FD Teardown
+// ============================================================================
+
+type ListenerEntry = (u64, Arc<dyn ReadinessListener>);
+type ListenerNotification = (Arc<dyn ReadinessListener>, PollEvents);
+type WaitQueueNotification = (Handle<WaitQueue>, PollEvents);
+
+#[derive(Default)]
+struct WaiterRegistry {
+    by_token: HashMap<WaitToken, Vec<ListenerEntry>>,
+    token_owner: HashMap<u64, WaitToken>,
+}
+
+impl WaiterRegistry {
+    fn register(&mut self, token: WaitToken, id: u64, listener: Arc<dyn ReadinessListener>) {
+        self.by_token.entry(token).or_default().push((id, listener));
+        self.token_owner.insert(id, token);
+    }
+
+    fn unregister(&mut self, id: u64) {
+        if let Some(wt) = self.token_owner.remove(&id)
+            && let Some(list) = self.by_token.get_mut(&wt)
+        {
+            list.retain(|(reg_id, _)| *reg_id != id);
+            if list.is_empty() {
+                self.by_token.remove(&wt);
+            }
+        }
+    }
+
+    fn remove_token(&mut self, token: WaitToken) {
+        if let Some(list) = self.by_token.remove(&token) {
+            for (reg_id, _) in list {
+                self.token_owner.remove(&reg_id);
+            }
+        }
+    }
+}
+
+thread_local! {
+    static DRAINING_DEFERRED_FDS: Cell<bool> = const { Cell::new(false) };
+    static PENDING_DEFERRED_FDS: RefCell<VecDeque<Handle<FileDescription>>> = const { RefCell::new(VecDeque::new()) };
+}
+
+struct DrainGuard;
+impl Drop for DrainGuard {
+    fn drop(&mut self) {
+        DRAINING_DEFERRED_FDS.with(|c| c.set(false));
+    }
+}
+
+/// Release in-flight `FileDescription` handles iteratively with O(1) stack depth and
+/// strictly zero locks held.
+fn release_inflight_file_descs(
+    vfs: &Vfs,
+    thread: &RegisteredThread,
+    handles: impl IntoIterator<Item = Handle<FileDescription>>,
+) {
+    PENDING_DEFERRED_FDS.with(|q| {
+        q.borrow_mut().extend(handles);
+    });
+    let already_draining = DRAINING_DEFERRED_FDS.with(|c| {
+        if c.get() {
+            true
+        } else {
+            c.set(true);
+            false
+        }
+    });
+    if already_draining {
+        return;
+    }
+    let _guard = DrainGuard;
+    loop {
+        let next = PENDING_DEFERRED_FDS.with(|q| q.borrow_mut().pop_front());
+        let Some(file_h) = next else {
+            break;
+        };
+        let action = {
+            let pin = thread.pin();
+            vfs.file_table().remove_inflight(&pin, file_h)
+        };
+        if action == FileDescDropAction::ReleaseNow {
+            vfs.file_table()
+                .finish_release(thread, vfs.mounts(), vfs.ops_registry(), file_h);
+        }
+    }
+}
+
+// ============================================================================
+// Unified `NetSubsystem`
+// ============================================================================
+
+/// Per-sandbox networking subsystem connecting [`NetStack`], [`UnixTable`],
+/// [`NetlinkTable`], readiness notifications, and `/proc/net` attributes to [`Vfs`].
+///
+/// Designed to be held as `Arc<NetSubsystem>` by `SyscallCtx` and `rvisor-warden`.
+pub struct NetSubsystem {
+    stack: Arc<NetStack>,
+    unix: Arc<UnixTable>,
+    netlink: Mutex<NetlinkTable>,
+    waiters: RwLock<WaiterRegistry>,
+    /// Lazily-allocated `TaskTables` [`WaitQueue`] handles per socket [`WaitToken`]
+    /// for `poll` / `select` / `epoll` integration (`FileOps::wait_queues`).
+    wait_queues: RwLock<HashMap<WaitToken, Handle<WaitQueue>>>,
+    /// Maps a promoted sharded TCP `ConnHandle::wait_token()` back to the original
+    /// `TcpSocketId::Control(id).wait_token()` so listeners and wait queues registered
+    /// before or after `connect()` receive all RX/TX/close/`on_clone` wakes uniformly.
+    promoted_tokens: RwLock<HashMap<WaitToken, WaitToken>>,
+    tx_waker: RwLock<Option<Arc<dyn Fn() + Send + Sync>>>,
+    clock: RwLock<Option<Arc<dyn Fn() -> u64 + Send + Sync>>>,
+    vfs: RwLock<Option<Weak<Vfs>>>,
+    /// Optional explicit [`TaskTables`] handle (when attached independently of [`Vfs`]).
+    tasks: RwLock<Option<Weak<TaskTables>>>,
+    unix_files: Mutex<HashMap<EndpointId, Handle<FileDescription>>>,
+    next_waiter_id: AtomicU64,
+}
+
+/// RAII guard ensuring a pinned `FileDescription` is always unpinned on every return path.
+struct UnpinFileGuard<'a> {
+    vfs: &'a Vfs,
+    thread: &'a RegisteredThread,
+    pinned: Option<PinnedFile>,
+}
+
+impl Drop for UnpinFileGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(p) = self.pinned.take() {
+            self.vfs.unpin_file(self.thread, p);
+        }
+    }
+}
+
+enum ResolvedSocket {
+    Inet(InetSocketKey),
+    Unix(EndpointId),
+    Netlink(NetlinkSocketId),
+}
+
+impl NetSubsystem {
+    /// Construct a new [`NetSubsystem`] wrapping `stack` with fresh [`UnixTable`] and [`NetlinkTable`].
+    pub fn new(stack: Arc<NetStack>) -> Arc<Self> {
+        Self::with_unix_table(stack, Arc::new(UnixTable::new()))
+    }
+
+    /// Construct a new [`NetSubsystem`] with default [`NetStack`] for `sandbox_id`.
+    pub fn new_default(sandbox_id: SandboxId) -> Arc<Self> {
+        Self::new(Arc::new(NetStack::new_default(sandbox_id)))
+    }
+
+    /// Construct a new [`NetSubsystem`] with an explicit [`UnixTable`] (e.g., with a custom `UnixPathHook`).
+    pub fn with_unix_table(stack: Arc<NetStack>, unix: Arc<UnixTable>) -> Arc<Self> {
+        Arc::new(Self {
+            stack,
+            unix,
+            netlink: Mutex::new(NetlinkTable::new()),
+            waiters: RwLock::new(WaiterRegistry::default()),
+            wait_queues: RwLock::new(HashMap::new()),
+            promoted_tokens: RwLock::new(HashMap::new()),
+            tx_waker: RwLock::new(None),
+            clock: RwLock::new(None),
+            vfs: RwLock::new(None),
+            tasks: RwLock::new(None),
+            unix_files: Mutex::new(HashMap::new()),
+            next_waiter_id: AtomicU64::new(1),
+        })
+    }
+
+    #[inline]
+    pub fn stack(&self) -> &Arc<NetStack> {
+        &self.stack
+    }
+
+    #[inline]
+    pub fn unix(&self) -> &Arc<UnixTable> {
+        &self.unix
+    }
+
+    /// Install or clear a callback invoked (with zero locks held) whenever outbound
+    /// external frames are queued onto [`NetStack`]'s TX queue.
+    pub fn set_tx_waker(&self, waker: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *self.tx_waker.write().unwrap() = waker;
+    }
+
+    /// Install or clear an optional deterministic microsecond clock override (for tests).
+    ///
+    /// When unset, [`Self::now_us`] reads `rvisor_kernel_core::try_host()?.monotonic_nanos() / 1_000`
+    /// (Rule H1 compliant), falling back to `0` if no `Host` is installed.
+    pub fn set_clock(&self, clock: Option<Arc<dyn Fn() -> u64 + Send + Sync>>) {
+        *self.clock.write().unwrap() = clock;
+    }
+
+    /// Monotonic timestamp in microseconds via injectable clock override or Rule H1 [`rvisor_kernel_core::Host`].
+    #[inline]
+    pub fn now_us(&self) -> u64 {
+        if let Some(clock) = self.clock.read().unwrap().as_ref() {
+            return clock();
+        }
+        if let Some(h) = rvisor_kernel_core::try_host() {
+            return h.monotonic_nanos() / 1_000;
+        }
+        0
+    }
+
+    /// Attach an explicit [`TaskTables`] handle (non-owning `Weak`) for `WaitQueue`
+    /// allocation when not already bound via [`Self::register_with_vfs`].
+    pub fn attach_tasks(&self, tasks: &Arc<TaskTables>) {
+        *self.tasks.write().unwrap() = Some(Arc::downgrade(tasks));
+    }
+
+    /// Register `FileOps` implementations for `INET_SOCKET`, `UNIX_SOCKET`, and `NETLINK_SOCKET`
+    /// in `vfs`, storing non-owning `Weak<Vfs>` and `Weak<TaskTables>` back-references for
+    /// `FileOps::release`, `FileOps::wait_queues`, `EpollRegistry` wakeups, and `FIONBIO`.
+    pub fn register_with_vfs(self: &Arc<Self>, vfs: &Arc<Vfs>) {
+        *self.vfs.write().unwrap() = Some(Arc::downgrade(vfs));
+        *self.tasks.write().unwrap() = Some(Arc::downgrade(vfs.tasks()));
+        vfs.register_file_ops(
+            FileKind::INET_SOCKET,
+            Arc::new(InetSocketFileOps {
+                net: Arc::clone(self),
+            }),
+        );
+        vfs.register_file_ops(
+            FileKind::UNIX_SOCKET,
+            Arc::new(UnixSocketFileOps {
+                net: Arc::clone(self),
+            }),
+        );
+        vfs.register_file_ops(
+            FileKind::NETLINK_SOCKET,
+            Arc::new(NetlinkSocketFileOps {
+                net: Arc::clone(self),
+            }),
+        );
+    }
+
+    /// Mount `/proc/net` and `/proc/sys/net` synthetic [`AttrTree`] filesystems into `vfs`
+    /// (creating `/proc`, `/proc/net`, `/proc/sys`, `/proc/sys/net` directories if absent).
+    pub fn mount_proc_net(
+        self: &Arc<Self>,
+        vfs: &Vfs,
+        thread: &RegisteredThread,
+        fs_ctx: Handle<FsContext>,
+    ) -> Result<(AttrTree, AttrTree), Errno> {
+        ensure_dir(vfs, thread, fs_ctx, b"/proc")?;
+        ensure_dir(vfs, thread, fs_ctx, b"/proc/net")?;
+        ensure_dir(vfs, thread, fs_ctx, b"/proc/sys")?;
+        ensure_dir(vfs, thread, fs_ctx, b"/proc/sys/net")?;
+
+        let proc_net = AttrTree::new(
+            Arc::clone(vfs.quiescence()),
+            thread,
+            "proc_net",
+            Arc::clone(vfs.attr_store()),
+        )?;
+        let proc_sys_net = AttrTree::new(
+            Arc::clone(vfs.quiescence()),
+            thread,
+            "proc_sys_net",
+            Arc::clone(vfs.attr_store()),
+        )?;
+
+        register_proc_net_attrs(self, thread, &proc_net, &proc_sys_net)?;
+
+        vfs.mount_at(
+            thread,
+            fs_ctx,
+            b"/proc/net",
+            proc_net.filesystem(),
+            MountFlags::EMPTY,
+        )?;
+        vfs.mount_at(
+            thread,
+            fs_ctx,
+            b"/proc/sys/net",
+            proc_sys_net.filesystem(),
+            MountFlags::EMPTY,
+        )?;
+
+        Ok((proc_net, proc_sys_net))
+    }
+
+    /// Number of currently live `AF_NETLINK` sockets.
+    pub fn live_netlink_count(&self) -> usize {
+        self.netlink.lock().unwrap().live_count()
+    }
+
+    // ------------------------------------------------------------------------
+    // Deferred Wake Delivery, TX Waker & Waiter Management (Zero Locks Held!)
+    // ------------------------------------------------------------------------
+
+    fn maybe_wake_tx(&self) {
+        if !self.stack.has_pending_tx() {
+            return;
+        }
+        let waker = self.tx_waker.read().unwrap().clone();
+        if let Some(w) = waker {
+            assert_eq!(
+                held_lock_count(),
+                0,
+                "tx_waker must run with zero kernel locks held"
+            );
+            w();
+        }
+    }
+
+    fn resolve_tasks(&self) -> Option<Arc<TaskTables>> {
+        if let Some(t) = self.tasks.read().unwrap().as_ref().and_then(Weak::upgrade) {
+            return Some(t);
+        }
+        self.vfs
+            .read()
+            .unwrap()
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .map(|v| Arc::clone(v.tasks()))
+    }
+
+    fn resolve_epoll(&self) -> Option<Arc<EpollRegistry>> {
+        self.vfs
+            .read()
+            .unwrap()
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .map(|v| Arc::clone(v.epoll_registry()))
+    }
+
+    fn get_or_create_wait_queue(
+        &self,
+        token: WaitToken,
+        thread: &RegisteredThread,
+    ) -> Option<Handle<WaitQueue>> {
+        if let Some(&wq) = self.wait_queues.read().unwrap().get(&token) {
+            return Some(wq);
+        }
+        let tasks = self.resolve_tasks()?;
+        let new_wq = tasks.wait_table().create_queue(thread).ok()?;
+        let mut duplicate = None;
+        let chosen = {
+            let mut map = self.wait_queues.write().unwrap();
+            if let Some(&existing) = map.get(&token) {
+                duplicate = Some(new_wq);
+                existing
+            } else {
+                map.insert(token, new_wq);
+                new_wq
+            }
+        };
+        if let Some(dup) = duplicate {
+            tasks.wait_table().destroy_queue(dup, thread);
+        }
+        Some(chosen)
+    }
+
+    fn destroy_wait_queue(&self, token: WaitToken, thread: &RegisteredThread) {
+        let removed = self.wait_queues.write().unwrap().remove(&token);
+        if let Some(wq) = removed
+            && let Some(tasks) = self.resolve_tasks()
+        {
+            tasks.wait_table().destroy_queue(wq, thread);
+        }
+    }
+
+    fn execute_deferred(
+        &self,
+        mut deferred: DeferredActions,
+        vfs_opt: Option<&Vfs>,
+        thread_opt: Option<&RegisteredThread>,
+    ) {
+        if deferred.is_empty() {
+            return;
+        }
+        assert_eq!(
+            held_lock_count(),
+            0,
+            "NetSubsystem::execute_deferred must be called with zero kernel locks held (holding {})",
+            held_lock_count()
+        );
+
+        // Step 1: Collect & coalesce listener callbacks AND WaitQueue targets under brief read
+        // locks, then drop ALL locks before delivering any notifications!
+        let (to_notify_listeners, to_notify_wqs): (
+            Vec<ListenerNotification>,
+            Vec<WaitQueueNotification>,
+        ) = if deferred.wakes.is_empty() {
+            (Vec::new(), Vec::new())
+        } else {
+            let mut merged_listeners: Vec<(u64, Arc<dyn ReadinessListener>, PollEvents)> =
+                Vec::new();
+            let mut idx_by_id: HashMap<u64, usize> = HashMap::new();
+            let mut merged_wqs: Vec<(Handle<WaitQueue>, PollEvents)> = Vec::new();
+            let mut idx_by_wq: HashMap<Handle<WaitQueue>, usize> = HashMap::new();
+            {
+                let promoted = self.promoted_tokens.read().unwrap();
+                let waiters = self.waiters.read().unwrap();
+                let wait_queues = self.wait_queues.read().unwrap();
+
+                let mut push_for_token = |tok: WaitToken, ev: PollEvents| {
+                    if let Some(list) = waiters.by_token.get(&tok) {
+                        for (reg_id, listener) in list {
+                            if let Some(&pos) = idx_by_id.get(reg_id) {
+                                merged_listeners[pos].2 |= ev;
+                            } else {
+                                let pos = merged_listeners.len();
+                                idx_by_id.insert(*reg_id, pos);
+                                merged_listeners.push((*reg_id, Arc::clone(listener), ev));
+                            }
+                        }
+                    }
+                    if let Some(&wq) = wait_queues.get(&tok) {
+                        if let Some(&pos) = idx_by_wq.get(&wq) {
+                            merged_wqs[pos].1 |= ev;
+                        } else {
+                            let pos = merged_wqs.len();
+                            idx_by_wq.insert(wq, pos);
+                            merged_wqs.push((wq, ev));
+                        }
+                    }
+                };
+
+                for wake in deferred.wakes.drain(..) {
+                    let ev = readiness_to_poll_events(wake.readiness);
+                    if ev.is_empty() {
+                        continue;
+                    }
+                    push_for_token(wake.token, ev);
+                    if let Some(&alias) = promoted.get(&wake.token) {
+                        push_for_token(alias, ev);
+                    }
+                }
+            }
+            (
+                merged_listeners
+                    .into_iter()
+                    .map(|(_, l, ev)| (l, ev))
+                    .collect(),
+                merged_wqs,
+            )
+        };
+
+        // Deliver all `ReadinessListener::on_ready` callbacks with ZERO locks held!
+        for (listener, ev) in to_notify_listeners {
+            listener.on_ready(ev);
+        }
+
+        // Notify `TaskTables` `WaitQueue`s and drain deferred `EpollRegistry` wakes strictly
+        // with `held_lock_count() == 0` (lock order: none -> WaitQueue(150) -> none -> EpollReady(130)).
+        if !to_notify_wqs.is_empty()
+            && let Some(tasks) = self.resolve_tasks()
+        {
+            let tmp_thread;
+            let thread: &RegisteredThread = match thread_opt {
+                Some(t) => t,
+                None => {
+                    tmp_thread = tasks.quiescence().register();
+                    &tmp_thread
+                }
+            };
+            let mut epoll_deferred = DeferredList::new();
+            for (wq, ev) in to_notify_wqs {
+                let _ = tasks
+                    .wait_table()
+                    .notify(wq, ev.bits(), thread, &mut epoll_deferred);
+            }
+            if !epoll_deferred.is_empty() {
+                if let Some(vfs) = vfs_opt {
+                    vfs.epoll_registry()
+                        .drain_deferred(thread, &mut epoll_deferred);
+                } else if let Some(epoll) = self.resolve_epoll() {
+                    epoll.drain_deferred(thread, &mut epoll_deferred);
+                } else {
+                    let _ = tasks
+                        .wait_table()
+                        .drain_deferred(&mut epoll_deferred, thread, |_| {});
+                }
+            }
+        }
+
+        // Step 2: Release deferred foreign FileDescriptions iteratively with ZERO locks held!
+        if !deferred.released_fds.is_empty() {
+            let handles: Vec<Handle<FileDescription>> = deferred
+                .released_fds
+                .drain(..)
+                .map(|fd| Handle::<FileDescription>::from_raw_parts(fd.index, fd.generation))
+                .collect();
+            if let Some(thread) = thread_opt {
+                if let Some(vfs) = vfs_opt {
+                    release_inflight_file_descs(vfs, thread, handles);
+                } else {
+                    let upgraded = self.vfs.read().unwrap().as_ref().and_then(Weak::upgrade);
+                    if let Some(vfs_arc) = upgraded {
+                        release_inflight_file_descs(&vfs_arc, thread, handles);
+                    }
+                }
+            }
+        }
+    }
+
+    fn register_waiter_token(&self, token: WaitToken, listener: Arc<dyn ReadinessListener>) -> u64 {
+        let reg_id = self.next_waiter_id.fetch_add(1, Ordering::Relaxed);
+        self.waiters
+            .write()
+            .unwrap()
+            .register(token, reg_id, listener);
+        reg_id
+    }
+
+    fn unregister_waiter_id(&self, reg_id: u64) {
+        self.waiters.write().unwrap().unregister(reg_id);
+    }
+
+    // ------------------------------------------------------------------------
+    // Data-Plane & Sandbox Lifecycle Hooks
+    // ------------------------------------------------------------------------
+
+    /// Ingest a batch of virtual NIC RX frames, delivering deferred readiness wakes outside locks.
+    pub fn process_nic_rx(&self, frames: &[(NicFrameMeta, &[u8])]) -> usize {
+        let (n, actions) = self.stack.process_rx_batch(frames, self.now_us());
+        self.execute_deferred(actions, None, None);
+        self.maybe_wake_tx();
+        n
+    }
+
+    /// Drain queued outbound external NIC TX frames into `sink`, delivering any deferred wakes.
+    pub fn drain_nic_tx(&self, sink: &mut impl TxFrameSink) -> usize {
+        let (n, actions) = self.stack.drain_tx_batch(sink, self.now_us());
+        self.execute_deferred(actions, None, None);
+        n
+    }
+
+    /// Advance network stack timers (TCP RTO/delack/keepalive/TIME_WAIT and IPv4 reassembly).
+    pub fn poll_timers(&self) {
+        let actions = self.stack.poll_timers(self.now_us());
+        self.execute_deferred(actions, None, None);
+        self.maybe_wake_tx();
+    }
+
+    /// Handle sandbox clone (Hazards A:F9.3 & B:F5.4): renumber `eth0`, bump both network
+    /// and `TaskTables`/`WaitTable` `sandbox_epoch` (triggering `EpollRegistry` rescan),
+    /// eagerly reset inherited active TCP connections, and deliver `EPOLLERR | EPOLLHUP`
+    /// wakes to all registered `ReadinessListener`s and `WaitQueue`s outside locks.
+    pub fn on_clone(&self, new_sandbox_id: SandboxId) -> usize {
+        let (reset_count, actions) = self.stack.on_clone(new_sandbox_id);
+        if let Some(tasks) = self.resolve_tasks() {
+            tasks.bump_sandbox_epoch();
+        }
+        self.execute_deferred(actions, None, None);
+        reset_count
+    }
+
+    // ------------------------------------------------------------------------
+    // Socket Syscall-Facing API
+    // ------------------------------------------------------------------------
+
+    fn resolve_fd<'a>(
+        vfs: &'a Vfs,
+        thread: &'a RegisteredThread,
+        fd_table: &FdTable,
+        fd: u32,
+    ) -> Result<(UnpinFileGuard<'a>, ResolvedSocket, OpenFlags), Errno> {
+        let pinned = fd_table.get_and_pin(thread, vfs.file_table(), fd)?;
+        let handle = pinned.handle();
+        let guard = UnpinFileGuard {
+            vfs,
+            thread,
+            pinned: Some(pinned),
+        };
+        let (meta, flags) = {
+            let pin = thread.pin();
+            let m = vfs
+                .file_table()
+                .meta_lockfree(&pin, handle)
+                .ok_or(Errno::EBADF)?;
+            let f = vfs
+                .file_table()
+                .status_flags(&pin, handle)
+                .ok_or(Errno::EBADF)?;
+            (m, f)
+        };
+        let resolved = match FileKind::from_raw(meta.kind) {
+            FileKind::INET_SOCKET => {
+                ResolvedSocket::Inet(InetSocketKey::decode(meta.backend_id, meta.backend_aux)?)
+            }
+            FileKind::UNIX_SOCKET => ResolvedSocket::Unix(decode_unix_endpoint(meta.backend_id)),
+            FileKind::NETLINK_SOCKET => ResolvedSocket::Netlink(NetlinkSocketId(meta.backend_id)),
+            _ => return Err(net_errno::ENOTSOCK),
+        };
+        Ok((guard, resolved, flags))
+    }
+
+    fn alloc_unix_fd(
+        &self,
+        vfs: &Vfs,
+        thread: &RegisteredThread,
+        fd_table: &FdTable,
+        ep: EndpointId,
+        sock_type: UnixSockType,
+        (open_flags, cloexec): (OpenFlags, bool),
+    ) -> Result<u32, Errno> {
+        let file = match vfs.create_anon_file(
+            thread,
+            FileKind::UNIX_SOCKET,
+            open_flags,
+            encode_unix_endpoint(ep),
+            sock_type.to_raw() as u64,
+        ) {
+            Ok(f) => f,
+            Err(e) => {
+                let mut deferred = DeferredActions::new();
+                let _ = self.unix.close(ep, &mut deferred);
+                self.execute_deferred(deferred, Some(vfs), Some(thread));
+                return Err(e);
+            }
+        };
+        let file_h = file.handle();
+        self.unix_files.lock().unwrap().insert(ep, file_h);
+        match fd_table.alloc_fd(file_h, cloexec) {
+            Ok(fd) => Ok(fd),
+            Err(e) => {
+                // `unpin_file` invokes `UnixSocketFileOps::release`, which removes `ep`
+                // from `unix_files` and closes it in `UnixTable`.
+                vfs.unpin_file(thread, file);
+                Err(e)
+            }
+        }
+    }
+
+    /// Create a new socket and install it into `fd_table` (`socket(2)`).
+    pub fn socket(
+        &self,
+        vfs: &Vfs,
+        thread: &RegisteredThread,
+        fd_table: &FdTable,
+        domain: i32,
+        sock_type_and_flags: i32,
+        protocol: i32,
+    ) -> Result<u32, Errno> {
+        self.socket_with_creds(
+            vfs,
+            thread,
+            fd_table,
+            domain,
+            sock_type_and_flags,
+            protocol,
+            PeerCredentials::default(),
+        )
+    }
+
+    /// Create a new socket with explicit creator [`PeerCredentials`] (`socket(2)`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn socket_with_creds(
+        &self,
+        vfs: &Vfs,
+        thread: &RegisteredThread,
+        fd_table: &FdTable,
+        domain: i32,
+        sock_type_and_flags: i32,
+        protocol: i32,
+        creds: PeerCredentials,
+    ) -> Result<u32, Errno> {
+        let decoded = decode_sock_type(sock_type_and_flags)?;
+        let open_flags = make_socket_open_flags(decoded.nonblock, decoded.cloexec);
+        let domain_u16 = u16::try_from(domain).map_err(|_| net_errno::EAFNOSUPPORT)?;
+
+        match domain_u16 {
+            AF_INET | AF_INET6 => match decoded.sock_type {
+                SOCK_STREAM => {
+                    if protocol != 0 && protocol != IPPROTO_TCP {
+                        return Err(net_errno::EPROTONOSUPPORT);
+                    }
+                    let sock = self.stack.tcp_socket(domain_u16)?;
+                    let TcpSocketId::Control(id) = sock else {
+                        return Err(Errno::EINVAL);
+                    };
+                    let (bid, baux) = InetSocketKey::TcpControl {
+                        id,
+                        domain: domain_u16 as u8,
+                    }
+                    .encode();
+                    match vfs.create_anon_fd(
+                        thread,
+                        fd_table,
+                        FileKind::INET_SOCKET,
+                        open_flags,
+                        bid,
+                        baux,
+                    ) {
+                        Ok(fd) => Ok(fd),
+                        Err(e) => {
+                            let _ = self.stack.tcp_close(sock, self.now_us());
+                            Err(e)
+                        }
+                    }
+                }
+                SOCK_DGRAM => {
+                    if protocol == 0 || protocol == IPPROTO_UDP {
+                        let id = self.stack.udp_socket(domain_u16)?;
+                        let (bid, baux) = InetSocketKey::Udp {
+                            id,
+                            domain: domain_u16 as u8,
+                        }
+                        .encode();
+                        match vfs.create_anon_fd(
+                            thread,
+                            fd_table,
+                            FileKind::INET_SOCKET,
+                            open_flags,
+                            bid,
+                            baux,
+                        ) {
+                            Ok(fd) => Ok(fd),
+                            Err(e) => {
+                                let _ = self.stack.udp_close(id);
+                                Err(e)
+                            }
+                        }
+                    } else if (domain_u16 == AF_INET && protocol == IPPROTO_ICMP)
+                        || (domain_u16 == AF_INET6 && protocol == IPPROTO_ICMPV6)
+                    {
+                        let id = self.stack.icmp_socket(domain_u16)?;
+                        let (bid, baux) = InetSocketKey::Icmp {
+                            id,
+                            domain: domain_u16 as u8,
+                        }
+                        .encode();
+                        match vfs.create_anon_fd(
+                            thread,
+                            fd_table,
+                            FileKind::INET_SOCKET,
+                            open_flags,
+                            bid,
+                            baux,
+                        ) {
+                            Ok(fd) => Ok(fd),
+                            Err(e) => {
+                                let _ = self.stack.icmp_close(id);
+                                Err(e)
+                            }
+                        }
+                    } else {
+                        Err(net_errno::EPROTONOSUPPORT)
+                    }
+                }
+                _ => Err(net_errno::ESOCKTNOSUPPORT),
+            },
+            AF_UNIX => {
+                if protocol != 0 {
+                    return Err(net_errno::EPROTONOSUPPORT);
+                }
+                let utype = UnixSockType::from_raw(decoded.sock_type)?;
+                let ep = self.unix.socket(utype, creds)?;
+                self.alloc_unix_fd(
+                    vfs,
+                    thread,
+                    fd_table,
+                    ep,
+                    utype,
+                    (open_flags, decoded.cloexec),
+                )
+            }
+            AF_NETLINK => {
+                let id = self
+                    .netlink
+                    .lock()
+                    .unwrap()
+                    .create(decoded.sock_type, protocol)?;
+                match vfs.create_anon_fd(
+                    thread,
+                    fd_table,
+                    FileKind::NETLINK_SOCKET,
+                    open_flags,
+                    id.0,
+                    encode_netlink_aux(decoded.sock_type, protocol),
+                ) {
+                    Ok(fd) => Ok(fd),
+                    Err(e) => {
+                        self.netlink.lock().unwrap().close(id);
+                        Err(e)
+                    }
+                }
+            }
+            _ => Err(net_errno::EAFNOSUPPORT),
+        }
+    }
+
+    /// Create a connected pair of sockets (`socketpair(2)`, `AF_UNIX`).
+    pub fn socketpair(
+        &self,
+        vfs: &Vfs,
+        thread: &RegisteredThread,
+        fd_table: &FdTable,
+        domain: i32,
+        sock_type_and_flags: i32,
+        protocol: i32,
+    ) -> Result<(u32, u32), Errno> {
+        self.socketpair_with_creds(
+            vfs,
+            thread,
+            fd_table,
+            domain,
+            sock_type_and_flags,
+            protocol,
+            PeerCredentials::default(),
+        )
+    }
+
+    /// Create a connected pair of sockets with explicit [`PeerCredentials`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn socketpair_with_creds(
+        &self,
+        vfs: &Vfs,
+        thread: &RegisteredThread,
+        fd_table: &FdTable,
+        domain: i32,
+        sock_type_and_flags: i32,
+        protocol: i32,
+        creds: PeerCredentials,
+    ) -> Result<(u32, u32), Errno> {
+        let decoded = decode_sock_type(sock_type_and_flags)?;
+        let domain_u16 = u16::try_from(domain).map_err(|_| net_errno::EAFNOSUPPORT)?;
+        match domain_u16 {
+            AF_UNIX => {}
+            AF_INET | AF_INET6 | AF_NETLINK => return Err(net_errno::EOPNOTSUPP),
+            _ => return Err(net_errno::EAFNOSUPPORT),
+        }
+        if protocol != 0 {
+            return Err(net_errno::EPROTONOSUPPORT);
+        }
+        let utype = UnixSockType::from_raw(decoded.sock_type)?;
+        let open_flags = make_socket_open_flags(decoded.nonblock, decoded.cloexec);
+        let (ep_a, ep_b) = self.unix.socketpair(utype, creds)?;
+
+        let file_a = match vfs.create_anon_file(
+            thread,
+            FileKind::UNIX_SOCKET,
+            open_flags,
+            encode_unix_endpoint(ep_a),
+            utype.to_raw() as u64,
+        ) {
+            Ok(f) => f,
+            Err(e) => {
+                let mut deferred = DeferredActions::new();
+                let _ = self.unix.close(ep_a, &mut deferred);
+                let _ = self.unix.close(ep_b, &mut deferred);
+                self.execute_deferred(deferred, Some(vfs), Some(thread));
+                return Err(e);
+            }
+        };
+
+        let file_b = match vfs.create_anon_file(
+            thread,
+            FileKind::UNIX_SOCKET,
+            open_flags,
+            encode_unix_endpoint(ep_b),
+            utype.to_raw() as u64,
+        ) {
+            Ok(f) => f,
+            Err(e) => {
+                vfs.unpin_file(thread, file_a);
+                let mut deferred = DeferredActions::new();
+                let _ = self.unix.close(ep_b, &mut deferred);
+                self.execute_deferred(deferred, Some(vfs), Some(thread));
+                return Err(e);
+            }
+        };
+
+        {
+            let mut map = self.unix_files.lock().unwrap();
+            map.insert(ep_a, file_a.handle());
+            map.insert(ep_b, file_b.handle());
+        }
+
+        let fd_a = match fd_table.alloc_fd(file_a.handle(), decoded.cloexec) {
+            Ok(fd) => fd,
+            Err(e) => {
+                vfs.unpin_file(thread, file_a);
+                vfs.unpin_file(thread, file_b);
+                return Err(e);
+            }
+        };
+        let fd_b = match fd_table.alloc_fd(file_b.handle(), decoded.cloexec) {
+            Ok(fd) => fd,
+            Err(e) => {
+                let _ = vfs.close(thread, fd_table, fd_a);
+                vfs.unpin_file(thread, file_b);
+                return Err(e);
+            }
+        };
+
+        Ok((fd_a, fd_b))
+    }
+
+    /// Bind socket `fd` to `addr` (`bind(2)`).
+    pub fn bind(
+        &self,
+        vfs: &Vfs,
+        thread: &RegisteredThread,
+        fd_table: &FdTable,
+        fd: u32,
+        addr: &LinuxSockAddr,
+    ) -> Result<(), Errno> {
+        let (_guard, sock, _flags) = Self::resolve_fd(vfs, thread, fd_table, fd)?;
+        match sock {
+            ResolvedSocket::Inet(key) => match key {
+                InetSocketKey::TcpControl { id, domain } => {
+                    let sa = linux_to_inet_addr(domain, addr)?;
+                    let _ = self.stack.tcp_bind(TcpSocketId::Control(id), sa)?;
+                    Ok(())
+                }
+                InetSocketKey::TcpConn { .. } => Err(Errno::EINVAL),
+                InetSocketKey::Udp { id, domain } => {
+                    let sa = linux_to_inet_addr(domain, addr)?;
+                    let _ = self.stack.udp_bind(id, sa)?;
+                    Ok(())
+                }
+                InetSocketKey::Icmp { id, domain } => {
+                    let sa = linux_to_inet_addr(domain, addr)?;
+                    let _ = self.stack.icmp_bind(id, sa.ip, sa.port)?;
+                    Ok(())
+                }
+            },
+            ResolvedSocket::Unix(ep) => {
+                let LinuxSockAddr::Unix(uaddr) = addr else {
+                    return Err(Errno::EINVAL);
+                };
+                self.unix.bind(ep, uaddr.clone())
+            }
+            ResolvedSocket::Netlink(id) => {
+                let LinuxSockAddr::Netlink { pid, groups } = *addr else {
+                    return Err(Errno::EINVAL);
+                };
+                let _ = self.netlink.lock().unwrap().bind(
+                    id,
+                    NetlinkAddr {
+                        port_id: pid,
+                        groups,
+                    },
+                )?;
+                Ok(())
+            }
+        }
+    }
+
+    /// Put a connection-oriented socket into listening mode (`listen(2)`).
+    pub fn listen(
+        &self,
+        vfs: &Vfs,
+        thread: &RegisteredThread,
+        fd_table: &FdTable,
+        fd: u32,
+        backlog: i32,
+    ) -> Result<(), Errno> {
+        self.listen_with_creds(
+            vfs,
+            thread,
+            fd_table,
+            fd,
+            backlog,
+            PeerCredentials::default(),
+        )
+    }
+
+    /// Put a socket into listening mode with explicit [`PeerCredentials`].
+    pub fn listen_with_creds(
+        &self,
+        vfs: &Vfs,
+        thread: &RegisteredThread,
+        fd_table: &FdTable,
+        fd: u32,
+        backlog: i32,
+        creds: PeerCredentials,
+    ) -> Result<(), Errno> {
+        let (_guard, sock, _flags) = Self::resolve_fd(vfs, thread, fd_table, fd)?;
+        match sock {
+            ResolvedSocket::Inet(key) => match key {
+                InetSocketKey::TcpControl { id, .. } => {
+                    let bl = if backlog <= 0 { 1 } else { backlog as u32 };
+                    self.stack.tcp_listen(TcpSocketId::Control(id), bl)
+                }
+                InetSocketKey::TcpConn { .. } => Err(Errno::EINVAL),
+                InetSocketKey::Udp { .. } | InetSocketKey::Icmp { .. } => {
+                    Err(net_errno::EOPNOTSUPP)
+                }
+            },
+            ResolvedSocket::Unix(ep) => self.unix.listen(ep, backlog, creds),
+            ResolvedSocket::Netlink(_) => Err(net_errno::EOPNOTSUPP),
+        }
+    }
+
+    /// Accept the next pending connection from listening socket `fd` (`accept4(2)`).
+    pub fn accept4(
+        &self,
+        vfs: &Vfs,
+        thread: &RegisteredThread,
+        fd_table: &FdTable,
+        fd: u32,
+        flags: i32,
+    ) -> Result<(u32, LinuxSockAddr), Errno> {
+        let (nonblock, cloexec) = decode_accept4_flags(flags)?;
+        let open_flags = make_socket_open_flags(nonblock, cloexec);
+        let (_guard, sock, _fd_flags) = Self::resolve_fd(vfs, thread, fd_table, fd)?;
+
+        match sock {
+            ResolvedSocket::Inet(key) => match key {
+                InetSocketKey::TcpControl { id, domain } => {
+                    let (child_sock, peer) = self.stack.tcp_accept(TcpSocketId::Control(id))?;
+                    let TcpSocketId::Conn(handle) = child_sock else {
+                        return Err(Errno::EINVAL);
+                    };
+                    let (bid, baux) = InetSocketKey::TcpConn { handle, domain }.encode();
+                    let child_fd = match vfs.create_anon_fd(
+                        thread,
+                        fd_table,
+                        FileKind::INET_SOCKET,
+                        open_flags,
+                        bid,
+                        baux,
+                    ) {
+                        Ok(f) => f,
+                        Err(e) => {
+                            let actions = self
+                                .stack
+                                .tcp_close(child_sock, self.now_us())
+                                .unwrap_or_default();
+                            self.execute_deferred(actions, Some(vfs), Some(thread));
+                            return Err(e);
+                        }
+                    };
+                    Ok((child_fd, inet_addr_to_linux(domain, peer)))
+                }
+                InetSocketKey::TcpConn { .. } => Err(Errno::EINVAL),
+                InetSocketKey::Udp { .. } | InetSocketKey::Icmp { .. } => {
+                    Err(net_errno::EOPNOTSUPP)
+                }
+            },
+            ResolvedSocket::Unix(ep) => {
+                let mut deferred = DeferredActions::new();
+                let (child_ep, peer_addr) = self.unix.accept(ep, &mut deferred)?;
+                let child_type = {
+                    let mut out = [0u8; 4];
+                    match self.unix.getsockopt(
+                        child_ep,
+                        crate::abi::SOL_SOCKET,
+                        3, /* SO_TYPE */
+                        &mut out,
+                    ) {
+                        Ok(4) => UnixSockType::from_raw(i32::from_ne_bytes(out))
+                            .unwrap_or(UnixSockType::Stream),
+                        _ => UnixSockType::Stream,
+                    }
+                };
+                let child_fd = match self.alloc_unix_fd(
+                    vfs,
+                    thread,
+                    fd_table,
+                    child_ep,
+                    child_type,
+                    (open_flags, cloexec),
+                ) {
+                    Ok(f) => f,
+                    Err(e) => {
+                        self.execute_deferred(deferred, Some(vfs), Some(thread));
+                        return Err(e);
+                    }
+                };
+                self.execute_deferred(deferred, Some(vfs), Some(thread));
+                Ok((child_fd, LinuxSockAddr::Unix(peer_addr)))
+            }
+            ResolvedSocket::Netlink(_) => Err(net_errno::EOPNOTSUPP),
+        }
+    }
+
+    /// Connect socket `fd` to `addr` (`connect(2)`).
+    ///
+    /// For loopback TCP connections, the 3-way handshake completes synchronously and
+    /// returns `Ok(())`. For external TCP connections still in `SYN_SENT`, returns
+    /// `Err(net_errno::EINPROGRESS)` so non-blocking callers return immediately and
+    /// blocking syscall layers can wait on `POLLOUT`.
+    pub fn connect(
+        &self,
+        vfs: &Vfs,
+        thread: &RegisteredThread,
+        fd_table: &FdTable,
+        fd: u32,
+        addr: &LinuxSockAddr,
+    ) -> Result<(), Errno> {
+        self.connect_with_creds(vfs, thread, fd_table, fd, addr, PeerCredentials::default())
+    }
+
+    /// Connect socket `fd` to `addr` with explicit caller [`PeerCredentials`].
+    pub fn connect_with_creds(
+        &self,
+        vfs: &Vfs,
+        thread: &RegisteredThread,
+        fd_table: &FdTable,
+        fd: u32,
+        addr: &LinuxSockAddr,
+        creds: PeerCredentials,
+    ) -> Result<(), Errno> {
+        let (_guard, sock, _flags) = Self::resolve_fd(vfs, thread, fd_table, fd)?;
+        match sock {
+            ResolvedSocket::Inet(key) => match key {
+                InetSocketKey::TcpControl { id, domain } => {
+                    let tcp_id = TcpSocketId::Control(id);
+                    if let Some(existing) = self.stack.tcp_engine().resolve_conn(tcp_id) {
+                        return match self.stack.tcp_state(TcpSocketId::Conn(existing)) {
+                            Some(TcpState::SynSent) => Err(net_errno::EALREADY),
+                            Some(TcpState::Established)
+                            | Some(TcpState::CloseWait)
+                            | Some(TcpState::FinWait1)
+                            | Some(TcpState::FinWait2) => Err(net_errno::EISCONN),
+                            _ => Err(net_errno::EISCONN),
+                        };
+                    }
+                    let sa = linux_to_inet_addr(domain, addr)?;
+                    let now_us = self.now_us();
+                    let (h, actions) = self.stack.tcp_connect(tcp_id, sa, now_us)?;
+                    self.promoted_tokens
+                        .write()
+                        .unwrap()
+                        .insert(h.wait_token(), tcp_id.wait_token());
+                    self.execute_deferred(actions, Some(vfs), Some(thread));
+                    self.maybe_wake_tx();
+                    match self.stack.tcp_state(TcpSocketId::Conn(h)) {
+                        Some(TcpState::Established) => Ok(()),
+                        Some(TcpState::SynSent) => Err(net_errno::EINPROGRESS),
+                        _ => Ok(()),
+                    }
+                }
+                InetSocketKey::TcpConn { .. } => Err(net_errno::EISCONN),
+                InetSocketKey::Udp { id, domain } => {
+                    if matches!(addr, LinuxSockAddr::Unspec) {
+                        let unspec = SocketAddr::new(
+                            IpAddrBytes {
+                                version: 0,
+                                bytes: [0; 16],
+                            },
+                            0,
+                        );
+                        return self.stack.udp_connect(id, unspec);
+                    }
+                    let sa = linux_to_inet_addr(domain, addr)?;
+                    self.stack.udp_connect(id, sa)
+                }
+                InetSocketKey::Icmp { .. } => Err(net_errno::EOPNOTSUPP),
+            },
+            ResolvedSocket::Unix(ep) => {
+                let uaddr = match addr {
+                    LinuxSockAddr::Unix(u) => u.clone(),
+                    LinuxSockAddr::Unspec => UnixAddr::Unbound,
+                    _ => return Err(Errno::EINVAL),
+                };
+                let mut deferred = DeferredActions::new();
+                self.unix.connect(ep, &uaddr, creds, &mut deferred)?;
+                self.execute_deferred(deferred, Some(vfs), Some(thread));
+                Ok(())
+            }
+            ResolvedSocket::Netlink(id) => {
+                let LinuxSockAddr::Netlink { pid, groups } = *addr else {
+                    return Err(Errno::EINVAL);
+                };
+                if pid != 0 {
+                    return Err(Errno::EPERM);
+                }
+                let mut nl = self.netlink.lock().unwrap();
+                if let Ok(cur) = nl.getsockname(id)
+                    && cur.port_id == 0
+                {
+                    let _ = nl.bind(id, NetlinkAddr { port_id: 0, groups })?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Return the local address of socket `fd` (`getsockname(2)`).
+    pub fn getsockname(
+        &self,
+        vfs: &Vfs,
+        thread: &RegisteredThread,
+        fd_table: &FdTable,
+        fd: u32,
+    ) -> Result<LinuxSockAddr, Errno> {
+        let (_guard, sock, _flags) = Self::resolve_fd(vfs, thread, fd_table, fd)?;
+        match sock {
+            ResolvedSocket::Inet(key) => match key {
+                InetSocketKey::TcpControl { id, domain } => {
+                    let sa = self.stack.tcp_getsockname(TcpSocketId::Control(id))?;
+                    Ok(inet_addr_to_linux(domain, sa))
+                }
+                InetSocketKey::TcpConn { handle, domain } => {
+                    let sa = self.stack.tcp_getsockname(TcpSocketId::Conn(handle))?;
+                    Ok(inet_addr_to_linux(domain, sa))
+                }
+                InetSocketKey::Udp { id, domain } => {
+                    let sa = self.stack.udp_getsockname(id)?;
+                    Ok(inet_addr_to_linux(domain, sa))
+                }
+                InetSocketKey::Icmp { id, domain } => {
+                    let sa = self.stack.icmp_getsockname(id)?;
+                    Ok(inet_addr_to_linux(domain, sa))
+                }
+            },
+            ResolvedSocket::Unix(ep) => Ok(LinuxSockAddr::Unix(self.unix.getsockname(ep)?)),
+            ResolvedSocket::Netlink(id) => {
+                let addr = self.netlink.lock().unwrap().getsockname(id)?;
+                Ok(LinuxSockAddr::Netlink {
+                    pid: addr.port_id,
+                    groups: addr.groups,
+                })
+            }
+        }
+    }
+
+    /// Return the remote peer address of socket `fd` (`getpeername(2)`).
+    pub fn getpeername(
+        &self,
+        vfs: &Vfs,
+        thread: &RegisteredThread,
+        fd_table: &FdTable,
+        fd: u32,
+    ) -> Result<LinuxSockAddr, Errno> {
+        let (_guard, sock, _flags) = Self::resolve_fd(vfs, thread, fd_table, fd)?;
+        match sock {
+            ResolvedSocket::Inet(key) => match key {
+                InetSocketKey::TcpControl { id, domain } => {
+                    let sa = self.stack.tcp_getpeername(TcpSocketId::Control(id))?;
+                    Ok(inet_addr_to_linux(domain, sa))
+                }
+                InetSocketKey::TcpConn { handle, domain } => {
+                    let sa = self.stack.tcp_getpeername(TcpSocketId::Conn(handle))?;
+                    Ok(inet_addr_to_linux(domain, sa))
+                }
+                InetSocketKey::Udp { id, domain } => {
+                    let sa = self.stack.udp_getpeername(id)?;
+                    Ok(inet_addr_to_linux(domain, sa))
+                }
+                InetSocketKey::Icmp { .. } => Err(net_errno::ENOTCONN),
+            },
+            ResolvedSocket::Unix(ep) => Ok(LinuxSockAddr::Unix(self.unix.getpeername(ep)?)),
+            ResolvedSocket::Netlink(id) => {
+                // Verify socket exists; kernel peer is always (pid=0, groups=0).
+                let _ = self.netlink.lock().unwrap().getsockname(id)?;
+                Ok(LinuxSockAddr::Netlink { pid: 0, groups: 0 })
+            }
+        }
+    }
+
+    /// Send `data` on socket `fd`, optionally addressing `dest` (`sendto(2)`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn sendto(
+        &self,
+        vfs: &Vfs,
+        thread: &RegisteredThread,
+        fd_table: &FdTable,
+        fd: u32,
+        data: &[u8],
+        flags: MsgFlags,
+        dest: Option<&LinuxSockAddr>,
+    ) -> Result<usize, Errno> {
+        self.sendto_with_creds(
+            vfs,
+            thread,
+            fd_table,
+            fd,
+            data,
+            flags,
+            dest,
+            PeerCredentials::default(),
+        )
+    }
+
+    /// Send `data` on socket `fd` with explicit caller [`PeerCredentials`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn sendto_with_creds(
+        &self,
+        vfs: &Vfs,
+        thread: &RegisteredThread,
+        fd_table: &FdTable,
+        fd: u32,
+        data: &[u8],
+        flags: MsgFlags,
+        dest: Option<&LinuxSockAddr>,
+        creds: PeerCredentials,
+    ) -> Result<usize, Errno> {
+        let (_guard, sock, _fd_flags) = Self::resolve_fd(vfs, thread, fd_table, fd)?;
+        self.sendto_resolved(vfs, thread, sock, data, flags, dest, creds)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sendto_resolved(
+        &self,
+        vfs: &Vfs,
+        thread: &RegisteredThread,
+        sock: ResolvedSocket,
+        data: &[u8],
+        flags: MsgFlags,
+        dest: Option<&LinuxSockAddr>,
+        creds: PeerCredentials,
+    ) -> Result<usize, Errno> {
+        match sock {
+            ResolvedSocket::Inet(key) => match key {
+                InetSocketKey::TcpControl { id, .. } => {
+                    let (n, actions) =
+                        self.stack
+                            .tcp_send(TcpSocketId::Control(id), data, self.now_us())?;
+                    self.execute_deferred(actions, Some(vfs), Some(thread));
+                    self.maybe_wake_tx();
+                    Ok(n)
+                }
+                InetSocketKey::TcpConn { handle, .. } => {
+                    let (n, actions) =
+                        self.stack
+                            .tcp_send(TcpSocketId::Conn(handle), data, self.now_us())?;
+                    self.execute_deferred(actions, Some(vfs), Some(thread));
+                    self.maybe_wake_tx();
+                    Ok(n)
+                }
+                InetSocketKey::Udp { id, domain } => {
+                    let dest_sa = match dest {
+                        Some(d) => Some(linux_to_inet_addr(domain, d)?),
+                        None => None,
+                    };
+                    let (n, actions) = self.stack.udp_sendto(id, data, dest_sa, self.now_us())?;
+                    self.execute_deferred(actions, Some(vfs), Some(thread));
+                    self.maybe_wake_tx();
+                    Ok(n)
+                }
+                InetSocketKey::Icmp { id, domain } => {
+                    let Some(d) = dest else {
+                        return Err(net_errno::EDESTADDRREQ);
+                    };
+                    let sa = linux_to_inet_addr(domain, d)?;
+                    if data.len() < ICMP_HDR_LEN {
+                        return Err(Errno::EINVAL);
+                    }
+                    let seq = u16::from_be_bytes([data[6], data[7]]);
+                    let payload = &data[ICMP_HDR_LEN..];
+                    let (n, actions) =
+                        self.stack
+                            .icmp_send_echo(id, sa.ip, seq, payload, self.now_us())?;
+                    self.execute_deferred(actions, Some(vfs), Some(thread));
+                    self.maybe_wake_tx();
+                    Ok(n)
+                }
+            },
+            ResolvedSocket::Unix(ep) => {
+                let udest = match dest {
+                    None => None,
+                    Some(LinuxSockAddr::Unix(u)) => Some(u),
+                    Some(_) => return Err(Errno::EINVAL),
+                };
+                let mut deferred = DeferredActions::new();
+                let n = self.unix.sendmsg(
+                    ep,
+                    data,
+                    udest,
+                    SendControl::default(),
+                    flags,
+                    creds,
+                    &mut deferred,
+                )?;
+                self.execute_deferred(deferred, Some(vfs), Some(thread));
+                Ok(n)
+            }
+            ResolvedSocket::Netlink(id) => {
+                let mut deferred = DeferredActions::new();
+                let n = {
+                    let mut nl = self.netlink.lock().unwrap();
+                    let ifaces = self.stack.iface_table().read().unwrap();
+                    nl.send(id, data, &ifaces, &mut deferred)?
+                };
+                self.execute_deferred(deferred, Some(vfs), Some(thread));
+                Ok(n)
+            }
+        }
+    }
+
+    /// Receive bytes from socket `fd` along with optional source address and output flags (`recvfrom(2)`).
+    pub fn recvfrom(
+        &self,
+        vfs: &Vfs,
+        thread: &RegisteredThread,
+        fd_table: &FdTable,
+        fd: u32,
+        buf: &mut [u8],
+        flags: MsgFlags,
+    ) -> Result<(usize, Option<LinuxSockAddr>, MsgFlags), Errno> {
+        let (_guard, sock, _fd_flags) = Self::resolve_fd(vfs, thread, fd_table, fd)?;
+        self.recvfrom_resolved(vfs, thread, sock, buf, flags)
+    }
+
+    fn recvfrom_resolved(
+        &self,
+        vfs: &Vfs,
+        thread: &RegisteredThread,
+        sock: ResolvedSocket,
+        buf: &mut [u8],
+        flags: MsgFlags,
+    ) -> Result<(usize, Option<LinuxSockAddr>, MsgFlags), Errno> {
+        match sock {
+            ResolvedSocket::Inet(key) => match key {
+                InetSocketKey::TcpControl { id, domain } => {
+                    let tcp_id = TcpSocketId::Control(id);
+                    let peek = flags.contains(MsgFlags::PEEK);
+                    let (n, actions) = self.stack.tcp_recv(tcp_id, buf, peek, self.now_us())?;
+                    self.execute_deferred(actions, Some(vfs), Some(thread));
+                    self.maybe_wake_tx();
+                    let peer = self
+                        .stack
+                        .tcp_getpeername(tcp_id)
+                        .ok()
+                        .map(|sa| inet_addr_to_linux(domain, sa));
+                    Ok((n, peer, MsgFlags::EMPTY))
+                }
+                InetSocketKey::TcpConn { handle, domain } => {
+                    let tcp_id = TcpSocketId::Conn(handle);
+                    let peek = flags.contains(MsgFlags::PEEK);
+                    let (n, actions) = self.stack.tcp_recv(tcp_id, buf, peek, self.now_us())?;
+                    self.execute_deferred(actions, Some(vfs), Some(thread));
+                    self.maybe_wake_tx();
+                    let peer = self
+                        .stack
+                        .tcp_getpeername(tcp_id)
+                        .ok()
+                        .map(|sa| inet_addr_to_linux(domain, sa));
+                    Ok((n, peer, MsgFlags::EMPTY))
+                }
+                InetSocketKey::Udp { id, domain } => {
+                    let (n, src, out_flags) = self.stack.udp_recvfrom(id, buf, flags)?;
+                    Ok((n, Some(inet_addr_to_linux(domain, src)), out_flags))
+                }
+                InetSocketKey::Icmp { id, domain } => {
+                    let msg = self.stack.icmp_recv_echo(id)?;
+                    let (n, out_flags) = serialize_icmp_reply(&msg, buf, flags);
+                    let src = inet_addr_to_linux(domain, SocketAddr::new(msg.src_ip, msg.echo_id));
+                    Ok((n, Some(src), out_flags))
+                }
+            },
+            ResolvedSocket::Unix(ep) => {
+                let mut deferred = DeferredActions::new();
+                let out = self.unix.recvmsg(
+                    ep,
+                    buf,
+                    flags,
+                    RecvControlLimit { max_rights: 0 },
+                    &mut deferred,
+                )?;
+                self.execute_deferred(deferred, Some(vfs), Some(thread));
+                let src = if out.src_addr.is_unbound() {
+                    None
+                } else {
+                    Some(LinuxSockAddr::Unix(out.src_addr))
+                };
+                Ok((out.bytes, src, out.flags))
+            }
+            ResolvedSocket::Netlink(id) => {
+                let res = self.netlink.lock().unwrap().recv(id, buf, flags)?;
+                Ok((
+                    res.bytes,
+                    Some(LinuxSockAddr::Netlink {
+                        pid: res.src.port_id,
+                        groups: res.src.groups,
+                    }),
+                    res.flags,
+                ))
+            }
+        }
+    }
+
+    /// Send data and optional ancillary data (`SCM_RIGHTS`, `SCM_CREDENTIALS`) on socket `fd` (`sendmsg(2)`).
+    ///
+    /// For `AF_UNIX` `SCM_RIGHTS`, pins every guest FD via `fd_table.get_and_pin`, increments
+    /// `vfs.file_table().add_inflight`, and rolls back cleanly outside all locks on any error.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sendmsg(
+        &self,
+        vfs: &Vfs,
+        thread: &RegisteredThread,
+        fd_table: &FdTable,
+        fd: u32,
+        data: &[u8],
+        dest: Option<&LinuxSockAddr>,
+        control: &SendMsgControl,
+        flags: MsgFlags,
+        caller_creds: PeerCredentials,
+    ) -> Result<usize, Errno> {
+        let (_guard, sock, _fd_flags) = Self::resolve_fd(vfs, thread, fd_table, fd)?;
+
+        let ResolvedSocket::Unix(ep) = sock else {
+            if !control.rights_fds.is_empty() || control.creds.is_some() {
+                return Err(net_errno::EOPNOTSUPP);
+            }
+            return self.sendto_resolved(vfs, thread, sock, data, flags, dest, caller_creds);
+        };
+
+        if control.rights_fds.len() > SCM_MAX_FD {
+            return Err(Errno::EINVAL);
+        }
+
+        let udest = match dest {
+            None => None,
+            Some(LinuxSockAddr::Unix(u)) => Some(u),
+            Some(_) => return Err(Errno::EINVAL),
+        };
+
+        // Step 1: Resolve & pin every guest FD in `SCM_RIGHTS`.
+        let mut pinned_rights: Vec<PinnedFile> = Vec::with_capacity(control.rights_fds.len());
+        for &rfd in &control.rights_fds {
+            let Ok(rfd_u32) = u32::try_from(rfd) else {
+                for p in pinned_rights {
+                    vfs.unpin_file(thread, p);
+                }
+                return Err(Errno::EBADF);
+            };
+            match fd_table.get_and_pin(thread, vfs.file_table(), rfd_u32) {
+                Ok(p) => pinned_rights.push(p),
+                Err(e) => {
+                    for p in pinned_rights {
+                        vfs.unpin_file(thread, p);
+                    }
+                    return Err(e);
+                }
+            }
+        }
+
+        // Step 2: Increment `inflight_count` on every `FileDescription`, then release our
+        // temporary external syscall pins (safe because `inflight_count >= 1` holds them alive!).
+        let mut inflight_handles: Vec<Handle<FileDescription>> =
+            Vec::with_capacity(pinned_rights.len());
+        let mut rights_handles: Vec<FdHandle> = Vec::with_capacity(pinned_rights.len());
+        let mut add_err = None;
+        {
+            let pin = thread.pin();
+            for p in &pinned_rights {
+                let h = p.handle();
+                if vfs.file_table().add_inflight(&pin, h) {
+                    inflight_handles.push(h);
+                    rights_handles.push(FdHandle::foreign(h.index, h.generation));
+                } else {
+                    add_err = Some(Errno::EBADF);
+                    break;
+                }
+            }
+        }
+        for p in pinned_rights {
+            vfs.unpin_file(thread, p);
+        }
+        if let Some(e) = add_err {
+            release_inflight_file_descs(vfs, thread, inflight_handles);
+            return Err(e);
+        }
+
+        // Step 3: Enqueue message + rights into UnixTable.
+        let mut deferred = DeferredActions::new();
+        let res = self.unix.sendmsg(
+            ep,
+            data,
+            udest,
+            SendControl {
+                rights: rights_handles,
+                creds: control.creds,
+            },
+            flags,
+            caller_creds,
+            &mut deferred,
+        );
+
+        match res {
+            Ok(n) => {
+                self.execute_deferred(deferred, Some(vfs), Some(thread));
+                Ok(n)
+            }
+            Err(e) => {
+                release_inflight_file_descs(vfs, thread, inflight_handles);
+                self.execute_deferred(deferred, Some(vfs), Some(thread));
+                Err(e)
+            }
+        }
+    }
+
+    /// Receive data and ancillary data (`SCM_RIGHTS`, `SCM_CREDENTIALS`) from socket `fd` (`recvmsg(2)`).
+    ///
+    /// Atomically transfers received `SCM_RIGHTS` handles via
+    /// `vfs.file_table().transfer_inflight_to_external` (or `try_pin_external` on `MSG_PEEK`)
+    /// and installs them into `fd_table` (honoring `MSG_CMSG_CLOEXEC`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn recvmsg(
+        &self,
+        vfs: &Vfs,
+        thread: &RegisteredThread,
+        fd_table: &FdTable,
+        fd: u32,
+        buf: &mut [u8],
+        flags: MsgFlags,
+        max_rights: usize,
+    ) -> Result<RecvMsgOutput, Errno> {
+        let (_guard, sock, _fd_flags) = Self::resolve_fd(vfs, thread, fd_table, fd)?;
+
+        let ResolvedSocket::Unix(ep) = sock else {
+            let (bytes, src_addr, out_flags) =
+                self.recvfrom_resolved(vfs, thread, sock, buf, flags)?;
+            return Ok(RecvMsgOutput {
+                bytes,
+                flags: out_flags,
+                src_addr,
+                rights_fds: Vec::new(),
+                creds: None,
+            });
+        };
+
+        let mut deferred = DeferredActions::new();
+        let out = self.unix.recvmsg(
+            ep,
+            buf,
+            flags,
+            RecvControlLimit {
+                max_rights: max_rights.min(SCM_MAX_FD),
+            },
+            &mut deferred,
+        )?;
+
+        let peek = flags.contains(MsgFlags::PEEK);
+        let cloexec = flags.contains(MsgFlags::CMSG_CLOEXEC);
+        let mut out_flags = out.flags;
+        let mut installed_fds = Vec::with_capacity(out.rights.len());
+
+        for fd_h in out.rights {
+            let file_h = Handle::<FileDescription>::from_raw_parts(fd_h.index, fd_h.generation);
+            let pinned_ok = if peek {
+                let pin = thread.pin();
+                vfs.file_table().try_pin_external(&pin, file_h)
+            } else {
+                let pin = thread.pin();
+                vfs.file_table().transfer_inflight_to_external(&pin, file_h)
+            };
+            if !pinned_ok {
+                out_flags |= MsgFlags::CTRUNC;
+                continue;
+            }
+            match fd_table.alloc_fd(file_h, cloexec) {
+                Ok(new_fd) => installed_fds.push(new_fd as i32),
+                Err(_) => {
+                    vfs.unpin_file(thread, PinnedFile(file_h));
+                    out_flags |= MsgFlags::CTRUNC;
+                }
+            }
+        }
+
+        self.execute_deferred(deferred, Some(vfs), Some(thread));
+
+        let src_addr = if out.src_addr.is_unbound() {
+            None
+        } else {
+            Some(LinuxSockAddr::Unix(out.src_addr))
+        };
+
+        Ok(RecvMsgOutput {
+            bytes: out.bytes,
+            flags: out_flags,
+            src_addr,
+            rights_fds: installed_fds,
+            creds: out.creds,
+        })
+    }
+
+    /// Shut down read, write, or both halves of socket `fd` (`shutdown(2)`).
+    pub fn shutdown(
+        &self,
+        vfs: &Vfs,
+        thread: &RegisteredThread,
+        fd_table: &FdTable,
+        fd: u32,
+        how: ShutdownHow,
+    ) -> Result<(), Errno> {
+        let (_guard, sock, _flags) = Self::resolve_fd(vfs, thread, fd_table, fd)?;
+        match sock {
+            ResolvedSocket::Inet(key) => match key {
+                InetSocketKey::TcpControl { id, .. } => {
+                    let actions = self.stack.tcp_shutdown(
+                        TcpSocketId::Control(id),
+                        how.shuts_read(),
+                        how.shuts_write(),
+                        self.now_us(),
+                    )?;
+                    self.execute_deferred(actions, Some(vfs), Some(thread));
+                    self.maybe_wake_tx();
+                    Ok(())
+                }
+                InetSocketKey::TcpConn { handle, .. } => {
+                    let actions = self.stack.tcp_shutdown(
+                        TcpSocketId::Conn(handle),
+                        how.shuts_read(),
+                        how.shuts_write(),
+                        self.now_us(),
+                    )?;
+                    self.execute_deferred(actions, Some(vfs), Some(thread));
+                    self.maybe_wake_tx();
+                    Ok(())
+                }
+                InetSocketKey::Udp { id, .. } => {
+                    let _ = self.stack.udp_getpeername(id)?;
+                    Ok(())
+                }
+                InetSocketKey::Icmp { .. } => Err(net_errno::ENOTCONN),
+            },
+            ResolvedSocket::Unix(ep) => {
+                let mut deferred = DeferredActions::new();
+                self.unix.shutdown(ep, how, &mut deferred)?;
+                self.execute_deferred(deferred, Some(vfs), Some(thread));
+                Ok(())
+            }
+            ResolvedSocket::Netlink(_) => Ok(()),
+        }
+    }
+
+    /// Apply a socket option on socket `fd` (`setsockopt(2)`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn setsockopt(
+        &self,
+        vfs: &Vfs,
+        thread: &RegisteredThread,
+        fd_table: &FdTable,
+        fd: u32,
+        level: i32,
+        optname: i32,
+        val: &[u8],
+    ) -> Result<(), Errno> {
+        let (_guard, sock, _flags) = Self::resolve_fd(vfs, thread, fd_table, fd)?;
+        match sock {
+            ResolvedSocket::Inet(key) => match key {
+                InetSocketKey::TcpControl { id, .. } => {
+                    let actions = self.stack.tcp_setsockopt(
+                        TcpSocketId::Control(id),
+                        level,
+                        optname,
+                        val,
+                        self.now_us(),
+                    )?;
+                    self.execute_deferred(actions, Some(vfs), Some(thread));
+                    self.maybe_wake_tx();
+                    Ok(())
+                }
+                InetSocketKey::TcpConn { handle, .. } => {
+                    let actions = self.stack.tcp_setsockopt(
+                        TcpSocketId::Conn(handle),
+                        level,
+                        optname,
+                        val,
+                        self.now_us(),
+                    )?;
+                    self.execute_deferred(actions, Some(vfs), Some(thread));
+                    self.maybe_wake_tx();
+                    Ok(())
+                }
+                InetSocketKey::Udp { id, .. } => self.stack.udp_setsockopt(id, level, optname, val),
+                InetSocketKey::Icmp { .. } => Err(net_errno::ENOPROTOOPT),
+            },
+            ResolvedSocket::Unix(ep) => self.unix.setsockopt(ep, level, optname, val),
+            ResolvedSocket::Netlink(id) => self
+                .netlink
+                .lock()
+                .unwrap()
+                .setsockopt(id, level, optname, val),
+        }
+    }
+
+    /// Query a socket option on socket `fd` (`getsockopt(2)`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn getsockopt(
+        &self,
+        vfs: &Vfs,
+        thread: &RegisteredThread,
+        fd_table: &FdTable,
+        fd: u32,
+        level: i32,
+        optname: i32,
+        out: &mut [u8],
+    ) -> Result<usize, Errno> {
+        let (_guard, sock, _flags) = Self::resolve_fd(vfs, thread, fd_table, fd)?;
+        match sock {
+            ResolvedSocket::Inet(key) => match key {
+                InetSocketKey::TcpControl { id, .. } => self.stack.tcp_getsockopt(
+                    TcpSocketId::Control(id),
+                    level,
+                    optname,
+                    out,
+                    self.now_us(),
+                ),
+                InetSocketKey::TcpConn { handle, .. } => self.stack.tcp_getsockopt(
+                    TcpSocketId::Conn(handle),
+                    level,
+                    optname,
+                    out,
+                    self.now_us(),
+                ),
+                InetSocketKey::Udp { id, .. } => self.stack.udp_getsockopt(id, level, optname, out),
+                InetSocketKey::Icmp { .. } => Err(net_errno::ENOPROTOOPT),
+            },
+            ResolvedSocket::Unix(ep) => self.unix.getsockopt(ep, level, optname, out),
+            ResolvedSocket::Netlink(id) => self
+                .netlink
+                .lock()
+                .unwrap()
+                .getsockopt(id, level, optname, out),
+        }
+    }
+
+    /// Handle standard Linux `struct ifreq` (40-byte) interface queries (`SIOCGIFINDEX`,
+    /// `SIOCGIFFLAGS`, `SIOCGIFADDR`, `SIOCGIFNETMASK`, `SIOCGIFMTU`, `SIOCGIFHWADDR`).
+    pub fn socket_ifreq_ioctl(&self, cmd: u64, ifreq: &mut [u8; IFREQ_LEN]) -> Result<(), Errno> {
+        let name_end = ifreq[..IFNAMSIZ]
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(IFNAMSIZ);
+        let name = core::str::from_utf8(&ifreq[..name_end]).map_err(|_| Errno::EINVAL)?;
+
+        let tbl = self.stack.iface_table().read().unwrap();
+        let iface = tbl.get_by_name(name).ok_or(Errno::ENODEV)?;
+
+        // Clear the 24-byte union payload before populating the requested field.
+        ifreq[IFNAMSIZ..].fill(0);
+
+        match cmd {
+            SIOCGIFINDEX => {
+                ifreq[16..20].copy_from_slice(&(iface.index as i32).to_le_bytes());
+                Ok(())
+            }
+            SIOCGIFFLAGS => {
+                ifreq[16..18].copy_from_slice(&(iface.flags as u16).to_le_bytes());
+                Ok(())
+            }
+            SIOCGIFMTU => {
+                ifreq[16..20].copy_from_slice(&(iface.mtu as i32).to_le_bytes());
+                Ok(())
+            }
+            SIOCGIFADDR => {
+                let v4 = iface
+                    .addrs
+                    .iter()
+                    .find_map(|a| match a.addr {
+                        IpAddr::V4(ip) => Some(ip),
+                        IpAddr::V6(_) => None,
+                    })
+                    .ok_or(net_errno::EADDRNOTAVAIL)?;
+                let (encoded, _) = encode_sockaddr(&LinuxSockAddr::Inet(v4, 0), 16);
+                ifreq[16..32].copy_from_slice(&encoded);
+                Ok(())
+            }
+            SIOCGIFNETMASK => {
+                let prefix_len = iface
+                    .addrs
+                    .iter()
+                    .find_map(|a| match a.addr {
+                        IpAddr::V4(_) => Some(a.prefix_len),
+                        IpAddr::V6(_) => None,
+                    })
+                    .ok_or(net_errno::EADDRNOTAVAIL)?;
+                let mask_bits: u32 = if prefix_len == 0 {
+                    0
+                } else if prefix_len >= 32 {
+                    u32::MAX
+                } else {
+                    !0u32 << (32 - prefix_len)
+                };
+                let mask = Ipv4Addr::from(mask_bits);
+                let (encoded, _) = encode_sockaddr(&LinuxSockAddr::Inet(mask, 0), 16);
+                ifreq[16..32].copy_from_slice(&encoded);
+                Ok(())
+            }
+            SIOCGIFHWADDR => {
+                ifreq[16..18].copy_from_slice(&iface.arp_type.to_le_bytes());
+                ifreq[18..24].copy_from_slice(&iface.mac);
+                Ok(())
+            }
+            _ => Err(Errno::ENOTTY),
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Internal helpers invoked by `FileOps` implementations
+    // ------------------------------------------------------------------------
+
+    fn apply_fionbio(&self, ctx: &FileOpContext<'_>, arg: u64) -> Result<u64, Errno> {
+        let upgraded = self.vfs.read().unwrap().as_ref().and_then(Weak::upgrade);
+        let Some(vfs) = upgraded else {
+            return Err(Errno::ENOTTY);
+        };
+        let next_flags = if arg != 0 {
+            ctx.flags | OpenFlags::NONBLOCK
+        } else {
+            OpenFlags::from_bits(ctx.flags.bits() & !O_NONBLOCK)
+        };
+        let pin = ctx.thread.pin();
+        vfs.file_table()
+            .set_status_flags(&pin, ctx.file, next_flags)?;
+        Ok(0)
+    }
+
+    fn socket_stat(&self, ctx: &FileOpContext<'_>) -> Stat {
+        let now_ns = rvisor_kernel_core::try_host().map_or(0, |h| h.realtime_nanos());
+        Stat {
+            dev: 0,
+            ino: ctx.file.to_u64().max(1),
+            mode: S_IFSOCK | 0o777,
+            nlink: 1,
+            uid: 0,
+            gid: 0,
+            rdev: 0,
+            size: 0,
+            blksize: 4096,
+            blocks: 0,
+            atime_ns: now_ns,
+            mtime_ns: now_ns,
+            ctime_ns: now_ns,
+        }
+    }
+}
+
+// ============================================================================
+// `FileOps` Implementations: `INET_SOCKET`, `UNIX_SOCKET`, `NETLINK_SOCKET`
+// ============================================================================
+
+struct InetSocketFileOps {
+    net: Arc<NetSubsystem>,
+}
+
+impl FileOps for InetSocketFileOps {
+    fn read(&self, ctx: &FileOpContext<'_>, buf: &mut [u8]) -> Result<usize, Errno> {
+        let key = InetSocketKey::decode(ctx.backend_id, ctx.backend_aux)?;
+        match key {
+            InetSocketKey::TcpControl { id, .. } => {
+                let (n, actions) = self.net.stack.tcp_recv(
+                    TcpSocketId::Control(id),
+                    buf,
+                    false,
+                    self.net.now_us(),
+                )?;
+                self.net.execute_deferred(actions, None, Some(ctx.thread));
+                self.net.maybe_wake_tx();
+                Ok(n)
+            }
+            InetSocketKey::TcpConn { handle, .. } => {
+                let (n, actions) = self.net.stack.tcp_recv(
+                    TcpSocketId::Conn(handle),
+                    buf,
+                    false,
+                    self.net.now_us(),
+                )?;
+                self.net.execute_deferred(actions, None, Some(ctx.thread));
+                self.net.maybe_wake_tx();
+                Ok(n)
+            }
+            InetSocketKey::Udp { id, .. } => {
+                let (n, _, _) = self.net.stack.udp_recvfrom(id, buf, MsgFlags::EMPTY)?;
+                Ok(n)
+            }
+            InetSocketKey::Icmp { id, .. } => {
+                let msg = self.net.stack.icmp_recv_echo(id)?;
+                let (n, _) = serialize_icmp_reply(&msg, buf, MsgFlags::EMPTY);
+                Ok(n)
+            }
+        }
+    }
+
+    fn write(&self, ctx: &FileOpContext<'_>, data: &[u8]) -> Result<usize, Errno> {
+        let key = InetSocketKey::decode(ctx.backend_id, ctx.backend_aux)?;
+        match key {
+            InetSocketKey::TcpControl { id, .. } => {
+                let (n, actions) =
+                    self.net
+                        .stack
+                        .tcp_send(TcpSocketId::Control(id), data, self.net.now_us())?;
+                self.net.execute_deferred(actions, None, Some(ctx.thread));
+                self.net.maybe_wake_tx();
+                Ok(n)
+            }
+            InetSocketKey::TcpConn { handle, .. } => {
+                let (n, actions) =
+                    self.net
+                        .stack
+                        .tcp_send(TcpSocketId::Conn(handle), data, self.net.now_us())?;
+                self.net.execute_deferred(actions, None, Some(ctx.thread));
+                self.net.maybe_wake_tx();
+                Ok(n)
+            }
+            InetSocketKey::Udp { id, .. } => {
+                let (n, actions) = self
+                    .net
+                    .stack
+                    .udp_sendto(id, data, None, self.net.now_us())?;
+                self.net.execute_deferred(actions, None, Some(ctx.thread));
+                self.net.maybe_wake_tx();
+                Ok(n)
+            }
+            InetSocketKey::Icmp { .. } => Err(net_errno::EDESTADDRREQ),
+        }
+    }
+
+    fn poll_readiness(&self, ctx: &FileOpContext<'_>) -> PollEvents {
+        let Ok(key) = InetSocketKey::decode(ctx.backend_id, ctx.backend_aux) else {
+            return PollEvents::NVAL;
+        };
+        let r = match key {
+            InetSocketKey::TcpControl { id, .. } => {
+                self.net.stack.tcp_poll_readiness(TcpSocketId::Control(id))
+            }
+            InetSocketKey::TcpConn { handle, .. } => {
+                self.net.stack.tcp_poll_readiness(TcpSocketId::Conn(handle))
+            }
+            InetSocketKey::Udp { id, .. } => self.net.stack.udp_poll_readiness(id),
+            InetSocketKey::Icmp { id, .. } => self.net.stack.icmp_poll_readiness(id),
+        };
+        readiness_to_poll_events(r)
+    }
+
+    fn ioctl(&self, ctx: &FileOpContext<'_>, cmd: u64, arg: u64) -> Result<u64, Errno> {
+        match cmd {
+            FIONREAD => {
+                let key = InetSocketKey::decode(ctx.backend_id, ctx.backend_aux)?;
+                let n = match key {
+                    InetSocketKey::TcpControl { id, .. } => {
+                        self.net.stack.tcp_unread_bytes(TcpSocketId::Control(id))?
+                    }
+                    InetSocketKey::TcpConn { handle, .. } => {
+                        self.net.stack.tcp_unread_bytes(TcpSocketId::Conn(handle))?
+                    }
+                    InetSocketKey::Udp { id, .. } => self.net.stack.udp_unread_bytes(id)?,
+                    InetSocketKey::Icmp { id, .. } => self.net.stack.icmp_unread_bytes(id)?,
+                };
+                Ok(n as u64)
+            }
+            FIONBIO => self.net.apply_fionbio(ctx, arg),
+            _ => Err(Errno::ENOTTY),
+        }
+    }
+
+    fn flush(&self, _ctx: &FileOpContext<'_>) -> Result<(), Errno> {
+        Ok(())
+    }
+
+    fn release(&self, ctx: &FileOpContext<'_>) {
+        let Ok(key) = InetSocketKey::decode(ctx.backend_id, ctx.backend_aux) else {
+            return;
+        };
+        let wt = key.wait_token();
+        match key {
+            InetSocketKey::TcpControl { id, .. } => {
+                let tcp_id = TcpSocketId::Control(id);
+                let promoted = self.net.stack.tcp_engine().resolve_conn(tcp_id);
+                let actions = self
+                    .net
+                    .stack
+                    .tcp_close(tcp_id, self.net.now_us())
+                    .unwrap_or_default();
+                self.net.execute_deferred(actions, None, Some(ctx.thread));
+                self.net.maybe_wake_tx();
+                if let Some(h) = promoted {
+                    self.net
+                        .promoted_tokens
+                        .write()
+                        .unwrap()
+                        .remove(&h.wait_token());
+                    self.net
+                        .waiters
+                        .write()
+                        .unwrap()
+                        .remove_token(h.wait_token());
+                    self.net.destroy_wait_queue(h.wait_token(), ctx.thread);
+                }
+                self.net.waiters.write().unwrap().remove_token(wt);
+                self.net.destroy_wait_queue(wt, ctx.thread);
+            }
+            InetSocketKey::TcpConn { handle, .. } => {
+                let actions = self
+                    .net
+                    .stack
+                    .tcp_close(TcpSocketId::Conn(handle), self.net.now_us())
+                    .unwrap_or_default();
+                self.net.execute_deferred(actions, None, Some(ctx.thread));
+                self.net.maybe_wake_tx();
+                self.net.waiters.write().unwrap().remove_token(wt);
+                self.net.destroy_wait_queue(wt, ctx.thread);
+            }
+            InetSocketKey::Udp { id, .. } => {
+                let _ = self.net.stack.udp_close(id);
+                self.net.waiters.write().unwrap().remove_token(wt);
+                self.net.destroy_wait_queue(wt, ctx.thread);
+            }
+            InetSocketKey::Icmp { id, .. } => {
+                let _ = self.net.stack.icmp_close(id);
+                self.net.waiters.write().unwrap().remove_token(wt);
+                self.net.destroy_wait_queue(wt, ctx.thread);
+            }
+        }
+    }
+
+    fn stat(&self, ctx: &FileOpContext<'_>) -> Result<Stat, Errno> {
+        Ok(self.net.socket_stat(ctx))
+    }
+
+    fn register_waiter(
+        &self,
+        ctx: &FileOpContext<'_>,
+        listener: Arc<dyn ReadinessListener>,
+    ) -> Result<u64, Errno> {
+        let key = InetSocketKey::decode(ctx.backend_id, ctx.backend_aux)?;
+        Ok(self.net.register_waiter_token(key.wait_token(), listener))
+    }
+
+    fn unregister_waiter(&self, _ctx: &FileOpContext<'_>, token: u64) {
+        self.net.unregister_waiter_id(token);
+    }
+
+    fn wait_queues(&self, ctx: &FileOpContext<'_>) -> Vec<Handle<WaitQueue>> {
+        let Ok(key) = InetSocketKey::decode(ctx.backend_id, ctx.backend_aux) else {
+            return Vec::new();
+        };
+        self.net
+            .get_or_create_wait_queue(key.wait_token(), ctx.thread)
+            .into_iter()
+            .collect()
+    }
+
+    fn supports_epoll(&self, _ctx: &FileOpContext<'_>) -> bool {
+        true
+    }
+}
+
+struct UnixSocketFileOps {
+    net: Arc<NetSubsystem>,
+}
+
+impl FileOps for UnixSocketFileOps {
+    fn read(&self, ctx: &FileOpContext<'_>, buf: &mut [u8]) -> Result<usize, Errno> {
+        let ep = decode_unix_endpoint(ctx.backend_id);
+        let mut deferred = DeferredActions::new();
+        let out = self.net.unix.recvmsg(
+            ep,
+            buf,
+            MsgFlags::EMPTY,
+            RecvControlLimit { max_rights: 0 },
+            &mut deferred,
+        )?;
+        self.net.execute_deferred(deferred, None, Some(ctx.thread));
+        Ok(out.bytes)
+    }
+
+    fn write(&self, ctx: &FileOpContext<'_>, data: &[u8]) -> Result<usize, Errno> {
+        let ep = decode_unix_endpoint(ctx.backend_id);
+        let mut deferred = DeferredActions::new();
+        let n = self.net.unix.send(
+            ep,
+            data,
+            MsgFlags::EMPTY,
+            PeerCredentials::default(),
+            &mut deferred,
+        )?;
+        self.net.execute_deferred(deferred, None, Some(ctx.thread));
+        Ok(n)
+    }
+
+    fn poll_readiness(&self, ctx: &FileOpContext<'_>) -> PollEvents {
+        let ep = decode_unix_endpoint(ctx.backend_id);
+        self.net
+            .unix
+            .poll_readiness(ep)
+            .map(readiness_to_poll_events)
+            .unwrap_or(PollEvents::NVAL)
+    }
+
+    fn ioctl(&self, ctx: &FileOpContext<'_>, cmd: u64, arg: u64) -> Result<u64, Errno> {
+        match cmd {
+            FIONREAD => {
+                let ep = decode_unix_endpoint(ctx.backend_id);
+                Ok(self.net.unix.unread_bytes(ep)? as u64)
+            }
+            FIONBIO => self.net.apply_fionbio(ctx, arg),
+            _ => Err(Errno::ENOTTY),
+        }
+    }
+
+    fn flush(&self, _ctx: &FileOpContext<'_>) -> Result<(), Errno> {
+        Ok(())
+    }
+
+    fn release(&self, ctx: &FileOpContext<'_>) {
+        let ep = decode_unix_endpoint(ctx.backend_id);
+        self.net.unix_files.lock().unwrap().remove(&ep);
+        let mut deferred = DeferredActions::new();
+        let _ = self.net.unix.close(ep, &mut deferred);
+        self.net.execute_deferred(deferred, None, Some(ctx.thread));
+        self.net
+            .waiters
+            .write()
+            .unwrap()
+            .remove_token(ep.wait_token());
+        self.net.destroy_wait_queue(ep.wait_token(), ctx.thread);
+    }
+
+    fn stat(&self, ctx: &FileOpContext<'_>) -> Result<Stat, Errno> {
+        Ok(self.net.socket_stat(ctx))
+    }
+
+    fn register_waiter(
+        &self,
+        ctx: &FileOpContext<'_>,
+        listener: Arc<dyn ReadinessListener>,
+    ) -> Result<u64, Errno> {
+        let ep = decode_unix_endpoint(ctx.backend_id);
+        Ok(self.net.register_waiter_token(ep.wait_token(), listener))
+    }
+
+    fn unregister_waiter(&self, _ctx: &FileOpContext<'_>, token: u64) {
+        self.net.unregister_waiter_id(token);
+    }
+
+    fn wait_queues(&self, ctx: &FileOpContext<'_>) -> Vec<Handle<WaitQueue>> {
+        let ep = decode_unix_endpoint(ctx.backend_id);
+        self.net
+            .get_or_create_wait_queue(ep.wait_token(), ctx.thread)
+            .into_iter()
+            .collect()
+    }
+
+    fn supports_epoll(&self, _ctx: &FileOpContext<'_>) -> bool {
+        true
+    }
+}
+
+struct NetlinkSocketFileOps {
+    net: Arc<NetSubsystem>,
+}
+
+impl FileOps for NetlinkSocketFileOps {
+    fn read(&self, ctx: &FileOpContext<'_>, buf: &mut [u8]) -> Result<usize, Errno> {
+        let id = NetlinkSocketId(ctx.backend_id);
+        let res = self
+            .net
+            .netlink
+            .lock()
+            .unwrap()
+            .recv(id, buf, MsgFlags::EMPTY)?;
+        Ok(res.bytes)
+    }
+
+    fn write(&self, ctx: &FileOpContext<'_>, data: &[u8]) -> Result<usize, Errno> {
+        let id = NetlinkSocketId(ctx.backend_id);
+        let mut deferred = DeferredActions::new();
+        let n = {
+            let mut nl = self.net.netlink.lock().unwrap();
+            let ifaces = self.net.stack.iface_table().read().unwrap();
+            nl.send(id, data, &ifaces, &mut deferred)?
+        };
+        self.net.execute_deferred(deferred, None, Some(ctx.thread));
+        Ok(n)
+    }
+
+    fn poll_readiness(&self, ctx: &FileOpContext<'_>) -> PollEvents {
+        let id = NetlinkSocketId(ctx.backend_id);
+        readiness_to_poll_events(self.net.netlink.lock().unwrap().poll_readiness(id))
+    }
+
+    fn ioctl(&self, ctx: &FileOpContext<'_>, cmd: u64, arg: u64) -> Result<u64, Errno> {
+        match cmd {
+            FIONREAD => {
+                let id = NetlinkSocketId(ctx.backend_id);
+                Ok(self.net.netlink.lock().unwrap().unread_bytes(id)? as u64)
+            }
+            FIONBIO => self.net.apply_fionbio(ctx, arg),
+            _ => Err(Errno::ENOTTY),
+        }
+    }
+
+    fn flush(&self, _ctx: &FileOpContext<'_>) -> Result<(), Errno> {
+        Ok(())
+    }
+
+    fn release(&self, ctx: &FileOpContext<'_>) {
+        let id = NetlinkSocketId(ctx.backend_id);
+        self.net.netlink.lock().unwrap().close(id);
+        self.net
+            .waiters
+            .write()
+            .unwrap()
+            .remove_token(id.wait_token());
+        self.net.destroy_wait_queue(id.wait_token(), ctx.thread);
+    }
+
+    fn stat(&self, ctx: &FileOpContext<'_>) -> Result<Stat, Errno> {
+        Ok(self.net.socket_stat(ctx))
+    }
+
+    fn register_waiter(
+        &self,
+        ctx: &FileOpContext<'_>,
+        listener: Arc<dyn ReadinessListener>,
+    ) -> Result<u64, Errno> {
+        let id = NetlinkSocketId(ctx.backend_id);
+        Ok(self.net.register_waiter_token(id.wait_token(), listener))
+    }
+
+    fn unregister_waiter(&self, _ctx: &FileOpContext<'_>, token: u64) {
+        self.net.unregister_waiter_id(token);
+    }
+
+    fn wait_queues(&self, ctx: &FileOpContext<'_>) -> Vec<Handle<WaitQueue>> {
+        let id = NetlinkSocketId(ctx.backend_id);
+        self.net
+            .get_or_create_wait_queue(id.wait_token(), ctx.thread)
+            .into_iter()
+            .collect()
+    }
+
+    fn supports_epoll(&self, _ctx: &FileOpContext<'_>) -> bool {
+        true
+    }
+}
+
+// ============================================================================
+// `/proc/net/*` and `/proc/sys/net/*` `AttrOps` Integration
+// ============================================================================
+
+/// Collection of `rvisor-kernel-fs` [`AttrOps`] nodes exposing `/proc/net/*` and
+/// `/proc/sys/net/*` directly over a [`NetSubsystem`].
+pub struct ProcNetAttrs {
+    /// Relative path under `/proc/net` (e.g. `"tcp"`, `"unix"`) -> read-only [`AttrOps`].
+    pub proc_net: Vec<(&'static str, Arc<dyn AttrOps>)>,
+    /// Relative path under `/proc/sys/net` (e.g. `"core/somaxconn"`, `"ipv4/tcp_rmem"`) -> [`AttrOps`].
+    pub proc_sys_net: Vec<(&'static str, Arc<dyn AttrOps>)>,
+}
+
+impl ProcNetAttrs {
+    /// Build all `/proc/net/*` and `/proc/sys/net/*` [`AttrOps`] nodes backed by `net`
+    /// using [`AttrReadMode::FreshOnOffsetZero`].
+    pub fn build(net: &Arc<NetSubsystem>) -> Self {
+        let ro_net = |f: fn(&NetSubsystem) -> String| -> Arc<dyn AttrOps> {
+            let n = Arc::clone(net);
+            ReadOnlyAttr::with_mode(0o444, AttrReadMode::FreshOnOffsetZero, move |_ctx, out| {
+                out.extend_from_slice(f(&n).as_bytes());
+                Ok(())
+            })
+        };
+
+        let proc_net: Vec<(&'static str, Arc<dyn AttrOps>)> = vec![
+            ("tcp", ro_net(|n| n.stack.proc_net_tcp())),
+            ("tcp6", ro_net(|n| n.stack.proc_net_tcp6())),
+            ("udp", ro_net(|n| n.stack.proc_net_udp())),
+            ("udp6", ro_net(|n| n.stack.proc_net_udp6())),
+            ("unix", ro_net(|n| n.unix.proc_net_unix())),
+            ("dev", ro_net(|n| n.stack.proc_net_dev())),
+            ("route", ro_net(|n| n.stack.proc_net_route())),
+        ];
+
+        let rw_sysctl =
+            |rel_path: &'static str, key: &'static str| -> (&'static str, Arc<dyn AttrOps>) {
+                let n_show = Arc::clone(net);
+                let n_store = Arc::clone(net);
+                let attr: Arc<dyn AttrOps> = ReadWriteAttr::new(
+                    0o644,
+                    move |_ctx, out| {
+                        let s = n_show.stack.get_sysctl(key).ok_or(Errno::ENOENT)?;
+                        out.extend_from_slice(s.as_bytes());
+                        Ok(())
+                    },
+                    move |_ctx, data| {
+                        let s = core::str::from_utf8(data).map_err(|_| Errno::EINVAL)?;
+                        n_store.stack.set_sysctl(key, s)?;
+                        Ok(data.len())
+                    },
+                );
+                (rel_path, attr)
+            };
+
+        let ro_sysctl =
+            |rel_path: &'static str, key: &'static str| -> (&'static str, Arc<dyn AttrOps>) {
+                let n_show = Arc::clone(net);
+                let attr: Arc<dyn AttrOps> = ReadOnlyAttr::with_mode(
+                    0o444,
+                    AttrReadMode::FreshOnOffsetZero,
+                    move |_ctx, out| {
+                        let s = n_show.stack.get_sysctl(key).ok_or(Errno::ENOENT)?;
+                        out.extend_from_slice(s.as_bytes());
+                        Ok(())
+                    },
+                );
+                (rel_path, attr)
+            };
+
+        let proc_sys_net: Vec<(&'static str, Arc<dyn AttrOps>)> = vec![
+            rw_sysctl("core/rmem_max", "net/core/rmem_max"),
+            rw_sysctl("core/wmem_max", "net/core/wmem_max"),
+            rw_sysctl("core/somaxconn", "net/core/somaxconn"),
+            rw_sysctl("ipv4/ip_local_port_range", "net/ipv4/ip_local_port_range"),
+            rw_sysctl(
+                "ipv4/tcp_congestion_control",
+                "net/ipv4/tcp_congestion_control",
+            ),
+            ro_sysctl(
+                "ipv4/tcp_available_congestion_control",
+                "net/ipv4/tcp_available_congestion_control",
+            ),
+            rw_sysctl("ipv4/tcp_rmem", "net/ipv4/tcp_rmem"),
+            rw_sysctl("ipv4/tcp_wmem", "net/ipv4/tcp_wmem"),
+            rw_sysctl("ipv4/tcp_timestamps", "net/ipv4/tcp_timestamps"),
+            rw_sysctl("ipv4/tcp_sack", "net/ipv4/tcp_sack"),
+            rw_sysctl("ipv4/tcp_window_scaling", "net/ipv4/tcp_window_scaling"),
+            rw_sysctl("ipv4/tcp_syncookies", "net/ipv4/tcp_syncookies"),
+            rw_sysctl("ipv4/tcp_ecn", "net/ipv4/tcp_ecn"),
+        ];
+
+        Self {
+            proc_net,
+            proc_sys_net,
+        }
+    }
+}
+
+/// Register all `/proc/net/*` and `/proc/sys/net/*` attribute files onto two dedicated
+/// [`AttrTree`] filesystems (`proc_net_tree` mounted at `/proc/net`, `proc_sys_net_tree`
+/// mounted at `/proc/sys/net`).
+pub fn register_proc_net_attrs(
+    net: &Arc<NetSubsystem>,
+    thread: &RegisteredThread,
+    proc_net_tree: &AttrTree,
+    proc_sys_net_tree: &AttrTree,
+) -> Result<(), Errno> {
+    let attrs = ProcNetAttrs::build(net);
+    for (path, attr) in attrs.proc_net {
+        let _ = proc_net_tree.add_file(thread, path.as_bytes(), attr)?;
+    }
+    for (path, attr) in attrs.proc_sys_net {
+        let _ = proc_sys_net_tree.add_file(thread, path.as_bytes(), attr)?;
+    }
+    Ok(())
+}
+
+/// Register all `/proc/net/*` and `/proc/sys/net/*` attribute files into a single unified
+/// `procfs` [`AttrTree`] mounted at `/proc`.
+pub fn register_proc_net_into_procfs(
+    net: &Arc<NetSubsystem>,
+    thread: &RegisteredThread,
+    proc_tree: &AttrTree,
+) -> Result<(), Errno> {
+    let attrs = ProcNetAttrs::build(net);
+    for (path, attr) in attrs.proc_net {
+        let full = format!("net/{path}");
+        let _ = proc_tree.add_file(thread, full.as_bytes(), attr)?;
+    }
+    for (path, attr) in attrs.proc_sys_net {
+        let full = format!("sys/net/{path}");
+        let _ = proc_tree.add_file(thread, full.as_bytes(), attr)?;
+    }
+    Ok(())
+}
+
+// ============================================================================
+// Small Conversion Helpers
+// ============================================================================
+
+#[inline]
+const fn make_socket_open_flags(nonblock: bool, cloexec: bool) -> OpenFlags {
+    let mut bits = OpenFlags::RDWR.bits();
+    if nonblock {
+        bits |= OpenFlags::NONBLOCK.bits();
+    }
+    if cloexec {
+        bits |= OpenFlags::CLOEXEC.bits();
+    }
+    OpenFlags::from_bits(bits)
+}
+
+fn ensure_dir(
+    vfs: &Vfs,
+    thread: &RegisteredThread,
+    fs_ctx: Handle<FsContext>,
+    path: &[u8],
+) -> Result<(), Errno> {
+    match vfs.mkdir(thread, fs_ctx, path, 0o555) {
+        Ok(()) | Err(Errno::EEXIST) => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+fn linux_to_inet_addr(domain: u8, addr: &LinuxSockAddr) -> Result<SocketAddr, Errno> {
+    match (domain as u16, addr) {
+        (AF_INET, LinuxSockAddr::Inet(v4, port)) => {
+            Ok(SocketAddr::new(IpAddrBytes::from_v4(*v4), *port))
+        }
+        (AF_INET6, LinuxSockAddr::Inet6(v6, port, _, _)) => {
+            Ok(SocketAddr::new(IpAddrBytes::from_v6(*v6), *port))
+        }
+        _ => Err(net_errno::EAFNOSUPPORT),
+    }
+}
+
+fn inet_addr_to_linux(domain: u8, sa: SocketAddr) -> LinuxSockAddr {
+    if domain == AF_INET6 as u8 {
+        let ip = if sa.ip.version == 4 {
+            IpAddrBytes::to_ipv6_mapped(Ipv4Addr::from(sa.ip.v4_octets()))
+        } else {
+            sa.ip
+        };
+        LinuxSockAddr::Inet6(Ipv6Addr::from(ip.bytes), sa.port, 0, 0)
+    } else {
+        LinuxSockAddr::Inet(Ipv4Addr::from(sa.ip.v4_octets()), sa.port)
+    }
+}
+
+fn serialize_icmp_reply(
+    msg: &crate::icmp::IcmpRxMessage,
+    buf: &mut [u8],
+    flags: MsgFlags,
+) -> (usize, MsgFlags) {
+    let total_len = ICMP_HDR_LEN + msg.payload.len();
+    let mut full = Vec::with_capacity(total_len);
+    full.push(msg.icmp_type);
+    full.push(msg.code);
+    full.extend_from_slice(&0u16.to_be_bytes());
+    full.extend_from_slice(&msg.echo_id.to_be_bytes());
+    full.extend_from_slice(&msg.echo_seq.to_be_bytes());
+    full.extend_from_slice(&msg.payload);
+
+    let copy_len = buf.len().min(total_len);
+    buf[..copy_len].copy_from_slice(&full[..copy_len]);
+    let mut out_flags = MsgFlags::EMPTY;
+    let ret = if total_len > buf.len() {
+        out_flags |= MsgFlags::TRUNC;
+        if flags.contains(MsgFlags::TRUNC) {
+            total_len
+        } else {
+            copy_len
+        }
+    } else {
+        copy_len
+    };
+    (ret, out_flags)
+}

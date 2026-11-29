@@ -1,0 +1,1534 @@
+#!/usr/bin/env python3
+"""Unified end-to-end test suite and scoreboard for rvisor, driven via `from rvisor import rvisor`.
+
+Runs against any live server selected by `RVISOR_API_URL` (local stack or remote
+control plane), or self-tests against an ephemeral loopback simulator (`--self-test`).
+
+Tiers:
+  - `g1`:       Health, create, cold-boot spec/image digests, spot/on-demand tiers, idempotent
+                retry, get, list, workers, terminate + wait (`exit_code == 0`, `exit_count == 1`),
+                404 handling, context manager cleanup, and `rvisor.App()` lifecycle.
+  - `frontend`: Read-only `/v1/frontend/*` JSON display surface (`sandboxes`, `sandbox`,
+                `workers`, `quotas`) and `405 Method Not Allowed` write rejection (Issue #98 / M5).
+  - `m5`:       M5 multi-tenant control plane: `/v1/aliases*`, `/v1/tenants*` (with fail-closed
+                `401` + issued tenant key + `403` admin boundary checks), and `/v1/ingress/*`
+                custom domain verification & routing (clean SKIP on HTTP 501 unless `--strict`).
+  - `m2`:       `sb.exec(...)` and `sb.exec(..., snapshot=True)` (clean SKIP on HTTP 501 unless `--strict`).
+  - `m3`:       `sb.snapshot(...)`, `rvisor.Sandbox(image=snap)`, `sb.fork()`, and `rvisor.Sandbox.resume(...)`
+                (clean SKIP on HTTP 501 unless `--strict`).
+  - `data`:     Binary `RVDT` v1 data primitives (`Ring`, `Queue`, `Dict`, `Counter`, `Lock`, `RLock`,
+                `RWLock`, `Future`, ephemeral vs named lifetimes) via `from rvisor import rvisor`
+                (clean SKIP if neither `RVISOR_DATA_URL` nor a working `rvisor-infra-data` binary is available).
+  - `perf`:     Create + terminate latency scoreboard (`p50`/`p95`/`p99`/`req/s`) with `--save`/`--compare`
+                regression tracking, plus optional 3-column (`native | runsc | rvisor`) runtime comparison
+                (`--runtime-bench`) per `AGENTS.md` Benchmarks policy.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+from dataclasses import asdict, dataclass
+import json
+import os
+import platform
+import secrets
+import shutil
+import signal
+import statistics
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from typing import Any, Callable
+
+
+# Allow running directly as `python3 e2e/run_e2e.py` without requiring `pip install -e python`.
+_REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+_SDK_SRC = os.path.join(_REPO_ROOT, "python", "src")
+if _SDK_SRC not in sys.path and os.path.isdir(_SDK_SRC):
+    sys.path.insert(0, _SDK_SRC)
+
+from rvisor import resolve_api_url, resolve_data_url, rvisor  # noqa: E402
+
+
+@dataclass
+class CaseResult:
+    tier: str
+    name: str
+    status: str  # "pass" | "fail" | "skip"
+    duration_ms: float
+    detail: str = ""
+
+
+def _percentile(sorted_vals: list[float], pct: float) -> float:
+    if not sorted_vals:
+        return 0.0
+    idx = int(round((pct / 100.0) * (len(sorted_vals) - 1)))
+    idx = max(0, min(len(sorted_vals) - 1, idx))
+    return sorted_vals[idx]
+
+
+def _safe_api_url() -> str:
+    try:
+        return resolve_api_url()
+    except rvisor.ConfigurationError:
+        return ""
+
+
+def _safe_data_url() -> str:
+    try:
+        return resolve_data_url()
+    except rvisor.ConfigurationError:
+        return ""
+
+
+def _run_case(
+    tier: str,
+    name: str,
+    fn: Callable[[], str | None],
+    *,
+    strict: bool,
+) -> CaseResult:
+    t0 = time.perf_counter()
+    try:
+        note = fn() or ""
+        return CaseResult(
+            tier=tier,
+            name=name,
+            status="pass",
+            duration_ms=(time.perf_counter() - t0) * 1000.0,
+            detail=note,
+        )
+    except rvisor.UnsupportedOperationError as exc:
+        elapsed = (time.perf_counter() - t0) * 1000.0
+        if strict:
+            return CaseResult(
+                tier=tier,
+                name=name,
+                status="fail",
+                duration_ms=elapsed,
+                detail=f"strict mode failed on HTTP 501: {exc}",
+            )
+        return CaseResult(
+            tier=tier,
+            name=name,
+            status="skip",
+            duration_ms=elapsed,
+            detail=f"not implemented on server (HTTP 501): {exc.message}",
+        )
+    except Exception as exc:
+        return CaseResult(
+            tier=tier,
+            name=name,
+            status="fail",
+            duration_ms=(time.perf_counter() - t0) * 1000.0,
+            detail=f"{type(exc).__name__}: {exc}",
+        )
+
+
+def run_g1_tier(*, strict: bool) -> list[CaseResult]:
+    results: list[CaseResult] = []
+
+    def case_health_and_workers() -> str:
+        health = rvisor.health()
+        if not health.ok:
+            raise AssertionError(f"expected /healthz ok, got {health!r}")
+        workers = rvisor.workers()
+        return f"health={health.status}, workers={len(workers)}"
+
+    def case_create_idempotent_get_list_terminate() -> str:
+        req_id = rvisor.generate_request_id()
+        sb1 = rvisor.Sandbox.create(
+            image=rvisor.Image.ubuntu_slim(),
+            tier=rvisor.JobTier.ON_DEMAND,
+            preemption_outcome=rvisor.PreemptionOutcome.MOVE,
+            cpu_millis=500,
+            memory_mib=256,
+            request_id=req_id,
+        )
+        terminated = False
+        try:
+            sb2 = rvisor.Sandbox.create(
+                image=rvisor.Image.ubuntu_slim(),
+                request_id=req_id,
+            )
+            if sb1.id != sb2.id:
+                raise AssertionError(f"idempotent retry returned {sb2.id} != {sb1.id}")
+
+            fetched = rvisor.Sandbox.from_id(sb1.id)
+            if fetched.id != sb1.id:
+                raise AssertionError(f"GET returned {fetched.id} != {sb1.id}")
+
+            listed_ids = {s.id for s in rvisor.Sandbox.list()}
+            if sb1.id not in listed_ids:
+                raise AssertionError(f"{sb1.id} missing from GET /v1/sandboxes")
+
+            term1 = sb1.terminate(grace_ms=5000)
+            terminated = True
+            final = sb1.wait(timeout=10.0)
+            if final.exit is None:
+                raise AssertionError(f"sandbox {sb1.id} exited without exit record")
+            if final.exit.exit_code != 0:
+                raise AssertionError(f"expected exit_code=0, got {final.exit.exit_code}")
+            if final.exit.exit_count != 1:
+                raise AssertionError(f"expected exit_count=1, got {final.exit.exit_count}")
+
+            term2 = sb1.terminate()
+            if term2.status != rvisor.TerminateOutcome.ALREADY_EXITED:
+                raise AssertionError(f"second terminate expected already_exited, got {term2.status}")
+
+            return f"job_id={sb1.id}, terminate={term1.status.value}, exit_code=0, exit_count=1"
+        finally:
+            if not terminated:
+                try:
+                    sb1.terminate()
+                except rvisor.RvisorError:
+                    pass
+
+    def case_cold_boot_and_spot_tier() -> str:
+        img = rvisor.Image.cold_boot(spec_digest="a" * 64, image_digest="b" * 64)
+        with rvisor.Sandbox(
+            image=img,
+            tier=rvisor.JobTier.SPOT,
+            preemption_outcome=rvisor.PreemptionOutcome.STOP,
+            cpu_millis=250,
+            memory_mib=128,
+        ) as sb:
+            info = sb.status()
+            if info.tier is not None and info.tier != rvisor.JobTier.SPOT:
+                raise AssertionError(f"expected spot tier, got {info.tier}")
+            if (
+                info.preemption_outcome is not None
+                and info.preemption_outcome != rvisor.PreemptionOutcome.STOP
+            ):
+                raise AssertionError(
+                    f"expected preemption_outcome=stop, got {info.preemption_outcome}"
+                )
+            jid = sb.id
+        final = sb.wait(timeout=10.0)
+        if final.exit is None or final.exit.exit_count != 1:
+            raise AssertionError(f"context manager cleanup did not record exact-once exit: {final}")
+        return f"spot cold-boot job_id={jid} cleaned up cleanly"
+
+    def case_missing_sandbox_404() -> str:
+        try:
+            rvisor.Sandbox.from_id("0:999999999")
+        except rvisor.NotFoundError as exc:
+            if exc.status != 404:
+                raise AssertionError(f"expected 404, got {exc.status}")
+            return "404 NotFoundError verified"
+        raise AssertionError("expected NotFoundError for nonexistent sandbox 0:999999999")
+
+    def case_app_lifecycle() -> str:
+        app = rvisor.App("e2e-g1-app")
+        with app.run():
+            sb = rvisor.Sandbox()
+            jid = sb.id
+        final = rvisor.Sandbox.from_id(jid)
+        if not final.info.is_exited:
+            final.wait(timeout=10.0)
+        return f"App.run() created and cleaned up {jid}"
+
+    for name, fn in [
+        ("health_and_workers", case_health_and_workers),
+        ("create_idempotent_get_list_terminate", case_create_idempotent_get_list_terminate),
+        ("cold_boot_and_spot_tier", case_cold_boot_and_spot_tier),
+        ("missing_sandbox_404", case_missing_sandbox_404),
+        ("app_lifecycle", case_app_lifecycle),
+    ]:
+        results.append(_run_case("g1", name, fn, strict=strict))
+    return results
+
+
+def run_frontend_tier(*, strict: bool) -> list[CaseResult]:
+    results: list[CaseResult] = []
+
+    def case_sandboxes_and_detail() -> str:
+        with rvisor.Sandbox(
+            tier=rvisor.JobTier.ON_DEMAND,
+            cpu_millis=500,
+            memory_mib=256,
+        ) as sb:
+            listing = rvisor.frontend.sandboxes()
+            if listing.surface != "frontend_readonly_v1":
+                raise AssertionError(f"unexpected surface: {listing.surface!r}")
+            if listing.summary.total < 1 or listing.summary.shard_count < 1:
+                raise AssertionError(f"unexpected summary: {listing.summary!r}")
+            if sb.id not in {item.id for item in listing.sandboxes}:
+                raise AssertionError(f"{sb.id} missing from GET /v1/frontend/sandboxes")
+
+            detail = rvisor.frontend.sandbox(sb.id)
+            if detail.surface != "frontend_readonly_v1":
+                raise AssertionError(f"unexpected detail surface: {detail.surface!r}")
+            if detail.sandbox.id != sb.id:
+                raise AssertionError(f"detail job_id mismatch: {detail.sandbox.id} != {sb.id}")
+            if detail.sandbox.tenant_id != 1:
+                raise AssertionError(f"expected default tenant_id=1, got {detail.sandbox.tenant_id}")
+            if detail.sandbox.cpu_millis != 500:
+                raise AssertionError(f"expected cpu_millis=500, got {detail.sandbox.cpu_millis}")
+            if detail.sandbox.memory_mib != 256:
+                raise AssertionError(f"expected memory_mib=256, got {detail.sandbox.memory_mib}")
+            return (
+                f"surface={listing.surface}, total={listing.summary.total}, "
+                f"shards={listing.summary.shard_count}, detail={detail.sandbox.id}"
+            )
+
+    def case_workers_and_quotas() -> str:
+        w = rvisor.frontend.workers()
+        if w.surface != "frontend_readonly_v1":
+            raise AssertionError(f"unexpected workers surface: {w.surface!r}")
+        if w.summary.total != len(w.workers):
+            raise AssertionError(f"workers summary.total={w.summary.total} != len={len(w.workers)}")
+
+        q = rvisor.frontend.quotas()
+        if q.surface != "frontend_readonly_v1":
+            raise AssertionError(f"unexpected quotas surface: {q.surface!r}")
+        for snap in q.quotas:
+            if snap.shard_count < 1:
+                raise AssertionError(f"invalid shard_count in quota snapshot: {snap}")
+
+        # Unknown tenant filter must return 404 NotFoundError.
+        try:
+            rvisor.frontend.quotas(tenant_id=999_999_999)
+        except rvisor.NotFoundError as exc:
+            if exc.status != 404:
+                raise AssertionError(f"expected 404 for unknown tenant_id, got {exc.status}")
+        else:
+            raise AssertionError("expected NotFoundError for nonexistent tenant_id=999999999")
+
+        mode_note = f", mode={q.quotas[0].quota_mode}" if q.quotas else ""
+        return (
+            f"workers={w.summary.total} (ready={w.summary.ready}), "
+            f"tenants={len(q.quotas)}{mode_note}, unknown_tenant=404"
+        )
+
+    def case_readonly_405_enforced() -> str:
+        with rvisor.connect() as client:
+            try:
+                client._request("POST", "/v1/frontend/sandboxes", json_body={})
+            except rvisor.ApiError as exc:
+                if exc.status != 405:
+                    raise AssertionError(f"expected HTTP 405 on POST /v1/frontend/sandboxes, got {exc.status}: {exc}")
+                return "POST /v1/frontend/sandboxes rejected with HTTP 405"
+        raise AssertionError("expected HTTP 405 on POST /v1/frontend/sandboxes, but request succeeded")
+
+    for name, fn in [
+        ("sandboxes_and_detail", case_sandboxes_and_detail),
+        ("workers_and_quotas", case_workers_and_quotas),
+        ("readonly_405_enforced", case_readonly_405_enforced),
+    ]:
+        results.append(_run_case("frontend", name, fn, strict=strict))
+    return results
+
+
+def run_m5_tier(*, strict: bool) -> list[CaseResult]:
+    results: list[CaseResult] = []
+    suffix = secrets.token_hex(4)
+
+    def case_aliases_crud() -> str:
+        alias = f"e2e-alias-{suffix}"
+        with rvisor.Sandbox(tier=rvisor.JobTier.ON_DEMAND) as sb:
+            bound = sb.bind_alias(alias)
+            if bound.alias != alias or bound.job_id != sb.id:
+                raise AssertionError(f"unexpected alias binding: {bound}")
+            fetched = rvisor.aliases.get(alias)
+            if fetched.job_id != sb.id:
+                raise AssertionError(f"get_alias mismatch: {fetched.job_id} != {sb.id}")
+            listed = rvisor.aliases.list()
+            if alias not in {a.alias for a in listed.aliases}:
+                raise AssertionError(f"{alias} missing from GET /v1/aliases")
+            deleted = rvisor.aliases.delete(alias)
+            if not deleted.deleted:
+                raise AssertionError(f"expected deleted=True, got {deleted}")
+            try:
+                rvisor.aliases.get(alias)
+            except rvisor.NotFoundError:
+                pass
+            else:
+                raise AssertionError(f"deleted alias {alias} still resolved")
+            return f"alias={alias} -> {sb.id} (set/get/list/delete ok)"
+
+    def case_tenants_keys_and_quotas() -> str:
+        tid = 40000 + secrets.randbelow(50000)
+        created = rvisor.tenants.create(tid, name=f"e2e-{tid}", issue_key=True)
+        if created.tenant_id != tid or not created.api_key:
+            raise AssertionError(f"unexpected created tenant: {created}")
+        if tid not in {t.tenant_id for t in rvisor.tenants.list()}:
+            raise AssertionError(f"tenant {tid} missing from GET /v1/tenants")
+        issued = rvisor.tenants.issue_key(tid, label="e2e")
+        if not issued.api_key or issued.label != "e2e":
+            raise AssertionError(f"unexpected issued key: {issued}")
+        keys = rvisor.tenants.keys(tid)
+        if len(keys) < 2:
+            raise AssertionError(f"expected >= 2 keys for tenant {tid}, got {len(keys)}")
+        detail = rvisor.tenants.get(tid)
+        if len(detail.keys) < 2:
+            raise AssertionError(f"tenant detail keys mismatch: {detail.keys}")
+        quotas = rvisor.tenants.quotas(tid)
+        if quotas.tenant_id != tid or quotas.shard_count < 1:
+            raise AssertionError(f"unexpected tenant quotas: {quotas}")
+        auth_note = ""
+        if os.environ.get("RVISOR_API_KEY"):
+            api_url = resolve_api_url()
+            # Unauthenticated caller must fail-closed with HTTP 401 on /v1/aliases.
+            with rvisor.connect(api_url, api_key="") as unauth:
+                try:
+                    unauth.list_aliases()
+                except rvisor.ApiError as exc:
+                    if exc.status != 401:
+                        raise AssertionError(f"expected HTTP 401 without key, got {exc.status}")
+                else:
+                    raise AssertionError("expected HTTP 401 without key on /v1/aliases")
+            # Issued tenant API key can query its own quotas & aliases, but cannot create tenants (403).
+            with rvisor.connect(api_url, api_key=created.api_key) as tclient:
+                tq = tclient.get_tenant_quotas(tid)
+                if tq.tenant_id != tid:
+                    raise AssertionError(f"tenant-auth quotas mismatch: {tq}")
+                tclient.list_aliases()
+                try:
+                    tclient.create_tenant(tid + 1, name="forbidden")
+                except rvisor.ApiError as exc:
+                    if exc.status != 403:
+                        raise AssertionError(f"expected HTTP 403 on tenant create_tenant, got {exc.status}")
+                else:
+                    raise AssertionError("expected HTTP 403 when tenant key calls POST /v1/tenants")
+            auth_note = ", fail_closed_401+tenant_key+403_ok"
+        return f"tenant={tid} keys={len(keys)} shards={quotas.shard_count}{auth_note}"
+
+    def case_ingress_domains_and_routes() -> str:
+        host = f"e2e-{suffix}.example.com"
+        with rvisor.Sandbox(tier=rvisor.JobTier.ON_DEMAND) as sb:
+            dom = rvisor.ingress.register_domain(host)
+            if dom.ownership_state != "pending_ownership" or not dom.txt_token:
+                raise AssertionError(f"unexpected pending domain: {dom}")
+            fetched_dom = rvisor.ingress.get_domain(host)
+            if fetched_dom.txt_token != dom.txt_token:
+                raise AssertionError("custom domain txt_token mismatch on GET")
+            verified = rvisor.ingress.verify_domain(host, dom.txt_token)
+            if verified.ownership_state != "verified":
+                raise AssertionError(f"expected verified domain, got {verified}")
+            route = rvisor.ingress.upsert_route(host, job_id=sb.id, port=8080)
+            if route.job_id != sb.id or route.port != 8080:
+                raise AssertionError(f"unexpected ingress route: {route}")
+            lookup = rvisor.ingress.lookup(host)
+            if not lookup.routable or lookup.job_id != sb.id or lookup.port != 8080:
+                raise AssertionError(f"unexpected ingress lookup: {lookup}")
+            deleted = rvisor.ingress.delete_route(host)
+            if not deleted.deleted:
+                raise AssertionError(f"expected deleted=True for route, got {deleted}")
+            revoked = rvisor.ingress.revoke_domain(host)
+            if revoked.ownership_state != "revoked":
+                raise AssertionError(f"expected revoked domain, got {revoked}")
+            return f"host={host} -> {sb.id}:8080 (register/verify/route/lookup/delete/revoke ok)"
+
+    for name, fn in [
+        ("aliases_crud", case_aliases_crud),
+        ("tenants_keys_and_quotas", case_tenants_keys_and_quotas),
+        ("ingress_domains_and_routes", case_ingress_domains_and_routes),
+    ]:
+        results.append(_run_case("m5", name, fn, strict=strict))
+    return results
+
+
+def run_m2_tier(*, strict: bool) -> list[CaseResult]:
+    results: list[CaseResult] = []
+
+    def case_exec_basic() -> str:
+        with rvisor.Sandbox() as sb:
+            res = sb.exec("echo", "rvisor-m2-ok", env={"E2E_ENV": "1"}, workdir="/tmp")
+            if res.exit_code != 0:
+                raise AssertionError(f"exec failed with exit_code={res.exit_code}: {res.stderr}")
+            if "rvisor-m2-ok" not in res.stdout:
+                raise AssertionError(f"unexpected stdout: {res.stdout!r}")
+            return f"stdout={res.stdout.strip()!r}"
+
+    def case_exec_with_snapshot() -> str:
+        with rvisor.Sandbox() as sb:
+            res = sb.exec("echo", "snap-step", snapshot=True)
+            if res.exit_code != 0:
+                raise AssertionError(f"exec snapshot failed: {res}")
+            if not res.snapshot_id:
+                raise AssertionError("exec(..., snapshot=True) returned empty snapshot_id")
+            return f"snapshot_id={res.snapshot_id}"
+
+    for name, fn in [
+        ("exec_basic", case_exec_basic),
+        ("exec_with_snapshot", case_exec_with_snapshot),
+    ]:
+        results.append(_run_case("m2", name, fn, strict=strict))
+    return results
+
+
+def run_m3_tier(*, strict: bool) -> list[CaseResult]:
+    results: list[CaseResult] = []
+
+    def case_snapshot_and_create_from_snapshot() -> str:
+        with rvisor.Sandbox() as sb:
+            snap = sb.snapshot(mode=rvisor.SnapshotMode.TEMPLATE)
+            if not snap.snapshot_id or not snap.manifest_digest:
+                raise AssertionError(f"invalid snapshot: {snap}")
+            with rvisor.Sandbox(image=snap) as clone:
+                return f"snapshot={snap.snapshot_id} -> clone={clone.id}"
+
+    def case_fork_sandbox() -> str:
+        with rvisor.Sandbox() as parent:
+            child = parent.fork(tier=rvisor.JobTier.SPOT)
+            try:
+                if child.id == parent.id:
+                    raise AssertionError("fork returned identical job_id")
+                return f"parent={parent.id} -> fork={child.id}"
+            finally:
+                child.terminate()
+
+    def case_resume_sandbox() -> str:
+        sb = rvisor.Sandbox()
+        sb.terminate()
+        sb.wait(timeout=10.0)
+        resumed = rvisor.Sandbox.resume(sb.id)
+        try:
+            if resumed.id != sb.id:
+                raise AssertionError(f"resume changed job_id: {resumed.id} != {sb.id}")
+            return f"resumed {resumed.id} (state={resumed.state})"
+        finally:
+            resumed.terminate()
+
+    for name, fn in [
+        ("snapshot_and_create_from_snapshot", case_snapshot_and_create_from_snapshot),
+        ("fork_sandbox", case_fork_sandbox),
+        ("resume_sandbox", case_resume_sandbox),
+    ]:
+        results.append(_run_case("m3", name, fn, strict=strict))
+    return results
+
+
+def _find_workspace_binary(name: str) -> str | None:
+    target_roots: list[str] = []
+    env_target = os.environ.get("CARGO_TARGET_DIR", "").strip()
+    if env_target:
+        target_roots.append(env_target)
+    target_roots.append(os.path.join(_REPO_ROOT, "target"))
+    for root in target_roots:
+        for profile in ("debug", "release"):
+            candidate = os.path.join(root, profile, name)
+            if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+                return candidate
+    return shutil.which(name)
+
+
+def _find_data_binary() -> str | None:
+    return _find_workspace_binary("rvisor-infra-data")
+
+
+class _ManagedLocalStack:
+    """RAII launcher for `rvisor local up --mode <real|auto|sim>` in E2E runs."""
+
+    def __init__(
+        self,
+        rvisor_bin: str,
+        *,
+        mode: str = "real",
+        worker: str = "null",
+        capacity: int = 256,
+        strict_g1: bool = False,
+        api_key: str | None = None,
+        startup_timeout: float = 15.0,
+    ) -> None:
+        self._tmpdir = tempfile.TemporaryDirectory(prefix="rvisor-e2e-stack-")
+        self._proc: subprocess.Popen[bytes] | None = None
+        self._log_fh: Any = None
+        self._log_path = os.path.join(self._tmpdir.name, "local-stack.log")
+        self.api_url: str | None = None
+        self.api_key: str | None = api_key
+        self.data_url: str | None = None
+        try:
+            state_dir = os.path.join(self._tmpdir.name, "state")
+            env_file = os.path.join(self._tmpdir.name, "stack.env")
+            addr_file = os.path.join(self._tmpdir.name, "stack.addr")
+            os.makedirs(state_dir, exist_ok=True)
+            bin_dir = os.path.dirname(os.path.abspath(rvisor_bin))
+            cmd = [
+                rvisor_bin,
+                "local",
+                "up",
+                "--mode",
+                mode,
+                "--worker",
+                worker,
+                "--port",
+                "0",
+                "--state-dir",
+                state_dir,
+                "--bin-dir",
+                bin_dir,
+                "--env-file",
+                env_file,
+                "--addr-file",
+                addr_file,
+                "--capacity",
+                str(capacity),
+                "--startup-timeout-ms",
+                str(int(startup_timeout * 1000)),
+                "--exit-on-stdin-eof",
+            ]
+            if strict_g1:
+                cmd.append("--strict-g1")
+            if api_key:
+                cmd.extend(["--api-key", api_key])
+
+            self._log_fh = open(self._log_path, "wb")
+            self._proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.PIPE,
+                stdout=self._log_fh,
+                stderr=subprocess.STDOUT,
+                start_new_session=(os.name == "posix"),
+            )
+
+            deadline = time.monotonic() + startup_timeout
+            while time.monotonic() < deadline:
+                if os.path.isfile(env_file):
+                    with open(env_file, "r", encoding="utf-8") as fh:
+                        text = fh.read()
+                    parsed: dict[str, str] = {}
+                    for raw_line in text.splitlines():
+                        line = raw_line.strip()
+                        if "=" in line and not line.startswith("#"):
+                            k, v = line.split("=", 1)
+                            parsed[k.strip()] = v.strip()
+                    if parsed.get("RVISOR_API_URL"):
+                        self.api_url = parsed["RVISOR_API_URL"]
+                        self.data_url = parsed.get("RVISOR_DATA_URL") or None
+                        break
+                if self._proc.poll() is not None:
+                    break
+                time.sleep(0.025)
+
+            if not self.api_url:
+                logs = self._read_logs()
+                rc = self._proc.poll()
+                raise RuntimeError(
+                    f"`rvisor local up --mode {mode} --worker {worker}` failed to start "
+                    f"(rc={rc}):\n{logs}"
+                )
+        except BaseException:
+            self.close()
+            raise
+
+    def _read_logs(self) -> str:
+        try:
+            if self._log_fh is not None:
+                self._log_fh.flush()
+            with open(self._log_path, "r", encoding="utf-8", errors="replace") as fh:
+                return fh.read()[-4000:]
+        except OSError:
+            return ""
+
+    def close(self) -> None:
+        proc = self._proc
+        self._proc = None
+        try:
+            if proc is not None:
+                try:
+                    if proc.stdin is not None:
+                        proc.stdin.close()
+                except OSError:
+                    pass
+                if proc.poll() is None:
+                    try:
+                        proc.wait(timeout=3.0)
+                    except subprocess.TimeoutExpired:
+                        proc.terminate()
+                        try:
+                            proc.wait(timeout=3.0)
+                        except subprocess.TimeoutExpired:
+                            if os.name == "posix":
+                                try:
+                                    os.killpg(proc.pid, signal.SIGKILL)
+                                except ProcessLookupError:
+                                    pass
+                            else:
+                                proc.kill()
+                            try:
+                                proc.wait(timeout=2.0)
+                            except subprocess.TimeoutExpired:
+                                pass
+        finally:
+            if self._log_fh is not None:
+                try:
+                    self._log_fh.close()
+                except OSError:
+                    pass
+                self._log_fh = None
+            self._tmpdir.cleanup()
+
+
+class _ManagedDataServer:
+    """Best-effort RAII launcher for a locally built `rvisor-infra-data` binary."""
+
+    def __init__(self, binary: str) -> None:
+        self._tmpdir = tempfile.TemporaryDirectory(prefix="rvisor-e2e-data-")
+        self._proc: subprocess.Popen[bytes] | None = None
+        self.url: str | None = None
+        try:
+            state_dir = os.path.join(self._tmpdir.name, "data-state")
+            addr_file = os.path.join(self._tmpdir.name, "data.addr")
+            os.makedirs(state_dir, exist_ok=True)
+            self._proc = subprocess.Popen(
+                [
+                    binary,
+                    "--listen",
+                    "127.0.0.1:0",
+                    "--state-dir",
+                    state_dir,
+                    "--addr-file",
+                    addr_file,
+                ],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline:
+                if os.path.isfile(addr_file):
+                    with open(addr_file, "r", encoding="utf-8") as fh:
+                        text = fh.read().strip()
+                    if text:
+                        self.url = text.splitlines()[0].strip()
+                        break
+                if self._proc.poll() is not None:
+                    break
+                time.sleep(0.02)
+            if not self.url:
+                self.close()
+        except BaseException:
+            self.close()
+            raise
+
+    def close(self) -> None:
+        if self._proc is not None:
+            if self._proc.poll() is None:
+                self._proc.terminate()
+                try:
+                    self._proc.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    self._proc.kill()
+                    self._proc.wait(timeout=2.0)
+            self._proc = None
+        self._tmpdir.cleanup()
+
+
+def run_data_tier(*, strict: bool) -> list[CaseResult]:
+    results: list[CaseResult] = []
+    if not _safe_data_url():
+        detail = "RVISOR_DATA_URL not set and no runnable rvisor-infra-data binary found"
+        status = "fail" if strict else "skip"
+        return [
+            CaseResult(
+                tier="data",
+                name="data_service_available",
+                status=status,
+                duration_ms=0.0,
+                detail=detail,
+            )
+        ]
+
+    tag = secrets.token_hex(4)
+
+    def case_ring_batch_multi_reader_lag_and_seek() -> str:
+        with rvisor.Ring(capacity=8) as ring:
+            s0 = ring.append("item-0")
+            if s0 != 0:
+                raise AssertionError(f"expected first seq 0, got {s0}")
+            batch = ring.append_many(["item-1", "item-2", "item-3"])
+            if (batch.first_seq, batch.last_seq, batch.tail_seq) != (1, 3, 4):
+                raise AssertionError(f"unexpected batch result: {batch}")
+
+            r1 = ring.read(reader="r1")
+            if [e.value for e in r1] != ["item-0", "item-1", "item-2", "item-3"]:
+                raise AssertionError(f"unexpected r1 entries: {r1}")
+            if ring.read(reader="r1") != []:
+                raise AssertionError("expected empty read after catching up to tail")
+
+            # Independent reader starts from beginning.
+            r2 = ring.read(reader="r2", from_seq=0, max_items=2)
+            if [e.value for e in r2] != ["item-0", "item-1"]:
+                raise AssertionError(f"unexpected r2 entries: {r2}")
+
+            # Overflow ring past capacity=8 so r2 falls behind earliest_seq.
+            ring.append_many([f"item-{i}" for i in range(4, 16)])
+            try:
+                ring.read(reader="r2")
+                raise AssertionError("expected RingLaggedError for lagged reader r2")
+            except rvisor.RingLaggedError as exc:
+                if exc.earliest_seq <= exc.requested_seq or exc.tail_seq < exc.earliest_seq:
+                    raise AssertionError(f"unexpected RingLaggedError bounds: {exc}")
+
+            seek_res = ring.seek_earliest(reader="r2")
+            recovered = ring.read(reader="r2")
+            if not recovered or recovered[0].seq != seek_res.earliest_seq:
+                raise AssertionError(f"seek recovery mismatch: {seek_res}, {recovered}")
+
+            st = ring.stats()
+            if st.capacity != 8 or st.length > 8:
+                raise AssertionError(f"unexpected ring stats: {st}")
+            return f"tail={st.tail_seq}, earliest={st.earliest_seq}, recovered={len(recovered)}"
+
+    def case_queue_single_reader_and_competing_ack_nack() -> str:
+        # 1. Single-reader fast path
+        with rvisor.Queue(single_reader=True) as sq:
+            sq.put("fast-0")
+            sq.put_many(["fast-1", "fast-2"])
+            m0 = sq.get()
+            if m0 is None or m0.value != "fast-0" or m0.delivery_id != 0:
+                raise AssertionError(f"unexpected single-reader message: {m0}")
+            rest = sq.get_many(10)
+            if [m.value for m in rest] != ["fast-1", "fast-2"]:
+                raise AssertionError(f"unexpected single-reader batch: {rest}")
+            if not sq.stats().single_reader:
+                raise AssertionError("expected stats().single_reader == True")
+
+        # 2. Competing multi-reader claim + nack redelivery + ack
+        with rvisor.Queue(visibility_timeout=5.0) as mq:
+            mq.put_many(["job-1", "job-2", "job-3"])
+            if mq.backlog() != 3 or mq.len() != 3:
+                raise AssertionError(f"expected backlog=3, got {mq.backlog()}")
+            c1 = mq.get_many(2, consumer="worker-1")
+            c2 = mq.get_many(2, consumer="worker-2")
+            if len(c1) != 2 or len(c2) != 1:
+                raise AssertionError(f"unexpected competing claims: {c1}, {c2}")
+            st = mq.stats()
+            if st.in_flight != 3 or st.queued != 0:
+                raise AssertionError(f"unexpected stats during in-flight: {st}")
+
+            requeued = mq.nack(c1[0].delivery_id)
+            if requeued != 1:
+                raise AssertionError(f"expected nack requeued=1, got {requeued}")
+            redel = mq.get(consumer="worker-2")
+            if redel is None or redel.value != c1[0].value or redel.attempts < 2:
+                raise AssertionError(f"unexpected redelivery after nack: {redel}")
+
+            acked = mq.ack(redel.delivery_id, c1[1].delivery_id, c2[0].delivery_id)
+            if acked != 3 or mq.backlog() != 0:
+                raise AssertionError(f"expected acked=3 & backlog=0, got acked={acked} backlog={mq.backlog()}")
+            return f"single_reader=ok, competing acked={acked}, redelivered_attempts={redel.attempts}"
+
+    def case_dict_crud_batch_keys_cas_tx_and_named_persistence() -> str:
+        dict_name = f"e2e-dict-{tag}"
+        d = rvisor.Dict(dict_name)
+        try:
+            d["k1"] = {"hello": 1}
+            if d["k1"] != {"hello": 1} or "k1" not in d or len(d) != 1:
+                raise AssertionError("basic dict CRUD mismatch")
+            if d.get("missing", "fallback") != "fallback":
+                raise AssertionError("dict default fallback mismatch")
+            del d["k1"]
+            if "k1" in d:
+                raise AssertionError("dict delete failed")
+
+            d.put_many({"pfx:a": 1, "pfx:b": 2, "other": 3})
+            got = d.get_many(["pfx:a", "pfx:b", "missing"])
+            if got != {"pfx:a": 1, "pfx:b": 2}:
+                raise AssertionError(f"get_many mismatch: {got}")
+            pfx_keys = set(d.keys(prefix=b"pfx:"))
+            if pfx_keys != {b"pfx:a", b"pfx:b"}:
+                raise AssertionError(f"keys(prefix=b'pfx:') mismatch: {pfx_keys}")
+            if d.delete_many(["other"]) != 1:
+                raise AssertionError("delete_many expected 1")
+
+            if not d.cas("cas-k", rvisor.ABSENT, "v1"):
+                raise AssertionError("insert-if-absent CAS failed")
+            bad = d.cas("cas-k", "wrong", "v2")
+            if bad or bad.current != "v1":
+                raise AssertionError(f"mismatched CAS expected False & current='v1', got {bad}")
+            if not d.cas("cas-k", "v1", "v2"):
+                raise AssertionError("matching CAS failed")
+
+            ver = d.version("cas-k")
+            new_ver = d.transaction({"cas-k": ver, "absent-k": 0}, {"cas-k": "v3", "tx-k": 99})
+            if new_ver <= ver:
+                raise AssertionError(f"expected new_ver > {ver}, got {new_ver}")
+            try:
+                d.transaction({"cas-k": ver}, {"cas-k": "stale"})
+                raise AssertionError("expected TxConflictError on stale version")
+            except rvisor.TxConflictError:
+                pass
+
+            # Named persistence across handles.
+            d2 = rvisor.Dict(dict_name)
+            if d2["cas-k"] != "v3" or d2["tx-k"] != 99:
+                raise AssertionError("named dict did not persist across handles")
+            cleared = d2.clear()
+            if cleared < 2 or len(d2) != 0:
+                raise AssertionError(f"clear mismatch: cleared={cleared}, len={len(d2)}")
+            return f"named={dict_name}, tx_ver={new_ver}, cleared={cleared}"
+        finally:
+            try:
+                d.delete()
+            except rvisor.RvisorError:
+                pass
+
+    def case_counter_ops_global_bounds_and_cas() -> str:
+        with rvisor.Counter(consistency="global", min_value=0, max_value=10) as c:
+            if c.get() != 0:
+                raise AssertionError(f"expected initial 0, got {c.get()}")
+            if c.inc() != 1 or c.inc(4) != 5 or c.dec(2) != 3 or c.add(7) != 10:
+                raise AssertionError(f"unexpected counter arithmetic: {c.get()}")
+            try:
+                c.inc(1)
+                raise AssertionError("expected BoundViolationError above max_value=10")
+            except rvisor.BoundViolationError as exc:
+                if exc.current_value != 10 or exc.min_value != 0 or exc.max_value != 10:
+                    raise AssertionError(f"unexpected upper BoundViolationError: {exc}")
+
+            if c.set(2) != 2:
+                raise AssertionError("counter.set(2) failed")
+            try:
+                c.dec(5)
+                raise AssertionError("expected BoundViolationError below min_value=0")
+            except rvisor.BoundViolationError as exc:
+                if exc.current_value != 2 or exc.min_value != 0 or exc.max_value != 10:
+                    raise AssertionError(f"unexpected lower BoundViolationError: {exc}")
+
+            if c.cas(999, 5) is not False:
+                raise AssertionError("counter CAS mismatch should return False")
+            if c.cas(2, 6) is not True or c.get() != 6:
+                raise AssertionError("counter CAS match should update to 6")
+            return "bounds=[0, 10], cas=ok, final=6"
+
+    def case_lock_rlock_rwlock_and_ttl_lease_check() -> str:
+        lk_name = f"e2e-lock-{tag}"
+        rl_name = f"e2e-rlock-{tag}"
+        rw_name = f"e2e-rwlock-{tag}"
+        ttl_name = f"e2e-ttl-lock-{tag}"
+
+        lk1 = rvisor.Lock(lk_name, ttl=5.0)
+        lk2 = rvisor.Lock(lk_name, ttl=5.0)
+        rl1 = rvisor.RLock(rl_name, ttl=5.0)
+        rl2 = rvisor.RLock(rl_name, ttl=5.0)
+        rw = rvisor.RWLock(rw_name, ttl=5.0)
+        short1 = rvisor.Lock(ttl_name, ttl=0.15)
+        short2 = rvisor.Lock(ttl_name, ttl=5.0)
+        try:
+            # Exclusive Lock + monotonic fencing token
+            with lk1:
+                t1 = lk1.fencing_token
+                if t1 is None or t1 <= 0:
+                    raise AssertionError(f"expected positive fencing_token, got {t1}")
+                if lk2.try_acquire() is not None:
+                    raise AssertionError("second holder acquired exclusive lock while held")
+                info = lk1.check()
+                if info.fencing_token != t1:
+                    raise AssertionError(f"check token mismatch: {info}")
+            with lk2:
+                t2 = lk2.fencing_token
+                if t2 is None or t2 <= t1:
+                    raise AssertionError(f"fencing token not monotonic: {t2} <= {t1}")
+
+            # Reentrant RLock
+            with rl1:
+                if rl1.depth != 1:
+                    raise AssertionError(f"expected depth 1, got {rl1.depth}")
+                with rl1:
+                    if rl1.depth != 2:
+                        raise AssertionError(f"expected depth 2, got {rl1.depth}")
+                    if rl2.try_acquire() is not None:
+                        raise AssertionError("other holder acquired held RLock")
+                if rl1.depth != 1 or rl2.try_acquire() is not None:
+                    raise AssertionError("RLock released prematurely after inner exit")
+            h_rl2 = rl2.try_acquire()
+            if h_rl2 is None:
+                raise AssertionError("rl2 should acquire after rl1 outer release")
+            rl2.release()
+
+            # Shared/Exclusive RWLock
+            with rw.read_lock() as r1:
+                with rw.read_lock() as r2:
+                    if r1.fencing_token <= 0 or r2.fencing_token <= 0:
+                        raise AssertionError("expected valid reader tokens")
+                    if rw.try_acquire_write() is not None:
+                        raise AssertionError("writer acquired RWLock while readers held it")
+            with rw.write_lock():
+                if rw.try_acquire_read() is not None:
+                    raise AssertionError("reader acquired RWLock while writer held it")
+                if rw.try_acquire_write() is not None:
+                    raise AssertionError("second writer acquired RWLock while writer held it")
+
+            # TTL expiry -> LockExpiredError -> takeover -> LockTakenError
+            h_short1 = short1.acquire(ttl=0.15)
+            time.sleep(0.22)
+            try:
+                short1.check()
+                raise AssertionError("expected LockExpiredError after TTL expiry")
+            except rvisor.LockExpiredError as exc:
+                if exc.last_token != h_short1.fencing_token:
+                    raise AssertionError(f"unexpected LockExpiredError: {exc}")
+
+            h_short2 = short2.acquire(ttl=5.0)
+            try:
+                short1.check()
+                raise AssertionError("expected LockTakenError after another holder acquired lock")
+            except rvisor.LockTakenError as exc:
+                if exc.current_token != h_short2.fencing_token or exc.current_holder != short2.holder_id:
+                    raise AssertionError(f"unexpected LockTakenError: {exc}")
+            short2.release()
+
+            return f"tokens={t1}->{t2}, rlock=reentrant, rwlock=ok, lease_expiry_takeover=ok"
+        finally:
+            for obj in (lk1, rl1, rw, short1):
+                try:
+                    obj.delete()
+                except rvisor.RvisorError:
+                    pass
+
+    def case_future_handle_control_asyncio_error_and_fanout() -> str:
+        handle, control = rvisor.Future()
+        h_err, c_err = rvisor.Future()
+        h_fan, c_fan = rvisor.Future()
+        try:
+            if handle.poll() is not None or handle.done():
+                raise AssertionError("fresh future should be pending")
+            blob = handle.serialize()
+            reconstituted = rvisor.Future.from_handle(blob)
+
+            def resolver() -> None:
+                time.sleep(0.03)
+                control.result({"answer": 42})
+
+            t = threading.Thread(target=resolver, daemon=True)
+            t.start()
+
+            async def await_it() -> Any:
+                return await reconstituted
+
+            val = asyncio.run(await_it())
+            t.join(timeout=2.0)
+            if val != {"answer": 42}:
+                raise AssertionError(f"unexpected future value: {val!r}")
+
+            try:
+                control.result("second")
+                raise AssertionError("expected FutureResolvedError on double resolve")
+            except rvisor.FutureResolvedError:
+                pass
+
+            # Error resolution
+            c_err.err(RuntimeError("boom-e2e"))
+            try:
+                h_err.get(timeout=2.0)
+                raise AssertionError("expected FutureError on error-resolved future")
+            except rvisor.FutureError as exc:
+                if "boom-e2e" not in exc.message:
+                    raise AssertionError(f"unexpected FutureError message: {exc}")
+            try:
+                c_err.err("second-err")
+                raise AssertionError("expected FutureResolvedError on second err()")
+            except rvisor.FutureResolvedError:
+                pass
+
+            # At-least-once fanout subscribe + ack
+            c_fan.result("fanout-msg")
+            n1 = h_fan.subscribe("sub-1", timeout=2.0)
+            n2 = h_fan.subscribe("sub-2", timeout=2.0)
+            if n1 is None or n2 is None:
+                raise AssertionError(f"missing fanout notifications: n1={n1}, n2={n2}")
+            if n1.value != "fanout-msg" or n2.value != "fanout-msg":
+                raise AssertionError(f"fanout payload mismatch: {n1}, {n2}")
+            if not h_fan.ack(n1.delivery_id) or not n2.ack():
+                raise AssertionError("fanout notification ack failed")
+
+            return "await=ok, serialize=ok, error=ok, fanout_subs=2"
+        finally:
+            for obj in (control, c_err, c_fan):
+                try:
+                    obj.delete()
+                except rvisor.RvisorError:
+                    pass
+
+    def case_ephemeral_vs_named_lifetimes() -> str:
+        app = rvisor.App(f"e2e-life-{tag}")
+        named_name = f"e2e-persist-{tag}"
+        ephemeral_id = 0
+        try:
+            with app.run():
+                eph = rvisor.Dict()
+                eph["tmp"] = "ephemeral-val"
+                ephemeral_id = eph.object_id
+
+                named = app.dict(named_name)
+                named["keep"] = "persisted-val"
+
+            # Named object MUST survive app.run() exit.
+            reopened = app.dict(named_name)
+            if reopened["keep"] != "persisted-val":
+                raise AssertionError("named dict did not survive app.run() exit")
+
+            # Ephemeral object MUST be automatically reaped on app.run() exit.
+            with rvisor.connect_data() as dc:
+                try:
+                    dc.dict_len(ephemeral_id)
+                    raise AssertionError(f"ephemeral object {ephemeral_id} was not reaped on app.run() exit")
+                except rvisor.DataError as exc:
+                    if exc.status_code != int(rvisor.StatusCode.NOT_FOUND):
+                        raise AssertionError(
+                            f"expected NotFound (3) for reaped ephemeral object, got {exc}"
+                        )
+            return f"reaped ephemeral_id={ephemeral_id}, persisted={named_name}"
+        finally:
+            try:
+                app.dict(named_name).delete()
+            except rvisor.RvisorError:
+                pass
+
+    for name, fn in [
+        ("ring_batch_multi_reader_lag_and_seek", case_ring_batch_multi_reader_lag_and_seek),
+        ("queue_single_reader_and_competing_ack_nack", case_queue_single_reader_and_competing_ack_nack),
+        ("dict_crud_batch_keys_cas_tx_and_named_persistence", case_dict_crud_batch_keys_cas_tx_and_named_persistence),
+        ("counter_ops_global_bounds_and_cas", case_counter_ops_global_bounds_and_cas),
+        ("lock_rlock_rwlock_and_ttl_lease_check", case_lock_rlock_rwlock_and_ttl_lease_check),
+        ("future_handle_control_asyncio_error_and_fanout", case_future_handle_control_asyncio_error_and_fanout),
+        ("ephemeral_vs_named_lifetimes", case_ephemeral_vs_named_lifetimes),
+    ]:
+        results.append(_run_case("data", name, fn, strict=strict))
+    return results
+
+
+def run_perf_tier(
+    *,
+    iterations: int,
+    run_runtime_bench: bool,
+    strict: bool,
+) -> tuple[list[CaseResult], dict[str, Any] | None]:
+    scoreboard_holder: list[dict[str, Any]] = []
+
+    def case_scoreboard() -> str:
+        if iterations < 1:
+            raise ValueError(f"--perf-iters must be >= 1, got {iterations}")
+
+        create_lats: list[float] = []
+        terminate_lats: list[float] = []
+        cycle_lats: list[float] = []
+
+        # Warm up connection pool and server.
+        for _ in range(min(5, max(1, iterations // 5))):
+            sb = rvisor.Sandbox()
+            sb.terminate()
+
+        t_total_start = time.perf_counter()
+        for _ in range(iterations):
+            t0 = time.perf_counter_ns()
+            sb = rvisor.Sandbox()
+            t1 = time.perf_counter_ns()
+            sb.terminate()
+            t2 = time.perf_counter_ns()
+            create_lats.append((t1 - t0) / 1e6)
+            terminate_lats.append((t2 - t1) / 1e6)
+            cycle_lats.append((t2 - t0) / 1e6)
+        total_elapsed = time.perf_counter() - t_total_start
+
+        create_lats.sort()
+        terminate_lats.sort()
+        cycle_lats.sort()
+
+        scoreboard: dict[str, Any] = {
+            "api_url": _safe_api_url(),
+            "iterations": iterations,
+            "total_elapsed_s": round(total_elapsed, 4),
+            "cycles_per_sec": round(iterations / total_elapsed, 2) if total_elapsed > 0 else 0.0,
+            "create_ms": {
+                "mean": round(statistics.fmean(create_lats), 3),
+                "p50": round(_percentile(create_lats, 50), 3),
+                "p95": round(_percentile(create_lats, 95), 3),
+                "p99": round(_percentile(create_lats, 99), 3),
+            },
+            "terminate_ms": {
+                "mean": round(statistics.fmean(terminate_lats), 3),
+                "p50": round(_percentile(terminate_lats, 50), 3),
+                "p95": round(_percentile(terminate_lats, 95), 3),
+                "p99": round(_percentile(terminate_lats, 99), 3),
+            },
+            "cycle_ms": {
+                "mean": round(statistics.fmean(cycle_lats), 3),
+                "p50": round(_percentile(cycle_lats, 50), 3),
+                "p95": round(_percentile(cycle_lats, 95), 3),
+                "p99": round(_percentile(cycle_lats, 99), 3),
+            },
+            "runtime_comparison": _collect_runtime_comparison(enabled=run_runtime_bench),
+        }
+        scoreboard_holder.append(scoreboard)
+        return (
+            f"iters={iterations}, create p50={scoreboard['create_ms']['p50']:.3f}ms "
+            f"p99={scoreboard['create_ms']['p99']:.3f}ms, "
+            f"term p50={scoreboard['terminate_ms']['p50']:.3f}ms, "
+            f"throughput={scoreboard['cycles_per_sec']:.1f} cycles/s"
+        )
+
+    res = _run_case("perf", "create_terminate_scoreboard", case_scoreboard, strict=strict)
+    return [res], (scoreboard_holder[0] if scoreboard_holder else None)
+
+
+def _measure_command_ms(argv: list[str], runs: int, *, timeout_s: float = 30.0) -> dict[str, float]:
+    lats: list[float] = []
+    for _ in range(runs):
+        t0 = time.perf_counter_ns()
+        proc = subprocess.run(
+            argv,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            timeout=timeout_s,
+            check=False,
+        )
+        t1 = time.perf_counter_ns()
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"command {' '.join(argv)} failed (rc={proc.returncode}): "
+                f"{proc.stderr.decode('utf-8', errors='replace').strip()}"
+            )
+        lats.append((t1 - t0) / 1e6)
+    lats.sort()
+    return {
+        "runs": runs,
+        "p50_ms": round(_percentile(lats, 50), 3),
+        "p95_ms": round(_percentile(lats, 95), 3),
+        "min_ms": round(lats[0], 3),
+        "max_ms": round(lats[-1], 3),
+    }
+
+
+def _collect_runtime_comparison(*, enabled: bool) -> dict[str, Any]:
+    """Three-column (`native` | `runsc` | `rvisor`) runtime comparison structure per AGENTS.md."""
+    table: dict[str, Any] = {
+        "enabled": enabled,
+        "workload": "process spawn /bin/true",
+        "native": {"status": "skipped" if not enabled else "pending"},
+        "runsc": {"status": "skipped" if not enabled else "pending"},
+        "rvisor": {"status": "pending", "reason": "rvisor-warden runtime not yet available in local stack"},
+    }
+    if not enabled:
+        return table
+
+    true_bin = shutil.which("true") or "/bin/true"
+    table["native"] = {
+        "status": "measured",
+        "command": [true_bin],
+        **_measure_command_ms([true_bin], runs=10),
+    }
+
+    runsc_bin = shutil.which("runsc")
+    if runsc_bin:
+        ver_proc = subprocess.run(
+            [runsc_bin, "--version"],
+            capture_output=True,
+            text=True,
+            timeout=10.0,
+            check=False,
+        )
+        version_line = (ver_proc.stdout.strip().splitlines() or ["unknown"])[0]
+        # Isolate runsc state root in a fresh temporary directory (shared-machine hygiene).
+        with tempfile.TemporaryDirectory(prefix="rvisor-runsc-root-") as runsc_root:
+            cmd = [
+                runsc_bin,
+                f"--root={runsc_root}",
+                "--platform=systrap",
+                "--rootless",
+                "--ignore-cgroups",
+                "--network=none",
+                "do",
+                true_bin,
+            ]
+            try:
+                metrics = _measure_command_ms(cmd, runs=5)
+                table["runsc"] = {
+                    "status": "measured",
+                    "version": version_line,
+                    "platform": "systrap",
+                    **metrics,
+                }
+            except Exception as exc:
+                table["runsc"] = {
+                    "status": "unavailable",
+                    "version": version_line,
+                    "platform": "systrap",
+                    "reason": str(exc),
+                }
+    else:
+        table["runsc"] = {"status": "unavailable", "reason": "runsc not found in PATH"}
+
+    return table
+
+
+def _compare_scoreboards(current: dict[str, Any], baseline: dict[str, Any]) -> list[str]:
+    lines: list[str] = []
+    for metric in ("create_ms", "terminate_ms", "cycle_ms"):
+        if metric not in current or metric not in baseline:
+            continue
+        for stat in ("p50", "p99"):
+            cur = current[metric][stat]
+            base = baseline[metric][stat]
+            delta = cur - base
+            pct = ((delta / base) * 100.0) if base > 0 else 0.0
+            lines.append(f"  {metric}.{stat:<4}: {cur:.3f} ms vs {base:.3f} ms ({delta:+.3f} ms / {pct:+.1f}%)")
+    return lines
+
+
+def _format_runtime_table(rc: dict[str, Any]) -> str:
+    def fmt_cell(entry: dict[str, Any]) -> str:
+        if entry.get("status") == "measured":
+            return f"p50={entry['p50_ms']:.2f}ms (min={entry['min_ms']:.2f}ms)"
+        reason = entry.get("reason", entry.get("status", "n/a"))
+        return f"{entry.get('status', 'n/a')} ({reason})"
+
+    runsc_hdr = "runsc"
+    if rc.get("runsc", {}).get("version"):
+        runsc_hdr = f"runsc ({rc['runsc']['version']}, {rc['runsc'].get('platform', 'systrap')})"
+    return (
+        f"Workload: {rc.get('workload', 'n/a')}\n"
+        f"  | native | {runsc_hdr} | rvisor |\n"
+        f"  | {fmt_cell(rc['native'])} | {fmt_cell(rc['runsc'])} | {fmt_cell(rc['rvisor'])} |"
+    )
+
+
+_ALL_TIERS = ("g1", "frontend", "m2", "m3", "m5", "data", "perf")
+
+
+def _parse_tiers(raw: str) -> list[str]:
+    parts = [p.strip().lower() for p in raw.split(",") if p.strip()]
+    if not parts or "all" in parts:
+        return list(_ALL_TIERS)
+    out: list[str] = []
+    for p in parts:
+        if p not in _ALL_TIERS:
+            raise argparse.ArgumentTypeError(
+                f"invalid tier {p!r} (expected one of {', '.join(_ALL_TIERS)}, all)"
+            )
+        if p not in out:
+            out.append(p)
+    return out
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Unified rvisor SDK end-to-end test suite")
+    parser.add_argument(
+        "--tier",
+        "--tiers",
+        dest="tiers",
+        type=_parse_tiers,
+        default=list(_ALL_TIERS),
+        help="Milestone tier(s) to execute, comma-separated or 'all' (g1,frontend,m2,m3,m5,data,perf; default: all)",
+    )
+    parser.add_argument(
+        "--strict",
+        action="store_true",
+        help="Fail on HTTP 501 or missing data service instead of marking cases as skipped",
+    )
+    parser.add_argument("--json", action="store_true", help="Emit JSON report to stdout")
+    parser.add_argument("--save", metavar="PATH", help="Save perf scoreboard JSON to PATH")
+    parser.add_argument("--compare", metavar="PATH", help="Compare perf scoreboard against baseline JSON")
+    parser.add_argument(
+        "--perf-iters",
+        type=int,
+        default=50,
+        help="Create+terminate iterations for the perf tier (default: 50)",
+    )
+    parser.add_argument(
+        "--runtime-bench",
+        action="store_true",
+        help="Include 3-column (native | runsc | rvisor) runtime spawn comparison in perf tier",
+    )
+    parser.add_argument(
+        "--self-test",
+        action="store_true",
+        help="Start an ephemeral loopback mock control plane (and built rvisor-infra-data if present) for self-contained verification",
+    )
+    parser.add_argument(
+        "--local-stack",
+        action="store_true",
+        help="Start an ephemeral `rvisor local up` stack (real Rust control-plane binaries) and run the suite against it",
+    )
+    parser.add_argument(
+        "--local-mode",
+        choices=("real", "auto", "sim"),
+        default="real",
+        help="Backend mode passed to `rvisor local up` when `--local-stack` is set (default: real)",
+    )
+    parser.add_argument(
+        "--worker",
+        choices=("null", "warden"),
+        default="null",
+        help="Worker implementation passed to `rvisor local up` when `--local-stack` is set (default: null)",
+    )
+    args = parser.parse_args(argv)
+    if args.self_test and args.local_stack:
+        parser.error("--self-test and --local-stack are mutually exclusive")
+    tiers: list[str] = args.tiers
+    needs_api = any(t in tiers for t in ("g1", "frontend", "m2", "m3", "m5", "perf"))
+    needs_data = "data" in tiers
+
+    mock_srv = None
+    data_srv: _ManagedDataServer | None = None
+    local_stack: _ManagedLocalStack | None = None
+    old_url = os.environ.get("RVISOR_API_URL")
+    old_key = os.environ.get("RVISOR_API_KEY")
+    old_data_url = os.environ.get("RVISOR_DATA_URL")
+    managed_env = args.self_test or args.local_stack
+
+    try:
+        if args.self_test:
+            if needs_api:
+                sys.path.insert(0, os.path.join(_REPO_ROOT, "python"))
+                from tests.test_sdk import _MockControlPlane
+
+                mock_srv = _MockControlPlane()
+                os.environ["RVISOR_API_URL"] = mock_srv.url
+                os.environ.pop("RVISOR_API_KEY", None)
+            if needs_data:
+                # Hermetically isolate RVISOR_DATA_URL in --self-test mode.
+                os.environ.pop("RVISOR_DATA_URL", None)
+                data_bin = _find_data_binary()
+                if data_bin:
+                    candidate = _ManagedDataServer(data_bin)
+                    if candidate.url:
+                        data_srv = candidate
+                        os.environ["RVISOR_DATA_URL"] = candidate.url
+            rvisor.reset_default_client()
+        elif args.local_stack:
+            os.environ.pop("RVISOR_API_KEY", None)
+            os.environ.pop("RVISOR_DATA_URL", None)
+            rvisor_bin = _find_workspace_binary("rvisor")
+            if not rvisor_bin:
+                raise RuntimeError(
+                    "could not find `rvisor` binary for --local-stack (run `cargo build -p rvisor` or use `cargo xtask e2e --local-stack`)"
+                )
+            local_api_key = f"rvk_e2e_{secrets.token_hex(12)}" if "m5" in tiers else None
+            local_stack = _ManagedLocalStack(
+                rvisor_bin,
+                mode=args.local_mode,
+                worker=args.worker,
+                capacity=max(256, args.perf_iters + 64),
+                strict_g1=False,
+                api_key=local_api_key,
+            )
+            assert local_stack.api_url is not None
+            os.environ["RVISOR_API_URL"] = local_stack.api_url
+            if local_stack.api_key:
+                os.environ["RVISOR_API_KEY"] = local_stack.api_key
+            if local_stack.data_url:
+                os.environ["RVISOR_DATA_URL"] = local_stack.data_url
+            rvisor.reset_default_client()
+
+        all_results: list[CaseResult] = []
+        scoreboard: dict[str, Any] | None = None
+
+        if "g1" in tiers:
+            all_results.extend(run_g1_tier(strict=args.strict))
+        if "frontend" in tiers:
+            all_results.extend(run_frontend_tier(strict=args.strict))
+        if "m2" in tiers:
+            all_results.extend(run_m2_tier(strict=args.strict))
+        if "m3" in tiers:
+            all_results.extend(run_m3_tier(strict=args.strict))
+        if "m5" in tiers:
+            all_results.extend(run_m5_tier(strict=args.strict))
+        if "data" in tiers:
+            all_results.extend(run_data_tier(strict=args.strict))
+        if "perf" in tiers:
+            perf_res, scoreboard = run_perf_tier(
+                iterations=args.perf_iters,
+                run_runtime_bench=args.runtime_bench,
+                strict=args.strict,
+            )
+            all_results.extend(perf_res)
+
+        if args.save and scoreboard is not None:
+            with open(args.save, "w", encoding="utf-8") as fh:
+                json.dump(scoreboard, fh, indent=2)
+
+        comparison_lines: list[str] = []
+        if args.compare and scoreboard is not None:
+            with open(args.compare, "r", encoding="utf-8") as fh:
+                baseline = json.load(fh)
+            comparison_lines = _compare_scoreboards(scoreboard, baseline)
+
+        passed = sum(1 for r in all_results if r.status == "pass")
+        skipped = sum(1 for r in all_results if r.status == "skip")
+        failed = sum(1 for r in all_results if r.status == "fail")
+
+        report: dict[str, Any] = {
+            "environment": {
+                "python": platform.python_version(),
+                "system": platform.system(),
+                "release": platform.release(),
+                "machine": platform.machine(),
+                "cpu_count": os.cpu_count(),
+                "self_test": args.self_test,
+                "local_stack": args.local_stack,
+                "local_mode": args.local_mode if args.local_stack else None,
+                "worker": args.worker if args.local_stack else None,
+                "api_url": _safe_api_url(),
+                "data_url": _safe_data_url(),
+            },
+            "summary": {
+                "passed": passed,
+                "skipped": skipped,
+                "failed": failed,
+                "total": len(all_results),
+            },
+            "cases": [asdict(r) for r in all_results],
+        }
+        if scoreboard is not None:
+            report["scoreboard"] = scoreboard
+        if comparison_lines:
+            report["comparison"] = comparison_lines
+
+        if args.json:
+            print(json.dumps(report, indent=2))
+        else:
+            env = report["environment"]
+            mode_tag = (
+                f"local_stack={args.local_mode}/{args.worker}"
+                if args.local_stack
+                else f"self_test={args.self_test}"
+            )
+            print(
+                f"=== rvisor e2e ({env['system']} {env['release']} {env['machine']}, "
+                f"Python {env['python']}, {mode_tag}) ==="
+            )
+            for r in all_results:
+                tag = r.status.upper()
+                print(f"[{tag:<4}] {r.tier}.{r.name:<50} ({r.duration_ms:6.2f} ms)  {r.detail}")
+            if scoreboard is not None and scoreboard["runtime_comparison"]["enabled"]:
+                print("\n--- Runtime Comparison (native | runsc | rvisor) ---")
+                print(_format_runtime_table(scoreboard["runtime_comparison"]))
+            if comparison_lines:
+                print("\n--- Scoreboard Comparison vs Baseline ---")
+                for line in comparison_lines:
+                    print(line)
+            print(f"\nSummary: {passed} passed, {skipped} skipped, {failed} failed ({len(all_results)} total)")
+
+        return 0 if failed == 0 else 1
+    finally:
+        rvisor.reset_default_client()
+        if local_stack is not None:
+            local_stack.close()
+        if mock_srv is not None:
+            mock_srv.close()
+        if data_srv is not None:
+            data_srv.close()
+        if managed_env:
+            if old_url is None:
+                os.environ.pop("RVISOR_API_URL", None)
+            else:
+                os.environ["RVISOR_API_URL"] = old_url
+            if old_key is None:
+                os.environ.pop("RVISOR_API_KEY", None)
+            else:
+                os.environ["RVISOR_API_KEY"] = old_key
+            if old_data_url is None:
+                os.environ.pop("RVISOR_DATA_URL", None)
+            else:
+                os.environ["RVISOR_DATA_URL"] = old_data_url
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

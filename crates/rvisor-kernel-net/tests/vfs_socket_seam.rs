@@ -1,0 +1,2442 @@
+#![forbid(unsafe_code)]
+
+//! End-to-end integration tests for the `rvisor-kernel-net` <-> `rvisor-kernel-fs`
+//! VFS socket seam (Issue #13 Part 1):
+//! 1. Full `AF_INET` & `AF_INET6` TCP client/server + dual-stack through `Vfs` + `FdTable`
+//! 2. `AF_INET` & `AF_INET6` UDP + ICMP ping sockets through `Vfs` + `FdTable`
+//! 3. `AF_UNIX` `socketpair`, named/abstract `bind`/`connect`/`accept4`, `SCM_RIGHTS` FD
+//!    passing with `FileDescriptionTable::pin_counts` external/inflight accounting, and
+//!    `SCM_CREDENTIALS`
+//! 4. `AF_NETLINK` (`NETLINK_ROUTE`) `RTM_GETLINK` / `RTM_GETADDR` / `RTM_GETROUTE` and
+//!    `SIOCGIF*` interface ioctls
+//! 5. `ReadinessListener` wakeup delivery on RX, peer close, `tx_waker` + NIC RX/TX, and
+//!    `NetSubsystem::on_clone` (proving callbacks fire strictly outside all locks)
+//! 6. `/proc/net/*` and `/proc/sys/net/*` read & write through real `vfs.open`/`read`/`write`
+//! 7. `sockabi` binary wire codecs, truncation semantics, and `cmsghdr` alignment
+
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::collections::HashMap;
+use std::net::{Ipv4Addr, Ipv6Addr};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use rvisor_kernel_core::kind::FsContext;
+use rvisor_kernel_core::{Host, HostError, HostRegion, RegionId, init_host};
+use rvisor_kernel_fs::{
+    EPOLL_CLOEXEC, EPOLL_CTL_ADD, EPOLL_CTL_DEL, EPOLLERR, EPOLLET, EPOLLHUP, EPOLLIN, EPOLLRDHUP,
+    EpollEvent, EpollWaitOutcome, FD_CLOEXEC, FdTable, MemFs, MountFlags, OpenFlags, PollEvents,
+    ReadinessListener, S_IFMT, S_IFSOCK, SeekFrom, Vfs,
+};
+use rvisor_kernel_net::abi::{
+    AF_INET, AF_INET6, AF_NETLINK, AF_UNIX, Errno, IPPROTO_TCP, IPPROTO_UDP, MsgFlags,
+    PeerCredentials, SCM_MAX_FD, SOCK_DGRAM, SOCK_SEQPACKET, SOCK_STREAM, SOL_SOCKET, ShutdownHow,
+    net_errno,
+};
+use rvisor_kernel_net::addr::SandboxId;
+use rvisor_kernel_net::icmp::IPPROTO_ICMP;
+use rvisor_kernel_net::iface::{ETH0_IFINDEX, IFF_LOOPBACK, IFF_UP, LO_IFINDEX};
+use rvisor_kernel_net::netlink::wire::{
+    NETLINK_ROUTE, NLM_F_DUMP, NLM_F_REQUEST, NLMSG_DONE, NlMsgHeader, RTM_GETADDR, RTM_GETLINK,
+    RTM_GETROUTE, RTM_NEWADDR, RTM_NEWLINK, RTM_NEWROUTE, parse_netlink_messages,
+};
+use rvisor_kernel_net::sockabi::{
+    CMSG_HDR_LEN, FIONBIO, FIONREAD, IFREQ_LEN, LinuxCmsg, LinuxIovec, LinuxMsgHdr, LinuxSockAddr,
+    SIOCGIFADDR, SIOCGIFFLAGS, SIOCGIFHWADDR, SIOCGIFINDEX, SIOCGIFMTU, SIOCGIFNETMASK,
+    SOCK_CLOEXEC, SOCK_NONBLOCK, abi_errno_to_net, cmsg_align, cmsg_space, decode_accept4_flags,
+    decode_cmsgs, decode_sock_type, decode_sockaddr, encode_cmsgs, encode_sockaddr,
+    max_rights_for_cmsg_buf, net_errno_to_abi,
+};
+use rvisor_kernel_net::stack::NetStack;
+use rvisor_kernel_net::unix::types::UnixAddr;
+use rvisor_kernel_net::vfs_seam::{NetSubsystem, SendMsgControl};
+use rvisor_kernel_net::wire::icmp::ICMPV4_ECHO_REQUEST;
+use rvisor_kernel_net::wire::nic::VecTxSink;
+use rvisor_kernel_table::{Handle, QuiescenceDomain, RegisteredThread, held_lock_count};
+use rvisor_kernel_task::{ClockId, Deadline, TaskHandleSet};
+
+// ---------------------------------------------------------------------------
+// 100% safe `#![forbid(unsafe_code)]` Rule-H1 TestHost
+// ---------------------------------------------------------------------------
+
+#[repr(C, align(4096))]
+#[derive(Clone)]
+struct AlignedPage([u8; 4096]);
+
+struct SafeTestHost {
+    next_id: AtomicU64,
+    regions: Mutex<HashMap<RegionId, Box<[AlignedPage]>>>,
+    start: Instant,
+}
+
+impl SafeTestHost {
+    fn new() -> Self {
+        Self {
+            next_id: AtomicU64::new(1),
+            regions: Mutex::new(HashMap::new()),
+            start: Instant::now(),
+        }
+    }
+}
+
+impl Host for SafeTestHost {
+    fn page_size(&self) -> usize {
+        4096
+    }
+
+    fn alloc_region(&self, len: usize) -> Result<HostRegion, HostError> {
+        if len == 0 {
+            return Err(HostError::InvalidArgument);
+        }
+        let pages = len.div_ceil(4096);
+        let actual_len = pages * 4096;
+        let backing = vec![AlignedPage([0u8; 4096]); pages].into_boxed_slice();
+        let base = backing.as_ptr() as usize;
+        let id = RegionId(self.next_id.fetch_add(1, Ordering::Relaxed));
+        self.regions.lock().unwrap().insert(id, backing);
+        Ok(HostRegion {
+            id,
+            base,
+            len: actual_len,
+        })
+    }
+
+    fn alloc_backing(&self, len: usize) -> Result<HostRegion, HostError> {
+        self.alloc_region(len)
+    }
+
+    fn map_readonly_private(
+        &self,
+        _source_id: u64,
+        _offset: u64,
+        _len: usize,
+    ) -> Result<HostRegion, HostError> {
+        Err(HostError::Unsupported)
+    }
+
+    fn release_region(&self, region: RegionId) -> Result<(), HostError> {
+        self.regions
+            .lock()
+            .unwrap()
+            .remove(&region)
+            .ok_or(HostError::NotFound)?;
+        Ok(())
+    }
+
+    fn discard_pages(
+        &self,
+        _region: RegionId,
+        _page_offset: usize,
+        _page_count: usize,
+    ) -> Result<(), HostError> {
+        Ok(())
+    }
+
+    fn dirty_pages(
+        &self,
+        _region: RegionId,
+        _page_offset: usize,
+        _page_count: usize,
+        _bitmap_out: &mut [u64],
+    ) -> Result<usize, HostError> {
+        Err(HostError::Unsupported)
+    }
+
+    fn fill_random(&self, buf: &mut [u8]) -> Result<(), HostError> {
+        for (idx, b) in buf.iter_mut().enumerate() {
+            *b = (idx as u8).wrapping_mul(17).wrapping_add(3);
+        }
+        Ok(())
+    }
+
+    fn monotonic_nanos(&self) -> u64 {
+        self.start.elapsed().as_nanos() as u64
+    }
+
+    fn boottime_nanos(&self) -> u64 {
+        self.monotonic_nanos()
+    }
+
+    fn realtime_nanos(&self) -> u64 {
+        1_750_000_000_000_000_000u64.saturating_add(self.monotonic_nanos())
+    }
+
+    fn write_console(&self, _bytes: &[u8]) {}
+}
+
+fn ensure_test_host() {
+    static HOST: OnceLock<SafeTestHost> = OnceLock::new();
+    let h = HOST.get_or_init(SafeTestHost::new);
+    let _ = init_host(h);
+}
+
+struct TestSandbox {
+    _domain: Arc<QuiescenceDomain>,
+    vfs: Arc<Vfs>,
+    _root_mem: MemFs,
+    thread: RegisteredThread,
+    fs_ctx: Handle<FsContext>,
+    fds: Arc<FdTable>,
+    net: Arc<NetSubsystem>,
+}
+
+impl TestSandbox {
+    fn new(seq: u64) -> Self {
+        ensure_test_host();
+        let domain = QuiescenceDomain::new();
+        let thread = domain.register();
+        let vfs = Vfs::new(Arc::clone(&domain)).unwrap();
+        let root_mem =
+            MemFs::new(Arc::clone(&domain), &thread, Arc::clone(vfs.mem_store())).unwrap();
+        vfs.mount_root(&thread, root_mem.filesystem(), MountFlags::EMPTY)
+            .unwrap();
+        let fs_ctx = vfs.create_root_fs_context(&thread, 0o022).unwrap();
+        let fds = FdTable::with_default_limit();
+        let net = NetSubsystem::new_default(SandboxId::new(1, seq));
+        net.register_with_vfs(&vfs);
+        Self {
+            _domain: domain,
+            vfs,
+            _root_mem: root_mem,
+            thread,
+            fs_ctx,
+            fds,
+            net,
+        }
+    }
+}
+
+fn read_all_path(sb: &TestSandbox, path: &[u8]) -> String {
+    let fd = sb
+        .vfs
+        .open(&sb.thread, sb.fs_ctx, &sb.fds, path, OpenFlags::RDONLY, 0)
+        .unwrap();
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 256];
+    loop {
+        let n = sb.vfs.read(&sb.thread, &sb.fds, fd, &mut chunk).unwrap();
+        if n == 0 {
+            break;
+        }
+        out.extend_from_slice(&chunk[..n]);
+    }
+    sb.vfs.close(&sb.thread, &sb.fds, fd).unwrap();
+    String::from_utf8(out).unwrap()
+}
+
+// ===========================================================================
+// 1. Full AF_INET & AF_INET6 TCP client/server + dual-stack through Vfs
+// ===========================================================================
+
+#[test]
+fn tcp_ipv4_ipv6_full_lifecycle_through_vfs_and_fd_table() {
+    let sb = TestSandbox::new(101);
+
+    // Non-socket FD returns ENOTSOCK on socket syscalls.
+    let reg_fd = sb
+        .vfs
+        .open(
+            &sb.thread,
+            sb.fs_ctx,
+            &sb.fds,
+            b"/plain.txt",
+            OpenFlags::RDWR | OpenFlags::CREAT,
+            0o644,
+        )
+        .unwrap();
+    assert_eq!(
+        sb.net.listen(&sb.vfs, &sb.thread, &sb.fds, reg_fd, 16),
+        Err(net_errno::ENOTSOCK)
+    );
+    sb.vfs.close(&sb.thread, &sb.fds, reg_fd).unwrap();
+
+    // --- IPv4 TCP server & client ---
+    let srv_fd = sb
+        .net
+        .socket(
+            &sb.vfs,
+            &sb.thread,
+            &sb.fds,
+            AF_INET as i32,
+            SOCK_STREAM | SOCK_CLOEXEC,
+            0,
+        )
+        .unwrap();
+    assert_eq!(sb.fds.get_fd_flags(srv_fd).unwrap(), FD_CLOEXEC);
+
+    // SO_REUSEADDR = 1
+    sb.net
+        .setsockopt(
+            &sb.vfs,
+            &sb.thread,
+            &sb.fds,
+            srv_fd,
+            SOL_SOCKET,
+            2, // SO_REUSEADDR
+            &1i32.to_ne_bytes(),
+        )
+        .unwrap();
+    let mut opt_buf = [0u8; 4];
+    assert_eq!(
+        sb.net
+            .getsockopt(
+                &sb.vfs,
+                &sb.thread,
+                &sb.fds,
+                srv_fd,
+                SOL_SOCKET,
+                2,
+                &mut opt_buf
+            )
+            .unwrap(),
+        4
+    );
+    assert_eq!(i32::from_ne_bytes(opt_buf), 1);
+
+    // fstat reports S_IFSOCK
+    let st = sb.vfs.fstat(&sb.thread, &sb.fds, srv_fd).unwrap();
+    assert_eq!(st.mode & S_IFMT, S_IFSOCK);
+    assert_eq!(st.mode, S_IFSOCK | 0o777);
+
+    // Bind ephemeral port on 127.0.0.1
+    sb.net
+        .bind(
+            &sb.vfs,
+            &sb.thread,
+            &sb.fds,
+            srv_fd,
+            &LinuxSockAddr::Inet(Ipv4Addr::LOCALHOST, 0),
+        )
+        .unwrap();
+    let bound = sb
+        .net
+        .getsockname(&sb.vfs, &sb.thread, &sb.fds, srv_fd)
+        .unwrap();
+    let LinuxSockAddr::Inet(bound_ip, port) = bound else {
+        panic!("expected AF_INET bound address, got {bound:?}");
+    };
+    assert_eq!(bound_ip, Ipv4Addr::LOCALHOST);
+    assert_ne!(port, 0);
+
+    // Listen and verify FIONREAD on listening socket returns EINVAL
+    sb.net
+        .listen(&sb.vfs, &sb.thread, &sb.fds, srv_fd, 16)
+        .unwrap();
+    assert_eq!(
+        sb.vfs.ioctl(&sb.thread, &sb.fds, srv_fd, FIONREAD, 0),
+        Err(Errno::EINVAL)
+    );
+    assert_eq!(
+        sb.net.getpeername(&sb.vfs, &sb.thread, &sb.fds, srv_fd),
+        Err(net_errno::ENOTCONN)
+    );
+    assert_eq!(
+        sb.vfs.poll_readiness(&sb.thread, &sb.fds, srv_fd).unwrap(),
+        PollEvents::EMPTY
+    );
+
+    // Client connects over loopback
+    let cli_fd = sb
+        .net
+        .socket(
+            &sb.vfs,
+            &sb.thread,
+            &sb.fds,
+            AF_INET as i32,
+            SOCK_STREAM,
+            IPPROTO_TCP,
+        )
+        .unwrap();
+    sb.net
+        .setsockopt(
+            &sb.vfs,
+            &sb.thread,
+            &sb.fds,
+            cli_fd,
+            IPPROTO_TCP,
+            1, // TCP_NODELAY
+            &1i32.to_ne_bytes(),
+        )
+        .unwrap();
+    sb.net
+        .connect(
+            &sb.vfs,
+            &sb.thread,
+            &sb.fds,
+            cli_fd,
+            &LinuxSockAddr::Inet(Ipv4Addr::LOCALHOST, port),
+        )
+        .unwrap();
+
+    // Server listener is now POLLIN!
+    assert!(
+        sb.vfs
+            .poll_readiness(&sb.thread, &sb.fds, srv_fd)
+            .unwrap()
+            .contains(PollEvents::IN)
+    );
+
+    // accept4 with SOCK_NONBLOCK | SOCK_CLOEXEC
+    let (acc_fd, peer_addr) = sb
+        .net
+        .accept4(
+            &sb.vfs,
+            &sb.thread,
+            &sb.fds,
+            srv_fd,
+            SOCK_NONBLOCK | SOCK_CLOEXEC,
+        )
+        .unwrap();
+    assert_eq!(sb.fds.get_fd_flags(acc_fd).unwrap(), FD_CLOEXEC);
+    {
+        let p = sb
+            .fds
+            .get_and_pin(&sb.thread, sb.vfs.file_table(), acc_fd)
+            .unwrap();
+        let flags = {
+            let pin = sb.thread.pin();
+            sb.vfs.file_table().status_flags(&pin, p.handle()).unwrap()
+        };
+        assert!(flags.contains(OpenFlags::NONBLOCK));
+        sb.vfs.unpin_file(&sb.thread, p);
+    }
+
+    // FIONBIO toggles O_NONBLOCK off and on cleanly
+    sb.vfs
+        .ioctl(&sb.thread, &sb.fds, acc_fd, FIONBIO, 0)
+        .unwrap();
+    {
+        let p = sb
+            .fds
+            .get_and_pin(&sb.thread, sb.vfs.file_table(), acc_fd)
+            .unwrap();
+        let flags = {
+            let pin = sb.thread.pin();
+            sb.vfs.file_table().status_flags(&pin, p.handle()).unwrap()
+        };
+        assert!(!flags.contains(OpenFlags::NONBLOCK));
+        sb.vfs.unpin_file(&sb.thread, p);
+    }
+
+    let cli_local = sb
+        .net
+        .getsockname(&sb.vfs, &sb.thread, &sb.fds, cli_fd)
+        .unwrap();
+    let cli_peer = sb
+        .net
+        .getpeername(&sb.vfs, &sb.thread, &sb.fds, cli_fd)
+        .unwrap();
+    let acc_local = sb
+        .net
+        .getsockname(&sb.vfs, &sb.thread, &sb.fds, acc_fd)
+        .unwrap();
+    let acc_peer = sb
+        .net
+        .getpeername(&sb.vfs, &sb.thread, &sb.fds, acc_fd)
+        .unwrap();
+    assert_eq!(peer_addr, cli_local);
+    assert_eq!(acc_peer, cli_local);
+    assert_eq!(cli_peer, acc_local);
+    assert_eq!(cli_peer, LinuxSockAddr::Inet(Ipv4Addr::LOCALHOST, port));
+
+    // Client writes via Vfs::write, server checks FIONREAD + poll_readiness + Vfs::read
+    assert_eq!(
+        sb.vfs
+            .write(&sb.thread, &sb.fds, cli_fd, b"hello tcp v4")
+            .unwrap(),
+        12
+    );
+    assert_eq!(
+        sb.vfs
+            .ioctl(&sb.thread, &sb.fds, acc_fd, FIONREAD, 0)
+            .unwrap(),
+        12
+    );
+    let acc_ev = sb.vfs.poll_readiness(&sb.thread, &sb.fds, acc_fd).unwrap();
+    assert!(acc_ev.contains(PollEvents::IN | PollEvents::OUT));
+
+    let mut rbuf = [0u8; 64];
+    let n = sb.vfs.read(&sb.thread, &sb.fds, acc_fd, &mut rbuf).unwrap();
+    assert_eq!(&rbuf[..n], b"hello tcp v4");
+    assert_eq!(
+        sb.vfs
+            .ioctl(&sb.thread, &sb.fds, acc_fd, FIONREAD, 0)
+            .unwrap(),
+        0
+    );
+
+    // Server replies and shuts down write half -> client reads reply then EOF
+    assert_eq!(
+        sb.vfs
+            .write(&sb.thread, &sb.fds, acc_fd, b"pong v4")
+            .unwrap(),
+        7
+    );
+    sb.net
+        .shutdown(&sb.vfs, &sb.thread, &sb.fds, acc_fd, ShutdownHow::Write)
+        .unwrap();
+    let n = sb.vfs.read(&sb.thread, &sb.fds, cli_fd, &mut rbuf).unwrap();
+    assert_eq!(&rbuf[..n], b"pong v4");
+    assert_eq!(
+        sb.vfs.read(&sb.thread, &sb.fds, cli_fd, &mut rbuf).unwrap(),
+        0
+    );
+    assert!(
+        sb.vfs
+            .poll_readiness(&sb.thread, &sb.fds, cli_fd)
+            .unwrap()
+            .contains(PollEvents::RDHUP)
+    );
+
+    // Close all IPv4 sockets cleanly via Vfs::close (invoking FileOps::release)
+    sb.vfs.close(&sb.thread, &sb.fds, cli_fd).unwrap();
+    sb.vfs.close(&sb.thread, &sb.fds, acc_fd).unwrap();
+    sb.vfs.close(&sb.thread, &sb.fds, srv_fd).unwrap();
+
+    // --- IPv6 TCP server & client (including ::1 and dual-stack ::ffff:127.0.0.1) ---
+    let srv6 = sb
+        .net
+        .socket(
+            &sb.vfs,
+            &sb.thread,
+            &sb.fds,
+            AF_INET6 as i32,
+            SOCK_STREAM,
+            0,
+        )
+        .unwrap();
+    sb.net
+        .bind(
+            &sb.vfs,
+            &sb.thread,
+            &sb.fds,
+            srv6,
+            &LinuxSockAddr::Inet6(Ipv6Addr::UNSPECIFIED, 0, 0, 0),
+        )
+        .unwrap();
+    let LinuxSockAddr::Inet6(_, port6, _, _) = sb
+        .net
+        .getsockname(&sb.vfs, &sb.thread, &sb.fds, srv6)
+        .unwrap()
+    else {
+        panic!("expected AF_INET6");
+    };
+    assert_ne!(port6, 0);
+    sb.net
+        .listen(&sb.vfs, &sb.thread, &sb.fds, srv6, 8)
+        .unwrap();
+
+    // Pure IPv6 client to ::1
+    let cli6 = sb
+        .net
+        .socket(
+            &sb.vfs,
+            &sb.thread,
+            &sb.fds,
+            AF_INET6 as i32,
+            SOCK_STREAM,
+            0,
+        )
+        .unwrap();
+    sb.net
+        .connect(
+            &sb.vfs,
+            &sb.thread,
+            &sb.fds,
+            cli6,
+            &LinuxSockAddr::Inet6(Ipv6Addr::LOCALHOST, port6, 0, 0),
+        )
+        .unwrap();
+    let (acc6, peer6) = sb
+        .net
+        .accept4(&sb.vfs, &sb.thread, &sb.fds, srv6, 0)
+        .unwrap();
+    assert!(
+        matches!(peer6, LinuxSockAddr::Inet6(ip, p, 0, 0) if ip == Ipv6Addr::LOCALHOST && p != 0)
+    );
+    sb.vfs.write(&sb.thread, &sb.fds, cli6, b"ipv6 ok").unwrap();
+    let n = sb.vfs.read(&sb.thread, &sb.fds, acc6, &mut rbuf).unwrap();
+    assert_eq!(&rbuf[..n], b"ipv6 ok");
+
+    // Dual-stack: IPv4 client connects to AF_INET6 wildcard listener -> accepted peer is ::ffff:127.0.0.1
+    let cli4_ds = sb
+        .net
+        .socket(&sb.vfs, &sb.thread, &sb.fds, AF_INET as i32, SOCK_STREAM, 0)
+        .unwrap();
+    sb.net
+        .connect(
+            &sb.vfs,
+            &sb.thread,
+            &sb.fds,
+            cli4_ds,
+            &LinuxSockAddr::Inet(Ipv4Addr::LOCALHOST, port6),
+        )
+        .unwrap();
+    let (acc_ds, peer_ds) = sb
+        .net
+        .accept4(&sb.vfs, &sb.thread, &sb.fds, srv6, 0)
+        .unwrap();
+    let mapped_lo = Ipv4Addr::LOCALHOST.to_ipv6_mapped();
+    assert!(matches!(peer_ds, LinuxSockAddr::Inet6(ip, p, 0, 0) if ip == mapped_lo && p != 0));
+    assert_eq!(
+        sb.net
+            .getpeername(&sb.vfs, &sb.thread, &sb.fds, acc_ds)
+            .unwrap(),
+        peer_ds
+    );
+
+    for fd in [cli6, acc6, cli4_ds, acc_ds, srv6] {
+        sb.vfs.close(&sb.thread, &sb.fds, fd).unwrap();
+    }
+}
+
+// ===========================================================================
+// 2. AF_INET & AF_INET6 UDP sendto/recvfrom/connect + ICMP ping through Vfs
+// ===========================================================================
+
+#[test]
+fn udp_v4_v6_and_icmp_ping_through_vfs_with_sockaddr_codecs() {
+    let sb = TestSandbox::new(102);
+
+    // UDPv4 server & client using binary sockaddr_in encode/decode round-trip
+    let srv = sb
+        .net
+        .socket(
+            &sb.vfs,
+            &sb.thread,
+            &sb.fds,
+            AF_INET as i32,
+            SOCK_DGRAM,
+            IPPROTO_UDP,
+        )
+        .unwrap();
+    let bind_wire = encode_sockaddr(&LinuxSockAddr::Inet(Ipv4Addr::LOCALHOST, 0), 16).0;
+    let decoded_bind = decode_sockaddr(&bind_wire).unwrap();
+    sb.net
+        .bind(&sb.vfs, &sb.thread, &sb.fds, srv, &decoded_bind)
+        .unwrap();
+    let srv_addr = sb
+        .net
+        .getsockname(&sb.vfs, &sb.thread, &sb.fds, srv)
+        .unwrap();
+    let LinuxSockAddr::Inet(_, srv_port) = srv_addr else {
+        panic!("expected AF_INET");
+    };
+    assert_ne!(srv_port, 0);
+    assert_eq!(
+        sb.net.getpeername(&sb.vfs, &sb.thread, &sb.fds, srv),
+        Err(net_errno::ENOTCONN)
+    );
+
+    let cli = sb
+        .net
+        .socket(&sb.vfs, &sb.thread, &sb.fds, AF_INET as i32, SOCK_DGRAM, 0)
+        .unwrap();
+    // Send two datagrams of different lengths to verify FIONREAD returns the FIRST datagram's length
+    assert_eq!(
+        sb.net
+            .sendto(
+                &sb.vfs,
+                &sb.thread,
+                &sb.fds,
+                cli,
+                b"hello",
+                MsgFlags::EMPTY,
+                Some(&srv_addr)
+            )
+            .unwrap(),
+        5
+    );
+    assert_eq!(
+        sb.net
+            .sendto(
+                &sb.vfs,
+                &sb.thread,
+                &sb.fds,
+                cli,
+                b"second-dgram!",
+                MsgFlags::EMPTY,
+                Some(&srv_addr)
+            )
+            .unwrap(),
+        13
+    );
+
+    assert_eq!(
+        sb.vfs.ioctl(&sb.thread, &sb.fds, srv, FIONREAD, 0).unwrap(),
+        5
+    );
+    let mut buf = [0u8; 64];
+    let (n, src, flags) = sb
+        .net
+        .recvfrom(&sb.vfs, &sb.thread, &sb.fds, srv, &mut buf, MsgFlags::EMPTY)
+        .unwrap();
+    assert_eq!(&buf[..n], b"hello");
+    assert_eq!(flags, MsgFlags::EMPTY);
+    let cli_addr = sb
+        .net
+        .getsockname(&sb.vfs, &sb.thread, &sb.fds, cli)
+        .unwrap();
+    assert_eq!(src, Some(cli_addr.clone()));
+
+    // Next FIONREAD returns 13
+    assert_eq!(
+        sb.vfs.ioctl(&sb.thread, &sb.fds, srv, FIONREAD, 0).unwrap(),
+        13
+    );
+    let (n2, _, _) = sb
+        .net
+        .recvfrom(&sb.vfs, &sb.thread, &sb.fds, srv, &mut buf, MsgFlags::EMPTY)
+        .unwrap();
+    assert_eq!(&buf[..n2], b"second-dgram!");
+
+    // Connected UDP -> Vfs::write / Vfs::read + getpeername + AF_UNSPEC disconnect
+    sb.net
+        .connect(&sb.vfs, &sb.thread, &sb.fds, cli, &srv_addr)
+        .unwrap();
+    assert_eq!(
+        sb.net
+            .getpeername(&sb.vfs, &sb.thread, &sb.fds, cli)
+            .unwrap(),
+        srv_addr
+    );
+    assert_eq!(
+        sb.vfs
+            .write(&sb.thread, &sb.fds, cli, b"via-vfs-write")
+            .unwrap(),
+        13
+    );
+    let n3 = sb.vfs.read(&sb.thread, &sb.fds, srv, &mut buf).unwrap();
+    assert_eq!(&buf[..n3], b"via-vfs-write");
+
+    // Disconnect via AF_UNSPEC
+    sb.net
+        .connect(&sb.vfs, &sb.thread, &sb.fds, cli, &LinuxSockAddr::Unspec)
+        .unwrap();
+    assert_eq!(
+        sb.net.getpeername(&sb.vfs, &sb.thread, &sb.fds, cli),
+        Err(net_errno::ENOTCONN)
+    );
+
+    // UDPv6 loopback
+    let srv6 = sb
+        .net
+        .socket(&sb.vfs, &sb.thread, &sb.fds, AF_INET6 as i32, SOCK_DGRAM, 0)
+        .unwrap();
+    let v6_bind_wire = encode_sockaddr(&LinuxSockAddr::Inet6(Ipv6Addr::LOCALHOST, 0, 0, 0), 28).0;
+    sb.net
+        .bind(
+            &sb.vfs,
+            &sb.thread,
+            &sb.fds,
+            srv6,
+            &decode_sockaddr(&v6_bind_wire).unwrap(),
+        )
+        .unwrap();
+    let srv6_addr = sb
+        .net
+        .getsockname(&sb.vfs, &sb.thread, &sb.fds, srv6)
+        .unwrap();
+    let cli6 = sb
+        .net
+        .socket(&sb.vfs, &sb.thread, &sb.fds, AF_INET6 as i32, SOCK_DGRAM, 0)
+        .unwrap();
+    sb.net
+        .sendto(
+            &sb.vfs,
+            &sb.thread,
+            &sb.fds,
+            cli6,
+            b"udp6-hi",
+            MsgFlags::EMPTY,
+            Some(&srv6_addr),
+        )
+        .unwrap();
+    let (n6, src6, _) = sb
+        .net
+        .recvfrom(
+            &sb.vfs,
+            &sb.thread,
+            &sb.fds,
+            srv6,
+            &mut buf,
+            MsgFlags::EMPTY,
+        )
+        .unwrap();
+    assert_eq!(&buf[..n6], b"udp6-hi");
+    assert!(
+        matches!(src6, Some(LinuxSockAddr::Inet6(ip, p, 0, 0)) if ip == Ipv6Addr::LOCALHOST && p != 0)
+    );
+
+    // ICMPv4 ping socket through Vfs (loopback auto-reply)
+    let ping = sb
+        .net
+        .socket(
+            &sb.vfs,
+            &sb.thread,
+            &sb.fds,
+            AF_INET as i32,
+            SOCK_DGRAM,
+            IPPROTO_ICMP,
+        )
+        .unwrap();
+    sb.net
+        .bind(
+            &sb.vfs,
+            &sb.thread,
+            &sb.fds,
+            ping,
+            &LinuxSockAddr::Inet(Ipv4Addr::LOCALHOST, 0),
+        )
+        .unwrap();
+    let LinuxSockAddr::Inet(_, echo_id) = sb
+        .net
+        .getsockname(&sb.vfs, &sb.thread, &sb.fds, ping)
+        .unwrap()
+    else {
+        panic!("expected AF_INET icmp sockname");
+    };
+    assert_ne!(echo_id, 0);
+    let mut echo_req = vec![ICMPV4_ECHO_REQUEST, 0, 0, 0, 0, 0, 0, 7]; // seq = 7
+    echo_req.extend_from_slice(b"ping-payload");
+    sb.net
+        .sendto(
+            &sb.vfs,
+            &sb.thread,
+            &sb.fds,
+            ping,
+            &echo_req,
+            MsgFlags::EMPTY,
+            Some(&LinuxSockAddr::Inet(Ipv4Addr::LOCALHOST, 0)),
+        )
+        .unwrap();
+    assert!(
+        sb.vfs
+            .poll_readiness(&sb.thread, &sb.fds, ping)
+            .unwrap()
+            .contains(PollEvents::IN)
+    );
+    assert_eq!(
+        sb.vfs
+            .ioctl(&sb.thread, &sb.fds, ping, FIONREAD, 0)
+            .unwrap(),
+        20
+    );
+    let (np, psrc, _) = sb
+        .net
+        .recvfrom(
+            &sb.vfs,
+            &sb.thread,
+            &sb.fds,
+            ping,
+            &mut buf,
+            MsgFlags::EMPTY,
+        )
+        .unwrap();
+    assert_eq!(np, 20);
+    assert_eq!(buf[0], 0); // Echo Reply type = 0
+    assert_eq!(u16::from_be_bytes([buf[4], buf[5]]), echo_id);
+    assert_eq!(u16::from_be_bytes([buf[6], buf[7]]), 7);
+    assert_eq!(&buf[8..20], b"ping-payload");
+    assert_eq!(
+        psrc,
+        Some(LinuxSockAddr::Inet(Ipv4Addr::LOCALHOST, echo_id))
+    );
+
+    for fd in [srv, cli, srv6, cli6, ping] {
+        sb.vfs.close(&sb.thread, &sb.fds, fd).unwrap();
+    }
+}
+
+// ===========================================================================
+// 3. AF_UNIX socketpair, pathname/abstract bind/accept4, SCM_RIGHTS + SCM_CREDENTIALS
+// ===========================================================================
+
+#[test]
+fn unix_socketpair_named_abstract_scm_rights_pin_accounting_and_credentials() {
+    let sb = TestSandbox::new(103);
+    let peer_fds = FdTable::with_default_limit(); // Second process's FdTable!
+
+    // --- 3a. Named & abstract AF_UNIX server/client ---
+    let abs_srv = sb
+        .net
+        .socket_with_creds(
+            &sb.vfs,
+            &sb.thread,
+            &sb.fds,
+            AF_UNIX as i32,
+            SOCK_STREAM,
+            0,
+            PeerCredentials::new(100, 1000, 1000),
+        )
+        .unwrap();
+    let abs_addr = LinuxSockAddr::Unix(UnixAddr::abstract_name(b"rvisor-seam-svc").unwrap());
+    sb.net
+        .bind(&sb.vfs, &sb.thread, &sb.fds, abs_srv, &abs_addr)
+        .unwrap();
+    sb.net
+        .listen_with_creds(
+            &sb.vfs,
+            &sb.thread,
+            &sb.fds,
+            abs_srv,
+            8,
+            PeerCredentials::new(100, 1000, 1000),
+        )
+        .unwrap();
+
+    let path_srv = sb
+        .net
+        .socket(
+            &sb.vfs,
+            &sb.thread,
+            &sb.fds,
+            AF_UNIX as i32,
+            SOCK_SEQPACKET,
+            0,
+        )
+        .unwrap();
+    let path_addr = LinuxSockAddr::Unix(UnixAddr::pathname(b"/run/rvisor-seam.sock").unwrap());
+    sb.net
+        .bind(&sb.vfs, &sb.thread, &sb.fds, path_srv, &path_addr)
+        .unwrap();
+    assert_eq!(
+        sb.net
+            .getsockname(&sb.vfs, &sb.thread, &sb.fds, path_srv)
+            .unwrap(),
+        path_addr
+    );
+    sb.net
+        .listen(&sb.vfs, &sb.thread, &sb.fds, path_srv, 4)
+        .unwrap();
+
+    // Client connects from peer_fds to abstract server
+    let abs_cli = sb
+        .net
+        .socket_with_creds(
+            &sb.vfs,
+            &sb.thread,
+            &peer_fds,
+            AF_UNIX as i32,
+            SOCK_STREAM | SOCK_NONBLOCK,
+            0,
+            PeerCredentials::new(200, 2000, 2000),
+        )
+        .unwrap();
+    sb.net
+        .connect_with_creds(
+            &sb.vfs,
+            &sb.thread,
+            &peer_fds,
+            abs_cli,
+            &abs_addr,
+            PeerCredentials::new(200, 2000, 2000),
+        )
+        .unwrap();
+    let (abs_acc, _) = sb
+        .net
+        .accept4(&sb.vfs, &sb.thread, &sb.fds, abs_srv, SOCK_CLOEXEC)
+        .unwrap();
+    assert_eq!(sb.fds.get_fd_flags(abs_acc).unwrap(), FD_CLOEXEC);
+
+    // Enable SO_PASSCRED on accepted server socket
+    sb.net
+        .setsockopt(
+            &sb.vfs,
+            &sb.thread,
+            &sb.fds,
+            abs_acc,
+            SOL_SOCKET,
+            16, // SO_PASSCRED
+            &1i32.to_ne_bytes(),
+        )
+        .unwrap();
+
+    // --- 3b. SCM_RIGHTS passing a real MemFs FileDescription across FdTables ---
+    let secret_fd = sb
+        .vfs
+        .open(
+            &sb.thread,
+            sb.fs_ctx,
+            &peer_fds,
+            b"/secret.txt",
+            OpenFlags::RDWR | OpenFlags::CREAT,
+            0o600,
+        )
+        .unwrap();
+    sb.vfs
+        .write(&sb.thread, &peer_fds, secret_fd, b"passed-via-scm-rights!")
+        .unwrap();
+    sb.vfs
+        .lseek(&sb.thread, &peer_fds, secret_fd, SeekFrom::Start(0))
+        .unwrap();
+
+    // Capture raw FileDescription handle to inspect `pin_counts` at every step!
+    let secret_handle = {
+        let p = peer_fds
+            .get_and_pin(&sb.thread, sb.vfs.file_table(), secret_fd)
+            .unwrap();
+        let h = p.handle();
+        sb.vfs.unpin_file(&sb.thread, p);
+        h
+    };
+    {
+        let pin = sb.thread.pin();
+        let counts = sb.vfs.file_table().pin_counts(&pin, secret_handle).unwrap();
+        assert_eq!(counts.external_pins, 1);
+        assert_eq!(counts.inflight_count, 0);
+        assert!(!counts.dead);
+    }
+
+    let sender_creds = PeerCredentials::new(200, 2000, 2000);
+    sb.net
+        .sendmsg(
+            &sb.vfs,
+            &sb.thread,
+            &peer_fds,
+            abs_cli,
+            b"take-fd",
+            None,
+            &SendMsgControl {
+                rights_fds: vec![secret_fd as i32],
+                creds: Some(sender_creds),
+            },
+            MsgFlags::EMPTY,
+            sender_creds,
+        )
+        .unwrap();
+
+    // Immediately after sendmsg: external=1, inflight=1!
+    {
+        let pin = sb.thread.pin();
+        let counts = sb.vfs.file_table().pin_counts(&pin, secret_handle).unwrap();
+        assert_eq!(counts.external_pins, 1);
+        assert_eq!(counts.inflight_count, 1);
+        assert!(!counts.dead);
+    }
+
+    // Sender closes its copy BEFORE receiver calls recvmsg!
+    // FileDescription MUST remain alive via inflight_count=1 (external=0 -> GC candidate).
+    sb.vfs.close(&sb.thread, &peer_fds, secret_fd).unwrap();
+    {
+        let pin = sb.thread.pin();
+        let counts = sb.vfs.file_table().pin_counts(&pin, secret_handle).unwrap();
+        assert_eq!(counts.external_pins, 0);
+        assert_eq!(counts.inflight_count, 1);
+        assert!(!counts.dead);
+        assert!(counts.is_gc_candidate());
+    }
+
+    // Receiver calls recvmsg with MSG_CMSG_CLOEXEC into sb.fds!
+    let mut rbuf = [0u8; 64];
+    let recv_out = sb
+        .net
+        .recvmsg(
+            &sb.vfs,
+            &sb.thread,
+            &sb.fds,
+            abs_acc,
+            &mut rbuf,
+            MsgFlags::CMSG_CLOEXEC,
+            8,
+        )
+        .unwrap();
+    assert_eq!(&rbuf[..recv_out.bytes], b"take-fd");
+    assert_eq!(recv_out.rights_fds.len(), 1);
+    assert_eq!(recv_out.creds, Some(sender_creds));
+
+    // Verify wire round-trip of received cmsgs
+    let cmsgs = recv_out.to_cmsgs();
+    let (wire_cmsg, trunc) = encode_cmsgs(&cmsgs, 128);
+    assert!(!trunc);
+    assert_eq!(decode_cmsgs(&wire_cmsg).unwrap(), cmsgs);
+
+    let rx_fd = recv_out.rights_fds[0] as u32;
+    assert_eq!(sb.fds.get_fd_flags(rx_fd).unwrap(), FD_CLOEXEC);
+
+    // Pin counts atomically transferred: external=1, inflight=0!
+    {
+        let pin = sb.thread.pin();
+        let counts = sb.vfs.file_table().pin_counts(&pin, secret_handle).unwrap();
+        assert_eq!(counts.external_pins, 1);
+        assert_eq!(counts.inflight_count, 0);
+        assert!(!counts.dead);
+    }
+
+    // Receiver reads exact bytes from the passed FileDescription!
+    let n = sb.vfs.read(&sb.thread, &sb.fds, rx_fd, &mut rbuf).unwrap();
+    assert_eq!(&rbuf[..n], b"passed-via-scm-rights!");
+
+    // Receiver closes rx_fd -> FileDescription reaches 0 refs and is cleanly released!
+    sb.vfs.close(&sb.thread, &sb.fds, rx_fd).unwrap();
+    {
+        let pin = sb.thread.pin();
+        assert!(
+            sb.vfs
+                .file_table()
+                .pin_counts(&pin, secret_handle)
+                .is_none()
+        );
+    }
+
+    // --- 3c. socketpair + unread SCM_RIGHTS dropped on socket close (ZERO leak!) ---
+    let (sp_a, sp_b) = sb
+        .net
+        .socketpair(
+            &sb.vfs,
+            &sb.thread,
+            &sb.fds,
+            AF_UNIX as i32,
+            SOCK_STREAM | SOCK_NONBLOCK,
+            0,
+        )
+        .unwrap();
+    let temp_fd = sb
+        .vfs
+        .open(
+            &sb.thread,
+            sb.fs_ctx,
+            &sb.fds,
+            b"/ephemeral.txt",
+            OpenFlags::RDWR | OpenFlags::CREAT,
+            0o644,
+        )
+        .unwrap();
+    let temp_handle = {
+        let p = sb
+            .fds
+            .get_and_pin(&sb.thread, sb.vfs.file_table(), temp_fd)
+            .unwrap();
+        let h = p.handle();
+        sb.vfs.unpin_file(&sb.thread, p);
+        h
+    };
+    sb.net
+        .sendmsg(
+            &sb.vfs,
+            &sb.thread,
+            &sb.fds,
+            sp_a,
+            b"unread",
+            None,
+            &SendMsgControl {
+                rights_fds: vec![temp_fd as i32],
+                creds: None,
+            },
+            MsgFlags::EMPTY,
+            PeerCredentials::default(),
+        )
+        .unwrap();
+    // Close sender's copy of temp_fd -> only held in-flight in sp_b's recv_queue!
+    sb.vfs.close(&sb.thread, &sb.fds, temp_fd).unwrap();
+    {
+        let pin = sb.thread.pin();
+        let c = sb.vfs.file_table().pin_counts(&pin, temp_handle).unwrap();
+        assert_eq!(c.external_pins, 0);
+        assert_eq!(c.inflight_count, 1);
+    }
+    // Close sp_b WITHOUT reading -> FileOps::release MUST release temp_handle!
+    sb.vfs.close(&sb.thread, &sb.fds, sp_b).unwrap();
+    {
+        let pin = sb.thread.pin();
+        assert!(sb.vfs.file_table().pin_counts(&pin, temp_handle).is_none());
+    }
+
+    // --- 3d. Passing an AF_UNIX socket FD via SCM_RIGHTS + MSG_CTRUNC zero-leak check ---
+    let (carrier_a, carrier_b) = sb
+        .net
+        .socketpair(&sb.vfs, &sb.thread, &sb.fds, AF_UNIX as i32, SOCK_STREAM, 0)
+        .unwrap();
+    let (inner_a, inner_b) = sb
+        .net
+        .socketpair(&sb.vfs, &sb.thread, &sb.fds, AF_UNIX as i32, SOCK_STREAM, 0)
+        .unwrap();
+    let trunc_fd = sb
+        .vfs
+        .open(
+            &sb.thread,
+            sb.fs_ctx,
+            &sb.fds,
+            b"/truncated.txt",
+            OpenFlags::RDWR | OpenFlags::CREAT,
+            0o644,
+        )
+        .unwrap();
+    let trunc_handle = {
+        let p = sb
+            .fds
+            .get_and_pin(&sb.thread, sb.vfs.file_table(), trunc_fd)
+            .unwrap();
+        let h = p.handle();
+        sb.vfs.unpin_file(&sb.thread, p);
+        h
+    };
+    sb.net
+        .sendmsg(
+            &sb.vfs,
+            &sb.thread,
+            &sb.fds,
+            carrier_a,
+            b"two-fds",
+            None,
+            &SendMsgControl {
+                rights_fds: vec![inner_b as i32, trunc_fd as i32],
+                creds: None,
+            },
+            MsgFlags::EMPTY,
+            PeerCredentials::default(),
+        )
+        .unwrap();
+    // Close sender's original copies before recvmsg!
+    sb.vfs.close(&sb.thread, &sb.fds, inner_b).unwrap();
+    sb.vfs.close(&sb.thread, &sb.fds, trunc_fd).unwrap();
+
+    // Receive with max_rights = 1: receives inner_b, truncates trunc_fd with MSG_CTRUNC & releases it!
+    let rx_trunc = sb
+        .net
+        .recvmsg(
+            &sb.vfs,
+            &sb.thread,
+            &sb.fds,
+            carrier_b,
+            &mut rbuf,
+            MsgFlags::EMPTY,
+            1,
+        )
+        .unwrap();
+    assert_eq!(&rbuf[..rx_trunc.bytes], b"two-fds");
+    assert!(rx_trunc.flags.contains(MsgFlags::CTRUNC));
+    assert_eq!(rx_trunc.rights_fds.len(), 1);
+    {
+        let pin = sb.thread.pin();
+        assert!(sb.vfs.file_table().pin_counts(&pin, trunc_handle).is_none());
+    }
+    let rx_inner_b = rx_trunc.rights_fds[0] as u32;
+    sb.vfs
+        .write(&sb.thread, &sb.fds, inner_a, b"across-passed-unix")
+        .unwrap();
+    let n = sb
+        .vfs
+        .read(&sb.thread, &sb.fds, rx_inner_b, &mut rbuf)
+        .unwrap();
+    assert_eq!(&rbuf[..n], b"across-passed-unix");
+
+    sb.vfs.close(&sb.thread, &sb.fds, rx_inner_b).unwrap();
+    sb.vfs.close(&sb.thread, &sb.fds, inner_a).unwrap();
+    sb.vfs.close(&sb.thread, &sb.fds, carrier_a).unwrap();
+    sb.vfs.close(&sb.thread, &sb.fds, carrier_b).unwrap();
+
+    // Close all remaining Unix sockets cleanly
+    sb.vfs.close(&sb.thread, &sb.fds, sp_a).unwrap();
+    sb.vfs.close(&sb.thread, &peer_fds, abs_cli).unwrap();
+    sb.vfs.close(&sb.thread, &sb.fds, abs_acc).unwrap();
+    sb.vfs.close(&sb.thread, &sb.fds, abs_srv).unwrap();
+    sb.vfs.close(&sb.thread, &sb.fds, path_srv).unwrap();
+    assert_eq!(sb.net.unix().live_count(), 0);
+}
+
+// ===========================================================================
+// 4. AF_NETLINK (NETLINK_ROUTE) & SIOCGIF* interface ioctls
+// ===========================================================================
+
+fn build_rtnetlink_dump_req(msg_type: u16, seq: u32, family: u8) -> Vec<u8> {
+    // 16-byte nlmsghdr + 16-byte rtgenmsg/ifinfomsg minimal payload (32 bytes total).
+    let mut req = vec![0u8; 32];
+    let hdr = NlMsgHeader {
+        nlmsg_len: 32,
+        nlmsg_type: msg_type,
+        nlmsg_flags: NLM_F_REQUEST | NLM_F_DUMP,
+        nlmsg_seq: seq,
+        nlmsg_pid: 0,
+    };
+    req[0..16].copy_from_slice(&hdr.to_bytes());
+    req[16] = family;
+    req
+}
+
+#[test]
+fn netlink_route_queries_and_ifreq_ioctls_through_vfs() {
+    let sb = TestSandbox::new(104);
+
+    let nl_fd = sb
+        .net
+        .socket(
+            &sb.vfs,
+            &sb.thread,
+            &sb.fds,
+            AF_NETLINK as i32,
+            SOCK_DGRAM | SOCK_CLOEXEC,
+            NETLINK_ROUTE,
+        )
+        .unwrap();
+    assert_eq!(sb.net.live_netlink_count(), 1);
+    assert_eq!(
+        sb.vfs.fstat(&sb.thread, &sb.fds, nl_fd).unwrap().mode & S_IFMT,
+        S_IFSOCK
+    );
+
+    sb.net
+        .bind(
+            &sb.vfs,
+            &sb.thread,
+            &sb.fds,
+            nl_fd,
+            &LinuxSockAddr::Netlink { pid: 0, groups: 0 },
+        )
+        .unwrap();
+    let LinuxSockAddr::Netlink { pid, groups } = sb
+        .net
+        .getsockname(&sb.vfs, &sb.thread, &sb.fds, nl_fd)
+        .unwrap()
+    else {
+        panic!("expected AF_NETLINK");
+    };
+    assert_ne!(pid, 0);
+    assert_eq!(groups, 0);
+    assert_eq!(
+        sb.net
+            .getpeername(&sb.vfs, &sb.thread, &sb.fds, nl_fd)
+            .unwrap(),
+        LinuxSockAddr::Netlink { pid: 0, groups: 0 }
+    );
+
+    let kernel_nl = LinuxSockAddr::Netlink { pid: 0, groups: 0 };
+    for (req_type, expected_reply, seq) in [
+        (RTM_GETLINK, RTM_NEWLINK, 1),
+        (RTM_GETADDR, RTM_NEWADDR, 2),
+        (RTM_GETROUTE, RTM_NEWROUTE, 3),
+    ] {
+        let req = build_rtnetlink_dump_req(req_type, seq, 0);
+        assert_eq!(
+            sb.net
+                .sendto(
+                    &sb.vfs,
+                    &sb.thread,
+                    &sb.fds,
+                    nl_fd,
+                    &req,
+                    MsgFlags::EMPTY,
+                    Some(&kernel_nl),
+                )
+                .unwrap(),
+            req.len()
+        );
+        assert!(
+            sb.vfs
+                .poll_readiness(&sb.thread, &sb.fds, nl_fd)
+                .unwrap()
+                .contains(PollEvents::IN)
+        );
+        assert!(
+            sb.vfs
+                .ioctl(&sb.thread, &sb.fds, nl_fd, FIONREAD, 0)
+                .unwrap()
+                > 0
+        );
+
+        let mut saw_expected = false;
+        let mut saw_done = false;
+        let mut buf = vec![0u8; 4096];
+        while !saw_done {
+            let (n, src, _) = sb
+                .net
+                .recvfrom(
+                    &sb.vfs,
+                    &sb.thread,
+                    &sb.fds,
+                    nl_fd,
+                    &mut buf,
+                    MsgFlags::EMPTY,
+                )
+                .unwrap();
+            assert_eq!(src, Some(kernel_nl.clone()));
+            for msg in parse_netlink_messages(&buf[..n]).unwrap() {
+                if msg.header.nlmsg_type == expected_reply {
+                    saw_expected = true;
+                }
+                if msg.header.nlmsg_type == NLMSG_DONE {
+                    saw_done = true;
+                }
+            }
+        }
+        assert!(
+            saw_expected,
+            "expected reply type {expected_reply} for request {req_type}"
+        );
+    }
+
+    // Verify Vfs::write / Vfs::read also works directly on AF_NETLINK
+    let req = build_rtnetlink_dump_req(RTM_GETLINK, 99, 0);
+    assert_eq!(
+        sb.vfs.write(&sb.thread, &sb.fds, nl_fd, &req).unwrap(),
+        req.len()
+    );
+    let mut rbuf = vec![0u8; 4096];
+    let n = sb.vfs.read(&sb.thread, &sb.fds, nl_fd, &mut rbuf).unwrap();
+    assert!(n >= 16);
+
+    sb.vfs.close(&sb.thread, &sb.fds, nl_fd).unwrap();
+    assert_eq!(sb.net.live_netlink_count(), 0);
+
+    // Verify SIOCGIF* interface ioctls on lo and eth0
+    let make_ifreq = |name: &str| {
+        let mut ifr = [0u8; IFREQ_LEN];
+        ifr[..name.len()].copy_from_slice(name.as_bytes());
+        ifr
+    };
+
+    let mut ifr_lo = make_ifreq("lo");
+    sb.net
+        .socket_ifreq_ioctl(SIOCGIFINDEX, &mut ifr_lo)
+        .unwrap();
+    assert_eq!(
+        i32::from_le_bytes(ifr_lo[16..20].try_into().unwrap()) as u32,
+        LO_IFINDEX
+    );
+    sb.net
+        .socket_ifreq_ioctl(SIOCGIFFLAGS, &mut ifr_lo)
+        .unwrap();
+    let lo_flags = u16::from_le_bytes([ifr_lo[16], ifr_lo[17]]) as u32;
+    assert_ne!(lo_flags & IFF_UP, 0);
+    assert_ne!(lo_flags & IFF_LOOPBACK, 0);
+    sb.net.socket_ifreq_ioctl(SIOCGIFADDR, &mut ifr_lo).unwrap();
+    assert_eq!(
+        decode_sockaddr(&ifr_lo[16..32]).unwrap(),
+        LinuxSockAddr::Inet(Ipv4Addr::LOCALHOST, 0)
+    );
+    sb.net
+        .socket_ifreq_ioctl(SIOCGIFNETMASK, &mut ifr_lo)
+        .unwrap();
+    assert_eq!(
+        decode_sockaddr(&ifr_lo[16..32]).unwrap(),
+        LinuxSockAddr::Inet(Ipv4Addr::new(255, 0, 0, 0), 0)
+    );
+
+    let mut ifr_eth0 = make_ifreq("eth0");
+    sb.net
+        .socket_ifreq_ioctl(SIOCGIFINDEX, &mut ifr_eth0)
+        .unwrap();
+    assert_eq!(
+        i32::from_le_bytes(ifr_eth0[16..20].try_into().unwrap()) as u32,
+        ETH0_IFINDEX
+    );
+    sb.net
+        .socket_ifreq_ioctl(SIOCGIFMTU, &mut ifr_eth0)
+        .unwrap();
+    assert_eq!(
+        i32::from_le_bytes(ifr_eth0[16..20].try_into().unwrap()),
+        1500
+    );
+    sb.net
+        .socket_ifreq_ioctl(SIOCGIFHWADDR, &mut ifr_eth0)
+        .unwrap();
+    assert_eq!(&ifr_eth0[18..24], &sb.net.stack().identity().mac);
+
+    let mut ifr_bad = make_ifreq("doesnotexist0");
+    assert_eq!(
+        sb.net.socket_ifreq_ioctl(SIOCGIFINDEX, &mut ifr_bad),
+        Err(Errno::ENODEV)
+    );
+}
+
+// ===========================================================================
+// 5. ReadinessListener wakes on RX, peer close, NIC TX/RX, and on_clone
+// ===========================================================================
+
+struct LockSafeRecordingListener {
+    events: Mutex<Vec<PollEvents>>,
+    reenter_net: Arc<NetSubsystem>,
+}
+
+impl LockSafeRecordingListener {
+    fn new(net: Arc<NetSubsystem>) -> Arc<Self> {
+        Arc::new(Self {
+            events: Mutex::new(Vec::new()),
+            reenter_net: net,
+        })
+    }
+
+    fn take(&self) -> Vec<PollEvents> {
+        core::mem::take(&mut *self.events.lock().unwrap())
+    }
+}
+
+impl ReadinessListener for LockSafeRecordingListener {
+    fn on_ready(&self, events: PollEvents) {
+        // Prove ZERO kernel locks are held during callback delivery!
+        assert_eq!(
+            held_lock_count(),
+            0,
+            "ReadinessListener::on_ready called while holding kernel locks"
+        );
+        // Re-enter NetSubsystem / NetStack inside on_ready — would deadlock if any lock were held!
+        let _ = self.reenter_net.stack().sandbox_epoch();
+        let _ = self.reenter_net.stack().has_pending_tx();
+        let _ = self.reenter_net.unix().live_count();
+        self.events.lock().unwrap().push(events);
+    }
+}
+
+#[test]
+fn readiness_listeners_fire_outside_locks_on_rx_close_nic_and_on_clone() {
+    let sb = TestSandbox::new(105);
+
+    // Verify tx_waker fires outside locks on external outbound traffic
+    let tx_wakes = Arc::new(AtomicUsize::new(0));
+    let tx_wakes_cb = Arc::clone(&tx_wakes);
+    sb.net.set_tx_waker(Some(Arc::new(move || {
+        assert_eq!(held_lock_count(), 0);
+        tx_wakes_cb.fetch_add(1, Ordering::AcqRel);
+    })));
+
+    // External connect emits SYN to tx_queue -> wakes tx_waker -> returns EINPROGRESS
+    let ext_cli = sb
+        .net
+        .socket(
+            &sb.vfs,
+            &sb.thread,
+            &sb.fds,
+            AF_INET as i32,
+            SOCK_STREAM | SOCK_NONBLOCK,
+            0,
+        )
+        .unwrap();
+    assert_eq!(
+        sb.net.connect(
+            &sb.vfs,
+            &sb.thread,
+            &sb.fds,
+            ext_cli,
+            &LinuxSockAddr::Inet(Ipv4Addr::new(198, 51, 100, 10), 80),
+        ),
+        Err(net_errno::EINPROGRESS)
+    );
+    assert!(tx_wakes.load(Ordering::Acquire) >= 1);
+    let mut tx_sink = VecTxSink::new();
+    assert_eq!(sb.net.drain_nic_tx(&mut tx_sink), 1);
+    assert_eq!(tx_sink.len(), 1);
+    sb.vfs.close(&sb.thread, &sb.fds, ext_cli).unwrap();
+
+    // --- Loopback TCP RX, peer close, and on_clone listener verification ---
+    let srv = sb
+        .net
+        .socket(&sb.vfs, &sb.thread, &sb.fds, AF_INET as i32, SOCK_STREAM, 0)
+        .unwrap();
+    sb.net
+        .bind(
+            &sb.vfs,
+            &sb.thread,
+            &sb.fds,
+            srv,
+            &LinuxSockAddr::Inet(Ipv4Addr::LOCALHOST, 0),
+        )
+        .unwrap();
+    let LinuxSockAddr::Inet(_, port) = sb
+        .net
+        .getsockname(&sb.vfs, &sb.thread, &sb.fds, srv)
+        .unwrap()
+    else {
+        panic!("expected AF_INET");
+    };
+    sb.net
+        .listen(&sb.vfs, &sb.thread, &sb.fds, srv, 16)
+        .unwrap();
+
+    let srv_listener = LockSafeRecordingListener::new(Arc::clone(&sb.net));
+    let srv_tok = sb
+        .vfs
+        .register_waiter(
+            &sb.thread,
+            &sb.fds,
+            srv,
+            Arc::clone(&srv_listener) as Arc<dyn ReadinessListener>,
+        )
+        .unwrap();
+
+    // Register client waiter BEFORE connect() to test promoted Control(id) token aliasing!
+    let cli = sb
+        .net
+        .socket(&sb.vfs, &sb.thread, &sb.fds, AF_INET as i32, SOCK_STREAM, 0)
+        .unwrap();
+    let cli_listener = LockSafeRecordingListener::new(Arc::clone(&sb.net));
+    let _cli_tok = sb
+        .vfs
+        .register_waiter(
+            &sb.thread,
+            &sb.fds,
+            cli,
+            Arc::clone(&cli_listener) as Arc<dyn ReadinessListener>,
+        )
+        .unwrap();
+
+    sb.net
+        .connect(
+            &sb.vfs,
+            &sb.thread,
+            &sb.fds,
+            cli,
+            &LinuxSockAddr::Inet(Ipv4Addr::LOCALHOST, port),
+        )
+        .unwrap();
+
+    // Listener received POLLIN for incoming connection!
+    assert!(
+        srv_listener
+            .take()
+            .iter()
+            .any(|e| e.contains(PollEvents::IN))
+    );
+    let _ = cli_listener.take();
+
+    let (acc, _) = sb
+        .net
+        .accept4(&sb.vfs, &sb.thread, &sb.fds, srv, 0)
+        .unwrap();
+    let acc_listener = LockSafeRecordingListener::new(Arc::clone(&sb.net));
+    let _acc_tok = sb
+        .vfs
+        .register_waiter(
+            &sb.thread,
+            &sb.fds,
+            acc,
+            Arc::clone(&acc_listener) as Arc<dyn ReadinessListener>,
+        )
+        .unwrap();
+
+    // Data from client -> server fires POLLIN on acc_listener!
+    sb.vfs
+        .write(&sb.thread, &sb.fds, cli, b"wake-server")
+        .unwrap();
+    assert!(
+        acc_listener
+            .take()
+            .iter()
+            .any(|e| e.contains(PollEvents::IN))
+    );
+
+    // Data from server -> client fires POLLIN on cli_listener (via promoted_tokens alias)!
+    sb.vfs
+        .write(&sb.thread, &sb.fds, acc, b"wake-client")
+        .unwrap();
+    assert!(
+        cli_listener
+            .take()
+            .iter()
+            .any(|e| e.contains(PollEvents::IN))
+    );
+
+    // Second connection to verify peer close delivers POLLRDHUP / POLLIN wake!
+    let cli2 = sb
+        .net
+        .socket(&sb.vfs, &sb.thread, &sb.fds, AF_INET as i32, SOCK_STREAM, 0)
+        .unwrap();
+    sb.net
+        .connect(
+            &sb.vfs,
+            &sb.thread,
+            &sb.fds,
+            cli2,
+            &LinuxSockAddr::Inet(Ipv4Addr::LOCALHOST, port),
+        )
+        .unwrap();
+    let (acc2, _) = sb
+        .net
+        .accept4(&sb.vfs, &sb.thread, &sb.fds, srv, 0)
+        .unwrap();
+    let acc2_listener = LockSafeRecordingListener::new(Arc::clone(&sb.net));
+    let _ = sb
+        .vfs
+        .register_waiter(
+            &sb.thread,
+            &sb.fds,
+            acc2,
+            Arc::clone(&acc2_listener) as Arc<dyn ReadinessListener>,
+        )
+        .unwrap();
+    sb.vfs.close(&sb.thread, &sb.fds, cli2).unwrap();
+    let close_events = acc2_listener.take();
+    assert!(
+        close_events
+            .iter()
+            .any(|e| e.contains(PollEvents::IN) || e.contains(PollEvents::RDHUP)),
+        "expected peer close readiness wake, got {close_events:?}"
+    );
+    sb.vfs.close(&sb.thread, &sb.fds, acc2).unwrap();
+
+    // Unregister srv_listener and verify it stops firing
+    sb.vfs
+        .unregister_waiter(&sb.thread, &sb.fds, srv, srv_tok)
+        .unwrap();
+    let _ = srv_listener.take();
+
+    // --- NetSubsystem::on_clone fires EPOLLERR | EPOLLHUP strictly outside locks! ---
+    let _ = cli_listener.take();
+    let _ = acc_listener.take();
+    let reset_count = sb.net.on_clone(SandboxId::new(1, 999));
+    assert!(reset_count >= 2);
+
+    let cli_clone_ev = cli_listener.take();
+    assert!(
+        cli_clone_ev
+            .iter()
+            .any(|e| e.contains(PollEvents::ERR | PollEvents::HUP)),
+        "promoted client listener must receive EPOLLERR | EPOLLHUP on clone, got {cli_clone_ev:?}"
+    );
+    let acc_clone_ev = acc_listener.take();
+    assert!(
+        acc_clone_ev
+            .iter()
+            .any(|e| e.contains(PollEvents::ERR | PollEvents::HUP)),
+        "accepted server listener must receive EPOLLERR | EPOLLHUP on clone, got {acc_clone_ev:?}"
+    );
+
+    // Listening socket survived clone intact and can still accept new connections!
+    let post_clone_cli = sb
+        .net
+        .socket(&sb.vfs, &sb.thread, &sb.fds, AF_INET as i32, SOCK_STREAM, 0)
+        .unwrap();
+    sb.net
+        .connect(
+            &sb.vfs,
+            &sb.thread,
+            &sb.fds,
+            post_clone_cli,
+            &LinuxSockAddr::Inet(Ipv4Addr::LOCALHOST, port),
+        )
+        .unwrap();
+    let (post_clone_acc, _) = sb
+        .net
+        .accept4(&sb.vfs, &sb.thread, &sb.fds, srv, 0)
+        .unwrap();
+    assert!(srv_listener.take().is_empty()); // unregistered earlier!
+
+    for fd in [cli, acc, post_clone_cli, post_clone_acc, srv] {
+        sb.vfs.close(&sb.thread, &sb.fds, fd).unwrap();
+    }
+}
+
+// ===========================================================================
+// 6. /proc/net/* and /proc/sys/net/* read & write via real Vfs::open/read/write
+// ===========================================================================
+
+#[test]
+fn proc_net_and_proc_sys_net_attr_files_through_vfs() {
+    let sb = TestSandbox::new(106);
+    let (_proc_net, _proc_sys_net) = sb
+        .net
+        .mount_proc_net(&sb.vfs, &sb.thread, sb.fs_ctx)
+        .unwrap();
+
+    // Create live IPv4 TCP listener, IPv6 TCP listener, IPv4 UDP, IPv6 UDP, and Unix sockets
+    let tcp4 = sb
+        .net
+        .socket(&sb.vfs, &sb.thread, &sb.fds, AF_INET as i32, SOCK_STREAM, 0)
+        .unwrap();
+    sb.net
+        .bind(
+            &sb.vfs,
+            &sb.thread,
+            &sb.fds,
+            tcp4,
+            &LinuxSockAddr::Inet(Ipv4Addr::LOCALHOST, 8081),
+        )
+        .unwrap();
+    sb.net
+        .listen(&sb.vfs, &sb.thread, &sb.fds, tcp4, 8)
+        .unwrap();
+
+    let tcp6 = sb
+        .net
+        .socket(
+            &sb.vfs,
+            &sb.thread,
+            &sb.fds,
+            AF_INET6 as i32,
+            SOCK_STREAM,
+            0,
+        )
+        .unwrap();
+    sb.net
+        .bind(
+            &sb.vfs,
+            &sb.thread,
+            &sb.fds,
+            tcp6,
+            &LinuxSockAddr::Inet6(Ipv6Addr::LOCALHOST, 8086, 0, 0),
+        )
+        .unwrap();
+    sb.net
+        .listen(&sb.vfs, &sb.thread, &sb.fds, tcp6, 8)
+        .unwrap();
+
+    let udp4 = sb
+        .net
+        .socket(&sb.vfs, &sb.thread, &sb.fds, AF_INET as i32, SOCK_DGRAM, 0)
+        .unwrap();
+    sb.net
+        .bind(
+            &sb.vfs,
+            &sb.thread,
+            &sb.fds,
+            udp4,
+            &LinuxSockAddr::Inet(Ipv4Addr::LOCALHOST, 5353),
+        )
+        .unwrap();
+
+    let udp6 = sb
+        .net
+        .socket(&sb.vfs, &sb.thread, &sb.fds, AF_INET6 as i32, SOCK_DGRAM, 0)
+        .unwrap();
+    sb.net
+        .bind(
+            &sb.vfs,
+            &sb.thread,
+            &sb.fds,
+            udp6,
+            &LinuxSockAddr::Inet6(Ipv6Addr::LOCALHOST, 5354, 0, 0),
+        )
+        .unwrap();
+
+    let ux_path = sb
+        .net
+        .socket(&sb.vfs, &sb.thread, &sb.fds, AF_UNIX as i32, SOCK_STREAM, 0)
+        .unwrap();
+    sb.net
+        .bind(
+            &sb.vfs,
+            &sb.thread,
+            &sb.fds,
+            ux_path,
+            &LinuxSockAddr::Unix(UnixAddr::pathname(b"/tmp/proc-test.sock").unwrap()),
+        )
+        .unwrap();
+    sb.net
+        .listen(&sb.vfs, &sb.thread, &sb.fds, ux_path, 4)
+        .unwrap();
+
+    let ux_abs = sb
+        .net
+        .socket(&sb.vfs, &sb.thread, &sb.fds, AF_UNIX as i32, SOCK_DGRAM, 0)
+        .unwrap();
+    sb.net
+        .bind(
+            &sb.vfs,
+            &sb.thread,
+            &sb.fds,
+            ux_abs,
+            &LinuxSockAddr::Unix(UnixAddr::abstract_name(b"proc-abs").unwrap()),
+        )
+        .unwrap();
+
+    // Read all 7 /proc/net/* files through real Vfs!
+    let proc_tcp = read_all_path(&sb, b"/proc/net/tcp");
+    assert!(proc_tcp.contains("local_address"));
+    assert!(proc_tcp.contains(":1F91")); // 8081 == 0x1F91
+
+    let proc_tcp6 = read_all_path(&sb, b"/proc/net/tcp6");
+    assert!(proc_tcp6.contains("remote_address"));
+    assert!(proc_tcp6.contains(":1F96")); // 8086 == 0x1F96
+
+    let proc_udp = read_all_path(&sb, b"/proc/net/udp");
+    assert!(proc_udp.contains(":14E9")); // 5353 == 0x14E9
+
+    let proc_udp6 = read_all_path(&sb, b"/proc/net/udp6");
+    assert!(proc_udp6.contains(":14EA")); // 5354 == 0x14EA
+
+    let proc_unix = read_all_path(&sb, b"/proc/net/unix");
+    assert!(proc_unix.contains("Num       RefCount Protocol Flags"));
+    assert!(proc_unix.contains("/tmp/proc-test.sock"));
+    assert!(proc_unix.contains("@proc-abs"));
+
+    let proc_dev = read_all_path(&sb, b"/proc/net/dev");
+    assert!(proc_dev.contains("lo:"));
+    assert!(proc_dev.contains("eth0:"));
+
+    let proc_route = read_all_path(&sb, b"/proc/net/route");
+    assert!(proc_route.contains("Iface\tDestination"));
+    assert!(proc_route.contains("eth0"));
+
+    // Writing to read-only /proc/net/tcp fails with EACCES
+    let ro_fd = sb
+        .vfs
+        .open(
+            &sb.thread,
+            sb.fs_ctx,
+            &sb.fds,
+            b"/proc/net/tcp",
+            OpenFlags::RDWR,
+            0,
+        )
+        .unwrap();
+    assert_eq!(
+        sb.vfs.write(&sb.thread, &sb.fds, ro_fd, b"nope"),
+        Err(Errno::EACCES)
+    );
+    sb.vfs.close(&sb.thread, &sb.fds, ro_fd).unwrap();
+
+    // Read, write, lseek(0), and re-read EVERY required /proc/sys/net/* sysctl!
+    let sysctl_updates: &[(&[u8], &[u8], &str)] = &[
+        (b"/proc/sys/net/core/rmem_max", b"8388608\n", "8388608\n"),
+        (b"/proc/sys/net/core/wmem_max", b"8388608\n", "8388608\n"),
+        (b"/proc/sys/net/core/somaxconn", b"2048\n", "2048\n"),
+        (
+            b"/proc/sys/net/ipv4/ip_local_port_range",
+            b"20000 50000\n",
+            "20000\t50000\n",
+        ),
+        (
+            b"/proc/sys/net/ipv4/tcp_congestion_control",
+            b"reno\n",
+            "reno\n",
+        ),
+        (
+            b"/proc/sys/net/ipv4/tcp_rmem",
+            b"4096 65536 2097152\n",
+            "4096\t65536\t2097152\n",
+        ),
+        (
+            b"/proc/sys/net/ipv4/tcp_wmem",
+            b"4096 32768 2097152\n",
+            "4096\t32768\t2097152\n",
+        ),
+        (b"/proc/sys/net/ipv4/tcp_timestamps", b"0\n", "0\n"),
+        (b"/proc/sys/net/ipv4/tcp_sack", b"0\n", "0\n"),
+        (b"/proc/sys/net/ipv4/tcp_window_scaling", b"0\n", "0\n"),
+        (b"/proc/sys/net/ipv4/tcp_ecn", b"2\n", "2\n"),
+    ];
+
+    for &(path, new_val, expected) in sysctl_updates {
+        let fd = sb
+            .vfs
+            .open(&sb.thread, sb.fs_ctx, &sb.fds, path, OpenFlags::RDWR, 0)
+            .unwrap();
+        let mut initial = [0u8; 128];
+        let n0 = sb.vfs.read(&sb.thread, &sb.fds, fd, &mut initial).unwrap();
+        assert!(n0 > 0);
+
+        assert_eq!(
+            sb.vfs.write(&sb.thread, &sb.fds, fd, new_val).unwrap(),
+            new_val.len()
+        );
+        // FreshOnOffsetZero: seeking back to 0 regenerates the updated sysctl value!
+        sb.vfs
+            .lseek(&sb.thread, &sb.fds, fd, SeekFrom::Start(0))
+            .unwrap();
+        let mut updated = [0u8; 128];
+        let n1 = sb.vfs.read(&sb.thread, &sb.fds, fd, &mut updated).unwrap();
+        assert_eq!(
+            core::str::from_utf8(&updated[..n1]).unwrap(),
+            expected,
+            "mismatch for {}",
+            String::from_utf8_lossy(path)
+        );
+        sb.vfs.close(&sb.thread, &sb.fds, fd).unwrap();
+    }
+
+    // Invalid sysctl writes return EINVAL / ENOENT
+    let ecn_fd = sb
+        .vfs
+        .open(
+            &sb.thread,
+            sb.fs_ctx,
+            &sb.fds,
+            b"/proc/sys/net/ipv4/tcp_ecn",
+            OpenFlags::WRONLY,
+            0,
+        )
+        .unwrap();
+    assert_eq!(
+        sb.vfs.write(&sb.thread, &sb.fds, ecn_fd, b"99\n"),
+        Err(Errno::EINVAL)
+    );
+    sb.vfs.close(&sb.thread, &sb.fds, ecn_fd).unwrap();
+
+    for fd in [tcp4, tcp6, udp4, udp6, ux_path, ux_abs] {
+        sb.vfs.close(&sb.thread, &sb.fds, fd).unwrap();
+    }
+}
+
+// ===========================================================================
+// 7. Comprehensive sockabi binary wire round-trip & edge-case tests
+// ===========================================================================
+
+#[test]
+fn sockabi_codecs_truncation_alignment_and_bounds() {
+    // Errno lossless conversion across standard & socket errnos
+    for e in [
+        Errno::EPERM,
+        Errno::EBADF,
+        Errno::EAGAIN,
+        Errno::EINVAL,
+        net_errno::ENOTSOCK,
+        net_errno::EADDRINUSE,
+        net_errno::ECONNRESET,
+        net_errno::EISCONN,
+        net_errno::ENOTCONN,
+        net_errno::EINPROGRESS,
+    ] {
+        let abi = net_errno_to_abi(e);
+        assert_eq!(abi_errno_to_net(abi), e);
+    }
+
+    // SOCK_NONBLOCK / SOCK_CLOEXEC extraction
+    let dt = decode_sock_type(SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC).unwrap();
+    assert_eq!(dt.sock_type, SOCK_DGRAM);
+    assert!(dt.nonblock && dt.cloexec);
+    assert_eq!(decode_accept4_flags(SOCK_NONBLOCK), Ok((true, false)));
+    assert_eq!(decode_accept4_flags(0x10), Err(Errno::EINVAL));
+
+    // sockaddr_in / sockaddr_in6 / sockaddr_un / sockaddr_nl round-trips & truncation
+    let addrs = vec![
+        LinuxSockAddr::Unspec,
+        LinuxSockAddr::Inet(Ipv4Addr::new(192, 0, 2, 55), 54321),
+        LinuxSockAddr::Inet6(
+            Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0x42),
+            8443,
+            0x000a_bcde,
+            7,
+        ),
+        LinuxSockAddr::Unix(UnixAddr::Unbound),
+        LinuxSockAddr::Unix(UnixAddr::pathname(b"/var/run/docker.sock").unwrap()),
+        LinuxSockAddr::Unix(UnixAddr::abstract_name(b"abs\0with\0nuls").unwrap()),
+        LinuxSockAddr::Netlink {
+            pid: 9999,
+            groups: 0x0000_00ff,
+        },
+    ];
+    for addr in &addrs {
+        let (full, full_len) = encode_sockaddr(addr, 256);
+        assert_eq!(full.len(), full_len as usize);
+        assert_eq!(decode_sockaddr(&full).unwrap(), *addr);
+
+        // Truncated to 2 bytes still returns exact untruncated socklen_t!
+        let (trunc, reported_len) = encode_sockaddr(addr, 2);
+        assert_eq!(trunc.len(), 2);
+        assert_eq!(reported_len, full_len);
+    }
+
+    // Invalid sockaddr inputs
+    assert_eq!(decode_sockaddr(&[2]), Err(Errno::EINVAL));
+    assert_eq!(decode_sockaddr(&[2, 0, 0, 0]), Err(Errno::EINVAL)); // too short for AF_INET
+    assert_eq!(
+        decode_sockaddr(&[10, 0, 0, 0, 0, 0, 0, 0]),
+        Err(Errno::EINVAL)
+    ); // too short for AF_INET6
+    assert_eq!(
+        decode_sockaddr(&[99, 0, 0, 0]),
+        Err(net_errno::EAFNOSUPPORT)
+    );
+
+    // LinuxIovec (16 B) & LinuxMsgHdr (56 B)
+    let iov = LinuxIovec {
+        iov_base: 0xdead_beef_cafe_0000,
+        iov_len: 16384,
+    };
+    assert_eq!(iov.encode().len(), 16);
+    assert_eq!(LinuxIovec::decode(&iov.encode()).unwrap(), iov);
+
+    let mh = LinuxMsgHdr {
+        msg_name: 0x1000_0000,
+        msg_namelen: 28,
+        msg_iov: 0x2000_0000,
+        msg_iovlen: 4,
+        msg_control: 0x3000_0000,
+        msg_controllen: 128,
+        msg_flags: MsgFlags::CTRUNC.bits(),
+    };
+    let enc_mh = mh.encode();
+    assert_eq!(enc_mh.len(), 56);
+    assert_eq!(LinuxMsgHdr::decode(&enc_mh).unwrap(), mh);
+
+    // cmsghdr alignment & SCM_RIGHTS cap (253 allowed, 254 rejected!)
+    assert_eq!(cmsg_align(1), 8);
+    assert_eq!(cmsg_align(16), 16);
+    assert_eq!(cmsg_align(20), 24);
+    assert_eq!(cmsg_space(12), 32);
+    assert_eq!(max_rights_for_cmsg_buf(CMSG_HDR_LEN + 12, false), 3);
+    assert_eq!(max_rights_for_cmsg_buf(32 + CMSG_HDR_LEN + 8, true), 2);
+
+    let max_fds: Vec<i32> = (0..SCM_MAX_FD as i32).collect();
+    let (buf_253, trunc_253) = encode_cmsgs(&[LinuxCmsg::Rights(max_fds.clone())], 4096);
+    assert!(!trunc_253);
+    assert_eq!(
+        decode_cmsgs(&buf_253).unwrap(),
+        vec![LinuxCmsg::Rights(max_fds)]
+    );
+
+    // 254 FDs rejected with EINVAL on decode!
+    let too_many_fds: Vec<i32> = (0..=(SCM_MAX_FD as i32)).collect();
+    let (buf_254, _) = encode_cmsgs(&[LinuxCmsg::Rights(too_many_fds)], 4096);
+    assert_eq!(decode_cmsgs(&buf_254), Err(Errno::EINVAL));
+
+    // Combined SCM_CREDENTIALS + SCM_RIGHTS round-trip
+    let creds = PeerCredentials::new(42, 1001, 1002);
+    let combo = vec![LinuxCmsg::Credentials(creds), LinuxCmsg::Rights(vec![5, 9])];
+    let (wire, was_trunc) = encode_cmsgs(&combo, 128);
+    assert!(!was_trunc);
+    assert_eq!(decode_cmsgs(&wire).unwrap(), combo);
+
+    // Clock override smoke test on NetSubsystem
+    let net = NetSubsystem::new_default(SandboxId::new(2, 1));
+    net.set_clock(Some(Arc::new(|| 123_456)));
+    assert_eq!(net.now_us(), 123_456);
+    net.set_clock(None);
+    let _ = NetStack::new_default(SandboxId::new(2, 2));
+}
+
+// ===========================================================================
+// 8. Real rvisor_kernel_fs::epoll::EpollRegistry integration on sockets
+//    (TCP RX wakeup, peer close, on_clone EPOLLERR|EPOLLHUP + sandbox_epoch,
+//    AF_UNIX, and AF_NETLINK)
+// ===========================================================================
+
+#[test]
+fn epoll_registry_wakes_on_tcp_rx_peer_close_on_clone_unix_and_netlink() {
+    let sb = TestSandbox::new(108);
+    let tasks = Arc::clone(sb.vfs.tasks());
+    let mut main_task = tasks
+        .spawn_init_process(&sb.thread, TaskHandleSet::default())
+        .unwrap();
+    let mut main_thread = sb.vfs.quiescence().register();
+
+    let epfd = sb
+        .vfs
+        .epoll_create1(&main_thread, &sb.fds, EPOLL_CLOEXEC)
+        .unwrap();
+
+    // --- 8a. TCP listener + client/server pair monitored via EpollRegistry ---
+    let srv = sb
+        .net
+        .socket(
+            &sb.vfs,
+            &main_thread,
+            &sb.fds,
+            AF_INET as i32,
+            SOCK_STREAM,
+            0,
+        )
+        .unwrap();
+    sb.net
+        .bind(
+            &sb.vfs,
+            &main_thread,
+            &sb.fds,
+            srv,
+            &LinuxSockAddr::Inet(Ipv4Addr::LOCALHOST, 0),
+        )
+        .unwrap();
+    let LinuxSockAddr::Inet(_, port) = sb
+        .net
+        .getsockname(&sb.vfs, &main_thread, &sb.fds, srv)
+        .unwrap()
+    else {
+        panic!("expected AF_INET");
+    };
+    sb.net
+        .listen(&sb.vfs, &main_thread, &sb.fds, srv, 16)
+        .unwrap();
+
+    let cli = sb
+        .net
+        .socket(
+            &sb.vfs,
+            &main_thread,
+            &sb.fds,
+            AF_INET as i32,
+            SOCK_STREAM,
+            0,
+        )
+        .unwrap();
+    sb.net
+        .connect(
+            &sb.vfs,
+            &main_thread,
+            &sb.fds,
+            cli,
+            &LinuxSockAddr::Inet(Ipv4Addr::LOCALHOST, port),
+        )
+        .unwrap();
+    let (acc, _) = sb
+        .net
+        .accept4(&sb.vfs, &main_thread, &sb.fds, srv, 0)
+        .unwrap();
+
+    // Add `acc` (TCP Conn) and `cli` (promoted TCP Control) to epoll!
+    sb.vfs
+        .epoll_ctl(
+            &main_thread,
+            &sb.fds,
+            epfd,
+            EPOLL_CTL_ADD,
+            acc,
+            Some(EpollEvent {
+                events: EPOLLIN | EPOLLRDHUP | EPOLLET,
+                data: 0xAA01,
+            }),
+        )
+        .unwrap();
+    sb.vfs
+        .epoll_ctl(
+            &main_thread,
+            &sb.fds,
+            epfd,
+            EPOLL_CTL_ADD,
+            cli,
+            Some(EpollEvent {
+                events: EPOLLIN | EPOLLRDHUP | EPOLLET,
+                data: 0xCC01,
+            }),
+        )
+        .unwrap();
+
+    // Nothing readable yet -> immediate timeout returns TimedOut.
+    let immediate = Deadline::new(ClockId::Monotonic, 0);
+    let mut events = [EpollEvent::default(); 4];
+    assert_eq!(
+        sb.vfs
+            .epoll_wait(
+                &sb.fds,
+                epfd,
+                &mut events,
+                Some(immediate),
+                &main_task.owner,
+                &mut main_thread,
+            )
+            .unwrap(),
+        EpollWaitOutcome::TimedOut
+    );
+
+    // Blocking epoll_wait woken from another host thread when client writes TCP payload!
+    let vfs_bg = Arc::clone(&sb.vfs);
+    let fds_bg = Arc::clone(&sb.fds);
+    let tasks_bg = Arc::clone(&tasks);
+    let task_h = main_task.task;
+    let writer = thread::spawn(move || {
+        for _ in 0..2_000 {
+            if tasks_bg.waiters().is_in_interruptible_wait(task_h) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        let bg_thread = vfs_bg.quiescence().register();
+        vfs_bg
+            .write(&bg_thread, &fds_bg, cli, b"epoll-tcp-rx")
+            .unwrap();
+    });
+
+    let outcome = sb
+        .vfs
+        .epoll_wait(
+            &sb.fds,
+            epfd,
+            &mut events,
+            Some(Deadline::new(
+                ClockId::Monotonic,
+                ClockId::Monotonic.now_nanos().saturating_add(5_000_000_000),
+            )),
+            &main_task.owner,
+            &mut main_thread,
+        )
+        .unwrap();
+    writer.join().unwrap();
+    assert_eq!(outcome, EpollWaitOutcome::Ready(1));
+    assert_eq!(events[0].data, 0xAA01);
+    assert_ne!(events[0].events & EPOLLIN, 0);
+
+    let mut rbuf = [0u8; 32];
+    let n = sb.vfs.read(&main_thread, &sb.fds, acc, &mut rbuf).unwrap();
+    assert_eq!(&rbuf[..n], b"epoll-tcp-rx");
+
+    // --- 8b. Blocking epoll_wait woken by NetSubsystem::on_clone with EPOLLERR | EPOLLHUP! ---
+    let net_bg = Arc::clone(&sb.net);
+    let tasks_bg = Arc::clone(&tasks);
+    let cloner = thread::spawn(move || {
+        for _ in 0..2_000 {
+            if tasks_bg.waiters().is_in_interruptible_wait(task_h) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        let reset = net_bg.on_clone(SandboxId::new(1, 2008));
+        assert!(reset >= 2);
+    });
+
+    let clone_out = sb
+        .vfs
+        .epoll_wait(
+            &sb.fds,
+            epfd,
+            &mut events,
+            Some(Deadline::new(
+                ClockId::Monotonic,
+                ClockId::Monotonic.now_nanos().saturating_add(5_000_000_000),
+            )),
+            &main_task.owner,
+            &mut main_thread,
+        )
+        .unwrap();
+    cloner.join().unwrap();
+    let EpollWaitOutcome::Ready(cnt) = clone_out else {
+        panic!("expected Ready after on_clone, got {clone_out:?}");
+    };
+    assert!(cnt >= 1);
+    let mut saw_err_hup = false;
+    for ev in &events[..cnt] {
+        if (ev.data == 0xAA01 || ev.data == 0xCC01)
+            && (ev.events & (EPOLLERR | EPOLLHUP)) == (EPOLLERR | EPOLLHUP)
+        {
+            saw_err_hup = true;
+        }
+    }
+    assert!(
+        saw_err_hup,
+        "expected EPOLLERR|EPOLLHUP on reset TCP sockets after on_clone, got {:?}",
+        &events[..cnt]
+    );
+
+    sb.vfs
+        .epoll_ctl(&main_thread, &sb.fds, epfd, EPOLL_CTL_DEL, acc, None)
+        .unwrap();
+    sb.vfs
+        .epoll_ctl(&main_thread, &sb.fds, epfd, EPOLL_CTL_DEL, cli, None)
+        .unwrap();
+    sb.vfs.close(&main_thread, &sb.fds, cli).unwrap();
+    sb.vfs.close(&main_thread, &sb.fds, acc).unwrap();
+
+    // --- 8c. Peer close wakeup via EpollRegistry ---
+    let cli2 = sb
+        .net
+        .socket(
+            &sb.vfs,
+            &main_thread,
+            &sb.fds,
+            AF_INET as i32,
+            SOCK_STREAM,
+            0,
+        )
+        .unwrap();
+    sb.net
+        .connect(
+            &sb.vfs,
+            &main_thread,
+            &sb.fds,
+            cli2,
+            &LinuxSockAddr::Inet(Ipv4Addr::LOCALHOST, port),
+        )
+        .unwrap();
+    let (acc2, _) = sb
+        .net
+        .accept4(&sb.vfs, &main_thread, &sb.fds, srv, 0)
+        .unwrap();
+    sb.vfs
+        .epoll_ctl(
+            &main_thread,
+            &sb.fds,
+            epfd,
+            EPOLL_CTL_ADD,
+            acc2,
+            Some(EpollEvent {
+                events: EPOLLIN | EPOLLRDHUP,
+                data: 0xAA02,
+            }),
+        )
+        .unwrap();
+    sb.vfs.close(&main_thread, &sb.fds, cli2).unwrap();
+    let close_out = sb
+        .vfs
+        .epoll_wait(
+            &sb.fds,
+            epfd,
+            &mut events,
+            Some(immediate),
+            &main_task.owner,
+            &mut main_thread,
+        )
+        .unwrap();
+    assert_eq!(close_out, EpollWaitOutcome::Ready(1));
+    assert_eq!(events[0].data, 0xAA02);
+    assert_ne!(events[0].events & (EPOLLIN | EPOLLRDHUP), 0);
+    sb.vfs
+        .epoll_ctl(&main_thread, &sb.fds, epfd, EPOLL_CTL_DEL, acc2, None)
+        .unwrap();
+    sb.vfs.close(&main_thread, &sb.fds, acc2).unwrap();
+    sb.vfs.close(&main_thread, &sb.fds, srv).unwrap();
+
+    // --- 8d. AF_UNIX & AF_NETLINK work through EpollRegistry too ---
+    let (ux_a, ux_b) = sb
+        .net
+        .socketpair(
+            &sb.vfs,
+            &main_thread,
+            &sb.fds,
+            AF_UNIX as i32,
+            SOCK_STREAM,
+            0,
+        )
+        .unwrap();
+    let nl = sb
+        .net
+        .socket(
+            &sb.vfs,
+            &main_thread,
+            &sb.fds,
+            AF_NETLINK as i32,
+            SOCK_DGRAM,
+            NETLINK_ROUTE,
+        )
+        .unwrap();
+
+    sb.vfs
+        .epoll_ctl(
+            &main_thread,
+            &sb.fds,
+            epfd,
+            EPOLL_CTL_ADD,
+            ux_b,
+            Some(EpollEvent {
+                events: EPOLLIN,
+                data: 0x1111,
+            }),
+        )
+        .unwrap();
+    sb.vfs
+        .epoll_ctl(
+            &main_thread,
+            &sb.fds,
+            epfd,
+            EPOLL_CTL_ADD,
+            nl,
+            Some(EpollEvent {
+                events: EPOLLIN,
+                data: 0x2222,
+            }),
+        )
+        .unwrap();
+
+    sb.vfs
+        .write(&main_thread, &sb.fds, ux_a, b"unix-ep")
+        .unwrap();
+    let req = build_rtnetlink_dump_req(RTM_GETLINK, 7, 0);
+    sb.vfs.write(&main_thread, &sb.fds, nl, &req).unwrap();
+
+    let both_out = sb
+        .vfs
+        .epoll_wait(
+            &sb.fds,
+            epfd,
+            &mut events,
+            Some(immediate),
+            &main_task.owner,
+            &mut main_thread,
+        )
+        .unwrap();
+    assert_eq!(both_out, EpollWaitOutcome::Ready(2));
+    let mut seen: Vec<u64> = events[..2].iter().map(|e| e.data).collect();
+    seen.sort_unstable();
+    assert_eq!(seen, vec![0x1111, 0x2222]);
+
+    for fd in [ux_a, ux_b, nl, epfd] {
+        sb.vfs.close(&main_thread, &sb.fds, fd).unwrap();
+    }
+    let _ = &mut main_task;
+}

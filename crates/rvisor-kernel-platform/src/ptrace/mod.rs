@@ -7,10 +7,241 @@
 pub mod arm64;
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-pub use arm64::{PtraceAddressSpace, PtracePlatform, PtraceVcpu};
+pub use arm64::PtracePlatform;
 
-pub use crate::common::{prot_to_linux, validate_guest_range};
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub mod x86_64;
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub use x86_64::PtracePlatform;
+
+use rvisor_kernel_abi::mm::{PROT_EXEC, PROT_NONE, PROT_READ, PROT_WRITE};
+use rvisor_kernel_arch::AddressSpaceLayout;
+use rvisor_kernel_core::{GuestRange, PlatformError, Prot};
 
 #[cfg(target_os = "linux")]
-#[allow(unused_imports)]
-pub(crate) use crate::common::{ResolvedMapBacking, resolve_map_source};
+use std::sync::Arc;
+
+#[cfg(target_os = "linux")]
+use rvisor_kernel_abi::mm::{MAP_FIXED, MAP_PRIVATE, MAP_SHARED};
+#[cfg(target_os = "linux")]
+use rvisor_kernel_core::MapSource;
+
+#[cfg(target_os = "linux")]
+use crate::host::{BackingRegistry, OwnedFd, RegionKind};
+
+/// Validate a guest virtual address range against Rule H2 [`AddressSpaceLayout`].
+///
+/// Permits:
+/// - Any non-empty page-aligned range strictly within `layout.user_mappable`,
+/// - The exact signal-return trampoline page (`layout.sigreturn_trampoline_page`,
+///   length `layout.page_size`) inside `layout.vdso_reserved` (Page 0),
+/// - The exact `vvar` data page (Page 2 of `layout.vdso_reserved`, separated from
+///   the trampoline by an unmapped guard page at Page 1), or
+/// - The exact `vdso` ELF code page (Page 3 of `layout.vdso_reserved`, immediately
+///   following `vvar` so position-independent `vvar = vdso - page_size` holds).
+///
+/// Rejects zero-length ranges with [`PlatformError::InvalidArgument`] and any
+/// misaligned, overflowing, multi-page reserved, or unallocated reserved range
+/// (including `low_reserved`, `stub_reserved`, the Page 1 guard page, and the
+/// remaining unallocated tail of `vdso_reserved`) with
+/// [`PlatformError::InvalidAddress`].
+pub fn validate_guest_range(
+    layout: &AddressSpaceLayout,
+    at: GuestRange,
+) -> Result<(), PlatformError> {
+    if at.len == 0 {
+        return Err(PlatformError::InvalidArgument);
+    }
+    if at.end().is_none() || !at.is_page_aligned(layout.page_size) {
+        return Err(PlatformError::InvalidAddress);
+    }
+    let is_trampoline = at.start == layout.sigreturn_trampoline_page && at.len == layout.page_size;
+    let is_vvar = crate::vdso::vvar_page_for_layout(layout)
+        .is_some_and(|addr| at.start == addr && at.len == layout.page_size);
+    let is_vdso = crate::vdso::vdso_page_for_layout(layout)
+        .is_some_and(|addr| at.start == addr && at.len == layout.page_size);
+    if layout.is_user_mappable(at.start, at.len) || is_trampoline || is_vvar || is_vdso {
+        Ok(())
+    } else {
+        Err(PlatformError::InvalidAddress)
+    }
+}
+
+/// Convert [`Prot`] to Linux `PROT_*` bitflags.
+#[inline]
+pub fn prot_to_linux(prot: Prot) -> usize {
+    let mut flags = PROT_NONE;
+    if prot.read() {
+        flags |= PROT_READ;
+    }
+    if prot.write() {
+        flags |= PROT_WRITE;
+    }
+    if prot.exec() {
+        flags |= PROT_EXEC;
+    }
+    flags as usize
+}
+
+/// Resolved backing descriptor for an injected stub `mmap(2)` call.
+///
+/// Shared across Linux `ptrace` architectures (`arm64` today, `x86_64` alongside it).
+#[cfg(target_os = "linux")]
+#[allow(dead_code)]
+pub(crate) struct ResolvedMapBacking {
+    pub fd: i32,
+    pub flags: usize,
+    pub file_offset: u64,
+    /// Keeps the underlying host file descriptor open for the duration of `mmap`.
+    pub _fd_guard: Option<Arc<OwnedFd>>,
+}
+
+/// Resolve and validate a [`MapSource`] against [`BackingRegistry`] for stub `mmap(2)`.
+#[cfg(target_os = "linux")]
+#[allow(dead_code)]
+pub(crate) fn resolve_map_source(
+    registry: &BackingRegistry,
+    layout: &AddressSpaceLayout,
+    at: GuestRange,
+    src: MapSource,
+) -> Result<ResolvedMapBacking, PlatformError> {
+    let run = match src {
+        MapSource::Extents(run) => run,
+        MapSource::Device(_) => return Err(PlatformError::Unsupported),
+    };
+
+    if run.len != at.len || !run.offset.is_multiple_of(layout.page_size) {
+        return Err(PlatformError::InvalidArgument);
+    }
+
+    let (entry, fd_guard) = registry
+        .get_with_guard(run.region)
+        .ok_or(PlatformError::InvalidArgument)?;
+
+    if entry.fd < 0 || entry.len == 0 {
+        return Err(PlatformError::InvalidArgument);
+    }
+
+    let run_end = run
+        .offset
+        .checked_add(run.len)
+        .ok_or(PlatformError::InvalidArgument)?;
+
+    let (flags, max_len) = match entry.kind {
+        RegionKind::SharedMemfd => ((MAP_SHARED | MAP_FIXED) as usize, entry.len as u64),
+        RegionKind::PrivateFile => {
+            // Read-only file sources are ALWAYS mapped `MAP_PRIVATE` so guest
+            // writes can never propagate back to the source file.
+            let padded = (entry.len as u64)
+                .checked_next_multiple_of(layout.page_size)
+                .ok_or(PlatformError::InvalidArgument)?;
+            ((MAP_PRIVATE | MAP_FIXED) as usize, padded)
+        }
+        RegionKind::PrivateAnon => return Err(PlatformError::InvalidArgument),
+    };
+
+    if run_end > max_len {
+        return Err(PlatformError::InvalidArgument);
+    }
+
+    let file_offset = entry
+        .fd_offset
+        .checked_add(run.offset)
+        .ok_or(PlatformError::InvalidArgument)?;
+    file_offset
+        .checked_add(run.len)
+        .and_then(|end| i64::try_from(end).ok())
+        .ok_or(PlatformError::InvalidArgument)?;
+
+    Ok(ResolvedMapBacking {
+        fd: entry.fd,
+        flags,
+        file_offset,
+        _fd_guard: fd_guard,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rvisor_kernel_arch::arm64::ARM64_LAYOUT;
+
+    #[test]
+    fn validate_guest_range_enforces_rule_h2() {
+        // User-mappable ranges pass.
+        assert_eq!(
+            validate_guest_range(&ARM64_LAYOUT, GuestRange::new(0x1_0000, 0x1000)),
+            Ok(())
+        );
+        // Trampoline page passes.
+        assert_eq!(
+            validate_guest_range(
+                &ARM64_LAYOUT,
+                GuestRange::new(
+                    ARM64_LAYOUT.sigreturn_trampoline_page,
+                    ARM64_LAYOUT.page_size
+                )
+            ),
+            Ok(())
+        );
+        // Zero length -> InvalidArgument.
+        assert_eq!(
+            validate_guest_range(&ARM64_LAYOUT, GuestRange::new(0x1_0000, 0)),
+            Err(PlatformError::InvalidArgument)
+        );
+        // Misaligned -> InvalidAddress.
+        assert_eq!(
+            validate_guest_range(&ARM64_LAYOUT, GuestRange::new(0x1_0004, 0x1000)),
+            Err(PlatformError::InvalidAddress)
+        );
+        assert_eq!(
+            validate_guest_range(&ARM64_LAYOUT, GuestRange::new(0x1_0000, 0x800)),
+            Err(PlatformError::InvalidAddress)
+        );
+        // Low reserved -> InvalidAddress.
+        assert_eq!(
+            validate_guest_range(&ARM64_LAYOUT, GuestRange::new(0, 0x1000)),
+            Err(PlatformError::InvalidAddress)
+        );
+        assert_eq!(
+            validate_guest_range(&ARM64_LAYOUT, GuestRange::new(0xF000, 0x2000)),
+            Err(PlatformError::InvalidAddress)
+        );
+        // Page 1 guard page inside vdso_reserved -> InvalidAddress.
+        assert_eq!(
+            validate_guest_range(
+                &ARM64_LAYOUT,
+                GuestRange::new(
+                    ARM64_LAYOUT.sigreturn_trampoline_page + ARM64_LAYOUT.page_size,
+                    ARM64_LAYOUT.page_size
+                )
+            ),
+            Err(PlatformError::InvalidAddress)
+        );
+        // Spanning past trampoline page -> InvalidAddress.
+        assert_eq!(
+            validate_guest_range(
+                &ARM64_LAYOUT,
+                GuestRange::new(
+                    ARM64_LAYOUT.sigreturn_trampoline_page,
+                    ARM64_LAYOUT.page_size * 2
+                )
+            ),
+            Err(PlatformError::InvalidAddress)
+        );
+        // Stub reserved -> InvalidAddress.
+        assert_eq!(
+            validate_guest_range(
+                &ARM64_LAYOUT,
+                GuestRange::new(ARM64_LAYOUT.stub_reserved.start, 0x1000)
+            ),
+            Err(PlatformError::InvalidAddress)
+        );
+        // Overflow -> InvalidAddress.
+        assert_eq!(
+            validate_guest_range(&ARM64_LAYOUT, GuestRange::new(u64::MAX - 0xFFF, 0x2000)),
+            Err(PlatformError::InvalidAddress)
+        );
+    }
+}

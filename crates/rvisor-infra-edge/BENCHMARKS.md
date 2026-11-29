@@ -129,3 +129,584 @@ Full 54-row table per run is reproduced by `cargo run --release -p rvisor-infra-
 | 50000 | 100% | 60 | First-Flow | 5953 | 50000.0 | 1.500 / 6.000 | 3000000 (48000000 B) | 93.6 |
 | 50000 | 100% | 60 | Leased-Chunk+Detach | 6120 | 1125.9 | 0.000 / 0.000 | 223866 (3581856 B) | 1.9 |
 ```
+
+---
+
+## 4. Issue #101 Shared-Address Port-443 Proxy Tier Comparator Evaluation (`eval/proxy-tier-bench`)
+
+Same-run comparison over real TCP + TLS 1.3 (`aws-lc-rs` ECDSA P-256) + multiplexed HTTP/2 (`h2`) across 8 backend replicas with each proxy constrained to **1 worker thread** (`nbthread 1` for HAProxy). See [docs/proxy-tier-evaluation.md](docs/proxy-tier-evaluation.md) for full analysis, design decisions, and items 2–6 details.
+
+- **Commit (Harness)**: `5061c2d`
+- **Command**:
+  ```bash
+  cd crates/rvisor-infra-edge/eval/proxy-tier-bench
+  cargo build --release
+  ./target/release/proxy-tier-bench
+  ```
+- **Toolchain & Profile**: `rustc 1.100.0 (0ef1bc386 2026-11-09)` / `cargo 1.100.0 (3acc79c0c 2026-11-05)`, `--release`
+- **OS / Kernel**: `Linux 6.18.58.1-microsoft-standard-WSL2 x86_64`
+- **Hardware**: AMD Ryzen 9 9950X3D 16-Core Processor (16 cores / 32 hardware threads, 768 KiB L1d, 512 KiB L1i, 16 MiB L2, 96 MiB L3), 78 GiB RAM
+- **Yardstick Comparator**: `HAProxy version 2.8.32-6b68c81 2026/11/18` (`haproxy:2.8-alpine`, `--network host`, `nbthread 1`)
+- **Repetitions**: 3 consecutive full runs back-to-back
+
+### Headline Latency & Per-Core Throughput (3-Run Median `[min–max]` Spread)
+
+| Candidate | Warm H2 p50 (us) | Added Warm p50 (us) | New TLS1.3+H2 p50 (us) | New Conns/s/core | Mux H2 Reqs/s/core |
+|---|---:|---:|---:|---:|---:|
+| `direct-tls13-h2` (baseline) | **175.6** `[175.0–185.1]` | `+0.0` | **745.6** `[733.1–748.5]` | 24,652.5 (ref) | 426,289.2 (ref) |
+| **(a) `sni-passthrough` (1 core)** | **300.2** `[298.4–302.5]` | **+122.8** | **1,017.2** `[1,016.3–1,022.1]` | **6,600.5** `[6,436.2–6,608.0]` | **311,483.4** `[255,616.3–312,500.4]` |
+| **(b) `shared-l7-local` (1 core)** | **344.9** `[333.1–364.2]` | **+169.4** | **916.2** `[913.5–932.5]` | **4,661.6** `[4,655.4–4,747.9]` | **61,043.4** `[49,631.5–62,116.5]` |
+| **(b) `shared-l7-remote-signer` (1 core)** | — (same warm data plane) | — | **1,003.9** `[1,002.7–1,004.0]` | **3,039.0** `[2,928.7–3,057.0]` | — |
+| **(c) `passthrough+tenant-router` (1c+1c)** | **432.0** `[430.0–462.0]` | **+256.4** | **1,166.0** (local) / **1,278.2** (remote) | **5,369.7** `[4,947.6–5,390.7]` | **60,012.7** `[56,567.3–62,456.8]` |
+| **(c) `passthrough+tenant-router` (combined 1c)** | **375.1** `[363.5–381.7]` | **+196.6** | — | **2,779.7** `[2,676.3–2,781.5]` | **44,232.5** `[44,190.1–45,941.2]` |
+| `yardstick: haproxy-tcp-sni` (`nbthread 1`) | **305.0** `[302.6–306.7]` | **+127.7** | **998.5** `[987.7–1,015.3]` | **6,853.4** `[6,507.6–7,393.9]` | **304,375.6** `[301,552.6–315,785.5]` |
+| `yardstick: haproxy-l7-h2` (`nbthread 1`) | **368.7** `[365.5–371.5]` | **+189.9** | **1,262.9** `[1,237.6–1,267.7]` | **1,671.8** `[1,653.2–1,977.3]` | **117,757.7** `[112,255.6–124,758.6]` |
+
+### Headline Replica Load Skew Across 8 Replicas (`N = 1,200`, Heterogeneous `0.2 ms` / `5.0 ms`, `4` Slots/Replica)
+
+| Workload | Candidate | Max/Mean (Median) | Idle Replicas | CV (Median) | p99 Latency (ms) `[Spread]` |
+|---|---|---:|---:|---:|---:|
+| `1 H2 conn` | (a) `sni-passthrough` | **8.00x** | **7 / 8** | **2.646** | **21.20** `[21.17–21.54]` |
+| `1 H2 conn` | (b) `shared-l7` | **1.04x** | **0 / 8** | **0.037** | **7.40** `[6.93–7.74]` |
+| `1 H2 conn` | (c) `passthrough+tenant-router` | **1.05x** | **0 / 8** | **0.046** | **7.33** `[7.29–7.51]` |
+| `1 H2 conn` | `yardstick: haproxy-tcp-sni` | **8.00x** | **7 / 8** | **2.646** | **21.34** `[21.16–21.50]` |
+| `1 H2 conn` | `yardstick: haproxy-l7-h2` | **1.06x** | **0 / 8** | **0.045** | **6.80** `[6.47–7.27]` |
+| `8 H2 conns (skewed 35/25/40)` | (a) `sni-passthrough` | **2.80x** | **0 / 8** | **0.833** | **17.07** `[16.71–17.21]` |
+| `8 H2 conns (skewed 35/25/40)` | (b) `shared-l7` | **1.06x** | **0 / 8** | **0.057** | **7.20** `[7.03–7.27]` |
+| `8 H2 conns (skewed 35/25/40)` | (c) `passthrough+tenant-router` | **1.09x** | **0 / 8** | **0.061** | **7.50** `[7.31–7.62]` |
+| `8 H2 conns (skewed 35/25/40)` | `yardstick: haproxy-tcp-sni` | **2.80x** | **0 / 8** | **0.833** | **17.55** `[16.82–18.09]` |
+| `8 H2 conns (skewed 35/25/40)` | `yardstick: haproxy-l7-h2` | **1.05x** | **0 / 8** | **0.032** | **7.09** `[6.75–7.11]` |
+
+### Scale-From-Zero Hold Comparison (`N = 10`/Cell, 3-Run Median)
+
+| Mechanism | `10 ms` Clone p50 TTFB | `50 ms` Clone p50 TTFB | `150 ms` Clone p50 TTFB | TCP SYN RTO Stalls |
+|---|---:|---:|---:|---:|
+| **Proxy ClientHello hold** | **12.57 ms** `[12.13–12.74]` | **52.53 ms** `[52.51–52.61]` | **152.53 ms** `[152.40–152.59]` | **0** |
+| **Switch SYN packet hold** | **12.45 ms** `[12.03–12.67]` | **52.26 ms** `[52.12–52.39]` | **152.35 ms** `[152.30–152.47]` | **0** |
+| **Proxy hold timeout (`50 ms` cap vs `200 ms` clone)** | **51.48 ms** `[51.44–51.49]` (explicit TLS fatal `0x50` alert) | — | — | **0** |
+
+### Decision Guided by Issue #101 Measurements
+
+- Keep the shared multi-tenant port-443 edge strictly on **Candidate (a) SNI pass-through** (`311.5k req/s/core`, zero tenant keys/plaintext, `5.1×` higher shared-edge req/s/core than shared L7 termination).
+- Place **Candidate (c) per-service first-party router inside the tenant boundary** behind the pass-through edge whenever a replica-pool service requires per-request HTTP/2/gRPC balancing, L7 header/cookie consistent hashing, or per-request scale-from-zero — eliminating `2.80x–8.00x` load skew and `2.3×–3.0×` p99 tail latency inflation for only `+87.1 us` warm p50 latency over shared L7 termination and zero cross-tenant plaintext exposure.
+- Use **Proxy ClientHello hold** for shared-IPv4 port-443 scale-from-zero (and cold starts `> 1 s`) and **Switch SYN packet hold** for `PublicIpv6` / dedicated-IP services.
+
+### What Was Not Measured Here (Issue #101)
+
+- Multi-host WAN / intra-AZ RTTs between edge, tenant router, remote signer, and backend replicas (all sockets ran on Linux loopback).
+- Multi-core NUMA edge scaling beyond 1 pinned proxy worker thread (`worker_threads = 1` / HAProxy `nbthread 1`).
+- Live external ACME / DNS issuance (verified over loopback HTTP-01 and TXT ownership state transitions).
+
+### Raw Output (Issue #101 — 3 Runs)
+
+### Run 1
+
+```text
+# Issue #101 Proxy-Tier Same-Run Benchmark Output
+protocol=TLS1.3+HTTP/2 replicas=8 proxy_worker_threads=1
+haproxy_yardstick="HAProxy version 2.8.32-6b68c81 2026/11/18 - https://haproxy.org/"
+
+## BENCH 1A: Warm HTTP/2 Request Latency (sequential over warm TLS 1.3 + H2 conn, N=2000)
+| Candidate | p50 (us) | Added p50 vs Direct (us) | p95 (us) | p99 (us) | Mean (us) | Client IP Verified |
+|---|---:|---:|---:|---:|---:|---:|
+| direct-tls13-h2 | 175.0 | +0.0 | 227.6 | 286.6 | 179.7 | 2000/2000 |
+| (a) sni-passthrough | 300.2 | +125.2 | 370.7 | 429.4 | 307.6 | 2000/2000 |
+| (b) shared-l7-local | 333.1 | +158.2 | 409.3 | 462.8 | 341.8 | 2000/2000 |
+| (c) passthrough+tenant-router (split 1c+1c) | 430.0 | +255.0 | 515.2 | 569.6 | 440.1 | 2000/2000 |
+| (c) passthrough+tenant-router (combined 1c) | 363.5 | +188.5 | 452.3 | 531.1 | 374.2 | 2000/2000 |
+| yardstick: haproxy-tcp-sni | 302.6 | +127.7 | 375.9 | 441.9 | 311.4 | 2000/2000 |
+| yardstick: haproxy-l7-h2 | 368.7 | +193.8 | 455.3 | 519.8 | 378.0 | 2000/2000 |
+
+## BENCH 1B: New TLS 1.3 Connection + First HTTP/2 Request Latency (N=200)
+| Candidate | p50 (us) | Added p50 vs Direct (us) | p95 (us) | p99 (us) | Mean (us) |
+|---|---:|---:|---:|---:|---:|
+| direct-tls13-h2 | 745.6 | +0.0 | 849.0 | 975.0 | 749.8 |
+| (a) sni-passthrough | 1022.1 | +276.5 | 1180.2 | 1259.7 | 1030.8 |
+| (b) shared-l7-local | 916.2 | +170.6 | 1067.1 | 1204.2 | 925.0 |
+| (b) shared-l7-remote-signer | 1002.7 | +257.1 | 1152.9 | 1386.1 | 1016.1 |
+| (c) passthrough+tenant-router (local key) | 1159.4 | +413.8 | 1289.5 | 1432.2 | 1172.0 |
+| (c) passthrough+tenant-router (remote signer) | 1264.9 | +519.3 | 1413.2 | 1513.8 | 1276.1 |
+| yardstick: haproxy-tcp-sni | 998.5 | +252.9 | 1175.9 | 1265.5 | 1016.8 |
+| yardstick: haproxy-l7-h2 | 1267.7 | +522.1 | 1455.3 | 1594.0 | 1279.6 |
+remote_signer_rpcs_completed=420
+
+## BENCH 2A: New TLS 1.3 Connections/sec Per Core (proxy=1 core, 16 concurrent clients, 1s)
+| Candidate | Conns/s/core | Completed Conns | Loaded p50 (us) | Loaded p99 (us) |
+|---|---:|---:|---:|---:|
+| direct-tls13-h2 (single replica ref) | 25289.5 | 25304 | 602.3 | 945.3 |
+| (a) sni-passthrough (1 core) | 6600.5 | 6611 | 2419.7 | 3205.1 |
+| (b) shared-l7-local (1 core) | 4747.9 | 4754 | 3357.8 | 4818.0 |
+| (b) shared-l7-remote-signer (1 core) | 3039.0 | 3045 | 5259.4 | 7654.1 |
+| (c) passthrough+tenant-router (combined 1 core) | 2781.5 | 2791 | 5747.7 | 7397.9 |
+| (c) passthrough+tenant-router (1c edge + 1c router) | 5369.7 | 5383 | 2991.9 | 4166.8 |
+| yardstick: haproxy-tcp-sni (nbthread 1) | 7393.9 | 7405 | 2133.1 | 3071.3 |
+| yardstick: haproxy-l7-h2 (nbthread 1) | 1977.3 | 1988 | 8052.9 | 9885.0 |
+
+## BENCH 2B: Multiplexed HTTP/2 Requests/sec Per Core (proxy=1 core, 16 H2 conns x 16 streams = 256 in-flight, 2s)
+| Candidate | Reqs/s/core | Completed Reqs | Loaded p50 (us) | Loaded p99 (us) |
+|---|---:|---:|---:|---:|
+| direct-tls13-h2 (single replica ref) | 451788.7 | 905231 | 550.1 | 1103.5 |
+| (a) sni-passthrough (1 core) | 311483.4 | 623791 | 811.6 | 1341.6 |
+| (b) shared-l7-local (1 core) | 61043.4 | 122269 | 4207.8 | 6098.2 |
+| (c) passthrough+tenant-router (combined 1 core) | 45941.2 | 92083 | 5597.2 | 7833.6 |
+| (c) passthrough+tenant-router (1c edge + 1c router) | 62456.8 | 125155 | 4091.0 | 5973.2 |
+| yardstick: haproxy-tcp-sni (nbthread 1) | 315785.5 | 631883 | 798.6 | 1334.9 |
+| yardstick: haproxy-l7-h2 (nbthread 1) | 117757.7 | 235690 | 2131.6 | 3531.7 |
+
+## BENCH 3: Load Skew Across 8 Replicas (heterogeneous 85.7% 0.2ms + 14.3% 5.0ms, 4 slots/replica, 32 in-flight, N=1200)
+| Workload (H2 Conns) | Candidate | Max/Mean | Min..Max Reqs | Idle Replicas | CV | p50 (ms) | p99 (ms) | Per-Replica Distribution |
+|---|---|---:|---|---:|---:|---:|---:|---|
+| 1 H2 conn | (a) sni-passthrough | 8.00x | 0..1200 | 7 / 8 | 2.646 | 16.11 | 21.20 | [0, 0, 0, 0, 0, 0, 1200, 0] |
+| 1 H2 conn | (b) shared-l7 | 1.04x | 138..156 | 0 / 8 | 0.037 | 2.04 | 6.93 | [151, 156, 138, 153, 153, 153, 152, 144] |
+| 1 H2 conn | (c) passthrough+tenant-router | 1.05x | 137..158 | 0 / 8 | 0.046 | 2.20 | 7.51 | [152, 152, 137, 149, 156, 155, 158, 141] |
+| 1 H2 conn | yardstick: haproxy-tcp-sni | 8.00x | 0..1200 | 7 / 8 | 2.646 | 15.92 | 21.16 | [0, 0, 0, 0, 1200, 0, 0, 0] |
+| 1 H2 conn | yardstick: haproxy-l7-h2 | 1.06x | 137..159 | 0 / 8 | 0.047 | 1.97 | 6.80 | [154, 151, 137, 143, 153, 146, 159, 157] |
+| 2 H2 conns | (a) sni-passthrough | 4.00x | 0..600 | 6 / 8 | 1.732 | 7.66 | 13.78 | [600, 0, 0, 0, 0, 0, 0, 600] |
+| 2 H2 conns | (b) shared-l7 | 1.05x | 140..158 | 0 / 8 | 0.039 | 1.96 | 6.58 | [152, 158, 155, 148, 140, 155, 143, 149] |
+| 2 H2 conns | (c) passthrough+tenant-router | 1.03x | 142..155 | 0 / 8 | 0.031 | 2.08 | 7.27 | [155, 143, 149, 142, 155, 152, 153, 151] |
+| 2 H2 conns | yardstick: haproxy-tcp-sni | 4.00x | 0..600 | 6 / 8 | 1.732 | 7.57 | 13.54 | [0, 0, 600, 0, 0, 600, 0, 0] |
+| 2 H2 conns | yardstick: haproxy-l7-h2 | 1.06x | 143..159 | 0 / 8 | 0.036 | 1.96 | 6.74 | [157, 149, 159, 150, 143, 143, 151, 148] |
+| 4 H2 conns | (a) sni-passthrough | 2.00x | 0..300 | 4 / 8 | 1.000 | 3.33 | 9.34 | [0, 300, 300, 300, 300, 0, 0, 0] |
+| 4 H2 conns | (b) shared-l7 | 1.06x | 143..159 | 0 / 8 | 0.039 | 1.95 | 6.57 | [150, 159, 144, 143, 143, 156, 150, 155] |
+| 4 H2 conns | (c) passthrough+tenant-router | 1.07x | 142..160 | 0 / 8 | 0.034 | 2.07 | 7.34 | [148, 151, 150, 147, 142, 155, 147, 160] |
+| 4 H2 conns | yardstick: haproxy-tcp-sni | 2.00x | 0..300 | 4 / 8 | 1.000 | 3.37 | 9.37 | [0, 300, 0, 300, 0, 0, 300, 300] |
+| 4 H2 conns | yardstick: haproxy-l7-h2 | 1.05x | 142..158 | 0 / 8 | 0.036 | 1.93 | 6.98 | [153, 148, 156, 151, 149, 142, 143, 158] |
+| 8 H2 conns (uniform) | (a) sni-passthrough | 1.00x | 150..150 | 0 / 8 | 0.000 | 1.60 | 6.84 | [150, 150, 150, 150, 150, 150, 150, 150] |
+| 8 H2 conns (uniform) | (b) shared-l7 | 1.05x | 140..158 | 0 / 8 | 0.034 | 2.00 | 6.59 | [149, 155, 140, 152, 150, 149, 158, 147] |
+| 8 H2 conns (uniform) | (c) passthrough+tenant-router | 1.06x | 140..159 | 0 / 8 | 0.044 | 2.07 | 7.19 | [146, 159, 155, 156, 146, 140, 143, 155] |
+| 8 H2 conns (uniform) | yardstick: haproxy-tcp-sni | 1.00x | 150..150 | 0 / 8 | 0.000 | 1.59 | 6.89 | [150, 150, 150, 150, 150, 150, 150, 150] |
+| 8 H2 conns (uniform) | yardstick: haproxy-l7-h2 | 1.05x | 143..158 | 0 / 8 | 0.037 | 1.97 | 7.14 | [148, 155, 145, 157, 149, 158, 143, 145] |
+| 8 H2 conns (skewed 35/25/40) | (a) sni-passthrough | 2.80x | 72..420 | 0 / 8 | 0.833 | 1.87 | 17.07 | [84, 84, 84, 72, 72, 420, 300, 84] |
+| 8 H2 conns (skewed 35/25/40) | (b) shared-l7 | 1.11x | 141..167 | 0 / 8 | 0.057 | 2.07 | 7.03 | [144, 149, 156, 146, 141, 141, 156, 167] |
+| 8 H2 conns (skewed 35/25/40) | (c) passthrough+tenant-router | 1.09x | 130..163 | 0 / 8 | 0.066 | 2.06 | 7.31 | [159, 149, 146, 143, 163, 152, 158, 130] |
+| 8 H2 conns (skewed 35/25/40) | yardstick: haproxy-tcp-sni | 2.80x | 72..420 | 0 / 8 | 0.833 | 2.00 | 17.55 | [300, 84, 84, 84, 84, 420, 72, 72] |
+| 8 H2 conns (skewed 35/25/40) | yardstick: haproxy-l7-h2 | 1.11x | 141..166 | 0 / 8 | 0.048 | 1.95 | 7.09 | [151, 141, 144, 150, 153, 151, 166, 144] |
+
+## BENCH 4: Scale-From-Zero Hold Comparison (N=10/cell)
+| Mechanism | Clone Cold Start (ms) | p50 TTFB (ms) | p99 TTFB (ms) | Overhead Over Clone (ms) | TCP SYN RTO Stalls | Client-Visible Behavior |
+|---|---:|---:|---:|---:|---:|---|
+| Proxy ClientHello hold | 10 | 12.13 | 12.45 | +2.13 | 0 | TCP connects immediately; TLS handshake completes seamlessly after clone attach |
+| Switch SYN packet hold | 10 | 12.03 | 12.12 | +2.03 | 0 | TCP SYN held silently until clone attaches (<1s RTO); zero proxy hop once attached |
+| Proxy ClientHello hold | 50 | 52.53 | 52.74 | +2.53 | 0 | TCP connects immediately; TLS handshake completes seamlessly after clone attach |
+| Switch SYN packet hold | 50 | 52.12 | 52.63 | +2.12 | 0 | TCP SYN held silently until clone attaches (<1s RTO); zero proxy hop once attached |
+| Proxy ClientHello hold | 150 | 152.59 | 152.89 | +2.59 | 0 | TCP connects immediately; TLS handshake completes seamlessly after clone attach |
+| Switch SYN packet hold | 150 | 152.47 | 152.70 | +2.47 | 0 | TCP SYN held silently until clone attaches (<1s RTO); zero proxy hop once attached |
+| Proxy hold timeout (50ms cap) | 200 | 51.44 | 51.46 | +1.44 | 0 | Explicit TLS fatal internal_error alert (0x50) at deadline; held buffer freed |
+```
+
+### Run 2
+
+```text
+# Issue #101 Proxy-Tier Same-Run Benchmark Output
+protocol=TLS1.3+HTTP/2 replicas=8 proxy_worker_threads=1
+haproxy_yardstick="HAProxy version 2.8.32-6b68c81 2026/11/18 - https://haproxy.org/"
+
+## BENCH 1A: Warm HTTP/2 Request Latency (sequential over warm TLS 1.3 + H2 conn, N=2000)
+| Candidate | p50 (us) | Added p50 vs Direct (us) | p95 (us) | p99 (us) | Mean (us) | Client IP Verified |
+|---|---:|---:|---:|---:|---:|---:|
+| direct-tls13-h2 | 175.6 | +0.0 | 223.5 | 290.3 | 181.4 | 2000/2000 |
+| (a) sni-passthrough | 298.4 | +122.8 | 362.2 | 424.0 | 306.0 | 2000/2000 |
+| (b) shared-l7-local | 344.9 | +169.4 | 423.0 | 506.5 | 354.6 | 2000/2000 |
+| (c) passthrough+tenant-router (split 1c+1c) | 432.0 | +256.4 | 526.7 | 597.5 | 443.4 | 2000/2000 |
+| (c) passthrough+tenant-router (combined 1c) | 375.1 | +199.5 | 472.3 | 590.9 | 390.6 | 2000/2000 |
+| yardstick: haproxy-tcp-sni | 305.0 | +129.5 | 382.1 | 458.7 | 314.9 | 2000/2000 |
+| yardstick: haproxy-l7-h2 | 365.5 | +189.9 | 439.2 | 499.1 | 372.6 | 2000/2000 |
+
+## BENCH 1B: New TLS 1.3 Connection + First HTTP/2 Request Latency (N=200)
+| Candidate | p50 (us) | Added p50 vs Direct (us) | p95 (us) | p99 (us) | Mean (us) |
+|---|---:|---:|---:|---:|---:|
+| direct-tls13-h2 | 733.1 | +0.0 | 892.0 | 986.4 | 744.0 |
+| (a) sni-passthrough | 1017.2 | +284.2 | 1219.9 | 1293.2 | 1036.3 |
+| (b) shared-l7-local | 913.5 | +180.5 | 1088.8 | 1182.8 | 928.9 |
+| (b) shared-l7-remote-signer | 1004.0 | +270.9 | 1114.4 | 1196.1 | 1014.6 |
+| (c) passthrough+tenant-router (local key) | 1175.6 | +442.5 | 1290.0 | 1318.4 | 1176.6 |
+| (c) passthrough+tenant-router (remote signer) | 1278.2 | +545.1 | 1424.3 | 1499.8 | 1280.1 |
+| yardstick: haproxy-tcp-sni | 1015.3 | +282.3 | 1164.3 | 1335.2 | 1028.2 |
+| yardstick: haproxy-l7-h2 | 1237.6 | +504.5 | 1374.4 | 1468.6 | 1247.3 |
+remote_signer_rpcs_completed=420
+
+## BENCH 2A: New TLS 1.3 Connections/sec Per Core (proxy=1 core, 16 concurrent clients, 1s)
+| Candidate | Conns/s/core | Completed Conns | Loaded p50 (us) | Loaded p99 (us) |
+|---|---:|---:|---:|---:|
+| direct-tls13-h2 (single replica ref) | 24652.5 | 24670 | 621.5 | 1058.3 |
+| (a) sni-passthrough (1 core) | 6608.0 | 6616 | 2417.0 | 3268.8 |
+| (b) shared-l7-local (1 core) | 4655.4 | 4667 | 3417.8 | 4816.2 |
+| (b) shared-l7-remote-signer (1 core) | 2928.7 | 2933 | 5483.1 | 7955.7 |
+| (c) passthrough+tenant-router (combined 1 core) | 2676.3 | 2686 | 5988.8 | 7370.6 |
+| (c) passthrough+tenant-router (1c edge + 1c router) | 4947.6 | 4960 | 3165.7 | 5691.8 |
+| yardstick: haproxy-tcp-sni (nbthread 1) | 6507.6 | 6522 | 2375.6 | 3907.7 |
+| yardstick: haproxy-l7-h2 (nbthread 1) | 1653.2 | 1663 | 8918.7 | 15452.8 |
+
+## BENCH 2B: Multiplexed HTTP/2 Requests/sec Per Core (proxy=1 core, 16 H2 conns x 16 streams = 256 in-flight, 2s)
+| Candidate | Reqs/s/core | Completed Reqs | Loaded p50 (us) | Loaded p99 (us) |
+|---|---:|---:|---:|---:|
+| direct-tls13-h2 (single replica ref) | 426289.2 | 854102 | 570.9 | 1330.6 |
+| (a) sni-passthrough (1 core) | 312500.4 | 625748 | 806.9 | 1365.3 |
+| (b) shared-l7-local (1 core) | 62116.5 | 124434 | 4131.2 | 6136.7 |
+| (c) passthrough+tenant-router (combined 1 core) | 44190.1 | 88557 | 5778.0 | 8649.9 |
+| (c) passthrough+tenant-router (1c edge + 1c router) | 56567.3 | 113378 | 4303.4 | 9215.7 |
+| yardstick: haproxy-tcp-sni (nbthread 1) | 301552.6 | 603506 | 825.0 | 1538.4 |
+| yardstick: haproxy-l7-h2 (nbthread 1) | 112255.6 | 224777 | 2197.9 | 3944.0 |
+
+## BENCH 3: Load Skew Across 8 Replicas (heterogeneous 85.7% 0.2ms + 14.3% 5.0ms, 4 slots/replica, 32 in-flight, N=1200)
+| Workload (H2 Conns) | Candidate | Max/Mean | Min..Max Reqs | Idle Replicas | CV | p50 (ms) | p99 (ms) | Per-Replica Distribution |
+|---|---|---:|---|---:|---:|---:|---:|---|
+| 1 H2 conn | (a) sni-passthrough | 8.00x | 0..1200 | 7 / 8 | 2.646 | 15.48 | 21.54 | [0, 0, 0, 1200, 0, 0, 0, 0] |
+| 1 H2 conn | (b) shared-l7 | 1.05x | 140..157 | 0 / 8 | 0.041 | 2.28 | 7.74 | [144, 157, 140, 143, 152, 156, 154, 154] |
+| 1 H2 conn | (c) passthrough+tenant-router | 1.06x | 139..159 | 0 / 8 | 0.041 | 2.19 | 7.29 | [159, 150, 158, 149, 139, 144, 152, 149] |
+| 1 H2 conn | yardstick: haproxy-tcp-sni | 8.00x | 0..1200 | 7 / 8 | 2.646 | 15.69 | 21.50 | [0, 0, 1200, 0, 0, 0, 0, 0] |
+| 1 H2 conn | yardstick: haproxy-l7-h2 | 1.05x | 143..158 | 0 / 8 | 0.038 | 1.98 | 6.47 | [158, 147, 144, 157, 147, 148, 143, 156] |
+| 2 H2 conns | (a) sni-passthrough | 4.00x | 0..600 | 6 / 8 | 1.732 | 7.37 | 13.78 | [0, 0, 0, 0, 600, 600, 0, 0] |
+| 2 H2 conns | (b) shared-l7 | 1.05x | 145..157 | 0 / 8 | 0.024 | 2.03 | 7.14 | [147, 152, 157, 151, 146, 145, 150, 152] |
+| 2 H2 conns | (c) passthrough+tenant-router | 1.03x | 137..155 | 0 / 8 | 0.039 | 2.15 | 7.46 | [154, 145, 153, 149, 153, 154, 155, 137] |
+| 2 H2 conns | yardstick: haproxy-tcp-sni | 4.00x | 0..600 | 6 / 8 | 1.732 | 7.12 | 13.35 | [600, 0, 0, 0, 0, 0, 600, 0] |
+| 2 H2 conns | yardstick: haproxy-l7-h2 | 1.08x | 140..162 | 0 / 8 | 0.051 | 1.98 | 7.08 | [162, 140, 160, 150, 151, 141, 144, 152] |
+| 4 H2 conns | (a) sni-passthrough | 2.00x | 0..300 | 4 / 8 | 1.000 | 3.41 | 9.34 | [300, 300, 0, 0, 0, 0, 300, 300] |
+| 4 H2 conns | (b) shared-l7 | 1.05x | 146..158 | 0 / 8 | 0.024 | 2.04 | 7.02 | [158, 146, 150, 150, 148, 153, 148, 147] |
+| 4 H2 conns | (c) passthrough+tenant-router | 1.11x | 136..167 | 0 / 8 | 0.061 | 2.28 | 7.51 | [150, 143, 167, 136, 153, 141, 156, 154] |
+| 4 H2 conns | yardstick: haproxy-tcp-sni | 2.00x | 0..300 | 4 / 8 | 1.000 | 3.37 | 9.41 | [0, 300, 0, 300, 300, 300, 0, 0] |
+| 4 H2 conns | yardstick: haproxy-l7-h2 | 1.05x | 136..158 | 0 / 8 | 0.046 | 2.00 | 6.84 | [151, 153, 158, 151, 158, 150, 136, 143] |
+| 8 H2 conns (uniform) | (a) sni-passthrough | 1.00x | 150..150 | 0 / 8 | 0.000 | 1.76 | 7.14 | [150, 150, 150, 150, 150, 150, 150, 150] |
+| 8 H2 conns (uniform) | (b) shared-l7 | 1.07x | 142..161 | 0 / 8 | 0.042 | 2.06 | 7.14 | [150, 153, 149, 157, 142, 146, 142, 161] |
+| 8 H2 conns (uniform) | (c) passthrough+tenant-router | 1.07x | 141..160 | 0 / 8 | 0.040 | 2.41 | 7.68 | [160, 152, 147, 148, 146, 141, 158, 148] |
+| 8 H2 conns (uniform) | yardstick: haproxy-tcp-sni | 1.00x | 150..150 | 0 / 8 | 0.000 | 1.76 | 7.16 | [150, 150, 150, 150, 150, 150, 150, 150] |
+| 8 H2 conns (uniform) | yardstick: haproxy-l7-h2 | 1.08x | 138..162 | 0 / 8 | 0.051 | 1.97 | 6.77 | [138, 148, 162, 149, 151, 148, 161, 143] |
+| 8 H2 conns (skewed 35/25/40) | (a) sni-passthrough | 2.80x | 72..420 | 0 / 8 | 0.833 | 2.41 | 16.71 | [72, 72, 420, 300, 84, 84, 84, 84] |
+| 8 H2 conns (skewed 35/25/40) | (b) shared-l7 | 1.06x | 131..159 | 0 / 8 | 0.060 | 2.18 | 7.27 | [157, 151, 131, 151, 152, 159, 158, 141] |
+| 8 H2 conns (skewed 35/25/40) | (c) passthrough+tenant-router | 1.10x | 132..165 | 0 / 8 | 0.061 | 2.32 | 7.50 | [151, 145, 152, 159, 165, 149, 147, 132] |
+| 8 H2 conns (skewed 35/25/40) | yardstick: haproxy-tcp-sni | 2.80x | 72..420 | 0 / 8 | 0.833 | 2.35 | 16.82 | [84, 84, 84, 72, 420, 72, 84, 300] |
+| 8 H2 conns (skewed 35/25/40) | yardstick: haproxy-l7-h2 | 1.05x | 144..158 | 0 / 8 | 0.027 | 2.05 | 7.11 | [158, 153, 150, 146, 144, 148, 151, 150] |
+
+## BENCH 4: Scale-From-Zero Hold Comparison (N=10/cell)
+| Mechanism | Clone Cold Start (ms) | p50 TTFB (ms) | p99 TTFB (ms) | Overhead Over Clone (ms) | TCP SYN RTO Stalls | Client-Visible Behavior |
+|---|---:|---:|---:|---:|---:|---|
+| Proxy ClientHello hold | 10 | 12.74 | 13.06 | +2.74 | 0 | TCP connects immediately; TLS handshake completes seamlessly after clone attach |
+| Switch SYN packet hold | 10 | 12.45 | 12.66 | +2.45 | 0 | TCP SYN held silently until clone attaches (<1s RTO); zero proxy hop once attached |
+| Proxy ClientHello hold | 50 | 52.61 | 52.87 | +2.61 | 0 | TCP connects immediately; TLS handshake completes seamlessly after clone attach |
+| Switch SYN packet hold | 50 | 52.39 | 52.55 | +2.39 | 0 | TCP SYN held silently until clone attaches (<1s RTO); zero proxy hop once attached |
+| Proxy ClientHello hold | 150 | 152.53 | 152.92 | +2.53 | 0 | TCP connects immediately; TLS handshake completes seamlessly after clone attach |
+| Switch SYN packet hold | 150 | 152.35 | 152.62 | +2.35 | 0 | TCP SYN held silently until clone attaches (<1s RTO); zero proxy hop once attached |
+| Proxy hold timeout (50ms cap) | 200 | 51.49 | 51.53 | +1.49 | 0 | Explicit TLS fatal internal_error alert (0x50) at deadline; held buffer freed |
+```
+
+### Run 3
+
+```text
+# Issue #101 Proxy-Tier Same-Run Benchmark Output
+protocol=TLS1.3+HTTP/2 replicas=8 proxy_worker_threads=1
+haproxy_yardstick="HAProxy version 2.8.32-6b68c81 2026/11/18 - https://haproxy.org/"
+
+## BENCH 1A: Warm HTTP/2 Request Latency (sequential over warm TLS 1.3 + H2 conn, N=2000)
+| Candidate | p50 (us) | Added p50 vs Direct (us) | p95 (us) | p99 (us) | Mean (us) | Client IP Verified |
+|---|---:|---:|---:|---:|---:|---:|
+| direct-tls13-h2 | 185.1 | +0.0 | 242.3 | 301.9 | 192.9 | 2000/2000 |
+| (a) sni-passthrough | 302.5 | +117.4 | 374.9 | 451.1 | 313.2 | 2000/2000 |
+| (b) shared-l7-local | 364.2 | +179.1 | 450.2 | 525.1 | 375.3 | 2000/2000 |
+| (c) passthrough+tenant-router (split 1c+1c) | 462.0 | +276.9 | 574.1 | 650.0 | 476.9 | 2000/2000 |
+| (c) passthrough+tenant-router (combined 1c) | 381.7 | +196.6 | 474.9 | 560.4 | 392.4 | 2000/2000 |
+| yardstick: haproxy-tcp-sni | 306.7 | +121.6 | 383.2 | 449.7 | 315.1 | 2000/2000 |
+| yardstick: haproxy-l7-h2 | 371.5 | +186.4 | 458.5 | 531.6 | 381.0 | 2000/2000 |
+
+## BENCH 1B: New TLS 1.3 Connection + First HTTP/2 Request Latency (N=200)
+| Candidate | p50 (us) | Added p50 vs Direct (us) | p95 (us) | p99 (us) | Mean (us) |
+|---|---:|---:|---:|---:|---:|
+| direct-tls13-h2 | 748.5 | +0.0 | 848.3 | 1076.1 | 756.1 |
+| (a) sni-passthrough | 1016.3 | +267.9 | 1156.5 | 1308.0 | 1022.0 |
+| (b) shared-l7-local | 932.5 | +184.1 | 1100.8 | 1273.5 | 949.3 |
+| (b) shared-l7-remote-signer | 1003.9 | +255.5 | 1139.9 | 1252.3 | 1012.9 |
+| (c) passthrough+tenant-router (local key) | 1166.0 | +417.5 | 1323.3 | 1451.9 | 1178.7 |
+| (c) passthrough+tenant-router (remote signer) | 1282.2 | +533.7 | 1423.5 | 1519.5 | 1293.8 |
+| yardstick: haproxy-tcp-sni | 987.7 | +239.3 | 1161.1 | 1225.8 | 1007.7 |
+| yardstick: haproxy-l7-h2 | 1262.9 | +514.5 | 1513.2 | 1649.6 | 1284.0 |
+remote_signer_rpcs_completed=420
+
+## BENCH 2A: New TLS 1.3 Connections/sec Per Core (proxy=1 core, 16 concurrent clients, 1s)
+| Candidate | Conns/s/core | Completed Conns | Loaded p50 (us) | Loaded p99 (us) |
+|---|---:|---:|---:|---:|
+| direct-tls13-h2 (single replica ref) | 23865.2 | 23881 | 617.7 | 1045.6 |
+| (a) sni-passthrough (1 core) | 6436.2 | 6447 | 2463.9 | 3512.4 |
+| (b) shared-l7-local (1 core) | 4661.6 | 4669 | 3412.0 | 4849.5 |
+| (b) shared-l7-remote-signer (1 core) | 3057.0 | 3066 | 5217.3 | 7753.1 |
+| (c) passthrough+tenant-router (combined 1 core) | 2779.7 | 2789 | 5769.2 | 7108.7 |
+| (c) passthrough+tenant-router (1c edge + 1c router) | 5390.7 | 5401 | 2980.6 | 4140.4 |
+| yardstick: haproxy-tcp-sni (nbthread 1) | 6853.4 | 6862 | 2284.4 | 3494.0 |
+| yardstick: haproxy-l7-h2 (nbthread 1) | 1671.8 | 1688 | 8537.9 | 18900.6 |
+
+## BENCH 2B: Multiplexed HTTP/2 Requests/sec Per Core (proxy=1 core, 16 H2 conns x 16 streams = 256 in-flight, 2s)
+| Candidate | Reqs/s/core | Completed Reqs | Loaded p50 (us) | Loaded p99 (us) |
+|---|---:|---:|---:|---:|
+| direct-tls13-h2 (single replica ref) | 306437.2 | 613820 | 692.0 | 3209.1 |
+| (a) sni-passthrough (1 core) | 255616.3 | 512595 | 855.8 | 3917.5 |
+| (b) shared-l7-local (1 core) | 49631.5 | 99427 | 4814.7 | 11673.2 |
+| (c) passthrough+tenant-router (combined 1 core) | 44232.5 | 88621 | 5767.8 | 9100.9 |
+| (c) passthrough+tenant-router (1c edge + 1c router) | 60012.7 | 120267 | 4255.4 | 6171.3 |
+| yardstick: haproxy-tcp-sni (nbthread 1) | 304375.6 | 609109 | 825.0 | 1429.9 |
+| yardstick: haproxy-l7-h2 (nbthread 1) | 124758.6 | 249796 | 2030.9 | 3115.6 |
+
+## BENCH 3: Load Skew Across 8 Replicas (heterogeneous 85.7% 0.2ms + 14.3% 5.0ms, 4 slots/replica, 32 in-flight, N=1200)
+| Workload (H2 Conns) | Candidate | Max/Mean | Min..Max Reqs | Idle Replicas | CV | p50 (ms) | p99 (ms) | Per-Replica Distribution |
+|---|---|---:|---|---:|---:|---:|---:|---|
+| 1 H2 conn | (a) sni-passthrough | 8.00x | 0..1200 | 7 / 8 | 2.646 | 15.87 | 21.17 | [0, 0, 1200, 0, 0, 0, 0, 0] |
+| 1 H2 conn | (b) shared-l7 | 1.04x | 140..156 | 0 / 8 | 0.036 | 2.25 | 7.40 | [154, 140, 150, 151, 143, 155, 151, 156] |
+| 1 H2 conn | (c) passthrough+tenant-router | 1.05x | 132..158 | 0 / 8 | 0.055 | 2.58 | 7.33 | [157, 132, 144, 149, 149, 158, 157, 154] |
+| 1 H2 conn | yardstick: haproxy-tcp-sni | 8.00x | 0..1200 | 7 / 8 | 2.646 | 14.97 | 21.34 | [0, 0, 0, 0, 0, 1200, 0, 0] |
+| 1 H2 conn | yardstick: haproxy-l7-h2 | 1.07x | 136..160 | 0 / 8 | 0.045 | 2.14 | 7.27 | [148, 148, 154, 155, 136, 146, 153, 160] |
+| 2 H2 conns | (a) sni-passthrough | 4.00x | 0..600 | 6 / 8 | 1.732 | 6.98 | 12.93 | [0, 0, 0, 600, 600, 0, 0, 0] |
+| 2 H2 conns | (b) shared-l7 | 1.05x | 143..158 | 0 / 8 | 0.038 | 2.40 | 7.88 | [145, 143, 157, 153, 148, 153, 158, 143] |
+| 2 H2 conns | (c) passthrough+tenant-router | 1.04x | 141..156 | 0 / 8 | 0.033 | 2.50 | 8.00 | [156, 153, 147, 155, 146, 141, 154, 148] |
+| 2 H2 conns | yardstick: haproxy-tcp-sni | 4.00x | 0..600 | 6 / 8 | 1.732 | 7.00 | 12.77 | [0, 0, 600, 600, 0, 0, 0, 0] |
+| 2 H2 conns | yardstick: haproxy-l7-h2 | 1.09x | 141..164 | 0 / 8 | 0.041 | 2.06 | 7.04 | [141, 146, 152, 164, 150, 149, 148, 150] |
+| 4 H2 conns | (a) sni-passthrough | 2.00x | 0..300 | 4 / 8 | 1.000 | 3.35 | 9.55 | [300, 0, 0, 0, 0, 300, 300, 300] |
+| 4 H2 conns | (b) shared-l7 | 1.09x | 137..163 | 0 / 8 | 0.057 | 1.98 | 6.97 | [144, 146, 152, 142, 159, 137, 163, 157] |
+| 4 H2 conns | (c) passthrough+tenant-router | 1.08x | 140..162 | 0 / 8 | 0.049 | 2.14 | 7.66 | [140, 162, 154, 142, 150, 157, 143, 152] |
+| 4 H2 conns | yardstick: haproxy-tcp-sni | 2.00x | 0..300 | 4 / 8 | 1.000 | 3.31 | 9.49 | [300, 0, 0, 0, 300, 0, 300, 300] |
+| 4 H2 conns | yardstick: haproxy-l7-h2 | 1.05x | 140..158 | 0 / 8 | 0.033 | 1.97 | 7.16 | [148, 158, 152, 140, 155, 149, 150, 148] |
+| 8 H2 conns (uniform) | (a) sni-passthrough | 1.00x | 150..150 | 0 / 8 | 0.000 | 1.80 | 6.98 | [150, 150, 150, 150, 150, 150, 150, 150] |
+| 8 H2 conns (uniform) | (b) shared-l7 | 1.06x | 144..159 | 0 / 8 | 0.028 | 1.96 | 6.68 | [150, 148, 153, 159, 150, 149, 147, 144] |
+| 8 H2 conns (uniform) | (c) passthrough+tenant-router | 1.05x | 145..158 | 0 / 8 | 0.029 | 2.17 | 7.34 | [151, 145, 145, 152, 158, 151, 153, 145] |
+| 8 H2 conns (uniform) | yardstick: haproxy-tcp-sni | 1.00x | 150..150 | 0 / 8 | 0.000 | 1.70 | 6.97 | [150, 150, 150, 150, 150, 150, 150, 150] |
+| 8 H2 conns (uniform) | yardstick: haproxy-l7-h2 | 1.09x | 142..163 | 0 / 8 | 0.042 | 1.95 | 6.91 | [163, 145, 147, 154, 142, 146, 154, 149] |
+| 8 H2 conns (skewed 35/25/40) | (a) sni-passthrough | 2.80x | 72..420 | 0 / 8 | 0.833 | 2.12 | 17.21 | [72, 420, 300, 84, 84, 84, 84, 72] |
+| 8 H2 conns (skewed 35/25/40) | (b) shared-l7 | 1.04x | 144..156 | 0 / 8 | 0.027 | 2.21 | 7.20 | [147, 146, 152, 149, 144, 156, 151, 155] |
+| 8 H2 conns (skewed 35/25/40) | (c) passthrough+tenant-router | 1.09x | 136..164 | 0 / 8 | 0.060 | 2.32 | 7.62 | [164, 161, 136, 145, 150, 145, 156, 143] |
+| 8 H2 conns (skewed 35/25/40) | yardstick: haproxy-tcp-sni | 2.80x | 72..420 | 0 / 8 | 0.833 | 2.34 | 18.09 | [84, 420, 84, 84, 72, 300, 72, 84] |
+| 8 H2 conns (skewed 35/25/40) | yardstick: haproxy-l7-h2 | 1.05x | 143..158 | 0 / 8 | 0.032 | 2.00 | 6.75 | [146, 150, 158, 149, 148, 157, 149, 143] |
+
+## BENCH 4: Scale-From-Zero Hold Comparison (N=10/cell)
+| Mechanism | Clone Cold Start (ms) | p50 TTFB (ms) | p99 TTFB (ms) | Overhead Over Clone (ms) | TCP SYN RTO Stalls | Client-Visible Behavior |
+|---|---:|---:|---:|---:|---:|---|
+| Proxy ClientHello hold | 10 | 12.57 | 12.64 | +2.57 | 0 | TCP connects immediately; TLS handshake completes seamlessly after clone attach |
+| Switch SYN packet hold | 10 | 12.67 | 12.77 | +2.67 | 0 | TCP SYN held silently until clone attaches (<1s RTO); zero proxy hop once attached |
+| Proxy ClientHello hold | 50 | 52.51 | 53.01 | +2.51 | 0 | TCP connects immediately; TLS handshake completes seamlessly after clone attach |
+| Switch SYN packet hold | 50 | 52.26 | 52.49 | +2.26 | 0 | TCP SYN held silently until clone attaches (<1s RTO); zero proxy hop once attached |
+| Proxy ClientHello hold | 150 | 152.40 | 152.62 | +2.40 | 0 | TCP connects immediately; TLS handshake completes seamlessly after clone attach |
+| Switch SYN packet hold | 150 | 152.30 | 152.57 | +2.30 | 0 | TCP SYN held silently until clone attaches (<1s RTO); zero proxy hop once attached |
+| Proxy hold timeout (50ms cap) | 200 | 51.48 | 51.63 | +1.48 | 0 | Explicit TLS fatal internal_error alert (0x50) at deadline; held buffer freed |
+```
+
+
+---
+
+## Wave 3B: Full 3-Crate M6 End-to-End Dataplane (`NetStack` <-> `SharedMemNicPort` <-> `Switch` <-> `EdgeRouter`)
+
+### Environment & Reproduction
+
+- **Commit**: `02b43899f09854d71dfc2abec81a86348ffa44cb` (`02b4389`)
+- **Command**:
+  ```bash
+  cargo bench -p rvisor-infra-edge --bench m6_e2e_bench
+  ```
+- **Toolchain**: `rustc 1.100.0 (0ef1bc386 2026-11-09)` / `cargo 1.100.0 (3acc79c0c 2026-11-05)`
+- **Build Profile**: `bench` (`--release` optimized)
+- **OS / Kernel**: `Linux 6.18.58.1-microsoft-standard-WSL2 x86_64`
+- **Hardware**: AMD Ryzen 9 9950X3D 16-Core Processor (16 cores / 32 hardware threads, 768 KiB L1d, 512 KiB L1i, 16 MiB L2, 96 MiB L3), 78 GiB RAM
+- **Repetitions**: 3 consecutive back-to-back runs after compilation
+
+### Summary (3 Repeated Runs)
+
+#### 1. End-to-End Sandbox-to-Sandbox TCP Bulk (`NetStack` <-> `SharedMemNicPort` (`rvisor-ring`) <-> `Switch`)
+
+| Path / Mode | Transfer | Median | Min–Max Spread | Frames / Segments |
+|---|---:|---:|---:|---|
+| Same-worker 64 KiB GSO (Offloaded csum) | 32 MiB | **35.65 Gbps** (`7.53 ms`) | `35.13–36.33 Gbps` (`7.39–7.64 ms`) | 780 GSO frames, 0 segs |
+| Same-worker 64 KiB GSO (Software csum) | 32 MiB | **33.05 Gbps** (`8.12 ms`) | `30.21–33.12 Gbps` (`8.10–8.89 ms`) | 780 GSO frames, 0 segs |
+| Cross-worker UDP `RVTN` v2 plain | 8 MiB | **2.40 Gbps** (`27.97 ms`) | `2.06–2.47 Gbps` (`27.22–32.55 ms`) | 205 GSO -> 5,915 segs -> 195 GRO |
+| Cross-worker UDP `RVTN` v2 HMAC-SHA256 | 8 MiB | **0.83 Gbps** (`80.95 ms`) | `0.82–0.86 Gbps` (`77.98–81.92 ms`) | 205 GSO -> 5,915 segs -> 195 GRO |
+
+#### 2. End-to-End 64 B TCP + Egress NAT + `Switch` + `EdgeRouter` Round-Trip Latency
+
+| Mode | Samples | Median p50 / p99 | Min–Max Spread (p50; p99) |
+|---|---:|---:|---:|
+| In-proc 3-crate (`NetStack` NAT + `SharedMemNicPort` + `Switch` + `EdgeRouter::route_internet_packet_fast`) | 2,000 | **2.79 us / 7.72 us** | `2.75–2.83 us`; `7.02–8.00 us` |
+| Live UDP `RVTN` v2 HMAC-SHA256 (`Switch` <-> `EdgeUdpNode` loopback) | 500 | **2,216.64 us / 2,305.06 us** | `2,209.43–2,218.04 us`; `2,302.73–2,394.05 us` |
+
+#### 3. End-to-End Live Migration Cutover Pause (`NetStack` + TLS 1.3 + `SharedMemNicPort::drain_rx_from_checked` + Standby Restore)
+
+| Scale | Samples | Total Median p50 / p99 | Min–Max Spread (p50; p99) | Median Phase Breakdown (snap / drain / restore) |
+|---|---:|---:|---:|---:|
+| 1 TCP + 1 TLS 1.3 conn, 16 queued x 1,500 B RX | 200 | **6.98 us / 15.28 us** | `6.78–7.20 us`; `15.21–22.39 us` | `1.16 / 1.68 / 4.18 us` |
+| 64 TCP + 64 TLS 1.3 conns, 64 queued x 1,500 B RX | 100 | **37.97 us / 72.06 us** | `36.43–41.50 us`; `56.76–87.27 us` | `8.45 / 7.23 / 22.44 us` |
+
+### Decisions Guided by These Numbers
+
+1. **Full-stack same-worker GSO sustains 33.1–35.7 Gbps end-to-end**: Even across two full RFC 9293 `NetStack` instances, two `rvisor-ring` shared-memory SPSC NIC rings, and `Switch`, preserving 64 KiB GSO frames yields **35.65 Gbps** (offloaded) / **33.05 Gbps** (software checksum) — **14.9x faster** than cross-worker UDP segmentation (`2.40 Gbps`) and **43.0x faster** than cross-worker pure-Rust HMAC-SHA256 (`0.83 Gbps`).
+2. **3-crate userspace dataplane RTT is 2.79 us p50; `EdgeUdpNode` event-loop sleep dominates live loopback RTT**: The full `NetStack` (TCP + RFC 1624 NAT) + `SharedMemNicPort` + `Switch` + `EdgeRouter` round trip takes **2.79 us p50** (`7.72 us p99`). Adding live `EdgeUdpNode` loopback sockets adds `~2.2 ms` because `EdgeUdpNode`'s current background polling loop sleeps `1 ms` per idle poll on both outbound and return legs — replacing that 1 ms sleep with `epoll` / blocking `recv_from` is the highest-leverage latency optimization for future edge dataplane waves.
+3. **End-to-end live migration cutover pause stays under 40 us at 64 TCP + 64 TLS 1.3 connections**: Snapshotting `NetStack` + `TlsConnTable` (compact 120 B rows), draining 64 queued 1,500 B frames from `SharedMemNicPort` via exact byte cursor, and lazily restoring + committing standby takes **37.97 us p50** (**6.98 us p50** for 1 connection + 16 queued RX frames), confirming live cutover adds negligible pause time compared to WAN RTT.
+
+### What Was Not Measured Here
+
+- Multi-process warden/worker isolation across separate address spaces and bare-metal Linux NUMA scaling (measured in-process across threads on WSL2 Linux 6.18.58).
+- Kernel `UDP_SEGMENT` / `UDP_GRO` / `epoll` / `io_uring` NIC offload and hardware SHA-NI HMAC acceleration on physical NICs.
+- 3-column end-to-end guest comparison (`native Linux` vs `runsc` vs `rvisor`), which belongs in `rvisor-bench`.
+
+### Raw Output (3 Runs at `02b4389`)
+
+```text
+=== RUN 1 ===
+    Finished `bench` profile [optimized] target(s) in 0.01s
+     Running benches/m6_e2e_bench.rs (target/release/build/rvisor-infra-edge/79d73cad2d1c6f6f/out/m6_e2e_bench-79d73cad2d1c6f6f)
+=== Wave 3B: Full 3-Crate M6 End-to-End Dataplane Benchmark ===
+
+=== 1. End-to-End Sandbox-to-Sandbox TCP Bulk (NetStack <-> SharedMemNicPort <-> Switch) ===
+  Same-worker 64 KiB GSO (Offloaded csum, 32 MiB) |   35.13 Gbps |    7.64 ms | gso=  780 segs=     0 gro=    0
+  Same-worker 64 KiB GSO (Software csum,  32 MiB) |   30.21 Gbps |    8.89 ms | gso=  780 segs=     0 gro=    0
+  Cross-worker UDP RVTN v2 plain          (8 MiB) |    2.40 Gbps |   27.97 ms | gso=  205 segs=  5915 gro=  195
+  Cross-worker UDP RVTN v2 HMAC-SHA256    (8 MiB) |    0.83 Gbps |   80.95 ms | gso=  205 segs=  5915 gro=  195
+
+=== 2. End-to-End 64 B TCP + Egress NAT + Switch + EdgeRouter RTT Latency ===
+  In-proc 3-crate (NAT + ShmNic + Switch + Edge) | n=2000 | p50=   2.83 us | p99=   8.00 us | mean=   3.19 us
+  Live UDP RVTN v2 HMAC (EdgeUdpNode loopback) | n= 500 | p50=2218.04 us | p99=2302.73 us | mean=2217.36 us
+
+=== 3. End-to-End Live Migration Cutover Pause (NetStack + TLS 1.3 + ShmNic Drain + Restore) ===
+  1 TCP + 1 TLS conn, 16 queued x 1,500 B RX   | total p50=  6.78 us p99= 15.28 us | snap= 1.16 drain= 1.62 restore= 4.03 us
+  64 TCP + 64 TLS conns, 64 queued x 1,500 B RX | total p50= 36.43 us p99= 87.27 us | snap= 8.28 drain= 6.80 restore=21.41 us
+
+=== RUN 2 ===
+    Finished `bench` profile [optimized] target(s) in 0.01s
+     Running benches/m6_e2e_bench.rs (target/release/build/rvisor-infra-edge/79d73cad2d1c6f6f/out/m6_e2e_bench-79d73cad2d1c6f6f)
+=== Wave 3B: Full 3-Crate M6 End-to-End Dataplane Benchmark ===
+
+=== 1. End-to-End Sandbox-to-Sandbox TCP Bulk (NetStack <-> SharedMemNicPort <-> Switch) ===
+  Same-worker 64 KiB GSO (Offloaded csum, 32 MiB) |   36.33 Gbps |    7.39 ms | gso=  780 segs=     0 gro=    0
+  Same-worker 64 KiB GSO (Software csum,  32 MiB) |   33.05 Gbps |    8.12 ms | gso=  780 segs=     0 gro=    0
+  Cross-worker UDP RVTN v2 plain          (8 MiB) |    2.06 Gbps |   32.55 ms | gso=  205 segs=  5915 gro=  195
+  Cross-worker UDP RVTN v2 HMAC-SHA256    (8 MiB) |    0.82 Gbps |   81.92 ms | gso=  205 segs=  5915 gro=  195
+
+=== 2. End-to-End 64 B TCP + Egress NAT + Switch + EdgeRouter RTT Latency ===
+  In-proc 3-crate (NAT + ShmNic + Switch + Edge) | n=2000 | p50=   2.79 us | p99=   7.72 us | mean=   3.16 us
+  Live UDP RVTN v2 HMAC (EdgeUdpNode loopback) | n= 500 | p50=2216.64 us | p99=2305.06 us | mean=2223.91 us
+
+=== 3. End-to-End Live Migration Cutover Pause (NetStack + TLS 1.3 + ShmNic Drain + Restore) ===
+  1 TCP + 1 TLS conn, 16 queued x 1,500 B RX   | total p50=  6.98 us p99= 22.39 us | snap= 1.13 drain= 1.68 restore= 4.18 us
+  64 TCP + 64 TLS conns, 64 queued x 1,500 B RX | total p50= 37.97 us p99= 56.76 us | snap= 8.45 drain= 7.23 restore=22.44 us
+
+=== RUN 3 ===
+    Finished `bench` profile [optimized] target(s) in 0.01s
+     Running benches/m6_e2e_bench.rs (target/release/build/rvisor-infra-edge/79d73cad2d1c6f6f/out/m6_e2e_bench-79d73cad2d1c6f6f)
+=== Wave 3B: Full 3-Crate M6 End-to-End Dataplane Benchmark ===
+
+=== 1. End-to-End Sandbox-to-Sandbox TCP Bulk (NetStack <-> SharedMemNicPort <-> Switch) ===
+  Same-worker 64 KiB GSO (Offloaded csum, 32 MiB) |   35.65 Gbps |    7.53 ms | gso=  780 segs=     0 gro=    0
+  Same-worker 64 KiB GSO (Software csum,  32 MiB) |   33.12 Gbps |    8.10 ms | gso=  780 segs=     0 gro=    0
+  Cross-worker UDP RVTN v2 plain          (8 MiB) |    2.47 Gbps |   27.22 ms | gso=  205 segs=  5915 gro=  195
+  Cross-worker UDP RVTN v2 HMAC-SHA256    (8 MiB) |    0.86 Gbps |   77.98 ms | gso=  205 segs=  5915 gro=  195
+
+=== 2. End-to-End 64 B TCP + Egress NAT + Switch + EdgeRouter RTT Latency ===
+  In-proc 3-crate (NAT + ShmNic + Switch + Edge) | n=2000 | p50=   2.75 us | p99=   7.02 us | mean=   3.06 us
+  Live UDP RVTN v2 HMAC (EdgeUdpNode loopback) | n= 500 | p50=2209.43 us | p99=2394.05 us | mean=2219.44 us
+
+=== 3. End-to-End Live Migration Cutover Pause (NetStack + TLS 1.3 + ShmNic Drain + Restore) ===
+  1 TCP + 1 TLS conn, 16 queued x 1,500 B RX   | total p50=  7.20 us p99= 15.21 us | snap= 1.23 drain= 1.69 restore= 4.26 us
+  64 TCP + 64 TLS conns, 64 queued x 1,500 B RX | total p50= 41.50 us p99= 72.06 us | snap= 9.01 drain= 7.70 restore=22.77 us
+```
+
+
+---
+
+## Pass 2 Optimization: `EdgeUdpNode` Per-Socket Blocking `recv_from` + Condvar Cold-Lookup Holds
+
+### Motivation & Change
+
+In the initial Wave 3B baseline (`02b4389`), `EdgeUdpNode` polled three non-blocking UDP sockets in a single thread with `thread::sleep(Duration::from_millis(1))` when idle, adding `~2.2 ms` to live loopback round trips (`2,216.64 us p50`) even though the in-process 3-crate userspace dataplane took only `2.79 us p50`.
+
+Commit `87cbc79` replaces the 1 ms polling loop in `crates/rvisor-infra-edge/src/router.rs` (`#![forbid(unsafe_code)]`, zero new dependencies) with:
+- Three dedicated blocking `UdpSocket::recv_from` threads (`rvisor-edge-internet`, `rvisor-edge-tunnel`, `rvisor-edge-inter-region`) so inbound internet, worker tunnel, and L10 inter-region frames wake immediately on kernel delivery with zero idle CPU spin.
+- One condvar-parked cold-lookup hold timer thread (`rvisor-edge-holds`) that stays parked indefinitely when `held_packet_count() == 0` and polls every `250 us` only while cold-lookup packets are actively held.
+- Immediate teardown in `EdgeUdpNode::shutdown()` / `Drop` via `stop` release store, condvar broadcast, and 0-byte self-wakeup datagrams to each bound address (with `0.0.0.0`/`::` mapped to localhost and a 25 ms read-timeout fallback).
+
+### Environment & Reproduction
+
+- **Commit**: `87cbc799e98ad25b21e9575d64901bd25a460f51` (`87cbc79`)
+- **Command**:
+  ```bash
+  cargo bench -p rvisor-infra-edge --bench m6_e2e_bench
+  ```
+- **Toolchain**: `rustc 1.100.0 (0ef1bc386 2026-11-09)` / `cargo 1.100.0 (3acc79c0c 2026-11-05)`
+- **Build Profile**: `bench` (`--release` optimized)
+- **OS / Kernel**: `Linux 6.18.58.1-microsoft-standard-WSL2 x86_64`
+- **Hardware**: AMD Ryzen 9 9950X3D 16-Core Processor (16 cores / 32 hardware threads, 768 KiB L1d, 512 KiB L1i, 16 MiB L2, 96 MiB L3), 78 GiB RAM
+- **Repetitions**: 3 consecutive back-to-back runs after compilation (same-run measurement of in-process 3-crate RTT and live `EdgeUdpNode` loopback RTT)
+
+### Summary (3 Repeated Runs at `87cbc79`)
+
+#### Same-Run 64 B TCP + Egress NAT + `Switch` + `EdgeRouter` Round-Trip Latency
+
+| Mode | Samples | Median p50 / p99 | Min–Max Spread (p50; p99) | Change vs `02b4389` (1 ms poll) |
+|---|---:|---:|---:|---|
+| In-proc 3-crate (`NetStack` NAT + `SharedMemNicPort` + `Switch` + `EdgeRouter::route_internet_packet_fast`) | 2,000 | **2.67 us / 7.73 us** | `2.66–2.70 us`; `7.58–9.38 us` | Parity (`2.79 us` baseline) |
+| Live UDP `RVTN` v2 HMAC-SHA256 (`Switch` <-> `EdgeUdpNode` loopback) | 500 | **116.84 us / 209.34 us** | `109.94–119.56 us`; `191.92–610.23 us` | **19.0x lower p50** (`-2,099.80 us` from `2,216.64 us`), **11.0x lower p99** (`-2,095.72 us` from `2,305.06 us`) |
+
+#### Other Wave 3B Sections in the Same 3 Runs
+
+| Workload | Median | Min–Max Spread |
+|---|---:|---:|
+| Same-worker 64 KiB GSO (Offloaded / Software csum, 32 MiB) | **36.35 Gbps** / **34.20 Gbps** | `21.43–39.64 Gbps` / `19.25–34.38 Gbps` |
+| Cross-worker UDP `RVTN` v2 (Plain / HMAC-SHA256, 8 MiB) | **2.42 Gbps** / **0.86 Gbps** | `1.54–2.52 Gbps` / `0.83–0.88 Gbps` |
+| Live migration cutover pause (1 conn, 16 RX / 64 conns, 64 RX) | **7.34 us** / **35.74 us** (p50) | `6.60–18.16 us` / `34.11–45.71 us` |
+
+*(Note: Run 3 experienced brief host scheduler contention on the shared WSL2 machine, reflected in the bulk transfer min and the `610.23 us` live p99 outlier; all 3 runs stayed within `109.94–119.56 us` live p50.)*
+
+### Decision Guided by These Numbers
+
+- Replacing `EdgeUdpNode`'s 1 ms non-blocking poll sleep with per-socket blocking `recv_from` threads + a condvar-parked hold timer cuts live loopback 3-crate RTT by **19.0x** (`2,216.64 us` -> **`116.84 us`** median p50) with zero idle CPU spin, zero `unsafe` code, and zero extra dependencies. The remaining `~114 us` over the `2.67 us` in-proc userspace path is the kernel loopback UDP + blocking-thread wakeup cost across 4 UDP datagrams (`Switch -> EdgeUdpNode -> peer -> EdgeUdpNode -> Switch`) on WSL2 Linux `6.18.58`.
+
+### Raw Output (3 Runs at `87cbc79`)
+
+```text
+=== RUN 1 ===
+    Finished `bench` profile [optimized] target(s) in 0.01s
+     Running benches/m6_e2e_bench.rs (target/release/build/rvisor-infra-edge/79d73cad2d1c6f6f/out/m6_e2e_bench-79d73cad2d1c6f6f)
+=== Wave 3B: Full 3-Crate M6 End-to-End Dataplane Benchmark ===
+
+=== 1. End-to-End Sandbox-to-Sandbox TCP Bulk (NetStack <-> SharedMemNicPort <-> Switch) ===
+  Same-worker 64 KiB GSO (Offloaded csum, 32 MiB) |   36.35 Gbps |    7.38 ms | gso=  780 segs=     0 gro=    0
+  Same-worker 64 KiB GSO (Software csum,  32 MiB) |   34.20 Gbps |    7.85 ms | gso=  780 segs=     0 gro=    0
+  Cross-worker UDP RVTN v2 plain          (8 MiB) |    2.42 Gbps |   27.77 ms | gso=  205 segs=  5915 gro=  195
+  Cross-worker UDP RVTN v2 HMAC-SHA256    (8 MiB) |    0.86 Gbps |   78.15 ms | gso=  205 segs=  5915 gro=  195
+
+=== 2. End-to-End 64 B TCP + Egress NAT + Switch + EdgeRouter RTT Latency ===
+  In-proc 3-crate (NAT + ShmNic + Switch + Edge) | n=2000 | p50=   2.66 us | p99=   9.38 us | mean=   3.11 us
+  Live UDP RVTN v2 HMAC (EdgeUdpNode loopback) | n= 500 | p50= 116.84 us | p99= 191.92 us | mean= 120.22 us
+
+=== 3. End-to-End Live Migration Cutover Pause (NetStack + TLS 1.3 + ShmNic Drain + Restore) ===
+  1 TCP + 1 TLS conn, 16 queued x 1,500 B RX   | total p50=  7.34 us p99= 16.97 us | snap= 1.87 drain= 1.63 restore= 3.86 us
+  64 TCP + 64 TLS conns, 64 queued x 1,500 B RX | total p50= 34.11 us p99= 51.86 us | snap= 7.24 drain= 6.48 restore=20.31 us
+
+=== RUN 2 ===
+    Finished `bench` profile [optimized] target(s) in 0.01s
+     Running benches/m6_e2e_bench.rs (target/release/build/rvisor-infra-edge/79d73cad2d1c6f6f/out/m6_e2e_bench-79d73cad2d1c6f6f)
+=== Wave 3B: Full 3-Crate M6 End-to-End Dataplane Benchmark ===
+
+=== 1. End-to-End Sandbox-to-Sandbox TCP Bulk (NetStack <-> SharedMemNicPort <-> Switch) ===
+  Same-worker 64 KiB GSO (Offloaded csum, 32 MiB) |   39.64 Gbps |    6.77 ms | gso=  780 segs=     0 gro=    0
+  Same-worker 64 KiB GSO (Software csum,  32 MiB) |   34.38 Gbps |    7.81 ms | gso=  780 segs=     0 gro=    0
+  Cross-worker UDP RVTN v2 plain          (8 MiB) |    2.52 Gbps |   26.62 ms | gso=  205 segs=  5915 gro=  195
+  Cross-worker UDP RVTN v2 HMAC-SHA256    (8 MiB) |    0.88 Gbps |   75.85 ms | gso=  205 segs=  5915 gro=  195
+
+=== 2. End-to-End 64 B TCP + Egress NAT + Switch + EdgeRouter RTT Latency ===
+  In-proc 3-crate (NAT + ShmNic + Switch + Edge) | n=2000 | p50=   2.67 us | p99=   7.58 us | mean=   3.03 us
+  Live UDP RVTN v2 HMAC (EdgeUdpNode loopback) | n= 500 | p50= 109.94 us | p99= 209.34 us | mean= 121.80 us
+
+=== 3. End-to-End Live Migration Cutover Pause (NetStack + TLS 1.3 + ShmNic Drain + Restore) ===
+  1 TCP + 1 TLS conn, 16 queued x 1,500 B RX   | total p50= 18.16 us p99= 38.38 us | snap= 4.09 drain= 3.86 restore= 9.94 us
+  64 TCP + 64 TLS conns, 64 queued x 1,500 B RX | total p50= 45.71 us p99= 69.65 us | snap=11.44 drain= 8.15 restore=25.90 us
+
+=== RUN 3 ===
+    Finished `bench` profile [optimized] target(s) in 0.02s
+     Running benches/m6_e2e_bench.rs (target/release/build/rvisor-infra-edge/79d73cad2d1c6f6f/out/m6_e2e_bench-79d73cad2d1c6f6f)
+=== Wave 3B: Full 3-Crate M6 End-to-End Dataplane Benchmark ===
+
+=== 1. End-to-End Sandbox-to-Sandbox TCP Bulk (NetStack <-> SharedMemNicPort <-> Switch) ===
+  Same-worker 64 KiB GSO (Offloaded csum, 32 MiB) |   21.43 Gbps |   12.52 ms | gso=  780 segs=     0 gro=    0
+  Same-worker 64 KiB GSO (Software csum,  32 MiB) |   19.25 Gbps |   13.95 ms | gso=  780 segs=     0 gro=    0
+  Cross-worker UDP RVTN v2 plain          (8 MiB) |    1.54 Gbps |   43.62 ms | gso=  205 segs=  5915 gro=  195
+  Cross-worker UDP RVTN v2 HMAC-SHA256    (8 MiB) |    0.83 Gbps |   81.32 ms | gso=  205 segs=  5915 gro=  195
+
+=== 2. End-to-End 64 B TCP + Egress NAT + Switch + EdgeRouter RTT Latency ===
+  In-proc 3-crate (NAT + ShmNic + Switch + Edge) | n=2000 | p50=   2.70 us | p99=   7.73 us | mean=   3.08 us
+  Live UDP RVTN v2 HMAC (EdgeUdpNode loopback) | n= 500 | p50= 119.56 us | p99= 610.23 us | mean= 128.37 us
+
+=== 3. End-to-End Live Migration Cutover Pause (NetStack + TLS 1.3 + ShmNic Drain + Restore) ===
+  1 TCP + 1 TLS conn, 16 queued x 1,500 B RX   | total p50=  6.60 us p99= 14.60 us | snap= 1.03 drain= 1.62 restore= 3.97 us
+  64 TCP + 64 TLS conns, 64 queued x 1,500 B RX | total p50= 35.74 us p99= 56.55 us | snap= 7.42 drain= 6.78 restore=21.48 us
+```

@@ -1,5 +1,82 @@
 #![forbid(unsafe_code)]
 
-//! Warden client side of shared volumes: sessions, leases, and publish.
+//! Warden client side of shared volumes (`rvisor-warden-volume`, M9 V2 + V3).
 //!
-//! Step 0 workspace stub.
+//! Implements close-to-open shared-volume mounting for sandboxes with zero `unsafe` code
+//! and zero external dependencies beyond `rvisor-protocol`, `rvisor-ring`, and
+//! `rvisor-kernel-core`:
+//!
+//! - **Transport & Idempotent Sessions** ([`transport`], [`session`]): [`VolumeTransport`]
+//!   trait, safe [`RingVolumeTransport`] over [`rvisor_ring::RingEndpoint`], pluggable
+//!   [`BlobUploader`] / [`BlobReader`], and [`VolumeSession`] with monotonic sequence
+//!   numbers, epoch-fenced reconnect, held-lease re-presentation, and exactly-once replay.
+//! - **Close-to-Open Mount & Extent Cache** ([`mount`], [`cache`]): [`SharedVolumeMount`]
+//!   with 4 KiB-aligned local dirty overlay recording base extent versions, strict publish
+//!   triggers (`close`, `fsync`, `unlock`, `msync`, `munmap_shared`), and writable shared
+//!   mapping gating (`SharedMmapRefused` unless holding an active `Exclusive` lease).
+//! - **Local Advisory Byte-Range Locks** ([`locks`]): full Linux POSIX / OFD byte-range
+//!   conflict, splitting, and coalescing executed 100% locally under an `Exclusive` lease
+//!   with `HandoverLocks` on recall.
+//! - **Recall with Progress Reporting** ([`recall`]): chunked dirty publish emitting
+//!   `ReportRecallProgress` heartbeats and preserving unpublished data with base versions
+//!   when fenced by `StaleLeaseEpoch`.
+//! - **Directory Lease Batching** ([`dir_lease`]): reserved inode ranges, local nested
+//!   subdirectories, `max_batch_ops` / `max_batch_age` caps, `fsync` creation flushing,
+//!   and lock-free-across-RPC deadlock-free cross-directory renames.
+//! - **Clone & Resume Snapshots** ([`snapshot`]): [`VolumeMountSnapshot`] manifest
+//!   serialization, `restore_resume` keeping leases, and `restore_clone` stripping leases
+//!   while preserving strict base-extent version guards.
+
+pub mod cache;
+pub mod dir_lease;
+pub mod error;
+pub mod locks;
+pub mod mount;
+pub mod proto;
+pub mod recall;
+pub mod session;
+pub mod snapshot;
+pub mod transport;
+
+pub use cache::{ActiveFileLease, DirtyPage, InodeCacheEntry, PAGE_SIZE};
+pub use dir_lease::{DirLeaseConfig, DirLeaseManager, MAX_SERVER_DIR_BATCH_OPS, SnapshotDirLease};
+pub use error::{VolumeClientError, wire_code};
+pub use locks::LocalLockTable;
+pub use mount::{MountConfig, SharedVolumeMount};
+pub use proto::{
+    BlobSlice, ByteRangeLock, DirBatchOp, DirEntry, DirLeaseEpoch, EXTENT_ALIGN, Extent,
+    ExtentBacking, ExtentDelta, ExtentVersion, ExternalExtentRef, ExternalPin, FileKind, HeldLease,
+    InodeAttr, InodeId, LeaseEpoch, LeaseMode, LockKind, LockOwner, LockResult,
+    MAX_VOLUME_FRAME_LEN, MIN_VOLUME_PROTO_VERSION, OpenFlags, OpenHandle, ROOT_INODE,
+    RecallNotice, RecallReason, SessionId, VOLUME_FRAME_MAGIC, VOLUME_PROTO_VERSION,
+    VolumeFrameHeader, VolumeFsyncMode, VolumeId, VolumeMessage, VolumeRequest,
+    VolumeRequestEnvelope, VolumeResponse, WireVolumeError, is_supported_volume_version,
+    negotiate_volume_version,
+};
+pub use recall::{
+    DEFAULT_RECALL_CHUNK_BYTES, DirRecallOutcome, FileRecallOutcome, RecallOutcome,
+    SharedMmapRecallPolicy,
+};
+pub use session::{DEFAULT_MAX_RECONNECT_RETRIES, ReconnectOutcome, SessionInfo, VolumeSession};
+pub use snapshot::{
+    SnapshotDirtyExtent, SnapshotDirtyInode, SnapshotFileLease, SnapshotInodeLocks,
+    SnapshotOpenHandle, VOLUME_SNAPSHOT_MAGIC, VOLUME_SNAPSHOT_VERSION, VolumeMountSnapshot,
+};
+pub use transport::{
+    BlobReader, BlobUploader, RelayVolumeTransport, RingVolumePeer, RingVolumeTransport,
+    VolumeTransport,
+};
+
+/// Kernel lock level corresponding to directory-lease local metadata state.
+///
+/// Matches [`rvisor_kernel_core::LockLevel::DentryRow`]; no lock at this or any other
+/// level is ever held across a [`VolumeTransport`] RPC or blob I/O call.
+pub const DIR_LEASE_LOCK_LEVEL: rvisor_kernel_core::LockLevel =
+    rvisor_kernel_core::LockLevel::DentryRow;
+
+/// Kernel lock level corresponding to per-inode file content and dirty-extent state.
+///
+/// Matches [`rvisor_kernel_core::LockLevel::FileContent`]; never held across a
+/// [`VolumeTransport`] RPC or blob I/O call.
+pub const FILE_CONTENT_LOCK_LEVEL: rvisor_kernel_core::LockLevel =
+    rvisor_kernel_core::LockLevel::FileContent;

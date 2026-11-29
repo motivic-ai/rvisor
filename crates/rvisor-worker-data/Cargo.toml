@@ -1,0 +1,15 @@
+[package]
+name = "rvisor-worker-data"
+description = "Per-machine data relay and shared-memory fast path over rvisor-ring"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+
+[dependencies]
+rvisor-ring = { workspace = true }
+rvisor-lease = { workspace = true }
+
+[lints]
+workspace = true

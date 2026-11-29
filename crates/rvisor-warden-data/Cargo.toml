@@ -1,0 +1,15 @@
+[package]
+name = "rvisor-warden-data"
+description = "Warden client side of data primitives: shared-memory ring transport and lease deadline enforcement"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+
+[dependencies]
+rvisor-ring = { workspace = true }
+rvisor-lease = { workspace = true }
+
+[lints]
+workspace = true

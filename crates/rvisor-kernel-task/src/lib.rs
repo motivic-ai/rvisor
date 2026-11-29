@@ -1,5 +1,99 @@
 #![forbid(unsafe_code)]
 
-//! Tasks, signal queues, clocks, credentials, wait table, and wait interface.
+//! Tasks, signal queues, clocks, process tree, futexes, wait table, narrow wait
+//! interface, and stop-the-world coordinator (`rvisor-kernel-task`, Packages R4,
+//! R6 task half, F7, F10 task half, S3, S5a/S5b helpers).
 //!
-//! Step 0 workspace stub.
+//! # Architecture
+//! - **Columnar tables ([`TaskTables`]):** `Table<Task>`, `Table<ThreadGroup>`,
+//!   and `Table<SignalHandlers>` over `rvisor-kernel-table`, storing handles to
+//!   higher kernel object kinds strictly via `rvisor_kernel_core::kind::*`
+//!   markers (zero upward crate dependencies).
+//! - **Task private ownership:** `OwnershipColumn<Task>` (`Unbound`/`Running`/
+//!   `Parked`/`Claimed`) protects [`TaskGeneralRegs`], separate [`TaskFpState`]
+//!   (Issue #20), fixed-layout zero-padding [`RestartRecord`], and
+//!   [`TaskPrivateState`]. Offline quiescence transitions never surrender
+//!   private-row ownership.
+//! - **Multi-thread groups & process tree ([`process`]):** `clone_thread` /
+//!   `clone_thread_with_options` (`CLONE_THREAD`), `fork_process`, zombie
+//!   lifecycle, `wait4`/`waitpid` (`wait_for_child`), reparenting to init or
+//!   subreaper (`PR_SET_CHILD_SUBREAPER`), `tkill`/`tgkill`, and `SIGCHLD`.
+//! - **Sharded futex table & robust list ([`futex`]):** power-of-two cache-line-
+//!   padded hash buckets at `LockLevel::FutexBucket` with ascending bucket-index
+//!   locking on `futex_requeue` / `futex_cmp_requeue`, non-faulting
+//!   [`GuestFutexMemory`] seam dropping locks before `WouldFault`, and
+//!   `exit_robust_list` (`FUTEX_OWNER_DIED` + waiter wake).
+//! - **Stop-the-world coordinator ([`stw`]):** serialized [`StopTheWorldCoordinator`]
+//!   with `WorldStoppedGuard`, vCPU kick hook, interruptible wait unwind, and
+//!   short-wait timeout rollback (never aborting `WaitKind::Short`).
+//! - **Clocks, sleep, & S5a rebase ([`clock`]):** `CLOCK_MONOTONIC`,
+//!   `CLOCK_REALTIME`, and friends read strictly through
+//!   `rvisor_kernel_core::host()` (Rule H1), with [`ClockRebase`] /
+//!   [`ClockOffsets`] and absolute deadlines persisted in [`RestartRecord`].
+//! - **Intrusive wait table ([`wait_queue`]):** Container-guarded
+//!   `WaitQueue`/`WaitEntry` tables at `LockLevel::WaitQueue` with a closed set
+//!   of [`WakeKind`]s (`Task` woken inline; `Epoll`/`Async` deferred onto a
+//!   table-backed [`DeferredList`](rvisor_kernel_table::DeferredList) drained
+//!   only with zero kernel locks held) and a clone `sandbox_epoch` (S5b).
+//! - **Narrow two-kind wait interface ([`wait`]):** [`WaitKind::Interruptible`]
+//!   (wakes on stop-the-world or unblocked signal) vs [`WaitKind::Short`]
+//!   (ignores stop-the-world so mid-commit pager waits are never aborted).
+//! - **Signal queues, masks, and handler sets ([`signal`]):** Standard signal
+//!   coalescing (`1..=31`), FIFO RT signal queuing (`32..=64`) with `SigInfo`,
+//!   unblockable/unignorable `SIGKILL`/`SIGSTOP`, and `CLONE_SIGHAND` shareable
+//!   `SignalHandlers` locked at `LockLevel::ThreadGroupSignal` ->
+//!   `LockLevel::SignalHandlers` with `execve` copy/reset isolation.
+
+pub mod clock;
+pub mod futex;
+pub mod process;
+pub mod regs;
+pub mod restart;
+pub mod signal;
+pub mod stw;
+pub mod tables;
+pub mod wait;
+pub mod wait_queue;
+
+pub use clock::{
+    ClockId, ClockOffsets, ClockRebase, Deadline, SnapshotClocks, apply_signed_offset,
+    timespec_to_nanos,
+};
+pub use futex::{
+    DEFAULT_FUTEX_BUCKETS, FUTEX_BITSET_MATCH_ANY, FUTEX_CLOCK_REALTIME, FUTEX_CMD_MASK,
+    FUTEX_CMP_REQUEUE, FUTEX_OWNER_DIED, FUTEX_PRIVATE_FLAG, FUTEX_REQUEUE, FUTEX_TID_MASK,
+    FUTEX_WAIT, FUTEX_WAIT_BITSET, FUTEX_WAITERS, FUTEX_WAKE, FUTEX_WAKE_BITSET, FUTEX_WAKE_OP,
+    FutexBucketKind, FutexError, FutexKey, FutexMemError, FutexRequeueResult, FutexTable,
+    FutexWaiterKind, GuestFutexMemory, ROBUST_LIST_HEAD_SIZE, ROBUST_LIST_LIMIT,
+    RobustListExitReport, RobustListState,
+};
+pub use process::{
+    CLD_CONTINUED, CLD_DUMPED, CLD_EXITED, CLD_KILLED, CLD_STOPPED, ExitStatus, ExitTaskResult,
+    ForkOptions, PROC_STATE_ALIVE, PROC_STATE_REAPED, PROC_STATE_ZOMBIE, ProcessLifecycleState,
+    ThreadCloneOptions, WAIT_EVENT_CONTINUED, WAIT_EVENT_STOPPED, WCONTINUED, WEXITED, WNOHANG,
+    WNOWAIT, WSTATUS_CONTINUED, WSTOPPED, WUNTRACED, WaitChildError, WaitChildResult,
+    make_sigchld_info, wcoredump, wexitstatus, wifcontinued, wifexited, wifsignaled, wifstopped,
+    wstatus_exited, wstatus_signaled, wstatus_stopped, wstopsig, wtermsig,
+};
+pub use regs::{TaskFpState, TaskGeneralRegs, combine_regs, split_regs};
+pub use restart::{
+    RESTART_FLAG_ACTIVE, RESTART_FLAG_BYPASS_SECCOMP, RESTART_FLAG_DEADLINE_ARMED,
+    RESTART_FLAG_SAVED_SIGMASK, RestartKind, RestartRecord,
+};
+pub use signal::{
+    DEFAULT_MAX_RT_PENDING, DefaultSignalAction, DeliveredSignal, MINSIGSTKSZ_ARM64,
+    PendingSignalQueue, PlainSigAction, QueuedSigInfo, SignalActionTable, SignalDisposition,
+    SignalQueueItem, default_signal_action, is_disposition_ignored, is_rt_signal, is_std_signal,
+    is_uncatchable, is_valid_signal,
+};
+pub use stw::{StopTheWorldCoordinator, StopWorldError, WorldStoppedGuard};
+pub use tables::{
+    GroupSignalState, ProcessTreeLinks, SpawnedTask, TASK_FLAG_ALIVE, TASK_FLAG_EXITING,
+    TASK_FLAG_STOP_REQUESTED, TaskAtomics, TaskHandleSet, TaskHandles, TaskMeta, TaskPrivateState,
+    TaskTables, ThreadGroupAtomics, ThreadGroupMeta,
+};
+pub use wait::{SleepResult, TaskWaiterTable, WaitKind, WaitResult, WaitTicket};
+pub use wait_queue::{
+    DeferredAction, DeferredItem, NotifyResult, WAIT_FLAG_EXCLUSIVE, WAIT_FLAG_ONE_SHOT,
+    WaitEntrySpec, WaitQueueState, WaitTable, WakeKind,
+};

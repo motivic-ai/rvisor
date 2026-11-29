@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Syscall tree, run loop, ELF loader, process lifecycle, and signal delivery.
+//! Syscall tree, run loop, static ELF64 loader, process lifecycle, and signal delivery.
 //!
 //! Syscall implementations live one-file-per-item under `src/sys/`. `build.rs`
 //! scans that directory at build time to emit the module list and static
@@ -10,6 +10,32 @@
 //! compile time without any shared hand-edited registration file.
 
 use rvisor_kernel_abi::errno::Errno;
+
+pub mod arch_regs;
+pub mod ctx;
+pub mod elf;
+pub mod runloop;
+pub mod signal;
+
+pub use arch_regs::{
+    load_x86_64_fp_state, load_x86_64_general_regs, load_x86_64_regs, set_x86_64_fs_base,
+    set_x86_64_gs_base, store_x86_64_fp_state, store_x86_64_general_regs, store_x86_64_regs,
+    syscall_insn_len, task_fp_to_x86_64_fp, task_general_regs_to_x86_64, x86_64_fp_to_task_fp,
+    x86_64_fs_base, x86_64_gs_base, x86_64_to_task_general_regs,
+};
+pub use ctx::{GuestMm, SyscallCtx};
+pub use elf::{
+    DEFAULT_STACK_SIZE, ElfLoadError, ElfLoadSpec, LoadedElf, load_static_elf64,
+    load_static_elf64_for_arch,
+};
+pub use runloop::{
+    NoopHooks, RunLoopError, RunLoopHooks, RunLoopOutcome, RunLoopStats, TaskControl, TaskExit,
+    run_task_loop, run_task_loop_with_hooks,
+};
+pub use signal::{
+    SignalDeliveryResult, arm_syscall_restart_for_arch, deliver_pending_signals,
+    handle_rt_sigreturn,
+};
 
 /// Upper bound (exclusive) for direct-indexed Linux syscall numbers.
 pub const MAX_SYSCALL_NR: usize = 512;
@@ -38,6 +64,33 @@ pub enum RestartKind {
     RestartBlock,
     /// Transparent unwind and restart for snapshot/move/upgrade without exposing a signal.
     StopTheWorld,
+}
+
+impl RestartKind {
+    /// Convert to `rvisor_kernel_task::RestartKind` for persisting in `RestartRecord`.
+    #[inline]
+    pub const fn to_task_kind(self) -> rvisor_kernel_task::RestartKind {
+        match self {
+            Self::Sys => rvisor_kernel_task::RestartKind::Sys,
+            Self::NoIntr => rvisor_kernel_task::RestartKind::NoIntr,
+            Self::NoHand => rvisor_kernel_task::RestartKind::NoHand,
+            Self::RestartBlock => rvisor_kernel_task::RestartKind::RestartBlock,
+            Self::StopTheWorld => rvisor_kernel_task::RestartKind::StopTheWorld,
+        }
+    }
+
+    /// Convert from `rvisor_kernel_task::RestartKind`, returning `None` for `RestartKind::None`.
+    #[inline]
+    pub const fn from_task_kind(kind: rvisor_kernel_task::RestartKind) -> Option<Self> {
+        match kind {
+            rvisor_kernel_task::RestartKind::None => None,
+            rvisor_kernel_task::RestartKind::Sys => Some(Self::Sys),
+            rvisor_kernel_task::RestartKind::NoIntr => Some(Self::NoIntr),
+            rvisor_kernel_task::RestartKind::NoHand => Some(Self::NoHand),
+            rvisor_kernel_task::RestartKind::RestartBlock => Some(Self::RestartBlock),
+            rvisor_kernel_task::RestartKind::StopTheWorld => Some(Self::StopTheWorld),
+        }
+    }
 }
 
 /// Outcome returned by a syscall handler to the task run loop.
@@ -81,9 +134,8 @@ impl From<RestartKind> for SyscallOutcome {
 
 /// Signature of a generated-table syscall handler.
 ///
-/// Package R7a may evolve the context parameter when introducing the task run loop;
-/// all files under `src/sys/` are compiled against the table signature defined here.
-pub type SyscallHandler = fn(&SyscallArgs) -> SyscallOutcome;
+/// All files under `src/sys/` are compiled against this non-generic signature.
+pub type SyscallHandler = fn(&mut SyscallCtx<'_>, &SyscallArgs) -> SyscallOutcome;
 
 /// Single entry in an architecture's build-time generated syscall dispatch table.
 #[derive(Copy, Clone)]
@@ -156,9 +208,14 @@ pub const fn lookup_syscall(nr: usize) -> Option<SyscallEntry> {
 /// Dispatch an arm64 syscall number through [`sys::SYSCALL_TABLE_ARM64`].
 ///
 /// Unregistered or out-of-range syscall numbers return `SyscallOutcome::Error(Errno::ENOSYS)`.
-pub fn dispatch_syscall_arm64(nr: usize, args: &SyscallArgs) -> SyscallOutcome {
+pub fn dispatch_syscall_arm64(
+    nr: usize,
+    ctx: &mut SyscallCtx<'_>,
+    args: &SyscallArgs,
+) -> SyscallOutcome {
+    ctx.syscall_nr = nr as u64;
     match lookup_syscall_arm64(nr) {
-        Some(entry) => (entry.handler)(args),
+        Some(entry) => (entry.handler)(ctx, args),
         None => SyscallOutcome::Error(Errno::ENOSYS),
     }
 }
@@ -166,9 +223,14 @@ pub fn dispatch_syscall_arm64(nr: usize, args: &SyscallArgs) -> SyscallOutcome {
 /// Dispatch an x86-64 syscall number through [`sys::SYSCALL_TABLE_X86_64`].
 ///
 /// Unregistered or out-of-range syscall numbers return `SyscallOutcome::Error(Errno::ENOSYS)`.
-pub fn dispatch_syscall_x86_64(nr: usize, args: &SyscallArgs) -> SyscallOutcome {
+pub fn dispatch_syscall_x86_64(
+    nr: usize,
+    ctx: &mut SyscallCtx<'_>,
+    args: &SyscallArgs,
+) -> SyscallOutcome {
+    ctx.syscall_nr = nr as u64;
     match lookup_syscall_x86_64(nr) {
-        Some(entry) => (entry.handler)(args),
+        Some(entry) => (entry.handler)(ctx, args),
         None => SyscallOutcome::Error(Errno::ENOSYS),
     }
 }
@@ -176,9 +238,10 @@ pub fn dispatch_syscall_x86_64(nr: usize, args: &SyscallArgs) -> SyscallOutcome 
 /// Dispatch a syscall number through the active architecture's build-time generated table.
 ///
 /// Unregistered or out-of-range syscall numbers return `SyscallOutcome::Error(Errno::ENOSYS)`.
-pub fn dispatch_syscall(nr: usize, args: &SyscallArgs) -> SyscallOutcome {
+pub fn dispatch_syscall(nr: usize, ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
+    ctx.syscall_nr = nr as u64;
     match lookup_syscall(nr) {
-        Some(entry) => (entry.handler)(args),
+        Some(entry) => (entry.handler)(ctx, args),
         None => SyscallOutcome::Error(Errno::ENOSYS),
     }
 }

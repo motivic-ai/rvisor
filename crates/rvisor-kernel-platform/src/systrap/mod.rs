@@ -1,20 +1,19 @@
 //! Shared `seccomp-trap` (`systrap`) platform configuration and architecture
 //! backend exports.
 //!
-//! Architecture-specific implementations live beside one another (`arm64.rs`
-//! today, with `x86_64.rs` slotting in alongside it).
+//! Guest address spaces run inside isolated stub processes pinned strictly
+//! inside the architecture's Rule H2 `stub_reserved` window, communicating with
+//! the warden over shared memory (spin-before-futex fast path) with zero
+//! `ptrace` involvement on the hot path.
+//!
+//! Architecture-specific implementations live beside one another (`x86_64.rs`
+//! and `arm64.rs`) while sharing [`SeccompTrapConfig`].
 
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-pub mod arm64;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub mod x86_64;
 
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-pub use arm64::{SeccompTrapAddressSpace, SeccompTrapPlatform, SeccompTrapVcpu};
-
-pub use crate::common::{prot_to_linux, validate_guest_range};
-
-#[cfg(target_os = "linux")]
-#[allow(unused_imports)]
-pub(crate) use crate::common::{ResolvedMapBacking, resolve_map_source};
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub use x86_64::SeccompTrapPlatform;
 
 /// Configuration knobs for `SeccompTrapPlatform`.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -29,7 +28,7 @@ pub struct SeccompTrapConfig {
 
 impl SeccompTrapConfig {
     /// Default spin window before futex fallback (empirically tuned via
-    /// head-to-head benchmarks; see `BENCHMARKS.md`).
+    /// head-to-head benchmarks).
     pub const DEFAULT_SPIN_NS: u64 = 50_000;
 
     /// Pure-futex configuration (`spin_ns = 0`, zero busy-spinning).

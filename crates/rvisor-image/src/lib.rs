@@ -7,12 +7,27 @@
 //! every content-addressed data blob backing file extents, and whose binary payload encodes
 //! flat, fixed-layout inode/dirent/extent tables with image-local inode IDs (`1..=N`, root `1`).
 
+pub mod build;
+pub mod dockerfile;
 pub mod error;
 pub mod format;
 pub mod ingest;
 pub mod json;
 pub mod reader;
+pub mod registry;
+pub mod spec;
 
+pub use build::{
+    BUILD_INDEX_HEADER_LEN, BUILD_INDEX_MAGIC, BUILD_INDEX_VERSION, BUILD_STEP_ENTRY_LEN,
+    BuildContext, BuildIndex, BuildOptions, BuildPlan, BuildStagePlan, BuildStep, BuildStepKind,
+    CopyFrom, CopySourceFs, MIN_BUILD_INDEX_VERSION, STEP_CACHE_KEY_DOMAIN, StepCacheKey,
+    StepParent, compute_step_cache_key, ingest_build_context, ingest_build_context_with_ignore,
+};
+pub use dockerfile::{
+    AddInstruction, ArgDecl, CommandForm, CopyInstruction, CopySource, DockerIgnore, Dockerfile,
+    Healthcheck, Heredoc, Instruction, InstructionKind, KeyValue, ParserDirectives, RunInstruction,
+    Stage, StageBase, expand_vars, expand_word,
+};
 pub use error::ImageError;
 pub use format::{
     DIRENT_RECORD_LEN, EXTENT_RECORD_LEN, IMAGE_HEADER_LEN, IMAGE_MAGIC, IMAGE_VERSION,
@@ -24,6 +39,15 @@ pub use ingest::{
     ingest_docker_save, ingest_oci_dir, ingest_oci_tar, ingest_single_binary,
 };
 pub use reader::{DirEntryRef, ImageReader, MAX_SYMLINK_DEPTH, ResolvedExtent};
+pub use registry::{
+    HttpRegistryTransport, ImageRef, ImageReference, OciRegistryClient, PullOptions, PullResult,
+    PullStats, RegistryAuth, RegistryHttpTransport, RegistryRequest, RegistryResponse,
+    TargetPlatform, pull_oci_image,
+};
+pub use spec::{
+    IMAGE_BUILD_FLAG_NO_CACHE, IMAGE_BUILD_SPEC_HEADER_LEN, IMAGE_BUILD_SPEC_MAGIC,
+    IMAGE_BUILD_SPEC_VERSION, ImageBuildBase, ImageBuildSpec, MIN_IMAGE_BUILD_SPEC_VERSION,
+};
 
 #[cfg(test)]
 mod format_reader_tests {

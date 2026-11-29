@@ -14,3 +14,15 @@ rvisor-kernel-core = { workspace = true }
 
 [lints]
 workspace = true
+
+[[bench]]
+name = "dirty_pages"
+harness = false
+
+[[bench]]
+name = "trap_cost"
+harness = false
+
+[[bench]]
+name = "runsc_scoreboard"
+harness = false

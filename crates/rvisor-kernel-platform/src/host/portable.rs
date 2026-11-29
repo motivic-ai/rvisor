@@ -3,6 +3,7 @@
 //! Uses standard heap page-aligned allocations and software dirty comparison so
 //! workspace builds and unit tests run cleanly on every host OS.
 
+use core::sync::atomic::{AtomicU8, Ordering};
 use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::collections::HashMap;
 use std::fs::File;
@@ -11,7 +12,7 @@ use std::path::Path;
 use std::sync::{Arc, RwLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use rvisor_kernel_core::{BackingId, Host, HostError, HostRegion, RegionId};
+use rvisor_kernel_core::{Host, HostError, HostRegion, RegionId};
 
 use super::{BackingEntry, BackingRegistry, ConsoleSink, RegionKind, clear_bitmap_range};
 
@@ -93,12 +94,10 @@ impl PortableHost {
     pub fn register_readonly_bytes(&self, bytes: Vec<u8>) -> u64 {
         let id = BackingRegistry::next_id();
         let len = bytes.len();
-        self.sources
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(id, Arc::new(bytes));
+        let mut sources = self.sources.write().unwrap_or_else(|e| e.into_inner());
+        sources.insert(id, Arc::new(bytes));
         self.registry.register(
-            BackingId(id),
+            RegionId(id),
             BackingEntry {
                 fd: -1,
                 fd_offset: 0,
@@ -125,41 +124,16 @@ impl PortableHost {
 
     /// Unregister a previously registered read-only source.
     pub fn unregister_source(&self, source_id: u64) -> Result<(), HostError> {
-        let removed = self
-            .sources
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&source_id);
+        let mut sources = self.sources.write().unwrap_or_else(|e| e.into_inner());
+        let removed = sources.remove(&source_id);
         if removed.is_none() {
             return Err(HostError::NotFound);
         }
-        self.registry.unregister(BackingId(source_id));
+        self.registry.unregister(RegionId(source_id));
         Ok(())
     }
-}
 
-impl Drop for PortableHost {
-    fn drop(&mut self) {
-        let mut regions = self.regions.write().unwrap_or_else(|e| e.into_inner());
-        for id in regions.keys().copied().collect::<Vec<_>>() {
-            self.registry.unregister(BackingId(id.0));
-        }
-        regions.clear();
-
-        let mut sources = self.sources.write().unwrap_or_else(|e| e.into_inner());
-        for id in sources.keys().copied().collect::<Vec<_>>() {
-            self.registry.unregister(BackingId(id));
-        }
-        sources.clear();
-    }
-}
-
-impl Host for PortableHost {
-    fn page_size(&self) -> usize {
-        PORTABLE_PAGE_SIZE
-    }
-
-    fn alloc_region(&self, len: usize) -> Result<HostRegion, HostError> {
+    fn alloc_zeroed_region(&self, len: usize, kind: RegionKind) -> Result<HostRegion, HostError> {
         if len == 0 {
             return Err(HostError::InvalidArgument);
         }
@@ -176,35 +150,67 @@ impl Host for PortableHost {
 
         let id = RegionId(BackingRegistry::next_id());
         let base = ptr as usize;
-        self.registry.register(
-            BackingId(id.0),
-            BackingEntry {
-                fd: -1,
-                fd_offset: 0,
-                base,
-                len: aligned_len,
-                kind: RegionKind::PrivateAnon,
-            },
-        );
-        self.regions
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(
+        let mut regions = self.regions.write().unwrap_or_else(|e| e.into_inner());
+        if kind != RegionKind::PrivateAnon {
+            self.registry.register(
                 id,
-                PortableRegion {
-                    ptr,
-                    layout,
+                BackingEntry {
+                    fd: -1,
+                    fd_offset: 0,
+                    base,
                     len: aligned_len,
-                    kind: RegionKind::PrivateAnon,
-                    baseline: None,
+                    kind,
                 },
             );
+        }
+        regions.insert(
+            id,
+            PortableRegion {
+                ptr,
+                layout,
+                len: aligned_len,
+                kind,
+                baseline: None,
+            },
+        );
 
         Ok(HostRegion {
             id,
             base,
             len: aligned_len,
         })
+    }
+}
+
+impl Drop for PortableHost {
+    fn drop(&mut self) {
+        let mut regions = self.regions.write().unwrap_or_else(|e| e.into_inner());
+        for (&id, entry) in regions.iter() {
+            if entry.kind != RegionKind::PrivateAnon {
+                self.registry.unregister(id);
+            }
+        }
+        regions.clear();
+
+        let mut sources = self.sources.write().unwrap_or_else(|e| e.into_inner());
+        for id in sources.keys().copied().collect::<Vec<_>>() {
+            self.registry.unregister(RegionId(id));
+        }
+        sources.clear();
+    }
+}
+
+impl Host for PortableHost {
+    fn page_size(&self) -> usize {
+        PORTABLE_PAGE_SIZE
+    }
+
+    fn alloc_region(&self, len: usize) -> Result<HostRegion, HostError> {
+        self.alloc_zeroed_region(len, RegionKind::PrivateAnon)
+    }
+
+    fn alloc_backing(&self, len: usize) -> Result<HostRegion, HostError> {
+        self.alloc_zeroed_region(len, RegionKind::SharedMemfd)
     }
 
     fn map_readonly_private(
@@ -255,8 +261,9 @@ impl Host for PortableHost {
 
         let id = RegionId(BackingRegistry::next_id());
         let base = ptr as usize;
+        let mut regions = self.regions.write().unwrap_or_else(|e| e.into_inner());
         self.registry.register(
-            BackingId(id.0),
+            id,
             BackingEntry {
                 fd: -1,
                 fd_offset: offset,
@@ -265,19 +272,16 @@ impl Host for PortableHost {
                 kind: RegionKind::PrivateFile,
             },
         );
-        self.regions
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(
-                id,
-                PortableRegion {
-                    ptr,
-                    layout,
-                    len: aligned_len,
-                    kind: RegionKind::PrivateFile,
-                    baseline: Some(baseline),
-                },
-            );
+        regions.insert(
+            id,
+            PortableRegion {
+                ptr,
+                layout,
+                len: aligned_len,
+                kind: RegionKind::PrivateFile,
+                baseline: Some(baseline),
+            },
+        );
 
         Ok(HostRegion {
             id,
@@ -289,8 +293,47 @@ impl Host for PortableHost {
     fn release_region(&self, region: RegionId) -> Result<(), HostError> {
         let mut regions = self.regions.write().unwrap_or_else(|e| e.into_inner());
         let removed = regions.remove(&region).ok_or(HostError::NotFound)?;
-        self.registry.unregister(BackingId(region.0));
+        if removed.kind != RegionKind::PrivateAnon {
+            self.registry.unregister(region);
+        }
         drop(removed);
+        Ok(())
+    }
+
+    fn discard_pages(
+        &self,
+        region: RegionId,
+        page_offset: usize,
+        page_count: usize,
+    ) -> Result<(), HostError> {
+        let regions = self.regions.read().unwrap_or_else(|e| e.into_inner());
+        let entry = regions.get(&region).ok_or(HostError::NotFound)?;
+
+        let total_pages = entry.len / PORTABLE_PAGE_SIZE;
+        let end_page = page_offset
+            .checked_add(page_count)
+            .ok_or(HostError::InvalidArgument)?;
+        if end_page > total_pages {
+            return Err(HostError::InvalidArgument);
+        }
+
+        if entry.kind == RegionKind::PrivateFile {
+            return Err(HostError::Unsupported);
+        }
+        if page_count == 0 {
+            return Ok(());
+        }
+
+        let byte_off = page_offset * PORTABLE_PAGE_SIZE;
+        let byte_len = page_count * PORTABLE_PAGE_SIZE;
+        // SAFETY: `[byte_off, byte_off + byte_len)` lies within `entry.ptr..entry.ptr + entry.len`,
+        // `regions` read lock prevents deallocation, and `AtomicU8` avoids aliasing UB.
+        let bytes = unsafe {
+            core::slice::from_raw_parts(entry.ptr.add(byte_off).cast::<AtomicU8>(), byte_len)
+        };
+        for b in bytes {
+            b.store(0, Ordering::Relaxed);
+        }
         Ok(())
     }
 
@@ -324,15 +367,21 @@ impl Host for PortableHost {
         let mut dirty_count = 0usize;
         for i in 0..page_count {
             let byte_off = (page_offset + i) * PORTABLE_PAGE_SIZE;
-            // SAFETY: `byte_off + PORTABLE_PAGE_SIZE <= entry.len`, and we hold
-            // the `regions` read lock preventing deallocation.
-            let page =
-                unsafe { core::slice::from_raw_parts(entry.ptr.add(byte_off), PORTABLE_PAGE_SIZE) };
+            // SAFETY: `byte_off + PORTABLE_PAGE_SIZE <= entry.len`, we hold
+            // the `regions` read lock preventing deallocation, and reading via
+            // `AtomicU8` avoids creating a shared `&[u8]` that could alias writes.
+            let page = unsafe {
+                core::slice::from_raw_parts(
+                    entry.ptr.add(byte_off).cast::<AtomicU8>(),
+                    PORTABLE_PAGE_SIZE,
+                )
+            };
             let is_dirty = match (&entry.kind, &entry.baseline) {
-                (RegionKind::PrivateFile, Some(base)) => {
-                    page != &base[byte_off..byte_off + PORTABLE_PAGE_SIZE]
-                }
-                _ => page.iter().any(|&b| b != 0),
+                (RegionKind::PrivateFile, Some(base)) => page
+                    .iter()
+                    .zip(&base[byte_off..byte_off + PORTABLE_PAGE_SIZE])
+                    .any(|(cur, &orig)| cur.load(Ordering::Relaxed) != orig),
+                _ => page.iter().any(|b| b.load(Ordering::Relaxed) != 0),
             };
             if is_dirty {
                 bitmap_out[i / 64] |= 1u64 << (i % 64);
@@ -342,9 +391,28 @@ impl Host for PortableHost {
         Ok(dirty_count)
     }
 
+    fn fill_random(&self, buf: &mut [u8]) -> Result<(), HostError> {
+        if buf.is_empty() {
+            return Ok(());
+        }
+        #[cfg(unix)]
+        {
+            let mut f = File::open("/dev/urandom").map_err(io_err_to_host)?;
+            f.read_exact(buf).map_err(io_err_to_host)
+        }
+        #[cfg(not(unix))]
+        {
+            Err(HostError::Unsupported)
+        }
+    }
+
     fn monotonic_nanos(&self) -> u64 {
         let elapsed = Instant::now().saturating_duration_since(self.epoch);
         u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX)
+    }
+
+    fn boottime_nanos(&self) -> u64 {
+        self.monotonic_nanos()
     }
 
     fn realtime_nanos(&self) -> u64 {

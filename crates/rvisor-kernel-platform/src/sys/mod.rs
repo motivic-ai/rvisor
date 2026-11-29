@@ -23,6 +23,9 @@ pub const AT_FDCWD: isize = -100;
 pub const O_RDONLY: usize = 0;
 pub const O_CLOEXEC: usize = 0o200_0000;
 pub const MFD_CLOEXEC: usize = 0x0001;
+pub const MADV_DONTNEED: usize = 4;
+pub const FALLOC_FL_KEEP_SIZE: usize = 0x01;
+pub const FALLOC_FL_PUNCH_HOLE: usize = 0x02;
 
 pub const WNOHANG: usize = 0x0000_0001;
 pub const WUNTRACED: usize = 0x0000_0002;
@@ -151,6 +154,61 @@ pub unsafe fn munmap(addr: usize, len: usize) -> Result<(), i32> {
 /// Caller must ensure changing protection of `[addr, addr + len)` upholds Rust memory invariants.
 pub unsafe fn mprotect(addr: usize, len: usize, prot: usize) -> Result<(), i32> {
     decode_ret(unsafe { syscall3(SYS_MPROTECT, addr, len, prot) }).map(|_| ())
+}
+
+/// Advise kernel on memory usage via `madvise(2)`.
+///
+/// # Safety
+/// Caller must ensure `advice` on `[addr, addr + len)` upholds Rust memory invariants.
+pub unsafe fn madvise(addr: usize, len: usize, advice: usize) -> Result<(), i32> {
+    decode_ret(unsafe { syscall3(SYS_MADVISE, addr, len, advice) }).map(|_| ())
+}
+
+/// Manipulate file space via `fallocate(2)` (e.g. `FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE`).
+pub fn fallocate(fd: i32, mode: usize, offset: i64, len: i64) -> Result<(), i32> {
+    // SAFETY: Valid `fallocate(2)` integer syscall arguments.
+    decode_ret(unsafe {
+        syscall4(
+            SYS_FALLOCATE,
+            fd as isize as usize,
+            mode,
+            offset as usize,
+            len as usize,
+        )
+    })
+    .map(|_| ())
+}
+
+/// Invoke an `ioctl(2)` request, retrying on `EINTR`.
+///
+/// # Safety
+/// Caller must uphold the kernel ABI contract for `request` and `arg`.
+pub unsafe fn ioctl(fd: i32, request: usize, arg: usize) -> Result<usize, i32> {
+    loop {
+        let res = decode_ret(unsafe { syscall3(SYS_IOCTL, fd as isize as usize, request, arg) });
+        match res {
+            Err(e) if e == Errno::EINTR.raw() => continue,
+            other => return other,
+        }
+    }
+}
+
+/// Fill `buf` with cryptographically secure random bytes via `getrandom(2)`,
+/// retrying on `EINTR` and short reads.
+pub fn getrandom(mut buf: &mut [u8], flags: usize) -> Result<(), i32> {
+    while !buf.is_empty() {
+        // SAFETY: `buf` points to writable memory of length `buf.len()`.
+        let res = decode_ret(unsafe {
+            syscall3(SYS_GETRANDOM, buf.as_mut_ptr() as usize, buf.len(), flags)
+        });
+        match res {
+            Ok(0) => return Err(Errno::EIO.raw()),
+            Ok(n) => buf = &mut buf[n..],
+            Err(e) if e == Errno::EINTR.raw() => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 /// Open a NUL-terminated path via `openat(2)`.

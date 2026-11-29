@@ -1,151 +1,88 @@
 # Storage Swath Status & Contracts
 
-Swath crates: `rvisor-blob`, `rvisor-ring`, `rvisor-image`, `rvisor-worker-pager`, `rvisor-infra-registry`, `rvisor-warden-volume`, `rvisor-infra-volume`.
+Swath crates: `rvisor-blob`, `rvisor-ring`, `rvisor-image`, `rvisor-worker-pager`, `rvisor-infra-registry`, `rvisor-infra-volume`, `rvisor-warden-volume`.
 
 ## Status
 
-| Crate | Packages | Status | Notes |
-|---|---|---|---|
-| `rvisor-blob` | B0 (G1), P1a (M2) | **Merged** (`#32`) | Leaf-digest hashing (`rotary-sha256`), `IndexEnvelope`, `ColdBootSpec`, `LocalDirStore`, per-leaf LZ4 framing, split rules; all 5 B0 acceptance tests + 10 P1a tests passing |
-| `rvisor-blob` | P1b (M4) | In progress (`storage-p1b-s3`) | `TieredStore`, `MemoryStore`, S3-compatible HTTP/SigV4 backend, BYOB external range store with version/`If-Match` ETag pinning, embedded latency-injected `MockS3Server` |
-| `rvisor-ring` | P3 (M4), T5 NIC seam | Ready (`storage-p3-ring`) | Lock-free shared-memory SPSC/MPSC rings, `eventfd` + adaptive spin, `SCM_RIGHTS` + `SO_PEERCRED`, safe `MemfdRegion`, `consumer_idx`/standby attach/`drain_unconsumed_from`/`NicFrameMeta` (24 integration tests + 3 release benchmarks) |
-| `rvisor-image` | F4 (M2) | In progress (`storage-f4-image`) | Image-local ID format (multi-image safe) + OCI / `docker save` tarball ingestor |
-| `rvisor-worker-pager` | P2, P5, P6 (M4), V8 (M9) | Planned (Wave 3) | Sparse blob cache, pin tracking, restart-safe unit presence, private-copy `put` with freshness rule, external bucket auth, peer range move, volume relay |
-| `rvisor-infra-registry` | C7 (M5), U8 (M8) | In progress (`storage-c7-registry`) | Manifest registry, envelope-only mark, dedupe-safe GC sweep (`G > F + max_commit + slack`), template schema-upgrade map |
-| `rvisor-infra-volume` | V1, V3, V4, V5, V6 (M9) | Planned (Wave 3) | Per-volume replicated state machine, CoW `VolumeTreeNode` index blobs, file/dir leases, byte-range locks, compaction, bucket import/export |
-| `rvisor-warden-volume` | V2, V3 (M9) | Planned (Wave 3) | Close-to-open client over `rvisor-ring` relay, local locks under exclusive lease, strict shared-mmap gating, directory lease batching |
+All 7 storage crates (G1 through M9), Pass 2 seams & benchmarks (`#62`, `#99`, `#100`, `#107`, `RaftVolumeLog`), and Pass 3 deliverables (`PagerClientBlobStore`, real `rustfs 1.0.7` S3 comparator + `RustlsHttpTransport` TLS + `S3StagingTier`, `rvisor-lease` adoption evaluation + recall-only expiry heap optimization for `#110`, canonical `ImageBuildSpec` for `#161`, and cross-swath live x86-64/arm64 warden STW snapshot + lazy pager restore PR `#187`) are implemented and adversarially non-author reviewed:
 
-Workspace dependencies added in PR #10 (merged): `rotary-sha256`, `sha2`, `lz4_flex`, `libc`, `flate2`, `tar` (zero proc-macros, pure Rust + `libc`).
+| Crate | Milestones & Pass 3 Work | Status | PRs | Notes |
+|---|---|---|---|---|
+| `rvisor-blob` | B0 (G1), P1a (M2), P1b (M4), `#100`, `#62`/`#139` TLS & real S3 | **Merged** | `#10`, `#32`, `#59`, `#106`, `#157`, `#189` | `#![forbid(unsafe_code)]`; `Sha256Leaf` (`rotary-sha256` + `sha2`), `RVFB` per-leaf LZ4 framing, `RVIX` `IndexEnvelope`, `ColdBootSpec`, `LocalDirStore`, `MemoryStore`, `TieredStore`, pure-Rust SigV4 `S3Store` with `RustlsHttpTransport` verified TLS (`rustls` + `webpki-roots` + custom CA PEM), real server-side `CopyObject` (HTTP 200 `<Error>` + `<CopyObjectResult>` handling), bucket versioning & `?lifecycle` (RFC 1321 MD5 `Content-MD5`), loop-guarded `ListObjectsV2`/`ListObjectVersions` pagination, real-S3 `204`-without-`versionId` delete fix, BYOB `ExternalRangeStore`, `MockS3Server`, `SnapshotParts`, CoW `ExtentTree` (`RVET`), `SnapshotManifest` (`RVMF`), `FamilyOverlayStore`, and `FamilyArenaStore`; [`BENCHMARKS.md`](../../crates/rvisor-blob/BENCHMARKS.md) |
+| `rvisor-ring` | P3 (M4), T5 NIC seam (M6) | **Merged** | `#43` | `unsafe`-allowlisted (`#![deny(unsafe_op_in_unsafe_fn)]`), 100% safe public API; lock-free SPSC/MPSC shared-memory rings, `eventfd` + adaptive spin, `SCM_RIGHTS` + `SO_PEERCRED`, safe `MemfdRegion::read_at_private`, `consumer_idx` / standby attach / `drain_unconsumed_from` / `NicFrameMeta`; [`BENCHMARKS.md`](../../crates/rvisor-ring/BENCHMARKS.md) |
+| `rvisor-image` | F4 (M2), `runsc` 3-col bench, `#99`, `#161` `ImageBuildSpec` | **Merged** | `#56`, `#106`, `#107`, `#135`, `#190` | `#![forbid(unsafe_code)]`; `RVIM` image-local format (`ImageInodeId(1..=N)`, root `1`), `ImageReader`, zero-dep RFC 8259 JSON parser, `ingest_*`; 3-column (`native \| runsc \| rvisor`) storage guest workloads (`tests/storage_runsc_bench.rs` + [`BENCHMARKS.md`](../../crates/rvisor-image/BENCHMARKS.md), `#107`); `Dockerfile` + `.dockerignore` parser, hardened OCI Distribution v1.1 pull client (`OciRegistryClient`), `ingest_build_context`, `BuildPlan`, `StepCacheKey`, `BuildIndex` (`RVBI`, `#135`), and canonical `ImageBuildSpec` (`RVBS` inside `IndexKind::Spec`, automatic envelope-only GC pinning, `to_build_options()`, `#190`) |
+| `rvisor-infra-registry` | C7 (M5), U8 (M8), `#62`/`#139` real S3, `#100` | **Merged** | `#60`, `#74`, `#106`, `#125`, `#157`, `#189` | `#![forbid(unsafe_code)]`; durable checksummed `ManifestRegistry`, U8 `schema_epoch` upgrade map, `ShardLogLiveRootSource` & `LogClientLiveRootSource`, fail-closed mark/sweep + stripe-serialized reservations (`#74`), `LocalStagingTier` / `StoreStagingTier` / `S3StagingTier` (server-side `CopyObject`, `0` client bytes, `?lifecycle` helper, `#189`), `StagingBlobStore`, `StagingGarbageCollector`, `FamilyRegistry` / `FamilyCollector` (`#157`), and 5-dimension real `rustfs 1.0.7` vs `MockS3Server` comparator (`tests/real_s3_gc_bench.rs`); [`BENCHMARKS.md`](../../crates/rvisor-infra-registry/BENCHMARKS.md) |
+| `rvisor-worker-pager` | P2/P5/P6 (M4), V8 (M9), `#100`, `#160` `BlobStore` adapters | **Merged** | `#75`, `#106`, `#157`, `#177` | `#![forbid(unsafe_code)]`; `RVPG` ring IPC (`PagerClient`, `PagerDaemon`, `run_pager_main`), `0o600` admin socket, `SocketVolumeRelayBackend`, CRC-32 `.pres` sparse cache, `VerifyMode::{Eager, Lazy, SkipTrusted}`, `PutMemfd`, `ExternalCache` & `PeerRegistry`, generalized tenant-isolated `BlobProfile` (`RVBP`) & `HotSetHintIndex` (`RVHS`), plus `PagerClientBlobStore` (local open-FD `(dev, ino)`-validated fetch-unit span cache + `put_memfd` + `prefetch_blob_profile`) and `PagerCacheBlobStore` (`#177`); [`BENCHMARKS.md`](../../crates/rvisor-worker-pager/BENCHMARKS.md) |
+| `rvisor-infra-volume` | V1–V6 (M9), C1 Raft seam, `#110` lease eval + heap opt | **Merged** | `#67`, `#106`, `#162`, `#178` | `#![forbid(unsafe_code)]`; `VolumeLog` + `LocalWalVolumeLog` + `RaftVolumeLog`, `RVVM` server/client/CLI, 2-level CoW `VolumeTreeNode`, file/dir leases, POSIX/OFD byte-range locks + handover, recall-only `BinaryHeap<Reverse<RecallExpiryEntry>>` expiry optimization (**10.07×** W3 / **18.5×** RPC speedup, `#178`), snapshots, lazy bucket import/export, quotas, `OwnershipMap`; [`BENCHMARKS.md`](../../crates/rvisor-infra-volume/BENCHMARKS.md) |
+| `rvisor-warden-volume` | V2/V3 (M9), V8 relay seam | **Merged** | `#81`, `#106` | `#![forbid(unsafe_code)]`; `RVVM` client over `RingVolumeTransport` and `RelayVolumeTransport`, idempotent `VolumeSession`, 4 KiB dirty overlay, local byte-range locks under `Exclusive` lease, `SharedMmapRefused`, V3 dir-lease batching, `VolumeMountSnapshot`; [`BENCHMARKS.md`](../../crates/rvisor-warden-volume/BENCHMARKS.md) |
+| *Cross-swath seam (`kernel`)* | `#160` / `#140` live warden snapshot & lazy pager restore | **Open for `kernel` review** | `#187` (stacked on `#170`) | Wires live x86-64/arm64 STW snapshot (`RunningSandbox::snapshot_live`) & lazy `PagerClientBlobStore` restore (`restore_native` / `restore_on_backend` / `restore_with_platform`) on `PtracePlatform` & `KvmPlatform`, fixes 5 live-execution bugs (`MM` in-place WP dirty tracking, 2 MiB `ExtentPool` slabs, thread-pinned `new_vcpu`, `WarmPageCache` 64-page batching, PR `#170` contract items), and adds committed 3-column `snapshot_runsc_bench.rs` + [`crates/rvisor-warden/BENCHMARKS.md`](../../crates/rvisor-warden/BENCHMARKS.md) |
+
+Workspace dependencies added by storage (all in root `[workspace.dependencies]`, zero proc-macros):
+- PR `#10`: `rotary-sha256`, `sha2`, `lz4_flex`, `libc`, `flate2`, `tar`.
+- PR `#135`: `rustls` (`default-features = false, features = ["ring", "std", "tls12"]`) and `webpki-roots` (reused in `rvisor-blob` by PR `#189`).
+- PR `#178`: `rvisor-lease` in `crates/rvisor-infra-volume` `[dev-dependencies]` only (for reproducible Issue `#110` comparator benchmark).
 
 ---
 
-## Format Benchmarks & Settled Decisions
+## Reproducible Benchmarks & Settled Decisions
 
-All measurements below were collected on **x86-64 Linux** (`AMD Ryzen 9 9950X3D`, 16 cores / 32 threads, AVX-512F/BW/VL + SHA-NI, Ubuntu 24.04 under WSL2 kernel `6.6.87.2-microsoft-standard-WSL2`, `rustc 1.100.0`, `--release` with `opt-level = 3, lto = "thin"`).
+Every format and mechanism decision below is backed by committed, reproducible `--release` benchmark code beside its crate (`#51`, `#54`). Measurements were collected on `x86_64`, `AMD Ryzen 9 9950X3D` (16 physical cores / 32 threads, AVX-512F/BW/VL + SHA-NI), 78 GiB RAM, Ubuntu 24.04 under WSL 3.0.5 (**Linux `6.18.58.1-microsoft-standard-WSL2`**, nested `/dev/kvm`), `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `--release`.
 
-**Not measured on this host:** arm64 Linux hardware, real WAN S3 latency/egress, 64-thread NUMA scaling, and Linux >= 6.10 `userfaultfd` dirty-page tracking.
+| Crate / Area | Benchmark Source & Record | Headline Measurements (`Linux 6.18.58.1`, `--release`, 3 trials) | Decision Settled |
+|---|---|---|---|
+| `rvisor-blob` | [`crates/rvisor-blob/BENCHMARKS.md`](../../crates/rvisor-blob/BENCHMARKS.md) (`tests/format_bench.rs`) | `rotary-sha256` (`avx512-16`, 64 KiB leaves): **5.74 GiB/s** 1T / **59.87 GiB/s** 32T (vs `sha2` 2.47 / 37.70 GiB/s); 1-leaf verify **25.6 µs**; `LocalDirStore::put_data` peaks at 8 MiB (**2.84 GiB/s**, 1.88× dedupe); `RVFB` `lz4_flex` 3.50× guest mem / 2.24× ELF / 1.00× raw passthrough on random | `HashAlgorithm::Sha256Leaf`, `DEFAULT_LEAF_SIZE = 64 KiB`, `DEFAULT_BLOB_CAP = 8 MiB`, per-leaf `lz4_flex` with raw fallback, `DEFAULT_FETCH_UNIT = 256 KiB` |
+| `rvisor-ring` | [`crates/rvisor-ring/BENCHMARKS.md`](../../crates/rvisor-ring/BENCHMARKS.md) (`tests/bench.rs`) | Adaptive spin (`spin=4096`) 64 B RTT **561 ns p50 / 991 ns p99** vs `eventfd` (`spin=0`) **50.4 µs p50** (~90× faster); 1 MiB SPSC **13.97 M msgs/s** (64 B), **26.57 GiB/s** (4 KiB), **36.04 GiB/s** (16 KiB); `SCM_RIGHTS` **38.6 µs** (1 fd) / **5.4 µs/fd** (16 fds) | Adaptive brief spin (`DEFAULT_SPIN_ITERS = 1024`) before Dekker-ordered `eventfd` arming; keep `SCM_RIGHTS` off per-page/per-packet hot paths |
+| `rvisor-image` (`runsc` 3-col VFS) | [`crates/rvisor-image/BENCHMARKS.md`](../../crates/rvisor-image/BENCHMARKS.md) (`tests/storage_runsc_bench.rs`, PR `#107`) | `native` vs `runsc release-20261123.2 --platform=systrap` (`rvisor` VFS column awaits `openat`/`pread`/`fcntl`/`fsync` in `rvisor-kernel-sys`): `rootfs_walk` **0.511 → 35.24 ms**, `rootfs_rand_read` **0.37 → 4.20 µs**, `rootfs_seq_read` **15,740 → 2,214 MiB/s**, `vol_lock_write_unlock` **1.94 → 13.55 µs**, `coldstart_cold` **2.13 → 38.84 ms** | Committed 3-column VFS storage comparator ready for `rvisor-bench` (`#140`); `--overlay2=none -force-overlay=false` required on `runsc` for honest `ext4` writes |
+| `rvisor-worker-pager` | [`crates/rvisor-worker-pager/BENCHMARKS.md`](../../crates/rvisor-worker-pager/BENCHMARKS.md) (`tests/bench.rs`, `tests/delta_profile_bench.rs`) | Cold 256 KiB resolve (`Eager` **295–305 µs** vs `Lazy` **241–258 µs** vs warm **75.5–76.9 µs**). **Issue `#100` (`b7ffaf6`):** delta write amp **1.005×–1.027×** (20% false dirt suppressed); warm restore **0.17–0.26 ms** depth-invariant (`1/10/100/full`); cold 2 ms S3 depth-100 demand **616.43 ms** → `BlobProfile` **79.60 ms** (7.74×) → `HotSetHintIndex` **10.18 ms** (60.6×); sparse copy-out 64 MiB **71.73 ms** (`892.2 MiB/s`) | Default `VerifyMode::Eager`, `DEFAULT_FETCH_UNIT = 256 KiB`; CoW `ExtentTree` + generalized tenant-isolated `BlobProfile` + `HotSetHintIndex` + `PagerClientBlobStore` FD span cache |
+| `rvisor-infra-registry` (**Real `rustfs 1.0.7` S3**) | [`crates/rvisor-infra-registry/BENCHMARKS.md`](../../crates/rvisor-infra-registry/BENCHMARKS.md) (`tests/real_s3_gc_bench.rs`, commit `10c03f9`, PR `#189`) | **Real `rustfs 1.0.7` (Docker) vs `MockS3Server`:** 100 live + 100 dead × 1 MiB versioned sweep @ 2 ms RTT: current GC **1,644.70 ms** (`103 req`, `0.07 MiB`) vs `StoreGetPut` **5,842.39 ms** (`510 req`, `200.17 MiB`, 3.55×) vs `S3CopyObj` **5,532.04 ms** (`410 req`, **`0.19 MiB`**, **1,053× less wire MiB**, 3.36×; P1 alone 2.09×). Staged 4 KiB range resurrect on 1 MiB: `S3CopyObj` **`0.21 MiB`** vs `100.01 MiB` (**476× less**). Verified TLS (`RustlsHttpTransport`, `Connection: close`): `+397–524 µs/req`. **100,000 real objects:** `ListObjectsV2` **12,408.21 ms** vs `ListObjectVersions` **12,293.02 ms** (**<1% diff** on clean buckets; `+50.3%` under 10k overwrites + 10k delete markers). Live `x-amz-expiration` lifecycle header verified | **Issue `#62` verdict STANDS on real S3:** keep `GarbageCollector` (grace + versioned `DELETE ?versionId=`) as default for versioned S3; use `S3StagingTier` (`CopyObject`, lazy-del) for unversioned S3 staging opt-in, `LocalStagingTier` for unversioned local POSIX, and `FamilyArenaStore` / `FamilyCollector` for fork trees |
+| `rvisor-infra-volume` (**Issue `#110` lease eval**) | [`crates/rvisor-infra-volume/BENCHMARKS.md`](../../crates/rvisor-infra-volume/BENCHMARKS.md) (`tests/lease_eval_bench.rs`, commit `e1a10b3`, PR `#178`) | Native + recall heap vs `VolumeLeaseAdapter` (`rvisor-lease`) vs raw `LeaseEngine(reused &str)`: **W1** `47.9` vs `617.9` (**12.9×**) vs `96.2 ns/cyc` (**2.0×**); **W2** `2.8–5.9` vs `178–182` (**31–63×**) vs `18.2–22.7 ns/op` (**3.9–6.4×**); **W3** `0.444` vs `0.871 ms` (**1.96×**); `SnapshotQuiesce` **14.7×**; WAL **2.85× faster** / **2.04× smaller**; 10k snapshot **4.32×** smaller. Shipped recall-only `BinaryHeap`: **10.07×** W3 (`4.473 → 0.444 ms`) and **18.5×** live `CheckWritableSharedMmap` RPC speedup at 2,000 leases (`3,878.6 → 210.0 ns/rpc`) | **Issue `#110` settled:** retain `rvisor-infra-volume`'s native integer-keyed lease engine (6 volume semantics absent from `rvisor-lease`, plus 2×–63× speed advantage); keep `rvisor-lease` in `[dev-dependencies]` for reproducible comparator |
+| `rvisor-warden-volume` | [`crates/rvisor-warden-volume/BENCHMARKS.md`](../../crates/rvisor-warden-volume/BENCHMARKS.md) (`tests/bench.rs`) | Exclusive-lease local lock+4 KiB write+unlock: **180.6–197.0 ns/tx** (**5.07–5.54 M tx/s**, **0 RPCs**; **26.2×–34.8×** vs `SharedWrite`); V3 dir-lease 1,010 creates: **6 RPCs** vs **1,010 RPCs** (168× fewer); `RingVolumeTransport` `Getattr` **0.93–1.58 µs** | Reusable `RxHalf::recv_buf`; local locks + 4 KiB dirty overlay under `Exclusive` lease; V3 dir-lease batching (`max_batch_ops = 256`) |
+| `rvisor-warden` (**Live x86-64 3-col**, PR `#187`) | [`crates/rvisor-warden/BENCHMARKS.md`](../../crates/rvisor-warden/BENCHMARKS.md) (`tests/snapshot_runsc_bench.rs`, commit `7896fd3`) | Cold start + 4 MiB init: `native` **1.59 ms** \| **`rvisor KVM` 24.73 ms** \| `runsc systrap` **35.38 ms** \| `rvisor Ptrace` **179.49 ms** (in-proc) / **183.92 ms** (CLI). Live 16 MiB Full (`KVM`): **0.97 ms** STW pause, **11.02 ms** total. Live 16 MiB Delta (64 KiB dirty): **0.84 ms** STW, **2.27 ms** total (`KVM`) / **2.73 ms** (`Ptrace`), `4,082` clean pages reused. Lazy restore via `PagerClientBlobStore` (`KVM`): **3.02 ms** to `RESUMED` (**3.19 ms** `Clone`), `120.63 ms` full 16 MiB verify → **90.34 ms** warm `BlobProfile` (**4,097** warm hits, **0** cold demand reads; **1.63×** `Ptrace` speedup from 64-page `WarmPageCache` batching) | 2 MiB `ExtentPool` slabs (`with_min_slab_pages(512)`) prevent `EMFILE`/KVM memslot exhaustion; contiguous 64-page `WarmPageCache` batching; `runsc` checkpoint/restore cells left empty unprivileged (`runsc create` rejects `--rootless`) |
 
-### 1. Content Hash (`rotary-sha256` vs `sha2` vs `blake3`)
+**Frozen `Sha256Leaf` digest formula (`rvisor-blob`):**
+- Leaf digests: `D_i = SHA-256(leaf_i)` for `i in 0..raw.len().div_ceil(leaf_size)` (0 leaves for empty blob).
+- Root digest: `SHA-256(b"rvisor-blob-v1\0" || [class as u8] || leaf_size.to_le_bytes() || (raw.len() as u64).to_le_bytes() || D_0 || ... || D_{N-1})`.
+- `BlobId { tag: BlobTag::new(HashAlgorithm::Sha256Leaf, class), digest: root }` (always computed over raw uncompressed bytes).
 
-`rotary-sha256` auto-detects `avx512-16` (16-lane AVX-512) on Zen 5. Measured over a 256 MiB pseudo-random buffer split into leaves (best of 3 runs; digests verified byte-equal against `sha2 0.11`):
-
-| Leaf Size | `rotary-sha256` (auto `avx512-16`) | `rotary-sha256` (`shani-x4`) | `sha2` 0.11 | `blake3` (per-leaf) | 1-Leaf Verify `sha2` | Digest Table / 8 MiB |
-|---:|---:|---:|---:|---:|---:|---:|
-| 4 KiB | 5.34 GiB/s | 4.12 GiB/s | 2.44 GiB/s | 3.40 GiB/s | 1.58 µs | 64 KiB (0.781%) |
-| 16 KiB | 5.71 GiB/s | 4.33 GiB/s | 2.48 GiB/s | 10.26 GiB/s | 6.15 µs | 16 KiB (0.195%) |
-| 32 KiB | 5.73 GiB/s | 4.38 GiB/s | 2.49 GiB/s | 8.87 GiB/s | 12.23 µs | 8 KiB (0.098%) |
-| **64 KiB** | **5.77 GiB/s** | **4.44 GiB/s** | **2.49 GiB/s** | **8.96 GiB/s** | **24.44 µs** | **4 KiB (0.049%)** |
-| 128 KiB | 5.81 GiB/s | 4.45 GiB/s | 2.50 GiB/s | 9.03 GiB/s | 48.77 µs | 2 KiB (0.024%) |
-| 256 KiB | 5.83 GiB/s | 4.47 GiB/s | 2.50 GiB/s | 9.09 GiB/s | 97.52 µs | 1 KiB (0.012%) |
-| 1 MiB | 5.83 GiB/s | 4.50 GiB/s | 2.50 GiB/s | 9.13 GiB/s | 389.97 µs | 256 B (0.003%) |
-
-Multi-threaded scaling (1 GiB total, 64 KiB leaves, best of 3):
-
-| Threads | `rotary-sha256` | `sha2` 0.11 | `blake3` (per-leaf) |
-|---:|---:|---:|---:|
-| 1 | 5.78 GiB/s | 2.54 GiB/s | 9.10 GiB/s |
-| 4 | 22.96 GiB/s | 10.10 GiB/s | 33.54 GiB/s |
-| 8 | 43.37 GiB/s | 19.47 GiB/s | 55.19 GiB/s |
-| 16 | 55.36 GiB/s | 30.01 GiB/s | 59.25 GiB/s |
-| **32** | **60.95 GiB/s** | **45.30 GiB/s** | **58.36 GiB/s** |
-
-**Decision:**
-- Keep `HashAlgorithm::Sha256Leaf` (`rotary-sha256` for `N >= 2` leaves, `sha2` direct fast path for single-leaf and root hashing). Multi-threaded hashing saturates DRAM bandwidth at 60.95 GiB/s (exceeding `blake3` at 32T), single-threaded hashing is 2.32× faster than `sha2`, single 64 KiB leaf verification takes 24.4 µs (negligible vs ms-scale remote fetches), and it matches the existing `rvisor-protocol` tag.
-- **Verification leaf size:** `DEFAULT_LEAF_SIZE = 64 KiB` (65,536 bytes). Throughput reaches 99% of peak, digest list per 8 MiB blob is exactly one 4 KiB page (0.049%), single-leaf verification is 24.4 µs, and per-leaf compression ratios are near peak.
-- **Exact `Sha256Leaf` digest formula (frozen):**
-  - Leaf digests: `D_i = SHA-256(leaf_i)` for `i in 0..raw.len().div_ceil(leaf_size)` (0 leaves for empty blob).
-  - Root digest: `SHA-256(b"rvisor-blob-v1\0" || [class as u8] || leaf_size.to_le_bytes() || (raw.len() as u64).to_le_bytes() || D_0 || ... || D_{N-1})`.
-  - `BlobId { tag: BlobTag::new(HashAlgorithm::Sha256Leaf, class), digest: root }`.
-
-### 2. Blob Cap & Split Rules
-
-Measured over 256 MiB mixed guest memory written atomically (temp-file + rename) to local disk, plus dedupe ratio across 183 `/usr/bin` binaries (128.5 MiB) duplicated with 5% patched files:
-
-| Blob Cap | Hash + Atomic Write | Write-Only | Blobs / 4 GiB | Blobs / 64 GiB | 2-Image Dedupe |
-|---:|---:|---:|---:|---:|---:|
-| 2 MiB | 1.61 GiB/s | 1.37 GiB/s | 2,048 | 32,768 | 1.91× (243 blobs) |
-| 4 MiB | 2.50 GiB/s | 4.12 GiB/s | 1,024 | 16,384 | 1.86× (213 blobs) |
-| **8 MiB** | **2.67 GiB/s** | **4.19 GiB/s** | **512** | **8,192** | **1.86× (200 blobs)** |
-| 16 MiB | 2.55 GiB/s | 3.74 GiB/s | 256 | 4,096 | 1.86× (194 blobs) |
-
-**Decision:** `DEFAULT_BLOB_CAP = 8 MiB` (8,388,608 bytes) — peaks on local atomic write throughput, keeps 64 GiB sandbox open-fd count bounded at <= 8,192, and aligns the leaf-digest table to 4 KiB.
-- Whole immutable objects (image files, warden builds) split deterministically at `cap` multiples in object offset space.
-- Snapshot/volume dirty extents pack sequentially into data blobs up to `cap`.
-
-### 3. Per-Leaf Compression (`lz4_flex` vs `zstd`)
-
-Measured at 64 KiB leaf size across 32 MiB corpora:
-
-| Corpus | Codec | Ratio | Compress | Decompress | 1-Leaf Decompress |
-|---|---|---:|---:|---:|---:|
-| Mixed guest memory | `lz4_flex` | 3.51× | 2.58 GiB/s | 4.68 GiB/s | 13.0 µs |
-| Mixed guest memory | `zstd-1` | 4.13× | 1.54 GiB/s | 3.69 GiB/s | 16.5 µs |
-| Real `/usr/bin` ELFs | `lz4_flex` | 2.25× | 0.77 GiB/s | 3.85 GiB/s | 15.9 µs |
-| Real `/usr/bin` ELFs | `zstd-1` | 3.23× | 0.70 GiB/s | 1.99 GiB/s | 30.6 µs |
-| C headers (text) | `lz4_flex` | 3.97× | 1.08 GiB/s | 4.34 GiB/s | 14.1 µs |
-| C headers (text) | `zstd-1` | 5.75× | 0.81 GiB/s | 2.69 GiB/s | 22.7 µs |
-| Incompressible random | `lz4_flex` | 1.00× | 3.95 GiB/s | 25.36 GiB/s | 2.4 µs |
-
-**Decision:**
-- `BlobId` is always computed over **raw uncompressed** bytes (codec-independent dedupe; local pager cache files stay raw and directly `mmap`-able).
-- Optional per-leaf framed compression uses pure-Rust `lz4_flex` (`Codec::Lz4`) with adaptive raw passthrough for incompressible leaves (zero C dependencies for clean static musl cross-compilation). Local directory blobs default to raw (`Codec::None`).
-
-### 4. Fetch Unit, VMA Merging & Range Verification
-
-Measured on Linux 6.6.87 (`vm.max_map_count = 1,048,576`) mapping an 8 MiB sparse file unit-by-unit:
-
-| Fetch Unit | Units / 8 MiB | VMAs (Same Open FD) | VMAs (Separate FDs) | Local Verify + `pwrite` |
-|---:|---:|---:|---:|---:|
-| 64 KiB | 128 | **1** | 128 | 39.8 µs (1.54 GiB/s) |
-| 128 KiB | 64 | **1** | 64 | 64.2 µs (1.90 GiB/s) |
-| **256 KiB** | **32** | **1** | **32** | **125.8 µs (1.94 GiB/s)** |
-| 512 KiB | 16 | **1** | 16 | 256.5 µs (1.90 GiB/s) |
-| 1 MiB | 8 | **1** | 8 | 451.0 µs (2.17 GiB/s) |
-
-**Decision:**
-- Wardens keep **one open read-only fd per mapped blob** so the Linux kernel collapses contiguous fetch units into **1 VMA per blob**.
-- Default runtime fetch unit = **256 KiB** (4 × 64 KiB leaves; configurable runtime multiple of leaf size).
-- Default range verification = **eager on every remote fetch** (98 µs per 256 KiB unit vs ms-scale remote RTT, preventing shared-cache poisoning); lazy and skip-trusted modes remain available as benchmark arms.
-
-### 5. `rvisor-ring` Shared-Memory IPC & `SCM_RIGHTS` Benchmarks
-
-Reproducible benchmark: [`crates/rvisor-ring/tests/bench.rs`](../../crates/rvisor-ring/tests/bench.rs); full raw output and decisions in [`crates/rvisor-ring/BENCHMARKS.md`](../../crates/rvisor-ring/BENCHMARKS.md).
-
-Measured via `cargo test --release -p rvisor-ring --test bench -- --ignored --nocapture --test-threads=1` on `AMD Ryzen 9 9950X3D` (WSL2):
-
-| Benchmark | Linux `6.6.87.2` | Linux `6.18.58.1` (`--test-threads=1`) |
-|---|---:|---:|
-| SPSC throughput (1 MiB ring, 64 B payload) | 17.41 M msgs/s (1.04 GiB/s) | **13.97 M msgs/s** (0.83 GiB/s) |
-| SPSC throughput (1 MiB ring, 1 KiB payload) | 15.17 M msgs/s (14.46 GiB/s) | **12.36 M msgs/s** (11.79 GiB/s) |
-| SPSC throughput (1 MiB ring, 4 KiB payload) | 7.21 M msgs/s (27.49 GiB/s) | **6.97 M msgs/s** (26.57 GiB/s) |
-| SPSC throughput (1 MiB ring, 16 KiB payload) | 0.70 M msgs/s (10.62 GiB/s) | **2.36 M msgs/s** (**36.04 GiB/s**) |
-| Ping-pong RTT (64 B, adaptive spin=4096) | 545 ns p50 / 968 ns p99 | **561 ns p50 / 991 ns p99** (mean 609 ns) |
-| Ping-pong RTT (64 B, `eventfd` wakeup spin=0) | 53.1 µs p50 / 78.7 µs p99 | **50.4 µs p50 / 86.0 µs p99** (mean 52.3 µs) |
-| `SCM_RIGHTS` RTT (1 fd) | 47.9 µs p50 / 105.0 µs p99 | **38.6 µs p50 / 101.8 µs p99** (mean 44.9 µs) |
-| `SCM_RIGHTS` RTT (16 fds) | 56.1 µs p50 / 107.0 µs p99 | **86.3 µs p50 / 158.5 µs p99** (mean 84.7 µs) |
+**Hardware-blocked measurements still tracked in `#139` (`[to:orchestrator]`):** real cloud WAN S3/R2/GCS tail latency & billed per-request pricing, 24h wall-clock lifecycle expiration, `10^6–10^7` object scaling, HTTP keep-alive / TLS session resumption, root-privileged `runsc checkpoint`/`restore`, bare-metal non-nested KVM & NVMe `fsync`/`rename`, multi-node cluster Raft failover, and bare-metal `arm64` hardware.
 
 ---
 
 ## Public Contracts for Other Swaths
 
-### `rvisor-blob` (G1 B0 / M2 P1a — for `rvisor-warden`, `rvisor-worker`, `rvisor-conformance`, `rvisor-warden-snapshot`)
-- **Object keys / local dir layout:** `d/<64-lowercase-hex>` (Data) and `i/<64-lowercase-hex>` (Index), stored atomically via same-dir temp-file + `rename` under `<blob_dir>/d/` and `<blob_dir>/i/`.
-- **Index-blob envelope (`IndexEnvelope`):** fixed wire header (`b"RVIX"`, `version: u16 = 1`, `kind: IndexKind (u16)`, `ref_count: u32`, reserved `flags: u32 = 0`), then `ref_count * 33`-byte `BlobId`s, then opaque `payload`. Every blob reference MUST appear in `refs` and be addressed by `u32` index inside `payload` so GC and replication traverse envelopes without parsing payloads.
-- **`IndexKind`:** `Manifest = 1`, `Spec = 2`, `ImageIndex = 3`, `TableImageIndex = 4`, `ExtentTreeNode = 5`, `VolumeTreeNode = 6`, `WorkingSetList = 7`, `BuildIndex = 8`.
-- **`ColdBootSpec`:** `{ image: BlobId, argv: Vec<String>, env: Vec<String> }`, encoded as `IndexKind::Spec` with `image` at `refs[0]`.
-- **`LocalDirStore` + `BlobStore`:** `open(dir)`, `put`, `get`, `get_verified`, `get_range`, `head`, `delete`, `list`, `put_data`, `put_index`, `get_index`, `put_cold_boot_spec`, `get_cold_boot_spec`.
+### `rvisor-blob` (G1 B0 / M2 P1a / M4 P1b / `#100` / `#189`)
+- **Object keys / local layout:** `d/<64-lowercase-hex>` (Data) and `i/<64-lowercase-hex>` (Index), atomic temp-file + `rename(2)`.
+- **Index-blob envelope (`IndexEnvelope`):** `b"RVIX"`, `version = 1`, `kind: IndexKind (1..=8)`, `ref_count: u32`, `flags = 0`, `ref_count * 33`-byte `BlobId`s, opaque `payload`. Every referenced `BlobId` MUST be in `refs` for envelope-only GC.
+- **Stores & Transports:** `LocalDirStore`, `MemoryStore`, `TieredStore`, `S3Store` (SigV4, versioned conditional delete, `CopyObject`, bucket admin/versioning/lifecycle, paginated `ListObjectsV2`/`ListObjectVersions`), `RustlsHttpTransport` (verified TLS via `webpki-roots` or custom CA PEM/DER), `PlainHttpTransport`, `ExternalRangeStore`, `MockS3Server`, plus `Arc<S>`/`Box<S>` blanket `BlobStore` impls.
+- **Snapshots & family arenas (`snapshot`, `#157`):** `SnapshotParts` (matching wire v2 PR `#176` bit-for-bit), CoW 64-way `ExtentTree` (`RVET`), `SnapshotManifest` (`RVMF`, provenance-only `parent_snapshot`), `FamilyArenaStore`, and `FamilyOverlayStore`.
 
-### `rvisor-ring` (M4 P3 / M6 T5 — for `rvisor-worker-pager`, `rvisor-worker-switch`, `rvisor-kernel-net`, `rvisor-warden-volume`)
-- 100% safe public API encapsulating all `unsafe` mmap/atomics/`SCM_RIGHTS`/`SO_PEERCRED`/`eventfd` internals.
-- Supports variable-length frames >= 65,536 bytes + fixed metadata (for 64 KiB GSO/TSO virtual NIC packets).
-- Exposes `consumer_idx() -> u64`, `producer_idx() -> u64`, standby attach without index mutation, and unconsumed-frame drain from a published `consumer_idx` for live move / blue-green warden handover.
-- Untrusted-peer hardened: readers load indices once, validate bounds, and copy frames safely without panics or UB even under malicious concurrent shared-memory writes.
-- `MemfdRegion::read_at_private` reads untrusted peer memfds via `pread` (zero data-race UB, zero `SIGBUS` on truncation).
+### `rvisor-image` (M2 F4 / `#99` / `#107` / `#190`)
+- `RVIM` image-local format (`ImageInodeId(1..=N)`, root `1`), `ImageReader`, `ingest_*`, `Dockerfile` + `.dockerignore` parser, hardened pure-Rust HTTPS OCI Distribution v1.1 pull (`OciRegistryClient`), `ingest_build_context`, `BuildPlan`, `StepCacheKey`, `BuildIndex` (`RVBI`), and canonical **`ImageBuildSpec`** (`RVBS` inside `IndexKind::Spec`, `#190`) carrying `(context_blob, base_image, dockerfile_path, build_args, target_stage, target_platform, cache_index_blob, stage_base_blobs, no_cache)` with deduplicated `IndexEnvelope::refs` and `to_build_options()`.
+
+### `rvisor-ring` (M4 P3 / M6 T5)
+- 100% safe public API encapsulating all `unsafe` mmap/atomics/`SCM_RIGHTS`/`SO_PEERCRED`/`eventfd` internals; variable-length frames, `NicFrameMeta`, `consumer_idx`/`producer_idx`, standby attach/drain, `MemfdRegion::read_at_private`.
+
+### `rvisor-worker-pager` (M4 P2/P5/P6 / M9 V8 / `#100` / `#177`)
+- `run_pager_main`, `PagerDaemon`, `PagerClient`, `PagerAdminClient`, `SocketVolumeRelayBackend`, generalized tenant-isolated `BlobProfile` (`RVBP`) & `HotSetHintIndex` (`RVHS`), plus **`PagerClientBlobStore`** (shared-memory `rvisor-ring` IPC + local open-FD `(dev, ino)`-checked fetch-unit span cache + `put_memfd` + `prefetch_blob_profile`) and **`PagerCacheBlobStore`** (`#177`).
+
+### `rvisor-infra-registry` (M5 C7 / M8 U8 / `#62` / `#100` / `#189`)
+- `ManifestRegistry`, `GarbageCollector` (versioned S3 default), `StagingGarbageCollector` (`LocalStagingTier`, `StoreStagingTier`, `S3StagingTier` server-side `CopyObject` + `install_staging_expiration_lifecycle`), `ShardLogLiveRootSource`, `LogClientLiveRootSource`, `FamilyRegistry`, and `FamilyCollector`.
+
+### `rvisor-infra-volume` & `rvisor-warden-volume` (M9 V1–V6 / C1 Raft / `#178`)
+- Byte-for-byte compatible `RVVM` v1 protocol (`NotLeader` code `27`), `VolumeLog` over `LocalWalVolumeLog` and `RaftVolumeLog`, recall-only expiry heap (`#178`), `SharedVolumeMount` over `RingVolumeTransport` / `RelayVolumeTransport`, local Exclusive-lease byte-range locks + 4 KiB dirty overlay, V3 dir-lease batching, `VolumeMountSnapshot`.
 
 ---
 
 ## Cross-Swath Coordination
 
-- `#3` (`[to:storage]` from kernel): Answered with settled format, B0 `ColdBootSpec`/`LocalDirStore` API, and M3 `Manifest` envelope rule.
-- `#11` (`[to:storage]` from network): Answered with `rvisor-ring` NIC packet ring capabilities (`consumer_idx`, standby attach, 64 KiB+ GSO frames, batch push/pop, `eventfd`).
-- `#16` (`[to:control]` to control): Aligned on `LiveRootSource` trait for `rvisor-infra-registry`, `VolumeLog` trait for `rvisor-infra-volume`, and `rvisor-worker-pager` bundle personality entry point.
+- `#3` (`[to:storage]` from kernel): **Closed** (`#106`, `#157`).
+- `#11` (`[to:storage]` from network): Delivered T5 NIC ring seams (`#43`).
+- `#16` (`[to:control]`): Delivered `LiveRootSource`, `run_pager_main`, and `RaftVolumeLog`.
+- `#62` / `#68`: Fixed reservation race (`#74`), evaluated staging-tier GC (`#125`), and re-verified all 5 dimensions against real local `rustfs 1.0.7` + verified TLS (`#189` — verdict stands).
+- `#99` (`[to:storage]`): **Closed** (`#135`, plus `ImageBuildSpec` in `#190`).
+- `#100` (`[to:storage]`): **Closed** (`#157`).
+- `#110` (`[to:storage]` from data): **Settled for `rvisor-infra-volume`** (`#178` — measured W1–W4 comparator & recall-only expiry heap; native engine retained).
+- `#139` (`[to:orchestrator]`): Updated with real local `rustfs 1.0.7` / TLS results from `#189`; cloud WAN / pricing / bare-metal NVMe / non-nested KVM / `arm64` remain tracked.
+- `#140` (`[to:devex]`): Updated with live 3-column cold-start + 16 MiB snapshot/restore scoreboard (`#187`, `crates/rvisor-warden/BENCHMARKS.md`); VFS workload `rvisor` column (`#107`) awaits VFS syscalls in `rvisor-kernel-sys`.
+- `#160` (`[to:kernel]`): Delivered `PagerClientBlobStore` (`#177`) and opened cross-swath PR `#187` (live x86-64/arm64 warden STW snapshot + lazy pager restore + 5 live-execution bug fixes) for `kernel` lead review & merge.
+- `#161` (`[to:control]`): Signed off `+1` on `[contract]` PR `#176` (`SnapshotParts` in wire v2) and `[contract]` PR `#202` (`JobKind::ImageBuild = 1`), agreed on `FamilyCollector` + `LiveRootSource` hookup, and merged canonical `ImageBuildSpec` (`#190`) in `rvisor-image`. (Once PR `#176` merges, storage will add `From`/`TryFrom` conversions for `rvisor_protocol::SnapshotParts` <-> `rvisor_blob::SnapshotParts`.)

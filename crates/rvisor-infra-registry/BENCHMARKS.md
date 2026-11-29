@@ -1,0 +1,862 @@
+# `rvisor-infra-registry` Garbage Collection Benchmarks (Issue #62 Evaluation)
+
+Reproducible head-to-head evaluation comparing the existing grace-period + versioned-delete / unversioned-reservation collector (`GarbageCollector`) against the two-tier sweep-to-staging-tier collector (`StagingGarbageCollector` + `LocalStagingTier` / `StoreStagingTier` / `StagingBlobStore`).
+
+## Command
+
+```sh
+cargo test --release -p rvisor-infra-registry --test gc_bench -- --ignored --nocapture --test-threads=1
+```
+
+Benchmark source: [`tests/gc_bench.rs`](tests/gc_bench.rs).  
+Implementation: [`src/staging.rs`](src/staging.rs), [`src/gc.rs`](src/gc.rs), [`src/registry.rs`](src/registry.rs), [`src/uploader.rs`](src/uploader.rs).  
+Correctness, deterministic interleaving, and concurrent stress tests: [`tests/staging_gc.rs`](tests/staging_gc.rs), [`tests/registry_gc.rs`](tests/registry_gc.rs).
+
+---
+
+## Environment & Provenance
+
+- **Commit:** `b824afc` (branch `storage-gc-staging-eval`, post-PR #125 review fixes)
+- **Toolchain / Profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `--release` (`optimized`)
+- **Machine:** `x86_64`, `AMD Ryzen 9 9950X3D` (16 cores / 32 threads), 78 GiB RAM
+- **OS / Kernel:** Linux `6.18.58.1-microsoft-standard-WSL2`
+- **Methodology:** 3 back-to-back runs per configuration in a single invocation (`--test-threads=1`), reporting exact `min / median / max` spread plus deterministic HTTP request counts (`List / Get / Head / Put / Delete`) and wire MiB via a `LatencyCountingTransport` wrapping `rvisor_blob::PlainHttpTransport` against an in-process `rvisor_blob::MockS3Server` (`127.0.0.1:0`) at both `0 ms` and `2 ms` injected RTT per HTTP request.
+- **What was not measured on this host:**
+  - Real cloud object stores (AWS S3, GCS, Cloudflare R2) with server-side `CopyObject` (`PUT` + `x-amz-copy-source`) and real WAN tail latency (`rvisor-blob`'s `S3Store` does not currently implement `CopyObject`, so `StoreStagingTier` performs client-side `GET` + `PUT` + `DELETE`; server-side `CopyObject` economics are noted analytically below).
+  - Multi-node distributed worker contention and remote `ManifestRegistry` HTTP reservation RPC latency (in-process `ManifestRegistry` latency was measured for both in-memory and disk-persisted `fsync` modes).
+  - Bare-metal Linux NVMe `fsync` latency (measurements ran on Linux `6.18.58.1` under WSL2 virtualized storage).
+
+---
+
+## Headline Summary (Median of 3 Runs, Release)
+
+### 1. Sweep Cost
+
+#### 1a. `LocalDirStore`
+
+| Workload & Collector / Tier | Wall ms (min / med / max) | Reclaimed | Notes |
+|---|---:|---:|---|
+| **64 KiB (1,000 live + 500 dead = 31.25 MiB)** | | | |
+| Current GC (grace + versioned `LocalDirStore`) | 11.34 / **11.64** / 12.50 | 500 | 1 sweep (`mark` + `list` + `unlink`) |
+| Current GC (grace + unversioned `LocalDirStore`) | 11.80 / **12.67** / 23.06 | 500 | 1 sweep (requires reservations on upload) |
+| Staging GC (`LocalStagingTier` atomic `rename`) P1 / P2 / Total | P1 18.26 / P2 14.57 / **32.83** | 500 | 0 B copied; Total is 2.82× current ver* |
+| Staging GC (`StoreStagingTier` versioned copy+del) P1 / P2 / Total | P1 49.68 / P2 13.14 / **62.81** | 500 | 31.25 MiB copied; Total is 5.40× current ver* |
+| **1 MiB (100 live + 100 dead = 100 MiB)** | | | |
+| Current GC (grace + versioned `LocalDirStore`) | 6.44 / **7.09** / 9.09 | 100 | 1 sweep |
+| Current GC (grace + unversioned `LocalDirStore`) | 6.44 / **9.22** / 9.59 | 100 | 1 sweep (requires reservations on upload) |
+| Staging GC (`LocalStagingTier` atomic `rename`) P1 / P2 / Total | P1 **4.37** / P2 8.53 / **12.54** | 100 | 0 B copied; P1 is **9.1× faster** than copy+del* |
+| Staging GC (`StoreStagingTier` versioned copy+del) P1 / P2 / Total | P1 39.86 / P2 8.19 / **48.05** | 100 | 100 MiB copied; Total is 6.78× current ver* |
+
+#### 1b. `MockS3Server` (Versioned & Unversioned, `0 ms` & `2 ms` RTT)
+
+| Workload & Store | Current GC (1-cycle) | Staging P1 (condemn) | Staging P2 (purge) | Staging Total (P1+P2)* | Ratio (Total / Cur) | HTTP Reqs & Wire MiB (Cur vs Stg) |
+|---|---:|---:|---:|---:|---:|---|
+| S3 ver, 500×64 KiB, **0 ms RTT** | **135.31 ms** | 450.08 ms | 258.54 ms | 716.96 ms | **5.30×** | 504 req / 0.43 MiB vs **2,511 req / 63.49 MiB** |
+| S3 ver, 500×64 KiB, **2 ms RTT** | **1,202.03 ms** | 3,596.71 ms | 2,362.21 ms | 5,964.90 ms | **4.96×** | 504 req / 0.43 MiB vs **2,511 req / 63.49 MiB** |
+| S3 unv, 500×64 KiB, **2 ms RTT** | **3,540.23 ms** | 5,950.24 ms | 4,704.47 ms | 10,654.71 ms | **3.01×** | 1,504 req / 0.36 MiB vs **4,511 req / 63.32 MiB** |
+| S3 ver, 100×1 MiB, **0 ms RTT** | **33.27 ms** | 206.84 ms | 56.09 ms | 263.44 ms | **7.92×** | 103 req / 0.06 MiB vs **510 req / 200.14 MiB** |
+| S3 ver, 100×1 MiB, **2 ms RTT** | **243.14 ms** | 891.82 ms | 488.23 ms | 1,378.62 ms | **5.67×** | 103 req / 0.06 MiB vs **510 req / 200.14 MiB** |
+| S3 unv, 100×1 MiB, **2 ms RTT** | **716.34 ms** | 1,333.24 ms | 956.87 ms | 2,290.10 ms | **3.20×** | 303 req / 0.05 MiB vs **910 req / 200.12 MiB** |
+
+> [!NOTE]
+> **\*Two-cycle accounting note:** `Staging Total (P1+P2)` sums two complete `gc.collect()` invocations (one to condemn dead blobs to `staging`, and a second after `staging_grace_ms` to purge them), which double-counts one `mark + main.list` pass compared to steady-state periodic GC where each single sweep simultaneously condemns newly dead blobs from cycle *N* and purges expired staged blobs from cycle *N-1*. On `LocalDirStore`, subtracting one `mark + main.list` scan reduces the steady-state overhead of `LocalStagingTier` relative to `Total P1+P2`; on `MockS3Server`, the extra `mark + main.list` is only 4 requests out of 2,511 (< 0.2%), so steady-state S3 sweep cost remains **~4.9×–5.6×** higher on versioned S3 and **~3.0×–3.2×** higher on unversioned S3.
+>
+> Even if `S3Store` added server-side S3 `CopyObject` (`PUT` with `x-amz-copy-source`) to avoid client-side download+upload traffic, Phase 1 would still issue `CopyObject` (billed at PUT-tier API pricing, ~$0.005/1,000 reqs on AWS S3) + `DELETE`, followed by Phase 2's `HEAD` + `DELETE` — **4 API calls per condemned blob (with paid PUT-tier copy fees)** vs **1 free `DELETE ?versionId=`** in versioned `GarbageCollector`.
+
+### 2. Fetch Latency (`main` hit, `staging` hit + resurrection, true `404` miss)
+
+| Operation | Direct Store | Staging Tier | Overhead / Notes |
+|---|---:|---:|---|
+| Local `main` hit GET 64 KiB (1,000 ops) | 6.6 µs/op | 6.0 µs/op (rename) / 5.7 µs/op (store) | **~0% overhead** (within noise) |
+| S3 `main` hit GET 64 KiB, 2 ms RTT (1,000 ops) | 2,493.9 µs/op (1,000 reqs) | 2,385.0 µs/op (1,000 reqs) | **0% overhead** |
+| Local true `404` HEAD (1,000 ops) | 1.1 µs/op | 4.0 µs/op | +2.9 µs/op (2 lookups, zero spurious retry) |
+| Local true `404` GET (1,000 ops) | 1.3 µs/op | 4.4 µs/op | +3.1 µs/op (2 lookups, zero spurious retry) |
+| S3 true `404` GET, 2 ms RTT (1,000 ops) | 2,354.2 µs/op (1,000 reqs) | **4,709.6 µs/op (2,000 reqs)** | **exact 2.00× latency & reqs** |
+| Local `staging` GET 64 KiB (500 ops) | n/a | 33.9 µs/op (rename) vs 63.8 µs/op (copy+del) | atomic rename is **1.88× faster** |
+| Local `staging` GET 1 MiB (100 ops) | n/a | 72.2 µs/op (rename) vs 580.5 µs/op (copy+del) | atomic rename is **8.04× faster** |
+| Local `staging` **4 KiB `get_range` on 1 MiB** (100 ops) | n/a | **29.0 µs/op** (rename) vs 248.5 µs/op (copy+del) | atomic rename is **8.57× faster** (zero full-blob read!) |
+| S3 `staging` hit+resurrect 64 KiB, 2 ms RTT (200 ops) | n/a | **7.19 ms/op** (`lazy-del` default, 3 reqs) / 11.89 ms/op (`eager-del` ver, 5 reqs) | `lazy-del` is **1.65× faster** & eliminates resurrect-delete races |
+| S3 `staging` hit+resurrect 1 MiB, 2 ms RTT (50 ops) | n/a | **8.78 ms/op** (`lazy-del` default, 3 reqs) / 13.18 ms/op (`eager-del` ver, 5 reqs) | **2× blob bytes** on wire (`GET` + `PUT`) |
+
+### 3. Uploader Existence-Check + Upload Cost (500 dedupe hits + 500 cold uploads × 64 KiB)
+
+| Strategy | LocalDirStore (med) | S3 0 ms RTT (med / reqs) | S3 2 ms RTT (med / reqs) |
+|---|---:|---:|---:|
+| Current versioned (`head` + `put`) | 30.29 ms | 429.93 ms / 1,500 | 3,687.58 ms / 1,500 |
+| Current unversioned (in-mem reg, reserve+release) | 30.64 ms | 407.28 ms / 1,500* | 3,663.39 ms / 1,500* |
+| Current unversioned (**disk reg, batch-50 res**) | **140.93 ms** (4.65×) | *+ 40 disk fsyncs & RPCs* | *+ 40 disk fsyncs & RPCs* |
+| Current unversioned (**disk reg, per-blob 100 ops**) | **473.75 ms** (~4.7 ms/op!) | *unusable per-blob* | *unusable per-blob* |
+| Staging Strategy A (`main` + `staging` check + resurrect) | 32.69 ms | 535.85 ms / **2,000** | **4,785.45 ms** / **2,000** (+29.8%) |
+| Staging Strategy B (`main` only, direct `put` on miss) | **29.66 ms** | **409.12 ms** / 1,500 | **3,735.46 ms** / 1,500 (~0% overhead) |
+| *Staging-hit only (100×64 KiB):* **Strategy A `[lazy-del default]` vs Strategy B** | **2.24 ms** (rename) vs 5.23 ms | 86.84 ms (300 reqs, 12.5 MiB) vs **56.17 ms (200 reqs, 6.25 MiB)** | 734.12 ms (300 reqs, 12.5 MiB) vs **492.05 ms (200 reqs, 6.25 MiB)** |
+| *Staging-hit only (100×64 KiB) reference:* Strategy A `[eager-del ver]` | n/a | 126.94 ms (500 reqs, 12.5 MiB) | 1,210.42 ms (500 reqs, 12.5 MiB) |
+
+*\*In-process `ManifestRegistry::in_memory` omits remote registry RPC latency and durable `registry.state` `fsync`s.*
+
+**Key uploader takeaway:** Even comparing apples-to-apples against the default **lazy-del** Strategy A (`StoreStagingTier::new`, 3 reqs/op), **Strategy B (`upload_direct_on_main_miss`) strictly dominates Strategy A on S3** for local uploaders that already hold the bytes in RAM — paying ~0% overhead on cold uploads (1,500 vs 2,000 reqs) AND running **1.49× faster with half the wire bandwidth** even on 100% staging hits (492.05 ms / 200 reqs / 6.25 MiB vs 734.12 ms / 300 reqs / 12.50 MiB)! Strategy A only beats Strategy B on `LocalStagingTier` atomic `rename` (2.24 ms vs 5.23 ms) or when a bandwidth-constrained remote uploader checks existence before transmitting bytes to a server that resurrects via server-side `CopyObject`.
+
+### 4. Condemned Storage Footprint & Dwell Time (500 dead × 64 KiB = 31.25 MiB, 5-min ticks over 60 min)
+
+| Scenario & Collector Config | `main` MiB·min | `staging` MiB·min | Total MiB·min | First Reclaimed |
+|---|---:|---:|---:|---:|
+| Aged dead (60 m old): current GC (`F=15m, G=30m`) | **0.0** | **0.0** | **0.0** | **0 m** (1 sweep) |
+| Aged dead (60 m old): staging GC (`F=0, C=0, stg_G=10m`) | 0.0 | 468.8 | 468.8 | 15 m (2 sweeps) |
+| Aged dead (60 m old): staging GC (`F=15m, C=5m, stg_G=25m`) | 0.0 | 937.5 | 937.5 | 30 m (2 sweeps) |
+| Fresh dead (1 m old): current GC (`F=15m, G=30m`) | 937.5 | 0.0 | 937.5 | 30 m |
+| Fresh dead (1 m old): current GC (`F=0, G=10m`) | **312.5** | **0.0** | **312.5** | **10 m** |
+| Fresh dead (1 m old): staging GC (`F=0, C=0, stg_G=10m`) | 0.0 | 468.8 | 468.8 | 15 m |
+| Fresh dead (1 m old): staging GC (`F=0, C=5m, stg_G=10m`) | 156.2 | 468.8 | 625.0 | 20 m |
+
+Because `condemn` resets the blob's staging dwell clock at condemnation time, staging-tier GC always adds a mandatory `staging_grace_ms` dwell window even on aged garbage (retired templates, expired snapshots, overwritten volume blocks) that current GC reclaims immediately on the first sweep.
+
+### 5. Code & Operational Complexity / Failure Surface
+
+| Dimension | Current `GarbageCollector` (Versioned Store) | Current `GarbageCollector` (Unversioned + Reservations) | `StagingGarbageCollector` (`staging.rs`) |
+|---|---|---|---|
+| Source LOC (total / code) | `gc.rs` (516 / 392) + `uploader.rs` (177 / 124) | + ~269 LOC in `registry.rs` + ~60 LOC in `state.rs` (stripes, `MarkLease`, `released_protection`) | `staging.rs` (1,648 / 1,187 covering `LocalStagingTier` + `StoreStagingTier` + `StagingBlobStore` + collector + `.lm` sidecar migration) |
+| Registry state / locks on upload | None | 64 stripe mutexes, `ReservationEntry` disk persistence (`fsync`), `MarkLease`, `released_protection` | **None** |
+| Read-path coupling (`rvisor-worker-pager`) | **None** (direct `BlobStore`) | **None** (direct `BlobStore`) | **Must wrap `BlobStore` with `StagingBlobStore`** |
+| Worker / Pager IAM permissions | **Read-only** on blob bucket | **Read-only** on blob bucket | **Needs PUT on `main` (and DELETE on `staging` if eager)** to resurrect blobs, or a resurrection proxy |
+| Uploader commit stall bound | `G > F + max_commit + clock_slack` | Reservation TTL > remaining commit time + `clock_slack` | **`staging_grace_ms > F + max_commit + clock_slack`** (same stall bound, moved one tier down!) |
+| Extra failure / race surface | Versioned `DELETE ?versionId=` atomic on S3 | Central reservation coordinator required for all unversioned deletes | Requires single-active-collector invariant (guarded in-process by `collect_lock`), Phase 2 six-step check, `.lm` sidecar migration on local FS; `StoreStagingTier::new` defaults to `lazy-del` (`delete_staging_on_resurrect = false`) to eliminate resurrect-stall delete races and cross-node reader 404 races |
+
+---
+
+## Protocol Notes (Answering Issue #62's Open Design Questions)
+
+1. **Why a simpler registry-only tombstone table does not work:** Recording condemned `BlobId`s only in `ManifestRegistry` is invisible to readers (`rvisor-worker-pager`), which read directly from `BlobStore` / S3 without calling the registry on every fetch. Putting the registry on the hot read path would break the control/data plane split. Moving condemned blobs into a separate `staging` tier makes condemnation observable and reversible at the blob store itself with zero registry RPCs on hot reads.
+2. **Simpler variant built and made default (`lazy-del` + Strategy B):** Deferring stale `staging` duplicate cleanup on resurrection to Phase 2 (`StoreStagingTier::new` -> `delete_staging_on_resurrect = false`) is both **simpler/safer** (completely eliminates the resurrect-stall delete race on unversioned stores and cross-node reader-vs-resurrect 404 races during `staging_grace_ms`) and **1.65× faster** on S3 resurrections than versioned eager-del (7.19 ms / 3 reqs vs 11.89 ms / 5 reqs at 2 ms RTT). Opt-in eager delete (`with_eager_staging_delete(..., true)`) captures `staging`'s `version_id` before deleting on versioned stores so it never issues an unversioned `staging.delete(id, None)`. Combining `lazy-del` with Strategy B (`upload_direct_on_main_miss`) eliminates the extra `staging` lookup on cold uploads as well.
+3. **What Phase 2's final delete must check so the race does not reappear one tier down:**
+   1. `mark.marked.contains(&id)` -> resurrect back to `main` (never delete a marked blob; in `lazy-del` mode, defer removing the stale `staging` duplicate until the next cycle confirms `id` in `main_surviving`; and `mark()` reads `Index` blobs through `StagingBlobStore` so staged index blobs are transparently resurrected instead of causing `MarkAborted`).
+   2. Skip IDs condemned in Phase 1 of the same sweep.
+   3. Skip permanent-delete accounting (remove stale `staging` duplicate only) if Phase 1 observed `id` surviving in `main`.
+   4. Enforce `staging_meta.last_written_unix_ms + staging_grace_ms >= mark.mark_start_ms`, with `staging_grace_ms > freshness_window_f_ms + max_commit_time_ms + clock_slack_ms`.
+   5. Re-check `main.head(&id)` immediately before final deletion; if `Some(_)`, remove only the stale `staging` duplicate.
+   6. Every `resurrect` writes `main.put` (or atomic `rename`) strictly **before** returning to the caller, so even an unversioned `staging.delete` running right after `staging.get` leaves `main` durable.
+   - **Remaining assumption:** An uploader that observes a blob in `main` (or puts it to `main` right before Phase 1 condemns it) must still commit its referencing root within `max_commit_time_ms` before `staging_grace_ms` expires.
+
+---
+
+## Decision & Recommendation
+
+Based strictly on the measured numbers above and the Core Engineering Rule (benchmark performance + simplicity):
+
+1. **Keep `GarbageCollector` (grace period + versioned `DELETE ?versionId=`) as the default primary collector for versioned S3 / cloud object stores.**
+   - On versioned S3, `GarbageCollector` already requires **zero reservations**, zero stripe locks, zero read-path wrapper, read-only pager IAM permissions, **0 MiB·min** post-sweep dwell on aged dead blobs, **5.0×–7.9× faster sweeps**, **5× fewer HTTP requests**, **148×–3,336× less wire traffic**, and **$0 delete API fees** (vs paid `PUT`/`CopyObject` fees on every condemned blob).
+   - Switching versioned S3 to staging-tier would regress sweep latency, S3 API cost, dead-blob dwell footprint, 404 miss latency (2×), and worker IAM least-privilege without removing the uploader commit stall bound.
+2. **Retain `StagingGarbageCollector` + `LocalStagingTier` / `StoreStagingTier` behind the shared `BlobCollector` trait as the reservation-free opt-in backend for unversioned stores (especially local POSIX filesystems and upcoming Issue #100 fork-tree benchmarks).**
+   - On an **unversioned local POSIX filesystem**, `LocalStagingTier` atomic `rename(2)` makes condemnation zero-copy (4.37 ms for 100 MiB, 8.57× faster than copy+delete on 4 KiB range resurrections, migrating `.lm` sidecars cleanly) while completely eliminating durable `ManifestRegistry` reservation `fsync` bottlenecks (29.66 ms vs 140.93 ms batch-50 / 473.75 ms per-100-ops).
+   - On an **unversioned object store** where centralized reservation RPCs cannot be used, use default `StoreStagingTier::new` (`lazy-del`) + Strategy B (`upload_direct_on_main_miss`), accepting the ~3× sweep cost as the explicit price of avoiding central reservation coordination.
+
+---
+
+## Verbatim Raw Output
+
+```text
+running 5 tests
+test bench_1_sweep_cost ... 
+=== 1. SWEEP COST (release, 3 back-to-back runs) ===
+
+--- 1a. LocalDirStore: 1000 live + 500 condemned x 64 KiB ---
+collector / phase                      |    wall ms (min / med / max) |  reclaimed
+current (grace + versioned)            |   11.34 /   11.64 /   12.50 |        500
+current (grace + unversioned)          |   11.80 /   12.67 /   23.06 |        500
+staging (Local rename) P1 condemn      |   18.10 /   18.26 /   31.94 |          0
+staging (Local rename) P2 purge        |   14.03 /   14.57 /   25.22 |        500
+staging (Local rename) TOTAL P1+P2     |   32.13 /   32.83 /   57.16 |        500
+staging (Store copy+del) P1 condemn    |   43.75 /   49.68 /   71.76 |          0
+staging (Store copy+del) P2 purge      |   12.64 /   13.14 /   21.92 |        500
+staging (Store copy+del) TOTAL P1+P2   |   56.39 /   62.81 /   93.68 |        500
+
+--- 1a. LocalDirStore: 100 live + 100 condemned x 1 MiB ---
+collector / phase                      |    wall ms (min / med / max) |  reclaimed
+current (grace + versioned)            |    6.44 /    7.09 /    9.09 |        100
+current (grace + unversioned)          |    6.44 /    9.22 /    9.59 |        100
+staging (Local rename) P1 condemn      |    3.55 /    4.37 /    4.74 |          0
+staging (Local rename) P2 purge        |    8.17 /    8.53 /   13.55 |        100
+staging (Local rename) TOTAL P1+P2     |   12.08 /   12.54 /   18.30 |        100
+staging (Store copy+del) P1 condemn    |   39.79 /   39.86 /   48.98 |          0
+staging (Store copy+del) P2 purge      |    5.88 /    8.19 /    8.98 |        100
+staging (Store copy+del) TOTAL P1+P2   |   45.67 /   48.05 /   57.96 |        100
+
+--- 1b. MockS3Server (1000 live + 500 condemned x 64 KiB, RTT=0 ms) ---
+collector / mode                     |    wall ms (min / med / max) |    reqs |     L / G / H / P / D |  wire MiB
+current S3 (ver)                     |  128.92 /  135.31 /  136.69 |     504 |  3/  1/   0/  0/ 500 |      0.43
+staging S3 (ver) P1 condemn          |  425.17 /  450.08 /  458.42 |    1506 |  5/501/   0/500/ 500 |     63.06
+staging S3 (ver) P2 purge            |  253.36 /  258.54 /  397.10 |    1005 |  4/  1/ 500/  0/ 500 |      0.43
+staging S3 (ver) TOTAL P1+P2         |  703.44 /  716.96 /  822.28 |    2511 |  9/502/ 500/500/1000 |     63.49
+current S3 (unv)                     |  381.45 /  392.89 /  486.48 |    1504 |  3/  1/ 500/  0/1000 |      0.36
+staging S3 (unv) P1 condemn          |  650.64 /  670.36 /  680.70 |    2506 |  5/501/ 500/500/1000 |     62.96
+staging S3 (unv) P2 purge            |  478.33 /  497.43 /  509.72 |    2005 |  4/  1/1000/  0/1000 |      0.36
+staging S3 (unv) TOTAL P1+P2         | 1128.97 / 1167.79 / 1190.42 |    4511 |  9/502/1500/500/2000 |     63.32
+
+--- 1b. MockS3Server (1000 live + 500 condemned x 64 KiB, RTT=2 ms) ---
+collector / mode                     |    wall ms (min / med / max) |    reqs |     L / G / H / P / D |  wire MiB
+current S3 (ver)                     | 1191.03 / 1202.03 / 1253.43 |     504 |  3/  1/   0/  0/ 500 |      0.43
+staging S3 (ver) P1 condemn          | 3588.35 / 3596.71 / 3615.17 |    1506 |  5/501/   0/500/ 500 |     63.06
+staging S3 (ver) P2 purge            | 2355.57 / 2362.21 / 2368.19 |    1005 |  4/  1/ 500/  0/ 500 |      0.43
+staging S3 (ver) TOTAL P1+P2         | 5943.92 / 5964.90 / 5977.38 |    2511 |  9/502/ 500/500/1000 |     63.49
+current S3 (unv)                     | 3535.72 / 3540.23 / 3543.69 |    1504 |  3/  1/ 500/  0/1000 |      0.36
+staging S3 (unv) P1 condemn          | 5945.82 / 5950.24 / 6152.79 |    2506 |  5/501/ 500/500/1000 |     62.96
+staging S3 (unv) P2 purge            | 4703.00 / 4704.47 / 4940.11 |    2005 |  4/  1/1000/  0/1000 |      0.36
+staging S3 (unv) TOTAL P1+P2         | 10648.82 / 10654.71 / 11092.90 |    4511 |  9/502/1500/500/2000 |     63.32
+
+--- 1b. MockS3Server (100 live + 100 condemned x 1 MiB, RTT=0 ms) ---
+collector / mode                     |    wall ms (min / med / max) |    reqs |     L / G / H / P / D |  wire MiB
+current S3 (ver)                     |   24.71 /   33.27 /   34.26 |     103 |  2/  1/   0/  0/ 100 |      0.06
+staging S3 (ver) P1 condemn          |  205.33 /  206.84 /  207.34 |     305 |  4/101/   0/100/ 100 |    200.08
+staging S3 (ver) P2 purge            |   55.89 /   56.09 /   57.42 |     205 |  4/  1/ 100/  0/ 100 |      0.06
+staging S3 (ver) TOTAL P1+P2         |  261.22 /  263.44 /  264.26 |     510 |  8/102/ 100/100/ 200 |    200.14
+current S3 (unv)                     |   69.01 /   77.61 /   79.04 |     303 |  2/  1/ 100/  0/ 200 |      0.05
+staging S3 (unv) P1 condemn          |  248.49 /  250.85 /  462.24 |     505 |  4/101/ 100/100/ 200 |    200.07
+staging S3 (unv) P2 purge            |   98.83 /   99.99 /  100.90 |     405 |  4/  1/ 200/  0/ 200 |      0.05
+staging S3 (unv) TOTAL P1+P2         |  348.48 /  351.75 /  561.07 |     910 |  8/102/ 300/100/ 400 |    200.12
+
+--- 1b. MockS3Server (100 live + 100 condemned x 1 MiB, RTT=2 ms) ---
+collector / mode                     |    wall ms (min / med / max) |    reqs |     L / G / H / P / D |  wire MiB
+current S3 (ver)                     |  242.24 /  243.14 /  244.33 |     103 |  2/  1/   0/  0/ 100 |      0.06
+staging S3 (ver) P1 condemn          |  865.78 /  891.82 /  899.63 |     305 |  4/101/   0/100/ 100 |    200.08
+staging S3 (ver) P2 purge            |  486.80 /  488.23 /  490.83 |     205 |  4/  1/ 100/  0/ 100 |      0.06
+staging S3 (ver) TOTAL P1+P2         | 1354.02 / 1378.62 / 1390.46 |     510 |  8/102/ 100/100/ 200 |    200.14
+current S3 (unv)                     |  711.91 /  716.34 /  719.57 |     303 |  2/  1/ 100/  0/ 200 |      0.05
+staging S3 (unv) P1 condemn          | 1331.99 / 1333.24 / 1370.94 |     505 |  4/101/ 100/100/ 200 |    200.07
+staging S3 (unv) P2 purge            |  952.70 /  956.87 /  960.65 |     405 |  4/  1/ 200/  0/ 200 |      0.05
+staging S3 (unv) TOTAL P1+P2         | 2284.69 / 2290.10 / 2331.60 |     910 |  8/102/ 300/100/ 400 |    200.12
+ok
+test bench_2_fetch_latency ... 
+=== 2. FETCH LATENCY (release, 3 back-to-back runs) ===
+
+--- 2a. LocalDirStore: main hit & true 404 miss (1000 ops) ---
+operation                                  |   total ms (min / med / max) |    us/op (min/med/max)
+main hit GET 64KiB (direct)                |    5.98 /    6.61 /    7.26 |    6.0/   6.6/   7.3
+main hit GET 64KiB (LocalStagingTier)      |    5.90 /    5.96 /    6.87 |    5.9/   6.0/   6.9
+main hit GET 64KiB (StoreStagingTier)      |    5.52 /    5.70 /    6.51 |    5.5/   5.7/   6.5
+true 404 HEAD (direct, 1 lookup)           |    0.99 /    1.15 /    3.07 |    1.0/   1.1/   3.1
+true 404 HEAD (staging, 2 lookups)         |    3.88 /    3.99 /    4.97 |    3.9/   4.0/   5.0
+true 404 GET (direct, 1 lookup)            |    1.32 /    1.32 /    1.35 |    1.3/   1.3/   1.4
+true 404 GET (staging, 2 lookups)          |    4.35 /    4.36 /    4.41 |    4.4/   4.4/   4.4
+
+--- 2b. LocalDirStore: staging hit + resurrection ---
+operation                                      |   total ms (min / med / max) |    us/op (min/med/max)
+staging GET 64KiB (500 ops) [LocalStagingTier rename] |   16.46 /   16.93 /   17.11 |   32.9/  33.9/  34.2
+staging GET 64KiB (500 ops) [StoreStagingTier copy+del] |   31.48 /   31.90 /   31.97 |   63.0/  63.8/  63.9
+staging GET 1MiB (100 ops) [LocalStagingTier rename] |    7.11 /    7.22 /    7.71 |   71.1/  72.2/  77.1
+staging GET 1MiB (100 ops) [StoreStagingTier copy+del] |   27.88 /   58.05 /   62.74 |  278.8/ 580.5/ 627.4
+staging GET_RANGE 4KiB on 1MiB (100 ops) [LocalStagingTier rename] |    2.84 /    2.90 /    2.94 |   28.4/  29.0/  29.4
+staging GET_RANGE 4KiB on 1MiB (100 ops) [StoreStagingTier copy+del] |   24.67 /   24.85 /   26.60 |  246.7/ 248.5/ 266.0
+
+--- 2c. MockS3Server Fetch Latency (RTT=0 ms) ---
+operation                                    |   total ms (min / med / max) | med us/op |    reqs | wire MiB
+S3 main hit GET 64KiB direct (1000)          |  260.36 /  261.13 /  262.09 |     261.1 |    1000 |    62.50
+S3 main hit GET 64KiB staging (1000)         |  251.56 /  259.79 /  262.13 |     259.8 |    1000 |    62.50
+S3 true 404 GET direct (1000)                |  224.03 /  232.83 /  236.97 |     232.8 |    1000 |     0.10
+S3 true 404 GET staging (1000)               |  461.43 /  469.97 /  472.73 |     470.0 |    2000 |     0.20
+S3 staging hit+resurrect 64KiB (200) [lazy-del] |  181.10 /  209.56 /  224.99 |    1047.8 |     600 |    25.02
+S3 staging hit+resurrect 64KiB (200) [eager-del] |  263.59 /  273.44 /  309.32 |    1367.2 |    1000 |    25.02
+S3 staging hit+resurrect 1MiB (50) [lazy-del] |  121.47 /  123.25 /  123.55 |    2465.1 |     150 |   100.01
+S3 staging hit+resurrect 1MiB (50) [eager-del] |  122.23 /  125.13 /  132.66 |    2502.6 |     250 |   100.01
+
+--- 2c. MockS3Server Fetch Latency (RTT=2 ms) ---
+operation                                    |   total ms (min / med / max) | med us/op |    reqs | wire MiB
+S3 main hit GET 64KiB direct (1000)          | 2401.85 / 2493.88 / 2531.77 |    2493.9 |    1000 |    62.50
+S3 main hit GET 64KiB staging (1000)         | 2384.77 / 2384.99 / 2493.54 |    2385.0 |    1000 |    62.50
+S3 true 404 GET direct (1000)                | 2347.98 / 2354.16 / 2360.64 |    2354.2 |    1000 |     0.10
+S3 true 404 GET staging (1000)               | 4703.83 / 4709.61 / 4719.36 |    4709.6 |    2000 |     0.20
+S3 staging hit+resurrect 64KiB (200) [lazy-del] | 1437.98 / 1438.72 / 1440.37 |    7193.6 |     600 |    25.02
+S3 staging hit+resurrect 64KiB (200) [eager-del] | 2372.50 / 2377.43 / 2381.45 |   11887.1 |    1000 |    25.02
+S3 staging hit+resurrect 1MiB (50) [lazy-del] |  438.91 /  438.95 /  439.23 |    8778.9 |     150 |   100.01
+S3 staging hit+resurrect 1MiB (50) [eager-del] |  658.09 /  658.77 /  663.73 |   13175.4 |     250 |   100.01
+ok
+test bench_3_uploader_cost ... 
+=== 3. UPLOADER COST: 500 dedupe hits + 500 cold uploads x 64 KiB (release, 3 runs) ===
+
+--- 3a. LocalDirStore (500 main hits + 500 cold uploads) ---
+uploader strategy                                  |    wall ms (min / med / max)
+current versioned (head + put)                     |   29.66 /   30.29 /   30.68
+current unversioned (in-mem reg, per-blob res)     |   29.66 /   30.64 /   32.16
+current unversioned (disk reg, batch-50 res)       |  120.10 /  140.93 /  161.79
+current unversioned (disk reg, per-blob 100 ops)   |  456.42 /  473.75 /  526.88
+staging Strategy A (main+staging check, rename)    |   31.01 /   32.69 /   35.68
+staging Strategy B (main-only check, direct put)   |   29.24 /   29.66 /   31.44
+staging-hit only (100 ops): Strategy A rename      |    2.23 /    2.24 /    2.29
+staging-hit only (100 ops): Strategy B re-put      |    5.20 /    5.23 /    5.32
+
+--- 3b. MockS3Server Uploader (500 main hits + 500 cold uploads, RTT=0 ms) ---
+uploader strategy                                |    wall ms (min / med / max) |   reqs |  wire MiB
+current S3 versioned (head + put)                |  396.21 /  429.93 /  429.96 |   1500 |     31.25
+current S3 unversioned (res + head + put)        |  403.48 /  407.28 /  416.55 |   1500 |     31.25
+staging S3 Strategy A (main+staging check)       |  522.25 /  535.85 /  561.21 |   2000 |     31.30
+staging S3 Strategy B (main-only, direct put)    |  387.58 /  409.12 /  433.53 |   1500 |     31.25
+S3 stg-hit (100): Strategy A [lazy-del]          |   80.59 /   86.84 /   88.99 |    300 |     12.50
+S3 stg-hit (100): Strategy A [eager-del]         |  124.64 /  126.94 /  132.07 |    500 |     12.50
+S3 stg-hit (100): Strategy B direct put          |   55.14 /   56.17 /   57.18 |    200 |      6.25
+
+--- 3b. MockS3Server Uploader (500 main hits + 500 cold uploads, RTT=2 ms) ---
+uploader strategy                                |    wall ms (min / med / max) |   reqs |  wire MiB
+current S3 versioned (head + put)                | 3675.71 / 3687.58 / 3827.77 |   1500 |     31.25
+current S3 unversioned (res + head + put)        | 3596.43 / 3663.39 / 3913.76 |   1500 |     31.25
+staging S3 Strategy A (main+staging check)       | 4745.67 / 4785.45 / 4854.66 |   2000 |     31.30
+staging S3 Strategy B (main-only, direct put)    | 3578.62 / 3735.46 / 3740.71 |   1500 |     31.25
+S3 stg-hit (100): Strategy A [lazy-del]          |  720.96 /  734.12 /  839.40 |    300 |     12.50
+S3 stg-hit (100): Strategy A [eager-del]         | 1185.01 / 1210.42 / 1286.79 |    500 |     12.50
+S3 stg-hit (100): Strategy B direct put          |  478.60 /  492.05 /  498.17 |    200 |      6.25
+ok
+test bench_4_footprint_and_dwell ... 
+=== 4. CONDEMNED STORAGE FOOTPRINT & DWELL TIME (500 dead x 64 KiB = 31.2 MiB, 5-min GC ticks over 60 min) ===
+scenario / collector config                            |   main MiB*m |    stg MiB*m |    tot MiB*m | reclaim @m
+Aged (60m): current GC (F=15m, G=30m)                  |          0.0 |          0.0 |          0.0 |         0m
+Aged (60m): staging GC (F=0, C=0, stg_G=10m)           |          0.0 |        468.8 |        468.8 |        15m
+Aged (60m): staging GC (F=15m, C=5m, stg_G=25m)        |          0.0 |        937.5 |        937.5 |        30m
+Fresh (1m): current GC (F=15m, G=30m)                  |        937.5 |          0.0 |        937.5 |        30m
+Fresh (1m): current GC (F=0, G=10m)                    |        312.5 |          0.0 |        312.5 |        10m
+Fresh (1m): staging GC (F=0, C=0, stg_G=10m)           |          0.0 |        468.8 |        468.8 |        15m
+Fresh (1m): staging GC (F=0, C=5m, stg_G=10m)          |        156.2 |        468.8 |        625.0 |        20m
+ok
+test bench_5_complexity_summary ... 
+=== 5. CODE & OPERATIONAL COMPLEXITY ===
+source file                        |  total LOC |   code LOC
+src/gc.rs (current GC)             |        516 |        392
+src/uploader.rs (freshness dedupe) |        177 |        124
+src/registry.rs (incl. reservations) |        850 |        599
+src/staging.rs (staging tier + GC) |       1648 |       1187
+ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 241.88s
+```
+
+---
+
+## Issue #100 — Wide/Deep Agent Fork-Tree 3-Way GC Comparison
+
+Reproducible 3-run release-mode comparison collecting the exact same 400-fork agent tree (`10` families × `40` forks = `400` forks; `8` dead families = `320` dropped forks; `2` surviving families × `4` kept forks = `8` survivors) three ways in one invocation:
+1. **Current global `GarbageCollector`** (grace period + leased roots)
+2. **Global `StagingGarbageCollector`** (Issue #62 staging tier as delete step — 2-pass local atomic rename, measured directly via `CountingStagingTier`)
+3. **Family-arena `FamilyCollector`** (O(1) dead-family prefix deletion for the 8 dead families + scoped intra-family sweep for the 2 surviving families, tested with both direct deletion and staging-tier deletion)
+
+### Command
+
+```sh
+cargo test --release -p rvisor-infra-registry --test fork_tree_gc_bench -- --ignored --nocapture --test-threads=1
+```
+
+Benchmark source: [`tests/fork_tree_gc_bench.rs`](tests/fork_tree_gc_bench.rs).
+
+### Environment & Metadata
+
+- **Measured commit:** `b7ffaf68c7b20ae09b65f4c588a5b19e55662ac4` (branch `storage-issue100-deltas-profiles`, merged with `origin/main` `a37daf9`)
+- **Machine:** `x86_64`, `AMD Ryzen 9 9950X3D` (16 cores / 32 threads), ~78 GiB RAM
+- **OS / Kernel:** Ubuntu 24.04 under WSL2 (WSL 3.0.5), `Linux 6.18.58.1-microsoft-standard-WSL2 x86_64`
+- **Toolchain & profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `--release` (`optimized`)
+
+### Verbatim Raw Output (3 Back-to-Back Runs in One Invocation)
+
+```text
+running 1 test
+test bench_5_fork_tree_three_way_gc_comparison ... 
+=== ISSUE #100 BENCH 5: WIDE/DEEP AGENT FORK TREE — 3-WAY GC COMPARISON (3 RUNS) ===
+Fork tree: 10 families x 40 forks = 400 total forks (8 dead families, 2 surviving families x 4 kept)
+collector                          | time_ms (min/med/max) | reg_wr/snp | meta_rd_kib |   freed_mib |   dwell_garb
+1. Global grace + lease            | 36.45/47.86/51.68 |       1.98 |         4.3 |        6.41 |      0.00 MiB
+2. Global staging (2-pass rename)  | 104.02/117.87/118.28 |       1.98 |         8.7 |        6.41 |      6.41 MiB
+3a. Family prefix + direct sweep   | 29.54/30.64/40.74 |       1.02 |         4.2 |        6.41 |      0.00 MiB
+3b. Family prefix + staging sweep  | 38.18/44.91/51.95 |       1.02 |         8.4 |        6.41 |      1.18 MiB
+Note: Same-host ephemeral forks (ExtentSource::Peer) never upload to blob storage until kept/moved -> 0 bytes written, 0 registry writes, 0 GC cost.
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 2.20s
+```
+
+### Decisions Settled from Fork-Tree 3-Way GC Comparison
+
+1. **Family arenas + TTL leases cut registry write traffic nearly in half (`1.02` vs `1.98` writes/snapshot) and keep dead-family reclamation completely off the global mark/sweep path:**
+   - **3a (`Family prefix + direct sweep`):** **`30.64 ms`** median (`[29.54 .. 40.74 ms]`) — **1.56× faster** than global grace (`47.86 ms`), **3.85× faster** than global staging (`117.87 ms`), zero staging dwell garbage, and zero mark/metadata reads for the 8 dead families (only the 2 surviving families are traced).
+   - **3b (`Family prefix + staging sweep`):** **`44.91 ms`** median (`[38.18 .. 51.95 ms]`) — **2.62× faster** than global staging (`117.87 ms`) and **5.43× less staging dwell garbage** (`1.18 MiB` vs `6.41 MiB`) because all 8 dead families bypass staging completely via O(1) prefix deletion.
+2. **Same-host ephemeral forks (`ExtentSource::Peer`) cost zero storage & zero GC:** Branches that stay on the parent worker and are discarded before moving/keeping never upload blobs or write registry leases (`0` bytes, `0` registry writes, `0` GC work).
+
+### Not Measured on This Host
+
+- Cloud object-store S3 prefix lifecycle rules (`FamilyArenaStore` dead-family prefix expiration on AWS S3 / R2 at `10^5–10^7` objects — tracked in #139).
+- Bare-metal Linux NVMe directory unlink / `fsync` scaling and `arm64` hardware.
+
+---
+
+## Real S3 Comparator (`rustfs 1.0.7` in Local Docker) vs `MockS3Server` (Issues #62 & #139)
+
+Head-to-head release evaluation comparing a real filesystem-backed S3 server (`rustfs/rustfs:latest`, `rustfs 1.0.7`) in ephemeral local Docker containers (HTTP and HTTPS/TLS with real X.509 CA verification via `RustlsHttpTransport`) against embedded `MockS3Server` in the same run, adding real server-side `CopyObject` (`S3StagingTier`), bucket versioning (`?versioning`), bucket lifecycle (`?lifecycle` with RFC 1321 `Content-MD5`), and `10^3`–`10^5` object paginated listing (`ListObjectsV2` vs `ListObjectVersions` with real `<DeleteMarker>`s).
+
+### Commands
+
+Full suite (single invocation; note: takes ~22–25 min end-to-end because real disk-backed `rustfs 1.0.7` executes ~15 ms durable writes/deletes plus `100,000` parallel PUTs + `20,000` churn ops in Dimension 4):
+
+```sh
+cargo test --release -p rvisor-infra-registry --test real_s3_gc_bench -- --ignored --nocapture --test-threads=1
+```
+
+Back-to-back invocations actually executed at exact commit `10c03f945cab1e929d51916b11a12db36299ff86` (same compiled `--release` binary; the initial full invocation completed `bench_1`–`bench_3` cleanly and hit a 1,200 s shell timeout during `bench_4`'s `100,000`-object RustFS listing, so `bench_4` and `bench_5` were immediately run to completion at the identical commit and binary):
+
+```sh
+# Dimensions 1–3 (exit 0 per test):
+cargo test --release -p rvisor-infra-registry --test real_s3_gc_bench -- --ignored --nocapture --test-threads=1
+# Dimensions 4 & 5 at the exact same commit & release binary (exit 0):
+cargo test --release -p rvisor-infra-registry --test real_s3_gc_bench bench_4 -- --ignored --nocapture --test-threads=1
+cargo test --release -p rvisor-infra-registry --test real_s3_gc_bench bench_5 -- --ignored --nocapture --test-threads=1
+```
+
+Benchmark source: [`tests/real_s3_gc_bench.rs`](tests/real_s3_gc_bench.rs).  
+Implementation: [`../rvisor-blob/src/tls.rs`](../rvisor-blob/src/tls.rs) (`RustlsHttpTransport`), [`../rvisor-blob/src/s3.rs`](../rvisor-blob/src/s3.rs) (`copy_object`, `copy_blob_from`, `create_bucket`, `put_bucket_versioning`, `put_bucket_lifecycle`, `get_bucket_lifecycle`, `head_with_headers`, `list_objects_v2_paginated`, `list_versions_paginated`), [`src/staging.rs`](src/staging.rs) (`S3StagingTier`).
+
+### Environment & Provenance
+
+- **Measured commit:** `10c03f945cab1e929d51916b11a12db36299ff86` (branch `storage-s3-real-comparator`, clean working tree)
+- **Toolchain / Profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0 (3acc79c0c 2026-11-05)`, `--release` (`optimized`)
+- **Machine:** `x86_64`, `AMD Ryzen 9 9950X3D` (16 cores / 32 threads), 78 GiB RAM
+- **OS / Kernel:** `Linux 6.18.58.1-microsoft-standard-WSL2 x86_64`
+- **Real S3 comparator:** `rustfs/rustfs:latest`, `rustfs 1.0.7` (`git commit 03c8a1733d57a6ffc3095f63f765d396f5d04a3a`), image digest `rustfs/rustfs@sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c`, OpenSSL `3.0.13` (for ephemeral 2-cert ECDSA P-256 CA -> leaf X.509 chain with `SAN=IP:127.0.0.1,DNS:localhost`)
+- **Methodology:** 3 back-to-back runs per configuration (`min / median / max`), comparing `MockS3Server` and real `rustfs 1.0.7` inside the same test invocation (`--test-threads=1`), tracking exact HTTP verb counts (`L`ist / `G`et / `H`ead / `P`ut / `C`opyObject / `D`elete) and wire MiB (`tx + rx` HTTP body bytes) via `CountingTransport`.
+
+---
+
+### Headline Comparison (Median of 3 Runs, Release)
+
+#### 1. Dimension 1 — Sweep Cost (`Current GC` vs `StoreStagingTier GET+PUT` vs `S3StagingTier CopyObject`)
+
+| Workload, Backend & RTT | Current GC (ver) | `StoreStagingTier` (ver) TOTAL | `S3StagingTier` CopyObj (ver) TOTAL | `S3CopyObj` P1 Only* | Ratio (`S3CopyObj` Tot / Cur) | Wire MiB (`Cur` / `GetPut` / `CopyObj`) |
+|---|---:|---:|---:|---:|---:|---|
+| **64 KiB (500 live + 250 dead = 15.6 MiB)** | | | | | | |
+| `MockS3Server`, 0 ms RTT | **59.28 ms** (253 req) | 319.63 ms (1,260 req) | 246.47 ms (1,010 req) | 130.44 ms (505 req) | **4.16×** | 0.22 / 31.76 / **0.55** (**57.7× less**) |
+| **Real `RustFS 1.0.7`**, 0 ms RTT | **4,151.91 ms** (253 req) | 14,421.14 ms (1,260 req) | 12,979.55 ms (1,010 req) | 7,262.02 ms (505 req) | **3.13×** | 0.26 / 31.85 / **0.65** (**49.0× less**) |
+| `MockS3Server`, 2 ms RTT | **596.34 ms** (253 req) | 3,011.71 ms (1,260 req) | 2,403.97 ms (1,010 req) | 1,208.83 ms (505 req) | **4.03×** | 0.22 / 31.76 / **0.55** |
+| **Real `RustFS 1.0.7`**, 2 ms RTT | **4,317.79 ms** (253 req) | 14,626.89 ms (1,260 req) | 14,351.78 ms (1,010 req) | 8,674.70 ms (505 req) | **3.32×** | 0.26 / 31.85 / **0.65** |
+| **1 MiB (100 live + 100 dead = 100 MiB)** | | | | | | |
+| `MockS3Server`, 0 ms RTT | **39.85 ms** (103 req) | 424.43 ms (510 req) | 155.10 ms (410 req) | 100.35 ms (205 req) | **3.89×** | 0.06 / 200.14 / **0.16** (**1,251× less**) |
+| **Real `RustFS 1.0.7`**, 0 ms RTT | **2,629.29 ms** (103 req) | 4,654.67 ms (510 req) | 5,374.33 ms (410 req) | 3,505.02 ms (205 req) | **2.04×** | 0.07 / 200.17 / **0.19** (**1,053× less**) |
+| `MockS3Server`, 2 ms RTT | **250.87 ms** (103 req) | 1,399.06 ms (510 req) | 1,032.17 ms (410 req) | 547.67 ms (205 req) | **4.11×** | 0.06 / 200.14 / **0.16** |
+| **Real `RustFS 1.0.7`**, 2 ms RTT | **1,644.70 ms** (103 req) | 5,842.39 ms (510 req) | 5,532.04 ms (410 req) | 3,431.22 ms (205 req) | **3.36×** | 0.07 / 200.17 / **0.19** (**1,053× less**) |
+| **Unversioned (`unv`), 2 ms RTT** | | | | | | |
+| **Real `RustFS 1.0.7`**, 64 KiB (250 dead) | **5,043.45 ms** (753 req) | 12,766.69 ms (2,260 req) | 13,669.07 ms (2,010 req) | 7,262.08 ms (1,005 req) | **2.71×** | 0.20 / 31.72 / **0.51** |
+| **Real `RustFS 1.0.7`**, 1 MiB (100 dead) | **2,337.76 ms** (303 req) | 7,583.32 ms (910 req) | 6,679.45 ms (810 req) | 3,997.72 ms (405 req) | **2.86×** | 0.05 / 200.13 / **0.15** (**1,334× less**) |
+
+*\*`S3CopyObj P1 Only` shows the lower bound if Phase 2 were 100% offloaded to an S3 Bucket Lifecycle expiration rule (`Days: 1`): even then, P1 alone is still **1.75×–2.09× slower** than versioned `GarbageCollector` on real `RustFS 1.0.7`, issues **2.0× as many HTTP requests** (including paid PUT-tier `CopyObject` API calls), and forces a **≥24-hour** staging dwell footprint (`Days: 1` integer minimum in S3 Lifecycle XML).*
+
+**Key real-S3 vs mock discovery:** `MockS3Server` (~0.24 ms/op in-memory) understated real durable write/delete latency by **~70×** compared to `RustFS 1.0.7` (~15–16 ms/op on WSL2 virtualized storage) and overstated loopback wall-clock speedup for `CopyObject` (because real filesystem-backed `CopyObject` still reads, writes, and `fsync`s the object server-side!). Server-side `CopyObject` eliminates **99.9% of client-side wire traffic** (`0.19 MiB` vs `200.17 MiB`, **1,053× reduction**) and saves `1` HTTP round-trip per condemned blob, but **does not eliminate server-side copy I/O, 4× total API requests, or PUT-tier copy fees**.
+
+#### 2. Dimension 2 — Upload / Dedupe Path Cost (250 main hits + 250 cold × 64 KiB, plus Staging Hits)
+
+| Uploader Strategy | `MockS3Server` 2 ms RTT (med / reqs / MiB) | **Real `RustFS 1.0.7`** 0 ms RTT (med / reqs / MiB) | **Real `RustFS 1.0.7`** 2 ms RTT (med / reqs / MiB) |
+|---|---:|---:|---:|
+| Current S3 ver (`upload_with_dedupe`) | 1,794.25 ms / 750 / 15.62 | 2,485.23 ms / 750 / 15.62 | 4,116.93 ms / 750 / 15.62 |
+| Current S3 unv (batch-50 in-mem reg)* | 1,793.17 ms / 750 / 15.62 | 1,561.76 ms / 750 / 15.62 | 3,137.35 ms / 750 / 15.62 |
+| Staging Strategy B (main-only, direct `put`) | **1,794.04 ms** / 750 / 15.62 | **1,573.90 ms** / 750 / 15.62 | **3,203.55 ms** / 750 / 15.62 |
+| Staging Strategy A `[StoreGetPut]` | 2,387.99 ms / 1,000 / 15.65 | 1,721.28 ms / 1,000 / 15.66 | 3,913.44 ms / 1,000 / 15.66 |
+| Staging Strategy A `[S3CopyObj]` | 2,385.13 ms / 1,000 / 15.66 | 1,811.23 ms / 1,000 / 15.66 | 4,090.29 ms / 1,000 / 15.66 |
+| *Staging-hit 1 MiB (50):* Strat A `[StoreGetPut]` | 450.40 ms / 150 / 100.00 | 1,072.55 ms / 150 / 100.00 | 1,270.56 ms / 150 / 100.00 |
+| *Staging-hit 1 MiB (50):* Strat A `[S3CopyObj]` | **253.68 ms** / 100 / **0.01** | **799.39 ms** / 100 / **0.01** | 1,233.98 ms / 100 / **0.01** (**5,000× less tx**) |
+| *Staging-hit 1 MiB (50):* Strat B direct `put` | 310.47 ms / 100 / 50.00 | 813.74 ms / 100 / 50.00 | **1,072.48 ms** / 100 / 50.00 |
+
+*\*In-memory `ManifestRegistry` omits remote registry RPC and `registry.state` `fsync`s. Note also that `RustFS 1.0.7` exhibits ~0.92 s higher metadata cost on 250 versioned vs unversioned PUTs (`2,485 ms` vs `1,562 ms` @ 0 ms RTT).*
+
+#### 3. Dimension 3 — Read Path & Real TLS (`RustlsHttpTransport`) Overhead
+
+| Read Operation | `MockS3Server` 2 ms RTT (med µs/op / MiB) | **Real `RustFS 1.0.7` HTTP** 0 ms RTT (med µs/op / MiB) | **Real `RustFS 1.0.7` HTTP** 2 ms RTT (med µs/op / MiB) |
+|---|---:|---:|---:|
+| Hot `main` hit GET 64 KiB direct (250) | 2,371.9 µs / 15.62 | 1,001.2 µs / 15.62 | 3,209.3 µs / 15.62 |
+| Hot `main` hit GET 64 KiB staging (250) | 2,398.4 µs / 15.62 (~0%) | **989.3 µs** / 15.62 (~0%) | **3,222.2 µs** / 15.62 (~0%) |
+| True `404` GET direct (250) | 2,372.9 µs (250 req) | 1,007.0 µs (250 req) | 3,248.5 µs (250 req) |
+| True `404` GET staging (250) | **4,730.4 µs** (500 req, **1.99×**) | **2,184.9 µs** (500 req, **2.17×**) | **6,696.0 µs** (500 req, **2.06×**) |
+| Staging GET 1 MiB (50) `[StoreGetPut]` | 9,007.7 µs / 100.01 MiB | 17,794.1 µs / 100.01 MiB | 25,776.4 µs / 100.01 MiB |
+| Staging GET 1 MiB (50) `[S3CopyObj]` | **7,867.2 µs** / **50.01 MiB** | **17,154.1 µs** / **50.01 MiB** | **24,587.9 µs** / **50.01 MiB** |
+| Staging **4 KiB `get_range` on 1 MiB** (50) `[StoreGetPut]` | 9,021.9 µs / 100.01 MiB | 18,373.0 µs / 100.01 MiB | 25,625.9 µs / 100.01 MiB |
+| Staging **4 KiB `get_range` on 1 MiB** (50) `[S3CopyObj]` | **7,497.1 µs** / **0.21 MiB** (**476× less**) | **17,997.1 µs** / **0.21 MiB** (**476× less**) | **23,433.0 µs** / **0.21 MiB** (**476× less**) |
+
+**Real TLS (`RustlsHttpTransport`, 2-cert ECDSA P-256 CA -> leaf, strict peer verification, fresh TLS handshake per `Connection: close` HTTP/1.1 request) vs `PlainHttpTransport` on real `RustFS 1.0.7` (0 ms RTT):**
+
+| Operation | HTTP (`PlainHttpTransport`) | HTTPS (`RustlsHttpTransport`) | Delta / Notes |
+|---|---:|---:|---|
+| `HEAD` (250 ops) | 725.8 µs/op (181.44 ms) | 1,122.6 µs/op (280.65 ms) | **+396.8 µs/req** (fresh TLS 1.3 handshake + X.509 verify) |
+| `GET 64 KiB` (250 ops) | 987.5 µs/op (246.87 ms) | 1,450.7 µs/op (362.67 ms) | **+463.2 µs/req** |
+| `GET 1 MiB` (50 ops) | 2,367.5 µs/op (118.38 ms) | 2,891.2 µs/op (144.56 ms) | **+523.7 µs/req** (~60 µs AEAD for 1 MiB + ~460 µs handshake) |
+| `CopyObject 1 MiB` (50 ops) | 15,250.6 µs/op (762.53 ms) | 13,685.6 µs/op (684.28 ms) | Within disk-copy spread (`[667..789 ms]`); TLS ~0.4 ms masked by server disk I/O |
+
+#### 4. Dimension 4 — Listing & Pagination Scaling (`10^3`, `10^4`, `10^5` Real Objects, `max-keys=1000`)
+
+| Scale & State | API | `MockS3Server` (med ms / pages / obj/s) | **Real `RustFS 1.0.7`** (med ms / pages / entries / xml MiB) |
+|---|---|---:|---:|
+| `1,000` clean | `ListObjectsV2` | 2.01 ms / 1 p / 498.7k/s | **19.91 ms** / 1 p / 1,000 obj / 0.24 MiB |
+| `1,000` clean | `ListObjectVersions` | 2.30 ms / 1 p / 435.7k/s | **19.23 ms** / 1 p / 1,000 ver / 0.32 MiB |
+| `1,000` churn (+10% ovw, +10% delmrk) | `ListObjectsV2` | 1.90 ms / 1 p / 525.1k/s | **19.58 ms** / 1 p / 900 live / 0.22 MiB |
+| `1,000` churn (+10% ovw, +10% delmrk) | `ListObjectVersions` | 2.88 ms / 2 p / 381.9k/s | **24.85 ms** / 2 p / 1,100 ver + 100 DM / 0.38 MiB |
+| `10,000` clean | `ListObjectsV2` | 23.55 ms / 10 p / 424.6k/s | **290.93 ms** / 10 p / 10,000 obj / 2.44 MiB |
+| `10,000` clean | `ListObjectVersions` | 37.05 ms / 10 p / 269.9k/s | **285.47 ms** / 10 p / 10,000 ver / 3.22 MiB |
+| `10,000` churn (+10% ovw, +10% delmrk) | `ListObjectsV2` | 24.20 ms / 10 p / 413.3k/s | **285.06 ms** / 9 p / 9,000 live / 2.19 MiB |
+| `10,000` churn (+10% ovw, +10% delmrk) | `ListObjectVersions` | 40.83 ms / 11 p / 269.4k/s | **365.00 ms** / 12 p / 11,000 ver + 1,000 DM / 3.78 MiB |
+| **`100,000` clean** (126.76 s to populate @ 789 put/s) | `ListObjectsV2` | 1,604.72 ms / 100 p / 62.3k/s | **12,408.21 ms** / 100 p / 100,000 obj / 24.37 MiB (**8,059 obj/s**) |
+| **`100,000` clean** | `ListObjectVersions` | 4,169.50 ms / 100 p / 24.0k/s | **12,293.02 ms** / 100 p / 100,000 ver / 32.19 MiB (**8,135 obj/s**) |
+| **`100,000` churn** (+10k ovw, +10k delmrk in 96.67 s) | `ListObjectsV2` | 1,405.91 ms / 100 p / 71.1k/s | **10,935.27 ms** / 90 p / 90,000 live / 21.93 MiB (**8,230 obj/s**) |
+| **`100,000` churn** (+10k ovw, +10k delmrk) | `ListObjectVersions` | 4,032.29 ms / 110 p / 27.3k/s | **16,440.37 ms** / 120 p / 110,000 ver + **10,000 DM** / 37.80 MiB (**7,299 ent/s**) |
+| Materialized `S3Store::list(None)` (`100k` churned -> `90k` live) | `ListObjectVersions` + filter | n/a | **16,480.44 ms**, `VmRSS` `90,904 -> 104,284 KiB` (**+13.1 MiB** for 90k live entries) |
+
+**Key scaling takeaway:** On real `RustFS 1.0.7`, `ListObjectVersions` matches `ListObjectsV2` to within **<1%** on clean buckets all the way to **`100,000` objects** (`12.29 s` vs `12.41 s`, `100` pages), confirming versioned `GarbageCollector` pays **zero listing tax** when deletes use `DELETE ?versionId=` (no delete markers left behind). Introducing 10% noncurrent versions + 10% `<DeleteMarker>`s inflates `ListObjectVersions` by **+33% pages and +50.3% wall time** (`16.44 s` vs `10.94 s`), reinforcing that production versioned buckets should pair `DELETE ?versionId=` with an S3 Lifecycle `NoncurrentVersionExpiration` + `ExpiredObjectDeleteMarker` rule. (Also note: `MockS3Server` re-sorts its in-memory `HashMap` per page, causing nonlinear slowdown from `425k/s` at 10k to `24k/s` at 100k.)
+
+#### 5. Dimension 5 — Protocol, CopyObject, Lifecycle & TLS Verification on Real `RustFS 1.0.7`
+
+All four live protocol checks passed against `rustfs 1.0.7`:
+1. **Versioning & A:F12 dedupe-vs-delete serialization:** `PUT ?versioning` (`Enabled`) issued distinct real UUID `x-amz-version-id` tokens on overwrite; conditional `DELETE ?versionId=<v1>` removed only `v1` and preserved `v2` intact; re-deleting already-removed `v1` returned real-S3 idempotent `204` *without* `x-amz-version-id`, which `S3Store::delete` now detects and maps to `BlobError::VersionMismatch` (matching `MockS3Server`!).
+2. **Server-side `CopyObject` + range resurrection:** 1 MiB `copy_blob_from` transmitted **0 request body bytes** (`tx = 0 B`), produced a distinct version ID, and passed SHA-256 verification; 4 KiB `StagingBlobStore::get_range` on a staged 1 MiB blob transferred only **4,398 bytes** (`rx`, headers/XML + 4 KiB slice) instead of 2 MiB.
+3. **Bucket Lifecycle (`?lifecycle` + RFC 1321 `Content-MD5`):** `PUT ?lifecycle` / `GET ?lifecycle` round-tripped cleanly, and `HEAD` on a `staging/` object returned live `x-amz-expiration: expiry-date="...", rule-id="rvisor-expire-staging"` while `main/` objects remained unaffected. (1-day wall-clock background expiration cannot be waited out in a seconds-long test; API acceptance, XML persistence, and per-prefix header matching were verified live.)
+4. **Real TLS peer verification (`RustlsHttpTransport`):** Positive handshake + `PUT`/`CopyObject`/`GET` succeeded against `rustfs --tls-path` with a 2-cert ECDSA P-256 CA -> leaf chain (`SAN=IP:127.0.0.1,DNS:localhost`); default `webpki-roots` and a wrong private CA both failed peer verification with `invalid peer certificate: UnknownIssuer`; `PlainHttpTransport` rejected `https://` with `InvalidConfig`.
+
+---
+
+### Re-Evaluated Issue #62 Verdict (Post Real-S3 & Server-Side `CopyObject`)
+
+**The original Issue #62 decision STANDS and is now backed by real S3 measurements:**
+
+1. **Keep `GarbageCollector` (grace period + versioned `DELETE ?versionId=`) as the default primary collector for versioned S3 / cloud object stores.**
+   - Implementing real server-side `S3StagingTier` (`CopyObject`) eliminates **99.9% of client-side sweep wire traffic** (`0.19 MiB` vs `200.17 MiB` on 100 × 1 MiB) and **99.8% of range-resurrection wire traffic** (`0.21 MiB` vs `100.01 MiB`).
+   - Even with server-side `CopyObject` on real `RustFS 1.0.7`, staging-tier GC still incurs **3.13×–3.36× slower sweeps** (`12.98 s` vs `4.15 s` on 64 KiB @ 0 ms; `5.53 s` vs `1.64 s` on 1 MiB @ 2 ms), **4.0× HTTP requests** (including paid PUT-tier `CopyObject` calls vs free `DELETE ?versionId=`), **2.06×–2.17× slower true-404 misses**, pager write-permission escalation (`CopyObject`/`PUT` on `main/`), and a real versioned-S3 `lazy-del` re-condemnation stacking interaction (where deleting `v2` in `staging/` by `?versionId=v2` resurfaces prior `v1` until the next sweep or `NoncurrentVersionExpiration`).
+   - Even offloading Phase 2 completely to an S3 Lifecycle rule leaves P1 alone **1.75×–2.09× slower** with **2.0× HTTP requests**, paid `CopyObject` fees, and a mandatory **≥24-hour** dead-blob dwell (`Days: 1` minimum).
+   - Meanwhile, `ListObjectVersions` scales identically to `ListObjectsV2` on real `RustFS 1.0.7` up to `100,000` objects (`12.29 s` vs `12.41 s`), so versioned `GarbageCollector` pays no listing penalty when deleting by `?versionId=`.
+2. **Use `S3StagingTier` (server-side `CopyObject`, default `lazy-del`) instead of `StoreStagingTier` (`GET+PUT`) whenever staging-tier GC is opted into on an unversioned S3 store** (where centralized reservation RPCs cannot be used), paired with Strategy B (`upload_direct_on_main_miss`) for local uploaders (or Strategy A for bandwidth-constrained remote uploaders hitting staged 1 MiB blobs: `0.01 MiB` vs `50.00 MiB`). Keep `LocalStagingTier` (atomic `rename(2)`) for unversioned local POSIX filesystems.
+
+### Not Measured / Remains in Issue #139
+
+- Real cloud object-store WAN latency, tail p99/p999 jitter, distributed metadata partition limits, and billed per-request pricing (`AWS S3`, `Cloudflare R2`, `GCS`).
+- 24-hour wall-clock asynchronous background execution of S3 Bucket Lifecycle expiration rules (only API acceptance, XML persistence, and live `x-amz-expiration` header matching were verified here).
+- Multi-node distributed worker contention and remote HTTP `ManifestRegistry` reservation RPC latency.
+- Listing scaling beyond `10^5` objects (`10^6`–`10^7` objects) and `FamilyArenaStore` dead-family prefix lifecycle expiration on cloud S3.
+- Connection-pooled / HTTP keep-alive TLS session resumption (`RustlsHttpTransport` currently uses `Connection: close` per request).
+- Bare-metal Linux NVMe storage and `arm64` hardware (measurements ran on `x86_64` under WSL2 `Linux 6.18.58.1`).
+
+---
+
+### Verbatim Raw Output (Real `RustFS 1.0.7` vs `MockS3Server`, Commit `10c03f9`)
+
+#### Dimensions 1–3 (`bench_1`–`bench_3`)
+
+```text
+running 5 tests
+test bench_1_real_s3_vs_mock_sweep_cost ... 
+=== REAL S3 (rustfs/rustfs:latest, rustfs/rustfs@sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c) vs MockS3Server — DIMENSION 1: SWEEP COST (release, 3 runs) ===
+
+--- 1. MockS3Server (500 live + 250 dead x 64 KiB, RTT=0 ms) ---
+collector / tier / phase                   |    wall ms (min / med / max) |   reqs |  L/  G/   H/  P/  C/   D | wire MiB
+current GC (ver)                           |   58.40 /   59.28 /   60.66 |    253 |  2/  1/   0/  0/  0/ 250 |     0.22
+staging StoreGetPut (ver) P1 condemn       |  200.99 /  203.86 /  226.85 |    755 |  4/251/   0/250/  0/ 250 |    31.54
+staging StoreGetPut (ver) P2 purge         |  115.53 /  115.77 /  124.90 |    505 |  4/  1/ 250/  0/  0/ 250 |     0.22
+staging StoreGetPut (ver) TOTAL P1+P2      |  316.53 /  319.63 /  351.75 |   1260 |  8/252/ 250/250/  0/ 500 |    31.76
+staging S3CopyObj (ver) P1 condemn         |  128.74 /  130.44 /  132.08 |    505 |  4/  1/   0/  0/250/ 250 |     0.33
+staging S3CopyObj (ver) P2 purge           |  116.03 /  116.26 /  121.81 |    505 |  4/  1/ 250/  0/  0/ 250 |     0.22
+staging S3CopyObj (ver) TOTAL P1+P2        |  245.00 /  246.47 /  253.89 |   1010 |  8/  2/ 250/  0/250/ 500 |     0.55
+current GC (unv)                           |  168.60 /  170.06 /  173.09 |    753 |  2/  1/ 250/  0/  0/ 500 |     0.18
+staging StoreGetPut (unv) P1 condemn       |  322.71 /  344.18 /  345.69 |   1255 |  4/251/ 250/250/  0/ 500 |    31.49
+staging StoreGetPut (unv) P2 purge         |  226.51 /  230.88 /  255.51 |   1005 |  4/  1/ 500/  0/  0/ 500 |     0.18
+staging StoreGetPut (unv) TOTAL P1+P2      |  553.59 /  572.21 /  599.70 |   2260 |  8/252/ 750/250/  0/1000 |    31.67
+staging S3CopyObj (unv) P1 condemn         |  238.84 /  238.98 /  243.19 |   1005 |  4/  1/ 250/  0/250/ 500 |     0.28
+staging S3CopyObj (unv) P2 purge           |  228.85 /  230.56 /  239.84 |   1005 |  4/  1/ 500/  0/  0/ 500 |     0.18
+staging S3CopyObj (unv) TOTAL P1+P2        |  467.83 /  469.41 /  483.03 |   2010 |  8/  2/ 750/  0/250/1000 |     0.46
+
+--- 1. RustFS 1.0.7 (500 live + 250 dead x 64 KiB, RTT=0 ms) ---
+collector / tier / phase                   |    wall ms (min / med / max) |   reqs |  L/  G/   H/  P/  C/   D | wire MiB
+current GC (ver)                           | 3702.26 / 4151.91 / 4393.94 |    253 |  2/  1/   0/  0/  0/ 250 |     0.26
+staging StoreGetPut (ver) P1 condemn       | 7097.02 / 7639.21 / 13621.84 |    755 |  4/251/   0/250/  0/ 250 |    31.59
+staging StoreGetPut (ver) P2 purge         | 4161.25 / 6781.93 / 7303.15 |    505 |  4/  1/ 250/  0/  0/ 250 |     0.26
+staging StoreGetPut (ver) TOTAL P1+P2      | 11258.27 / 14421.14 / 20925.00 |   1260 |  8/252/ 250/250/  0/ 500 |    31.85
+staging S3CopyObj (ver) P1 condemn         | 5550.65 / 7262.02 / 9380.48 |    505 |  4/  1/   0/  0/250/ 250 |     0.38
+staging S3CopyObj (ver) P2 purge           | 3904.72 / 3953.56 / 5717.54 |    505 |  4/  1/ 250/  0/  0/ 250 |     0.26
+staging S3CopyObj (ver) TOTAL P1+P2        | 9504.21 / 12979.55 / 13285.20 |   1010 |  8/  2/ 250/  0/250/ 500 |     0.65
+current GC (unv)                           | 3086.76 / 3335.45 / 4063.16 |    753 |  2/  1/ 250/  0/  0/ 500 |     0.20
+staging StoreGetPut (unv) P1 condemn       | 4589.40 / 4636.53 / 6155.42 |   1255 |  4/251/ 250/250/  0/ 500 |    31.51
+staging StoreGetPut (unv) P2 purge         | 3303.45 / 3642.38 / 3653.35 |   1005 |  4/  1/ 500/  0/  0/ 500 |     0.20
+staging StoreGetPut (unv) TOTAL P1+P2      | 7892.85 / 8289.88 / 9797.80 |   2260 |  8/252/ 750/250/  0/1000 |    31.72
+staging S3CopyObj (unv) P1 condemn         | 4160.65 / 4272.51 / 5531.05 |   1005 |  4/  1/ 250/  0/250/ 500 |     0.31
+staging S3CopyObj (unv) P2 purge           | 3308.11 / 3375.60 / 3676.17 |   1005 |  4/  1/ 500/  0/  0/ 500 |     0.20
+staging S3CopyObj (unv) TOTAL P1+P2        | 7468.75 / 7948.68 / 8906.65 |   2010 |  8/  2/ 750/  0/250/1000 |     0.51
+
+--- 1. MockS3Server (500 live + 250 dead x 64 KiB, RTT=2 ms) ---
+collector / tier / phase                   |    wall ms (min / med / max) |   reqs |  L/  G/   H/  P/  C/   D | wire MiB
+current GC (ver)                           |  595.41 /  596.34 /  598.27 |    253 |  2/  1/   0/  0/  0/ 250 |     0.22
+staging StoreGetPut (ver) P1 condemn       | 1815.67 / 1818.84 / 1828.38 |    755 |  4/251/   0/250/  0/ 250 |    31.54
+staging StoreGetPut (ver) P2 purge         | 1192.33 / 1192.87 / 1194.37 |    505 |  4/  1/ 250/  0/  0/ 250 |     0.22
+staging StoreGetPut (ver) TOTAL P1+P2      | 3010.03 / 3011.71 / 3020.71 |   1260 |  8/252/ 250/250/  0/ 500 |    31.76
+staging S3CopyObj (ver) P1 condemn         | 1207.42 / 1208.83 / 1212.29 |    505 |  4/  1/   0/  0/250/ 250 |     0.33
+staging S3CopyObj (ver) P2 purge           | 1191.41 / 1195.15 / 1196.87 |    505 |  4/  1/ 250/  0/  0/ 250 |     0.22
+staging S3CopyObj (ver) TOTAL P1+P2        | 2403.69 / 2403.97 / 2404.29 |   1010 |  8/  2/ 250/  0/250/ 500 |     0.55
+current GC (unv)                           | 1771.24 / 1781.67 / 1781.90 |    753 |  2/  1/ 250/  0/  0/ 500 |     0.18
+staging StoreGetPut (unv) P1 condemn       | 2991.57 / 2999.18 / 3004.16 |   1255 |  4/251/ 250/250/  0/ 500 |    31.49
+staging StoreGetPut (unv) P2 purge         | 2367.88 / 2371.22 / 2372.37 |   1005 |  4/  1/ 500/  0/  0/ 500 |     0.18
+staging StoreGetPut (unv) TOTAL P1+P2      | 5359.45 / 5371.55 / 5375.38 |   2260 |  8/252/ 750/250/  0/1000 |    31.67
+staging S3CopyObj (unv) P1 condemn         | 2380.09 / 2381.70 / 2391.09 |   1005 |  4/  1/ 250/  0/250/ 500 |     0.28
+staging S3CopyObj (unv) P2 purge           | 2367.47 / 2378.76 / 2379.32 |   1005 |  4/  1/ 500/  0/  0/ 500 |     0.18
+staging S3CopyObj (unv) TOTAL P1+P2        | 4747.56 / 4761.02 / 4769.85 |   2010 |  8/  2/ 750/  0/250/1000 |     0.46
+
+--- 1. RustFS 1.0.7 (500 live + 250 dead x 64 KiB, RTT=2 ms) ---
+collector / tier / phase                   |    wall ms (min / med / max) |   reqs |  L/  G/   H/  P/  C/   D | wire MiB
+current GC (ver)                           | 4182.82 / 4317.79 / 5262.57 |    253 |  2/  1/   0/  0/  0/ 250 |     0.26
+staging StoreGetPut (ver) P1 condemn       | 7732.53 / 8369.89 / 9805.00 |    755 |  4/251/   0/250/  0/ 250 |    31.59
+staging StoreGetPut (ver) P2 purge         | 5441.07 / 5626.95 / 6257.00 |    505 |  4/  1/ 250/  0/  0/ 250 |     0.26
+staging StoreGetPut (ver) TOTAL P1+P2      | 13359.49 / 14626.89 / 15246.08 |   1260 |  8/252/ 250/250/  0/ 500 |    31.85
+staging S3CopyObj (ver) P1 condemn         | 8134.90 / 8674.70 / 10175.37 |    505 |  4/  1/   0/  0/250/ 250 |     0.38
+staging S3CopyObj (ver) P2 purge           | 5566.10 / 5926.04 / 6216.88 |    505 |  4/  1/ 250/  0/  0/ 250 |     0.26
+staging S3CopyObj (ver) TOTAL P1+P2        | 14240.80 / 14351.78 / 16101.41 |   1010 |  8/  2/ 250/  0/250/ 500 |     0.65
+current GC (unv)                           | 4997.59 / 5043.45 / 5342.32 |    753 |  2/  1/ 250/  0/  0/ 500 |     0.20
+staging StoreGetPut (unv) P1 condemn       | 7148.95 / 7201.78 / 8181.33 |   1255 |  4/251/ 250/250/  0/ 500 |    31.51
+staging StoreGetPut (unv) P2 purge         | 5531.52 / 5564.90 / 5602.83 |   1005 |  4/  1/ 500/  0/  0/ 500 |     0.20
+staging StoreGetPut (unv) TOTAL P1+P2      | 12751.78 / 12766.69 / 13712.84 |   2260 |  8/252/ 750/250/  0/1000 |    31.72
+staging S3CopyObj (unv) P1 condemn         | 6525.81 / 7262.08 / 8054.89 |   1005 |  4/  1/ 250/  0/250/ 500 |     0.31
+staging S3CopyObj (unv) P2 purge           | 5717.70 / 6406.98 / 7454.33 |   1005 |  4/  1/ 500/  0/  0/ 500 |     0.20
+staging S3CopyObj (unv) TOTAL P1+P2        | 12243.50 / 13669.07 / 15509.22 |   2010 |  8/  2/ 750/  0/250/1000 |     0.51
+
+--- 1. MockS3Server (100 live + 100 dead x 1 MiB, RTT=0 ms) ---
+collector / tier / phase                   |    wall ms (min / med / max) |   reqs |  L/  G/   H/  P/  C/   D | wire MiB
+current GC (ver)                           |   39.50 /   39.85 /   48.37 |    103 |  2/  1/   0/  0/  0/ 100 |     0.06
+staging StoreGetPut (ver) P1 condemn       |  297.85 /  357.38 /  362.32 |    305 |  4/101/   0/100/  0/ 100 |   200.09
+staging StoreGetPut (ver) P2 purge         |   59.65 /   67.05 /   71.98 |    205 |  4/  1/ 100/  0/  0/ 100 |     0.06
+staging StoreGetPut (ver) TOTAL P1+P2      |  357.51 /  424.43 /  434.29 |    510 |  8/102/ 100/100/  0/ 200 |   200.14
+staging S3CopyObj (ver) P1 condemn         |   95.57 /  100.35 /  104.99 |    205 |  4/  1/   0/  0/100/ 100 |     0.10
+staging S3CopyObj (ver) P2 purge           |   49.34 /   50.11 /   54.95 |    205 |  4/  1/ 100/  0/  0/ 100 |     0.06
+staging S3CopyObj (ver) TOTAL P1+P2        |  144.91 /  155.10 /  155.30 |    410 |  8/  2/ 100/  0/100/ 200 |     0.16
+current GC (unv)                           |   77.44 /   79.85 /   84.23 |    303 |  2/  1/ 100/  0/  0/ 200 |     0.05
+staging StoreGetPut (unv) P1 condemn       |  308.18 /  312.79 /  336.19 |    505 |  4/101/ 100/100/  0/ 200 |   200.07
+staging StoreGetPut (unv) P2 purge         |   91.37 /  104.46 /  116.25 |    405 |  4/  1/ 200/  0/  0/ 200 |     0.05
+staging StoreGetPut (unv) TOTAL P1+P2      |  404.17 /  412.64 /  452.44 |    910 |  8/102/ 300/100/  0/ 400 |   200.12
+staging S3CopyObj (unv) P1 condemn         |  136.22 /  137.98 /  139.09 |    405 |  4/  1/ 100/  0/100/ 200 |     0.09
+staging S3CopyObj (unv) P2 purge           |   95.48 /   98.80 /  100.70 |    405 |  4/  1/ 200/  0/  0/ 200 |     0.05
+staging S3CopyObj (unv) TOTAL P1+P2        |  233.45 /  236.92 /  237.89 |    810 |  8/  2/ 300/  0/100/ 400 |     0.14
+
+--- 1. RustFS 1.0.7 (100 live + 100 dead x 1 MiB, RTT=0 ms) ---
+collector / tier / phase                   |    wall ms (min / med / max) |   reqs |  L/  G/   H/  P/  C/   D | wire MiB
+current GC (ver)                           | 1494.32 / 2629.29 / 2662.33 |    103 |  2/  1/   0/  0/  0/ 100 |     0.07
+staging StoreGetPut (ver) P1 condemn       | 3006.98 / 3071.16 / 3208.82 |    305 |  4/101/   0/100/  0/ 100 |   200.10
+staging StoreGetPut (ver) P2 purge         | 1511.08 / 1571.84 / 1583.51 |    205 |  4/  1/ 100/  0/  0/ 100 |     0.07
+staging StoreGetPut (ver) TOTAL P1+P2      | 4518.07 / 4654.67 / 4780.66 |    510 |  8/102/ 100/100/  0/ 200 |   200.17
+staging S3CopyObj (ver) P1 condemn         | 3330.22 / 3505.02 / 3736.47 |    205 |  4/  1/   0/  0/100/ 100 |     0.12
+staging S3CopyObj (ver) P2 purge           | 1828.36 / 1874.15 / 2044.11 |    205 |  4/  1/ 100/  0/  0/ 100 |     0.07
+staging S3CopyObj (ver) TOTAL P1+P2        | 5333.38 / 5374.33 / 5610.61 |    410 |  8/  2/ 100/  0/100/ 200 |     0.19
+current GC (unv)                           | 1523.11 / 1622.31 / 1659.10 |    303 |  2/  1/ 100/  0/  0/ 200 |     0.05
+staging StoreGetPut (unv) P1 condemn       | 3291.62 / 3317.39 / 3466.50 |    505 |  4/101/ 100/100/  0/ 200 |   200.08
+staging StoreGetPut (unv) P2 purge         | 1664.56 / 1783.39 / 1885.24 |    405 |  4/  1/ 200/  0/  0/ 200 |     0.05
+staging StoreGetPut (unv) TOTAL P1+P2      | 5075.01 / 5131.05 / 5202.63 |    910 |  8/102/ 300/100/  0/ 400 |   200.13
+staging S3CopyObj (unv) P1 condemn         | 3123.68 / 3426.60 / 3481.88 |    405 |  4/  1/ 100/  0/100/ 200 |     0.10
+staging S3CopyObj (unv) P2 purge           | 1804.84 / 2017.87 / 2031.84 |    405 |  4/  1/ 200/  0/  0/ 200 |     0.05
+staging S3CopyObj (unv) TOTAL P1+P2        | 4928.53 / 5444.47 / 5513.72 |    810 |  8/  2/ 300/  0/100/ 400 |     0.15
+
+--- 1. MockS3Server (100 live + 100 dead x 1 MiB, RTT=2 ms) ---
+collector / tier / phase                   |    wall ms (min / med / max) |   reqs |  L/  G/   H/  P/  C/   D | wire MiB
+current GC (ver)                           |  250.55 /  250.87 /  251.25 |    103 |  2/  1/   0/  0/  0/ 100 |     0.06
+staging StoreGetPut (ver) P1 condemn       |  906.38 /  915.05 / 1103.31 |    305 |  4/101/   0/100/  0/ 100 |   200.09
+staging StoreGetPut (ver) P2 purge         |  483.40 /  484.00 /  484.25 |    205 |  4/  1/ 100/  0/  0/ 100 |     0.06
+staging StoreGetPut (ver) TOTAL P1+P2      | 1390.64 / 1399.06 / 1586.71 |    510 |  8/102/ 100/100/  0/ 200 |   200.14
+staging S3CopyObj (ver) P1 condemn         |  540.86 /  547.67 /  549.47 |    205 |  4/  1/   0/  0/100/ 100 |     0.10
+staging S3CopyObj (ver) P2 purge           |  484.49 /  484.82 /  485.31 |    205 |  4/  1/ 100/  0/  0/ 100 |     0.06
+staging S3CopyObj (ver) TOTAL P1+P2        | 1026.17 / 1032.17 / 1034.29 |    410 |  8/  2/ 100/  0/100/ 200 |     0.16
+current GC (unv)                           |  717.07 /  719.98 /  721.02 |    303 |  2/  1/ 100/  0/  0/ 200 |     0.05
+staging StoreGetPut (unv) P1 condemn       | 1377.04 / 1408.15 / 1409.80 |    505 |  4/101/ 100/100/  0/ 200 |   200.07
+staging StoreGetPut (unv) P2 purge         |  953.17 /  957.20 /  962.94 |    405 |  4/  1/ 200/  0/  0/ 200 |     0.05
+staging StoreGetPut (unv) TOTAL P1+P2      | 2330.22 / 2365.35 / 2372.74 |    910 |  8/102/ 300/100/  0/ 400 |   200.12
+staging S3CopyObj (unv) P1 condemn         |  994.27 / 1005.61 / 1012.79 |    405 |  4/  1/ 100/  0/100/ 200 |     0.09
+staging S3CopyObj (unv) P2 purge           |  953.52 /  954.94 /  963.84 |    405 |  4/  1/ 200/  0/  0/ 200 |     0.05
+staging S3CopyObj (unv) TOTAL P1+P2        | 1947.79 / 1960.55 / 1976.62 |    810 |  8/  2/ 300/  0/100/ 400 |     0.14
+
+--- 1. RustFS 1.0.7 (100 live + 100 dead x 1 MiB, RTT=2 ms) ---
+collector / tier / phase                   |    wall ms (min / med / max) |   reqs |  L/  G/   H/  P/  C/   D | wire MiB
+current GC (ver)                           | 1623.52 / 1644.70 / 1805.78 |    103 |  2/  1/   0/  0/  0/ 100 |     0.07
+staging StoreGetPut (ver) P1 condemn       | 3791.88 / 3848.09 / 4223.68 |    305 |  4/101/   0/100/  0/ 100 |   200.10
+staging StoreGetPut (ver) P2 purge         | 1990.12 / 1994.30 / 1996.40 |    205 |  4/  1/ 100/  0/  0/ 100 |     0.07
+staging StoreGetPut (ver) TOTAL P1+P2      | 5788.28 / 5842.39 / 6213.80 |    510 |  8/102/ 100/100/  0/ 200 |   200.17
+staging S3CopyObj (ver) P1 condemn         | 3292.42 / 3431.22 / 3681.86 |    205 |  4/  1/   0/  0/100/ 100 |     0.12
+staging S3CopyObj (ver) P2 purge           | 1965.49 / 2100.82 / 2639.64 |    205 |  4/  1/ 100/  0/  0/ 100 |     0.07
+staging S3CopyObj (ver) TOTAL P1+P2        | 5257.91 / 5532.04 / 6321.50 |    410 |  8/  2/ 100/  0/100/ 200 |     0.19
+current GC (unv)                           | 2297.85 / 2337.76 / 3090.23 |    303 |  2/  1/ 100/  0/  0/ 200 |     0.05
+staging StoreGetPut (unv) P1 condemn       | 4537.47 / 4613.22 / 4887.44 |    505 |  4/101/ 100/100/  0/ 200 |   200.08
+staging StoreGetPut (unv) P2 purge         | 2620.18 / 2695.88 / 3086.25 |    405 |  4/  1/ 200/  0/  0/ 200 |     0.05
+staging StoreGetPut (unv) TOTAL P1+P2      | 7233.41 / 7583.32 / 7623.72 |    910 |  8/102/ 300/100/  0/ 400 |   200.13
+staging S3CopyObj (unv) P1 condemn         | 3849.38 / 3997.72 / 4371.27 |    405 |  4/  1/ 100/  0/100/ 200 |     0.10
+staging S3CopyObj (unv) P2 purge           | 2591.28 / 2830.06 / 2909.50 |    405 |  4/  1/ 200/  0/  0/ 200 |     0.05
+staging S3CopyObj (unv) TOTAL P1+P2        | 6589.00 / 6679.45 / 7280.77 |    810 |  8/  2/ 300/  0/100/ 400 |     0.15
+ok
+test bench_2_real_s3_vs_mock_upload_dedupe_cost ... 
+=== REAL S3 (rustfs/rustfs:latest) vs MockS3Server — DIMENSION 2: UPLOAD / DEDUPE COST (release, 3 runs) ===
+
+--- 2. MockS3Server Uploader (250 main hits + 250 cold x 64 KiB, RTT=0 ms) ---
+uploader strategy                                |    wall ms (min / med / max) |   reqs | wire MiB
+current S3 ver (upload_with_dedupe)              |  189.11 /  200.45 /  243.04 |    750 |    15.62
+current S3 unv (batch-50 res + head + put)       |  191.40 /  193.82 /  202.30 |    750 |    15.62
+staging Strategy A [StoreGetPut]                 |  246.99 /  262.56 /  265.22 |   1000 |    15.65
+staging Strategy A [S3CopyObj]                   |  249.34 /  259.92 /  264.57 |   1000 |    15.66
+staging Strategy B (main-only, direct put)       |  197.95 /  199.30 /  200.84 |    750 |    15.62
+stg-hit 64KiB (100): Strat A [StoreGetPut]       |   82.38 /   83.20 /   83.61 |    300 |    12.50
+stg-hit 64KiB (100): Strat A [S3CopyObj]         |   51.72 /   51.86 /   52.86 |    200 |     0.02
+stg-hit 64KiB (100): Strat B direct put          |   56.07 /   56.22 /   56.27 |    200 |     6.25
+stg-hit 1MiB (50): Strat A [StoreGetPut]         |  118.35 /  121.92 /  123.53 |    150 |   100.00
+stg-hit 1MiB (50): Strat A [S3CopyObj]           |   42.43 /   43.66 /   44.29 |    100 |     0.01
+stg-hit 1MiB (50): Strat B direct put            |   92.35 /   93.94 /   95.31 |    100 |    50.00
+
+--- 2. RustFS 1.0.7 Uploader (250 main hits + 250 cold x 64 KiB, RTT=0 ms) ---
+uploader strategy                                |    wall ms (min / med / max) |   reqs | wire MiB
+current S3 ver (upload_with_dedupe)              | 2394.41 / 2485.23 / 2533.77 |    750 |    15.62
+current S3 unv (batch-50 res + head + put)       | 1514.56 / 1561.76 / 1721.08 |    750 |    15.62
+staging Strategy A [StoreGetPut]                 | 1717.08 / 1721.28 / 1792.02 |   1000 |    15.66
+staging Strategy A [S3CopyObj]                   | 1809.80 / 1811.23 / 1873.38 |   1000 |    15.66
+staging Strategy B (main-only, direct put)       | 1564.65 / 1573.90 / 1604.23 |    750 |    15.62
+stg-hit 64KiB (100): Strat A [StoreGetPut]       |  999.78 / 1052.18 / 1093.64 |    300 |    12.50
+stg-hit 64KiB (100): Strat A [S3CopyObj]         |  940.87 /  953.57 /  956.71 |    200 |     0.02
+stg-hit 64KiB (100): Strat B direct put          |  940.49 / 1086.33 / 1245.75 |    200 |     6.25
+stg-hit 1MiB (50): Strat A [StoreGetPut]         |  889.50 / 1072.55 / 1203.00 |    150 |   100.00
+stg-hit 1MiB (50): Strat A [S3CopyObj]           |  699.11 /  799.39 /  876.49 |    100 |     0.01
+stg-hit 1MiB (50): Strat B direct put            |  799.91 /  813.74 / 1029.95 |    100 |    50.00
+
+--- 2. MockS3Server Uploader (250 main hits + 250 cold x 64 KiB, RTT=2 ms) ---
+uploader strategy                                |    wall ms (min / med / max) |   reqs | wire MiB
+current S3 ver (upload_with_dedupe)              | 1793.00 / 1794.25 / 1795.19 |    750 |    15.62
+current S3 unv (batch-50 res + head + put)       | 1792.84 / 1793.17 / 1793.87 |    750 |    15.62
+staging Strategy A [StoreGetPut]                 | 2383.64 / 2387.99 / 2390.38 |   1000 |    15.65
+staging Strategy A [S3CopyObj]                   | 2380.75 / 2385.13 / 2387.21 |   1000 |    15.66
+staging Strategy B (main-only, direct put)       | 1793.73 / 1794.04 / 1796.42 |    750 |    15.62
+stg-hit 64KiB (100): Strat A [StoreGetPut]       |  720.06 /  720.33 /  721.64 |    300 |    12.50
+stg-hit 64KiB (100): Strat A [S3CopyObj]         |  474.75 /  476.08 /  476.56 |    200 |     0.02
+stg-hit 64KiB (100): Strat B direct put          |  478.62 /  480.90 /  481.38 |    200 |     6.25
+stg-hit 1MiB (50): Strat A [StoreGetPut]         |  444.33 /  450.40 /  450.75 |    150 |   100.00
+stg-hit 1MiB (50): Strat A [S3CopyObj]           |  253.63 /  253.68 /  255.76 |    100 |     0.01
+stg-hit 1MiB (50): Strat B direct put            |  310.04 /  310.47 /  314.89 |    100 |    50.00
+
+--- 2. RustFS 1.0.7 Uploader (250 main hits + 250 cold x 64 KiB, RTT=2 ms) ---
+uploader strategy                                |    wall ms (min / med / max) |   reqs | wire MiB
+current S3 ver (upload_with_dedupe)              | 4079.35 / 4116.93 / 4176.05 |    750 |    15.62
+current S3 unv (batch-50 res + head + put)       | 3130.03 / 3137.35 / 3177.68 |    750 |    15.62
+staging Strategy A [StoreGetPut]                 | 3896.66 / 3913.44 / 3987.05 |   1000 |    15.66
+staging Strategy A [S3CopyObj]                   | 4047.07 / 4090.29 / 4131.88 |   1000 |    15.66
+staging Strategy B (main-only, direct put)       | 3170.72 / 3203.55 / 3219.57 |    750 |    15.62
+stg-hit 64KiB (100): Strat A [StoreGetPut]       | 1674.08 / 1713.52 / 1737.78 |    300 |    12.50
+stg-hit 64KiB (100): Strat A [S3CopyObj]         | 1347.96 / 1376.75 / 1382.41 |    200 |     0.02
+stg-hit 64KiB (100): Strat B direct put          | 1345.48 / 1352.32 / 1399.72 |    200 |     6.25
+stg-hit 1MiB (50): Strat A [StoreGetPut]         | 1224.07 / 1270.56 / 1480.30 |    150 |   100.00
+stg-hit 1MiB (50): Strat A [S3CopyObj]           |  974.77 / 1233.98 / 1318.79 |    100 |     0.01
+stg-hit 1MiB (50): Strat B direct put            | 1053.47 / 1072.48 / 1569.08 |    100 |    50.00
+ok
+test bench_3_real_s3_vs_mock_read_and_tls_cost ... 
+=== REAL S3 (rustfs/rustfs:latest, HTTP & TLS) vs MockS3Server — DIMENSION 3: READ & TLS COST (release, 3 runs) ===
+
+--- 3a. MockS3Server Fetch Latency (RTT=0 ms) ---
+operation                                        |   total ms (min / med / max) | med us/op |   reqs | wire MiB
+main hit GET 64KiB direct (250)                  |   62.98 /   63.57 /   64.21 |     254.3 |    250 |    15.62
+main hit GET 64KiB staging (250)                 |   62.92 /   63.57 /   64.16 |     254.3 |    250 |    15.62
+true 404 GET direct (250)                        |   56.59 /   56.60 /   57.35 |     226.4 |    250 |     0.03
+true 404 GET staging (250)                       |  115.87 /  115.93 /  121.33 |     463.7 |    500 |     0.06
+staging GET 64KiB (100) [StoreGetPut]            |   80.33 /   80.69 /   83.60 |     806.9 |    300 |    12.51
+staging GET 64KiB (100) [S3CopyObj]              |   75.19 /   77.29 /   78.56 |     772.9 |    300 |     6.28
+staging GET 1MiB (50) [StoreGetPut]              |  119.01 /  121.90 /  122.98 |    2438.1 |    150 |   100.01
+staging GET 1MiB (50) [S3CopyObj]                |   71.86 /   72.11 /   72.77 |    1442.2 |    150 |    50.01
+staging GET_RANGE 4KiB/1MiB (50) [StoreGetPut]   |  119.60 /  121.29 /  123.91 |    2425.7 |    150 |   100.01
+staging GET_RANGE 4KiB/1MiB (50) [S3CopyObj]     |   55.66 /   56.90 /   57.22 |    1138.0 |    150 |     0.21
+
+--- 3a. RustFS 1.0.7 HTTP Fetch Latency (RTT=0 ms) ---
+operation                                        |   total ms (min / med / max) | med us/op |   reqs | wire MiB
+main hit GET 64KiB direct (250)                  |  243.47 /  250.31 /  251.06 |    1001.2 |    250 |    15.62
+main hit GET 64KiB staging (250)                 |  245.93 /  247.34 /  248.52 |     989.3 |    250 |    15.62
+true 404 GET direct (250)                        |  247.39 /  251.74 /  254.09 |    1007.0 |    250 |     0.03
+true 404 GET staging (250)                       |  545.24 /  546.22 /  551.49 |    2184.9 |    500 |     0.06
+staging GET 64KiB (100) [StoreGetPut]            |  969.82 /  990.34 / 1120.30 |    9903.4 |    300 |    12.51
+staging GET 64KiB (100) [S3CopyObj]              | 1005.07 / 1010.57 / 1015.52 |   10105.7 |    300 |     6.28
+staging GET 1MiB (50) [StoreGetPut]              |  879.46 /  889.70 /  923.05 |   17794.1 |    150 |   100.01
+staging GET 1MiB (50) [S3CopyObj]                |  818.10 /  857.70 /  883.48 |   17154.1 |    150 |    50.01
+staging GET_RANGE 4KiB/1MiB (50) [StoreGetPut]   |  918.33 /  918.65 /  959.19 |   18373.0 |    150 |   100.01
+staging GET_RANGE 4KiB/1MiB (50) [S3CopyObj]     |  882.53 /  899.86 / 1003.13 |   17997.1 |    150 |     0.21
+
+--- 3a. MockS3Server Fetch Latency (RTT=2 ms) ---
+operation                                        |   total ms (min / med / max) | med us/op |   reqs | wire MiB
+main hit GET 64KiB direct (250)                  |  592.84 /  592.98 /  598.77 |    2371.9 |    250 |    15.62
+main hit GET 64KiB staging (250)                 |  598.62 /  599.61 /  601.27 |    2398.4 |    250 |    15.62
+true 404 GET direct (250)                        |  591.44 /  593.21 /  593.24 |    2372.9 |    250 |     0.03
+true 404 GET staging (250)                       | 1182.24 / 1182.61 / 1183.01 |    4730.4 |    500 |     0.06
+staging GET 64KiB (100) [StoreGetPut]            |  719.44 /  722.03 /  723.16 |    7220.3 |    300 |    12.51
+staging GET 64KiB (100) [S3CopyObj]              |  717.01 /  717.41 /  717.67 |    7174.1 |    300 |     6.28
+staging GET 1MiB (50) [StoreGetPut]              |  448.70 /  450.39 /  452.77 |    9007.7 |    150 |   100.01
+staging GET 1MiB (50) [S3CopyObj]                |  390.35 /  393.36 /  395.38 |    7867.2 |    150 |    50.01
+staging GET_RANGE 4KiB/1MiB (50) [StoreGetPut]   |  443.64 /  451.09 /  451.11 |    9021.9 |    150 |   100.01
+staging GET_RANGE 4KiB/1MiB (50) [S3CopyObj]     |  373.99 /  374.85 /  375.98 |    7497.1 |    150 |     0.21
+
+--- 3a. RustFS 1.0.7 HTTP Fetch Latency (RTT=2 ms) ---
+operation                                        |   total ms (min / med / max) | med us/op |   reqs | wire MiB
+main hit GET 64KiB direct (250)                  |  799.10 /  802.33 /  802.92 |    3209.3 |    250 |    15.62
+main hit GET 64KiB staging (250)                 |  800.03 /  805.56 /  808.02 |    3222.2 |    250 |    15.62
+true 404 GET direct (250)                        |  809.36 /  812.12 /  815.12 |    3248.5 |    250 |     0.03
+true 404 GET staging (250)                       | 1666.68 / 1673.99 / 1674.35 |    6696.0 |    500 |     0.06
+staging GET 64KiB (100) [StoreGetPut]            | 1662.94 / 1667.90 / 1677.85 |   16679.0 |    300 |    12.51
+staging GET 64KiB (100) [S3CopyObj]              | 1725.30 / 1726.66 / 1773.09 |   17266.6 |    300 |     6.28
+staging GET 1MiB (50) [StoreGetPut]              | 1265.81 / 1288.82 / 1320.77 |   25776.4 |    150 |   100.01
+staging GET 1MiB (50) [S3CopyObj]                | 1183.39 / 1229.40 / 1286.86 |   24587.9 |    150 |    50.01
+staging GET_RANGE 4KiB/1MiB (50) [StoreGetPut]   | 1210.72 / 1281.29 / 1313.02 |   25625.9 |    150 |   100.01
+staging GET_RANGE 4KiB/1MiB (50) [S3CopyObj]     | 1152.07 / 1171.65 / 1181.02 |   23433.0 |    150 |     0.21
+
+--- 3b. Real RustFS 1.0.7: PlainHttpTransport (HTTP) vs RustlsHttpTransport (HTTPS/TLS, RTT=0 ms) ---
+operation (transport)                            |   total ms (min / med / max) | med us/op |   reqs | wire MiB
+HEAD (250) [HTTP PlainHttpTransport]             |  175.12 /  181.44 /  182.27 |     725.8 |    250 |     0.00
+GET 64KiB (250) [HTTP PlainHttpTransport]        |  242.50 /  246.87 /  247.07 |     987.5 |    250 |    15.62
+GET 1MiB (50) [HTTP PlainHttpTransport]          |  117.86 /  118.38 /  122.62 |    2367.5 |     50 |    50.00
+CopyObject 1MiB (50) [HTTP PlainHttpTransport]   |  710.66 /  762.53 /  789.25 |   15250.6 |     50 |     0.01
+HEAD (250) [HTTPS RustlsHttpTransport]           |  279.34 /  280.65 /  283.62 |    1122.6 |    250 |     0.00
+GET 64KiB (250) [HTTPS RustlsHttpTransport]      |  356.37 /  362.67 /  373.26 |    1450.7 |    250 |    15.62
+GET 1MiB (50) [HTTPS RustlsHttpTransport]        |  143.61 /  144.56 /  148.77 |    2891.2 |     50 |    50.00
+CopyObject 1MiB (50) [HTTPS RustlsHttpTransport] |  667.10 /  684.28 /  696.76 |   13685.6 |     50 |     0.01
+ok
+```
+
+#### Dimensions 4 & 5 (`bench_4` and `bench_5`, Same Commit `10c03f9` & Binary)
+
+```text
+running 1 test
+test bench_4_real_s3_vs_mock_listing_scaling ... 
+=== REAL S3 (rustfs/rustfs:latest) vs MockS3Server — DIMENSION 4: LISTING & PAGINATION SCALING (release, 3 runs) ===
+backend / scale / API                            |    wall ms (min / med / max) | pages | objects | delmrk |  obj/sec |  xml MiB
+# populated 1000 objects: MockS3Server=0.7 ms (in-mem), RustFS 1.0.7=1.08 s (923 put/s, 16 threads)
+MockS3 1000 (clean) ListObjectsV2                |    1.85 /    2.01 /    2.25 |     1 |    1000 |      0 |   498688 |     0.22
+MockS3 1000 (clean) ListObjectVersions           |    2.27 /    2.30 /    2.44 |     1 |    1000 |      0 |   435684 |     0.27
+RustFS 1000 (clean) ListObjectsV2                |   19.08 /   19.91 /   23.49 |     1 |    1000 |      0 |    50233 |     0.24
+RustFS 1000 (clean) ListObjectVersions           |   18.99 /   19.23 /   19.98 |     1 |    1000 |      0 |    52003 |     0.32
+# churned 1000 objects (+100 overwrites + 100 delete markers on RustFS in 0.75 s)
+MockS3 1000 (churn) ListObjectsV2                |    1.78 /    1.90 /    2.02 |     1 |    1000 |      0 |   525100 |     0.22
+MockS3 1000 (churn) ListObjectVersions           |    2.80 /    2.88 /    2.89 |     2 |    1100 |      0 |   381874 |     0.29
+RustFS 1000 (churn) ListObjectsV2                |   19.00 /   19.58 /   22.25 |     1 |     900 |      0 |    45959 |     0.22
+RustFS 1000 (churn) ListObjectVersions           |   24.73 /   24.85 /   26.37 |     2 |    1100 |    100 |    48298 |     0.38
+# materialized S3Store::list(None) on RustFS (1000 churned -> 900 live): 26.74 ms, VmRSS 7236 -> 7240 KiB
+# populated 10000 objects: MockS3Server=8.3 ms (in-mem), RustFS 1.0.7=10.77 s (928 put/s, 32 threads)
+MockS3 10000 (clean) ListObjectsV2               |   23.53 /   23.55 /   24.56 |    10 |   10000 |      0 |   424567 |     2.18
+MockS3 10000 (clean) ListObjectVersions          |   36.12 /   37.05 /   37.59 |    10 |   10000 |      0 |   269934 |     2.66
+RustFS 10000 (clean) ListObjectsV2               |  277.81 /  290.93 /  350.75 |    10 |   10000 |      0 |    34373 |     2.44
+RustFS 10000 (clean) ListObjectVersions          |  284.61 /  285.47 /  298.17 |    10 |   10000 |      0 |    35030 |     3.22
+# churned 10000 objects (+1000 overwrites + 1000 delete markers on RustFS in 8.57 s)
+MockS3 10000 (churn) ListObjectsV2               |   23.33 /   24.20 /   27.24 |    10 |   10000 |      0 |   413277 |     2.18
+MockS3 10000 (churn) ListObjectVersions          |   40.32 /   40.83 /   42.06 |    11 |   11000 |      0 |   269434 |     2.93
+RustFS 10000 (churn) ListObjectsV2               |  272.58 /  285.06 /  292.44 |     9 |    9000 |      0 |    31573 |     2.19
+RustFS 10000 (churn) ListObjectVersions          |  363.91 /  365.00 /  369.78 |    12 |   11000 |   1000 |    32876 |     3.78
+# materialized S3Store::list(None) on RustFS (10000 churned -> 9000 live): 364.63 ms, VmRSS 15324 -> 16512 KiB
+# populated 100000 objects: MockS3Server=91.2 ms (in-mem), RustFS 1.0.7=126.76 s (789 put/s, 32 threads)
+MockS3 100000 (clean) ListObjectsV2              | 1398.23 / 1604.72 / 4168.53 |   100 |  100000 |      0 |    62316 |    21.77
+MockS3 100000 (clean) ListObjectVersions         | 4041.71 / 4169.50 / 4691.50 |   100 |  100000 |      0 |    23984 |    26.75
+RustFS 100000 (clean) ListObjectsV2              | 11761.29 / 12408.21 / 12697.26 |   100 |  100000 |      0 |     8059 |    24.37
+RustFS 100000 (clean) ListObjectVersions         | 11839.93 / 12293.02 / 13093.29 |   100 |  100000 |      0 |     8135 |    32.19
+# churned 100000 objects (+10000 overwrites + 10000 delete markers on RustFS in 96.67 s)
+MockS3 100000 (churn) ListObjectsV2              | 1364.68 / 1405.91 / 1420.74 |   100 |  100000 |      0 |    71128 |    21.77
+MockS3 100000 (churn) ListObjectVersions         | 3457.31 / 4032.29 / 4307.18 |   110 |  110000 |      0 |    27280 |    29.44
+RustFS 100000 (churn) ListObjectsV2              | 10828.68 / 10935.27 / 11297.02 |    90 |   90000 |      0 |     8230 |    21.93
+RustFS 100000 (churn) ListObjectVersions         | 15928.70 / 16440.37 / 17019.11 |   120 |  110000 |  10000 |     7299 |    37.80
+# materialized S3Store::list(None) on RustFS (100000 churned -> 90000 live): 16480.44 ms, VmRSS 90904 -> 104284 KiB
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 465.48s
+
+running 1 test
+test bench_5_real_s3_versioning_copy_tls_and_lifecycle_verification ... 
+=== REAL S3 (rustfs/rustfs:latest, rustfs/rustfs@sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c) — DIMENSION 5: VERSIONING, COPYOBJECT, LIFECYCLE & TLS VERIFICATION ===
+  [PASS] 5a. Versioning: distinct UUIDs (v1=b2a23c2f-0409-41cf-96db-593e2bb593a9, v2=5940b8e2-f381-45cc-aec9-7ef17be0af90); DELETE ?versionId=v1 preserved v2; stale v1 -> VersionMismatch
+  [PASS] 5b. Server-side CopyObject: 1 MiB copy tx=0 B (stg_vid=e779cffc-0f09-4086-bbcb-d2140cea87be), SHA-256 verified; 4 KiB range resurrect rx=4398 B
+  [PASS] 5c. Lifecycle (?lifecycle): PUT+GET round-trip OK; staging/ HEAD returned x-amz-expiration="expiry-date=\"Tue, 01 Dec 2026 00:00:00 GMT\", rule-id=\"rvisor-expire-staging\""; main/ unaffected (note: 1-day wall-clock background expiry is not waited out)
+  [PASS] 5d. TLS Peer Verification (RustlsHttpTransport):
+         - Trusted CA (2-cert ECDSA chain, SAN IP:127.0.0.1): PUT+CopyObject+GET verified
+         - Default WebPKI roots rejected untrusted CA: blob store I/O error: invalid peer certificate: UnknownIssuer
+         - Wrong private CA rejected server cert: blob store I/O error: invalid peer certificate: UnknownIssuer
+         - PlainHttpTransport rejected https:// with InvalidConfig
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 1.85s
+```

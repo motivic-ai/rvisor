@@ -1,25 +1,50 @@
 #![forbid(unsafe_code)]
 
-//! Per-machine worker bundle supervisor (`rvisor-worker`, Package N4):
+//! Per-machine worker bundle supervisor (`rvisor-worker`, Packages N4 and C6):
 //! single-bundle personality dispatch, fast host probe, one-round-trip `join`,
 //! batched `spawn` with independent per-item admission/readiness replies,
-//! `LeaderTerm`/`LeaseTerm`/`PlacementEpoch` fencing, cancellation tombstones,
-//! termination routing, drain handling, and restart-surviving atomic journal.
+//! `LeaderTerm`/`LeaseTerm`/`PlacementEpoch` fencing, monotonic lease renewal
+//! and self-fencing, batched telemetry with per-shard placement watermarks,
+//! spot exposure accounting and snapshot/pass handling, IMDSv2 reclaim and
+//! rebalance polling, pre-started idle warden pooling, cancellation tombstones,
+//! termination routing, drain handling, cross-swath TLS/GPU hooks, and
+//! restart-surviving atomic journal.
 
-// Explicitly link bundled daemon personality crates into the single static worker bundle.
-use rvisor_blob as _;
+// Link `rvisor-blob` and `rvisor-ring` into the worker bundle; daemon personality
+// crates (`rvisor-worker-pager`, `rvisor-worker-switch`, `rvisor-warden-gpuio`)
+// are invoked directly from `cli::main_entry`.
 use rvisor_ring as _;
-use rvisor_warden_gpuio as _;
-use rvisor_worker_pager as _;
-use rvisor_worker_switch as _;
 
 pub mod cli;
+pub mod exposure;
+pub mod hooks;
+pub mod imds;
 pub mod journal;
+pub mod pool;
 pub mod probe;
 pub mod supervisor;
+pub mod telemetry;
 pub mod wire;
 pub mod worker;
 
 pub use cli::{CliAction, Personality, WorkerConfig, main_entry, parse_args};
+pub use exposure::{
+    DEFAULT_INITIAL_DRAIN_RATE_BPS, ExposureConfig, ExposureTracker, JobExposureEntry,
+    LocalSnapshotBackend, SnapshotBackend, SnapshotExecution, SnapshotTask,
+};
+pub use hooks::{
+    DefaultGpuCleanupAdapter, GpuCleanupHook, GpuCleanupReason, GpuCleanupReport, GpuScrubAdapter,
+    GpuSlotState, RedactedKeyMaterial, TlsKeyId, TlsSignError, TlsSignRateLimit,
+    TlsSignatureScheme, TlsSignerBackend, TlsSignerHook, WorkerHooks,
+    validate_tls13_server_verify_payload,
+};
+pub use imds::{
+    DEFAULT_IMDS_POLL_INTERVAL_MS, ImdsClient, ImdsConfig, ImdsEndpoint, ImdsError,
+    ImdsPollOutcome, RebalanceNotice, ReclaimNotice,
+};
+pub use pool::{PrestartedWarden, WardenPool, WardenPoolConfig};
 pub use probe::{ProbeOptions, probe_host};
+pub use telemetry::{
+    TelemetrySnapshotInput, WatermarkTracker, WorkerLocality, build_telemetry_batch,
+};
 pub use worker::JoinTrace;

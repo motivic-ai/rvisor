@@ -15,5 +15,16 @@ rvisor-kernel-table = { workspace = true }
 rvisor-kernel-frames = { workspace = true }
 rvisor-kernel-task = { workspace = true }
 
+[target.'cfg(all(target_os = "linux", target_arch = "aarch64"))'.dev-dependencies]
+rvisor-kernel-platform = { workspace = true }
+
 [lints]
 workspace = true
+
+[[bench]]
+name = "vma_lookup"
+harness = false
+
+[[bench]]
+name = "rmap_lookup"
+harness = false

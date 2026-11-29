@@ -1,0 +1,415 @@
+#![forbid(unsafe_code)]
+
+//! Derived sorted-vector VMA index and Rule H2 layout validation.
+//!
+//! Selected as `SortedVec` over `BTreeMap` and intrusive `TableListScan` based on
+//! `--release` measurements across `N = 16..1024` VMAs (see `BENCHMARKS.md`).
+//! Canonical persistent VMA rows live in `Table<Mapping>`; [`VmaIndex`] mirrors
+//! them under `LockLevel::AddressSpaceMapping` and provides O(log N) lookups plus
+//! O(1) neighbor handles for maintaining the persistent intrusive list.
+
+use core::ops::Range;
+
+use rvisor_kernel_arch::AddressSpaceLayout;
+use rvisor_kernel_core::kind::{FileContent, Mapping};
+use rvisor_kernel_core::{GuestRange, Prot};
+use rvisor_kernel_table::Handle;
+
+use crate::error::MmError;
+use crate::types::{MappingFlags, MappingKind, MappingRow, VmaInfo, align_up};
+
+/// Compact VMA index entry mirroring a canonical [`MappingRow`] in `Table<Mapping>`.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(crate) struct VmaEntry {
+    pub start: u64,
+    pub end: u64,
+    pub handle: Handle<Mapping>,
+    pub file_content: Handle<FileContent>,
+    pub file_offset: u64,
+    pub prot: Prot,
+    pub kind: MappingKind,
+    pub flags: MappingFlags,
+}
+
+impl VmaEntry {
+    #[cfg(test)]
+    #[inline]
+    pub(crate) const fn new(
+        start: u64,
+        end: u64,
+        handle: Handle<Mapping>,
+        prot: Prot,
+        kind: MappingKind,
+        flags: MappingFlags,
+    ) -> Self {
+        Self {
+            start,
+            end,
+            handle,
+            file_content: Handle::INVALID,
+            file_offset: 0,
+            prot,
+            kind,
+            flags,
+        }
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) const fn new_file(
+        start: u64,
+        end: u64,
+        handle: Handle<Mapping>,
+        prot: Prot,
+        kind: MappingKind,
+        flags: MappingFlags,
+        file_content: Handle<FileContent>,
+        file_offset: u64,
+    ) -> Self {
+        Self {
+            start,
+            end,
+            handle,
+            file_content,
+            file_offset,
+            prot,
+            kind,
+            flags,
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn len(self) -> u64 {
+        self.end - self.start
+    }
+
+    #[inline]
+    pub(crate) const fn is_file_backed(self) -> bool {
+        self.file_content.is_valid()
+    }
+
+    #[inline]
+    pub(crate) const fn file_offset_at(self, va: u64) -> u64 {
+        if self.file_content.is_valid() {
+            self.file_offset + (va - self.start)
+        } else {
+            0
+        }
+    }
+
+    /// Return a trimmed/split sub-VMA covering `[new_start, new_end)` with `new_handle`,
+    /// automatically advancing `file_offset` by `new_start - self.start` for file-backed VMAs.
+    #[inline]
+    pub(crate) const fn trimmed(
+        self,
+        new_start: u64,
+        new_end: u64,
+        new_handle: Handle<Mapping>,
+    ) -> Self {
+        let new_file_offset = if self.file_content.is_valid() {
+            self.file_offset + (new_start - self.start)
+        } else {
+            0
+        };
+        Self {
+            start: new_start,
+            end: new_end,
+            handle: new_handle,
+            file_content: self.file_content,
+            file_offset: new_file_offset,
+            prot: self.prot,
+            kind: self.kind,
+            flags: self.flags,
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn to_row(self) -> MappingRow {
+        if self.file_content.is_valid() {
+            MappingRow::new_file(
+                self.start,
+                self.len(),
+                self.prot,
+                self.flags,
+                self.file_content,
+                self.file_offset,
+            )
+        } else {
+            MappingRow::new(self.start, self.len(), self.prot, self.kind, self.flags)
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn to_info(self) -> VmaInfo {
+        VmaInfo {
+            start: self.start,
+            end: self.end,
+            prot: self.prot,
+            kind: self.kind,
+            flags: self.flags,
+            file_content: self.file_content,
+            file_offset: self.file_offset,
+        }
+    }
+}
+
+/// Per-address-space sorted, disjoint VMA index guarded by `LockLevel::AddressSpaceMapping`.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct VmaIndex {
+    entries: Vec<VmaEntry>,
+}
+
+impl VmaIndex {
+    pub(crate) fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn entries(&self) -> &[VmaEntry] {
+        &self.entries
+    }
+
+    #[inline]
+    pub(crate) fn entries_mut(&mut self) -> &mut Vec<VmaEntry> {
+        &mut self.entries
+    }
+
+    /// O(log N) lookup of the VMA containing `addr`.
+    #[inline]
+    pub(crate) fn lookup(&self, addr: u64) -> Option<VmaEntry> {
+        let idx = self.entries.partition_point(|e| e.end <= addr);
+        let entry = *self.entries.get(idx)?;
+        if addr >= entry.start {
+            Some(entry)
+        } else {
+            None
+        }
+    }
+
+    /// Return the index of the VMA whose `end == addr`, if any (used for `brk` extension).
+    #[inline]
+    pub(crate) fn index_ending_at(&self, addr: u64) -> Option<usize> {
+        let idx = self.entries.partition_point(|e| e.end < addr);
+        let entry = self.entries.get(idx)?;
+        if entry.end == addr { Some(idx) } else { None }
+    }
+
+    /// Return the slice index range of all VMAs overlapping `[start, end)`.
+    #[inline]
+    pub(crate) fn overlapping_range(&self, start: u64, end: u64) -> Range<usize> {
+        if start >= end {
+            return 0..0;
+        }
+        let lo = self.entries.partition_point(|e| e.end <= start);
+        let hi = self.entries.partition_point(|e| e.start < end);
+        if lo <= hi { lo..hi } else { lo..lo }
+    }
+
+    /// Returns `true` if any existing VMA overlaps `[start, end)`.
+    #[inline]
+    pub(crate) fn overlaps_any(&self, start: u64, end: u64) -> bool {
+        !self.overlapping_range(start, end).is_empty()
+    }
+
+    /// Returns `true` if any overlapping VMA in `[start, end)` carries [`MappingFlags::IMMUTABLE`].
+    #[inline]
+    pub(crate) fn overlaps_immutable(&self, start: u64, end: u64) -> bool {
+        let range = self.overlapping_range(start, end);
+        self.entries[range].iter().any(|e| e.flags.is_immutable())
+    }
+
+    /// Returns `true` if `[start, end)` is completely covered by contiguous VMAs with no holes.
+    pub(crate) fn is_fully_covered(&self, start: u64, end: u64) -> bool {
+        if start >= end {
+            return true;
+        }
+        let mut idx = self.entries.partition_point(|e| e.end <= start);
+        let mut cursor = start;
+        while idx < self.entries.len() && cursor < end {
+            let e = self.entries[idx];
+            if e.start > cursor {
+                return false;
+            }
+            cursor = e.end;
+            idx += 1;
+        }
+        cursor >= end
+    }
+
+    /// Returns the sorted insertion position for a non-overlapping VMA starting at `start`.
+    #[inline]
+    pub(crate) fn insert_pos(&self, start: u64) -> usize {
+        self.entries.partition_point(|e| e.start < start)
+    }
+
+    /// Insert a non-overlapping VMA entry at sorted position `pos`.
+    pub(crate) fn insert_at(&mut self, pos: usize, entry: VmaEntry) {
+        debug_assert!(entry.start < entry.end);
+        debug_assert!(pos == 0 || self.entries[pos - 1].end <= entry.start);
+        debug_assert!(pos == self.entries.len() || entry.end <= self.entries[pos].start);
+        self.entries.insert(pos, entry);
+    }
+
+    /// Find the highest free gap of at least `len` bytes inside `[floor, ceiling)`.
+    pub(crate) fn find_top_down_gap(&self, ceiling: u64, floor: u64, len: u64) -> Option<u64> {
+        if len == 0 {
+            return None;
+        }
+        let min_end = floor.checked_add(len)?;
+        if ceiling < min_end {
+            return None;
+        }
+
+        let mut idx = self.entries.partition_point(|e| e.start < ceiling);
+        let mut candidate_end = ceiling;
+        while idx > 0 {
+            idx -= 1;
+            let e = self.entries[idx];
+            if e.end <= candidate_end && candidate_end - e.end >= len {
+                return Some(candidate_end - len);
+            }
+            candidate_end = candidate_end.min(e.start);
+            if candidate_end < min_end {
+                return None;
+            }
+        }
+
+        if candidate_end >= min_end {
+            Some(candidate_end - len)
+        } else {
+            None
+        }
+    }
+
+    /// Snapshot all VMAs in ascending virtual-address order.
+    pub(crate) fn to_infos(&self) -> Vec<VmaInfo> {
+        self.entries.iter().map(|e| e.to_info()).collect()
+    }
+
+    /// Drain all entries (used during address-space teardown).
+    pub(crate) fn drain_all(&mut self) -> Vec<VmaEntry> {
+        core::mem::take(&mut self.entries)
+    }
+}
+
+/// Validate a non-empty, page-aligned guest length and round it up to `layout.page_size`.
+#[inline]
+pub(crate) fn validate_and_align_len(
+    layout: &AddressSpaceLayout,
+    len: u64,
+) -> Result<u64, MmError> {
+    if len == 0 {
+        return Err(MmError::InvalidArgument);
+    }
+    align_up(len, layout.page_size).ok_or(MmError::OutOfMemory)
+}
+
+/// Validate that `[addr, align_up(len))` is page-aligned at `addr`, non-empty,
+/// does not overflow, lies strictly inside `layout.user_mappable`, and does not
+/// overlap `low_reserved`, `vdso_reserved`, or `stub_reserved` (Rule H2).
+pub(crate) fn validate_user_range(
+    layout: &AddressSpaceLayout,
+    addr: u64,
+    len: u64,
+) -> Result<GuestRange, MmError> {
+    if len == 0 || !addr.is_multiple_of(layout.page_size) {
+        return Err(MmError::InvalidArgument);
+    }
+    let aligned_len = align_up(len, layout.page_size).ok_or(MmError::RuleH2Violation)?;
+    let Some(_end) = addr.checked_add(aligned_len) else {
+        return Err(MmError::RuleH2Violation);
+    };
+    if layout.overlaps_reserved(addr, aligned_len) || !layout.is_user_mappable(addr, aligned_len) {
+        return Err(MmError::RuleH2Violation);
+    }
+    Ok(GuestRange::new(addr, aligned_len))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rvisor_kernel_arch::arm64::ARM64_LAYOUT;
+
+    fn make_entry(start: u64, len: u64, idx: u32) -> VmaEntry {
+        VmaEntry::new(
+            start,
+            start + len,
+            Handle::from_raw_parts(idx, 1),
+            Prot::READ.union(Prot::WRITE),
+            MappingKind::Anonymous,
+            MappingFlags::PRIVATE.union(MappingFlags::ANONYMOUS),
+        )
+    }
+
+    #[test]
+    fn vma_index_lookup_coverage_and_top_down_gaps() {
+        let mut idx = VmaIndex::new();
+        let e1 = make_entry(0x10_0000, 0x4000, 1);
+        let e2 = make_entry(0x10_4000, 0x2000, 2);
+        let e3 = make_entry(0x11_0000, 0x4000, 3);
+        for e in [e3, e1, e2] {
+            let p = idx.insert_pos(e.start);
+            idx.insert_at(p, e);
+        }
+
+        assert_eq!(idx.lookup(0x10_0000), Some(e1));
+        assert_eq!(idx.lookup(0x10_3FFF), Some(e1));
+        assert_eq!(idx.lookup(0x10_4000), Some(e2));
+        assert_eq!(idx.lookup(0x10_6000), None);
+        assert_eq!(idx.lookup(0x11_0000), Some(e3));
+
+        assert!(idx.is_fully_covered(0x10_0000, 0x10_6000));
+        assert!(!idx.is_fully_covered(0x10_0000, 0x10_7000));
+        assert!(!idx.is_fully_covered(0x10_5000, 0x11_1000));
+
+        // Top-down gap below 0x11_2000 (straddling e3!) of 0x4000 bytes must land at [0x10_C000, 0x11_0000).
+        assert_eq!(
+            idx.find_top_down_gap(0x11_2000, 0x1_0000, 0x4000),
+            Some(0x10_C000)
+        );
+        // Request larger than [0x10_6000, 0x11_0000) (0xA000 bytes) skips down below e1.
+        assert_eq!(
+            idx.find_top_down_gap(0x11_0000, 0x1_0000, 0xB000),
+            Some(0x0F_5000)
+        );
+    }
+
+    #[test]
+    fn rule_h2_rejects_all_reserved_holes_and_overflow() {
+        let l = ARM64_LAYOUT;
+        assert_eq!(
+            validate_user_range(&l, 0, 4096),
+            Err(MmError::RuleH2Violation)
+        );
+        assert_eq!(
+            validate_user_range(&l, l.low_reserved.end - 4096, 8192),
+            Err(MmError::RuleH2Violation)
+        );
+        assert_eq!(
+            validate_user_range(&l, l.sigreturn_trampoline_page, 4096),
+            Err(MmError::RuleH2Violation)
+        );
+        assert_eq!(
+            validate_user_range(&l, l.vdso_reserved.start - 4096, 8192),
+            Err(MmError::RuleH2Violation)
+        );
+        assert_eq!(
+            validate_user_range(&l, l.stub_reserved.start, 4096),
+            Err(MmError::RuleH2Violation)
+        );
+        assert_eq!(
+            validate_user_range(&l, u64::MAX - 4095, 8192),
+            Err(MmError::RuleH2Violation)
+        );
+        assert_eq!(
+            validate_user_range(&l, l.user_mappable.start + 1, 4096),
+            Err(MmError::InvalidArgument)
+        );
+        assert_eq!(
+            validate_user_range(&l, l.user_mappable.start, 4096),
+            Ok(GuestRange::new(l.user_mappable.start, 4096))
+        );
+    }
+}

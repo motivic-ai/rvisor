@@ -4,8 +4,8 @@ use rvisor_protocol::{
     AdmitDecision, AffinityHint, Attempt, BlobClass, BlobId, BlobTag, CancelRequest,
     CancelResponse, CancelStatus, CreateFlags, CreateMode, DrainRequest, DrainResponse, ExitReason,
     ExitRecord, ExitReport, FrameHeader, HashAlgorithm, HostArch, HostProbe, JobCreateRequest,
-    JobId, JobKind, JobLimits, JobTier, JoinRequest, JoinResponse, LeaderTerm, LeaseTerm,
-    MAX_FRAME_PAYLOAD_LEN, MIN_SUPPORTED_PROTOCOL_VERSION, MIN_SUPPORTED_RECORD_VERSION,
+    JobId, JobKind, JobLimits, JobRuntime, JobTier, JoinRequest, JoinResponse, LeaderTerm,
+    LeaseTerm, MAX_FRAME_PAYLOAD_LEN, MIN_SUPPORTED_PROTOCOL_VERSION, MIN_SUPPORTED_RECORD_VERSION,
     PROTOCOL_VERSION, PlacementEpoch, PlacementKind, PlacementRecord, PreemptionOutcome,
     RECORD_VERSION, ReadyOutcome, RefusalReason, SpawnAdmitReply, SpawnBatch, SpawnItem, SpawnMode,
     SpawnReadyEvent, SpawnSource, TerminateRequest, TerminateResponse, TerminateStatus,
@@ -58,14 +58,20 @@ fn create_record_fixed_192_bytes_and_flags() {
     assert_eq!(bytes.len(), 192);
     assert_eq!(JobCreateRequest::decode(&bytes).unwrap(), req);
 
+    // The on-demand tier keeps discriminant 0 and stays the default.
+    assert_eq!(JobTier::OnDemand as u8, 0);
+    assert_eq!(JobTier::default(), JobTier::OnDemand);
+
     // Byte 3 is the job kind: a sandbox encodes as 0 and an unknown kind is refused.
     assert_eq!(bytes[3], JobKind::Sandbox as u8);
     assert_eq!(
         JobCreateRequest::decode(&bytes).unwrap().kind,
         JobKind::Sandbox
     );
+    // The image-build kind is reserved at 1 and refused until something implements it.
+    assert_eq!(JobKind::RESERVED_IMAGE_BUILD, 1);
     let mut unknown_kind = bytes;
-    unknown_kind[3] = 1;
+    unknown_kind[3] = JobKind::RESERVED_IMAGE_BUILD;
     assert_eq!(
         JobCreateRequest::decode(&unknown_kind),
         Err(WireError::InvalidDiscriminant {
@@ -82,14 +88,33 @@ fn create_record_fixed_192_bytes_and_flags() {
     let mut resume = bad;
     resume.flags = CreateFlags::new(
         CreateMode::Resume,
-        JobTier::General,
+        JobTier::OnDemand,
         PreemptionOutcome::Move,
         false,
     );
     let rbytes = resume.encode().unwrap();
     assert_eq!(JobCreateRequest::decode(&rbytes).unwrap(), resume);
 
+    // Byte 146 is the runtime: only `rvisor` (0) exists and anything else is refused.
+    assert_eq!(rbytes[146], JobRuntime::Rvisor as u8);
+    assert_eq!(JobRuntime::Rvisor as u8, 0);
+    let mut other_runtime = rbytes;
+    other_runtime[146] = 1;
+    assert_eq!(
+        JobCreateRequest::decode(&other_runtime),
+        Err(WireError::InvalidDiscriminant {
+            field: "create_record.runtime",
+            value: 1
+        })
+    );
+
     // Reserved bytes must be zero.
+    let mut dirty = rbytes;
+    dirty[147] = 1;
+    assert_eq!(
+        JobCreateRequest::decode(&dirty),
+        Err(WireError::NonZeroReserved("create_record.reserved"))
+    );
     let mut dirty = rbytes;
     dirty[191] = 1;
     assert_eq!(
@@ -428,4 +453,133 @@ fn versioning_negotiation_frame_cap_and_blob_tag_validation() {
         bad_tag_req.encode(),
         Err(WireError::InvalidField(_))
     ));
+}
+
+#[test]
+fn protocol_v2_messages_round_trip_and_v1_rejects_v2_only_messages() {
+    use rvisor_protocol::{
+        LeaseRenewRequest, LeaseRenewResponse, ShardWatermark, SnapshotMode, SnapshotRequest,
+        SnapshotResponse, SnapshotStatus, TelemetryBatch,
+    };
+
+    assert_eq!(PROTOCOL_VERSION, 2);
+    assert_eq!(MIN_SUPPORTED_PROTOCOL_VERSION, 1);
+    assert_eq!(negotiate_protocol_version(1, 1), Some(1));
+    assert_eq!(negotiate_protocol_version(1, 2), Some(2));
+    assert_eq!(negotiate_protocol_version(2, 2), Some(2));
+
+    let v2_worker_msgs = [
+        WorkerMessage::TelemetryBatch(TelemetryBatch {
+            worker_id: 42,
+            lease_term: LeaseTerm(7),
+            region_id: 1,
+            az_id: 3,
+            vpc_id: 900,
+            free_cpu_millis: 12_000,
+            free_memory_mib: 32_768,
+            active_jobs: 19,
+            pending_exits: 2,
+            draining: true,
+            drain_deadline_ms: 120_000,
+            reclaim_notice_received: true,
+            reclaim_deadline_ms: 95_000,
+            exposure_bytes: 256 * 1024 * 1024,
+            drain_rate_bps: 1024 * 1024 * 1024,
+            watermarks: vec![
+                ShardWatermark {
+                    shard_id: 0,
+                    last_applied_sequence: 1001,
+                },
+                ShardWatermark {
+                    shard_id: 7,
+                    last_applied_sequence: 55_432,
+                },
+            ],
+        }),
+        WorkerMessage::LeaseRenewRequest(LeaseRenewRequest {
+            worker_id: 42,
+            current_lease_term: LeaseTerm(7),
+            draining: false,
+            drain_until_ms: 0,
+        }),
+        WorkerMessage::LeaseRenewResponse(LeaseRenewResponse {
+            worker_id: 42,
+            lease_term: LeaseTerm(8),
+            lease_duration_ms: 30_000,
+            fence_margin_ms: 5_000,
+            accepted: true,
+        }),
+        WorkerMessage::SnapshotRequest(SnapshotRequest {
+            leader_term: LeaderTerm(11),
+            lease_term: LeaseTerm(8),
+            job_id: JobId::new(2, 99),
+            epoch: PlacementEpoch(4),
+            mode: SnapshotMode::Stop,
+        }),
+        WorkerMessage::SnapshotResponse(SnapshotResponse {
+            job_id: JobId::new(2, 99),
+            epoch: PlacementEpoch(4),
+            status: SnapshotStatus::Committed,
+            manifest: BlobId::new(BlobTag::default(), [0x5A; 32]),
+            dirty_bytes: 16 * 1024 * 1024,
+            message: String::new(),
+        }),
+    ];
+
+    for (i, msg) in v2_worker_msgs.iter().enumerate() {
+        // v2 round-trip succeeds.
+        let frame = msg
+            .encode_frame_with_version(2, 500 + i as u64)
+            .expect("encode v2 worker message");
+        let (hdr, decoded) = WorkerMessage::decode_frame(&frame).expect("decode v2 worker message");
+        assert_eq!(hdr.version, 2);
+        assert_eq!(hdr.correlation_id, 500 + i as u64);
+        assert_eq!(&decoded, msg);
+
+        // Encoding with v1 is rejected cleanly.
+        assert_eq!(
+            msg.encode_frame_with_version(1, 500 + i as u64),
+            Err(WireError::UnsupportedVersion(1))
+        );
+        // Decoding a v2 msg_type tagged with header version 1 is rejected cleanly.
+        assert_eq!(
+            WorkerMessage::decode_payload(1, hdr.msg_type, &frame[FrameHeader::WIRE_LEN..]),
+            Err(WireError::UnsupportedVersion(1))
+        );
+    }
+
+    // WardenControlMessage v2 RenewLease / RenewLeaseAck round-trip and v1 rejection.
+    for (i, msg) in [
+        WardenControlMessage::RenewLease {
+            lease_deadline_ms: 45_000,
+        },
+        WardenControlMessage::RenewLeaseAck,
+    ]
+    .iter()
+    .enumerate()
+    {
+        let frame = msg
+            .encode_frame_with_version(2, 900 + i as u64)
+            .expect("encode v2 warden message");
+        let (hdr, decoded) =
+            WardenControlMessage::decode_frame(&frame).expect("decode v2 warden message");
+        assert_eq!(hdr.version, 2);
+        assert_eq!(&decoded, msg);
+        assert_eq!(
+            msg.encode_frame_with_version(1, 900 + i as u64),
+            Err(WireError::UnsupportedVersion(1))
+        );
+        assert_eq!(
+            WardenControlMessage::decode_payload(1, hdr.msg_type, &frame[FrameHeader::WIRE_LEN..]),
+            Err(WireError::UnsupportedVersion(1))
+        );
+    }
+
+    // Wire v1 messages continue to round-trip identically under version 1 (N - 1).
+    let v1_ready = WardenControlMessage::Ready
+        .encode_frame_with_version(1, 77)
+        .expect("encode v1 Ready");
+    let (hdr, decoded) = WardenControlMessage::decode_frame(&v1_ready).expect("decode v1 Ready");
+    assert_eq!(hdr.version, 1);
+    assert_eq!(decoded, WardenControlMessage::Ready);
 }

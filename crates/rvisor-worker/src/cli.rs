@@ -67,31 +67,34 @@ impl Personality {
                    --reclaimable                 Mark host as reclaimable (spot) capacity\n\
                    --reclaim-notice-ms <ms>      Reclaim warning budget in milliseconds (default: 0)\n\
                    --addr-file <path>            Write bound --listen address atomically to file\n\
+                   --region-id <u16>             Region identifier reported in telemetry (default: 0)\n\
+                   --az-id <u16>                 Availability-zone identifier reported in telemetry (default: 0)\n\
+                   --vpc-id <u32>                VPC identifier reported in telemetry (default: 0)\n\
+                   --imds-endpoint <url>         Optional IMDSv2 HTTP endpoint (e.g. http://169.254.169.254:80)\n\
+                   --imds-poll-interval-ms <ms>  IMDSv2 poll interval in milliseconds (default: 5000)\n\
+                   --warden-pool-size <n>        Pre-started idle warden pool size (default: 0)\n\
+                   --exposure-reserve-ms <ms>    Safety reserve subtracted from reclaim notice budget\n\
+                   --initial-drain-rate-bps <n>  Initial EWMA drain-rate seed in bytes/sec\n\
+                   --pass-interval-ms <ms>       Optional background pass snapshot interval (0 = disabled)\n\
                    -h, --help                    Print this help message and exit\n"
             }
             Self::Pager => {
                 "Usage: rvisor-worker-pager [OPTIONS]\n\
                    or: rvisor-worker --personality pager [OPTIONS]\n\n\
                  Per-machine blob cache daemon and shared-volume call relay.\n\
-                 Status: bundled personality stub (pending rvisor-worker-pager entrypoint).\n\n\
-                 Options:\n\
-                   -h, --help                    Print this help message and exit\n"
+                 Run with --help for full pager daemon options.\n"
             }
             Self::Switch => {
                 "Usage: rvisor-worker-switch [OPTIONS]\n\
                    or: rvisor-worker --personality switch [OPTIONS]\n\n\
                  Per-machine virtual switch, tunneling, egress rules, and name resolution.\n\
-                 Status: bundled personality stub (pending rvisor-worker-switch entrypoint).\n\n\
-                 Options:\n\
-                   -h, --help                    Print this help message and exit\n"
+                 Run with --help for full switch daemon options.\n"
             }
             Self::Gpuio => {
                 "Usage: rvisor-warden-gpuio [OPTIONS]\n\
                    or: rvisor-worker --personality gpuio [OPTIONS]\n\n\
                  Per-sandbox GPU device broker holding device descriptors across warden upgrades.\n\
-                 Status: bundled personality stub (pending rvisor-warden-gpuio entrypoint).\n\n\
-                 Options:\n\
-                   -h, --help                    Print this help message and exit\n"
+                 Run with --help for full gpuio broker options.\n"
             }
         }
     }
@@ -109,6 +112,15 @@ pub struct WorkerConfig {
     pub reclaimable: bool,
     pub reclaim_notice_ms: u32,
     pub addr_file: Option<PathBuf>,
+    pub region_id: u16,
+    pub az_id: u16,
+    pub vpc_id: u32,
+    pub imds_endpoint: Option<String>,
+    pub imds_poll_interval_ms: u64,
+    pub warden_pool_size: usize,
+    pub exposure_reserve_ms: Option<u64>,
+    pub initial_drain_rate_bps: Option<u64>,
+    pub pass_interval_ms: u64,
 }
 
 impl WorkerConfig {
@@ -140,9 +152,13 @@ impl WorkerConfig {
 
 /// Top-level action decided from command-line arguments.
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[allow(clippy::large_enum_variant)]
 pub enum CliAction {
     Help(Personality),
-    StubPersonality(Personality),
+    RunPersonality {
+        personality: Personality,
+        args: Vec<String>,
+    },
     RunWorker(WorkerConfig),
 }
 
@@ -157,9 +173,13 @@ where
     let mut rest = Vec::with_capacity(raw.len());
 
     let mut i = 0;
+    let mut after_double_dash = false;
     while i < raw.len() {
         let arg = &raw[i];
-        if arg == "--personality" {
+        if !after_double_dash && arg == "--" {
+            after_double_dash = true;
+            rest.push(arg.clone());
+        } else if !after_double_dash && arg == "--personality" {
             i += 1;
             let Some(val) = raw.get(i) else {
                 return Err("--personality requires a value (worker|pager|switch|gpuio)".into());
@@ -167,7 +187,7 @@ where
             personality = Personality::parse(val).ok_or_else(|| {
                 format!("unknown --personality `{val}` (expected worker, pager, switch, or gpuio)")
             })?;
-        } else if let Some(val) = arg.strip_prefix("--personality=") {
+        } else if !after_double_dash && let Some(val) = arg.strip_prefix("--personality=") {
             personality = Personality::parse(val).ok_or_else(|| {
                 format!("unknown --personality `{val}` (expected worker, pager, switch, or gpuio)")
             })?;
@@ -177,12 +197,15 @@ where
         i += 1;
     }
 
-    if rest.iter().any(|a| a == "-h" || a == "--help") {
-        return Ok(CliAction::Help(personality));
+    if personality != Personality::Worker {
+        return Ok(CliAction::RunPersonality {
+            personality,
+            args: rest,
+        });
     }
 
-    if personality != Personality::Worker {
-        return Ok(CliAction::StubPersonality(personality));
+    if rest.iter().any(|a| a == "-h" || a == "--help") {
+        return Ok(CliAction::Help(personality));
     }
 
     parse_worker_args(&rest).map(CliAction::RunWorker)
@@ -198,6 +221,15 @@ fn parse_worker_args(args: &[String]) -> Result<WorkerConfig, String> {
     let mut reclaimable = false;
     let mut reclaim_notice_ms: u32 = 0;
     let mut addr_file: Option<PathBuf> = None;
+    let mut region_id: u16 = 0;
+    let mut az_id: u16 = 0;
+    let mut vpc_id: u32 = 0;
+    let mut imds_endpoint: Option<String> = None;
+    let mut imds_poll_interval_ms: u64 = crate::imds::DEFAULT_IMDS_POLL_INTERVAL_MS;
+    let mut warden_pool_size: usize = 0;
+    let mut exposure_reserve_ms: Option<u64> = None;
+    let mut initial_drain_rate_bps: Option<u64> = None;
+    let mut pass_interval_ms: u64 = 0;
 
     let mut i = 0;
     while i < args.len() {
@@ -237,6 +269,62 @@ fn parse_worker_args(args: &[String]) -> Result<WorkerConfig, String> {
                     .map_err(|e| format!("invalid --reclaim-notice-ms value `{raw}`: {e}"))?;
             }
             "--addr-file" => addr_file = Some(PathBuf::from(next_val("--addr-file")?)),
+            "--region-id" => {
+                let raw = next_val("--region-id")?;
+                region_id = raw
+                    .parse::<u16>()
+                    .map_err(|e| format!("invalid --region-id value `{raw}`: {e}"))?;
+            }
+            "--az-id" => {
+                let raw = next_val("--az-id")?;
+                az_id = raw
+                    .parse::<u16>()
+                    .map_err(|e| format!("invalid --az-id value `{raw}`: {e}"))?;
+            }
+            "--vpc-id" => {
+                let raw = next_val("--vpc-id")?;
+                vpc_id = raw
+                    .parse::<u32>()
+                    .map_err(|e| format!("invalid --vpc-id value `{raw}`: {e}"))?;
+            }
+            "--imds-endpoint" => {
+                let raw = next_val("--imds-endpoint")?;
+                // Validate eagerly at CLI parse time so invalid URLs fail fast.
+                crate::imds::ImdsEndpoint::parse(&raw)?;
+                imds_endpoint = Some(raw);
+            }
+            "--imds-poll-interval-ms" => {
+                let raw = next_val("--imds-poll-interval-ms")?;
+                imds_poll_interval_ms = raw
+                    .parse::<u64>()
+                    .map_err(|e| format!("invalid --imds-poll-interval-ms value `{raw}`: {e}"))?;
+            }
+            "--warden-pool-size" => {
+                let raw = next_val("--warden-pool-size")?;
+                warden_pool_size = raw
+                    .parse::<usize>()
+                    .map_err(|e| format!("invalid --warden-pool-size value `{raw}`: {e}"))?;
+            }
+            "--exposure-reserve-ms" => {
+                let raw = next_val("--exposure-reserve-ms")?;
+                let parsed = raw
+                    .parse::<u64>()
+                    .map_err(|e| format!("invalid --exposure-reserve-ms value `{raw}`: {e}"))?;
+                exposure_reserve_ms = Some(parsed);
+            }
+            "--initial-drain-rate-bps" => {
+                let raw = next_val("--initial-drain-rate-bps")?;
+                let parsed = raw
+                    .parse::<u64>()
+                    .map_err(|e| format!("invalid --initial-drain-rate-bps value `{raw}`: {e}"))?;
+                initial_drain_rate_bps = Some(parsed);
+            }
+            "--pass-interval-ms" => {
+                let raw = next_val("--pass-interval-ms")?;
+                pass_interval_ms = raw
+                    .parse::<u64>()
+                    .map_err(|e| format!("invalid --pass-interval-ms value `{raw}`: {e}"))?;
+            }
             other => return Err(format!("unknown option `{other}` (run with --help)")),
         }
         i += 1;
@@ -259,6 +347,15 @@ fn parse_worker_args(args: &[String]) -> Result<WorkerConfig, String> {
         reclaimable,
         reclaim_notice_ms,
         addr_file,
+        region_id,
+        az_id,
+        vpc_id,
+        imds_endpoint,
+        imds_poll_interval_ms,
+        warden_pool_size,
+        exposure_reserve_ms,
+        initial_drain_rate_bps,
+        pass_interval_ms,
     })
 }
 
@@ -271,13 +368,24 @@ pub fn main_entry() -> i32 {
             print!("{}", personality.usage());
             0
         }
-        Ok(CliAction::StubPersonality(personality)) => {
-            eprintln!(
-                "rvisor-worker: personality `{}` is not yet implemented (pending crate entrypoint)",
-                personality.name()
-            );
-            1
-        }
+        Ok(CliAction::RunPersonality { personality, args }) => match personality {
+            Personality::Pager => match rvisor_worker_pager::run_pager_main(&args) {
+                Ok(()) => 0,
+                Err(err) => {
+                    eprintln!("rvisor-worker-pager: {err}");
+                    1
+                }
+            },
+            Personality::Switch => match rvisor_worker_switch::run_cli(&args) {
+                Ok(()) => 0,
+                Err(err) => {
+                    eprintln!("rvisor-worker-switch: {err}");
+                    1
+                }
+            },
+            Personality::Gpuio => rvisor_warden_gpuio::run_broker_cli(&args),
+            Personality::Worker => unreachable!("RunPersonality is only produced for non-worker"),
+        },
         Ok(CliAction::RunWorker(config)) => match crate::worker::run(config) {
             Ok(()) => 0,
             Err(err) => {
@@ -323,10 +431,29 @@ mod tests {
             ["--personality", "switch", "--help"],
         )
         .unwrap();
-        assert_eq!(act, CliAction::Help(Personality::Switch));
+        assert_eq!(
+            act,
+            CliAction::RunPersonality {
+                personality: Personality::Switch,
+                args: vec!["--help".into()],
+            }
+        );
 
-        let stub = parse_args("rvisor-worker", ["--personality=gpuio"]).unwrap();
-        assert_eq!(stub, CliAction::StubPersonality(Personality::Gpuio));
+        let gpu = parse_args(
+            "rvisor-worker",
+            ["--personality=gpuio", "--socket", "/tmp/g.sock"],
+        )
+        .unwrap();
+        assert_eq!(
+            gpu,
+            CliAction::RunPersonality {
+                personality: Personality::Gpuio,
+                args: vec!["--socket".into(), "/tmp/g.sock".into()],
+            }
+        );
+
+        let worker_help = parse_args("rvisor-worker", ["--help"]).unwrap();
+        assert_eq!(worker_help, CliAction::Help(Personality::Worker));
     }
 
     #[test]
@@ -365,6 +492,74 @@ mod tests {
                 reclaimable: true,
                 reclaim_notice_ms: 120_000,
                 addr_file: Some(PathBuf::from("/tmp/w.addr")),
+                region_id: 0,
+                az_id: 0,
+                vpc_id: 0,
+                imds_endpoint: None,
+                imds_poll_interval_ms: crate::imds::DEFAULT_IMDS_POLL_INTERVAL_MS,
+                warden_pool_size: 0,
+                exposure_reserve_ms: None,
+                initial_drain_rate_bps: None,
+                pass_interval_ms: 0,
+            })
+        );
+    }
+
+    #[test]
+    fn parse_worker_m5_scale_cli_flags() {
+        let act = parse_args(
+            "rvisor-worker",
+            [
+                "--control-plane",
+                "127.0.0.1:7000",
+                "--listen",
+                "127.0.0.1:0",
+                "--blob-dir",
+                "/tmp/b",
+                "--journal-dir",
+                "/tmp/j",
+                "--region-id",
+                "3",
+                "--az-id",
+                "11",
+                "--vpc-id",
+                "4242",
+                "--imds-endpoint",
+                "http://127.0.0.1:18169",
+                "--imds-poll-interval-ms",
+                "250",
+                "--warden-pool-size",
+                "4",
+                "--exposure-reserve-ms",
+                "5000",
+                "--initial-drain-rate-bps",
+                "52428800",
+                "--pass-interval-ms",
+                "10000",
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            act,
+            CliAction::RunWorker(WorkerConfig {
+                control_plane: "127.0.0.1:7000".into(),
+                listen: "127.0.0.1:0".into(),
+                blob_dir: PathBuf::from("/tmp/b"),
+                journal_dir: PathBuf::from("/tmp/j"),
+                warden_bin: None,
+                identity: None,
+                reclaimable: false,
+                reclaim_notice_ms: 0,
+                addr_file: None,
+                region_id: 3,
+                az_id: 11,
+                vpc_id: 4242,
+                imds_endpoint: Some("http://127.0.0.1:18169".into()),
+                imds_poll_interval_ms: 250,
+                warden_pool_size: 4,
+                exposure_reserve_ms: Some(5_000),
+                initial_drain_rate_bps: Some(52_428_800),
+                pass_interval_ms: 10_000,
             })
         );
     }

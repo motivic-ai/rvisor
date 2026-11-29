@@ -200,7 +200,7 @@ fn ranges_overlap(a: GuestRange, b: GuestRange) -> bool {
 }
 
 fn extents_overlap(a: ExtentRun, b: ExtentRun) -> bool {
-    if a.backing != b.backing || a.len == 0 || b.len == 0 {
+    if a.region != b.region || a.len == 0 || b.len == 0 {
         return false;
     }
     let (Some(a_end), Some(b_end)) = (a.offset.checked_add(a.len), b.offset.checked_add(b.len))
@@ -473,7 +473,7 @@ impl PinnedExtentTracker {
 pub struct InMemoryExtentBacking {
     next_backing_id: u64,
     extents: BTreeMap<u64, MockExtentData>,
-    /// Mapping from `(AddressSpaceId, guest_start)` to `BackingId.0`.
+    /// Mapping from `(AddressSpaceId, guest_start)` to `RegionId.0`.
     va_map: BTreeMap<(AddressSpaceId, u64), ExtentRun>,
 }
 
@@ -503,7 +503,7 @@ impl InMemoryExtentBacking {
         let id = self.next_backing_id;
         self.next_backing_id += 1;
         let run = ExtentRun {
-            backing: rvisor_kernel_core::BackingId(id),
+            region: rvisor_kernel_core::RegionId(id),
             offset: 0,
             len: initial.len() as u64,
         };
@@ -542,7 +542,7 @@ impl InMemoryExtentBacking {
         let id = self.next_backing_id;
         self.next_backing_id += 1;
         let run = ExtentRun {
-            backing: rvisor_kernel_core::BackingId(id),
+            region: rvisor_kernel_core::RegionId(id),
             offset: sub_offset,
             len: guest_range.len,
         };
@@ -567,7 +567,7 @@ impl InMemoryExtentBacking {
     ) -> Result<(), PinnedError> {
         let entry = self
             .extents
-            .get_mut(&extent.backing.0)
+            .get_mut(&extent.region.0)
             .ok_or_else(|| PinnedError::BackingError("unknown extent backing".into()))?;
         let rel_end = offset
             .checked_add(data.len())
@@ -622,7 +622,7 @@ impl InMemoryExtentBacking {
 
     /// Read the current raw bytes stored in the slice covered by `extent`.
     pub fn extent_bytes(&self, extent: ExtentRun) -> Option<&[u8]> {
-        let entry = self.extents.get(&extent.backing.0)?;
+        let entry = self.extents.get(&extent.region.0)?;
         let start = usize::try_from(extent.offset).ok()?;
         let len = usize::try_from(extent.len).ok()?;
         let end = start.checked_add(len)?;
@@ -632,9 +632,7 @@ impl InMemoryExtentBacking {
 
 impl ExtentMemoryOps for InMemoryExtentBacking {
     fn is_extent_shared(&self, extent: ExtentRun) -> bool {
-        self.extents
-            .get(&extent.backing.0)
-            .is_some_and(|e| e.shared)
+        self.extents.get(&extent.region.0).is_some_and(|e| e.shared)
     }
 
     fn break_sharing(
@@ -646,7 +644,7 @@ impl ExtentMemoryOps for InMemoryExtentBacking {
         let slice = {
             let orig = self
                 .extents
-                .get(&extent.backing.0)
+                .get(&extent.region.0)
                 .ok_or_else(|| PinnedError::BackingError("unknown extent backing".into()))?;
             let start = usize::try_from(extent.offset)
                 .map_err(|_| PinnedError::BackingError("offset overflow".into()))?;
@@ -665,7 +663,7 @@ impl ExtentMemoryOps for InMemoryExtentBacking {
         let new_id = self.next_backing_id;
         self.next_backing_id += 1;
         let new_run = ExtentRun {
-            backing: rvisor_kernel_core::BackingId(new_id),
+            region: rvisor_kernel_core::RegionId(new_id),
             offset: 0,
             len: extent.len,
         };
@@ -683,7 +681,7 @@ impl ExtentMemoryOps for InMemoryExtentBacking {
     fn read_extent(&self, extent: ExtentRun, out: &mut [u8]) -> Result<(), PinnedError> {
         let entry = self
             .extents
-            .get(&extent.backing.0)
+            .get(&extent.region.0)
             .ok_or_else(|| PinnedError::BackingError("unknown extent backing".into()))?;
         let start = usize::try_from(extent.offset)
             .map_err(|_| PinnedError::BackingError("offset overflow".into()))?;

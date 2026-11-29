@@ -24,20 +24,39 @@
 //!     events survive intact.
 //!   - The broker exits cleanly and closes all host descriptors as soon as the last attached
 //!     warden (`Active` or `Standby`) detaches or disconnects abruptly.
+//!
+//! ## Platform Support
+//!
+//! The broker runtime (`arena`, `client`, `poll`, `ring`, `server`, and the `sys`/`uds`
+//! backends) relies on Linux-specific primitives (`memfd_create` with seals, `MAP_FIXED_NOREPLACE`,
+//! cross-process `SYS_futex`, `eventfd`, `epoll`, `MSG_CMSG_CLOEXEC`) and is compiled only on
+//! `target_os = "linux"`. On other platforms (such as macOS development hosts), the wire
+//! [`protocol`], [`error`], [`BrokerConfig`], and [`cli`] modules still compile so workspace
+//! checks succeed, while [`run_broker`] returns `ENOSYS` and [`run_broker_cli`] exits with status
+//! `1` after CLI parsing.
 
+#[cfg(target_os = "linux")]
 pub mod arena;
 pub mod cli;
+#[cfg(target_os = "linux")]
 pub mod client;
 pub mod error;
+#[cfg(target_os = "linux")]
 pub mod poll;
 pub mod protocol;
+#[cfg(target_os = "linux")]
 pub mod ring;
+#[cfg(target_os = "linux")]
 pub mod server;
+#[cfg(target_os = "linux")]
 mod sys;
+#[cfg(target_os = "linux")]
 mod uds;
 
+#[cfg(target_os = "linux")]
 pub use arena::{ARENA_SLOT_ALIGN, ArenaLease, MIN_ARENA_SIZE, SharedArena};
-pub use cli::{CliOptions, USAGE, parse_cli_args, run_broker, run_broker_cli};
+pub use cli::{BrokerConfig, CliOptions, USAGE, parse_cli_args, run_broker, run_broker_cli};
+#[cfg(target_os = "linux")]
 pub use client::BrokerClient;
 pub use error::{BrokerError, BrokerErrorCode, Result};
 pub use protocol::{
@@ -47,7 +66,7 @@ pub use protocol::{
     MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION, PollLatchResult, Request, Response,
     TransientMapInfo, TransientMappingId, WardenRole, is_supported_version, negotiate_version,
 };
+#[cfg(target_os = "linux")]
 pub use ring::{IOCTL_RING_CAPACITY, IoctlJobRequest, IoctlRing};
-pub use server::{
-    BrokerConfig, BrokerServer, BrokerShutdownHandle, IoctlExecutor, RealIoctlExecutor,
-};
+#[cfg(target_os = "linux")]
+pub use server::{BrokerServer, BrokerShutdownHandle, IoctlExecutor, RealIoctlExecutor};
