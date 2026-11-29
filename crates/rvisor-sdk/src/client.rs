@@ -1,25 +1,36 @@
 use std::thread;
 use std::time::{Duration, Instant};
 
-use rvisor_protocol::JobId;
+use rvisor_protocol::{CreateMode, JobId};
+use rvisor_rpc::edge::{
+    self, ExecStreamChunk, ExecStreamRequest, GetSandboxRequest, ListSandboxesRequest,
+    METHOD_CREATE_SANDBOX, METHOD_GET_SANDBOX, METHOD_LIST_SANDBOXES, METHOD_TERMINATE_SANDBOX,
+    SandboxRecord, TerminateSandboxRequest,
+};
 
+use crate::console::{AttachOptions, CONSOLE_PROTOCOL, ConsoleSession, SandboxOutput};
 use crate::error::{Error, Result};
 use crate::http::{HttpResponse, HttpTransport, ParsedBaseUrl};
 use crate::json::{JsonObject, JsonValue, parse_json};
+use crate::rpc::{
+    RpcSettings, RpcTransport, info_from_create, info_from_record, is_rpc_url, proto_error,
+    terminate_outcome, to_rpc_preemption, to_rpc_tier,
+};
 use crate::types::{
     AliasBinding, AliasListResponse, ApiKeyMetadata, CreateSandboxRequest, CreateTenantRequest,
     CustomDomainRecord, DeleteAliasResponse, DeleteIngressRouteResponse, ENV_API_KEY, ENV_API_URL,
-    ENV_GATEWAY_URL, ENV_PLATFORM_GATEWAY_URL, ExecRequest, ExecResponse, ForkRequest,
-    FrontendQuotasResponse, FrontendSandboxResponse, FrontendSandboxesResponse,
-    FrontendWorkersResponse, HealthResponse, IngressLookupResponse, IngressRouteRecord,
-    IssuedApiKey, SandboxInfo, SnapshotRequest, SnapshotResponse, TenantQuotaSnapshot,
-    TenantRecord, TerminateOutcome, TerminateResponse, UpsertIngressRouteRequest, WaitOptions,
-    WorkerInfo, encode_hex, format_job_id, generate_request_id, parse_kv_lines,
-    validate_path_segment,
+    ENV_GATEWAY_URL, ENV_PLATFORM_GATEWAY_URL, ENV_RPC_CA_CERT, ENV_RPC_SERVER_NAME, ENV_RPC_URL,
+    ExecRequest, ExecResponse, ForkRequest, FrontendQuotasResponse, FrontendSandboxResponse,
+    FrontendSandboxesResponse, FrontendWorkersResponse, HealthResponse, IngressLookupResponse,
+    IngressRouteRecord, IssuedApiKey, SandboxInfo, SnapshotRequest, SnapshotResponse,
+    TenantQuotaSnapshot, TenantRecord, TerminateOutcome, TerminateResponse,
+    UpsertIngressRouteRequest, WaitOptions, WorkerInfo, encode_hex, format_job_id,
+    generate_request_id, parse_kv_lines, validate_path_segment,
 };
 
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const DEFAULT_TERMINATE_GRACE_MS: u32 = 5_000;
 
 /// Resolve the API base URL from an environment lookup function using canonical Issue #4 precedence:
 /// `RVISOR_API_URL`, then `RVISOR_GATEWAY_URL`, then `RVISOR_PLATFORM_GATEWAY_URL`.
@@ -39,18 +50,20 @@ where
 }
 
 /// Resolve the optional API key from an environment lookup function (`RVISOR_API_KEY`).
-pub fn resolve_api_key_with<F>(mut get_var: F) -> Option<String>
+pub fn resolve_api_key_with<F>(get_var: F) -> Option<String>
 where
     F: FnMut(&str) -> Option<String>,
 {
-    get_var(ENV_API_KEY).and_then(|val| {
-        let trimmed = val.trim();
-        if trimmed.is_empty() {
-            None
-        } else {
-            Some(trimmed.to_owned())
-        }
-    })
+    env_nonempty(get_var, ENV_API_KEY)
+}
+
+fn env_nonempty<F>(mut get_var: F, key: &str) -> Option<String>
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    get_var(key)
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
 }
 
 /// Resolve the API base URL from the current process environment.
@@ -71,6 +84,13 @@ pub struct ClientConfig {
     pub connect_timeout: Duration,
     pub request_timeout: Duration,
     pub keep_alive: bool,
+    /// `rvrp://` / `rvrps://` endpoint for create/get/list/terminate (`None`: HTTP only, unless
+    /// `base_url` itself uses an `rvrp` scheme).
+    pub rpc_url: Option<String>,
+    /// PEM CA certificate file trusted for `rvrps://`.
+    pub rpc_ca_cert: Option<String>,
+    /// TLS server name for `rvrps://` (defaults to the URL host).
+    pub rpc_server_name: Option<String>,
 }
 
 impl ClientConfig {
@@ -82,12 +102,16 @@ impl ClientConfig {
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             keep_alive: true,
+            rpc_url: None,
+            rpc_ca_cert: None,
+            rpc_server_name: None,
         }
     }
 
     /// Construct configuration from canonical environment variables:
-    /// `RVISOR_API_URL` (fallback `RVISOR_GATEWAY_URL`, `RVISOR_PLATFORM_GATEWAY_URL`)
-    /// and optional `RVISOR_API_KEY`.
+    /// `RVISOR_API_URL` (fallback `RVISOR_GATEWAY_URL`, `RVISOR_PLATFORM_GATEWAY_URL`),
+    /// optional `RVISOR_API_KEY`, and optional `RVISOR_RPC_URL` (+ `RVISOR_RPC_CA_CERT`,
+    /// `RVISOR_RPC_SERVER_NAME`).
     pub fn from_env() -> Result<Self> {
         Self::from_env_with(|k| std::env::var(k).ok(), None, None)
     }
@@ -101,6 +125,9 @@ impl ClientConfig {
     }
 
     /// Construct configuration from a custom env lookup function (deterministic for tests).
+    ///
+    /// An explicit `url_override` replaces both `RVISOR_API_URL` and `RVISOR_RPC_URL` (use an
+    /// `rvrp://` override to talk RVRP only). Without an API URL, `RVISOR_RPC_URL` alone suffices.
     pub fn from_env_with<F>(
         mut get_var: F,
         url_override: Option<&str>,
@@ -109,13 +136,20 @@ impl ClientConfig {
     where
         F: FnMut(&str) -> Option<String>,
     {
-        let base_url = match url_override.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(u) => u.to_owned(),
-            None => resolve_api_url_with(&mut get_var).ok_or_else(|| {
-                Error::InvalidConfig(format!(
-                    "API URL not configured; set {ENV_API_URL} (or {ENV_GATEWAY_URL} / {ENV_PLATFORM_GATEWAY_URL}) or pass --url"
-                ))
-            })?,
+        let (base_url, rpc_url) = match url_override.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(u) => (u.to_owned(), None),
+            None => {
+                let rpc = env_nonempty(&mut get_var, ENV_RPC_URL);
+                match (resolve_api_url_with(&mut get_var), rpc) {
+                    (Some(api), rpc) => (api, rpc),
+                    (None, Some(rpc)) => (rpc, None),
+                    (None, None) => {
+                        return Err(Error::InvalidConfig(format!(
+                            "API URL not configured; set {ENV_API_URL} (or {ENV_GATEWAY_URL} / {ENV_PLATFORM_GATEWAY_URL}, or {ENV_RPC_URL}) or pass --url"
+                        )));
+                    }
+                }
+            }
         };
         let api_key = match api_key_override.map(str::trim).filter(|s| !s.is_empty()) {
             Some(k) => Some(k.to_owned()),
@@ -127,6 +161,9 @@ impl ClientConfig {
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             keep_alive: true,
+            rpc_url,
+            rpc_ca_cert: env_nonempty(&mut get_var, ENV_RPC_CA_CERT),
+            rpc_server_name: env_nonempty(&mut get_var, ENV_RPC_SERVER_NAME),
         })
     }
 
@@ -155,25 +192,65 @@ impl ClientConfig {
         self.keep_alive = keep_alive;
         self
     }
+
+    /// Route sandbox lifecycle calls over `RVRP` at `rpc_url` (`rvrp://` or `rvrps://`).
+    pub fn with_rpc_url(mut self, rpc_url: impl Into<String>) -> Self {
+        self.rpc_url = Some(rpc_url.into());
+        self
+    }
+
+    /// Trust the PEM CA certificate at `path` for `rvrps://`.
+    pub fn with_rpc_ca_cert(mut self, path: impl Into<String>) -> Self {
+        self.rpc_ca_cert = Some(path.into());
+        self
+    }
+
+    /// Override the TLS server name for `rvrps://`.
+    pub fn with_rpc_server_name(mut self, name: impl Into<String>) -> Self {
+        self.rpc_server_name = Some(name.into());
+        self
+    }
 }
 
-/// Typed synchronous HTTP/1.1 client for the rvisor HTTP API v1.
+/// Typed synchronous client for the rvisor API: `RVRP` for the sandbox lifecycle when
+/// configured, HTTP/1.1 for everything else.
 pub struct Client {
-    transport: HttpTransport,
+    http: Option<HttpTransport>,
+    rpc: Option<RpcTransport>,
 }
 
 impl Client {
     /// Create a new client from explicit [`ClientConfig`].
     pub fn new(config: ClientConfig) -> Result<Self> {
-        let parsed = ParsedBaseUrl::parse(&config.base_url)?;
-        let transport = HttpTransport::new(
-            parsed,
-            config.api_key,
-            config.connect_timeout,
-            config.request_timeout,
-            config.keep_alive,
-        )?;
-        Ok(Self { transport })
+        let (http_url, rpc_url) = if is_rpc_url(&config.base_url) {
+            (None, Some(config.base_url.as_str()))
+        } else {
+            (Some(config.base_url.as_str()), config.rpc_url.as_deref())
+        };
+        let rpc = rpc_url
+            .map(|url| {
+                RpcTransport::new(&RpcSettings {
+                    url,
+                    ca_cert_path: config.rpc_ca_cert.as_deref(),
+                    server_name: config.rpc_server_name.as_deref(),
+                    api_key: config.api_key.as_deref(),
+                    connect_timeout: config.connect_timeout,
+                    request_timeout: config.request_timeout,
+                })
+            })
+            .transpose()?;
+        let http = http_url
+            .map(|url| {
+                HttpTransport::new(
+                    ParsedBaseUrl::parse(url)?,
+                    config.api_key.clone(),
+                    config.connect_timeout,
+                    config.request_timeout,
+                    config.keep_alive,
+                )
+            })
+            .transpose()?;
+        Ok(Self { http, rpc })
     }
 
     /// Create a new client using canonical environment variables.
@@ -186,15 +263,63 @@ impl Client {
         Self::new(ClientConfig::new(base_url))
     }
 
-    /// Return the normalized base URL configured on this client.
+    /// Return the normalized base URL configured on this client (the RVRP URL when RPC-only).
     pub fn base_url(&self) -> &str {
-        self.transport.base_url()
+        match (&self.http, &self.rpc) {
+            (Some(h), _) => h.base_url(),
+            (None, Some(r)) => r.url(),
+            (None, None) => "",
+        }
+    }
+
+    /// The `rvrp://` / `rvrps://` URL serving sandbox lifecycle calls, if any.
+    pub fn rpc_url(&self) -> Option<&str> {
+        self.rpc.as_ref().map(RpcTransport::url)
+    }
+
+    fn http(&self) -> Result<&HttpTransport> {
+        self.http.as_ref().ok_or_else(|| {
+            Error::InvalidConfig(format!(
+                "this call needs an HTTP API URL ({ENV_API_URL}); the client only has RVRP endpoint `{}`",
+                self.base_url()
+            ))
+        })
+    }
+
+    fn rpc(&self) -> Result<&RpcTransport> {
+        self.rpc.as_ref().ok_or_else(|| {
+            Error::InvalidConfig(format!(
+                "this call needs an RVRP endpoint ({ENV_RPC_URL} or an `rvrp://` URL)"
+            ))
+        })
+    }
+
+    /// Send an `RVRP` keepalive `PING` and return the round-trip time.
+    pub fn ping(&self) -> Result<Duration> {
+        self.rpc()?.ping()
+    }
+
+    /// Run one `RVRP` `StreamExec` request against `id` and collect every output chunk.
+    pub fn stream_exec(
+        &self,
+        id: JobId,
+        mut req: ExecStreamRequest,
+    ) -> Result<Vec<ExecStreamChunk>> {
+        req.job_shard = id.shard;
+        req.job_seq = id.sequence;
+        self.rpc()?.stream_exec(&req)
     }
 
     /// `GET /healthz`
     pub fn health(&self) -> Result<HealthResponse> {
+        if self.http.is_none() {
+            self.ping()?;
+            return Ok(HealthResponse {
+                status: "ok".to_owned(),
+            });
+        }
         let path = "/healthz";
-        let resp = self.transport.request("GET", path, &[], None)?;
+        let resp = self.http()?.request("GET", path, &[], None)?;
         ensure_success(path, &resp, &[200])?;
         let text = resp.body_str()?.trim();
         if text.starts_with('{') {
@@ -222,6 +347,26 @@ impl Client {
     /// sending it both in the JSON payload and as the `Idempotency-Key` header.
     pub fn create_sandbox(&self, req: &CreateSandboxRequest) -> Result<SandboxInfo> {
         let request_id = req.request_id.unwrap_or_else(generate_request_id);
+        if let Some(rpc) = &self.rpc
+            && let Some(tier) = to_rpc_tier(req.tier)
+            && rpc_can_create(req)
+        {
+            let body = edge::CreateSandboxRequest {
+                request_id,
+                spec_digest: req.spec_digest.unwrap_or_default(),
+                image_digest: req.image_digest.unwrap_or_default(),
+                tier,
+                preemption: to_rpc_preemption(req.preemption_outcome),
+                wait_ready: req.wait_ready.unwrap_or(false),
+                cpu_millis: req.cpu_millis.unwrap_or(0),
+                memory_mib: req.memory_mib.unwrap_or(0),
+                name: String::new(),
+            }
+            .encode();
+            let raw = rpc.call(METHOD_CREATE_SANDBOX, &body, "CreateSandbox")?;
+            let resp = edge::CreateSandboxResponse::decode(&raw).map_err(proto_error)?;
+            return Ok(info_from_create(&resp, req.tier, req.preemption_outcome));
+        }
         let idempotency_key = encode_hex(&request_id);
         let payload = req.to_json_value(request_id)?.to_json_string();
         let path = if req.wait_ready == Some(false) {
@@ -234,7 +379,7 @@ impl Client {
             ("Idempotency-Key", idempotency_key.as_str()),
         ];
         let resp = self
-            .transport
+            .http()?
             .request("POST", path, &headers, Some(payload.as_bytes()))?;
         ensure_success(path, &resp, &[200, 201])?;
         parse_sandbox_response(&resp)
@@ -242,8 +387,18 @@ impl Client {
 
     /// `GET /v1/sandboxes/<shard>:<sequence>`
     pub fn get_sandbox(&self, id: JobId) -> Result<SandboxInfo> {
+        if let Some(rpc) = &self.rpc {
+            let body = GetSandboxRequest {
+                job_shard: id.shard,
+                job_seq: id.sequence,
+            }
+            .encode();
+            let raw = rpc.call(METHOD_GET_SANDBOX, &body, "GetSandbox")?;
+            let rec = SandboxRecord::decode(&raw).map_err(proto_error)?;
+            return Ok(info_from_record(&rec));
+        }
         let path = format!("/v1/sandboxes/{}", format_job_id(id));
-        let resp = self.transport.request("GET", &path, &[], None)?;
+        let resp = self.http()?.request("GET", &path, &[], None)?;
         ensure_success(&path, &resp, &[200])?;
         parse_sandbox_response(&resp)
     }
@@ -252,8 +407,14 @@ impl Client {
     ///
     /// Accepts both `{"sandboxes":[...]}` and bare JSON array `[...]`.
     pub fn list_sandboxes(&self) -> Result<Vec<SandboxInfo>> {
+        if let Some(rpc) = &self.rpc {
+            let body = ListSandboxesRequest { limit: 0 }.encode();
+            let raw = rpc.call(METHOD_LIST_SANDBOXES, &body, "ListSandboxes")?;
+            let resp = edge::ListSandboxesResponse::decode(&raw).map_err(proto_error)?;
+            return Ok(resp.sandboxes.iter().map(info_from_record).collect());
+        }
         let path = "/v1/sandboxes";
-        let resp = self.transport.request("GET", path, &[], None)?;
+        let resp = self.http()?.request("GET", path, &[], None)?;
         ensure_success(path, &resp, &[200])?;
         let text = resp.body_str()?.trim();
         if text.is_empty() {
@@ -282,7 +443,7 @@ impl Client {
     /// Accepts both `{"workers":[...]}` and bare JSON array `[...]`.
     pub fn list_workers(&self) -> Result<Vec<WorkerInfo>> {
         let path = "/v1/workers";
-        let resp = self.transport.request("GET", path, &[], None)?;
+        let resp = self.http()?.request("GET", path, &[], None)?;
         ensure_success(path, &resp, &[200])?;
         let text = resp.body_str()?.trim();
         if text.is_empty() {
@@ -308,6 +469,22 @@ impl Client {
 
     /// `POST /v1/sandboxes/<shard>:<sequence>/terminate`
     pub fn terminate_sandbox(&self, id: JobId, grace_ms: Option<u64>) -> Result<TerminateResponse> {
+        if let Some(rpc) = &self.rpc {
+            let body = TerminateSandboxRequest {
+                job_shard: id.shard,
+                job_seq: id.sequence,
+                grace_ms: grace_ms.map_or(DEFAULT_TERMINATE_GRACE_MS, |ms| {
+                    u32::try_from(ms).unwrap_or(u32::MAX)
+                }),
+            }
+            .encode();
+            let raw = rpc.call(METHOD_TERMINATE_SANDBOX, &body, "TerminateSandbox")?;
+            let resp = edge::TerminateSandboxResponse::decode(&raw).map_err(proto_error)?;
+            return Ok(TerminateResponse {
+                job_id: id,
+                status: terminate_outcome(resp.status),
+            });
+        }
         let path = format!("/v1/sandboxes/{}/terminate", format_job_id(id));
         let payload = match grace_ms {
             Some(ms) => {
@@ -319,7 +496,7 @@ impl Client {
         };
         let headers = [("Content-Type", "application/json")];
         let resp = self
-            .transport
+            .http()?
             .request("POST", &path, &headers, Some(payload.as_bytes()))?;
         ensure_success(&path, &resp, &[200])?;
         let text = resp.body_str()?.trim();
@@ -340,6 +517,45 @@ impl Client {
                 .unwrap_or(TerminateOutcome::Delivered);
             Ok(TerminateResponse { job_id: id, status })
         }
+    }
+
+    /// `GET /v1/sandboxes/<shard>:<sequence>/attach`, upgraded to `rvisor-console/1`.
+    ///
+    /// The session owns its own connection. A sandbox without a console or not yet placed
+    /// answers `409`; a server without the route answers `404` or `501`.
+    pub fn attach_console(&self, id: JobId, options: &AttachOptions) -> Result<ConsoleSession> {
+        let path = format!(
+            "/v1/sandboxes/{}/attach?offset={}&kill_on_close={}",
+            format_job_id(id),
+            options.offset,
+            u8::from(options.kill_on_close)
+        );
+        match self.http()?.upgrade(&path, CONSOLE_PROTOCOL)? {
+            Ok(reader) => ConsoleSession::new(reader),
+            Err(resp) => {
+                ensure_success(&path, &resp, &[])?;
+                Err(Error::Protocol(format!(
+                    "HTTP {} instead of switching protocols",
+                    resp.status
+                )))
+            }
+        }
+    }
+
+    /// `GET /v1/sandboxes/<shard>:<sequence>/output?offset=<n>`: what the sandbox wrote, from
+    /// `offset`, while it runs and after it exits for as long as the worker remembers it.
+    pub fn sandbox_output(&self, id: JobId, offset: u64) -> Result<SandboxOutput> {
+        let path = format!("/v1/sandboxes/{}/output?offset={offset}", format_job_id(id));
+        let resp = self.http()?.request("GET", &path, &[], None)?;
+        ensure_success(&path, &resp, &[200])?;
+        let header_u64 = |name: &str| resp.header(name).and_then(|v| v.trim().parse::<u64>().ok());
+        let offset = header_u64("x-rvisor-output-offset").unwrap_or(offset);
+        let next = header_u64("x-rvisor-output-next").unwrap_or(offset + resp.body.len() as u64);
+        Ok(SandboxOutput {
+            offset,
+            next,
+            data: resp.body,
+        })
     }
 
     /// Poll `GET /v1/sandboxes/<id>` until the sandbox reports a terminal exit state
@@ -380,7 +596,7 @@ impl Client {
         let payload = req.to_json_value()?.to_json_string();
         let headers = [("Content-Type", "application/json")];
         let resp = self
-            .transport
+            .http()?
             .request("POST", &path, &headers, Some(payload.as_bytes()))?;
         ensure_success(&path, &resp, &[200])?;
         let val = parse_json(resp.body_str()?.trim())?;
@@ -393,7 +609,7 @@ impl Client {
         let payload = req.to_json_value().to_json_string();
         let headers = [("Content-Type", "application/json")];
         let resp = self
-            .transport
+            .http()?
             .request("POST", &path, &headers, Some(payload.as_bytes()))?;
         ensure_success(&path, &resp, &[200, 201])?;
         let val = parse_json(resp.body_str()?.trim())?;
@@ -411,7 +627,7 @@ impl Client {
             ("Idempotency-Key", idempotency_key.as_str()),
         ];
         let resp = self
-            .transport
+            .http()?
             .request("POST", &path, &headers, Some(payload.as_bytes()))?;
         ensure_success(&path, &resp, &[200, 201])?;
         parse_sandbox_response(&resp)
@@ -420,7 +636,7 @@ impl Client {
     /// `GET /v1/frontend/sandboxes` — read-only JSON display summary of sandboxes (Issue #98 / M5).
     pub fn frontend_sandboxes(&self) -> Result<FrontendSandboxesResponse> {
         let path = "/v1/frontend/sandboxes";
-        let resp = self.transport.request("GET", path, &[], None)?;
+        let resp = self.http()?.request("GET", path, &[], None)?;
         ensure_success(path, &resp, &[200])?;
         let val = parse_json(resp.body_str()?.trim())?;
         FrontendSandboxesResponse::from_json_value(&val)
@@ -429,7 +645,7 @@ impl Client {
     /// `GET /v1/frontend/sandboxes/<shard>:<sequence>` — read-only JSON display view of one sandbox.
     pub fn frontend_sandbox(&self, id: JobId) -> Result<FrontendSandboxResponse> {
         let path = format!("/v1/frontend/sandboxes/{}", format_job_id(id));
-        let resp = self.transport.request("GET", &path, &[], None)?;
+        let resp = self.http()?.request("GET", &path, &[], None)?;
         ensure_success(&path, &resp, &[200])?;
         let val = parse_json(resp.body_str()?.trim())?;
         FrontendSandboxResponse::from_json_value(&val)
@@ -438,7 +654,7 @@ impl Client {
     /// `GET /v1/frontend/workers` — read-only JSON display summary of workers.
     pub fn frontend_workers(&self) -> Result<FrontendWorkersResponse> {
         let path = "/v1/frontend/workers";
-        let resp = self.transport.request("GET", path, &[], None)?;
+        let resp = self.http()?.request("GET", path, &[], None)?;
         ensure_success(path, &resp, &[200])?;
         let val = parse_json(resp.body_str()?.trim())?;
         FrontendWorkersResponse::from_json_value(&val)
@@ -450,7 +666,7 @@ impl Client {
             Some(tid) => format!("/v1/frontend/quotas?tenant_id={tid}"),
             None => "/v1/frontend/quotas".to_owned(),
         };
-        let resp = self.transport.request("GET", &path, &[], None)?;
+        let resp = self.http()?.request("GET", &path, &[], None)?;
         ensure_success(&path, &resp, &[200])?;
         let val = parse_json(resp.body_str()?.trim())?;
         FrontendQuotasResponse::from_json_value(&val)
@@ -463,7 +679,7 @@ impl Client {
     /// `GET /v1/aliases` — list alias bindings for the authenticated tenant.
     pub fn list_aliases(&self) -> Result<AliasListResponse> {
         let path = "/v1/aliases";
-        let resp = self.transport.request("GET", path, &[], None)?;
+        let resp = self.http()?.request("GET", path, &[], None)?;
         ensure_success(path, &resp, &[200])?;
         let val = parse_json(resp.body_str()?.trim())?;
         AliasListResponse::from_json_value(&val)
@@ -473,7 +689,7 @@ impl Client {
     pub fn get_alias(&self, alias: &str) -> Result<AliasBinding> {
         let seg = validate_path_segment(alias, "alias")?;
         let path = format!("/v1/aliases/{seg}");
-        let resp = self.transport.request("GET", &path, &[], None)?;
+        let resp = self.http()?.request("GET", &path, &[], None)?;
         ensure_success(&path, &resp, &[200])?;
         let val = parse_json(resp.body_str()?.trim())?;
         AliasBinding::from_json_value(&val)
@@ -496,7 +712,7 @@ impl Client {
         let payload = JsonValue::Object(obj).to_json_string();
         let headers = [("Content-Type", "application/json")];
         let resp = self
-            .transport
+            .http()?
             .request("PUT", &path, &headers, Some(payload.as_bytes()))?;
         ensure_success(&path, &resp, &[200, 201])?;
         let val = parse_json(resp.body_str()?.trim())?;
@@ -507,7 +723,7 @@ impl Client {
     pub fn delete_alias(&self, alias: &str) -> Result<DeleteAliasResponse> {
         let seg = validate_path_segment(alias, "alias")?;
         let path = format!("/v1/aliases/{seg}");
-        let resp = self.transport.request("DELETE", &path, &[], None)?;
+        let resp = self.http()?.request("DELETE", &path, &[], None)?;
         ensure_success(&path, &resp, &[200])?;
         let val = parse_json(resp.body_str()?.trim())?;
         DeleteAliasResponse::from_json_value(&val)
@@ -519,7 +735,7 @@ impl Client {
         let payload = req.to_json_value()?.to_json_string();
         let headers = [("Content-Type", "application/json")];
         let resp = self
-            .transport
+            .http()?
             .request("POST", path, &headers, Some(payload.as_bytes()))?;
         ensure_success(path, &resp, &[200, 201])?;
         let val = parse_json(resp.body_str()?.trim())?;
@@ -529,7 +745,7 @@ impl Client {
     /// `GET /v1/tenants` — list visible tenants.
     pub fn list_tenants(&self) -> Result<Vec<TenantRecord>> {
         let path = "/v1/tenants";
-        let resp = self.transport.request("GET", path, &[], None)?;
+        let resp = self.http()?.request("GET", path, &[], None)?;
         ensure_success(path, &resp, &[200])?;
         let val = parse_json(resp.body_str()?.trim())?;
         let obj = val
@@ -551,7 +767,7 @@ impl Client {
             ));
         }
         let path = format!("/v1/tenants/{tenant_id}");
-        let resp = self.transport.request("GET", &path, &[], None)?;
+        let resp = self.http()?.request("GET", &path, &[], None)?;
         ensure_success(&path, &resp, &[200])?;
         let val = parse_json(resp.body_str()?.trim())?;
         TenantRecord::from_json_value(&val)
@@ -580,7 +796,7 @@ impl Client {
         let payload = JsonValue::Object(obj).to_json_string();
         let headers = [("Content-Type", "application/json")];
         let resp = self
-            .transport
+            .http()?
             .request("POST", &path, &headers, Some(payload.as_bytes()))?;
         ensure_success(&path, &resp, &[200, 201])?;
         let val = parse_json(resp.body_str()?.trim())?;
@@ -595,7 +811,7 @@ impl Client {
             ));
         }
         let path = format!("/v1/tenants/{tenant_id}/keys");
-        let resp = self.transport.request("GET", &path, &[], None)?;
+        let resp = self.http()?.request("GET", &path, &[], None)?;
         ensure_success(&path, &resp, &[200])?;
         let val = parse_json(resp.body_str()?.trim())?;
         let obj = val
@@ -617,7 +833,7 @@ impl Client {
             ));
         }
         let path = format!("/v1/tenants/{tenant_id}/quotas");
-        let resp = self.transport.request("GET", &path, &[], None)?;
+        let resp = self.http()?.request("GET", &path, &[], None)?;
         ensure_success(&path, &resp, &[200])?;
         let val = parse_json(resp.body_str()?.trim())?;
         TenantQuotaSnapshot::from_json_value(&val)
@@ -632,7 +848,7 @@ impl Client {
         let payload = req.to_json_value()?.to_json_string();
         let headers = [("Content-Type", "application/json")];
         let resp = self
-            .transport
+            .http()?
             .request("POST", path, &headers, Some(payload.as_bytes()))?;
         ensure_success(path, &resp, &[200, 201])?;
         let val = parse_json(resp.body_str()?.trim())?;
@@ -643,7 +859,7 @@ impl Client {
     pub fn delete_ingress_route(&self, hostname: &str) -> Result<DeleteIngressRouteResponse> {
         let host = validate_path_segment(hostname, "hostname")?;
         let path = format!("/v1/ingress/routes?host={host}");
-        let resp = self.transport.request("DELETE", &path, &[], None)?;
+        let resp = self.http()?.request("DELETE", &path, &[], None)?;
         ensure_success(&path, &resp, &[200])?;
         let val = parse_json(resp.body_str()?.trim())?;
         DeleteIngressRouteResponse::from_json_value(&val)
@@ -653,7 +869,7 @@ impl Client {
     pub fn lookup_ingress(&self, hostname: &str) -> Result<IngressLookupResponse> {
         let host = validate_path_segment(hostname, "hostname")?;
         let path = format!("/v1/ingress/lookup?host={host}");
-        let resp = self.transport.request("GET", &path, &[], None)?;
+        let resp = self.http()?.request("GET", &path, &[], None)?;
         ensure_success(&path, &resp, &[200])?;
         let val = parse_json(resp.body_str()?.trim())?;
         IngressLookupResponse::from_json_value(&val)
@@ -668,7 +884,7 @@ impl Client {
         let payload = JsonValue::Object(obj).to_json_string();
         let headers = [("Content-Type", "application/json")];
         let resp = self
-            .transport
+            .http()?
             .request("POST", path, &headers, Some(payload.as_bytes()))?;
         ensure_success(path, &resp, &[200, 201])?;
         let val = parse_json(resp.body_str()?.trim())?;
@@ -679,7 +895,7 @@ impl Client {
     pub fn get_ingress_domain(&self, hostname: &str) -> Result<CustomDomainRecord> {
         let host = validate_path_segment(hostname, "hostname")?;
         let path = format!("/v1/ingress/domains/{host}");
-        let resp = self.transport.request("GET", &path, &[], None)?;
+        let resp = self.http()?.request("GET", &path, &[], None)?;
         ensure_success(&path, &resp, &[200])?;
         let val = parse_json(resp.body_str()?.trim())?;
         CustomDomainRecord::from_json_value(&val)
@@ -698,7 +914,7 @@ impl Client {
         let payload = JsonValue::Object(obj).to_json_string();
         let headers = [("Content-Type", "application/json")];
         let resp = self
-            .transport
+            .http()?
             .request("POST", &path, &headers, Some(payload.as_bytes()))?;
         ensure_success(&path, &resp, &[200])?;
         let val = parse_json(resp.body_str()?.trim())?;
@@ -709,11 +925,21 @@ impl Client {
     pub fn revoke_ingress_domain(&self, hostname: &str) -> Result<CustomDomainRecord> {
         let host = validate_path_segment(hostname, "hostname")?;
         let path = format!("/v1/ingress/domains/{host}/revoke");
-        let resp = self.transport.request("POST", &path, &[], None)?;
+        let resp = self.http()?.request("POST", &path, &[], None)?;
         ensure_success(&path, &resp, &[200])?;
         let val = parse_json(resp.body_str()?.trim())?;
         CustomDomainRecord::from_json_value(&val)
     }
+}
+
+/// `RVRP` `CreateSandbox` carries no resume mode, manifest digest, shape class, or deadline;
+/// requests using those stay on HTTP.
+fn rpc_can_create(req: &CreateSandboxRequest) -> bool {
+    matches!(req.mode, CreateMode::Create)
+        && req.job_id.is_none()
+        && req.manifest_digest.is_none()
+        && req.shape_class.is_none()
+        && req.deadline_unix_ms.is_none()
 }
 
 fn parse_sandbox_response(resp: &HttpResponse) -> Result<SandboxInfo> {

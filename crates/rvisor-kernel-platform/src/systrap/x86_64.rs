@@ -84,14 +84,68 @@
 //!   demand only, never on the hot `run` path), and memory-mapping RPCs over
 //!   raw-pointer-accessed shared memory using a Dekker-ordered spin-before-
 //!   futex handshake (`FUTEX_WAIT` / `FUTEX_WAKE`, zero `ptrace` on hot path).
-//! - Future syscall-site patching (`usertrap`) needs a thread's [`VcpuShm`] from guest
-//!   context without the guest stack or registers. x86-64 has no per-thread
-//!   descriptor 64-bit code can install (`set_thread_area` is compat-only and returns
-//!   `ENOSYS` from 64-bit code; the LDT is per mm), so the identity must come from the
-//!   `%gs` base as in gVisor, pointing at the slot's page. With `FSGSBASE` a guest can
-//!   `wrgsbase` at will, so the patched path must validate the page (inside the
-//!   `VcpuShm` array, self-consistent) and fall back to the trapping path otherwise;
-//!   guests that use `%gs` lose the fast path, not correctness or isolation.
+//! - Syscall-site patching (`usertrap`, needs `FSGSBASE`, `SeccompTrapConfig::patch_threshold`):
+//!   a `mov $nr, %eax; syscall` (`b8 imm32 0f 05`, both in one page, page mapped exactly
+//!   `R|X` from a backing with no writable alias) that traps `patch_threshold` times
+//!   becomes `jmp *disp32` (`ff 24 25 disp32`) through a slot of the read-only jump table
+//!   at [`USERTRAP_TABLE`]. The slot points at a 16-byte per-site trampoline in the stub
+//!   region (`movabs rcx, (nr << 48) | (site + 7); jmp __rvisor_stub_ut_entry`). Every
+//!   decision comes from the warden's own mapping table and the backing bytes it `pread`s.
+//!   - The patch lives only in a stub-private copy of the page (a slot of the per-space
+//!     usertrap memfd, mapped from an `O_RDONLY` fd), swapped in with one `mmap` on the
+//!     MM thread. A thread that ran the old `mov` and then fetches `site + 5` from the new
+//!     page hits `0x06` (`#UD`) with `rax = nr`; the warden turns `#UD` at `site + 5` of a
+//!     patched site into the syscall in `rax` (also when the guest jumps there). Backing
+//!     memfds and snapshots never see patched bytes. `protect` over a patched page puts the
+//!     backing back first; `map`/`unmap` over it forget it; a writable mapping of the same
+//!     backing page in any space drops every copy (`UtIndex`, entered before the other
+//!     spaces are checked). Only shared-memfd backings are patched: a private-file page may
+//!     hold the guest's CoW writes, which a copy made from the file would undo.
+//!   - Limitation (as in gVisor): a patched page behaves as if the guest's page had been
+//!     CoW'd at patch time. Writes the warden makes into the backing in place, not through
+//!     a mapping, are not seen by the copy until the page's mapping changes. Known cases:
+//!     (1) kernel-mm `write_file` (`write(2)`) and `ftruncate`'s end-of-file tail zeroing
+//!     into a mapped page-cache frame, and a future `PTRACE_POKETEXT`; (2) a private page
+//!     that is writable and executable in its VMA but mapped `R|X` here because kernel-mm
+//!     write-protected it (fork, or a live snapshot's `write_protect_address_space`) and
+//!     it is unshared again: once a hot site in it is patched, anything kernel-mm
+//!     `copy_out`/`zero_user` writes into that page (syscall out-buffers, signal frames,
+//!     `clear_child_tid`, robust-futex words) goes to the unshared frame in place and does
+//!     not reach the guest. The guest's own writes to such a page fault and drop the
+//!     patch. The platform sees installed protections, not VMA protections. Case (2)'s fix
+//!     belongs in kernel-mm; case (1) needs a `Platform` hook that kernel-mm calls (issue 360).
+//!   - Identity: 64-bit Linux has no per-thread descriptor (`set_thread_area` is
+//!     compat-only, the LDT is per mm), so a guest `gs_base` of 0 is virtualised as
+//!     "hardware `%gs` = this thread's [`VcpuShm`]". `__rvisor_stub_ut_entry` checks
+//!     `rdgsbase` against the `VcpuShm` array (from the RO page) without touching rflags
+//!     (`lahf`/`seto`, restored with `add al, 0x7f; sahf`) or the guest stack; any other
+//!     `%gs` (arch_prctl or `wrgsbase`) raises `#UD` at `__rvisor_stub_ut_fallback` and the
+//!     warden decodes the syscall from `rcx`. A guest that does `wrgsbase(0)` and then
+//!     dereferences `%gs` sees its `VcpuShm` after its next trap.
+//!   - The patched path saves registers exactly as a trap reports them (`rcx` = return
+//!     `rip`, `r11` = rflags, `orig_rax` = `rax` = `nr`), publishes `EXIT_SYSCALL_PATCHED`
+//!     and runs the same bounded-spin-then-futex command loop with `r13 = 0` (FP state is
+//!     in registers: `CMD_GET_FP` is `fxsave64`, `CMD_SET_FP` is `xrstor64` with
+//!     `XSTATE_BV = 3`). Resume restores everything with a short stack at the top of the
+//!     thread's own page and `jmp gs:[ut_ret]`; a non-virtual `gs_base` or `TF` resumes
+//!     through `ud2` -> signal handler -> `rt_sigreturn` instead.
+//!   - Patched-mode `CMD_SET_FP` first clamps MXCSR in `fp_buf` with the hardware mask
+//!     from the RO page, as the frame path clamps with the frame's mask; a thread racing
+//!     that buffer can still `#GP` its own stub on either path. `XSTATE_BV = 3` puts every
+//!     other enabled XSAVE component, PKRU included, in its init state on both paths;
+//!     `FpState` carries none of them (the PKRU part is from the SDM, not observed: the
+//!     development host has no PKU).
+//!   - Signals are unblocked on the patched path. `KICK_SIG` landing in stub code is
+//!     latched in `VcpuShm::ut_kick` and reported as `Exit::Kicked` at the next resume (or
+//!     cleared by `CMD_DRAIN_KICK`); from the command loop's return to the guest (the latch
+//!     check, both resume paths, the slow-resume `ud2`) the handler reports it at once with
+//!     the warden's resume registers. A synchronous signal at a trampoline entry (only `TF`)
+//!     is reported at the site; resuming with `TF` at a patched site runs its `mov` in the
+//!     warden and resumes at `site + 5`.
+//!   - All shared pages stay untrusted: a guest can forge anything there (including a
+//!     `%gs` aimed at another thread's `VcpuShm`), which only misroutes its space's
+//!     syscalls or kills its own stub. The patched path adds no syscall:
+//!     it only reaches the vCPU-window `futex` the trap path already uses.
 
 use core::arch::{asm, global_asm};
 use core::cell::UnsafeCell;
@@ -110,17 +164,17 @@ use rvisor_kernel_abi::signal::{
 };
 use rvisor_kernel_abi::time::{CLOCK_MONOTONIC, Timespec};
 use rvisor_kernel_arch::x86_64::{
-    FP_XSTATE_MAGIC1, FXSAVE_FP_LAYOUT, FpState, USER_CS, USER_DS, UserRegs, X86_64_LAYOUT, eflags,
-    is_canonical_user_addr,
+    FP_XSTATE_MAGIC1, FXSAVE_FP_LAYOUT, FpState, USER_CS, USER_DS, USERTRAP_TABLE, UserRegs,
+    X86_64_LAYOUT, eflags, is_canonical_user_addr,
 };
 use rvisor_kernel_arch::{AddressSpaceLayout, ArchKind, Regs};
 use rvisor_kernel_core::{
-    Access, DirtyFrames, Exit, GuestRange, MapSource, Platform, PlatformCaps, PlatformError, Prot,
-    RegionId, SignalInfo, SpaceId, VcpuConfig, VcpuId,
+    Access, DirtyFrames, Exit, ExtentRun, GuestRange, MapSource, Platform, PlatformCaps,
+    PlatformError, Prot, RegionId, SignalInfo, SpaceId, VcpuConfig, VcpuId,
 };
 
 use super::SeccompTrapConfig;
-use crate::host::{BackingRegistry, OwnedFd};
+use crate::host::{BackingRegistry, OwnedFd, RegionKind};
 use crate::ptrace::{prot_to_linux, resolve_map_source, validate_guest_range};
 use crate::sys;
 
@@ -169,8 +223,42 @@ const ALTSTACK_STRIDE: u64 = 1 << ALTSTACK_SHIFT;
 const ALTSTACK_ARRAY_SIZE: u64 = MAX_VCPU_THREADS * ALTSTACK_STRIDE;
 /// `PROT_NONE` page at the bottom of every altstack stride (the altstack is the 60 KiB above).
 const ALTSTACK_GUARD: u64 = 0x1000;
+/// Per-site usertrap trampolines (`UT_SLOT_BYTES` each), above a 64 KiB `PROT_NONE` gap.
+/// Mapped read+exec from the per-space usertrap memfd on the first patch.
+const UT_TRAMP_OFFSET: u64 = ALTSTACK_OFFSET + ALTSTACK_ARRAY_SIZE + 0x1_0000;
 /// Total virtual footprint of one stub process inside `stub_reserved`.
-const STUB_REGION_SIZE: u64 = ALTSTACK_OFFSET + ALTSTACK_ARRAY_SIZE;
+const STUB_REGION_SIZE: u64 = UT_TRAMP_OFFSET + UT_TRAMP_SIZE;
+
+// ---------------------------------------------------------------------------
+// Syscall-site patching (`usertrap`)
+// ---------------------------------------------------------------------------
+
+/// One 8-byte jump-table slot per patched site in [`USERTRAP_TABLE`].
+const UT_SLOTS: u64 = (USERTRAP_TABLE.end - USERTRAP_TABLE.start) / 8;
+/// Per-site trampoline: `movabs rcx, (nr << 48) | (site + 7)` + `jmp rel32 ut_entry` + pad.
+const UT_SLOT_BYTES: u64 = 16;
+const UT_TRAMP_SIZE: u64 = UT_SLOTS * UT_SLOT_BYTES;
+/// Pages of stub-private patched text one space can hold at once.
+const UT_POOL_PAGES: u64 = 512;
+/// Usertrap memfd layout: jump table, trampolines, then the patched-page pool.
+const UT_MEM_TRAMP_OFF: u64 = USERTRAP_TABLE.end - USERTRAP_TABLE.start;
+const UT_MEM_POOL_OFF: u64 = UT_MEM_TRAMP_OFF + UT_TRAMP_SIZE;
+const UT_MEM_SIZE: u64 = UT_MEM_POOL_OFF + UT_POOL_PAGES * 4096;
+/// Stub fd number of the usertrap memfd (below the backing-fd cache).
+const UT_FD: u64 = 15;
+/// Top of the patched path's small stack inside the thread's own [`VcpuShm`] page.
+const UT_STACK_TOP: u64 = VCPU_SHM_STRIDE;
+/// `test r11, imm32` mask: zero iff `r11` is a page offset inside the `VcpuShm` array.
+const UT_SHM_OFF_MASK: i64 = !((MAX_VCPU_THREADS - 1) << 12) as i64;
+/// Highest syscall number a patched site may carry (encoded in bits 48..64 of `rcx`).
+const UT_MAX_NR: u32 = 0xffff;
+const UT_RET_MASK: u64 = (1 << 48) - 1;
+
+const _: () = {
+    assert!(USERTRAP_TABLE.start >> 16 == 0x06 && (USERTRAP_TABLE.end - 1) >> 16 == 0x06);
+    assert!(UT_SHM_OFF_MASK as i32 as i64 == UT_SHM_OFF_MASK);
+    assert!(MAX_VCPU_THREADS.is_power_of_two());
+};
 
 /// Exclusive 47-bit Linux x86-64 `TASK_SIZE_MAX` (`(1 << 47) - 4096`).
 const LINUX_TASK_SIZE_MAX: u64 = 0x0000_7fff_ffff_f000;
@@ -212,6 +300,7 @@ const _: () = {
     assert!(VCPU_SHM_OFFSET + (VCPU_SHM_SIZE as u64) + 0x1_0000 == ALTSTACK_OFFSET);
     assert!(ALTSTACK_OFFSET.is_multiple_of(ALTSTACK_STRIDE));
     assert!(STUB_REGION_SIZE <= STUB_BASE_STEP);
+    assert!(UT_TRAMP_OFFSET.is_multiple_of(0x1000));
     assert!(MAX_VCPU_THREADS <= 0xf_ffff);
     assert!(STUB_BASE_SLOTS.is_power_of_two());
     assert!(
@@ -267,6 +356,8 @@ const EXIT_SYSCALL: u32 = 1;
 const EXIT_FAULT: u32 = 2;
 const EXIT_SIGNAL: u32 = 3;
 const EXIT_KICKED: u32 = 4;
+/// A syscall that entered through a patched site (no `SIGSYS`).
+const EXIT_SYSCALL_PATCHED: u32 = 5;
 
 // ---------------------------------------------------------------------------
 // Linux x86-64 ABI / syscall / BPF / sealing / ucontext constants
@@ -534,7 +625,9 @@ struct MmReqPage {
     mm_seq: AtomicU32,
     mm_cmd: u32,
     has_fsgsbase: u32,
-    _pad0: u32,
+    /// Non-zero when syscall-site patching is on: a guest `gs_base` of 0 is then
+    /// virtualised as "hardware `%gs` = this thread's `VcpuShm`".
+    ut_on: u32,
     spin_tsc: u64,
     mm_arg0: u64,
     mm_arg1: u64,
@@ -547,6 +640,12 @@ struct MmReqPage {
     _pad1: u64,
     vcpu_bpf_fprog: SockFprog,
     vcpu_bpf_filters: [SockFilter; MAX_BPF_INSNS],
+    /// `stub_base + VCPU_SHM_OFFSET`: the patched entry checks `%gs` against it.
+    ut_shm_base: u64,
+    /// `XRSTOR` is available (patched-mode `CMD_SET_FP` resets extended state with it).
+    has_xsave: u32,
+    /// Hardware `MXCSR_MASK`: patched-mode `CMD_SET_FP` clamps `fp_buf`'s MXCSR with it.
+    mxcsr_mask: u32,
 }
 
 /// Linux `stack_t`.
@@ -602,7 +701,12 @@ struct VcpuShm {
     rpc_ret: i64,
     stub_err: i64,
     _pad_hdr: u64,
-    _pad_line1: [u64; 8],
+    /// Patched-mode resume target (`jmp gs:[ut_ret]`).
+    ut_ret: u64,
+    /// Set by the signal handler when `KICK_SIG` lands in patched-mode stub code.
+    ut_kick: u32,
+    _pad_ut: u32,
+    _pad_line1: [u64; 6],
 
     // Cache line 2: signal / fault details (0x080..0x0c0)
     sig_exit_kind: u32,
@@ -618,8 +722,10 @@ struct VcpuShm {
     regs: UserRegs,
     _pad_after_regs: [u8; 0x200 - (0x0c0 + UserRegs::SIZE)],
 
-    // 512-byte FXSAVE transfer buffer (0x200..0x400)
+    // 512-byte FXSAVE transfer buffer (0x200..0x400), then the XSAVE header that
+    // patched-mode `XRSTOR` reads (0x400..0x440). The patched path's stack ends the page.
     fp_buf: [u8; 512],
+    fp_xhdr: [u8; 64],
 }
 
 /// Request block shared between callers and the raw-cloned process-lifetime
@@ -669,6 +775,9 @@ const _: () = {
     assert!(offset_of!(VcpuShm, sig_exit_kind) == 0x080);
     assert!(offset_of!(VcpuShm, regs) == 0x0c0);
     assert!(offset_of!(VcpuShm, fp_buf) == 0x200);
+    assert!(offset_of!(VcpuShm, ut_ret) == 0x040);
+    assert!(offset_of!(VcpuShm, fp_xhdr) == 0x400);
+    assert!(offset_of!(MmReqPage, ut_on) == 0x00c);
 
     assert!(offset_of!(SpawnRequest, state) == 0);
     assert!(offset_of!(SpawnRequest, warden_pid) == 4);
@@ -688,6 +797,11 @@ const _: () = {
 
 unsafe extern "C" {
     static __rvisor_stub_code_start: u8;
+    static __rvisor_stub_ut_entry: u8;
+    static __rvisor_stub_ut_fallback: u8;
+    static __rvisor_stub_ut_tail: u8;
+    static __rvisor_stub_ut_slow_resume: u8;
+    static __rvisor_stub_ut_tail_end: u8;
     static __rvisor_stub_entry: u8;
     static __rvisor_stub_mm_start: u8;
     static __rvisor_stub_vcpu_start: u8;
@@ -1291,7 +1405,47 @@ global_asm!(
     // window, which its vCPU filter traps while SIGSYS is blocked: the process dies.
     "cmp r15d, {BOOT_SIG}",
     "je .Lst_vcpu_boot",
+    "cmp r15d, {KICK_SIG}",
+    "je .Lst_sig_kick",
+    "cmp r15d, 4",                                  // SIGILL
+    "jne .Lst_sig_guest_trap",
+    "lea rax, [rip + __rvisor_stub_ut_slow_resume]",
+    "cmp qword ptr [r13 + {UC_RIP}], rax",
+    "je .Lst_sig_resume_guest",                     // patched-mode resume via rt_sigreturn
     "jmp .Lst_sig_guest_trap",
+
+    // KICK_SIG inside patched-mode stub code (signals are unblocked there). In the fast
+    // resume tail the warden's resume registers are still intact in shm: report the kick
+    // with them. Anywhere else in the stub, latch it for the patched path to report.
+    ".Lst_sig_kick:",
+    "mov rax, qword ptr [r13 + {UC_RIP}]",
+    "lea rcx, [rip + __rvisor_stub_ut_tail]",
+    "cmp rax, rcx",
+    "jb 1f",
+    "lea rcx, [rip + __rvisor_stub_ut_tail_end]",
+    "cmp rax, rcx",
+    "jb .Lst_sig_ut_tail_kick",
+    "1:",
+    "lea rcx, [rip + __rvisor_stub_vcpu_start]",
+    "cmp rax, rcx",
+    "jb 2f",
+    "lea rcx, [rip + __rvisor_stub_code_end]",
+    "cmp rax, rcx",
+    "jb .Lst_sig_kick_latch",
+    "2:",
+    "lea rcx, [rbx + {UT_TRAMP_OFFSET}]",
+    "sub rax, rcx",
+    "cmp rax, {UT_TRAMP_SIZE}",
+    "jae .Lst_sig_guest_trap",
+    ".Lst_sig_kick_latch:",
+    "mov dword ptr [r12 + {OFF_UT_KICK}], 1",
+    "ret",
+
+    ".Lst_sig_ut_tail_kick:",
+    "mov dword ptr [r12 + {OFF_UT_KICK}], 0",
+    "mov qword ptr [r12 + {OFF_REGS_ORIG_RAX}], -1",
+    "mov dword ptr [r12 + {OFF_SIG_EXIT_KIND}], {EXIT_KICKED}",
+    "jmp .Lst_sig_publish_exit",
 
     ".Lst_sig_bad_stack:",
     "ud2",
@@ -1338,8 +1492,15 @@ global_asm!(
     "mov qword ptr [r12 + {OFF_REGS_FS_BASE}], rax",
     "mov qword ptr [r12 + {OFF_CACHED_FS_BASE}], rax",
     "rdgsbase rax",
-    "mov qword ptr [r12 + {OFF_REGS_GS_BASE}], rax",
     "mov qword ptr [r12 + {OFF_CACHED_GS_BASE}], rax",
+    // Patching on: hardware %gs = this thread's VcpuShm is the guest's gs_base 0.
+    "cmp rax, r12",
+    "jne 1f",
+    "cmp dword ptr [rbx + {MM_REQ_UT_ON}], 0",
+    "je 1f",
+    "xor eax, eax",
+    "1:",
+    "mov qword ptr [r12 + {OFF_REGS_GS_BASE}], rax",
     "jmp .Lst_sig_bases_done",
     ".Lst_sig_read_cached_bases:",
     "mov rax, qword ptr [r12 + {OFF_CACHED_FS_BASE}]",
@@ -1466,6 +1627,19 @@ global_asm!(
 
     // Futex sleep phase (Dekker-ordered against warden's SeqCst store + load).
     ".Lst_cmd_futex_loop:",
+    // A kick latched while the warden waits for this thread to exit (state RUNNING: a
+    // guest jumped into this loop) is reported instead of sleeping through it.
+    "cmp dword ptr [r12 + {OFF_UT_KICK}], 0",
+    "je 1f",
+    "cmp dword ptr [r12 + {OFF_STATE}], {STATE_STUB_RUNNING}",
+    "jne 1f",
+    "mov dword ptr [r12 + {OFF_UT_KICK}], 0",
+    "mov qword ptr [r12 + {OFF_REGS_ORIG_RAX}], -1",
+    "mov dword ptr [r12 + {OFF_SIG_EXIT_KIND}], {EXIT_KICKED}",
+    "mov edi, {STATE_STUB_EXIT}",
+    "call .Lst_publish_and_wake_warden",
+    "jmp .Lst_cmd_wait_start",
+    "1:",
     "mov edx, dword ptr [r12 + {OFF_STATE}]",
     "cmp edx, {STATE_WARDEN_CMD}",
     "je .Lst_cmd_dispatch",
@@ -1506,6 +1680,8 @@ global_asm!(
 
     // --- CMD_GET_FP ---
     ".Lst_cmd_get_fp:",
+    "test r13, r13",                                // patched mode: FP state is in registers
+    "jz .Lst_cmd_get_fp_hw",
     "mov r9, qword ptr [r13 + {UC_FPREGS}]",
     "test r9, r9",
     "jz .Lst_cmd_get_fp_default",
@@ -1551,12 +1727,21 @@ global_asm!(
     "mov dword ptr [r12 + {OFF_FP_BUF} + 24], 0x1f80",
     "mov dword ptr [r12 + {OFF_FP_BUF} + 28], 0xffff",
 
+    ".Lst_cmd_get_fp_hw:",
+    "fxsave64 [r12 + {OFF_FP_BUF}]",
+    "lea rdi, [r12 + {OFF_FP_BUF} + 416]",
+    "xor eax, eax",
+    "mov ecx, 12",                                  // zero 416..512 like the frame path
+    "rep stosq",
+
     ".Lst_cmd_get_fp_ok:",
     "mov qword ptr [r12 + {OFF_RPC_RET}], 0",
     "jmp .Lst_cmd_reply_ready",
 
     // --- CMD_SET_FP ---
     ".Lst_cmd_set_fp:",
+    "test r13, r13",
+    "jz .Lst_cmd_set_fp_hw",
     "mov r9, qword ptr [r13 + {UC_FPREGS}]",
     "test r9, r9",
     "jz .Lst_cmd_set_fp_err",
@@ -1583,6 +1768,26 @@ global_asm!(
     "mov qword ptr [r12 + {OFF_RPC_RET}], 0",
     "jmp .Lst_cmd_reply_ready",
 
+    // Patched mode: load x87/SSE from fp_buf and reset every other XSAVE component
+    // (XSTATE_BV = FP | SSE), as the frame path's `xstate_bv = 3` does.
+    ".Lst_cmd_set_fp_hw:",
+    "mov eax, dword ptr [rbx + {MM_REQ_MXCSR_MASK}]",
+    "and dword ptr [r12 + {OFF_FP_BUF} + 24], eax",  // clamp mxcsr to hw mxcsr_mask
+    "cmp dword ptr [rbx + {MM_REQ_HAS_XSAVE}], 0",
+    "je 1f",
+    "lea rdi, [r12 + {OFF_FP_XHDR}]",
+    "xor eax, eax",
+    "mov ecx, 8",
+    "rep stosq",
+    "mov qword ptr [r12 + {OFF_FP_XHDR}], 3",
+    "mov eax, -1",
+    "mov edx, -1",
+    "xrstor64 [r12 + {OFF_FP_BUF}]",
+    "jmp .Lst_cmd_set_fp_ok",
+    "1:",
+    "fxrstor64 [r12 + {OFF_FP_BUF}]",
+    "jmp .Lst_cmd_set_fp_ok",
+
     ".Lst_cmd_set_fp_err:",
     "mov qword ptr [r12 + {OFF_RPC_RET}], -22",
     "jmp .Lst_cmd_reply_ready",
@@ -1606,6 +1811,7 @@ global_asm!(
     "cmp rax, -4",                                  // -EINTR
     "je .Lst_cmd_drain_kick_loop",
     "add rsp, 32",
+    "mov dword ptr [r12 + {OFF_UT_KICK}], 0",
     "mov qword ptr [r12 + {OFF_RPC_RET}], 0",
     "jmp .Lst_cmd_reply_ready",
 
@@ -1640,6 +1846,12 @@ global_asm!(
 
     ".Lst_sync_gs:",
     "mov rax, qword ptr [r12 + {OFF_REGS_GS_BASE}]",
+    "test rax, rax",
+    "jnz 1f",
+    "cmp dword ptr [rbx + {MM_REQ_UT_ON}], 0",
+    "je 1f",
+    "mov rax, r12",                                 // virtual gs_base 0 -> this VcpuShm
+    "1:",
     "cmp rax, qword ptr [r12 + {OFF_CACHED_GS_BASE}]",
     "je .Lst_sync_done",
     "cmp dword ptr [rbx + {MM_REQ_HAS_FSGSBASE}], 0",
@@ -1677,6 +1889,134 @@ global_asm!(
     "syscall",
     ".Lst_pub_done:",
     "ret",
+
+    // -----------------------------------------------------------------------
+    // Patched syscall sites (usertrap). A per-site trampoline set
+    // rcx = (nr << 48) | (site + 7) and jumped here. rax, rcx and r11 are dead by the
+    // syscall ABI; rflags must survive; the guest stack and red zone are never touched.
+    // Signals stay unblocked here: the handler latches KICK_SIG (see `.Lst_sig_kick`).
+    // -----------------------------------------------------------------------
+    ".balign 16",
+    ".globl __rvisor_stub_ut_entry",
+    "__rvisor_stub_ut_entry:",
+    "rdgsbase r11",
+    "lahf",                                         // ah = SF ZF AF PF CF
+    "seto al",                                      // al = OF
+    "sub r11, qword ptr [rip + __rvisor_stub_code_start + {MM_REQ_UT_SHM_BASE}]",
+    "test r11, {UT_SHM_OFF_MASK}",
+    "jnz .Lst_ut_fallback",
+    "add r11, qword ptr [rip + __rvisor_stub_code_start + {MM_REQ_UT_SHM_BASE}]",
+    "mov qword ptr [r11 + {OFF_REGS_RSP}], rsp",
+    "lea rsp, [r11 + {UT_STACK_TOP}]",
+    "add al, 0x7f",                                 // OF back from al, then the rest from ah
+    "sahf",
+    "pushfq",
+    "pop qword ptr [r11 + {OFF_REGS_EFLAGS}]",
+    "cld",
+    "mov qword ptr [r11 + {OFF_REGS_R15}], r15",
+    "mov qword ptr [r11 + {OFF_REGS_R14}], r14",
+    "mov qword ptr [r11 + {OFF_REGS_R13}], r13",
+    "mov qword ptr [r11 + {OFF_REGS_R12}], r12",
+    "mov qword ptr [r11 + {OFF_REGS_RBP}], rbp",
+    "mov qword ptr [r11 + {OFF_REGS_RBX}], rbx",
+    "mov qword ptr [r11 + {OFF_REGS_R10}], r10",
+    "mov qword ptr [r11 + {OFF_REGS_R9}], r9",
+    "mov qword ptr [r11 + {OFF_REGS_R8}], r8",
+    "mov qword ptr [r11 + {OFF_REGS_RDX}], rdx",
+    "mov qword ptr [r11 + {OFF_REGS_RSI}], rsi",
+    "mov qword ptr [r11 + {OFF_REGS_RDI}], rdi",
+    "mov rax, rcx",
+    "shr rax, 48",
+    "mov qword ptr [r11 + {OFF_REGS_RAX}], rax",
+    "mov qword ptr [r11 + {OFF_REGS_ORIG_RAX}], rax",
+    "shl rcx, 16",
+    "shr rcx, 16",
+    "mov qword ptr [r11 + {OFF_REGS_RCX}], rcx",
+    "mov qword ptr [r11 + {OFF_REGS_RIP}], rcx",
+    "mov rax, qword ptr [r11 + {OFF_REGS_EFLAGS}]",
+    "mov qword ptr [r11 + {OFF_REGS_R11}], rax",
+    "mov qword ptr [r11 + {OFF_REGS_CS}], {USER_CS}",
+    "mov qword ptr [r11 + {OFF_REGS_SS}], {USER_DS}",
+    "mov qword ptr [r11 + {OFF_REGS_DS}], {USER_DS}",
+    "mov qword ptr [r11 + {OFF_REGS_ES}], {USER_DS}",
+    "mov qword ptr [r11 + {OFF_REGS_FS}], 0",
+    "mov qword ptr [r11 + {OFF_REGS_GS}], 0",
+    "rdfsbase rax",
+    "mov qword ptr [r11 + {OFF_REGS_FS_BASE}], rax",
+    "mov qword ptr [r11 + {OFF_CACHED_FS_BASE}], rax",
+    "mov qword ptr [r11 + {OFF_REGS_GS_BASE}], 0",
+    "mov qword ptr [r11 + {OFF_CACHED_GS_BASE}], r11",
+    "mov dword ptr [r11 + {OFF_SIG_EXIT_KIND}], {EXIT_SYSCALL_PATCHED}",
+    "mov r12, r11",
+    "lea rbx, [rip + __rvisor_stub_code_start]",
+    "xor r13d, r13d",                               // no signal frame: FP lives in registers
+    "mov edi, {STATE_STUB_EXIT}",
+    "call .Lst_publish_and_wake_warden",
+    ".Lst_ut_wait:",
+    "call .Lst_stub_cmd_loop",
+    // From the return of the command loop to `__rvisor_stub_ut_tail_end` shm holds the
+    // warden's resume registers: a KICK_SIG anywhere here is reported at once with them.
+    ".globl __rvisor_stub_ut_tail",
+    "__rvisor_stub_ut_tail:",
+    "cmp dword ptr [r12 + {OFF_UT_KICK}], 0",
+    "jne .Lst_ut_kicked",
+    "cmp qword ptr [r12 + {OFF_REGS_GS_BASE}], 0",
+    "jne __rvisor_stub_ut_slow_resume",
+    "test dword ptr [r12 + {OFF_REGS_EFLAGS}], {EFLAGS_TF}",
+    "jnz __rvisor_stub_ut_slow_resume",
+    "mov rax, qword ptr [r12 + {OFF_REGS_FS_BASE}]",
+    "cmp rax, qword ptr [r12 + {OFF_CACHED_FS_BASE}]",
+    "je 1f",
+    "wrfsbase rax",
+    "mov qword ptr [r12 + {OFF_CACHED_FS_BASE}], rax",
+    "1:",
+    "mov rax, qword ptr [r12 + {OFF_REGS_RIP}]",
+    "mov qword ptr [r12 + {OFF_UT_RET}], rax",
+    "push qword ptr [r12 + {OFF_REGS_EFLAGS}]",
+    "mov dword ptr [r12 + {OFF_STATE}], {STATE_STUB_RUNNING}",
+    "mov r15, qword ptr [r12 + {OFF_REGS_R15}]",
+    "mov r14, qword ptr [r12 + {OFF_REGS_R14}]",
+    "mov r13, qword ptr [r12 + {OFF_REGS_R13}]",
+    "mov rbp, qword ptr [r12 + {OFF_REGS_RBP}]",
+    "mov rbx, qword ptr [r12 + {OFF_REGS_RBX}]",
+    "mov r10, qword ptr [r12 + {OFF_REGS_R10}]",
+    "mov r9, qword ptr [r12 + {OFF_REGS_R9}]",
+    "mov r8, qword ptr [r12 + {OFF_REGS_R8}]",
+    "mov rax, qword ptr [r12 + {OFF_REGS_RAX}]",
+    "mov rcx, qword ptr [r12 + {OFF_REGS_RCX}]",
+    "mov rdx, qword ptr [r12 + {OFF_REGS_RDX}]",
+    "mov rsi, qword ptr [r12 + {OFF_REGS_RSI}]",
+    "mov rdi, qword ptr [r12 + {OFF_REGS_RDI}]",
+    "mov r11, r12",
+    "mov r12, qword ptr [r11 + {OFF_REGS_R12}]",
+    "popfq",
+    "mov rsp, qword ptr [r11 + {OFF_REGS_RSP}]",
+    "mov r11, qword ptr [r11 + {OFF_REGS_R11}]",
+    "jmp qword ptr gs:[{OFF_UT_RET}]",
+    // Resume through the signal handler and rt_sigreturn when the fast path cannot
+    // restore exactly: a non-virtual gs_base, or TF (popfq would trap inside the stub).
+    ".globl __rvisor_stub_ut_slow_resume",
+    "__rvisor_stub_ut_slow_resume:",
+    "ud2",
+    ".globl __rvisor_stub_ut_tail_end",
+    "__rvisor_stub_ut_tail_end:",
+
+    ".Lst_ut_kicked:",
+    "mov dword ptr [r12 + {OFF_UT_KICK}], 0",
+    "mov qword ptr [r12 + {OFF_REGS_ORIG_RAX}], -1",
+    "mov dword ptr [r12 + {OFF_SIG_EXIT_KIND}], {EXIT_KICKED}",
+    "mov edi, {STATE_STUB_EXIT}",
+    "call .Lst_publish_and_wake_warden",
+    "jmp .Lst_ut_wait",
+
+    // %gs is not a VcpuShm page (the guest set its own): restore rflags and raise #UD;
+    // the warden turns it into the syscall encoded in rcx.
+    ".Lst_ut_fallback:",
+    "add al, 0x7f",
+    "sahf",
+    ".globl __rvisor_stub_ut_fallback",
+    "__rvisor_stub_ut_fallback:",
+    "ud2",
 
     // Explicit trailing `ud2` so no `syscall` inside Section 3 can ever yield
     // `seccomp_data.instruction_pointer == __rvisor_stub_code_end`.
@@ -2128,6 +2468,21 @@ global_asm!(
     OFF_SIG_ERR = const offset_of!(VcpuShm, sig_err),
     OFF_SIG_TRAPNO = const offset_of!(VcpuShm, sig_trapno),
     OFF_FP_BUF = const offset_of!(VcpuShm, fp_buf),
+    OFF_FP_XHDR = const offset_of!(VcpuShm, fp_xhdr),
+    OFF_UT_RET = const offset_of!(VcpuShm, ut_ret),
+    OFF_UT_KICK = const offset_of!(VcpuShm, ut_kick),
+    UT_STACK_TOP = const UT_STACK_TOP,
+    UT_SHM_OFF_MASK = const UT_SHM_OFF_MASK,
+    UT_TRAMP_OFFSET = const UT_TRAMP_OFFSET,
+    UT_TRAMP_SIZE = const UT_TRAMP_SIZE,
+    EFLAGS_TF = const eflags::TF,
+    USER_CS = const USER_CS,
+    USER_DS = const USER_DS,
+    EXIT_SYSCALL_PATCHED = const EXIT_SYSCALL_PATCHED,
+    MM_REQ_UT_ON = const (MM_REQ_OFFSET as usize + offset_of!(MmReqPage, ut_on)),
+    MM_REQ_UT_SHM_BASE = const (MM_REQ_OFFSET as usize + offset_of!(MmReqPage, ut_shm_base)),
+    MM_REQ_HAS_XSAVE = const (MM_REQ_OFFSET as usize + offset_of!(MmReqPage, has_xsave)),
+    MM_REQ_MXCSR_MASK = const (MM_REQ_OFFSET as usize + offset_of!(MmReqPage, mxcsr_mask)),
 
     OFF_REGS_R15 = const (offset_of!(VcpuShm, regs) + offset_of!(UserRegs, r15)),
     OFF_REGS_R14 = const (offset_of!(VcpuShm, regs) + offset_of!(UserRegs, r14)),
@@ -3068,6 +3423,9 @@ struct StubThread {
     shm: *mut VcpuShm,
     busy: AtomicBool,
     fp_owner: AtomicU32,
+    sigsys_exits: AtomicU64,
+    patched_exits: AtomicU64,
+    ud_exits: AtomicU64,
 }
 
 // SAFETY: `shm` stays mapped while the owning `StubProcess` lives (every `StubThread`
@@ -3155,8 +3513,171 @@ struct MmInner {
     next_victim: usize,
 }
 
+/// One guest mapping as last given to `map` / `protect`.
+#[derive(Copy, Clone, Debug)]
+struct MapEntry {
+    end: u64,
+    /// Backing region and the region offset of the entry's first byte.
+    src: Option<(RegionId, u64)>,
+    prot: Prot,
+}
+
+/// A guest text page the stub executes from the usertrap pool instead of its backing.
+struct PatchedPage {
+    pool: u32,
+    /// Backing region and region offset of the page the copy was made from.
+    key: (RegionId, u64),
+}
+
+/// The per-space usertrap memfd (jump table, trampolines, patched-page pool): warden RW
+/// mapping here, read-only (table) and read+exec (trampolines, pool pages) in the stub.
+struct UtMem {
+    _fd: OwnedFd,
+    map: SharedMapping,
+}
+
+/// Platform-wide index of patched pages by backing page, so a writable mapping of a
+/// backing page in any space drops every stub-private copy of it.
+type UtIndexMap = std::collections::BTreeMap<(RegionId, u64), Vec<(SpaceId, u64)>>;
+
+#[derive(Default)]
+struct UtIndex {
+    pages: Mutex<UtIndexMap>,
+    len: AtomicUsize,
+}
+
+impl UtIndex {
+    fn lock(&self) -> std::sync::MutexGuard<'_, UtIndexMap> {
+        self.pages
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn add(&self, key: (RegionId, u64), at: (SpaceId, u64)) {
+        self.lock().entry(key).or_default().push(at);
+        self.len.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn remove(&self, key: (RegionId, u64), at: (SpaceId, u64)) {
+        let mut pages = self.lock();
+        if let Some(v) = pages.get_mut(&key)
+            && let Some(i) = v.iter().position(|&x| x == at)
+        {
+            v.swap_remove(i);
+            if v.is_empty() {
+                pages.remove(&key);
+            }
+            self.len.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Patched pages whose backing page lies in `region` at `[lo, hi)`.
+    fn hits(&self, region: RegionId, lo: u64, hi: u64) -> Vec<(SpaceId, u64)> {
+        if self.len.load(Ordering::Relaxed) == 0 {
+            return Vec::new();
+        }
+        let lo = lo & !0xfff;
+        self.lock()
+            .range((region, lo)..(region, hi))
+            .flat_map(|(_, v)| v.iter().copied())
+            .collect()
+    }
+}
+
+/// Warden-side syscall-site patching state of one space. Every decision comes from this
+/// state and the backing bytes, never from stub memory the guest can write.
+#[derive(Default)]
+struct Usertrap {
+    maps: std::collections::BTreeMap<u64, MapEntry>,
+    /// Traps per unpatched site (`u32::MAX`: not patchable).
+    hits: HashMap<u64, u32>,
+    /// Patched site -> syscall number.
+    sites: HashMap<u64, u32>,
+    pages: HashMap<u64, PatchedPage>,
+    /// Trampoline slot -> site; slots are never reused.
+    slot_sites: Vec<u64>,
+    free_pool: Vec<u32>,
+    next_pool: u32,
+    mem: Option<UtMem>,
+}
+
+impl Usertrap {
+    fn split(&mut self, at: u64) {
+        let Some((&start, &e)) = self.maps.range(..at).next_back() else {
+            return;
+        };
+        if e.end <= at {
+            return;
+        }
+        self.maps.insert(start, MapEntry { end: at, ..e });
+        let src = e.src.map(|(r, o)| (r, o + (at - start)));
+        self.maps.insert(at, MapEntry { src, ..e });
+    }
+
+    /// Split entries at `start` and `end`; return the keys of the entries inside.
+    fn carve(&mut self, start: u64, end: u64) -> Vec<u64> {
+        self.split(start);
+        self.split(end);
+        self.maps.range(start..end).map(|(&k, _)| k).collect()
+    }
+
+    fn remove(&mut self, start: u64, end: u64) {
+        for k in self.carve(start, end) {
+            self.maps.remove(&k);
+        }
+    }
+
+    fn entry(&self, addr: u64) -> Option<(u64, MapEntry)> {
+        let (&start, &e) = self.maps.range(..=addr).next_back()?;
+        (addr < e.end).then_some((start, e))
+    }
+
+    /// The mapping of `[start, end)` changes: its sites start counting afresh.
+    fn changed(&mut self, start: u64, end: u64) -> Vec<u64> {
+        self.hits
+            .retain(|&s, _| s.saturating_add(7) <= start || s >= end);
+        self.patched_in(start, end)
+    }
+
+    fn patched_in(&self, start: u64, end: u64) -> Vec<u64> {
+        self.pages
+            .keys()
+            .copied()
+            .filter(|&p| p >= start && p < end)
+            .collect()
+    }
+
+    /// Whether `[lo, hi)` of `region` is mapped writable anywhere in this space.
+    fn writable_alias(&self, region: RegionId, lo: u64, hi: u64) -> bool {
+        self.maps.iter().any(|(&k, e)| {
+            e.prot.write()
+                && e.src
+                    .is_some_and(|(r, o)| r == region && o < hi && lo < o + (e.end - k))
+        })
+    }
+}
+
+/// White-box syscall-site patching counters of one space.
+#[doc(hidden)]
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub struct UsertrapStats {
+    /// Sites currently patched.
+    pub patched_sites: usize,
+    /// Syscall exits that arrived as `SIGSYS`.
+    pub sigsys_exits: u64,
+    /// Syscall exits that arrived through a patched site.
+    pub patched_exits: u64,
+    /// `#UD` exits turned into syscalls (jump to `site + 5`, or `%gs` not the stub's).
+    pub ud_exits: u64,
+}
+
 struct StubProcess {
     pid: i32,
+    space: SpaceId,
+    /// Syscall-site patching state; `None` when patching is off.
+    ut: Option<Mutex<Usertrap>>,
+    ut_threshold: u32,
+    ut_index: Arc<UtIndex>,
     /// Chosen base address of this stub inside `X86_64_LAYOUT.stub_reserved`.
     stub_base: u64,
     /// Kernel process handle (Linux 5.3+) preventing PID-reuse signal delivery even
@@ -3209,7 +3730,11 @@ fn list_tids(pid: i32) -> Result<Vec<i32>, PlatformError> {
 }
 
 impl StubProcess {
-    fn spawn(config: SeccompTrapConfig) -> Result<Self, PlatformError> {
+    fn spawn(
+        config: SeccompTrapConfig,
+        space: SpaceId,
+        ut_index: Arc<UtIndex>,
+    ) -> Result<Self, PlatformError> {
         let code_fd = stub_code_memfd()?;
         let spawner = global_spawner()?;
         let mm_req_fd = create_memfd(b"rvisor-systrap-mmreq\0", sys::MFD_CLOEXEC, MM_REQ_SIZE)?;
@@ -3243,11 +3768,19 @@ impl StubProcess {
 
         let spin_tsc = ns_to_tsc(config.spin_ns);
         let has_fsgsbase = has_kernel_fsgsbase();
+        // The patched entry identifies its thread through `rdgsbase`.
+        let ut_on = has_fsgsbase && config.patch_threshold != 0;
 
         // SAFETY: Fresh zero-filled pages, uniquely accessed by the warden before `clone`.
         unsafe {
             raw_atomic(&raw const (*mm_req_ptr).mm_seq).store(0, Ordering::Relaxed);
             core::ptr::write_volatile(&raw mut (*mm_req_ptr).has_fsgsbase, u32::from(has_fsgsbase));
+            core::ptr::write_volatile(&raw mut (*mm_req_ptr).ut_on, u32::from(ut_on));
+            core::ptr::write_volatile(
+                &raw mut (*mm_req_ptr).has_xsave,
+                u32::from(std::is_x86_feature_detected!("xsave")),
+            );
+            core::ptr::write_volatile(&raw mut (*mm_req_ptr).mxcsr_mask, host_mxcsr_mask());
             core::ptr::write_volatile(&raw mut (*mm_req_ptr).spin_tsc, spin_tsc);
             core::ptr::write_volatile(&raw mut (*mm_req_ptr).boot_sigmask, ONLY_BOOT_UNMASKED);
             raw_atomic(&raw const (*proc_shm_ptr).proc_state)
@@ -3275,6 +3808,10 @@ impl StubProcess {
 
         let mut stub = Self {
             pid,
+            space,
+            ut: ut_on.then(|| Mutex::new(Usertrap::default())),
+            ut_threshold: config.patch_threshold,
+            ut_index,
             stub_base: 0,
             pidfd,
             reap_lock: Mutex::new(false),
@@ -3341,6 +3878,10 @@ impl StubProcess {
         unsafe {
             core::ptr::write_volatile(&raw mut (*stub.mm_req_ptr).vcpu_bpf_filters, filters);
             core::ptr::write_volatile(&raw mut (*stub.mm_req_ptr).vcpu_bpf_fprog, fprog);
+            core::ptr::write_volatile(
+                &raw mut (*stub.mm_req_ptr).ut_shm_base,
+                stub_base + VCPU_SHM_OFFSET,
+            );
         }
 
         // Create slot 0 eagerly so a single-vCPU space pays no thread creation in `run`.
@@ -3386,6 +3927,9 @@ impl StubProcess {
             shm,
             busy: AtomicBool::new(false),
             fp_owner: AtomicU32::new(0),
+            sigsys_exits: AtomicU64::new(0),
+            patched_exits: AtomicU64::new(0),
+            ud_exits: AtomicU64::new(0),
         };
         thread.state().store(STATE_BOOTING, Ordering::Relaxed);
         thread.stub_sleeping().store(0, Ordering::Relaxed);
@@ -4218,9 +4762,299 @@ impl StubProcess {
     }
 }
 
+fn lock_ut(ut: &Mutex<Usertrap>) -> std::sync::MutexGuard<'_, Usertrap> {
+    ut.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn stub_symbol_offset(sym: *const u8) -> u64 {
+    (sym as usize - (&raw const __rvisor_stub_code_start) as usize) as u64
+}
+
+/// Read one backing page as the stub would map it (zero past end of file).
+fn read_backing_page(
+    registry: &BackingRegistry,
+    page: u64,
+    region: RegionId,
+    offset: u64,
+) -> Result<[u8; 4096], PlatformError> {
+    let run = ExtentRun {
+        region,
+        offset,
+        len: 4096,
+    };
+    let at = GuestRange::new(page, 4096);
+    let r = resolve_map_source(registry, &X86_64_LAYOUT, at, MapSource::Extents(run))?;
+    let mut text = [0u8; 4096];
+    let mut done = 0;
+    while done < text.len() {
+        match sys::pread64(r.fd, &mut text[done..], r.file_offset + done as u64) {
+            Ok(0) => break,
+            Ok(n) => done += n,
+            Err(e) => return Err(errno_to_platform_error(e)),
+        }
+    }
+    Ok(text)
+}
+
+impl StubProcess {
+    /// Forget patched `page` (its stub mapping is already gone or replaced). The pool
+    /// slot is reused only if the stub no longer maps it (`free`).
+    fn ut_forget(&self, u: &mut Usertrap, page: u64, free: bool) {
+        if let Some(pp) = u.pages.remove(&page) {
+            u.sites.retain(|&s, _| s & !0xfff != page);
+            self.ut_index.remove(pp.key, (self.space, page));
+            if free {
+                u.free_pool.push(pp.pool);
+            }
+        }
+    }
+
+    /// Put `page`'s original backing back in place of its patched copy.
+    fn ut_restore(
+        &self,
+        u: &mut Usertrap,
+        registry: &BackingRegistry,
+        page: u64,
+    ) -> Result<(), PlatformError> {
+        let remap = match u.entry(page) {
+            Some((
+                start,
+                MapEntry {
+                    src: Some((region, off)),
+                    prot,
+                    ..
+                },
+            )) => {
+                let run = ExtentRun {
+                    region,
+                    offset: off + (page - start),
+                    len: 4096,
+                };
+                let at = GuestRange::new(page, 4096);
+                resolve_map_source(registry, &X86_64_LAYOUT, at, MapSource::Extents(run)).and_then(
+                    |r| {
+                        self.rpc_mmap(
+                            StubMmapArgs {
+                                addr: page,
+                                len: 4096,
+                                prot: prot_to_linux(prot) as u64,
+                                flags: r.flags as u64,
+                                fd: r.fd,
+                                offset: r.file_offset,
+                            },
+                            Some(region).zip(r._fd_guard.as_ref()),
+                        )
+                    },
+                )
+            }
+            _ => Err(PlatformError::InvalidArgument),
+        };
+        // Never leave a stale private copy mapped.
+        let res = remap.or_else(|_| self.rpc_munmap(page, 4096));
+        self.ut_forget(u, page, res.is_ok());
+        res
+    }
+
+    /// Map the usertrap memfd into the stub on first use; returns the warden mapping.
+    fn ut_mem(&self, u: &mut Usertrap) -> Result<usize, PlatformError> {
+        if let Some(m) = &u.mem {
+            return Ok(m.map.addr);
+        }
+        let fd = create_memfd(b"rvisor-usertrap\0", sys::MFD_CLOEXEC, UT_MEM_SIZE as usize)?;
+        let map = SharedMapping::new(&fd, UT_MEM_SIZE as usize)?;
+        let ro = open_readonly_memfd(fd.as_raw_fd())?;
+        let table = USERTRAP_TABLE.start;
+        let tramp = self.stub_base + UT_TRAMP_OFFSET;
+        let flags = u64::from(MAP_SHARED_FIXED);
+        let mut mm = self.lock_mm();
+        let args = [table, UT_MEM_TRAMP_OFF, u64::from(PROT_R), flags, 0, UT_FD];
+        self.mm_rpc_locked(&mut mm, CMD_MMAP_INSTALL, args, Some(ro.as_raw_fd()))?;
+        let args = [
+            tramp,
+            UT_TRAMP_SIZE,
+            u64::from(PROT_RX),
+            flags,
+            UT_MEM_TRAMP_OFF,
+            UT_FD,
+        ];
+        self.mm_rpc_locked(&mut mm, CMD_MMAP_FD, args, None)?;
+        let addr = map.addr;
+        u.mem = Some(UtMem { _fd: fd, map });
+        Ok(addr)
+    }
+
+    /// Patch the `mov $nr, %eax; syscall` at `site` into `jmp *slot`, in a fresh
+    /// stub-private copy of its page that replaces the old mapping in one `mmap`.
+    ///
+    /// A thread that ran the old `mov` and then fetches `site + 5` from the new page hits
+    /// `0x06` (`#UD`) with `rax = nr`; no thread ever sees a half-written instruction.
+    fn ut_patch(
+        &self,
+        u: &mut Usertrap,
+        registry: &BackingRegistry,
+        site: u64,
+        nr: u32,
+    ) -> Result<(), PlatformError> {
+        let page = site & !0xfff;
+        let off = (site - page) as usize;
+        let (start, e) = u.entry(page).ok_or(PlatformError::InvalidArgument)?;
+        let (region, region_off) = e.src.ok_or(PlatformError::InvalidArgument)?;
+        let page_off = region_off + (page - start);
+        // A private-file page may hold the guest's CoW writes, which a copy built from the
+        // file would undo: only shared memfd backings are patched.
+        let shared = registry
+            .get(region)
+            .is_some_and(|b| b.kind == RegionKind::SharedMemfd);
+        if !shared
+            || off > 4096 - 7
+            || e.end < page + 4096
+            || e.prot != Prot::READ.union(Prot::EXEC)
+            || u.writable_alias(region, page_off, page_off + 4096)
+            || u.slot_sites.len() as u64 >= UT_SLOTS
+            || nr > UT_MAX_NR
+        {
+            return Err(PlatformError::InvalidArgument);
+        }
+        let base = self.ut_mem(u)?;
+        let pool_addr = |p: u32| base + (UT_MEM_POOL_OFF + u64::from(p) * 4096) as usize;
+        let mut text = match u.pages.get(&page) {
+            Some(pp) => {
+                let mut t = [0u8; 4096];
+                // SAFETY: Pool slot `pp.pool` lies inside our live `UT_MEM_SIZE` mapping.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        pool_addr(pp.pool) as *const u8,
+                        t.as_mut_ptr(),
+                        4096,
+                    )
+                };
+                t
+            }
+            None => read_backing_page(registry, page, region, page_off)?,
+        };
+        let n = nr.to_le_bytes();
+        if text[off..off + 7] != [0xb8, n[0], n[1], n[2], n[3], 0x0f, 0x05] {
+            return Err(PlatformError::InvalidArgument);
+        }
+        let pool = match u.free_pool.pop() {
+            Some(p) => p,
+            None if u64::from(u.next_pool) < UT_POOL_PAGES => {
+                u.next_pool += 1;
+                u.next_pool - 1
+            }
+            None => return Err(PlatformError::OutOfMemory),
+        };
+
+        let slot = u.slot_sites.len() as u64;
+        let tramp = self.stub_base + UT_TRAMP_OFFSET + slot * UT_SLOT_BYTES;
+        let entry = self.stub_base + stub_symbol_offset(&raw const __rvisor_stub_ut_entry);
+        let mut t = [0xccu8; UT_SLOT_BYTES as usize];
+        t[..2].copy_from_slice(&[0x48, 0xb9]); // movabs rcx, imm64
+        t[2..10].copy_from_slice(&((u64::from(nr) << 48) | (site + 7)).to_le_bytes());
+        t[10] = 0xe9; // jmp rel32
+        t[11..15].copy_from_slice(&((entry.wrapping_sub(tramp + 15)) as u32).to_le_bytes());
+        let disp = (USERTRAP_TABLE.start + slot * 8) as u32;
+        text[off..off + 3].copy_from_slice(&[0xff, 0x24, 0x25]); // jmp *disp32
+        text[off + 3..off + 7].copy_from_slice(&disp.to_le_bytes());
+        // SAFETY: Trampoline slot, table slot and pool slot all lie inside our live
+        // `UT_MEM_SIZE` mapping; the stub maps the pool slot only after these writes.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                t.as_ptr(),
+                (base + (UT_MEM_TRAMP_OFF + slot * UT_SLOT_BYTES) as usize) as *mut u8,
+                t.len(),
+            );
+            core::ptr::write_volatile((base + (slot * 8) as usize) as *mut u64, tramp);
+            core::ptr::copy_nonoverlapping(text.as_ptr(), pool_addr(pool) as *mut u8, 4096);
+        }
+        u.slot_sites.push(site);
+
+        let args = [
+            page,
+            4096,
+            prot_to_linux(e.prot) as u64,
+            u64::from(MAP_SHARED_FIXED),
+            UT_MEM_POOL_OFF + u64::from(pool) * 4096,
+            UT_FD,
+        ];
+        let mapped = {
+            let mut mm = self.lock_mm();
+            self.mm_rpc_locked(&mut mm, CMD_MMAP_FD, args, None)
+        };
+        if let Err(err) = mapped {
+            u.free_pool.push(pool);
+            return Err(err);
+        }
+        let key = (region, page_off);
+        if let Some(old) = u.pages.insert(page, PatchedPage { pool, key }) {
+            u.free_pool.push(old.pool);
+        }
+        u.sites.insert(site, nr);
+        Ok(())
+    }
+
+    /// Turn a `#UD` that belongs to patching back into the syscall it stands for.
+    fn ut_fix_sigill(&self, regs: &mut UserRegs) -> bool {
+        let Some(ut) = &self.ut else {
+            return false;
+        };
+        let fallback = self.stub_base + stub_symbol_offset(&raw const __rvisor_stub_ut_fallback);
+        let (ret, nr) = if regs.rip == fallback {
+            // `%gs` was not a VcpuShm page; rcx still holds the trampoline's encoding.
+            let ret = regs.rcx & UT_RET_MASK;
+            if !is_canonical_user_addr(ret) || X86_64_LAYOUT.stub_reserved.contains(ret) {
+                return false;
+            }
+            (ret, regs.rcx >> 48)
+        } else if lock_ut(ut).sites.contains_key(&regs.rip.wrapping_sub(5)) {
+            // Jump to the old `syscall` of a patched site: the syscall in `rax`.
+            (regs.rip + 2, regs.rax)
+        } else {
+            return false;
+        };
+        regs.rip = ret;
+        regs.rcx = ret;
+        regs.r11 = regs.eflags;
+        regs.rax = nr;
+        regs.orig_rax = nr;
+        true
+    }
+
+    /// A synchronous signal at a trampoline entry is reported at its site.
+    fn ut_rewind(&self, regs: &mut UserRegs) {
+        let Some(ut) = &self.ut else {
+            return;
+        };
+        let off = regs.rip.wrapping_sub(self.stub_base + UT_TRAMP_OFFSET);
+        if off < UT_TRAMP_SIZE
+            && let Some(&site) = lock_ut(ut).slot_sites.get((off / UT_SLOT_BYTES) as usize)
+        {
+            regs.rip = site;
+        }
+    }
+
+    fn ut_stats(&self) -> UsertrapStats {
+        let mut st = UsertrapStats {
+            patched_sites: self.ut.as_ref().map_or(0, |ut| lock_ut(ut).sites.len()),
+            ..UsertrapStats::default()
+        };
+        for t in self.created_threads() {
+            st.sigsys_exits += t.sigsys_exits.load(Ordering::Relaxed);
+            st.patched_exits += t.patched_exits.load(Ordering::Relaxed);
+            st.ud_exits += t.ud_exits.load(Ordering::Relaxed);
+        }
+        st
+    }
+}
+
 impl Drop for StubProcess {
     fn drop(&mut self) {
         self.terminate_and_reap();
+        if let Some(ut) = &self.ut {
+            for (&page, pp) in &lock_ut(ut).pages {
+                self.ut_index.remove(pp.key, (self.space, page));
+            }
+        }
     }
 }
 
@@ -4358,6 +5192,7 @@ pub struct SeccompTrapPlatform {
     next_vcpu_id: AtomicU32,
     spaces: RwLock<HashMap<SpaceId, Arc<StubProcess>>>,
     vcpus: RwLock<HashMap<VcpuId, Arc<VcpuState>>>,
+    ut_index: Arc<UtIndex>,
     dying: DyingStubs,
 }
 
@@ -4405,6 +5240,7 @@ impl SeccompTrapPlatform {
             next_vcpu_id: AtomicU32::new(1),
             spaces: RwLock::new(HashMap::new()),
             vcpus: RwLock::new(HashMap::new()),
+            ut_index: Arc::default(),
             dying: DyingStubs::default(),
         })
     }
@@ -4450,6 +5286,21 @@ impl SeccompTrapPlatform {
             max_vcpu_threads: MAX_VCPU_THREADS,
             has_fsgsbase: has_kernel_fsgsbase(),
         })
+    }
+
+    /// Syscall-site patching counters of `space`.
+    #[doc(hidden)]
+    pub fn debug_usertrap_stats(&self, space: SpaceId) -> Option<UsertrapStats> {
+        self.get_space(space).ok().map(|s| s.ut_stats())
+    }
+
+    /// Replace the `MXCSR_MASK` `space`'s stub clamps with (tests of the stub-side clamp).
+    #[doc(hidden)]
+    pub fn debug_set_stub_mxcsr_mask(&self, space: SpaceId, mask: u32) {
+        if let Ok(stub) = self.get_space(space) {
+            // SAFETY: `mm_req_ptr` stays mapped for the lifetime of `StubProcess`.
+            unsafe { core::ptr::write_volatile(&raw mut (*stub.mm_req_ptr).mxcsr_mask, mask) };
+        }
     }
 
     /// Return `(slot, tid)` of every vCPU thread of `space`'s stub.
@@ -4535,7 +5386,11 @@ impl Platform for SeccompTrapPlatform {
     fn new_address_space(&self) -> Result<SpaceId, PlatformError> {
         let id = SpaceId(self.next_space_id.fetch_add(1, Ordering::Relaxed));
         drop(self.dying.sweep(None));
-        let stub = Arc::new(StubProcess::spawn(self.config)?);
+        let stub = Arc::new(StubProcess::spawn(
+            self.config,
+            id,
+            Arc::clone(&self.ut_index),
+        )?);
         let mut spaces = self
             .spaces
             .write()
@@ -4641,6 +5496,7 @@ impl Platform for SeccompTrapPlatform {
             MapSource::Device(_) => None,
         };
         let cache_key = region.zip(resolved._fd_guard.as_ref());
+        let mut ut = stub.ut.as_ref().map(lock_ut);
         let res = stub.rpc_mmap(
             StubMmapArgs {
                 addr: at.start,
@@ -4653,6 +5509,32 @@ impl Platform for SeccompTrapPlatform {
             cache_key,
         );
         drop(resolved);
+        let end = at.start + at.len;
+        if let Some(u) = ut.as_deref_mut() {
+            for page in u.changed(at.start, end) {
+                if res.is_ok() {
+                    stub.ut_forget(u, page, true);
+                } else {
+                    // The old mapping may still be there: never leave a copy untracked.
+                    let _ = stub.ut_restore(u, &self.registry, page);
+                }
+            }
+            u.remove(at.start, end);
+            if res.is_ok() {
+                let src = match src {
+                    MapSource::Extents(run) => Some((run.region, run.offset)),
+                    MapSource::Device(_) => None,
+                };
+                u.maps.insert(at.start, MapEntry { end, src, prot });
+            }
+        }
+        drop(ut);
+        if res.is_ok()
+            && prot.write()
+            && let MapSource::Extents(run) = src
+        {
+            self.ut_drop_aliases(run.region, run.offset, run.offset + run.len);
+        }
         res
     }
 
@@ -4660,13 +5542,60 @@ impl Platform for SeccompTrapPlatform {
     // every CPU running this mm, so no vCPU thread can observe the old mapping afterwards.
     fn protect(&self, space: SpaceId, at: GuestRange, prot: Prot) -> Result<(), PlatformError> {
         validate_guest_range(&X86_64_LAYOUT, at)?;
-        self.get_space(space)?
-            .rpc_mprotect(at.start, at.len, prot_to_linux(prot) as u64)
+        let stub = self.get_space(space)?;
+        let linux_prot = prot_to_linux(prot) as u64;
+        let Some(ut) = &stub.ut else {
+            return stub.rpc_mprotect(at.start, at.len, linux_prot);
+        };
+        let end = at.start + at.len;
+        let mut u = lock_ut(ut);
+        // Patched pages go back to their backing first, whatever the new protection.
+        for page in u.changed(at.start, end) {
+            stub.ut_restore(&mut u, &self.registry, page)?;
+        }
+        let res = stub.rpc_mprotect(at.start, at.len, linux_prot);
+        let mut written = Vec::new();
+        for k in u.carve(at.start, end) {
+            let e = u.maps.get_mut(&k).expect("carved entry");
+            // On failure Linux may have applied part of it: keep the union.
+            e.prot = if res.is_ok() {
+                prot
+            } else {
+                e.prot.union(prot)
+            };
+            if prot.write()
+                && let Some((r, o)) = e.src
+            {
+                written.push((r, o, o + (e.end - k)));
+            }
+        }
+        drop(u);
+        for (r, lo, hi) in written {
+            self.ut_drop_aliases(r, lo, hi);
+        }
+        res
     }
 
     fn unmap(&self, space: SpaceId, at: GuestRange) -> Result<(), PlatformError> {
         validate_guest_range(&X86_64_LAYOUT, at)?;
-        self.get_space(space)?.rpc_munmap(at.start, at.len)
+        let stub = self.get_space(space)?;
+        let Some(ut) = &stub.ut else {
+            return stub.rpc_munmap(at.start, at.len);
+        };
+        let end = at.start + at.len;
+        let mut u = lock_ut(ut);
+        let res = stub.rpc_munmap(at.start, at.len);
+        for page in u.changed(at.start, end) {
+            if res.is_ok() {
+                stub.ut_forget(&mut u, page, true);
+            } else {
+                let _ = stub.ut_restore(&mut u, &self.registry, page);
+            }
+        }
+        if res.is_ok() {
+            u.remove(at.start, end);
+        }
+        res
     }
 
     fn run(&self, vcpu: VcpuId, space: SpaceId, regs: &mut Regs) -> Result<Exit, PlatformError> {
@@ -4715,6 +5644,16 @@ impl Platform for SeccompTrapPlatform {
                 addr: regs.rip,
                 access: Access::EXEC,
             });
+        }
+
+        //    - Single-stepping onto a patched site: run its `mov` here and resume at the
+        //      old `syscall` (`#UD`, turned back into the syscall).
+        if regs.eflags & eflags::TF != 0
+            && let Some(ut) = &stub.ut
+            && let Some(&nr) = lock_ut(ut).sites.get(&regs.rip)
+        {
+            regs.rax = u64::from(nr);
+            regs.rip += 5;
         }
 
         // 3. B6: pull `vcpu`'s live FP state out of another space BEFORE leasing a thread
@@ -4805,6 +5744,111 @@ impl Platform for SeccompTrapPlatform {
 }
 
 impl SeccompTrapPlatform {
+    /// Count a `SIGSYS` syscall at its site and patch the site once it is hot.
+    fn ut_note_trap(&self, stub: &StubProcess, regs: &UserRegs) {
+        let Some(ut) = &stub.ut else {
+            return;
+        };
+        let site = regs.rip.wrapping_sub(7);
+        let Ok(nr) = u32::try_from(regs.orig_rax) else {
+            return;
+        };
+        let mut u = lock_ut(ut);
+        if nr > UT_MAX_NR || u.sites.contains_key(&site) {
+            return;
+        }
+        if u.hits.len() >= 4096 && !u.hits.contains_key(&site) {
+            u.hits.clear();
+        }
+        let n = u.hits.entry(site).or_insert(0);
+        if *n == u32::MAX {
+            return;
+        }
+        *n += 1;
+        if *n < stub.ut_threshold {
+            return;
+        }
+        let page = site & !0xfff;
+        let backing = u.entry(page).and_then(|(start, e)| {
+            let (r, o) = e.src?;
+            Some((r, o + (page - start)))
+        });
+        // A new copy is in the index before the other spaces are checked, so a writable
+        // mapping made after the check finds it and drops it (`ut_drop_aliases`).
+        let fresh = backing.filter(|_| !u.pages.contains_key(&page));
+        if let Some(key) = fresh {
+            stub.ut_index.add(key, (stub.space, page));
+        }
+        let next = match backing.map(|(r, o)| self.ut_writable_elsewhere(stub.space, r, o)) {
+            Some(Some(false)) => match stub.ut_patch(&mut u, &self.registry, site, nr) {
+                Ok(()) => None,
+                Err(_) => Some(u32::MAX),
+            },
+            Some(None) => Some(0), // another space is busy: count again
+            _ => Some(u32::MAX),
+        };
+        if let Some(key) = fresh
+            && !u.pages.contains_key(&page)
+        {
+            stub.ut_index.remove(key, (stub.space, page));
+        }
+        match next {
+            Some(n) => {
+                u.hits.insert(site, n);
+            }
+            None => {
+                u.hits.remove(&site);
+            }
+        }
+    }
+
+    /// Whether the backing page `(region, off)` is mapped writable in another space
+    /// (`None` if one of them is busy; the caller holds its own space's state).
+    fn ut_writable_elsewhere(&self, me: SpaceId, region: RegionId, off: u64) -> Option<bool> {
+        let spaces = self
+            .spaces
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (&id, stub) in spaces.iter() {
+            if id == me {
+                continue;
+            }
+            let Some(ut) = &stub.ut else {
+                continue;
+            };
+            match ut.try_lock() {
+                Ok(u) if u.writable_alias(region, off, off + 4096) => return Some(true),
+                Ok(_) => {}
+                Err(std::sync::TryLockError::Poisoned(p)) => {
+                    if p.into_inner().writable_alias(region, off, off + 4096) {
+                        return Some(true);
+                    }
+                }
+                Err(std::sync::TryLockError::WouldBlock) => return None,
+            }
+        }
+        Some(false)
+    }
+
+    /// `[lo, hi)` of `region` was just mapped writable: drop every patched copy of it.
+    fn ut_drop_aliases(&self, region: RegionId, lo: u64, hi: u64) {
+        for (space, page) in self.ut_index.hits(region, lo, hi) {
+            let Ok(stub) = self.get_space(space) else {
+                continue;
+            };
+            let Some(ut) = &stub.ut else {
+                continue;
+            };
+            let mut u = lock_ut(ut);
+            if u.pages
+                .get(&page)
+                .is_some_and(|pp| pp.key.0 == region && pp.key.1 + 4096 > lo && pp.key.1 < hi)
+            {
+                let _ = stub.ut_restore(&mut u, &self.registry, page);
+            }
+        }
+    }
+
     /// Pull `vcpu`'s live FP state out of a different space BEFORE leasing a thread in the
     /// target space, eliminating lease-order deadlocks during concurrent A<->B migrations (B6).
     fn pull_fp_from_other_space(
@@ -4880,12 +5924,30 @@ impl SeccompTrapPlatform {
             let (out_regs, exit_kind, signo, code, addr, err, trapno) = stub.read_exit_state(t);
             *regs = out_regs;
             match exit_kind {
-                EXIT_SYSCALL => Ok(Exit::Syscall),
-                EXIT_FAULT => Ok(Exit::Fault {
-                    addr,
-                    access: decode_x86_fault_access(trapno, err),
-                }),
-                EXIT_SIGNAL => Ok(Exit::Signal(SignalInfo { signo, code, addr })),
+                EXIT_SYSCALL => {
+                    t.sigsys_exits.fetch_add(1, Ordering::Relaxed);
+                    self.ut_note_trap(stub, regs);
+                    Ok(Exit::Syscall)
+                }
+                EXIT_SYSCALL_PATCHED => {
+                    t.patched_exits.fetch_add(1, Ordering::Relaxed);
+                    Ok(Exit::Syscall)
+                }
+                EXIT_SIGNAL if signo == SIGILL && stub.ut_fix_sigill(regs) => {
+                    t.ud_exits.fetch_add(1, Ordering::Relaxed);
+                    Ok(Exit::Syscall)
+                }
+                EXIT_FAULT => {
+                    stub.ut_rewind(regs);
+                    Ok(Exit::Fault {
+                        addr,
+                        access: decode_x86_fault_access(trapno, err),
+                    })
+                }
+                EXIT_SIGNAL => {
+                    stub.ut_rewind(regs);
+                    Ok(Exit::Signal(SignalInfo { signo, code, addr }))
+                }
                 EXIT_KICKED => Ok(Exit::Kicked),
                 _ => {
                     // Invalid `sig_exit_kind` indicates corrupted/forged SHM; kill fail-closed.
@@ -4997,6 +6059,43 @@ mod tests {
                 other => panic!("unexpected BPF opcode {other:#x}"),
             }
         }
+    }
+
+    /// Every instruction from the return of the patched-mode command loop to the guest
+    /// resume (the latch check, both resume paths, the slow-resume `ud2`) lies inside
+    /// `[__rvisor_stub_ut_tail, __rvisor_stub_ut_tail_end)`, where the signal handler
+    /// reports a kick at once instead of latching it.
+    #[test]
+    fn usertrap_resume_tail_covers_everything_after_the_command_loop() {
+        let start = (&raw const __rvisor_stub_code_start) as usize;
+        let tail = (&raw const __rvisor_stub_ut_tail) as usize;
+        let end = (&raw const __rvisor_stub_ut_tail_end) as usize;
+        let slow = (&raw const __rvisor_stub_ut_slow_resume) as usize;
+        // SAFETY: All three symbols lie inside the stub's `.text` blob.
+        let byte = |a: usize| unsafe { core::ptr::read((a) as *const u8) };
+        // The tail starts right after `call rel32` (`e8`) into the command loop.
+        assert_eq!(byte(tail - 5), 0xe8);
+        let rel = i32::from_le_bytes([
+            byte(tail - 4),
+            byte(tail - 3),
+            byte(tail - 2),
+            byte(tail - 1),
+        ]);
+        let target = tail.wrapping_add_signed(rel as isize);
+        assert!(target >= (&raw const __rvisor_stub_vcpu_start) as usize && target < tail);
+        // ...and ends with `jmp gs:[ut_ret]` (`65 ff 24 25 disp32`), then the slow-resume `ud2`.
+        assert_eq!([byte(slow), byte(slow + 1)], [0x0f, 0x0b]);
+        assert_eq!(slow + 2, end);
+        assert_eq!(
+            [
+                byte(slow - 8),
+                byte(slow - 7),
+                byte(slow - 6),
+                byte(slow - 5)
+            ],
+            [0x65, 0xff, 0x24, 0x25]
+        );
+        assert!(start < tail && tail < slow);
     }
 
     #[test]

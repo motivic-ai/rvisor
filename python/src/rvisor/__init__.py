@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from .client import Client, generate_request_id, resolve_api_key, resolve_api_url
+from .console import ConsoleExit, ConsoleSession, ConsoleStart, SandboxOutput
 from .compute import (
     AuthMode,
     BalancingPolicy,
@@ -140,6 +141,10 @@ __all__ = [
     "Snapshot",
     "ExecResult",
     "Client",
+    "ConsoleExit",
+    "ConsoleSession",
+    "ConsoleStart",
+    "SandboxOutput",
     "JobTier",
     "JobRuntime",
     # Compute primitives

@@ -4541,6 +4541,9 @@ fn audit_residual_cold_lookup_vs_unlink_rename_no_resurrection_or_leak() {
         ) -> Result<(), Errno> {
             self.inner.destroy_file_content(thread, fc)
         }
+        fn release_file_content(&self, thread: &RegisteredThread, fc: Handle<FileContent>) {
+            self.inner.release_file_content(thread, fc)
+        }
     }
 
     let mut env = TestEnv::new();

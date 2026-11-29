@@ -19,6 +19,7 @@ pub enum ErrorCode {
     OutOfBounds = 7,
     Io = 8,
     Internal = 9,
+    QuotaExceeded = 10,
 }
 
 impl ErrorCode {
@@ -34,6 +35,7 @@ impl ErrorCode {
             7 => Some(Self::OutOfBounds),
             8 => Some(Self::Io),
             9 => Some(Self::Internal),
+            10 => Some(Self::QuotaExceeded),
             _ => None,
         }
     }
@@ -66,6 +68,8 @@ pub enum PagerError {
     VerificationFailed(String),
     /// Requested byte range exceeded the object's bounds or overflowed.
     OutOfBounds { offset: u64, len: u64, total: u64 },
+    /// The resolve would take the job past `max_job_bytes` of cache files handed to it.
+    QuotaExceeded(String),
     /// IPC peer or daemon closed the session.
     Closed,
     /// Structured error returned by the remote pager daemon.
@@ -87,6 +91,7 @@ impl PagerError {
             }
             Self::VerificationFailed(_) => (ErrorCode::VerificationFailed, self.to_string()),
             Self::OutOfBounds { .. } => (ErrorCode::OutOfBounds, self.to_string()),
+            Self::QuotaExceeded(_) => (ErrorCode::QuotaExceeded, self.to_string()),
             Self::Io(_) => (ErrorCode::Io, self.to_string()),
             Self::Closed => (ErrorCode::Io, self.to_string()),
             Self::Remote { code, message } => (*code, message.clone()),
@@ -132,6 +137,7 @@ impl PagerError {
             ErrorCode::ExternalContentChanged => Self::ExternalContentChanged(message),
             ErrorCode::VerificationFailed => Self::VerificationFailed(message),
             ErrorCode::OutOfBounds => Self::Remote { code, message },
+            ErrorCode::QuotaExceeded => Self::QuotaExceeded(message),
             ErrorCode::Io | ErrorCode::Internal => Self::Remote { code, message },
         }
     }
@@ -165,6 +171,7 @@ impl fmt::Display for PagerError {
                 f,
                 "range out of bounds: offset {offset} + len {len} exceeds total {total}"
             ),
+            Self::QuotaExceeded(msg) => write!(f, "pager job quota exceeded: {msg}"),
             Self::Closed => f.write_str("pager IPC connection closed"),
             Self::Remote { code, message } => write!(f, "remote pager error ({code:?}): {message}"),
         }
