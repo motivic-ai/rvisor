@@ -1336,3 +1336,168 @@ fn review_regressions_versioned_list_fallback_delete_pin_verify_and_revoke_race(
         "revoked grant must not leave stale entries in ExternalRangeStore cache"
     );
 }
+
+#[test]
+fn s3_admin_copy_object_rustls_and_paginated_listing() {
+    use rvisor_blob::{RustlsHttpTransport, decode_pem_certificates};
+    use std::sync::atomic::AtomicUsize;
+
+    let server = MockS3Server::start().expect("start mock s3");
+    server.set_require_auth(true);
+    server.add_credentials(S3Credentials::new("admin-ak", "admin-sk"));
+
+    // RustlsHttpTransport works transparently for http:// requests too.
+    let tls_transport = Arc::new(RustlsHttpTransport::default());
+    let mut main_cfg = S3Config::new(
+        server.endpoint(),
+        "us-east-1",
+        "admin-bucket",
+        "admin-ak",
+        "admin-sk",
+    );
+    main_cfg.prefix = Some("main".into());
+    main_cfg.versioned = true;
+    let main_store =
+        S3Store::with_transport(main_cfg.clone(), tls_transport.clone()).expect("main store");
+
+    // 1. create_bucket (idempotent) + put_bucket_versioning
+    main_store.create_bucket().expect("create bucket");
+    main_store
+        .create_bucket()
+        .expect("create bucket idempotent");
+    assert_eq!(server.is_bucket_versioned("admin-bucket"), Some(false));
+    main_store
+        .put_bucket_versioning(true)
+        .expect("enable versioning");
+    assert_eq!(server.is_bucket_versioned("admin-bucket"), Some(true));
+
+    // 2. get_bucket_lifecycle (404 -> None), put_bucket_lifecycle (with Content-MD5), round-trip
+    assert_eq!(
+        main_store
+            .get_bucket_lifecycle()
+            .expect("get empty lifecycle"),
+        None
+    );
+    let lifecycle_xml = r#"<LifecycleConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Rule><ID>expire-staging</ID><Filter><Prefix>staging/</Prefix></Filter><Status>Enabled</Status><Expiration><Days>1</Days></Expiration></Rule></LifecycleConfiguration>"#;
+    main_store
+        .put_bucket_lifecycle(lifecycle_xml)
+        .expect("put lifecycle");
+    let got_lc = main_store
+        .get_bucket_lifecycle()
+        .expect("get lifecycle")
+        .expect("lifecycle present");
+    assert!(got_lc.contains("expire-staging"));
+    assert!(got_lc.contains("staging/"));
+
+    // 3. Server-side CopyObject: verify ZERO request body bytes traverse client
+    struct BodyRecordingTransport {
+        inner: RustlsHttpTransport,
+        last_put_body_len: AtomicUsize,
+    }
+    impl HttpTransport for BodyRecordingTransport {
+        fn send(&self, req: HttpRequest) -> Result<HttpResponse, BlobError> {
+            if req.method == "PUT" {
+                self.last_put_body_len
+                    .store(req.body.len(), Ordering::SeqCst);
+            }
+            self.inner.send(req)
+        }
+    }
+    let rec_transport = Arc::new(BodyRecordingTransport {
+        inner: RustlsHttpTransport::default(),
+        last_put_body_len: AtomicUsize::new(usize::MAX),
+    });
+    let mut staging_cfg = main_cfg.clone();
+    staging_cfg.prefix = Some("staging".into());
+    let staging_store =
+        S3Store::with_transport(staging_cfg, rec_transport.clone()).expect("staging store");
+
+    let payload = vec![0x5Au8; 16 * 1024];
+    let (blob_id, m1) = main_store.put_data(&payload).expect("put main");
+    assert!(m1.version_id.is_some());
+
+    let copy_meta = staging_store
+        .copy_blob_from(&main_store, &blob_id)
+        .expect("copy_blob_from");
+    assert_eq!(
+        rec_transport.last_put_body_len.load(Ordering::SeqCst),
+        0,
+        "CopyObject must transmit 0 request body bytes"
+    );
+    assert!(copy_meta.version_id.is_some());
+    assert_ne!(copy_meta.version_id, m1.version_id);
+    assert_eq!(staging_store.get(&blob_id).expect("get copied"), payload);
+
+    // CopyObject missing source returns BlobError::NotFound
+    let missing_id = hash_data(b"missing-copy-src");
+    assert!(matches!(
+        staging_store.copy_blob_from(&main_store, &missing_id),
+        Err(BlobError::NotFound(id)) if id == missing_id
+    ));
+
+    // CopyObject missing bucket returns HttpStatus 404 (not NotFound)
+    assert!(matches!(
+        staging_store.copy_object("no-such-bucket", "d/abc", &blob_id),
+        Err(BlobError::HttpStatus { status: 404, .. })
+    ));
+
+    // 4. Paginated listing across multiple pages
+    for i in 0..5u32 {
+        let data = format!("page-blob-{i}").into_bytes();
+        main_store.put_data(&data).expect("put paged");
+    }
+    let mut v2_count = 0usize;
+    let v2_stats = main_store
+        .list_objects_v2_paginated("main/d/", Some(2), |page| {
+            v2_count += page.len();
+            Ok(())
+        })
+        .expect("list_objects_v2_paginated");
+    assert_eq!(v2_count, 6);
+    assert_eq!(v2_stats.objects, 6);
+    assert_eq!(v2_stats.pages, 3);
+    assert!(v2_stats.xml_bytes > 0);
+
+    let mut ver_count = 0usize;
+    let ver_stats = main_store
+        .list_versions_paginated("main/d/", Some(2), |page, _dm| {
+            ver_count += page.len();
+            Ok(())
+        })
+        .expect("list_versions_paginated");
+    assert_eq!(ver_count, 6);
+    assert_eq!(ver_stats.objects, 6);
+    assert_eq!(ver_stats.pages, 3);
+
+    // 5. RustlsHttpTransport custom PEM error handling & scheme validation
+    assert!(decode_pem_certificates(b"invalid").is_err());
+    assert!(
+        RustlsHttpTransport::with_custom_root_certs_pem(
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            b"not-a-cert"
+        )
+        .is_err()
+    );
+    assert!(
+        RustlsHttpTransport::with_custom_root_certs_der(
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            Vec::new()
+        )
+        .is_err()
+    );
+    let bad_scheme_req = HttpRequest {
+        scheme: "ftp".into(),
+        method: "GET".into(),
+        url_host: "127.0.0.1:80".into(),
+        host_header: "127.0.0.1:80".into(),
+        target: "/".into(),
+        headers: Vec::new(),
+        body: Vec::new(),
+    };
+    assert!(matches!(
+        tls_transport.send(bad_scheme_req),
+        Err(BlobError::InvalidConfig(_))
+    ));
+}
