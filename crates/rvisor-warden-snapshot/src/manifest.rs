@@ -18,7 +18,8 @@ use std::collections::HashMap;
 use rvisor_blob::{BlobId, BlobMeta, BlobSlice, BlobStore, IndexEnvelope, IndexKind, split_fixed};
 use rvisor_kernel_table::Handle;
 use rvisor_kernel_task::{
-    RestartRecord, SnapshotClocks, TaskFpState, TaskGeneralRegs, TaskPrivateState,
+    PlainSigAction, ProcessSnapshotState, QueuedSigInfo, RLIM_NLIMITS, RLimit, RestartRecord,
+    SnapshotClocks, TASK_COMM_LEN, TaskFpState, TaskGeneralRegs, TaskPrivateState,
 };
 use rvisor_protocol::{HostArch, JobId};
 
@@ -27,11 +28,14 @@ use crate::error::SnapshotError;
 /// Binary magic header for a [`SnapshotManifest`] payload (`"RVSM"`).
 pub const SNAPSHOT_MANIFEST_MAGIC: [u8; 4] = *b"RVSM";
 
-/// Current wire version for [`SnapshotManifest`] payloads.
-pub const SNAPSHOT_MANIFEST_VERSION: u16 = 1;
+/// Current wire version for [`SnapshotManifest`] payloads. Version 2 added
+/// [`CapturedTaskState::process`] to every live task record.
+pub const SNAPSHOT_MANIFEST_VERSION: u16 = 2;
 
-/// Minimum supported wire version for [`SnapshotManifest`] payloads.
-pub const MIN_SNAPSHOT_MANIFEST_VERSION: u16 = 1;
+/// Minimum supported wire version for [`SnapshotManifest`] payloads. Version 1
+/// carried no signal state, so restoring it would silently drop handlers and
+/// pending signals; it is refused instead.
+pub const MIN_SNAPSHOT_MANIFEST_VERSION: u16 = 2;
 
 /// Manifest header flag: `parent_manifest` is stored strictly inline as raw provenance bytes
 /// (`1 + 33` bytes) rather than interned in `IndexEnvelope::refs` (Issue #100 GC independence).
@@ -57,19 +61,19 @@ pub const MAX_TABLE_IMAGE_SLICES: usize = 65_536;
 
 const NO_REF: u32 = u32::MAX;
 
-/// Bitflags selecting which logical parts are carried by a snapshot manifest.
+/// Bitflags naming the logical parts a snapshot manifest carries. A capture is
+/// asked for a set of parts and records the ones it was given state for.
 ///
-/// - [`Self::FILESYSTEM`] is **always required**.
-/// - [`Self::MEMORY`] is optional; without it, the manifest represents a
-///   filesystem-only image (cold boot).
-/// - [`Self::GPU`] is optional and **must** fail validation unless
-///   [`Self::MEMORY`] is also set.
+/// - At least one of [`Self::FILESYSTEM`] and [`Self::MEMORY`] is set.
+/// - [`Self::FILESYSTEM`] without [`Self::MEMORY`] is a filesystem-only image
+///   (cold boot).
+/// - [`Self::GPU`] **must** fail validation unless [`Self::MEMORY`] is also set.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
 #[repr(transparent)]
 pub struct SnapshotParts(pub u32);
 
 impl SnapshotParts {
-    /// Filesystem roots and table images (always required).
+    /// Filesystem roots and table images.
     pub const FILESYSTEM: Self = Self(1 << 0);
     /// Guest address-space and file-cache memory extent tree.
     pub const MEMORY: Self = Self(1 << 1);
@@ -105,9 +109,9 @@ impl SnapshotParts {
         self.0 == Self::FILESYSTEM.0
     }
 
-    /// Enforce Issue #100 part invariants:
+    /// Enforce the part invariants:
     /// 1. Reject unknown bits.
-    /// 2. Require [`Self::FILESYSTEM`].
+    /// 2. Require [`Self::FILESYSTEM`] or [`Self::MEMORY`].
     /// 3. Reject [`Self::GPU`] without [`Self::MEMORY`].
     pub const fn validate(self) -> Result<(), SnapshotError> {
         if (self.0 & !Self::KNOWN_MASK.0) != 0 {
@@ -115,9 +119,9 @@ impl SnapshotParts {
                 "unknown SnapshotParts bits set",
             ));
         }
-        if !self.contains(Self::FILESYSTEM) {
+        if !self.contains(Self::FILESYSTEM) && !self.contains(Self::MEMORY) {
             return Err(SnapshotError::InvalidParts(
-                "SnapshotParts::FILESYSTEM is always required",
+                "SnapshotParts needs FILESYSTEM or MEMORY",
             ));
         }
         if self.contains(Self::GPU) && !self.contains(Self::MEMORY) {
@@ -284,6 +288,8 @@ pub struct CapturedTaskState {
     pub fp_state: TaskFpState,
     pub restart_record: RestartRecord,
     pub private_state: TaskPrivateState,
+    /// Signal dispositions, pending signals, limits and identity of the task's process.
+    pub process: ProcessSnapshotState,
 }
 
 /// Complete snapshot manifest persisted as [`IndexEnvelope`] of kind
@@ -526,7 +532,8 @@ impl SnapshotManifest {
         let format_version = r.read_u16()?;
         if !(MIN_SNAPSHOT_MANIFEST_VERSION..=SNAPSHOT_MANIFEST_VERSION).contains(&format_version) {
             return Err(SnapshotError::InvalidManifest(format!(
-                "unsupported SnapshotManifest version {format_version}"
+                "unsupported SnapshotManifest version {format_version} (this build reads \
+                 {MIN_SNAPSHOT_MANIFEST_VERSION}..={SNAPSHOT_MANIFEST_VERSION}; take a new snapshot)"
             )));
         }
         let flags = r.read_u16()?;
@@ -1339,6 +1346,91 @@ fn encode_captured_task_state(out: &mut Vec<u8>, task: &CapturedTaskState) {
     out.extend_from_slice(&st.saved_sigmask.to_le_bytes());
     out.extend_from_slice(&st.sigaltstack_flags.to_le_bytes());
     out.extend_from_slice(&st.has_saved_sigmask.to_le_bytes());
+
+    let ps = &task.process;
+    out.extend_from_slice(&(ps.actions.len() as u32).to_le_bytes());
+    for (signo, act) in &ps.actions {
+        out.extend_from_slice(&signo.to_le_bytes());
+        out.extend_from_slice(&act.handler.to_le_bytes());
+        out.extend_from_slice(&act.flags.to_le_bytes());
+        out.extend_from_slice(&act.restorer.to_le_bytes());
+        out.extend_from_slice(&act.mask.to_le_bytes());
+    }
+    for queue in [&ps.task_pending, &ps.group_pending] {
+        out.extend_from_slice(&(queue.len() as u32).to_le_bytes());
+        for info in queue {
+            out.extend_from_slice(&info.signo.to_le_bytes());
+            out.extend_from_slice(&info.errno.to_le_bytes());
+            out.extend_from_slice(&info.code.to_le_bytes());
+            out.extend_from_slice(&info.fields);
+        }
+    }
+    for limit in &ps.limits {
+        out.extend_from_slice(&limit.cur.to_le_bytes());
+        out.extend_from_slice(&limit.max.to_le_bytes());
+    }
+    out.extend_from_slice(&ps.dumpable.to_le_bytes());
+    out.extend_from_slice(&ps.comm);
+    out.extend_from_slice(&ps.pdeathsig.to_le_bytes());
+    out.push(u8::from(ps.child_subreaper));
+    out.extend_from_slice(&ps.next_tid.to_le_bytes());
+}
+
+fn read_i32(r: &mut PayloadReader<'_>) -> Result<i32, SnapshotError> {
+    Ok(r.read_u32()? as i32)
+}
+
+fn decode_pending_queue(r: &mut PayloadReader<'_>) -> Result<Vec<QueuedSigInfo>, SnapshotError> {
+    let count = r.read_u32()? as usize;
+    let mut queue = Vec::with_capacity(count.min(1024));
+    for _ in 0..count {
+        queue.push(QueuedSigInfo {
+            signo: read_i32(r)?,
+            errno: read_i32(r)?,
+            code: read_i32(r)?,
+            _pad: 0,
+            fields: r.read_bytes(112)?.try_into().expect("112 bytes"),
+        });
+    }
+    Ok(queue)
+}
+
+fn decode_process_state(r: &mut PayloadReader<'_>) -> Result<ProcessSnapshotState, SnapshotError> {
+    let action_count = r.read_u32()? as usize;
+    let mut actions = Vec::with_capacity(action_count.min(64));
+    for _ in 0..action_count {
+        let signo = read_i32(r)?;
+        actions.push((
+            signo,
+            PlainSigAction {
+                handler: r.read_u64()?,
+                flags: r.read_u64()?,
+                restorer: r.read_u64()?,
+                mask: r.read_u64()?,
+            },
+        ));
+    }
+    let task_pending = decode_pending_queue(r)?;
+    let group_pending = decode_pending_queue(r)?;
+    let mut limits = [RLimit::default(); RLIM_NLIMITS];
+    for limit in &mut limits {
+        limit.cur = r.read_u64()?;
+        limit.max = r.read_u64()?;
+    }
+    Ok(ProcessSnapshotState {
+        actions,
+        task_pending,
+        group_pending,
+        limits,
+        dumpable: r.read_u32()?,
+        comm: r
+            .read_bytes(TASK_COMM_LEN)?
+            .try_into()
+            .expect("TASK_COMM_LEN bytes"),
+        pdeathsig: read_i32(r)?,
+        child_subreaper: read_bool(r, "child_subreaper")?,
+        next_tid: r.read_u32()?,
+    })
 }
 
 fn decode_captured_task_state(
@@ -1421,5 +1513,6 @@ fn decode_captured_task_state(
         fp_state,
         restart_record,
         private_state,
+        process: decode_process_state(r)?,
     })
 }

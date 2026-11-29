@@ -1028,18 +1028,21 @@ impl<P: Platform> MmManager<P> {
     /// Synchronously write-protect all writable mappings in `as_handle` (for M3 snapshots
     /// and Hazard A:F6 testing).
     ///
-    /// For every `MAP_SHARED` file mapping in `as_handle`, also marks the underlying
-    /// `FileContent` copy-on-write and write-protects every other `MAP_SHARED` mapper
-    /// via [`Self::write_protect_file_content`], strictly preserving lock order and never
-    /// holding `AddressSpaceMapping (40)` across `Platform::protect`.
+    /// For every file mapping in `as_handle`, also marks the underlying `FileContent`
+    /// copy-on-write and write-protects every `MAP_SHARED` mapper via
+    /// [`Self::write_protect_file_content`], strictly preserving lock order and never
+    /// holding `AddressSpaceMapping (40)` across `Platform::protect`. A clean
+    /// `MAP_PRIVATE` page is the `FileContent`'s own cached page, so without this a later
+    /// `write_file` would land in place on a page a snapshot holds frozen; with it that
+    /// write copies the page up and the private mapper faults in the new one, as before.
     pub fn write_protect_address_space(
         &self,
         as_handle: Handle<AddressSpace>,
     ) -> Result<(), MmError> {
         let slot = self.get_slot(as_handle)?;
 
-        // Step 1: Under AddressSpaceMapping (40, read), collect all distinct MAP_SHARED FileContents.
-        let shared_fcs: BTreeSet<Handle<FileContent>> = {
+        // Step 1: Under AddressSpaceMapping (40, read), collect all distinct mapped FileContents.
+        let mapped_fcs: BTreeSet<Handle<FileContent>> = {
             let _map_r = self
                 .mapping_lock
                 .read(&self.as_table, as_handle)
@@ -1050,14 +1053,14 @@ impl<P: Platform> MmManager<P> {
                 .expect("mapping_lock guarantees reader safety");
             idx.entries()
                 .iter()
-                .filter(|e| e.is_file_backed() && e.flags.is_shared())
+                .filter(|e| e.is_file_backed())
                 .map(|e| e.file_content)
                 .collect()
         };
 
-        // Step 2: With Level 40 dropped, write-protect every referenced MAP_SHARED FileContent
-        // (strictly Level 50 -> Level 100 across all mappers).
-        for fc in shared_fcs {
+        // Step 2: With Level 40 dropped, freeze every referenced FileContent
+        // (strictly Level 50 -> Level 100 across all MAP_SHARED mappers).
+        for fc in mapped_fcs {
             match self.write_protect_file_content(fc) {
                 Ok(()) | Err(MmError::InvalidFileContent) => {}
                 Err(e) => return Err(e),

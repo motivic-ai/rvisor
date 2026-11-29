@@ -4967,3 +4967,107 @@ fn lazy_restore_keeps_private_file_links_across_restore_capture_restore() {
         }
     }
 }
+
+// ===========================================================================
+// Issue #347: clean MAP_PRIVATE file pages are point-in-time
+// ===========================================================================
+
+#[test]
+fn pwrite_after_the_stop_does_not_reach_a_clean_private_file_page_in_the_snapshot() {
+    let _h = test_host();
+    let store: Arc<dyn BlobStore> = Arc::new(MemoryStore::new());
+    let va = 0x5000_0000u64;
+    let new_mm = |q: &Arc<QuiescenceDomain>| {
+        let ts = TableSet::new(Arc::clone(q));
+        MmManager::new(
+            &ts,
+            Arc::new(ExtentPool::new()),
+            MockPlatform::new(),
+            MmConfig::default(),
+        )
+        .unwrap()
+    };
+    let q = QuiescenceDomain::new();
+    let tasks = TaskTables::new(Arc::clone(&q)).unwrap();
+    let stw = StopTheWorldCoordinator::new();
+    let mm = new_mm(&q);
+    let reg = q.register();
+    let as_h = mm.create_address_space(&reg).unwrap();
+    let fc = mm.create_file_content(&reg).unwrap();
+    mm.write_file(fc, 0, &[0u8; PAGE_SIZE]).unwrap();
+    mm.mmap_file(
+        &reg,
+        as_h,
+        va,
+        PAGE_SIZE_U64,
+        Prot::READ,
+        MAP_PRIVATE | MAP_FIXED,
+        fc,
+        0,
+    )
+    .unwrap();
+    let mut page = [0xFFu8; PAGE_SIZE];
+    mm.copy_in(as_h, va, &mut page).unwrap();
+    assert_eq!(page, [0u8; PAGE_SIZE]);
+
+    let input = CaptureInput {
+        tasks: &tasks,
+        stw: &stw,
+        quiescence: &q,
+        clock_rebase: None,
+        mm: Some(&mm),
+        address_spaces: &[(1, as_h)],
+        file_contents: &[],
+        tables: &[],
+        secrets_provider: None,
+    };
+    let frozen = SnapshotEngine::prepare_snapshot_stw(
+        &input,
+        CaptureOptions::durable_full(JobId::new(1, 347), HostArch::Arm64),
+        &SnapshotLineage::new(),
+        |_| {},
+    )
+    .unwrap();
+    // The guest runs again and writes the file before the commit reads the page.
+    mm.write_file(fc, 0, b"LIVE DATA").unwrap();
+    let committed = frozen.commit_to_store(&store).unwrap();
+
+    mm.copy_in(as_h, va, &mut page).unwrap();
+    assert_eq!(
+        &page[..9],
+        b"LIVE DATA",
+        "a clean private page still sees later file writes"
+    );
+
+    let q2 = QuiescenceDomain::new();
+    let mm2 = new_mm(&q2);
+    let reg2 = q2.register();
+    let sr = SchemaRegistry::new();
+    let clk = ClockRebase::new();
+    let mut empty_tables: [&mut dyn rvisor_warden_snapshot::SnapshotTableTarget; 0] = [];
+    let mut r_in = RestoreInput {
+        schema_registry: &sr,
+        clock_rebase: &clk,
+        tasks: None,
+        mm: Some(&mm2),
+        thread: Some(&reg2),
+        deferred: None,
+        tables: &mut empty_tables,
+        resource_rebuilders: &[],
+        identity_hook: None,
+        clone_hooks: &[],
+    };
+    let restored = SnapshotEngine::restore_snapshot(
+        &store,
+        &committed.manifest_id,
+        RestoreOptions::resume(1),
+        &mut r_in,
+    )
+    .unwrap();
+    mm2.copy_in(restored.restored_spaces[0].1, va, &mut page)
+        .unwrap();
+    assert_eq!(
+        page, [0u8; PAGE_SIZE],
+        "the snapshot holds the page as it was at the stop"
+    );
+}
