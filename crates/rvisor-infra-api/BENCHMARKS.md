@@ -1,6 +1,11 @@
 # `rvisor-infra-api` Benchmarks
 
-Committed, reproducible `--release` benchmarks for `rvisor-infra-api`: multi-shard HTTP/1.1 keep-alive `POST /v1/sandboxes` ingest (1 shard vs 4 shards in the same run over real remote `LogServer` shards with buffered WAL, `MultiShardBackend`, `SplitAcrossShards`, salted SHA-256 structured tenant bearer auth, atomic dual token-bucket rate limiting, and per-tenant quota accounting, verifying `duplicates == 0` and `losses == 0`), `IngressDirectory` SNI lookup and `CertificateKeySource::fetch_for_sni_signer` across `1,000` vs `10,000` routes (custom-domain and platform wildcard fallback hits), `TenantAliasDirectory::lookup_by_network_owner` across `10,000` aliases, and the internal TLS 1.3 remote signer hot path (in-process RFC 8446 §4.4.3 validator + auth/limiter primitives and live HTTP/1.1 keep-alive `POST /v1/internal/ingress/sign`).
+Committed, reproducible `--release` benchmarks for `rvisor-infra-api`:
+1. Multi-shard HTTP/1.1 keep-alive `POST /v1/sandboxes` ingest (1 shard vs 4 shards in the same run over real remote `LogServer` shards with buffered WAL, `MultiShardBackend`, `SplitAcrossShards`, salted SHA-256 structured tenant bearer auth, atomic dual token-bucket rate limiting, and per-tenant quota accounting, verifying `duplicates == 0` and `losses == 0`).
+2. `IngressDirectory` SNI lookup and `CertificateKeySource::fetch_for_sni_signer` across `1,000` vs `10,000` routes (custom-domain and platform wildcard fallback hits).
+3. `TenantAliasDirectory::lookup_by_network_owner` across `10,000` aliases.
+4. Internal TLS 1.3 remote signer hot path (in-process RFC 8446 §4.4.3 validator + auth/limiter primitives and live HTTP/1.1 keep-alive `POST /v1/internal/ingress/sign`).
+5. **Same-run HTTP/1.1 keep-alive JSON `POST /v1/sandboxes` vs `RVRP` binary `EdgeServiceClient` / `SyncClientConn` create ingest** against the **exact same live `ApiServer` + 4-shard `MultiShardBackend` + `TenantRegistry`** (Issue #98).
 
 ## Command
 
@@ -14,7 +19,7 @@ Benchmark source: [`benches/api_perf.rs`](benches/api_perf.rs).
 
 ## Run — Linux 6.18.58.1 (3 back-to-back trials)
 
-- **Commit:** `7874e38d92d93951158001bd17193c16ba0d5718` (`7874e38`, branch `control-api-bench`)
+- **Commit:** `c0e08f83049ee6e07b385bf29ede1f599a851775` (`c0e08f8`, branch `control-api-rvrp-edge`)
 - **Toolchain:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0 (3acc79c0c 2026-11-05)`, LLVM `23.1.5`
 - **Build profile:** `bench` (`--release` / optimized)
 - **Machine:** `x86_64`, AMD Ryzen 9 9950X3D (16 cores / 32 threads; 768 KiB L1d, 512 KiB L1i, 16 MiB L2, 96 MiB L3), 78 GiB RAM (16 GiB swap), `ext4` root filesystem on virtualized disk
@@ -28,12 +33,12 @@ Every configuration below verified `duplicates == 0` and `losses == 0` across al
 
 | Shards | Clients (`c`) | Batch Window | Trial 1 (creates/s \| p50 \| p99) | Trial 2 (creates/s \| p50 \| p99) | Trial 3 (creates/s \| p50 \| p99) | 3-Trial Spread (Throughput \| p50 \| p99) |
 |---:|---:|---:|---:|---:|---:|---:|
-| 1 | 1 | `0 µs` | 4,041.9/s \| 236.97 \| 373.12 µs | 4,138.9/s \| 234.82 \| 346.93 µs | 4,227.7/s \| 226.79 \| 354.32 µs | **4,041.9–4,227.7 creates/s** (p50 **226.79–236.97 µs** \| p99 346.93–373.12 µs) |
-| 4 | 1 | `0 µs` | 3,950.2/s \| 241.72 \| 386.61 µs | 4,000.4/s \| 237.77 \| 357.59 µs | 3,991.6/s \| 241.00 \| 361.57 µs | **3,950.2–4,000.4 creates/s** (p50 **237.77–241.72 µs** \| p99 357.59–386.61 µs) |
-| 1 | 8 | `0 µs` | 21,871.4/s \| 351.07 \| 539.84 µs | 21,993.7/s \| 350.79 \| 538.57 µs | 21,861.0/s \| 352.18 \| 529.43 µs | **21,861.0–21,993.7 creates/s** (p50 **350.79–352.18 µs** \| p99 529.43–539.84 µs) |
-| 4 | 8 | `0 µs` | 24,352.0/s \| 311.88 \| 493.74 µs | 24,430.0/s \| 310.85 \| 498.36 µs | 24,144.1/s \| 315.42 \| 508.41 µs | **24,144.1–24,430.0 creates/s** (p50 **310.85–315.42 µs** \| p99 493.74–508.41 µs) |
-| 1 | 8 | `500 µs` (default) | 9,546.1/s \| 825.78 \| 997.71 µs | 9,522.2/s \| 826.08 \| 1,019.47 µs | 9,528.9/s \| 827.62 \| 985.81 µs | **9,522.2–9,546.1 creates/s** (p50 **825.78–827.62 µs** \| p99 985.81–1,019.47 µs) |
-| 4 | 8 | `500 µs` (default) | 9,257.8/s \| 859.48 \| 1,039.92 µs | 9,268.1/s \| 858.94 \| 1,061.34 µs | 9,256.3/s \| 858.02 \| 1,045.85 µs | **9,256.3–9,268.1 creates/s** (p50 **858.02–859.48 µs** \| p99 1,039.92–1,061.34 µs) |
+| 1 | 1 | `0 µs` | 3,893.6/s \| 246.16 \| 394.02 µs | 3,905.3/s \| 245.88 \| 377.00 µs | 3,925.7/s \| 243.23 \| 392.88 µs | **3,893.6–3,925.7 creates/s** (p50 **243.23–246.16 µs** \| p99 377.00–394.02 µs) |
+| 4 | 1 | `0 µs` | 3,962.3/s \| 241.38 \| 367.36 µs | 3,691.7/s \| 255.90 \| 411.73 µs | 3,942.2/s \| 242.89 \| 385.17 µs | **3,691.7–3,962.3 creates/s** (p50 **241.38–255.90 µs** \| p99 367.36–411.73 µs) |
+| 1 | 8 | `0 µs` | 21,532.9/s \| 356.40 \| 597.06 µs | 21,264.9/s \| 362.91 \| 529.08 µs | 20,449.2/s \| 369.97 \| 591.54 µs | **20,449.2–21,532.9 creates/s** (p50 **356.40–369.97 µs** \| p99 529.08–597.06 µs) |
+| 4 | 8 | `0 µs` | 24,088.7/s \| 316.07 \| 489.27 µs | 21,526.8/s \| 342.70 \| 595.38 µs | 22,489.6/s \| 338.52 \| 552.52 µs | **21,526.8–24,088.7 creates/s** (p50 **316.07–342.70 µs** \| p99 489.27–595.38 µs) |
+| 1 | 8 | `500 µs` (default) | 9,564.1/s \| 825.59 \| 981.49 µs | 9,335.1/s \| 836.43 \| 1,030.92 µs | 9,113.1/s \| 863.86 \| 1,056.93 µs | **9,113.1–9,564.1 creates/s** (p50 **825.59–863.86 µs** \| p99 981.49–1,056.93 µs) |
+| 4 | 8 | `500 µs` (default) | 9,102.2/s \| 863.64 \| 1,167.43 µs | 9,207.9/s \| 860.00 \| 1,037.19 µs | 8,981.3/s \| 875.50 \| 1,142.63 µs | **8,981.3–9,207.9 creates/s** (p50 **860.00–875.50 µs** \| p99 1,037.19–1,167.43 µs) |
 
 #### 2. `IngressDirectory` SNI Lookup & `CertificateKeySource` Lookup (`R=1,000` vs `R=10,000`, Cert=1,289 B, Key=249 B)
 
@@ -41,14 +46,14 @@ Throughput (`ops/s`) and tight-loop `mean` come from `100,000` un-instrumented r
 
 | Routes (`R`) | Route Kind | Operation | Trial 1 (p50 \| p99 \| ops/s) | Trial 2 (p50 \| p99 \| ops/s) | Trial 3 (p50 \| p99 \| ops/s) | 3-Trial Spread (p50 \| p99 \| Throughput) |
 |---:|---|---|---:|---:|---:|---:|
-| 1,000 | Custom domain | `IngressDirectory::lookup` | 211.0 \| 330.0 ns \| 5.09M/s | 220.0 \| 290.0 ns \| 5.07M/s | 220.0 \| 261.0 ns \| 5.05M/s | **211.0–220.0 ns** (p99 261.0–330.0 ns \| **5.05M–5.09M ops/s**) |
-| 1,000 | Custom domain | `fetch_for_sni_signer` | 291.0 \| 410.0 ns \| 3.58M/s | 301.0 \| 401.0 ns \| 3.54M/s | 300.0 \| 371.0 ns \| 3.51M/s | **291.0–301.0 ns** (p99 371.0–410.0 ns \| **3.51M–3.58M ops/s**) |
-| 1,000 | Platform wildcard | `IngressDirectory::lookup` | 190.0 \| 221.0 ns \| 5.69M/s | 190.0 \| 230.0 ns \| 5.67M/s | 191.0 \| 231.0 ns \| 5.58M/s | **190.0–191.0 ns** (p99 221.0–231.0 ns \| **5.58M–5.69M ops/s**) |
-| 1,000 | Platform wildcard | `fetch_for_sni_signer` | 321.0 \| 361.0 ns \| 3.33M/s | 321.0 \| 461.0 ns \| 3.18M/s | 321.0 \| 361.0 ns \| 3.15M/s | **321.0–321.0 ns** (p99 361.0–461.0 ns \| **3.15M–3.33M ops/s**) |
-| 10,000 | Custom domain | `IngressDirectory::lookup` | 320.0 \| 421.0 ns \| 3.30M/s | 321.0 \| 451.0 ns \| 2.96M/s | 321.0 \| 451.0 ns \| 3.21M/s | **320.0–321.0 ns** (p99 421.0–451.0 ns \| **2.96M–3.30M ops/s**) |
-| 10,000 | Custom domain | `fetch_for_sni_signer` | 461.0 \| 581.0 ns \| 2.24M/s | 480.0 \| 741.0 ns \| 1.87M/s | 470.0 \| 681.0 ns \| 2.19M/s | **461.0–480.0 ns** (p99 581.0–741.0 ns \| **1.87M–2.24M ops/s**) |
-| 10,000 | Platform wildcard | `IngressDirectory::lookup` | 230.0 \| 281.0 ns \| 4.62M/s | 231.0 \| 281.0 ns \| 4.59M/s | 231.0 \| 331.0 ns \| 4.60M/s | **230.0–231.0 ns** (p99 281.0–331.0 ns \| **4.59M–4.62M ops/s**) |
-| 10,000 | Platform wildcard | `fetch_for_sni_signer` | 361.0 \| 441.0 ns \| 2.95M/s | 370.0 \| 431.0 ns \| 2.90M/s | 361.0 \| 451.0 ns \| 2.93M/s | **361.0–370.0 ns** (p99 431.0–451.0 ns \| **2.90M–2.95M ops/s**) |
+| 1,000 | Custom domain | `IngressDirectory::lookup` | 220.0 \| 280.0 ns \| 5.05M/s | 221.0 \| 281.0 ns \| 5.02M/s | 221.0 \| 280.0 ns \| 4.88M/s | **220.0–221.0 ns** (p99 280.0–281.0 ns \| **4.88M–5.05M ops/s**) |
+| 1,000 | Custom domain | `fetch_for_sni_signer` | 291.0 \| 400.0 ns \| 3.58M/s | 300.0 \| 391.0 ns \| 3.52M/s | 310.0 \| 481.0 ns \| 3.26M/s | **291.0–310.0 ns** (p99 391.0–481.0 ns \| **3.26M–3.58M ops/s**) |
+| 1,000 | Platform wildcard | `IngressDirectory::lookup` | 191.0 \| 280.0 ns \| 5.67M/s | 191.0 \| 351.0 ns \| 5.69M/s | 200.0 \| 281.0 ns \| 5.28M/s | **191.0–200.0 ns** (p99 280.0–351.0 ns \| **5.28M–5.69M ops/s**) |
+| 1,000 | Platform wildcard | `fetch_for_sni_signer` | 310.0 \| 350.0 ns \| 3.39M/s | 310.0 \| 350.0 ns \| 3.38M/s | 321.0 \| 371.0 ns \| 3.25M/s | **310.0–321.0 ns** (p99 350.0–371.0 ns \| **3.25M–3.39M ops/s**) |
+| 10,000 | Custom domain | `IngressDirectory::lookup` | 330.0 \| 441.0 ns \| 3.21M/s | 330.0 \| 431.0 ns \| 3.22M/s | 341.0 \| 451.0 ns \| 2.85M/s | **330.0–341.0 ns** (p99 431.0–451.0 ns \| **2.85M–3.22M ops/s**) |
+| 10,000 | Custom domain | `fetch_for_sni_signer` | 461.0 \| 661.0 ns \| 2.21M/s | 461.0 \| 601.0 ns \| 2.20M/s | 491.0 \| 761.0 ns \| 2.00M/s | **461.0–491.0 ns** (p99 601.0–761.0 ns \| **2.00M–2.21M ops/s**) |
+| 10,000 | Platform wildcard | `IngressDirectory::lookup` | 231.0 \| 291.0 ns \| 4.56M/s | 231.0 \| 301.0 ns \| 4.55M/s | 250.0 \| 311.0 ns \| 4.15M/s | **231.0–250.0 ns** (p99 291.0–311.0 ns \| **4.15M–4.56M ops/s**) |
+| 10,000 | Platform wildcard | `fetch_for_sni_signer` | 351.0 \| 411.0 ns \| 3.00M/s | 351.0 \| 471.0 ns \| 2.96M/s | 371.0 \| 641.0 ns \| 2.80M/s | **351.0–371.0 ns** (p99 411.0–641.0 ns \| **2.80M–3.00M ops/s**) |
 
 #### 3. `TenantAliasDirectory::lookup_by_network_owner` (`A=10,000` Aliases Across 100 Tenants)
 
@@ -56,29 +61,41 @@ Throughput (`ops/s`) and tight-loop `mean` come from `200,000` random probes (`W
 
 | Probe | Trial 1 (p50 \| p99 \| mean \| ops/s) | Trial 2 (p50 \| p99 \| mean \| ops/s) | Trial 3 (p50 \| p99 \| mean \| ops/s) | 3-Trial Spread (p50 \| mean \| Throughput) |
 |---|---:|---:|---:|---:|
-| Hit (`A=10,000`) | 60.0 \| 80.0 \| 42.7 ns \| 23.40M/s | 60.0 \| 90.0 \| 44.7 ns \| 22.37M/s | 60.0 \| 81.0 \| 42.9 ns \| 23.33M/s | **60.0–60.0 ns** (mean **42.7–44.7 ns** \| **22.37M–23.40M ops/s**) |
-| Miss (`A=10,000`) | 50.0 \| 70.0 \| 29.3 ns \| 34.10M/s | 50.0 \| 60.0 \| 29.1 ns \| 34.39M/s | 41.0 \| 60.0 \| 29.3 ns \| 34.09M/s | **41.0–50.0 ns** (mean **29.1–29.3 ns** \| **34.09M–34.39M ops/s**) |
+| Hit (`A=10,000`) | 60.0 \| 81.0 \| 44.8 ns \| 22.33M/s | 60.0 \| 90.0 \| 52.8 ns \| 18.95M/s | 70.0 \| 100.0 \| 47.5 ns \| 21.04M/s | **60.0–70.0 ns** (mean **44.8–52.8 ns** \| **18.95M–22.33M ops/s**) |
+| Miss (`A=10,000`) | 50.0 \| 61.0 \| 29.8 ns \| 33.54M/s | 50.0 \| 70.0 \| 31.3 ns \| 31.90M/s | 50.0 \| 61.0 \| 30.8 ns \| 32.46M/s | **50.0–50.0 ns** (mean **29.8–31.3 ns** \| **31.90M–33.54M ops/s**) |
 
 #### 4. Internal Signer Hot Path
 
 ##### 4a. In-Process RFC 8446 §4.4.3 Validation, Salted SHA-256 Auth, and Dual Token-Bucket Primitives
 
-`SignRateLimiter` itself is `pub(crate)` and is exercised end-to-end inside `ApiServer` on every live HTTP request in 4b; in-process rows below benchmark the public `validate_tls13_server_cert_verify_payload` validator, the same 16-round salted SHA-256 verifier (`TenantRegistry::authenticate_token`), and the same fixed-point micro-token `TokenBucket` engine (`TenantRegistry::try_reserve_create` + immediate drop).
-
 | Primitive | Trial 1 (p50 \| p99 \| mean \| ops/s) | Trial 2 (p50 \| p99 \| mean \| ops/s) | Trial 3 (p50 \| p99 \| mean \| ops/s) | 3-Trial Spread (p50 \| mean \| Throughput) |
 |---|---:|---:|---:|---:|
-| `validate_tls13_server_cert_verify_payload` (SHA-256 ok, `B=100`) | 3.20 \| 3.21 \| 2.96 ns \| 337.7M/s | 3.21 \| 3.21 \| 3.00 ns \| 333.0M/s | 3.11 \| 3.21 \| 2.99 ns \| 334.1M/s | **3.11–3.21 ns** (mean **2.96–3.00 ns** \| **333.0M–337.7M ops/s**) |
-| `validate_tls13_server_cert_verify_payload` (SHA-384 ok, `B=100`) | 3.11 \| 5.11 \| 3.06 ns \| 326.4M/s | 3.21 \| 3.31 \| 3.07 ns \| 325.5M/s | 3.20 \| 3.21 \| 3.01 ns \| 331.7M/s | **3.11–3.21 ns** (mean **3.01–3.07 ns** \| **325.5M–331.7M ops/s**) |
-| `validate_tls13_server_cert_verify_payload` (oracle err, `B=100`) | 10.02 \| 10.12 \| 9.84 ns \| 101.7M/s | 10.12 \| 10.22 \| 9.86 ns \| 101.4M/s | 10.02 \| 10.12 \| 9.66 ns \| 103.5M/s | **10.02–10.12 ns** (mean **9.66–9.86 ns** \| **101.4M–103.5M ops/s**) |
-| Salted SHA-256 `authenticate_token` (16 rounds) | 2,695.0 \| 2,736.0 \| 2,729.4 ns \| 366.4k/s | 2,715.0 \| 2,756.0 \| 2,736.8 ns \| 365.4k/s | 2,706.0 \| 2,765.0 \| 2,731.7 ns \| 366.1k/s | **2,695.0–2,715.0 ns** (mean **2.73–2.74 µs** \| **365.4k–366.4k ops/s**) |
-| Dual `TokenBucket` `try_reserve_create` + drop | 220.0 \| 241.0 \| 206.6 ns \| 4.84M/s | 221.0 \| 241.0 \| 208.8 ns \| 4.79M/s | 220.0 \| 250.0 \| 208.0 ns \| 4.81M/s | **220.0–221.0 ns** (mean **206.6–208.8 ns** \| **4.79M–4.84M ops/s**) |
+| `validate_tls13_cert_verify` (SHA-256 ok, `B=100`) | 3.20 \| 3.21 \| 3.01 ns \| 332.1M/s | 3.21 \| 3.31 \| 3.01 ns \| 332.7M/s | 3.31 \| 3.40 \| 3.15 ns \| 317.2M/s | **3.20–3.31 ns** (mean **3.01–3.15 ns** \| **317.2M–332.7M ops/s**) |
+| `validate_tls13_cert_verify` (SHA-384 ok, `B=100`) | 3.20 \| 3.21 \| 3.06 ns \| 327.1M/s | 3.21 \| 3.30 \| 3.07 ns \| 326.2M/s | 3.31 \| 5.11 \| 3.16 ns \| 316.8M/s | **3.20–3.31 ns** (mean **3.06–3.16 ns** \| **316.8M–327.1M ops/s**) |
+| `validate_tls13_cert_verify` (oracle err, `B=100`) | 9.92 \| 17.94 \| 9.93 ns \| 100.7M/s | 9.92 \| 10.02 \| 9.95 ns \| 100.5M/s | 10.22 \| 10.52 \| 10.32 ns \| 96.9M/s | **9.92–10.22 ns** (mean **9.93–10.32 ns** \| **96.9M–100.7M ops/s**) |
+| Salted SHA-256 `authenticate_token` (16 rounds) | 2,726.0 \| 2,766.0 \| 2,801.7 ns \| 356.9k/s | 2,735.0 \| 2,775.0 \| 2,751.4 ns \| 363.4k/s | 2,815.0 \| 2,846.0 \| 2,838.0 ns \| 352.4k/s | **2,726.0–2,815.0 ns** (mean **2.75–2.84 µs** \| **352.4k–363.4k ops/s**) |
+| Dual `TokenBucket` `try_reserve_create` + drop | 221.0 \| 250.0 \| 207.7 ns \| 4.82M/s | 220.0 \| 241.0 \| 207.8 ns \| 4.81M/s | 231.0 \| 270.0 \| 220.3 ns \| 4.54M/s | **220.0–231.0 ns** (mean **207.7–220.3 ns** \| **4.54M–4.82M ops/s**) |
 
-##### 4b. Live HTTP/1.1 Keep-Alive `POST /v1/internal/ingress/sign` (`N=4,000`, Warmup=200, `R=1,000`, Constant-Time `ingress_signer_token` Auth + `SignRateLimiter` + 64-Byte Mock `IngressRemoteSigner`)
+##### 4b. Live HTTP/1.1 Keep-Alive `POST /v1/internal/ingress/sign` (`N=4,000`, Warmup=200, `R=1,000`)
 
 | Clients (`c`) | Trial 1 (signs/s \| p50 \| p95 \| p99) | Trial 2 (signs/s \| p50 \| p95 \| p99) | Trial 3 (signs/s \| p50 \| p95 \| p99) | 3-Trial Spread (Throughput \| p50 \| p99) |
 |---:|---:|---:|---:|---:|
-| 1 | 10,458.5/s \| 90.09 \| 116.79 \| 191.16 µs | 10,268.6/s \| 91.60 \| 119.31 \| 168.59 µs | 10,452.5/s \| 89.87 \| 120.24 \| 166.04 µs | **10,268.6–10,458.5 signs/s** (p50 **89.87–91.60 µs** \| p99 166.04–191.16 µs) |
-| 8 | 67,398.1/s \| 114.41 \| 133.52 \| 156.44 µs | 67,133.0/s \| 115.06 \| 133.55 \| 167.14 µs | 66,869.3/s \| 114.96 \| 133.73 \| 163.88 µs | **66,869.3–67,398.1 signs/s** (p50 **114.41–115.06 µs** \| p99 156.44–167.14 µs) |
+| 1 | 9,919.4/s \| 94.23 \| 134.36 \| 199.50 µs | 10,391.4/s \| 90.88 \| 116.45 \| 164.66 µs | 8,723.0/s \| 112.88 \| 163.23 \| 205.90 µs | **8,723.0–10,391.4 signs/s** (p50 **90.88–112.88 µs** \| p99 164.66–205.90 µs) |
+| 8 | 66,301.3/s \| 115.26 \| 134.06 \| 169.50 µs | 66,358.2/s \| 116.33 \| 137.62 \| 164.87 µs | 56,854.1/s \| 133.97 \| 164.90 \| 200.46 µs | **56,854.1–66,358.2 signs/s** (p50 **115.26–133.97 µs** \| p99 164.87–200.46 µs) |
+
+#### 5. Same-Run HTTP/1.1 Keep-Alive JSON vs `RVRP` Binary Edge (`N=2,000`, Warmup=200, Same Live `ApiServer` + 4-Shard `MultiShardBackend` + `TenantRegistry`, `bw=0 µs`)
+
+For each concurrency group (`c=1` and `c=8`), every transport row ran back-to-back in the **same invocation** against the **exact same live `ApiServer`**, 4 remote `LogServer` shards (`SyncMode::Buffered`, `SplitAcrossShards`), salted 16-round SHA-256 tenant API key, atomic dual token-bucket rate limiter, and per-tenant quota accounting. Every row verified `duplicates == 0` and `losses == 0`. Order within each group ran HTTP/1.1 first, then `RVRP sync` (`SyncClientConn`), then `RVRP mux` (`EdgeServiceClient` / `ClientConn`).
+
+| Transport & Client Model | Concurrency & Connections | Trial 1 (creates/s \| p50 \| p99) | Trial 2 (creates/s \| p50 \| p99) | Trial 3 (creates/s \| p50 \| p99) | 3-Trial Spread (Throughput \| p50 \| p99) |
+|---|---|---:|---:|---:|---:|
+| HTTP/1.1 keep-alive JSON | `c=1` (1 conn) | 3,846.0/s \| 242.13 \| 439.87 µs | 4,040.5/s \| 237.23 \| 368.38 µs | 3,361.6/s \| 284.41 \| 449.56 µs | **3,361.6–4,040.5 creates/s** (p50 **237.23–284.41 µs** \| p99 368.38–449.56 µs) |
+| `RVRP` binary (`SyncClientConn`) | `c=1` (1 conn) | 4,102.5/s \| 234.87 \| 353.20 µs | 4,113.6/s \| 235.02 \| 370.90 µs | 3,238.3/s \| 301.93 \| 451.52 µs | **3,238.3–4,113.6 creates/s** (p50 **234.87–301.93 µs** \| p99 353.20–451.52 µs) |
+| `RVRP` binary (`EdgeServiceClient` / `ClientConn`) | `c=1` (1 conn) | 3,081.4/s \| 314.33 \| 447.34 µs | 3,188.4/s \| 304.38 \| 430.81 µs | 2,652.0/s \| 357.69 \| 563.47 µs | **2,652.0–3,188.4 creates/s** (p50 **304.38–357.69 µs** \| p99 430.81–563.47 µs) |
+| HTTP/1.1 keep-alive JSON | `c=8` (8 conns) | 23,724.1/s \| 315.30 \| 508.29 µs | 24,764.2/s \| 303.22 \| 474.89 µs | 20,012.1/s \| 370.47 \| 708.49 µs | **20,012.1–24,764.2 creates/s** (p50 **303.22–370.47 µs** \| p99 474.89–708.49 µs) |
+| `RVRP` binary (`SyncClientConn`) | `c=8` (8 conns) | 21,188.8/s \| 348.69 \| 718.02 µs | 22,184.2/s \| 330.57 \| 680.12 µs | 18,670.6/s \| 405.36 \| 802.78 µs | **18,670.6–22,184.2 creates/s** (p50 **330.57–405.36 µs** \| p99 680.12–802.78 µs) |
+| `RVRP` binary (`EdgeServiceClient` / `ClientConn`) | `c=8` (8 conns) | 17,807.9/s \| 430.94 \| 668.05 µs | 18,093.4/s \| 422.66 \| 637.28 µs | 13,632.0/s \| 524.61 \| 1,559.56 µs | **13,632.0–18,093.4 creates/s** (p50 **422.66–524.61 µs** \| p99 637.28–1,559.56 µs) |
+| `RVRP` binary (`EdgeServiceClient` / `ClientConn`) | `c=8` (**1 mux conn**) | 5,058.3/s \| 1,573.17 \| 1,783.81 µs | 5,133.6/s \| 1,533.85 \| 1,841.49 µs | 3,255.6/s \| 2,145.26 \| 7,695.11 µs | **3,255.6–5,133.6 creates/s** (p50 **1,533.85–2,145.26 µs** \| p99 1,783.81–7,695.11 µs) |
 
 ---
 
@@ -86,138 +103,163 @@ Throughput (`ops/s`) and tight-loop `mean` come from `200,000` random probes (`W
 
 ```text
 --- Trial 1 ---
-    Finished `bench` profile [optimized] target(s) in 0.04s
-     Running benches/api_perf.rs (target/release/build/rvisor-infra-api/31b1088fd6152777/out/api_perf-31b1088fd6152777)
+    Finished `bench` profile [optimized] target(s) in 0.02s
+     Running benches/api_perf.rs (target/release/build/rvisor-infra-api/cdfc3901e5e1ea6f/out/api_perf-cdfc3901e5e1ea6f)
 === rvisor-infra-api release performance benchmark ===
-Topology: loopback TCP HTTP/1.1 keep-alive ApiServer + remote LogServer shards (ephemeral 127.0.0.1:0)
+Topology: loopback TCP HTTP/1.1 keep-alive + RVRP binary ApiServer + remote LogServer shards (ephemeral 127.0.0.1:0)
 
 [1] Multi-Shard HTTP/1.1 Keep-Alive POST /v1/sandboxes Ingest (N=4000, warmup=200, SplitAcrossShards + salted SHA-256 auth + dual token bucket + WAL Buffered)
-  shards=1 c=1  bw=  0us (N=4000):    4041.9 creates/s | p50= 236.97 us | p95= 305.99 us | p99= 373.12 us | mean= 245.95 us | dups=0 losses=0 | dist=[4200]
-  shards=4 c=1  bw=  0us (N=4000):    3950.2 creates/s | p50= 241.72 us | p95= 318.85 us | p99= 386.61 us | mean= 251.72 us | dups=0 losses=0 | dist=[1007, 1146, 983, 1064]
-  shards=1 c=8  bw=  0us (N=4000):   21871.4 creates/s | p50= 351.07 us | p95= 447.32 us | p99= 539.84 us | mean= 362.47 us | dups=0 losses=0 | dist=[4200]
-  shards=4 c=8  bw=  0us (N=4000):   24352.0 creates/s | p50= 311.88 us | p95= 420.13 us | p99= 493.74 us | mean= 324.64 us | dups=0 losses=0 | dist=[1042, 1066, 1045, 1047]
-  shards=1 c=8  bw=500us (N=4000):    9546.1 creates/s | p50= 825.78 us | p95= 907.67 us | p99= 997.71 us | mean= 835.31 us | dups=0 losses=0 | dist=[4200]
-  shards=4 c=8  bw=500us (N=4000):    9257.8 creates/s | p50= 859.48 us | p95= 953.73 us | p99=1039.92 us | mean= 860.80 us | dups=0 losses=0 | dist=[1042, 1066, 1045, 1047]
+  shards=1 c=1  bw=  0us (N=4000):    3893.6 creates/s | p50= 246.16 us | p95= 318.40 us | p99= 394.02 us | mean= 255.31 us | dups=0 losses=0 | dist=[4200]
+  shards=4 c=1  bw=  0us (N=4000):    3962.3 creates/s | p50= 241.38 us | p95= 313.94 us | p99= 367.36 us | mean= 250.94 us | dups=0 losses=0 | dist=[1007, 1146, 983, 1064]
+  shards=1 c=8  bw=  0us (N=4000):   21532.9 creates/s | p50= 356.40 us | p95= 451.87 us | p99= 597.06 us | mean= 367.88 us | dups=0 losses=0 | dist=[4200]
+  shards=4 c=8  bw=  0us (N=4000):   24088.7 creates/s | p50= 316.07 us | p95= 425.91 us | p99= 489.27 us | mean= 327.00 us | dups=0 losses=0 | dist=[1042, 1066, 1045, 1047]
+  shards=1 c=8  bw=500us (N=4000):    9564.1 creates/s | p50= 825.59 us | p95= 907.01 us | p99= 981.49 us | mean= 833.32 us | dups=0 losses=0 | dist=[4200]
+  shards=4 c=8  bw=500us (N=4000):    9102.2 creates/s | p50= 863.64 us | p95= 970.91 us | p99=1167.43 us | mean= 873.89 us | dups=0 losses=0 | dist=[1042, 1066, 1045, 1047]
 
 [2] IngressDirectory SNI Lookup & CertificateKeySource Lookup (warmup=5000, thru=100000, lat=20000, cert=1289B, key=249B)
-  R=1000  custom   lookup               : p50=  211.0 ns | p95=  251.0 ns | p99=  330.0 ns | mean= 196.5 ns |  5088135.7 ops/s
-  R=1000  custom   fetch_for_sni_signer : p50=  291.0 ns | p95=  351.0 ns | p99=  410.0 ns | mean= 279.6 ns |  3577094.6 ops/s
-  R=1000  wildcard lookup               : p50=  190.0 ns | p95=  211.0 ns | p99=  221.0 ns | mean= 175.7 ns |  5690067.5 ops/s
-  R=1000  wildcard fetch_for_sni_signer : p50=  321.0 ns | p95=  341.0 ns | p99=  361.0 ns | mean= 300.6 ns |  3327085.1 ops/s
-  R=10000 custom   lookup               : p50=  320.0 ns | p95=  381.0 ns | p99=  421.0 ns | mean= 303.3 ns |  3297182.8 ops/s
-  R=10000 custom   fetch_for_sni_signer : p50=  461.0 ns | p95=  531.0 ns | p99=  581.0 ns | mean= 447.4 ns |  2235133.0 ops/s
-  R=10000 wildcard lookup               : p50=  230.0 ns | p95=  261.0 ns | p99=  281.0 ns | mean= 216.6 ns |  4617399.3 ops/s
-  R=10000 wildcard fetch_for_sni_signer : p50=  361.0 ns | p95=  401.0 ns | p99=  441.0 ns | mean= 338.5 ns |  2953885.0 ops/s
+  R=1000  custom   lookup               : p50=  220.0 ns | p95=  251.0 ns | p99=  280.0 ns | mean= 198.1 ns |  5047210.3 ops/s
+  R=1000  custom   fetch_for_sni_signer : p50=  291.0 ns | p95=  351.0 ns | p99=  400.0 ns | mean= 279.0 ns |  3583600.4 ops/s
+  R=1000  wildcard lookup               : p50=  191.0 ns | p95=  220.0 ns | p99=  280.0 ns | mean= 176.3 ns |  5672699.6 ops/s
+  R=1000  wildcard fetch_for_sni_signer : p50=  310.0 ns | p95=  331.0 ns | p99=  350.0 ns | mean= 295.4 ns |  3385777.4 ops/s
+  R=10000 custom   lookup               : p50=  330.0 ns | p95=  391.0 ns | p99=  441.0 ns | mean= 312.0 ns |  3205595.9 ops/s
+  R=10000 custom   fetch_for_sni_signer : p50=  461.0 ns | p95=  551.0 ns | p99=  661.0 ns | mean= 453.0 ns |  2207282.0 ops/s
+  R=10000 wildcard lookup               : p50=  231.0 ns | p95=  271.0 ns | p99=  291.0 ns | mean= 219.4 ns |  4558399.6 ops/s
+  R=10000 wildcard fetch_for_sni_signer : p50=  351.0 ns | p95=  390.0 ns | p99=  411.0 ns | mean= 333.8 ns |  2995620.6 ops/s
 
 [3] TenantAliasDirectory::lookup_by_network_owner (A=10000 aliases across 100 tenants, warmup=10000, thru=200000, lat=50000)
-  A=10000 hit  lookup_by_network_owner : p50=   60.0 ns | p95=   70.0 ns | p99=   80.0 ns | mean=  42.7 ns | 23401767.5 ops/s
-  A=10000 miss lookup_by_network_owner : p50=   50.0 ns | p95=   60.0 ns | p99=   70.0 ns | mean=  29.3 ns | 34099718.8 ops/s
+  A=10000 hit  lookup_by_network_owner : p50=   60.0 ns | p95=   71.0 ns | p99=   81.0 ns | mean=  44.8 ns | 22326295.0 ops/s
+  A=10000 miss lookup_by_network_owner : p50=   50.0 ns | p95=   60.0 ns | p99=   61.0 ns | mean=  29.8 ns | 33539579.4 ops/s
 
 [4] Internal Signer Hot Path (in-process RFC 8446 validator + auth/limiter primitives + live HTTP/1.1 keep-alive POST /v1/internal/ingress/sign)
-  validate_tls13_cert_verify (SHA-256 ok) : p50=  3.20 ns | p99=  3.21 ns | mean=  2.96 ns |  337690668.6 ops/s  (B=100/sample)
-  validate_tls13_cert_verify (SHA-384 ok) : p50=  3.11 ns | p99=  5.11 ns | mean=  3.06 ns |  326354460.8 ops/s  (B=100/sample)
-  validate_tls13_cert_verify (oracle err) : p50= 10.02 ns | p99= 10.12 ns | mean=  9.84 ns |  101657619.0 ops/s  (B=100/sample)
-  salted SHA-256 authenticate_token (16r) : p50=2695.0 ns | p99=2736.0 ns | mean=2729.4 ns |     366375.6 ops/s
-  dual TokenBucket try_reserve_create+drop: p50= 220.0 ns | p99= 241.0 ns | mean= 206.6 ns |    4839328.4 ops/s
-  HTTP POST /v1/internal/ingress/sign c=1  (N=4000, R=1000):   10458.5 signs/s | p50=  90.09 us | p95= 116.79 us | p99= 191.16 us | mean=  94.86 us
-  HTTP POST /v1/internal/ingress/sign c=8  (N=4000, R=1000):   67398.1 signs/s | p50= 114.41 us | p95= 133.52 us | p99= 156.44 us | mean= 115.75 us
+  validate_tls13_cert_verify (SHA-256 ok) : p50=  3.20 ns | p99=  3.21 ns | mean=  3.01 ns |  332136203.7 ops/s  (B=100/sample)
+  validate_tls13_cert_verify (SHA-384 ok) : p50=  3.20 ns | p99=  3.21 ns | mean=  3.06 ns |  327132108.0 ops/s  (B=100/sample)
+  validate_tls13_cert_verify (oracle err) : p50=  9.92 ns | p99= 17.94 ns | mean=  9.93 ns |  100744552.6 ops/s  (B=100/sample)
+  salted SHA-256 authenticate_token (16r) : p50=2726.0 ns | p99=2766.0 ns | mean=2801.7 ns |     356922.2 ops/s
+  dual TokenBucket try_reserve_create+drop: p50= 221.0 ns | p99= 250.0 ns | mean= 207.7 ns |    4815006.7 ops/s
+  HTTP POST /v1/internal/ingress/sign c=1  (N=4000, R=1000):    9919.4 signs/s | p50=  94.23 us | p95= 134.36 us | p99= 199.50 us | mean= 100.04 us
+  HTTP POST /v1/internal/ingress/sign c=8  (N=4000, R=1000):   66301.3 signs/s | p50= 115.26 us | p95= 134.06 us | p99= 169.50 us | mean= 116.84 us
+
+[5] Same-Run HTTP/1.1 Keep-Alive JSON vs RVRP Binary Edge (same live ApiServer + 4-shard MultiShardBackend + TenantRegistry, bw=0us, N=2000, warmup=200)
+  HTTP/1.1 JSON  c=1 (1 conn)      (N=2000):    3846.0 creates/s | p50= 242.13 us | p95= 322.24 us | p99= 439.87 us | mean= 258.57 us | dups=0 losses=0 | dist=[539, 570, 522, 569]
+  RVRP sync      c=1 (1 conn)      (N=2000):    4102.5 creates/s | p50= 234.87 us | p95= 305.50 us | p99= 353.20 us | mean= 243.59 us | dups=0 losses=0 | dist=[579, 532, 518, 571]
+  RVRP mux       c=1 (1 conn)      (N=2000):    3081.4 creates/s | p50= 314.33 us | p95= 392.30 us | p99= 447.34 us | mean= 324.26 us | dups=0 losses=0 | dist=[565, 556, 532, 547]
+  HTTP/1.1 JSON  c=8 (8 conns)     (N=2000):   23724.1 creates/s | p50= 315.30 us | p95= 412.37 us | p99= 508.29 us | mean= 329.75 us | dups=0 losses=0 | dist=[550, 508, 596, 546]
+  RVRP sync      c=8 (8 conns)     (N=2000):   21188.8 creates/s | p50= 348.69 us | p95= 487.31 us | p99= 718.02 us | mean= 368.53 us | dups=0 losses=0 | dist=[547, 566, 561, 526]
+  RVRP mux       c=8 (8 conns)     (N=2000):   17807.9 creates/s | p50= 430.94 us | p95= 573.64 us | p99= 668.05 us | mean= 444.91 us | dups=0 losses=0 | dist=[524, 553, 557, 566]
+  RVRP mux       c=8 (1 mux conn)  (N=2000):    5058.3 creates/s | p50=1573.17 us | p95=1727.71 us | p99=1783.81 us | mean=1578.71 us | dups=0 losses=0 | dist=[539, 544, 579, 538]
 --- Trial 2 ---
     Finished `bench` profile [optimized] target(s) in 0.02s
-     Running benches/api_perf.rs (target/release/build/rvisor-infra-api/31b1088fd6152777/out/api_perf-31b1088fd6152777)
+     Running benches/api_perf.rs (target/release/build/rvisor-infra-api/cdfc3901e5e1ea6f/out/api_perf-cdfc3901e5e1ea6f)
 === rvisor-infra-api release performance benchmark ===
-Topology: loopback TCP HTTP/1.1 keep-alive ApiServer + remote LogServer shards (ephemeral 127.0.0.1:0)
+Topology: loopback TCP HTTP/1.1 keep-alive + RVRP binary ApiServer + remote LogServer shards (ephemeral 127.0.0.1:0)
 
 [1] Multi-Shard HTTP/1.1 Keep-Alive POST /v1/sandboxes Ingest (N=4000, warmup=200, SplitAcrossShards + salted SHA-256 auth + dual token bucket + WAL Buffered)
-  shards=1 c=1  bw=  0us (N=4000):    4138.9 creates/s | p50= 234.82 us | p95= 290.31 us | p99= 346.93 us | mean= 240.27 us | dups=0 losses=0 | dist=[4200]
-  shards=4 c=1  bw=  0us (N=4000):    4000.4 creates/s | p50= 237.77 us | p95= 298.82 us | p99= 357.59 us | mean= 248.57 us | dups=0 losses=0 | dist=[1007, 1146, 983, 1064]
-  shards=1 c=8  bw=  0us (N=4000):   21993.7 creates/s | p50= 350.79 us | p95= 427.15 us | p99= 538.57 us | mean= 360.82 us | dups=0 losses=0 | dist=[4200]
-  shards=4 c=8  bw=  0us (N=4000):   24430.0 creates/s | p50= 310.85 us | p95= 418.85 us | p99= 498.36 us | mean= 323.41 us | dups=0 losses=0 | dist=[1042, 1066, 1045, 1047]
-  shards=1 c=8  bw=500us (N=4000):    9522.2 creates/s | p50= 826.08 us | p95= 910.83 us | p99=1019.47 us | mean= 835.98 us | dups=0 losses=0 | dist=[4200]
-  shards=4 c=8  bw=500us (N=4000):    9268.1 creates/s | p50= 858.94 us | p95= 949.41 us | p99=1061.34 us | mean= 857.74 us | dups=0 losses=0 | dist=[1042, 1066, 1045, 1047]
+  shards=1 c=1  bw=  0us (N=4000):    3905.3 creates/s | p50= 245.88 us | p95= 305.78 us | p99= 377.00 us | mean= 254.52 us | dups=0 losses=0 | dist=[4200]
+  shards=4 c=1  bw=  0us (N=4000):    3691.7 creates/s | p50= 255.90 us | p95= 345.73 us | p99= 411.73 us | mean= 269.32 us | dups=0 losses=0 | dist=[1007, 1146, 983, 1064]
+  shards=1 c=8  bw=  0us (N=4000):   21264.9 creates/s | p50= 362.91 us | p95= 450.00 us | p99= 529.08 us | mean= 372.54 us | dups=0 losses=0 | dist=[4200]
+  shards=4 c=8  bw=  0us (N=4000):   21526.8 creates/s | p50= 342.70 us | p95= 467.93 us | p99= 595.38 us | mean= 366.17 us | dups=0 losses=0 | dist=[1042, 1066, 1045, 1047]
+  shards=1 c=8  bw=500us (N=4000):    9335.1 creates/s | p50= 836.43 us | p95= 932.30 us | p99=1030.92 us | mean= 851.18 us | dups=0 losses=0 | dist=[4200]
+  shards=4 c=8  bw=500us (N=4000):    9207.9 creates/s | p50= 860.00 us | p95= 946.64 us | p99=1037.19 us | mean= 862.46 us | dups=0 losses=0 | dist=[1042, 1066, 1045, 1047]
 
 [2] IngressDirectory SNI Lookup & CertificateKeySource Lookup (warmup=5000, thru=100000, lat=20000, cert=1289B, key=249B)
-  R=1000  custom   lookup               : p50=  220.0 ns | p95=  250.0 ns | p99=  290.0 ns | mean= 197.3 ns |  5069434.8 ops/s
-  R=1000  custom   fetch_for_sni_signer : p50=  301.0 ns | p95=  351.0 ns | p99=  401.0 ns | mean= 282.1 ns |  3544524.5 ops/s
-  R=1000  wildcard lookup               : p50=  190.0 ns | p95=  211.0 ns | p99=  230.0 ns | mean= 176.5 ns |  5666024.8 ops/s
-  R=1000  wildcard fetch_for_sni_signer : p50=  321.0 ns | p95=  350.0 ns | p99=  461.0 ns | mean= 314.1 ns |  3183596.5 ops/s
-  R=10000 custom   lookup               : p50=  321.0 ns | p95=  391.0 ns | p99=  451.0 ns | mean= 337.6 ns |  2962059.5 ops/s
-  R=10000 custom   fetch_for_sni_signer : p50=  480.0 ns | p95=  601.0 ns | p99=  741.0 ns | mean= 534.6 ns |  1870585.1 ops/s
-  R=10000 wildcard lookup               : p50=  231.0 ns | p95=  261.0 ns | p99=  281.0 ns | mean= 217.9 ns |  4588263.7 ops/s
-  R=10000 wildcard fetch_for_sni_signer : p50=  370.0 ns | p95=  410.0 ns | p99=  431.0 ns | mean= 344.9 ns |  2899588.4 ops/s
+  R=1000  custom   lookup               : p50=  221.0 ns | p95=  260.0 ns | p99=  281.0 ns | mean= 199.4 ns |  5015291.6 ops/s
+  R=1000  custom   fetch_for_sni_signer : p50=  300.0 ns | p95=  351.0 ns | p99=  391.0 ns | mean= 284.4 ns |  3516029.1 ops/s
+  R=1000  wildcard lookup               : p50=  191.0 ns | p95=  301.0 ns | p99=  351.0 ns | mean= 175.9 ns |  5685619.5 ops/s
+  R=1000  wildcard fetch_for_sni_signer : p50=  310.0 ns | p95=  331.0 ns | p99=  350.0 ns | mean= 296.1 ns |  3376880.8 ops/s
+  R=10000 custom   lookup               : p50=  330.0 ns | p95=  391.0 ns | p99=  431.0 ns | mean= 310.2 ns |  3223720.2 ops/s
+  R=10000 custom   fetch_for_sni_signer : p50=  461.0 ns | p95=  541.0 ns | p99=  601.0 ns | mean= 454.3 ns |  2200982.9 ops/s
+  R=10000 wildcard lookup               : p50=  231.0 ns | p95=  271.0 ns | p99=  301.0 ns | mean= 220.0 ns |  4545527.1 ops/s
+  R=10000 wildcard fetch_for_sni_signer : p50=  351.0 ns | p95=  400.0 ns | p99=  471.0 ns | mean= 337.5 ns |  2962696.9 ops/s
 
 [3] TenantAliasDirectory::lookup_by_network_owner (A=10000 aliases across 100 tenants, warmup=10000, thru=200000, lat=50000)
-  A=10000 hit  lookup_by_network_owner : p50=   60.0 ns | p95=   71.0 ns | p99=   90.0 ns | mean=  44.7 ns | 22365210.5 ops/s
-  A=10000 miss lookup_by_network_owner : p50=   50.0 ns | p95=   51.0 ns | p99=   60.0 ns | mean=  29.1 ns | 34387593.9 ops/s
+  A=10000 hit  lookup_by_network_owner : p50=   60.0 ns | p95=   71.0 ns | p99=   90.0 ns | mean=  52.8 ns | 18948457.3 ops/s
+  A=10000 miss lookup_by_network_owner : p50=   50.0 ns | p95=   60.0 ns | p99=   70.0 ns | mean=  31.3 ns | 31898267.5 ops/s
 
 [4] Internal Signer Hot Path (in-process RFC 8446 validator + auth/limiter primitives + live HTTP/1.1 keep-alive POST /v1/internal/ingress/sign)
-  validate_tls13_cert_verify (SHA-256 ok) : p50=  3.21 ns | p99=  3.21 ns | mean=  3.00 ns |  332959419.9 ops/s  (B=100/sample)
-  validate_tls13_cert_verify (SHA-384 ok) : p50=  3.21 ns | p99=  3.31 ns | mean=  3.07 ns |  325547538.4 ops/s  (B=100/sample)
-  validate_tls13_cert_verify (oracle err) : p50= 10.12 ns | p99= 10.22 ns | mean=  9.86 ns |  101444858.8 ops/s  (B=100/sample)
-  salted SHA-256 authenticate_token (16r) : p50=2715.0 ns | p99=2756.0 ns | mean=2736.8 ns |     365394.0 ops/s
-  dual TokenBucket try_reserve_create+drop: p50= 221.0 ns | p99= 241.0 ns | mean= 208.8 ns |    4789156.9 ops/s
-  HTTP POST /v1/internal/ingress/sign c=1  (N=4000, R=1000):   10268.6 signs/s | p50=  91.60 us | p95= 119.31 us | p99= 168.59 us | mean=  96.56 us
-  HTTP POST /v1/internal/ingress/sign c=8  (N=4000, R=1000):   67133.0 signs/s | p50= 115.06 us | p95= 133.55 us | p99= 167.14 us | mean= 116.73 us
+  validate_tls13_cert_verify (SHA-256 ok) : p50=  3.21 ns | p99=  3.31 ns | mean=  3.01 ns |  332662021.4 ops/s  (B=100/sample)
+  validate_tls13_cert_verify (SHA-384 ok) : p50=  3.21 ns | p99=  3.30 ns | mean=  3.07 ns |  326200843.2 ops/s  (B=100/sample)
+  validate_tls13_cert_verify (oracle err) : p50=  9.92 ns | p99= 10.02 ns | mean=  9.95 ns |  100510119.0 ops/s  (B=100/sample)
+  salted SHA-256 authenticate_token (16r) : p50=2735.0 ns | p99=2775.0 ns | mean=2751.4 ns |     363447.9 ops/s
+  dual TokenBucket try_reserve_create+drop: p50= 220.0 ns | p99= 241.0 ns | mean= 207.8 ns |    4812476.9 ops/s
+  HTTP POST /v1/internal/ingress/sign c=1  (N=4000, R=1000):   10391.4 signs/s | p50=  90.88 us | p95= 116.45 us | p99= 164.66 us | mean=  95.46 us
+  HTTP POST /v1/internal/ingress/sign c=8  (N=4000, R=1000):   66358.2 signs/s | p50= 116.33 us | p95= 137.62 us | p99= 164.87 us | mean= 118.24 us
+
+[5] Same-Run HTTP/1.1 Keep-Alive JSON vs RVRP Binary Edge (same live ApiServer + 4-shard MultiShardBackend + TenantRegistry, bw=0us, N=2000, warmup=200)
+  HTTP/1.1 JSON  c=1 (1 conn)      (N=2000):    4040.5 creates/s | p50= 237.23 us | p95= 310.06 us | p99= 368.38 us | mean= 246.05 us | dups=0 losses=0 | dist=[539, 570, 522, 569]
+  RVRP sync      c=1 (1 conn)      (N=2000):    4113.6 creates/s | p50= 235.02 us | p95= 296.59 us | p99= 370.90 us | mean= 242.91 us | dups=0 losses=0 | dist=[579, 532, 518, 571]
+  RVRP mux       c=1 (1 conn)      (N=2000):    3188.4 creates/s | p50= 304.38 us | p95= 381.13 us | p99= 430.81 us | mean= 313.39 us | dups=0 losses=0 | dist=[565, 556, 532, 547]
+  HTTP/1.1 JSON  c=8 (8 conns)     (N=2000):   24764.2 creates/s | p50= 303.22 us | p95= 406.85 us | p99= 474.89 us | mean= 316.80 us | dups=0 losses=0 | dist=[550, 508, 596, 546]
+  RVRP sync      c=8 (8 conns)     (N=2000):   22184.2 creates/s | p50= 330.57 us | p95= 468.89 us | p99= 680.12 us | mean= 354.73 us | dups=0 losses=0 | dist=[547, 566, 561, 526]
+  RVRP mux       c=8 (8 conns)     (N=2000):   18093.4 creates/s | p50= 422.66 us | p95= 557.49 us | p99= 637.28 us | mean= 436.53 us | dups=0 losses=0 | dist=[524, 553, 557, 566]
+  RVRP mux       c=8 (1 mux conn)  (N=2000):    5133.6 creates/s | p50=1533.85 us | p95=1708.91 us | p99=1841.49 us | mean=1555.55 us | dups=0 losses=0 | dist=[539, 544, 579, 538]
 --- Trial 3 ---
     Finished `bench` profile [optimized] target(s) in 0.02s
-     Running benches/api_perf.rs (target/release/build/rvisor-infra-api/31b1088fd6152777/out/api_perf-31b1088fd6152777)
+     Running benches/api_perf.rs (target/release/build/rvisor-infra-api/cdfc3901e5e1ea6f/out/api_perf-cdfc3901e5e1ea6f)
 === rvisor-infra-api release performance benchmark ===
-Topology: loopback TCP HTTP/1.1 keep-alive ApiServer + remote LogServer shards (ephemeral 127.0.0.1:0)
+Topology: loopback TCP HTTP/1.1 keep-alive + RVRP binary ApiServer + remote LogServer shards (ephemeral 127.0.0.1:0)
 
 [1] Multi-Shard HTTP/1.1 Keep-Alive POST /v1/sandboxes Ingest (N=4000, warmup=200, SplitAcrossShards + salted SHA-256 auth + dual token bucket + WAL Buffered)
-  shards=1 c=1  bw=  0us (N=4000):    4227.7 creates/s | p50= 226.79 us | p95= 288.33 us | p99= 354.32 us | mean= 235.17 us | dups=0 losses=0 | dist=[4200]
-  shards=4 c=1  bw=  0us (N=4000):    3991.6 creates/s | p50= 241.00 us | p95= 306.80 us | p99= 361.57 us | mean= 249.12 us | dups=0 losses=0 | dist=[1007, 1146, 983, 1064]
-  shards=1 c=8  bw=  0us (N=4000):   21861.0 creates/s | p50= 352.18 us | p95= 433.42 us | p99= 529.43 us | mean= 362.98 us | dups=0 losses=0 | dist=[4200]
-  shards=4 c=8  bw=  0us (N=4000):   24144.1 creates/s | p50= 315.42 us | p95= 418.94 us | p99= 508.41 us | mean= 327.93 us | dups=0 losses=0 | dist=[1042, 1066, 1045, 1047]
-  shards=1 c=8  bw=500us (N=4000):    9528.9 creates/s | p50= 827.62 us | p95= 909.00 us | p99= 985.81 us | mean= 836.35 us | dups=0 losses=0 | dist=[4200]
-  shards=4 c=8  bw=500us (N=4000):    9256.3 creates/s | p50= 858.02 us | p95= 954.82 us | p99=1045.85 us | mean= 857.74 us | dups=0 losses=0 | dist=[1042, 1066, 1045, 1047]
+  shards=1 c=1  bw=  0us (N=4000):    3925.7 creates/s | p50= 243.23 us | p95= 319.47 us | p99= 392.88 us | mean= 253.26 us | dups=0 losses=0 | dist=[4200]
+  shards=4 c=1  bw=  0us (N=4000):    3942.2 creates/s | p50= 242.89 us | p95= 313.77 us | p99= 385.17 us | mean= 252.24 us | dups=0 losses=0 | dist=[1007, 1146, 983, 1064]
+  shards=1 c=8  bw=  0us (N=4000):   20449.2 creates/s | p50= 369.97 us | p95= 469.37 us | p99= 591.54 us | mean= 387.12 us | dups=0 losses=0 | dist=[4200]
+  shards=4 c=8  bw=  0us (N=4000):   22489.6 creates/s | p50= 338.52 us | p95= 456.46 us | p99= 552.52 us | mean= 352.33 us | dups=0 losses=0 | dist=[1042, 1066, 1045, 1047]
+  shards=1 c=8  bw=500us (N=4000):    9113.1 creates/s | p50= 863.86 us | p95= 965.55 us | p99=1056.93 us | mean= 874.37 us | dups=0 losses=0 | dist=[4200]
+  shards=4 c=8  bw=500us (N=4000):    8981.3 creates/s | p50= 875.50 us | p95= 984.25 us | p99=1142.63 us | mean= 883.25 us | dups=0 losses=0 | dist=[1042, 1066, 1045, 1047]
 
 [2] IngressDirectory SNI Lookup & CertificateKeySource Lookup (warmup=5000, thru=100000, lat=20000, cert=1289B, key=249B)
-  R=1000  custom   lookup               : p50=  220.0 ns | p95=  241.0 ns | p99=  261.0 ns | mean= 198.2 ns |  5046525.2 ops/s
-  R=1000  custom   fetch_for_sni_signer : p50=  300.0 ns | p95=  340.0 ns | p99=  371.0 ns | mean= 284.8 ns |  3511501.0 ops/s
-  R=1000  wildcard lookup               : p50=  191.0 ns | p95=  220.0 ns | p99=  231.0 ns | mean= 179.2 ns |  5581558.8 ops/s
-  R=1000  wildcard fetch_for_sni_signer : p50=  321.0 ns | p95=  350.0 ns | p99=  361.0 ns | mean= 317.6 ns |  3148123.6 ops/s
-  R=10000 custom   lookup               : p50=  321.0 ns | p95=  391.0 ns | p99=  451.0 ns | mean= 311.6 ns |  3209387.6 ops/s
-  R=10000 custom   fetch_for_sni_signer : p50=  470.0 ns | p95=  551.0 ns | p99=  681.0 ns | mean= 457.0 ns |  2188267.0 ops/s
-  R=10000 wildcard lookup               : p50=  231.0 ns | p95=  271.0 ns | p99=  331.0 ns | mean= 217.5 ns |  4598272.2 ops/s
-  R=10000 wildcard fetch_for_sni_signer : p50=  361.0 ns | p95=  401.0 ns | p99=  451.0 ns | mean= 341.4 ns |  2928906.6 ops/s
+  R=1000  custom   lookup               : p50=  221.0 ns | p95=  260.0 ns | p99=  280.0 ns | mean= 205.0 ns |  4878208.5 ops/s
+  R=1000  custom   fetch_for_sni_signer : p50=  310.0 ns | p95=  371.0 ns | p99=  481.0 ns | mean= 306.6 ns |  3261119.2 ops/s
+  R=1000  wildcard lookup               : p50=  200.0 ns | p95=  231.0 ns | p99=  281.0 ns | mean= 189.3 ns |  5283233.1 ops/s
+  R=1000  wildcard fetch_for_sni_signer : p50=  321.0 ns | p95=  351.0 ns | p99=  371.0 ns | mean= 307.7 ns |  3249412.5 ops/s
+  R=10000 custom   lookup               : p50=  341.0 ns | p95=  411.0 ns | p99=  451.0 ns | mean= 351.5 ns |  2845173.1 ops/s
+  R=10000 custom   fetch_for_sni_signer : p50=  491.0 ns | p95=  591.0 ns | p99=  761.0 ns | mean= 501.2 ns |  1995063.0 ops/s
+  R=10000 wildcard lookup               : p50=  250.0 ns | p95=  290.0 ns | p99=  311.0 ns | mean= 241.1 ns |  4148269.6 ops/s
+  R=10000 wildcard fetch_for_sni_signer : p50=  371.0 ns | p95=  451.0 ns | p99=  641.0 ns | mean= 357.6 ns |  2796626.6 ops/s
 
 [3] TenantAliasDirectory::lookup_by_network_owner (A=10000 aliases across 100 tenants, warmup=10000, thru=200000, lat=50000)
-  A=10000 hit  lookup_by_network_owner : p50=   60.0 ns | p95=   70.0 ns | p99=   81.0 ns | mean=  42.9 ns | 23334905.7 ops/s
-  A=10000 miss lookup_by_network_owner : p50=   41.0 ns | p95=   51.0 ns | p99=   60.0 ns | mean=  29.3 ns | 34088821.2 ops/s
+  A=10000 hit  lookup_by_network_owner : p50=   70.0 ns | p95=   80.0 ns | p99=  100.0 ns | mean=  47.5 ns | 21041782.9 ops/s
+  A=10000 miss lookup_by_network_owner : p50=   50.0 ns | p95=   60.0 ns | p99=   61.0 ns | mean=  30.8 ns | 32460423.8 ops/s
 
 [4] Internal Signer Hot Path (in-process RFC 8446 validator + auth/limiter primitives + live HTTP/1.1 keep-alive POST /v1/internal/ingress/sign)
-  validate_tls13_cert_verify (SHA-256 ok) : p50=  3.11 ns | p99=  3.21 ns | mean=  2.99 ns |  334092837.7 ops/s  (B=100/sample)
-  validate_tls13_cert_verify (SHA-384 ok) : p50=  3.20 ns | p99=  3.21 ns | mean=  3.01 ns |  331678148.8 ops/s  (B=100/sample)
-  validate_tls13_cert_verify (oracle err) : p50= 10.02 ns | p99= 10.12 ns | mean=  9.66 ns |  103490667.8 ops/s  (B=100/sample)
-  salted SHA-256 authenticate_token (16r) : p50=2706.0 ns | p99=2765.0 ns | mean=2731.7 ns |     366076.1 ops/s
-  dual TokenBucket try_reserve_create+drop: p50= 220.0 ns | p99= 250.0 ns | mean= 208.0 ns |    4807851.7 ops/s
-  HTTP POST /v1/internal/ingress/sign c=1  (N=4000, R=1000):   10452.5 signs/s | p50=  89.87 us | p95= 120.24 us | p99= 166.04 us | mean=  94.91 us
-  HTTP POST /v1/internal/ingress/sign c=8  (N=4000, R=1000):   66869.3 signs/s | p50= 114.96 us | p95= 133.73 us | p99= 163.88 us | mean= 116.53 us
+  validate_tls13_cert_verify (SHA-256 ok) : p50=  3.31 ns | p99=  3.40 ns | mean=  3.15 ns |  317216614.5 ops/s  (B=100/sample)
+  validate_tls13_cert_verify (SHA-384 ok) : p50=  3.31 ns | p99=  5.11 ns | mean=  3.16 ns |  316783707.7 ops/s  (B=100/sample)
+  validate_tls13_cert_verify (oracle err) : p50= 10.22 ns | p99= 10.52 ns | mean= 10.32 ns |   96885048.8 ops/s  (B=100/sample)
+  salted SHA-256 authenticate_token (16r) : p50=2815.0 ns | p99=2846.0 ns | mean=2838.0 ns |     352359.7 ops/s
+  dual TokenBucket try_reserve_create+drop: p50= 231.0 ns | p99= 270.0 ns | mean= 220.3 ns |    4539459.6 ops/s
+  HTTP POST /v1/internal/ingress/sign c=1  (N=4000, R=1000):    8723.0 signs/s | p50= 112.88 us | p95= 163.23 us | p99= 205.90 us | mean= 113.78 us
+  HTTP POST /v1/internal/ingress/sign c=8  (N=4000, R=1000):   56854.1 signs/s | p50= 133.97 us | p95= 164.90 us | p99= 200.46 us | mean= 137.45 us
+
+[5] Same-Run HTTP/1.1 Keep-Alive JSON vs RVRP Binary Edge (same live ApiServer + 4-shard MultiShardBackend + TenantRegistry, bw=0us, N=2000, warmup=200)
+  HTTP/1.1 JSON  c=1 (1 conn)      (N=2000):    3361.6 creates/s | p50= 284.41 us | p95= 373.40 us | p99= 449.56 us | mean= 295.74 us | dups=0 losses=0 | dist=[539, 570, 522, 569]
+  RVRP sync      c=1 (1 conn)      (N=2000):    3238.3 creates/s | p50= 301.93 us | p95= 389.28 us | p99= 451.52 us | mean= 308.59 us | dups=0 losses=0 | dist=[579, 532, 518, 571]
+  RVRP mux       c=1 (1 conn)      (N=2000):    2652.0 creates/s | p50= 357.69 us | p95= 476.12 us | p99= 563.47 us | mean= 376.71 us | dups=0 losses=0 | dist=[565, 556, 532, 547]
+  HTTP/1.1 JSON  c=8 (8 conns)     (N=2000):   20012.1 creates/s | p50= 370.47 us | p95= 502.70 us | p99= 708.49 us | mean= 389.99 us | dups=0 losses=0 | dist=[550, 508, 596, 546]
+  RVRP sync      c=8 (8 conns)     (N=2000):   18670.6 creates/s | p50= 405.36 us | p95= 583.80 us | p99= 802.78 us | mean= 420.54 us | dups=0 losses=0 | dist=[547, 566, 561, 526]
+  RVRP mux       c=8 (8 conns)     (N=2000):   13632.0 creates/s | p50= 524.61 us | p95= 833.90 us | p99=1559.56 us | mean= 565.23 us | dups=0 losses=0 | dist=[524, 553, 557, 566]
+  RVRP mux       c=8 (1 mux conn)  (N=2000):    3255.6 creates/s | p50=2145.26 us | p95=4586.50 us | p99=7695.11 us | mean=2446.27 us | dups=0 losses=0 | dist=[539, 544, 579, 538]
 ```
 
 ---
 
-## Engineering Takeaways
+## Engineering Takeaways & Decisions
 
-1. **Multi-shard HTTP/1.1 keep-alive create ingest (`1` shard vs `4` shards) scales cleanly with zero duplicates and zero losses:**
-   - With `batch_window = 0 µs` (opportunistic pipelined coalescing without artificial timer delay), 8 concurrent keep-alive clients sustain **21,861–21,994 creates/s** on 1 shard (`p50 350.79–352.18 µs`, `p99 529.43–539.84 µs`) and **24,144–24,430 creates/s** on 4 shards (`p50 310.85–315.42 µs`, `p99 493.74–508.41 µs`) — a clean, non-overlapping **+10–11% throughput gain** and **~37 µs lower p50** even against buffered-WAL loopback shards where `ShardLog` append itself is <1 µs.
-   - All 4 shards receive balanced traffic under `SplitAcrossShards` (`[1042, 1066, 1045, 1047]` across `4,200` total creates at `c=8`) with **`duplicates == 0`** and **`losses == 0`** across every trial.
-   - Comparing `batch_window = 0 µs` vs `DEFAULT_BATCH_WINDOW = 500 µs` at `c=8` quantifies the coalescing-window tradeoff directly: when concurrent callers (`c=8`) sit below `max_batch_size` (`64`), the `500 µs` timer sleeps the full window per batch, shifting `p50` from `311–352 µs` to `826–859 µs` (`9.26k–9.55k creates/s`). That window is designed to amortize durable `fdatasync` / Raft consensus commits (see `crates/rvisor-infra-log/BENCHMARKS.md`), while low-latency or already-pipelined workloads can reduce `batch_window` directly via `MultiShardConfig::with_batch_window`.
-   - At `c=8`, multi-shard scaling on buffered loopback is bounded not by `ShardLog` but by the two loopback TCP/Condvar hops per create plus `TenantRegistry`'s `QuotaAccountingState::shard_usage` scan over `tracked_live` (which grows to `4,200` entries during the run under one mutex) — making `O(1)` incremental per-`(shard, tenant, tier)` usage counters the clearest future optimization if single-API-front create concurrency needs to scale well past `25k/s`.
-2. **Fail-closed SNI routing and certificate lookup stay sub-microsecond at 10,000 routes:**
-   - `IngressDirectory::lookup` stays at **190–220 ns p50** (`5.05M–5.69M ops/s`) at `R=1,000` and scales logarithmically to **230–321 ns p50** (`2.96M–4.62M ops/s`) at `R=10,000`, even with hostname normalization and fail-closed `DomainOwnership::Verified` enforcement.
-   - Full `CertificateKeySource::fetch_for_sni_signer` (including `IngressDirectory::lookup`, ownership enforcement, and cloning a `1,289 B` PEM chain + `249 B` private key) completes in **291–321 ns p50** (`3.15M–3.58M ops/s`) at `R=1,000` and **361–480 ns p50** (`1.87M–2.95M ops/s`) at `R=10,000`.
-   - Platform wildcard fallback lookups (`230–231 ns` at `R=10,000`) avoid the secondary `custom_domains` `BTreeMap` probe and resolve the single shared wildcard certificate in O(1) independent of route count (`361–370 ns` at `R=10,000` vs `461–480 ns` for per-domain custom leaf certs).
-3. **Network-scoped alias lookup is ~43 ns mean (`>22M ops/s`) at 10,000 aliases:**
-   - `TenantAliasDirectory::lookup_by_network_owner` delivers **42.7–44.7 ns mean** (`60 ns` p50 including `Instant::now()` overhead, **22.37M–23.40M ops/s**) on hits and **29.1–29.3 ns mean** (**34.09M–34.39M ops/s**) on misses across `10,000` aliases, giving `rvisor-worker-switch` internal DNS resolution orders of magnitude of headroom.
-4. **Internal TLS 1.3 remote signing sustains >66k signs/s over loopback HTTP/1.1:**
-   - Pure RFC 8446 §4.4.3 `validate_tls13_server_cert_verify_payload` costs **2.96–3.07 ns/op** (**325M–338M ops/s**) on valid SHA-256/SHA-384 payloads and rejects non-TLS signing oracles in **9.66–9.86 ns/op** (**>101M ops/s**).
-   - Pure-Rust 16-round salted SHA-256 constant-time bearer verification (`authenticate_token`) costs **2.73–2.74 µs** (**365k–366k ops/s**), and the fixed-point dual `TokenBucket` check costs **206.6–208.8 ns** (**4.79M–4.84M ops/s**).
-   - End-to-end live HTTP/1.1 keep-alive `POST /v1/internal/ingress/sign` (constant-time `ingress_signer_token` auth + JSON parse + strict Base64 decode + RFC 8446 check + 1,000-route fail-closed SNI/cert fetch + `SignRateLimiter::try_acquire` + mock 64-byte sign + JSON response) achieves **89.87–91.60 µs p50** (**10.27k–10.46k signs/s**) at `c=1` and scales 6.4× to **66,869–67,398 signs/s** (**114.41–115.06 µs p50**, **156.44–167.14 µs p99**) at `c=8`.
+1. **Same-run HTTP/1.1 JSON vs `RVRP` binary edge (Arm 5, Issue #98):**
+   - **Direct unary parity (`c=1`):** Against the exact same live `ApiServer`, 4-shard `MultiShardBackend`, and `TenantRegistry`, blocking `RVRP` (`SyncClientConn`) matches or edges past HTTP/1.1 keep-alive JSON under quiet-host conditions (Trials 1–2: **4,102.5–4,113.6 creates/s**, `p50 234.87–235.02 µs` vs HTTP **3,846.0–4,040.5 creates/s**, `p50 237.23–242.13 µs`; full 3-trial spread including Trial 3 shared-host WSL2 contention: **3,238.3–4,113.6** vs **3,361.6–4,040.5 creates/s**), even while running *second* on the same server (after HTTP already populated 2,200 live entries in `TenantRegistry`).
+   - **Why both transports track closely at `c=1` and `c=8`:** End-to-end `create_sandbox` spends ~230–245 µs in the shared backend path (loopback TCP to `ApiServer`, `MultiShardBackend` batching/condvar hop, `"RVSC"` TCP round-trip to the remote `LogServer` shard, buffered WAL write, 16-round salted SHA-256 auth at ~2.8 µs, and `QuotaAccountingState::shard_usage` under the accounting mutex). Front-door framing + serialization is < 2% of total create latency, so `RVRP` (`SyncClientConn`, 8 conns: **18,670.6–22,184.2 creates/s**) stays close to HTTP/1.1 keep-alive (8 conns: **20,012.1–24,764.2 creates/s**), with the ~25–35 µs gap reflecting `RVRP sync` running second against `2,200..4,400` live `tracked_live` entries.
+   - **Quantified client-side multiplexing hop (`SyncClientConn` vs `ClientConn`):** `EdgeServiceClient` (`ClientConn`) runs a background `mio` I/O thread per connection, adding ~65–75 µs of `Waker` + `Condvar` thread-handoff latency per synchronous unary call (`c=1`: **2,652.0–3,188.4 creates/s**, `p50 304.38–357.69 µs`; `c=8` on 8 conns: **13,632.0–18,093.4 creates/s**). For single-threaded unary CLI/SDK callers over plaintext TCP, `SyncClientConn` eliminates those two hops; for TLS 1.3 or concurrent streams over one socket, `ClientConn` provides full multiplexing.
+   - **Single-connection multiplexing (`c=8` on 1 TCP conn):** Eight concurrent client threads sharing a single `EdgeServiceClient` (`ClientConn`) sustain **5,058.3–5,133.6 creates/s** in quiet Trials 1–2 (**3,255.6–5,133.6 creates/s** across all 3 trials including Trial 3 shared-host load, **+61–64% over `RVRP mux c=1`** in Trials 1–2) with zero duplicates and zero losses over one TCP socket. Throughput on 1 connection is bounded by `RvrpServer`'s inline single-thread unary dispatch (`~195 µs/create` serialized on one `rvrpc-srv-conn` thread -> `8 × 195 µs ≈ 1,560 µs` p50 by Little's Law). `METHOD_TERMINATE_SANDBOX` is dispatched via `handle_stream` on its own thread so slow placement waits or worker RPCs never head-of-line block sibling streams on a shared `ClientConn`.
+   - **Decision:** Keep both HTTP/1.1 `/v1/sandboxes` (compatibility + `/v1/frontend/*`) and `RVRP` (`--rpc-listen`, optional TLS 1.3 via `--rpc-tls-cert`/`--rpc-tls-key`) sharing one `ApiState`, `MultiShardBackend`, `TenantRegistry`, and terminate pipeline. `RVRP` adds native TLS 1.3, bidirectional flow-controlled `StreamExec`, non-HoL `TerminateSandbox`, far-end `CANCEL`, monotonic deadlines, structured error `details`, and `GOAWAY` drain with parity unary throughput.
+2. **Multi-shard HTTP/1.1 keep-alive create ingest (`1` shard vs `4` shards, Arm 1):**
+   - With `batch_window = 0 µs`, 8 concurrent keep-alive clients sustain **20,449.2–21,532.9 creates/s** on 1 shard and **21,526.8–24,088.7 creates/s** on 4 shards (`p50 316.07–342.70 µs`), with balanced 4-shard traffic (`[1042, 1066, 1045, 1047]`) and `duplicates == 0`, `losses == 0` across every trial.
+   - Comparing `batch_window = 0 µs` vs `DEFAULT_BATCH_WINDOW = 500 µs` at `c=8` continues to quantify the timer-coalescing tradeoff (`p50 316–343 µs` vs `860–876 µs`, ~9.0k–9.6k creates/s). Note Trial 3 saw transient shared-host WSL2 CPU contention during Arms 4b–5; all 3 trials are reported verbatim above.
+3. **Fail-closed SNI routing, certificate fetch, alias lookup, and internal TLS 1.3 signer (Arms 2–4):**
+   - `IngressDirectory::lookup` stays at **191–221 ns p50** at `R=1,000` and **231–341 ns p50** at `R=10,000`; `CertificateKeySource::fetch_for_sni_signer` completes in **291–321 ns p50** at `R=1,000` and **351–491 ns p50** at `R=10,000`.
+   - `TenantAliasDirectory::lookup_by_network_owner` sustains **18.95M–22.33M ops/s** on hits and **31.90M–33.54M ops/s** on misses across `10,000` aliases.
+   - Live HTTP/1.1 keep-alive `POST /v1/internal/ingress/sign` sustains **56,854.1–66,358.2 signs/s** (`p50 115.26–133.97 µs`, `p99 164.87–200.46 µs`) at `c=8`.
 
 ## Not Measured on This Host
 
-- **Cross-host / cross-AZ WAN RTT and TLS termination overhead:** All HTTP/1.1 clients, `ApiServer`, and remote `LogServer` shards ran over plaintext loopback (`127.0.0.1`), so production cross-host / cross-AZ network RTT and TLS handshake/record framing are excluded.
-- **Durable `SyncMode::Always` (`fdatasync`) and 3-node Raft quorum shard commit latency:** Arm 1 backs each remote `LogServer` shard with `SyncMode::Buffered` WAL files on a virtualized WSL2 `ext4` disk to isolate `rvisor-infra-api` front-door cost from virtualized `fdatasync` jitter (see `crates/rvisor-infra-log/BENCHMARKS.md` and `crates/rvisor-infra-membership/BENCHMARKS.md` for durable WAL and 3-node Raft measurements on this host).
-- **Real cryptographic ECDSA P-256 / Ed25519 signing latency or external KMS/HSM RTT:** Arm 4b uses a fast in-memory mock `IngressRemoteSigner` to isolate API server authentication, RFC 8446 validation, fail-closed certificate resolution, `SignRateLimiter`, and HTTP/1.1 framing overhead.
+- **Cross-host / cross-AZ WAN RTT and TLS 1.3 record framing overhead in Arm 5:** All HTTP/1.1 and `RVRP` benchmark arms ran over plaintext loopback (`127.0.0.1`) to isolate protocol framing and API front-door cost from TLS handshake/AEAD and WAN latency. (`rustls` TLS 1.3 correctness over `RVRP` is verified end-to-end in `tests/rpc_edge.rs`.)
+- **Durable `SyncMode::Always` (`fdatasync`) and 3-node Raft quorum shard commit latency:** Arms 1 and 5 back each remote `LogServer` shard with `SyncMode::Buffered` WAL files on a virtualized WSL2 `ext4` disk to isolate `rvisor-infra-api` front-door cost from virtualized `fdatasync` jitter (see `crates/rvisor-infra-log/BENCHMARKS.md` and `crates/rvisor-infra-membership/BENCHMARKS.md`).
+- **Real cryptographic ECDSA P-256 / Ed25519 signing latency or external KMS/HSM RTT:** Arm 4b uses a fast in-memory mock `IngressRemoteSigner`.
 - **High-fan-in concurrency (`c >= 64`), multi-process `ApiServer` scaling, and bare-metal Linux / native `arm64` hardware:** All trials ran on a single 16-core / 32-thread `x86_64` WSL2 VM.

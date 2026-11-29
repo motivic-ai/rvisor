@@ -1,13 +1,18 @@
-//! Gate G1 trampoline fixture: musl-static arm64 spinloop that installs its
-//! SIGTERM handler via raw `rt_sigaction` (syscall 134) with NO `SA_RESTORER`.
+//! Gate G1 trampoline fixture: musl-static spinloop that installs its SIGTERM
+//! handler via raw `rt_sigaction` with NO `SA_RESTORER`.
 //!
-//! Built by `cargo xtask fixtures` for `aarch64-unknown-linux-musl`.
-//! Because musl's libc `sigaction` always supplies `SA_RESTORER` on aarch64,
-//! the standard `spinloop` fixture never exercises the kernel's signal-return
-//! trampoline page. This variant bypasses libc `sigaction` and returns normally
-//! from its handler so a missing Rule H2 trampoline page immediately crashes.
+//! Built by `cargo xtask fixtures` for both `aarch64-unknown-linux-musl` and
+//! `x86_64-unknown-linux-musl`.
+//! Because musl's libc `sigaction` always supplies `SA_RESTORER`, the standard
+//! `spinloop` fixture never exercises the kernel's signal-return trampoline page.
+//! This variant bypasses libc `sigaction` and returns normally from its handler
+//! so a missing Rule H2 trampoline page immediately crashes.
 //!
-//! Verified Linux arm64 syscall surface under `strace`:
+//! Note: Native Linux x86-64 requires `SA_RESTORER` and faults without it; this
+//! fixture intentionally omits `SA_RESTORER` to exercise rvisor's Rule H2
+//! signal-return trampoline page on both `aarch64` and `x86_64`.
+//!
+//! Verified Linux syscall surface under `strace`:
 //! `set_tid_address`, `rt_sigprocmask`, `rt_sigaction`, `write`, `rt_sigreturn`, `exit_group`.
 
 #![no_main]
@@ -15,8 +20,19 @@
 use std::ffi::{c_int, c_long};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+#[cfg(target_arch = "aarch64")]
 const SYS_WRITE: c_long = 64;
+#[cfg(target_arch = "aarch64")]
 const SYS_RT_SIGACTION: c_long = 134;
+
+#[cfg(target_arch = "x86_64")]
+const SYS_WRITE: c_long = 1;
+#[cfg(target_arch = "x86_64")]
+const SYS_RT_SIGACTION: c_long = 13;
+
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+compile_error!("spinloop_raw_sigaction only supports aarch64 and x86_64 Linux");
+
 const STDOUT_FD: c_long = 1;
 const SIGTERM: c_long = 15;
 const SIGSET_SIZE: usize = 8;

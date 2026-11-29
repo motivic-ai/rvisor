@@ -1,21 +1,21 @@
-//! `writev(2)` — gather guest `iovec` entries for stdout (`fd 1`) and stderr (`fd 2`)
-//! and write them to `rvisor_kernel_core::host().write_console(...)` (Rule H1).
+//! `writev(2)` — gather guest `iovec` entries for VFS descriptors when `fd` is present
+//! in an attached `FdTable`, falling back to the G1 console sink for stdout (`fd 1`) and
+//! stderr (`fd 2`).
 
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_arch::arm64::syscall::SYS_WRITEV as SYS_WRITEV_ARM64;
 use rvisor_kernel_arch::x86_64::syscall::SYS_WRITEV as SYS_WRITEV_X86_64;
 use rvisor_kernel_core::host;
 
+use crate::sys::_sock::{
+    MAX_RW_COUNT, MAX_SOCK_IO, UIO_MAXIOV, fd_exists, queue_sigpipe, vfs_write_blocking,
+};
 use crate::{SyscallArgs, SyscallCtx, SyscallOutcome};
 
 pub const SYSCALL_NAME: &str = "writev";
 pub const SYSCALL_NR_ARM64: Option<usize> = Some(SYS_WRITEV_ARM64 as usize);
 pub const SYSCALL_NR_X86_64: Option<usize> = Some(SYS_WRITEV_X86_64 as usize);
 
-/// Linux `UIO_MAXIOV` (`1024`).
-const UIO_MAXIOV: usize = 1024;
-/// Linux `MAX_RW_COUNT` (`0x7fff_f000`).
-const MAX_RW_COUNT: usize = 0x7fff_f000;
 /// Size in bytes of a 64-bit Linux `struct iovec` (`iov_base: u64, iov_len: u64`).
 const IOVEC_SIZE: usize = 16;
 /// Bounded stack chunk buffer for copying guest console output.
@@ -26,7 +26,14 @@ pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
     let iov_ptr = args.args[1];
     let iovcnt_raw = args.args[2];
 
-    if fd != 1 && fd != 2 {
+    let vfs_target = match (ctx.vfs, ctx.fd_table, u32::try_from(fd)) {
+        (Some(vfs), Some(fd_table), Ok(fd_u32)) if fd_exists(fd_table, fd_u32) => {
+            Some((vfs, fd_table, fd_u32))
+        }
+        _ => None,
+    };
+
+    if vfs_target.is_none() && fd != 1 && fd != 2 {
         return Errno::EBADF.into();
     }
     if iovcnt_raw > UIO_MAXIOV as u64 {
@@ -34,6 +41,16 @@ pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
     }
     let iovcnt = iovcnt_raw as usize;
     if iovcnt == 0 {
+        if let Some((vfs, fd_table, fd_u32)) = vfs_target {
+            return match vfs.write(ctx.thread, fd_table, fd_u32, &[]) {
+                Ok(n) => SyscallOutcome::Return(n as u64),
+                Err(Errno::EPIPE) => {
+                    queue_sigpipe(ctx);
+                    Errno::EPIPE.into()
+                }
+                Err(err) => err.into(),
+            };
+        }
         return SyscallOutcome::Return(0);
     }
 
@@ -67,7 +84,60 @@ pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
     }
 
     if total_requested == 0 {
+        if let Some((vfs, fd_table, fd_u32)) = vfs_target {
+            return match vfs.write(ctx.thread, fd_table, fd_u32, &[]) {
+                Ok(n) => SyscallOutcome::Return(n as u64),
+                Err(Errno::EPIPE) => {
+                    queue_sigpipe(ctx);
+                    Errno::EPIPE.into()
+                }
+                Err(err) => err.into(),
+            };
+        }
         return SyscallOutcome::Return(0);
+    }
+
+    if let Some((vfs, fd_table, fd_u32)) = vfs_target {
+        let cap = usize::try_from(total_requested)
+            .unwrap_or(MAX_SOCK_IO)
+            .min(MAX_RW_COUNT)
+            .min(MAX_SOCK_IO);
+        let mut payload = Vec::with_capacity(cap);
+        let mut chunk = [0u8; WRITE_CHUNK_SIZE];
+        'gather: for (base, len) in iovs {
+            if len == 0 {
+                continue;
+            }
+            let remaining_cap = cap.saturating_sub(payload.len());
+            if remaining_cap == 0 {
+                break;
+            }
+            let entry_len = usize::try_from(len)
+                .unwrap_or(remaining_cap)
+                .min(remaining_cap);
+            let mut entry_copied = 0usize;
+            while entry_copied < entry_len {
+                let Some(addr) = base.checked_add(entry_copied as u64) else {
+                    if payload.is_empty() {
+                        return Errno::EFAULT.into();
+                    }
+                    break 'gather;
+                };
+                let n = (entry_len - entry_copied).min(WRITE_CHUNK_SIZE);
+                if let Err(err) = ctx.copy_in(addr, &mut chunk[..n]) {
+                    if payload.is_empty() {
+                        return err.into();
+                    }
+                    break 'gather;
+                }
+                payload.extend_from_slice(&chunk[..n]);
+                entry_copied += n;
+            }
+        }
+        return match vfs_write_blocking(ctx, vfs, fd_table, fd_u32, &payload) {
+            Ok(n) => SyscallOutcome::Return(n as u64),
+            Err(outcome) => outcome,
+        };
     }
 
     let mut chunk = [0u8; WRITE_CHUNK_SIZE];

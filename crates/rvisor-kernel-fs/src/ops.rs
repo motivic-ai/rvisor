@@ -44,6 +44,7 @@ impl FileKind {
     pub const MEMFD: Self = Self(14);
     pub const TIMERFD: Self = Self(15);
     pub const SIGNALFD: Self = Self(16);
+    pub const EXTENT_FILE: Self = Self(17);
     /// First kind tag reserved for custom / test / future subsystem extensions.
     pub const CUSTOM_BASE: u16 = 32;
 

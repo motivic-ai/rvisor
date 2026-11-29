@@ -691,15 +691,20 @@ fn build_x86_64_fixtures_with_targets(
         .join("fixtures")
         .join("x86_64-linux-musl");
 
+    let fixtures = [
+        ("fixtures/spinloop.rs", "spinloop"),
+        (
+            "fixtures/spinloop_raw_sigaction.rs",
+            "spinloop-raw-sigaction",
+        ),
+    ];
+
     if installed.iter().any(|t| t == MUSL_X86_64_TARGET) {
         fs::create_dir_all(&out_dir)
             .map_err(|e| format!("failed to create {}: {e}", out_dir.display()))?;
-        compile_musl_fixture(
-            root,
-            MUSL_X86_64_TARGET,
-            "fixtures/spinloop.rs",
-            &out_dir.join("spinloop"),
-        )?;
+        for (src_rel, bin_name) in fixtures {
+            compile_musl_fixture(root, MUSL_X86_64_TARGET, src_rel, &out_dir.join(bin_name))?;
+        }
         return Ok(out_dir);
     }
 
@@ -707,19 +712,21 @@ fn build_x86_64_fixtures_with_targets(
         ensure_dev_image(root, false)?;
         fs::create_dir_all(&out_dir)
             .map_err(|e| format!("failed to create {}: {e}", out_dir.display()))?;
-        return compile_musl_fixture_in_docker(
-            root,
-            MUSL_X86_64_TARGET,
-            "x86_64-linux-musl",
-            "fixtures/spinloop.rs",
-            "spinloop",
-        )
-        .map(|()| out_dir)
-        .map_err(|e| {
-            format!(
-                "{e} (if `{DEV_IMAGE_TAG}` predates x86_64-unknown-linux-musl, rebuild it with `docker build --platform linux/arm64 -t {DEV_IMAGE_TAG} -f {DEV_DOCKERFILE} .`)"
+        for (src_rel, bin_name) in fixtures {
+            compile_musl_fixture_in_docker(
+                root,
+                MUSL_X86_64_TARGET,
+                "x86_64-linux-musl",
+                src_rel,
+                bin_name,
             )
-        });
+            .map_err(|e| {
+                format!(
+                    "{e} (if `{DEV_IMAGE_TAG}` predates x86_64-unknown-linux-musl, rebuild it with `docker build --platform linux/arm64 -t {DEV_IMAGE_TAG} -f {DEV_DOCKERFILE} .`)"
+                )
+            })?;
+        }
+        return Ok(out_dir);
     }
 
     Err(format!(

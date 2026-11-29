@@ -27,6 +27,9 @@ const ENV_INGRESS_SIGNER_TOKEN: &str = "RVISOR_INGRESS_SIGNER_TOKEN";
 
 struct CliArgs {
     listen: String,
+    rpc_listen: Option<String>,
+    rpc_tls_cert: Option<PathBuf>,
+    rpc_tls_key: Option<PathBuf>,
     shards: Vec<String>,
     membership_addrs: Vec<String>,
     log: Option<String>,
@@ -42,8 +45,8 @@ struct CliArgs {
 
 fn usage() -> &'static str {
     "Usage: rvisor-infra-api --listen <host:port> [OPTIONS]\n\n\
-     Public HTTP/1.1 API v1 front: multi-shard create/resume ingest, tenancy/quotas,\n\
-     alias/ingress directories, read-only /v1/frontend/* surface, and direct terminate routing.\n\n\
+     Public HTTP/1.1 API v1 + RVRP binary SDK edge front: multi-shard create/resume ingest,\n\
+     tenancy/quotas, alias/ingress directories, read-only /v1/frontend/* surface, and direct terminate routing.\n\n\
      Required options:\n\
        --listen <host:port>               Local TCP address to bind (supports 127.0.0.1:0)\n\n\
      Backend options (provide at least one):\n\
@@ -53,8 +56,11 @@ fn usage() -> &'static str {
        --scheduler <host:port>            Control-plane scheduler/log address (probes RVSC; falls back to --state-dir if non-RVSC)\n\
        --state-dir <dir>                  Durable shard-log directory for local/embedded mode\n\n\
      Optional options:\n\
+       --rpc-listen <host:port>           Enable rvisor-rpc (RVRP) binary SDK edge TCP listener (supports 127.0.0.1:0)\n\
+       --rpc-tls-cert <path>              PEM certificate chain for RVRP TLS 1.3 (requires --rpc-listen and --rpc-tls-key)\n\
+       --rpc-tls-key <path>               PEM private key for RVRP TLS 1.3 (requires --rpc-listen and --rpc-tls-cert)\n\
        --addr-file <path>                 Atomically write bound <host:port> address to file\n\
-       --api-key <key>                    Require Authorization: Bearer <key> on /v1/* (overrides RVISOR_API_KEY)\n\
+       --api-key <key>                    Require Authorization: Bearer <key> on /v1/* and RVRP (overrides RVISOR_API_KEY)\n\
        --ingress-signer-token <token>     Dedicated Bearer token for /v1/internal/ingress/{certs/fetch,sign} (overrides RVISOR_INGRESS_SIGNER_TOKEN)\n\
        --ready-timeout-ms <ms>            Default readiness/terminate wait timeout in milliseconds\n\
        --batch-window-ms <ms>             Multi-shard leader batching window in milliseconds\n\
@@ -64,6 +70,9 @@ fn usage() -> &'static str {
 
 fn parse_args(args: &[String]) -> Result<Option<CliArgs>, String> {
     let mut listen: Option<String> = None;
+    let mut rpc_listen: Option<String> = None;
+    let mut rpc_tls_cert: Option<PathBuf> = None;
+    let mut rpc_tls_key: Option<PathBuf> = None;
     let mut shards: Vec<String> = Vec::new();
     let mut membership_addrs: Vec<String> = Vec::new();
     let mut log: Option<String> = None;
@@ -100,6 +109,9 @@ fn parse_args(args: &[String]) -> Result<Option<CliArgs>, String> {
 
         match flag {
             "--listen" => listen = Some(next_val()?),
+            "--rpc-listen" => rpc_listen = Some(next_val()?),
+            "--rpc-tls-cert" => rpc_tls_cert = Some(PathBuf::from(next_val()?)),
+            "--rpc-tls-key" => rpc_tls_key = Some(PathBuf::from(next_val()?)),
             "--shard" => shards.push(next_val()?),
             "--membership-addr" => {
                 let raw_list = next_val()?;
@@ -159,6 +171,12 @@ fn parse_args(args: &[String]) -> Result<Option<CliArgs>, String> {
             usage().trim_end()
         )
     })?;
+    if rpc_tls_cert.is_some() != rpc_tls_key.is_some() {
+        return Err("must specify both `--rpc-tls-cert` and `--rpc-tls-key` together".to_owned());
+    }
+    if rpc_tls_cert.is_some() && rpc_listen.is_none() {
+        return Err("`--rpc-tls-cert` and `--rpc-tls-key` require `--rpc-listen`".to_owned());
+    }
     if shards.is_empty()
         && membership_addrs.is_empty()
         && log.is_none()
@@ -173,6 +191,9 @@ fn parse_args(args: &[String]) -> Result<Option<CliArgs>, String> {
 
     Ok(Some(CliArgs {
         listen,
+        rpc_listen,
+        rpc_tls_cert,
+        rpc_tls_key,
         shards,
         membership_addrs,
         log,
@@ -396,6 +417,39 @@ fn main() {
         .with_api_key(api_key)
         .with_ingress_signer_token(ingress_signer_token)
         .with_ingress(ingress);
+    if let Some(ref raw_rpc) = cli.rpc_listen {
+        let rpc_addr = match resolve_socket_addrs(raw_rpc, "--rpc-listen") {
+            Ok(addrs) => addrs[0],
+            Err(msg) => {
+                eprintln!("rvisor-infra-api: {msg}");
+                std::process::exit(2);
+            }
+        };
+        config = config.with_rpc_listen(rpc_addr);
+    }
+    if let (Some(cert_path), Some(key_path)) = (&cli.rpc_tls_cert, &cli.rpc_tls_key) {
+        let cert_pem = match fs::read(cert_path) {
+            Ok(b) => b,
+            Err(err) => {
+                eprintln!(
+                    "rvisor-infra-api: failed to read --rpc-tls-cert `{}`: {err}",
+                    cert_path.display()
+                );
+                std::process::exit(1);
+            }
+        };
+        let key_pem = match fs::read(key_path) {
+            Ok(b) => b,
+            Err(err) => {
+                eprintln!(
+                    "rvisor-infra-api: failed to read --rpc-tls-key `{}`: {err}",
+                    key_path.display()
+                );
+                std::process::exit(1);
+            }
+        };
+        config = config.with_rpc_tls_pem(cert_pem, key_pem);
+    }
     if let Some(bridge) = membership {
         config = config.with_membership(bridge);
     }
@@ -426,6 +480,9 @@ fn main() {
     }
 
     println!("listening={bound_addr}");
+    if let Some(rpc_bound) = server.rpc_addr() {
+        println!("rpc_listen={rpc_bound}");
+    }
     let _ = io::stdout().flush();
 
     server.wait();
@@ -525,5 +582,86 @@ mod tests {
                 "expected parse error for --membership-addr `{bad}`"
             );
         }
+    }
+
+    #[test]
+    fn validates_rpc_listen_and_tls_flag_combinations() {
+        let to_vec =
+            |items: &[&str]| -> Vec<String> { items.iter().map(|s| (*s).to_owned()).collect() };
+
+        let ok_plain = parse_args(&to_vec(&[
+            "--listen",
+            "127.0.0.1:0",
+            "--state-dir",
+            "state-dir",
+            "--rpc-listen",
+            "127.0.0.1:0",
+        ]))
+        .unwrap()
+        .unwrap();
+        assert_eq!(ok_plain.rpc_listen.as_deref(), Some("127.0.0.1:0"));
+        assert!(ok_plain.rpc_tls_cert.is_none());
+        assert!(ok_plain.rpc_tls_key.is_none());
+
+        let ok_tls = parse_args(&to_vec(&[
+            "--listen",
+            "127.0.0.1:0",
+            "--state-dir",
+            "state-dir",
+            "--rpc-listen=127.0.0.1:0",
+            "--rpc-tls-cert",
+            "cert.pem",
+            "--rpc-tls-key",
+            "key.pem",
+        ]))
+        .unwrap()
+        .unwrap();
+        assert_eq!(ok_tls.rpc_tls_cert, Some(PathBuf::from("cert.pem")));
+        assert_eq!(ok_tls.rpc_tls_key, Some(PathBuf::from("key.pem")));
+
+        // Cert without key -> rejected.
+        assert!(
+            parse_args(&to_vec(&[
+                "--listen",
+                "127.0.0.1:0",
+                "--state-dir",
+                "state-dir",
+                "--rpc-listen",
+                "127.0.0.1:0",
+                "--rpc-tls-cert",
+                "cert.pem",
+            ]))
+            .is_err()
+        );
+
+        // Key without cert -> rejected.
+        assert!(
+            parse_args(&to_vec(&[
+                "--listen",
+                "127.0.0.1:0",
+                "--state-dir",
+                "state-dir",
+                "--rpc-listen",
+                "127.0.0.1:0",
+                "--rpc-tls-key",
+                "key.pem",
+            ]))
+            .is_err()
+        );
+
+        // Cert + key without --rpc-listen -> rejected.
+        assert!(
+            parse_args(&to_vec(&[
+                "--listen",
+                "127.0.0.1:0",
+                "--state-dir",
+                "state-dir",
+                "--rpc-tls-cert",
+                "cert.pem",
+                "--rpc-tls-key",
+                "key.pem",
+            ]))
+            .is_err()
+        );
     }
 }
