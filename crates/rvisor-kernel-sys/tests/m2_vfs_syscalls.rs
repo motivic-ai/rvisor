@@ -1,0 +1,1837 @@
+#![forbid(unsafe_code)]
+
+//! M2 file and VFS syscalls on both `Arm64` and `X86_64` dispatch tables: pipes, `dup*`,
+//! positional/vector I/O, the `stat` family with byte-exact Linux layouts, `getdents64`,
+//! cwd, namespace mutations, metadata, `eventfd`, `utimensat`, `statfs`, `sendfile`,
+//! file-backed `mmap`, and `madvise`. Every test drives handlers through the generated
+//! dispatch tables over a real `Vfs` + `MmManager`.
+
+mod common;
+
+use std::cell::Cell;
+use std::collections::BTreeSet;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use rvisor_kernel_abi::errno::Errno;
+use rvisor_kernel_arch::arm64::ARM64_LAYOUT;
+use rvisor_kernel_arch::x86_64::X86_64_LAYOUT;
+use rvisor_kernel_arch::{AddressSpaceLayout, ArchKind, Regs as PlatformRegs};
+use rvisor_kernel_core::kind::{AddressSpace, FsContext, Task, ThreadGroup};
+use rvisor_kernel_core::{
+    DirtyFrames, Exit, GuestRange, MapSource, Platform, PlatformCaps, PlatformError, Prot, SpaceId,
+    VcpuConfig, VcpuId,
+};
+use rvisor_kernel_frames::ExtentPool;
+use rvisor_kernel_fs::{
+    DevFs, DevPtsFs, ExtentFs, ExtentFsConfig, FdTable, FileContentHost, MemFs, MemoryImageBuilder,
+    MountFlags, TmpFs, TmpFsConfig, Vfs,
+};
+use rvisor_kernel_mm::{MmConfig, MmManager};
+use rvisor_kernel_sys::{
+    SyscallArgs, SyscallCtx, SyscallOutcome, dispatch_syscall_arm64, dispatch_syscall_x86_64, sys,
+};
+use rvisor_kernel_table::{DeferredList, Handle, PrivateOwner, QuiescenceDomain, RegisteredThread};
+use rvisor_kernel_task::{SpawnedTask, TaskHandleSet, TaskTables};
+
+const ARCHES: [ArchKind; 2] = [ArchKind::Arm64, ArchKind::X86_64];
+const PAGE: u64 = 4096;
+const SCRATCH_LEN: u64 = 64 * PAGE;
+/// Unmapped guest address: every copy-in/out through it faults.
+const BAD: u64 = 0x10;
+
+const AT_FDCWD: u64 = -100i64 as u64;
+const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
+const AT_REMOVEDIR: u64 = 0x200;
+const AT_SYMLINK_FOLLOW: u64 = 0x400;
+const AT_EMPTY_PATH: u64 = 0x1000;
+const O_RDONLY: u64 = 0;
+const O_WRONLY: u64 = 1;
+const O_RDWR: u64 = 2;
+const O_CREAT: u64 = 0o100;
+const O_EXCL: u64 = 0o200;
+const O_APPEND: u64 = 0o2000;
+const O_NONBLOCK: u64 = 0o4000;
+const O_CLOEXEC: u64 = 0o2000000;
+const F_GETFD: u64 = 1;
+const SEEK_SET: u64 = 0;
+const SEEK_CUR: u64 = 1;
+const SEEK_END: u64 = 2;
+const PROT_READ: u64 = 1;
+const PROT_WRITE: u64 = 2;
+const MAP_SHARED: u64 = 1;
+const MAP_PRIVATE: u64 = 2;
+const MAP_ANONYMOUS: u64 = 0x20;
+const S_IFMT: u32 = 0o170000;
+const S_IFREG: u32 = 0o100000;
+const S_IFDIR: u32 = 0o040000;
+const S_IFLNK: u32 = 0o120000;
+const S_IFIFO: u32 = 0o010000;
+const UTIME_OMIT: i64 = (1 << 30) - 2;
+
+// ============================================================================
+// Minimal dual-arch Platform: bookkeeping only (guest memory lives in ExtentPool).
+// ============================================================================
+
+struct TestPlatform {
+    arch: ArchKind,
+    next_space: AtomicU64,
+}
+
+impl TestPlatform {
+    fn new(arch: ArchKind) -> Arc<Self> {
+        Arc::new(Self {
+            arch,
+            next_space: AtomicU64::new(1),
+        })
+    }
+}
+
+impl Platform for TestPlatform {
+    fn caps(&self) -> PlatformCaps {
+        PlatformCaps {
+            arch: self.arch,
+            cpu_feature_masking: false,
+            native_dirty_tracking: false,
+            precise_fault_access: false,
+            device_mapping: false,
+            vcpu_thread_movable: true,
+            fp_state: match self.arch {
+                ArchKind::Arm64 => rvisor_kernel_arch::arm64::DEFAULT_FP_LAYOUT,
+                ArchKind::X86_64 => rvisor_kernel_arch::x86_64::DEFAULT_FP_LAYOUT,
+            },
+        }
+    }
+
+    fn layout(&self) -> AddressSpaceLayout {
+        match self.arch {
+            ArchKind::Arm64 => ARM64_LAYOUT,
+            ArchKind::X86_64 => X86_64_LAYOUT,
+        }
+    }
+
+    fn new_address_space(&self) -> Result<SpaceId, PlatformError> {
+        Ok(SpaceId(self.next_space.fetch_add(1, Ordering::Relaxed)))
+    }
+
+    fn destroy_address_space(&self, _space: SpaceId) -> Result<(), PlatformError> {
+        Ok(())
+    }
+
+    fn new_vcpu(&self, _cfg: &VcpuConfig) -> Result<VcpuId, PlatformError> {
+        Err(PlatformError::Unsupported)
+    }
+
+    fn destroy_vcpu(&self, _vcpu: VcpuId) -> Result<(), PlatformError> {
+        Err(PlatformError::Unsupported)
+    }
+
+    fn map(
+        &self,
+        _space: SpaceId,
+        _at: GuestRange,
+        _src: MapSource,
+        _prot: Prot,
+    ) -> Result<(), PlatformError> {
+        Ok(())
+    }
+
+    fn protect(&self, _space: SpaceId, _at: GuestRange, _prot: Prot) -> Result<(), PlatformError> {
+        Ok(())
+    }
+
+    fn unmap(&self, _space: SpaceId, _at: GuestRange) -> Result<(), PlatformError> {
+        Ok(())
+    }
+
+    fn run(
+        &self,
+        _vcpu: VcpuId,
+        _space: SpaceId,
+        _regs: &mut PlatformRegs,
+    ) -> Result<Exit, PlatformError> {
+        Err(PlatformError::Unsupported)
+    }
+
+    fn get_fp_state(&self, _vcpu: VcpuId, _out: &mut [u8]) -> Result<(), PlatformError> {
+        Err(PlatformError::Unsupported)
+    }
+
+    fn set_fp_state(&self, _vcpu: VcpuId, _data: &[u8]) -> Result<(), PlatformError> {
+        Err(PlatformError::Unsupported)
+    }
+
+    fn kick(&self, _vcpu: VcpuId) -> Result<(), PlatformError> {
+        Ok(())
+    }
+
+    fn set_dirty_tracking(&self, _enabled: bool) -> Result<(), PlatformError> {
+        Err(PlatformError::Unsupported)
+    }
+
+    fn take_dirty(&self) -> Option<DirtyFrames> {
+        None
+    }
+}
+
+// ============================================================================
+// Test environment: MemFs root, /tmp TmpFs, /dev DevFs, /img ExtentFs over MmManager.
+// ============================================================================
+
+struct Env {
+    arch: ArchKind,
+    tasks: Arc<TaskTables>,
+    mm: Arc<MmManager<TestPlatform>>,
+    vfs: Arc<Vfs>,
+    _root: MemFs,
+    _tmp: TmpFs,
+    _dev: (DevFs, DevPtsFs),
+    _img: ExtentFs,
+    fs_ctx: Handle<FsContext>,
+    fds: Arc<FdTable>,
+    thread: RegisteredThread,
+    as_handle: Handle<AddressSpace>,
+    thread_group: Handle<ThreadGroup>,
+    _task: Handle<Task>,
+    owner: Option<PrivateOwner<Task>>,
+    deferred: DeferredList,
+    scratch: u64,
+    bump: Cell<u64>,
+    _quiescence: Arc<QuiescenceDomain>,
+}
+
+/// Three-page base image file under `/img/base.bin` (`0x11`, `0x22`, `0x33` pages).
+fn image_bytes() -> Vec<u8> {
+    let mut data = vec![0u8; 3 * PAGE as usize];
+    data[..PAGE as usize].fill(0x11);
+    data[PAGE as usize..2 * PAGE as usize].fill(0x22);
+    data[2 * PAGE as usize..].fill(0x33);
+    data
+}
+
+impl Env {
+    fn new(arch: ArchKind) -> Self {
+        common::ensure_test_host();
+        let quiescence = QuiescenceDomain::new();
+        let tasks = Arc::new(TaskTables::new(Arc::clone(&quiescence)).expect("TaskTables"));
+        let mm = Arc::new(
+            MmManager::new(
+                tasks.table_set(),
+                Arc::new(ExtentPool::new()),
+                TestPlatform::new(arch),
+                MmConfig::default(),
+            )
+            .expect("MmManager"),
+        );
+        let vfs = Vfs::with_tasks(Arc::clone(&tasks)).expect("Vfs");
+        let thread = quiescence.register();
+        let root = MemFs::new(
+            Arc::clone(&quiescence),
+            &thread,
+            Arc::clone(vfs.mem_store()),
+        )
+        .unwrap();
+        vfs.mount_root(&thread, root.filesystem(), MountFlags::EMPTY)
+            .unwrap();
+        let fs_ctx = vfs.create_root_fs_context(&thread, 0o022).unwrap();
+        for dir in [&b"/tmp"[..], b"/dev", b"/img"] {
+            vfs.mkdir(&thread, fs_ctx, dir, 0o755).unwrap();
+        }
+        let tmp = vfs
+            .mount_tmpfs(&thread, fs_ctx, b"/tmp", TmpFsConfig::default())
+            .unwrap();
+        let dev = vfs.mount_devfs(&thread, fs_ctx, b"/dev").unwrap();
+        let mut b = MemoryImageBuilder::new();
+        b.add_file(1, b"base.bin", 0o644, &image_bytes());
+        let img = vfs
+            .mount_extentfs(
+                &thread,
+                fs_ctx,
+                b"/img",
+                b.build(),
+                Arc::clone(&mm) as Arc<dyn FileContentHost>,
+                ExtentFsConfig::default(),
+            )
+            .unwrap();
+
+        let as_handle = mm.create_address_space(&thread).unwrap();
+        let scratch = mm
+            .mmap_anonymous_abi(
+                &thread,
+                as_handle,
+                0,
+                SCRATCH_LEN,
+                (PROT_READ | PROT_WRITE) as u32,
+                (MAP_PRIVATE | MAP_ANONYMOUS) as u32,
+            )
+            .unwrap();
+        let SpawnedTask {
+            task,
+            thread_group,
+            owner,
+            ..
+        } = tasks
+            .spawn_init_process(
+                &thread,
+                TaskHandleSet {
+                    address_space: as_handle,
+                    ..TaskHandleSet::default()
+                },
+            )
+            .unwrap();
+        Self {
+            arch,
+            tasks,
+            mm,
+            vfs,
+            _root: root,
+            _tmp: tmp,
+            _dev: dev,
+            _img: img,
+            fs_ctx,
+            fds: FdTable::with_default_limit(),
+            thread,
+            as_handle,
+            thread_group,
+            _task: task,
+            owner: Some(owner),
+            deferred: DeferredList::new(),
+            scratch,
+            bump: Cell::new(scratch),
+            _quiescence: quiescence,
+        }
+    }
+
+    fn nr(&self, name: &str) -> usize {
+        let spec = sys::REGISTERED_SYSCALLS
+            .iter()
+            .find(|s| s.name == name)
+            .unwrap_or_else(|| panic!("{name} not registered"));
+        match self.arch {
+            ArchKind::Arm64 => spec.nr_arm64,
+            ArchKind::X86_64 => spec.nr_x86_64,
+        }
+        .unwrap_or_else(|| panic!("{name} not registered on {:?}", self.arch))
+    }
+
+    fn call(&mut self, name: &str, a: &[u64]) -> SyscallOutcome {
+        let nr = self.nr(name);
+        let mut args = [0u64; 6];
+        args[..a.len()].copy_from_slice(a);
+        let mut ctx = SyscallCtx {
+            mm: &*self.mm,
+            tasks: &self.tasks,
+            owner: self.owner.as_mut().expect("owner"),
+            thread_group: self.thread_group,
+            address_space: self.as_handle,
+            thread: &mut self.thread,
+            deferred: &mut self.deferred,
+            syscall_nr: nr as u64,
+            orig_arg0: args[0],
+            fp_restored: false,
+            vfs: Some(&self.vfs),
+            fd_table: Some(&self.fds),
+            fs_ctx: Some(self.fs_ctx),
+            net: None,
+            kernel: None,
+        };
+        let args = SyscallArgs { args };
+        match self.arch {
+            ArchKind::Arm64 => dispatch_syscall_arm64(nr, &mut ctx, &args),
+            ArchKind::X86_64 => dispatch_syscall_x86_64(nr, &mut ctx, &args),
+        }
+    }
+
+    #[track_caller]
+    fn ok(&mut self, name: &str, a: &[u64]) -> u64 {
+        match self.call(name, a) {
+            SyscallOutcome::Return(v) => v,
+            other => panic!(
+                "{:?} {name}{a:x?}: expected success, got {other:?}",
+                self.arch
+            ),
+        }
+    }
+
+    #[track_caller]
+    fn err(&mut self, name: &str, a: &[u64]) -> Errno {
+        match self.call(name, a) {
+            SyscallOutcome::Error(e) => e,
+            other => panic!(
+                "{:?} {name}{a:x?}: expected error, got {other:?}",
+                self.arch
+            ),
+        }
+    }
+
+    fn alloc(&self, len: u64) -> u64 {
+        let at = self.bump.get();
+        let next = (at + len).next_multiple_of(16);
+        assert!(next <= self.scratch + SCRATCH_LEN, "scratch exhausted");
+        self.bump.set(next);
+        at
+    }
+
+    fn put(&self, data: &[u8]) -> u64 {
+        let at = self.alloc(data.len() as u64);
+        self.write(at, data);
+        at
+    }
+
+    fn cstr(&self, s: &str) -> u64 {
+        let mut b = s.as_bytes().to_vec();
+        b.push(0);
+        self.put(&b)
+    }
+
+    fn write(&self, addr: u64, data: &[u8]) {
+        self.mm.copy_out(self.as_handle, addr, data).unwrap();
+    }
+
+    fn read(&self, addr: u64, len: usize) -> Vec<u8> {
+        let mut out = vec![0u8; len];
+        self.mm.copy_in(self.as_handle, addr, &mut out).unwrap();
+        out
+    }
+
+    fn u32_at(&self, addr: u64) -> u32 {
+        u32::from_le_bytes(self.read(addr, 4).try_into().unwrap())
+    }
+
+    fn u64_at(&self, addr: u64) -> u64 {
+        u64::from_le_bytes(self.read(addr, 8).try_into().unwrap())
+    }
+
+    fn open(&mut self, path: &str, flags: u64, mode: u64) -> u64 {
+        let p = self.cstr(path);
+        self.ok("openat", &[AT_FDCWD, p, flags, mode])
+    }
+
+    fn write_fd(&mut self, fd: u64, data: &[u8]) -> u64 {
+        let buf = self.put(data);
+        self.ok("write", &[fd, buf, data.len() as u64])
+    }
+
+    fn read_fd(&mut self, fd: u64, len: usize) -> Vec<u8> {
+        let buf = self.alloc(len as u64);
+        let n = self.ok("read", &[fd, buf, len as u64]) as usize;
+        self.read(buf, n)
+    }
+
+    fn create(&mut self, path: &str, data: &[u8]) {
+        let fd = self.open(path, O_CREAT | O_RDWR, 0o644);
+        if !data.is_empty() {
+            self.write_fd(fd, data);
+        }
+        self.ok("close", &[fd]);
+    }
+
+    fn o_directory(&self) -> u64 {
+        u64::from(match self.arch {
+            ArchKind::Arm64 => rvisor_kernel_abi::arm64::O_DIRECTORY,
+            ArchKind::X86_64 => rvisor_kernel_abi::x86_64::O_DIRECTORY,
+        })
+    }
+
+    /// `(st_mode, st_size, st_nlink, st_ino)` decoded from the guest `struct stat` layout.
+    fn stat_fields(&self, buf: u64) -> (u32, u64, u64, u64) {
+        match self.arch {
+            ArchKind::Arm64 => (
+                self.u32_at(buf + 16),
+                self.u64_at(buf + 48),
+                u64::from(self.u32_at(buf + 20)),
+                self.u64_at(buf + 8),
+            ),
+            ArchKind::X86_64 => (
+                self.u32_at(buf + 24),
+                self.u64_at(buf + 48),
+                self.u64_at(buf + 16),
+                self.u64_at(buf + 8),
+            ),
+        }
+    }
+
+    fn stat_path(&mut self, path: &str, flags: u64) -> (u32, u64, u64, u64) {
+        let p = self.cstr(path);
+        let buf = self.alloc(160);
+        self.ok("newfstatat", &[AT_FDCWD, p, buf, flags]);
+        self.stat_fields(buf)
+    }
+
+    fn stat_size(&self) -> usize {
+        match self.arch {
+            ArchKind::Arm64 => 128,
+            ArchKind::X86_64 => 144,
+        }
+    }
+
+    fn teardown(mut self) {
+        self.vfs.close_all_fds(&self.thread, &self.fds);
+        self.vfs.unpin_fs_context(&self.thread, self.fs_ctx);
+        if let Some(owner) = self.owner.take() {
+            self.tasks.exit_task(owner, 0, &self.thread);
+        }
+        let _ = self
+            .tasks
+            .reap_thread_group(self.thread_group, &self.thread, &mut self.deferred);
+        self.tasks
+            .drain_deferred_list(&mut self.deferred, &self.thread, |_| {});
+        let _ = self.mm.destroy_address_space(&self.thread, self.as_handle);
+    }
+}
+
+fn each_arch(f: impl Fn(&mut Env)) {
+    for arch in ARCHES {
+        let mut env = Env::new(arch);
+        f(&mut env);
+        env.teardown();
+    }
+}
+
+// ============================================================================
+// Registration
+// ============================================================================
+
+#[test]
+fn every_vfs_syscall_is_registered_at_its_linux_number() {
+    let both: &[(&str, usize, usize)] = &[
+        ("getcwd", 17, 79),
+        ("eventfd2", 19, 290),
+        ("dup", 23, 32),
+        ("dup3", 24, 292),
+        ("mkdirat", 34, 258),
+        ("unlinkat", 35, 263),
+        ("symlinkat", 36, 266),
+        ("linkat", 37, 265),
+        ("renameat", 38, 264),
+        ("statfs", 43, 137),
+        ("fstatfs", 44, 138),
+        ("truncate", 45, 76),
+        ("ftruncate", 46, 77),
+        ("faccessat", 48, 269),
+        ("chdir", 49, 80),
+        ("fchdir", 50, 81),
+        ("fchmod", 52, 91),
+        ("fchmodat", 53, 268),
+        ("fchownat", 54, 260),
+        ("fchown", 55, 93),
+        ("pipe2", 59, 293),
+        ("getdents64", 61, 217),
+        ("lseek", 62, 8),
+        ("readv", 65, 19),
+        ("pread64", 67, 17),
+        ("pwrite64", 68, 18),
+        ("preadv", 69, 295),
+        ("pwritev", 70, 296),
+        ("sendfile", 71, 40),
+        ("readlinkat", 78, 267),
+        ("newfstatat", 79, 262),
+        ("fstat", 80, 5),
+        ("fsync", 82, 74),
+        ("fdatasync", 83, 75),
+        ("utimensat", 88, 280),
+        ("umask", 166, 95),
+        ("mmap", 222, 9),
+        ("madvise", 233, 28),
+        ("renameat2", 276, 316),
+        ("statx", 291, 332),
+        ("faccessat2", 439, 439),
+    ];
+    let x86_only: &[(&str, usize)] = &[
+        ("stat", 4),
+        ("lstat", 6),
+        ("access", 21),
+        ("pipe", 22),
+        ("dup2", 33),
+        ("rename", 82),
+        ("mkdir", 83),
+        ("rmdir", 84),
+        ("creat", 85),
+        ("link", 86),
+        ("unlink", 87),
+        ("symlink", 88),
+        ("readlink", 89),
+        ("chmod", 90),
+        ("chown", 92),
+        ("lchown", 94),
+        ("eventfd", 284),
+    ];
+    let spec = |name: &str| {
+        *sys::REGISTERED_SYSCALLS
+            .iter()
+            .find(|s| s.name == name)
+            .unwrap_or_else(|| panic!("{name} missing"))
+    };
+    for &(name, a, x) in both {
+        let s = spec(name);
+        assert_eq!((s.nr_arm64, s.nr_x86_64), (Some(a), Some(x)), "{name}");
+    }
+    for &(name, x) in x86_only {
+        let s = spec(name);
+        assert_eq!((s.nr_arm64, s.nr_x86_64), (None, Some(x)), "{name}");
+    }
+    assert!(sys::REGISTERED_SYSCALLS.iter().all(|s| s.name != "_fs"));
+}
+
+// ============================================================================
+// stat family: byte-exact layouts
+// ============================================================================
+
+#[test]
+fn fstat_writes_exact_linux_struct_stat_per_arch() {
+    each_arch(|env| {
+        let fd = env.open("/tmp/f", O_CREAT | O_RDWR, 0o640);
+        env.write_fd(fd, b"hello");
+        let st = env.vfs.fstat(&env.thread, &env.fds, fd as u32).unwrap();
+
+        let size = env.stat_size();
+        let buf = env.alloc(size as u64 + 16);
+        env.write(buf, &vec![0xAA; size + 16]);
+        assert_eq!(env.ok("fstat", &[fd, buf]), 0);
+        let raw = env.read(buf, size + 16);
+        assert!(
+            raw[size..].iter().all(|&b| b == 0xAA),
+            "wrote past struct stat"
+        );
+
+        let le64 = |o: usize| u64::from_le_bytes(raw[o..o + 8].try_into().unwrap());
+        let le32 = |o: usize| u32::from_le_bytes(raw[o..o + 4].try_into().unwrap());
+        assert_eq!(le64(0), st.dev);
+        assert_eq!(le64(8), st.ino);
+        match env.arch {
+            ArchKind::Arm64 => {
+                assert_eq!(le32(16), S_IFREG | 0o640);
+                assert_eq!(le32(20), 1);
+                assert_eq!(le32(24), 0);
+                assert_eq!(le32(28), 0);
+                assert_eq!(le64(48), 5);
+                assert_eq!(le32(56), 4096);
+                assert_eq!(le32(60), 0);
+                assert_eq!(le64(64), 1);
+            }
+            ArchKind::X86_64 => {
+                assert_eq!(le64(16), 1);
+                assert_eq!(le32(24), S_IFREG | 0o640);
+                assert_eq!(le32(28), 0);
+                assert_eq!(le32(32), 0);
+                assert_eq!(le32(36), 0);
+                assert_eq!(le64(48), 5);
+                assert_eq!(le64(56), 4096);
+                assert_eq!(le64(64), 1);
+            }
+        }
+        assert_eq!(le64(88), st.mtime_ns / 1_000_000_000);
+        assert_eq!(le64(96), st.mtime_ns % 1_000_000_000);
+
+        assert_eq!(env.err("fstat", &[fd, BAD]), Errno::EFAULT);
+        assert_eq!(env.err("fstat", &[999, buf]), Errno::EBADF);
+    });
+}
+
+#[test]
+fn newfstatat_stat_lstat_follow_flags_and_errnos() {
+    each_arch(|env| {
+        env.create("/tmp/target", b"abc");
+        let t = env.cstr("target");
+        let l = env.cstr("/tmp/link");
+        env.ok("symlinkat", &[t, AT_FDCWD, l]);
+
+        let (mode, size, _, _) = env.stat_path("/tmp/link", 0);
+        assert_eq!((mode & S_IFMT, size), (S_IFREG, 3));
+        let (mode, size, _, _) = env.stat_path("/tmp/link", AT_SYMLINK_NOFOLLOW);
+        assert_eq!((mode & S_IFMT, size), (S_IFLNK, 6));
+        let (mode, ..) = env.stat_path("/tmp", 0);
+        assert_eq!(mode & S_IFMT, S_IFDIR);
+
+        // dirfd-relative and AT_EMPTY_PATH on an fd.
+        let dirfd = env.open("/tmp", O_RDONLY | env.o_directory(), 0);
+        let rel = env.cstr("target");
+        let buf = env.alloc(160);
+        env.ok("newfstatat", &[dirfd, rel, buf, 0]);
+        assert_eq!(env.stat_fields(buf).1, 3);
+        let fd = env.open("/tmp/target", O_RDONLY, 0);
+        let empty = env.cstr("");
+        env.ok("newfstatat", &[fd, empty, buf, AT_EMPTY_PATH]);
+        assert_eq!(env.stat_fields(buf).1, 3);
+        assert_eq!(env.err("newfstatat", &[fd, empty, buf, 0]), Errno::ENOENT);
+
+        let missing = env.cstr("/tmp/missing");
+        assert_eq!(
+            env.err("newfstatat", &[AT_FDCWD, missing, buf, 0]),
+            Errno::ENOENT
+        );
+        let notdir = env.cstr("/tmp/target/x");
+        assert_eq!(
+            env.err("newfstatat", &[AT_FDCWD, notdir, buf, 0]),
+            Errno::ENOTDIR
+        );
+        assert_eq!(env.err("newfstatat", &[fd, rel, buf, 0]), Errno::ENOTDIR);
+        assert_eq!(env.err("newfstatat", &[77, rel, buf, 0]), Errno::EBADF);
+        assert_eq!(
+            env.err("newfstatat", &[AT_FDCWD, BAD, buf, 0]),
+            Errno::EFAULT
+        );
+        let p = env.cstr("/tmp/target");
+        assert_eq!(env.err("newfstatat", &[AT_FDCWD, p, BAD, 0]), Errno::EFAULT);
+        assert_eq!(
+            env.err("newfstatat", &[AT_FDCWD, p, buf, 0x1]),
+            Errno::EINVAL
+        );
+
+        if env.arch == ArchKind::X86_64 {
+            let l = env.cstr("/tmp/link");
+            env.ok("stat", &[l, buf]);
+            assert_eq!(env.stat_fields(buf).0 & S_IFMT, S_IFREG);
+            env.ok("lstat", &[l, buf]);
+            assert_eq!(env.stat_fields(buf).0 & S_IFMT, S_IFLNK);
+            assert_eq!(env.err("stat", &[missing, buf]), Errno::ENOENT);
+        }
+    });
+}
+
+#[test]
+fn statx_writes_exact_256_byte_struct() {
+    each_arch(|env| {
+        env.create("/tmp/sx", b"0123456789");
+        let p = env.cstr("/tmp/sx");
+        let buf = env.alloc(256 + 16);
+        env.write(buf, &[0xAA; 272]);
+        env.ok("statx", &[AT_FDCWD, p, 0, 0x7ff, buf]);
+        let raw = env.read(buf, 272);
+        assert!(raw[256..].iter().all(|&b| b == 0xAA));
+        let le32 = |o: usize| u32::from_le_bytes(raw[o..o + 4].try_into().unwrap());
+        let le64 = |o: usize| u64::from_le_bytes(raw[o..o + 8].try_into().unwrap());
+        assert_eq!(le32(0), 0x7ff);
+        assert_eq!(le32(4), 4096);
+        assert_eq!(le32(16), 1);
+        assert_eq!(
+            u16::from_le_bytes([raw[28], raw[29]]) as u32,
+            S_IFREG | 0o644
+        );
+        assert_eq!(le64(40), 10);
+        assert_eq!(le64(48), 1);
+        let st = env.vfs.stat(&env.thread, env.fs_ctx, b"/tmp/sx").unwrap();
+        assert_eq!(le64(32), st.ino);
+        assert_eq!(le64(112), st.mtime_ns / 1_000_000_000);
+        assert_eq!(u64::from(le32(120)), st.mtime_ns % 1_000_000_000);
+
+        assert_eq!(
+            env.err("statx", &[AT_FDCWD, p, 0, 0x8000_0000, buf]),
+            Errno::EINVAL
+        );
+        assert_eq!(
+            env.err("statx", &[AT_FDCWD, p, 0x6000, 0x7ff, buf]),
+            Errno::EINVAL
+        );
+        assert_eq!(
+            env.err("statx", &[AT_FDCWD, p, 0, 0x7ff, BAD]),
+            Errno::EFAULT
+        );
+        let m = env.cstr("/nope");
+        assert_eq!(
+            env.err("statx", &[AT_FDCWD, m, 0, 0x7ff, buf]),
+            Errno::ENOENT
+        );
+    });
+}
+
+// ============================================================================
+// pipes, dup, lseek, positional and vector I/O
+// ============================================================================
+
+#[test]
+fn pipe2_and_pipe_round_trip_and_reject_bad_input() {
+    each_arch(|env| {
+        let fds = env.alloc(8);
+        env.ok("pipe2", &[fds, O_NONBLOCK | O_CLOEXEC]);
+        let (r, w) = (u64::from(env.u32_at(fds)), u64::from(env.u32_at(fds + 4)));
+        assert_eq!(env.ok("fcntl", &[r, F_GETFD]), 1);
+        assert_eq!(env.read_fd(r, 0), b"");
+        let buf = env.alloc(8);
+        assert_eq!(env.err("read", &[r, buf, 8]), Errno::EAGAIN);
+        env.write_fd(w, b"ping");
+        assert_eq!(env.read_fd(r, 16), b"ping");
+
+        assert_eq!(env.err("lseek", &[r, 0, SEEK_CUR]), Errno::ESPIPE);
+        assert_eq!(env.err("pread64", &[r, buf, 4, 0]), Errno::ESPIPE);
+        assert_eq!(env.err("fsync", &[w]), Errno::EINVAL);
+        let st = env.alloc(160);
+        env.ok("fstat", &[r, st]);
+        assert_eq!(env.stat_fields(st).0 & S_IFMT, S_IFIFO);
+
+        assert_eq!(env.err("pipe2", &[fds, 0x1]), Errno::EINVAL);
+        // EFAULT closes both ends: the next descriptor reuses the lowest slots.
+        let before = env.ok("dup", &[r]);
+        env.ok("close", &[before]);
+        assert_eq!(env.err("pipe2", &[BAD, 0]), Errno::EFAULT);
+        assert_eq!(env.ok("dup", &[r]), before);
+
+        if env.arch == ArchKind::X86_64 {
+            env.ok("pipe", &[fds]);
+            let (r2, w2) = (u64::from(env.u32_at(fds)), u64::from(env.u32_at(fds + 4)));
+            assert_eq!(env.ok("fcntl", &[r2, F_GETFD]), 0);
+            env.write_fd(w2, b"x");
+            assert_eq!(env.read_fd(r2, 4), b"x");
+        }
+    });
+}
+
+#[test]
+fn dup_dup2_dup3_share_offsets_and_validate() {
+    each_arch(|env| {
+        env.create("/tmp/d", b"abcdef");
+        let fd = env.open("/tmp/d", O_RDONLY, 0);
+        let d = env.ok("dup", &[fd]);
+        assert_eq!(d, fd + 1);
+        assert_eq!(env.read_fd(fd, 2), b"ab");
+        assert_eq!(env.read_fd(d, 2), b"cd");
+        assert_eq!(env.err("dup", &[999]), Errno::EBADF);
+
+        assert_eq!(env.ok("dup3", &[fd, 40, O_CLOEXEC]), 40);
+        assert_eq!(env.ok("fcntl", &[40, F_GETFD]), 1);
+        assert_eq!(env.err("dup3", &[fd, fd, 0]), Errno::EINVAL);
+        assert_eq!(env.err("dup3", &[fd, 41, 0x1]), Errno::EINVAL);
+        assert_eq!(env.err("dup3", &[999, 41, 0]), Errno::EBADF);
+        assert_eq!(env.err("dup3", &[fd, -1i64 as u64, 0]), Errno::EBADF);
+
+        if env.arch == ArchKind::X86_64 {
+            assert_eq!(env.ok("dup2", &[fd, fd]), fd);
+            assert_eq!(env.err("dup2", &[999, 999]), Errno::EBADF);
+            assert_eq!(env.ok("dup2", &[fd, 40]), 40);
+            assert_eq!(env.ok("fcntl", &[40, F_GETFD]), 0);
+            assert_eq!(env.read_fd(40, 2), b"ef");
+        }
+    });
+}
+
+#[test]
+fn lseek_pread_pwrite_semantics() {
+    each_arch(|env| {
+        env.create("/tmp/p", b"0123456789");
+        let fd = env.open("/tmp/p", O_RDWR, 0);
+        assert_eq!(env.ok("lseek", &[fd, 4, SEEK_SET]), 4);
+        assert_eq!(env.ok("lseek", &[fd, 2, SEEK_CUR]), 6);
+        assert_eq!(env.ok("lseek", &[fd, -3i64 as u64, SEEK_END]), 7);
+        assert_eq!(
+            env.err("lseek", &[fd, -1i64 as u64, SEEK_SET]),
+            Errno::EINVAL
+        );
+        assert_eq!(
+            env.err("lseek", &[fd, -100i64 as u64, SEEK_CUR]),
+            Errno::EINVAL
+        );
+        assert_eq!(env.err("lseek", &[fd, 0, 7]), Errno::EINVAL);
+        assert_eq!(env.err("lseek", &[999, 0, SEEK_SET]), Errno::EBADF);
+
+        let buf = env.alloc(16);
+        assert_eq!(env.ok("pread64", &[fd, buf, 3, 1]), 3);
+        assert_eq!(env.read(buf, 3), b"123");
+        assert_eq!(env.ok("lseek", &[fd, 0, SEEK_CUR]), 7);
+        assert_eq!(env.ok("pread64", &[fd, buf, 8, 8]), 2);
+        assert_eq!(env.ok("pread64", &[fd, buf, 8, 100]), 0);
+        assert_eq!(
+            env.err("pread64", &[fd, buf, 1, -1i64 as u64]),
+            Errno::EINVAL
+        );
+        assert_eq!(env.err("pread64", &[fd, BAD, 4, 0]), Errno::EFAULT);
+        // The loff_t overflow check uses the full count, not the 4 MiB clamp.
+        let near_max = i64::MAX as u64 - (1 << 23);
+        assert_eq!(
+            env.err("pread64", &[fd, buf, 1 << 24, near_max]),
+            Errno::EINVAL
+        );
+        assert_eq!(env.err("pread64", &[fd, buf, u64::MAX, 0]), Errno::EINVAL);
+
+        let data = env.put(b"XY");
+        assert_eq!(env.ok("pwrite64", &[fd, data, 2, 0]), 2);
+        assert_eq!(env.ok("lseek", &[fd, 0, SEEK_CUR]), 7);
+        assert_eq!(env.ok("pread64", &[fd, buf, 4, 0]), 4);
+        assert_eq!(env.read(buf, 4), b"XY23");
+        assert_eq!(env.err("pwrite64", &[fd, BAD, 2, 0]), Errno::EFAULT);
+        assert_eq!(
+            env.err("pwrite64", &[fd, data, 1 << 24, near_max]),
+            Errno::EINVAL
+        );
+
+        // O_APPEND: pwrite appends regardless of offset (Linux behaviour).
+        let afd = env.open("/tmp/p", O_WRONLY | O_APPEND, 0);
+        assert_eq!(env.ok("pwrite64", &[afd, data, 2, 0]), 2);
+        assert_eq!(env.ok("pread64", &[fd, buf, 16, 0]), 12);
+        assert_eq!(env.read(buf, 12), b"XY23456789XY");
+
+        let ro = env.open("/tmp/p", O_RDONLY, 0);
+        assert_eq!(env.err("pwrite64", &[ro, data, 2, 0]), Errno::EBADF);
+        assert_eq!(env.err("pread64", &[afd, buf, 2, 0]), Errno::EBADF);
+        let dir = env.open("/tmp", O_RDONLY | env.o_directory(), 0);
+        assert_eq!(env.err("pread64", &[dir, buf, 2, 0]), Errno::EISDIR);
+        assert_eq!(env.err("read", &[dir, buf, 2]), Errno::EISDIR);
+    });
+}
+
+fn put_iovecs(env: &Env, parts: &[(u64, u64)]) -> u64 {
+    let mut raw = Vec::new();
+    for &(base, len) in parts {
+        raw.extend_from_slice(&base.to_le_bytes());
+        raw.extend_from_slice(&len.to_le_bytes());
+    }
+    env.put(&raw)
+}
+
+#[test]
+fn readv_preadv_pwritev_scatter_gather() {
+    each_arch(|env| {
+        env.create("/tmp/v", b"abcdefghij");
+        let fd = env.open("/tmp/v", O_RDWR, 0);
+        let (a, b) = (env.alloc(3), env.alloc(4));
+        let iov = put_iovecs(env, &[(a, 3), (b, 4)]);
+        assert_eq!(env.ok("readv", &[fd, iov, 2]), 7);
+        assert_eq!(
+            (env.read(a, 3), env.read(b, 4)),
+            (b"abc".to_vec(), b"defg".to_vec())
+        );
+        assert_eq!(env.ok("readv", &[fd, iov, 2]), 3);
+        assert_eq!(env.read(a, 3), b"hij");
+        assert_eq!(env.ok("readv", &[fd, iov, 0]), 0);
+
+        assert_eq!(env.ok("preadv", &[fd, iov, 2, 1]), 7);
+        assert_eq!(
+            (env.read(a, 3), env.read(b, 4)),
+            (b"bcd".to_vec(), b"efgh".to_vec())
+        );
+        assert_eq!(env.ok("lseek", &[fd, 0, SEEK_CUR]), 10);
+
+        let (x, y) = (env.put(b"12"), env.put(b"345"));
+        let wiov = put_iovecs(env, &[(x, 2), (y, 3)]);
+        assert_eq!(env.ok("pwritev", &[fd, wiov, 2, 4]), 5);
+        let buf = env.alloc(16);
+        assert_eq!(env.ok("pread64", &[fd, buf, 16, 0]), 10);
+        assert_eq!(env.read(buf, 10), b"abcd12345j");
+        assert_eq!(env.ok("lseek", &[fd, 0, SEEK_CUR]), 10);
+
+        assert_eq!(env.err("readv", &[fd, iov, 1025]), Errno::EINVAL);
+        assert_eq!(env.err("readv", &[fd, BAD, 2]), Errno::EFAULT);
+        let huge = put_iovecs(env, &[(a, u64::MAX)]);
+        assert_eq!(env.err("readv", &[fd, huge, 1]), Errno::EINVAL);
+        assert_eq!(
+            env.err("preadv", &[fd, iov, 2, -1i64 as u64]),
+            Errno::EINVAL
+        );
+        assert_eq!(env.err("pwritev", &[fd, BAD, 1, 0]), Errno::EFAULT);
+        let fds = env.alloc(8);
+        env.ok("pipe2", &[fds, 0]);
+        let r = u64::from(env.u32_at(fds));
+        assert_eq!(env.err("preadv", &[r, iov, 2, 0]), Errno::ESPIPE);
+    });
+}
+
+// ============================================================================
+// getdents64, getcwd, chdir, fchdir
+// ============================================================================
+
+fn parse_dirents(raw: &[u8]) -> Vec<(u64, u64, u8, String)> {
+    let mut out = Vec::new();
+    let mut off = 0;
+    while off < raw.len() {
+        let ino = u64::from_le_bytes(raw[off..off + 8].try_into().unwrap());
+        let d_off = u64::from_le_bytes(raw[off + 8..off + 16].try_into().unwrap());
+        let reclen = u16::from_le_bytes([raw[off + 16], raw[off + 17]]) as usize;
+        assert_eq!(reclen % 8, 0, "d_reclen must be 8-byte aligned");
+        let d_type = raw[off + 18];
+        let name_bytes = &raw[off + 19..off + reclen];
+        let nul = name_bytes.iter().position(|&b| b == 0).expect("NUL");
+        out.push((
+            ino,
+            d_off,
+            d_type,
+            String::from_utf8(name_bytes[..nul].to_vec()).unwrap(),
+        ));
+        off += reclen;
+    }
+    out
+}
+
+#[test]
+fn getdents64_resumes_across_small_buffers() {
+    each_arch(|env| {
+        let p = env.cstr("/tmp/dir");
+        env.ok("mkdirat", &[AT_FDCWD, p, 0o755]);
+        let mut expect = BTreeSet::from([".".to_owned(), "..".to_owned()]);
+        for i in 0..7 {
+            env.create(&format!("/tmp/dir/file{i}"), b"");
+            expect.insert(format!("file{i}"));
+        }
+        let sub = env.cstr("/tmp/dir/sub");
+        env.ok("mkdirat", &[AT_FDCWD, sub, 0o755]);
+        expect.insert("sub".to_owned());
+
+        let fd = env.open("/tmp/dir", O_RDONLY | env.o_directory(), 0);
+        let buf = env.alloc(4096);
+        // Too small for a single record.
+        assert_eq!(env.err("getdents64", &[fd, buf, 10]), Errno::EINVAL);
+        // Bad buffer: EFAULT without consuming entries.
+        assert_eq!(env.err("getdents64", &[fd, BAD, 4096]), Errno::EFAULT);
+
+        let mut seen = Vec::new();
+        loop {
+            let n = env.ok("getdents64", &[fd, buf, 64]) as usize;
+            if n == 0 {
+                break;
+            }
+            assert!(n <= 64);
+            for (_, _, d_type, name) in parse_dirents(&env.read(buf, n)) {
+                let want = if name.starts_with("file") { 8 } else { 4 };
+                assert_eq!(d_type, want, "{name}");
+                seen.push(name);
+            }
+        }
+        assert_eq!(
+            seen.len(),
+            expect.len(),
+            "each entry exactly once: {seen:?}"
+        );
+        assert_eq!(seen.into_iter().collect::<BTreeSet<_>>(), expect);
+
+        // Rewind and read everything in one call; d_off is a resumable cookie.
+        env.ok("lseek", &[fd, 0, SEEK_SET]);
+        let n = env.ok("getdents64", &[fd, buf, 4096]) as usize;
+        let all = parse_dirents(&env.read(buf, n));
+        assert_eq!(all.len(), expect.len());
+        env.ok("lseek", &[fd, all[2].1, SEEK_SET]);
+        let n = env.ok("getdents64", &[fd, buf, 4096]) as usize;
+        assert_eq!(parse_dirents(&env.read(buf, n)).len(), expect.len() - 3);
+
+        let file = env.open("/tmp/dir/file0", O_RDONLY, 0);
+        assert_eq!(env.err("getdents64", &[file, buf, 4096]), Errno::ENOTDIR);
+        assert_eq!(env.err("getdents64", &[999, buf, 4096]), Errno::EBADF);
+    });
+}
+
+#[test]
+fn getdents64_unlink_while_iterating_returns_every_entry_once() {
+    each_arch(|env| {
+        let p = env.cstr("/tmp/gd");
+        env.ok("mkdirat", &[AT_FDCWD, p, 0o755]);
+        for i in 0..20 {
+            env.create(&format!("/tmp/gd/f{i:02}"), b"");
+        }
+        let fd = env.open("/tmp/gd", O_RDONLY | env.o_directory(), 0);
+        let buf = env.alloc(96);
+        let mut seen = Vec::new();
+        loop {
+            let n = env.ok("getdents64", &[fd, buf, 96]) as usize;
+            if n == 0 {
+                break;
+            }
+            for (_, _, _, name) in parse_dirents(&env.read(buf, n)) {
+                if name != "." && name != ".." {
+                    let c = env.cstr(&name);
+                    env.ok("unlinkat", &[fd, c, 0]);
+                    seen.push(name);
+                }
+            }
+        }
+        seen.sort();
+        let want: Vec<String> = (0..20).map(|i| format!("f{i:02}")).collect();
+        assert_eq!(seen, want, "busybox rm -r pattern");
+        env.ok("unlinkat", &[AT_FDCWD, p, AT_REMOVEDIR]);
+    });
+}
+
+#[test]
+fn getcwd_chdir_fchdir() {
+    each_arch(|env| {
+        let buf = env.alloc(256);
+        assert_eq!(env.ok("getcwd", &[buf, 256]), 2);
+        assert_eq!(env.read(buf, 2), b"/\0");
+        let p = env.cstr("/tmp/a");
+        env.ok("mkdirat", &[AT_FDCWD, p, 0o755]);
+        env.ok("chdir", &[p]);
+        assert_eq!(env.ok("getcwd", &[buf, 256]), 7);
+        assert_eq!(env.read(buf, 7), b"/tmp/a\0");
+        assert_eq!(env.err("getcwd", &[buf, 6]), Errno::ERANGE);
+        assert_eq!(env.err("getcwd", &[BAD, 256]), Errno::EFAULT);
+
+        // Relative paths now resolve under /tmp/a.
+        env.create("rel", b"r");
+        let (_, size, ..) = env.stat_path("/tmp/a/rel", 0);
+        assert_eq!(size, 1);
+
+        let missing = env.cstr("/nope");
+        assert_eq!(env.err("chdir", &[missing]), Errno::ENOENT);
+        let file = env.cstr("/tmp/a/rel");
+        assert_eq!(env.err("chdir", &[file]), Errno::ENOTDIR);
+        assert_eq!(env.err("chdir", &[BAD]), Errno::EFAULT);
+
+        let tmpfd = env.open("/tmp", O_RDONLY | env.o_directory(), 0);
+        env.ok("fchdir", &[tmpfd]);
+        assert_eq!(env.ok("getcwd", &[buf, 256]), 5);
+        assert_eq!(env.read(buf, 5), b"/tmp\0");
+        let ffd = env.open("/tmp/a/rel", O_RDONLY, 0);
+        assert_eq!(env.err("fchdir", &[ffd]), Errno::ENOTDIR);
+        assert_eq!(env.err("fchdir", &[999]), Errno::EBADF);
+    });
+}
+
+// ============================================================================
+// Namespace mutations
+// ============================================================================
+
+#[test]
+fn mkdirat_unlinkat_errnos_and_dirfd_resolution() {
+    each_arch(|env| {
+        let dirfd = env.open("/tmp", O_RDONLY | env.o_directory(), 0);
+        let d = env.cstr("d");
+        env.ok("mkdirat", &[dirfd, d, 0o777]);
+        let (mode, ..) = env.stat_path("/tmp/d", 0);
+        assert_eq!(mode, S_IFDIR | 0o755, "umask 022 applied");
+        assert_eq!(env.err("mkdirat", &[dirfd, d, 0o755]), Errno::EEXIST);
+        env.create("/tmp/d/f", b"");
+        assert_eq!(
+            env.err("unlinkat", &[dirfd, d, AT_REMOVEDIR]),
+            Errno::ENOTEMPTY
+        );
+        assert_eq!(env.err("unlinkat", &[dirfd, d, 0]), Errno::EISDIR);
+        let f = env.cstr("d/f");
+        assert_eq!(
+            env.err("unlinkat", &[dirfd, f, AT_REMOVEDIR]),
+            Errno::ENOTDIR
+        );
+        assert_eq!(env.err("unlinkat", &[dirfd, f, 0x1]), Errno::EINVAL);
+        env.ok("unlinkat", &[dirfd, f, 0]);
+        assert_eq!(env.err("unlinkat", &[dirfd, f, 0]), Errno::ENOENT);
+        env.ok("unlinkat", &[dirfd, d, AT_REMOVEDIR]);
+        let missing = env.cstr("/tmp/missing/x");
+        assert_eq!(
+            env.err("mkdirat", &[AT_FDCWD, missing, 0o755]),
+            Errno::ENOENT
+        );
+        let empty = env.cstr("");
+        assert_eq!(env.err("mkdirat", &[AT_FDCWD, empty, 0o755]), Errno::ENOENT);
+        assert_eq!(env.err("mkdirat", &[AT_FDCWD, BAD, 0o755]), Errno::EFAULT);
+
+        // dirfd must be a directory; absolute paths ignore it.
+        env.create("/tmp/plain", b"");
+        let ffd = env.open("/tmp/plain", O_RDONLY, 0);
+        assert_eq!(env.err("mkdirat", &[ffd, d, 0o755]), Errno::ENOTDIR);
+        assert_eq!(env.err("mkdirat", &[999, d, 0o755]), Errno::EBADF);
+        let abs = env.cstr("/tmp/abs");
+        env.ok("mkdirat", &[999, abs, 0o755]);
+
+        if env.arch == ArchKind::X86_64 {
+            let p = env.cstr("/tmp/x86");
+            env.ok("mkdir", &[p, 0o700]);
+            assert_eq!(env.err("mkdir", &[p, 0o700]), Errno::EEXIST);
+            assert_eq!(env.err("unlink", &[p]), Errno::EISDIR);
+            env.ok("rmdir", &[p]);
+            assert_eq!(env.err("rmdir", &[p]), Errno::ENOENT);
+            let plain = env.cstr("/tmp/plain");
+            assert_eq!(env.err("rmdir", &[plain]), Errno::ENOTDIR);
+            env.ok("unlink", &[plain]);
+        }
+    });
+}
+
+#[test]
+fn renameat2_flags_and_cross_dirfd_paths() {
+    each_arch(|env| {
+        for d in ["/tmp/a", "/tmp/b"] {
+            let p = env.cstr(d);
+            env.ok("mkdirat", &[AT_FDCWD, p, 0o755]);
+        }
+        env.create("/tmp/a/one", b"1");
+        env.create("/tmp/b/two", b"22");
+        let afd = env.open("/tmp/a", O_RDONLY | env.o_directory(), 0);
+        let bfd = env.open("/tmp/b", O_RDONLY | env.o_directory(), 0);
+        let (one, two) = (env.cstr("one"), env.cstr("two"));
+
+        assert_eq!(
+            env.err("renameat2", &[afd, one, bfd, two, 1]),
+            Errno::EEXIST
+        );
+        // RENAME_EXCHANGE is not supported by the VFS yet: EINVAL, as Linux returns for
+        // filesystems without exchange support.
+        assert_eq!(
+            env.err("renameat2", &[afd, one, bfd, two, 2]),
+            Errno::EINVAL
+        );
+        env.ok("renameat2", &[afd, one, bfd, two, 0]);
+        assert_eq!(env.stat_path("/tmp/b/two", 0).1, 1);
+        env.create("/tmp/a/one", b"22");
+        assert_eq!(
+            env.err("renameat2", &[afd, one, bfd, two, 3]),
+            Errno::EINVAL
+        );
+        assert_eq!(
+            env.err("renameat2", &[afd, one, bfd, two, 4]),
+            Errno::EINVAL
+        );
+        assert_eq!(
+            env.err("renameat2", &[afd, one, bfd, two, 8]),
+            Errno::EINVAL
+        );
+
+        let moved = env.cstr("moved");
+        env.ok("renameat", &[afd, one, bfd, moved]);
+        assert_eq!(env.stat_path("/tmp/b/moved", 0).1, 2);
+        assert_eq!(env.err("renameat", &[afd, one, bfd, moved]), Errno::ENOENT);
+        assert_eq!(env.err("renameat", &[afd, BAD, bfd, moved]), Errno::EFAULT);
+        assert_eq!(env.err("renameat", &[999, one, bfd, moved]), Errno::EBADF);
+
+        // Directory over non-empty directory -> ENOTEMPTY; file over directory -> EISDIR.
+        let (a, b) = (env.cstr("/tmp/a"), env.cstr("/tmp/b"));
+        assert_eq!(
+            env.err("renameat2", &[AT_FDCWD, a, AT_FDCWD, b, 0]),
+            Errno::ENOTEMPTY
+        );
+        let moved_abs = env.cstr("/tmp/b/moved");
+        assert_eq!(
+            env.err("renameat2", &[AT_FDCWD, moved_abs, AT_FDCWD, a, 0]),
+            Errno::EISDIR
+        );
+
+        if env.arch == ArchKind::X86_64 {
+            let dst = env.cstr("/tmp/renamed");
+            env.ok("rename", &[moved_abs, dst]);
+            assert_eq!(env.stat_path("/tmp/renamed", 0).1, 2);
+            assert_eq!(env.err("rename", &[moved_abs, dst]), Errno::ENOENT);
+        }
+    });
+}
+
+#[test]
+fn symlinkat_readlinkat_linkat() {
+    each_arch(|env| {
+        env.create("/tmp/t", b"data");
+        let dirfd = env.open("/tmp", O_RDONLY | env.o_directory(), 0);
+        let (target, link) = (env.cstr("t"), env.cstr("sl"));
+        env.ok("symlinkat", &[target, dirfd, link]);
+        assert_eq!(env.err("symlinkat", &[target, dirfd, link]), Errno::EEXIST);
+        let empty = env.cstr("");
+        assert_eq!(env.err("symlinkat", &[empty, dirfd, link]), Errno::ENOENT);
+
+        let buf = env.alloc(64);
+        assert_eq!(env.ok("readlinkat", &[dirfd, link, buf, 64]), 1);
+        assert_eq!(env.read(buf, 1), b"t");
+        assert_eq!(env.err("readlinkat", &[dirfd, link, buf, 0]), Errno::EINVAL);
+        assert_eq!(
+            env.err("readlinkat", &[dirfd, target, buf, 64]),
+            Errno::EINVAL
+        );
+        let missing = env.cstr("none");
+        assert_eq!(
+            env.err("readlinkat", &[dirfd, missing, buf, 64]),
+            Errno::ENOENT
+        );
+        assert_eq!(
+            env.err("readlinkat", &[dirfd, link, BAD, 64]),
+            Errno::EFAULT
+        );
+        let long_t = env.cstr("abcdefgh");
+        let long_l = env.cstr("/tmp/long");
+        env.ok("symlinkat", &[long_t, AT_FDCWD, long_l]);
+        assert_eq!(env.ok("readlinkat", &[AT_FDCWD, long_l, buf, 3]), 3);
+        assert_eq!(env.read(buf, 3), b"abc");
+
+        // linkat: hard link shares the inode and bumps nlink.
+        let hard = env.cstr("hard");
+        env.ok("linkat", &[dirfd, target, dirfd, hard, 0]);
+        let (_, _, nlink, ino) = env.stat_path("/tmp/t", 0);
+        assert_eq!(nlink, 2);
+        assert_eq!(env.stat_path("/tmp/hard", 0).3, ino);
+        assert_eq!(
+            env.err("linkat", &[dirfd, target, dirfd, hard, 0]),
+            Errno::EEXIST
+        );
+        assert_eq!(
+            env.err("linkat", &[dirfd, missing, dirfd, hard, 0]),
+            Errno::ENOENT
+        );
+        assert_eq!(
+            env.err("linkat", &[dirfd, target, dirfd, hard, 0x1]),
+            Errno::EINVAL
+        );
+        let dir = env.cstr("/tmp");
+        let dlink = env.cstr("/tmp/dlink");
+        assert_eq!(
+            env.err("linkat", &[AT_FDCWD, dir, AT_FDCWD, dlink, 0]),
+            Errno::EPERM
+        );
+        // Without AT_SYMLINK_FOLLOW the link names the symlink; with it, the target.
+        let (l1, l2) = (env.cstr("l_nofollow"), env.cstr("l_follow"));
+        env.ok("linkat", &[dirfd, link, dirfd, l1, 0]);
+        env.ok("linkat", &[dirfd, link, dirfd, l2, AT_SYMLINK_FOLLOW]);
+        assert_eq!(
+            env.stat_path("/tmp/l_nofollow", AT_SYMLINK_NOFOLLOW).0 & S_IFMT,
+            S_IFLNK
+        );
+        assert_eq!(env.stat_path("/tmp/l_follow", AT_SYMLINK_NOFOLLOW).3, ino);
+
+        if env.arch == ArchKind::X86_64 {
+            let (t, l) = (env.cstr("/tmp/t"), env.cstr("/tmp/x86sym"));
+            env.ok("symlink", &[t, l]);
+            assert_eq!(env.ok("readlink", &[l, buf, 64]), 6);
+            assert_eq!(env.read(buf, 6), b"/tmp/t");
+            let h = env.cstr("/tmp/x86hard");
+            env.ok("link", &[t, h]);
+            assert_eq!(env.stat_path("/tmp/t", 0).2, 4);
+            assert_eq!(env.err("link", &[t, h]), Errno::EEXIST);
+        }
+    });
+}
+
+// ============================================================================
+// Metadata: chmod, chown, umask, truncate, access
+// ============================================================================
+
+#[test]
+fn chmod_chown_umask_truncate() {
+    each_arch(|env| {
+        env.create("/tmp/m", b"0123456789");
+        let p = env.cstr("/tmp/m");
+        env.ok("fchmodat", &[AT_FDCWD, p, 0o4711]);
+        assert_eq!(env.stat_path("/tmp/m", 0).0, S_IFREG | 0o4711);
+        let fd = env.open("/tmp/m", O_RDWR, 0);
+        env.ok("fchmod", &[fd, 0o600]);
+        assert_eq!(env.stat_path("/tmp/m", 0).0, S_IFREG | 0o600);
+        assert_eq!(env.err("fchmod", &[999, 0o600]), Errno::EBADF);
+        let missing = env.cstr("/tmp/none");
+        assert_eq!(
+            env.err("fchmodat", &[AT_FDCWD, missing, 0o600]),
+            Errno::ENOENT
+        );
+
+        env.ok("fchownat", &[AT_FDCWD, p, 1000, u64::from(u32::MAX), 0]);
+        let st = env.vfs.stat(&env.thread, env.fs_ctx, b"/tmp/m").unwrap();
+        assert_eq!((st.uid, st.gid), (1000, 0));
+        env.ok("fchown", &[fd, u64::from(u32::MAX), 50]);
+        let st = env.vfs.stat(&env.thread, env.fs_ctx, b"/tmp/m").unwrap();
+        assert_eq!((st.uid, st.gid), (1000, 50));
+        let empty = env.cstr("");
+        env.ok("fchownat", &[fd, empty, 7, 7, AT_EMPTY_PATH]);
+        let st = env.vfs.stat(&env.thread, env.fs_ctx, b"/tmp/m").unwrap();
+        assert_eq!((st.uid, st.gid), (7, 7));
+        assert_eq!(
+            env.err("fchownat", &[AT_FDCWD, p, 0, 0, 0x1]),
+            Errno::EINVAL
+        );
+        assert_eq!(
+            env.err("fchownat", &[AT_FDCWD, missing, 0, 0, 0]),
+            Errno::ENOENT
+        );
+
+        assert_eq!(env.ok("umask", &[0o077]), 0o022);
+        assert_eq!(env.ok("umask", &[0o7022]), 0o077);
+        let nd = env.cstr("/tmp/um");
+        env.ok("mkdirat", &[AT_FDCWD, nd, 0o777]);
+        assert_eq!(env.stat_path("/tmp/um", 0).0, S_IFDIR | 0o755);
+
+        env.ok("ftruncate", &[fd, 3]);
+        assert_eq!(env.stat_path("/tmp/m", 0).1, 3);
+        env.ok("truncate", &[p, 4096]);
+        assert_eq!(env.stat_path("/tmp/m", 0).1, 4096);
+        assert_eq!(env.err("ftruncate", &[fd, -1i64 as u64]), Errno::EINVAL);
+        let ro = env.open("/tmp/m", O_RDONLY, 0);
+        assert_eq!(env.err("ftruncate", &[ro, 0]), Errno::EINVAL);
+        assert_eq!(env.err("ftruncate", &[999, 0]), Errno::EBADF);
+        let dir = env.cstr("/tmp");
+        assert_eq!(env.err("truncate", &[dir, 0]), Errno::EISDIR);
+        assert_eq!(env.err("truncate", &[missing, 0]), Errno::ENOENT);
+        assert_eq!(env.err("truncate", &[BAD, 0]), Errno::EFAULT);
+
+        if env.arch == ArchKind::X86_64 {
+            env.ok("chmod", &[p, 0o640]);
+            assert_eq!(env.stat_path("/tmp/m", 0).0, S_IFREG | 0o640);
+            env.ok("chown", &[p, 3, 4]);
+            let (t, l) = (env.cstr("/tmp/m"), env.cstr("/tmp/msym"));
+            env.ok("symlinkat", &[t, AT_FDCWD, l]);
+            env.ok("lchown", &[l, 9, 9]);
+            let st = env.vfs.stat(&env.thread, env.fs_ctx, b"/tmp/m").unwrap();
+            assert_eq!((st.uid, st.gid), (3, 4));
+            let ls = env
+                .vfs
+                .lstat(&env.thread, env.fs_ctx, b"/tmp/msym")
+                .unwrap();
+            assert_eq!((ls.uid, ls.gid), (9, 9));
+            let c = env.cstr("/tmp/created");
+            let cfd = env.ok("creat", &[c, 0o600]);
+            assert_eq!(env.write_fd(cfd, b"zz"), 2);
+            let buf = env.alloc(4);
+            assert_eq!(env.err("read", &[cfd, buf, 2]), Errno::EBADF);
+        }
+    });
+}
+
+#[test]
+fn faccessat_family_root_semantics() {
+    each_arch(|env| {
+        env.create("/tmp/r", b"");
+        let p = env.cstr("/tmp/r");
+        env.ok("fchmodat", &[AT_FDCWD, p, 0o644]);
+        for mode in [0, 4, 2, 6] {
+            assert_eq!(env.ok("faccessat", &[AT_FDCWD, p, mode]), 0);
+        }
+        assert_eq!(env.err("faccessat", &[AT_FDCWD, p, 1]), Errno::EACCES);
+        env.ok("fchmodat", &[AT_FDCWD, p, 0o744]);
+        assert_eq!(env.ok("faccessat", &[AT_FDCWD, p, 1]), 0);
+        let dir = env.cstr("/tmp");
+        assert_eq!(env.ok("faccessat", &[AT_FDCWD, dir, 7]), 0);
+        assert_eq!(env.err("faccessat", &[AT_FDCWD, p, 8]), Errno::EINVAL);
+        let missing = env.cstr("/tmp/none");
+        assert_eq!(env.err("faccessat", &[AT_FDCWD, missing, 0]), Errno::ENOENT);
+        assert_eq!(env.err("faccessat", &[AT_FDCWD, BAD, 0]), Errno::EFAULT);
+        let null = env.cstr("/dev/null");
+        assert_eq!(env.ok("faccessat", &[AT_FDCWD, null, 6]), 0);
+
+        // faccessat2 flags: a dangling symlink exists only without following.
+        let (t, l) = (env.cstr("/tmp/gone"), env.cstr("/tmp/dangle"));
+        env.ok("symlinkat", &[t, AT_FDCWD, l]);
+        assert_eq!(env.err("faccessat2", &[AT_FDCWD, l, 0, 0]), Errno::ENOENT);
+        assert_eq!(
+            env.ok("faccessat2", &[AT_FDCWD, l, 0, AT_SYMLINK_NOFOLLOW]),
+            0
+        );
+        assert_eq!(env.err("faccessat2", &[AT_FDCWD, l, 0, 0x1]), Errno::EINVAL);
+        let fd = env.open("/tmp/r", O_RDONLY, 0);
+        let empty = env.cstr("");
+        assert_eq!(env.ok("faccessat2", &[fd, empty, 4, AT_EMPTY_PATH]), 0);
+        assert_eq!(env.err("faccessat2", &[fd, empty, 4, 0]), Errno::ENOENT);
+
+        if env.arch == ArchKind::X86_64 {
+            assert_eq!(env.ok("access", &[p, 5]), 0);
+            assert_eq!(env.err("access", &[missing, 0]), Errno::ENOENT);
+        }
+    });
+}
+
+// ============================================================================
+// fsync, eventfd, utimensat, statfs, sendfile
+// ============================================================================
+
+#[test]
+fn fsync_fdatasync_by_file_kind() {
+    each_arch(|env| {
+        env.create("/tmp/s", b"x");
+        let fd = env.open("/tmp/s", O_RDWR, 0);
+        let dir = env.open("/tmp", O_RDONLY | env.o_directory(), 0);
+        for name in ["fsync", "fdatasync"] {
+            assert_eq!(env.ok(name, &[fd]), 0);
+            assert_eq!(env.ok(name, &[dir]), 0);
+            assert_eq!(env.err(name, &[999]), Errno::EBADF);
+        }
+        let null = env.open("/dev/null", O_RDWR, 0);
+        assert_eq!(env.err("fsync", &[null]), Errno::EINVAL);
+    });
+}
+
+#[test]
+fn eventfd2_counter_and_flags() {
+    each_arch(|env| {
+        let efd = env.ok("eventfd2", &[3, O_NONBLOCK | O_CLOEXEC]);
+        assert_eq!(env.ok("fcntl", &[efd, F_GETFD]), 1);
+        let v = env.put(&4u64.to_le_bytes());
+        assert_eq!(env.ok("write", &[efd, v, 8]), 8);
+        assert_eq!(env.read_fd(efd, 8), 7u64.to_le_bytes());
+        let buf = env.alloc(8);
+        assert_eq!(env.err("read", &[efd, buf, 8]), Errno::EAGAIN);
+        assert_eq!(env.err("eventfd2", &[0, 0x2]), Errno::EINVAL);
+
+        let sem = env.ok("eventfd2", &[2, 1 | O_NONBLOCK]);
+        assert_eq!(env.read_fd(sem, 8), 1u64.to_le_bytes());
+
+        if env.arch == ArchKind::X86_64 {
+            let e = env.ok("eventfd", &[5]);
+            assert_eq!(env.ok("fcntl", &[e, F_GETFD]), 0);
+            assert_eq!(env.read_fd(e, 8), 5u64.to_le_bytes());
+        }
+    });
+}
+
+#[test]
+fn utimensat_times_omit_now_and_fd_forms() {
+    each_arch(|env| {
+        env.create("/tmp/u", b"");
+        let p = env.cstr("/tmp/u");
+        let mut times = Vec::new();
+        for (sec, nsec) in [(1_000i64, 5i64), (2_000, 6)] {
+            times.extend_from_slice(&sec.to_le_bytes());
+            times.extend_from_slice(&nsec.to_le_bytes());
+        }
+        let t = env.put(&times);
+        env.ok("utimensat", &[AT_FDCWD, p, t, 0]);
+        let st = env.vfs.stat(&env.thread, env.fs_ctx, b"/tmp/u").unwrap();
+        assert_eq!(st.atime_ns, 1_000_000_000_005);
+        assert_eq!(st.mtime_ns, 2_000_000_000_006);
+
+        // UTIME_OMIT on atime, explicit mtime through a NULL path on an fd.
+        let mut omit = Vec::new();
+        omit.extend_from_slice(&0i64.to_le_bytes());
+        omit.extend_from_slice(&UTIME_OMIT.to_le_bytes());
+        omit.extend_from_slice(&3_000i64.to_le_bytes());
+        omit.extend_from_slice(&0i64.to_le_bytes());
+        let o = env.put(&omit);
+        let fd = env.open("/tmp/u", O_RDWR, 0);
+        env.ok("utimensat", &[fd, 0, o, 0]);
+        let st = env.vfs.stat(&env.thread, env.fs_ctx, b"/tmp/u").unwrap();
+        assert_eq!(st.atime_ns, 1_000_000_000_005);
+        assert_eq!(st.mtime_ns, 3_000_000_000_000);
+
+        // NULL times = now (host realtime clock is far past 3000 s).
+        env.ok("utimensat", &[AT_FDCWD, p, 0, 0]);
+        let st = env.vfs.stat(&env.thread, env.fs_ctx, b"/tmp/u").unwrap();
+        assert!(st.mtime_ns > 3_000_000_000_000);
+
+        let mut bad = times.clone();
+        bad[8..16].copy_from_slice(&1_000_000_000i64.to_le_bytes());
+        let b = env.put(&bad);
+        assert_eq!(env.err("utimensat", &[AT_FDCWD, p, b, 0]), Errno::EINVAL);
+        assert_eq!(env.err("utimensat", &[AT_FDCWD, p, t, 0x1]), Errno::EINVAL);
+        assert_eq!(
+            env.err("utimensat", &[fd, 0, t, AT_SYMLINK_NOFOLLOW]),
+            Errno::EINVAL
+        );
+        assert_eq!(
+            env.err("utimensat", &[fd, 0, t, AT_EMPTY_PATH]),
+            Errno::EINVAL
+        );
+        assert_eq!(env.err("utimensat", &[AT_FDCWD, p, BAD, 0]), Errno::EFAULT);
+        let missing = env.cstr("/tmp/none");
+        assert_eq!(
+            env.err("utimensat", &[AT_FDCWD, missing, t, 0]),
+            Errno::ENOENT
+        );
+        assert_eq!(env.err("utimensat", &[999, 0, t, 0]), Errno::EBADF);
+    });
+}
+
+#[test]
+fn statfs_fstatfs_magic_and_exact_size() {
+    each_arch(|env| {
+        let buf = env.alloc(136);
+        env.write(buf, &[0xAA; 136]);
+        let p = env.cstr("/tmp");
+        env.ok("statfs", &[p, buf]);
+        let raw = env.read(buf, 136);
+        assert!(
+            raw[120..].iter().all(|&b| b == 0xAA),
+            "struct statfs is 120 bytes"
+        );
+        assert_eq!(
+            u64::from_le_bytes(raw[0..8].try_into().unwrap()),
+            0x0102_1994
+        );
+        assert_eq!(u64::from_le_bytes(raw[8..16].try_into().unwrap()), 4096);
+        assert_eq!(u64::from_le_bytes(raw[64..72].try_into().unwrap()), 255);
+
+        let dev = env.cstr("/dev");
+        env.ok("statfs", &[dev, buf]);
+        let flags = env.u64_at(buf + 80);
+        assert_eq!(flags & 1, 1, "devfs is mounted read-only");
+
+        let fds = env.alloc(8);
+        env.ok("pipe2", &[fds, 0]);
+        let r = u64::from(env.u32_at(fds));
+        env.ok("fstatfs", &[r, buf]);
+        assert_eq!(env.u64_at(buf), 0x5049_5045);
+        let ext = env.open("/img/base.bin", O_RDONLY, 0);
+        env.ok("fstatfs", &[ext, buf]);
+        assert_eq!(env.u64_at(buf), 0x794c_7630);
+
+        let missing = env.cstr("/none");
+        assert_eq!(env.err("statfs", &[missing, buf]), Errno::ENOENT);
+        assert_eq!(env.err("statfs", &[p, BAD]), Errno::EFAULT);
+        assert_eq!(env.err("fstatfs", &[999, buf]), Errno::EBADF);
+    });
+}
+
+#[test]
+fn sendfile_file_to_pipe_with_and_without_offset() {
+    each_arch(|env| {
+        env.create("/tmp/src", b"0123456789");
+        let src = env.open("/tmp/src", O_RDONLY, 0);
+        let fds = env.alloc(8);
+        env.ok("pipe2", &[fds, O_NONBLOCK]);
+        let (r, w) = (u64::from(env.u32_at(fds)), u64::from(env.u32_at(fds + 4)));
+
+        assert_eq!(env.ok("sendfile", &[w, src, 0, 4]), 4);
+        assert_eq!(env.read_fd(r, 16), b"0123");
+        assert_eq!(env.ok("lseek", &[src, 0, SEEK_CUR]), 4);
+
+        let off = env.put(&6u64.to_le_bytes());
+        assert_eq!(env.ok("sendfile", &[w, src, off, 100]), 4);
+        assert_eq!(env.read_fd(r, 16), b"6789");
+        assert_eq!(env.u64_at(off), 10);
+        assert_eq!(env.ok("lseek", &[src, 0, SEEK_CUR]), 4);
+
+        assert_eq!(env.err("sendfile", &[w, w, 0, 4]), Errno::EBADF);
+        assert_eq!(env.err("sendfile", &[src, src, 0, 4]), Errno::EBADF);
+        assert_eq!(env.err("sendfile", &[w, r, 0, 4]), Errno::EINVAL);
+        assert_eq!(env.err("sendfile", &[w, src, BAD, 4]), Errno::EFAULT);
+        assert_eq!(env.err("sendfile", &[999, src, 0, 4]), Errno::EBADF);
+    });
+}
+
+// ============================================================================
+// File-backed mmap and madvise
+// ============================================================================
+
+fn mmap(env: &mut Env, len: u64, prot: u64, flags: u64, fd: u64, off: u64) -> SyscallOutcome {
+    env.call("mmap", &[0, len, prot, flags, fd, off])
+}
+
+#[test]
+fn mmap_extentfs_file_private_and_shared() {
+    each_arch(|env| {
+        let fd = env.open("/img/base.bin", O_RDWR, 0);
+        let SyscallOutcome::Return(private) =
+            mmap(env, 3 * PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0)
+        else {
+            panic!("private file mmap");
+        };
+        assert!(env.read(private, 16).iter().all(|&b| b == 0x11));
+        assert!(env.read(private + 2 * PAGE, 16).iter().all(|&b| b == 0x33));
+        env.write(private, &[0x99; 16]);
+
+        let SyscallOutcome::Return(shared) =
+            mmap(env, PAGE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, PAGE)
+        else {
+            panic!("shared file mmap");
+        };
+        assert!(env.read(shared, 16).iter().all(|&b| b == 0x22));
+        env.write(shared, &[0x55; 16]);
+
+        let buf = env.alloc(16);
+        env.ok("pread64", &[fd, buf, 16, 0]);
+        assert!(
+            env.read(buf, 16).iter().all(|&b| b == 0x11),
+            "private write stays private"
+        );
+        env.ok("pread64", &[fd, buf, 16, PAGE]);
+        assert!(
+            env.read(buf, 16).iter().all(|&b| b == 0x55),
+            "shared write reaches the file"
+        );
+
+        // Shared writable mapping of an O_RDONLY descriptor is EACCES; private is fine.
+        let ro = env.open("/img/base.bin", O_RDONLY, 0);
+        assert!(matches!(
+            mmap(env, PAGE, PROT_READ | PROT_WRITE, MAP_SHARED, ro, 0),
+            SyscallOutcome::Error(Errno::EACCES)
+        ));
+        let SyscallOutcome::Return(ro_shared) = mmap(env, PAGE, PROT_READ, MAP_SHARED, ro, 0)
+        else {
+            panic!("read-only shared mmap");
+        };
+        assert_eq!(
+            env.err("mprotect", &[ro_shared, PAGE, PROT_READ | PROT_WRITE]),
+            Errno::EACCES
+        );
+        let SyscallOutcome::Return(ro_private) = mmap(env, PAGE, PROT_READ, MAP_PRIVATE, ro, 0)
+        else {
+            panic!("read-only private mmap");
+        };
+        env.ok("mprotect", &[ro_private, PAGE, PROT_READ | PROT_WRITE]);
+        assert!(matches!(
+            mmap(env, PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE, ro, 0),
+            SyscallOutcome::Return(_)
+        ));
+        assert!(matches!(
+            mmap(env, PAGE, PROT_READ, MAP_PRIVATE, fd, 1),
+            SyscallOutcome::Error(Errno::EINVAL)
+        ));
+    });
+}
+
+#[test]
+fn mmap_tmpfs_snapshot_devzero_and_errnos() {
+    each_arch(|env| {
+        let mut content = vec![0u8; PAGE as usize + 10];
+        content[..5].copy_from_slice(b"hello");
+        content[PAGE as usize..].copy_from_slice(b"second-pg!");
+        env.create("/tmp/mapme", &content);
+        let fd = env.open("/tmp/mapme", O_RDONLY, 0);
+        let SyscallOutcome::Return(va) = mmap(env, 2 * PAGE, PROT_READ, MAP_PRIVATE, fd, 0) else {
+            panic!("tmpfs private mmap");
+        };
+        assert_eq!(env.read(va, 5), b"hello");
+        assert_eq!(env.read(va + PAGE, 10), b"second-pg!");
+        assert!(env.read(va + PAGE + 10, 16).iter().all(|&b| b == 0));
+        assert!(
+            env.mm.copy_out(env.as_handle, va, b"x").is_err(),
+            "PROT_READ is enforced on the snapshot"
+        );
+        let SyscallOutcome::Return(off_va) = mmap(env, PAGE, PROT_READ, MAP_PRIVATE, fd, PAGE)
+        else {
+            panic!("offset mmap");
+        };
+        assert_eq!(env.read(off_va, 10), b"second-pg!");
+        assert!(matches!(
+            mmap(env, PAGE, PROT_READ, MAP_SHARED, fd, 0),
+            SyscallOutcome::Error(Errno::ENODEV)
+        ));
+        let rw = env.open("/tmp/mapme", O_RDWR, 0);
+        assert!(matches!(
+            mmap(env, PAGE, PROT_READ | PROT_WRITE, MAP_SHARED, rw, 0),
+            SyscallOutcome::Error(Errno::ENODEV)
+        ));
+
+        let zero = env.open("/dev/zero", O_RDWR, 0);
+        let SyscallOutcome::Return(z) =
+            mmap(env, PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE, zero, 0)
+        else {
+            panic!("/dev/zero mmap");
+        };
+        assert!(env.read(z, 64).iter().all(|&b| b == 0));
+
+        let wo = env.open("/tmp/mapme", O_WRONLY, 0);
+        assert!(matches!(
+            mmap(env, PAGE, PROT_READ, MAP_PRIVATE, wo, 0),
+            SyscallOutcome::Error(Errno::EACCES)
+        ));
+        let dir = env.open("/tmp", O_RDONLY | env.o_directory(), 0);
+        assert!(matches!(
+            mmap(env, PAGE, PROT_READ, MAP_PRIVATE, dir, 0),
+            SyscallOutcome::Error(Errno::ENODEV)
+        ));
+        let fds = env.alloc(8);
+        env.ok("pipe2", &[fds, 0]);
+        let r = u64::from(env.u32_at(fds));
+        assert!(matches!(
+            mmap(env, PAGE, PROT_READ, MAP_PRIVATE, r, 0),
+            SyscallOutcome::Error(Errno::ENODEV)
+        ));
+        assert!(matches!(
+            mmap(env, PAGE, PROT_READ, MAP_PRIVATE, 999, 0),
+            SyscallOutcome::Error(Errno::EBADF)
+        ));
+        assert!(matches!(
+            mmap(env, PAGE, PROT_READ, MAP_SHARED | MAP_PRIVATE | 4, fd, 0),
+            SyscallOutcome::Error(Errno::EINVAL)
+        ));
+    });
+}
+
+#[test]
+fn madvise_dontneed_semantics_and_advice_validation() {
+    each_arch(|env| {
+        // Anonymous private: DONTNEED zero-fills on next touch.
+        let SyscallOutcome::Return(anon) = mmap(
+            env,
+            2 * PAGE,
+            PROT_READ | PROT_WRITE,
+            MAP_PRIVATE | MAP_ANONYMOUS,
+            -1i64 as u64,
+            0,
+        ) else {
+            panic!("anon mmap");
+        };
+        env.write(anon, &[0x77; 32]);
+        env.write(anon + PAGE, &[0x78; 32]);
+        assert_eq!(env.ok("madvise", &[anon, PAGE, 4]), 0);
+        assert!(env.read(anon, 32).iter().all(|&b| b == 0));
+        assert!(
+            env.read(anon + PAGE, 32).iter().all(|&b| b == 0x78),
+            "outside range untouched"
+        );
+        env.write(anon + PAGE, &[0x79; 32]);
+        assert_eq!(env.ok("madvise", &[anon, 2 * PAGE, 8]), 0);
+        assert!(
+            env.read(anon + PAGE, 32).iter().all(|&b| b == 0),
+            "MADV_FREE drops too"
+        );
+
+        // Private file mapping: DONTNEED discards the CoW copy and re-reads the file.
+        let fd = env.open("/img/base.bin", O_RDWR, 0);
+        let SyscallOutcome::Return(private) =
+            mmap(env, PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0)
+        else {
+            panic!("private mmap");
+        };
+        env.write(private, &[0x99; 16]);
+        assert_eq!(env.err("madvise", &[private, PAGE, 8]), Errno::EINVAL);
+        assert!(
+            env.read(private, 16).iter().all(|&b| b == 0x99),
+            "MADV_FREE on a file mapping keeps the data"
+        );
+        env.ok("madvise", &[private, PAGE, 4]);
+        assert!(env.read(private, 16).iter().all(|&b| b == 0x11));
+
+        // Shared file mapping: data survives DONTNEED.
+        let SyscallOutcome::Return(shared) =
+            mmap(env, PAGE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 2 * PAGE)
+        else {
+            panic!("shared mmap");
+        };
+        env.write(shared, &[0x44; 16]);
+        env.ok("madvise", &[shared, PAGE, 4]);
+        assert!(env.read(shared, 16).iter().all(|&b| b == 0x44));
+
+        for hint in [0, 1, 2, 3, 10, 11, 12, 13, 14, 15, 16, 17] {
+            assert_eq!(env.ok("madvise", &[anon, PAGE, hint]), 0, "advice {hint}");
+        }
+        assert_eq!(env.ok("madvise", &[anon, 0, 4]), 0);
+        assert_eq!(env.err("madvise", &[anon + 1, PAGE, 4]), Errno::EINVAL);
+        assert_eq!(env.err("madvise", &[anon, PAGE, 9]), Errno::ENOSYS);
+        assert_eq!(env.err("madvise", &[anon, PAGE, 100]), Errno::EPERM);
+        assert_eq!(env.err("madvise", &[anon, PAGE, 999]), Errno::EINVAL);
+        // A range covering an unmapped hole: ENOMEM.
+        env.mm
+            .munmap(&env.thread, env.as_handle, anon + PAGE, PAGE)
+            .unwrap();
+        assert_eq!(env.err("madvise", &[anon, 2 * PAGE, 4]), Errno::ENOMEM);
+        for hint in [0, 3, 10] {
+            assert_eq!(
+                env.err("madvise", &[anon, 2 * PAGE, hint]),
+                Errno::ENOMEM,
+                "advice {hint} over a hole"
+            );
+        }
+        assert_eq!(env.err("madvise", &[anon, -1i64 as u64, 0]), Errno::EINVAL);
+    });
+}
+
+#[test]
+fn tmpfs_snapshot_mapping_survives_madvise_and_mprotect() {
+    each_arch(|env| {
+        env.create("/tmp/snap", &[0x5a; PAGE as usize]);
+        let fd = env.open("/tmp/snap", O_RDWR, 0);
+        for prot in [PROT_READ, PROT_READ | PROT_WRITE] {
+            assert!(matches!(
+                mmap(env, PAGE, prot, MAP_SHARED, fd, 0),
+                SyscallOutcome::Error(Errno::ENODEV)
+            ));
+        }
+        let SyscallOutcome::Return(va) = mmap(env, PAGE, PROT_READ, MAP_PRIVATE, fd, 0) else {
+            panic!("private snapshot mmap");
+        };
+        env.ok("madvise", &[va, PAGE, 4]);
+        assert!(
+            env.read(va, 16).iter().all(|&b| b == 0x5a),
+            "DONTNEED keeps the file bytes"
+        );
+        assert_eq!(env.err("madvise", &[va, PAGE, 8]), Errno::EINVAL);
+
+        env.ok("mprotect", &[va, PAGE, PROT_READ | PROT_WRITE]);
+        env.write(va, &[0x11; 16]);
+        let buf = env.alloc(16);
+        env.ok("pread64", &[fd, buf, 16, 0]);
+        assert!(
+            env.read(buf, 16).iter().all(|&b| b == 0x5a),
+            "private writes stay private"
+        );
+        assert!(env.read(va, 16).iter().all(|&b| b == 0x11));
+    });
+}
+
+#[test]
+fn open_excl_and_creat_paths_still_work_with_dirfd() {
+    each_arch(|env| {
+        let dirfd = env.open("/tmp", O_RDONLY | env.o_directory(), 0);
+        let n = env.cstr("excl");
+        env.ok("openat", &[dirfd, n, O_CREAT | O_EXCL | O_WRONLY, 0o600]);
+        assert_eq!(
+            env.err("openat", &[dirfd, n, O_CREAT | O_EXCL | O_WRONLY, 0o600]),
+            Errno::EEXIST
+        );
+        assert_eq!(env.stat_path("/tmp/excl", 0).0, S_IFREG | 0o600);
+    });
+}

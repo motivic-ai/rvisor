@@ -754,7 +754,7 @@ fn canonical_rvtn_wire_format_bit_for_bit_parity() {
         inter_region_key_id: 7,
         intra_region_key: Some(mac_key),
     };
-    let nonce_gen = NonceGenerator::new(12, 34);
+    let nonce_gen = NonceGenerator::new();
 
     let sw_intra_hdr = SwitchTunnelHeader::data(
         job_id,
@@ -810,7 +810,13 @@ fn canonical_rvtn_wire_format_bit_for_bit_parity() {
         EdgeTunnelFlags::HAIRPIN_RETURN.union(EdgeTunnelFlags::DEDICATED_INGRESS),
         0,
     );
-    let edge_aead_wire = seal_hairpin_frame(&hairpin_hdr, &aead_key, 7, 12345, payload).unwrap();
+    let edge_prefix = EdgeAeadPrefix {
+        key_id: 7,
+        nonce_salt: 0xA1B2_C3D4,
+        seq: 12345,
+    };
+    let edge_aead_wire = seal_hairpin_frame(&hairpin_hdr, &aead_key, edge_prefix, payload).unwrap();
+    assert_eq!(&edge_aead_wire[48..64], &edge_prefix.encode());
     let (sw_aead_hdr, sw_aead_pt) = decode_tunnel_datagram(&edge_aead_wire, 2, &crypto).unwrap();
     assert_eq!(sw_aead_hdr.msg_type, SwitchTunnelMessageType::HairpinEncap);
     assert!(sw_aead_hdr.flags.contains(SwitchTunnelFlags::ENCRYPTED));
@@ -836,13 +842,6 @@ fn canonical_rvtn_wire_format_bit_for_bit_parity() {
     let (edge_meta, edge_aead_pt) = open_hairpin_frame(&sw_aead_wire, &aead_key).unwrap();
     assert_eq!(edge_meta.header.job_id, job_id);
     assert_eq!(edge_meta.key_id, 7);
-    assert_eq!(
-        edge_meta.prefix(),
-        EdgeAeadPrefix {
-            key_id: 7,
-            nonce_salt: (12u32) ^ 34u32,
-            seq: 1,
-        }
-    );
+    assert_eq!(edge_meta.prefix().encode(), sw_aead_wire[48..64]);
     assert_eq!(edge_aead_pt, payload);
 }

@@ -259,6 +259,15 @@ pub trait GuestFutexMemory {
         let hi = self.load_u32_nonfaulting(hi_addr)? as u64;
         Ok(lo | (hi << 32))
     }
+
+    /// Called by `futex_wait*` after the waiter is queued and every lock is
+    /// dropped, just before blocking. Returning `false` (the word's backing may
+    /// have changed since it was resolved outside the bucket lock) unqueues the
+    /// waiter and returns [`FutexError::WouldFault`] so the caller re-resolves
+    /// and retries, closing the lost-wakeup window.
+    fn still_current(&self) -> bool {
+        true
+    }
 }
 
 /// Error or retry outcome returned by [`FutexTable`] operations.
@@ -610,6 +619,15 @@ impl FutexTable {
         };
         // `LockLevel::FutexBucket` is now dropped before blocking!
 
+        if !mem.still_current() {
+            let (was_woken, _) = self.unqueue_waiter(waiter_handle, thread);
+            return if was_woken {
+                Ok(())
+            } else {
+                Err(FutexError::WouldFault(uaddr))
+            };
+        }
+
         // Persist armed absolute deadline in RestartRecord BEFORE blocking.
         if let Some(dl) = deadline {
             let rec = tasks.restart_record_mut(owner);
@@ -954,6 +972,9 @@ impl FutexTable {
         if (key1.addr() & 3) != 0 || (key2.addr() & 3) != 0 || (uaddr1 & 3) != 0 {
             return Err(FutexError::Errno(Errno::EINVAL));
         }
+        // The caller may hold a lower lock (`AddressSpaceActive` shared, pinning the
+        // word's backing); `WouldFault` drops only the bucket locks taken here.
+        let entry_locks = held_lock_count();
 
         let idx1 = self.bucket_index(key1);
         let idx2 = self.bucket_index(key2);
@@ -971,7 +992,7 @@ impl FutexTable {
                     }
                     Err(FutexMemError::WouldFault) => {
                         drop(guard);
-                        debug_assert_eq!(held_lock_count(), 0);
+                        debug_assert_eq!(held_lock_count(), entry_locks);
                         return Err(FutexError::WouldFault(uaddr1));
                     }
                     Err(FutexMemError::Fault) => {
@@ -1071,7 +1092,7 @@ impl FutexTable {
                     Err(FutexMemError::WouldFault) => {
                         drop(g_hi);
                         drop(g_lo);
-                        debug_assert_eq!(held_lock_count(), 0);
+                        debug_assert_eq!(held_lock_count(), entry_locks);
                         return Err(FutexError::WouldFault(uaddr1));
                     }
                     Err(FutexMemError::Fault) => {

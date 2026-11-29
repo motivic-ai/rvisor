@@ -3,7 +3,7 @@
 
 use std::fmt;
 use std::fs::{self, OpenOptions};
-use std::io::{self, BufReader, BufWriter, ErrorKind, Read, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 #[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -18,7 +18,7 @@ use crate::proto::{
     BinWriter, FLAG_CANCEL, FRAME_HEADER_LEN, FrameHeader, MAX_DATA_FRAME_LEN, Opcode,
     RawFrameHeader, write_frame, write_raw_error_frame,
 };
-use crate::service::DataService;
+use crate::service::{BufferedBurstFrame, DataService};
 
 /// Default upper bound on concurrent accepted client connections.
 pub const DEFAULT_MAX_CONNECTIONS: usize = 1024;
@@ -29,6 +29,8 @@ const ACTIVE_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const REAPER_INTERVAL: Duration = Duration::from_millis(25);
 const IO_BUF_CAPACITY: usize = 256 * 1024;
 const MAX_RETAINED_REQ_BUF_CAP: usize = 1024 * 1024;
+const MAX_DURABLE_BURST_FRAMES: usize = 64;
+const MAX_DURABLE_BURST_BYTES: usize = 4 * 1024 * 1024;
 
 /// Requested listen endpoint parsed from `--listen`.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -78,6 +80,44 @@ impl fmt::Display for BoundAddress {
             Self::Unix(path) => write!(f, "unix://{}", path.display()),
         }
     }
+}
+
+/// Atomically write `addr` and a newline to `path` via temp file + `sync_all` + `rename`,
+/// cleaning up the temp file on any write, sync, or rename error.
+pub fn write_addr_file(path: &Path, addr: &dyn fmt::Display) -> Result<(), DataError> {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let pid = std::process::id();
+    let tmp = loop {
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = dir.join(format!(".data-addr.tmp-{pid}-{n}"));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(mut f) => {
+                if let Err(e) = writeln!(f, "{addr}").and_then(|()| f.sync_all()) {
+                    drop(f);
+                    let _ = fs::remove_file(&candidate);
+                    return Err(DataError::Io(e.to_string()));
+                }
+                break candidate;
+            }
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(DataError::Io(e.to_string())),
+        }
+    };
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(DataError::Io(e.to_string()));
+    }
+    Ok(())
 }
 
 enum Listener {
@@ -147,42 +187,9 @@ impl DataServer {
         &self.bound
     }
 
-    /// Atomically write [`Self::bound_addr`] to `path` via temp file + `sync_all` + `rename`,
-    /// cleaning up the temp file on any write, sync, or rename error.
+    /// Atomically write [`Self::bound_addr`] to `path` (see [`write_addr_file`]).
     pub fn write_addr_file(&self, path: &Path) -> Result<(), DataError> {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent)?;
-        }
-        let dir = path.parent().unwrap_or_else(|| Path::new("."));
-        let pid = std::process::id();
-        let tmp = loop {
-            let n = SEQ.fetch_add(1, Ordering::Relaxed);
-            let candidate = dir.join(format!(".data-addr.tmp-{pid}-{n}"));
-            match OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&candidate)
-            {
-                Ok(mut f) => {
-                    if let Err(e) = writeln!(f, "{}", self.bound).and_then(|()| f.sync_all()) {
-                        drop(f);
-                        let _ = fs::remove_file(&candidate);
-                        return Err(DataError::Io(e.to_string()));
-                    }
-                    break candidate;
-                }
-                Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(DataError::Io(e.to_string())),
-            }
-        };
-        if let Err(e) = fs::rename(&tmp, path) {
-            let _ = fs::remove_file(&tmp);
-            return Err(DataError::Io(e.to_string()));
-        }
-        Ok(())
+        write_addr_file(path, &self.bound)
     }
 
     /// Run the accept loop and background reaper until `stop` becomes `true`.
@@ -266,7 +273,10 @@ impl Drop for DataServerHandle {
     }
 }
 
-fn spawn_reaper_thread(service: Arc<DataService>, stop: Arc<AtomicBool>) -> JoinHandle<()> {
+pub(crate) fn spawn_reaper_thread(
+    service: Arc<DataService>,
+    stop: Arc<AtomicBool>,
+) -> JoinHandle<()> {
     thread::Builder::new()
         .name("rvisor-data-reaper".into())
         .spawn(move || {
@@ -545,6 +555,35 @@ fn has_complete_buffered_frame(buf: &[u8]) -> bool {
     buf.len() >= FRAME_HEADER_LEN.saturating_add(payload_len)
 }
 
+/// Pop a single COMPLETE eligible durable-burst frame ALREADY sitting inside `reader.buffer()`
+/// without ever issuing a socket `read()` syscall (preserves B1 zero-stall guarantee!).
+fn try_pop_buffered_durable_frame(
+    reader: &mut BufReader<ConnStream>,
+    service: &DataService,
+    remaining_bytes: usize,
+) -> Option<BufferedBurstFrame> {
+    let buf = reader.buffer();
+    if buf.len() < FRAME_HEADER_LEN {
+        return None;
+    }
+    let hdr_arr: [u8; FRAME_HEADER_LEN] = buf[..FRAME_HEADER_LEN].try_into().ok()?;
+    let raw = RawFrameHeader::decode(&hdr_arr);
+    raw.check_framing().ok()?;
+    let payload_len = raw.payload_len as usize;
+    let total_len = FRAME_HEADER_LEN.checked_add(payload_len)?;
+    if total_len > buf.len() || payload_len > remaining_bytes {
+        return None;
+    }
+    let hdr = raw.validate(false).ok()?;
+    let payload_slice = &buf[FRAME_HEADER_LEN..total_len];
+    if !service.is_durable_burst_candidate(hdr.opcode, hdr.flags, payload_slice) {
+        return None;
+    }
+    let payload = payload_slice.to_vec();
+    reader.consume(total_len);
+    Some(BufferedBurstFrame { hdr, payload })
+}
+
 fn handle_connection(
     conn_id: u64,
     stream: ConnStream,
@@ -562,6 +601,8 @@ fn handle_connection(
     let mut req_payload = Vec::with_capacity(64 * 1024);
     let mut resp_writer = BinWriter::with_capacity(64 * 1024);
     let mut err_writer = BinWriter::with_capacity(512);
+    let mut burst_frames: Vec<BufferedBurstFrame> = Vec::new();
+    let mut burst_results: Vec<(FrameHeader, Result<Vec<u8>, DataError>)> = Vec::new();
 
     while !stop.load(Ordering::Relaxed) {
         // NEVER block on socket reads while buffered responses are waiting in `writer`!
@@ -669,6 +710,87 @@ fn handle_connection(
                 break;
             }
             continue;
+        }
+
+        // Pipelined durable-burst fast path: ONLY triggers when >= 2 complete eligible durable
+        // frames are ALREADY sitting in `reader.buffer()` (zero latency overhead for `P=1` and
+        // zero socket-read stalling per B1!). All frames in the burst share a single `wait_synced`.
+        if req_payload.len() <= MAX_DURABLE_BURST_BYTES
+            && has_complete_buffered_frame(reader.buffer())
+            && service.is_durable_burst_candidate(hdr.opcode, hdr.flags, &req_payload)
+        {
+            let rem_after_first = MAX_DURABLE_BURST_BYTES - req_payload.len();
+            if let Some(second) =
+                try_pop_buffered_durable_frame(&mut reader, &service, rem_after_first)
+            {
+                let mut burst_bytes = req_payload.len() + second.payload.len();
+                burst_frames.clear();
+                let first_payload = std::mem::take(&mut req_payload);
+                burst_frames.push(BufferedBurstFrame {
+                    hdr,
+                    payload: first_payload,
+                });
+                burst_frames.push(second);
+                while burst_frames.len() < MAX_DURABLE_BURST_FRAMES {
+                    let rem = MAX_DURABLE_BURST_BYTES.saturating_sub(burst_bytes);
+                    let Some(next_frame) =
+                        try_pop_buffered_durable_frame(&mut reader, &service, rem)
+                    else {
+                        break;
+                    };
+                    burst_bytes += next_frame.payload.len();
+                    burst_frames.push(next_frame);
+                }
+
+                service.dispatch_durable_burst(conn_id, &mut burst_frames, &mut burst_results);
+
+                let mut write_failed = false;
+                for (bhdr, bres) in burst_results.drain(..) {
+                    let write_res = match bres {
+                        Ok(payload) => {
+                            if payload.len() > MAX_DATA_FRAME_LEN as usize {
+                                let err = DataError::InvalidFrame(format!(
+                                    "response payload length {} exceeds max {MAX_DATA_FRAME_LEN}",
+                                    payload.len()
+                                ));
+                                write_raw_error_frame(
+                                    &mut writer,
+                                    bhdr.opcode as u16,
+                                    bhdr.stream_id,
+                                    &err,
+                                    &mut err_writer,
+                                )
+                            } else {
+                                let resp_hdr = FrameHeader::response(
+                                    bhdr.opcode,
+                                    StatusCode::Ok,
+                                    bhdr.stream_id,
+                                    payload.len() as u32,
+                                );
+                                write_frame(&mut writer, &resp_hdr, &payload)
+                            }
+                        }
+                        Err(err) => write_raw_error_frame(
+                            &mut writer,
+                            bhdr.opcode as u16,
+                            bhdr.stream_id,
+                            &err,
+                            &mut err_writer,
+                        ),
+                    };
+                    if write_res.is_err() {
+                        write_failed = true;
+                        break;
+                    }
+                }
+                if write_failed {
+                    break;
+                }
+                if !has_complete_buffered_frame(reader.buffer()) && writer.flush().is_err() {
+                    break;
+                }
+                continue;
+            }
         }
 
         let (result, recycled_buf) = service.dispatch_frame_for_conn(

@@ -791,6 +791,168 @@ fn kvm_x86_64_protect_unmap_tlb_invalidation_and_shootdown() {
     host.release_region(backing.id).expect("release backing");
 }
 
+const WRITER_CODE_VA: u64 = 0x0040_0000;
+const WRITER_DATA_VA: u64 = 0x0050_0000;
+const WRITER_PROBE_VA: u64 = 0x0060_0000;
+
+/// A fresh VM whose vCPU writes `[WRITER_PROBE_VA]` and then counts at `[WRITER_DATA_VA]`
+/// in a loop. Fresh matters: the first exception a VM delivers takes a nested page fault on
+/// the IDT/TSS pages, the window in which a kick or shootdown signal interrupts delivery.
+struct WriterVm {
+    kvm: Arc<KvmPlatform>,
+    host: LinuxHost,
+    region: RegionId,
+    base: usize,
+    space: rvisor_kernel_core::SpaceId,
+    vcpu: VcpuId,
+}
+
+impl WriterVm {
+    /// Alternates `KVM_CAP_SYNC_REGS` on and off by `seq`; both share `handle_async_exit`.
+    fn new(seq: usize, probe_prot: Prot) -> Self {
+        let registry = Arc::new(BackingRegistry::new());
+        let host = LinuxHost::with_registry(Arc::clone(&registry));
+        let kvm = Arc::new(if seq.is_multiple_of(2) {
+            KvmPlatform::with_registry(registry).expect("KvmPlatform")
+        } else {
+            KvmPlatform::with_registry_without_sync_regs(registry).expect("KvmPlatform")
+        });
+        let backing = host.alloc_backing(3 * PAGE).expect("alloc backing");
+        // `.l: mov [rsi], rax; inc qword [rdi]; jmp .l`
+        write_bytes(
+            backing.base,
+            0,
+            &[0x48, 0x89, 0x06, 0x48, 0xff, 0x07, 0xeb, 0xf8],
+        );
+        let space = kvm.new_address_space().expect("new_address_space");
+        for (va, offset, prot) in [
+            (WRITER_CODE_VA, 0, Prot::READ.union(Prot::EXEC)),
+            (WRITER_DATA_VA, PAGE_SIZE, Prot::READ.union(Prot::WRITE)),
+            (WRITER_PROBE_VA, 2 * PAGE_SIZE, probe_prot),
+        ] {
+            kvm.map(
+                space,
+                GuestRange::new(va, PAGE_SIZE),
+                MapSource::Extents(ExtentRun {
+                    region: backing.id,
+                    offset,
+                    len: PAGE_SIZE,
+                }),
+                prot,
+            )
+            .expect("map");
+        }
+        let vcpu = kvm.new_vcpu(&VcpuConfig::default()).expect("new_vcpu");
+        Self {
+            kvm,
+            host,
+            region: backing.id,
+            base: backing.base,
+            space,
+            vcpu,
+        }
+    }
+
+    fn regs(&self) -> rvisor_kernel_arch::x86_64::Regs {
+        let mut r = X86_64::init_user_regs(WRITER_CODE_VA, WRITER_DATA_VA + PAGE_SIZE - 8);
+        r.rdi = WRITER_DATA_VA;
+        r.rsi = WRITER_PROBE_VA;
+        r
+    }
+
+    fn counter(&self) -> u64 {
+        read_u64(self.base, PAGE)
+    }
+
+    fn probe(&self) -> GuestRange {
+        GuestRange::new(WRITER_PROBE_VA, PAGE_SIZE)
+    }
+}
+
+impl Drop for WriterVm {
+    fn drop(&mut self) {
+        let _ = self.kvm.kick(self.vcpu);
+        let _ = self.kvm.destroy_vcpu(self.vcpu);
+        let _ = self.kvm.destroy_address_space(self.space);
+        let _ = self.host.release_region(self.region);
+    }
+}
+
+const WRITE_FAULT: Exit = Exit::Fault {
+    addr: WRITER_PROBE_VA,
+    access: Access::WRITE,
+};
+
+/// A guest exception whose delivery a kick or TLB shootdown interrupted is reported as
+/// that exception: a write to a revoked page always surfaces as `#PF(WRITE)` at that page
+/// (regression: `Fault { addr: 0, access: READ }`, see `docs/roadmap/platform-x86.md` Traps).
+#[test]
+fn kvm_x86_64_revoke_and_kick_racing_a_faulting_vcpu_report_the_real_fault() {
+    const ROUNDS: usize = 20;
+
+    if try_kvm().is_none() {
+        return;
+    }
+    let mut total_kicks = 0u64;
+    for round in 0..ROUNDS {
+        // 1. `protect(READ)` revokes a vCPU writing the page in a loop on another thread.
+        let vm = WriterVm::new(round, Prot::READ.union(Prot::WRITE));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (kvm, vcpu, space, mut r) = (Arc::clone(&vm.kvm), vm.vcpu, vm.space, vm.regs());
+        std::thread::spawn(move || {
+            let _ = tx.send(kvm.run(vcpu, space, &mut r));
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vm.counter() == 0 {
+            assert!(Instant::now() < deadline, "round {round}: writer never ran");
+            std::thread::yield_now();
+        }
+        vm.kvm
+            .protect(vm.space, vm.probe(), Prot::READ)
+            .expect("protect READ");
+        let after = vm.counter();
+        let exit = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("writer did not return after protect");
+        assert_eq!(exit, Ok(WRITE_FAULT), "round {round}: revoke");
+        assert!(
+            vm.counter() <= after + 1,
+            "round {round}: vCPU wrote through the revoked mapping"
+        );
+        drop(vm);
+
+        // 2. The first fault of a read-only probe races a storm of kicks.
+        let vm = WriterVm::new(round + 1, Prot::READ);
+        let done = AtomicBool::new(false);
+        total_kicks += std::thread::scope(|s| {
+            let runner = s.spawn(|| {
+                let mut kicks = 0u64;
+                let res = loop {
+                    let mut r = vm.regs();
+                    match vm.kvm.run(vm.vcpu, vm.space, &mut r) {
+                        Ok(Exit::Kicked) => kicks += 1,
+                        other => break other,
+                    }
+                };
+                done.store(true, Ordering::SeqCst);
+                (res, kicks)
+            });
+            while !done.load(Ordering::SeqCst) {
+                vm.kvm.kick(vm.vcpu).expect("kick");
+            }
+            let (res, kicks) = runner.join().expect("runner");
+            assert_eq!(
+                res,
+                Ok(WRITE_FAULT),
+                "round {round}: kick storm after {kicks} kicks"
+            );
+            kicks
+        });
+        assert_eq!(vm.counter(), 0, "round {round}: probe stayed read-only");
+    }
+    assert!(total_kicks > 0, "no kick landed in {ROUNDS} rounds");
+}
+
 #[test]
 fn kvm_x86_64_cross_thread_kick_inflight_and_prelatched() {
     let Some(kvm) = try_kvm() else {
@@ -3244,12 +3406,14 @@ fn kvm_x86_64_huge_2m_concurrent_vcpu_live_split_and_promote_stress() {
     //     mov rax, [rdi]             ; 48 8b 07       (page 0)
     //     mov rbx, [rdi + 0x1ff000]  ; 48 8b 9f 00 f0 1f 00 (page 511)
     //     add r12, 1                 ; 49 83 c4 01
-    //     jmp .loop                  ; eb f0          (rel8 = -16)
+    //     mov [rdi + 8], r12         ; 4c 89 67 08    (host-visible progress)
+    //     jmp .loop                  ; eb ec          (rel8 = -20)
     let spin_code: &[u8] = &[
         0x48, 0x8b, 0x07, // mov rax, [rdi]
         0x48, 0x8b, 0x9f, 0x00, 0xf0, 0x1f, 0x00, // mov rbx, [rdi+0x1ff000]
         0x49, 0x83, 0xc4, 0x01, // add r12, 1
-        0xeb, 0xf0, // jmp -16 (back to offset 0)
+        0x4c, 0x89, 0x67, 0x08, // mov [rdi+8], r12
+        0xeb, 0xec, // jmp -20 (back to offset 0)
     ];
     write_bytes(code_reg.base, 0, spin_code);
     write_u64(huge_reg.base, 0, 0x1234_5678_0000_0001);
@@ -3300,7 +3464,11 @@ fn kvm_x86_64_huge_2m_concurrent_vcpu_live_split_and_promote_stress() {
     while !running.load(Ordering::Acquire) {
         std::thread::yield_now();
     }
-    std::thread::sleep(Duration::from_millis(2));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while read_u64(huge_reg.base, 8) == 0 {
+        assert!(Instant::now() < deadline, "vCPU never ran the guest loop");
+        std::thread::yield_now();
+    }
 
     // Repeatedly split (2M -> 4K via sub-2M protect & unmap on page 100) and promote
     // (4K -> 2M via full-2M map) while the vCPU actively reads pages 0 and 511!
