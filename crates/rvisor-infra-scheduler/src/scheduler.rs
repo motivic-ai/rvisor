@@ -9,7 +9,7 @@ use std::io::{self, ErrorKind, Read};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -72,6 +72,7 @@ const SHUTDOWN_JOIN_TIMEOUT: Duration = Duration::from_secs(5);
 const EMBEDDED_POLL_WAIT_MS: u64 = 500;
 const REMOTE_POLL_WAIT_MS: u64 = 50;
 const MAX_REMEMBERED_IDENTITIES: usize = 16_384;
+const SESSION_BACKLOG_FRAMES: usize = 4_096;
 /// Maximum number of refused job entries retained for [`SchedulerServer::refused_job_reason`]
 /// lookups so long-lived schedulers never grow memory unboundedly on repeated invalid creates.
 pub const MAX_REFUSED_JOBS_HISTORY: usize = 16_384;
@@ -2589,79 +2590,73 @@ fn handle_worker_connection(
     // in microseconds (never waiting for periodic telemetry).
     shared.placement_cv.notify_all();
 
-    // 7. Persistent bidirectional reader loop for worker replies and exit reports.
-    loop {
-        if shared.is_shutdown() {
-            break;
-        }
-        let frame = match read_worker_frame_polling(&mut stream, &shared.stop) {
-            Ok(Some(f)) => f,
-            Ok(None) => break,
-            Err(_) => break,
-        };
-        let (frame_hdr, msg) = frame;
-        match msg {
-            WorkerMessage::LeaseRenewRequest(req) => {
-                handle_lease_renew_request(
-                    &shared,
-                    worker_id,
-                    lease_term,
-                    &outbound,
-                    frame_hdr.correlation_id,
-                    req,
-                );
-            }
-            WorkerMessage::SpawnAdmitReply(reply) => {
-                handle_spawn_admit_reply(&shared, worker_id, lease_term, reply);
-            }
-            WorkerMessage::SpawnReadyEvent(ev) => {
-                handle_spawn_ready_event(&shared, worker_id, lease_term, ev);
-            }
-            WorkerMessage::ExitReport(report) => {
-                handle_exit_report(
-                    &shared,
-                    worker_id,
-                    &outbound,
-                    frame_hdr.correlation_id,
-                    report,
-                );
-            }
-            WorkerMessage::CancelResponse(resp) => {
-                handle_cancel_response(
-                    &shared,
-                    worker_id,
-                    lease_term,
-                    frame_hdr.correlation_id,
-                    resp,
-                );
-            }
-            WorkerMessage::DrainResponse(resp) => {
-                handle_drain_response(
-                    &shared,
-                    worker_id,
-                    lease_term,
-                    frame_hdr.correlation_id,
-                    resp,
-                );
-            }
-            WorkerMessage::TerminateResponse(resp) => {
-                handle_terminate_response(
-                    &shared,
-                    worker_id,
-                    lease_term,
-                    frame_hdr.correlation_id,
-                    resp,
-                );
-            }
-            _ => {
-                // Ignore unexpected message directions on an established worker session.
+    // 7. Persistent reader loop: renewals are answered here, every other frame goes in order to a
+    //    session thread, so a renewal never waits behind the log appends those frames cause.
+    let (tx, rx) = mpsc::sync_channel::<(u64, WorkerMessage)>(SESSION_BACKLOG_FRAMES);
+    let session = {
+        let shared = Arc::clone(&shared);
+        let outbound = Arc::clone(&outbound);
+        thread::Builder::new()
+            .name("rvisor-sched-session".into())
+            .spawn(move || {
+                for (corr, msg) in rx {
+                    handle_worker_message(&shared, worker_id, lease_term, &outbound, corr, msg);
+                }
+            })
+    };
+    if let Ok(session) = session {
+        while !shared.is_shutdown() {
+            let Ok(Some((frame_hdr, msg))) = read_worker_frame_polling(&mut stream, &shared.stop)
+            else {
+                break;
+            };
+            let corr = frame_hdr.correlation_id;
+            if let WorkerMessage::LeaseRenewRequest(req) = msg {
+                handle_lease_renew_request(&shared, worker_id, lease_term, &outbound, corr, req);
+            } else if tx.send((corr, msg)).is_err() {
+                break;
             }
         }
+        drop(tx);
+        let _ = session.join();
     }
 
     outbound.shutdown();
     let _ = writer_handle.join();
     cleanup_worker_disconnect(&shared, worker_id, lease_term);
+}
+
+fn handle_worker_message(
+    shared: &SchedulerShared,
+    worker_id: WorkerId,
+    lease_term: LeaseTerm,
+    outbound: &WorkerOutbound,
+    corr: u64,
+    msg: WorkerMessage,
+) {
+    match msg {
+        WorkerMessage::SpawnAdmitReply(reply) => {
+            handle_spawn_admit_reply(shared, worker_id, lease_term, reply);
+        }
+        WorkerMessage::SpawnReadyEvent(ev) => {
+            handle_spawn_ready_event(shared, worker_id, lease_term, ev);
+        }
+        WorkerMessage::ExitReport(report) => {
+            handle_exit_report(shared, worker_id, outbound, corr, report);
+        }
+        WorkerMessage::CancelResponse(resp) => {
+            handle_cancel_response(shared, worker_id, lease_term, corr, resp);
+        }
+        WorkerMessage::DrainResponse(resp) => {
+            handle_drain_response(shared, worker_id, lease_term, corr, resp);
+        }
+        WorkerMessage::TerminateResponse(resp) => {
+            handle_terminate_response(shared, worker_id, lease_term, corr, resp);
+        }
+        _ => {
+            // Ignore unexpected message directions on an established worker session.
+        }
+    }
 }
 
 /// Renews only the live lease of this session's current term, and never one that has lapsed here.
