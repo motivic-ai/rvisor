@@ -26,7 +26,7 @@ use flate2::Compression;
 use flate2::write::GzEncoder;
 use rvisor_blob::{BlobStore, IndexEnvelope, LocalDirStore, hex_encode};
 use rvisor_image::{
-    ImageError, ImageRef, ImageReader, OciRegistryClient, PullOptions, RegistryAuth,
+    ImageError, ImageReader, ImageRef, OciRegistryClient, PullOptions, RegistryAuth,
     TargetPlatform, pull_oci_image,
 };
 use sha2::{Digest as _, Sha256};
@@ -203,9 +203,7 @@ impl MockOciRegistryBuilder {
         let registry_addr = reg_listener.local_addr().expect("reg addr");
 
         let cdn_listener = TcpListener::bind("127.0.0.1:0").expect("bind cdn");
-        cdn_listener
-            .set_nonblocking(true)
-            .expect("nonblocking cdn");
+        cdn_listener.set_nonblocking(true).expect("nonblocking cdn");
         let cdn_addr = cdn_listener.local_addr().expect("cdn addr");
 
         let state = Arc::new(MockRegistryState {
@@ -282,7 +280,7 @@ fn read_request(stream: &mut TcpStream) -> Option<(String, String, HashMap<Strin
     if reader.read_line(&mut first_line).ok()? == 0 {
         return None;
     }
-    let mut parts = first_line.trim().split_whitespace();
+    let mut parts = first_line.split_whitespace();
     let method = parts.next()?.to_owned();
     let target = parts.next()?.to_owned();
 
@@ -352,10 +350,7 @@ fn handle_registry_conn(mut stream: TcpStream, state: &MockRegistryState, reg_ad
             );
             return;
         }
-        let body = format!(
-            r#"{{"token":"{}","expires_in":300}}"#,
-            state.valid_token
-        );
+        let body = format!(r#"{{"token":"{}","expires_in":300}}"#, state.valid_token);
         write_response(
             &mut stream,
             200,
@@ -414,7 +409,14 @@ fn handle_registry_conn(mut stream: TcpStream, state: &MockRegistryState, reg_ad
                     state.chunked_manifests,
                 );
             } else {
-                write_response(&mut stream, 404, "Not Found", &[], b"manifest not found", false);
+                write_response(
+                    &mut stream,
+                    404,
+                    "Not Found",
+                    &[],
+                    b"manifest not found",
+                    false,
+                );
             }
         }
         "blobs" => {
@@ -424,14 +426,7 @@ fn handle_registry_conn(mut stream: TcpStream, state: &MockRegistryState, reg_ad
             }
             if state.redirect_blobs_to_cdn {
                 let loc = format!("http://{}/cdn-blobs/{item}?sig=signed-url", state.cdn_addr);
-                write_response(
-                    &mut stream,
-                    302,
-                    "Found",
-                    &[("Location", loc)],
-                    b"",
-                    false,
-                );
+                write_response(&mut stream, 302, "Found", &[("Location", loc)], b"", false);
             } else {
                 let bytes = &state.blobs[item];
                 write_response(
@@ -488,11 +483,22 @@ fn handle_cdn_conn(mut stream: TcpStream, state: &MockRegistryState) {
             false,
         );
     } else {
-        write_response(&mut stream, 404, "Not Found", &[], b"cdn blob not found", false);
+        write_response(
+            &mut stream,
+            404,
+            "Not Found",
+            &[],
+            b"cdn blob not found",
+            false,
+        );
     }
 }
 
-fn make_image_manifest(config_digest: &str, config_len: usize, layers: &[(&str, usize, &str)]) -> Vec<u8> {
+fn make_image_manifest(
+    config_digest: &str,
+    config_len: usize,
+    layers: &[(&str, usize, &str)],
+) -> Vec<u8> {
     let layers_json: Vec<String> = layers
         .iter()
         .map(|(digest, size, mt)| {
@@ -543,8 +549,16 @@ fn mock_registry_multiplatform_bearer_redirect_and_auth_stripping() {
         &cfg_amd64_digest,
         cfg_amd64.len(),
         &[
-            (&base_digest, base_layer.len(), "application/vnd.oci.image.layer.v1.tar+gzip"),
-            (&amd64_layer_digest, amd64_layer.len(), "application/vnd.oci.image.layer.v1.tar"),
+            (
+                &base_digest,
+                base_layer.len(),
+                "application/vnd.oci.image.layer.v1.tar+gzip",
+            ),
+            (
+                &amd64_layer_digest,
+                amd64_layer.len(),
+                "application/vnd.oci.image.layer.v1.tar",
+            ),
         ],
     );
     let mf_amd64_digest = b.add_manifest(
@@ -558,8 +572,16 @@ fn mock_registry_multiplatform_bearer_redirect_and_auth_stripping() {
         &cfg_arm64_digest,
         cfg_arm64.len(),
         &[
-            (&base_digest, base_layer.len(), "application/vnd.oci.image.layer.v1.tar+gzip"),
-            (&arm64_layer_digest, arm64_layer.len(), "application/vnd.oci.image.layer.v1.tar+gzip"),
+            (
+                &base_digest,
+                base_layer.len(),
+                "application/vnd.oci.image.layer.v1.tar+gzip",
+            ),
+            (
+                &arm64_layer_digest,
+                arm64_layer.len(),
+                "application/vnd.oci.image.layer.v1.tar+gzip",
+            ),
         ],
     );
     let mf_arm64_digest = b.add_manifest(
@@ -609,7 +631,10 @@ fn mock_registry_multiplatform_bearer_redirect_and_auth_stripping() {
         .pull_image(&store, &image_ref, &opts_amd64)
         .expect("pull amd64");
     assert_eq!(res_amd64.manifest_digest, mf_amd64_digest);
-    assert_eq!(res_amd64.index_digest.as_deref(), Some(index_digest.as_str()));
+    assert_eq!(
+        res_amd64.index_digest.as_deref(),
+        Some(index_digest.as_str())
+    );
     assert_eq!(res_amd64.config.entrypoint, vec!["/bin/arch"]);
     assert_eq!(res_amd64.config.cmd, vec!["--run"]);
     assert_eq!(res_amd64.config.working_dir, "/app");
@@ -693,7 +718,9 @@ fn mock_registry_multiplatform_bearer_redirect_and_auth_stripping() {
             password: "s3cret".into(),
         })
         .with_insecure_http(true);
-    let err = client.pull_image(&store, &image_ref, &opts_missing).unwrap_err();
+    let err = client
+        .pull_image(&store, &image_ref, &opts_missing)
+        .unwrap_err();
     assert!(
         matches!(err, ImageError::PlatformNotFound { ref available, .. } if available.len() == 2)
     );
@@ -726,21 +753,47 @@ fn shared_base_layer_dedupes_even_with_cold_client_and_warm_blob_store() {
         &cfg_digest,
         cfg.len(),
         &[
-            (&base_digest, shared_base.len(), "application/vnd.oci.image.layer.v1.tar+gzip"),
-            (&app1_digest, app1_layer.len(), "application/vnd.oci.image.layer.v1.tar+gzip"),
+            (
+                &base_digest,
+                shared_base.len(),
+                "application/vnd.oci.image.layer.v1.tar+gzip",
+            ),
+            (
+                &app1_digest,
+                app1_layer.len(),
+                "application/vnd.oci.image.layer.v1.tar+gzip",
+            ),
         ],
     );
-    b.add_manifest("repo/app1", "v1", "application/vnd.oci.image.manifest.v1+json", mf1);
+    b.add_manifest(
+        "repo/app1",
+        "v1",
+        "application/vnd.oci.image.manifest.v1+json",
+        mf1,
+    );
 
     let mf2 = make_image_manifest(
         &cfg_digest,
         cfg.len(),
         &[
-            (&base_digest, shared_base.len(), "application/vnd.oci.image.layer.v1.tar+gzip"),
-            (&app2_digest, app2_layer.len(), "application/vnd.oci.image.layer.v1.tar+gzip"),
+            (
+                &base_digest,
+                shared_base.len(),
+                "application/vnd.oci.image.layer.v1.tar+gzip",
+            ),
+            (
+                &app2_digest,
+                app2_layer.len(),
+                "application/vnd.oci.image.layer.v1.tar+gzip",
+            ),
         ],
     );
-    b.add_manifest("repo/app2", "v1", "application/vnd.oci.image.manifest.v1+json", mf2);
+    b.add_manifest(
+        "repo/app2",
+        "v1",
+        "application/vnd.oci.image.manifest.v1+json",
+        mf2,
+    );
 
     let server = b.start();
     let tmp = TempDir::new("cold-client-dedupe");
@@ -832,15 +885,29 @@ fn rejects_tampered_manifest_config_and_layer_digests() {
     let store = LocalDirStore::open(tmp.path()).expect("open store");
     let opts = PullOptions::default().with_insecure_http(true);
 
-    let e1 = pull_oci_image(&store, &format!("{}/tamper/badlayer:v1", server.registry_addr), &opts)
-        .unwrap_err();
-    assert!(matches!(e1, ImageError::DigestMismatch { .. }), "got {e1:?}");
+    let e1 = pull_oci_image(
+        &store,
+        &format!("{}/tamper/badlayer:v1", server.registry_addr),
+        &opts,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(e1, ImageError::DigestMismatch { .. }),
+        "got {e1:?}"
+    );
     // Tampered layer MUST NOT have written any blobs to the store!
     assert!(store.list(None).unwrap().is_empty());
 
-    let e2 = pull_oci_image(&store, &format!("{}/tamper/badcfg:v1", server.registry_addr), &opts)
-        .unwrap_err();
-    assert!(matches!(e2, ImageError::DigestMismatch { .. }), "got {e2:?}");
+    let e2 = pull_oci_image(
+        &store,
+        &format!("{}/tamper/badcfg:v1", server.registry_addr),
+        &opts,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(e2, ImageError::DigestMismatch { .. }),
+        "got {e2:?}"
+    );
 
     let e3 = pull_oci_image(
         &store,
@@ -848,7 +915,10 @@ fn rejects_tampered_manifest_config_and_layer_digests() {
         &opts,
     )
     .unwrap_err();
-    assert!(matches!(e3, ImageError::DigestMismatch { .. }), "got {e3:?}");
+    assert!(
+        matches!(e3, ImageError::DigestMismatch { .. }),
+        "got {e3:?}"
+    );
 }
 
 /// Optional live HTTPS pull verification against Docker Hub (`registry-1.docker.io`).

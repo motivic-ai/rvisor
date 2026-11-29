@@ -384,7 +384,12 @@ fn corpus_04_postgres() {
     let instrs = &df.stages[0].instructions;
     assert_eq!(
         instrs[0].kind,
-        InstructionKind::Shell(vec!["/bin/bash".into(), "-o".into(), "pipefail".into(), "-c".into()])
+        InstructionKind::Shell(vec![
+            "/bin/bash".into(),
+            "-o".into(),
+            "pipefail".into(),
+            "-c".into()
+        ])
     );
     assert!(instrs.iter().any(|i| matches!(
         &i.kind,
@@ -444,7 +449,10 @@ fn corpus_06_golang() {
 #[test]
 fn corpus_07_rust_multistage() {
     let df = Dockerfile::parse(DOCKERFILE_RUST_MULTISTAGE).expect("parse rust multistage");
-    assert_eq!(df.directives.syntax.as_deref(), Some("docker/dockerfile:1.7"));
+    assert_eq!(
+        df.directives.syntax.as_deref(),
+        Some("docker/dockerfile:1.7")
+    );
     assert_eq!(df.directives.check.as_deref(), Some("error=true"));
     assert_eq!(df.global_args.len(), 2);
     assert_eq!(df.stages.len(), 2);
@@ -566,7 +574,10 @@ fn corpus_10_windows_backtick_escape() {
     let InstructionKind::Copy(cp) = &instrs[2].kind else {
         panic!("expected COPY");
     };
-    assert_eq!(cp.sources, vec![CopySource::Path("C:\\src\\app.exe".into())]);
+    assert_eq!(
+        cp.sources,
+        vec![CopySource::Path("C:\\src\\app.exe".into())]
+    );
     assert_eq!(cp.dest, "C:\\App\\app.exe");
 }
 

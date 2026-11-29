@@ -7,6 +7,7 @@
 //! every content-addressed data blob backing file extents, and whose binary payload encodes
 //! flat, fixed-layout inode/dirent/extent tables with image-local inode IDs (`1..=N`, root `1`).
 
+pub mod build;
 pub mod dockerfile;
 pub mod error;
 pub mod format;
@@ -15,6 +16,12 @@ pub mod json;
 pub mod reader;
 pub mod registry;
 
+pub use build::{
+    BUILD_INDEX_HEADER_LEN, BUILD_INDEX_MAGIC, BUILD_INDEX_VERSION, BUILD_STEP_ENTRY_LEN,
+    BuildContext, BuildIndex, BuildOptions, BuildPlan, BuildStagePlan, BuildStep, BuildStepKind,
+    CopyFrom, CopySourceFs, MIN_BUILD_INDEX_VERSION, STEP_CACHE_KEY_DOMAIN, StepCacheKey,
+    StepParent, compute_step_cache_key, ingest_build_context, ingest_build_context_with_ignore,
+};
 pub use dockerfile::{
     AddInstruction, ArgDecl, CommandForm, CopyInstruction, CopySource, DockerIgnore, Dockerfile,
     Healthcheck, Heredoc, Instruction, InstructionKind, KeyValue, ParserDirectives, RunInstruction,

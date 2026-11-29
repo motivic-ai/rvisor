@@ -84,7 +84,9 @@ impl ImageRef {
     /// - `"localhost:5000/myrepo:dev"` -> `localhost:5000/myrepo:dev`
     pub fn parse(raw: &str) -> Result<Self, ImageError> {
         if raw.is_empty()
-            || raw.bytes().any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+            || raw
+                .bytes()
+                .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
         {
             return Err(ImageError::InvalidImageRef(format!(
                 "image reference {raw:?} is empty or contains whitespace/control characters"
@@ -350,11 +352,7 @@ impl Default for TargetPlatform {
 
 impl TargetPlatform {
     /// Construct a [`TargetPlatform`].
-    pub fn new(
-        os: impl Into<String>,
-        arch: impl Into<String>,
-        variant: Option<String>,
-    ) -> Self {
+    pub fn new(os: impl Into<String>, arch: impl Into<String>, variant: Option<String>) -> Self {
         Self {
             os: os.into().to_ascii_lowercase(),
             arch: arch.into().to_ascii_lowercase(),
@@ -392,9 +390,7 @@ impl TargetPlatform {
                 arch: normalize_oci_arch(arch),
                 variant: None,
             }),
-            [os, arch, variant]
-                if !os.is_empty() && !arch.is_empty() && !variant.is_empty() =>
-            {
+            [os, arch, variant] if !os.is_empty() && !arch.is_empty() && !variant.is_empty() => {
                 Ok(Self {
                     os: os.to_ascii_lowercase(),
                     arch: normalize_oci_arch(arch),
@@ -410,7 +406,12 @@ impl TargetPlatform {
     /// Check whether an OCI descriptor platform matches this target, returning match quality
     /// (`Some(2)` for exact variant match, `Some(1)` for normalized arm64/v8 match, `None` for
     /// no match).
-    fn match_score(&self, desc_os: &str, desc_arch: &str, desc_variant: Option<&str>) -> Option<u8> {
+    fn match_score(
+        &self,
+        desc_os: &str,
+        desc_arch: &str,
+        desc_variant: Option<&str>,
+    ) -> Option<u8> {
         if !self.os.eq_ignore_ascii_case(desc_os) {
             return None;
         }
@@ -1076,7 +1077,10 @@ impl ParsedUrl {
             Some(i) => &path_only[..=i],
             None => "/",
         };
-        Ok(format!("{}://{}{base_dir}{loc}", self.scheme, self.host_header))
+        Ok(format!(
+            "{}://{}{base_dir}{loc}",
+            self.scheme, self.host_header
+        ))
     }
 }
 
@@ -1516,12 +1520,13 @@ impl OciRegistryClient {
         // 2. Fetch and SHA-256 verify config blob.
         let config = match manifest_json.get("config") {
             Some(cfg_desc) if !cfg_desc.is_null() => {
-                let cfg_digest = cfg_desc.get_str("digest").ok_or_else(|| {
-                    ImageError::Registry {
-                        status: None,
-                        message: "OCI image manifest config missing digest".into(),
-                    }
-                })?;
+                let cfg_digest =
+                    cfg_desc
+                        .get_str("digest")
+                        .ok_or_else(|| ImageError::Registry {
+                            status: None,
+                            message: "OCI image manifest config missing digest".into(),
+                        })?;
                 validate_oci_digest(cfg_digest)?;
                 let cfg_url = format!(
                     "{scheme}://{}/v2/{}/blobs/{cfg_digest}",
@@ -1550,12 +1555,12 @@ impl OciRegistryClient {
         };
 
         // 3. Download/verify or reuse each layer in exact order.
-        let layers = manifest_json.get_array("layers").ok_or_else(|| {
-            ImageError::Registry {
+        let layers = manifest_json
+            .get_array("layers")
+            .ok_or_else(|| ImageError::Registry {
                 status: None,
                 message: "OCI image manifest missing layers array".into(),
-            }
-        })?;
+            })?;
         let layers_total = u32::try_from(layers.len()).map_err(|_| ImageError::Registry {
             status: None,
             message: "manifest layer count exceeds u32".into(),
@@ -1567,12 +1572,13 @@ impl OciRegistryClient {
         let mut cached_reused_blobs: BTreeSet<BlobId> = BTreeSet::new();
 
         for (idx, layer_desc) in layers.iter().enumerate() {
-            let layer_digest = layer_desc.get_str("digest").ok_or_else(|| {
-                ImageError::Registry {
-                    status: None,
-                    message: format!("OCI manifest layers[{idx}] missing digest"),
-                }
-            })?;
+            let layer_digest =
+                layer_desc
+                    .get_str("digest")
+                    .ok_or_else(|| ImageError::Registry {
+                        status: None,
+                        message: format!("OCI manifest layers[{idx}] missing digest"),
+                    })?;
             validate_oci_digest(layer_digest)?;
 
             let cache_key = LayerCacheKey {
@@ -1583,10 +1589,7 @@ impl OciRegistryClient {
             };
 
             let cached_hit = {
-                let guard = self
-                    .layer_cache
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
+                let guard = self.layer_cache.lock().unwrap_or_else(|e| e.into_inner());
                 guard.get(&cache_key).cloned()
             };
 
@@ -1642,10 +1645,7 @@ impl OciRegistryClient {
                 tmp.file.seek(SeekFrom::Start(0))?;
                 let extracted =
                     Arc::new(extract_layer_delta(&dedupe_store, &tmp.file, &opts.ingest)?);
-                let mut guard = self
-                    .layer_cache
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
+                let mut guard = self.layer_cache.lock().unwrap_or_else(|e| e.into_inner());
                 guard.insert(cache_key, Arc::clone(&extracted));
                 extracted
             };
@@ -1730,7 +1730,8 @@ impl OciRegistryClient {
             }
 
             let doc = JsonValue::parse_bytes(&raw_bytes)?;
-            let is_index = doc.get_array("manifests").is_some() && doc.get_array("layers").is_none();
+            let is_index =
+                doc.get_array("manifests").is_some() && doc.get_array("layers").is_none();
             if !is_index {
                 return Ok((doc, actual_digest, index_digest));
             }
@@ -1894,7 +1895,10 @@ impl OciRegistryClient {
         if resp.status != 200 {
             return Err(ImageError::Registry {
                 status: Some(resp.status),
-                message: format!("token server {} returned HTTP {}", challenge.realm, resp.status),
+                message: format!(
+                    "token server {} returned HTTP {}",
+                    challenge.realm, resp.status
+                ),
             });
         }
         let body = resp.read_body_limited(MAX_TOKEN_BYTES)?;
@@ -2001,12 +2005,12 @@ fn select_platform_manifest(
     index_doc: &JsonValue,
     target: &TargetPlatform,
 ) -> Result<String, ImageError> {
-    let manifests = index_doc.get_array("manifests").ok_or_else(|| {
-        ImageError::Registry {
+    let manifests = index_doc
+        .get_array("manifests")
+        .ok_or_else(|| ImageError::Registry {
             status: None,
             message: "OCI image index missing manifests array".into(),
-        }
-    })?;
+        })?;
 
     let mut best: Option<(u8, String)> = None;
     let mut available: Vec<String> = Vec::new();
@@ -2047,7 +2051,10 @@ fn select_platform_manifest(
                     message: "matching OCI index descriptor missing digest".into(),
                 })?
                 .to_owned();
-            if best.as_ref().is_none_or(|(best_score, _)| score > *best_score) {
+            if best
+                .as_ref()
+                .is_none_or(|(best_score, _)| score > *best_score)
+            {
                 best = Some((score, digest));
             }
         }

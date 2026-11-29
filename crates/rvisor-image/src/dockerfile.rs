@@ -501,9 +501,7 @@ fn expand_braced(
         }
     } else if let Some(word) = rest.strip_prefix(":+") {
         match val {
-            Some(v) if !v.is_empty() => {
-                expand_internal(word, vars, escape, process_quotes, depth)?
-            }
+            Some(v) if !v.is_empty() => expand_internal(word, vars, escape, process_quotes, depth)?,
             _ => String::new(),
         }
     } else if let Some(word) = rest.strip_prefix('+') {
@@ -726,10 +724,8 @@ fn parse_dockerfile(input: &str) -> Result<Dockerfile, ImageError> {
                 let decls = parse_arg(stmt.line, rest, directives.escape)?;
                 for decl in decls {
                     if let Some(raw_def) = &decl.raw_default {
-                        let expanded =
-                            expand_word(raw_def, &global_arg_values, directives.escape).map_err(
-                                |e| with_line(e, stmt.line),
-                            )?;
+                        let expanded = expand_word(raw_def, &global_arg_values, directives.escape)
+                            .map_err(|e| with_line(e, stmt.line))?;
                         global_arg_values.insert(decl.name.clone(), expanded);
                     }
                     global_args.push(decl);
@@ -875,7 +871,7 @@ fn collect_logical_statements(
 
 fn split_keyword(stmt: &str) -> (&str, &str) {
     let s = stmt.trim_start_matches([' ', '\t']);
-    match s.find(|c: char| c == ' ' || c == '\t') {
+    match s.find([' ', '\t']) {
         Some(pos) => (&s[..pos], s[pos..].trim_start_matches([' ', '\t'])),
         None => (s, ""),
     }
@@ -1051,10 +1047,7 @@ fn parse_heredoc_token(tok: &str, allow_filename_chars: bool) -> Option<PendingH
         if !(first.is_ascii_alphabetic() || first == b'_') {
             return None;
         }
-        if !name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
-        {
+        if !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
             return None;
         }
     }
@@ -1270,7 +1263,8 @@ fn parse_stage_instruction(
                     message: format!("`{inner_upper}` is not allowed as an `ONBUILD` trigger"),
                 });
             }
-            let inner = parse_stage_instruction(line, &inner_upper, inner_rest, escape, heredocs, true)?;
+            let inner =
+                parse_stage_instruction(line, &inner_upper, inner_rest, escape, heredocs, true)?;
             InstructionKind::Onbuild(Box::new(inner))
         }
         "MAINTAINER" => {
@@ -1361,9 +1355,7 @@ fn parse_key_values(
             let Some(eq_pos) = find_unquoted_eq(&tok, escape) else {
                 return Err(ImageError::DockerfileParse {
                     line,
-                    message: format!(
-                        "`{instr_name}` token {tok:?} missing `=` in multi-pair form"
-                    ),
+                    message: format!("`{instr_name}` token {tok:?} missing `=` in multi-pair form"),
                 });
             };
             let raw_key = &tok[..eq_pos];
@@ -1389,7 +1381,9 @@ fn parse_key_values(
         if raw_val.is_empty() {
             return Err(ImageError::DockerfileParse {
                 line,
-                message: format!("`{instr_name}` legacy form requires a value after key {raw_key:?}"),
+                message: format!(
+                    "`{instr_name}` legacy form requires a value after key {raw_key:?}"
+                ),
             });
         }
         let key = unquote_word(raw_key, escape).map_err(|e| with_line(e, line))?;
@@ -1585,10 +1579,12 @@ fn parse_copy_or_add_operands(
     let mut sources = Vec::with_capacity(raw_tokens.len());
     for tok in raw_tokens {
         if parse_heredoc_token(&tok, true).is_some() {
-            let doc = heredoc_iter.next().ok_or_else(|| ImageError::DockerfileParse {
-                line,
-                message: format!("missing heredoc body for `{instr_name}` operand {tok:?}"),
-            })?;
+            let doc = heredoc_iter
+                .next()
+                .ok_or_else(|| ImageError::DockerfileParse {
+                    line,
+                    message: format!("missing heredoc body for `{instr_name}` operand {tok:?}"),
+                })?;
             sources.push(CopySource::Heredoc(doc));
         } else {
             let path = unquote_word(&tok, escape).map_err(|e| with_line(e, line))?;
@@ -1723,7 +1719,7 @@ fn parse_bool_flag(flag: &str, name: &str, line: usize) -> Result<Option<bool>, 
 
 /// Consume leading `--flag[=value]` tokens (respecting quotes inside `--flag="a b"`), returning
 /// `(flags, remaining_slice)`. Stops on `--` (consuming `--`) or the first non-flag token.
-fn split_leading_flags<'a>(input: &'a str, escape: char) -> (Vec<String>, &'a str) {
+fn split_leading_flags(input: &str, escape: char) -> (Vec<String>, &str) {
     let mut flags = Vec::new();
     let mut pos = 0usize;
     let bytes = input.as_bytes();
