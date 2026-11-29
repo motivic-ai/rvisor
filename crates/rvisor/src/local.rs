@@ -119,6 +119,8 @@ pub struct LocalUpOptions {
     pub api_key_file: Option<PathBuf>,
     /// Serve a non-loopback `bind_host` without a key.
     pub insecure_no_auth: bool,
+    /// Mode 0600 file with what a client on another machine needs: URL, key, spec digest.
+    pub client_env: Option<PathBuf>,
     pub startup_timeout: Duration,
     pub null_worker_capacity: u32,
     pub exit_on_stdin_eof: bool,
@@ -140,6 +142,7 @@ impl Default for LocalUpOptions {
             api_key: None,
             api_key_file: None,
             insecure_no_auth: false,
+            client_env: None,
             startup_timeout: Duration::from_secs(10),
             null_worker_capacity: 64,
             exit_on_stdin_eof: false,
@@ -507,6 +510,23 @@ impl LocalStack {
                 content.push_str(&guest.env_lines());
             }
             write_file_atomic(env_file, &content)?;
+        }
+        if let Some(ref client_env) = opts.client_env {
+            let mut content = format!("RVISOR_API_URL={}\n", stack.api_url);
+            if let Some(ref key) = opts.api_key {
+                content.push_str(&format!("RVISOR_API_KEY={key}\n"));
+            }
+            if let Some(ref guest) = stack.guest {
+                content.push_str(&format!(
+                    "RVISOR_SPEC_DIGEST={}\n",
+                    hex_encode(&guest.spec_digest)
+                ));
+            }
+            write_file_atomic(client_env, &content)?;
+            eprintln!(
+                "[rvisor local] wrote the client's URL, key and spec digest to {}",
+                client_env.display()
+            );
         }
 
         // Reverse child order so drop terminates worker -> api -> scheduler cleanly.
@@ -1389,8 +1409,13 @@ fn write_file_atomic(path: &Path, content: &str) -> Result<(), String> {
         .and_then(|s| s.to_str())
         .unwrap_or("rvisor");
     let tmp_path = path.with_file_name(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
-    fs::write(&tmp_path, content)
-        .map_err(|e| format!("failed to write `{}`: {e}", tmp_path.display()))?;
+    std::os::unix::fs::OpenOptionsExt::mode(
+        fs::OpenOptions::new().write(true).create_new(true),
+        0o600,
+    )
+    .open(&tmp_path)
+    .and_then(|mut f| f.write_all(content.as_bytes()))
+    .map_err(|e| format!("failed to write `{}`: {e}", tmp_path.display()))?;
     if let Err(e) = fs::rename(&tmp_path, path) {
         let _ = fs::remove_file(&tmp_path);
         return Err(format!(

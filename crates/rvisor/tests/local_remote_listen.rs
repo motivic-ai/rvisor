@@ -2,7 +2,8 @@
 
 //! `rvisor local up --listen <ip> --api-key-file <path>`: the API faces `<ip>` behind a key read
 //! from a file, everything else stays on loopback, and a non-loopback address without a key is
-//! refused. A missing key file is written with a fresh key. `127.0.0.2` stands in for a second NIC.
+//! refused. A missing key file is written with a fresh key; `--client-env` is the only other file
+//! that holds it. `127.0.0.2` stands in for a second NIC.
 
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -183,6 +184,7 @@ fn listen_with_key_file_serves_that_address_behind_the_key() {
     let key_file = tmp.0.join("api.key");
     let stderr_file = tmp.0.join("stderr.log");
     let env_file = tmp.0.join("stack.env");
+    let client_env = tmp.0.join("client.env");
     let state_dir = tmp.0.join("state");
     let mut child = local_up(&[
         "--mode",
@@ -200,6 +202,8 @@ fn listen_with_key_file_serves_that_address_behind_the_key() {
     .arg(&state_dir)
     .arg("--env-file")
     .arg(&env_file)
+    .arg("--client-env")
+    .arg(&client_env)
     .args(["--startup-timeout-ms", "15000", "--exit-on-stdin-eof"])
     .stderr(fs::File::create(&stderr_file).unwrap())
     .spawn()
@@ -239,6 +243,17 @@ fn listen_with_key_file_serves_that_address_behind_the_key() {
         .expect("RVISOR_API_URL in env file");
     let addr: SocketAddr = url.strip_prefix("http://").unwrap().parse().unwrap();
     assert_eq!(addr.ip().to_string(), "127.0.0.2", "{url}");
+    let client_mode =
+        std::os::unix::fs::PermissionsExt::mode(&fs::metadata(&client_env).unwrap().permissions());
+    assert_eq!(
+        client_mode & 0o777,
+        0o600,
+        "client env mode {client_mode:o}"
+    );
+    assert_eq!(
+        fs::read_to_string(&client_env).unwrap(),
+        format!("RVISOR_API_URL={url}\nRVISOR_API_KEY={key}\n")
+    );
     let sched = fs::read_to_string(state_dir.join("sched.addr")).unwrap();
     assert!(
         sched.trim().starts_with("127.0.0.1:"),

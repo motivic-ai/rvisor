@@ -26,8 +26,8 @@ Tiers:
   - `perf`:     Create + terminate latency scoreboard (`p50`/`p95`/`p99`/`req/s`) with `--save`/`--compare`
                 regression tracking, plus optional 3-column (`native | runsc | rvisor`) runtime comparison
                 (`--runtime-bench`) per `AGENTS.md` Benchmarks policy.
-  - `remote`:   Only when named (not in `all`). Against a stack this run did not start (`--api-url`,
-                `--api-key-file`, `--spec-digest`: the three values the stack prints):
+  - `remote`:   Only when named (not in `all`). Against a stack this run did not start (`--client-env`,
+                the file `rvisor local up --client-env` writes, or `--api-url`, `--api-key-file`, `--spec-digest`):
                 unauthenticated GET -> 401, boot the seeded fixture, SIGTERM it, read exit status,
                 with create->ready, terminate->exit and GET round-trip timings in a one-line
                 `remote_summary=<json>`. Guest output is not readable through the API yet.
@@ -1319,6 +1319,15 @@ def _ms_stats(vals: list[float]) -> dict[str, float]:
     return {"n": len(s), "min": round(s[0], 3), "p50": round(_percentile(s, 50), 3), "max": round(s[-1], 3)}
 
 
+_CLIENT_ENV_KEYS = ("RVISOR_API_URL", "RVISOR_API_KEY", "RVISOR_SPEC_DIGEST")
+
+
+def _read_client_env(path: str) -> dict[str, str]:
+    with open(path, "r", encoding="utf-8") as fh:
+        pairs = [line.strip().partition("=") for line in fh]
+    return {k: v for k, sep, v in pairs if sep and k in _CLIENT_ENV_KEYS and v}
+
+
 def _unauthenticated_status(url: str) -> int:
     parts = urlsplit(url)
     conn = http.client.HTTPConnection(parts.hostname, parts.port, timeout=10.0)
@@ -1993,6 +2002,12 @@ def main(argv: list[str] | None = None) -> int:
         help="File holding that API's key (sets RVISOR_API_KEY_FILE; RVISOR_API_KEY is ignored)",
     )
     parser.add_argument(
+        "--client-env",
+        metavar="PATH",
+        help="The file `rvisor local up --client-env` wrote: RVISOR_API_URL, RVISOR_API_KEY, RVISOR_SPEC_DIGEST "
+        "(--api-url, --api-key-file and --spec-digest win over it)",
+    )
+    parser.add_argument(
         "--spec-digest",
         metavar="HEX",
         help="Cold-boot spec of the guest that stack seeded (its RVISOR_SPEC_DIGEST; default: that env var)",
@@ -2006,10 +2021,21 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.self_test and args.local_stack:
         parser.error("--self-test and --local-stack are mutually exclusive")
-    if (args.api_url or args.api_key_file or args.spec_digest) and (args.self_test or args.local_stack):
+    remote_flags = args.api_url or args.api_key_file or args.spec_digest or args.client_env
+    if remote_flags and (args.self_test or args.local_stack):
         parser.error(
-            "--api-url/--api-key-file/--spec-digest target an existing stack; not with --self-test or --local-stack"
+            "--api-url/--api-key-file/--spec-digest/--client-env target an existing stack; "
+            "not with --self-test or --local-stack"
         )
+    client_env: dict[str, str] = {}
+    if args.client_env:
+        try:
+            client_env = _read_client_env(args.client_env)
+        except OSError as exc:
+            parser.error(f"cannot read --client-env: {exc}")
+    api_url = args.api_url or client_env.get("RVISOR_API_URL")
+    if api_url and urlsplit(api_url).hostname in ("0.0.0.0", "::"):
+        parser.error(f"the stack listens on every interface ({api_url}); pass --api-url http://<its address>:<port>")
     tiers: list[str] = args.tiers
     needs_api = any(t in tiers for t in ("g1", "frontend", "m2", "m3", "m5", "perf", "remote"))
     needs_data = any(t in tiers for t in ("data", "compute"))
@@ -2021,17 +2047,20 @@ def main(argv: list[str] | None = None) -> int:
     old_key = os.environ.get("RVISOR_API_KEY")
     old_key_file = os.environ.get("RVISOR_API_KEY_FILE")
     old_data_url = os.environ.get("RVISOR_DATA_URL")
-    managed_env = bool(args.self_test or args.local_stack or args.api_url or args.api_key_file)
+    managed_env = bool(args.self_test or args.local_stack or remote_flags)
     remote_summary: dict[str, Any] | None = None
 
     try:
         if args.self_test or args.local_stack:
             os.environ.pop("RVISOR_API_KEY_FILE", None)
-        if args.api_url:
-            os.environ["RVISOR_API_URL"] = args.api_url
+        if api_url:
+            os.environ["RVISOR_API_URL"] = api_url
         if args.api_key_file:
             os.environ.pop("RVISOR_API_KEY", None)
             os.environ["RVISOR_API_KEY_FILE"] = os.path.abspath(args.api_key_file)
+        elif "RVISOR_API_KEY" in client_env:
+            os.environ.pop("RVISOR_API_KEY_FILE", None)
+            os.environ["RVISOR_API_KEY"] = client_env["RVISOR_API_KEY"]
         rvisor.reset_default_client()
         if args.self_test:
             if needs_api:
@@ -2079,7 +2108,7 @@ def main(argv: list[str] | None = None) -> int:
         all_results: list[CaseResult] = []
         scoreboard: dict[str, Any] | None = None
 
-        spec_digest = args.spec_digest or os.environ.get("RVISOR_SPEC_DIGEST")
+        spec_digest = args.spec_digest or client_env.get("RVISOR_SPEC_DIGEST") or os.environ.get("RVISOR_SPEC_DIGEST")
         image_digest = os.environ.get("RVISOR_IMAGE_DIGEST")
         if local_stack is not None:
             spec_digest, image_digest = local_stack.spec_digest, local_stack.image_digest
@@ -2172,7 +2201,7 @@ def main(argv: list[str] | None = None) -> int:
                 f"local_stack={args.local_mode}/{args.worker}"
                 if args.local_stack
                 else f"api_url={env['api_url']}"
-                if args.api_url
+                if api_url
                 else f"self_test={args.self_test}"
             )
             print(
