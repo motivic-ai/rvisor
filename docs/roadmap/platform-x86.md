@@ -19,6 +19,7 @@ Owns the x86-64 side of `rvisor-kernel-arch` (shared contract crate; changes via
 - **Multi-vCPU x86-64 `SeccompTrapPlatform` (PR #323, merged `c708cbd`):** one stub thread per vCPU cloned by the MM thread with stacked seccomp filters, per-slot `VcpuShm` + guarded altstacks, `tgkill` kicks (tids from `/proc`), MM ops on a separate lock completed by an unforgeable reply byte (`pwrite64` from sealed code into a memfd the stub never maps), backing-fd cache. `cargo bench -p rvisor-kernel-platform --bench systrap_mt` (before/after in `BENCHMARKS.md`): map p50 4.83 -> 2.19 us, map beside a spinning vCPU 12.31 -> 2.19 us, 2/4/8-vCPU same-space getpid 0.28/0.27/0.27 -> 0.91/0.82/0.67 M/s. Proved by `cargo test -p rvisor-kernel-platform --test acceptance_systrap_x86_64` (cross-thread tests run on systrap, ptrace and KVM). Fixes issue 298.
 - **`KvmPlatform` queued-exception fix (PR #346, merged):** a `#PF` still queued in KVM at `KVM_EXIT_INTR` is taken with `KVM_GET/SET_VCPU_EVENTS` and reported with its real address (was `Fault { addr: 0 }` under kicks/shootdowns). Proved by `cargo test -p rvisor-kernel-platform --test acceptance_kvm_x86_64` (`kvm_x86_64_revoke_and_kick_racing_a_faulting_vcpu_report_the_real_fault`: 20/20 failed before, 50/50 pass after).
 - **k5 seqlock test de-flaked (PR #325, merged).**
+- **Warden scoreboard at `c708cbd`** (3 runs, `crates/rvisor-kernel-platform/BENCHMARKS.md` last section): systrap `getpid` rvisor 1,761-2,149 ns vs runsc 2,494-3,301 ns; 4 KiB fault rvisor 2.57-2.95 us vs runsc 2.30-2.88 us (parity; was 14.86 us at `1479fa0` before #323 and kernel #280). Start-up, PSS, snapshot and restore all ahead of runsc.
 - **First x86-64 runtime scoreboard with an rvisor column** (`cargo build --release --bin rvisor-warden && cargo xtask bench runtime --warden-bin target/release/rvisor-warden --startup-iters 10 --syscall-iters 200000 --pagefault-pages 1024`, 1 run at `1479fa0`, busy shared host, posted on issue 172): start-up native 0.25 / runsc 42.20 / rvisor 3.65 ms; `getpid` 84.7 / 2,791.9 / 1,862.8 ns; 4 KiB fault 1.20 / 2.32 / **14.86** us; PSS 20 / 49,329 / 4,556 KiB. The fault row is the gap (4 KiB demand faults, each a trap plus a ~5 us `map` RPC).
 
 ## In flight
@@ -38,8 +39,8 @@ Owns the x86-64 side of `rvisor-kernel-arch` (shared contract crate; changes via
    - In review as PR #350.
 4. **Merge K5 vDSO wiring (`platform-x86-vdso-warden`)** — **Size: small**
    - Done when: the warden regression test shows 0 `clock_gettime` traps over 100k calls on systrap/ptrace/kvm; kernel lead approves; CI green.
-5. **Page-fault gap (with kernel)** — **Size: small on our side**
-   - The warden pays 14.86 us per 4 KiB fault vs runsc 2.32 us. Fix is fault-around / eager sparse mapping in `rvisor-kernel-mm` (kernel roadmap step 4; platform prototype measured 1.98 us/page, PR #195). Our part: cheap `map` RPC (step 2). Done when `cargo xtask bench runtime` shows rvisor faults at or below runsc in one run.
+5. **Page faults: from parity to ahead (with kernel)** — **Size: small on our side**
+   - At `c708cbd` systrap faults are at parity with runsc (2.57-2.95 vs 2.30-2.88 us). Remaining platform cost per fault is one trap plus one `map` RPC (~2.2 us p50 after #323); fault-around in `rvisor-kernel-mm` amortises both. Done when `cargo xtask bench runtime` shows rvisor faults below runsc in 3 of 3 runs.
 6. **Package K7 M7 microbenchmark suite (6 workloads, 3 columns)** — **Size: medium**
    - Done when: `cargo bench -p rvisor-kernel-platform --bench k7_microbench` prints all 6 rows, with rvisor cells empty and the missing syscall named until kernel M2 lands; 5-run results in `BENCHMARKS.md`.
 7. **Adaptive spin under oversubscription** — **Size: small**
