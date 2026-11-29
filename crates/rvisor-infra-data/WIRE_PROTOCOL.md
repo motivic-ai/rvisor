@@ -27,6 +27,7 @@ Shared contract between `rvisor-infra-data` (Rust server/client), `rvisor-worker
 - `str`: `len: u32` + UTF-8 `[u8; len]`
 - `opt_bytes`: `tag: u8` (`0` = None, `1` = Some followed by `bytes`)
 - `opt_i64`: `tag: u8` (`0` = None, `1` = Some followed by `i64`)
+- `opt_u64`: `tag: u8` (`0` = None, `1` = Some followed by `u64`)
 
 ## 3. Status Codes (`u16`)
 - `0` `Ok`
@@ -121,6 +122,18 @@ Shared contract between `rvisor-infra-data` (Rust server/client), `rvisor-worker
 - `0x0205` `QueueStats`:
   - Req: `object_id: u64`
   - Resp: `queued: u64, in_flight: u64, total_enqueued: u64, total_acked: u64, total_redelivered: u64, single_reader: u8`
+  - Kept, with this layout, for clients built before `QueueStatsV2`. Clients parse responses to the last byte, so a field is never appended to an existing response; a response that grows gets a new opcode.
+- `0x0206` `QueueStatsV2`:
+  - Req: `object_id: u64`
+  - Resp: the `QueueStats` response, then `oldest_queued_age_ms: opt_u64`
+  - `oldest_queued_age_ms` is how long the oldest queued message has been waiting. It is the signal the autoscaler sizes a function's pool from.
+    - **Absent** when `queued == 0`: the queue is empty, or every message is in flight.
+    - **A message's wait** starts when its `QueuePut` is applied on the answering node (the node reads its clock under the queue's lock, so put times follow queue order) and does not start again on redelivery: a message returned by `QueueNack` or by its visibility timeout has waited since it was first put, its time in flight included.
+    - **Never-delivered messages** are delivered in put order, so the oldest of them is the first. With `single_reader` or `auto_ack` a message leaves the queue when it is delivered, so these are the only kind.
+    - **Redelivered messages** return to the head in the order they came back, which need not be put order. The age reported is the longest wait among all of them and the first never-delivered message. Finding it costs one step per redelivered message waiting.
+    - **Clock:** the server's millisecond clock, the one visibility deadlines use. Each message keeps the low 32 bits of its put time in memory on the node that applied it. The time is in no WAL record, snapshot or Raft entry, so nothing replicated depends on it.
+    - **Under-reporting:** the age is measured from when the answering node built the message, so it starts again from zero for every message the node rebuilds from the log: at start-up (WAL replay), when a Raft member takes over as leader (section 6), and on a follower answering under `FLAG_STALE_OK`, each time it finds newly committed entries. A follower rebuilds every queue from the state snapshot at each of those reads, so while puts keep arriving the age it reports with `FLAG_STALE_OK` is about zero whatever the real wait. An autoscaler must read the age from the leader, without `FLAG_STALE_OK`. It is `0` when the clock has stepped back past the put time, and for a message that has waited more than 2^31 ms (24.8 days) on one node it is less than the wait.
+    - **Over-reporting:** only when the clock steps forward, which adds the step to every age just as it brings every visibility deadline closer.
 
 ### Dict (`0x03xx`)
 - `0x0301` `DictGet`:
@@ -207,8 +220,9 @@ Replication within a region runs on `rvisor_infra_log::raft` over its own `RVRF`
 - Sessions are replicated. Each `HeartbeatSession` costs one quorum commit, and a heartbeat never shortens the current expiry. An ephemeral object is committed when it is created. It stays attached to its session across a failover, and the current leader reaps it when the session closes or lapses. Only a leader that has synced its term runs the reaper.
 - Session expiry, standalone ephemeral TTLs and lock TTLs are absolute times on the wall clock of the leader that wrote them, and are compared against the current leader's wall clock. Clock skew between members shifts every deadline by that skew after a failover.
 - A `QueueGet` that hands out a delivery confirms leadership with a `ReadIndex` round before replying. If the round fails, the delivery is released straight away rather than at its visibility timeout.
+- A message's put time, which `QueueStatsV2` measures `oldest_queued_age_ms` from, is like delivery state: it stays on the node. A leader stamps a message when the put commits. A member that takes over builds its queues from the committed log and stamps every message with its own clock at that moment, so after a failover the age starts again from zero and under-reports until the messages queued before it are gone. A follower serving `QueueStatsV2` under `FLAG_STALE_OK` restamps every message whenever it resyncs, so its age is about zero under a steady put stream: read the age from the leader without `FLAG_STALE_OK`.
 - Versions: every member of a Raft group must run the same build. An older member cannot apply entries it does not know and diverges silently, so upgrade the whole group together. Snapshots (`RVDS` v2) and local WAL files (`RVDW` v2) are read by this build at v1 or v2. A v1 WAL is upgraded in place when opened, and older builds then reject it with "unsupported WAL version".
-- Reads (`ListObjects`, `RingFetch`, `RingSeek`, `RingStats`, `QueueStats`, `DictGet`, `DictKeys`, `DictLen`, `CounterGet`, `LockCheck`, `FutureAwait`) are served by the leader after a `ReadIndex` round confirms it still leads, so a deposed leader cannot answer them. Each read runs its own round (sharing one was measured slower, `BENCHMARKS.md`). The first request after a leader takes over a term also resyncs from the committed state. With `FLAG_STALE_OK` the leader skips the `ReadIndex` round, and a follower serves the read from its local applied state; either may then be stale.
+- Reads (`ListObjects`, `RingFetch`, `RingSeek`, `RingStats`, `QueueStats`, `QueueStatsV2`, `DictGet`, `DictKeys`, `DictLen`, `CounterGet`, `LockCheck`, `FutureAwait`) are served by the leader after a `ReadIndex` round confirms it still leads, so a deposed leader cannot answer them. Each read runs its own round (sharing one was measured slower, `BENCHMARKS.md`). The first request after a leader takes over a term also resyncs from the committed state. With `FLAG_STALE_OK` the leader skips the `ReadIndex` round, and a follower serves the read from its local applied state; either may then be stale.
 - Some mutating requests are answered without proposing anything, because the answer comes from local state. Examples: a `DictCas` or `CounterCas` mismatch, `LockContended`, a counter bound rejection, opening an existing object, an unknown session. Such an answer is sent only after a `ReadIndex` round confirms leadership. If that round fails, the client gets `NotLeader` or `Timeout` instead.
 - A follower answers those mutating opcodes, and those reads without `FLAG_STALE_OK`, with `NotLeader`; other opcodes are not leader-checked. `leader_addr` is the leader's client address as configured through `--raft-peer <id>=<raft>,<client>`, empty while no leader is known, or `node-<id>` when the leader's client address was not configured. The request was not applied, so a client may resend it to `leader_addr`.
 - A `NotLeader` is a clean rejection. Any failure of a proposal after it reached Raft is reported as `Timeout`, because it may still commit. A dropped connection or `Timeout` after a non-idempotent request (`CounterAdd`, `RingAppend`, `QueuePut`, `LockAcquire`, ...) was sent is ambiguous: the write may have committed. Clients must not resend such a request blindly.

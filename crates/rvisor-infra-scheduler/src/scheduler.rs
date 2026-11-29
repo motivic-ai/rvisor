@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rvisor_infra_log::rpc::{CONTROL_FRAME_MAGIC, WorkerSummary};
 use rvisor_infra_log::{
@@ -21,13 +21,14 @@ use rvisor_infra_log::{
 use rvisor_protocol::{
     AdmitDecision, Attempt, BlobId, CancelRequest, CancelResponse, CancelStatus, CreateMode,
     DrainRequest, DrainResponse, ExitReport, FRAME_MAGIC, HostProbe, JobCreateRequest, JobId,
-    JobKind, JobLimits, JobRuntime, JoinResponse, LeaderTerm, LeaseTerm, PlacementEpoch,
+    JobKind, JobLimits, JobRuntime, JobTier, JoinResponse, LeaderTerm, LeaseTerm, PlacementEpoch,
     PlacementRecord, ReadyOutcome, RefusalReason, RequestId, SPAWN_BARE_PROTOCOL_VERSION,
     ShapeClassId, ShardId, SpawnAdmitReply, SpawnBatch, SpawnItem, SpawnMode, SpawnReadyEvent,
     SpawnSource, TerminateRequest, TerminateResponse, WorkerId, WorkerMessage,
     negotiate_protocol_version,
 };
 
+use crate::batch::{BatchBacklog, FleetRoom, batch_promote_at};
 use crate::log_handle::{ExitAppendResult, LogHandle, PlacementAppendResult, RemoteLogHandle};
 use crate::membership_bridge::{
     MembershipBridgeConfig, MembershipBridgeHandle, MembershipBridgeStats, MembershipWorkerBridge,
@@ -77,6 +78,9 @@ const MAX_REMEMBERED_IDENTITIES: usize = 16_384;
 /// lookups so long-lived schedulers never grow memory unboundedly on repeated invalid creates.
 pub const MAX_REFUSED_JOBS_HISTORY: usize = 16_384;
 const INITIAL_RETRY_BACKOFF_MS: u64 = 10;
+/// Pause after a batch fill that placed nothing, so an unplaceable backlog head is not offered
+/// to the plugin on every pass.
+const BATCH_FILL_BACKOFF: Duration = Duration::from_millis(100);
 const MAX_RETRY_BACKOFF_MS: u64 = 1_000;
 
 /// Backing request-log mode for [`SchedulerServer`].
@@ -147,6 +151,8 @@ pub struct SchedulerConfig {
     pub telemetry_interval_ms: u32,
     /// Upper bound on concurrent inbound TCP connections.
     pub max_connections: usize,
+    /// Schedulers placing onto the same fleet; each gives waiting batch jobs `1/n` of the room.
+    pub batch_room_shards: u16,
 }
 
 impl SchedulerConfig {
@@ -164,6 +170,7 @@ impl SchedulerConfig {
             fence_margin_ms: DEFAULT_FENCE_MARGIN_MS,
             telemetry_interval_ms: DEFAULT_TELEMETRY_INTERVAL_MS,
             max_connections: DEFAULT_MAX_CONNECTIONS,
+            batch_room_shards: 1,
         }
     }
 
@@ -179,6 +186,7 @@ impl SchedulerConfig {
             fence_margin_ms: DEFAULT_FENCE_MARGIN_MS,
             telemetry_interval_ms: DEFAULT_TELEMETRY_INTERVAL_MS,
             max_connections: DEFAULT_MAX_CONNECTIONS,
+            batch_room_shards: 1,
         }
     }
 
@@ -193,6 +201,7 @@ impl SchedulerConfig {
             fence_margin_ms: DEFAULT_FENCE_MARGIN_MS,
             telemetry_interval_ms: DEFAULT_TELEMETRY_INTERVAL_MS,
             max_connections: DEFAULT_MAX_CONNECTIONS,
+            batch_room_shards: 1,
         }
     }
 
@@ -472,6 +481,7 @@ struct TrackedJob {
     retry_after: Option<Instant>,
     consecutive_failures: u32,
     active_placement: Option<ActivePlacement>,
+    batch_promote_at: Option<Instant>,
 }
 
 struct DispatchItem {
@@ -516,6 +526,9 @@ struct SchedulerState {
     refused_jobs: HashMap<JobId, (u64, RefusalKind)>,
     refused_job_order: VecDeque<JobId>,
     pending_queue: VecDeque<JobId>,
+    batch_backlog: BatchBacklog,
+    batch_room_shards: u16,
+    batch_fill_after: Option<Instant>,
     pending_cancels: HashMap<RpcWaiterKey, PendingCancel>,
     pending_drains: HashMap<RpcWaiterKey, Arc<ReplySlot<DrainResponse>>>,
     pending_terminates: HashMap<RpcWaiterKey, Arc<ReplySlot<TerminateResponse>>>,
@@ -535,6 +548,9 @@ impl SchedulerState {
             refused_jobs: HashMap::new(),
             refused_job_order: VecDeque::new(),
             pending_queue: VecDeque::new(),
+            batch_backlog: BatchBacklog::new(),
+            batch_room_shards: 1,
+            batch_fill_after: None,
             pending_cancels: HashMap::new(),
             pending_drains: HashMap::new(),
             pending_terminates: HashMap::new(),
@@ -579,23 +595,92 @@ impl SchedulerState {
     }
 
     fn enqueue_pending_back(&mut self, job_id: JobId) {
-        if let Some(job) = self.jobs.get_mut(&job_id)
-            && job.phase == JobPhase::Pending
-            && !job.queued
-        {
-            job.queued = true;
-            self.pending_queue.push_back(job_id);
-        }
+        self.enqueue_pending(job_id, false);
     }
 
     fn enqueue_pending_front(&mut self, job_id: JobId) {
-        if let Some(job) = self.jobs.get_mut(&job_id)
-            && job.phase == JobPhase::Pending
-            && !job.queued
-        {
-            job.queued = true;
-            self.pending_queue.push_front(job_id);
+        self.enqueue_pending(job_id, true);
+    }
+
+    fn enqueue_pending(&mut self, job_id: JobId, front: bool) {
+        let Some(job) = self.jobs.get_mut(&job_id) else {
+            return;
+        };
+        if job.phase != JobPhase::Pending || job.queued {
+            return;
         }
+        job.queued = true;
+        match job.batch_promote_at {
+            Some(at) => {
+                self.batch_backlog.insert(at, job_id);
+            }
+            None if front => self.pending_queue.push_front(job_id),
+            None => self.pending_queue.push_back(job_id),
+        }
+    }
+
+    fn candidate(&self, job_id: JobId, job: &TrackedJob) -> Option<CandidateJob> {
+        let mut excluded: Vec<WorkerId> = job.excluded_workers.iter().copied().collect();
+        // A worker whose session predates `SpawnSource::Bare` cannot be sent one.
+        if job.request.runtime == JobRuntime::Bare {
+            excluded.extend(
+                self.workers
+                    .values()
+                    .filter(|w| w.outbound.protocol_version() < SPAWN_BARE_PROTOCOL_VERSION)
+                    .map(|w| w.worker_id),
+            );
+        }
+        CandidateJob::new(job_id, job, excluded)
+    }
+
+    fn promote_due_batch_jobs(&mut self, now: Instant) {
+        while let Some((at, job_id)) = self.batch_backlog.pop_due(now) {
+            if let Some(job) = self.jobs.get_mut(&job_id)
+                && job.phase == JobPhase::Pending
+                && job.batch_promote_at == Some(at)
+            {
+                job.batch_promote_at = None;
+                self.pending_queue.push_back(job_id);
+            }
+        }
+    }
+
+    fn batch_fill_due(&self, now: Instant) -> bool {
+        !self.batch_backlog.is_empty() && self.batch_fill_after.is_none_or(|at| now >= at)
+    }
+
+    /// One window of waiting batch jobs, cut to this shard's share of the fleet's room above
+    /// [`crate::BATCH_FLEET_HEADROOM_PERCENT`].
+    fn batch_fill_candidates(&mut self, now: Instant) -> Vec<CandidateJob> {
+        let mut room = FleetRoom::measure(
+            &self.worker_table,
+            &self.reservations,
+            self.batch_room_shards,
+        );
+        if room == FleetRoom::default() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for (at, job_id) in self.batch_backlog.window(MAX_SPAWN_BATCH_ITEMS) {
+            let Some(job) = self.jobs.get(&job_id) else {
+                self.batch_backlog.remove(at, job_id);
+                continue;
+            };
+            if job.phase != JobPhase::Pending || job.batch_promote_at != Some(at) {
+                self.batch_backlog.remove(at, job_id);
+                continue;
+            }
+            if job.retry_after.is_some_and(|r| now < r) {
+                continue;
+            }
+            let Some(cand) = self.candidate(job_id, job) else {
+                continue;
+            };
+            if room.take(job.request.cpu_millis, job.request.memory_mib) {
+                out.push(cand);
+            }
+        }
+        out
     }
 
     /// Release an unreflected shard reservation from `worker_id` regardless of whether
@@ -673,6 +758,8 @@ impl SchedulerState {
     /// Walk `pending_queue` once in bounded Wasm batches (`<= MAX_SPAWN_BATCH_ITEMS`),
     /// run the active WebAssembly plugin (with Repo Rule 6 built-in stage validation &
     /// deterministic fallback), record watermarked shard reservations, and prepare dispatches.
+    /// Batch jobs due at `now` join the queue first; when nothing else is left waiting, one
+    /// window of waiting batch jobs is offered within the fleet's room.
     ///
     /// Returns `(dispatches, earliest_retry_after)`. Jobs waiting for workers or in
     /// backoff stay in `pending_queue` without head-of-line blocking later jobs.
@@ -682,19 +769,10 @@ impl SchedulerState {
         unsupported_kind_refusals: &AtomicU64,
         now: Instant,
     ) -> (Vec<DispatchItem>, Option<Instant>) {
+        self.promote_due_batch_jobs(now);
         let queue_len = self.pending_queue.len();
-        if queue_len == 0 || self.workers.is_empty() {
+        if (queue_len == 0 && self.batch_backlog.is_empty()) || self.workers.is_empty() {
             return (Vec::new(), None);
-        }
-
-        struct CandidateJob {
-            job_id: JobId,
-            request: JobCreateRequest,
-            next_attempt: u32,
-            following_attempt: u32,
-            next_epoch: PlacementEpoch,
-            following_epoch: u64,
-            batch_req: BatchPlacementRequest,
         }
 
         let mut ready_jobs: Vec<CandidateJob> = Vec::with_capacity(queue_len);
@@ -704,29 +782,20 @@ impl SchedulerState {
             let Some(job_id) = self.pending_queue.pop_front() else {
                 break;
             };
-            let Some((request, mut excluded, retry_after, next_attempt, next_epoch)) =
-                self.jobs.get(&job_id).and_then(|j| {
-                    if j.phase == JobPhase::Pending {
-                        Some((
-                            j.request,
-                            j.excluded_workers.iter().copied().collect::<Vec<_>>(),
-                            j.retry_after,
-                            j.next_attempt,
-                            j.next_epoch,
-                        ))
-                    } else {
-                        None
-                    }
-                })
+            let Some(job) = self
+                .jobs
+                .get(&job_id)
+                .filter(|j| j.phase == JobPhase::Pending)
             else {
                 if let Some(j) = self.jobs.get_mut(&job_id) {
                     j.queued = false;
                 }
                 continue;
             };
+            let (kind, retry_after) = (job.request.kind, job.retry_after);
 
             // Defense-in-depth exhaustive JobKind check before batch placement.
-            if let Err(unsupported) = validate_schedulable_kind(request.kind) {
+            if let Err(unsupported) = validate_schedulable_kind(kind) {
                 let create_log_index = self.jobs.remove(&job_id).map_or(0, |j| j.create_log_index);
                 if self.record_refused_job(
                     job_id,
@@ -752,38 +821,17 @@ impl SchedulerState {
                 continue;
             }
 
-            // A worker whose session predates `SpawnSource::Bare` cannot be sent one.
-            if request.runtime == JobRuntime::Bare {
-                excluded.extend(
-                    self.workers
-                        .values()
-                        .filter(|w| w.outbound.protocol_version() < SPAWN_BARE_PROTOCOL_VERSION)
-                        .map(|w| w.worker_id),
-                );
-            }
-
             // Refuse to wrap or saturate Attempt / PlacementEpoch counters.
-            let (Some(following_attempt), Some(following_epoch)) =
-                (next_attempt.checked_add(1), next_epoch.0.checked_add(1))
-            else {
+            let Some(cand) = self.candidate(job_id, job) else {
                 if let Some(j) = self.jobs.get_mut(&job_id) {
                     j.queued = false;
                 }
                 continue;
             };
-
-            ready_jobs.push(CandidateJob {
-                job_id,
-                request,
-                next_attempt,
-                following_attempt,
-                next_epoch,
-                following_epoch,
-                batch_req: BatchPlacementRequest::new(job_id, request).with_excluded(excluded),
-            });
+            ready_jobs.push(cand);
         }
 
-        if ready_jobs.is_empty() {
+        if ready_jobs.is_empty() && !self.batch_fill_due(now) {
             return (Vec::new(), earliest_retry);
         }
 
@@ -791,114 +839,184 @@ impl SchedulerState {
         self.worker_table.sync_soa_bytes();
 
         let mut dispatches = Vec::new();
-        let leader_term = self.leader_term;
-        let seed = self.placement_seed;
-
         for chunk in ready_jobs.chunks(MAX_SPAWN_BATCH_ITEMS) {
-            let batch_reqs: Vec<BatchPlacementRequest> =
-                chunk.iter().map(|c| c.batch_req.clone()).collect();
-            let result = plugin_host.place_batch(
-                &self.worker_table,
-                &self.reservations,
-                &batch_reqs,
-                seed,
+            self.place_candidates(
+                chunk,
+                plugin_host,
+                unsupported_kind_refusals,
                 now,
+                &mut dispatches,
             );
-
-            for (cand, decision) in chunk.iter().zip(result.decisions) {
-                let Some(worker_id) = decision.worker_id else {
-                    // Keep in queue for future worker joins or capacity releases without
-                    // stalling later items (e.g., Spot jobs behind a waiting on-demand job).
-                    self.pending_queue.push_back(cand.job_id);
-                    continue;
-                };
-
-                let Some((lease_term, worker_lease_expires_at, outbound)) = self
-                    .workers
-                    .get(&worker_id)
-                    .map(|w| (w.lease_term, w.lease_expires_at, Arc::clone(&w.outbound)))
-                else {
-                    self.pending_queue.push_back(cand.job_id);
-                    continue;
-                };
-
-                let attempt = Attempt(cand.next_attempt);
-                let epoch = cand.next_epoch;
-                // Construct and validate SpawnItem BEFORE recording any worker reservation
-                // or mutating job state so unsupported JobKinds never reserve capacity.
-                let spawn_item = match build_spawn_item(cand.job_id, &cand.request, attempt, epoch)
-                {
-                    Ok(item) => item,
-                    Err(unsupported) => {
-                        let create_log_index = self
-                            .jobs
-                            .remove(&cand.job_id)
-                            .map_or(0, |j| j.create_log_index);
-                        if self.record_refused_job(
-                            cand.job_id,
-                            create_log_index,
-                            RefusalKind::UnsupportedJobKind(unsupported.kind),
-                        ) {
-                            let count = unsupported_kind_refusals
-                                .fetch_add(1, Ordering::Relaxed)
-                                .saturating_add(1);
-                            eprintln!(
-                                "rvisor-infra-scheduler: refusing job {}:{} in dispatch build: {unsupported} (total_refusals={count})",
-                                cand.job_id.shard, cand.job_id.sequence
-                            );
-                        }
-                        continue;
-                    }
-                };
-
-                let limits = JobLimits {
-                    cpu_millis: cand.request.cpu_millis,
-                    memory_mib: cand.request.memory_mib,
-                };
-                let res_seq = self.reservations.record(
-                    worker_id,
-                    cand.job_id,
-                    limits.cpu_millis,
-                    limits.memory_mib,
-                );
-
-                let job = self.jobs.get_mut(&cand.job_id).expect("tracked job exists");
-                job.next_attempt = cand.following_attempt;
-                job.next_epoch = PlacementEpoch(cand.following_epoch);
-                job.queued = false;
-                job.retry_after = None;
-                job.phase = JobPhase::Placed;
-                job.active_placement = Some(ActivePlacement {
-                    worker_id,
-                    lease_term,
-                    worker_lease_expires_at,
-                    leader_term,
-                    attempt,
-                    epoch,
-                    reserved: true,
-                    reservation_seq: Some(res_seq),
-                    committing: true,
-                    admitted: false,
-                    ready: false,
-                    control_endpoint: None,
-                });
-
-                let placement_record =
-                    PlacementRecord::assigned(cand.job_id, worker_id, attempt, epoch, 0, 0);
-
-                dispatches.push(DispatchItem {
-                    job_id: cand.job_id,
-                    worker_id,
-                    lease_term,
-                    leader_term,
-                    outbound,
-                    placement_record,
-                    spawn_item,
-                });
+        }
+        // Batch fill runs after the ordinary pass has offered every ready job, and only when that
+        // pass dispatched nothing, so it takes nothing a waiting job could have used this pass.
+        if dispatches.is_empty() && self.batch_fill_due(now) {
+            let fill = self.batch_fill_candidates(now);
+            self.place_candidates(
+                &fill,
+                plugin_host,
+                unsupported_kind_refusals,
+                now,
+                &mut dispatches,
+            );
+            if dispatches.is_empty() {
+                self.batch_fill_after = Some(now + BATCH_FILL_BACKOFF);
+            } else {
+                self.batch_fill_after = None;
+                self.batch_backlog.rewind();
             }
         }
 
         (dispatches, earliest_retry)
+    }
+
+    fn place_candidates(
+        &mut self,
+        chunk: &[CandidateJob],
+        plugin_host: &PluginHost,
+        unsupported_kind_refusals: &AtomicU64,
+        now: Instant,
+        dispatches: &mut Vec<DispatchItem>,
+    ) {
+        if chunk.is_empty() {
+            return;
+        }
+        let leader_term = self.leader_term;
+        let batch_reqs: Vec<BatchPlacementRequest> =
+            chunk.iter().map(|c| c.batch_req.clone()).collect();
+        let result = plugin_host.place_batch(
+            &self.worker_table,
+            &self.reservations,
+            &batch_reqs,
+            self.placement_seed,
+            now,
+        );
+
+        for (cand, decision) in chunk.iter().zip(result.decisions) {
+            let target = decision.worker_id.and_then(|worker_id| {
+                self.workers.get(&worker_id).map(|w| {
+                    (
+                        worker_id,
+                        w.lease_term,
+                        w.lease_expires_at,
+                        Arc::clone(&w.outbound),
+                    )
+                })
+            });
+            let Some((worker_id, lease_term, worker_lease_expires_at, outbound)) = target else {
+                // Keep in queue for future worker joins or capacity releases without
+                // stalling later items (e.g., Spot jobs behind a waiting on-demand job).
+                // A waiting batch job stays in the backlog instead.
+                if self
+                    .jobs
+                    .get(&cand.job_id)
+                    .is_some_and(|j| j.batch_promote_at.is_none())
+                {
+                    self.pending_queue.push_back(cand.job_id);
+                }
+                continue;
+            };
+
+            let attempt = Attempt(cand.next_attempt);
+            let epoch = cand.next_epoch;
+            // Construct and validate SpawnItem BEFORE recording any worker reservation
+            // or mutating job state so unsupported JobKinds never reserve capacity.
+            let spawn_item = match build_spawn_item(cand.job_id, &cand.request, attempt, epoch) {
+                Ok(item) => item,
+                Err(unsupported) => {
+                    let create_log_index = self
+                        .jobs
+                        .remove(&cand.job_id)
+                        .map_or(0, |j| j.create_log_index);
+                    if self.record_refused_job(
+                        cand.job_id,
+                        create_log_index,
+                        RefusalKind::UnsupportedJobKind(unsupported.kind),
+                    ) {
+                        let count = unsupported_kind_refusals
+                            .fetch_add(1, Ordering::Relaxed)
+                            .saturating_add(1);
+                        eprintln!(
+                            "rvisor-infra-scheduler: refusing job {}:{} in dispatch build: {unsupported} (total_refusals={count})",
+                            cand.job_id.shard, cand.job_id.sequence
+                        );
+                    }
+                    continue;
+                }
+            };
+
+            let limits = JobLimits {
+                cpu_millis: cand.request.cpu_millis,
+                memory_mib: cand.request.memory_mib,
+            };
+            let res_seq = self.reservations.record(
+                worker_id,
+                cand.job_id,
+                limits.cpu_millis,
+                limits.memory_mib,
+            );
+
+            let job = self.jobs.get_mut(&cand.job_id).expect("tracked job exists");
+            if let Some(at) = job.batch_promote_at {
+                self.batch_backlog.remove(at, cand.job_id);
+            }
+            job.next_attempt = cand.following_attempt;
+            job.next_epoch = PlacementEpoch(cand.following_epoch);
+            job.queued = false;
+            job.retry_after = None;
+            job.phase = JobPhase::Placed;
+            job.active_placement = Some(ActivePlacement {
+                worker_id,
+                lease_term,
+                worker_lease_expires_at,
+                leader_term,
+                attempt,
+                epoch,
+                reserved: true,
+                reservation_seq: Some(res_seq),
+                committing: true,
+                admitted: false,
+                ready: false,
+                control_endpoint: None,
+            });
+
+            let placement_record =
+                PlacementRecord::assigned(cand.job_id, worker_id, attempt, epoch, 0, 0);
+
+            dispatches.push(DispatchItem {
+                job_id: cand.job_id,
+                worker_id,
+                lease_term,
+                leader_term,
+                outbound,
+                placement_record,
+                spawn_item,
+            });
+        }
+    }
+}
+
+struct CandidateJob {
+    job_id: JobId,
+    request: JobCreateRequest,
+    next_attempt: u32,
+    following_attempt: u32,
+    next_epoch: PlacementEpoch,
+    following_epoch: u64,
+    batch_req: BatchPlacementRequest,
+}
+
+impl CandidateJob {
+    fn new(job_id: JobId, job: &TrackedJob, excluded: Vec<WorkerId>) -> Option<Self> {
+        Some(Self {
+            job_id,
+            request: job.request,
+            next_attempt: job.next_attempt,
+            following_attempt: job.next_attempt.checked_add(1)?,
+            next_epoch: job.next_epoch,
+            following_epoch: job.next_epoch.0.checked_add(1)?,
+            batch_req: BatchPlacementRequest::new(job_id, job.request).with_excluded(excluded),
+        })
     }
 }
 
@@ -1463,7 +1581,10 @@ impl SchedulerServer {
             max_connections: config.max_connections,
             log: log_handle,
             plugin_host,
-            state: Mutex::new(SchedulerState::new(shard_id, initial_leader_term)),
+            state: Mutex::new(SchedulerState {
+                batch_room_shards: config.batch_room_shards.max(1),
+                ..SchedulerState::new(shard_id, initial_leader_term)
+            }),
             placement_cv: Condvar::new(),
             commit_cv: Condvar::new(),
             stop: AtomicBool::new(false),
@@ -1575,6 +1696,20 @@ impl SchedulerServer {
             seed,
             now,
         )
+    }
+
+    /// Batch jobs waiting for room, with their wall-clock start deadlines from the create record.
+    pub fn deferred_batch_jobs(&self) -> Vec<(JobId, u64)> {
+        let state = self.shared.lock_state();
+        state
+            .batch_backlog
+            .iter()
+            .filter_map(|(at, job_id)| {
+                let job = state.jobs.get(&job_id)?;
+                (job.phase == JobPhase::Pending && job.batch_promote_at == Some(at))
+                    .then_some((job_id, job.request.batch_start_deadline_unix_ms))
+            })
+            .collect()
     }
 
     /// Record an unreflected pending placement reservation against `worker_id`,
@@ -3147,6 +3282,7 @@ fn run_log_poller(shared: Arc<SchedulerShared>) {
                         state.leader_term = batch.leader_term;
                         woke = true;
                     }
+                    let (now, now_unix_ms) = (Instant::now(), unix_now_ms());
                     for item in batch.items {
                         let should_insert = match state.jobs.get(&item.job_id) {
                             Some(existing) => item.log_index > existing.create_log_index,
@@ -3179,6 +3315,14 @@ fn run_log_poller(shared: Arc<SchedulerShared>) {
                         match item.request.kind {
                             JobKind::Sandbox => {
                                 stage_trace::emit("sched_seen", item.job_id);
+                                let batch_promote_at = match item.request.flags.tier() {
+                                    Ok(JobTier::Batch) => Some(batch_promote_at(
+                                        item.request.batch_start_deadline_unix_ms,
+                                        now_unix_ms,
+                                        now,
+                                    )),
+                                    Ok(JobTier::OnDemand | JobTier::Spot) | Err(_) => None,
+                                };
                                 state.refused_jobs.remove(&item.job_id);
                                 state.jobs.insert(
                                     item.job_id,
@@ -3193,6 +3337,7 @@ fn run_log_poller(shared: Arc<SchedulerShared>) {
                                         retry_after: None,
                                         consecutive_failures: 0,
                                         active_placement: None,
+                                        batch_promote_at,
                                     },
                                 );
                                 state.enqueue_pending_back(item.job_id);
@@ -3256,7 +3401,7 @@ fn run_placement_loop(shared: Arc<SchedulerShared>) {
                 if !dispatches.is_empty() {
                     break dispatches;
                 }
-                let wait = if let Some(retry_at) = earliest_retry {
+                let mut wait = if let Some(retry_at) = earliest_retry {
                     retry_at
                         .saturating_duration_since(now)
                         .clamp(Duration::from_millis(1), Duration::from_millis(200))
@@ -3265,6 +3410,12 @@ fn run_placement_loop(shared: Arc<SchedulerShared>) {
                 } else {
                     Duration::from_millis(50)
                 };
+                if let Some(at) = state.batch_backlog.next_promotion() {
+                    wait = wait.min(
+                        at.saturating_duration_since(now)
+                            .max(Duration::from_millis(1)),
+                    );
+                }
                 let (next, _) = shared
                     .placement_cv
                     .wait_timeout(state, wait)
@@ -3318,7 +3469,14 @@ pub fn build_spawn_item(
             memory_mib: req.memory_mib,
         },
         deadline_unix_ms: req.deadline_unix_ms,
+        tenant_id: req.tenant_id,
     })
+}
+
+fn unix_now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
 fn bind_tcp_fast(addr: &str) -> io::Result<TcpListener> {
@@ -3371,6 +3529,17 @@ mod tests {
             job_id: JobId::ZERO,
             batch_start_deadline_unix_ms: 0,
         }
+    }
+
+    #[test]
+    fn build_spawn_item_carries_the_create_requests_tenant() {
+        let req = JobCreateRequest {
+            tenant_id: 0x7E57,
+            ..sample_create_request(JobKind::Sandbox)
+        };
+        let item = build_spawn_item(JobId::new(0, 1), &req, Attempt(1), PlacementEpoch(1))
+            .expect("sandbox spawn item");
+        assert_eq!(item.tenant_id, 0x7E57);
     }
 
     #[test]

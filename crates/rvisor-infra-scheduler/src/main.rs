@@ -12,6 +12,7 @@
 //!                        [--fence-margin-ms <ms>]
 //!                        [--shard-id <u16>]
 //!                        [--leader-term <u64>]
+//!                        [--batch-room-shards <u16>]
 //! ```
 
 use std::env;
@@ -37,12 +38,13 @@ struct CliArgs {
     fence_margin_ms: u64,
     shard_id: ShardId,
     leader_term: LeaderTerm,
+    batch_room_shards: u16,
 }
 
 fn usage() -> &'static str {
     "Usage: rvisor-infra-scheduler --listen <host:port> [--state-dir <dir>] [--log <host:port>] \
      [--addr-file <path>] [--lease-duration-ms <ms>] [--fence-margin-ms <ms>] \
-     [--shard-id <u16>] [--leader-term <u64>]"
+     [--shard-id <u16>] [--leader-term <u64>] [--batch-room-shards <u16>]"
 }
 
 fn parse_args() -> Result<CliArgs, String> {
@@ -55,6 +57,7 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut fence_margin_ms = DEFAULT_FENCE_MARGIN_MS;
     let mut shard_id: ShardId = 0;
     let mut leader_term = LeaderTerm(1);
+    let mut batch_room_shards: u16 = 1;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -119,6 +122,15 @@ fn parse_args() -> Result<CliArgs, String> {
                     .map_err(|e| format!("invalid --leader-term '{raw}': {e}"))?;
                 leader_term = LeaderTerm(term);
             }
+            "--batch-room-shards" => {
+                let raw = args
+                    .next()
+                    .ok_or_else(|| "--batch-room-shards requires a <u16> value".to_string())?;
+                batch_room_shards =
+                    raw.parse::<u16>().ok().filter(|&n| n > 0).ok_or_else(|| {
+                        format!("invalid --batch-room-shards '{raw}': want 1..=65535")
+                    })?;
+            }
             other => {
                 return Err(format!("unknown argument: '{other}'\n{}", usage()));
             }
@@ -150,6 +162,7 @@ fn parse_args() -> Result<CliArgs, String> {
         fence_margin_ms,
         shard_id,
         leader_term,
+        batch_room_shards,
     })
 }
 
@@ -199,6 +212,7 @@ fn run() -> Result<(), String> {
         fence_margin_ms: cli.fence_margin_ms,
         telemetry_interval_ms: DEFAULT_TELEMETRY_INTERVAL_MS,
         max_connections: DEFAULT_MAX_CONNECTIONS,
+        batch_room_shards: cli.batch_room_shards,
     };
 
     let server =
