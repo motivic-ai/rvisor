@@ -18,6 +18,7 @@ mod backend;
 pub mod directory;
 mod http;
 mod json;
+pub mod membership_bridge;
 pub mod router;
 mod routes;
 mod routes_m5;
@@ -40,6 +41,10 @@ pub use directory::{
     IngressRouteRecord, IngressTarget, IngressTlsMode, PLATFORM_WILDCARD_CERT_ID,
     PLATFORM_WILDCARD_TENANT_ID, PrivateKeyBytes, ReplicaEndpoint, ReplicaState,
     TenantAliasDirectory,
+};
+pub use membership_bridge::{
+    MembershipApiBridge, MembershipApiBridgeConfig, MembershipApiError, MembershipWorkerView,
+    ShardEndpointConfig,
 };
 pub use router::{
     BatchMetrics, DEFAULT_BATCH_WINDOW, DEFAULT_LEADER_RETRY_BACKOFF, DEFAULT_MAX_BATCH_SIZE,
@@ -83,6 +88,8 @@ pub struct ApiConfig {
     pub ingress: IngressDirectory,
     /// Certificate & private key source keyed by `(tenant_id, cert_id)` (Issue #105).
     pub certs: CertificateKeySource,
+    /// Optional live C0 membership bridge for replicated worker listing and shard discovery.
+    pub membership: Option<MembershipApiBridge>,
     /// Hard cap on concurrently serviced HTTP client connections.
     pub max_connections: usize,
     /// Overall per-request read deadline covering headers + body (prevents slowloris stalls).
@@ -107,6 +114,7 @@ impl fmt::Debug for ApiConfig {
             .field("aliases", &self.aliases)
             .field("ingress", &self.ingress)
             .field("certs", &self.certs)
+            .field("membership", &self.membership)
             .field("max_connections", &self.max_connections)
             .field("request_read_timeout", &self.request_read_timeout)
             .field("log_rpc_timeout", &self.log_rpc_timeout)
@@ -128,6 +136,7 @@ impl ApiConfig {
             aliases: TenantAliasDirectory::new(),
             ingress: IngressDirectory::default(),
             certs: CertificateKeySource::new(),
+            membership: None,
             max_connections: DEFAULT_MAX_CONNECTIONS,
             request_read_timeout: http::DEFAULT_REQUEST_READ_TIMEOUT,
             log_rpc_timeout: DEFAULT_LOG_RPC_TIMEOUT,
@@ -164,6 +173,12 @@ impl ApiConfig {
     /// Supply a pre-populated [`CertificateKeySource`].
     pub fn with_certs(mut self, certs: CertificateKeySource) -> Self {
         self.certs = certs;
+        self
+    }
+
+    /// Attach a live [`MembershipApiBridge`] so worker listing endpoints serve live C0 state.
+    pub fn with_membership(mut self, membership: MembershipApiBridge) -> Self {
+        self.membership = Some(membership);
         self
     }
 
@@ -262,6 +277,7 @@ impl ApiServer {
             aliases: config.aliases,
             ingress: config.ingress,
             certs: config.certs,
+            membership: config.membership,
             worker_rpc_timeout: config.worker_rpc_timeout,
             terminate_wait_timeout: config.terminate_wait_timeout,
             default_wait_timeout_ms: config.default_wait_timeout_ms,

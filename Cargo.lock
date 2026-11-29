@@ -864,6 +864,7 @@ dependencies = [
 name = "rvisor-infra-autoscaler"
 version = "0.1.0"
 dependencies = [
+ "rvisor-infra-log",
  "rvisor-infra-membership",
  "rvisor-infra-scheduler",
  "rvisor-protocol",
@@ -929,6 +930,7 @@ version = "0.1.0"
 dependencies = [
  "rvisor-blob",
  "rvisor-infra-log",
+ "rvisor-lease",
  "rvisor-protocol",
  "rvisor-ring",
  "rvisor-warden-volume",

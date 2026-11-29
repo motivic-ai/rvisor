@@ -133,15 +133,22 @@ fn accept_with_timeout(listener: &TcpListener, timeout: Duration) -> TcpStream {
 }
 
 fn read_worker_frame(stream: &mut TcpStream) -> (FrameHeader, WorkerMessage) {
-    let mut hdr_buf = [0u8; FrameHeader::WIRE_LEN];
-    stream.read_exact(&mut hdr_buf).expect("read frame header");
-    let hdr = FrameHeader::decode(&hdr_buf).expect("decode frame header");
-    let mut full = Vec::with_capacity(FrameHeader::WIRE_LEN + hdr.payload_len as usize);
-    full.extend_from_slice(&hdr_buf);
-    let mut payload = vec![0u8; hdr.payload_len as usize];
-    stream.read_exact(&mut payload).expect("read frame payload");
-    full.extend_from_slice(&payload);
-    WorkerMessage::decode_frame(&full).expect("decode WorkerMessage")
+    loop {
+        let mut hdr_buf = [0u8; FrameHeader::WIRE_LEN];
+        stream.read_exact(&mut hdr_buf).expect("read frame header");
+        let hdr = FrameHeader::decode(&hdr_buf).expect("decode frame header");
+        let mut full = Vec::with_capacity(FrameHeader::WIRE_LEN + hdr.payload_len as usize);
+        full.extend_from_slice(&hdr_buf);
+        let mut payload = vec![0u8; hdr.payload_len as usize];
+        stream.read_exact(&mut payload).expect("read frame payload");
+        full.extend_from_slice(&payload);
+        let (hdr, msg) = WorkerMessage::decode_frame(&full).expect("decode WorkerMessage");
+        // Ignore periodic v2 TelemetryBatch heartbeats in the N4 mock control plane.
+        if matches!(msg, WorkerMessage::TelemetryBatch(_)) {
+            continue;
+        }
+        return (hdr, msg);
+    }
 }
 
 fn write_worker_msg(stream: &mut TcpStream, msg: &WorkerMessage, corr: u64) {

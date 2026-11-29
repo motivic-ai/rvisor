@@ -20,6 +20,10 @@ from .transport import HttpTransport, RawHttpResponse
 from .types import (
     CreateMode,
     ExecResult,
+    FrontendQuotasResponse,
+    FrontendSandboxResponse,
+    FrontendSandboxesResponse,
+    FrontendWorkersResponse,
     HealthStatus,
     JobTier,
     PreemptionOutcome,
@@ -471,6 +475,52 @@ class Client:
             idempotent=True,
         )
         return self._parse_sandbox_response(resp)
+
+    def frontend_sandboxes(self) -> FrontendSandboxesResponse:
+        """Read-only JSON display summary of sandboxes (`GET /v1/frontend/sandboxes`)."""
+        resp = self._request("GET", "/v1/frontend/sandboxes")
+        parsed = self._try_parse_json(resp)
+        if not isinstance(parsed, dict):
+            raise TransportError("expected JSON object from GET /v1/frontend/sandboxes")
+        return FrontendSandboxesResponse.from_dict(parsed)
+
+    def frontend_sandbox(self, job_id: str) -> FrontendSandboxResponse:
+        """Read-only JSON display view of one sandbox (`GET /v1/frontend/sandboxes/<id>`)."""
+        jid = validate_job_id(job_id)
+        resp = self._request("GET", f"/v1/frontend/sandboxes/{jid}")
+        parsed = self._try_parse_json(resp)
+        if not isinstance(parsed, dict):
+            raise TransportError("expected JSON object from GET /v1/frontend/sandboxes/<id>")
+        return FrontendSandboxResponse.from_dict(parsed)
+
+    def frontend_workers(self) -> FrontendWorkersResponse:
+        """Read-only JSON display summary of workers (`GET /v1/frontend/workers`)."""
+        resp = self._request("GET", "/v1/frontend/workers")
+        parsed = self._try_parse_json(resp)
+        if not isinstance(parsed, dict):
+            raise TransportError("expected JSON object from GET /v1/frontend/workers")
+        return FrontendWorkersResponse.from_dict(parsed)
+
+    def frontend_quotas(self, *, tenant_id: int | None = None) -> FrontendQuotasResponse:
+        """Read-only JSON display of tenant quotas (`GET /v1/frontend/quotas`)."""
+        if tenant_id is not None:
+            if (
+                not isinstance(tenant_id, int)
+                or isinstance(tenant_id, bool)
+                or tenant_id < 0
+                or tenant_id > 0xFFFF_FFFF_FFFF_FFFF
+            ):
+                raise ValueError(
+                    f"tenant_id must be a u64 integer (0..2^64-1), got {tenant_id!r}"
+                )
+            path = f"/v1/frontend/quotas?tenant_id={tenant_id}"
+        else:
+            path = "/v1/frontend/quotas"
+        resp = self._request("GET", path)
+        parsed = self._try_parse_json(resp)
+        if not isinstance(parsed, dict):
+            raise TransportError("expected JSON object from GET /v1/frontend/quotas")
+        return FrontendQuotasResponse.from_dict(parsed)
 
     @classmethod
     def _parse_sandbox_response(cls, resp: RawHttpResponse) -> SandboxInfo:
