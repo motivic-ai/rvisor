@@ -202,6 +202,8 @@ mod linux_x86_64 {
         snd_mss: u64,
         a_retrans: u64,
         peer_retrans: Option<u64>,
+        /// Segments each stack's PAWS check dropped: `(guest, peer)`.
+        paws_drops: Option<(u64, u64)>,
         shm_rx_drops: u64,
         udp_rcvbuf_drops: Option<u64>,
     }
@@ -275,6 +277,7 @@ mod linux_x86_64 {
             snd_mss,
             a_retrans: retrans,
             peer_retrans: None,
+            paws_drops: None,
             shm_rx_drops: 0,
             udp_rcvbuf_drops: None,
         }
@@ -3093,6 +3096,7 @@ pub extern "C" fn main(argc: c_int, argv: *const *const u8) -> c_int {
 
         let mut sample = parse_guest_result(&stdout, "external");
         sample.peer_retrans = Some(peer_retrans);
+        sample.paws_drops = Some(paws_drops(&guest_net, &peer_stack));
         sample
     }
 
@@ -3244,6 +3248,7 @@ pub extern "C" fn main(argc: c_int, argv: *const *const u8) -> c_int {
 
         let mut sample = parse_guest_result(&stdout, "external");
         sample.peer_retrans = Some(peer_retrans);
+        sample.paws_drops = Some(paws_drops(&guest_net, &peer_stack));
         sample.shm_rx_drops = shm_rx_drops;
         sample
     }
@@ -3458,6 +3463,7 @@ pub extern "C" fn main(argc: c_int, argv: *const *const u8) -> c_int {
 
         let mut sample = parse_guest_result(&stdout, "external");
         sample.peer_retrans = Some(peer_retrans);
+        sample.paws_drops = Some(paws_drops(&guest_net, &peer_stack));
         sample.shm_rx_drops = shm_rx_drops;
         sample.udp_rcvbuf_drops = udp_drops;
         sample
@@ -3474,11 +3480,21 @@ pub extern "C" fn main(argc: c_int, argv: *const *const u8) -> c_int {
         );
     }
 
+    fn paws_drops(guest_net: &NetSubsystem, peer_stack: &NetStack) -> (u64, u64) {
+        (
+            guest_net.stack().tcp_engine().paws_drops(),
+            peer_stack.tcp_engine().paws_drops(),
+        )
+    }
+
     fn print_w2_trial_line(trial: usize, label: &str, s: &BenchSample, extra: &str) {
-        let retrans_str = match s.peer_retrans {
+        let mut retrans_str = match s.peer_retrans {
             Some(pr) => format!("retrans={}/{pr}", s.a_retrans),
             None => format!("retrans={}/-", s.a_retrans),
         };
+        if let Some((guest, peer)) = s.paws_drops {
+            retrans_str.push_str(&format!(" paws={guest}/{peer}"));
+        }
         println!(
             "  trial {trial} | {label:<56} | rtt p50={:8.2} us p99={:8.2} us avg={:8.2} us | bulk={:8.1} Mbps ({:6.1} MiB/s, {:7.2} ms) | mss={:5} {retrans_str}{extra}",
             s.rtt_p50_us,
