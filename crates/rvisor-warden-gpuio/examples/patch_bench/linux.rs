@@ -13,7 +13,9 @@ use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::Instant;
 
-use rvisor_warden_gpuio::{BrokerClient, BrokerConfig, BrokerFd, BrokerServer, IoctlExecutor};
+use rvisor_warden_gpuio::{
+    BrokerClient, BrokerConfig, BrokerError, BrokerFd, BrokerServer, IoctlExecutor, IoctlPatch,
+};
 
 const ENV_BROKER: &str = "RVISOR_PATCH_BENCH_BROKER";
 const PAYLOADS: &[usize] = &[64, 16 * 1024];
@@ -23,21 +25,44 @@ const WARMUP: usize = 500;
 const XOR: u64 = 0x5A5A_A5A5_1234_5678;
 
 const REQ_PLAIN: u64 = 1;
+const REQ_FD: u64 = 2;
+const REQ_FD_PTR: u64 = 3;
+const FD_OFFSET: usize = 8;
+const PTR_OFFSET: usize = 16;
+const NESTED_OFFSET: usize = 32;
 
 struct BenchExecutor;
 
 impl IoctlExecutor for BenchExecutor {
     unsafe fn execute(
         &self,
-        _raw_fd: RawFd,
-        _request: u64,
+        raw_fd: RawFd,
+        request: u64,
         arg: *mut libc::c_void,
         arena_len: u32,
     ) -> rvisor_warden_gpuio::Result<i32> {
+        let p = arg.cast::<u8>();
+        // SAFETY: every benchmark block is at least 64 bytes; patched pointers were
+        // relocated by the broker into the same block.
+        let seen_fd = unsafe {
+            match request {
+                REQ_FD => p.add(FD_OFFSET).cast::<i32>().read_unaligned(),
+                REQ_FD_PTR => {
+                    let nested = p.add(PTR_OFFSET).cast::<u64>().read_unaligned() as *const u8;
+                    nested.add(16).cast::<i32>().read_unaligned()
+                }
+                _ => raw_fd,
+            }
+        };
+        if seen_fd != raw_fd {
+            return Err(BrokerError::from_errno(libc::EBADF, "bench patch check"));
+        }
         if arena_len >= 8 {
-            let p = arg.cast::<u64>();
             // SAFETY: the broker guarantees `arg` covers `arena_len >= 8` bytes.
-            unsafe { p.write_unaligned(p.read_unaligned() ^ XOR) };
+            unsafe {
+                p.cast::<u64>()
+                    .write_unaligned(p.cast::<u64>().read_unaligned() ^ XOR)
+            };
         }
         Ok(0)
     }
@@ -46,16 +71,28 @@ impl IoctlExecutor for BenchExecutor {
 #[derive(Copy, Clone)]
 enum Mode {
     RingPlain,
+    RingFd,
+    RingFdPtr,
     UdsPlain,
+    UdsFd,
 }
 
 impl Mode {
-    const ALL: &[Self] = &[Self::RingPlain, Self::UdsPlain];
+    const ALL: &[Self] = &[
+        Self::RingPlain,
+        Self::RingFd,
+        Self::RingFdPtr,
+        Self::UdsPlain,
+        Self::UdsFd,
+    ];
 
     const fn name(self) -> &'static str {
         match self {
             Self::RingPlain => "ring_plain",
+            Self::RingFd => "ring_fd",
+            Self::RingFdPtr => "ring_fd_ptr",
             Self::UdsPlain => "uds_plain",
+            Self::UdsFd => "uds_fd",
         }
     }
 }
@@ -95,9 +132,24 @@ fn spawn_broker(socket: &PathBuf) -> BrokerChild {
 }
 
 fn one_ioctl(client: &BrokerClient, fd: BrokerFd, mode: Mode, off: u64, len: u32) {
+    let fd_patch = IoctlPatch::fd(FD_OFFSET, fd).expect("patch");
     let res = match mode {
         Mode::RingPlain => client.ioctl(fd, REQ_PLAIN, off, len),
+        Mode::RingFd => client.ioctl_patched(fd, REQ_FD, off, len, [fd_patch, IoctlPatch::NONE]),
+        Mode::RingFdPtr => client.ioctl_patched(
+            fd,
+            REQ_FD_PTR,
+            off,
+            len,
+            [
+                IoctlPatch::ptr(PTR_OFFSET).expect("patch"),
+                IoctlPatch::fd(NESTED_OFFSET + 16, fd).expect("patch"),
+            ],
+        ),
         Mode::UdsPlain => client.ioctl_via_uds(fd, REQ_PLAIN, off, len),
+        Mode::UdsFd => {
+            client.ioctl_patched_via_uds(fd, REQ_FD, off, len, [fd_patch, IoctlPatch::NONE])
+        }
     };
     assert_eq!(res.expect("ioctl").ret, 0);
 }
@@ -112,6 +164,8 @@ fn bench(client: &Arc<BrokerClient>, fd: BrokerFd, mode: Mode, payload: usize, c
             thread::spawn(move || {
                 let mut lease = client.arena().alloc(payload).expect("lease");
                 lease.write(0, &vec![0xA5u8; payload]).expect("stage");
+                let nested_va = lease.broker_va_at(NESTED_OFFSET).expect("nested va");
+                lease.write_u64(PTR_OFFSET, nested_va).expect("stage ptr");
                 let (off, len) = (lease.offset() as u64, payload as u32);
                 for _ in 0..WARMUP {
                     one_ioctl(&client, fd, mode, off, len);

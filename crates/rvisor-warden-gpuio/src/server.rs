@@ -18,6 +18,7 @@ use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Component, Path};
+use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
@@ -28,8 +29,8 @@ use crate::error::{BrokerError, Result};
 use crate::poll::PollMonitor;
 use crate::protocol::{
     AttachReply, AttachRole, BrokerFd, BrokerFdInfo, BrokerStateSnapshot, CommitReply, FdKind,
-    IoctlResult, Request, Response, TransientMapInfo, TransientMappingId, WardenRole,
-    negotiate_version,
+    IOCTL_FLAG_PATCHED, IoctlPatch, IoctlPatchKind, IoctlResult, MAX_IOCTL_PATCHES, Request,
+    Response, TransientMapInfo, TransientMappingId, WardenRole, negotiate_version,
 };
 use crate::ring::{IoctlJobRequest, IoctlRing};
 use crate::sys;
@@ -113,6 +114,39 @@ impl Drop for TransientMapping {
     fn drop(&mut self) {
         // SAFETY: `self.ptr` and `self.len` came from `sys::mmap_shared` and are unmapped once.
         let _ = unsafe { sys::munmap_region(self.ptr, self.len) };
+    }
+}
+
+/// Per-worker private buffer for patched ioctls: `cap` read-write bytes followed by a
+/// `PROT_NONE` guard page, so a driver reading past a relocated nested pointer faults with
+/// `EFAULT` instead of touching broker heap.
+struct PatchScratch {
+    ptr: *mut u8,
+    cap: usize,
+}
+
+impl PatchScratch {
+    fn new(max_len: u32) -> Result<Self> {
+        let page = sys::page_size();
+        let cap = (max_len as usize).div_ceil(page) * page;
+        Ok(Self {
+            ptr: sys::mmap_anon_guarded(cap)?,
+            cap,
+        })
+    }
+
+    /// Start of a `len`-byte block placed (64-byte aligned) as close to the guard page as possible.
+    fn block(&self, len: usize) -> *mut u8 {
+        let start = self.cap - len.next_multiple_of(64).min(self.cap);
+        // SAFETY: `start <= self.cap`, inside the mapping.
+        unsafe { self.ptr.add(start) }
+    }
+}
+
+impl Drop for PatchScratch {
+    fn drop(&mut self) {
+        // SAFETY: `ptr` maps `cap` bytes plus one guard page, unmapped exactly once.
+        let _ = unsafe { sys::munmap_region(self.ptr, self.cap + sys::page_size()) };
     }
 }
 
@@ -469,12 +503,24 @@ impl BrokerShared {
         self.poll.take_latch(fd, tracked.raw_fd())
     }
 
-    fn execute_ioctl(&self, req: IoctlJobRequest) -> Result<IoctlResult> {
-        if req.flags != 0 {
-            return Err(BrokerError::InvalidArgument(format!(
-                "non-zero ioctl flags {:#x}",
-                req.flags
-            )));
+    fn execute_ioctl(
+        &self,
+        req: IoctlJobRequest,
+        scratch: &mut Option<PatchScratch>,
+    ) -> Result<IoctlResult> {
+        let patched = match req.flags {
+            0 => false,
+            IOCTL_FLAG_PATCHED => true,
+            other => {
+                return Err(BrokerError::InvalidArgument(format!(
+                    "unknown ioctl flags {other:#x}"
+                )));
+            }
+        };
+        if !patched && req.patches != [IoctlPatch::NONE; MAX_IOCTL_PATCHES] {
+            return Err(BrokerError::InvalidArgument(
+                "ioctl patches without IOCTL_FLAG_PATCHED".into(),
+            ));
         }
         if req.arena_len > self.config.max_ioctl_param_len {
             return Err(BrokerError::ParamTooLarge {
@@ -497,6 +543,13 @@ impl BrokerShared {
 
         // Hold `Arc<TrackedFd>` across `ioctl` so the OS FD cannot be closed/reused in flight.
         let tracked = self.get_fd(req.fd)?;
+        if patched {
+            if scratch.is_none() {
+                *scratch = Some(PatchScratch::new(self.config.max_ioctl_param_len)?);
+            }
+            let scratch = scratch.as_ref().expect("scratch initialized above");
+            return self.execute_patched(&req, &tracked, arg_ptr.cast(), scratch);
+        }
         // SAFETY: `tracked` keeps `raw_fd` open; `arg_ptr` is validated within the live arena
         // whenever `req.arena_len > 0`.
         let ret = unsafe {
@@ -504,6 +557,118 @@ impl BrokerShared {
                 .execute(tracked.raw_fd(), req.request, arg_ptr, req.arena_len)?
         };
         Ok(IoctlResult { ret })
+    }
+
+    /// Copies the client block into broker-private `scratch`, applies the validated patches
+    /// there, runs the ioctl on the copy, restores the patched bytes, and copies it back.
+    ///
+    /// Patched values never pass through client-writable memory between validation and the
+    /// driver call. Patched fields are input-only: their original block bytes are restored.
+    fn execute_patched(
+        &self,
+        req: &IoctlJobRequest,
+        tracked: &TrackedFd,
+        src: *mut u8,
+        scratch: &PatchScratch,
+    ) -> Result<IoctlResult> {
+        let len = req.arena_len as usize;
+        if len == 0 {
+            return Err(BrokerError::InvalidArgument(
+                "patched ioctl needs a non-empty arena block".into(),
+            ));
+        }
+        let block_va = self.arena.base() + req.arena_offset;
+        let dst = scratch.block(len);
+
+        // Validate every patch before touching the copy.
+        let mut held: [Option<Arc<TrackedFd>>; MAX_IOCTL_PATCHES] = [None, None];
+        let mut ranges = [(0usize, 0usize); MAX_IOCTL_PATCHES];
+        let mut kinds = [IoctlPatchKind::None; MAX_IOCTL_PATCHES];
+        for (i, p) in req.patches.iter().enumerate() {
+            kinds[i] = p.kind()?;
+            let (offset, width) = match kinds[i] {
+                IoctlPatchKind::None => continue,
+                IoctlPatchKind::Fd { offset, fd } => {
+                    held[i] = Some(self.get_fd(fd)?);
+                    (offset, 4)
+                }
+                IoctlPatchKind::Ptr { offset } => (offset, 8),
+            };
+            if !offset.is_multiple_of(width) || offset + width > len {
+                return Err(BrokerError::InvalidArgument(format!(
+                    "ioctl patch [{offset}, +{width}) misaligned or outside {len}-byte block"
+                )));
+            }
+            ranges[i] = (offset, width);
+        }
+        let [(o0, w0), (o1, w1)] = ranges;
+        if w0 != 0 && w1 != 0 && o0 < o1 + w1 && o1 < o0 + w0 {
+            return Err(BrokerError::InvalidArgument(
+                "overlapping ioctl patches".into(),
+            ));
+        }
+
+        // SAFETY: `src` covers `len` validated arena bytes; `dst` covers `len` bytes of the
+        // private scratch; the regions are distinct mappings.
+        unsafe { ptr::copy_nonoverlapping(src, dst, len) };
+        let mut saved = [0u64; MAX_IOCTL_PATCHES];
+        for i in 0..MAX_IOCTL_PATCHES {
+            let (offset, _) = ranges[i];
+            // SAFETY: `[offset, offset + width) ⊆ [0, len)` was checked above.
+            let at = unsafe { dst.add(offset) };
+            match kinds[i] {
+                IoctlPatchKind::None => {}
+                IoctlPatchKind::Fd { .. } => {
+                    let raw = held[i]
+                        .as_ref()
+                        .expect("fd patch holds its descriptor")
+                        .raw_fd();
+                    // SAFETY: 4 in-bounds bytes of the private copy.
+                    unsafe {
+                        saved[i] = u64::from(at.cast::<u32>().read_unaligned());
+                        at.cast::<i32>().write_unaligned(raw);
+                    }
+                }
+                IoctlPatchKind::Ptr { .. } => {
+                    // SAFETY: 8 in-bounds bytes of the private copy.
+                    let target = unsafe { at.cast::<u64>().read_unaligned() };
+                    let rel = target.wrapping_sub(block_va);
+                    if target < block_va || rel >= len as u64 {
+                        return Err(BrokerError::InvalidArgument(format!(
+                            "relocated pointer {target:#x} outside its ioctl block"
+                        )));
+                    }
+                    saved[i] = target;
+                    // SAFETY: 8 in-bounds bytes; `dst + rel` stays inside the copy.
+                    unsafe { at.cast::<u64>().write_unaligned(dst as u64 + rel) };
+                }
+            }
+        }
+
+        // SAFETY: `tracked` and `held` keep every descriptor open across the call; `dst`
+        // covers `len` bytes followed by at most 63 slack bytes and the guard page.
+        let res = unsafe {
+            self.executor
+                .execute(tracked.raw_fd(), req.request, dst.cast(), req.arena_len)
+        };
+
+        for i in 0..MAX_IOCTL_PATCHES {
+            // SAFETY: same in-bounds ranges as above.
+            let at = unsafe { dst.add(ranges[i].0) };
+            match kinds[i] {
+                IoctlPatchKind::None => {}
+                // SAFETY: same in-bounds ranges as above.
+                IoctlPatchKind::Fd { .. } => unsafe {
+                    at.cast::<u32>().write_unaligned(saved[i] as u32);
+                },
+                // SAFETY: same in-bounds ranges as above.
+                IoctlPatchKind::Ptr { .. } => unsafe { at.cast::<u64>().write_unaligned(saved[i]) },
+            }
+        }
+        // SAFETY: same ranges as the copy-in above, in the opposite direction.
+        unsafe { ptr::copy_nonoverlapping(dst, src, len) };
+        drop(held);
+        Ok(IoctlResult { ret: res? })
     }
 
     fn snapshot_state(&self, conn_id: ConnId, negotiated_version: u16) -> BrokerStateSnapshot {
@@ -817,11 +982,12 @@ impl Drop for BrokerServer {
 }
 
 fn ioctl_worker_loop(shared: &BrokerShared) {
+    let mut scratch = None;
     while !shared.shutdown.load(Ordering::Acquire) {
         // 1. Drain any UDS-fallback ioctl job first, rejecting stale epochs cleanly.
         if let Some((uds_job, is_current)) = shared.workers.pop_uds_job() {
             let resp = if is_current {
-                match shared.execute_ioctl(uds_job.req) {
+                match shared.execute_ioctl(uds_job.req, &mut scratch) {
                     Ok(res) => Response::Ioctl(res),
                     Err(err) => Response::from_error(&err),
                 }
@@ -872,7 +1038,7 @@ fn ioctl_worker_loop(shared: &BrokerShared) {
                 break;
             }
             if let Some(job) = ring.try_claim() {
-                let res = shared.execute_ioctl(job.request());
+                let res = shared.execute_ioctl(job.request(), &mut scratch);
                 job.complete(res);
                 continue;
             }
@@ -1257,6 +1423,7 @@ fn handle_connection(shared: Arc<BrokerShared>, conn_id: ConnId, stream: UnixStr
                 arena_offset,
                 arena_len,
                 flags,
+                patches,
             } => {
                 let enqueue_res = {
                     let _read_gate = shared
@@ -1272,6 +1439,7 @@ fn handle_connection(shared: Arc<BrokerShared>, conn_id: ConnId, stream: UnixStr
                                 arena_offset,
                                 arena_len,
                                 flags,
+                                patches,
                             },
                             version: negotiated_version,
                             correlation_id: hdr.correlation_id,
