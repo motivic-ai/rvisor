@@ -126,12 +126,13 @@
 
 ### Open
 
-1. **Real NVMe `fdatasync` and multi-host 3-node Raft throughput vs Valkey / NATS JetStream R3:**
-   - **Settle by:** Running `comparator_bench` (single-node NVMe) and a 3-node multi-host Raft comparator on rented Issue #229 machines (Step 5).
+1. **Single-client and batched durable writes behind Valkey on real NVMe.** The rented NVMe run (issue 255, `fbdce1a`, `COMPARATOR_BENCHMARKS.md` "Rented NVMe run") settled the single-node question: with 16 clients or pipelining the group-commit path beats Valkey `appendfsync=always` (CounterAdd 16c P=16 1.24–1.50x, Lock 16c 1.35–1.49x); at 1 client with 1 op in flight Valkey is ahead by 3–16%, and on 64-key `DictPut` batches by 5–10%.
+   - **Settle by:** profiling the 1-client durable path on a rented NVMe machine (one more issue-229 run), then the same comparator command.
+   - Multi-host 3-node Raft against NATS JetStream R3 is still open: ask for three machines once PR 296 (Raft mode in the binary) merges.
 2. **In-sandbox guest data-primitive throughput (`rvisor` `RingPair`/`ShmRing` vs `runsc` vs native Linux):**
    - **Settle by:** 3-column (`native | runsc | rvisor`) guest workload benchmark in `rvisor-bench` (Step 2).
-3. **Pure-Rust slice-by-16 CRC32C vs hardware SSE4.2 on `4 KiB B=1024` buffered WAL (`163.8–190.4k` vs NATS `175.6–184.9k`, overlapping spread):**
-   - **Settle by:** Re-measuring on real NVMe (Step 5) to check whether NVMe I/O or CRC32C is the bottleneck.
+3. **Pure-Rust slice-by-16 CRC32C vs hardware SSE4.2 on `4 KiB B=1024` buffered WAL (`163.8–190.4k` vs NATS `175.6–184.9k` on WSL2, overlapping spread):**
+   - **Settle by:** the buffered 4 KiB rows of the rented NVMe run are in `COMPARATOR_BENCHMARKS.md`; a CRC-only micro-benchmark (software against SSE4.2 `crc32` instructions, checking whether `std::arch` use stays inside `#![forbid(unsafe_code)]`) decides whether it matters.
 4. **High-fanout connection scaling (>1,024 connections) and `RvrpServer` vs thread-per-connection `RVDT`:**
    - **Settle by:** Same-run 64c/256c/1024c benchmark after Step 3's 5 additive `rvisor-rpc` hooks.
 5. **Single Raft group per region vs sharded Multi-Raft groups (e.g., 16/64 shards) for `rvisor-infra-data`:**
