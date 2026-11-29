@@ -489,7 +489,8 @@ impl<P: Platform> MmManager<P> {
 
     /// Allocate a fresh [`AddressSpace`] row and platform address space, eagerly
     /// mapping the immutable Rule H2 signal-return trampoline page `Prot::READ | Prot::EXEC`
-    /// at `layout.sigreturn_trampoline_page`.
+    /// at `layout.sigreturn_trampoline_page` (and, when configured, the shared `vvar` and
+    /// vDSO pages).
     pub fn create_address_space(
         &self,
         thread: &RegisteredThread,
