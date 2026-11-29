@@ -221,6 +221,96 @@ fn linux_host_validation_multiword_bitmap_console_and_drop_cleanup() {
     assert!(registry.is_empty());
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_host_pagemap_scan_and_discard_multiword_parity() {
+    use rvisor_kernel_platform::LinuxHost;
+
+    let host = LinuxHost::new();
+    let ps = host.page_size();
+    let pages_per_hp = ps / 4096;
+    let num_hp = 80usize;
+    let total_4k = num_hp * pages_per_hp;
+    let bytes = num_hp * ps;
+
+    for (label, region) in [
+        (
+            "PrivateAnon",
+            host.alloc_region(bytes).expect("alloc_region"),
+        ),
+        (
+            "SharedMemfd",
+            host.alloc_backing(bytes).expect("alloc_backing"),
+        ),
+    ] {
+        // 1. Untouched region starts completely clean.
+        let mut bm = vec![u64::MAX; total_4k.div_ceil(64)];
+        let clean = host
+            .dirty_pages(region.id, 0, total_4k, &mut bm)
+            .expect("clean scan");
+        assert_eq!(clean, 0, "{label}: untouched region must be clean");
+        for p in 0..total_4k {
+            assert_eq!((bm[p / 64] >> (p % 64)) & 1, 0);
+        }
+
+        // 2. Dirty sparse + contiguous host pages spanning multiple 64-bit bitmap words.
+        let touched = [0usize, 1, 2, 31, 63, 64, 65, 79];
+        for &hp in &touched {
+            // SAFETY: `region.base` is mapped RW for `bytes`.
+            unsafe { *((region.base as *mut u8).add(hp * ps)) = 0xAB };
+        }
+
+        bm.fill(u64::MAX);
+        let dirty = host
+            .dirty_pages(region.id, 0, total_4k, &mut bm)
+            .expect("dirty scan");
+        assert_eq!(
+            dirty,
+            touched.len() * pages_per_hp,
+            "{label}: unexpected dirty page count"
+        );
+        for hp in 0..num_hp {
+            let expected = u64::from(touched.contains(&hp));
+            for sub in 0..pages_per_hp {
+                let p = hp * pages_per_hp + sub;
+                let bit = (bm[p / 64] >> (p % 64)) & 1;
+                assert_eq!(bit, expected, "{label}: mismatch at 4 KiB page {p}");
+            }
+        }
+
+        // 3. Subrange scan starting mid-word (`page_offset = 60 * pages_per_hp`).
+        let sub_off = 60 * pages_per_hp;
+        let sub_cnt = 10 * pages_per_hp; // host pages 60..70 (contains 63, 64, 65)
+        let mut sub_bm = vec![u64::MAX; sub_cnt.div_ceil(64)];
+        let sub_dirty = host
+            .dirty_pages(region.id, sub_off, sub_cnt, &mut sub_bm)
+            .expect("subrange scan");
+        assert_eq!(sub_dirty, 3 * pages_per_hp, "{label}: subrange count");
+        for rel_hp in 0..10 {
+            let expected = u64::from(matches!(60 + rel_hp, 63..=65));
+            let p = rel_hp * pages_per_hp;
+            assert_eq!((sub_bm[p / 64] >> (p % 64)) & 1, expected);
+        }
+
+        // 4. Discarding host page 64 clears its dirty bit and zero-refaults it.
+        host.discard_pages(region.id, 64 * pages_per_hp, pages_per_hp)
+            .expect("discard_pages");
+        bm.fill(0);
+        let after_discard = host
+            .dirty_pages(region.id, 0, total_4k, &mut bm)
+            .expect("scan after discard");
+        assert_eq!(
+            after_discard,
+            (touched.len() - 1) * pages_per_hp,
+            "{label}: discard_pages must clear page 64"
+        );
+        let p64 = 64 * pages_per_hp;
+        assert_eq!((bm[p64 / 64] >> (p64 % 64)) & 1, 0);
+
+        host.release_region(region.id).expect("release_region");
+    }
+}
+
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 mod arm64_ptrace_tests {
     use super::*;

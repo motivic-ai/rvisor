@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::os::unix::io::IntoRawFd;
 use std::path::Path;
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU8, Ordering};
 use std::sync::{Arc, RwLock};
 
 use rvisor_kernel_abi::errno::Errno;
@@ -28,6 +28,46 @@ const PM_PRESENT: u64 = 1u64 << 63;
 
 /// Number of pagemap entries read per `pread64` batch (1024 entries = 8 KiB = 4 MiB on 4K pages).
 const PAGEMAP_BATCH_ENTRIES: usize = 1024;
+
+/// Linux 6.7+ `PAGEMAP_SCAN` ioctl (`_IOWR('f', 16, struct pm_scan_arg)`).
+const PAGEMAP_SCAN: usize = 0xc060_6610;
+const PAGE_IS_PRESENT: u64 = 1 << 3;
+const PAGE_IS_SWAPPED: u64 = 1 << 4;
+const PAGEMAP_SCAN_VEC_LEN: usize = 256;
+
+const SCAN_STATE_UNKNOWN: u8 = 0;
+const SCAN_STATE_SUPPORTED: u8 = 1;
+const SCAN_STATE_UNSUPPORTED: u8 = 2;
+
+#[repr(C)]
+#[derive(Copy, Clone, Default)]
+struct PageRegion {
+    start: u64,
+    end: u64,
+    categories: u64,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Default)]
+struct PmScanArg {
+    size: u64,
+    flags: u64,
+    start: u64,
+    end: u64,
+    walk_end: u64,
+    vec: u64,
+    vec_len: u64,
+    max_pages: u64,
+    category_inverted: u64,
+    category_mask: u64,
+    category_anyof_mask: u64,
+    return_mask: u64,
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<PageRegion>() == 24);
+    assert!(core::mem::size_of::<PmScanArg>() == 96);
+};
 
 struct OwnedRegion {
     base: usize,
@@ -54,13 +94,17 @@ struct ReadonlySource {
 /// - [`LinuxHost::register_readonly_file`] / [`LinuxHost::register_readonly_path`]
 ///   registers read-only file descriptors so [`Host::map_readonly_private`] maps
 ///   them copy-on-write (`MAP_PRIVATE`) without modifying the underlying file.
-/// - [`Host::dirty_pages`] queries `/proc/self/pagemap` in batched `pread64` calls.
+/// - [`Host::dirty_pages`] uses Linux 6.7+ `PAGEMAP_SCAN` ioctl for `SharedMemfd`
+///   and `PrivateAnon` on 4 KiB-page hosts (cached runtime fallback to batched
+///   `pread64` on `< 6.7` kernels or `> 4 KiB` host pages), and batched `pread64`
+///   for `PrivateFile`. See `BENCHMARKS.md`.
 pub struct LinuxHost {
     registry: Arc<BackingRegistry>,
     page_size: usize,
     regions: RwLock<HashMap<RegionId, OwnedRegion>>,
     sources: RwLock<HashMap<u64, ReadonlySource>>,
     pagemap_fd: AtomicI32,
+    pagemap_scan_state: AtomicU8,
     console_sink: RwLock<Option<ConsoleSink>>,
 }
 
@@ -84,6 +128,7 @@ impl LinuxHost {
             regions: RwLock::new(HashMap::new()),
             sources: RwLock::new(HashMap::new()),
             pagemap_fd: AtomicI32::new(-1),
+            pagemap_scan_state: AtomicU8::new(SCAN_STATE_UNKNOWN),
             console_sink: RwLock::new(None),
         }
     }
@@ -493,6 +538,23 @@ impl Host for LinuxHost {
         let kind = owned.kind;
         let host_ps = self.page_size;
 
+        // Linux 6.7+ PAGEMAP_SCAN fast path for SharedMemfd and PrivateAnon on
+        // 4 KiB-page hosts (see BENCHMARKS.md). PrivateFile stays on pread64 so
+        // it avoids per-PTE PAGE_IS_FILE folio lookups.
+        if host_ps == GUEST_PAGE_SIZE
+            && matches!(kind, RegionKind::SharedMemfd | RegionKind::PrivateAnon)
+            && self.pagemap_scan_state.load(Ordering::Relaxed) != SCAN_STATE_UNSUPPORTED
+            && let Some(count) = try_pagemap_scan(
+                pm_fd,
+                base_va + page_offset * GUEST_PAGE_SIZE,
+                page_count,
+                bitmap_out,
+                &self.pagemap_scan_state,
+            )?
+        {
+            return Ok(count);
+        }
+
         let mut buf = [0u64; PAGEMAP_BATCH_ENTRIES];
         let mut dirty_count = 0usize;
 
@@ -588,6 +650,101 @@ impl Host for LinuxHost {
             let _ = sys::write_all(2, bytes);
         }
     }
+}
+
+#[inline]
+fn set_bitmap_range(bitmap: &mut [u64], start_page: usize, end_page: usize) -> usize {
+    let mut p = start_page;
+    let count = end_page - start_page;
+    while p < end_page {
+        let word = p / 64;
+        let bit = p % 64;
+        let span = (end_page - p).min(64 - bit);
+        let mask = if span == 64 {
+            u64::MAX
+        } else {
+            ((1u64 << span) - 1) << bit
+        };
+        bitmap[word] |= mask;
+        p += span;
+    }
+    count
+}
+
+/// Attempt a Linux 6.7+ `PAGEMAP_SCAN` ioctl scan for `SharedMemfd` or `PrivateAnon`
+/// on 4 KiB-page hosts. Returns `Ok(Some(count))` on success, `Ok(None)` if the
+/// running kernel does not support `PAGEMAP_SCAN` (`ENOTTY`/`EINVAL`/`ENOSYS`).
+fn try_pagemap_scan(
+    pm_fd: i32,
+    start_addr: usize,
+    page_count: usize,
+    bitmap_out: &mut [u64],
+    scan_state: &AtomicU8,
+) -> Result<Option<usize>, HostError> {
+    let start_u64 = start_addr as u64;
+    let byte_len = (page_count as u64)
+        .checked_mul(GUEST_PAGE_SIZE as u64)
+        .ok_or(HostError::InvalidArgument)?;
+    let end_u64 = start_u64
+        .checked_add(byte_len)
+        .ok_or(HostError::InvalidArgument)?;
+
+    let mut vec_buf = [PageRegion::default(); PAGEMAP_SCAN_VEC_LEN];
+    let mut cursor = start_u64;
+    let mut dirty_count = 0usize;
+
+    while cursor < end_u64 {
+        let mut arg = PmScanArg {
+            size: core::mem::size_of::<PmScanArg>() as u64,
+            flags: 0,
+            start: cursor,
+            end: end_u64,
+            walk_end: 0,
+            vec: vec_buf.as_mut_ptr() as u64,
+            vec_len: PAGEMAP_SCAN_VEC_LEN as u64,
+            max_pages: 0,
+            category_inverted: 0,
+            category_mask: 0,
+            category_anyof_mask: PAGE_IS_PRESENT | PAGE_IS_SWAPPED,
+            return_mask: PAGE_IS_PRESENT | PAGE_IS_SWAPPED,
+        };
+
+        // SAFETY: `pm_fd` is a valid open `/proc/self/pagemap` descriptor, `arg`
+        // matches Linux UAPI `struct pm_scan_arg`, and `vec_buf` holds `vec_len` entries.
+        let count = match unsafe { sys::ioctl(pm_fd, PAGEMAP_SCAN, (&raw mut arg) as usize) } {
+            Ok(n) => n.min(PAGEMAP_SCAN_VEC_LEN),
+            Err(e)
+                if e == Errno::ENOTTY.raw()
+                    || e == Errno::EINVAL.raw()
+                    || e == Errno::ENOSYS.raw() =>
+            {
+                scan_state.store(SCAN_STATE_UNSUPPORTED, Ordering::Relaxed);
+                clear_bitmap_range(bitmap_out, page_count);
+                return Ok(None);
+            }
+            Err(e) => return Err(errno_to_host(e)),
+        };
+
+        if scan_state.load(Ordering::Relaxed) == SCAN_STATE_UNKNOWN {
+            scan_state.store(SCAN_STATE_SUPPORTED, Ordering::Relaxed);
+        }
+
+        for reg in &vec_buf[..count] {
+            let r_start = reg.start.max(start_u64).min(end_u64);
+            let r_end = reg.end.max(r_start).min(end_u64);
+            if r_end > r_start {
+                let rel_start = ((r_start - start_u64) as usize) / GUEST_PAGE_SIZE;
+                let rel_end = ((r_end - start_u64) as usize) / GUEST_PAGE_SIZE;
+                dirty_count += set_bitmap_range(bitmap_out, rel_start, rel_end);
+            }
+        }
+        if arg.walk_end <= cursor || arg.walk_end >= end_u64 {
+            break;
+        }
+        cursor = arg.walk_end;
+    }
+
+    Ok(Some(dirty_count))
 }
 
 #[inline]

@@ -175,6 +175,20 @@ pub fn fallocate(fd: i32, mode: usize, offset: i64, len: i64) -> Result<(), i32>
     .map(|_| ())
 }
 
+/// Invoke an `ioctl(2)` request, retrying on `EINTR`.
+///
+/// # Safety
+/// Caller must uphold the kernel ABI contract for `request` and `arg`.
+pub unsafe fn ioctl(fd: i32, request: usize, arg: usize) -> Result<usize, i32> {
+    loop {
+        let res = decode_ret(unsafe { syscall3(SYS_IOCTL, fd as isize as usize, request, arg) });
+        match res {
+            Err(e) if e == Errno::EINTR.raw() => continue,
+            other => return other,
+        }
+    }
+}
+
 /// Fill `buf` with cryptographically secure random bytes via `getrandom(2)`,
 /// retrying on `EINTR` and short reads.
 pub fn getrandom(mut buf: &mut [u8], flags: usize) -> Result<(), i32> {

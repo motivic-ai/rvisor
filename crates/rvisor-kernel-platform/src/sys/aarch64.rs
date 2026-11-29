@@ -7,6 +7,7 @@ use core::arch::asm;
 
 // Linux arm64 (`uapi/asm-generic/unistd.h`) syscall numbers.
 pub const SYS_FCNTL: usize = 25;
+pub const SYS_IOCTL: usize = 29;
 pub const SYS_FTRUNCATE: usize = 46;
 pub const SYS_FALLOCATE: usize = 47;
 pub const SYS_OPENAT: usize = 56;

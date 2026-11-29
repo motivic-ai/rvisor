@@ -14,6 +14,7 @@ pub const SYS_MPROTECT: usize = 10;
 pub const SYS_MUNMAP: usize = 11;
 pub const SYS_RT_SIGACTION: usize = 13;
 pub const SYS_RT_SIGPROCMASK: usize = 14;
+pub const SYS_IOCTL: usize = 16;
 pub const SYS_PREAD64: usize = 17;
 pub const SYS_MADVISE: usize = 28;
 pub const SYS_GETPID: usize = 39;
