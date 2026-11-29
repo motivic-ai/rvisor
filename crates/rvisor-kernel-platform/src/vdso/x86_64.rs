@@ -1522,66 +1522,88 @@ mod tests {
         let host = crate::LinuxHost::new();
         let region = host.alloc_backing(4096).expect("alloc_backing");
         let base = region.base as *mut u8;
-        // SAFETY: `region` is a freshly mapped 4 KiB page-aligned RW backing.
-        let mut updater = unsafe { VvarUpdater::from_raw(base) }.expect("VvarUpdater::from_raw");
+        {
+            // SAFETY: `region` is a freshly mapped 4 KiB page-aligned RW backing.
+            let mut updater =
+                unsafe { VvarUpdater::from_raw(base) }.expect("VvarUpdater::from_raw");
 
-        // Calibrate first so `cntvct_base` and `mono_base_ns` hold real non-zero values.
-        let cal = updater
-            .calibrate(
-                1_000_000_000,
-                1_700_000_000_000_000_000,
-                0x1234_5678_9abc,
-                3_000_000_000,
-            )
-            .expect("initial calibrate");
-        assert_ne!(cal.mult, 0);
-        assert_ne!(cal.shift, 0);
-        assert_eq!(cal.cntvct_base, 0x1234_5678_9abc);
-
-        // 1. Injected `!has_invariant_tsc()` on `freeze_for_snapshot_with_tsc`:
-        //    MUST NOT invoke `rdtsc`, MUST clear `(mult, shift) = (0, 0)` (syscall fallback),
-        //    and MUST NOT clobber `cntvct_base` with `0`!
-        let frozen = updater.freeze_for_snapshot_with_tsc(false, || {
-            panic!("freeze_for_snapshot_with_tsc must not read RDTSC when !invariant_tsc")
-        });
-        assert_eq!(frozen.mult, 0);
-        assert_eq!(frozen.shift, 0);
-        assert_eq!(frozen.cntvct_base, 0x1234_5678_9abc);
-        assert_eq!(frozen.seq, cal.seq + 2);
-        // SAFETY: `base` points to the live initialized `vvar` page.
-        let observed = unsafe { read_vvar_consistent(base.cast::<VvarData>()) };
-        assert_eq!(observed, frozen);
-
-        // 2. Re-calibrate, then inject calibration failure (`calibrate_fn -> None`) in
-        //    `calibrate_from_host_with_tsc`: MUST switch to fallback `(0, 0)`, skip `RDTSC`,
-        //    preserve `cntvct_base`, and return `Err(VvarError::InvalidFrequency)`.
-        let cal2 = updater
-            .calibrate(
-                2_000_000_000,
-                1_700_000_001_000_000_000,
-                0xdead_beef_0000,
-                3_000_000_000,
-            )
-            .expect("re-calibrate");
-        assert_ne!(cal2.mult, 0);
-        let err = updater.calibrate_from_host_with_tsc(
-            &host,
-            |_| None,
-            || {
-                panic!(
-                    "calibrate_from_host_with_tsc must not read RDTSC when calibration returns None"
+            // Calibrate first so `cntvct_base` and `mono_base_ns` hold real non-zero values.
+            let cal = updater
+                .calibrate(
+                    1_000_000_000,
+                    1_700_000_000_000_000_000,
+                    0x1234_5678_9abc,
+                    3_000_000_000,
                 )
-            },
-        );
-        assert_eq!(err, Err(VvarError::InvalidFrequency));
-        // SAFETY: `base` points to the live initialized `vvar` page.
-        let after = unsafe { read_vvar_consistent(base.cast::<VvarData>()) };
-        assert_eq!(after.mult, 0);
-        assert_eq!(after.shift, 0);
-        assert_eq!(after.cntvct_base, 0xdead_beef_0000);
-        assert_eq!(after.seq, cal2.seq + 2);
+                .expect("initial calibrate");
+            assert_ne!(cal.mult, 0);
+            assert_ne!(cal.shift, 0);
+            assert_eq!(cal.cntvct_base, 0x1234_5678_9abc);
 
-        let _ = updater;
+            // 1. Injected `!has_invariant_tsc()` on `freeze_for_snapshot_with_tsc`:
+            //    MUST NOT invoke `rdtsc`, MUST clear `(mult, shift) = (0, 0)` (syscall fallback),
+            //    and MUST NOT clobber `cntvct_base` with `0`!
+            let frozen = updater.freeze_for_snapshot_with_tsc(false, || {
+                panic!("freeze_for_snapshot_with_tsc must not read RDTSC when !invariant_tsc")
+            });
+            assert_eq!(frozen.mult, 0);
+            assert_eq!(frozen.shift, 0);
+            assert_eq!(frozen.cntvct_base, 0x1234_5678_9abc);
+            assert_eq!(frozen.seq, cal.seq + 2);
+            // SAFETY: `base` points to the live initialized `vvar` page.
+            let observed = unsafe { read_vvar_consistent(base.cast::<VvarData>()) };
+            assert_eq!(observed, frozen);
+
+            // 2. Re-calibrate, then inject calibration failure (`calibrate_fn -> None`) in
+            //    `calibrate_from_host_with_tsc`: MUST switch to fallback `(0, 0)`, skip `RDTSC`,
+            //    preserve `cntvct_base`, and return `Err(VvarError::InvalidFrequency)`.
+            let cal2 = updater
+                .calibrate(
+                    2_000_000_000,
+                    1_700_000_001_000_000_000,
+                    0xdead_beef_0000,
+                    3_000_000_000,
+                )
+                .expect("re-calibrate");
+            assert_ne!(cal2.mult, 0);
+            let err = updater.calibrate_from_host_with_tsc(
+                &host,
+                |_| None,
+                || {
+                    panic!(
+                        "calibrate_from_host_with_tsc must not read RDTSC when calibration returns None"
+                    )
+                },
+            );
+            assert_eq!(err, Err(VvarError::InvalidFrequency));
+            // SAFETY: `base` points to the live initialized `vvar` page.
+            let after = unsafe { read_vvar_consistent(base.cast::<VvarData>()) };
+            assert_eq!(after.mult, 0);
+            assert_eq!(after.shift, 0);
+            assert_eq!(after.cntvct_base, 0xdead_beef_0000);
+            assert_eq!(after.seq, cal2.seq + 2);
+
+            // 3. Injected leaf `0x15` frequency + deterministic mock `RDTSC` happy path on
+            //    `calibrate_from_host_with_tsc`: verifies midpoint `cntvct_base`, exact
+            //    `cntfrq_hz`, and non-zero `(mult, shift)` published to the `vvar` page.
+            let leaf15_hz = tsc_hz_from_cpuid_leaf15(2, 200, 24_000_000).expect("2.4 GHz");
+            let mut mock_tsc = [10_000_000u64, 10_000_200u64].into_iter();
+            let cal3 = updater
+                .calibrate_from_host_with_tsc(
+                    &host,
+                    |_| Some(leaf15_hz),
+                    || mock_tsc.next().expect("two bracketed RDTSC reads"),
+                )
+                .expect("happy-path injected leaf15 calibration");
+            assert_eq!(cal3.cntfrq_hz, 2_400_000_000);
+            assert_eq!(cal3.cntvct_base, 10_000_100);
+            assert_ne!(cal3.mult, 0);
+            assert_ne!(cal3.shift, 0);
+            assert_eq!(cal3.seq, after.seq + 2);
+            // SAFETY: `base` points to the live initialized `vvar` page.
+            let observed3 = unsafe { read_vvar_consistent(base.cast::<VvarData>()) };
+            assert_eq!(observed3, cal3);
+        }
         host.release_region(region.id).expect("release_region");
     }
 }

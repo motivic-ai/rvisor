@@ -147,8 +147,8 @@ impl LinuxHost {
     /// Force the `< 6.7` / `ENOTTY` batched `pread64` fallback path in
     /// [`Host::dirty_pages`] by pre-marking `PAGEMAP_SCAN` unsupported.
     /// Intended for fallback-path parity testing on Linux 6.7+ hosts.
-    #[doc(hidden)]
-    pub fn with_pagemap_scan_disabled(self) -> Self {
+    #[cfg(test)]
+    fn with_pagemap_scan_disabled(self) -> Self {
         self.pagemap_scan_state
             .store(SCAN_STATE_UNSUPPORTED, Ordering::Relaxed);
         self
@@ -156,8 +156,8 @@ impl LinuxHost {
 
     /// Return whether this [`LinuxHost`] instance has confirmed `PAGEMAP_SCAN`
     /// support (`true`) or not (`false`). Intended for tests.
-    #[doc(hidden)]
-    pub fn pagemap_scan_supported(&self) -> bool {
+    #[cfg(test)]
+    fn pagemap_scan_supported(&self) -> bool {
         self.pagemap_scan_state.load(Ordering::Relaxed) == SCAN_STATE_SUPPORTED
     }
 
@@ -858,12 +858,13 @@ mod tests {
     fn pagemap_scan_enotty_caches_unsupported_state() {
         // Calling `try_pagemap_scan` against a non-pagemap fd (a fresh memfd) triggers a
         // real Linux kernel `ENOTTY` error on `ioctl(fd, PAGEMAP_SCAN, ...)`, exercising
-        // the exact `< 6.7` / `ENOTTY` caching transition from UNKNOWN -> UNSUPPORTED.
+        // the exact `< 6.7` / `ENOTTY` caching transition from UNKNOWN -> UNSUPPORTED
+        // and verifying `clear_bitmap_range(bitmap_out, 64)` clears only word 0.
         let raw_fd =
             sys::memfd_create(b"rvisor-enotty-probe\0", sys::MFD_CLOEXEC).expect("memfd_create");
         let fd = OwnedFd::new(raw_fd);
         let state = AtomicU8::new(SCAN_STATE_UNKNOWN);
-        let mut bitmap = [0u64; 2];
+        let mut bitmap = [u64::MAX; 2];
 
         let res = try_pagemap_scan(fd.as_raw_fd(), 0x1000, 64, &mut bitmap, &state);
         assert_eq!(res, Ok(None), "ENOTTY ioctl must fall back cleanly to None");
@@ -872,24 +873,56 @@ mod tests {
             SCAN_STATE_UNSUPPORTED,
             "ENOTTY must cache SCAN_STATE_UNSUPPORTED"
         );
-        assert_eq!(bitmap, [0, 0]);
+        assert_eq!(
+            bitmap,
+            [0, u64::MAX],
+            "ENOTTY path must clear only the queried 64-bit word and leave trailing words intact"
+        );
     }
 
     #[test]
     fn dirty_pages_pread64_fallback_matches_live_pagemap_scan_byte_for_byte() {
-        let page = sys::host_page_size();
-        // 131 pages exercises 3 bitmap u64 words (64 + 64 + 3 odd tail pages).
-        let n_pages = 131usize;
-        let len = n_pages * page;
+        let host_ps = sys::host_page_size();
+        let gp_per_hp = host_ps / GUEST_PAGE_SIZE;
+        assert!(gp_per_hp >= 1 && host_ps.is_multiple_of(GUEST_PAGE_SIZE));
+
+        // Exceed `PAGEMAP_BATCH_ENTRIES` (1024) by 67 host pages so the batched `pread64`
+        // loop executes multiple batches (batch 0: 1024 entries, batch 1: 67 entries) and
+        // crosses both 64-bit word boundaries and the 1024-entry batch boundary.
+        let n_host_pages = PAGEMAP_BATCH_ENTRIES + 67;
+        let n_guest_pages = n_host_pages * gp_per_hp;
+        let len = n_host_pages * host_ps;
 
         let registry = Arc::new(BackingRegistry::new());
         let live_host = LinuxHost::with_registry(Arc::clone(&registry));
         let fallback_host =
             LinuxHost::with_registry(Arc::clone(&registry)).with_pagemap_scan_disabled();
 
+        let expected_for_host_pages =
+            |touched_hp: &[bool], start_gp: usize, count_gp: usize| -> (usize, Vec<u64>) {
+                let words = count_gp.div_ceil(64);
+                let mut bm = vec![0u64; words];
+                // Callers initialize `bm_live`/`bm_fb` to `u64::MAX`; `dirty_pages` clears only
+                // `[0..count_gp)` and leaves trailing bits `[count_gp % 64 .. 64)` untouched.
+                let rem = count_gp % 64;
+                if rem != 0 {
+                    bm[words - 1] = !((1u64 << rem) - 1);
+                }
+                let mut count = 0usize;
+                for idx in 0..count_gp {
+                    let gp = start_gp + idx;
+                    let hp = gp / gp_per_hp;
+                    if touched_hp[hp] {
+                        bm[idx / 64] |= 1u64 << (idx % 64);
+                        count += 1;
+                    }
+                }
+                (count, bm)
+            };
+
         // 1. SharedMemfd (`alloc_backing`) & PrivateAnon (`alloc_region`): clean, sparse,
-        //    strided, dense, and sub-range parity checks between live PAGEMAP_SCAN and
-        //    the forced pread64 fallback.
+        //    multi-batch subrange, strided, and dense parity + ground-truth assertions
+        //    between live PAGEMAP_SCAN and the forced batched pread64 fallback.
         for is_shared in [true, false] {
             let reg_live = if is_shared {
                 live_host.alloc_backing(len).expect("alloc_backing")
@@ -902,47 +935,68 @@ mod tests {
                 fallback_host.alloc_region(len).expect("alloc_region fb")
             };
 
-            let touch_pattern = |pages: &[usize]| {
-                for &p in pages {
-                    // SAFETY: Both regions have `n_pages * page` writable bytes.
+            let mut touched_hp = vec![false; n_host_pages];
+            let touch_host_pages = |touched: &mut [bool], pages: &[usize]| {
+                for &hp in pages {
+                    touched[hp] = true;
+                    // SAFETY: Both regions have `n_host_pages * host_ps` writable bytes.
                     unsafe {
-                        core::ptr::write_volatile((reg_live.base + p * page) as *mut u8, 0xA5);
-                        core::ptr::write_volatile((reg_fb.base + p * page) as *mut u8, 0xA5);
+                        core::ptr::write_volatile((reg_live.base + hp * host_ps) as *mut u8, 0xA5);
+                        core::ptr::write_volatile((reg_fb.base + hp * host_ps) as *mut u8, 0xA5);
                     }
                 }
             };
 
-            let assert_parity = |label: &str, start_page: usize, count_pages: usize| {
-                let words = count_pages.div_ceil(64);
-                let mut bm_live = vec![u64::MAX; words];
-                let mut bm_fb = vec![u64::MAX; words];
-                let c_live = live_host
-                    .dirty_pages(reg_live.id, start_page, count_pages, &mut bm_live)
-                    .expect("live dirty_pages");
-                let c_fb = fallback_host
-                    .dirty_pages(reg_fb.id, start_page, count_pages, &mut bm_fb)
-                    .expect("fallback dirty_pages");
-                assert_eq!(c_live, c_fb, "{label} (shared={is_shared}) count mismatch");
-                assert_eq!(
-                    bm_live, bm_fb,
-                    "{label} (shared={is_shared}) bitmap mismatch"
-                );
-            };
+            let assert_parity_and_truth =
+                |label: &str, touched: &[bool], start_gp: usize, count_gp: usize| {
+                    let (exp_count, exp_bm) = expected_for_host_pages(touched, start_gp, count_gp);
+                    let words = count_gp.div_ceil(64);
+                    let mut bm_live = vec![u64::MAX; words];
+                    let mut bm_fb = vec![u64::MAX; words];
+                    let c_live = live_host
+                        .dirty_pages(reg_live.id, start_gp, count_gp, &mut bm_live)
+                        .expect("live dirty_pages");
+                    let c_fb = fallback_host
+                        .dirty_pages(reg_fb.id, start_gp, count_gp, &mut bm_fb)
+                        .expect("fallback dirty_pages");
+                    assert_eq!(
+                        c_live, exp_count,
+                        "{label} (shared={is_shared}) live count != ground truth"
+                    );
+                    assert_eq!(
+                        c_fb, exp_count,
+                        "{label} (shared={is_shared}) fallback count != ground truth"
+                    );
+                    assert_eq!(
+                        bm_live, exp_bm,
+                        "{label} (shared={is_shared}) live bitmap != ground truth"
+                    );
+                    assert_eq!(
+                        bm_fb, exp_bm,
+                        "{label} (shared={is_shared}) fallback bitmap != ground truth"
+                    );
+                };
 
-            // 0% clean
-            assert_parity("clean_full", 0, n_pages);
-            // Sparse across all 3 bitmap words including first, word-boundary, and tail pages
-            touch_pattern(&[0, 1, 63, 64, 65, 127, 128, 130]);
-            assert_parity("sparse_full", 0, n_pages);
-            assert_parity("sparse_subrange", 62, 69);
-            // Strided every 3rd page
-            let strided: Vec<usize> = (0..n_pages).step_by(3).collect();
-            touch_pattern(&strided);
-            assert_parity("strided_full", 0, n_pages);
-            // 100% dense
-            let dense: Vec<usize> = (0..n_pages).collect();
-            touch_pattern(&dense);
-            assert_parity("dense_full", 0, n_pages);
+            // 0% clean across all batches
+            assert_parity_and_truth("clean_full", &touched_hp, 0, n_guest_pages);
+            // Sparse across word boundaries AND the 1024-entry pread64 batch boundary
+            touch_host_pages(
+                &mut touched_hp,
+                &[0, 1, 63, 64, 65, 127, 128, 1023, 1024, 1025, 1090],
+            );
+            assert_parity_and_truth("sparse_full", &touched_hp, 0, n_guest_pages);
+            // Subrange starting mid-word and spanning across the 1024-entry batch boundary
+            let sub_start = 62 * gp_per_hp;
+            let sub_count = (n_host_pages - 62) * gp_per_hp;
+            assert_parity_and_truth("sparse_subrange", &touched_hp, sub_start, sub_count);
+            // Strided every 3rd host page across both batches
+            let strided: Vec<usize> = (0..n_host_pages).step_by(3).collect();
+            touch_host_pages(&mut touched_hp, &strided);
+            assert_parity_and_truth("strided_full", &touched_hp, 0, n_guest_pages);
+            // 100% dense across both batches
+            let dense: Vec<usize> = (0..n_host_pages).collect();
+            touch_host_pages(&mut touched_hp, &dense);
+            assert_parity_and_truth("dense_full", &touched_hp, 0, n_guest_pages);
 
             live_host.release_region(reg_live.id).expect("release live");
             fallback_host.release_region(reg_fb.id).expect("release fb");
@@ -951,11 +1005,14 @@ mod tests {
         // Confirm fallback_host never flipped to supported!
         assert!(!fallback_host.pagemap_scan_supported());
 
-        // 2. PrivateFile (`map_readonly_private`): verify clean vs CoW-dirtied parity.
+        // 2. PrivateFile (`map_readonly_private`): verify clean reads report 0 dirty pages
+        //    and CoW-dirtied writes (after `mprotect(PROT_READ | PROT_WRITE)`) report exact
+        //    ground-truth dirty counts and bitmaps on both live and fallback hosts.
         let tmp = TempDir::new("pfile-parity");
         let file_path = tmp.0.join("backing.bin");
-        let file_pages = 65usize;
-        let file_len = file_pages * page;
+        let file_host_pages = 65usize;
+        let file_guest_pages = file_host_pages * gp_per_hp;
+        let file_len = file_host_pages * host_ps;
         {
             let mut f = File::create(&file_path).expect("create backing file");
             f.write_all(&vec![0x5Au8; file_len]).expect("write backing");
@@ -974,31 +1031,65 @@ mod tests {
             .map_readonly_private(src_fb, 0, file_len)
             .expect("map_readonly_private fb");
 
-        let mut bm_live = [0u64; 2];
-        let mut bm_fb = [0u64; 2];
-        // Clean read-only pages (read first to fault file page into PTEs without dirtying)
-        for p in [0usize, 32, 64] {
+        let file_words = file_guest_pages.div_ceil(64);
+        let mut bm_live = vec![u64::MAX; file_words];
+        let mut bm_fb = vec![u64::MAX; file_words];
+        // Clean read-only pages (read first to fault file pages into PTEs without CoW dirtying)
+        for hp in [0usize, 32, 64] {
             // SAFETY: Readable mapping of `file_len` bytes.
             unsafe {
                 assert_eq!(
-                    core::ptr::read_volatile((r_live.base + p * page) as *const u8),
+                    core::ptr::read_volatile((r_live.base + hp * host_ps) as *const u8),
                     0x5A
                 );
                 assert_eq!(
-                    core::ptr::read_volatile((r_fb.base + p * page) as *const u8),
+                    core::ptr::read_volatile((r_fb.base + hp * host_ps) as *const u8),
                     0x5A
                 );
             }
         }
         let c_live = live_host
-            .dirty_pages(r_live.id, 0, file_pages, &mut bm_live)
-            .expect("live pfile dirty_pages");
+            .dirty_pages(r_live.id, 0, file_guest_pages, &mut bm_live)
+            .expect("live pfile clean dirty_pages");
         let c_fb = fallback_host
-            .dirty_pages(r_fb.id, 0, file_pages, &mut bm_fb)
-            .expect("fb pfile dirty_pages");
+            .dirty_pages(r_fb.id, 0, file_guest_pages, &mut bm_fb)
+            .expect("fb pfile clean dirty_pages");
+        let (exp_clean_count, exp_clean_bm) =
+            expected_for_host_pages(&vec![false; file_host_pages], 0, file_guest_pages);
+        assert_eq!(exp_clean_count, 0);
         assert_eq!(c_live, 0);
         assert_eq!(c_fb, 0);
-        assert_eq!(bm_live, bm_fb);
+        assert_eq!(bm_live, exp_clean_bm);
+        assert_eq!(bm_fb, exp_clean_bm);
+
+        // CoW-dirty selected private file pages by upgrading VMA protections to RW and writing.
+        // SAFETY: Both regions are private mappings owned exclusively by this test.
+        unsafe {
+            sys::mprotect(r_live.base, file_len, (PROT_READ | PROT_WRITE) as usize)
+                .expect("mprotect live pfile RW");
+            sys::mprotect(r_fb.base, file_len, (PROT_READ | PROT_WRITE) as usize)
+                .expect("mprotect fb pfile RW");
+        }
+        let mut cow_hp = vec![false; file_host_pages];
+        for &hp in &[0usize, 31, 63, 64] {
+            cow_hp[hp] = true;
+            // SAFETY: Writable `MAP_PRIVATE` regions of `file_len` bytes.
+            unsafe {
+                core::ptr::write_volatile((r_live.base + hp * host_ps) as *mut u8, 0xC3);
+                core::ptr::write_volatile((r_fb.base + hp * host_ps) as *mut u8, 0xC3);
+            }
+        }
+        let (exp_cow_count, exp_cow_bm) = expected_for_host_pages(&cow_hp, 0, file_guest_pages);
+        let c_live_cow = live_host
+            .dirty_pages(r_live.id, 0, file_guest_pages, &mut bm_live)
+            .expect("live pfile CoW dirty_pages");
+        let c_fb_cow = fallback_host
+            .dirty_pages(r_fb.id, 0, file_guest_pages, &mut bm_fb)
+            .expect("fb pfile CoW dirty_pages");
+        assert_eq!(c_live_cow, exp_cow_count);
+        assert_eq!(c_fb_cow, exp_cow_count);
+        assert_eq!(bm_live, exp_cow_bm);
+        assert_eq!(bm_fb, exp_cow_bm);
 
         live_host
             .release_region(r_live.id)
