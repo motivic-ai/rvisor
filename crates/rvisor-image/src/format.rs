@@ -778,7 +778,8 @@ impl ImageIndex {
         }
 
         let mut inodes = Vec::with_capacity(inode_count);
-        let (inode_chunks, _) = payload[inodes_start..dirents_start].as_chunks::<INODE_RECORD_LEN>();
+        let (inode_chunks, _) =
+            payload[inodes_start..dirents_start].as_chunks::<INODE_RECORD_LEN>();
         for rec in inode_chunks {
             inodes.push(ImageInode::decode_from(rec)?);
         }
@@ -791,7 +792,8 @@ impl ImageIndex {
         }
 
         let mut extents = Vec::with_capacity(extent_count);
-        let (extent_chunks, _) = payload[extents_start..pool_start].as_chunks::<EXTENT_RECORD_LEN>();
+        let (extent_chunks, _) =
+            payload[extents_start..pool_start].as_chunks::<EXTENT_RECORD_LEN>();
         for rec in extent_chunks {
             extents.push(ImageExtent::decode_from(rec)?);
         }

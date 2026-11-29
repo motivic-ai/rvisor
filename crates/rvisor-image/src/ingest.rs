@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use flate2::read::GzDecoder;
 use rvisor_blob::{
     BlobError, BlobId, BlobSlice, BlobStore, DEFAULT_BLOB_CAP, DEFAULT_LEAF_SIZE, ExtentPacker,
-    hash_data, split_fixed,
+    split_fixed,
 };
 use tar::{Archive, EntryType};
 
@@ -189,9 +189,7 @@ pub fn ingest_docker_save<S: BlobStore>(
             ImageError::InvalidArchive(format!("manifest.json Layers[{idx}] is not a string"))
         })?;
         let layer_file = staged.open_file(layer_path).map_err(|_| {
-            ImageError::InvalidArchive(format!(
-                "docker save archive missing layer {layer_path:?}"
-            ))
+            ImageError::InvalidArchive(format!("docker save archive missing layer {layer_path:?}"))
         })?;
         layers_applied += 1;
         tree.apply_tar_layer(store, layer_file, layers_applied, opts)?;
@@ -220,7 +218,10 @@ pub fn ingest_oci_dir<S: BlobStore>(
 ) -> Result<IngestResult, ImageError> {
     opts.validate()?;
     let meta = fs::metadata(dir).map_err(|err| {
-        ImageError::InvalidArchive(format!("cannot access OCI directory {}: {err}", dir.display()))
+        ImageError::InvalidArchive(format!(
+            "cannot access OCI directory {}: {err}",
+            dir.display()
+        ))
     })?;
     if !meta.is_dir() {
         return Err(ImageError::InvalidArchive(format!(
@@ -334,7 +335,8 @@ fn ingest_oci_source<S: BlobStore, A: ArchiveSource>(
         .map_err(|_| ImageError::InvalidArchive("OCI layout missing index.json".into()))?;
     let index_json = JsonValue::parse_bytes(&index_bytes)?;
 
-    let manifest_json = resolve_oci_image_manifest(source, &index_json, opts.repo_tag.as_deref(), 0)?;
+    let manifest_json =
+        resolve_oci_image_manifest(source, &index_json, opts.repo_tag.as_deref(), 0)?;
 
     let config = match manifest_json.get("config") {
         Some(cfg_desc) if !cfg_desc.is_null() => {
@@ -471,9 +473,9 @@ fn oci_digest_to_blob_path(digest: &str) -> Result<String, ImageError> {
     };
     if alg.is_empty()
         || hex.is_empty()
-        || !alg
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'+' | b'.' | b'_' | b'-'))
+        || !alg.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'+' | b'.' | b'_' | b'-')
+        })
         || !hex.bytes().all(|b| b.is_ascii_hexdigit())
     {
         return Err(ImageError::InvalidArchive(format!(
@@ -633,10 +635,7 @@ impl StagedArchive {
                     let resolved = if target_str.starts_with('/') {
                         normalize_utf8_archive_path(&target_raw)?
                     } else {
-                        let parent = norm_path
-                            .rsplit_once('/')
-                            .map(|(p, _)| p)
-                            .unwrap_or("");
+                        let parent = norm_path.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
                         let combined = if parent.is_empty() {
                             target_str.to_owned()
                         } else {
@@ -1326,7 +1325,8 @@ impl TreeState {
         // splitting at `blob_cap` multiples).
         let mut file_extents_by_ino: Vec<Vec<ResolvedExtent>> =
             vec![Vec::new(); ordered_nodes.len()];
-        let mut small_dedupe: HashMap<BlobId, usize> = HashMap::new();
+        let mut small_dedupe: HashMap<&[u8], usize> = HashMap::new();
+        let mut split_dedupe: HashMap<&[u8], Vec<BlobSlice>> = HashMap::new();
         let mut small_file_runs: Vec<(usize, usize)> = Vec::new();
         let mut packer = ExtentPacker::new(store, opts.blob_cap)?;
         let effective_pack_limit = opts
@@ -1354,19 +1354,21 @@ impl TreeState {
                         continue;
                     }
                     if opts.pack_small_files && bytes.len() <= effective_pack_limit {
-                        let content_id = hash_data(bytes);
-                        let run_idx = match small_dedupe.get(&content_id) {
+                        let run_idx = match small_dedupe.get(bytes.as_slice()) {
                             Some(&existing) => existing,
                             None => {
                                 let run = packer.push(bytes)?;
-                                small_dedupe.insert(content_id, run);
+                                small_dedupe.insert(bytes.as_slice(), run);
                                 run
                             }
                         };
                         small_file_runs.push((ino_idx, run_idx));
+                    } else if let Some(existing_slices) = split_dedupe.get(bytes.as_slice()) {
+                        file_extents_by_ino[ino_idx] = slices_to_resolved_extents(existing_slices);
                     } else {
                         let slices = split_fixed(store, bytes, opts.blob_cap)?;
                         file_extents_by_ino[ino_idx] = slices_to_resolved_extents(&slices);
+                        split_dedupe.insert(bytes.as_slice(), slices);
                     }
                 }
                 FileContent::Stored { slices, .. } => {
@@ -1387,7 +1389,7 @@ impl TreeState {
         let mut dirents: Vec<ImageDirent> = Vec::new();
         let mut extents: Vec<ImageExtent> = Vec::new();
         let mut string_pool: Vec<u8> = Vec::new();
-        let mut string_intern: HashMap<Vec<u8>, u32> = HashMap::new();
+        let mut string_intern: HashMap<&[u8], u32> = HashMap::new();
 
         for (ino_idx, &node_idx) in ordered_nodes.iter().enumerate() {
             let node = &self.nodes[node_idx];
@@ -1396,10 +1398,12 @@ impl TreeState {
 
             let (size, data_start, data_len) = match &node.body {
                 NodeBody::Directory(children) => {
-                    let start = u32::try_from(dirents.len())
-                        .map_err(|_| ImageError::InvalidFormat("dirent_count exceeds u32".into()))?;
-                    let count = u32::try_from(children.len())
-                        .map_err(|_| ImageError::InvalidFormat("dirent_count exceeds u32".into()))?;
+                    let start = u32::try_from(dirents.len()).map_err(|_| {
+                        ImageError::InvalidFormat("dirent_count exceeds u32".into())
+                    })?;
+                    let count = u32::try_from(children.len()).map_err(|_| {
+                        ImageError::InvalidFormat("dirent_count exceeds u32".into())
+                    })?;
                     for (name, slot) in children {
                         let (name_offset, name_len) =
                             intern_bytes(&mut string_pool, &mut string_intern, name)?;
@@ -1416,10 +1420,12 @@ impl TreeState {
                 }
                 NodeBody::Regular(content) => {
                     let resolved = &file_extents_by_ino[ino_idx];
-                    let start = u32::try_from(extents.len())
-                        .map_err(|_| ImageError::InvalidFormat("extent_count exceeds u32".into()))?;
-                    let count = u32::try_from(resolved.len())
-                        .map_err(|_| ImageError::InvalidFormat("extent_count exceeds u32".into()))?;
+                    let start = u32::try_from(extents.len()).map_err(|_| {
+                        ImageError::InvalidFormat("extent_count exceeds u32".into())
+                    })?;
+                    let count = u32::try_from(resolved.len()).map_err(|_| {
+                        ImageError::InvalidFormat("extent_count exceeds u32".into())
+                    })?;
                     for re in resolved {
                         let ref_index = intern_ref(&mut refs, &mut ref_map, re.blob_id)?;
                         extents.push(ImageExtent {
@@ -1566,10 +1572,10 @@ fn intern_ref(
     Ok(idx)
 }
 
-fn intern_bytes(
+fn intern_bytes<'a>(
     pool: &mut Vec<u8>,
-    intern: &mut HashMap<Vec<u8>, u32>,
-    bytes: &[u8],
+    intern: &mut HashMap<&'a [u8], u32>,
+    bytes: &'a [u8],
 ) -> Result<(u32, u32), ImageError> {
     let len = u32::try_from(bytes.len())
         .map_err(|_| ImageError::InvalidFormat("string exceeds u32".into()))?;
@@ -1582,7 +1588,7 @@ fn intern_bytes(
     let offset = u32::try_from(pool.len())
         .map_err(|_| ImageError::InvalidFormat("string_pool exceeds u32".into()))?;
     pool.extend_from_slice(bytes);
-    intern.insert(bytes.to_vec(), offset);
+    intern.insert(bytes, offset);
     Ok((offset, len))
 }
 
@@ -1601,8 +1607,16 @@ struct TarMeta {
 fn extract_tar_meta<R: Read>(entry: &mut tar::Entry<'_, R>) -> Result<TarMeta, ImageError> {
     let header = entry.header();
     let mode = header.mode().unwrap_or(0o644) & MODE_PERM_MASK;
-    let mut uid = header.uid().ok().and_then(|v| u32::try_from(v).ok()).unwrap_or(0);
-    let mut gid = header.gid().ok().and_then(|v| u32::try_from(v).ok()).unwrap_or(0);
+    let mut uid = header
+        .uid()
+        .ok()
+        .and_then(|v| u32::try_from(v).ok())
+        .unwrap_or(0);
+    let mut gid = header
+        .gid()
+        .ok()
+        .and_then(|v| u32::try_from(v).ok())
+        .unwrap_or(0);
     let mut mtime_sec = header.mtime().unwrap_or(0) as i64;
     let mut mtime_nsec = 0u32;
 
@@ -1923,7 +1937,9 @@ fn apply_host_meta(node: &mut Node, meta: &fs::Metadata) {
     node.uid = meta.uid();
     node.gid = meta.gid();
     node.mtime_sec = meta.mtime();
-    node.mtime_nsec = u32::try_from(meta.mtime_nsec()).unwrap_or(0).min(999_999_999);
+    node.mtime_nsec = u32::try_from(meta.mtime_nsec())
+        .unwrap_or(0)
+        .min(999_999_999);
 }
 
 #[cfg(not(unix))]
@@ -2015,10 +2031,8 @@ mod tests {
         // High major/minor bits
         let maj = 0x12345u64;
         let min = 0x6789au64;
-        let dev = ((maj & 0xfff) << 8)
-            | ((maj & !0xfff) << 32)
-            | (min & 0xff)
-            | ((min & !0xff) << 12);
+        let dev =
+            ((maj & 0xfff) << 8) | ((maj & !0xfff) << 32) | (min & 0xff) | ((min & !0xff) << 12);
         assert_eq!(decode_rdev(dev), (maj as u32, min as u32));
     }
 }

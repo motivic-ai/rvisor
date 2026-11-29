@@ -106,7 +106,11 @@ impl ImageReader {
     ///
     /// Synthetic `.` and `..` entries are not stored in the directory table (use
     /// [`Self::resolve_path`] for full POSIX path traversal).
-    pub fn lookup(&self, dir: ImageInodeId, name: &[u8]) -> Result<Option<ImageInodeId>, ImageError> {
+    pub fn lookup(
+        &self,
+        dir: ImageInodeId,
+        name: &[u8],
+    ) -> Result<Option<ImageInodeId>, ImageError> {
         let inode = self.getattr(dir)?;
         let Some((start, count)) = inode.dirent_range() else {
             return Err(ImageError::NotADirectory(dir));

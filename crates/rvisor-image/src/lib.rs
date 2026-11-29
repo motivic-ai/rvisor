@@ -276,15 +276,21 @@ mod format_reader_tests {
         assert_eq!(full, expected);
 
         assert_eq!(
-            reader.read_file_range(&store, ImageInodeId(3), 2, 16).unwrap(),
+            reader
+                .read_file_range(&store, ImageInodeId(3), 2, 16)
+                .unwrap(),
             &expected[2..18]
         );
         assert_eq!(
-            reader.read_file_range(&store, ImageInodeId(3), 6, 6).unwrap(),
+            reader
+                .read_file_range(&store, ImageInodeId(3), 6, 6)
+                .unwrap(),
             vec![0u8; 6]
         );
         assert_eq!(
-            reader.read_file_range(&store, ImageInodeId(3), 18, 100).unwrap(),
+            reader
+                .read_file_range(&store, ImageInodeId(3), 18, 100)
+                .unwrap(),
             b"IL"
         );
         assert!(

@@ -299,8 +299,7 @@ impl<'a> Parser<'a> {
                                 return Err(self.err("invalid UTF-16 low surrogate"));
                             }
                             let scalar = 0x10000
-                                + ((u32::from(code_unit - 0xD800) << 10)
-                                    | u32::from(low - 0xDC00));
+                                + ((u32::from(code_unit - 0xD800) << 10) | u32::from(low - 0xDC00));
                             char::from_u32(scalar)
                                 .ok_or_else(|| self.err("invalid Unicode scalar"))?
                         } else if (0xDC00..=0xDFFF).contains(&code_unit) {
@@ -411,9 +410,15 @@ mod tests {
             "list": [1, false, "ok"]
         }"#;
         let val = JsonValue::parse(doc).expect("parse");
-        assert_eq!(val.get("schemaVersion").and_then(JsonValue::as_u64), Some(2));
+        assert_eq!(
+            val.get("schemaVersion").and_then(JsonValue::as_u64),
+            Some(2)
+        );
         assert!(val.get("nullField").is_some_and(JsonValue::is_null));
-        assert_eq!(val.get("boolField").and_then(JsonValue::as_bool), Some(true));
+        assert_eq!(
+            val.get("boolField").and_then(JsonValue::as_bool),
+            Some(true)
+        );
         assert_eq!(val.get("neg").and_then(JsonValue::as_i64), Some(-42));
         assert_eq!(
             val.get_str("escaped"),
