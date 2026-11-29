@@ -13,7 +13,7 @@
 //!   cleanly.
 
 use core::cell::{Cell, RefCell};
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::{Arc, Mutex, RwLock, Weak};
@@ -475,6 +475,10 @@ pub struct NetSubsystem {
     /// before or after `connect()` receive all RX/TX/close/`on_clone` wakes uniformly.
     promoted_tokens: RwLock<HashMap<WaitToken, WaitToken>>,
     tx_waker: RwLock<Option<Arc<dyn Fn() + Send + Sync>>>,
+    timer_waker: RwLock<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// Set by a timer thread about to sleep past the next few milliseconds; the next socket
+    /// operation clears it and calls `timer_waker`, since it may have armed an earlier timer.
+    timers_parked: AtomicBool,
     clock: RwLock<Option<Arc<dyn Fn() -> u64 + Send + Sync>>>,
     vfs: RwLock<Option<Weak<Vfs>>>,
     /// Optional explicit [`TaskTables`] handle (when attached independently of [`Vfs`]).
@@ -525,6 +529,8 @@ impl NetSubsystem {
             wait_queues: RwLock::new(HashMap::new()),
             promoted_tokens: RwLock::new(HashMap::new()),
             tx_waker: RwLock::new(None),
+            timer_waker: RwLock::new(None),
+            timers_parked: AtomicBool::new(false),
             clock: RwLock::new(None),
             vfs: RwLock::new(None),
             tasks: RwLock::new(None),
@@ -547,6 +553,29 @@ impl NetSubsystem {
     /// external frames are queued onto [`NetStack`]'s TX queue.
     pub fn set_tx_waker(&self, waker: Option<Arc<dyn Fn() + Send + Sync>>) {
         *self.tx_waker.write().unwrap() = waker;
+    }
+
+    /// Install or clear the callback that wakes a parked timer thread (see [`Self::park_timers`]).
+    pub fn set_timer_waker(&self, waker: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *self.timer_waker.write().unwrap() = waker;
+    }
+
+    /// Earliest armed TCP timer, in [`Self::now_us`] time, or `None` when none is armed.
+    pub fn next_timer_deadline_us(&self) -> Option<u64> {
+        self.stack.next_timer_deadline_us()
+    }
+
+    /// For a timer thread about to sleep past the deadline it last computed: from now on, the
+    /// first socket operation calls the timer waker once. Returns the deadline recomputed after
+    /// the flag is set, so a timer armed in between is not missed.
+    pub fn park_timers(&self) -> Option<u64> {
+        self.timers_parked.store(true, Ordering::SeqCst);
+        self.stack.next_timer_deadline_us()
+    }
+
+    /// Clear [`Self::park_timers`] without waking anyone.
+    pub fn unpark_timers(&self) {
+        self.timers_parked.store(false, Ordering::SeqCst);
     }
 
     /// Install or clear an optional deterministic microsecond clock override (for tests).
@@ -657,6 +686,14 @@ impl NetSubsystem {
     // ------------------------------------------------------------------------
 
     fn maybe_wake_tx(&self) {
+        if self.timers_parked.load(Ordering::SeqCst)
+            && self.timers_parked.swap(false, Ordering::SeqCst)
+        {
+            let waker = self.timer_waker.read().unwrap().clone();
+            if let Some(w) = waker {
+                w();
+            }
+        }
         if !self.stack.has_pending_tx() {
             return;
         }
