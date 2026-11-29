@@ -2,11 +2,14 @@
 //!
 //! Per the control-plane architectural boundary (Issue #20 §5), `rvisor-infra-api`
 //! communicates with the control plane exclusively through `rvisor-infra-log`:
-//! either over TCP (`RVSC` frames via pooled [`LogClient`] connections) or directly
-//! against an embedded [`SharedShardLog`].
+//! - Single shard: remote `"RVSC"` `LogServer` via pooled [`LogClient`] connections or an
+//!   embedded [`SharedShardLog`] (G1 N2 mode).
+//! - Multi-shard: [`MultiShardBackend`] with deterministic routing, per-shard pooled
+//!   connections, batched pipelined leader submission, and transient leader-error
+//!   retry/redirect (M5 C2 mode).
 
 use std::fmt;
-use std::io::ErrorKind;
+use std::io::{self, ErrorKind};
 use std::net::SocketAddr;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -19,16 +22,25 @@ use rvisor_infra_log::{
 };
 use rvisor_protocol::{JobCreateRequest, JobId, LeaderTerm, ShardId};
 
+use crate::router::{
+    BatchMetrics, DEFAULT_BATCH_WINDOW, MultiShardBackend, MultiShardConfig, TenantQuotaMode,
+};
+
 const MAX_POOLED_LOG_CLIENTS: usize = 32;
 const WAIT_READY_SLICE_MS: u64 = 500;
 
 /// Backend target configured for [`crate::ApiServer`].
 #[derive(Clone)]
 pub enum ApiBackend {
-    /// Connect to a remote `LogServer` (standalone or scheduler-multiplexed) over `"RVSC"` TCP.
+    /// Connect to a single remote `LogServer` (standalone or scheduler-multiplexed) over `"RVSC"` TCP.
     RemoteLog(SocketAddr),
-    /// Serve directly against an in-process [`SharedShardLog`].
+    /// Serve directly against a single in-process [`SharedShardLog`].
     EmbeddedLog(SharedShardLog),
+    /// Connect to multiple remote request-log shards with deterministic routing and batched
+    /// leader submission (`M5 C2`).
+    MultiShard(MultiShardConfig),
+    /// Serve directly against multiple in-process [`SharedShardLog`] shards (`M5 C2`).
+    EmbeddedMultiShard(Vec<(ShardId, SharedShardLog)>),
 }
 
 impl fmt::Debug for ApiBackend {
@@ -36,6 +48,11 @@ impl fmt::Debug for ApiBackend {
         match self {
             Self::RemoteLog(addr) => f.debug_tuple("RemoteLog").field(addr).finish(),
             Self::EmbeddedLog(_) => f.write_str("EmbeddedLog(SharedShardLog)"),
+            Self::MultiShard(cfg) => f.debug_tuple("MultiShard").field(cfg).finish(),
+            Self::EmbeddedMultiShard(shards) => {
+                let ids: Vec<ShardId> = shards.iter().map(|(id, _)| *id).collect();
+                f.debug_tuple("EmbeddedMultiShard").field(&ids).finish()
+            }
         }
     }
 }
@@ -47,7 +64,7 @@ pub struct BackendError {
 }
 
 impl BackendError {
-    fn new(message: impl Into<String>) -> Self {
+    pub(crate) fn new(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
         }
@@ -152,7 +169,7 @@ fn is_retryable_stale_rpc(err: &RpcError) -> bool {
     )
 }
 
-/// Internal unified interface over remote and embedded shard logs.
+/// Internal unified interface over single-shard and multi-shard request logs.
 pub(crate) struct LogBackend {
     inner: LogBackendInner,
 }
@@ -160,28 +177,74 @@ pub(crate) struct LogBackend {
 enum LogBackendInner {
     Remote(RemoteLogPool),
     Embedded(SharedShardLog),
+    Multi(MultiShardBackend),
 }
 
 impl LogBackend {
-    pub(crate) fn from_config(backend: ApiBackend, rpc_timeout: Duration) -> Self {
+    pub(crate) fn from_config(backend: ApiBackend, rpc_timeout: Duration) -> io::Result<Self> {
         let inner = match backend {
             ApiBackend::RemoteLog(addr) => {
                 LogBackendInner::Remote(RemoteLogPool::new(addr, rpc_timeout))
             }
             ApiBackend::EmbeddedLog(shared) => LogBackendInner::Embedded(shared),
+            ApiBackend::MultiShard(mut cfg) => {
+                if cfg.rpc_timeout.is_zero() {
+                    cfg.rpc_timeout = rpc_timeout;
+                }
+                let ms = MultiShardBackend::from_remote(cfg)
+                    .map_err(|e| io::Error::new(ErrorKind::InvalidInput, e.message))?;
+                LogBackendInner::Multi(ms)
+            }
+            ApiBackend::EmbeddedMultiShard(shards) => {
+                let ms = MultiShardBackend::from_embedded(shards, DEFAULT_BATCH_WINDOW)
+                    .map_err(|e| io::Error::new(ErrorKind::InvalidInput, e.message))?;
+                LogBackendInner::Multi(ms)
+            }
         };
-        Self { inner }
+        Ok(Self { inner })
     }
 
-    pub(crate) fn ping(&self) -> Result<(ShardId, LeaderTerm, u64), BackendError> {
+    pub(crate) fn shard_count(&self) -> u16 {
         match &self.inner {
-            LogBackendInner::Remote(pool) => pool.execute(LogClient::ping),
-            LogBackendInner::Embedded(shared) => Ok(shared.ping()),
+            LogBackendInner::Remote(_) | LogBackendInner::Embedded(_) => 1,
+            LogBackendInner::Multi(ms) => ms.shard_count(),
         }
     }
 
-    pub(crate) fn append_create(
+    pub(crate) fn shard_ids(&self) -> Vec<ShardId> {
+        match &self.inner {
+            LogBackendInner::Remote(_) => vec![0],
+            LogBackendInner::Embedded(shared) => vec![shared.ping().0],
+            LogBackendInner::Multi(ms) => ms.shard_ids().to_vec(),
+        }
+    }
+
+    pub(crate) fn resolve_request_shard(
         &self,
+        request: &JobCreateRequest,
+        quota_mode: TenantQuotaMode,
+    ) -> ShardId {
+        match &self.inner {
+            LogBackendInner::Remote(_) => 0,
+            LogBackendInner::Embedded(shared) => shared.ping().0,
+            LogBackendInner::Multi(ms) => ms.resolve_request_shard(request, quota_mode),
+        }
+    }
+
+    pub(crate) fn ping_shard(
+        &self,
+        shard_id: ShardId,
+    ) -> Result<(ShardId, LeaderTerm, u64), BackendError> {
+        match &self.inner {
+            LogBackendInner::Remote(pool) => pool.execute(LogClient::ping),
+            LogBackendInner::Embedded(shared) => Ok(shared.ping()),
+            LogBackendInner::Multi(ms) => ms.ping_shard(shard_id),
+        }
+    }
+
+    pub(crate) fn append_create_to_shard(
+        &self,
+        shard_id: ShardId,
         request: JobCreateRequest,
         now_unix_ms: u64,
     ) -> Result<Result<CreateOutcome, String>, BackendError> {
@@ -192,6 +255,7 @@ impl LogBackend {
             LogBackendInner::Embedded(shared) => Ok(shared
                 .append_create(None, request, now_unix_ms)
                 .map_err(|e| e.to_string())),
+            LogBackendInner::Multi(ms) => ms.append_create_to_shard(shard_id, request, now_unix_ms),
         }
     }
 
@@ -203,6 +267,7 @@ impl LogBackend {
         match &self.inner {
             LogBackendInner::Remote(pool) => pool.execute(|c| c.wait_ready(job_id, wait_ms)),
             LogBackendInner::Embedded(shared) => Ok(shared.wait_ready(job_id, wait_ms)),
+            LogBackendInner::Multi(ms) => ms.wait_ready_once(job_id, wait_ms),
         }
     }
 
@@ -214,6 +279,10 @@ impl LogBackend {
         wait_ms: u64,
         stop: &AtomicBool,
     ) -> Result<JobReadyStatus, BackendError> {
+        if let LogBackendInner::Multi(ms) = &self.inner {
+            return ms.wait_ready(job_id, wait_ms, stop);
+        }
+
         let clamped_ms = wait_ms.min(MAX_LONG_POLL_WAIT_MS);
         if clamped_ms == 0 {
             return self.wait_ready_once(job_id, 0);
@@ -238,6 +307,18 @@ impl LogBackend {
         match &self.inner {
             LogBackendInner::Remote(pool) => pool.execute(|c| c.query_job(job_id)),
             LogBackendInner::Embedded(shared) => Ok(shared.query_job(job_id)),
+            LogBackendInner::Multi(ms) => ms.query_job(job_id),
+        }
+    }
+
+    pub(crate) fn list_jobs_for_shard(
+        &self,
+        shard_id: ShardId,
+    ) -> Result<Vec<JobSummary>, BackendError> {
+        match &self.inner {
+            LogBackendInner::Remote(pool) => pool.execute(LogClient::list_jobs),
+            LogBackendInner::Embedded(shared) => Ok(shared.list_jobs()),
+            LogBackendInner::Multi(ms) => ms.list_jobs_for_shard(shard_id),
         }
     }
 
@@ -245,6 +326,18 @@ impl LogBackend {
         match &self.inner {
             LogBackendInner::Remote(pool) => pool.execute(LogClient::list_jobs),
             LogBackendInner::Embedded(shared) => Ok(shared.list_jobs()),
+            LogBackendInner::Multi(ms) => ms.list_jobs(),
+        }
+    }
+
+    pub(crate) fn list_workers_for_shard(
+        &self,
+        shard_id: ShardId,
+    ) -> Result<Vec<WorkerSummary>, BackendError> {
+        match &self.inner {
+            LogBackendInner::Remote(pool) => pool.execute(LogClient::list_workers),
+            LogBackendInner::Embedded(shared) => Ok(shared.list_workers()),
+            LogBackendInner::Multi(ms) => ms.list_workers_for_shard(shard_id),
         }
     }
 
@@ -252,6 +345,21 @@ impl LogBackend {
         match &self.inner {
             LogBackendInner::Remote(pool) => pool.execute(LogClient::list_workers),
             LogBackendInner::Embedded(shared) => Ok(shared.list_workers()),
+            LogBackendInner::Multi(ms) => ms.list_workers(),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn batch_metrics(&self, shard_id: ShardId) -> Option<BatchMetrics> {
+        match &self.inner {
+            LogBackendInner::Multi(ms) => ms.batch_metrics(shard_id),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn shutdown(&self) {
+        if let LogBackendInner::Multi(ms) = &self.inner {
+            ms.shutdown();
         }
     }
 }

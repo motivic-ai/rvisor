@@ -4,7 +4,7 @@
 //!
 //! Usage:
 //! ```sh
-//! rvisor-infra-api --listen <host:port> [--log <host:port>] [--scheduler <host:port>] [--state-dir <dir>] [--addr-file <path>] [--api-key <key>]
+//! rvisor-infra-api --listen <host:port> [--shard <id>=<host:port>...] [--log <host:port>] [--scheduler <host:port>] [--state-dir <dir>] [--addr-file <path>] [--api-key <key>] [--ready-timeout-ms <ms>] [--batch-window-ms <ms>] [--apps-domain <domain>]
 //! ```
 
 use std::env;
@@ -14,44 +14,60 @@ use std::net::{SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use rvisor_infra_api::{ApiBackend, ApiConfig, ApiServer, probe_remote_log};
+use rvisor_infra_api::{
+    ApiBackend, ApiConfig, ApiServer, DEFAULT_APPS_DOMAIN, DEFAULT_BATCH_WINDOW, IngressDirectory,
+    MultiShardConfig, ShardEndpoint, probe_remote_log,
+};
 use rvisor_infra_log::{ShardLog, SharedShardLog};
-use rvisor_protocol::LeaderTerm;
+use rvisor_protocol::{LeaderTerm, ShardId};
 
 const SCHEDULER_PROBE_TIMEOUT: Duration = Duration::from_millis(150);
 const ENV_API_KEY: &str = "RVISOR_API_KEY";
 
 struct CliArgs {
     listen: String,
+    shards: Vec<String>,
     log: Option<String>,
     scheduler: Option<String>,
     state_dir: Option<PathBuf>,
     addr_file: Option<PathBuf>,
     api_key: Option<String>,
+    ready_timeout_ms: Option<u64>,
+    batch_window_ms: Option<u64>,
+    apps_domain: Option<String>,
 }
 
 fn usage() -> &'static str {
     "Usage: rvisor-infra-api --listen <host:port> [OPTIONS]\n\n\
-     Public HTTP/1.1 API v1 front: create/resume ingest and direct terminate routing.\n\n\
+     Public HTTP/1.1 API v1 front: multi-shard create/resume ingest, tenancy/quotas,\n\
+     alias/ingress directories, read-only /v1/frontend/* surface, and direct terminate routing.\n\n\
      Required options:\n\
-       --listen <host:port>      Local TCP address to bind (supports 127.0.0.1:0)\n\n\
+       --listen <host:port>               Local TCP address to bind (supports 127.0.0.1:0)\n\n\
      Backend options (provide at least one):\n\
-       --log <host:port>         Remote rvisor-infra-log server address (always remote)\n\
-       --scheduler <host:port>   Control-plane scheduler/log address (probes RVSC; falls back to --state-dir if non-RVSC)\n\
-       --state-dir <dir>         Durable shard-log directory for local/embedded mode\n\n\
+       --shard <id>=<host:port[,...]>     Multi-shard request-log endpoint (repeatable; comma-separated replicas)\n\
+       --log <host:port>                  Remote single-shard rvisor-infra-log server address (always remote)\n\
+       --scheduler <host:port>            Control-plane scheduler/log address (probes RVSC; falls back to --state-dir if non-RVSC)\n\
+       --state-dir <dir>                  Durable shard-log directory for local/embedded mode\n\n\
      Optional options:\n\
-       --addr-file <path>        Atomically write bound <host:port> address to file\n\
-       --api-key <key>           Require Authorization: Bearer <key> on /v1/* (overrides RVISOR_API_KEY)\n\
-       -h, --help                Print this help message and exit\n"
+       --addr-file <path>                 Atomically write bound <host:port> address to file\n\
+       --api-key <key>                    Require Authorization: Bearer <key> on /v1/* (overrides RVISOR_API_KEY)\n\
+       --ready-timeout-ms <ms>            Default readiness/terminate wait timeout in milliseconds\n\
+       --batch-window-ms <ms>             Multi-shard leader batching window in milliseconds\n\
+       --apps-domain <domain>             Platform apps wildcard domain (default: apps.rvisor.local)\n\
+       -h, --help                         Print this help message and exit\n"
 }
 
 fn parse_args(args: &[String]) -> Result<Option<CliArgs>, String> {
     let mut listen: Option<String> = None;
+    let mut shards: Vec<String> = Vec::new();
     let mut log: Option<String> = None;
     let mut scheduler: Option<String> = None;
     let mut state_dir: Option<PathBuf> = None;
     let mut addr_file: Option<PathBuf> = None;
     let mut api_key: Option<String> = None;
+    let mut ready_timeout_ms: Option<u64> = None;
+    let mut batch_window_ms: Option<u64> = None;
+    let mut apps_domain: Option<String> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -77,11 +93,31 @@ fn parse_args(args: &[String]) -> Result<Option<CliArgs>, String> {
 
         match flag {
             "--listen" => listen = Some(next_val()?),
+            "--shard" => shards.push(next_val()?),
             "--log" => log = Some(next_val()?),
             "--scheduler" => scheduler = Some(next_val()?),
             "--state-dir" => state_dir = Some(PathBuf::from(next_val()?)),
             "--addr-file" => addr_file = Some(PathBuf::from(next_val()?)),
             "--api-key" => api_key = Some(next_val()?),
+            "--ready-timeout-ms" => {
+                let raw_ms = next_val()?;
+                ready_timeout_ms = Some(
+                    raw_ms
+                        .trim()
+                        .parse::<u64>()
+                        .map_err(|_| format!("invalid --ready-timeout-ms `{raw_ms}`"))?,
+                );
+            }
+            "--batch-window-ms" => {
+                let raw_ms = next_val()?;
+                batch_window_ms = Some(
+                    raw_ms
+                        .trim()
+                        .parse::<u64>()
+                        .map_err(|_| format!("invalid --batch-window-ms `{raw_ms}`"))?,
+                );
+            }
+            "--apps-domain" => apps_domain = Some(next_val()?),
             other => {
                 return Err(format!(
                     "unknown argument `{other}`\n\n{}",
@@ -98,21 +134,49 @@ fn parse_args(args: &[String]) -> Result<Option<CliArgs>, String> {
             usage().trim_end()
         )
     })?;
-    if log.is_none() && scheduler.is_none() && state_dir.is_none() {
+    if shards.is_empty() && log.is_none() && scheduler.is_none() && state_dir.is_none() {
         return Err(format!(
-            "must specify at least one of `--log`, `--scheduler`, or `--state-dir`\n\n{}",
+            "must specify at least one of `--shard`, `--log`, `--scheduler`, or `--state-dir`\n\n{}",
             usage().trim_end()
         ));
     }
 
     Ok(Some(CliArgs {
         listen,
+        shards,
         log,
         scheduler,
         state_dir,
         addr_file,
         api_key,
+        ready_timeout_ms,
+        batch_window_ms,
+        apps_domain,
     }))
+}
+
+fn parse_shard_spec(spec: &str) -> Result<ShardEndpoint, String> {
+    let (id_str, addrs_raw) = spec.split_once('=').ok_or_else(|| {
+        format!("invalid --shard `{spec}`: expected `<shard_id>=<host:port>[,<replica>...]`")
+    })?;
+    let shard_id = id_str
+        .trim()
+        .parse::<ShardId>()
+        .map_err(|_| format!("invalid shard id in `--shard {spec}`"))?;
+
+    let mut addrs = Vec::new();
+    for part in addrs_raw.split(',') {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let resolved = resolve_socket_addrs(trimmed, "--shard")?;
+        addrs.push(resolved[0]);
+    }
+    if addrs.is_empty() {
+        return Err(format!("missing shard address in `--shard {spec}`"));
+    }
+    Ok(ShardEndpoint::replicated(shard_id, addrs))
 }
 
 fn resolve_socket_addrs(raw: &str, label: &str) -> Result<Vec<SocketAddr>, String> {
@@ -138,6 +202,20 @@ fn resolve_api_key(cli_key: Option<&str>, env_key: Option<&str>) -> Option<Strin
 }
 
 fn select_backend(cli: &CliArgs) -> Result<ApiBackend, String> {
+    if !cli.shards.is_empty() {
+        let mut endpoints = Vec::with_capacity(cli.shards.len());
+        for spec in &cli.shards {
+            endpoints.push(parse_shard_spec(spec)?);
+        }
+        let batch_window = cli
+            .batch_window_ms
+            .map(Duration::from_millis)
+            .unwrap_or(DEFAULT_BATCH_WINDOW);
+        return Ok(ApiBackend::MultiShard(
+            MultiShardConfig::new(endpoints).with_batch_window(batch_window),
+        ));
+    }
+
     if let Some(ref log_raw) = cli.log {
         // Explicit --log ALWAYS talks to the remote LogServer (never falls back to embedded).
         let addrs = resolve_socket_addrs(log_raw, "--log")?;
@@ -232,9 +310,26 @@ fn main() {
         }
     };
 
+    let apps_domain = cli.apps_domain.as_deref().unwrap_or(DEFAULT_APPS_DOMAIN);
+    let ingress = match IngressDirectory::new(apps_domain) {
+        Ok(dir) => dir,
+        Err(err) => {
+            eprintln!("rvisor-infra-api: invalid --apps-domain `{apps_domain}`: {err}");
+            std::process::exit(2);
+        }
+    };
+
     let env_api_key = env::var(ENV_API_KEY).ok();
     let api_key = resolve_api_key(cli.api_key.as_deref(), env_api_key.as_deref());
-    let config = ApiConfig::new(listen_addr, backend).with_api_key(api_key);
+    let mut config = ApiConfig::new(listen_addr, backend)
+        .with_api_key(api_key)
+        .with_ingress(ingress);
+    if let Some(ms) = cli.ready_timeout_ms {
+        let timeout = Duration::from_millis(ms);
+        config = config
+            .with_default_wait_timeout(timeout)
+            .with_terminate_wait_timeout(timeout);
+    }
 
     let mut server = match ApiServer::start(config) {
         Ok(s) => s,
@@ -280,5 +375,39 @@ mod tests {
             Some("cli-token".to_owned())
         );
         assert_eq!(resolve_api_key(Some(""), Some("  ")), None);
+    }
+
+    #[test]
+    fn parses_repeatable_shard_flag_and_optional_flags() {
+        let args: Vec<String> = vec![
+            "--listen",
+            "127.0.0.1:0",
+            "--shard",
+            "0=127.0.0.1:5000",
+            "--shard=1=127.0.0.1:5001,127.0.0.1:5002",
+            "--ready-timeout-ms",
+            "3000",
+            "--batch-window-ms",
+            "2",
+            "--apps-domain",
+            "apps.example.test",
+        ]
+        .into_iter()
+        .map(ToOwned::to_owned)
+        .collect();
+
+        let parsed = parse_args(&args).unwrap().unwrap();
+        assert_eq!(parsed.shards.len(), 2);
+        assert_eq!(parsed.ready_timeout_ms, Some(3000));
+        assert_eq!(parsed.batch_window_ms, Some(2));
+        assert_eq!(parsed.apps_domain.as_deref(), Some("apps.example.test"));
+
+        let ep0 = parse_shard_spec(&parsed.shards[0]).unwrap();
+        assert_eq!(ep0.shard_id, 0);
+        assert_eq!(ep0.addrs.len(), 1);
+
+        let ep1 = parse_shard_spec(&parsed.shards[1]).unwrap();
+        assert_eq!(ep1.shard_id, 1);
+        assert_eq!(ep1.addrs.len(), 2);
     }
 }

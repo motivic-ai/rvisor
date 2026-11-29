@@ -1,0 +1,1558 @@
+//! Multi-shard deterministic routing and batched leader submission (`rvisor-infra-api` — Package C2).
+//!
+//! Routing invariants:
+//! - **Small tenant (`TenantQuotaMode::HomeShard`)**: all creates are pinned to one
+//!   deterministic home shard derived from `tenant_id` via [`home_shard`], making
+//!   concurrent-job and memory quotas exact at zero cross-shard coordination cost.
+//! - **Large tenant (`TenantQuotaMode::SplitAcrossShards`)**: creates are hashed
+//!   deterministically by `(tenant_id, request_id)` across all configured shards so
+//!   idempotent retries always land on the exact same shard (zero cross-shard duplicates),
+//!   while each shard enforces its equal share of the tenant's quota.
+//! - **Resume (`CreateMode::Resume`)**: [`route_resume`] ALWAYS routes to `job_id.shard`
+//!   so concurrent resumes of one job serialize on its owning shard.
+//!
+//! Submission path:
+//! - [`MultiShardBackend`] maintains per-shard pooled [`LogClient`] connections plus a
+//!   lightweight per-shard batching submitter that coalesces concurrent `AppendCreate`
+//!   calls within a configurable batch window into a single pipelined `"RVSC"` wire write,
+//!   retrying and redirecting automatically on transient `NotLeader` / `StaleLeaderTerm`
+//!   errors.
+
+use std::collections::BTreeMap;
+use std::io::{self, ErrorKind, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use rvisor_infra_log::rpc::{
+    ControlMessage, JobSummary, RpcError, WorkerSummary, read_control_frame,
+};
+use rvisor_infra_log::{
+    CreateOutcome, JobQueryStatus, JobReadyStatus, JobState, LogClient, MAX_LONG_POLL_WAIT_MS,
+    SharedShardLog,
+};
+use rvisor_protocol::{
+    CreateMode, JobCreateRequest, JobId, LeaderTerm, RequestId, ShardId, TenantId, WorkerId,
+};
+
+use crate::backend::BackendError;
+
+/// Default maximum pooled idle [`LogClient`] connections per shard replica.
+pub const MAX_POOLED_SHARD_CLIENTS: usize = 32;
+
+/// Default coalescing window for batched `AppendCreate` submission to a shard leader.
+pub const DEFAULT_BATCH_WINDOW: Duration = Duration::from_micros(500);
+
+/// Default maximum number of `AppendCreate` requests coalesced into one pipelined batch.
+pub const DEFAULT_MAX_BATCH_SIZE: usize = 64;
+
+/// Default maximum retry attempts on transient `NotLeader` / `StaleLeaderTerm` / transport errors.
+pub const DEFAULT_MAX_LEADER_RETRIES: usize = 4;
+
+/// Default base backoff between leader failover retries.
+pub const DEFAULT_LEADER_RETRY_BACKOFF: Duration = Duration::from_millis(10);
+
+const WAIT_READY_SLICE_MS: u64 = 500;
+const FLUSHER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How a tenant's creates are routed across shards and how its quotas are enforced.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
+pub enum TenantQuotaMode {
+    /// Small tenant: pinned to one deterministic home shard derived from `tenant_id`
+    /// so concurrent-job and memory quotas are exact at zero cross-shard coordination cost.
+    #[default]
+    HomeShard,
+    /// Large tenant: creates are deterministically hashed by `(tenant_id, request_id)` across
+    /// all configured shards so retries always reach the same shard, with quota split evenly
+    /// across shards (bounded overshoot).
+    SplitAcrossShards,
+}
+
+impl TenantQuotaMode {
+    /// Lowercase wire / JSON string label.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::HomeShard => "home_shard",
+            Self::SplitAcrossShards => "split_across_shards",
+        }
+    }
+
+    /// Parse from a case-insensitive API string (`home_shard` | `split_across_shards`).
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "home_shard" | "home-shard" | "small" => Ok(Self::HomeShard),
+            "split_across_shards" | "split-across-shards" | "split" | "large" => {
+                Ok(Self::SplitAcrossShards)
+            }
+            other => Err(format!(
+                "invalid quota_mode `{other}`: expected `home_shard` or `split_across_shards`"
+            )),
+        }
+    }
+}
+
+/// Deterministic, cross-process stable 64-bit hash (FNV-1a + SplitMix64 finalizer)
+/// over `tenant_id` alone, used to assign a small tenant's home shard.
+pub fn stable_tenant_hash(tenant_id: TenantId) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in tenant_id.to_le_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01B3);
+    }
+    splitmix64_finalize(h)
+}
+
+/// Deterministic, cross-process stable 64-bit hash (FNV-1a + SplitMix64 finalizer)
+/// over `(tenant_id, request_id)` — matches `rvisor_infra_log::route_shard` bit-for-bit.
+pub fn stable_request_hash(tenant_id: TenantId, request_id: &RequestId) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in tenant_id.to_le_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01B3);
+    }
+    for &b in request_id {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01B3);
+    }
+    splitmix64_finalize(h)
+}
+
+#[inline]
+const fn splitmix64_finalize(mut h: u64) -> u64 {
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h ^= h >> 27;
+    h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+    h ^ (h >> 31)
+}
+
+/// Deterministic home shard index in `0..shard_count` derived solely from `tenant_id`.
+///
+/// # Panics
+/// Panics if `shard_count == 0`.
+pub fn home_shard(tenant_id: TenantId, shard_count: u16) -> ShardId {
+    assert!(shard_count > 0, "shard_count must be > 0");
+    (stable_tenant_hash(tenant_id) % u64::from(shard_count)) as ShardId
+}
+
+/// Pure deterministic create-routing function mapping `(tenant_id, request_id)` to a
+/// shard slot in `0..shard_count`:
+///
+/// - [`TenantQuotaMode::HomeShard`]: always returns [`home_shard(tenant_id, shard_count)`].
+/// - [`TenantQuotaMode::SplitAcrossShards`]: hashes `(tenant_id, request_id)` deterministically
+///   across `0..shard_count` so retries always hit the exact same shard.
+///
+/// # Panics
+/// Panics if `shard_count == 0`.
+pub fn route_create(
+    tenant_id: TenantId,
+    request_id: &RequestId,
+    shard_count: u16,
+    tenant_quota_mode: TenantQuotaMode,
+) -> ShardId {
+    assert!(shard_count > 0, "shard_count must be > 0");
+    match tenant_quota_mode {
+        TenantQuotaMode::HomeShard => home_shard(tenant_id, shard_count),
+        TenantQuotaMode::SplitAcrossShards => {
+            (stable_request_hash(tenant_id, request_id) % u64::from(shard_count)) as ShardId
+        }
+    }
+}
+
+/// Pure resume-routing function: ALWAYS routes to `job_id.shard` so concurrent
+/// resumes of one job serialize on its owning shard.
+pub const fn route_resume(job_id: JobId) -> ShardId {
+    job_id.shard
+}
+
+/// Route a [`JobCreateRequest`] (either `Create` or `Resume`) deterministically.
+pub fn route_request(
+    request: &JobCreateRequest,
+    shard_count: u16,
+    tenant_quota_mode: TenantQuotaMode,
+) -> ShardId {
+    match request.flags.mode() {
+        CreateMode::Resume => route_resume(request.job_id),
+        CreateMode::Create => route_create(
+            request.tenant_id,
+            &request.request_id,
+            shard_count,
+            tenant_quota_mode,
+        ),
+    }
+}
+
+/// Remote endpoint descriptor for one request-log shard (one leader or a replica peer list).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ShardEndpoint {
+    pub shard_id: ShardId,
+    /// Candidate replica addresses for this shard (first entry is the initial leader hint).
+    pub addrs: Vec<SocketAddr>,
+}
+
+impl ShardEndpoint {
+    /// Construct a single-endpoint shard descriptor.
+    pub fn single(shard_id: ShardId, addr: SocketAddr) -> Self {
+        Self {
+            shard_id,
+            addrs: vec![addr],
+        }
+    }
+
+    /// Construct a multi-replica shard descriptor (e.g., 3 Raft peers for leader failover).
+    pub fn replicated(shard_id: ShardId, addrs: Vec<SocketAddr>) -> Self {
+        Self { shard_id, addrs }
+    }
+}
+
+/// Configuration for [`MultiShardBackend`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MultiShardConfig {
+    /// Configured shards and their replica addresses.
+    pub shards: Vec<ShardEndpoint>,
+    /// Per-RPC connect/read/write timeout.
+    pub rpc_timeout: Duration,
+    /// Coalescing window for batched `AppendCreate` leader submission (`Duration::ZERO` disables delay).
+    pub batch_window: Duration,
+    /// Maximum items coalesced into a single pipelined `"RVSC"` batch.
+    pub max_batch_size: usize,
+    /// Maximum retry attempts on transient `NotLeader` / `StaleLeaderTerm` / transport errors.
+    pub max_leader_retries: usize,
+    /// Base backoff between retries when rotating or re-probing a shard leader.
+    pub retry_backoff: Duration,
+}
+
+impl MultiShardConfig {
+    /// Create a multi-shard configuration with sensible defaults.
+    pub fn new(shards: Vec<ShardEndpoint>) -> Self {
+        Self {
+            shards,
+            rpc_timeout: Duration::from_secs(5),
+            batch_window: DEFAULT_BATCH_WINDOW,
+            max_batch_size: DEFAULT_MAX_BATCH_SIZE,
+            max_leader_retries: DEFAULT_MAX_LEADER_RETRIES,
+            retry_backoff: DEFAULT_LEADER_RETRY_BACKOFF,
+        }
+    }
+
+    /// Override the per-RPC timeout.
+    pub fn with_rpc_timeout(mut self, timeout: Duration) -> Self {
+        self.rpc_timeout = timeout;
+        self
+    }
+
+    /// Override the coalescing batch window.
+    pub fn with_batch_window(mut self, window: Duration) -> Self {
+        self.batch_window = window;
+        self
+    }
+
+    /// Override the maximum batch size.
+    pub fn with_max_batch_size(mut self, max_batch_size: usize) -> Self {
+        self.max_batch_size = max_batch_size.max(1);
+        self
+    }
+
+    /// Override the maximum leader-failover retry count.
+    pub fn with_max_leader_retries(mut self, retries: usize) -> Self {
+        self.max_leader_retries = retries;
+        self
+    }
+
+    /// Override the base retry backoff.
+    pub fn with_retry_backoff(mut self, backoff: Duration) -> Self {
+        self.retry_backoff = backoff;
+        self
+    }
+}
+
+/// Observable per-shard batching and leader-retry counters.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub struct BatchMetrics {
+    pub batches_submitted: u64,
+    pub items_submitted: u64,
+    pub max_batch_size_observed: usize,
+    pub leader_retries: u64,
+}
+
+/// Returns `true` if a shard log error message represents a transient leader change
+/// (`NotLeader`, `StaleLeaderTerm`, `FutureLeaderTerm`) that is safe to redirect/retry.
+pub fn is_transient_leader_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.starts_with("stale leader term:")
+        || lower.starts_with("future leader term:")
+        || lower.contains("not leader")
+        || lower.contains("not_leader")
+        || lower.contains("notleader")
+        || lower.contains("leader unavailable")
+        || lower.contains("leader changed")
+}
+
+/// Parse an optional redirect leader `SocketAddr` from a `NotLeader` error string
+/// (supports `leader=<host:port>` or `redirect=<host:port>`).
+pub fn extract_redirect_addr(msg: &str) -> Option<SocketAddr> {
+    let lower = msg.to_ascii_lowercase();
+    for needle in ["redirect=", "leader="] {
+        if let Some(pos) = lower.find(needle) {
+            let start = pos + needle.len();
+            let tail = &msg[start..];
+            let token = tail
+                .split(|c: char| c.is_ascii_whitespace() || matches!(c, ',' | ';' | ')' | '}'))
+                .next()
+                .unwrap_or("")
+                .trim();
+            if let Ok(addr) = token.parse::<SocketAddr>() {
+                return Some(addr);
+            }
+        }
+    }
+    None
+}
+
+/// Connection-pooled remote [`LogClient`] wrapper for a single replica address.
+struct ReplicaPool {
+    addr: SocketAddr,
+    timeout: Duration,
+    idle: Mutex<Vec<LogClient>>,
+}
+
+impl ReplicaPool {
+    fn new(addr: SocketAddr, timeout: Duration) -> Self {
+        Self {
+            addr,
+            timeout,
+            idle: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn take_idle(&self) -> Option<LogClient> {
+        let mut guard = self.idle.lock().unwrap_or_else(|e| e.into_inner());
+        guard.pop()
+    }
+
+    fn return_idle(&self, client: LogClient) {
+        let mut guard = self.idle.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() < MAX_POOLED_SHARD_CLIENTS {
+            guard.push(client);
+        }
+    }
+
+    fn execute<T, F>(&self, mut op: F) -> Result<T, BackendError>
+    where
+        F: FnMut(&mut LogClient) -> Result<T, RpcError>,
+    {
+        if let Some(mut client) = self.take_idle() {
+            match op(&mut client) {
+                Ok(val) => {
+                    self.return_idle(client);
+                    return Ok(val);
+                }
+                Err(err) if is_retryable_stale_rpc(&err) => {
+                    // Idle connection closed by peer; fall through to reconnect once.
+                }
+                Err(err) => {
+                    return Err(BackendError::new(format!(
+                        "log RPC failed ({}): {err}",
+                        self.addr
+                    )));
+                }
+            }
+        }
+
+        let mut fresh = LogClient::connect(self.addr, self.timeout).map_err(|err| {
+            BackendError::new(format!("failed to connect to log at {}: {err}", self.addr))
+        })?;
+        match op(&mut fresh) {
+            Ok(val) => {
+                self.return_idle(fresh);
+                Ok(val)
+            }
+            Err(err) => Err(BackendError::new(format!(
+                "log RPC failed ({}): {err}",
+                self.addr
+            ))),
+        }
+    }
+}
+
+fn is_retryable_stale_rpc(err: &RpcError) -> bool {
+    matches!(
+        err,
+        RpcError::Io(io_err)
+            if matches!(
+                io_err.kind(),
+                ErrorKind::UnexpectedEof
+                    | ErrorKind::BrokenPipe
+                    | ErrorKind::ConnectionReset
+                    | ErrorKind::ConnectionAborted
+            )
+    )
+}
+
+/// Replica set for one remote shard with active-leader tracking and automatic failover/redirect.
+struct ShardReplicas {
+    shard_id: ShardId,
+    pools: Mutex<Vec<Arc<ReplicaPool>>>,
+    active_leader: AtomicUsize,
+    rpc_timeout: Duration,
+    max_retries: usize,
+}
+
+impl ShardReplicas {
+    fn new(
+        shard_id: ShardId,
+        addrs: Vec<SocketAddr>,
+        rpc_timeout: Duration,
+        max_retries: usize,
+    ) -> Self {
+        let pools = addrs
+            .into_iter()
+            .map(|a| Arc::new(ReplicaPool::new(a, rpc_timeout)))
+            .collect();
+        Self {
+            shard_id,
+            pools: Mutex::new(pools),
+            active_leader: AtomicUsize::new(0),
+            rpc_timeout,
+            max_retries,
+        }
+    }
+
+    fn current_pool(&self) -> (usize, Arc<ReplicaPool>) {
+        let guard = self.pools.lock().unwrap_or_else(|e| e.into_inner());
+        let len = guard.len();
+        let idx = self.active_leader.load(Ordering::Acquire) % len;
+        (idx, Arc::clone(&guard[idx]))
+    }
+
+    fn replica_count(&self) -> usize {
+        self.pools.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    fn rotate_leader(&self, failed_idx: usize) -> SocketAddr {
+        let guard = self.pools.lock().unwrap_or_else(|e| e.into_inner());
+        let len = guard.len();
+        let next = if len > 1 { (failed_idx + 1) % len } else { 0 };
+        self.active_leader.store(next, Ordering::Release);
+        guard[next].addr
+    }
+
+    fn redirect_to(&self, addr: SocketAddr) -> usize {
+        let mut guard = self.pools.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = guard.iter().position(|p| p.addr == addr) {
+            self.active_leader.store(pos, Ordering::Release);
+            return pos;
+        }
+        let pos = guard.len();
+        guard.push(Arc::new(ReplicaPool::new(addr, self.rpc_timeout)));
+        self.active_leader.store(pos, Ordering::Release);
+        pos
+    }
+
+    fn execute_with_failover<T, F>(&self, mut op: F) -> Result<T, BackendError>
+    where
+        F: FnMut(&mut LogClient) -> Result<T, RpcError>,
+    {
+        let attempts = self.replica_count().max(1).min(self.max_retries + 1);
+        let mut last_err = None;
+        for attempt in 0..attempts {
+            let (idx, pool) = self.current_pool();
+            match pool.execute(&mut op) {
+                Ok(val) => return Ok(val),
+                Err(err) => {
+                    last_err = Some(err);
+                    if attempt + 1 < attempts {
+                        self.rotate_leader(idx);
+                    }
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| {
+            BackendError::new(format!("shard {} has no reachable replicas", self.shard_id))
+        }))
+    }
+}
+
+type CreateReply = Result<Result<CreateOutcome, String>, BackendError>;
+
+struct PendingSubmit {
+    request: JobCreateRequest,
+    now_unix_ms: u64,
+    slot: Arc<(Mutex<Option<CreateReply>>, Condvar)>,
+}
+
+struct BatchQueue {
+    items: Vec<PendingSubmit>,
+    stop: bool,
+}
+
+struct BatchMetricsAtomic {
+    batches_submitted: AtomicU64,
+    items_submitted: AtomicU64,
+    max_batch_size_observed: AtomicUsize,
+    leader_retries: AtomicU64,
+}
+
+impl BatchMetricsAtomic {
+    fn new() -> Self {
+        Self {
+            batches_submitted: AtomicU64::new(0),
+            items_submitted: AtomicU64::new(0),
+            max_batch_size_observed: AtomicUsize::new(0),
+            leader_retries: AtomicU64::new(0),
+        }
+    }
+
+    fn record_batch(&self, len: usize) {
+        self.batches_submitted.fetch_add(1, Ordering::Relaxed);
+        self.items_submitted
+            .fetch_add(len as u64, Ordering::Relaxed);
+        let mut prev = self.max_batch_size_observed.load(Ordering::Relaxed);
+        while len > prev {
+            match self.max_batch_size_observed.compare_exchange_weak(
+                prev,
+                len,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => prev = actual,
+            }
+        }
+    }
+
+    fn snapshot(&self) -> BatchMetrics {
+        BatchMetrics {
+            batches_submitted: self.batches_submitted.load(Ordering::Relaxed),
+            items_submitted: self.items_submitted.load(Ordering::Relaxed),
+            max_batch_size_observed: self.max_batch_size_observed.load(Ordering::Relaxed),
+            leader_retries: self.leader_retries.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// Persistent pipelined TCP connection used exclusively by one shard's flusher thread.
+struct PipelinedLeaderConn {
+    addr: SocketAddr,
+    stream: TcpStream,
+    next_corr_id: u64,
+}
+
+impl PipelinedLeaderConn {
+    fn connect(addr: SocketAddr, timeout: Duration) -> io::Result<Self> {
+        let stream = TcpStream::connect_timeout(&addr, timeout)?;
+        let _ = stream.set_nodelay(true);
+        stream.set_read_timeout(Some(timeout))?;
+        stream.set_write_timeout(Some(timeout))?;
+        Ok(Self {
+            addr,
+            stream,
+            next_corr_id: 1,
+        })
+    }
+
+    fn next_corr(&mut self) -> u64 {
+        let id = self.next_corr_id;
+        self.next_corr_id = self.next_corr_id.wrapping_add(1).max(1);
+        id
+    }
+}
+
+enum ShardBatchTarget {
+    Remote(Arc<ShardReplicas>),
+    Embedded(SharedShardLog),
+}
+
+/// Per-shard batching submitter with coalescing window and pipelined leader submission.
+struct ShardBatcher {
+    queue: Arc<(Mutex<BatchQueue>, Condvar)>,
+    metrics: Arc<BatchMetricsAtomic>,
+    flusher: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl ShardBatcher {
+    fn start(
+        shard_id: ShardId,
+        target: ShardBatchTarget,
+        batch_window: Duration,
+        max_batch_size: usize,
+        max_leader_retries: usize,
+        retry_backoff: Duration,
+    ) -> Self {
+        let queue = Arc::new((
+            Mutex::new(BatchQueue {
+                items: Vec::new(),
+                stop: false,
+            }),
+            Condvar::new(),
+        ));
+        let metrics = Arc::new(BatchMetricsAtomic::new());
+
+        let q_clone = Arc::clone(&queue);
+        let m_clone = Arc::clone(&metrics);
+        let max_batch = max_batch_size.max(1);
+
+        let handle = thread::Builder::new()
+            .name(format!("rvisor-api-batch-s{shard_id}"))
+            .spawn(move || {
+                flusher_loop(
+                    q_clone,
+                    m_clone,
+                    target,
+                    batch_window,
+                    max_batch,
+                    max_leader_retries,
+                    retry_backoff,
+                );
+            })
+            .expect("spawn shard batcher thread");
+
+        Self {
+            queue,
+            metrics,
+            flusher: Mutex::new(Some(handle)),
+        }
+    }
+
+    fn submit(&self, request: JobCreateRequest, now_unix_ms: u64) -> CreateReply {
+        let slot = Arc::new((Mutex::new(None), Condvar::new()));
+        {
+            let (lock, cv) = &*self.queue;
+            let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if q.stop {
+                return Err(BackendError::new("shard batcher is shutting down"));
+            }
+            q.items.push(PendingSubmit {
+                request,
+                now_unix_ms,
+                slot: Arc::clone(&slot),
+            });
+            cv.notify_one();
+        }
+
+        let (res_lock, res_cv) = &*slot;
+        let mut guard = res_lock.lock().unwrap_or_else(|e| e.into_inner());
+        while guard.is_none() {
+            guard = res_cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+        guard
+            .take()
+            .unwrap_or_else(|| Err(BackendError::new("missing batcher reply")))
+    }
+
+    fn metrics(&self) -> BatchMetrics {
+        self.metrics.snapshot()
+    }
+
+    fn shutdown(&self) {
+        {
+            let (lock, cv) = &*self.queue;
+            let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+            q.stop = true;
+            for item in q.items.drain(..) {
+                complete_submit(item, Err(BackendError::new("shard batcher stopped")));
+            }
+            cv.notify_all();
+        }
+        if let Some(handle) = self
+            .flusher
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            let start = Instant::now();
+            let _ = handle.join();
+            let _ = start.elapsed().min(FLUSHER_SHUTDOWN_TIMEOUT);
+        }
+    }
+}
+
+impl Drop for ShardBatcher {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn complete_submit(item: PendingSubmit, reply: CreateReply) {
+    let (lock, cv) = &*item.slot;
+    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    *guard = Some(reply);
+    cv.notify_one();
+}
+
+fn flusher_loop(
+    queue: Arc<(Mutex<BatchQueue>, Condvar)>,
+    metrics: Arc<BatchMetricsAtomic>,
+    target: ShardBatchTarget,
+    batch_window: Duration,
+    max_batch_size: usize,
+    max_leader_retries: usize,
+    retry_backoff: Duration,
+) {
+    let mut conn: Option<PipelinedLeaderConn> = None;
+
+    loop {
+        let batch = {
+            let (lock, cv) = &*queue;
+            let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while q.items.is_empty() && !q.stop {
+                q = cv.wait(q).unwrap_or_else(|e| e.into_inner());
+            }
+            if q.items.is_empty() && q.stop {
+                break;
+            }
+            if !batch_window.is_zero() && q.items.len() < max_batch_size && !q.stop {
+                let deadline = Instant::now() + batch_window;
+                while q.items.len() < max_batch_size && !q.stop {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        break;
+                    }
+                    let (next_q, wait_res) = cv
+                        .wait_timeout(q, deadline.saturating_duration_since(now))
+                        .unwrap_or_else(|e| e.into_inner());
+                    q = next_q;
+                    if wait_res.timed_out() {
+                        break;
+                    }
+                }
+            }
+            let take = q.items.len().min(max_batch_size);
+            q.items.drain(..take).collect::<Vec<_>>()
+        };
+
+        if batch.is_empty() {
+            continue;
+        }
+        metrics.record_batch(batch.len());
+
+        match &target {
+            ShardBatchTarget::Embedded(shared) => {
+                for item in batch {
+                    let res = Ok(shared
+                        .append_create(None, item.request, item.now_unix_ms)
+                        .map_err(|e| e.to_string()));
+                    complete_submit(item, res);
+                }
+            }
+            ShardBatchTarget::Remote(replicas) => {
+                flush_remote_batch(
+                    batch,
+                    replicas,
+                    &mut conn,
+                    &metrics,
+                    max_leader_retries,
+                    retry_backoff,
+                );
+            }
+        }
+    }
+}
+
+fn flush_remote_batch(
+    mut pending: Vec<PendingSubmit>,
+    replicas: &ShardReplicas,
+    conn_slot: &mut Option<PipelinedLeaderConn>,
+    metrics: &BatchMetricsAtomic,
+    max_leader_retries: usize,
+    retry_backoff: Duration,
+) {
+    let mut attempt = 0usize;
+    while !pending.is_empty() {
+        let (leader_idx, pool) = replicas.current_pool();
+        let target_addr = pool.addr;
+
+        // Ensure persistent pipelined TCP stream matches the current leader address.
+        let need_reconnect = conn_slot.as_ref().is_none_or(|c| c.addr != target_addr);
+        if need_reconnect {
+            *conn_slot = None;
+            match PipelinedLeaderConn::connect(target_addr, replicas.rpc_timeout) {
+                Ok(c) => *conn_slot = Some(c),
+                Err(io_err) => {
+                    if attempt < max_leader_retries {
+                        attempt += 1;
+                        metrics.leader_retries.fetch_add(1, Ordering::Relaxed);
+                        replicas.rotate_leader(leader_idx);
+                        sleep_backoff(retry_backoff, attempt);
+                        continue;
+                    }
+                    let err_msg = format!(
+                        "failed to connect to shard {} leader at {}: {io_err}",
+                        replicas.shard_id, target_addr
+                    );
+                    for item in pending.drain(..) {
+                        complete_submit(item, Err(BackendError::new(err_msg.clone())));
+                    }
+                    return;
+                }
+            }
+        }
+
+        let conn = conn_slot.as_mut().expect("connected above");
+        let mut wire_buf = Vec::with_capacity(pending.len() * 240);
+        let mut corr_ids = Vec::with_capacity(pending.len());
+        let mut encode_err: Option<String> = None;
+
+        for item in &pending {
+            let corr = conn.next_corr();
+            corr_ids.push(corr);
+            let msg = ControlMessage::AppendCreate {
+                leader_term: None,
+                request: item.request,
+                now_unix_ms: item.now_unix_ms,
+            };
+            match msg.encode_frame(corr) {
+                Ok(frame) => wire_buf.extend_from_slice(&frame),
+                Err(e) => {
+                    encode_err = Some(format!("failed to encode AppendCreate frame: {e}"));
+                    break;
+                }
+            }
+        }
+
+        if let Some(msg) = encode_err {
+            for item in pending.drain(..) {
+                complete_submit(item, Err(BackendError::new(msg.clone())));
+            }
+            return;
+        }
+
+        if let Err(io_err) = write_all_retry(&mut conn.stream, &wire_buf) {
+            *conn_slot = None;
+            if attempt < max_leader_retries {
+                attempt += 1;
+                metrics.leader_retries.fetch_add(1, Ordering::Relaxed);
+                replicas.rotate_leader(leader_idx);
+                sleep_backoff(retry_backoff, attempt);
+                continue;
+            }
+            let err_msg = format!("log batch write failed ({target_addr}): {io_err}");
+            for item in pending.drain(..) {
+                complete_submit(item, Err(BackendError::new(err_msg.clone())));
+            }
+            return;
+        }
+
+        // Read correlated replies in FIFO order; any mid-batch I/O error or transient
+        // leader rejection collects unfinished items for idempotent retry.
+        let mut retry_next: Vec<PendingSubmit> = Vec::new();
+        let mut redirect_hint: Option<SocketAddr> = None;
+        let mut saw_transport_err: Option<String> = None;
+
+        let mut iter = pending.into_iter().zip(corr_ids);
+        while let Some((item, expected_corr)) = iter.next() {
+            match read_control_frame(&mut conn.stream) {
+                Ok((hdr, reply_msg)) => {
+                    if hdr.correlation_id != expected_corr {
+                        saw_transport_err = Some(format!(
+                            "correlation_id mismatch from {target_addr}: expected {expected_corr}, got {}",
+                            hdr.correlation_id
+                        ));
+                        retry_next.push(item);
+                        for (rem, _) in iter {
+                            retry_next.push(rem);
+                        }
+                        break;
+                    }
+                    match reply_msg {
+                        ControlMessage::AppendCreateReply {
+                            outcome: Some(out),
+                            error: None,
+                        } => {
+                            complete_submit(item, Ok(Ok(out)));
+                        }
+                        ControlMessage::AppendCreateReply {
+                            outcome: None,
+                            error: Some(err_str),
+                        } => {
+                            if is_transient_leader_error(&err_str) && attempt < max_leader_retries {
+                                if redirect_hint.is_none() {
+                                    redirect_hint = extract_redirect_addr(&err_str);
+                                }
+                                retry_next.push(item);
+                            } else {
+                                complete_submit(item, Ok(Err(err_str)));
+                            }
+                        }
+                        other => {
+                            saw_transport_err = Some(format!(
+                                "unexpected reply to AppendCreate from {target_addr}: {other:?}"
+                            ));
+                            retry_next.push(item);
+                            for (rem, _) in iter {
+                                retry_next.push(rem);
+                            }
+                            break;
+                        }
+                    }
+                }
+                Err(rpc_err) => {
+                    saw_transport_err =
+                        Some(format!("log batch read failed ({target_addr}): {rpc_err}"));
+                    retry_next.push(item);
+                    for (rem, _) in iter {
+                        retry_next.push(rem);
+                    }
+                    break;
+                }
+            }
+        }
+
+        if saw_transport_err.is_some() {
+            *conn_slot = None;
+        }
+
+        if retry_next.is_empty() {
+            return;
+        }
+
+        if attempt < max_leader_retries {
+            attempt += 1;
+            metrics.leader_retries.fetch_add(1, Ordering::Relaxed);
+            if let Some(hint) = redirect_hint {
+                replicas.redirect_to(hint);
+                *conn_slot = None;
+            } else {
+                replicas.rotate_leader(leader_idx);
+                if replicas.replica_count() > 1 {
+                    *conn_slot = None;
+                }
+            }
+            sleep_backoff(retry_backoff, attempt);
+            pending = retry_next;
+        } else {
+            let final_err = saw_transport_err.unwrap_or_else(|| {
+                format!(
+                    "shard {} leader unavailable after {} retries",
+                    replicas.shard_id, max_leader_retries
+                )
+            });
+            for item in retry_next {
+                complete_submit(item, Err(BackendError::new(final_err.clone())));
+            }
+            return;
+        }
+    }
+}
+
+fn sleep_backoff(base: Duration, attempt: usize) {
+    if base.is_zero() {
+        return;
+    }
+    let factor = 1u32
+        .checked_shl((attempt.saturating_sub(1)).min(4) as u32)
+        .unwrap_or(16);
+    let delay = base.saturating_mul(factor).min(Duration::from_millis(250));
+    thread::sleep(delay);
+}
+
+fn write_all_retry<W: Write>(writer: &mut W, mut buf: &[u8]) -> io::Result<()> {
+    while !buf.is_empty() {
+        match writer.write(buf) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    ErrorKind::WriteZero,
+                    "failed to write pipelined batch frame",
+                ));
+            }
+            Ok(n) => buf = &buf[n..],
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+enum ShardClientKind {
+    Remote(Arc<ShardReplicas>),
+    Embedded(SharedShardLog),
+}
+
+struct ShardHandle {
+    client: ShardClientKind,
+    batcher: ShardBatcher,
+}
+
+impl ShardHandle {
+    fn ping(&self) -> Result<(ShardId, LeaderTerm, u64), BackendError> {
+        match &self.client {
+            ShardClientKind::Remote(r) => r.execute_with_failover(LogClient::ping),
+            ShardClientKind::Embedded(s) => Ok(s.ping()),
+        }
+    }
+
+    fn query_job(&self, job_id: JobId) -> Result<JobQueryStatus, BackendError> {
+        match &self.client {
+            ShardClientKind::Remote(r) => r.execute_with_failover(|c| c.query_job(job_id)),
+            ShardClientKind::Embedded(s) => Ok(s.query_job(job_id)),
+        }
+    }
+
+    fn wait_ready_once(&self, job_id: JobId, wait_ms: u64) -> Result<JobReadyStatus, BackendError> {
+        match &self.client {
+            ShardClientKind::Remote(r) => {
+                r.execute_with_failover(|c| c.wait_ready(job_id, wait_ms))
+            }
+            ShardClientKind::Embedded(s) => Ok(s.wait_ready(job_id, wait_ms)),
+        }
+    }
+
+    fn list_jobs(&self) -> Result<Vec<JobSummary>, BackendError> {
+        match &self.client {
+            ShardClientKind::Remote(r) => r.execute_with_failover(LogClient::list_jobs),
+            ShardClientKind::Embedded(s) => Ok(s.list_jobs()),
+        }
+    }
+
+    fn list_workers(&self) -> Result<Vec<WorkerSummary>, BackendError> {
+        match &self.client {
+            ShardClientKind::Remote(r) => r.execute_with_failover(LogClient::list_workers),
+            ShardClientKind::Embedded(s) => Ok(s.list_workers()),
+        }
+    }
+}
+
+/// Multi-shard request-log backend with deterministic routing, per-shard pooled
+/// `LogClient`s, batched leader submission, and transient leader-error retry/redirect.
+pub struct MultiShardBackend {
+    ordered_ids: Vec<ShardId>,
+    shards: BTreeMap<ShardId, ShardHandle>,
+}
+
+impl MultiShardBackend {
+    /// Construct a remote multi-shard backend from [`MultiShardConfig`].
+    pub fn from_remote(config: MultiShardConfig) -> Result<Self, BackendError> {
+        if config.shards.is_empty() {
+            return Err(BackendError::new(
+                "multi-shard configuration must specify at least one shard",
+            ));
+        }
+
+        let mut shards = BTreeMap::new();
+        for ep in config.shards {
+            if ep.addrs.is_empty() {
+                return Err(BackendError::new(format!(
+                    "shard {} has no replica addresses",
+                    ep.shard_id
+                )));
+            }
+            if shards.contains_key(&ep.shard_id) {
+                return Err(BackendError::new(format!(
+                    "duplicate shard id {}",
+                    ep.shard_id
+                )));
+            }
+            let replicas = Arc::new(ShardReplicas::new(
+                ep.shard_id,
+                ep.addrs,
+                config.rpc_timeout,
+                config.max_leader_retries,
+            ));
+            let batcher = ShardBatcher::start(
+                ep.shard_id,
+                ShardBatchTarget::Remote(Arc::clone(&replicas)),
+                config.batch_window,
+                config.max_batch_size,
+                config.max_leader_retries,
+                config.retry_backoff,
+            );
+            shards.insert(
+                ep.shard_id,
+                ShardHandle {
+                    client: ShardClientKind::Remote(replicas),
+                    batcher,
+                },
+            );
+        }
+
+        let ordered_ids: Vec<ShardId> = shards.keys().copied().collect();
+        Ok(Self {
+            ordered_ids,
+            shards,
+        })
+    }
+
+    /// Construct an in-process embedded multi-shard backend (useful for fast deterministic tests).
+    pub fn from_embedded(
+        entries: Vec<(ShardId, SharedShardLog)>,
+        batch_window: Duration,
+    ) -> Result<Self, BackendError> {
+        if entries.is_empty() {
+            return Err(BackendError::new(
+                "embedded multi-shard backend requires at least one shard",
+            ));
+        }
+
+        let mut shards = BTreeMap::new();
+        for (shard_id, shared) in entries {
+            if shards.contains_key(&shard_id) {
+                return Err(BackendError::new(format!("duplicate shard id {shard_id}")));
+            }
+            let batcher = ShardBatcher::start(
+                shard_id,
+                ShardBatchTarget::Embedded(shared.clone()),
+                batch_window,
+                DEFAULT_MAX_BATCH_SIZE,
+                0,
+                Duration::ZERO,
+            );
+            shards.insert(
+                shard_id,
+                ShardHandle {
+                    client: ShardClientKind::Embedded(shared),
+                    batcher,
+                },
+            );
+        }
+
+        let ordered_ids: Vec<ShardId> = shards.keys().copied().collect();
+        Ok(Self {
+            ordered_ids,
+            shards,
+        })
+    }
+
+    /// Sorted list of configured shard IDs.
+    pub fn shard_ids(&self) -> &[ShardId] {
+        &self.ordered_ids
+    }
+
+    /// Number of configured shards.
+    pub fn shard_count(&self) -> u16 {
+        u16::try_from(self.ordered_ids.len()).unwrap_or(u16::MAX)
+    }
+
+    /// Map a logical create route slot to a configured [`ShardId`].
+    ///
+    /// When shards are standard `0..N`, this returns the exact slot index as `ShardId`.
+    pub fn resolve_create_shard(
+        &self,
+        tenant_id: TenantId,
+        request_id: &RequestId,
+        quota_mode: TenantQuotaMode,
+    ) -> ShardId {
+        let count = self.shard_count();
+        let slot = route_create(tenant_id, request_id, count, quota_mode) as usize;
+        self.ordered_ids[slot]
+    }
+
+    /// Resolve the owning shard for a create or resume request.
+    pub fn resolve_request_shard(
+        &self,
+        request: &JobCreateRequest,
+        quota_mode: TenantQuotaMode,
+    ) -> ShardId {
+        match request.flags.mode() {
+            CreateMode::Resume => route_resume(request.job_id),
+            CreateMode::Create => {
+                self.resolve_create_shard(request.tenant_id, &request.request_id, quota_mode)
+            }
+        }
+    }
+
+    /// Submit a create or resume request to a specific shard through its batching leader submitter.
+    pub fn append_create_to_shard(
+        &self,
+        shard_id: ShardId,
+        request: JobCreateRequest,
+        now_unix_ms: u64,
+    ) -> CreateReply {
+        let Some(handle) = self.shards.get(&shard_id) else {
+            return Ok(Err(format!(
+                "job {}:{} not found",
+                shard_id, request.job_id.sequence
+            )));
+        };
+        handle.batcher.submit(request, now_unix_ms)
+    }
+
+    /// Route and submit a create or resume request automatically according to `quota_mode`.
+    pub fn append_create_routed(
+        &self,
+        request: JobCreateRequest,
+        now_unix_ms: u64,
+        quota_mode: TenantQuotaMode,
+    ) -> CreateReply {
+        let target_shard = self.resolve_request_shard(&request, quota_mode);
+        self.append_create_to_shard(target_shard, request, now_unix_ms)
+    }
+
+    /// Ping a specific shard to retrieve its `(shard_id, leader_term, log_index)`.
+    pub fn ping_shard(
+        &self,
+        shard_id: ShardId,
+    ) -> Result<(ShardId, LeaderTerm, u64), BackendError> {
+        let handle = self
+            .shards
+            .get(&shard_id)
+            .ok_or_else(|| BackendError::new(format!("unknown shard {shard_id}")))?;
+        handle.ping()
+    }
+
+    /// Query full status of `job_id` directly on `job_id.shard`.
+    ///
+    /// Returns `found: false` if `job_id.shard` is not configured.
+    pub fn query_job(&self, job_id: JobId) -> Result<JobQueryStatus, BackendError> {
+        let Some(handle) = self.shards.get(&job_id.shard) else {
+            return Ok(not_found_query_status(job_id));
+        };
+        handle.query_job(job_id)
+    }
+
+    /// Perform one bounded `WaitReady` RPC on `job_id.shard`.
+    pub fn wait_ready_once(
+        &self,
+        job_id: JobId,
+        wait_ms: u64,
+    ) -> Result<JobReadyStatus, BackendError> {
+        let Some(handle) = self.shards.get(&job_id.shard) else {
+            return Ok(not_found_ready_status(job_id));
+        };
+        handle.wait_ready_once(job_id, wait_ms)
+    }
+
+    /// Wait up to `wait_ms` (clamped to [`MAX_LONG_POLL_WAIT_MS`]) on `job_id.shard`.
+    pub fn wait_ready(
+        &self,
+        job_id: JobId,
+        wait_ms: u64,
+        stop: &AtomicBool,
+    ) -> Result<JobReadyStatus, BackendError> {
+        let clamped_ms = wait_ms.min(MAX_LONG_POLL_WAIT_MS);
+        if clamped_ms == 0 {
+            return self.wait_ready_once(job_id, 0);
+        }
+
+        let deadline = Instant::now() + Duration::from_millis(clamped_ms);
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let remaining_ms = u64::try_from(remaining.as_millis()).unwrap_or(u64::MAX);
+            let slice_ms = remaining_ms.clamp(1, WAIT_READY_SLICE_MS);
+            let st = self.wait_ready_once(job_id, slice_ms)?;
+            if is_ready_wait_terminal(&st)
+                || stop.load(Ordering::Acquire)
+                || Instant::now() >= deadline
+            {
+                return Ok(st);
+            }
+        }
+    }
+
+    /// List all jobs tracked by a single shard.
+    pub fn list_jobs_for_shard(&self, shard_id: ShardId) -> Result<Vec<JobSummary>, BackendError> {
+        let handle = self
+            .shards
+            .get(&shard_id)
+            .ok_or_else(|| BackendError::new(format!("unknown shard {shard_id}")))?;
+        handle.list_jobs()
+    }
+
+    /// Aggregate job summaries across all configured shards, sorted by [`JobId`].
+    pub fn list_jobs(&self) -> Result<Vec<JobSummary>, BackendError> {
+        let mut all = Vec::new();
+        for handle in self.shards.values() {
+            let mut shard_jobs = handle.list_jobs()?;
+            all.append(&mut shard_jobs);
+        }
+        all.sort_unstable_by_key(|j| j.job_id);
+        Ok(all)
+    }
+
+    /// List workers known to a specific shard.
+    pub fn list_workers_for_shard(
+        &self,
+        shard_id: ShardId,
+    ) -> Result<Vec<WorkerSummary>, BackendError> {
+        let handle = self
+            .shards
+            .get(&shard_id)
+            .ok_or_else(|| BackendError::new(format!("unknown shard {shard_id}")))?;
+        handle.list_workers()
+    }
+
+    /// Aggregate and deduplicate workers across all configured shards, preferring the
+    /// highest `lease_term` entry per [`WorkerId`].
+    pub fn list_workers(&self) -> Result<Vec<WorkerSummary>, BackendError> {
+        let mut by_id: BTreeMap<WorkerId, WorkerSummary> = BTreeMap::new();
+        for handle in self.shards.values() {
+            for w in handle.list_workers()? {
+                match by_id.get(&w.worker_id) {
+                    Some(existing) if existing.lease_term > w.lease_term => {}
+                    _ => {
+                        by_id.insert(w.worker_id, w);
+                    }
+                }
+            }
+        }
+        Ok(by_id.into_values().collect())
+    }
+
+    /// Inspect batching and retry metrics for `shard_id`.
+    pub fn batch_metrics(&self, shard_id: ShardId) -> Option<BatchMetrics> {
+        self.shards.get(&shard_id).map(|h| h.batcher.metrics())
+    }
+
+    /// Explicitly shut down all per-shard batcher threads.
+    pub fn shutdown(&self) {
+        for handle in self.shards.values() {
+            handle.batcher.shutdown();
+        }
+    }
+}
+
+impl Drop for MultiShardBackend {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn is_ready_wait_terminal(st: &JobReadyStatus) -> bool {
+    !st.found
+        || st.ready
+        || st.state == JobState::Exited
+        || st.failed_code != 0
+        || !st.failed_message.is_empty()
+}
+
+fn not_found_query_status(job_id: JobId) -> JobQueryStatus {
+    JobQueryStatus {
+        found: false,
+        job_id,
+        state: JobState::Pending,
+        create_request: None,
+        placement: None,
+        ready: false,
+        control_endpoint: String::new(),
+        failed_code: 0,
+        failed_message: String::new(),
+        exit: None,
+        exit_count: 0,
+    }
+}
+
+fn not_found_ready_status(job_id: JobId) -> JobReadyStatus {
+    JobReadyStatus {
+        found: false,
+        job_id,
+        state: JobState::Pending,
+        placement: None,
+        ready: false,
+        control_endpoint: String::new(),
+        failed_code: 0,
+        failed_message: String::new(),
+        exit: None,
+        exit_count: 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rvisor_infra_log::{LogServer, ShardLog};
+    use rvisor_protocol::{
+        AffinityHint, BlobClass, BlobTag, CreateFlags, HashAlgorithm, JobKind, JobTier,
+        PreemptionOutcome, RECORD_VERSION,
+    };
+    use std::collections::HashSet;
+
+    fn dummy_create(tenant_id: TenantId, req_byte: u8) -> JobCreateRequest {
+        let mut req_id = [0u8; 16];
+        req_id[0] = req_byte;
+        req_id[15] = req_byte.wrapping_mul(17);
+        JobCreateRequest {
+            record_version: RECORD_VERSION,
+            blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
+            kind: JobKind::Sandbox,
+            shape_class: 0,
+            tenant_id,
+            request_id: req_id,
+            manifest_digest: [0u8; 32],
+            spec_digest: [0xaa; 32],
+            cpu_millis: 1000,
+            memory_mib: 512,
+            deadline_unix_ms: u64::MAX,
+            flags: CreateFlags::new(
+                CreateMode::Create,
+                JobTier::OnDemand,
+                PreemptionOutcome::Move,
+                false,
+            ),
+            policy_id: 0,
+            affinity_hint: AffinityHint::default(),
+            job_id: JobId::ZERO,
+        }
+    }
+
+    #[test]
+    fn small_tenant_pinned_to_home_shard_and_large_tenant_splits_deterministically() {
+        let shard_count = 8;
+        let expected_home = home_shard(42, shard_count);
+
+        // Small tenant: every distinct request_id lands on exact same home shard.
+        for i in 0..=255u8 {
+            let req = dummy_create(42, i);
+            assert_eq!(
+                route_create(42, &req.request_id, shard_count, TenantQuotaMode::HomeShard),
+                expected_home
+            );
+        }
+
+        // Large tenant: distributes across multiple shards and matches rvisor_infra_log::route_shard.
+        let mut seen_shards = HashSet::new();
+        for i in 0..=255u8 {
+            let req = dummy_create(99, i);
+            let s1 = route_create(
+                99,
+                &req.request_id,
+                shard_count,
+                TenantQuotaMode::SplitAcrossShards,
+            );
+            let s2 = route_create(
+                99,
+                &req.request_id,
+                shard_count,
+                TenantQuotaMode::SplitAcrossShards,
+            );
+            assert_eq!(s1, s2, "retry must land on exact same shard");
+            assert_eq!(s1, rvisor_infra_log::route_shard(&req, shard_count));
+            seen_shards.insert(s1);
+        }
+        assert!(
+            seen_shards.len() >= 6,
+            "expected SplitAcrossShards to spread across shards, got {:?}",
+            seen_shards
+        );
+
+        // Resume always pins to job_id.shard regardless of tenant or request_id.
+        let job_id = JobId::new(5, 12345);
+        assert_eq!(route_resume(job_id), 5);
+        let mut resume_req = dummy_create(42, 7);
+        resume_req.flags = CreateFlags::new(
+            CreateMode::Resume,
+            JobTier::Spot,
+            PreemptionOutcome::Stop,
+            false,
+        );
+        resume_req.job_id = job_id;
+        assert_eq!(
+            route_request(&resume_req, shard_count, TenantQuotaMode::HomeShard),
+            5
+        );
+        assert_eq!(
+            route_request(&resume_req, shard_count, TenantQuotaMode::SplitAcrossShards),
+            5
+        );
+    }
+
+    #[test]
+    fn transient_leader_error_classification_and_redirect_parsing() {
+        assert!(is_transient_leader_error(
+            "stale leader term: current=5, got=4"
+        ));
+        assert!(is_transient_leader_error(
+            "future leader term: current=5, got=6"
+        ));
+        assert!(is_transient_leader_error(
+            "NotLeader: redirect=127.0.0.1:41234"
+        ));
+        assert!(!is_transient_leader_error("job 0:1 not found"));
+        assert!(!is_transient_leader_error(
+            "request expired: now=2 > deadline=1"
+        ));
+
+        assert_eq!(
+            extract_redirect_addr("NotLeader: redirect=127.0.0.1:41234"),
+            Some("127.0.0.1:41234".parse().unwrap())
+        );
+        assert_eq!(
+            extract_redirect_addr("not leader (leader=127.0.0.1:5002, term=9)"),
+            Some("127.0.0.1:5002".parse().unwrap())
+        );
+        assert_eq!(extract_redirect_addr("not leader"), None);
+    }
+
+    #[test]
+    fn batched_submission_coalesces_concurrent_creates_and_redirects_on_not_leader() {
+        // Real leader LogServer on shard 0.
+        let leader_log = SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(2)));
+        let leader_srv = LogServer::bind("127.0.0.1:0", leader_log.clone()).expect("bind leader");
+        let leader_addr = leader_srv.local_addr();
+
+        // Mock follower TCP server that replies with NotLeader + redirect=<leader_addr>.
+        let follower_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind follower");
+        let follower_addr = follower_listener.local_addr().unwrap();
+        let stop_follower = Arc::new(AtomicBool::new(false));
+        let stop_f = Arc::clone(&stop_follower);
+        let follower_thread = thread::spawn(move || {
+            let _ = follower_listener.set_nonblocking(true);
+            while !stop_f.load(Ordering::Acquire) {
+                match follower_listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        while let Ok((hdr, _msg)) = read_control_frame(&mut stream) {
+                            let reply = ControlMessage::AppendCreateReply {
+                                outcome: None,
+                                error: Some(format!("NotLeader: redirect={leader_addr}")),
+                            };
+                            let _ = rvisor_infra_log::rpc::write_control_frame(
+                                &mut stream,
+                                hdr.correlation_id,
+                                &reply,
+                            );
+                        }
+                    }
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        // Start pointing at follower first; backend must redirect to leader_addr cleanly!
+        let backend = Arc::new(
+            MultiShardBackend::from_remote(
+                MultiShardConfig::new(vec![ShardEndpoint::replicated(
+                    0,
+                    vec![follower_addr, leader_addr],
+                )])
+                .with_batch_window(Duration::from_millis(10))
+                .with_retry_backoff(Duration::from_millis(2)),
+            )
+            .expect("build multi-shard backend"),
+        );
+
+        let mut handles = Vec::new();
+        for i in 1..=8u8 {
+            let b = Arc::clone(&backend);
+            handles.push(thread::spawn(move || {
+                b.append_create_routed(dummy_create(1, i), 1000, TenantQuotaMode::HomeShard)
+            }));
+        }
+        let mut job_ids = HashSet::new();
+        for h in handles {
+            let out = h.join().unwrap().expect("rpc ok").expect("create ok");
+            assert_eq!(out.job_id.shard, 0);
+            job_ids.insert(out.job_id);
+        }
+        assert_eq!(job_ids.len(), 8);
+
+        let m = backend.batch_metrics(0).unwrap();
+        assert_eq!(m.items_submitted, 8);
+        assert!(
+            m.leader_retries >= 1,
+            "expected leader redirect retry: {m:?}"
+        );
+        assert!(
+            m.batches_submitted < 8,
+            "expected concurrent creates to coalesce into batches: {m:?}"
+        );
+
+        stop_follower.store(true, Ordering::Release);
+        backend.shutdown();
+        let _ = follower_thread.join();
+    }
+}
