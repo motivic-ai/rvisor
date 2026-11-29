@@ -953,6 +953,15 @@ fn protocol_error_after_parked_durable_calls_flushes_once_and_closes() {
     server.shutdown();
 }
 
+/// Lets the gated call go even when the test panics, so the server can shut down.
+struct ReleaseOnDrop<'a>(&'a Barrier);
+
+impl Drop for ReleaseOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.wait();
+    }
+}
+
 /// Holds the connection thread in a `METHOD_GATE` call while `chunk` and a half close are
 /// sent, so the server reads both in one read.
 fn send_last_chunk_with_eof(chunk: &[u8]) -> (Arc<ParkedBurstHandler>, RvrpServer, TcpStream) {
@@ -970,9 +979,10 @@ fn send_last_chunk_with_eof(chunk: &[u8]) -> (Arc<ParkedBurstHandler>, RvrpServe
         .unwrap();
     let gate = handler.gate.as_ref().unwrap();
     gate.wait();
+    let release = ReleaseOnDrop(gate);
     raw.write_all(chunk).unwrap();
     raw.shutdown(Shutdown::Write).unwrap();
-    gate.wait();
+    drop(release);
     let (hdr, got) = read_raw_frame(&mut raw);
     assert_eq!((hdr.frame_type, hdr.stream_id), (FRAME_DATA, 1));
     assert_eq!(got, b"ok:g");
