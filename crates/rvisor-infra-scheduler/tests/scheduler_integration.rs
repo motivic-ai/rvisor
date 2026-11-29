@@ -1931,3 +1931,93 @@ fn refuses_function_and_workflow_job_kinds_by_name_without_spawning_or_blocking_
         );
     }
 }
+
+/// A worker whose session drops ends its placements once that session's lease lapses, unless a
+/// later session joined meanwhile, even if the later one has dropped too: that one's own lapse
+/// sweeps them. Otherwise a crash-looping worker gets `Killed` written for wardens still alive.
+#[test]
+fn departure_sweep_waits_for_the_latest_session_of_a_flapping_worker() {
+    let mut config = SchedulerConfig::embedded_in_memory("127.0.0.1:0");
+    config.lease_duration_ms = 2_000;
+    config.fence_margin_ms = 500;
+    let sched = SchedulerServer::start(config).expect("start scheduler");
+    let shared_log = sched.shared_log().expect("embedded log").clone();
+
+    let (mut first, _) = join_worker(
+        sched.local_addr(),
+        "flapping-host",
+        default_probe(HostArch::Arm64, false),
+    );
+    let first_joined = Instant::now();
+    let now = now_unix_ms();
+    let job_id = shared_log
+        .append_create(
+            None,
+            make_create([0xD7; 16], JobTier::OnDemand, now + 60_000),
+            now,
+        )
+        .expect("create")
+        .job_id;
+    let item = match read_frame(&mut first) {
+        WorkerMessage::SpawnBatch(b) => b.items[0],
+        other => panic!("expected SpawnBatch, got {other:?}"),
+    };
+    send_frame(
+        &mut first,
+        &WorkerMessage::SpawnReadyEvent(SpawnReadyEvent {
+            request_id: item.request_id,
+            job_id,
+            attempt: item.attempt,
+            epoch: item.epoch,
+            outcome: ReadyOutcome::Ready {
+                control_endpoint: "unix:///nonexistent/ready.sock".into(),
+            },
+        }),
+        2,
+    );
+    let ready = shared_log.wait_ready(job_id, 5_000);
+    assert!(ready.ready, "{ready:?}");
+
+    drop(first);
+    wait_for_worker_count(&sched, 0, Duration::from_secs(1));
+    thread::sleep(
+        (first_joined + Duration::from_millis(1_000)).saturating_duration_since(Instant::now()),
+    );
+    let (second, _) = join_worker(
+        sched.local_addr(),
+        "flapping-host",
+        default_probe(HostArch::Arm64, false),
+    );
+    let second_joined = Instant::now();
+    drop(second);
+    wait_for_worker_count(&sched, 0, Duration::from_secs(1));
+
+    let past_first_lease = first_joined + Duration::from_millis(2_300);
+    thread::sleep(past_first_lease.saturating_duration_since(Instant::now()));
+    let q = shared_log.query_job(job_id);
+    assert!(
+        Instant::now() + Duration::from_millis(200) < second_joined + Duration::from_millis(2_000),
+        "the host stalled past the second lease; nothing was tested"
+    );
+    assert_ne!(
+        q.state,
+        JobState::Exited,
+        "the first session's lapse must not end a placement a later session holds"
+    );
+
+    let deadline = second_joined + Duration::from_secs(10);
+    loop {
+        let q = shared_log.query_job(job_id);
+        if q.state == JobState::Exited {
+            let exit = q.exit.expect("exit record");
+            assert_eq!(exit.reason, ExitReason::Killed);
+            assert_eq!(q.exit_count, 1);
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the latest session's lapse never ended it: {q:?}"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+}

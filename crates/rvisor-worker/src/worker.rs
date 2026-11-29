@@ -601,12 +601,25 @@ impl WorkerShared {
                 state.request_index.remove(&(request_id, attempt));
             }
             state.prune_expired_entries(now_ms);
+            state.record_exited_sandbox(job_id, epoch);
+            let exit = ExitRecord {
+                record_version: rvisor_protocol::RECORD_VERSION,
+                job_id,
+                reason: ExitReason::Failed,
+                worker_id: state.worker_id,
+                epoch,
+                attempt,
+                exit_code: code,
+                exited_at_unix_ms: now_ms,
+            };
+            state.exit_outbox.insert((job_id, attempt, epoch), exit);
             if let Err(err) = self.persist_locked(&state) {
                 eprintln!(
                     "rvisor-worker: failed to persist worker journal on startup failure: {err}"
                 );
             }
         }
+        self.outbox_cv.notify_all();
         let _ = self.hooks.tls_signer.revoke_job_keys(job_id);
         let _ = self
             .hooks
@@ -3888,5 +3901,127 @@ mod tests {
             resolved,
             Some(ItemAdmission::Refuse(RefusalReason::Draining))
         ));
+    }
+
+    fn starting_entry(job_id: JobId, epoch: PlacementEpoch) -> ActiveSandboxEntry {
+        ActiveSandboxEntry {
+            record: ActiveSandboxRecord {
+                job_id,
+                request_id: [0x5A; 16],
+                attempt: Attempt(1),
+                epoch,
+                worker_id: 1,
+                limits: JobLimits {
+                    cpu_millis: 100,
+                    memory_mib: 64,
+                },
+                deadline_unix_ms: now_unix_ms() + 60_000,
+                control_socket_path: PathBuf::from("/nonexistent/sock"),
+                exit_journal_path: PathBuf::from("/nonexistent/exit"),
+                runtime: JobRuntime::Rvisor,
+            },
+            control: Arc::new(SandboxControl::new()),
+        }
+    }
+
+    /// The job leaves the active table, its `Failed` exit enters the outbox and the exited
+    /// table in the same journal write, and a terminate then answers `AlreadyExited`.
+    fn assert_failure_recorded(tmp: &TestTempDir, shared: &WorkerShared, job_id: JobId) {
+        let epoch = PlacementEpoch(1);
+        {
+            let state = shared.state.lock().unwrap();
+            assert!(!state.sandboxes.contains_key(&job_id));
+            assert_eq!(state.exited_sandboxes.get(&job_id), Some(&epoch));
+            let exit = state.exit_outbox[&(job_id, Attempt(1), epoch)];
+            assert_eq!((exit.reason, exit.worker_id), (ExitReason::Failed, 1));
+        }
+        let journaled = JournalStore::open(tmp.0.join("journal"))
+            .unwrap()
+            .load()
+            .unwrap();
+        assert!(
+            journaled
+                .exit_outbox
+                .iter()
+                .any(|r| r.job_id == job_id && r.reason == ExitReason::Failed),
+            "the exit must be durable with the failure"
+        );
+        assert!(journaled.active_jobs.iter().all(|r| r.job_id != job_id));
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let writer = FrameWriter::new(TcpStream::connect(listener.local_addr().unwrap()).unwrap());
+        let (mut peer, _) = listener.accept().unwrap();
+        let req = TerminateRequest {
+            leader_term: LeaderTerm(1),
+            lease_term: LeaseTerm(1),
+            job_id,
+            epoch,
+            grace_ms: 0,
+        };
+        handle_terminate_request(shared, &writer, 9, req, false).unwrap();
+        match crate::wire::read_worker_frame(&mut peer).unwrap() {
+            Some((_, WorkerMessage::TerminateResponse(resp))) => {
+                assert_eq!(resp.status, TerminateStatus::AlreadyExited);
+            }
+            other => panic!("expected TerminateResponse, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn startup_failure_records_its_exit_in_one_journal_write() {
+        let tmp = TestTempDir::new("rvisor-unit-startup-exit");
+        let job_id = JobId::new(1, 77);
+        let mut state = test_worker_state(30_000, 5_000);
+        state
+            .sandboxes
+            .insert(job_id, starting_entry(job_id, PlacementEpoch(1)));
+        let shared = make_test_shared(&tmp, state, Arc::new(LocalSnapshotBackend), None);
+        shared.record_startup_failure(
+            job_id,
+            [0x5A; 16],
+            Attempt(1),
+            PlacementEpoch(1),
+            now_unix_ms() + 60_000,
+            -10,
+            "blob error".into(),
+        );
+        assert_failure_recorded(&tmp, &shared, job_id);
+    }
+
+    #[test]
+    fn supervisor_spawn_failure_rollback_records_its_exit() {
+        let tmp = TestTempDir::new("rvisor-unit-rollback-exit");
+        let job_id = JobId::new(1, 78);
+        let mut state = test_worker_state(30_000, 5_000);
+        let entry = starting_entry(job_id, PlacementEpoch(1));
+        let control = Arc::clone(&entry.control);
+        state.sandboxes.insert(job_id, entry);
+        let shared = make_test_shared(&tmp, state, Arc::new(LocalSnapshotBackend), None);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let writer = FrameWriter::new(TcpStream::connect(listener.local_addr().unwrap()).unwrap());
+        let (mut peer, _) = listener.accept().unwrap();
+        crate::supervisor::rollback_fresh_supervisor_spawn_failure(
+            &shared,
+            &control,
+            &writer,
+            5,
+            job_id,
+            [0x5A; 16],
+            Attempt(1),
+            PlacementEpoch(1),
+            now_unix_ms() + 60_000,
+            "thread spawn failed".into(),
+        );
+        assert!(matches!(
+            crate::wire::read_worker_frame(&mut peer).unwrap(),
+            Some((
+                _,
+                WorkerMessage::SpawnReadyEvent(SpawnReadyEvent {
+                    outcome: ReadyOutcome::Failed { .. },
+                    ..
+                })
+            ))
+        ));
+        assert_failure_recorded(&tmp, &shared, job_id);
     }
 }

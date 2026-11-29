@@ -100,7 +100,11 @@ fn placed_job_terminal_warden_mode() {
     let deadline = Instant::now() + Duration::from_secs(20);
     while Instant::now() < deadline && std::os::unix::process::parent_id() == parent {
         match server.recv_command_timeout(Duration::from_millis(50)) {
-            Ok(Some(ControlCommand::StartColdBoot(_))) if silent => {}
+            Ok(Some(ControlCommand::StartColdBoot(_))) if silent => {
+                if let Ok(marker) = std::env::var("RVISOR_PJT_STARTED") {
+                    let _ = fs::write(marker, b"");
+                }
+            }
             Ok(Some(ControlCommand::StartColdBoot(start))) => {
                 let _ = server.notify_start_failed(
                     -10,
@@ -130,7 +134,8 @@ fn write_warden_launcher(dir: &Path, mode: &str) -> PathBuf {
              *) shift ;;\n\
            esac\n\
          done\n\
-         RVISOR_PJT_WARDEN_SOCK=\"$SOCK\" RVISOR_PJT_WARDEN_MODE={mode} exec \"{}\" --exact placed_job_terminal_warden_mode --nocapture\n",
+         RVISOR_PJT_WARDEN_SOCK=\"$SOCK\" RVISOR_PJT_WARDEN_MODE={mode} RVISOR_PJT_STARTED=\"{}\" exec \"{}\" --exact placed_job_terminal_warden_mode --nocapture\n",
+        dir.join("started").display(),
         std::env::current_exe().expect("current_exe").display()
     );
     fs::write(&path, script).expect("write launcher");
@@ -339,6 +344,7 @@ fn terminate_right_after_a_failing_create_ends_in_one_exit_record() {
                 status == 409 && body.contains("job_not_placed") && Instant::now() < deadline,
                 "terminate of {id}: {status} {body}"
             );
+            thread::sleep(Duration::from_millis(20));
         }
         assert_failed_exit_once(&wait_exited(&stack, &id));
     }
@@ -367,19 +373,25 @@ fn a_spawn_on_a_worker_that_departs_ends_in_an_exit_record() {
         "silent",
         &["--lease-duration-ms", "3000", "--fence-margin-ms", "1000"],
     );
-    let (status, body) = create(&stack, "{}");
+    let (status, body) = create(&stack, &format!(r#"{{"spec_digest":"{UNKNOWN_SPEC}"}}"#));
     assert!(status == 200 || status == 201, "{body}");
     let id = job_id(&body);
-    let deadline = Instant::now() + Duration::from_secs(60);
-    loop {
-        let (_, body) = http(stack.api, "GET", &format!("/v1/sandboxes/{id}"), "");
-        if body.contains(r#""state":"placed""#) {
-            break;
-        }
-        assert!(Instant::now() < deadline, "{id} never placed: {body}");
-        thread::sleep(Duration::from_millis(20));
-    }
+    assert!(
+        wait_for_file(&stack.tmp.0.join("started"), Duration::from_secs(60)),
+        "the silent warden never received its start"
+    );
     let _ = stack.worker.0.kill();
     let _ = stack.worker.0.wait();
     assert_failed_exit_once(&wait_exited(&stack, &id));
+}
+
+fn wait_for_file(path: &Path, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if path.exists() {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    false
 }

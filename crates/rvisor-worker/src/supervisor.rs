@@ -749,6 +749,17 @@ pub(crate) fn rollback_fresh_supervisor_spawn_failure(
     message: String,
 ) {
     control.mark_closed();
+    let failed_event = WorkerMessage::SpawnReadyEvent(SpawnReadyEvent {
+        request_id,
+        job_id,
+        attempt,
+        epoch,
+        outcome: ReadyOutcome::Failed {
+            code: -1,
+            message: message.clone(),
+        },
+    });
+    let _ = reply_writer.send(&failed_event, correlation_id);
     shared.record_startup_failure(
         job_id,
         request_id,
@@ -756,16 +767,8 @@ pub(crate) fn rollback_fresh_supervisor_spawn_failure(
         epoch,
         deadline_unix_ms,
         -1,
-        message.clone(),
+        message,
     );
-    let failed_event = WorkerMessage::SpawnReadyEvent(SpawnReadyEvent {
-        request_id,
-        job_id,
-        attempt,
-        epoch,
-        outcome: ReadyOutcome::Failed { code: -1, message },
-    });
-    let _ = reply_writer.send(&failed_event, correlation_id);
 }
 
 /// Spawn a dedicated supervisor thread for a live warden re-attached on restart.
@@ -800,6 +803,9 @@ pub fn spawn_reattached_supervisor(
 }
 
 fn run_fresh_supervisor(shared: Arc<WorkerShared>, mut spec: FreshLaunchSpec) {
+    // The create deadline, read once and kept on the monotonic clock: it bounds start-up.
+    let start_deadline = Instant::now()
+        + Duration::from_millis(spec.item.deadline_unix_ms.saturating_sub(now_unix_ms()));
     // Fence check #1: abort immediately before launching or handing off a pre-started warden
     // if the worker self-fenced while this supervisor thread was being scheduled.
     if spec.control.was_force_fence_killed() {
@@ -1068,7 +1074,7 @@ fn run_fresh_supervisor(shared: Arc<WorkerShared>, mut spec: FreshLaunchSpec) {
                     fail_startup(&shared, &spec, None, code, msg);
                     return;
                 }
-                if now_unix_ms() >= spec.item.deadline_unix_ms {
+                if Instant::now() >= start_deadline {
                     fail_startup(
                         &shared,
                         &spec,
@@ -1198,6 +1204,19 @@ fn fail_startup(
         let _ = fs::remove_dir_all(dir);
     }
 
+    // The ready event goes first so the scheduler logs why before it logs the exit; a crash
+    // between the two leaves the job journaled, and restart recovery then reports its exit.
+    let failed_event = WorkerMessage::SpawnReadyEvent(SpawnReadyEvent {
+        request_id: spec.item.request_id,
+        job_id: spec.item.job_id,
+        attempt: spec.item.attempt,
+        epoch: spec.item.epoch,
+        outcome: ReadyOutcome::Failed {
+            code,
+            message: message.clone(),
+        },
+    });
+    let _ = spec.reply_writer.send(&failed_event, spec.correlation_id);
     shared.record_startup_failure(
         spec.item.job_id,
         spec.item.request_id,
@@ -1205,28 +1224,8 @@ fn fail_startup(
         spec.item.epoch,
         spec.item.deadline_unix_ms,
         code,
-        message.clone(),
+        message,
     );
-
-    let failed_event = WorkerMessage::SpawnReadyEvent(SpawnReadyEvent {
-        request_id: spec.item.request_id,
-        job_id: spec.item.job_id,
-        attempt: spec.item.attempt,
-        epoch: spec.item.epoch,
-        outcome: ReadyOutcome::Failed { code, message },
-    });
-    let _ = spec.reply_writer.send(&failed_event, spec.correlation_id);
-    let exit = ExitRecord {
-        record_version: RECORD_VERSION,
-        job_id: spec.item.job_id,
-        reason: ExitReason::Failed,
-        worker_id: spec.worker_id,
-        epoch: spec.item.epoch,
-        attempt: spec.item.attempt,
-        exit_code: code,
-        exited_at_unix_ms: now_unix_ms(),
-    };
-    shared.record_sandbox_exit(exit, &spec.socket_path, &spec.exit_journal_path);
 }
 
 fn monitor_warden_until_exit(

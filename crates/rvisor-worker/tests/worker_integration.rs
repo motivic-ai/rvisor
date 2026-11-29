@@ -1441,6 +1441,24 @@ fn argv0_dispatch_addr_file_boot_error_and_hard_kill_fallback() {
         WorkerMessage::SpawnReadyEvent(ev)
             if matches!(ev.outcome, ReadyOutcome::Failed { code: 77, .. })
     ));
+    // The failed spawn also ends in a durable exit record.
+    let (exit_hdr, exit) = read_worker_frame(&mut conn);
+    let WorkerMessage::ExitReport(exit) = exit else {
+        panic!("expected the failed spawn's ExitReport, got {exit:?}");
+    };
+    assert_eq!(
+        (exit.record.reason, exit.record.exit_code),
+        (ExitReason::Failed, 77)
+    );
+    write_worker_msg(
+        &mut conn,
+        &WorkerMessage::ExitAck {
+            job_id: exit.record.job_id,
+            attempt: exit.record.attempt,
+            epoch: exit.record.epoch,
+        },
+        exit_hdr.correlation_id,
+    );
 
     // Capacity must have been released after startup failure.
     write_worker_msg(

@@ -508,6 +508,8 @@ struct SchedulerState {
     leader_term: LeaderTerm,
     shutdown: bool,
     workers: HashMap<WorkerId, WorkerEntry>,
+    /// Lease term of each worker's most recent session, kept after it ends.
+    latest_session: HashMap<WorkerId, LeaseTerm>,
     worker_table: WorkerTable,
     reservations: ReservationTracker,
     placement_seed: u64,
@@ -527,6 +529,7 @@ impl SchedulerState {
             leader_term: initial_leader_term,
             shutdown: false,
             workers: HashMap::new(),
+            latest_session: HashMap::new(),
             worker_table: WorkerTable::new(),
             reservations: ReservationTracker::new(shard_id),
             placement_seed: 0,
@@ -1388,9 +1391,10 @@ impl MembershipWorkerSink for SchedulerBridgeSink {
             {
                 let entry = state.workers.remove(&worker_id).expect("checked above");
                 let rpcs = state.drain_rpcs_for_session(worker_id, entry.lease_term);
-                (true, Some(entry.outbound), Some(rpcs))
+                let session = (entry.lease_term, entry.lease_expires_at);
+                (Some(session), Some(entry.outbound), Some(rpcs))
             } else {
-                (false, None, None)
+                (None, None, None)
             }
         };
         if let Some(outbound) = old_outbound {
@@ -1399,10 +1403,11 @@ impl MembershipWorkerSink for SchedulerBridgeSink {
         if let Some(rpcs) = rpcs {
             rpcs.notify_all();
         }
-        if removed && !self.shared.is_shutdown() {
+        if let Some((session_term, lease_expires_at)) = removed
+            && !self.shared.is_shutdown()
+        {
             let _ = self.shared.log.unregister_worker(worker_id);
-            let shared = Arc::clone(&self.shared);
-            thread::spawn(move || finish_departed_placements(&shared, worker_id, lease_term));
+            arm_departure_sweep(&self.shared, worker_id, session_term, lease_expires_at);
         }
     }
 
@@ -2536,6 +2541,8 @@ fn handle_worker_connection(
                 outbound: Arc::clone(&outbound),
             };
             let summary = entry.to_summary(&state.worker_table, &state.reservations);
+            let latest = state.latest_session.entry(worker_id).or_insert(lease_term);
+            *latest = (*latest).max(lease_term);
             let superseded = if let Some(old) = state.workers.insert(worker_id, entry) {
                 let rpcs = state.drain_rpcs_for_session(worker_id, old.lease_term);
                 Some((old.outbound, rpcs))
@@ -2659,19 +2666,37 @@ fn cleanup_worker_disconnect(
         && !shared.is_shutdown()
     {
         let _ = shared.log.unregister_worker(worker_id);
-        // A worker that rejoins before its lease lapses keeps its placements.
-        let shared = Arc::clone(shared);
-        thread::spawn(move || {
-            wait_until_deadline_or_stop(lease_expires_at, &shared.stop);
-            let rejoined = shared
-                .lock_state()
-                .workers
-                .get(&worker_id)
-                .is_some_and(|w| w.lease_term > lease_term);
-            if !rejoined && !shared.is_shutdown() {
-                finish_departed_placements(&shared, worker_id, lease_term);
-            }
-        });
+        arm_departure_sweep(shared, worker_id, lease_term, lease_expires_at);
+    }
+}
+
+/// Once the session's lease has lapsed, the worker has fenced itself: end its placements,
+/// unless a later session has joined since (it keeps them, and its own lapse sweeps them).
+fn arm_departure_sweep(
+    shared: &Arc<SchedulerShared>,
+    worker_id: WorkerId,
+    lease_term: LeaseTerm,
+    lease_expires_at: Instant,
+) {
+    let shared = Arc::clone(shared);
+    let sweep = move || {
+        wait_until_deadline_or_stop(lease_expires_at, &shared.stop);
+        let later_session = shared
+            .lock_state()
+            .latest_session
+            .get(&worker_id)
+            .is_some_and(|&t| t > lease_term);
+        if !later_session && !shared.is_shutdown() {
+            finish_departed_placements(&shared, worker_id, lease_term);
+        }
+    };
+    if let Err(err) = thread::Builder::new()
+        .name("departure-sweep".into())
+        .spawn(sweep)
+    {
+        eprintln!(
+            "rvisor-infra-scheduler: cannot arm departure sweep for worker {worker_id}: {err}"
+        );
     }
 }
 
@@ -2687,6 +2712,15 @@ fn handle_spawn_admit_reply(
 
     {
         let mut state = shared.lock_state();
+        let others: Vec<WorkerId> = match reply.decision {
+            AdmitDecision::Refused(RefusalReason::InvalidSpec) => state
+                .workers
+                .keys()
+                .copied()
+                .filter(|&w| w != worker_id)
+                .collect(),
+            _ => Vec::new(),
+        };
         let Some(job) = state.jobs.get_mut(&reply.job_id) else {
             return;
         };
@@ -2709,9 +2743,11 @@ fn handle_spawn_admit_reply(
                     active.admitted = true;
                 }
             }
-            // No worker will ever start it: the spec is unusable, or the request has expired.
+            // No worker will start it: every live worker has refused its spec (a worker also
+            // says `InvalidSpec` for a local read error), or the request has expired.
             AdmitDecision::Refused(reason)
-                if reason == RefusalReason::InvalidSpec
+                if (reason == RefusalReason::InvalidSpec
+                    && others.iter().all(|w| job.excluded_workers.contains(w)))
                     || (reason == RefusalReason::Tombstoned
                         && job.request.deadline_unix_ms <= unix_ms()) =>
             {
