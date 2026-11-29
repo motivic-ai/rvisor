@@ -3125,3 +3125,98 @@ fn f3_descending_fault_coalesce_preserves_file_page_for_rmap_and_truncate() {
     mm.destroy_file_content(&thread, fc).unwrap();
     assert_eq!(pool.live_frames(), 1);
 }
+
+#[test]
+fn f3_release_file_content_defers_destroy_until_last_mapping_goes() {
+    let host = mock_host();
+    let _guard = host.shared_guard();
+
+    let pool = Arc::new(ExtentPool::new());
+    let platform = MockPlatform::new_arm64_ptrace(host);
+    let mm = MmManager::new_standalone(Arc::clone(&pool), Arc::clone(&platform)).unwrap();
+    let thread = mm.quiescence().register();
+    let as_h = mm.create_address_space(&thread).unwrap();
+    let base = pool.live_frames();
+
+    let unmapped = mm
+        .create_file_content_from_bytes(&thread, &[1u8; PAGE_SIZE])
+        .unwrap();
+    mm.release_file_content(&thread, unmapped).unwrap();
+    assert!(
+        mm.file_content_size(unmapped).is_err(),
+        "unmapped: destroyed now"
+    );
+    assert_eq!(pool.live_frames(), base);
+
+    let fc = mm
+        .create_file_content_from_bytes(&thread, &[7u8; 2 * PAGE_SIZE])
+        .unwrap();
+    let va = mm
+        .mmap_file(
+            &thread,
+            as_h,
+            0,
+            2 * PAGE_U64,
+            Prot::READ.union(Prot::WRITE),
+            MAP_SHARED,
+            fc,
+            0,
+        )
+        .unwrap();
+    let child = mm.fork_cow(&thread, as_h).unwrap();
+    mm.release_file_content(&thread, fc).unwrap();
+    mm.write_guest_u64(as_h, va + PAGE_U64, 0xfeed).unwrap();
+    assert_eq!(mm.read_guest_u64(child, va + PAGE_U64).unwrap(), 0xfeed);
+
+    mm.munmap(&thread, as_h, va, PAGE_U64).unwrap();
+    mm.destroy_address_space(&thread, child).unwrap();
+    assert_eq!(
+        mm.file_content_size(fc).unwrap(),
+        2 * PAGE_U64,
+        "still mapped"
+    );
+    mm.munmap(&thread, as_h, va + PAGE_U64, PAGE_U64).unwrap();
+    assert!(mm.file_content_size(fc).is_err(), "last munmap destroys it");
+    assert_eq!(pool.live_frames(), base);
+    mm.destroy_address_space(&thread, as_h).unwrap();
+}
+
+/// Issue 347: a snapshot reads a clean `MAP_PRIVATE` file page through its frozen extent,
+/// so after `write_protect_address_space` a `write_file` must copy up, not write in place.
+#[test]
+fn f3_write_protect_address_space_freezes_clean_private_file_pages() {
+    let host = mock_host();
+    let _guard = host.shared_guard();
+
+    let pool = Arc::new(ExtentPool::new());
+    let platform = MockPlatform::new_arm64_ptrace(host);
+    let mm = MmManager::new_standalone(Arc::clone(&pool), Arc::clone(&platform)).unwrap();
+    let thread = mm.quiescence().register();
+    let as_h = mm.create_address_space(&thread).unwrap();
+    let fc = mm
+        .create_file_content_from_bytes(&thread, &[0x11u8; PAGE_SIZE])
+        .unwrap();
+    let va = mm
+        .mmap_file(&thread, as_h, 0, PAGE_U64, Prot::READ, MAP_PRIVATE, fc, 0)
+        .unwrap();
+    assert_eq!(mm.read_guest_u64(as_h, va).unwrap(), 0x1111_1111_1111_1111);
+    let clean = mm.backing_slice_for_page(as_h, va).unwrap().unwrap();
+
+    mm.write_protect_address_space(as_h).unwrap();
+    let frozen = pool.share_range(clean).unwrap();
+    mm.write_file(fc, 0, &0x2222u64.to_le_bytes()).unwrap();
+
+    assert_eq!(
+        pool.read_u64(frozen.extent, frozen.byte_offset()).unwrap(),
+        0x1111_1111_1111_1111,
+        "the frozen page keeps its snapshot-time bytes"
+    );
+    assert_eq!(
+        mm.read_guest_u64(as_h, va).unwrap(),
+        0x2222,
+        "the clean private page still tracks the file"
+    );
+    pool.release_range(frozen).unwrap();
+    mm.destroy_address_space(&thread, as_h).unwrap();
+    mm.destroy_file_content(&thread, fc).unwrap();
+}

@@ -3,7 +3,7 @@
 //! [`FsContextTable`], [`FileOpsRegistry`], [`AttrFileStore`], and [`MemFileStore`].
 
 use core::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_core::kind::{FileContent, FileDescription, FsContext, Mount, Task};
@@ -12,13 +12,13 @@ use rvisor_kernel_table::{Handle, PrivateOwner, QuiescenceDomain, RegisteredThre
 use rvisor_kernel_task::{Deadline, TaskTables, WaitTable};
 
 use crate::abi::{
-    Dirent, MAXSYMLINKS, MountFlags, O_NONBLOCK, OpenFlags, PollEvents, S_ALLPERMS, S_IFDIR,
-    S_IFLNK, S_IFMT, S_IFREG, SeekFrom, Stat, UtimeSpec, is_chr, is_dir, is_fifo, is_reg, is_sock,
-    is_symlink,
+    Dirent, MAXSYMLINKS, MountFlags, O_NONBLOCK, O_RDONLY, O_WRONLY, OpenFlags, PollEvents,
+    S_ALLPERMS, S_IFBLK, S_IFCHR, S_IFDIR, S_IFIFO, S_IFLNK, S_IFMT, S_IFREG, S_IFSOCK, SeekFrom,
+    Stat, UtimeSpec, is_blk, is_chr, is_dir, is_fifo, is_reg, is_sock, is_symlink,
 };
 use crate::attr::AttrFileStore;
 use crate::cgroupfs::{CgroupConfig, CgroupFs};
-use crate::devfs::{CHAR_DEV_PTMX, CHAR_DEV_TTY, CharDevFileOps, DevFs};
+use crate::devfs::{CHAR_DEV_PTMX, CHAR_DEV_TTY, CharDevFileOps, DevFs, char_dev_for_rdev};
 use crate::epoll::{
     EPOLL_CLOEXEC, EpollEvent, EpollRegistry, EpollWaitOutcome, PollFd, PollOutcome, SelectReady,
     poll_fds, select_fds,
@@ -34,9 +34,9 @@ use crate::fs_context::FsContextTable;
 use crate::memfs::{DirectoryFileOps, MemFileStore, SymlinkFileOps};
 use crate::mount::{MountTable, PathHandle, PinnedPath};
 use crate::ops::{
-    FileKind, FileOpContext, FileOps, FileOpsRegistry, GuestMemoryIo, ReadinessListener,
+    CallerFile, FileKind, FileOpContext, FileOps, FileOpsRegistry, GuestMemoryIo, ReadinessListener,
 };
-use crate::pipe::{PIPE_END_READ, PIPE_END_WRITE, PipeStore};
+use crate::pipe::{PIPE_END_BOTH, PIPE_END_READ, PIPE_END_WRITE, PipeStore};
 use crate::procfs::{ProcFs, ProcFsConfig, VfsMountsProvider};
 use crate::pty::{
     DevPtsFs, PtyIoctl, PtyIoctlResult, PtyMasterFileOps, PtyRegistry, PtySlaveFileOps,
@@ -77,13 +77,28 @@ impl Vfs {
     /// Construct a new [`Vfs`] sharing an existing sandbox [`TaskTables`] (so wait queues,
     /// `TaskWaiterTable`, `DeferredPool`, and `sandbox_epoch` are shared with task/syscall layers).
     pub fn with_tasks(tasks: Arc<TaskTables>) -> Result<Arc<Self>, HostError> {
+        Self::with_mem_store(tasks, MemFileStore::new())
+    }
+
+    /// [`Self::with_tasks`] with `MemFs` / `TmpFs` file bytes in `content` (the sandbox's
+    /// `MmManager`), so those files are real `MAP_SHARED` / `MAP_PRIVATE` file mappings.
+    pub fn with_content_host(
+        tasks: Arc<TaskTables>,
+        content: Arc<dyn FileContentHost>,
+    ) -> Result<Arc<Self>, HostError> {
+        Self::with_mem_store(tasks, MemFileStore::with_content_host(content))
+    }
+
+    fn with_mem_store(
+        tasks: Arc<TaskTables>,
+        mem_store: Arc<MemFileStore>,
+    ) -> Result<Arc<Self>, HostError> {
         let quiescence = Arc::clone(tasks.quiescence());
         let core_tables = TableSet::new(Arc::clone(&quiescence));
         let mounts = MountTable::new(&core_tables)?;
         let files = FileDescriptionTable::new(&core_tables)?;
         let fs_contexts = FsContextTable::new(&core_tables)?;
         let ops = FileOpsRegistry::new();
-        let mem_store = MemFileStore::new();
         let extent_store = ExtentFileStore::new();
         let attr_store = AttrFileStore::new();
         let epoll = EpollRegistry::new(Arc::clone(&tasks));
@@ -206,6 +221,12 @@ impl Vfs {
     #[inline]
     pub fn mem_store(&self) -> &Arc<MemFileStore> {
         &self.mem_store
+    }
+
+    /// Free every `MemFs` / `TmpFs` regular file's `FileContent` now (sandbox teardown,
+    /// after the address spaces are gone and before the content host is dropped).
+    pub fn release_file_contents(&self, thread: &RegisteredThread) {
+        self.mem_store.release_all(thread);
     }
 
     #[inline]
@@ -710,15 +731,92 @@ impl Vfs {
         let rp = rp?;
 
         let res = (|| {
-            if rp.trailing_slash {
-                return Err(Errno::EISDIR);
-            }
             let fs = self
                 .mounts
                 .get_fs_for_thread(thread, rp.parent.mount)
                 .ok_or(Errno::ENOENT)?;
+            if rp.trailing_slash {
+                let mode = child_mode(thread, &fs, rp.parent.dentry, &rp.name)?;
+                return Err(if is_dir(mode) {
+                    Errno::EISDIR
+                } else {
+                    Errno::ENOTDIR
+                });
+            }
             self.check_namespace_mutable(thread, rp.parent.mount, &fs)?;
             fs.unlink(thread, rp.parent.dentry, &rp.name)
+        })();
+        self.unpin_path(thread, rp.parent);
+        res
+    }
+
+    /// `mknod(2)`: create a regular file, FIFO, socket or device node; `mode` carries the
+    /// type (`0` means regular) and permissions (masked by the umask).
+    pub fn mknod(
+        &self,
+        thread: &RegisteredThread,
+        fs_ctx: Handle<FsContext>,
+        path: &[u8],
+        mode: u32,
+        rdev: u64,
+    ) -> Result<(), Errno> {
+        let file_type = match mode & S_IFMT {
+            0 => S_IFREG,
+            t @ (S_IFREG | S_IFIFO | S_IFSOCK | S_IFCHR | S_IFBLK) => t,
+            S_IFDIR => return Err(Errno::EPERM),
+            _ => return Err(Errno::EINVAL),
+        };
+        let perms = mode & 0o7777 & !self.fs_contexts.umask(fs_ctx)?;
+        let (root, cwd) = self
+            .fs_contexts
+            .pin_root_and_cwd(thread, &self.mounts, fs_ctx)?;
+        let rp = lookup_parent(
+            &self.mounts,
+            thread,
+            root.as_handle(),
+            cwd.as_handle(),
+            path,
+            Some(&self.walk_stats),
+        );
+        self.mounts.unpin_path(thread, root);
+        self.mounts.unpin_path(thread, cwd);
+        let rp = rp?;
+
+        let res = (|| {
+            let fs = self
+                .mounts
+                .get_fs_for_thread(thread, rp.parent.mount)
+                .ok_or(Errno::ENOENT)?;
+            if rp.trailing_slash {
+                child_mode(thread, &fs, rp.parent.dentry, &rp.name)?;
+                return Err(Errno::EEXIST);
+            }
+            self.check_namespace_mutable(thread, rp.parent.mount, &fs)?;
+            let parent = rp.parent.dentry;
+            if file_type == S_IFREG {
+                if let Some((spec, fc)) = fs.prepare_regular_file(thread, perms)? {
+                    if let Err(e) = fs.create_entry(thread, parent, &rp.name, &spec, false) {
+                        fs.abort_regular_file(thread, &spec, fc);
+                        return Err(e);
+                    }
+                    return Ok(());
+                }
+                let backend_id = self.mem_store.alloc_buffer();
+                let spec = CreateInodeSpec::regular(perms, backend_id);
+                if let Err(e) = fs.create_entry(thread, parent, &rp.name, &spec, false) {
+                    self.mem_store.remove_buffer(thread, backend_id);
+                    return Err(e);
+                }
+                return Ok(());
+            }
+            let rdev = if matches!(file_type, S_IFCHR | S_IFBLK) {
+                rdev
+            } else {
+                0
+            };
+            let spec = CreateInodeSpec::special(file_type | perms, rdev);
+            fs.create_entry(thread, parent, &rp.name, &spec, false)
+                .map(|_| ())
         })();
         self.unpin_path(thread, rp.parent);
         res
@@ -992,6 +1090,60 @@ impl Vfs {
         res
     }
 
+    /// `stat` plus `statx` mount attributes ([`Self::mount_attrs`]) of `path`.
+    pub fn stat_with_mount(
+        &self,
+        thread: &RegisteredThread,
+        fs_ctx: Handle<FsContext>,
+        path: &[u8],
+        follow: bool,
+    ) -> Result<(Stat, Option<(u64, bool)>), Errno> {
+        let flags = if follow {
+            LookupFlags::FOLLOW_LAST_SYMLINK
+        } else {
+            LookupFlags::EMPTY
+        };
+        let pinned = self.lookup_path(thread, fs_ctx, path, flags)?;
+        let res = self
+            .mounts
+            .get_fs_for_thread(thread, pinned.mount)
+            .ok_or(Errno::ENOENT)
+            .and_then(|fs| fs.stat_inode(pinned.inode))
+            .map(|st| (st, self.mount_attrs(thread, pinned.mount, pinned.dentry)));
+        self.unpin_path(thread, pinned);
+        res
+    }
+
+    /// `fstat` plus `statx` mount attributes ([`Self::mount_attrs`]) of `fd`.
+    pub fn fstat_with_mount(
+        &self,
+        thread: &RegisteredThread,
+        fd_table: &FdTable,
+        fd: u32,
+    ) -> Result<(Stat, Option<(u64, bool)>), Errno> {
+        self.with_file_ops(thread, fd_table, fd, |ops, ctx| {
+            let st = ops.stat(ctx)?;
+            let attrs = ctx
+                .mount
+                .is_valid()
+                .then(|| self.mount_attrs(thread, ctx.mount, ctx.dentry))
+                .flatten();
+            Ok((st, attrs))
+        })
+    }
+
+    /// `(stx_mnt_id, STATX_ATTR_MOUNT_ROOT)` for `dentry` reached through `mount`.
+    pub fn mount_attrs(
+        &self,
+        thread: &RegisteredThread,
+        mount: Handle<Mount>,
+        dentry: Handle<rvisor_kernel_core::kind::Dentry>,
+    ) -> Option<(u64, bool)> {
+        let pin = thread.pin();
+        let meta = self.mounts.meta_lockfree(&pin, mount)?;
+        Some((u64::from(mount.index) + 1, meta.root_dentry == dentry))
+    }
+
     // -----------------------------------------------------------------------
     // Opening files & anonymous FileDescriptions (sockets / pipes / eventfd)
     // -----------------------------------------------------------------------
@@ -1017,7 +1169,42 @@ impl Vfs {
         }
     }
 
+    /// `open(2)` for a task: like [`Self::open`], but a blocking FIFO open waits for the
+    /// other end (`EINTR` on a signal, `ERESTARTNOINTR` on stop-the-world, either way with
+    /// nothing left to undo).
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_waiting(
+        &self,
+        thread: &mut RegisteredThread,
+        owner: &PrivateOwner<Task>,
+        fs_ctx: Handle<FsContext>,
+        fd_table: &FdTable,
+        path: &[u8],
+        flags: OpenFlags,
+        mode_perms: u32,
+    ) -> Result<u32, Errno> {
+        let (target, spec, ino, fifo_wait) =
+            self.open_target(thread, fs_ctx, path, flags, mode_perms)?;
+        if let Some(seen) = fifo_wait
+            && let Err(e) =
+                self.pipes
+                    .wait_fifo_partner(spec.backend_id, spec.backend_aux, seen, owner, thread)
+        {
+            self.unpin_path(thread, target);
+            return Err(e);
+        }
+        let file = self.alloc_opened(thread, target, spec, ino)?;
+        match fd_table.alloc_fd(file.handle(), flags.contains(OpenFlags::CLOEXEC)) {
+            Ok(fd) => Ok(fd),
+            Err(e) => {
+                self.unpin_file(thread, file);
+                Err(e)
+            }
+        }
+    }
+
     /// Open `path` and return a [`PinnedFile`] (not yet installed in any `FdTable`).
+    /// A blocking FIFO open does not wait for its partner here; see [`Self::open_waiting`].
     pub fn open_file_description(
         &self,
         thread: &RegisteredThread,
@@ -1026,6 +1213,21 @@ impl Vfs {
         flags: OpenFlags,
         mode_perms: u32,
     ) -> Result<PinnedFile, Errno> {
+        let (target, spec, ino, _) = self.open_target(thread, fs_ctx, path, flags, mode_perms)?;
+        self.alloc_opened(thread, target, spec, ino)
+    }
+
+    /// Resolve, check and prepare an open: the pinned target, the description to allocate,
+    /// the inode number, and the partner counter a blocking FIFO open must wait on.
+    #[allow(clippy::type_complexity)]
+    fn open_target(
+        &self,
+        thread: &RegisteredThread,
+        fs_ctx: Handle<FsContext>,
+        path: &[u8],
+        flags: OpenFlags,
+        mode_perms: u32,
+    ) -> Result<(PinnedPath, FileDescSpec, u64, Option<u64>), Errno> {
         let nofollow = flags.contains(OpenFlags::NOFOLLOW);
         let follow_flags = if nofollow {
             LookupFlags::EMPTY
@@ -1073,7 +1275,31 @@ impl Vfs {
         } else {
             self.lookup_path(thread, fs_ctx, path, follow_flags)?
         };
+        self.open_target_pinned(thread, fs_ctx, target, flags)
+    }
 
+    /// Open the file at an already resolved `target`, whose pins move into the new
+    /// [`FileDescription`] (`execveat` of an `O_PATH` descriptor). Like
+    /// [`Self::open_file_description`], a blocking FIFO open does not wait.
+    pub fn open_pinned_path(
+        &self,
+        thread: &RegisteredThread,
+        fs_ctx: Handle<FsContext>,
+        target: PinnedPath,
+        flags: OpenFlags,
+    ) -> Result<PinnedFile, Errno> {
+        let (target, spec, ino, _) = self.open_target_pinned(thread, fs_ctx, target, flags)?;
+        self.alloc_opened(thread, target, spec, ino)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn open_target_pinned(
+        &self,
+        thread: &RegisteredThread,
+        fs_ctx: Handle<FsContext>,
+        target: PinnedPath,
+        flags: OpenFlags,
+    ) -> Result<(PinnedPath, FileDescSpec, u64, Option<u64>), Errno> {
         let fs = match self.mounts.get_fs_for_thread(thread, target.mount) {
             Some(f) => f,
             None => {
@@ -1089,22 +1315,30 @@ impl Vfs {
             }
         };
 
-        if flags.contains(OpenFlags::NOFOLLOW)
-            && is_symlink(meta.mode)
-            && !flags.contains(OpenFlags::PATH)
-        {
+        let is_path = flags.contains(OpenFlags::PATH);
+        let truncates = flags.contains(OpenFlags::TRUNC) && !is_path;
+        let check = if is_dir(meta.mode) && flags.contains(OpenFlags::CREAT) && !is_path {
+            Err(Errno::EISDIR)
+        } else if flags.contains(OpenFlags::DIRECTORY) && !is_dir(meta.mode) {
+            Err(Errno::ENOTDIR)
+        } else if flags.contains(OpenFlags::NOFOLLOW) && is_symlink(meta.mode) && !is_path {
+            Err(Errno::ELOOP)
+        } else if is_dir(meta.mode) && (flags.is_writable() || truncates) {
+            Err(Errno::EISDIR)
+        } else if is_dir(meta.mode) && flags.contains(OpenFlags::DIRECT) && !is_path {
+            Err(Errno::EINVAL)
+        } else if is_path {
+            Ok(())
+        } else if is_blk(meta.mode) || is_sock(meta.mode) {
+            Err(Errno::ENXIO)
+        } else {
+            Ok(())
+        };
+        if let Err(e) = check {
             self.unpin_path(thread, target);
-            return Err(Errno::ELOOP);
+            return Err(e);
         }
-        if flags.contains(OpenFlags::DIRECTORY) && !is_dir(meta.mode) {
-            self.unpin_path(thread, target);
-            return Err(Errno::ENOTDIR);
-        }
-        if is_dir(meta.mode) && flags.is_writable() {
-            self.unpin_path(thread, target);
-            return Err(Errno::EISDIR);
-        }
-        if flags.is_writable()
+        if (flags.is_writable() || (truncates && is_reg(meta.mode)))
             && !is_chr(meta.mode)
             && !is_fifo(meta.mode)
             && !is_sock(meta.mode)
@@ -1115,7 +1349,15 @@ impl Vfs {
         }
 
         let mut kind = FileKind::from_raw(meta.file_kind);
-        if flags.contains(OpenFlags::TRUNC) && flags.is_writable() && is_reg(meta.mode) {
+        let mut meta = meta;
+        if kind == FileKind::CHAR_DEV && is_chr(meta.mode) && meta.backend_id == 0 && !is_path {
+            meta.backend_id = char_dev_for_rdev(meta.rdev);
+            if meta.backend_id == 0 {
+                self.unpin_path(thread, target);
+                return Err(Errno::ENXIO);
+            }
+        }
+        if truncates && is_reg(meta.mode) {
             match fs.truncate_inode(thread, target.inode, 0) {
                 Ok(true) => {
                     fs.set_dentry_evictable(thread, target.dentry, false);
@@ -1127,7 +1369,7 @@ impl Vfs {
                             .truncate_with_fs(meta.backend_id, 0, Some(&fs));
                         let now = host().realtime_nanos();
                         let _ = fs.update_inode_meta(target.inode, |m| {
-                            m.size = 0;
+                            m.size = self.mem_store.file_size(meta.backend_id).unwrap_or(0);
                             m.mtime_ns = now;
                             m.ctime_ns = now;
                         });
@@ -1140,8 +1382,30 @@ impl Vfs {
             }
         }
 
+        let mut fifo_wait = None;
         let (backend_id, backend_aux) = if flags.contains(OpenFlags::PATH) {
             (meta.backend_id, 0)
+        } else if is_fifo(meta.mode) {
+            let end = match flags.access_mode() {
+                O_RDONLY => PIPE_END_READ,
+                O_WRONLY => PIPE_END_WRITE,
+                _ => PIPE_END_BOTH,
+            };
+            let nonblock = flags.contains(OpenFlags::NONBLOCK);
+            match self
+                .pipes
+                .fifo_open(thread, (fs.id().0, meta.ino), end, nonblock)
+            {
+                Ok(open) => {
+                    kind = FileKind::PIPE;
+                    fifo_wait = open.wait_for_partner;
+                    (open.pipe_id, open.backend_aux)
+                }
+                Err(e) => {
+                    self.unpin_path(thread, target);
+                    return Err(e);
+                }
+            }
         } else if kind == FileKind::ATTR {
             let open_id = self.attr_store.alloc_open();
             (open_id, meta.backend_id)
@@ -1200,7 +1464,6 @@ impl Vfs {
             (meta.backend_id, 0)
         };
 
-        // Transfer `target`'s mount + dentry pins into the new FileDescription.
         let spec = FileDescSpec {
             kind,
             flags,
@@ -1210,13 +1473,32 @@ impl Vfs {
             backend_id,
             backend_aux,
         };
+        Ok((target, spec, meta.ino, fifo_wait))
+    }
+
+    /// Allocate the description prepared by [`Self::open_target`], transferring
+    /// `target`'s mount + dentry pins into it.
+    fn alloc_opened(
+        &self,
+        thread: &RegisteredThread,
+        target: PinnedPath,
+        spec: FileDescSpec,
+        ino: u64,
+    ) -> Result<PinnedFile, Errno> {
+        let FileDescSpec {
+            kind,
+            flags,
+            backend_id,
+            backend_aux,
+            ..
+        } = spec;
         match self.files.alloc(thread, spec) {
             Ok(file_h) => {
                 if kind == FileKind::ATTR
                     && let Err(e) = self.attr_store.notify_open(
                         file_h,
                         target.inode,
-                        meta.ino,
+                        ino,
                         flags,
                         backend_id,
                         backend_aux,
@@ -1235,6 +1517,8 @@ impl Vfs {
                         self.ptys.release_master(backend_id, thread);
                     } else if kind == FileKind::PTY_SLAVE {
                         self.ptys.release_slave(backend_id, thread);
+                    } else if kind == FileKind::PIPE {
+                        self.pipes.release_end(backend_id, backend_aux, thread);
                     } else if kind.raw() >= FileKind::CUSTOM_BASE
                         && let Some(ops) = self.ops.get(kind)
                     {
@@ -1362,7 +1646,7 @@ impl Vfs {
                     match fs.create_entry(thread, rp.parent.dentry, &rp.name, &spec, true) {
                         Ok(pair) => pair,
                         Err(e) => {
-                            self.mem_store.remove_buffer(backend_id);
+                            self.mem_store.remove_buffer(thread, backend_id);
                             return Err(e);
                         }
                     }
@@ -1477,7 +1761,7 @@ impl Vfs {
                 .truncate_with_fs(meta.backend_id, new_len, Some(&fs))?;
             let now = host().realtime_nanos();
             fs.update_inode_meta(target.inode, |m| {
-                m.size = new_len;
+                m.size = self.mem_store.file_size(meta.backend_id).unwrap_or(new_len);
                 m.mtime_ns = now;
                 m.ctime_ns = now;
             })
@@ -1515,7 +1799,7 @@ impl Vfs {
                 .truncate_with_fs(ctx.backend_id, new_len, Some(fs))?;
             let now = host().realtime_nanos();
             fs.update_inode_meta(ctx.inode, |m| {
-                m.size = new_len;
+                m.size = self.mem_store.file_size(ctx.backend_id).unwrap_or(new_len);
                 m.mtime_ns = now;
                 m.ctime_ns = now;
             })
@@ -1716,7 +2000,8 @@ impl Vfs {
     }
 
     /// Return the `rvisor-kernel-mm` `Handle<FileContent>` attached to the open descriptor `fd`
-    /// (for `mmap(2)` on `ExtentFs` and other `FileContent`-backed files).
+    /// (for `mmap(2)`). A `MemFs` / `TmpFs` file moves into the content host here, on its
+    /// first `mmap`, if the VFS has one ([`Self::with_content_host`]).
     pub fn file_content_for_fd(
         &self,
         thread: &RegisteredThread,
@@ -1730,11 +2015,13 @@ impl Vfs {
             let Some(fs) = ctx.fs else {
                 return Ok(None);
             };
-            let pin = thread.pin();
-            let fc = fs
-                .file_content_of(&pin, ctx.inode)
-                .unwrap_or(Handle::INVALID);
-            Ok(fc.is_valid().then_some(fc))
+            let fc = fs.file_content_of(&thread.pin(), ctx.inode);
+            if fc.is_none() && ctx.kind == FileKind::REGULAR {
+                return self
+                    .mem_store
+                    .file_content(thread, ctx.backend_id, fs, ctx.inode);
+            }
+            Ok(fc)
         })
     }
 
@@ -2287,7 +2574,8 @@ impl Vfs {
         })
     }
 
-    /// [`Self::ioctl`] with the caller's guest memory, for devices that copy a parameter block.
+    /// [`Self::ioctl`] with the caller's guest memory and descriptor table, for devices that
+    /// copy a parameter block (which may name other descriptors of the caller).
     pub fn ioctl_with_memory(
         &self,
         thread: &RegisteredThread,
@@ -2297,11 +2585,56 @@ impl Vfs {
         arg: u64,
         mem: &dyn GuestMemoryIo,
     ) -> Result<u64, Errno> {
+        struct Caller<'a> {
+            vfs: &'a Vfs,
+            thread: &'a RegisteredThread,
+            fd_table: &'a FdTable,
+            mem: &'a dyn GuestMemoryIo,
+            pins: Mutex<Vec<PinnedFile>>,
+        }
+        impl GuestMemoryIo for Caller<'_> {
+            fn copy_in(&self, addr: u64, dst: &mut [u8]) -> Result<(), Errno> {
+                self.mem.copy_in(addr, dst)
+            }
+            fn copy_out(&self, addr: u64, src: &[u8]) -> Result<(), Errno> {
+                self.mem.copy_out(addr, src)
+            }
+            fn pin_fd(&self, fd: u32) -> Result<CallerFile, Errno> {
+                let files = &self.vfs.files;
+                let pinned = self.fd_table.get_and_pin(self.thread, files, fd)?;
+                let file = pinned.handle();
+                self.pins.lock().unwrap().push(pinned);
+                let pin = self.thread.pin();
+                let meta = files.meta_lockfree(&pin, file).ok_or(Errno::EBADF)?;
+                Ok(CallerFile {
+                    kind: FileKind::from_raw(meta.kind),
+                    flags: files.status_flags(&pin, file).ok_or(Errno::EBADF)?,
+                    backend_id: meta.backend_id,
+                    backend_aux: meta.backend_aux,
+                })
+            }
+        }
+        // Dropped after `with_file_ops` returns, so a last unpin releases outside the call.
+        impl Drop for Caller<'_> {
+            fn drop(&mut self) {
+                for pinned in self.pins.get_mut().unwrap().drain(..) {
+                    self.vfs.unpin_file(self.thread, pinned);
+                }
+            }
+        }
+
+        let caller = Caller {
+            vfs: self,
+            thread,
+            fd_table,
+            mem,
+            pins: Mutex::new(Vec::new()),
+        };
         self.with_file_ops(thread, fd_table, fd, |ops, ctx| {
             if ctx.flags.contains(OpenFlags::PATH) {
                 return Err(Errno::EBADF);
             }
-            ops.ioctl_with_memory(ctx, cmd, arg, mem)
+            ops.ioctl_with_memory(ctx, cmd, arg, &caller)
         })
     }
 
@@ -2455,6 +2788,24 @@ impl Vfs {
         }
         Ok(())
     }
+}
+
+/// The mode of the existing child `name` of `parent` (`ENOENT` if there is none).
+fn child_mode(
+    thread: &RegisteredThread,
+    fs: &Filesystem,
+    parent: Handle<rvisor_kernel_core::kind::Dentry>,
+    name: &[u8],
+) -> Result<u32, Errno> {
+    let child = fs.lookup_child_pinned(thread, parent, name)?;
+    let mode = {
+        let pin = thread.pin();
+        fs.dentry_cold
+            .get(&pin, &fs.dentries, child)
+            .and_then(|c| fs.inode_mode_lockfree(&pin, c.inode.load(Ordering::Acquire)))
+    };
+    fs.unpin_dentry(thread, child);
+    mode.ok_or(Errno::ENOENT)
 }
 
 fn apply_utimens(

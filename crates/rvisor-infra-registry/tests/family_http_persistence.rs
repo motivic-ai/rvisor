@@ -30,7 +30,7 @@ use rvisor_infra_registry::{
 };
 use rvisor_protocol::{
     AffinityHint, Attempt, CreateFlags, ExitReason, ExitRecord, JobCreateRequest, JobId, JobKind,
-    LeaderTerm, PlacementEpoch, PlacementRecord, RECORD_VERSION,
+    JobRuntime, LeaderTerm, PlacementEpoch, PlacementRecord, RECORD_VERSION,
 };
 
 struct TempDir(PathBuf);
@@ -120,6 +120,7 @@ fn job_create_req(
         record_version: RECORD_VERSION,
         blob_tag: tag,
         kind: JobKind::Sandbox,
+        runtime: JobRuntime::Rvisor,
         shape_class: 1,
         tenant_id: 42,
         request_id: [req_seq as u8; 16],

@@ -423,3 +423,345 @@ ring_fd_ptr    16384    8      3.17      5.51      7.40     1776009
 uds_plain      16384    8    334.95    843.24   1402.34       19876
 uds_fd         16384    8    348.16    831.44   1212.21       20049
 ```
+
+## Ring Waiters and a Dead Broker (`PEER_CHECK_INTERVAL`)
+
+A warden thread asleep on a ring slot used to wait for ever when the broker process died (nothing
+writes `hdr.revoked` or the slot once the broker is gone). The slot wait is now a `FUTEX_WAIT` with
+a 100 ms timeout; on a timeout the client polls its control socket for hang-up, and from then on the
+waiter and every later ring call fail with `BrokerError::Closed`
+(`tests/broker_acceptance.rs::ring_ioctl_fails_when_broker_process_is_killed_mid_call`). The
+question for a benchmark is whether the ring's ioctl path got slower.
+
+### Environment & Reproduction
+
+- **Machine:** x86-64 AMD Ryzen 9 9950X3D (16 cores, 32 hardware threads), WSL2 Linux
+  `6.18.58.1-microsoft-standard-WSL2` (nested virtualisation), shared with other agents' builds and
+  tests: 1-minute load average 133 at the start and 129 at the end of invocations 1–3, 134 and 111
+  for invocations 4–6.
+- **Toolchain / profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `--release`.
+- **Benchmark:** `examples/patch_bench` (real `BrokerServer` child, `BrokerClient`, no-op executor;
+  16,000 timed ioctls per cell after 500 warm-up calls per thread). `examples/ipc_bench` was not
+  used: it benchmarks its own prototype ring, not the crate's `IoctlRing`, so it cannot observe this
+  change.
+- **Commands (base and new alternated, one round each; three alternations, then three more a
+  minute later):**
+  - base, commit `fd058b8` (the failing test only; `src/` as on `main` at `d4f58dd`):
+    `cargo run --release -p rvisor-warden-gpuio --example patch_bench -- --rounds 1`
+  - new, commit `bef4b70` (the timed wait and the socket check): same command.
+
+  Both binaries were built first and then run alternately, so no build of this piece ran between
+  invocations. How the two were kept apart was not recorded. To re-run it as recorded: at each
+  commit run `cargo build --release -p rvisor-warden-gpuio --example patch_bench` and copy
+  `target/release/examples/patch_bench` aside (`patch_bench.base`, `patch_bench.new`), then run
+  `<copy> --rounds 1` alternately, base first.
+
+### Measured Summary (p50 µs; min–max across the 6 invocations)
+
+| Cell | base `ring_plain` | new `ring_plain` | base `ring_fd` | new `ring_fd` | base `ring_fd_ptr` | new `ring_fd_ptr` |
+|---|---:|---:|---:|---:|---:|---:|
+| 64 B, C=1 | 0.82–22.88 | 0.49–23.35 | 0.38–22.53 | 0.43–23.63 | 0.37–2.77 | 0.42–15.66 |
+| 64 B, C=8 | 0.67–1.02 | 0.51–0.79 | 0.37–1.43 | 0.62–1.13 | 0.78–0.92 | 0.50–1.10 |
+| 16 KiB, C=1 | 0.54–23.30 | 0.38–23.12 | 0.69–23.15 | 0.60–22.64 | 0.77–24.05 | 0.54–23.66 |
+| 16 KiB, C=8 | 0.37–0.93 | 0.46–0.81 | 0.82–1.39 | 0.65–1.81 | 0.84–1.52 | 0.72–1.25 |
+
+### Decision
+
+**Nothing is decided by these numbers.** In every cell the base and new ranges overlap and the
+spread across invocations is wider than any gap. `C=1` is bimodal on this host, as recorded above
+for `IoctlPatch`: about 0.5 µs when the broker worker is still spinning and 11–24 µs when it has
+parked, and which of the two an invocation lands in is not controlled (after the first three
+invocations three `C=1` cells did not overlap, two with new lower and one with new higher; the next
+three removed all of them).
+
+The change is kept on its structure. A call that completes inside the 256-iteration spin runs the
+same instructions as before, since the closure is only called after a sleep timed out (or, since
+the review, was interrupted by a signal). A call that
+parks makes the same one `futex` syscall, now with a relative timeout, so the kernel arms and
+cancels one timer per sleep. A call asleep for longer than 100 ms pays one wake-up and one `poll`
+per 100 ms. The UDS rows of the raw output do not touch the changed code.
+
+*Reopen if:* a quiet bare-metal run shows the timed `FUTEX_WAIT` costing measurably against the
+untimed one on the parked path. The alternative is a thread per connection blocked in `poll` on the
+control socket that wakes the slots on hang-up.
+
+### Raw Output
+
+```text
+## invocation 1 base
+# round 1
+mode           bytes conc    p50_us    p95_us    p99_us   ops_per_s
+ring_plain        64    1      0.82     26.83     40.83       80431
+ring_fd           64    1      0.44     25.60     40.31      104391
+ring_fd_ptr       64    1      0.40     24.95     39.00      148972
+uds_plain         64    1     35.82     65.43    123.23       20814
+uds_fd            64    1     35.53     68.24    266.17       13816
+ring_plain        64    8      0.70      1.44      2.20     1701818
+ring_fd           64    8      0.69      1.74     22.82      835155
+ring_fd_ptr       64    8      0.91      1.93      3.02     1788573
+uds_plain         64    8    205.45    755.47   4251.70       22470
+uds_fd            64    8    288.40   4556.36  16025.84        8008
+ring_plain     16384    1     21.72     32.39     76.30       29291
+ring_fd        16384    1     15.81     29.76     52.27       61077
+ring_fd_ptr    16384    1     19.07     33.88     67.78       40777
+uds_plain      16384    1     39.23    140.22   2918.64        8416
+uds_fd         16384    1     36.89     84.41   1249.70       11981
+ring_plain     16384    8      0.55     15.22     31.79      514841
+ring_fd        16384    8      1.39     16.17     42.30      592218
+ring_fd_ptr    16384    8      1.21      2.67     16.32      908534
+uds_plain      16384    8    284.28    702.35   2291.14       22093
+uds_fd         16384    8    236.68    684.32   4146.66       21447
+## invocation 1 new
+# round 1
+mode           bytes conc    p50_us    p95_us    p99_us   ops_per_s
+ring_plain        64    1      0.49     26.39     38.32      108354
+ring_fd           64    1      0.50     25.88     39.02      143669
+ring_fd_ptr       64    1      0.66      1.09     16.84      573541
+uds_plain         64    1     40.01     82.44    268.09       17480
+uds_fd            64    1     42.83     89.73    947.93       12060
+ring_plain        64    8      0.51      1.90     24.39      808501
+ring_fd           64    8      0.72      1.30     22.38      764902
+ring_fd_ptr       64    8      0.50      1.81     24.00      623414
+uds_plain         64    8    217.59    841.12   5054.02       19365
+uds_fd            64    8    246.67    661.80   4385.85       22588
+ring_plain     16384    1     13.97     28.86     43.30       74788
+ring_fd        16384    1      1.18      1.98      4.43      611499
+ring_fd_ptr    16384    1     15.22     31.24     49.76       67278
+uds_plain      16384    1     43.22    107.73   1033.22       11200
+uds_fd         16384    1     41.28    102.85   1542.80       10597
+ring_plain     16384    8      0.76      2.37     22.44      873448
+ring_fd        16384    8      1.29      2.52      4.37     1700549
+ring_fd_ptr    16384    8      1.05      1.79     11.63     1065757
+uds_plain      16384    8    175.89    461.29   2683.13       31226
+uds_fd         16384    8    268.55    598.34   1084.66       24019
+## invocation 2 base
+# round 1
+mode           bytes conc    p50_us    p95_us    p99_us   ops_per_s
+ring_plain        64    1     15.83     28.34     50.59       64529
+ring_fd           64    1      0.61     26.29     41.69      119919
+ring_fd_ptr       64    1      0.40     25.95     46.71      107108
+uds_plain         64    1     36.96    158.30   1614.16       10104
+uds_fd            64    1     40.07    124.56   1331.26       10883
+ring_plain        64    8      0.86      2.27     43.53      737957
+ring_fd           64    8      0.86     19.07     29.16      449979
+ring_fd_ptr       64    8      0.83      2.11     23.10      919116
+uds_plain         64    8    148.81    450.11   3636.93       32436
+uds_fd            64    8    162.46    480.23   3396.93       30060
+ring_plain     16384    1     22.11     28.43     47.15       52365
+ring_fd        16384    1     23.15     36.46     60.62       45257
+ring_fd_ptr    16384    1     24.05     33.93     49.16       40801
+uds_plain      16384    1     36.34     68.41    150.62       18574
+uds_fd         16384    1     35.91     66.06    120.44       21029
+ring_plain     16384    8      0.93     19.82     24.57      467849
+ring_fd        16384    8      1.26      3.25     12.36     1752357
+ring_fd_ptr    16384    8      1.52      3.04     27.34      828783
+uds_plain      16384    8    195.20    551.97   3474.60       27835
+uds_fd         16384    8    147.66    477.70   1802.22       35439
+## invocation 2 new
+# round 1
+mode           bytes conc    p50_us    p95_us    p99_us   ops_per_s
+ring_plain        64    1      0.50     25.49     43.14       91803
+ring_fd           64    1      0.43      0.55      0.68     1215024
+ring_fd_ptr       64    1      0.54     27.71     48.01       79561
+uds_plain         64    1     39.56     80.64    298.67       15947
+uds_fd            64    1     33.51     66.30    411.41       16197
+ring_plain        64    8      0.72      1.63     21.05      967391
+ring_fd           64    8      0.77      1.72     18.48     1125552
+ring_fd_ptr       64    8      0.88      1.65     17.59      753842
+uds_plain         64    8    138.92    399.42    796.61       40553
+uds_fd            64    8    164.94    585.37   1586.39       31826
+ring_plain     16384    1      0.38     23.40     32.03      190236
+ring_fd        16384    1      0.65     24.45     37.65      148775
+ring_fd_ptr    16384    1      0.67     29.43     50.42       76929
+uds_plain      16384    1     35.18     65.04    141.87       21678
+uds_fd         16384    1     37.15     69.88    179.26       18676
+ring_plain     16384    8      0.81      2.65     26.43      945565
+ring_fd        16384    8      1.81      5.05     20.82      989666
+ring_fd_ptr    16384    8      1.25      2.98     26.72      584002
+uds_plain      16384    8    214.09    649.47   2789.60       26221
+uds_fd         16384    8    180.52    492.31    842.46       34229
+## invocation 3 base
+# round 1
+mode           bytes conc    p50_us    p95_us    p99_us   ops_per_s
+ring_plain        64    1     21.83     28.73     46.61       49409
+ring_fd           64    1     22.53     32.51     53.87       42551
+ring_fd_ptr       64    1      0.37      0.50      5.16      667144
+uds_plain         64    1     36.29     67.71    153.81       19882
+uds_fd            64    1     38.65     73.11    128.91       19346
+ring_plain        64    8      0.84      1.76      6.68     1780082
+ring_fd           64    8      0.43      1.81     15.77     1500047
+ring_fd_ptr       64    8      0.78      1.60      8.22     1180645
+uds_plain         64    8    132.14    372.77   2793.80       36555
+uds_fd            64    8    173.16    481.73   2364.62       31293
+ring_plain     16384    1     22.25     31.55     58.25       48704
+ring_fd        16384    1      1.16     27.55     46.47       90567
+ring_fd_ptr    16384    1      0.77     24.70     36.65      152201
+uds_plain      16384    1     36.66     77.73    188.83       18326
+uds_fd         16384    1     41.14     87.91    299.24       13927
+ring_plain     16384    8      0.54      2.77     31.08      735165
+ring_fd        16384    8      1.03      2.55     25.89     1104576
+ring_fd_ptr    16384    8      1.19      4.15     29.52      541408
+uds_plain      16384    8    172.92    542.37   1283.62       32054
+uds_fd         16384    8    182.72    607.17   3266.54       26959
+## invocation 3 new
+# round 1
+mode           bytes conc    p50_us    p95_us    p99_us   ops_per_s
+ring_plain        64    1      0.53     14.34     32.19      327821
+ring_fd           64    1     14.93     28.01     44.84       71155
+ring_fd_ptr       64    1      0.81      1.06      6.04      643596
+uds_plain         64    1     39.29     89.75    258.82       18111
+uds_fd            64    1     40.36     83.09    230.41       17270
+ring_plain        64    8      0.78      2.00     24.00      688174
+ring_fd           64    8      0.62      1.69     17.38     1336810
+ring_fd_ptr       64    8      0.97      2.13     31.80     1059860
+uds_plain         64    8    147.79    406.80   2636.89       35425
+uds_fd            64    8    200.14    568.65   2986.88       26143
+ring_plain     16384    1      0.58      0.77      1.46     1428575
+ring_fd        16384    1     15.77     30.00     46.65       66424
+ring_fd_ptr    16384    1      1.01     25.93     38.25      146680
+uds_plain      16384    1     36.54     89.95    180.98       19362
+uds_fd         16384    1     32.31     71.21    160.82       20648
+ring_plain     16384    8      0.78      1.61      4.59     1694864
+ring_fd        16384    8      1.06      4.74     50.73      527798
+ring_fd_ptr    16384    8      0.72      2.07     20.06     1084731
+uds_plain      16384    8    134.35    399.82   2822.70       36522
+uds_fd         16384    8    261.87    680.28   2632.47       23241
+## invocation 4 base
+# round 1
+mode           bytes conc    p50_us    p95_us    p99_us   ops_per_s
+ring_plain        64    1     11.49     70.51     96.12       51635
+ring_fd           64    1      0.38     54.54     97.68       78914
+ring_fd_ptr       64    1      2.77     28.13     47.02       73038
+uds_plain         64    1     37.54     74.84    460.95       14116
+uds_fd            64    1     38.53     99.31    542.52       14269
+ring_plain        64    8      0.71      2.06      3.73     1855079
+ring_fd           64    8      0.37     12.60     32.32      565276
+ring_fd_ptr       64    8      0.85      1.83     14.50      898493
+uds_plain         64    8    227.24    639.48   2810.30       25148
+uds_fd            64    8    167.60    564.98   3889.47       27743
+ring_plain     16384    1     23.30     30.28     54.76       43492
+ring_fd        16384    1      1.37     26.40     41.93       98015
+ring_fd_ptr    16384    1     14.86     30.41     49.22       73026
+uds_plain      16384    1     34.16     68.81    185.03       20352
+uds_fd         16384    1     37.37     66.47    125.30       20067
+ring_plain     16384    8      0.37     29.74     97.00      499512
+ring_fd        16384    8      1.08      3.93     48.47      681105
+ring_fd_ptr    16384    8      0.84      1.14     14.32      985818
+uds_plain      16384    8    229.07    510.04    776.81       30896
+uds_fd         16384    8    140.96    415.55   2311.27       37550
+## invocation 4 new
+# round 1
+mode           bytes conc    p50_us    p95_us    p99_us   ops_per_s
+ring_plain        64    1     17.86     30.23     50.45       59100
+ring_fd           64    1      0.96     27.62     45.54       88060
+ring_fd_ptr       64    1      0.43     26.67     45.84      100928
+uds_plain         64    1     37.31     78.93    188.52       20943
+uds_fd            64    1     42.45     80.62    185.69       18338
+ring_plain        64    8      0.74      1.84     25.23      702106
+ring_fd           64    8      1.13      2.63     24.72      858075
+ring_fd_ptr       64    8      0.75     13.64     31.10      370484
+uds_plain         64    8    214.87    642.20   2804.52       25543
+uds_fd            64    8    164.94    448.75   1041.05       34389
+ring_plain     16384    1      0.56     15.25     33.74      253657
+ring_fd        16384    1      1.09     26.23     43.82      116333
+ring_fd_ptr    16384    1      1.16     29.32     61.26       97036
+uds_plain      16384    1     37.73     67.67    104.35       20621
+uds_fd         16384    1     29.66     58.67    108.61       23344
+ring_plain     16384    8      0.46      0.88     15.58     1647429
+ring_fd        16384    8      0.65     13.05     27.38      401375
+ring_fd_ptr    16384    8      1.12     14.63     27.31      462242
+uds_plain      16384    8    199.02    568.19   2524.87       27454
+uds_fd         16384    8    189.89    458.60   1094.63       33102
+## invocation 5 base
+# round 1
+mode           bytes conc    p50_us    p95_us    p99_us   ops_per_s
+ring_plain        64    1     22.88     33.31     62.16       42873
+ring_fd           64    1      0.40     26.39     46.97      109484
+ring_fd_ptr       64    1      0.95     29.12     58.71       79377
+uds_plain         64    1     38.11    101.46    492.73       15673
+uds_fd            64    1     45.18     99.97    300.69       14360
+ring_plain        64    8      1.02      1.90      3.19     1925786
+ring_fd           64    8      1.43      2.45     17.87      813496
+ring_fd_ptr       64    8      0.92      2.23     21.65      817442
+uds_plain         64    8    161.35    378.62    554.47       42700
+uds_fd            64    8    168.93    480.95   2851.97       30635
+ring_plain     16384    1      0.54     67.97     94.54      127550
+ring_fd        16384    1      0.69     24.19     82.36      189203
+ring_fd_ptr    16384    1     21.35     89.77    107.14       25990
+uds_plain      16384    1    124.97    167.46    218.66        9125
+uds_fd         16384    1     63.70    228.33   1081.88        8078
+ring_plain     16384    8      0.61     35.97     62.02      470841
+ring_fd        16384    8      0.97      1.89     22.22      794774
+ring_fd_ptr    16384    8      1.07      2.05     13.82      964627
+uds_plain      16384    8    143.58    430.25   2405.13       36098
+uds_fd         16384    8    221.62    657.17   3209.03       24900
+## invocation 5 new
+# round 1
+mode           bytes conc    p50_us    p95_us    p99_us   ops_per_s
+ring_plain        64    1      0.53     23.56     29.79      175620
+ring_fd           64    1      0.80     26.46     44.95      111849
+ring_fd_ptr       64    1      0.42      3.74     15.56      795030
+uds_plain         64    1     36.50     63.60     99.03       21700
+uds_fd            64    1     37.09     65.63    109.51       20316
+ring_plain        64    8      0.62      1.43     25.47     1433105
+ring_fd           64    8      0.83      1.44     16.01      962559
+ring_fd_ptr       64    8      0.89      2.17     15.66     1032208
+uds_plain         64    8    169.62    506.56   3818.28       27825
+uds_fd            64    8    168.42    471.02    986.11       33351
+ring_plain     16384    1     23.12     31.78     62.90       41459
+ring_fd        16384    1      0.60      1.57     22.13      415795
+ring_fd_ptr    16384    1      0.54     25.86     40.38      125969
+uds_plain      16384    1     39.00     92.83    443.67       14390
+uds_fd         16384    1     37.35     73.31    152.00       19380
+ring_plain     16384    8      0.60      1.32     15.84      645027
+ring_fd        16384    8      1.10      2.44     25.90      829011
+ring_fd_ptr    16384    8      1.07      3.82     49.11      690821
+uds_plain      16384    8    150.63    529.17   3451.26       30318
+uds_fd         16384    8    190.19    907.25   5525.82       19622
+## invocation 6 base
+# round 1
+mode           bytes conc    p50_us    p95_us    p99_us   ops_per_s
+ring_plain        64    1     14.38     27.88     51.21       60026
+ring_fd           64    1     16.15     29.86     51.12       62574
+ring_fd_ptr       64    1      0.81     28.10     56.04       96974
+uds_plain         64    1     38.10     91.43    434.93       15282
+uds_fd            64    1     38.91    108.58    281.03       16445
+ring_plain        64    8      0.67      1.34     22.96      688657
+ring_fd           64    8      0.91      2.65     22.79     1107526
+ring_fd_ptr       64    8      0.82      1.92     24.50      460925
+uds_plain         64    8    167.53    512.98   3499.72       29564
+uds_fd            64    8    192.26    585.39   4213.67       25124
+ring_plain     16384    1     21.35     28.34     47.27       60857
+ring_fd        16384    1     21.03     30.54     50.80       58401
+ring_fd_ptr    16384    1     17.02     30.46     54.16       55091
+uds_plain      16384    1     39.08     76.62    183.73       17690
+uds_fd         16384    1     37.84    106.67    394.20       14928
+ring_plain     16384    8      0.53      2.54     24.75      620841
+ring_fd        16384    8      0.82      2.26     21.69      448815
+ring_fd_ptr    16384    8      1.32      2.80      4.45     1524724
+uds_plain      16384    8    192.21    611.65   5021.60       23141
+uds_fd         16384    8    288.28    678.76   4552.28       20103
+## invocation 6 new
+# round 1
+mode           bytes conc    p50_us    p95_us    p99_us   ops_per_s
+ring_plain        64    1     23.35     34.13     64.96       34073
+ring_fd           64    1     23.63     34.71     65.34       30939
+ring_fd_ptr       64    1     15.66     31.27     69.61       45245
+uds_plain         64    1     39.73     90.40    327.80       12521
+uds_fd            64    1     35.57     60.55     91.91       22700
+ring_plain        64    8      0.79     21.82     44.90      312206
+ring_fd           64    8      0.94      2.44     23.28      858966
+ring_fd_ptr       64    8      1.10     17.81     33.98      409364
+uds_plain         64    8    212.49    505.46   1029.98       31021
+uds_fd            64    8    221.35    552.48   1020.42       29248
+ring_plain     16384    1      0.53     25.62     98.66      191721
+ring_fd        16384    1     22.64     36.59     92.12       45473
+ring_fd_ptr    16384    1     23.66     38.38     76.91       40480
+uds_plain      16384    1     34.34     60.84    109.66       20371
+uds_fd         16384    1     29.28     60.69    118.76       23711
+ring_plain     16384    8      0.51      1.50     12.53     1783563
+ring_fd        16384    8      0.88      2.17      3.52      994159
+ring_fd_ptr    16384    8      0.87      2.30     24.11      876019
+uds_plain      16384    8    154.16    467.23   3943.86       30060
+uds_fd         16384    8    142.27    404.56   2844.63       34422
+```
