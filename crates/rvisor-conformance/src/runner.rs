@@ -407,8 +407,9 @@ impl ChildGuard {
             let root_pid = child.id();
             let descendants = collect_descendant_pids(root_pid);
             let _ = child.kill();
-            for pid in descendants {
-                kill_pid_sigkill(pid);
+            // Terminate descendants leaves-first after verifying PID identity (`starttime`).
+            for (pid, starttime) in descendants.into_iter().rev() {
+                kill_pid_sigkill_verified(pid, starttime);
             }
             let _ = child.wait();
         }
@@ -421,9 +422,19 @@ impl Drop for ChildGuard {
     }
 }
 
-/// Recursively collect descendant PIDs strictly from `/proc/<pid>/task/*/children`
-/// of a tracked child PID (never by process name).
-fn collect_descendant_pids(root_pid: u32) -> Vec<u32> {
+/// Read field 22 (`starttime` in clock ticks) from `/proc/<pid>/stat` to guard against PID reuse.
+fn read_proc_starttime(pid: u32) -> Option<u64> {
+    let text = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let rparen = text.rfind(')')?;
+    let after = text.get(rparen + 2..)?;
+    // Fields after `(comm) ` start at field 3 (`state`); field 22 (`starttime`) is index 19.
+    after.split_whitespace().nth(19)?.parse::<u64>().ok()
+}
+
+/// Recursively collect descendant `(pid, starttime)` pairs strictly from
+/// `/proc/<pid>/task/*/children` of a tracked child PID (never by process name).
+fn collect_descendant_pids(root_pid: u32) -> Vec<(u32, u64)> {
+    let self_pid = std::process::id();
     let mut visited = BTreeSet::new();
     let mut queue = vec![root_pid];
     let mut out = Vec::new();
@@ -439,10 +450,13 @@ fn collect_descendant_pids(root_pid: u32) -> Vec<u32> {
             };
             for tok in text.split_whitespace() {
                 if let Ok(child_pid) = tok.parse::<u32>()
+                    && child_pid > 1
                     && child_pid != root_pid
+                    && child_pid != self_pid
                     && visited.insert(child_pid)
+                    && let Some(starttime) = read_proc_starttime(child_pid)
                 {
-                    out.push(child_pid);
+                    out.push((child_pid, starttime));
                     queue.push(child_pid);
                 }
             }
@@ -451,7 +465,13 @@ fn collect_descendant_pids(root_pid: u32) -> Vec<u32> {
     out
 }
 
-fn kill_pid_sigkill(pid: u32) {
+fn kill_pid_sigkill_verified(pid: u32, expected_starttime: u64) {
+    if pid <= 1 || pid == std::process::id() {
+        return;
+    }
+    if read_proc_starttime(pid) != Some(expected_starttime) {
+        return;
+    }
     let _ = Command::new("kill")
         .arg("-9")
         .arg(pid.to_string())
@@ -729,7 +749,15 @@ pub fn run_one_binary(bin: &DiscoveredBinary, cfg: &RunConfig) -> BinaryRunResul
     let stdout_path = tmp.path().join("stdout.log");
     let stderr_path = tmp.path().join("stderr.log");
 
-    let mut args = vec![format!("--gtest_output=json:{}", gtest_json.display())];
+    // Only pass `--gtest_output=json:<host_path>` for native execution. Under
+    // `rvisor-warden` (especially Tier 0 with no VFS), GoogleTest aborts with
+    // SIGABRT if it cannot open the output file; under `runsc do`, the host FS
+    // is overlaid so the JSON file is not visible on the host anyway.
+    let use_gtest_json = matches!(cfg.runner, RunnerKind::Native);
+    let mut args = Vec::new();
+    if use_gtest_json {
+        args.push(format!("--gtest_output=json:{}", gtest_json.display()));
+    }
     if let Some(gf) = &cfg.gtest_filter {
         args.push(format!("--gtest_filter={gf}"));
     }
@@ -775,6 +803,7 @@ pub fn run_one_binary(bin: &DiscoveredBinary, cfg: &RunConfig) -> BinaryRunResul
                 &bin.name,
                 &args,
                 &test_tmpdir,
+                &abs_bins_dir,
                 tmp.path(),
                 &stdout_path,
                 &stderr_path,
@@ -807,8 +836,12 @@ pub fn run_one_binary(bin: &DiscoveredBinary, cfg: &RunConfig) -> BinaryRunResul
     let stdout_text = read_capped(&stdout_path, 4 * 1024 * 1024);
     let stderr_text = read_capped(&stderr_path, 512 * 1024);
 
-    let parsed: ParsedGtestOutput =
-        parse_gtest_results(Some(&gtest_json), &stdout_text, exec.timed_out, exec.signal);
+    let parsed: ParsedGtestOutput = parse_gtest_results(
+        use_gtest_json.then_some(gtest_json.as_path()),
+        &stdout_text,
+        exec.timed_out,
+        exec.signal,
+    );
 
     let status = classify_binary_status(&exec, &parsed);
     let diagnostics = build_diagnostics(&exec, &parsed, &stdout_text, &stderr_text, status);
@@ -1010,6 +1043,7 @@ fn run_rvisor_control_socket(
     binary_name: &str,
     args: &[String],
     test_tmpdir: &Path,
+    bins_dir: &Path,
     work_dir: &Path,
     stdout_path: &Path,
     stderr_path: &Path,
@@ -1023,6 +1057,7 @@ fn run_rvisor_control_socket(
             binary_name,
             args,
             test_tmpdir,
+            bins_dir,
             work_dir,
             stdout_path,
             stderr_path,
@@ -1053,6 +1088,8 @@ fn run_rvisor_control_socket(
         let env = vec![
             format!("TEST_TMPDIR={}", test_tmpdir.display()),
             format!("TMPDIR={}", test_tmpdir.display()),
+            format!("RVISOR_RUNFILES_DIR={}", bins_dir.display()),
+            format!("TEST_SRCDIR={}", bins_dir.display()),
         ];
         let spec = ColdBootSpec {
             image: image_blob,
@@ -1213,7 +1250,11 @@ fn run_rvisor_control_socket(
                     Some(format!("warden reported Killed (code={})", rec.exit_code)),
                 ),
                 ExitReason::Failed => (
-                    Some(rec.exit_code),
+                    Some(if rec.exit_code == 0 {
+                        -1
+                    } else {
+                        rec.exit_code
+                    }),
                     None,
                     Some(format!("warden reported Failed (code={})", rec.exit_code)),
                 ),
@@ -1267,22 +1308,24 @@ fn read_warden_frame_until(
     let hdr = FrameHeader::decode(&hdr_buf).map_err(|e| format!("decode frame header: {e}"))?;
     let mut full = Vec::with_capacity(FrameHeader::WIRE_LEN + hdr.payload_len as usize);
     full.extend_from_slice(&hdr_buf);
-    let mut payload = vec![0u8; hdr.payload_len as usize];
-    let now = Instant::now();
-    if now >= deadline {
-        return Ok(None);
-    }
-    let _ = stream.set_read_timeout(Some(deadline.saturating_duration_since(now)));
-    if let Err(e) = stream.read_exact(&mut payload) {
-        if matches!(
-            e.kind(),
-            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-        ) {
+    if hdr.payload_len > 0 {
+        let mut payload = vec![0u8; hdr.payload_len as usize];
+        let now = Instant::now();
+        if now >= deadline {
             return Ok(None);
         }
-        return Err(format!("read warden frame payload failed: {e}"));
+        let _ = stream.set_read_timeout(Some(deadline.saturating_duration_since(now)));
+        if let Err(e) = stream.read_exact(&mut payload) {
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+            ) {
+                return Ok(None);
+            }
+            return Err(format!("read warden frame payload failed: {e}"));
+        }
+        full.extend_from_slice(&payload);
     }
-    full.extend_from_slice(&payload);
     let (_, msg) = WardenControlMessage::decode_frame(&full)
         .map_err(|e| format!("decode warden frame: {e}"))?;
     Ok(Some(msg))

@@ -617,11 +617,60 @@ pub fn build_suite(cfg: &BuildConfig) -> Result<BuildReport, String> {
         outcomes,
     };
 
-    // Persist build manifest alongside binaries for downstream `run` metadata.
+    // Persist build manifest alongside binaries atomically, preserving existing
+    // metadata entries when building a filtered subset.
     let manifest_path = cfg.out_dir.join("manifest.json");
-    let _ = fs::write(&manifest_path, report.to_json().to_json_pretty());
+    write_manifest_atomic(
+        &manifest_path,
+        &report,
+        cfg.filter.is_some()
+            || cfg.tier.is_some()
+            || cfg.preset.is_some()
+            || cfg.category.is_some(),
+    )?;
 
     Ok(report)
+}
+
+fn write_manifest_atomic(
+    manifest_path: &Path,
+    report: &BuildReport,
+    merge_existing: bool,
+) -> Result<(), String> {
+    let mut final_json = report.to_json();
+    if merge_existing
+        && let Ok(existing_text) = fs::read_to_string(manifest_path)
+        && let Ok(existing_val) = crate::json::parse(&existing_text)
+        && let Some(existing_outcomes) = existing_val.get("outcomes").and_then(JsonValue::as_array)
+        && let JsonValue::Object(ref mut obj) = final_json
+        && let Some(JsonValue::Array(new_outcomes)) = obj.get("outcomes").cloned()
+    {
+        let mut by_name: BTreeMap<String, JsonValue> = BTreeMap::new();
+        for item in existing_outcomes {
+            if let Some(name) = item.get("name").and_then(JsonValue::as_str) {
+                by_name.insert(name.to_string(), item.clone());
+            }
+        }
+        for item in new_outcomes {
+            if let Some(name) = item.get("name").and_then(JsonValue::as_str) {
+                by_name.insert(name.to_string(), item);
+            }
+        }
+        obj.insert(
+            "outcomes".into(),
+            JsonValue::Array(by_name.into_values().collect()),
+        );
+    }
+
+    let tmp_path =
+        manifest_path.with_file_name(format!(".manifest.json.tmp.{}", std::process::id()));
+    fs::write(&tmp_path, final_json.to_json_pretty())
+        .map_err(|e| format!("write temp manifest {}: {e}", tmp_path.display()))?;
+    if let Err(e) = fs::rename(&tmp_path, manifest_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("rename manifest {}: {e}", manifest_path.display()));
+    }
+    Ok(())
 }
 
 fn ensure_static_deps(cfg: &BuildConfig, tc: &Toolchain, jobs: usize) -> Result<PathBuf, String> {
@@ -1129,27 +1178,7 @@ fn build_single_binary(
         }
     }
 
-    // Fast path: reuse existing verified static binary if sources haven't changed.
-    if !force
-        && out_bin.is_file()
-        && !any_newer(&src_paths, &out_bin)
-        && verify_static_elf(&out_bin, Some(arch)).is_ok()
-    {
-        let sz = fs::metadata(&out_bin).ok().map(|m| m.len());
-        return TargetBuildOutcome {
-            name: bin.name.clone(),
-            is_helper,
-            tier,
-            categories,
-            status: BuildStatus::Cached,
-            duration_ms: start.elapsed().as_millis() as u64,
-            binary_size_bytes: sz,
-            verified_static: true,
-            error: None,
-        };
-    }
-
-    // Collect local library objects.
+    // Collect local library objects first so cache freshness checks include all link inputs.
     let mut extra_objs = Vec::new();
     for lib_name in &local_libs {
         match local_lib_objs.get(lib_name) {
@@ -1170,6 +1199,45 @@ fn build_single_binary(
                 };
             }
         }
+    }
+
+    let uses_test_main = all_deps.iter().any(|d| d.ends_with(":test_main"));
+    let uses_errno_alloc = bin
+        .malloc
+        .as_deref()
+        .is_some_and(|m| m.contains("errno_safe_allocator"));
+
+    let mut freshness_inputs = src_paths.clone();
+    freshness_inputs.extend(extra_objs.iter().cloned());
+    freshness_inputs.push(util_objs.util_archive.clone());
+    if uses_test_main {
+        freshness_inputs.push(util_objs.test_main_archive.clone());
+    }
+    if uses_errno_alloc {
+        freshness_inputs.push(util_objs.errno_safe_allocator_obj.clone());
+    }
+    freshness_inputs.push(gtest_a.to_path_buf());
+    freshness_inputs.push(gmock_a.to_path_buf());
+    freshness_inputs.extend(absl_libs.iter().cloned());
+
+    // Fast path: reuse existing verified static binary if no source or link input changed.
+    if !force
+        && out_bin.is_file()
+        && !any_newer(&freshness_inputs, &out_bin)
+        && verify_static_elf(&out_bin, Some(arch)).is_ok()
+    {
+        let sz = fs::metadata(&out_bin).ok().map(|m| m.len());
+        return TargetBuildOutcome {
+            name: bin.name.clone(),
+            is_helper,
+            tier,
+            categories,
+            status: BuildStatus::Cached,
+            duration_ms: start.elapsed().as_millis() as u64,
+            binary_size_bytes: sz,
+            verified_static: true,
+            error: None,
+        };
     }
 
     // Compile binary's own source files.
@@ -1207,11 +1275,6 @@ fn build_single_binary(
 
     // Link fully statically into a temp file, verify zero PT_INTERP, then atomically rename.
     let tmp_out = out_dir.join(format!(".{}.tmp.{}", bin.name, std::process::id()));
-    let uses_test_main = all_deps.iter().any(|d| d.ends_with(":test_main"));
-    let uses_errno_alloc = bin
-        .malloc
-        .as_deref()
-        .is_some_and(|m| m.contains("errno_safe_allocator"));
 
     let mut link_cmd = Command::new(&tc.cxx);
     link_cmd

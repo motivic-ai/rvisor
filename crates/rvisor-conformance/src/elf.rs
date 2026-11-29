@@ -147,8 +147,11 @@ pub fn inspect_elf_bytes(bytes: &[u8]) -> Result<ElfInfo, String> {
     };
 
     let read_u16 = |off: usize| -> Result<u16, String> {
+        let end = off
+            .checked_add(2)
+            .ok_or_else(|| "ELF offset overflow".to_string())?;
         let slice: [u8; 2] = bytes
-            .get(off..off + 2)
+            .get(off..end)
             .ok_or_else(|| "truncated ELF header".to_string())?
             .try_into()
             .unwrap();
@@ -159,8 +162,11 @@ pub fn inspect_elf_bytes(bytes: &[u8]) -> Result<ElfInfo, String> {
         })
     };
     let read_u32 = |off: usize| -> Result<u32, String> {
+        let end = off
+            .checked_add(4)
+            .ok_or_else(|| "ELF offset overflow".to_string())?;
         let slice: [u8; 4] = bytes
-            .get(off..off + 4)
+            .get(off..end)
             .ok_or_else(|| "truncated ELF header".to_string())?
             .try_into()
             .unwrap();
@@ -171,8 +177,11 @@ pub fn inspect_elf_bytes(bytes: &[u8]) -> Result<ElfInfo, String> {
         })
     };
     let read_u64 = |off: usize| -> Result<u64, String> {
+        let end = off
+            .checked_add(8)
+            .ok_or_else(|| "ELF offset overflow".to_string())?;
         let slice: [u8; 8] = bytes
-            .get(off..off + 8)
+            .get(off..end)
             .ok_or_else(|| "truncated ELF header".to_string())?
             .try_into()
             .unwrap();
@@ -187,10 +196,11 @@ pub fn inspect_elf_bytes(bytes: &[u8]) -> Result<ElfInfo, String> {
         if bytes.len() < 64 {
             return Err("truncated ELF64 header".into());
         }
+        let phoff = usize::try_from(read_u64(32)?).map_err(|_| "ELF64 phoff overflow")?;
         (
             read_u16(16)?,
             read_u16(18)?,
-            read_u64(32)? as usize,
+            phoff,
             read_u16(54)? as usize,
             read_u16(56)?,
         )
@@ -198,10 +208,11 @@ pub fn inspect_elf_bytes(bytes: &[u8]) -> Result<ElfInfo, String> {
         if bytes.len() < 52 {
             return Err("truncated ELF32 header".into());
         }
+        let phoff = usize::try_from(read_u32(28)?).map_err(|_| "ELF32 phoff overflow")?;
         (
             read_u16(16)?,
             read_u16(18)?,
-            read_u32(28)? as usize,
+            phoff,
             read_u16(42)? as usize,
             read_u16(44)?,
         )
@@ -221,7 +232,8 @@ pub fn inspect_elf_bytes(bytes: &[u8]) -> Result<ElfInfo, String> {
         let off = phoff
             .checked_add(i.checked_mul(phentsize).ok_or("phdr offset overflow")?)
             .ok_or("phdr offset overflow")?;
-        if off + phentsize > bytes.len() {
+        let end = off.checked_add(phentsize).ok_or("phdr offset overflow")?;
+        if end > bytes.len() {
             return Err(format!("truncated ELF program header table at entry {i}"));
         }
         let p_type = read_u32(off)?;

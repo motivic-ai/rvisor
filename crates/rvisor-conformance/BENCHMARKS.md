@@ -75,7 +75,7 @@ All `native` and `runsc` columns below were measured in the same invocation on t
 | `clock_nanosleep_test` | 14/14 | 18,987 | 19,221 | +234 | |
 | `clock_gettime_test` | 9/10 (1 skip) | 20,997 | 21,091 | +94 | |
 
-The seven non-sleep Tier 0 binaries (`brk`, `clock_getres`, `sigaction`, `sigaltstack`, `sigprocmask`, `write`, `mmap`) measure a consistent **+39 ms to +71 ms** per-sandbox startup + execution overhead for `runsc --platform=systrap` over native host Linux (which includes per-invocation `runsc` container setup and teardown).
+The seven non-sleep Tier 0 binaries (`brk`, `clock_getres`, `sigaction`, `sigaltstack`, `sigprocmask`, `write`, `mmap`) measure a consistent **+39 ms to +71 ms** per-sandbox startup + execution overhead for `runsc --platform=systrap` over native host Linux (which includes per-invocation `runsc` container setup and teardown). Note: this per-binary table is a single-run baseline on virtualized WSL2; repeat runs reporting min–max spread will be taken once the `rvisor` column is populated before making latency-margin decisions.
 
 ## Raw Output (Commit `5a188b5`)
 

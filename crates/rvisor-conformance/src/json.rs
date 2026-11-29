@@ -352,11 +352,13 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_hex4(&mut self) -> Result<u16, JsonError> {
-        if self.pos + 4 > self.bytes.len() {
+        let Some(raw) = self.bytes.get(self.pos..self.pos + 4) else {
             return Err(self.err("truncated \\uXXXX escape"));
+        };
+        if !raw.iter().all(u8::is_ascii_hexdigit) {
+            return Err(self.err("invalid hex in \\u escape"));
         }
-        let hex = std::str::from_utf8(&self.bytes[self.pos..self.pos + 4])
-            .map_err(|_| self.err("invalid hex in \\u escape"))?;
+        let hex = std::str::from_utf8(raw).map_err(|_| self.err("invalid hex in \\u escape"))?;
         let v = u16::from_str_radix(hex, 16).map_err(|_| self.err("invalid hex in \\u escape"))?;
         self.pos += 4;
         Ok(v)
@@ -408,6 +410,9 @@ impl<'a> Parser<'a> {
         let f = raw
             .parse::<f64>()
             .map_err(|_| self.err(format!("invalid float `{raw}`")))?;
+        if !f.is_finite() {
+            return Err(self.err(format!("non-finite float `{raw}`")));
+        }
         Ok(JsonValue::Float(f))
     }
 

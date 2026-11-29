@@ -776,6 +776,7 @@ fn rvisor_direct_runner_invokes_run_flag_and_decodes_signal_exit_codes() {
     fs::create_dir_all(&bins).unwrap();
 
     // Mock `rvisor-warden --run <elf> -- <guest-args...>` wrapper script.
+    // Rejects `--gtest_output=json:` so Tier 0 no-VFS wardens never abort on fopen().
     let mock_warden = tmp.path().join("mock-warden");
     write_exec_script(
         &mock_warden,
@@ -790,6 +791,14 @@ shift 2
 if [ "${1:-}" = "--" ]; then
   shift
 fi
+for arg in "$@"; do
+  case "$arg" in
+    --gtest_output=json:*)
+      echo "unexpected --gtest_output=json passed to rvisor-warden: $arg" >&2
+      exit 3
+      ;;
+  esac
+done
 exec "$BIN" "$@"
 "#,
     );
@@ -1075,4 +1084,54 @@ fn rvisor_runner_speaks_warden_control_protocol_against_mock_warden() {
         other => panic!("expected Exited, got {other:?}"),
     }
     server.join().unwrap();
+}
+
+#[test]
+fn parsers_handle_crafted_elf_overflow_json_edge_cases_starlark_utf8_and_param_gtest() {
+    use rvisor_conformance::build_parser::LinuxSyscallBuild;
+    use rvisor_conformance::elf::{Arch, inspect_elf_bytes};
+    use rvisor_conformance::gtest::parse_gtest_results;
+
+    // 1. Crafted ELF64 with e_phoff = u64::MAX - 10 must return Err, not panic on overflow.
+    let mut bad_elf = vec![0u8; 64];
+    bad_elf[0..4].copy_from_slice(b"\x7fELF");
+    bad_elf[4] = 2; // ELFCLASS64
+    bad_elf[5] = 1; // ELFDATA2LSB
+    bad_elf[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+    bad_elf[18..20].copy_from_slice(&62u16.to_le_bytes()); // EM_X86_64
+    bad_elf[32..40].copy_from_slice(&(u64::MAX - 10).to_le_bytes()); // e_phoff
+    bad_elf[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
+    bad_elf[56..58].copy_from_slice(&1u16.to_le_bytes()); // e_phnum
+    let elf_err = inspect_elf_bytes(&bad_elf).unwrap_err();
+    assert!(
+        elf_err.contains("overflow") || elf_err.contains("truncated"),
+        "unexpected elf err: {elf_err}"
+    );
+
+    // 2. JSON rejects leading `+` in \uXXXX and non-finite float overflow.
+    assert!(json::parse(r#""\u+041""#).is_err());
+    assert!(json::parse("1e500").is_err());
+
+    // 3. Starlark tokenizer handles `\` followed by multi-byte UTF-8 without panicking.
+    let parsed_build = LinuxSyscallBuild::parse_linux_build(
+        "cc_binary(name = \"utf8_test\", srcs = [\"\\é.cc\"])\n",
+        Arch::X86_64,
+    )
+    .expect("parse utf8 escape in BUILD");
+    assert_eq!(parsed_build.binaries[0].srcs, vec!["é.cc"]);
+
+    // 4. GoogleTest stdout parser strips `, where GetParam() = ...` even when `(X ms)` is present.
+    let stdout = "\
+[ RUN      ] Suite/ParamTest.Case/0
+[  FAILED  ] Suite/ParamTest.Case/0, where GetParam() = 42 (5 ms)
+[ RUN      ] Suite/ParamTest.Case/1
+[       OK ] Suite/ParamTest.Case/1, where GetParam() = 99 (3 ms)
+";
+    let res = parse_gtest_results(None, stdout, false, None);
+    assert_eq!(res.passed, 1);
+    assert_eq!(res.failed, 1);
+    assert_eq!(res.subtests[0].full_name, "Suite/ParamTest.Case/0");
+    assert_eq!(res.subtests[0].duration_ms, 5);
+    assert_eq!(res.subtests[1].full_name, "Suite/ParamTest.Case/1");
+    assert_eq!(res.subtests[1].duration_ms, 3);
 }

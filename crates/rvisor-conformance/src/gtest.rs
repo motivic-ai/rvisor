@@ -344,7 +344,14 @@ fn split_name_and_ms(rest: &str) -> (String, u64) {
         && let Some(inner) = trimmed[paren_idx + 1..].strip_suffix(" ms)")
         && let Ok(ms) = inner.trim().parse::<u64>()
     {
-        return (trimmed[..paren_idx].trim().to_string(), ms);
+        let before = trimmed[..paren_idx].trim();
+        let name = before
+            .split_whitespace()
+            .next()
+            .unwrap_or(before)
+            .trim_end_matches(',')
+            .to_string();
+        return (name, ms);
     }
     // Sometimes GoogleTest prints `, where TypeParam = ...` after the name.
     let name = trimmed

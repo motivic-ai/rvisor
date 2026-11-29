@@ -93,7 +93,13 @@ impl ChildGuard {
             let root_pid = child.id();
             let descendants = collect_descendant_pids(root_pid);
             let _ = child.kill();
-            for pid in descendants {
+            for (pid, starttime) in descendants.into_iter().rev() {
+                if pid <= 1 || pid == std::process::id() {
+                    continue;
+                }
+                if read_proc_starttime(pid) != Some(starttime) {
+                    continue;
+                }
                 let _ = Command::new("kill")
                     .arg("-9")
                     .arg(pid.to_string())
@@ -112,9 +118,17 @@ impl Drop for ChildGuard {
     }
 }
 
-/// Recursively collect descendant PIDs strictly from `/proc/<pid>/task/*/children`
-/// of a tracked child PID (never by process name).
-fn collect_descendant_pids(root_pid: u32) -> Vec<u32> {
+fn read_proc_starttime(pid: u32) -> Option<u64> {
+    let text = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let rparen = text.rfind(')')?;
+    let after = text.get(rparen + 2..)?;
+    after.split_whitespace().nth(19)?.parse::<u64>().ok()
+}
+
+/// Recursively collect descendant `(pid, starttime)` pairs strictly from
+/// `/proc/<pid>/task/*/children` of a tracked child PID (never by process name).
+fn collect_descendant_pids(root_pid: u32) -> Vec<(u32, u64)> {
+    let self_pid = std::process::id();
     let mut visited = BTreeSet::new();
     let mut queue = vec![root_pid];
     let mut out = Vec::new();
@@ -130,10 +144,13 @@ fn collect_descendant_pids(root_pid: u32) -> Vec<u32> {
             };
             for tok in text.split_whitespace() {
                 if let Ok(child_pid) = tok.parse::<u32>()
+                    && child_pid > 1
                     && child_pid != root_pid
+                    && child_pid != self_pid
                     && visited.insert(child_pid)
+                    && let Some(starttime) = read_proc_starttime(child_pid)
                 {
-                    out.push(child_pid);
+                    out.push((child_pid, starttime));
                     queue.push(child_pid);
                 }
             }
@@ -469,8 +486,9 @@ fn run_gate_g1_end_to_end(fixture_name: &str, request_id_hex: &str) {
         "[I1 join scoreboard] fixture={fixture_name} worker_start_to_create_ms={worker_start_to_create_ms:.2} create_to_ready_ms={create_to_ready_ms:.2} terminate_to_exit_ms={terminate_to_exit_ms:.2}"
     );
 
+    let has_exact_kv = |body: &str, expected: &str| body.lines().any(|l| l.trim() == expected);
     assert!(
-        final_body.contains("exit_code=0") && final_body.contains("exit_count=1"),
+        has_exact_kv(&final_body, "exit_code=0") && has_exact_kv(&final_body, "exit_count=1"),
         "expected exit_code=0 recorded once in log, got: {final_body}"
     );
 
@@ -480,7 +498,7 @@ fn run_gate_g1_end_to_end(fixture_name: &str, request_id_hex: &str) {
         http_request(api_addr, "GET", &format!("/v1/sandboxes/{job_id}"), "");
     assert_eq!(recheck_status, 200);
     assert!(
-        recheck_body.contains("exit_code=0") && recheck_body.contains("exit_count=1"),
+        has_exact_kv(&recheck_body, "exit_code=0") && has_exact_kv(&recheck_body, "exit_count=1"),
         "exit_count drifted after settle window (duplicate exit record?): {recheck_body}"
     );
 

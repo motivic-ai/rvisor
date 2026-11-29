@@ -298,8 +298,8 @@ impl LinuxSyscallBuild {
     }
 
     /// Resolve all transitive local `:cc_library` dependencies of a target, in
-    /// deterministic topological order (dependencies before dependents), plus
-    /// the union of all direct and transitive external/util `deps`.
+    /// deterministic sorted order, plus the union of all direct and transitive
+    /// external/util `deps`.
     pub fn resolve_transitive_deps(&self, initial_deps: &[String]) -> (Vec<String>, Vec<String>) {
         let mut visited_libs = Vec::new();
         let mut all_deps = Vec::new();
@@ -475,16 +475,17 @@ fn tokenize(src: &str) -> Result<Vec<Token>, String> {
                     }
                     if bytes[i] == b'\\' && i + 1 < bytes.len() {
                         i += 1;
-                        match bytes[i] {
-                            b'n' => s.push('\n'),
-                            b't' => s.push('\t'),
-                            b'r' => s.push('\r'),
-                            b'\\' => s.push('\\'),
-                            b'"' => s.push('"'),
-                            b'\'' => s.push('\''),
-                            other => s.push(other as char),
+                        let ch = src[i..].chars().next().unwrap();
+                        match ch {
+                            'n' => s.push('\n'),
+                            't' => s.push('\t'),
+                            'r' => s.push('\r'),
+                            '\\' => s.push('\\'),
+                            '"' => s.push('"'),
+                            '\'' => s.push('\''),
+                            other => s.push(other),
                         }
-                        i += 1;
+                        i += ch.len_utf8();
                     } else {
                         let ch = src[i..].chars().next().unwrap();
                         s.push(ch);
