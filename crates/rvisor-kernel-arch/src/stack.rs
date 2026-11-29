@@ -9,7 +9,7 @@ use core::ops::Range;
 
 use rvisor_kernel_abi::elf::{
     AT_EXECFN, AT_NULL, AT_PAGESZ, AT_PLATFORM, AT_RANDOM, ELF_MAGIC, ELFCLASS64, ELFDATA2LSB,
-    ET_DYN, ET_EXEC, EV_CURRENT, PF_R, PF_W, PF_X, PT_LOAD, PT_PHDR,
+    ET_DYN, ET_EXEC, EV_CURRENT, PF_R, PF_W, PF_X, PT_LOAD, PT_NULL, PT_PHDR,
 };
 
 use crate::Arch;
@@ -342,7 +342,13 @@ impl Elf64Phdr {
     }
 
     /// Validate segment file bounds, memory bounds, and alignment invariants against `image_len`.
+    ///
+    /// Per the ELF64 gABI, `PT_NULL` program headers mark unused slots whose remaining
+    /// fields are ignored.
     pub fn validate_in_image(&self, index: usize, image_len: usize) -> Result<(), ElfError> {
+        if self.p_type == PT_NULL {
+            return Ok(());
+        }
         let image_len_u64 =
             u64::try_from(image_len).map_err(|_| ElfError::InvalidProgramHeader { index })?;
 
@@ -411,7 +417,9 @@ impl ParsedElf64 {
         let phdr_table_size = u64::from(self.ehdr.e_phnum) * u64::from(self.ehdr.e_phentsize);
         let phdr_end = phoff.checked_add(phdr_table_size)?;
         for seg in self.phdrs.iter().filter(|p| p.p_type == PT_LOAD) {
-            let seg_file_end = seg.p_offset.checked_add(seg.p_filesz)?;
+            let Some(seg_file_end) = seg.p_offset.checked_add(seg.p_filesz) else {
+                continue;
+            };
             if phoff >= seg.p_offset && phdr_end <= seg_file_end {
                 let delta = phoff - seg.p_offset;
                 return load_bias.checked_add(seg.p_vaddr)?.checked_add(delta);
@@ -455,6 +463,8 @@ pub enum StackError {
     StackOverflow,
     /// An `argv`, `envp`, `execfn`, or platform string contained an interior NUL byte.
     InteriorNul,
+    /// Caller provided duplicate non-`AT_NULL` keys in `InitialStackSpec::auxv`.
+    DuplicateAuxvKey(u64),
 }
 
 impl fmt::Display for StackError {
@@ -462,6 +472,12 @@ impl fmt::Display for StackError {
         match self {
             Self::StackOverflow => write!(f, "initial guest stack layout overflows stack_top"),
             Self::InteriorNul => write!(f, "initial guest stack string contains interior NUL byte"),
+            Self::DuplicateAuxvKey(key) => {
+                write!(
+                    f,
+                    "duplicate auxiliary vector key {key} in InitialStackSpec"
+                )
+            }
         }
     }
 }
@@ -506,6 +522,10 @@ pub struct InitialStackImage {
     /// Auxiliary vector entries written before the terminating `(AT_NULL, 0)` pair.
     pub auxv: Vec<AuxvEntry>,
     /// Guest virtual address of the 16 `AT_RANDOM` bytes (16-byte aligned).
+    ///
+    /// Note: if the caller overrides `AT_RANDOM`, `AT_PLATFORM`, or `AT_EXECFN` explicitly
+    /// in `InitialStackSpec::auxv`, these address fields still reflect the stack-allocated
+    /// payloads rather than the overridden auxv value.
     pub random_addr: u64,
     /// Guest virtual address of the NUL-terminated `AT_PLATFORM` string (`A::PLATFORM_NAME`).
     pub platform_addr: u64,
@@ -601,7 +621,7 @@ pub fn build_initial_stack<A: Arch>(
     let data_bottom = cursor;
 
     // 2. Assemble final auxv list (excluding AT_NULL; added as terminator during write).
-    let mut auxv = Vec::with_capacity(spec.auxv.len() + 4);
+    let mut auxv: Vec<AuxvEntry> = Vec::with_capacity(spec.auxv.len() + 4);
     let mut has_pagesz = false;
     let mut has_random = false;
     let mut has_platform = false;
@@ -610,6 +630,9 @@ pub fn build_initial_stack<A: Arch>(
     for &entry in spec.auxv {
         if entry.key == AT_NULL {
             continue;
+        }
+        if auxv.iter().any(|existing| existing.key == entry.key) {
+            return Err(StackError::DuplicateAuxvKey(entry.key));
         }
         match entry.key {
             AT_PAGESZ => has_pagesz = true,
@@ -1234,6 +1257,40 @@ mod tests {
         assert_eq!(
             parse_elf64::<Arm64>(&bad_img),
             Err(ElfError::InvalidProgramHeader { index: 1 })
+        );
+
+        // PT_NULL program header with arbitrary undefined/garbage fields must be ignored.
+        let ehdr3 = make_valid_arm64_ehdr(ET_DYN, 3);
+        let pt_null = Elf64Phdr {
+            p_type: PT_NULL,
+            p_flags: 0xFFFF_FFFF,
+            p_offset: u64::MAX - 8,
+            p_vaddr: u64::MAX - 8,
+            p_paddr: u64::MAX,
+            p_filesz: 0x1000_0000,
+            p_memsz: 0x10,
+            p_align: 3, // non-power-of-two, ignored for PT_NULL
+        };
+        let img_with_null = make_minimal_elf_image(&ehdr3, &[pt_null, pt_phdr, pt_load], 256);
+        let parsed_null = parse_elf64::<Arm64>(&img_with_null)
+            .expect("PT_NULL must be ignored during validation");
+        assert_eq!(parsed_null.phdrs.len(), 3);
+
+        // Duplicate non-AT_NULL auxv keys must be rejected.
+        let dup_spec = InitialStackSpec {
+            stack_top: ARM64_LAYOUT.default_stack_top,
+            argv: &[b"/bin/app"],
+            envp: &[],
+            execfn: None,
+            random: [0u8; 16],
+            auxv: &[
+                AuxvEntry::new(AT_PAGESZ, 4096),
+                AuxvEntry::new(AT_PAGESZ, 16384),
+            ],
+        };
+        assert_eq!(
+            build_initial_stack::<Arm64>(&dup_spec),
+            Err(StackError::DuplicateAuxvKey(AT_PAGESZ))
         );
     }
 }

@@ -200,6 +200,7 @@ fn a1_signal_frame_rejects_or_sanitizes_privileged_pstate() {
         0x6000_0000 | pstate::A_BIT,      // SError mask
         0x6000_0000 | pstate::D_BIT,      // Debug mask
         0x6000_0000 | pstate::DAIF_MASK,  // All DAIF bits
+        0x6000_0000 | pstate::SS_BIT,     // Software Step (bit 21)
         0x6000_0000 | (1u64 << 22),       // RES0 (PAN)
         0x6000_0000 | (1u64 << 32),       // RES0 upper bit
         0xA000_1000 | 0x5 | pstate::MODE32_BIT | pstate::DAIF_MASK | pstate::RES0_MASK,

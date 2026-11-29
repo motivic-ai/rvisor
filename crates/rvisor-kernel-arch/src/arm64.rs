@@ -42,11 +42,13 @@ pub mod pstate {
     pub const DAIF_MASK: u64 = F_BIT | I_BIT | A_BIT | D_BIT;
     /// Speculative Store Bypass Safe (`SSBS`, ARMv8.5-A+) user-accessible flag.
     pub const SSBS_BIT: u64 = 0x0000_1000;
+    /// Privileged Software Step (`DBG_SPSR_SS`, bit 21); must not be forged by EL0.
+    pub const SS_BIT: u64 = 0x0020_0000;
     pub const NZCV_MASK: u64 = 0xF000_0000;
     /// Architectural RES0 bits in `SPSR_EL1` for AArch64 user mode.
     pub const RES0_MASK: u64 = 0xFFFF_FFFF_0CDF_E020;
     /// Bits forbidden in EL0t AArch64 user-mode `PSTATE` during `rt_sigreturn`.
-    pub const FORBIDDEN_MASK: u64 = MODE_MASK | MODE32_BIT | DAIF_MASK | RES0_MASK;
+    pub const FORBIDDEN_MASK: u64 = MODE_MASK | MODE32_BIT | DAIF_MASK | SS_BIT | RES0_MASK;
 }
 
 /// Linux `NT_*` ptrace regset identifiers on arm64 (`uapi/linux/elf.h`).

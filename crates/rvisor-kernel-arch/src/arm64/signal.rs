@@ -169,6 +169,9 @@ pub fn build_rt_sigframe_into(
     );
 
     // 2. ucontext_t at offset 128 (4560 bytes).
+    // Note: `altstack` is serialized verbatim; callers (`rvisor-kernel-sys`) populate
+    // `SS_ONSTACK` / `SS_DISABLE` in `altstack.flags` when exact `sas_ss_flags(sp)`
+    // semantics are required in `uc_stack`.
     let uc = &mut frame[RT_SIGFRAME_UC_OFFSET..RT_SIGFRAME_SIZE];
     write_u64_le(uc, UC_FLAGS_OFFSET, 0);
     write_u64_le(uc, UC_LINK_OFFSET, 0);
@@ -176,8 +179,12 @@ pub fn build_rt_sigframe_into(
     write_u64_le(uc, UC_SIGMASK_OFFSET, old_mask.0);
 
     // 3. uc_mcontext (struct sigcontext) at ucontext + 176 (4384 bytes).
+    // Only populate `fault_address` for kernel-generated fault signals (`si_code > 0`);
+    // user-sent signals (`SI_USER`, `SI_TKILL`, etc., `si_code <= 0`) carry `(si_pid, si_uid)`
+    // in `siginfo.fields[0..8]`, not a fault address.
     let sc = &mut uc[UC_MCONTEXT_OFFSET..UC_MCONTEXT_OFFSET + SIGCONTEXT_SIZE];
-    let fault_address = if siginfo.signo == SIGSEGV || siginfo.signo == SIGBUS {
+    let fault_address = if (siginfo.signo == SIGSEGV || siginfo.signo == SIGBUS) && siginfo.code > 0
+    {
         siginfo.addr()
     } else {
         0
@@ -370,17 +377,31 @@ fn select_sigframe_addr(
     action_flags: u64,
     altstack: SignalStack,
 ) -> Result<(u64, bool), SignalFrameError> {
-    let use_altstack =
-        (action_flags & SA_ONSTACK) != 0 && (altstack.flags & SS_DISABLE) == 0 && altstack.size > 0;
+    let alt_enabled = (altstack.flags & SS_DISABLE) == 0 && altstack.size > 0;
+    let alt_end = if alt_enabled {
+        altstack.sp.checked_add(altstack.size)
+    } else {
+        None
+    };
+    let already_on_alt = alt_end.is_some_and(|end| cur_sp >= altstack.sp && cur_sp <= end);
+    let use_altstack = (action_flags & SA_ONSTACK) != 0 && alt_enabled;
 
     if use_altstack {
-        let alt_end = altstack
-            .sp
-            .checked_add(altstack.size)
-            .ok_or(SignalFrameError::AltStackTooSmall)?;
-        let already_on_alt = cur_sp >= altstack.sp && cur_sp <= alt_end;
+        let alt_end = alt_end.ok_or(SignalFrameError::AltStackTooSmall)?;
         let top = if already_on_alt { cur_sp } else { alt_end };
         let raw_frame = top
+            .checked_sub(RT_SIGFRAME_SIZE as u64)
+            .ok_or(SignalFrameError::AltStackTooSmall)?;
+        let frame_addr = raw_frame & !(RT_SIGFRAME_ALIGN - 1);
+        if frame_addr < altstack.sp {
+            return Err(SignalFrameError::AltStackTooSmall);
+        }
+        Ok((frame_addr, true))
+    } else if already_on_alt {
+        // Already executing on an enabled altstack (even if the nested handler did
+        // not request SA_ONSTACK): match Linux `get_sigframe` and reject underflowing
+        // below `altstack.sp`.
+        let raw_frame = cur_sp
             .checked_sub(RT_SIGFRAME_SIZE as u64)
             .ok_or(SignalFrameError::AltStackTooSmall)?;
         let frame_addr = raw_frame & !(RT_SIGFRAME_ALIGN - 1);
@@ -834,6 +855,7 @@ mod tests {
             ("I_BIT", pstate::I_BIT),
             ("A_BIT", pstate::A_BIT),
             ("D_BIT", pstate::D_BIT),
+            ("SS_BIT (Software Step bit 21)", pstate::SS_BIT),
             ("RES0 bit 5", 1u64 << 5),
             ("RES0 bit 13", 1u64 << 13),
             ("RES0 IL bit 20", 1u64 << 20),
@@ -1087,6 +1109,44 @@ mod tests {
                 &onstack_action,
                 SigSet::EMPTY,
                 overflow_alt
+            ),
+            Err(SignalFrameError::AltStackTooSmall)
+        );
+
+        // User-sent SIGSEGV/SIGBUS (si_code <= 0, e.g. SI_USER=0 or SI_TKILL=-6)
+        // must NOT leak (si_pid, si_uid) from siginfo.fields[0..8] into fault_address.
+        for code in [0i32, -6i32] {
+            let user_segv = SigInfo::fault(SIGSEGV, code, 0x0000_03e8_0000_04d2);
+            let built = build_rt_sigframe(&interrupted, &user_segv, &action, SigSet::EMPTY, alt)
+                .expect("user-sent SIGSEGV builds cleanly");
+            assert_eq!(
+                read_fault_address(&built.bytes),
+                Ok(0),
+                "user-sent SIGSEGV with si_code={code} must zero fault_address"
+            );
+        }
+
+        // Nested signal WITHOUT SA_ONSTACK while already executing on an enabled altstack
+        // must still reject overflowing below altstack.sp.
+        let active_alt = SignalStack {
+            sp: 0x0000_7efe_3000_0000,
+            flags: 0,
+            _pad: 0,
+            size: 0x4000,
+        };
+        let mut on_alt_regs = interrupted;
+        on_alt_regs.general.pt.sp = active_alt.sp + 256; // not enough room for 4688B frame
+        let no_onstack_action = KernelSigAction {
+            flags: 0, // no SA_ONSTACK
+            ..action
+        };
+        assert_eq!(
+            build_rt_sigframe(
+                &on_alt_regs,
+                &info,
+                &no_onstack_action,
+                SigSet::EMPTY,
+                active_alt
             ),
             Err(SignalFrameError::AltStackTooSmall)
         );
