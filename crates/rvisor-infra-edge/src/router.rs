@@ -25,7 +25,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ring::rand::{SecureRandom, SystemRandom};
-use rustix::net::{AddressFamily, RecvFlags, SocketType, ipproto};
+use rustix::net::{AddressFamily, RecvFlags, SocketFlags, SocketType, ipproto};
 use rvisor_protocol::{JobId, PlacementEpoch, WorkerId};
 use socket2::SockRef;
 
@@ -98,7 +98,7 @@ pub const DEFAULT_UDP_SOCKET_BUF_BYTES: usize = 4 * 1024 * 1024;
 pub const DEFAULT_TUNNEL_RX_BATCH: usize = 32;
 
 /// Default [`EdgeRouterConfig::tunnel_rx_threads`]; see `BENCHMARKS.md` section 11.
-pub const DEFAULT_TUNNEL_RX_THREADS: usize = 4;
+pub const DEFAULT_TUNNEL_RX_THREADS: usize = 1;
 
 const RX_SLOT: usize = 65_536;
 
@@ -178,9 +178,12 @@ pub struct EdgeRouterConfig {
     /// then their sends back to back (default [`DEFAULT_TUNNEL_RX_BATCH`]; `1` is one receive
     /// and one send per datagram).
     pub tunnel_rx_batch: usize,
-    /// Tunnel reactor threads, each on its own `SO_REUSEPORT` socket on the one tunnel port, so
-    /// the kernel spreads worker switches (one flow each) across them and every flow keeps its
-    /// order (default [`DEFAULT_TUNNEL_RX_THREADS`]).
+    /// Tunnel reactor threads (default [`DEFAULT_TUNNEL_RX_THREADS`], `1`: the tunnel port stays
+    /// exclusive). Above `1`, each reactor gets its own socket in one `SO_REUSEPORT` group on
+    /// the tunnel port, so the kernel spreads worker switches (one flow each) across them and
+    /// every flow keeps its order. Any other process under the same effective uid can then
+    /// join the group and take a share of worker flows, so only raise this when the edge runs
+    /// under a uid of its own.
     pub tunnel_rx_threads: usize,
 }
 
@@ -1628,8 +1631,9 @@ impl EdgeUdpNode {
         let tun_buf = configure_udp_socket_buffers(&tunnel_sock, req_recv_buf, req_send_buf);
         let ir_buf = configure_udp_socket_buffers(&inter_region_sock, req_recv_buf, req_send_buf);
 
-        // Blocking recv_from with a bounded fallback read timeout; shutdown() sends a
-        // 0-byte self-wakeup datagram to each bound address for immediate teardown.
+        // Blocking receives with a bounded fallback read timeout; shutdown() sends a 0-byte
+        // self-wakeup datagram to each bound address. With several tunnel reactors it reaches
+        // one of them; the others leave through the timeout.
         let read_timeout = Some(Duration::from_millis(25));
         internet_sock.set_read_timeout(read_timeout)?;
         tunnel_sock.set_read_timeout(read_timeout)?;
@@ -1731,7 +1735,7 @@ impl EdgeUdpNode {
                 .spawn(move || {
                     let mut rx = vec![[0u8; RX_SLOT]; tunnel_batch];
                     let mut lens = Vec::with_capacity(tunnel_batch);
-                    let mut actions = Vec::with_capacity(tunnel_batch);
+                    let mut emits = Vec::with_capacity(tunnel_batch);
                     while !stop_bg.load(Ordering::Acquire) {
                         match recv_batch(&tun_rx, &mut rx, &mut lens) {
                             Ok(()) => {}
@@ -1754,20 +1758,18 @@ impl EdgeUdpNode {
                                     .handle_verified_worker_frame(hdr, payload, now),
                                 Err(reason) => WorkerControlAction::Dropped(reason),
                             };
-                            actions.push(action);
-                        }
-                        for action in actions.drain(..) {
+                            // Frames carrying a hairpin seq go out at once, so a seq never
+                            // waits behind the rest of the batch and falls out of the
+                            // peer's replay window; only internet-bound packets wait.
                             match action {
+                                WorkerControlAction::EmitToInternet { payload } => {
+                                    emits.push(payload);
+                                }
                                 WorkerControlAction::MovedApplied {
                                     released_actions, ..
                                 } => {
                                     for act in released_actions {
                                         dispatch_route_action(&act, &tun_rx, &ir_tx);
-                                    }
-                                }
-                                WorkerControlAction::EmitToInternet { payload } => {
-                                    if let Some(peer) = internet_egress_peer {
-                                        let _ = inet_tx.send_to(&payload, peer);
                                     }
                                 }
                                 WorkerControlAction::HairpinToOriginRegion {
@@ -1780,6 +1782,11 @@ impl EdgeUdpNode {
                                 WorkerControlAction::UnknownSandboxEvicted { .. }
                                 | WorkerControlAction::IgnoredStaleEpoch
                                 | WorkerControlAction::Dropped(_) => {}
+                            }
+                        }
+                        for payload in emits.drain(..) {
+                            if let Some(peer) = internet_egress_peer {
+                                let _ = inet_tx.send_to(&payload, peer);
                             }
                         }
                     }
@@ -1996,7 +2003,8 @@ impl EdgeUdpNode {
             *active = true;
             self.hold_signal.1.notify_all();
         }
-        // Wake each blocking recv_from immediately with a 0-byte self-datagram.
+        // A 0-byte self-datagram wakes each socket's reactor; of several tunnel reactors it
+        // wakes one, and the rest leave within the 25 ms read timeout.
         let _ = self
             .internet_sock
             .send_to(&[], loopback_wakeup_addr(self.internet_addr));
@@ -2063,7 +2071,12 @@ fn bind_reuseport_udp(addr: SocketAddr) -> io::Result<UdpSocket> {
     } else {
         AddressFamily::INET6
     };
-    let fd = rustix::net::socket(family, SocketType::DGRAM, Some(ipproto::UDP))?;
+    let fd = rustix::net::socket_with(
+        family,
+        SocketType::DGRAM,
+        SocketFlags::CLOEXEC,
+        Some(ipproto::UDP),
+    )?;
     rustix::net::sockopt::set_socket_reuseport(&fd, true)?;
     rustix::net::bind(&fd, &addr)?;
     Ok(UdpSocket::from(fd))
@@ -2578,12 +2591,16 @@ mod tests {
     fn edge_udp_node_tunnel_reactors_deliver_every_worker_flow_in_order() {
         const KEY: [u8; 32] = [0x7A; 32];
         const WORKERS: u16 = 16;
-        const FRAMES: u16 = 50;
+        const ROUNDS: u16 = 50;
+        // What a 4 MiB request gets on a host left at the default `rmem_max` (212,992 B).
+        const DEFAULT_RMEM_MAX: usize = 212_992;
         let dir = Arc::new(InMemoryDirectory::new(1024, 64));
         let router = EdgeRouter::new(
             EdgeRouterConfig {
                 intra_region_key: Some(KEY),
                 tunnel_rx_threads: 4,
+                udp_recv_buf_bytes: DEFAULT_RMEM_MAX,
+                udp_send_buf_bytes: DEFAULT_RMEM_MAX,
                 ..EdgeRouterConfig::default()
             },
             dir.clone(),
@@ -2591,7 +2608,7 @@ mod tests {
             dir,
         );
         let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
-        configure_udp_socket_buffers(&peer, DEFAULT_UDP_SOCKET_BUF_BYTES, 0);
+        configure_udp_socket_buffers(&peer, DEFAULT_RMEM_MAX, 0);
         peer.set_read_timeout(Some(Duration::from_millis(100)))
             .unwrap();
         let lo: SocketAddr = "127.0.0.1:0".parse().unwrap();
@@ -2611,7 +2628,10 @@ mod tests {
             0,
         );
         let mut frame = Vec::new();
-        for seq in 0..FRAMES {
+        let mut next = [0u16; WORKERS as usize];
+        let (mut lost, mut reordered) = (0u32, 0u32);
+        let mut buf = [0u8; 2048];
+        for seq in 0..ROUNDS {
             for (w, sock) in (0..WORKERS).zip(&workers) {
                 let inner = crate::packet::build_ipv4_udp_packet(
                     Ipv4Addr::new(198, 51, 100, 9),
@@ -2623,25 +2643,38 @@ mod tests {
                 encode_intra_region_frame_into(&hdr, &inner, Some(&KEY), &mut frame).unwrap();
                 sock.send_to(&frame, node.tunnel_addr()).unwrap();
             }
+            // One round in flight at a time keeps every queue far below the clamped buffers.
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while next.iter().any(|&n| n <= seq) && Instant::now() < deadline {
+                let Ok(n) = peer.recv(&mut buf) else {
+                    continue;
+                };
+                assert_eq!(n, 30);
+                let w = (u16::from_be_bytes([buf[20], buf[21]]) - 2000) as usize;
+                let got = u16::from_be_bytes([buf[28], buf[29]]);
+                if got < next[w] {
+                    reordered += 1;
+                    continue;
+                }
+                lost += u32::from(got - next[w]);
+                next[w] = got + 1;
+            }
         }
-
-        let mut next = [0u16; WORKERS as usize];
-        let mut buf = [0u8; 2048];
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while next.iter().any(|&n| n < FRAMES) && Instant::now() < deadline {
-            let Ok(n) = peer.recv(&mut buf) else {
-                continue;
-            };
-            assert_eq!(n, 30);
-            let w = (u16::from_be_bytes([buf[20], buf[21]]) - 2000) as usize;
-            let seq = u16::from_be_bytes([buf[28], buf[29]]);
-            assert_eq!(seq, next[w], "worker {w} out of order");
-            next[w] += 1;
-        }
-        assert_eq!(next, [FRAMES; WORKERS as usize]);
+        lost += next.iter().map(|&n| u32::from(ROUNDS - n)).sum::<u32>();
+        assert_eq!((lost, reordered), (0, 0), "lost and reordered frames");
 
         let t0 = Instant::now();
         node.shutdown();
         assert!(t0.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn extra_tunnel_sockets_are_close_on_exec() {
+        let first = UdpSocket::bind("127.0.0.1:0").unwrap();
+        rustix::net::sockopt::set_socket_reuseport(&first, true).unwrap();
+        let extra = bind_reuseport_udp(first.local_addr().unwrap()).unwrap();
+        assert_eq!(extra.local_addr().unwrap(), first.local_addr().unwrap());
+        let flags = rustix::io::fcntl_getfd(&extra).unwrap();
+        assert!(flags.contains(rustix::io::FdFlags::CLOEXEC));
     }
 }
