@@ -1826,7 +1826,7 @@ fn parse_ingress_lookup(
                     ))
                 })?;
                 let state = match required_str(r_obj, "state")? {
-                    "healthy" => ApiReplicaState::Healthy,
+                    "ready" | "healthy" => ApiReplicaState::Healthy,
                     "draining" => ApiReplicaState::Draining,
                     "unhealthy" => ApiReplicaState::Unhealthy,
                     other => {
@@ -1911,7 +1911,7 @@ fn parse_balancing_policy(
         "least_in_flight" => Ok(BalancingPolicy::LeastInFlight),
         "bounded_consistent_hash" => {
             let key_source = match optional_str(obj, "key")? {
-                None | Some("client_addr") => HashKeySource::ClientAddr,
+                None | Some("client_addr") | Some("client_ip") => HashKeySource::ClientAddr,
                 Some("header") => {
                     let name = optional_str(obj, "header_name")?
                         .or(optional_str(obj, "key_name")?)
@@ -3047,5 +3047,59 @@ mod tests {
         let cert_dbg = format!("{cert:?}");
         assert!(!cert_dbg.contains("TOP_SECRET_PRIVATE_KEY"));
         assert!(cert_dbg.contains("REDACTED"));
+    }
+
+    #[test]
+    fn parses_rvisor_infra_api_routes_m5_replica_ready_payload() {
+        let body = br#"{
+            "routable": true,
+            "hostname": "svc.apps.rvisor.local",
+            "directory_version": 7,
+            "tenant_id": 42,
+            "domain_kind": "platform_wildcard",
+            "exposure_mode": "shared_proxy",
+            "cert_id": 1,
+            "cert_tenant_id": 0,
+            "ownership_state": "platform_wildcard",
+            "target": {
+                "kind": "replica_pool",
+                "service_id": "svc-42",
+                "tenant_id": 42,
+                "network_id": 42,
+                "balancing_policy": {
+                    "kind": "bounded_consistent_hash",
+                    "key": "client_ip",
+                    "load_bound": 125
+                },
+                "scale_from_zero": true,
+                "drain_timeout_ms": 5000,
+                "replicas": [
+                    {
+                        "job_id": "1:10",
+                        "endpoint": "127.0.0.1:8080",
+                        "state": "ready",
+                        "reported_load_score": 150
+                    },
+                    {
+                        "job_id": "1:11",
+                        "endpoint": "127.0.0.1:8081",
+                        "state": "draining",
+                        "reported_load_score": 900
+                    }
+                ]
+            }
+        }"#;
+        let parsed = parse_ingress_lookup(body, 30_000, 30_000).unwrap();
+        assert!(parsed.routable);
+        assert_eq!(parsed.directory_version, 7);
+        match parsed.target {
+            ApiIngressTarget::ReplicaPool(pool) => {
+                assert_eq!(pool.replicas.len(), 2);
+                assert_eq!(pool.replicas[0].state, ApiReplicaState::Healthy);
+                assert_eq!(pool.replicas[0].reported_load_score, Some(150));
+                assert_eq!(pool.replicas[1].state, ApiReplicaState::Draining);
+            }
+            other => panic!("expected replica_pool, got {other:?}"),
+        }
     }
 }
