@@ -95,11 +95,9 @@ impl GpuFlags {
                 return Err("`--gpu-broker` needs `--nvidia-gpu` or `--dxg-adapter`".into());
             }
             (true, true) => return Err("a sandbox gets NVIDIA GPUs or /dev/dxg, not both".into()),
-            (true, false) => nvidia_devices(
-                self.nvidia_driver,
-                self.nvidia_dev_dir,
-                &self.nvidia_gpus,
-            )?,
+            (true, false) => {
+                nvidia_devices(self.nvidia_driver, self.nvidia_dev_dir, &self.nvidia_gpus)?
+            }
             (false, true) => SandboxDevices::Dxg {
                 adapters: self
                     .dxg_adapters
@@ -136,7 +134,10 @@ fn nvidia_devices(
         .collect::<Result<_, _>>()?;
     for (i, gpu) in gpus.iter().enumerate() {
         if gpus[..i].iter().any(|g| g.host_minor == gpu.host_minor) {
-            return Err(format!("`--nvidia-gpu`: minor {} given twice", gpu.host_minor));
+            return Err(format!(
+                "`--nvidia-gpu`: minor {} given twice",
+                gpu.host_minor
+            ));
         }
     }
     Ok(SandboxDevices::Nvidia {
@@ -270,11 +271,14 @@ mod install {
                     )
                     .map_err(|e| format!("NVIDIA driver {driver}: {e}"))?
                     .with_dev_dir(dev_dir.as_str());
-                    let probe =|what: String, opened: Result<PassthroughFd, _>| {
+                    let probe = |what: String, opened: Result<PassthroughFd, _>| {
                         let fd = opened.map_err(|e| {
                             format!("GPU broker {broker} does not open {what}: {e}")
                         })?;
-                        proxy.close_fd(fd.guest_fd).map(|_| ()).map_err(|e| e.to_string())
+                        proxy
+                            .close_fd(fd.guest_fd)
+                            .map(|_| ())
+                            .map_err(|e| e.to_string())
                     };
                     probe(format!("{dev_dir}/nvidiactl"), proxy.open_ctl(O_RDWR))?;
                     probe(format!("{dev_dir}/nvidia-uvm"), proxy.open_uvm(O_RDWR))?;
@@ -363,12 +367,18 @@ mod tests {
         else {
             panic!("expected NVIDIA devices");
         };
-        assert_eq!((driver.as_str(), dev_dir.as_str()), ("580.196.11", "/host/dev"));
+        assert_eq!(
+            (driver.as_str(), dev_dir.as_str()),
+            ("580.196.11", "/host/dev")
+        );
         let g = &gpus[0];
         assert_eq!((g.host_minor, g.host_gpu_id, g.pci_bus), (3, 0x300, 3));
         assert_eq!((g.pci_vendor_id, g.pci_device_id), (0x10DE, 0x2B85));
         assert_eq!(g.uuid.0[0], 1);
-        assert_eq!((g.total_vram_bytes, g.model_name.as_str()), (32 << 30, "RTX"));
+        assert_eq!(
+            (g.total_vram_bytes, g.model_name.as_str()),
+            (32 << 30, "RTX")
+        );
     }
 
     #[test]
@@ -391,7 +401,11 @@ mod tests {
             &[("--nvidia-gpu", &gpu)],
             &[("--gpu-broker", "/b")],
             &[("--gpu-broker", "/b"), ("--nvidia-gpu", &gpu)],
-            &[("--gpu-broker", "/b"), ("--nvidia-driver", "1.2.3"), ("--nvidia-gpu", &gpu)],
+            &[
+                ("--gpu-broker", "/b"),
+                ("--nvidia-driver", "1.2.3"),
+                ("--nvidia-gpu", &gpu),
+            ],
             &[("--gpu-broker", "/b"), ("--nvidia-driver", "580.196.11")],
             &[
                 ("--gpu-broker", "/b"),
