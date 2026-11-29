@@ -248,4 +248,213 @@ fn delta_chain_depth_100_matches_full_snapshot_byte_for_byte_with_false_dirt_sup
         .read_bytes(shared.as_ref(), 0, total_size)
         .unwrap();
     assert_eq!(full_bytes, truth);
+    assert!(
+        copy_out.blobs_read_from_family > 0,
+        "copy_out_to_full must count family data blobs read during memory rewrite"
+    );
+}
+
+#[test]
+fn issue100_review_hardening_rvet_rvmf_bounds_peer_and_copy_out_fail_closed() {
+    let tmp = TempDir::new("hardening");
+    let arena = FamilyArenaStore::open(tmp.path().join("arena")).unwrap();
+    let shared = arena.shared_store();
+
+    // 1. Unknown SnapshotParts bits must be rejected.
+    assert!(SnapshotParts(1 << 5).validate().is_err());
+    assert!(
+        SnapshotParts(SnapshotParts::FILESYSTEM.0 | (1 << 10))
+            .validate()
+            .is_err()
+    );
+
+    // 2. Unaligned / oversized blob_cap and short base_bytes must fail cleanly without panicking.
+    let page_data = vec![0xABu8; 8192];
+    assert!(ExtentTree::write_full(shared.as_ref(), &page_data, 5000, &[]).is_err());
+    assert!(ExtentTree::write_full(shared.as_ref(), &page_data, 1024, &[]).is_err());
+    let (tree, _) = ExtentTree::write_full(shared.as_ref(), &page_data, 4096, &[]).unwrap();
+    assert!(
+        tree.write_delta(
+            shared.as_ref(),
+            &[(0, &page_data[..4096])],
+            Some(&[0u8; 4096]),
+            4096
+        )
+        .is_err()
+    );
+    assert!(
+        tree.write_delta(shared.as_ref(), &[(0, &page_data[..4096])], None, 5000)
+            .is_err()
+    );
+    assert!(
+        tree.write_delta(
+            shared.as_ref(),
+            &[(u64::MAX - 4095, &page_data)],
+            None,
+            4096
+        )
+        .is_err()
+    );
+
+    // 3. Zero-length out-of-bounds resolve_range / resolve_range_cold must return OutOfBounds.
+    assert!(tree.resolve_range(16384, 0).is_err());
+    assert!(
+        ExtentTree::resolve_range_cold(shared.as_ref(), tree.root_blob(), 16384, 0, 8192).is_err()
+    );
+    // Valid cold resolve works and matches warm resolve.
+    let (cold_runs, reads) =
+        ExtentTree::resolve_range_cold(shared.as_ref(), tree.root_blob(), 0, 8192, 8192).unwrap();
+    assert_eq!(cold_runs, tree.resolve_range(0, 8192).unwrap());
+    assert!(reads >= 1);
+
+    // 4. Malformed RVET internal nodes (level > EXTENT_MAX_HEIGHT, unsorted slots, non-index child)
+    // and malformed leaves (out-of-bucket, unsorted, non-data blob ref) must be rejected cleanly.
+    let (dummy_data_id, _) = shared.put_data(b"hello").unwrap();
+    let (dummy_idx_id, _) = shared
+        .put_index(&IndexEnvelope::new(
+            IndexKind::ImageIndex,
+            vec![],
+            b"idx".to_vec(),
+        ))
+        .unwrap();
+
+    // High level (> 8) that previously overflowed 64u64.pow(level - 1) to 0 in release mode!
+    let mut bad_lvl = Vec::new();
+    bad_lvl.extend_from_slice(&rvisor_blob::EXTENT_TREE_MAGIC);
+    bad_lvl.extend_from_slice(&rvisor_blob::EXTENT_TREE_VERSION.to_le_bytes());
+    bad_lvl.push(2); // internal
+    bad_lvl.push(15); // > EXTENT_MAX_HEIGHT (8)
+    bad_lvl.extend_from_slice(&0u64.to_le_bytes());
+    bad_lvl.extend_from_slice(&1u32.to_le_bytes());
+    bad_lvl.extend_from_slice(&0u32.to_le_bytes());
+    bad_lvl.extend_from_slice(&[0, 0, 0, 0]);
+    bad_lvl.extend_from_slice(&0u32.to_le_bytes());
+    let bad_env = IndexEnvelope::new(IndexKind::ExtentTreeNode, vec![dummy_idx_id], bad_lvl);
+    assert!(rvisor_blob::ExtentTreeNode::from_envelope(&bad_env).is_err());
+
+    // Unsorted / duplicate slots in internal node.
+    let mut bad_slots = Vec::new();
+    bad_slots.extend_from_slice(&rvisor_blob::EXTENT_TREE_MAGIC);
+    bad_slots.extend_from_slice(&rvisor_blob::EXTENT_TREE_VERSION.to_le_bytes());
+    bad_slots.push(2);
+    bad_slots.push(1);
+    bad_slots.extend_from_slice(&0u64.to_le_bytes());
+    bad_slots.extend_from_slice(&2u32.to_le_bytes());
+    bad_slots.extend_from_slice(&0u32.to_le_bytes());
+    bad_slots.extend_from_slice(&[3, 0, 0, 0]);
+    bad_slots.extend_from_slice(&0u32.to_le_bytes());
+    bad_slots.extend_from_slice(&[1, 0, 0, 0]);
+    bad_slots.extend_from_slice(&0u32.to_le_bytes());
+    let bad_slots_env =
+        IndexEnvelope::new(IndexKind::ExtentTreeNode, vec![dummy_idx_id], bad_slots);
+    assert!(rvisor_blob::ExtentTreeNode::from_envelope(&bad_slots_env).is_err());
+
+    // Non-data ref in leaf Blob run rejected.
+    let bad_leaf = rvisor_blob::ExtentTreeNode::Leaf {
+        bucket_index: 0,
+        runs: vec![rvisor_blob::ExtentRun {
+            guest_offset: 0,
+            len: 4096,
+            source: rvisor_blob::ExtentSource::Blob {
+                blob_id: dummy_idx_id,
+                blob_offset: 0,
+            },
+        }],
+    };
+    let bad_leaf_env = bad_leaf.to_envelope().unwrap();
+    assert!(rvisor_blob::ExtentTreeNode::from_envelope(&bad_leaf_env).is_err());
+
+    // Cyclic / level-mismatched internal node chain rejected cleanly without stack overflow or loop.
+    let level1_bad = rvisor_blob::ExtentTreeNode::Internal {
+        level: 1,
+        base_bucket: 0,
+        children: vec![(0, dummy_idx_id)],
+    };
+    let (l1_id, _) = shared
+        .put_index(&level1_bad.to_envelope().unwrap())
+        .unwrap();
+    let level1_parent = rvisor_blob::ExtentTreeNode::Internal {
+        level: 1,
+        base_bucket: 0,
+        children: vec![(0, l1_id)],
+    };
+    let (l1_parent_id, _) = shared
+        .put_index(&level1_parent.to_envelope().unwrap())
+        .unwrap();
+    assert!(ExtentTree::load(shared.as_ref(), l1_parent_id, 512 * 1024).is_err());
+    assert!(
+        ExtentTree::resolve_range_cold(shared.as_ref(), l1_parent_id, 0, 4096, 512 * 1024).is_err()
+    );
+
+    // 5. ExtentSource::Peer in ExtentTree::read_bytes MUST fail closed (never zero-fill!).
+    let peer_leaf = rvisor_blob::ExtentTreeNode::Leaf {
+        bucket_index: 0,
+        runs: vec![rvisor_blob::ExtentRun {
+            guest_offset: 0,
+            len: 4096,
+            source: rvisor_blob::ExtentSource::Peer {
+                worker_id: 7,
+                job_id: rvisor_protocol::JobId::new(1, 9),
+                placement_epoch: rvisor_protocol::PlacementEpoch(1),
+                src_offset: 0,
+            },
+        }],
+    };
+    let (peer_root, _) = shared.put_index(&peer_leaf.to_envelope().unwrap()).unwrap();
+    let peer_tree = ExtentTree::load(shared.as_ref(), peer_root, 4096).unwrap();
+    assert!(peer_tree.read_bytes(shared.as_ref(), 0, 4096).is_err());
+
+    // 6. SnapshotManifest rejects non-zero memory_size without MEMORY and extra unused refs.
+    let bad_manifest = SnapshotManifest {
+        parts: SnapshotParts::FILESYSTEM,
+        mode: SnapshotMode::Full,
+        kind: SnapshotKind::Durable,
+        family_id: None,
+        parent_snapshot: None,
+        base_image: None,
+        fs_root: dummy_idx_id,
+        memory_tree_root: None,
+        memory_size: 4096, // invalid when MEMORY not set
+        gpu_tree_root: None,
+        gpu_size: 0,
+        schema_epoch: 1,
+        arch: 1,
+        created_unix_ms: 1,
+    };
+    assert!(bad_manifest.validate().is_err());
+
+    // 7. FamilyOverlayStore::list deduplicates and sorts blobs present in both family & shared.
+    let fid = FamilyId::new(77);
+    let fam_store = arena.family_store(fid).unwrap();
+    fam_store.put(&dummy_data_id, b"hello").unwrap();
+    let ov = arena.overlay_store(fid).unwrap();
+    let listed = ov.list(Some(rvisor_protocol::BlobClass::Data)).unwrap();
+    let occurrences = listed.iter().filter(|(id, _)| *id == dummy_data_id).count();
+    assert_eq!(occurrences, 1, "FamilyOverlayStore::list must deduplicate");
+
+    // 8. copy_out_to_full fails closed if fs_root is missing from both family and shared!
+    let missing_fs = rvisor_blob::hash_index(b"missing-fs-root");
+    let broken_manifest = SnapshotManifest {
+        parts: SnapshotParts::FILESYSTEM,
+        mode: SnapshotMode::Delta,
+        kind: SnapshotKind::Durable,
+        family_id: Some(fid),
+        parent_snapshot: None,
+        base_image: None,
+        fs_root: missing_fs,
+        memory_tree_root: None,
+        memory_size: 0,
+        gpu_tree_root: None,
+        gpu_size: 0,
+        schema_epoch: 1,
+        arch: 1,
+        created_unix_ms: 1,
+    };
+    let (broken_mid, _) = broken_manifest.store_to(ov.as_ref()).unwrap();
+    assert!(
+        arena
+            .copy_out_to_full(fid, &broken_mid, DEFAULT_BLOB_CAP, &[])
+            .is_err(),
+        "copy_out_to_full must fail closed on missing fs_root"
+    );
 }

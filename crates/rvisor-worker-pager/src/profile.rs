@@ -173,9 +173,11 @@ pub struct BlobProfile {
 }
 
 impl BlobProfile {
-    /// Return the total logical byte span covered by this profile.
+    /// Return the total logical byte span covered by this profile (saturating at `u64::MAX`).
     pub fn total_bytes(&self) -> u64 {
-        self.ranges.iter().map(|r| r.len).sum()
+        self.ranges
+            .iter()
+            .fold(0u64, |acc, r| acc.saturating_add(r.len))
     }
 
     /// Return the front prefix of first-touch ranges fitting within `max_bytes`.
@@ -226,9 +228,27 @@ impl BlobProfile {
                 "cannot merge BlobProfiles belonging to different tenants".into(),
             ));
         }
-        let mut merged = Vec::with_capacity(self.ranges.len().max(newer.ranges.len()));
-        let mut seen = HashSet::new();
+        if self.key.workload_key != newer.key.workload_key {
+            return Err(PagerError::InvalidRequest(format!(
+                "cannot merge BlobProfiles with different workload_keys ('{}' vs '{}')",
+                self.key.workload_key, newer.key.workload_key
+            )));
+        }
+        let prev_set: HashSet<LogicalRange> = self.ranges.iter().copied().collect();
+        let cap = self.ranges.len().max(newer.ranges.len()).min(max_entries);
+        let mut merged = Vec::with_capacity(cap);
+        let mut seen = HashSet::with_capacity(cap);
 
+        // 1. Intersection ranges first (ordered by `newer`'s first-touch order).
+        for &r in &newer.ranges {
+            if merged.len() >= max_entries {
+                break;
+            }
+            if prev_set.contains(&r) && seen.insert(r) {
+                merged.push(r);
+            }
+        }
+        // 2. Newly discovered ranges from `newer`.
         for &r in &newer.ranges {
             if merged.len() >= max_entries {
                 break;
@@ -237,6 +257,7 @@ impl BlobProfile {
                 merged.push(r);
             }
         }
+        // 3. Prior tail ranges from `self`.
         for &r in &self.ranges {
             if merged.len() >= max_entries {
                 break;
@@ -264,16 +285,16 @@ impl BlobProfile {
         let mut seen: HashSet<(BlobId, u64, u64)> = HashSet::new();
 
         for r in &self.ranges {
-            if r.space != LogicalSpace::Memory {
-                continue;
-            }
-            if used.saturating_add(r.len) > budget {
-                break;
-            }
-            if r.offset >= tree.total_size() {
+            if r.space != LogicalSpace::Memory || r.len == 0 || r.offset >= tree.total_size() {
                 continue;
             }
             let clamped_len = r.len.min(tree.total_size() - r.offset);
+            if clamped_len == 0 {
+                continue;
+            }
+            if used.saturating_add(clamped_len) > budget {
+                break;
+            }
             used = used.saturating_add(clamped_len);
             let runs = tree.resolve_range(r.offset, clamped_len)?;
             for run in runs {
@@ -283,14 +304,15 @@ impl BlobProfile {
                 } = run.source
                 {
                     let off = u64::from(blob_offset);
-                    if let Some(last) = out.last_mut()
-                        && last.blob_id == blob_id
-                        && last.offset + last.len == off
-                    {
-                        last.len += run.len;
+                    if !seen.insert((blob_id, off, run.len)) {
                         continue;
                     }
-                    if seen.insert((blob_id, off, run.len)) {
+                    if let Some(last) = out.last_mut()
+                        && last.blob_id == blob_id
+                        && last.offset.checked_add(last.len) == Some(off)
+                    {
+                        last.len += run.len;
+                    } else {
                         out.push(PrefetchRange {
                             blob_id,
                             offset: off,
@@ -355,6 +377,12 @@ impl BlobProfile {
                 env.kind
             )));
         }
+        if !env.refs.is_empty() {
+            return Err(PagerError::Protocol(format!(
+                "BlobProfile envelope.refs must be empty, got {}",
+                env.refs.len()
+            )));
+        }
         let p = &env.payload;
         let min_hdr = 4 + 2 + 1 + 1 + 4 + 8 + BlobId::WIRE_LEN + 2;
         if p.len() < min_hdr {
@@ -388,6 +416,9 @@ impl BlobProfile {
         let target_raw: [u8; BlobId::WIRE_LEN] =
             p[20..20 + BlobId::WIRE_LEN].try_into().expect("33 bytes");
         let target_blob = BlobId::from_bytes(target_raw);
+        target_blob.tag.algorithm().map_err(|e| {
+            PagerError::Protocol(format!("invalid BlobProfile target_blob tag: {e}"))
+        })?;
         let mut c = 20 + BlobId::WIRE_LEN;
         let wk_len = u16::from_le_bytes([p[c], p[c + 1]]) as usize;
         c += 2;
@@ -421,7 +452,14 @@ impl BlobProfile {
             let space_kind = p[c];
             let mount_idx = u32::from_le_bytes(p[c + 1..c + 5].try_into().expect("4 bytes"));
             let space = match space_kind {
-                1 => LogicalSpace::Memory,
+                1 => {
+                    if mount_idx != 0 {
+                        return Err(PagerError::Protocol(format!(
+                            "BlobProfile Memory range must have mount_idx 0, got {mount_idx}"
+                        )));
+                    }
+                    LogicalSpace::Memory
+                }
                 2 => LogicalSpace::Filesystem(mount_idx),
                 other => {
                     return Err(PagerError::Protocol(format!(
@@ -431,6 +469,16 @@ impl BlobProfile {
             };
             let offset = u64::from_le_bytes(p[c + 5..c + 13].try_into().expect("8 bytes"));
             let len = u64::from_le_bytes(p[c + 13..c + 21].try_into().expect("8 bytes"));
+            if len == 0 {
+                return Err(PagerError::Protocol(
+                    "BlobProfile LogicalRange len cannot be 0".into(),
+                ));
+            }
+            if offset.checked_add(len).is_none() {
+                return Err(PagerError::Protocol(
+                    "BlobProfile LogicalRange offset + len overflow".into(),
+                ));
+            }
             c += 21;
             ranges.push(LogicalRange { space, offset, len });
         }
@@ -500,37 +548,58 @@ impl HotSetHintIndex {
     ) -> Result<(BlobId, Self), PagerError> {
         let mut packed = Vec::new();
         let mut mappings = Vec::new();
-        let mut covered: HashSet<u64> = HashSet::new();
+        // Track covered non-overlapping `[start, end)` guest intervals so overlapping profile
+        // entries never duplicate bytes inside `packed`.
+        let mut covered_intervals: Vec<(u64, u64)> = Vec::new();
 
         for r in &profile.ranges {
-            if r.space != LogicalSpace::Memory {
+            if r.space != LogicalSpace::Memory || r.len == 0 || r.offset >= tree.total_size() {
                 continue;
             }
-            if r.offset >= tree.total_size() {
+            let clamped_u64 = r.len.min(tree.total_size() - r.offset);
+            if clamped_u64 == 0 {
                 continue;
             }
-            let clamped = (r.len.min(tree.total_size() - r.offset)) as usize;
-            if clamped == 0 || packed.len() + clamped > max_bytes {
+            let range_end = r.offset.saturating_add(clamped_u64);
+            let uncovered = subtract_covered_intervals(r.offset, range_end, &covered_intervals);
+            let mut hit_cap = false;
+            for (seg_start, seg_end) in uncovered {
+                let seg_len_u64 = seg_end - seg_start;
+                let Ok(seg_len) = usize::try_from(seg_len_u64) else {
+                    hit_cap = true;
+                    break;
+                };
+                if packed
+                    .len()
+                    .checked_add(seg_len)
+                    .is_none_or(|total| total > max_bytes || u32::try_from(total).is_err())
+                {
+                    hit_cap = true;
+                    break;
+                }
+                let bytes = tree.read_bytes(source_store, seg_start, seg_len)?;
+                let hint_offset = u32::try_from(packed.len()).map_err(|_| {
+                    PagerError::InvalidRequest("HotSetHintBlob size exceeds u32::MAX".into())
+                })?;
+                let len_u32 = u32::try_from(bytes.len()).map_err(|_| {
+                    PagerError::InvalidRequest("HotSetHintBlob entry exceeds u32::MAX".into())
+                })?;
+                packed.extend_from_slice(&bytes);
+                mappings.push(HotSetMapping {
+                    guest_offset: seg_start,
+                    hint_offset,
+                    len: len_u32,
+                });
+                insert_covered_interval(&mut covered_intervals, seg_start, seg_end);
+            }
+            if hit_cap {
                 break;
             }
-            if !covered.insert(r.offset) {
-                continue;
-            }
-            let bytes = tree.read_bytes(source_store, r.offset, clamped)?;
-            let hint_offset = u32::try_from(packed.len()).map_err(|_| {
-                PagerError::InvalidRequest("HotSetHintBlob size exceeds u32::MAX".into())
-            })?;
-            let len_u32 = u32::try_from(bytes.len()).map_err(|_| {
-                PagerError::InvalidRequest("HotSetHintBlob entry exceeds u32::MAX".into())
-            })?;
-            packed.extend_from_slice(&bytes);
-            mappings.push(HotSetMapping {
-                guest_offset: r.offset,
-                hint_offset,
-                len: len_u32,
-            });
         }
 
+        let total_hint_bytes = u32::try_from(packed.len()).map_err(|_| {
+            PagerError::InvalidRequest("HotSetHintBlob total size exceeds u32::MAX".into())
+        })?;
         let (hint_data_blob, manifest) =
             LeafManifest::compute(BlobClass::Data, &packed, DEFAULT_LEAF_SIZE)?;
         hint_store.put(&hint_data_blob, &packed)?;
@@ -540,7 +609,7 @@ impl HotSetHintIndex {
             target_snapshot,
             tenant_id: profile.key.tenant_id,
             hint_data_blob,
-            total_hint_bytes: packed.len() as u32,
+            total_hint_bytes,
             mappings,
         };
         let env = idx.to_envelope()?;
@@ -586,9 +655,22 @@ impl HotSetHintIndex {
                 env.kind
             )));
         }
-        let hint_data_blob = *env.refs.first().ok_or_else(|| {
-            PagerError::Protocol("HotSetHintIndex missing hint_data_blob in refs[0]".into())
-        })?;
+        if env.refs.len() != 1 {
+            return Err(PagerError::Protocol(format!(
+                "HotSetHintIndex must contain exactly 1 ref (hint_data_blob), got {}",
+                env.refs.len()
+            )));
+        }
+        let hint_data_blob = env.refs[0];
+        hint_data_blob
+            .tag
+            .algorithm()
+            .map_err(|e| PagerError::Protocol(format!("invalid HotSetHintIndex ref tag: {e}")))?;
+        if hint_data_blob.tag.class() != BlobClass::Data {
+            return Err(PagerError::Protocol(
+                "HotSetHintIndex refs[0] must be BlobClass::Data".into(),
+            ));
+        }
         let p = &env.payload;
         let hdr_len = 4 + 2 + 2 + 8 + BlobId::WIRE_LEN + 4 + 4;
         if p.len() < hdr_len {
@@ -610,10 +692,18 @@ impl HotSetHintIndex {
                 max: HOT_SET_HINT_VERSION,
             });
         }
+        if p[6..8] != [0, 0] {
+            return Err(PagerError::Protocol(
+                "non-zero reserved bytes in HotSetHintIndex header".into(),
+            ));
+        }
         let tenant_id = u64::from_le_bytes(p[8..16].try_into().expect("8 bytes"));
         let target_raw: [u8; BlobId::WIRE_LEN] =
             p[16..16 + BlobId::WIRE_LEN].try_into().expect("33 bytes");
         let target_snapshot = BlobId::from_bytes(target_raw);
+        target_snapshot.tag.algorithm().map_err(|e| {
+            PagerError::Protocol(format!("invalid HotSetHintIndex target_snapshot tag: {e}"))
+        })?;
         let c = 16 + BlobId::WIRE_LEN;
         let total_hint_bytes = u32::from_le_bytes(p[c..c + 4].try_into().expect("4 bytes"));
         let count = u32::from_le_bytes(p[c + 4..c + 8].try_into().expect("4 bytes")) as usize;
@@ -638,6 +728,25 @@ impl HotSetHintIndex {
                 u32::from_le_bytes(p[cursor + 8..cursor + 12].try_into().expect("4 bytes"));
             let len = u32::from_le_bytes(p[cursor + 12..cursor + 16].try_into().expect("4 bytes"));
             cursor += 16;
+            if len == 0 {
+                return Err(PagerError::Protocol(
+                    "HotSetHintIndex mapping len cannot be 0".into(),
+                ));
+            }
+            if hint_offset
+                .checked_add(len)
+                .is_none_or(|e| e > total_hint_bytes)
+            {
+                return Err(PagerError::Protocol(
+                    "HotSetHintIndex mapping [hint_offset..hint_offset+len) exceeds total_hint_bytes"
+                        .into(),
+                ));
+            }
+            if guest_offset.checked_add(u64::from(len)).is_none() {
+                return Err(PagerError::Protocol(
+                    "HotSetHintIndex mapping guest_offset + len overflow".into(),
+                ));
+            }
             mappings.push(HotSetMapping {
                 guest_offset,
                 hint_offset,
@@ -653,6 +762,43 @@ impl HotSetHintIndex {
         })
     }
 
+    /// Validate that this hint matches the expected snapshot, owning tenant, and memory bounds
+    /// before materializing untrusted hint bytes into a guest address space.
+    pub fn validate_for(
+        &self,
+        expected_snapshot: BlobId,
+        expected_tenant: TenantId,
+        memory_size: u64,
+    ) -> Result<(), PagerError> {
+        if self.tenant_id != expected_tenant {
+            return Err(PagerError::Unauthorized(format!(
+                "HotSetHintIndex tenant {} does not match expected tenant {expected_tenant}",
+                self.tenant_id
+            )));
+        }
+        if self.target_snapshot != expected_snapshot {
+            return Err(PagerError::InvalidRequest(format!(
+                "HotSetHintIndex target_snapshot {:?} does not match expected {expected_snapshot:?}",
+                self.target_snapshot
+            )));
+        }
+        for m in &self.mappings {
+            let end = m
+                .guest_offset
+                .checked_add(u64::from(m.len))
+                .ok_or_else(|| {
+                    PagerError::Protocol("HotSetHintIndex guest range overflow".into())
+                })?;
+            if end > memory_size {
+                return Err(PagerError::InvalidRequest(format!(
+                    "HotSetHintIndex mapping [{}..{end}) exceeds memory_size {memory_size}",
+                    m.guest_offset
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// Fetch, verify, and decode a [`HotSetHintIndex`] from `store`.
     pub fn load_from<S: BlobStore + ?Sized>(store: &S, id: &BlobId) -> Result<Self, PagerError> {
         let env = store.get_index(id)?;
@@ -661,32 +807,64 @@ impl HotSetHintIndex {
 
     /// Fetch the entire contiguous hint data blob into `cache` and return a map of
     /// `guest_offset -> bytes` for immediate warm restore (1 single blob fetch into cache!).
+    ///
+    /// Resolves the first chunk BEFORE allocating to verify `resolved.total_len == total_hint_bytes`
+    /// so an untrusted header cannot trigger a multi-GiB pre-verification allocation.
     pub fn materialize_from_cache(
         &self,
         cache: &PagerCache,
         job_id: rvisor_protocol::JobId,
     ) -> Result<HashMap<u64, Vec<u8>>, PagerError> {
-        use std::os::unix::fs::FileExt;
         if self.total_hint_bytes == 0 || self.mappings.is_empty() {
             return Ok(HashMap::new());
         }
-        // Fetch the contiguous hint blob in fetch-unit chunks via PagerCache (shared host cache!).
         let total = u64::from(self.total_hint_bytes);
-        let mut raw = vec![0u8; total as usize];
+        let first = cache.resolve(job_id, self.hint_data_blob, 0, total)?;
+        if first.total_len != total {
+            return Err(PagerError::Protocol(format!(
+                "HotSetHintIndex total_hint_bytes {total} != actual blob length {}",
+                first.total_len
+            )));
+        }
+        let total_usize = usize::try_from(total).map_err(|_| {
+            PagerError::Protocol("HotSetHintIndex total_hint_bytes exceeds usize".into())
+        })?;
+        let mut raw = vec![0u8; total_usize];
         let mut off = 0u64;
+        let mut current = Some(first);
         while off < total {
-            let resolved = cache.resolve(job_id, self.hint_data_blob, off, total - off)?;
-            let chunk_end = (resolved.present_offset + resolved.present_len).min(total);
+            let resolved = match current.take() {
+                Some(r) => r,
+                None => cache.resolve(job_id, self.hint_data_blob, off, total - off)?,
+            };
+            if resolved.total_len != total {
+                return Err(PagerError::Protocol(format!(
+                    "HotSetHintIndex blob length changed mid-read: {} != {total}",
+                    resolved.total_len
+                )));
+            }
+            let present_end = resolved.present_offset.saturating_add(resolved.present_len);
+            let chunk_end = present_end.min(total);
+            if resolved.present_offset > off || chunk_end <= off {
+                return Err(PagerError::Protocol(format!(
+                    "HotSetHintIndex resolve made no progress at offset {off} (present [{}..{present_end}))",
+                    resolved.present_offset
+                )));
+            }
             let want = (chunk_end - off) as usize;
-            resolved
-                .file
-                .read_exact_at(&mut raw[off as usize..off as usize + want], off)?;
+            read_file_exact_at(
+                &resolved.file,
+                &mut raw[off as usize..off as usize + want],
+                off,
+            )?;
             off = chunk_end;
         }
         let mut out = HashMap::with_capacity(self.mappings.len());
         for m in &self.mappings {
             let s = m.hint_offset as usize;
-            let e = s + m.len as usize;
+            let e = s.checked_add(m.len as usize).ok_or_else(|| {
+                PagerError::Protocol("HotSetHintIndex mapping slice overflow".into())
+            })?;
             if e > raw.len() {
                 return Err(PagerError::Protocol(
                     "HotSetHintIndex mapping exceeds hint blob length".into(),
@@ -696,4 +874,58 @@ impl HotSetHintIndex {
         }
         Ok(out)
     }
+}
+
+#[cfg(unix)]
+fn read_file_exact_at(file: &std::fs::File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    file.read_exact_at(buf, offset)
+}
+
+#[cfg(not(unix))]
+fn read_file_exact_at(file: &std::fs::File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut cloned = file.try_clone()?;
+    cloned.seek(SeekFrom::Start(offset))?;
+    cloned.read_exact(buf)
+}
+
+fn subtract_covered_intervals(start: u64, end: u64, covered: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    let mut cur = start;
+    let mut out = Vec::new();
+    for &(cs, ce) in covered {
+        if ce <= cur {
+            continue;
+        }
+        if cs >= end {
+            break;
+        }
+        if cs > cur {
+            out.push((cur, cs));
+        }
+        cur = ce.min(end);
+        if cur >= end {
+            break;
+        }
+    }
+    if cur < end {
+        out.push((cur, end));
+    }
+    out
+}
+
+fn insert_covered_interval(covered: &mut Vec<(u64, u64)>, start: u64, end: u64) {
+    covered.push((start, end));
+    covered.sort_unstable();
+    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(covered.len());
+    for (s, e) in covered.drain(..) {
+        if let Some(last) = merged.last_mut()
+            && s <= last.1
+        {
+            last.1 = last.1.max(e);
+        } else {
+            merged.push((s, e));
+        }
+    }
+    *covered = merged;
 }

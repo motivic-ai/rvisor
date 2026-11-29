@@ -8,7 +8,7 @@
 //! - **Delta-written, full-read:** Every delta snapshot packs ONLY truly changed runs (with
 //!   optional false-dirt suppression against base content) into new data blobs and rewrites ONLY
 //!   the modified leaf/internal nodes of its 64-way radix [`ExtentTree`] (512 KiB leaf span,
-//!   <= 4 KiB worst-case leaf node). Untouched subtrees keep their existing node [`BlobId`]s.
+//!   128 pages per leaf). Untouched subtrees keep their existing node [`BlobId`]s.
 //!   Because every range is named directly by the snapshot's own tree root, restoring never walks
 //!   a parent chain and has identical tree depth at delta depth 1, 10, and 100.
 //! - **Provenance vs GC roots:** `SnapshotManifest::parent_snapshot` is recorded in the manifest
@@ -51,14 +51,21 @@ pub const EXTENT_PAGE_SIZE: u64 = 4096;
 
 /// Logical address span covered by one [`ExtentTree`] leaf node (`512 KiB` = 128 x 4 KiB pages).
 ///
-/// With 128 maximum disjoint 4 KiB runs per leaf and 24 bytes per encoded run, even a 100%
-/// fragmented leaf fits comfortably under one 4 KiB page (~3.1 KiB).
+/// With 128 maximum disjoint 4 KiB `Blob` runs (28 bytes/run in payload + 33 bytes per unique
+/// `BlobId` in `IndexEnvelope::refs`), even a 100% fragmented leaf referencing 128 distinct delta
+/// blobs stays bounded (~7.7 KiB worst case, and <= 3.6 KiB when sharing a few blobs).
 pub const EXTENT_LEAF_SPAN: u64 = 512 * 1024;
+
+/// Maximum number of runs in one valid leaf (`EXTENT_LEAF_SPAN / EXTENT_PAGE_SIZE = 128`).
+pub const EXTENT_MAX_LEAF_RUNS: usize = (EXTENT_LEAF_SPAN / EXTENT_PAGE_SIZE) as usize;
 
 /// Child fanout of each internal [`ExtentTree`] radix node (`64` children per internal node).
 ///
 /// Depth 1 covers 512 KiB, depth 2 covers 32 MiB, depth 3 covers 2 GiB, depth 4 covers 128 GiB.
 pub const EXTENT_INTERNAL_FANOUT: usize = 64;
+
+/// Maximum valid internal node height (`64^8 * 512 KiB > u64::MAX`, avoiding `64^level` overflow).
+pub const EXTENT_MAX_HEIGHT: u8 = 8;
 
 const NODE_KIND_LEAF: u8 = 1;
 const NODE_KIND_INTERNAL: u8 = 2;
@@ -212,13 +219,13 @@ pub struct ExtentRun {
 }
 
 impl ExtentRun {
-    /// End logical offset (`guest_offset + len`).
+    /// End logical offset (`guest_offset + len`, saturating at `u64::MAX`).
     pub const fn end(&self) -> u64 {
-        self.guest_offset + self.len
+        self.guest_offset.saturating_add(self.len)
     }
 
     fn can_coalesce_with(&self, next: &Self) -> bool {
-        if self.end() != next.guest_offset {
+        if self.guest_offset.checked_add(self.len) != Some(next.guest_offset) {
             return false;
         }
         match (self.source, next.source) {
@@ -232,7 +239,7 @@ impl ExtentRun {
                     blob_id: b,
                     blob_offset: off_b,
                 },
-            ) => a == b && u64::from(off_a) + self.len == u64::from(off_b),
+            ) => a == b && u64::from(off_a).checked_add(self.len) == Some(u64::from(off_b)),
             (
                 ExtentSource::Peer {
                     worker_id: wa,
@@ -246,7 +253,7 @@ impl ExtentRun {
                     placement_epoch: eb,
                     src_offset: sb,
                 },
-            ) => wa == wb && ja == jb && ea == eb && sa + self.len == sb,
+            ) => wa == wb && ja == jb && ea == eb && sa.checked_add(self.len) == Some(sb),
             _ => false,
         }
     }
@@ -449,7 +456,20 @@ impl ExtentTreeNode {
                         "leaf ExtentTreeNode must have level 0, got {level}"
                     )));
                 }
-                let mut runs = Vec::with_capacity(count.min(256));
+                if count > EXTENT_MAX_LEAF_RUNS {
+                    return Err(BlobError::InvalidFormat(format!(
+                        "leaf ExtentTreeNode run count {count} exceeds max {EXTENT_MAX_LEAF_RUNS}"
+                    )));
+                }
+                let bucket_start = base_bucket.checked_mul(EXTENT_LEAF_SPAN).ok_or_else(|| {
+                    BlobError::InvalidFormat(format!(
+                        "leaf ExtentTreeNode bucket_index {base_bucket} overflows byte offset"
+                    ))
+                })?;
+                let bucket_end = bucket_start.saturating_add(EXTENT_LEAF_SPAN);
+                let mut prev_end = bucket_start;
+                let mut used_refs = vec![false; env.refs.len()];
+                let mut runs = Vec::with_capacity(count);
                 for _ in 0..count {
                     if p.len() - cursor < 17 {
                         return Err(BlobError::BufferTooShort {
@@ -464,6 +484,30 @@ impl ExtentTreeNode {
                     let src_kind = p[cursor + 16];
                     cursor += 17;
 
+                    if len == 0 {
+                        return Err(BlobError::InvalidFormat(
+                            "ExtentTreeNode leaf run len cannot be 0".into(),
+                        ));
+                    }
+                    validate_page_aligned_len(guest_offset)?;
+                    validate_page_aligned_len(len)?;
+                    let run_end = guest_offset.checked_add(len).ok_or_else(|| {
+                        BlobError::InvalidFormat(
+                            "ExtentTreeNode leaf run guest_offset + len overflow".into(),
+                        )
+                    })?;
+                    if guest_offset < bucket_start || run_end > bucket_end {
+                        return Err(BlobError::InvalidFormat(format!(
+                            "ExtentTreeNode leaf run [{guest_offset:#x}..{run_end:#x}) outside bucket {base_bucket} [{bucket_start:#x}..{bucket_end:#x})"
+                        )));
+                    }
+                    if guest_offset < prev_end {
+                        return Err(BlobError::InvalidFormat(format!(
+                            "ExtentTreeNode leaf runs unsorted or overlapping at {guest_offset:#x} < {prev_end:#x}"
+                        )));
+                    }
+                    prev_end = run_end;
+
                     let source = match src_kind {
                         SRC_KIND_ZERO => {
                             if p.len() - cursor < 7 {
@@ -471,6 +515,11 @@ impl ExtentTreeNode {
                                     expected: cursor + 7,
                                     actual: p.len(),
                                 });
+                            }
+                            if p[cursor..cursor + 7] != [0u8; 7] {
+                                return Err(BlobError::InvalidFormat(
+                                    "non-zero padding in Zero ExtentRun".into(),
+                                ));
                             }
                             cursor += 7;
                             ExtentSource::Zero
@@ -481,6 +530,11 @@ impl ExtentTreeNode {
                                     expected: cursor + 11,
                                     actual: p.len(),
                                 });
+                            }
+                            if p[cursor..cursor + 3] != [0u8; 3] {
+                                return Err(BlobError::InvalidFormat(
+                                    "non-zero padding in Blob ExtentRun".into(),
+                                ));
                             }
                             let ridx = u32::from_le_bytes(
                                 p[cursor + 3..cursor + 7].try_into().expect("4 bytes"),
@@ -494,6 +548,21 @@ impl ExtentTreeNode {
                                     "ExtentTreeNode leaf ref_index {ridx} out of bounds"
                                 ))
                             })?;
+                            if blob_id.tag.class() != BlobClass::Data {
+                                return Err(BlobError::InvalidFormat(format!(
+                                    "ExtentTreeNode leaf Blob run ref {blob_id:?} must be BlobClass::Data"
+                                )));
+                            }
+                            if u64::from(blob_offset)
+                                .checked_add(len)
+                                .is_none_or(|e| e > u64::from(u32::MAX))
+                            {
+                                return Err(BlobError::InvalidFormat(
+                                    "ExtentTreeNode leaf Blob run blob_offset + len overflows u32"
+                                        .into(),
+                                ));
+                            }
+                            used_refs[ridx] = true;
                             ExtentSource::Blob {
                                 blob_id,
                                 blob_offset,
@@ -505,6 +574,11 @@ impl ExtentTreeNode {
                                     expected: cursor + 37,
                                     actual: p.len(),
                                 });
+                            }
+                            if p[cursor..cursor + 3] != [0u8; 3] {
+                                return Err(BlobError::InvalidFormat(
+                                    "non-zero padding in Peer ExtentRun".into(),
+                                ));
                             }
                             let worker_id = u64::from_le_bytes(
                                 p[cursor + 3..cursor + 11].try_into().expect("8 bytes"),
@@ -519,6 +593,12 @@ impl ExtentTreeNode {
                                 p[cursor + 29..cursor + 37].try_into().expect("8 bytes"),
                             );
                             cursor += 37;
+                            if src_offset.checked_add(len).is_none() {
+                                return Err(BlobError::InvalidFormat(
+                                    "ExtentTreeNode leaf Peer run src_offset + len overflows u64"
+                                        .into(),
+                                ));
+                            }
                             ExtentSource::Peer {
                                 worker_id,
                                 job_id,
@@ -545,16 +625,34 @@ impl ExtentTreeNode {
                         p.len() - cursor
                     )));
                 }
+                if used_refs.iter().any(|&u| !u) {
+                    return Err(BlobError::InvalidFormat(
+                        "ExtentTreeNode leaf has unused entries in IndexEnvelope.refs".into(),
+                    ));
+                }
                 Ok(Self::Leaf {
                     bucket_index: base_bucket,
                     runs,
                 })
             }
             NODE_KIND_INTERNAL => {
-                if level == 0 {
-                    return Err(BlobError::InvalidFormat(
-                        "internal ExtentTreeNode cannot have level 0".into(),
-                    ));
+                if level == 0 || level > EXTENT_MAX_HEIGHT {
+                    return Err(BlobError::InvalidFormat(format!(
+                        "internal ExtentTreeNode level {level} outside valid 1..={EXTENT_MAX_HEIGHT}"
+                    )));
+                }
+                if count > EXTENT_INTERNAL_FANOUT {
+                    return Err(BlobError::InvalidFormat(format!(
+                        "internal ExtentTreeNode child count {count} exceeds fanout {EXTENT_INTERNAL_FANOUT}"
+                    )));
+                }
+                let fanout = EXTENT_INTERNAL_FANOUT as u64;
+                if let Some(span_buckets) = fanout.checked_pow(u32::from(level))
+                    && !base_bucket.is_multiple_of(span_buckets)
+                {
+                    return Err(BlobError::InvalidFormat(format!(
+                        "internal ExtentTreeNode base_bucket {base_bucket} not aligned to {span_buckets}"
+                    )));
                 }
                 let expected_len = 24usize
                     .checked_add(count.checked_mul(8).ok_or_else(|| {
@@ -569,13 +667,28 @@ impl ExtentTreeNode {
                         p.len()
                     )));
                 }
-                let mut children = Vec::with_capacity(count.min(EXTENT_INTERNAL_FANOUT));
+                let mut children = Vec::with_capacity(count);
+                let mut prev_slot: Option<u8> = None;
+                let mut used_refs = vec![false; env.refs.len()];
                 for _ in 0..count {
                     let slot = p[cursor];
                     if usize::from(slot) >= EXTENT_INTERNAL_FANOUT {
                         return Err(BlobError::InvalidFormat(format!(
                             "internal ExtentTreeNode child slot {slot} >= {EXTENT_INTERNAL_FANOUT}"
                         )));
+                    }
+                    if let Some(prev) = prev_slot
+                        && slot <= prev
+                    {
+                        return Err(BlobError::InvalidFormat(format!(
+                            "internal ExtentTreeNode child slots must be strictly ascending ({slot} <= {prev})"
+                        )));
+                    }
+                    prev_slot = Some(slot);
+                    if p[cursor + 1..cursor + 4] != [0u8; 3] {
+                        return Err(BlobError::InvalidFormat(
+                            "non-zero padding in internal ExtentTreeNode child".into(),
+                        ));
                     }
                     let ridx =
                         u32::from_le_bytes(p[cursor + 4..cursor + 8].try_into().expect("4 bytes"))
@@ -586,7 +699,18 @@ impl ExtentTreeNode {
                             "internal ExtentTreeNode ref_index {ridx} out of bounds"
                         ))
                     })?;
+                    if child_id.tag.class() != BlobClass::Index {
+                        return Err(BlobError::InvalidFormat(format!(
+                            "internal ExtentTreeNode child ref {child_id:?} must be BlobClass::Index"
+                        )));
+                    }
+                    used_refs[ridx] = true;
                     children.push((slot, child_id));
+                }
+                if used_refs.iter().any(|&u| !u) {
+                    return Err(BlobError::InvalidFormat(
+                        "internal ExtentTreeNode has unused entries in IndexEnvelope.refs".into(),
+                    ));
                 }
                 Ok(Self::Internal {
                     level,
@@ -678,6 +802,7 @@ impl ExtentTree {
         } else {
             blob_cap
         };
+        validate_blob_cap(cap)?;
 
         let total_size = data.len() as u64;
         let mut stats = ExtentWriteStats {
@@ -687,11 +812,15 @@ impl ExtentTree {
 
         let mut raw_runs: Vec<ExtentRun> = Vec::new();
         let mut written_mask = vec![false; (total_size / EXTENT_PAGE_SIZE) as usize];
+        let mut seen_blobs = HashMap::<BlobId, u64>::new();
 
         // 1. If a hot-set layout order is provided, pack non-zero hot runs contiguously first.
         if !preferred_hot_ranges.is_empty() {
             let mut hot_segments: Vec<(u64, u64)> = Vec::new();
             for &(off, len) in preferred_hot_ranges {
+                if len == 0 || off >= total_size {
+                    continue;
+                }
                 let start = (off / EXTENT_PAGE_SIZE) * EXTENT_PAGE_SIZE;
                 let end = off
                     .saturating_add(len)
@@ -723,14 +852,14 @@ impl ExtentTree {
                     packer.push(&data[off as usize..(off + len) as usize])?;
                 }
                 let packed_runs = packer.finish()?;
-                let mut seen_blobs = HashMap::<BlobId, u64>::new();
                 for ((off, _len), slices) in hot_segments.into_iter().zip(packed_runs) {
                     let mut cur = off;
                     for s in slices {
+                        let blob_end = u64::from(s.offset) + u64::from(s.len);
                         seen_blobs
                             .entry(s.blob_id)
-                            .and_modify(|m| *m = (*m).max(u64::from(s.offset + s.len)))
-                            .or_insert(u64::from(s.offset + s.len));
+                            .and_modify(|m| *m = (*m).max(blob_end))
+                            .or_insert(blob_end);
                         raw_runs.push(ExtentRun {
                             guest_offset: cur,
                             len: u64::from(s.len),
@@ -742,8 +871,6 @@ impl ExtentTree {
                         cur += u64::from(s.len);
                     }
                 }
-                stats.data_blobs_written += seen_blobs.len();
-                stats.data_bytes_written += seen_blobs.values().sum::<u64>();
             }
         }
 
@@ -766,8 +893,11 @@ impl ExtentTree {
                     let slices = split_fixed(store, &data[s as usize..pos as usize], cap)?;
                     let mut cur = s;
                     for sl in slices {
-                        stats.data_blobs_written += 1;
-                        stats.data_bytes_written += u64::from(sl.len);
+                        let blob_end = u64::from(sl.offset) + u64::from(sl.len);
+                        seen_blobs
+                            .entry(sl.blob_id)
+                            .and_modify(|m| *m = (*m).max(blob_end))
+                            .or_insert(blob_end);
                         raw_runs.push(ExtentRun {
                             guest_offset: cur,
                             len: u64::from(sl.len),
@@ -785,8 +915,11 @@ impl ExtentTree {
                 let slices = split_fixed(store, &data[s as usize..chunk_end as usize], cap)?;
                 let mut cur = s;
                 for sl in slices {
-                    stats.data_blobs_written += 1;
-                    stats.data_bytes_written += u64::from(sl.len);
+                    let blob_end = u64::from(sl.offset) + u64::from(sl.len);
+                    seen_blobs
+                        .entry(sl.blob_id)
+                        .and_modify(|m| *m = (*m).max(blob_end))
+                        .or_insert(blob_end);
                     raw_runs.push(ExtentRun {
                         guest_offset: cur,
                         len: u64::from(sl.len),
@@ -800,6 +933,8 @@ impl ExtentTree {
             }
             cursor = chunk_end;
         }
+        stats.data_blobs_written = seen_blobs.len();
+        stats.data_bytes_written = seen_blobs.values().sum();
 
         raw_runs.sort_by_key(|r| r.guest_offset);
         let bucketed = split_runs_into_buckets(&raw_runs);
@@ -836,6 +971,16 @@ impl ExtentTree {
         } else {
             blob_cap
         };
+        validate_blob_cap(cap)?;
+        if let Some(base) = base_bytes
+            && base.len() as u64 != self.total_size
+        {
+            return Err(BlobError::InvalidFormat(format!(
+                "write_delta base_bytes length {} != tree total_size {}",
+                base.len(),
+                self.total_size
+            )));
+        }
 
         let mut stats = ExtentWriteStats::default();
         // Deduplicate & sort dirty pages by guest_offset (last write wins if overlapping).
@@ -843,7 +988,14 @@ impl ExtentTree {
         for &(offset, bytes) in dirty_writes {
             validate_page_aligned_len(offset)?;
             validate_page_aligned_len(bytes.len() as u64)?;
-            if offset + bytes.len() as u64 > self.total_size {
+            let end = offset
+                .checked_add(bytes.len() as u64)
+                .ok_or(BlobError::OutOfBounds {
+                    offset,
+                    len: bytes.len() as u64,
+                    total: self.total_size,
+                })?;
+            if end > self.total_size {
                 return Err(BlobError::OutOfBounds {
                     offset,
                     len: bytes.len() as u64,
@@ -866,7 +1018,8 @@ impl ExtentTree {
 
         for (off, page) in page_writes {
             if let Some(base) = base_bytes {
-                let base_slice = &base[off as usize..(off + EXTENT_PAGE_SIZE) as usize];
+                let start = off as usize;
+                let base_slice = &base[start..start + EXTENT_PAGE_SIZE as usize];
                 if base_slice == page {
                     stats.false_dirt_pages += 1;
                     stats.false_dirt_skipped_bytes += EXTENT_PAGE_SIZE;
@@ -897,10 +1050,11 @@ impl ExtentTree {
             for ((off, _), slices) in non_zero_runs.into_iter().zip(packed) {
                 let mut cur = off;
                 for s in slices {
+                    let blob_end = u64::from(s.offset) + u64::from(s.len);
                     blob_sizes
                         .entry(s.blob_id)
-                        .and_modify(|m| *m = (*m).max(u64::from(s.offset + s.len)))
-                        .or_insert(u64::from(s.offset + s.len));
+                        .and_modify(|m| *m = (*m).max(blob_end))
+                        .or_insert(blob_end);
                     new_runs.push(ExtentRun {
                         guest_offset: cur,
                         len: u64::from(s.len),
@@ -944,10 +1098,22 @@ impl ExtentTree {
                 .map(|(_, r)| r.as_slice())
                 .unwrap_or(&[]);
             let merged = apply_bucket_overrides(existing, &ov_runs);
-            updated_buckets.insert(bucket, merged);
+            if merged != existing {
+                updated_buckets.insert(bucket, merged);
+            }
         }
 
-        stats.subtrees_reused = self.leaves.len().saturating_sub(updated_buckets.len());
+        // If every override (e.g. zeroing already-zero pages) produced an identical leaf, reuse root!
+        if updated_buckets.is_empty() {
+            stats.subtrees_reused = self.leaves.len();
+            return Ok((self.clone(), stats));
+        }
+
+        stats.subtrees_reused = self
+            .leaves
+            .keys()
+            .filter(|b| !updated_buckets.contains_key(b))
+            .count();
 
         let tree = Self::persist_from_buckets(
             delta_store,
@@ -961,8 +1127,8 @@ impl ExtentTree {
         Ok((tree, stats))
     }
 
-    /// Construct a same-host instant fork [`ExtentTree`] whose runs point directly at `parent`'s
-    /// frozen extents via [`ExtentSource::Peer`] (zero bytes hashed or uploaded!).
+    /// Construct same-host instant fork [`ExtentRun`]s pointing directly at `parent`'s frozen
+    /// extents via [`ExtentSource::Peer`] (zero bytes hashed or uploaded!).
     pub fn fork_peer_local(
         total_size: u64,
         worker_id: WorkerId,
@@ -991,14 +1157,46 @@ impl ExtentTree {
         root_blob: BlobId,
         total_size: u64,
     ) -> Result<Self, BlobError> {
+        validate_page_aligned_len(total_size)?;
+        let min_height = required_height(total_size);
         let mut leaves = BTreeMap::new();
         let mut internals = BTreeMap::new();
         let root_node = ExtentTreeNode::from_envelope(&store.get_index(&root_blob)?)?;
         let height = match &root_node {
-            ExtentTreeNode::Leaf { .. } => 0,
-            ExtentTreeNode::Internal { level, .. } => *level,
+            ExtentTreeNode::Leaf { bucket_index, .. } => {
+                if *bucket_index != 0 {
+                    return Err(BlobError::InvalidFormat(format!(
+                        "ExtentTree leaf root must have bucket_index 0, got {bucket_index}"
+                    )));
+                }
+                0
+            }
+            ExtentTreeNode::Internal {
+                level, base_bucket, ..
+            } => {
+                if *base_bucket != 0 {
+                    return Err(BlobError::InvalidFormat(format!(
+                        "ExtentTree internal root must have base_bucket 0, got {base_bucket}"
+                    )));
+                }
+                *level
+            }
         };
-        load_node_recursive(store, root_blob, root_node, &mut leaves, &mut internals)?;
+        if height < min_height || height > EXTENT_MAX_HEIGHT {
+            return Err(BlobError::InvalidFormat(format!(
+                "ExtentTree root height {height} invalid for total_size {total_size} (need {min_height}..={EXTENT_MAX_HEIGHT})"
+            )));
+        }
+        load_node_recursive(
+            store,
+            root_blob,
+            root_node,
+            height,
+            0,
+            total_size,
+            &mut leaves,
+            &mut internals,
+        )?;
         Ok(Self {
             root_blob,
             height,
@@ -1014,9 +1212,6 @@ impl ExtentTree {
     /// Returns ordered [`ExtentRun`] slices covering the exact requested range (including
     /// [`ExtentSource::Zero`] runs for holes).
     pub fn resolve_range(&self, guest_offset: u64, len: u64) -> Result<Vec<ExtentRun>, BlobError> {
-        if len == 0 {
-            return Ok(Vec::new());
-        }
         let end = guest_offset
             .checked_add(len)
             .ok_or(BlobError::OutOfBounds {
@@ -1031,6 +1226,9 @@ impl ExtentTree {
                 total: self.total_size,
             });
         }
+        if len == 0 {
+            return Ok(Vec::new());
+        }
 
         let first_bucket = guest_offset / EXTENT_LEAF_SPAN;
         let last_bucket = (end - 1) / EXTENT_LEAF_SPAN;
@@ -1038,7 +1236,10 @@ impl ExtentTree {
         let mut cur = guest_offset;
 
         for bucket in first_bucket..=last_bucket {
-            let bucket_end = ((bucket + 1) * EXTENT_LEAF_SPAN).min(end);
+            let bucket_end = bucket
+                .saturating_add(1)
+                .saturating_mul(EXTENT_LEAF_SPAN)
+                .min(end);
             if let Some((_, runs)) = self.leaves.get(&bucket) {
                 for run in runs {
                     if run.end() <= cur {
@@ -1061,27 +1262,7 @@ impl ExtentTree {
                     let ov_end = run.end().min(bucket_end);
                     let delta = cur - run.guest_offset;
                     let slice_len = ov_end - cur;
-                    let sliced_src = match run.source {
-                        ExtentSource::Zero => ExtentSource::Zero,
-                        ExtentSource::Blob {
-                            blob_id,
-                            blob_offset,
-                        } => ExtentSource::Blob {
-                            blob_id,
-                            blob_offset: blob_offset + delta as u32,
-                        },
-                        ExtentSource::Peer {
-                            worker_id,
-                            job_id,
-                            placement_epoch,
-                            src_offset,
-                        } => ExtentSource::Peer {
-                            worker_id,
-                            job_id,
-                            placement_epoch,
-                            src_offset: src_offset + delta,
-                        },
-                    };
+                    let sliced_src = slice_extent_source(run.source, delta)?;
                     push_coalesced(
                         &mut out,
                         ExtentRun {
@@ -1110,6 +1291,9 @@ impl ExtentTree {
     }
 
     /// Read exact bytes for `[guest_offset, guest_offset + len)` from `store` (zero-filling holes).
+    ///
+    /// Returns [`BlobError::InvalidFormat`] if the range contains [`ExtentSource::Peer`] runs that
+    /// cannot be satisfied from a plain [`BlobStore`].
     pub fn read_bytes<S: BlobStore + ?Sized>(
         &self,
         store: &S,
@@ -1119,14 +1303,28 @@ impl ExtentTree {
         let runs = self.resolve_range(guest_offset, len as u64)?;
         let mut out = vec![0u8; len];
         for run in runs {
-            if let ExtentSource::Blob {
-                blob_id,
-                blob_offset,
-            } = run.source
-            {
-                let data = store.get_range(&blob_id, u64::from(blob_offset), run.len as usize)?;
-                let dst = (run.guest_offset - guest_offset) as usize;
-                out[dst..dst + run.len as usize].copy_from_slice(&data);
+            match run.source {
+                ExtentSource::Zero => {}
+                ExtentSource::Blob {
+                    blob_id,
+                    blob_offset,
+                } => {
+                    let data =
+                        store.get_range(&blob_id, u64::from(blob_offset), run.len as usize)?;
+                    let dst = (run.guest_offset - guest_offset) as usize;
+                    out[dst..dst + run.len as usize].copy_from_slice(&data);
+                }
+                ExtentSource::Peer {
+                    worker_id,
+                    job_id,
+                    placement_epoch,
+                    ..
+                } => {
+                    return Err(BlobError::InvalidFormat(format!(
+                        "cannot read_bytes across ExtentSource::Peer run (worker={worker_id}, job={job_id:?}, epoch={}) without peer transport",
+                        placement_epoch.0
+                    )));
+                }
             }
         }
         Ok(out)
@@ -1141,9 +1339,6 @@ impl ExtentTree {
         len: u64,
         total_size: u64,
     ) -> Result<(Vec<ExtentRun>, usize), BlobError> {
-        if len == 0 {
-            return Ok((Vec::new(), 0));
-        }
         let end = guest_offset
             .checked_add(len)
             .ok_or(BlobError::OutOfBounds {
@@ -1158,6 +1353,9 @@ impl ExtentTree {
                 total: total_size,
             });
         }
+        if len == 0 {
+            return Ok((Vec::new(), 0));
+        }
 
         let mut node_cache: HashMap<BlobId, ExtentTreeNode> = HashMap::new();
         let mut reads = 0usize;
@@ -1167,7 +1365,10 @@ impl ExtentTree {
         let mut cur = guest_offset;
 
         for bucket in first_bucket..=last_bucket {
-            let bucket_end = ((bucket + 1) * EXTENT_LEAF_SPAN).min(end);
+            let bucket_end = bucket
+                .saturating_add(1)
+                .saturating_mul(EXTENT_LEAF_SPAN)
+                .min(end);
             let leaf_runs =
                 fetch_bucket_cold(store, root_blob, bucket, &mut node_cache, &mut reads)?;
             if let Some(runs) = leaf_runs {
@@ -1192,27 +1393,7 @@ impl ExtentTree {
                     let ov_end = run.end().min(bucket_end);
                     let delta = cur - run.guest_offset;
                     let slice_len = ov_end - cur;
-                    let sliced_src = match run.source {
-                        ExtentSource::Zero => ExtentSource::Zero,
-                        ExtentSource::Blob {
-                            blob_id,
-                            blob_offset,
-                        } => ExtentSource::Blob {
-                            blob_id,
-                            blob_offset: blob_offset + delta as u32,
-                        },
-                        ExtentSource::Peer {
-                            worker_id,
-                            job_id,
-                            placement_epoch,
-                            src_offset,
-                        } => ExtentSource::Peer {
-                            worker_id,
-                            job_id,
-                            placement_epoch,
-                            src_offset: src_offset + delta,
-                        },
-                    };
+                    let sliced_src = slice_extent_source(run.source, delta)?;
                     push_coalesced(
                         &mut out,
                         ExtentRun {
@@ -1270,8 +1451,7 @@ impl ExtentTree {
         }
 
         if height == 0 {
-            let root_blob = if let Some(&(id, _)) = leaves.get(&0).map(|(id, _)| (id, ())).as_ref()
-            {
+            let root_blob = if let Some((id, _)) = leaves.get(&0) {
                 *id
             } else {
                 let empty_leaf = ExtentTreeNode::Leaf {
@@ -1398,14 +1578,57 @@ impl SnapshotManifest {
                 "SnapshotManifest fs_root cannot be zero".into(),
             ));
         }
+        validate_blob_id_tag(&self.fs_root, "snapshot_manifest.fs_root")?;
+        if let Some(base) = self.base_image {
+            if base.is_zero() {
+                return Err(BlobError::InvalidFormat(
+                    "SnapshotManifest base_image cannot be zero".into(),
+                ));
+            }
+            validate_blob_id_tag(&base, "snapshot_manifest.base_image")?;
+        }
+        if let Some(parent) = self.parent_snapshot {
+            if parent.is_zero() {
+                return Err(BlobError::InvalidFormat(
+                    "SnapshotManifest parent_snapshot cannot be zero".into(),
+                ));
+            }
+            validate_blob_id_tag(&parent, "snapshot_manifest.parent_snapshot")?;
+        }
         if self.parts.contains(SnapshotParts::MEMORY) != self.memory_tree_root.is_some() {
             return Err(BlobError::InvalidFormat(
                 "SnapshotManifest MEMORY flag must match memory_tree_root presence".into(),
             ));
         }
+        if let Some(mem) = self.memory_tree_root {
+            if mem.is_zero() {
+                return Err(BlobError::InvalidFormat(
+                    "SnapshotManifest memory_tree_root cannot be zero".into(),
+                ));
+            }
+            validate_blob_id_tag(&mem, "snapshot_manifest.memory_tree_root")?;
+            validate_page_aligned_len(self.memory_size)?;
+        } else if self.memory_size != 0 {
+            return Err(BlobError::InvalidFormat(
+                "SnapshotManifest memory_size must be 0 when MEMORY part is absent".into(),
+            ));
+        }
         if self.parts.contains(SnapshotParts::GPU) != self.gpu_tree_root.is_some() {
             return Err(BlobError::InvalidFormat(
                 "SnapshotManifest GPU flag must match gpu_tree_root presence".into(),
+            ));
+        }
+        if let Some(gpu) = self.gpu_tree_root {
+            if gpu.is_zero() {
+                return Err(BlobError::InvalidFormat(
+                    "SnapshotManifest gpu_tree_root cannot be zero".into(),
+                ));
+            }
+            validate_blob_id_tag(&gpu, "snapshot_manifest.gpu_tree_root")?;
+            validate_page_aligned_len(self.gpu_size)?;
+        } else if self.gpu_size != 0 {
+            return Err(BlobError::InvalidFormat(
+                "SnapshotManifest gpu_size must be 0 when GPU part is absent".into(),
             ));
         }
         if self.mode == SnapshotMode::Full && self.family_id.is_some() {
@@ -1527,7 +1750,14 @@ impl SnapshotManifest {
         let created_unix_ms = u64::from_le_bytes(p[20..28].try_into().expect("8 bytes"));
 
         let family_id = match p[28] {
-            0 => None,
+            0 => {
+                if p[29..37] != [0u8; 8] {
+                    return Err(BlobError::InvalidFormat(
+                        "SnapshotManifest non-zero padding for absent family_id".into(),
+                    ));
+                }
+                None
+            }
             1 => Some(FamilyId(u64::from_le_bytes(
                 p[29..37].try_into().expect("8 bytes"),
             ))),
@@ -1539,10 +1769,19 @@ impl SnapshotManifest {
             }
         };
         let parent_snapshot = match p[37] {
-            0 => None,
+            0 => {
+                if p[38..71] != [0u8; BlobId::WIRE_LEN] {
+                    return Err(BlobError::InvalidFormat(
+                        "SnapshotManifest non-zero padding for absent parent_snapshot".into(),
+                    ));
+                }
+                None
+            }
             1 => {
                 let raw: [u8; BlobId::WIRE_LEN] = p[38..71].try_into().expect("33 bytes");
-                Some(BlobId::from_bytes(raw))
+                let pid = BlobId::from_bytes(raw);
+                validate_blob_id_tag(&pid, "snapshot_manifest.parent_snapshot")?;
+                Some(pid)
             }
             other => {
                 return Err(BlobError::InvalidDiscriminant {
@@ -1553,22 +1792,31 @@ impl SnapshotManifest {
         };
 
         let mut c = 71usize;
-        let get_ref = |idx: u32| -> Result<BlobId, BlobError> {
-            env.refs.get(idx as usize).copied().ok_or_else(|| {
+        let mut used_refs = vec![false; env.refs.len()];
+        let mut get_ref = |idx: u32| -> Result<BlobId, BlobError> {
+            let id = *env.refs.get(idx as usize).ok_or_else(|| {
                 BlobError::InvalidFormat(format!("SnapshotManifest ref index {idx} out of bounds"))
-            })
+            })?;
+            used_refs[idx as usize] = true;
+            Ok(id)
         };
 
         let fs_idx = u32::from_le_bytes(p[c..c + 4].try_into().expect("4 bytes"));
         c += 4;
         let fs_root = get_ref(fs_idx)?;
 
-        let base_image = decode_opt_u32(p, &mut c)?.map(&get_ref).transpose()?;
-        let memory_tree_root = decode_opt_u32(p, &mut c)?.map(&get_ref).transpose()?;
+        let base_image = decode_opt_u32(p, &mut c)?.map(&mut get_ref).transpose()?;
+        let memory_tree_root = decode_opt_u32(p, &mut c)?.map(&mut get_ref).transpose()?;
         let memory_size = u64::from_le_bytes(p[c..c + 8].try_into().expect("8 bytes"));
         c += 8;
-        let gpu_tree_root = decode_opt_u32(p, &mut c)?.map(&get_ref).transpose()?;
+        let gpu_tree_root = decode_opt_u32(p, &mut c)?.map(&mut get_ref).transpose()?;
         let gpu_size = u64::from_le_bytes(p[c..c + 8].try_into().expect("8 bytes"));
+
+        if used_refs.iter().any(|&u| !u) {
+            return Err(BlobError::InvalidFormat(
+                "SnapshotManifest has unused entries in IndexEnvelope.refs".into(),
+            ));
+        }
 
         let manifest = Self {
             parts,
@@ -1673,9 +1921,15 @@ impl BlobStore for FamilyOverlayStore {
     }
 
     fn list(&self, class: Option<BlobClass>) -> Result<Vec<(BlobId, BlobMeta)>, BlobError> {
-        let mut out = self.family_store.list(class)?;
-        out.extend(self.shared_store.list(class)?);
-        Ok(out)
+        let mut merged: BTreeMap<BlobId, BlobMeta> = BTreeMap::new();
+        for (id, meta) in self.shared_store.list(class)? {
+            merged.insert(id, meta);
+        }
+        // Family arena shadows shared store if a blob exists in both.
+        for (id, meta) in self.family_store.list(class)? {
+            merged.insert(id, meta);
+        }
+        Ok(merged.into_iter().collect())
     }
 }
 
@@ -1773,10 +2027,10 @@ impl FamilyArenaStore {
     /// Delete an entire dead family arena by prefix with zero mark traversal and zero global
     /// root enumeration.
     pub fn delete_family_prefix(&self, family_id: FamilyId) -> Result<FamilyPurgeStats, BlobError> {
-        self.families
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&family_id);
+        // Hold the write lock across directory removal so concurrent `family_store(family_id)`
+        // cannot reopen the directory while it is being unlinked.
+        let mut guard = self.families.write().unwrap_or_else(|e| e.into_inner());
+        guard.remove(&family_id);
         let dir = self.family_dir(family_id);
         if !dir.exists() {
             return Ok(FamilyPurgeStats {
@@ -1806,6 +2060,12 @@ impl FamilyArenaStore {
         blob_cap: usize,
         preferred_hot_ranges: &[(u64, u64)],
     ) -> Result<CopyOutStats, BlobError> {
+        let cap = if blob_cap == 0 {
+            DEFAULT_BLOB_CAP
+        } else {
+            blob_cap
+        };
+        validate_blob_cap(cap)?;
         let fam = self.family_store(family_id)?;
         let overlay = FamilyOverlayStore::new(
             Arc::clone(&fam) as Arc<dyn BlobStore>,
@@ -1813,18 +2073,28 @@ impl FamilyArenaStore {
         );
         let manifest = SnapshotManifest::load_from(&overlay, snapshot_manifest_id)?;
 
-        // Ensure fs_root (and its reachable data blobs, if stored in family) exist in shared store.
-        let mut copied_blobs = 0usize;
-        copy_closure_to_shared(&fam, &self.shared, &manifest.fs_root, &mut copied_blobs)?;
+        // Ensure fs_root (and optional base_image) closures exist in shared store — fail closed!
+        let mut family_blobs_read = std::collections::HashSet::<BlobId>::new();
+        copy_closure_to_shared(
+            &fam,
+            &self.shared,
+            &manifest.fs_root,
+            &mut family_blobs_read,
+        )?;
+        if let Some(base_img) = manifest.base_image {
+            copy_closure_to_shared(&fam, &self.shared, &base_img, &mut family_blobs_read)?;
+        }
 
         let (full_mem_root, write_stats) = if let Some(mem_root) = manifest.memory_tree_root {
             let tree = ExtentTree::load(&overlay, mem_root, manifest.memory_size)?;
-            let raw_mem = tree.read_bytes(&overlay, 0, manifest.memory_size as usize)?;
-            let (full_tree, wstats) = ExtentTree::write_full(
+            let (full_tree, wstats) = rewrite_extent_tree_sparse(
+                &tree,
+                &fam,
+                &overlay,
                 self.shared.as_ref(),
-                &raw_mem,
-                blob_cap,
+                cap,
                 preferred_hot_ranges,
+                &mut family_blobs_read,
             )?;
             (Some(full_tree.root_blob()), wstats)
         } else {
@@ -1833,9 +2103,15 @@ impl FamilyArenaStore {
 
         let full_gpu_root = if let Some(gpu_root) = manifest.gpu_tree_root {
             let gtree = ExtentTree::load(&overlay, gpu_root, manifest.gpu_size)?;
-            let raw_gpu = gtree.read_bytes(&overlay, 0, manifest.gpu_size as usize)?;
-            let (full_gtree, _) =
-                ExtentTree::write_full(self.shared.as_ref(), &raw_gpu, blob_cap, &[])?;
+            let (full_gtree, _) = rewrite_extent_tree_sparse(
+                &gtree,
+                &fam,
+                &overlay,
+                self.shared.as_ref(),
+                cap,
+                &[],
+                &mut family_blobs_read,
+            )?;
             Some(full_gtree.root_blob())
         } else {
             None
@@ -1864,16 +2140,202 @@ impl FamilyArenaStore {
             full_manifest: full_manifest_id,
             memory_size: manifest.memory_size,
             write_stats,
-            blobs_read_from_family: copied_blobs,
+            blobs_read_from_family: family_blobs_read.len(),
         })
     }
+}
+
+/// Rewrite a sparse [`ExtentTree`] from `overlay` into fresh cap-sized blobs in `dst` without
+/// ever allocating a dense buffer sized to `tree.total_size()`.
+///
+/// Tracks every unique data blob read from `family` in `family_blobs_read`, and fails closed if
+/// any [`ExtentSource::Peer`] run is encountered.
+fn rewrite_extent_tree_sparse<S: BlobStore + ?Sized>(
+    tree: &ExtentTree,
+    family: &LocalDirStore,
+    overlay: &FamilyOverlayStore,
+    dst: &S,
+    cap: usize,
+    preferred_hot_ranges: &[(u64, u64)],
+    family_blobs_read: &mut std::collections::HashSet<BlobId>,
+) -> Result<(ExtentTree, ExtentWriteStats), BlobError> {
+    let total_size = tree.total_size();
+    let mut stats = ExtentWriteStats {
+        dirty_bytes_submitted: total_size,
+        ..ExtentWriteStats::default()
+    };
+    let mut raw_runs: Vec<ExtentRun> = Vec::new();
+    let mut seen_blobs: HashMap<BlobId, u64> = HashMap::new();
+    let mut written_pages: std::collections::HashSet<u64> = std::collections::HashSet::new();
+
+    // Helper to read a sub-slice from an ExtentTree run while tracking family blob reads.
+    let mut read_run_bytes = |run: &ExtentRun| -> Result<Vec<u8>, BlobError> {
+        match run.source {
+            ExtentSource::Zero => Ok(vec![0u8; run.len as usize]),
+            ExtentSource::Blob {
+                blob_id,
+                blob_offset,
+            } => {
+                if !family_blobs_read.contains(&blob_id) && family.head(&blob_id)?.is_some() {
+                    family_blobs_read.insert(blob_id);
+                }
+                overlay.get_range(&blob_id, u64::from(blob_offset), run.len as usize)
+            }
+            ExtentSource::Peer {
+                worker_id,
+                job_id,
+                placement_epoch,
+                ..
+            } => Err(BlobError::InvalidFormat(format!(
+                "cannot copy_out_to_full across ExtentSource::Peer run (worker={worker_id}, job={job_id:?}, epoch={})",
+                placement_epoch.0
+            ))),
+        }
+    };
+
+    // 1. Pack non-zero hot ranges contiguously first if requested.
+    if !preferred_hot_ranges.is_empty() {
+        let mut hot_segments: Vec<(u64, Vec<u8>)> = Vec::new();
+        for &(off, len) in preferred_hot_ranges {
+            if len == 0 || off >= total_size {
+                continue;
+            }
+            let start = (off / EXTENT_PAGE_SIZE) * EXTENT_PAGE_SIZE;
+            let end = off
+                .saturating_add(len)
+                .div_ceil(EXTENT_PAGE_SIZE)
+                .saturating_mul(EXTENT_PAGE_SIZE)
+                .min(total_size);
+            if end <= start {
+                continue;
+            }
+            for run in tree.resolve_range(start, end - start)? {
+                if run.source == ExtentSource::Zero {
+                    continue;
+                }
+                let bytes = read_run_bytes(&run)?;
+                let mut rel = 0usize;
+                while rel < bytes.len() {
+                    let page_off = run.guest_offset + rel as u64;
+                    let page = &bytes[rel..rel + EXTENT_PAGE_SIZE as usize];
+                    if !is_all_zero(page) && written_pages.insert(page_off) {
+                        if let Some(last) = hot_segments.last_mut()
+                            && last.0 + last.1.len() as u64 == page_off
+                            && last.1.len() + EXTENT_PAGE_SIZE as usize <= cap
+                        {
+                            last.1.extend_from_slice(page);
+                        } else {
+                            hot_segments.push((page_off, page.to_vec()));
+                        }
+                    }
+                    rel += EXTENT_PAGE_SIZE as usize;
+                }
+            }
+        }
+        if !hot_segments.is_empty() {
+            let mut packer = ExtentPacker::new(dst, cap)?;
+            for (_, data) in &hot_segments {
+                packer.push(data)?;
+            }
+            let packed = packer.finish()?;
+            for ((off, _), slices) in hot_segments.into_iter().zip(packed) {
+                let mut cur = off;
+                for s in slices {
+                    let blob_end = u64::from(s.offset) + u64::from(s.len);
+                    seen_blobs
+                        .entry(s.blob_id)
+                        .and_modify(|m| *m = (*m).max(blob_end))
+                        .or_insert(blob_end);
+                    raw_runs.push(ExtentRun {
+                        guest_offset: cur,
+                        len: u64::from(s.len),
+                        source: ExtentSource::Blob {
+                            blob_id: s.blob_id,
+                            blob_offset: s.offset,
+                        },
+                    });
+                    cur += u64::from(s.len);
+                }
+            }
+        }
+    }
+
+    // 2. Stream remaining non-zero runs in cap-sized chunks so even huge sparse trees use O(cap) RAM.
+    let mut packer = ExtentPacker::new(dst, cap)?;
+    let mut pending_offsets: Vec<(u64, u64)> = Vec::new();
+    for run in tree.all_runs() {
+        if run.source == ExtentSource::Zero {
+            continue;
+        }
+        // Process each run in at most `cap`-sized pieces.
+        let mut r_off = 0u64;
+        while r_off < run.len {
+            let piece_len = (run.len - r_off).min(cap as u64);
+            let sub_src = slice_extent_source(run.source, r_off)?;
+            let sub_run = ExtentRun {
+                guest_offset: run.guest_offset + r_off,
+                len: piece_len,
+                source: sub_src,
+            };
+            let bytes = read_run_bytes(&sub_run)?;
+            let mut rel = 0usize;
+            while rel < bytes.len() {
+                let page_off = sub_run.guest_offset + rel as u64;
+                let page = &bytes[rel..rel + EXTENT_PAGE_SIZE as usize];
+                if !is_all_zero(page) && written_pages.insert(page_off) {
+                    packer.push(page)?;
+                    pending_offsets.push((page_off, EXTENT_PAGE_SIZE));
+                }
+                rel += EXTENT_PAGE_SIZE as usize;
+            }
+            r_off += piece_len;
+        }
+    }
+    if !pending_offsets.is_empty() {
+        let packed = packer.finish()?;
+        for ((off, _), slices) in pending_offsets.into_iter().zip(packed) {
+            let mut cur = off;
+            for s in slices {
+                let blob_end = u64::from(s.offset) + u64::from(s.len);
+                seen_blobs
+                    .entry(s.blob_id)
+                    .and_modify(|m| *m = (*m).max(blob_end))
+                    .or_insert(blob_end);
+                raw_runs.push(ExtentRun {
+                    guest_offset: cur,
+                    len: u64::from(s.len),
+                    source: ExtentSource::Blob {
+                        blob_id: s.blob_id,
+                        blob_offset: s.offset,
+                    },
+                });
+                cur += u64::from(s.len);
+            }
+        }
+    }
+
+    stats.data_blobs_written = seen_blobs.len();
+    stats.data_bytes_written = seen_blobs.values().sum();
+    raw_runs.sort_by_key(|r| r.guest_offset);
+    let bucketed = split_runs_into_buckets(&raw_runs);
+    let height = required_height(total_size);
+    let new_tree = ExtentTree::persist_from_buckets(
+        dst,
+        total_size,
+        height,
+        BTreeMap::new(),
+        BTreeMap::new(),
+        bucketed,
+        &mut stats,
+    )?;
+    Ok((new_tree, stats))
 }
 
 fn copy_closure_to_shared(
     family: &LocalDirStore,
     shared: &LocalDirStore,
     root: &BlobId,
-    copied: &mut usize,
+    family_blobs_read: &mut std::collections::HashSet<BlobId>,
 ) -> Result<(), BlobError> {
     let mut stack = vec![*root];
     let mut seen = std::collections::HashSet::new();
@@ -1884,17 +2346,16 @@ fn copy_closure_to_shared(
         if shared.head(&id)?.is_some() {
             continue;
         }
-        if let Ok(bytes) = family.get(&id) {
-            if id.tag.class() == BlobClass::Index
-                && let Ok((_, refs)) = IndexEnvelope::parse_refs(&bytes)
-            {
-                for child in refs {
-                    stack.push(child);
-                }
+        // Fail closed: if the blob is not in `shared`, it MUST be readable and valid in `family`.
+        let bytes = family.get(&id)?;
+        family_blobs_read.insert(id);
+        if id.tag.class() == BlobClass::Index {
+            let (_, refs) = IndexEnvelope::parse_refs(&bytes)?;
+            for child in refs {
+                stack.push(child);
             }
-            shared.put(&id, &bytes)?;
-            *copied += 1;
         }
+        shared.put(&id, &bytes)?;
     }
     Ok(())
 }
@@ -1934,6 +2395,62 @@ fn validate_page_aligned_len(val: u64) -> Result<(), BlobError> {
     Ok(())
 }
 
+fn validate_blob_cap(cap: usize) -> Result<(), BlobError> {
+    if cap < EXTENT_PAGE_SIZE as usize
+        || !cap.is_multiple_of(EXTENT_PAGE_SIZE as usize)
+        || u32::try_from(cap).is_err()
+    {
+        return Err(BlobError::InvalidFormat(format!(
+            "blob_cap {cap} must be a non-zero multiple of {EXTENT_PAGE_SIZE} fitting in u32"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_blob_id_tag(id: &BlobId, field: &str) -> Result<(), BlobError> {
+    id.tag
+        .algorithm()
+        .map_err(|e| BlobError::InvalidFormat(format!("{field} invalid BlobTag: {e}")))?;
+    Ok(())
+}
+
+fn slice_extent_source(source: ExtentSource, delta: u64) -> Result<ExtentSource, BlobError> {
+    match source {
+        ExtentSource::Zero => Ok(ExtentSource::Zero),
+        ExtentSource::Blob {
+            blob_id,
+            blob_offset,
+        } => {
+            let delta_u32 = u32::try_from(delta).map_err(|_| {
+                BlobError::InvalidFormat(format!("extent blob slice delta {delta} overflows u32"))
+            })?;
+            let new_off = blob_offset.checked_add(delta_u32).ok_or_else(|| {
+                BlobError::InvalidFormat("extent blob_offset + delta overflows u32".into())
+            })?;
+            Ok(ExtentSource::Blob {
+                blob_id,
+                blob_offset: new_off,
+            })
+        }
+        ExtentSource::Peer {
+            worker_id,
+            job_id,
+            placement_epoch,
+            src_offset,
+        } => {
+            let new_off = src_offset.checked_add(delta).ok_or_else(|| {
+                BlobError::InvalidFormat("extent peer src_offset + delta overflows u64".into())
+            })?;
+            Ok(ExtentSource::Peer {
+                worker_id,
+                job_id,
+                placement_epoch,
+                src_offset: new_off,
+            })
+        }
+    }
+}
+
 fn is_all_zero(bytes: &[u8]) -> bool {
     bytes.iter().all(|&b| b == 0)
 }
@@ -1968,31 +2485,14 @@ fn split_runs_to_leaf_boundaries(runs: &[ExtentRun]) -> Vec<ExtentRun> {
         let mut cur = run.guest_offset;
         let end = run.end();
         while cur < end {
-            let bucket_end = ((cur / EXTENT_LEAF_SPAN) + 1) * EXTENT_LEAF_SPAN;
+            let bucket_end = (cur / EXTENT_LEAF_SPAN)
+                .saturating_add(1)
+                .saturating_mul(EXTENT_LEAF_SPAN);
             let piece_end = end.min(bucket_end);
             let delta = cur - run.guest_offset;
             let len = piece_end - cur;
-            let source = match run.source {
-                ExtentSource::Zero => ExtentSource::Zero,
-                ExtentSource::Blob {
-                    blob_id,
-                    blob_offset,
-                } => ExtentSource::Blob {
-                    blob_id,
-                    blob_offset: blob_offset + delta as u32,
-                },
-                ExtentSource::Peer {
-                    worker_id,
-                    job_id,
-                    placement_epoch,
-                    src_offset,
-                } => ExtentSource::Peer {
-                    worker_id,
-                    job_id,
-                    placement_epoch,
-                    src_offset: src_offset + delta,
-                },
-            };
+            let source = slice_extent_source(run.source, delta)
+                .expect("validated ExtentRun slice offset must not overflow");
             out.push(ExtentRun {
                 guest_offset: cur,
                 len,
@@ -2054,41 +2554,44 @@ fn expand_run_into_pages(run: &ExtentRun, pages: &mut BTreeMap<u64, ExtentSource
     let mut delta = 0u64;
     while delta < run.len {
         let off = run.guest_offset + delta;
-        let src = match run.source {
-            ExtentSource::Zero => ExtentSource::Zero,
-            ExtentSource::Blob {
-                blob_id,
-                blob_offset,
-            } => ExtentSource::Blob {
-                blob_id,
-                blob_offset: blob_offset + delta as u32,
-            },
-            ExtentSource::Peer {
-                worker_id,
-                job_id,
-                placement_epoch,
-                src_offset,
-            } => ExtentSource::Peer {
-                worker_id,
-                job_id,
-                placement_epoch,
-                src_offset: src_offset + delta,
-            },
-        };
+        let src = slice_extent_source(run.source, delta)
+            .expect("validated ExtentRun page offset must not overflow");
         pages.insert(off, src);
         delta += EXTENT_PAGE_SIZE;
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn load_node_recursive<S: BlobStore + ?Sized>(
     store: &S,
     node_id: BlobId,
     node: ExtentTreeNode,
+    expected_level: u8,
+    expected_base_bucket: u64,
+    total_size: u64,
     leaves: &mut BTreeMap<u64, (BlobId, Vec<ExtentRun>)>,
     internals: &mut BTreeMap<(u8, u64), BlobId>,
 ) -> Result<(), BlobError> {
     match node {
         ExtentTreeNode::Leaf { bucket_index, runs } => {
+            if expected_level != 0 {
+                return Err(BlobError::InvalidFormat(format!(
+                    "expected internal ExtentTreeNode at level {expected_level}, got Leaf"
+                )));
+            }
+            if bucket_index != expected_base_bucket {
+                return Err(BlobError::InvalidFormat(format!(
+                    "ExtentTreeNode leaf bucket_index {bucket_index} != expected {expected_base_bucket}"
+                )));
+            }
+            if let Some(last) = runs.last()
+                && last.end() > total_size
+            {
+                return Err(BlobError::InvalidFormat(format!(
+                    "ExtentTreeNode leaf run end {} exceeds tree total_size {total_size}",
+                    last.end()
+                )));
+            }
             if !runs.is_empty() {
                 leaves.insert(bucket_index, (node_id, runs));
             }
@@ -2098,10 +2601,42 @@ fn load_node_recursive<S: BlobStore + ?Sized>(
             base_bucket,
             children,
         } => {
+            if expected_level == 0 || level != expected_level {
+                return Err(BlobError::InvalidFormat(format!(
+                    "ExtentTreeNode level {level} != expected {expected_level}"
+                )));
+            }
+            if base_bucket != expected_base_bucket {
+                return Err(BlobError::InvalidFormat(format!(
+                    "ExtentTreeNode base_bucket {base_bucket} != expected {expected_base_bucket}"
+                )));
+            }
             internals.insert((level, base_bucket), node_id);
-            for (_, child_id) in children {
+            let fanout = EXTENT_INTERNAL_FANOUT as u64;
+            let child_span = fanout.checked_pow(u32::from(level - 1)).ok_or_else(|| {
+                BlobError::InvalidFormat(format!(
+                    "ExtentTreeNode child_span overflow at level {level}"
+                ))
+            })?;
+            for (slot, child_id) in children {
+                let child_base = base_bucket
+                    .checked_add(u64::from(slot).checked_mul(child_span).ok_or_else(|| {
+                        BlobError::InvalidFormat("ExtentTreeNode child bucket overflow".into())
+                    })?)
+                    .ok_or_else(|| {
+                        BlobError::InvalidFormat("ExtentTreeNode child bucket overflow".into())
+                    })?;
                 let child_node = ExtentTreeNode::from_envelope(&store.get_index(&child_id)?)?;
-                load_node_recursive(store, child_id, child_node, leaves, internals)?;
+                load_node_recursive(
+                    store,
+                    child_id,
+                    child_node,
+                    level - 1,
+                    child_base,
+                    total_size,
+                    leaves,
+                    internals,
+                )?;
             }
         }
     }
@@ -2116,7 +2651,10 @@ fn fetch_bucket_cold<S: BlobStore + ?Sized>(
     reads: &mut usize,
 ) -> Result<Option<Vec<ExtentRun>>, BlobError> {
     let mut cur_id = root_blob;
-    loop {
+    let mut expected_level: Option<u8> = None;
+    let mut expected_base: u64 = 0;
+
+    for _hop in 0..=(EXTENT_MAX_HEIGHT as usize) {
         let node = if let Some(cached) = cache.get(&cur_id) {
             cached.clone()
         } else {
@@ -2128,6 +2666,18 @@ fn fetch_bucket_cold<S: BlobStore + ?Sized>(
 
         match node {
             ExtentTreeNode::Leaf { bucket_index, runs } => {
+                if let Some(exp_lvl) = expected_level
+                    && exp_lvl != 0
+                {
+                    return Err(BlobError::InvalidFormat(format!(
+                        "cold ExtentTree walk expected internal level {exp_lvl}, got Leaf"
+                    )));
+                }
+                if bucket_index != expected_base {
+                    return Err(BlobError::InvalidFormat(format!(
+                        "cold ExtentTree leaf bucket_index {bucket_index} != expected {expected_base}"
+                    )));
+                }
                 if bucket_index == bucket {
                     return Ok(Some(runs));
                 }
@@ -2138,8 +2688,28 @@ fn fetch_bucket_cold<S: BlobStore + ?Sized>(
                 base_bucket,
                 children,
             } => {
+                if let Some(exp_lvl) = expected_level {
+                    if level != exp_lvl {
+                        return Err(BlobError::InvalidFormat(format!(
+                            "cold ExtentTree internal level {level} != expected {exp_lvl}"
+                        )));
+                    }
+                } else if level == 0 || level > EXTENT_MAX_HEIGHT {
+                    return Err(BlobError::InvalidFormat(format!(
+                        "cold ExtentTree root level {level} outside 1..={EXTENT_MAX_HEIGHT}"
+                    )));
+                }
+                if base_bucket != expected_base {
+                    return Err(BlobError::InvalidFormat(format!(
+                        "cold ExtentTree internal base_bucket {base_bucket} != expected {expected_base}"
+                    )));
+                }
                 let fanout = EXTENT_INTERNAL_FANOUT as u64;
-                let child_span = fanout.pow(u32::from(level - 1));
+                let child_span = fanout.checked_pow(u32::from(level - 1)).ok_or_else(|| {
+                    BlobError::InvalidFormat(format!(
+                        "cold ExtentTree child_span overflow at level {level}"
+                    ))
+                })?;
                 if bucket < base_bucket {
                     return Ok(None);
                 }
@@ -2149,12 +2719,20 @@ fn fetch_bucket_cold<S: BlobStore + ?Sized>(
                 }
                 let slot = slot_u64 as u8;
                 match children.binary_search_by_key(&slot, |&(s, _)| s) {
-                    Ok(idx) => cur_id = children[idx].1,
+                    Ok(idx) => {
+                        cur_id = children[idx].1;
+                        expected_level = Some(level - 1);
+                        expected_base = base_bucket + u64::from(slot) * child_span;
+                    }
                     Err(_) => return Ok(None),
                 }
             }
         }
     }
+
+    Err(BlobError::InvalidFormat(
+        "cold ExtentTree traversal exceeded maximum tree height (possible cycle)".into(),
+    ))
 }
 
 fn encode_opt_u32(out: &mut Vec<u8>, val: Option<u32>) {
@@ -2175,7 +2753,14 @@ fn decode_opt_u32(p: &[u8], cursor: &mut usize) -> Result<Option<u32>, BlobError
     let val = u32::from_le_bytes(p[*cursor + 1..*cursor + 5].try_into().expect("4 bytes"));
     *cursor += 5;
     match flag {
-        0 => Ok(None),
+        0 => {
+            if val != 0 {
+                return Err(BlobError::InvalidFormat(format!(
+                    "SnapshotManifest non-zero padding {val} for absent opt_ref"
+                )));
+            }
+            Ok(None)
+        }
         1 => Ok(Some(val)),
         other => Err(BlobError::InvalidDiscriminant {
             field: "snapshot_manifest.opt_ref",

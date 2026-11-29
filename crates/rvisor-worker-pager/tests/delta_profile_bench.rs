@@ -291,6 +291,86 @@ fn blob_profile_survives_repack_inherits_to_child_and_isolates_tenants() {
             &mem[r.offset as usize..(r.offset + r.len) as usize]
         );
     }
+
+    // Hardening checks: validate_for, merge_refinement ordering + workload mismatch, OOB skip,
+    // overlapping range dedupe, and malformed RVBP/RVHS rejection.
+    loaded_hint
+        .validate_for(delta_tree.root_blob(), 10, mem.len() as u64)
+        .unwrap();
+    assert!(
+        loaded_hint
+            .validate_for(delta_tree.root_blob(), 99, mem.len() as u64)
+            .is_err(),
+        "validate_for must reject cross-tenant access"
+    );
+    assert!(
+        loaded_hint
+            .validate_for(repacked_tree.root_blob(), 10, mem.len() as u64)
+            .is_err(),
+        "validate_for must reject mismatched target_snapshot"
+    );
+    assert!(
+        loaded_hint
+            .validate_for(delta_tree.root_blob(), 10, 4096)
+            .is_err(),
+        "validate_for must reject mapping beyond memory_size"
+    );
+
+    // merge_refinement puts intersection ranges FIRST in newer's order, and rejects mismatched workload.
+    let mut rec2 = BlobProfileRecorder::new(
+        BlobProfileKey::new(delta_tree.root_blob(), "fn:predict", 10),
+        ProfileTrigger::FunctionBootToServed,
+    );
+    rec2.record_memory(512 * 1024, 16 * 1024); // newly discovered
+    rec2.record_memory(640 * 1024, 16 * 1024); // intersection with original profile!
+    let newer = rec2.finish();
+    let mut refined = profile.clone();
+    refined.merge_refinement(&newer, 64).unwrap();
+    assert_eq!(
+        refined.ranges[0].offset,
+        640 * 1024,
+        "intersection range must come first in merge_refinement"
+    );
+    assert_eq!(refined.ranges[1].offset, 512 * 1024);
+
+    let wrong_workload = BlobProfileRecorder::new(
+        BlobProfileKey::new(delta_tree.root_blob(), "fn:other", 10),
+        ProfileTrigger::FunctionBootToServed,
+    )
+    .finish();
+    assert!(refined.merge_refinement(&wrong_workload, 64).is_err());
+
+    // Overlapping profile ranges in HotSetHintIndex::build_and_store must not duplicate bytes.
+    let mut ov_rec = BlobProfileRecorder::new(
+        BlobProfileKey::new(delta_tree.root_blob(), "fn:overlap", 10),
+        ProfileTrigger::FunctionBootToServed,
+    );
+    ov_rec.record_memory(0, 8192);
+    ov_rec.record_memory(4096, 8192); // overlaps [4096..8192), only [8192..12288) should be appended!
+    let ov_prof = ov_rec.finish();
+    let (_, ov_hint) = HotSetHintIndex::build_and_store(
+        store.as_ref(),
+        store.as_ref(),
+        delta_tree.root_blob(),
+        &delta_tree,
+        &ov_prof,
+        64 * 1024,
+    )
+    .unwrap();
+    assert_eq!(
+        ov_hint.total_hint_bytes, 12288,
+        "overlapping intervals must be deduplicated without duplicating bytes"
+    );
+
+    // Malformed HotSetHintIndex claiming huge total_hint_bytes must fail before allocating!
+    let mut forged = loaded_hint.clone();
+    forged.total_hint_bytes = u32::MAX;
+    assert!(
+        forged
+            .materialize_from_cache(&worker2_cache, JobId::new(1, 3))
+            .is_err(),
+        "materialize_from_cache must fail on total_hint_bytes mismatch before allocating"
+    );
 }
 
 #[test]
@@ -697,17 +777,19 @@ fn bench_2_restore_depth_1_10_100_vs_full_and_blob_profile() {
                         last_reqs = r1 - r0;
                         last_bytes = mat.values().map(|v| v.len() as u64).sum();
                     } else if use_prefetch {
+                        // Pre-spawn pool outside timing so warm-cache runs reflect prefetch+fault
+                        // cost rather than OS thread spawn/teardown overhead.
+                        let pool = PrefetchPool::spawn(Arc::clone(&cache), 8).unwrap();
                         let r0 = reads.load(Ordering::Relaxed);
                         let t0 = Instant::now();
-                        let pool = PrefetchPool::spawn(Arc::clone(&cache), 8).unwrap();
                         let pf = profile.resolve_memory_prefetch(tree, None).unwrap();
                         pool.enqueue(pf);
                         pool.wait_idle();
                         let (_, _, bytes) =
                             fault_working_set_via_cache(&cache, jid, tree, &working_set, &reads);
                         let dt = t0.elapsed().as_secs_f64() * 1000.0;
-                        pool.shutdown();
                         let r1 = reads.load(Ordering::Relaxed);
+                        pool.shutdown();
                         times.push(dt);
                         last_reqs = r1 - r0;
                         last_bytes = bytes;
@@ -755,7 +837,6 @@ fn bench_3_and_4_cross_worker_function_profile_and_copy_out() {
         32usize
     };
 
-    let tmp = TempDir::new("b3");
     let mock_s3 = MockS3Server::start_with_bucket("fn", false).unwrap();
     let s3_setup = S3Store::with_transport(
         S3Config::new(
@@ -822,7 +903,8 @@ fn bench_3_and_4_cross_worker_function_profile_and_copy_out() {
     )
     .unwrap();
 
-    // Worker 2 (brand-new cold host!) launches instance #2 under three modes:
+    // Worker 2 (brand-new cold host!) launches instance #2 under three modes, fetching BOTH
+    // metadata (BlobProfile / HotSetHintIndex) AND data through Worker 2's 2ms RTT counted S3 client:
     // (a) No profile (serial demand faults on cold Worker 2)
     // (b) Worker 1's BlobProfile (8-worker parallel prefetch on cold Worker 2)
     // (c) Worker 1's HotSetHintIndex (single contiguous hot-set blob on cold Worker 2)
@@ -858,6 +940,7 @@ fn bench_3_and_4_cross_worker_function_profile_and_copy_out() {
             )
             .unwrap();
             let (counting, reads) = CountingPagerStore::new(s3_w2);
+            let counting_arc = Arc::new(counting);
             let cache = Arc::new(
                 PagerCache::open(
                     CacheConfig {
@@ -868,10 +951,15 @@ fn bench_3_and_4_cross_worker_function_profile_and_copy_out() {
                         boot_id_override: None,
                         lazy_verify_failure_hook: None,
                     },
-                    Arc::new(counting),
+                    Arc::clone(&counting_arc) as Arc<dyn PagerBlobStore>,
                 )
                 .unwrap(),
             );
+            let pool = if mode == "BlobProfile (8x prefetch)" {
+                Some(PrefetchPool::spawn(Arc::clone(&cache), 8).unwrap())
+            } else {
+                None
+            };
 
             let r0 = reads.load(Ordering::Relaxed);
             let t0 = Instant::now();
@@ -886,13 +974,14 @@ fn bench_3_and_4_cross_worker_function_profile_and_copy_out() {
                     );
                 }
                 "BlobProfile (8x prefetch)" => {
-                    let loaded_prof = BlobProfile::load_from(&s3_setup, &profile_id).unwrap();
+                    let loaded_prof =
+                        BlobProfile::load_from(counting_arc.as_ref(), &profile_id).unwrap();
                     let pf = loaded_prof
                         .resolve_memory_prefetch(&img_tree, None)
                         .unwrap();
-                    let pool = PrefetchPool::spawn(Arc::clone(&cache), 8).unwrap();
-                    pool.enqueue(pf);
-                    pool.wait_idle();
+                    let p = pool.as_ref().unwrap();
+                    p.enqueue(pf);
+                    p.wait_idle();
                     let _ = fault_working_set_via_cache(
                         &cache,
                         JobId::new(1, 201),
@@ -900,10 +989,13 @@ fn bench_3_and_4_cross_worker_function_profile_and_copy_out() {
                         &working_set,
                         &reads,
                     );
-                    pool.shutdown();
                 }
                 _ => {
-                    let loaded_hint = HotSetHintIndex::load_from(&s3_setup, &hint_id).unwrap();
+                    let loaded_hint =
+                        HotSetHintIndex::load_from(counting_arc.as_ref(), &hint_id).unwrap();
+                    loaded_hint
+                        .validate_for(img_tree.root_blob(), 42, img_tree.total_size())
+                        .unwrap();
                     let _ = loaded_hint
                         .materialize_from_cache(&cache, JobId::new(1, 202))
                         .unwrap();
@@ -911,6 +1003,9 @@ fn bench_3_and_4_cross_worker_function_profile_and_copy_out() {
             }
             times.push(t0.elapsed().as_secs_f64() * 1000.0);
             last_reqs = reads.load(Ordering::Relaxed) - r0;
+            if let Some(p) = pool {
+                p.shutdown();
+            }
         }
         let (min_ms, med_ms, max_ms) = median_f64(times);
         println!(
@@ -930,14 +1025,17 @@ fn bench_3_and_4_cross_worker_function_profile_and_copy_out() {
     } else {
         &[16, 64]
     };
+    let hot: Vec<(u64, u64)> = (0..32).map(|i| (i * 256 * 1024, 64 * 1024)).collect();
     for &sz_mib in copy_sizes {
         let mut times_plain = Vec::new();
         let mut times_prof = Vec::new();
         let mut out_blobs = 0usize;
         let mut out_bytes = 0u64;
 
-        for _ in 0..runs {
-            let ctmp = TempDir::new("copyout");
+        // Isolate `plain` and `profile-layout` into separate fresh arenas per run so neither
+        // warms the other's shared store or host dentry cache.
+        let build_arena_snapshot = |label: &str| -> (TempDir, FamilyArenaStore, FamilyId, BlobId) {
+            let ctmp = TempDir::new(label);
             let arena = FamilyArenaStore::open(ctmp.path().join("arena")).unwrap();
             let fid = FamilyId::new(11);
             let overlay = arena.overlay_store(fid).unwrap();
@@ -947,7 +1045,6 @@ fn bench_3_and_4_cross_worker_function_profile_and_copy_out() {
             fill_pseudo(&mut mem, 444 + sz_mib as u64);
             let (mut tree, _) =
                 ExtentTree::write_full(shared.as_ref(), &mem, DEFAULT_BLOB_CAP, &[]).unwrap();
-            // Stack 20 deltas in family `fid`.
             for s in 1u64..=20 {
                 let off = (s * 128 * 1024) as usize % (mem.len() - 64 * 1024);
                 let mut patch = vec![0u8; 64 * 1024];
@@ -987,21 +1084,28 @@ fn bench_3_and_4_cross_worker_function_profile_and_copy_out() {
                 created_unix_ms: 1000,
             };
             let (mid, _) = m.store_to(overlay.as_ref()).unwrap();
+            (ctmp, arena, fid, mid)
+        };
 
-            let t0 = Instant::now();
-            let st1 = arena
-                .copy_out_to_full(fid, &mid, DEFAULT_BLOB_CAP, &[])
-                .unwrap();
-            times_plain.push(t0.elapsed().as_secs_f64() * 1000.0);
-            out_blobs = st1.write_stats.data_blobs_written;
-            out_bytes = st1.write_stats.total_bytes_written();
-
-            let hot: Vec<(u64, u64)> = (0..32).map(|i| (i * 256 * 1024, 64 * 1024)).collect();
-            let t1 = Instant::now();
-            let _ = arena
-                .copy_out_to_full(fid, &mid, DEFAULT_BLOB_CAP, &hot)
-                .unwrap();
-            times_prof.push(t1.elapsed().as_secs_f64() * 1000.0);
+        for _ in 0..runs {
+            {
+                let (_ctmp, arena, fid, mid) = build_arena_snapshot("copyout-plain");
+                let t0 = Instant::now();
+                let st1 = arena
+                    .copy_out_to_full(fid, &mid, DEFAULT_BLOB_CAP, &[])
+                    .unwrap();
+                times_plain.push(t0.elapsed().as_secs_f64() * 1000.0);
+                out_blobs = st1.write_stats.data_blobs_written;
+                out_bytes = st1.write_stats.total_bytes_written();
+            }
+            {
+                let (_ctmp, arena, fid, mid) = build_arena_snapshot("copyout-prof");
+                let t1 = Instant::now();
+                let _ = arena
+                    .copy_out_to_full(fid, &mid, DEFAULT_BLOB_CAP, &hot)
+                    .unwrap();
+                times_prof.push(t1.elapsed().as_secs_f64() * 1000.0);
+            }
         }
         let (pmin, pmed, pmax) = median_f64(times_plain);
         let (hmin, hmed, hmax) = median_f64(times_prof);
@@ -1019,5 +1123,4 @@ fn bench_3_and_4_cross_worker_function_profile_and_copy_out() {
             out_bytes as f64 / (1024.0 * 1024.0)
         );
     }
-    let _ = tmp;
 }
