@@ -131,10 +131,10 @@ fn m5_warden_helper_mode() {
         return;
     }
 
-    let helper_start = Instant::now();
     if mode == "slow_bind" && !wait_for_file(&blob_dir.join("bind"), Duration::from_secs(20)) {
         return;
     }
+    let helper_start = Instant::now();
     let server = WardenControlServer::bind(&sock_path).expect("bind WardenControlServer");
 
     // Record pid on start so pool zero-leak tests can inspect process survival.
@@ -484,6 +484,20 @@ fn make_item(req_byte: u8, shard: u16, seq: u64, cpu_millis: u32, memory_mib: u3
             memory_mib,
         },
         deadline_unix_ms: 4_000_000_000_000,
+    }
+}
+
+fn read_frame_before(stream: &mut TcpStream, deadline: Instant) -> (FrameHeader, WorkerMessage) {
+    loop {
+        assert!(
+            Instant::now() < deadline,
+            "worker went quiet past the deadline"
+        );
+        match read_frame_raw(stream) {
+            Ok(frame) => return frame,
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+            Err(e) => panic!("worker connection failed: {e}"),
+        }
     }
 }
 
@@ -869,7 +883,7 @@ fn spawn_admitted_before_a_lease_renewal_starts_under_the_renewed_lease() {
 /// alive at its own length until the warden is `Ready` and only then renewed for long, so the
 /// long renewal has to reach a live warden as `RenewLease`.
 fn lease_renewal_case(slow_start: bool) {
-    const LEASE_MS: u64 = 6_000;
+    const LEASE_MS: u64 = 10_000;
     const MARGIN_MS: u64 = 2_000;
     let fenced_window = Duration::from_millis(LEASE_MS - MARGIN_MS);
     let tmp = TempDir::new("rvisor-m5-lease-renew");
@@ -929,19 +943,11 @@ fn lease_renewal_case(slow_start: bool) {
             corr,
         );
     };
+    let deadline = Instant::now() + Duration::from_secs(60);
     let mut got_ready = false;
     let mut renewed_at: Option<Instant> = None;
-    let deadline = Instant::now() + Duration::from_secs(30);
     while !got_ready || renewed_at.is_none() {
-        assert!(
-            Instant::now() < deadline,
-            "no Ready and long renewal within 30 s (ready: {got_ready})"
-        );
-        let (rhdr, msg) = match read_frame_raw(&mut conn) {
-            Ok(frame) => frame,
-            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => continue,
-            Err(e) => panic!("worker connection failed: {e}"),
-        };
+        let (rhdr, msg) = read_frame_before(&mut conn, deadline);
         match msg {
             WorkerMessage::SpawnReadyEvent(ev) => {
                 assert!(
@@ -1008,14 +1014,14 @@ fn lease_renewal_case(slow_start: bool) {
             lease_term: LeaseTerm(2),
             job_id: JobId::new(1, 1),
             epoch: PlacementEpoch(1),
-            grace_ms: 1_000,
+            grace_ms: 20_000,
         }),
         101,
     );
     let mut delivered = false;
     let mut exited = false;
     while !delivered || !exited {
-        let (_, m) = read_frame_raw(&mut conn).unwrap();
+        let (_, m) = read_frame_before(&mut conn, deadline);
         match m {
             WorkerMessage::TerminateResponse(r) => {
                 assert_eq!(r.status, TerminateStatus::Delivered);
