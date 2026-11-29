@@ -637,9 +637,11 @@ impl NetStack {
         false
     }
 
-    /// Deliver queued loopback frames into RX (bounded depth to prevent infinite loops).
+    /// Deliver queued loopback frames into RX until the queue is empty: nothing else drains it,
+    /// so a frame left behind waits for the next call that loops a frame of its own. The bound
+    /// only stops a frame storm; answers to answers end (TCP does not ACK an ACK).
     fn deliver_loopback(&self, now_us: u64, actions: &mut DeferredActions) {
-        for _ in 0..64 {
+        for _ in 0..(1 << 16) {
             let next = self.lo_queue.lock().unwrap().pop_front();
             let Some(lo_frame) = next else {
                 break;
