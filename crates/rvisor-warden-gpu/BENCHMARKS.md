@@ -8,6 +8,8 @@ This document consolidates the reproducible benchmarks for `rvisor-warden-gpu`
 2. **End-to-End Live RTX 5090 `/dev/dxg` Passthrough Proxy (`DxgProxy` + `GpuioBrokerTransport`)** —
    measured below against a real `rvisor-warden-gpuio` broker child process and
    live NVIDIA GeForce RTX 5090 hardware.
+3. **Guest `/dev/dxg` ioctl through the character-device seam** — a real guest
+   on `PtracePlatform` against the host-side `DxgProxy` call, same proxy and broker.
 
 ---
 
@@ -111,6 +113,172 @@ LX_DXQUERYVIDEOMEMORYINFO  |    117.91 | 115.98..121.97  |    150.74 |    196.13
    fixed-address `SharedArena`, and SHM futex ring I/O to `rvisor-warden-gpuio`
    imposes negligible runtime cost while enabling live zero-downtime warden
    upgrades without dropping active GPU handles.
+
+---
+
+## 3. Guest `/dev/dxg` Ioctl Through the Character-Device Seam (`bench_gpu_chardev`)
+
+Measures one `LX_DXQUERYADAPTERINFO` (`KMTQAITYPE_ADAPTERTYPE`, 24 B primary + 4 B
+nested pointer) issued by a real static musl x86-64 guest:
+
+guest `ioctl` -> ptrace syscall trap -> `rvisor-kernel-sys` `ioctl` ->
+`Vfs::ioctl_with_memory` -> `DxgDeviceFile` (`rvisor-warden-gpu::chardev`) ->
+`DxgProxy` (copy-in through guest memory, handle check, nested-pointer relocation) ->
+`GpuioBrokerTransport` SHM ring -> `rvisor-warden-gpuio` child -> host `/dev/dxg`.
+
+Same invocation, same proxy and broker, rounds alternating: the host-side
+`DxgProxy` call over `AtomicGuestMemory` (the section 2 path) and a `getppid`
+guest trap baseline. Guest per-call samples are bracketed by two
+`clock_gettime` traps (no vDSO in the guest yet), so they include about one extra
+trap; the guest batch mean (one timestamp pair around all `n` calls) does not.
+
+- **Command:** `cargo run --release -p rvisor-warden-gpu --example bench_gpu_chardev`
+  (defaults `n = 2000` per round + 200 warmup, 3 rounds), run as 3 back-to-back invocations.
+- **Comparator (same commit, same machine, right after):** `cargo run --release -p rvisor-warden-gpuio --example dxg_bench` (direct `/dev/dxg` and raw broker ring).
+- **Commit measured:** `d65a6a6` (branch `gpu-chardev-seam`, merged with `main`).
+- **Machine:** the section 2 host (x86-64, 16C/32T), Ubuntu 24.04 under WSL2, `Linux 6.18.58.1-microsoft-standard-WSL2`, nested virtualisation; host shared with other agents' builds and tests during the run.
+- **Toolchain / profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `--release`; guest built by the bench with `rustc -O --target x86_64-unknown-linux-musl`.
+- **Not measured here:** NVIDIA `/dev/nvidia*` (no driver on this host; the NVIDIA path is covered functionally by `tests/gpu_chardev.rs` against `MockNvidiaBroker`), seccomp-trap and KVM platforms, arm64.
+
+### Result (batch-mean medians across 3 rounds, us)
+
+| Invocation | host `DxgProxy` | guest `getppid` trap | guest ioctl via seam | guest - host |
+|---|---:|---:|---:|---:|
+| 1 | 144.28 (129.11..183.59) | 14.67 (13.50..15.33) | 124.50 (122.35..222.02) | -19.77 |
+| 2 | 118.39 (64.25..174.29) | 12.19 (11.54..13.21) | 122.75 (110.12..208.63) | +4.36 |
+| 3 | 73.01 (68.92..78.87) | 13.54 (13.32..13.56) | 129.29 (114.49..151.23) | +56.28 |
+
+Direct `/dev/dxg` `LX_DXQUERYADAPTERINFO` p50 in the comparator run: 66.66 us
+(34.12..70.12); raw broker SHM ring: 126.63 us (65.32..132.62).
+
+### Decision
+
+No budget is set from these numbers. The measured gap between the guest path and
+the host proxy (batch-mean medians) was -19.77 us, +4.36 us and +56.28 us in the
+three invocations. In invocation 3 the guest path was slower than the host proxy
+and the round spreads did not overlap (host 68.92..78.87 us, guest 114.49..151.23 us).
+In invocations 1 and 2 the spreads overlapped. Across invocations the host-proxy
+number itself moved by about 2x (73.01 to 144.28 us), which is wider than any of
+these gaps. The guest syscall trap on `PtracePlatform` cost 12-15 us (batch mean)
+in every round. WSL2 nested-virtualisation timings are not representative of bare
+metal; re-run on a quiet native Linux host before using these as a budget.
+
+### Raw output (`d65a6a6`)
+
+```text
+### invocation 1
+=== rvisor-warden-gpu bench_gpu_chardev: LX_DXQUERYADAPTERINFO per call ===
+adapter LUID(0x00000000:0x2dd12e50) (2 host adapters), iters=2000/round (+200 warmup), rounds=3
+guest per-call samples bracket each call with clock_gettime traps; batch mean does not
+
+layer                              | round | p50 (us) | p95 (us) | p99 (us) | mean (us) | batch mean (us)
+host DxgProxy (AtomicGuestMemory)  |     1 |   148.97 |   221.07 |   484.11 |   143.31 |     144.28
+host DxgProxy (AtomicGuestMemory)  |     2 |   167.15 |   217.87 |   289.30 |   171.02 |     183.59
+host DxgProxy (AtomicGuestMemory)  |     3 |    64.29 |   144.05 |   437.41 |    86.95 |     129.11
+guest getppid (trap baseline)      |     1 |    26.71 |    92.59 |   126.74 |    42.43 |      14.67
+guest getppid (trap baseline)      |     2 |    25.35 |    81.01 |   132.71 |    38.96 |      13.50
+guest getppid (trap baseline)      |     3 |    24.50 |    72.17 |    88.45 |    32.33 |      15.33
+guest ioctl via chardev seam       |     1 |   240.72 |   396.52 |   959.94 |   264.08 |     222.02
+guest ioctl via chardev seam       |     2 |   125.89 |   445.44 |  2621.81 |   212.44 |     124.50
+guest ioctl via chardev seam       |     3 |   102.94 |   233.34 |  1015.16 |   151.02 |     122.35
+
+=== median across 3 rounds ===
+layer                              | p50 (us) | p50 spread (us) | batch (us) | batch spread (us)
+host DxgProxy (AtomicGuestMemory)  |   148.97 |   64.29..167.15 |     144.28 |  129.11..183.59
+guest getppid (trap baseline)      |    25.35 |    24.50..26.71 |      14.67 |    13.50..15.33
+guest ioctl via chardev seam       |   125.89 |  102.94..240.72 |     124.50 |  122.35..222.02
+
+guest path - host proxy (batch medians): -19.77 us; minus trap baseline: -34.44 us
+### invocation 2
+=== rvisor-warden-gpu bench_gpu_chardev: LX_DXQUERYADAPTERINFO per call ===
+adapter LUID(0x00000000:0x2dd12e50) (2 host adapters), iters=2000/round (+200 warmup), rounds=3
+guest per-call samples bracket each call with clock_gettime traps; batch mean does not
+
+layer                              | round | p50 (us) | p95 (us) | p99 (us) | mean (us) | batch mean (us)
+host DxgProxy (AtomicGuestMemory)  |     1 |    69.75 |   121.65 |   450.32 |    99.24 |     174.29
+host DxgProxy (AtomicGuestMemory)  |     2 |   165.26 |   235.67 |   554.42 |   175.43 |     118.39
+host DxgProxy (AtomicGuestMemory)  |     3 |    50.97 |    89.77 |   181.95 |    63.72 |      64.25
+guest getppid (trap baseline)      |     1 |    27.91 |    89.92 |   124.98 |    43.93 |      11.54
+guest getppid (trap baseline)      |     2 |    24.82 |    35.36 |    59.03 |    26.72 |      12.19
+guest getppid (trap baseline)      |     3 |    24.52 |    37.02 |    69.19 |    26.39 |      13.21
+guest ioctl via chardev seam       |     1 |   197.54 |   610.38 |  1605.55 |   261.65 |     208.63
+guest ioctl via chardev seam       |     2 |   110.46 |   265.50 |   719.95 |   157.99 |     110.12
+guest ioctl via chardev seam       |     3 |   108.15 |   190.23 |   631.35 |   139.82 |     122.75
+
+=== median across 3 rounds ===
+layer                              | p50 (us) | p50 spread (us) | batch (us) | batch spread (us)
+host DxgProxy (AtomicGuestMemory)  |    69.75 |   50.97..165.26 |     118.39 |   64.25..174.29
+guest getppid (trap baseline)      |    24.82 |    24.52..27.91 |      12.19 |    11.54..13.21
+guest ioctl via chardev seam       |   110.46 |  108.15..197.54 |     122.75 |  110.12..208.63
+
+guest path - host proxy (batch medians): 4.36 us; minus trap baseline: -7.83 us
+### invocation 3
+=== rvisor-warden-gpu bench_gpu_chardev: LX_DXQUERYADAPTERINFO per call ===
+adapter LUID(0x00000000:0x2dd12e50) (2 host adapters), iters=2000/round (+200 warmup), rounds=3
+guest per-call samples bracket each call with clock_gettime traps; batch mean does not
+
+layer                              | round | p50 (us) | p95 (us) | p99 (us) | mean (us) | batch mean (us)
+host DxgProxy (AtomicGuestMemory)  |     1 |    66.11 |   197.73 |  1341.71 |   115.78 |      78.87
+host DxgProxy (AtomicGuestMemory)  |     2 |    68.94 |    90.82 |   188.16 |    74.86 |      68.92
+host DxgProxy (AtomicGuestMemory)  |     3 |    55.02 |   136.62 |   213.70 |    78.13 |      73.01
+guest getppid (trap baseline)      |     1 |    25.28 |    36.30 |    56.05 |    28.14 |      13.54
+guest getppid (trap baseline)      |     2 |    24.25 |    35.18 |    55.52 |    26.00 |      13.56
+guest getppid (trap baseline)      |     3 |    25.24 |    36.39 |    55.91 |    27.02 |      13.32
+guest ioctl via chardev seam       |     1 |   100.28 |   174.47 |   588.87 |   134.34 |     114.49
+guest ioctl via chardev seam       |     2 |   120.64 |   272.78 |  3370.90 |   200.97 |     151.23
+guest ioctl via chardev seam       |     3 |   103.75 |   210.01 |   587.61 |   136.76 |     129.29
+
+=== median across 3 rounds ===
+layer                              | p50 (us) | p50 spread (us) | batch (us) | batch spread (us)
+host DxgProxy (AtomicGuestMemory)  |    66.11 |    55.02..68.94 |      73.01 |    68.92..78.87
+guest getppid (trap baseline)      |    25.24 |    24.25..25.28 |      13.54 |    13.32..13.56
+guest ioctl via chardev seam       |   103.75 |  100.28..120.64 |     129.29 |  114.49..151.23
+
+guest path - host proxy (batch medians): 56.28 us; minus trap baseline: 42.73 us
+
+### dxg_bench (comparator, run right after)
+=== rvisor-warden-gpuio Live /dev/dxg Direct vs Broker Benchmark ===
+Target adapter: LUID=0x00000000:0x2dd12e50 type=0x91 wddm=3200 local_vram_budget=31419 MiB
+Config: n=2000 warm calls/round, warmup=200, rounds=3, arena_base=0x370000000000
+
+--- Round 1/3 (n=2000) ---
+Ioctl                      | Transport          |  p50 (us) |  p95 (us) |  p99 (us) | mean (us) |      ops/s
+LX_DXQUERYADAPTERINFO      | direct_ioctl       |     34.12 |     59.23 |    167.44 |     45.25 |      22052
+LX_DXQUERYADAPTERINFO      | broker_shm_ring    |     65.32 |    131.87 |    369.66 |     88.63 |      11271
+LX_DXQUERYADAPTERINFO      | broker_uds_arena   |    118.24 |    312.34 |    623.47 |    164.32 |       6081
+LX_DXQUERYVIDEOMEMORYINFO  | direct_ioctl       |     72.57 |    106.83 |    138.90 |     75.44 |      13223
+LX_DXQUERYVIDEOMEMORYINFO  | broker_shm_ring    |    154.33 |    199.24 |    281.11 |    158.98 |       6285
+LX_DXQUERYVIDEOMEMORYINFO  | broker_uds_arena   |    188.72 |    254.34 |    307.46 |    196.52 |       5085
+
+--- Round 2/3 (n=2000) ---
+Ioctl                      | Transport          |  p50 (us) |  p95 (us) |  p99 (us) | mean (us) |      ops/s
+LX_DXQUERYADAPTERINFO      | direct_ioctl       |     70.12 |     90.40 |    123.42 |     63.02 |      15831
+LX_DXQUERYADAPTERINFO      | broker_shm_ring    |    132.62 |    169.04 |    202.59 |    136.37 |       7327
+LX_DXQUERYADAPTERINFO      | broker_uds_arena   |    182.06 |    240.57 |    289.32 |    187.64 |       5326
+LX_DXQUERYVIDEOMEMORYINFO  | direct_ioctl       |     72.51 |     93.79 |    131.91 |     74.87 |      13329
+LX_DXQUERYVIDEOMEMORYINFO  | broker_shm_ring    |    130.83 |    163.56 |    212.88 |    132.68 |       7531
+LX_DXQUERYVIDEOMEMORYINFO  | broker_uds_arena   |    183.69 |    230.54 |    286.03 |    186.44 |       5360
+
+--- Round 3/3 (n=2000) ---
+Ioctl                      | Transport          |  p50 (us) |  p95 (us) |  p99 (us) | mean (us) |      ops/s
+LX_DXQUERYADAPTERINFO      | direct_ioctl       |     66.66 |     84.29 |    132.20 |     64.94 |      15366
+LX_DXQUERYADAPTERINFO      | broker_shm_ring    |    126.63 |    164.50 |    211.58 |    130.33 |       7666
+LX_DXQUERYADAPTERINFO      | broker_uds_arena   |    173.85 |    225.81 |    275.94 |    180.89 |       5525
+LX_DXQUERYVIDEOMEMORYINFO  | direct_ioctl       |     69.86 |     86.25 |    122.12 |     71.42 |      13974
+LX_DXQUERYVIDEOMEMORYINFO  | broker_shm_ring    |    126.70 |    161.09 |    211.04 |    129.82 |       7697
+LX_DXQUERYVIDEOMEMORYINFO  | broker_uds_arena   |    174.14 |    224.47 |    277.14 |    178.90 |       5586
+
+=== Summary (Median across 3 rounds, n=2000 warm calls each) ===
+Ioctl                      | Transport          |  p50 (us) | p50 spread (us) |  p95 (us) |  p99 (us) |   Delta p50
+LX_DXQUERYADAPTERINFO      | direct_ioctl       |     66.66 |  34.12..70.12   |     84.29 |    132.20 |    baseline
+LX_DXQUERYADAPTERINFO      | broker_shm_ring    |    126.63 |  65.32..132.62  |    164.50 |    211.58 |   +59.97 us
+LX_DXQUERYADAPTERINFO      | broker_uds_arena   |    173.85 | 118.24..182.06  |    240.57 |    289.32 |  +107.19 us
+LX_DXQUERYVIDEOMEMORYINFO  | direct_ioctl       |     72.51 |  69.86..72.57   |     93.79 |    131.91 |    baseline
+LX_DXQUERYVIDEOMEMORYINFO  | broker_shm_ring    |    130.83 | 126.70..154.33  |    163.56 |    212.88 |   +58.32 us
+LX_DXQUERYVIDEOMEMORYINFO  | broker_uds_arena   |    183.69 | 174.14..188.72  |    230.54 |    286.03 |  +111.18 us
+```
+
+---
 
 ## Native NVIDIA confirmation probe: what it is and how to run it
 
