@@ -26,7 +26,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -990,16 +990,23 @@ pub enum ReplicaHealth {
     Unhealthy,
 }
 
+const STATE_ACTIVE: u8 = 0;
+const STATE_DRAINING: u8 = 1;
+const STATE_REMOVED: u8 = 2;
+
 /// Runtime descriptor for one replica inside a [`ServicePool`].
 pub struct ReplicaRuntime {
     pub replica_id: JobId,
     pub addr: SocketAddr,
     state: Mutex<ReplicaState>,
+    state_tag: AtomicU8,
     healthy: AtomicBool,
     in_flight: AtomicU64,
-    reported_load_score: AtomicU32,
+    reported_load_score: AtomicU64,
     reported_load_updated_ms: AtomicU64,
+    reported_load_mono_ns: AtomicU64,
     has_reported_load: AtomicBool,
+    has_mono_load: AtomicBool,
 }
 
 impl ReplicaRuntime {
@@ -1008,12 +1015,25 @@ impl ReplicaRuntime {
             replica_id,
             addr,
             state: Mutex::new(ReplicaState::Active),
+            state_tag: AtomicU8::new(STATE_ACTIVE),
             healthy: AtomicBool::new(true),
             in_flight: AtomicU64::new(0),
-            reported_load_score: AtomicU32::new(0),
+            reported_load_score: AtomicU64::new(0),
             reported_load_updated_ms: AtomicU64::new(0),
+            reported_load_mono_ns: AtomicU64::new(0),
             has_reported_load: AtomicBool::new(false),
+            has_mono_load: AtomicBool::new(false),
         }
+    }
+
+    fn set_state_locked(st: &mut ReplicaState, tag: &AtomicU8, next: ReplicaState) {
+        *st = next;
+        let encoded = match next {
+            ReplicaState::Active => STATE_ACTIVE,
+            ReplicaState::Draining { .. } => STATE_DRAINING,
+            ReplicaState::Removed => STATE_REMOVED,
+        };
+        tag.store(encoded, Ordering::Release);
     }
 
     pub fn state(&self) -> ReplicaState {
@@ -1021,7 +1041,12 @@ impl ReplicaRuntime {
     }
 
     pub fn is_eligible(&self) -> bool {
-        self.healthy.load(Ordering::Acquire) && self.state() == ReplicaState::Active
+        self.healthy.load(Ordering::Acquire)
+            && self.state_tag.load(Ordering::Acquire) == STATE_ACTIVE
+    }
+
+    pub fn is_draining(&self) -> bool {
+        self.state_tag.load(Ordering::Acquire) == STATE_DRAINING
     }
 
     pub fn in_flight(&self) -> u64 {
@@ -1029,6 +1054,18 @@ impl ReplicaRuntime {
     }
 
     pub fn reported_load(&self) -> Option<(u32, u64)> {
+        if self.has_reported_load.load(Ordering::Acquire) {
+            let raw = self.reported_load_score.load(Ordering::Acquire);
+            Some((
+                raw.min(u64::from(u32::MAX)) as u32,
+                self.reported_load_updated_ms.load(Ordering::Acquire),
+            ))
+        } else {
+            None
+        }
+    }
+
+    pub fn reported_load_u64(&self) -> Option<(u64, u64)> {
         if self.has_reported_load.load(Ordering::Acquire) {
             Some((
                 self.reported_load_score.load(Ordering::Acquire),
@@ -1066,15 +1103,24 @@ impl Drop for InFlightLease {
     }
 }
 
+struct CachedHashRing {
+    generation: u64,
+    eligible: Vec<Arc<ReplicaRuntime>>,
+    ring: Vec<(u64, usize)>,
+}
+
 /// Thread-safe replica pool for one service implementing all four named balancing policies
 /// and atomic draining/health filtering.
 pub struct ServicePool {
     service_id: String,
     tenant_id: TenantId,
     network_id: u64,
+    created_at: Instant,
     policy: RwLock<BalancingPolicy>,
     scale_from_zero: AtomicBool,
     replicas: RwLock<Vec<Arc<ReplicaRuntime>>>,
+    topology_gen: AtomicU64,
+    hash_ring: RwLock<CachedHashRing>,
     rr_cursor: AtomicUsize,
 }
 
@@ -1090,9 +1136,16 @@ impl ServicePool {
             service_id,
             tenant_id,
             network_id,
+            created_at: Instant::now(),
             policy: RwLock::new(policy),
             scale_from_zero: AtomicBool::new(scale_from_zero),
             replicas: RwLock::new(Vec::new()),
+            topology_gen: AtomicU64::new(1),
+            hash_ring: RwLock::new(CachedHashRing {
+                generation: 0,
+                eligible: Vec::new(),
+                ring: Vec::new(),
+            }),
             rr_cursor: AtomicUsize::new(0),
         }
     }
@@ -1153,30 +1206,52 @@ impl ServicePool {
                 match draining_timeout {
                     Some(timeout) => {
                         if !matches!(*st, ReplicaState::Draining { .. }) {
-                            *st = ReplicaState::Draining {
-                                deadline: Instant::now() + timeout,
-                            };
+                            ReplicaRuntime::set_state_locked(
+                                &mut st,
+                                &existing.state_tag,
+                                ReplicaState::Draining {
+                                    deadline: Instant::now() + timeout,
+                                },
+                            );
                         }
                     }
                     None => {
-                        *st = ReplicaState::Active;
+                        ReplicaRuntime::set_state_locked(
+                            &mut st,
+                            &existing.state_tag,
+                            ReplicaState::Active,
+                        );
                     }
                 }
+                self.topology_gen.fetch_add(1, Ordering::Release);
                 return;
             }
-            *list[pos].state.lock().unwrap() = ReplicaState::Removed;
+            {
+                let mut st = list[pos].state.lock().unwrap();
+                ReplicaRuntime::set_state_locked(
+                    &mut st,
+                    &list[pos].state_tag,
+                    ReplicaState::Removed,
+                );
+            }
             list.remove(pos);
         }
 
         let runtime = ReplicaRuntime::new(replica_id, addr);
         runtime.healthy.store(healthy, Ordering::Release);
         if let Some(timeout) = draining_timeout {
-            *runtime.state.lock().unwrap() = ReplicaState::Draining {
-                deadline: Instant::now() + timeout,
-            };
+            let mut st = runtime.state.lock().unwrap();
+            ReplicaRuntime::set_state_locked(
+                &mut st,
+                &runtime.state_tag,
+                ReplicaState::Draining {
+                    deadline: Instant::now() + timeout,
+                },
+            );
         }
         list.push(Arc::new(runtime));
         list.sort_by_key(|r| (r.replica_id.shard, r.replica_id.sequence));
+        self.topology_gen.fetch_add(1, Ordering::Release);
     }
 
     /// Mark a replica healthy or unhealthy.
@@ -1185,18 +1260,43 @@ impl ServicePool {
         if let Some(r) = list.iter().find(|r| r.replica_id == replica_id) {
             r.healthy
                 .store(health == ReplicaHealth::Healthy, Ordering::Release);
+            self.topology_gen.fetch_add(1, Ordering::Release);
             true
         } else {
             false
         }
     }
 
-    /// Publish a replica's self-reported load score (written by the guest via `/run/rvisor`).
+    /// Publish a replica's self-reported load score (written by the guest via `/run/rvisor`)
+    /// with an explicit wall-clock timestamp `now_ms`.
     pub fn update_reported_load(&self, replica_id: JobId, score: u32, now_ms: u64) -> bool {
+        let list = self.replicas.read().unwrap();
+        if let Some(r) = list.iter().find(|r| r.replica_id == replica_id) {
+            r.reported_load_score
+                .store(u64::from(score), Ordering::Release);
+            r.reported_load_updated_ms.store(now_ms, Ordering::Release);
+            r.has_mono_load.store(false, Ordering::Release);
+            r.has_reported_load.store(true, Ordering::Release);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Publish a replica's self-reported `u64` load score (modeling `/run/rvisor/load` ingestion),
+    /// timestamped monotonically via `Instant::now()` for TTL expiration checks.
+    pub fn update_replica_load(&self, replica_id: JobId, score: u64) -> bool {
+        let now_ms = current_unix_ms();
+        let mono_ns = Instant::now()
+            .saturating_duration_since(self.created_at)
+            .as_nanos()
+            .min(u128::from(u64::MAX)) as u64;
         let list = self.replicas.read().unwrap();
         if let Some(r) = list.iter().find(|r| r.replica_id == replica_id) {
             r.reported_load_score.store(score, Ordering::Release);
             r.reported_load_updated_ms.store(now_ms, Ordering::Release);
+            r.reported_load_mono_ns.store(mono_ns, Ordering::Release);
+            r.has_mono_load.store(true, Ordering::Release);
             r.has_reported_load.store(true, Ordering::Release);
             true
         } else {
@@ -1212,11 +1312,34 @@ impl ServicePool {
             .and_then(|r| r.reported_load())
     }
 
+    /// Inspect a replica's last monotonically timestamped `(score, Instant)`, if reported via
+    /// [`Self::update_replica_load`].
+    pub fn replica_reported_load_instant(&self, replica_id: JobId) -> Option<(u64, Instant)> {
+        let list = self.replicas.read().unwrap();
+        list.iter()
+            .find(|r| r.replica_id == replica_id)
+            .and_then(|r| {
+                if r.has_mono_load.load(Ordering::Acquire) {
+                    let score = r.reported_load_score.load(Ordering::Acquire);
+                    let ns = r.reported_load_mono_ns.load(Ordering::Acquire);
+                    Some((score, self.created_at + Duration::from_nanos(ns)))
+                } else {
+                    None
+                }
+            })
+    }
+
     /// Mark a replica `Draining { deadline }`: immediately excluded from new balancing choices.
     pub fn mark_replica_draining(&self, replica_id: JobId, deadline: Instant) -> bool {
         let list = self.replicas.read().unwrap();
         if let Some(r) = list.iter().find(|r| r.replica_id == replica_id) {
-            *r.state.lock().unwrap() = ReplicaState::Draining { deadline };
+            let mut st = r.state.lock().unwrap();
+            ReplicaRuntime::set_state_locked(
+                &mut st,
+                &r.state_tag,
+                ReplicaState::Draining { deadline },
+            );
+            self.topology_gen.fetch_add(1, Ordering::Release);
             true
         } else {
             false
@@ -1230,9 +1353,14 @@ impl ServicePool {
         if let Some(r) = list.iter().find(|r| r.replica_id == replica_id) {
             let mut st = r.state.lock().unwrap();
             if !matches!(*st, ReplicaState::Draining { .. }) {
-                *st = ReplicaState::Draining {
-                    deadline: Instant::now() + drain_timeout,
-                };
+                ReplicaRuntime::set_state_locked(
+                    &mut st,
+                    &r.state_tag,
+                    ReplicaState::Draining {
+                        deadline: Instant::now() + drain_timeout,
+                    },
+                );
+                self.topology_gen.fetch_add(1, Ordering::Release);
             }
             true
         } else {
@@ -1244,8 +1372,16 @@ impl ServicePool {
     pub fn remove_replica(&self, replica_id: JobId) -> bool {
         let mut list = self.replicas.write().unwrap();
         if let Some(pos) = list.iter().position(|r| r.replica_id == replica_id) {
-            *list[pos].state.lock().unwrap() = ReplicaState::Removed;
+            {
+                let mut st = list[pos].state.lock().unwrap();
+                ReplicaRuntime::set_state_locked(
+                    &mut st,
+                    &list[pos].state_tag,
+                    ReplicaState::Removed,
+                );
+            }
             list.remove(pos);
+            self.topology_gen.fetch_add(1, Ordering::Release);
             true
         } else {
             false
@@ -1262,6 +1398,26 @@ impl ServicePool {
             .count()
     }
 
+    /// Count currently draining replicas.
+    pub fn draining_replica_count(&self) -> usize {
+        self.replicas
+            .read()
+            .unwrap()
+            .iter()
+            .filter(|r| r.is_draining())
+            .count()
+    }
+
+    /// Sum active in-flight leases across all replicas currently tracked by the pool.
+    pub fn total_in_flight(&self) -> u64 {
+        self.replicas
+            .read()
+            .unwrap()
+            .iter()
+            .map(|r| r.in_flight())
+            .sum()
+    }
+
     /// Snapshot `(replica_id, in_flight, state)` for observability/tests.
     pub fn replica_snapshot(&self) -> Vec<(JobId, u64, ReplicaState)> {
         self.replicas
@@ -1275,39 +1431,77 @@ impl ServicePool {
     /// Select one eligible replica according to the pool's [`BalancingPolicy`] and
     /// atomically acquire an [`InFlightLease`] (incrementing `in_flight` until dropped).
     pub fn acquire_replica(&self, ctx: &RequestContext) -> Option<InFlightLease> {
-        let eligible: Vec<Arc<ReplicaRuntime>> = self
-            .replicas
-            .read()
-            .unwrap()
-            .iter()
-            .filter(|r| r.is_eligible())
-            .cloned()
-            .collect();
-        if eligible.is_empty() {
+        self.acquire_replica_with_load_ttl(ctx, None)
+    }
+
+    /// Select one eligible replica, optionally enforcing an upper-bound `load_ttl` override
+    /// for [`BalancingPolicy::LeastLoadedReported`].
+    pub fn acquire_replica_with_load_ttl(
+        &self,
+        ctx: &RequestContext,
+        load_ttl: Option<Duration>,
+    ) -> Option<InFlightLease> {
+        let list = self.replicas.read().unwrap();
+        let eligible_count = list.iter().filter(|r| r.is_eligible()).count();
+        if eligible_count == 0 {
             return None;
         }
 
         let policy = self.policy.read().unwrap().clone();
         let chosen = match policy {
             BalancingPolicy::RoundRobin => {
-                let idx = self.rr_cursor.fetch_add(1, Ordering::Relaxed) % eligible.len();
-                Arc::clone(&eligible[idx])
+                let idx = self.rr_cursor.fetch_add(1, Ordering::Relaxed) % eligible_count;
+                if eligible_count == list.len() {
+                    Arc::clone(&list[idx])
+                } else {
+                    Arc::clone(list.iter().filter(|r| r.is_eligible()).nth(idx)?)
+                }
             }
-            BalancingPolicy::LeastInFlight => self.pick_least_in_flight(&eligible),
+            BalancingPolicy::LeastInFlight => self.pick_least_in_flight_from_list(&list)?,
             BalancingPolicy::BoundedConsistentHash {
                 key_source,
                 load_bound_pct,
             } => {
                 let key = ctx.extract_hash_key(&key_source);
-                self.pick_bounded_consistent_hash(&eligible, &key, load_bound_pct)
+                self.pick_bounded_consistent_hash_cached(&list, &key, load_bound_pct)?
             }
-            BalancingPolicy::LeastLoadedReported { max_staleness_ms } => {
-                self.pick_least_loaded_reported(&eligible, ctx.now_ms, max_staleness_ms)
-            }
+            BalancingPolicy::LeastLoadedReported { max_staleness_ms } => self
+                .pick_least_loaded_reported_from_list(
+                    &list,
+                    ctx.now_ms,
+                    max_staleness_ms,
+                    load_ttl,
+                )?,
         };
 
         chosen.in_flight.fetch_add(1, Ordering::AcqRel);
         Some(InFlightLease { replica: chosen })
+    }
+
+    fn pick_least_in_flight_from_list(
+        &self,
+        list: &[Arc<ReplicaRuntime>],
+    ) -> Option<Arc<ReplicaRuntime>> {
+        let n = list.len();
+        if n == 0 {
+            return None;
+        }
+        let start = self.rr_cursor.fetch_add(1, Ordering::Relaxed) % n;
+        let mut best: Option<(usize, u64)> = None;
+        for offset in 0..n {
+            let idx = (start + offset) % n;
+            let r = &list[idx];
+            if !r.is_eligible() {
+                continue;
+            }
+            let load = r.in_flight();
+            match best {
+                None => best = Some((idx, load)),
+                Some((_, best_load)) if load < best_load => best = Some((idx, load)),
+                _ => {}
+            }
+        }
+        best.map(|(idx, _)| Arc::clone(&list[idx]))
     }
 
     fn pick_least_in_flight(&self, eligible: &[Arc<ReplicaRuntime>]) -> Arc<ReplicaRuntime> {
@@ -1326,26 +1520,33 @@ impl ServicePool {
         Arc::clone(&eligible[best_idx])
     }
 
-    fn pick_bounded_consistent_hash(
+    fn pick_bounded_consistent_hash_cached(
         &self,
-        eligible: &[Arc<ReplicaRuntime>],
+        list: &[Arc<ReplicaRuntime>],
         key: &[u8],
         load_bound_pct: u32,
-    ) -> Arc<ReplicaRuntime> {
-        let n = eligible.len();
-        if n == 1 {
-            return Arc::clone(&eligible[0]);
+    ) -> Option<Arc<ReplicaRuntime>> {
+        let cur_gen = self.topology_gen.load(Ordering::Acquire);
+        {
+            let cached = self.hash_ring.read().unwrap();
+            if cached.generation == cur_gen && !cached.eligible.is_empty() {
+                return Some(self.walk_bounded_ring(
+                    &cached.eligible,
+                    &cached.ring,
+                    key,
+                    load_bound_pct,
+                ));
+            }
         }
 
-        let total_load: u64 = eligible.iter().map(|r| r.in_flight()).sum();
-        let factor = (load_bound_pct.max(100) as f64) / 100.0;
-        let cap = (((total_load + 1) as f64 / (n as f64)) * factor)
-            .ceil()
-            .max(1.0) as u64;
-
-        // Build deterministic SHA-256 virtual-node ring over the eligible replicas.
+        // Rebuild cached deterministic SHA-256 virtual-node ring once per topology change.
+        let eligible: Vec<Arc<ReplicaRuntime>> =
+            list.iter().filter(|r| r.is_eligible()).cloned().collect();
+        if eligible.is_empty() {
+            return None;
+        }
         const VNODES: u32 = 64;
-        let mut ring: Vec<(u64, usize)> = Vec::with_capacity(n * (VNODES as usize));
+        let mut ring: Vec<(u64, usize)> = Vec::with_capacity(eligible.len() * (VNODES as usize));
         for (idx, r) in eligible.iter().enumerate() {
             let id_bytes = r.replica_id.to_le_bytes();
             for v in 0..VNODES {
@@ -1358,6 +1559,32 @@ impl ServicePool {
             }
         }
         ring.sort_unstable_by_key(|&(pt, _)| pt);
+
+        let chosen = self.walk_bounded_ring(&eligible, &ring, key, load_bound_pct);
+        let mut cache = self.hash_ring.write().unwrap();
+        cache.generation = cur_gen;
+        cache.eligible = eligible;
+        cache.ring = ring;
+        Some(chosen)
+    }
+
+    fn walk_bounded_ring(
+        &self,
+        eligible: &[Arc<ReplicaRuntime>],
+        ring: &[(u64, usize)],
+        key: &[u8],
+        load_bound_pct: u32,
+    ) -> Arc<ReplicaRuntime> {
+        let n = eligible.len();
+        if n == 1 || ring.is_empty() {
+            return Arc::clone(&eligible[0]);
+        }
+
+        let total_load: u64 = eligible.iter().map(|r| r.in_flight()).sum();
+        let factor = (load_bound_pct.max(100) as f64) / 100.0;
+        let cap = (((total_load + 1) as f64 / (n as f64)) * factor)
+            .ceil()
+            .max(1.0) as u64;
 
         let key_digest = sha256(key);
         let target = u64::from_le_bytes(key_digest[0..8].try_into().unwrap());
@@ -1386,33 +1613,91 @@ impl ServicePool {
         self.pick_least_in_flight(eligible)
     }
 
-    fn pick_least_loaded_reported(
+    fn pick_least_loaded_reported_from_list(
         &self,
-        eligible: &[Arc<ReplicaRuntime>],
+        list: &[Arc<ReplicaRuntime>],
         now_ms: u64,
         max_staleness_ms: u64,
-    ) -> Arc<ReplicaRuntime> {
-        let mut best: Option<(u32, u64, usize)> = None;
-        for (idx, r) in eligible.iter().enumerate() {
-            if let Some((score, updated_ms)) = r.reported_load()
-                && now_ms.saturating_sub(updated_ms) <= max_staleness_ms
-            {
-                let in_flight = r.in_flight();
-                let candidate = (score, in_flight, idx);
-                let is_better = match best {
-                    None => true,
-                    Some((b_score, b_inflight, _)) => {
-                        score < b_score || (score == b_score && in_flight < b_inflight)
-                    }
-                };
-                if is_better {
-                    best = Some(candidate);
+        load_ttl: Option<Duration>,
+    ) -> Option<Arc<ReplicaRuntime>> {
+        let n = list.len();
+        if n == 0 {
+            return None;
+        }
+        let mono_now_ns = Instant::now()
+            .saturating_duration_since(self.created_at)
+            .as_nanos()
+            .min(u128::from(u64::MAX)) as u64;
+
+        let (eff_ms, eff_ns) = match load_ttl {
+            Some(ttl) => {
+                let ttl_ms = ttl.as_millis().min(u128::from(u64::MAX)) as u64;
+                let ttl_ns = ttl.as_nanos().min(u128::from(u64::MAX)) as u64;
+                if max_staleness_ms == 0 {
+                    (ttl_ms, ttl_ns)
+                } else {
+                    (
+                        max_staleness_ms.min(ttl_ms),
+                        max_staleness_ms.saturating_mul(1_000_000).min(ttl_ns),
+                    )
                 }
             }
+            None => (max_staleness_ms, max_staleness_ms.saturating_mul(1_000_000)),
+        };
+
+        let start = self.rr_cursor.fetch_add(1, Ordering::Relaxed) % n;
+        let mut best: Option<(u64, u64, usize)> = None;
+        let mut any_missing_or_stale = false;
+
+        for offset in 0..n {
+            let idx = (start + offset) % n;
+            let r = &list[idx];
+            if !r.is_eligible() {
+                continue;
+            }
+            let fresh_score = if r.has_mono_load.load(Ordering::Acquire) {
+                let updated_ns = r.reported_load_mono_ns.load(Ordering::Acquire);
+                if mono_now_ns.saturating_sub(updated_ns) <= eff_ns {
+                    Some(r.reported_load_score.load(Ordering::Acquire))
+                } else {
+                    None
+                }
+            } else if r.has_reported_load.load(Ordering::Acquire) {
+                let updated_ms = r.reported_load_updated_ms.load(Ordering::Acquire);
+                if now_ms.saturating_sub(updated_ms) <= eff_ms {
+                    Some(r.reported_load_score.load(Ordering::Acquire))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            let Some(score) = fresh_score else {
+                any_missing_or_stale = true;
+                break;
+            };
+
+            let in_flight = r.in_flight();
+            let candidate = (score, in_flight, idx);
+            let is_better = match best {
+                None => true,
+                Some((b_score, b_inflight, _)) => {
+                    score < b_score || (score == b_score && in_flight < b_inflight)
+                }
+            };
+            if is_better {
+                best = Some(candidate);
+            }
         }
+
+        if any_missing_or_stale {
+            return self.pick_least_in_flight_from_list(list);
+        }
+
         match best {
-            Some((_, _, idx)) => Arc::clone(&eligible[idx]),
-            None => self.pick_least_in_flight(eligible),
+            Some((_, _, idx)) => Some(Arc::clone(&list[idx])),
+            None => self.pick_least_in_flight_from_list(list),
         }
     }
 }
@@ -1494,12 +1779,36 @@ pub struct HoldStats {
     pub global_held_bytes: usize,
 }
 
+struct ScaleFromZeroInner {
+    state: Mutex<ScaleFromZeroState>,
+    cv: Condvar,
+    async_notify: tokio::sync::Notify,
+}
+
+impl ScaleFromZeroInner {
+    fn notify_replica_ready(&self, service_id: &str) {
+        let mut st = self.state.lock().unwrap();
+        st.wakeup_in_flight.remove(service_id);
+        st.last_wakeup_error.remove(service_id);
+        self.cv.notify_all();
+        self.async_notify.notify_waiters();
+    }
+
+    fn notify_wakeup_failed(&self, service_id: &str, reason: impl Into<String>) {
+        let mut st = self.state.lock().unwrap();
+        st.wakeup_in_flight.remove(service_id);
+        st.last_wakeup_error
+            .insert(service_id.to_owned(), reason.into());
+        self.cv.notify_all();
+        self.async_notify.notify_waiters();
+    }
+}
+
 /// Coordinates bounded first-bytes holding and coalesced clone wakeup for scale-from-zero services.
 pub struct ScaleFromZeroCoordinator {
     config: ScaleFromZeroConfig,
     wakeup: Arc<dyn ReplicaWakeup>,
-    state: Mutex<ScaleFromZeroState>,
-    cv: Condvar,
+    inner: Arc<ScaleFromZeroInner>,
 }
 
 impl ScaleFromZeroCoordinator {
@@ -1507,19 +1816,26 @@ impl ScaleFromZeroCoordinator {
         Self {
             config,
             wakeup,
-            state: Mutex::new(ScaleFromZeroState {
-                global_held_conns: 0,
-                global_held_bytes: 0,
-                per_service_held: HashMap::new(),
-                wakeup_in_flight: HashSet::new(),
-                last_wakeup_error: HashMap::new(),
+            inner: Arc::new(ScaleFromZeroInner {
+                state: Mutex::new(ScaleFromZeroState {
+                    global_held_conns: 0,
+                    global_held_bytes: 0,
+                    per_service_held: HashMap::new(),
+                    wakeup_in_flight: HashSet::new(),
+                    last_wakeup_error: HashMap::new(),
+                }),
+                cv: Condvar::new(),
+                async_notify: tokio::sync::Notify::new(),
             }),
-            cv: Condvar::new(),
         }
     }
 
+    pub fn config(&self) -> &ScaleFromZeroConfig {
+        &self.config
+    }
+
     pub fn hold_stats(&self) -> HoldStats {
-        let st = self.state.lock().unwrap();
+        let st = self.inner.state.lock().unwrap();
         HoldStats {
             global_held_conns: st.global_held_conns,
             global_held_bytes: st.global_held_bytes,
@@ -1528,19 +1844,12 @@ impl ScaleFromZeroCoordinator {
 
     /// Notify waiters that at least one replica for `service_id` is now attached and ready.
     pub fn notify_replica_ready(&self, service_id: &str) {
-        let mut st = self.state.lock().unwrap();
-        st.wakeup_in_flight.remove(service_id);
-        st.last_wakeup_error.remove(service_id);
-        self.cv.notify_all();
+        self.inner.notify_replica_ready(service_id);
     }
 
     /// Notify waiters that waking `service_id` failed so held clients fail fast.
     pub fn notify_wakeup_failed(&self, service_id: &str, reason: impl Into<String>) {
-        let mut st = self.state.lock().unwrap();
-        st.wakeup_in_flight.remove(service_id);
-        st.last_wakeup_error
-            .insert(service_id.to_owned(), reason.into());
-        self.cv.notify_all();
+        self.inner.notify_wakeup_failed(service_id, reason);
     }
 
     /// Acquire a ready replica immediately, or if the service has 0 ready replicas and
@@ -1561,7 +1870,7 @@ impl ScaleFromZeroCoordinator {
 
         let service_id = pool.service_id().to_owned();
         let should_invoke_wakeup = {
-            let mut st = self.state.lock().unwrap();
+            let mut st = self.inner.state.lock().unwrap();
             let svc_held = st.per_service_held.get(&service_id).copied().unwrap_or(0);
             if st.global_held_conns >= self.config.max_held_connections_global
                 || svc_held >= self.config.max_held_connections_per_service
@@ -1573,13 +1882,16 @@ impl ScaleFromZeroCoordinator {
             st.global_held_conns += 1;
             st.global_held_bytes += held_bytes_len;
             *st.per_service_held.entry(service_id.clone()).or_insert(0) += 1;
-            st.last_wakeup_error.remove(&service_id);
-            st.wakeup_in_flight.insert(service_id.clone())
+            let first = st.wakeup_in_flight.insert(service_id.clone());
+            if first {
+                st.last_wakeup_error.remove(&service_id);
+            }
+            first
         };
 
         // RAII guard ensures held connection/byte budgets are ALWAYS released on every exit path.
         let _budget = HoldBudgetGuard {
-            coord: self,
+            inner: Arc::clone(&self.inner),
             service_id: service_id.clone(),
             held_bytes_len,
         };
@@ -1590,11 +1902,12 @@ impl ScaleFromZeroCoordinator {
         }
 
         let deadline = Instant::now() + self.config.cold_start_timeout;
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.inner.state.lock().unwrap();
         loop {
             if let Some(lease) = pool.acquire_replica(ctx) {
                 if st.wakeup_in_flight.remove(&service_id) {
-                    self.cv.notify_all();
+                    self.inner.cv.notify_all();
+                    self.inner.async_notify.notify_waiters();
                 }
                 return Ok(lease);
             }
@@ -1608,21 +1921,114 @@ impl ScaleFromZeroCoordinator {
             let wait_for = deadline
                 .saturating_duration_since(now)
                 .min(Duration::from_millis(25));
-            let (new_st, _) = self.cv.wait_timeout(st, wait_for).unwrap();
+            let (new_st, _) = self.inner.cv.wait_timeout(st, wait_for).unwrap();
             st = new_st;
+        }
+    }
+
+    /// Non-blocking async variant of [`Self::acquire_or_hold`] for Tokio-based L7 routers.
+    ///
+    /// Runs [`ReplicaWakeup::ensure_replica`] on a blocking worker thread (coalesced across
+    /// concurrent HTTP/1.1 requests and HTTP/2 streams) so single-core Tokio reactors never stall,
+    /// and enforces the exact same hold budgets and `cold_start_timeout`.
+    pub async fn acquire_or_hold_async(
+        &self,
+        pool: &ServicePool,
+        held_bytes_len: usize,
+        ctx: &RequestContext,
+        load_ttl: Option<Duration>,
+        wakeup_override: Option<&Arc<dyn ReplicaWakeup>>,
+    ) -> Result<InFlightLease, ScaleFromZeroError> {
+        if let Some(lease) = pool.acquire_replica_with_load_ttl(ctx, load_ttl) {
+            return Ok(lease);
+        }
+        if !pool.scale_from_zero() {
+            return Err(ScaleFromZeroError::NoReadyReplicas);
+        }
+
+        let service_id = pool.service_id().to_owned();
+        let should_invoke_wakeup = {
+            let mut st = self.inner.state.lock().unwrap();
+            let svc_held = st.per_service_held.get(&service_id).copied().unwrap_or(0);
+            if st.global_held_conns >= self.config.max_held_connections_global
+                || svc_held >= self.config.max_held_connections_per_service
+                || st.global_held_bytes.saturating_add(held_bytes_len)
+                    > self.config.max_held_bytes_global
+            {
+                return Err(ScaleFromZeroError::HoldLimitExceeded);
+            }
+            st.global_held_conns += 1;
+            st.global_held_bytes += held_bytes_len;
+            *st.per_service_held.entry(service_id.clone()).or_insert(0) += 1;
+            let first = st.wakeup_in_flight.insert(service_id.clone());
+            if first {
+                st.last_wakeup_error.remove(&service_id);
+            }
+            first
+        };
+
+        let _budget = HoldBudgetGuard {
+            inner: Arc::clone(&self.inner),
+            service_id: service_id.clone(),
+            held_bytes_len,
+        };
+
+        if should_invoke_wakeup {
+            let wakeup = wakeup_override
+                .map(Arc::clone)
+                .unwrap_or_else(|| Arc::clone(&self.wakeup));
+            let inner_bg = Arc::clone(&self.inner);
+            let svc_bg = service_id.clone();
+            tokio::task::spawn_blocking(move || match wakeup.ensure_replica(&svc_bg) {
+                Ok(()) => {
+                    inner_bg.cv.notify_all();
+                    inner_bg.async_notify.notify_waiters();
+                }
+                Err(err) => {
+                    inner_bg.notify_wakeup_failed(&svc_bg, err.0);
+                }
+            });
+        }
+
+        let deadline = Instant::now() + self.config.cold_start_timeout;
+        loop {
+            // Register waiter BEFORE checking pool/error state to avoid lost wakeups.
+            let notified = self.inner.async_notify.notified();
+            if let Some(lease) = pool.acquire_replica_with_load_ttl(ctx, load_ttl) {
+                let mut st = self.inner.state.lock().unwrap();
+                if st.wakeup_in_flight.remove(&service_id) {
+                    self.inner.cv.notify_all();
+                    self.inner.async_notify.notify_waiters();
+                }
+                return Ok(lease);
+            }
+            {
+                let st = self.inner.state.lock().unwrap();
+                if let Some(err) = st.last_wakeup_error.get(&service_id) {
+                    return Err(ScaleFromZeroError::WakeupFailed(err.clone()));
+                }
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(ScaleFromZeroError::ColdStartTimeout);
+            }
+            let wait_for = deadline
+                .saturating_duration_since(now)
+                .min(Duration::from_millis(5));
+            let _ = tokio::time::timeout(wait_for, notified).await;
         }
     }
 }
 
-struct HoldBudgetGuard<'a> {
-    coord: &'a ScaleFromZeroCoordinator,
+struct HoldBudgetGuard {
+    inner: Arc<ScaleFromZeroInner>,
     service_id: String,
     held_bytes_len: usize,
 }
 
-impl Drop for HoldBudgetGuard<'_> {
+impl Drop for HoldBudgetGuard {
     fn drop(&mut self) {
-        let mut st = self.coord.state.lock().unwrap();
+        let mut st = self.inner.state.lock().unwrap();
         st.global_held_conns = st.global_held_conns.saturating_sub(1);
         st.global_held_bytes = st.global_held_bytes.saturating_sub(self.held_bytes_len);
         if let Some(c) = st.per_service_held.get_mut(&self.service_id) {

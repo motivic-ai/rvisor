@@ -102,6 +102,10 @@ impl fmt::Display for FamilyId {
 /// - [`Self::MEMORY`] captures guest address-space memory and kernel/task tables.
 /// - [`Self::GPU`] captures GPU state and device memory and is valid ONLY together with
 ///   [`Self::MEMORY`].
+///
+/// Bit positions match [`rvisor_protocol::SnapshotParts`] 1-to-1; convert across the wire
+/// boundary via [`TryFrom`] (or [`Self::from_wire`] / [`Self::to_wire`]), which enforce the
+/// shared part-set invariants.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
 #[repr(transparent)]
 pub struct SnapshotParts(pub u32);
@@ -110,6 +114,10 @@ impl SnapshotParts {
     pub const FILESYSTEM: Self = Self(1 << 0);
     pub const MEMORY: Self = Self(1 << 1);
     pub const GPU: Self = Self(1 << 2);
+    /// Filesystem + guest memory snapshot.
+    pub const FS_AND_MEMORY: Self = Self(Self::FILESYSTEM.0 | Self::MEMORY.0);
+    /// Filesystem + guest memory + GPU snapshot.
+    pub const FULL_GPU: Self = Self(Self::FILESYSTEM.0 | Self::MEMORY.0 | Self::GPU.0);
 
     const ALL_KNOWN_MASK: u32 = Self::FILESYSTEM.0 | Self::MEMORY.0 | Self::GPU.0;
 
@@ -147,6 +155,50 @@ impl SnapshotParts {
             ));
         }
         Ok(())
+    }
+
+    /// Convert a validated wire [`rvisor_protocol::SnapshotParts`] bitmask into blob
+    /// [`SnapshotParts`].
+    ///
+    /// Rejects [`rvisor_protocol::SnapshotParts::NONE`], unknown reserved bits, and invalid
+    /// combinations such as `GPU` without `MEMORY`.
+    pub fn from_wire(wire: rvisor_protocol::SnapshotParts) -> Result<Self, BlobError> {
+        Self::try_from(wire)
+    }
+
+    /// Convert a validated blob [`SnapshotParts`] bitmask into a wire
+    /// [`rvisor_protocol::SnapshotParts`].
+    pub fn to_wire(self) -> Result<rvisor_protocol::SnapshotParts, BlobError> {
+        rvisor_protocol::SnapshotParts::try_from(self)
+    }
+}
+
+impl TryFrom<rvisor_protocol::SnapshotParts> for SnapshotParts {
+    type Error = BlobError;
+
+    fn try_from(wire: rvisor_protocol::SnapshotParts) -> Result<Self, Self::Error> {
+        let parts = Self(u32::from(wire.0));
+        parts.validate()?;
+        Ok(parts)
+    }
+}
+
+impl TryFrom<SnapshotParts> for rvisor_protocol::SnapshotParts {
+    type Error = BlobError;
+
+    fn try_from(parts: SnapshotParts) -> Result<Self, Self::Error> {
+        parts.validate()?;
+        let raw = u8::try_from(parts.0).map_err(|_| {
+            BlobError::InvalidFormat(format!(
+                "SnapshotParts bits do not fit in wire u8: {:#x}",
+                parts.0
+            ))
+        })?;
+        let wire = Self(raw);
+        wire.validate().map_err(|err| {
+            BlobError::InvalidFormat(format!("invalid wire SnapshotParts {:#x}: {err}", raw))
+        })?;
+        Ok(wire)
     }
 }
 
