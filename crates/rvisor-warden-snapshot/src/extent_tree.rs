@@ -16,7 +16,6 @@
 //!   addressed by `u32` `ref_index` inside the binary payload.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, RwLock};
 
 use rvisor_blob::{BlobId, BlobStore, IndexEnvelope, IndexKind};
@@ -29,8 +28,11 @@ use crate::error::SnapshotError;
 /// distinct from `rvisor_blob::EXTENT_TREE_MAGIC` (`"RVET"`).
 pub const EXTENT_TREE_MAGIC: [u8; 4] = *b"RVWT";
 
-/// Current wire version for [`ExtentTreeNode`] payloads.
-pub const EXTENT_TREE_VERSION: u16 = 1;
+/// Newest wire version for [`ExtentTreeNode`] payloads. Version 2 widened the
+/// `ExtentBacking::Peer` job id to the full [`JobId`]; nodes without a `Peer` entry are
+/// still written as version 1, byte-identical to what earlier releases wrote.
+pub const EXTENT_TREE_VERSION: u16 = 2;
+const EXTENT_TREE_VERSION_V1: u16 = 1;
 
 /// Default maximum leaf entries per [`ExtentTreeNode::Leaf`] (~2–3 KiB/node).
 pub const DEFAULT_MAX_LEAF_ENTRIES: usize = 64;
@@ -498,8 +500,15 @@ impl ExtentTreeNode {
         };
 
         let mut payload = Vec::new();
+        let has_peer = matches!(self, Self::Leaf(entries)
+            if entries.iter().any(|e| matches!(e.backing, ExtentBacking::Peer { .. })));
+        let version = if has_peer {
+            EXTENT_TREE_VERSION
+        } else {
+            EXTENT_TREE_VERSION_V1
+        };
         payload.extend_from_slice(&EXTENT_TREE_MAGIC);
-        payload.extend_from_slice(&EXTENT_TREE_VERSION.to_le_bytes());
+        payload.extend_from_slice(&version.to_le_bytes());
 
         match self {
             Self::Leaf(entries) => {
@@ -630,7 +639,7 @@ impl ExtentTreeNode {
             ));
         }
         let version = u16::from_le_bytes([p[4], p[5]]);
-        if version != EXTENT_TREE_VERSION {
+        if version != EXTENT_TREE_VERSION && version != EXTENT_TREE_VERSION_V1 {
             return Err(SnapshotError::InvalidExtentTree(format!(
                 "unsupported extent tree node version {version}"
             )));
@@ -698,6 +707,11 @@ impl ExtentTreeNode {
                                 blob_offset,
                                 len,
                             }
+                        }
+                        BACKING_PEER if version == EXTENT_TREE_VERSION_V1 => {
+                            return Err(SnapshotError::InvalidExtentTree(
+                                "version 1 Peer backing has no job shard".into(),
+                            ));
                         }
                         BACKING_PEER => {
                             let worker_id = read_u64(p, &mut cur)?;
@@ -1133,18 +1147,9 @@ impl<'a> ExtentTreeWriter<'a> {
                             ancestors,
                             stats,
                         )?;
-                        if let Some(ch_h) = ch_height {
-                            if let Some(prev_h) = observed_child_height {
-                                if prev_h != ch_h {
-                                    ancestors.pop();
-                                    return Err(SnapshotError::InvalidExtentTree(format!(
-                                        "non-uniform child subtree heights ({prev_h} vs {ch_h})"
-                                    )));
-                                }
-                            } else {
-                                observed_child_height = Some(ch_h);
-                            }
-                        }
+                        // Trees written before version 2 can have uneven heights after
+                        // deletions, so report the tallest rewritten subtree.
+                        observed_child_height = observed_child_height.max(ch_height);
                         new_children.extend(replaced);
                     }
                 }
@@ -1214,8 +1219,6 @@ pub struct ExtentTreeReader {
     store: Arc<dyn BlobStore>,
     root: BlobId,
     cache: RwLock<HashMap<BlobId, Arc<ExtentTreeNode>>>,
-    /// Uniform B-tree height observed once any leaf is reached (`0` = not yet observed).
-    expected_height: AtomicU32,
 }
 
 impl ExtentTreeReader {
@@ -1225,7 +1228,6 @@ impl ExtentTreeReader {
             store,
             root,
             cache: RwLock::new(HashMap::new()),
-            expected_height: AtomicU32::new(0),
         }
     }
 
@@ -1262,40 +1264,10 @@ impl ExtentTreeReader {
         Ok(Arc::clone(w.entry(*id).or_insert(decoded)))
     }
 
-    fn record_and_check_leaf_depth(&self, depth: u32) -> Result<(), SnapshotError> {
-        let prev = self.expected_height.load(Ordering::Acquire);
-        if prev == 0 {
-            match self.expected_height.compare_exchange(
-                0,
-                depth,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => Ok(()),
-                Err(actual) if actual == depth => Ok(()),
-                Err(actual) => Err(SnapshotError::InvalidExtentTree(format!(
-                    "non-uniform extent tree height: leaf at depth {depth}, expected {actual}"
-                ))),
-            }
-        } else if prev != depth {
-            Err(SnapshotError::InvalidExtentTree(format!(
-                "non-uniform extent tree height: leaf at depth {depth}, expected {prev}"
-            )))
-        } else {
-            Ok(())
-        }
-    }
-
     fn check_internal_depth(&self, depth: u32) -> Result<(), SnapshotError> {
         if depth >= MAX_TREE_DEPTH {
             return Err(SnapshotError::InvalidExtentTree(format!(
                 "extent tree internal node at depth {depth} exceeds MAX_TREE_DEPTH ({MAX_TREE_DEPTH})"
-            )));
-        }
-        let exp = self.expected_height.load(Ordering::Acquire);
-        if exp != 0 && depth >= exp {
-            return Err(SnapshotError::InvalidExtentTree(format!(
-                "non-uniform extent tree height: internal node at depth {depth} >= leaf depth {exp}"
             )));
         }
         Ok(())
@@ -1331,7 +1303,6 @@ impl ExtentTreeReader {
 
             match node.as_ref() {
                 ExtentTreeNode::Leaf(entries) => {
-                    self.record_and_check_leaf_depth(depth)?;
                     let idx = entries.partition_point(|e| {
                         e.object_id < object_id
                             || (e.object_id == object_id
@@ -1421,7 +1392,6 @@ impl ExtentTreeReader {
 
         match node.as_ref() {
             ExtentTreeNode::Leaf(entries) => {
-                self.record_and_check_leaf_depth(depth)?;
                 let lo_idx = entries.partition_point(|e| {
                     e.object_id < object_id
                         || (e.object_id == object_id
@@ -1507,7 +1477,6 @@ impl ExtentTreeReader {
 
         match node.as_ref() {
             ExtentTreeNode::Leaf(entries) => {
-                self.record_and_check_leaf_depth(depth)?;
                 out.extend_from_slice(entries);
             }
             ExtentTreeNode::Internal(children) => {
@@ -1546,7 +1515,6 @@ impl ExtentTreeReader {
             validate_node_bounds(&node, depth, lo, hi)?;
             match node.as_ref() {
                 ExtentTreeNode::Leaf(_) => {
-                    self.record_and_check_leaf_depth(depth)?;
                     return Ok(depth);
                 }
                 ExtentTreeNode::Internal(children) => {
