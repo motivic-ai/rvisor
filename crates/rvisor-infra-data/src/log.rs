@@ -109,6 +109,38 @@ pub trait DataLog: Send + Sync {
 
     /// Flush and sync any pending WAL writes.
     fn flush(&self) -> Result<(), DataError>;
+
+    /// Returns `true` when this log replicates entries across a consensus group (e.g. Raft),
+    /// instructing [`crate::DataService`] to inline spilled blob payloads in log entries so
+    /// replicas with independent local blob stores stay self-contained.
+    fn is_replicated(&self) -> bool {
+        false
+    }
+
+    /// Returns `true` if this replica is currently the consensus leader (always `true` for
+    /// single-node local WAL logs).
+    fn is_leader(&self) -> bool {
+        true
+    }
+
+    /// Verify leadership before executing a mutating operation; returns
+    /// [`DataError::NotLeader`] on non-leader Raft replicas.
+    fn check_leader(&self) -> Result<(), DataError> {
+        Ok(())
+    }
+
+    /// Execute a linearizable consensus read barrier (e.g., Raft `ReadIndex`) before serving
+    /// authoritative state after leadership takeover. Returns the barrier commit index.
+    fn linearize_barrier(&self) -> Result<u64, DataError> {
+        Ok(self.last_index())
+    }
+
+    /// Return a serialized state-machine snapshot `(applied_index, snapshot_bytes)` if this log
+    /// maintains a compacted checkpoint (such as [`crate::RaftDataLog`] backed by
+    /// [`crate::DataRaftStateMachine`]).
+    fn state_snapshot(&self) -> Result<Option<(u64, Vec<u8>)>, DataError> {
+        Ok(None)
+    }
 }
 
 fn record_crc(kind: u8, index: u64, term: u64, payload: &[u8]) -> u32 {

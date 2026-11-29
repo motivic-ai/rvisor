@@ -82,9 +82,7 @@ fn map_check_error(err: LeaseCheckError, holder_id: &str, fencing_token: u64) ->
         } => DataError::LockExpired {
             expired_at_ms,
             last_token: last_token.0,
-            msg: format!(
-                "lock token {fencing_token} for '{holder_id}' expired at {expired_at_ms}"
-            ),
+            msg: format!("lock token {fencing_token} for '{holder_id}' expired at {expired_at_ms}"),
         },
         LeaseCheckError::Taken {
             current_token,
@@ -267,7 +265,13 @@ impl LockEngineState {
 
         match self
             .engine
-            .acquire(LOCK_RESOURCE, holder_id, to_lease_mode(mode), eff_ttl, now_ms)
+            .acquire(
+                LOCK_RESOURCE,
+                holder_id,
+                to_lease_mode(mode),
+                eff_ttl,
+                now_ms,
+            )
             .map_err(map_lease_error)?
         {
             AcquireOutcome::Granted(grant) => Ok(LockAcquireResp {
@@ -656,10 +660,12 @@ impl LockObject {
         if !g.commit_in_flight && g.reap_expired(now_ms) > 0 && g.waiters > 0 {
             self.cv.notify_all();
         }
-        match g
-            .engine
-            .check(LOCK_RESOURCE, holder_id, FencingToken(fencing_token), now_ms)
-        {
+        match g.engine.check(
+            LOCK_RESOURCE,
+            holder_id,
+            FencingToken(fencing_token),
+            now_ms,
+        ) {
             Ok(chk) => Ok(chk.grant.reentrant_depth.saturating_sub(1)),
             Err(err) => Err(map_check_error(err, holder_id, fencing_token)),
         }
@@ -702,10 +708,12 @@ impl LockObject {
             self.cv.notify_all();
         }
         let eff_ttl = g.resolve_ttl(ttl_ms);
-        match g
-            .engine
-            .check(LOCK_RESOURCE, holder_id, FencingToken(fencing_token), now_ms)
-        {
+        match g.engine.check(
+            LOCK_RESOURCE,
+            holder_id,
+            FencingToken(fencing_token),
+            now_ms,
+        ) {
             Ok(_) => Ok(LockRenewPlan {
                 fencing_token,
                 ttl_ms: eff_ttl,
@@ -808,10 +816,12 @@ impl LockObject {
         if g.waiters > 0 && !g.commit_in_flight && g.reap_expired(now_ms) > 0 {
             self.cv.notify_all();
         }
-        match g
-            .engine
-            .check(LOCK_RESOURCE, holder_id, FencingToken(fencing_token), now_ms)
-        {
+        match g.engine.check(
+            LOCK_RESOURCE,
+            holder_id,
+            FencingToken(fencing_token),
+            now_ms,
+        ) {
             Ok(chk) => Ok(LockCheckResp {
                 fencing_token: chk.grant.fencing_token.0,
                 expires_at_ms: chk.grant.expires_at_ms,

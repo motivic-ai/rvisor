@@ -3,11 +3,12 @@
 //! CRDT sync / global home-region forwarding.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use rvisor_blob::{BlobId, BlobStore, MemoryStore};
+use rvisor_infra_log::raft::{NodeId, RaftNode, ReplicatedLog};
 use rvisor_protocol::LeaderTerm;
 
 use crate::catalog::{
@@ -27,11 +28,15 @@ use crate::proto::{
     negotiate_data_version,
 };
 use crate::queue::QueueObject;
+use crate::raft_log::{DataRaftStateMachine, RaftDataLog};
 use crate::replication::{QuorumReplicator, RemoteRegionPool};
 use crate::ring::{MAX_LONG_POLL_WAIT_MS, RingObject};
 use crate::util::{
-    Clock, FastBuildHasher, SystemClock, generate_capability_token, generate_server_id,
+    Clock, FastBuildHasher, SystemClock, crc32c, generate_capability_token, generate_server_id,
 };
+
+const DATA_SNAPSHOT_MAGIC: [u8; 4] = *b"RVDS";
+const DATA_SNAPSHOT_VERSION: u16 = 1;
 
 // WAL command record discriminants
 const WAL_CMD_CREATE_OBJECT: u8 = 1;
@@ -255,8 +260,13 @@ pub struct DataService {
     sessions: Mutex<SessionTable>,
     replicator: Option<QuorumReplicator>,
     remote_regions: RemoteRegionPool,
-    /// Follower-side applied log index for `ReplicateLogBatch`.
+    /// Follower-side applied log index for `ReplicateLogBatch` and snapshot recovery.
     applied_index: Mutex<u64>,
+    /// Highest Raft leader term for which this `DataService` has linearized and synced
+    /// state from `self.log` (`0` when not yet synced as leader or when using local WAL).
+    synced_leader_term: AtomicU64,
+    /// Serializes leader-takeover linearization + state sync across concurrent RPCs.
+    failover_sync_mu: Mutex<()>,
     /// Active in-flight cancellable streams scoped by `(conn_id, stream_id)`.
     inflight_streams: Mutex<HashMap<(u64, u64), Arc<AtomicBool>, FastBuildHasher>>,
     /// Fast-path hint indicating whether any object with `durable_default == true` exists.
@@ -265,7 +275,8 @@ pub struct DataService {
 }
 
 impl DataService {
-    /// Open or initialize a [`DataService`], replaying all committed records from `log`.
+    /// Open or initialize a [`DataService`], restoring any compacted state snapshot and replaying
+    /// all committed tail records from `log`.
     pub fn open(
         cfg: DataServiceConfig,
         log: Arc<dyn DataLog>,
@@ -273,7 +284,7 @@ impl DataService {
         clock: Arc<dyn Clock>,
     ) -> Result<Self, DataError> {
         let spiller = BlobSpiller::new(blob_store, cfg.blob_spill_threshold);
-        let replicator = if cfg.peers.is_empty() {
+        let replicator = if cfg.peers.is_empty() || log.is_replicated() {
             None
         } else {
             Some(QuorumReplicator::start(cfg.peers.clone(), Arc::clone(&log)))
@@ -294,21 +305,157 @@ impl DataService {
             replicator,
             remote_regions,
             applied_index: Mutex::new(0),
+            synced_leader_term: AtomicU64::new(0),
+            failover_sync_mu: Mutex::new(()),
             inflight_streams: Mutex::new(HashMap::with_hasher(FastBuildHasher::new())),
             any_durable_default: AtomicBool::new(false),
             shutdown: AtomicBool::new(false),
         };
 
-        // Replay durable WAL history to recover persisted objects and state.
-        let entries = svc.log.replay_from(1)?;
-        let mut max_applied = 0u64;
-        for entry in entries {
-            svc.apply_wal_command(&entry.payload)?;
-            max_applied = max_applied.max(entry.index);
+        // If opening on a Raft leader, attempt a linearizable ReadIndex barrier first so
+        // `state_snapshot()` and `replay_from()` see every entry committed in prior terms.
+        let mut linearized_term = 0u64;
+        if svc.log.is_replicated() && svc.log.is_leader() {
+            match svc.log.linearize_barrier() {
+                Ok(_) => {
+                    linearized_term = svc.log.leader_term().0;
+                }
+                Err(DataError::NotLeader { .. }) => {}
+                Err(err) => return Err(err),
+            }
         }
-        *svc.applied_index.lock().unwrap_or_else(|e| e.into_inner()) = max_applied;
+
+        svc.sync_from_log_inner(true)?;
+        if linearized_term != 0 && svc.log.is_leader() {
+            svc.synced_leader_term
+                .store(linearized_term, Ordering::Release);
+        }
 
         Ok(svc)
+    }
+
+    /// Construct a [`DataService`] bound directly onto a [`RaftDataLog`].
+    ///
+    /// Legacy `QuorumReplicator` (`cfg.peers`) is disabled automatically because `RaftDataLog`
+    /// handles Multi-Raft quorum consensus and `InstallSnapshot` transfer natively.
+    pub fn with_raft_log<L: ReplicatedLog + ?Sized + 'static>(
+        mut cfg: DataServiceConfig,
+        raft_log: Arc<RaftDataLog<L>>,
+        blob_store: Arc<dyn BlobStore>,
+        clock: Arc<dyn Clock>,
+    ) -> Result<Self, DataError> {
+        cfg.peers.clear();
+        Self::open(cfg, raft_log, blob_store, clock)
+    }
+
+    /// Construct a [`DataService`] backed by a snapshot-capable
+    /// [`RaftNode<DataRaftStateMachine>`] with an optional `NodeId -> client_addr` hint table.
+    pub fn from_raft_node(
+        cfg: DataServiceConfig,
+        node: Arc<RaftNode<DataRaftStateMachine>>,
+        peer_addrs: HashMap<NodeId, String>,
+        blob_store: Arc<dyn BlobStore>,
+        clock: Arc<dyn Clock>,
+    ) -> Result<Self, DataError> {
+        let raft_log = Arc::new(RaftDataLog::from_node(node).with_peer_addrs(peer_addrs));
+        Self::with_raft_log(cfg, raft_log, blob_store, clock)
+    }
+
+    /// Construct a [`DataService`] backed by any generic [`ReplicatedLog`] implementation.
+    pub fn from_replicated_log<L: ReplicatedLog + ?Sized + 'static>(
+        cfg: DataServiceConfig,
+        log: Arc<L>,
+        peer_addrs: HashMap<NodeId, String>,
+        blob_store: Arc<dyn BlobStore>,
+        clock: Arc<dyn Clock>,
+    ) -> Result<Self, DataError> {
+        let raft_log = Arc::new(RaftDataLog::new(log).with_peer_addrs(peer_addrs));
+        Self::with_raft_log(cfg, raft_log, blob_store, clock)
+    }
+
+    /// Perform a linearizable consensus read barrier (`ReadIndex`) and synchronize this
+    /// service's catalog and primitive state from the replicated log / Raft state machine.
+    ///
+    /// Returns the highest applied log index after synchronization.
+    pub fn recover_leadership(&self) -> Result<u64, DataError> {
+        let _sync_guard = self
+            .failover_sync_mu
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _barrier = self.log.linearize_barrier()?;
+        let applied = self.sync_from_log_inner(true)?;
+        let term = self.log.leader_term().0;
+        if term != 0 && self.log.is_leader() {
+            self.synced_leader_term.store(term, Ordering::Release);
+        }
+        Ok(applied)
+    }
+
+    /// Synchronize this service's in-memory catalog and primitives from `self.log`'s latest
+    /// state snapshot (if available) plus any newer committed log entries.
+    pub fn sync_from_log(&self) -> Result<u64, DataError> {
+        let _sync_guard = self
+            .failover_sync_mu
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        self.sync_from_log_inner(false)
+    }
+
+    fn sync_from_log_inner(&self, force_snapshot_replace: bool) -> Result<u64, DataError> {
+        let mut applied_guard = self.applied_index.lock().unwrap_or_else(|e| e.into_inner());
+        let mut max_applied = *applied_guard;
+
+        if let Some((snap_idx, snap_bytes)) = self.log.state_snapshot()?
+            && (force_snapshot_replace || snap_idx > max_applied)
+        {
+            let (restored_idx, _restored_term) = self.restore_snapshot_unlocked(&snap_bytes)?;
+            max_applied = restored_idx.max(snap_idx);
+            *applied_guard = max_applied;
+        }
+
+        let start_from = max_applied.saturating_add(1);
+        let entries = self.log.replay_from(start_from)?;
+        for entry in entries {
+            if entry.index <= max_applied {
+                continue;
+            }
+            self.apply_wal_command(&entry.payload)?;
+            max_applied = entry.index;
+        }
+        *applied_guard = max_applied;
+        Ok(max_applied)
+    }
+
+    /// Fast-path leader term check: on single-node local WAL or steady-state Raft leadership
+    /// costs a single atomic load; on leadership takeover into a strictly higher Raft term,
+    /// linearizes via `ReadIndex` and restores the authoritative committed snapshot once.
+    fn ensure_leader_synced(&self) -> Result<(), DataError> {
+        if !self.log.is_replicated() {
+            return Ok(());
+        }
+        let term = self.log.leader_term().0;
+        if term != 0 && self.synced_leader_term.load(Ordering::Acquire) == term {
+            return Ok(());
+        }
+        let _sync_guard = self
+            .failover_sync_mu
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let term = self.log.leader_term().0;
+        if term != 0 && self.synced_leader_term.load(Ordering::Acquire) == term {
+            return Ok(());
+        }
+        if !self.log.is_leader() {
+            return self.log.check_leader();
+        }
+        let _barrier = self.log.linearize_barrier()?;
+        self.sync_from_log_inner(true)?;
+        let confirmed_term = self.log.leader_term().0;
+        if confirmed_term != 0 && self.log.is_leader() {
+            self.synced_leader_term
+                .store(confirmed_term, Ordering::Release);
+        }
+        Ok(())
     }
 
     /// Construct an in-memory single-node [`DataService`] (convenient for unit tests).
@@ -616,7 +763,7 @@ impl DataService {
     }
 
     fn inline_wal_values(&self) -> bool {
-        self.replicator.is_some()
+        self.replicator.is_some() || self.log.is_replicated()
     }
 
     fn commit_wal_bytes(&self, wal_payload: &[u8]) -> Result<u64, DataError> {
@@ -624,19 +771,25 @@ impl DataService {
         if let Some(ref repl) = self.replicator {
             repl.replicate_and_wait(idx, self.cfg.quorum_timeout)?;
         }
+        if self.log.is_replicated() {
+            let mut applied = self.applied_index.lock().unwrap_or_else(|e| e.into_inner());
+            if idx > *applied {
+                *applied = idx;
+            }
+        }
         Ok(idx)
     }
 
     /// Execute an unconditional durable mutation with strict WAL-before-mutate AND strict
     /// WAL-index apply order, coalescing `fdatasync` across concurrent threads on the same object
-    /// when running single-node local WAL group commit (`self.replicator.is_none()`).
+    /// when running single-node local WAL group commit (`self.replicator.is_none()` and not Raft).
     fn commit_ordered_durable<R: Send + 'static>(
         &self,
         entry: &ObjectEntry,
         wal_payload: &[u8],
         apply_fn: impl FnOnce() -> R + Send + 'static,
     ) -> Result<R, DataError> {
-        if self.replicator.is_some() {
+        if self.replicator.is_some() || self.log.is_replicated() {
             let _gate = entry.durable_gate.lock().unwrap_or_else(|e| e.into_inner());
             entry.pending_applies.wait_empty();
             self.ensure_object_logged(entry)?;
@@ -835,6 +988,30 @@ impl DataService {
 
         let durable_flag = (flags & FLAG_DURABLE) != 0;
         let stale_ok = (flags & FLAG_STALE_OK) != 0;
+
+        if self.log.is_replicated() {
+            if is_replicated_mutating_opcode(opcode) {
+                if let Err(err) = self
+                    .log
+                    .check_leader()
+                    .and_then(|()| self.ensure_leader_synced())
+                {
+                    return (Err(err), req_payload);
+                }
+            } else if is_replicated_read_opcode(opcode) {
+                if self.log.is_leader() {
+                    if let Err(err) = self.ensure_leader_synced() {
+                        return (Err(err), req_payload);
+                    }
+                } else if stale_ok {
+                    if let Err(err) = self.sync_from_log() {
+                        return (Err(err), req_payload);
+                    }
+                } else if let Err(err) = self.log.check_leader() {
+                    return (Err(err), req_payload);
+                }
+            }
+        }
 
         // Zero-copy fast path for RingAppend and QueuePut (transfers `req_payload` into Arc
         // only when no oversized spilled sibling would pin the request buffer).
@@ -1050,6 +1227,10 @@ impl DataService {
         &self,
         mut req: CreateOrOpenReq,
     ) -> Result<CreateOrOpenResp, DataError> {
+        if self.log.is_replicated() {
+            self.log.check_leader()?;
+            self.ensure_leader_synced()?;
+        }
         let now_ms = self.clock.now_ms();
         if let (Some(lo), Some(hi)) = (req.min_val, req.max_val)
             && lo > hi
@@ -2475,7 +2656,10 @@ impl DataService {
             w.write_u8(WAL_CMD_COUNTER_ADD);
             w.write_u64(object_id);
             w.write_i64(delta);
-            if self.replicator.is_none() && counter.is_safe_to_pipeline_add(delta) {
+            if self.replicator.is_none()
+                && !self.log.is_replicated()
+                && counter.is_safe_to_pipeline_add(delta)
+            {
                 let entry_clone = Arc::clone(&entry);
                 self.commit_ordered_durable(&entry, w.as_slice(), move || {
                     let PrimitiveBody::Counter(ref c) = entry_clone.body else {
@@ -3269,19 +3453,16 @@ impl DataService {
             return Ok(());
         }
 
-        // Persist replicated entries into local WAL, then apply committed entries in index order.
+        // Persist ALL replicated entries into local WAL first, then apply committed entries
+        // strictly in ascending index order so previously persisted uncommitted entries are
+        // never skipped or applied out of order.
         let mut applied_guard = self.applied_index.lock().unwrap_or_else(|e| e.into_inner());
         let mut new_last = local_last;
         for (idx, term, data) in entries {
             if idx > new_last {
                 new_last = self.log.append_replicated(idx, LeaderTerm(term), &data)?;
             }
-            if idx <= commit_index && idx > *applied_guard {
-                self.apply_wal_command(&data)?;
-                *applied_guard = idx;
-            }
         }
-        // Apply any previously-persisted entries newly covered by `commit_index`.
         let apply_target = commit_index.min(new_last);
         if apply_target > *applied_guard {
             let pending = self.log.replay_from(*applied_guard + 1)?;
@@ -3301,10 +3482,226 @@ impl DataService {
     }
 
     // -----------------------------------------------------------------------
+    // Deterministic State Snapshot & Restore (Raft Compaction / InstallSnapshot)
+    // -----------------------------------------------------------------------
+
+    pub(crate) fn set_applied_index(&self, idx: u64) {
+        let mut guard = self.applied_index.lock().unwrap_or_else(|e| e.into_inner());
+        if idx > *guard {
+            *guard = idx;
+        }
+    }
+
+    pub(crate) fn on_leader_term_change(&self, term: LeaderTerm) {
+        let entries: Vec<Arc<ObjectEntry>> = {
+            let cat = self.catalog.read().unwrap_or_else(|e| e.into_inner());
+            cat.by_id.values().cloned().collect()
+        };
+        for entry in entries {
+            if let PrimitiveBody::Lock(ref lock) = entry.body {
+                lock.on_leader_change(term, 0);
+            }
+        }
+    }
+
+    /// Serialize the full durable catalog and all logged primitive bodies into a canonical,
+    /// self-contained, CRC32C-verified `RVDS` v1 snapshot suitable for Raft compaction and
+    /// `InstallSnapshot` transfer.
+    pub fn encode_snapshot(
+        &self,
+        last_applied_index: u64,
+        last_applied_term: LeaderTerm,
+    ) -> Result<Vec<u8>, DataError> {
+        let (next_object_id, mut entries): (u64, Vec<Arc<ObjectEntry>>) = {
+            let cat = self.catalog.read().unwrap_or_else(|e| e.into_inner());
+            let list = cat
+                .by_id
+                .values()
+                .filter(|e| e.logged_in_wal_fast.load(Ordering::Acquire))
+                .cloned()
+                .collect();
+            (cat.next_object_id, list)
+        };
+        entries.sort_unstable_by_key(|e| e.meta.object_id);
+
+        let mut w = BinWriter::with_capacity(64 + entries.len() * 128);
+        w.write_raw(&DATA_SNAPSHOT_MAGIC);
+        w.write_u16(DATA_SNAPSHOT_VERSION);
+        w.write_u16(0); // reserved
+        w.write_u64(last_applied_index);
+        w.write_u64(last_applied_term.0);
+        w.write_u64(next_object_id);
+        w.write_u32(entries.len() as u32);
+
+        let mut body_w = BinWriter::with_capacity(256);
+        for entry in entries {
+            w.write_u64(entry.meta.object_id);
+            entry.create_params.encode(&mut w);
+            body_w.clear();
+            match &entry.body {
+                PrimitiveBody::Ring(ring) => ring.encode_snapshot(&self.spiller, &mut body_w)?,
+                PrimitiveBody::Queue(queue) => queue.encode_snapshot(&self.spiller, &mut body_w)?,
+                PrimitiveBody::Dict(dict) => dict.encode_snapshot(&self.spiller, &mut body_w)?,
+                PrimitiveBody::Counter(counter) => counter.encode_snapshot(&mut body_w),
+                PrimitiveBody::Lock(lock) => {
+                    let lease_snap = lock.encode_snapshot()?;
+                    body_w.write_raw(&lease_snap);
+                }
+                PrimitiveBody::Future(fut) => fut.encode_snapshot(&self.spiller, &mut body_w)?,
+            }
+            w.write_bytes(body_w.as_slice());
+        }
+
+        let checksum = crc32c(w.as_slice());
+        w.write_u32(checksum);
+        Ok(w.into_vec())
+    }
+
+    /// Replace this service's catalog and primitive state from a snapshot produced by
+    /// [`Self::encode_snapshot`], returning `(last_applied_index, last_applied_term)`.
+    pub fn restore_snapshot(&self, bytes: &[u8]) -> Result<(u64, LeaderTerm), DataError> {
+        let mut applied_guard = self.applied_index.lock().unwrap_or_else(|e| e.into_inner());
+        let (idx, term) = self.restore_snapshot_unlocked(bytes)?;
+        *applied_guard = idx;
+        Ok((idx, term))
+    }
+
+    fn restore_snapshot_unlocked(&self, bytes: &[u8]) -> Result<(u64, LeaderTerm), DataError> {
+        if bytes.len() < 40 {
+            return Err(DataError::InvalidFrame(format!(
+                "data snapshot truncated: {} bytes < 40",
+                bytes.len()
+            )));
+        }
+        let (payload, crc_tail) = bytes.split_at(bytes.len() - 4);
+        let expected_crc = u32::from_le_bytes(crc_tail.try_into().unwrap());
+        let actual_crc = crc32c(payload);
+        if actual_crc != expected_crc {
+            return Err(DataError::InvalidFrame(format!(
+                "data snapshot CRC32C mismatch: expected {expected_crc:#010x}, got {actual_crc:#010x}"
+            )));
+        }
+
+        let mut r = BinReader::new(payload);
+        let magic = [r.read_u8()?, r.read_u8()?, r.read_u8()?, r.read_u8()?];
+        if magic != DATA_SNAPSHOT_MAGIC {
+            return Err(DataError::InvalidFrame(format!(
+                "invalid data snapshot magic: {magic:?}"
+            )));
+        }
+        let version = r.read_u16()?;
+        if version != DATA_SNAPSHOT_VERSION {
+            return Err(DataError::InvalidFrame(format!(
+                "unsupported data snapshot version: {version}"
+            )));
+        }
+        let reserved = r.read_u16()?;
+        if reserved != 0 {
+            return Err(DataError::InvalidFrame(
+                "non-zero reserved bytes in data snapshot header".into(),
+            ));
+        }
+        let last_applied_index = r.read_u64()?;
+        let last_applied_term = LeaderTerm(r.read_u64()?);
+        let mut next_object_id = r.read_u64()?;
+        let object_count = r.read_checked_count(16)?;
+
+        let mut by_id = HashMap::with_capacity_and_hasher(object_count, FastBuildHasher::new());
+        let mut by_name = HashMap::with_capacity_and_hasher(object_count, FastBuildHasher::new());
+        let mut any_durable_default = false;
+
+        for _ in 0..object_count {
+            let object_id = r.read_u64()?;
+            let req = CreateOrOpenReq::decode(&mut r)?;
+            let body_bytes = r.read_bytes_slice()?;
+
+            if object_id >= next_object_id {
+                next_object_id = object_id.saturating_add(1);
+            }
+
+            let body = build_primitive_body(&req, self.cfg.region_id, 0, 0)?;
+            match &body {
+                PrimitiveBody::Ring(ring) => {
+                    let mut br = BinReader::new(body_bytes);
+                    ring.restore_snapshot(&self.spiller, &mut br)?;
+                    br.finish()?;
+                }
+                PrimitiveBody::Queue(queue) => {
+                    let mut br = BinReader::new(body_bytes);
+                    queue.restore_snapshot(&self.spiller, &mut br)?;
+                    br.finish()?;
+                }
+                PrimitiveBody::Dict(dict) => {
+                    let mut br = BinReader::new(body_bytes);
+                    dict.restore_snapshot(&self.spiller, &mut br)?;
+                    br.finish()?;
+                }
+                PrimitiveBody::Counter(counter) => {
+                    let mut br = BinReader::new(body_bytes);
+                    counter.restore_snapshot(&mut br)?;
+                    br.finish()?;
+                }
+                PrimitiveBody::Lock(lock) => {
+                    lock.restore_snapshot(body_bytes)?;
+                }
+                PrimitiveBody::Future(fut) => {
+                    let mut br = BinReader::new(body_bytes);
+                    fut.restore_snapshot(&self.spiller, &mut br)?;
+                    br.finish()?;
+                }
+            }
+
+            let ephemeral = req.name.is_empty();
+            let durable_default = req.durable_default || req.kind.always_durable();
+            if durable_default {
+                any_durable_default = true;
+            }
+            let meta = ObjectMeta {
+                object_id,
+                kind: req.kind,
+                namespace: req.namespace.clone(),
+                name: req.name.clone(),
+                ephemeral,
+                session_id: 0,
+                standalone_expires_at_ms: None,
+                consistency: req.consistency,
+                durable_default,
+                home_region: if req.home_region.is_empty() {
+                    self.cfg.region_name.clone()
+                } else {
+                    req.home_region.clone()
+                },
+                remote_object_id: None,
+            };
+            let entry = Arc::new(ObjectEntry::new(meta, req.clone(), true, body));
+            if !ephemeral {
+                by_name.insert((req.namespace, req.name), object_id);
+            }
+            by_id.insert(object_id, entry);
+        }
+        r.finish()?;
+
+        let old_entries: Vec<Arc<ObjectEntry>> = {
+            let mut cat = self.catalog.write().unwrap_or_else(|e| e.into_inner());
+            let old = std::mem::replace(&mut cat.by_id, by_id);
+            cat.by_name = by_name;
+            cat.next_object_id = next_object_id.max(1);
+            old.into_values().collect()
+        };
+        self.any_durable_default
+            .store(any_durable_default, Ordering::Release);
+        for old in old_entries {
+            old.close_and_wake();
+        }
+
+        Ok((last_applied_index, last_applied_term))
+    }
+
+    // -----------------------------------------------------------------------
     // Deterministic WAL Command Replay (Startup Recovery + Follower Apply)
     // -----------------------------------------------------------------------
 
-    fn apply_wal_command(&self, bytes: &[u8]) -> Result<(), DataError> {
+    pub(crate) fn apply_wal_command(&self, bytes: &[u8]) -> Result<(), DataError> {
         let mut r = BinReader::new(bytes);
         let cmd = r.read_u8()?;
         match cmd {
@@ -3698,4 +4095,50 @@ fn encode_wal_create_object(
     req.encode(w);
     w.write_u128(read_token);
     w.write_u128(write_token);
+}
+
+#[inline]
+const fn is_replicated_mutating_opcode(opcode: Opcode) -> bool {
+    matches!(
+        opcode,
+        Opcode::CreateOrOpenObject
+            | Opcode::DeleteObject
+            | Opcode::RingAppend
+            | Opcode::QueuePut
+            | Opcode::QueueGet
+            | Opcode::QueueAck
+            | Opcode::QueueNack
+            | Opcode::DictPut
+            | Opcode::DictDelete
+            | Opcode::DictCas
+            | Opcode::DictTx
+            | Opcode::DictClear
+            | Opcode::CounterAdd
+            | Opcode::CounterSet
+            | Opcode::CounterCas
+            | Opcode::LockAcquire
+            | Opcode::LockRelease
+            | Opcode::LockRenew
+            | Opcode::FutureResolve
+            | Opcode::FutureSubscribe
+            | Opcode::FutureAckNotification
+    )
+}
+
+#[inline]
+const fn is_replicated_read_opcode(opcode: Opcode) -> bool {
+    matches!(
+        opcode,
+        Opcode::ListObjects
+            | Opcode::RingFetch
+            | Opcode::RingSeek
+            | Opcode::RingStats
+            | Opcode::QueueStats
+            | Opcode::DictGet
+            | Opcode::DictKeys
+            | Opcode::DictLen
+            | Opcode::CounterGet
+            | Opcode::LockCheck
+            | Opcode::FutureAwait
+    )
 }

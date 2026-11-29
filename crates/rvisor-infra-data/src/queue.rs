@@ -10,7 +10,7 @@ use rvisor_blob::BlobId;
 
 use crate::catalog::{BlobSpiller, StoredValue};
 use crate::error::DataError;
-use crate::proto::{BinWriter, MAX_DATA_FRAME_LEN, QueuePutResp, QueueStatsResp};
+use crate::proto::{BinReader, BinWriter, MAX_DATA_FRAME_LEN, QueuePutResp, QueueStatsResp};
 use crate::ring::MAX_LONG_POLL_WAIT_MS;
 use crate::util::{Clock, FastBuildHasher};
 
@@ -774,5 +774,72 @@ impl QueueObject {
             total_redelivered: g.total_redelivered,
             single_reader: g.single_reader,
         }
+    }
+
+    /// Encode canonical self-contained binary state for Raft snapshotting.
+    ///
+    /// Unacknowledged `in_flight` entries are folded back into `ready` ordered by `seq`,
+    /// matching WAL crash-recovery semantics.
+    pub fn encode_snapshot(
+        &self,
+        spiller: &BlobSpiller,
+        w: &mut BinWriter,
+    ) -> Result<(), DataError> {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        w.write_u64(g.next_seq);
+        w.write_u64(g.total_enqueued);
+        w.write_u64(g.total_acked);
+        w.write_u64(g.total_redelivered);
+
+        let mut all: Vec<&QueueEntry> = Vec::with_capacity(g.ready.len() + g.in_flight.len());
+        all.extend(g.ready.iter());
+        all.extend(g.in_flight.values().map(|inf| &inf.entry));
+        all.sort_unstable_by_key(|e| e.seq);
+
+        w.write_u32(all.len() as u32);
+        for entry in all {
+            w.write_u64(entry.seq);
+            w.write_u32(entry.attempts);
+            spiller.encode_wal_value(&entry.payload, true, w)?;
+        }
+        Ok(())
+    }
+
+    /// Restore queue state from a snapshot produced by [`Self::encode_snapshot`].
+    pub fn restore_snapshot(
+        &self,
+        spiller: &BlobSpiller,
+        r: &mut BinReader<'_>,
+    ) -> Result<(), DataError> {
+        let next_seq = r.read_u64()?;
+        let total_enqueued = r.read_u64()?;
+        let total_acked = r.read_u64()?;
+        let total_redelivered = r.read_u64()?;
+        let count = r.read_checked_count(17)?;
+        let mut ready = VecDeque::with_capacity(count);
+        for _ in 0..count {
+            let seq = r.read_u64()?;
+            let attempts = r.read_u32()?;
+            let payload = spiller.decode_wal_value(r)?;
+            ready.push_back(QueueEntry {
+                seq,
+                attempts,
+                payload,
+            });
+        }
+
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.next_seq = next_seq;
+        g.next_delivery_id = 1;
+        g.total_enqueued = total_enqueued;
+        g.total_acked = total_acked;
+        g.total_redelivered = total_redelivered;
+        g.ready = ready;
+        g.in_flight.clear();
+        g.expirations.clear();
+        if g.waiters > 0 {
+            self.cv.notify_all();
+        }
+        Ok(())
     }
 }
