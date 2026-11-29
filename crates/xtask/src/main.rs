@@ -102,7 +102,7 @@ fn workspace_root() -> PathBuf {
 }
 
 fn cmd_check(root: &Path) -> Result<(), String> {
-    println!("==> Checking repository crate policies (unsafe allowlist & Rule H1 DAG)");
+    println!("==> Checking repository crate policies (Rules 1/4/5, Rule H1 DAG, toolchain)");
     verify_repo_policies(root)?;
 
     println!("==> Checking formatting (cargo fmt --all -- --check)");
@@ -811,8 +811,9 @@ fn verify_repo_policies(root: &Path) -> Result<(), String> {
 }
 
 /// Collect every Rust crate root file inside `crate_dir`:
-/// `src/lib.rs`, `src/main.rs`, `build.rs`, and top-level `*.rs` files under
-/// `src/bin/`, `tests/`, `benches/`, and `examples/`.
+/// `src/lib.rs`, `src/main.rs`, `build.rs`, top-level `*.rs` files under
+/// `src/bin/`, `tests/`, `benches/`, and `examples/`, and Cargo's multi-file
+/// crate roots `<subdir>/<name>/main.rs` (excluding helper modules like `tests/common/mod.rs`).
 fn collect_crate_roots(crate_dir: &Path) -> Result<Vec<PathBuf>, String> {
     let mut roots = Vec::new();
     for rel in ["src/lib.rs", "src/main.rs", "build.rs"] {
@@ -829,7 +830,16 @@ fn collect_crate_roots(crate_dir: &Path) -> Result<Vec<PathBuf>, String> {
         let mut files: Vec<PathBuf> = fs::read_dir(&dir)
             .map_err(|e| format!("failed to read {}: {e}", dir.display()))?
             .filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|p| p.is_file() && p.extension().and_then(|s| s.to_str()) == Some("rs"))
+            .filter_map(|p| {
+                if p.is_file() && p.extension().and_then(|s| s.to_str()) == Some("rs") {
+                    Some(p)
+                } else if p.is_dir() {
+                    let main_rs = p.join("main.rs");
+                    main_rs.is_file().then_some(main_rs)
+                } else {
+                    None
+                }
+            })
             .collect();
         files.sort();
         roots.extend(files);
@@ -854,16 +864,26 @@ fn check_toolchain_dockerfile_match(toolchain_toml: &str, dockerfile: &str) -> R
     let channel = toolchain_toml.lines().find_map(|raw| {
         let line = strip_toml_comment(raw).trim();
         let (k, v) = line.split_once('=')?;
-        (k.trim() == "channel").then(|| unquote_toml_str(v).to_owned())
+        let val = unquote_toml_str(v);
+        (k.trim() == "channel" && !val.is_empty()).then(|| val.to_owned())
     });
     let Some(channel) = channel else {
-        return Err("rust-toolchain.toml is missing `channel = \"...\"`".into());
+        return Err("rust-toolchain.toml is missing non-empty `channel = \"...\"`".into());
     };
-    let expected_prefix = format!("FROM rust:{channel}-");
-    let exact_match = format!("FROM rust:{channel}");
+    let expected_prefix = format!("rust:{channel}-");
+    let exact_match = format!("rust:{channel}");
     let matched = dockerfile.lines().any(|raw| {
-        let line = raw.trim();
-        line.starts_with(&expected_prefix) || line == exact_match
+        let mut tokens = raw.split_whitespace();
+        let Some(first) = tokens.next() else {
+            return false;
+        };
+        if !first.eq_ignore_ascii_case("FROM") {
+            return false;
+        }
+        let Some(image) = tokens.find(|tok| !tok.starts_with("--")) else {
+            return false;
+        };
+        image.starts_with(&expected_prefix) || image == exact_match
     });
     if !matched {
         return Err(format!(
@@ -879,12 +899,31 @@ fn check_toolchain_dockerfile_match(toolchain_toml: &str, dockerfile: &str) -> R
 fn check_workspace_deps_toml(cargo_toml: &Path, text: &str) -> Result<(), String> {
     let mut section = DepSection::None;
     let mut bracket_depth: i32 = 0;
+    let mut pending_inline: Option<(String, String)> = None;
 
     for raw in text.lines() {
         let line = strip_toml_comment(raw).trim();
         if line.is_empty() {
             continue;
         }
+
+        if let Some((dep_key, mut acc)) = pending_inline.take() {
+            acc.push(' ');
+            acc.push_str(line);
+            update_bracket_depth(line, &mut bracket_depth);
+            if bracket_depth == 0 {
+                if !inline_table_has_workspace_true(&acc) {
+                    return Err(format!(
+                        "repo rule 5 violation: {} declares `{dep_key}` without `workspace = true`",
+                        cargo_toml.display()
+                    ));
+                }
+            } else {
+                pending_inline = Some((dep_key, acc));
+            }
+            continue;
+        }
+
         if bracket_depth == 0 && line.starts_with('[') && line.ends_with(']') {
             if line.starts_with("[[") {
                 section = DepSection::None;
@@ -904,7 +943,7 @@ fn check_workspace_deps_toml(cargo_toml: &Path, text: &str) -> Result<(), String
             match section {
                 DepSection::DepTable => {
                     if let Some(dep_key) = key_parts.first() {
-                        // Direct string version: `foo = "1.0"`
+                        // Direct string version: `foo = "1.0"` or `foo.version = "1.0"`
                         if rhs_trim.starts_with('"') || rhs_trim.starts_with('\'') {
                             if key_parts.len() == 1
                                 || matches!(
@@ -918,13 +957,18 @@ fn check_workspace_deps_toml(cargo_toml: &Path, text: &str) -> Result<(), String
                                 ));
                             }
                         } else if rhs_trim.starts_with('{') {
-                            let has_ws = inline_table_has_workspace_true(rhs_trim);
-                            if !has_ws {
-                                return Err(format!(
-                                    "repo rule 5 violation: {} declares `{dep_key}` without `workspace = true`",
-                                    cargo_toml.display()
-                                ));
+                            update_bracket_depth(line, &mut bracket_depth);
+                            if bracket_depth == 0 {
+                                if !inline_table_has_workspace_true(rhs_trim) {
+                                    return Err(format!(
+                                        "repo rule 5 violation: {} declares `{dep_key}` without `workspace = true`",
+                                        cargo_toml.display()
+                                    ));
+                                }
+                            } else {
+                                pending_inline = Some((dep_key.clone(), rhs_trim.to_owned()));
                             }
+                            continue;
                         }
                     }
                 }
@@ -947,7 +991,63 @@ fn check_workspace_deps_toml(cargo_toml: &Path, text: &str) -> Result<(), String
         update_bracket_depth(line, &mut bracket_depth);
     }
 
+    if let Some((dep_key, acc)) = pending_inline
+        && !inline_table_has_workspace_true(&acc)
+    {
+        return Err(format!(
+            "repo rule 5 violation: {} declares `{dep_key}` without `workspace = true`",
+            cargo_toml.display()
+        ));
+    }
+
     Ok(())
+}
+
+/// Split top-level comma-separated entries inside a `{ ... }` inline table while
+/// respecting single/double quotes and nested `[...]` / `{...}` delimiters.
+fn split_top_level_inline_entries(inner: &str) -> Vec<&str> {
+    let mut entries = Vec::new();
+    let mut start = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut depth = 0usize;
+
+    for (idx, ch) in inner.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if in_double {
+            if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+            continue;
+        }
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_double = true,
+            '\'' => in_single = true,
+            '[' | '{' => depth += 1,
+            ']' | '}' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                entries.push(&inner[start..idx]);
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    if start <= inner.len() {
+        entries.push(&inner[start..]);
+    }
+    entries
 }
 
 fn classify_any_dep_header(header: &str) -> DepSection {
@@ -980,7 +1080,7 @@ fn inline_table_has_workspace_true(rhs: &str) -> bool {
     if end <= start {
         return false;
     }
-    for entry in rhs[start + 1..end].split(',') {
+    for entry in split_top_level_inline_entries(&rhs[start + 1..end]) {
         if let Some((k, v)) = entry.split_once('=')
             && unquote_toml_str(k) == "workspace"
             && v.trim() == "true"
@@ -1043,8 +1143,84 @@ fn check_kernel_dag_toml(cargo_toml: &Path, pos: usize, text: &str) -> Result<()
     Ok(())
 }
 
+/// Skip a nested Rust block comment (`/* ... */`) starting at `bytes[*i] == b'/' && bytes[*i + 1] == b'*'`.
+/// Returns `false` if the block comment is unclosed before EOF.
+fn skip_rust_block_comment(bytes: &[u8], i: &mut usize) -> bool {
+    let mut depth = 1usize;
+    *i += 2;
+    while *i + 1 < bytes.len() && depth > 0 {
+        if bytes[*i..].starts_with(b"/*") {
+            depth += 1;
+            *i += 2;
+        } else if bytes[*i..].starts_with(b"*/") {
+            depth -= 1;
+            *i += 2;
+        } else {
+            *i += 1;
+        }
+    }
+    depth == 0
+}
+
+/// Skip a Rust normal string (`"..."`) starting at `bytes[*i] == b'"'`.
+fn skip_rust_string(bytes: &[u8], i: &mut usize) -> bool {
+    *i += 1;
+    while *i < bytes.len() {
+        if bytes[*i] == b'\\' {
+            *i += 2;
+            continue;
+        }
+        if bytes[*i] == b'"' {
+            *i += 1;
+            return true;
+        }
+        *i += 1;
+    }
+    false
+}
+
+/// Try to skip a Rust raw string (`r"..."`, `r#"..."#`, `br#"..."#`, `cr#"..."#`) at `*i`.
+/// Returns `Some(true)` if consumed cleanly, `Some(false)` if unclosed, or `None` if not a raw string.
+fn try_skip_rust_raw_string(bytes: &[u8], i: &mut usize) -> Option<bool> {
+    let mut j = *i;
+    if bytes[j] == b'b' || bytes[j] == b'c' {
+        j += 1;
+    }
+    if j >= bytes.len() || bytes[j] != b'r' {
+        return None;
+    }
+    j += 1;
+    let mut hashes = 0usize;
+    while j < bytes.len() && bytes[j] == b'#' {
+        hashes += 1;
+        j += 1;
+    }
+    if j >= bytes.len() || bytes[j] != b'"' {
+        return None;
+    }
+    j += 1;
+    while j < bytes.len() {
+        if bytes[j] == b'"' {
+            let mut k = j + 1;
+            let mut matched = 0usize;
+            while k < bytes.len() && matched < hashes && bytes[k] == b'#' {
+                matched += 1;
+                k += 1;
+            }
+            if matched == hashes {
+                *i = k;
+                return Some(true);
+            }
+        }
+        j += 1;
+    }
+    *i = bytes.len();
+    Some(false)
+}
+
 /// Scan crate-level inner attributes at the top of a Rust source file (skipping
-/// arbitrarily long license/doc headers and block comments) for `#![forbid(unsafe_code)]`.
+/// arbitrarily long license/doc headers, nested block comments, and literals inside
+/// attributes) for `#![forbid(unsafe_code)]` (or `#![forbid(..., unsafe_code, ...)]`).
 fn has_forbid_unsafe_attr(source: &str) -> bool {
     let bytes = source.as_bytes();
     let mut i = 0;
@@ -1071,26 +1247,58 @@ fn has_forbid_unsafe_attr(source: &str) -> bool {
         }
         // Skip nested block comments (`/* ... */`, `/*! ... */`).
         if bytes[i..].starts_with(b"/*") {
-            let mut depth = 1usize;
-            i += 2;
-            while i + 1 < bytes.len() && depth > 0 {
-                if bytes[i..].starts_with(b"/*") {
-                    depth += 1;
-                    i += 2;
-                } else if bytes[i..].starts_with(b"*/") {
-                    depth -= 1;
-                    i += 2;
-                } else {
-                    i += 1;
-                }
+            if !skip_rust_block_comment(bytes, &mut i) {
+                return false;
             }
             continue;
         }
-        // Parse an inner crate attribute `#![ ... ]`.
+        // Parse an inner crate attribute `#![ ... ]` while respecting strings, chars, and comments.
         if bytes[i..].starts_with(b"#![") {
             let start = i;
+            i += 2; // point at '['
             let mut depth = 0usize;
             while i < bytes.len() {
+                if bytes[i..].starts_with(b"//") {
+                    while i < bytes.len() && bytes[i] != b'\n' {
+                        i += 1;
+                    }
+                    continue;
+                }
+                if bytes[i..].starts_with(b"/*") {
+                    if !skip_rust_block_comment(bytes, &mut i) {
+                        return false;
+                    }
+                    continue;
+                }
+                if let Some(ok) = try_skip_rust_raw_string(bytes, &mut i) {
+                    if !ok {
+                        return false;
+                    }
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    if !skip_rust_string(bytes, &mut i) {
+                        return false;
+                    }
+                    continue;
+                }
+                if bytes[i] == b'\'' {
+                    // Character literal (`'x'`, `'\''`, `'\u{...}'`) vs lifetime (`'a`).
+                    if i + 2 < bytes.len() && bytes[i + 1] == b'\\' {
+                        // Escaped char literal ends at the next `'`.
+                        let mut k = i + 3;
+                        while k < bytes.len() && bytes[k] != b'\'' && bytes[k] != b'\n' {
+                            k += 1;
+                        }
+                        if k < bytes.len() && bytes[k] == b'\'' {
+                            i = k + 1;
+                            continue;
+                        }
+                    } else if i + 2 < bytes.len() && bytes[i + 2] == b'\'' {
+                        i += 3;
+                        continue;
+                    }
+                }
                 if bytes[i] == b'[' {
                     depth += 1;
                 } else if bytes[i] == b']' {
@@ -1102,9 +1310,10 @@ fn has_forbid_unsafe_attr(source: &str) -> bool {
                 }
                 i += 1;
             }
-            let attr = &source[start..i];
-            let compact: String = attr.chars().filter(|c| !c.is_whitespace()).collect();
-            if compact == "#![forbid(unsafe_code)]" {
+            if depth != 0 {
+                return false;
+            }
+            if attr_forbids_unsafe_code(&source[start..i]) {
                 return true;
             }
             continue;
@@ -1113,6 +1322,17 @@ fn has_forbid_unsafe_attr(source: &str) -> bool {
         break;
     }
     false
+}
+
+fn attr_forbids_unsafe_code(attr: &str) -> bool {
+    let compact: String = attr.chars().filter(|c| !c.is_whitespace()).collect();
+    let Some(inner) = compact
+        .strip_prefix("#![forbid(")
+        .and_then(|s| s.strip_suffix(")]"))
+    else {
+        return false;
+    };
+    inner.split(',').any(|lint| lint == "unsafe_code")
 }
 
 /// Strip an inline TOML `#` comment outside single or double quotes.
@@ -1496,12 +1716,18 @@ mod tests {
         }
         long_header.push_str("/* outer /* nested */ comment */\n");
         long_header.push_str("//! crate doc\n");
-        long_header.push_str("#![allow(dead_code)]\n");
-        long_header.push_str("#![forbid(unsafe_code)]\nfn main() {}\n");
+        long_header.push_str("#![doc = \"See ] and [ here\"]\n");
+        long_header.push_str("#![doc = r#\"Raw [string] with ]\"#]\n");
+        long_header.push_str("#![allow(\n // tracking [123\n dead_code\n)]\n");
+        long_header.push_str("#![forbid(unsafe_code, missing_docs)]\nfn main() {}\n");
         assert!(has_forbid_unsafe_attr(&long_header));
+        assert!(has_forbid_unsafe_attr("#![forbid(unsafe_code,)]\n"));
 
         assert!(!has_forbid_unsafe_attr(
             "// #![forbid(unsafe_code)]\nfn main() {}\n"
+        ));
+        assert!(!has_forbid_unsafe_attr(
+            "/* unclosed comment #![forbid(unsafe_code)]\n"
         ));
         assert!(!has_forbid_unsafe_attr(
             "fn main() {}\n#![forbid(unsafe_code)]\n"
@@ -1509,13 +1735,42 @@ mod tests {
     }
 
     #[test]
+    fn collect_crate_roots_discovers_subdir_main_and_skips_helpers() {
+        let dir = env::temp_dir().join(format!("xtask-roots-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("src/bin/tool")).unwrap();
+        fs::create_dir_all(dir.join("tests/common")).unwrap();
+        fs::create_dir_all(dir.join("tests/suite")).unwrap();
+        fs::write(dir.join("src/lib.rs"), "").unwrap();
+        fs::write(dir.join("src/bin/tool/main.rs"), "").unwrap();
+        fs::write(dir.join("tests/common/mod.rs"), "").unwrap();
+        fs::write(dir.join("tests/suite/main.rs"), "").unwrap();
+        fs::write(dir.join("tests/basic.rs"), "").unwrap();
+
+        let roots = collect_crate_roots(&dir).unwrap();
+        let rels: Vec<String> = roots
+            .iter()
+            .map(|p| p.strip_prefix(&dir).unwrap().to_string_lossy().into_owned())
+            .collect();
+        let _ = fs::remove_dir_all(&dir);
+
+        assert!(rels.contains(&"src/lib.rs".to_owned()));
+        assert!(rels.contains(&"src/bin/tool/main.rs".to_owned()));
+        assert!(rels.contains(&"tests/suite/main.rs".to_owned()));
+        assert!(rels.contains(&"tests/basic.rs".to_owned()));
+        assert!(!rels.contains(&"tests/common/mod.rs".to_owned()));
+    }
+
+    #[test]
     fn workspace_dependency_rule_5_enforced() {
-        let ok = "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n[dependencies]\nfoo = { workspace = true, features = [\"a\"] }\nbar.workspace = true\n[dev-dependencies.baz]\nworkspace = true\n";
+        let ok = "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n[dependencies]\nfoo = { workspace = true, features = [\"a\"] }\nbar.workspace = true\nmulti1 = { workspace = true, features = [\n    \"a\",\n    \"b\",\n] }\nmulti2 = {\n    workspace = true,\n    features = [\"a\"],\n}\n[dev-dependencies.baz]\nworkspace = true\n";
         assert!(check_workspace_deps_toml(Path::new("Cargo.toml"), ok).is_ok());
 
         for bad in [
             "[dependencies]\nserde = \"1.0\"\n",
             "[dependencies]\nserde = { version = \"1.0\" }\n",
+            "[dependencies]\nserde = {\n    version = \"1.0\",\n    features = [\"derive\"],\n}\n",
+            "[dependencies]\nfoo = { version = \"1.0\", features = [\"a\", \"x, workspace = true, y\"] }\n",
             "[dev-dependencies]\nfoo = { path = \"../foo\" }\n",
             "[build-dependencies]\nbar = { git = \"https://example.com/bar\" }\n",
             "[dependencies.baz]\nversion = \"0.1\"\n",
@@ -1532,9 +1787,13 @@ mod tests {
     fn toolchain_dockerfile_alignment_check_works() {
         let tc = "[toolchain]\nchannel = \"1.100.0\"\ncomponents = [\"rustfmt\"]\n";
         let df_ok = "FROM rust:1.100.0-slim-bookworm\nWORKDIR /work\n";
+        let df_platform =
+            "FROM --platform=linux/arm64 rust:1.100.0-slim-bookworm AS builder\nWORKDIR /work\n";
         let df_bad = "FROM rust:1.96-slim-bookworm\nWORKDIR /work\n";
         assert!(check_toolchain_dockerfile_match(tc, df_ok).is_ok());
+        assert!(check_toolchain_dockerfile_match(tc, df_platform).is_ok());
         assert!(check_toolchain_dockerfile_match(tc, df_bad).is_err());
+        assert!(check_toolchain_dockerfile_match("channel = \"\"\n", df_ok).is_err());
     }
 
     #[test]
