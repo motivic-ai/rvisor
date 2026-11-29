@@ -172,6 +172,19 @@ pub fn parse_schema(raw: &str) -> Result<Schema, String> {
     }
     flush(cur, &mut enums, &mut messages, &mut methods);
 
+    let mut seen_ids = std::collections::HashSet::new();
+    for m in &methods {
+        if m.id == 0 {
+            return Err(format!("method `{}` must have non-zero id", m.name));
+        }
+        if !seen_ids.insert(m.id) {
+            return Err(format!(
+                "duplicate method id {} for method `{}`",
+                m.id, m.name
+            ));
+        }
+    }
+
     Ok(Schema {
         service_name,
         protocol_version,
@@ -488,7 +501,7 @@ fn emit_rust_decode_field(out: &mut String, schema: &Schema, f: &FieldDef) {
     let n = &f.name;
     match f.ty.as_str() {
         "bool" => {
-            let _ = writeln!(out, "        let {n} = sub.read_u8()? != 0;");
+            let _ = writeln!(out, "        let {n} = sub.read_bool()?;");
         }
         "u8" => {
             let _ = writeln!(out, "        let {n} = sub.read_u8()?;");
@@ -590,10 +603,16 @@ pub fn emit_python(schema: &Schema) -> String {
             "    def decode_from(cls, buf: memoryview, offset: int) -> Tuple['{}', int]:",
             msg.name
         );
+        out.push_str("        if offset < 0 or offset + 4 > len(buf):\n");
+        out.push_str("            raise ValueError('truncated message length prefix')\n");
         out.push_str("        (body_len,) = struct.unpack_from('<I', buf, offset)\n");
         out.push_str("        offset += 4\n");
         out.push_str("        end = offset + body_len\n");
-        out.push_str("        cur = offset\n");
+        out.push_str("        if end > len(buf):\n");
+        out.push_str("            raise ValueError(f'truncated message body: need {end}, have {len(buf)}')\n");
+        out.push_str("        sub = buf[offset:end]\n");
+        out.push_str("        sub_len = len(sub)\n");
+        out.push_str("        cur = 0\n");
         for f in &msg.fields {
             emit_py_decode_field(&mut out, schema, f);
         }
@@ -717,13 +736,13 @@ fn emit_py_encode_field(out: &mut String, schema: &Schema, f: &FieldDef) {
         "bytes16" => {
             let _ = writeln!(
                 out,
-                "        assert len(self.{n}) == 16; parts.append(self.{n})"
+                "        if len(self.{n}) != 16: raise ValueError('{n} must be 16 bytes')\n        parts.append(self.{n})"
             );
         }
         "bytes32" => {
             let _ = writeln!(
                 out,
-                "        assert len(self.{n}) == 32; parts.append(self.{n})"
+                "        if len(self.{n}) != 32: raise ValueError('{n} must be 32 bytes')\n        parts.append(self.{n})"
             );
         }
         "string" => {
@@ -761,75 +780,140 @@ fn emit_py_decode_field(out: &mut String, schema: &Schema, f: &FieldDef) {
     let n = &f.name;
     match f.ty.as_str() {
         "bool" => {
-            let _ = writeln!(out, "        {n} = buf[cur] != 0; cur += 1");
+            let _ = writeln!(
+                out,
+                "        if cur + 1 > sub_len: raise ValueError('truncated bool field {n}')"
+            );
+            let _ = writeln!(out, "        _{n}_b = sub[cur]; cur += 1");
+            let _ = writeln!(
+                out,
+                "        if _{n}_b not in (0, 1): raise ValueError(f'invalid bool byte {{_{n}_b}} for {n}')"
+            );
+            let _ = writeln!(out, "        {n} = _{n}_b == 1");
         }
         "u8" => {
-            let _ = writeln!(out, "        {n} = buf[cur]; cur += 1");
+            let _ = writeln!(
+                out,
+                "        if cur + 1 > sub_len: raise ValueError('truncated u8 field {n}')"
+            );
+            let _ = writeln!(out, "        {n} = sub[cur]; cur += 1");
         }
         "u16" => {
             let _ = writeln!(
                 out,
-                "        ({n},) = struct.unpack_from('<H', buf, cur); cur += 2"
+                "        if cur + 2 > sub_len: raise ValueError('truncated u16 field {n}')"
+            );
+            let _ = writeln!(
+                out,
+                "        ({n},) = struct.unpack_from('<H', sub, cur); cur += 2"
             );
         }
         "u32" => {
             let _ = writeln!(
                 out,
-                "        ({n},) = struct.unpack_from('<I', buf, cur); cur += 4"
+                "        if cur + 4 > sub_len: raise ValueError('truncated u32 field {n}')"
+            );
+            let _ = writeln!(
+                out,
+                "        ({n},) = struct.unpack_from('<I', sub, cur); cur += 4"
             );
         }
         "u64" => {
             let _ = writeln!(
                 out,
-                "        ({n},) = struct.unpack_from('<Q', buf, cur); cur += 8"
+                "        if cur + 8 > sub_len: raise ValueError('truncated u64 field {n}')"
+            );
+            let _ = writeln!(
+                out,
+                "        ({n},) = struct.unpack_from('<Q', sub, cur); cur += 8"
             );
         }
         "u128" => {
             let _ = writeln!(
                 out,
-                "        {n} = int.from_bytes(buf[cur:cur + 16], 'little', signed=False); cur += 16"
+                "        if cur + 16 > sub_len: raise ValueError('truncated u128 field {n}')"
+            );
+            let _ = writeln!(
+                out,
+                "        {n} = int.from_bytes(sub[cur:cur + 16], 'little', signed=False); cur += 16"
             );
         }
         "i32" => {
             let _ = writeln!(
                 out,
-                "        ({n},) = struct.unpack_from('<i', buf, cur); cur += 4"
+                "        if cur + 4 > sub_len: raise ValueError('truncated i32 field {n}')"
+            );
+            let _ = writeln!(
+                out,
+                "        ({n},) = struct.unpack_from('<i', sub, cur); cur += 4"
             );
         }
         "i64" => {
             let _ = writeln!(
                 out,
-                "        ({n},) = struct.unpack_from('<q', buf, cur); cur += 8"
+                "        if cur + 8 > sub_len: raise ValueError('truncated i64 field {n}')"
+            );
+            let _ = writeln!(
+                out,
+                "        ({n},) = struct.unpack_from('<q', sub, cur); cur += 8"
             );
         }
         "bytes16" => {
-            let _ = writeln!(out, "        {n} = bytes(buf[cur:cur + 16]); cur += 16");
+            let _ = writeln!(
+                out,
+                "        if cur + 16 > sub_len: raise ValueError('truncated bytes16 field {n}')"
+            );
+            let _ = writeln!(out, "        {n} = bytes(sub[cur:cur + 16]); cur += 16");
         }
         "bytes32" => {
-            let _ = writeln!(out, "        {n} = bytes(buf[cur:cur + 32]); cur += 32");
+            let _ = writeln!(
+                out,
+                "        if cur + 32 > sub_len: raise ValueError('truncated bytes32 field {n}')"
+            );
+            let _ = writeln!(out, "        {n} = bytes(sub[cur:cur + 32]); cur += 32");
         }
         "string" => {
             let _ = writeln!(
                 out,
-                "        (_slen,) = struct.unpack_from('<I', buf, cur); cur += 4"
+                "        if cur + 4 > sub_len: raise ValueError('truncated string len for {n}')"
             );
             let _ = writeln!(
                 out,
-                "        {n} = bytes(buf[cur:cur + _slen]).decode('utf-8'); cur += _slen"
+                "        (_slen,) = struct.unpack_from('<I', sub, cur); cur += 4"
+            );
+            let _ = writeln!(
+                out,
+                "        if cur + _slen > sub_len: raise ValueError('truncated string body for {n}')"
+            );
+            let _ = writeln!(
+                out,
+                "        {n} = bytes(sub[cur:cur + _slen]).decode('utf-8'); cur += _slen"
             );
         }
         "bytes" => {
             let _ = writeln!(
                 out,
-                "        (_blen,) = struct.unpack_from('<I', buf, cur); cur += 4"
+                "        if cur + 4 > sub_len: raise ValueError('truncated bytes len for {n}')"
             );
             let _ = writeln!(
                 out,
-                "        {n} = bytes(buf[cur:cur + _blen]); cur += _blen"
+                "        (_blen,) = struct.unpack_from('<I', sub, cur); cur += 4"
+            );
+            let _ = writeln!(
+                out,
+                "        if cur + _blen > sub_len: raise ValueError('truncated bytes body for {n}')"
+            );
+            let _ = writeln!(
+                out,
+                "        {n} = bytes(sub[cur:cur + _blen]); cur += _blen"
             );
         }
         other if is_enum(schema, other) => {
-            let _ = writeln!(out, "        {n} = {other}(buf[cur]); cur += 1");
+            let _ = writeln!(
+                out,
+                "        if cur + 1 > sub_len: raise ValueError('truncated enum field {n}')"
+            );
+            let _ = writeln!(out, "        {n} = {other}(sub[cur]); cur += 1");
         }
         other => {
             if let Some(inner) = other
@@ -838,13 +922,21 @@ fn emit_py_decode_field(out: &mut String, schema: &Schema, f: &FieldDef) {
             {
                 let _ = writeln!(
                     out,
-                    "        (_{n}_len,) = struct.unpack_from('<I', buf, cur); cur += 4"
+                    "        if cur + 4 > sub_len: raise ValueError('truncated list len for {n}')"
+                );
+                let _ = writeln!(
+                    out,
+                    "        (_{n}_len,) = struct.unpack_from('<I', sub, cur); cur += 4"
+                );
+                let _ = writeln!(
+                    out,
+                    "        if _{n}_len * 4 > sub_len - cur: raise ValueError('list len exceeds remaining bytes for {n}')"
                 );
                 let _ = writeln!(out, "        {n}: List[{inner}] = []");
                 let _ = writeln!(out, "        for _ in range(_{n}_len):");
                 let _ = writeln!(
                     out,
-                    "            _elem, cur = {inner}.decode_from(buf, cur)"
+                    "            _elem, cur = {inner}.decode_from(sub, cur)"
                 );
                 let _ = writeln!(out, "            {n}.append(_elem)");
             }

@@ -33,6 +33,7 @@ MAX_HARD_FRAME_PAYLOAD = 16 * 1024 * 1024
 DEFAULT_MAX_MSG_BYTES = 1024 * 1024
 DEFAULT_STREAM_WINDOW = 64 * 1024
 DEFAULT_CONN_WINDOW = 4 * 1024 * 1024
+MAX_OPEN_METADATA_ENTRIES = 128
 
 EDGE_METHOD_MIN = 0x0001
 EDGE_METHOD_MAX = 0x00FF
@@ -121,17 +122,55 @@ class RvrpError(Exception):
         self.details = details
 
 
+def validate_frame_header(
+    ftype: int, flags: int, sid: int, plen: int, max_payload: int
+) -> Optional[str]:
+    """Mirror `FrameHeader::validate` in `wire.rs`; returns error message or `None`."""
+    if flags & (~KNOWN_FLAGS_MASK & 0xFF):
+        return f"unknown frame flags 0x{flags & (~KNOWN_FLAGS_MASK & 0xFF):02x}"
+    cap = min(max_payload, MAX_HARD_FRAME_PAYLOAD)
+    if plen > cap:
+        return f"frame payload_len {plen} exceeds cap {cap}"
+    if ftype in (FRAME_HELLO, FRAME_PING, FRAME_GOAWAY):
+        if sid != 0:
+            return f"connection frame type {ftype} must use stream_id=0, got {sid}"
+    elif ftype in (FRAME_OPEN, FRAME_DATA, FRAME_END_STREAM, FRAME_CANCEL):
+        if sid == 0:
+            return f"stream frame type {ftype} must use non-zero stream_id"
+    elif ftype == FRAME_WINDOW_UPDATE:
+        if plen != 0:
+            return "WINDOW_UPDATE frame must have payload_len=0"
+    else:
+        return f"unknown frame_type {ftype}"
+    return None
+
+
 def encode_open_payload(
     auth_token: Optional[str],
     metadata: Optional[Sequence[Tuple[str, str]]],
     inline_body: Optional[bytes] = None,
 ) -> bytes:
     auth_b = auth_token.encode("utf-8") if auth_token else b""
+    if len(auth_b) > 0xFFFF:
+        raise RvrpError(
+            StatusCode.INVALID_ARGUMENT,
+            f"auth_token length {len(auth_b)} exceeds 65535",
+        )
     meta = list(metadata) if metadata else []
+    if len(meta) > MAX_OPEN_METADATA_ENTRIES:
+        raise RvrpError(
+            StatusCode.INVALID_ARGUMENT,
+            f"metadata entry count {len(meta)} exceeds max {MAX_OPEN_METADATA_ENTRIES}",
+        )
     parts = [struct.pack("<H", len(auth_b)), auth_b, struct.pack("<H", len(meta))]
     for k, v in meta:
         kb = k.encode("utf-8")
         vb = v.encode("utf-8")
+        if len(kb) > 0xFFFF or len(vb) > 0xFFFF:
+            raise RvrpError(
+                StatusCode.INVALID_ARGUMENT,
+                "metadata key or value exceeds 65535 bytes",
+            )
         parts.append(struct.pack("<H", len(kb)))
         parts.append(kb)
         parts.append(struct.pack("<H", len(vb)))
@@ -164,11 +203,17 @@ def _recv_exact(sock: socket.socket, n: int) -> bytes:
     mv = memoryview(buf)
     got = 0
     while got < n:
-        r = sock.recv_into(mv[got:])
+        r = sock.recv_into(mv[got:], n - got)
         if r == 0:
             raise EOFError("peer closed connection before END_STREAM")
         got += r
     return bytes(buf)
+
+
+def _clamp_deadline_ms(deadline_ms: int) -> int:
+    if deadline_ms <= 0:
+        return 0
+    return min(int(deadline_ms), 0xFFFF_FFFF)
 
 
 class _StreamState:
@@ -216,15 +261,19 @@ class ClientStream:
         if self._finished:
             return
         self._finished = True
-        self._conn._cancel_stream(self.stream_id, StatusCode.CANCELLED)
+        self._conn._cancel_stream(self.stream_id, self._state, StatusCode.CANCELLED)
 
     def recv_next(self) -> Optional[bytes]:
         """Return next payload chunk, `None` on clean `END_STREAM(OK)`, or raise `RvrpError`."""
+        if self._finished:
+            return None
         while True:
             rem = self._deadline_at - time.monotonic()
             if rem <= 0:
                 self._finished = True
-                self._conn._cancel_stream(self.stream_id, StatusCode.DEADLINE_EXCEEDED)
+                self._conn._cancel_stream(
+                    self.stream_id, self._state, StatusCode.DEADLINE_EXCEEDED
+                )
                 raise RvrpError(StatusCode.DEADLINE_EXCEEDED, "call deadline exceeded")
             try:
                 ev = self._state.inbox.get(timeout=min(rem, 0.05))
@@ -278,29 +327,35 @@ class RvrpClientConn:
         connect_timeout: float = 5.0,
     ) -> None:
         host, port_s = addr.rsplit(":", 1)
+        if host.startswith("[") and host.endswith("]"):
+            host = host[1:-1]
         port = int(port_s)
         raw_sock = socket.create_connection((host, port), timeout=connect_timeout)
-        raw_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        sock: socket.socket = raw_sock
+        try:
+            raw_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
 
-        if ca_cert_pem is not None or ca_cert_path is not None:
-            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-            ctx.minimum_version = ssl.TLSVersion.TLSv1_3
-            if ca_cert_pem is not None:
-                cadata = (
-                    ca_cert_pem.decode("ascii")
-                    if isinstance(ca_cert_pem, bytes)
-                    else ca_cert_pem
-                )
-                ctx.load_verify_locations(cadata=cadata)
-            else:
-                ctx.load_verify_locations(cafile=ca_cert_path)
-            sock: socket.socket = ctx.wrap_socket(
-                raw_sock, server_hostname=server_hostname
-            )
-        else:
-            sock = raw_sock
+            if ca_cert_pem is not None or ca_cert_path is not None:
+                ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+                ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+                if ca_cert_pem is not None:
+                    cadata = (
+                        ca_cert_pem.decode("ascii")
+                        if isinstance(ca_cert_pem, bytes)
+                        else ca_cert_pem
+                    )
+                    ctx.load_verify_locations(cadata=cadata)
+                else:
+                    ctx.load_verify_locations(cafile=ca_cert_path)
+                sock = ctx.wrap_socket(raw_sock, server_hostname=server_hostname)
+            sock.settimeout(None)
+        except BaseException:
+            try:
+                sock.close()
+            except OSError:
+                pass
+            raise
 
-        sock.settimeout(None)
         self._sock = sock
         self._send_lock = threading.Lock()
         self._cond = threading.Condition()
@@ -312,6 +367,8 @@ class RvrpClientConn:
         self._transport_err: Optional[str] = None
         self._handshake_err: Optional[RvrpError] = None
         self._goaway_last_stream_id: Optional[int] = None
+        self._offered_min_version = min_version
+        self._offered_max_version = max_version
         self.negotiated_version: Optional[int] = None
         self.max_message_bytes = max_message_bytes
         self._enforce_client_max_send = enforce_client_max_send
@@ -329,7 +386,14 @@ class RvrpClientConn:
             initial_stream_window,
             initial_conn_window,
         )
-        self._write_frame(FRAME_HELLO, 0, 0, 0, 0, hello_payload)
+        try:
+            self._write_frame(FRAME_HELLO, 0, 0, 0, 0, hello_payload)
+        except OSError as exc:
+            try:
+                self._sock.close()
+            except OSError:
+                pass
+            raise RvrpError(StatusCode.UNAVAILABLE, str(exc)) from exc
 
         self._reader = threading.Thread(
             target=self._reader_loop, name="rvrpc-py-reader", daemon=True
@@ -357,6 +421,19 @@ class RvrpClientConn:
             self.close()
             raise pending_err
 
+    def _alloc_stream_id_locked(self) -> int:
+        sid = self._next_stream_id
+        nxt = (sid + 2) & 0xFFFF_FFFF
+        if nxt == 0:
+            nxt = 1
+        self._next_stream_id = nxt
+        return sid
+
+    def _alloc_ping_id_locked(self) -> int:
+        pid = self._next_ping_id
+        self._next_ping_id = (pid + 1) & 0xFFFF_FFFF
+        return pid
+
     def _write_frame(
         self,
         frame_type: int,
@@ -372,6 +449,22 @@ class RvrpClientConn:
         with self._send_lock:
             self._sock.sendall(hdr + payload if payload else hdr)
 
+    def _credit_conn_recv_bytes(self, n: int) -> None:
+        if n <= 0:
+            return
+        c_delta = 0
+        with self._cond:
+            c_thresh = max(self._local_conn_window // 2, 1)
+            self._conn_recv_unacked += n
+            if self._conn_recv_unacked >= c_thresh:
+                c_delta = self._conn_recv_unacked
+                self._conn_recv_unacked = 0
+        if c_delta > 0:
+            try:
+                self._write_frame(FRAME_WINDOW_UPDATE, 0, 0, 0, c_delta, b"")
+            except OSError:
+                pass
+
     def _reader_loop(self) -> None:
         fail_msg: Optional[str] = None
         try:
@@ -385,58 +478,73 @@ class RvrpClientConn:
                     plen,
                     aux,
                 ) = HEADER_STRUCT.unpack(hdr_bytes)
-                if plen > self.max_message_bytes + 4096 or plen > MAX_HARD_FRAME_PAYLOAD:
-                    fail_msg = f"peer sent oversized frame {plen}"
+                hdr_err = validate_frame_header(
+                    ftype, flags, sid, plen, self.max_message_bytes + 4096
+                )
+                if hdr_err is not None:
+                    fail_msg = f"invalid frame header from server: {hdr_err}"
                     break
                 payload = _recv_exact(self._sock, plen) if plen > 0 else b""
 
-                if ftype == FRAME_HELLO and (flags & FLAG_ACK):
-                    if len(payload) < HELLO_STRUCT.size:
-                        with self._cond:
+                if ftype == FRAME_HELLO:
+                    if not (flags & FLAG_ACK):
+                        fail_msg = "unexpected non-ACK HELLO frame from server"
+                        break
+                    with self._cond:
+                        if self.negotiated_version is not None:
+                            fail_msg = "duplicate HELLO(ACK) from server"
+                            break
+                        if len(payload) < HELLO_STRUCT.size:
                             self._handshake_err = RvrpError(
                                 StatusCode.INVALID_ARGUMENT, "short HELLO ACK"
                             )
                             self._cond.notify_all()
-                        continue
-                    magic, _minv, maxv, srv_max_msg, srv_sw, srv_cw = (
-                        HELLO_STRUCT.unpack_from(payload, 0)
-                    )
-                    if magic != RVRP_MAGIC:
-                        with self._cond:
+                            continue
+                        magic, minv, maxv, srv_max_msg, srv_sw, srv_cw = (
+                            HELLO_STRUCT.unpack_from(payload, 0)
+                        )
+                        if magic != RVRP_MAGIC:
                             self._handshake_err = RvrpError(
                                 StatusCode.INVALID_ARGUMENT, "bad magic in HELLO ACK"
                             )
-                            self._cond.notify_all()
-                        continue
-                    with self._cond:
-                        self.negotiated_version = maxv
-                        self.max_message_bytes = min(
-                            self.max_message_bytes, srv_max_msg
-                        )
-                        self._peer_stream_window = srv_sw
-                        self._conn_send_window = srv_cw
+                        elif (
+                            minv == 0
+                            or minv != maxv
+                            or maxv < self._offered_min_version
+                            or maxv > self._offered_max_version
+                        ):
+                            self._handshake_err = RvrpError(
+                                StatusCode.INVALID_ARGUMENT,
+                                f"server negotiated out-of-range version {minv}..={maxv}",
+                            )
+                        elif srv_max_msg == 0 or srv_max_msg > MAX_HARD_FRAME_PAYLOAD:
+                            self._handshake_err = RvrpError(
+                                StatusCode.INVALID_ARGUMENT,
+                                f"invalid HELLO max_message_bytes {srv_max_msg}",
+                            )
+                        elif srv_sw == 0 or srv_cw == 0:
+                            self._handshake_err = RvrpError(
+                                StatusCode.INVALID_ARGUMENT,
+                                "HELLO initial flow-control windows must be non-zero",
+                            )
+                        else:
+                            self.negotiated_version = maxv
+                            self.max_message_bytes = min(
+                                self.max_message_bytes, srv_max_msg
+                            )
+                            self._peer_stream_window = srv_sw
+                            self._conn_send_window = srv_cw
                         self._cond.notify_all()
 
                 elif ftype == FRAME_DATA:
                     if (flags & FLAG_END_STREAM) and aux == int(StatusCode.OK):
-                        send_conn_wu = 0
+                        # Single-frame unary reply does not consume server conn_send_window,
+                        # so do not send conn WINDOW_UPDATE here.
                         with self._cond:
                             st = self._streams.pop(sid, None)
-                            self._conn_recv_unacked += len(payload)
-                            c_thresh = max(self._local_conn_window // 2, 1)
-                            if self._conn_recv_unacked >= c_thresh:
-                                send_conn_wu = self._conn_recv_unacked
-                                self._conn_recv_unacked = 0
                         if st is not None:
                             st.recv_ended = True
                             st.inbox.put(("data_end_ok", payload))
-                        if send_conn_wu > 0:
-                            try:
-                                self._write_frame(
-                                    FRAME_WINDOW_UPDATE, 0, 0, 0, send_conn_wu, b""
-                                )
-                            except OSError:
-                                pass
                     else:
                         with self._cond:
                             st = self._streams.get(sid)
@@ -448,6 +556,10 @@ class RvrpClientConn:
                                     self._streams.pop(sid, None)
                                 st.recv_ended = True
                                 st.inbox.put(("end", StatusCode.from_u32(aux), "", b""))
+                        elif payload and not (flags & FLAG_END_STREAM):
+                            # Stream already cancelled/dropped locally while DATA was in flight;
+                            # return connection-level flow-control credit so sibling streams never stall.
+                            self._credit_conn_recv_bytes(len(payload))
 
                 elif ftype == FRAME_END_STREAM:
                     code = StatusCode.from_u32(aux)
@@ -539,6 +651,7 @@ class RvrpClientConn:
                 StatusCode.RESOURCE_EXHAUSTED,
                 f"message size {len(data)} exceeds max_message_bytes {self.max_message_bytes}",
             )
+        timed_out = False
         if data:
             with self._cond:
                 while True:
@@ -553,31 +666,40 @@ class RvrpClientConn:
                         break
                     rem = deadline_at - time.monotonic()
                     if rem <= 0:
-                        self._cancel_stream_unlocked(
-                            stream_id, StatusCode.DEADLINE_EXCEEDED
-                        )
-                        raise RvrpError(
-                            StatusCode.DEADLINE_EXCEEDED,
-                            "stream send deadline exceeded",
-                        )
+                        self._streams.pop(stream_id, None)
+                        timed_out = True
+                        break
                     self._cond.wait(timeout=min(rem, 0.05))
         elif self._transport_err is not None:
             raise RvrpError(StatusCode.UNAVAILABLE, self._transport_err)
+        if timed_out:
+            # Perform socket I/O outside `self._cond` so `_reader_loop` is never blocked.
+            self._cancel_stream(stream_id, state, StatusCode.DEADLINE_EXCEEDED)
+            raise RvrpError(
+                StatusCode.DEADLINE_EXCEEDED,
+                "stream send deadline exceeded",
+            )
         try:
             self._write_frame(FRAME_DATA, flags, 0, stream_id, 0, data)
         except OSError as exc:
             raise RvrpError(StatusCode.UNAVAILABLE, str(exc)) from exc
 
-    def _cancel_stream_unlocked(self, stream_id: int, code: StatusCode) -> None:
-        self._streams.pop(stream_id, None)
-        try:
-            self._write_frame(FRAME_CANCEL, 0, 0, stream_id, int(code), b"")
-        except OSError:
-            pass
-
-    def _cancel_stream(self, stream_id: int, code: StatusCode) -> None:
+    def _cancel_stream(
+        self, stream_id: int, state: _StreamState, code: StatusCode
+    ) -> None:
         with self._cond:
             self._streams.pop(stream_id, None)
+        # Drain any unread buffered DATA frames and return connection flow-control credit.
+        unread_bytes = 0
+        while True:
+            try:
+                ev = state.inbox.get_nowait()
+                if ev[0] == "data":
+                    unread_bytes += len(ev[1])
+            except queue.Empty:
+                break
+        if unread_bytes > 0:
+            self._credit_conn_recv_bytes(unread_bytes)
         try:
             self._write_frame(FRAME_CANCEL, 0, 0, stream_id, int(code), b"")
         except OSError:
@@ -588,8 +710,7 @@ class RvrpClientConn:
         with self._cond:
             if self._transport_err is not None:
                 raise RvrpError(StatusCode.UNAVAILABLE, self._transport_err)
-            pid = self._next_ping_id
-            self._next_ping_id += 1
+            pid = self._alloc_ping_id_locked()
         try:
             self._write_frame(FRAME_PING, 0, 0, 0, pid, b"")
         except OSError as exc:
@@ -621,6 +742,7 @@ class RvrpClientConn:
         durable: bool = False,
         stale_ok: bool = False,
     ) -> bytes:
+        d_ms = _clamp_deadline_ms(deadline_ms)
         extra = (FLAG_DURABLE if durable else 0) | (FLAG_STALE_OK if stale_ok else 0)
         if not auth_token and not metadata:
             flags = FLAG_HALF_CLOSE | FLAG_NO_META | extra
@@ -634,12 +756,11 @@ class RvrpClientConn:
                 StatusCode.RESOURCE_EXHAUSTED,
                 f"request payload {len(payload)} exceeds max_message_bytes {self.max_message_bytes}",
             )
-        deadline_at = time.monotonic() + (deadline_ms / 1000.0)
+        deadline_at = time.monotonic() + (d_ms / 1000.0)
         with self._cond:
             if self._transport_err is not None:
                 raise RvrpError(StatusCode.UNAVAILABLE, self._transport_err)
-            sid = self._next_stream_id
-            self._next_stream_id += 2
+            sid = self._alloc_stream_id_locked()
             if (
                 self._goaway_last_stream_id is not None
                 and sid > self._goaway_last_stream_id
@@ -648,7 +769,7 @@ class RvrpClientConn:
             st = _StreamState(sid, self._peer_stream_window)
             self._streams[sid] = st
         try:
-            self._write_frame(FRAME_OPEN, flags, method_id, sid, deadline_ms, payload)
+            self._write_frame(FRAME_OPEN, flags, method_id, sid, d_ms, payload)
         except OSError as exc:
             with self._cond:
                 self._streams.pop(sid, None)
@@ -674,6 +795,7 @@ class RvrpClientConn:
         durable: bool = False,
         stale_ok: bool = False,
     ) -> ClientStream:
+        d_ms = _clamp_deadline_ms(deadline_ms)
         extra = (FLAG_DURABLE if durable else 0) | (FLAG_STALE_OK if stale_ok else 0)
         if not auth_token and not metadata:
             flags = FLAG_NO_META | extra
@@ -681,12 +803,16 @@ class RvrpClientConn:
         else:
             flags = extra
             payload = encode_open_payload(auth_token, metadata, None)
-        deadline_at = time.monotonic() + (deadline_ms / 1000.0)
+        if self._enforce_client_max_send and len(payload) > self.max_message_bytes:
+            raise RvrpError(
+                StatusCode.RESOURCE_EXHAUSTED,
+                f"OPEN metadata {len(payload)} exceeds max_message_bytes {self.max_message_bytes}",
+            )
+        deadline_at = time.monotonic() + (d_ms / 1000.0)
         with self._cond:
             if self._transport_err is not None:
                 raise RvrpError(StatusCode.UNAVAILABLE, self._transport_err)
-            sid = self._next_stream_id
-            self._next_stream_id += 2
+            sid = self._alloc_stream_id_locked()
             if (
                 self._goaway_last_stream_id is not None
                 and sid > self._goaway_last_stream_id
@@ -695,7 +821,7 @@ class RvrpClientConn:
             st = _StreamState(sid, self._peer_stream_window)
             self._streams[sid] = st
         try:
-            self._write_frame(FRAME_OPEN, flags, method_id, sid, deadline_ms, payload)
+            self._write_frame(FRAME_OPEN, flags, method_id, sid, d_ms, payload)
         except OSError as exc:
             with self._cond:
                 self._streams.pop(sid, None)
@@ -703,9 +829,10 @@ class RvrpClientConn:
         return ClientStream(self, sid, st, deadline_at)
 
     def close(self) -> None:
-        if self._closed:
-            return
-        self._closed = True
+        with self._cond:
+            if self._closed:
+                return
+            self._closed = True
         try:
             self._sock.shutdown(socket.SHUT_RDWR)
         except OSError:

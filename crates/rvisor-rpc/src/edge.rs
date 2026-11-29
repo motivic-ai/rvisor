@@ -115,7 +115,7 @@ impl CreateSandboxRequest {
         let image_digest = sub.read_array::<32>()?;
         let tier = JobTier::from_u8(sub.read_u8()?)?;
         let preemption = PreemptionOutcome::from_u8(sub.read_u8()?)?;
-        let wait_ready = sub.read_u8()? != 0;
+        let wait_ready = sub.read_bool()?;
         let cpu_millis = sub.read_u32()?;
         let memory_mib = sub.read_u32()?;
         let name = sub.read_string()?;
@@ -179,7 +179,7 @@ impl CreateSandboxResponse {
         let job_shard = sub.read_u16()?;
         let job_seq = sub.read_u64()?;
         let state = SandboxState::from_u8(sub.read_u8()?)?;
-        let deduplicated = sub.read_u8()? != 0;
+        let deduplicated = sub.read_bool()?;
         let worker_id = sub.read_u64()?;
         let attempt = sub.read_u32()?;
         let epoch = sub.read_u64()?;

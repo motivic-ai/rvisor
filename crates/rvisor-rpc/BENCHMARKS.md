@@ -29,11 +29,10 @@ full stream multiplexing, flow control, deadlines, cancellation, `GOAWAY` drain,
 | `RingFetch` (64×256 B) | 88.9 – 102.8 | 91.1 – 114.0 | 138.6 – 165.5 | 156.2 – 179.2 | 607k – 695k | 556k – 677k |
 | `QueuePut` (64×256 B) | 87.7 – 103.2 | 93.4 – 96.6 | 139.2 – 169.8 | 169.1 – 200.2 | 611k – 706k | 635k – 657k |
 | `QueueGet + QueueAck` (2 RTT) | 175.5 – 205.4 | 186.9 – 192.5 | 278.2 – 337.6 | 335.3 – 390.9 | 310k – 356k | 322k – 333k |
-| `RingAppend` **16-stream mux on 1 conn** | — (no mux) | — | **38.8k – 42.5k batches/s** | — | — | **2.49M – 2.72M items/s** |
 
+- **16-stream multiplexed `RingAppend` on 1 connection (`RVRP-mux16`):** **38.8k – 42.5k batches/s = 2.49M – 2.72M items/s (~637–696 MB/s / ~607–664 MiB/s payload throughput)** — **3.6×–3.9×** single-stream `RVDT-24B` throughput with zero connection pooling (`RVDT-24B` has no stream multiplexing).
 - **Wire framing size:** `RVDT-24B` = `24 + 24 = 48 B/RPC`; unified `RVRP` (`FLAG_NO_META`) = `16 + 16 = 32 B/RPC` (**-16 B / -33% header overhead**).
 - **Single-stream sequential latency:** `RVRP-sync` against the full production `mio` `RvrpServer` tracks `RVDT-24B` within `2–6 us` across Trials 2–3 (and outperformed `RVDT-24B` on `QueuePut` and `QueueGetAck` in Trial 1: `96.6 vs 103.2 us` and `192.5 vs 205.4 us`), well inside the `~14 us` cross-trial WSL2 loopback host jitter.
-- **Multiplexed throughput:** 16 concurrent streams on a single `RVRP` connection reach **2.49M–2.72M items/s (~446 MB/s)** — **3.6×–3.9×** single-stream `RVDT-24B` throughput with zero connection pooling.
 - **TLS 1.3 encryption cost:** `+17–30 us` over `RVRP-mux1` plaintext on 16 KiB batches (`rustls` + `ring`, zero `unsafe`, zero proc-macros).
 - **Client I/O thread hop (`RVRP-mux1` vs `RVRP-sync`):** Multiplexed `ClientConn` adds `~45–65 us` at concurrency = 1 on WSL2 due to the `mio::Waker` + `Condvar` cross-thread wakeup hop; single-request-in-flight callers or connection pools that do not need streaming/multiplexing can use `SyncClientConn` directly against the exact same `RvrpServer`.
 

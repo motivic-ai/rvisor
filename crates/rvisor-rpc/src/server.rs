@@ -25,9 +25,9 @@ use crate::wire::{
     FLAG_ACK, FLAG_DURABLE, FLAG_END_STREAM, FLAG_HALF_CLOSE, FLAG_NO_META, FLAG_STALE_OK,
     FRAME_CANCEL, FRAME_DATA, FRAME_END_STREAM, FRAME_GOAWAY, FRAME_HEADER_LEN, FRAME_HELLO,
     FRAME_OPEN, FRAME_PING, FRAME_WINDOW_UPDATE, FrameHeader, HelloPayload, MAX_HARD_FRAME_PAYLOAD,
-    MIN_PROTOCOL_VERSION, MioTransport, OutBuf, RawFrame, RpcError, StatusCode, StreamEvent,
-    StreamState, decode_open_payload_with_flags, encode_end_stream_payload, enqueue_frame,
-    enqueue_frame_parts, enqueue_window_update,
+    MAX_READ_BYTES_PER_TICK, MIN_PROTOCOL_VERSION, MioTransport, OutBuf, RawFrame, RpcError,
+    StatusCode, StreamEvent, StreamState, decode_open_payload_with_flags,
+    encode_end_stream_payload, enqueue_frame, enqueue_frame_parts, enqueue_window_update,
 };
 
 /// Server configuration for [`RvrpServer`].
@@ -94,7 +94,12 @@ pub trait RpcHandler: Send + Sync + 'static {
         false
     }
 
-    /// Handle a unary RPC inline on the connection thread (zero thread spawn).
+    /// Handle a unary RPC inline on the connection I/O thread (zero thread spawn).
+    ///
+    /// Note: Because inline unary handlers run directly on the connection's event loop,
+    /// long-blocking operations (such as long-poll waits) should either return `true` from
+    /// [`Self::is_streaming`] so they run on a dedicated stream thread, or stay short to
+    /// avoid head-of-line blocking sibling streams, `PING`, `CANCEL`, and `WINDOW_UPDATE`.
     fn handle_unary(&self, ctx: &RequestContext, req_body: &[u8]) -> Result<Vec<u8>, RpcError>;
 
     /// Handle a streaming RPC on its own handler thread.
@@ -172,9 +177,9 @@ impl ServerStream {
     pub fn recv_next(&mut self) -> Result<Option<Vec<u8>>, RpcError> {
         let mut g = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
         loop {
-            if self.is_cancelled() {
-                return Err(RpcError::new(StatusCode::Cancelled, "cancelled by client"));
-            }
+            // Drain queued stream events BEFORE checking `is_cancelled()` so specific
+            // terminal errors (`ResourceExhausted`, `DeadlineExceeded`, etc.) pushed by
+            // `parse_server_frames` are surfaced verbatim instead of masked as `Cancelled`.
             let next_ev = g
                 .streams
                 .get_mut(&self.stream_id)
@@ -219,6 +224,9 @@ impl ServerStream {
                         return Err(RpcError::new(StatusCode::Unavailable, m));
                     }
                 }
+            }
+            if self.is_cancelled() {
+                return Err(RpcError::new(StatusCode::Cancelled, "cancelled by client"));
             }
             let now = Instant::now();
             if now >= self.deadline_at {
@@ -307,26 +315,24 @@ impl ServerStream {
             return;
         }
         self.ended = true;
+        let mut g = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let max_msg = g.max_message_bytes;
         let (code, flags, payload) = match res {
             Ok(()) => (StatusCode::Ok, 0u8, Vec::new()),
             Err(err) => {
-                let (f, p) = encode_end_stream_payload(&err.message, &err.details);
+                let (f, p) = encode_bounded_end_stream_error(&err, max_msg);
                 (err.code, f, p)
             }
         };
-        let mut g = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let f = RawFrame {
-            header: FrameHeader {
-                frame_type: FRAME_END_STREAM,
-                flags,
-                method_id: 0,
-                stream_id: self.stream_id,
-                payload_len: payload.len() as u32,
-                aux: code as u32,
-            },
-            payload,
+        let hdr = FrameHeader {
+            frame_type: FRAME_END_STREAM,
+            flags,
+            method_id: 0,
+            stream_id: self.stream_id,
+            payload_len: payload.len() as u32,
+            aux: code as u32,
         };
-        enqueue_frame(&mut g.outbound, &f);
+        enqueue_frame_parts(&mut g.outbound, &hdr, &payload);
         g.streams.remove(&self.stream_id);
         g.active_handlers = g.active_handlers.saturating_sub(1);
         self.shared.cv.notify_all();
@@ -397,10 +403,14 @@ impl RvrpServer {
                             let cfg_t = cfg.clone();
                             let handler_t = Arc::clone(&handler);
                             let conns_t = Arc::clone(&conns_c);
+                            let stop_t = Arc::clone(&stop_c);
+                            let draining_t = Arc::clone(&draining_c);
                             if let Ok(h) = thread::Builder::new()
                                 .name("rvrpc-srv-conn".to_owned())
                                 .spawn(move || {
-                                    run_server_conn(transport, cfg_t, handler_t, conns_t);
+                                    run_server_conn(
+                                        transport, cfg_t, handler_t, conns_t, stop_t, draining_t,
+                                    );
                                 })
                             {
                                 conn_threads.push(h);
@@ -486,6 +496,8 @@ fn run_server_conn(
     cfg: RvrpServerConfig,
     handler: Arc<dyn RpcHandler>,
     registry: Arc<Mutex<Vec<Arc<ServerConnShared>>>>,
+    server_stop: Arc<AtomicBool>,
+    server_draining: Arc<AtomicBool>,
 ) {
     let Ok(mut poll) = Poll::new() else {
         return;
@@ -528,6 +540,22 @@ fn run_server_conn(
 
     {
         let mut reg = registry.lock().unwrap_or_else(|e| e.into_inner());
+        if server_stop.load(Ordering::Acquire) {
+            return;
+        }
+        if server_draining.load(Ordering::Acquire) {
+            let mut g = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+            g.draining = true;
+            let hdr = FrameHeader {
+                frame_type: FRAME_GOAWAY,
+                flags: 0,
+                method_id: 0,
+                stream_id: 0,
+                payload_len: 0,
+                aux: 0,
+            };
+            enqueue_frame_parts(&mut g.outbound, &hdr, &[]);
+        }
         reg.push(Arc::clone(&shared));
     }
 
@@ -535,31 +563,42 @@ fn run_server_conn(
     let mut read_buf: Vec<u8> = Vec::with_capacity(65536);
     let mut read_pos: usize = 0;
     let mut handler_threads: Vec<JoinHandle<()>> = Vec::new();
+    let mut hit_read_cap = false;
 
     loop {
-        if shared.closed.load(Ordering::Acquire) || shared.force_drop_tcp.load(Ordering::Acquire) {
+        if shared.closed.load(Ordering::Acquire)
+            || shared.force_drop_tcp.load(Ordering::Acquire)
+            || server_stop.load(Ordering::Acquire)
+        {
             break;
         }
-        if let Err(e) = poll.poll(&mut events, Some(Duration::from_millis(25))) {
+        let poll_timeout = if hit_read_cap {
+            Duration::ZERO
+        } else {
+            Duration::from_millis(25)
+        };
+        if let Err(e) = poll.poll(&mut events, Some(poll_timeout)) {
             if e.kind() == ErrorKind::Interrupted {
                 continue;
             }
             break;
         }
-        if shared.force_drop_tcp.load(Ordering::Acquire) {
+        if shared.force_drop_tcp.load(Ordering::Acquire) || server_stop.load(Ordering::Acquire) {
             break;
         }
 
-        let mut readable = events.is_empty();
+        let mut readable = hit_read_cap || events.is_empty();
         for ev in events.iter() {
             if ev.token() == Token(0) && ev.is_readable() {
                 readable = true;
             }
         }
 
+        hit_read_cap = false;
         if readable {
-            match transport.drive_read(&mut read_buf) {
-                Ok(eof) => {
+            match transport.drive_read_bounded(&mut read_buf, MAX_READ_BYTES_PER_TICK) {
+                Ok((eof, capped)) => {
+                    hit_read_cap = capped;
                     if !parse_server_frames(
                         &shared,
                         &cfg,
@@ -642,30 +681,46 @@ fn parse_server_frames(
         let mut hdr_arr = [0u8; FRAME_HEADER_LEN];
         hdr_arr.copy_from_slice(&buf[*pos..*pos + FRAME_HEADER_LEN]);
         let hdr = FrameHeader::decode(&hdr_arr);
-        let max_msg = {
-            let g = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
-            g.max_message_bytes
-        };
-        let plen = hdr.payload_len as usize;
-        if plen > MAX_HARD_FRAME_PAYLOAD as usize {
+        if hdr.validate(MAX_HARD_FRAME_PAYLOAD as usize).is_err() {
             return false;
         }
+        let (handshake_done, max_msg) = {
+            let g = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+            (g.handshake_done, g.max_message_bytes)
+        };
+        let plen = hdr.payload_len as usize;
         if buf.len() - *pos < FRAME_HEADER_LEN + plen {
             break;
         }
         let payload = &buf[*pos + FRAME_HEADER_LEN..*pos + FRAME_HEADER_LEN + plen];
         *pos += FRAME_HEADER_LEN + plen;
 
+        // Enforce connect-time HELLO before any other frame, and reject duplicate
+        // or ACK-flagged HELLO frames from clients.
+        if !handshake_done {
+            if hdr.frame_type != FRAME_HELLO || (hdr.flags & FLAG_ACK) != 0 {
+                return false;
+            }
+        } else if hdr.frame_type == FRAME_HELLO {
+            return false;
+        }
+
         // Enforce exact `max_message_bytes` on inbound RPC frames WITHOUT tearing down
         // the connection so sibling/subsequent RPCs continue cleanly.
         if (hdr.frame_type == FRAME_OPEN || hdr.frame_type == FRAME_DATA) && plen > max_msg {
             let mut g = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if hdr.stream_id != 0 {
-                if let Some(st) = g.streams.remove(&hdr.stream_id) {
-                    st.cancelled.store(true, Ordering::Release);
-                    need_notify = true;
-                }
-                let msg = format!("message size {plen} exceeds max_message_bytes {max_msg}");
+            let msg = format!("message size {plen} exceeds max_message_bytes {max_msg}");
+            if let Some(st) = g.streams.get_mut(&hdr.stream_id) {
+                // Active streaming handler thread owns emitting the single authoritative
+                // END_STREAM via `finish_result`; queue the ResourceExhausted error cleanly.
+                st.recv_queue.push_back(StreamEvent::EndStream(
+                    StatusCode::ResourceExhausted,
+                    msg,
+                    Vec::new(),
+                ));
+                st.cancelled.store(true, Ordering::Release);
+                need_notify = true;
+            } else {
                 let f = RawFrame {
                     header: FrameHeader {
                         frame_type: FRAME_END_STREAM,
@@ -809,6 +864,20 @@ fn parse_server_frames(
     true
 }
 
+fn encode_bounded_end_stream_error(err: &RpcError, max_message_bytes: usize) -> (u8, Vec<u8>) {
+    let cap = max_message_bytes.min(MAX_HARD_FRAME_PAYLOAD as usize);
+    let (flags, payload) = encode_end_stream_payload(&err.message, &err.details);
+    if payload.len() <= cap {
+        return (flags, payload);
+    }
+    // Truncate to a valid UTF-8 prefix without details so we never violate max_message_bytes.
+    let mut end = cap.min(err.message.len());
+    while end > 0 && !err.message.is_char_boundary(end) {
+        end -= 1;
+    }
+    (0, err.message.as_bytes()[..end].to_vec())
+}
+
 fn send_unary_reply(
     outbound: &mut OutBuf,
     stream_id: u32,
@@ -838,7 +907,7 @@ fn send_unary_reply(
             enqueue_frame_parts(outbound, &hdr, &body);
         }
         Err(err) => {
-            let (flags, payload) = encode_end_stream_payload(&err.message, &err.details);
+            let (flags, payload) = encode_bounded_end_stream_error(&err, max_message_bytes);
             let hdr = FrameHeader {
                 frame_type: FRAME_END_STREAM,
                 flags,
@@ -950,6 +1019,19 @@ fn handle_open_frame(
 
     let cancelled = {
         let mut g = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if g.streams.contains_key(&hdr.stream_id) {
+            let lim = g.max_message_bytes;
+            send_unary_reply(
+                &mut g.outbound,
+                hdr.stream_id,
+                lim,
+                Err(RpcError::new(
+                    StatusCode::InvalidArgument,
+                    format!("duplicate active stream_id {}", hdr.stream_id),
+                )),
+            );
+            return;
+        }
         let peer_win = g.peer_stream_window;
         let mut st = StreamState::new(peer_win);
         if let Some(body) = meta.inline_body {
@@ -980,12 +1062,23 @@ fn handle_open_frame(
             let res = if is_streaming {
                 handler_c.handle_stream(&ctx, &mut stream)
             } else {
-                // Unary RPC sent without inline HALF_CLOSE: collect request chunks until HalfClose.
+                // Unary RPC sent without inline HALF_CLOSE: collect request chunks up to max_msg.
                 let mut req_buf = Vec::new();
                 let mut err: Option<RpcError> = None;
                 loop {
                     match stream.recv_next() {
-                        Ok(Some(chunk)) => req_buf.extend_from_slice(&chunk),
+                        Ok(Some(chunk)) => {
+                            if req_buf.len().saturating_add(chunk.len()) > max_msg {
+                                err = Some(RpcError::new(
+                                    StatusCode::ResourceExhausted,
+                                    format!(
+                                        "accumulated unary request exceeds max_message_bytes {max_msg}"
+                                    ),
+                                ));
+                                break;
+                            }
+                            req_buf.extend_from_slice(&chunk);
+                        }
                         Ok(None) => break,
                         Err(e) => {
                             err = Some(e);

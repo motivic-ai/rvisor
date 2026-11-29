@@ -712,26 +712,57 @@ pub struct OpenMeta {
     pub inline_body: Option<Vec<u8>>,
 }
 
-pub fn encode_open_payload(opts: &CallOptions, inline_body: Option<&[u8]>) -> Vec<u8> {
+pub fn encode_open_payload(
+    opts: &CallOptions,
+    inline_body: Option<&[u8]>,
+) -> Result<Vec<u8>, RpcError> {
     let auth_bytes = opts.auth_token.as_deref().unwrap_or("").as_bytes();
+    let auth_len = u16::try_from(auth_bytes.len()).map_err(|_| {
+        RpcError::new(
+            StatusCode::InvalidArgument,
+            format!("auth_token length {} exceeds u16::MAX", auth_bytes.len()),
+        )
+    })?;
+    if opts.metadata.len() > MAX_OPEN_METADATA_ENTRIES {
+        return Err(RpcError::new(
+            StatusCode::InvalidArgument,
+            format!(
+                "metadata entry count {} exceeds max {MAX_OPEN_METADATA_ENTRIES}",
+                opts.metadata.len()
+            ),
+        ));
+    }
+    let meta_count = opts.metadata.len() as u16;
     let mut out = Vec::with_capacity(
         4 + auth_bytes.len() + inline_body.map_or(0, |b| b.len()) + opts.metadata.len() * 24,
     );
-    out.extend_from_slice(&(auth_bytes.len() as u16).to_le_bytes());
+    out.extend_from_slice(&auth_len.to_le_bytes());
     out.extend_from_slice(auth_bytes);
-    out.extend_from_slice(&(opts.metadata.len() as u16).to_le_bytes());
+    out.extend_from_slice(&meta_count.to_le_bytes());
     for (k, v) in &opts.metadata {
         let kb = k.as_bytes();
         let vb = v.as_bytes();
-        out.extend_from_slice(&(kb.len() as u16).to_le_bytes());
+        let klen = u16::try_from(kb.len()).map_err(|_| {
+            RpcError::new(
+                StatusCode::InvalidArgument,
+                format!("metadata key length {} exceeds u16::MAX", kb.len()),
+            )
+        })?;
+        let vlen = u16::try_from(vb.len()).map_err(|_| {
+            RpcError::new(
+                StatusCode::InvalidArgument,
+                format!("metadata value length {} exceeds u16::MAX", vb.len()),
+            )
+        })?;
+        out.extend_from_slice(&klen.to_le_bytes());
         out.extend_from_slice(kb);
-        out.extend_from_slice(&(vb.len() as u16).to_le_bytes());
+        out.extend_from_slice(&vlen.to_le_bytes());
         out.extend_from_slice(vb);
     }
     if let Some(body) = inline_body {
         out.extend_from_slice(body);
     }
-    out
+    Ok(out)
 }
 
 pub fn decode_open_payload(bytes: &[u8]) -> Result<OpenMeta, RpcError> {
@@ -813,14 +844,14 @@ pub fn build_client_tls_config(ca_cert_pem: &[u8]) -> Result<Arc<ClientConfig>, 
             .map_err(|e| RpcError::new(StatusCode::Internal, format!("add root cert: {e}")))?;
     }
     let cfg = ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
+        .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|e| RpcError::new(StatusCode::Internal, format!("tls versions: {e}")))?
         .with_root_certificates(roots)
         .with_no_client_auth();
     Ok(Arc::new(cfg))
 }
 
-/// Build a `rustls::ServerConfig` from PEM certificate chain & private key (`ring` provider).
+/// Build a `rustls::ServerConfig` from PEM certificate chain & private key (`ring` provider, TLS 1.3 only).
 pub fn build_server_tls_config(
     cert_pem: &[u8],
     key_pem: &[u8],
@@ -838,7 +869,7 @@ pub fn build_server_tls_config(
     let key: PrivateKeyDer<'static> = PrivateKeyDer::from_pem_slice(key_pem)
         .map_err(|e| RpcError::new(StatusCode::Internal, format!("parse server key PEM: {e}")))?;
     let cfg = ServerConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
+        .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|e| RpcError::new(StatusCode::Internal, format!("tls versions: {e}")))?
         .with_no_client_auth()
         .with_single_cert(certs, key)
@@ -883,7 +914,7 @@ impl OutBuf {
 
     #[inline]
     pub fn consume(&mut self, n: usize) {
-        self.pos = (self.pos + n).min(self.buf.len());
+        self.pos = self.pos.saturating_add(n).min(self.buf.len());
         if self.pos == self.buf.len() {
             self.buf.clear();
             self.pos = 0;
@@ -893,6 +924,11 @@ impl OutBuf {
         }
     }
 }
+
+/// Maximum plaintext bytes pulled into a connection read buffer in one event-loop
+/// iteration so a continuously streaming peer cannot trigger unbounded growth before
+/// framing validation runs.
+pub const MAX_READ_BYTES_PER_TICK: usize = 256 * 1024;
 
 /// Non-blocking plaintext or TLS 1.3 transport driven by `mio::Poll` inside one I/O thread.
 pub enum MioTransport {
@@ -916,21 +952,42 @@ impl MioTransport {
         }
     }
 
-    /// Read available plaintext bytes into `dst`. Returns `Ok(true)` on clean EOF.
+    /// Read available plaintext bytes into `dst` (bounded per tick). Returns `Ok(true)` on clean EOF.
     pub fn drive_read(&mut self, dst: &mut Vec<u8>) -> io::Result<bool> {
+        self.drive_read_bounded(dst, MAX_READ_BYTES_PER_TICK)
+            .map(|(eof, _)| eof)
+    }
+
+    /// Read up to `max_bytes` plaintext bytes into `dst`.
+    /// Returns `Ok((eof, hit_cap))`: when `hit_cap` is `true`, the caller should re-poll
+    /// immediately (zero timeout) after parsing frames so edge-triggered readers do not stall.
+    pub fn drive_read_bounded(
+        &mut self,
+        dst: &mut Vec<u8>,
+        max_bytes: usize,
+    ) -> io::Result<(bool, bool)> {
+        let cap = max_bytes.max(1);
         let mut scratch = [0u8; 65536];
         match self {
-            Self::Plain(tcp) => loop {
-                match tcp.read(&mut scratch) {
-                    Ok(0) => return Ok(true),
-                    Ok(n) => dst.extend_from_slice(&scratch[..n]),
-                    Err(e) if e.kind() == ErrorKind::WouldBlock => return Ok(false),
-                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                    Err(e) => return Err(e),
+            Self::Plain(tcp) => {
+                let mut total = 0usize;
+                while total < cap {
+                    let want = (cap - total).min(scratch.len());
+                    match tcp.read(&mut scratch[..want]) {
+                        Ok(0) => return Ok((true, false)),
+                        Ok(n) => {
+                            dst.extend_from_slice(&scratch[..n]);
+                            total += n;
+                        }
+                        Err(e) if e.kind() == ErrorKind::WouldBlock => return Ok((false, false)),
+                        Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                        Err(e) => return Err(e),
+                    }
                 }
-            },
-            Self::TlsClient(tcp, tls) => drive_tls_read_client(tcp, tls, dst),
-            Self::TlsServer(tcp, tls) => drive_tls_read_server(tcp, tls, dst),
+                Ok((false, true))
+            }
+            Self::TlsClient(tcp, tls) => drive_tls_read_client(tcp, tls, dst, cap),
+            Self::TlsServer(tcp, tls) => drive_tls_read_server(tcp, tls, dst, cap),
         }
     }
 
@@ -969,7 +1026,9 @@ impl MioTransport {
                 let mut wrote_any = false;
                 while tls.wants_write() {
                     match tls.write_tls(tcp) {
-                        Ok(0) => break,
+                        Ok(0) => {
+                            return Err(io::Error::new(ErrorKind::WriteZero, "tls write zero"));
+                        }
                         Ok(_) => wrote_any = true,
                         Err(e) if e.kind() == ErrorKind::WouldBlock => {
                             would_block = true;
@@ -1000,7 +1059,9 @@ impl MioTransport {
                 let mut wrote_any = false;
                 while tls.wants_write() {
                     match tls.write_tls(tcp) {
-                        Ok(0) => break,
+                        Ok(0) => {
+                            return Err(io::Error::new(ErrorKind::WriteZero, "tls write zero"));
+                        }
                         Ok(_) => wrote_any = true,
                         Err(e) if e.kind() == ErrorKind::WouldBlock => {
                             would_block = true;
@@ -1023,22 +1084,29 @@ fn drive_tls_read_client(
     tcp: &mut MioTcpStream,
     tls: &mut ClientConnection,
     dst: &mut Vec<u8>,
-) -> io::Result<bool> {
+    max_bytes: usize,
+) -> io::Result<(bool, bool)> {
     let mut eof = false;
+    let mut total = 0usize;
     let mut scratch = [0u8; 65536];
-    loop {
+    while total < max_bytes {
         let mut drained_any = false;
-        loop {
-            match tls.reader().read(&mut scratch) {
-                Ok(0) => return Ok(true),
+        while total < max_bytes {
+            let want = (max_bytes - total).min(scratch.len());
+            match tls.reader().read(&mut scratch[..want]) {
+                Ok(0) => return Ok((true, false)),
                 Ok(n) => {
                     dst.extend_from_slice(&scratch[..n]);
+                    total += n;
                     drained_any = true;
                 }
                 Err(e) if e.kind() == ErrorKind::WouldBlock => break,
-                Err(e) if e.kind() == ErrorKind::UnexpectedEof => return Ok(true),
+                Err(e) if e.kind() == ErrorKind::UnexpectedEof => return Ok((true, false)),
                 Err(e) => return Err(e),
             }
+        }
+        if total >= max_bytes {
+            return Ok((false, true));
         }
         match tls.read_tls(tcp) {
             Ok(0) => {
@@ -1058,38 +1126,49 @@ fn drive_tls_read_client(
             Err(e) => return Err(e),
         }
     }
-    loop {
-        match tls.reader().read(&mut scratch) {
-            Ok(0) => return Ok(true),
-            Ok(n) => dst.extend_from_slice(&scratch[..n]),
+    while total < max_bytes {
+        let want = (max_bytes - total).min(scratch.len());
+        match tls.reader().read(&mut scratch[..want]) {
+            Ok(0) => return Ok((true, false)),
+            Ok(n) => {
+                dst.extend_from_slice(&scratch[..n]);
+                total += n;
+            }
             Err(e) if e.kind() == ErrorKind::WouldBlock => break,
-            Err(e) if e.kind() == ErrorKind::UnexpectedEof => return Ok(true),
+            Err(e) if e.kind() == ErrorKind::UnexpectedEof => return Ok((true, false)),
             Err(e) => return Err(e),
         }
     }
-    Ok(eof)
+    Ok((eof, total >= max_bytes))
 }
 
 fn drive_tls_read_server(
     tcp: &mut MioTcpStream,
     tls: &mut ServerConnection,
     dst: &mut Vec<u8>,
-) -> io::Result<bool> {
+    max_bytes: usize,
+) -> io::Result<(bool, bool)> {
     let mut eof = false;
+    let mut total = 0usize;
     let mut scratch = [0u8; 65536];
-    loop {
+    while total < max_bytes {
         let mut drained_any = false;
-        loop {
-            match tls.reader().read(&mut scratch) {
-                Ok(0) => return Ok(true),
+        while total < max_bytes {
+            let want = (max_bytes - total).min(scratch.len());
+            match tls.reader().read(&mut scratch[..want]) {
+                Ok(0) => return Ok((true, false)),
                 Ok(n) => {
                     dst.extend_from_slice(&scratch[..n]);
+                    total += n;
                     drained_any = true;
                 }
                 Err(e) if e.kind() == ErrorKind::WouldBlock => break,
-                Err(e) if e.kind() == ErrorKind::UnexpectedEof => return Ok(true),
+                Err(e) if e.kind() == ErrorKind::UnexpectedEof => return Ok((true, false)),
                 Err(e) => return Err(e),
             }
+        }
+        if total >= max_bytes {
+            return Ok((false, true));
         }
         match tls.read_tls(tcp) {
             Ok(0) => {
@@ -1109,16 +1188,20 @@ fn drive_tls_read_server(
             Err(e) => return Err(e),
         }
     }
-    loop {
-        match tls.reader().read(&mut scratch) {
-            Ok(0) => return Ok(true),
-            Ok(n) => dst.extend_from_slice(&scratch[..n]),
+    while total < max_bytes {
+        let want = (max_bytes - total).min(scratch.len());
+        match tls.reader().read(&mut scratch[..want]) {
+            Ok(0) => return Ok((true, false)),
+            Ok(n) => {
+                dst.extend_from_slice(&scratch[..n]);
+                total += n;
+            }
             Err(e) if e.kind() == ErrorKind::WouldBlock => break,
-            Err(e) if e.kind() == ErrorKind::UnexpectedEof => return Ok(true),
+            Err(e) if e.kind() == ErrorKind::UnexpectedEof => return Ok((true, false)),
             Err(e) => return Err(e),
         }
     }
-    Ok(eof)
+    Ok((eof, total >= max_bytes))
 }
 
 /// Items delivered to a stream's receive queue.
@@ -1189,6 +1272,19 @@ pub struct ClientShared {
     closed: AtomicBool,
 }
 
+fn compute_deadline(d: Duration) -> (Instant, u32) {
+    let now = Instant::now();
+    let deadline_at = now
+        .checked_add(d)
+        .unwrap_or(now + Duration::from_secs(86_400 * 365));
+    let deadline_ms = if d.is_zero() {
+        0
+    } else {
+        d.as_millis().clamp(1, u32::MAX as u128) as u32
+    };
+    (deadline_at, deadline_ms)
+}
+
 struct ClientInner {
     outbound: OutBuf,
     streams: HashMap<u32, StreamState>,
@@ -1199,6 +1295,8 @@ struct ClientInner {
     local_conn_window: usize,
     max_message_bytes: usize,
     enforce_client_max_send: bool,
+    offered_min_version: u16,
+    offered_max_version: u16,
     negotiated_version: Option<u16>,
     handshake_err: Option<RpcError>,
     goaway_last_stream_id: Option<u32>,
@@ -1328,6 +1426,8 @@ impl ClientConn {
                 local_conn_window: cfg.initial_conn_window as usize,
                 max_message_bytes: cfg.max_message_bytes as usize,
                 enforce_client_max_send: cfg.enforce_client_max_send,
+                offered_min_version: cfg.min_version,
+                offered_max_version: cfg.max_version,
                 negotiated_version: None,
                 handshake_err: None,
                 goaway_last_stream_id: None,
@@ -1463,13 +1563,12 @@ impl ClientConn {
         body: &[u8],
         opts: &CallOptions,
     ) -> Result<Vec<u8>, RpcError> {
-        let deadline_at = Instant::now() + opts.deadline;
-        let deadline_ms = opts.deadline.as_millis().min(u32::MAX as u128) as u32;
+        let (deadline_at, deadline_ms) = compute_deadline(opts.deadline);
         let meta_buf;
         let (flags, payload): (u8, &[u8]) = if opts.is_meta_empty() {
             (FLAG_HALF_CLOSE | FLAG_NO_META | opts.extra_flags(), body)
         } else {
-            meta_buf = encode_open_payload(opts, Some(body));
+            meta_buf = encode_open_payload(opts, Some(body))?;
             (FLAG_HALF_CLOSE | opts.extra_flags(), &meta_buf)
         };
         let stream_id = self.shared.next_stream_id.fetch_add(2, Ordering::Relaxed);
@@ -1550,12 +1649,11 @@ impl ClientConn {
         method_id: u16,
         opts: &CallOptions,
     ) -> Result<ClientStream, RpcError> {
-        let deadline_at = Instant::now() + opts.deadline;
-        let deadline_ms = opts.deadline.as_millis().min(u32::MAX as u128) as u32;
+        let (deadline_at, deadline_ms) = compute_deadline(opts.deadline);
         let (flags, payload) = if opts.is_meta_empty() {
             (FLAG_NO_META | opts.extra_flags(), Vec::new())
         } else {
-            (opts.extra_flags(), encode_open_payload(opts, None))
+            (opts.extra_flags(), encode_open_payload(opts, None)?)
         };
         let stream_id = self.shared.next_stream_id.fetch_add(2, Ordering::Relaxed);
 
@@ -1708,6 +1806,27 @@ impl ClientStream {
         Ok(())
     }
 
+    fn drain_unread_conn_credit(&self, g: &mut ClientInner) {
+        let mut unread_bytes = 0usize;
+        {
+            let mut q = self.inbox.queue.lock().unwrap_or_else(|e| e.into_inner());
+            while let Some(ev) = q.pop_front() {
+                if let StreamEvent::Data(b) = ev {
+                    unread_bytes = unread_bytes.saturating_add(b.len());
+                }
+            }
+        }
+        if unread_bytes > 0 {
+            g.conn_recv_unacked = g.conn_recv_unacked.saturating_add(unread_bytes);
+            let conn_thresh = (g.local_conn_window / 2).max(1);
+            if g.conn_recv_unacked >= conn_thresh {
+                let c_delta = g.conn_recv_unacked as u32;
+                g.conn_recv_unacked = 0;
+                enqueue_window_update(&mut g.outbound, 0, c_delta);
+            }
+        }
+    }
+
     /// Explicitly cancel this stream and notify the server so it stops in-flight work.
     pub fn cancel(&mut self) {
         if self.finished {
@@ -1717,6 +1836,7 @@ impl ClientStream {
         let mut g = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
         send_cancel_locked(&mut g, self.stream_id, StatusCode::Cancelled);
         g.streams.remove(&self.stream_id);
+        self.drain_unread_conn_credit(&mut g);
         drop(g);
         let _ = self.shared.waker.wake();
     }
@@ -1737,6 +1857,7 @@ impl ClientStream {
                         let mut g = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
                         send_cancel_locked(&mut g, self.stream_id, StatusCode::DeadlineExceeded);
                         g.streams.remove(&self.stream_id);
+                        self.drain_unread_conn_credit(&mut g);
                         drop(g);
                         let _ = self.shared.waker.wake();
                         return Err(RpcError::new(
@@ -1852,12 +1973,20 @@ pub struct SyncClientConn {
     negotiated_version: u16,
     max_message_bytes: usize,
     next_stream_id: u32,
+    goaway_last_stream_id: Option<u32>,
     tx_buf: Vec<u8>,
     rx_buf: Vec<u8>,
+    frame_buf: Vec<u8>,
 }
 
 impl SyncClientConn {
     pub fn connect(addr: SocketAddr, cfg: ClientConnectConfig) -> Result<Self, RpcError> {
+        if cfg.tls.is_some() {
+            return Err(RpcError::new(
+                StatusCode::InvalidArgument,
+                "SyncClientConn supports plaintext TCP only; use ClientConn for TLS 1.3",
+            ));
+        }
         let mut stream = StdTcpStream::connect_timeout(&addr, cfg.connect_timeout)
             .map_err(|e| RpcError::new(StatusCode::Unavailable, format!("connect {addr}: {e}")))?;
         let _ = stream.set_nodelay(true);
@@ -1892,10 +2021,8 @@ impl SyncClientConn {
             .read_exact(&mut rh)
             .map_err(|e| RpcError::new(StatusCode::Unavailable, format!("read HELLO ACK: {e}")))?;
         let resp_hdr = FrameHeader::decode(&rh);
+        resp_hdr.validate(MAX_HARD_FRAME_PAYLOAD as usize)?;
         let plen = resp_hdr.payload_len as usize;
-        if plen > MAX_HARD_FRAME_PAYLOAD as usize {
-            return Err(RpcError::protocol("oversized HELLO ACK"));
-        }
         let mut rx_buf = Vec::with_capacity(32768);
         rx_buf.resize(plen, 0);
         if plen > 0 {
@@ -1911,21 +2038,34 @@ impl SyncClientConn {
             return Err(RpcError::protocol("expected HELLO(ACK)"));
         }
         let ack = HelloPayload::decode(&rx_buf)?;
-        let _ = stream.set_read_timeout(None);
-        let _ = stream.set_write_timeout(None);
+        if ack.min_version != ack.max_version
+            || ack.max_version < cfg.min_version
+            || ack.max_version > cfg.max_version
+        {
+            return Err(RpcError::protocol(format!(
+                "server negotiated out-of-range version {}..={} for offered {}..={}",
+                ack.min_version, ack.max_version, cfg.min_version, cfg.max_version
+            )));
+        }
 
         Ok(Self {
             stream,
             negotiated_version: ack.max_version,
             max_message_bytes: (cfg.max_message_bytes.min(ack.max_message_bytes)) as usize,
             next_stream_id: 1,
+            goaway_last_stream_id: None,
             tx_buf,
             rx_buf,
+            frame_buf: Vec::with_capacity(32768),
         })
     }
 
     pub fn negotiated_version(&self) -> u16 {
         self.negotiated_version
+    }
+
+    pub fn is_draining(&self) -> bool {
+        self.goaway_last_stream_id.is_some()
     }
 
     /// Execute one unary RPC over the 16-byte `RVRP` frame header directly on the socket,
@@ -1936,15 +2076,29 @@ impl SyncClientConn {
         body: &[u8],
         opts: &CallOptions,
     ) -> Result<&[u8], RpcError> {
-        let deadline_ms = opts.deadline.as_millis().min(u32::MAX as u128) as u32;
+        let (deadline_at, deadline_ms) = compute_deadline(opts.deadline);
+        if deadline_ms == 0 {
+            return Err(RpcError::new(
+                StatusCode::DeadlineExceeded,
+                "call deadline already expired",
+            ));
+        }
         let stream_id = self.next_stream_id;
+        if let Some(last_id) = self.goaway_last_stream_id
+            && stream_id > last_id
+        {
+            return Err(RpcError::new(
+                StatusCode::Unavailable,
+                "connection is draining (GOAWAY received)",
+            ));
+        }
         self.next_stream_id = self.next_stream_id.wrapping_add(2);
 
         let meta_buf;
         let (flags, payload): (u8, &[u8]) = if opts.is_meta_empty() {
             (FLAG_HALF_CLOSE | FLAG_NO_META | opts.extra_flags(), body)
         } else {
-            meta_buf = encode_open_payload(opts, Some(body));
+            meta_buf = encode_open_payload(opts, Some(body))?;
             (FLAG_HALF_CLOSE | opts.extra_flags(), &meta_buf)
         };
         if payload.len() > self.max_message_bytes {
@@ -1958,6 +2112,15 @@ impl SyncClientConn {
             ));
         }
 
+        let rem_w = deadline_at.saturating_duration_since(Instant::now());
+        if rem_w.is_zero() {
+            return Err(RpcError::new(
+                StatusCode::DeadlineExceeded,
+                "call deadline exceeded before send",
+            ));
+        }
+        let _ = self.stream.set_write_timeout(Some(rem_w));
+
         let hdr = FrameHeader {
             frame_type: FRAME_OPEN,
             flags,
@@ -1969,46 +2132,80 @@ impl SyncClientConn {
         self.tx_buf.clear();
         self.tx_buf.extend_from_slice(&hdr.encode());
         self.tx_buf.extend_from_slice(payload);
-        self.stream
-            .write_all(&self.tx_buf)
-            .map_err(|e| RpcError::new(StatusCode::Unavailable, format!("write OPEN: {e}")))?;
+        self.stream.write_all(&self.tx_buf).map_err(|e| {
+            if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) {
+                RpcError::new(StatusCode::DeadlineExceeded, "write OPEN timed out")
+            } else {
+                RpcError::new(StatusCode::Unavailable, format!("write OPEN: {e}"))
+            }
+        })?;
 
+        self.rx_buf.clear();
         let mut rh = [0u8; FRAME_HEADER_LEN];
         loop {
-            self.stream.read_exact(&mut rh).map_err(|e| {
-                RpcError::new(StatusCode::Unavailable, format!("read frame hdr: {e}"))
-            })?;
-            let fh = FrameHeader::decode(&rh);
-            let plen = fh.payload_len as usize;
-            if plen > self.max_message_bytes.saturating_add(4096)
-                || plen > MAX_HARD_FRAME_PAYLOAD as usize
-            {
+            let rem_r = deadline_at.saturating_duration_since(Instant::now());
+            if rem_r.is_zero() {
                 return Err(RpcError::new(
-                    StatusCode::ResourceExhausted,
-                    format!("oversized response frame {plen}"),
+                    StatusCode::DeadlineExceeded,
+                    "call deadline exceeded waiting for response",
                 ));
             }
-            self.rx_buf.resize(plen, 0);
+            let _ = self.stream.set_read_timeout(Some(rem_r));
+            self.stream.read_exact(&mut rh).map_err(|e| {
+                if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) {
+                    RpcError::new(StatusCode::DeadlineExceeded, "read frame hdr timed out")
+                } else {
+                    RpcError::new(StatusCode::Unavailable, format!("read frame hdr: {e}"))
+                }
+            })?;
+            let fh = FrameHeader::decode(&rh);
+            fh.validate(self.max_message_bytes.saturating_add(4096))?;
+            let plen = fh.payload_len as usize;
+            self.frame_buf.resize(plen, 0);
             if plen > 0 {
-                self.stream.read_exact(&mut self.rx_buf).map_err(|e| {
-                    RpcError::new(StatusCode::Unavailable, format!("read body: {e}"))
+                let rem_b = deadline_at.saturating_duration_since(Instant::now());
+                if rem_b.is_zero() {
+                    return Err(RpcError::new(
+                        StatusCode::DeadlineExceeded,
+                        "call deadline exceeded reading body",
+                    ));
+                }
+                let _ = self.stream.set_read_timeout(Some(rem_b));
+                self.stream.read_exact(&mut self.frame_buf).map_err(|e| {
+                    if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) {
+                        RpcError::new(StatusCode::DeadlineExceeded, "read body timed out")
+                    } else {
+                        RpcError::new(StatusCode::Unavailable, format!("read body: {e}"))
+                    }
                 })?;
             }
             match fh.frame_type {
-                FRAME_DATA if fh.stream_id == stream_id && (fh.flags & FLAG_END_STREAM) != 0 => {
-                    let code = StatusCode::from_u32(fh.aux);
-                    if code == StatusCode::Ok {
-                        return Ok(&self.rx_buf);
+                FRAME_DATA if fh.stream_id == stream_id => {
+                    if self.rx_buf.len().saturating_add(plen) > self.max_message_bytes {
+                        return Err(RpcError::new(
+                            StatusCode::ResourceExhausted,
+                            "accumulated unary response exceeds max_message_bytes",
+                        ));
                     }
-                    return Err(RpcError::new(code, "rpc failed"));
+                    if self.rx_buf.is_empty() && (fh.flags & FLAG_END_STREAM) != 0 {
+                        std::mem::swap(&mut self.rx_buf, &mut self.frame_buf);
+                    } else if plen > 0 {
+                        self.rx_buf.extend_from_slice(&self.frame_buf);
+                    }
+                    if (fh.flags & FLAG_END_STREAM) != 0 {
+                        let code = StatusCode::from_u32(fh.aux);
+                        if code == StatusCode::Ok {
+                            return Ok(&self.rx_buf);
+                        }
+                        return Err(RpcError::new(code, "rpc failed"));
+                    }
                 }
                 FRAME_END_STREAM if fh.stream_id == stream_id => {
                     let code = StatusCode::from_u32(fh.aux);
                     if code == StatusCode::Ok {
-                        self.rx_buf.clear();
                         return Ok(&self.rx_buf);
                     }
-                    let (msg, details) = decode_end_stream_payload(fh.flags, &self.rx_buf)?;
+                    let (msg, details) = decode_end_stream_payload(fh.flags, &self.frame_buf)?;
                     return Err(RpcError::with_details(code, msg, details));
                 }
                 FRAME_PING if (fh.flags & FLAG_ACK) == 0 => {
@@ -2023,7 +2220,14 @@ impl SyncClientConn {
                     let _ = self.stream.write_all(&ack.encode());
                 }
                 FRAME_GOAWAY => {
-                    return Err(RpcError::new(StatusCode::Unavailable, "server sent GOAWAY"));
+                    self.goaway_last_stream_id = Some(fh.aux);
+                    if stream_id > fh.aux {
+                        return Err(RpcError::new(
+                            StatusCode::Unavailable,
+                            "server sent GOAWAY before accepting stream",
+                        ));
+                    }
+                    // Otherwise keep waiting for our accepted in-flight stream to finish.
                 }
                 _ => continue,
             }
@@ -2056,18 +2260,24 @@ fn run_client_io_loop(mut poll: Poll, mut transport: MioTransport, shared: Arc<C
         let _ = transport.drive_write(&mut g.outbound);
     }
 
+    let mut hit_read_cap = false;
     let fail_reason: Option<String> = loop {
         if shared.closed.load(Ordering::Acquire) {
             break None;
         }
-        if let Err(e) = poll.poll(&mut events, Some(Duration::from_millis(50))) {
+        let poll_timeout = if hit_read_cap {
+            Duration::ZERO
+        } else {
+            Duration::from_millis(50)
+        };
+        if let Err(e) = poll.poll(&mut events, Some(poll_timeout)) {
             if e.kind() == ErrorKind::Interrupted {
                 continue;
             }
             break Some(format!("mio poll error: {e}"));
         }
 
-        let mut readable = events.is_empty();
+        let mut readable = hit_read_cap || events.is_empty();
         let mut writable_or_woken = events.is_empty();
         for ev in events.iter() {
             if ev.token() == Token(0) {
@@ -2096,9 +2306,11 @@ fn run_client_io_loop(mut poll: Poll, mut transport: MioTransport, shared: Arc<C
             }
         }
 
+        hit_read_cap = false;
         if readable {
-            match transport.drive_read(&mut read_buf) {
-                Ok(eof) => {
+            match transport.drive_read_bounded(&mut read_buf, MAX_READ_BYTES_PER_TICK) {
+                Ok((eof, capped)) => {
+                    hit_read_cap = capped;
                     if let Err(proto_err) = parse_client_frames(&shared, &read_buf, &mut read_pos) {
                         break Some(proto_err);
                     }
@@ -2162,10 +2374,10 @@ fn parse_client_frames(
             hdr_arr.copy_from_slice(&buf[*pos..*pos + FRAME_HEADER_LEN]);
             let hdr = FrameHeader::decode(&hdr_arr);
             let max_msg = g.max_message_bytes;
-            let plen = hdr.payload_len as usize;
-            if plen > max_msg.saturating_add(4096) || plen > MAX_HARD_FRAME_PAYLOAD as usize {
-                return Err(format!("peer sent oversized frame {plen} > max {max_msg}"));
+            if let Err(e) = hdr.validate(max_msg.saturating_add(4096)) {
+                return Err(format!("invalid frame header from server: {e}"));
             }
+            let plen = hdr.payload_len as usize;
             if buf.len() - *pos < FRAME_HEADER_LEN + plen {
                 break;
             }
@@ -2173,33 +2385,49 @@ fn parse_client_frames(
             *pos += FRAME_HEADER_LEN + plen;
 
             match hdr.frame_type {
-                FRAME_HELLO if (hdr.flags & FLAG_ACK) != 0 => match HelloPayload::decode(payload) {
-                    Ok(hp) => {
-                        g.negotiated_version = Some(hp.max_version);
-                        g.max_message_bytes =
-                            g.max_message_bytes.min(hp.max_message_bytes as usize);
-                        g.peer_stream_window = hp.initial_stream_window as usize;
-                        g.conn_send_window = hp.initial_conn_window as usize;
-                        need_notify = true;
+                FRAME_HELLO if (hdr.flags & FLAG_ACK) != 0 => {
+                    if g.negotiated_version.is_some() {
+                        return Err("duplicate HELLO(ACK) from server".to_owned());
                     }
-                    Err(e) => {
-                        g.handshake_err = Some(e);
-                        need_notify = true;
+                    match HelloPayload::decode(payload) {
+                        Ok(hp) => {
+                            if hp.min_version != hp.max_version
+                                || hp.max_version < g.offered_min_version
+                                || hp.max_version > g.offered_max_version
+                            {
+                                g.handshake_err = Some(RpcError::protocol(format!(
+                                    "server negotiated out-of-range version {}..={} for offered {}..={}",
+                                    hp.min_version,
+                                    hp.max_version,
+                                    g.offered_min_version,
+                                    g.offered_max_version
+                                )));
+                            } else {
+                                g.negotiated_version = Some(hp.max_version);
+                                g.max_message_bytes =
+                                    g.max_message_bytes.min(hp.max_message_bytes as usize);
+                                g.peer_stream_window = hp.initial_stream_window as usize;
+                                g.conn_send_window = hp.initial_conn_window as usize;
+                            }
+                            need_notify = true;
+                        }
+                        Err(e) => {
+                            g.handshake_err = Some(e);
+                            need_notify = true;
+                        }
                     }
-                },
+                }
+                FRAME_HELLO => {
+                    return Err("unexpected non-ACK HELLO frame from server".to_owned());
+                }
                 FRAME_DATA => {
                     if (hdr.flags & FLAG_END_STREAM) != 0 && hdr.aux == StatusCode::Ok as u32 {
-                        let len = payload.len();
+                        // Single-frame unary reply (`send_unary_reply`) does not deduct
+                        // connection flow-control credits, so we must not inflate
+                        // `conn_recv_unacked` here.
                         if let Some(st) = g.streams.remove(&hdr.stream_id) {
                             deliveries
                                 .push((st.inbox, StreamEvent::DataAndEndOk(payload.to_vec())));
-                        }
-                        g.conn_recv_unacked = g.conn_recv_unacked.saturating_add(len);
-                        let conn_thresh = (g.local_conn_window / 2).max(1);
-                        if g.conn_recv_unacked >= conn_thresh {
-                            let c_delta = g.conn_recv_unacked as u32;
-                            g.conn_recv_unacked = 0;
-                            enqueue_window_update(&mut g.outbound, 0, c_delta);
                         }
                     } else if let Some(st) = g.streams.get_mut(&hdr.stream_id) {
                         if !payload.is_empty() {
@@ -2218,6 +2446,16 @@ fn parse_client_frames(
                                     StreamEvent::EndStream(code, String::new(), Vec::new()),
                                 ));
                             }
+                        }
+                    } else if !payload.is_empty() && (hdr.flags & FLAG_END_STREAM) == 0 {
+                        // Stream was already cancelled/dropped locally while DATA was in flight;
+                        // return connection-level flow-control credit so sibling streams never stall.
+                        g.conn_recv_unacked = g.conn_recv_unacked.saturating_add(payload.len());
+                        let conn_thresh = (g.local_conn_window / 2).max(1);
+                        if g.conn_recv_unacked >= conn_thresh {
+                            let c_delta = g.conn_recv_unacked as u32;
+                            g.conn_recv_unacked = 0;
+                            enqueue_window_update(&mut g.outbound, 0, c_delta);
                         }
                     }
                 }

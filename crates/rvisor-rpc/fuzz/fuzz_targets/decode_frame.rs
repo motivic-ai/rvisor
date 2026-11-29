@@ -1,7 +1,11 @@
 #![no_main]
-#![forbid(unsafe_code)]
 
 //! libFuzzer target for the `rvisor-rpc` (`RVRP`) frame and schema decoders.
+//!
+//! Note: `libfuzzer_sys::fuzz_target!` expands in-crate to an FFI `#[export_name]`
+//! symbol and raw slice conversion, so `#![forbid(unsafe_code)]` is not placed on
+//! this standalone fuzz harness (while the entire `rvisor-rpc` library, binary,
+//! tests, and benchmarks enforce `#![forbid(unsafe_code)]`).
 //!
 //! Run with cargo-fuzz (nightly):
 //! ```sh

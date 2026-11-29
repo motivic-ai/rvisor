@@ -39,9 +39,12 @@ class CreateSandboxRequest:
 
     def encode(self) -> bytes:
         parts: List[bytes] = []
-        assert len(self.request_id) == 16; parts.append(self.request_id)
-        assert len(self.spec_digest) == 32; parts.append(self.spec_digest)
-        assert len(self.image_digest) == 32; parts.append(self.image_digest)
+        if len(self.request_id) != 16: raise ValueError('request_id must be 16 bytes')
+        parts.append(self.request_id)
+        if len(self.spec_digest) != 32: raise ValueError('spec_digest must be 32 bytes')
+        parts.append(self.spec_digest)
+        if len(self.image_digest) != 32: raise ValueError('image_digest must be 32 bytes')
+        parts.append(self.image_digest)
         parts.append(struct.pack('<B', int(self.tier)))
         parts.append(struct.pack('<B', int(self.preemption)))
         parts.append(struct.pack('<B', 1 if self.wait_ready else 0))
@@ -54,20 +57,38 @@ class CreateSandboxRequest:
 
     @classmethod
     def decode_from(cls, buf: memoryview, offset: int) -> Tuple['CreateSandboxRequest', int]:
+        if offset < 0 or offset + 4 > len(buf):
+            raise ValueError('truncated message length prefix')
         (body_len,) = struct.unpack_from('<I', buf, offset)
         offset += 4
         end = offset + body_len
-        cur = offset
-        request_id = bytes(buf[cur:cur + 16]); cur += 16
-        spec_digest = bytes(buf[cur:cur + 32]); cur += 32
-        image_digest = bytes(buf[cur:cur + 32]); cur += 32
-        tier = JobTier(buf[cur]); cur += 1
-        preemption = PreemptionOutcome(buf[cur]); cur += 1
-        wait_ready = buf[cur] != 0; cur += 1
-        (cpu_millis,) = struct.unpack_from('<I', buf, cur); cur += 4
-        (memory_mib,) = struct.unpack_from('<I', buf, cur); cur += 4
-        (_slen,) = struct.unpack_from('<I', buf, cur); cur += 4
-        name = bytes(buf[cur:cur + _slen]).decode('utf-8'); cur += _slen
+        if end > len(buf):
+            raise ValueError(f'truncated message body: need {end}, have {len(buf)}')
+        sub = buf[offset:end]
+        sub_len = len(sub)
+        cur = 0
+        if cur + 16 > sub_len: raise ValueError('truncated bytes16 field request_id')
+        request_id = bytes(sub[cur:cur + 16]); cur += 16
+        if cur + 32 > sub_len: raise ValueError('truncated bytes32 field spec_digest')
+        spec_digest = bytes(sub[cur:cur + 32]); cur += 32
+        if cur + 32 > sub_len: raise ValueError('truncated bytes32 field image_digest')
+        image_digest = bytes(sub[cur:cur + 32]); cur += 32
+        if cur + 1 > sub_len: raise ValueError('truncated enum field tier')
+        tier = JobTier(sub[cur]); cur += 1
+        if cur + 1 > sub_len: raise ValueError('truncated enum field preemption')
+        preemption = PreemptionOutcome(sub[cur]); cur += 1
+        if cur + 1 > sub_len: raise ValueError('truncated bool field wait_ready')
+        _wait_ready_b = sub[cur]; cur += 1
+        if _wait_ready_b not in (0, 1): raise ValueError(f'invalid bool byte {_wait_ready_b} for wait_ready')
+        wait_ready = _wait_ready_b == 1
+        if cur + 4 > sub_len: raise ValueError('truncated u32 field cpu_millis')
+        (cpu_millis,) = struct.unpack_from('<I', sub, cur); cur += 4
+        if cur + 4 > sub_len: raise ValueError('truncated u32 field memory_mib')
+        (memory_mib,) = struct.unpack_from('<I', sub, cur); cur += 4
+        if cur + 4 > sub_len: raise ValueError('truncated string len for name')
+        (_slen,) = struct.unpack_from('<I', sub, cur); cur += 4
+        if cur + _slen > sub_len: raise ValueError('truncated string body for name')
+        name = bytes(sub[cur:cur + _slen]).decode('utf-8'); cur += _slen
         # Forward-compatibility: skip any unknown trailing bytes inside body_len.
         return cls(
             request_id=request_id,
@@ -110,17 +131,32 @@ class CreateSandboxResponse:
 
     @classmethod
     def decode_from(cls, buf: memoryview, offset: int) -> Tuple['CreateSandboxResponse', int]:
+        if offset < 0 or offset + 4 > len(buf):
+            raise ValueError('truncated message length prefix')
         (body_len,) = struct.unpack_from('<I', buf, offset)
         offset += 4
         end = offset + body_len
-        cur = offset
-        (job_shard,) = struct.unpack_from('<H', buf, cur); cur += 2
-        (job_seq,) = struct.unpack_from('<Q', buf, cur); cur += 8
-        state = SandboxState(buf[cur]); cur += 1
-        deduplicated = buf[cur] != 0; cur += 1
-        (worker_id,) = struct.unpack_from('<Q', buf, cur); cur += 8
-        (attempt,) = struct.unpack_from('<I', buf, cur); cur += 4
-        (epoch,) = struct.unpack_from('<Q', buf, cur); cur += 8
+        if end > len(buf):
+            raise ValueError(f'truncated message body: need {end}, have {len(buf)}')
+        sub = buf[offset:end]
+        sub_len = len(sub)
+        cur = 0
+        if cur + 2 > sub_len: raise ValueError('truncated u16 field job_shard')
+        (job_shard,) = struct.unpack_from('<H', sub, cur); cur += 2
+        if cur + 8 > sub_len: raise ValueError('truncated u64 field job_seq')
+        (job_seq,) = struct.unpack_from('<Q', sub, cur); cur += 8
+        if cur + 1 > sub_len: raise ValueError('truncated enum field state')
+        state = SandboxState(sub[cur]); cur += 1
+        if cur + 1 > sub_len: raise ValueError('truncated bool field deduplicated')
+        _deduplicated_b = sub[cur]; cur += 1
+        if _deduplicated_b not in (0, 1): raise ValueError(f'invalid bool byte {_deduplicated_b} for deduplicated')
+        deduplicated = _deduplicated_b == 1
+        if cur + 8 > sub_len: raise ValueError('truncated u64 field worker_id')
+        (worker_id,) = struct.unpack_from('<Q', sub, cur); cur += 8
+        if cur + 4 > sub_len: raise ValueError('truncated u32 field attempt')
+        (attempt,) = struct.unpack_from('<I', sub, cur); cur += 4
+        if cur + 8 > sub_len: raise ValueError('truncated u64 field epoch')
+        (epoch,) = struct.unpack_from('<Q', sub, cur); cur += 8
         # Forward-compatibility: skip any unknown trailing bytes inside body_len.
         return cls(
             job_shard=job_shard,
@@ -151,12 +187,20 @@ class GetSandboxRequest:
 
     @classmethod
     def decode_from(cls, buf: memoryview, offset: int) -> Tuple['GetSandboxRequest', int]:
+        if offset < 0 or offset + 4 > len(buf):
+            raise ValueError('truncated message length prefix')
         (body_len,) = struct.unpack_from('<I', buf, offset)
         offset += 4
         end = offset + body_len
-        cur = offset
-        (job_shard,) = struct.unpack_from('<H', buf, cur); cur += 2
-        (job_seq,) = struct.unpack_from('<Q', buf, cur); cur += 8
+        if end > len(buf):
+            raise ValueError(f'truncated message body: need {end}, have {len(buf)}')
+        sub = buf[offset:end]
+        sub_len = len(sub)
+        cur = 0
+        if cur + 2 > sub_len: raise ValueError('truncated u16 field job_shard')
+        (job_shard,) = struct.unpack_from('<H', sub, cur); cur += 2
+        if cur + 8 > sub_len: raise ValueError('truncated u64 field job_seq')
+        (job_seq,) = struct.unpack_from('<Q', sub, cur); cur += 8
         # Forward-compatibility: skip any unknown trailing bytes inside body_len.
         return cls(
             job_shard=job_shard,
@@ -205,24 +249,44 @@ class SandboxRecord:
 
     @classmethod
     def decode_from(cls, buf: memoryview, offset: int) -> Tuple['SandboxRecord', int]:
+        if offset < 0 or offset + 4 > len(buf):
+            raise ValueError('truncated message length prefix')
         (body_len,) = struct.unpack_from('<I', buf, offset)
         offset += 4
         end = offset + body_len
-        cur = offset
-        (job_shard,) = struct.unpack_from('<H', buf, cur); cur += 2
-        (job_seq,) = struct.unpack_from('<Q', buf, cur); cur += 8
-        state = SandboxState(buf[cur]); cur += 1
-        tier = JobTier(buf[cur]); cur += 1
-        preemption = PreemptionOutcome(buf[cur]); cur += 1
-        (worker_id,) = struct.unpack_from('<Q', buf, cur); cur += 8
-        (attempt,) = struct.unpack_from('<I', buf, cur); cur += 4
-        (epoch,) = struct.unpack_from('<Q', buf, cur); cur += 8
-        (cpu_millis,) = struct.unpack_from('<I', buf, cur); cur += 4
-        (memory_mib,) = struct.unpack_from('<I', buf, cur); cur += 4
-        (exit_code,) = struct.unpack_from('<i', buf, cur); cur += 4
-        (exit_count,) = struct.unpack_from('<Q', buf, cur); cur += 8
-        (_slen,) = struct.unpack_from('<I', buf, cur); cur += 4
-        name = bytes(buf[cur:cur + _slen]).decode('utf-8'); cur += _slen
+        if end > len(buf):
+            raise ValueError(f'truncated message body: need {end}, have {len(buf)}')
+        sub = buf[offset:end]
+        sub_len = len(sub)
+        cur = 0
+        if cur + 2 > sub_len: raise ValueError('truncated u16 field job_shard')
+        (job_shard,) = struct.unpack_from('<H', sub, cur); cur += 2
+        if cur + 8 > sub_len: raise ValueError('truncated u64 field job_seq')
+        (job_seq,) = struct.unpack_from('<Q', sub, cur); cur += 8
+        if cur + 1 > sub_len: raise ValueError('truncated enum field state')
+        state = SandboxState(sub[cur]); cur += 1
+        if cur + 1 > sub_len: raise ValueError('truncated enum field tier')
+        tier = JobTier(sub[cur]); cur += 1
+        if cur + 1 > sub_len: raise ValueError('truncated enum field preemption')
+        preemption = PreemptionOutcome(sub[cur]); cur += 1
+        if cur + 8 > sub_len: raise ValueError('truncated u64 field worker_id')
+        (worker_id,) = struct.unpack_from('<Q', sub, cur); cur += 8
+        if cur + 4 > sub_len: raise ValueError('truncated u32 field attempt')
+        (attempt,) = struct.unpack_from('<I', sub, cur); cur += 4
+        if cur + 8 > sub_len: raise ValueError('truncated u64 field epoch')
+        (epoch,) = struct.unpack_from('<Q', sub, cur); cur += 8
+        if cur + 4 > sub_len: raise ValueError('truncated u32 field cpu_millis')
+        (cpu_millis,) = struct.unpack_from('<I', sub, cur); cur += 4
+        if cur + 4 > sub_len: raise ValueError('truncated u32 field memory_mib')
+        (memory_mib,) = struct.unpack_from('<I', sub, cur); cur += 4
+        if cur + 4 > sub_len: raise ValueError('truncated i32 field exit_code')
+        (exit_code,) = struct.unpack_from('<i', sub, cur); cur += 4
+        if cur + 8 > sub_len: raise ValueError('truncated u64 field exit_count')
+        (exit_count,) = struct.unpack_from('<Q', sub, cur); cur += 8
+        if cur + 4 > sub_len: raise ValueError('truncated string len for name')
+        (_slen,) = struct.unpack_from('<I', sub, cur); cur += 4
+        if cur + _slen > sub_len: raise ValueError('truncated string body for name')
+        name = bytes(sub[cur:cur + _slen]).decode('utf-8'); cur += _slen
         # Forward-compatibility: skip any unknown trailing bytes inside body_len.
         return cls(
             job_shard=job_shard,
@@ -257,11 +321,18 @@ class ListSandboxesRequest:
 
     @classmethod
     def decode_from(cls, buf: memoryview, offset: int) -> Tuple['ListSandboxesRequest', int]:
+        if offset < 0 or offset + 4 > len(buf):
+            raise ValueError('truncated message length prefix')
         (body_len,) = struct.unpack_from('<I', buf, offset)
         offset += 4
         end = offset + body_len
-        cur = offset
-        (limit,) = struct.unpack_from('<I', buf, cur); cur += 4
+        if end > len(buf):
+            raise ValueError(f'truncated message body: need {end}, have {len(buf)}')
+        sub = buf[offset:end]
+        sub_len = len(sub)
+        cur = 0
+        if cur + 4 > sub_len: raise ValueError('truncated u32 field limit')
+        (limit,) = struct.unpack_from('<I', sub, cur); cur += 4
         # Forward-compatibility: skip any unknown trailing bytes inside body_len.
         return cls(
             limit=limit,
@@ -285,14 +356,22 @@ class ListSandboxesResponse:
 
     @classmethod
     def decode_from(cls, buf: memoryview, offset: int) -> Tuple['ListSandboxesResponse', int]:
+        if offset < 0 or offset + 4 > len(buf):
+            raise ValueError('truncated message length prefix')
         (body_len,) = struct.unpack_from('<I', buf, offset)
         offset += 4
         end = offset + body_len
-        cur = offset
-        (_sandboxes_len,) = struct.unpack_from('<I', buf, cur); cur += 4
+        if end > len(buf):
+            raise ValueError(f'truncated message body: need {end}, have {len(buf)}')
+        sub = buf[offset:end]
+        sub_len = len(sub)
+        cur = 0
+        if cur + 4 > sub_len: raise ValueError('truncated list len for sandboxes')
+        (_sandboxes_len,) = struct.unpack_from('<I', sub, cur); cur += 4
+        if _sandboxes_len * 4 > sub_len - cur: raise ValueError('list len exceeds remaining bytes for sandboxes')
         sandboxes: List[SandboxRecord] = []
         for _ in range(_sandboxes_len):
-            _elem, cur = SandboxRecord.decode_from(buf, cur)
+            _elem, cur = SandboxRecord.decode_from(sub, cur)
             sandboxes.append(_elem)
         # Forward-compatibility: skip any unknown trailing bytes inside body_len.
         return cls(
@@ -320,13 +399,22 @@ class TerminateSandboxRequest:
 
     @classmethod
     def decode_from(cls, buf: memoryview, offset: int) -> Tuple['TerminateSandboxRequest', int]:
+        if offset < 0 or offset + 4 > len(buf):
+            raise ValueError('truncated message length prefix')
         (body_len,) = struct.unpack_from('<I', buf, offset)
         offset += 4
         end = offset + body_len
-        cur = offset
-        (job_shard,) = struct.unpack_from('<H', buf, cur); cur += 2
-        (job_seq,) = struct.unpack_from('<Q', buf, cur); cur += 8
-        (grace_ms,) = struct.unpack_from('<I', buf, cur); cur += 4
+        if end > len(buf):
+            raise ValueError(f'truncated message body: need {end}, have {len(buf)}')
+        sub = buf[offset:end]
+        sub_len = len(sub)
+        cur = 0
+        if cur + 2 > sub_len: raise ValueError('truncated u16 field job_shard')
+        (job_shard,) = struct.unpack_from('<H', sub, cur); cur += 2
+        if cur + 8 > sub_len: raise ValueError('truncated u64 field job_seq')
+        (job_seq,) = struct.unpack_from('<Q', sub, cur); cur += 8
+        if cur + 4 > sub_len: raise ValueError('truncated u32 field grace_ms')
+        (grace_ms,) = struct.unpack_from('<I', sub, cur); cur += 4
         # Forward-compatibility: skip any unknown trailing bytes inside body_len.
         return cls(
             job_shard=job_shard,
@@ -357,14 +445,24 @@ class TerminateSandboxResponse:
 
     @classmethod
     def decode_from(cls, buf: memoryview, offset: int) -> Tuple['TerminateSandboxResponse', int]:
+        if offset < 0 or offset + 4 > len(buf):
+            raise ValueError('truncated message length prefix')
         (body_len,) = struct.unpack_from('<I', buf, offset)
         offset += 4
         end = offset + body_len
-        cur = offset
-        (job_shard,) = struct.unpack_from('<H', buf, cur); cur += 2
-        (job_seq,) = struct.unpack_from('<Q', buf, cur); cur += 8
-        status = buf[cur]; cur += 1
-        (exit_code,) = struct.unpack_from('<i', buf, cur); cur += 4
+        if end > len(buf):
+            raise ValueError(f'truncated message body: need {end}, have {len(buf)}')
+        sub = buf[offset:end]
+        sub_len = len(sub)
+        cur = 0
+        if cur + 2 > sub_len: raise ValueError('truncated u16 field job_shard')
+        (job_shard,) = struct.unpack_from('<H', sub, cur); cur += 2
+        if cur + 8 > sub_len: raise ValueError('truncated u64 field job_seq')
+        (job_seq,) = struct.unpack_from('<Q', sub, cur); cur += 8
+        if cur + 1 > sub_len: raise ValueError('truncated u8 field status')
+        status = sub[cur]; cur += 1
+        if cur + 4 > sub_len: raise ValueError('truncated i32 field exit_code')
+        (exit_code,) = struct.unpack_from('<i', sub, cur); cur += 4
         # Forward-compatibility: skip any unknown trailing bytes inside body_len.
         return cls(
             job_shard=job_shard,
@@ -400,17 +498,30 @@ class ExecStreamRequest:
 
     @classmethod
     def decode_from(cls, buf: memoryview, offset: int) -> Tuple['ExecStreamRequest', int]:
+        if offset < 0 or offset + 4 > len(buf):
+            raise ValueError('truncated message length prefix')
         (body_len,) = struct.unpack_from('<I', buf, offset)
         offset += 4
         end = offset + body_len
-        cur = offset
-        (job_shard,) = struct.unpack_from('<H', buf, cur); cur += 2
-        (job_seq,) = struct.unpack_from('<Q', buf, cur); cur += 8
-        (chunk_count,) = struct.unpack_from('<I', buf, cur); cur += 4
-        (chunk_bytes,) = struct.unpack_from('<I', buf, cur); cur += 4
-        (delay_ms,) = struct.unpack_from('<I', buf, cur); cur += 4
-        (_blen,) = struct.unpack_from('<I', buf, cur); cur += 4
-        stdin_chunk = bytes(buf[cur:cur + _blen]); cur += _blen
+        if end > len(buf):
+            raise ValueError(f'truncated message body: need {end}, have {len(buf)}')
+        sub = buf[offset:end]
+        sub_len = len(sub)
+        cur = 0
+        if cur + 2 > sub_len: raise ValueError('truncated u16 field job_shard')
+        (job_shard,) = struct.unpack_from('<H', sub, cur); cur += 2
+        if cur + 8 > sub_len: raise ValueError('truncated u64 field job_seq')
+        (job_seq,) = struct.unpack_from('<Q', sub, cur); cur += 8
+        if cur + 4 > sub_len: raise ValueError('truncated u32 field chunk_count')
+        (chunk_count,) = struct.unpack_from('<I', sub, cur); cur += 4
+        if cur + 4 > sub_len: raise ValueError('truncated u32 field chunk_bytes')
+        (chunk_bytes,) = struct.unpack_from('<I', sub, cur); cur += 4
+        if cur + 4 > sub_len: raise ValueError('truncated u32 field delay_ms')
+        (delay_ms,) = struct.unpack_from('<I', sub, cur); cur += 4
+        if cur + 4 > sub_len: raise ValueError('truncated bytes len for stdin_chunk')
+        (_blen,) = struct.unpack_from('<I', sub, cur); cur += 4
+        if cur + _blen > sub_len: raise ValueError('truncated bytes body for stdin_chunk')
+        stdin_chunk = bytes(sub[cur:cur + _blen]); cur += _blen
         # Forward-compatibility: skip any unknown trailing bytes inside body_len.
         return cls(
             job_shard=job_shard,
@@ -440,13 +551,22 @@ class ExecStreamChunk:
 
     @classmethod
     def decode_from(cls, buf: memoryview, offset: int) -> Tuple['ExecStreamChunk', int]:
+        if offset < 0 or offset + 4 > len(buf):
+            raise ValueError('truncated message length prefix')
         (body_len,) = struct.unpack_from('<I', buf, offset)
         offset += 4
         end = offset + body_len
-        cur = offset
-        (seq,) = struct.unpack_from('<I', buf, cur); cur += 4
-        (_blen,) = struct.unpack_from('<I', buf, cur); cur += 4
-        data = bytes(buf[cur:cur + _blen]); cur += _blen
+        if end > len(buf):
+            raise ValueError(f'truncated message body: need {end}, have {len(buf)}')
+        sub = buf[offset:end]
+        sub_len = len(sub)
+        cur = 0
+        if cur + 4 > sub_len: raise ValueError('truncated u32 field seq')
+        (seq,) = struct.unpack_from('<I', sub, cur); cur += 4
+        if cur + 4 > sub_len: raise ValueError('truncated bytes len for data')
+        (_blen,) = struct.unpack_from('<I', sub, cur); cur += 4
+        if cur + _blen > sub_len: raise ValueError('truncated bytes body for data')
+        data = bytes(sub[cur:cur + _blen]); cur += _blen
         # Forward-compatibility: skip any unknown trailing bytes inside body_len.
         return cls(
             seq=seq,
