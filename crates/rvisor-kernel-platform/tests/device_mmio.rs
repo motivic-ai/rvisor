@@ -72,6 +72,29 @@ mod guest {
         }
         ret
     }
+
+    /// `ioctl(fd, cmd, arg)`.
+    ///
+    /// # Safety
+    ///
+    /// `T` must be the parameter block the driver expects for `cmd`.
+    pub unsafe fn ioctl<T>(fd: i32, cmd: u64, arg: &mut T) -> isize {
+        let ret: isize;
+        // SAFETY: `arg` is live and writable; the caller vouches for its layout.
+        unsafe {
+            core::arch::asm!(
+                "syscall",
+                inlateout("rax") 16isize => ret,
+                in("rdi") fd as usize,
+                in("rsi") cmd,
+                in("rdx") arg as *mut T,
+                lateout("rcx") _,
+                lateout("r11") _,
+                options(nostack),
+            );
+        }
+        ret
+    }
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -544,4 +567,120 @@ fn device_mmio_rejects_bad_ranges_and_reserved_holes() {
     sb.plat
         .map(sb.space, last, device(id, 0, PAGE), Prot::READ)
         .expect("map last user page");
+}
+
+/// On a host with the NVIDIA driver loaded: `/dev/nvidia-uvm` maps in a stub at
+/// address == offset when `UVM_INITIALIZE` carried the multi-process sharing
+/// flag, and is refused without it. Skipped where the device node is absent;
+/// the one recorded run is in `BENCHMARKS.md`, "Device-descriptor mappings on a
+/// real NVIDIA driver".
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn device_mmio_nvidia_uvm_maps_in_the_stub_at_offset_equal_to_address() {
+    const UVM_INITIALIZE: u64 = 0x3000_0001;
+    const UVM_VALIDATE_VA_RANGE: u64 = 0x48;
+    const MULTI_PROCESS_SHARING_MODE: u64 = 0x2;
+    const NV_OK: u32 = 0;
+    const NV_ERR_INVALID_ADDRESS: u32 = 0x1e;
+    const UVM_VA: u64 = 0x3b00_0000_0000;
+    const UVM_LEN: u64 = 2 << 20;
+
+    #[repr(C)]
+    struct Initialize {
+        flags: u64,
+        rm_status: u32,
+    }
+    #[repr(C)]
+    struct ValidateVaRange {
+        base: u64,
+        length: u64,
+        rm_status: u32,
+    }
+
+    let open = |flags: u64| {
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/nvidia-uvm")
+            .ok()?;
+        let mut init = Initialize {
+            flags,
+            rm_status: u32::MAX,
+        };
+        // SAFETY: `Initialize` is `UVM_INITIALIZE_PARAMS`.
+        let rc = unsafe { guest::ioctl(file.as_raw_fd(), UVM_INITIALIZE, &mut init) };
+        assert_eq!(
+            (rc, init.rm_status),
+            (0, NV_OK),
+            "UVM_INITIALIZE {flags:#x}"
+        );
+        Some(file)
+    };
+    let validate = |file: &File| {
+        let mut range = ValidateVaRange {
+            base: UVM_VA,
+            length: UVM_LEN,
+            rm_status: u32::MAX,
+        };
+        // SAFETY: `ValidateVaRange` is `UVM_VALIDATE_VA_RANGE_PARAMS`.
+        let rc = unsafe { guest::ioctl(file.as_raw_fd(), UVM_VALIDATE_VA_RANGE, &mut range) };
+        assert_eq!(rc, 0, "UVM_VALIDATE_VA_RANGE");
+        range.rm_status
+    };
+    let Some(shared) = open(MULTI_PROCESS_SHARING_MODE) else {
+        eprintln!("skipped: no /dev/nvidia-uvm on this host");
+        return;
+    };
+    let private = open(0).expect("second open of /dev/nvidia-uvm");
+
+    let sb = Sandbox::new();
+    let registry = sb.plat.registry();
+    let register = |file: &File| {
+        registry
+            .register_device(file.try_clone().expect("dup uvm").into())
+            .expect("register /dev/nvidia-uvm")
+    };
+    let at = GuestRange::new(UVM_VA, UVM_LEN);
+    let uvm_vmas = || -> Vec<String> {
+        let pid = sb.plat.stub_pid(sb.space).expect("live stub");
+        fs::read_to_string(format!("/proc/{pid}/maps"))
+            .expect("read stub maps")
+            .lines()
+            .filter(|line| line.contains("/dev/nvidia-uvm"))
+            .map(str::to_owned)
+            .collect()
+    };
+
+    let refused = sb.plat.map(
+        sb.space,
+        at,
+        device(register(&private), UVM_VA, UVM_LEN),
+        RW,
+    );
+    // EOPNOTSUPP: the driver refuses another process's `mmap` without the flag.
+    assert_eq!(refused, Err(PlatformError::Backend(95)));
+    assert!(uvm_vmas().is_empty());
+
+    sb.plat
+        .map(sb.space, at, device(register(&shared), UVM_VA, UVM_LEN), RW)
+        .expect("map with the sharing flag");
+    let vmas = uvm_vmas();
+    assert_eq!(vmas.len(), 1, "{vmas:?}");
+    let fields: Vec<&str> = vmas[0].split_whitespace().collect();
+    assert_eq!(fields[0], format!("{:x}-{:x}", UVM_VA, UVM_VA + UVM_LEN));
+    assert_eq!(fields[1], "rw-s");
+    assert_eq!(u64::from_str_radix(fields[2], 16), Ok(UVM_VA));
+    // The driver sees the stub's range in the address space the warden initialised.
+    assert_eq!(validate(&shared), NV_OK);
+
+    // The `mmap` itself creates a managed range; the driver fills it on CPU fault.
+    assert_eq!(sb.load(sb.space, UVM_VA), Ok(0));
+    assert_eq!(sb.store(sb.space, UVM_VA, 0x5a5a), Exit::Syscall);
+    assert_eq!(sb.load(sb.space, UVM_VA), Ok(0x5a5a));
+    assert_eq!(sb.load(sb.space, UVM_VA + UVM_LEN - PAGE), Ok(0));
+
+    sb.plat.unmap(sb.space, at).expect("unmap");
+    assert!(uvm_vmas().is_empty());
+    assert_eq!(sb.load(sb.space, UVM_VA), Err(fault(UVM_VA)));
+    assert_eq!(validate(&shared), NV_ERR_INVALID_ADDRESS);
 }
