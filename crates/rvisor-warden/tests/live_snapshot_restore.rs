@@ -608,7 +608,7 @@ fn live_x86_64_full_snapshot_pager_lazy_restore_and_blob_profile_warm_preload() 
     let local_store: Arc<dyn BlobStore> = Arc::clone(&backing) as Arc<dyn BlobStore>;
 
     const NUM_PAGES: u64 = 64; // 256 KiB working set
-    let elf = build_single_phase_guest_elf(NUM_PAGES, 400);
+    let elf = build_single_phase_guest_elf(NUM_PAGES, 2_000);
     let mut orig = RunningSandbox::launch_native(boot_from_elf(elf)).expect("launch live x86-64");
 
     if !console.capture.wait_for("READY\n", Duration::from_secs(2)) {
@@ -784,7 +784,7 @@ fn live_x86_64_delta_chain_family_arena_and_parent_independent_gc() {
         .expect("open FamilyOverlayStore")
         as Arc<dyn BlobStore>;
 
-    let elf = build_delta_chain_guest_elf(350);
+    let elf = build_delta_chain_guest_elf(1_200);
     let mut orig = RunningSandbox::launch_native(boot_from_elf(elf)).expect("launch delta guest");
     let job_id = JobId::new(2, 1);
 
