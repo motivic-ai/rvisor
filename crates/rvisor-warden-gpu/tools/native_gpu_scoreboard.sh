@@ -364,6 +364,32 @@ for w in "${WORKLOADS[@]}"; do
     done <<< "$hot"
 done
 
+section "where the interposed column spends more"
+echo "per workload: per ioctl kind, median over runs of its total time, interposed minus native;"
+echo "the ten largest differences, then the sum over every kind both columns issued"
+for w in "${WORKLOADS[@]}"; do
+    awk -v w="workload=$w" '
+        function med(list,   n, a, i, j, t) {
+            n = split(list, a, " ")
+            for (i = 2; i <= n; i++) for (j = i; j > 1 && a[j - 1] + 0 > a[j] + 0; j--) { t = a[j]; a[j] = a[j - 1]; a[j - 1] = t }
+            return a[int((n + 1) / 2)]
+        }
+        $3 == w && ($2 == "column=native" || $2 == "column=interposed") {
+            k = $5 " " $6 " " $7; split($9, t, "="); split($8, c, "=")
+            tot[$2, k] = tot[$2, k] " " t[2]; cnt[k] = c[2]; kinds[k] = 1
+        }
+        END {
+            for (k in kinds) {
+                if (!(("column=native", k) in tot) || !(("column=interposed", k) in tot)) continue
+                d = med(tot["column=interposed", k]) - med(tot["column=native", k])
+                sum += d; calls += cnt[k]
+                printf "%12.1f us  %-26s count=%s\n", d / 1000, k, cnt[k] | "sort -n -r | head -n 10"
+            }
+            close("sort -n -r | head -n 10")
+            printf "%12.1f us  over %d calls of the kinds both columns issued\n", sum / 1000, calls
+        }' "$WORK/kinds" 2>/dev/null | sed "s/^/$w: /"
+done
+
 section "summary"
 printf '%s\n' "${SUMMARY[@]}"
 STATUS=0
