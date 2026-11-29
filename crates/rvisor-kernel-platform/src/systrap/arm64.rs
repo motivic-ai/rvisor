@@ -4393,10 +4393,8 @@ impl StubProcess {
     /// `FUTEX_WAKE` only if sleeping. Caller holds the slot's `run`.
     #[inline]
     fn signal_cmd_to_stub(&self, index: u32, slot: Option<&Slot>) {
-        self.slot_spin_hint(index).store(
-            self.peer_spins(slot.map(|s| &s.backoff)),
-            Ordering::Relaxed,
-        );
+        self.slot_spin_hint(index)
+            .store(self.peer_spins(slot.map(|s| &s.backoff)), Ordering::Relaxed);
         let hdr = self.slot_hdr(index);
         // SAFETY: `hdr` is a header page inside `shm_ptr`, mapped for the lifetime of `self`.
         let (state, stub_sleeping) = unsafe {

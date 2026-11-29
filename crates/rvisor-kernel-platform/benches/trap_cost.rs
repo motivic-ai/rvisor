@@ -1032,7 +1032,10 @@ mod arm64_bench {
 
         let systrap_spin = SeccompTrapPlatform::new().expect("SeccompTrapPlatform default");
         let st_spin_traps = bench_platform_traps("systrap-spin", &host, &systrap_spin, 3);
-        print_trap_row("SeccompTrapPlatform (spin_ns=50us)", &st_spin_traps);
+        print_trap_row(
+            "SeccompTrapPlatform (default, adaptive 50us)",
+            &st_spin_traps,
+        );
 
         println!();
         println!(
@@ -1046,7 +1049,7 @@ mod arm64_bench {
         print_trap_row("SeccompTrapPlatform (spin_ns=0)", &st_futex_pf);
 
         let st_spin_pf = bench_platform_page_faults("systrap-spin-pf", &host, &systrap_spin, 13);
-        print_trap_row("SeccompTrapPlatform (spin_ns=50us)", &st_spin_pf);
+        print_trap_row("SeccompTrapPlatform (default, adaptive 50us)", &st_spin_pf);
 
         println!();
         println!("=== arm64 Platform MM Operations (4 KiB, warmup={MM_WARMUP}, n={MM_ITERS}) ===");
@@ -1057,6 +1060,11 @@ mod arm64_bench {
         print_mm_row("SeccompTrapPlatform (spin_ns=0)", &sfm, &sfp, &sfu);
 
         let (ssm, ssp, ssu) = bench_platform_mm(&host, &systrap_spin);
-        print_mm_row("SeccompTrapPlatform (spin_ns=50us)", &ssm, &ssp, &ssu);
+        print_mm_row(
+            "SeccompTrapPlatform (default, adaptive 50us)",
+            &ssm,
+            &ssp,
+            &ssu,
+        );
     }
 }

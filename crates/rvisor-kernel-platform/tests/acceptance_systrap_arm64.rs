@@ -2086,11 +2086,13 @@ fn systrap_arm64_security_sealed_code_ro_mmreq_tbi0_bpf_gadgets_and_hostile_shm(
     //    filter, AND this vCPU's (and another slot's) USER_NOTIF `run_gen`/`notif_gen`/
     //    `notif_x0`/`notif_pc` and spin hint.
     let slot_ro = |k: u64| layout.slot_ro_addr + k * layout.slot_ro_stride;
-    for addr in [0x00u64, 0x04, 0x08, 0x10, 0x18, 0x80, 0x84, 0x100, 0x110, 0x188]
-        .map(|off| layout.mm_req_addr + off)
-        .into_iter()
-        .chain([0x00u64, 0x08, 0x10, 0x18, 0x20].map(|off| slot_ro(0) + off))
-        .chain([slot_ro(1), slot_ro(1023) + 0x18])
+    for addr in [
+        0x00u64, 0x04, 0x08, 0x10, 0x18, 0x80, 0x84, 0x100, 0x110, 0x188,
+    ]
+    .map(|off| layout.mm_req_addr + off)
+    .into_iter()
+    .chain([0x00u64, 0x08, 0x10, 0x18, 0x20].map(|off| slot_ro(0) + off))
+    .chain([slot_ro(1), slot_ro(1023) + 0x18])
     {
         let mut r = Arm64::init_user_regs(code_va + 0x0c0, stack_va + PAGE_SIZE);
         r.pt.x[0] = addr;
