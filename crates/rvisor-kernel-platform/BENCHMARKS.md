@@ -83,10 +83,131 @@ Same space costs 5–7 % more per trap than separate spaces at 2 vCPUs, 15–19 
 
 The single-vCPU path did not regress.
 
+### After the security fixes from the #322 review (`4cc2e7a2` vs `64646f8b`, back-to-back)
+
+The review showed that a guest vCPU can forge every RW reply channel while the warden waits on a sibling. The fixes that cost cycles:
+
+- MM RPCs now complete only on a datagram the MM thread sends from registers on the stub socket. The warden's `recvfrom` and the stub's `sendto` sit on every `map`/`protect`/`unmap`.
+- A per-trap `gettid` check of the slot derived from `sp` was measured (`3d6c2bd2`) and dropped (`4cc2e7a2`).
+
+Same machine and container as above. During these runs, the host load average was 9 to 20 from other agents. The VM was also faster than in this morning's runs (native `getpid` 136 ns vs 196 ns), so compare only within this subsection.
+
+`cargo bench -p rvisor-kernel-platform --bench trap_cost`, three alternating invocations per side, `SeccompTrapPlatform (spin_ns=50us)` p50:
+
+| | A `64646f8b` runs 1 / 2 / 3 | B `4cc2e7a2` runs 1 / 2 / 3 |
+|---|---|---|
+| syscall trap | 0.79 / 0.83 / 0.83 µs | 0.83 / 0.83 / 0.83 µs |
+| fault + map + resume | 4.96 / 3.38 / 3.42 µs | 4.46 / 4.46 / 4.38 µs |
+| map | 2.08 / 2.08 / 2.08 µs | 2.92 / 3.04 / 3.04 µs |
+| protect | 0.38 / 0.38 / 0.38 µs | 1.21 / 1.25 / 1.25 µs |
+| unmap | 0.54 / 0.54 / 0.54 µs | 1.33 / 1.42 / 1.42 µs |
+
+- **MM reply datagram:** costs about 0.85 µs per MM RPC and about 1.0 µs per demand fault. A's first fault run (4.96 µs, p99 38.7 µs) was disturbed.
+- **Syscall trap:** unchanged.
+- **`gettid` check:** in the earlier pair (`3d6c2bd2`, which had it), the syscall trap was 1.00 / 1.00 / 1.00 µs against A's 0.83 / 0.83 / 0.83 µs. That is 0.17 µs, or about 20 % per trap.
+
+`systrap_smp`, two alternating invocations per side (A1 B1 A2 B2), `spin_ns = 50 µs`. The first figure is ns per trap per vCPU, the second is aggregate Mtraps/s; both are medians of 5 rounds:
+
+| vCPUs | mode | A1 | B1 | A2 | B2 |
+|---|---|---|---|---|---|
+| 1 | same space | 869 / 1.151 | 805 / 1.243 | 880 / 1.136 | 812 / 1.231 |
+| 2 | same space | 1043 / 1.900 | 941 / 2.117 | 1323 / 1.494 | 947 / 2.110 |
+| 2 | separate spaces | 984 / 2.031 | 895 / 2.234 | 1115 / 1.786 | 899 / 2.220 |
+| 4 | same space | 1962 / 1.987 | 1706 / 2.082 | 1898 / 1.832 | 1622 / 2.173 |
+| 4 | separate spaces | 1683 / 2.268 | 1420 / 2.437 | 1514 / 2.310 | 1599 / 2.269 |
+| 8 | same space | 3782 / 1.933 | 3131 / 2.109 | 3677 / 1.829 | 3229 / 2.030 |
+| 8 | separate spaces | 3160 / 2.077 | 2936 / 2.097 | 3693 / 1.810 | 2834 / 2.142 |
+
+The min–max spreads (raw output below) are wider than the A/B gap, especially in A2, so nothing is decided from this table beyond "the fixes do not slow the SMP trap path". Same space stays within the spread of separate spaces.
+
+<details><summary><code>trap_cost</code> raw output, A run 2 and B run 2</summary>
+
+```text
+=== trap_cost A (64646f8) run 2
+=== arm64 Syscall Trap Cost (SYS_getpid, warmup=500, n=10000) ===
+native Linux SYS_getpid              | mean=   0.136 us (135.7 ns/call, n=100000)
+PtracePlatform (PTRACE_SYSEMU)       | mean=   79.02 us | p50=   77.67 us | p95=   89.17 us | p99=   96.75 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   27.37 us | p50=   27.25 us | p95=   32.00 us | p99=   39.21 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    0.85 us | p50=    0.83 us | p95=    1.00 us | p99=    1.08 us
+=== arm64 Page-Fault Round Trip (#PF -> Platform::map 4 KiB -> resume, warmup=1x512, n=2560 faults) ===
+PtracePlatform (fault+map+resume)    | mean=  112.12 us | p50=  111.92 us | p95=  122.67 us | p99=  129.46 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   66.34 us | p50=   66.04 us | p95=   73.54 us | p99=   77.17 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    3.45 us | p50=    3.38 us | p95=    3.58 us | p99=    4.62 us
+=== arm64 Platform MM Operations (4 KiB, warmup=50, n=500) ===
+PtracePlatform                       | map p50=  47.25 us (mean   49.00) | protect p50=  45.67 us (mean   46.96) | unmap p50=  46.42 us (mean   48.05)
+SeccompTrapPlatform (spin_ns=0)      | map p50=  35.04 us (mean   34.95) | protect p50=  30.33 us (mean   30.50) | unmap p50=  30.79 us (mean   31.21)
+SeccompTrapPlatform (spin_ns=50us)   | map p50=   2.08 us (mean    2.24) | protect p50=   0.38 us (mean    0.41) | unmap p50=   0.54 us (mean    0.54)
+=== trap_cost B (fixes, HEAD) run 2
+=== arm64 Syscall Trap Cost (SYS_getpid, warmup=500, n=10000) ===
+native Linux SYS_getpid              | mean=   0.135 us (135.4 ns/call, n=100000)
+PtracePlatform (PTRACE_SYSEMU)       | mean=   78.30 us | p50=   77.33 us | p95=   90.79 us | p99=  100.75 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   28.22 us | p50=   27.46 us | p95=   32.75 us | p99=   40.00 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    0.83 us | p50=    0.83 us | p95=    0.96 us | p99=    1.08 us
+=== arm64 Page-Fault Round Trip (#PF -> Platform::map 4 KiB -> resume, warmup=1x512, n=2560 faults) ===
+PtracePlatform (fault+map+resume)    | mean=  103.41 us | p50=   99.38 us | p95=  119.25 us | p99=  133.08 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   66.32 us | p50=   66.04 us | p95=   72.96 us | p99=   77.21 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    4.53 us | p50=    4.46 us | p95=    4.62 us | p99=    6.08 us
+=== arm64 Platform MM Operations (4 KiB, warmup=50, n=500) ===
+PtracePlatform                       | map p50=  55.58 us (mean   54.26) | protect p50=  54.29 us (mean   52.63) | unmap p50=  54.88 us (mean   53.49)
+SeccompTrapPlatform (spin_ns=0)      | map p50=  35.08 us (mean   35.24) | protect p50=  32.38 us (mean   32.28) | unmap p50=  32.92 us (mean   32.80)
+SeccompTrapPlatform (spin_ns=50us)   | map p50=   3.04 us (mean    3.14) | protect p50=   1.25 us (mean    1.27) | unmap p50=   1.42 us (mean    1.45)
+```
+
+</details>
+
+<details><summary><code>systrap_smp</code> summary tables, A2 and B2</summary>
+
+```text
+=== systrap_smp A (64646f8) run 2
+systrap_smp: 20000 SYS_getpid traps per vCPU after 1000 warmup, 5 interleaved rounds, 11 host CPUs
+| config | vCPUs | mode | ns/trap per vCPU, median (min-max) | aggregate Mtraps/s, median (min-max) |
+|---|---|---|---|---|
+| spin_ns=50us | 1 | same space | 880 (807-3153) | 1.136 (0.317-1.240) |
+| spin_ns=50us | 1 | separate spaces | 1385 (805-1780) | 0.722 (0.562-1.243) |
+| spin_ns=50us | 2 | same space | 1323 (948-2802) | 1.494 (0.560-2.085) |
+| spin_ns=50us | 2 | separate spaces | 1115 (901-7434) | 1.786 (0.265-2.216) |
+| spin_ns=50us | 4 | same space | 1898 (1616-6547) | 1.832 (0.466-2.229) |
+| spin_ns=50us | 4 | separate spaces | 1514 (1493-4887) | 2.310 (0.772-2.483) |
+| spin_ns=50us | 8 | same space | 3677 (2587-5746) | 1.829 (1.081-2.122) |
+| spin_ns=50us | 8 | separate spaces | 3693 (2629-9089) | 1.810 (0.599-2.209) |
+| spin_ns=0 | 1 | same space | 29001 (27160-54386) | 0.034 (0.018-0.037) |
+| spin_ns=0 | 1 | separate spaces | 28879 (25256-34434) | 0.035 (0.029-0.040) |
+| spin_ns=0 | 2 | same space | 45354 (29350-58539) | 0.044 (0.034-0.068) |
+| spin_ns=0 | 2 | separate spaces | 41047 (30642-104590) | 0.049 (0.019-0.065) |
+| spin_ns=0 | 4 | same space | 54378 (37415-117355) | 0.073 (0.034-0.107) |
+| spin_ns=0 | 4 | separate spaces | 46240 (37388-52599) | 0.086 (0.076-0.107) |
+| spin_ns=0 | 8 | same space | 79802 (54506-142579) | 0.097 (0.054-0.144) |
+| spin_ns=0 | 8 | separate spaces | 72717 (47149-147331) | 0.109 (0.052-0.155) |
+=== systrap_smp B (fixes, HEAD) run 2
+systrap_smp: 20000 SYS_getpid traps per vCPU after 1000 warmup, 5 interleaved rounds, 11 host CPUs
+| config | vCPUs | mode | ns/trap per vCPU, median (min-max) | aggregate Mtraps/s, median (min-max) |
+|---|---|---|---|---|
+| spin_ns=50us | 1 | same space | 812 (808-872) | 1.231 (1.147-1.237) |
+| spin_ns=50us | 1 | separate spaces | 811 (805-888) | 1.234 (1.126-1.243) |
+| spin_ns=50us | 2 | same space | 947 (940-1150) | 2.110 (1.721-2.119) |
+| spin_ns=50us | 2 | separate spaces | 899 (893-1012) | 2.220 (1.966-2.236) |
+| spin_ns=50us | 4 | same space | 1622 (1592-2005) | 2.173 (1.907-2.216) |
+| spin_ns=50us | 4 | separate spaces | 1599 (1382-1721) | 2.269 (2.101-2.563) |
+| spin_ns=50us | 8 | same space | 3229 (2885-4333) | 2.030 (1.495-2.249) |
+| spin_ns=50us | 8 | separate spaces | 2834 (2431-3299) | 2.142 (2.094-2.321) |
+| spin_ns=0 | 1 | same space | 27434 (26938-29675) | 0.036 (0.034-0.037) |
+| spin_ns=0 | 1 | separate spaces | 27415 (24593-28535) | 0.036 (0.035-0.041) |
+| spin_ns=0 | 2 | same space | 31727 (30794-32962) | 0.063 (0.061-0.065) |
+| spin_ns=0 | 2 | separate spaces | 31678 (30863-32314) | 0.063 (0.062-0.065) |
+| spin_ns=0 | 4 | same space | 45473 (38013-47724) | 0.088 (0.084-0.105) |
+| spin_ns=0 | 4 | separate spaces | 41187 (39451-47278) | 0.097 (0.085-0.101) |
+| spin_ns=0 | 8 | same space | 55395 (50192-65535) | 0.143 (0.121-0.151) |
+| spin_ns=0 | 8 | separate spaces | 59989 (47236-66257) | 0.132 (0.120-0.155) |
+```
+
+</details>
+
 ### Decisions
 
 1. **One stub vCPU thread per (vCPU, space) slot, each its own thread group.** Same-space throughput at 4 and 8 vCPUs is about 2x what `CLONE_THREAD` threads reach, and close to separate spaces. The price is a pidfd per slot (kicks and teardown go through it), `PR_SET_PDEATHSIG` plus a `getppid` check in each new vCPU process, and the reaper of the warden's pid namespace collecting vCPU processes after their stub dies.
 2. **`map`/`protect`/`unmap` take only the per-space MM lock and never wait for running vCPUs.** The stub's `mmap`/`mprotect`/`munmap` return after the kernel's TLB shootdown, so no vCPU sees the old mapping once the call returns (covered by `systrap_arm64_smp_map_protect_unmap_while_vcpus_run_never_expose_stale_mapping`).
+3. **The warden accepts an MM RPC's completion only from the MM thread's reply datagram.** The reply's length is 1 + errno. This costs about 0.85 µs per MM RPC. It is the cheapest kernel-mediated channel found that a guest cannot forge, because guest vCPUs cannot send on the stub socket. A `SECCOMP_RET_USER_NOTIF` round trip, as gVisor's syscall thread uses, was not measured. The alternative of excluding guest execution during MM RPCs is not possible: a vCPU can forge its own exit report and keep running, so the warden cannot know that no guest code is running.
+4. **No per-trap identity check of the `sp`-derived slot.** It costs 0.17 µs, about 20 %, per trap. A steered slot can only cross-wire vCPUs of the same space, which are the guest's own threads.
 
 ### Raw output
 
