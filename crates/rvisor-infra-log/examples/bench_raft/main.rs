@@ -3,10 +3,28 @@
 //! Reproducible release-mode benchmarks for the production M5 Package C1
 //! replicated Multi-Raft `ReplicatedShardLog` engine.
 //!
-//! Run with:
+//! In-process (all 3 replicas of every shard in this process, loopback TCP):
 //! ```sh
 //! cargo run --release -p rvisor-infra-log --example bench_raft
 //! ```
+//!
+//! Multi-host (one replica of every shard per process, one process per machine):
+//! ```sh
+//! RVISOR_NODE_ID=<1|2|3> RVISOR_LISTEN=<ip:port> RVISOR_DATA_DIR=<dir> \
+//!   [RVISOR_RAFT_PEERS=1=<ip:port>,2=<ip:port>,3=<ip:port>] \
+//!   cargo run --release -p rvisor-infra-log --example bench_raft
+//! ```
+//! `RVISOR_NODE_ID` serves one node: it binds `RVISOR_LISTEN` for the driver and
+//! its Raft listeners on the same IP with port 0, and keeps WALs under
+//! `RVISOR_DATA_DIR`. `RVISOR_RAFT_PEERS` (the nodes' `RVISOR_LISTEN` addresses)
+//! makes the process the driver, with or without `RVISOR_NODE_ID`: it sets up
+//! every trial's clusters over the wire, runs the load against the leaders and
+//! asks the leader to kill its replica for failover. A node-only process exits 0
+//! when the driver finishes, 1 if the driver's session ends early or no driver
+//! connects within 30 minutes.
+//! `examples/bench_raft/loopback.sh` runs the same commands on 127.0.0.1.
+
+mod remote;
 
 use std::collections::HashMap;
 use std::fs;
@@ -23,7 +41,7 @@ use rvisor_infra_log::raft::{
 };
 use rvisor_protocol::{
     AffinityHint, BlobTag, CreateFlags, CreateMode, JobCreateRequest, JobId, JobKind, JobTier,
-    PreemptionOutcome, RECORD_VERSION, RequestId, ShardId,
+    LeaderTerm, PreemptionOutcome, RECORD_VERSION, RequestId, ShardId,
 };
 
 struct TempDirGuard(PathBuf);
@@ -146,12 +164,95 @@ impl LatencyTracker {
     }
 }
 
-struct BenchCluster {
+struct Committed {
+    term: LeaderTerm,
+    created: u32,
+    job_ids: Vec<Option<JobId>>,
+}
+
+struct NodeStatus {
+    is_leader: bool,
+    term: LeaderTerm,
+    commit_index: u64,
+    applied_index: u64,
+    wal_syncs: u64,
+}
+
+#[derive(PartialEq)]
+struct StateSummary {
+    next_sequence: u64,
+    job_count: u64,
+    dedup_len: u64,
+}
+
+trait Appender: Send {
+    fn append(
+        &mut self,
+        now_unix_ms: u64,
+        packed: &[u8],
+        timeout: Duration,
+        want_job_ids: bool,
+    ) -> Result<Committed, RaftError>;
+}
+
+/// One shard's 3 replicas, in this process or spread over remote nodes.
+trait ShardCluster: Send + Sync {
+    fn node_ids(&self) -> Vec<NodeId>;
+    fn status(&self, node: NodeId) -> NodeStatus;
+    fn appender(&self, node: NodeId) -> Box<dyn Appender>;
+    fn kill(&self, node: NodeId);
+    fn losses(&self, node: NodeId, acked: &HashMap<RequestId, JobId>) -> usize;
+    fn summary(&self, node: NodeId) -> StateSummary;
+}
+
+trait Backend {
+    fn start(&self, shards: usize, durability: WalDurability) -> Vec<Arc<dyn ShardCluster>>;
+}
+
+fn current_leader(c: &dyn ShardCluster, exclude: Option<NodeId>) -> Option<(NodeId, LeaderTerm)> {
+    c.node_ids()
+        .into_iter()
+        .filter(|&id| Some(id) != exclude)
+        .filter_map(|id| {
+            let s = c.status(id);
+            s.is_leader.then_some((id, s.term))
+        })
+        .max_by_key(|&(_, term)| term)
+}
+
+fn wait_for_leader(
+    c: &dyn ShardCluster,
+    timeout: Duration,
+    exclude: Option<NodeId>,
+) -> Option<(NodeId, LeaderTerm)> {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if let Some(l) = current_leader(c, exclude) {
+            return Some(l);
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+    None
+}
+
+fn start_clusters(
+    backend: &dyn Backend,
+    shards: usize,
+    durability: WalDurability,
+) -> Vec<Arc<dyn ShardCluster>> {
+    let clusters = backend.start(shards, durability);
+    for c in &clusters {
+        wait_for_leader(&**c, Duration::from_secs(5), None).expect("leader elected");
+    }
+    clusters
+}
+
+struct InProcessCluster {
     nodes: HashMap<NodeId, Arc<ReplicatedShardLog>>,
     _temp_dir: TempDirGuard,
 }
 
-impl BenchCluster {
+impl InProcessCluster {
     fn start_3node(shard_id: ShardId, durability: WalDurability) -> Self {
         let temp_dir = TempDirGuard::new(&format!("s{shard_id}-{}", durability.as_str()));
         let ids: [NodeId; 3] = [1, 2, 3];
@@ -174,60 +275,120 @@ impl BenchCluster {
             let node = ReplicatedShardLog::spawn(shard_id, raft_cfg, Some(b)).expect("spawn");
             nodes.insert(id, Arc::new(node));
         }
-        let cluster = Self {
+        Self {
             nodes,
             _temp_dir: temp_dir,
-        };
-        cluster
-            .wait_for_leader(Duration::from_secs(5), None)
-            .expect("leader elected");
-        cluster
-    }
-
-    fn current_leader(&self) -> Option<Arc<ReplicatedShardLog>> {
-        self.nodes
-            .values()
-            .filter(|n| n.is_leader())
-            .max_by_key(|n| n.leader_term())
-            .cloned()
-    }
-
-    fn wait_for_leader(
-        &self,
-        timeout: Duration,
-        exclude: Option<NodeId>,
-    ) -> Option<Arc<ReplicatedShardLog>> {
-        let deadline = Instant::now() + timeout;
-        while Instant::now() < deadline {
-            if let Some(l) = self
-                .nodes
-                .iter()
-                .filter(|&(&id, n)| Some(id) != exclude && n.is_leader())
-                .map(|(_, n)| n)
-                .max_by_key(|n| n.leader_term())
-                .cloned()
-            {
-                return Some(l);
-            }
-            thread::sleep(Duration::from_millis(2));
         }
-        None
     }
+}
 
-    fn shutdown_all(&self) {
+impl Drop for InProcessCluster {
+    fn drop(&mut self) {
         for n in self.nodes.values() {
             n.shutdown();
         }
     }
 }
 
-impl Drop for BenchCluster {
-    fn drop(&mut self) {
-        self.shutdown_all();
+struct LocalAppender(Arc<ReplicatedShardLog>);
+
+impl Appender for LocalAppender {
+    fn append(
+        &mut self,
+        now_unix_ms: u64,
+        packed: &[u8],
+        timeout: Duration,
+        want_job_ids: bool,
+    ) -> Result<Committed, RaftError> {
+        let out = self
+            .0
+            .append_packed_creates_timeout(now_unix_ms, packed, timeout)?;
+        let job_ids = if want_job_ids {
+            out.items.iter().map(item_job_id).collect()
+        } else {
+            Vec::new()
+        };
+        Ok(Committed {
+            term: out.leader_term,
+            created: out.created_count,
+            job_ids,
+        })
+    }
+}
+
+fn item_job_id(item: &CreateBatchItem) -> Option<JobId> {
+    match *item {
+        CreateBatchItem::Created(id) | CreateBatchItem::Deduplicated(id) => Some(id),
+        CreateBatchItem::Error(_) => None,
+    }
+}
+
+fn count_losses(sm: &rvisor_infra_log::ShardLog, acked: &HashMap<RequestId, JobId>) -> usize {
+    acked
+        .iter()
+        .filter(|&(req_id, &job_id)| {
+            !matches!(sm.lookup_request(req_id), Some(entry) if entry.job_id == job_id)
+        })
+        .count()
+}
+
+impl ShardCluster for InProcessCluster {
+    fn node_ids(&self) -> Vec<NodeId> {
+        let mut ids: Vec<NodeId> = self.nodes.keys().copied().collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    fn status(&self, node: NodeId) -> NodeStatus {
+        let n = &self.nodes[&node];
+        NodeStatus {
+            is_leader: n.is_leader(),
+            term: n.leader_term(),
+            commit_index: n.commit_index(),
+            applied_index: n.applied_index(),
+            wal_syncs: n.node().wal_sync_count(),
+        }
+    }
+
+    fn appender(&self, node: NodeId) -> Box<dyn Appender> {
+        Box::new(LocalAppender(Arc::clone(&self.nodes[&node])))
+    }
+
+    fn kill(&self, node: NodeId) {
+        self.nodes[&node].kill();
+    }
+
+    fn losses(&self, node: NodeId, acked: &HashMap<RequestId, JobId>) -> usize {
+        count_losses(&self.nodes[&node].snapshot_state().expect("sm"), acked)
+    }
+
+    fn summary(&self, node: NodeId) -> StateSummary {
+        let sm = self.nodes[&node].snapshot_state().expect("sm");
+        StateSummary {
+            next_sequence: sm.next_sequence(),
+            job_count: sm.job_count() as u64,
+            dedup_len: sm.dedup_len() as u64,
+        }
+    }
+}
+
+struct InProcess;
+
+impl Backend for InProcess {
+    fn start(&self, shards: usize, durability: WalDurability) -> Vec<Arc<dyn ShardCluster>> {
+        (0..shards)
+            .map(|s| {
+                Arc::new(InProcessCluster::start_3node(
+                    (s + 1) as ShardId,
+                    durability,
+                )) as Arc<dyn ShardCluster>
+            })
+            .collect()
     }
 }
 
 fn run_throughput_trial(
+    backend: &dyn Backend,
     trial: usize,
     shards: usize,
     durability: WalDurability,
@@ -235,13 +396,7 @@ fn run_throughput_trial(
     concurrency: usize,
     duration_secs: f64,
 ) {
-    let mut clusters = Vec::with_capacity(shards);
-    for s in 0..shards {
-        clusters.push(Arc::new(BenchCluster::start_3node(
-            (s + 1) as ShardId,
-            durability,
-        )));
-    }
+    let clusters = start_clusters(backend, shards, durability);
 
     let stop = Arc::new(AtomicBool::new(false));
     let total_batches = Arc::new(AtomicU64::new(0));
@@ -253,11 +408,11 @@ fn run_throughput_trial(
     let mut leaders = Vec::with_capacity(shards);
     for (shard_idx, cluster) in clusters.iter().enumerate() {
         let shard_id = (shard_idx + 1) as ShardId;
-        let leader = cluster.current_leader().expect("shard leader");
-        leaders.push(Arc::clone(&leader));
+        let (leader, _) = current_leader(&**cluster, None).expect("shard leader");
+        leaders.push((Arc::clone(cluster), leader));
 
         for worker_idx in 0..concurrency {
-            let leader_w = Arc::clone(&leader);
+            let mut appender = cluster.appender(leader);
             let stop_w = Arc::clone(&stop);
             let batches_w = Arc::clone(&total_batches);
             let creates_w = Arc::clone(&total_creates);
@@ -274,11 +429,7 @@ fn run_throughput_trial(
                     let now = now_unix_ms();
                     stamp_packed_batch(&mut template, seq, now + 60_000);
                     seq += 1;
-                    let _ = leader_w.append_packed_creates_timeout(
-                        now,
-                        &template,
-                        Duration::from_secs(5),
-                    );
+                    let _ = appender.append(now, &template, Duration::from_secs(5), false);
                 }
 
                 barrier_w.wait();
@@ -287,14 +438,11 @@ fn run_throughput_trial(
                     stamp_packed_batch(&mut template, seq, now + 60_000);
                     seq += 1;
                     let t0 = Instant::now();
-                    if let Ok(out) = leader_w.append_packed_creates_timeout(
-                        now,
-                        &template,
-                        Duration::from_secs(5),
-                    ) {
+                    if let Ok(out) = appender.append(now, &template, Duration::from_secs(5), false)
+                    {
                         tracker.record(t0.elapsed());
                         batches_w.fetch_add(1, Ordering::Relaxed);
-                        creates_w.fetch_add(u64::from(out.created_count), Ordering::Relaxed);
+                        creates_w.fetch_add(u64::from(out.created), Ordering::Relaxed);
                     }
                 }
                 tracker
@@ -302,7 +450,8 @@ fn run_throughput_trial(
         }
     }
 
-    let syncs_before: u64 = leaders.iter().map(|l| l.node().wal_sync_count()).sum();
+    let wal_syncs = || -> u64 { leaders.iter().map(|(c, l)| c.status(*l).wal_syncs).sum() };
+    let syncs_before = wal_syncs();
     start_barrier.wait();
     let t_start = Instant::now();
     thread::sleep(Duration::from_secs_f64(duration_secs));
@@ -313,8 +462,7 @@ fn run_throughput_trial(
         merged.extend_from(&h.join().expect("worker clean"));
     }
     let elapsed = t_start.elapsed().as_secs_f64();
-    let syncs_after: u64 = leaders.iter().map(|l| l.node().wal_sync_count()).sum();
-    let leader_syncs = syncs_after.saturating_sub(syncs_before);
+    let leader_syncs = wal_syncs().saturating_sub(syncs_before);
 
     let batches = total_batches.load(Ordering::Relaxed);
     let creates = total_creates.load(Ordering::Relaxed);
@@ -327,19 +475,12 @@ fn run_throughput_trial(
         "[trial={trial}] BENCH shards={shards} dur={} batch={batch_size} conc={concurrency} secs={elapsed:.3} batches={batches} creates={creates} creates_per_s={creates_per_s:.0} batches_per_s={batches_per_s:.1} mb_per_s={mb_per_s:.1} p50_us={p50_us:.1} p95_us={p95_us:.1} p99_us={p99_us:.1} max_us={max_us:.1} leader_syncs={leader_syncs}",
         durability.as_str()
     );
-
-    for c in &clusters {
-        c.shutdown_all();
-    }
 }
 
-fn run_failover_trial(trial: usize, durability: WalDurability) {
-    let cluster = Arc::new(BenchCluster::start_3node(1, durability));
-    let initial_leader = cluster
-        .wait_for_leader(Duration::from_secs(5), None)
-        .expect("initial leader");
-    let initial_leader_id = initial_leader.node_id();
-    let initial_term = initial_leader.leader_term();
+fn run_failover_trial(backend: &dyn Backend, trial: usize, durability: WalDurability) {
+    let cluster = start_clusters(backend, 1, durability).remove(0);
+    let (initial_leader_id, initial_term) =
+        wait_for_leader(&*cluster, Duration::from_secs(5), None).expect("initial leader");
 
     let stop = Arc::new(AtomicBool::new(false));
     let killed_at: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
@@ -361,6 +502,7 @@ fn run_failover_trial(trial: usize, durability: WalDurability) {
         let dup_c = Arc::clone(&duplicates);
 
         clients.push(thread::spawn(move || {
+            let mut appenders: HashMap<NodeId, Box<dyn Appender>> = HashMap::new();
             let mut local_seq = 0u64;
             let now_ms = now_unix_ms();
             let deadline = now_ms + 120_000;
@@ -378,18 +520,17 @@ fn run_failover_trial(trial: usize, durability: WalDurability) {
                 let t0 = Instant::now();
                 let mut retries = 0u64;
                 loop {
-                    if let Some(leader) = cluster_c.current_leader() {
-                        match leader.append_packed_creates_timeout(
-                            now_ms,
-                            &packed,
-                            Duration::from_millis(350),
-                        ) {
+                    if let Some((leader, _)) = current_leader(&*cluster_c, None) {
+                        let appender = appenders
+                            .entry(leader)
+                            .or_insert_with(|| cluster_c.appender(leader));
+                        match appender.append(now_ms, &packed, Duration::from_millis(350), true) {
                             Ok(outcome) => {
                                 retries_c.fetch_add(retries, Ordering::Relaxed);
                                 let elapsed_ns = t0.elapsed().as_nanos() as u64;
                                 max_retry_c.fetch_max(elapsed_ns, Ordering::Relaxed);
 
-                                if outcome.leader_term > initial_term
+                                if outcome.term > initial_term
                                     && killed_at_c.lock().unwrap().is_some()
                                 {
                                     let mut first = first_post_c.lock().unwrap();
@@ -399,12 +540,8 @@ fn run_failover_trial(trial: usize, durability: WalDurability) {
                                 }
 
                                 let mut map = acked_c.lock().unwrap();
-                                for (req_id, item) in req_ids.iter().zip(outcome.items.iter()) {
-                                    let job_id = match *item {
-                                        CreateBatchItem::Created(id)
-                                        | CreateBatchItem::Deduplicated(id) => id,
-                                        CreateBatchItem::Error(_) => continue,
-                                    };
+                                for (req_id, job_id) in req_ids.iter().zip(outcome.job_ids.iter()) {
+                                    let Some(job_id) = *job_id else { continue };
                                     if let Some(prev) = map.insert(*req_id, job_id)
                                         && prev != job_id
                                     {
@@ -433,13 +570,12 @@ fn run_failover_trial(trial: usize, durability: WalDurability) {
     thread::sleep(Duration::from_millis(300));
     let kill_time = Instant::now();
     *killed_at.lock().unwrap() = Some(kill_time);
-    initial_leader.kill();
+    cluster.kill(initial_leader_id);
 
-    let new_leader = cluster
-        .wait_for_leader(Duration::from_secs(5), Some(initial_leader_id))
-        .expect("new leader elected");
-    let new_leader_id = new_leader.node_id();
-    assert!(new_leader.leader_term() > initial_term);
+    let (new_leader_id, new_term) =
+        wait_for_leader(&*cluster, Duration::from_secs(5), Some(initial_leader_id))
+            .expect("new leader elected");
+    assert!(new_term > initial_term);
 
     thread::sleep(Duration::from_millis(500));
     stop.store(true, Ordering::Release);
@@ -447,30 +583,29 @@ fn run_failover_trial(trial: usize, durability: WalDurability) {
         h.join().expect("client clean");
     }
 
-    let target_idx = new_leader.commit_index();
+    let new_status = cluster.status(new_leader_id);
+    let target_idx = new_status.commit_index;
+    let survivors: Vec<NodeId> = cluster
+        .node_ids()
+        .into_iter()
+        .filter(|&id| id != initial_leader_id)
+        .collect();
     let sync_deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < sync_deadline {
-        let all_caught = cluster
-            .nodes
+        if survivors
             .iter()
-            .filter(|&(&id, _)| id != initial_leader_id)
-            .all(|(_, n)| n.applied_index() >= target_idx);
-        if all_caught {
+            .all(|&id| cluster.status(id).applied_index >= target_idx)
+        {
             break;
         }
         thread::sleep(Duration::from_millis(5));
     }
 
     let acked_snapshot = acked_map.lock().unwrap().clone();
-    let leader_sm = new_leader.snapshot_state().expect("leader sm");
-    let mut losses = 0usize;
+    let losses = cluster.losses(new_leader_id, &acked_snapshot);
     let mut dup_count = duplicates.load(Ordering::Relaxed) as usize;
     let mut seen_jobs: HashMap<JobId, RequestId> = HashMap::new();
     for (&req_id, &job_id) in &acked_snapshot {
-        match leader_sm.lookup_request(&req_id) {
-            Some(entry) if entry.job_id == job_id => {}
-            _ => losses += 1,
-        }
         if let Some(prev_req) = seen_jobs.insert(job_id, req_id)
             && prev_req != req_id
         {
@@ -478,19 +613,11 @@ fn run_failover_trial(trial: usize, durability: WalDurability) {
         }
     }
 
-    let mut quorum_match = true;
-    for (&nid, node) in &cluster.nodes {
-        if nid == initial_leader_id || nid == new_leader_id {
-            continue;
-        }
-        let fsm = node.snapshot_state().expect("follower sm");
-        if fsm.next_sequence() != leader_sm.next_sequence()
-            || fsm.job_count() != leader_sm.job_count()
-            || fsm.dedup_len() != leader_sm.dedup_len()
-        {
-            quorum_match = false;
-        }
-    }
+    let leader_sm = cluster.summary(new_leader_id);
+    let quorum_match = survivors
+        .iter()
+        .filter(|&&id| id != new_leader_id)
+        .all(|&id| cluster.summary(id) == leader_sm);
 
     let failover_ms = first_post_kill_commit
         .lock()
@@ -505,7 +632,7 @@ fn run_failover_trial(trial: usize, durability: WalDurability) {
         "[trial={trial}] FAILOVER dur={} killed={initial_leader_id} new_leader={new_leader_id} old_term={} new_term={} failover_ms={failover_ms:.2} max_retry_ms={max_retry_ms:.2} acked={} retries={retries} duplicates={dup_count} losses={losses} quorum_match={quorum_match}",
         durability.as_str(),
         initial_term.0,
-        new_leader.leader_term().0,
+        new_status.term.0,
         acked_snapshot.len()
     );
     assert_eq!(dup_count, 0, "duplicates must be zero");
@@ -513,25 +640,42 @@ fn run_failover_trial(trial: usize, durability: WalDurability) {
     assert!(quorum_match, "surviving quorum state must match");
 }
 
-fn main() {
-    println!("=== rvisor-infra-log M5 C1 Production ReplicatedShardLog Benchmarks ===");
+fn run_all(backend: &dyn Backend) {
     println!("--- 1-shard (3 nodes) wal-fdatasync batch=1024 conc=8 (3 trials x 1.5s) ---");
     for trial in 1..=3 {
-        run_throughput_trial(trial, 1, WalDurability::Fdatasync, 1024, 8, 1.5);
+        run_throughput_trial(backend, trial, 1, WalDurability::Fdatasync, 1024, 8, 1.5);
     }
 
     println!("--- 16-shard (48 nodes) mem batch=1024 conc=8 (3 trials x 1.5s) ---");
     for trial in 1..=3 {
-        run_throughput_trial(trial, 16, WalDurability::InMemory, 1024, 8, 1.5);
+        run_throughput_trial(backend, trial, 16, WalDurability::InMemory, 1024, 8, 1.5);
     }
 
     println!("--- 16-shard (48 nodes) wal-write batch=1024 conc=8 (3 trials x 1.5s) ---");
     for trial in 1..=3 {
-        run_throughput_trial(trial, 16, WalDurability::WriteOnly, 1024, 8, 1.5);
+        run_throughput_trial(backend, trial, 16, WalDurability::WriteOnly, 1024, 8, 1.5);
     }
 
     println!("--- 3-node leader-kill failover wal-fdatasync (3 trials) ---");
     for trial in 1..=3 {
-        run_failover_trial(trial, WalDurability::Fdatasync);
+        run_failover_trial(backend, trial, WalDurability::Fdatasync);
+    }
+}
+
+fn main() {
+    let serving = remote::serve_from_env();
+    let title = "=== rvisor-infra-log M5 C1 Production ReplicatedShardLog Benchmarks ===";
+    if let Some(backend) = remote::RemoteBackend::from_env() {
+        println!("{title}");
+        backend.print_rtt();
+        run_all(&backend);
+        backend.finish();
+    } else if serving {
+        loop {
+            thread::park();
+        }
+    } else {
+        println!("{title}");
+        run_all(&InProcess);
     }
 }

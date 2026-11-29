@@ -1020,6 +1020,7 @@ dependencies = [
  "rvisor-infra-log",
  "rvisor-lease",
  "rvisor-protocol",
+ "rvisor-rpc",
 ]
 
 [[package]]
