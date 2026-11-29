@@ -32,8 +32,8 @@ pub const MAX_SINGLE_ITEM_PAYLOAD_LEN: usize = (MAX_DATA_FRAME_LEN as usize) - 6
 /// Most blob ids one `BlobRoots` response carries (33 bytes each, about 2 MiB).
 pub const MAX_BLOB_ROOTS_PAGE: usize = 65_536;
 
-/// Most blob ids [`crate::DataClient::blob_roots`] accepts in one walk (about 550 MiB of ids).
-pub const MAX_BLOB_ROOTS_TOTAL: usize = 1 << 24;
+/// Default cap on the ids one [`crate::DataClient::blob_roots`] walk accepts (about 550 MiB of ids).
+pub const DEFAULT_MAX_BLOB_ROOTS_TOTAL: usize = 1 << 24;
 
 /// Header flag: `0` = request, `1` = response.
 pub const FLAG_RESPONSE: u16 = 0x0001;

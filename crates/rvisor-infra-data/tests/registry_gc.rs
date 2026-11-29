@@ -25,9 +25,10 @@ use rvisor_blob::{
 };
 use rvisor_infra_data::proto::{read_raw_frame, write_frame};
 use rvisor_infra_data::{
-    BinWriter, CreateOrOpenReq, DataClient, DataError, DataRaftStateMachine, DataServer,
-    DataServerHandle, DataService, DataServiceConfig, FrameHeader, ListenEndpoint, LocalWalDataLog,
-    ObjectKind, Opcode, RaftDataLog, StatusCode, SystemClock,
+    BinWriter, CreateOrOpenReq, DEFAULT_MAX_BLOB_ROOTS_TOTAL, DataClient, DataError,
+    DataRaftStateMachine, DataServer, DataServerHandle, DataService, DataServiceConfig,
+    FrameHeader, ListenEndpoint, LocalWalDataLog, ObjectKind, Opcode, RaftDataLog, StatusCode,
+    SystemClock,
 };
 use rvisor_infra_log::raft::{
     BoundRaftNode, ClusterConfig, NodeId, RaftConfig, RaftNode, ReplicatedLog, WalDurability,
@@ -134,7 +135,7 @@ impl LiveRootSource for DataServiceRoots {
                 .and_then(|mut c| {
                     let t = Some(Duration::from_secs(30));
                     c.set_timeouts(t, t)?;
-                    c.blob_roots()
+                    c.blob_roots(DEFAULT_MAX_BLOB_ROOTS_TOTAL)
                 })
                 .map_err(|e| RegistryError::RootSource {
                     source: "data_blobs",
@@ -323,7 +324,7 @@ fn blob_roots_pages_cover_the_live_set_in_order() {
     }
     assert_eq!(pages, 3);
     assert_eq!(paged, want);
-    assert_eq!(c.blob_roots().unwrap(), want);
+    assert_eq!(c.blob_roots(DEFAULT_MAX_BLOB_ROOTS_TOTAL).unwrap(), want);
     assert_eq!(
         c.blob_roots_page(BlobId::ZERO, 0).unwrap(),
         (want.clone(), true)
@@ -394,7 +395,7 @@ fn sweep_between_spill_and_reference_keeps_the_new_blob() {
         *hooked.hook.lock().unwrap() = Some(Box::new(move |id: &BlobId| {
             let roots = DataClient::connect_str(&addr)
                 .unwrap()
-                .blob_roots()
+                .blob_roots(DEFAULT_MAX_BLOB_ROOTS_TOTAL)
                 .unwrap();
             let report = gc.run_cycle().unwrap();
             assert!(
@@ -533,12 +534,17 @@ fn raft_every_member_answers_and_a_lagging_member_keeps_its_blobs() {
     wait_applied(&members, members[leader].raft.applied_index());
     assert_eq!(get(&mut fc, dict, b"a", true), Some(v1.clone()));
     assert!(
-        fc.blob_roots().unwrap().contains(&x1),
+        fc.blob_roots(DEFAULT_MAX_BLOB_ROOTS_TOTAL)
+            .unwrap()
+            .contains(&x1),
         "a follower answers BlobRoots"
     );
 
     lc.dict_put(dict, &[(b"a", &v2)], false).unwrap();
-    assert_eq!(lc.blob_roots().unwrap(), vec![x2]);
+    assert_eq!(
+        lc.blob_roots(DEFAULT_MAX_BLOB_ROOTS_TOTAL).unwrap(),
+        vec![x2]
+    );
     let report = gc.run_cycle().unwrap();
     assert_eq!(report.deleted_count, 0, "{report:?}");
     assert!(
@@ -580,12 +586,25 @@ fn page(done: bool, ids: &[BlobId]) -> Vec<u8> {
     w.into_vec()
 }
 
+const FAKE_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Answers every request on one connection with the next of `pages` (repeating the last).
 fn fake_member(pages: Vec<Vec<u8>>) -> (String, thread::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
     let addr = listener.local_addr().unwrap().to_string();
     let join = thread::spawn(move || {
-        let (mut conn, _) = listener.accept().unwrap();
+        let deadline = Instant::now() + FAKE_TIMEOUT;
+        let mut conn = loop {
+            match listener.accept() {
+                Ok((conn, _)) => break conn,
+                Err(_) if Instant::now() < deadline => thread::sleep(Duration::from_millis(5)),
+                Err(e) => panic!("fake member never accepted: {e}"),
+            }
+        };
+        conn.set_nonblocking(false).unwrap();
+        conn.set_read_timeout(Some(FAKE_TIMEOUT)).unwrap();
+        conn.set_write_timeout(Some(FAKE_TIMEOUT)).unwrap();
         let mut buf = Vec::new();
         for i in 0.. {
             let Ok(Some(req)) = read_raw_frame(&mut conn, &mut buf) else {
@@ -606,6 +625,22 @@ fn fake_member(pages: Vec<Vec<u8>>) -> (String, thread::JoinHandle<()>) {
     (addr, join)
 }
 
+fn with_fake<T>(pages: Vec<Vec<u8>>, f: impl FnOnce(&mut DataClient) -> T) -> T {
+    let (addr, join) = fake_member(pages);
+    let mut client = DataClient::connect_str(&addr).unwrap();
+    client
+        .set_timeouts(Some(FAKE_TIMEOUT), Some(FAKE_TIMEOUT))
+        .unwrap();
+    let out = f(&mut client);
+    drop(client);
+    join.join().unwrap();
+    out
+}
+
+fn is_invalid_frame<T: std::fmt::Debug>(r: Result<T, DataError>) -> bool {
+    matches!(r, Err(DataError::InvalidFrame(_)))
+}
+
 #[test]
 fn blob_roots_walk_rejects_pages_out_of_order_and_terminates() {
     let ids: Vec<BlobId> = (1..=3u8).map(|i| hash_data(&[i])).collect();
@@ -619,17 +654,16 @@ fn blob_roots_walk_rejects_pages_out_of_order_and_terminates() {
         vec![page(false, &[a, b]), page(true, &[b, c])],
         vec![page(false, &[a, b])],
     ] {
-        let (addr, join) = fake_member(pages);
-        let mut client = DataClient::connect_str(&addr).unwrap();
-        let err = client.blob_roots().unwrap_err();
-        assert!(matches!(err, DataError::InvalidFrame(_)), "{err:?}");
-        drop(client);
-        join.join().unwrap();
+        let r = with_fake(pages, |c| c.blob_roots(DEFAULT_MAX_BLOB_ROOTS_TOTAL));
+        assert!(is_invalid_frame(r));
     }
 
-    let (addr, join) = fake_member(vec![page(false, &[a]), page(true, &[b, c])]);
-    let mut client = DataClient::connect_str(&addr).unwrap();
-    assert_eq!(client.blob_roots().unwrap(), sorted);
-    drop(client);
-    join.join().unwrap();
+    let r = with_fake(vec![page(true, &[a, b, c])], |c| {
+        c.blob_roots_page(BlobId::ZERO, 2)
+    });
+    assert!(is_invalid_frame(r), "page longer than the requested limit");
+
+    let walk = || vec![page(false, &[a]), page(true, &[b, c])];
+    assert!(is_invalid_frame(with_fake(walk(), |c| c.blob_roots(2))));
+    assert_eq!(with_fake(walk(), |c| c.blob_roots(3)).unwrap(), sorted);
 }
