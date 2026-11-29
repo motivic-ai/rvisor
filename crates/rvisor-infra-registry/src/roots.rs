@@ -1,7 +1,7 @@
 //! External GC root provider traits and in-memory test implementations (`A:F18.1`, `B:F13`).
 
-use std::collections::BTreeMap;
-use std::sync::{Mutex, RwLock};
+use std::collections::{BTreeMap, HashSet};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use rvisor_blob::BlobId;
@@ -376,6 +376,65 @@ impl LiveRootSource for LogClientLiveRootSource {
         for slot in &self.shards {
             let entries = self.query_shard(slot)?;
             collect_live_job_root_blobs(&entries, &mut out);
+        }
+        Ok(out)
+    }
+}
+
+/// Combines multiple [`LiveRootSource`] providers (for example [`LogClientLiveRootSource`] or
+/// [`ShardLogLiveRootSource`] paired with extra root providers such as data-service spilled
+/// roots), deduplicating roots and failing closed if ANY underlying source returns an error.
+#[derive(Default)]
+pub struct CompositeLiveRootSource {
+    sources: Vec<Arc<dyn LiveRootSource>>,
+}
+
+impl std::fmt::Debug for CompositeLiveRootSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CompositeLiveRootSource")
+            .field("source_count", &self.sources.len())
+            .finish()
+    }
+}
+
+impl CompositeLiveRootSource {
+    /// Create a [`CompositeLiveRootSource`] from an explicit list of providers.
+    pub fn new(sources: Vec<Arc<dyn LiveRootSource>>) -> Self {
+        Self { sources }
+    }
+
+    /// Append an additional [`LiveRootSource`] provider (builder pattern).
+    pub fn with_source(mut self, source: Arc<dyn LiveRootSource>) -> Self {
+        self.sources.push(source);
+        self
+    }
+
+    /// Append an additional [`LiveRootSource`] provider in place.
+    pub fn push(&mut self, source: Arc<dyn LiveRootSource>) {
+        self.sources.push(source);
+    }
+
+    /// Return the number of wrapped [`LiveRootSource`] providers.
+    pub fn len(&self) -> usize {
+        self.sources.len()
+    }
+
+    /// Return `true` if no underlying providers are configured.
+    pub fn is_empty(&self) -> bool {
+        self.sources.is_empty()
+    }
+}
+
+impl LiveRootSource for CompositeLiveRootSource {
+    fn live_job_roots(&self) -> Result<Vec<BlobId>, RegistryError> {
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for src in &self.sources {
+            for id in src.live_job_roots()? {
+                if seen.insert(id) {
+                    out.push(id);
+                }
+            }
         }
         Ok(out)
     }
