@@ -16,12 +16,12 @@ Use `cargo xtask` for every repository check:
 
 | Command | What it does |
 |---|---|
-| `cargo xtask check` | Verifies repo rules (`#![forbid(unsafe_code)]` allowlist, Rule H1 dependency graph), runs `rustfmt --check`, `cargo check --workspace --all-targets`, and `cargo clippy --workspace --all-targets -- -D warnings`. |
+| `cargo xtask check` | Verifies repo rules (`#![forbid(unsafe_code)]` allowlist across crate roots, Rule 1/H1 dependency graph, Rule 5 workspace deps, toolchain alignment), runs `rustfmt --check`, `cargo check --workspace --all-targets`, and `cargo clippy --workspace --all-targets -- -D warnings`. |
 | `cargo xtask test <crate> [filter...]` | Runs `<crate>`'s unit tests **and** acceptance tests (`-- --include-ignored`). Builds gate fixtures automatically when needed. |
 | `cargo xtask linux-test <crate> [filter...]` | Runs `<crate>`'s tests (including acceptance tests) on Linux: natively on Linux hosts, or inside the `rvisor-dev:arm64` Docker container on macOS (`docker/dev.Dockerfile`, see `docker/README.md`). Pass `--unconfined` only when testing syscalls blocked by default Docker seccomp (`unshare`, `personality(ADDR_NO_RANDOMIZE)`). |
-| `cargo xtask fixtures` | Builds the musl-static arm64 gate test binaries under `target/fixtures/aarch64-linux-musl/`. |
-| `cargo xtask conform [test]` | Runs the conformance harness (`rvisor-conformance`). |
-| `cargo xtask bench <name> [args...]` | Runs benchmarks and scoreboards (`rvisor-bench`), e.g. `cargo xtask bench join`. |
+| `cargo xtask fixtures [--arch arm64\|x86_64\|all]` | Builds the musl-static gate test binaries under `target/fixtures/<arch>-linux-musl/`. |
+| `cargo xtask conform [args...]` | Runs the conformance harness (`rvisor-conformance`). |
+| `cargo xtask bench <name> [args...]` | Runs benchmarks and scoreboards (`rvisor-bench`) in `--release` mode, e.g. `cargo xtask bench join`. |
 
 Default `cargo test --workspace` runs unit and contract tests and skips unimplemented acceptance tests (marked `#[ignore]`) so `main` stays green.
 

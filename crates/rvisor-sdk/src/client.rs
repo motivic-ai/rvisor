@@ -1,0 +1,478 @@
+use std::thread;
+use std::time::{Duration, Instant};
+
+use rvisor_protocol::JobId;
+
+use crate::error::{Error, Result};
+use crate::http::{HttpResponse, HttpTransport, ParsedBaseUrl};
+use crate::json::{JsonObject, JsonValue, parse_json};
+use crate::types::{
+    CreateSandboxRequest, ENV_API_KEY, ENV_API_URL, ENV_GATEWAY_URL, ENV_PLATFORM_GATEWAY_URL,
+    ExecRequest, ExecResponse, ForkRequest, HealthResponse, SandboxInfo, SnapshotRequest,
+    SnapshotResponse, TerminateOutcome, TerminateResponse, WaitOptions, WorkerInfo, encode_hex,
+    format_job_id, generate_request_id, parse_kv_lines,
+};
+
+const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Resolve the API base URL from an environment lookup function using canonical Issue #4 precedence:
+/// `RVISOR_API_URL`, then `RVISOR_GATEWAY_URL`, then `RVISOR_PLATFORM_GATEWAY_URL`.
+pub fn resolve_api_url_with<F>(mut get_var: F) -> Option<String>
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    for key in [ENV_API_URL, ENV_GATEWAY_URL, ENV_PLATFORM_GATEWAY_URL] {
+        if let Some(val) = get_var(key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
+        }
+    }
+    None
+}
+
+/// Resolve the optional API key from an environment lookup function (`RVISOR_API_KEY`).
+pub fn resolve_api_key_with<F>(mut get_var: F) -> Option<String>
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    get_var(ENV_API_KEY).and_then(|val| {
+        let trimmed = val.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_owned())
+        }
+    })
+}
+
+/// Resolve the API base URL from the current process environment.
+pub fn resolve_api_url_from_env() -> Option<String> {
+    resolve_api_url_with(|k| std::env::var(k).ok())
+}
+
+/// Resolve the optional API key from the current process environment.
+pub fn resolve_api_key_from_env() -> Option<String> {
+    resolve_api_key_with(|k| std::env::var(k).ok())
+}
+
+/// Configuration for [`Client`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ClientConfig {
+    pub base_url: String,
+    pub api_key: Option<String>,
+    pub connect_timeout: Duration,
+    pub request_timeout: Duration,
+    pub keep_alive: bool,
+}
+
+impl ClientConfig {
+    /// Construct configuration targeting `base_url`.
+    pub fn new(base_url: impl Into<String>) -> Self {
+        Self {
+            base_url: base_url.into(),
+            api_key: None,
+            connect_timeout: DEFAULT_CONNECT_TIMEOUT,
+            request_timeout: DEFAULT_REQUEST_TIMEOUT,
+            keep_alive: true,
+        }
+    }
+
+    /// Construct configuration from canonical environment variables:
+    /// `RVISOR_API_URL` (fallback `RVISOR_GATEWAY_URL`, `RVISOR_PLATFORM_GATEWAY_URL`)
+    /// and optional `RVISOR_API_KEY`.
+    pub fn from_env() -> Result<Self> {
+        Self::from_env_with(|k| std::env::var(k).ok(), None, None)
+    }
+
+    /// Construct configuration from environment variables with optional explicit URL and API key overrides.
+    pub fn from_env_with_overrides(
+        url_override: Option<&str>,
+        api_key_override: Option<&str>,
+    ) -> Result<Self> {
+        Self::from_env_with(|k| std::env::var(k).ok(), url_override, api_key_override)
+    }
+
+    /// Construct configuration from a custom env lookup function (deterministic for tests).
+    pub fn from_env_with<F>(
+        mut get_var: F,
+        url_override: Option<&str>,
+        api_key_override: Option<&str>,
+    ) -> Result<Self>
+    where
+        F: FnMut(&str) -> Option<String>,
+    {
+        let base_url = match url_override.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(u) => u.to_owned(),
+            None => resolve_api_url_with(&mut get_var).ok_or_else(|| {
+                Error::InvalidConfig(format!(
+                    "API URL not configured; set {ENV_API_URL} (or {ENV_GATEWAY_URL} / {ENV_PLATFORM_GATEWAY_URL}) or pass --url"
+                ))
+            })?,
+        };
+        let api_key = match api_key_override.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(k) => Some(k.to_owned()),
+            None => resolve_api_key_with(&mut get_var),
+        };
+        Ok(Self {
+            base_url,
+            api_key,
+            connect_timeout: DEFAULT_CONNECT_TIMEOUT,
+            request_timeout: DEFAULT_REQUEST_TIMEOUT,
+            keep_alive: true,
+        })
+    }
+
+    pub fn with_api_key(mut self, api_key: impl Into<String>) -> Self {
+        let key = api_key.into();
+        self.api_key = if key.trim().is_empty() {
+            None
+        } else {
+            Some(key)
+        };
+        self
+    }
+
+    pub fn with_connect_timeout(mut self, timeout: Duration) -> Self {
+        self.connect_timeout = timeout;
+        self
+    }
+
+    pub fn with_request_timeout(mut self, timeout: Duration) -> Self {
+        self.request_timeout = timeout;
+        self
+    }
+
+    /// Enable or disable HTTP/1.1 keep-alive connection reuse.
+    pub fn with_keep_alive(mut self, keep_alive: bool) -> Self {
+        self.keep_alive = keep_alive;
+        self
+    }
+}
+
+/// Typed synchronous HTTP/1.1 client for the rvisor HTTP API v1.
+pub struct Client {
+    transport: HttpTransport,
+}
+
+impl Client {
+    /// Create a new client from explicit [`ClientConfig`].
+    pub fn new(config: ClientConfig) -> Result<Self> {
+        let parsed = ParsedBaseUrl::parse(&config.base_url)?;
+        let transport = HttpTransport::new(
+            parsed,
+            config.api_key,
+            config.connect_timeout,
+            config.request_timeout,
+            config.keep_alive,
+        )?;
+        Ok(Self { transport })
+    }
+
+    /// Create a new client using canonical environment variables.
+    pub fn from_env() -> Result<Self> {
+        Self::new(ClientConfig::from_env()?)
+    }
+
+    /// Create a new client targeting `base_url` with default timeouts.
+    pub fn connect(base_url: impl Into<String>) -> Result<Self> {
+        Self::new(ClientConfig::new(base_url))
+    }
+
+    /// Return the normalized base URL configured on this client.
+    pub fn base_url(&self) -> &str {
+        self.transport.base_url()
+    }
+
+    /// `GET /healthz`
+    pub fn health(&self) -> Result<HealthResponse> {
+        let path = "/healthz";
+        let resp = self.transport.request("GET", path, &[], None)?;
+        ensure_success(path, &resp, &[200])?;
+        let text = resp.body_str()?.trim();
+        if text.starts_with('{') {
+            let val = parse_json(text)?;
+            let status = val
+                .get("status")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("ok")
+                .to_owned();
+            Ok(HealthResponse { status })
+        } else if text.is_empty() || text.eq_ignore_ascii_case("ok") {
+            Ok(HealthResponse {
+                status: "ok".to_owned(),
+            })
+        } else {
+            let kv = parse_kv_lines(text);
+            let status = kv.get("status").cloned().unwrap_or_else(|| text.to_owned());
+            Ok(HealthResponse { status })
+        }
+    }
+
+    /// `POST /v1/sandboxes`
+    ///
+    /// Automatically generates a fresh 16-byte `request_id` if none was set on `req`,
+    /// sending it both in the JSON payload and as the `Idempotency-Key` header.
+    pub fn create_sandbox(&self, req: &CreateSandboxRequest) -> Result<SandboxInfo> {
+        let request_id = req.request_id.unwrap_or_else(generate_request_id);
+        let idempotency_key = encode_hex(&request_id);
+        let payload = req.to_json_value(request_id)?.to_json_string();
+        let path = if req.wait_ready == Some(false) {
+            "/v1/sandboxes?wait=false"
+        } else {
+            "/v1/sandboxes"
+        };
+        let headers = [
+            ("Content-Type", "application/json"),
+            ("Idempotency-Key", idempotency_key.as_str()),
+        ];
+        let resp = self
+            .transport
+            .request("POST", path, &headers, Some(payload.as_bytes()))?;
+        ensure_success(path, &resp, &[200, 201])?;
+        parse_sandbox_response(&resp)
+    }
+
+    /// `GET /v1/sandboxes/<shard>:<sequence>`
+    pub fn get_sandbox(&self, id: JobId) -> Result<SandboxInfo> {
+        let path = format!("/v1/sandboxes/{}", format_job_id(id));
+        let resp = self.transport.request("GET", &path, &[], None)?;
+        ensure_success(&path, &resp, &[200])?;
+        parse_sandbox_response(&resp)
+    }
+
+    /// `GET /v1/sandboxes`
+    ///
+    /// Accepts both `{"sandboxes":[...]}` and bare JSON array `[...]`.
+    pub fn list_sandboxes(&self) -> Result<Vec<SandboxInfo>> {
+        let path = "/v1/sandboxes";
+        let resp = self.transport.request("GET", path, &[], None)?;
+        ensure_success(path, &resp, &[200])?;
+        let text = resp.body_str()?.trim();
+        if text.is_empty() {
+            return Ok(Vec::new());
+        }
+        let val = parse_json(text)?;
+        let items = match &val {
+            JsonValue::Array(arr) => arr.as_slice(),
+            JsonValue::Object(obj) => obj
+                .get("sandboxes")
+                .and_then(JsonValue::as_array)
+                .ok_or_else(|| {
+                    Error::Protocol("missing `sandboxes` array in list response".into())
+                })?,
+            _ => {
+                return Err(Error::Protocol(
+                    "expected JSON array or object with `sandboxes` field".into(),
+                ));
+            }
+        };
+        items.iter().map(SandboxInfo::from_json_value).collect()
+    }
+
+    /// `GET /v1/workers`
+    ///
+    /// Accepts both `{"workers":[...]}` and bare JSON array `[...]`.
+    pub fn list_workers(&self) -> Result<Vec<WorkerInfo>> {
+        let path = "/v1/workers";
+        let resp = self.transport.request("GET", path, &[], None)?;
+        ensure_success(path, &resp, &[200])?;
+        let text = resp.body_str()?.trim();
+        if text.is_empty() {
+            return Ok(Vec::new());
+        }
+        let val = parse_json(text)?;
+        let items = match &val {
+            JsonValue::Array(arr) => arr.as_slice(),
+            JsonValue::Object(obj) => obj
+                .get("workers")
+                .and_then(JsonValue::as_array)
+                .ok_or_else(|| {
+                    Error::Protocol("missing `workers` array in list response".into())
+                })?,
+            _ => {
+                return Err(Error::Protocol(
+                    "expected JSON array or object with `workers` field".into(),
+                ));
+            }
+        };
+        items.iter().map(WorkerInfo::from_json_value).collect()
+    }
+
+    /// `POST /v1/sandboxes/<shard>:<sequence>/terminate`
+    pub fn terminate_sandbox(&self, id: JobId, grace_ms: Option<u64>) -> Result<TerminateResponse> {
+        let path = format!("/v1/sandboxes/{}/terminate", format_job_id(id));
+        let payload = match grace_ms {
+            Some(ms) => {
+                let mut obj = JsonObject::new();
+                obj.insert("grace_ms".into(), JsonValue::from(ms));
+                JsonValue::Object(obj).to_json_string()
+            }
+            None => "{}".to_owned(),
+        };
+        let headers = [("Content-Type", "application/json")];
+        let resp = self
+            .transport
+            .request("POST", &path, &headers, Some(payload.as_bytes()))?;
+        ensure_success(&path, &resp, &[200])?;
+        let text = resp.body_str()?.trim();
+        if text.is_empty() {
+            return Ok(TerminateResponse {
+                job_id: id,
+                status: TerminateOutcome::Delivered,
+            });
+        }
+        if text.starts_with('{') {
+            let val = parse_json(text)?;
+            TerminateResponse::from_json_value(&val, id)
+        } else {
+            let kv = parse_kv_lines(text);
+            let status = kv
+                .get("status")
+                .map(|s| TerminateOutcome::parse(s))
+                .unwrap_or(TerminateOutcome::Delivered);
+            Ok(TerminateResponse { job_id: id, status })
+        }
+    }
+
+    /// Poll `GET /v1/sandboxes/<id>` until the sandbox reports a terminal exit state
+    /// or `options.timeout` expires.
+    pub fn wait_for_exit(&self, id: JobId, options: WaitOptions) -> Result<SandboxInfo> {
+        let deadline = options.timeout.map(|d| Instant::now() + d);
+        let poll_interval = if options.poll_interval.is_zero() {
+            Duration::from_millis(10)
+        } else {
+            options.poll_interval
+        };
+
+        loop {
+            let info = self.get_sandbox(id)?;
+            if info.is_exited() {
+                return Ok(info);
+            }
+            if let Some(dl) = deadline {
+                let now = Instant::now();
+                if now >= dl {
+                    return Err(Error::Timeout(format!(
+                        "sandbox {} did not exit within {:?}",
+                        format_job_id(id),
+                        options.timeout.unwrap_or_default()
+                    )));
+                }
+                let remaining = dl.saturating_duration_since(now);
+                thread::sleep(poll_interval.min(remaining));
+            } else {
+                thread::sleep(poll_interval);
+            }
+        }
+    }
+
+    /// `POST /v1/sandboxes/<shard>:<sequence>/exec` (M2+; returns [`Error::NotImplemented`] on `501`).
+    pub fn exec_sandbox(&self, id: JobId, req: &ExecRequest) -> Result<ExecResponse> {
+        let path = format!("/v1/sandboxes/{}/exec", format_job_id(id));
+        let payload = req.to_json_value()?.to_json_string();
+        let headers = [("Content-Type", "application/json")];
+        let resp = self
+            .transport
+            .request("POST", &path, &headers, Some(payload.as_bytes()))?;
+        ensure_success(&path, &resp, &[200])?;
+        let val = parse_json(resp.body_str()?.trim())?;
+        ExecResponse::from_json_value(&val)
+    }
+
+    /// `POST /v1/sandboxes/<shard>:<sequence>/snapshot` (M2+; returns [`Error::NotImplemented`] on `501`).
+    pub fn snapshot_sandbox(&self, id: JobId, req: &SnapshotRequest) -> Result<SnapshotResponse> {
+        let path = format!("/v1/sandboxes/{}/snapshot", format_job_id(id));
+        let payload = req.to_json_value().to_json_string();
+        let headers = [("Content-Type", "application/json")];
+        let resp = self
+            .transport
+            .request("POST", &path, &headers, Some(payload.as_bytes()))?;
+        ensure_success(&path, &resp, &[200, 201])?;
+        let val = parse_json(resp.body_str()?.trim())?;
+        SnapshotResponse::from_json_value(&val)
+    }
+
+    /// `POST /v1/sandboxes/<shard>:<sequence>/fork` (M3+; returns [`Error::NotImplemented`] on `501`).
+    pub fn fork_sandbox(&self, id: JobId, req: &ForkRequest) -> Result<SandboxInfo> {
+        let path = format!("/v1/sandboxes/{}/fork", format_job_id(id));
+        let request_id = req.request_id.unwrap_or_else(generate_request_id);
+        let idempotency_key = encode_hex(&request_id);
+        let payload = req.to_json_value(request_id).to_json_string();
+        let headers = [
+            ("Content-Type", "application/json"),
+            ("Idempotency-Key", idempotency_key.as_str()),
+        ];
+        let resp = self
+            .transport
+            .request("POST", &path, &headers, Some(payload.as_bytes()))?;
+        ensure_success(&path, &resp, &[200, 201])?;
+        parse_sandbox_response(&resp)
+    }
+}
+
+fn parse_sandbox_response(resp: &HttpResponse) -> Result<SandboxInfo> {
+    let text = resp.body_str()?.trim();
+    if text.starts_with('{') {
+        let val = parse_json(text)?;
+        SandboxInfo::from_json_value(&val)
+    } else {
+        SandboxInfo::from_kv_text(text)
+    }
+}
+
+fn ensure_success(path: &str, resp: &HttpResponse, ok_statuses: &[u16]) -> Result<()> {
+    if ok_statuses.contains(&resp.status) {
+        return Ok(());
+    }
+
+    let raw_body = String::from_utf8_lossy(&resp.body).trim().to_owned();
+    let (error_code, message) = extract_error_fields(&raw_body, resp.header("content-type"));
+
+    match resp.status {
+        404 => Err(Error::NotFound {
+            path: path.to_owned(),
+            message,
+        }),
+        501 => Err(Error::NotImplemented {
+            path: path.to_owned(),
+            message,
+        }),
+        status => Err(Error::HttpStatus {
+            status,
+            error: error_code,
+            message,
+            body: raw_body,
+        }),
+    }
+}
+
+fn extract_error_fields(body: &str, _content_type: Option<&str>) -> (Option<String>, String) {
+    if body.starts_with('{')
+        && let Ok(val) = parse_json(body)
+        && let Some(obj) = val.as_object()
+    {
+        let code = obj
+            .get("error")
+            .and_then(JsonValue::as_str)
+            .map(ToOwned::to_owned);
+        let msg = obj
+            .get("message")
+            .or_else(|| obj.get("detail"))
+            .or_else(|| obj.get("error"))
+            .and_then(JsonValue::as_str)
+            .unwrap_or(body)
+            .to_owned();
+        return (code, msg);
+    }
+    if body.contains('=') {
+        let kv = parse_kv_lines(body);
+        if let Some(err) = kv.get("error") {
+            let msg = kv.get("message").cloned().unwrap_or_else(|| err.clone());
+            return (Some(err.clone()), msg);
+        }
+    }
+    (None, body.to_owned())
+}
