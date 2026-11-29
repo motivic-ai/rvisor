@@ -1360,6 +1360,7 @@ fn direct_run_forwards_argv_and_maps_normal_exit_and_fatal_signal_codes() {
     let code = run_direct_with_launcher(
         &DirectRunArgs {
             elf_path: elf_path.clone(),
+            snapshot_roundtrip_dir: None,
             guest_args: vec![OsString::from("--flag"), OsString::from("val")],
         },
         move |boot| {
@@ -1385,6 +1386,7 @@ fn direct_run_forwards_argv_and_maps_normal_exit_and_fatal_signal_codes() {
     let sig_code = run_direct_with_launcher(
         &DirectRunArgs {
             elf_path: elf_path.clone(),
+            snapshot_roundtrip_dir: None,
             guest_args: vec![],
         },
         move |boot| RunningSandbox::launch_with_platform(Arc::clone(&plat_segv), boot),
@@ -1400,6 +1402,7 @@ fn direct_run_forwards_argv_and_maps_normal_exit_and_fatal_signal_codes() {
     let panic_res = run_direct_with_launcher(
         &DirectRunArgs {
             elf_path,
+            snapshot_roundtrip_dir: None,
             guest_args: vec![],
         },
         move |boot| RunningSandbox::launch_with_platform(Arc::clone(&plat_panic), boot),

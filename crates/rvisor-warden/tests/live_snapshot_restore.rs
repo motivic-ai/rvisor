@@ -915,7 +915,10 @@ fn live_x86_64_clone_isolation_and_optional_kvm_snapshot_restore() {
     let store: Arc<dyn BlobStore> =
         Arc::new(LocalDirStore::open(dir.path().join("blobs")).expect("open LocalDirStore"));
 
-    let elf = build_single_phase_guest_elf(32, 300);
+    // Use a 2,000 ms Phase 1 sleep so a slow debug CI runner never lets `orig` exit
+    // while Phase 2 `commit_to_store` still holds frozen extent refs; `orig` is killed
+    // via `send_sigkill()` right after `snapshot_live` returns (zero extra wall time).
+    let elf = build_single_phase_guest_elf(32, 2_000);
     let mut orig = RunningSandbox::launch_native(boot_from_elf(elf.clone())).expect("launch orig");
     assert!(console.capture.wait_for("READY\n", Duration::from_secs(5)));
 
@@ -1023,4 +1026,38 @@ fn live_x86_64_clone_isolation_and_optional_kvm_snapshot_restore() {
         assert!(console.capture.text().contains("VERIFIED_OK\n"));
         assert_eq!(kvm_comp.live_frames_after_teardown, 0);
     }
+}
+
+#[test]
+fn live_x86_64_cli_snapshot_roundtrip_subcommand() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+
+    let dir = TempDirGuard::new("rvisor-cli-snap-roundtrip");
+    let elf_path = dir.path().join("guest_snap");
+    let blob_dir = dir.path().join("blobs");
+    fs::write(&elf_path, build_single_phase_guest_elf(32, 2_000)).expect("write guest ELF");
+    let mut perms = fs::metadata(&elf_path).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&elf_path, perms).unwrap();
+
+    let out = Command::new(env!("CARGO_BIN_EXE_rvisor-warden"))
+        .arg("--run")
+        .arg(&elf_path)
+        .arg("--snapshot-roundtrip")
+        .arg(&blob_dir)
+        .output()
+        .expect("run rvisor-warden --snapshot-roundtrip");
+    assert!(
+        out.status.success(),
+        "rvisor-warden --snapshot-roundtrip failed: status={} stderr={}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("snapshot_ms="), "stdout={stdout:?}");
+    assert!(stdout.contains("stw_ms="), "stdout={stdout:?}");
+    assert!(stdout.contains("restore_ms="), "stdout={stdout:?}");
+    assert!(stdout.contains("data_bytes="), "stdout={stdout:?}");
+    assert!(stdout.contains("manifest="), "stdout={stdout:?}");
 }
