@@ -4,6 +4,7 @@ This document records reproducible optimised (`--release`) baseline measurements
 
 ## Environment & Metadata
 
+- **Storage harnesses in one command (`bench storage`):** `e5b8bfb` (`devex-bench-storage`, on `main` `e0866d8` with #436's `Cargo.toml`)
 - **In-sandbox loopback TCP rows:** `2274b13` (`devex-bench-net`, on `main` `d8702f6`)
 - **First x86-64 `rvisor` column, platform matrix (current):** `f5133cf` (`devex-bench-platform-matrix`, PR #251, on `main` `61f006a` with #217 and #236)
 - **Freestanding runtime + `runsc` `unshare -Urm` checkpoint/restore commit:** `35910e6f881c380e8f0193264d979949a39c3be3` (`storage-bench-snapshot-row`, Issue #140)
@@ -333,6 +334,36 @@ Comparison with the network swath's numbers for the same workload. In the same s
 - **RTT agrees.** Native and `runsc` overlap or nearly overlap between the two harnesses. The interim #265 warden values (`16.68`, `67.50`, `232.80 us`) sit inside or next to the network bench's in-process ranges, and next to its warden rows in issue 192 (systrap `16.51 us`, kvm `67.64 us` as that comment reads after an edit on 2026-11-29; measured on PR #334, which is not on `main`). The probe is C and the network guest is Rust and musl; they use the same socket and epoll calls per round trip, and whether the network guest's clock read also traps was not checked. The difference in guest code does not show at this resolution.
 - **Bulk differs, and why is not decided.** This row moves 16 MiB and the network bench moves 4 MiB; `guest_tcp_3col` runs `rvisor` in-process (the guest under a platform backend inside the bench process, not the `rvisor-warden` binary); and native bulk swings 2x between runs in both harnesses. The probe run by hand under `runsc` gave `131`, `132` and `634 Mbps` with 4 MiB and `443`, `454` and `832 Mbps` with 16 MiB. The command of those six runs was not recorded, so they are a claim and not a measurement, and the two sets overlap each other and the 3-run range above (`475–1,843 Mbps`). Read `runsc` bulk as a direction only.
 - Workload 2 (sandbox to sandbox through the switch) and Layers 1–4 need a host-side switch and peer. They stay in `guest_tcp_3col`, which `cargo xtask bench net` now runs in one command.
+
+### 0c. Storage Swath's 3-Column Harnesses, One Command (`e5b8bfb`, 3 Back-to-Back Runs, Roadmap Step 6, Issue 140)
+
+`cargo xtask bench storage` runs the storage swath's two harnesses unchanged, each with the release command its crate's `BENCHMARKS.md` documents, after a `--no-run` build, under `timeout -k 30 1800`:
+
+- `cargo test --release -p rvisor-image --test storage_runsc_bench -- --ignored --nocapture --test-threads=1` (rootfs and volume VFS workloads, cold start from blobs; source of record: `crates/rvisor-image/BENCHMARKS.md`)
+- `cargo test --release -p rvisor-warden --test snapshot_runsc_bench -- --ignored --nocapture --test-threads=1` (cold start, live 16 MiB full/delta snapshot, lazy and eager restore, `runsc` checkpoint/restore under `unshare -Urm`; source of record: `crates/rvisor-warden/BENCHMARKS.md`)
+
+Both run even if the first fails, and the command exits non-zero if either did. `RVISOR_WARDEN_BIN` and `RVISOR_WARDEN_EXTRA_ARGS` pass through to `storage_runsc_bench` from the environment. The runs below did not set them, so that harness's `rvisor` column is empty with its own reason (`rvisor-warden guest rootfs/volume/pager runtime not yet wired`).
+
+Command (machine, toolchain and `runsc` as in §0; the guest workload is built with `musl-gcc` over gcc 13.3.0; code at `e5b8bfb` on `main` `e0866d8`, with the root `Cargo.toml` of PR #436 applied locally because `main` at `e0866d8` did not parse (two `rustix` keys); nothing else differs):
+
+```bash
+for i in 1 2 3; do uptime; cargo xtask bench storage; done
+```
+
+All three exited 0, and each harness reported `1 passed`. The 1-minute load average at the start of the runs was `64.5`, `53.3` and `54.1` on 32 threads, and `85.2` at the end. Each harness takes the median of its own 3 trials per invocation. The ranges below are the spread of those medians across the three invocations, for a few headline rows. Every row is in the raw output below.
+
+| Row | native | `runsc` systrap | `rvisor` ptrace | `rvisor` kvm (nested) |
+|---|---|---|---|---|
+| `rootfs_rand_read_us` (1000 x 4 KiB `pread`) | `0.59–0.81 us` | `27.90–40.26 us` | empty | empty |
+| `rootfs_walk_ms` (200 nested files) | `0.869–1.076 ms` | `52.94–59.17 ms` | empty | empty |
+| `vol_lock_write_unlock_us` | `2.90–3.14 us` | `33.13–146.18 us` | empty | empty |
+| `coldstart_cold_wall_ms` (evicted cache) | `2.90–4.15 ms` | `63.48–211.68 ms` | empty | empty |
+| Cold start + 4 MiB init (subprocess) | `2.11–4.54 ms` | `55.26–152.13 ms` | `12.00–28.54 ms` | empty in the harness |
+| Cold start + 4 MiB init (in-process warden) | — | — | `9.48–21.36 ms` | `20.06–28.95 ms` |
+| Live 16 MiB full snapshot total | — | `61.26–183.33 ms` | `29.59–91.66 ms` | `26.48–88.19 ms` |
+| Lazy restore, time to `RESUMED` | — | `87.83–121.52 ms` | `11.01–21.19 ms` | `7.83–34.18 ms` |
+
+Nothing is decided here. The host was loaded and the third run's spreads are several times the first two's. KVM is nested under WSL2, so its timings are not realistic. The storage swath's files remain the source of record for these workloads. This section shows that the one command runs both harnesses on this host.
 
 ### 1. Three-Column Runtime Scoreboard — Freestanding Probe + `runsc` OCI Checkpoint/Restore (`35910e6`, 3 Back-to-Back Runs, Issue #140)
 
@@ -888,3 +919,233 @@ Speed (secondary):
   drain_max_ms        : 0.004 ms
   total_drain_ms      : 0.036 ms  (within 30000 ms notice: true)
 ```
+
+## Verbatim Raw Output — `cargo xtask bench storage` (Commit `e5b8bfb`, 3 Runs)
+
+Removed: cargo's `Compiling`, `Executable` and `Blocking waiting` lines, the workspace's `unused workspace dependency` warning, and blank lines. Nothing else.
+
+<details><summary>raw output, 3 runs</summary>
+
+```text
+=== STORAGE RUN 1 ===
+ 15:50:05 up 17:36,  1 user,  load average: 64.48, 106.10, 112.73
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.05s
+     Running `target/debug/xtask bench storage`
+    Finished `release` profile [optimized] target(s) in 0.14s
+    Finished `release` profile [optimized] target(s) in 0.09s
+     Running tests/storage_runsc_bench.rs (target/release/build/rvisor-image/52902efda3c3c7ff/out/storage_runsc_bench-52902efda3c3c7ff)
+running 1 test
+test bench_storage_runsc_3col ... === rvisor Storage Guest Workload 3-Column Benchmark (native | runsc | rvisor) ===
+host: linux/x86_64 (32 logical CPUs) | profile: release (full) | runs: 3
+workload binary: static ELF via `musl-gcc (-static)` (66712 bytes)
+RVIM fixture: image_id=051d38471062d8a4.. (215 inodes, 2 data blobs, payload=4194304 B, nested_files=200, ingest=25.12 ms, materialize=558.20 ms)
+runsc: release-20261123.2 (platform=systrap)
+--- Raw Per-Run Measurements ---
+  [native run 1/3] rootfs(seq=5346.4MiB/s/0.748ms, rand=0.59us, walk=0.881ms, sw=46.06us, fsync=2867.4us) | vol(lock=3.56us, lock_fsync=643.4us, tree=36.50ms, seq_rw=2192.9MiB/s) | coldstart(cold=2.90ms[read=2.277ms], warm=1.07ms[read=0.432ms])
+  [runsc  run 1/3] rootfs(seq=1835.6MiB/s/2.179ms, rand=29.66us, walk=59.167ms, sw=665.71us, fsync=3059.5us) | vol(lock=33.13us, lock_fsync=1194.8us, tree=318.95ms, seq_rw=483.9MiB/s) | coldstart(cold=92.88ms[read=4.269ms], warm=81.54ms[read=4.079ms])
+  [native run 2/3] rootfs(seq=9988.9MiB/s/0.400ms, rand=0.59us, walk=0.734ms, sw=58.79us, fsync=3596.1us) | vol(lock=3.04us, lock_fsync=975.2us, tree=47.68ms, seq_rw=2756.0MiB/s) | coldstart(cold=2.95ms[read=2.326ms], warm=1.08ms[read=0.451ms])
+  [runsc  run 2/3] rootfs(seq=704.7MiB/s/5.676ms, rand=36.04us, walk=95.175ms, sw=562.04us, fsync=3653.2us) | vol(lock=36.60us, lock_fsync=1236.2us, tree=399.27ms, seq_rw=509.6MiB/s) | coldstart(cold=62.84ms[read=5.360ms], warm=77.71ms[read=5.509ms])
+  [native run 3/3] rootfs(seq=10950.5MiB/s/0.365ms, rand=0.56us, walk=0.918ms, sw=45.40us, fsync=2825.0us) | vol(lock=3.07us, lock_fsync=761.7us, tree=27.71ms, seq_rw=2103.5MiB/s) | coldstart(cold=2.56ms[read=2.080ms], warm=0.77ms[read=0.313ms])
+  [runsc  run 3/3] rootfs(seq=1641.0MiB/s/2.438ms, rand=9.10us, walk=47.087ms, sw=550.78us, fsync=2446.3us) | vol(lock=28.17us, lock_fsync=846.7us, tree=329.39ms, seq_rw=606.3MiB/s) | coldstart(cold=63.48ms[read=6.909ms], warm=62.18ms[read=5.399ms])
+--- 3-Column Comparison Table (median [min .. max] across 3 run(s)) ---
+| Workload / Metric | native Linux | runsc (release-20261123.2, --platform=systrap) | runsc / native | rvisor |
+|---|---|---|---|---|
+| rootfs_seq_read_mibs (4 MiB, 64 KiB chunks) | 9988.9 MiB/s [5346.4 .. 10950.5] | 1641.0 MiB/s [704.7 .. 1835.6] | 6.09x slower | — (rvisor-warden guest rootfs/volume/pager runtime not yet wired) |
+| rootfs_seq_read_ms (4 MiB total) | 0.400 ms [0.365 .. 0.748] | 2.438 ms [2.179 .. 5.676] | 6.09x | — (rvisor-warden guest rootfs/volume/pager runtime not yet wired) |
+| rootfs_rand_read_us (1000 x 4 KiB pread) | 0.59 us/op [0.56 .. 0.59] | 29.66 us/op [9.10 .. 36.04] | 50.47x | — (rvisor-warden guest rootfs/volume/pager runtime not yet wired) |
+| rootfs_walk_ms (200 nested files lstat) | 0.881 ms [0.734 .. 0.918] | 59.167 ms [47.087 .. 95.175] | 67.16x | — (rvisor-warden guest rootfs/volume/pager runtime not yet wired) |
+| rootfs_small_write_us (200 x 4 KiB create+write) | 46.06 us/file [45.40 .. 58.79] | 562.04 us/file [550.78 .. 665.71] | 12.20x | — (rvisor-warden guest rootfs/volume/pager runtime not yet wired) |
+| rootfs_small_fsync_us (50 x 4 KiB write+fsync) | 2867.4 us/file [2825.0 .. 3596.1] | 3059.5 us/file [2446.3 .. 3653.2] | 1.07x | — (rvisor-warden guest rootfs/volume/pager runtime not yet wired) |
+| vol_lock_write_unlock_us (200 x fcntl+pwrite) | 3.07 us/txn [3.04 .. 3.56] | 33.13 us/txn [28.17 .. 36.60] | 10.80x | — (rvisor-warden guest rootfs/volume/pager runtime not yet wired) |
+| vol_lock_write_fsync_us (50 x fcntl+pwrite+fdatasync) | 761.7 us/txn [643.4 .. 975.2] | 1194.8 us/txn [846.7 .. 1236.2] | 1.57x | — (rvisor-warden guest rootfs/volume/pager runtime not yet wired) |
+| vol_create_tree_ms (500 x 1 KiB across 20 dirs) | 36.50 ms [27.71 .. 47.68] | 329.39 ms [318.95 .. 399.27] | 9.02x | — (rvisor-warden guest rootfs/volume/pager runtime not yet wired) |
+| vol_seq_rw_mibs (4 MiB write + 4 MiB verified read) | 2192.9 MiB/s [2103.5 .. 2756.0] | 509.6 MiB/s [483.9 .. 606.3] | 4.30x slower | — (rvisor-warden guest rootfs/volume/pager runtime not yet wired) |
+| coldstart_cold_wall_ms (evicted cache, spawn+4 MiB+exit) | 2.90 ms [2.56 .. 2.95] | 63.48 ms [62.84 .. 92.88] | 21.87x | — (rvisor-warden guest rootfs/volume/pager runtime not yet wired) |
+| coldstart_cold_read_ms (evicted cache, in-guest 4 MiB read) | 2.277 ms [2.080 .. 2.326] | 5.360 ms [4.269 .. 6.909] | 2.35x | — (rvisor-warden guest rootfs/volume/pager runtime not yet wired) |
+| coldstart_warm_wall_ms (warm cache, spawn+4 MiB+exit) | 1.07 ms [0.77 .. 1.08] | 77.71 ms [62.18 .. 81.54] | 72.65x | — (rvisor-warden guest rootfs/volume/pager runtime not yet wired) |
+| coldstart_warm_read_ms (warm cache, in-guest 4 MiB read) | 0.432 ms [0.313 .. 0.451] | 5.399 ms [4.079 .. 5.509] | 12.49x | — (rvisor-warden guest rootfs/volume/pager runtime not yet wired) |
+ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 9.70s
+    Finished `release` profile [optimized] target(s) in 0.06s
+    Finished `release` profile [optimized] target(s) in 0.04s
+     Running tests/snapshot_runsc_bench.rs (target/release/build/rvisor-warden/325d35c2f1c3d229/out/snapshot_runsc_bench-325d35c2f1c3d229)
+running 1 test
+test bench_three_column_startup_and_live_snapshot_restore ... 
+=== rvisor-warden 3-Column Cold-Start & Live 16 MiB Snapshot/Restore Scoreboard ===
+trials=3  coldstart_working_set=4 MiB  snapshot_working_set=16 MiB (4096 pages)  delta_dirty=64 KiB (16 pages)
+runsc_version=runsc version release-20261123.2  runsc_platform=systrap  runsc_ckpt_mode=unshare -Urm (OCI create/start/checkpoint/restore)  kvm_available=true
+| Metric (3 trials: median (min..max)) | native Linux | runsc (systrap) | rvisor (Ptrace) | rvisor (KVM) |
+|---|---|---|---|---|
+| Cold start + 4 MiB init (subprocess) | 2.11 ms (1.95..2.22) | 55.26 ms (55.06..57.20) | 12.08 ms (11.39..12.63) | — |
+| Cold start + 4 MiB init (in-process warden) | — | — | 9.48 ms (9.43..10.38) | 20.06 ms (17.41..20.54) |
+| Live 16 MiB Full snapshot STW pause | — (native Linux has no built-in snapshot) | — (runsc checkpoint is synchronous STW; see total) | 1.73 ms (1.71..1.96) | 0.28 ms (0.25..0.31) |
+| Live 16 MiB Full snapshot total (STW+commit) | — (native Linux has no built-in snapshot) | 61.26 ms (40.32..64.18) | 53.55 ms (23.31..69.28) | 26.48 ms (23.98..30.01) |
+| Live 16 MiB Delta (64 KiB dirty) STW pause | — (native Linux has no built-in snapshot) | — (runsc has no incremental delta checkpoint) | 0.22 ms (0.06..0.23) | 0.03 ms (0.03..0.04) |
+| Live 16 MiB Delta (64 KiB dirty) total | — (native Linux has no built-in snapshot) | — (runsc has no incremental delta checkpoint) | 1.52 ms (1.26..1.55) | 1.49 ms (1.42..1.58) |
+| Lazy/bg restore (`--background=true --detach` cmd return) | — (native Linux has no built-in snapshot) | 89.67 ms (54.16..92.14) | — | — |
+| Lazy/bg restore (time to RESUMED) | — (native Linux has no built-in snapshot) | 87.83 ms (53.23..91.57) | 21.19 ms (7.94..26.95) | 7.83 ms (6.78..10.97) |
+| Lazy/bg restore (full 16 MiB verify) | — (native Linux has no built-in snapshot) | 90.64 ms (56.49..93.51) | 326.38 ms (317.34..1025.67) | 207.64 ms (198.01..328.69) |
+| Warm/eager restore (preload / `--background=false --detach` cmd) | — (native Linux has no built-in snapshot) | 88.58 ms (65.75..110.48) | 23.51 ms (22.89..25.30) | 16.04 ms (8.67..19.88) |
+| Warm/eager restore (time to RESUMED) | — (native Linux has no built-in snapshot) | 88.13 ms (58.30..107.68) | 24.40 ms (23.90..25.88) | 16.67 ms (9.23..20.60) |
+| Warm/eager restore (full 16 MiB verify) | — (native Linux has no built-in snapshot) | 91.29 ms (60.92..110.83) | 233.62 ms (231.07..658.31) | 171.03 ms (154.88..229.30) |
+| RestoreMode::Clone via PagerClient (to RESUMED) | — (native Linux has no built-in snapshot) | — (runsc restore has no Clone epoch/RNG reseed) | 16.01 ms (12.06..37.06) | 6.82 ms (4.22..9.38) |
+| RestoreMode::Clone via PagerClient (16 MiB verify) | — (native Linux has no built-in snapshot) | — (runsc restore has no Clone epoch/RNG reseed) | 617.03 ms (216.72..622.10) | 176.64 ms (166.44..185.54) |
+runsc_details:  ckpt_total=16840435 B (checkpoint.img=46471 B, pages.img=16793600 B, pages_meta.img=364 B) fg_restore_exit0=73.93 ms (65.35..140.70)
+discard_zero_pages=true
+ptrace_capture (last trial): full_dirty_pages_scanned=4114 delta_dirty_pages_scanned=17 memfd_committed_kib before_full=16400 after_full=16400 after_delta=16400
+kvm_capture (last trial): full_dirty_pages_scanned=4114 delta_dirty_pages_scanned=17 memfd_committed_kib before_full=16400 after_full=16400 after_delta=16404
+ptrace_details: full_data=16789504 B full_idx=1677 B delta_data=69632 B delta_idx=1710 B delta_dirty_pages=17 delta_clean_reused=4097 cold_pages_faulted=4098 cold_blob_reads=67 cold_pager_resolves=67 cold_local_span_hits=2 warm_cache_hits=4098 warm_blob_reads=0
+kvm_details:    full_data=16789504 B full_idx=1677 B delta_data=69632 B delta_idx=1710 B delta_dirty_pages=17 delta_clean_reused=4097 cold_pages_faulted=4098 cold_blob_reads=67 cold_pager_resolves=67 cold_local_span_hits=2 warm_cache_hits=4098 warm_blob_reads=0
+ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 15.54s
+exit=0
+ 15:50:31 up 17:36,  1 user,  load average: 53.32, 99.32, 110.26
+=== STORAGE RUN 2 ===
+ 15:50:31 up 17:36,  1 user,  load average: 53.32, 99.32, 110.26
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.04s
+     Running `target/debug/xtask bench storage`
+    Finished `release` profile [optimized] target(s) in 0.05s
+    Finished `release` profile [optimized] target(s) in 0.05s
+     Running tests/storage_runsc_bench.rs (target/release/build/rvisor-image/52902efda3c3c7ff/out/storage_runsc_bench-52902efda3c3c7ff)
+running 1 test
+test bench_storage_runsc_3col ... === rvisor Storage Guest Workload 3-Column Benchmark (native | runsc | rvisor) ===
+host: linux/x86_64 (32 logical CPUs) | profile: release (full) | runs: 3
+workload binary: static ELF via `musl-gcc (-static)` (66712 bytes)
+RVIM fixture: image_id=194eb090ddb798c8.. (215 inodes, 2 data blobs, payload=4194304 B, nested_files=200, ingest=17.72 ms, materialize=1640.00 ms)
+runsc: release-20261123.2 (platform=systrap)
+--- Raw Per-Run Measurements ---
+  [native run 1/3] rootfs(seq=6629.1MiB/s/0.603ms, rand=0.81us, walk=0.913ms, sw=158.45us, fsync=8738.8us) | vol(lock=3.14us, lock_fsync=779.4us, tree=51.90ms, seq_rw=2701.6MiB/s) | coldstart(cold=4.73ms[read=2.680ms], warm=1.15ms[read=0.554ms])
+  [runsc  run 1/3] rootfs(seq=762.1MiB/s/5.248ms, rand=38.31us, walk=57.818ms, sw=422.31us, fsync=7587.7us) | vol(lock=78.10us, lock_fsync=1113.9us, tree=237.02ms, seq_rw=888.2MiB/s) | coldstart(cold=100.41ms[read=8.230ms], warm=67.09ms[read=4.400ms])
+  [native run 2/3] rootfs(seq=7832.6MiB/s/0.511ms, rand=0.98us, walk=0.869ms, sw=39.77us, fsync=26256.0us) | vol(lock=4.12us, lock_fsync=24233.0us, tree=30.90ms, seq_rw=2273.2MiB/s) | coldstart(cold=3.47ms[read=2.945ms], warm=1.07ms[read=0.467ms])
+  [runsc  run 2/3] rootfs(seq=1521.8MiB/s/2.628ms, rand=21.89us, walk=58.361ms, sw=501.71us, fsync=4839.0us) | vol(lock=51.96us, lock_fsync=3423.5us, tree=334.58ms, seq_rw=878.9MiB/s) | coldstart(cold=77.40ms[read=4.444ms], warm=79.97ms[read=4.067ms])
+  [native run 3/3] rootfs(seq=9216.4MiB/s/0.434ms, rand=0.76us, walk=0.841ms, sw=52.75us, fsync=5389.4us) | vol(lock=3.08us, lock_fsync=788.1us, tree=43.02ms, seq_rw=2301.7MiB/s) | coldstart(cold=4.15ms[read=2.954ms], warm=1.57ms[read=0.570ms])
+  [runsc  run 3/3] rootfs(seq=658.2MiB/s/6.077ms, rand=27.90us, walk=62.055ms, sw=558.07us, fsync=4668.4us) | vol(lock=89.27us, lock_fsync=1475.4us, tree=255.64ms, seq_rw=954.0MiB/s) | coldstart(cold=60.45ms[read=5.454ms], warm=50.73ms[read=4.090ms])
+--- 3-Column Comparison Table (median [min .. max] across 3 run(s)) ---
+| Workload / Metric | native Linux | runsc (release-20261123.2, --platform=systrap) | runsc / native | rvisor |
+|---|---|---|---|---|
+| rootfs_seq_read_mibs (4 MiB, 64 KiB chunks) | 7832.6 MiB/s [6629.1 .. 9216.4] | 762.1 MiB/s [658.2 .. 1521.8] | 10.28x slower | — (rvisor-warden guest rootfs/volume/pager runtime not yet wired) |
+| rootfs_seq_read_ms (4 MiB total) | 0.511 ms [0.434 .. 0.603] | 5.248 ms [2.628 .. 6.077] | 10.28x | — (rvisor-warden guest rootfs/volume/pager runtime not yet wired) |
+| rootfs_rand_read_us (1000 x 4 KiB pread) | 0.81 us/op [0.76 .. 0.98] | 27.90 us/op [21.89 .. 38.31] | 34.57x | — (rvisor-warden guest rootfs/volume/pager runtime not yet wired) |
+| rootfs_walk_ms (200 nested files lstat) | 0.869 ms [0.841 .. 0.913] | 58.361 ms [57.818 .. 62.055] | 67.17x | — (rvisor-warden guest rootfs/volume/pager runtime not yet wired) |
+| rootfs_small_write_us (200 x 4 KiB create+write) | 52.75 us/file [39.77 .. 158.45] | 501.71 us/file [422.31 .. 558.07] | 9.51x | — (rvisor-warden guest rootfs/volume/pager runtime not yet wired) |
+| rootfs_small_fsync_us (50 x 4 KiB write+fsync) | 8738.8 us/file [5389.4 .. 26256.0] | 4839.0 us/file [4668.4 .. 7587.7] | 0.55x | — (rvisor-warden guest rootfs/volume/pager runtime not yet wired) |
+| vol_lock_write_unlock_us (200 x fcntl+pwrite) | 3.14 us/txn [3.08 .. 4.12] | 78.10 us/txn [51.96 .. 89.27] | 24.84x | — (rvisor-warden guest rootfs/volume/pager runtime not yet wired) |
+| vol_lock_write_fsync_us (50 x fcntl+pwrite+fdatasync) | 788.1 us/txn [779.4 .. 24233.0] | 1475.4 us/txn [1113.9 .. 3423.5] | 1.87x | — (rvisor-warden guest rootfs/volume/pager runtime not yet wired) |
+| vol_create_tree_ms (500 x 1 KiB across 20 dirs) | 43.02 ms [30.90 .. 51.90] | 255.64 ms [237.02 .. 334.58] | 5.94x | — (rvisor-warden guest rootfs/volume/pager runtime not yet wired) |
+| vol_seq_rw_mibs (4 MiB write + 4 MiB verified read) | 2301.7 MiB/s [2273.2 .. 2701.6] | 888.2 MiB/s [878.9 .. 954.0] | 2.59x slower | — (rvisor-warden guest rootfs/volume/pager runtime not yet wired) |
+| coldstart_cold_wall_ms (evicted cache, spawn+4 MiB+exit) | 4.15 ms [3.47 .. 4.73] | 77.40 ms [60.45 .. 100.41] | 18.66x | — (rvisor-warden guest rootfs/volume/pager runtime not yet wired) |
+| coldstart_cold_read_ms (evicted cache, in-guest 4 MiB read) | 2.945 ms [2.680 .. 2.954] | 5.454 ms [4.444 .. 8.230] | 1.85x | — (rvisor-warden guest rootfs/volume/pager runtime not yet wired) |
+| coldstart_warm_wall_ms (warm cache, spawn+4 MiB+exit) | 1.15 ms [1.07 .. 1.57] | 67.09 ms [50.73 .. 79.97] | 58.20x | — (rvisor-warden guest rootfs/volume/pager runtime not yet wired) |
+| coldstart_warm_read_ms (warm cache, in-guest 4 MiB read) | 0.554 ms [0.467 .. 0.570] | 4.090 ms [4.067 .. 4.400] | 7.39x | — (rvisor-warden guest rootfs/volume/pager runtime not yet wired) |
+ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 14.57s
+    Finished `release` profile [optimized] target(s) in 0.04s
+    Finished `release` profile [optimized] target(s) in 0.05s
+     Running tests/snapshot_runsc_bench.rs (target/release/build/rvisor-warden/325d35c2f1c3d229/out/snapshot_runsc_bench-325d35c2f1c3d229)
+running 1 test
+test bench_three_column_startup_and_live_snapshot_restore ... 
+=== rvisor-warden 3-Column Cold-Start & Live 16 MiB Snapshot/Restore Scoreboard ===
+trials=3  coldstart_working_set=4 MiB  snapshot_working_set=16 MiB (4096 pages)  delta_dirty=64 KiB (16 pages)
+runsc_version=runsc version release-20261123.2  runsc_platform=systrap  runsc_ckpt_mode=unshare -Urm (OCI create/start/checkpoint/restore)  kvm_available=true
+| Metric (3 trials: median (min..max)) | native Linux | runsc (systrap) | rvisor (Ptrace) | rvisor (KVM) |
+|---|---|---|---|---|
+| Cold start + 4 MiB init (subprocess) | 2.11 ms (1.88..2.33) | 57.99 ms (56.93..59.16) | 12.00 ms (11.53..12.32) | — |
+| Cold start + 4 MiB init (in-process warden) | — | — | 9.93 ms (9.44..11.49) | 21.38 ms (20.70..23.36) |
+| Live 16 MiB Full snapshot STW pause | — (native Linux has no built-in snapshot) | — (runsc checkpoint is synchronous STW; see total) | 2.19 ms (0.83..2.35) | 0.24 ms (0.24..0.32) |
+| Live 16 MiB Full snapshot total (STW+commit) | — (native Linux has no built-in snapshot) | 82.68 ms (69.09..91.94) | 29.59 ms (25.19..45.12) | 29.18 ms (21.79..62.22) |
+| Live 16 MiB Delta (64 KiB dirty) STW pause | — (native Linux has no built-in snapshot) | — (runsc has no incremental delta checkpoint) | 0.23 ms (0.23..0.26) | 0.04 ms (0.03..0.04) |
+| Live 16 MiB Delta (64 KiB dirty) total | — (native Linux has no built-in snapshot) | — (runsc has no incremental delta checkpoint) | 1.72 ms (1.24..1.84) | 2.36 ms (2.03..8.89) |
+| Lazy/bg restore (`--background=true --detach` cmd return) | — (native Linux has no built-in snapshot) | 117.61 ms (98.39..127.72) | — | — |
+| Lazy/bg restore (time to RESUMED) | — (native Linux has no built-in snapshot) | 113.67 ms (95.24..126.04) | 11.01 ms (7.04..13.51) | 14.00 ms (13.72..16.02) |
+| Lazy/bg restore (full 16 MiB verify) | — (native Linux has no built-in snapshot) | 114.03 ms (98.71..130.27) | 589.48 ms (516.77..659.87) | 284.00 ms (250.56..289.67) |
+| Warm/eager restore (preload / `--background=false --detach` cmd) | — (native Linux has no built-in snapshot) | 107.30 ms (74.95..141.84) | 25.17 ms (21.88..34.69) | 16.37 ms (10.97..17.95) |
+| Warm/eager restore (time to RESUMED) | — (native Linux has no built-in snapshot) | 98.79 ms (73.75..130.29) | 26.34 ms (22.76..35.63) | 17.02 ms (11.60..18.51) |
+| Warm/eager restore (full 16 MiB verify) | — (native Linux has no built-in snapshot) | 99.27 ms (77.08..135.10) | 397.10 ms (306.91..682.98) | 173.99 ms (166.89..184.73) |
+| RestoreMode::Clone via PagerClient (to RESUMED) | — (native Linux has no built-in snapshot) | — (runsc restore has no Clone epoch/RNG reseed) | 14.36 ms (10.71..61.66) | 8.97 ms (6.34..11.82) |
+| RestoreMode::Clone via PagerClient (16 MiB verify) | — (native Linux has no built-in snapshot) | — (runsc restore has no Clone epoch/RNG reseed) | 605.65 ms (223.26..643.29) | 181.43 ms (171.84..189.40) |
+runsc_details:  ckpt_total=16840437 B (checkpoint.img=46473 B, pages.img=16793600 B, pages_meta.img=364 B) fg_restore_exit0=149.88 ms (149.79..151.96)
+discard_zero_pages=true
+ptrace_capture (last trial): full_dirty_pages_scanned=4114 delta_dirty_pages_scanned=17 memfd_committed_kib before_full=16400 after_full=16400 after_delta=16404
+kvm_capture (last trial): full_dirty_pages_scanned=4114 delta_dirty_pages_scanned=17 memfd_committed_kib before_full=16400 after_full=16404 after_delta=16404
+ptrace_details: full_data=16789504 B full_idx=1677 B delta_data=69632 B delta_idx=1710 B delta_dirty_pages=17 delta_clean_reused=4097 cold_pages_faulted=4098 cold_blob_reads=67 cold_pager_resolves=67 cold_local_span_hits=2 warm_cache_hits=4098 warm_blob_reads=0
+kvm_details:    full_data=16789504 B full_idx=1677 B delta_data=69632 B delta_idx=1710 B delta_dirty_pages=17 delta_clean_reused=4097 cold_pages_faulted=4098 cold_blob_reads=67 cold_pager_resolves=67 cold_local_span_hits=2 warm_cache_hits=4098 warm_blob_reads=0
+ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 16.63s
+exit=0
+ 15:51:03 up 17:37,  1 user,  load average: 54.08, 94.97, 108.46
+=== STORAGE RUN 3 ===
+ 15:51:03 up 17:37,  1 user,  load average: 54.08, 94.97, 108.46
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.06s
+     Running `target/debug/xtask bench storage`
+    Finished `release` profile [optimized] target(s) in 0.08s
+    Finished `release` profile [optimized] target(s) in 0.06s
+     Running tests/storage_runsc_bench.rs (target/release/build/rvisor-image/52902efda3c3c7ff/out/storage_runsc_bench-52902efda3c3c7ff)
+running 1 test
+test bench_storage_runsc_3col ... === rvisor Storage Guest Workload 3-Column Benchmark (native | runsc | rvisor) ===
+host: linux/x86_64 (32 logical CPUs) | profile: release (full) | runs: 3
+workload binary: static ELF via `musl-gcc (-static)` (66712 bytes)
+RVIM fixture: image_id=390451696c79b539.. (215 inodes, 2 data blobs, payload=4194304 B, nested_files=200, ingest=16.25 ms, materialize=1757.67 ms)
+runsc: release-20261123.2 (platform=systrap)
+--- Raw Per-Run Measurements ---
+  [native run 1/3] rootfs(seq=5433.5MiB/s/0.736ms, rand=0.57us, walk=1.076ms, sw=49.82us, fsync=10736.2us) | vol(lock=2.90us, lock_fsync=865.7us, tree=43.35ms, seq_rw=2694.0MiB/s) | coldstart(cold=3.82ms[read=2.602ms], warm=4.84ms[read=0.591ms])
+  [runsc  run 1/3] rootfs(seq=1517.8MiB/s/2.635ms, rand=40.26us, walk=64.066ms, sw=480.58us, fsync=12290.5us) | vol(lock=146.18us, lock_fsync=758.7us, tree=341.16ms, seq_rw=834.7MiB/s) | coldstart(cold=169.24ms[read=6.577ms], warm=123.84ms[read=3.269ms])
+  [native run 2/3] rootfs(seq=7026.6MiB/s/0.569ms, rand=0.97us, walk=0.890ms, sw=81.75us, fsync=6666.9us) | vol(lock=4.51us, lock_fsync=649.6us, tree=46.20ms, seq_rw=2037.8MiB/s) | coldstart(cold=3.30ms[read=2.520ms], warm=1.16ms[read=0.501ms])
+  [runsc  run 2/3] rootfs(seq=530.3MiB/s/7.542ms, rand=44.76us, walk=52.940ms, sw=476.40us, fsync=5868.6us) | vol(lock=70.68us, lock_fsync=1141.7us, tree=308.04ms, seq_rw=526.4MiB/s) | coldstart(cold=214.08ms[read=15.073ms], warm=183.05ms[read=3.550ms])
+  [native run 3/3] rootfs(seq=9015.9MiB/s/0.444ms, rand=0.78us, walk=1.542ms, sw=83.57us, fsync=8317.7us) | vol(lock=2.53us, lock_fsync=1001.0us, tree=49.77ms, seq_rw=2441.7MiB/s) | coldstart(cold=6.57ms[read=2.473ms], warm=2.97ms[read=0.316ms])
+  [runsc  run 3/3] rootfs(seq=2164.6MiB/s/1.848ms, rand=26.08us, walk=47.797ms, sw=385.13us, fsync=7323.7us) | vol(lock=166.55us, lock_fsync=951.1us, tree=493.81ms, seq_rw=693.5MiB/s) | coldstart(cold=211.68ms[read=5.426ms], warm=193.43ms[read=2.388ms])
+--- 3-Column Comparison Table (median [min .. max] across 3 run(s)) ---
+| Workload / Metric | native Linux | runsc (release-20261123.2, --platform=systrap) | runsc / native | rvisor |
+|---|---|---|---|---|
+| rootfs_seq_read_mibs (4 MiB, 64 KiB chunks) | 7026.6 MiB/s [5433.5 .. 9015.9] | 1517.8 MiB/s [530.3 .. 2164.6] | 4.63x slower | — (rvisor-warden guest rootfs/volume/pager runtime not yet wired) |
+| rootfs_seq_read_ms (4 MiB total) | 0.569 ms [0.444 .. 0.736] | 2.635 ms [1.848 .. 7.542] | 4.63x | — (rvisor-warden guest rootfs/volume/pager runtime not yet wired) |
+| rootfs_rand_read_us (1000 x 4 KiB pread) | 0.78 us/op [0.57 .. 0.97] | 40.26 us/op [26.08 .. 44.76] | 51.93x | — (rvisor-warden guest rootfs/volume/pager runtime not yet wired) |
+| rootfs_walk_ms (200 nested files lstat) | 1.076 ms [0.890 .. 1.542] | 52.940 ms [47.797 .. 64.066] | 49.22x | — (rvisor-warden guest rootfs/volume/pager runtime not yet wired) |
+| rootfs_small_write_us (200 x 4 KiB create+write) | 81.75 us/file [49.82 .. 83.57] | 476.40 us/file [385.13 .. 480.58] | 5.83x | — (rvisor-warden guest rootfs/volume/pager runtime not yet wired) |
+| rootfs_small_fsync_us (50 x 4 KiB write+fsync) | 8317.7 us/file [6666.9 .. 10736.2] | 7323.7 us/file [5868.6 .. 12290.5] | 0.88x | — (rvisor-warden guest rootfs/volume/pager runtime not yet wired) |
+| vol_lock_write_unlock_us (200 x fcntl+pwrite) | 2.90 us/txn [2.53 .. 4.51] | 146.18 us/txn [70.68 .. 166.55] | 50.40x | — (rvisor-warden guest rootfs/volume/pager runtime not yet wired) |
+| vol_lock_write_fsync_us (50 x fcntl+pwrite+fdatasync) | 865.7 us/txn [649.6 .. 1001.0] | 951.1 us/txn [758.7 .. 1141.7] | 1.10x | — (rvisor-warden guest rootfs/volume/pager runtime not yet wired) |
+| vol_create_tree_ms (500 x 1 KiB across 20 dirs) | 46.20 ms [43.35 .. 49.77] | 341.16 ms [308.04 .. 493.81] | 7.38x | — (rvisor-warden guest rootfs/volume/pager runtime not yet wired) |
+| vol_seq_rw_mibs (4 MiB write + 4 MiB verified read) | 2441.7 MiB/s [2037.8 .. 2694.0] | 693.5 MiB/s [526.4 .. 834.7] | 3.52x slower | — (rvisor-warden guest rootfs/volume/pager runtime not yet wired) |
+| coldstart_cold_wall_ms (evicted cache, spawn+4 MiB+exit) | 3.82 ms [3.30 .. 6.57] | 211.68 ms [169.24 .. 214.08] | 55.42x | — (rvisor-warden guest rootfs/volume/pager runtime not yet wired) |
+| coldstart_cold_read_ms (evicted cache, in-guest 4 MiB read) | 2.520 ms [2.473 .. 2.602] | 6.577 ms [5.426 .. 15.073] | 2.61x | — (rvisor-warden guest rootfs/volume/pager runtime not yet wired) |
+| coldstart_warm_wall_ms (warm cache, spawn+4 MiB+exit) | 2.97 ms [1.16 .. 4.84] | 183.05 ms [123.84 .. 193.43] | 61.67x | — (rvisor-warden guest rootfs/volume/pager runtime not yet wired) |
+| coldstart_warm_read_ms (warm cache, in-guest 4 MiB read) | 0.501 ms [0.316 .. 0.591] | 3.269 ms [2.388 .. 3.550] | 6.53x | — (rvisor-warden guest rootfs/volume/pager runtime not yet wired) |
+ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 25.05s
+    Finished `release` profile [optimized] target(s) in 0.15s
+    Finished `release` profile [optimized] target(s) in 0.07s
+     Running tests/snapshot_runsc_bench.rs (target/release/build/rvisor-warden/325d35c2f1c3d229/out/snapshot_runsc_bench-325d35c2f1c3d229)
+running 1 test
+test bench_three_column_startup_and_live_snapshot_restore ... 
+=== rvisor-warden 3-Column Cold-Start & Live 16 MiB Snapshot/Restore Scoreboard ===
+trials=3  coldstart_working_set=4 MiB  snapshot_working_set=16 MiB (4096 pages)  delta_dirty=64 KiB (16 pages)
+runsc_version=runsc version release-20261123.2  runsc_platform=systrap  runsc_ckpt_mode=unshare -Urm (OCI create/start/checkpoint/restore)  kvm_available=true
+| Metric (3 trials: median (min..max)) | native Linux | runsc (systrap) | rvisor (Ptrace) | rvisor (KVM) |
+|---|---|---|---|---|
+| Cold start + 4 MiB init (subprocess) | 4.54 ms (3.32..5.94) | 152.13 ms (150.68..211.67) | 28.54 ms (16.37..38.64) | — |
+| Cold start + 4 MiB init (in-process warden) | — | — | 21.36 ms (15.18..26.38) | 28.95 ms (23.35..35.08) |
+| Live 16 MiB Full snapshot STW pause | — (native Linux has no built-in snapshot) | — (runsc checkpoint is synchronous STW; see total) | 1.59 ms (1.47..2.77) | 0.30 ms (0.24..0.32) |
+| Live 16 MiB Full snapshot total (STW+commit) | — (native Linux has no built-in snapshot) | 183.33 ms (25.39..394.15) | 91.66 ms (62.52..104.94) | 88.19 ms (31.12..206.89) |
+| Live 16 MiB Delta (64 KiB dirty) STW pause | — (native Linux has no built-in snapshot) | — (runsc has no incremental delta checkpoint) | 0.08 ms (0.06..0.09) | 0.04 ms (0.03..0.05) |
+| Live 16 MiB Delta (64 KiB dirty) total | — (native Linux has no built-in snapshot) | — (runsc has no incremental delta checkpoint) | 1.87 ms (1.44..6.63) | 1.64 ms (1.58..8.27) |
+| Lazy/bg restore (`--background=true --detach` cmd return) | — (native Linux has no built-in snapshot) | 129.18 ms (127.52..246.09) | — | — |
+| Lazy/bg restore (time to RESUMED) | — (native Linux has no built-in snapshot) | 121.52 ms (114.72..238.06) | 18.69 ms (14.12..34.08) | 34.18 ms (21.36..34.21) |
+| Lazy/bg restore (full 16 MiB verify) | — (native Linux has no built-in snapshot) | 127.80 ms (121.94..273.38) | 565.66 ms (412.05..883.79) | 593.99 ms (354.26..612.66) |
+| Warm/eager restore (preload / `--background=false --detach` cmd) | — (native Linux has no built-in snapshot) | 134.94 ms (77.46..168.18) | 57.12 ms (56.09..63.71) | 31.70 ms (28.76..42.84) |
+| Warm/eager restore (time to RESUMED) | — (native Linux has no built-in snapshot) | 133.81 ms (74.87..163.42) | 70.96 ms (60.96..75.54) | 32.58 ms (28.76..42.84) |
+| Warm/eager restore (full 16 MiB verify) | — (native Linux has no built-in snapshot) | 136.69 ms (78.08..183.36) | 416.93 ms (383.80..772.35) | 398.84 ms (292.57..650.51) |
+| RestoreMode::Clone via PagerClient (to RESUMED) | — (native Linux has no built-in snapshot) | — (runsc restore has no Clone epoch/RNG reseed) | 98.81 ms (40.95..103.25) | 24.75 ms (17.81..27.77) |
+| RestoreMode::Clone via PagerClient (16 MiB verify) | — (native Linux has no built-in snapshot) | — (runsc restore has no Clone epoch/RNG reseed) | 749.71 ms (508.75..1190.78) | 456.44 ms (408.43..605.59) |
+runsc_details:  ckpt_total=16840436 B (checkpoint.img=46472 B, pages.img=16793600 B, pages_meta.img=364 B) fg_restore_exit0=148.85 ms (82.37..767.98)
+discard_zero_pages=true
+ptrace_capture (last trial): full_dirty_pages_scanned=4114 delta_dirty_pages_scanned=17 memfd_committed_kib before_full=16400 after_full=16404 after_delta=16404
+kvm_capture (last trial): full_dirty_pages_scanned=4114 delta_dirty_pages_scanned=17 memfd_committed_kib before_full=16400 after_full=16404 after_delta=16404
+ptrace_details: full_data=16789504 B full_idx=1677 B delta_data=69632 B delta_idx=1710 B delta_dirty_pages=17 delta_clean_reused=4097 cold_pages_faulted=4098 cold_blob_reads=67 cold_pager_resolves=67 cold_local_span_hits=2 warm_cache_hits=4098 warm_blob_reads=0
+kvm_details:    full_data=16789504 B full_idx=1677 B delta_data=69632 B delta_idx=1710 B delta_dirty_pages=17 delta_clean_reused=4097 cold_pages_faulted=4098 cold_blob_reads=67 cold_pager_resolves=67 cold_local_span_hits=2 warm_cache_hits=4098 warm_blob_reads=0
+ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 24.11s
+exit=0
+ 15:51:52 up 17:37,  1 user,  load average: 85.15, 97.50, 108.63
+```
+
+</details>

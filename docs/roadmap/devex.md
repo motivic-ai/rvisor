@@ -76,9 +76,9 @@ Ordered to get a real x86-64 guest workload running and measured 3-column (`nati
 
 6. **Unify 3-column storage (#140) and network (#192) guest benchmarks into `rvisor-bench`** — **Size: medium**
    - **Network half: rows and command in PR #345; not done until the `rvisor` TCP cells are measured.** `cargo xtask bench runtime` has in-sandbox loopback TCP rows (64 B RTT, 16 MiB bulk) from the same probe binary under every column, and `cargo xtask bench net` runs `guest_tcp_3col`. The `rvisor` TCP cells stay empty (`socket` returns `ENOSYS`) until PR #265 gives `rvisor-warden --run` a `NetSubsystem`. Once it merges: rerun the 3 runs in `crates/rvisor-bench/BENCHMARKS.md` §0b, then add `tcp_rtt_us`/`tcp_bulk_mbps` to the CI scoreboard check if both arches measure them.
-   - **Storage half, goal:** Add `rvisor-bench storage` (rootfs/volume VFS & 16 MiB checkpoint/lazy-restore from PR #233/#236) emitting the standard 3-column `native | runsc | rvisor` table and `--save`/`--compare` JSON.
-   - **Touches:** `crates/rvisor-bench/{src/{main,runtime,storage}.rs,tests/scoreboards.rs,BENCHMARKS.md}`.
-   - **Depends on:** PR #265 (warden networking, for the `rvisor` TCP cells), PR #233/#236 (storage), and PR #215 (M2 VFS for rootfs storage benchmarks).
+   - **Storage half: done in the `bench storage` PR.** `cargo xtask bench storage` runs the storage swath's `storage_runsc_bench` (rvisor-image) and `snapshot_runsc_bench` (rvisor-warden) unchanged, with their documented release commands, each under a timeout. The 3-run check is in `crates/rvisor-bench/BENCHMARKS.md` §0c (all exit 0). The `rvisor` column of `storage_runsc_bench` is storage's to wire (warden rootfs/volume flags).
+   - **Touches:** `crates/xtask/src/main.rs`, `crates/rvisor-bench/{src/runtime.rs,tests/scoreboards.rs,BENCHMARKS.md}`.
+   - **Depends on:** PR #265 (warden networking, for the `rvisor` TCP cells).
    - **Done when:** `cargo xtask bench storage` exits 0, and the `rvisor` TCP cells are measured, with 3-run spreads recorded in `crates/rvisor-bench/BENCHMARKS.md`.
 
 7. **M2 SDK/CLI `exec` + PTY attach & `ubuntu-slim` / busybox E2E** — **Size: medium**
