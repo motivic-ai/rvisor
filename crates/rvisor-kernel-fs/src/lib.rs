@@ -121,7 +121,7 @@ pub use pipe::{
 };
 pub use procfs::{
     CurrentTgidFn, DEFAULT_PROC_VERSION, DEFAULT_PROCFS_MAX_CACHED_DENTRIES,
-    DefaultProcSystemStats, MAX_PROC_FD, ProcArch, ProcFs, ProcFsConfig, ProcLimits,
+    DefaultProcSystemStats, MAX_PROC_FD, ProcArch, ProcFs, ProcFsConfig, ProcLimits, ProcMemory,
     ProcMemorySnapshot, ProcMountsProvider, ProcProcessInfo, ProcProcessProvider,
     ProcProcessRegistry, ProcRlimit, ProcSystemStats, ProcTgidGuard, ProcVmaInfo,
     VfsMountsProvider, current_proc_tgid, enter_proc_tgid, with_proc_tgid,

@@ -3,7 +3,7 @@
 //! [`FsContextTable`], [`FileOpsRegistry`], [`AttrFileStore`], and [`MemFileStore`].
 
 use core::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_core::kind::{FileContent, FileDescription, FsContext, Mount, Task};
@@ -35,7 +35,7 @@ use crate::memfs::{DirectoryFileOps, MemFileStore, SymlinkFileOps};
 use crate::mount::{MountTable, PathHandle, PinnedPath};
 use crate::ops::{FileKind, FileOpContext, FileOps, FileOpsRegistry, ReadinessListener};
 use crate::pipe::{PIPE_END_READ, PIPE_END_WRITE, PipeStore};
-use crate::procfs::{ProcFs, ProcFsConfig, VfsMountsProvider};
+use crate::procfs::{ProcFs, ProcFsConfig, ProcMemory, VfsMountsProvider};
 use crate::pty::{
     DevPtsFs, PtyIoctl, PtyIoctlResult, PtyMasterFileOps, PtyRegistry, PtySlaveFileOps,
 };
@@ -61,6 +61,7 @@ pub struct Vfs {
     eventfds: Arc<EventFdStore>,
     ptys: Arc<PtyRegistry>,
     walk_stats: WalkStats,
+    proc_memory: RwLock<Option<Arc<dyn ProcMemory>>>,
 }
 
 impl Vfs {
@@ -129,6 +130,7 @@ impl Vfs {
             eventfds,
             ptys,
             walk_stats: WalkStats::default(),
+            proc_memory: RwLock::new(None),
         }))
     }
 
@@ -467,6 +469,16 @@ impl Vfs {
             MountFlags::EMPTY,
         )?;
         Ok(extentfs)
+    }
+
+    /// Install the live address-space view `/proc/<pid>/{maps,statm,status}` read.
+    pub fn set_proc_memory(&self, memory: Arc<dyn ProcMemory>) {
+        *self.proc_memory.write().unwrap() = Some(memory);
+    }
+
+    /// The installed [`ProcMemory`], if any.
+    pub fn proc_memory(&self) -> Option<Arc<dyn ProcMemory>> {
+        self.proc_memory.read().unwrap().clone()
     }
 
     /// Construct and mount a [`ProcFs`] (`/proc`) wired to this `Vfs`'s `TaskTables`,

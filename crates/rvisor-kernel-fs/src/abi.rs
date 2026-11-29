@@ -106,6 +106,7 @@ pub const O_NOCTTY: u32 = 0o000_0400;
 pub const O_TRUNC: u32 = 0o000_1000;
 pub const O_APPEND: u32 = 0o000_2000;
 pub const O_NONBLOCK: u32 = 0o000_4000;
+pub const O_LARGEFILE: u32 = 0o010_0000;
 pub const O_DIRECTORY: u32 = 0o020_0000;
 pub const O_NOFOLLOW: u32 = 0o040_0000;
 pub const O_CLOEXEC: u32 = 0o200_0000;

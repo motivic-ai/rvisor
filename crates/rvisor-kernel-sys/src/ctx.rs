@@ -13,10 +13,10 @@ use rvisor_kernel_abi::time::Timespec;
 use rvisor_kernel_arch::{AddressSpaceLayout, ArchKind};
 use rvisor_kernel_core::kind::{AddressSpace, FileContent, FsContext, Task, ThreadGroup};
 use rvisor_kernel_core::{Access, Platform};
-use rvisor_kernel_fs::{EpollEvent, FdTable, Vfs};
+use rvisor_kernel_fs::{EpollEvent, FdTable, ProcMemory, Vfs};
 use rvisor_kernel_mm::{
     FaultError, FaultResolution, Madvise, MappingFlags, MmError, MmManager, ResolvedGuestWord,
-    prot_from_abi,
+    VmaInfo, prot_from_abi,
 };
 use rvisor_kernel_net::sockabi::{LinuxSockAddr, decode_sockaddr, encode_sockaddr};
 use rvisor_kernel_net::vfs_seam::NetSubsystem;
@@ -181,6 +181,20 @@ pub trait GuestMm: Send + Sync {
     /// The ELF loader's view of this memory manager (for `execve`).
     fn elf_mm(&self) -> Option<&dyn crate::elf::ElfMm> {
         None
+    }
+
+    /// Current mappings of `as_handle` in address order (`/proc/<pid>/maps`).
+    fn list_vmas(&self, _as_handle: Handle<AddressSpace>) -> Result<Vec<VmaInfo>, MmError> {
+        Err(MmError::Unsupported)
+    }
+}
+
+/// [`ProcMemory`] over a [`GuestMm`], for [`Vfs::set_proc_memory`].
+pub struct GuestMmProcView(pub Arc<dyn GuestMm>);
+
+impl ProcMemory for GuestMmProcView {
+    fn vmas(&self, space: Handle<AddressSpace>) -> Vec<VmaInfo> {
+        self.0.list_vmas(space).unwrap_or_default()
     }
 }
 
@@ -369,6 +383,11 @@ impl<P: Platform> GuestMm for MmManager<P> {
     #[inline]
     fn elf_mm(&self) -> Option<&dyn crate::elf::ElfMm> {
         Some(self)
+    }
+
+    #[inline]
+    fn list_vmas(&self, as_handle: Handle<AddressSpace>) -> Result<Vec<VmaInfo>, MmError> {
+        MmManager::list_vmas(self, as_handle)
     }
 }
 

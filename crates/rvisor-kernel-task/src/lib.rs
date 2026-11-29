@@ -44,7 +44,9 @@
 //!   `SignalHandlers` locked at `LockLevel::ThreadGroupSignal` ->
 //!   `LockLevel::SignalHandlers` with `execve` copy/reset isolation.
 
+pub mod caps;
 pub mod clock;
+pub mod cputime;
 pub mod futex;
 pub mod process;
 pub mod regs;
@@ -56,10 +58,12 @@ pub mod tables;
 pub mod wait;
 pub mod wait_queue;
 
+pub use caps::{CAP_FULL_SET, CAP_LAST_CAP, CapSets, TaskCaps};
 pub use clock::{
     ClockId, ClockOffsets, ClockRebase, Deadline, SnapshotClocks, apply_signed_offset,
     timespec_to_nanos,
 };
+pub use cputime::{CpuTimes, GroupCpuTime, TaskCpuTime};
 pub use futex::{
     DEFAULT_FUTEX_BUCKETS, FUTEX_BITSET_MATCH_ANY, FUTEX_CLOCK_REALTIME, FUTEX_CMD_MASK,
     FUTEX_CMP_REQUEUE, FUTEX_OWNER_DIED, FUTEX_PRIVATE_FLAG, FUTEX_REQUEUE, FUTEX_TID_MASK,

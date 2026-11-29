@@ -27,6 +27,7 @@ use rvisor_kernel_table::{
     RegisteredThread, define_plain,
 };
 
+use crate::cputime::CpuTimes;
 use crate::regs::{TaskFpState, TaskGeneralRegs};
 use crate::signal::{PendingSignalQueue, is_valid_signal};
 use crate::tables::{SpawnedTask, TASK_FLAG_EXITING, TaskHandleSet, TaskTables};
@@ -321,6 +322,8 @@ pub struct ExitTaskResult {
 pub struct WaitChildResult {
     pub pid: u32,
     pub wstatus: i32,
+    /// CPU time of a reaped child and its reaped descendants (zero for other events).
+    pub cpu: CpuTimes,
 }
 
 /// Error or early-interrupt outcome returned by [`TaskTables::wait_for_child`].
@@ -406,6 +409,7 @@ impl TaskTables {
 
         let mut spawned = self.clone_thread(tg, blocked, thread, handles)?;
         self.set_comm(spawned.task, &self.comm(parent_task));
+        let _ = self.set_caps(spawned.task, self.caps(parent_task));
         *self.general_regs_mut(&mut spawned.owner) = child_regs;
         *self.fp_state_mut(&mut spawned.owner) = child_fp;
         {
@@ -475,6 +479,7 @@ impl TaskTables {
             options.handles,
         )?;
         self.set_comm(spawned.task, &self.comm(parent_task));
+        let _ = self.set_caps(spawned.task, self.caps(parent_task));
 
         *self.general_regs_mut(&mut spawned.owner) = child_regs;
         *self.fp_state_mut(&mut spawned.owner) = child_fp;
@@ -631,6 +636,7 @@ impl TaskTables {
 
                     let mut list = *tg_guard.read(&self.tg_tasks);
                     if self.task_tg_owner.owner_of(&self.tasks, task) == Some(tg) {
+                        self.retire_task_cpu(task, tg);
                         list.remove_container(
                             &mut tg_guard,
                             &self.task_tg_owner,
@@ -1277,6 +1283,7 @@ impl TaskTables {
                         result = FoundChild::EventOnly(WaitChildResult {
                             pid: child_lc.tgid,
                             wstatus: child_lc.wait_status,
+                            cpu: CpuTimes::default(),
                         });
                     } else {
                         // Mark reaped, unlink from parent, drain group signals under ProcessTree -> ThreadGroupSignal.
@@ -1331,6 +1338,7 @@ impl TaskTables {
                     result = FoundChild::EventOnly(WaitChildResult {
                         pid: child_lc.tgid,
                         wstatus: wstatus_stopped(child_lc.stop_signal),
+                        cpu: CpuTimes::default(),
                     });
                     break;
                 }
@@ -1347,6 +1355,7 @@ impl TaskTables {
                     result = FoundChild::EventOnly(WaitChildResult {
                         pid: child_lc.tgid,
                         wstatus: WSTATUS_CONTINUED,
+                        cpu: CpuTimes::default(),
                     });
                     break;
                 }
@@ -1388,10 +1397,12 @@ impl TaskTables {
                     let _ = self.dec_signal_handlers_ref_deferred(old_sh, thread, deferred);
                 }
                 self.remove_tgid_index(child_pid);
+                let cpu = self.reap_child_cpu(parent_tg, child_tg);
                 let _ = self.thread_groups.free(thread, child_tg);
                 Ok(Some(Some(WaitChildResult {
                     pid: child_pid,
                     wstatus,
+                    cpu,
                 })))
             }
             FoundChild::EventOnly(res) => Ok(Some(Some(res))),
