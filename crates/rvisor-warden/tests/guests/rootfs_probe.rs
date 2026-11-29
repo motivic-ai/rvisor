@@ -3,7 +3,9 @@
 //! `openat`/`read`/`write`/`close`, printing `key=value` lines on stdout.
 //! Exit codes: 0 ok, 10+n for step n failing. Args: `noroot` skips the root-file
 //! checks, `overlay` writes into the root, `stdin` echoes fd 0 until EOF, `hold`
-//! sleeps 30 s after the `/tmp` write.
+//! sleeps 30 s after the `/tmp` write. Before any of that: `redirect` puts
+//! `/dev/null` on fd 2 with `dup3`, `chdir` enters `/tmp`, and `idle` sleeps 30 s
+//! having touched no file.
 
 #![no_main]
 
@@ -16,6 +18,8 @@ mod nr {
     pub const CLOSE: i64 = 3;
     pub const OPENAT: i64 = 257;
     pub const NANOSLEEP: i64 = 35;
+    pub const CHDIR: i64 = 80;
+    pub const DUP3: i64 = 292;
 }
 #[cfg(target_arch = "aarch64")]
 mod nr {
@@ -24,6 +28,8 @@ mod nr {
     pub const CLOSE: i64 = 57;
     pub const OPENAT: i64 = 56;
     pub const NANOSLEEP: i64 = 101;
+    pub const CHDIR: i64 = 49;
+    pub const DUP3: i64 = 24;
 }
 
 const AT_FDCWD: i64 = -100;
@@ -91,7 +97,28 @@ fn report(key: &str, value: &[u8]) -> bool {
     write_all(1, &out)
 }
 
+fn hold() -> bool {
+    let ts = [30i64, 0];
+    let held = write_all(1, b"held\n");
+    sys(nr::NANOSLEEP, ts.as_ptr() as i64, 0, 0, 0);
+    held
+}
+
 fn run(args: &[&[u8]]) -> c_int {
+    if args.contains(&b"redirect".as_slice()) {
+        let fd = open("/dev/null", O_WRONLY);
+        if fd < 0 || sys(nr::DUP3, fd, 2, 0, 0) != 2 || sys(nr::CLOSE, fd, 0, 0, 0) != 0 {
+            return 70;
+        }
+    }
+    if args.contains(&b"chdir".as_slice()) && sys(nr::CHDIR, c"/tmp".as_ptr() as i64, 0, 0, 0) != 0
+    {
+        return 71;
+    }
+    if args.contains(&b"idle".as_slice()) {
+        return if hold() { 0 } else { 72 };
+    }
+
     let checks: [(&str, &str); 6] = [
         ("root", "/etc/hello.txt"),
         ("link", "/hello-link"),
@@ -120,12 +147,8 @@ fn run(args: &[&[u8]]) -> c_int {
         _ => return 21,
     }
 
-    if args.contains(&b"hold".as_slice()) {
-        let ts = [30i64, 0];
-        if !write_all(1, b"held\n") {
-            return 60;
-        }
-        sys(nr::NANOSLEEP, ts.as_ptr() as i64, 0, 0, 0);
+    if args.contains(&b"hold".as_slice()) && !hold() {
+        return 60;
     }
 
     if args.contains(&b"overlay".as_slice()) {
