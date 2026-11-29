@@ -2006,9 +2006,10 @@ impl Peer {
             orig_arg0: args[0],
             fp_restored: false,
             vfs: Some(&self.p.vfs),
-            fd_table: Some(&*self.p.fds),
+            fd_table: Some(&self.p.fds),
             fs_ctx: Some(self.p.fs_ctx),
             net: None,
+            kernel: None,
         };
         let args = SyscallArgs { args };
         match self.p.arch {
