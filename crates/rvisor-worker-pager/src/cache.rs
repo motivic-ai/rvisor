@@ -153,6 +153,20 @@ impl<S: BlobStore> BlobStore for PlainBlobStore<S> {
 
 impl<S: BlobStore> PagerBlobStore for PlainBlobStore<S> {}
 
+impl<T: PagerBlobStore + ?Sized> PagerBlobStore for Arc<T> {
+    fn get_leaf_manifest_sidecar(&self, id: &BlobId) -> Result<Option<LeafManifest>, BlobError> {
+        (**self).get_leaf_manifest_sidecar(id)
+    }
+
+    fn put_leaf_manifest_sidecar(
+        &self,
+        id: &BlobId,
+        manifest: &LeafManifest,
+    ) -> Result<(), BlobError> {
+        (**self).put_leaf_manifest_sidecar(id, manifest)
+    }
+}
+
 /// Cryptographic range verification strategy used by [`PagerCache`].
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
 pub enum VerifyMode {
