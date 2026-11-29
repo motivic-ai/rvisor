@@ -3372,11 +3372,7 @@ fn systrap_arm64_forged_mm_ack_never_completes_or_misassociates_a_map() {
     fs::create_dir_all(&dir).expect("tmp dir");
     let path = dir.join("src.bin");
     fs::write(&path, vec![0x11u8; PAGE_SIZE as usize]).expect("write src");
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&path)
-        .expect("open src");
+    let file = File::open(&path).expect("open src");
 
     let host = LinuxHost::new();
     let file_region = RegionId(host.register_readonly_file(file).expect("register file"));

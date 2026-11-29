@@ -937,6 +937,7 @@ dependencies = [
 name = "rvisor"
 version = "0.1.0"
 dependencies = [
+ "rvisor-blob",
  "rvisor-protocol",
  "rvisor-sdk",
  "signal-hook",
@@ -966,6 +967,7 @@ name = "rvisor-conformance"
 version = "0.1.0"
 dependencies = [
  "rvisor-blob",
+ "rvisor-kernel-sys",
  "rvisor-protocol",
 ]
 
@@ -1016,8 +1018,10 @@ name = "rvisor-infra-data"
 version = "0.1.0"
 dependencies = [
  "rvisor-blob",
+ "rvisor-infra-log",
  "rvisor-lease",
  "rvisor-protocol",
+ "rvisor-rpc",
 ]
 
 [[package]]
@@ -1033,7 +1037,17 @@ dependencies = [
  "rustls",
  "rustls-pki-types",
  "rvisor-infra-log",
+ "rvisor-kernel-abi",
+ "rvisor-kernel-arch",
+ "rvisor-kernel-core",
+ "rvisor-kernel-frames",
+ "rvisor-kernel-fs",
+ "rvisor-kernel-mm",
  "rvisor-kernel-net",
+ "rvisor-kernel-platform",
+ "rvisor-kernel-sys",
+ "rvisor-kernel-table",
+ "rvisor-kernel-task",
  "rvisor-protocol",
  "rvisor-ring",
  "rvisor-worker-switch",
@@ -1251,6 +1265,7 @@ dependencies = [
  "rvisor-protocol",
  "rvisor-warden-control",
  "rvisor-warden-snapshot",
+ "rvisor-worker",
  "rvisor-worker-pager",
  "signal-hook",
 ]
@@ -1286,6 +1301,7 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "rvisor-protocol",
+ "rvisor-warden-gpu",
 ]
 
 [[package]]
@@ -1361,6 +1377,8 @@ dependencies = [
 name = "rvisor-worker-switch"
 version = "0.1.0"
 dependencies = [
+ "mio",
+ "ring",
  "rvisor-protocol",
  "rvisor-ring",
  "socket2",
