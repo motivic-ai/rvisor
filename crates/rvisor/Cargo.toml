@@ -19,5 +19,9 @@ signal-hook = { workspace = true }
 [target.'cfg(unix)'.dev-dependencies]
 rustix = { workspace = true, features = ["process", "pty"] }
 
+[[bench]]
+name = "shell_echo"
+harness = false
+
 [lints]
 workspace = true
