@@ -42,6 +42,7 @@ use rvisor_kernel_core::{
     SignalInfo, VcpuConfig, VcpuId,
 };
 
+use crate::common::errno_to_platform;
 use crate::host::BackingRegistry;
 use crate::sys;
 
@@ -233,7 +234,7 @@ fn init_stub_page() -> Result<StubPage, i32> {
     // and `start_sym..end_sym` is our static stub machine code in `.text`.
     unsafe {
         core::ptr::copy_nonoverlapping(start_sym as *const u8, stub_addr as *mut u8, stub_len);
-        flush_icache_range(stub_addr, stub_len);
+        crate::common::flush_icache_range_aarch64(stub_addr, stub_len);
         if let Err(e) = sys::mprotect(stub_addr, map_len, (PROT_READ | PROT_EXEC) as usize) {
             let _ = sys::munmap(stub_addr, map_len);
             return Err(e);
@@ -245,42 +246,6 @@ fn init_stub_page() -> Result<StubPage, i32> {
         len: map_len,
         syscall_pc: stub_addr + syscall_off,
     })
-}
-
-/// Clean D-cache to PoU and invalidate I-cache for `[start, start + len)` on AArch64.
-///
-/// # Safety
-/// `[start, start + len)` must be mapped readable in the current address space.
-unsafe fn flush_icache_range(start: usize, len: usize) {
-    let ctr: u64;
-    unsafe {
-        asm!("mrs {ctr}, ctr_el0", ctr = out(reg) ctr, options(nomem, nostack, preserves_flags));
-    }
-    let dline = 4usize << ((ctr >> 16) & 0xf);
-    let iline = 4usize << (ctr & 0xf);
-    let end = start + len;
-
-    let mut addr = start & !(dline - 1);
-    while addr < end {
-        unsafe {
-            asm!("dc cvau, {a}", a = in(reg) addr, options(nostack, preserves_flags));
-        }
-        addr += dline;
-    }
-    unsafe {
-        asm!("dsb ish", options(nostack, preserves_flags));
-    }
-
-    let mut addr = start & !(iline - 1);
-    while addr < end {
-        unsafe {
-            asm!("ic ivau, {a}", a = in(reg) addr, options(nostack, preserves_flags));
-        }
-        addr += iline;
-    }
-    unsafe {
-        asm!("dsb ish", "isb", options(nostack, preserves_flags));
-    }
 }
 
 /// Raw `clone(2)` that jumps directly to `stub_addr` in the child without
@@ -577,14 +542,6 @@ fn platform_err_to_errno(err: PlatformError) -> i32 {
         PlatformError::OutOfMemory => Errno::ENOMEM.raw(),
         PlatformError::InvalidArgument | PlatformError::InvalidAddress => Errno::EINVAL.raw(),
         PlatformError::Unsupported => Errno::EOPNOTSUPP.raw(),
-    }
-}
-
-fn errno_to_platform(errno: i32) -> PlatformError {
-    if errno == Errno::ENOMEM.raw() {
-        PlatformError::OutOfMemory
-    } else {
-        PlatformError::Backend(errno)
     }
 }
 

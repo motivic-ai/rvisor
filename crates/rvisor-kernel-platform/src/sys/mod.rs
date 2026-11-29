@@ -39,11 +39,15 @@ pub const CLONE_CHILD_CLEARTID: usize = 0x0020_0000;
 pub const CLONE_CHILD_SETTID: usize = 0x0100_0000;
 
 pub const FUTEX_WAIT: usize = 0;
+pub const FUTEX_WAKE: usize = 1;
 pub const FUTEX_PRIVATE_FLAG: usize = 128;
 pub const FUTEX_WAIT_PRIVATE: usize = FUTEX_WAIT | FUTEX_PRIVATE_FLAG;
-pub const FUTEX_WAKE_PRIVATE: usize = 1 | FUTEX_PRIVATE_FLAG;
+pub const FUTEX_WAKE_PRIVATE: usize = FUTEX_WAKE | FUTEX_PRIVATE_FLAG;
 
 pub const PR_SET_PDEATHSIG: usize = 1;
+pub const PR_SET_SECCOMP: usize = 22;
+pub const PR_SET_NO_NEW_PRIVS: usize = 38;
+pub const SECCOMP_MODE_FILTER: usize = 2;
 
 pub const PTRACE_CONT: usize = 7;
 pub const PTRACE_ATTACH: usize = 16;
@@ -204,7 +208,8 @@ pub fn read(fd: i32, buf: &mut [u8]) -> Result<usize, i32> {
     }
 }
 
-/// Wait on a futex word using `FUTEX_WAIT` (shared bucket, required for `CLONE_CHILD_CLEARTID`).
+/// Wait on a futex word using `FUTEX_WAIT` (shared bucket, required for
+/// `CLONE_CHILD_CLEARTID` and cross-process `MAP_SHARED` synchronization).
 #[inline]
 pub fn futex_wait(word: &core::sync::atomic::AtomicU32, expected: u32) {
     // SAFETY: `word` is an aligned 4-byte atomic; NULL timeout means wait indefinitely.
@@ -214,6 +219,46 @@ pub fn futex_wait(word: &core::sync::atomic::AtomicU32, expected: u32) {
             (word as *const core::sync::atomic::AtomicU32) as usize,
             FUTEX_WAIT,
             expected as usize,
+            0,
+            0,
+            0,
+        )
+    };
+}
+
+/// Wait on a shared-bucket futex word using `FUTEX_WAIT` with a relative timeout.
+#[inline]
+pub fn futex_wait_timeout(
+    word: &core::sync::atomic::AtomicU32,
+    expected: u32,
+    timeout: &Timespec,
+) -> Result<(), i32> {
+    // SAFETY: `word` is an aligned 4-byte atomic and `timeout` is a valid `Timespec`.
+    decode_ret(unsafe {
+        syscall6(
+            SYS_FUTEX,
+            (word as *const core::sync::atomic::AtomicU32) as usize,
+            FUTEX_WAIT,
+            expected as usize,
+            (timeout as *const Timespec) as usize,
+            0,
+            0,
+        )
+    })
+    .map(|_| ())
+}
+
+/// Wake up to `count` waiters on a shared-bucket futex word using `FUTEX_WAKE`
+/// (required for cross-process `MAP_SHARED` synchronization).
+#[inline]
+pub fn futex_wake(word: &core::sync::atomic::AtomicU32, count: u32) {
+    // SAFETY: `word` is an aligned 4-byte atomic.
+    let _ = unsafe {
+        syscall6(
+            SYS_FUTEX,
+            (word as *const core::sync::atomic::AtomicU32) as usize,
+            FUTEX_WAKE,
+            count as usize,
             0,
             0,
             0,
