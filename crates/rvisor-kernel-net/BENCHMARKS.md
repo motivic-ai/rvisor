@@ -1,6 +1,137 @@
-# `rvisor-kernel-net` Benchmarks — Package T1 Stack Evaluation
+# `rvisor-kernel-net` Benchmarks (Consolidated Index: Packages T1, T2 & T8, T3 & T4, T9)
 
-This file records the reproducible empirical benchmarks used to decide the TCP/IP network stack architecture for `rvisor-kernel-net` (Package T1). Analysis, feature-coverage tables, and the Package T2 architectural design live in [docs/t1-stack-evaluation.md](docs/t1-stack-evaluation.md).
+This file is the consolidated benchmark index for all four `rvisor-kernel-net` packages. All measurements below were run 3 times back-to-back in optimized release/bench builds on `Linux 6.18.58.1-microsoft-standard-WSL2 x86_64` (`AMD Ryzen 9 9950X3D 16-Core Processor`, 16 cores / 32 threads, 78 GiB RAM, `rustc 1.100.0`). Every headline number links directly to its full provenance, methodology, and verbatim 3-run raw logs.
+
+> **End-to-end 3-crate M6 dataplane benchmarks** (`NetStack` <-> `SharedMemNicPort` (`rvisor-ring`) <-> `Switch` <-> `EdgeRouter`) live in [`crates/rvisor-worker-switch/BENCHMARKS.md`](../rvisor-worker-switch/BENCHMARKS.md) (`cargo bench -p rvisor-worker-switch --bench m6_e2e_bench`).
+
+## Executive Index
+
+| Package | Scope | Benchmark Command | Kernel / Runs | Commit | Full Report & Raw Logs |
+|---|---|---|---|---|---|
+| **T1** | Stack evaluation (`smoltcp` vs `netstack3-core` vs custom columnar prototype) | `cd crates/rvisor-kernel-net/eval/t1-bench && cargo run --release --quiet` | Linux 6.18.58 (3x) | `f663b51` | [Below](#package-t1-stack-evaluation) & [docs/t1-stack-evaluation.md](docs/t1-stack-evaluation.md) |
+| **T2 & T8** | Production columnar TCP/IP, 4 KiB CoW extents, 32-shard scaling, egress NAT, snapshots, M8 schema upgrades | `cargo bench -p rvisor-kernel-net --bench t2_tcp_bench --quiet` | Linux 6.18.58 (3x) | `5135329` | [docs/t2-t8-benchmarks.md](docs/t2-t8-benchmarks.md) |
+| **T9** | Production TLS 1.3 warden/worker split (`ring 0.17`, remote signer, record layer, lazy vs eager restore) | `cargo bench -p rvisor-kernel-net --bench tls_split` | Linux 6.18.58 (3x) | `3c274f3` | [docs/t9-production-benchmarks.md](docs/t9-production-benchmarks.md) (design eval on Linux 6.6.87: [docs/t9-tls-split-evaluation.md](docs/t9-tls-split-evaluation.md)) |
+| **T3 & T4** | `AF_UNIX` stream throughput, 10,000-socket cycle-collector GC pause, `NETLINK_ROUTE` dump latency | `cargo test -p rvisor-kernel-net --release --test acceptance_t3_t4 bench_t3_t4 -- --nocapture` | Linux 6.18.58 (3x, re-measured from `7a9e433`) | `b9cd313` | [Below](#packages-t3--t4-af_unix-gc--netlink_route-benchmarks) |
+
+---
+
+## Headline Summary Across All Four Packages
+
+### Package T1 — Stack Selection Decision (Linux 6.18.58, 3-Run Median `[min–max]`)
+
+| Metric | Custom Table Prototype | `smoltcp 0.14` (32 shards) | `netstack3-core 0.1` (32 shards) |
+|---|---:|---:|---:|
+| 50k conns incremental snapshot pause (1% dirty, p50 / p99) | **0.112 ms / 0.367 ms** | 3.375 ms / 42.694 ms (1 KiB queued, lower bound) | 4.014 ms / 10.060 ms (walk lower bound) |
+| 50k conns RSS delta | **52.7 MiB** (256 KiB lazy) | 431.7 MiB (4 KiB buf) | 3,421.0 MiB (4 KiB buf) |
+| 1,024-flow 16T / 32T multi-core scaling | **25.84 Mpps (257.3 Gbps)** / 25.14 Mpps | 10.23 Mpps / 10.70 Mpps | 7.07 Mpps / 9.42 Mpps |
+| Single-flow 64 B RTT (offloaded csum, p50) | **0.26 us** | 0.41 us | 5.15 us (software) |
+| 4 KiB CoW extent snapshot (1 MiB buf, 256 conns) | **1.026 ms** (43x faster than occupied copy) | — | — |
+
+Full T1 provenance, all Kill Criteria tables, and verbatim 3-run logs are preserved untouched in [Package T1 Stack Evaluation](#package-t1-stack-evaluation) below.
+
+### Packages T2 & T8 — Production Columnar TCP/IP, Egress NAT, Snapshots & M8 Upgrades (Linux 6.18.58, 3-Run Median `[min–max]`)
+
+Source: [docs/t2-t8-benchmarks.md](docs/t2-t8-benchmarks.md) (`cargo bench -p rvisor-kernel-net --bench t2_tcp_bench --quiet` at `5135329`).
+
+| Benchmark | Workload | Median | Min–Max Spread |
+|---|---|---:|---:|
+| Single-flow 64 KiB GSO bulk (Offloaded / Software csum) | 64 MiB TCP transfer, 256 KiB bufs | **119.83 Gbps** / **83.34 Gbps** | `98.88–160.32` / `76.04–95.14 Gbps` |
+| Single-flow 1,500 B bulk (Offloaded / Software csum) | 64 MiB TCP transfer, 256 KiB bufs | **57.73 Gbps** / **39.62 Gbps** | `52.81–61.58` / `39.50–40.09 Gbps` |
+| Single-flow 64 B ping-pong RTT (Offloaded / Software) | 5,000 rounds | **0.482 us** / **0.644 us** (p50) | `0.473–0.482` / `0.634–0.663 us` |
+| Multi-core sharded scaling (1,024 flows, 32 shards, 32T) | 6.4M x 1,200 B wire frames | **116.05 Mpps (1,151.2 Gbps)** (**16.93x** vs 1T) | `114.14–116.16 Mpps` (`16.89–17.42x`) |
+| 50,000-conn incremental snapshot pause (1% / 10% / 100% dirty) | Isolated child process, 256 KiB lazy cap/dir | **0.221 / 0.230 / 1.193 ms** p50 (**67.60 MiB** RSS) | `0.216–0.223` / `0.223–0.232` / `1.171–1.199 ms` |
+| Egress port-block NAT (bidirectional Out+In, 1,500 B TCP) | RFC 1624 incremental csum (Sw / TX-offload) | **30.93 Mpps (371.15 Gbps)** / **33.17 Mpps (398.03 Gbps)** | `30.90–31.50` / `32.74–33.32 Mpps` |
+| M8 schema upgrades (50,000 conns: `V1->V2` / `V2->V3` / Rollback) | In-place columnar transitions | **17.72 us** / **0.407 ms** / **0.56 us** | `8.78–25.13 us` / `0.321–0.478 ms` / `0.41–0.61 us` |
+
+### Package T9 — Production TLS 1.3 Warden/Worker Split (Linux 6.18.58, 3-Run Median `[min–max]`)
+
+Source: [docs/t9-production-benchmarks.md](docs/t9-production-benchmarks.md) (`cargo bench -p rvisor-kernel-net --bench tls_split` at `3c274f3`, `ring 0.17.14`). Preliminary Option A1/A2/B architecture evaluation ran on Linux `6.6.87.2-microsoft-standard-WSL2` ([docs/t9-tls-split-evaluation.md](docs/t9-tls-split-evaluation.md)).
+
+| Benchmark | Workload | Median | Min–Max Spread |
+|---|---|---:|---:|
+| Remote worker signing (`CertificateVerify`, in-proc / UDS IPC) | Ed25519 (1,000 iters) | **79.8 us** / **163.3 us** p50 | `64.8–99.7` / `139.6–188.9 us` |
+| Remote worker signing (`CertificateVerify`, in-proc / UDS IPC) | ECDSA P-256 (1,000 iters) | **70.1 us** / **149.9 us** p50 | `63.7–93.3` / `145.2–159.8 us` |
+| `Tls13RecordLayer` (`TLS_AES_128_GCM_SHA256`, 16 KiB rec, 1C) | 256 MiB Enc / 64 MiB Dec | **99.15 Gbps** Enc / **102.58 Gbps** Dec | `94.10–99.36` / `98.42–103.44 Gbps` |
+| `Tls13RecordLayer` (`TLS_AES_256_GCM_SHA384`, 16 KiB rec, 1C) | 256 MiB Enc / 64 MiB Dec | **87.81 Gbps** Enc / **97.89 Gbps** Dec | `85.28–88.70` / `89.85–103.87 Gbps` |
+| `Tls13RecordLayer` (`TLS_CHACHA20_POLY1305_SHA256`, 16 KiB rec, 1C) | 256 MiB Enc / 64 MiB Dec | **25.71 Gbps** Enc / **26.15 Gbps** Dec | `25.66–26.05` / `25.64–26.90 Gbps` |
+| `TlsConnTable` transient serialize (10,000 conns, 120 B / 216 B) | Plain-data rows | **0.431 ms** / **0.789 ms** | `0.418–0.615` / `0.740–1.088 ms` |
+| `TlsConnTable` durable secret strip + serialize (10,000 conns, 120 B) | Zeroed `Reset` rows | **0.429 ms** (`42.9 ns/conn`) | `0.402–0.652 ms` |
+| `TlsConnTable` transient restore (10,000 conns, LAZY vs EAGER) | Compact 120 B row | **0.928 ms** (LAZY) vs 13.942 ms (EAGER, **15.0x** faster) | `0.922–1.279` vs `13.794–14.767 ms` |
+
+### Packages T3 & T4 — `AF_UNIX`, GC & `NETLINK_ROUTE` Benchmarks
+
+Originally implemented at commit `7a9e433` (`tests/acceptance_t3_t4.rs`); re-measured 3 times back-to-back on `Linux 6.18.58.1-microsoft-standard-WSL2 x86_64` at commit `b9cd313` for uniform kernel provenance alongside T1, T2 & T8, and T9:
+
+- **Command (3 back-to-back runs):**
+  ```bash
+  cargo test -p rvisor-kernel-net --release --test acceptance_t3_t4 bench_t3_t4 -- --nocapture
+  ```
+- **Toolchain & profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0 (3acc79c0c 2026-11-05)`, `--release` (`opt-level = 3`)
+- **Machine & OS:** `Linux 6.18.58.1-microsoft-standard-WSL2 x86_64`, `AMD Ryzen 9 9950X3D 16-Core Processor` (16 cores / 32 threads), 78 GiB RAM
+
+| Benchmark | Workload | Median | Min–Max Spread |
+|---|---|---:|---:|
+| `AF_UNIX` `SOCK_STREAM` throughput | 32 MiB in 64 KiB chunks | **52,494.7 MiB/s** (`0.61 ms`) | `51,577.5–53,229.5 MiB/s` (`0.60–0.62 ms`) |
+| Cycle-collector GC pause (`Hazard O:D11.4` safe) | 10,000 sockets (8,000 live + 2,000 in 1,000 2-node cycles) | **0.510 ms** (`509 us`) | `0.491–0.542 ms` (`491–541 us`) |
+| `NETLINK_ROUTE` dump latency (`RTM_GETLINK`/`ADDR`/`ROUTE`) | 2,000 triple-dump sets (6,000 dumps) | **0.23 us/dump** (`0.69 us` per 3-dump set) | `0.22–0.24 us/dump` (`0.67–0.73 us` per 3-dump set) |
+
+<details>
+<summary>Packages T3 & T4 raw output (3 back-to-back runs at <code>b9cd313</code> on Linux 6.18.58)</summary>
+
+```text
+=== RUN 1 ===
+    Finished `release` profile [optimized] target(s) in 0.01s
+     Running tests/acceptance_t3_t4.rs (target/release/build/rvisor-kernel-net/5f5b25d66a3595c5/out/acceptance_t3_t4-5f5b25d66a3595c5)
+
+running 1 test
+
+=== T3/T4 Measured Benchmarks ===
+Unix SOCK_STREAM throughput (32 MiB, 64 KiB chunks): 53229.5 MiB/s (0.60 ms)
+10,000-socket GC pause (8k live + 2k cycles):        0.510 ms (509 us)
+Netlink dump latency (avg per GETLINK/ADDR/ROUTE):   0.24 us/dump (0.73 us per 3-dump set)
+
+test bench_t3_t4_throughput_gc_pause_and_netlink_dump_latency ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 12 filtered out; finished in 0.01s
+
+=== RUN 2 ===
+    Finished `release` profile [optimized] target(s) in 0.01s
+     Running tests/acceptance_t3_t4.rs (target/release/build/rvisor-kernel-net/5f5b25d66a3595c5/out/acceptance_t3_t4-5f5b25d66a3595c5)
+
+running 1 test
+
+=== T3/T4 Measured Benchmarks ===
+Unix SOCK_STREAM throughput (32 MiB, 64 KiB chunks): 52494.7 MiB/s (0.61 ms)
+10,000-socket GC pause (8k live + 2k cycles):        0.491 ms (491 us)
+Netlink dump latency (avg per GETLINK/ADDR/ROUTE):   0.22 us/dump (0.67 us per 3-dump set)
+
+test bench_t3_t4_throughput_gc_pause_and_netlink_dump_latency ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 12 filtered out; finished in 0.01s
+
+=== RUN 3 ===
+    Finished `release` profile [optimized] target(s) in 0.01s
+     Running tests/acceptance_t3_t4.rs (target/release/build/rvisor-kernel-net/5f5b25d66a3595c5/out/acceptance_t3_t4-5f5b25d66a3595c5)
+
+running 1 test
+
+=== T3/T4 Measured Benchmarks ===
+Unix SOCK_STREAM throughput (32 MiB, 64 KiB chunks): 51577.5 MiB/s (0.62 ms)
+10,000-socket GC pause (8k live + 2k cycles):        0.542 ms (541 us)
+Netlink dump latency (avg per GETLINK/ADDR/ROUTE):   0.23 us/dump (0.69 us per 3-dump set)
+
+test bench_t3_t4_throughput_gc_pause_and_netlink_dump_latency ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 12 filtered out; finished in 0.01s
+```
+
+</details>
+
+---
+
+## Package T1 Stack Evaluation
+
+This section records the reproducible empirical benchmarks used to decide the TCP/IP network stack architecture for `rvisor-kernel-net` (Package T1). Analysis, feature-coverage tables, and the Package T2 architectural design live in [docs/t1-stack-evaluation.md](docs/t1-stack-evaluation.md).
 
 ## Benchmark Provenance
 
