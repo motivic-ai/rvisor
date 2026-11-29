@@ -45,12 +45,23 @@
 //!        allows ONLY `{rt_sigreturn, futex, rt_sigtimedwait, exit_group}`, else
 //!        `SECCOMP_RET_KILL_PROCESS`.
 //!      - Outside that exact window (including guest code, TBI0 tagged PCs such as
-//!        `0x0100_0000_0040_0000`, bootstrap code, and MM code): routes
-//!        `args[0]_lo == -514 (0xFFFF_FDFE) || args[0]_lo == -516 (0xFFFF_FDFC)`
-//!        to `SECCOMP_RET_USER_NOTIF` so a single background `NotifWatcher`
-//!        thread recovers the exact arbitrary 64-bit `x0` and `svc_pc + 4`
-//!        before Linux arm64 `do_signal()` can clobber `-514`/`-516` to `-EINTR`;
-//!        every other guest `svc #0` takes the fast `SECCOMP_RET_TRAP` path.
+//!        `0x0100_0000_0040_0000`, bootstrap code, and MM code):
+//!        - Normal guest `svc #0` takes the fast `SECCOMP_RET_TRAP` path.
+//!        - Sign-extended and zero-extended `-514` (`-ERESTARTNOHAND`) and `-516`
+//!          (`-ERESTART_RESTARTBLOCK`), i.e. `args[0]_hi in {0, 0xFFFF_FFFF}`, stay
+//!          on the fast `SECCOMP_RET_TRAP | tag` path (decoded from `siginfo.si_errno`
+//!          so warden restores exact `x0` after Linux arm64 `do_signal()` clobbers
+//!          it to `-EINTR`). Because `seccomp_run_filters()` picks the minimum action
+//!          across stacked filters (`TRAP 0x0003_0000 < ERRNO 0x0005_0000 < USER_NOTIF
+//!          0x7FC0_0000`), `SECCOMP_RET_TRAP | tag` also beats outer container
+//!          `SECCOMP_RET_ERRNO` filters (Docker default / Kubernetes `RuntimeDefault`).
+//!        - ONLY non-trivial upper 32 bits (`args[0]_hi != 0 && args[0]_hi != 0xFFFF_FFFF`,
+//!          such as `0x0000_7EFD_FFFF_FDFC`) route to `SECCOMP_RET_USER_NOTIF`, where
+//!          the single background `NotifWatcher` thread recovers the exact arbitrary
+//!          64-bit `x0` and `svc_pc + 4`. Under an outer container `SECCOMP_RET_ERRNO`
+//!          profile, the outer filter can preempt `USER_NOTIF` only if a guest invokes
+//!          a container-blocked syscall number with both `args[0]_lo in {-514, -516}`
+//!          and a non-trivial `args[0]_hi`.
 //! - Asynchronous kicks use `KICK_SIG = 64` (`SIGRTMAX`), strictly above every
 //!   synchronous trap signal (`SIGILL=4 .. SIGSYS=31`), with `SA_RESTART` on
 //!   both `SIGSYS` and `KICK_SIG`. `.Lst_arm64_cmd_drain_kick_loop` drains all
@@ -338,6 +349,17 @@ const SECCOMP_DATA_ARCH: u32 = 4;
 const SECCOMP_DATA_IP_LO: u32 = 8;
 const SECCOMP_DATA_IP_HI: u32 = 12;
 const SECCOMP_DATA_ARGS0_LO: u32 = 16;
+const SECCOMP_DATA_ARGS0_HI: u32 = 20;
+
+/// `SECCOMP_RET_TRAP | tag` codes delivered in `siginfo.si_errno` for sign-extended
+/// and zero-extended `-514` (`-ERESTARTNOHAND`) / `-516` (`-ERESTART_RESTARTBLOCK`).
+/// Keeping these on `SECCOMP_RET_TRAP` preserves the fast path AND beats outer
+/// container `SECCOMP_RET_ERRNO` filters (`0x0003_0000 < 0x0005_0000`).
+const TRAP_DATA_NORMAL: u32 = 0;
+const TRAP_DATA_NEG_514: u32 = 1;
+const TRAP_DATA_ZERO_514: u32 = 2;
+const TRAP_DATA_NEG_516: u32 = 3;
+const TRAP_DATA_ZERO_516: u32 = 4;
 
 // Linux arm64 `SECCOMP_IOCTL_NOTIF_*` ioctl request numbers (verified against linux/seccomp.h).
 const SECCOMP_IOCTL_NOTIF_RECV: usize = 0xC050_2100;
@@ -352,6 +374,7 @@ const EPOLLERR: u32 = 0x008;
 const EPOLLHUP: u32 = 0x010;
 const EFD_CLOEXEC: usize = 0x8_0000;
 const EFD_NONBLOCK: usize = 0x800;
+const NOTIF_TOKEN_NONE: u64 = 0;
 const NOTIF_SHUTDOWN_TOKEN: u64 = u64::MAX;
 
 const MAX_BPF_INSNS: usize = 32;
@@ -526,7 +549,9 @@ struct ShmControl {
     sig_arch: u32,
     sig_addr: u64,
     sig_esr: u64,
-    _pad_sig: [u8; 0x60],
+    sig_errno: i32,
+    _pad_sig_u32: u32,
+    _pad_sig: [u8; 0x58],
 
     // Guest general registers + TPIDR_EL0 + orig_x0 (0x180..0x2a0, 288 bytes)
     regs: Regs,
@@ -606,6 +631,7 @@ const _: () = {
     assert!(offset_of!(ShmControl, sig_arch) == 0x10c);
     assert!(offset_of!(ShmControl, sig_addr) == 0x110);
     assert!(offset_of!(ShmControl, sig_esr) == 0x118);
+    assert!(offset_of!(ShmControl, sig_errno) == 0x120);
     assert!(offset_of!(ShmControl, regs) == 0x180);
     assert!(offset_of!(Regs, pt) == 0);
     assert!(offset_of!(Regs, tpidr_el0) == 272);
@@ -615,7 +641,7 @@ const _: () = {
     assert!(offset_of!(ShmControl, vcpu_bpf_filters) == 0x610);
     assert!(offset_of!(ShmControl, mm_bpf_fprog) == 0x710);
     assert!(offset_of!(ShmControl, mm_bpf_filters) == 0x720);
-    assert!(VCPU_ALLOWED_SYSCALLS.len() + 15 <= MAX_BPF_INSNS);
+    assert!(VCPU_ALLOWED_SYSCALLS.len() + 25 <= MAX_BPF_INSNS);
     assert!(MM_ALLOWED_SYSCALLS.len() + 10 <= MAX_BPF_INSNS);
 
     assert!(offset_of!(SpawnRequest, state) == 0);
@@ -1288,6 +1314,8 @@ global_asm!(
 
     // Save siginfo metadata.
     "str w24, [x20, #{OFF_SIG_SIGNO}]",
+    "ldr w10, [x23, #4]",                   // si_errno (SECCOMP_RET_DATA tag on SIGSYS)
+    "str w10, [x20, #{OFF_SIG_ERRNO}]",
     "ldr w9, [x23, #8]",                    // si_code
     "str w9, [x20, #{OFF_SIG_CODE}]",
     "ldr x10, [x23, #16]",                  // si_addr / si_call_addr
@@ -2018,6 +2046,7 @@ global_asm!(
     OFF_SIG_ARCH = const offset_of!(ShmControl, sig_arch),
     OFF_SIG_ADDR = const offset_of!(ShmControl, sig_addr),
     OFF_SIG_ESR = const offset_of!(ShmControl, sig_esr),
+    OFF_SIG_ERRNO = const offset_of!(ShmControl, sig_errno),
     OFF_REGS = const offset_of!(ShmControl, regs),
     OFF_REGS_TPIDR_EL0 = const (offset_of!(ShmControl, regs) + offset_of!(Regs, tpidr_el0)),
     OFF_REGS_ORIG_X0 = const (offset_of!(ShmControl, regs) + offset_of!(Regs, orig_x0)),
@@ -2271,9 +2300,26 @@ fn stub_section_offsets() -> (u64, u64, u64, u64) {
 ///   (killing TBI0 tagged-PC bypasses such as `0x0100_0000_0040_0000`).
 /// - Inside window: allows ONLY `{rt_sigreturn (139), futex (98), rt_sigtimedwait (137),
 ///   exit_group (94)}`, else `SECCOMP_RET_KILL_PROCESS`.
-/// - Outside window (guest `svc #0`, bootstrap code, MM code): if
-///   `args[0]_lo == -514 (0xFFFF_FDFE) || args[0]_lo == -516 (0xFFFF_FDFC)` ->
-///   `SECCOMP_RET_USER_NOTIF (0x7FC0_0000)`; else -> `SECCOMP_RET_TRAP`.
+/// - Outside window (guest `svc #0`, bootstrap code, MM code):
+///   - Normal guest `svc #0` (`args[0]_lo != -514 && args[0]_lo != -516`) ->
+///     `SECCOMP_RET_TRAP | TRAP_DATA_NORMAL` (fast path).
+///   - Sign-extended or zero-extended `-514` (`-ERESTARTNOHAND`) / `-516`
+///     (`-ERESTART_RESTARTBLOCK`), i.e. `args[0]_hi in {0, 0xFFFF_FFFF}` ->
+///     `SECCOMP_RET_TRAP | TRAP_DATA_{NEG,ZERO}_{514,516}` (decoded from `si_errno`),
+///     keeping these common cases on the ~1.4 µs fast path AND beating outer container
+///     `SECCOMP_RET_ERRNO` filters.
+///   - Non-trivial upper 32 bits (`args[0]_hi != 0 && args[0]_hi != 0xFFFF_FFFF`,
+///     such as `0x0000_7EFD_FFFF_FDFC`) -> `SECCOMP_RET_USER_NOTIF (0x7FC0_0000)`.
+///
+/// # Stacked seccomp filter precedence note
+/// Linux `seccomp_run_filters()` selects the minimum action value across all stacked
+/// filters (`SECCOMP_RET_TRAP (0x0003_0000) < SECCOMP_RET_ERRNO (0x0005_0000) <
+/// SECCOMP_RET_USER_NOTIF (0x7FC0_0000)`). Keeping sign- and zero-extended `-514`/`-516`
+/// on `SECCOMP_RET_TRAP | tag` guarantees they always win over outer container
+/// `SECCOMP_RET_ERRNO` profiles (Docker default / Kubernetes `RuntimeDefault`); an
+/// outer `SECCOMP_RET_ERRNO` filter can preempt the `USER_NOTIF` slow path ONLY on
+/// container-blocked syscall numbers with both `args[0]_lo in {-514, -516}` and a
+/// non-trivial `args[0]_hi`.
 ///
 /// When `base == 0`, `f[3].k = 0` and `f[5].k` / `f[6].k` store relative offsets
 /// patched in child bootstrap (`f[3].k = stub_hi`, `f[5].k += stub_lo`, `f[6].k += stub_lo`).
@@ -2285,9 +2331,15 @@ fn build_vcpu_bpf(
     let n = VCPU_ALLOWED_SYSCALLS.len();
     let kill_idx = 8 + n;
     let guest_idx = kill_idx + 1;
-    let notif_idx = guest_idx + 3;
-    let trap_idx = notif_idx + 1;
-    let allow_idx = trap_idx + 1;
+    let trap_normal_idx = guest_idx + 3;
+    let hi_514_idx = guest_idx + 4;
+    let hi_516_idx = guest_idx + 7;
+    let notif_idx = guest_idx + 10;
+    let trap_neg_514_idx = guest_idx + 11;
+    let trap_zero_514_idx = guest_idx + 12;
+    let trap_neg_516_idx = guest_idx + 13;
+    let trap_zero_516_idx = guest_idx + 14;
+    let allow_idx = guest_idx + 15;
     let total = allow_idx + 1;
     assert!(total <= MAX_BPF_INSNS);
 
@@ -2377,19 +2429,64 @@ fn build_vcpu_bpf(
         jf: 0,
         k: SECCOMP_DATA_ARGS0_LO,
     };
-    // guest_idx + 1: if args[0]_lo == -514 (0xFFFF_FDFE) -> USER_NOTIF
+    // guest_idx + 1: if args[0]_lo == -514 (0xFFFF_FDFE) -> inspect args[0]_hi
     f[guest_idx + 1] = SockFilter {
         code: BPF_JMP_JEQ_K,
-        jt: 1,
+        jt: (hi_514_idx - (guest_idx + 2)) as u8,
         jf: 0,
         k: (-514i32) as u32,
     };
-    // guest_idx + 2: if args[0]_lo == -516 (0xFFFF_FDFC) -> USER_NOTIF, else -> TRAP
+    // guest_idx + 2: if args[0]_lo == -516 (0xFFFF_FDFC) -> inspect args[0]_hi, else TRAP(0)
     f[guest_idx + 2] = SockFilter {
         code: BPF_JMP_JEQ_K,
-        jt: 0,
-        jf: 1,
+        jt: (hi_516_idx - (guest_idx + 3)) as u8,
+        jf: 0,
         k: (-516i32) as u32,
+    };
+    // Hot path returns immediately here: normal guest `svc #0`.
+    f[trap_normal_idx] = SockFilter {
+        code: BPF_RET_K,
+        jt: 0,
+        jf: 0,
+        k: SECCOMP_RET_TRAP | TRAP_DATA_NORMAL,
+    };
+    // hi_514_idx: args[0]_lo == 0xFFFF_FDFE; load args[0]_hi
+    f[hi_514_idx] = SockFilter {
+        code: BPF_LD_W_ABS,
+        jt: 0,
+        jf: 0,
+        k: SECCOMP_DATA_ARGS0_HI,
+    };
+    f[hi_514_idx + 1] = SockFilter {
+        code: BPF_JMP_JEQ_K,
+        jt: (trap_neg_514_idx - (hi_514_idx + 2)) as u8,
+        jf: 0,
+        k: 0xFFFF_FFFF,
+    };
+    f[hi_514_idx + 2] = SockFilter {
+        code: BPF_JMP_JEQ_K,
+        jt: (trap_zero_514_idx - (hi_514_idx + 3)) as u8,
+        jf: (notif_idx - (hi_514_idx + 3)) as u8,
+        k: 0,
+    };
+    // hi_516_idx: args[0]_lo == 0xFFFF_FDFC; load args[0]_hi
+    f[hi_516_idx] = SockFilter {
+        code: BPF_LD_W_ABS,
+        jt: 0,
+        jf: 0,
+        k: SECCOMP_DATA_ARGS0_HI,
+    };
+    f[hi_516_idx + 1] = SockFilter {
+        code: BPF_JMP_JEQ_K,
+        jt: (trap_neg_516_idx - (hi_516_idx + 2)) as u8,
+        jf: 0,
+        k: 0xFFFF_FFFF,
+    };
+    f[hi_516_idx + 2] = SockFilter {
+        code: BPF_JMP_JEQ_K,
+        jt: (trap_zero_516_idx - (hi_516_idx + 3)) as u8,
+        jf: (notif_idx - (hi_516_idx + 3)) as u8,
+        k: 0,
     };
     f[notif_idx] = SockFilter {
         code: BPF_RET_K,
@@ -2397,11 +2494,29 @@ fn build_vcpu_bpf(
         jf: 0,
         k: SECCOMP_RET_USER_NOTIF,
     };
-    f[trap_idx] = SockFilter {
+    f[trap_neg_514_idx] = SockFilter {
         code: BPF_RET_K,
         jt: 0,
         jf: 0,
-        k: SECCOMP_RET_TRAP,
+        k: SECCOMP_RET_TRAP | TRAP_DATA_NEG_514,
+    };
+    f[trap_zero_514_idx] = SockFilter {
+        code: BPF_RET_K,
+        jt: 0,
+        jf: 0,
+        k: SECCOMP_RET_TRAP | TRAP_DATA_ZERO_514,
+    };
+    f[trap_neg_516_idx] = SockFilter {
+        code: BPF_RET_K,
+        jt: 0,
+        jf: 0,
+        k: SECCOMP_RET_TRAP | TRAP_DATA_NEG_516,
+    };
+    f[trap_zero_516_idx] = SockFilter {
+        code: BPF_RET_K,
+        jt: 0,
+        jf: 0,
+        k: SECCOMP_RET_TRAP | TRAP_DATA_ZERO_516,
     };
     f[allow_idx] = SockFilter {
         code: BPF_RET_K,
@@ -2991,36 +3106,43 @@ impl StubSpawner {
 // `0x0000_7EFD_FFFF_FDFC` or `0x1234_5678_FFFF_FDFC`) are recovered losslessly
 // before Linux arm64 `do_signal()` can clobber them to `-EINTR`.
 
-type NotifEntryMap = HashMap<i32, (Arc<OwnedFd>, Weak<StubProcess>)>;
+type NotifEntryMap = HashMap<u64, (Arc<OwnedFd>, Weak<StubProcess>)>;
 
 struct NotifWatcherShared {
     epfd: OwnedFd,
     shutdown_efd: OwnedFd,
     shutdown: AtomicBool,
-    /// Map from raw `notif_fd` -> `(Arc<OwnedFd>, Weak<StubProcess>)`.
+    /// Monotonic, non-reusable `epoll_event.data` token allocator (`1..u64::MAX`).
+    /// Keying `entries` by `u64` token rather than raw OS fd prevents fd-reuse ABA
+    /// races when `destroy_address_space()` + `new_address_space()` reuse an OS fd
+    /// while a stale epoll event for the old space is still queued in `events[..n]`.
+    next_token: AtomicU64,
+    /// Map from unique registration `token` -> `(Arc<OwnedFd>, Weak<StubProcess>)`.
     /// Holding `Arc<OwnedFd>` during `ioctl` prevents fd closure/reuse races;
     /// `epoll_ctl(EPOLL_CTL_DEL)` always runs before the last `Arc<OwnedFd>` drops.
     entries: Mutex<NotifEntryMap>,
 }
 
 impl NotifWatcherShared {
-    fn register(&self, notif_fd: OwnedFd, stub: Weak<StubProcess>) -> Result<i32, PlatformError> {
+    fn register(&self, notif_fd: OwnedFd, stub: Weak<StubProcess>) -> Result<u64, PlatformError> {
         let raw_fd = notif_fd.as_raw_fd();
+        let token = self.next_token.fetch_add(1, Ordering::Relaxed);
+        assert!(token != NOTIF_TOKEN_NONE && token != NOTIF_SHUTDOWN_TOKEN);
         let fd_arc = Arc::new(notif_fd);
         let mut entries = self
             .entries
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        entries.insert(raw_fd, (Arc::clone(&fd_arc), stub));
-        if let Err(err) = epoll_ctl_add(self.epfd.as_raw_fd(), raw_fd, EPOLLIN, raw_fd as u64) {
-            entries.remove(&raw_fd);
+        entries.insert(token, (Arc::clone(&fd_arc), stub));
+        if let Err(err) = epoll_ctl_add(self.epfd.as_raw_fd(), raw_fd, EPOLLIN, token) {
+            entries.remove(&token);
             return Err(err);
         }
-        Ok(raw_fd)
+        Ok(token)
     }
 
-    fn unregister(&self, raw_fd: i32) {
-        if raw_fd < 0 {
+    fn unregister(&self, token: u64) {
+        if token == NOTIF_TOKEN_NONE || token == NOTIF_SHUTDOWN_TOKEN {
             return;
         }
         let removed = {
@@ -3028,7 +3150,7 @@ impl NotifWatcherShared {
                 .entries
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let item = entries.remove(&raw_fd);
+            let item = entries.remove(&token);
             if let Some((ref fd_arc, _)) = item {
                 // Always remove from epoll BEFORE `fd_arc` can drop and close the OS fd!
                 epoll_ctl_del(self.epfd.as_raw_fd(), fd_arc.as_raw_fd());
@@ -3059,6 +3181,7 @@ impl NotifWatcher {
             epfd,
             shutdown_efd,
             shutdown: AtomicBool::new(false),
+            next_token: AtomicU64::new(1),
             entries: Mutex::new(HashMap::new()),
         });
 
@@ -3109,6 +3232,12 @@ impl NotifWatcher {
     }
 }
 
+impl Drop for NotifWatcher {
+    fn drop(&mut self) {
+        self.shutdown_and_join();
+    }
+}
+
 fn notif_watcher_loop(shared: &NotifWatcherShared) {
     let mut events = [EpollEvent::default(); 32];
     let epfd = shared.epfd.as_raw_fd();
@@ -3132,12 +3261,14 @@ fn notif_watcher_loop(shared: &NotifWatcherShared) {
         };
 
         for ev in &events[..n] {
-            if ev.data == NOTIF_SHUTDOWN_TOKEN {
+            let token = ev.data;
+            if token == NOTIF_SHUTDOWN_TOKEN {
                 return;
             }
-            let raw_fd = ev.data as i32;
             if (ev.events & (EPOLLHUP | EPOLLERR)) != 0 {
-                shared.unregister(raw_fd);
+                // Safe against fd-reuse ABA: if `token` was already unregistered,
+                // `unregister(token)` is a no-op and never touches a newer space's token.
+                shared.unregister(token);
                 continue;
             }
             if (ev.events & EPOLLIN) == 0 {
@@ -3150,14 +3281,15 @@ fn notif_watcher_loop(shared: &NotifWatcherShared) {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 entries
-                    .get(&raw_fd)
+                    .get(&token)
                     .map(|(fd_arc, weak)| (Arc::clone(fd_arc), weak.clone()))
             };
             let Some((fd_arc, weak_stub)) = entry_opt else {
+                // Stale event from an already-unregistered space; ignore cleanly.
                 continue;
             };
             let Some(stub) = weak_stub.upgrade() else {
-                shared.unregister(raw_fd);
+                shared.unregister(token);
                 continue;
             };
 
@@ -3244,6 +3376,17 @@ struct StubMmapArgs {
     offset: u64,
 }
 
+struct StubExitState {
+    regs: Regs,
+    exit_kind: u32,
+    signo: i32,
+    code: i32,
+    arch: u32,
+    addr: u64,
+    esr: u64,
+    errno: i32,
+}
+
 struct StubInner {
     /// Which vCPU's live FP state currently resides on this stub's signal stack.
     current_fp_owner: Option<VcpuId>,
@@ -3269,7 +3412,8 @@ struct StubProcess {
     /// Lock order: `stub.rpc_lock` -> `vcpu.kick_mu` -> `stub.notif_mu` -> `stub.reap_lock`.
     notif_mu: Mutex<()>,
     notif_watcher: Arc<NotifWatcherShared>,
-    notif_fd_raw: AtomicU32,
+    /// Monotonic token registered with `NotifWatcherShared` (`NOTIF_TOKEN_NONE = 0` when unregistered).
+    notif_token: AtomicU64,
     spin_ticks: u64,
     parent_sock: OwnedFd,
     _mm_req_fd: OwnedFd,
@@ -3425,7 +3569,7 @@ impl StubProcess {
             reap_lock: Mutex::new(false),
             notif_mu: Mutex::new(()),
             notif_watcher,
-            notif_fd_raw: AtomicU32::new(u32::MAX),
+            notif_token: AtomicU64::new(NOTIF_TOKEN_NONE),
             spin_ticks,
             parent_sock,
             _mm_req_fd: mm_req_fd,
@@ -3478,10 +3622,8 @@ impl StubProcess {
             .notif_watcher
             .register(notif_fd, Arc::downgrade(&stub_arc))
         {
-            Ok(raw_fd) => {
-                stub_arc
-                    .notif_fd_raw
-                    .store(raw_fd as u32, Ordering::Release);
+            Ok(token) => {
+                stub_arc.notif_token.store(token, Ordering::Release);
             }
             Err(e) => {
                 stub_arc.terminate_and_reap();
@@ -3822,19 +3964,20 @@ impl StubProcess {
         }
     }
 
-    fn read_exit_state(&self) -> (Regs, u32, i32, i32, u32, u64, u64) {
+    fn read_exit_state(&self) -> StubExitState {
         // SAFETY: Stub published `STATE_STUB_EXIT` with Release semantics after writing
         // `regs` and `sig_*`; raw volatile reads avoid forming shared references over IPC memory.
         unsafe {
-            (
-                core::ptr::read_volatile(&raw const (*self.shm_ptr).regs),
-                core::ptr::read_volatile(&raw const (*self.shm_ptr).sig_exit_kind),
-                core::ptr::read_volatile(&raw const (*self.shm_ptr).sig_signo),
-                core::ptr::read_volatile(&raw const (*self.shm_ptr).sig_code),
-                core::ptr::read_volatile(&raw const (*self.shm_ptr).sig_arch),
-                core::ptr::read_volatile(&raw const (*self.shm_ptr).sig_addr),
-                core::ptr::read_volatile(&raw const (*self.shm_ptr).sig_esr),
-            )
+            StubExitState {
+                regs: core::ptr::read_volatile(&raw const (*self.shm_ptr).regs),
+                exit_kind: core::ptr::read_volatile(&raw const (*self.shm_ptr).sig_exit_kind),
+                signo: core::ptr::read_volatile(&raw const (*self.shm_ptr).sig_signo),
+                code: core::ptr::read_volatile(&raw const (*self.shm_ptr).sig_code),
+                arch: core::ptr::read_volatile(&raw const (*self.shm_ptr).sig_arch),
+                addr: core::ptr::read_volatile(&raw const (*self.shm_ptr).sig_addr),
+                esr: core::ptr::read_volatile(&raw const (*self.shm_ptr).sig_esr),
+                errno: core::ptr::read_volatile(&raw const (*self.shm_ptr).sig_errno),
+            }
         }
     }
 
@@ -3993,15 +4136,22 @@ impl StubProcess {
         }
         *reaped = true;
     }
+
+    /// Idempotently unregister this stub's `USER_NOTIF` token from `NotifWatcherShared`.
+    /// Called BEFORE `terminate_and_reap()` during orderly teardown so closing the stub
+    /// process doesn't generate spurious `EPOLLHUP` wakeups.
+    fn unregister_notif(&self) {
+        let token = self.notif_token.swap(NOTIF_TOKEN_NONE, Ordering::AcqRel);
+        if token != NOTIF_TOKEN_NONE {
+            self.notif_watcher.unregister(token);
+        }
+    }
 }
 
 impl Drop for StubProcess {
     fn drop(&mut self) {
+        self.unregister_notif();
         self.terminate_and_reap();
-        let raw_fd = self.notif_fd_raw.swap(u32::MAX, Ordering::AcqRel);
-        if raw_fd != u32::MAX {
-            self.notif_watcher.unregister(raw_fd as i32);
-        }
         // SAFETY: `shm_ptr` and `mm_req_ptr` came from successful `mmap`s owned by `StubProcess`.
         unsafe {
             let _ = sys::munmap(self.shm_ptr as usize, SHM_SIZE);
@@ -4203,6 +4353,7 @@ impl Drop for SeccompTrapPlatform {
             guard.drain().map(|(_, s)| s).collect()
         };
         for stub in remaining {
+            stub.unregister_notif();
             stub.terminate_and_reap();
         }
         self.notif_watcher.shutdown_and_join();
@@ -4283,11 +4434,10 @@ impl Platform for SeccompTrapPlatform {
             }
         }
 
+        // Unregister `notif_token` BEFORE killing the stub process so orderly teardown
+        // doesn't generate spurious `EPOLLHUP` wakeups on `NotifWatcher`.
+        stub.unregister_notif();
         stub.terminate_and_reap();
-        let raw_fd = stub.notif_fd_raw.swap(u32::MAX, Ordering::AcqRel);
-        if raw_fd != u32::MAX {
-            self.notif_watcher.shared.unregister(raw_fd as i32);
-        }
         Ok(())
     }
 
@@ -4480,12 +4630,14 @@ impl Platform for SeccompTrapPlatform {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if inner.current_fp_owner == Some(vcpu) {
                 let live_fp = stub.rpc_get_fp_locked(&mut inner)?;
-                vcpu_state
+                let mut vi = vcpu_state
                     .inner
                     .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .fp = live_fp;
-                live_fp
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if !vi.fp_dirty_to_stub {
+                    vi.fp = live_fp;
+                }
+                vi.fp
             } else {
                 vcpu_state
                     .inner
@@ -4701,18 +4853,50 @@ impl SeccompTrapPlatform {
         let mut exit_kind_opt: Option<u32> = None;
         let result = match wait_res {
             Ok(()) => {
-                let (mut out_regs, exit_kind, signo, code, arch, addr, esr) =
-                    stub.read_exit_state();
-                exit_kind_opt = Some(exit_kind);
-                match exit_kind {
+                let st = stub.read_exit_state();
+                let mut out_regs = st.regs;
+                exit_kind_opt = Some(st.exit_kind);
+                match st.exit_kind {
                     EXIT_SYSCALL => {
-                        if signo == SIGSYS && code == SYS_SECCOMP && arch == AUDIT_ARCH_AARCH64 {
-                            // Always use `si_call_addr` (captured before arm64 `do_signal()`
-                            // rewinds `pc -= 4` on `-ERESTARTSYS`/`-ERESTARTNOINTR`).
-                            out_regs.pt.pc = addr;
-                            out_regs.save_orig_x0();
-                            *regs = out_regs;
-                            Ok(Exit::Syscall)
+                        if st.signo == SIGSYS
+                            && st.code == SYS_SECCOMP
+                            && st.arch == AUDIT_ARCH_AARCH64
+                        {
+                            // Restore exact `x0` for sign-/zero-extended `-514` (`-ERESTARTNOHAND`)
+                            // and `-516` (`-ERESTART_RESTARTBLOCK`) clobbered to `-EINTR` by Linux
+                            // arm64 `do_signal()` on the fast `SECCOMP_RET_TRAP | tag` path.
+                            let tag_ok = match st.errno as u32 {
+                                TRAP_DATA_NORMAL => true,
+                                TRAP_DATA_NEG_514 => {
+                                    out_regs.pt.x[0] = (-514i64) as u64;
+                                    true
+                                }
+                                TRAP_DATA_ZERO_514 => {
+                                    out_regs.pt.x[0] = 0x0000_0000_FFFF_FDFE;
+                                    true
+                                }
+                                TRAP_DATA_NEG_516 => {
+                                    out_regs.pt.x[0] = (-516i64) as u64;
+                                    true
+                                }
+                                TRAP_DATA_ZERO_516 => {
+                                    out_regs.pt.x[0] = 0x0000_0000_FFFF_FDFC;
+                                    true
+                                }
+                                _ => false,
+                            };
+                            if tag_ok {
+                                // Always use `si_call_addr` (captured before arm64 `do_signal()`
+                                // rewinds `pc -= 4` on `-ERESTARTSYS`/`-ERESTARTNOINTR`).
+                                out_regs.pt.pc = st.addr;
+                                out_regs.save_orig_x0();
+                                *regs = out_regs;
+                                Ok(Exit::Syscall)
+                            } else {
+                                // Forged `sig_errno` tag in RW SHM; kill stub fail-closed.
+                                stub.terminate_and_reap();
+                                Err(PlatformError::Backend(Errno::EIO.raw()))
+                            }
                         } else {
                             // Forged `EXIT_SYSCALL` in RW SHM; kill stub fail-closed.
                             stub.terminate_and_reap();
@@ -4735,13 +4919,17 @@ impl SeccompTrapPlatform {
                     EXIT_FAULT => {
                         *regs = out_regs;
                         Ok(Exit::Fault {
-                            addr,
-                            access: decode_arm64_esr(esr),
+                            addr: st.addr,
+                            access: decode_arm64_esr(st.esr),
                         })
                     }
                     EXIT_SIGNAL => {
                         *regs = out_regs;
-                        Ok(Exit::Signal(SignalInfo { signo, code, addr }))
+                        Ok(Exit::Signal(SignalInfo {
+                            signo: st.signo,
+                            code: st.code,
+                            addr: st.addr,
+                        }))
                     }
                     EXIT_KICKED => {
                         *regs = out_regs;
@@ -4862,6 +5050,7 @@ mod tests {
         let ip_lo = ip as u32;
         let ip_hi = (ip >> 32) as u32;
         let arg0_lo = arg0 as u32;
+        let arg0_hi = (arg0 >> 32) as u32;
         loop {
             let insn = prog[pc];
             match insn.code {
@@ -4872,6 +5061,7 @@ mod tests {
                         SECCOMP_DATA_IP_LO => ip_lo,
                         SECCOMP_DATA_IP_HI => ip_hi,
                         SECCOMP_DATA_ARGS0_LO => arg0_lo,
+                        SECCOMP_DATA_ARGS0_HI => arg0_hi,
                         other => panic!("unexpected BPF_LD_W_ABS offset {other}"),
                     };
                     pc += 1;
@@ -5119,15 +5309,29 @@ mod tests {
                 eval_bpf(prog, 172, AUDIT_ARCH_AARCH64, ip, (-515i64) as u64),
                 SECCOMP_RET_TRAP
             );
-            // Any 64-bit x0 with low 32 bits == -514 or -516 routes to SECCOMP_RET_USER_NOTIF:
+            // Sign-extended and zero-extended -514 / -516 stay on fast `SECCOMP_RET_TRAP | tag`
+            // so they beat outer container `SECCOMP_RET_ERRNO` filters (`TRAP < ERRNO < USER_NOTIF`):
+            for (x0, expected) in [
+                ((-514i64) as u64, SECCOMP_RET_TRAP | TRAP_DATA_NEG_514),
+                (0x0000_0000_FFFF_FDFE, SECCOMP_RET_TRAP | TRAP_DATA_ZERO_514),
+                ((-516i64) as u64, SECCOMP_RET_TRAP | TRAP_DATA_NEG_516),
+                (0x0000_0000_FFFF_FDFC, SECCOMP_RET_TRAP | TRAP_DATA_ZERO_516),
+            ] {
+                assert_eq!(
+                    eval_bpf(prog, 172, AUDIT_ARCH_AARCH64, ip, x0),
+                    expected,
+                    "expected tagged SECCOMP_RET_TRAP for ip={ip:#x} x0={x0:#x}"
+                );
+            }
+            // ONLY non-trivial upper 32 bits (`hi != 0 && hi != 0xFFFF_FFFF`) with low 32 bits
+            // equal to -514 or -516 route to `SECCOMP_RET_USER_NOTIF`:
             for notif_x0 in [
-                (-514i64) as u64,
-                0x0000_0000_FFFF_FDFE,
                 0x0000_7EFD_FFFF_FDFE,
-                (-516i64) as u64,
-                0x0000_0000_FFFF_FDFC,
+                0x0000_0001_FFFF_FDFE,
+                0xFFFF_FFFE_FFFF_FDFE,
                 0x0000_7EFD_FFFF_FDFC,
                 0x1234_5678_FFFF_FDFC,
+                0xFFFF_FFFE_FFFF_FDFC,
             ] {
                 assert_eq!(
                     eval_bpf(prog, 172, AUDIT_ARCH_AARCH64, ip, notif_x0),

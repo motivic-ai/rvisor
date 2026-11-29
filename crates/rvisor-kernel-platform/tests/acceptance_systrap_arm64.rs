@@ -509,11 +509,11 @@ fn systrap_arm64_restart_errnos_arbitrary_64bit_x0_and_concurrent_kick_race() {
         (0x1234_5678_FFFF_FDFF, "-513 arbitrary hi32"),
         (
             (-Errno::ERESTARTNOHAND.raw() as i64) as u64,
-            "-514 sext (USER_NOTIF)",
+            "-514 sext (TRAP|tag)",
         ),
         (
             ((-Errno::ERESTARTNOHAND.raw()) as u32) as u64,
-            "-514 zext (USER_NOTIF)",
+            "-514 zext (TRAP|tag)",
         ),
         (0x0000_7EFD_FFFF_FDFE, "0x0000_7EFD_FFFF_FDFE (USER_NOTIF)"),
         (0x1234_5678_FFFF_FDFE, "0x1234_5678_FFFF_FDFE (USER_NOTIF)"),
@@ -521,11 +521,11 @@ fn systrap_arm64_restart_errnos_arbitrary_64bit_x0_and_concurrent_kick_race() {
         (0x1234_5678_FFFF_FDFD, "-515 arbitrary hi32"),
         (
             (-Errno::ERESTART_RESTARTBLOCK.raw() as i64) as u64,
-            "-516 sext (USER_NOTIF)",
+            "-516 sext (TRAP|tag)",
         ),
         (
             ((-Errno::ERESTART_RESTARTBLOCK.raw()) as u32) as u64,
-            "-516 zext (USER_NOTIF)",
+            "-516 zext (TRAP|tag)",
         ),
         (0x0000_7EFD_FFFF_FDFC, "0x0000_7EFD_FFFF_FDFC (USER_NOTIF)"),
         (0x1234_5678_FFFF_FDFC, "0x1234_5678_FFFF_FDFC (USER_NOTIF)"),
@@ -565,6 +565,40 @@ fn systrap_arm64_restart_errnos_arbitrary_64bit_x0_and_concurrent_kick_race() {
             "case {label}: follow-up svc #0 must succeed with zero stale signals"
         );
         assert_eq!(regs.pt.pc, code_va + 12);
+    }
+
+    // 1b. Verify sign- and zero-extended `-514`/`-516` stay on `SECCOMP_RET_TRAP | tag`
+    //     and therefore BEAT outer container `SECCOMP_RET_ERRNO` filters even on negative
+    //     or unknown syscall numbers (`x8 = -1, -2, 9999`) where Docker's default seccomp
+    //     profile returns `SECCOMP_RET_ERRNO | ENOSYS` (`TRAP < ERRNO < USER_NOTIF`)!
+    for &nr in &[u64::MAX, u64::MAX - 1, 9999u64] {
+        for &(x0_val, label) in &[
+            ((-Errno::ERESTARTNOHAND.raw() as i64) as u64, "-514 sext"),
+            (((-Errno::ERESTARTNOHAND.raw()) as u32) as u64, "-514 zext"),
+            (
+                (-Errno::ERESTART_RESTARTBLOCK.raw() as i64) as u64,
+                "-516 sext",
+            ),
+            (
+                ((-Errno::ERESTART_RESTARTBLOCK.raw()) as u32) as u64,
+                "-516 zext",
+            ),
+        ] {
+            let mut regs = Arm64::init_user_regs(code_va, stack_va + PAGE_SIZE);
+            regs.pt.x[8] = nr;
+            regs.pt.x[0] = x0_val;
+            regs.pt.x[7] = 0xCAFE_BABE_1122_3344;
+            assert_eq!(
+                plat.run(vcpu_a, space, &mut regs),
+                Ok(Exit::Syscall),
+                "nr={nr:#x} {label}: tagged SECCOMP_RET_TRAP must beat outer SECCOMP_RET_ERRNO"
+            );
+            assert_eq!(regs.pt.pc, code_va + 4, "nr={nr:#x} {label}: pc mismatch");
+            assert_eq!(regs.pt.x[0], x0_val, "nr={nr:#x} {label}: x0 mismatch");
+            assert_eq!(regs.orig_x0, x0_val, "nr={nr:#x} {label}: orig_x0 mismatch");
+            assert_eq!(regs.pt.x[7], 0xCAFE_BABE_1122_3344);
+            assert_eq!(regs.pt.x[8], nr);
+        }
     }
 
     // 2. Explicit `prepare_syscall_restart()` round-trip across -512, -514, -516, and arbitrary hi32.
@@ -2436,4 +2470,171 @@ fn systrap_arm64_lifecycle_zero_zombies_sigkill_and_64_rapid_cycles() {
         plat.destroy_vcpu(vcpu).expect("destroy_vcpu");
         host.release_region(mem.id).expect("release mem");
     }
+}
+
+/// Regression test for Blocker 1 (`NotifWatcherShared` fd-reuse ABA race):
+/// Continuously churn `new_address_space()` + `USER_NOTIF` + `destroy_address_space()`
+/// (plus abrupt `SIGKILL` to provoke concurrent `EPOLLHUP` wakeups) across threads so
+/// Linux immediately reuses the same low OS fd numbers for newly registered spaces,
+/// while long-lived spaces concurrently hammer `-516` (`0x0000_7EFD_FFFF_FDFC`) and
+/// `-514` (`0x0000_7EFD_FFFF_FDFE`) `SECCOMP_RET_USER_NOTIF` syscalls.
+///
+/// With monotonic `u64` registration tokens in `epoll_event.data`, a stale `EPOLLHUP`
+/// or `EPOLLIN` from a torn-down space can never unregister or misroute a newly created
+/// space that reused the same OS fd number.
+#[test]
+fn systrap_arm64_notif_watcher_fd_reuse_aba_under_concurrent_space_churn() {
+    let registry = Arc::new(BackingRegistry::new());
+    let host = Arc::new(LinuxHost::with_registry(Arc::clone(&registry)));
+    let plat = Arc::new(
+        SeccompTrapPlatform::with_registry(Arc::clone(&registry))
+            .expect("create SeccompTrapPlatform"),
+    );
+
+    let mem = host
+        .alloc_backing(2 * PAGE_SIZE as usize)
+        .expect("alloc_backing");
+    let code_va = 0x0030_0000u64;
+    let stack_va = 0x0031_0000u64;
+    // `svc #0; b -4` so we can execute repeated USER_NOTIF syscalls cleanly.
+    write_region_insns(mem.base, 0, &[INSN_SVC0, INSN_NOP]);
+
+    let done = Arc::new(AtomicBool::new(false));
+    let bar = Arc::new(Barrier::new(5));
+
+    // 2 long-lived worker spaces continuously executing non-trivial-hi32 `-516` / `-514`
+    // `USER_NOTIF` syscalls while churn threads recycle fd numbers underneath `NotifWatcher`.
+    let mut workers = Vec::new();
+    for worker_idx in 0..2u64 {
+        let plat = Arc::clone(&plat);
+        let done = Arc::clone(&done);
+        let bar = Arc::clone(&bar);
+        let region_id = mem.id;
+        workers.push(std::thread::spawn(move || {
+            let space = plat.new_address_space().expect("worker new_address_space");
+            let vcpu = plat.new_vcpu(&VcpuConfig::default()).expect("worker vcpu");
+            map_backing(
+                plat.as_ref(),
+                space,
+                code_va,
+                region_id,
+                0,
+                PAGE_SIZE,
+                Prot::READ.union(Prot::EXEC),
+            )
+            .expect("worker map code");
+            map_backing(
+                plat.as_ref(),
+                space,
+                stack_va,
+                region_id,
+                PAGE_SIZE,
+                PAGE_SIZE,
+                Prot::READ.union(Prot::WRITE),
+            )
+            .expect("worker map stack");
+
+            bar.wait();
+
+            let mut count = 0u64;
+            while !done.load(Ordering::Acquire) || count < 60 {
+                let target_x0 = if (count + worker_idx).is_multiple_of(2) {
+                    0x0000_7EFD_FFFF_FDFCu64 | ((worker_idx + 1) << 48)
+                } else {
+                    0x0000_7EFD_FFFF_FDFEu64 | ((worker_idx + 1) << 48)
+                };
+                let mut regs = Arm64::init_user_regs(code_va, stack_va + PAGE_SIZE);
+                regs.pt.x[8] = syscall::SYS_GETPID;
+                regs.pt.x[0] = target_x0;
+                let exit = plat
+                    .run(vcpu, space, &mut regs)
+                    .expect("worker USER_NOTIF run must never fail/hang under fd churn");
+                assert_eq!(exit, Exit::Syscall);
+                assert_eq!(regs.pt.pc, code_va + 4);
+                assert_eq!(regs.pt.x[0], target_x0);
+                assert_eq!(regs.orig_x0, target_x0);
+                count += 1;
+            }
+
+            plat.destroy_vcpu(vcpu).expect("worker destroy_vcpu");
+            plat.destroy_address_space(space)
+                .expect("worker destroy_address_space");
+            count
+        }));
+    }
+
+    // 3 concurrent churn threads rapidly creating spaces, executing `-516` USER_NOTIF,
+    // occasionally sending abrupt `SIGKILL` to force `EPOLLHUP`, destroying the space,
+    // and immediately creating the next space (reusing the exact freed OS fd number!).
+    let mut churners = Vec::new();
+    for churn_idx in 0..3u64 {
+        let plat = Arc::clone(&plat);
+        let bar = Arc::clone(&bar);
+        let region_id = mem.id;
+        churners.push(std::thread::spawn(move || {
+            let vcpu = plat.new_vcpu(&VcpuConfig::default()).expect("churn vcpu");
+            bar.wait();
+
+            for iter in 0..24u64 {
+                let space = plat.new_address_space().expect("churn new_address_space");
+                let pid = plat.stub_pid(space).expect("churn stub_pid");
+                map_backing(
+                    plat.as_ref(),
+                    space,
+                    code_va,
+                    region_id,
+                    0,
+                    PAGE_SIZE,
+                    Prot::READ.union(Prot::EXEC),
+                )
+                .expect("churn map code");
+                map_backing(
+                    plat.as_ref(),
+                    space,
+                    stack_va,
+                    region_id,
+                    PAGE_SIZE,
+                    PAGE_SIZE,
+                    Prot::READ.union(Prot::WRITE),
+                )
+                .expect("churn map stack");
+
+                let target_x0 = 0x0000_7EFD_FFFF_FDFCu64 | ((churn_idx + 1) << 48);
+                let mut regs = Arm64::init_user_regs(code_va, stack_va + PAGE_SIZE);
+                regs.pt.x[8] = syscall::SYS_GETPID;
+                regs.pt.x[0] = target_x0;
+                assert_eq!(
+                    plat.run(vcpu, space, &mut regs),
+                    Ok(Exit::Syscall),
+                    "churn thread {churn_idx} iter {iter}: USER_NOTIF failed on newly reused fd"
+                );
+                assert_eq!(regs.pt.x[0], target_x0);
+                assert_eq!(regs.pt.pc, code_va + 4);
+
+                // Every 3rd iteration, SIGKILL the stub BEFORE `destroy_address_space` so the
+                // kernel delivers a genuine `EPOLLHUP` on the old `notif_fd` racing against
+                // `destroy_address_space` + immediate `new_address_space` fd-number reuse!
+                if iter % 3 == 0 {
+                    // SAFETY: `pid` is our owned live stub child process (not yet destroyed/reaped).
+                    assert_eq!(unsafe { kill(pid, SIGKILL) }, 0, "kill churn stub");
+                }
+                plat.destroy_address_space(space)
+                    .expect("churn destroy_address_space");
+                assert_pid_fully_reaped(pid);
+            }
+
+            plat.destroy_vcpu(vcpu).expect("churn destroy_vcpu");
+        }));
+    }
+
+    for h in churners {
+        h.join().expect("churn thread panicked");
+    }
+    done.store(true, Ordering::Release);
+    for h in workers {
+        let completed = h.join().expect("worker thread panicked");
+        assert!(completed >= 60);
+    }
+
+    host.release_region(mem.id).expect("release mem");
 }
