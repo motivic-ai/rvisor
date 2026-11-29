@@ -829,7 +829,32 @@ fn handle_client_message(
                 },
             }
         }
-        WardenControlMessage::Ready
+        WardenControlMessage::Hello {
+            min_protocol_version,
+            max_protocol_version,
+        } => match rvisor_protocol::negotiate_protocol_version(
+            min_protocol_version,
+            max_protocol_version,
+        ) {
+            Some(negotiated_protocol_version) => {
+                let ack = WardenControlMessage::HelloAck {
+                    negotiated_protocol_version,
+                };
+                match ack.encode_frame_with_version(negotiated_protocol_version, corr_id) {
+                    Ok(frame) => conn.send_frame(&frame).is_ok(),
+                    Err(_) => false,
+                }
+            }
+            None => conn
+                .send_error(
+                    corr_id,
+                    error_codes::UNEXPECTED_MESSAGE,
+                    "no mutually supported protocol version",
+                )
+                .is_ok(),
+        },
+        WardenControlMessage::HelloAck { .. }
+        | WardenControlMessage::Ready
         | WardenControlMessage::Status(_)
         | WardenControlMessage::Exited(_)
         | WardenControlMessage::Error { .. } => conn

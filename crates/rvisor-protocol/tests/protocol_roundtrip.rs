@@ -3,13 +3,14 @@
 use rvisor_protocol::{
     AdmitDecision, AffinityHint, Attempt, BlobClass, BlobId, BlobTag, CancelRequest,
     CancelResponse, CancelStatus, CreateFlags, CreateMode, DrainRequest, DrainResponse, ExitReason,
-    ExitRecord, ExitReport, HashAlgorithm, HostArch, HostProbe, JobCreateRequest, JobId, JobKind,
-    JobLimits, JobTier, JoinRequest, JoinResponse, LeaderTerm, LeaseTerm, PROTOCOL_VERSION,
-    PlacementEpoch, PlacementKind, PlacementRecord, PreemptionOutcome, RECORD_VERSION,
-    ReadyOutcome, RefusalReason, SpawnAdmitReply, SpawnBatch, SpawnItem, SpawnMode,
+    ExitRecord, ExitReport, FrameHeader, HashAlgorithm, HostArch, HostProbe, JobCreateRequest,
+    JobId, JobKind, JobLimits, JobTier, JoinRequest, JoinResponse, LeaderTerm, LeaseTerm,
+    MAX_FRAME_PAYLOAD_LEN, MIN_SUPPORTED_PROTOCOL_VERSION, MIN_SUPPORTED_RECORD_VERSION,
+    PROTOCOL_VERSION, PlacementEpoch, PlacementKind, PlacementRecord, PreemptionOutcome,
+    RECORD_VERSION, ReadyOutcome, RefusalReason, SpawnAdmitReply, SpawnBatch, SpawnItem, SpawnMode,
     SpawnReadyEvent, SpawnSource, TerminateRequest, TerminateResponse, TerminateStatus,
     WardenControlMessage, WardenStartColdBoot, WardenStatus, WardenTerminate, WireError,
-    WorkerMessage, is_supported_version,
+    WorkerMessage, is_supported_record_version, is_supported_version, negotiate_protocol_version,
 };
 
 #[test]
@@ -132,11 +133,12 @@ fn placement_and_exit_records_fixed_64_bytes() {
 #[test]
 fn worker_and_warden_messages_roundtrip() {
     let idx_tag = BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index);
-    let data_tag = BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Data);
     let job_id = JobId::new(2, 100);
 
     let messages = vec![
         WorkerMessage::JoinRequest(JoinRequest {
+            min_protocol_version: MIN_SUPPORTED_PROTOCOL_VERSION,
+            max_protocol_version: PROTOCOL_VERSION,
             identity: "worker-a".into(),
             listen_addr: "127.0.0.1:41234".into(),
             probe: HostProbe {
@@ -150,10 +152,13 @@ fn worker_and_warden_messages_roundtrip() {
                 gpu_count: 0,
                 kernel_major: 6,
                 kernel_minor: 12,
+                page_size_bytes: 4096,
+                user_va_bits: 48,
                 warden_build_digest: [0x44; 32],
             },
         }),
         WorkerMessage::JoinResponse(JoinResponse {
+            negotiated_protocol_version: PROTOCOL_VERSION,
             worker_id: 77,
             lease_term: LeaseTerm(5),
             lease_duration_ms: 15_000,
@@ -172,10 +177,8 @@ fn worker_and_warden_messages_roundtrip() {
                     epoch: PlacementEpoch(1),
                     source: SpawnSource::ColdBoot {
                         spec: BlobId::new(idx_tag, [0xAA; 32]),
-                        image: BlobId::new(data_tag, [0xBB; 32]),
                     },
                     mode: SpawnMode::Clone,
-                    spec_digest: [0xAA; 32],
                     limits: JobLimits {
                         cpu_millis: 1000,
                         memory_mib: 256,
@@ -187,9 +190,11 @@ fn worker_and_warden_messages_roundtrip() {
                     job_id: JobId::new(2, 101),
                     attempt: Attempt(2),
                     epoch: PlacementEpoch(4),
-                    source: SpawnSource::Manifest(BlobId::new(idx_tag, [0xCC; 32])),
+                    source: SpawnSource::Manifest {
+                        manifest: BlobId::new(idx_tag, [0xCC; 32]),
+                        spec: BlobId::ZERO,
+                    },
                     mode: SpawnMode::Resume,
-                    spec_digest: [0; 32],
                     limits: JobLimits {
                         cpu_millis: 2000,
                         memory_mib: 1024,
@@ -234,6 +239,7 @@ fn worker_and_warden_messages_roundtrip() {
             lease_term: LeaseTerm(5),
             request_id: [1; 16],
             attempt: Attempt(1),
+            deadline_unix_ms: 1_900_000_000_000,
         }),
         WorkerMessage::CancelResponse(CancelResponse {
             request_id: [1; 16],
@@ -274,25 +280,44 @@ fn worker_and_warden_messages_roundtrip() {
                 exited_at_unix_ms: 1_900_000_010_000,
             },
         }),
-        WorkerMessage::ExitAck { job_id },
+        WorkerMessage::ExitAck {
+            job_id,
+            attempt: Attempt(1),
+            epoch: PlacementEpoch(1),
+        },
     ];
 
     for (i, msg) in messages.iter().enumerate() {
-        let frame = msg.encode_frame(i as u64).unwrap();
+        let frame = msg
+            .encode_frame_with_version(PROTOCOL_VERSION, i as u64)
+            .unwrap();
         let (hdr, decoded) = WorkerMessage::decode_frame(&frame).unwrap();
         assert_eq!(hdr.version, PROTOCOL_VERSION);
         assert_eq!(hdr.correlation_id, i as u64);
         assert_eq!(&decoded, msg);
+        let decoded_payload = WorkerMessage::decode_payload(
+            hdr.version,
+            hdr.msg_type,
+            &frame[FrameHeader::WIRE_LEN..],
+        )
+        .unwrap();
+        assert_eq!(&decoded_payload, msg);
     }
 
     let warden_msgs = [
+        WardenControlMessage::Hello {
+            min_protocol_version: MIN_SUPPORTED_PROTOCOL_VERSION,
+            max_protocol_version: PROTOCOL_VERSION,
+        },
+        WardenControlMessage::HelloAck {
+            negotiated_protocol_version: PROTOCOL_VERSION,
+        },
         WardenControlMessage::StartColdBoot(WardenStartColdBoot {
             job_id,
             worker_id: 77,
             attempt: Attempt(1),
             epoch: PlacementEpoch(1),
             spec_blob: BlobId::new(idx_tag, [0xAA; 32]),
-            image_blob: BlobId::new(data_tag, [0xBB; 32]),
             lease_deadline_ms: 12_000,
         }),
         WardenControlMessage::Ready,
@@ -315,9 +340,92 @@ fn worker_and_warden_messages_roundtrip() {
         },
     ];
     for (i, msg) in warden_msgs.iter().enumerate() {
-        let frame = msg.encode_frame(100 + i as u64).unwrap();
+        let frame = msg
+            .encode_frame_with_version(PROTOCOL_VERSION, 100 + i as u64)
+            .unwrap();
         let (hdr, decoded) = WardenControlMessage::decode_frame(&frame).unwrap();
         assert_eq!(hdr.correlation_id, 100 + i as u64);
         assert_eq!(&decoded, msg);
+        let decoded_payload = WardenControlMessage::decode_payload(
+            hdr.version,
+            hdr.msg_type,
+            &frame[FrameHeader::WIRE_LEN..],
+        )
+        .unwrap();
+        assert_eq!(&decoded_payload, msg);
     }
+}
+
+#[test]
+fn versioning_negotiation_frame_cap_and_blob_tag_validation() {
+    assert!(is_supported_record_version(RECORD_VERSION));
+    assert!(is_supported_record_version(MIN_SUPPORTED_RECORD_VERSION));
+    assert!(!is_supported_record_version(0));
+    assert!(!is_supported_record_version(RECORD_VERSION + 1));
+
+    assert_eq!(
+        negotiate_protocol_version(MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION),
+        Some(PROTOCOL_VERSION)
+    );
+    assert_eq!(
+        negotiate_protocol_version(0, PROTOCOL_VERSION + 5),
+        Some(PROTOCOL_VERSION)
+    );
+    assert_eq!(
+        negotiate_protocol_version(PROTOCOL_VERSION + 1, PROTOCOL_VERSION + 2),
+        None
+    );
+    assert_eq!(negotiate_protocol_version(3, 1), None);
+
+    // Oversized frame header is rejected before payload allocation.
+    let bad_hdr = FrameHeader {
+        version: PROTOCOL_VERSION,
+        msg_type: 1,
+        payload_len: MAX_FRAME_PAYLOAD_LEN + 1,
+        correlation_id: 9,
+    };
+    assert_eq!(
+        FrameHeader::decode(&bad_hdr.encode()),
+        Err(WireError::FrameTooLarge {
+            len: MAX_FRAME_PAYLOAD_LEN + 1,
+            max: MAX_FRAME_PAYLOAD_LEN,
+        })
+    );
+
+    // Unsupported wire version rejected by encode_frame_with_version and decode_payload.
+    assert_eq!(
+        WardenControlMessage::Ready.encode_frame_with_version(PROTOCOL_VERSION + 1, 1),
+        Err(WireError::UnsupportedVersion(PROTOCOL_VERSION + 1))
+    );
+    assert_eq!(
+        WorkerMessage::decode_payload(PROTOCOL_VERSION + 1, 1, &[]),
+        Err(WireError::UnsupportedVersion(PROTOCOL_VERSION + 1))
+    );
+    assert_eq!(
+        WardenControlMessage::decode_payload(PROTOCOL_VERSION + 1, 102, &[]),
+        Err(WireError::UnsupportedVersion(PROTOCOL_VERSION + 1))
+    );
+
+    // Data-class blob tag rejected on JobCreateRequest with non-zero digests.
+    let bad_tag_req = JobCreateRequest {
+        record_version: RECORD_VERSION,
+        blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Data),
+        kind: JobKind::Sandbox,
+        shape_class: 0,
+        tenant_id: 1,
+        request_id: [1; 16],
+        manifest_digest: [0; 32],
+        spec_digest: [0xAA; 32],
+        cpu_millis: 500,
+        memory_mib: 128,
+        deadline_unix_ms: 1000,
+        flags: CreateFlags::default(),
+        policy_id: 0,
+        affinity_hint: AffinityHint::default(),
+        job_id: JobId::ZERO,
+    };
+    assert!(matches!(
+        bad_tag_req.encode(),
+        Err(WireError::InvalidField(_))
+    ));
 }
