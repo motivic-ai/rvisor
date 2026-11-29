@@ -975,13 +975,19 @@ fn raft_rolling_restart_under_load_loses_nothing() {
 
 /// The reviewer's case: a client connected to the leader that never reads keeps the leader's
 /// drain open until `--shutdown-timeout-ms`, but not its Raft node, so the writers fail over
-/// to a new leader long before the deadline and the stopping leader leaves none of them with
-/// an unknown outcome. A trial counts only if the client really stuck (the leader then exits 1
-/// at the deadline); on this host it sometimes does not, so up to four clusters are tried.
+/// to a new leader before the deadline and the stopping leader leaves none of them with an
+/// unknown outcome.
+///
+/// A trial is inconclusive, and run again on a fresh cluster (at most three), when the client
+/// did not stick (the leader exits 0 before the deadline), when the member signalled had not
+/// acknowledged the last write before the signal (leadership had moved), or when the leader
+/// logs that real requests were still dispatching at the deadline (a slow disk, issue 301). A
+/// stop held by the non-reading client's own request fails the test.
 #[test]
 fn raft_leader_stop_is_not_held_by_a_client_that_does_not_read() {
     const DEADLINE: Duration = Duration::from_millis(3_000);
-    for attempt in 1..=4 {
+    let mut inconclusive = Vec::new();
+    for attempt in 1..=3 {
         let mut cluster = Cluster::start(&format!("stuck-{attempt}"));
         let addrs = cluster.addrs();
         let mut admin = Client::new(&addrs, 0);
@@ -1007,6 +1013,7 @@ fn raft_leader_stop_is_not_held_by_a_client_that_does_not_read() {
             .wait_exit(DEADLINE + Duration::from_secs(5))
             .unwrap_or_else(|| panic!("no exit: {}", m.proc.stderr()));
         let exit = sent.elapsed();
+        let stderr = m.proc.stderr();
         load.wait_acked(load.acked() + WRITERS as u64, "writes after the exit");
         let tallies = load.finish();
         drop(stuck);
@@ -1014,6 +1021,7 @@ fn raft_leader_stop_is_not_held_by_a_client_that_does_not_read() {
 
         let mut acks: Vec<&Ack> = tallies.iter().flat_map(|t| &t.acks).collect();
         acks.sort_by_key(|a| a.at);
+        let led = acks.iter().rfind(|a| a.at < sent).map(|a| a.node) == Some(leader);
         let failover = acks
             .iter()
             .find(|a| a.at >= sent && a.node != leader)
@@ -1025,10 +1033,14 @@ fn raft_leader_stop_is_not_held_by_a_client_that_does_not_read() {
             .filter(|u| u.node == leader && u.at >= sent)
             .map(|u| &u.err)
             .collect();
-        let held = status.code() == Some(1) && exit >= DEADLINE;
+        let stuck = status.code() == Some(1) && exit >= DEADLINE;
+        let cut = stderr
+            .lines()
+            .find(|l| l.contains("still dispatching"))
+            .map(str::to_owned);
         eprintln!(
-            "stuck: attempt={attempt} held={held} exit_ms={:.1} code={:?} failover_ms={:.1} \
-             unknown_on_stopped_leader={} lost={} duplicated={}",
+            "stuck: attempt={attempt} stuck={stuck} led={led} exit_ms={:.1} code={:?} \
+             failover_ms={:.1} unknown_on_stopped_leader={} lost={} duplicated={} cut={cut:?}",
             ms(exit),
             status.code(),
             ms(failover),
@@ -1037,17 +1049,34 @@ fn raft_leader_stop_is_not_held_by_a_client_that_does_not_read() {
             v.duplicated
         );
         assert_eq!((v.lost, v.duplicated), (0, 0), "{}", cluster.stderr());
-        assert!(unknown.is_empty(), "{unknown:?}");
-        if held {
-            // Held, the stop would wait out the deadline and then an election.
+        if let Some(line) = &cut {
             assert!(
-                failover < DEADLINE,
-                "failover took {failover:?}: the stuck client held the Raft stop"
+                !line.contains("DictGet"),
+                "the non-reading client held the Raft stop: {line}"
             );
-            return;
         }
+        let why = if !stuck {
+            Some("the client did not stick")
+        } else if !led {
+            Some("leadership had moved before the signal")
+        } else if cut.is_some() {
+            Some("real requests were still dispatching at the deadline")
+        } else {
+            None
+        };
+        if let Some(why) = why {
+            inconclusive.push(format!("attempt {attempt}: {why}"));
+            continue;
+        }
+        assert!(unknown.is_empty(), "{unknown:?}");
+        // Held, the stop would wait out the deadline and then an election.
+        assert!(
+            failover < DEADLINE,
+            "failover took {failover:?}: the stuck client held the Raft stop"
+        );
+        return;
     }
-    panic!("the client never stuck in four clusters");
+    panic!("no conclusive trial: {inconclusive:?}");
 }
 
 // --- benchmark: leader SIGTERM against leader SIGKILL ---

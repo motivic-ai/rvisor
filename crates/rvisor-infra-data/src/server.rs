@@ -9,7 +9,7 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -31,6 +31,8 @@ const DRAIN_QUIET: Duration = Duration::from_millis(50);
 const DRAIN_REFUSE_MAX: Duration = Duration::from_secs(1);
 const ACTIVE_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const REAPER_INTERVAL: Duration = Duration::from_millis(25);
+/// Accepts tried beyond `max_connections` when the drain empties the backlog.
+const BACKLOG_DRAIN_SLACK: usize = 1024;
 const IO_BUF_CAPACITY: usize = 256 * 1024;
 const MAX_RETAINED_REQ_BUF_CAP: usize = 1024 * 1024;
 const MAX_DURABLE_BURST_FRAMES: usize = 64;
@@ -377,22 +379,67 @@ impl Drop for ConnSlotGuard {
     }
 }
 
-/// Raised while a connection dispatches a request, when a Raft stop waits on it. The connection
-/// raises it and then reads `shutdown`; the stopper sets `shutdown` and then reads every flag;
-/// all four are SeqCst, so either the stopper sees the flag and waits, or the request sees
-/// `shutdown` and is refused before it can propose.
-struct InDispatch<'a>(&'a AtomicBool);
+/// The opcode a connection is dispatching (`0` when none), kept when a Raft stop waits on it.
+/// The connection raises it and then reads `shutdown`; the stopper sets `shutdown` and then reads
+/// every flag; all four are SeqCst, so either the stopper sees the flag and waits, or the request
+/// sees `shutdown` and is refused before it can propose.
+type DispatchFlag = Arc<AtomicU16>;
+
+struct InDispatch<'a>(&'a AtomicU16);
 
 impl<'a> InDispatch<'a> {
-    fn raise(flag: &'a AtomicBool) -> Self {
-        flag.store(true, Ordering::SeqCst);
+    fn raise(flag: &'a AtomicU16, opcode: Opcode) -> Self {
+        flag.store(opcode as u16, Ordering::SeqCst);
         Self(flag)
     }
 }
 
 impl Drop for InDispatch<'_> {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::SeqCst);
+        self.0.store(0, Ordering::SeqCst);
+    }
+}
+
+/// Wait until no connection is dispatching and the reaper has stopped, or until `until`. Giving
+/// up is logged: the requests still running may be cut off with an unknown outcome.
+fn wait_for_dispatches(
+    workers: &[(JoinHandle<()>, Option<DispatchFlag>)],
+    reaper: &JoinHandle<()>,
+    until: Option<Instant>,
+) {
+    let began = Instant::now();
+    let running = || -> Vec<u16> {
+        workers
+            .iter()
+            .filter_map(|(_, f)| f.as_ref().map(|f| f.load(Ordering::SeqCst)))
+            .filter(|&op| op != 0)
+            .collect()
+    };
+    loop {
+        let ops = running();
+        if ops.is_empty() && reaper.is_finished() {
+            return;
+        }
+        if until.is_some_and(|d| Instant::now() >= d) {
+            let names: Vec<String> = ops
+                .iter()
+                .map(|&op| Opcode::from_u16(op).map_or(format!("{op:#06x}"), |o| format!("{o:?}")))
+                .collect();
+            eprintln!(
+                "rvisor-infra-data: stopping Raft at the shutdown deadline after {} ms with {} \
+                 connection(s) still dispatching [{}]{}",
+                began.elapsed().as_millis(),
+                ops.len(),
+                names.join(", "),
+                if reaper.is_finished() {
+                    ""
+                } else {
+                    " and the reaper still running"
+                }
+            );
+            return;
+        }
+        thread::sleep(Duration::from_millis(1));
     }
 }
 
@@ -407,7 +454,7 @@ fn run_accept_loop(
 ) -> Result<(), DataError> {
     static NEXT_CONN_ID: AtomicU64 = AtomicU64::new(1);
     let active_conns = Arc::new(AtomicUsize::new(0));
-    let spawn = |stream: ConnStream, flag: Option<Arc<AtomicBool>>| {
+    let spawn = |stream: ConnStream, flag: Option<DispatchFlag>| {
         // Shed an excess connection without spawning an OS thread.
         let slot = ConnSlotGuard::try_acquire(&active_conns, max_connections)?;
         let conn_id = NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed);
@@ -423,7 +470,7 @@ fn run_accept_loop(
     };
     // Every connection, with its `InDispatch` flag when a Raft stop will wait on it; the drain
     // ends when the last one is done.
-    let mut workers: Vec<(JoinHandle<()>, Option<Arc<AtomicBool>>)> = Vec::new();
+    let mut workers: Vec<(JoinHandle<()>, Option<DispatchFlag>)> = Vec::new();
     let mut listener = Some(listener);
     let mut deadline: Option<Option<Instant>> = None;
     loop {
@@ -433,20 +480,22 @@ fn run_accept_loop(
             service.signal_shutdown();
             // What is already in the backlog is served its notice; a later connect is refused.
             if let Some(l) = listener.take() {
-                while let Ok(stream) = l.accept() {
-                    workers.extend(spawn(stream, None).map(|h| (h, None)));
+                // Bounded: connects keep arriving until the listener is closed.
+                for _ in 0..max_connections.saturating_add(BACKLOG_DRAIN_SLACK) {
+                    match l.accept() {
+                        Ok(stream) => workers.extend(spawn(stream, None).map(|h| (h, None))),
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                ErrorKind::ConnectionAborted | ErrorKind::Interrupted
+                            ) => {}
+                        Err(_) => break,
+                    }
                 }
                 close_listener(l);
             }
             if let Some(hook) = on_writes_stopped.take() {
-                let dispatching = |w: &(JoinHandle<()>, Option<Arc<AtomicBool>>)| {
-                    w.1.as_ref().is_some_and(|f| f.load(Ordering::SeqCst))
-                };
-                while (workers.iter().any(dispatching) || !reaper.is_finished())
-                    && until.is_none_or(|d| Instant::now() < d)
-                {
-                    thread::sleep(Duration::from_millis(1));
-                }
+                wait_for_dispatches(&workers, reaper, until);
                 hook();
             }
             deadline = Some(until);
@@ -469,7 +518,7 @@ fn run_accept_loop(
             Ok(stream) => {
                 let flag = on_writes_stopped
                     .is_some()
-                    .then(|| Arc::new(AtomicBool::new(false)));
+                    .then(|| Arc::new(AtomicU16::new(0)));
                 workers.extend(spawn(stream, flag.clone()).map(|h| (h, flag)));
             }
             Err(e) if e.kind() == ErrorKind::WouldBlock => thread::sleep(ACCEPT_POLL_SLEEP),
@@ -671,7 +720,7 @@ fn handle_connection(
     stream: ConnStream,
     service: Arc<DataService>,
     stop: Arc<AtomicBool>,
-    in_dispatch: Option<Arc<AtomicBool>>,
+    in_dispatch: Option<DispatchFlag>,
 ) {
     let _ = stream.set_read_timeout(Some(IDLE_READ_TIMEOUT));
     let _ = stream.set_write_timeout(Some(ACTIVE_WRITE_TIMEOUT));
@@ -876,7 +925,9 @@ fn handle_connection(
             }
         }
 
-        let raised = in_dispatch.as_deref().map(InDispatch::raise);
+        let raised = in_dispatch
+            .as_deref()
+            .map(|f| InDispatch::raise(f, hdr.opcode));
         let (result, recycled_buf) = if raised.is_some() && service.is_shutdown() {
             (Err(draining()), req_payload)
         } else {
