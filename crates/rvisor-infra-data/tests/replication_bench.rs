@@ -195,6 +195,7 @@ struct Cell {
     p50_us: u64,
     p99_us: u64,
     redirects: u64,
+    errors: u64,
 }
 
 /// One client on its own object; follows `NotLeader` to the new leader if leadership moves.
@@ -203,6 +204,7 @@ struct Writer {
     target: String,
     conn: DataClient,
     redirects: u64,
+    errors: u64,
 }
 
 impl Writer {
@@ -213,14 +215,16 @@ impl Writer {
             target: leader,
             conn,
             redirects: 0,
+            errors: 0,
         }
     }
 
-    fn call<T>(&mut self, mut f: impl FnMut(&mut DataClient) -> Result<T, DataError>) -> T {
+    /// `None` when the op failed with anything but `NotLeader` (counted in `errors`, not retried).
+    fn call<T>(&mut self, mut f: impl FnMut(&mut DataClient) -> Result<T, DataError>) -> Option<T> {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             match f(&mut self.conn) {
-                Ok(v) => return v,
+                Ok(v) => return Some(v),
                 Err(DataError::NotLeader { leader_addr, .. }) if Instant::now() < deadline => {
                     self.redirects += 1;
                     if leader_addr.is_empty() {
@@ -236,7 +240,11 @@ impl Writer {
                     }
                     self.conn = DataClient::connect_str(&self.target).expect("connect node");
                 }
-                Err(err) => panic!("bench op failed: {err}"),
+                Err(err) => {
+                    eprintln!("bench op failed: {err}");
+                    self.errors += 1;
+                    return None;
+                }
             }
         }
     }
@@ -255,14 +263,15 @@ fn run_cell(group: &Group, op: Op, clients: usize) -> Cell {
                     Op::RingAppend => ObjectKind::Ring,
                 };
                 let req = CreateOrOpenReq::named(kind, "bench", format!("{op:?}-{t}"));
-                let obj = w.call(|c| c.create_or_open(&req)).object_id;
+                let obj = w
+                    .call(|c| c.create_or_open(&req))
+                    .expect("create object")
+                    .object_id;
                 let one = |w: &mut Writer| match op {
-                    Op::CounterAdd => {
-                        w.call(|c| c.counter_add(obj, 1, true));
-                    }
-                    Op::RingAppend => {
-                        w.call(|c| c.ring_append_batch(obj, &[PAYLOAD], true));
-                    }
+                    Op::CounterAdd => w.call(|c| c.counter_add(obj, 1, true)).is_some(),
+                    Op::RingAppend => w
+                        .call(|c| c.ring_append_batch(obj, &[PAYLOAD], true))
+                        .is_some(),
                 };
                 start.wait();
                 let warm_until = Instant::now() + WARMUP;
@@ -270,6 +279,7 @@ fn run_cell(group: &Group, op: Op, clients: usize) -> Cell {
                     one(&mut w);
                 }
                 w.redirects = 0;
+                w.errors = 0;
                 let mut lat = Vec::with_capacity(16_384);
                 let began = Instant::now();
                 let end = began + RUN_FOR;
@@ -278,30 +288,37 @@ fn run_cell(group: &Group, op: Op, clients: usize) -> Cell {
                     if t0 >= end {
                         break;
                     }
-                    one(&mut w);
-                    lat.push(t0.elapsed().as_micros() as u64);
+                    if one(&mut w) {
+                        lat.push(t0.elapsed().as_micros() as u64);
+                    }
                 }
-                (lat, began.elapsed(), w.redirects)
+                (lat, began.elapsed(), w.redirects, w.errors)
             })
         })
         .collect();
     start.wait();
     let mut lat = Vec::new();
     let mut ops_per_s = 0.0;
-    let mut redirects = 0;
+    let (mut redirects, mut errors) = (0, 0);
     for w in workers {
-        let (l, elapsed, r) = w.join().expect("bench worker");
+        let (l, elapsed, r, e) = w.join().expect("bench worker");
         ops_per_s += l.len() as f64 / elapsed.as_secs_f64();
         redirects += r;
+        errors += e;
         lat.extend(l);
     }
     lat.sort_unstable();
-    let pct = |p: f64| lat[((lat.len() as f64 * p) as usize).min(lat.len() - 1)];
+    let pct = |p: f64| {
+        lat.get(((lat.len() as f64 * p) as usize).min(lat.len().saturating_sub(1)))
+            .copied()
+            .unwrap_or(0)
+    };
     Cell {
         ops_per_s,
         p50_us: pct(0.50),
         p99_us: pct(0.99),
         redirects,
+        errors,
     }
 }
 
@@ -323,8 +340,8 @@ fn bench_durable_3node_replication_paths() {
                     };
                     let cell = run_cell(&group, op, clients);
                     println!(
-                        "trial={trial} path={path:?} op={op:?} clients={clients} ops/s={:.0} p50_us={} p99_us={} redirects={}",
-                        cell.ops_per_s, cell.p50_us, cell.p99_us, cell.redirects
+                        "trial={trial} path={path:?} op={op:?} clients={clients} ops/s={:.0} p50_us={} p99_us={} redirects={} errors={}",
+                        cell.ops_per_s, cell.p50_us, cell.p99_us, cell.redirects, cell.errors
                     );
                     results.entry((path, op, clients)).or_default().push(cell);
                 }
@@ -332,8 +349,10 @@ fn bench_durable_3node_replication_paths() {
         }
     }
 
-    println!("\n| op | clients | path | ops/s (min-max) | p50 us (min-max) | p99 us (min-max) |");
-    println!("|---|---:|---|---:|---:|---:|");
+    println!(
+        "\n| op | clients | path | ops/s (min-max) | p50 us (min-max) | p99 us (min-max) | errors |"
+    );
+    println!("|---|---:|---|---:|---:|---:|---:|");
     for op in [Op::CounterAdd, Op::RingAppend] {
         for clients in CLIENTS {
             for path in [ReplPath::HandRolled, ReplPath::Raft] {
@@ -345,10 +364,11 @@ fn bench_durable_3node_replication_paths() {
                     format!("{lo:.0}-{hi:.0}")
                 };
                 println!(
-                    "| {op:?} | {clients} | {path:?} | {} | {} | {} |",
+                    "| {op:?} | {clients} | {path:?} | {} | {} | {} | {} |",
                     span(&|c| c.ops_per_s),
                     span(&|c| c.p50_us as f64),
-                    span(&|c| c.p99_us as f64)
+                    span(&|c| c.p99_us as f64),
+                    cells.iter().map(|c| c.errors).sum::<u64>()
                 );
             }
         }
