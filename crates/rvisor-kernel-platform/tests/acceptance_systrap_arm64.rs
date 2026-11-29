@@ -337,9 +337,16 @@ fn systrap_arm64_syscall_trap_regs_tls_and_thread_movability() {
         open_fds.sort();
         assert_eq!(
             open_fds,
-            vec!["3".to_owned()],
+            vec!["3".to_owned(), "4".to_owned()],
             "stub must close fds 0, 1, 2, notif_fd, and all inherited warden fds"
         );
+        // fd 4 is the MM reply memfd, which the stub holds but never maps.
+        let reply = fs::read_link(format!("/proc/{stub_pid}/fd/4")).expect("readlink fd 4");
+        assert!(
+            reply.to_string_lossy().contains("rvisor-arm64-systrap-reply"),
+            "fd 4 must be the MM reply memfd, got {reply:?}"
+        );
+        assert!(!maps.contains("rvisor-arm64-systrap-reply"));
 
         let mem = host
             .alloc_backing(2 * PAGE_SIZE as usize)
