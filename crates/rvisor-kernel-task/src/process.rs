@@ -1468,7 +1468,7 @@ impl TaskTables {
                 let Some(mut tg_guard) = self.tg_signal_lock.write(&self.thread_groups, tg) else {
                     return GroupStop::Cancelled;
                 };
-                let others = (tg_guard.read(&self.tg_tasks).len() as u32).saturating_sub(1);
+                let others = tg_guard.read(&self.tg_tasks).len().saturating_sub(1);
                 let st = tg_guard.write(&self.tg_sig_state);
                 match enter {
                     _ if st.stopped & GROUP_STOPPED != 0 => {
