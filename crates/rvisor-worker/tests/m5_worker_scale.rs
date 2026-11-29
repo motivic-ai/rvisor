@@ -22,7 +22,9 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use rvisor_blob::{BlobStore, ColdBootSpec, IndexEnvelope, IndexKind, LocalDirStore, MemoryStore};
+use rvisor_blob::{
+    BlobStore, ColdBootSpec, ENVELOPE_VERSION, IndexEnvelope, IndexKind, LocalDirStore, MemoryStore,
+};
 use rvisor_protocol::{
     AdmitDecision, Attempt, BlobClass, BlobId, BlobTag, CancelRequest, CancelStatus, ExitReason,
     ExitRecord, FrameHeader, HashAlgorithm, JobId, JobLimits, JoinResponse, LeaderTerm,
@@ -32,7 +34,7 @@ use rvisor_protocol::{
     TelemetryBatch, TerminateRequest, TerminateStatus, WardenControlMessage, WardenStatus,
     WorkerMessage,
 };
-use rvisor_warden_control::{ControlCommand, WardenControlServer};
+use rvisor_warden_control::{ControlCommand, WardenControlServer, WardenSnapshotCommitted};
 use rvisor_worker::{
     BlobSpecValidator, IMAGE_BUILD_SPEC_MAGIC, SnapshotCommitEvent, SnapshotCommittedHook,
     WardenPool, WardenPoolConfig, WorkerConfig,
@@ -203,6 +205,34 @@ fn m5_warden_helper_mode() {
                 let _ = server.notify_exited(rec);
                 thread::sleep(Duration::from_millis(15));
                 break;
+            }
+            Ok(Some(ControlCommand::Snapshot {
+                request,
+                client_id,
+                correlation_id,
+            })) => {
+                let store = LocalDirStore::open(&blob_dir).expect("open helper blob dir");
+                let mut payload = b"RVSM".to_vec();
+                payload.extend_from_slice(&start.job_id.to_le_bytes());
+                payload.extend_from_slice(&request.epoch.0.to_le_bytes());
+                payload.extend_from_slice(&now_unix_ms().to_le_bytes());
+                let (manifest, _) = store
+                    .put_index(&IndexEnvelope {
+                        version: ENVELOPE_VERSION,
+                        kind: IndexKind::Manifest,
+                        refs: Vec::new(),
+                        payload,
+                    })
+                    .expect("persist helper manifest");
+                let _ = server.notify_snapshot_result(
+                    client_id,
+                    correlation_id,
+                    Ok(WardenSnapshotCommitted {
+                        manifest,
+                        captured_parts: request.parts,
+                        bytes_written: 0,
+                    }),
+                );
             }
             Ok(Some(_)) | Ok(None) => continue,
             Err(_) => break,

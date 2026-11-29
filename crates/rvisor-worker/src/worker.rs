@@ -28,7 +28,7 @@ use rvisor_protocol::{
 
 use crate::cli::WorkerConfig;
 use crate::exposure::{
-    ExposureConfig, ExposureTracker, LocalSnapshotBackend, SnapshotBackend, SnapshotTask,
+    ExposureConfig, ExposureTracker, SnapshotBackend, SnapshotTask, WardenSnapshotBackend,
 };
 use crate::hooks::{
     GpuCleanupReason, ReadOnlyLocalDirSpecValidator, SnapshotCommitEvent, SnapshotCommittedHook,
@@ -1052,7 +1052,7 @@ pub fn run(config: WorkerConfig) -> io::Result<()> {
         negotiated_protocol_version,
         telemetry_interval_ms: join_resp.telemetry_interval_ms,
         pool,
-        snapshot_backend: Arc::new(LocalSnapshotBackend),
+        snapshot_backend: Arc::new(WardenSnapshotBackend),
         spec_validator,
         snapshot_committed_hook,
         hooks: WorkerHooks::default_for_gpu_count(probe.gpu_count),
@@ -1738,6 +1738,7 @@ fn admit_fresh_item(
     let leader_term_advanced = leader_term > prev_leader_term;
 
     let initial_exposure_bytes = u64::from(item.limits.memory_mib).saturating_mul(1024 * 1024);
+    let is_manifest = matches!(item.source, SpawnSource::Manifest { .. });
 
     // Enforce the exact same `<= now_ms` cutoff used by `prune_expired_entries`
     // and `handle_cancel_request`: once a request's deadline has passed, its
@@ -1750,10 +1751,17 @@ fn admit_fresh_item(
         Some(RefusalReason::Draining)
     } else if let Err(reason) = spec_validation {
         Some(reason)
-    } else if !matches!(item.source, SpawnSource::ColdBoot { .. }) {
+    } else if is_manifest && shared.negotiated_protocol_version < 2 {
         Some(RefusalReason::UnsupportedBuild)
     } else if state.sandboxes.contains_key(&item.job_id) {
         Some(RefusalReason::InvalidSpec)
+    } else if is_manifest
+        && state
+            .exited_sandboxes
+            .get(&item.job_id)
+            .is_some_and(|&exited| exited >= item.epoch)
+    {
+        Some(RefusalReason::Tombstoned)
     } else if !state.can_fit(item.limits)
         || !state
             .exposure
@@ -1774,10 +1782,6 @@ fn admit_fresh_item(
         }
         return Ok(ItemAdmission::Refuse(reason));
     }
-
-    let SpawnSource::ColdBoot { spec: spec_blob } = item.source else {
-        unreachable!("checked above");
-    };
 
     let prestarted = shared.pool.try_acquire();
     let (socket_path, exit_journal_path) = if let Some(ref pre) = prestarted {
@@ -1844,7 +1848,6 @@ fn admit_fresh_item(
 
     Ok(ItemAdmission::Launch(Box::new(FreshLaunchSpec {
         item,
-        spec_blob,
         worker_id: state.worker_id,
         lease_fence_deadline,
         lease_deadline_ms,
@@ -2382,6 +2385,7 @@ fn execute_snapshot_fenced(
         parts: req.parts,
         dirty_bytes,
         blob_dir: &shared.blob_dir,
+        warden: control,
     }) {
         Ok(exec) => {
             // Reject malformed backend results before mutating exposure or notifying hooks.
@@ -2848,6 +2852,7 @@ fn run_pass_scheduler_once(shared: &WorkerShared) {
             parts: SnapshotParts::FS_AND_MEMORY,
             dirty_bytes,
             blob_dir: &shared.blob_dir,
+            warden: &control,
         }) {
             if exec.manifest.is_zero() || exec.captured_parts.validate().is_err() {
                 continue;
@@ -2996,6 +3001,7 @@ fn elapsed_us(start: Instant) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::exposure::LocalSnapshotBackend;
 
     fn test_worker_state(lease_duration_ms: u64, fence_margin_ms: u64) -> WorkerState {
         WorkerState {

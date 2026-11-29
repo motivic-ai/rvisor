@@ -10,17 +10,18 @@ use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use rvisor_protocol::{
-    BlobId, ExitReason, ExitRecord, MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION,
-    RECORD_VERSION, ReadyOutcome, SpawnItem, SpawnReadyEvent, WorkerId, WorkerMessage,
+    ExitReason, ExitRecord, MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION, RECORD_VERSION,
+    ReadyOutcome, SpawnItem, SpawnReadyEvent, SpawnSource, WorkerId, WorkerMessage,
     is_supported_version,
 };
 use rvisor_warden_control::{
-    WardenControlMessage, WardenStartColdBoot, WardenStatus, WardenTerminate,
+    WardenControlMessage, WardenSnapshot, WardenSnapshotCommitted, WardenStartColdBoot,
+    WardenStartFromManifest, WardenStatus, WardenTerminate,
 };
 
 use crate::journal::{ActiveSandboxRecord, now_unix_ms, read_exit_journal};
@@ -67,9 +68,12 @@ impl PendingLeaseRenew {
     }
 }
 
+type SnapshotReply = Result<WardenSnapshotCommitted, String>;
+
 #[derive(Default)]
 struct SandboxControlInner {
     write_stream: Option<UnixStream>,
+    pending_snapshot: Option<(u64, mpsc::SyncSender<SnapshotReply>)>,
     pending_terminate: Option<u32>,
     pending_renew: Option<PendingLeaseRenew>,
     terminate_deadline: Option<Instant>,
@@ -86,6 +90,7 @@ pub struct SandboxControl {
     inner: Mutex<SandboxControlInner>,
     renew_acks: AtomicU64,
     force_fence_killed: AtomicBool,
+    ready: AtomicBool,
     next_corr_id: AtomicU64,
 }
 
@@ -107,6 +112,7 @@ impl SandboxControl {
             inner: Mutex::new(SandboxControlInner::default()),
             renew_acks: AtomicU64::new(0),
             force_fence_killed: AtomicBool::new(false),
+            ready: AtomicBool::new(false),
             next_corr_id: AtomicU64::new(10),
         }
     }
@@ -125,6 +131,7 @@ impl SandboxControl {
             }),
             renew_acks: AtomicU64::new(0),
             force_fence_killed: AtomicBool::new(false),
+            ready: AtomicBool::new(false),
             next_corr_id: AtomicU64::new(10),
         }
     }
@@ -307,6 +314,82 @@ impl SandboxControl {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.closed = true;
         guard.write_stream = None;
+        guard.pending_snapshot = None;
+    }
+
+    /// Record that the warden reported (or was re-attached in) `Running`.
+    pub fn mark_ready(&self) {
+        self.ready.store(true, Ordering::Release);
+    }
+
+    /// Ask the running warden for a live snapshot and wait up to `timeout` for the
+    /// committed manifest. Runs on the caller's thread; the reply is routed here by
+    /// the sandbox's supervisor thread, which owns the read half.
+    pub fn request_snapshot(
+        &self,
+        request: WardenSnapshot,
+        timeout: Duration,
+    ) -> Result<WardenSnapshotCommitted, String> {
+        let ver = self.protocol_version();
+        if ver < 2 {
+            return Err("warden control session is wire v1; live snapshot needs v2".into());
+        }
+        let corr = self.next_corr_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = mpsc::sync_channel(1);
+        {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.closed || guard.terminated || !self.ready.load(Ordering::Acquire) {
+                return Err("sandbox is not running".into());
+            }
+            if guard.pending_snapshot.is_some() {
+                return Err("a snapshot is already in flight for this sandbox".into());
+            }
+            let Some(ref mut stream) = guard.write_stream else {
+                return Err("warden control stream is not attached".into());
+            };
+            let _ = stream.set_write_timeout(Some(WARDEN_WRITE_TIMEOUT));
+            write_warden_frame_with_version(
+                stream,
+                ver,
+                &WardenControlMessage::Snapshot(request),
+                corr,
+            )
+            .map_err(|err| format!("failed to send Snapshot to warden: {err}"))?;
+            guard.pending_snapshot = Some((corr, tx));
+        }
+        match rx.recv_timeout(timeout) {
+            Ok(reply) => reply,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                if guard
+                    .pending_snapshot
+                    .as_ref()
+                    .is_some_and(|(c, _)| *c == corr)
+                {
+                    guard.pending_snapshot = None;
+                }
+                Err(format!("warden snapshot timed out after {timeout:?}"))
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                Err("sandbox exited while snapshot was in flight".into())
+            }
+        }
+    }
+
+    /// Deliver a warden reply to the in-flight snapshot with `correlation_id`.
+    /// Returns `false` if no snapshot was waiting on it.
+    fn complete_snapshot(&self, correlation_id: u64, reply: SnapshotReply) -> bool {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        match guard.pending_snapshot.take() {
+            Some((corr, tx)) if corr == correlation_id => {
+                let _ = tx.send(reply);
+                true
+            }
+            other => {
+                guard.pending_snapshot = other;
+                false
+            }
+        }
     }
 
     pub fn is_alive(&self) -> bool {
@@ -403,6 +486,7 @@ pub fn probe_and_reattach_with_version(
                             write_stream,
                             warden_protocol_version,
                         ));
+                        control.mark_ready();
                         return RecoveryOutcome::StillAlive(ReattachedWarden {
                             record: active.clone(),
                             read_stream: stream,
@@ -504,10 +588,10 @@ pub fn probe_and_reattach_with_version(
 
 /// Parameters required to launch and supervise a newly admitted sandbox.
 pub struct FreshLaunchSpec {
+    /// Spawn item; its `source` and `mode` pick `StartColdBoot` or `StartFromManifest`.
     pub item: SpawnItem,
-    pub spec_blob: BlobId,
     pub worker_id: WorkerId,
-    /// Monotonic lease fence deadline recomputed right before sending `StartColdBoot`.
+    /// Monotonic lease fence deadline recomputed right before sending the start message.
     pub lease_fence_deadline: Option<Instant>,
     /// Fallback duration in milliseconds used only when `lease_fence_deadline` is `None`.
     pub lease_deadline_ms: u64,
@@ -690,7 +774,7 @@ fn run_fresh_supervisor(shared: Arc<WorkerShared>, mut spec: FreshLaunchSpec) {
     };
     let _ = stream.set_write_timeout(Some(WARDEN_WRITE_TIMEOUT));
 
-    // Fence check #2: abort before sending StartColdBoot and recompute monotonic
+    // Fence check #2: abort before sending the start message and recompute monotonic
     // remaining lease right at send time so startup delay never inflates warden fence.
     if spec.control.was_force_fence_killed() {
         fail_startup(
@@ -720,14 +804,31 @@ fn run_fresh_supervisor(shared: Arc<WorkerShared>, mut spec: FreshLaunchSpec) {
         return;
     }
 
-    let start_msg = WardenControlMessage::StartColdBoot(WardenStartColdBoot {
-        job_id: spec.item.job_id,
-        worker_id: spec.worker_id,
-        attempt: spec.item.attempt,
-        epoch: spec.item.epoch,
-        spec_blob: spec.spec_blob,
-        lease_deadline_ms: effective_lease_ms,
-    });
+    let start_msg = match spec.item.source {
+        SpawnSource::ColdBoot { spec: spec_blob } => {
+            WardenControlMessage::StartColdBoot(WardenStartColdBoot {
+                job_id: spec.item.job_id,
+                worker_id: spec.worker_id,
+                attempt: spec.item.attempt,
+                epoch: spec.item.epoch,
+                spec_blob,
+                lease_deadline_ms: effective_lease_ms,
+            })
+        }
+        SpawnSource::Manifest {
+            manifest,
+            spec: spec_blob,
+        } => WardenControlMessage::StartFromManifest(WardenStartFromManifest {
+            job_id: spec.item.job_id,
+            worker_id: spec.worker_id,
+            attempt: spec.item.attempt,
+            epoch: spec.item.epoch,
+            manifest,
+            spec_blob,
+            mode: spec.item.mode,
+            lease_deadline_ms: effective_lease_ms,
+        }),
+    };
     if let Err(err) =
         write_warden_frame_with_version(&mut stream, spec.warden_protocol_version, &start_msg, 1)
     {
@@ -736,7 +837,7 @@ fn run_fresh_supervisor(shared: Arc<WorkerShared>, mut spec: FreshLaunchSpec) {
             &spec,
             Some(child),
             -1,
-            format!("failed to send StartColdBoot: {err}"),
+            format!("failed to send start to warden: {err}"),
         );
         return;
     }
@@ -795,6 +896,7 @@ fn run_fresh_supervisor(shared: Arc<WorkerShared>, mut spec: FreshLaunchSpec) {
                     return;
                 }
                 let endpoint = spec.socket_path.to_string_lossy().into_owned();
+                spec.control.mark_ready();
                 if !shared.mark_sandbox_running_if_unfenced(
                     spec.item.job_id,
                     spec.item.request_id,
@@ -1048,6 +1150,17 @@ fn monitor_warden_until_exit(
             }
             Ok(FrameRead::Frame(_, WardenControlMessage::RenewLeaseAck)) => {
                 control.record_renew_ack();
+                continue;
+            }
+            Ok(FrameRead::Frame(hdr, WardenControlMessage::SnapshotCommitted(c))) => {
+                control.complete_snapshot(hdr.correlation_id, Ok(c));
+                continue;
+            }
+            Ok(FrameRead::Frame(hdr, WardenControlMessage::Error { code, message })) => {
+                control.complete_snapshot(
+                    hdr.correlation_id,
+                    Err(format!("warden snapshot failed ({code}): {message}")),
+                );
                 continue;
             }
             Ok(FrameRead::Frame(_, _)) => continue,
