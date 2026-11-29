@@ -12,6 +12,11 @@
 //! cargo test --release -p rvisor-infra-data --test multihost -- --ignored --exact --nocapture multihost_local
 //! ```
 //!
+//! `multihost_driver` and `multihost_local` take `RVISOR_BENCH_RUN_MS` (measured time per cell),
+//! `RVISOR_BENCH_TRIALS` and `RVISOR_BENCH_FAILOVER_TRIALS`; the header line prints the values used.
+//! A cell or failover trial that fails is printed as `FAILED ...` and the run goes on; any failure
+//! makes the driver exit non-zero at the end.
+//!
 //! Control channel: one line per request (`HELLO`, `PING`, `RV_START`, `RV_PEERS`, `RV_CLIENTS`,
 //! `NATS_START`, `KILL`, `STOP`, `DONE`), one line per reply (`OK ...` or `ERR ...`).
 
@@ -24,12 +29,13 @@ use std::env;
 use std::fmt;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Write};
-use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Barrier};
-use std::thread;
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use nats::{NatsClient, NatsFrame};
@@ -45,6 +51,10 @@ const RETRY_FOR: Duration = Duration::from_secs(30);
 const NODES: u64 = 3;
 const BATCH: usize = 64;
 const FAILOVER_WRITERS: usize = 4;
+/// Per ring, far more than a cell writes; a ring that evicts anyway counts an error. The NATS
+/// stream has no limit.
+const RING_MAX_BYTES: u64 = 1 << 30;
+const RING_CAPACITY: u64 = RING_MAX_BYTES / 64;
 const KEY: &[u8] = b"k";
 const VALUE: [u8; 64] = [0x5A; 64];
 const DIRECT_GET: &str = "$JS.API.DIRECT.GET.KV_bench";
@@ -63,17 +73,45 @@ struct Config {
     failover_trials: usize,
     /// Writes run this long before the kill, and this long after the first write that follows it.
     failover_run: Duration,
+    /// Whether a node without `nats-server`, or with another version of it, fails the run.
+    require_nats: bool,
 }
 
+/// The defaults of [`full`].
 const FULL: Config = Config {
     ops: &OPS,
     clients: &[1, 16],
-    trials: 3,
+    trials: 4,
     warmup: Duration::from_millis(200),
-    run_for: Duration::from_secs(2),
-    failover_trials: 3,
+    run_for: Duration::from_secs(5),
+    failover_trials: 5,
     failover_run: Duration::from_secs(1),
+    require_nats: true,
 };
+
+/// A positive number from the environment, or `default` when the variable is unset or empty.
+fn env_count(name: &str, default: u64) -> u64 {
+    let Some(v) = env_var(name) else {
+        return default;
+    };
+    match v.parse() {
+        Ok(n) if n > 0 => n,
+        _ => panic!("{name}=`{v}` is not a positive number"),
+    }
+}
+
+fn full() -> Config {
+    Config {
+        trials: env_count("RVISOR_BENCH_TRIALS", FULL.trials as u64) as usize,
+        run_for: Duration::from_millis(env_count(
+            "RVISOR_BENCH_RUN_MS",
+            FULL.run_for.as_millis() as u64,
+        )),
+        failover_trials: env_count("RVISOR_BENCH_FAILOVER_TRIALS", FULL.failover_trials as u64)
+            as usize,
+        ..FULL
+    }
+}
 
 /// One op of each kind, both systems, every control command, one failover.
 const SMOKE: Config = Config {
@@ -93,6 +131,7 @@ const SMOKE: Config = Config {
     run_for: Duration::from_millis(100),
     failover_trials: 1,
     failover_run: Duration::from_millis(200),
+    require_nats: false,
 };
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -163,9 +202,9 @@ impl Op {
                  driven here)",
             ),
             Op::DictGet => Some(
-                "NATS has no linearizable read: MSG.GET is answered by the stream leader from \
-                 its own store without a quorum round (DictGetStale), DIRECT.GET by any \
-                 replica (DictGetReplica)",
+                "NATS has no linearizable read: DIRECT.GET is answered by one replica from its \
+                 own store without a quorum round (DictGetStale asks through the stream \
+                 leader's server, DictGetReplica through all three)",
             ),
             _ => None,
         }
@@ -200,6 +239,10 @@ impl System {
 }
 
 struct Cell {
+    /// The node that led the group when the cell began.
+    leader: u64,
+    /// Successful calls in the measured window, all clients together.
+    samples: usize,
     calls_per_s: f64,
     msgs_per_s: f64,
     p50_us: u64,
@@ -213,7 +256,10 @@ impl fmt::Display for Cell {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "calls/s={:.0} msgs/s={:.0} p50_us={} p99_us={} redirects={} unknown={} errors={}",
+            "leader={} samples={} calls/s={:.0} msgs/s={:.0} p50_us={} p99_us={} redirects={} \
+             unknown={} errors={}",
+            self.leader,
+            self.samples,
             self.calls_per_s,
             self.msgs_per_s,
             self.p50_us,
@@ -235,7 +281,9 @@ struct Tally {
     errors: u64,
 }
 
-fn summarize(tallies: Vec<Tally>, batch: usize) -> Cell {
+/// Percentiles are nearest-rank over the successful calls: below 100 samples `p99_us` is the
+/// largest one.
+fn summarize(leader: u64, tallies: Vec<Tally>, batch: usize) -> Cell {
     let mut lat = Vec::new();
     let (mut calls_per_s, mut redirects, mut unknown, mut errors) = (0.0, 0, 0, 0);
     for t in tallies {
@@ -246,16 +294,18 @@ fn summarize(tallies: Vec<Tally>, batch: usize) -> Cell {
         lat.extend(t.lat_us);
     }
     lat.sort_unstable();
-    let pct = |p: f64| {
-        lat.get(((lat.len() as f64 * p) as usize).min(lat.len().saturating_sub(1)))
+    let pct = |p: usize| {
+        lat.get((lat.len() * p).div_ceil(100).saturating_sub(1))
             .copied()
             .unwrap_or(0)
     };
     Cell {
+        leader,
+        samples: lat.len(),
         calls_per_s,
         msgs_per_s: calls_per_s * batch as f64,
-        p50_us: pct(0.50),
-        p99_us: pct(0.99),
+        p50_us: pct(50),
+        p99_us: pct(99),
         redirects,
         unknown,
         errors,
@@ -277,6 +327,15 @@ fn timed(run_for: Duration, mut one: impl FnMut() -> bool) -> (Vec<u64>, Duratio
         }
     }
     (lat, began.elapsed())
+}
+
+/// Joins every thread before passing on a panic from one, so that none outlives its cell.
+fn join_all<T>(threads: Vec<JoinHandle<T>>) -> Vec<T> {
+    let joined: Vec<_> = threads.into_iter().map(JoinHandle::join).collect();
+    joined
+        .into_iter()
+        .map(|r| r.unwrap_or_else(|p| panic::resume_unwind(p)))
+        .collect()
 }
 
 fn env_var(name: &str) -> Option<String> {
@@ -405,6 +464,8 @@ struct Agent {
     nats_bin: Option<PathBuf>,
     nats_version: String,
     cell: u64,
+    /// Servers that exited without being told to, over the whole run.
+    died: u64,
     rv: Option<ChildGuard>,
     nats: Option<ChildGuard>,
 }
@@ -412,6 +473,14 @@ struct Agent {
 impl Agent {
     fn cell_dir(&self) -> PathBuf {
         self.dir.join(format!("cell-{}", self.cell))
+    }
+
+    /// The cell's directory, emptied: an aborted run may have left one under the same name.
+    fn fresh_cell_dir(&self) -> Result<PathBuf, String> {
+        let dir = self.cell_dir();
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+        Ok(dir)
     }
 
     fn peers(&self) -> impl Iterator<Item = u64> + use<> {
@@ -467,8 +536,7 @@ impl Agent {
         if self.rv.is_some() || self.nats.is_some() {
             return Err("RV_START while a server is running".into());
         }
-        let dir = self.cell_dir();
-        fs::create_dir_all(&dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+        let dir = self.fresh_cell_dir()?;
         let any_port = SocketAddr::new(self.ip, 0).to_string();
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_rvisor-infra-data"));
         cmd.arg("--node-id")
@@ -506,8 +574,7 @@ impl Agent {
             return Err("NATS_START while a server is running".into());
         }
         let bin = self.nats_bin.clone().ok_or("nats-server not found")?;
-        let dir = self.cell_dir().join("nats");
-        fs::create_dir_all(&dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+        let dir = self.fresh_cell_dir()?;
         let route = route.unwrap_or("nats-route://127.0.0.1:1");
         let conf = format!(
             "server_name: n{id}\n\
@@ -548,6 +615,7 @@ impl Agent {
             if let Some(mut c) = slot
                 && let Some(st) = c.exited()
             {
+                self.died += 1;
                 err = Some(format!(
                     "{name} exited on its own ({st}):\n{}",
                     c.log_tail()
@@ -557,6 +625,15 @@ impl Agent {
         let _ = fs::remove_dir_all(self.cell_dir());
         self.cell += 1;
         err.map_or(Ok(String::new()), Err)
+    }
+
+    /// The last `stop`; an error if any server of the run died on its own.
+    fn finish(&mut self) -> Result<String, String> {
+        let last = self.stop()?;
+        match self.died {
+            0 => Ok(last),
+            n => Err(format!("{n} of this node's servers exited on their own")),
+        }
     }
 }
 
@@ -614,6 +691,7 @@ fn run_node() -> Result<(), String> {
         nats_bin,
         nats_version,
         cell: 0,
+        died: 0,
         rv: None,
         nats: None,
     };
@@ -632,7 +710,7 @@ fn run_node() -> Result<(), String> {
         let cmd = line.trim();
         let done = cmd == "DONE";
         let result = if done {
-            agent.stop()
+            agent.finish()
         } else {
             agent.handle(cmd)
         };
@@ -662,26 +740,35 @@ struct Ctl {
 }
 
 impl Ctl {
-    fn cmd(&mut self, line: &str) -> String {
+    /// `Err` is the node's `ERR` reply. A channel that fails is closed before the panic, so that
+    /// no later command reads a reply out of step and the node sees the driver go.
+    fn try_cmd(&mut self, line: &str) -> Result<String, String> {
         let id = self.id;
-        writeln!(self.writer, "{line}").unwrap_or_else(|e| panic!("node {id}: send {line}: {e}"));
         let mut reply = String::new();
-        let n = self
-            .reader
-            .read_line(&mut reply)
-            .unwrap_or_else(|e| panic!("node {id}: {line}: {e}"));
-        assert!(n > 0, "node {id} closed the control channel during {line}");
+        let sent = writeln!(self.writer, "{line}");
+        match sent.and_then(|()| self.reader.read_line(&mut reply)) {
+            Ok(n) if n > 0 => {}
+            other => {
+                let _ = self.writer.shutdown(Shutdown::Both);
+                panic!("node {id}: control channel failed during {line}: {other:?}");
+            }
+        }
         let reply = reply.trim_end();
         match reply.strip_prefix("OK") {
-            Some(rest) => rest.trim_start().to_owned(),
-            None => panic!("node {id}: {line}: {reply}"),
+            Some(rest) => Ok(rest.trim_start().to_owned()),
+            None => Err(format!("node {id}: {line}: {reply}")),
         }
+    }
+
+    fn cmd(&mut self, line: &str) -> String {
+        self.try_cmd(line).unwrap_or_else(|e| panic!("{e}"))
     }
 }
 
 struct Nodes {
     ctl: Vec<Ctl>,
-    nats_version: Option<String>,
+    /// The one `nats-server` version on every node, or what the nodes have instead.
+    nats: Result<String, String>,
 }
 
 impl Nodes {
@@ -713,7 +800,7 @@ impl Nodes {
             streams.push((*id, s));
         }
         let mut ctl = Vec::new();
-        let mut versions = HashSet::new();
+        let mut versions = Vec::new();
         for (id, s) in streams {
             let _ = s.set_nodelay(true);
             s.set_read_timeout(Some(CTL_TIMEOUT)).expect("set timeout");
@@ -727,22 +814,31 @@ impl Nodes {
             let hello = c.cmd("HELLO");
             let (got, ver) = hello.split_once(' ').unwrap_or((hello.as_str(), "none"));
             assert_eq!(got, id.to_string(), "node at slot {id} says it is {got}");
-            versions.insert(ver.to_owned());
+            versions.push(ver.to_owned());
             ctl.push(c);
         }
-        let nats_version = match versions.len() {
-            1 if !versions.contains("none") => versions.into_iter().next(),
-            _ => {
-                eprintln!("NATS cells skipped: nats-server versions on the nodes: {versions:?}");
-                None
-            }
+        let nats = if versions[0] != "none" && versions.iter().all(|v| *v == versions[0]) {
+            Ok(versions.swap_remove(0))
+        } else {
+            Err(format!(
+                "nats-server on nodes 1, 2, 3: {}",
+                versions.join(", ")
+            ))
         };
-        Self { ctl, nats_version }
+        Self { ctl, nats }
     }
 
-    fn stop_all(&mut self) {
-        for c in &mut self.ctl {
-            c.cmd("STOP");
+    /// Stops every node's servers; `Err` if one had exited on its own. Every node is asked.
+    fn stop_all(&mut self) -> Result<(), String> {
+        let died: Vec<String> = self
+            .ctl
+            .iter_mut()
+            .filter_map(|c| c.try_cmd("STOP").err())
+            .collect();
+        if died.is_empty() {
+            Ok(())
+        } else {
+            Err(died.join("; "))
         }
     }
 
@@ -890,7 +986,9 @@ impl RvClient {
                     return None;
                 }
                 Err(e) => {
-                    eprintln!("rvisor op failed: {e}");
+                    if self.errors == 0 {
+                        eprintln!("rvisor op failed: {e}");
+                    }
                     self.errors += 1;
                     return None;
                 }
@@ -925,19 +1023,24 @@ fn rv_cell(g: &RvGroup, op: Op, clients: usize, cfg: &Config) -> Cell {
         Op::RingAppend { .. } => ObjectKind::Ring,
         Op::DictGet | Op::DictGetStale | Op::DictGetReplica => ObjectKind::Dict,
     };
-    let start = Arc::new(Barrier::new(clients + 1));
-    let workers: Vec<_> = (0..clients)
+    // Every client is set up before any thread starts, so a failed setup leaves none behind.
+    let ready: Vec<_> = (0..clients)
         .map(|t| {
             let mut cli = RvClient::new(g.addrs.clone(), g.leader.clone());
-            let req = CreateOrOpenReq::named(kind, "bench", format!("c{t}"));
+            let mut req = CreateOrOpenReq::named(kind, "bench", format!("c{t}"));
+            if kind == ObjectKind::Ring {
+                req.capacity = RING_CAPACITY;
+                req.max_bytes = RING_MAX_BYTES;
+            }
             let obj = cli
                 .call_retry("create object", |c| c.create_or_open(&req))
                 .object_id;
             if kind == ObjectKind::Dict {
                 cli.call_retry("preload dict", |c| c.dict_put(obj, &[(KEY, VALUE)], true));
             }
+            let home = g.addrs[t % g.addrs.len()].clone();
             if op == Op::DictGetReplica {
-                cli.target = g.addrs[t % g.addrs.len()].clone();
+                cli.target = home.clone();
                 cli.conn = None;
                 let deadline = Instant::now() + RETRY_FOR;
                 while !cli
@@ -951,6 +1054,13 @@ fn rv_cell(g: &RvGroup, op: Op, clients: usize, cfg: &Config) -> Cell {
                     thread::sleep(Duration::from_millis(10));
                 }
             }
+            (cli, obj, home)
+        })
+        .collect();
+    let start = Arc::new(Barrier::new(clients + 1));
+    let workers: Vec<_> = ready
+        .into_iter()
+        .map(|(mut cli, obj, home)| {
             let start = Arc::clone(&start);
             let (warmup, run_for) = (cfg.warmup, cfg.run_for);
             thread::spawn(move || {
@@ -979,6 +1089,16 @@ fn rv_cell(g: &RvGroup, op: Op, clients: usize, cfg: &Config) -> Cell {
                 }
                 cli.reset();
                 let (lat_us, elapsed) = timed(run_for, || one(&mut cli));
+                if op == Op::DictGetReplica {
+                    assert_eq!(cli.target, home, "a DictGetReplica client left its member");
+                }
+                if kind == ObjectKind::Ring
+                    && let Some(s) = cli.call(|c| c.ring_stats(obj))
+                    && s.earliest_seq > 0
+                {
+                    eprintln!("a ring evicted {} items within its cell", s.earliest_seq);
+                    cli.errors += 1;
+                }
                 Tally {
                     lat_us,
                     elapsed,
@@ -990,13 +1110,7 @@ fn rv_cell(g: &RvGroup, op: Op, clients: usize, cfg: &Config) -> Cell {
         })
         .collect();
     start.wait();
-    summarize(
-        workers
-            .into_iter()
-            .map(|w| w.join().expect("rvisor client"))
-            .collect(),
-        op.batch(),
-    )
+    summarize(g.node_of(&g.leader), join_all(workers), op.batch())
 }
 
 /// A running 3-server JetStream cluster; `clients[i]` is server `n{i + 1}`'s client address.
@@ -1022,12 +1136,12 @@ impl NatsGroup {
     }
 
     /// Creates the R3 file stream the op writes to (retrying while JetStream elects its meta
-    /// leader) and returns the client address of the stream leader's server.
-    fn stream(&self, op: Op) -> SocketAddr {
+    /// leader) and returns the node of the stream leader's server.
+    fn stream(&self, op: Op) -> u64 {
         let (name, config) = match op {
             Op::RingAppend { .. } => (
                 "RING",
-                r#"{"name":"RING","subjects":["ring.>"],"storage":"file","num_replicas":3,"retention":"limits","discard":"old","max_bytes":1073741824}"#,
+                r#"{"name":"RING","subjects":["ring.>"],"storage":"file","num_replicas":3,"retention":"limits","discard":"old"}"#,
             ),
             _ => (
                 "KV_bench",
@@ -1054,8 +1168,8 @@ impl NatsGroup {
                         .find("\"leader\":\"n")
                         .and_then(|i| info[i + 11..].chars().next())
                         .and_then(|d| d.to_digit(10));
-                    if let Some(n) = leader {
-                        return self.clients[n as usize - 1];
+                    if let Some(n) = leader.filter(|n| (1..=NODES as u32).contains(n)) {
+                        return n.into();
                     }
                     last_err = "no stream leader yet".into();
                 }
@@ -1080,27 +1194,10 @@ impl NatsConn {
         Ok(Self { c, inbox })
     }
 
-    /// `STREAM.MSG.GET`: a JSON reply from the stream leader.
-    fn get(&mut self, api: &str, body: &[u8]) -> Result<(), String> {
-        self.c.write_pub_raw(api, Some(&self.inbox), body)?;
-        self.c.flush()?;
-        match self.c.read_frame()? {
-            NatsFrame::Msg { payload_len, .. } => {
-                let p = self.c.payload(payload_len);
-                let has = |s: &[u8]| p.windows(s.len()).any(|w| w == s);
-                if has(b"\"message\"") && !has(b"\"error\"") {
-                    Ok(())
-                } else {
-                    Err(format!("MSG.GET: {}", String::from_utf8_lossy(p)))
-                }
-            }
-            _ => Err("MSG.GET: unexpected frame".into()),
-        }
-    }
-
-    /// `DIRECT.GET`: headers plus the raw value from whichever replica answers first.
-    fn direct_get(&mut self, api: &str, body: &[u8]) -> Result<(), String> {
-        self.c.write_pub_raw(api, Some(&self.inbox), body)?;
+    /// `DIRECT.GET`: headers plus the raw value, from one replica. The replicas subscribe as a
+    /// queue group, and NATS hands a request to a member on the client's own server first.
+    fn direct_get(&mut self, body: &[u8]) -> Result<(), String> {
+        self.c.write_pub_raw(DIRECT_GET, Some(&self.inbox), body)?;
         self.c.flush()?;
         match self.c.read_frame()? {
             NatsFrame::HMsg {
@@ -1122,15 +1219,15 @@ impl NatsConn {
 /// The NATS counterpart of [`rv_cell`]: one stream (one Raft group) for all clients, a subject
 /// per client, every client on the stream leader's server except for `DictGetReplica`, whose
 /// clients are spread over the three servers. A batch is `batch` publishes in flight, then their
-/// acks. A failed call reconnects; its error lands in `errors`.
+/// acks. Both reads are `DIRECT.GET`, what a KV client sends when the stream allows it. A failed
+/// call reconnects; its error lands in `errors`.
 fn nats_cell(g: &NatsGroup, op: Op, clients: usize, cfg: &Config) -> Cell {
     let leader = g.stream(op);
-    let start = Arc::new(Barrier::new(clients + 1));
-    let workers: Vec<_> = (0..clients)
+    let ready: Vec<_> = (0..clients)
         .map(|t| {
             let addr = match op {
                 Op::DictGetReplica => g.clients[t % g.clients.len()],
-                _ => leader,
+                _ => g.clients[leader as usize - 1],
             };
             let mut conn = NatsConn::open(addr, t).expect("connect nats");
             let subject = match op {
@@ -1138,14 +1235,12 @@ fn nats_cell(g: &NatsGroup, op: Op, clients: usize, cfg: &Config) -> Cell {
                 _ => format!("$KV.bench.k{t}"),
             };
             let get_body = format!(r#"{{"last_by_subj":"{subject}"}}"#);
-            if matches!(op, Op::DictGetStale | Op::DictGetReplica) {
+            if !matches!(op, Op::RingAppend { .. }) {
                 conn.c
                     .js_publish_batch(&subject, &conn.inbox, &VALUE, 1)
                     .expect("preload kv");
-            }
-            if op == Op::DictGetReplica {
                 let deadline = Instant::now() + RETRY_FOR;
-                while let Err(e) = conn.direct_get(DIRECT_GET, get_body.as_bytes()) {
+                while let Err(e) = conn.direct_get(get_body.as_bytes()) {
                     assert!(
                         Instant::now() < deadline,
                         "replica never applied the preload: {e}"
@@ -1154,6 +1249,13 @@ fn nats_cell(g: &NatsGroup, op: Op, clients: usize, cfg: &Config) -> Cell {
                     thread::sleep(Duration::from_millis(10));
                 }
             }
+            (t, addr, conn, subject, get_body)
+        })
+        .collect();
+    let start = Arc::new(Barrier::new(clients + 1));
+    let workers: Vec<_> = ready
+        .into_iter()
+        .map(|(t, addr, mut conn, subject, get_body)| {
             let start = Arc::clone(&start);
             let (warmup, run_for) = (cfg.warmup, cfg.run_for);
             thread::spawn(move || {
@@ -1165,12 +1267,14 @@ fn nats_cell(g: &NatsGroup, op: Op, clients: usize, cfg: &Config) -> Cell {
                             conn.c
                                 .js_publish_batch(&subject, &conn.inbox, &payload, batch)
                         }
-                        Op::DictGetReplica => conn.direct_get(DIRECT_GET, get_body.as_bytes()),
-                        _ => conn.get("$JS.API.STREAM.MSG.GET.KV_bench", get_body.as_bytes()),
+                        _ => conn.direct_get(get_body.as_bytes()),
                     };
                     if let Err(e) = r {
-                        eprintln!("nats op failed: {e}");
+                        if *errors == 0 {
+                            eprintln!("nats op failed: {e}");
+                        }
                         *errors += 1;
+                        thread::sleep(Duration::from_millis(10));
                         if let Ok(c) = NatsConn::open(addr, t) {
                             *conn = c;
                         }
@@ -1195,13 +1299,7 @@ fn nats_cell(g: &NatsGroup, op: Op, clients: usize, cfg: &Config) -> Cell {
         })
         .collect();
     start.wait();
-    summarize(
-        workers
-            .into_iter()
-            .map(|w| w.join().expect("nats client"))
-            .collect(),
-        op.batch(),
-    )
+    summarize(leader, join_all(workers), op.batch())
 }
 
 #[derive(Default)]
@@ -1216,9 +1314,31 @@ struct WriterLog {
     errors: u64,
 }
 
+/// The failover writers, stopped and joined on every path so that none outlives its trial.
+struct Writers {
+    stop: Arc<AtomicBool>,
+    threads: Vec<JoinHandle<WriterLog>>,
+}
+
+impl Writers {
+    fn finish(&mut self) -> Vec<WriterLog> {
+        self.stop.store(true, Ordering::Relaxed);
+        join_all(std::mem::take(&mut self.threads))
+    }
+}
+
+impl Drop for Writers {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        for t in self.threads.drain(..) {
+            let _ = t.join();
+        }
+    }
+}
+
 /// Durable writers on one counter and one ring; the leader's process is killed mid-run.
-/// Returns whether a write succeeded after the kill with nothing lost or duplicated.
-fn failover_trial(nodes: &mut Nodes, trial: usize, cfg: &Config) -> bool {
+/// Panics unless a write succeeded after the kill with nothing lost or duplicated.
+fn failover_trial(nodes: &mut Nodes, trial: usize, cfg: &Config) {
     let g = RvGroup::start(nodes);
     let mut setup = RvClient::new(g.addrs.clone(), g.leader.clone());
     let ctr = setup
@@ -1231,15 +1351,15 @@ fn failover_trial(nodes: &mut Nodes, trial: usize, cfg: &Config) -> bool {
         })
         .object_id;
     let mut ring_req = CreateOrOpenReq::named(ObjectKind::Ring, "bench", "fo-ring");
-    ring_req.capacity = 1 << 22;
-    ring_req.max_bytes = 1 << 30;
+    ring_req.capacity = RING_CAPACITY;
+    ring_req.max_bytes = RING_MAX_BYTES;
     let ring = setup
         .call_retry("create ring", |c| c.create_or_open(&ring_req))
         .object_id;
 
     let stop = Arc::new(AtomicBool::new(false));
     let acked = Arc::new(AtomicU64::new(0));
-    let writers: Vec<_> = (0..FAILOVER_WRITERS)
+    let threads = (0..FAILOVER_WRITERS)
         .map(|w| {
             let (stop, acked) = (Arc::clone(&stop), Arc::clone(&acked));
             let mut cli = RvClient::new(g.addrs.clone(), setup.target.clone());
@@ -1274,6 +1394,7 @@ fn failover_trial(nodes: &mut Nodes, trial: usize, cfg: &Config) -> bool {
             })
         })
         .collect();
+    let mut writers = Writers { stop, threads };
 
     let wait_acks = |above: u64| {
         let deadline = Instant::now() + RETRY_FOR;
@@ -1290,11 +1411,7 @@ fn failover_trial(nodes: &mut Nodes, trial: usize, cfg: &Config) -> bool {
     let killed = Instant::now();
     wait_acks(acked.load(Ordering::Relaxed) + FAILOVER_WRITERS as u64);
     thread::sleep(cfg.failover_run);
-    stop.store(true, Ordering::Relaxed);
-    let logs: Vec<WriterLog> = writers
-        .into_iter()
-        .map(|w| w.join().expect("failover writer"))
-        .collect();
+    let logs = writers.finish();
 
     let next = g.addrs[leader as usize % g.addrs.len()].clone();
     let mut audit = RvClient::new(g.addrs.clone(), next);
@@ -1315,7 +1432,6 @@ fn failover_trial(nodes: &mut Nodes, trial: usize, cfg: &Config) -> bool {
         from = resp.next_seq;
     }
     let new_leader = g.node_of(&audit.target);
-    nodes.stop_all();
 
     let mut acks: Vec<(Instant, Instant)> = logs.iter().flat_map(|l| l.acks.clone()).collect();
     acks.sort_by_key(|&(_, at)| at);
@@ -1355,14 +1471,43 @@ fn failover_trial(nodes: &mut Nodes, trial: usize, cfg: &Config) -> bool {
     println!(
         "[trial={trial}] FAILOVER writers={FAILOVER_WRITERS} killed={leader} new_leader={new_leader} \
          failover_ms={failover_ms} max_ack_gap_ms={:.2} acked={} unknown={unknown} redirects={redirects} \
-         errors={} counter={value} ring_items={} losses={losses} duplicates={duplicates} \
-         disrupted={disrupted}",
+         errors={} counter_acked={counter_acked} counter_failed={counter_failed} counter={value} \
+         ring_items={} losses={losses} duplicates={duplicates} disrupted={disrupted}",
         max_gap.as_secs_f64() * 1e3,
         acks.len(),
         sum(&|l| l.errors as i64),
         items.len(),
     );
-    disrupted && failover.is_some() && losses == 0 && duplicates == 0
+    assert!(
+        disrupted && failover.is_some() && losses == 0 && duplicates == 0,
+        "lost or duplicated a write, never wrote after the kill, or killed a non-leader"
+    );
+}
+
+/// Runs one cell or failover trial and stops the servers it started. A panic in it, or a server
+/// that died under it, is printed as `FAILED` and kept in `failures`, and the run goes on. A lost
+/// control channel still unwinds: `stop_all` panics on it, outside the catch.
+fn attempt<T>(
+    nodes: &mut Nodes,
+    failures: &mut Vec<String>,
+    what: &str,
+    f: impl FnOnce(&mut Nodes) -> T,
+) -> Option<T> {
+    let out = panic::catch_unwind(AssertUnwindSafe(|| f(nodes)));
+    let panicked = out.as_ref().err().map(|p| {
+        p.downcast_ref::<String>()
+            .cloned()
+            .or_else(|| p.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+            .unwrap_or_else(|| "panicked".into())
+    });
+    let died = nodes.stop_all().err();
+    if panicked.is_none() && died.is_none() {
+        return out.ok();
+    }
+    let why: Vec<String> = panicked.into_iter().chain(died).collect();
+    println!("FAILED {what}: {}", why.join("; ").replace('\n', " | "));
+    failures.push(what.to_owned());
+    None
 }
 
 fn span(cells: &[&Cell], f: impl Fn(&Cell) -> f64) -> String {
@@ -1374,47 +1519,24 @@ fn span(cells: &[&Cell], f: impl Fn(&Cell) -> f64) -> String {
 
 fn drive(specs: &[(u64, String)], cfg: &Config) {
     let mut nodes = Nodes::connect(specs);
-    let nats = nodes.nats_version.clone();
+    let nats = nodes.nats.clone();
     println!("=== rvisor-infra-data Raft vs NATS JetStream R3, 3 nodes ===");
     println!(
-        "trials={} warmup_ms={} run_ms={} durability=fdatasync nats-server={} nats_sync_interval=always",
+        "trials={} warmup_ms={} run_ms={} failover_trials={} durability=fdatasync nats-server={} \
+         nats_sync_interval=always",
         cfg.trials,
         cfg.warmup.as_millis(),
         cfg.run_for.as_millis(),
+        cfg.failover_trials,
         nats.as_deref().unwrap_or("skipped"),
     );
     nodes.rtt();
 
-    let mut results: HashMap<(System, Op, usize), Vec<Cell>> = HashMap::new();
-    for trial in 1..=cfg.trials {
-        for &op in cfg.ops {
-            for &clients in cfg.clients {
-                let mut systems = vec![System::Rvisor];
-                if nats.is_some() && op.nats_gap().is_none() {
-                    systems.push(System::Nats);
-                }
-                if trial % 2 == 0 {
-                    systems.reverse();
-                }
-                for sys in systems {
-                    let cell = match sys {
-                        System::Rvisor => {
-                            let g = RvGroup::start(&mut nodes);
-                            rv_cell(&g, op, clients, cfg)
-                        }
-                        System::Nats => {
-                            let g = NatsGroup::start(&mut nodes);
-                            nats_cell(&g, op, clients, cfg)
-                        }
-                    };
-                    nodes.stop_all();
-                    println!(
-                        "trial={trial} system={} {op} clients={clients} {cell}",
-                        sys.name()
-                    );
-                    results.entry((sys, op, clients)).or_default().push(cell);
-                }
-            }
+    let mut failures = Vec::new();
+    if let Err(found) = &nats {
+        println!("NATS cells skipped: {found}");
+        if cfg.require_nats {
+            failures.push(format!("the NATS cells ({found})"));
         }
     }
 
@@ -1422,14 +1544,47 @@ fn drive(specs: &[(u64, String)], cfg: &Config) {
         "--- leader-kill failover, rvisor ({} trials) ---",
         cfg.failover_trials
     );
-    let failovers: Vec<bool> = (1..=cfg.failover_trials)
-        .map(|t| failover_trial(&mut nodes, t, cfg))
-        .collect();
+    for t in 1..=cfg.failover_trials {
+        let what = format!("failover trial={t}");
+        attempt(&mut nodes, &mut failures, &what, |n| {
+            failover_trial(n, t, cfg);
+        });
+    }
+
+    let mut results: HashMap<(System, Op, usize), Vec<Cell>> = HashMap::new();
+    for trial in 1..=cfg.trials {
+        for &op in cfg.ops {
+            for &clients in cfg.clients {
+                let mut systems = vec![System::Rvisor];
+                if nats.is_ok() && op.nats_gap().is_none() {
+                    systems.push(System::Nats);
+                }
+                if trial % 2 == 0 {
+                    systems.reverse();
+                }
+                for sys in systems {
+                    let what =
+                        format!("trial={trial} system={} {op} clients={clients}", sys.name());
+                    let cell = attempt(&mut nodes, &mut failures, &what, |n| match sys {
+                        System::Rvisor => rv_cell(&RvGroup::start(n), op, clients, cfg),
+                        System::Nats => nats_cell(&NatsGroup::start(n), op, clients, cfg),
+                    });
+                    let Some(cell) = cell else { continue };
+                    println!("{what} {cell}");
+                    if cell.samples == 0 {
+                        println!("FAILED {what}: no call succeeded");
+                        failures.push(what);
+                    }
+                    results.entry((sys, op, clients)).or_default().push(cell);
+                }
+            }
+        }
+    }
 
     println!(
-        "\n| op | size B | batch | clients | system | calls/s | msgs/s | p50 us | p99 us | redirects | unknown | errors |"
+        "\n| op | size B | batch | clients | system | trials | samples | calls/s | msgs/s | p50 us | p99 us | redirects | unknown | errors |"
     );
-    println!("|---|---:|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|");
+    println!("|---|---:|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|");
     for &op in cfg.ops {
         for &clients in cfg.clients {
             for sys in [System::Rvisor, System::Nats] {
@@ -1441,13 +1596,15 @@ fn drive(specs: &[(u64, String)], cfg: &Config) {
                     sys.name()
                 );
                 let Some(cells) = results.get(&(sys, op, clients)) else {
-                    println!("{head} - | - | - | - | - | - | - |");
+                    println!("{head} - | - | - | - | - | - | - | - | - |");
                     continue;
                 };
                 let cells: Vec<&Cell> = cells.iter().collect();
                 let total = |f: fn(&Cell) -> u64| cells.iter().map(|c| f(c)).sum::<u64>();
                 println!(
-                    "{head} {} | {} | {} | {} | {} | {} | {} |",
+                    "{head} {} | {} | {} | {} | {} | {} | {} | {} | {} |",
+                    cells.len(),
+                    span(&cells, |c| c.samples as f64),
                     span(&cells, |c| c.calls_per_s),
                     span(&cells, |c| c.msgs_per_s),
                     span(&cells, |c| c.p50_us as f64),
@@ -1464,18 +1621,28 @@ fn drive(specs: &[(u64, String)], cfg: &Config) {
             println!("- {} on NATS: {gap}.", op.name());
         }
     }
-    if nats.is_none() {
-        println!(
-            "- NATS cells skipped: nats-server missing or not the same version on every node."
-        );
+    println!(
+        "- Each range is min-max over a cell's trials; a trial that failed is not in it. p50 and \
+         p99 are nearest-rank over one trial's successful calls, so below 100 samples p99 is the \
+         largest."
+    );
+    if let Err(found) = &nats {
+        println!("- NATS cells skipped: {found}.");
     }
 
     for c in &mut nodes.ctl {
-        c.cmd("DONE");
+        if let Err(e) = c.try_cmd("DONE") {
+            failures.push(e);
+        }
+    }
+    println!("failures={}", failures.len());
+    for f in &failures {
+        println!("- FAILED {f}");
     }
     assert!(
-        failovers.iter().all(|&ok| ok),
-        "a failover trial lost or duplicated a write, never wrote after the kill, or killed a non-leader"
+        failures.is_empty(),
+        "{} failed; see the FAILED lines",
+        failures.len()
     );
 }
 
@@ -1576,7 +1743,7 @@ fn multihost_smoke() {
 #[test]
 #[ignore = "benchmark: run with --release --ignored --exact --nocapture"]
 fn multihost_local() {
-    run_local(&FULL, "local");
+    run_local(&full(), "local");
 }
 
 /// A node machine: `RVISOR_NODE_ID`, `RVISOR_LISTEN=<ip:port>`, `RVISOR_DATA_DIR`.
@@ -1616,5 +1783,5 @@ fn multihost_driver() {
         [1, 2, 3],
         "RVISOR_BENCH_NODES lists nodes 1, 2, 3 in order"
     );
-    drive(&specs, &FULL);
+    drive(&specs, &full());
 }
