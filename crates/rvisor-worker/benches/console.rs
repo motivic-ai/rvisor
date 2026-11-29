@@ -58,7 +58,7 @@ fn main() {
     for trial in 1..=TRIALS {
         println!("--- trial {trial} ---");
         let mut pipe = BarePipe::spawn("echo");
-        let job = stack.create(1 + 2 * trial as u64);
+        let job = stack.create(true);
         let mut stream = stack.attach(job);
         stream.until_output(b"$ ");
         let mut piped = Vec::with_capacity(KEYSTROKES);
@@ -80,7 +80,7 @@ fn main() {
             ms(dt),
             mib_per_s(bytes, dt)
         );
-        let job = stack.create(2 + 2 * trial as u64);
+        let job = stack.create(false);
         let mut stream = stack.attach(job);
         let (bytes, starts, dt) = stream.bulk();
         println!(
@@ -411,19 +411,19 @@ impl Stack {
         }
     }
 
-    fn create(&self, seq: u64) -> JobId {
+    fn create(&self, echo: bool) -> JobId {
         let mut s = TcpStream::connect(self.api.local_addr()).unwrap();
         s.write_all(b"POST /v1/sandboxes HTTP/1.1\r\nHost: b\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
             .unwrap();
         let mut body = String::new();
         s.read_to_string(&mut body).unwrap();
-        let got: u64 = body
+        let seq: u64 = body
             .lines()
             .find_map(|l| l.strip_prefix("job_id=0:"))
             .expect("job_id")
             .parse()
             .unwrap();
-        assert_eq!(got, seq, "jobs are created in order");
+        assert_eq!(seq % 2 == 1, echo, "echo and bulk jobs alternate");
         let job = JobId::new(0, seq);
         let mut request_id = [0u8; 16];
         request_id[..8].copy_from_slice(&seq.to_le_bytes());

@@ -29,6 +29,20 @@ Gate G1 `I1` (real scheduler, API, worker and warden processes, spinloop created
 - **GPU.** `rvisor_warden_gpuio::run_broker_cli` behind `--personality gpuio`; `GpuCleanupHook`.
 - **Data.** `--personality data` runs `rvisor_worker_data::run_data_relay_main`.
 - **DevEx.** HTTP/1.1 JSON at `/v1/*`, read-only `/v1/frontend/*`, and `RVRP` (`rvisor-rpc`) at the SDK edge.
+- **Console (issue #356).** The worker gives every warden, fresh or pre-started, a pipe for stdin and a pipe for stdout (never a host pty) and keeps the last 1 MiB of each job's output in a ring with absolute byte offsets, from spawn until it forgets the job (exited jobs share a 64 MiB budget, oldest dropped first). One poll thread per worker drains every stdout into its ring, so a guest never waits on a client. Two routes, with the authentication and tenant check of `GET /v1/sandboxes/<id>` (another tenant's id is the same `404` as an unknown one):
+  - `GET /v1/sandboxes/<id>/attach?offset=<n>&kill_on_close=<0|1>` with `Connection: Upgrade` and `Upgrade: rvisor-console/1` answers `101 Switching Protocols`, then frames `[type: u8][len: u32 LE][payload]`, `len <= 65536`, both ways. Errors: `400` without the upgrade headers, `401`, `404`, `409` (`job_not_placed`; `no_console` when the worker restarted since the job started or dropped its output; `worker_job_not_found`), `501` when the hosting worker predates the console messages, `502`, `503` (`console_busy`, `too_many_attaches`, `worker_not_found`). `kill_on_close=1` terminates the job when the stream ends; after `Exit` that is a no-op.
+  - `GET /v1/sandboxes/<id>/output?offset=<n>` answers `200 application/octet-stream` with up to 1 MiB, `X-Rvisor-Output-Offset` (first byte returned, later than asked if the ring dropped it) and `X-Rvisor-Output-Next`, while the job runs and after it exits; same errors.
+
+  | type | direction | payload |
+  |---|---|---|
+  | 1 `Stdin` | client -> | bytes for guest fd 0 |
+  | 2 `StdinEof` | client -> | empty; the worker closes the warden's stdin once what was sent is written |
+  | 3 `Resize` | client -> | `rows: u16 LE, cols: u16 LE`; accepted and kept, not yet sent to the warden |
+  | 16 `Start` | -> client | `offset: u64 LE` of the next output byte; first, and again whenever the client fell behind the ring |
+  | 17 `Output` | -> client | bytes the guest wrote |
+  | 18 `Exit` | -> client | `reason: u8, code: i32 LE` of the exit record, after the last output byte; the stream closes after it |
+
+  Either end skips a type it does not know. The API relays the frames without reading them; the worker is the far endpoint of the protocol: it turns `Stdin` into writes to the warden's stdin (a bounded 64 KiB queue per job: a guest that does not read stalls only the streams feeding it), `StdinEof` into closing it, and produces `Start`, `Output` and `Exit` from the ring and the exit record. `Exit` waits for stdout to reach end of file, at most 250 ms after the warden exits (a descendant may hold the pipe). A client that stops reading loses bytes and gets a new `Start`; closing the stream (or half-closing it) ends the session, so send `StdinEof` for end of input. API to worker it is `ConsoleAttachRequest` / `ConsoleReadRequest` on the worker's `--listen` socket (wire version 3), fenced like `TerminateRequest` and never advancing a term; a wrong term is answered like an unknown job. A worker started with `--inherit-warden-stdout` keeps no consoles.
 
 ## Measurements
 
