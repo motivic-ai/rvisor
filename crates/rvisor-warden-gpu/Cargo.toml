@@ -10,6 +10,7 @@ readme.workspace = true
 [dependencies]
 rvisor-protocol = { workspace = true }
 rvisor-kernel-core = { workspace = true }
+rvisor-warden-gpuio = { workspace = true }
 
 [lints]
 workspace = true

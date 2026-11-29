@@ -10,6 +10,8 @@
 //! [`passthrough::BrokerTransport`] boundary implemented by `rvisor-warden-gpuio`.
 
 pub mod abi;
+pub mod broker_transport;
+pub mod dxg;
 pub mod nvidia;
 pub mod object_tree;
 pub mod passthrough;

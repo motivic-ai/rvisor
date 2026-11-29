@@ -25,6 +25,10 @@ use std::time::{Duration, Instant};
 
 use rvisor_kernel_core::{ExtentRun, Prot};
 
+use crate::abi::{
+    AbiError, ClassId, DriverAbi, DriverCapabilities, DriverVersion, IoctlSpec, RmAllocSpec,
+    RmControlSpec, UvmIoctlSpec,
+};
 use crate::object_tree::{
     CascadeFreeReport, NonCheckpointableReason, RmClientHandle, RmObjectHandle, RmObjectKind,
     RmObjectTree, RmObjectTreeSnapshot,
@@ -891,12 +895,91 @@ impl SnapshotGate {
 // NVIDIA Proxy
 // ---------------------------------------------------------------------------
 
+/// Convert a passthrough [`CapabilityMask`] into generated ABI [`DriverCapabilities`].
+pub const fn capability_mask_to_driver_caps(mask: CapabilityMask) -> DriverCapabilities {
+    let mut caps = DriverCapabilities::NONE;
+    if mask.contains(CapabilityMask::COMPUTE) {
+        caps = caps.union(DriverCapabilities::COMPUTE);
+    }
+    if mask.contains(CapabilityMask::UTILITY) {
+        caps = caps.union(DriverCapabilities::UTILITY);
+    }
+    if mask.contains(CapabilityMask::GRAPHICS) {
+        caps = caps.union(DriverCapabilities::GRAPHICS);
+    }
+    if mask.contains(CapabilityMask::VIDEO) {
+        caps = caps.union(DriverCapabilities::VIDEO);
+    }
+    if mask.contains(CapabilityMask::MIG) {
+        caps = caps.union(DriverCapabilities::MIG);
+    }
+    caps
+}
+
+/// Convert generated ABI [`DriverCapabilities`] into the closest [`CapabilityMask`].
+pub const fn driver_caps_to_capability_mask(caps: DriverCapabilities) -> CapabilityMask {
+    let mut mask = CapabilityMask::NONE;
+    if caps.contains(DriverCapabilities::COMPUTE) {
+        mask = mask.union(CapabilityMask::COMPUTE);
+    }
+    if caps.contains(DriverCapabilities::UTILITY) {
+        mask = mask.union(CapabilityMask::UTILITY);
+    }
+    if caps.contains(DriverCapabilities::GRAPHICS) {
+        mask = mask.union(CapabilityMask::GRAPHICS);
+    }
+    if caps.contains(DriverCapabilities::VIDEO) {
+        mask = mask.union(CapabilityMask::VIDEO);
+    }
+    if caps.contains(DriverCapabilities::MIG) {
+        mask = mask.union(CapabilityMask::MIG);
+    }
+    mask
+}
+
+fn map_abi_error(request: u64, err: AbiError) -> PassthroughError {
+    match err {
+        AbiError::PayloadTooLarge { size, max, .. } => PassthroughError::ParamTooLarge {
+            len: size as usize,
+            max: max as usize,
+        },
+        AbiError::CapabilityDenied { required, .. } => PassthroughError::IoctlDenied {
+            request,
+            required: driver_caps_to_capability_mask(required),
+        },
+        AbiError::UnboundedControlDenied { cmd, .. } => PassthroughError::IoctlDenied {
+            request: u64::from(cmd),
+            required: CapabilityMask::NONE,
+        },
+        AbiError::UnknownCommand(cmd) => PassthroughError::IoctlDenied {
+            request: u64::from(cmd),
+            required: CapabilityMask::NONE,
+        },
+        other => PassthroughError::ValidationFailed(other.to_string()),
+    }
+}
+
+/// Extracts the NVIDIA frontend escape number (`IOC_NR`) from either a bare escape
+/// code or a Linux `_IOC`-encoded request using `NV_IOCTL_MAGIC` (`'F'`).
+fn extract_frontend_nr(request: u64) -> Option<u32> {
+    if request <= 0xFF {
+        return Some(request as u32);
+    }
+    let magic = (request >> 8) & 0xFF;
+    if magic == u64::from(crate::abi::constants::NV_IOCTL_MAGIC) {
+        return Some((request & 0xFF) as u32);
+    }
+    None
+}
+
 /// Capability-segmented NVIDIA proxy wrapping [`PassthroughDevice`],
-/// [`RmObjectTree`], virtualized GPU/MIG assignments, and [`SnapshotGate`].
+/// [`RmObjectTree`], virtualized GPU/MIG assignments, optional Clang-generated
+/// [`DriverAbi`] version tables, and [`SnapshotGate`].
 pub struct NvidiaProxy<B: BrokerTransport> {
     passthrough: PassthroughDevice<B>,
     assigned_gpus: Vec<AssignedGpu>,
     capabilities: CapabilityMask,
+    driver_abi: Option<DriverAbi>,
     filter: CapabilityIoctlFilter,
     object_tree: RwLock<RmObjectTree>,
     gate: SnapshotGate,
@@ -908,6 +991,55 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
     /// from `0..N` in guest-visible minors, device instances, and virtual GPU IDs
     /// (capped at [`NV_MAX_DEVICES`] matching the NVIDIA ioctl wire table limit).
     pub fn new(broker: B, host_gpus: Vec<HostGpuConfig>, capabilities: CapabilityMask) -> Self {
+        Self::build(broker, host_gpus, capabilities, None)
+    }
+
+    /// Construct a new NVIDIA proxy wired to the Clang-generated [`DriverAbi`]
+    /// table for `version` (`550.54.15`–`620.70.10`).
+    ///
+    /// Enforces generated capability segmentation, version-specific command
+    /// allowlists, unbounded debug-control denials, and per-command payload
+    /// size caps in addition to GPU/MIG virtualization and TOCTOU isolation.
+    pub fn with_driver_version(
+        broker: B,
+        host_gpus: Vec<HostGpuConfig>,
+        capabilities: CapabilityMask,
+        version: DriverVersion,
+        allow_unqualified: bool,
+    ) -> Result<Self, AbiError> {
+        let abi = DriverAbi::for_version(version, allow_unqualified)?;
+        Ok(Self::build(broker, host_gpus, capabilities, Some(abi)))
+    }
+
+    /// Parse `version_str` (e.g. `"580.196.11"` or `"620.70.10"`) and construct
+    /// an ABI-wired [`NvidiaProxy`].
+    pub fn with_driver_version_str(
+        broker: B,
+        host_gpus: Vec<HostGpuConfig>,
+        capabilities: CapabilityMask,
+        version_str: &str,
+        allow_unqualified: bool,
+    ) -> Result<Self, AbiError> {
+        let version = DriverVersion::parse(version_str)?;
+        Self::with_driver_version(broker, host_gpus, capabilities, version, allow_unqualified)
+    }
+
+    /// Construct an NVIDIA proxy wired to a pre-resolved [`DriverAbi`].
+    pub fn with_driver_abi(
+        broker: B,
+        host_gpus: Vec<HostGpuConfig>,
+        capabilities: CapabilityMask,
+        driver_abi: DriverAbi,
+    ) -> Self {
+        Self::build(broker, host_gpus, capabilities, Some(driver_abi))
+    }
+
+    fn build(
+        broker: B,
+        host_gpus: Vec<HostGpuConfig>,
+        capabilities: CapabilityMask,
+        driver_abi: Option<DriverAbi>,
+    ) -> Self {
         let assigned_gpus: Vec<AssignedGpu> = host_gpus
             .into_iter()
             .take(NV_MAX_DEVICES)
@@ -939,11 +1071,70 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
             passthrough: PassthroughDevice::new(broker),
             assigned_gpus,
             capabilities,
+            driver_abi,
             filter,
             object_tree: RwLock::new(RmObjectTree::new()),
             gate: SnapshotGate::new(),
             uvm_initialized_with_sharing: AtomicBool::new(false),
         }
+    }
+
+    /// Return the resolved generated [`DriverAbi`] if this proxy was configured
+    /// with a driver version.
+    pub const fn driver_abi(&self) -> Option<DriverAbi> {
+        self.driver_abi
+    }
+
+    /// Validate a frontend escape against the attached [`DriverAbi`] (if any).
+    pub fn check_abi_frontend_ioctl(
+        &self,
+        nr: u32,
+        payload_size: u32,
+    ) -> Result<Option<&'static IoctlSpec>, AbiError> {
+        let Some(abi) = self.driver_abi else {
+            return Ok(None);
+        };
+        let caps = capability_mask_to_driver_caps(self.capabilities);
+        abi.check_frontend_ioctl(nr, caps, payload_size).map(Some)
+    }
+
+    /// Validate an RM control command against the attached [`DriverAbi`] (if any).
+    pub fn check_abi_rm_control(
+        &self,
+        cmd: u32,
+        payload_size: u32,
+    ) -> Result<Option<&'static RmControlSpec>, AbiError> {
+        let Some(abi) = self.driver_abi else {
+            return Ok(None);
+        };
+        let caps = capability_mask_to_driver_caps(self.capabilities);
+        abi.check_rm_control(cmd, caps, payload_size).map(Some)
+    }
+
+    /// Validate an RM allocation class against the attached [`DriverAbi`] (if any).
+    pub fn check_abi_rm_alloc(
+        &self,
+        class_id: ClassId,
+        payload_size: u32,
+    ) -> Result<Option<&'static RmAllocSpec>, AbiError> {
+        let Some(abi) = self.driver_abi else {
+            return Ok(None);
+        };
+        let caps = capability_mask_to_driver_caps(self.capabilities);
+        abi.check_rm_alloc(class_id, caps, payload_size).map(Some)
+    }
+
+    /// Validate a UVM ioctl against the attached [`DriverAbi`] (if any).
+    pub fn check_abi_uvm_ioctl(
+        &self,
+        cmd: u32,
+        payload_size: u32,
+    ) -> Result<Option<&'static UvmIoctlSpec>, AbiError> {
+        let Some(abi) = self.driver_abi else {
+            return Ok(None);
+        };
+        let caps = capability_mask_to_driver_caps(self.capabilities);
+        abi.check_uvm_ioctl(cmd, caps, payload_size).map(Some)
     }
 
     /// Return the assigned GPUs with guest-visible `virtual_index` strictly `0..N`.
@@ -1319,6 +1510,7 @@ impl<B: BrokerTransport> NvidiaTranslator<'_, B> {
         &self,
         cmd: u32,
         held: CapabilityMask,
+        params_size: u32,
     ) -> Result<(), PassthroughError> {
         // CheckpointHelper may ONLY invoke checkpoint control commands, never ordinary guest controls.
         if self.caller == IoctlCaller::CheckpointHelper
@@ -1334,6 +1526,15 @@ impl<B: BrokerTransport> NvidiaTranslator<'_, B> {
                 request: u64::from(cmd),
                 required: CapabilityMask::COMPUTE,
             });
+        }
+
+        if let Some(abi) = self.proxy.driver_abi
+            && self.caller == IoctlCaller::Guest
+        {
+            let enabled_caps = capability_mask_to_driver_caps(held);
+            abi.check_rm_control(cmd, enabled_caps, params_size)
+                .map_err(|e| map_abi_error(u64::from(cmd), e))?;
+            return Ok(());
         }
 
         let required = match cmd {
@@ -1490,6 +1691,67 @@ impl<B: BrokerTransport> IoctlTranslator for NvidiaTranslator<'_, B> {
                 max: MAX_IOCTL_PARAM_BYTES,
             });
         }
+
+        if let Some(abi) = self.proxy.driver_abi {
+            let enabled_caps = capability_mask_to_driver_caps(fd.capabilities);
+            let param_len_u32 =
+                u32::try_from(param_len).map_err(|_| PassthroughError::ParamTooLarge {
+                    len: param_len,
+                    max: MAX_IOCTL_PARAM_BYTES,
+                })?;
+            return match fd.device_kind {
+                VirtualDeviceKind::NvidiaUvm => {
+                    let cmd =
+                        u32::try_from(request).map_err(|_| PassthroughError::IoctlDenied {
+                            request,
+                            required: CapabilityMask::NONE,
+                        })?;
+                    abi.check_uvm_ioctl(cmd, enabled_caps, param_len_u32)
+                        .map_err(|e| map_abi_error(request, e))?;
+                    if cmd == crate::abi::constants::UVM_REGISTER_GPU {
+                        Ok(IoctlCopyPolicy::WRITE_ONLY)
+                    } else {
+                        Ok(IoctlCopyPolicy::READ_WRITE)
+                    }
+                }
+                VirtualDeviceKind::NvidiaCtl | VirtualDeviceKind::NvidiaGpu { .. } => {
+                    let nr = extract_frontend_nr(request).ok_or(PassthroughError::IoctlDenied {
+                        request,
+                        required: CapabilityMask::NONE,
+                    })?;
+                    if nr == crate::abi::constants::NV_ESC_RM_CONTROL
+                        || nr == crate::abi::constants::NV_ESC_RM_ALLOC
+                    {
+                        let spec = abi
+                            .frontend_ioctl(nr)
+                            .ok_or(PassthroughError::IoctlDenied {
+                                request,
+                                required: CapabilityMask::NONE,
+                            })?;
+                        if !spec.is_allowed(enabled_caps) {
+                            return Err(PassthroughError::IoctlDenied {
+                                request,
+                                required: driver_caps_to_capability_mask(spec.required_caps),
+                            });
+                        }
+                    } else {
+                        abi.check_frontend_ioctl(nr, enabled_caps, param_len_u32)
+                            .map_err(|e| map_abi_error(request, e))?;
+                    }
+                    if nr == crate::abi::constants::NV_ESC_ATTACH_GPUS_TO_FD {
+                        Ok(IoctlCopyPolicy::WRITE_ONLY)
+                    } else {
+                        Ok(IoctlCopyPolicy::READ_WRITE)
+                    }
+                }
+                VirtualDeviceKind::NvidiaCaps { .. } | VirtualDeviceKind::Custom { .. } => {
+                    Err(PassthroughError::ValidationFailed(
+                        "NVIDIA ioctl issued on non-frontend/non-UVM descriptor".into(),
+                    ))
+                }
+            };
+        }
+
         // Enforce strict device-kind segregation so frontend ioctls cannot run on
         // UVM/MIG-caps/custom FDs and UVM ioctls cannot run on frontend FDs.
         let is_uvm_req = matches!(
@@ -1565,6 +1827,11 @@ impl<B: BrokerTransport> IoctlTranslator for NvidiaTranslator<'_, B> {
             }
             NV_ESC_RM_ALLOC => {
                 let mut params = NvRmAllocParams::decode(param_buf)?;
+                if let Some(abi) = self.proxy.driver_abi {
+                    let enabled_caps = capability_mask_to_driver_caps(fd.capabilities);
+                    abi.check_rm_alloc(ClassId::new(params.h_class), enabled_caps, 0)
+                        .map_err(|e| map_abi_error(u64::from(params.h_class), e))?;
+                }
                 let kind = self.classify_rm_alloc(&params)?;
 
                 // Pre-validate RM object tree preconditions BEFORE dispatching to the broker.
@@ -1640,7 +1907,7 @@ impl<B: BrokerTransport> IoctlTranslator for NvidiaTranslator<'_, B> {
             }
             NV_ESC_RM_CONTROL => {
                 let hdr = NvRmControlHeader::decode(param_buf)?;
-                self.check_rm_control_capability(hdr.cmd, fd.capabilities)?;
+                self.check_rm_control_capability(hdr.cmd, fd.capabilities, hdr.params_size)?;
                 let payload_len = hdr.params_size as usize;
                 if NvRmControlHeader::WIRE_LEN
                     .checked_add(payload_len)
@@ -1669,7 +1936,8 @@ impl<B: BrokerTransport> IoctlTranslator for NvidiaTranslator<'_, B> {
                             ));
                         }
                     }
-                    NV2080_CTRL_CMD_GPU_GET_PARTITIONS => {
+                    NV2080_CTRL_CMD_GPU_GET_PARTITIONS
+                    | crate::abi::constants::NV2080_CTRL_CMD_GPU_GET_PARTITIONS => {
                         if payload.len() < NvMigPartitionEntry::TOTAL_WIRE_LEN {
                             return Err(PassthroughError::ValidationFailed(
                                 "GPU_GET_PARTITIONS payload too short".into(),
@@ -1691,7 +1959,8 @@ impl<B: BrokerTransport> IoctlTranslator for NvidiaTranslator<'_, B> {
                         info.gpu_id = assigned.host_gpu_id;
                         info.encode(payload);
                     }
-                    NV0000_CTRL_CMD_GPU_GET_UUID_FROM_GPU_ID => {
+                    NV0000_CTRL_CMD_GPU_GET_UUID_FROM_GPU_ID
+                    | crate::abi::constants::NV0000_CTRL_CMD_GPU_GET_UUID_FROM_GPU_ID => {
                         let mut q = Nv0000GpuUuidParams::decode(payload)?;
                         let assigned =
                             self.proxy.find_by_virtual_gpu_id(q.gpu_id).ok_or_else(|| {
@@ -1715,7 +1984,7 @@ impl<B: BrokerTransport> IoctlTranslator for NvidiaTranslator<'_, B> {
                 param_buf[..UvmInitializeParams::WIRE_LEN].copy_from_slice(&params.encode());
                 Ok(())
             }
-            UVM_REGISTER_GPU => {
+            UVM_REGISTER_GPU | 0x25 => {
                 if param_buf.len() < 16 {
                     return Err(PassthroughError::ValidationFailed(
                         "UVM_REGISTER_GPU param too short".into(),
@@ -1952,7 +2221,10 @@ impl<B: BrokerTransport> IoctlTranslator for NvidiaTranslator<'_, B> {
                         info.mig_enabled = u8::from(assigned.mig_slice.is_some());
                         info.encode(payload);
                     }
-                    Some(NV0000_CTRL_CMD_GPU_GET_UUID_FROM_GPU_ID) => {
+                    Some(
+                        NV0000_CTRL_CMD_GPU_GET_UUID_FROM_GPU_ID
+                        | crate::abi::constants::NV0000_CTRL_CMD_GPU_GET_UUID_FROM_GPU_ID,
+                    ) => {
                         let mut q = Nv0000GpuUuidParams::decode(payload)?;
                         let assigned = self
                             .last_requested_virtual_gpu_id
@@ -1969,7 +2241,10 @@ impl<B: BrokerTransport> IoctlTranslator for NvidiaTranslator<'_, B> {
                         q.uuid = assigned.visible_uuid();
                         q.encode(payload);
                     }
-                    Some(NV2080_CTRL_CMD_GPU_GET_PARTITIONS) => {
+                    Some(
+                        NV2080_CTRL_CMD_GPU_GET_PARTITIONS
+                        | crate::abi::constants::NV2080_CTRL_CMD_GPU_GET_PARTITIONS,
+                    ) => {
                         if payload.len() < NvMigPartitionEntry::TOTAL_WIRE_LEN {
                             return Err(PassthroughError::ValidationFailed(
                                 "GPU_GET_PARTITIONS payload too short".into(),
@@ -2337,7 +2612,8 @@ impl BrokerTransport for MockNvidiaBroker {
                             hdr.status = 1;
                         }
                     }
-                    NV0000_CTRL_CMD_GPU_GET_UUID_FROM_GPU_ID => {
+                    NV0000_CTRL_CMD_GPU_GET_UUID_FROM_GPU_ID
+                    | crate::abi::constants::NV0000_CTRL_CMD_GPU_GET_UUID_FROM_GPU_ID => {
                         let mut q = Nv0000GpuUuidParams::decode(payload)?;
                         if let Some(g) = self.host_gpus.iter().find(|g| g.host_gpu_id == q.gpu_id) {
                             q.uuid = g.uuid;
@@ -2347,7 +2623,8 @@ impl BrokerTransport for MockNvidiaBroker {
                             hdr.status = 1;
                         }
                     }
-                    NV2080_CTRL_CMD_GPU_GET_PARTITIONS => {
+                    NV2080_CTRL_CMD_GPU_GET_PARTITIONS
+                    | crate::abi::constants::NV2080_CTRL_CMD_GPU_GET_PARTITIONS => {
                         if payload.len() < NvMigPartitionEntry::TOTAL_WIRE_LEN {
                             return Err(PassthroughError::ValidationFailed(
                                 "mock driver: GPU_GET_PARTITIONS payload too short".into(),
