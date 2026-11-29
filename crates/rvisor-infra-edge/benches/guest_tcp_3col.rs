@@ -48,7 +48,7 @@ fn main() {
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod linux_x86_64 {
     use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-    use std::collections::{HashSet, VecDeque};
+    use std::collections::{HashMap, HashSet, VecDeque};
     use std::fs;
     use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
     use std::net::{Ipv4Addr, SocketAddr as StdSocketAddr, TcpListener, TcpStream, UdpSocket};
@@ -100,9 +100,10 @@ mod linux_x86_64 {
     use rvisor_worker_switch::{
         AliasDirectory, EgressBlock, EgressPolicy, InMemoryAliasDirectory,
         InMemoryLocationDirectory, IpCidr, LocationEntry, LocationLookup, ManualClock,
-        MockUpstreamResolver, MonotonicClock, NicPort, RateLimits, SandboxRegistration,
-        SharedMemNicPort, ShmNicError, Switch, SwitchConfig, UdpTunnelTransport, UpstreamResolver,
-        WardenNicDriver, WardenNicPumpConfig, WardenShmNicPump,
+        MockUpstreamResolver, MonotonicClock, NicError, NicFrame, NicPort, RateLimits,
+        SandboxRegistration, SharedMemNicPort, ShmNicError, Switch, SwitchConfig, TunnelError,
+        TunnelHeader, TunnelTransport, UdpTunnelTransport, UpstreamResolver, WardenNicDriver,
+        WardenNicPumpConfig, WardenShmNicPump,
     };
 
     const TRIALS: usize = 3;
@@ -191,7 +192,7 @@ mod linux_x86_64 {
     // Parsed Guest Benchmark Result & Spread Helpers
     // ========================================================================
 
-    #[derive(Copy, Clone, Debug)]
+    #[derive(Clone, Debug)]
     struct BenchSample {
         rtt_p50_us: f64,
         rtt_p99_us: f64,
@@ -204,6 +205,435 @@ mod linux_x86_64 {
         peer_retrans: Option<u64>,
         shm_rx_drops: u64,
         udp_rcvbuf_drops: Option<u64>,
+        seq_trace: String,
+    }
+
+    // ========================================================================
+    // Per-Hop TCP Sequence Probe (`RVISOR_SEQ_TRACE=1`, `=2` also logs each anomaly)
+    // ========================================================================
+
+    /// Hop boundaries, guest -> peer then peer -> guest. L1 has no switch, so its switch hops
+    /// stay empty; for L3/L4 the edge sits between `sw_out` and `peer_rx` (and `peer_tx` and
+    /// `sw_in` on the way back).
+    #[derive(Clone, Copy)]
+    enum Hop {
+        GuestTx,
+        GpSwitchIn,
+        GpSwitchOut,
+        PeerRx,
+        PeerTx,
+        PgSwitchIn,
+        PgSwitchOut,
+        GuestRx,
+    }
+
+    const HOP_NAMES: [&str; 8] = [
+        "g>p guest_tx",
+        "g>p sw_in",
+        "g>p sw_out",
+        "g>p peer_rx",
+        "p>g peer_tx",
+        "p>g sw_in",
+        "p>g sw_out",
+        "p>g guest_rx",
+    ];
+
+    #[derive(Default, Clone, Copy)]
+    struct HopCounts {
+        segs: u64,
+        gaps: u64,
+        back: u64,
+        ack_back: u64,
+        ts_back: u64,
+    }
+
+    struct FlowSeq {
+        isn: u32,
+        next: u32,
+        max_ack: u32,
+        max_tsval: u32,
+    }
+
+    #[derive(Default)]
+    struct SeqProbeState {
+        flows: HashMap<(u8, [u8; 36]), FlowSeq>,
+        counts: [HopCounts; 8],
+        events: Vec<String>,
+        /// Verbose only: the last segments each sender received (`[guest, peer]`), dumped when
+        /// that sender retransmits.
+        recent_rx: [VecDeque<String>; 2],
+    }
+
+    /// Counts, per hop, data segments that open a hole (`gaps`: seq above the highest end seen
+    /// at that hop) or fall below it (`back`: a retransmission, or a late arrival), and ACKs whose
+    /// number goes backwards. A FIFO hop repeats its upstream counts; a hop that reorders adds to
+    /// both `gaps` and `back`.
+    struct SeqProbe {
+        start: Instant,
+        verbose: bool,
+        st: Mutex<SeqProbeState>,
+    }
+
+    struct TcpSegView {
+        key: [u8; 36],
+        seq: u32,
+        ack: Option<u32>,
+        len: u32,
+        flags: u8,
+        win: u16,
+        sack: [(u32, u32); 4],
+        sack_n: usize,
+        tsval: Option<u32>,
+    }
+
+    fn reverse_key(key: &[u8; 36]) -> [u8; 36] {
+        let mut r = [0u8; 36];
+        r[0..16].copy_from_slice(&key[16..32]);
+        r[16..32].copy_from_slice(&key[0..16]);
+        r[32..34].copy_from_slice(&key[34..36]);
+        r[34..36].copy_from_slice(&key[32..34]);
+        r
+    }
+
+    fn parse_tcp_seg(pkt: &[u8]) -> Option<TcpSegView> {
+        let mut key = [0u8; 36];
+        let (l4, ip_payload) = match pkt.first()? >> 4 {
+            4 if pkt.len() >= 20 && pkt[9] == 6 => {
+                let ihl = usize::from(pkt[0] & 0x0f) * 4;
+                let total = usize::from(u16::from_be_bytes([pkt[2], pkt[3]]));
+                let total = if total == 0 { pkt.len() } else { total };
+                key[0..4].copy_from_slice(&pkt[12..16]);
+                key[16..20].copy_from_slice(&pkt[16..20]);
+                (ihl, total.checked_sub(ihl)?)
+            }
+            6 if pkt.len() >= 40 && pkt[6] == 6 => {
+                let pl = usize::from(u16::from_be_bytes([pkt[4], pkt[5]]));
+                key[0..16].copy_from_slice(&pkt[8..24]);
+                key[16..32].copy_from_slice(&pkt[24..40]);
+                (40, if pl == 0 { pkt.len() - 40 } else { pl })
+            }
+            _ => return None,
+        };
+        let tcp = pkt.get(l4..l4 + 20)?;
+        key[32..36].copy_from_slice(&tcp[0..4]);
+        let doff = usize::from(tcp[12] >> 4) * 4;
+        let flags = tcp[13];
+        let syn_fin = u32::from(flags & 0x02 != 0) + u32::from(flags & 0x01 != 0);
+        let mut sack = [(0u32, 0u32); 4];
+        let mut sack_n = 0usize;
+        let mut tsval = None;
+        let opts = pkt.get(l4 + 20..l4 + doff).unwrap_or(&[]);
+        let mut i = 0usize;
+        while i < opts.len() {
+            match opts[i] {
+                0 => break,
+                1 => i += 1,
+                kind => {
+                    let Some(&olen) = opts.get(i + 1) else { break };
+                    let olen = usize::from(olen).max(2);
+                    if kind == 8
+                        && let Some(b) = opts.get(i + 2..i + 6)
+                    {
+                        tsval = Some(u32::from_be_bytes([b[0], b[1], b[2], b[3]]));
+                    }
+                    if kind == 5 {
+                        for b in opts.get(i + 2..i + olen).unwrap_or(&[]).chunks_exact(8) {
+                            if sack_n < 4 {
+                                sack[sack_n] = (
+                                    u32::from_be_bytes([b[0], b[1], b[2], b[3]]),
+                                    u32::from_be_bytes([b[4], b[5], b[6], b[7]]),
+                                );
+                                sack_n += 1;
+                            }
+                        }
+                    }
+                    i += olen;
+                }
+            }
+        }
+        Some(TcpSegView {
+            key,
+            seq: u32::from_be_bytes([tcp[4], tcp[5], tcp[6], tcp[7]]),
+            ack: (flags & 0x10 != 0)
+                .then(|| u32::from_be_bytes([tcp[8], tcp[9], tcp[10], tcp[11]])),
+            len: ip_payload.saturating_sub(doff) as u32 + syn_fin,
+            flags,
+            win: u16::from_be_bytes([tcp[14], tcp[15]]),
+            sack,
+            sack_n,
+            tsval,
+        })
+    }
+
+    impl SeqProbe {
+        fn from_env() -> Option<Arc<Self>> {
+            let mode = std::env::var("RVISOR_SEQ_TRACE").ok()?;
+            if mode.is_empty() || mode == "0" {
+                return None;
+            }
+            Some(Arc::new(Self {
+                start: Instant::now(),
+                verbose: mode == "2",
+                st: Mutex::new(SeqProbeState::default()),
+            }))
+        }
+
+        fn observe(&self, hop: Hop, pkt: &[u8]) {
+            let Some(seg) = parse_tcp_seg(pkt) else {
+                return;
+            };
+            let mut guard = self.st.lock().unwrap_or_else(|e| e.into_inner());
+            let st = &mut *guard;
+            let c = &mut st.counts[hop as usize];
+            let f = st.flows.entry((hop as u8, seg.key)).or_insert(FlowSeq {
+                isn: seg.seq,
+                next: seg.seq,
+                max_ack: seg.ack.unwrap_or(0),
+                max_tsval: seg.tsval.unwrap_or(0),
+            });
+            let mut ts_kind = "";
+            if let Some(ts) = seg.tsval {
+                if (ts.wrapping_sub(f.max_tsval) as i32) < 0 {
+                    c.ts_back += 1;
+                    ts_kind = " tsval_back";
+                } else {
+                    f.max_tsval = ts;
+                }
+            }
+            let max_tsval = f.max_tsval;
+            if let Some(ack) = seg.ack {
+                if (ack.wrapping_sub(f.max_ack) as i32) < 0 {
+                    c.ack_back += 1;
+                } else {
+                    f.max_ack = ack;
+                }
+            }
+            let isn = f.isn;
+            let next = f.next;
+            let rx_side = match hop {
+                Hop::GuestRx => Some(0),
+                Hop::PeerRx => Some(1),
+                _ => None,
+            };
+            if self.verbose
+                && let Some(side) = rx_side
+            {
+                let peer_isn = st
+                    .flows
+                    .get(&(hop as u8 - 3, reverse_key(&seg.key)))
+                    .map_or(0, |r| r.isn);
+                let mut sacks = String::new();
+                for &(l, r) in &seg.sack[..seg.sack_n] {
+                    sacks.push_str(&format!(
+                        " sack={}-{}",
+                        l.wrapping_sub(peer_isn),
+                        r.wrapping_sub(peer_isn)
+                    ));
+                }
+                let ring = &mut st.recent_rx[side];
+                if ring.len() == 12 {
+                    ring.pop_front();
+                }
+                ring.push_back(format!(
+                    "      rx t={}us {} seq={} len={} ack={} win={} flags={:#04x} tsval={}{sacks}",
+                    self.start.elapsed().as_micros(),
+                    HOP_NAMES[hop as usize],
+                    seg.seq.wrapping_sub(isn),
+                    seg.len,
+                    seg.ack.map_or(0, |a| a.wrapping_sub(peer_isn)),
+                    seg.win,
+                    seg.flags,
+                    seg.tsval.unwrap_or(0),
+                ));
+            }
+            let f = st
+                .flows
+                .get_mut(&(hop as u8, seg.key))
+                .expect("flow inserted above");
+            if seg.len == 0 {
+                return;
+            }
+            c.segs += 1;
+            let end = seg.seq.wrapping_add(seg.len);
+            let d = seg.seq.wrapping_sub(f.next) as i32;
+            let kind = if d > 0 {
+                c.gaps += 1;
+                "gap"
+            } else if d < 0 {
+                c.back += 1;
+                "back"
+            } else {
+                ts_kind.trim_start()
+            };
+            if (end.wrapping_sub(f.next) as i32) > 0 {
+                f.next = end;
+            }
+            if self.verbose && !kind.is_empty() && st.events.len() < 256 {
+                let sender_side = match hop {
+                    Hop::GuestTx => Some(0),
+                    Hop::PeerTx => Some(1),
+                    _ => None,
+                };
+                if let Some(side) = sender_side {
+                    st.events.extend(st.recent_rx[side].drain(..));
+                }
+                st.events.push(format!(
+                    "    seq_event t={}us {} {kind}{} rel_seq={} expected={} len={} flags={:#04x} tsval={} max_tsval={max_tsval}",
+                    self.start.elapsed().as_micros(),
+                    HOP_NAMES[hop as usize],
+                    if kind == "tsval_back" { "" } else { ts_kind },
+                    seg.seq.wrapping_sub(isn),
+                    next.wrapping_sub(isn),
+                    seg.len,
+                    seg.flags,
+                    seg.tsval.unwrap_or(0),
+                ));
+            }
+        }
+
+        fn summary(&self) -> String {
+            let st = self.st.lock().unwrap_or_else(|e| e.into_inner());
+            let mut out = String::from(" seq[segs/gaps/back/ack_back/tsval_back");
+            for (i, c) in st.counts.iter().enumerate() {
+                if c.segs == 0 && c.ack_back == 0 {
+                    continue;
+                }
+                out.push_str(&format!(
+                    " {}={}/{}/{}/{}/{}",
+                    HOP_NAMES[i].replace(' ', ":"),
+                    c.segs,
+                    c.gaps,
+                    c.back,
+                    c.ack_back,
+                    c.ts_back
+                ));
+            }
+            out.push(']');
+            for ev in &st.events {
+                out.push('\n');
+                out.push_str(ev);
+            }
+            out
+        }
+    }
+
+    fn probe_frame(probe: &Option<Arc<SeqProbe>>, hop: Hop, pkt: &[u8]) {
+        if let Some(p) = probe {
+            p.observe(hop, pkt);
+        }
+    }
+
+    fn probe_summary(probe: &Option<Arc<SeqProbe>>) -> String {
+        probe.as_ref().map(|p| p.summary()).unwrap_or_default()
+    }
+
+    /// Switch-side view of a sandbox NIC: `tx_hop` sees frames as the switch dequeues them,
+    /// `rx_hop` sees frames the switch got accepted into the sandbox's RX ring.
+    struct ProbedNicPort {
+        inner: Arc<SharedMemNicPort>,
+        probe: Arc<SeqProbe>,
+        tx_hop: Hop,
+        rx_hop: Hop,
+    }
+
+    impl NicPort for ProbedNicPort {
+        fn tx_dequeue_batch(&self, out: &mut Vec<NicFrame>, max: usize) -> usize {
+            let first = out.len();
+            let n = self.inner.tx_dequeue_batch(out, max);
+            for f in &out[first..] {
+                self.probe.observe(self.tx_hop, &f.payload);
+            }
+            n
+        }
+
+        fn rx_enqueue_batch(&self, frames: &[NicFrame]) -> usize {
+            let n = self.inner.rx_enqueue_batch(frames);
+            for f in &frames[..n.min(frames.len())] {
+                self.probe.observe(self.rx_hop, &f.payload);
+            }
+            n
+        }
+
+        fn rx_enqueue(&self, frame: NicFrame) -> Result<u64, NicError> {
+            let payload = frame.payload.clone();
+            let r = self.inner.rx_enqueue(frame);
+            if r.is_ok() {
+                self.probe.observe(self.rx_hop, &payload);
+            }
+            r
+        }
+
+        fn rx_consumer_idx(&self) -> u64 {
+            self.inner.rx_consumer_idx()
+        }
+
+        fn rx_producer_idx(&self) -> u64 {
+            self.inner.rx_producer_idx()
+        }
+
+        fn publish_rx_consumer_idx(&self, consumer_idx: u64) {
+            self.inner.publish_rx_consumer_idx(consumer_idx);
+        }
+
+        fn drain_rx_from(&self, consumer_idx: u64) -> Vec<NicFrame> {
+            self.inner.drain_rx_from(consumer_idx)
+        }
+    }
+
+    fn switch_nic(
+        port: &Arc<SharedMemNicPort>,
+        probe: &Option<Arc<SeqProbe>>,
+        tx_hop: Hop,
+        rx_hop: Hop,
+    ) -> Arc<dyn NicPort> {
+        match probe {
+            Some(p) => Arc::new(ProbedNicPort {
+                inner: Arc::clone(port),
+                probe: Arc::clone(p),
+                tx_hop,
+                rx_hop,
+            }),
+            None => Arc::clone(port) as Arc<dyn NicPort>,
+        }
+    }
+
+    /// Switch tunnel socket: inner packets of `Data` datagrams it sends (`g>p sw_out`) and
+    /// receives (`p>g sw_in`).
+    struct ProbedTransport {
+        inner: Arc<UdpTunnelTransport>,
+        probe: Arc<SeqProbe>,
+    }
+
+    const RVTN_DATA: u8 = 0;
+
+    impl TunnelTransport for ProbedTransport {
+        fn local_addr(&self) -> StdSocketAddr {
+            self.inner.local_addr()
+        }
+
+        fn send_to(&self, dst: StdSocketAddr, datagram: &[u8]) -> Result<usize, TunnelError> {
+            let r = self.inner.send_to(dst, datagram);
+            if r.is_ok() && datagram.len() > TunnelHeader::WIRE_LEN && datagram[5] == RVTN_DATA {
+                self.probe
+                    .observe(Hop::GpSwitchOut, &datagram[TunnelHeader::WIRE_LEN..]);
+            }
+            r
+        }
+
+        fn try_recv_from(
+            &self,
+            buf: &mut [u8],
+        ) -> Result<Option<(usize, StdSocketAddr)>, TunnelError> {
+            let r = self.inner.try_recv_from(buf);
+            if let Ok(Some((n, _))) = &r
+                && *n > TunnelHeader::WIRE_LEN
+                && buf[5] == RVTN_DATA
+            {
+                self.probe
+                    .observe(Hop::PgSwitchIn, &buf[TunnelHeader::WIRE_LEN..*n]);
+            }
+            r
+        }
     }
 
     fn read_linux_udp_rcvbuf_errors() -> Option<u64> {
@@ -277,6 +707,7 @@ mod linux_x86_64 {
             peer_retrans: None,
             shm_rx_drops: 0,
             udp_rcvbuf_drops: None,
+            seq_trace: String::new(),
         }
     }
 
@@ -1074,6 +1505,7 @@ done
             guest_net: Arc<NetSubsystem>,
             peer_stack: Arc<NetStack>,
             peer_listener: TcpSocketId,
+            probe: Option<Arc<SeqProbe>>,
         ) -> Self {
             let wake = Arc::new(DirectWakeState::new());
             let wake_bg = Arc::clone(&wake);
@@ -1095,6 +1527,10 @@ done
                         let _ = guest_net.drain_nic_tx(&mut g_tx);
                         if !g_tx.frames.is_empty() {
                             did_work = true;
+                            for f in &g_tx.frames {
+                                probe_frame(&probe, Hop::GuestTx, &f.bytes);
+                                probe_frame(&probe, Hop::PeerRx, &f.bytes);
+                            }
                             let batch: Vec<(NetNicMeta, &[u8])> = g_tx
                                 .frames
                                 .iter()
@@ -1109,6 +1545,10 @@ done
                         let _ = peer_stack.drain_tx_batch(&mut p_tx, now_us);
                         if !p_tx.frames.is_empty() {
                             did_work = true;
+                            for f in &p_tx.frames {
+                                probe_frame(&probe, Hop::PeerTx, &f.bytes);
+                                probe_frame(&probe, Hop::GuestRx, &f.bytes);
+                            }
                             let batch: Vec<(NetNicMeta, &[u8])> = p_tx
                                 .frames
                                 .iter()
@@ -1199,14 +1639,20 @@ done
     struct NetSubsystemNicDriver {
         net: Arc<NetSubsystem>,
         pending_tx: Mutex<VecDeque<CapturedFrame>>,
+        probe: Option<Arc<SeqProbe>>,
     }
 
     impl NetSubsystemNicDriver {
-        fn new(net: Arc<NetSubsystem>) -> Self {
+        fn new(net: Arc<NetSubsystem>, probe: Option<Arc<SeqProbe>>) -> Self {
             Self {
                 net,
                 pending_tx: Mutex::new(VecDeque::new()),
+                probe,
             }
+        }
+
+        fn tx_hop(&self) -> Hop {
+            Hop::GuestTx
         }
     }
 
@@ -1214,6 +1660,9 @@ done
         fn process_rx_batch(&self, frames: &[(RingNicMeta, &[u8])]) {
             if frames.is_empty() {
                 return;
+            }
+            for &(_, bytes) in frames {
+                probe_frame(&self.probe, Hop::GuestRx, bytes);
             }
             const STACK_CAP: usize = 64;
             if frames.len() <= STACK_CAP {
@@ -1245,7 +1694,10 @@ done
             while let Some(frame) = pending.pop_front() {
                 let meta = net_meta_to_ring(frame.meta);
                 match emit(meta, &frame.bytes) {
-                    Ok(()) => emitted += 1,
+                    Ok(()) => {
+                        probe_frame(&self.probe, self.tx_hop(), &frame.bytes);
+                        emitted += 1;
+                    }
                     Err(_) => {
                         pending.push_front(frame);
                         break;
@@ -1271,17 +1723,27 @@ done
         peer_stack: Arc<NetStack>,
         state: Mutex<PeerEchoState>,
         pending_tx: Mutex<VecDeque<CapturedFrame>>,
+        probe: Option<Arc<SeqProbe>>,
     }
 
     impl PeerEchoNicDriver {
-        fn new(peer_stack: Arc<NetStack>, peer_listener: TcpSocketId) -> Self {
+        fn new(
+            peer_stack: Arc<NetStack>,
+            peer_listener: TcpSocketId,
+            probe: Option<Arc<SeqProbe>>,
+        ) -> Self {
             let state = PeerEchoState::new(Arc::clone(&peer_stack), peer_listener);
             Self {
                 start: Instant::now(),
                 peer_stack,
                 state: Mutex::new(state),
                 pending_tx: Mutex::new(VecDeque::new()),
+                probe,
             }
+        }
+
+        fn tx_hop(&self) -> Hop {
+            Hop::PeerTx
         }
 
         fn now_us(&self) -> u64 {
@@ -1301,6 +1763,9 @@ done
                 return;
             }
             let now_us = self.now_us();
+            for &(_, bytes) in frames {
+                probe_frame(&self.probe, Hop::PeerRx, bytes);
+            }
             const STACK_CAP: usize = 64;
             if frames.len() <= STACK_CAP {
                 let mut stack_batch = [(NetNicMeta::new(0, 0, 0), &[][..]); STACK_CAP];
@@ -1336,7 +1801,10 @@ done
             while let Some(frame) = pending.pop_front() {
                 let meta = net_meta_to_ring(frame.meta);
                 match emit(meta, &frame.bytes) {
-                    Ok(()) => emitted += 1,
+                    Ok(()) => {
+                        probe_frame(&self.probe, self.tx_hop(), &frame.bytes);
+                        emitted += 1;
+                    }
                     Err(_) => {
                         pending.push_front(frame);
                         break;
@@ -1419,6 +1887,7 @@ done
             edge_internet_addr: StdSocketAddr,
             peer_stack: Arc<NetStack>,
             peer_listener: TcpSocketId,
+            probe: Option<Arc<SeqProbe>>,
         ) -> Self {
             let peer_udp_addr = peer_udp.local_addr().expect("peer_udp local_addr");
             peer_udp
@@ -1442,6 +1911,7 @@ done
 
                         match peer_udp.recv_from(&mut udp_buf) {
                             Ok((n, _)) if n > 0 => {
+                                probe_frame(&probe, Hop::PeerRx, &udp_buf[..n]);
                                 let batch = [(NetNicMeta::new(0, 0, n as u32), &udp_buf[..n])];
                                 let _ = peer_stack.process_rx_batch(&batch, now_us);
                             }
@@ -1467,6 +1937,7 @@ done
                         p_tx.clear();
                         let _ = peer_stack.drain_tx_batch(&mut p_tx, now_us);
                         for f in &p_tx.frames {
+                            probe_frame(&probe, Hop::PeerTx, &f.bytes);
                             let _ = peer_udp.send_to(&f.bytes, edge_internet_addr);
                         }
                     }
@@ -3069,10 +3540,12 @@ pub extern "C" fn main(argc: c_int, argv: *const *const u8) -> c_int {
             .tcp_listen(peer_listener, 16)
             .expect("l1 peer tcp_listen");
 
+        let probe = SeqProbe::from_env();
         let direct_guard = DirectNicPeerGuard::spawn(
             Arc::clone(&guest_net),
             Arc::clone(&peer_stack),
             peer_listener,
+            probe.clone(),
         );
         guest_net.set_tx_waker(Some(direct_guard.tx_waker()));
 
@@ -3092,6 +3565,7 @@ pub extern "C" fn main(argc: c_int, argv: *const *const u8) -> c_int {
 
         let mut sample = parse_guest_result(&stdout, "external");
         sample.peer_retrans = Some(peer_retrans);
+        sample.seq_trace = probe_summary(&probe);
         sample
     }
 
@@ -3131,6 +3605,7 @@ pub extern "C" fn main(argc: c_int, argv: *const *const u8) -> c_int {
             .expect("Switch::new"),
         );
 
+        let probe = SeqProbe::from_env();
         let (shm_port_a, warden_nic_a) =
             SharedMemNicPort::pair().expect("SharedMemNicPort::pair A");
         let shm_port_a = Arc::new(shm_port_a);
@@ -3149,7 +3624,7 @@ pub extern "C" fn main(argc: c_int, argv: *const *const u8) -> c_int {
                 dedicated_ingress_ips: vec![],
                 egress_policy: EgressPolicy::deny_all(),
                 rate_limits: RateLimits::UNLIMITED,
-                nic: Arc::clone(&shm_port_a) as Arc<dyn NicPort>,
+                nic: switch_nic(&shm_port_a, &probe, Hop::GpSwitchIn, Hop::PgSwitchOut),
                 imported_state: None,
             })
             .expect("register sandbox A");
@@ -3165,7 +3640,7 @@ pub extern "C" fn main(argc: c_int, argv: *const *const u8) -> c_int {
                 dedicated_ingress_ips: vec![],
                 egress_policy: EgressPolicy::deny_all(),
                 rate_limits: RateLimits::UNLIMITED,
-                nic: Arc::clone(&shm_port_b) as Arc<dyn NicPort>,
+                nic: switch_nic(&shm_port_b, &probe, Hop::PgSwitchIn, Hop::GpSwitchOut),
                 imported_state: None,
             })
             .expect("register sandbox B");
@@ -3191,7 +3666,10 @@ pub extern "C" fn main(argc: c_int, argv: *const *const u8) -> c_int {
             .tcp_listen(peer_listener, 16)
             .expect("l2 peer tcp_listen");
 
-        let guest_driver = Arc::new(NetSubsystemNicDriver::new(Arc::clone(&guest_net)));
+        let guest_driver = Arc::new(NetSubsystemNicDriver::new(
+            Arc::clone(&guest_net),
+            probe.clone(),
+        ));
         let mut warden_pump_a = WardenShmNicPump::spawn(
             warden_nic_a,
             guest_driver as Arc<dyn WardenNicDriver>,
@@ -3203,6 +3681,7 @@ pub extern "C" fn main(argc: c_int, argv: *const *const u8) -> c_int {
         let peer_driver = Arc::new(PeerEchoNicDriver::new(
             Arc::clone(&peer_stack),
             peer_listener,
+            probe.clone(),
         ));
         let mut warden_pump_b = WardenShmNicPump::spawn(
             warden_nic_b,
@@ -3244,6 +3723,7 @@ pub extern "C" fn main(argc: c_int, argv: *const *const u8) -> c_int {
         let mut sample = parse_guest_result(&stdout, "external");
         sample.peer_retrans = Some(peer_retrans);
         sample.shm_rx_drops = shm_rx_drops;
+        sample.seq_trace = probe_summary(&probe);
         sample
     }
 
@@ -3265,6 +3745,7 @@ pub extern "C" fn main(argc: c_int, argv: *const *const u8) -> c_int {
         let shared_nat_ip = Ipv4Addr::new(203, 0, 113, 10);
         let peer_ip = Ipv4Addr::new(198, 51, 100, 10);
 
+        let probe = SeqProbe::from_env();
         let pool_cfg = PoolConfig::default();
         let allocator = Arc::new(RwLock::new(
             PortBlockAllocator::new(pool_cfg).expect("PortBlockAllocator::new"),
@@ -3323,6 +3804,13 @@ pub extern "C" fn main(argc: c_int, argv: *const *const u8) -> c_int {
         let sw_transport = Arc::new(
             UdpTunnelTransport::bind("127.0.0.1:0".parse().unwrap()).expect("bind switch udp"),
         );
+        let sw_transport: Arc<dyn TunnelTransport> = match &probe {
+            Some(p) => Arc::new(ProbedTransport {
+                inner: sw_transport,
+                probe: Arc::clone(p),
+            }),
+            None => sw_transport,
+        };
         let switch = Arc::new(
             Switch::new(
                 sw_cfg,
@@ -3357,7 +3845,7 @@ pub extern "C" fn main(argc: c_int, argv: *const *const u8) -> c_int {
                     24,
                 )]),
                 rate_limits: RateLimits::UNLIMITED,
-                nic: Arc::clone(&shm_port) as Arc<dyn NicPort>,
+                nic: switch_nic(&shm_port, &probe, Hop::GpSwitchIn, Hop::PgSwitchOut),
                 imported_state: None,
             })
             .expect("register sandbox");
@@ -3393,7 +3881,10 @@ pub extern "C" fn main(argc: c_int, argv: *const *const u8) -> c_int {
         ));
         let guest_net = NetSubsystem::new(guest_stack);
 
-        let nic_driver = Arc::new(NetSubsystemNicDriver::new(Arc::clone(&guest_net)));
+        let nic_driver = Arc::new(NetSubsystemNicDriver::new(
+            Arc::clone(&guest_net),
+            probe.clone(),
+        ));
         let mut warden_pump = WardenShmNicPump::spawn(
             warden_nic,
             nic_driver as Arc<dyn WardenNicDriver>,
@@ -3427,6 +3918,7 @@ pub extern "C" fn main(argc: c_int, argv: *const *const u8) -> c_int {
             edge.internet_addr(),
             Arc::clone(&peer_stack),
             peer_listener,
+            probe.clone(),
         );
 
         let udp_err_before = read_linux_udp_rcvbuf_errors();
@@ -3459,6 +3951,7 @@ pub extern "C" fn main(argc: c_int, argv: *const *const u8) -> c_int {
         sample.peer_retrans = Some(peer_retrans);
         sample.shm_rx_drops = shm_rx_drops;
         sample.udp_rcvbuf_drops = udp_drops;
+        sample.seq_trace = probe_summary(&probe);
         sample
     }
 
@@ -3479,7 +3972,7 @@ pub extern "C" fn main(argc: c_int, argv: *const *const u8) -> c_int {
             None => format!("retrans={}/-", s.a_retrans),
         };
         println!(
-            "  trial {trial} | {label:<56} | rtt p50={:8.2} us p99={:8.2} us avg={:8.2} us | bulk={:8.1} Mbps ({:6.1} MiB/s, {:7.2} ms) | mss={:5} {retrans_str}{extra}",
+            "  trial {trial} | {label:<56} | rtt p50={:8.2} us p99={:8.2} us avg={:8.2} us | bulk={:8.1} Mbps ({:6.1} MiB/s, {:7.2} ms) | mss={:5} {retrans_str}{extra}{}",
             s.rtt_p50_us,
             s.rtt_p99_us,
             s.rtt_avg_us,
@@ -3487,6 +3980,7 @@ pub extern "C" fn main(argc: c_int, argv: *const *const u8) -> c_int {
             s.bulk_mib_s,
             s.bulk_ms,
             s.snd_mss,
+            s.seq_trace,
         );
     }
 
