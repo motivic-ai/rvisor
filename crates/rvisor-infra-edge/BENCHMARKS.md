@@ -1926,6 +1926,81 @@ veth_2netns: active (veth0 10.200.0.1:40507 <-> veth1 10.200.0.2, mtu 1500, unpr
 | *Comparator: `runsc --platform=systrap --network=sandbox` (`veth mtu 1500`)* | **341.19 us** | vs L1: `-209.87 us` / vs L4: `+9.04 us` | **2170.4 Mbps** | L1/runsc: `1.66x` / L4/runsc: `0.18x` |
 ```
 
+### 6.3 The 0.8x Layer 2 gap of 6.2, re-measured pair by pair
+
+`RVISOR_3COL_ONLY_L2=1 RVISOR_3COL_TRIALS=<n> cargo bench -p rvisor-infra-edge --bench guest_tcp_3col` runs only the Layer 2 pairs, with the same switch and peer for both members of a pair:
+- the in-process harness;
+- the `rvisor-warden` binary, `RVISOR_WARDEN_BIN` if set.
+
+The order inside a pair alternates trial by trial. Each pair prints the warden/in-process 2 MiB goodput ratio and the bench process's CPU (utime+stime of itself and its reaped children, 100 Hz) for each member. With `RVISOR_3COL_THREAD_CPU=1` the warden's threads and its children are also sampled every 5 ms.
+
+Setup:
+- **Commit:** `f90f231`, on the old #265 base `2934bf2`.
+- **Toolchain and profile:** `rustc 1.100.0`, `bench` profile.
+- **Wardens:** release builds of #265 `cfaba17` (5 ms timer tick) and of #534 (deadline-driven timers).
+- **Machine:** AMD Ryzen 9 9950X3D 16C/32T, Ubuntu 24.04 under WSL2, Linux 6.18. Shared host, load average 17–43.
+
+Medians, as printed:
+
+```text
+15 pairs, warden of this branch's base:
+=== Layer 2 pairs: in-process harness vs rvisor-warden binary, trials=15 ===
+SeccompTrap: warden/in-process 2 MiB goodput median 0.84 [0.43-26.89], 12 of 15 pairs below 1
+Kvm: warden/in-process 2 MiB goodput median 0.82 [0.49-1.56], 12 of 15 pairs below 1
+4 invocations of 10 pairs, alternating the two wardens:
+=== invocation 1 warden=265 load 35.93
+SeccompTrap: warden/in-process 2 MiB goodput median 0.80 [0.36-1.18], 9 of 10 pairs below 1
+Kvm: warden/in-process 2 MiB goodput median 0.66 [0.30-2.02], 6 of 10 pairs below 1
+=== invocation 1 warden=timers load 39.48
+SeccompTrap: warden/in-process 2 MiB goodput median 0.79 [0.54-3.43], 8 of 10 pairs below 1
+Kvm: warden/in-process 2 MiB goodput median 1.26 [0.13-1.89], 4 of 10 pairs below 1
+=== invocation 2 warden=265 load 40.97
+SeccompTrap: warden/in-process 2 MiB goodput median 1.32 [0.39-2.68], 5 of 10 pairs below 1
+Kvm: warden/in-process 2 MiB goodput median 1.29 [0.41-4.15], 4 of 10 pairs below 1
+=== invocation 2 warden=timers load 42.88
+SeccompTrap: warden/in-process 2 MiB goodput median 1.04 [0.15-1.57], 5 of 10 pairs below 1
+Kvm: warden/in-process 2 MiB goodput median 0.87 [0.16-1.72], 6 of 10 pairs below 1
+8 pairs, deadline-timer warden, CPU per member (whole run, including the RTT phase):
+  trial 1 | SeccompTrap cpu in-process 150 ms, warden 380 ms (whole run incl. RTT phase)
+  trial 1 | Kvm cpu in-process 170 ms, warden 200 ms (whole run incl. RTT phase)
+  trial 2 | SeccompTrap cpu in-process 370 ms, warden 220 ms (whole run incl. RTT phase)
+  trial 2 | Kvm cpu in-process 170 ms, warden 190 ms (whole run incl. RTT phase)
+  trial 3 | SeccompTrap cpu in-process 320 ms, warden 440 ms (whole run incl. RTT phase)
+  trial 3 | Kvm cpu in-process 150 ms, warden 230 ms (whole run incl. RTT phase)
+  trial 4 | SeccompTrap cpu in-process 400 ms, warden 460 ms (whole run incl. RTT phase)
+  trial 4 | Kvm cpu in-process 120 ms, warden 190 ms (whole run incl. RTT phase)
+  trial 5 | SeccompTrap cpu in-process 210 ms, warden 520 ms (whole run incl. RTT phase)
+  trial 5 | Kvm cpu in-process 140 ms, warden 180 ms (whole run incl. RTT phase)
+  trial 6 | SeccompTrap cpu in-process 340 ms, warden 340 ms (whole run incl. RTT phase)
+  trial 6 | Kvm cpu in-process 140 ms, warden 180 ms (whole run incl. RTT phase)
+  trial 7 | SeccompTrap cpu in-process 400 ms, warden 480 ms (whole run incl. RTT phase)
+  trial 7 | Kvm cpu in-process 170 ms, warden 220 ms (whole run incl. RTT phase)
+  trial 8 | SeccompTrap cpu in-process 490 ms, warden 400 ms (whole run incl. RTT phase)
+  trial 8 | Kvm cpu in-process 160 ms, warden 250 ms (whole run incl. RTT phase)
+SeccompTrap: warden/in-process 2 MiB goodput median 0.95 [0.51-2.10], 5 of 8 pairs below 1
+Kvm: warden/in-process 2 MiB goodput median 1.05 [0.63-11.79], 4 of 8 pairs below 1
+per-thread sample of the first systrap warden run (last value per thread, summed per name):
+    warden systrap thread child:warden-timers    x2   cpu=    70 ms vcs=   1038 nvcs=   182
+    warden systrap thread rvisor-warden-n        x2   cpu=    10 ms vcs=    422 nvcs=   324
+    warden systrap thread warden-net-time        x1   cpu=     0 ms vcs=    993 nvcs=     0
+    warden systrap thread warden-timers          x2   cpu=    10 ms vcs=     42 nvcs=    27
+    warden systrap thread warden-vcpu-0          x2   cpu=    60 ms vcs=    950 nvcs=   734
+    warden systrap thread child:warden-timers    x2   cpu=    20 ms vcs=    234 nvcs=    62
+    warden systrap thread rvisor-warden-n        x2   cpu=    10 ms vcs=    440 nvcs=   105
+    warden systrap thread warden-net-time        x1   cpu=     0 ms vcs=    699 nvcs=     5
+    warden systrap thread warden-timers          x2   cpu=    10 ms vcs=     15 nvcs=     1
+    warden systrap thread warden-vcpu-0          x1   cpu=    10 ms vcs=    460 nvcs=   255
+    warden systrap thread warden-vfs-drop        x1   cpu=     0 ms vcs=      1 nvcs=     0
+```
+
+**What this shows.**
+- **The gap is not stable from invocation to invocation.** The same warden binary gave a systrap median of 0.80 in one invocation and 1.32 in the next. The ratios across all runs range from 0.13 to 26.9. One 15-pair run gave 0.84 (systrap) and 0.82 (kvm), with 12 of 15 pairs below 1. The 8-pair CPU run gave 0.95 and 1.05. So "about 0.8x in all 18 pairs" (6.2) does not reproduce as a fixed property at this load.
+- **The timer thread does not decide it.** Swapping the 5 ms tick for the deadline-driven timers moved no median by more than the spread between invocations of one binary.
+- **Where CPU goes.**
+  - On kvm the warden member uses 180–250 ms of CPU against 120–170 ms in-process, in every one of the 8 pairs; on systrap the two overlap.
+  - Inside the warden, the vCPU thread and the systrap stub processes hold almost all of it. The NIC pump threads use about 10 ms, and `warden-net-timers` uses about 0 ms CPU over 700–1,000 wakeups a run.
+- **Nothing is decided and no fix is proposed.** The next measurement is on a quiet host: the same command with `RVISOR_3COL_TRIALS=30`, plus a profile of the kvm warden's vCPU thread against the in-process one, since that is where the extra CPU sits.
+
 ---
 
 ### 6a. Step 2 Re-measurement: `tx_queue` Order and Spurious Retransmits (network roadmap step 2)
