@@ -1992,7 +1992,7 @@ impl DataService {
         if let Err(wal_err) = sync_res {
             let mut outs = shared_outputs.lock().unwrap_or_else(|e| e.into_inner());
             for slot_idx in failed_slots {
-                outs[slot_idx] = Some(Err(wal_err.clone()));
+                outs[slot_idx].get_or_insert_with(|| Err(wal_err.clone()));
             }
         }
     }
