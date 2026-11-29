@@ -43,7 +43,7 @@ pub fn host_cpu_features() -> CpuFeatures {
 fn auxv_hwcaps() -> (u64, u64) {
     let auxv = std::fs::read("/proc/self/auxv").unwrap_or_default();
     let (mut hw, mut hw2) = (0, 0);
-    for e in auxv.chunks_exact(16) {
+    for e in auxv.as_chunks::<16>().0 {
         let key = u64::from_le_bytes(e[..8].try_into().unwrap());
         let val = u64::from_le_bytes(e[8..].try_into().unwrap());
         match key {
