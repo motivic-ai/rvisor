@@ -685,15 +685,16 @@ impl VvarUpdater {
     }
 
     /// Freeze `vvar` for snapshot using the live Linux x86-64 `RDTSC` counter
-    /// (falling back to `0` when invariant userspace TSC is unavailable).
+    /// (or clearing calibration via [`Self::set_fallback_required`] when
+    /// invariant userspace TSC is unavailable so `cntvct_base` is never
+    /// clobbered with `0`).
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     pub fn freeze_for_snapshot_from_host(&mut self) -> VvarData {
-        let counter = if x86_64::has_invariant_tsc() {
-            x86_64::read_tsc()
+        if x86_64::has_invariant_tsc() {
+            self.freeze_for_snapshot(x86_64::read_tsc())
         } else {
-            0
-        };
-        self.freeze_for_snapshot(counter)
+            self.set_fallback_required()
+        }
     }
 
     /// Recalibrate the `vvar` timekeeping state under the seqlock protocol.

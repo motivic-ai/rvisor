@@ -6,6 +6,7 @@
 //! deadlines (`408`) against slowloris stalls, and prompt shutdown without
 //! hanging on idle or partially-received sockets.
 
+use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::io::{self, BufRead, BufReader, ErrorKind, Write};
 use std::net::TcpStream;
@@ -91,7 +92,7 @@ pub(crate) struct HttpResponse {
     pub(crate) status: u16,
     pub(crate) reason: &'static str,
     pub(crate) content_type: &'static str,
-    pub(crate) extra_headers: Vec<(&'static str, &'static str)>,
+    pub(crate) extra_headers: Vec<(&'static str, Cow<'static, str>)>,
     pub(crate) body: Vec<u8>,
 }
 
@@ -118,8 +119,12 @@ impl HttpResponse {
         }
     }
 
-    pub(crate) fn with_header(mut self, name: &'static str, value: &'static str) -> Self {
-        self.extra_headers.push((name, value));
+    pub(crate) fn with_header(
+        mut self,
+        name: &'static str,
+        value: impl Into<Cow<'static, str>>,
+    ) -> Self {
+        self.extra_headers.push((name, value.into()));
         self
     }
 
@@ -1063,7 +1068,7 @@ fn write_response<W: Write>(
         resp.content_type,
         resp.body.len(),
     );
-    for &(name, value) in &resp.extra_headers {
+    for (name, value) in &resp.extra_headers {
         let _ = write!(head, "{name}: {value}\r\n");
     }
     let _ = write!(head, "Connection: {conn}\r\n\r\n");

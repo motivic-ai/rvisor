@@ -8,9 +8,10 @@ use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
+use rvisor_infra_log::raft::{RaftError, ReplicatedLog};
 use rvisor_protocol::LeaderTerm;
 
 use crate::error::VolumeError;
@@ -71,6 +72,107 @@ pub trait VolumeLog: Send + Sync {
 
     /// Return the highest log index ever appended (`0` if empty).
     fn last_index(&self) -> u64;
+}
+
+/// Consensus-backed [`VolumeLog`] adapter bridging any [`rvisor_infra_log::raft::ReplicatedLog`]
+/// (e.g. a 3- or 5-node `RaftNode<NoopStateMachine>` cluster) directly into [`crate::VolumeService`].
+///
+/// Maps `RaftError::NotLeader` / `StaleLeaderTerm` into [`VolumeError::NotLeader`] (wire code `27`)
+/// so volume clients and relays can redirect or retry against the current consensus leader.
+///
+/// # Failover & Compaction Notes
+/// - **Leader failover:** After a replica wins election, callers MUST complete
+///   `self.inner().read_index()` (committing the new leader's Raft `Noop` barrier) before opening
+///   [`crate::VolumeService`] / calling `replay_from(1)` so `commit_index` reflects all committed
+///   entries from prior terms.
+/// - **Compaction:** When backed by a stateless `NoopStateMachine`, [`Self::compact_up_to`]
+///   truncates Raft log entries up to `up_to_index` without encoding a `VolumeService` snapshot;
+///   callers should invoke `compact_up_to` only once a durable external volume checkpoint/snapshot
+///   covers `up_to_index` (or use a stateful `StateMachine`).
+pub struct RaftVolumeLog<L: ReplicatedLog + ?Sized> {
+    log: Arc<L>,
+}
+
+impl<L: ReplicatedLog + ?Sized> Clone for RaftVolumeLog<L> {
+    fn clone(&self) -> Self {
+        Self {
+            log: Arc::clone(&self.log),
+        }
+    }
+}
+
+impl<L: ReplicatedLog + ?Sized> std::fmt::Debug for RaftVolumeLog<L> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RaftVolumeLog")
+            .field("node_id", &self.log.node_id())
+            .field("leader_term", &self.log.leader_term())
+            .field("last_index", &self.log.last_index())
+            .finish()
+    }
+}
+
+impl<L: ReplicatedLog + ?Sized> RaftVolumeLog<L> {
+    /// Wrap a [`ReplicatedLog`] replica as a [`VolumeLog`].
+    pub fn new(log: Arc<L>) -> Self {
+        Self { log }
+    }
+
+    /// Borrow the underlying [`ReplicatedLog`] handle.
+    pub fn inner(&self) -> &Arc<L> {
+        &self.log
+    }
+}
+
+fn map_raft_error(err: RaftError) -> VolumeError {
+    match err {
+        RaftError::NotLeader {
+            leader_hint,
+            current_term,
+        } => VolumeError::NotLeader {
+            leader_hint: leader_hint.map(|id| format!("node-{id}")),
+            term: current_term,
+        },
+        RaftError::StaleLeaderTerm { actual, .. } => VolumeError::NotLeader {
+            leader_hint: None,
+            term: actual,
+        },
+        RaftError::Timeout => VolumeError::Io(io::Error::new(ErrorKind::TimedOut, err.to_string())),
+        RaftError::Corruption(msg) => VolumeError::CorruptLog(msg),
+        RaftError::InvalidConfig(msg) => VolumeError::InvalidArgument(msg),
+        RaftError::Io(msg) => VolumeError::Io(io::Error::other(msg)),
+        other => VolumeError::Io(io::Error::other(other.to_string())),
+    }
+}
+
+impl<L: ReplicatedLog + ?Sized> VolumeLog for RaftVolumeLog<L> {
+    fn append(&self, payload: &[u8]) -> Result<u64, VolumeError> {
+        let receipt = self.log.propose(payload.to_vec()).map_err(map_raft_error)?;
+        Ok(receipt.index)
+    }
+
+    fn replay_from(&self, from_index: u64) -> Result<Vec<LogEntry>, VolumeError> {
+        let entries = self.log.replay_from(from_index).map_err(map_raft_error)?;
+        Ok(entries
+            .into_iter()
+            .map(|e| LogEntry {
+                index: e.index,
+                term: e.term,
+                payload: e.payload,
+            })
+            .collect())
+    }
+
+    fn leader_term(&self) -> LeaderTerm {
+        self.log.leader_term()
+    }
+
+    fn compact_up_to(&self, up_to_index: u64) -> Result<(), VolumeError> {
+        self.log.compact_up_to(up_to_index).map_err(map_raft_error)
+    }
+
+    fn last_index(&self) -> u64 {
+        self.log.last_index()
+    }
 }
 
 /// Pure-Rust CRC32C (Castagnoli) table generated at compile time.
@@ -608,5 +710,49 @@ mod tests {
 
         let err = LocalWalVolumeLog::open(&dir.0).unwrap_err();
         assert!(matches!(err, VolumeError::CorruptLog(_)));
+    }
+
+    #[test]
+    fn map_raft_error_covers_all_variants() {
+        assert!(matches!(
+            map_raft_error(RaftError::NotLeader {
+                leader_hint: Some(2),
+                current_term: LeaderTerm(4),
+            }),
+            VolumeError::NotLeader {
+                leader_hint: Some(ref h),
+                term: LeaderTerm(4),
+            } if h == "node-2"
+        ));
+        assert!(matches!(
+            map_raft_error(RaftError::StaleLeaderTerm {
+                expected: LeaderTerm(2),
+                actual: LeaderTerm(5),
+            }),
+            VolumeError::NotLeader {
+                leader_hint: None,
+                term: LeaderTerm(5),
+            }
+        ));
+        assert!(matches!(
+            map_raft_error(RaftError::Timeout),
+            VolumeError::Io(ref e) if e.kind() == ErrorKind::TimedOut
+        ));
+        assert!(matches!(
+            map_raft_error(RaftError::Corruption("bad crc".into())),
+            VolumeError::CorruptLog(ref m) if m == "bad crc"
+        ));
+        assert!(matches!(
+            map_raft_error(RaftError::InvalidConfig("bad cfg".into())),
+            VolumeError::InvalidArgument(ref m) if m == "bad cfg"
+        ));
+        assert!(matches!(
+            map_raft_error(RaftError::Io("disk full".into())),
+            VolumeError::Io(_)
+        ));
+        assert!(matches!(
+            map_raft_error(RaftError::NodeStopped),
+            VolumeError::Io(_)
+        ));
     }
 }
