@@ -18,5 +18,12 @@ rvisor-kernel-mm = { workspace = true }
 [dev-dependencies]
 rvisor-kernel-arch = { workspace = true }
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+rvisor-kernel-platform = { workspace = true }
+
 [lints]
 workspace = true
+
+[[bench]]
+name = "tmpfs_io"
+harness = false
