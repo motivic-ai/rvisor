@@ -15,7 +15,7 @@ rvisor-kernel-table = { workspace = true }
 rvisor-kernel-frames = { workspace = true }
 rvisor-kernel-task = { workspace = true }
 
-[target.'cfg(all(target_os = "linux", target_arch = "aarch64"))'.dev-dependencies]
+[target.'cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")))'.dev-dependencies]
 rvisor-kernel-platform = { workspace = true }
 
 [lints]
@@ -27,4 +27,8 @@ harness = false
 
 [[bench]]
 name = "rmap_lookup"
+harness = false
+
+[[bench]]
+name = "fault_path"
 harness = false

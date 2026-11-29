@@ -236,6 +236,45 @@ impl ActiveState {
         }
     }
 
+    /// Largest unbacked `[start, end)` inside `[lo, hi)` containing unbacked `addr`.
+    #[inline]
+    pub(crate) fn unbacked_span(&self, addr: u64, lo: u64, hi: u64) -> (u64, u64) {
+        let idx = self.runs.partition_point(|r| r.end_va() <= addr);
+        debug_assert!(self.runs.get(idx).is_none_or(|r| r.start_va > addr));
+        let start = idx
+            .checked_sub(1)
+            .map_or(lo, |i| lo.max(self.runs[i].end_va()));
+        let end = self.runs.get(idx).map_or(hi, |r| hi.min(r.start_va));
+        (start, end)
+    }
+
+    /// Pages of contiguous backing ending exactly at `addr`, counted up to `cap`.
+    pub(crate) fn backed_pages_below(&self, addr: u64, cap: u64) -> u64 {
+        let mut idx = self.runs.partition_point(|r| r.end_va() <= addr);
+        let (mut cursor, mut pages) = (addr, 0);
+        while idx > 0 && pages < cap && self.runs[idx - 1].end_va() == cursor {
+            idx -= 1;
+            pages += u64::from(self.runs[idx].page_count);
+            cursor = self.runs[idx].start_va;
+        }
+        pages
+    }
+
+    /// Pages of contiguous backing starting exactly at `addr`, counted up to `cap`.
+    pub(crate) fn backed_pages_above(&self, addr: u64, cap: u64) -> u64 {
+        let mut idx = self.runs.partition_point(|r| r.start_va < addr);
+        let (mut cursor, mut pages) = (addr, 0);
+        while pages < cap
+            && let Some(run) = self.runs.get(idx)
+            && run.start_va == cursor
+        {
+            pages += u64::from(run.page_count);
+            cursor = run.end_va();
+            idx += 1;
+        }
+        pages
+    }
+
     /// Return the slice index range of all runs overlapping `[start_va, end_va)`.
     #[inline]
     pub(crate) fn overlapping_range(&self, start_va: u64, end_va: u64) -> Range<usize> {
