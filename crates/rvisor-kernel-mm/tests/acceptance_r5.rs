@@ -15,8 +15,8 @@ use rvisor_kernel_abi::mm::{
     MAP_ANONYMOUS, MAP_FIXED, MAP_FIXED_NOREPLACE, MAP_PRIVATE, PROT_READ, PROT_WRITE,
 };
 use rvisor_kernel_abi::signal::{SEGV_ACCERR, SEGV_MAPERR, SIGSEGV};
-use rvisor_kernel_arch::Regs;
 use rvisor_kernel_arch::arm64::ARM64_LAYOUT;
+use rvisor_kernel_arch::{ActiveArch, Arch, Regs};
 use rvisor_kernel_core::{Access, Exit, LockLevel, Platform, Prot, VcpuConfig, VcpuId};
 use rvisor_kernel_frames::{ExtentPool, PAGE_SIZE};
 use rvisor_kernel_mm::{
@@ -340,8 +340,8 @@ fn r5_trampoline_page_mapped_rx_and_immutable_at_fixed_address() {
             Some(expected_prot)
         );
         let pspace = mm.platform_space(as_h).unwrap();
-        let mapped = pspace
-            .lookup_page(tramp_page)
+        let mapped = platform
+            .lookup_page(pspace, tramp_page)
             .expect("platform must map trampoline page");
         assert_eq!(mapped.prot, expected_prot);
         assert!(!mapped.prot.write());
@@ -351,22 +351,28 @@ fn r5_trampoline_page_mapped_rx_and_immutable_at_fixed_address() {
         mm.copy_in(as_h, tramp_addr, &mut buf).unwrap();
         assert_eq!(buf, ARM64_SIGRETURN_TRAMPOLINE);
 
-        let mut vcpu = platform
+        let vcpu = platform
             .new_vcpu(&VcpuConfig {
                 id: VcpuId(0),
-                cpu_feature_mask: [0; 4],
+                cpu_features: Default::default(),
             })
             .unwrap();
-        vcpu.push_op(GuestOp::ExecFetch {
-            addr: tramp_addr,
-            len: ARM64_SIGRETURN_TRAMPOLINE.len(),
-        });
+        platform.push_op(
+            vcpu,
+            GuestOp::ExecFetch {
+                addr: tramp_addr,
+                len: ARM64_SIGRETURN_TRAMPOLINE.len(),
+            },
+        );
         let mut regs = Regs::default();
         assert_eq!(
-            platform.run(&mut vcpu, &pspace, &mut regs).unwrap(),
+            platform.run(vcpu, pspace, &mut regs).unwrap(),
             Exit::Syscall
         );
-        assert_eq!(vcpu.fetched_insn_bytes, ARM64_SIGRETURN_TRAMPOLINE);
+        assert_eq!(
+            platform.fetched_insn_bytes(vcpu),
+            ARM64_SIGRETURN_TRAMPOLINE
+        );
 
         // Guest munmap, mprotect, MAP_FIXED, copy_out, and write faults targeting trampoline/vdso MUST fail.
         assert_eq!(
@@ -471,20 +477,20 @@ fn r5_imprecise_ptrace_fault_read_then_write_breaks_cow() {
     assert_eq!(mm.installed_prot(as_h, base_va).unwrap(), None);
 
     // Run a simulated ptrace vCPU: first READ at base_va + 64, then WRITE at base_va + 64.
-    let mut vcpu = platform
+    let vcpu = platform
         .new_vcpu(&VcpuConfig {
             id: VcpuId(1),
-            cpu_feature_mask: [0; 4],
+            cpu_features: Default::default(),
         })
         .unwrap();
     let new_val0 = 0xDEAD_BEEF_CAFE_BABEu64;
-    vcpu.push_op(GuestOp::ReadU64(base_va + 64));
-    vcpu.push_op(GuestOp::WriteU64(base_va + 64, new_val0));
-    vcpu.push_op(GuestOp::ReadU64(base_va + 64));
+    platform.push_op(vcpu, GuestOp::ReadU64(base_va + 64));
+    platform.push_op(vcpu, GuestOp::WriteU64(base_va + 64, new_val0));
+    platform.push_op(vcpu, GuestOp::ReadU64(base_va + 64));
     let mut regs = Regs::default();
 
     // Fault 1: Guest read on unmapped shared page -> ptrace reports Access::UNKNOWN.
-    let exit1 = platform.run(&mut vcpu, &pspace, &mut regs).unwrap();
+    let exit1 = platform.run(vcpu, pspace, &mut regs).unwrap();
     assert_eq!(
         exit1,
         Exit::Fault {
@@ -506,11 +512,14 @@ fn r5_imprecise_ptrace_fault_read_then_write_breaks_cow() {
     // Sharing must NOT be broken on read!
     assert_eq!(pool.page_refcount(orig_slice.extent, 0), 2);
     assert_eq!(mm.installed_prot(as_h, base_va).unwrap(), Some(Prot::READ));
-    assert_eq!(pspace.lookup_page(base_va).unwrap().prot, Prot::READ);
+    assert_eq!(
+        platform.lookup_page(pspace, base_va).unwrap().prot,
+        Prot::READ
+    );
 
-    // Resume vCPU: ReadU64 succeeds (regs.x[0] == orig_val0), then WriteU64 traps with Access::UNKNOWN!
-    let exit2 = platform.run(&mut vcpu, &pspace, &mut regs).unwrap();
-    assert_eq!(regs.general.pt.x[0], orig_val0);
+    // Resume vCPU: ReadU64 succeeds (return reg == orig_val0), then WriteU64 traps with Access::UNKNOWN!
+    let exit2 = platform.run(vcpu, pspace, &mut regs).unwrap();
+    assert_eq!(ActiveArch::syscall_ret(&regs), orig_val0);
     assert_eq!(
         exit2,
         Exit::Fault {
@@ -537,7 +546,7 @@ fn r5_imprecise_ptrace_fault_read_then_write_breaks_cow() {
         Some(Prot::READ.union(Prot::WRITE))
     );
     assert_eq!(
-        pspace.lookup_page(base_va).unwrap().prot,
+        platform.lookup_page(pspace, base_va).unwrap().prot,
         Prot::READ.union(Prot::WRITE)
     );
     // Page 0 dropped refcount 2 -> 1 on original extent; untouched page 1 STILL shared (refcount 2)!
@@ -545,9 +554,9 @@ fn r5_imprecise_ptrace_fault_read_then_write_breaks_cow() {
     assert_eq!(pool.page_refcount(orig_slice.extent, 1), 2);
 
     // Resume vCPU: WriteU64 writes new_val0 into the private extent, then ReadU64 reads it back!
-    let exit3 = platform.run(&mut vcpu, &pspace, &mut regs).unwrap();
+    let exit3 = platform.run(vcpu, pspace, &mut regs).unwrap();
     assert_eq!(exit3, Exit::Syscall);
-    assert_eq!(regs.general.pt.x[0], new_val0);
+    assert_eq!(ActiveArch::syscall_ret(&regs), new_val0);
     assert_eq!(mm.read_guest_u64(as_h, base_va + 64).unwrap(), new_val0);
 
     // Original shared extent is 100% untouched!
@@ -806,19 +815,19 @@ fn r5_fault_path_lock_order_and_linux_platform_integration() {
         .unwrap();
     let _ = platform.take_events();
 
-    let mut vcpu = platform
+    let vcpu = platform
         .new_vcpu(&VcpuConfig {
             id: VcpuId(0),
-            cpu_feature_mask: [0; 4],
+            cpu_features: Default::default(),
         })
         .unwrap();
     let sentinel = 0x0123_4567_89AB_CDEFu64;
-    vcpu.push_op(GuestOp::WriteU64(va + 128, sentinel));
-    vcpu.push_op(GuestOp::ReadU64(va + 128));
+    platform.push_op(vcpu, GuestOp::WriteU64(va + 128, sentinel));
+    platform.push_op(vcpu, GuestOp::ReadU64(va + 128));
     let mut regs = Regs::default();
 
     // First run faults on the unmapped demand-zero page.
-    let exit = platform.run(&mut vcpu, &pspace, &mut regs).unwrap();
+    let exit = platform.run(vcpu, pspace, &mut regs).unwrap();
     assert_eq!(
         exit,
         Exit::Fault {
@@ -860,9 +869,9 @@ fn r5_fault_path_lock_order_and_linux_platform_integration() {
     );
 
     // Resume guest: writes `sentinel` directly into the mapped page and reads it back!
-    let exit2 = platform.run(&mut vcpu, &pspace, &mut regs).unwrap();
+    let exit2 = platform.run(vcpu, pspace, &mut regs).unwrap();
     assert_eq!(exit2, Exit::Syscall);
-    assert_eq!(regs.general.pt.x[0], sentinel);
+    assert_eq!(ActiveArch::syscall_ret(&regs), sentinel);
     assert_eq!(mm.read_guest_u64(as_h, va + 128).unwrap(), sentinel);
 
     // Verify mprotect and munmap also release AddressSpaceMapping before Platform::protect/unmap.
@@ -876,8 +885,8 @@ fn r5_fault_path_lock_order_and_linux_platform_integration() {
     assert_eq!(prot_events[0].held_locks, 1);
 
     // Guest write to now-RO page faults and produces SIGSEGV / SEGV_ACCERR.
-    vcpu.push_op(GuestOp::WriteU64(va + 128, 0x9999));
-    let exit3 = platform.run(&mut vcpu, &pspace, &mut regs).unwrap();
+    platform.push_op(vcpu, GuestOp::WriteU64(va + 128, 0x9999));
+    let exit3 = platform.run(vcpu, pspace, &mut regs).unwrap();
     assert_eq!(
         exit3,
         Exit::Fault {

@@ -34,7 +34,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::time::Duration;
 
-use rvisor_kernel_core::{BackingId, ExtentRun, GuestRange};
+use rvisor_kernel_core::{ExtentRun, GuestRange, RegionId};
 use rvisor_protocol::{BlobClass, BlobId, BlobTag, HashAlgorithm};
 
 use crate::nvidia::{AssignedGpu, GpuUuid, NvidiaError, NvidiaProxy};
@@ -1317,7 +1317,7 @@ impl GpuSnapshotImage {
             out.extend_from_slice(&rec.address_space.0.to_le_bytes());
             out.extend_from_slice(&rec.guest_range.start.to_le_bytes());
             out.extend_from_slice(&rec.guest_range.len.to_le_bytes());
-            out.extend_from_slice(&rec.extent.backing.0.to_le_bytes());
+            out.extend_from_slice(&rec.extent.region.0.to_le_bytes());
             out.extend_from_slice(&rec.extent.offset.to_le_bytes());
             out.extend_from_slice(&rec.extent.len.to_le_bytes());
             write_bytes(&mut out, &rec.bytes);
@@ -1466,7 +1466,7 @@ impl GpuSnapshotImage {
             let address_space = AddressSpaceId(r.read_u64()?);
             let guest_range = GuestRange::new(r.read_u64()?, r.read_u64()?);
             let extent = ExtentRun {
-                backing: BackingId(r.read_u64()?),
+                region: RegionId(r.read_u64()?),
                 offset: r.read_u64()?,
                 len: r.read_u64()?,
             };
@@ -1573,7 +1573,7 @@ fn write_opt_str(out: &mut Vec<u8>, s: Option<&str>) {
 
 fn encode_gpu_extent_ref(out: &mut Vec<u8>, ext: &GpuExtentRef) {
     out.extend_from_slice(&ext.blob_id.to_bytes());
-    out.extend_from_slice(&ext.extent.backing.0.to_le_bytes());
+    out.extend_from_slice(&ext.extent.region.0.to_le_bytes());
     out.extend_from_slice(&ext.extent.offset.to_le_bytes());
     out.extend_from_slice(&ext.extent.len.to_le_bytes());
     out.extend_from_slice(ext.gpu_uuid.as_bytes());
@@ -1743,7 +1743,7 @@ impl<'a> ByteReader<'a> {
 fn decode_gpu_extent_ref(r: &mut ByteReader<'_>) -> Result<GpuExtentRef, SnapshotError> {
     let blob_id = BlobId::from_bytes(r.read_fixed::<33>()?);
     let extent = ExtentRun {
-        backing: BackingId(r.read_u64()?),
+        region: RegionId(r.read_u64()?),
         offset: r.read_u64()?,
         len: r.read_u64()?,
     };
@@ -2330,7 +2330,7 @@ impl CustomStorageSink for InMemoryCustomStorageSink {
         Ok(GpuExtentRef {
             blob_id,
             extent: ExtentRun {
-                backing: BackingId(backing_id),
+                region: RegionId(backing_id),
                 offset: 0,
                 len: data.len() as u64,
             },

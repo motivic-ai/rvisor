@@ -1,7 +1,8 @@
-//! Platform backends (`ptrace`, future KVM / `seccomp-trap`) and Linux/portable
+//! Platform backends (`ptrace`, `kvm`, future `seccomp-trap`) and Linux/portable
 //! [`rvisor_kernel_core::Host`] implementations.
 
 pub mod host;
+pub mod kvm;
 pub mod ptrace;
 pub mod vdso;
 
@@ -13,8 +14,14 @@ pub use host::{BackingEntry, BackingRegistry, ConsoleSink, PortableHost, RegionK
 #[cfg(target_os = "linux")]
 pub use host::LinuxHost;
 
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-pub use ptrace::{PtraceAddressSpace, PtracePlatform, PtraceVcpu};
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
+pub use ptrace::PtracePlatform;
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub use kvm::KvmPlatform;
 
 pub use vdso::arm64::{
     ARM64_VDSO_PAGE, ARM64_VDSO_SONAME, ARM64_VDSO_VERSION, ARM64_VVAR_PAGE, InstalledArm64Vdso,
