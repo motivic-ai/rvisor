@@ -380,13 +380,20 @@ impl NicFrame {
 
 /// Abstract virtual NIC packet-ring port between a warden and the worker switch.
 ///
-/// The RX ring tracks exact per-frame monotonic sequence numbers (`0, 1, 2, ...`):
-/// - The switch stamps `frame.header.seq = rx_producer_idx` on enqueue.
-/// - The warden processes RX batches and publishes its exact [`rx_consumer_idx`](Self::rx_consumer_idx)
-///   at a batch boundary before freezing.
-/// - During live migration cutover (`L4`), the source switch calls [`drain_rx_from`](Self::drain_rx_from)
-///   with that published index so frames `< consumer_idx` are never re-sent and
-///   frames `>= consumer_idx` are forwarded in exact order (zero double delivery).
+/// The RX ring tracks exact monotonic cursors across implementations:
+/// - **Frame-sequence domain** ([`InMemoryNicPort`], [`UnixNicPort`]): indices are
+///   per-frame sequence numbers (`0, 1, 2, ...`). The switch stamps
+///   `frame.header.seq = rx_producer_idx` on enqueue, and the warden publishes its
+///   processed frame index.
+/// - **Byte-offset domain** ([`crate::SharedMemNicPort`] backed by `rvisor-ring`):
+///   indices are 8-byte-aligned monotonic shared-memory ring byte offsets (`head`/`tail`).
+///   The warden reads [`crate::WardenShmNicHandle::rx_consumer_idx`] (delegating to
+///   `rvisor_ring::RingConsumer::consumer_idx`) at freeze time, and [`drain_rx_from`](Self::drain_rx_from)
+///   delegates to `rvisor_ring::RingProducer::drain_unconsumed_from`.
+///
+/// During live migration cutover (`L4`), the source switch calls [`drain_rx_from`](Self::drain_rx_from)
+/// with the frozen warden's published `rx_consumer_idx` so already-consumed frames are never
+/// re-sent and all unconsumed frames are forwarded in exact order (zero double delivery).
 pub trait NicPort: Send + Sync {
     /// Dequeue up to `max` outbound TX frames sent by the warden.
     fn tx_dequeue_batch(&self, out: &mut Vec<NicFrame>, max: usize) -> usize;
@@ -847,10 +854,11 @@ impl UnixNicPort {
     /// Non-blocking pump reading available frames from the Unix socket into the TX ring
     /// (and applying any `CONSUMER_IDX_UPDATE` messages).
     pub fn pump_from_socket(&self) -> Result<usize, NicError> {
+        const MAX_READ_BUF: usize = 256 * 1024;
         let mut stream = self.stream.lock().unwrap();
         let mut buf = self.read_buf.lock().unwrap();
-        let mut tmp = [0u8; 8192];
-        loop {
+        let mut tmp = [0u8; 16_384];
+        while buf.len() < MAX_READ_BUF {
             match stream.read(&mut tmp) {
                 Ok(0) => break,
                 Ok(n) => buf.extend_from_slice(&tmp[..n]),
@@ -860,19 +868,22 @@ impl UnixNicPort {
         }
 
         let mut parsed = 0usize;
+        let mut consumed = 0usize;
         let warden_side = WardenNicHandle {
             inner: Arc::clone(&self.ring.inner),
         };
-        while buf.len() >= VirtNicFrameHeader::WIRE_LEN {
-            let hdr = VirtNicFrameHeader::decode(&buf[..VirtNicFrameHeader::WIRE_LEN])?;
+        while buf.len() - consumed >= VirtNicFrameHeader::WIRE_LEN {
+            let hdr = VirtNicFrameHeader::decode(
+                &buf[consumed..consumed + VirtNicFrameHeader::WIRE_LEN],
+            )?;
             let total = VirtNicFrameHeader::WIRE_LEN + hdr.payload_len as usize;
-            if buf.len() < total {
+            if buf.len() - consumed < total {
                 break;
             }
-            let payload = buf[VirtNicFrameHeader::WIRE_LEN..total].to_vec();
-            buf.drain(..total);
+            let payload = buf[consumed + VirtNicFrameHeader::WIRE_LEN..consumed + total].to_vec();
 
             if hdr.flags.contains(NicFrameFlags::CONSUMER_IDX_UPDATE) {
+                consumed += total;
                 if payload.len() == 8 {
                     let idx = u64::from_le_bytes(payload.try_into().unwrap());
                     self.ring.publish_rx_consumer_idx(idx);
@@ -882,10 +893,18 @@ impl UnixNicPort {
                     header: hdr,
                     payload,
                 };
-                if warden_side.tx_send(frame).is_ok() {
-                    parsed += 1;
+                match warden_side.tx_send(frame) {
+                    Ok(_) => {
+                        consumed += total;
+                        parsed += 1;
+                    }
+                    Err(NicError::RingFull) => break,
+                    Err(err) => return Err(err),
                 }
             }
+        }
+        if consumed > 0 {
+            buf.drain(..consumed);
         }
         Ok(parsed)
     }
