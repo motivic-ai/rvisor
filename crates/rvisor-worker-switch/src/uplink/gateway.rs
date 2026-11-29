@@ -10,7 +10,7 @@
 //! UDP needs no stack: one host socket per sandbox source port.
 
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap, VecDeque};
+use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -30,7 +30,7 @@ use rvisor_kernel_net::tcp::{TcpConfig, TcpSocketId, TcpState};
 use rvisor_kernel_net::wire::nic::{
     ChecksumMode, NIC_FLAG_GSO, NIC_FLAG_RX_CSUM, NIC_FLAG_TX_CSUM, NicFrameMeta, TxFrameSink,
 };
-use rvisor_protocol::JobId;
+use rvisor_protocol::{JobId, TenantId};
 
 use super::admission::Admission;
 use super::{Counters, HostUplinkConfig, Msg, Shared, WAKER, current_thread_id, descriptor_budget};
@@ -59,8 +59,8 @@ const NIC_FULL_RETRY_MAX: Duration = Duration::from_millis(64);
 
 const EAGAIN: i32 = 11;
 const EINPROGRESS: i32 = 115;
-/// `SO_RCVBUF` and `SO_SNDBUF` of every host TCP socket (the kernel doubles them).
-const HOST_SOCKET_BUFFER: usize = 256 << 10;
+/// The least host socket buffer set: no configured value, 0 included, leaves autotuning on.
+const MIN_HOST_SOCKET_BUFFER: usize = 4 << 10;
 const TCP_NODELAY: i32 = 1;
 const TCP_INFO: i32 = 11;
 const SO_LINGER: i32 = 13;
@@ -119,6 +119,8 @@ struct Sandbox {
     tcp: HashMap<FlowKey, TcpFlow>,
     waits: HashMap<WaitToken, FlowKey>,
     udp: HashMap<SocketAddrV4, UdpFlow>,
+    /// Set from every frame the switch hands over for this sandbox.
+    tenant: TenantId,
     touched: bool,
     /// This sandbox's flows waiting for a turn; the sandbox is on the gateway's `ready` while
     /// `scheduled`.
@@ -302,7 +304,10 @@ impl Gateway {
         };
         for msg in msgs {
             match msg {
-                Msg::Frame(job, frame) => self.on_frame(job, frame, now),
+                Msg::Frame(job, tenant, frame) => {
+                    self.sandbox(job).tenant = tenant;
+                    self.on_frame(job, frame, now);
+                }
                 Msg::Removed(job) => {
                     self.feed_stacks();
                     self.remove_sandbox(job);
@@ -393,7 +398,7 @@ impl Gateway {
                 GATEWAY_IPV4,
                 SandboxEpoch::INITIAL,
             );
-            let stack = NetStack::new(identity, 1, stack_config(self.config.send_buffer));
+            let stack = NetStack::new(identity, 1, stack_config(self.config.stack_send_buffer));
             let listener = stack.tcp_socket(AF_INET).expect("gateway listener socket");
             stack
                 .tcp_listen_any_destination(listener, u32::MAX)
@@ -404,6 +409,7 @@ impl Gateway {
                 tcp: HashMap::new(),
                 waits: HashMap::new(),
                 udp: HashMap::new(),
+                tenant: 0,
                 touched: false,
                 ready: VecDeque::new(),
                 scheduled: false,
@@ -503,20 +509,29 @@ impl Gateway {
         Token(self.next_token)
     }
 
-    /// Whether `job` may open one more flow. Past three quarters of the total, a sandbox holding
-    /// more than a quarter of an even share of it is refused, so a few sandboxes cannot take
-    /// the whole budget from the rest.
+    /// Whether `job` may open one more flow, under [`admits`] with its tenant's holdings.
     fn has_room(&self, job: JobId, udp: bool) -> bool {
-        let (held, held_udp) = self
-            .sandboxes
-            .get(&job)
-            .map_or((0, 0), |sb| (sb.tcp.len() + sb.udp.len(), sb.udp.len()));
-        let max = self.config.max_flows;
-        let share = max / (4 * self.sandboxes.len().max(1));
-        self.flows < max
-            && held < self.config.max_flows_per_sandbox
-            && !(udp && held_udp >= self.config.max_udp_per_sandbox)
-            && !(self.flows >= max - max / 4 && held > share)
+        let Some(sb) = self.sandboxes.get(&job) else {
+            return false;
+        };
+        let mut tenants = HashSet::new();
+        let mut tenant_held = 0;
+        for other in self.sandboxes.values() {
+            tenants.insert(other.tenant);
+            if other.tenant == sb.tenant {
+                tenant_held += other.tcp.len() + other.udp.len();
+            }
+        }
+        admits(
+            &self.config,
+            Holdings {
+                total: self.flows,
+                tenant: tenant_held,
+                tenants: tenants.len(),
+                sandbox: sb.tcp.len() + sb.udp.len(),
+                sandbox_udp: if udp { Some(sb.udp.len()) } else { None },
+            },
+        )
     }
 
     // ------------------------------------------------------------------------
@@ -536,7 +551,8 @@ impl Gateway {
             return self.reset_syn(job, key, seq);
         }
         let token = self.next_token();
-        let host = connect_bounded(target).and_then(|mut host| {
+        let buffers = (self.config.host_recv_buffer, self.config.host_send_buffer);
+        let host = connect_bounded(target, buffers).and_then(|mut host| {
             let interest = Interest::READABLE | Interest::WRITABLE;
             self.poll.registry().register(&mut host, token, interest)?;
             Ok(host)
@@ -1012,10 +1028,10 @@ impl Gateway {
     }
 }
 
-/// A non-blocking connect from a socket whose kernel buffers are fixed at
-/// [`HOST_SOCKET_BUFFER`], so a sandbox that stops reading (or a server that does) pins no more
-/// kernel memory than that per flow; fixing them also turns off the kernel's autotuning.
-fn connect_bounded(target: SocketAddr) -> std::io::Result<TcpStream> {
+/// A non-blocking connect from a socket whose kernel buffers are fixed at `(recv, send)` (at
+/// least [`MIN_HOST_SOCKET_BUFFER`]), so a sandbox that stops reading (or a server that does)
+/// pins no more kernel memory than that per flow; fixing them also turns off autotuning.
+fn connect_bounded(target: SocketAddr, (recv, send): (usize, usize)) -> std::io::Result<TcpStream> {
     use socket2::{Domain, Protocol, Socket, Type};
     let sock = Socket::new(
         Domain::for_address(target),
@@ -1023,14 +1039,42 @@ fn connect_bounded(target: SocketAddr) -> std::io::Result<TcpStream> {
         Some(Protocol::TCP),
     )?;
     sock.set_nonblocking(true)?;
-    sock.set_recv_buffer_size(HOST_SOCKET_BUFFER)?;
-    sock.set_send_buffer_size(HOST_SOCKET_BUFFER)?;
+    sock.set_recv_buffer_size(recv.max(MIN_HOST_SOCKET_BUFFER))?;
+    sock.set_send_buffer_size(send.max(MIN_HOST_SOCKET_BUFFER))?;
     match sock.connect(&target.into()) {
         Ok(()) => {}
         Err(e) if e.raw_os_error() == Some(EINPROGRESS) => {}
         Err(e) => return Err(e),
     }
     Ok(TcpStream::from_std(sock.into()))
+}
+
+/// Flows held when one more is asked for.
+#[derive(Copy, Clone, Debug)]
+struct Holdings {
+    total: usize,
+    /// By the asking sandbox's tenant, over all its sandboxes here.
+    tenant: usize,
+    /// Tenants with a sandbox here.
+    tenants: usize,
+    sandbox: usize,
+    /// The sandbox's UDP sockets, when the new flow is UDP.
+    sandbox_udp: Option<usize>,
+}
+
+/// The flow budget: the total, a cap per sandbox (and on its UDP sockets) inside a cap per
+/// tenant of at most half the total, and past three quarters of the total a fair share: a
+/// tenant holding a quarter of an even split among the tenants present gets no more. So no
+/// tenant, however many sandboxes it runs, can take the budget from another.
+fn admits(config: &HostUplinkConfig, h: Holdings) -> bool {
+    let max = config.max_flows;
+    let per_tenant = config.max_flows_per_tenant.min(max / 2).max(1);
+    let share = (max / (4 * h.tenants.max(1))).max(1);
+    h.total < max
+        && h.sandbox < config.max_flows_per_sandbox
+        && h.sandbox_udp.is_none_or(|n| n < config.max_udp_per_sandbox)
+        && h.tenant < per_tenant
+        && !(h.total >= max - max / 4 && h.tenant >= share)
 }
 
 fn stack_config(send_buffer: usize) -> TcpConfig {
@@ -1286,20 +1330,104 @@ impl TxFrameSink for ReturnSink {
 mod tests {
     use super::*;
 
+    /// Tenant `t`'s sandboxes ask for flows in turn, each until refused; returns what each
+    /// tenant ends up holding.
+    fn grab(config: &HostUplinkConfig, sandboxes: &[usize]) -> Vec<usize> {
+        let tenants = sandboxes.iter().max().map_or(0, |t| t + 1);
+        let mut held = vec![0usize; tenants];
+        let mut present = vec![false; tenants];
+        for &t in sandboxes {
+            present[t] = true;
+            let mut sandbox = 0;
+            loop {
+                let total: usize = held.iter().sum();
+                let h = Holdings {
+                    total,
+                    tenant: held[t],
+                    tenants: present.iter().filter(|p| **p).count(),
+                    sandbox,
+                    sandbox_udp: None,
+                };
+                if !admits(config, h) {
+                    break;
+                }
+                held[t] += 1;
+                sandbox += 1;
+            }
+        }
+        held
+    }
+
     #[test]
-    fn host_sockets_have_fixed_kernel_buffers() {
+    fn a_tenant_cannot_take_the_budget_whatever_its_sandbox_count() {
+        for max_flows in [4096, 512] {
+            let config = HostUplinkConfig {
+                max_flows,
+                ..HostUplinkConfig::default()
+            };
+            // Tenant 0 runs 34 sandboxes first (the reviewer's 12 + 22), then tenant 1 one.
+            let mut order = vec![0; 34];
+            order.push(1);
+            let held = grab(&config, &order);
+            assert!(held[0] <= max_flows / 2, "{max_flows}: {held:?}");
+            assert!(
+                held[1] >= 1,
+                "{max_flows}: the second tenant is locked out: {held:?}"
+            );
+            // Seven sandboxes were enough under a per-sandbox share at 512.
+            let held = grab(&config, &[0, 0, 0, 0, 0, 0, 0, 1]);
+            assert!(
+                held[0] <= max_flows / 2 && held[1] >= 1,
+                "{max_flows}: {held:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn past_three_quarters_each_tenant_is_held_to_its_share() {
+        let config = HostUplinkConfig {
+            max_flows: 64,
+            max_flows_per_sandbox: 64,
+            ..HostUplinkConfig::default()
+        };
+        // Three tenants, one sandbox each: 32, then 16 to the three-quarter mark, then the
+        // third gets its quarter of an even split.
+        assert_eq!(grab(&config, &[0, 1, 2]), [32, 16, 5]);
+    }
+
+    #[test]
+    fn host_sockets_have_fixed_kernel_buffers_whatever_the_setting() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let stream = connect_bounded(listener.local_addr().unwrap()).unwrap();
-        let sock = socket2::SockRef::from(&stream);
         // Linux caps the value at `rmem_max`/`wmem_max`, doubles it, and stops autotuning a
         // buffer that was set.
         let max = |f: &str| -> usize {
             let v = std::fs::read_to_string(format!("/proc/sys/net/core/{f}")).unwrap();
             v.trim().parse().unwrap()
         };
-        let rcv = 2 * HOST_SOCKET_BUFFER.min(max("rmem_max"));
-        let snd = 2 * HOST_SOCKET_BUFFER.min(max("wmem_max"));
-        assert_eq!(sock.recv_buffer_size().unwrap(), rcv);
-        assert_eq!(sock.send_buffer_size().unwrap(), snd);
+        let defaults = HostUplinkConfig::default();
+        let settings = [
+            (defaults.host_recv_buffer, defaults.host_send_buffer),
+            (0, 0),
+            (64 << 10, 128 << 10),
+        ];
+        for (recv, send) in settings {
+            let stream = connect_bounded(listener.local_addr().unwrap(), (recv, send)).unwrap();
+            let sock = socket2::SockRef::from(&stream);
+            let want = |v: usize, cap: &str| 2 * v.max(MIN_HOST_SOCKET_BUFFER).min(max(cap));
+            assert_eq!(
+                sock.recv_buffer_size().unwrap(),
+                want(recv, "rmem_max"),
+                "{recv}"
+            );
+            assert_eq!(
+                sock.send_buffer_size().unwrap(),
+                want(send, "wmem_max"),
+                "{send}"
+            );
+        }
+        assert_eq!(
+            (defaults.host_recv_buffer, defaults.host_send_buffer),
+            (256 << 10, 256 << 10)
+        );
     }
 }

@@ -133,8 +133,12 @@ fn reaches_this_host(ip: IpAddr) -> bool {
 /// `ip_nonlocal_bind` set every address binds, so every destination is refused. Fails closed:
 /// any error but "address not available" (out of descriptors, buffers) counts as the host's.
 fn is_host_address(ip: IpAddr) -> bool {
-    match UdpSocket::bind((ip, 0)) {
-        Ok(_) => true,
+    bound_means_host(UdpSocket::bind((ip, 0)).map(drop))
+}
+
+fn bound_means_host(bind: std::io::Result<()>) -> bool {
+    match bind {
+        Ok(()) => true,
         Err(e) => e.kind() != std::io::ErrorKind::AddrNotAvailable,
     }
 }
@@ -279,6 +283,22 @@ mod tests {
         };
         assert_eq!(exact.resolve(v4("127.0.0.1")), Ok(v4("127.0.0.1")));
         assert!(exact.resolve(v4("127.0.0.2")).is_err());
+    }
+
+    #[test]
+    fn the_host_address_check_fails_closed() {
+        use std::io::{Error, ErrorKind};
+        assert!(bound_means_host(Ok(())));
+        assert!(!bound_means_host(Err(Error::from(
+            ErrorKind::AddrNotAvailable
+        ))));
+        for errno in [24, 23, 105] {
+            // EMFILE, ENFILE, ENOBUFS: no answer is not "not the host's".
+            assert!(
+                bound_means_host(Err(Error::from_raw_os_error(errno))),
+                "{errno}"
+            );
+        }
     }
 
     #[test]

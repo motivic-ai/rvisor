@@ -14,7 +14,7 @@
 //!   in-process (no warden, no syscall platform) and polls instead of blocking.
 //!
 //! `-- rvisor-only` runs the last column alone; `uplink-send-buffer=<bytes>` sets the uplink's
-//! `HostUplinkConfig::send_buffer` (default 256 KiB). Trials are interleaved. The uplink's CPU time is its gateway thread's, per GB moved.
+//! `HostUplinkConfig::stack_send_buffer` (default 256 KiB). Trials are interleaved. The uplink's CPU time is its gateway thread's, per GB moved.
 //!
 //! ```sh
 //! cargo bench -p rvisor-worker-switch --bench egress_uplink_3col
@@ -667,7 +667,7 @@ fn run() {
     let world = World::new(
         HostUplinkConfig {
             redirects: vec![(IpAddr::V4(DIALLED), IpAddr::V4(Ipv4Addr::LOCALHOST))],
-            send_buffer: arg_value("uplink-send-buffer=").unwrap_or(256 << 10),
+            stack_send_buffer: arg_value("uplink-send-buffer=").unwrap_or(256 << 10),
             ..HostUplinkConfig::default()
         },
         Arc::new(MockUpstreamResolver::new()),

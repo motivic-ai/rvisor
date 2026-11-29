@@ -152,10 +152,10 @@ impl EgressSink for CaptureEgressSink {
 /// Takes the packets a sandbox sends to the internet, in place of the tunnel to an edge.
 /// Replies come back through [`Switch::deliver_egress_return`].
 pub trait EgressUplink: Send + Sync {
-    /// One frame from `job_id` that passed source validation and egress policy. It may be a
-    /// TCP GSO frame. Called on the dataplane thread with the switch's state lock held: it
-    /// must not block or call back into the switch.
-    fn send(&self, job_id: JobId, frame: NicFrame);
+    /// One frame from `job_id` of `tenant_id` that passed source validation and egress
+    /// policy. It may be a TCP GSO frame. Called on the dataplane thread with the switch's
+    /// state lock held: it must not block or call back into the switch.
+    fn send(&self, job_id: JobId, tenant_id: TenantId, frame: NicFrame);
 
     /// `job_id` left this switch (unregistered or moved out). Same calling rules as `send`;
     /// no `send` for `job_id` follows unless it registers again.
@@ -1633,7 +1633,7 @@ impl Switch {
                 }
             };
 
-            let epoch = sb.epoch;
+            let (epoch, tenant_id) = (sb.epoch, sb.tenant_id);
             let decision = sb
                 .policy_engine
                 .evaluate_egress(parsed, frame.payload.clone(), now);
@@ -1646,6 +1646,7 @@ impl Switch {
                             header.payload_len = pkt.len() as u32;
                             uplink.send(
                                 src_id,
+                                tenant_id,
                                 NicFrame {
                                     header,
                                     payload: pkt,

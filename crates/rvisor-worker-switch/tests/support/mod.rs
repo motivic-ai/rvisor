@@ -349,12 +349,17 @@ impl World {
 
     /// Register a sandbox that owns `port_len` ports of [`PUBLIC_IP`] from 1024.
     pub fn sandbox_with_ports(&self, policy: EgressPolicy, port_len: u16) -> Sandbox {
+        self.sandbox_of(policy, port_len, 7)
+    }
+
+    /// The same for `tenant_id`.
+    pub fn sandbox_of(&self, policy: EgressPolicy, port_len: u16, tenant_id: u64) -> Sandbox {
         let job_id = JobId::new(1, self.next_sequence.fetch_add(1, Ordering::Relaxed));
         let (port, warden_nic) = SharedMemNicPort::pair().unwrap();
         self.switch
             .register_sandbox(SandboxRegistration {
                 job_id,
-                tenant_id: 7,
+                tenant_id,
                 network_id: 70,
                 epoch: PlacementEpoch(1),
                 lease_deadline_ms: u64::MAX,

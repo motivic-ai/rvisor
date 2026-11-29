@@ -17,7 +17,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use mio::{Poll, Token, Waker};
-use rvisor_protocol::JobId;
+use rvisor_protocol::{JobId, TenantId};
 
 pub use admission::{Admission, Refusal, refused_range};
 
@@ -48,6 +48,8 @@ pub struct HostUplinkConfig {
     pub redirects: Vec<(IpAddr, IpAddr)>,
     /// TCP connections plus UDP sockets one sandbox may hold.
     pub max_flows_per_sandbox: usize,
+    /// The same for all of one tenant's sandboxes on this worker; at most half of `max_flows`.
+    pub max_flows_per_tenant: usize,
     /// UDP sockets (one per source port) one sandbox may hold, within the above.
     pub max_udp_per_sandbox: usize,
     /// The same over all sandboxes; lowered to half the process's descriptor limit.
@@ -58,7 +60,12 @@ pub struct HostUplinkConfig {
     pub udp_idle_timeout: Duration,
     /// Send buffer of each gateway connection towards its sandbox: what the gateway holds
     /// unacknowledged per flow, and so its bytes in flight.
-    pub send_buffer: usize,
+    pub stack_send_buffer: usize,
+    /// `SO_RCVBUF` and `SO_SNDBUF` of every host TCP socket. Fixed, never autotuned: the kernel
+    /// holds up to about twice each per flow, and a flow's throughput is at most about that
+    /// window over the path's round trip. Values below 4 KiB are raised to it.
+    pub host_recv_buffer: usize,
+    pub host_send_buffer: usize,
 }
 
 impl Default for HostUplinkConfig {
@@ -68,11 +75,14 @@ impl Default for HostUplinkConfig {
             deny: Vec::new(),
             redirects: Vec::new(),
             max_flows_per_sandbox: 256,
+            max_flows_per_tenant: 2048,
             max_udp_per_sandbox: 64,
             max_flows: 4096,
             connect_timeout: Duration::from_secs(30),
             udp_idle_timeout: Duration::from_secs(60),
-            send_buffer: 256 << 10,
+            stack_send_buffer: 256 << 10,
+            host_recv_buffer: 256 << 10,
+            host_send_buffer: 256 << 10,
         }
     }
 }
@@ -153,7 +163,7 @@ struct Counters {
 }
 
 enum Msg {
-    Frame(JobId, NicFrame),
+    Frame(JobId, TenantId, NicFrame),
     Removed(JobId),
 }
 
@@ -246,7 +256,7 @@ impl HostSocketUplink {
     fn post(&self, msg: Msg) {
         let was_empty = {
             let mut inbox = self.shared.inbox.lock().unwrap();
-            if let Msg::Frame(job_id, frame) = &msg {
+            if let Msg::Frame(job_id, _, frame) = &msg {
                 let queued = inbox.queued_bytes.entry(*job_id).or_default();
                 if *queued + frame.payload.len() > INBOX_BYTES_PER_SANDBOX {
                     self.shared
@@ -268,8 +278,8 @@ impl HostSocketUplink {
 }
 
 impl EgressUplink for HostSocketUplink {
-    fn send(&self, job_id: JobId, frame: NicFrame) {
-        self.post(Msg::Frame(job_id, frame));
+    fn send(&self, job_id: JobId, tenant_id: TenantId, frame: NicFrame) {
+        self.post(Msg::Frame(job_id, tenant_id, frame));
     }
 
     fn sandbox_removed(&self, job_id: JobId) {

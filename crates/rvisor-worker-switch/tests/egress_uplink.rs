@@ -768,40 +768,40 @@ fn a_host_socket_buffers_a_bounded_amount_for_a_guest_that_stops_reading() {
 }
 
 #[test]
-fn a_few_sandboxes_cannot_take_the_whole_flow_budget() {
+fn one_tenant_with_many_sandboxes_cannot_take_the_flow_budget_from_another() {
+    // The reviewer's grab, scaled down: 12 sandboxes of one tenant fill up, then 22 more of it
+    // join one at a time, each holding idle connections. Another tenant still connects.
+    const MAX: usize = 64;
     let world = World::new(
         HostUplinkConfig {
-            max_flows: 16,
-            max_flows_per_sandbox: 16,
-            max_udp_per_sandbox: 16,
+            max_flows: MAX,
+            max_flows_per_sandbox: 8,
             ..redirect_to_loopback()
         },
         Arc::new(MockUpstreamResolver::new()),
     );
-    let greedy = world.sandbox(allow_dialled());
-    let other = world.sandbox(allow_dialled());
-    let host = UdpSocket::bind("127.0.0.1:0").unwrap();
-    let port = host.local_addr().unwrap().port();
-    let (listener, tcp_port) = host_listener();
-
-    let socks: Vec<_> = (0..16).map(|_| greedy.udp_socket()).collect();
-    for sock in &socks {
-        greedy.udp_send(*sock, b"x", dialled(port));
+    let (listener, port) = host_listener();
+    let mut greedy = Vec::new();
+    let mut held = Vec::new();
+    for _ in 0..34 {
+        let sb = world.sandbox_of(allow_dialled(), 64, 1);
+        while let Ok(sock) = sb.try_connect(dialled(port)) {
+            held.push(sock);
+        }
+        greedy.push(sb);
     }
-    wait_until("the greedy sandbox's datagrams", || {
-        let s = world.stats();
-        s.udp_opened + s.refused_capacity == 16
-    });
-    let s = world.stats();
-    assert_eq!(
-        s.udp_opened, 12,
-        "three quarters of the budget, then the fair share"
+    assert!(
+        held.len() <= MAX / 2,
+        "one tenant holds {} of {MAX} flows",
+        held.len()
     );
-    assert_eq!(s.refused_capacity, 4);
-
-    let sock = other.connect(dialled(tcp_port));
-    drop(accept(&listener));
-    other.close(sock);
+    let other = world.sandbox_of(allow_dialled(), 64, 2);
+    let mut theirs = 0;
+    while other.try_connect(dialled(port)).is_ok() {
+        theirs += 1;
+    }
+    assert_eq!(theirs, 8, "the other tenant gets its sandbox's whole cap");
+    drop(listener);
 }
 
 #[test]
@@ -878,9 +878,9 @@ fn a_syn_with_fin_or_rst_never_gets_a_handshake_from_a_refused_destination() {
             &[],
         ))
     };
-    uplink.send(job, syn(1025, tcp_flags::SYN | tcp_flags::FIN));
-    uplink.send(job, syn(1026, tcp_flags::SYN | tcp_flags::RST));
-    uplink.send(job, syn(1027, tcp_flags::SYN));
+    uplink.send(job, 1, syn(1025, tcp_flags::SYN | tcp_flags::FIN));
+    uplink.send(job, 1, syn(1026, tcp_flags::SYN | tcp_flags::RST));
+    uplink.send(job, 1, syn(1027, tcp_flags::SYN));
     wait_until("the bare SYN's reset", || {
         !returned_tcp_flags(&ret).is_empty()
     });
@@ -1041,4 +1041,53 @@ fn moving_a_sandbox_out_resets_its_host_connections() {
     let mut buf = [0u8; 1];
     let err = conn.read(&mut buf).unwrap_err();
     assert_eq!(err.kind(), ErrorKind::ConnectionReset);
+}
+
+#[test]
+fn stalled_flows_pin_a_bounded_amount_of_host_socket_memory() {
+    // Several guests download fast, so the kernel would autotune a host socket's receive
+    // buffer upwards, then stop reading. The uplink's host sockets must stay within their fixed
+    // buffers (the kernel doubles `SO_RCVBUF`), whatever autotuning would have done.
+    const FLOWS: usize = 24;
+    let world = loopback_world();
+    let (listener, port) = host_listener();
+    let mut flows = Vec::new();
+    let mut writers = Vec::new();
+    for _ in 0..FLOWS {
+        let sandbox = world.sandbox(allow_dialled());
+        let sock = sandbox.connect(dialled(port));
+        let mut conn = accept(&listener);
+        let uplink_port = conn.peer_addr().unwrap().port();
+        writers.push(thread::spawn(move || {
+            let chunk = vec![0x5au8; 256 << 10];
+            conn.set_write_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            while conn.write_all(&chunk).is_ok() {}
+        }));
+        flows.push((sandbox, sock, uplink_port));
+    }
+    let mut buf = vec![0u8; 256 << 10];
+    for (sandbox, sock, _) in &flows {
+        let mut got = 0usize;
+        wait_until("a guest's first 4 MiB", || {
+            if let Some(n) = sandbox.recv_some(*sock, &mut buf) {
+                got += n;
+            }
+            got >= 4 << 20
+        });
+    }
+    thread::sleep(Duration::from_millis(1500));
+    let cap = 2 * HostUplinkConfig::default().host_recv_buffer;
+    let queued: Vec<usize> = flows
+        .iter()
+        .map(|(_, _, p)| loopback_rx_queue(*p, port).expect("the uplink's host socket"))
+        .collect();
+    let most = *queued.iter().max().unwrap();
+    assert!(
+        most <= cap,
+        "a host socket queues {most} bytes (cap {cap}): {queued:?}"
+    );
+    for w in writers {
+        w.join().unwrap();
+    }
 }
