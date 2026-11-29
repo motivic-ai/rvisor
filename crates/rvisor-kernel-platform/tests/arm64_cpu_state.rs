@@ -122,10 +122,6 @@ fn arm64_guest_pointer_authentication_does_not_depend_on_the_host_process() {
     if !pac {
         println!("NOT EXERCISED: this host has no pointer authentication (pacia1716 is a NOP)");
     }
-    assert!(
-        !pac || std::env::var_os("CI").is_none(),
-        "CI REPORT: host has PAC, test exercised"
-    );
     for (name, plat) in backends() {
         let space = plat.new_address_space().expect("space");
         let vcpu = plat.new_vcpu(&VcpuConfig::default()).expect("vcpu");
@@ -158,13 +154,10 @@ fn arm64_sve_state_survives_a_fault_and_is_dropped_by_an_fp_reload() {
             std::env::var_os("RVISOR_REQUIRE_SVE").is_none(),
             "RVISOR_REQUIRE_SVE is set but this host has no SVE"
         );
-        panic!(
-            "CI REPORT: NOT RUN: this host has no SVE; host {:#x?}",
-            host_cpu_features()
-        );
+        println!("NOT RUN: this host has no SVE");
+        return;
     }
     let host = LinuxHost::new();
-    let mut report = String::new();
     for (name, plat) in backends() {
         let space = plat.new_address_space().expect("space");
         let vcpu = plat.new_vcpu(&VcpuConfig::default()).expect("vcpu");
@@ -216,10 +209,10 @@ fn arm64_sve_state_survives_a_fault_and_is_dropped_by_an_fp_reload() {
         );
         let x = regs.pt.x;
         let vl = x[14];
-        report.push_str(&format!(
+        println!(
             "{name}: VL {vl} bytes; after a fault z0 {}/{vl} p1 {}/{vl}; after an FP reload z0 {}/{vl} p1 {}/{vl}",
             x[10], x[11], x[12], x[13]
-        ));
+        );
         assert_eq!(
             (x[10], x[11]),
             (vl, vl),
@@ -234,5 +227,4 @@ fn arm64_sve_state_survives_a_fault_and_is_dropped_by_an_fp_reload() {
         plat.destroy_address_space(space).expect("destroy space");
         host.release_region(mem).expect("release");
     }
-    panic!("CI REPORT: {report} host {:#x?}", host_cpu_features());
 }
