@@ -50,6 +50,7 @@ jobs:
         run: cargo xtask check
 
       - name: Run default workspace tests (main stays green)
+        timeout-minutes: 10
         run: cargo test --workspace
 
       - name: Build musl-static arm64 and x86_64 gate fixtures
@@ -71,6 +72,7 @@ jobs:
 
       - name: Run Gate G1 Package I1 end-to-end suite (arm64 Linux live warden)
         if: matrix.arch == 'arm64'
+        timeout-minutes: 5
         run: cargo xtask linux-test rvisor-conformance acceptance_i1 --nocapture
 
       - name: Verify arm64 gate fixtures handle SIGTERM and exit 0
