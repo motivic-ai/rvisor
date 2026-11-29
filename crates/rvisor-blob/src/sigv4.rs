@@ -19,7 +19,7 @@ const MONTHS: [&str; 12] = [
 
 /// AWS / S3-compatible signing credentials.
 ///
-/// [`fmt::Debug`] redacts `secret_access_key` and `session_token` so secrets are never
+/// [`fmt::Debug`] redacts `access_key_id`, `secret_access_key` and `session_token` so secrets are never
 /// accidentally written to logs or error displays.
 #[derive(Clone, Eq, PartialEq)]
 pub struct S3Credentials {
@@ -48,7 +48,7 @@ impl S3Credentials {
 impl fmt::Debug for S3Credentials {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("S3Credentials")
-            .field("access_key_id", &self.access_key_id)
+            .field("access_key_id", &"[REDACTED]")
             .field("secret_access_key", &"[REDACTED]")
             .field(
                 "session_token",
@@ -84,7 +84,10 @@ pub struct SigV4Request<'a> {
 }
 
 /// Result of AWS SigV4 signing containing headers to send and intermediate artifacts.
-#[derive(Clone, Debug, Eq, PartialEq)]
+///
+/// [`fmt::Debug`] redacts `authorization` and `x_amz_security_token`, and `canonical_request`
+/// when it carries a session token.
+#[derive(Clone, Eq, PartialEq)]
 pub struct SignedHeaders {
     /// Full `Authorization` header value (`AWS4-HMAC-SHA256 Credential=..., SignedHeaders=..., Signature=...`).
     pub authorization: String,
@@ -102,6 +105,28 @@ pub struct SignedHeaders {
     pub canonical_request: String,
     /// String-to-sign fed into the final HMAC-SHA256.
     pub string_to_sign: String,
+}
+
+impl fmt::Debug for SignedHeaders {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let canonical_request: &dyn fmt::Debug = match self.x_amz_security_token {
+            Some(_) => &"[REDACTED]",
+            None => &self.canonical_request,
+        };
+        f.debug_struct("SignedHeaders")
+            .field("authorization", &"[REDACTED]")
+            .field("x_amz_date", &self.x_amz_date)
+            .field("x_amz_content_sha256", &self.x_amz_content_sha256)
+            .field(
+                "x_amz_security_token",
+                &self.x_amz_security_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("signed_header_names", &self.signed_header_names)
+            .field("signature", &self.signature)
+            .field("canonical_request", canonical_request)
+            .field("string_to_sign", &self.string_to_sign)
+            .finish()
+    }
 }
 
 /// Parsed fields from an incoming `Authorization: AWS4-HMAC-SHA256 ...` header.
@@ -284,6 +309,11 @@ fn derive_signing_key(
 
 /// Sign an HTTP request using AWS Signature Version 4 (`AWS4-HMAC-SHA256`).
 pub fn sign_request(req: &SigV4Request<'_>) -> SignedHeaders {
+    sign(req, true)
+}
+
+/// SigV4 core; `sign_content_sha256` adds the S3-required signed `x-amz-content-sha256` header.
+fn sign(req: &SigV4Request<'_>, sign_content_sha256: bool) -> SignedHeaders {
     let payload_hash = sha256_hex(req.payload);
 
     let mut header_map: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -306,7 +336,9 @@ pub fn sign_request(req: &SigV4Request<'_>) -> SignedHeaders {
     }
 
     header_map.insert("host".into(), vec![normalize_header_value(req.host)]);
-    header_map.insert("x-amz-content-sha256".into(), vec![payload_hash.clone()]);
+    if sign_content_sha256 {
+        header_map.insert("x-amz-content-sha256".into(), vec![payload_hash.clone()]);
+    }
     header_map.insert(
         "x-amz-date".into(),
         vec![normalize_header_value(req.amz_date)],
@@ -907,6 +939,110 @@ mod tests {
             signed_list.signature,
             "34b48302e7b5fa45bde8084f4b7868a86f0a534bc59db6670ed5711ef69dc6f7"
         );
+    }
+
+    // AWS SigV4 test suite (`aws-sig-v4-test-suite`, as vendored in awslabs/aws-c-auth
+    // `tests/aws-signing-test-suite/v4/<name>/header-*.txt`): service `service`, unsigned body.
+    fn aws_suite_vector(
+        method: &str,
+        token: Option<&str>,
+        expected_canonical: &str,
+        expected_sig: &str,
+    ) {
+        let mut creds =
+            S3Credentials::new("AKIDEXAMPLE", "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY");
+        if let Some(t) = token {
+            creds = creds.with_session_token(t);
+        }
+        let signed = sign(
+            &SigV4Request {
+                method,
+                canonical_path: "/",
+                query: &[],
+                host: "example.amazonaws.com",
+                extra_headers: &[],
+                payload: b"",
+                region: "us-east-1",
+                service: "service",
+                credentials: &creds,
+                amz_date: "20150830T123600Z",
+            },
+            false,
+        );
+        assert_eq!(signed.canonical_request, expected_canonical);
+        assert_eq!(signed.signature, expected_sig);
+        assert_eq!(signed.x_amz_security_token.as_deref(), token);
+    }
+
+    const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
+    #[test]
+    fn aws_suite_get_vanilla() {
+        aws_suite_vector(
+            "GET",
+            None,
+            &format!(
+                "GET\n/\n\nhost:example.amazonaws.com\nx-amz-date:20150830T123600Z\n\nhost;x-amz-date\n{EMPTY_SHA256}"
+            ),
+            "5fa00fa31553b73ebf1942676e86291e8372ff2a2260956d9b8aae1d763fbf31",
+        );
+    }
+
+    #[test]
+    fn aws_suite_get_vanilla_with_session_token() {
+        let token = "6e86291e8372ff2a2260956d9b8aae1d763fbf315fa00fa31553b73ebf194267";
+        aws_suite_vector(
+            "GET",
+            Some(token),
+            &format!(
+                "GET\n/\n\nhost:example.amazonaws.com\nx-amz-date:20150830T123600Z\nx-amz-security-token:{token}\n\nhost;x-amz-date;x-amz-security-token\n{EMPTY_SHA256}"
+            ),
+            "07ec1639c89043aa0e3e2de82b96708f198cceab042d4a97044c66dd9f74e7f8",
+        );
+    }
+
+    #[test]
+    fn aws_suite_post_sts_header_before() {
+        let token = "AQoDYXdzEPT//////////wEXAMPLEtc764bNrC9SAPBSM22wDOk4x4HIZ8j4FZTwdQWLWsKWHGBuFqwAeMicRXmxfpSPfIeoIYRqTflfKD8YUuwthAx7mSEI/qkPpKPi/kMcGdQrmGdeehM4IC1NtBmUpp2wUE8phUZampKsburEDy0KPkyQDYwT7WZ0wq5VSXDvp75YU9HFvlRd8Tx6q6fE8YQcHNVXAkiY9q6d+xo0rKwT38xVqr7ZD0u0iPPkUL64lIZbqBAz+scqKmlzm8FDrypNC9Yjc8fPOLn9FX9KSYvKTr4rvx3iSIlTJabIQwj2ICCR/oLxBA==";
+        aws_suite_vector(
+            "POST",
+            Some(token),
+            &format!(
+                "POST\n/\n\nhost:example.amazonaws.com\nx-amz-date:20150830T123600Z\nx-amz-security-token:{token}\n\nhost;x-amz-date;x-amz-security-token\n{EMPTY_SHA256}"
+            ),
+            "85d96828115b5dc0cfc3bd16ad9e210dd772bbebba041836c64533a82be05ead",
+        );
+    }
+
+    #[test]
+    fn s3_session_token_is_signed_and_returned() {
+        let creds = S3Credentials::new(
+            "AKIAIOSFODNN7EXAMPLE",
+            "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+        )
+        .with_session_token("tok/en+==");
+        let signed = sign_request(&SigV4Request {
+            method: "GET",
+            canonical_path: "/test.txt",
+            query: &[],
+            host: "examplebucket.s3.amazonaws.com",
+            extra_headers: &[("x-amz-security-token".into(), "spoofed".into())],
+            payload: b"",
+            region: "us-east-1",
+            service: "s3",
+            credentials: &creds,
+            amz_date: "20130524T000000Z",
+        });
+        assert_eq!(
+            signed.signed_header_names,
+            "host;x-amz-content-sha256;x-amz-date;x-amz-security-token"
+        );
+        assert!(
+            signed
+                .canonical_request
+                .contains("\nx-amz-security-token:tok/en+==\n")
+        );
+        assert_eq!(signed.x_amz_security_token.as_deref(), Some("tok/en+=="));
     }
 
     #[test]

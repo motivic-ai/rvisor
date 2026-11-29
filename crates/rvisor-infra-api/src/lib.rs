@@ -147,6 +147,9 @@ pub struct ApiConfig {
     /// Key shared with workers (`--peer-key-file`) that signs console requests to their
     /// `--listen` port; without one they are sent unsigned, which only a loopback worker serves.
     pub peer_key: Option<Vec<u8>>,
+    /// Accept `"tier":"batch"` creates. Off by default (interim rollout gate): turn it on only once
+    /// every log replica, scheduler and API front runs a build at or after `c468eec`.
+    pub enable_batch_tier: bool,
 }
 
 impl fmt::Debug for ApiConfig {
@@ -186,6 +189,7 @@ impl fmt::Debug for ApiConfig {
             .field("terminate_wait_timeout", &self.terminate_wait_timeout)
             .field("default_wait_timeout_ms", &self.default_wait_timeout_ms)
             .field("peer_key", &self.peer_key.as_ref().map(|_| "<redacted>"))
+            .field("enable_batch_tier", &self.enable_batch_tier)
             .finish()
     }
 }
@@ -216,6 +220,7 @@ impl ApiConfig {
             terminate_wait_timeout: DEFAULT_TERMINATE_WAIT_TIMEOUT,
             default_wait_timeout_ms: DEFAULT_WAIT_TIMEOUT_MS,
             peer_key: None,
+            enable_batch_tier: false,
         }
     }
 
@@ -335,6 +340,12 @@ impl ApiConfig {
         self
     }
 
+    /// Accept or refuse `JobTier::Batch` creates (see [`Self::enable_batch_tier`]).
+    pub fn with_batch_tier(mut self, enabled: bool) -> Self {
+        self.enable_batch_tier = enabled;
+        self
+    }
+
     /// Override the default wait-ready timeout for `POST /v1/sandboxes?wait=true`.
     pub fn with_default_wait_timeout(mut self, timeout: Duration) -> Self {
         self.default_wait_timeout_ms =
@@ -445,6 +456,7 @@ impl ApiServer {
             worker_rpc_timeout: config.worker_rpc_timeout,
             terminate_wait_timeout: config.terminate_wait_timeout,
             default_wait_timeout_ms: config.default_wait_timeout_ms,
+            enable_batch_tier: config.enable_batch_tier,
             stop: Arc::clone(&stop),
             attaches: console::AttachSlots::new((max_connections / 2).max(1)),
             peer_key: config
