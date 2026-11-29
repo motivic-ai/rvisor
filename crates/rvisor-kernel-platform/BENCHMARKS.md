@@ -2072,3 +2072,139 @@ These numbers are the `PtracePlatform` half of the open decision "how a host dev
    - **A real driver.** A `memfd` stands in for the device, so the cost of the NVIDIA driver's own `mmap` handler is not in any row. That a real descriptor can be mapped from a second process at all is answered elsewhere, on a KVM virtual machine with driver 580.95.05 (`crates/rvisor-warden-gpu/BENCHMARKS.md`, "Native NVIDIA confirmation probe: first run").
    - **The stub itself and the `systrap` backends.** The hand-off comparison is a model process. `SeccompTrapPlatform` was not measured; on x86-64 it already keeps extent descriptors in the stub (`CMD_MMAP_INSTALL` / `CMD_MMAP_FD`), so the same question there is whether a device descriptor joins that cache, and it is the platform leads' to settle.
 5. **Reopen if** a real CUDA workload shows device `mmap` calls frequent enough for one or two microseconds each to matter, or if the platform leads prefer the held descriptor for `systrap`.
+
+---
+
+# arm64 trap-cost split and syscall-site patching ceiling (`trap_split`)
+
+Where the time of one arm64 `SeccompTrapPlatform` syscall trap goes, and what a patched syscall site (no `SIGSYS`) could cost at best. Feeds open decision 4 in `docs/roadmap/platform-arm64.md`; the feasibility side is `docs/designs/k3-patching-arm64.md`.
+
+## Environment
+
+- **Machine:** Apple M3 Pro (arm64), 11 cores, 18 GiB, macOS; the bench ran inside the `rvisor-dev:arm64` Docker container (Linux `6.12.54-linuxkit`, 11 vCPUs, 7.7 GiB, 4 KiB pages, `CNTFRQ_EL0` 24 MHz, no SVE, no SME, LSE atomics, `vm.mmap_min_addr` 32768).
+- **Not idle:** the Docker VM is shared and virtualised, and other agents were compiling and benchmarking at the same time (host load average 15 to 20 on 11 cores; one other agent's `rvisor-dev:arm64` container running before, three after). Treat every number as a Docker-VM number. **Native numbers are still owed** (requested on GitHub after this merges).
+- **Outer filter:** Docker's default seccomp profile sits under every row (`Seccomp_filters: 1` before the bench adds its own), native rows included. `getpid` is in that profile's allow set, so by the kernel's seccomp action-cache logic (`kernel/seccomp.c`; not measured separately) it skips the filters while nothing else is stacked or only a constant-`ALLOW` filter is (K0, K1); once a filter that looks at the pc is stacked (K2 onwards, and the real stub), every filter runs, Docker's included.
+- **Commit / toolchain:** branch `arm64-trap-split` at `53a346b` (`main` at `fcddb8f` merged), `rustc 1.100.0`, `bench` profile.
+
+## Command
+
+```sh
+docker run --rm --init --platform linux/arm64 -v "$(pwd):/work" -w /work -e CARGO_TARGET_DIR=/work/target/linux-arm64 rvisor-dev:arm64 timeout 1480 sh -c \
+  'cargo bench -p rvisor-kernel-platform --bench trap_split --no-run; for i in 1 2 3 4 5; do echo "=== RUN $i ==="; timeout 280 cargo bench -p rvisor-kernel-platform --bench trap_split; done'
+```
+
+Outside Docker, on arm64 Linux: `cargo bench -p rvisor-kernel-platform --bench trap_split`.
+
+## What each row is
+
+Every row is the median, min and max of 15 batch means after one discarded warm-up batch; a batch is 20,000 round trips (1,000 for the futex rows). Each kernel row runs in a fresh child process that installs its own filter and handler, so a mistake cannot reach the harness.
+
+- **K0 / K1 / K2 / K2x2:** a guest loop `mov x8, #172; svc #0` with no extra filter, a one-instruction `ALLOW` filter, one filter of the same shape and hot-path length as the stub's vCPU filter (`build_vcpu_bpf`: arch, exact stub window, the `-514`/`-516` `args[0]` checks, eight instructions for a guest `svc`) returning `ALLOW`, and two of them.
+- **K3:** the same filter returning `SECCOMP_RET_TRAP`, `SIGSYS` delivered on a 64 KiB sigaltstack with `sa_mask = -1`, `SA_SIGINFO | SA_ONSTACK | SA_RESTORER | SA_RESTART` and the guest's signal mask, to a handler that returns at once through a restorer in the filter's allowed window (`rt_sigreturn`). This is the kernel's part of the trap.
+- **K4:** K3 with the real stub handler's register work but no hand-off: 272 bytes of registers and `tpidr_el0` out of the `ucontext` into shared memory, the `siginfo` fields, `x0` set, registers back, `uc_sigmask` written.
+- **K5:** `rt_sigreturn` alone, through the same filter, returning into a captured copy of a real `SIGSYS` frame whose pc points back at the loop; K3 - K5 is the trap plus the delivery.
+- **K0n / K3n:** K0 and K3 with the guest writing `v0`-`v31` before every `svc`. **K0s / K3s** do the same with `z0`-`z31` and run only on an SVE CPU (skipped here). The handler records the frame's `__reserved` records once per row.
+- **H1 / H2:** the hand-off alone between two processes, no signal: the stub side copies 272 bytes from a stand-in `ucontext` and runs the same publish / wake / spin (`yield`, `spin_ticks`) / `FUTEX_WAIT` sequence as `.Lst_arm64_stub_cmd_loop`; the warden side mirrors `wait_for_state_inner`, `read_exit_state`, `write_resume_cmd` and `signal_cmd_to_stub`, without the rest of `Platform::run`. H1 spins (`spin_ns = 50 us`), H2 does not (`spin_ns = 0`).
+- **P1 / P2:** the patched-site prototype (design note section 2 says what it is not): the guest site's `svc #0` replaced by `b` to a trampoline in the same page, which checks `x8` without touching the flags, takes a one-register `swpal` trylock, saves `x0`-`x30`, `sp`, the return pc, `nzcv` and `tpidr_el0`, runs the same hand-off as H1 / H2, restores, releases and branches back. Single thread: the per-thread lookup a real one needs is not in it.
+- **F1 / F2:** the whole: `SeccompTrapPlatform::run` on a guest `mov x8, #172; svc #0; b`, default spin and pure futex.
+
+## Five-run summary (`53a346b`, median of the five run medians, min–max of the run medians; ns per round trip)
+
+| Row | median | min–max |
+|---|---:|---:|
+| K0 native `svc` | 140.1 | 138.7–141.6 |
+| K1 + 1-instruction `ALLOW` filter | 141.1 | 138.6–142.7 |
+| K2 + vCPU-shaped filter (`ALLOW`) | 153.0 | 150.2–176.6 |
+| K2x2 + two vCPU-shaped filters (`ALLOW`) | 157.0 | 154.4–208.1 |
+| K3 `SIGSYS` + `rt_sigreturn`, empty handler | 515.6 | 510.3–1364.1 |
+| K4 K3 + stub handler register work | 529.1 | 515.2–885.8 |
+| K5 `rt_sigreturn` alone | 227.2 | 220.2–443.9 |
+| K0n native `svc`, guest writes `v0`-`v31` | 144.7 | 141.3–186.4 |
+| K3n K3, guest writes `v0`-`v31` | 536.0 | 520.3–608.4 |
+| H1 hand-off, spin | 269.7 | 261.1–313.2 |
+| H2 hand-off, futex | 24,031 | 20,004–27,570 |
+| P1 patched-site prototype, spin | 273.8 | 256.6–290.9 |
+| P2 patched-site prototype, futex | 25,362 | 16,512–28,091 |
+| F1 `SeccompTrapPlatform::run`, spin | 881.5 | 843.3–921.2 |
+| F2 `SeccompTrapPlatform::run`, futex | 22,649 | 21,909–30,128 |
+
+Run 4 caught a burst of host load (K3 1,364, K5 444, K4 886 in that run); the medians above are not moved by it.
+
+Derived from the five-run medians (ns):
+
+| Quantity | ns |
+|---|---:|
+| vCPU-shaped filter on a native `svc` (K2 - K0) | 12.9 |
+| a second such filter (K2x2 - K2) | 4.0 |
+| kernel part (K3) | 515.6 |
+| of which `rt_sigreturn` (K5) | 227.2 |
+| of which trap + `SIGSYS` delivery (K3 - K5) | 288.4 |
+| live NEON state ((K3n - K0n) - (K3 - K0)) | 15.8 |
+| stub handler register work (K4 - K3) | 13.5 |
+| hand-off, spin (H1) | 269.7 |
+| parts, spin (K4 + H1) | 798.8 |
+| whole, spin (F1) | 881.5 |
+| unaccounted, spin (F1 - K4 - H1) | 82.7 (per run: 18.8, 139.2, 96.6, -310.0, 73.7) |
+| patched prototype, spin (P1) | 273.8 |
+| F1 - P1 | 607.7 (per run: 573.4 to 662.3) |
+
+## Representative raw output (run 1 of 5)
+
+```text
+=== RUN 1 ===
+=== arm64 trap split (SYS_getpid; each row: median, min and max of 15 batch means) ===
+host: kernel 6.12.54-linuxkit | CPU implementer 0x61 part 0x000 | 11 CPUs online | CNTFRQ_EL0 24000000 Hz | vm.mmap_min_addr 32768
+host: hwcap sve=false sme=false lse=true | this process Seccomp=2 Seccomp_filters=1 (outer filters stack under every row)
+
+--- kernel part (one child process, filter and handler as the real stub's vCPU thread) ---
+K0 native svc                                              | median     141.6 ns | min     140.2 | max     144.4 | 15 x 20000
+K1 native svc + 1-insn ALLOW filter                        | median     141.3 ns | min     140.1 | max     144.9 | 15 x 20000
+K2 native svc + vCPU-shaped filter (ALLOW)                 | median     154.0 ns | min     151.5 | max     179.4 | 15 x 20000
+K2x2 native svc + 2 vCPU-shaped filters (ALLOW)            | median     158.3 ns | min     154.1 | max     232.7 | 15 x 20000
+K3 SIGSYS + rt_sigreturn, empty handler                    | median     521.2 ns | min     518.7 | max     531.7 | 15 x 20000
+sigframe records, K3: fpsimd(0x46508001)=528 end(0x00000000)=0 | sum 528 bytes
+K4 SIGSYS + rt_sigreturn, stub handler work, no hand-off   | median     529.1 ns | min     524.6 | max     572.7 | 15 x 20000
+sigframe records, K4: fpsimd(0x46508001)=528 end(0x00000000)=0 | sum 528 bytes
+K5 rt_sigreturn alone (captured SIGSYS frame, same filter) | median     227.2 ns | min     223.2 | max     237.5 | 15 x 20000
+sigframe records, K5: fpsimd(0x46508001)=528 end(0x00000000)=0 | sum 528 bytes
+K0n native svc, guest writes v0-v31                        | median     143.9 ns | min     142.3 | max     148.3 | 15 x 20000
+K3n SIGSYS empty handler, guest writes v0-v31              | median     521.5 ns | min     513.5 | max     593.7 | 15 x 20000
+sigframe records, K3n: fpsimd(0x46508001)=528 end(0x00000000)=0 | sum 528 bytes
+K0s/K3s (SVE register writes) skipped: no SVE on this CPU
+
+--- hand-off alone and patched-site prototype (two processes, no signal) ---
+H1 hand-off, spin_ns=50us                                  | median     299.3 ns | min     249.1 | max    2430.4 | 15 x 20000
+H2 hand-off, spin_ns=0                                     | median   24031.1 ns | min   18814.6 | max   31667.2 | 15 x 1000
+P1 patched-site prototype, spin_ns=50us                    | median     273.8 ns | min     241.0 | max     319.2 | 15 x 20000
+P2 patched-site prototype, spin_ns=0                       | median   16931.2 ns | min   15382.3 | max   23723.6 | 15 x 1000
+
+--- whole: SeccompTrapPlatform::run, guest `mov x8, #172; svc #0; b` ---
+F1 SeccompTrapPlatform, spin_ns=50us                       | median     847.2 ns | min     834.7 | max     857.0 | 15 x 20000
+F2 SeccompTrapPlatform, spin_ns=0                          | median   22649.2 ns | min   16444.6 | max   33749.4 | 15 x 1000
+
+--- derived from the medians above (ns) ---
+vCPU-shaped filter on a native svc (K2 - K0)                   12.4
+second vCPU-shaped filter (K2x2 - K2)                           4.4
+kernel trap part: SIGSYS delivery + rt_sigreturn (K3)         521.2
+  beyond a filtered native svc (K3 - K2)                      367.2
+  rt_sigreturn half (K5)                                      227.2
+  trap + SIGSYS delivery half (K3 - K5)                       294.1
+  live NEON state effect ((K3n - K0n) - (K3 - K0))             -2.0
+stub handler register work (K4 - K3)                            7.9
+hand-off, spin (H1)                                           299.3
+parts, spin (K4 + H1)                                         828.4
+whole, spin (F1)                                              847.2
+unaccounted, spin (F1 - K4 - H1)                               18.8
+parts, futex (K4 + H2)                                      24560.2
+whole, futex (F2)                                           22649.2
+unaccounted, futex (F2 - K4 - H2)                           -1911.0
+patched prototype, spin (P1)                                  273.8
+ceiling saving at the platform layer, spin (F1 - P1)          573.4
+```
+
+## What it decides and what it leaves open
+
+1. **Where the spinning trap's time goes on this VM:** about 59 % kernel (`SIGSYS` delivery 288 ns, `rt_sigreturn` 227 ns), 31 % the cross-process hand-off (270 ns), and the remaining 83 ns (9 %) unaccounted, which is what `Platform::run` does beyond the bare hand-off (its locks, the kick and `run_gen` bookkeeping, `Exit` decoding) plus noise: the per-run residual ranges from -310 to 139 ns, so it is not resolved. The parts add up to the whole within the spread.
+2. **The filters and the FP state are not where the time goes:** the vCPU-shaped filter costs about 13 ns on a native `svc` and a second one about 4 ns, both inside the spread; the frame carries one 528-byte `fpsimd` record whether or not the guest has just written `v0`-`v31` (no SVE here, so no `sve` record), and writing them changes the trap by 16 ns, inside the spread. The stub handler's own register copying is about 14 ns, also inside the spread.
+3. **The ceiling:** a patched site that keeps the same hand-off measures 274 ns (P1) against 882 ns for the whole trap (F1), 3.2× less, 608 ns saved per syscall at the platform layer; P1 is indistinguishable from the bare hand-off (H1), so the trampoline's register save, `x8` check and trylock cost nothing measurable here. P1 leaves out the per-thread lookup that multi-threaded guests need and the `Platform::run` bookkeeping that F1 includes (design note section 2); with one extra filtered `svc` (`gettid`, about K2 = 153 ns) for that lookup it would be about 510 ns, still 40 % under F1. These are ceilings on a Docker VM, not a prediction of the warden's number.
+4. **Open:** all of it on native hardware (the rented Neoverse-V1 machine of the section "Native arm64 Linux" above measured `trap_cost` at 2.36 µs p50 there, with a 0.23 µs native `svc`, so the split may differ a lot); whether an SVE CPU puts an `sve` record with register payload in the `SIGSYS` frame when the guest has just used SVE (K0s / K3s, SVE hosts only); the futex rows (20 to 30 µs, wake-up latency of a busy VM; the spread swallows every difference between them, so nothing is decided by them); and the cost of the stacked no-clone filter that pull request #322 adds to every vCPU thread (K2x2 says one more filter of this shape is cheap; F1 picks up the real one once #322 is on `main`).
