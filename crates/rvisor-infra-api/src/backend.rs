@@ -20,9 +20,7 @@ use rvisor_infra_log::{
     CreateOutcome, ExitOutcome, JobQueryStatus, JobReadyStatus, JobState, LogClient,
     MAX_LONG_POLL_WAIT_MS, SharedShardLog,
 };
-use rvisor_protocol::{
-    Digest, ExitRecord, JobCreateRequest, JobId, LeaderTerm, ShardId, TenantId,
-};
+use rvisor_protocol::{Digest, ExitRecord, JobCreateRequest, JobId, LeaderTerm, ShardId, TenantId};
 
 use crate::router::{
     BatchMetrics, DEFAULT_BATCH_WINDOW, MultiShardBackend, MultiShardConfig, TenantQuotaMode,

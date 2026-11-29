@@ -520,7 +520,9 @@ pub enum ExitReason {
     Exited = 0,
     /// Guest terminated by an uncaught signal (`exit_code` holds the signal number).
     Signaled = 1,
-    /// Warden stopped because the job moved to another worker (not a terminal exit).
+    /// The warden stopped with the job's state kept in a snapshot. With a move intent open it
+    /// is the source half of a live move (not a terminal exit); without one the log records
+    /// it as a stop: the job is exited, holds no worker, and can be resumed or cancelled.
     Moved = 2,
     /// Killed by host/worker fence or grace-period expiration.
     Killed = 3,

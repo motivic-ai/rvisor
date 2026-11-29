@@ -808,7 +808,29 @@ fn handle_create_sandbox(
         job_id: parsed.job_id.unwrap_or(JobId::ZERO),
     };
     if let Some(t) = resumed {
+        if t.stopped && parsed.manifest_digest == [0u8; 32] {
+            return HttpResponse::error(
+                wants_json,
+                400,
+                "Bad Request",
+                "invalid_request",
+                "manifest_digest is required to resume a stopped sandbox",
+            );
+        }
         job_req = t.apply(job_req);
+    }
+    match manifest_allowed(state, &job_req) {
+        Ok(true) => {}
+        Ok(false) => {
+            return HttpResponse::error(
+                wants_json,
+                404,
+                "Not Found",
+                "not_found",
+                &manifest_not_found(&job_req.manifest_digest),
+            );
+        }
+        Err(err) => return backend_unavailable_response(&err, wants_json),
     }
     let effective_tenant_id = job_req.tenant_id;
     let (Ok(tier), Ok(preemption)) = (job_req.flags.tier(), job_req.flags.preemption_outcome())
@@ -1100,6 +1122,9 @@ fn snapshot_error_response(job_id: JobId, err: SnapshotOpError, wants_json: bool
             };
             HttpResponse::error(wants_json, code, reason, error, &msg)
         }
+        SnapshotOpError::StopNotRecorded(msg) => {
+            HttpResponse::error(wants_json, 409, "Conflict", "stop_not_recorded", &msg)
+        }
         SnapshotOpError::WorkerNotFound(msg) => HttpResponse::error(
             wants_json,
             503,
@@ -1127,6 +1152,7 @@ pub(crate) enum SnapshotOpError {
     NotFound,
     NotRunning(&'static str),
     Refused(SnapshotStatus, String),
+    StopNotRecorded(String),
     WorkerNotFound(String),
     WorkerUnreachable(String),
     BackendUnavailable(BackendError),
@@ -1134,9 +1160,10 @@ pub(crate) enum SnapshotOpError {
 
 /// Shared snapshot workflow for HTTP `POST /v1/sandboxes/<id>/snapshot` and `RVRP`
 /// `METHOD_SNAPSHOT_SANDBOX`: ask the hosting worker for a memory+filesystem snapshot at the
-/// job's current placement and return the committed manifest. A `Stop` snapshot answers
-/// after the sandbox exited; its `Moved` exit is committed here, before returning, so a
-/// resume sent right after cannot find the job still live.
+/// job's current placement and return the committed manifest, recorded in the log as owned
+/// by the job's tenant. A `Stop` snapshot answers after the sandbox exited; its `Moved` exit
+/// is committed here, before returning, so a resume sent right after cannot find the job
+/// still live.
 pub(crate) fn execute_snapshot(
     job_id: JobId,
     mode: SnapshotMode,
@@ -1160,6 +1187,12 @@ pub(crate) fn execute_snapshot(
             q.exit.map(|e| e.reason),
         )));
     };
+    // A log too old to record a manifest's owner (or a stop) fails this query: refuse
+    // before the worker touches the sandbox.
+    state
+        .backend
+        .manifest_owned(0, [0u8; 32])
+        .map_err(SnapshotOpError::BackendUnavailable)?;
     let worker = match resolve_worker(state, job_id, placement.worker_id) {
         Ok(Ok(w)) => w,
         Ok(Err(msg)) => return Err(SnapshotOpError::WorkerNotFound(msg)),
@@ -1191,10 +1224,15 @@ pub(crate) fn execute_snapshot(
             ),
         ));
     }
+    state
+        .backend
+        .record_manifest_owner(job_id, resp.manifest.digest)
+        .and_then(|recorded| recorded.map_err(BackendError::new))
+        .map_err(SnapshotOpError::BackendUnavailable)?;
     if mode == SnapshotMode::Stop {
-        // Best effort: the worker reports the same exit on its own; a failure here only
-        // delays when a resume is accepted.
-        let _ = state.backend.append_exit(ExitRecord {
+        // The worker reports the same exit on its own, so an error here only delays when
+        // a resume is accepted. A log that answers but did not stop the job is a failure.
+        let stop = state.backend.append_exit(ExitRecord {
             record_version: RECORD_VERSION,
             job_id,
             reason: ExitReason::Moved,
@@ -1204,6 +1242,14 @@ pub(crate) fn execute_snapshot(
             exit_code: 0,
             exited_at_unix_ms: now_unix_ms(),
         });
+        if let Ok(Ok(ExitOutcome::NonTerminalMoved { .. })) = stop {
+            return Err(SnapshotOpError::StopNotRecorded(format!(
+                "sandbox {} stopped at manifest {} but the log did not record the stop \
+                 (a move is open, or the log predates stops)",
+                format_job_id(job_id),
+                hex_string(&resp.manifest.digest)
+            )));
+        }
     }
     Ok(SnapshotOk {
         manifest: resp.manifest,
@@ -1712,14 +1758,15 @@ pub(crate) fn execute_terminate(
         return Err(TerminateOpError::NotFound);
     }
 
+    let call = TerminateCall {
+        job_id,
+        grace_ms,
+        auth,
+        state,
+        deadline_at,
+    };
     if initial.state == JobState::Exited {
-        if let Some(stop) = initial.exit.filter(|e| e.reason == ExitReason::Moved) {
-            return cancel_stopped(job_id, stop, grace_ms, auth, state, deadline_at);
-        }
-        return Ok(TerminateOpSuccess {
-            status: TerminateStatus::AlreadyExited,
-            exit_code: initial.exit.map_or(0, |e| e.exit_code),
-        });
+        return call.already_exited(initial.exit);
     }
 
     let (placement, was_running) = if let Some(p) = initial.placement {
@@ -1765,19 +1812,79 @@ pub(crate) fn execute_terminate(
             .wait_ready(job_id, retry_wait_ms, &state.stop)
             .map_err(TerminateOpError::BackendUnavailable)?;
         if st.state == JobState::Exited {
-            return Ok(TerminateOpSuccess {
-                status: TerminateStatus::AlreadyExited,
-                exit_code: st.exit.map_or(0, |e| e.exit_code),
-            });
+            return call.already_exited(st.exit);
         }
         if let Some(refreshed) = st.placement {
             let retried =
                 deliver_terminate_to_worker(job_id, refreshed, grace_ms, state, deadline_at);
-            return finalize_terminate_outcome(job_id, retried, state);
+            return call.finalize(retried);
         }
     }
 
-    finalize_terminate_outcome(job_id, outcome, state)
+    call.finalize(outcome)
+}
+
+#[derive(Copy, Clone)]
+struct TerminateCall<'a> {
+    job_id: JobId,
+    grace_ms: u32,
+    auth: AuthIdentity,
+    state: &'a ApiState,
+    deadline_at: Option<Instant>,
+}
+
+impl TerminateCall<'_> {
+    /// The job is seen exited: a stop (also one that raced this terminate) is cancelled so it
+    /// cannot be resumed, any other exit is already terminal.
+    fn already_exited(
+        self,
+        exit: Option<ExitRecord>,
+    ) -> Result<TerminateOpSuccess, TerminateOpError> {
+        match exit.filter(|e| e.reason == ExitReason::Moved) {
+            Some(stop) => cancel_stopped(
+                self.job_id,
+                stop,
+                self.grace_ms,
+                self.auth,
+                self.state,
+                self.deadline_at,
+            ),
+            None => Ok(TerminateOpSuccess {
+                status: TerminateStatus::AlreadyExited,
+                exit_code: exit.map_or(0, |e| e.exit_code),
+            }),
+        }
+    }
+
+    fn finalize(
+        self,
+        outcome: TerminateDeliveryOutcome,
+    ) -> Result<TerminateOpSuccess, TerminateOpError> {
+        let exited = || {
+            self.state
+                .backend
+                .query_job(self.job_id)
+                .ok()
+                .filter(|q| q.found && q.state == JobState::Exited)
+        };
+        match outcome {
+            TerminateDeliveryOutcome::Done(Ok(TerminateOpSuccess {
+                status: TerminateStatus::AlreadyExited,
+                ..
+            })) => match exited() {
+                Some(q) => self.already_exited(q.exit),
+                None => Ok(TerminateOpSuccess {
+                    status: TerminateStatus::AlreadyExited,
+                    exit_code: 0,
+                }),
+            },
+            TerminateDeliveryOutcome::Done(res) => res,
+            TerminateDeliveryOutcome::WorkerNotFound => match exited() {
+                Some(q) => self.already_exited(q.exit),
+                None => Err(TerminateOpError::WorkerJobNotFound),
+            },
+        }
+    }
 }
 
 /// Cancel a stopped job: no warden is left, so a terminal `Killed` exit for the stopped
@@ -1938,15 +2045,9 @@ fn deliver_terminate_to_worker(
                 exit_code: 0,
             })),
             TerminateStatus::AlreadyExited => {
-                let exit_code = state
-                    .backend
-                    .query_job(job_id)
-                    .ok()
-                    .and_then(|q| q.exit)
-                    .map_or(0, |e| e.exit_code);
                 TerminateDeliveryOutcome::Done(Ok(TerminateOpSuccess {
                     status: TerminateStatus::AlreadyExited,
-                    exit_code,
+                    exit_code: 0,
                 }))
             }
             TerminateStatus::StaleTerm => {
@@ -1977,6 +2078,8 @@ const RESUME_FLAG: CreateFlags = CreateFlags::new(
 pub(crate) struct ResumeTarget {
     prev: JobCreateRequest,
     remembered_worker: WorkerId,
+    /// Its last exit is a stop: only a snapshot manifest brings its state back.
+    pub(crate) stopped: bool,
 }
 
 impl ResumeTarget {
@@ -2027,7 +2130,28 @@ pub(crate) fn resume_target(
             .map(|p| p.worker_id)
             .or(q.exit.map(|e| e.worker_id))
             .unwrap_or(0),
+        stopped: q.state == JobState::Exited
+            && q.exit.is_some_and(|e| e.reason == ExitReason::Moved),
     }))
+}
+
+/// A job starts from a snapshot manifest only when the log records the manifest as owned by
+/// the job's own tenant, whoever asks (an admin key included). `Ok(false)` is an unknown
+/// manifest and another tenant's alike: one lookup, one answer.
+pub(crate) fn manifest_allowed(
+    state: &ApiState,
+    req: &JobCreateRequest,
+) -> Result<bool, BackendError> {
+    if req.manifest_digest == [0u8; 32] {
+        return Ok(true);
+    }
+    state
+        .backend
+        .manifest_owned(req.tenant_id, req.manifest_digest)
+}
+
+pub(crate) fn manifest_not_found(manifest: &Digest) -> String {
+    format!("snapshot manifest {} not found", hex_string(manifest))
 }
 
 /// Find the hosting worker's endpoint: the job's shard first, then every shard, then membership.
@@ -2069,28 +2193,6 @@ fn resolve_worker(
         }
         Some(w) => Ok(w),
     })
-}
-
-fn finalize_terminate_outcome(
-    job_id: JobId,
-    outcome: TerminateDeliveryOutcome,
-    state: &ApiState,
-) -> Result<TerminateOpSuccess, TerminateOpError> {
-    match outcome {
-        TerminateDeliveryOutcome::Done(res) => res,
-        TerminateDeliveryOutcome::WorkerNotFound => {
-            if let Ok(q) = state.backend.query_job(job_id)
-                && q.found
-                && q.state == JobState::Exited
-            {
-                return Ok(TerminateOpSuccess {
-                    status: TerminateStatus::AlreadyExited,
-                    exit_code: q.exit.map_or(0, |e| e.exit_code),
-                });
-            }
-            Err(TerminateOpError::WorkerJobNotFound)
-        }
-    }
 }
 
 fn terminate_ok_response(job_id: JobId, status: &str, wants_json: bool) -> HttpResponse {

@@ -3,7 +3,9 @@
 //! Sandboxes from snapshots through the API: snapshot routing to the hosting worker, resume
 //! (same job id, remembered worker first) and clone (new job id) from a manifest, the
 //! double-resume refusal, idempotent retries, and what resume and cancel mean for a stopped
-//! job (last exit `Moved`). HTTP and `RVRP`.
+//! job (last exit `Moved`). A manifest belongs to the tenant whose job was snapshotted: the
+//! owner is recorded in the log, and another tenant's manifest answers like an unknown one.
+//! HTTP and `RVRP`.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -12,12 +14,14 @@ use std::sync::{Arc, Barrier, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use rvisor_infra_api::{ApiBackend, ApiConfig, ApiServer};
+use rvisor_infra_api::{
+    ApiBackend, ApiConfig, ApiServer, TenantQuotaMode, TenantRecord, TenantRegistry, TierQuota,
+};
 use rvisor_infra_log::rpc::WorkerSummary;
 use rvisor_infra_log::{ExitOutcome, JobState, LogServer, ReadyReport, ShardLog, SharedShardLog};
 use rvisor_protocol::{
     Attempt, BlobClass, BlobId, BlobTag, CreateMode, ExitReason, ExitRecord, FrameHeader,
-    HashAlgorithm, HostArch, JobId, JobTier, LeaderTerm, LeaseTerm, PlacementEpoch,
+    HashAlgorithm, HostArch, JobId, JobTier, LeaderTerm, LeaseTerm, PlacementEpoch, PlacementKind,
     PlacementRecord, RECORD_VERSION, SnapshotMode, SnapshotParts, SnapshotRequest,
     SnapshotResponse, SnapshotStatus, TerminateRequest, TerminateResponse, TerminateStatus,
     WorkerMessage,
@@ -32,17 +36,32 @@ const TERM: LeaderTerm = LeaderTerm(5);
 const WORKER: u64 = 42;
 const MANIFEST: [u8; 32] = [0xab; 32];
 
-fn manifest_hex() -> String {
-    MANIFEST.iter().map(|b| format!("{b:02x}")).collect()
+const ADMIN_KEY: &str = "admin-root-key";
+const KEY_A: &str = "tenant-a-key-0123456789abcdef";
+const KEY_B: &str = "tenant-b-key-0123456789abcdef";
+const TENANT_A: u64 = 10;
+const TENANT_B: u64 = 20;
+
+fn hex(digest: &[u8; 32]) -> String {
+    digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// Answers `SnapshotRequest` with `status` (a committed manifest when `Committed`) and
-/// `TerminateRequest` with `Delivered`, recording what it received.
+fn manifest_hex() -> String {
+    hex(&MANIFEST)
+}
+
+type OnTerminate = Box<dyn Fn(TerminateRequest) -> TerminateStatus + Send>;
+
+/// Answers `SnapshotRequest` with `status` (the current manifest when `Committed`) and
+/// `TerminateRequest` with `Delivered` (or what `on_terminate` says), recording what it
+/// received.
 struct MockWorker {
     addr: SocketAddr,
     snapshots: Arc<Mutex<Vec<SnapshotRequest>>>,
     terminates: Arc<Mutex<Vec<TerminateRequest>>>,
     status: Arc<Mutex<SnapshotStatus>>,
+    manifest: Arc<Mutex<[u8; 32]>>,
+    on_terminate: Arc<Mutex<Option<OnTerminate>>>,
     stop: Arc<AtomicBool>,
     handle: Option<thread::JoinHandle<()>>,
 }
@@ -56,11 +75,15 @@ impl MockWorker {
         let terminates = Arc::new(Mutex::new(Vec::new()));
         let status = Arc::new(Mutex::new(SnapshotStatus::Committed));
         let stop = Arc::new(AtomicBool::new(false));
-        let (snaps, terms, st, stop_c) = (
+        let manifest = Arc::new(Mutex::new(MANIFEST));
+        let on_terminate: Arc<Mutex<Option<OnTerminate>>> = Arc::new(Mutex::new(None));
+        let (snaps, terms, st, stop_c, manifest_c, on_term) = (
             Arc::clone(&snapshots),
             Arc::clone(&terminates),
             Arc::clone(&status),
             Arc::clone(&stop),
+            Arc::clone(&manifest),
+            Arc::clone(&on_terminate),
         );
         let handle = thread::spawn(move || {
             while !stop_c.load(Ordering::Acquire) {
@@ -103,7 +126,7 @@ impl MockWorker {
                             manifest: if committed {
                                 BlobId::new(
                                     BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
-                                    MANIFEST,
+                                    *manifest_c.lock().unwrap(),
                                 )
                             } else {
                                 BlobId::ZERO
@@ -114,9 +137,14 @@ impl MockWorker {
                     }
                     WorkerMessage::TerminateRequest(req) => {
                         terms.lock().unwrap().push(req);
+                        let status = on_term
+                            .lock()
+                            .unwrap()
+                            .as_ref()
+                            .map_or(TerminateStatus::Delivered, |f| f(req));
                         WorkerMessage::TerminateResponse(TerminateResponse {
                             job_id: req.job_id,
-                            status: TerminateStatus::Delivered,
+                            status,
                         })
                     }
                     other => panic!("unexpected message {other:?}"),
@@ -132,9 +160,15 @@ impl MockWorker {
             snapshots,
             terminates,
             status,
+            manifest,
+            on_terminate,
             stop,
             handle: Some(handle),
         }
+    }
+
+    fn set_manifest(&self, m: [u8; 32]) {
+        *self.manifest.lock().unwrap() = m;
     }
 
     fn set_status(&self, s: SnapshotStatus) {
@@ -154,13 +188,41 @@ impl Drop for MockWorker {
 /// One shard served over `RVSC` (so the API reaches it as a remote log), one mock worker.
 struct Stack {
     log: SharedShardLog,
-    _log_server: LogServer,
+    log_server: LogServer,
     worker: MockWorker,
     api: ApiServer,
 }
 
+/// An API front for the log at `log_addr`; with `tenants`, one that knows tenants A and B by
+/// their keys and an admin key (every front is given the same keys, as replicas would be).
+fn start_api(log_addr: SocketAddr, tenants: bool) -> ApiServer {
+    let mut cfg = ApiConfig::new(
+        "127.0.0.1:0".parse().unwrap(),
+        ApiBackend::RemoteLog(log_addr),
+    )
+    .with_rpc_listen("127.0.0.1:0".parse().unwrap());
+    if tenants {
+        let registry = TenantRegistry::new();
+        for (id, key) in [(TENANT_A, KEY_A), (TENANT_B, KEY_B)] {
+            let mut t = TenantRecord::new(id, format!("tenant-{id}"), TenantQuotaMode::HomeShard);
+            t.on_demand = TierQuota::unlimited();
+            t.spot = TierQuota::unlimited();
+            registry.create_tenant(t).unwrap();
+            registry.register_api_key(id, "k", key).unwrap();
+        }
+        cfg = cfg
+            .with_api_key(Some(ADMIN_KEY.to_owned()))
+            .with_tenants(registry);
+    }
+    ApiServer::start(cfg).expect("start api")
+}
+
 impl Stack {
     fn start() -> Self {
+        Self::start_with(false)
+    }
+
+    fn start_with(tenants: bool) -> Self {
         let log = SharedShardLog::new(ShardLog::in_memory(0, TERM));
         let log_server = LogServer::bind("127.0.0.1:0", log.clone()).expect("bind log server");
         let worker = MockWorker::start();
@@ -178,17 +240,10 @@ impl Stack {
             draining: false,
             active_jobs: 0,
         });
-        let api = ApiServer::start(
-            ApiConfig::new(
-                "127.0.0.1:0".parse().unwrap(),
-                ApiBackend::RemoteLog(log_server.local_addr()),
-            )
-            .with_rpc_listen("127.0.0.1:0".parse().unwrap()),
-        )
-        .expect("start api");
+        let api = start_api(log_server.local_addr(), tenants);
         Self {
             log,
-            _log_server: log_server,
+            log_server,
             worker,
             api,
         }
@@ -196,6 +251,34 @@ impl Stack {
 
     fn post(&self, path: &str, body: &str) -> (u16, String) {
         http(self.api.local_addr(), "POST", path, body)
+    }
+
+    fn post_as(&self, key: &str, path: &str, body: &str) -> (u16, String) {
+        http_as(self.api.local_addr(), Some(key), "POST", path, body)
+    }
+
+    /// Create a sandbox as `key`, run it, and snapshot it (`mode`) to `manifest`.
+    fn snapshot_as(&self, key: &str, request_id: u8, mode: &str, manifest: [u8; 32]) -> JobId {
+        let (status, resp) = self.post_as(
+            key,
+            "/v1/sandboxes",
+            &format!(
+                r#"{{"request_id":"{}"}}"#,
+                hex(&[request_id; 32])[..32].to_owned()
+            ),
+        );
+        assert_eq!(status, 201, "{resp}");
+        let job = job_id_of(&resp);
+        self.run(job, 1);
+        self.worker.set_manifest(manifest);
+        let (status, resp) = self.post_as(
+            key,
+            &format!("/v1/sandboxes/{}:{}/snapshot", job.shard, job.sequence),
+            &format!(r#"{{"mode":"{mode}"}}"#),
+        );
+        assert_eq!(status, 200, "{resp}");
+        assert!(resp.contains(&hex(&manifest)), "{resp}");
+        job
     }
 
     fn get(&self, path: &str) -> (u16, String) {
@@ -231,10 +314,21 @@ impl Stack {
 }
 
 fn http(addr: SocketAddr, method: &str, path: &str, body: &str) -> (u16, String) {
+    http_as(addr, None, method, path, body)
+}
+
+fn http_as(
+    addr: SocketAddr,
+    key: Option<&str>,
+    method: &str,
+    path: &str,
+    body: &str,
+) -> (u16, String) {
     let mut s = TcpStream::connect(addr).expect("connect api");
     s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let auth = key.map_or(String::new(), |k| format!("Authorization: Bearer {k}\r\n"));
     let req = format!(
-        "{method} {path} HTTP/1.1\r\nHost: x\r\nAccept: application/json\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "{method} {path} HTTP/1.1\r\nHost: x\r\n{auth}Accept: application/json\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
     s.write_all(req.as_bytes()).unwrap();
@@ -566,4 +660,326 @@ fn rvrp_snapshot_resume_and_clone() {
         )
         .unwrap_err();
     assert_eq!(missing.code, StatusCode::NotFound);
+}
+
+fn restore_body(mode: &str, manifest: &[u8; 32], request_id: u8, extra: &str) -> String {
+    format!(
+        r#"{{"mode":"{mode}","manifest_digest":"{}","request_id":"{}"{extra}}}"#,
+        hex(manifest),
+        &hex(&[request_id; 32])[..32]
+    )
+}
+
+fn job_field(job: JobId) -> String {
+    format!(r#","job_id":"{}:{}""#, job.shard, job.sequence)
+}
+
+#[test]
+fn http_restore_from_another_tenants_manifest_is_404_like_an_unknown_one() {
+    let stack = Stack::start_with(true);
+    let (m_a, m_b, unknown) = ([0xa1; 32], [0xb2; 32], [0xee; 32]);
+    let job_a = stack.snapshot_as(KEY_A, 0x01, "fork", m_a);
+    let job_b = stack.snapshot_as(KEY_B, 0x02, "stop", m_b);
+    let jobs_before = stack.log.list_jobs().len();
+
+    // B cannot snapshot A's sandbox, and gets no manifest out of trying.
+    let (status, body) = stack.post_as(
+        KEY_B,
+        &format!("/v1/sandboxes/{}:{}/snapshot", job_a.shard, job_a.sequence),
+        "",
+    );
+    assert_eq!(status, 404, "{body}");
+    assert!(!body.contains(&hex(&m_a)), "{body}");
+
+    // B naming A's manifest gets exactly what B naming a manifest nobody has gets, on every
+    // way a create can carry one: clone, plain create, and a resume of B's own stopped job.
+    for (mode, extra) in [
+        ("clone", String::new()),
+        ("create", String::new()),
+        ("resume", job_field(job_b)),
+    ] {
+        let foreign = stack.post_as(
+            KEY_B,
+            "/v1/sandboxes",
+            &restore_body(mode, &m_a, 0x10, &extra),
+        );
+        let missing = stack.post_as(
+            KEY_B,
+            "/v1/sandboxes",
+            &restore_body(mode, &unknown, 0x11, &extra),
+        );
+        assert_eq!(foreign.0, 404, "{mode}: {}", foreign.1);
+        assert!(
+            foreign.1.contains(r#""error":"not_found""#),
+            "{}",
+            foreign.1
+        );
+        assert_eq!(
+            foreign.1.replace(&hex(&m_a), "<digest>"),
+            missing.1.replace(&hex(&unknown), "<digest>"),
+            "{mode}: a foreign manifest must read like an unknown one"
+        );
+    }
+    assert_eq!(stack.log.list_jobs().len(), jobs_before);
+    let q = stack.log.query_job(job_b);
+    assert_eq!(q.exit.map(|e| e.reason), Some(ExitReason::Moved));
+    assert_eq!(q.create_request.unwrap().manifest_digest, [0u8; 32]);
+
+    // A resume of a stopped sandbox has to name a manifest.
+    let (status, body) = stack.post_as(
+        KEY_B,
+        "/v1/sandboxes",
+        &format!(r#"{{"mode":"resume"{}}}"#, &job_field(job_b)),
+    );
+    assert_eq!(status, 400, "{body}");
+
+    // The admin key does not lift the rule: the job's own tenant must own the manifest.
+    let tenant = |id: u64| format!(r#","tenant_id":{id}"#);
+    for (extra, expected) in [
+        (tenant(TENANT_B), 404),
+        (String::new(), 404),
+        (tenant(TENANT_A), 201),
+    ] {
+        let (status, body) = stack.post_as(
+            ADMIN_KEY,
+            "/v1/sandboxes",
+            &restore_body("clone", &m_a, 0x20 + expected as u8, &extra),
+        );
+        assert_eq!(status, expected, "admin clone{extra}: {body}");
+    }
+    let (status, body) = stack.post_as(
+        ADMIN_KEY,
+        "/v1/sandboxes",
+        &restore_body("resume", &m_a, 0x30, &job_field(job_b)),
+    );
+    assert_eq!(
+        status, 404,
+        "admin resume of B's job from A's manifest: {body}"
+    );
+
+    // Owners restore from their own manifests, through any API front on the same log: the
+    // record is in the log, so a front started later (a restart, another replica) agrees.
+    let replica = start_api(stack.log_server.local_addr(), true);
+    for addr in [stack.api.local_addr(), replica.local_addr()] {
+        let rid = addr.port() as u8;
+        let (status, body) = http_as(
+            addr,
+            Some(KEY_A),
+            "POST",
+            "/v1/sandboxes",
+            &restore_body("clone", &m_a, rid, ""),
+        );
+        assert!(status == 201 || status == 200, "{body}");
+        let cloned = stack
+            .log
+            .query_job(job_id_of(&body))
+            .create_request
+            .unwrap();
+        assert_eq!((cloned.tenant_id, cloned.manifest_digest), (TENANT_A, m_a));
+        let (status, body) = http_as(
+            addr,
+            Some(KEY_B),
+            "POST",
+            "/v1/sandboxes",
+            &restore_body("clone", &m_a, rid, ""),
+        );
+        assert_eq!(status, 404, "{body}");
+    }
+    let (status, body) = http_as(
+        replica.local_addr(),
+        Some(KEY_B),
+        "POST",
+        "/v1/sandboxes",
+        &restore_body("resume", &m_b, 0x40, &job_field(job_b)),
+    );
+    assert_eq!(status, 201, "{body}");
+    let resumed = stack.log.query_job(job_b).create_request.unwrap();
+    assert_eq!(
+        (resumed.tenant_id, resumed.manifest_digest),
+        (TENANT_B, m_b)
+    );
+}
+
+#[test]
+fn rvrp_restore_from_another_tenants_manifest_is_not_found_like_an_unknown_one() {
+    let stack = Stack::start_with(true);
+    let (m_a, m_b, unknown) = ([0xa1; 32], [0xb2; 32], [0xee; 32]);
+    let conn = ClientConn::connect(
+        stack.api.rpc_addr().unwrap(),
+        ClientConnectConfig::default(),
+    )
+    .expect("connect RVRP");
+    let client = EdgeServiceClient::new(conn);
+    let opts = |key: &str| CallOptions::with_auth(key).with_deadline(Duration::from_secs(5));
+
+    // Snapshots are taken over RVRP too, so the owner is recorded on this path as well.
+    let snapshot = |key: &str, request_id: u8, mode, manifest: [u8; 32]| {
+        let (status, resp) = stack.post_as(
+            key,
+            "/v1/sandboxes",
+            &format!(r#"{{"request_id":"{}"}}"#, &hex(&[request_id; 32])[..32]),
+        );
+        assert_eq!(status, 201, "{resp}");
+        let job = job_id_of(&resp);
+        stack.run(job, 1);
+        stack.worker.set_manifest(manifest);
+        let snap = client
+            .snapshot_sandbox(
+                &SnapshotSandboxRequest {
+                    job_shard: job.shard,
+                    job_seq: job.sequence,
+                    mode,
+                },
+                &opts(key),
+            )
+            .expect("snapshot");
+        assert_eq!(snap.manifest_digest, manifest);
+        job
+    };
+    let job_a = snapshot(KEY_A, 0x01, RpcSnapshotMode::Fork, m_a);
+    let job_b = snapshot(KEY_B, 0x02, RpcSnapshotMode::Stop, m_b);
+    let jobs_before = stack.log.list_jobs().len();
+
+    let foreign_snapshot = client
+        .snapshot_sandbox(
+            &SnapshotSandboxRequest {
+                job_shard: job_a.shard,
+                job_seq: job_a.sequence,
+                mode: RpcSnapshotMode::Fork,
+            },
+            &opts(KEY_B),
+        )
+        .unwrap_err();
+    assert_eq!(foreign_snapshot.code, StatusCode::NotFound);
+
+    let restore = |mode, manifest: [u8; 32], request_id: u8, job: JobId| RestoreSandboxRequest {
+        request_id: [request_id; 16],
+        manifest_digest: manifest,
+        mode,
+        job_shard: job.shard,
+        job_seq: job.sequence,
+        tier: RpcTier::OnDemand,
+        preemption: RpcPreemption::Move,
+        wait_ready: false,
+        cpu_millis: 0,
+        memory_mib: 0,
+        name: String::new(),
+    };
+    for (mode, job) in [
+        (RestoreMode::Clone, JobId::ZERO),
+        (RestoreMode::Resume, job_b),
+    ] {
+        let foreign = client
+            .restore_sandbox(&restore(mode, m_a, 0x10, job), &opts(KEY_B))
+            .unwrap_err();
+        let missing = client
+            .restore_sandbox(&restore(mode, unknown, 0x11, job), &opts(KEY_B))
+            .unwrap_err();
+        assert_eq!(foreign.code, StatusCode::NotFound, "{foreign:?}");
+        assert_eq!(missing.code, StatusCode::NotFound, "{missing:?}");
+        assert_eq!(
+            foreign.message.replace(&hex(&m_a), "<digest>"),
+            missing.message.replace(&hex(&unknown), "<digest>")
+        );
+    }
+    // On RVRP the admin key creates in the default tenant, which owns neither manifest.
+    let admin = client
+        .restore_sandbox(
+            &restore(RestoreMode::Clone, m_a, 0x12, JobId::ZERO),
+            &opts(ADMIN_KEY),
+        )
+        .unwrap_err();
+    assert_eq!(admin.code, StatusCode::NotFound, "{admin:?}");
+    assert_eq!(stack.log.list_jobs().len(), jobs_before);
+
+    let cloned = client
+        .restore_sandbox(
+            &restore(RestoreMode::Clone, m_a, 0x13, JobId::ZERO),
+            &opts(KEY_A),
+        )
+        .expect("owner clones");
+    let cloned = stack
+        .log
+        .query_job(JobId::new(cloned.job_shard, cloned.job_seq))
+        .create_request
+        .unwrap();
+    assert_eq!((cloned.tenant_id, cloned.manifest_digest), (TENANT_A, m_a));
+    let resumed = client
+        .restore_sandbox(
+            &restore(RestoreMode::Resume, m_b, 0x14, job_b),
+            &opts(KEY_B),
+        )
+        .expect("owner resumes");
+    assert_eq!(
+        (resumed.job_shard, resumed.job_seq),
+        (job_b.shard, job_b.sequence)
+    );
+}
+
+#[test]
+fn stop_the_log_does_not_record_is_an_error_that_names_the_manifest() {
+    let stack = Stack::start();
+    let job = stack.create_running(r#"{"request_id":"00000000000000000000000000000006"}"#);
+    // A move is open: the log takes `Moved` as the source half of the move, not as a stop.
+    stack
+        .log
+        .append_placement(
+            TERM,
+            PlacementRecord {
+                kind: PlacementKind::MoveIntent,
+                ..PlacementRecord::assigned(job, WORKER + 1, Attempt(1), PlacementEpoch(2), 0, 0)
+            },
+        )
+        .expect("open move intent");
+
+    let (status, body) = stack.post(
+        &format!("/v1/sandboxes/{}:{}/snapshot", job.shard, job.sequence),
+        r#"{"mode":"stop"}"#,
+    );
+    assert_eq!(status, 409, "{body}");
+    assert!(body.contains("stop_not_recorded"), "{body}");
+    assert!(body.contains(&manifest_hex()), "{body}");
+    assert_ne!(stack.log.query_job(job).state, JobState::Exited);
+}
+
+#[test]
+fn terminate_that_meets_a_racing_stop_cancels_it() {
+    for worker_answer in [TerminateStatus::AlreadyExited, TerminateStatus::NotFound] {
+        let stack = Stack::start();
+        let job = stack.create_running(r#"{"request_id":"00000000000000000000000000000007"}"#);
+        let path = format!("/v1/sandboxes/{}:{}", job.shard, job.sequence);
+
+        // The stop's kill lands first: by the time the worker answers the terminate, the
+        // job's exit is the stop's `Moved`.
+        let log = stack.log.clone();
+        *stack.worker.on_terminate.lock().unwrap() = Some(Box::new(move |req| {
+            log.append_exit(
+                TERM,
+                ExitRecord {
+                    record_version: RECORD_VERSION,
+                    job_id: req.job_id,
+                    reason: ExitReason::Moved,
+                    worker_id: WORKER,
+                    epoch: req.epoch,
+                    attempt: Attempt(1),
+                    exit_code: 0,
+                    exited_at_unix_ms: 1,
+                },
+            )
+            .expect("stop recorded");
+            worker_answer
+        }));
+
+        let (status, body) = stack.post(&format!("{path}/terminate"), "{}");
+        assert_eq!(status, 200, "{worker_answer:?}: {body}");
+        let (_, view) = stack.get(&path);
+        assert!(
+            view.contains(r#""state":"exited""#),
+            "{worker_answer:?}: {view}"
+        );
+        assert!(
+            view.contains(r#""reason":"killed""#),
+            "{worker_answer:?}: {view}"
+        );
+    }
 }

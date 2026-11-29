@@ -48,8 +48,8 @@ use crate::http::trim_ascii_ows;
 use crate::routes::{
     ApiState, DEFAULT_CPU_MILLIS, DEFAULT_DEADLINE_OFFSET_MS, DEFAULT_MEMORY_MIB,
     DEFAULT_TENANT_ID, SnapshotOpError, TerminateOpError, execute_snapshot, execute_terminate,
-    extract_placement_ids, format_job_id, generate_request_id, job_tier_str, now_unix_ms,
-    resume_target,
+    extract_placement_ids, format_job_id, generate_request_id, job_tier_str, manifest_allowed,
+    manifest_not_found, now_unix_ms, resume_target,
 };
 use crate::tenancy::{AuthIdentity, QuotaDenial, scope_request_id_for_tenant};
 
@@ -238,6 +238,14 @@ impl ApiRpcHandler {
                     )
                 })?;
             job_req = target.apply(job_req);
+        }
+        if !manifest_allowed(&self.state, &job_req)
+            .map_err(|e| RpcError::new(StatusCode::Unavailable, e.message))?
+        {
+            return Err(RpcError::new(
+                StatusCode::NotFound,
+                manifest_not_found(&job_req.manifest_digest),
+            ));
         }
         let effective_tenant_id = job_req.tenant_id;
         let memory_mib = job_req.memory_mib;
@@ -652,6 +660,7 @@ impl ApiRpcHandler {
                 };
                 RpcError::new(code, msg)
             }
+            SnapshotOpError::StopNotRecorded(msg) => RpcError::new(StatusCode::Aborted, msg),
             SnapshotOpError::WorkerNotFound(msg) | SnapshotOpError::WorkerUnreachable(msg) => {
                 RpcError::new(StatusCode::Unavailable, msg)
             }
