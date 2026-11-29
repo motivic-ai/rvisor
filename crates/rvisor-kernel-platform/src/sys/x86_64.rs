@@ -6,6 +6,7 @@
 use core::arch::asm;
 
 // Linux x86-64 (`arch/x86/entry/syscalls/syscall_64.tbl`) syscall numbers.
+pub const SYS_READ: usize = 0;
 pub const SYS_WRITE: usize = 1;
 pub const SYS_CLOSE: usize = 3;
 pub const SYS_MMAP: usize = 9;
@@ -27,6 +28,7 @@ pub const SYS_SETSID: usize = 112;
 pub const SYS_PRCTL: usize = 157;
 pub const SYS_GETTID: usize = 186;
 pub const SYS_TKILL: usize = 200;
+pub const SYS_FUTEX: usize = 202;
 pub const SYS_CLOCK_GETTIME: usize = 228;
 pub const SYS_EXIT_GROUP: usize = 231;
 pub const SYS_TGKILL: usize = 234;

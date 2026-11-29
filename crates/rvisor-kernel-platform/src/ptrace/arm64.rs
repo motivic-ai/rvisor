@@ -22,6 +22,8 @@
 //!   `SIGKILL` and reaps `stub_pid`, guaranteeing zero zombies and zero hangs.
 
 use core::arch::{asm, global_asm};
+use core::cell::UnsafeCell;
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::collections::HashMap;
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::thread::{self, JoinHandle};
@@ -615,42 +617,139 @@ fn clear_stub_address_space(
     Ok(())
 }
 
+/// Stack-only fallback reader for `/proc/<stub_pid>/maps` (used only on kernels
+/// whose `TASK_SIZE` is smaller than `ARM64_LAYOUT.stub_reserved.end`).
+/// Uses zero heap allocations and zero TLS so it is safe inside the raw control thread.
 fn unmap_remaining_proc_maps(
     stub_pid: i32,
     init_regs: &UserPtRegs,
     stub: StubPage,
 ) -> Result<(), i32> {
-    let text = std::fs::read_to_string(format!("/proc/{stub_pid}/maps"))
-        .map_err(|e| e.raw_os_error().unwrap_or(Errno::EIO.raw()))?;
-    let mut ranges: Vec<(u64, u64)> = Vec::new();
-    for line in text.lines() {
-        let Some(addr_part) = line.split_whitespace().next() else {
+    let mut path_buf = [0u8; 32];
+    let path_len = format_proc_maps_path(stub_pid, &mut path_buf);
+    let fd = sys::openat(
+        sys::AT_FDCWD,
+        &path_buf[..path_len],
+        sys::O_RDONLY | sys::O_CLOEXEC,
+        0,
+    )?;
+
+    let mut raw = [0u8; 16 * 1024];
+    let mut used = 0usize;
+    while used < raw.len() {
+        match sys::read(fd, &mut raw[used..]) {
+            Ok(0) => break,
+            Ok(n) => used += n,
+            Err(e) => {
+                let _ = sys::close(fd);
+                return Err(e);
+            }
+        }
+    }
+    let _ = sys::close(fd);
+
+    let mut ranges = [(0u64, 0u64); 128];
+    let mut count = 0usize;
+    for line in raw[..used].split(|&b| b == b'\n') {
+        let Some(dash) = line.iter().position(|&b| b == b'-') else {
             continue;
         };
-        let Some((lo_s, hi_s)) = addr_part.split_once('-') else {
-            continue;
-        };
-        let (Ok(lo), Ok(hi)) = (u64::from_str_radix(lo_s, 16), u64::from_str_radix(hi_s, 16))
-        else {
+        let space = line[dash + 1..]
+            .iter()
+            .position(|&b| b == b' ')
+            .map(|p| dash + 1 + p)
+            .unwrap_or(line.len());
+        let (Some(lo), Some(hi)) = (
+            parse_hex_u64(&line[..dash]),
+            parse_hex_u64(&line[dash + 1..space]),
+        ) else {
             continue;
         };
         if lo == stub.start as u64 && hi == stub.end() as u64 {
             continue;
         }
-        if hi > lo {
-            ranges.push((lo, hi - lo));
+        if hi > lo && count < ranges.len() {
+            ranges[count] = (lo, hi - lo);
+            count += 1;
         }
     }
-    for (lo, len) in ranges {
+    for &(lo, len) in &ranges[..count] {
         inject_syscall(stub_pid, init_regs, sys::SYS_MUNMAP, [lo, len, 0, 0, 0, 0])?;
     }
     Ok(())
 }
 
-// ============================================================================
-// Control thread (owns stub_pid leader)
-// ============================================================================
+fn format_proc_maps_path(pid: i32, out: &mut [u8; 32]) -> usize {
+    let prefix = b"/proc/";
+    let suffix = b"/maps\0";
+    out[..prefix.len()].copy_from_slice(prefix);
+    let mut pos = prefix.len();
+    let mut digits = [0u8; 12];
+    let mut n = pid.max(0) as u32;
+    let mut dlen = 0usize;
+    if n == 0 {
+        digits[0] = b'0';
+        dlen = 1;
+    } else {
+        while n > 0 {
+            digits[dlen] = b'0' + (n % 10) as u8;
+            n /= 10;
+            dlen += 1;
+        }
+    }
+    for i in (0..dlen).rev() {
+        out[pos] = digits[i];
+        pos += 1;
+    }
+    out[pos..pos + suffix.len()].copy_from_slice(suffix);
+    pos + suffix.len()
+}
 
+fn parse_hex_u64(bytes: &[u8]) -> Option<u64> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut val = 0u64;
+    for &b in bytes {
+        let d = match b {
+            b'0'..=b'9' => (b - b'0') as u64,
+            b'a'..=b'f' => (b - b'a' + 10) as u64,
+            b'A'..=b'F' => (b - b'A' + 10) as u64,
+            _ => return None,
+        };
+        val = val.checked_mul(16)?.checked_add(d)?;
+    }
+    Some(val)
+}
+
+// ============================================================================
+// Raw kernel control thread (owns stub_pid leader with rseq == NULL)
+// ============================================================================
+//
+// Why a raw `clone(CLONE_VM | CLONE_THREAD | ...)` control thread instead of
+// `std::thread::spawn`?
+//
+// On glibc 2.35+, `pthread_create` registers a per-thread `rseq` (restartable
+// sequences) area inside glibc's TLS block. On Linux, `clone(CLONE_FILES |
+// SIGCHLD)` (without `CLONE_VM`) inherits `current->rseq` into the stub child.
+// When the stub later unmaps the inherited warden memory (including glibc's
+// TLS page), the kernel's `rseq_handle_notify_resume` faults trying to update
+// `rseq->cpu_id` in unmapped memory and kills/stops the stub with
+// `SIGSEGV (SI_KERNEL, addr = 0)`.
+//
+// Spawning the control thread via raw `clone(CLONE_VM | CLONE_THREAD | ...)`
+// causes Linux `rseq_fork()` to clear `ctrl_thread->rseq = NULL`. Every stub
+// spawned by `ctrl_thread` therefore inherits `rseq == NULL` automatically,
+// without needing `GLIBC_TUNABLES` or glibc-version-specific symbols.
+
+const CTRL_STACK_SIZE: usize = 64 * 1024;
+
+const CTRL_STATE_INIT: u32 = 0;
+const CTRL_STATE_IDLE: u32 = 1;
+const CTRL_STATE_REQ: u32 = 2;
+const CTRL_STATE_RESP: u32 = 3;
+
+#[derive(Copy, Clone)]
 enum CtrlCmd {
     Map {
         addr: u64,
@@ -673,72 +772,165 @@ enum CtrlCmd {
     Shutdown,
 }
 
+#[derive(Copy, Clone)]
 enum CtrlResp {
     Unit(Result<(), PlatformError>),
     Tid(Result<i32, PlatformError>),
 }
 
-struct CtrlSlot {
-    cmd: Option<CtrlCmd>,
-    resp: Option<CtrlResp>,
+struct CtrlShared {
+    /// Cleared to `0` and futex-woken by Linux on thread exit (`CLONE_CHILD_CLEARTID`).
+    ctid: AtomicU32,
+    /// Protocol state (`CTRL_STATE_*`), synchronized via `Acquire`/`Release` + futex.
+    state: AtomicU32,
+    stub: StubPage,
+    init_res: UnsafeCell<Result<i32, PlatformError>>,
+    cmd: UnsafeCell<CtrlCmd>,
+    resp: UnsafeCell<CtrlResp>,
 }
 
-struct CtrlChannel {
-    state: Mutex<CtrlSlot>,
-    cv_req: Condvar,
-    cv_resp: Condvar,
+// SAFETY: Access to `init_res`, `cmd`, and `resp` is strictly sequenced by
+// `Acquire`/`Release` transitions on `state` and caller-side `call_lock`.
+unsafe impl Sync for CtrlShared {}
+
+/// Spawn a raw kernel thread via `SYS_CLONE` on `aarch64` (`CONFIG_CLONE_BACKWARDS`:
+/// `x0=flags, x1=stack_top, x2=ptid, x3=tls, x4=ctid`).
+///
+/// The child immediately invokes `entry(arg)` on `stack_top` and MUST exit via
+/// `SYS_EXIT` without ever returning.
+///
+/// # Safety
+/// `stack_top` must be 16-byte aligned top of a valid writable stack mapping,
+/// `ctid` must point to a valid aligned `AtomicU32` that outlives the thread,
+/// and `entry` must never return or access thread-local storage.
+#[inline(never)]
+unsafe fn clone_raw_ctrl_thread(
+    flags: usize,
+    stack_top: usize,
+    ctid: *mut u32,
+    entry: extern "C" fn(*const CtrlShared) -> !,
+    arg: *const CtrlShared,
+) -> isize {
+    let ret: isize;
+    unsafe {
+        asm!(
+            "svc #0",
+            "cbnz x0, 2f",
+            // Child thread runs on `stack_top` with `current->rseq == NULL`.
+            "mov x29, #0",
+            "mov x30, #0",
+            "mov x0, x10",
+            "br x9",
+            "2:",
+            in("x8") sys::SYS_CLONE,
+            inlateout("x0") flags as isize => ret,
+            in("x1") stack_top,
+            in("x2") 0usize,
+            in("x3") 0usize,
+            in("x4") ctid as usize,
+            in("x9") entry as usize,
+            in("x10") arg as usize,
+            options(nostack),
+        );
+    }
+    ret
 }
 
 struct CtrlHandle {
     stub_pid: i32,
-    chan: Arc<CtrlChannel>,
+    shared: *mut CtrlShared,
+    stack_base: usize,
     /// Serializes concurrent callers issuing control commands on the same `AddressSpace`.
     call_lock: Mutex<()>,
-    join: Mutex<Option<JoinHandle<()>>>,
+    shut_down: AtomicBool,
 }
+
+// SAFETY: `CtrlHandle` exclusively owns `shared` and `stack_base` until `shutdown`
+// waits for the kernel thread to exit (`ctid == 0`) and frees both. All calls
+// into `shared` are serialized by `call_lock`.
+unsafe impl Send for CtrlHandle {}
+unsafe impl Sync for CtrlHandle {}
 
 impl CtrlHandle {
     fn spawn(stub: StubPage) -> Result<Self, PlatformError> {
-        let chan = Arc::new(CtrlChannel {
-            state: Mutex::new(CtrlSlot {
-                cmd: None,
-                resp: None,
-            }),
-            cv_req: Condvar::new(),
-            cv_resp: Condvar::new(),
+        // SAFETY: `addr == 0` allocates a fresh anonymous stack mapping.
+        let stack_base = unsafe {
+            sys::mmap(
+                0,
+                CTRL_STACK_SIZE,
+                (PROT_READ | PROT_WRITE) as usize,
+                (MAP_PRIVATE | MAP_ANONYMOUS) as usize,
+                -1,
+                0,
+            )
+        }
+        .map_err(errno_to_platform)?;
+        let stack_top = (stack_base + CTRL_STACK_SIZE) & !15usize;
+
+        let shared_box = Box::new(CtrlShared {
+            ctid: AtomicU32::new(1),
+            state: AtomicU32::new(CTRL_STATE_INIT),
+            stub,
+            init_res: UnsafeCell::new(Err(PlatformError::Backend(Errno::EIO.raw()))),
+            cmd: UnsafeCell::new(CtrlCmd::Shutdown),
+            resp: UnsafeCell::new(CtrlResp::Unit(Ok(()))),
         });
-        let init_pair = Arc::new((
-            Mutex::new(None::<Result<i32, PlatformError>>),
-            Condvar::new(),
-        ));
+        let shared_ptr = Box::into_raw(shared_box);
 
-        let chan_bg = Arc::clone(&chan);
-        let init_bg = Arc::clone(&init_pair);
+        let flags = sys::CLONE_VM
+            | sys::CLONE_FS
+            | sys::CLONE_FILES
+            | sys::CLONE_SIGHAND
+            | sys::CLONE_THREAD
+            | sys::CLONE_CHILD_SETTID
+            | sys::CLONE_CHILD_CLEARTID;
 
-        let join = thread::Builder::new()
-            .name("rvisor-ptrace-ctrl".to_owned())
-            .spawn(move || ctrl_thread_main(stub, chan_bg, init_bg))
-            .map_err(|e| PlatformError::Backend(e.raw_os_error().unwrap_or(Errno::ENOMEM.raw())))?;
-
-        let (lock, cv) = &*init_pair;
-        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        let init_res = loop {
-            if let Some(res) = guard.take() {
-                break res;
-            }
-            guard = cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+        // SAFETY: `stack_top` is 16-byte aligned top of `CTRL_STACK_SIZE` RW mapping;
+        // `shared_ptr` stays valid until `ctid` drops to 0.
+        let raw = unsafe {
+            let ctid_ptr = (&(*shared_ptr).ctid as *const AtomicU32)
+                .cast_mut()
+                .cast::<u32>();
+            clone_raw_ctrl_thread(flags, stack_top, ctid_ptr, ctrl_thread_entry, shared_ptr)
         };
-        drop(guard);
+        if let Err(e) = sys::decode_ret(raw) {
+            // SAFETY: Thread was never created; safe to reclaim immediately.
+            unsafe {
+                let _ = sys::munmap(stack_base, CTRL_STACK_SIZE);
+                drop(Box::from_raw(shared_ptr));
+            }
+            return Err(errno_to_platform(e));
+        }
 
+        // Wait for `ctrl_thread_entry` to complete `start_stub_leader`.
+        // SAFETY: `shared_ptr` is live and valid.
+        let shared = unsafe { &*shared_ptr };
+        loop {
+            let s = shared.state.load(Ordering::Acquire);
+            if s != CTRL_STATE_INIT {
+                break;
+            }
+            sys::futex_wait_private(&shared.state, CTRL_STATE_INIT);
+        }
+
+        // SAFETY: `ctrl_thread_entry` wrote `init_res` before Release-storing `CTRL_STATE_IDLE`.
+        let init_res = unsafe { *shared.init_res.get() };
         match init_res {
             Ok(stub_pid) => Ok(Self {
                 stub_pid,
-                chan,
+                shared: shared_ptr,
+                stack_base,
                 call_lock: Mutex::new(()),
-                join: Mutex::new(Some(join)),
+                shut_down: AtomicBool::new(false),
             }),
             Err(err) => {
-                let _ = join.join();
+                // Thread exits immediately on startup failure; wait for `CLONE_CHILD_CLEARTID`.
+                wait_ctrl_thread_exit(shared);
+                // SAFETY: Kernel cleared `ctid == 0`; thread is completely gone.
+                unsafe {
+                    let _ = sys::munmap(stack_base, CTRL_STACK_SIZE);
+                    drop(Box::from_raw(shared_ptr));
+                }
                 Err(err)
             }
         }
@@ -746,19 +938,25 @@ impl CtrlHandle {
 
     fn call(&self, cmd: CtrlCmd) -> CtrlResp {
         let _call_guard = self.call_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let mut slot = self.chan.state.lock().unwrap_or_else(|e| e.into_inner());
-        slot.cmd = Some(cmd);
-        self.chan.cv_req.notify_one();
+        // SAFETY: `self.shared` remains live until `shutdown()` (called in `Drop`).
+        let shared = unsafe { &*self.shared };
+        // SAFETY: `call_lock` guarantees exclusive caller access while thread is not in `REQ`.
+        unsafe { *shared.cmd.get() = cmd };
+        shared.state.store(CTRL_STATE_REQ, Ordering::Release);
+        sys::futex_wake_private(&shared.state, 1);
+
         loop {
-            if let Some(resp) = slot.resp.take() {
-                return resp;
+            let s = shared.state.load(Ordering::Acquire);
+            if s == CTRL_STATE_RESP {
+                break;
             }
-            slot = self
-                .chan
-                .cv_resp
-                .wait(slot)
-                .unwrap_or_else(|e| e.into_inner());
+            sys::futex_wait_private(&shared.state, s);
         }
+
+        // SAFETY: Thread wrote `resp` before Release-storing `CTRL_STATE_RESP`.
+        let resp = unsafe { *shared.resp.get() };
+        shared.state.store(CTRL_STATE_IDLE, Ordering::Release);
+        resp
     }
 
     fn map(
@@ -805,48 +1003,74 @@ impl CtrlHandle {
     }
 
     fn shutdown(&self) {
-        let handle = self.join.lock().unwrap_or_else(|e| e.into_inner()).take();
-        if let Some(handle) = handle {
-            {
-                let mut slot = self.chan.state.lock().unwrap_or_else(|e| e.into_inner());
-                slot.cmd = Some(CtrlCmd::Shutdown);
-                self.chan.cv_req.notify_one();
-            }
-            let _ = handle.join();
+        if self.shut_down.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let _call_guard = self.call_lock.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: `self.shared` is live until we finish waiting for `ctid == 0`.
+        let shared = unsafe { &*self.shared };
+        unsafe { *shared.cmd.get() = CtrlCmd::Shutdown };
+        shared.state.store(CTRL_STATE_REQ, Ordering::Release);
+        sys::futex_wake_private(&shared.state, 1);
+
+        wait_ctrl_thread_exit(shared);
+
+        // SAFETY: `ctrl_thread_entry` has exited in the kernel (`ctid == 0`), so
+        // neither `stack_base` nor `self.shared` can be referenced again.
+        unsafe {
+            let _ = sys::munmap(self.stack_base, CTRL_STACK_SIZE);
+            drop(Box::from_raw(self.shared));
         }
     }
 }
 
-type InitPair<T> = Arc<(Mutex<Option<Result<T, PlatformError>>>, Condvar)>;
+fn wait_ctrl_thread_exit(shared: &CtrlShared) {
+    loop {
+        let cur = shared.ctid.load(Ordering::Acquire);
+        if cur == 0 {
+            break;
+        }
+        // Must use non-private `FUTEX_WAIT` because Linux's `mm_release` wakes
+        // `clear_child_tid` on the shared futex hash bucket.
+        sys::futex_wait(&shared.ctid, cur);
+    }
+}
 
-fn ctrl_thread_main(stub: StubPage, chan: Arc<CtrlChannel>, init_pair: InitPair<i32>) {
-    let startup = start_stub_leader(stub);
-    let (stub_pid, init_regs) = match startup {
+/// Entry point of the raw kernel control thread.
+///
+/// Touches ZERO thread-local storage, ZERO heap allocations, and ZERO libc/std
+/// synchronization primitives; exits exclusively via raw `SYS_EXIT(0)`.
+extern "C" fn ctrl_thread_entry(shared_ptr: *const CtrlShared) -> ! {
+    // SAFETY: `shared_ptr` remains valid until this thread exits via `SYS_EXIT`.
+    let shared = unsafe { &*shared_ptr };
+    let stub = shared.stub;
+
+    let (stub_pid, init_regs) = match start_stub_leader(stub) {
         Ok(pair) => {
-            let (lock, cv) = &*init_pair;
-            *lock.lock().unwrap_or_else(|e| e.into_inner()) = Some(Ok(pair.0));
-            cv.notify_one();
+            unsafe { *shared.init_res.get() = Ok(pair.0) };
+            shared.state.store(CTRL_STATE_IDLE, Ordering::Release);
+            sys::futex_wake_private(&shared.state, 1);
             pair
         }
         Err(err) => {
-            let (lock, cv) = &*init_pair;
-            *lock.lock().unwrap_or_else(|e| e.into_inner()) = Some(Err(err));
-            cv.notify_one();
-            return;
+            unsafe { *shared.init_res.get() = Err(err) };
+            shared.state.store(CTRL_STATE_IDLE, Ordering::Release);
+            sys::futex_wake_private(&shared.state, 1);
+            raw_thread_exit();
         }
     };
 
     loop {
-        let cmd = {
-            let mut slot = chan.state.lock().unwrap_or_else(|e| e.into_inner());
-            loop {
-                if let Some(c) = slot.cmd.take() {
-                    break c;
-                }
-                slot = chan.cv_req.wait(slot).unwrap_or_else(|e| e.into_inner());
+        loop {
+            let s = shared.state.load(Ordering::Acquire);
+            if s == CTRL_STATE_REQ {
+                break;
             }
-        };
+            sys::futex_wait_private(&shared.state, s);
+        }
 
+        // SAFETY: Caller wrote `cmd` before Release-storing `CTRL_STATE_REQ`.
+        let cmd = unsafe { *shared.cmd.get() };
         let resp = match cmd {
             CtrlCmd::Map {
                 addr,
@@ -908,13 +1132,29 @@ fn ctrl_thread_main(stub: StubPage, chan: Arc<CtrlChannel>, init_pair: InitPair<
             CtrlCmd::Shutdown => break,
         };
 
-        let mut slot = chan.state.lock().unwrap_or_else(|e| e.into_inner());
-        slot.resp = Some(resp);
-        chan.cv_resp.notify_one();
+        // SAFETY: Caller is waiting for `CTRL_STATE_RESP`.
+        unsafe { *shared.resp.get() = resp };
+        shared.state.store(CTRL_STATE_RESP, Ordering::Release);
+        sys::futex_wake_private(&shared.state, 1);
     }
 
     kill_and_reap_stub(stub_pid);
+    raw_thread_exit();
 }
+
+#[inline(never)]
+fn raw_thread_exit() -> ! {
+    // SAFETY: Terminates only the current kernel thread (`SYS_EXIT`, NOT `SYS_EXIT_GROUP`),
+    // triggering `CLONE_CHILD_CLEARTID` to clear `ctid = 0` and futex-wake the waiter.
+    unsafe {
+        let _ = sys::syscall1(sys::SYS_EXIT, 0);
+    }
+    loop {
+        core::hint::spin_loop();
+    }
+}
+
+type InitPair<T> = Arc<(Mutex<Option<Result<T, PlatformError>>>, Condvar)>;
 
 fn start_stub_leader(stub: StubPage) -> Result<(i32, UserPtRegs), PlatformError> {
     let ppid = sys::getpid() as usize;

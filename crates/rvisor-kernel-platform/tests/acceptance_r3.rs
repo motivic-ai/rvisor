@@ -298,8 +298,8 @@ fn r3_ptrace_preserves_fp_state_across_guest_run() {
     let mut regs = Regs::default();
     regs.general.pt.pc = code_addr;
     regs.general.pt.x[8] = rvisor_kernel_arch::arm64::syscall::SYS_GETPID;
-    for i in 0..32 {
-        regs.fp.vregs[i] = [
+    for (i, slot) in regs.fp.vregs.iter_mut().enumerate() {
+        *slot = [
             0x0100_0000_0000_0001u64.wrapping_mul((i + 1) as u64),
             0x0200_0000_0000_0003u64.wrapping_mul((i + 1) as u64),
         ];

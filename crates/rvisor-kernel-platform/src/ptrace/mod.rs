@@ -70,7 +70,10 @@ pub fn prot_to_linux(prot: Prot) -> usize {
 }
 
 /// Resolved backing descriptor for an injected stub `mmap(2)` call.
+///
+/// Shared across Linux `ptrace` architectures (`arm64` today, `x86_64` alongside it).
 #[cfg(target_os = "linux")]
+#[allow(dead_code)]
 pub(crate) struct ResolvedMapBacking {
     pub fd: i32,
     pub flags: usize,
@@ -81,6 +84,7 @@ pub(crate) struct ResolvedMapBacking {
 
 /// Resolve and validate a [`MapSource`] against [`BackingRegistry`] for stub `mmap(2)`.
 #[cfg(target_os = "linux")]
+#[allow(dead_code)]
 pub(crate) fn resolve_map_source(
     registry: &BackingRegistry,
     layout: &AddressSpaceLayout,

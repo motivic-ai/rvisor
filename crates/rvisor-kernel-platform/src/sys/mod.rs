@@ -34,6 +34,13 @@ pub const CLONE_FILES: usize = 0x0000_0400;
 pub const CLONE_SIGHAND: usize = 0x0000_0800;
 pub const CLONE_PTRACE: usize = 0x0000_2000;
 pub const CLONE_THREAD: usize = 0x0001_0000;
+pub const CLONE_CHILD_CLEARTID: usize = 0x0020_0000;
+pub const CLONE_CHILD_SETTID: usize = 0x0100_0000;
+
+pub const FUTEX_WAIT: usize = 0;
+pub const FUTEX_PRIVATE_FLAG: usize = 128;
+pub const FUTEX_WAIT_PRIVATE: usize = FUTEX_WAIT | FUTEX_PRIVATE_FLAG;
+pub const FUTEX_WAKE_PRIVATE: usize = 1 | FUTEX_PRIVATE_FLAG;
 
 pub const PR_SET_PDEATHSIG: usize = 1;
 
@@ -175,6 +182,76 @@ pub fn pread64(fd: i32, buf: &mut [u8], offset: u64) -> Result<usize, i32> {
             other => return other,
         }
     }
+}
+
+/// Read via `read(2)`, retrying `EINTR`.
+pub fn read(fd: i32, buf: &mut [u8]) -> Result<usize, i32> {
+    loop {
+        // SAFETY: `buf` points to writable memory of length `buf.len()`.
+        let res = decode_ret(unsafe {
+            syscall3(
+                SYS_READ,
+                fd as isize as usize,
+                buf.as_mut_ptr() as usize,
+                buf.len(),
+            )
+        });
+        match res {
+            Err(e) if e == Errno::EINTR.raw() => continue,
+            other => return other,
+        }
+    }
+}
+
+/// Wait on a futex word using `FUTEX_WAIT` (shared bucket, required for `CLONE_CHILD_CLEARTID`).
+#[inline]
+pub fn futex_wait(word: &core::sync::atomic::AtomicU32, expected: u32) {
+    // SAFETY: `word` is an aligned 4-byte atomic; NULL timeout means wait indefinitely.
+    let _ = unsafe {
+        syscall6(
+            SYS_FUTEX,
+            (word as *const core::sync::atomic::AtomicU32) as usize,
+            FUTEX_WAIT,
+            expected as usize,
+            0,
+            0,
+            0,
+        )
+    };
+}
+
+/// Wait on a process-private futex word using `FUTEX_WAIT_PRIVATE`.
+#[inline]
+pub fn futex_wait_private(word: &core::sync::atomic::AtomicU32, expected: u32) {
+    // SAFETY: `word` is an aligned 4-byte atomic; NULL timeout means wait indefinitely.
+    let _ = unsafe {
+        syscall6(
+            SYS_FUTEX,
+            (word as *const core::sync::atomic::AtomicU32) as usize,
+            FUTEX_WAIT_PRIVATE,
+            expected as usize,
+            0,
+            0,
+            0,
+        )
+    };
+}
+
+/// Wake up to `count` waiters on a process-private futex word using `FUTEX_WAKE_PRIVATE`.
+#[inline]
+pub fn futex_wake_private(word: &core::sync::atomic::AtomicU32, count: u32) {
+    // SAFETY: `word` is an aligned 4-byte atomic.
+    let _ = unsafe {
+        syscall6(
+            SYS_FUTEX,
+            (word as *const core::sync::atomic::AtomicU32) as usize,
+            FUTEX_WAKE_PRIVATE,
+            count as usize,
+            0,
+            0,
+            0,
+        )
+    };
 }
 
 /// Write bytes via `write(2)`, retrying `EINTR`.

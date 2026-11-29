@@ -158,7 +158,10 @@ impl BackingRegistry {
 
     /// Look up a backing descriptor and clone its `OwnedFd` guard so the
     /// underlying fd stays open while a `Platform::map` syscall runs.
+    ///
+    /// Used by `ptrace::arm64` today and shared with future Linux backends (`x86_64`).
     #[cfg(target_os = "linux")]
+    #[allow(dead_code)]
     pub(crate) fn get_with_guard(
         &self,
         id: BackingId,
