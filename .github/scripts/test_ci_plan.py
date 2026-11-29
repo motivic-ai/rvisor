@@ -48,6 +48,7 @@ class Plan(unittest.TestCase):
         check, tests, _, _ = ci_plan.plan(["crates/rvisor-guest/src/lib.rs"])
         self.assertTrue(check)
         self.assertIn("-p rvisor-guest", tests)
+        self.assertIn("-p rvisor-warden", tests)
 
     def test_python_alone_runs_the_stack_steps_and_the_checks(self):
         self.assertEqual(ci_plan.plan(["python/src/rvisor/__init__.py"]), (True, "none", True, False))
@@ -60,9 +61,9 @@ class Event(unittest.TestCase):
     def test_pull_request_compares_its_merge_commit_with_its_base(self):
         self.assertEqual(ci_plan.revs("pull_request", {}), ("HEAD^1", "HEAD"))
 
-    def test_merge_group_compares_the_queue_base_with_the_entry_head(self):
+    def test_merge_group_compares_main_with_the_entry_head(self):
         payload = {"merge_group": {"base_sha": "b" * 40, "head_sha": "h" * 40, "base_ref": "refs/heads/main"}}
-        self.assertEqual(ci_plan.revs("merge_group", payload), ("b" * 40, "h" * 40))
+        self.assertEqual(ci_plan.revs("merge_group", payload), ("refs/heads/main", "h" * 40))
 
     def test_push_and_anything_else_run_everything(self):
         self.assertIsNone(ci_plan.revs("push", {}))
@@ -70,7 +71,7 @@ class Event(unittest.TestCase):
 
 
 class Queue(unittest.TestCase):
-    """A queue entry batching two pull requests, checked out shallow as CI does."""
+    """Queue entries on top of main, the first batching two pull requests, checked out shallow as CI does."""
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -78,28 +79,45 @@ class Queue(unittest.TestCase):
         env = mock.patch.dict(os.environ, GIT_ENV)
         env.start()
         self.addCleanup(env.stop)
-        origin = os.path.join(tmp.name, "origin")
-        os.mkdir(origin)
-        git(origin, "init", "-q", "-b", "main")
-        git(origin, "config", "uploadpack.allowAnySHA1InWant", "true")
-        commit(origin, "README.md")
-        self.base = commit(origin, "crates/old/src/lib.rs")
-        self.first = commit(origin, "python/first.py")
-        self.head = commit(origin, "docs/second.md")
+        self.origin = os.path.join(tmp.name, "origin")
+        os.mkdir(self.origin)
+        git(self.origin, "init", "-q", "-b", "main")
+        git(self.origin, "config", "uploadpack.allowAnySHA1InWant", "true")
+        commit(self.origin, "README.md")
+        self.main = commit(self.origin, "crates/old/src/lib.rs")
+        git(self.origin, "checkout", "-q", "-b", "gh-readonly-queue/main/pr-2")
+        self.first = commit(self.origin, "python/first.py")
+        self.head = commit(self.origin, "docs/é.md")
+        git(self.origin, "checkout", "-q", "-b", "gh-readonly-queue/main/pr-3", self.main)
+        self.docs = commit(self.origin, "docs/only.md")
         self.work = os.path.join(tmp.name, "work")
-        git(tmp.name, "clone", "-q", "--depth=1", "file://" + origin, self.work)
+        git(tmp.name, "clone", "-q", "--depth=1", "--branch", "gh-readonly-queue/main/pr-2", "file://" + self.origin, self.work)
         cwd = os.getcwd()
         os.chdir(self.work)
         self.addCleanup(os.chdir, cwd)
 
-    def test_base_is_fetched_and_the_diff_covers_every_batched_pull_request(self):
-        self.assertNotEqual(subprocess.run(["git", "cat-file", "-e", self.base + "^{commit}"], stderr=subprocess.DEVNULL).returncode, 0)
-        self.assertEqual(sorted(ci_plan.changed(self.base, self.head)), ["docs/second.md", "python/first.py"])
+    def entry(self, base_sha, head_sha):
+        return ci_plan.revs("merge_group", {"merge_group": {"base_sha": base_sha, "base_ref": "refs/heads/main", "head_sha": head_sha}})
+
+    def test_the_diff_is_everything_the_entry_adds_to_main_whatever_base_sha_is(self):
+        for base_sha in (self.main, self.first):
+            self.assertEqual(sorted(ci_plan.changed(*self.entry(base_sha, self.head))), ["docs/é.md", "python/first.py"])
+
+    def test_the_diff_starts_at_the_current_tip_of_main(self):
+        git(self.origin, "update-ref", "refs/heads/main", self.first)
+        self.assertEqual(ci_plan.changed(*self.entry(self.main, self.head)), ["docs/é.md"])
+
+    def test_a_full_clone_stays_full(self):
+        full = os.path.join(self.work, "..", "full")
+        git(self.work, "clone", "-q", "--no-local", "file://" + self.origin, full)
+        os.chdir(full)
+        ci_plan.changed(*self.entry(self.main, self.docs))
+        self.assertEqual(git(full, "rev-parse", "--is-shallow-repository"), "false")
 
     def test_docs_only_entry_concludes_without_the_toolchain_steps(self):
         event = os.path.join(self.work, "..", "event.json")
         with open(event, "w") as f:
-            json.dump({"merge_group": {"base_sha": self.first, "head_sha": self.head}}, f)
+            json.dump({"merge_group": {"base_sha": self.main, "base_ref": "refs/heads/main", "head_sha": self.docs}}, f)
         out = io.StringIO()
         with mock.patch.dict(os.environ, {"GITHUB_EVENT_NAME": "merge_group", "GITHUB_EVENT_PATH": event}), contextlib.redirect_stdout(out):
             ci_plan.main(["--event"])

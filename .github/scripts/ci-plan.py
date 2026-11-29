@@ -8,8 +8,9 @@ usage: ci-plan.py --event                  the files the GitHub event adds, as C
 
 --event reads GITHUB_EVENT_NAME and GITHUB_EVENT_PATH. A pull request compares its merge commit
 with the commit on the base branch it was made from (HEAD^1 HEAD). A merge queue entry compares
-the queue's base_sha with its head_sha, so an entry that batches several pull requests covers all
-of them. Any other event (a push to main) runs everything.
+the current tip of its base_ref (main, fetched) with its head_sha: everything the entry would add
+to main, every pull request batched in it or queued ahead of it and not yet merged, whatever the
+event's base_sha means. Any other event (a push to main) runs everything.
 
 Prints four lines in $GITHUB_OUTPUT form:
   check   true unless the run changes only Markdown and docs/: the toolchain checks run
@@ -90,16 +91,22 @@ def revs(event, payload):
     if event == "pull_request":
         return "HEAD^1", "HEAD"
     if event == "merge_group":
-        return payload["merge_group"]["base_sha"], payload["merge_group"]["head_sha"]
+        return payload["merge_group"]["base_ref"], payload["merge_group"]["head_sha"]
     return None
 
 
+def resolve(rev):
+    if not rev.startswith("refs/") and subprocess.run(["git", "cat-file", "-e", rev + "^{commit}"], stderr=subprocess.DEVNULL).returncode == 0:
+        return rev
+    shallow = subprocess.check_output(["git", "rev-parse", "--is-shallow-repository"], text=True).strip() == "true"
+    subprocess.check_call(["git", "fetch", "--no-tags", *(["--depth=1"] if shallow else []), "origin", rev], stdout=sys.stderr)
+    return subprocess.check_output(["git", "rev-parse", "FETCH_HEAD"], text=True).strip()
+
+
 def changed(base, head):
-    for rev in (base, head):
-        if subprocess.run(["git", "cat-file", "-e", rev + "^{commit}"], stderr=subprocess.DEVNULL).returncode:
-            subprocess.check_call(["git", "fetch", "--no-tags", "--depth=1", "origin", rev], stdout=sys.stderr)
-    diff = subprocess.check_output(["git", "diff", "--name-only", "--no-renames", base, head], text=True)
-    return diff.splitlines()
+    base, head = resolve(base), resolve(head)
+    diff = subprocess.check_output(["git", "diff", "-z", "--name-only", "--no-renames", base, head], text=True)
+    return [f for f in diff.split("\0") if f]
 
 
 def main(argv):
