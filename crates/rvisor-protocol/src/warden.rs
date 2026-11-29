@@ -4,7 +4,7 @@
 //! A warden binds one listening Unix socket and never connects out; the worker
 //! connects to it and speaks these framed messages using [`FrameHeader`].
 
-use crate::ids::{Attempt, BlobId, PlacementEpoch, SandboxId, WorkerId};
+use crate::ids::{Attempt, BlobId, JobId, PlacementEpoch, WorkerId};
 use crate::records::ExitRecord;
 use crate::worker::{Cursor, FrameHeader, put_str, put_u32, put_u64};
 use crate::{PROTOCOL_VERSION, WireError};
@@ -12,7 +12,7 @@ use crate::{PROTOCOL_VERSION, WireError};
 /// Cold-boot start instruction sent from the worker to a newly spawned warden.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct WardenStartColdBoot {
-    pub sandbox_id: SandboxId,
+    pub job_id: JobId,
     pub worker_id: WorkerId,
     pub attempt: Attempt,
     pub epoch: PlacementEpoch,
@@ -62,7 +62,7 @@ impl WardenControlMessage {
         let mut payload = Vec::new();
         let msg_type = match self {
             Self::StartColdBoot(m) => {
-                payload.extend_from_slice(&m.sandbox_id.to_le_bytes());
+                payload.extend_from_slice(&m.job_id.to_le_bytes());
                 put_u64(&mut payload, m.worker_id);
                 put_u32(&mut payload, m.attempt.0);
                 put_u64(&mut payload, m.epoch.0);
@@ -119,7 +119,7 @@ impl WardenControlMessage {
         let mut cur = Cursor::new(payload);
         let msg = match header.msg_type {
             Self::MSG_START_COLD_BOOT => Self::StartColdBoot(WardenStartColdBoot {
-                sandbox_id: SandboxId::from_le_bytes(cur.get_array::<10>()?),
+                job_id: JobId::from_le_bytes(cur.get_array::<10>()?),
                 worker_id: cur.get_u64()?,
                 attempt: Attempt(cur.get_u32()?),
                 epoch: PlacementEpoch(cur.get_u64()?),
