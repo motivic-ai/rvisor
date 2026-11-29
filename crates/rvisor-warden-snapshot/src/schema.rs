@@ -438,7 +438,7 @@ struct CachedChainPlan {
 /// for columns untouched across the entire chain.
 struct ChainedTableUpgrade {
     hops: Vec<RegisteredStep>,
-    cached: RwLock<Option<CachedChainPlan>>,
+    cached: RwLock<Option<Arc<CachedChainPlan>>>,
 }
 
 impl ChainedTableUpgrade {
@@ -607,11 +607,11 @@ impl TableSchemaUpgrade for ChainedTableUpgrade {
         }
 
         // Cache the real target schema and precomputed hop plans for `transform_row`.
-        *self.cached.write().unwrap_or_else(|e| e.into_inner()) = Some(CachedChainPlan {
+        *self.cached.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(CachedChainPlan {
             source_schema: source.clone(),
             schemas,
             hop_plans,
-        });
+        }));
 
         Ok(composed)
     }
@@ -628,12 +628,12 @@ impl TableSchemaUpgrade for ChainedTableUpgrade {
         // Use the real target schema and validated hop plans captured by `plan()`.
         // If `transform_row` is invoked directly without `plan()`, require an explicit
         // `target_schema` on the final hop rather than synthesizing a partial fake schema.
-        let (schemas, hop_plans) = {
+        let cached = {
             let cached_guard = self.cached.read().unwrap_or_else(|e| e.into_inner());
             if let Some(ref c) = *cached_guard
                 && c.source_schema == *source_schema
             {
-                (c.schemas.clone(), c.hop_plans.clone())
+                Arc::clone(c)
             } else {
                 drop(cached_guard);
                 let last_hop =
@@ -653,9 +653,14 @@ impl TableSchemaUpgrade for ChainedTableUpgrade {
                 })?;
                 let schemas = self.build_schemas(source_schema, final_target)?;
                 let hop_plans = self.compute_hop_plans(&schemas)?;
-                (schemas, hop_plans)
+                Arc::new(CachedChainPlan {
+                    source_schema: source_schema.clone(),
+                    schemas,
+                    hop_plans,
+                })
             }
         };
+        let (schemas, hop_plans) = (&cached.schemas, &cached.hop_plans);
 
         let final_schema =
             schemas
