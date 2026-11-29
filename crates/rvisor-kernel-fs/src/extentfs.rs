@@ -554,9 +554,50 @@ pub trait FileContentHost: Send + Sync + 'static {
     ) -> Result<(), Errno>;
 
     /// Drop the owner's reference to `fc`: destroy it now, or once nothing maps it.
-    fn release_file_content(&self, thread: &RegisteredThread, fc: Handle<FileContent>) {
-        let _ = self.destroy_file_content(thread, fc);
-    }
+    /// Required: falling back to `destroy_file_content` would leak a mapped file.
+    ///
+    /// ```compile_fail,E0046
+    /// use std::sync::Arc;
+    /// use rvisor_kernel_abi::errno::Errno;
+    /// use rvisor_kernel_core::kind::FileContent;
+    /// use rvisor_kernel_fs::FileContentHost;
+    /// use rvisor_kernel_mm::FileBacking;
+    /// use rvisor_kernel_table::{Handle, RegisteredThread};
+    ///
+    /// struct NoRelease;
+    /// impl FileContentHost for NoRelease {
+    ///     fn create_file_content(
+    ///         &self,
+    ///         _: &RegisteredThread,
+    ///         _: u64,
+    ///         _: Option<Arc<dyn FileBacking>>,
+    ///     ) -> Result<Handle<FileContent>, Errno> {
+    ///         unimplemented!()
+    ///     }
+    ///     fn read_file(&self, _: Handle<FileContent>, _: u64, _: &mut [u8]) -> Result<usize, Errno> {
+    ///         unimplemented!()
+    ///     }
+    ///     fn write_file(&self, _: Handle<FileContent>, _: u64, _: &[u8]) -> Result<usize, Errno> {
+    ///         unimplemented!()
+    ///     }
+    ///     fn truncate_file(&self, _: Handle<FileContent>, _: u64) -> Result<(), Errno> {
+    ///         unimplemented!()
+    ///     }
+    ///     fn file_size(&self, _: Handle<FileContent>) -> Result<u64, Errno> {
+    ///         unimplemented!()
+    ///     }
+    ///     fn is_page_dirty_writable(&self, _: Handle<FileContent>, _: u64) -> bool {
+    ///         unimplemented!()
+    ///     }
+    ///     fn has_dirty_pages(&self, _: Handle<FileContent>) -> bool {
+    ///         unimplemented!()
+    ///     }
+    ///     fn destroy_file_content(&self, _: &RegisteredThread, _: Handle<FileContent>) -> Result<(), Errno> {
+    ///         unimplemented!()
+    ///     }
+    /// }
+    /// ```
+    fn release_file_content(&self, thread: &RegisteredThread, fc: Handle<FileContent>);
 }
 
 impl<P: Platform + 'static> FileContentHost for MmManager<P> {
@@ -1000,6 +1041,10 @@ impl FileContentHost for StandaloneFileContentHost {
             let _ = self.pool.release_range(s);
         }
         Ok(())
+    }
+
+    fn release_file_content(&self, thread: &RegisteredThread, fc: Handle<FileContent>) {
+        let _ = self.destroy_file_content(thread, fc);
     }
 }
 
