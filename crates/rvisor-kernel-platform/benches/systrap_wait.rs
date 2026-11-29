@@ -1,4 +1,4 @@
-//! x86-64 `SeccompTrapPlatform` hand-off wait policy benchmark.
+//! Linux (x86-64 and arm64) `SeccompTrapPlatform` hand-off wait policy benchmark.
 //!
 //! Every guest trap is a hand-off from a stub thread to a warden thread and back, and each
 //! side waits for the other. This benchmark compares wait policies in one invocation while
@@ -31,17 +31,26 @@
 //! `cargo bench -p rvisor-kernel-platform --bench systrap_wait [-- --cpus 1,2,4,32] [--sigsys]`
 //! (`--sigsys`: syscall-site patching off, so every `getpid` takes the `SIGSYS` path)
 
-#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+#[cfg(not(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+)))]
 fn main() {
-    eprintln!("systrap_wait benchmark requires Linux x86_64");
+    eprintln!("systrap_wait benchmark requires Linux x86_64 or aarch64");
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 fn main() {
     bench::run();
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 mod bench {
     use std::fs;
     use std::io::Read;
@@ -67,7 +76,7 @@ mod bench {
     mod arch {
         use core::arch::asm;
 
-        use rvisor_kernel_core::SpaceId;
+        use rvisor_kernel_core::{SpaceId, VcpuId};
         use rvisor_kernel_platform::SeccompTrapPlatform;
 
         pub use rvisor_kernel_arch::x86_64::{UserRegs as Regs, X86_64 as A};
@@ -130,6 +139,100 @@ mod bench {
                 ut.patched_exits,
                 ut.patched_exits + ut.sigsys_exits + ut.ud_exits,
             )
+        }
+
+        /// Processes whose tasks run `vcpu` of `space`: the stub (vCPU threads are its threads).
+        pub fn stub_pids(plat: &SeccompTrapPlatform, space: SpaceId, _vcpu: VcpuId) -> Vec<i32> {
+            plat.stub_pid(space).into_iter().collect()
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    mod arch {
+        use core::arch::asm;
+
+        use rvisor_kernel_core::{SpaceId, VcpuId};
+        use rvisor_kernel_platform::SeccompTrapPlatform;
+
+        pub use rvisor_kernel_arch::arm64::{Arm64 as A, Regs};
+
+        pub const SYS_GETRUSAGE: usize = 165;
+        pub const SYS_SCHED_SETAFFINITY: usize = 122;
+        pub const SYS_SCHED_GETAFFINITY: usize = 123;
+        pub const SYS_CLOCK_GETTIME: usize = 113;
+
+        pub fn syscall3(nr: usize, a0: usize, a1: usize, a2: usize) -> isize {
+            let ret: isize;
+            // SAFETY: Callers pass pointers to live local buffers of the size the syscall expects.
+            unsafe {
+                asm!(
+                    "svc #0",
+                    in("x8") nr,
+                    inlateout("x0") a0 as isize => ret,
+                    in("x1") a1,
+                    in("x2") a2,
+                    options(nostack)
+                );
+            }
+            ret
+        }
+
+        fn words(w: &[u32]) -> Vec<u8> {
+            w.iter().flat_map(|w| w.to_le_bytes()).collect()
+        }
+
+        /// `.s: mov w1, compute; .c: subs x1, x1, 1; b.ne .c; mov w2, burst;
+        /// .b: mov x8, 172; svc 0; subs x2, x2, 1; b.ne .b; b .s`
+        pub fn syscall_loop(compute: u32, burst: u32) -> Vec<u8> {
+            let movz = |rd: u32, v: u32| 0x5280_0000 | ((v & 0xffff) << 5) | rd;
+            let movk = |rd: u32, v: u32| 0x72a0_0000 | ((v >> 16) << 5) | rd;
+            words(&[
+                movz(1, compute),
+                movk(1, compute),
+                0xf100_0421,
+                0x54ff_ffe1,
+                movz(2, burst),
+                movk(2, burst),
+                0xd280_1588,
+                0xd400_0001,
+                0xf100_0442,
+                0x54ff_ffa1,
+                0x17ff_fff6,
+            ])
+        }
+
+        /// With `x3` = `x5` = start and `x4` = end (see [`fault_regs`]):
+        /// `.l: strb wzr, [x3]; add x3, x3, 4096; cmp x3, x4; b.lo .l; mov x3, x5;
+        /// mov x8, 172; svc 0; b .l`
+        pub fn fault_loop() -> Vec<u8> {
+            words(&[
+                0x3900_007f,
+                0x9140_0463,
+                0xeb04_007f,
+                0x54ff_ffa3,
+                0xaa05_03e3,
+                0xd280_1588,
+                0xd400_0001,
+                0x17ff_fff9,
+            ])
+        }
+
+        pub fn fault_regs(regs: &mut Regs, start: u64, end: u64) {
+            regs.pt.x[3] = start;
+            regs.pt.x[4] = end;
+            regs.pt.x[5] = start;
+        }
+
+        /// arm64 does not patch syscall sites.
+        pub fn patched_exits(_plat: &SeccompTrapPlatform, _space: SpaceId) -> (u64, u64) {
+            (0, 0)
+        }
+
+        /// Processes whose tasks run `vcpu` of `space`: the stub, and the vCPU thread, which
+        /// is its own thread group.
+        pub fn stub_pids(plat: &SeccompTrapPlatform, space: SpaceId, vcpu: VcpuId) -> Vec<i32> {
+            let vcpu = plat.debug_vcpu_slot(space, vcpu).map(|s| s.tid);
+            plat.stub_pid(space).into_iter().chain(vcpu).collect()
         }
     }
 
@@ -245,16 +348,24 @@ mod bench {
         ((ru[0] + ru[2]) * 1_000_000_000 + (ru[1] + ru[3]) * 1_000) as u64
     }
 
-    /// On-CPU time of every thread of `pid` (`schedstat` field 1, nanoseconds).
-    fn process_cpu_ns(pid: i32) -> u64 {
-        let Ok(dir) = fs::read_dir(format!("/proc/{pid}/task")) else {
-            return 0;
-        };
-        dir.filter_map(|e| {
-            let stat = fs::read_to_string(e.ok()?.path().join("schedstat")).ok()?;
-            stat.split_whitespace().next()?.parse::<u64>().ok()
-        })
-        .sum()
+    /// Every task of the processes `pids`.
+    fn tasks(pids: &[i32]) -> Vec<i32> {
+        pids.iter()
+            .filter_map(|pid| fs::read_dir(format!("/proc/{pid}/task")).ok())
+            .flatten()
+            .filter_map(|e| e.ok()?.file_name().to_str()?.parse().ok())
+            .collect()
+    }
+
+    /// On-CPU time of every task of `pids` (`schedstat` field 1, nanoseconds).
+    fn process_cpu_ns(pids: &[i32]) -> u64 {
+        tasks(pids)
+            .iter()
+            .filter_map(|tid| {
+                let stat = fs::read_to_string(format!("/proc/{tid}/schedstat")).ok()?;
+                stat.split_whitespace().next()?.parse::<u64>().ok()
+            })
+            .sum()
     }
 
     fn loadavg() -> String {
@@ -440,7 +551,6 @@ mod bench {
         )
         .expect("map code");
         let vcpu = plat.new_vcpu(&VcpuConfig::default()).expect("new_vcpu");
-        let stub = plat.stub_pid(space).expect("stub pid");
         let mut regs = A::init_user_regs(CODE_VA, STACK_TOP);
         arch::fault_regs(&mut regs, FAULT_VA, FAULT_VA + FAULT_PAGES * PAGE);
         let block = |n: u64| {
@@ -458,19 +568,16 @@ mod bench {
             block(n);
             if let (1, Some((warden_cpu, stub_cpu))) = (n, split) {
                 pin_to(&[warden_cpu]);
-                for tid in fs::read_dir(format!("/proc/{stub}/task")).expect("stub tasks") {
-                    let tid = tid.expect("stub task").file_name();
-                    pin_tid(
-                        tid.to_str().and_then(|t| t.parse().ok()).expect("tid"),
-                        &[stub_cpu],
-                    );
+                for tid in tasks(&arch::stub_pids(plat, space, vcpu)) {
+                    pin_tid(tid, &[stub_cpu]);
                 }
             }
         }
 
         let mut samples = Vec::with_capacity(1 << 16);
         let warden0 = thread_cpu_ns();
-        let stub0 = process_cpu_ns(stub);
+        let stub = arch::stub_pids(plat, space, vcpu);
+        let stub0 = process_cpu_ns(&stub);
         let begin = Instant::now();
         loop {
             n += 1;
@@ -483,7 +590,7 @@ mod bench {
             block(n);
         }
         let warden_cpu_ns = thread_cpu_ns() - warden0;
-        let stub_cpu_ns = process_cpu_ns(stub) - stub0;
+        let stub_cpu_ns = process_cpu_ns(&stub) - stub0;
         let patched = arch::patched_exits(plat, space);
 
         plat.destroy_vcpu(vcpu).expect("destroy_vcpu");
