@@ -13,7 +13,10 @@ pub use host::{BackingEntry, BackingRegistry, ConsoleSink, PortableHost, RegionK
 #[cfg(target_os = "linux")]
 pub use host::LinuxHost;
 
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
 pub use ptrace::PtracePlatform;
 
 pub use vdso::arm64::{
