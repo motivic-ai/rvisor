@@ -946,7 +946,11 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; fini
   - **1 KiB:** `crc32c-crate` is outside the spread on msgs/s, batch p50 and server CPU in all three runs.
   - **4 KiB (the comparator row):** msgs/s overlaps in all three runs. Batch p50 and server CPU are outside the spread in runs 1 and 3, and overlap in run 2.
   - **64 B:** msgs/s, p50 and CPU are outside the spread in run 2 only. CPU is barely outside in run 3 (151.0 against 151.8 us). Everything else overlaps.
-- **Decision:** not settled. The 4 KiB msgs/s spreads overlap on this shared host, and the row the question is about is the 4 KiB one, so the WAL stays on slice-by-16 for now. The command is to be re-run on a quiet machine, and that run decides. The 1 KiB row is the one consistent result here. The one-batch checksum (1507.5-1830.6 us of slice-by-16 against 150.2-175.5 us at 4 KiB) is the right size to explain the 4 KiB p50 and CPU gaps.
+- **Decision:** not settled; the WAL stays on slice-by-16 for now.
+  - On this host the 1 KiB end-to-end row is ahead for the `crc32c` crate, with disjoint spreads on msgs/s, p50 and CPU in all three runs.
+  - The 4 KiB row, the one the question is about, overlaps on msgs/s.
+  - The production decision waits for two things: a re-run of the command on a quiet machine, and a choice of where the `unsafe` lives (see below).
+  - The one-batch checksum (1507.5-1830.6 us of slice-by-16 against 150.2-175.5 us at 4 KiB) is the right size to explain the 4 KiB p50 and CPU gaps.
 - **Earlier runs:** six runs at load average 100-190 (commits `6d74aecb183bc40ccfd84c00b99fce3ab4af19a2` and `56109b3c917f9e72fb81c73eb0e9777a8d86efd6`, the 4 KiB row only, with server builds swapped by hand) overlapped on every end-to-end metric. They are superseded by this section and their raw output is not reproduced.
 - **Where hardware CRC32C could live (rustc 1.100.0, checked with the compiler):**
   - A safe `#[target_feature(enable = "sse4.2")]` function may call `_mm_crc32_u64` without `unsafe`.
@@ -957,6 +961,12 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; fini
   - No other dependency computes CRC32C (`crc32fast` is CRC-32/IEEE), and no crate on the unsafe allowlist does.
   - So first-party hardware CRC32C needs one `unsafe` call and belongs in an allowlisted crate. The other route is the `crc32c` crate as a reviewed dependency, with its `unsafe` inside it.
 - **Not run:** arm64 and macOS. `crc32c` was type-checked for `aarch64-unknown-linux-musl` here; its build script turned on its arm64 instruction path. `rvisor-infra-data` itself was not built for arm64 here: `ring` needs a cross C compiler that this host lacks.
+- **Not built by CI:** CI builds and tests the default configuration only. `crc-bench` is a short-lived measurement switch: the quiet-machine run will either promote the crate path to the default or delete the feature. Check it by hand with these two commands. Both exited 0 on this host at the commit that added this line:
+  ```sh
+  cargo clippy -p rvisor-infra-data --features crc-bench --all-targets -- -D warnings
+  timeout 900 cargo test -p rvisor-infra-data --features crc-bench
+  ```
+  The test run reported 61 passed and 10 ignored; the 2 ignored beyond the default 8 are the child halves of the cross-implementation test, which runs them itself.
 
 ```text
 === RUN 1 ===
