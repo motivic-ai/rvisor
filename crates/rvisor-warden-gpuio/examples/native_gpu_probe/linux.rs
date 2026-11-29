@@ -27,6 +27,9 @@ report. Exits 0 with a 'no NVIDIA device nodes' line when /dev/nvidiactl is abse
   --rounds N    latency rounds per transport (default 3)
   --iters N     timed calls per round (default 2000)";
 
+const FIONREAD: u64 = 0x541b;
+const SIOCGIFCONF: u64 = 0x8912;
+
 #[derive(Debug, PartialEq)]
 struct Opts {
     self_test: bool,
@@ -122,9 +125,12 @@ fn pipe_hop(broker: &Broker, rounds: usize, iters: usize) -> Result<(), String> 
     let (r, mut w) = std::io::pipe().map_err(|e| e.to_string())?;
     w.write_all(b"x").map_err(|e| e.to_string())?;
     let r = OwnedFd::from(r);
-    let bfd = broker.client.import_fd(r.as_fd()).map_err(|e| e.to_string())?;
+    let bfd = broker
+        .client
+        .import_fd(r.as_fd())
+        .map_err(|e| e.to_string())?;
     let spec = HopSpec {
-        request: libc::FIONREAD as u64,
+        request: FIONREAD,
         arg: vec![0; 4],
         nested: None,
         status_at: None,
@@ -156,7 +162,9 @@ fn rm_hop(abi: &DriverAbi, rounds: usize, iters: usize) -> Result<(), String> {
         c::NV0000_CTRL_CMD_SYSTEM_GET_FEATURES,
         c::NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION_V2,
     ] {
-        let spec = abi.rm_control(cmd).ok_or(format!("control {cmd:#x} not in ABI"))?;
+        let spec = abi
+            .rm_control(cmd)
+            .ok_or(format!("control {cmd:#x} not in ABI"))?;
         let rvisor_warden_gpu::abi::IoctlKind::Simple { size } = spec.kind else {
             return Err(format!("{} is not a flat control", spec.name));
         };
@@ -211,10 +219,7 @@ fn env_report() -> Option<DriverAbi> {
     let abi = match nv::parse_proc_version(&proc_version).ok_or("unparsable driver version") {
         Ok(v) => match nv::resolve_abi(v) {
             Ok((abi, how)) => {
-                println!(
-                    "  abi: driver {v} -> profile {:?} ({how})",
-                    abi.profile()
-                );
+                println!("  abi: driver {v} -> profile {:?} ({how})", abi.profile());
                 Some(abi)
             }
             Err(e) => {
@@ -271,7 +276,9 @@ fn probe_nvidia(opts: &Opts) -> i32 {
         return 1;
     };
     section("q2 broker hop: direct vs rvisor-warden-gpuio broker");
-    probe(&mut failures, "rm hop", || rm_hop(&abi, opts.rounds, opts.iters));
+    probe(&mut failures, "rm hop", || {
+        rm_hop(&abi, opts.rounds, opts.iters)
+    });
 
     section("q3 device-descriptor mmap across processes");
     for vidmem in [false, true] {
@@ -290,12 +297,16 @@ fn probe_nvidia(opts: &Opts) -> i32 {
 
     section("q4 UVM: issuer initializes, second process maps");
     for flags in [0, c::UVM_INIT_FLAGS_MULTI_PROCESS_SHARING_MODE] {
-        probe(&mut failures, &format!("q4 direct flags={flags:#x}"), || {
-            nv::probe_uvm(&mut Direct::default(), flags)
-        });
-        probe(&mut failures, &format!("q4 broker flags={flags:#x}"), || {
-            nv::probe_uvm(&mut spawn_broker()?, flags)
-        });
+        probe(
+            &mut failures,
+            &format!("q4 direct flags={flags:#x}"),
+            || nv::probe_uvm(&mut Direct::default(), flags),
+        );
+        probe(
+            &mut failures,
+            &format!("q4 broker flags={flags:#x}"),
+            || nv::probe_uvm(&mut spawn_broker()?, flags),
+        );
     }
     println!("\nnative_gpu_probe: done, {failures} probe(s) reported errors");
     i32::from(failures > 0)
@@ -310,7 +321,7 @@ fn ifconf(io: &dyn Issuer, fd: i32) -> Result<usize, String> {
         ptr_at: 8,
         buf: &mut buf,
     };
-    io.ioctl(fd, libc::SIOCGIFCONF, &mut arg, Some(nested))
+    io.ioctl(fd, SIOCGIFCONF, &mut arg, Some(nested))
         .map_err(|e| format!("{} SIOCGIFCONF: {e}", io.name()))?;
     let len = i32::from_le_bytes(arg[0..4].try_into().unwrap()) as usize;
     if len == 0 || buf[0] == 0 {
@@ -329,7 +340,11 @@ fn expect(failures: &mut usize, what: &str, ok: bool) {
 fn self_test_static(f: &mut usize) {
     section("self-test: arguments, ABI selection, encodings");
     let a = |v: &[&str]| parse_args(&v.iter().map(|s| s.to_string()).collect::<Vec<_>>());
-    expect(f, "default args", a(&[]).is_ok_and(|o| o.rounds == 3 && o.iters == 2000));
+    expect(
+        f,
+        "default args",
+        a(&[]).is_ok_and(|o| o.rounds == 3 && o.iters == 2000),
+    );
     expect(
         f,
         "--rounds/--iters",
@@ -366,7 +381,10 @@ fn self_test_static(f: &mut usize) {
         ("575.51.03", None),
     ] {
         let got = v(ver);
-        println!("    resolve_abi({ver}) -> {:?}", got.as_ref().map(|(a, h)| (a.profile(), h)));
+        println!(
+            "    resolve_abi({ver}) -> {:?}",
+            got.as_ref().map(|(a, h)| (a.profile(), h))
+        );
         let ok = match want {
             Some(w) => got.is_ok_and(|(_, h)| h.contains(w)),
             None => got.is_err(),
@@ -374,7 +392,10 @@ fn self_test_static(f: &mut usize) {
         expect(f, &format!("ABI policy for {ver}"), ok);
     }
     let size = |ver: &str, cmd: u32| {
-        v(ver).ok().and_then(|(abi, _)| abi.rm_control(cmd)).map(|s| s.kind)
+        v(ver)
+            .ok()
+            .and_then(|(abi, _)| abi.rm_control(cmd))
+            .map(|s| s.kind)
     };
     use rvisor_warden_gpu::abi::IoctlKind::Simple;
     expect(
@@ -421,7 +442,11 @@ fn self_test_live(f: &mut usize, opts: &Opts) -> Result<(), String> {
     let u = ifconf(&broker, bfd);
     broker.use_uds = false;
     println!("    interfaces: direct={d:?} broker_shm={b:?} broker_uds={u:?}");
-    expect(f, "nested-pointer ioctl agrees on all paths", d.is_ok() && d == b && d == u);
+    expect(
+        f,
+        "nested-pointer ioctl agrees on all paths",
+        d.is_ok() && d == b && d == u,
+    );
 
     section("self-test: broker hop vs harmless host fd (q2 machinery)");
     let hop = pipe_hop(&broker, opts.rounds, opts.iters);
@@ -449,7 +474,9 @@ fn self_test_live(f: &mut usize, opts: &Opts) -> Result<(), String> {
         "broker: second process maps exported fd, broker maps it too",
         shared.second.contains("mmap=ok") && shared.issuer_mapped,
     );
-    let bad = broker.client.export_fd(rvisor_warden_gpuio::BrokerFd(u32::MAX));
+    let bad = broker
+        .client
+        .export_fd(rvisor_warden_gpuio::BrokerFd(u32::MAX));
     expect(
         f,
         "broker: export of an unknown fd fails",

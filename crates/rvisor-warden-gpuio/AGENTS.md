@@ -41,6 +41,12 @@ To keep `cargo xtask check` (`cargo check --workspace --all-targets` and `cargo 
     non-Linux stub exits `1`).
   - `examples/dxg_bench` — live `/dev/dxg` direct vs. broker benchmark (`examples/dxg_bench/linux.rs`;
     non-Linux stub exits `1`).
+  - `examples/native_gpu_probe` — native NVIDIA confirmation probe (broker hop on a real RM control,
+    cross-process device-fd `mmap`, UVM process binding; `--self-test` runs without a GPU). It
+    reads NVIDIA struct layouts from `rvisor-warden-gpu::abi` through a Linux-only
+    dev-dependency; that dev-dependency cycle (`rvisor-warden-gpu` depends on this crate) is
+    intended and only affects examples and tests. Driven by
+    `crates/rvisor-warden-gpu/tools/native_gpu_probe.sh`; see that crate's `BENCHMARKS.md`.
 
 ## Commands
 
@@ -53,4 +59,8 @@ cargo xtask test rvisor-warden-gpuio
 
 # Cross-process IPC transport benchmark (Linux, see BENCHMARKS.md):
 cargo run --release -p rvisor-warden-gpuio --example ipc_bench
+
+# Native NVIDIA probe self-test (no GPU needed) and the full probe report:
+cargo run --release -p rvisor-warden-gpuio --example native_gpu_probe -- --self-test
+crates/rvisor-warden-gpu/tools/native_gpu_probe.sh --self-test
 ```

@@ -195,7 +195,11 @@ pub fn rm_control(
         buf: params,
     };
     call(io, &op, ctl, req, &mut b, Some(nested))?;
-    let st = u32::from_le_bytes(b[NVOS54_STATUS_AT..NVOS54_STATUS_AT + 4].try_into().unwrap());
+    let st = u32::from_le_bytes(
+        b[NVOS54_STATUS_AT..NVOS54_STATUS_AT + 4]
+            .try_into()
+            .unwrap(),
+    );
     check(&op, st)
 }
 
@@ -209,7 +213,12 @@ fn rm_free_client(io: &dyn Issuer, ctl: i32, root: u32) -> Result<(), String> {
     .to_bytes();
     let req = nv_iowr(c::NV_ESC_RM_FREE, s::Nvos00Parameters::SIZE);
     call(io, "RM_FREE", ctl, req, &mut b, None)?;
-    check("RM_FREE", s::Nvos00Parameters::from_bytes(&b).map_err(|e| e.to_string())?.status)
+    check(
+        "RM_FREE",
+        s::Nvos00Parameters::from_bytes(&b)
+            .map_err(|e| e.to_string())?
+            .status,
+    )
 }
 
 pub fn root_client(io: &dyn Issuer, ctl: i32) -> Result<u32, String> {
@@ -235,10 +244,13 @@ pub fn card_info(io: &dyn Issuer, ctl: i32) -> Result<Vec<s::NvIoctlCardInfo>, S
     let mut b = vec![0u8; n * s::NvIoctlCardInfo::SIZE];
     let req = nv_iowr(c::NV_ESC_CARD_INFO, b.len());
     call(io, "CARD_INFO", ctl, req, &mut b, None)?;
-    b.chunks_exact(s::NvIoctlCardInfo::SIZE)
+    let cards = b
+        .as_chunks::<{ s::NvIoctlCardInfo::SIZE }>()
+        .0
+        .iter()
         .map(|chunk| s::NvIoctlCardInfo::from_bytes(chunk).map_err(|e| e.to_string()))
-        .filter(|r| r.as_ref().map_or(true, |ci| ci.valid != 0))
-        .collect()
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(cards.into_iter().filter(|ci| ci.valid != 0).collect())
 }
 
 fn register_fd(io: &dyn Issuer, dev: i32, ctl: i32) -> Result<(), String> {
@@ -262,7 +274,9 @@ pub fn open_session(io: &mut dyn Issuer, abi: &DriverAbi) -> Result<Session, Str
     let card = cards.first().ok_or("CARD_INFO: no valid GPU")?;
     let minor = card.minor_number;
     let dev_path = format!("/dev/nvidia{minor}");
-    let dev = io.open(&dev_path).map_err(|e| format!("open {dev_path}: {e}"))?;
+    let dev = io
+        .open(&dev_path)
+        .map_err(|e| format!("open {dev_path}: {e}"))?;
     register_fd(io, dev, ctl)?;
     let cmd = c::NV0000_CTRL_CMD_GPU_GET_ID_INFO_V2;
     let mut id = vec![0u8; control_size(abi, cmd)?];
@@ -387,9 +401,15 @@ fn uvm_call(io: &dyn Issuer, op: &str, fd: i32, cmd: u32, b: &mut [u8]) -> Resul
 }
 
 fn uvm_initialize(io: &dyn Issuer, fd: i32, flags: u64) -> String {
-    let mut b = s::UvmInitializeParams { flags, rm_status: 0 }.to_bytes();
+    let mut b = s::UvmInitializeParams {
+        flags,
+        rm_status: 0,
+    }
+    .to_bytes();
     match uvm_call(io, "UVM_INITIALIZE", fd, c::UVM_INITIALIZE, &mut b) {
-        Ok(()) => status_name(s::UvmInitializeParams::from_bytes(&b).map_or(u32::MAX, |p| p.rm_status)),
+        Ok(()) => {
+            status_name(s::UvmInitializeParams::from_bytes(&b).map_or(u32::MAX, |p| p.rm_status))
+        }
         Err(e) => e,
     }
 }
@@ -401,7 +421,9 @@ fn uvm_mm_initialize(io: &dyn Issuer, mm_fd: i32, uvm_fd: i32) -> String {
     }
     .to_bytes();
     match uvm_call(io, "UVM_MM_INITIALIZE", mm_fd, c::UVM_MM_INITIALIZE, &mut b) {
-        Ok(()) => status_name(s::UvmMmInitializeParams::from_bytes(&b).map_or(u32::MAX, |p| p.rm_status)),
+        Ok(()) => {
+            status_name(s::UvmMmInitializeParams::from_bytes(&b).map_or(u32::MAX, |p| p.rm_status))
+        }
         Err(e) => e,
     }
 }
@@ -413,10 +435,16 @@ pub fn uvm_validate(io: &dyn Issuer, fd: i32, base: u64, length: u64) -> String 
         rm_status: 0,
     }
     .to_bytes();
-    match uvm_call(io, "UVM_VALIDATE_VA_RANGE", fd, c::UVM_VALIDATE_VA_RANGE, &mut b) {
-        Ok(()) => {
-            status_name(s::UvmValidateVaRangeParams::from_bytes(&b).map_or(u32::MAX, |p| p.rm_status))
-        }
+    match uvm_call(
+        io,
+        "UVM_VALIDATE_VA_RANGE",
+        fd,
+        c::UVM_VALIDATE_VA_RANGE,
+        &mut b,
+    ) {
+        Ok(()) => status_name(
+            s::UvmValidateVaRangeParams::from_bytes(&b).map_or(u32::MAX, |p| p.rm_status),
+        ),
         Err(e) => e,
     }
 }
