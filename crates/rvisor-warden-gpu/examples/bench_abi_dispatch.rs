@@ -93,8 +93,41 @@ struct HashMapAbi {
 }
 
 impl HashMapAbi {
-    /// Simulates parent-to-child sparse version-tree materialization (like gVisor `version.go`).
-    fn resolve(version: DriverVersion) -> Self {
+    /// Fair single-pass materialization from the resolved profile's tables.
+    fn resolve_single_pass(version: DriverVersion) -> Self {
+        let abi = DriverAbi::for_version(version, false).expect("known version");
+        let fe = abi.all_frontend_ioctls();
+        let ctrl = abi.all_rm_controls();
+        let alloc = abi.all_rm_allocs();
+        let uvm_slice = abi.all_uvm_ioctls();
+
+        let mut frontend = HashMap::with_capacity(fe.len());
+        for &spec in fe {
+            frontend.insert(spec.nr, spec);
+        }
+        let mut rm_control = HashMap::with_capacity(ctrl.len());
+        for &spec in ctrl {
+            rm_control.insert(spec.cmd, spec);
+        }
+        let mut rm_alloc = HashMap::with_capacity(alloc.len());
+        for &spec in alloc {
+            rm_alloc.insert(spec.class_id.raw(), spec);
+        }
+        let mut uvm = HashMap::with_capacity(uvm_slice.len());
+        for &spec in uvm_slice {
+            uvm.insert(spec.cmd, spec);
+        }
+
+        Self {
+            frontend,
+            rm_control,
+            rm_alloc,
+            uvm,
+        }
+    }
+
+    /// Simulates parent-to-child sparse version-tree replay (6 ancestry hops for R620).
+    fn resolve_ancestry_replay(version: DriverVersion) -> Self {
         let mut chain = DriverAbi::version_ancestry(version).expect("known version");
         chain.reverse(); // root -> target
 
@@ -215,7 +248,7 @@ fn main() {
     let target_ver = DriverVersion::new(620, 70, 10);
     let abi = DriverAbi::for_version(target_ver, false).expect("R620 supported");
     let bin = BinarySearchAbi::from_abi(abi);
-    let map = HashMapAbi::resolve(target_ver);
+    let map = HashMapAbi::resolve_single_pass(target_ver);
 
     println!("=== rvisor-warden-gpu ABI Dispatch Benchmark (target: {target_ver}) ===");
     println!(
@@ -281,18 +314,27 @@ fn main() {
         acc
     });
     let map_res_iters = 2_000;
-    let (m_hashmap, _, _) = bench_ns_per_op(map_res_iters, 9, || {
+    let (m_hashmap_single, _, _) = bench_ns_per_op(map_res_iters, 9, || {
         let mut acc = 0u64;
         for _ in 0..map_res_iters {
-            let h = HashMapAbi::resolve(black_box(target_ver));
+            let h = HashMapAbi::resolve_single_pass(black_box(target_ver));
             acc = acc.wrapping_add(h.rm_control.len() as u64);
         }
         acc
     });
-    println!("  Design A (generated match)    : {m_static:8.2} ns/resolve");
-    println!("  Design B (sorted slice bsearch): {m_bsearch:8.2} ns/resolve");
-    println!("  Design C (HashMap tree replay): {m_hashmap:8.2} ns/resolve");
-    println!("  Design D (StaticIndex .rodata): {m_static:8.2} ns/resolve");
+    let (m_hashmap_replay, _, _) = bench_ns_per_op(map_res_iters, 9, || {
+        let mut acc = 0u64;
+        for _ in 0..map_res_iters {
+            let h = HashMapAbi::resolve_ancestry_replay(black_box(target_ver));
+            acc = acc.wrapping_add(h.rm_control.len() as u64);
+        }
+        acc
+    });
+    println!("  Design A (generated match)         : {m_static:8.2} ns/resolve");
+    println!("  Design B (sorted slice bsearch)    : {m_bsearch:8.2} ns/resolve");
+    println!("  Design C (HashMap single-pass)     : {m_hashmap_single:8.2} ns/resolve");
+    println!("  Design C (HashMap 6-hop replay)    : {m_hashmap_replay:8.2} ns/resolve");
+    println!("  Design D (StaticIndex .rodata)     : {m_static:8.2} ns/resolve");
 
     // Realistic shuffled 4096-entry traces (prevents branch-predictor memorization)
     let mut rng = XorShift64(0xCAFE_BABE_DEAD_BEEF);

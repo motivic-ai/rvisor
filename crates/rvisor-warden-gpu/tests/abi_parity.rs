@@ -24,6 +24,10 @@ use std::process::Command;
 
 use rvisor_warden_gpu::abi::constants::*;
 use rvisor_warden_gpu::abi::structs::*;
+use rvisor_warden_gpu::abi::versions::{
+    bench_lookup_frontend_match_latest, bench_lookup_rm_alloc_match_latest,
+    bench_lookup_rm_control_match_latest, bench_lookup_uvm_match_latest,
+};
 use rvisor_warden_gpu::abi::{
     AbiError, ClassId, DriverAbi, DriverCapabilities, DriverSupportStatus, DriverVersion,
     HandlerKind, IoctlKind, MAX_IOCTL_PAYLOAD_SIZE, NvHandle, NvP64, NvUuid,
@@ -490,8 +494,94 @@ fn parity_direct_offset_of_drifted_structs() {
 }
 
 // ---------------------------------------------------------------------------
-// 2. Command Number & Table Parity across all 6 Supported Releases
+// 2. Command Number, Caps, HandlerKind & Table Parity across all 6 Releases
 // ---------------------------------------------------------------------------
+
+fn parse_caps_expr(expr: &str) -> DriverCapabilities {
+    let mut caps = DriverCapabilities::NONE;
+    for part in expr.split('|') {
+        caps |= match part.trim() {
+            "COMPUTE" => DriverCapabilities::COMPUTE,
+            "UTILITY" => DriverCapabilities::UTILITY,
+            "GRAPHICS" => DriverCapabilities::GRAPHICS,
+            "VIDEO" => DriverCapabilities::VIDEO,
+            "PROFILING" => DriverCapabilities::PROFILING,
+            "FABRIC_IMEX" => DriverCapabilities::FABRIC_IMEX,
+            "MIG" => DriverCapabilities::MIG,
+            "RDMA" => DriverCapabilities::RDMA,
+            "ALL" => DriverCapabilities::ALL,
+            other => panic!("unexpected capability token `{other}` in snapshot"),
+        };
+    }
+    caps
+}
+
+fn parse_handler_kind(name: &str) -> HandlerKind {
+    match name {
+        "FrontendBytes" => HandlerKind::FrontendBytes,
+        "FrontendXfer" => HandlerKind::FrontendXfer,
+        "FrontendRegisterFd" => HandlerKind::FrontendRegisterFd,
+        "FrontendHasFd" => HandlerKind::FrontendHasFd,
+        "FrontendExportDmaBuf" => HandlerKind::FrontendExportDmaBuf,
+        "FrontendNumaInfo" => HandlerKind::FrontendNumaInfo,
+        "RmAlloc" => HandlerKind::RmAlloc,
+        "RmAllocMemory" => HandlerKind::RmAllocMemory,
+        "RmAllocContextDma2" => HandlerKind::RmAllocContextDma2,
+        "RmFree" => HandlerKind::RmFree,
+        "RmControl" => HandlerKind::RmControl,
+        "RmDupObject" => HandlerKind::RmDupObject,
+        "RmIdleChannels" => HandlerKind::RmIdleChannels,
+        "RmVidHeapControl" => HandlerKind::RmVidHeapControl,
+        "RmMapMemory" => HandlerKind::RmMapMemory,
+        "RmUnmapMemory" => HandlerKind::RmUnmapMemory,
+        "RmUpdateDeviceMappingInfo" => HandlerKind::RmUpdateDeviceMappingInfo,
+        "RmGetEventData" => HandlerKind::RmGetEventData,
+        "RmAllocRootClient" => HandlerKind::RmAllocRootClient,
+        "RmAllocDevice" => HandlerKind::RmAllocDevice,
+        "RmAllocSubdevice" => HandlerKind::RmAllocSubdevice,
+        "RmAllocMemoryParams" => HandlerKind::RmAllocMemoryParams,
+        "RmAllocEventOsEvent" => HandlerKind::RmAllocEventOsEvent,
+        "RmAllocEventBuffer" => HandlerKind::RmAllocEventBuffer,
+        "RmAllocChannelGpfifo" => HandlerKind::RmAllocChannelGpfifo,
+        "RmAllocChannelGroup" => HandlerKind::RmAllocChannelGroup,
+        "RmAllocContextShare" => HandlerKind::RmAllocContextShare,
+        "RmAllocVaspace" => HandlerKind::RmAllocVaspace,
+        "RmAllocImexSession" => HandlerKind::RmAllocImexSession,
+        "RmAllocMulticastFabric" => HandlerKind::RmAllocMulticastFabric,
+        "RmAllocMigPartition" => HandlerKind::RmAllocMigPartition,
+        "RmAllocMigExecPartition" => HandlerKind::RmAllocMigExecPartition,
+        "RmControlHasEmbeddedPtr" => HandlerKind::RmControlHasEmbeddedPtr,
+        "RmControlHasInfoList" => HandlerKind::RmControlHasInfoList,
+        "RmControlHasFrontendFd" => HandlerKind::RmControlHasFrontendFd,
+        "RmControlGetBuildVersion" => HandlerKind::RmControlGetBuildVersion,
+        "RmControlGetP2pCaps" => HandlerKind::RmControlGetP2pCaps,
+        "RmControlFifoDisableChannels" => HandlerKind::RmControlFifoDisableChannels,
+        "RmControlExecRegOps" => HandlerKind::RmControlExecRegOps,
+        "RmControlMemacctGetLimits" => HandlerKind::RmControlMemacctGetLimits,
+        "UvmInitialize" => HandlerKind::UvmInitialize,
+        "UvmNoParams" => HandlerKind::UvmNoParams,
+        "UvmHasFrontendFd" => HandlerKind::UvmHasFrontendFd,
+        "UvmMmInitialize" => HandlerKind::UvmMmInitialize,
+        other => panic!("unexpected handler `{other}` in snapshot"),
+    }
+}
+
+fn assert_kind_matches_snapshot(actual: IoctlKind, item: &Json) {
+    if item.get("kind").as_str() == "Simple" {
+        assert_eq!(
+            actual,
+            IoctlKind::Simple {
+                size: item.get("size").as_u64() as u32
+            }
+        );
+    } else {
+        let hname = item
+            .get("handler")
+            .as_opt_str()
+            .expect("Custom command must record handler name");
+        assert_eq!(actual, IoctlKind::Custom(parse_handler_kind(hname)));
+    }
+}
 
 #[test]
 fn parity_all_command_numbers_and_tables_match_clang_snapshot() {
@@ -523,16 +613,11 @@ fn parity_all_command_numbers_and_tables_match_clang_snapshot() {
             assert_eq!(spec.name, item.get("name").as_str());
             assert_eq!(spec.struct_name, item.get("struct_name").as_opt_str());
             assert_eq!(spec.max_payload, item.get("max_payload").as_u64() as u32);
-            if item.get("kind").as_str() == "Simple" {
-                assert_eq!(
-                    spec.kind,
-                    IoctlKind::Simple {
-                        size: item.get("size").as_u64() as u32
-                    }
-                );
-            } else {
-                assert!(matches!(spec.kind, IoctlKind::Custom(_)));
-            }
+            assert_eq!(
+                spec.required_caps,
+                parse_caps_expr(item.get("caps").as_str())
+            );
+            assert_kind_matches_snapshot(spec.kind, item);
         }
 
         // RM allocation classes
@@ -547,16 +632,11 @@ fn parity_all_command_numbers_and_tables_match_clang_snapshot() {
             assert_eq!(spec.name, item.get("name").as_str());
             assert_eq!(spec.struct_name, item.get("struct_name").as_opt_str());
             assert_eq!(spec.max_payload, item.get("max_payload").as_u64() as u32);
-            if item.get("kind").as_str() == "Simple" {
-                assert_eq!(
-                    spec.kind,
-                    IoctlKind::Simple {
-                        size: item.get("size").as_u64() as u32
-                    }
-                );
-            } else {
-                assert!(matches!(spec.kind, IoctlKind::Custom(_)));
-            }
+            assert_eq!(
+                spec.required_caps,
+                parse_caps_expr(item.get("caps").as_str())
+            );
+            assert_kind_matches_snapshot(spec.kind, item);
         }
 
         // RM control commands
@@ -571,16 +651,11 @@ fn parity_all_command_numbers_and_tables_match_clang_snapshot() {
             assert_eq!(spec.name, item.get("name").as_str());
             assert_eq!(spec.struct_name, item.get("struct_name").as_opt_str());
             assert_eq!(spec.max_payload, item.get("max_payload").as_u64() as u32);
-            if item.get("kind").as_str() == "Simple" {
-                assert_eq!(
-                    spec.kind,
-                    IoctlKind::Simple {
-                        size: item.get("size").as_u64() as u32
-                    }
-                );
-            } else {
-                assert!(matches!(spec.kind, IoctlKind::Custom(_)));
-            }
+            assert_eq!(
+                spec.required_caps,
+                parse_caps_expr(item.get("caps").as_str())
+            );
+            assert_kind_matches_snapshot(spec.kind, item);
         }
 
         // UVM ioctls
@@ -595,16 +670,11 @@ fn parity_all_command_numbers_and_tables_match_clang_snapshot() {
             assert_eq!(spec.name, item.get("name").as_str());
             assert_eq!(spec.struct_name, item.get("struct_name").as_opt_str());
             assert_eq!(spec.max_payload, item.get("max_payload").as_u64() as u32);
-            if item.get("kind").as_str() == "Simple" {
-                assert_eq!(
-                    spec.kind,
-                    IoctlKind::Simple {
-                        size: item.get("size").as_u64() as u32
-                    }
-                );
-            } else {
-                assert!(matches!(spec.kind, IoctlKind::Custom(_)));
-            }
+            assert_eq!(
+                spec.required_caps,
+                parse_caps_expr(item.get("caps").as_str())
+            );
+            assert_kind_matches_snapshot(spec.kind, item);
         }
     }
 
@@ -682,6 +752,14 @@ fn audit_simple_ioctls_contain_no_pointers_or_fds() {
                     assert!(
                         !audit.get("has_fd_field").as_bool(),
                         "[{tag}] Simple command `{name}` ({sname}) contains *fd field!"
+                    );
+                    assert!(
+                        !audit.get("has_flexible_array").as_bool(),
+                        "[{tag}] Simple command `{name}` ({sname}) contains flexible array!"
+                    );
+                    assert!(
+                        !audit.get("has_unresolved_record").as_bool(),
+                        "[{tag}] Simple command `{name}` ({sname}) contains unresolved record!"
                     );
                     assert!(
                         audit.get("is_simple_safe").as_bool(),
@@ -1201,6 +1279,130 @@ fn payload_cap_1mib_and_unbounded_debug_controls_denied() {
             ),
             Err(AbiError::PayloadTooLarge { size, max, .. }) if size == one_gib && max <= MAX_IOCTL_PAYLOAD_SIZE
         ));
+
+        // NV_ESC_CARD_INFO takes up to NV_MAX_DEVICES (32) * sizeof(nv_ioctl_card_info_t) (72) = 2304 bytes
+        let expected_card_info_max = NV_MAX_DEVICES * (NvIoctlCardInfo::SIZE as u32);
+        assert_eq!(expected_card_info_max, 2304);
+        let card_spec = abi
+            .check_frontend_ioctl(
+                NV_ESC_CARD_INFO,
+                DriverCapabilities::DEFAULT,
+                expected_card_info_max,
+            )
+            .expect("NV_ESC_CARD_INFO must accept 32 * 72 = 2304 bytes");
+        assert_eq!(card_spec.max_payload, 2304);
+        assert!(matches!(
+            abi.check_frontend_ioctl(
+                NV_ESC_CARD_INFO,
+                DriverCapabilities::DEFAULT,
+                expected_card_info_max + 1,
+            ),
+            Err(AbiError::PayloadTooLarge {
+                size: 2305,
+                max: 2304,
+                ..
+            })
+        ));
+
+        // NV_ESC_ATTACH_GPUS_TO_FD takes up to NV_MAX_DEVICES (32) * 4 = 128 bytes
+        let expected_attach_max = NV_MAX_DEVICES * 4;
+        assert_eq!(expected_attach_max, 128);
+        assert!(
+            abi.check_frontend_ioctl(
+                NV_ESC_ATTACH_GPUS_TO_FD,
+                DriverCapabilities::DEFAULT,
+                expected_attach_max,
+            )
+            .is_ok()
+        );
+        assert!(matches!(
+            abi.check_frontend_ioctl(
+                NV_ESC_ATTACH_GPUS_TO_FD,
+                DriverCapabilities::DEFAULT,
+                expected_attach_max + 1,
+            ),
+            Err(AbiError::PayloadTooLarge {
+                size: 129,
+                max: 128,
+                ..
+            })
+        ));
+    }
+}
+
+#[test]
+fn static_index_dispatch_matches_match_reference_and_handles_misses() {
+    // 1. Verify miss paths across all 6 supported versions and all 4 lookup tables
+    for &ver in DriverAbi::supported_versions() {
+        let abi = DriverAbi::for_version(ver, false).unwrap();
+        assert!(abi.frontend_ioctl(0).is_none());
+        assert!(abi.frontend_ioctl(u32::MAX).is_none());
+        assert!(abi.frontend_ioctl(0xDEAD_BEEF).is_none());
+
+        // NV01_ROOT has ClassId 0; u32::MAX and 0xDEAD_BEEF must miss
+        assert_eq!(abi.rm_alloc(ClassId::new(0)).unwrap().name, "NV01_ROOT");
+        assert!(abi.rm_alloc(ClassId::new(u32::MAX)).is_none());
+        assert!(abi.rm_alloc(ClassId::new(0xDEAD_BEEF)).is_none());
+
+        assert!(abi.rm_control(0).is_none());
+        assert!(abi.rm_control(u32::MAX).is_none());
+        assert!(abi.rm_control(0xDEAD_BEEF).is_none());
+
+        assert!(abi.uvm_ioctl(0).is_none());
+        assert!(abi.uvm_ioctl(u32::MAX).is_none());
+        assert!(abi.uvm_ioctl(0xDEAD_BEEF).is_none());
+    }
+
+    // 2. Verify exact agreement between R620 DriverAbi (StaticIndex) and bench_lookup_*_match_latest
+    let abi_620 = DriverAbi::for_version(DriverVersion::new(620, 70, 10), false).unwrap();
+
+    for spec in abi_620.all_frontend_ioctls() {
+        for probe in [spec.nr, spec.nr.wrapping_sub(1), spec.nr.wrapping_add(1)] {
+            assert_eq!(
+                abi_620.frontend_ioctl(probe),
+                bench_lookup_frontend_match_latest(probe)
+            );
+        }
+    }
+    for spec in abi_620.all_rm_allocs() {
+        let k = spec.class_id.raw();
+        for probe in [k, k.wrapping_sub(1), k.wrapping_add(1)] {
+            assert_eq!(
+                abi_620.rm_alloc(ClassId::new(probe)),
+                bench_lookup_rm_alloc_match_latest(probe)
+            );
+        }
+    }
+    for spec in abi_620.all_rm_controls() {
+        for probe in [spec.cmd, spec.cmd.wrapping_sub(1), spec.cmd.wrapping_add(1)] {
+            assert_eq!(
+                abi_620.rm_control(probe),
+                bench_lookup_rm_control_match_latest(probe)
+            );
+        }
+    }
+    for spec in abi_620.all_uvm_ioctls() {
+        for probe in [spec.cmd, spec.cmd.wrapping_sub(1), spec.cmd.wrapping_add(1)] {
+            assert_eq!(
+                abi_620.uvm_ioctl(probe),
+                bench_lookup_uvm_match_latest(probe)
+            );
+        }
+    }
+    for miss in [0u32, 1, 0xFFFF, 0x2080_FFFF, 0xDEAD_BEEF, u32::MAX] {
+        assert_eq!(
+            abi_620.frontend_ioctl(miss),
+            bench_lookup_frontend_match_latest(miss)
+        );
+        assert_eq!(
+            abi_620.rm_alloc(ClassId::new(miss)),
+            bench_lookup_rm_alloc_match_latest(miss)
+        );
+        assert_eq!(
+            abi_620.rm_control(miss),
+            bench_lookup_rm_control_match_latest(miss)
+        );
+        assert_eq!(abi_620.uvm_ioctl(miss), bench_lookup_uvm_match_latest(miss));
     }
 }
 

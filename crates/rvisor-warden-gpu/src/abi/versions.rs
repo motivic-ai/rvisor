@@ -25,20 +25,22 @@ pub enum AbiProfile {
 
 /// Compact compile-time open-addressed index table in `.rodata`.
 ///
-/// Each slot stores `(key, spec_index)` with `u16::MAX` as the empty sentinel.
+/// Crate-private so external callers cannot construct unchecked indices with
+/// invalid `mask`, `shift`, or saturated `slots`. Each slot stores `(key, spec_index)`
+/// with `u16::MAX` as the empty sentinel (guaranteed >= 50% empty slots by codegen).
 /// Selected as the production dispatch engine after benchmarking against
 /// generated `match`, sorted-slice binary search, and `HashMap` (see `ABI_BENCHMARKS.md`).
 #[derive(Debug, Clone, Copy)]
-pub struct StaticIndex {
-    pub mult: u32,
-    pub shift: u32,
-    pub mask: usize,
-    pub slots: &'static [(u32, u16)],
+pub(crate) struct StaticIndex {
+    pub(crate) mult: u32,
+    pub(crate) shift: u32,
+    pub(crate) mask: usize,
+    pub(crate) slots: &'static [(u32, u16)],
 }
 
 impl StaticIndex {
     #[inline]
-    pub const fn lookup<T>(&self, table: &'static [T], key: u32) -> Option<&'static T> {
+    pub(crate) const fn lookup<T>(&self, table: &'static [T], key: u32) -> Option<&'static T> {
         let mut slot = (key.wrapping_mul(self.mult) >> self.shift) as usize;
         loop {
             let (stored_key, idx) = self.slots[slot];
@@ -53,17 +55,17 @@ impl StaticIndex {
     }
 }
 
-/// Bundle of static spec slices and `.rodata` hash indices for one extracted ABI profile.
+/// Crate-private bundle of static spec slices and `.rodata` hash indices for one profile.
 #[derive(Debug, Clone, Copy)]
-pub struct ProfileTables {
-    pub frontend: &'static [IoctlSpec],
-    pub frontend_idx: StaticIndex,
-    pub rm_alloc: &'static [RmAllocSpec],
-    pub rm_alloc_idx: StaticIndex,
-    pub rm_control: &'static [RmControlSpec],
-    pub rm_control_idx: StaticIndex,
-    pub uvm: &'static [UvmIoctlSpec],
-    pub uvm_idx: StaticIndex,
+pub(crate) struct ProfileTables {
+    pub(crate) frontend: &'static [IoctlSpec],
+    pub(crate) frontend_idx: StaticIndex,
+    pub(crate) rm_alloc: &'static [RmAllocSpec],
+    pub(crate) rm_alloc_idx: StaticIndex,
+    pub(crate) rm_control: &'static [RmControlSpec],
+    pub(crate) rm_control_idx: StaticIndex,
+    pub(crate) uvm: &'static [UvmIoctlSpec],
+    pub(crate) uvm_idx: StaticIndex,
 }
 
 /// Node in the sparse NVIDIA driver version inheritance tree.
@@ -266,7 +268,7 @@ pub const FRONTEND_R550: &[IoctlSpec] = &[
         struct_name: Some("nv_ioctl_card_info_t"),
         kind: IoctlKind::Custom(HandlerKind::FrontendBytes),
         required_caps: DriverCapabilities::COMPUTE.union(DriverCapabilities::UTILITY),
-        max_payload: 2048,
+        max_payload: 2304,
     },
     IoctlSpec {
         nr: 0xc9,
@@ -3213,7 +3215,7 @@ pub const FRONTEND_R570: &[IoctlSpec] = &[
         struct_name: Some("nv_ioctl_card_info_t"),
         kind: IoctlKind::Custom(HandlerKind::FrontendBytes),
         required_caps: DriverCapabilities::COMPUTE.union(DriverCapabilities::UTILITY),
-        max_payload: 2048,
+        max_payload: 2304,
     },
     IoctlSpec {
         nr: 0xc9,
@@ -6400,7 +6402,7 @@ pub const FRONTEND_R580: &[IoctlSpec] = &[
         struct_name: Some("nv_ioctl_card_info_t"),
         kind: IoctlKind::Custom(HandlerKind::FrontendBytes),
         required_caps: DriverCapabilities::COMPUTE.union(DriverCapabilities::UTILITY),
-        max_payload: 2048,
+        max_payload: 2304,
     },
     IoctlSpec {
         nr: 0xc9,
@@ -9613,7 +9615,7 @@ pub const FRONTEND_R595: &[IoctlSpec] = &[
         struct_name: Some("nv_ioctl_card_info_t"),
         kind: IoctlKind::Custom(HandlerKind::FrontendBytes),
         required_caps: DriverCapabilities::COMPUTE.union(DriverCapabilities::UTILITY),
-        max_payload: 2048,
+        max_payload: 2304,
     },
     IoctlSpec {
         nr: 0xc9,
@@ -12842,7 +12844,7 @@ pub const FRONTEND_R615: &[IoctlSpec] = &[
         struct_name: Some("nv_ioctl_card_info_t"),
         kind: IoctlKind::Custom(HandlerKind::FrontendBytes),
         required_caps: DriverCapabilities::COMPUTE.union(DriverCapabilities::UTILITY),
-        max_payload: 2048,
+        max_payload: 2304,
     },
     IoctlSpec {
         nr: 0xc9,
@@ -16063,7 +16065,7 @@ pub const FRONTEND_R620: &[IoctlSpec] = &[
         struct_name: Some("nv_ioctl_card_info_t"),
         kind: IoctlKind::Custom(HandlerKind::FrontendBytes),
         required_caps: DriverCapabilities::COMPUTE.union(DriverCapabilities::UTILITY),
-        max_payload: 2048,
+        max_payload: 2304,
     },
     IoctlSpec {
         nr: 0xc9,
@@ -19155,9 +19157,9 @@ const TABLES_R620: ProfileTables = ProfileTables {
     uvm_idx: UVM_IDX_R620,
 };
 
-/// Returns the static spec tables and `.rodata` hash indices for `profile`.
+/// Returns the crate-private static spec tables and `.rodata` hash indices for `profile`.
 #[inline]
-pub const fn profile_tables(profile: AbiProfile) -> &'static ProfileTables {
+pub(crate) const fn profile_tables(profile: AbiProfile) -> &'static ProfileTables {
     match profile {
         AbiProfile::R550 => &TABLES_R550,
         AbiProfile::R570 => &TABLES_R570,

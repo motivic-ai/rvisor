@@ -16,6 +16,9 @@ Usage:
 
   # Verify against a local checkout directory (containing <tag>/ subdirectories):
   python3 crates/rvisor-warden-gpu/tools/extract_nvidia_abi.py --verify --headers-dir /path/to/headers
+
+  # Run Clang AST fail-closed audit self-tests on synthetic edge-case C structs:
+  python3 crates/rvisor-warden-gpu/tools/extract_nvidia_abi.py --self-test
 """
 
 from __future__ import annotations
@@ -26,7 +29,6 @@ import glob
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -92,6 +94,9 @@ class CommandDef:
     kind: str  # "Simple" or HandlerKind variant name
     caps: str  # Rust DriverCapabilities expression (e.g. "COMPUTE | UTILITY")
     max_payload: Optional[int] = None  # Explicit byte cap (<= 1 MiB); None -> sizeof(struct)
+    # Dynamic array cap: (count_const_name, elem_size_override).
+    # When elem_size_override is None, multiplies `all_consts[count_const_name] * sizeof(struct)`.
+    max_payload_multiplier: Optional[Tuple[str, Optional[int]]] = None
     struct_aliases: Tuple[str, ...] = ()  # Alternate C struct names across versions (e.g. BSP->NVDEC)
     min_major: Optional[int] = None
     max_major: Optional[int] = None
@@ -104,13 +109,25 @@ class CommandDef:
 COMP_UTIL = "COMPUTE | UTILITY"
 
 FRONTEND_COMMANDS: List[CommandDef] = [
-    CommandDef("NV_ESC_CARD_INFO", "nv_ioctl_card_info_t", "FrontendBytes", COMP_UTIL, max_payload=32 * 64),
+    CommandDef(
+        "NV_ESC_CARD_INFO",
+        "nv_ioctl_card_info_t",
+        "FrontendBytes",
+        COMP_UTIL,
+        max_payload_multiplier=("NV_MAX_DEVICES", None),
+    ),
     CommandDef("NV_ESC_REGISTER_FD", "nv_ioctl_register_fd_t", "FrontendRegisterFd", COMP_UTIL),
     CommandDef("NV_ESC_ALLOC_OS_EVENT", "nv_ioctl_alloc_os_event_t", "FrontendHasFd", COMP_UTIL),
     CommandDef("NV_ESC_FREE_OS_EVENT", "nv_ioctl_free_os_event_t", "FrontendHasFd", COMP_UTIL),
     CommandDef("NV_ESC_CHECK_VERSION_STR", "nv_ioctl_rm_api_version_t", "Simple", COMP_UTIL),
     CommandDef("NV_ESC_IOCTL_XFER_CMD", "nv_ioctl_xfer_t", "FrontendXfer", "ALL"),
-    CommandDef("NV_ESC_ATTACH_GPUS_TO_FD", None, "FrontendBytes", COMP_UTIL, max_payload=32 * 4),
+    CommandDef(
+        "NV_ESC_ATTACH_GPUS_TO_FD",
+        None,
+        "FrontendBytes",
+        COMP_UTIL,
+        max_payload_multiplier=("NV_MAX_DEVICES", 4),
+    ),
     CommandDef("NV_ESC_SYS_PARAMS", "nv_ioctl_sys_params_t", "Simple", COMP_UTIL),
     CommandDef("NV_ESC_NUMA_INFO", None, "FrontendNumaInfo", COMP_UTIL, max_payload=4096),
     CommandDef("NV_ESC_EXPORT_TO_DMABUF_FD", "nv_ioctl_export_to_dma_buf_fd_t", "FrontendExportDmaBuf", "RDMA"),
@@ -898,8 +915,8 @@ class AstIndex:
     def audit_record_recursive(
         self, rec: Dict[str, Any], prefix: str = "", visited: Optional[Set[str]] = None
     ) -> Dict[str, Any]:
-        """Recursively audits every field (including nested structs, arrays, and unions)
-        for NvP64, raw C pointers, and `*fd` field names."""
+        """Recursively audits every field and nested inline RecordDecl (fail-closed)
+        for NvP64, raw C pointers, `*fd` field names, flexible arrays, and unresolved records."""
         if visited is None:
             visited = set()
         rid = rec["id"]
@@ -908,14 +925,35 @@ class AstIndex:
                 "has_nvp64": False,
                 "has_pointer": False,
                 "has_fd_field": False,
+                "has_flexible_array": False,
+                "has_unresolved_record": False,
                 "flagged_fields": [],
+                "is_simple_safe": True,
             }
         visited = visited | {rid}
 
         has_nvp64 = False
         has_pointer = False
         has_fd_field = False
+        has_flexible_array = False
+        has_unresolved_record = False
         flagged: List[Dict[str, str]] = []
+
+        direct_inline_recs: List[Dict[str, Any]] = [
+            self.records_by_id[ch["id"]]
+            for ch in rec.get("inner", [])
+            if ch.get("kind") == "RecordDecl" and ch["id"] in self.records_by_id
+        ]
+        audited_inline_ids: Set[str] = set()
+
+        def merge_sub(sub: Dict[str, Any]) -> None:
+            nonlocal has_nvp64, has_pointer, has_fd_field, has_flexible_array, has_unresolved_record
+            has_nvp64 = has_nvp64 or sub["has_nvp64"]
+            has_pointer = has_pointer or sub["has_pointer"]
+            has_fd_field = has_fd_field or sub["has_fd_field"]
+            has_flexible_array = has_flexible_array or sub["has_flexible_array"]
+            has_unresolved_record = has_unresolved_record or sub["has_unresolved_record"]
+            flagged.extend(sub["flagged_fields"])
 
         for ch in rec.get("inner", []):
             if ch.get("kind") != "FieldDecl":
@@ -941,23 +979,80 @@ class AstIndex:
                 has_fd_field = True
                 flagged.append({"field": fpath, "reason": "fd_name", "c_type": sanitize_clang_type(qt)})
 
-            # 4. Recurse into nested structs AND unions (skipping NvProcessorUuid / opaque leaf scalars)
+            # 4. Check flexible / incomplete array member (`[]`) — fail closed for Simple ioctls
+            if re.search(r"\[\s*\]", qt) or re.search(r"\[\s*\]", dqt):
+                has_flexible_array = True
+                flagged.append(
+                    {"field": fpath, "reason": "flexible_array", "c_type": sanitize_clang_type(qt)}
+                )
+
+            # 5. Recurse into nested structs AND unions (skipping verified leaf scalars/UUIDs)
             base_qt = strip_qualifiers_and_arrays(qt)
+            base_dqt = strip_qualifiers_and_arrays(dqt)
             if base_qt not in ("NvProcessorUuid", "NvHandle", "NvP64"):
                 sub_rec = self.resolve_field_record(ch, rec)
                 if sub_rec is not None:
-                    sub = self.audit_record_recursive(sub_rec, fpath, visited)
-                    has_nvp64 = has_nvp64 or sub["has_nvp64"]
-                    has_pointer = has_pointer or sub["has_pointer"]
-                    has_fd_field = has_fd_field or sub["has_fd_field"]
-                    flagged.extend(sub["flagged_fields"])
+                    audited_inline_ids.add(sub_rec["id"])
+                    merge_sub(self.audit_record_recursive(sub_rec, fpath, visited))
+                else:
+                    canon_base = self.resolve_typedef_canonical(base_dqt)
+                    is_unnamed_ref = any(
+                        tok in s
+                        for s in (base_qt, base_dqt, canon_base)
+                        for tok in ("unnamed", "anonymous")
+                    )
+                    is_record_ref = any(
+                        s.startswith(("struct ", "union "))
+                        for s in (base_qt, base_dqt, canon_base)
+                    )
+                    # Fail closed if a record field could not be resolved.
+                    # For inline unnamed structs/unions declared directly inside `rec`,
+                    # the unconditional direct_inline_recs pass below audits them; if no
+                    # direct inline RecordDecl exists in `rec`, fail closed as unresolved.
+                    if is_unnamed_ref:
+                        if not direct_inline_recs:
+                            has_unresolved_record = True
+                            flagged.append(
+                                {
+                                    "field": fpath,
+                                    "reason": "unresolved_record",
+                                    "c_type": sanitize_clang_type(qt),
+                                }
+                            )
+                    elif is_record_ref:
+                        has_unresolved_record = True
+                        flagged.append(
+                            {
+                                "field": fpath,
+                                "reason": "unresolved_record",
+                                "c_type": sanitize_clang_type(qt),
+                            }
+                        )
+
+        # 6. Unconditionally recurse into every direct RecordDecl child of `rec`
+        # so macro-expanded (e.g. NV_DECLARE_ALIGNED(struct { ... } f, 8)) and
+        # same-line unnamed inline structs/unions can never be skipped.
+        for idx_r, sub_rec in enumerate(direct_inline_recs):
+            if sub_rec["id"] in audited_inline_ids:
+                continue
+            inline_label = sub_rec.get("name") or f"<inline_{idx_r}>"
+            sub_prefix = f"{prefix}.{inline_label}" if prefix else inline_label
+            merge_sub(self.audit_record_recursive(sub_rec, sub_prefix, visited))
 
         return {
             "has_nvp64": has_nvp64,
             "has_pointer": has_pointer,
             "has_fd_field": has_fd_field,
+            "has_flexible_array": has_flexible_array,
+            "has_unresolved_record": has_unresolved_record,
             "flagged_fields": flagged,
-            "is_simple_safe": not (has_nvp64 or has_pointer or has_fd_field),
+            "is_simple_safe": not (
+                has_nvp64
+                or has_pointer
+                or has_fd_field
+                or has_flexible_array
+                or has_unresolved_record
+            ),
         }
 
 
@@ -973,10 +1068,10 @@ def sanitize_clang_type(qual_type: str) -> str:
 
 
 def strip_qualifiers_and_arrays(qual_type: str) -> str:
-    """Strips const/volatile and trailing [N] array dimensions to get the base type name."""
+    """Strips const/volatile and trailing [N] or [] array dimensions to get the base type name."""
     s = qual_type.strip()
     while True:
-        s2 = re.sub(r"\s*\[\d+\]\s*$", "", s).strip()
+        s2 = re.sub(r"\s*\[\d*\]\s*$", "", s).strip()
         if s2 == s:
             break
         s = s2
@@ -1221,7 +1316,10 @@ def extract_domain(
                     continue
                 fname = ch.get("name")
                 if not fname:
-                    continue
+                    raise RuntimeError(
+                        f"Unnamed FieldDecl encountered in codegen struct `{sname}` "
+                        f"(type={ch.get('type', {}).get('qualType')!r})"
+                    )
                 fk = f"{sk}_F{fi}"
                 field_key_map[fk] = (sname, fname, None)
                 eval_lines.append(f"  __OFF_{fk} = __builtin_offsetof({c_type_expr}, {fname}),")
@@ -1234,9 +1332,13 @@ def extract_domain(
                     if sub_rec is not None and sub_rec.get("tagUsed") == "struct":
                         sfi = 0
                         for sch in sub_rec.get("inner", []):
-                            if sch.get("kind") != "FieldDecl" or not sch.get("name"):
+                            if sch.get("kind") != "FieldDecl":
                                 continue
-                            sfname = sch["name"]
+                            sfname = sch.get("name")
+                            if not sfname:
+                                raise RuntimeError(
+                                    f"Unnamed subfield encountered in inline struct `{sname}.{fname}`"
+                                )
                             sfk = f"{fk}_SUB{sfi}"
                             field_key_map[sfk] = (sname, fname, sfname)
                             eval_lines.append(
@@ -1259,14 +1361,14 @@ def extract_domain(
         eval_ast = run_clang_ast_json(eval_src, include_args, tgt, ast_filter="__rvisor_eval")
         evals_by_target[tgt] = extract_eval_enum(eval_ast, "__rvisor_eval")
 
-    # Verify x86_64 and aarch64 agree on every extracted value!
+    # Verify x86_64 and aarch64 agree on every extracted value (symmetric key union)!
     base_eval = evals_by_target[TARGET_TRIPLES[0]]
-    arch_diffs: Dict[str, Dict[str, int]] = {}
+    arch_diffs: Dict[str, Dict[str, Optional[int]]] = {}
     for tgt in TARGET_TRIPLES[1:]:
         other = evals_by_target[tgt]
-        for k, v in base_eval.items():
-            if other.get(k) != v:
-                arch_diffs[k] = {TARGET_TRIPLES[0]: v, tgt: other.get(k)}
+        for k in sorted(set(base_eval) | set(other)):
+            if base_eval.get(k) != other.get(k):
+                arch_diffs[k] = {TARGET_TRIPLES[0]: base_eval.get(k), tgt: other.get(k)}
 
     # Assemble constants
     constants: Dict[str, int] = {}
@@ -1301,7 +1403,9 @@ def extract_domain(
                     continue
                 fname = ch.get("name")
                 if not fname:
-                    continue
+                    raise RuntimeError(
+                        f"Unnamed FieldDecl encountered in codegen struct `{sname}`"
+                    )
                 fk = f"{sk}_F{fi}"
                 type_obj = ch.get("type", {})
                 qt = type_obj.get("qualType", "")
@@ -1338,9 +1442,13 @@ def extract_domain(
                             subfields = []
                             sfi = 0
                             for sch in sub_rec.get("inner", []):
-                                if sch.get("kind") != "FieldDecl" or not sch.get("name"):
+                                if sch.get("kind") != "FieldDecl":
                                     continue
-                                sfname = sch["name"]
+                                sfname = sch.get("name")
+                                if not sfname:
+                                    raise RuntimeError(
+                                        f"Unnamed subfield encountered in inline struct `{sname}.{fname}`"
+                                    )
                                 sfk = f"{fk}_SUB{sfi}"
                                 stobj = sch.get("type", {})
                                 sqt = stobj.get("qualType", "")
@@ -1451,7 +1559,7 @@ def extract_tag(tag: str, checkout: Path) -> Dict[str, Any]:
 
             struct_size = all_structs[struct_name]["size"] if struct_name else 0
 
-            # HARD AUDIT GATE 1: Simple-ioctl pointer / FD audit
+            # HARD AUDIT GATE 1: Simple-ioctl pointer / FD / flexible-array / unresolved-record audit
             if cmd.kind == "Simple":
                 if struct_name is not None:
                     audit = all_structs[struct_name]["audit"]
@@ -1460,9 +1568,24 @@ def extract_tag(tag: str, checkout: Path) -> Dict[str, Any]:
                             f"SIMPLE-IOCTL AUDIT FAILURE [{tag}] {cmd.name} -> {struct_name}: "
                             f"classified as Simple but contains disallowed fields: {audit['flagged_fields']}"
                         )
-                max_payload = cmd.max_payload if cmd.max_payload is not None else struct_size
+
+            # Resolve max_payload dynamically when max_payload_multiplier is specified
+            if cmd.max_payload_multiplier is not None:
+                count_const, elem_override = cmd.max_payload_multiplier
+                if count_const not in all_consts:
+                    raise RuntimeError(
+                        f"[{tag}] Command {cmd.name} requires constant `{count_const}` for max_payload"
+                    )
+                elem_size = elem_override if elem_override is not None else struct_size
+                if elem_size <= 0:
+                    raise RuntimeError(
+                        f"[{tag}] Command {cmd.name} resolved non-positive element size {elem_size}"
+                    )
+                max_payload = all_consts[count_const] * elem_size
+            elif cmd.max_payload is not None:
+                max_payload = cmd.max_payload
             else:
-                max_payload = cmd.max_payload if cmd.max_payload is not None else struct_size
+                max_payload = struct_size
 
             # HARD AUDIT GATE 2: 1 MiB max payload cap
             if max_payload > MAX_IOCTL_PAYLOAD_SIZE or struct_size > MAX_IOCTL_PAYLOAD_SIZE:
@@ -1526,12 +1649,22 @@ def extract_tag(tag: str, checkout: Path) -> Dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
-def layout_signature(sdef: Dict[str, Any]) -> str:
-    """Deterministic structural signature of a codegen struct for drift grouping."""
+def layout_signature(
+    sdef: Dict[str, Any],
+    structs_by_name: Optional[Dict[str, Any]] = None,
+    visited: Optional[Set[str]] = None,
+) -> str:
+    """Deterministic recursive structural signature of a codegen struct for drift grouping."""
     if not sdef.get("codegen"):
         return json.dumps({"size": sdef["size"], "align": sdef["align"]}, sort_keys=True)
+    if visited is None:
+        visited = set()
     sig_fields = []
     for f in sdef.get("fields", []):
+        ref = f.get("record_ref")
+        nested_sig: Optional[str] = None
+        if ref and structs_by_name and ref in structs_by_name and ref not in visited:
+            nested_sig = layout_signature(structs_by_name[ref], structs_by_name, visited | {ref})
         sf = {
             "name": f["name"],
             "offset": f["offset"],
@@ -1541,7 +1674,8 @@ def layout_signature(sdef: Dict[str, Any]) -> str:
             "base_c_type": f["base_c_type"],
             "base_canonical_type": f["base_canonical_type"],
             "is_union": f.get("is_union", False),
-            "record_ref": f.get("record_ref"),
+            "record_ref": ref,
+            "nested_sig": nested_sig,
             "inline_fields": f.get("inline_fields"),
         }
         sig_fields.append(sf)
@@ -1566,12 +1700,13 @@ def compute_drift_report(tags: List[str], extracted: Dict[str, Dict[str, Any]]) 
         variants: Dict[str, List[str]] = {}
         by_tag: Dict[str, Any] = {}
         for t in tags:
-            sdef = extracted[t]["structs"].get(sname)
+            tag_structs = extracted[t]["structs"]
+            sdef = tag_structs.get(sname)
             if sdef is None:
                 by_tag[t] = None
                 variants.setdefault("ABSENT", []).append(t)
             else:
-                sig = layout_signature(sdef)
+                sig = layout_signature(sdef, tag_structs, {sname})
                 by_tag[t] = {"size": sdef["size"], "align": sdef["align"]}
                 variants.setdefault(sig, []).append(t)
         if len(variants) > 1:
@@ -1698,10 +1833,11 @@ class StructEmitter:
             distinct: List[Tuple[str, str, Dict[str, Any]]] = []
             seen: Dict[str, str] = {}
             for t in self.tags:
-                sdef = self.extracted[t]["structs"].get(cname)
+                tag_structs = self.extracted[t]["structs"]
+                sdef = tag_structs.get(cname)
                 if sdef is None:
                     continue
-                sig = layout_signature(sdef)
+                sig = layout_signature(sdef, tag_structs, {cname})
                 if sig not in seen:
                     seen[sig] = t
                     distinct.append((sig, t, sdef))
@@ -1716,9 +1852,10 @@ class StructEmitter:
                 self.variant_name_map[(cname, sig)] = rname
 
             for t in self.tags:
-                sdef = self.extracted[t]["structs"].get(cname)
+                tag_structs = self.extracted[t]["structs"]
+                sdef = tag_structs.get(cname)
                 if sdef is not None:
-                    sig = layout_signature(sdef)
+                    sig = layout_signature(sdef, tag_structs, {cname})
                     self.tag_variant_map[(cname, t)] = self.variant_name_map[(cname, sig)]
 
         # Topological order: emit nested struct dependencies before parents
@@ -1726,7 +1863,7 @@ class StructEmitter:
         visited: Set[str] = set()
 
         def visit(cname: str, first_tag: str, sdef: Dict[str, Any]) -> None:
-            sig = layout_signature(sdef)
+            sig = layout_signature(sdef, self.extracted[first_tag]["structs"], {cname})
             rname = self.variant_name_map[(cname, sig)]
             if rname in visited or rname in visiting:
                 return
@@ -1737,10 +1874,18 @@ class StructEmitter:
                     ref_sdef = self.extracted[first_tag]["structs"].get(ref)
                     if ref_sdef and ref_sdef.get("codegen"):
                         # Find first_tag of that exact variant
-                        ref_sig = layout_signature(ref_sdef)
+                        ref_sig = layout_signature(
+                            ref_sdef, self.extracted[first_tag]["structs"], {ref}
+                        )
                         for tt in self.tags:
                             cand = self.extracted[tt]["structs"].get(ref)
-                            if cand and layout_signature(cand) == ref_sig:
+                            if (
+                                cand
+                                and layout_signature(
+                                    cand, self.extracted[tt]["structs"], {ref}
+                                )
+                                == ref_sig
+                            ):
                                 visit(ref, tt, cand)
                                 break
             visiting.remove(rname)
@@ -1750,10 +1895,11 @@ class StructEmitter:
         for cname in all_codegen:
             seen_sigs: Set[str] = set()
             for t in self.tags:
-                sdef = self.extracted[t]["structs"].get(cname)
+                tag_structs = self.extracted[t]["structs"]
+                sdef = tag_structs.get(cname)
                 if sdef is None:
                     continue
-                sig = layout_signature(sdef)
+                sig = layout_signature(sdef, tag_structs, {cname})
                 if sig not in seen_sigs:
                     seen_sigs.add(sig)
                     visit(cname, t, sdef)
@@ -2308,25 +2454,27 @@ def gen_versions_rs(tags: List[str], extracted: Dict[str, Dict[str, Any]]) -> st
         lines.append(f"    {pname},")
     lines.extend(["}", ""])
 
-    # StaticIndex definition (100% safe, zero-heap, const-constructed in .rodata)
+    # StaticIndex definition (crate-private; DriverAbi is the sole safe public facade)
     lines.extend(
         [
             "/// Compact compile-time open-addressed index table in `.rodata`.",
             "///",
-            "/// Each slot stores `(key, spec_index)` with `u16::MAX` as the empty sentinel.",
+            "/// Crate-private so external callers cannot construct unchecked indices with",
+            "/// invalid `mask`, `shift`, or saturated `slots`. Each slot stores `(key, spec_index)`",
+            "/// with `u16::MAX` as the empty sentinel (guaranteed >= 50% empty slots by codegen).",
             "/// Selected as the production dispatch engine after benchmarking against",
             "/// generated `match`, sorted-slice binary search, and `HashMap` (see `ABI_BENCHMARKS.md`).",
             "#[derive(Debug, Clone, Copy)]",
-            "pub struct StaticIndex {",
-            "    pub mult: u32,",
-            "    pub shift: u32,",
-            "    pub mask: usize,",
-            "    pub slots: &'static [(u32, u16)],",
+            "pub(crate) struct StaticIndex {",
+            "    pub(crate) mult: u32,",
+            "    pub(crate) shift: u32,",
+            "    pub(crate) mask: usize,",
+            "    pub(crate) slots: &'static [(u32, u16)],",
             "}",
             "",
             "impl StaticIndex {",
             "    #[inline]",
-            "    pub const fn lookup<T>(&self, table: &'static [T], key: u32) -> Option<&'static T> {",
+            "    pub(crate) const fn lookup<T>(&self, table: &'static [T], key: u32) -> Option<&'static T> {",
             "        let mut slot = (key.wrapping_mul(self.mult) >> self.shift) as usize;",
             "        loop {",
             "            let (stored_key, idx) = self.slots[slot];",
@@ -2341,17 +2489,17 @@ def gen_versions_rs(tags: List[str], extracted: Dict[str, Dict[str, Any]]) -> st
             "    }",
             "}",
             "",
-            "/// Bundle of static spec slices and `.rodata` hash indices for one extracted ABI profile.",
+            "/// Crate-private bundle of static spec slices and `.rodata` hash indices for one profile.",
             "#[derive(Debug, Clone, Copy)]",
-            "pub struct ProfileTables {",
-            "    pub frontend: &'static [IoctlSpec],",
-            "    pub frontend_idx: StaticIndex,",
-            "    pub rm_alloc: &'static [RmAllocSpec],",
-            "    pub rm_alloc_idx: StaticIndex,",
-            "    pub rm_control: &'static [RmControlSpec],",
-            "    pub rm_control_idx: StaticIndex,",
-            "    pub uvm: &'static [UvmIoctlSpec],",
-            "    pub uvm_idx: StaticIndex,",
+            "pub(crate) struct ProfileTables {",
+            "    pub(crate) frontend: &'static [IoctlSpec],",
+            "    pub(crate) frontend_idx: StaticIndex,",
+            "    pub(crate) rm_alloc: &'static [RmAllocSpec],",
+            "    pub(crate) rm_alloc_idx: StaticIndex,",
+            "    pub(crate) rm_control: &'static [RmControlSpec],",
+            "    pub(crate) rm_control_idx: StaticIndex,",
+            "    pub(crate) uvm: &'static [UvmIoctlSpec],",
+            "    pub(crate) uvm_idx: StaticIndex,",
             "}",
             "",
         ]
@@ -2478,9 +2626,9 @@ def gen_versions_rs(tags: List[str], extracted: Dict[str, Dict[str, Any]]) -> st
             ]
         )
 
-    lines.append("/// Returns the static spec tables and `.rodata` hash indices for `profile`.")
+    lines.append("/// Returns the crate-private static spec tables and `.rodata` hash indices for `profile`.")
     lines.append("#[inline]")
-    lines.append("pub const fn profile_tables(profile: AbiProfile) -> &'static ProfileTables {")
+    lines.append("pub(crate) const fn profile_tables(profile: AbiProfile) -> &'static ProfileTables {")
     lines.append("    match profile {")
     for t in tags:
         pname = profile_names[t]
@@ -2572,6 +2720,92 @@ def run_extraction(
     return snapshot, extracted
 
 
+def run_audit_self_test() -> int:
+    """Runs Clang AST fail-closed audit self-tests against synthetic edge-case C structs."""
+    synthetic_c = r"""
+typedef unsigned int uint32_t;
+typedef unsigned long long uint64_t;
+typedef uint64_t NvP64;
+#define NV_DECLARE_ALIGNED(TYPE_VAR, ALIGN) TYPE_VAR __attribute__((aligned(ALIGN)))
+
+/* 1. Macro-expanded unnamed struct containing NvP64 */
+typedef struct {
+    uint32_t flags;
+    NV_DECLARE_ALIGNED(struct { uint32_t tag; NvP64 userPtr; } inner, 8);
+} MacroUnnamedNvP64;
+
+/* 2. Same-line unnamed inline structs where the second contains a *fd field */
+typedef struct {
+    struct { uint32_t a; } first; struct { int secretFd; } second;
+} SameLineUnnamedFd;
+
+/* 3. Flexible array of NvP64 */
+typedef struct {
+    uint32_t count;
+    NvP64 items[];
+} FlexArrayNvP64;
+
+/* 4. Flexible array of plain scalars (still non-simple!) */
+typedef struct {
+    uint32_t count;
+    uint32_t entries[];
+} FlexArrayScalar;
+
+/* 5. Raw C pointer hidden inside a nested unnamed union */
+typedef struct {
+    uint32_t kind;
+    union {
+        uint64_t val;
+        void *rawPtr;
+    } payload;
+} NestedUnionRawPtr;
+
+/* 6. Clean value-only struct with multiple same-line unnamed sub-structs */
+typedef struct {
+    struct { uint32_t x; } a; struct { uint64_t y; } b;
+    uint32_t status;
+} CleanSameLineSimple;
+"""
+    ast = run_clang_ast_json(synthetic_c, [], "x86_64-unknown-linux-gnu")
+    idx = AstIndex(ast)
+
+    def audit(name: str) -> Dict[str, Any]:
+        rec = idx.resolve_record_by_name(name)
+        assert rec is not None, f"synthetic struct {name} not resolved"
+        return idx.audit_record_recursive(rec)
+
+    a1 = audit("MacroUnnamedNvP64")
+    assert not a1["is_simple_safe"] and a1["has_nvp64"], f"MacroUnnamedNvP64 missed: {a1}"
+
+    a2 = audit("SameLineUnnamedFd")
+    assert not a2["is_simple_safe"] and a2["has_fd_field"], f"SameLineUnnamedFd missed: {a2}"
+
+    a3 = audit("FlexArrayNvP64")
+    assert (
+        not a3["is_simple_safe"] and a3["has_flexible_array"] and a3["has_nvp64"]
+    ), f"FlexArrayNvP64 missed: {a3}"
+
+    a4 = audit("FlexArrayScalar")
+    assert (
+        not a4["is_simple_safe"] and a4["has_flexible_array"]
+    ), f"FlexArrayScalar missed: {a4}"
+
+    a5 = audit("NestedUnionRawPtr")
+    assert (
+        not a5["is_simple_safe"] and a5["has_pointer"]
+    ), f"NestedUnionRawPtr missed: {a5}"
+
+    a6 = audit("CleanSameLineSimple")
+    assert a6["is_simple_safe"], f"CleanSameLineSimple falsely flagged: {a6}"
+
+    print(
+        "SELF-TEST PASSED: Clang AST fail-closed audit caught MacroUnnamedNvP64, "
+        "SameLineUnnamedFd, FlexArrayNvP64, FlexArrayScalar, NestedUnionRawPtr "
+        "and accepted CleanSameLineSimple."
+    )
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group(required=True)
@@ -2584,6 +2818,11 @@ def main() -> int:
         "--verify",
         action="store_true",
         help="Re-extract from NVIDIA headers and assert byte-for-byte parity with committed files",
+    )
+    mode.add_argument(
+        "--self-test",
+        action="store_true",
+        help="Run Clang AST fail-closed audit self-tests on synthetic C edge cases",
     )
     parser.add_argument(
         "--headers-dir",
@@ -2604,6 +2843,9 @@ def main() -> int:
         help="Output directory for generated ABI files (default: crates/rvisor-warden-gpu/src/abi)",
     )
     args = parser.parse_args()
+
+    if args.self_test:
+        return run_audit_self_test()
 
     script_dir = Path(__file__).resolve().parent
     out_dir = args.out_dir or (script_dir.parent / "src" / "abi")
