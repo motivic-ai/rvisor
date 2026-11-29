@@ -1576,7 +1576,10 @@ pub(crate) fn probe_runsc_version(runsc_bin: &Path) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-fn run_cmd_capture(mut cmd: Command, timeout: Duration) -> Result<(String, Duration), String> {
+pub(crate) fn run_cmd_capture(
+    mut cmd: Command,
+    timeout: Duration,
+) -> Result<(String, Duration), String> {
     use std::io::Read;
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
