@@ -4,6 +4,385 @@ Recorded per Issue #51 and root `AGENTS.md` to document reproducible latency/thr
 
 ---
 
+## Arm64 guest CPU features: what the `AT_HWCAP` bits are worth, and the cost of turning guest pointer authentication off
+
+Why: an arm64 guest was shown `AT_HWCAP = AT_HWCAP2 = 0`, and its pointer-authentication signatures used the stub process's keys. `docs/designs/arm64-cpu-baseline.md` has the policy these numbers fed.
+
+Machine: Apple M3 Pro (11 cores, 18 GiB), Linux 6.12.54 arm64 in Docker Desktop (`rvisor-dev:arm64`, 11 vCPUs, 7.7 GiB, no SVE, PAC present with FPAC per `ID_AA64ISAR1_EL1.API = 4`). `rustc 1.100.0`, `--release`; guest built by the bench with Debian GCC 12.2.0 `-O2 -static`, glibc 2.36. The Mac was **not idle**: other agents' builds held its load average at 15 to 23 during both runs, and one other `rvisor-dev` container was running during the `cpu_features` run. Every alternative below was measured in the same invocation, interleaved.
+
+### `cpu_features`: the routine each bit selects, natively and under the warden
+
+Command (at `b1ab740`; the two warden binaries are builds of `c468eec` (main: `AT_HWCAP = 0`) and of branch `arm64-cpu-measure` at `b99f4a8` (the same plus the warden setting `AT_HWCAP` / `AT_HWCAP2` from `host_cpu_features().guest_view()`), `RVISOR_PLATFORM` unset, so `SeccompTrapPlatform`):
+
+```sh
+mkdir -p target/pacbench
+git checkout c468eec && cargo build --release -p rvisor-warden && cp target/release/rvisor-warden target/pacbench/rvisor-warden-main
+git checkout b99f4a8 && cargo build --release -p rvisor-warden && cp target/release/rvisor-warden target/pacbench/rvisor-warden-guestview
+git checkout b1ab740 && RVISOR_WARDEN_BIN=target/pacbench/rvisor-warden-main:target/pacbench/rvisor-warden-guestview \
+  cargo bench -p rvisor-kernel-platform --bench cpu_features
+```
+
+Each row runs both routines whatever auxv says; "selected" is the one this process's auxv picks (libgcc's outline atomics for `atomic_fetch_add`, the usual `getauxval` dispatch for CRC32C and SHA-256). Five interleaved runs, median and min-max:
+
+| row | with the bit | without | native selects | rvisor today (`AT_HWCAP = 0`) | rvisor with the guest view |
+|---|---|---|---|---|---|
+| `atomic_fetch_add` (one thread) | 2.24 ns/op (2.19-2.32) LSE | 4.51 ns/op (4.13-5.31) LL/SC | LSE | LL/SC | LSE |
+| CRC32C, 64 KiB | 0.123 ns/B (0.112-0.146) | 2.917 ns/B (2.595-4.409) | `crc32cx` | table | `crc32cx` |
+| SHA-256, 64 KiB | 0.590 ns/B (0.480-0.706) | 7.683 ns/B (7.081-8.007) | `sha256h` | C | `sha256h` |
+| glibc `memcpy`, 64 KiB | 0.014 ns/B (0.014-0.024) native, 0.017 today, 0.018 guest view | | one routine | same | same |
+
+(The "with"/"without" columns are the native column. Under either warden the medians of each routine are within a few percent of native, since none of them traps, for example SHA-256 with the bit 0.572 ns/B today and 0.521 ns/B with the guest view; single runs under load have outliers, such as 1.083 ns/B for CRC32C and 37.3 ns/B for C SHA-256, visible in the raw output. Since this run the bench passes `-moutline-atomics` explicitly (GCC 12's default, so the same code) and chains the CRC seed across repetitions.)
+
+Decided: show the guest the state-free bits (`hwcap::GUEST`, `hwcap2::GUEST` in `rvisor-kernel-arch`). Today a stock guest runs CRC32C 24x, SHA-256 13x and uncontended atomics 2x slower than the hardware allows, purely because it is told the hardware lacks them. glibc's `memcpy` does not move: its aarch64 selector keys on the CPU's MIDR (read only with `HWCAP_CPUID`) and SVE, newer releases also on MOPS, none of which the guest view shows (from glibc's source, not run). What hiding SVE costs glibc on an SVE host was not measured here (this CPU has no SVE).
+
+Raw output:
+
+```text
+=== run 1: native ===
+auxv AT_HWCAP=0xefb3ffff (atomics 1, crc32 1, sha2 1, sve 0); hardware lse 1 crc 1 sha2 1
+row               selected   with-bit      without-bit
+atomic_fetch_add  lse           2.24 ns/op     4.13 ns/op
+crc32c 64KiB      crc32cx      0.125 ns/B     3.159 ns/B   same
+sha256 64KiB      sha256h      0.601 ns/B     7.692 ns/B   same
+memcpy 64KiB      glibc        0.014 ns/B   (one routine, chosen by glibc)
+=== run 1: /work/target/pacbench/rvisor-warden-main --run ===
+auxv AT_HWCAP=0 (atomics 0, crc32 0, sha2 0, sve 0); hardware lse 1 crc 1 sha2 1
+row               selected   with-bit      without-bit
+atomic_fetch_add  ll/sc         2.26 ns/op     3.95 ns/op
+crc32c 64KiB      table        1.083 ns/B     8.217 ns/B   same
+sha256 64KiB      c            0.585 ns/B    10.165 ns/B   same
+memcpy 64KiB      glibc        0.017 ns/B   (one routine, chosen by glibc)
+=== run 1: /work/target/pacbench/rvisor-warden-guestview --run ===
+auxv AT_HWCAP=0xfb3f7ff (atomics 1, crc32 1, sha2 1, sve 0); hardware lse 1 crc 1 sha2 1
+row               selected   with-bit      without-bit
+atomic_fetch_add  lse           2.16 ns/op     4.75 ns/op
+crc32c 64KiB      crc32cx      0.124 ns/B     2.685 ns/B   same
+sha256 64KiB      sha256h      0.521 ns/B     9.023 ns/B   same
+memcpy 64KiB      glibc        0.018 ns/B   (one routine, chosen by glibc)
+=== run 2: native ===
+auxv AT_HWCAP=0xefb3ffff (atomics 1, crc32 1, sha2 1, sve 0); hardware lse 1 crc 1 sha2 1
+row               selected   with-bit      without-bit
+atomic_fetch_add  lse           2.22 ns/op     4.25 ns/op
+crc32c 64KiB      crc32cx      0.112 ns/B     2.759 ns/B   same
+sha256 64KiB      sha256h      0.535 ns/B     7.683 ns/B   same
+memcpy 64KiB      glibc        0.014 ns/B   (one routine, chosen by glibc)
+=== run 2: /work/target/pacbench/rvisor-warden-main --run ===
+auxv AT_HWCAP=0 (atomics 0, crc32 0, sha2 0, sve 0); hardware lse 1 crc 1 sha2 1
+row               selected   with-bit      without-bit
+atomic_fetch_add  ll/sc         2.39 ns/op     4.59 ns/op
+crc32c 64KiB      table        0.117 ns/B     2.597 ns/B   same
+sha256 64KiB      c            0.572 ns/B     7.353 ns/B   same
+memcpy 64KiB      glibc        0.019 ns/B   (one routine, chosen by glibc)
+=== run 2: /work/target/pacbench/rvisor-warden-guestview --run ===
+auxv AT_HWCAP=0xfb3f7ff (atomics 1, crc32 1, sha2 1, sve 0); hardware lse 1 crc 1 sha2 1
+row               selected   with-bit      without-bit
+atomic_fetch_add  lse           2.34 ns/op     4.56 ns/op
+crc32c 64KiB      crc32cx      0.111 ns/B     2.795 ns/B   same
+sha256 64KiB      sha256h      0.513 ns/B     7.268 ns/B   same
+memcpy 64KiB      glibc        0.017 ns/B   (one routine, chosen by glibc)
+=== run 3: native ===
+auxv AT_HWCAP=0xefb3ffff (atomics 1, crc32 1, sha2 1, sve 0); hardware lse 1 crc 1 sha2 1
+row               selected   with-bit      without-bit
+atomic_fetch_add  lse           2.25 ns/op     4.85 ns/op
+crc32c 64KiB      crc32cx      0.123 ns/B     4.409 ns/B   same
+sha256 64KiB      sha256h      0.706 ns/B     7.081 ns/B   same
+memcpy 64KiB      glibc        0.014 ns/B   (one routine, chosen by glibc)
+=== run 3: /work/target/pacbench/rvisor-warden-main --run ===
+auxv AT_HWCAP=0 (atomics 0, crc32 0, sha2 0, sve 0); hardware lse 1 crc 1 sha2 1
+row               selected   with-bit      without-bit
+atomic_fetch_add  ll/sc         2.43 ns/op     5.20 ns/op
+crc32c 64KiB      table        0.163 ns/B     3.022 ns/B   same
+sha256 64KiB      c            0.532 ns/B     7.095 ns/B   same
+memcpy 64KiB      glibc        0.016 ns/B   (one routine, chosen by glibc)
+=== run 3: /work/target/pacbench/rvisor-warden-guestview --run ===
+auxv AT_HWCAP=0xfb3f7ff (atomics 1, crc32 1, sha2 1, sve 0); hardware lse 1 crc 1 sha2 1
+row               selected   with-bit      without-bit
+atomic_fetch_add  lse           2.38 ns/op     4.43 ns/op
+crc32c 64KiB      crc32cx      0.116 ns/B     2.576 ns/B   same
+sha256 64KiB      sha256h      0.475 ns/B     7.061 ns/B   same
+memcpy 64KiB      glibc        0.016 ns/B   (one routine, chosen by glibc)
+=== run 4: native ===
+auxv AT_HWCAP=0xefb3ffff (atomics 1, crc32 1, sha2 1, sve 0); hardware lse 1 crc 1 sha2 1
+row               selected   with-bit      without-bit
+atomic_fetch_add  lse           2.19 ns/op     4.51 ns/op
+crc32c 64KiB      crc32cx      0.116 ns/B     2.595 ns/B   same
+sha256 64KiB      sha256h      0.480 ns/B     8.007 ns/B   same
+memcpy 64KiB      glibc        0.018 ns/B   (one routine, chosen by glibc)
+=== run 4: /work/target/pacbench/rvisor-warden-main --run ===
+auxv AT_HWCAP=0 (atomics 0, crc32 0, sha2 0, sve 0); hardware lse 1 crc 1 sha2 1
+row               selected   with-bit      without-bit
+atomic_fetch_add  ll/sc         2.32 ns/op     4.10 ns/op
+crc32c 64KiB      table        0.122 ns/B     2.589 ns/B   same
+sha256 64KiB      c            0.431 ns/B     7.180 ns/B   same
+memcpy 64KiB      glibc        0.015 ns/B   (one routine, chosen by glibc)
+=== run 4: /work/target/pacbench/rvisor-warden-guestview --run ===
+auxv AT_HWCAP=0xfb3f7ff (atomics 1, crc32 1, sha2 1, sve 0); hardware lse 1 crc 1 sha2 1
+row               selected   with-bit      without-bit
+atomic_fetch_add  lse           2.17 ns/op     4.34 ns/op
+crc32c 64KiB      crc32cx      0.116 ns/B     2.649 ns/B   same
+sha256 64KiB      sha256h      0.551 ns/B     7.633 ns/B   same
+memcpy 64KiB      glibc        0.019 ns/B   (one routine, chosen by glibc)
+=== run 5: native ===
+auxv AT_HWCAP=0xefb3ffff (atomics 1, crc32 1, sha2 1, sve 0); hardware lse 1 crc 1 sha2 1
+row               selected   with-bit      without-bit
+atomic_fetch_add  lse           2.32 ns/op     5.31 ns/op
+crc32c 64KiB      crc32cx      0.146 ns/B     2.917 ns/B   same
+sha256 64KiB      sha256h      0.590 ns/B     7.591 ns/B   same
+memcpy 64KiB      glibc        0.024 ns/B   (one routine, chosen by glibc)
+=== run 5: /work/target/pacbench/rvisor-warden-main --run ===
+auxv AT_HWCAP=0 (atomics 0, crc32 0, sha2 0, sve 0); hardware lse 1 crc 1 sha2 1
+row               selected   with-bit      without-bit
+atomic_fetch_add  ll/sc         2.39 ns/op     5.41 ns/op
+crc32c 64KiB      table        0.140 ns/B     3.037 ns/B   same
+sha256 64KiB      c            0.591 ns/B     9.572 ns/B   same
+memcpy 64KiB      glibc        0.023 ns/B   (one routine, chosen by glibc)
+=== run 5: /work/target/pacbench/rvisor-warden-guestview --run ===
+auxv AT_HWCAP=0xfb3f7ff (atomics 1, crc32 1, sha2 1, sve 0); hardware lse 1 crc 1 sha2 1
+row               selected   with-bit      without-bit
+atomic_fetch_add  lse           2.36 ns/op     5.15 ns/op
+crc32c 64KiB      crc32cx      0.123 ns/B     3.843 ns/B   same
+sha256 64KiB      sha256h      0.592 ns/B    37.309 ns/B   same
+memcpy 64KiB      glibc        0.027 ns/B   (one routine, chosen by glibc)
+```
+
+### `trap_cost`: guest pointer-authentication keys on (main) and off (this change)
+
+Two `trap_cost` binaries: `trap_cost_main` built at `f391615a` plus the first commit of this change with its two `PR_PAC_SET_ENABLED_KEYS` blocks removed (so the same code as `f391615a` for every backend), and `trap_cost_pacoff` built with them (`f1a3a7f`), run alternately five times, then five more times in the opposite order. Command (inside `rvisor-dev:arm64`): `for i in 1 2 3 4 5; do for b in trap_cost_main trap_cost_pacoff; do ./$b; done; done`. The default `SeccompTrapPlatform` (`spin_ns = 50us`) p50, from the lines below:
+
+| | syscall trap p50 | 4 KiB page-fault round trip p50 |
+|---|---|---|
+| keys on (main) | 0.83-0.88 us | 3.42-5.88 us |
+| keys off | 0.88-0.92 us | 3.50-3.96 us |
+
+The counter ticks at 24 MHz (41.7 ns), so the syscall difference is one tick, and it shows in nine of ten pairs in both orders; the page-fault round trip is slower with keys off in eight of ten. Read as: turning the keys off costs about one tick per trap here. Where it goes was not measured: Linux updates the key-enable bits in `SCTLR_EL1` when it moves between threads whose settings differ, and the warden's threads keep the keys on while the stub's have them off. Kept anyway: it is what makes a guest's signed pointers valid in another process. The `PtracePlatform` and `spin_ns = 0` rows moved more between runs than between builds on this loaded host. Full output:
+
+```text
+# main first
+=== RUN 1 trap_cost_main ===
+native Linux SYS_getpid              | mean=   0.145 us (144.8 ns/call, n=100000)
+PtracePlatform (PTRACE_SYSEMU)       | mean=   65.67 us | p50=   58.00 us | p95=   92.50 us | p99=  110.42 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   21.91 us | p50=   16.88 us | p95=   33.92 us | p99=   37.88 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    0.88 us | p50=    0.88 us | p95=    1.00 us | p99=    1.17 us
+PtracePlatform (fault+map+resume)    | mean=  110.06 us | p50=  101.83 us | p95=  150.75 us | p99=  310.62 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   59.68 us | p50=   65.17 us | p95=   79.04 us | p99=   90.92 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    3.57 us | p50=    3.46 us | p95=    3.67 us | p99=    5.50 us
+PtracePlatform                       | map p50=  41.42 us (mean   44.34) | protect p50=  39.46 us (mean   43.04) | unmap p50=  39.75 us (mean   43.14)
+SeccompTrapPlatform (spin_ns=0)      | map p50=  19.08 us (mean   25.06) | protect p50=  16.25 us (mean   21.31) | unmap p50=  16.38 us (mean   21.75)
+SeccompTrapPlatform (spin_ns=50us)   | map p50=   2.12 us (mean    2.45) | protect p50=   0.42 us (mean    0.42) | unmap p50=   0.54 us (mean    0.72)
+=== RUN 1 trap_cost_pacoff ===
+native Linux SYS_getpid              | mean=   0.142 us (142.4 ns/call, n=100000)
+PtracePlatform (PTRACE_SYSEMU)       | mean=   67.98 us | p50=   62.29 us | p95=   98.12 us | p99=  139.04 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   23.52 us | p50=   26.29 us | p95=   35.08 us | p99=   43.50 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    0.93 us | p50=    0.92 us | p95=    1.00 us | p99=    1.21 us
+PtracePlatform (fault+map+resume)    | mean=  105.66 us | p50=  101.79 us | p95=  137.62 us | p99=  195.62 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   54.94 us | p50=   52.21 us | p95=   74.75 us | p99=   84.83 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    5.04 us | p50=    3.71 us | p95=    5.62 us | p99=   36.88 us
+PtracePlatform                       | map p50=  46.54 us (mean   47.55) | protect p50=  45.04 us (mean   45.71) | unmap p50=  45.96 us (mean   46.82)
+SeccompTrapPlatform (spin_ns=0)      | map p50=  36.92 us (mean   36.11) | protect p50=  31.67 us (mean   31.81) | unmap p50=  33.00 us (mean   32.14)
+SeccompTrapPlatform (spin_ns=50us)   | map p50=   2.21 us (mean    2.42) | protect p50=   0.42 us (mean    0.46) | unmap p50=   0.54 us (mean    0.67)
+=== RUN 2 trap_cost_main ===
+native Linux SYS_getpid              | mean=   0.141 us (141.1 ns/call, n=100000)
+PtracePlatform (PTRACE_SYSEMU)       | mean=   70.26 us | p50=   77.54 us | p95=   92.12 us | p99=  105.21 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   27.09 us | p50=   27.50 us | p95=   35.12 us | p99=   41.50 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    0.88 us | p50=    0.88 us | p95=    0.96 us | p99=    1.12 us
+PtracePlatform (fault+map+resume)    | mean=  100.07 us | p50=  100.75 us | p95=  123.75 us | p99=  132.58 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   61.42 us | p50=   66.71 us | p95=   76.08 us | p99=   81.08 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    3.61 us | p50=    3.50 us | p95=    4.33 us | p99=    4.92 us
+PtracePlatform                       | map p50=  58.29 us (mean   54.99) | protect p50=  56.54 us (mean   53.27) | unmap p50=  57.58 us (mean   54.04)
+SeccompTrapPlatform (spin_ns=0)      | map p50=  36.08 us (mean   32.49) | protect p50=  30.50 us (mean   28.33) | unmap p50=  31.38 us (mean   28.98)
+SeccompTrapPlatform (spin_ns=50us)   | map p50=   2.12 us (mean    2.27) | protect p50=   0.38 us (mean    0.40) | unmap p50=   0.54 us (mean    0.54)
+=== RUN 2 trap_cost_pacoff ===
+native Linux SYS_getpid              | mean=   0.139 us (139.3 ns/call, n=100000)
+PtracePlatform (PTRACE_SYSEMU)       | mean=   67.32 us | p50=   62.50 us | p95=   92.54 us | p99=  105.04 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   22.26 us | p50=   17.29 us | p95=   34.62 us | p99=   40.00 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    0.94 us | p50=    0.92 us | p95=    1.00 us | p99=    1.17 us
+PtracePlatform (fault+map+resume)    | mean=   94.77 us | p50=   89.50 us | p95=  132.12 us | p99=  196.79 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   58.95 us | p50=   65.46 us | p95=   77.25 us | p99=   87.04 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    7.82 us | p50=    3.92 us | p95=   16.75 us | p99=  123.38 us
+PtracePlatform                       | map p50=  40.08 us (mean   43.69) | protect p50=  39.92 us (mean   42.53) | unmap p50=  39.46 us (mean   43.43)
+SeccompTrapPlatform (spin_ns=0)      | map p50=  31.17 us (mean   28.67) | protect p50=  27.83 us (mean   24.95) | unmap p50=  28.92 us (mean   25.58)
+SeccompTrapPlatform (spin_ns=50us)   | map p50=   2.17 us (mean    2.50) | protect p50=   0.42 us (mean    0.44) | unmap p50=   0.58 us (mean    0.59)
+=== RUN 3 trap_cost_main ===
+native Linux SYS_getpid              | mean=   0.140 us (139.9 ns/call, n=100000)
+PtracePlatform (PTRACE_SYSEMU)       | mean=   64.84 us | p50=   54.29 us | p95=   91.83 us | p99=  136.33 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   26.83 us | p50=   27.54 us | p95=   37.21 us | p99=   43.46 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    0.91 us | p50=    0.83 us | p95=    1.08 us | p99=    2.25 us
+PtracePlatform (fault+map+resume)    | mean=  101.23 us | p50=  101.04 us | p95=  138.50 us | p99=  154.62 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   54.18 us | p50=   49.08 us | p95=   74.00 us | p99=   80.00 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    3.61 us | p50=    3.54 us | p95=    3.79 us | p99=    4.71 us
+PtracePlatform                       | map p50=  34.79 us (mean   36.92) | protect p50=  33.96 us (mean   36.02) | unmap p50=  34.21 us (mean   36.16)
+SeccompTrapPlatform (spin_ns=0)      | map p50=  18.42 us (mean   22.46) | protect p50=  16.00 us (mean   19.29) | unmap p50=  16.21 us (mean   19.62)
+SeccompTrapPlatform (spin_ns=50us)   | map p50=   2.12 us (mean    2.27) | protect p50=   0.42 us (mean    0.41) | unmap p50=   0.54 us (mean    0.63)
+=== RUN 3 trap_cost_pacoff ===
+native Linux SYS_getpid              | mean=   0.141 us (141.3 ns/call, n=100000)
+PtracePlatform (PTRACE_SYSEMU)       | mean=   63.97 us | p50=   56.38 us | p95=   88.08 us | p99=   97.33 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   23.18 us | p50=   26.42 us | p95=   34.46 us | p99=   38.08 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    0.91 us | p50=    0.88 us | p95=    1.08 us | p99=    1.21 us
+PtracePlatform (fault+map+resume)    | mean=  104.34 us | p50=  101.92 us | p95=  127.21 us | p99=  140.54 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   66.17 us | p50=   68.62 us | p95=   75.54 us | p99=   79.46 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    3.61 us | p50=    3.50 us | p95=    4.33 us | p99=    4.79 us
+PtracePlatform                       | map p50=  48.75 us (mean   50.63) | protect p50=  46.46 us (mean   47.79) | unmap p50=  47.33 us (mean   48.70)
+SeccompTrapPlatform (spin_ns=0)      | map p50=  32.79 us (mean   28.10) | protect p50=  29.12 us (mean   24.14) | unmap p50=  29.79 us (mean   24.72)
+SeccompTrapPlatform (spin_ns=50us)   | map p50=   2.12 us (mean    2.37) | protect p50=   0.42 us (mean    0.43) | unmap p50=   0.54 us (mean    0.55)
+=== RUN 4 trap_cost_main ===
+native Linux SYS_getpid              | mean=   0.138 us (137.9 ns/call, n=100000)
+PtracePlatform (PTRACE_SYSEMU)       | mean=   77.43 us | p50=   78.46 us | p95=   93.79 us | p99=  108.42 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   26.14 us | p50=   27.33 us | p95=   34.88 us | p99=   41.00 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    0.87 us | p50=    0.83 us | p95=    1.04 us | p99=    1.17 us
+PtracePlatform (fault+map+resume)    | mean=  105.72 us | p50=  102.67 us | p95=  123.83 us | p99=  135.12 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   68.04 us | p50=   69.04 us | p95=   76.21 us | p99=   80.96 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    3.49 us | p50=    3.42 us | p95=    3.62 us | p99=    4.79 us
+PtracePlatform                       | map p50=  48.92 us (mean   50.24) | protect p50=  46.88 us (mean   47.96) | unmap p50=  47.92 us (mean   48.79)
+SeccompTrapPlatform (spin_ns=0)      | map p50=  36.33 us (mean   36.04) | protect p50=  30.33 us (mean   30.70) | unmap p50=  31.67 us (mean   31.77)
+SeccompTrapPlatform (spin_ns=50us)   | map p50=   2.08 us (mean    2.23) | protect p50=   0.42 us (mean    0.41) | unmap p50=   0.54 us (mean    0.54)
+=== RUN 4 trap_cost_pacoff ===
+native Linux SYS_getpid              | mean=   0.138 us (138.4 ns/call, n=100000)
+PtracePlatform (PTRACE_SYSEMU)       | mean=   75.63 us | p50=   78.08 us | p95=   90.54 us | p99=   99.54 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   27.81 us | p50=   27.42 us | p95=   33.04 us | p99=   39.42 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    0.91 us | p50=    0.88 us | p95=    1.08 us | p99=    1.21 us
+PtracePlatform (fault+map+resume)    | mean=  103.72 us | p50=  101.54 us | p95=  124.71 us | p99=  135.71 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   66.68 us | p50=   66.17 us | p95=   72.83 us | p99=   77.50 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    3.64 us | p50=    3.58 us | p95=    3.79 us | p99=    5.00 us
+PtracePlatform                       | map p50=  47.92 us (mean   49.24) | protect p50=  46.17 us (mean   47.46) | unmap p50=  47.29 us (mean   48.03)
+SeccompTrapPlatform (spin_ns=0)      | map p50=  35.71 us (mean   35.29) | protect p50=  30.21 us (mean   30.41) | unmap p50=  30.83 us (mean   31.14)
+SeccompTrapPlatform (spin_ns=50us)   | map p50=   2.12 us (mean    2.35) | protect p50=   0.42 us (mean    0.44) | unmap p50=   0.54 us (mean    0.64)
+=== RUN 5 trap_cost_main ===
+native Linux SYS_getpid              | mean=   0.135 us (135.2 ns/call, n=100000)
+PtracePlatform (PTRACE_SYSEMU)       | mean=   80.11 us | p50=   78.38 us | p95=   91.67 us | p99=   99.96 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   27.07 us | p50=   27.25 us | p95=   33.62 us | p99=   40.46 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    0.88 us | p50=    0.88 us | p95=    1.08 us | p99=    1.17 us
+PtracePlatform (fault+map+resume)    | mean=  105.50 us | p50=  101.08 us | p95=  137.42 us | p99=  187.88 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   65.33 us | p50=   67.83 us | p95=   78.12 us | p99=   88.12 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    3.78 us | p50=    3.46 us | p95=    4.50 us | p99=    6.25 us
+PtracePlatform                       | map p50=  43.29 us (mean   48.50) | protect p50=  40.96 us (mean   49.72) | unmap p50=  42.33 us (mean   48.67)
+SeccompTrapPlatform (spin_ns=0)      | map p50=  29.00 us (mean   27.62) | protect p50=  26.00 us (mean   24.10) | unmap p50=  24.88 us (mean   24.69)
+SeccompTrapPlatform (spin_ns=50us)   | map p50=   2.17 us (mean    2.59) | protect p50=   0.42 us (mean    0.45) | unmap p50=   0.54 us (mean    0.59)
+=== RUN 5 trap_cost_pacoff ===
+native Linux SYS_getpid              | mean=   0.144 us (144.0 ns/call, n=100000)
+PtracePlatform (PTRACE_SYSEMU)       | mean=   80.32 us | p50=   78.92 us | p95=   92.96 us | p99=  100.96 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   20.73 us | p50=   16.83 us | p95=   31.33 us | p99=   37.79 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    0.95 us | p50=    0.92 us | p95=    1.17 us | p99=    1.25 us
+PtracePlatform (fault+map+resume)    | mean=  104.89 us | p50=  101.92 us | p95=  127.08 us | p99=  139.88 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   65.54 us | p50=   67.71 us | p95=   74.29 us | p99=   80.25 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    3.68 us | p50=    3.62 us | p95=    4.12 us | p99=    4.96 us
+PtracePlatform                       | map p50=  47.17 us (mean   48.67) | protect p50=  45.46 us (mean   46.44) | unmap p50=  45.88 us (mean   46.57)
+SeccompTrapPlatform (spin_ns=0)      | map p50=  36.54 us (mean   36.32) | protect p50=  30.92 us (mean   31.42) | unmap p50=  31.96 us (mean   32.12)
+SeccompTrapPlatform (spin_ns=50us)   | map p50=   2.12 us (mean    2.24) | protect p50=   0.42 us (mean    0.45) | unmap p50=   0.54 us (mean    0.56)
+# keys-off first
+=== RUN 1 trap_cost_pacoff ===
+native Linux SYS_getpid              | mean=   0.191 us (191.0 ns/call, n=100000)
+PtracePlatform (PTRACE_SYSEMU)       | mean=   93.30 us | p50=   80.88 us | p95=  180.17 us | p99=  325.71 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   29.09 us | p50=   22.79 us | p95=   47.50 us | p99=  105.58 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    1.09 us | p50=    0.92 us | p95=    1.17 us | p99=    1.62 us
+PtracePlatform (fault+map+resume)    | mean=  201.86 us | p50=  114.38 us | p95=  536.75 us | p99= 2245.79 us
+SeccompTrapPlatform (spin_ns=0)      | mean=  121.33 us | p50=   66.17 us | p95=  281.92 us | p99=  949.75 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=   14.55 us | p50=    3.96 us | p95=   19.46 us | p99=  220.67 us
+PtracePlatform                       | map p50=  69.71 us (mean   75.45) | protect p50=  67.33 us (mean   72.13) | unmap p50=  69.33 us (mean   75.86)
+SeccompTrapPlatform (spin_ns=0)      | map p50=  29.75 us (mean   34.83) | protect p50=  24.79 us (mean   28.56) | unmap p50=  25.96 us (mean   29.23)
+SeccompTrapPlatform (spin_ns=50us)   | map p50=   2.25 us (mean    2.96) | protect p50=   0.42 us (mean    0.45) | unmap p50=   0.58 us (mean    0.81)
+=== RUN 1 trap_cost_main ===
+native Linux SYS_getpid              | mean=   0.154 us (154.3 ns/call, n=100000)
+PtracePlatform (PTRACE_SYSEMU)       | mean=  113.43 us | p50=   76.71 us | p95=  270.42 us | p99=  699.17 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   42.77 us | p50=   28.62 us | p95=   88.96 us | p99=  267.00 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    0.92 us | p50=    0.88 us | p95=    1.08 us | p99=    1.25 us
+PtracePlatform (fault+map+resume)    | mean=  147.00 us | p50=  131.46 us | p95=  218.38 us | p99=  467.79 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   72.95 us | p50=   67.79 us | p95=  142.71 us | p99=  217.08 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=   15.80 us | p50=    5.88 us | p95=   63.46 us | p99=  249.12 us
+PtracePlatform                       | map p50=  55.25 us (mean   68.57) | protect p50=  54.12 us (mean   65.50) | unmap p50=  54.12 us (mean   66.68)
+SeccompTrapPlatform (spin_ns=0)      | map p50=  21.29 us (mean   31.45) | protect p50=  16.92 us (mean   26.51) | unmap p50=  17.33 us (mean   26.25)
+SeccompTrapPlatform (spin_ns=50us)   | map p50=   2.29 us (mean    5.98) | protect p50=   0.42 us (mean    1.35) | unmap p50=   0.58 us (mean    1.19)
+=== RUN 2 trap_cost_pacoff ===
+native Linux SYS_getpid              | mean=   0.159 us (158.6 ns/call, n=100000)
+PtracePlatform (PTRACE_SYSEMU)       | mean=   95.55 us | p50=   82.50 us | p95=  198.83 us | p99=  321.54 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   55.68 us | p50=   34.96 us | p95=  118.21 us | p99=  402.50 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    1.30 us | p50=    0.92 us | p95=    2.17 us | p99=    6.29 us
+PtracePlatform (fault+map+resume)    | mean=  180.84 us | p50=  141.71 us | p95=  328.75 us | p99=  703.12 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   68.27 us | p50=   69.21 us | p95=   92.62 us | p99=  148.92 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    5.13 us | p50=    3.71 us | p95=    8.79 us | p99=   22.12 us
+PtracePlatform                       | map p50=  37.50 us (mean   55.08) | protect p50=  35.96 us (mean   54.90) | unmap p50=  36.50 us (mean   55.43)
+SeccompTrapPlatform (spin_ns=0)      | map p50=  56.96 us (mean   91.85) | protect p50=  46.88 us (mean   69.38) | unmap p50=  48.25 us (mean   80.08)
+SeccompTrapPlatform (spin_ns=50us)   | map p50=   4.38 us (mean    6.93) | protect p50=   0.67 us (mean    1.92) | unmap p50=   0.88 us (mean    2.10)
+=== RUN 2 trap_cost_main ===
+native Linux SYS_getpid              | mean=   0.154 us (153.8 ns/call, n=100000)
+PtracePlatform (PTRACE_SYSEMU)       | mean=   92.95 us | p50=   80.46 us | p95=  182.08 us | p99=  354.71 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   28.60 us | p50=   27.96 us | p95=   39.62 us | p99=   63.67 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    0.93 us | p50=    0.88 us | p95=    1.08 us | p99=    1.25 us
+PtracePlatform (fault+map+resume)    | mean=  102.68 us | p50=   95.88 us | p95=  132.58 us | p99=  171.75 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   61.90 us | p50=   64.08 us | p95=   76.96 us | p99=   94.79 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    4.51 us | p50=    3.46 us | p95=    4.62 us | p99=   23.46 us
+PtracePlatform                       | map p50=  49.00 us (mean   57.07) | protect p50=  46.88 us (mean   57.43) | unmap p50=  47.12 us (mean   59.38)
+SeccompTrapPlatform (spin_ns=0)      | map p50=  17.92 us (mean   22.71) | protect p50=  15.50 us (mean   19.79) | unmap p50=  15.75 us (mean   19.86)
+SeccompTrapPlatform (spin_ns=50us)   | map p50=   2.12 us (mean    2.23) | protect p50=   0.42 us (mean    0.41) | unmap p50=   0.54 us (mean    0.61)
+=== RUN 3 trap_cost_pacoff ===
+native Linux SYS_getpid              | mean=   0.141 us (141.3 ns/call, n=100000)
+PtracePlatform (PTRACE_SYSEMU)       | mean=   76.74 us | p50=   77.67 us | p95=   92.21 us | p99=  103.92 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   29.31 us | p50=   27.83 us | p95=   38.21 us | p99=   48.54 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    0.90 us | p50=    0.88 us | p95=    1.04 us | p99=    1.17 us
+PtracePlatform (fault+map+resume)    | mean=  102.34 us | p50=   97.58 us | p95=  125.79 us | p99=  157.04 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   70.39 us | p50=   68.75 us | p95=  104.67 us | p99=  190.88 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    5.59 us | p50=    3.67 us | p95=   11.83 us | p99=   34.38 us
+PtracePlatform                       | map p50=  57.67 us (mean   64.28) | protect p50=  53.75 us (mean   61.17) | unmap p50=  55.12 us (mean   68.80)
+SeccompTrapPlatform (spin_ns=0)      | map p50=  36.88 us (mean   36.46) | protect p50=  32.21 us (mean   32.01) | unmap p50=  33.71 us (mean   33.37)
+SeccompTrapPlatform (spin_ns=50us)   | map p50=   2.33 us (mean    3.90) | protect p50=   0.46 us (mean    0.61) | unmap p50=   0.58 us (mean    0.98)
+=== RUN 3 trap_cost_main ===
+native Linux SYS_getpid              | mean=   0.146 us (146.4 ns/call, n=100000)
+PtracePlatform (PTRACE_SYSEMU)       | mean=   70.95 us | p50=   76.54 us | p95=   95.75 us | p99=  153.96 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   26.79 us | p50=   27.33 us | p95=   33.04 us | p99=   39.71 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    0.91 us | p50=    0.88 us | p95=    1.08 us | p99=    1.96 us
+PtracePlatform (fault+map+resume)    | mean=  105.08 us | p50=  100.67 us | p95=  134.04 us | p99=  225.83 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   67.74 us | p50=   67.33 us | p95=   74.75 us | p99=   82.75 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    3.48 us | p50=    3.42 us | p95=    3.58 us | p99=    4.83 us
+PtracePlatform                       | map p50=  47.54 us (mean   48.68) | protect p50=  45.62 us (mean   46.52) | unmap p50=  46.79 us (mean   47.55)
+SeccompTrapPlatform (spin_ns=0)      | map p50=  36.54 us (mean   35.68) | protect p50=  31.04 us (mean   31.10) | unmap p50=  32.42 us (mean   32.00)
+SeccompTrapPlatform (spin_ns=50us)   | map p50=   2.12 us (mean    2.30) | protect p50=   0.42 us (mean    0.41) | unmap p50=   0.54 us (mean    0.58)
+=== RUN 4 trap_cost_pacoff ===
+native Linux SYS_getpid              | mean=   0.141 us (140.9 ns/call, n=100000)
+PtracePlatform (PTRACE_SYSEMU)       | mean=   82.34 us | p50=   78.54 us | p95=  100.79 us | p99=  124.21 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   28.38 us | p50=   27.83 us | p95=   35.29 us | p99=   42.62 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    0.92 us | p50=    0.92 us | p95=    0.96 us | p99=    1.21 us
+PtracePlatform (fault+map+resume)    | mean=  100.50 us | p50=   97.25 us | p95=  126.00 us | p99=  162.17 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   64.09 us | p50=   68.04 us | p95=   76.71 us | p99=   97.79 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    4.08 us | p50=    3.58 us | p95=    4.42 us | p99=   14.79 us
+PtracePlatform                       | map p50=  47.25 us (mean   49.23) | protect p50=  45.83 us (mean   47.66) | unmap p50=  46.42 us (mean   47.95)
+SeccompTrapPlatform (spin_ns=0)      | map p50=  37.75 us (mean   36.96) | protect p50=  33.62 us (mean   32.60) | unmap p50=  34.38 us (mean   33.46)
+SeccompTrapPlatform (spin_ns=50us)   | map p50=   2.21 us (mean    2.55) | protect p50=   0.42 us (mean    0.43) | unmap p50=   0.54 us (mean    0.58)
+=== RUN 4 trap_cost_main ===
+native Linux SYS_getpid              | mean=   0.140 us (139.9 ns/call, n=100000)
+PtracePlatform (PTRACE_SYSEMU)       | mean=   80.29 us | p50=   78.25 us | p95=  109.46 us | p99=  163.08 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   24.74 us | p50=   21.46 us | p95=   44.75 us | p99=   80.83 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    1.00 us | p50=    0.88 us | p95=    1.12 us | p99=    2.04 us
+PtracePlatform (fault+map+resume)    | mean=  101.60 us | p50=   97.21 us | p95=  133.04 us | p99=  202.58 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   66.44 us | p50=   69.42 us | p95=   79.58 us | p99=  105.17 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    3.57 us | p50=    3.46 us | p95=    4.33 us | p99=    4.92 us
+PtracePlatform                       | map p50=  46.96 us (mean   49.82) | protect p50=  45.38 us (mean   47.31) | unmap p50=  45.92 us (mean   48.24)
+SeccompTrapPlatform (spin_ns=0)      | map p50=  37.67 us (mean   38.21) | protect p50=  33.17 us (mean   34.30) | unmap p50=  34.12 us (mean   34.35)
+SeccompTrapPlatform (spin_ns=50us)   | map p50=   2.12 us (mean    2.21) | protect p50=   0.42 us (mean    0.40) | unmap p50=   0.54 us (mean    0.68)
+=== RUN 5 trap_cost_pacoff ===
+native Linux SYS_getpid              | mean=   0.159 us (158.8 ns/call, n=100000)
+PtracePlatform (PTRACE_SYSEMU)       | mean=   80.19 us | p50=   77.92 us | p95=   94.83 us | p99=  112.88 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   27.73 us | p50=   27.12 us | p95=   35.29 us | p99=   45.00 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    0.94 us | p50=    0.92 us | p95=    1.12 us | p99=    1.25 us
+PtracePlatform (fault+map+resume)    | mean=  105.10 us | p50=  101.04 us | p95=  124.88 us | p99=  139.71 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   51.60 us | p50=   43.21 us | p95=   72.54 us | p99=   76.54 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    3.69 us | p50=    3.62 us | p95=    3.79 us | p99=    4.88 us
+PtracePlatform                       | map p50=  40.75 us (mean   42.36) | protect p50=  38.83 us (mean   40.97) | unmap p50=  40.67 us (mean   41.04)
+SeccompTrapPlatform (spin_ns=0)      | map p50=  35.96 us (mean   35.71) | protect p50=  30.46 us (mean   30.85) | unmap p50=  31.42 us (mean   31.73)
+SeccompTrapPlatform (spin_ns=50us)   | map p50=   2.17 us (mean    2.42) | protect p50=   0.42 us (mean    0.44) | unmap p50=   0.54 us (mean    0.60)
+=== RUN 5 trap_cost_main ===
+native Linux SYS_getpid              | mean=   0.136 us (135.6 ns/call, n=100000)
+PtracePlatform (PTRACE_SYSEMU)       | mean=   72.37 us | p50=   77.33 us | p95=   88.96 us | p99=  100.96 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   26.26 us | p50=   26.92 us | p95=   33.04 us | p99=   40.88 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    0.89 us | p50=    0.88 us | p95=    0.96 us | p99=    1.12 us
+PtracePlatform (fault+map+resume)    | mean=  100.49 us | p50=   97.75 us | p95=  116.88 us | p99=  127.92 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   68.86 us | p50=   68.92 us | p95=   73.33 us | p99=   76.00 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    3.59 us | p50=    3.50 us | p95=    4.25 us | p99=    4.79 us
+PtracePlatform                       | map p50=  46.21 us (mean   49.06) | protect p50=  44.50 us (mean   46.87) | unmap p50=  45.71 us (mean   48.17)
+SeccompTrapPlatform (spin_ns=0)      | map p50=  37.29 us (mean   36.07) | protect p50=  33.29 us (mean   31.87) | unmap p50=  34.00 us (mean   32.50)
+SeccompTrapPlatform (spin_ns=50us)   | map p50=   2.17 us (mean    2.91) | protect p50=   0.42 us (mean    0.49) | unmap p50=   0.54 us (mean    0.68)
+```
+
+---
+
 ## Arm64 `SeccompTrapPlatform` SMP: concurrent vCPUs in one space (`systrap_smp`)
 
 Several vCPUs of one `SpaceId` now run concurrently, each on its own stub vCPU thread. This section records the trap cost with 1, 2, 4 and 8 concurrent vCPUs in **one** address space against the same number in **separate** address spaces, and the A/B experiment that picked how the vCPU threads are cloned.
@@ -2398,6 +2777,249 @@ host: linux/x86_64 (32 CPUs) | workload: freestanding-static-elf (6-syscall zero
 ```
 
 ---
+
+# x86-64 `SeccompTrapPlatform` syscall-site patching (`usertrap`): off vs on
+
+Production K3 patching (`docs/designs/k3-patching-and-k4-mpk.md` section 3): hot `mov $nr, %eax; syscall` sites jump to stub code that hands the syscall to the warden over shared memory without `SIGSYS` + `rt_sigreturn`. Patching off is `SeccompTrapConfig::patch_threshold = 0` (`RVISOR_SYSTRAP_PATCH=0` for the warden); on is the default threshold of 16 traps.
+
+## Environment
+
+- **Host hardware:** AMD Ryzen 9 9950X3D (16 cores / 32 threads, two CCDs), 80 GiB RAM
+- **Host environment:** Ubuntu 24.04 under WSL2 (Hyper-V guest VM), `Linux 6.18.58.1-microsoft-standard-WSL2`, `FSGSBASE` on
+- **Load:** shared with other agents' builds and tests; 1-minute load average 25–55 during these runs (recorded per run below), root filesystem 92% full. This is a noisy host.
+- **Toolchain & profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `bench` / `release` profile
+- **Commit:** `00810a1` (branch `platform-x86-usertrap`, on top of PR #323 and `origin/main` `f4d0762`)
+- **Comparator:** `runsc version release-20261123.2` (`--platform=systrap`), in the same `cargo xtask bench runtime` invocations
+
+## Reproducible commands
+
+```sh
+# Five runs; each runs the whole suite with patching off, then on, in one process.
+for i in 1 2 3 4 5; do cargo bench -p rvisor-kernel-platform --bench systrap_mt; done
+
+# Five interleaved pairs (off, on, off, on, ...) of the three-column scoreboard.
+cargo build --release --bin rvisor-warden
+RVISOR_SYSTRAP_PATCH=0 cargo xtask bench runtime --warden-bin target/release/rvisor-warden --startup-iters 10 --syscall-iters 200000 --pagefault-pages 1024
+cargo xtask bench runtime --warden-bin target/release/rvisor-warden --startup-iters 10 --syscall-iters 200000 --pagefault-pages 1024
+```
+
+## Platform (`systrap_mt`), five runs: median (min–max)
+
+Load average at the start of runs 1–5: 25.1, 25.6, 36.3, 55.1, 50.9. Latency in µs, throughput in M syscalls/s.
+
+| Row | Patching off | Patching on |
+|---|---|---|
+| single-vCPU `getpid` p50 | 2.01 (1.85–2.05) | **0.58** (0.34–1.07) |
+| single-vCPU `getpid` p99 | 4.01 (3.13–161.61) | 2.48 (1.17–129.68) |
+| 1 vCPU, one space | 0.37 (0.12–0.51) | 1.09 (0.22–2.19) |
+| 2 vCPUs, one space | 0.31 (0.18–0.93) | 1.24 (0.03–4.46) |
+| 4 vCPUs, one space | 0.32 (0.05–0.73) | **2.33** (0.85–3.51) |
+| 8 vCPUs, one space | 0.59 (0.29–0.67) | 2.52 (0.63–4.98) |
+| 8 vCPUs, one space each | 0.43 (0.07–3.27) | 3.99 (0.32–6.00) |
+| 4 KiB `map` p50, idle space | 2.01 (1.86–2.54) | 2.25 (1.80–2.44) |
+| 4 KiB `protect` p50, idle space | 1.09 (0.87–1.33) | 1.06 (0.92–1.36) |
+| 4 KiB `unmap` p50, idle space | 1.64 (1.42–2.02) | 1.81 (1.39–2.00) |
+| 4 KiB `map` p50, another vCPU spinning | 2.14 (1.87–116.56) | 2.25 (1.80–3.13) |
+
+Per-run single-vCPU p50 (off / on): 1.96 / 0.79, 2.05 / 1.07, 2.01 / 0.34, 2.01 / 0.58, 1.85 / 0.38. With patching on, the `usertrap counters` line of the first space shows 24–32 `SIGSYS` exits against 1.9–11.0 M patched exits per run: 16 traps of the `getpid` site before it is patched, plus the spinner site, which traps only a few times per run (it was patched in run 5 only). With patching off every exit is a `SIGSYS` (0.7–2.1 M per run).
+
+A pinned spot check before these runs at the same code (`taskset -c 0-7` and `taskset -c 0,8`, one run each, load ~27): single-vCPU p50 off 1.55 / 1.53 µs, on 0.29 / 0.31 µs.
+
+```text
+== taskset -c 0-7 target/release/build/rvisor-kernel-platform/1c5ce6b6c6458a0f/out/systrap_mt-1c5ce6b6c6458a0f   (load 36.77 at start, then ~27)
+single-vCPU getpid trap                      | p50=    1.55 us | p99=    7.61 us | mean=    1.98 us | n=10000   # off
+1-vCPU getpid throughput (one space)         | aggregate=   0.501 Mtraps/s | per-vCPU=   0.501 Mtraps/s | traps=250606
+single-vCPU getpid trap                      | p50=    0.29 us | p99=    0.40 us | mean=    0.33 us | n=10000   # on
+1-vCPU getpid throughput (one space)         | aggregate=   2.027 Mtraps/s | per-vCPU=   2.027 Mtraps/s | traps=1013324
+== taskset -c 0,8
+single-vCPU getpid trap                      | p50=    1.53 us | p99=    8.16 us | mean=    1.69 us | n=10000   # off
+1-vCPU getpid throughput (one space)         | aggregate=   0.515 Mtraps/s | per-vCPU=   0.515 Mtraps/s | traps=257561
+single-vCPU getpid trap                      | p50=    0.31 us | p99=    0.44 us | mean=    0.33 us | n=10000   # on
+1-vCPU getpid throughput (one space)         | aggregate=   2.060 Mtraps/s | per-vCPU=   2.060 Mtraps/s | traps=1029830
+```
+
+(Only these rows were kept from the pinned runs; the full output was not saved.)
+
+### Raw output, all five runs
+
+```text
+run 1 13:20:24 load: 25.13 27.01 23.60 df: 92%
+=== SeccompTrapPlatform (spin_ns=50us) multi-vCPU benchmark, patching off ===
+single-vCPU getpid trap                      | p50=    1.96 us | p99=    3.13 us | mean=    2.09 us | n=10000
+4 KiB mm ops, no vCPU running                | map p50=    1.92 us p99=    5.92 | protect p50=    1.09 us p99=    1.61 | unmap p50=    1.55 us p99=    3.68 | n=500
+4 KiB mm ops, another vCPU spinning          | map p50=    1.87 us p99=    5.20 | protect p50=    1.07 us p99=    1.28 | unmap p50=    1.52 us p99=    1.77 | n=200
+                                             | spinner traps during window = 13
+1-vCPU getpid throughput (one space)         | aggregate=   0.507 Mtraps/s | per-vCPU=   0.507 Mtraps/s | traps=253568
+2-vCPU getpid throughput (one space)         | aggregate=   0.925 Mtraps/s | per-vCPU=   0.462 Mtraps/s | traps=462447
+4-vCPU getpid throughput (one space)         | aggregate=   0.732 Mtraps/s | per-vCPU=   0.183 Mtraps/s | traps=366185
+8-vCPU getpid throughput (one space)         | aggregate=   0.671 Mtraps/s | per-vCPU=   0.084 Mtraps/s | traps=335379
+1-vCPU getpid throughput (one space each)    | aggregate=   0.494 Mtraps/s | per-vCPU=   0.494 Mtraps/s | traps=247088
+2-vCPU getpid throughput (one space each)    | aggregate=   0.932 Mtraps/s | per-vCPU=   0.466 Mtraps/s | traps=465969
+4-vCPU getpid throughput (one space each)    | aggregate=   1.605 Mtraps/s | per-vCPU=   0.401 Mtraps/s | traps=802610
+8-vCPU getpid throughput (one space each)    | aggregate=   0.428 Mtraps/s | per-vCPU=   0.054 Mtraps/s | traps=214030
+usertrap counters (first space)              | patched sites=0 sigsys exits=2141517 patched exits=0
+=== SeccompTrapPlatform (spin_ns=50us) multi-vCPU benchmark, patching on ===
+single-vCPU getpid trap                      | p50=    0.79 us | p99=    1.44 us | mean=    0.85 us | n=10000
+4 KiB mm ops, no vCPU running                | map p50=    2.44 us p99=   22.56 | protect p50=    1.36 us p99=    3.15 | unmap p50=    2.00 us p99=    4.28 | n=500
+4 KiB mm ops, another vCPU spinning          | map p50=    1.85 us p99=    7.79 | protect p50=    0.96 us p99=    4.14 | unmap p50=    1.46 us p99=    4.96 | n=200
+                                             | spinner traps during window = 12
+1-vCPU getpid throughput (one space)         | aggregate=   1.751 Mtraps/s | per-vCPU=   1.751 Mtraps/s | traps=875325
+2-vCPU getpid throughput (one space)         | aggregate=   2.996 Mtraps/s | per-vCPU=   1.498 Mtraps/s | traps=1497906
+4-vCPU getpid throughput (one space)         | aggregate=   3.366 Mtraps/s | per-vCPU=   0.841 Mtraps/s | traps=1682863
+8-vCPU getpid throughput (one space)         | aggregate=   2.521 Mtraps/s | per-vCPU=   0.315 Mtraps/s | traps=1260656
+1-vCPU getpid throughput (one space each)    | aggregate=   1.738 Mtraps/s | per-vCPU=   1.738 Mtraps/s | traps=869227
+2-vCPU getpid throughput (one space each)    | aggregate=   1.686 Mtraps/s | per-vCPU=   0.843 Mtraps/s | traps=843025
+4-vCPU getpid throughput (one space each)    | aggregate=   1.831 Mtraps/s | per-vCPU=   0.458 Mtraps/s | traps=915633
+8-vCPU getpid throughput (one space each)    | aggregate=   3.990 Mtraps/s | per-vCPU=   0.499 Mtraps/s | traps=1995059
+usertrap counters (first space)              | patched sites=1 sigsys exits=28 patched exits=6888597
+```
+
+```text
+run 2 13:20:32 load: 25.60 27.07 23.64 df: 92%
+=== SeccompTrapPlatform (spin_ns=50us) multi-vCPU benchmark, patching off ===
+single-vCPU getpid trap                      | p50=    2.05 us | p99=    4.01 us | mean=    2.16 us | n=10000
+4 KiB mm ops, no vCPU running                | map p50=    1.86 us p99=    6.83 | protect p50=    0.87 us p99=    3.82 | unmap p50=    1.42 us p99=    4.72 | n=500
+4 KiB mm ops, another vCPU spinning          | map p50=    2.52 us p99=   35.43 | protect p50=    1.28 us p99=    3.56 | unmap p50=    2.04 us p99=    5.30 | n=200
+                                             | spinner traps during window = 12
+1-vCPU getpid throughput (one space)         | aggregate=   0.373 Mtraps/s | per-vCPU=   0.373 Mtraps/s | traps=186394
+2-vCPU getpid throughput (one space)         | aggregate=   0.557 Mtraps/s | per-vCPU=   0.279 Mtraps/s | traps=278605
+4-vCPU getpid throughput (one space)         | aggregate=   0.675 Mtraps/s | per-vCPU=   0.169 Mtraps/s | traps=337446
+8-vCPU getpid throughput (one space)         | aggregate=   0.590 Mtraps/s | per-vCPU=   0.074 Mtraps/s | traps=294915
+1-vCPU getpid throughput (one space each)    | aggregate=   0.474 Mtraps/s | per-vCPU=   0.474 Mtraps/s | traps=236951
+2-vCPU getpid throughput (one space each)    | aggregate=   0.244 Mtraps/s | per-vCPU=   0.122 Mtraps/s | traps=122038
+4-vCPU getpid throughput (one space each)    | aggregate=   0.228 Mtraps/s | per-vCPU=   0.057 Mtraps/s | traps=115020
+8-vCPU getpid throughput (one space each)    | aggregate=   0.074 Mtraps/s | per-vCPU=   0.009 Mtraps/s | traps=37078
+usertrap counters (first space)              | patched sites=0 sigsys exits=1420959 patched exits=0
+=== SeccompTrapPlatform (spin_ns=50us) multi-vCPU benchmark, patching on ===
+single-vCPU getpid trap                      | p50=    1.07 us | p99=  129.68 us | mean=   44.65 us | n=10000
+4 KiB mm ops, no vCPU running                | map p50=    2.19 us p99=    8.20 | protect p50=    1.09 us p99=    3.27 | unmap p50=    1.74 us p99=    4.41 | n=500
+4 KiB mm ops, another vCPU spinning          | map p50=    2.25 us p99=   13.99 | protect p50=    1.23 us p99=    3.80 | unmap p50=    1.76 us p99=    5.37 | n=200
+                                             | spinner traps during window = 8
+1-vCPU getpid throughput (one space)         | aggregate=   0.223 Mtraps/s | per-vCPU=   0.223 Mtraps/s | traps=111471
+2-vCPU getpid throughput (one space)         | aggregate=   0.616 Mtraps/s | per-vCPU=   0.308 Mtraps/s | traps=308176
+4-vCPU getpid throughput (one space)         | aggregate=   1.006 Mtraps/s | per-vCPU=   0.251 Mtraps/s | traps=502916
+8-vCPU getpid throughput (one space)         | aggregate=   0.892 Mtraps/s | per-vCPU=   0.112 Mtraps/s | traps=448398
+1-vCPU getpid throughput (one space each)    | aggregate=   1.138 Mtraps/s | per-vCPU=   1.138 Mtraps/s | traps=569344
+2-vCPU getpid throughput (one space each)    | aggregate=   0.397 Mtraps/s | per-vCPU=   0.199 Mtraps/s | traps=198623
+4-vCPU getpid throughput (one space each)    | aggregate=   0.301 Mtraps/s | per-vCPU=   0.075 Mtraps/s | traps=150837
+8-vCPU getpid throughput (one space each)    | aggregate=   0.319 Mtraps/s | per-vCPU=   0.040 Mtraps/s | traps=159998
+usertrap counters (first space)              | patched sites=1 sigsys exits=24 patched exits=2045074
+```
+
+```text
+run 3 13:20:41 load: 36.30 29.30 24.40 df: 92%
+=== SeccompTrapPlatform (spin_ns=50us) multi-vCPU benchmark, patching off ===
+single-vCPU getpid trap                      | p50=    2.01 us | p99=  161.61 us | mean=   49.30 us | n=10000
+4 KiB mm ops, no vCPU running                | map p50=    2.54 us p99=   13.01 | protect p50=    1.33 us p99=    3.15 | unmap p50=    2.02 us p99=    5.78 | n=500
+4 KiB mm ops, another vCPU spinning          | map p50=  116.56 us p99= 3902.65 | protect p50=  113.86 us p99= 1060.42 | unmap p50=  115.46 us p99= 4049.20 | n=200
+                                             | spinner traps during window = 190
+1-vCPU getpid throughput (one space)         | aggregate=   0.119 Mtraps/s | per-vCPU=   0.119 Mtraps/s | traps=59458
+2-vCPU getpid throughput (one space)         | aggregate=   0.182 Mtraps/s | per-vCPU=   0.091 Mtraps/s | traps=91048
+4-vCPU getpid throughput (one space)         | aggregate=   0.052 Mtraps/s | per-vCPU=   0.013 Mtraps/s | traps=26025
+8-vCPU getpid throughput (one space)         | aggregate=   0.299 Mtraps/s | per-vCPU=   0.037 Mtraps/s | traps=149411
+1-vCPU getpid throughput (one space each)    | aggregate=   0.245 Mtraps/s | per-vCPU=   0.245 Mtraps/s | traps=122520
+2-vCPU getpid throughput (one space each)    | aggregate=   0.385 Mtraps/s | per-vCPU=   0.192 Mtraps/s | traps=192552
+4-vCPU getpid throughput (one space each)    | aggregate=   0.673 Mtraps/s | per-vCPU=   0.168 Mtraps/s | traps=336468
+8-vCPU getpid throughput (one space each)    | aggregate=   0.487 Mtraps/s | per-vCPU=   0.061 Mtraps/s | traps=244720
+usertrap counters (first space)              | patched sites=0 sigsys exits=699450 patched exits=0
+=== SeccompTrapPlatform (spin_ns=50us) multi-vCPU benchmark, patching on ===
+single-vCPU getpid trap                      | p50=    0.34 us | p99=    2.48 us | mean=    0.86 us | n=10000
+4 KiB mm ops, no vCPU running                | map p50=    2.25 us p99=   12.02 | protect p50=    1.06 us p99=    2.50 | unmap p50=    1.81 us p99=    5.23 | n=500
+4 KiB mm ops, another vCPU spinning          | map p50=    2.27 us p99=   21.65 | protect p50=    1.08 us p99=   15.33 | unmap p50=    1.82 us p99=    4.65 | n=200
+                                             | spinner traps during window = 11
+1-vCPU getpid throughput (one space)         | aggregate=   0.946 Mtraps/s | per-vCPU=   0.946 Mtraps/s | traps=472855
+2-vCPU getpid throughput (one space)         | aggregate=   0.032 Mtraps/s | per-vCPU=   0.016 Mtraps/s | traps=15970
+4-vCPU getpid throughput (one space)         | aggregate=   0.849 Mtraps/s | per-vCPU=   0.212 Mtraps/s | traps=424643
+8-vCPU getpid throughput (one space)         | aggregate=   0.629 Mtraps/s | per-vCPU=   0.079 Mtraps/s | traps=314789
+1-vCPU getpid throughput (one space each)    | aggregate=   0.212 Mtraps/s | per-vCPU=   0.212 Mtraps/s | traps=105873
+2-vCPU getpid throughput (one space each)    | aggregate=   0.574 Mtraps/s | per-vCPU=   0.287 Mtraps/s | traps=286992
+4-vCPU getpid throughput (one space each)    | aggregate=   1.145 Mtraps/s | per-vCPU=   0.286 Mtraps/s | traps=572861
+8-vCPU getpid throughput (one space each)    | aggregate=   1.530 Mtraps/s | per-vCPU=   0.191 Mtraps/s | traps=772366
+usertrap counters (first space)              | patched sites=1 sigsys exits=27 patched exits=1937050
+```
+
+```text
+run 4 13:20:51 load: 55.12 33.60 25.86 df: 92%
+=== SeccompTrapPlatform (spin_ns=50us) multi-vCPU benchmark, patching off ===
+single-vCPU getpid trap                      | p50=    2.01 us | p99=  118.04 us | mean=    7.92 us | n=10000
+4 KiB mm ops, no vCPU running                | map p50=    2.11 us p99=   23.18 | protect p50=    0.97 us p99=    3.36 | unmap p50=    1.69 us p99=    4.30 | n=500
+4 KiB mm ops, another vCPU spinning          | map p50=    2.14 us p99=  126.48 | protect p50=    0.93 us p99=  131.16 | unmap p50=    1.72 us p99=  148.08 | n=200
+                                             | spinner traps during window = 26
+1-vCPU getpid throughput (one space)         | aggregate=   0.156 Mtraps/s | per-vCPU=   0.156 Mtraps/s | traps=78044
+2-vCPU getpid throughput (one space)         | aggregate=   0.186 Mtraps/s | per-vCPU=   0.093 Mtraps/s | traps=92825
+4-vCPU getpid throughput (one space)         | aggregate=   0.318 Mtraps/s | per-vCPU=   0.079 Mtraps/s | traps=158858
+8-vCPU getpid throughput (one space)         | aggregate=   0.618 Mtraps/s | per-vCPU=   0.077 Mtraps/s | traps=309181
+1-vCPU getpid throughput (one space each)    | aggregate=   0.567 Mtraps/s | per-vCPU=   0.567 Mtraps/s | traps=283404
+2-vCPU getpid throughput (one space each)    | aggregate=   1.014 Mtraps/s | per-vCPU=   0.507 Mtraps/s | traps=507049
+4-vCPU getpid throughput (one space each)    | aggregate=   1.873 Mtraps/s | per-vCPU=   0.468 Mtraps/s | traps=936573
+8-vCPU getpid throughput (one space each)    | aggregate=   3.272 Mtraps/s | per-vCPU=   0.409 Mtraps/s | traps=1635823
+usertrap counters (first space)              | patched sites=0 sigsys exits=1610330 patched exits=0
+=== SeccompTrapPlatform (spin_ns=50us) multi-vCPU benchmark, patching on ===
+single-vCPU getpid trap                      | p50=    0.58 us | p99=    1.17 us | mean=    0.62 us | n=10000
+4 KiB mm ops, no vCPU running                | map p50=    1.80 us p99=    8.71 | protect p50=    0.92 us p99=    1.73 | unmap p50=    1.39 us p99=    9.28 | n=500
+4 KiB mm ops, another vCPU spinning          | map p50=    1.80 us p99=    8.68 | protect p50=    0.92 us p99=    3.45 | unmap p50=    1.39 us p99=    8.31 | n=200
+                                             | spinner traps during window = 13
+1-vCPU getpid throughput (one space)         | aggregate=   2.190 Mtraps/s | per-vCPU=   2.190 Mtraps/s | traps=1094888
+2-vCPU getpid throughput (one space)         | aggregate=   4.456 Mtraps/s | per-vCPU=   2.228 Mtraps/s | traps=2227885
+4-vCPU getpid throughput (one space)         | aggregate=   3.510 Mtraps/s | per-vCPU=   0.878 Mtraps/s | traps=1755014
+8-vCPU getpid throughput (one space)         | aggregate=   4.977 Mtraps/s | per-vCPU=   0.622 Mtraps/s | traps=2489018
+1-vCPU getpid throughput (one space each)    | aggregate=   2.481 Mtraps/s | per-vCPU=   2.481 Mtraps/s | traps=1240394
+2-vCPU getpid throughput (one space each)    | aggregate=   3.440 Mtraps/s | per-vCPU=   1.720 Mtraps/s | traps=1720065
+4-vCPU getpid throughput (one space each)    | aggregate=   5.887 Mtraps/s | per-vCPU=   1.472 Mtraps/s | traps=2943391
+8-vCPU getpid throughput (one space each)    | aggregate=   5.998 Mtraps/s | per-vCPU=   0.750 Mtraps/s | traps=2998981
+usertrap counters (first space)              | patched sites=1 sigsys exits=29 patched exits=11020535
+```
+
+```text
+run 5 13:21:00 load: 50.88 33.39 25.87 df: 92%
+=== SeccompTrapPlatform (spin_ns=50us) multi-vCPU benchmark, patching off ===
+single-vCPU getpid trap                      | p50=    1.85 us | p99=    3.96 us | mean=    2.03 us | n=10000
+4 KiB mm ops, no vCPU running                | map p50=    2.01 us p99=    5.84 | protect p50=    1.09 us p99=    2.17 | unmap p50=    1.64 us p99=    3.53 | n=500
+4 KiB mm ops, another vCPU spinning          | map p50=    1.93 us p99=    7.10 | protect p50=    1.08 us p99=    2.63 | unmap p50=    1.52 us p99=    2.13 | n=200
+                                             | spinner traps during window = 14
+1-vCPU getpid throughput (one space)         | aggregate=   0.500 Mtraps/s | per-vCPU=   0.500 Mtraps/s | traps=249815
+2-vCPU getpid throughput (one space)         | aggregate=   0.308 Mtraps/s | per-vCPU=   0.154 Mtraps/s | traps=154154
+4-vCPU getpid throughput (one space)         | aggregate=   0.296 Mtraps/s | per-vCPU=   0.074 Mtraps/s | traps=147911
+8-vCPU getpid throughput (one space)         | aggregate=   0.293 Mtraps/s | per-vCPU=   0.037 Mtraps/s | traps=146540
+1-vCPU getpid throughput (one space each)    | aggregate=   0.273 Mtraps/s | per-vCPU=   0.273 Mtraps/s | traps=136417
+2-vCPU getpid throughput (one space each)    | aggregate=   0.851 Mtraps/s | per-vCPU=   0.426 Mtraps/s | traps=425653
+4-vCPU getpid throughput (one space each)    | aggregate=   0.884 Mtraps/s | per-vCPU=   0.221 Mtraps/s | traps=442283
+8-vCPU getpid throughput (one space each)    | aggregate=   0.169 Mtraps/s | per-vCPU=   0.021 Mtraps/s | traps=84794
+usertrap counters (first space)              | patched sites=0 sigsys exits=1221761 patched exits=0
+=== SeccompTrapPlatform (spin_ns=50us) multi-vCPU benchmark, patching on ===
+single-vCPU getpid trap                      | p50=    0.38 us | p99=   43.72 us | mean=    2.01 us | n=10000
+4 KiB mm ops, no vCPU running                | map p50=    2.27 us p99=   11.18 | protect p50=    1.03 us p99=    3.81 | unmap p50=    1.81 us p99=    6.10 | n=500
+4 KiB mm ops, another vCPU spinning          | map p50=    3.13 us p99=  623.67 | protect p50=    1.51 us p99=  655.88 | unmap p50=    2.50 us p99=  604.77 | n=200
+                                             | spinner traps during window = 24
+1-vCPU getpid throughput (one space)         | aggregate=   1.088 Mtraps/s | per-vCPU=   1.088 Mtraps/s | traps=543989
+2-vCPU getpid throughput (one space)         | aggregate=   1.244 Mtraps/s | per-vCPU=   0.622 Mtraps/s | traps=622678
+4-vCPU getpid throughput (one space)         | aggregate=   2.325 Mtraps/s | per-vCPU=   0.581 Mtraps/s | traps=1162724
+8-vCPU getpid throughput (one space)         | aggregate=   4.730 Mtraps/s | per-vCPU=   0.591 Mtraps/s | traps=2365633
+1-vCPU getpid throughput (one space each)    | aggregate=   1.807 Mtraps/s | per-vCPU=   1.807 Mtraps/s | traps=903499
+2-vCPU getpid throughput (one space each)    | aggregate=   3.251 Mtraps/s | per-vCPU=   1.625 Mtraps/s | traps=1625280
+4-vCPU getpid throughput (one space each)    | aggregate=   4.624 Mtraps/s | per-vCPU=   1.156 Mtraps/s | traps=2311772
+8-vCPU getpid throughput (one space each)    | aggregate=   5.598 Mtraps/s | per-vCPU=   0.700 Mtraps/s | traps=2798891
+usertrap counters (first space)              | patched sites=2 sigsys exits=32 patched exits=7378173
+```
+
+## Warden (`cargo xtask bench runtime`)
+
+Full record (command, machine, raw output) in `crates/rvisor-bench/BENCHMARKS.md`, section "Runtime scoreboard with the libc-shaped `getpid` row" (commit `6edcb41`, five interleaved off/on pairs, load 19–20). `getpid` ns/call, median (min–max):
+
+| Row | native | runsc | rvisor off | rvisor on |
+|---|---|---|---|---|
+| `getpid` (`mov %rsi,%rax; syscall` at this commit, not patchable) | 87.3 (84.1–93.6) | 2,574.9 (2,478.6–2,729.8) | 1,796.9 (1,616.6–1,945.6) | 1,925.8 (1,839.0–1,998.5) |
+| `getpid`, libc-shaped `mov $39, %eax; syscall` | 86.8 (84.5–89.9) | 534.4 (456.6–693.3) | 1,724.2 (1,692.2–1,790.0) | **350.3 (319.2–576.7)** |
+
+`runsc --platform=systrap` patches the libc-shaped site too (534 ns against 2,575 ns on the unpatchable row), so that row is like-for-like: patched against patched.
+
+## Decisions driven by these measurements
+
+1. **Adopt syscall-site patching, on by default on `FSGSBASE` hosts**, with two known correctness limits until kernel-mm changes (issue #360; design doc section 3, "Limitation"): (1) a kernel `write(2)` or `ftruncate` into a mapped page-cache frame is not seen through a patched page; (2) a private page that is writable and executable in its VMA but write-protected by kernel-mm (fork, live snapshot) and unshared again, with a hot libc-shaped site, does not show the guest what kernel-mm `copy_out`/`zero_user` then write into that same page (syscall out-buffers, signal frames). The guest's own writes are fine (they fault and drop the patch). `RVISOR_SYSTRAP_PATCH=0` avoids both. Platform single-vCPU `getpid` p50 drops from 2.01 µs (1.85–2.05) to 0.58 µs (0.34–1.07); the ranges do not overlap in any run. Throughput of several vCPUs in one space, which flattened near 0.6 M/s with one `SIGSYS` + `rt_sigreturn` per syscall (process-wide `sighand->siglock`), rises to a median of 2.5 M/s at 8 vCPUs. The worst on-run (0.63) still overlaps the best off-run (0.67) at 8 vCPUs, so the size of the multi-vCPU gain is not settled on this host.
+2. **`map` / `protect` / `unmap` cost is unchanged within spread** (the patched-page index adds a mutex and a range lookup to writable `map`s once a space has patched pages).
+3. **Warden `getpid` through a patchable site: 1,724 → 350 ns (median), against 534 ns for patched `runsc`** in the same runs. The off/on ranges are far apart. rvisor's worst on-run (577 ns) overlaps `runsc`'s range (457–693 ns), so "faster than patched `runsc`" holds for the medians and four of five runs, not every run.
+4. **The fast path is still about 0.3 µs pinned, not the prototype's tens of ns.** Each syscall moves the full register block (four cache lines) plus the state line between cores, both ways, and runs the warden's `run` bookkeeping. Not profiled on this host.
+5. **Unpatchable sites may pay a little for hit counting** (rvisor `mov %rsi,%rax; syscall` row: 1,797 ns off, 1,926 ns on; the ranges overlap). Each `SIGSYS` exit takes the space's usertrap mutex and a hash lookup, even after a site is marked unpatchable. Not settled; a per-thread cache of unpatchable sites would remove it if a quieter run confirms the gap.
 
 # Device-descriptor mappings: `MapSource::Device` on the x86-64 `PtracePlatform` (`device_map`)
 
