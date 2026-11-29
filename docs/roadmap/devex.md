@@ -21,7 +21,23 @@ Snapshot at `origin/main` `12ef452` (2026-11-29). Swath owns: `crates/rvisor`, `
 ---
 
 ## In flight
-_(writing next)_
+
+- **PR #231 (Draft, `[contract]`) — branch `contract-rvisor-rpc-hooks` (worktree `/home/jackie/proj/rvisor-worktrees/contract-rvisor-rpc-hooks`, HEAD `b42017a`, pushed, clean):**
+  - **What:** 5 additive `rvisor-rpc` runtime hooks requested by `data` (Issue #111 / PR #185) + orchestrator's `crates/rvisor-rpc/BENCHMARKS.md` wording clarification: (1) `unix://` listener & client (Rust + Python), (2) lock-hoisted `ConnParseState` + `reply_slab` + `handle_unary_into`, (3) pipelined `FLAG_DURABLE` `flush_durable_batch` + `SyncClientConn::call_unary_batch`, (4) non-spawning `LazyResponder`/`UnaryResponder` (`park()`/`finish()`), (5) `max_connections` + adaptive `max_read_bytes_per_tick`.
+  - **Build & test status:** Verified locally at `b42017a` (`cargo test -p rvisor-rpc` 19/19 pass: `conformance_11` 3/3, `runtime_hooks` 5/5 including all review regressions, `stress_and_fuzz` 11/11; `cargo xtask check` exit 0; back-to-back `cargo bench -p rvisor-rpc --bench rvrp_vs_rvdt` showed no regression). GitHub CI (`Linux (x86_64)` + `Linux (arm64)`) is currently `IN_PROGRESS` on `b42017a` (**not yet verified green on CI**).
+  - **Review status:** Independent reviewer `de80c244` requested 5 blocking fixes (`GOAWAY` Dekker race, non-inline `FLAG_DURABLE` flush, duplicate active `stream_id`, staged reply ordering + `reply_slab` cap/shrink, `SyncClientConn` poisoning) + 5 nits; ALL resolved in `b42017a` and re-reviewed **APPROVED** by `de80c244` with zero open findings.
+  - **What is left:** Wait for both CI checks on `b42017a` to pass, then run `gh pr ready 231` and notify the orchestrator + `data` lead (NEVER self-merge `[contract]` PRs).
+- **Branch `devex-sdk-cli-rvrpc` (worktree `/home/jackie/proj/rvisor-worktrees/devex-sdk-cli-rvrpc`, HEAD `4bb8089`, clean, no local commits, no PR yet):**
+  - **What:** Empty worktree created to wire production `rvisor-rpc` (`RVRP` v2) into `rvisor-sdk`, `rvisor` CLI + `rvisor local up`, and Python SDK + `e2e/` against `control` PR #224 (`rvisor-infra-api --rpc-listen`, now merged on `main` at `12ef452`).
+  - **Build & test status:** Identical to ancestor `4bb8089`; behind `origin/main` by 1 commit (`12ef452`). No uncommitted work.
+  - **What is left:** Rebase/fast-forward to `origin/main` (`12ef452`) and implement Step 3 below.
+- **Base swath worktree `/home/jackie/proj/rvisor-worktrees/lead-devex` (branch `lead-devex`, HEAD `4bb8089`, clean, no local commits):** Behind `origin/main` by 1 commit (`12ef452`); fast-forward before starting new work.
+- **Already-merged stale devex worktrees (clean, pushed, safe to `git worktree remove`):** `devex-bench-freestanding-probe` (PR #206), `devex-compute-primitives-sdk` (PR #222), `devex-docs-ci-timeout` (PR #198), `devex-e2e-runtime-bench-integration` (PR #211), `devex-m5-aliases-ingress-sdk` (PR #203). Zero uncommitted changes in any of them.
+- **Peer open PRs directly affecting devex:**
+  - **PR #217 (`[kernel][platform]` x86-64 Gate G1 `rvisor-warden`, open, `CONFLICTING`):** Touches 4 devex files (`.github/workflows/ci.yml`, `crates/rvisor-conformance/tests/acceptance_i1.rs`, `crates/xtask/src/main.rs`, `fixtures/spinloop_raw_sigaction.rs`); devex-lead `+1/APPROVED` already posted, awaiting author rebase onto `main`.
+  - **PR #236 (`[storage][kernel]` `rvisor-warden --run --snapshot-roundtrip <blob-dir>`, open, `MERGEABLE`):** Implements the warden side of PR #230's `rvisor-bench runtime` snapshot/restore hook.
+  - **PR #191 (`[network]` live 4-layer guest TCP 3-column benchmark, open, `MERGEABLE`):** Prerequisite for integrating network 3-column workload into `rvisor-bench` (Issue #192).
+  - **PR #233 (`[storage][kernel]` `snapshot_runsc_bench`, open, `MERGEABLE`):** Standalone 16 MiB checkpoint/restore comparator benchmark.
 
 ## Next steps, in order
 _(writing next)_
