@@ -354,3 +354,32 @@ What was decided from it:
 - **Superseded after review (PR #271):** the scan is gone. `IngressDirectory` now keeps a `service_id -> hosts` index, so `service_auth` reads only that service's routes. The reason was the reviewer's amplification finding: routers poll the snapshot within `max_age_ms` (5 s), so each poll has to be cheap. The index has **not been re-measured** (the shared disk was nearly full, so no `--release` build was made). The two `service_auth` / `authorize_service_request` rows above describe the scan, not the index; re-run the command above to replace them.
 - **The signer parses the PKCS#8 key on every call (interim, simplicity).** Parsing costs 6–8 µs on P-256 and 13–16 µs on Ed25519 in trials 1–2 (trial 3 ran under host load; P-384 is about 2x its sign), which is above the spread. A parsed-key cache keyed by `(tenant_id, cert_id)` and the key bytes would buy that back. It was not built: the sign endpoint is rate-limited per tenant (100/s default) and sits behind an HTTP round trip. Reopen if signing shows in API CPU profiles under handshake load.
 - Not measured: the HTTP round trip of either internal endpoint, contention with concurrent writers on the directory lock, and anything beyond one host.
+## Arm 6: accept loop, 5 ms poll vs blocking accept (fresh connection per create)
+
+**Command:** `cargo bench -p rvisor-infra-api --bench api_perf -- arm6` (one `POST /v1/sandboxes` per fresh TCP connection, 1 shard, buffered WAL, c=1, n=2,000 after 200 warm-up).
+**Build:** `bench` profile, `rustc 1.100.0 (0ef1bc386 2026-11-09)`. "poll" is the same bench binary built with `src/lib.rs` from `origin/main` at `2a9273a` (non-blocking listener, 5 ms sleep on `WouldBlock`); "blocking" is commit `9449b86` (blocking `accept`, shutdown wakes it with one loopback connect). Both binaries built back to back and run alternately in one session. To rebuild "poll": `git checkout 2a9273a -- crates/rvisor-infra-api/src/lib.rs` on this branch, then the same command.
+**Machine:** x86-64, AMD Ryzen 9 9950X3D 16C/32T, 78 GiB, Ubuntu 24.04 under WSL2, Linux 6.18. Shared host, load average 43–54 during the runs (other swaths' builds), which widens the tails.
+
+| trial | poll p50 | poll p99 | blocking p50 | blocking p99 |
+|---|---|---|---|---|
+| 1 | 5125.6 µs | 11209.7 µs | 745.5 µs | 7116.3 µs |
+| 2 | 5159.3 µs | 12486.3 µs | 700.4 µs | 4360.3 µs |
+| 3 | 5144.8 µs | 17572.0 µs | 742.4 µs | 1816.1 µs |
+| 4 | 5183.2 µs | 21914.2 µs | 761.3 µs | 12191.1 µs |
+
+Raw output (verbatim):
+
+```
+trial 1 poll: fresh-conn c=1 n=2000: p50 5125.6 us, p95 7886.5 us, p99 11209.7 us, mean 5336.7 us
+trial 1 blocking: fresh-conn c=1 n=2000: p50 745.5 us, p95 4300.1 us, p99 7116.3 us, mean 1451.9 us
+trial 2 poll: fresh-conn c=1 n=2000: p50 5159.3 us, p95 9105.1 us, p99 12486.3 us, mean 5582.5 us
+trial 2 blocking: fresh-conn c=1 n=2000: p50 700.4 us, p95 2015.3 us, p99 4360.3 us, mean 884.0 us
+trial 3 poll: fresh-conn c=1 n=2000: p50 5144.8 us, p95 9177.3 us, p99 17572.0 us, mean 5693.5 us
+trial 3 blocking: fresh-conn c=1 n=2000: p50 742.4 us, p95 993.6 us, p99 1816.1 us, mean 783.9 us
+trial 4 poll: fresh-conn c=1 n=2000: p50 5183.2 us, p95 11999.0 us, p99 21914.2 us, mean 6195.2 us
+trial 4 blocking: fresh-conn c=1 n=2000: p50 761.3 us, p95 5095.3 us, p99 12191.1 us, mean 1739.0 us
+```
+
+(The first attempt at trial 3 was cut short by the host disk filling; trials 3 and 4 above were rerun after space was freed.)
+
+**Decision:** blocking accept. The poll put a 0–5 ms wait in front of every new connection; this client reconnects in lockstep with the loop, so it lands just after the loop went to sleep and pays nearly the full 5 ms; clients arriving independently would pay about 2.5 ms on average. Only the p50 is settled (p99 and mean spreads are wide on this shared host) (p50 5.1 ms vs 0.70–0.76 ms blocking, spread far smaller than the gap). Keep-alive arms 1 and 5 are unaffected by this change. **Reopen if:** the API moves to an event loop that multiplexes the listener with other sources.

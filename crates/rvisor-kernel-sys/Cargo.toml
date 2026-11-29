@@ -26,5 +26,9 @@ rvisor-kernel-platform = { workspace = true }
 [target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dev-dependencies]
 rvisor-kernel-platform = { workspace = true }
 
+[[bench]]
+name = "f5_dynamic_exec"
+harness = false
+
 [lints]
 workspace = true

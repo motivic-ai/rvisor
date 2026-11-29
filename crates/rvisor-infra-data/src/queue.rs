@@ -10,7 +10,7 @@ use rvisor_blob::BlobId;
 
 use crate::catalog::{BlobSpiller, StoredValue};
 use crate::error::DataError;
-use crate::proto::{BinWriter, MAX_DATA_FRAME_LEN, QueuePutResp, QueueStatsResp};
+use crate::proto::{BinReader, BinWriter, MAX_DATA_FRAME_LEN, QueuePutResp, QueueStatsResp};
 use crate::ring::MAX_LONG_POLL_WAIT_MS;
 use crate::util::{Clock, FastBuildHasher};
 
@@ -409,7 +409,7 @@ impl QueueObject {
     /// `single_reader == true || auto_ack == true`, and encode directly into `out`.
     ///
     /// Resolves any spilled blobs BEFORE popping or claiming entries so a blob read error never
-    /// loses messages.
+    /// loses messages. Returns the delivery IDs left in flight (none on the fast path).
     #[allow(clippy::too_many_arguments)]
     pub fn get_into_writer(
         &self,
@@ -438,7 +438,7 @@ impl QueueObject {
         };
 
         loop {
-            let mut delivered_seqs = Vec::new();
+            let mut delivery_ids = Vec::new();
             let peeked_spilled: Option<(bool, Vec<(u64, StoredValue)>)>;
 
             {
@@ -485,7 +485,7 @@ impl QueueObject {
 
                 if g.ready.is_empty() {
                     out.write_u32(0);
-                    return Ok(delivered_seqs);
+                    return Ok(delivery_ids);
                 }
 
                 let mut wire_bytes = 4usize;
@@ -518,7 +518,6 @@ impl QueueObject {
                         for _ in 0..count {
                             let item = g.ready.pop_front().unwrap();
                             g.total_acked += 1;
-                            delivered_seqs.push(item.seq);
                             out.write_u64(0);
                             out.write_u64(item.seq);
                             out.write_u32(item.attempts + 1);
@@ -526,7 +525,7 @@ impl QueueObject {
                                 out.write_bytes(slice);
                             }
                         }
-                        return Ok(delivered_seqs);
+                        return Ok(delivery_ids);
                     }
 
                     let now_ms = clock.now_ms();
@@ -545,7 +544,7 @@ impl QueueObject {
                         g.next_delivery_id += 1;
                         let seq = item.seq;
                         let attempts = item.attempts;
-                        delivered_seqs.push(seq);
+                        delivery_ids.push(did);
                         out.write_u64(did);
                         out.write_u64(seq);
                         out.write_u32(attempts);
@@ -563,7 +562,7 @@ impl QueueObject {
                             },
                         );
                     }
-                    return Ok(delivered_seqs);
+                    return Ok(delivery_ids);
                 }
 
                 // Spilled path: peek without popping or claiming so a blob read error never loses
@@ -614,14 +613,13 @@ impl QueueObject {
                         let bytes = resolved_map.remove(&seq).unwrap();
                         if fast_path {
                             g.total_acked += 1;
-                            delivered_seqs.push(seq);
                             claimed.push((0, seq, item.attempts + 1, bytes));
                         } else {
                             item.attempts += 1;
                             let did = g.next_delivery_id;
                             g.next_delivery_id += 1;
                             let attempts = item.attempts;
-                            delivered_seqs.push(seq);
+                            delivery_ids.push(did);
                             g.expirations.insert((expires_at_ms, did), ());
                             g.in_flight.insert(
                                 did,
@@ -649,7 +647,7 @@ impl QueueObject {
                     out.write_u32(attempts);
                     out.write_bytes(&bytes);
                 }
-                return Ok(delivered_seqs);
+                return Ok(delivery_ids);
             }
         }
     }
@@ -774,5 +772,72 @@ impl QueueObject {
             total_redelivered: g.total_redelivered,
             single_reader: g.single_reader,
         }
+    }
+
+    /// Encode canonical self-contained binary state for Raft snapshotting.
+    ///
+    /// Unacknowledged `in_flight` entries are folded back into `ready` ordered by `seq`,
+    /// matching WAL crash-recovery semantics.
+    pub fn encode_snapshot(
+        &self,
+        spiller: &BlobSpiller,
+        w: &mut BinWriter,
+    ) -> Result<(), DataError> {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        w.write_u64(g.next_seq);
+        w.write_u64(g.total_enqueued);
+        w.write_u64(g.total_acked);
+        w.write_u64(g.total_redelivered);
+
+        let mut all: Vec<&QueueEntry> = Vec::with_capacity(g.ready.len() + g.in_flight.len());
+        all.extend(g.ready.iter());
+        all.extend(g.in_flight.values().map(|inf| &inf.entry));
+        all.sort_unstable_by_key(|e| e.seq);
+
+        w.write_u32(all.len() as u32);
+        for entry in all {
+            w.write_u64(entry.seq);
+            w.write_u32(entry.attempts);
+            spiller.encode_wal_value(&entry.payload, true, w)?;
+        }
+        Ok(())
+    }
+
+    /// Restore queue state from a snapshot produced by [`Self::encode_snapshot`].
+    pub fn restore_snapshot(
+        &self,
+        spiller: &BlobSpiller,
+        r: &mut BinReader<'_>,
+    ) -> Result<(), DataError> {
+        let next_seq = r.read_u64()?;
+        let total_enqueued = r.read_u64()?;
+        let total_acked = r.read_u64()?;
+        let total_redelivered = r.read_u64()?;
+        let count = r.read_checked_count(17)?;
+        let mut ready = VecDeque::with_capacity(count);
+        for _ in 0..count {
+            let seq = r.read_u64()?;
+            let attempts = r.read_u32()?;
+            let payload = spiller.decode_wal_value(r)?;
+            ready.push_back(QueueEntry {
+                seq,
+                attempts,
+                payload,
+            });
+        }
+
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.next_seq = next_seq;
+        g.next_delivery_id = 1;
+        g.total_enqueued = total_enqueued;
+        g.total_acked = total_acked;
+        g.total_redelivered = total_redelivered;
+        g.ready = ready;
+        g.in_flight.clear();
+        g.expirations.clear();
+        if g.waiters > 0 {
+            self.cv.notify_all();
+        }
+        Ok(())
     }
 }
