@@ -133,10 +133,12 @@ impl CpuFeatures {
             && (baseline.ctr_el0 == 0 || self.ctr_el0 == baseline.ctr_el0)
     }
 
-    /// What a guest on a host described by `self` is shown, and what a snapshot of it needs:
-    /// the [`hwcap::GUEST`] / [`hwcap2::GUEST`] subset of the host's bits, and the
-    /// `DCZID_EL0` / `CTR_EL0` values the guest reads directly and caches. ID registers stay 0
-    /// (no constraint): the guest is not told it may read them (`HWCAP_CPUID` is hidden).
+    /// What a guest booted on a host described by `self` is shown, and what a restore host must
+    /// offer (`host.is_superset_of(&view)`): the [`hwcap::GUEST`] / [`hwcap2::GUEST`] subset of
+    /// the host's bits, and the `DCZID_EL0` / `CTR_EL0` values the guest reads directly and
+    /// caches. ID registers stay 0 (no constraint): the guest is not told it may read them
+    /// (`HWCAP_CPUID` is hidden). Computed once at boot; a restored sandbox keeps, shows and
+    /// records again the view it was booted with, never one recomputed on the new host.
     pub const fn guest_view(&self) -> Self {
         Self {
             hwcap: self.hwcap & hwcap::GUEST,
@@ -188,10 +190,12 @@ pub mod hwcap {
     pub const PACA: u64 = 1 << 30;
     pub const PACG: u64 = 1 << 31;
 
-    /// Bits a guest may be shown: instructions whose only state is the general registers,
-    /// NZCV/`PSTATE` and FPSIMD, which every backend and the signal frame carry. Not shown:
-    /// `SVE` (Z/P/FFR and the vector length are not carried), `PACA`/`PACG` (the keys belong to
-    /// the host process), `CPUID` (ID registers read from EL0 are the host's), `SSBS`, `SB`.
+    /// Bits a guest may be shown (an allowlist; every bit not listed is hidden): instructions
+    /// whose only state is the general registers, NZCV/`PSTATE` and FPSIMD, which every backend
+    /// and the signal frame carry; the same set gVisor gives. Hidden on purpose: `SVE` (Z/P/FFR
+    /// and the vector length are not carried), `PACA` (the platform turns the guest's address
+    /// keys off), `PACG` (the generic key cannot be turned off and is per process), `CPUID` (ID
+    /// registers read from EL0 are the host's), `SSBS` and `SB` (no software needs them).
     pub const GUEST: u64 = FP
         | ASIMD
         | EVTSTRM
@@ -235,8 +239,9 @@ pub mod hwcap2 {
     pub const SME: u64 = 1 << 23;
     pub const MOPS: u64 = 1 << 43;
 
-    /// Bits a guest may be shown. Not shown: every SVE and SME bit, `BTI` (guest `PROT_BTI` is
-    /// refused), `MTE` (tags are not carried and `PROT_MTE` is refused), `MOPS`, `RNG`.
+    /// Bits a guest may be shown (an allowlist; every bit not listed is hidden). Hidden on
+    /// purpose: every SVE and SME bit, `BTI` (guest `PROT_BTI` is refused), `MTE` (tags are not
+    /// carried and `PROT_MTE` is refused), `MOPS` and `RNG` (on no target host; revisit then).
     pub const GUEST: u64 = DCPODP | FLAGM2 | FRINT | I8MM | BF16 | DGH;
 }
 
@@ -594,7 +599,7 @@ mod tests {
 
     #[test]
     fn arm64_guest_view_keeps_stateless_bits_and_cache_geometry_only() {
-        // AT_HWCAP / AT_HWCAP2 of an Apple M3 Pro under Linux 6.12 and of a Neoverse-V1-like host.
+        // AT_HWCAP / AT_HWCAP2 of an Apple M3 Pro under Linux 6.12, then a synthetic SVE/SME/MOPS host.
         let m3 = CpuFeatures {
             hwcap: 0xefb3_ffff,
             hwcap2: 0x0012_4181,
@@ -610,8 +615,7 @@ mod tests {
             0
         );
         assert_eq!(g.hwcap2 & (hwcap2::BTI | hwcap2::MTE), 0);
-        assert_eq!(g.hwcap & hwcap::ATOMICS, hwcap::ATOMICS);
-        assert_eq!(g.hwcap & hwcap::AES, hwcap::AES);
+        assert_eq!(g.hwcap, 0x0fb3_f7ff);
         assert_eq!(
             g.hwcap2,
             hwcap2::DCPODP | hwcap2::FLAGM2 | hwcap2::FRINT | hwcap2::BF16
