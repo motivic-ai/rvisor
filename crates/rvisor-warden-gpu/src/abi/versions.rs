@@ -14678,7 +14678,7 @@ pub(crate) static UVM: [UvmIoctlSpec; 92] = [
         cmd: 0x1a,
         name_ref: NameRef::new(13345, 26),
         struct_name_ref: NameRef::new(13345, 33),
-        kind: IoctlKind::Simple { size: 20 },
+        kind: IoctlKind::Custom(HandlerKind::UvmHasUuid),
         required_caps: DriverCapabilities::COMPUTE.union(DriverCapabilities::UTILITY),
         max_payload: 20,
     }, // UVM_UNREGISTER_GPU_VASPACE
@@ -14694,7 +14694,7 @@ pub(crate) static UVM: [UvmIoctlSpec; 92] = [
         cmd: 0x1c,
         name_ref: NameRef::new(15424, 22),
         struct_name_ref: NameRef::new(15424, 29),
-        kind: IoctlKind::Simple { size: 28 },
+        kind: IoctlKind::Custom(HandlerKind::UvmHasUuid),
         required_caps: DriverCapabilities::COMPUTE.union(DriverCapabilities::UTILITY),
         max_payload: 28,
     }, // UVM_UNREGISTER_CHANNEL
@@ -14702,7 +14702,7 @@ pub(crate) static UVM: [UvmIoctlSpec; 92] = [
         cmd: 0x1d,
         name_ref: NameRef::new(15395, 22),
         struct_name_ref: NameRef::new(15395, 29),
-        kind: IoctlKind::Simple { size: 36 },
+        kind: IoctlKind::Custom(HandlerKind::UvmHasUuid),
         required_caps: DriverCapabilities::COMPUTE.union(DriverCapabilities::UTILITY),
         max_payload: 36,
     }, // UVM_ENABLE_PEER_ACCESS
@@ -14710,7 +14710,7 @@ pub(crate) static UVM: [UvmIoctlSpec; 92] = [
         cmd: 0x1e,
         name_ref: NameRef::new(14898, 23),
         struct_name_ref: NameRef::new(14898, 30),
-        kind: IoctlKind::Simple { size: 36 },
+        kind: IoctlKind::Custom(HandlerKind::UvmHasUuid),
         required_caps: DriverCapabilities::COMPUTE.union(DriverCapabilities::UTILITY),
         max_payload: 36,
     }, // UVM_DISABLE_PEER_ACCESS
@@ -14750,7 +14750,7 @@ pub(crate) static UVM: [UvmIoctlSpec; 92] = [
         cmd: 0x26,
         name_ref: NameRef::new(13345, 18),
         struct_name_ref: NameRef::new(16719, 25),
-        kind: IoctlKind::Simple { size: 20 },
+        kind: IoctlKind::Custom(HandlerKind::UvmHasUuid),
         required_caps: DriverCapabilities::COMPUTE.union(DriverCapabilities::UTILITY),
         max_payload: 20,
     }, // UVM_UNREGISTER_GPU
@@ -14766,7 +14766,7 @@ pub(crate) static UVM: [UvmIoctlSpec; 92] = [
         cmd: 0x2a,
         name_ref: NameRef::new(13312, 26),
         struct_name_ref: NameRef::new(13312, 33),
-        kind: IoctlKind::Simple { size: 40 },
+        kind: IoctlKind::Custom(HandlerKind::UvmHasUuid),
         required_caps: DriverCapabilities::COMPUTE.union(DriverCapabilities::UTILITY),
         max_payload: 40,
     }, // UVM_SET_PREFERRED_LOCATION
@@ -14798,7 +14798,7 @@ pub(crate) static UVM: [UvmIoctlSpec; 92] = [
         cmd: 0x2e,
         name_ref: NameRef::new(16592, 19),
         struct_name_ref: NameRef::new(16592, 26),
-        kind: IoctlKind::Simple { size: 40 },
+        kind: IoctlKind::Custom(HandlerKind::UvmHasUuid),
         required_caps: DriverCapabilities::COMPUTE.union(DriverCapabilities::UTILITY),
         max_payload: 40,
     }, // UVM_SET_ACCESSED_BY
@@ -14806,7 +14806,7 @@ pub(crate) static UVM: [UvmIoctlSpec; 92] = [
         cmd: 0x2f,
         name_ref: NameRef::new(15902, 21),
         struct_name_ref: NameRef::new(15902, 28),
-        kind: IoctlKind::Simple { size: 40 },
+        kind: IoctlKind::Custom(HandlerKind::UvmHasUuid),
         required_caps: DriverCapabilities::COMPUTE.union(DriverCapabilities::UTILITY),
         max_payload: 40,
     }, // UVM_UNSET_ACCESSED_BY
@@ -14814,7 +14814,7 @@ pub(crate) static UVM: [UvmIoctlSpec; 92] = [
         cmd: 0x33,
         name_ref: NameRef::new(14958, 11),
         struct_name_ref: NameRef::new(18241, 18),
-        kind: IoctlKind::Simple { size: 80 },
+        kind: IoctlKind::Custom(HandlerKind::UvmHasUuid),
         required_caps: DriverCapabilities::COMPUTE.union(DriverCapabilities::UTILITY),
         max_payload: 80,
     }, // UVM_MIGRATE
@@ -14822,7 +14822,7 @@ pub(crate) static UVM: [UvmIoctlSpec; 92] = [
         cmd: 0x35,
         name_ref: NameRef::new(14958, 23),
         struct_name_ref: NameRef::new(14958, 30),
-        kind: IoctlKind::Simple { size: 32 },
+        kind: IoctlKind::Custom(HandlerKind::UvmHasUuid),
         required_caps: DriverCapabilities::COMPUTE.union(DriverCapabilities::UTILITY),
         max_payload: 32,
     }, // UVM_MIGRATE_RANGE_GROUP
@@ -14830,7 +14830,7 @@ pub(crate) static UVM: [UvmIoctlSpec; 92] = [
         cmd: 0x41,
         name_ref: NameRef::new(6763, 34),
         struct_name_ref: NameRef::new(6763, 41),
-        kind: IoctlKind::Simple { size: 40 },
+        kind: IoctlKind::Custom(HandlerKind::UvmHasUuid),
         required_caps: DriverCapabilities::COMPUTE.union(DriverCapabilities::UTILITY),
         max_payload: 40,
     }, // UVM_MAP_DYNAMIC_PARALLELISM_REGION
@@ -14838,7 +14838,7 @@ pub(crate) static UVM: [UvmIoctlSpec; 92] = [
         cmd: 0x42,
         name_ref: NameRef::new(16694, 18),
         struct_name_ref: NameRef::new(16694, 25),
-        kind: IoctlKind::Simple { size: 40 },
+        kind: IoctlKind::Custom(HandlerKind::UvmHasUuid),
         required_caps: DriverCapabilities::COMPUTE.union(DriverCapabilities::UTILITY),
         max_payload: 40,
     }, // UVM_UNMAP_EXTERNAL
@@ -14846,7 +14846,7 @@ pub(crate) static UVM: [UvmIoctlSpec; 92] = [
         cmd: 0x44,
         name_ref: NameRef::new(14325, 24),
         struct_name_ref: NameRef::new(14325, 31),
-        kind: IoctlKind::Simple { size: 9248 },
+        kind: IoctlKind::Custom(HandlerKind::UvmHasUuid),
         required_caps: DriverCapabilities::COMPUTE.union(DriverCapabilities::UTILITY),
         max_payload: 9248,
     }, // UVM_ALLOC_SEMAPHORE_POOL
@@ -14854,7 +14854,7 @@ pub(crate) static UVM: [UvmIoctlSpec; 92] = [
         cmd: 0x46,
         name_ref: NameRef::new(9880, 30),
         struct_name_ref: NameRef::new(9880, 37),
-        kind: IoctlKind::Simple { size: 24 },
+        kind: IoctlKind::Custom(HandlerKind::UvmHasUuid),
         required_caps: DriverCapabilities::VIDEO,
         max_payload: 24,
     }, // UVM_PAGEABLE_MEM_ACCESS_ON_GPU
@@ -14878,7 +14878,7 @@ pub(crate) static UVM: [UvmIoctlSpec; 92] = [
         cmd: 0x4a,
         name_ref: NameRef::new(14928, 23),
         struct_name_ref: NameRef::new(14928, 30),
-        kind: IoctlKind::Simple { size: 40 },
+        kind: IoctlKind::Custom(HandlerKind::UvmHasUuid),
         required_caps: DriverCapabilities::COMPUTE.union(DriverCapabilities::UTILITY),
         max_payload: 40,
     }, // UVM_MAP_EXTERNAL_SPARSE
@@ -14934,7 +14934,7 @@ pub(crate) static UVM: [UvmIoctlSpec; 92] = [
         cmd: 0x1a,
         name_ref: NameRef::new(13345, 26),
         struct_name_ref: NameRef::new(13345, 33),
-        kind: IoctlKind::Simple { size: 20 },
+        kind: IoctlKind::Custom(HandlerKind::UvmHasUuid),
         required_caps: DriverCapabilities::COMPUTE.union(DriverCapabilities::UTILITY),
         max_payload: 20,
     }, // UVM_UNREGISTER_GPU_VASPACE
@@ -14958,7 +14958,7 @@ pub(crate) static UVM: [UvmIoctlSpec; 92] = [
         cmd: 0x1d,
         name_ref: NameRef::new(15395, 22),
         struct_name_ref: NameRef::new(15395, 29),
-        kind: IoctlKind::Simple { size: 36 },
+        kind: IoctlKind::Custom(HandlerKind::UvmHasUuid),
         required_caps: DriverCapabilities::COMPUTE.union(DriverCapabilities::UTILITY),
         max_payload: 36,
     }, // UVM_ENABLE_PEER_ACCESS
@@ -14966,7 +14966,7 @@ pub(crate) static UVM: [UvmIoctlSpec; 92] = [
         cmd: 0x1e,
         name_ref: NameRef::new(14898, 23),
         struct_name_ref: NameRef::new(14898, 30),
-        kind: IoctlKind::Simple { size: 36 },
+        kind: IoctlKind::Custom(HandlerKind::UvmHasUuid),
         required_caps: DriverCapabilities::COMPUTE.union(DriverCapabilities::UTILITY),
         max_payload: 36,
     }, // UVM_DISABLE_PEER_ACCESS
@@ -15006,7 +15006,7 @@ pub(crate) static UVM: [UvmIoctlSpec; 92] = [
         cmd: 0x26,
         name_ref: NameRef::new(13345, 18),
         struct_name_ref: NameRef::new(16719, 25),
-        kind: IoctlKind::Simple { size: 20 },
+        kind: IoctlKind::Custom(HandlerKind::UvmHasUuid),
         required_caps: DriverCapabilities::COMPUTE.union(DriverCapabilities::UTILITY),
         max_payload: 20,
     }, // UVM_UNREGISTER_GPU
@@ -15022,7 +15022,7 @@ pub(crate) static UVM: [UvmIoctlSpec; 92] = [
         cmd: 0x2a,
         name_ref: NameRef::new(13312, 26),
         struct_name_ref: NameRef::new(13312, 33),
-        kind: IoctlKind::Simple { size: 40 },
+        kind: IoctlKind::Custom(HandlerKind::UvmHasUuid),
         required_caps: DriverCapabilities::COMPUTE.union(DriverCapabilities::UTILITY),
         max_payload: 40,
     }, // UVM_SET_PREFERRED_LOCATION
@@ -15054,7 +15054,7 @@ pub(crate) static UVM: [UvmIoctlSpec; 92] = [
         cmd: 0x2e,
         name_ref: NameRef::new(16592, 19),
         struct_name_ref: NameRef::new(16592, 26),
-        kind: IoctlKind::Simple { size: 40 },
+        kind: IoctlKind::Custom(HandlerKind::UvmHasUuid),
         required_caps: DriverCapabilities::COMPUTE.union(DriverCapabilities::UTILITY),
         max_payload: 40,
     }, // UVM_SET_ACCESSED_BY
@@ -15062,7 +15062,7 @@ pub(crate) static UVM: [UvmIoctlSpec; 92] = [
         cmd: 0x2f,
         name_ref: NameRef::new(15902, 21),
         struct_name_ref: NameRef::new(15902, 28),
-        kind: IoctlKind::Simple { size: 40 },
+        kind: IoctlKind::Custom(HandlerKind::UvmHasUuid),
         required_caps: DriverCapabilities::COMPUTE.union(DriverCapabilities::UTILITY),
         max_payload: 40,
     }, // UVM_UNSET_ACCESSED_BY
@@ -15070,7 +15070,7 @@ pub(crate) static UVM: [UvmIoctlSpec; 92] = [
         cmd: 0x33,
         name_ref: NameRef::new(14958, 11),
         struct_name_ref: NameRef::new(18241, 18),
-        kind: IoctlKind::Simple { size: 80 },
+        kind: IoctlKind::Custom(HandlerKind::UvmHasUuid),
         required_caps: DriverCapabilities::COMPUTE.union(DriverCapabilities::UTILITY),
         max_payload: 80,
     }, // UVM_MIGRATE
@@ -15078,7 +15078,7 @@ pub(crate) static UVM: [UvmIoctlSpec; 92] = [
         cmd: 0x35,
         name_ref: NameRef::new(14958, 23),
         struct_name_ref: NameRef::new(14958, 30),
-        kind: IoctlKind::Simple { size: 32 },
+        kind: IoctlKind::Custom(HandlerKind::UvmHasUuid),
         required_caps: DriverCapabilities::COMPUTE.union(DriverCapabilities::UTILITY),
         max_payload: 32,
     }, // UVM_MIGRATE_RANGE_GROUP
@@ -15086,7 +15086,7 @@ pub(crate) static UVM: [UvmIoctlSpec; 92] = [
         cmd: 0x41,
         name_ref: NameRef::new(6763, 34),
         struct_name_ref: NameRef::new(6763, 41),
-        kind: IoctlKind::Simple { size: 40 },
+        kind: IoctlKind::Custom(HandlerKind::UvmHasUuid),
         required_caps: DriverCapabilities::COMPUTE.union(DriverCapabilities::UTILITY),
         max_payload: 40,
     }, // UVM_MAP_DYNAMIC_PARALLELISM_REGION
@@ -15094,7 +15094,7 @@ pub(crate) static UVM: [UvmIoctlSpec; 92] = [
         cmd: 0x42,
         name_ref: NameRef::new(16694, 18),
         struct_name_ref: NameRef::new(16694, 25),
-        kind: IoctlKind::Simple { size: 40 },
+        kind: IoctlKind::Custom(HandlerKind::UvmHasUuid),
         required_caps: DriverCapabilities::COMPUTE.union(DriverCapabilities::UTILITY),
         max_payload: 40,
     }, // UVM_UNMAP_EXTERNAL
@@ -15102,7 +15102,7 @@ pub(crate) static UVM: [UvmIoctlSpec; 92] = [
         cmd: 0x44,
         name_ref: NameRef::new(14325, 24),
         struct_name_ref: NameRef::new(14325, 31),
-        kind: IoctlKind::Simple { size: 9248 },
+        kind: IoctlKind::Custom(HandlerKind::UvmHasUuid),
         required_caps: DriverCapabilities::COMPUTE.union(DriverCapabilities::UTILITY),
         max_payload: 9248,
     }, // UVM_ALLOC_SEMAPHORE_POOL
@@ -15110,7 +15110,7 @@ pub(crate) static UVM: [UvmIoctlSpec; 92] = [
         cmd: 0x46,
         name_ref: NameRef::new(9880, 30),
         struct_name_ref: NameRef::new(9880, 37),
-        kind: IoctlKind::Simple { size: 24 },
+        kind: IoctlKind::Custom(HandlerKind::UvmHasUuid),
         required_caps: DriverCapabilities::VIDEO,
         max_payload: 24,
     }, // UVM_PAGEABLE_MEM_ACCESS_ON_GPU
@@ -15134,7 +15134,7 @@ pub(crate) static UVM: [UvmIoctlSpec; 92] = [
         cmd: 0x4a,
         name_ref: NameRef::new(14928, 23),
         struct_name_ref: NameRef::new(14928, 30),
-        kind: IoctlKind::Simple { size: 40 },
+        kind: IoctlKind::Custom(HandlerKind::UvmHasUuid),
         required_caps: DriverCapabilities::COMPUTE.union(DriverCapabilities::UTILITY),
         max_payload: 40,
     }, // UVM_MAP_EXTERNAL_SPARSE
@@ -15174,7 +15174,7 @@ pub(crate) static UVM: [UvmIoctlSpec; 92] = [
         cmd: 0x1a,
         name_ref: NameRef::new(13345, 26),
         struct_name_ref: NameRef::new(13345, 33),
-        kind: IoctlKind::Simple { size: 20 },
+        kind: IoctlKind::Custom(HandlerKind::UvmHasUuid),
         required_caps: DriverCapabilities::COMPUTE.union(DriverCapabilities::UTILITY),
         max_payload: 20,
     }, // UVM_UNREGISTER_GPU_VASPACE
@@ -15198,7 +15198,7 @@ pub(crate) static UVM: [UvmIoctlSpec; 92] = [
         cmd: 0x1d,
         name_ref: NameRef::new(15395, 22),
         struct_name_ref: NameRef::new(15395, 29),
-        kind: IoctlKind::Simple { size: 36 },
+        kind: IoctlKind::Custom(HandlerKind::UvmHasUuid),
         required_caps: DriverCapabilities::COMPUTE.union(DriverCapabilities::UTILITY),
         max_payload: 36,
     }, // UVM_ENABLE_PEER_ACCESS
@@ -15206,7 +15206,7 @@ pub(crate) static UVM: [UvmIoctlSpec; 92] = [
         cmd: 0x1e,
         name_ref: NameRef::new(14898, 23),
         struct_name_ref: NameRef::new(14898, 30),
-        kind: IoctlKind::Simple { size: 36 },
+        kind: IoctlKind::Custom(HandlerKind::UvmHasUuid),
         required_caps: DriverCapabilities::COMPUTE.union(DriverCapabilities::UTILITY),
         max_payload: 36,
     }, // UVM_DISABLE_PEER_ACCESS
@@ -15238,7 +15238,7 @@ pub(crate) static UVM: [UvmIoctlSpec; 92] = [
         cmd: 0x26,
         name_ref: NameRef::new(13345, 18),
         struct_name_ref: NameRef::new(16719, 25),
-        kind: IoctlKind::Simple { size: 20 },
+        kind: IoctlKind::Custom(HandlerKind::UvmHasUuid),
         required_caps: DriverCapabilities::COMPUTE.union(DriverCapabilities::UTILITY),
         max_payload: 20,
     }, // UVM_UNREGISTER_GPU
@@ -15254,7 +15254,7 @@ pub(crate) static UVM: [UvmIoctlSpec; 92] = [
         cmd: 0x2a,
         name_ref: NameRef::new(13312, 26),
         struct_name_ref: NameRef::new(13312, 33),
-        kind: IoctlKind::Simple { size: 40 },
+        kind: IoctlKind::Custom(HandlerKind::UvmHasUuid),
         required_caps: DriverCapabilities::COMPUTE.union(DriverCapabilities::UTILITY),
         max_payload: 40,
     }, // UVM_SET_PREFERRED_LOCATION
@@ -15286,7 +15286,7 @@ pub(crate) static UVM: [UvmIoctlSpec; 92] = [
         cmd: 0x2e,
         name_ref: NameRef::new(16592, 19),
         struct_name_ref: NameRef::new(16592, 26),
-        kind: IoctlKind::Simple { size: 40 },
+        kind: IoctlKind::Custom(HandlerKind::UvmHasUuid),
         required_caps: DriverCapabilities::COMPUTE.union(DriverCapabilities::UTILITY),
         max_payload: 40,
     }, // UVM_SET_ACCESSED_BY
@@ -15294,7 +15294,7 @@ pub(crate) static UVM: [UvmIoctlSpec; 92] = [
         cmd: 0x2f,
         name_ref: NameRef::new(15902, 21),
         struct_name_ref: NameRef::new(15902, 28),
-        kind: IoctlKind::Simple { size: 40 },
+        kind: IoctlKind::Custom(HandlerKind::UvmHasUuid),
         required_caps: DriverCapabilities::COMPUTE.union(DriverCapabilities::UTILITY),
         max_payload: 40,
     }, // UVM_UNSET_ACCESSED_BY
@@ -15302,7 +15302,7 @@ pub(crate) static UVM: [UvmIoctlSpec; 92] = [
         cmd: 0x33,
         name_ref: NameRef::new(14958, 11),
         struct_name_ref: NameRef::new(18241, 18),
-        kind: IoctlKind::Simple { size: 80 },
+        kind: IoctlKind::Custom(HandlerKind::UvmHasUuid),
         required_caps: DriverCapabilities::COMPUTE.union(DriverCapabilities::UTILITY),
         max_payload: 80,
     }, // UVM_MIGRATE
@@ -15310,7 +15310,7 @@ pub(crate) static UVM: [UvmIoctlSpec; 92] = [
         cmd: 0x41,
         name_ref: NameRef::new(6763, 34),
         struct_name_ref: NameRef::new(6763, 41),
-        kind: IoctlKind::Simple { size: 40 },
+        kind: IoctlKind::Custom(HandlerKind::UvmHasUuid),
         required_caps: DriverCapabilities::COMPUTE.union(DriverCapabilities::UTILITY),
         max_payload: 40,
     }, // UVM_MAP_DYNAMIC_PARALLELISM_REGION
@@ -15318,7 +15318,7 @@ pub(crate) static UVM: [UvmIoctlSpec; 92] = [
         cmd: 0x42,
         name_ref: NameRef::new(16694, 18),
         struct_name_ref: NameRef::new(16694, 25),
-        kind: IoctlKind::Simple { size: 40 },
+        kind: IoctlKind::Custom(HandlerKind::UvmHasUuid),
         required_caps: DriverCapabilities::COMPUTE.union(DriverCapabilities::UTILITY),
         max_payload: 40,
     }, // UVM_UNMAP_EXTERNAL
@@ -15326,7 +15326,7 @@ pub(crate) static UVM: [UvmIoctlSpec; 92] = [
         cmd: 0x44,
         name_ref: NameRef::new(14325, 24),
         struct_name_ref: NameRef::new(14325, 31),
-        kind: IoctlKind::Simple { size: 9248 },
+        kind: IoctlKind::Custom(HandlerKind::UvmHasUuid),
         required_caps: DriverCapabilities::COMPUTE.union(DriverCapabilities::UTILITY),
         max_payload: 9248,
     }, // UVM_ALLOC_SEMAPHORE_POOL
@@ -15334,7 +15334,7 @@ pub(crate) static UVM: [UvmIoctlSpec; 92] = [
         cmd: 0x46,
         name_ref: NameRef::new(9880, 30),
         struct_name_ref: NameRef::new(9880, 37),
-        kind: IoctlKind::Simple { size: 24 },
+        kind: IoctlKind::Custom(HandlerKind::UvmHasUuid),
         required_caps: DriverCapabilities::VIDEO,
         max_payload: 24,
     }, // UVM_PAGEABLE_MEM_ACCESS_ON_GPU
@@ -15358,7 +15358,7 @@ pub(crate) static UVM: [UvmIoctlSpec; 92] = [
         cmd: 0x4a,
         name_ref: NameRef::new(14928, 23),
         struct_name_ref: NameRef::new(14928, 30),
-        kind: IoctlKind::Simple { size: 40 },
+        kind: IoctlKind::Custom(HandlerKind::UvmHasUuid),
         required_caps: DriverCapabilities::COMPUTE.union(DriverCapabilities::UTILITY),
         max_payload: 40,
     }, // UVM_MAP_EXTERNAL_SPARSE

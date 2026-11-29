@@ -11,9 +11,10 @@ use crate::abi::constants as c;
 use crate::abi::structs::{
     UvmAllocSemaphorePoolParams, UvmDisablePeerAccessParams, UvmEnablePeerAccessParams,
     UvmGpuMappingAttributes, UvmMapDynamicParallelismRegionParams, UvmMapExternalSparseParams,
-    UvmMigrateParams, UvmSetAccessedByParams, UvmSetPreferredLocationParams,
-    UvmUnmapExternalParams, UvmUnregisterChannelParams, UvmUnregisterGpuParams,
-    UvmUnregisterGpuVaspaceParams, UvmUnsetAccessedByParams,
+    UvmMigrateParams, UvmMigrateRangeGroupParams, UvmPageableMemAccessOnGpuParams,
+    UvmSetAccessedByParams, UvmSetPreferredLocationParams, UvmUnmapExternalParams,
+    UvmUnregisterChannelParams, UvmUnregisterGpuParams, UvmUnregisterGpuVaspaceParams,
+    UvmUnsetAccessedByParams,
 };
 use crate::abi::{NvUuid, UvmIoctlSpec};
 use crate::passthrough::{BrokerTransport, GuestMemory, PassthroughFd, StagedIoctl};
@@ -22,7 +23,7 @@ use super::NvidiaProxy;
 use super::staged::{Result, check_layout, invalid, read_guest, read_u64};
 
 /// Where the UUIDs of a UVM parameter struct are.
-pub(super) enum Uuids {
+enum Uuids {
     At(&'static [usize]),
     /// `perGpuAttributes[gpuAttributesCount]`, as in `UVM_ALLOC_SEMAPHORE_POOL`.
     PerGpu {
@@ -33,7 +34,7 @@ pub(super) enum Uuids {
 }
 
 /// `(C name, size, UUID fields)` of the UUID-bearing simple UVM ioctls.
-pub(super) fn uuid_layout(cmd: u32) -> Option<(&'static str, usize, Uuids)> {
+fn uuid_layout(cmd: u32) -> Option<(&'static str, usize, Uuids)> {
     macro_rules! at {
         ($t:ty $(, $f:ident)+) => {{
             const AT: &[usize] = &[$(offset_of!($t, $f)),+];
@@ -50,6 +51,8 @@ pub(super) fn uuid_layout(cmd: u32) -> Option<(&'static str, usize, Uuids)> {
         c::UVM_SET_ACCESSED_BY => at!(UvmSetAccessedByParams, accessed_by_uuid),
         c::UVM_UNSET_ACCESSED_BY => at!(UvmUnsetAccessedByParams, accessed_by_uuid),
         c::UVM_MIGRATE => at!(UvmMigrateParams, destination_uuid),
+        c::UVM_MIGRATE_RANGE_GROUP => at!(UvmMigrateRangeGroupParams, destination_uuid),
+        c::UVM_PAGEABLE_MEM_ACCESS_ON_GPU => at!(UvmPageableMemAccessOnGpuParams, gpu_uuid),
         c::UVM_MAP_DYNAMIC_PARALLELISM_REGION => {
             at!(UvmMapDynamicParallelismRegionParams, gpu_uuid)
         }
@@ -74,7 +77,8 @@ pub(super) fn uuid_layout(cmd: u32) -> Option<(&'static str, usize, Uuids)> {
 }
 
 impl<B: BrokerTransport> NvidiaProxy<B> {
-    /// Handles the UUID-bearing simple UVM ioctls; `None` for any other.
+    /// The UVM ioctls the tables mark `UvmHasUuid`; one this module has no layout for is
+    /// refused.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn uvm_uuid_ioctl<M: GuestMemory>(
         &self,
@@ -85,9 +89,14 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
         addr: u64,
         len: usize,
         mem: &M,
-    ) -> Option<Result<i32>> {
-        let (c_name, size, uuids) = uuid_layout(cmd)?;
-        Some((|| {
+    ) -> Result<i32> {
+        let Some((c_name, size, uuids)) = uuid_layout(cmd) else {
+            return Err(crate::passthrough::PassthroughError::IoctlDenied {
+                request,
+                required: crate::passthrough::CapabilityMask::NONE,
+            });
+        };
+        {
             check_layout(spec.name(), spec.struct_name(), spec.max_payload, c_name, size)?;
             if len != size {
                 return Err(invalid(format!(
@@ -130,6 +139,6 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
             }
             mem.write_bytes(addr, &staged.primary)?;
             Ok(ret)
-        })())
+        }
     }
 }

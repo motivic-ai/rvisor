@@ -494,6 +494,8 @@ pub enum HandlerKind {
     UvmInitialize,
     UvmNoParams,
     UvmHasFrontendFd,
+    /// No descriptor, but a GPU named by UUID.
+    UvmHasUuid,
     UvmMmInitialize,
 }
 

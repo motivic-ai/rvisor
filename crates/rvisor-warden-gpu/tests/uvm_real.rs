@@ -49,6 +49,20 @@ fn uuid_bearing_ioctls_take_assigned_gpus_or_the_cpu_only() {
     assert_eq!(&rig.last_seen().block[uuid..uuid + 16], ASSIGNED.uuid);
     assert_eq!(&rig.get(A, D::SIZE)[uuid..uuid + 16], ASSIGNED.uuid);
 
+    // UVM_MIGRATE_RANGE_GROUP names its destination by UUID too.
+    use rvisor_warden_gpu::abi::structs::UvmMigrateRangeGroupParams as G;
+    let dest = offset_of!(G, destination_uuid);
+    let mut g = vec![0u8; G::SIZE];
+    g[dest..dest + 16].copy_from_slice(&HOST_GPUS[0].uuid);
+    let before = rig.dispatched();
+    assert!(matches!(
+        uvm(&rig, c::UVM_MIGRATE_RANGE_GROUP, &g),
+        Err(PassthroughError::DeviceNotAssigned(_))
+    ));
+    assert_eq!(rig.dispatched(), before);
+    g[dest..dest + 16].copy_from_slice(&ASSIGNED.uuid);
+    assert_eq!(uvm(&rig, c::UVM_MIGRATE_RANGE_GROUP, &g), Ok(0));
+
     let before = rig.dispatched();
     p[uuid..uuid + 16].copy_from_slice(&HOST_GPUS[0].uuid);
     assert!(matches!(
@@ -160,4 +174,49 @@ fn every_uvm_va_space_is_in_sharing_mode_so_no_mm_is_bound() {
         assert!(uvm(&rig, c::UVM_MM_INITIALIZE, &p).is_err());
     }
     assert_eq!(rig.dispatched(), before);
+}
+
+/// Every UVM ioctl the tables mark as naming a GPU by UUID, at every driver version, has a
+/// UUID layout here: none falls back to a refusal for want of one, none is forwarded raw.
+#[test]
+fn every_uuid_bearing_uvm_ioctl_of_every_version_has_its_uuids_checked() {
+    use rvisor_warden_gpu::abi::{HandlerKind, IoctlKind};
+    use rvisor_warden_gpu::passthrough::CapabilityMask;
+    let mut seen = 0;
+    for v in [
+        "550.54.15",
+        "570.133.07",
+        "580.196.11",
+        "595.112.13",
+        "615.78.08",
+        "620.70.10",
+    ] {
+        let rig = Rig::with(
+            CapabilityMask::DEFAULT_COMPUTE.union(CapabilityMask::VIDEO),
+            v,
+        );
+        let abi = rig.proxy.driver_abi().unwrap();
+        for spec in abi.all_uvm_ioctls() {
+            if spec.kind != IoctlKind::Custom(HandlerKind::UvmHasUuid) {
+                continue;
+            }
+            seen += 1;
+            // An unassigned GPU's UUID in every 16-byte slot.
+            let len = spec.max_payload as usize;
+            let mut p = vec![0u8; len];
+            for chunk in p.chunks_mut(16) {
+                chunk.fill(0x55);
+            }
+            let before = rig.dispatched();
+            let r = uvm(&rig, spec.cmd, &p);
+            assert!(
+                matches!(r, Err(PassthroughError::DeviceNotAssigned(_)))
+                    || matches!(&r, Err(PassthroughError::ValidationFailed(m)) if m.contains("GPUs >")),
+                "{v} {}: {r:?}",
+                spec.name()
+            );
+            assert_eq!(rig.dispatched(), before, "{v} {}", spec.name());
+        }
+    }
+    assert!(seen >= 6 * 12, "{seen}");
 }

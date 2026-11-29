@@ -125,6 +125,30 @@ const fn forwards_like_gvisor(cmd: u32) -> bool {
     cmd == c::NV0000_CTRL_CMD_CLIENT_SET_INHERITED_SHARE_POLICY
 }
 
+/// An mmap context in flight: given a length, it is kept; dropped without one, released.
+struct MmapReservation<'a> {
+    contexts: &'a std::sync::Mutex<std::collections::BTreeMap<GuestFd, Option<u64>>>,
+    fd: GuestFd,
+    len: Option<u64>,
+}
+
+impl Drop for MmapReservation<'_> {
+    fn drop(&mut self) {
+        let mut contexts = self.contexts.lock().unwrap_or_else(|e| e.into_inner());
+        match self.len {
+            // Unless the fd closed meanwhile.
+            Some(len) => {
+                if let Some(slot) = contexts.get_mut(&self.fd) {
+                    *slot = Some(len);
+                }
+            }
+            None => {
+                contexts.remove(&self.fd);
+            }
+        }
+    }
+}
+
 /// Controls the driver forwards to the GSP whole: legacy GSS commands and the
 /// `NV2081_BINAPI` class's commands.
 const fn is_gsp_forwarded_control(cmd: u32) -> bool {
@@ -284,15 +308,20 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
                 let cmd = u32::try_from(request).ok()?;
                 let spec = abi.uvm_ioctl(cmd)?;
                 let caps = capability_mask_to_driver_caps(fd.capabilities);
+                if spec.kind == IoctlKind::Custom(HandlerKind::UvmHasUuid) {
+                    return Some(
+                        abi.check_uvm_ioctl(cmd, caps, len as u32)
+                            .map_err(|e| map_abi_error(request, e))
+                            .and_then(|spec| {
+                                self.uvm_uuid_ioctl(spec, fd, cmd, request, addr, len, mem)
+                            }),
+                    );
+                }
                 let IoctlKind::Custom(
                     kind @ (HandlerKind::UvmHasFrontendFd | HandlerKind::UvmMmInitialize),
                 ) = spec.kind
                 else {
-                    super::uvm::uuid_layout(cmd)?;
-                    return match abi.check_uvm_ioctl(cmd, caps, len as u32) {
-                        Ok(spec) => self.uvm_uuid_ioctl(spec, fd, cmd, request, addr, len, mem),
-                        Err(e) => Some(Err(map_abi_error(request, e))),
-                    };
+                    return None;
                 };
                 Some(
                     abi.check_uvm_ioctl(cmd, caps, len as u32)
@@ -585,8 +614,8 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
     }
 
     /// `NV_ESC_RM_ALLOC_MEMORY`. gVisor `frontend.go` `rmAllocMemory`,
-    /// `rmAllocMemorySystem`, `rmAllocMemorySimple`. `NV01_MEMORY_SYSTEM_OS_DESCRIPTOR`
-    /// (`rmAllocOSDescriptor`) needs guest page pinning and stays refused.
+    /// `rmAllocMemorySystem`, `rmAllocMemorySimple`; `NV01_MEMORY_SYSTEM_OS_DESCRIPTOR` is
+    /// `nvidia/os_desc.rs`.
     fn rm_alloc_memory<M: GuestMemory>(
         &self,
         fd: &PassthroughFd,
@@ -616,8 +645,7 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
                 && field(c::NVOS02_FLAGS_MAPPING_SHIFT, c::NVOS02_FLAGS_MAPPING_MASK)
                     != c::NVOS02_FLAGS_MAPPING_NO_MAP
             {
-                self.check_no_mmap_context(map.guest_fd)?;
-                mmap_ctx = Some(map.guest_fd);
+                mmap_ctx = Some(self.reserve_mmap_context(map.guest_fd)?);
             }
             // System memory: checkpointable, no VRAM.
             (
@@ -656,8 +684,9 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
         let out = NvIoctlNvos02ParametersWithFd::from_bytes(&staged.primary).map_err(abi_err)?;
         if out.params.status == 0 {
             self.track_object(q.h_root.0, q.h_object_parent.0, q.h_object_new.0, kind)?;
-            if let Some(map) = mmap_ctx {
-                self.set_mmap_context(map, q.limit.saturating_add(1));
+            // The length the driver settled on (gVisor `rmAllocMemorySystem`).
+            if let Some(ctx) = &mut mmap_ctx {
+                ctx.len = Some(out.params.limit.saturating_add(1));
             }
         }
         staged.primary[fd_offset..fd_offset + 4].copy_from_slice(&orig_fd.to_le_bytes());
@@ -680,7 +709,7 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
         let primary = read_guest(mem, addr, len)?;
         let p = NvIoctlNvos33ParametersWithFd::from_bytes(&primary).map_err(abi_err)?;
         let map = self.embedded_entry(fds, p.fd, FdClass::Frontend)?;
-        self.check_no_mmap_context(map.guest_fd)?;
+        let mut ctx = self.reserve_mmap_context(map.guest_fd)?;
         let mut staged = StagedIoctl {
             primary,
             nested: None,
@@ -692,25 +721,27 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
         let ret = self.finish(fd, request, addr, mem, &mut staged, 0)?;
         let out = NvIoctlNvos33ParametersWithFd::from_bytes(&staged.primary).map_err(abi_err)?;
         if ret >= 0 && out.params.status == 0 {
-            self.set_mmap_context(map.guest_fd, out.params.length);
+            ctx.len = Some(out.params.length);
         }
         Ok(ret)
     }
 
-    /// A frontend fd backs one mapping (gVisor: "attempted to reuse FD").
-    fn check_no_mmap_context(&self, fd: GuestFd) -> Result<()> {
-        if self.mmap_length(fd).is_some() {
+    /// A frontend fd backs one mapping and keeps the first (gVisor: "attempted to reuse
+    /// FD"); reserved before the driver call, so two threads cannot both pass the check.
+    fn reserve_mmap_context(&self, fd: GuestFd) -> Result<MmapReservation<'_>> {
+        let mut contexts = self.mmap_contexts.lock().unwrap_or_else(|e| e.into_inner());
+        if contexts.contains_key(&fd) {
             return Err(invalid(format!(
                 "frontend fd {} already has a mapping",
                 fd.0
             )));
         }
-        Ok(())
-    }
-
-    fn set_mmap_context(&self, fd: GuestFd, len: u64) {
-        let mut contexts = self.mmap_contexts.lock().unwrap_or_else(|e| e.into_inner());
-        contexts.insert(fd, len);
+        contexts.insert(fd, None);
+        Ok(MmapReservation {
+            contexts: &self.mmap_contexts,
+            fd,
+            len: None,
+        })
     }
 
     /// `NV_ESC_RM_DUP_OBJECT`. gVisor `frontend.go` `rmDupObject`, `object.go` `objDup`.
@@ -757,6 +788,9 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
         let out = Nvos55Parameters::from_bytes(&staged.primary).map_err(abi_err)?;
         if out.status == 0 {
             self.track_object(p.h_client.0, p.h_parent.0, p.h_object.0, kind)?;
+            if let RmObjectKind::HostPinnedMemory { pin_id } = kind {
+                self.add_os_descriptor_owner(pin_id, p.h_client.0, p.h_object.0);
+            }
         }
         mem.write_bytes(addr, &staged.primary)?;
         Ok(ret)
@@ -779,6 +813,11 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
         let primary = read_guest(mem, addr, len)?;
         let p = Nvos54Parameters::from_bytes(&primary).map_err(abi_err)?;
         let caps = capability_mask_to_driver_caps(fd.capabilities);
+        // As for NVOS64: a serialized blob the driver would size by `paramsSize`.
+        if p.flags & c::NVOS54_FLAGS_FINN_SERIALIZED != 0 {
+            self.record_denied(super::DeniedCall::Control(p.cmd));
+            return self.control_status(addr, mem, &primary, c::NV_ERR_INVALID_ARGUMENT);
+        }
         let spec = match abi.check_rm_control(p.cmd, caps, p.params_size) {
             Ok(spec) => spec,
             Err(AbiError::UnknownCommand(_)) if is_gsp_forwarded_control(p.cmd) => {

@@ -27,6 +27,8 @@ use std::time::{Duration, Instant};
 
 use rvisor_kernel_core::{ExtentRun, Prot};
 
+use crate::pinned::AddressSpaceId;
+
 /// Hard upper bound on a single ioctl parameter block (1 MiB).
 ///
 /// Refuses oversized debug controls (such as 1 GiB driver dump ioctls) before
@@ -265,15 +267,64 @@ pub trait GuestMemory: Send + Sync {
     /// Copy `data` into guest virtual memory starting at `addr`.
     fn write_bytes(&self, addr: u64, data: &[u8]) -> Result<(), PassthroughError>;
 
-    /// The region extent backing the page-aligned guest range `[addr, addr + len)`, for a
-    /// driver call that pins those pages from the broker (`write`: the pin needs write
-    /// access). The range stays backed by this extent while the guest keeps it mapped.
-    fn backing(&self, addr: u64, len: u64, write: bool) -> Result<ExtentRun, PassthroughError> {
+    /// Pins the page-aligned guest range `[addr, addr + len)` for a driver that keeps its
+    /// pages for DMA through a broker mapping (`write`: the pin needs write access). Until
+    /// the returned pin is dropped, the range's backing is its one extent, shared with no
+    /// other mapping (copy-on-write broken before returning), and a munmap, fork, move or
+    /// snapshot of the range must neither move nor reuse those pages.
+    fn pin_backing(&self, addr: u64, len: u64, write: bool) -> Result<GuestPin, PassthroughError> {
         let _ = (addr, len, write);
         Err(PassthroughError::InvalidArgument(
             "guest memory has no region backing".into(),
         ))
     }
+}
+
+/// A pinned guest range ([`GuestMemory::pin_backing`]); dropping it releases the pin.
+pub struct GuestPin {
+    pub extent: ExtentRun,
+    pub space: AddressSpaceId,
+    release: Option<Box<dyn FnOnce() + Send + Sync>>,
+}
+
+impl GuestPin {
+    /// `release` runs once, when the pin is dropped.
+    pub fn new(
+        extent: ExtentRun,
+        space: AddressSpaceId,
+        release: impl FnOnce() + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            extent,
+            space,
+            release: Some(Box::new(release)),
+        }
+    }
+}
+
+impl Drop for GuestPin {
+    fn drop(&mut self) {
+        if let Some(release) = self.release.take() {
+            release();
+        }
+    }
+}
+
+impl fmt::Debug for GuestPin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GuestPin")
+            .field("extent", &self.extent)
+            .field("space", &self.space)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Blocking source of broker poll-readiness notifications. It does not borrow the
+/// transport, so a thread waiting on it never keeps the broker connection open.
+pub trait PollNotifier: Send {
+    /// Blocks until the broker may have latched readiness on some armed descriptor;
+    /// `false` once no further notification can arrive (the broker connection ended).
+    fn wait(&mut self) -> bool;
 }
 
 /// Maps a descriptor number a guest embedded in an ioctl struct to the passthrough
@@ -476,6 +527,12 @@ pub trait BrokerTransport: Send + Sync {
 
     /// Take (read and clear) the latched poll readiness bits for `fd`.
     fn take_poll_latch(&self, fd: BrokerFdId) -> Result<u32, PassthroughError>;
+
+    /// Notifications that some [`Self::arm_poll`] latch may be set: `Ok(None)` if this broker
+    /// never sends them (an `N - 1` broker). At most one per transport; a second call fails.
+    fn poll_notifier(&self) -> Result<Option<Box<dyn PollNotifier>>, PassthroughError> {
+        Ok(None)
+    }
 
     /// Fixed base virtual address where the broker maps its shared parameter arena.
     fn arena_base(&self) -> u64;
