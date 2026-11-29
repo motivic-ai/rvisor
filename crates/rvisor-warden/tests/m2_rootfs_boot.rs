@@ -11,13 +11,13 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Child, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -29,11 +29,11 @@ use rvisor_kernel_fs::{
 };
 use rvisor_kernel_sys::TaskExit;
 use rvisor_protocol::{
-    Attempt, ExitReason, FrameHeader, HostArch, JobId, JobTier, PlacementEpoch,
-    WardenControlMessage, WardenStartColdBoot,
+    Attempt, ExitReason, FrameHeader, HostArch, JobId, JobTier, PlacementEpoch, SnapshotMode,
+    SnapshotParts, WardenControlMessage, WardenSnapshot, WardenStartColdBoot, WardenTerminate,
 };
 use rvisor_warden::fs_mount::{RootSource, SandboxFsConfig};
-use rvisor_warden::image::resolve_rootfs_elf;
+use rvisor_warden::image::{ResolvedColdBoot, resolve_rootfs_elf};
 use rvisor_warden::runtime::{PlatformBackend, RunningSandbox, set_console_sink};
 use rvisor_warden_guestfs::GuestFsConfig;
 use rvisor_warden_snapshot::CaptureOptions;
@@ -237,8 +237,8 @@ fn run_in_process(root: RootSource, args: &[&str], job: JobId) -> String {
     let guest_args: Vec<_> = args.iter().map(Into::into).collect();
     let boot = resolve_rootfs_elf(Path::new("/bin/probe"), &guest_args);
     let fs = SandboxFsConfig {
-        root,
         guest: GuestFsConfig::new(job, "tmpl", "region", JobTier::OnDemand),
+        ..SandboxFsConfig::with_root(root)
     };
     let mut sandbox =
         RunningSandbox::launch_with_fs(PlatformBackend::Auto, boot, fs).expect("launch");
@@ -444,22 +444,123 @@ fn read_frame(stream: &mut UnixStream) -> WardenControlMessage {
         .1
 }
 
+/// A warden in control-socket mode running the probe as a cold-booted job.
+struct ControlWarden {
+    guard: ChildGuard,
+    conn: UnixStream,
+    stdout: mpsc::Receiver<String>,
+    stderr: thread::JoinHandle<String>,
+    _tmp: TempDir,
+}
+
+impl ControlWarden {
+    fn start(prefix: &str, probe_args: &[&str], job_id: JobId) -> Self {
+        let tmp = TempDir::new(prefix);
+        let sock = tmp.0.join("w.sock");
+        let blobs = tmp.0.join("blobs");
+        let store = LocalDirStore::open(&blobs).unwrap();
+        let (image, _) = store.put_data(probe_elf()).unwrap();
+        let mut argv = vec!["/bin/probe".to_owned()];
+        argv.extend(probe_args.iter().map(|a| (*a).to_owned()));
+        let (spec_blob, _) = store
+            .put_cold_boot_spec(&ColdBootSpec {
+                image,
+                argv,
+                env: vec![],
+            })
+            .unwrap();
+
+        let mut cmd = warden(&["--platform", "ptrace"]);
+        cmd.arg("--control-socket")
+            .arg(&sock)
+            .arg("--blob-dir")
+            .arg(&blobs)
+            .arg("--exit-journal")
+            .arg(tmp.0.join("exit.journal"))
+            .env("RVISOR_PLATFORM", "bogus")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut guard = ChildGuard(Some(cmd.spawn().expect("spawn warden")));
+        let stdout = stdout_lines(guard.child().stdout.take().unwrap());
+        let mut stderr = guard.child().stderr.take().unwrap();
+        let stderr = thread::spawn(move || {
+            let mut s = String::new();
+            let _ = stderr.read_to_string(&mut s);
+            s
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut conn = loop {
+            match UnixStream::connect(&sock) {
+                Ok(s) => break s,
+                Err(e) => {
+                    assert!(Instant::now() < deadline, "control socket never bound: {e}");
+                    thread::sleep(Duration::from_millis(20));
+                }
+            }
+        };
+        conn.set_read_timeout(Some(GUEST_TIMEOUT)).unwrap();
+        let start = WardenControlMessage::StartColdBoot(WardenStartColdBoot {
+            job_id,
+            worker_id: 1,
+            attempt: Attempt(1),
+            epoch: PlacementEpoch(1),
+            spec_blob,
+            lease_deadline_ms: 60_000,
+        });
+        conn.write_all(&start.encode_frame(1).unwrap()).unwrap();
+        assert_eq!(read_frame(&mut conn), WardenControlMessage::Ready);
+        Self {
+            guard,
+            conn,
+            stdout,
+            stderr,
+            _tmp: tmp,
+        }
+    }
+
+    /// Wait for `Exited` and the warden's own exit; returns the exit reason and
+    /// code, the remaining guest stdout lines and the warden's stderr.
+    fn finish(mut self) -> ((ExitReason, i32), Vec<String>, String) {
+        let exit = loop {
+            if let WardenControlMessage::Exited(rec) = read_frame(&mut self.conn) {
+                break (rec.reason, rec.exit_code);
+            }
+        };
+        drop(self.conn);
+        assert!(self.guard.wait_timeout(Duration::from_secs(10)).success());
+        (
+            exit,
+            self.stdout.iter().collect(),
+            self.stderr.join().unwrap(),
+        )
+    }
+}
+
+fn stdout_lines(stdout: ChildStdout) -> mpsc::Receiver<String> {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            let _ = tx.send(line);
+        }
+    });
+    rx
+}
+
+fn wait_for_line(lines: &mpsc::Receiver<String>, want: &str) {
+    loop {
+        let line = lines
+            .recv_timeout(GUEST_TIMEOUT)
+            .unwrap_or_else(|e| panic!("guest never printed `{want}`: {e}"));
+        if line == want {
+            return;
+        }
+    }
+}
+
 #[test]
 fn control_socket_platform_flag_boots_job_with_run_rvisor_identity() {
-    let tmp = TempDir::new("rvisor-m2-platform-ctl");
-    let sock = tmp.0.join("w.sock");
-    let blobs = tmp.0.join("blobs");
-    let journal = tmp.0.join("exit.journal");
-    let store = LocalDirStore::open(&blobs).unwrap();
-    let (image, _) = store.put_data(probe_elf()).unwrap();
-    let (spec_blob, _) = store
-        .put_cold_boot_spec(&ColdBootSpec {
-            image,
-            argv: vec!["/bin/probe".into(), "noroot".into()],
-            env: vec![],
-        })
-        .unwrap();
-
     let (status, _, err) = run_warden(
         warden(&[
             "--platform=bogus",
@@ -474,58 +575,41 @@ fn control_socket_platform_flag_boots_job_with_run_rvisor_identity() {
     );
     assert_eq!(status.code(), Some(2), "{err}");
 
-    let mut cmd = warden(&["--platform", "ptrace"]);
-    cmd.arg("--control-socket")
-        .arg(&sock)
-        .arg("--blob-dir")
-        .arg(&blobs)
-        .arg("--exit-journal")
-        .arg(&journal)
-        .env("RVISOR_PLATFORM", "bogus")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut guard = ChildGuard(Some(cmd.spawn().expect("spawn warden")));
-    let mut stdout = guard.child().stdout.take().unwrap();
-    let out = thread::spawn(move || {
-        let mut s = String::new();
-        let _ = stdout.read_to_string(&mut s);
-        s
-    });
+    let job = ControlWarden::start("rvisor-m2-platform-ctl", &["noroot"], JobId::new(5, 9));
+    let (exit, out, err) = job.finish();
+    assert_eq!(exit, (ExitReason::Exited, 0));
+    assert!(out.iter().any(|l| l == "job=5:9"), "{out:?}");
+    assert!(out.iter().any(|l| l == "done"), "{out:?}");
+    // A supervised warden's stderr is the worker's own: guest fd 2 stays on the console.
+    assert!(out.iter().any(|l| l == "stderr-ok"), "{out:?}");
+    assert!(!err.contains("stderr-ok"), "{err}");
+}
 
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let mut conn = loop {
-        match UnixStream::connect(&sock) {
-            Ok(s) => break s,
-            Err(e) => {
-                assert!(Instant::now() < deadline, "control socket never bound: {e}");
-                thread::sleep(Duration::from_millis(20));
-            }
-        }
-    };
-    conn.set_read_timeout(Some(GUEST_TIMEOUT)).unwrap();
-    let start = WardenControlMessage::StartColdBoot(WardenStartColdBoot {
-        job_id: JobId::new(5, 9),
-        worker_id: 1,
-        attempt: Attempt(1),
+#[test]
+fn control_socket_snapshot_is_refused_after_the_guest_changes_tmp() {
+    let mut job = ControlWarden::start(
+        "rvisor-m2-ctl-snapshot-refusal",
+        &["noroot", "hold"],
+        JobId::new(5, 10),
+    );
+    wait_for_line(&job.stdout, "held");
+    let snapshot = WardenControlMessage::Snapshot(WardenSnapshot {
         epoch: PlacementEpoch(1),
-        spec_blob,
-        lease_deadline_ms: 60_000,
+        mode: SnapshotMode::Fork,
+        parts: SnapshotParts::FS_AND_MEMORY,
     });
-    conn.write_all(&start.encode_frame(1).unwrap()).unwrap();
-    assert_eq!(read_frame(&mut conn), WardenControlMessage::Ready);
-    match read_frame(&mut conn) {
-        WardenControlMessage::Exited(rec) => {
-            assert_eq!(rec.reason, ExitReason::Exited);
-            assert_eq!(rec.exit_code, 0);
+    job.conn
+        .write_all(&snapshot.encode_frame(2).unwrap())
+        .unwrap();
+    match read_frame(&mut job.conn) {
+        WardenControlMessage::Error { message, .. } => {
+            assert!(message.contains("guest changed a tmpfs"), "{message}")
         }
-        other => panic!("expected Exited, got {other:?}"),
+        other => panic!("the snapshot must be refused, got {other:?}"),
     }
-    drop(conn);
-    assert!(guard.wait_timeout(Duration::from_secs(10)).success());
-    let out = out.join().unwrap();
-    assert!(out.lines().any(|l| l == "job=5:9"), "{out}");
-    assert!(out.lines().any(|l| l == "done"), "{out}");
+    let kill = WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 });
+    job.conn.write_all(&kill.encode_frame(3).unwrap()).unwrap();
+    assert_eq!(job.finish().0.0, ExitReason::Killed);
 }
 
 #[test]
@@ -545,25 +629,8 @@ fn stdin_read_blocks_until_sigterm_interrupts_it() {
         .stderr(Stdio::null());
     let mut guard = ChildGuard(Some(cmd.spawn().expect("spawn warden")));
     let _stdin_held_open = guard.child().stdin.take().unwrap();
-    let stdout = guard.child().stdout.take().unwrap();
-    let (tx, rx) = std::sync::mpsc::channel();
-    let reader = thread::spawn(move || {
-        use std::io::BufRead;
-        for line in std::io::BufReader::new(stdout)
-            .lines()
-            .map_while(Result::ok)
-        {
-            let _ = tx.send(line);
-        }
-    });
-    loop {
-        let line = rx
-            .recv_timeout(GUEST_TIMEOUT)
-            .expect("probe reached the stdin read");
-        if line == "tmp=tmp-ok" {
-            break;
-        }
-    }
+    let lines = stdout_lines(guard.child().stdout.take().unwrap());
+    wait_for_line(&lines, "tmp=tmp-ok");
     thread::sleep(Duration::from_millis(200));
     assert!(
         guard.child().try_wait().unwrap().is_none(),
@@ -583,16 +650,26 @@ fn stdin_read_blocks_until_sigterm_interrupts_it() {
         Some(128 + 15),
         "SIGTERM must interrupt the blocked read"
     );
-    reader.join().unwrap();
 }
 
-#[test]
-fn live_snapshot_is_refused_after_the_guest_changes_tmp() {
-    let tmp = TempDir::new("rvisor-m2-snapshot-refusal");
-    make_rootfs(&tmp.0);
+/// Boot the probe in-process (from `root`, or from an empty root when `None`),
+/// wait until it holds, and return what a live snapshot answers.
+fn snapshot_held_probe(root: Option<&Path>, args: &[&str]) -> Result<(), String> {
+    let tmp = TempDir::new("rvisor-m2-snapshot-guard");
     let console = Console::capture();
-    let boot = resolve_rootfs_elf(Path::new("/bin/probe"), &["hold".into()]);
-    let fs = SandboxFsConfig::with_root(RootSource::HostDir(tmp.0.clone()));
+    let guest_args: Vec<_> = args.iter().map(Into::into).collect();
+    let mut boot = resolve_rootfs_elf(Path::new("/bin/probe"), &guest_args);
+    let root = match root {
+        Some(dir) => RootSource::HostDir(dir.to_path_buf()),
+        None => {
+            boot = ResolvedColdBoot {
+                elf_bytes: probe_elf().to_vec(),
+                ..boot
+            };
+            RootSource::Empty
+        }
+    };
+    let fs = SandboxFsConfig::with_root(root);
     let mut sandbox =
         RunningSandbox::launch_with_fs(PlatformBackend::Auto, boot, fs).expect("launch");
     let deadline = Instant::now() + GUEST_TIMEOUT;
@@ -605,18 +682,50 @@ fn live_snapshot_is_refused_after_the_guest_changes_tmp() {
         thread::sleep(Duration::from_millis(10));
     }
     let store: Arc<dyn BlobStore> = Arc::new(LocalDirStore::open(tmp.0.join("blobs")).unwrap());
-    let err = sandbox
-        .snapshot_live(
-            &store,
-            CaptureOptions::durable_full(JobId::new(1, 1), native_arch()),
-        )
-        .expect_err("snapshot must be refused after a /tmp write");
-    assert!(err.to_string().contains("tmpfs"), "{err}");
+    let options = CaptureOptions::durable_full(JobId::new(1, 1), native_arch());
+    // The worker's Snapshot goes through this handle, not `RunningSandbox::snapshot_live`.
+    let detached = sandbox
+        .live_snapshotter()
+        .snapshot_live(&store, options.clone());
+    let direct = sandbox.snapshot_live(&store, options);
+    assert_eq!(detached.is_ok(), direct.is_ok());
     sandbox.send_sigkill().unwrap();
     let done = sandbox
         .recv_completion_timeout(GUEST_TIMEOUT)
         .expect("killed");
     assert_eq!(done.live_frames_after_teardown, 0);
+    detached.map(drop).map_err(|e| e.to_string())
+}
+
+#[test]
+fn live_snapshot_of_an_untouched_empty_root_sandbox_is_taken() {
+    snapshot_held_probe(None, &["idle"]).expect("nothing to lose, so no refusal");
+}
+
+#[test]
+fn live_snapshot_is_refused_after_the_guest_changes_tmp() {
+    let err = snapshot_held_probe(None, &["noroot", "hold"]).unwrap_err();
+    assert!(err.contains("guest changed a tmpfs"), "{err}");
+}
+
+#[test]
+fn live_snapshot_is_refused_after_dup_over_a_console_fd() {
+    let err = snapshot_held_probe(None, &["redirect", "idle"]).unwrap_err();
+    assert!(err.contains("guest changed its open fds"), "{err}");
+}
+
+#[test]
+fn live_snapshot_is_refused_after_chdir() {
+    let err = snapshot_held_probe(None, &["chdir", "idle"]).unwrap_err();
+    assert!(err.contains("guest changed its cwd"), "{err}");
+}
+
+#[test]
+fn live_snapshot_is_refused_for_a_populated_root() {
+    let tmp = TempDir::new("rvisor-m2-snapshot-root");
+    make_rootfs(&tmp.0);
+    let err = snapshot_held_probe(Some(&tmp.0), &["idle"]).unwrap_err();
+    assert!(err.contains("root filesystem is not captured"), "{err}");
 }
 
 fn native_arch() -> HostArch {

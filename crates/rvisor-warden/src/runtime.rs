@@ -31,7 +31,7 @@ use rvisor_warden_snapshot::{
 };
 
 use crate::error::WardenError;
-use crate::fs_mount::{FsSnapshotGuard, SandboxFs, SandboxFsConfig, WeakMmHost};
+use crate::fs_mount::{SandboxFs, SandboxFsConfig, WeakMmHost};
 use crate::image::ResolvedColdBoot;
 use crate::snapshot::{LiveRestoreInfo, LiveSnapshotOps, LiveSnapshotState};
 use crate::tasks::WardenSpawner;
@@ -229,7 +229,6 @@ pub struct RunningSandbox {
     runner_thread: Option<JoinHandle<()>>,
     completed: bool,
     live_snapshot: Arc<dyn LiveSnapshotOps>,
-    fs_guard: FsSnapshotGuard,
 }
 
 impl RunningSandbox {
@@ -1080,6 +1079,7 @@ impl RunningSandbox {
             clock_rebase,
             profile_recorder,
             backings,
+            fs_guard,
         });
         Ok(Self {
             quiescence,
@@ -1088,7 +1088,6 @@ impl RunningSandbox {
             runner_thread: Some(runner_thread),
             completed: false,
             live_snapshot,
-            fs_guard,
         })
     }
 
@@ -1104,7 +1103,6 @@ impl RunningSandbox {
         store: &Arc<dyn BlobStore>,
         options: CaptureOptions,
     ) -> Result<CommittedSnapshot, WardenError> {
-        self.fs_guard.check()?;
         self.live_snapshot.snapshot_live(store, options)
     }
 
