@@ -38,13 +38,11 @@ multiplexing, flow control, deadlines, cancellation, `GOAWAY` drain, and TLS 1.3
 
 ## Decision
 
-1. **Adopt unified 16-byte `RVRP` v2 framing across both Edge (`0x0001..=0x00FF`) and Data (`0x1000 | rvdt_opcode`) services.**
-   - `FLAG_NO_META` keeps unary data frames at 16 B in / 16 B out (32 B round-trip vs `RVDT`'s 48 B).
-   - `FLAG_DURABLE` (`0x08`), `FLAG_STALE_OK` (`0x10`), `FLAG_HAS_DETAILS` (`0x20`), and unified `StatusCode` (`256..=266`) carry every `RVDT` semantic natively without wrapper envelopes.
-   - Single-stream sequential `Ring`/`Queue` workloads stay within `2.2–6.6 us` of a bare blocking `RVDT` socket loop while multiplexed workloads gain `3.3×–3.4×` throughput on a single connection.
-2. **Keep `rvisor-rpc` as a dedicated shared-tier crate (not a module inside `rvisor-protocol`).**
+1. **Edge framing (decided, Issue #98):** Adopt `rvisor-rpc` (`RVRP` v2, method range `0x0001..=0x00FF`, 16-byte header, `rustls` TLS 1.3) for edge control-plane services (`rvisor-infra-api`, `rvisor-sdk`, `rvisor` CLI, Python SDK).
+2. **Data-plane framing (proposal — data lead's decision):** `rvisor-rpc` reserves method range `0x1000 | rvdt_opcode`, `FLAG_NO_META` (32 B round-trip vs `RVDT`'s 48 B), `FLAG_DURABLE` (`0x08`), `FLAG_STALE_OK` (`0x10`), `FLAG_HAS_DETAILS` (`0x20`), unified `StatusCode` (`256..=266`), and additive runtime hooks (`unix://`, `handle_unary_into`, `flush_durable_batch`, `SyncClientConn::call_unary_batch`, non-spawning `LazyResponder` / `UnaryResponder`, `max_connections`, and adaptive read caps) so `rvisor-infra-data` can adopt either the full `RvrpServer` runtime or just the shared wire types. Note that the `RVDT-24B` baseline below is a synthetic blocking loop written for this microbenchmark (`RVRP-sync` was 4–8% slower on single-stream sequential requests, and multiplexed `ClientConn` added ~60 us at 1 request in flight); whether `rvisor-infra-data` moves onto `RvrpServer` and with which client remains the `data` lead's decision against its own service and benchmarks.
+3. **Keep `rvisor-rpc` as a dedicated shared-tier crate (not a module inside `rvisor-protocol`).**
    - `rvisor-protocol` stays zero-dependency (`0` external crates) for kernel/warden control records, while `rvisor-rpc` isolates `mio` + `rustls` + `rustls-pki-types` (`ring` already in workspace) with `#![forbid(unsafe_code)]` and `0` procedural macros.
-3. **Keep `crates/rvisor-sdk/eval/edge-proto/` (`cand-grpc` + `cand-http-json`) intact** as the permanent historical comparator for Issue #98.
+4. **Keep `crates/rvisor-sdk/eval/edge-proto/` (`cand-grpc` + `cand-http-json`) intact** as the permanent historical comparator for Issue #98.
 
 ## Not Verified Here
 
