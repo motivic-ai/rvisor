@@ -25,7 +25,7 @@ use std::sync::Arc;
 #[cfg(target_os = "linux")]
 use rvisor_kernel_abi::mm::{MAP_FIXED, MAP_PRIVATE, MAP_SHARED};
 #[cfg(target_os = "linux")]
-use rvisor_kernel_core::MapSource;
+use rvisor_kernel_core::{DeviceRange, MapSource};
 
 #[cfg(target_os = "linux")]
 use crate::host::{BackingRegistry, OwnedFd, RegionKind};
@@ -159,6 +159,43 @@ pub(crate) fn resolve_map_source(
         flags,
         file_offset,
         _fd_guard: fd_guard,
+    })
+}
+
+/// Resolve a [`DeviceRange`] to its registered host descriptor for stub `mmap(2)`.
+///
+/// The mapping is `MAP_SHARED` at exactly `dev.offset`, so a caller that needs
+/// offset == address (`/dev/nvidia-uvm`) passes `dev.offset == at.start`. Only
+/// `layout.user_mappable` is accepted, never the reserved vDSO pages.
+/// `dev.cache_mode` is not applied here: the host driver's own `mmap` handler
+/// picks the caching attribute of a descriptor mapping.
+#[cfg(target_os = "linux")]
+#[allow(dead_code)]
+pub(crate) fn resolve_device_range(
+    registry: &BackingRegistry,
+    layout: &AddressSpaceLayout,
+    at: GuestRange,
+    dev: DeviceRange,
+) -> Result<ResolvedMapBacking, PlatformError> {
+    if !layout.is_user_mappable(at.start, at.len) {
+        return Err(PlatformError::InvalidAddress);
+    }
+    if dev.len != at.len || !dev.offset.is_multiple_of(layout.page_size) {
+        return Err(PlatformError::InvalidArgument);
+    }
+    dev.offset
+        .checked_add(dev.len)
+        .and_then(|end| i64::try_from(end).ok())
+        .ok_or(PlatformError::InvalidArgument)?;
+    let fd = registry
+        .device(dev.device_id)
+        .ok_or(PlatformError::InvalidArgument)?;
+
+    Ok(ResolvedMapBacking {
+        fd: fd.as_raw_fd(),
+        flags: (MAP_SHARED | MAP_FIXED) as usize,
+        file_offset: dev.offset,
+        _fd_guard: Some(fd),
     })
 }
 
