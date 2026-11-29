@@ -1,17 +1,17 @@
-//! Head-to-head Linux platform trap-cost and MM-operation benchmark (x86-64 and arm64).
+//! Head-to-head Linux (x86-64 & arm64) platform trap-cost and MM-operation benchmark.
 //!
 //! Compares in one optimized invocation on the same host:
 //! 1. Native Linux raw `SYS_getpid` (`syscall` / `svc #0` instruction).
 //! 2. [`PtracePlatform`] (`PTRACE_SYSEMU`).
-//! 3. [`SeccompTrapPlatform`] pure-futex (`spin_ns = 0`) and spin-then-futex (`spin_ns = 50_000`)
-//!    (when available on the target architecture).
-//! 4. `KvmPlatform` (on x86-64 when `/dev/kvm` is present).
+//! 3. [`SeccompTrapPlatform`] pure-futex (`spin_ns = 0`).
+//! 4. [`SeccompTrapPlatform`] default spin-then-futex (`spin_ns = 50_000`).
+//! 5. On x86-64: [`KvmPlatform`] (`LSTAR` + `KVM_SYNC_X86_REGS`), skipped cleanly if `/dev/kvm` is absent.
 //!
 //! Also measures the full 4 KiB page-fault round trip
 //! (`#PF -> Platform::map 4 KiB -> Platform::run resume -> next #PF`) and
 //! `Platform::map`, `Platform::protect`, and `Platform::unmap` (4 KiB)
-//! across every available backend, plus `KvmPlatform` bulk MM (256 MiB and 4 GiB)
-//! comparing 4 KiB leaf PTEs against 2 MiB leaf PDEs (`PDE_PS`) on x86-64.
+//! across every available backend, plus (on x86-64) `KvmPlatform` bulk MM
+//! (256 MiB and 4 GiB) comparing 4 KiB leaf PTEs against 2 MiB leaf PDEs (`PDE_PS`).
 //!
 //! Run in an optimized build with:
 //! `cargo bench -p rvisor-kernel-platform --bench trap_cost`
@@ -631,11 +631,13 @@ mod arm64_bench {
     use std::time::Instant;
 
     use rvisor_kernel_arch::Arch;
-    use rvisor_kernel_arch::arm64::{Arm64, CpuFeatures};
+    use rvisor_kernel_arch::arm64::Arm64;
     use rvisor_kernel_core::{
         Access, Exit, ExtentRun, GuestRange, Host, MapSource, Platform, Prot, VcpuConfig, VcpuId,
     };
-    use rvisor_kernel_platform::{LinuxHost, PtracePlatform};
+    use rvisor_kernel_platform::{
+        LinuxHost, PtracePlatform, SeccompTrapConfig, SeccompTrapPlatform,
+    };
 
     const PAGE: usize = 4096;
     const PAGE_U64: u64 = 4096;
@@ -644,52 +646,42 @@ mod arm64_bench {
 
     const NATIVE_ITERS: usize = 100_000;
     const TRAP_WARMUP: usize = 500;
-    const TRAP_ITERS: usize = 2_000;
-    const FAULT_PAGES: usize = 257;
+    const TRAP_ITERS: usize = 10_000;
+    const FAULT_PAGES: usize = 513;
     const FAULT_MEASURED_PER_ROUND: usize = FAULT_PAGES - 1;
     const FAULT_WARMUP_ROUNDS: usize = 1;
-    const FAULT_ROUNDS: usize = 3;
+    const FAULT_ROUNDS: usize = 5;
     const MM_WARMUP: usize = 50;
     const MM_ITERS: usize = 500;
 
     /// Guest arm64 machine code loop:
     /// ```asm
     /// .loop:
-    ///     mov  x8, #172     ; 0xD280_1588 (SYS_getpid)
-    ///     svc  #0           ; 0xD400_0001
-    ///     b    .loop        ; 0x17FF_FFFE (-8 bytes)
+    ///     mov x8, #172    ; 0xd2801588 (SYS_getpid)
+    ///     svc #0          ; 0xd4000001
+    ///     b .loop         ; 0x17fffffe (-8 bytes)
     /// ```
-    const GUEST_GETPID_LOOP_INSNS: [u32; 3] = [0xD280_1588, 0xD400_0001, 0x17FF_FFFE];
+    const GUEST_GETPID_LOOP: [u32; 3] = [0xD280_1588, 0xD400_0001, 0x17FF_FFFE];
 
     /// Guest arm64 demand-fault loop:
     /// Inputs: `x0 = base_va` (page-aligned unmapped window), `x1 = page_count`, `x2 = 1`.
     /// ```asm
     /// .loop:
-    ///     strb w2, [x0]            ; 0x3900_0002 -> #PF(WRITE)
-    ///     add  x0, x0, #4096       ; 0x9140_0400 (add x0, x0, #1, lsl #12)
-    ///     subs x1, x1, #1          ; 0xF100_0421
-    ///     b.ne .loop               ; 0x54FF_FFA1 (-12 bytes)
-    ///     mov  x8, #93             ; 0xD280_0BA8 (SYS_exit)
-    ///     svc  #0                  ; 0xD400_0001
-    ///     udf  #0                  ; 0x0000_0000
+    ///     strb w2, [x0]           ; 0x39000002 -> #PF(WRITE)
+    ///     add  x0, x0, #4096      ; 0x91400400 (imm12=1, lsl #12)
+    ///     subs x1, x1, #1         ; 0xf1000421
+    ///     b.ne .loop              ; 0x54ffffa1 (-12 bytes)
+    ///     mov  x8, #93            ; 0xd2800ba8 (SYS_exit)
+    ///     svc  #0                 ; 0xd4000001
     /// ```
-    const GUEST_PAGE_FAULT_LOOP_INSNS: [u32; 7] = [
-        0x3900_0002,
-        0x9140_0400,
-        0xF100_0421,
-        0x54FF_FFA1,
-        0xD280_0BA8,
-        0xD400_0001,
-        0x0000_0000,
+    const GUEST_PAGE_FAULT_LOOP: [u32; 6] = [
+        0x3900_0002, // strb w2, [x0]
+        0x9140_0400, // add  x0, x0, #4096
+        0xF100_0421, // subs x1, x1, #1
+        0x54FF_FFA1, // b.ne -12
+        0xD280_0BA8, // mov  x8, #93 (SYS_exit)
+        0xD400_0001, // svc  #0
     ];
-
-    fn encode_insns(insns: &[u32]) -> Vec<u8> {
-        let mut out = Vec::with_capacity(insns.len() * 4);
-        for &w in insns {
-            out.extend_from_slice(&w.to_le_bytes());
-        }
-        out
-    }
 
     #[inline(always)]
     fn native_sys_getpid() -> i64 {
@@ -698,7 +690,7 @@ mod arm64_bench {
         unsafe {
             asm!(
                 "svc #0",
-                inlateout("x8") SYS_GETPID as i64 => _,
+                in("x8") SYS_GETPID,
                 lateout("x0") ret,
                 options(nostack, preserves_flags)
             );
@@ -746,13 +738,15 @@ mod arm64_bench {
         host: &LinuxHost,
         platform: &dyn Platform,
         vcpu_id: u32,
-        iters: usize,
     ) -> Stats {
-        let code = encode_insns(&GUEST_GETPID_LOOP_INSNS);
         let code_reg = host.alloc_backing(PAGE).expect("alloc code backing");
         // SAFETY: `code_reg.base` points to `PAGE` freshly allocated writable bytes.
         unsafe {
-            core::ptr::copy_nonoverlapping(code.as_ptr(), code_reg.base as *mut u8, code.len());
+            core::ptr::copy_nonoverlapping(
+                GUEST_GETPID_LOOP.as_ptr(),
+                code_reg.base as *mut u32,
+                GUEST_GETPID_LOOP.len(),
+            );
         }
 
         let space = platform.new_address_space().expect("new_address_space");
@@ -773,7 +767,7 @@ mod arm64_bench {
         let vcpu = platform
             .new_vcpu(&VcpuConfig {
                 id: VcpuId(vcpu_id),
-                cpu_features: CpuFeatures::default(),
+                cpu_features: Default::default(),
             })
             .expect("new_vcpu");
 
@@ -786,8 +780,8 @@ mod arm64_bench {
             regs.pt.x[0] = 1234;
         }
 
-        let mut samples = Vec::with_capacity(iters);
-        for _ in 0..iters {
+        let mut samples = Vec::with_capacity(TRAP_ITERS);
+        for _ in 0..TRAP_ITERS {
             let t0 = Instant::now();
             let exit = platform.run(vcpu, space, &mut regs).expect("measured run");
             let dt = t0.elapsed().as_nanos() as u64;
@@ -806,13 +800,15 @@ mod arm64_bench {
         summarize(&mut samples)
     }
 
+    /// Measure the full arm64 guest page-fault round trip:
+    ///   guest `strb` -> `#PF(WRITE)` exit -> warden `Platform::map(4 KiB)` -> `Platform::run` resume
+    ///   -> store completes -> advance to next page -> next `#PF(WRITE)`.
     fn bench_platform_page_faults(
         name: &str,
         host: &LinuxHost,
         platform: &dyn Platform,
         vcpu_id: u32,
     ) -> Stats {
-        let code = encode_insns(&GUEST_PAGE_FAULT_LOOP_INSNS);
         let code_reg = host.alloc_backing(PAGE).expect("alloc fault code backing");
         let data_len = FAULT_PAGES * PAGE;
         let data_reg = host
@@ -821,7 +817,12 @@ mod arm64_bench {
 
         // SAFETY: `code_reg.base` and `data_reg.base` point to freshly allocated writable regions.
         unsafe {
-            core::ptr::copy_nonoverlapping(code.as_ptr(), code_reg.base as *mut u8, code.len());
+            core::ptr::copy_nonoverlapping(
+                GUEST_PAGE_FAULT_LOOP.as_ptr(),
+                code_reg.base as *mut u32,
+                GUEST_PAGE_FAULT_LOOP.len(),
+            );
+            // Pre-fault the host memfd backing pages so measurements isolate Platform fault+map+resume.
             for p in 0..FAULT_PAGES {
                 core::ptr::write_volatile((data_reg.base + p * PAGE) as *mut u8, 0);
             }
@@ -848,7 +849,7 @@ mod arm64_bench {
         let vcpu = platform
             .new_vcpu(&VcpuConfig {
                 id: VcpuId(vcpu_id),
-                cpu_features: CpuFeatures::default(),
+                cpu_features: Default::default(),
             })
             .expect("new_vcpu");
 
@@ -867,6 +868,7 @@ mod arm64_bench {
             regs.pt.x[1] = FAULT_PAGES as u64;
             regs.pt.x[2] = 1;
 
+            // Enter guest and observe the first `#PF(WRITE)` at `fault_base_va`.
             let mut exit = platform.run(vcpu, space, &mut regs).expect("initial fault");
             for page_idx in 0..FAULT_PAGES {
                 let expected_va = fault_base_va + (page_idx as u64) * PAGE_U64;
@@ -902,6 +904,7 @@ mod arm64_bench {
             assert_eq!(exit, Exit::Syscall, "{name}: expected final SYS_exit");
             assert_eq!(regs.pt.x[8], SYS_EXIT, "{name}: expected SYS_exit");
 
+            // Verify every single page received the guest store, then reset + unmap for next round.
             // SAFETY: `data_reg.base` owns `FAULT_PAGES * PAGE` readable/writable bytes.
             unsafe {
                 for p in 0..FAULT_PAGES {
@@ -1019,8 +1022,17 @@ mod arm64_bench {
         );
 
         let ptrace = PtracePlatform::new().expect("PtracePlatform::new");
-        let ptrace_traps = bench_platform_traps("ptrace", &host, &ptrace, 1, TRAP_ITERS);
+        let ptrace_traps = bench_platform_traps("ptrace", &host, &ptrace, 1);
         print_trap_row("PtracePlatform (PTRACE_SYSEMU)", &ptrace_traps);
+
+        let systrap_futex = SeccompTrapPlatform::with_config(SeccompTrapConfig::pure_futex())
+            .expect("SeccompTrapPlatform pure_futex");
+        let st_futex_traps = bench_platform_traps("systrap-futex", &host, &systrap_futex, 2);
+        print_trap_row("SeccompTrapPlatform (spin_ns=0)", &st_futex_traps);
+
+        let systrap_spin = SeccompTrapPlatform::new().expect("SeccompTrapPlatform default");
+        let st_spin_traps = bench_platform_traps("systrap-spin", &host, &systrap_spin, 3);
+        print_trap_row("SeccompTrapPlatform (spin_ns=50us)", &st_spin_traps);
 
         println!();
         println!(
@@ -1030,9 +1042,21 @@ mod arm64_bench {
         let ptrace_pf = bench_platform_page_faults("ptrace-pf", &host, &ptrace, 11);
         print_trap_row("PtracePlatform (fault+map+resume)", &ptrace_pf);
 
+        let st_futex_pf = bench_platform_page_faults("systrap-futex-pf", &host, &systrap_futex, 12);
+        print_trap_row("SeccompTrapPlatform (spin_ns=0)", &st_futex_pf);
+
+        let st_spin_pf = bench_platform_page_faults("systrap-spin-pf", &host, &systrap_spin, 13);
+        print_trap_row("SeccompTrapPlatform (spin_ns=50us)", &st_spin_pf);
+
         println!();
         println!("=== arm64 Platform MM Operations (4 KiB, warmup={MM_WARMUP}, n={MM_ITERS}) ===");
         let (pm, pp, pu) = bench_platform_mm(&host, &ptrace);
         print_mm_row("PtracePlatform", &pm, &pp, &pu);
+
+        let (sfm, sfp, sfu) = bench_platform_mm(&host, &systrap_futex);
+        print_mm_row("SeccompTrapPlatform (spin_ns=0)", &sfm, &sfp, &sfu);
+
+        let (ssm, ssp, ssu) = bench_platform_mm(&host, &systrap_spin);
+        print_mm_row("SeccompTrapPlatform (spin_ns=50us)", &ssm, &ssp, &ssu);
     }
 }

@@ -41,7 +41,7 @@ impl<P: Platform> MmManager<P> {
         &self,
         thread: &RegisteredThread,
     ) -> Result<Handle<FileContent>, MmError> {
-        self.create_file_content_inner(thread, 0, 0, None, Vec::new())
+        self.create_file_content_inner(thread, 0, 0, None, Vec::new(), false)
     }
 
     /// Allocate a sparse [`FileContent`] of `size` bytes (holes fault to zero pages).
@@ -50,7 +50,7 @@ impl<P: Platform> MmManager<P> {
         thread: &RegisteredThread,
         size: u64,
     ) -> Result<Handle<FileContent>, MmError> {
-        self.create_file_content_inner(thread, size, 0, None, Vec::new())
+        self.create_file_content_inner(thread, size, 0, None, Vec::new(), false)
     }
 
     /// Allocate a [`FileContent`] initialized with `bytes` (copies bytes into newly
@@ -145,7 +145,8 @@ impl<P: Platform> MmManager<P> {
             acquired.push(FileExtent::new(init.file_page, slice, cow));
         }
 
-        match self.create_file_content_inner(thread, size, 0, None, acquired) {
+        let initial_dirty = acquired.iter().any(|e| !e.cow_on_write);
+        match self.create_file_content_inner(thread, size, 0, None, acquired, initial_dirty) {
             Ok(fc) => Ok(fc),
             Err(e) => {
                 // Only release slices we newly shared; caller retains non-shared slices on error.
@@ -166,7 +167,7 @@ impl<P: Platform> MmManager<P> {
         size: u64,
         backing: Arc<dyn FileBacking>,
     ) -> Result<Handle<FileContent>, MmError> {
-        self.create_file_content_inner(thread, size, size, Some(backing), Vec::new())
+        self.create_file_content_inner(thread, size, size, Some(backing), Vec::new(), false)
     }
 
     /// Create an extent-level copy-on-write clone (reflink) of `src`:
@@ -229,12 +230,14 @@ impl<P: Platform> MmManager<P> {
         };
 
         let backing = src_slot.backing.as_ref().map(Arc::clone);
+        let src_dirty = src_slot.dirty.load(Ordering::Acquire);
         match self.create_file_content_inner(
             thread,
             size,
             backing_valid_bytes,
             backing,
             cloned_extents.clone(),
+            src_dirty,
         ) {
             Ok(dst) => Ok(dst),
             Err(e) => {
@@ -302,11 +305,13 @@ impl<P: Platform> MmManager<P> {
         backing_valid_bytes: u64,
         backing: Option<Arc<dyn FileBacking>>,
         initial_extents: Vec<FileExtent>,
+        initial_dirty: bool,
     ) -> Result<Handle<FileContent>, MmError> {
         let has_backing = backing.is_some();
         let mut draft = self.fc_table.alloc_draft(thread)?;
 
-        let mut fc_slot = FileContentSlot::new(0, size, backing_valid_bytes, backing);
+        let mut fc_slot =
+            FileContentSlot::new(0, size, backing_valid_bytes, backing, initial_dirty);
         let cached_pages = {
             let st = fc_slot.state.get_mut().expect("fresh slot uncontended");
             for ext in initial_extents {
@@ -346,6 +351,17 @@ impl<P: Platform> MmManager<P> {
             .get_guarded(&self.fc_table, fc)
             .ok_or(MmError::InvalidFileContent)?;
         Ok(cell.load(Ordering::Acquire))
+    }
+
+    /// Query whether `fc` has ever been dirtied via `write_file`, `truncate_file`,
+    /// writable `MAP_SHARED` fault/copy-up, or writable initial extents.
+    ///
+    /// Sticky across `write_protect_file_content` and never acquires `LockLevel::FileContent`.
+    pub fn file_content_is_dirty(&self, fc: Handle<FileContent>) -> bool {
+        let Ok(fc_slot) = self.get_fc_slot(fc) else {
+            return false;
+        };
+        fc_slot.dirty.load(Ordering::Acquire)
     }
 
     /// Snapshot metadata and accounting counters of `fc`.
@@ -652,6 +668,7 @@ impl<P: Platform> MmManager<P> {
                                     &src[written..written + n],
                                 )
                                 .map_err(|_| MmError::BackingIo)?;
+                            fc_slot.dirty.store(true, Ordering::Release);
 
                             let new_end = cur_off + (n as u64);
                             let (new_size, cached_pages) = {
@@ -700,6 +717,7 @@ impl<P: Platform> MmManager<P> {
                                 let ov = st.rmap.overlapping(file_page, page_end);
                                 (disp, ov, st.size, st.extents.cached_pages())
                             };
+                            fc_slot.dirty.store(true, Ordering::Release);
                             self.commit_fc_meta(&mut fc_w, fc, new_size, cached_pages);
 
                             // Synchronously invalidate all clean/shared mappers in `rmap`
@@ -780,6 +798,7 @@ impl<P: Platform> MmManager<P> {
                                 }
                                 (st.size, st.extents.cached_pages())
                             };
+                            fc_slot.dirty.store(true, Ordering::Release);
                             self.commit_fc_meta(&mut fc_w, fc, new_size, cached_pages);
                             WriteStep::Advanced(actual_n, Vec::new())
                         }
@@ -897,6 +916,7 @@ impl<P: Platform> MmManager<P> {
                         .expect("fc_lock guarantees exclusivity");
                     if first_err.is_none() {
                         st.size = new_size;
+                        fc_slot.dirty.store(true, Ordering::Release);
                     }
                     (st.size, st.extents.cached_pages())
                 };
@@ -947,6 +967,7 @@ impl<P: Platform> MmManager<P> {
                     let dropped = st.extents.truncate_from(keep_pages);
                     st.size = new_size;
                     st.backing_valid_bytes = st.backing_valid_bytes.min(new_size);
+                    fc_slot.dirty.store(true, Ordering::Release);
                     let seq = st.record_shrink(keep_pages);
                     (dropped, st.extents.cached_pages(), seq)
                 };
@@ -1525,6 +1546,9 @@ impl<P: Platform> MmManager<P> {
                             return Err(FaultError::from(e));
                         }
                     };
+                    if vma.prot.write() {
+                        let _ = self.pool.mark_slice_dirty(new_slice);
+                    }
                     if let Err(e) = self.platform.map_extent(
                         slot.platform_space,
                         page_range,
@@ -1747,6 +1771,10 @@ impl<P: Platform> MmManager<P> {
                 && cur_slice == fc_slice
             {
                 if !cur_prot.contains(target_prot) {
+                    if target_prot.write() {
+                        fc_slot.dirty.store(true, Ordering::Release);
+                        let _ = self.pool.mark_slice_dirty(fc_slice);
+                    }
                     self.platform
                         .protect(slot.platform_space, page_range, target_prot)?;
                     let (backed, installed) = {
@@ -1787,6 +1815,10 @@ impl<P: Platform> MmManager<P> {
                     return Err(FaultError::from(e));
                 }
             };
+            if target_prot.write() {
+                fc_slot.dirty.store(true, Ordering::Release);
+                let _ = self.pool.mark_slice_dirty(mapped_slice);
+            }
             if let Err(e) =
                 self.platform
                     .map_extent(slot.platform_space, page_range, extent_run, target_prot)
@@ -1898,6 +1930,9 @@ impl<P: Platform> MmManager<P> {
                     }
                 } else {
                     let extent_run = self.pool.extent_run(page_slice)?;
+                    if vma.prot.write() {
+                        let _ = self.pool.mark_slice_dirty(page_slice);
+                    }
                     self.platform.map_extent(
                         slot.platform_space,
                         page_range,
@@ -1953,6 +1988,7 @@ impl<P: Platform> MmManager<P> {
                             installed_prot: vma.prot,
                         })
                     } else {
+                        let _ = self.pool.mark_slice_dirty(page_slice);
                         self.platform
                             .protect(slot.platform_space, page_range, vma.prot)?;
                         let (backed, installed) = {
@@ -1972,6 +2008,9 @@ impl<P: Platform> MmManager<P> {
                 } else {
                     let safe_prot = self.safe_installed_prot(vma.prot, vma.flags, page_slice);
                     if !cur_prot.contains(safe_prot) {
+                        if safe_prot.write() {
+                            let _ = self.pool.mark_slice_dirty(page_slice);
+                        }
                         self.platform
                             .protect(slot.platform_space, page_range, safe_prot)?;
                         let (backed, installed) = {
@@ -2216,7 +2255,7 @@ impl<P: Platform> MmManager<P> {
                                                 st.extents.insert(FileExtent::new(
                                                     partial_page,
                                                     fresh,
-                                                    false,
+                                                    cow,
                                                 ));
                                             } else {
                                                 disc.push(fresh);
@@ -2383,6 +2422,7 @@ impl<P: Platform> MmManager<P> {
                 let ov = st.rmap.overlapping(file_page, file_page + 1);
                 (disp, ov, st.extents.cached_pages())
             };
+            fc_slot.dirty.store(true, Ordering::Release);
             self.commit_fc_meta(&mut fc_w, fc, file_size, cached_pages);
 
             let (as_displaced, inv_err) = self.invalidate_rmap_entries_locked(
@@ -2447,6 +2487,7 @@ impl<P: Platform> MmManager<P> {
             {
                 return (Vec::new(), Some(MmError::BackingIo));
             }
+            fc_slot.dirty.store(true, Ordering::Release);
             return (Vec::new(), None);
         }
 
@@ -2477,6 +2518,7 @@ impl<P: Platform> MmManager<P> {
             let disp = st
                 .extents
                 .replace_range(FileExtent::new(tail_page, new_slice, false));
+            fc_slot.dirty.store(true, Ordering::Release);
             let ov = st.rmap.overlapping(tail_page, tail_page + 1);
             (disp, ov)
         };

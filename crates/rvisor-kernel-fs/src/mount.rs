@@ -42,6 +42,15 @@ pub struct PathHandle {
     pub inode: Handle<Inode>,
 }
 
+/// Snapshot of a single live mount entry (used by `/proc/mounts` and `/proc/<pid>/mounts`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MountInfo {
+    pub mount: Handle<Mount>,
+    pub fs_type: &'static str,
+    pub mountpoint: String,
+    pub flags: MountFlags,
+}
+
 impl PathHandle {
     pub const INVALID: Self = Self {
         mount: Handle::INVALID,
@@ -581,6 +590,79 @@ impl MountTable {
         let safe_epoch = self.mounts.quiescence().try_advance();
         self.mounts.poll_reclaim();
         self.fs_slot_alloc.lock().unwrap().drain_ready(safe_epoch);
+    }
+
+    /// Reconstruct the absolute path of `(mount, dentry)` up to the sandbox's root mount
+    /// using lock-free parent walks (used by `/proc/mounts` and `/proc/<pid>/fd/<n>`).
+    pub fn resolve_dentry_path(
+        &self,
+        thread: &RegisteredThread,
+        mut mount: Handle<Mount>,
+        mut dentry: Handle<Dentry>,
+    ) -> Option<String> {
+        let mut segments: Vec<Vec<u8>> = Vec::new();
+        for _ in 0..64 {
+            let meta = {
+                let pin = thread.pin();
+                self.meta_lockfree(&pin, mount)?
+            };
+            let fs = self.get_fs_by_slot(thread, meta.fs_slot)?;
+            let mut comps = fs.dentry_path_components(thread, dentry).ok()?;
+            // `dentry_path_components` returns components from leaf up to FS root (excluding root).
+            segments.append(&mut comps);
+            if !meta.parent_mount.is_valid() {
+                break;
+            }
+            mount = meta.parent_mount;
+            dentry = meta.mountpoint_dentry;
+        }
+        if segments.is_empty() {
+            return Some("/".to_owned());
+        }
+        let mut path = String::new();
+        for seg in segments.into_iter().rev() {
+            path.push('/');
+            path.push_str(&String::from_utf8_lossy(&seg));
+        }
+        Some(path)
+    }
+
+    /// Snapshot all currently live mounts in deterministic mount-table order (for `/proc/mounts`).
+    pub fn list_mounts(&self, thread: &RegisteredThread) -> Vec<MountInfo> {
+        let mut raw: Vec<(Handle<Mount>, MountMeta)> = Vec::new();
+        {
+            let _mt_guard = self.lock.read();
+            let pin = thread.pin();
+            self.mounts.for_each_live(|h| {
+                if let Some(pw) = self.pin.get(&pin, &self.mounts, h)
+                    && (pw.load(Ordering::Acquire) & MOUNT_FLAG_DEAD) == 0
+                    && let Some(m) = self.meta.get(&pin, &self.mounts, h).copied()
+                {
+                    raw.push((h, m));
+                }
+            });
+        }
+        raw.sort_by_key(|(h, m)| (m.parent_mount.is_valid(), h.index));
+
+        let mut out = Vec::with_capacity(raw.len());
+        for (h, m) in raw {
+            let Some(fs) = self.get_fs_by_slot(thread, m.fs_slot) else {
+                continue;
+            };
+            let mountpoint = if !m.parent_mount.is_valid() {
+                "/".to_owned()
+            } else {
+                self.resolve_dentry_path(thread, m.parent_mount, m.mountpoint_dentry)
+                    .unwrap_or_else(|| "/".to_owned())
+            };
+            out.push(MountInfo {
+                mount: h,
+                fs_type: fs.fs_type(),
+                mountpoint,
+                flags: MountFlags(m.flags),
+            });
+        }
+        out
     }
 
     fn install_fs_mirror(&self, fs: Arc<Filesystem>) -> u32 {

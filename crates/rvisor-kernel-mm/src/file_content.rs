@@ -19,6 +19,7 @@
 //! `--release` benchmarks in `benches/rmap_lookup.rs` (see `BENCHMARKS.md`).
 
 use core::ops::Range;
+use core::sync::atomic::AtomicBool;
 use std::collections::VecDeque;
 use std::sync::{Arc, RwLock};
 
@@ -725,6 +726,10 @@ impl FileContentState {
 pub(crate) struct FileContentSlot {
     pub generation: u32,
     pub backing: Option<Arc<dyn FileBacking>>,
+    /// Sticky dirtiness flag set on any byte/size mutation or writable `MAP_SHARED`
+    /// installation/copy-up; survives `write_protect_file_content` so backing overlays
+    /// never evict and discard a file dirtied via `MAP_SHARED`.
+    pub dirty: AtomicBool,
     pub state: RwLock<FileContentState>,
 }
 
@@ -734,10 +739,12 @@ impl FileContentSlot {
         size: u64,
         backing_valid_bytes: u64,
         backing: Option<Arc<dyn FileBacking>>,
+        initial_dirty: bool,
     ) -> Self {
         Self {
             generation,
             backing,
+            dirty: AtomicBool::new(initial_dirty),
             state: RwLock::new(FileContentState::new(size, backing_valid_bytes)),
         }
     }

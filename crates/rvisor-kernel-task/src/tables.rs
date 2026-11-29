@@ -530,6 +530,19 @@ impl TaskTables {
         self.wait_table.bump_sandbox_epoch()
     }
 
+    /// Atomically advance `sandbox_epoch` in O(1) to strictly exceed both the
+    /// current epoch and `min_epoch`, returning `None` on `u64::MAX` overflow.
+    #[inline]
+    pub fn advance_sandbox_epoch_past(&self, min_epoch: u64) -> Option<u64> {
+        self.wait_table.advance_sandbox_epoch_past(min_epoch)
+    }
+
+    /// Monotonically raise `sandbox_epoch` to at least `epoch` (used on Resume restore).
+    #[inline]
+    pub fn sync_sandbox_epoch(&self, epoch: u64) -> u64 {
+        self.wait_table.sync_sandbox_epoch(epoch)
+    }
+
     /// Increment `sandbox_epoch` and notify each specified wait queue for a
     /// post-clone eager reset (e.g., reset sockets and epoll watchers).
     pub fn bump_sandbox_epoch_and_notify(
