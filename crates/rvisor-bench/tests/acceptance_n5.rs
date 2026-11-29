@@ -5,9 +5,12 @@
 //!
 //! Do not weaken these tests; remove `#[ignore]` once passing.
 
-use std::io::{Read, Write};
+use std::collections::HashMap;
+use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use rvisor_protocol::{
@@ -217,24 +220,90 @@ fn n5_null_worker_full_protocol_lifecycle() {
     ));
 }
 
+fn read_http_request(stream: &mut TcpStream) -> Option<String> {
+    let mut buf = Vec::with_capacity(1024);
+    let mut scratch = [0u8; 1024];
+    let header_end = loop {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+        match stream.read(&mut scratch) {
+            Ok(0) => return None,
+            Ok(n) => buf.extend_from_slice(&scratch[..n]),
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    };
+    let header_str = String::from_utf8_lossy(&buf[..header_end - 4]);
+    let content_len: usize = header_str
+        .split("\r\n")
+        .filter_map(|line| line.split_once(':'))
+        .find_map(|(k, v)| {
+            k.trim()
+                .eq_ignore_ascii_case("content-length")
+                .then(|| v.trim().parse::<usize>().ok())
+                .flatten()
+        })
+        .unwrap_or(0);
+    let total = header_end + content_len;
+    while buf.len() < total {
+        match stream.read(&mut scratch) {
+            Ok(0) => break,
+            Ok(n) => buf.extend_from_slice(&scratch[..n]),
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    }
+    Some(String::from_utf8_lossy(&buf[..buf.len().min(total)]).into_owned())
+}
+
 #[test]
 fn n5_loadgen_reports_throughput_latency_duplicates_and_losses() {
-    // Minimal mock HTTP server returning a unique job_id per distinct request.
+    // Minimal idempotent mock HTTP server returning a unique job_id per distinct
+    // request_id and the same job_id on deliberate retries.
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
     let server = std::thread::spawn(move || {
         let mut seq = 0u64;
-        for stream in listener.incoming().take(32) {
-            let Ok(mut s) = stream else { break };
-            let mut buf = [0u8; 2048];
-            let _ = s.read(&mut buf);
-            seq += 1;
-            let body = format!("job_id=0:{seq}\n");
-            let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            let _ = s.write_all(resp.as_bytes());
+        let mut by_req_id: HashMap<String, String> = HashMap::new();
+        while !stop_srv.load(Ordering::Acquire) {
+            match listener.accept() {
+                Ok((mut s, _)) => {
+                    let _ = s.set_nonblocking(false);
+                    let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                    let _ = s.set_write_timeout(Some(Duration::from_secs(2)));
+                    let Some(req_text) = read_http_request(&mut s) else {
+                        continue;
+                    };
+                    let req_id = req_text
+                        .lines()
+                        .find_map(|l| l.strip_prefix("request_id="))
+                        .unwrap_or("")
+                        .trim()
+                        .to_owned();
+                    let job_id = if let Some(existing) = by_req_id.get(&req_id) {
+                        existing.clone()
+                    } else {
+                        seq += 1;
+                        let id = format!("0:{seq}");
+                        by_req_id.insert(req_id, id.clone());
+                        id
+                    };
+                    let body = format!("job_id={job_id}\n");
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes());
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Err(_) => break,
+            }
         }
     });
 
@@ -246,11 +315,14 @@ fn n5_loadgen_reports_throughput_latency_duplicates_and_losses() {
         .arg("16")
         .arg("--concurrency")
         .arg("4")
+        .arg("--retries")
+        .arg("8")
         .arg("--json")
         .output()
         .expect("run rvisor-bench loadgen");
 
-    drop(server);
+    stop.store(true, Ordering::Release);
+    server.join().expect("mock HTTP server thread panicked");
     assert!(
         output.status.success(),
         "loadgen failed: {}",
@@ -262,6 +334,14 @@ fn n5_loadgen_reports_throughput_latency_duplicates_and_losses() {
         "missing creates_per_sec: {stdout}"
     );
     assert!(stdout.contains("p99_ms"), "missing p99_ms: {stdout}");
+    assert!(
+        stdout.contains("\"retries_sent\":8"),
+        "expected 8 retries sent: {stdout}"
+    );
+    assert!(
+        stdout.contains("\"retries_matched\":8"),
+        "expected 8 retries matched: {stdout}"
+    );
     assert!(
         stdout.contains("\"duplicates\":0"),
         "expected 0 duplicates: {stdout}"

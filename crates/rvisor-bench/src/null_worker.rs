@@ -8,7 +8,7 @@
 //! expiry, non-blocking per-item `SpawnAdmitReply` + `SpawnReadyEvent`, and
 //! `ExitReport` retry until `ExitAck`.
 
-use std::cmp::Reverse;
+use std::cmp::{Ordering, Reverse};
 use std::collections::{BinaryHeap, HashMap, VecDeque};
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -19,13 +19,14 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use rvisor_protocol::{
     AdmitDecision, Attempt, CancelRequest, CancelResponse, CancelStatus, DrainRequest,
     DrainResponse, ExitReason, ExitRecord, ExitReport, FrameHeader, HostArch, HostProbe, JobId,
-    JobLimits, JoinRequest, JoinResponse, LeaderTerm, LeaseTerm, PlacementEpoch, RECORD_VERSION,
-    ReadyOutcome, RefusalReason, RequestId, SpawnAdmitReply, SpawnBatch, SpawnItem,
-    SpawnReadyEvent, TerminateRequest, TerminateResponse, TerminateStatus, WorkerId, WorkerMessage,
+    JobLimits, JoinRequest, JoinResponse, LeaderTerm, LeaseTerm, MAX_FRAME_PAYLOAD_LEN,
+    PlacementEpoch, RECORD_VERSION, ReadyOutcome, RefusalReason, RequestId, SpawnAdmitReply,
+    SpawnBatch, SpawnItem, SpawnReadyEvent, TerminateRequest, TerminateResponse, TerminateStatus,
+    WorkerId, WorkerMessage, is_supported_version,
 };
 
-/// Upper bound on frame payload size accepted by the null worker (64 MiB).
-const MAX_FRAME_PAYLOAD: usize = 64 * 1024 * 1024;
+/// Initial tombstone count threshold before running an expiration scan.
+const INITIAL_TOMBSTONE_PRUNE_THRESHOLD: usize = 1024;
 
 /// Maximum number of exited sandbox records retained for duplicate cancel/terminate
 /// answers so sustained high-throughput stress runs keep bounded memory.
@@ -152,6 +153,22 @@ struct ExitedSandbox {
     attempt_key: (RequestId, Attempt),
 }
 
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+struct TombstoneExpiry {
+    /// Wall-clock expiry in Unix ms (active while `now_ms < unix_ms`), set by non-zero
+    /// `CancelRequest.deadline_unix_ms`.
+    unix_ms: Option<u64>,
+    /// Monotonic expiry instant (active while `now < mono`), set when
+    /// `CancelRequest.deadline_unix_ms == 0` falls back to `tombstone_ttl`.
+    mono: Option<Instant>,
+}
+
+impl TombstoneExpiry {
+    fn is_active(&self, now: Instant, now_ms: u64) -> bool {
+        self.unix_ms.is_some_and(|dl| now_ms < dl) || self.mono.is_some_and(|dl| now < dl)
+    }
+}
+
 /// In-memory protocol state machine for the null worker.
 ///
 /// Exposed publicly so unit tests can drive fencing, tombstone expiry, capacity
@@ -161,6 +178,7 @@ struct ExitedSandbox {
 pub struct NullWorkerState {
     config: NullWorkerConfig,
     advertised_listen_addr: String,
+    negotiated_protocol_version: u16,
     worker_id: WorkerId,
     lease_term: LeaseTerm,
     highest_leader_term: LeaderTerm,
@@ -172,7 +190,9 @@ pub struct NullWorkerState {
     exited_sandboxes: HashMap<JobId, ExitedSandbox>,
     exited_attempts: HashMap<(RequestId, Attempt), JobId>,
     exited_order: VecDeque<JobId>,
-    tombstones: HashMap<(RequestId, Attempt), Instant>,
+    tombstones: HashMap<(RequestId, Attempt), TombstoneExpiry>,
+    next_tombstone_prune_at: usize,
+    tombstone_prune_scans: u64,
     pending_ready: BinaryHeap<Reverse<PendingReady>>,
     ready_seq: u64,
     exit_outbox: HashMap<JobId, OutboxEntry>,
@@ -181,15 +201,22 @@ pub struct NullWorkerState {
 }
 
 impl NullWorkerState {
-    /// Construct worker state after receiving [`JoinResponse`].
+    /// Construct worker state after receiving and validating [`JoinResponse`].
     pub fn new(
         config: NullWorkerConfig,
         advertised_listen_addr: String,
         join_resp: &JoinResponse,
-    ) -> Self {
-        Self {
+    ) -> Result<Self, String> {
+        if !is_supported_version(join_resp.negotiated_protocol_version) {
+            return Err(format!(
+                "control plane negotiated unsupported protocol version {}",
+                join_resp.negotiated_protocol_version
+            ));
+        }
+        Ok(Self {
             config,
             advertised_listen_addr,
+            negotiated_protocol_version: join_resp.negotiated_protocol_version,
             worker_id: join_resp.worker_id,
             lease_term: join_resp.lease_term,
             highest_leader_term: LeaderTerm(0),
@@ -202,12 +229,19 @@ impl NullWorkerState {
             exited_attempts: HashMap::new(),
             exited_order: VecDeque::new(),
             tombstones: HashMap::new(),
+            next_tombstone_prune_at: INITIAL_TOMBSTONE_PRUNE_THRESHOLD,
+            tombstone_prune_scans: 0,
             pending_ready: BinaryHeap::new(),
             ready_seq: 0,
             exit_outbox: HashMap::new(),
             exit_retry_heap: BinaryHeap::new(),
             next_worker_corr_id: 1u64 << 62,
-        }
+        })
+    }
+
+    /// Wire protocol version negotiated during `join`.
+    pub fn negotiated_protocol_version(&self) -> u16 {
+        self.negotiated_protocol_version
     }
 
     /// Number of currently active sandboxes.
@@ -298,7 +332,8 @@ impl NullWorkerState {
         }
     }
 
-    /// Handle a single inbound control-plane message at monotonic timestamp `now`.
+    /// Handle a single inbound control-plane message at monotonic timestamp `now`
+    /// using the current wall-clock Unix millisecond timestamp.
     pub fn handle_message(
         &mut self,
         hdr: FrameHeader,
@@ -306,15 +341,28 @@ impl NullWorkerState {
         now: Instant,
         out: &mut Vec<OutboundFrame>,
     ) {
+        self.handle_message_at(hdr, msg, now, now_unix_ms(), out);
+    }
+
+    /// Handle a single inbound control-plane message at explicit monotonic `now`
+    /// and wall-clock `now_ms` timestamps (for deterministic unit testing).
+    pub fn handle_message_at(
+        &mut self,
+        hdr: FrameHeader,
+        msg: WorkerMessage,
+        now: Instant,
+        now_ms: u64,
+        out: &mut Vec<OutboundFrame>,
+    ) {
         match msg {
             WorkerMessage::SpawnBatch(batch) => {
-                self.handle_spawn_batch(hdr.correlation_id, batch, now, out);
+                self.handle_spawn_batch(hdr.correlation_id, batch, now, now_ms, out);
             }
             WorkerMessage::CancelRequest(req) => {
-                self.handle_cancel(hdr.correlation_id, req, now, out);
+                self.handle_cancel(hdr.correlation_id, req, now, now_ms, out);
             }
             WorkerMessage::TerminateRequest(req) => {
-                self.handle_terminate(hdr.correlation_id, req, now, out);
+                self.handle_terminate(hdr.correlation_id, req, now, now_ms, out);
             }
             WorkerMessage::DrainRequest(req) => {
                 self.handle_drain(hdr.correlation_id, req, now, out);
@@ -349,6 +397,7 @@ impl NullWorkerState {
         correlation_id: u64,
         batch: SpawnBatch,
         now: Instant,
+        now_ms: u64,
         out: &mut Vec<OutboundFrame>,
     ) {
         // 1. LeaseTerm check first so stale-lease messages never advance highest_leader_term.
@@ -386,7 +435,7 @@ impl NullWorkerState {
 
         // 3. Evaluate each item independently (no head-of-line blocking).
         for item in batch.items {
-            self.admit_spawn_item(correlation_id, item, now, out);
+            self.admit_spawn_item(correlation_id, item, now, now_ms, out);
         }
     }
 
@@ -395,13 +444,14 @@ impl NullWorkerState {
         correlation_id: u64,
         item: SpawnItem,
         now: Instant,
+        now_ms: u64,
         out: &mut Vec<OutboundFrame>,
     ) {
         let attempt_key = (item.request_id, item.attempt);
 
-        // Check tombstone (with monotonic deadline expiry).
-        if let Some(&expires_at) = self.tombstones.get(&attempt_key) {
-            if now < expires_at {
+        // Check tombstone (wall-clock deadline_unix_ms or monotonic fallback).
+        if let Some(&expiry) = self.tombstones.get(&attempt_key) {
+            if expiry.is_active(now, now_ms) {
                 out.push(OutboundFrame {
                     correlation_id,
                     message: WorkerMessage::SpawnAdmitReply(SpawnAdmitReply {
@@ -450,6 +500,21 @@ impl NullWorkerState {
         // If this exact (request_id, attempt) already ran and exited, refuse as
         // tombstoned so a delayed duplicate never resurrects an exited sandbox.
         if self.exited_attempts.contains_key(&attempt_key) {
+            out.push(OutboundFrame {
+                correlation_id,
+                message: WorkerMessage::SpawnAdmitReply(SpawnAdmitReply {
+                    request_id: item.request_id,
+                    job_id: item.job_id,
+                    attempt: item.attempt,
+                    decision: AdmitDecision::Refused(RefusalReason::Tombstoned),
+                }),
+            });
+            return;
+        }
+
+        // Reject fresh spawns whose deadline has already passed so expired tombstones
+        // cannot be bypassed by delayed SpawnBatch delivery.
+        if item.deadline_unix_ms != 0 && item.deadline_unix_ms <= now_ms {
             out.push(OutboundFrame {
                 correlation_id,
                 message: WorkerMessage::SpawnAdmitReply(SpawnAdmitReply {
@@ -594,6 +659,7 @@ impl NullWorkerState {
         correlation_id: u64,
         req: CancelRequest,
         now: Instant,
+        now_ms: u64,
         out: &mut Vec<OutboundFrame>,
     ) {
         let attempt_key = (req.request_id, req.attempt);
@@ -623,9 +689,32 @@ impl NullWorkerState {
         } else if self.exited_attempts.contains_key(&attempt_key) {
             CancelStatus::Exited
         } else {
-            self.prune_expired_tombstones(now);
-            self.tombstones
-                .insert(attempt_key, now + self.config.tombstone_ttl);
+            self.prune_expired_tombstones(now, now_ms);
+            let existing = self
+                .tombstones
+                .get(&attempt_key)
+                .copied()
+                .filter(|exp| exp.is_active(now, now_ms));
+            let mut updated = existing.unwrap_or_default();
+            if req.deadline_unix_ms != 0 {
+                if req.deadline_unix_ms > now_ms {
+                    updated.unix_ms = Some(
+                        updated
+                            .unix_ms
+                            .map_or(req.deadline_unix_ms, |old| old.max(req.deadline_unix_ms)),
+                    );
+                }
+            } else if !self.config.tombstone_ttl.is_zero() {
+                let fallback = now
+                    .checked_add(self.config.tombstone_ttl)
+                    .unwrap_or_else(|| now + Duration::from_secs(100 * 365 * 86_400));
+                updated.mono = Some(updated.mono.map_or(fallback, |old| old.max(fallback)));
+            }
+            if updated.is_active(now, now_ms) {
+                self.tombstones.insert(attempt_key, updated);
+            } else {
+                self.tombstones.remove(&attempt_key);
+            }
             CancelStatus::Cancelled
         };
 
@@ -644,6 +733,7 @@ impl NullWorkerState {
         correlation_id: u64,
         req: TerminateRequest,
         now: Instant,
+        now_ms: u64,
         out: &mut Vec<OutboundFrame>,
     ) {
         // 1. LeaseTerm and LeaderTerm fencing.
@@ -714,7 +804,7 @@ impl NullWorkerState {
                     epoch: sb.epoch,
                     attempt: sb.attempt,
                     exit_code,
-                    exited_at_unix_ms: now_unix_ms(),
+                    exited_at_unix_ms: now_ms,
                 },
             };
             let report_corr = self.alloc_worker_corr_id();
@@ -737,10 +827,10 @@ impl NullWorkerState {
 
         // 3. Already exited check.
         if let Some(exited) = self.exited_sandboxes.get(&req.job_id) {
-            let status = if req.epoch < exited.epoch {
-                TerminateStatus::StaleTerm
-            } else {
-                TerminateStatus::AlreadyExited
+            let status = match req.epoch.cmp(&exited.epoch) {
+                Ordering::Less => TerminateStatus::StaleTerm,
+                Ordering::Equal => TerminateStatus::AlreadyExited,
+                Ordering::Greater => TerminateStatus::NotFound,
             };
             out.push(OutboundFrame {
                 correlation_id,
@@ -826,10 +916,26 @@ impl NullWorkerState {
         }
     }
 
-    fn prune_expired_tombstones(&mut self, now: Instant) {
-        if self.tombstones.len() >= 1024 {
-            self.tombstones.retain(|_, exp| *exp > now);
+    fn prune_expired_tombstones(&mut self, now: Instant, now_ms: u64) {
+        if self.tombstones.len() >= self.next_tombstone_prune_at {
+            self.tombstone_prune_scans += 1;
+            self.tombstones.retain(|_, exp| exp.is_active(now, now_ms));
+            self.next_tombstone_prune_at = self
+                .tombstones
+                .len()
+                .saturating_mul(2)
+                .max(INITIAL_TOMBSTONE_PRUNE_THRESHOLD);
         }
+    }
+
+    #[cfg(test)]
+    fn tombstone_prune_scans(&self) -> u64 {
+        self.tombstone_prune_scans
+    }
+
+    #[cfg(test)]
+    fn tombstone_count(&self) -> usize {
+        self.tombstones.len()
     }
 
     fn alloc_worker_corr_id(&mut self) -> u64 {
@@ -884,7 +990,8 @@ pub fn run_null_worker(config: NullWorkerConfig) -> Result<(), String> {
             None => return Ok(()),
         };
 
-    let mut state = NullWorkerState::new(config, bound_listen, &join_resp);
+    let mut state = NullWorkerState::new(config, bound_listen, &join_resp)?;
+    let negotiated_protocol_version = state.negotiated_protocol_version();
 
     // 2. Spawn dedicated reader thread so reads and writes never block each other.
     let mut read_stream = stream
@@ -917,7 +1024,12 @@ pub fn run_null_worker(config: NullWorkerConfig) -> Result<(), String> {
     let result: Result<(), String> = loop {
         let now = Instant::now();
         state.poll_timers(now, &mut out);
-        if let Err(e) = flush_outbound(&mut stream, &mut out, &mut write_buf) {
+        if let Err(e) = flush_outbound(
+            &mut stream,
+            negotiated_protocol_version,
+            &mut out,
+            &mut write_buf,
+        ) {
             if is_disconnect_err(&e) {
                 break Ok(());
             }
@@ -943,7 +1055,12 @@ pub fn run_null_worker(config: NullWorkerConfig) -> Result<(), String> {
             match ev {
                 InboundEvent::Frame(hdr, msg) => {
                     state.handle_message(hdr, msg, Instant::now(), &mut out);
-                    if let Err(e) = flush_outbound(&mut stream, &mut out, &mut write_buf) {
+                    if let Err(e) = flush_outbound(
+                        &mut stream,
+                        negotiated_protocol_version,
+                        &mut out,
+                        &mut write_buf,
+                    ) {
                         if is_disconnect_err(&e) {
                             break Ok(());
                         }
@@ -963,6 +1080,7 @@ pub fn run_null_worker(config: NullWorkerConfig) -> Result<(), String> {
 
 fn flush_outbound(
     stream: &mut TcpStream,
+    protocol_version: u16,
     out: &mut Vec<OutboundFrame>,
     write_buf: &mut Vec<u8>,
 ) -> io::Result<()> {
@@ -973,7 +1091,7 @@ fn flush_outbound(
     for frame in out.drain(..) {
         let encoded = frame
             .message
-            .encode_frame(frame.correlation_id)
+            .encode_frame_with_version(protocol_version, frame.correlation_id)
             .map_err(|e| io::Error::new(ErrorKind::InvalidData, e.to_string()))?;
         write_buf.extend_from_slice(&encoded);
     }
@@ -1015,10 +1133,11 @@ pub fn read_frame_or_eof(
     let hdr = FrameHeader::decode(&hdr_buf)
         .map_err(|e| io::Error::new(ErrorKind::InvalidData, e.to_string()))?;
     let payload_len = hdr.payload_len as usize;
-    if payload_len > MAX_FRAME_PAYLOAD {
+    let max_payload = MAX_FRAME_PAYLOAD_LEN as usize;
+    if payload_len > max_payload {
         return Err(io::Error::new(
             ErrorKind::InvalidData,
-            format!("frame payload_len {payload_len} exceeds max {MAX_FRAME_PAYLOAD}"),
+            format!("frame payload_len {payload_len} exceeds max {max_payload}"),
         ));
     }
 
@@ -1061,7 +1180,7 @@ mod tests {
             tunnel_key: [0; 32],
             telemetry_interval_ms: 500,
         };
-        NullWorkerState::new(cfg, "127.0.0.1:9000".to_owned(), &join)
+        NullWorkerState::new(cfg, "127.0.0.1:9000".to_owned(), &join).unwrap()
     }
 
     fn sample_item(req_byte: u8, seq: u64, attempt: u32, cpu: u32, mem: u32) -> SpawnItem {
@@ -1281,19 +1400,21 @@ mod tests {
         };
         let mut st = make_state(cfg);
         let t0 = Instant::now();
+        let base_ms = 2_000_000_000_000u64;
         let mut out = Vec::new();
 
-        // Cancel unknown request -> Cancelled + tombstone.
-        st.handle_message(
+        // 1. Zero deadline_unix_ms falls back to monotonic tombstone_ttl.
+        st.handle_message_at(
             hdr(1),
             WorkerMessage::CancelRequest(CancelRequest {
                 leader_term: LeaderTerm(1),
                 lease_term: LeaseTerm(3),
                 request_id: [9; 16],
                 attempt: Attempt(1),
-                deadline_unix_ms: 4_000_000_000_000,
+                deadline_unix_ms: 0,
             }),
             t0,
+            base_ms,
             &mut out,
         );
         assert!(matches!(
@@ -1302,15 +1423,18 @@ mod tests {
         ));
         out.clear();
 
-        // Spawn before expiry -> Tombstoned.
-        st.handle_message(
+        // Spawn before fallback TTL expiry -> Tombstoned.
+        let mut zero_dl_item = sample_item(9, 10, 1, 100, 64);
+        zero_dl_item.deadline_unix_ms = 0;
+        st.handle_message_at(
             hdr(2),
             WorkerMessage::SpawnBatch(SpawnBatch {
                 leader_term: LeaderTerm(1),
                 lease_term: LeaseTerm(3),
-                items: vec![sample_item(9, 10, 1, 100, 64)],
+                items: vec![zero_dl_item],
             }),
             t0 + Duration::from_millis(50),
+            base_ms + 50,
             &mut out,
         );
         assert!(matches!(
@@ -1320,20 +1444,443 @@ mod tests {
         ));
         out.clear();
 
-        // Spawn after tombstone deadline expires -> Admitted.
-        st.handle_message(
+        // Duplicate zero-deadline cancel at t0 + 60ms extends monotonic expiry to t0 + 160ms.
+        st.handle_message_at(
             hdr(3),
+            WorkerMessage::CancelRequest(CancelRequest {
+                leader_term: LeaderTerm(1),
+                lease_term: LeaseTerm(3),
+                request_id: [9; 16],
+                attempt: Attempt(1),
+                deadline_unix_ms: 0,
+            }),
+            t0 + Duration::from_millis(60),
+            base_ms + 60,
+            &mut out,
+        );
+        assert!(matches!(
+            out[0].message,
+            WorkerMessage::CancelResponse(r) if r.status == CancelStatus::Cancelled
+        ));
+        out.clear();
+
+        // Still tombstoned at t0 + 120ms (< t0 + 160ms).
+        st.handle_message_at(
+            hdr(4),
             WorkerMessage::SpawnBatch(SpawnBatch {
                 leader_term: LeaderTerm(1),
                 lease_term: LeaseTerm(3),
-                items: vec![sample_item(9, 10, 1, 100, 64)],
+                items: vec![zero_dl_item],
             }),
-            t0 + Duration::from_millis(150),
+            t0 + Duration::from_millis(120),
+            base_ms + 120,
+            &mut out,
+        );
+        assert!(matches!(
+            out[0].message,
+            WorkerMessage::SpawnAdmitReply(r)
+                if r.decision == AdmitDecision::Refused(RefusalReason::Tombstoned)
+        ));
+        out.clear();
+
+        // After t0 + 160ms expires -> Admitted (since item.deadline_unix_ms == 0).
+        st.handle_message_at(
+            hdr(5),
+            WorkerMessage::SpawnBatch(SpawnBatch {
+                leader_term: LeaderTerm(1),
+                lease_term: LeaseTerm(3),
+                items: vec![zero_dl_item],
+            }),
+            t0 + Duration::from_millis(170),
+            base_ms + 170,
             &mut out,
         );
         assert!(matches!(
             out[0].message,
             WorkerMessage::SpawnAdmitReply(r) if r.decision == AdmitDecision::Admitted
+        ));
+        out.clear();
+
+        // 2. Non-zero deadline_unix_ms honors wall-clock deadline (longer than tombstone_ttl).
+        let cancel_deadline = base_ms + 5_000;
+        st.handle_message_at(
+            hdr(6),
+            WorkerMessage::CancelRequest(CancelRequest {
+                leader_term: LeaderTerm(1),
+                lease_term: LeaseTerm(3),
+                request_id: [11; 16],
+                attempt: Attempt(1),
+                deadline_unix_ms: cancel_deadline,
+            }),
+            t0,
+            base_ms,
+            &mut out,
+        );
+        assert!(matches!(
+            out[0].message,
+            WorkerMessage::CancelResponse(r) if r.status == CancelStatus::Cancelled
+        ));
+        out.clear();
+
+        // Duplicate cancel with EARLIER deadline must preserve the later deadline.
+        st.handle_message_at(
+            hdr(7),
+            WorkerMessage::CancelRequest(CancelRequest {
+                leader_term: LeaderTerm(1),
+                lease_term: LeaseTerm(3),
+                request_id: [11; 16],
+                attempt: Attempt(1),
+                deadline_unix_ms: base_ms + 1_000,
+            }),
+            t0,
+            base_ms,
+            &mut out,
+        );
+        out.clear();
+
+        // Even after monotonic tombstone_ttl (100ms) and earlier deadline (1000ms) have passed,
+        // the tombstone remains active until cancel_deadline (5000ms).
+        let mut live_item = sample_item(11, 11, 1, 100, 64);
+        live_item.deadline_unix_ms = base_ms + 10_000;
+        st.handle_message_at(
+            hdr(8),
+            WorkerMessage::SpawnBatch(SpawnBatch {
+                leader_term: LeaderTerm(1),
+                lease_term: LeaseTerm(3),
+                items: vec![live_item],
+            }),
+            t0 + Duration::from_secs(2),
+            base_ms + 2_000,
+            &mut out,
+        );
+        assert!(matches!(
+            out[0].message,
+            WorkerMessage::SpawnAdmitReply(r)
+                if r.decision == AdmitDecision::Refused(RefusalReason::Tombstoned)
+        ));
+        out.clear();
+
+        // Delayed original spawn carrying the original expired deadline_unix_ms CANNOT bypass
+        // an expired tombstone.
+        let mut delayed_item = sample_item(11, 11, 1, 100, 64);
+        delayed_item.deadline_unix_ms = cancel_deadline;
+        st.handle_message_at(
+            hdr(9),
+            WorkerMessage::SpawnBatch(SpawnBatch {
+                leader_term: LeaderTerm(1),
+                lease_term: LeaseTerm(3),
+                items: vec![delayed_item],
+            }),
+            t0 + Duration::from_secs(6),
+            cancel_deadline + 1,
+            &mut out,
+        );
+        assert!(matches!(
+            out[0].message,
+            WorkerMessage::SpawnAdmitReply(r)
+                if r.decision == AdmitDecision::Refused(RefusalReason::Tombstoned)
+        ));
+        out.clear();
+
+        // Even without any prior cancel, a fresh spawn whose non-zero deadline_unix_ms <= now_ms
+        // is refused as Tombstoned.
+        let mut expired_fresh = sample_item(12, 12, 1, 100, 64);
+        expired_fresh.deadline_unix_ms = cancel_deadline;
+        st.handle_message_at(
+            hdr(10),
+            WorkerMessage::SpawnBatch(SpawnBatch {
+                leader_term: LeaderTerm(1),
+                lease_term: LeaseTerm(3),
+                items: vec![expired_fresh],
+            }),
+            t0 + Duration::from_secs(6),
+            cancel_deadline,
+            &mut out,
+        );
+        assert!(matches!(
+            out[0].message,
+            WorkerMessage::SpawnAdmitReply(r)
+                if r.decision == AdmitDecision::Refused(RefusalReason::Tombstoned)
+        ));
+    }
+
+    #[test]
+    fn negotiated_protocol_version_validated_on_join_and_used_for_outbound_frames() {
+        // 1. State construction rejects unsupported negotiated_protocol_version.
+        let bad_join = JoinResponse {
+            negotiated_protocol_version: rvisor_protocol::PROTOCOL_VERSION + 1,
+            worker_id: 1,
+            lease_term: LeaseTerm(1),
+            lease_duration_ms: 30_000,
+            fence_margin_ms: 5_000,
+            tunnel_key: [0; 32],
+            telemetry_interval_ms: 500,
+        };
+        let err = NullWorkerState::new(
+            NullWorkerConfig::default(),
+            "127.0.0.1:9000".to_owned(),
+            &bad_join,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("unsupported protocol version"),
+            "unexpected error: {err}"
+        );
+
+        // 2. run_null_worker fails join when control plane replies with unsupported version (0 or 99).
+        for bad_ver in [0u16, 99u16] {
+            let cp = TcpListener::bind("127.0.0.1:0").unwrap();
+            let cp_addr = cp.local_addr().unwrap();
+            let server = thread::spawn(move || {
+                let (mut conn, _) = cp.accept().unwrap();
+                conn.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                let (hdr, msg) = read_frame_or_eof(&mut conn).unwrap().unwrap();
+                assert!(matches!(msg, WorkerMessage::JoinRequest(_)));
+                let resp = WorkerMessage::JoinResponse(JoinResponse {
+                    negotiated_protocol_version: bad_ver,
+                    worker_id: 1,
+                    lease_term: LeaseTerm(1),
+                    lease_duration_ms: 30_000,
+                    fence_margin_ms: 5_000,
+                    tunnel_key: [0; 32],
+                    telemetry_interval_ms: 500,
+                });
+                write_frame(&mut conn, hdr.correlation_id, &resp).unwrap();
+            });
+
+            let res = run_null_worker(NullWorkerConfig {
+                control_plane: cp_addr.to_string(),
+                ..NullWorkerConfig::default()
+            });
+            server.join().unwrap();
+            let err = res.expect_err("expected join to fail on unsupported version");
+            assert!(
+                err.contains("unsupported protocol version"),
+                "unexpected join error for version {bad_ver}: {err}"
+            );
+        }
+
+        // 3. Valid negotiated version succeeds and is stamped on outbound frame headers.
+        let cp = TcpListener::bind("127.0.0.1:0").unwrap();
+        let cp_addr = cp.local_addr().unwrap();
+        let negotiated = rvisor_protocol::PROTOCOL_VERSION;
+        let server = thread::spawn(move || {
+            let (mut conn, _) = cp.accept().unwrap();
+            conn.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let (hdr, msg) = read_frame_or_eof(&mut conn).unwrap().unwrap();
+            assert!(matches!(msg, WorkerMessage::JoinRequest(_)));
+            let resp = WorkerMessage::JoinResponse(JoinResponse {
+                negotiated_protocol_version: negotiated,
+                worker_id: 7,
+                lease_term: LeaseTerm(2),
+                lease_duration_ms: 30_000,
+                fence_margin_ms: 5_000,
+                tunnel_key: [0; 32],
+                telemetry_interval_ms: 500,
+            });
+            write_frame(&mut conn, hdr.correlation_id, &resp).unwrap();
+
+            let drain = WorkerMessage::DrainRequest(DrainRequest {
+                lease_term: LeaseTerm(2),
+                deadline_ms: 5_000,
+            });
+            write_frame(&mut conn, 42, &drain).unwrap();
+            let (reply_hdr, reply_msg) = read_frame_or_eof(&mut conn).unwrap().unwrap();
+            assert_eq!(reply_hdr.version, negotiated);
+            assert_eq!(reply_hdr.correlation_id, 42);
+            assert!(matches!(
+                reply_msg,
+                WorkerMessage::DrainResponse(r) if r.accepted
+            ));
+        });
+
+        run_null_worker(NullWorkerConfig {
+            control_plane: cp_addr.to_string(),
+            ..NullWorkerConfig::default()
+        })
+        .expect("valid negotiated version should run cleanly");
+        server.join().unwrap();
+
+        // 4. flush_outbound encodes with the passed protocol_version (not hardcoded PROTOCOL_VERSION).
+        let sink = TcpListener::bind("127.0.0.1:0").unwrap();
+        let sink_addr = sink.local_addr().unwrap();
+        let mut client = TcpStream::connect(sink_addr).unwrap();
+        let (_peer, _) = sink.accept().unwrap();
+        let mut out = vec![OutboundFrame {
+            correlation_id: 1,
+            message: WorkerMessage::DrainResponse(DrainResponse {
+                worker_id: 1,
+                active_jobs: 0,
+                pending_exits: 0,
+                accepted: true,
+            }),
+        }];
+        let mut write_buf = Vec::new();
+        let err = flush_outbound(&mut client, 99, &mut out, &mut write_buf)
+            .expect_err("flush_outbound must reject unsupported version rather than hardcoding");
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn tombstone_pruning_ratchets_threshold_without_quadratic_rescans() {
+        let mut st = make_state(NullWorkerConfig::default());
+        let t0 = Instant::now();
+        let base_ms = 2_000_000_000_000u64;
+        let mut out = Vec::new();
+
+        // Insert 5,000 active tombstones (far above 1024). With a fixed >= 1024 threshold,
+        // this would trigger ~3,977 full-map scans; with ratcheting it triggers only 3 scans
+        // (at 1024, 2048, and 4096).
+        for i in 0u32..5_000 {
+            let mut req_id = [0u8; 16];
+            req_id[0..4].copy_from_slice(&i.to_le_bytes());
+            st.handle_message_at(
+                hdr(u64::from(i) + 1),
+                WorkerMessage::CancelRequest(CancelRequest {
+                    leader_term: LeaderTerm(1),
+                    lease_term: LeaseTerm(3),
+                    request_id: req_id,
+                    attempt: Attempt(1),
+                    deadline_unix_ms: base_ms + 10_000,
+                }),
+                t0,
+                base_ms,
+                &mut out,
+            );
+            out.clear();
+        }
+
+        assert_eq!(st.tombstone_count(), 5_000);
+        assert!(
+            st.tombstone_prune_scans() <= 4,
+            "expected O(log N) prune scans, got {}",
+            st.tombstone_prune_scans()
+        );
+
+        // Once the first 5,000 tombstones expire and new cancels reach the ratcheted
+        // threshold (8192), pruning reclaims the expired entries cleanly.
+        let expired_ms = base_ms + 20_000;
+        for i in 5_000u32..8_200 {
+            let mut req_id = [0u8; 16];
+            req_id[0..4].copy_from_slice(&i.to_le_bytes());
+            st.handle_message_at(
+                hdr(u64::from(i) + 1),
+                WorkerMessage::CancelRequest(CancelRequest {
+                    leader_term: LeaderTerm(1),
+                    lease_term: LeaseTerm(3),
+                    request_id: req_id,
+                    attempt: Attempt(1),
+                    deadline_unix_ms: expired_ms + 10_000,
+                }),
+                t0 + Duration::from_secs(20),
+                expired_ms,
+                &mut out,
+            );
+            out.clear();
+        }
+        assert_eq!(st.tombstone_count(), 3_200);
+    }
+
+    #[test]
+    fn terminate_on_exited_job_distinguishes_less_equal_and_greater_epoch() {
+        let mut st = make_state(NullWorkerConfig::default());
+        let now = Instant::now();
+        let now_ms = 2_000_000_000_000u64;
+        let mut out = Vec::new();
+
+        // Spawn job at epoch 2.
+        let mut item = sample_item(1, 42, 1, 100, 64);
+        item.epoch = PlacementEpoch(2);
+        st.handle_message_at(
+            hdr(1),
+            WorkerMessage::SpawnBatch(SpawnBatch {
+                leader_term: LeaderTerm(1),
+                lease_term: LeaseTerm(3),
+                items: vec![item],
+            }),
+            now,
+            now_ms,
+            &mut out,
+        );
+        out.clear();
+
+        // Terminate at epoch 2 -> Delivered.
+        st.handle_message_at(
+            hdr(2),
+            WorkerMessage::TerminateRequest(TerminateRequest {
+                leader_term: LeaderTerm(1),
+                lease_term: LeaseTerm(3),
+                job_id: JobId::new(0, 42),
+                epoch: PlacementEpoch(2),
+                grace_ms: 500,
+            }),
+            now,
+            now_ms,
+            &mut out,
+        );
+        assert!(matches!(
+            out[0].message,
+            WorkerMessage::TerminateResponse(r) if r.status == TerminateStatus::Delivered
+        ));
+        out.clear();
+
+        // Terminate exited job with req.epoch < exited.epoch -> StaleTerm.
+        st.handle_message_at(
+            hdr(3),
+            WorkerMessage::TerminateRequest(TerminateRequest {
+                leader_term: LeaderTerm(1),
+                lease_term: LeaseTerm(3),
+                job_id: JobId::new(0, 42),
+                epoch: PlacementEpoch(1),
+                grace_ms: 500,
+            }),
+            now,
+            now_ms,
+            &mut out,
+        );
+        assert!(matches!(
+            out[0].message,
+            WorkerMessage::TerminateResponse(r) if r.status == TerminateStatus::StaleTerm
+        ));
+        out.clear();
+
+        // Terminate exited job with req.epoch == exited.epoch -> AlreadyExited.
+        st.handle_message_at(
+            hdr(4),
+            WorkerMessage::TerminateRequest(TerminateRequest {
+                leader_term: LeaderTerm(1),
+                lease_term: LeaseTerm(3),
+                job_id: JobId::new(0, 42),
+                epoch: PlacementEpoch(2),
+                grace_ms: 500,
+            }),
+            now,
+            now_ms,
+            &mut out,
+        );
+        assert!(matches!(
+            out[0].message,
+            WorkerMessage::TerminateResponse(r) if r.status == TerminateStatus::AlreadyExited
+        ));
+        out.clear();
+
+        // Terminate exited job with req.epoch > exited.epoch -> NotFound.
+        st.handle_message_at(
+            hdr(5),
+            WorkerMessage::TerminateRequest(TerminateRequest {
+                leader_term: LeaderTerm(1),
+                lease_term: LeaseTerm(3),
+                job_id: JobId::new(0, 42),
+                epoch: PlacementEpoch(3),
+                grace_ms: 500,
+            }),
+            now,
+            now_ms,
+            &mut out,
+        );
+        assert!(matches!(
+            out[0].message,
+            WorkerMessage::TerminateResponse(r) if r.status == TerminateStatus::NotFound
         ));
     }
 

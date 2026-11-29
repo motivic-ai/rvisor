@@ -17,6 +17,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 /// Maximum HTTP response header size accepted before failing the request.
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 
+/// Maximum HTTP response body size accepted before failing the request (16 MiB).
+const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
+
 /// Static hex digests matching `rvisor-infra-api` create payloads.
 const DEFAULT_SPEC_DIGEST_HEX: &str =
     "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -503,32 +506,27 @@ fn aggregate_results(
         }
     }
 
-    let mut losses = 0u64;
+    let mut canonical_sids: Vec<Option<String>> = vec![None; n];
     let mut duplicates = 0u64;
     let mut seen_sandbox_ids: HashMap<String, usize> = HashMap::with_capacity(n);
 
-    // Pass 1: account for all distinct requests and cross-request sandbox_id collisions.
-    for (req_idx, sid_opt) in orig_sids.iter().enumerate() {
-        match sid_opt {
-            None => {
-                losses += 1;
-            }
-            Some(sid) => {
-                if let Some(&first_owner) = seen_sandbox_ids.get(sid) {
-                    if first_owner != req_idx {
-                        duplicates += 1;
-                    }
-                } else {
-                    seen_sandbox_ids.insert(sid.clone(), req_idx);
+    // Pass 1: record original attempts and check cross-request job_id collisions.
+    for (req_idx, sid_opt) in orig_sids.into_iter().enumerate() {
+        if let Some(sid) = sid_opt {
+            if let Some(&first_owner) = seen_sandbox_ids.get(&sid) {
+                if first_owner != req_idx {
+                    duplicates += 1;
                 }
+            } else {
+                seen_sandbox_ids.insert(sid.clone(), req_idx);
             }
+            canonical_sids[req_idx] = Some(sid);
         }
     }
 
-    // Pass 2: account for all deliberate retries against their original request_id.
+    // Pass 2: fold deliberate retries against their request_id's canonical job_id.
     let mut retries_sent = 0u64;
     let mut retries_matched = 0u64;
-    let mut fallback_sids: HashMap<usize, String> = HashMap::new();
 
     for (req_idx, retry_sid_opt) in retries {
         retries_sent += 1;
@@ -536,18 +534,11 @@ fn aggregate_results(
             continue;
         };
 
-        if let Some(orig_sid) = &orig_sids[req_idx] {
-            if &retry_sid == orig_sid {
+        if let Some(canonical_sid) = &canonical_sids[req_idx] {
+            if &retry_sid == canonical_sid {
                 retries_matched += 1;
             } else {
-                // Retry of the same request_id returned a DIFFERENT sandbox_id!
-                duplicates += 1;
-                seen_sandbox_ids.entry(retry_sid).or_insert(req_idx);
-            }
-        } else if let Some(first_sid) = fallback_sids.get(&req_idx) {
-            if &retry_sid == first_sid {
-                retries_matched += 1;
-            } else {
+                // Retry of the same request_id returned a DIFFERENT job_id!
                 duplicates += 1;
                 seen_sandbox_ids.entry(retry_sid).or_insert(req_idx);
             }
@@ -559,9 +550,13 @@ fn aggregate_results(
             } else {
                 seen_sandbox_ids.insert(retry_sid.clone(), req_idx);
             }
-            fallback_sids.insert(req_idx, retry_sid);
+            canonical_sids[req_idx] = Some(retry_sid);
         }
     }
+
+    // Pass 3: compute losses AFTER folding all attempts per req_idx — a request
+    // is lost iff no attempt returned a job_id.
+    let losses = canonical_sids.iter().filter(|sid| sid.is_none()).count() as u64;
 
     all_latencies.sort_unstable();
     let p50_ms = percentile_ms(&all_latencies, 0.50);
@@ -796,6 +791,7 @@ impl HttpClient {
             })?;
 
         let mut content_length: Option<usize> = None;
+        let mut invalid_content_length = false;
         let mut chunked = false;
         let mut keep_alive = !version.eq_ignore_ascii_case("HTTP/1.0");
 
@@ -804,8 +800,9 @@ impl HttpClient {
                 let name = name.trim();
                 let val = val.trim();
                 if name.eq_ignore_ascii_case("content-length") {
-                    if let Ok(len) = val.parse::<usize>() {
-                        content_length = Some(len);
+                    match val.parse::<usize>() {
+                        Ok(len) => content_length = Some(len),
+                        Err(_) => invalid_content_length = true,
                     }
                 } else if name.eq_ignore_ascii_case("transfer-encoding") {
                     if contains_ascii_ignore_case(val, "chunked") {
@@ -821,9 +818,49 @@ impl HttpClient {
             }
         }
 
-        // 2. Read body according to Content-Length, chunked framing, or close-delimited EOF.
-        let body_slice = if let Some(cl) = content_length {
-            let total_needed = header_end + cl;
+        // 2. Read body per RFC 9112 §6.3 precedence:
+        //    bodyless (1xx/204/304) > Transfer-Encoding: chunked > Content-Length > EOF.
+        let is_bodyless = (100..200).contains(&status) || status == 204 || status == 304;
+        let body_slice = if is_bodyless {
+            if self.read_buf.len() > header_end {
+                keep_alive = false;
+            }
+            BodySlice::ReadBuf(header_end..header_end)
+        } else if chunked {
+            self.chunked_buf.clear();
+            let end_cursor = read_chunked_body(
+                stream,
+                &mut self.read_buf,
+                &mut self.scratch,
+                &mut self.chunked_buf,
+                header_end,
+            )
+            .map_err(|e| (e, false))?;
+            if self.read_buf.len() > end_cursor {
+                keep_alive = false;
+            }
+            BodySlice::ChunkedBuf
+        } else if invalid_content_length {
+            return Err((
+                io::Error::new(ErrorKind::InvalidData, "invalid Content-Length header"),
+                false,
+            ));
+        } else if let Some(cl) = content_length {
+            if cl > MAX_BODY_BYTES {
+                return Err((
+                    io::Error::new(
+                        ErrorKind::InvalidData,
+                        format!("HTTP response body {cl} exceeds max {MAX_BODY_BYTES}"),
+                    ),
+                    false,
+                ));
+            }
+            let total_needed = header_end.checked_add(cl).ok_or_else(|| {
+                (
+                    io::Error::new(ErrorKind::InvalidData, "HTTP Content-Length overflow"),
+                    false,
+                )
+            })?;
             while self.read_buf.len() < total_needed {
                 match stream.read(&mut self.scratch) {
                     Ok(0) => {
@@ -842,20 +879,18 @@ impl HttpClient {
                 keep_alive = false;
             }
             BodySlice::ReadBuf(header_end..total_needed)
-        } else if chunked {
-            self.chunked_buf.clear();
-            read_chunked_body(
-                stream,
-                &mut self.read_buf,
-                &mut self.scratch,
-                &mut self.chunked_buf,
-                header_end,
-            )
-            .map_err(|e| (e, false))?;
-            BodySlice::ChunkedBuf
         } else {
             keep_alive = false;
             loop {
+                if self.read_buf.len().saturating_sub(header_end) > MAX_BODY_BYTES {
+                    return Err((
+                        io::Error::new(
+                            ErrorKind::InvalidData,
+                            format!("HTTP response body exceeds max {MAX_BODY_BYTES}"),
+                        ),
+                        false,
+                    ));
+                }
                 match stream.read(&mut self.scratch) {
                     Ok(0) => break,
                     Ok(n) => self.read_buf.extend_from_slice(&self.scratch[..n]),
@@ -893,12 +928,24 @@ fn read_chunked_body(
     scratch: &mut [u8; 4096],
     out: &mut Vec<u8>,
     mut cursor: usize,
-) -> io::Result<()> {
+) -> io::Result<usize> {
     loop {
+        // Compact consumed prefix on large chunked streams so read_buf stays bounded.
+        if cursor >= 64 * 1024 {
+            buf.drain(..cursor);
+            cursor = 0;
+        }
+
         // Ensure we have the chunk-size line ending in `\r\n`.
         let line_end = loop {
             if let Some(rel) = buf[cursor..].windows(2).position(|w| w == b"\r\n") {
                 break cursor + rel;
+            }
+            if buf.len().saturating_sub(cursor) >= MAX_HEADER_BYTES {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidData,
+                    "chunked size line too large",
+                ));
             }
             match stream.read(scratch) {
                 Ok(0) => {
@@ -916,28 +963,66 @@ fn read_chunked_body(
         let size_line = std::str::from_utf8(&buf[cursor..line_end])
             .map_err(|_| io::Error::new(ErrorKind::InvalidData, "invalid chunk size UTF-8"))?;
         let size_hex = size_line.split(';').next().unwrap_or("").trim();
+        if size_hex.is_empty() || !size_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                "invalid chunk size hex",
+            ));
+        }
         let chunk_len = usize::from_str_radix(size_hex, 16)
             .map_err(|_| io::Error::new(ErrorKind::InvalidData, "invalid chunk size hex"))?;
         cursor = line_end + 2;
 
         if chunk_len == 0 {
-            // Read trailing `\r\n` after zero-length chunk (skipping optional trailers).
+            // Read optional trailer lines until the empty `\r\n` terminator.
+            let trailer_start = cursor;
             loop {
-                if buf[cursor..].starts_with(b"\r\n")
-                    || buf[cursor..].windows(4).any(|w| w == b"\r\n\r\n")
-                {
-                    return Ok(());
+                let trailer_line_end = loop {
+                    if let Some(rel) = buf[cursor..].windows(2).position(|w| w == b"\r\n") {
+                        break cursor + rel;
+                    }
+                    if buf.len().saturating_sub(trailer_start) >= MAX_HEADER_BYTES {
+                        return Err(io::Error::new(
+                            ErrorKind::InvalidData,
+                            "chunked trailers too large",
+                        ));
+                    }
+                    match stream.read(scratch) {
+                        Ok(0) => {
+                            return Err(io::Error::new(
+                                ErrorKind::UnexpectedEof,
+                                "EOF in chunked trailers",
+                            ));
+                        }
+                        Ok(n) => buf.extend_from_slice(&scratch[..n]),
+                        Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                        Err(e) => return Err(e),
+                    }
+                };
+                if trailer_line_end == cursor {
+                    return Ok(cursor + 2);
                 }
-                match stream.read(scratch) {
-                    Ok(0) => return Ok(()),
-                    Ok(n) => buf.extend_from_slice(&scratch[..n]),
-                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                    Err(e) => return Err(e),
-                }
+                cursor = trailer_line_end + 2;
             }
         }
 
-        let needed = cursor + chunk_len + 2;
+        let next_out_len = out
+            .len()
+            .checked_add(chunk_len)
+            .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "chunked body size overflow"))?;
+        if next_out_len > MAX_BODY_BYTES {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                format!("chunked HTTP response body exceeds max {MAX_BODY_BYTES}"),
+            ));
+        }
+
+        let data_end = cursor
+            .checked_add(chunk_len)
+            .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "chunked cursor overflow"))?;
+        let needed = data_end
+            .checked_add(2)
+            .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "chunked cursor overflow"))?;
         while buf.len() < needed {
             match stream.read(scratch) {
                 Ok(0) => {
@@ -951,7 +1036,13 @@ fn read_chunked_body(
                 Err(e) => return Err(e),
             }
         }
-        out.extend_from_slice(&buf[cursor..cursor + chunk_len]);
+        if &buf[data_end..needed] != b"\r\n" {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                "invalid chunk terminator (expected CRLF)",
+            ));
+        }
+        out.extend_from_slice(&buf[cursor..data_end]);
         cursor = needed;
     }
 }
@@ -971,6 +1062,8 @@ fn sanitize_f64(v: f64) -> f64 {
 }
 
 fn escape_json(s: &str) -> String {
+    use std::fmt::Write as _;
+
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
         match ch {
@@ -979,6 +1072,9 @@ fn escape_json(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
+            c if (c as u32) <= 0x1F => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
             c => out.push(c),
         }
     }
@@ -1138,5 +1234,370 @@ mod tests {
         assert!(json.contains("\"duplicates\":0"));
         assert!(json.contains("\"losses\":0"));
         assert!(json.contains("\"retries_matched\":16"));
+    }
+
+    #[test]
+    fn fail_then_retry_succeeds_counts_zero_losses_and_zero_duplicates() {
+        // 1. Direct aggregate_results check: original attempt fails (None), retry succeeds.
+        let cfg = LoadgenConfig {
+            target: "http://127.0.0.1:1".to_owned(),
+            requests: 3,
+            concurrency: 1,
+            retries: 4,
+            terminate: false,
+            tier: LoadgenTier::General,
+            timeout: Duration::from_secs(1),
+        };
+        let worker = WorkerResult {
+            latencies_ns: vec![1_000; 7],
+            outcomes: vec![
+                // req 0: original fails, retry succeeds -> NOT lost.
+                AttemptOutcome {
+                    req_idx: 0,
+                    is_retry: false,
+                    sandbox_id: None,
+                },
+                AttemptOutcome {
+                    req_idx: 0,
+                    is_retry: true,
+                    sandbox_id: Some("0:10".to_owned()),
+                },
+                // req 1: original fails, retry 1 succeeds, retry 2 matches -> NOT lost, 1 matched.
+                AttemptOutcome {
+                    req_idx: 1,
+                    is_retry: false,
+                    sandbox_id: None,
+                },
+                AttemptOutcome {
+                    req_idx: 1,
+                    is_retry: true,
+                    sandbox_id: Some("0:11".to_owned()),
+                },
+                AttemptOutcome {
+                    req_idx: 1,
+                    is_retry: true,
+                    sandbox_id: Some("0:11".to_owned()),
+                },
+                // req 2: original succeeds, retry fails -> still NOT lost.
+                AttemptOutcome {
+                    req_idx: 2,
+                    is_retry: false,
+                    sandbox_id: Some("0:12".to_owned()),
+                },
+                AttemptOutcome {
+                    req_idx: 2,
+                    is_retry: true,
+                    sandbox_id: None,
+                },
+            ],
+            terminates_sent: 0,
+            terminates_ok: 0,
+            terminate_errors: 0,
+        };
+        let report = aggregate_results(&cfg, Duration::from_millis(10), vec![worker], 7);
+        assert_eq!(report.losses, 0);
+        assert_eq!(report.duplicates, 0);
+        assert_eq!(report.retries_sent, 4);
+        assert_eq!(report.retries_matched, 1);
+
+        // 2. Truly lost request (neither original nor retry returns a job_id) IS counted.
+        let lost_cfg = LoadgenConfig {
+            requests: 2,
+            retries: 2,
+            ..cfg
+        };
+        let lost_worker = WorkerResult {
+            latencies_ns: vec![1_000; 4],
+            outcomes: vec![
+                AttemptOutcome {
+                    req_idx: 0,
+                    is_retry: false,
+                    sandbox_id: None,
+                },
+                AttemptOutcome {
+                    req_idx: 0,
+                    is_retry: true,
+                    sandbox_id: Some("0:20".to_owned()),
+                },
+                AttemptOutcome {
+                    req_idx: 1,
+                    is_retry: false,
+                    sandbox_id: None,
+                },
+                AttemptOutcome {
+                    req_idx: 1,
+                    is_retry: true,
+                    sandbox_id: None,
+                },
+            ],
+            terminates_sent: 0,
+            terminates_ok: 0,
+            terminate_errors: 0,
+        };
+        let lost_report =
+            aggregate_results(&lost_cfg, Duration::from_millis(10), vec![lost_worker], 4);
+        assert_eq!(lost_report.losses, 1);
+        assert_eq!(lost_report.duplicates, 0);
+
+        // 3. End-to-end run_loadgen against a server that returns 500 on the first attempt
+        //    of every request_id and 200 with a unique job_id on the retry.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = thread::spawn(move || {
+            let mut seen_once: HashMap<String, Option<String>> = HashMap::new();
+            let mut seq = 0u64;
+            for stream in listener.incoming().take(16) {
+                let Ok(mut s) = stream else { break };
+                let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                let Some(text) = read_test_http_request(&mut s) else {
+                    continue;
+                };
+                let req_id = text
+                    .lines()
+                    .find_map(|l| l.strip_prefix("request_id="))
+                    .unwrap_or("")
+                    .trim()
+                    .to_owned();
+                let resp = match seen_once.get(&req_id) {
+                    None => {
+                        seen_once.insert(req_id, None);
+                        "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\nConnection: close\r\n\r\nfail".to_owned()
+                    }
+                    Some(None) => {
+                        seq += 1;
+                        let sid = format!("0:{seq}");
+                        seen_once.insert(req_id, Some(sid.clone()));
+                        let body = format!("job_id={sid}\n");
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    }
+                    Some(Some(sid)) => {
+                        let body = format!("job_id={sid}\n");
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    }
+                };
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+
+        let e2e_report = run_loadgen(&LoadgenConfig {
+            target: format!("http://{addr}"),
+            requests: 8,
+            concurrency: 1,
+            retries: 8,
+            terminate: false,
+            tier: LoadgenTier::General,
+            timeout: Duration::from_secs(5),
+        })
+        .expect("run loadgen against fail-then-succeed server");
+        srv.join().unwrap();
+
+        assert_eq!(e2e_report.requests, 8);
+        assert_eq!(e2e_report.retries_sent, 8);
+        assert_eq!(e2e_report.losses, 0);
+        assert_eq!(e2e_report.duplicates, 0);
+    }
+
+    fn read_test_http_request(stream: &mut TcpStream) -> Option<String> {
+        let mut buf = Vec::with_capacity(1024);
+        let mut scratch = [0u8; 1024];
+        let header_end = loop {
+            if let Some(pos) = find_header_end(&buf) {
+                break pos;
+            }
+            match stream.read(&mut scratch) {
+                Ok(0) => return None,
+                Ok(n) => buf.extend_from_slice(&scratch[..n]),
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(_) => return None,
+            }
+        };
+        let header_str = String::from_utf8_lossy(&buf[..header_end - 4]);
+        let content_len: usize = header_str
+            .split("\r\n")
+            .filter_map(|line| line.split_once(':'))
+            .find_map(|(k, v)| {
+                k.trim()
+                    .eq_ignore_ascii_case("content-length")
+                    .then(|| v.trim().parse::<usize>().ok())
+                    .flatten()
+            })
+            .unwrap_or(0);
+        let total = header_end + content_len;
+        while buf.len() < total {
+            match stream.read(&mut scratch) {
+                Ok(0) => break,
+                Ok(n) => buf.extend_from_slice(&scratch[..n]),
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(_) => return None,
+            }
+        }
+        Some(String::from_utf8_lossy(&buf[..buf.len().min(total)]).into_owned())
+    }
+
+    fn send_single_raw_response(
+        raw_resp: &'static [u8],
+        keep_open: bool,
+    ) -> (io::Result<(u16, Vec<u8>)>, bool) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let srv = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut req_buf = [0u8; 1024];
+            let _ = s.read(&mut req_buf);
+            let _ = s.write_all(raw_resp);
+            let _ = s.flush();
+            if keep_open {
+                let _ = done_rx.recv_timeout(Duration::from_secs(3));
+            }
+        });
+
+        let mut client = HttpClient::new(addr, Duration::from_secs(2));
+        let req = b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        let res = client
+            .send_request(req)
+            .map(|(status, body)| (status, body.to_vec()));
+        let stream_kept = client.stream.is_some();
+        let _ = done_tx.send(());
+        srv.join().unwrap();
+        (res, stream_kept)
+    }
+
+    #[test]
+    fn http_framing_chunked_takes_precedence_over_content_length() {
+        // RFC 9112 §6.3: Transfer-Encoding: chunked overrides Content-Length.
+        // Keep socket open to prove the client does NOT wait for 99999 bytes.
+        let raw = b"HTTP/1.1 200 OK\r\nContent-Length: 99999\r\nTransfer-Encoding: chunked\r\n\r\n10\r\njob_id=0:777777\n\r\n0\r\nX-Trailer: ok\r\n\r\n";
+        let t0 = Instant::now();
+        let (res, stream_kept) = send_single_raw_response(raw, true);
+        let (status, body) =
+            res.expect("chunked response must succeed despite huge Content-Length");
+        assert!(
+            t0.elapsed() < Duration::from_secs(1),
+            "client stalled waiting for Content-Length"
+        );
+        assert_eq!(status, 200);
+        assert_eq!(body, b"job_id=0:777777\n");
+        assert!(stream_kept);
+    }
+
+    #[test]
+    fn http_framing_rejects_premature_eof_in_chunked_trailers() {
+        // Case 1: EOF immediately after `0\r\n` without terminating empty `\r\n`.
+        let raw1 = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n";
+        let (res1, stream_kept1) = send_single_raw_response(raw1, false);
+        let err1 = res1.expect_err("premature EOF after 0-chunk must fail");
+        assert_eq!(err1.kind(), ErrorKind::UnexpectedEof);
+        assert!(
+            !stream_kept1,
+            "connection must not stay keep-alive after premature trailer EOF"
+        );
+
+        // Case 2: EOF after a trailer header line without final empty `\r\n`.
+        let raw2 =
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\nX-Checksum: 123\r\n";
+        let (res2, stream_kept2) = send_single_raw_response(raw2, false);
+        let err2 = res2.expect_err("premature EOF in chunked trailers must fail");
+        assert_eq!(err2.kind(), ErrorKind::UnexpectedEof);
+        assert!(!stream_kept2);
+    }
+
+    #[test]
+    fn http_framing_rejects_bad_chunk_terminator() {
+        // Chunk payload must be followed by `\r\n`, not arbitrary bytes (`XX`).
+        let raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhelloXX0\r\n\r\n";
+        let (res, stream_kept) = send_single_raw_response(raw, false);
+        let err = res.expect_err("invalid chunk terminator must fail");
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
+        assert!(!stream_kept);
+    }
+
+    #[test]
+    fn http_framing_handles_bodyless_204_and_304_without_stalling() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let _ = s.set_read_timeout(Some(Duration::from_secs(3)));
+            let mut req_buf = [0u8; 1024];
+
+            // Request 1 -> 204 No Content (no Content-Length, keep-alive stays open).
+            let _ = s.read(&mut req_buf).unwrap();
+            s.write_all(b"HTTP/1.1 204 No Content\r\n\r\n").unwrap();
+
+            // Request 2 -> 304 Not Modified (with Content-Length metadata header, 0 body bytes).
+            let _ = s.read(&mut req_buf).unwrap();
+            s.write_all(b"HTTP/1.1 304 Not Modified\r\nContent-Length: 4096\r\n\r\n")
+                .unwrap();
+
+            // Request 3 -> 200 OK over the same persistent connection.
+            let _ = s.read(&mut req_buf).unwrap();
+            s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .unwrap();
+        });
+
+        // Use a 5s timeout so stalling on 204/304 would be immediately caught.
+        let mut client = HttpClient::new(addr, Duration::from_secs(5));
+        let req = b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n";
+
+        let t0 = Instant::now();
+        let (s1, b1) = client.send_request(req).expect("204 should succeed");
+        assert_eq!((s1, b1), (204, &b""[..]));
+        assert!(client.stream.is_some());
+
+        let (s2, b2) = client.send_request(req).expect("304 should succeed");
+        assert_eq!((s2, b2), (304, &b""[..]));
+        assert!(client.stream.is_some());
+
+        let (s3, b3) = client
+            .send_request(req)
+            .expect("200 on reused conn should succeed");
+        assert_eq!((s3, b3), (200, &b"ok"[..]));
+
+        assert!(
+            t0.elapsed() < Duration::from_secs(1),
+            "bodyless 204/304 stalled unexpectedly: {:?}",
+            t0.elapsed()
+        );
+        drop(client);
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn http_framing_rejects_oversized_and_overflowing_lengths() {
+        // Overflowing Content-Length (usize::MAX) and oversized Content-Length (> 16 MiB).
+        let raw_cl_overflow = b"HTTP/1.1 200 OK\r\nContent-Length: 18446744073709551615\r\n\r\n";
+        let (res1, _) = send_single_raw_response(raw_cl_overflow, false);
+        assert_eq!(res1.unwrap_err().kind(), ErrorKind::InvalidData);
+
+        let raw_cl_too_big = b"HTTP/1.1 200 OK\r\nContent-Length: 33554432\r\n\r\n";
+        let (res2, _) = send_single_raw_response(raw_cl_too_big, false);
+        assert_eq!(res2.unwrap_err().kind(), ErrorKind::InvalidData);
+
+        // Overflowing and oversized chunk sizes.
+        let raw_chunk_overflow =
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffff\r\n";
+        let (res3, _) = send_single_raw_response(raw_chunk_overflow, false);
+        assert_eq!(res3.unwrap_err().kind(), ErrorKind::InvalidData);
+
+        let raw_chunk_too_big = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2000000\r\n";
+        let (res4, _) = send_single_raw_response(raw_chunk_too_big, false);
+        assert_eq!(res4.unwrap_err().kind(), ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn escape_json_escapes_control_characters() {
+        let raw = "a\"b\\c\nd\re\tf\x00g\x07h\x08i\x0cj\x1fk";
+        assert_eq!(
+            escape_json(raw),
+            r#"a\"b\\c\nd\re\tf\u0000g\u0007h\u0008i\u000cj\u001fk"#
+        );
     }
 }
