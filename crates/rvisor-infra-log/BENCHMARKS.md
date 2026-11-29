@@ -189,67 +189,73 @@ Benchmark source: [`examples/bench_raft/main.rs`](examples/bench_raft/main.rs) (
 
 ## Multi-Host Mode: 3-Process Loopback Verification
 
-`bench_raft` can run as one process per machine: each process serves one replica of every shard, and the process given `RVISOR_RAFT_PEERS` also drives. The driver sets up each trial's clusters over a small length-prefixed TCP protocol (prepare: bind Raft listeners on the node's IP with port 0 and report the ports; start: spawn the replicas with the full peer list), sends the same create batches to the shard leaders over TCP, and for failover asks the leader's process to hard-kill its replica (`ReplicatedShardLog::kill`, the same call the in-process run makes; not a process or machine crash). Nodes exit when the driver's session closes, including when the driver dies. The in-process and multi-host runs share the trial code through a backend trait, so the output lines have the same shape.
+`bench_raft` can run as one process per machine. Each process serves one replica of every shard, and a process given `RVISOR_RAFT_PEERS` drives, with or without serving a node itself. For each trial the driver sets up the clusters over a small length-prefixed TCP protocol. First, prepare: each node binds its Raft listeners on its own IP with port 0 and reports the ports. Then, start: each node spawns its replicas with the full peer list. The driver sends the same create batches to the shard leaders over TCP. For failover it asks the leader's process to hard-kill its replica with `ReplicatedShardLog::kill`, the same call the in-process run makes; this is not a process or machine crash. A node-only process exits 0 once the driver says the run is done. It exits 1 if the driver's session ends before that (including when the driver dies), if no driver connects within 15 minutes, or if a connection sits idle for 5 minutes. The in-process and multi-host runs share the trial code through a backend trait, so the output lines have the same shape.
 
 ### Commands
 
 One per machine; addresses come only from the environment. `RVISOR_DATA_DIR` holds the WALs, so the `wal-fdatasync` trials `fdatasync` files there.
 
 ```sh
-# machines 2 and 3
-RVISOR_NODE_ID=2 RVISOR_LISTEN=<ip2>:<port> RVISOR_DATA_DIR=<dir> \
+# nodes 1, 2, 3 (one machine each)
+RVISOR_NODE_ID=<n> RVISOR_LISTEN=<ip_n>:<port> RVISOR_DATA_DIR=<dir> \
   cargo run --release -p rvisor-infra-log --example bench_raft
-# machine 1: serves node 1 and drives
-RVISOR_NODE_ID=1 RVISOR_LISTEN=<ip1>:<port> RVISOR_DATA_DIR=<dir> \
-  RVISOR_RAFT_PEERS=1=<ip1>:<port>,2=<ip2>:<port>,3=<ip3>:<port> \
+# driver: a 4th machine, or add it to node 1's command
+RVISOR_RAFT_PEERS=1=<ip1>:<port>,2=<ip2>:<port>,3=<ip3>:<port> \
   cargo run --release -p rvisor-infra-log --example bench_raft
 ```
 
-The same three commands on 127.0.0.1, with free ports picked by the launcher:
+The same shape on 127.0.0.1, with free ports picked by the launcher (node 1 also drives):
 
 ```sh
 crates/rvisor-infra-log/examples/bench_raft/loopback.sh
 ```
 
-Differences from the in-process run, by construction: every append crosses one more TCP hop (driver to leader process, loopback when the leader is node 1); the failover clients find the leader by polling each node's status over TCP (3 round trips per batch, so fewer batches are acked in the same window); the driver first prints a ping RTT line per node.
+### How the multi-host numbers differ from the in-process ones
+
+- Every append crosses one more TCP hop, from the driver to the leader's process.
+- The driver prints a ping RTT line per node first.
+- **`failover_ms` has a bias of a few RTTs.** The 4 failover clients and the main thread's `wait_for_leader` share one status connection per node (`Mutex<Conn>` in `remote.rs`). Each retry polls 3 nodes, and a poll can queue behind the other clients' polls before it sees the new leader. On a real network this is a few RTTs, small next to the 120-240 ms election timeout but not zero. The in-process run reads atomics and has no such delay.
+- Not established: whether the extra hop and status polling change the number of batches acked in the failover window. On this host `acked` varied more between runs than between modes (multi-host 13184/10560/5664 in the first recorded run and 16000/16768/16672 below; in-process 4832/6368/5792 and 10176/8288/7520).
+- When the driver shares a machine with node 1, the driver's threads (up to 128 appenders in the 16-shard trials) compete with node 1's replicas for CPU. On a small machine, a separate driver machine avoids that skew.
 
 ### Environment & Metadata
 
-- **Commit:** `abc48fc8aadae5b7be8d69cf94eeed38968a8da3` (`abc48fc`, branch `control-raft-multihost`)
+- **Commit:** `11ca5ef4ed766f426275323eb13f3131f92e71cc` (`11ca5ef`, branch `control-raft-multihost`)
 - **Toolchain:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0 (3acc79c0c 2026-11-05)`
 - **Build profile:** `--release`
-- **Machine:** x86-64, AMD Ryzen 9 9950X3D 16C/32T, 78 GiB, Ubuntu 24.04 under WSL2, Linux 6.18, `ext4` on a virtualised disk. **Loopback only:** all 3 node processes on one host, data dirs under `/tmp` on that `ext4`.
-- **Host load:** shared with other agents' builds; 1-minute load average 83.6 before and 88.3 after the pair of runs (32 hardware threads).
-- **Invocations:** `target/release/examples/bench_raft` (in-process, 43.5 s wall), then `crates/rvisor-infra-log/examples/bench_raft/loopback.sh` (41.1 s wall including an incremental rebuild), back to back at the same commit. Both exited 0.
+- **Machine:** x86-64, AMD Ryzen 9 9950X3D 16C/32T, 78 GiB, Ubuntu 24.04 under WSL2, Linux 6.18, `ext4` on a virtualised disk. **Loopback only:** all 3 node processes and the driver on one host, data dirs under `/tmp` on that `ext4`.
+- **Host load:** shared with other agents' builds; 1-minute load average 59.2 before and 62.4 after the pair of runs (32 hardware threads).
+- **Invocations:** `target/release/examples/bench_raft` (in-process, exit 0, 30.2 s wall), then `crates/rvisor-infra-log/examples/bench_raft/loopback.sh` (exit 0, 37.7 s wall; all 3 nodes exited 0), back to back at the same commit.
 
 ### Raw Output: loopback, 3 processes
 
-The `===` title line was dropped by the output filter used for this run; everything else is verbatim (the `bench node` lines are stderr).
+stdout and stderr together, verbatim. The `bench node` lines are stderr. Before them, the launcher's `cargo build` printed the workspace's manifest warnings and `Finished`; those lines are omitted here.
 
 ```text
 bench node 2 ready
 bench node 3 ready
 bench node 1 ready
+=== rvisor-infra-log M5 C1 Production ReplicatedShardLog Benchmarks ===
 mode=multi-host nodes=3
-[node=1] RTT pings=1000 p50_us=19.1 p99_us=95.9 max_us=627.4
-[node=2] RTT pings=1000 p50_us=21.7 p99_us=56.7 max_us=3755.0
-[node=3] RTT pings=1000 p50_us=22.0 p99_us=73.9 max_us=5521.1
+[node=1] RTT pings=1000 p50_us=112.7 p99_us=167.0 max_us=276.9
+[node=2] RTT pings=1000 p50_us=115.0 p99_us=169.6 max_us=491.0
+[node=3] RTT pings=1000 p50_us=119.7 p99_us=189.6 max_us=284.9
 --- 1-shard (3 nodes) wal-fdatasync batch=1024 conc=8 (3 trials x 1.5s) ---
-[trial=1] BENCH shards=1 dur=wal-fdatasync batch=1024 conc=8 secs=1.930 batches=203 creates=207872 creates_per_s=107711 batches_per_s=105.2 mb_per_s=20.7 p50_us=42226.5 p95_us=75835.8 p99_us=391970.8 max_us=408779.4 leader_syncs=73
-[trial=2] BENCH shards=1 dur=wal-fdatasync batch=1024 conc=8 secs=1.525 batches=288 creates=294912 creates_per_s=193358 batches_per_s=188.8 mb_per_s=37.1 p50_us=38323.4 p95_us=88170.4 p99_us=122803.9 max_us=124991.8 leader_syncs=91
-[trial=3] BENCH shards=1 dur=wal-fdatasync batch=1024 conc=8 secs=1.550 batches=106 creates=108544 creates_per_s=70030 batches_per_s=68.4 mb_per_s=13.4 p50_us=82195.4 p95_us=260650.5 p99_us=274798.3 max_us=279921.9 leader_syncs=34
+[trial=1] BENCH shards=1 dur=wal-fdatasync batch=1024 conc=8 secs=1.501 batches=116 creates=118784 creates_per_s=79158 batches_per_s=77.3 mb_per_s=15.2 p50_us=19739.5 p95_us=88417.5 p99_us=103122.1 max_us=103347.1 leader_syncs=36
+[trial=2] BENCH shards=1 dur=wal-fdatasync batch=1024 conc=8 secs=1.530 batches=440 creates=450560 creates_per_s=294391 batches_per_s=287.5 mb_per_s=56.5 p50_us=15806.9 p95_us=81245.7 p99_us=250776.2 max_us=377830.6 leader_syncs=127
+[trial=3] BENCH shards=1 dur=wal-fdatasync batch=1024 conc=8 secs=1.535 batches=544 creates=557056 creates_per_s=362929 batches_per_s=354.4 mb_per_s=69.7 p50_us=20125.4 p95_us=39828.7 p99_us=65748.1 max_us=74166.5 leader_syncs=153
 --- 16-shard (48 nodes) mem batch=1024 conc=8 (3 trials x 1.5s) ---
-[trial=1] BENCH shards=16 dur=mem batch=1024 conc=8 secs=1.658 batches=1974 creates=2021376 creates_per_s=1218910 batches_per_s=1190.3 mb_per_s=234.0 p50_us=62744.6 p95_us=252930.6 p99_us=420615.7 max_us=499034.9 leader_syncs=0
-[trial=2] BENCH shards=16 dur=mem batch=1024 conc=8 secs=1.653 batches=2003 creates=2051072 creates_per_s=1241089 batches_per_s=1212.0 mb_per_s=238.3 p50_us=73727.8 p95_us=203709.7 p99_us=274294.8 max_us=481990.6 leader_syncs=0
-[trial=3] BENCH shards=16 dur=mem batch=1024 conc=8 secs=1.597 batches=2369 creates=2425856 creates_per_s=1518603 batches_per_s=1483.0 mb_per_s=291.6 p50_us=67435.4 p95_us=163261.5 p99_us=244476.9 max_us=345085.6 leader_syncs=0
+[trial=1] BENCH shards=16 dur=mem batch=1024 conc=8 secs=1.792 batches=1784 creates=1826816 creates_per_s=1019170 batches_per_s=995.3 mb_per_s=195.7 p50_us=85436.6 p95_us=290849.4 p99_us=395432.9 max_us=821121.9 leader_syncs=0
+[trial=2] BENCH shards=16 dur=mem batch=1024 conc=8 secs=1.721 batches=2250 creates=2304000 creates_per_s=1338592 batches_per_s=1307.2 mb_per_s=257.0 p50_us=65905.4 p95_us=235604.4 p99_us=355257.0 max_us=553975.2 leader_syncs=0
+[trial=3] BENCH shards=16 dur=mem batch=1024 conc=8 secs=1.938 batches=1960 creates=2007040 creates_per_s=1035614 batches_per_s=1011.3 mb_per_s=198.8 p50_us=58854.5 p95_us=270231.0 p99_us=504857.6 max_us=629515.3 leader_syncs=0
 --- 16-shard (48 nodes) wal-write batch=1024 conc=8 (3 trials x 1.5s) ---
-[trial=1] BENCH shards=16 dur=wal-write batch=1024 conc=8 secs=1.686 batches=1793 creates=1836032 creates_per_s=1089135 batches_per_s=1063.6 mb_per_s=209.1 p50_us=99165.7 p95_us=232059.6 p99_us=285038.3 max_us=374903.3 leader_syncs=0
-[trial=2] BENCH shards=16 dur=wal-write batch=1024 conc=8 secs=1.837 batches=2916 creates=2985984 creates_per_s=1625030 batches_per_s=1586.9 mb_per_s=312.0 p50_us=61234.0 p95_us=157108.0 p99_us=220339.8 max_us=337512.5 leader_syncs=0
-[trial=3] BENCH shards=16 dur=wal-write batch=1024 conc=8 secs=1.673 batches=2509 creates=2569216 creates_per_s=1536113 batches_per_s=1500.1 mb_per_s=294.9 p50_us=69590.6 p95_us=158667.4 p99_us=206555.6 max_us=262168.8 leader_syncs=0
+[trial=1] BENCH shards=16 dur=wal-write batch=1024 conc=8 secs=1.687 batches=1765 creates=1807360 creates_per_s=1071346 batches_per_s=1046.2 mb_per_s=205.7 p50_us=91055.0 p95_us=276396.3 p99_us=375639.1 max_us=454762.6 leader_syncs=0
+[trial=2] BENCH shards=16 dur=wal-write batch=1024 conc=8 secs=1.764 batches=2523 creates=2583552 creates_per_s=1464541 batches_per_s=1430.2 mb_per_s=281.2 p50_us=55472.0 p95_us=202214.5 p99_us=364287.4 max_us=716465.8 leader_syncs=0
+[trial=3] BENCH shards=16 dur=wal-write batch=1024 conc=8 secs=1.815 batches=2911 creates=2980864 creates_per_s=1642701 batches_per_s=1604.2 mb_per_s=315.4 p50_us=42570.6 p95_us=207000.9 p99_us=325468.5 max_us=480015.2 leader_syncs=0
 --- 3-node leader-kill failover wal-fdatasync (3 trials) ---
-[trial=1] FAILOVER dur=wal-fdatasync killed=2 new_leader=1 old_term=1 new_term=2 failover_ms=129.58 max_retry_ms=134.32 acked=13184 retries=200 duplicates=0 losses=0 quorum_match=true
-[trial=2] FAILOVER dur=wal-fdatasync killed=3 new_leader=2 old_term=1 new_term=2 failover_ms=215.89 max_retry_ms=225.06 acked=10560 retries=337 duplicates=0 losses=0 quorum_match=true
-[trial=3] FAILOVER dur=wal-fdatasync killed=2 new_leader=1 old_term=1 new_term=2 failover_ms=168.59 max_retry_ms=337.01 acked=5664 retries=208 duplicates=0 losses=0 quorum_match=true
+[trial=1] FAILOVER dur=wal-fdatasync killed=2 new_leader=1 old_term=1 new_term=2 failover_ms=220.23 max_retry_ms=226.83 acked=16000 retries=349 duplicates=0 losses=0 quorum_match=true
+[trial=2] FAILOVER dur=wal-fdatasync killed=3 new_leader=2 old_term=1 new_term=2 failover_ms=191.05 max_retry_ms=195.03 acked=16768 retries=304 duplicates=0 losses=0 quorum_match=true
+[trial=3] FAILOVER dur=wal-fdatasync killed=2 new_leader=1 old_term=1 new_term=2 failover_ms=138.06 max_retry_ms=144.84 acked=16672 retries=216 duplicates=0 losses=0 quorum_match=true
 bench node 2 done
 bench node 3 done
 ```
@@ -259,25 +265,25 @@ bench node 3 done
 ```text
 === rvisor-infra-log M5 C1 Production ReplicatedShardLog Benchmarks ===
 --- 1-shard (3 nodes) wal-fdatasync batch=1024 conc=8 (3 trials x 1.5s) ---
-[trial=1] BENCH shards=1 dur=wal-fdatasync batch=1024 conc=8 secs=1.649 batches=274 creates=280576 creates_per_s=170191 batches_per_s=166.2 mb_per_s=32.7 p50_us=36416.9 p95_us=86530.0 p99_us=298479.0 max_us=307070.3 leader_syncs=78
-[trial=2] BENCH shards=1 dur=wal-fdatasync batch=1024 conc=8 secs=1.502 batches=115 creates=117760 creates_per_s=78398 batches_per_s=76.6 mb_per_s=15.1 p50_us=38438.8 p95_us=84266.4 p99_us=93244.5 max_us=221453.9 leader_syncs=38
-[trial=3] BENCH shards=1 dur=wal-fdatasync batch=1024 conc=8 secs=1.594 batches=181 creates=185344 creates_per_s=116257 batches_per_s=113.5 mb_per_s=22.3 p50_us=46519.7 p95_us=113883.6 p99_us=487462.7 max_us=487898.0 leader_syncs=52
+[trial=1] BENCH shards=1 dur=wal-fdatasync batch=1024 conc=8 secs=1.506 batches=206 creates=210944 creates_per_s=140054 batches_per_s=136.8 mb_per_s=26.9 p50_us=24118.6 p95_us=45284.8 p99_us=48012.4 max_us=57927.2 leader_syncs=70
+[trial=2] BENCH shards=1 dur=wal-fdatasync batch=1024 conc=8 secs=1.541 batches=275 creates=281600 creates_per_s=182746 batches_per_s=178.5 mb_per_s=35.1 p50_us=42854.6 p95_us=76914.5 p99_us=82754.8 max_us=83882.2 leader_syncs=73
+[trial=3] BENCH shards=1 dur=wal-fdatasync batch=1024 conc=8 secs=1.548 batches=280 creates=286720 creates_per_s=185274 batches_per_s=180.9 mb_per_s=35.6 p50_us=43310.2 p95_us=67315.1 p99_us=110879.2 max_us=111046.0 leader_syncs=76
 --- 16-shard (48 nodes) mem batch=1024 conc=8 (3 trials x 1.5s) ---
-[trial=1] BENCH shards=16 dur=mem batch=1024 conc=8 secs=1.601 batches=302 creates=309248 creates_per_s=193106 batches_per_s=188.6 mb_per_s=37.1 p50_us=132059.9 p95_us=338109.8 p99_us=404786.4 max_us=415094.7 leader_syncs=0
-[trial=2] BENCH shards=16 dur=mem batch=1024 conc=8 secs=1.741 batches=531 creates=543744 creates_per_s=312235 batches_per_s=304.9 mb_per_s=59.9 p50_us=114924.0 p95_us=412183.7 p99_us=530014.6 max_us=564165.2 leader_syncs=0
-[trial=3] BENCH shards=16 dur=mem batch=1024 conc=8 secs=1.713 batches=773 creates=791552 creates_per_s=462059 batches_per_s=451.2 mb_per_s=88.7 p50_us=128251.1 p95_us=339669.7 p99_us=435166.3 max_us=502415.7 leader_syncs=0
+[trial=1] BENCH shards=16 dur=mem batch=1024 conc=8 secs=1.571 batches=3112 creates=3186688 creates_per_s=2028673 batches_per_s=1981.1 mb_per_s=389.5 p50_us=44373.2 p95_us=140127.4 p99_us=217903.7 max_us=236449.9 leader_syncs=0
+[trial=2] BENCH shards=16 dur=mem batch=1024 conc=8 secs=1.567 batches=2115 creates=2165760 creates_per_s=1382343 batches_per_s=1349.9 mb_per_s=265.4 p50_us=20435.9 p95_us=170133.1 p99_us=304982.3 max_us=604685.7 leader_syncs=0
+[trial=3] BENCH shards=16 dur=mem batch=1024 conc=8 secs=1.741 batches=2517 creates=2577408 creates_per_s=1480441 batches_per_s=1445.7 mb_per_s=284.2 p50_us=21563.6 p95_us=148672.7 p99_us=234892.0 max_us=372370.8 leader_syncs=0
 --- 16-shard (48 nodes) wal-write batch=1024 conc=8 (3 trials x 1.5s) ---
-[trial=1] BENCH shards=16 dur=wal-write batch=1024 conc=8 secs=1.751 batches=942 creates=964608 creates_per_s=550831 batches_per_s=537.9 mb_per_s=105.8 p50_us=145192.5 p95_us=416312.5 p99_us=524602.6 max_us=723296.4 leader_syncs=0
-[trial=2] BENCH shards=16 dur=wal-write batch=1024 conc=8 secs=1.720 batches=916 creates=937984 creates_per_s=545392 batches_per_s=532.6 mb_per_s=104.7 p50_us=173909.0 p95_us=413237.4 p99_us=576471.2 max_us=688278.3 leader_syncs=0
-[trial=3] BENCH shards=16 dur=wal-write batch=1024 conc=8 secs=1.705 batches=1142 creates=1169408 creates_per_s=685755 batches_per_s=669.7 mb_per_s=131.7 p50_us=152381.8 p95_us=361288.2 p99_us=453535.1 max_us=542519.6 leader_syncs=0
+[trial=1] BENCH shards=16 dur=wal-write batch=1024 conc=8 secs=1.798 batches=1739 creates=1780736 creates_per_s=990357 batches_per_s=967.1 mb_per_s=190.1 p50_us=48395.0 p95_us=214094.2 p99_us=310772.5 max_us=470946.6 leader_syncs=0
+[trial=2] BENCH shards=16 dur=wal-write batch=1024 conc=8 secs=1.661 batches=2175 creates=2227200 creates_per_s=1340703 batches_per_s=1309.3 mb_per_s=257.4 p50_us=52358.8 p95_us=210263.6 p99_us=311754.4 max_us=406580.3 leader_syncs=0
+[trial=3] BENCH shards=16 dur=wal-write batch=1024 conc=8 secs=1.634 batches=2111 creates=2161664 creates_per_s=1323116 batches_per_s=1292.1 mb_per_s=254.0 p50_us=51158.7 p95_us=208918.8 p99_us=356026.7 max_us=534121.4 leader_syncs=0
 --- 3-node leader-kill failover wal-fdatasync (3 trials) ---
-[trial=1] FAILOVER dur=wal-fdatasync killed=1 new_leader=3 old_term=2 new_term=3 failover_ms=257.57 max_retry_ms=265.17 acked=4832 retries=283 duplicates=0 losses=0 quorum_match=true
-[trial=2] FAILOVER dur=wal-fdatasync killed=3 new_leader=2 old_term=1 new_term=2 failover_ms=188.20 max_retry_ms=199.00 acked=6368 retries=280 duplicates=0 losses=0 quorum_match=true
-[trial=3] FAILOVER dur=wal-fdatasync killed=2 new_leader=1 old_term=1 new_term=2 failover_ms=175.32 max_retry_ms=187.86 acked=5792 retries=268 duplicates=0 losses=0 quorum_match=true
+[trial=1] FAILOVER dur=wal-fdatasync killed=2 new_leader=1 old_term=1 new_term=2 failover_ms=253.10 max_retry_ms=256.25 acked=10176 retries=452 duplicates=0 losses=0 quorum_match=true
+[trial=2] FAILOVER dur=wal-fdatasync killed=3 new_leader=1 old_term=1 new_term=2 failover_ms=266.10 max_retry_ms=271.12 acked=8288 retries=463 duplicates=0 losses=0 quorum_match=true
+[trial=3] FAILOVER dur=wal-fdatasync killed=1 new_leader=2 old_term=1 new_term=2 failover_ms=143.22 max_retry_ms=157.35 acked=7520 retries=264 duplicates=0 losses=0 quorum_match=true
 ```
 
 ### What This Run Shows
 
-- The 3-process shape works end to end by the documented command: 12 trials, every failover trial `duplicates=0 losses=0 quorum_match=true`, nodes exit on their own when the driver finishes.
-- Nothing is decided from these numbers. The host was saturated by other work (load average above 80), the in-process run fell far below the earlier recorded run (1-shard `wal-fdatasync` 78k–170k vs 447k–492k creates/s), and trial-to-trial spread within each mode is wider than any gap between the modes.
-- Not measured here: real network RTT, real NVMe `fdatasync`, separate machines' CPUs. That is the run requested on the rented 3-machine setup (issue 229).
+- The 3-process shape works by the documented command. All 12 trials ran, every failover trial had `duplicates=0 losses=0 quorum_match=true`, and the nodes exited 0 on their own. Separately, with SIGKILL on a driver-only process mid-run, all 3 nodes exited 1 and removed their trial dirs.
+- Nothing is decided from these numbers. The host was loaded (load average around 60), and trial-to-trial spread within each mode is wider than any gap between the modes.
+- Not measured here: real network RTT, real NVMe `fdatasync`, or CPUs on separate machines. That is the rented run requested in issue 267.
