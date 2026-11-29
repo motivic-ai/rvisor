@@ -545,7 +545,8 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
         let guest = self.control_params(call, mem, P::C_NAME, P::SIZE)?;
         // The guest names a GPU by the UUID it sees; the host UUID of a GPU shown under
         // another one names nothing.
-        let uuid = offset_of!(P, gpu_uuid)..offset_of!(P, gpu_uuid) + 256;
+        let uuid =
+            offset_of!(P, gpu_uuid)..offset_of!(P, gpu_uuid) + size_of_val(&P::default().gpu_uuid);
         let mut nested = guest.clone();
         let mut status = 0;
         for g in &self.assigned_gpus {
@@ -631,14 +632,15 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
             let mut kept = Vec::new();
             for i in 0..count {
                 let mut g = out[base + i * G::SIZE..base + (i + 1) * G::SIZE].to_vec();
-                let n = (u32_at(&g, count_off) as usize).min(32);
+                let slots = G::default().gpu_ids.len();
+                let n = (u32_at(&g, count_off) as usize).min(slots);
                 let host = ids(&g[ids_off..ids_off + 4 * n]);
                 let virt: Vec<u32> = host
                     .iter()
                     .filter_map(|&id| self.find_by_host_gpu_id(id).map(|g| g.virtual_gpu_id))
                     .collect();
                 if virt.len() == host.len() {
-                    put_ids(&mut g[ids_off..ids_off + 4 * 32], &virt);
+                    put_ids(&mut g[ids_off..ids_off + 4 * slots], &virt);
                     kept.push(g);
                 }
             }
