@@ -8,16 +8,19 @@
 //! from its handler so a missing Rule H2 trampoline page immediately crashes.
 //!
 //! Verified Linux arm64 syscall surface under `strace`:
-//! `set_tid_address`, `rt_sigprocmask`, `rt_sigaction`, `rt_sigreturn`, `exit_group`.
+//! `set_tid_address`, `rt_sigprocmask`, `rt_sigaction`, `write`, `rt_sigreturn`, `exit_group`.
 
 #![no_main]
 
 use std::ffi::{c_int, c_long};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+const SYS_WRITE: c_long = 64;
 const SYS_RT_SIGACTION: c_long = 134;
+const STDOUT_FD: c_long = 1;
 const SIGTERM: c_long = 15;
 const SIGSET_SIZE: usize = 8;
+const READY_LINE: &[u8] = b"ready\n";
 
 static STOP: AtomicBool = AtomicBool::new(false);
 
@@ -47,6 +50,24 @@ pub extern "C" fn main(_argc: c_int, _argv: *const *const u8) -> c_int {
     };
     if rc != 0 {
         return 2;
+    }
+
+    // Emit a deterministic readiness marker once raw rt_sigaction succeeds
+    // so harnesses never race SIGTERM against handler installation.
+    let mut written = 0usize;
+    while written < READY_LINE.len() {
+        let n = unsafe {
+            syscall(
+                SYS_WRITE,
+                STDOUT_FD,
+                READY_LINE[written..].as_ptr(),
+                READY_LINE.len() - written,
+            )
+        };
+        if n <= 0 {
+            break;
+        }
+        written += n as usize;
     }
 
     while !STOP.load(Ordering::Acquire) {
