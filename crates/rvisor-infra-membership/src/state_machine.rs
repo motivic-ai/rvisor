@@ -18,7 +18,7 @@ use rvisor_protocol::{HostProbe, LeaderTerm, LeaseTerm, WireError, WorkerId};
 
 use crate::codec::{
     Cursor, MAX_INITIAL_VEC_CAP, crc32, put_group_id, put_host_probe, put_locality, put_replicas,
-    put_str, put_u16, put_u32, put_u64, put_worker_record,
+    put_str, put_trailing_opt_lease_term, put_u16, put_u32, put_u64, put_worker_record,
 };
 use crate::error::MembershipError;
 use crate::events::EventHub;
@@ -85,6 +85,7 @@ pub enum MembershipCommand {
     },
     MarkCloudTerminated {
         worker_id: WorkerId,
+        expected_lease_term: Option<LeaseTerm>,
     },
     MarkDrainCompleted {
         worker_id: WorkerId,
@@ -148,9 +149,13 @@ impl MembershipCommand {
                 put_u64(&mut out, lease_term.0);
                 put_u64(&mut out, *drain_until_ms);
             }
-            Self::MarkCloudTerminated { worker_id } => {
+            Self::MarkCloudTerminated {
+                worker_id,
+                expected_lease_term,
+            } => {
                 out.push(CMD_MARK_CLOUD_TERMINATED);
                 put_u64(&mut out, *worker_id);
+                put_trailing_opt_lease_term(&mut out, *expected_lease_term);
             }
             Self::MarkDrainCompleted {
                 worker_id,
@@ -209,6 +214,8 @@ impl MembershipCommand {
             },
             CMD_MARK_CLOUD_TERMINATED => Self::MarkCloudTerminated {
                 worker_id: cur.get_u64()?,
+                expected_lease_term: cur
+                    .get_trailing_opt_lease_term("cmd_mark_cloud_terminated.expected_lease_term")?,
             },
             CMD_MARK_DRAIN_COMPLETED => Self::MarkDrainCompleted {
                 worker_id: cur.get_u64()?,
@@ -593,10 +600,18 @@ impl MembershipStateMachine {
                 out
             }
 
-            MembershipCommand::MarkCloudTerminated { worker_id } => {
+            MembershipCommand::MarkCloudTerminated {
+                worker_id,
+                expected_lease_term,
+            } => {
                 let Some(rec) = self.workers.get_mut(&worker_id) else {
                     return encode_not_found_reply(worker_id);
                 };
+                if let Some(exp) = expected_lease_term
+                    && rec.lease_term != exp
+                {
+                    return encode_stale_lease_reply(worker_id, rec.lease_term, exp);
+                }
                 let already_departed = rec.status.is_departed();
                 if !already_departed {
                     rec.status = WorkerStatus::Departed {
@@ -1371,9 +1386,12 @@ mod tests {
         leader_sm.apply(
             2,
             LeaderTerm(1),
-            &MembershipCommand::MarkCloudTerminated { worker_id: 1 }
-                .encode()
-                .unwrap(),
+            &MembershipCommand::MarkCloudTerminated {
+                worker_id: 1,
+                expected_lease_term: None,
+            }
+            .encode()
+            .unwrap(),
         );
         let snap = leader_sm.encode_snapshot().unwrap();
 
@@ -1433,5 +1451,188 @@ mod tests {
             }
             other => panic!("expected InvalidRequest, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn mark_cloud_terminated_atomic_lease_term_fencing_and_legacy_decode() {
+        // 1. Codec backward compatibility & strict validation.
+        let unfenced = MembershipCommand::MarkCloudTerminated {
+            worker_id: 42,
+            expected_lease_term: None,
+        };
+        let unfenced_bytes = unfenced.encode().unwrap();
+        assert_eq!(unfenced_bytes.len(), 9); // 1-byte tag + 8-byte worker_id (legacy layout)
+        assert_eq!(
+            MembershipCommand::decode(&unfenced_bytes).unwrap(),
+            unfenced
+        );
+
+        // Explicit trailing tag `0` also decodes cleanly to `None`.
+        let mut explicit_none = unfenced_bytes.clone();
+        explicit_none.push(0);
+        assert_eq!(MembershipCommand::decode(&explicit_none).unwrap(), unfenced);
+
+        let fenced = MembershipCommand::MarkCloudTerminated {
+            worker_id: 42,
+            expected_lease_term: Some(LeaseTerm(9)),
+        };
+        let fenced_bytes = fenced.encode().unwrap();
+        assert_eq!(fenced_bytes.len(), 18); // 1-byte tag + 8-byte wid + 1-byte tag + 8-byte term
+        assert_eq!(MembershipCommand::decode(&fenced_bytes).unwrap(), fenced);
+
+        // Invalid trailing tag, truncated lease term, and extra trailing bytes fail cleanly.
+        let mut bad_tag = unfenced_bytes.clone();
+        bad_tag.push(2);
+        assert!(matches!(
+            MembershipCommand::decode(&bad_tag),
+            Err(WireError::InvalidDiscriminant { .. })
+        ));
+        let mut truncated = unfenced_bytes.clone();
+        truncated.extend_from_slice(&[1, 0, 0]);
+        assert!(matches!(
+            MembershipCommand::decode(&truncated),
+            Err(WireError::BufferTooShort { .. })
+        ));
+        let mut trailing = fenced_bytes.clone();
+        trailing.push(0xFF);
+        assert!(matches!(
+            MembershipCommand::decode(&trailing),
+            Err(WireError::TrailingBytes(1))
+        ));
+
+        // 2. State machine atomic fencing semantics.
+        let hub = Arc::new(EventHub::new());
+        let sub = hub.subscribe();
+        let mut sm = MembershipStateMachine::new(Arc::clone(&hub));
+
+        let join_cmd = |listen_addr: &str| MembershipCommand::Join {
+            negotiated_protocol_version: 1,
+            identity: "w-fenced".into(),
+            listen_addr: listen_addr.into(),
+            probe: sample_probe(true),
+            locality: Locality::new("us-east-1", "us-east-1a", "vpc-1"),
+            lease_duration_ms: 30_000,
+            fence_margin_ms: 5_000,
+            tunnel_key: [0x11; 32],
+            telemetry_interval_ms: 5_000,
+        };
+        sm.apply(
+            1,
+            LeaderTerm(1),
+            &join_cmd("10.0.0.1:9000").encode().unwrap(),
+        );
+        let r2 = sm.apply(
+            2,
+            LeaderTerm(1),
+            &join_cmd("10.0.0.1:9001").encode().unwrap(),
+        );
+        let j2 = decode_join_reply(2, LeaderTerm(1), &r2).unwrap();
+        assert_eq!(j2.record.worker_id, 1);
+        assert_eq!(j2.record.lease_term, LeaseTerm(2));
+        let _ = sub.try_recv();
+        let _ = sub.try_recv();
+
+        // Stale lower LeaseTerm(1) and LeaseTerm(0) rejected without mutating state or emitting events.
+        for bad_lt in [LeaseTerm(0), LeaseTerm(1), LeaseTerm(3)] {
+            let cmd = MembershipCommand::MarkCloudTerminated {
+                worker_id: 1,
+                expected_lease_term: Some(bad_lt),
+            };
+            let idx = 3 + bad_lt.0;
+            let reply = sm.apply(idx, LeaderTerm(1), &cmd.encode().unwrap());
+            assert!(matches!(
+                decode_worker_record_reply(&reply),
+                Err(MembershipError::StaleLeaseTerm {
+                    worker_id: 1,
+                    expected: LeaseTerm(2),
+                    actual,
+                }) if actual == bad_lt
+            ));
+            assert_eq!(sm.get_worker(1).unwrap().status, WorkerStatus::Active);
+            assert!(sm.local_lease_remaining(1, Instant::now()).is_some());
+            assert!(sub.try_recv().is_none());
+        }
+
+        // Exact LeaseTerm(2) succeeds atomically and emits WorkerDeparted once.
+        let ok_cmd = MembershipCommand::MarkCloudTerminated {
+            worker_id: 1,
+            expected_lease_term: Some(LeaseTerm(2)),
+        };
+        let ok_reply = sm.apply(10, LeaderTerm(1), &ok_cmd.encode().unwrap());
+        let rec = decode_worker_record_reply(&ok_reply).unwrap();
+        assert_eq!(
+            rec.status,
+            WorkerStatus::Departed {
+                reason: DepartureReason::CloudTerminated
+            }
+        );
+        assert!(sm.local_lease_remaining(1, Instant::now()).is_none());
+        assert_eq!(
+            sub.try_recv(),
+            Some(MembershipEvent::WorkerDeparted {
+                worker_id: 1,
+                lease_term: LeaseTerm(2),
+                reason: DepartureReason::CloudTerminated,
+            })
+        );
+
+        // Idempotent retry on exact departed LeaseTerm(2) and unfenced None; mismatched term fails.
+        let retry_exact = sm.apply(11, LeaderTerm(1), &ok_cmd.encode().unwrap());
+        assert_eq!(decode_worker_record_reply(&retry_exact).unwrap(), rec);
+        assert!(sub.try_recv().is_none());
+
+        let retry_none = sm.apply(
+            12,
+            LeaderTerm(1),
+            &MembershipCommand::MarkCloudTerminated {
+                worker_id: 1,
+                expected_lease_term: None,
+            }
+            .encode()
+            .unwrap(),
+        );
+        assert_eq!(decode_worker_record_reply(&retry_none).unwrap(), rec);
+        assert!(sub.try_recv().is_none());
+
+        let retry_stale = sm.apply(
+            13,
+            LeaderTerm(1),
+            &MembershipCommand::MarkCloudTerminated {
+                worker_id: 1,
+                expected_lease_term: Some(LeaseTerm(1)),
+            }
+            .encode()
+            .unwrap(),
+        );
+        assert!(matches!(
+            decode_worker_record_reply(&retry_stale),
+            Err(MembershipError::StaleLeaseTerm {
+                worker_id: 1,
+                expected: LeaseTerm(2),
+                actual: LeaseTerm(1),
+            })
+        ));
+
+        // Rejoin bumps LeaseTerm -> 3; replaying old LeaseTerm(2) is fenced cleanly!
+        let r3 = sm.apply(
+            14,
+            LeaderTerm(1),
+            &join_cmd("10.0.0.1:9002").encode().unwrap(),
+        );
+        let j3 = decode_join_reply(14, LeaderTerm(1), &r3).unwrap();
+        assert_eq!(j3.record.lease_term, LeaseTerm(3));
+        let _ = sub.try_recv();
+
+        let replay_old = sm.apply(15, LeaderTerm(1), &ok_cmd.encode().unwrap());
+        assert!(matches!(
+            decode_worker_record_reply(&replay_old),
+            Err(MembershipError::StaleLeaseTerm {
+                worker_id: 1,
+                expected: LeaseTerm(3),
+                actual: LeaseTerm(2),
+            })
+        ));
+        assert_eq!(sm.get_worker(1).unwrap().status, WorkerStatus::Active);
+        assert!(sub.try_recv().is_none());
     }
 }
