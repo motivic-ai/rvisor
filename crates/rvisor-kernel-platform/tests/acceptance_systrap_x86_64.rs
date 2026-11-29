@@ -110,7 +110,7 @@ fn systrap_x86_64_syscall_trap_regs_tls_and_thread_movability() {
     assert!(!caps.cpu_feature_masking);
     assert!(!caps.native_dirty_tracking);
     assert!(caps.precise_fault_access);
-    assert!(!caps.device_mapping);
+    assert!(caps.device_mapping);
     assert!(caps.vcpu_thread_movable);
     assert_eq!(caps.fp_state, FXSAVE_FP_LAYOUT);
     assert_eq!(dyn_plat.layout(), X86_64_LAYOUT);
@@ -805,7 +805,8 @@ fn systrap_x86_64_rule_h2_layout_and_sigreturn_trampoline() {
         Err(PlatformError::InvalidArgument)
     );
 
-    // Reject Device mappings (caps.device_mapping == false).
+    // Reject a Device mapping of an id that was never registered (`device_mmio.rs`
+    // covers registered ones).
     assert_eq!(
         plat.map(
             space,
@@ -818,7 +819,7 @@ fn systrap_x86_64_rule_h2_layout_and_sigreturn_trampoline() {
             }),
             Prot::READ,
         ),
-        Err(PlatformError::Unsupported)
+        Err(PlatformError::InvalidArgument)
     );
 
     // Reject low_reserved, stub_reserved, non-trampoline vdso_reserved, unaligned, non-canonical.

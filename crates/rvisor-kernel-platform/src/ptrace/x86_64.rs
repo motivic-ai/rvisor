@@ -41,8 +41,8 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use rvisor_kernel_abi::signal::{
-    BUS_ADRERR, SEGV_ACCERR, SEGV_MAPERR, SIG_SETMASK, SIGBUS, SIGCHLD, SIGKILL, SIGSEGV, SIGSTOP,
-    SIGTRAP, SIGUSR1, SigInfo,
+    SEGV_ACCERR, SEGV_MAPERR, SIG_SETMASK, SIGCHLD, SIGKILL, SIGSEGV, SIGSTOP, SIGTRAP, SIGUSR1,
+    SigInfo,
 };
 use rvisor_kernel_arch::x86_64::{
     CANONICAL_USER_MAX, FXSAVE_FP_LAYOUT, FpState, PAGE_SIZE, USER_CS, USER_DS, UserRegs,
@@ -2466,14 +2466,12 @@ impl Platform for PtracePlatform {
             ptrace_getregs(vcpu_tid, regs)?;
             let siginfo = ptrace_getsiginfo(vcpu_tid)?;
 
-            // Only genuine address/protection faults (`SIGSEGV` + `SEGV_MAPERR`/`SEGV_ACCERR`,
-            // `SIGBUS` + `BUS_ADRERR`) produce `Exit::Fault`. General protection faults
-            // (`SIGSEGV` + `SI_KERNEL = 0x80`) and alignment traps (`SIGBUS` + `BUS_ADRALN = 1`)
-            // fall through to `Exit::Signal(SignalInfo)`.
-            let is_memory_fault = (sig == SIGSEGV
-                && (siginfo.code == SEGV_MAPERR || siginfo.code == SEGV_ACCERR))
-                || (sig == SIGBUS && siginfo.code == BUS_ADRERR);
-            if is_memory_fault {
+            // Only address/protection faults (`SIGSEGV` + `SEGV_MAPERR`/`SEGV_ACCERR`) produce
+            // `Exit::Fault`. General protection faults (`SIGSEGV` + `SI_KERNEL`) and every
+            // `SIGBUS` are `Exit::Signal`, as on systrap: a `BUS_ADRERR` is an access the
+            // backing cannot serve (past the end of a device or a shrunk file), never one
+            // a fix-up and retry would cure.
+            if sig == SIGSEGV && (siginfo.code == SEGV_MAPERR || siginfo.code == SEGV_ACCERR) {
                 return Ok(Exit::Fault {
                     addr: siginfo.addr(),
                     access: Access::UNKNOWN,
