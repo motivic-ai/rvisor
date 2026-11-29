@@ -7,7 +7,9 @@
 //! 4. [`SeccompTrapPlatform`] default spin-then-futex (`spin_ns = 50_000`).
 //! 5. [`KvmPlatform`] (`LSTAR` + `KVM_SYNC_X86_REGS`), skipped cleanly if `/dev/kvm` is absent.
 //!
-//! Also measures `Platform::map`, `Platform::protect`, and `Platform::unmap` (4 KiB)
+//! Also measures the full 4 KiB page-fault round trip
+//! (`#PF -> Platform::map 4 KiB -> Platform::run resume -> next #PF`) and
+//! `Platform::map`, `Platform::protect`, and `Platform::unmap` (4 KiB)
 //! across every available backend, plus `KvmPlatform` bulk MM (256 MiB and 4 GiB)
 //! comparing 4 KiB leaf PTEs against 2 MiB leaf PDEs (`PDE_PS`).
 //!
@@ -50,7 +52,8 @@ mod x86_64_bench {
     const NATIVE_ITERS: usize = 100_000;
     const TRAP_WARMUP: usize = 500;
     const TRAP_ITERS: usize = 10_000;
-    const FAULT_PAGES: usize = 512;
+    const FAULT_PAGES: usize = 513;
+    const FAULT_MEASURED_PER_ROUND: usize = FAULT_PAGES - 1;
     const FAULT_WARMUP_ROUNDS: usize = 1;
     const FAULT_ROUNDS: usize = 5;
     const MM_WARMUP: usize = 50;
@@ -268,7 +271,7 @@ mod x86_64_bench {
             Access::UNKNOWN
         };
 
-        let mut samples = Vec::with_capacity(FAULT_ROUNDS * FAULT_PAGES);
+        let mut samples = Vec::with_capacity(FAULT_ROUNDS * FAULT_MEASURED_PER_ROUND);
 
         for round in 0..(FAULT_WARMUP_ROUNDS + FAULT_ROUNDS) {
             let measure = round >= FAULT_WARMUP_ROUNDS;
@@ -305,7 +308,9 @@ mod x86_64_bench {
                     .run(vcpu, space, &mut regs)
                     .expect("resume after map");
                 let dt = t0.elapsed().as_nanos() as u64;
-                if measure {
+                // Record only pure `#PF -> map -> resume -> next #PF` samples (exclude the
+                // final page whose resume exits via `SYS_exit` rather than a subsequent `#PF`).
+                if measure && page_idx + 1 < FAULT_PAGES {
                     samples.push(dt);
                 }
             }
@@ -456,8 +461,8 @@ mod x86_64_bench {
 
         println!();
         println!(
-            "=== x86-64 Page-Fault Round Trip (#PF -> Platform::map 4 KiB -> resume, warmup={FAULT_WARMUP_ROUNDS}x{FAULT_PAGES}, n={} faults) ===",
-            FAULT_ROUNDS * FAULT_PAGES
+            "=== x86-64 Page-Fault Round Trip (#PF -> Platform::map 4 KiB -> resume, warmup={FAULT_WARMUP_ROUNDS}x{FAULT_MEASURED_PER_ROUND}, n={} faults) ===",
+            FAULT_ROUNDS * FAULT_MEASURED_PER_ROUND
         );
         let ptrace_pf = bench_platform_page_faults("ptrace-pf", &host, &ptrace, 11);
         print_trap_row("PtracePlatform (fault+map+resume)", &ptrace_pf);
@@ -472,8 +477,10 @@ mod x86_64_bench {
             let kvm_pf = bench_platform_page_faults("kvm-pf", &host, kvm, 14);
             let nested = std::fs::read_to_string("/proc/cpuinfo")
                 .map(|s| {
-                    s.lines()
-                        .any(|l| l.starts_with("flags") && l.contains("hypervisor"))
+                    s.lines().any(|l| {
+                        l.starts_with("flags")
+                            && l.split_whitespace().any(|tok| tok == "hypervisor")
+                    })
                 })
                 .unwrap_or(false);
             let kvm_label = if nested {

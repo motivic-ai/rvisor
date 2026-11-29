@@ -3,17 +3,18 @@
  * (native Linux | runsc | rvisor) syscall and page-fault scoreboard.
  *
  * Compiled with:
- *   cc -O2 -static -nostdlib -no-pie -fno-stack-protector -o scoreboard_guest scoreboard_guest.c
+ *   cc -O2 -static -nostdlib -no-pie -fno-stack-protector -fno-builtin -o scoreboard_guest scoreboard_guest.c
  *
  * Uses ONLY 6 raw Linux x86-64 syscalls (all implemented in Gate G1 rvisor-kernel-sys):
  *   SYS_write (1), SYS_mmap (9), SYS_munmap (11), SYS_getpid (39),
  *   SYS_clock_gettime (228), SYS_exit_group (231).
  *
  * Zero libc startup noise (no brk/arch_prctl/ioctl/fstat/rseq/openat), so the exact
- * same ~5 KiB static ELF64 binary executes identically under native Linux, gVisor
+ * same ~9.5 KiB static ELF64 binary executes identically under native Linux, gVisor
  * `runsc` (--platform=systrap|kvm|ptrace), rvisor platform backends, and rvisor-warden.
  *
  * Usage:
+ *   scoreboard_guest noop                 (immediate exit 0; startup latency probe)
  *   scoreboard_guest syscall [iters]      (default iters=100000, warmup=500)
  *   scoreboard_guest pagefault [pages]    (default pages=1024 -> 4 MiB anonymous mmap)
  */
@@ -181,6 +182,10 @@ static void write_stdout(const char *buf, uint64_t len) {
 static int run_main(int argc, char **argv) {
     char out[256];
     char *p = out;
+
+    if (argc >= 2 && str_eq(argv[1], "noop")) {
+        return 0;
+    }
 
     if (argc < 2 || str_eq(argv[1], "syscall")) {
         uint64_t iters = (argc >= 3) ? parse_u64(argv[2], 100000ULL) : 100000ULL;

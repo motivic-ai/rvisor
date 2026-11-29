@@ -29,18 +29,20 @@ fn main() {
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod x86_64_scoreboard {
+    use std::collections::HashSet;
     use std::fs;
     use std::io::Read;
     use std::path::{Path, PathBuf};
     use std::process::{Child, Command, Stdio};
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::mpsc;
     use std::time::{Duration, Instant};
 
     use rvisor_kernel_arch::Arch;
     use rvisor_kernel_arch::x86_64::{CpuFeatures, X86_64};
     use rvisor_kernel_core::{
         Access, Exit, ExtentRun, GuestRange, Host, HostRegion, MapSource, Platform, PlatformError,
-        Prot, VcpuConfig, VcpuId,
+        Prot, SpaceId, VcpuConfig, VcpuId,
     };
     use rvisor_kernel_platform::{
         KvmPlatform, LinuxHost, PtracePlatform, SeccompTrapConfig, SeccompTrapPlatform,
@@ -85,11 +87,35 @@ mod x86_64_scoreboard {
         }
     }
 
+    const PIPE_DRAIN_GRACE: Duration = Duration::from_millis(500);
+
+    fn spawn_pipe_reader<R: Read + Send + 'static>(mut reader: R) -> mpsc::Receiver<String> {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut buf = String::new();
+            let _ = reader.read_to_string(&mut buf);
+            let _ = tx.send(buf);
+        });
+        rx
+    }
+
     struct ChildGuard(Option<Child>);
 
     impl ChildGuard {
         fn wait_with_timeout(mut self, timeout: Duration) -> Result<(i32, String, String), String> {
             let child = self.0.as_mut().expect("child present");
+            // Drain stdout and stderr concurrently BEFORE polling `try_wait()` so a child
+            // emitting >64 KiB (e.g., compiler diagnostics or a Go stacktrace) never deadlocks
+            // on a full pipe buffer, and receive with a bounded grace timeout after exit/kill
+            // so a lingering grandchild holding a pipe fd can never hang the runner.
+            let out_rx = child.stdout.take().map(spawn_pipe_reader);
+            let err_rx = child.stderr.take().map(spawn_pipe_reader);
+
+            let collect = |rx: Option<mpsc::Receiver<String>>| -> String {
+                rx.and_then(|r| r.recv_timeout(PIPE_DRAIN_GRACE).ok())
+                    .unwrap_or_default()
+            };
+
             let start = Instant::now();
             let status = loop {
                 match child.try_wait() {
@@ -99,7 +125,13 @@ mod x86_64_scoreboard {
                             let _ = child.kill();
                             let _ = child.wait();
                             self.0 = None;
-                            return Err(format!("timed out after {}s", timeout.as_secs()));
+                            let stderr = collect(err_rx);
+                            let detail = stderr.trim();
+                            return Err(if detail.is_empty() {
+                                format!("timed out after {}s", timeout.as_secs())
+                            } else {
+                                format!("timed out after {}s: {detail}", timeout.as_secs())
+                            });
                         }
                         std::thread::sleep(Duration::from_millis(5));
                     }
@@ -111,15 +143,9 @@ mod x86_64_scoreboard {
                     }
                 }
             };
-            let mut stdout = String::new();
-            let mut stderr = String::new();
-            if let Some(mut out) = child.stdout.take() {
-                let _ = out.read_to_string(&mut stdout);
-            }
-            if let Some(mut err) = child.stderr.take() {
-                let _ = err.read_to_string(&mut stderr);
-            }
             self.0 = None;
+            let stdout = collect(out_rx);
+            let stderr = collect(err_rx);
             Ok((status.code().unwrap_or(-1), stdout, stderr))
         }
     }
@@ -169,6 +195,7 @@ mod x86_64_scoreboard {
                 .arg("-nostdlib")
                 .arg("-no-pie")
                 .arg("-fno-stack-protector")
+                .arg("-fno-builtin")
                 .arg("-o")
                 .arg(&bin)
                 .arg(&src),
@@ -269,9 +296,11 @@ mod x86_64_scoreboard {
     fn guest_slice(vmas: &[Vma], addr: u64, len: usize) -> Option<&[u8]> {
         let end = addr.checked_add(len as u64)?;
         for v in vmas {
-            if addr >= v.start && end <= v.start + v.len {
-                let off = (addr - v.start) as usize;
-                // SAFETY: `v.region.base` owns `v.len` bytes mapped in the warden.
+            let v_end = v.start.checked_add(v.len)?;
+            if v.prot.contains(Prot::READ) && addr >= v.start && end <= v_end {
+                let off = usize::try_from(addr - v.start).ok()?;
+                // SAFETY: `v.region.base` owns `v.len` readable bytes mapped in the warden
+                // and `off + len <= v.len` is verified above.
                 return Some(unsafe {
                     core::slice::from_raw_parts((v.region.base + off) as *const u8, len)
                 });
@@ -285,9 +314,15 @@ mod x86_64_scoreboard {
             return false;
         };
         for v in vmas {
-            if addr >= v.start && end <= v.start + v.len {
-                let off = (addr - v.start) as usize;
-                // SAFETY: `v.region.base` owns `v.len` writable bytes mapped in the warden.
+            let Some(v_end) = v.start.checked_add(v.len) else {
+                continue;
+            };
+            if v.prot.contains(Prot::WRITE) && addr >= v.start && end <= v_end {
+                let Ok(off) = usize::try_from(addr - v.start) else {
+                    return false;
+                };
+                // SAFETY: `v.region.base` owns `v.len` writable bytes mapped in the warden
+                // and `off + data.len() <= v.len` is verified above.
                 unsafe {
                     core::ptr::copy_nonoverlapping(
                         data.as_ptr(),
@@ -301,6 +336,29 @@ mod x86_64_scoreboard {
         false
     }
 
+    /// RAII teardown guard ensuring any early error or panic inside `run_elf_on_platform`
+    /// destroys the vCPU, destroys the address space (reaping its stub child process),
+    /// and releases every allocated host backing region.
+    struct ElfRunGuard<'a> {
+        host: &'a LinuxHost,
+        platform: &'a dyn Platform,
+        space: SpaceId,
+        vcpu: Option<VcpuId>,
+        vmas: Vec<Vma>,
+    }
+
+    impl Drop for ElfRunGuard<'_> {
+        fn drop(&mut self) {
+            if let Some(vcpu) = self.vcpu.take() {
+                let _ = self.platform.destroy_vcpu(vcpu);
+            }
+            let _ = self.platform.destroy_address_space(self.space);
+            for v in self.vmas.drain(..) {
+                let _ = self.host.release_region(v.region.id);
+            }
+        }
+    }
+
     fn run_elf_on_platform(
         host: &LinuxHost,
         platform: &dyn Platform,
@@ -309,21 +367,40 @@ mod x86_64_scoreboard {
         argv: &[&str],
         mmap_mode: MmapMode,
     ) -> Result<(String, u64), String> {
-        assert!(
-            elf_bytes.len() >= 64 && &elf_bytes[0..4] == b"\x7fELF" && elf_bytes[4] == 2,
-            "expected ELF64 guest binary"
-        );
+        if elf_bytes.len() < 64 || &elf_bytes[0..4] != b"\x7fELF" || elf_bytes[4] != 2 {
+            return Err("expected ELF64 guest binary".to_string());
+        }
         let e_entry = read_u64_le(elf_bytes, 24);
-        let e_phoff = read_u64_le(elf_bytes, 32) as usize;
+        let e_phoff = usize::try_from(read_u64_le(elf_bytes, 32))
+            .map_err(|_| "ELF e_phoff overflows usize".to_string())?;
         let e_phentsize = read_u16_le(elf_bytes, 54) as usize;
         let e_phnum = read_u16_le(elf_bytes, 56) as usize;
+        if e_phentsize < 56 {
+            return Err(format!("ELF e_phentsize too small: {e_phentsize}"));
+        }
+        let ph_table_end = e_phnum
+            .checked_mul(e_phentsize)
+            .and_then(|bytes| e_phoff.checked_add(bytes))
+            .ok_or_else(|| "ELF program header table overflows usize".to_string())?;
+        if ph_table_end > elf_bytes.len() {
+            return Err(format!(
+                "ELF program header table exceeds file length ({ph_table_end} > {})",
+                elf_bytes.len()
+            ));
+        }
 
         let space = platform
             .new_address_space()
             .map_err(|e| format!("new_address_space: {e:?}"))?;
-        let mut vmas: Vec<Vma> = Vec::new();
+        let mut guard = ElfRunGuard {
+            host,
+            platform,
+            space,
+            vcpu: None,
+            vmas: Vec::new(),
+        };
 
-        // 1. Load all PT_LOAD segments into fresh backings.
+        // 1. Load all PT_LOAD segments into fresh backings with full checked bounds.
         for i in 0..e_phnum {
             let off = e_phoff + i * e_phentsize;
             let p_type = read_u32_le(elf_bytes, off);
@@ -331,46 +408,86 @@ mod x86_64_scoreboard {
                 continue;
             }
             let p_flags = read_u32_le(elf_bytes, off + 4);
-            let p_offset = read_u64_le(elf_bytes, off + 8) as usize;
+            let p_offset = usize::try_from(read_u64_le(elf_bytes, off + 8))
+                .map_err(|_| "PT_LOAD p_offset overflows usize".to_string())?;
             let p_vaddr = read_u64_le(elf_bytes, off + 16);
-            let p_filesz = read_u64_le(elf_bytes, off + 32) as usize;
-            let p_memsz = read_u64_le(elf_bytes, off + 40) as usize;
+            let p_filesz = usize::try_from(read_u64_le(elf_bytes, off + 32))
+                .map_err(|_| "PT_LOAD p_filesz overflows usize".to_string())?;
+            let p_memsz = usize::try_from(read_u64_le(elf_bytes, off + 40))
+                .map_err(|_| "PT_LOAD p_memsz overflows usize".to_string())?;
             if p_memsz == 0 {
                 continue;
             }
+            if p_filesz > p_memsz {
+                return Err(format!(
+                    "PT_LOAD p_filesz ({p_filesz}) exceeds p_memsz ({p_memsz})"
+                ));
+            }
+            let file_end = p_offset
+                .checked_add(p_filesz)
+                .ok_or_else(|| "PT_LOAD p_offset + p_filesz overflow".to_string())?;
+            if file_end > elf_bytes.len() {
+                return Err(format!(
+                    "PT_LOAD file range {p_offset}..{file_end} exceeds ELF length {}",
+                    elf_bytes.len()
+                ));
+            }
             let seg_start = p_vaddr & !(PAGE_U64 - 1);
             let page_delta = (p_vaddr - seg_start) as usize;
-            let seg_len = (page_delta + p_memsz).div_ceil(PAGE) * PAGE;
+            let seg_span = page_delta
+                .checked_add(p_memsz)
+                .ok_or_else(|| "PT_LOAD page_delta + p_memsz overflow".to_string())?;
+            let seg_len = seg_span
+                .div_ceil(PAGE)
+                .checked_mul(PAGE)
+                .ok_or_else(|| "PT_LOAD seg_len overflow".to_string())?;
+            let seg_end = seg_start
+                .checked_add(seg_len as u64)
+                .ok_or_else(|| "PT_LOAD seg_end overflow".to_string())?;
+            if guard
+                .vmas
+                .iter()
+                .any(|v| seg_start < v.start + v.len && seg_end > v.start)
+            {
+                return Err(format!(
+                    "overlapping PT_LOAD page range [{seg_start:#x}, {seg_end:#x})"
+                ));
+            }
+
             let reg = host
                 .alloc_backing(seg_len)
                 .map_err(|e| format!("alloc PT_LOAD backing: {e:?}"))?;
-            // SAFETY: `reg.base` owns `seg_len` freshly zeroed writable bytes.
+            // Push immediately into `guard.vmas` so even a `platform.map` failure releases `reg`.
+            let prot = elf_prot(p_flags);
+            let reg_id = reg.id;
+            let reg_base = reg.base;
+            guard.vmas.push(Vma {
+                start: seg_start,
+                len: seg_len as u64,
+                prot,
+                region: reg,
+            });
+            // SAFETY: `reg_base` owns `seg_len` freshly zeroed writable bytes and we verified
+            // `page_delta + p_filesz <= page_delta + p_memsz <= seg_len` and `file_end <= elf_bytes.len()`.
             unsafe {
                 core::ptr::copy_nonoverlapping(
-                    elf_bytes[p_offset..p_offset + p_filesz].as_ptr(),
-                    (reg.base + page_delta) as *mut u8,
+                    elf_bytes[p_offset..file_end].as_ptr(),
+                    (reg_base + page_delta) as *mut u8,
                     p_filesz,
                 );
             }
-            let prot = elf_prot(p_flags);
             platform
                 .map(
                     space,
                     GuestRange::new(seg_start, seg_len as u64),
                     MapSource::Extents(ExtentRun {
-                        region: reg.id,
+                        region: reg_id,
                         offset: 0,
                         len: seg_len as u64,
                     }),
                     prot,
                 )
                 .map_err(|e| format!("map PT_LOAD: {e:?}"))?;
-            vmas.push(Vma {
-                start: seg_start,
-                len: seg_len as u64,
-                prot,
-                region: reg,
-            });
         }
 
         // 2. Map 64 KiB guest stack with Linux initial SysV stack layout (argc, argv[], NULL, NULL, auxv=0).
@@ -379,15 +496,30 @@ mod x86_64_scoreboard {
         let stack_reg = host
             .alloc_backing(stack_len)
             .map_err(|e| format!("alloc stack: {e:?}"))?;
+        let stack_id = stack_reg.id;
+        let stack_base = stack_reg.base;
+        guard.vmas.push(Vma {
+            start: stack_va,
+            len: stack_len as u64,
+            prot: Prot::READ.union(Prot::WRITE),
+            region: stack_reg,
+        });
         let stack_top = stack_va + stack_len as u64;
         let mut sp = stack_top;
 
         let mut argv_ptrs = Vec::with_capacity(argv.len());
         for &arg in argv.iter().rev() {
             let bytes = arg.as_bytes();
-            sp -= (bytes.len() + 1) as u64;
-            let dst = (stack_reg.base + (sp - stack_va) as usize) as *mut u8;
-            // SAFETY: `sp` lies strictly inside `[stack_va, stack_top)`.
+            let need = (bytes.len() as u64)
+                .checked_add(1)
+                .ok_or_else(|| "argv string length overflow".to_string())?;
+            sp = sp
+                .checked_sub(need)
+                .filter(|&s| s >= stack_va)
+                .ok_or_else(|| "argv strings exceed guest stack size".to_string())?;
+            let off = (sp - stack_va) as usize;
+            let dst = (stack_base + off) as *mut u8;
+            // SAFETY: Verified `stack_va <= sp` and `sp + bytes.len() + 1 <= stack_top`.
             unsafe {
                 core::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len());
                 *dst.add(bytes.len()) = 0;
@@ -397,47 +529,55 @@ mod x86_64_scoreboard {
         argv_ptrs.reverse();
 
         // Align down to 16 bytes, then push [argc, argv[0..], NULL, envp=NULL, AT_NULL=0, 0].
-        let words_needed = 1 + argv_ptrs.len() + 1 + 1 + 2;
+        let words_needed = 1usize
+            .checked_add(argv_ptrs.len())
+            .and_then(|n| n.checked_add(4))
+            .ok_or_else(|| "argv table size overflow".to_string())?;
+        let frame_bytes = (words_needed as u64)
+            .checked_mul(8)
+            .ok_or_else(|| "initial stack frame overflow".to_string())?;
         sp &= !15u64;
-        sp -= (words_needed * 8) as u64;
-        sp &= !15u64;
+        sp = sp
+            .checked_sub(frame_bytes)
+            .map(|s| s & !15u64)
+            .filter(|&s| s >= stack_va)
+            .ok_or_else(|| "initial SysV stack frame exceeds guest stack size".to_string())?;
 
         let mut cursor = sp;
-        let mut push_u64 = |val: u64| {
-            let dst = (stack_reg.base + (cursor - stack_va) as usize) as *mut u64;
-            // SAFETY: `cursor` is 8-byte aligned within `stack_reg`.
+        let mut push_u64 = |val: u64| -> Result<(), String> {
+            let end = cursor
+                .checked_add(8)
+                .filter(|&e| e <= stack_top)
+                .ok_or_else(|| "initial stack write out of bounds".to_string())?;
+            let dst = (stack_base + (cursor - stack_va) as usize) as *mut u64;
+            // SAFETY: `cursor` is 8-byte aligned and `[cursor, end)` lies inside `[stack_va, stack_top)`.
             unsafe {
                 core::ptr::write_volatile(dst, val);
             }
-            cursor += 8;
+            cursor = end;
+            Ok(())
         };
-        push_u64(argv_ptrs.len() as u64);
+        push_u64(argv_ptrs.len() as u64)?;
         for ptr in argv_ptrs {
-            push_u64(ptr);
+            push_u64(ptr)?;
         }
-        push_u64(0); // argv terminator
-        push_u64(0); // envp terminator
-        push_u64(0); // AT_NULL
-        push_u64(0);
+        push_u64(0)?; // argv terminator
+        push_u64(0)?; // envp terminator
+        push_u64(0)?; // AT_NULL
+        push_u64(0)?;
 
         platform
             .map(
                 space,
                 GuestRange::new(stack_va, stack_len as u64),
                 MapSource::Extents(ExtentRun {
-                    region: stack_reg.id,
+                    region: stack_id,
                     offset: 0,
                     len: stack_len as u64,
                 }),
                 Prot::READ.union(Prot::WRITE),
             )
             .map_err(|e| format!("map stack: {e:?}"))?;
-        vmas.push(Vma {
-            start: stack_va,
-            len: stack_len as u64,
-            prot: Prot::READ.union(Prot::WRITE),
-            region: stack_reg,
-        });
 
         let vcpu = platform
             .new_vcpu(&VcpuConfig {
@@ -445,11 +585,13 @@ mod x86_64_scoreboard {
                 cpu_features: CpuFeatures::default(),
             })
             .map_err(|e| format!("new_vcpu: {e:?}"))?;
+        guard.vcpu = Some(vcpu);
 
         let mut regs = X86_64::init_user_regs(e_entry, sp);
         let mut next_mmap_va = 0x0000_0001_0000_0000u64; // 2 MiB-aligned anonymous bump allocator
         let mut stdout_buf = Vec::new();
         let mut fault_count = 0u64;
+        let mut demand_mapped_pages: HashSet<u64> = HashSet::new();
         let mut exit_code: Option<i32> = None;
 
         let run_res: Result<(), String> = loop {
@@ -465,7 +607,7 @@ mod x86_64_scoreboard {
                         let mut ts_bytes = [0u8; 16];
                         ts_bytes[0..8].copy_from_slice(&sec.to_le_bytes());
                         ts_bytes[8..16].copy_from_slice(&nsec.to_le_bytes());
-                        if guest_write_bytes(&vmas, regs.rsi, &ts_bytes) {
+                        if guest_write_bytes(&guard.vmas, regs.rsi, &ts_bytes) {
                             regs.rax = 0;
                         } else {
                             regs.rax = (-14i64) as u64; // -EFAULT
@@ -473,9 +615,21 @@ mod x86_64_scoreboard {
                     }
                     SYS_MMAP => {
                         let req_len = regs.rsi;
-                        let len = ((req_len as usize).div_ceil(PAGE) * PAGE) as u64;
+                        let Ok(req_usize) = usize::try_from(req_len) else {
+                            regs.rax = (-22i64) as u64; // -EINVAL
+                            continue;
+                        };
+                        let Some(len_usize) = req_usize
+                            .checked_add(PAGE - 1)
+                            .map(|n| (n / PAGE) * PAGE)
+                            .filter(|&n| n > 0)
+                        else {
+                            regs.rax = (-22i64) as u64; // -EINVAL
+                            continue;
+                        };
+                        let len = len_usize as u64;
                         let prot = linux_prot_to_rvisor(regs.rdx);
-                        let reg = match host.alloc_backing(len as usize) {
+                        let reg = match host.alloc_backing(len_usize) {
                             Ok(r) => r,
                             Err(e) => break Err(format!("mmap alloc_backing: {e:?}")),
                         };
@@ -500,7 +654,7 @@ mod x86_64_scoreboard {
                                 }
                             }
                         }
-                        vmas.push(Vma {
+                        guard.vmas.push(Vma {
                             start: va,
                             len,
                             prot,
@@ -510,10 +664,19 @@ mod x86_64_scoreboard {
                     }
                     SYS_MUNMAP => {
                         let addr = regs.rdi;
-                        let len = ((regs.rsi as usize).div_ceil(PAGE) * PAGE) as u64;
-                        if let Some(pos) = vmas.iter().position(|v| v.start == addr && v.len == len)
+                        let len = usize::try_from(regs.rsi)
+                            .ok()
+                            .and_then(|n| n.checked_add(PAGE - 1))
+                            .map(|n| ((n / PAGE) * PAGE) as u64)
+                            .unwrap_or(0);
+                        if len > 0
+                            && let Some(pos) = guard
+                                .vmas
+                                .iter()
+                                .position(|v| v.start == addr && v.len == len)
                         {
-                            let v = vmas.swap_remove(pos);
+                            let v = guard.vmas.swap_remove(pos);
+                            demand_mapped_pages.retain(|&p| p < v.start || p >= v.start + v.len);
                             let _ = platform.unmap(space, GuestRange::new(v.start, v.len));
                             let _ = host.release_region(v.region.id);
                             regs.rax = 0;
@@ -526,7 +689,7 @@ mod x86_64_scoreboard {
                         let buf = regs.rsi;
                         let count = regs.rdx as usize;
                         if fd == 1 || fd == 2 {
-                            if let Some(slice) = guest_slice(&vmas, buf, count) {
+                            if let Some(slice) = guest_slice(&guard.vmas, buf, count) {
                                 stdout_buf.extend_from_slice(slice);
                                 regs.rax = count as u64;
                             } else {
@@ -544,10 +707,14 @@ mod x86_64_scoreboard {
                 },
                 Ok(Exit::Fault { addr, access }) => {
                     let page_va = addr & !(PAGE_U64 - 1);
-                    let Some(v) = vmas
-                        .iter()
-                        .find(|v| page_va >= v.start && page_va + PAGE_U64 <= v.start + v.len)
-                    else {
+                    let Some(page_end) = page_va.checked_add(PAGE_U64) else {
+                        break Err(format!("guest fault page overflow at {addr:#x}"));
+                    };
+                    let Some(v) = guard.vmas.iter().find(|v| {
+                        v.start
+                            .checked_add(v.len)
+                            .is_some_and(|v_end| page_va >= v.start && page_end <= v_end)
+                    }) else {
                         break Err(format!(
                             "unhandled guest fault addr={addr:#x} access={access:?} rip={:#x}",
                             regs.rip
@@ -555,6 +722,14 @@ mod x86_64_scoreboard {
                     };
                     if access == Access::WRITE && !v.prot.contains(Prot::WRITE) {
                         break Err(format!("write fault on RO VMA at {addr:#x}"));
+                    }
+                    // Fail fast if a guest faults twice on a page already demand-mapped
+                    // (e.g., RO/NX violation on PtracePlatform where `access == Access::UNKNOWN`).
+                    if !demand_mapped_pages.insert(page_va) {
+                        break Err(format!(
+                            "repeated guest fault on already-mapped page {page_va:#x} (access={access:?}, rip={:#x})",
+                            regs.rip
+                        ));
                     }
                     let offset = page_va - v.start;
                     if let Err(e) = platform.map(
@@ -576,11 +751,7 @@ mod x86_64_scoreboard {
             }
         };
 
-        let _ = platform.destroy_vcpu(vcpu);
-        let _ = platform.destroy_address_space(space);
-        for v in vmas {
-            let _ = host.release_region(v.region.id);
-        }
+        drop(guard);
 
         run_res?;
         if exit_code != Some(0) {
@@ -634,8 +805,9 @@ mod x86_64_scoreboard {
 
         let is_nested_virt = fs::read_to_string("/proc/cpuinfo")
             .map(|s| {
-                s.lines()
-                    .any(|l| l.starts_with("flags") && l.contains("hypervisor"))
+                s.lines().any(|l| {
+                    l.starts_with("flags") && l.split_whitespace().any(|tok| tok == "hypervisor")
+                })
             })
             .unwrap_or(false);
         let kvm_tag = if is_nested_virt {
