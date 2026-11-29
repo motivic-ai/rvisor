@@ -212,3 +212,14 @@ Replication within a region runs on `rvisor_infra_log::raft` over its own `RVRF`
 - Lock fencing tokens are part of the replicated state, so a grant after a leader change is fenced strictly above every grant before it. A lease that was live at failover stays held until it expires.
 - Known gap:
   - **CRDT sync deltas.** `SyncDictDelta` and `SyncCounterDelta` are proposed to Raft only for `durable_default` objects. For any other object a merged delta stays on the leader and is lost at failover. Both are max-merge CRDTs, so the next sync from the remote region repairs the loss.
+
+## 7. `RVRP` v2 mapping (`src/rpc.rs`, not served by the binary yet)
+
+`DataRpcServer` serves the same payloads over `rvisor_rpc::RvrpServer`; the binary still speaks `RVDT` v1 (see `BENCHMARKS.md`, decision 4 of `docs/roadmap/data.md`).
+
+- Transport: `RVRP` v2 `HELLO` handshake, then one unary call per stream: `OPEN | FLAG_HALF_CLOSE | FLAG_NO_META` carrying the request payload of section 5, answered by `DATA | FLAG_END_STREAM` (status `0`) carrying the response payload, or `END_STREAM` with an error.
+- Method id: `0x1000 | opcode` (`rvisor_rpc::data_method_id`).
+- Flags: `FLAG_DURABLE` → `RVRP` `0x08`, `FLAG_STALE_OK` → `RVRP` `0x10`. `FLAG_CANCEL` has no equivalent, and an `RVRP` `CANCEL` frame only stops a parked call that has not started yet. `CancelStream` (`target_stream_id` = the `RVRP` stream id) always runs inline and wakes the target once it is waiting; a cancel that overtakes a still-queued call is lost (open gap).
+- Errors: `END_STREAM.aux` carries the `RVRP` status (`InvalidFrame`/`InvalidArgument` → `InvalidArgument`, `Unauthorized` → `PermissionDenied`, `Timeout` → `DeadlineExceeded`, `InternalError` → `Internal`, the others by name, domain codes `256..=266`); `details` carries the section 3 error payload unchanged.
+- Single frame only: a unary call opened without `FLAG_HALF_CLOSE` (request body in later `DATA` frames) is rejected with `InvalidArgument`. `RvrpServer` would run it on its own thread, outside the connection's order and `CancelStream` scope.
+- Ordering: a connection executes its calls in order. Calls that may block run on a per-connection worker; once one is queued, later calls on that connection queue behind it, so replies also arrive in order.

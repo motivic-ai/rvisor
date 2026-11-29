@@ -16,6 +16,7 @@ pub mod queue;
 pub mod raft_log;
 pub mod replication;
 pub mod ring;
+pub mod rpc;
 pub mod server;
 pub mod service;
 pub mod util;
@@ -41,6 +42,7 @@ pub use proto::{
     RingStatsResp, is_supported_data_version, negotiate_data_version,
 };
 pub use raft_log::{DataRaftStateMachine, RaftDataLog};
+pub use rpc::{DataRpcHandler, DataRpcServer};
 pub use server::{
     BoundAddress, DEFAULT_MAX_CONNECTIONS, DataServer, DataServerHandle, ListenEndpoint,
     write_addr_file,

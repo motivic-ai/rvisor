@@ -54,7 +54,6 @@ fn live_musl_dynamic_hello_runs_through_ld_musl() {
 
 /// glibc's `ld.so` opens, stats, preads and maps `libc.so.6` itself.
 #[test]
-#[ignore = "acceptance: needs fstat/newfstatat, pread64, access and fd-backed mmap (kernel-sys-files)"]
 fn live_glibc_dynamic_hello_runs_through_ld_linux() {
     let Some(platform) = platform() else { return };
     let dir = TempDir::new("rvisor-f5-glibc");

@@ -258,17 +258,9 @@ fn deliver_caught_arm64(
 
     let (old_mask_for_frame, had_saved_sigmask) = saved_sigmask_for_frame(tasks, owner);
 
-    // Align `SS_ONSTACK` boundary with `rvisor-kernel-arch` (`select_sigframe_addr`):
-    // inclusive of `altstack.sp + altstack.size` (checked_add).
     let mut altstack = tasks.private_state(owner).signal_stack();
     let cur_sp = interrupted.pt.sp;
-    let on_sig_stack = (altstack.flags & SS_DISABLE) == 0
-        && altstack.size > 0
-        && altstack
-            .sp
-            .checked_add(altstack.size)
-            .is_some_and(|end| cur_sp >= altstack.sp && cur_sp <= end);
-    if on_sig_stack {
+    if on_sig_stack(altstack, cur_sp) {
         altstack.flags |= SS_ONSTACK;
     }
 
@@ -362,18 +354,12 @@ fn deliver_caught_x86_64(
 
     let (old_mask_for_frame, had_saved_sigmask) = saved_sigmask_for_frame(tasks, owner);
 
-    // Match `rvisor_kernel_arch::x86_64::build_rt_sigframe` (`on_sig_stack`):
-    // downward-growing altstack occupies `(ss_sp, ss_sp + ss_size]`.
     let mut altstack = tasks.private_state(owner).signal_stack();
-    let cur_sp = interrupted.rsp;
     let alt_enabled = (altstack.flags & SS_DISABLE) == 0 && altstack.size > 0;
-    let on_sig_stack = alt_enabled
-        && altstack
-            .sp
-            .checked_add(altstack.size)
-            .is_some_and(|end| cur_sp > altstack.sp && cur_sp <= end);
-    let switch_to_altstack = (sig.action.flags & SA_ONSTACK) != 0 && alt_enabled && !on_sig_stack;
-    if on_sig_stack {
+    let cur_sp = interrupted.rsp;
+    let on_alt = on_sig_stack(altstack, cur_sp);
+    let switch_to_altstack = (sig.action.flags & SA_ONSTACK) != 0 && alt_enabled && !on_alt;
+    if on_alt {
         altstack.flags |= SS_ONSTACK;
     }
 
@@ -426,7 +412,7 @@ fn deliver_caught_x86_64(
         info_addr: built.siginfo_addr,
         ucontext_addr: built.ucontext_addr,
         restorer_addr,
-        on_altstack: on_sig_stack || switch_to_altstack,
+        on_altstack: on_alt || switch_to_altstack,
     };
 
     let _ = restart.take();
@@ -441,6 +427,34 @@ fn deliver_caught_x86_64(
 }
 
 #[inline]
+/// Linux `on_sig_stack()` for descending stacks: `sp` in `(ss_sp, ss_sp + ss_size]`, the
+/// same rule `TaskTables::sigaltstack` applies.
+fn on_sig_stack(altstack: SignalStack, sp: u64) -> bool {
+    (altstack.flags & SS_DISABLE) == 0
+        && altstack.size > 0
+        && sp > altstack.sp
+        && sp - altstack.sp <= altstack.size
+}
+
+#[cfg(test)]
+#[test]
+fn on_sig_stack_excludes_base_and_includes_top() {
+    let ss = SignalStack {
+        sp: 0x10_000,
+        size: 0x4000,
+        ..SignalStack::default()
+    };
+    assert!(!on_sig_stack(ss, ss.sp));
+    assert!(on_sig_stack(ss, ss.sp + 1));
+    assert!(on_sig_stack(ss, ss.sp + ss.size));
+    assert!(!on_sig_stack(ss, ss.sp + ss.size + 1));
+    let disabled = SignalStack {
+        flags: SS_DISABLE,
+        ..ss
+    };
+    assert!(!on_sig_stack(disabled, ss.sp + 1));
+}
+
 fn saved_sigmask_for_frame(tasks: &TaskTables, owner: &PrivateOwner<Task>) -> (SigSet, bool) {
     let st = tasks.private_state(owner);
     if st.has_saved_sigmask != 0 {

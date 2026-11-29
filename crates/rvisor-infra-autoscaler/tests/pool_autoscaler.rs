@@ -225,6 +225,7 @@ fn queue_age_does_not_stack_replicas_during_a_cold_start() {
 fn scale_down_waits_its_window() {
     let mut s = scaler(PoolScalerConfig {
         scaledown_window: Duration::from_secs(60),
+        stale_after: Duration::from_secs(120),
         ..PoolScalerConfig::default()
     });
     let t0 = Instant::now();
@@ -310,6 +311,7 @@ fn scale_up_waits_its_window_and_ignores_a_spike() {
 fn scale_up_window_holds_a_fresh_scaler_and_sparse_samples() {
     let config = PoolScalerConfig {
         scaleup_window: Duration::from_secs(30),
+        stale_after: Duration::from_secs(200),
         ..PoolScalerConfig::default()
     };
     let t0 = Instant::now();
@@ -522,4 +524,18 @@ fn upsert_keeps_history_and_rejects_bad_config() {
     }
     assert!(pools.remove_pool("svc"));
     assert!(!pools.remove_pool("svc"));
+}
+
+#[test]
+fn a_gap_in_samples_is_not_observed_time() {
+    let mut s = scaler(PoolScalerConfig {
+        scaledown_window: Duration::from_secs(60),
+        ..PoolScalerConfig::default()
+    });
+    let t0 = Instant::now();
+    s.step(&sample(service(1, 0, 0), 5, t0), t0);
+    let back = t0 + Duration::from_secs(600);
+    let d = s.step(&sample(service(1, 0, 0), 5, back), back);
+    assert_eq!(d.desired_replicas, 5, "the 10-minute gap was not watched");
+    assert_eq!(d.reason, PoolReason::HeldByScaleDownWindow);
 }
