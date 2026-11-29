@@ -18,3 +18,7 @@ ring = { workspace = true }
 
 [lints]
 workspace = true
+
+[[bench]]
+name = "tls_split"
+harness = false
