@@ -15,9 +15,9 @@ use rvisor_infra_log::rpc::{JobSummary, WorkerSummary};
 use rvisor_infra_log::{JobQueryStatus, JobReadyStatus, JobState, stage_trace};
 use rvisor_protocol::{
     AffinityHint, Attempt, BlobClass, BlobTag, CreateFlags, CreateMode, Digest, ExitReason,
-    ExitRecord, HashAlgorithm, HostArch, JobCreateRequest, JobId, JobKind, JobTier, PlacementEpoch,
-    PlacementRecord, PreemptionOutcome, RECORD_VERSION, RequestId, TerminateRequest,
-    TerminateStatus, WorkerId,
+    ExitRecord, HashAlgorithm, HostArch, JobCreateRequest, JobId, JobKind, JobRuntime, JobTier,
+    PlacementEpoch, PlacementRecord, PreemptionOutcome, RECORD_VERSION, RequestId,
+    TerminateRequest, TerminateStatus, WorkerId,
 };
 
 use crate::backend::{BackendError, LogBackend};
@@ -35,6 +35,8 @@ use crate::tenancy::{
 use crate::worker_rpc::send_terminate_request;
 
 pub(crate) const DEFAULT_TENANT_ID: u64 = 1;
+/// Owner of every `bare` job: the fleet operator. `create_tenant` refuses 0, so no key holds it.
+pub(crate) const OPERATOR_TENANT_ID: u64 = 0;
 pub(crate) const DEFAULT_CPU_MILLIS: u32 = 1000;
 pub(crate) const DEFAULT_MEMORY_MIB: u32 = 512;
 const DEFAULT_MAX_PIDS: u32 = 256;
@@ -355,6 +357,7 @@ fn is_authorized(req: &HttpRequest, expected_key: &str) -> bool {
 
 struct ParsedCreate {
     kind: JobKind,
+    runtime: JobRuntime,
     request_id: Option<RequestId>,
     tenant_id: u64,
     explicit_tenant_id: bool,
@@ -364,6 +367,7 @@ struct ParsedCreate {
     manifest_digest: Digest,
     tier: JobTier,
     preemption_outcome: PreemptionOutcome,
+    explicit_preemption_outcome: bool,
     cpu_millis: u32,
     memory_mib: u32,
     shape_class: u32,
@@ -377,6 +381,7 @@ impl Default for ParsedCreate {
     fn default() -> Self {
         Self {
             kind: JobKind::Sandbox,
+            runtime: JobRuntime::Rvisor,
             request_id: None,
             tenant_id: DEFAULT_TENANT_ID,
             explicit_tenant_id: false,
@@ -386,6 +391,7 @@ impl Default for ParsedCreate {
             manifest_digest: [0u8; 32],
             tier: JobTier::OnDemand,
             preemption_outcome: PreemptionOutcome::Move,
+            explicit_preemption_outcome: false,
             cpu_millis: DEFAULT_CPU_MILLIS,
             memory_mib: DEFAULT_MEMORY_MIB,
             shape_class: 0,
@@ -483,6 +489,39 @@ fn parse_create_request(req: &HttpRequest) -> Result<ParsedCreate, CreateParseEr
     Ok(out)
 }
 
+/// Shape of a `bare` create, checked once the caller is known to be the admin: a spec and nothing
+/// that names a snapshot, owned by the operator, and terminated rather than moved on preemption.
+fn validate_bare_create(parsed: &mut ParsedCreate) -> Result<(), String> {
+    match parsed.runtime {
+        JobRuntime::Rvisor => {}
+        JobRuntime::Bare => {
+            if parsed.mode == CreateMode::Resume || parsed.manifest_digest != [0u8; 32] {
+                return Err(
+                    "a `bare` job has no snapshot: it cannot be resumed or start from a manifest"
+                        .to_owned(),
+                );
+            }
+            if parsed.spec_digest == [0u8; 32] {
+                return Err("a `bare` job needs `spec_digest` naming its cold-boot spec".to_owned());
+            }
+            if parsed.explicit_tenant_id {
+                return Err("a `bare` job belongs to the operator: omit `tenant_id`".to_owned());
+            }
+            if parsed.explicit_preemption_outcome
+                && parsed.preemption_outcome != PreemptionOutcome::Terminate
+            {
+                return Err(
+                    "a `bare` job cannot be moved or stopped: `preemption_outcome` is `terminate`"
+                        .to_owned(),
+                );
+            }
+            parsed.preemption_outcome = PreemptionOutcome::Terminate;
+        }
+    }
+
+    Ok(())
+}
+
 fn parse_create_json(body: &str, out: &mut ParsedCreate) -> Result<(), CreateParseError> {
     let val = parse_json(body).map_err(|e| format!("invalid JSON: {e}"))?;
     let obj = val
@@ -496,6 +535,12 @@ fn parse_create_json(body: &str, out: &mut ParsedCreate) -> Result<(), CreatePar
             ));
         };
         out.kind = parse_job_kind(s)?;
+    }
+    if let Some(v) = get_non_null(obj, "runtime") {
+        let s = v
+            .as_str()
+            .ok_or_else(|| "`runtime` must be a string (`rvisor` or `bare`)".to_owned())?;
+        out.runtime = parse_job_runtime(s)?;
     }
     if let Some(v) = get_non_null(obj, "request_id") {
         let s = v
@@ -560,6 +605,7 @@ fn parse_create_json(body: &str, out: &mut ParsedCreate) -> Result<(), CreatePar
             .as_str()
             .ok_or_else(|| "`preemption_outcome` must be a string".to_owned())?;
         out.preemption_outcome = parse_preemption_outcome(s)?;
+        out.explicit_preemption_outcome = true;
     }
     if let Some(v) = get_non_null(obj, "cpu_millis") {
         out.cpu_millis = parse_json_u32(v, "cpu_millis")?;
@@ -608,6 +654,9 @@ fn parse_create_kv(body: &str, out: &mut ParsedCreate) -> Result<(), CreateParse
     if let Some(s) = kv.get("kind") {
         out.kind = parse_job_kind(s)?;
     }
+    if let Some(s) = kv.get("runtime") {
+        out.runtime = parse_job_runtime(s)?;
+    }
     if let Some(s) = kv.get("request_id") {
         out.request_id = Some(parse_request_id(s)?);
     }
@@ -642,6 +691,7 @@ fn parse_create_kv(body: &str, out: &mut ParsedCreate) -> Result<(), CreateParse
         .or_else(|| kv.get("preemption"))
     {
         out.preemption_outcome = parse_preemption_outcome(s)?;
+        out.explicit_preemption_outcome = true;
     }
     if let Some(s) = kv.get("cpu_millis") {
         out.cpu_millis = s
@@ -712,7 +762,7 @@ fn handle_create_sandbox(
     wants_json: bool,
 ) -> HttpResponse {
     let accept_ns = stage_trace::stamp();
-    let parsed = match parse_create_request(req) {
+    let mut parsed = match parse_create_request(req) {
         Ok(p) => p,
         Err(CreateParseError::InvalidRequest(msg)) => {
             return HttpResponse::error(wants_json, 400, "Bad Request", "invalid_request", &msg);
@@ -730,9 +780,43 @@ fn handle_create_sandbox(
             );
         }
     };
+    // Rollout rule: every decoder of create records (log replicas, schedulers, API fronts) must run
+    // a build that knows `Function`, `Workflow` and `Batch` before any such record is accepted, and
+    // nothing may be downgraded once one is committed. An N-1 follower skips the record and its
+    // sequence diverges; an N-1 scheduler stalls its poller; N-1 WAL replay refuses at startup.
+    // Step 6 must enforce this mechanically before lifting these refusals.
+    match parsed.tier {
+        JobTier::OnDemand | JobTier::Spot => {}
+        JobTier::Batch => {
+            return HttpResponse::error(
+                wants_json,
+                501,
+                "Not Implemented",
+                "unsupported_job_tier",
+                "JobTier::Batch scheduling is not yet enabled",
+            );
+        }
+    }
 
-    let effective_tenant_id = match auth {
-        AuthIdentity::Tenant(auth_tid) => {
+    match (parsed.runtime, auth) {
+        (JobRuntime::Rvisor, _) | (JobRuntime::Bare, AuthIdentity::Admin) => {}
+        (JobRuntime::Bare, AuthIdentity::Tenant(_) | AuthIdentity::Unauthenticated) => {
+            return HttpResponse::error(
+                wants_json,
+                403,
+                "Forbidden",
+                "forbidden_runtime",
+                "runtime `bare` runs without isolation and is restricted to the admin API key",
+            );
+        }
+    }
+    if let Err(msg) = validate_bare_create(&mut parsed) {
+        return HttpResponse::error(wants_json, 400, "Bad Request", "invalid_request", &msg);
+    }
+
+    let effective_tenant_id = match (parsed.runtime, auth) {
+        (JobRuntime::Bare, _) => OPERATOR_TENANT_ID,
+        (JobRuntime::Rvisor, AuthIdentity::Tenant(auth_tid)) => {
             if parsed.explicit_tenant_id && parsed.tenant_id != auth_tid {
                 return HttpResponse::error(
                     wants_json,
@@ -744,7 +828,9 @@ fn handle_create_sandbox(
             }
             auth_tid
         }
-        AuthIdentity::Admin | AuthIdentity::Unauthenticated => parsed.tenant_id,
+        (JobRuntime::Rvisor, AuthIdentity::Admin | AuthIdentity::Unauthenticated) => {
+            parsed.tenant_id
+        }
     };
 
     // Enforce fail-closed tenant isolation on resume before hitting the shard log (B5).
@@ -780,6 +866,7 @@ fn handle_create_sandbox(
         record_version: RECORD_VERSION,
         blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
         kind: parsed.kind,
+        runtime: parsed.runtime,
         shape_class: parsed.shape_class,
         tenant_id: effective_tenant_id,
         request_id: raw_request_id,
@@ -792,6 +879,7 @@ fn handle_create_sandbox(
         policy_id: parsed.policy_id,
         affinity_hint: AffinityHint::default(),
         job_id: parsed.job_id.unwrap_or(JobId::ZERO),
+        batch_start_deadline_unix_ms: 0,
     };
 
     let quota_mode = state.tenants.quota_mode_for(effective_tenant_id);
@@ -2099,14 +2187,34 @@ fn parse_bool_str(input: &str, field: &str) -> Result<bool, String> {
 }
 
 fn parse_job_kind(s: &str) -> Result<JobKind, CreateParseError> {
+    let kind = match s.trim().to_ascii_lowercase().as_str() {
+        "sandbox" => JobKind::Sandbox,
+        "image-build" | "image_build" => JobKind::ImageBuild,
+        "function" => JobKind::Function,
+        "workflow" => JobKind::Workflow,
+        other => {
+            return Err(CreateParseError::InvalidJobKind(format!(
+                "invalid job kind `{other}`: expected `sandbox`"
+            )));
+        }
+    };
+    match kind {
+        JobKind::Sandbox => Ok(kind),
+        JobKind::ImageBuild | JobKind::Function | JobKind::Workflow => {
+            Err(CreateParseError::UnsupportedJobKind(format!(
+                "JobKind::{kind:?} execution is not yet enabled on workers"
+            )))
+        }
+    }
+}
+
+fn parse_job_runtime(s: &str) -> Result<JobRuntime, String> {
     match s.trim().to_ascii_lowercase().as_str() {
-        "sandbox" => Ok(JobKind::Sandbox),
-        "image-build" | "image_build" => Err(CreateParseError::UnsupportedJobKind(
-            "JobKind::ImageBuild execution is not yet enabled on workers".to_owned(),
+        "rvisor" => Ok(JobRuntime::Rvisor),
+        "bare" => Ok(JobRuntime::Bare),
+        other => Err(format!(
+            "invalid runtime `{other}`: expected `rvisor` or `bare`"
         )),
-        other => Err(CreateParseError::InvalidJobKind(format!(
-            "invalid job kind `{other}`: expected `sandbox`"
-        ))),
     }
 }
 
@@ -2124,8 +2232,9 @@ fn parse_job_tier(s: &str) -> Result<JobTier, String> {
     match s.trim().to_ascii_lowercase().as_str() {
         "on-demand" => Ok(JobTier::OnDemand),
         "spot" => Ok(JobTier::Spot),
+        "batch" => Ok(JobTier::Batch),
         other => Err(format!(
-            "invalid tier `{other}`: expected `on-demand` or `spot`"
+            "invalid tier `{other}`: expected `on-demand`, `spot` or `batch`"
         )),
     }
 }
@@ -2145,6 +2254,7 @@ pub(crate) const fn job_tier_str(tier: JobTier) -> &'static str {
     match tier {
         JobTier::OnDemand => "on-demand",
         JobTier::Spot => "spot",
+        JobTier::Batch => "batch",
     }
 }
 
@@ -2359,6 +2469,25 @@ mod tests {
                 }
             }
         }
+
+        for (raw, name) in [
+            (r#"{"kind":"function"}"#, "JobKind::Function"),
+            (r#"{"kind":"Workflow"}"#, "JobKind::Workflow"),
+        ] {
+            match parse_create_request(&make_json_req(raw)) {
+                Err(CreateParseError::UnsupportedJobKind(msg)) => {
+                    assert!(msg.contains(name), "expected {name} in `{msg}`");
+                }
+                _ => panic!("expected UnsupportedJobKind for {raw}"),
+            }
+        }
+
+        // `"batch"` parses as a tier; the create handler refuses it until batch scheduling exists.
+        let batch = parse_create_request(&make_json_req(r#"{"tier":"batch"}"#))
+            .ok()
+            .expect("batch tier should parse");
+        assert_eq!(batch.tier, JobTier::Batch);
+        assert_eq!(job_tier_str(JobTier::Batch), "batch");
 
         // Unknown strings and non-strings return `InvalidJobKind` (400).
         for raw in [

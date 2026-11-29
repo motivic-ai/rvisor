@@ -18,6 +18,7 @@ use crate::sys::_sock::{MAX_RW_COUNT, MAX_SOCK_IO, UIO_MAXIOV, fd_from_arg, requ
 use crate::{SyscallArgs, SyscallCtx, SyscallOutcome};
 
 // Linux arm64 (`include/uapi/asm-generic/unistd.h`) numbers missing from `rvisor-kernel-arch`.
+pub(crate) const ARM64_SYS_MKNODAT: usize = 33;
 pub(crate) const ARM64_SYS_SYMLINKAT: usize = 36;
 pub(crate) const ARM64_SYS_LINKAT: usize = 37;
 pub(crate) const ARM64_SYS_STATFS: usize = 43;
@@ -53,6 +54,8 @@ pub(crate) const STATX_SIZE: usize = 256;
 /// `STATX_BASIC_STATS`: every field `struct stat` carries.
 pub(crate) const STATX_BASIC_STATS: u32 = 0x7ff;
 pub(crate) const STATX_RESERVED: u32 = 0x8000_0000;
+pub(crate) const STATX_MNT_ID: u32 = 0x1000;
+pub(crate) const STATX_ATTR_MOUNT_ROOT: u64 = 0x2000;
 /// Size of the guest `struct statfs` (identical on arm64 and x86-64).
 pub(crate) const STATFS_SIZE: usize = 120;
 
@@ -214,6 +217,16 @@ pub(crate) fn stat_at(
     path_ptr: u64,
     flags: u32,
 ) -> Result<Stat, Errno> {
+    stat_at_with_mount(ctx, dirfd, path_ptr, flags).map(|(st, _)| st)
+}
+
+/// [`stat_at`] plus the `statx` mount attributes `(stx_mnt_id, is mount root)`.
+pub(crate) fn stat_at_with_mount(
+    ctx: &SyscallCtx<'_>,
+    dirfd: i32,
+    path_ptr: u64,
+    flags: u32,
+) -> Result<(Stat, Option<(u64, bool)>), Errno> {
     let empty_ok = flags & AT_EMPTY_PATH != 0;
     let path = if path_ptr == 0 && empty_ok {
         Vec::new()
@@ -227,17 +240,15 @@ pub(crate) fn stat_at(
         if dirfd != AT_FDCWD {
             let (vfs, fd_table) = require_vfs(ctx)?;
             let fd = u32::try_from(dirfd).map_err(|_| Errno::EBADF)?;
-            return vfs.fstat(ctx.thread, fd_table, fd);
+            return vfs.fstat_with_mount(ctx.thread, fd_table, fd);
         }
-        return with_at(ctx, dirfd, b".", |vfs, c| vfs.stat(ctx.thread, c, b"."));
+        return with_at(ctx, dirfd, b".", |vfs, c| {
+            vfs.stat_with_mount(ctx.thread, c, b".", true)
+        });
     }
-    let nofollow = flags & AT_SYMLINK_NOFOLLOW != 0;
+    let follow = flags & AT_SYMLINK_NOFOLLOW == 0;
     with_at(ctx, dirfd, &path, |vfs, c| {
-        if nofollow {
-            vfs.lstat(ctx.thread, c, &path)
-        } else {
-            vfs.stat(ctx.thread, c, &path)
-        }
+        vfs.stat_with_mount(ctx.thread, c, &path, follow)
     })
 }
 
@@ -296,11 +307,21 @@ pub(crate) fn encode_stat(arch: ArchKind, st: &Stat) -> Vec<u8> {
     }
 }
 
-/// Encode `st` as a Linux `struct statx` reporting `STATX_BASIC_STATS`.
-pub(crate) fn encode_statx(st: &Stat) -> [u8; STATX_SIZE] {
+/// Encode `st` as a Linux `struct statx` reporting `STATX_BASIC_STATS`, plus
+/// `STATX_MNT_ID` and `STATX_ATTR_MOUNT_ROOT` when the mount is known.
+pub(crate) fn encode_statx(st: &Stat, mount: Option<(u64, bool)>) -> [u8; STATX_SIZE] {
     let mut b = [0u8; STATX_SIZE];
     let mut put = |off: usize, bytes: &[u8]| b[off..off + bytes.len()].copy_from_slice(bytes);
-    put(0, &STATX_BASIC_STATS.to_le_bytes());
+    let mut mask = STATX_BASIC_STATS;
+    if let Some((mnt_id, root)) = mount {
+        mask |= STATX_MNT_ID;
+        put(144, &mnt_id.to_le_bytes());
+        if root {
+            put(8, &STATX_ATTR_MOUNT_ROOT.to_le_bytes());
+        }
+    }
+    put(56, &STATX_ATTR_MOUNT_ROOT.to_le_bytes());
+    put(0, &mask.to_le_bytes());
     put(4, &st.blksize.to_le_bytes());
     put(16, &st.nlink.to_le_bytes());
     put(20, &st.uid.to_le_bytes());

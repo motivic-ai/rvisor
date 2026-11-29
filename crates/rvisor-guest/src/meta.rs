@@ -96,12 +96,14 @@ impl SandboxInfo {
     }
 }
 
-/// Parse a job tier string (`"on-demand"` or `"spot"`, case-insensitive) into [`JobTier`].
+/// Parse a job tier string (`"on-demand"`, `"spot"` or `"batch"`, case-insensitive) into [`JobTier`].
 pub fn parse_job_tier(value: &str) -> Option<JobTier> {
     if value.eq_ignore_ascii_case("on-demand") {
         Some(JobTier::OnDemand)
     } else if value.eq_ignore_ascii_case("spot") {
         Some(JobTier::Spot)
+    } else if value.eq_ignore_ascii_case("batch") {
+        Some(JobTier::Batch)
     } else {
         None
     }

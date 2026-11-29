@@ -972,6 +972,7 @@ fn make_placement_req(seq: u64, tier: JobTier, cpu: u32, mem: u32) -> BatchPlace
         record_version: RECORD_VERSION,
         blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
         kind: JobKind::Sandbox,
+        runtime: rvisor_protocol::JobRuntime::Rvisor,
         shape_class: DEFAULT_JOIN_SHAPE_CLASS,
         tenant_id: 1,
         request_id,
@@ -984,6 +985,7 @@ fn make_placement_req(seq: u64, tier: JobTier, cpu: u32, mem: u32) -> BatchPlace
         policy_id: 1,
         affinity_hint: AffinityHint::default(),
         job_id: JobId::ZERO,
+        batch_start_deadline_unix_ms: 0,
     };
     BatchPlacementRequest::new(JobId::new(0, seq), req)
 }
@@ -1003,6 +1005,7 @@ fn find_request_id_for_shard(
             record_version: RECORD_VERSION,
             blob_tag: BlobTag(0),
             kind: JobKind::Sandbox,
+            runtime: rvisor_protocol::JobRuntime::Rvisor,
             shape_class: 0,
             tenant_id,
             request_id: rid,
@@ -1020,6 +1023,7 @@ fn find_request_id_for_shard(
             policy_id: 0,
             affinity_hint: AffinityHint::default(),
             job_id: JobId::ZERO,
+            batch_start_deadline_unix_ms: 0,
         };
         if route_shard(&probe_req, 2) == target_shard {
             let hex: String = rid.iter().map(|b| format!("{b:02x}")).collect();
