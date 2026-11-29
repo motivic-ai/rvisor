@@ -80,7 +80,10 @@ fn profile_dir() -> PathBuf {
                 cmd.arg("--release");
             }
             let status = cmd.status().expect("run cargo build");
-            assert!(status.success(), "building scheduler and API failed: {status}");
+            assert!(
+                status.success(),
+                "building scheduler and API failed: {status}"
+            );
             dir
         })
         .clone()
@@ -91,10 +94,13 @@ fn placed_job_terminal_warden_mode() {
     let Ok(sock) = std::env::var("RVISOR_PJT_WARDEN_SOCK") else {
         return;
     };
+    let silent = std::env::var("RVISOR_PJT_WARDEN_MODE").is_ok_and(|m| m == "silent");
+    let parent = std::os::unix::process::parent_id();
     let server = WardenControlServer::bind(&sock).expect("bind stand-in warden");
     let deadline = Instant::now() + Duration::from_secs(20);
-    while Instant::now() < deadline {
+    while Instant::now() < deadline && std::os::unix::process::parent_id() == parent {
         match server.recv_command_timeout(Duration::from_millis(50)) {
+            Ok(Some(ControlCommand::StartColdBoot(_))) if silent => {}
             Ok(Some(ControlCommand::StartColdBoot(start))) => {
                 let _ = server.notify_start_failed(
                     -10,
@@ -114,7 +120,7 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn write_warden_launcher(dir: &Path) -> PathBuf {
+fn write_warden_launcher(dir: &Path, mode: &str) -> PathBuf {
     let path = dir.join("warden.sh");
     let script = format!(
         "#!/bin/sh\n\
@@ -124,7 +130,7 @@ fn write_warden_launcher(dir: &Path) -> PathBuf {
              *) shift ;;\n\
            esac\n\
          done\n\
-         RVISOR_PJT_WARDEN_SOCK=\"$SOCK\" exec \"{}\" --exact placed_job_terminal_warden_mode --nocapture\n",
+         RVISOR_PJT_WARDEN_SOCK=\"$SOCK\" RVISOR_PJT_WARDEN_MODE={mode} exec \"{}\" --exact placed_job_terminal_warden_mode --nocapture\n",
         std::env::current_exe().expect("current_exe").display()
     );
     fs::write(&path, script).expect("write launcher");
@@ -141,21 +147,30 @@ fn wait_for_addr(path: &Path) -> SocketAddr {
         {
             return addr;
         }
-        assert!(Instant::now() < deadline, "{} never appeared", path.display());
+        assert!(
+            Instant::now() < deadline,
+            "{} never appeared",
+            path.display()
+        );
         thread::sleep(Duration::from_millis(20));
     }
 }
 
 struct Stack {
-    _worker: ChildGuard,
+    worker: ChildGuard,
     _api: ChildGuard,
     _scheduler: ChildGuard,
     api: SocketAddr,
-    _tmp: TempDir,
+    tmp: TempDir,
 }
 
-/// The scheduler runs with a 10 min lease: it does not answer `LeaseRenewRequest` yet (#393).
+/// The scheduler runs with a 10 min lease by default: it does not answer `LeaseRenewRequest`
+/// yet (#393).
 fn start_stack(label: &str) -> Stack {
+    start_stack_with(label, "fail", &["--lease-duration-ms", "600000"])
+}
+
+fn start_stack_with(label: &str, warden_mode: &str, scheduler_args: &[&str]) -> Stack {
     let bins = profile_dir();
     let tmp = TempDir::new(label);
     let path = |p: &str| tmp.0.join(p);
@@ -164,7 +179,8 @@ fn start_stack(label: &str) -> Stack {
     }
     let scheduler = spawn(
         Command::new(bins.join("rvisor-infra-scheduler"))
-            .args(["--listen", "127.0.0.1:0", "--lease-duration-ms", "600000"])
+            .args(["--listen", "127.0.0.1:0"])
+            .args(scheduler_args)
             .arg("--state-dir")
             .arg(path("sched"))
             .arg("--addr-file")
@@ -192,14 +208,14 @@ fn start_stack(label: &str) -> Stack {
             .arg("--journal-dir")
             .arg(path("journal"))
             .arg("--warden-bin")
-            .arg(write_warden_launcher(&tmp.0)),
+            .arg(write_warden_launcher(&tmp.0, warden_mode)),
     );
     Stack {
-        _worker: worker,
+        worker,
         _api: api,
         _scheduler: scheduler,
         api: api_addr,
-        _tmp: tmp,
+        tmp,
     }
 }
 
@@ -326,4 +342,44 @@ fn terminate_right_after_a_failing_create_ends_in_one_exit_record() {
         }
         assert_failed_exit_once(&wait_exited(&stack, &id));
     }
+}
+
+#[test]
+fn a_spawn_refused_for_an_unusable_spec_ends_in_an_exit_record() {
+    let stack = start_stack("refused");
+    let junk_spec = "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd";
+    let blobs = stack.tmp.0.join("blobs").join("i");
+    fs::create_dir_all(&blobs).unwrap();
+    fs::write(blobs.join(junk_spec), b"junk").unwrap();
+    let (status, body) = create(
+        &stack,
+        &format!(r#"{{"wait_ready":true,"wait_timeout_ms":30000,"spec_digest":"{junk_spec}"}}"#),
+    );
+    assert_eq!(status, 502, "{body}");
+    assert!(body.contains("refused the spawn: InvalidSpec"), "{body}");
+    assert_failed_exit_once(&wait_exited(&stack, &job_id(&body)));
+}
+
+#[test]
+fn a_spawn_on_a_worker_that_departs_ends_in_an_exit_record() {
+    let mut stack = start_stack_with(
+        "departed",
+        "silent",
+        &["--lease-duration-ms", "3000", "--fence-margin-ms", "1000"],
+    );
+    let (status, body) = create(&stack, "{}");
+    assert!(status == 200 || status == 201, "{body}");
+    let id = job_id(&body);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let (_, body) = http(stack.api, "GET", &format!("/v1/sandboxes/{id}"), "");
+        if body.contains(r#""state":"placed""#) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{id} never placed: {body}");
+        thread::sleep(Duration::from_millis(20));
+    }
+    let _ = stack.worker.0.kill();
+    let _ = stack.worker.0.wait();
+    assert_failed_exit_once(&wait_exited(&stack, &id));
 }

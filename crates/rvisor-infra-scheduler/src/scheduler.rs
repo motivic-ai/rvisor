@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rvisor_infra_log::rpc::{CONTROL_FRAME_MAGIC, WorkerSummary};
 use rvisor_infra_log::{
@@ -20,12 +20,12 @@ use rvisor_infra_log::{
 };
 use rvisor_protocol::{
     AdmitDecision, Attempt, BlobId, CancelRequest, CancelResponse, CancelStatus, CreateMode,
-    DrainRequest, DrainResponse, ExitReport, FRAME_MAGIC, HostProbe, JobCreateRequest, JobId,
-    JobKind, JobLimits, JobRuntime, JoinResponse, LeaderTerm, LeaseTerm, PlacementEpoch,
-    PlacementRecord, ReadyOutcome, RefusalReason, RequestId, SPAWN_BARE_PROTOCOL_VERSION,
-    ShapeClassId, ShardId, SpawnAdmitReply, SpawnBatch, SpawnItem, SpawnMode, SpawnReadyEvent,
-    SpawnSource, TerminateRequest, TerminateResponse, WorkerId, WorkerMessage,
-    negotiate_protocol_version,
+    DrainRequest, DrainResponse, ExitReason, ExitRecord, ExitReport, FRAME_MAGIC, HostProbe,
+    JobCreateRequest, JobId, JobKind, JobLimits, JobRuntime, JoinResponse, LeaderTerm, LeaseTerm,
+    PlacementEpoch, PlacementRecord, RECORD_VERSION, ReadyOutcome, RefusalReason, RequestId,
+    SPAWN_BARE_PROTOCOL_VERSION, ShapeClassId, ShardId, SpawnAdmitReply, SpawnBatch, SpawnItem,
+    SpawnMode, SpawnReadyEvent, SpawnSource, TerminateRequest, TerminateResponse, WorkerId,
+    WorkerMessage, negotiate_protocol_version,
 };
 
 use crate::log_handle::{ExitAppendResult, LogHandle, PlacementAppendResult, RemoteLogHandle};
@@ -1401,6 +1401,8 @@ impl MembershipWorkerSink for SchedulerBridgeSink {
         }
         if removed && !self.shared.is_shutdown() {
             let _ = self.shared.log.unregister_worker(worker_id);
+            let shared = Arc::clone(&self.shared);
+            thread::spawn(move || finish_departed_placements(&shared, worker_id, lease_term));
         }
     }
 
@@ -2628,7 +2630,11 @@ fn handle_worker_connection(
     cleanup_worker_disconnect(&shared, worker_id, lease_term);
 }
 
-fn cleanup_worker_disconnect(shared: &SchedulerShared, worker_id: WorkerId, lease_term: LeaseTerm) {
+fn cleanup_worker_disconnect(
+    shared: &Arc<SchedulerShared>,
+    worker_id: WorkerId,
+    lease_term: LeaseTerm,
+) {
     let (removed, rpcs) = {
         let mut state = shared.lock_state();
         // Always fail pending RPCs bound to THIS `(worker_id, lease_term)` session,
@@ -2639,19 +2645,33 @@ fn cleanup_worker_disconnect(shared: &SchedulerShared, worker_id: WorkerId, leas
             .get(&worker_id)
             .is_some_and(|w| w.lease_term == lease_term)
         {
-            state.workers.remove(&worker_id);
             state.worker_table.remove(worker_id);
-            true
+            state.workers.remove(&worker_id).map(|w| w.lease_expires_at)
         } else {
-            false
+            None
         };
         (removed, rpcs)
     };
 
     rpcs.notify_all();
 
-    if removed && !shared.is_shutdown() {
+    if let Some(lease_expires_at) = removed
+        && !shared.is_shutdown()
+    {
         let _ = shared.log.unregister_worker(worker_id);
+        // A worker that rejoins before its lease lapses keeps its placements.
+        let shared = Arc::clone(shared);
+        thread::spawn(move || {
+            wait_until_deadline_or_stop(lease_expires_at, &shared.stop);
+            let rejoined = shared
+                .lock_state()
+                .workers
+                .get(&worker_id)
+                .is_some_and(|w| w.lease_term > lease_term);
+            if !rejoined && !shared.is_shutdown() {
+                finish_departed_placements(&shared, worker_id, lease_term);
+            }
+        });
     }
 }
 
@@ -2663,6 +2683,7 @@ fn handle_spawn_admit_reply(
 ) {
     let mut updated_summary: Option<WorkerSummary> = None;
     let mut stale_leader_ctx: Option<(LeaderTerm, u64)> = None;
+    let mut refused_for_good: Option<(ExitRecord, RefusalReason)> = None;
 
     {
         let mut state = shared.lock_state();
@@ -2686,6 +2707,21 @@ fn handle_spawn_admit_reply(
             AdmitDecision::Admitted => {
                 if let Some(active) = job.active_placement.as_mut() {
                     active.admitted = true;
+                }
+            }
+            // No worker will ever start it: the spec is unusable, or the request has expired.
+            AdmitDecision::Refused(reason)
+                if reason == RefusalReason::InvalidSpec
+                    || (reason == RefusalReason::Tombstoned
+                        && job.request.deadline_unix_ms <= unix_ms()) =>
+            {
+                if let Some(a) = job
+                    .active_placement
+                    .as_ref()
+                    .filter(|a| !a.admitted && !a.ready)
+                {
+                    refused_for_good =
+                        Some((placement_exit(reply.job_id, a, ExitReason::Failed), reason));
                 }
             }
             AdmitDecision::Refused(reason) => {
@@ -2757,6 +2793,12 @@ fn handle_spawn_admit_reply(
                 shared.commit_cv.notify_all();
             }
         }
+    }
+
+    if let Some((rec, reason)) = refused_for_good {
+        let msg = format!("worker {worker_id} refused the spawn: {reason:?}");
+        fail_placement(shared, rec, msg);
+        return;
     }
 
     if let Some((refused_leader_term, create_log_index)) = stale_leader_ctx {
@@ -2895,6 +2937,19 @@ fn handle_exit_report(
         return;
     }
 
+    if commit_exit(shared, rec) {
+        let ack = WorkerMessage::ExitAck {
+            job_id: rec.job_id,
+            attempt: rec.attempt,
+            epoch: rec.epoch,
+        };
+        let _ = outbound.enqueue(&ack, correlation_id);
+    }
+}
+
+/// Append `rec` to the log and stop tracking the job once its exit is recorded. Returns whether
+/// the worker may retire the exit from its outbox.
+fn commit_exit(shared: &SchedulerShared, rec: ExitRecord) -> bool {
     let leader_term = shared.lock_state().leader_term;
 
     let (should_ack, updated_summary) = match shared.log.append_exit(leader_term, rec) {
@@ -3012,14 +3067,77 @@ fn handle_exit_report(
     {
         let _ = shared.log.register_worker(summary);
     }
+    should_ack
+}
 
-    if should_ack {
-        let ack = WorkerMessage::ExitAck {
-            job_id: rec.job_id,
-            attempt: rec.attempt,
-            epoch: rec.epoch,
-        };
-        let _ = outbound.enqueue(&ack, correlation_id);
+/// Finish a placement that will never start: record why in its ready report, then its exit.
+fn fail_placement(shared: &SchedulerShared, rec: ExitRecord, message: String) {
+    let report = ReadyReport {
+        job_id: rec.job_id,
+        attempt: rec.attempt,
+        epoch: rec.epoch,
+        ready: false,
+        control_endpoint: String::new(),
+        error_code: rec.exit_code,
+        error_message: message,
+    };
+    let _ = shared.log.report_ready(report);
+    commit_exit(shared, rec);
+}
+
+fn placement_exit(job_id: JobId, a: &ActivePlacement, reason: ExitReason) -> ExitRecord {
+    ExitRecord {
+        record_version: RECORD_VERSION,
+        job_id,
+        reason,
+        worker_id: a.worker_id,
+        epoch: a.epoch,
+        attempt: a.attempt,
+        exit_code: -1,
+        exited_at_unix_ms: unix_ms(),
+    }
+}
+
+fn unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+/// End every placement still on `worker_id` at or before `lease_term`, whose lease has lapsed
+/// so it has fenced itself: `Killed` once running, `Failed` before.
+fn finish_departed_placements(
+    shared: &SchedulerShared,
+    worker_id: WorkerId,
+    lease_term: LeaseTerm,
+) {
+    let exits: Vec<ExitRecord> = {
+        let state = shared.lock_state();
+        state
+            .jobs
+            .iter()
+            .filter_map(|(&job_id, job)| {
+                let a = job.active_placement.as_ref()?;
+                (a.worker_id == worker_id && a.lease_term <= lease_term && !a.committing).then(
+                    || {
+                        let reason = if a.ready {
+                            ExitReason::Killed
+                        } else {
+                            ExitReason::Failed
+                        };
+                        placement_exit(job_id, a, reason)
+                    },
+                )
+            })
+            .collect()
+    };
+    for rec in exits {
+        if rec.reason == ExitReason::Killed {
+            commit_exit(shared, rec);
+        } else {
+            let msg = format!("worker {worker_id} departed before the spawn finished");
+            fail_placement(shared, rec, msg);
+        }
     }
 }
 
