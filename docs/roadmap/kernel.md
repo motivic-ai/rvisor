@@ -30,15 +30,15 @@ Baseline `origin/main` at handover: `12ef452`. Second lead started at `2a9273a`;
 Kept current by the second kernel lead. Each line: PR, branch (same-name worktree beside this one), state.
 
 - **PR #312** `kernel-proc-model`: M2 process model (clone/clone3/fork/vfork/execve/wait4/waitid, `process.rs` `Kernel`/`TaskSpawner`/`VcpuRegistry`, one host thread + vCPU per task in `crates/rvisor-warden/src/tasks.rs`, execve through the F5 loader). Static musl busybox `sh -c 'sleep 1; echo ok'` passes through the warden (M2 first acceptance). Review CHANGES REQUESTED (exec-zap vs SIGKILL, multi-address-space snapshot, kill_all race); all fixed locally, final push after #290's merge. Live snapshot refuses sandboxes with more than one task until M3.
-- **PR #281** `kernel-sys-files`: M2 file/VFS syscalls. Re-review PASS; needs a main merge (conflicts with #290) and un-ignoring the glibc dynamic-hello test.
 - **PR #299** `kernel-warden-vfs`: per-sandbox VFS (`crates/rvisor-warden/src/fs_mount.rs`): `RootSource::{Empty, HostDir, Image(Arc<dyn ExtentImageSource>)}` root seam (issue 221), `/dev` `/proc` `/sys` `/sys/fs/cgroup` `/tmp` `/run/rvisor`, console stdio, `--platform`. Stacked on #312; pushed after it merges. Costs +1.6 to +2.1 ms start-up and ~+3 MiB host PSS (same-session alternated runs on a loaded host).
 - **Branch `kernel-table-lazy-alloc`** (with a `[contract]` PR for `Host::alloc_region_zero_filled`): lazy zero-fill of new table chunks, VFS table memory 1848 -> 1216 KiB per sandbox, start-up unchanged (`cargo bench -p rvisor-kernel-table --bench table_setup`).
 - **PR #332** `kernel-mm-fault-followup`: committed capture-cost measurement settling fault-around 16/512 against eager; discard of zero-folded pages after capture. Review CHANGES REQUESTED (discard could wipe a live `pwrite` to a clean private file page); fix: anonymous-private pages only.
 - **PR #307** `[contract]` arm64 `sigaltstack` boundary in `rvisor-kernel-arch`; orchestrator merges.
 - **PR #265** (network swath) attaches `NetSubsystem`, `/proc/net` and the switch NIC to the warden; being rebased onto #299 so only one VFS builder exists. Kernel reviews and merges it, then network PR 334.
+- **Branches `kernel-conform-fs`, `kernel-conform-proc`, `kernel-tmpfs-content`**: conformance fixes from the triage (step 2).
 - **PR #313** `kernel-lead-2`: this roadmap + native arm64 benchmark records.
 
-Merged this stretch: #215, #217 (step 1), #236 (storage's `--snapshot-roundtrip`), #254 (arm64 warden defaults to `SeccompTrapPlatform`), #280 (anonymous fault-around: page fault ~26 -> ~4 us/page on systrap), #283 (deterministic teardown accounting), #294 (F5 dynamic ELF loader + vDSO stand-in), #237 (snapshot hardening, issue 302 fix), #290 (futex, signals, identity, system queries).
+Merged this stretch: #215, #217 (step 1), #236 (storage's `--snapshot-roundtrip`), #254 (arm64 warden defaults to `SeccompTrapPlatform`), #280 (anonymous fault-around: page fault ~26 -> ~4 us/page on systrap), #283 (deterministic teardown accounting), #294 (F5 dynamic ELF loader + vDSO stand-in), #237 (snapshot hardening, issue 302 fix), #290 (futex, signals, identity, system queries), #281 (file/VFS syscalls), #233 (storage's runsc checkpoint/restore cells).
 
 ---
 
@@ -51,9 +51,9 @@ Ordered by what gets a real guest workload measured against `runsc` soonest.
    - Size: small (merge work and CI time; CI queue depth is the constraint, issue 314).
 
 2. **gVisor conformance tier 0 -> 1 -> 2 in three columns (issue 6).**
-   - Tier 0 was 0/9 under rvisor at `59670cb` because gtest init needs `getcwd`; with #281 + #299 it should run.
+   - Measured on a local integration of #312 + #299 + #281 (tree `e23b19c`, x86-64 WSL2, systrap), harness as is: tier 0 native 200/201, runsc 200/201, rvisor 69/105 subtests (4/9 binaries); tier 1 native 373/410, runsc 400/410, rvisor 90/416 (0/11). Per case with the runner's guest-environment bugs worked around (issue 371, devex): rvisor passes 138 of 201 native-passing tier-0 cases and 300 of 521 tier-1 cases. Kernel causes, largest first: FIFOs/`mknodat` (49), TmpFs not `FileContent`-backed (45), `execveat` (19), `capget` (14 + 22 root-only), `/proc/<pid>/fd` links + `fdinfo` (14), `#!` scripts (11), CPU-time clocks (9), `statx` mount root (8), wait flags (8), `RENAME_EXCHANGE` (6), then small ones. Fix agents: `kernel-conform-fs`, `kernel-conform-proc`, `kernel-tmpfs-content`; exec-side causes (`execveat`, `#!`, `CLONE_SETTLS` non-canonical EPERM, wait flags, mmap flags, `RLIMIT_DATA`) follow #312.
    - Crates/files: one file per missing syscall under `crates/rvisor-kernel-sys/src/sys/`; record pass matrices in `crates/rvisor-conformance` per its README.
-   - Done when: `cargo build --release --bin rvisor-warden && timeout 900 cargo xtask conform run --preset g1-adjacent --runners native,runsc,rvisor --warden-bin target/release/rvisor-warden` reports a pass rate per column, then `--preset vfs-proc`, then `--preset threads-readiness-pty`. Fan out one agent per failing test binary.
+   - Done when: `cargo build --release --bin rvisor-warden && timeout 900 cargo xtask conform run --preset g1-adjacent --compare-runners native,runsc,rvisor --warden-bin target/release/rvisor-warden` reports a pass rate per column, then `--preset vfs-proc`, then `--preset threads-readiness-pty`. Fan out one agent per failing test binary.
    - Size: medium per tier.
 
 3. **Real-workload rows in the end-to-end scoreboard (with devex).** Busybox shell start-up (`sh -c true`), a fork+exec loop, a file-heavy loop (`tar` of a tree in `/tmp`), and a dynamic glibc binary, each native | runsc | rvisor in one run. Needs a `[to:devex]` issue for the `rvisor-bench` rows; the kernel side supplies the fixtures (`cargo xtask busybox`).
