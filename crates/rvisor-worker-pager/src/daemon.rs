@@ -3,9 +3,10 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::fs::{self, OpenOptions};
+use std::fs::{self, OpenOptions, Permissions};
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::os::fd::{AsFd, OwnedFd};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -150,6 +151,36 @@ impl DaemonShared {
             rec.record(blob_id, offset, len);
         }
     }
+
+    fn register_sandbox(&self, reg: SandboxRegistration) -> Result<(), PagerError> {
+        self.external.register_sandbox_grants(&reg)?;
+        self.sandboxes
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(reg.job_id, reg);
+        Ok(())
+    }
+
+    fn unregister_sandbox(&self, job_id: JobId) {
+        self.sandboxes
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&job_id);
+        self.recorders
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&job_id);
+        if let Some(relay) = self
+            .relay
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            relay.revoke_sandbox(job_id);
+        }
+        self.peers.release_for_job(job_id);
+        self.cache.release_all_pins(job_id);
+    }
 }
 
 /// Multi-session per-machine pager daemon serving shared sparse blob cache, external bucket
@@ -259,30 +290,13 @@ impl PagerDaemon {
     ///
     /// Called by `rvisor-worker` at spawn time (and again after a pager restart).
     pub fn register_sandbox(&self, reg: SandboxRegistration) -> Result<(), PagerError> {
-        self.shared.external.register_sandbox_grants(&reg)?;
-        self.shared
-            .sandboxes
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(reg.job_id, reg);
-        Ok(())
+        self.shared.register_sandbox(reg)
     }
 
-    /// Unregister `job_id`, releasing all held blob pins and uncached peer transfers owned by
-    /// that sandbox.
+    /// Unregister `job_id`, releasing all held blob pins, volume session bindings, and uncached
+    /// peer transfers owned by that sandbox.
     pub fn unregister_sandbox(&self, job_id: JobId) {
-        self.shared
-            .sandboxes
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&job_id);
-        self.shared
-            .recorders
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&job_id);
-        self.shared.peers.release_for_job(job_id);
-        self.shared.cache.release_all_pins(job_id);
+        self.shared.unregister_sandbox(job_id);
     }
 
     /// Begin recording unique `(BlobId, offset, len)` faults resolved by `job_id`.
@@ -316,6 +330,16 @@ impl PagerDaemon {
     /// Bind a Unix domain socket at `socket_path` and spawn a background listener accepting
     /// `RingPair` connections from registered sandboxes.
     pub fn bind_unix(&self, socket_path: impl AsRef<Path>) -> Result<PathBuf, PagerError> {
+        let mut path_slot = self
+            .listener_socket_path
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if path_slot.is_some() {
+            return Err(PagerError::InvalidConfig(
+                "pager Unix listener is already bound".into(),
+            ));
+        }
+
         let path = socket_path.as_ref().to_path_buf();
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
@@ -329,10 +353,8 @@ impl PagerDaemon {
         }
 
         let listener = UnixListener::bind(&path)?;
-        *self
-            .listener_socket_path
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(path.clone());
+        *path_slot = Some(path.clone());
+        drop(path_slot);
 
         let shared = Arc::clone(&self.shared);
         let sessions = Arc::clone(&self.session_threads);
@@ -348,12 +370,22 @@ impl PagerDaemon {
         Ok(path)
     }
 
-    /// Bind a worker-only admin Unix domain socket at `socket_path` allowing an external
-    /// `rvisor-worker` process to register and unregister sandboxes (with tenant ID, placement
-    /// epoch, and volume allowlist) over [`PagerAdminClient`].
+    /// Bind a worker-only admin Unix domain socket at `socket_path` (permissions `0o600`)
+    /// allowing an external `rvisor-worker` process to register and unregister sandboxes (with
+    /// tenant ID, placement epoch, and volume allowlist) over [`PagerAdminClient`].
     ///
     /// Never expose this socket inside a sandbox jail.
     pub fn bind_admin_unix(&self, socket_path: impl AsRef<Path>) -> Result<PathBuf, PagerError> {
+        let mut path_slot = self
+            .admin_socket_path
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if path_slot.is_some() {
+            return Err(PagerError::InvalidConfig(
+                "pager admin Unix listener is already bound".into(),
+            ));
+        }
+
         let path = socket_path.as_ref().to_path_buf();
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
@@ -367,10 +399,9 @@ impl PagerDaemon {
         }
 
         let listener = UnixListener::bind(&path)?;
-        *self
-            .admin_socket_path
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(path.clone());
+        fs::set_permissions(&path, Permissions::from_mode(0o600))?;
+        *path_slot = Some(path.clone());
+        drop(path_slot);
 
         let shared = Arc::clone(&self.shared);
         let handle = thread::Builder::new()
@@ -1073,6 +1104,18 @@ pub fn run_pager_main(args: &[String]) -> Result<(), PagerError> {
     let cache_dir = cache_dir.ok_or_else(|| {
         PagerError::InvalidConfig("missing required --cache-dir <PATH> argument".into())
     })?;
+    if socket_path.is_none()
+        && let Some(addr_path) = &addr_file
+    {
+        return Err(PagerError::InvalidConfig(format!(
+            "--addr-file {} requires --socket <PATH>",
+            addr_path.display()
+        )));
+    }
+    let volume_backend = match volume_addr {
+        Some(vol_spec) => Some(Arc::new(SocketVolumeRelayBackend::parse(&vol_spec)?)),
+        None => None,
+    };
 
     let store: Arc<dyn PagerBlobStore> = match (store_dir, s3_endpoint, s3_bucket) {
         (Some(dir), Some(ep), Some(bucket)) => {
@@ -1105,9 +1148,8 @@ pub fn run_pager_main(args: &[String]) -> Result<(), PagerError> {
     cfg.freshness_window_f_ms = freshness_window_f_ms;
 
     let daemon = PagerDaemon::new(cfg, store)?;
-    if let Some(vol_spec) = volume_addr {
-        let backend = SocketVolumeRelayBackend::parse(&vol_spec)?;
-        daemon.set_volume_relay(Arc::new(backend));
+    if let Some(backend) = volume_backend {
+        daemon.set_volume_relay(backend);
     }
     if let Some(admin_sock) = admin_socket_path {
         daemon.bind_admin_unix(admin_sock)?;
@@ -1119,11 +1161,6 @@ pub fn run_pager_main(args: &[String]) -> Result<(), PagerError> {
         }
         println!("listening={}", bound.display());
         let _ = std::io::stdout().flush();
-    } else if let Some(addr_path) = &addr_file {
-        return Err(PagerError::InvalidConfig(format!(
-            "--addr-file {} requires --socket <PATH>",
-            addr_path.display()
-        )));
     }
 
     if let Some(ms) = exit_after_ms {
@@ -1161,7 +1198,7 @@ fn write_addr_file(path: &Path, value: &str) -> Result<(), PagerError> {
     }
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     let pid = std::process::id();
-    let tmp = loop {
+    let (mut file, tmp) = loop {
         let n = SEQ.fetch_add(1, Ordering::Relaxed);
         let candidate = dir.join(format!(".pager-addr.tmp-{pid}-{n}"));
         match OpenOptions::new()
@@ -1169,30 +1206,51 @@ fn write_addr_file(path: &Path, value: &str) -> Result<(), PagerError> {
             .create_new(true)
             .open(&candidate)
         {
-            Ok(mut f) => {
-                writeln!(f, "{value}")?;
-                f.sync_all()?;
-                break candidate;
-            }
+            Ok(f) => break (f, candidate),
             Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(PagerError::Io(e)),
         }
     };
-    fs::rename(&tmp, path)?;
-    Ok(())
+    let write_res = (|| -> Result<(), PagerError> {
+        writeln!(file, "{value}")?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp, path)?;
+        Ok(())
+    })();
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    write_res
 }
 
+const ADMIN_IDLE_POLL: Duration = Duration::from_millis(50);
 const ADMIN_IO_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_ADMIN_LINE_BYTES: usize = 16 * 1024;
+const MAX_CONCURRENT_ADMIN_CLIENTS: usize = 32;
 
 fn accept_admin_loop(listener: UnixListener, shared: Arc<DaemonShared>) {
+    let mut workers: Vec<JoinHandle<()>> = Vec::new();
     while !shared.shutdown.load(Ordering::Acquire) {
+        workers.retain(|h| !h.is_finished());
         match listener.accept() {
             Ok((stream, _)) => {
                 if shared.shutdown.load(Ordering::Acquire) {
                     break;
                 }
-                handle_admin_connection(stream, &shared);
+                if workers.len() >= MAX_CONCURRENT_ADMIN_CLIENTS {
+                    let mut s = stream;
+                    let _ = writeln!(s, "ERR too many concurrent admin clients");
+                    let _ = s.flush();
+                    continue;
+                }
+                let shared_conn = Arc::clone(&shared);
+                if let Ok(h) = thread::Builder::new()
+                    .name("pager-admin-conn".into())
+                    .spawn(move || handle_admin_connection(stream, &shared_conn))
+                {
+                    workers.push(h);
+                }
             }
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
             Err(_) => {
@@ -1203,27 +1261,111 @@ fn accept_admin_loop(listener: UnixListener, shared: Arc<DaemonShared>) {
             }
         }
     }
+    for h in workers {
+        let _ = h.join();
+    }
 }
 
-fn handle_admin_connection(stream: UnixStream, shared: &DaemonShared) {
-    let _ = stream.set_read_timeout(Some(ADMIN_IO_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(ADMIN_IO_TIMEOUT));
-    let Ok(mut writer) = stream.try_clone() else {
-        return;
-    };
-    let mut reader = BufReader::new(stream.take(MAX_ADMIN_LINE_BYTES as u64));
-    let mut line = String::new();
-    while !shared.shutdown.load(Ordering::Acquire) {
-        line.clear();
-        reader.get_mut().set_limit(MAX_ADMIN_LINE_BYTES as u64);
-        match reader.read_line(&mut line) {
-            Ok(0) | Err(_) => break,
+enum AdminLineRead {
+    Line(String),
+    Eof,
+    TooLong,
+    Error,
+}
+
+fn read_bounded_admin_line(stream: &mut UnixStream, shared: &DaemonShared) -> AdminLineRead {
+    let mut buf = Vec::with_capacity(128);
+
+    // Wait for the first byte with short poll intervals so persistent idle clients stay
+    // connected indefinitely and `PagerDaemon::shutdown()` wakes and joins promptly.
+    let mut first = [0u8; 1];
+    loop {
+        if shared.shutdown.load(Ordering::Acquire) {
+            return AdminLineRead::Eof;
+        }
+        let _ = stream.set_read_timeout(Some(ADMIN_IDLE_POLL));
+        match stream.read(&mut first) {
+            Ok(0) => return AdminLineRead::Eof,
             Ok(_) => {
-                let resp = dispatch_admin_line(line.trim(), shared);
-                if writeln!(writer, "{resp}").is_err() || writer.flush().is_err() {
+                if first[0] == b'\n' {
+                    return AdminLineRead::Line(String::new());
+                }
+                buf.push(first[0]);
+                break;
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+                ) =>
+            {
+                continue;
+            }
+            Err(_) => return AdminLineRead::Error,
+        }
+    }
+
+    // Once a line has begun, require its terminating `\n` within `ADMIN_IO_TIMEOUT` and
+    // strictly within `MAX_ADMIN_LINE_BYTES` (never execute partial-EOF or truncated lines).
+    let deadline = Instant::now() + ADMIN_IO_TIMEOUT;
+    let mut byte = [0u8; 1];
+    loop {
+        if shared.shutdown.load(Ordering::Acquire) {
+            return AdminLineRead::Eof;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return AdminLineRead::Error;
+        }
+        let step = (deadline - now).min(ADMIN_IDLE_POLL);
+        let _ = stream.set_read_timeout(Some(step));
+        match stream.read(&mut byte) {
+            Ok(0) => {
+                // Premature EOF before `\n`: discard incomplete line to prevent executing
+                // a truncated command against the wrong job/volume.
+                return AdminLineRead::Eof;
+            }
+            Ok(_) => {
+                if byte[0] == b'\n' {
+                    return match String::from_utf8(buf) {
+                        Ok(s) => AdminLineRead::Line(s),
+                        Err(_) => AdminLineRead::Error,
+                    };
+                }
+                if buf.len() >= MAX_ADMIN_LINE_BYTES {
+                    return AdminLineRead::TooLong;
+                }
+                buf.push(byte[0]);
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+                ) =>
+            {
+                continue;
+            }
+            Err(_) => return AdminLineRead::Error,
+        }
+    }
+}
+
+fn handle_admin_connection(mut stream: UnixStream, shared: &DaemonShared) {
+    let _ = stream.set_write_timeout(Some(ADMIN_IO_TIMEOUT));
+    while !shared.shutdown.load(Ordering::Acquire) {
+        match read_bounded_admin_line(&mut stream, shared) {
+            AdminLineRead::Line(raw) => {
+                let resp = dispatch_admin_line(raw.trim(), shared);
+                if writeln!(stream, "{resp}").is_err() || stream.flush().is_err() {
                     break;
                 }
             }
+            AdminLineRead::TooLong => {
+                let _ = writeln!(stream, "ERR line exceeds max {MAX_ADMIN_LINE_BYTES} bytes");
+                let _ = stream.flush();
+                break;
+            }
+            AdminLineRead::Eof | AdminLineRead::Error => break,
         }
     }
 }
@@ -1259,36 +1401,19 @@ fn dispatch_admin_line(line: &str, shared: &DaemonShared) -> String {
                 PlacementEpoch(epoch),
             )
             .with_volume_allowlist(volumes);
-            if let Err(err) = shared.external.register_sandbox_grants(&reg) {
+            if let Err(err) = shared.register_sandbox(reg) {
                 return format!("ERR {err}");
             }
-            shared
-                .sandboxes
-                .write()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(reg.job_id, reg);
             "OK".to_owned()
         }
         ["UNREGISTER", shard_s, seq_s] => {
             let (Ok(shard), Ok(seq)) = (shard_s.parse::<u16>(), seq_s.parse::<u64>()) else {
                 return "ERR invalid numeric argument in UNREGISTER".to_owned();
             };
-            let job_id = JobId {
+            shared.unregister_sandbox(JobId {
                 shard,
                 sequence: seq,
-            };
-            shared
-                .sandboxes
-                .write()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&job_id);
-            shared
-                .recorders
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&job_id);
-            shared.peers.release_for_job(job_id);
-            shared.cache.release_all_pins(job_id);
+            });
             "OK".to_owned()
         }
         _ => format!("ERR unknown admin command: {line:?}"),

@@ -14,7 +14,6 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use rvisor_blob::{BlobClass, BlobId, LocalDirStore};
 use rvisor_infra_volume::{
@@ -128,7 +127,7 @@ fn warden_volume_mount_through_pager_relay_to_real_volume_process() {
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::inherit())
         .spawn()
         .expect("spawn rvisor-infra-volume");
 
@@ -253,6 +252,42 @@ fn warden_volume_mount_through_pager_relay_to_real_volume_process() {
     assert_eq!(read_back, data);
     mount2.close(handle2).unwrap();
 
+    // 5. Security regression: Sandbox 2 attempting to use Sandbox 1's live `session_id` or call
+    //    admin `CreateVolume` through the pager relay MUST be rejected with Unauthorized!
+    let sid1 = mount1.session_info().session_id;
+    let hijack_frame =
+        rvisor_warden_volume::VolumeMessage::Request(rvisor_warden_volume::VolumeRequestEnvelope {
+            session_id: sid1,
+            seq: 999,
+            request: rvisor_warden_volume::VolumeRequest::Unlink {
+                parent: ROOT_INODE,
+                name: "hello.txt".into(),
+                is_dir: false,
+            },
+        })
+        .encode_frame(777)
+        .unwrap();
+    let mut c2 = client2.lock().unwrap_or_else(|e| e.into_inner());
+    assert!(matches!(
+        c2.volume_relay_call(volume_id, 999, &hijack_frame),
+        Err(rvisor_worker_pager::PagerError::Unauthorized(_))
+    ));
+    let admin_create_frame = rvisor_infra_volume::VolumeMessage::Request(VolumeRequestEnvelope {
+        session_id: 0,
+        seq: 1000,
+        request: VolumeRequest::CreateVolume {
+            volume_id: 9999,
+            config: VolumeConfig::default(),
+        },
+    })
+    .encode_frame(778)
+    .unwrap();
+    assert!(matches!(
+        c2.volume_relay_call(volume_id, 1000, &admin_create_frame),
+        Err(rvisor_worker_pager::PagerError::Unauthorized(_))
+    ));
+    drop(c2);
+
     pager.shutdown();
 }
 
@@ -329,7 +364,4 @@ fn volume_log_default_advance_term_and_not_leader_wire_mapping() {
     });
     assert!(client_err.is_not_leader());
     assert_eq!(client_err.to_wire_error().code, wire_code::NOT_LEADER);
-
-    // Ensure Duration import stays clean if unused on fast machines.
-    let _ = Duration::from_millis(1);
 }

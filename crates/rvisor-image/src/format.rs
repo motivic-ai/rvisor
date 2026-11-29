@@ -196,8 +196,8 @@ impl ImageInode {
         self.kind.mode_type_bits() | (self.mode & MODE_PERM_MASK)
     }
 
-    /// Encode `(rdev_major, rdev_minor)` into the Linux 64-bit `stat::st_rdev` format
-    /// (matching glibc `makedev` / kernel `new_encode_dev`).
+    /// Encode `(rdev_major, rdev_minor)` into the Linux userspace 64-bit `stat::st_rdev` format
+    /// (matching glibc/musl `makedev` and `ingest::decode_rdev`).
     pub const fn linux_rdev(&self) -> u64 {
         let maj = self.rdev_major as u64;
         let min = self.rdev_minor as u64;

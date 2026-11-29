@@ -257,7 +257,7 @@ fn real_registry_binary_stays_alive_on_null_stdin_and_queries_log_addr() {
         env: vec![],
     };
     let (spec_id, _) = store.put_cold_boot_spec(&spec).unwrap();
-    let (orphan_id, _) = store.put_data(b"orphan-to-reclaim").unwrap();
+    let (orphan_id, orphan_meta) = store.put_data(b"orphan-to-reclaim").unwrap();
 
     // Start a real rvisor-infra-log server with one live job referencing spec_id.
     let term = LeaderTerm(1);
@@ -270,8 +270,19 @@ fn real_registry_binary_stays_alive_on_null_stdin_and_queries_log_addr() {
         .unwrap()
         .expect("append_create");
 
-    // Wait briefly so blobs age past the 50 ms grace period in this process test.
-    thread::sleep(Duration::from_millis(80));
+    // Wait deterministically until wall clock strictly exceeds orphan_meta.last_written_unix_ms
+    // + grace (50 ms) + margin (50 ms), avoiding races with coarse filesystem mtime ticks.
+    let target_unix_ms = orphan_meta.last_written_unix_ms.saturating_add(100);
+    loop {
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        if now_ms > target_unix_ms {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
 
     // Spawn the REAL rvisor-infra-registry binary with Stdio::null() stdin (matching local.rs).
     let bin = env!("CARGO_BIN_EXE_rvisor-infra-registry");
@@ -298,7 +309,7 @@ fn real_registry_binary_stays_alive_on_null_stdin_and_queries_log_addr() {
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::inherit())
         .spawn()
         .expect("spawn rvisor-infra-registry");
 

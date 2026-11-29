@@ -593,11 +593,24 @@ impl RingVolumePeer {
 /// This keeps `rvisor-warden-volume` free of any direct dependency on `rvisor-worker-pager` while
 /// allowing sandboxes to tunnel volume RPCs through their existing pager shared-memory ring
 /// even under deny-all guest network egress policies.
+///
+/// Because pager volume relay calls are synchronous request/reply RPCs, [`VolumeTransport::drain_recalls`]
+/// is a no-op on this transport; callers should poll recalls via
+/// [`crate::SharedVolumeMount::poll_and_handle_recalls`] (`PollRecalls`).
 pub struct RelayVolumeTransport<F> {
     volume_id: u64,
     forward: F,
     next_corr_id: AtomicU64,
     proto_version: AtomicU16,
+}
+
+impl<F> std::fmt::Debug for RelayVolumeTransport<F> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RelayVolumeTransport")
+            .field("volume_id", &self.volume_id)
+            .field("proto_version", &self.proto_version.load(Ordering::Acquire))
+            .finish_non_exhaustive()
+    }
 }
 
 impl<F> RelayVolumeTransport<F>

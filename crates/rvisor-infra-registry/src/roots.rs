@@ -237,12 +237,12 @@ impl VolumeRootSource for InMemoryVolumeRootSource {
 fn collect_live_job_root_blobs(entries: &[LiveJobRoot], out: &mut Vec<BlobId>) {
     for entry in entries {
         if let Some(id) = entry.manifest_blob
-            && !id.is_zero()
+            && id.digest != [0u8; 32]
         {
             out.push(id);
         }
         if let Some(id) = entry.spec_blob
-            && !id.is_zero()
+            && id.digest != [0u8; 32]
         {
             out.push(id);
         }
@@ -366,6 +366,12 @@ impl LogClientLiveRootSource {
 
 impl LiveRootSource for LogClientLiveRootSource {
     fn live_job_roots(&self) -> Result<Vec<BlobId>, RegistryError> {
+        if self.shards.is_empty() {
+            return Err(RegistryError::RootSource {
+                source: "live_jobs",
+                message: "LogClientLiveRootSource configured with zero log shards".into(),
+            });
+        }
         let mut out = Vec::new();
         for slot in &self.shards {
             let entries = self.query_shard(slot)?;

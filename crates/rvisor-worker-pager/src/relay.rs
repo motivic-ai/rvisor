@@ -2,31 +2,54 @@
 //!
 //! Volume RPC calls from a sandbox travel over the sandbox's pager ring instead of the guest
 //! network stack (so deny-all egress policies never sever volume access). The pager verifies
-//! `volume_id` against the sandbox's worker-registered `volume_allowlist` and stamps the
-//! authoritative `(job_id, tenant_id, placement_epoch)` from [`SandboxRegistration`] before
-//! forwarding to the pluggable [`VolumeRelayBackend`].
+//! `volume_id` against the sandbox's worker-registered `volume_allowlist`, validates every
+//! outbound `RVVM` request frame against the authoritative `(job_id, tenant_id, placement_epoch,
+//! volume_id, seq)` identity and per-sandbox `session_id` ownership table, and forwards only
+//! authorized frames to `rvisor-infra-volume`.
 
+use std::collections::HashMap;
 use std::fmt;
-use std::io::{self, Read, Write};
-use std::net::TcpStream;
+use std::io::{self, ErrorKind, Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use rvisor_protocol::{JobId, PlacementEpoch, TenantId};
 
 use crate::error::PagerError;
 use crate::external::SandboxRegistration;
+use crate::proto::MAX_VOLUME_RELAY_PAYLOAD;
 
 /// Fixed 4-byte wire frame magic for `rvisor-infra-volume` RPCs (`"RVVM"`).
 const VOLUME_FRAME_MAGIC: [u8; 4] = *b"RVVM";
 
+/// Supported `RVVM` wire protocol version range.
+const MIN_VOLUME_PROTO_VERSION: u16 = 1;
+const MAX_VOLUME_PROTO_VERSION: u16 = 1;
+
 /// Fixed 20-byte `VolumeFrameHeader` size (`magic(4) + version(2) + msg_type(2) + len(4) + corr(8)`).
 const VOLUME_FRAME_HEADER_LEN: usize = 20;
 
-/// Maximum permitted `RVVM` frame payload length (16 MiB, matching `rvisor-infra-volume`).
-const MAX_VOLUME_FRAME_LEN: usize = 16 * 1024 * 1024;
+/// Top-level `VolumeMessage` frame kinds.
+const MSG_HELLO: u16 = 1;
+const MSG_REQUEST: u16 = 3;
+const MSG_RESPONSE: u16 = 4;
+
+/// `VolumeRequest` wire discriminants (from `rvisor-infra-volume::proto`).
+const REQ_OPEN_SESSION: u16 = 3;
+const REQ_LOOKUP: u16 = 4;
+const REQ_REPORT_RECALL_PROGRESS: u16 = 21;
+const REQ_ANNOUNCE_PAUSE: u16 = 22;
+const REQ_POLL_RECALLS: u16 = 28;
+const REQ_CHECK_WRITABLE_SHARED_MMAP: u16 = 29;
+
+/// `VolumeResponse::SessionOpened` wire discriminant.
+const RESP_SESSION_OPENED: u16 = 4;
+
+/// Maximum idle connections retained in the relay connection pool.
+const MAX_POOLED_CONNS: usize = 16;
 
 const RELAY_IO_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -42,6 +65,9 @@ pub trait VolumeRelayBackend: Send + Sync {
         seq: u64,
         payload: &[u8],
     ) -> Result<Vec<u8>, PagerError>;
+
+    /// Revoke any cached volume session bindings owned by `job_id` when the sandbox unregisters.
+    fn revoke_sandbox(&self, _job_id: JobId) {}
 }
 
 /// Authorizing wrapper around a [`VolumeRelayBackend`].
@@ -85,6 +111,11 @@ impl VolumeRelay {
             payload,
         )
     }
+
+    /// Notify the backend that `job_id` has been unregistered so any session bindings are dropped.
+    pub fn revoke_sandbox(&self, job_id: JobId) {
+        self.backend.revoke_sandbox(job_id);
+    }
 }
 
 /// Target endpoint for [`SocketVolumeRelayBackend`] pointing at a running `rvisor-infra-volume`
@@ -106,9 +137,19 @@ impl VolumeRelayEndpoint {
             ));
         }
         if let Some(path) = trimmed.strip_prefix("unix://") {
+            if path.is_empty() {
+                return Err(PagerError::InvalidConfig(
+                    "--volume-addr unix:// endpoint requires a non-empty socket path".into(),
+                ));
+            }
             return Ok(Self::Unix(PathBuf::from(path)));
         }
         if let Some(path) = trimmed.strip_prefix("unix:") {
+            if path.is_empty() {
+                return Err(PagerError::InvalidConfig(
+                    "--volume-addr unix: endpoint requires a non-empty socket path".into(),
+                ));
+            }
             return Ok(Self::Unix(PathBuf::from(path)));
         }
         if trimmed.starts_with('/') || trimmed.starts_with("./") {
@@ -127,11 +168,28 @@ impl RelayStream {
     fn connect(endpoint: &VolumeRelayEndpoint, timeout: Duration) -> io::Result<Self> {
         match endpoint {
             VolumeRelayEndpoint::Tcp(addr) => {
-                let s = TcpStream::connect(addr)?;
-                let _ = s.set_nodelay(true);
-                let _ = s.set_read_timeout(Some(timeout));
-                let _ = s.set_write_timeout(Some(timeout));
-                Ok(Self::Tcp(s))
+                let mut last_err = None;
+                let mut addrs = addr.to_socket_addrs()?;
+                let stream = loop {
+                    match addrs.next() {
+                        Some(sa) => match TcpStream::connect_timeout(&sa, timeout) {
+                            Ok(s) => break s,
+                            Err(e) => last_err = Some(e),
+                        },
+                        None => {
+                            return Err(last_err.unwrap_or_else(|| {
+                                io::Error::new(
+                                    ErrorKind::AddrNotAvailable,
+                                    format!("failed to resolve volume endpoint {addr:?}"),
+                                )
+                            }));
+                        }
+                    }
+                };
+                let _ = stream.set_nodelay(true);
+                let _ = stream.set_read_timeout(Some(timeout));
+                let _ = stream.set_write_timeout(Some(timeout));
+                Ok(Self::Tcp(stream))
             }
             VolumeRelayEndpoint::Unix(path) => {
                 let s = UnixStream::connect(path)?;
@@ -168,12 +226,95 @@ impl Write for RelayStream {
     }
 }
 
-/// [`VolumeRelayBackend`] that forwards authorized `RVVM`-framed volume RPC payloads directly
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum InspectedFrame {
+    Hello,
+    OpenSession,
+    AnnouncePause,
+    PollRecalls,
+    SessionOp { seq: u64 },
+}
+
+impl InspectedFrame {
+    /// Whether this frame can be safely resent on a fresh connection if a previously pooled
+    /// socket fails during a round-trip (`Hello`, `AnnouncePause`, or a deduplicated
+    /// `SessionOp` with `seq > 0`).
+    const fn is_idempotent_retryable(self) -> bool {
+        match self {
+            Self::Hello | Self::AnnouncePause => true,
+            Self::SessionOp { seq } => seq > 0,
+            Self::OpenSession | Self::PollRecalls => false,
+        }
+    }
+}
+
+#[derive(Default)]
+struct SessionOwnership {
+    /// Active `session_id -> (job_id, volume_id)` mappings granted via authorized `OpenSession`.
+    by_session: HashMap<u64, (JobId, u64)>,
+    /// Reverse index `(job_id, volume_id) -> active session_id` so superseded sessions are evicted.
+    by_owner: HashMap<(JobId, u64), u64>,
+}
+
+impl SessionOwnership {
+    fn record(&mut self, session_id: u64, job_id: JobId, volume_id: u64) {
+        if let Some(old_sid) = self.by_owner.insert((job_id, volume_id), session_id)
+            && old_sid != session_id
+        {
+            self.by_session.remove(&old_sid);
+        }
+        self.by_session.insert(session_id, (job_id, volume_id));
+    }
+
+    fn is_owned_by(&self, session_id: u64, job_id: JobId, volume_id: u64) -> bool {
+        self.by_session.get(&session_id) == Some(&(job_id, volume_id))
+    }
+
+    fn revoke_job(&mut self, job_id: JobId) {
+        self.by_owner.retain(|&(j, _), _| j != job_id);
+        self.by_session.retain(|_, &mut (j, _)| j != job_id);
+    }
+}
+
+enum RoundTripError {
+    /// Failed while writing/flushing the request (broken/closed idle socket before reply).
+    WriteIo(io::Error),
+    /// Timed out waiting for reply (server may still be executing; never auto-retry).
+    TimedOut(io::Error),
+    /// Socket read error / unexpected EOF while reading reply.
+    ReadIo(io::Error),
+    /// Wire framing or protocol violation (never auto-retry).
+    Protocol(PagerError),
+}
+
+impl From<RoundTripError> for PagerError {
+    fn from(err: RoundTripError) -> Self {
+        match err {
+            RoundTripError::WriteIo(e)
+            | RoundTripError::TimedOut(e)
+            | RoundTripError::ReadIo(e) => PagerError::Io(e),
+            RoundTripError::Protocol(p) => p,
+        }
+    }
+}
+
+/// [`VolumeRelayBackend`] that authorizes and forwards `RVVM`-framed volume RPC payloads directly
 /// to a running `rvisor-infra-volume` server over TCP or Unix domain sockets.
+///
+/// Enforces tenant/job/volume/epoch isolation on every outbound frame:
+/// - Rejects admin-only `VolumeRequest` discriminants (`CreateVolume`, `GetVolumeInfo`,
+///   `SnapshotVolume`, `CompactInode`, `ImportBucketPrefix`, `ExportBucketPrefix`, `QueryGcRoots`).
+/// - Enforces authoritative `(job_id, volume_id, placement_epoch)` on `OpenSession`,
+///   `PollRecalls`, and `AnnouncePause`.
+/// - Binds every `SessionOpened.session_id` to `(job_id, volume_id)` and rejects session-scoped
+///   RPCs targeting any unowned `session_id` or mismatched `seq`.
+/// - Pools idle connections without holding locks across network I/O and bounds reply sizes to
+///   [`MAX_VOLUME_RELAY_PAYLOAD`].
 pub struct SocketVolumeRelayBackend {
     endpoint: VolumeRelayEndpoint,
     timeout: Duration,
-    conn: Mutex<Option<RelayStream>>,
+    pool: Mutex<Vec<RelayStream>>,
+    sessions: RwLock<SessionOwnership>,
 }
 
 impl fmt::Debug for SocketVolumeRelayBackend {
@@ -196,96 +337,303 @@ impl SocketVolumeRelayBackend {
         Ok(Self::new(VolumeRelayEndpoint::parse(spec)?))
     }
 
-    /// Construct a relay backend with an explicit socket read/write timeout.
+    /// Construct a relay backend with an explicit socket read/write/connect timeout.
     pub fn with_timeout(endpoint: VolumeRelayEndpoint, timeout: Duration) -> Self {
         Self {
             endpoint,
             timeout,
-            conn: Mutex::new(None),
+            pool: Mutex::new(Vec::new()),
+            sessions: RwLock::new(SessionOwnership::default()),
         }
     }
 
-    fn round_trip_on(stream: &mut RelayStream, frame: &[u8]) -> Result<Vec<u8>, PagerError> {
-        stream.write_all(frame)?;
-        stream.flush()?;
+    fn pop_pooled(&self) -> Option<RelayStream> {
+        self.pool.lock().unwrap_or_else(|e| e.into_inner()).pop()
+    }
+
+    fn return_pooled(&self, stream: RelayStream) {
+        let mut guard = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() < MAX_POOLED_CONNS {
+            guard.push(stream);
+        }
+    }
+
+    fn authorize_outbound_frame(
+        &self,
+        job_id: JobId,
+        epoch: PlacementEpoch,
+        volume_id: u64,
+        seq: u64,
+        payload: &[u8],
+    ) -> Result<InspectedFrame, PagerError> {
+        if payload.len() < VOLUME_FRAME_HEADER_LEN {
+            return Err(PagerError::InvalidRequest(format!(
+                "volume relay payload too short for RVVM header: {} < {VOLUME_FRAME_HEADER_LEN}",
+                payload.len()
+            )));
+        }
+        if payload.len() > MAX_VOLUME_RELAY_PAYLOAD {
+            return Err(PagerError::InvalidRequest(format!(
+                "volume relay payload {} exceeds max {MAX_VOLUME_RELAY_PAYLOAD}",
+                payload.len()
+            )));
+        }
+        if payload[0..4] != VOLUME_FRAME_MAGIC {
+            return Err(PagerError::InvalidRequest(format!(
+                "volume relay payload missing RVVM magic: {:?}",
+                &payload[0..4]
+            )));
+        }
+        let version = u16::from_le_bytes([payload[4], payload[5]]);
+        if !(MIN_VOLUME_PROTO_VERSION..=MAX_VOLUME_PROTO_VERSION).contains(&version) {
+            return Err(PagerError::UnsupportedVersion {
+                found: version,
+                min: MIN_VOLUME_PROTO_VERSION,
+                max: MAX_VOLUME_PROTO_VERSION,
+            });
+        }
+        let msg_type = u16::from_le_bytes([payload[6], payload[7]]);
+        let body_len = u32::from_le_bytes(payload[8..12].try_into().expect("4 bytes")) as usize;
+        let expected = VOLUME_FRAME_HEADER_LEN
+            .checked_add(body_len)
+            .ok_or_else(|| PagerError::InvalidRequest("RVVM frame length overflow".into()))?;
+        if payload.len() != expected {
+            return Err(PagerError::InvalidRequest(format!(
+                "volume relay payload length mismatch: got {}, header declares {expected}",
+                payload.len()
+            )));
+        }
+
+        let body = &payload[VOLUME_FRAME_HEADER_LEN..];
+        match msg_type {
+            MSG_HELLO => {
+                if body.len() != 4 {
+                    return Err(PagerError::InvalidRequest(format!(
+                        "RVVM Hello payload must be 4 bytes, got {}",
+                        body.len()
+                    )));
+                }
+                Ok(InspectedFrame::Hello)
+            }
+            MSG_REQUEST => {
+                if body.len() < 18 {
+                    return Err(PagerError::InvalidRequest(format!(
+                        "RVVM Request body too short: {} < 18",
+                        body.len()
+                    )));
+                }
+                let session_id = u64::from_le_bytes(body[0..8].try_into().expect("8 bytes"));
+                let env_seq = u64::from_le_bytes(body[8..16].try_into().expect("8 bytes"));
+                if env_seq != seq {
+                    return Err(PagerError::InvalidRequest(format!(
+                        "RVVM envelope seq {env_seq} does not match relay seq {seq}"
+                    )));
+                }
+                let req_tag = u16::from_le_bytes([body[16], body[17]]);
+                let req_body = &body[18..];
+
+                match req_tag {
+                    REQ_OPEN_SESSION => {
+                        // Layout: volume_id(8) + job_id(10) + placement_epoch(8) + held_leases(...)
+                        if req_body.len() < 26 {
+                            return Err(PagerError::InvalidRequest(
+                                "RVVM OpenSession payload truncated".into(),
+                            ));
+                        }
+                        let req_vol =
+                            u64::from_le_bytes(req_body[0..8].try_into().expect("8 bytes"));
+                        let req_job =
+                            JobId::from_le_bytes(req_body[8..18].try_into().expect("10 bytes"));
+                        let req_epoch = PlacementEpoch(u64::from_le_bytes(
+                            req_body[18..26].try_into().expect("8 bytes"),
+                        ));
+                        if req_vol != volume_id || req_job != job_id || req_epoch != epoch {
+                            return Err(PagerError::Unauthorized(format!(
+                                "OpenSession identity mismatch: frame=(vol={req_vol}, job={req_job:?}, epoch={}) != registered=(vol={volume_id}, job={job_id:?}, epoch={})",
+                                req_epoch.0, epoch.0
+                            )));
+                        }
+                        Ok(InspectedFrame::OpenSession)
+                    }
+                    REQ_ANNOUNCE_PAUSE => {
+                        // Layout: job_id(10) + until_unix_ms(8)
+                        if req_body.len() < 18 {
+                            return Err(PagerError::InvalidRequest(
+                                "RVVM AnnouncePause payload truncated".into(),
+                            ));
+                        }
+                        let req_job =
+                            JobId::from_le_bytes(req_body[0..10].try_into().expect("10 bytes"));
+                        if req_job != job_id {
+                            return Err(PagerError::Unauthorized(format!(
+                                "AnnouncePause job mismatch: frame={req_job:?} != registered={job_id:?}"
+                            )));
+                        }
+                        Ok(InspectedFrame::AnnouncePause)
+                    }
+                    REQ_POLL_RECALLS => {
+                        // Layout: volume_id(8) + job_id(10)
+                        if req_body.len() < 18 {
+                            return Err(PagerError::InvalidRequest(
+                                "RVVM PollRecalls payload truncated".into(),
+                            ));
+                        }
+                        let req_vol =
+                            u64::from_le_bytes(req_body[0..8].try_into().expect("8 bytes"));
+                        let req_job =
+                            JobId::from_le_bytes(req_body[8..18].try_into().expect("10 bytes"));
+                        if req_vol != volume_id || req_job != job_id {
+                            return Err(PagerError::Unauthorized(format!(
+                                "PollRecalls identity mismatch: frame=(vol={req_vol}, job={req_job:?}) != registered=(vol={volume_id}, job={job_id:?})"
+                            )));
+                        }
+                        Ok(InspectedFrame::PollRecalls)
+                    }
+                    REQ_LOOKUP..=REQ_REPORT_RECALL_PROGRESS | REQ_CHECK_WRITABLE_SHARED_MMAP => {
+                        let owned = self
+                            .sessions
+                            .read()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .is_owned_by(session_id, job_id, volume_id);
+                        if !owned {
+                            return Err(PagerError::Unauthorized(format!(
+                                "sandbox {job_id:?} does not own volume {volume_id} session {session_id}"
+                            )));
+                        }
+                        Ok(InspectedFrame::SessionOp { seq: env_seq })
+                    }
+                    other => Err(PagerError::Unauthorized(format!(
+                        "sandbox {job_id:?} is not permitted to invoke volume request tag {other}"
+                    ))),
+                }
+            }
+            other => Err(PagerError::InvalidRequest(format!(
+                "unexpected outbound RVVM message type {other}"
+            ))),
+        }
+    }
+
+    fn record_session_opened_if_applicable(&self, job_id: JobId, volume_id: u64, reply: &[u8]) {
+        if reply.len() < VOLUME_FRAME_HEADER_LEN + 11 {
+            return;
+        }
+        let msg_type = u16::from_le_bytes([reply[6], reply[7]]);
+        if msg_type != MSG_RESPONSE {
+            return;
+        }
+        let body = &reply[VOLUME_FRAME_HEADER_LEN..];
+        // Response::Ok (tag 0) + VolumeResponse::SessionOpened (u16 tag 4) + session_id (u64)
+        if body[0] != 0 {
+            return;
+        }
+        let resp_tag = u16::from_le_bytes([body[1], body[2]]);
+        if resp_tag != RESP_SESSION_OPENED {
+            return;
+        }
+        let session_id = u64::from_le_bytes(body[3..11].try_into().expect("8 bytes"));
+        if session_id != 0 {
+            self.sessions
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .record(session_id, job_id, volume_id);
+        }
+    }
+
+    fn round_trip_on(stream: &mut RelayStream, frame: &[u8]) -> Result<Vec<u8>, RoundTripError> {
+        stream.write_all(frame).map_err(RoundTripError::WriteIo)?;
+        stream.flush().map_err(RoundTripError::WriteIo)?;
 
         let mut hdr = [0u8; VOLUME_FRAME_HEADER_LEN];
-        stream.read_exact(&mut hdr)?;
+        stream.read_exact(&mut hdr).map_err(classify_read_err)?;
         if hdr[0..4] != VOLUME_FRAME_MAGIC {
-            return Err(PagerError::Protocol(format!(
+            return Err(RoundTripError::Protocol(PagerError::Protocol(format!(
                 "invalid RVVM reply magic from volume server: {:?}",
                 &hdr[0..4]
+            ))));
+        }
+        if hdr[12..20] != frame[12..20] {
+            return Err(RoundTripError::Protocol(PagerError::Protocol(
+                "RVVM reply correlation_id mismatch".into(),
             )));
         }
         let body_len = u32::from_le_bytes(hdr[8..12].try_into().expect("4 bytes")) as usize;
-        if body_len > MAX_VOLUME_FRAME_LEN {
-            return Err(PagerError::Protocol(format!(
-                "RVVM reply payload {body_len} exceeds max {MAX_VOLUME_FRAME_LEN}"
-            )));
+        let total_len = VOLUME_FRAME_HEADER_LEN
+            .checked_add(body_len)
+            .ok_or_else(|| {
+                RoundTripError::Protocol(PagerError::Protocol("RVVM reply length overflow".into()))
+            })?;
+        if total_len > MAX_VOLUME_RELAY_PAYLOAD {
+            return Err(RoundTripError::Protocol(PagerError::Protocol(format!(
+                "RVVM reply frame {total_len} bytes exceeds pager relay limit {MAX_VOLUME_RELAY_PAYLOAD}"
+            ))));
         }
 
-        let mut reply = Vec::with_capacity(VOLUME_FRAME_HEADER_LEN + body_len);
+        let mut reply = Vec::with_capacity(total_len);
         reply.extend_from_slice(&hdr);
-        reply.resize(VOLUME_FRAME_HEADER_LEN + body_len, 0);
-        stream.read_exact(&mut reply[VOLUME_FRAME_HEADER_LEN..])?;
+        reply.resize(total_len, 0);
+        stream
+            .read_exact(&mut reply[VOLUME_FRAME_HEADER_LEN..])
+            .map_err(classify_read_err)?;
         Ok(reply)
     }
 }
 
-fn validate_outbound_rvvm_frame(payload: &[u8]) -> Result<(), PagerError> {
-    if payload.len() < VOLUME_FRAME_HEADER_LEN {
-        return Err(PagerError::InvalidRequest(format!(
-            "volume relay payload too short for RVVM header: {} < {VOLUME_FRAME_HEADER_LEN}",
-            payload.len()
-        )));
+fn classify_read_err(err: io::Error) -> RoundTripError {
+    if matches!(err.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) {
+        RoundTripError::TimedOut(err)
+    } else {
+        RoundTripError::ReadIo(err)
     }
-    if payload[0..4] != VOLUME_FRAME_MAGIC {
-        return Err(PagerError::InvalidRequest(format!(
-            "volume relay payload missing RVVM magic: {:?}",
-            &payload[0..4]
-        )));
-    }
-    let body_len = u32::from_le_bytes(payload[8..12].try_into().expect("4 bytes")) as usize;
-    if body_len > MAX_VOLUME_FRAME_LEN {
-        return Err(PagerError::InvalidRequest(format!(
-            "volume relay payload body {body_len} exceeds max {MAX_VOLUME_FRAME_LEN}"
-        )));
-    }
-    let expected = VOLUME_FRAME_HEADER_LEN + body_len;
-    if payload.len() != expected {
-        return Err(PagerError::InvalidRequest(format!(
-            "volume relay payload length mismatch: got {}, header declares {expected}",
-            payload.len()
-        )));
-    }
-    Ok(())
 }
 
 impl VolumeRelayBackend for SocketVolumeRelayBackend {
     fn forward(
         &self,
-        _job_id: JobId,
+        job_id: JobId,
         _tenant_id: TenantId,
-        _epoch: PlacementEpoch,
-        _volume_id: u64,
-        _seq: u64,
+        epoch: PlacementEpoch,
+        volume_id: u64,
+        seq: u64,
         payload: &[u8],
     ) -> Result<Vec<u8>, PagerError> {
-        validate_outbound_rvvm_frame(payload)?;
+        let inspected = self.authorize_outbound_frame(job_id, epoch, volume_id, seq, payload)?;
 
-        let mut guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(stream) = guard.as_mut() {
-            match Self::round_trip_on(stream, payload) {
-                Ok(reply) => return Ok(reply),
-                Err(_) => {
-                    *guard = None;
+        // Try a pooled connection first (never holding the pool lock across network I/O).
+        if let Some(mut pooled) = self.pop_pooled() {
+            match Self::round_trip_on(&mut pooled, payload) {
+                Ok(reply) => {
+                    self.return_pooled(pooled);
+                    if inspected == InspectedFrame::OpenSession {
+                        self.record_session_opened_if_applicable(job_id, volume_id, &reply);
+                    }
+                    return Ok(reply);
+                }
+                Err(RoundTripError::WriteIo(_)) => {
+                    // Dead idle pooled socket failed before reply; reconnect and retry once.
+                }
+                Err(RoundTripError::ReadIo(_)) if inspected.is_idempotent_retryable() => {
+                    // Idempotent request lost its pooled socket; reconnect and retry once.
+                }
+                Err(other) => {
+                    // Do not return broken/timed-out/desynced stream to pool; do not blindly retry.
+                    return Err(other.into());
                 }
             }
         }
 
         let mut fresh = RelayStream::connect(&self.endpoint, self.timeout)?;
-        let reply = Self::round_trip_on(&mut fresh, payload)?;
-        *guard = Some(fresh);
+        let reply = Self::round_trip_on(&mut fresh, payload).map_err(PagerError::from)?;
+        self.return_pooled(fresh);
+        if inspected == InspectedFrame::OpenSession {
+            self.record_session_opened_if_applicable(job_id, volume_id, &reply);
+        }
         Ok(reply)
+    }
+
+    fn revoke_sandbox(&self, job_id: JobId) {
+        self.sessions
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .revoke_job(job_id);
     }
 }

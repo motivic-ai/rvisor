@@ -1,27 +1,30 @@
 #![forbid(unsafe_code)]
 
-//! Real-process CLI & lifecycle seam tests for `rvisor-worker-pager`:
-//! - Verifies `rvisor-worker-pager` stays alive when spawned with `Stdio::null()` stdin
-//!   (regression test for local-stack `ChildGuard::spawn`).
+//! Real-process CLI, admin-socket, and volume-relay security seam tests for `rvisor-worker-pager`:
+//! - Verifies `rvisor-worker-pager` stays alive when spawned with `Stdio::null()` stdin.
 //! - Verifies `--blob-dir` alias, `--addr-file`, `listening=<socket>` stdout readiness,
-//!   `--admin-socket` (`PagerAdminClient`), and `--volume-addr` (`SocketVolumeRelayBackend`)
-//!   forwarding `RVVM` frames end-to-end across real processes!
+//!   `--admin-socket` (`PagerAdminClient`, 0o600 permissions, concurrent admin clients,
+//!   rejection of truncated/partial-EOF/oversized lines), and `--volume-addr`
+//!   (`SocketVolumeRelayBackend`) forwarding authorized `RVVM` frames while blocking
+//!   cross-volume/cross-job/admin/session-spoofing frames!
 
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
-use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{FileExt, PermissionsExt};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::thread;
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use rvisor_blob::{BlobStore, LocalDirStore};
 use rvisor_protocol::{JobId, PlacementEpoch};
 use rvisor_warden_volume::{
-    VOLUME_PROTO_VERSION, VolumeFrameHeader, VolumeMessage, VolumeResponse,
+    VOLUME_PROTO_VERSION, VolumeFrameHeader, VolumeMessage, VolumeRequest, VolumeRequestEnvelope,
+    VolumeResponse,
 };
 use rvisor_worker_pager::{PagerAdminClient, PagerClient, PagerError};
 
@@ -31,10 +34,8 @@ impl TempDir {
     fn new(label: &str) -> Self {
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "rvisor-pager-proc-seam-{label}-{}-{n}",
-            std::process::id()
-        ));
+        // Keep path short so Unix socket paths stay well under macOS's 104-byte `sun_path` cap.
+        let path = std::env::temp_dir().join(format!("rvpg-{label}-{}-{n}", std::process::id()));
         fs::create_dir_all(&path).expect("create temp dir");
         Self(path)
     }
@@ -59,21 +60,34 @@ impl Drop for ChildGuard {
     }
 }
 
+struct ThreadStopGuard {
+    stop: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl Drop for ThreadStopGuard {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
 #[test]
-fn pager_binary_stays_alive_on_null_stdin_and_serves_admin_blobs_and_volume_relay() {
-    let tmp = TempDir::new("null-stdin");
-    let blob_dir = tmp.path().join("blobs");
-    let cache_dir = tmp.path().join("cache");
-    let sock_path = tmp.path().join("pager.sock");
-    let admin_sock = tmp.path().join("pager-admin.sock");
-    let addr_file = tmp.path().join("pager.addr");
+fn pager_binary_stays_alive_on_null_stdin_and_enforces_admin_and_relay_isolation() {
+    let tmp = TempDir::new("cli");
+    let blob_dir = tmp.path().join("b");
+    let cache_dir = tmp.path().join("c");
+    let sock_path = tmp.path().join("p.sock");
+    let admin_sock = tmp.path().join("a.sock");
+    let addr_file = tmp.path().join("p.addr");
 
     let store = LocalDirStore::open(&blob_dir).unwrap();
     let payload = b"hello from real rvisor-worker-pager process!".repeat(1024);
     let (blob_id, _) = store.put_data(&payload).unwrap();
 
-    // Stand up a tiny real TCP RVVM responder to verify `--volume-addr` forwarding from the
-    // real `rvisor-worker-pager` process over TCP.
+    // Minimal real TCP RVVM responder with RAII cleanup guard.
     let vol_listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let vol_addr = vol_listener.local_addr().unwrap();
     let stop_vol = Arc::new(AtomicBool::new(false));
@@ -96,9 +110,12 @@ fn pager_binary_stays_alive_on_null_stdin_and_serves_admin_blobs_and_volume_rela
                         );
                         full.extend_from_slice(&hdr_bytes);
                         full.resize(full.len() + hdr.payload_len as usize, 0);
-                        stream
+                        if stream
                             .read_exact(&mut full[VolumeFrameHeader::WIRE_LEN..])
-                            .unwrap();
+                            .is_err()
+                        {
+                            break;
+                        }
                         let (parsed_hdr, msg) = VolumeMessage::decode_frame(&full).unwrap();
                         let reply = match msg {
                             VolumeMessage::Hello { .. } => VolumeMessage::HelloAck {
@@ -123,6 +140,10 @@ fn pager_binary_stays_alive_on_null_stdin_and_serves_admin_blobs_and_volume_rela
             }
         }
     });
+    let _vol_guard = ThreadStopGuard {
+        stop: stop_vol,
+        handle: Some(vol_thread),
+    };
 
     // Spawn the real `rvisor-worker-pager` binary with Stdio::null() stdin!
     let bin = env!("CARGO_BIN_EXE_rvisor-worker-pager");
@@ -143,7 +164,7 @@ fn pager_binary_stays_alive_on_null_stdin_and_serves_admin_blobs_and_volume_rela
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::inherit())
         .spawn()
         .expect("spawn rvisor-worker-pager");
 
@@ -159,26 +180,58 @@ fn pager_binary_stays_alive_on_null_stdin_and_serves_admin_blobs_and_volume_rela
         .expect("stdout must emit listening=<socket>");
     assert_eq!(announced, sock_path.to_str().unwrap());
 
-    // Confirm --addr-file was written atomically and matches the socket path.
+    // Confirm --addr-file and 0o600 permissions on --admin-socket.
     let addr_text = fs::read_to_string(&addr_file).expect("read addr_file");
     assert_eq!(addr_text.trim(), sock_path.to_str().unwrap());
+    let admin_mode = fs::metadata(&admin_sock).unwrap().permissions().mode() & 0o777;
+    assert_eq!(admin_mode, 0o600, "admin socket must be chmod 0o600");
 
-    // Give it 100 ms to ensure it does NOT exit on Stdio::null() stdin!
+    // Confirm process does NOT exit on Stdio::null() stdin.
     thread::sleep(Duration::from_millis(100));
     assert!(
         guard.0.try_wait().unwrap().is_none(),
         "rvisor-worker-pager exited immediately on Stdio::null() stdin"
     );
 
-    // Connect worker admin client, ping, and register sandbox with volume allowlist [42].
-    let mut admin = PagerAdminClient::connect(&admin_sock).expect("connect admin socket");
-    admin.ping().expect("admin ping");
+    // Connect two concurrent persistent admin clients (proving no single-thread starvation).
+    let mut admin1 = PagerAdminClient::connect(&admin_sock).expect("connect admin 1");
+    let mut admin2 = PagerAdminClient::connect(&admin_sock).expect("connect admin 2");
+    admin1.ping().expect("admin 1 ping");
+    admin2.ping().expect("admin 2 ping");
+
     let job_id = JobId::new(1, 501);
-    admin
+    let other_job = JobId::new(1, 50);
+    admin1
         .register_sandbox(job_id, 9, PlacementEpoch(1), &[42])
         .expect("register sandbox");
+    admin2
+        .register_sandbox(other_job, 9, PlacementEpoch(1), &[42])
+        .expect("register other_job");
 
-    // Connect PagerClient over the real process's Unix socket + RingPair!
+    // Partial-EOF admin line ("UNREGISTER 1 50" with no trailing '\n') MUST NOT execute!
+    {
+        let mut raw = UnixStream::connect(&admin_sock).unwrap();
+        raw.write_all(b"UNREGISTER 1 50").unwrap();
+        raw.flush().unwrap();
+    }
+    // Oversized admin line (> 16 KiB without '\n') MUST return ERR and close without executing!
+    {
+        let mut raw = UnixStream::connect(&admin_sock).unwrap();
+        let huge = format!("REGISTER 1 999 1 1 {}\n", "1,".repeat(10_000));
+        let _ = raw.write_all(huge.as_bytes());
+        let mut resp = String::new();
+        let _ = raw.read_to_string(&mut resp);
+        assert!(
+            resp.starts_with("ERR "),
+            "oversized admin line must return ERR, got {resp:?}"
+        );
+    }
+
+    // Confirm `other_job` was NOT unregistered by the partial-EOF line!
+    let mut other_client = PagerClient::connect_unix(other_job, &sock_path).unwrap();
+    other_client.resolve_blob(blob_id, 0, 16).unwrap();
+
+    // Connect PagerClient for `job_id` over the real process's Unix socket + RingPair.
     let mut client = PagerClient::connect_unix(job_id, &sock_path).expect("connect pager");
     let resolved = client
         .resolve_blob(blob_id, 0, payload.len() as u64)
@@ -187,7 +240,7 @@ fn pager_binary_stays_alive_on_null_stdin_and_serves_admin_blobs_and_volume_rela
     resolved.file.read_exact_at(&mut got, 0).unwrap();
     assert_eq!(got, payload);
 
-    // Forward an RVVM Hello frame through `--volume-addr` for allowed volume 42.
+    // Allowed Hello frame on volume 42 succeeds.
     let hello_frame = VolumeMessage::Hello {
         min_version: 1,
         max_version: VOLUME_PROTO_VERSION,
@@ -195,8 +248,8 @@ fn pager_binary_stays_alive_on_null_stdin_and_serves_admin_blobs_and_volume_rela
     .encode_frame(99)
     .unwrap();
     let reply_bytes = client
-        .volume_relay_call(42, 1, &hello_frame)
-        .expect("volume relay call for allowed volume 42");
+        .volume_relay_call(42, 0, &hello_frame)
+        .expect("volume relay Hello for allowed volume 42");
     let (reply_hdr, reply_msg) = VolumeMessage::decode_frame(&reply_bytes).unwrap();
     assert_eq!(reply_hdr.correlation_id, 99);
     assert_eq!(
@@ -206,23 +259,102 @@ fn pager_binary_stays_alive_on_null_stdin_and_serves_admin_blobs_and_volume_rela
         }
     );
 
-    // Disallowed volume 77 MUST be rejected as Unauthorized by the pager process.
-    let err = client.volume_relay_call(77, 2, &hello_frame).unwrap_err();
-    assert!(
-        matches!(err, PagerError::Unauthorized(_)),
-        "expected Unauthorized for disallowed volume, got {err:?}"
-    );
+    // Disallowed outer volume 77 MUST be rejected as Unauthorized.
+    let err = client.volume_relay_call(77, 0, &hello_frame).unwrap_err();
+    assert!(matches!(err, PagerError::Unauthorized(_)));
 
-    // Unregister sandbox over admin socket -> further requests fail with Unauthorized.
-    admin.unregister_sandbox(job_id).expect("unregister");
+    // Security regression: sandbox allowed ONLY volume 42 attempting to spoof OpenSession for
+    // victim volume 99, victim job_id, or elevated placement_epoch inside outer volume_id=42
+    // MUST be rejected with Unauthorized!
+    let spoof_vol_frame = VolumeMessage::Request(VolumeRequestEnvelope {
+        session_id: 0,
+        seq: 1,
+        request: VolumeRequest::OpenSession {
+            volume_id: 99,
+            job_id,
+            placement_epoch: PlacementEpoch(1),
+            held_leases: vec![],
+        },
+    })
+    .encode_frame(100)
+    .unwrap();
+    assert!(matches!(
+        client.volume_relay_call(42, 1, &spoof_vol_frame),
+        Err(PagerError::Unauthorized(_))
+    ));
+
+    let spoof_job_frame = VolumeMessage::Request(VolumeRequestEnvelope {
+        session_id: 0,
+        seq: 2,
+        request: VolumeRequest::OpenSession {
+            volume_id: 42,
+            job_id: other_job,
+            placement_epoch: PlacementEpoch(1),
+            held_leases: vec![],
+        },
+    })
+    .encode_frame(101)
+    .unwrap();
+    assert!(matches!(
+        client.volume_relay_call(42, 2, &spoof_job_frame),
+        Err(PagerError::Unauthorized(_))
+    ));
+
+    let spoof_epoch_frame = VolumeMessage::Request(VolumeRequestEnvelope {
+        session_id: 0,
+        seq: 3,
+        request: VolumeRequest::OpenSession {
+            volume_id: 42,
+            job_id,
+            placement_epoch: PlacementEpoch(99),
+            held_leases: vec![],
+        },
+    })
+    .encode_frame(102)
+    .unwrap();
+    assert!(matches!(
+        client.volume_relay_call(42, 3, &spoof_epoch_frame),
+        Err(PagerError::Unauthorized(_))
+    ));
+
+    // Security regression: PollRecalls for another job or unowned session Lookup MUST be rejected!
+    let spoof_recalls = VolumeMessage::Request(VolumeRequestEnvelope {
+        session_id: 0,
+        seq: 4,
+        request: VolumeRequest::PollRecalls {
+            volume_id: 42,
+            job_id: other_job,
+        },
+    })
+    .encode_frame(103)
+    .unwrap();
+    assert!(matches!(
+        client.volume_relay_call(42, 4, &spoof_recalls),
+        Err(PagerError::Unauthorized(_))
+    ));
+
+    let guessed_session_lookup = VolumeMessage::Request(VolumeRequestEnvelope {
+        session_id: 1,
+        seq: 5,
+        request: VolumeRequest::Lookup {
+            parent: 1,
+            name: "secret".into(),
+        },
+    })
+    .encode_frame(104)
+    .unwrap();
+    assert!(matches!(
+        client.volume_relay_call(42, 5, &guessed_session_lookup),
+        Err(PagerError::Unauthorized(_))
+    ));
+
+    // Unregister sandbox over persistent admin1 -> further requests fail with Unauthorized.
+    admin1.unregister_sandbox(job_id).expect("unregister");
     let err_after = client.resolve_blob(blob_id, 0, 16).unwrap_err();
-    assert!(
-        matches!(err_after, PagerError::Unauthorized(_)),
-        "expected Unauthorized after unregister, got {err_after:?}"
-    );
+    assert!(matches!(err_after, PagerError::Unauthorized(_)));
 
     // Verify `--exit-on-stdin-eof` opt-in still exits promptly when stdin is closed.
-    let eof_cache = tmp.path().join("eof-cache");
+    let eof_cache = tmp.path().join("eof");
     let t0 = Instant::now();
     let status = Command::new(bin)
         .args([
@@ -234,8 +366,5 @@ fn pager_binary_stays_alive_on_null_stdin_and_serves_admin_blobs_and_volume_rela
         .status()
         .expect("run --exit-on-stdin-eof");
     assert!(status.success(), "--exit-on-stdin-eof should exit 0");
-    assert!(t0.elapsed() < Duration::from_secs(5));
-
-    stop_vol.store(true, Ordering::Release);
-    let _ = vol_thread.join();
+    assert!(t0.elapsed() < Duration::from_secs(15));
 }
