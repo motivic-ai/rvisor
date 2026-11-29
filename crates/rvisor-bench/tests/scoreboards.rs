@@ -151,6 +151,10 @@ fn runtime_scoreboard_measures_native_and_handles_missing_runsc_and_warden_truth
             MetricCell::Measured { .. }
         ));
         assert!(matches!(
+            report.native.syscall_libc_ns,
+            MetricCell::Measured { .. }
+        ));
+        assert!(matches!(
             report.native.page_fault_us,
             MetricCell::Measured {
                 detail: Some(ref d),
@@ -160,6 +164,14 @@ fn runtime_scoreboard_measures_native_and_handles_missing_runsc_and_warden_truth
         assert!(matches!(
             report.native.memory_kib,
             MetricCell::Measured { .. }
+        ));
+        assert!(matches!(
+            report.native.tcp_rtt_us,
+            MetricCell::Measured { unit: "us", detail: Some(ref d), .. } if d.contains("p99=")
+        ));
+        assert!(matches!(
+            report.native.tcp_bulk_mbps,
+            MetricCell::Measured { value, unit: "Mbps", .. } if value > 0.0
         ));
     }
     assert!(matches!(report.runsc.startup_ms, MetricCell::Empty { .. }));
@@ -177,6 +189,12 @@ fn runtime_scoreboard_measures_native_and_handles_missing_runsc_and_warden_truth
         .compare_baseline_file(&baseline)
         .expect("compare runtime baseline");
     assert!(diff.contains("native.startup_ms"));
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    assert!(diff.contains("native.syscall_libc_ns"), "{diff}");
+    assert!(diff.contains("native.tcp_rtt_us") && diff.contains("native.tcp_bulk_mbps"));
 }
 
 #[cfg(unix)]
