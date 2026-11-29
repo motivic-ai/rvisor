@@ -27,7 +27,7 @@
 
 ## 2. In Flight
 
-- **Branch `data-wave3-lease-raft-hillclimb` (worktree `/home/jackie/proj/rvisor-worktrees/data-wave3-lease-raft-hillclimb`, HEAD `edf68df`, pushed to `origin`, no PR opened yet):**
+- **Branch `data-wave3-lease-raft-hillclimb` (worktree `rvisor-worktrees/data-wave3-lease-raft-hillclimb`, HEAD `edf68df`, pushed to `origin`, no PR opened yet):**
   - **What it is (strictly `Cargo.lock` + `crates/rvisor-infra-data/**` vs `origin/main`):**
     1. `632cc57`: Refactors `src/lock.rs` + `src/service.rs` onto `rvisor_lease::LeaseEngine` (-106 net LOC).
     2. `48b15ac`: Binds `rvisor-infra-data` onto `rvisor_infra_log::raft::{RaftNode, ReplicatedLog, StateMachine}` (`src/raft_log.rs`, `DataRaftStateMachine` with CRC32C-verified `RVDS` snapshots, `on_leader_noop`, `ReadIndex` term sync, `NotLeader` redirect hints, canonical primitive snapshots, and 3 unignored 3-node TCP `WalDurability::Fdatasync` tests in `tests/raft_integration.rs`).
@@ -37,7 +37,7 @@
   - **Builds & passes:** Yes (`edf68df`: `cargo xtask check` exit 0; `cargo test -p rvisor-infra-data` -> `41 passed; 0 failed` [`5` unit + `1` bench smoke + `32` integration + `3` Raft]; live `cargo xtask e2e` verified on `222bcdf` -> `38/38` Python unit + `24/24` E2E; 3-trial `comparator_bench` + `bench` passed on `222bcdf`).
   - **What is left:** Open `[data]` PR targeting `main`, run independent non-author adversarial critic review (especially on `raft_log.rs`, `GroupCommitHandle`, `DurableApplyQueue`, pipelined durable burst atomicity/error handling, and disk-backed `LocalWalDataLog` compaction/offsets), address findings, verify green `x86_64` + `arm64` CI, merge to `main`, and refresh `docs/swaths/data.md`.
   - **Review findings not yet answered:** Independent critic review has not yet been run on Wave 3. One non-blocking minor item carried over from PR #138 critic `b9589bd8`: in `handle_replicate_log_batch` (`src/service.rs`), re-read `self.log.last_index()` *after* locking `self.applied_index` so concurrent `ReplicateLogBatch` RPCs cannot observe a stale `local_last`.
-- **Draft PR #174 (`data-bench-comparators`, worktree `/home/jackie/proj/rvisor-worktrees/data-bench-comparators`, HEAD `ce2c655`, base `data-infra-core`):**
+- **Draft PR #174 (`data-bench-comparators`, worktree `rvisor-worktrees/data-bench-comparators`, HEAD `ce2c655`, base `data-infra-core`):**
   - **What it is:** Baseline pre-hill-climb Valkey 7.2 / NATS 2.10 comparator suite (`5ac67e1`) and 3-trial results (`ce2c655`).
   - **Builds & passes:** Passed on `data-infra-core`; **superseded** by `data-wave3-lease-raft-hillclimb`.
   - **What is left:** Close draft PR #174 once Wave 3 PR is opened/merged.
