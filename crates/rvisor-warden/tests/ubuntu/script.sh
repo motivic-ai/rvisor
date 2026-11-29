@@ -2,7 +2,7 @@ exec 2>&1
 echo "== os-release"; cat /etc/os-release
 echo "== ls -la /"; ls -la / | awk 'NR > 1 { print $1, $3, $4, $NF }'
 echo "== id"; id
-echo "== uname"; uname -s -m -o; uname -a | awk '{ print $1, ($3 != "") }'
+echo "== uname"; uname -s -o; uname -m | grep -qxE 'x86_64|aarch64' && echo machine-ok; uname -a | awk '{ print $1, ($3 != "") }'
 echo "== pipelines"
 ls /usr/bin | wc -l
 grep -c '^root:' /etc/passwd
@@ -89,7 +89,7 @@ echo "== proc self auxv"
 od -An -tx8 -w16 -v /proc/self/auxv | tail -1
 echo "== cpuinfo"
 grep -q '^processor' /proc/cpuinfo && echo "cpuinfo processor"
-grep -m1 -o '^flags' /proc/cpuinfo
+grep -m1 -oE '^(flags|Features)' /proc/cpuinfo | sed 's/Features/flags/'
 echo "== meminfo"
 grep -E '^(MemTotal|MemFree|MemAvailable):' /proc/meminfo | awk '{ print $1, $3, ($2 > 0) }'
 echo "== df"
@@ -101,7 +101,7 @@ ps -o pid=,comm= -p $$ | awk '{ print ($1 > 0), $2 }'
 echo "== dpkg and apt"
 dpkg -l | head -5
 dpkg -l | awk '/^ii/ { n++ } END { print (n > 50) }'
-apt --version
+apt --version | sed 's/ (.*)$//'
 echo "== perl"
 perl -e 'print "ok\n"'
 perl -le 'print join ",", map { $_ * 2 } 1..3'

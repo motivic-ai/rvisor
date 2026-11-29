@@ -15,7 +15,6 @@ LOGO=ubuntu-logo
 == ls -la /
 drwxr-xr-x root root .
 drwxr-xr-x root root ..
--rwxr-xr-x root root .dockerenv
 lrwxrwxrwx root root usr/bin
 drwxr-xr-x root root boot
 drwxr-xr-x root root dev
@@ -38,10 +37,11 @@ drwxr-xr-x root root var
 == id
 uid=0(root) gid=0(root) groups=0(root)
 == uname
-Linux x86_64 GNU/Linux
+Linux GNU/Linux
+machine-ok
 Linux 1
 == pipelines
-297
+296
 1
 root:0:/root
 nobody:65534:/nonexistent
@@ -52,8 +52,8 @@ games
 lp
 mail
      16 /usr/sbin/nologin
-      2 /bin/bash
       1 /bin/sync
+      1 /bin/bash
 [
 addpart
 apt
@@ -145,8 +145,8 @@ root:staff 2775 /var/local
 root:root 4755 /usr/bin/passwd
 root:root 1777 /tmp
 == find
-f0c1861f3afffcef63a8ea1c954c17df  -
-123
+e79f081b3029e36f0b9500e4c28a990e  -
+113
 /etc/os-release
 == date and sleep
 1970-01-01 00:00:00 UTC
@@ -192,7 +192,7 @@ Desired=Unknown/Install/Remove/Purge/Hold
 ||/ Name                    Version                      Architecture Description
 +++-=======================-============================-============-========================================================================
 1
-apt 2.8.4 (amd64)
+apt 2.8.3
 == perl
 ok
 2,4,6

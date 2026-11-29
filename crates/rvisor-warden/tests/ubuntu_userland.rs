@@ -1,21 +1,23 @@
 #![forbid(unsafe_code)]
-#![cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#![cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 
-//! A stock `ubuntu:24.04` userland under the warden: dynamically linked glibc
-//! `bash -lc` runs `ubuntu/script.sh` from the unmodified root filesystem and
-//! prints what the same script prints in `docker run ubuntu:24.04`
-//! (`ubuntu/expected.txt`, checked against docker by the second test).
+//! A stock Ubuntu 24.04 userland under the warden: dynamically linked glibc
+//! `bash -lc` runs `ubuntu/script.sh` from the pinned `ubuntu-base` root of
+//! `cargo xtask fixtures --ubuntu` and prints `ubuntu/expected.txt`, which the
+//! second test re-checks against the same tarball imported into docker.
 //!
-//! The root is `RVISOR_UBUNTU_ROOTFS` (an export of `IMAGE`), else `IMAGE` exported
-//! once with docker into `target/fixtures/`. Without either the tests print `SKIP`
-//! and pass. Devex's `cargo xtask fixtures --ubuntu` tree is Canonical's
-//! `ubuntu-base` tarball, a different image (apt 2.8.3, no `/etc/mtab`, setuid
-//! bits dropped by the unprivileged unpack), so `expected.txt` does not describe it.
+//! The root is `RVISOR_UBUNTU_ROOTFS`, else `$RVISOR_UBUNTU_FIXTURE_DIR/ubuntu-rootfs`,
+//! else the fixture's default place under `target/fixtures/`; without one the tests
+//! print `SKIP` and pass. `expected.txt` was recorded on x86-64; on arm64 the
+//! sections are compared and reported but only exit status and teardown are asserted.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rvisor_kernel_sys::TaskExit;
@@ -23,12 +25,11 @@ use rvisor_warden::fs_mount::{RootSource, SandboxFsConfig};
 use rvisor_warden::image::ResolvedColdBoot;
 use rvisor_warden::runtime::{PlatformBackend, RunningSandbox, set_console_sink};
 
-const IMAGE: &str =
-    "ubuntu:24.04@sha256:562111b88caa79c71391c0c4d3c2114a7d5c35915c20561fd893cb1e07929e6b";
 const SCRIPT: &str = include_str!("ubuntu/script.sh");
 const EXPECTED: &str = include_str!("ubuntu/expected.txt");
 const EXIT: i32 = 9;
 const PATH: &str = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+const ASSERT_SECTIONS: bool = cfg!(target_arch = "x86_64");
 
 /// Sections of `script.sh` whose output still differs from Linux, and why.
 const KNOWN_GAPS: &[(&str, &str)] = &[
@@ -38,7 +39,7 @@ const KNOWN_GAPS: &[(&str, &str)] = &[
     ),
     (
         "ownership",
-        "a host directory unpacked without privilege records no groups such as shadow or mail",
+        "the fixture is unpacked without privilege: no shadow/mail/staff groups, setuid bits cleared",
     ),
     (
         "proc status",
@@ -51,82 +52,29 @@ const KNOWN_GAPS: &[(&str, &str)] = &[
     ),
 ];
 
-fn docker_usable() -> bool {
-    Command::new("timeout")
-        .args(["30", "docker", "info"])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
-}
-
-fn run(cmd: &mut Command) -> Result<String, String> {
-    let out = cmd.output().map_err(|e| format!("{cmd:?}: {e}"))?;
-    if !out.status.success() {
-        return Err(format!(
-            "{cmd:?}: {}: {}",
-            out.status,
-            String::from_utf8_lossy(&out.stderr)
-        ));
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
-}
-
-/// Unpacks `IMAGE`'s file system into `dest` (`/dev` left out: the warden mounts its own).
-fn export_with_docker(dest: &Path) -> Result<(), String> {
-    let id = run(Command::new("timeout").args(["600", "docker", "create", IMAGE, "/bin/true"]))?;
-    let tmp = dest.with_extension(format!("tmp-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp);
-    std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
-    let unpacked = run(Command::new("timeout")
-        .args([
-            "300",
-            "sh",
-            "-c",
-            r#"docker export "$1" | tar -xp -C "$2" --exclude='dev/*'"#,
-        ])
-        .args(["sh", &id])
-        .arg(&tmp));
-    let _ = run(Command::new("timeout").args(["60", "docker", "rm", &id]));
-    unpacked?;
-    match std::fs::rename(&tmp, dest) {
-        Ok(()) => Ok(()),
-        Err(_) if dest.is_dir() => {
-            let _ = std::fs::remove_dir_all(&tmp);
-            Ok(())
-        }
-        Err(e) => Err(e.to_string()),
+/// `target/fixtures/<arch>-linux-gnu/`, where `cargo xtask fixtures --ubuntu` installs.
+fn fixture_dir() -> PathBuf {
+    match std::env::var_os("RVISOR_UBUNTU_FIXTURE_DIR") {
+        Some(dir) => PathBuf::from(dir),
+        None => PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/fixtures")
+            .join(format!("{}-linux-gnu", std::env::consts::ARCH)),
     }
 }
 
 fn ubuntu_root() -> Option<PathBuf> {
-    static ROOT: OnceLock<Option<PathBuf>> = OnceLock::new();
-    ROOT.get_or_init(|| {
-        if let Some(dir) = std::env::var_os("RVISOR_UBUNTU_ROOTFS") {
-            return Some(PathBuf::from(dir));
-        }
-        let digest = &IMAGE[IMAGE.len() - 64..][..12];
-        let dest = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target/fixtures")
-            .join(format!("ubuntu-24.04-{digest}"));
-        if dest.join("usr/bin/bash").is_file() {
-            return Some(dest);
-        }
-        if !docker_usable() {
-            eprintln!(
-                "SKIP: no Ubuntu root: set RVISOR_UBUNTU_ROOTFS to an export of {IMAGE} or make docker usable"
-            );
-            return None;
-        }
-        match export_with_docker(&dest) {
-            Ok(()) => Some(dest),
-            Err(e) => {
-                eprintln!("SKIP: exporting {IMAGE} with docker failed: {e}");
-                None
-            }
-        }
-    })
-    .clone()
+    if let Some(dir) = std::env::var_os("RVISOR_UBUNTU_ROOTFS") {
+        return Some(PathBuf::from(dir));
+    }
+    let dir = fixture_dir();
+    if dir.join("ubuntu-rootfs.sha256").is_file() {
+        return Some(dir.join("ubuntu-rootfs"));
+    }
+    eprintln!(
+        "SKIP: no Ubuntu root in {}: run `cargo xtask fixtures --ubuntu` or set RVISOR_UBUNTU_ROOTFS",
+        dir.display()
+    );
+    None
 }
 
 /// `== <name>` headers of `script.sh` to the lines printed under them.
@@ -188,10 +136,14 @@ fn ubuntu_bash_script_matches_linux() {
             None => {}
         }
     }
-    assert!(
-        failed.is_empty(),
-        "sections {failed:?} differ; full output:\n{text}"
-    );
+    if ASSERT_SECTIONS {
+        assert!(
+            failed.is_empty(),
+            "sections {failed:?} differ; full output:\n{text}"
+        );
+    } else if !failed.is_empty() {
+        eprintln!("NOT ASSERTED on this arch: sections {failed:?} differ; full output:\n{text}");
+    }
     assert_eq!(
         done.result.expect("run loop ok"),
         TaskExit::GroupExited(EXIT),
@@ -200,17 +152,57 @@ fn ubuntu_bash_script_matches_linux() {
     assert_eq!(done.live_frames_after_teardown, 0);
 }
 
-/// `expected.txt` is what Linux prints: the same script in the same image under docker.
+fn docker(args: &[&str]) -> Option<std::process::Output> {
+    Command::new("timeout")
+        .arg("300")
+        .arg("docker")
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .ok()
+}
+
+/// `expected.txt` is what Linux prints: the same script in the fixture's tarball
+/// imported into docker, without the two files docker adds (`/.dockerenv`, `/etc/mtab`).
 #[test]
 fn ubuntu_expected_output_is_linux() {
-    if !docker_usable() {
+    let dir = fixture_dir();
+    let (tarball, stamp) = (
+        dir.join("ubuntu-base.tar.gz"),
+        dir.join("ubuntu-rootfs.sha256"),
+    );
+    let Ok(sha) = std::fs::read_to_string(&stamp) else {
+        eprintln!(
+            "SKIP: {} missing: run `cargo xtask fixtures --ubuntu`",
+            stamp.display()
+        );
+        return;
+    };
+    if !docker(&["info"]).is_some_and(|o| o.status.success()) {
         eprintln!("SKIP: docker is not usable, so expected.txt is not re-checked against Linux");
         return;
     }
-    let out = Command::new("timeout")
-        .args(["300", "docker", "run", "--rm", IMAGE, "bash", "-lc", SCRIPT])
-        .output()
-        .expect("docker run");
+    let image = format!("rvisor-ubuntu-base:{}", &sha.trim()[..12]);
+    if !docker(&["image", "inspect", &image]).is_some_and(|o| o.status.success()) {
+        let tar = tarball.to_str().expect("utf-8 fixture path");
+        let imported = docker(&["import", tar, &image]).expect("docker import");
+        assert!(imported.status.success(), "{imported:?}");
+    }
+    let out = docker(&[
+        "run",
+        "--rm",
+        &image,
+        "bash",
+        "-c",
+        r#"rm -f /.dockerenv /etc/mtab; exec bash -lc "$0""#,
+        SCRIPT,
+    ])
+    .expect("docker run");
     assert_eq!(out.status.code(), Some(EXIT), "{out:?}");
-    assert_eq!(String::from_utf8_lossy(&out.stdout), EXPECTED);
+    let text = String::from_utf8_lossy(&out.stdout);
+    if ASSERT_SECTIONS {
+        assert_eq!(text, EXPECTED);
+    } else if text != EXPECTED {
+        eprintln!("NOT ASSERTED on this arch: native output differs from expected.txt:\n{text}");
+    }
 }
