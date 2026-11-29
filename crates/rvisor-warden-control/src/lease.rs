@@ -95,13 +95,13 @@ impl LeaseFence {
 
 #[cfg(test)]
 mod tests {
-    use rvisor_protocol::{Attempt, BlobId, PlacementEpoch, SandboxId};
+    use rvisor_protocol::{Attempt, BlobId, JobId, PlacementEpoch};
 
     use super::*;
 
     fn sample_start(lease_deadline_ms: u64) -> WardenStartColdBoot {
         WardenStartColdBoot {
-            sandbox_id: SandboxId::new(1, 1),
+            job_id: JobId::new(1, 1),
             worker_id: 7,
             attempt: Attempt(1),
             epoch: PlacementEpoch(1),

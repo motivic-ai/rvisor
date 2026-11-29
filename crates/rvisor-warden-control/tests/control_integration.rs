@@ -15,8 +15,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use rvisor_protocol::{
-    Attempt, BlobClass, BlobId, BlobTag, HashAlgorithm, PROTOCOL_VERSION, PlacementEpoch,
-    RECORD_VERSION, SandboxId,
+    Attempt, BlobClass, BlobId, BlobTag, HashAlgorithm, JobId, PROTOCOL_VERSION, PlacementEpoch,
+    RECORD_VERSION,
 };
 use rvisor_warden_control::{
     ControlCommand, ControlError, DEFAULT_MAX_FRAME_PAYLOAD_LEN, ExitJournal, ExitReason,
@@ -56,7 +56,7 @@ fn connect_client(sock: &Path) -> UnixStream {
 
 fn sample_start(lease_deadline_ms: u64) -> WardenStartColdBoot {
     WardenStartColdBoot {
-        sandbox_id: SandboxId::new(1, 7),
+        job_id: JobId::new(1, 7),
         worker_id: 42,
         attempt: Attempt(1),
         epoch: PlacementEpoch(3),
@@ -75,7 +75,7 @@ fn sample_start(lease_deadline_ms: u64) -> WardenStartColdBoot {
 fn sample_exit(exit_code: i32, reason: ExitReason) -> ExitRecord {
     ExitRecord {
         record_version: RECORD_VERSION,
-        sandbox_id: SandboxId::new(1, 7),
+        job_id: JobId::new(1, 7),
         reason,
         worker_id: 42,
         epoch: PlacementEpoch(3),
@@ -769,7 +769,7 @@ fn atomic_exit_journal_concurrent_readers_never_observe_truncation() {
                 Ok(None) => {}
                 Ok(Some(rec)) => {
                     assert_eq!(rec.record_version, RECORD_VERSION);
-                    assert_eq!(rec.sandbox_id, SandboxId::new(1, 7));
+                    assert_eq!(rec.job_id, JobId::new(1, 7));
                     observed_valid += 1;
                 }
                 Err(err) => panic!("concurrent reader observed invalid/truncated journal: {err}"),

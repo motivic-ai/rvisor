@@ -170,7 +170,7 @@ impl Drop for TempFileGuard {
 
 #[cfg(test)]
 mod tests {
-    use rvisor_protocol::{Attempt, ExitReason, PlacementEpoch, RECORD_VERSION, SandboxId};
+    use rvisor_protocol::{Attempt, ExitReason, JobId, PlacementEpoch, RECORD_VERSION};
 
     use super::*;
 
@@ -195,7 +195,7 @@ mod tests {
     fn sample_record(code: i32) -> ExitRecord {
         ExitRecord {
             record_version: RECORD_VERSION,
-            sandbox_id: SandboxId::new(2, 42),
+            job_id: JobId::new(2, 42),
             reason: ExitReason::Exited,
             worker_id: 9,
             epoch: PlacementEpoch(3),

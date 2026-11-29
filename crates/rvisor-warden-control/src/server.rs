@@ -728,99 +728,105 @@ fn handle_client_message(
     let corr_id = header.correlation_id;
     match msg {
         WardenControlMessage::QueryStatus => {
-            let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-            let status = state.lifecycle.status();
-            let Ok(status_frame) = WardenControlMessage::Status(status).encode_frame(corr_id)
-            else {
-                return false;
+            let (status_frame, exited_frame) = {
+                let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                let status = state.lifecycle.status();
+                let Ok(status_frame) = WardenControlMessage::Status(status).encode_frame(corr_id)
+                else {
+                    return false;
+                };
+
+                // If the warden already exited, also deliver the recorded ExitRecord once on
+                // this connection so a reconnecting worker receives it cleanly without polling.
+                let exited_frame = if let LifecycleState::Exited { record } = state.lifecycle
+                    && let Some(entry) = state.clients.get_mut(&client_id)
+                    && !entry.exited_sent
+                {
+                    entry.exited_sent = true;
+                    WardenControlMessage::Exited(record)
+                        .encode_frame(corr_id)
+                        .ok()
+                } else {
+                    None
+                };
+                (status_frame, exited_frame)
             };
+
             if conn.send_frame(&status_frame).is_err() {
                 return false;
             }
-
-            // If the warden already exited, also deliver the recorded ExitRecord once on
-            // this connection so a reconnecting worker receives it cleanly without polling.
-            if let LifecycleState::Exited { record } = state.lifecycle
-                && let Some(entry) = state.clients.get_mut(&client_id)
-                && !entry.exited_sent
+            if let Some(frame) = exited_frame
+                && conn.send_frame(&frame).is_err()
             {
-                entry.exited_sent = true;
-                if let Ok(exited_frame) = WardenControlMessage::Exited(record).encode_frame(corr_id)
-                    && conn.send_frame(&exited_frame).is_err()
-                {
-                    return false;
-                }
+                return false;
             }
             true
         }
         WardenControlMessage::StartColdBoot(start) => {
-            let mut guard = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-            let state = &mut *guard;
-            match state.lifecycle {
-                LifecycleState::Idle => {
-                    let Some(tx) = state.cmd_tx.as_ref() else {
-                        return conn
-                            .send_error(
-                                corr_id,
-                                error_codes::INVALID_STATE,
-                                "warden control server is shutting down",
-                            )
-                            .is_ok();
-                    };
+            let err_msg: Option<&'static str> = {
+                let mut guard = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                let state = &mut *guard;
+                match state.lifecycle {
+                    LifecycleState::Idle => {
+                        if let Some(tx) = state.cmd_tx.as_ref() {
+                            let fence = LeaseFence::from_start(&start);
+                            state.lifecycle = LifecycleState::Starting {
+                                start_client_id: client_id,
+                                start_correlation_id: corr_id,
+                            };
+                            state.lease_fence = Some(fence);
 
-                    let fence = LeaseFence::from_start(&start);
-                    state.lifecycle = LifecycleState::Starting {
-                        start_client_id: client_id,
-                        start_correlation_id: corr_id,
-                    };
-                    state.lease_fence = Some(fence);
-
-                    if tx.send(ControlCommand::StartColdBoot(start)).is_err() {
-                        state.lifecycle = LifecycleState::Idle;
-                        state.lease_fence = None;
-                        return conn
-                            .send_error(
-                                corr_id,
-                                error_codes::INVALID_STATE,
-                                "warden runtime command receiver closed",
-                            )
-                            .is_ok();
+                            if tx.send(ControlCommand::StartColdBoot(start)).is_err() {
+                                state.lifecycle = LifecycleState::Idle;
+                                state.lease_fence = None;
+                                Some("warden runtime command receiver closed")
+                            } else {
+                                None
+                            }
+                        } else {
+                            Some("warden control server is shutting down")
+                        }
                     }
-                    true
+                    LifecycleState::Starting { .. } | LifecycleState::Running => {
+                        Some("warden already started")
+                    }
+                    LifecycleState::Exited { .. } => Some("warden already exited"),
                 }
-                LifecycleState::Starting { .. } | LifecycleState::Running => conn
-                    .send_error(
-                        corr_id,
-                        error_codes::INVALID_STATE,
-                        "warden already started",
-                    )
-                    .is_ok(),
-                LifecycleState::Exited { .. } => conn
-                    .send_error(corr_id, error_codes::INVALID_STATE, "warden already exited")
+            };
+            match err_msg {
+                None => true,
+                Some(msg) => conn
+                    .send_error(corr_id, error_codes::INVALID_STATE, msg)
                     .is_ok(),
             }
         }
         WardenControlMessage::Terminate(term) => {
-            let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-            match state.lifecycle {
-                LifecycleState::Exited { record } => {
-                    if let Some(entry) = state.clients.get_mut(&client_id) {
-                        entry.exited_sent = true;
+            let already_exited = {
+                let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                match state.lifecycle {
+                    LifecycleState::Exited { record } => {
+                        if let Some(entry) = state.clients.get_mut(&client_id) {
+                            entry.exited_sent = true;
+                        }
+                        Some(record)
                     }
-                    match WardenControlMessage::Exited(record).encode_frame(corr_id) {
-                        Ok(frame) => conn.send_frame(&frame).is_ok(),
-                        Err(_) => false,
+                    LifecycleState::Idle
+                    | LifecycleState::Starting { .. }
+                    | LifecycleState::Running => {
+                        state.last_terminate_corr_id = Some(corr_id);
+                        if let Some(tx) = state.cmd_tx.as_ref() {
+                            let _ = tx.send(ControlCommand::Terminate(term));
+                        }
+                        None
                     }
                 }
-                LifecycleState::Idle
-                | LifecycleState::Starting { .. }
-                | LifecycleState::Running => {
-                    state.last_terminate_corr_id = Some(corr_id);
-                    if let Some(tx) = state.cmd_tx.as_ref() {
-                        let _ = tx.send(ControlCommand::Terminate(term));
-                    }
-                    true
-                }
+            };
+            match already_exited {
+                None => true,
+                Some(record) => match WardenControlMessage::Exited(record).encode_frame(corr_id) {
+                    Ok(frame) => conn.send_frame(&frame).is_ok(),
+                    Err(_) => false,
+                },
             }
         }
         WardenControlMessage::Ready
