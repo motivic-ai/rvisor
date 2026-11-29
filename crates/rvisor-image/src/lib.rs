@@ -36,7 +36,7 @@ pub use format::{
 };
 pub use ingest::{
     DEFAULT_SMALL_FILE_THRESHOLD, IngestOptions, IngestResult, IngestStats, ingest_dir,
-    ingest_docker_save, ingest_oci_dir, ingest_oci_tar, ingest_single_binary,
+    ingest_docker_save, ingest_oci_dir, ingest_oci_tar, ingest_rootfs_tar, ingest_single_binary,
 };
 pub use reader::{DirEntryRef, ImageReader, MAX_SYMLINK_DEPTH, ResolvedExtent};
 pub use registry::{

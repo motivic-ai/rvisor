@@ -57,7 +57,7 @@ use crate::host::BackingRegistry;
 use crate::sys;
 use crate::xsave::HostXsave;
 
-use super::{prot_to_linux, resolve_map_source, validate_guest_range};
+use super::{prot_to_linux, resolve_device_range, resolve_map_source, validate_guest_range};
 
 // ---- Linux x86-64 syscall numbers ----
 const SYS_MMAP: usize = 9;
@@ -2176,7 +2176,7 @@ impl Platform for PtracePlatform {
             cpu_feature_masking: false,
             native_dirty_tracking: false,
             precise_fault_access: false,
-            device_mapping: false,
+            device_mapping: true,
             vcpu_thread_movable: false,
             fp_state: HostXsave::get().layout(),
         }
@@ -2285,7 +2285,12 @@ impl Platform for PtracePlatform {
     ) -> Result<(), PlatformError> {
         let sp = self.lookup_space(space)?;
         validate_guest_range(&X86_64_LAYOUT, at)?;
-        let resolved = resolve_map_source(&self.registry, &X86_64_LAYOUT, at, src)?;
+        let resolved = match src {
+            MapSource::Device(dev) => {
+                resolve_device_range(&self.registry, &X86_64_LAYOUT, at, dev)?
+            }
+            src => resolve_map_source(&self.registry, &X86_64_LAYOUT, at, src)?,
+        };
 
         let req = StubReq {
             op: OP_MMAP,

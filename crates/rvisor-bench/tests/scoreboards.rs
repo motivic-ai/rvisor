@@ -165,6 +165,14 @@ fn runtime_scoreboard_measures_native_and_handles_missing_runsc_and_warden_truth
             report.native.memory_kib,
             MetricCell::Measured { .. }
         ));
+        assert!(matches!(
+            report.native.tcp_rtt_us,
+            MetricCell::Measured { unit: "us", detail: Some(ref d), .. } if d.contains("p99=")
+        ));
+        assert!(matches!(
+            report.native.tcp_bulk_mbps,
+            MetricCell::Measured { value, unit: "Mbps", .. } if value > 0.0
+        ));
     }
     assert!(matches!(report.runsc.startup_ms, MetricCell::Empty { .. }));
     assert!(matches!(
@@ -186,6 +194,11 @@ fn runtime_scoreboard_measures_native_and_handles_missing_runsc_and_warden_truth
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     assert!(diff.contains("native.syscall_libc_ns"), "{diff}");
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    assert!(diff.contains("native.tcp_rtt_us") && diff.contains("native.tcp_bulk_mbps"));
 }
 
 #[cfg(unix)]
