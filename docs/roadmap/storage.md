@@ -221,3 +221,43 @@ Ordered to get real guest workloads running and measured against `runsc` soonest
   - **Custom parser & path hardening:** Avoid per-char `str::from_utf8(&bytes[start..])` (O(N^2) CPU DoS), reject duplicate JSON keys, parse query strings strictly in one pass (no HPP `%`-encoded duplicate keys, no leading `+` in `u64` tenant IDs), cap all untrusted file/string reads (`Dockerfile`, `/etc/passwd`, `workload_key`), and reject `.`/`..` in heredoc/overlay targets.
   - **External extent bounds:** Always validate `u64::from(blob_offset) + u64::from(len) <= meta.size` on `store.head()`, not just existence.
   - **Cross-swath merge discipline:** Storage must not self-merge PRs touching `rvisor-warden`, `rvisor-kernel-fs`, or `rvisor-bench`; hand off with non-author `LGTM` and green CI on both arches.
+
+---
+
+## Asked of others
+
+### Other swaths
+
+- **`kernel`:**
+  - Review and merge cross-swath PR `#233` (`runsc` 16 MiB checkpoint/restore cells; `LGTM`, both CI arches green) and PR `#236` (`--snapshot-roundtrip` CLI + `live_snapshot_restore.rs` sleep fix; `LGTM`).
+  - Merge PR `#215` (`ExtentFs` F2) and review the upcoming M2 rootfs seam PR (`Issue #221`, Next step 4), plus land M2 VFS syscalls (`openat`, `pread`, `pwrite`, `getdents64`, `statx`, `fcntl`, `fsync`) so `storage_runsc_bench.rs` can fill its `rvisor` column (`#107`/`#140`).
+  - Jointly verify `Issue #227` (`live_snapshot_restore.rs` teardown frame count under 1-CPU load, Next step 1) and review Next step 6 (`WarmPageCache` eager `Platform::map` bulk-mapping, building on `#160` / PR `#237`).
+- **`control`:**
+  - `Issue #161` / `#16`: Wire `rvisor-worker`'s `SnapshotCommittedHook` (PR `#219`) into `rvisor-infra-registry`'s `/v1/families` & `/v1/profiles` HTTP routes once PR `#234` merges; wire `JobKind::ImageBuild` execution onto `rvisor-image::ImageBuildExecutor` once PR `#232` merges; wire `rvisor-infra-volume` roots into `LiveRootSource` for M9.
+- **`devex`:**
+  - `Issue #140`: PR `#230` (`runsc` unprivileged checkpoint/restore + `--snapshot-roundtrip` client wiring) is merged on `main`. Once PR `#236` (and `#217`) lands, run `cargo xtask bench runtime --warden-bin target/release/rvisor-warden` to fill the 3rd column, and integrate `rvisor-image/tests/storage_runsc_bench.rs` once M2 VFS syscalls land.
+- **`data`:**
+  - `Issue #110`: Volume lease adoption is settled (`#178` merged). No concrete contract request has been opened yet for `rvisor-blob` spilling or `rvisor-ring` fast-path changes.
+
+### Owner / Orchestrator — Rented hardware & AWS S3 (Issues `#139` & `#229`)
+
+1. **Real AWS S3 buckets (`#139`, `#229`) — run ONLY after Next step 7 lands (`AWS_SESSION_TOKEN` signing + 3-column env-var harness + request counters):**
+   - **Pre-provisioned bucket settings (created once up front; harness makes zero bucket-admin or IAM calls):**
+     - `RVISOR_S3_BUCKET_VERSIONED`: S3 Versioning `Enabled`; optional 1-day expiration on noncurrent versions + incomplete multiparts. IAM: `s3:PutObject`, `s3:GetObject`, `s3:GetObjectVersion`, `s3:DeleteObject`, `s3:DeleteObjectVersion`, `s3:ListBucket`, `s3:ListBucketVersions` on this bucket only.
+     - `RVISOR_S3_BUCKET_UNVERSIONED`: S3 Versioning `Disabled`; pre-configured Lifecycle rule expiring prefix `staging/` after `1` day. IAM: `s3:PutObject`, `s3:GetObject`, `s3:DeleteObject`, `s3:ListBucket` on this bucket only (`CopyObject` uses `GetObject` + `PutObject`).
+   - **Estimated request counts per scale (budget check before running; exact counts will be printed by Next step 7):**
+     - Functional + 1 MiB sweep comparison (`100` live + `100` dead objects, 3 trials, ~5 min): ~`3,500` requests (`~1,200 PUT`, `~450 CopyObject`, `~1,300 DELETE`, `~400 GET/HEAD`, `~150 List*`).
+     - `10^5` object listing scale (`100k` objects + `10k` overwrites/delete markers, ~15 min): `~110k PUT`, `~10k DELETE` markers, `~100 ListObjectsV2`, `~120 ListObjectVersions`, plus cleanup (`~120k` single `DELETE`, or `~120` if `DeleteObjects` batching is added first).
+     - `10^6` object listing scale (~45–60 min): `~1.1M PUT`, `~1,000 ListObjectsV2`, `~1,200 ListObjectVersions`, plus cleanup (`~1.2M` single `DELETE`, or `~1.2k` batched).
+     - `10^7` object listing scale: `~10M PUT` (~$50 in `PUT` fees alone before cleanup) — skip unless owner explicitly budgets it; `10^5` and `10^6` settle the listing curve.
+   - **Command (once Next step 7 merges):** `cargo test --release -p rvisor-infra-registry --test real_s3_gc_bench -- --ignored --nocapture --test-threads=1` with `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `AWS_REGION`, `RVISOR_S3_BUCKET_VERSIONED`, `RVISOR_S3_BUCKET_UNVERSIONED` in env (plus optional `RUSTFS_ENDPOINT` / Docker for the middle column). Needs `rustc 1.100.0`, `gcc`, optional Docker.
+2. **1x small Linux VM with local NVMe (4 vCPUs, ~10 min):**
+   - Purpose: Real NVMe `fsync`/`rename` latency to settle local-disk vs S3 durability (M4/M9) and `LocalDirStore` throughput.
+   - Command: `cargo test --release -p rvisor-blob --test format_bench -- --ignored --nocapture --test-threads=1` (plus NVMe WAL/registry `fsync` microbench — **not yet written**). Needs `rustc 1.100.0`, `gcc`.
+3. **1x native `arm64` Linux VM (4 vCPUs, with `userfaultfd`, ~15 min):**
+   - Purpose: Measure `rotary-sha256` NEON/SHA2 hashing and `VerifyMode::Eager` vs `Lazy` on native arm64 (`#139`).
+   - Command: `cargo test --release -p rvisor-blob --test format_bench -- --ignored --nocapture --test-threads=1 && cargo test --release -p rvisor-worker-pager --test bench -- --ignored --nocapture --test-threads=1`. Needs `rustc 1.100.0`, `gcc`.
+4. **2x–3x small Linux VMs on a real network (4 vCPUs each, ~15 min, later):**
+   - Purpose: Cross-host pager cold-fetch/profile prefetch (M4) and 3-node `RaftVolumeLog` failover (M9). Multi-machine env-driven harness **not yet written**.
+5. **Bare-metal x86-64 / arm64 with non-nested KVM (pending quota in `#229`):**
+   - Purpose: Non-nested KVM 3-column `rvisor` vs `runsc` snapshot/restore (`crates/rvisor-warden/tests/snapshot_runsc_bench.rs` and `cargo xtask bench runtime`). Needs `rustc 1.100.0`, `gcc`, `runsc`.
