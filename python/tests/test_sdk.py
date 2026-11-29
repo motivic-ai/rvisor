@@ -1660,6 +1660,77 @@ class TestSdkModalSurfaceAndTransport(unittest.TestCase):
         finally:
             srv.close()
 
+    def test_e2e_runtime_bench_table_and_comparison(self) -> None:
+        import importlib.util
+        import sys
+
+        e2e_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "e2e", "run_e2e.py"))
+        mod_name = "rvisor_run_e2e_test_mod"
+        spec = importlib.util.spec_from_file_location(mod_name, e2e_path)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[mod_name] = mod
+        try:
+            spec.loader.exec_module(mod)
+        finally:
+            sys.modules.pop(mod_name, None)
+
+        disabled = mod._collect_runtime_comparison(enabled=False)
+        self.assertFalse(disabled["enabled"])
+        self.assertEqual(disabled["rvisor"]["status"], "skipped")
+
+        sample_rc = {
+            "enabled": True,
+            "source": "rvisor-bench",
+            "workload": "freestanding-static-elf (6-syscall zero-libc: noop, getpid, mmap-fault, VmRSS)",
+            "columns": {
+                "native": {
+                    "startup_ms": {"status": "measured", "value": 0.20, "unit": "ms"},
+                    "syscall_ns": {"status": "measured", "value": 78.0, "unit": "ns/call"},
+                    "page_fault_us": {"status": "measured", "value": 1.15, "unit": "us/4KiB"},
+                    "memory_kib": {"status": "measured", "value": 20.0, "unit": "KiB"},
+                    "snapshot_ms": {"status": "empty", "reason": "no meaning for native host process"},
+                    "restore_ms": {"status": "empty", "reason": "no meaning for native host process"},
+                },
+                "runsc": {
+                    "release": "runsc version release-20261123.2",
+                    "platform": "systrap",
+                    "startup_ms": {"status": "measured", "value": 31.86, "unit": "ms"},
+                    "syscall_ns": {"status": "measured", "value": 2142.0, "unit": "ns/call"},
+                    "page_fault_us": {"status": "measured", "value": 2.09, "unit": "us/4KiB"},
+                    "memory_kib": {"status": "measured", "value": 48790.0, "unit": "KiB"},
+                    "snapshot_ms": {"status": "empty", "reason": "unavailable under rootless runsc do"},
+                    "restore_ms": {"status": "empty", "reason": "unavailable under rootless runsc do"},
+                },
+                "rvisor": {
+                    "release": "rvisor-warden",
+                    "platform": "warden-direct",
+                    "startup_ms": {"status": "measured", "value": 3.64, "unit": "ms"},
+                    "syscall_ns": {"status": "measured", "value": 50529.84, "unit": "ns/call"},
+                    "page_fault_us": {"status": "measured", "value": 100.29, "unit": "us/4KiB"},
+                    "memory_kib": {"status": "measured", "value": 3465.0, "unit": "KiB"},
+                    "snapshot_ms": {"status": "empty", "reason": "not wired"},
+                    "restore_ms": {"status": "empty", "reason": "not wired"},
+                },
+            },
+        }
+        table = mod._format_runtime_table(sample_rc)
+        self.assertIn("| Metric | native (host) | runsc (runsc version release-20261123.2, --platform=systrap) | rvisor |", table)
+        self.assertIn("3.64 ms", table)
+        self.assertIn("3465.00 KiB", table)
+
+        cur_sb = {
+            "create_ms": {"p50": 1.0, "p99": 2.0},
+            "runtime_comparison": sample_rc,
+        }
+        base_sb = {
+            "create_ms": {"p50": 1.0, "p99": 2.0},
+            "runtime_comparison": sample_rc,
+        }
+        diff_lines = mod._compare_scoreboards(cur_sb, base_sb)
+        self.assertTrue(any("runtime.rvisor.startup_ms" in line for line in diff_lines))
+        self.assertTrue(any("runtime.native.memory_kib" in line for line in diff_lines))
+
 
 if __name__ == "__main__":
     unittest.main()
