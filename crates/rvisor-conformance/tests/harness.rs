@@ -902,23 +902,42 @@ fn rvisor_direct_runner_invokes_run_flag_and_decodes_signal_exit_codes() {
     let bins = tmp.path().join("bins");
     fs::create_dir_all(&bins).unwrap();
 
-    // Mock `rvisor-warden --run <elf> -- <guest-args...>` wrapper script.
-    // Rejects `--gtest_output=json:` so Tier 0 no-VFS wardens never abort on fopen().
+    // Mock `rvisor-warden --rootfs <root> --run <guest-path> -- <guest-args...>`: checks the
+    // staged guest root and the guest environment, then runs the binary from the root.
+    // Rejects `--gtest_output=json:`, which no runner passes.
     let mock_warden = tmp.path().join("mock-warden");
     write_exec_script(
         &mock_warden,
         r#"#!/bin/sh
 set -e
-if [ "$1" != "--run" ]; then
-  echo "expected --run as first arg, got: $1" >&2
+if [ "$1" != "--rootfs" ] || [ "$3" != "--run" ]; then
+  echo "expected --rootfs <root> --run <guest-path>, got: $*" >&2
   exit 2
 fi
 if [ "${RVISOR_PLATFORM:-}" != "ptrace" ]; then
   echo "expected RVISOR_PLATFORM=ptrace, got: ${RVISOR_PLATFORM:-}" >&2
   exit 4
 fi
-BIN="$2"
-shift 2
+ROOT="$2"
+BIN="$4"
+shift 4
+case "$BIN" in
+  /conformance/*) ;;
+  *) echo "unexpected guest path $BIN" >&2; exit 5 ;;
+esac
+test -x "$ROOT$BIN"
+if [ "$BIN" = /conformance/brk_test ]; then
+  test -f "$ROOT/conformance/helpers/exec_basic_workload"
+else
+  test ! -e "$ROOT/conformance/helpers/exec_basic_workload"
+fi
+test -f "$ROOT/bin/busybox"
+test "$(readlink "$ROOT/bin/sh")" = busybox
+test "$(readlink "$ROOT/bin/true")" = busybox
+test "$TEST_TMPDIR" = /tmp
+test "$TMPDIR" = /tmp
+test "$TEST_SRCDIR" = /conformance
+test "$RVISOR_RUNFILES_DIR" = /conformance
 if [ "${1:-}" = "--" ]; then
   shift
 fi
@@ -930,9 +949,18 @@ for arg in "$@"; do
       ;;
   esac
 done
-exec "$BIN" "$@"
+exec "$ROOT$BIN" "$@"
 "#,
     );
+    fs::create_dir_all(bins.join("helpers")).unwrap();
+    fs::write(bins.join("helpers/exec_basic_workload"), b"helper").unwrap();
+    fs::write(
+        bins.join("manifest.json"),
+        r#"{"targets": [{"name": "brk_test", "categories": ["needs-helpers"]}]}"#,
+    )
+    .unwrap();
+    let busybox = tmp.path().join("busybox");
+    fs::write(&busybox, b"busybox").unwrap();
 
     // Passing guest printing stdout gtest lines (no gtest JSON file written).
     write_exec_script(
@@ -959,6 +987,7 @@ exit 139
             warden_bin: mock_warden.clone(),
             mode: WardenMode::Direct,
             platform: Some("ptrace".into()),
+            busybox: Some(busybox.clone()),
         },
         jobs: 2,
         timeout: Duration::from_secs(5),
@@ -989,6 +1018,7 @@ exit 139
         warden_bin: mock_warden.clone(),
         mode: WardenMode::Direct,
         platform: Some("bogus".into()),
+        busybox: None,
     };
     assert!(validate_runner(&bogus).is_err());
     let cli = |extra: &[&str]| {
@@ -1127,6 +1157,7 @@ fn rvisor_runner_speaks_warden_control_protocol_against_mock_warden() {
         warden_bin: "/nonexistent/rvisor-warden".into(),
         mode: WardenMode::ControlSocket,
         platform: None,
+        busybox: None,
     })
     .unwrap_err();
     assert!(err.contains("warden binary not found"), "unexpected: {err}");
