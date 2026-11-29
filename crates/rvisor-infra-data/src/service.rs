@@ -1930,7 +1930,7 @@ impl DataService {
                             let PrimitiveBody::Queue(ref queue) = entry_ref.body else {
                                 unreachable!();
                             };
-                            let resp = queue.commit_put_batch(first_seq, stored, clock.now_ms());
+                            let resp = queue.commit_put_batch(first_seq, stored, clock.as_ref());
                             enc.write_u64(resp.first_seq);
                             enc.write_u64(resp.last_seq);
                             enc.write_u64(resp.backlog);
@@ -2935,9 +2935,9 @@ impl DataService {
             if let Err(err) = self.commit_wal_bytes(w.as_slice()) {
                 return (Err(err), recycled);
             }
-            queue.commit_put_batch(first_seq, stored, self.clock.now_ms())
+            queue.commit_put_batch(first_seq, stored, self.clock.as_ref())
         } else {
-            queue.put_batch(stored, self.clock.now_ms())
+            queue.put_batch(stored, self.clock.as_ref())
         };
 
         out.write_u64(resp.first_seq);
@@ -4890,7 +4890,7 @@ impl DataService {
                 if let Ok(entry) = self.lookup_object_kind(object_id, ObjectKind::Queue)
                     && let PrimitiveBody::Queue(ref q) = entry.body
                 {
-                    q.commit_put_batch(first_seq, items, self.clock.now_ms());
+                    q.commit_put_batch(first_seq, items, self.clock.as_ref());
                 }
             }
             WAL_CMD_QUEUE_ACK_SEQS => {

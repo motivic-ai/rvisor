@@ -207,7 +207,7 @@ impl QueueObject {
         &self,
         first_seq: u64,
         items: Vec<StoredValue>,
-        now_ms: u64,
+        clock: &dyn Clock,
     ) -> QueuePutResp {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if items.is_empty() {
@@ -217,6 +217,7 @@ impl QueueObject {
                 backlog: g.ready.len() as u64,
             };
         }
+        let stamp = put_stamp(clock.now_ms());
         let end_seq = first_seq + items.len() as u64;
         if end_seq > g.next_seq {
             g.next_seq = end_seq;
@@ -227,7 +228,7 @@ impl QueueObject {
             g.ready.push_back(QueueEntry {
                 seq,
                 attempts: 0,
-                put_stamp: put_stamp(now_ms),
+                put_stamp: stamp,
                 payload,
             });
         }
@@ -244,7 +245,7 @@ impl QueueObject {
     }
 
     /// Enqueue a batch of payloads under one mutex acquisition (non-durable hot path).
-    pub fn put_batch(&self, items: Vec<StoredValue>, now_ms: u64) -> QueuePutResp {
+    pub fn put_batch(&self, items: Vec<StoredValue>, clock: &dyn Clock) -> QueuePutResp {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if items.is_empty() {
             return QueuePutResp {
@@ -253,6 +254,7 @@ impl QueueObject {
                 backlog: g.ready.len() as u64,
             };
         }
+        let stamp = put_stamp(clock.now_ms());
         let first_seq = g.next_seq;
         for payload in items {
             let seq = g.next_seq;
@@ -261,7 +263,7 @@ impl QueueObject {
             g.ready.push_back(QueueEntry {
                 seq,
                 attempts: 0,
-                put_stamp: put_stamp(now_ms),
+                put_stamp: stamp,
                 payload,
             });
         }
@@ -907,10 +909,8 @@ mod tests {
         }
 
         fn put(&self, payload: &[u8]) {
-            self.queue.put_batch(
-                vec![StoredValue::Inline(payload.to_vec())],
-                self.clock.now_ms(),
-            );
+            self.queue
+                .put_batch(vec![StoredValue::Inline(payload.to_vec())], &self.clock);
         }
 
         fn get(&self, max_items: u32) -> Vec<u64> {
@@ -1088,7 +1088,7 @@ mod tests {
         replayed.queue.commit_put_batch(
             0,
             vec![StoredValue::Inline(b"a".to_vec())],
-            replayed.clock.now_ms(),
+            &replayed.clock,
         );
         assert_eq!(replayed.age_ms(), Some(0));
         replayed.clock.advance_ms(40);
