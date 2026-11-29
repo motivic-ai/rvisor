@@ -74,8 +74,8 @@ pub use shm_nic::{
 };
 pub use switch::{
     CaptureEgressSink, EgressPacket, EgressReturn, EgressSink, EgressUplink, ImportedSandboxState,
-    ManualClock, MonotonicClock, MoveInSummary, MoveOutSummary, SandboxRegistration, Switch,
-    SwitchConfig, SwitchError, SwitchStats, SystemMonotonicClock,
+    ManualClock, MonotonicClock, MoveInSummary, MoveOutSummary, ReturnError, SandboxRegistration,
+    Switch, SwitchConfig, SwitchError, SwitchStats, SystemMonotonicClock,
 };
 pub use tunnel::{
     AEAD_ENVELOPE_OVERHEAD, AEAD_ENVELOPE_PREFIX_LEN, AeadEnvelopePrefix,

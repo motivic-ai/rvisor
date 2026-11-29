@@ -162,10 +162,18 @@ pub trait EgressUplink: Send + Sync {
 
 /// The return half of an [`EgressUplink`], implemented by [`Switch`].
 pub trait EgressReturn: Send + Sync {
-    /// Put `frame` on `job_id`'s NIC. `Err` hands the frame back when the NIC is full, to be
-    /// offered again; a frame dropped for good (unknown sandbox, expired lease, rate limit)
-    /// is `Ok`.
-    fn deliver(&self, job_id: JobId, frame: NicFrame) -> Result<(), NicFrame>;
+    /// Put `frame` on `job_id`'s NIC. A frame dropped by the receive rate limit is `Ok`.
+    fn deliver(&self, job_id: JobId, frame: NicFrame) -> Result<(), ReturnError>;
+}
+
+/// Why [`EgressReturn::deliver`] did not put a frame on a NIC.
+#[derive(Debug)]
+pub enum ReturnError {
+    /// The NIC is full: the frame, to be offered again.
+    Full(NicFrame),
+    /// The sandbox is not registered here or its lease has expired: the uplink drops (and
+    /// resets) its flows, since it may already run elsewhere.
+    Gone,
 }
 
 // ============================================================================
@@ -469,17 +477,17 @@ impl Switch {
 
     /// Deliver a frame an [`EgressUplink`] produced to `job_id`'s NIC, under the same lease
     /// fence and receive rate limit as tunnelled traffic. See [`EgressReturn::deliver`].
-    pub fn deliver_egress_return(&self, job_id: JobId, frame: NicFrame) -> Result<(), NicFrame> {
+    pub fn deliver_egress_return(&self, job_id: JobId, frame: NicFrame) -> Result<(), ReturnError> {
         let now = self.clock.now_ms();
         let bytes = frame.payload.len() as u64;
         let mut st = self.state.lock().unwrap();
         let Some(sb) = st.sandboxes.get_mut(&job_id) else {
             st.stats.egress_return_drops += 1;
-            return Ok(());
+            return Err(ReturnError::Gone);
         };
         if now >= sb.lease_deadline_ms {
             st.stats.lease_fenced_drops += 1;
-            return Ok(());
+            return Err(ReturnError::Gone);
         }
         if !sb.rx_limiter.allow(bytes, 1, now) {
             st.stats.rate_limited_drops += 1;
@@ -487,7 +495,7 @@ impl Switch {
         }
         if sb.nic.rx_enqueue_batch(std::slice::from_ref(&frame)) == 0 {
             sb.rx_limiter.refund(bytes, 1);
-            return Err(frame);
+            return Err(ReturnError::Full(frame));
         }
         st.stats.egress_return_frames += 1;
         Ok(())
@@ -1842,7 +1850,7 @@ impl Switch {
 }
 
 impl EgressReturn for Switch {
-    fn deliver(&self, job_id: JobId, frame: NicFrame) -> Result<(), NicFrame> {
+    fn deliver(&self, job_id: JobId, frame: NicFrame) -> Result<(), ReturnError> {
         self.deliver_egress_return(job_id, frame)
     }
 }

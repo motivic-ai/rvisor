@@ -238,6 +238,30 @@ fn guest_send_all(sb: &Sandbox, sock: TcpSocketId, data: &[u8]) {
     }
 }
 
+/// The guest connection's `TCP_INFO` (Linux layout): its RTT estimates, window and losses.
+fn guest_tcp_info(sb: &Sandbox, sock: TcpSocketId) -> String {
+    let mut b = [0u8; 104];
+    if sb
+        .stack
+        .tcp_getsockopt(sock, 6, 11, &mut b, sb.now_us())
+        .is_err()
+    {
+        return "TCP_INFO unavailable".to_owned();
+    }
+    let w = |off: usize| u32::from_le_bytes(b[off..off + 4].try_into().unwrap());
+    format!(
+        "TCP_INFO: srtt {} us, rttvar {} us, cwnd {} segs, unacked {}, rcv_rtt {} us, rcv_space {} B, retrans total {}, rto {} us",
+        w(68),
+        w(72),
+        w(80),
+        w(24),
+        w(92),
+        w(96),
+        w(100),
+        w(8)
+    )
+}
+
 static GUEST_READS: AtomicU64 = AtomicU64::new(0);
 static GUEST_EMPTY_READS: AtomicU64 = AtomicU64::new(0);
 
@@ -286,6 +310,7 @@ fn rvisor_client(world: &World, sb: &Sandbox, port: u16) -> Sample {
     let up = t.elapsed();
     let cpu1 = world.stats().cpu_ns;
     Probe::take(world, sb).report("upload", &p0);
+    println!("probe upload guest {}", guest_tcp_info(sb, sock));
     sb.close(sock);
 
     let sock = guest_connect(sb, remote);
@@ -297,6 +322,7 @@ fn rvisor_client(world: &World, sb: &Sandbox, port: u16) -> Sample {
     let down = t.elapsed();
     let cpu3 = world.stats().cpu_ns;
     Probe::take(world, sb).report("download", &p2);
+    println!("probe download guest {}", guest_tcp_info(sb, sock));
     sb.close(sock);
 
     let per_gb =

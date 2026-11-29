@@ -148,28 +148,45 @@ it instead of the tunnel to an edge. One gateway thread runs one `mio` event loo
 keeps a `NetStack` whose one listener takes any destination
 (`NetStack::tcp_listen_any_destination`, never reachable from guest syscalls); a guest's SYN is
 held while an ordinary host `TcpStream` connects to the address the guest dialled, and only then
-does the stack complete the guest's handshake, so a refused or unreachable destination is a reset
-or a timeout in the guest, never an accepted connection. Bytes are copied between the two sides,
+does the stack complete the guest's handshake, so a destination that is refused, unreachable or
+silent is never an accepted connection: all three reach the guest as a reset (`ECONNREFUSED`), the
+last after `connect_timeout`, never as `ETIMEDOUT` or `EHOSTUNREACH`. Bytes are copied between the two sides,
 each read only while the other has room. UDP uses one host socket per sandbox source port and
 accepts replies only from addresses that source sent to. Replies go back through
 `Switch::deliver_egress_return`, under the sandbox's lease fence and receive rate limit, to the
-NIC of the sandbox that opened the flow. No root, no `CAP_NET_ADMIN`/`CAP_NET_RAW`, no namespace.
+NIC of the sandbox that opened the flow. When the switch reports a sandbox gone (unregistered, or
+its lease expired) the uplink resets that sandbox's host connections. No root, no `CAP_NET_ADMIN`/`CAP_NET_RAW`, no namespace.
 
 Destinations. The switch's egress policy runs first (deny-all, CIDR and domain rules; domain rules
 learn addresses from the DNS proxy's answers). The uplink then refuses, whatever the policy said:
 loopback, unspecified, private (RFC 1918), carrier-grade NAT (`100.64/10`), link-local
-(`169.254/16`, so the cloud metadata address), `192.0.0.0/24`, benchmarking (`198.18/15`),
-multicast, reserved and broadcast, any address this host owns (checked by binding it), and on the
+(`169.254/16`, so the cloud metadata address), `192.0.0.0/24`, benchmarking (`198.18/15`), the
+documentation ranges, `192.88.99.0/24`, `168.63.129.16` (a cloud platform's host service),
+multicast, reserved and broadcast, any address this host owns (checked by binding it; an error
+other than "address not available" counts as owned), and on the
 IPv6 side `::/64` (IPv4-mapped, -compatible and -translated forms), NAT64, 6to4, Teredo, ULA,
 link-local and multicast. It checks the address it is asked to connect to and that the host socket
-connected to exactly that address. `HostUplinkConfig::allow` (CIDRs) admits ranges explicitly and
+connected to exactly that address. `HostUplinkConfig::deny` (CIDRs) is checked first: **an operator
+must put the worker's own public address there when it sits behind 1:1 NAT** (it is not bound to an
+interface, so the host-address check misses it), and any provider address outside the built-in
+ranges. `HostUplinkConfig::allow` admits ranges explicitly, except loopback, unspecified and the
+host's own addresses, which only an entry naming exactly that address (`/32`) admits.
 `HostUplinkConfig::redirects` maps one dialled address to another (tests use it to reach loopback,
-which a guest cannot dial itself).
+which a guest cannot dial itself). A SYN carrying FIN or RST is dropped.
 
-Bounds. Flows per sandbox (256) and in total (4096, lowered to half the process's descriptor limit),
-a 30 s connect timeout covering the host connect and the guest's handshake, a 60 s UDP idle timeout,
-4 MiB of frames queued per sandbox towards the gateway thread, per-flow buffers of one 64 KiB chunk
-each way beyond the stacks' windows (1 MiB). An idle uplink blocks in one epoll wait: it wakes for its
+Bounds. Flows per sandbox (256) and in total (4096, lowered to half the process's descriptor limit;
+`stats().max_flows` shows the cap in force, so raise `RLIMIT_NOFILE` for the worker). Past three
+quarters of the total, a sandbox holding more than a quarter of an even share is refused new flows.
+UDP sockets: 64 per sandbox, one per source port; at that cap the idlest is closed for a new port.
+A 30 s connect timeout covering the host connect and the guest's handshake, a 60 s UDP idle timeout,
+4 MiB of frames queued per sandbox towards the gateway thread. Per flow, one 64 KiB chunk each way
+beyond the stacks' windows (1 MiB), and host sockets with fixed 256 KiB `SO_RCVBUF`/`SO_SNDBUF` (no
+kernel autotuning), so a sandbox that stops reading pins a bounded amount of kernel memory. The
+gateway serves sandboxes round-robin, one flow each per turn. `stats().running` is false if the
+gateway thread has stopped (alarm on it). A half-closed flow is closed when the other side resets or
+times out. When a full NIC refuses a frame, the gateway offers it again after 1 ms, backing off to
+64 ms (nothing tells it when the guest drains its ring), and the NIC's `rx_dropped_frames` counts
+the refusal although the frame is not lost. An idle uplink blocks in one epoll wait: it wakes for its
 sandboxes' frames, its sockets, the stacks' TCP timers, and a sweep every 5 s while it holds a sandbox. When a sandbox is unregistered or moves out, its host connections are reset.
 
 What it does not do. Connections through it are terminated on this worker, so they do not survive a

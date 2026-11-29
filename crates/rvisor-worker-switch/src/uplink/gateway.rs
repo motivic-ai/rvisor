@@ -2,8 +2,10 @@
 //!
 //! Per sandbox it keeps a `NetStack` whose one listener accepts any destination. A sandbox's
 //! SYN is held while a host socket connects to the address it dialled; only when that succeeds
-//! does the stack see the SYN and complete the handshake, so a refused or unreachable
-//! destination is a reset to the sandbox, never an accepted connection. Bytes are then copied
+//! does the stack see the SYN and complete the handshake, so a destination that is refused here,
+//! refuses the connection, is unreachable, or does not answer within the connect timeout is a
+//! reset to the sandbox (`ECONNREFUSED`, the last after the timeout), never an accepted
+//! connection. Bytes are then copied
 //! between the stack socket and the host socket, each side read only while the other has room.
 //! UDP needs no stack: one host socket per sandbox source port.
 
@@ -11,7 +13,7 @@ use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, VecDeque};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
@@ -24,7 +26,7 @@ use rvisor_kernel_net::addr::{
     DEFAULT_CONTROL_PREFIX, DEFAULT_PRIVATE_PREFIX, SandboxId, SandboxNetworkIdentity,
 };
 use rvisor_kernel_net::stack::NetStack;
-use rvisor_kernel_net::tcp::{TcpConfig, TcpSocketId};
+use rvisor_kernel_net::tcp::{TcpConfig, TcpSocketId, TcpState};
 use rvisor_kernel_net::wire::nic::{
     ChecksumMode, NIC_FLAG_GSO, NIC_FLAG_RX_CSUM, NIC_FLAG_TX_CSUM, NicFrameMeta, TxFrameSink,
 };
@@ -37,7 +39,7 @@ use crate::address::{
     tcp_flags,
 };
 use crate::nic::{NicFrame, NicFrameFlags, VirtNicFrameHeader};
-use crate::switch::EgressReturn;
+use crate::switch::{EgressReturn, ReturnError};
 
 /// Local address of every gateway stack. It never appears on the wire: the stack only answers
 /// from the addresses sandboxes dial.
@@ -56,6 +58,9 @@ const NIC_FULL_RETRY: Duration = Duration::from_millis(1);
 const NIC_FULL_RETRY_MAX: Duration = Duration::from_millis(64);
 
 const EAGAIN: i32 = 11;
+const EINPROGRESS: i32 = 115;
+/// `SO_RCVBUF` and `SO_SNDBUF` of every host TCP socket (the kernel doubles them).
+const HOST_SOCKET_BUFFER: usize = 256 << 10;
 const TCP_NODELAY: i32 = 1;
 const SO_LINGER: i32 = 13;
 
@@ -114,6 +119,10 @@ struct Sandbox {
     waits: HashMap<WaitToken, FlowKey>,
     udp: HashMap<SocketAddrV4, UdpFlow>,
     touched: bool,
+    /// This sandbox's flows waiting for a turn; the sandbox is on the gateway's `ready` while
+    /// `scheduled`.
+    ready: VecDeque<FlowKey>,
+    scheduled: bool,
 }
 
 enum Turn {
@@ -136,7 +145,8 @@ pub(super) struct Gateway {
     tokens: HashMap<Token, (JobId, FlowId)>,
     next_token: usize,
     flows: usize,
-    ready: VecDeque<(JobId, FlowKey)>,
+    /// Sandboxes with flows waiting for a turn, served one flow each in rotation.
+    ready: VecDeque<JobId>,
     touched: Vec<JobId>,
     connect_deadlines: BinaryHeap<Reverse<(Instant, u16, u64, FlowKey)>>,
     next_sweep: Option<Instant>,
@@ -145,6 +155,8 @@ pub(super) struct Gateway {
     scratch: Vec<u8>,
     /// Frames from sandboxes for their stacks, fed in one batch per sandbox and pass.
     rx_batch: Vec<(JobId, NicFrame)>,
+    /// Sandboxes the switch no longer delivers to (unregistered, lease expired), to drop.
+    gone: Vec<JobId>,
 }
 
 impl Gateway {
@@ -157,8 +169,14 @@ impl Gateway {
         if let Some(budget) = descriptor_budget() {
             config.max_flows = config.max_flows.min(budget);
         }
+        shared
+            .counters
+            .max_flows
+            .store(config.max_flows as u64, Ordering::Relaxed);
+        shared.counters.running.store(true, Ordering::Release);
         let admission = Admission {
             allow: config.allow.clone(),
+            deny: config.deny.clone(),
             redirects: config.redirects.clone(),
         };
         Self {
@@ -179,10 +197,19 @@ impl Gateway {
             nic_full_retry: None,
             scratch: vec![0u8; CHUNK],
             rx_batch: Vec::new(),
+            gone: Vec::new(),
         }
     }
 
     pub(super) fn run(mut self) {
+        struct Running<'a>(&'a AtomicBool);
+        impl Drop for Running<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        let shared = Arc::clone(&self.shared);
+        let _running = Running(&shared.counters.running);
         self.shared
             .counters
             .thread_id
@@ -206,10 +233,27 @@ impl Gateway {
             self.run_timers(now);
             self.accept_all();
             for _ in 0..self.ready.len() {
-                let Some((job, key)) = self.ready.pop_front() else {
+                let Some(job) = self.ready.pop_front() else {
                     break;
                 };
+                let Some(key) = self
+                    .sandboxes
+                    .get_mut(&job)
+                    .and_then(|sb| sb.ready.pop_front())
+                else {
+                    if let Some(sb) = self.sandboxes.get_mut(&job) {
+                        sb.scheduled = false;
+                    }
+                    continue;
+                };
                 self.turn(job, key);
+                if let Some(sb) = self.sandboxes.get_mut(&job) {
+                    if sb.ready.is_empty() {
+                        sb.scheduled = false;
+                    } else {
+                        self.ready.push_back(job);
+                    }
+                }
             }
             self.flush();
         }
@@ -290,8 +334,14 @@ impl Gateway {
                     SocketAddrV4::new(src, src_port),
                     SocketAddrV4::new(dst, dst_port),
                 );
-                let handshake = tcp_flags::SYN | tcp_flags::ACK | tcp_flags::RST | tcp_flags::FIN;
-                if flags & handshake == tcp_flags::SYN {
+                // The stack takes any SYN without ACK as a passive open; only `connect_turn`
+                // may hand it one, so every other SYN without ACK is dropped here.
+                if flags & (tcp_flags::SYN | tcp_flags::ACK) == tcp_flags::SYN
+                    && flags & (tcp_flags::FIN | tcp_flags::RST) != 0
+                {
+                    return self.count(|c| &c.unsupported_frames);
+                }
+                if flags & (tcp_flags::SYN | tcp_flags::ACK) == tcp_flags::SYN {
                     let flow = self
                         .sandboxes
                         .get_mut(&job)
@@ -354,6 +404,8 @@ impl Gateway {
                 waits: HashMap::new(),
                 udp: HashMap::new(),
                 touched: false,
+                ready: VecDeque::new(),
+                scheduled: false,
             }
         })
     }
@@ -407,20 +459,28 @@ impl Gateway {
                 && !flow.queued
             {
                 flow.queued = true;
-                self.ready.push_back((job, key));
+                sb.ready.push_back(key);
+                if !sb.scheduled {
+                    sb.scheduled = true;
+                    self.ready.push_back(job);
+                }
             }
         }
     }
 
     fn schedule(&mut self, job: JobId, key: FlowKey) {
-        if let Some(flow) = self
-            .sandboxes
-            .get_mut(&job)
-            .and_then(|sb| sb.tcp.get_mut(&key))
+        let Some(sb) = self.sandboxes.get_mut(&job) else {
+            return;
+        };
+        if let Some(flow) = sb.tcp.get_mut(&key)
             && !flow.queued
         {
             flow.queued = true;
-            self.ready.push_back((job, key));
+            sb.ready.push_back(key);
+            if !sb.scheduled {
+                sb.scheduled = true;
+                self.ready.push_back(job);
+            }
         }
     }
 
@@ -429,9 +489,11 @@ impl Gateway {
     }
 
     /// Deliver a frame built outside a stack. Nothing retransmits it, so a full NIC drops it.
-    fn deliver(&self, job: JobId, frame: NicFrame) {
-        if let Some(ret) = self.ret.upgrade() {
-            let _ = ret.deliver(job, frame);
+    fn deliver(&mut self, job: JobId, frame: NicFrame) {
+        if let Some(ret) = self.ret.upgrade()
+            && let Err(ReturnError::Gone) = ret.deliver(job, frame)
+        {
+            self.gone.push(job);
         }
     }
 
@@ -440,13 +502,20 @@ impl Gateway {
         Token(self.next_token)
     }
 
-    /// Whether `job` may open one more flow.
-    fn has_room(&self, job: JobId) -> bool {
-        let held = self
+    /// Whether `job` may open one more flow. Past three quarters of the total, a sandbox holding
+    /// more than a quarter of an even share of it is refused, so a few sandboxes cannot take
+    /// the whole budget from the rest.
+    fn has_room(&self, job: JobId, udp: bool) -> bool {
+        let (held, held_udp) = self
             .sandboxes
             .get(&job)
-            .map_or(0, |sb| sb.tcp.len() + sb.udp.len());
-        self.flows < self.config.max_flows && held < self.config.max_flows_per_sandbox
+            .map_or((0, 0), |sb| (sb.tcp.len() + sb.udp.len(), sb.udp.len()));
+        let max = self.config.max_flows;
+        let share = max / (4 * self.sandboxes.len().max(1));
+        self.flows < max
+            && held < self.config.max_flows_per_sandbox
+            && !(udp && held_udp >= self.config.max_udp_per_sandbox)
+            && !(self.flows >= max - max / 4 && held > share)
     }
 
     // ------------------------------------------------------------------------
@@ -461,12 +530,12 @@ impl Gateway {
                 return self.reset_syn(job, key, seq);
             }
         };
-        if !self.has_room(job) {
+        if !self.has_room(job, false) {
             self.count(|c| &c.refused_capacity);
             return self.reset_syn(job, key, seq);
         }
         let token = self.next_token();
-        let host = TcpStream::connect(target).and_then(|mut host| {
+        let host = connect_bounded(target).and_then(|mut host| {
             let interest = Interest::READABLE | Interest::WRITABLE;
             self.poll.registry().register(&mut host, token, interest)?;
             Ok(host)
@@ -514,7 +583,7 @@ impl Gateway {
     }
 
     /// Answer the SYN of `key` with a reset, as a closed port would.
-    fn reset_syn(&self, job: JobId, key: FlowKey, syn_seq: u32) {
+    fn reset_syn(&mut self, job: JobId, key: FlowKey, syn_seq: u32) {
         let (src, dst) = key;
         let rst = build_ipv4_tcp_packet(
             *dst.ip(),
@@ -585,7 +654,11 @@ impl Gateway {
                 sb.waits.insert(conn.wait_token(), key);
                 if !flow.queued {
                     flow.queued = true;
-                    self.ready.push_back((job, key));
+                    sb.ready.push_back(key);
+                    if !sb.scheduled {
+                        sb.scheduled = true;
+                        self.ready.push_back(job);
+                    }
                 }
             }
         }
@@ -650,7 +723,9 @@ impl Gateway {
                 if flow.phase == Phase::Connecting {
                     self.count(|c| &c.connect_failed);
                 }
-                if reset_sandbox {
+                // While `Accepting` the stack holds the handshake; with the flow gone,
+                // `accept_all` resets it with the right sequence numbers once it completes.
+                if reset_sandbox && flow.phase == Phase::Connecting {
                     self.reset_syn(job, key, syn_seq);
                 }
             }
@@ -682,7 +757,14 @@ impl Gateway {
             .get(&job)
             .is_some_and(|sb| sb.udp.contains_key(&src));
         if !known {
-            if !self.has_room(job) {
+            let at_udp_cap = self
+                .sandboxes
+                .get(&job)
+                .is_some_and(|sb| sb.udp.len() >= self.config.max_udp_per_sandbox);
+            if at_udp_cap {
+                self.evict_idlest_udp(job);
+            }
+            if !self.has_room(job, true) {
                 return self.count(|c| &c.refused_capacity);
             }
             let token = self.next_token();
@@ -748,10 +830,12 @@ impl Gateway {
             return;
         };
         let mut replies = Vec::new();
+        let mut reads = 0;
         for _ in 0..UDP_DATAGRAMS_PER_TURN {
             let Ok((n, from)) = flow.sock.recv_from(&mut self.scratch) else {
                 break;
             };
+            reads += 1;
             if let Some(&(dialled, _)) = flow.peers.iter().find(|(_, target)| *target == from) {
                 flow.last_active = now;
                 replies.push(build_ipv4_udp_packet(
@@ -767,7 +851,7 @@ impl Gateway {
                     .fetch_add(n as u64, Ordering::Relaxed);
             }
         }
-        if replies.len() == UDP_DATAGRAMS_PER_TURN {
+        if reads == UDP_DATAGRAMS_PER_TURN {
             // Edge-triggered: ask for the readiness again instead of draining one socket dry.
             let (token, registry) = (flow.token, self.poll.registry());
             let _ = registry.reregister(&mut flow.sock, token, Interest::READABLE);
@@ -820,6 +904,28 @@ impl Gateway {
     }
 
     /// Close idle UDP sockets and drop the stacks of sandboxes that hold nothing.
+    /// Close the UDP socket of `job` that has been idle longest, to make room for a new source
+    /// port: a guest that takes a fresh port per request keeps working at its cap.
+    fn evict_idlest_udp(&mut self, job: JobId) {
+        let Some(sb) = self.sandboxes.get_mut(&job) else {
+            return;
+        };
+        let Some(&src) = sb
+            .udp
+            .iter()
+            .min_by_key(|(_, f)| f.last_active)
+            .map(|(k, _)| k)
+        else {
+            return;
+        };
+        let mut flow = sb.udp.remove(&src).unwrap();
+        let _ = self.poll.registry().deregister(&mut flow.sock);
+        self.tokens.remove(&flow.token);
+        self.flows -= 1;
+        self.counters().udp_open.fetch_sub(1, Ordering::Relaxed);
+        self.count(|c| &c.udp_evicted);
+    }
+
     fn sweep(&mut self, now: Instant) {
         let idle = self.config.udp_idle_timeout;
         let mut closed = 0usize;
@@ -861,8 +967,12 @@ impl Gateway {
                 job,
                 ret: self.ret.upgrade(),
                 nic_full: false,
+                gone: false,
             };
             let (_, actions) = sb.stack.drain_tx_batch(&mut sink, now_us);
+            if sink.gone {
+                self.gone.push(job);
+            }
             if sink.nic_full {
                 // The stack keeps what the NIC did not take; offer it again shortly.
                 nic_full = true;
@@ -877,6 +987,9 @@ impl Gateway {
             self.nic_full_retry
                 .map_or(NIC_FULL_RETRY, |d| (d * 2).min(NIC_FULL_RETRY_MAX))
         });
+        for job in std::mem::take(&mut self.gone) {
+            self.remove_sandbox(job);
+        }
     }
 
     fn remove_sandbox(&mut self, job: JobId) {
@@ -896,6 +1009,27 @@ impl Gateway {
         c.udp_open.fetch_sub(sb.udp.len() as u64, Ordering::Relaxed);
         c.sandboxes.fetch_sub(1, Ordering::Relaxed);
     }
+}
+
+/// A non-blocking connect from a socket whose kernel buffers are fixed at
+/// [`HOST_SOCKET_BUFFER`], so a sandbox that stops reading (or a server that does) pins no more
+/// kernel memory than that per flow; fixing them also turns off the kernel's autotuning.
+fn connect_bounded(target: SocketAddr) -> std::io::Result<TcpStream> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let sock = Socket::new(
+        Domain::for_address(target),
+        Type::STREAM,
+        Some(Protocol::TCP),
+    )?;
+    sock.set_nonblocking(true)?;
+    sock.set_recv_buffer_size(HOST_SOCKET_BUFFER)?;
+    sock.set_send_buffer_size(HOST_SOCKET_BUFFER)?;
+    match sock.connect(&target.into()) {
+        Ok(()) => {}
+        Err(e) if e.raw_os_error() == Some(EINPROGRESS) => {}
+        Err(e) => return Err(e),
+    }
+    Ok(TcpStream::from_std(sock.into()))
 }
 
 fn stack_config() -> TcpConfig {
@@ -974,6 +1108,13 @@ fn relay_turn(
         reset_sandbox,
         reset_host,
     };
+    // Once a side has sent its FIN nothing reads it again, so look for its failure here.
+    if flow.sandbox_eof && matches!(stack.tcp_state(conn), None | Some(TcpState::Closed)) {
+        return reset(false, true);
+    }
+    if flow.host_eof && !matches!(flow.host.take_error(), Ok(None)) {
+        return reset(true, false);
+    }
     let mut more = false;
 
     let mut moved = 0usize;
@@ -1087,6 +1228,7 @@ struct ReturnSink {
     job: JobId,
     ret: Option<Arc<dyn EgressReturn>>,
     nic_full: bool,
+    gone: bool,
 }
 
 impl TxFrameSink for ReturnSink {
@@ -1110,7 +1252,33 @@ impl TxFrameSink for ReturnSink {
             0
         };
         let header = VirtNicFrameHeader::new(flags, len as u32, gso_mss);
-        self.nic_full = ret.deliver(self.job, NicFrame { header, payload }).is_err();
+        match ret.deliver(self.job, NicFrame { header, payload }) {
+            Ok(()) => {}
+            Err(ReturnError::Full(_)) => self.nic_full = true,
+            Err(ReturnError::Gone) => self.gone = true,
+        }
         !self.nic_full
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_sockets_have_fixed_kernel_buffers() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let stream = connect_bounded(listener.local_addr().unwrap()).unwrap();
+        let sock = socket2::SockRef::from(&stream);
+        // Linux caps the value at `rmem_max`/`wmem_max`, doubles it, and stops autotuning a
+        // buffer that was set.
+        let max = |f: &str| -> usize {
+            let v = std::fs::read_to_string(format!("/proc/sys/net/core/{f}")).unwrap();
+            v.trim().parse().unwrap()
+        };
+        let rcv = 2 * HOST_SOCKET_BUFFER.min(max("rmem_max"));
+        let snd = 2 * HOST_SOCKET_BUFFER.min(max("wmem_max"));
+        assert_eq!(sock.recv_buffer_size().unwrap(), rcv);
+        assert_eq!(sock.send_buffer_size().unwrap(), snd);
     }
 }

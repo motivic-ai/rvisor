@@ -33,16 +33,23 @@ const INBOX_BYTES_PER_SANDBOX: usize = 4 << 20;
 /// Configuration of a [`HostSocketUplink`].
 #[derive(Clone, Debug)]
 pub struct HostUplinkConfig {
-    /// Destinations to admit although they are in a refused range (loopback, link-local,
-    /// private, carrier-grade NAT, multicast, reserved) or are one of the host's own
-    /// addresses. Empty by default: a sandbox reaches public unicast addresses only.
+    /// Destinations to admit although they are in a refused range (link-local, private,
+    /// carrier-grade NAT, multicast, reserved, documentation). Loopback and the host's own
+    /// addresses stay refused unless an entry names exactly that address (`/32`, `/128`).
+    /// Empty by default: a sandbox reaches public unicast addresses only.
     pub allow: Vec<IpCidr>,
+    /// Destinations to refuse besides the built-in ranges, checked before everything else: the
+    /// worker's public address behind 1:1 NAT (not bound to an interface, so not seen as the
+    /// host's own), and provider addresses outside the refused ranges.
+    pub deny: Vec<IpCidr>,
     /// `(dialled, connected)`: a flow a sandbox opens to `dialled` is opened to `connected`
     /// instead, same port, without the range checks. For tests and for exposing one host
     /// service; UDP needs an IPv4 `connected`.
     pub redirects: Vec<(IpAddr, IpAddr)>,
     /// TCP connections plus UDP sockets one sandbox may hold.
     pub max_flows_per_sandbox: usize,
+    /// UDP sockets (one per source port) one sandbox may hold, within the above.
+    pub max_udp_per_sandbox: usize,
     /// The same over all sandboxes; lowered to half the process's descriptor limit.
     pub max_flows: usize,
     /// How long a host connect, and then the sandbox's handshake, may take.
@@ -55,8 +62,10 @@ impl Default for HostUplinkConfig {
     fn default() -> Self {
         Self {
             allow: Vec::new(),
+            deny: Vec::new(),
             redirects: Vec::new(),
             max_flows_per_sandbox: 256,
+            max_udp_per_sandbox: 64,
             max_flows: 4096,
             connect_timeout: Duration::from_secs(30),
             udp_idle_timeout: Duration::from_secs(60),
@@ -71,6 +80,8 @@ pub struct HostUplinkStats {
     pub tcp_open: u64,
     pub udp_opened: u64,
     pub udp_open: u64,
+    /// UDP sockets closed to make room for a new source port at the per-sandbox cap.
+    pub udp_evicted: u64,
     /// Flows refused for their destination.
     pub refused_destination: u64,
     /// Flows refused for a flow cap or a failure to get a socket.
@@ -96,6 +107,11 @@ pub struct HostUplinkStats {
     pub host_write_full: u64,
     /// Times the gateway thread woke from its wait.
     pub loop_passes: u64,
+    /// The flow cap in force: `max_flows`, lowered to half the descriptor limit.
+    pub max_flows: u64,
+    /// Whether the gateway thread is running. It stops only with the uplink or on a poll error
+    /// or panic, after which all egress through it is dropped: alarm on it.
+    pub running: bool,
     /// CPU time of the gateway thread, where the host reports it.
     pub cpu_ns: Option<u64>,
 }
@@ -106,6 +122,7 @@ struct Counters {
     tcp_open: AtomicU64,
     udp_opened: AtomicU64,
     udp_open: AtomicU64,
+    udp_evicted: AtomicU64,
     refused_destination: AtomicU64,
     refused_capacity: AtomicU64,
     connect_failed: AtomicU64,
@@ -119,6 +136,8 @@ struct Counters {
     sandbox_send_full: AtomicU64,
     host_write_full: AtomicU64,
     loop_passes: AtomicU64,
+    max_flows: AtomicU64,
+    running: AtomicBool,
     thread_id: AtomicU64,
 }
 
@@ -148,7 +167,8 @@ pub struct HostSocketUplink {
 }
 
 impl HostSocketUplink {
-    /// Start the gateway and make it `switch`'s uplink. It runs until the switch is dropped.
+    /// Start the gateway and make it `switch`'s uplink. The switch holds it; the gateway thread
+    /// ends when the last holder drops it (or, once it next wakes, when the switch is gone).
     pub fn attach(
         switch: &Arc<Switch>,
         config: HostUplinkConfig,
@@ -188,6 +208,7 @@ impl HostSocketUplink {
             tcp_open: get(&c.tcp_open),
             udp_opened: get(&c.udp_opened),
             udp_open: get(&c.udp_open),
+            udp_evicted: get(&c.udp_evicted),
             refused_destination: get(&c.refused_destination),
             refused_capacity: get(&c.refused_capacity),
             connect_failed: get(&c.connect_failed),
@@ -201,6 +222,8 @@ impl HostSocketUplink {
             sandbox_send_full: get(&c.sandbox_send_full),
             host_write_full: get(&c.host_write_full),
             loop_passes: get(&c.loop_passes),
+            max_flows: get(&c.max_flows),
+            running: c.running.load(Ordering::Acquire),
             cpu_ns: thread_cpu_ns(get(&c.thread_id)),
         }
     }

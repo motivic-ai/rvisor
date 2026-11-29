@@ -15,26 +15,42 @@ pub enum Refusal {
     Range(&'static str),
     /// The address is assigned to this host.
     HostAddress,
+    /// The address is on the configured deny list.
+    Denied,
 }
 
 /// Destination rules of one uplink.
 #[derive(Clone, Debug, Default)]
 pub struct Admission {
     pub allow: Vec<IpCidr>,
+    pub deny: Vec<IpCidr>,
     pub redirects: Vec<(IpAddr, IpAddr)>,
 }
 
 impl Admission {
     /// The address to connect to for a flow dialled to `dialled`, or why it is refused.
-    /// A redirect or an allow entry is the operator's word and skips the other checks.
+    /// The deny list comes first. A redirect is the operator's word and skips the other checks.
+    /// An allow entry skips the range check; loopback and the host's own addresses are still
+    /// refused unless the entry names exactly that address.
     pub fn resolve(&self, dialled: IpAddr) -> Result<IpAddr, Refusal> {
+        if self.deny.iter().any(|cidr| cidr.contains(dialled)) {
+            return Err(Refusal::Denied);
+        }
         if let Some(&(_, to)) = self.redirects.iter().find(|(from, _)| *from == dialled) {
             return Ok(to);
         }
-        if self.allow.iter().any(|cidr| cidr.contains(dialled)) {
+        let host_len = if dialled.is_ipv4() { 32 } else { 128 };
+        if self
+            .allow
+            .iter()
+            .any(|cidr| cidr.contains(dialled) && cidr.prefix_len() == host_len)
+        {
             return Ok(dialled);
         }
-        if let Some(range) = refused_range(dialled) {
+        let allowed = self.allow.iter().any(|cidr| cidr.contains(dialled));
+        if let Some(range) = refused_range(dialled)
+            && (!allowed || reaches_this_host(dialled))
+        {
             return Err(Refusal::Range(range));
         }
         if is_host_address(dialled) {
@@ -63,6 +79,9 @@ fn refused_range_v4(ip: Ipv4Addr) -> Option<&'static str> {
         [172, b, ..] if b & 0xf0 == 16 => "private (172.16.0.0/12)",
         [192, 168, ..] => "private (192.168.0.0/16)",
         [192, 0, 0, _] => "protocol assignments (192.0.0.0/24)",
+        [192, 0, 2, _] | [198, 51, 100, _] | [203, 0, 113, _] => "documentation (TEST-NET)",
+        [192, 88, 99, _] => "6to4 relay anycast (192.88.99.0/24)",
+        [168, 63, 129, 16] => "cloud platform service (168.63.129.16)",
         [198, b, ..] if b & 0xfe == 18 => "benchmarking (198.18.0.0/15)",
         [a, ..] if a & 0xf0 == 224 => "multicast (224.0.0.0/4)",
         [a, ..] if a >= 240 => "reserved or broadcast (240.0.0.0/4)",
@@ -99,10 +118,25 @@ fn refused_range_v6(ip: Ipv6Addr) -> Option<&'static str> {
     }
 }
 
+/// Loopback and unspecified: a connect to either reaches this host whatever its interfaces.
+fn reaches_this_host(ip: IpAddr) -> bool {
+    let v4 = |a: Ipv4Addr| a.is_loopback() || a.octets()[0] == 0;
+    match ip {
+        IpAddr::V4(a) => v4(a),
+        IpAddr::V6(a) => {
+            a.is_loopback() || a.is_unspecified() || a.to_ipv4_mapped().is_some_and(v4)
+        }
+    }
+}
+
 /// Whether `ip` is assigned to this host: only a local address can be bound. On a host with
-/// `ip_nonlocal_bind` set every address binds, so every destination is refused.
+/// `ip_nonlocal_bind` set every address binds, so every destination is refused. Fails closed:
+/// any error but "address not available" (out of descriptors, buffers) counts as the host's.
 fn is_host_address(ip: IpAddr) -> bool {
-    UdpSocket::bind((ip, 0)).is_ok()
+    match UdpSocket::bind((ip, 0)) {
+        Ok(_) => true,
+        Err(e) => e.kind() != std::io::ErrorKind::AddrNotAvailable,
+    }
 }
 
 #[cfg(test)]
@@ -136,6 +170,11 @@ mod tests {
             "192.0.0.8",
             "198.18.0.1",
             "198.19.255.255",
+            "192.0.2.1",
+            "198.51.100.10",
+            "203.0.113.10",
+            "192.88.99.1",
+            "168.63.129.16",
             "224.0.0.1",
             "239.255.255.250",
             "240.0.0.1",
@@ -207,19 +246,61 @@ mod tests {
     }
 
     #[test]
-    fn loopback_is_a_host_address_and_a_documentation_address_is_not() {
+    fn loopback_is_a_host_address_and_a_public_address_is_not() {
         assert!(is_host_address(v4("127.0.0.1")));
         assert!(!is_host_address(v4("192.0.2.1")));
         assert_eq!(
-            Admission::default().resolve(v4("192.0.2.1")),
-            Ok(v4("192.0.2.1"))
+            Admission::default().resolve(v4("1.1.1.1")),
+            Ok(v4("1.1.1.1"))
         );
+    }
+
+    #[test]
+    fn an_allow_range_does_not_admit_loopback_or_the_hosts_addresses() {
+        let wide = Admission {
+            allow: vec![IpCidr::v4(Ipv4Addr::UNSPECIFIED, 0)],
+            ..Admission::default()
+        };
+        for ip in ["127.0.0.1", "0.0.0.0", "0.1.2.3"] {
+            assert!(
+                matches!(wide.resolve(v4(ip)), Err(Refusal::Range(_))),
+                "{ip}"
+            );
+        }
+        assert_eq!(wide.resolve(v4("10.9.9.9")), Ok(v4("10.9.9.9")));
+        let probe = UdpSocket::bind("0.0.0.0:0").unwrap();
+        if probe.connect("192.0.2.1:9").is_ok() {
+            let own = probe.local_addr().unwrap().ip();
+            assert!(wide.resolve(own).is_err(), "{own}");
+        }
+        let exact = Admission {
+            allow: vec![IpCidr::v4(Ipv4Addr::LOCALHOST, 32)],
+            ..Admission::default()
+        };
+        assert_eq!(exact.resolve(v4("127.0.0.1")), Ok(v4("127.0.0.1")));
+        assert!(exact.resolve(v4("127.0.0.2")).is_err());
+    }
+
+    #[test]
+    fn the_deny_list_comes_first() {
+        let rules = Admission {
+            allow: vec![IpCidr::v4(Ipv4Addr::new(10, 0, 0, 0), 8)],
+            deny: vec![
+                IpCidr::v4(Ipv4Addr::new(10, 1, 2, 3), 32),
+                IpCidr::v4(Ipv4Addr::new(1, 1, 1, 1), 32),
+            ],
+            redirects: vec![(v4("1.1.1.1"), v4("127.0.0.1"))],
+        };
+        assert_eq!(rules.resolve(v4("10.1.2.3")), Err(Refusal::Denied));
+        assert_eq!(rules.resolve(v4("1.1.1.1")), Err(Refusal::Denied));
+        assert_eq!(rules.resolve(v4("10.1.2.4")), Ok(v4("10.1.2.4")));
     }
 
     #[test]
     fn allow_and_redirect_are_explicit_and_exact() {
         let rules = Admission {
             allow: vec![IpCidr::v4(Ipv4Addr::new(10, 1, 0, 0), 16)],
+            deny: Vec::new(),
             redirects: vec![(v4("198.51.100.10"), v4("127.0.0.1"))],
         };
         assert_eq!(rules.resolve(v4("10.1.2.3")), Ok(v4("10.1.2.3")));
@@ -228,7 +309,10 @@ mod tests {
             Err(Refusal::Range(_))
         ));
         assert_eq!(rules.resolve(v4("198.51.100.10")), Ok(v4("127.0.0.1")));
-        assert_eq!(rules.resolve(v4("198.51.100.11")), Ok(v4("198.51.100.11")));
+        assert!(matches!(
+            rules.resolve(v4("198.51.100.11")),
+            Err(Refusal::Range(_))
+        ));
         assert!(matches!(
             rules.resolve(v4("127.0.0.1")),
             Err(Refusal::Range(_))

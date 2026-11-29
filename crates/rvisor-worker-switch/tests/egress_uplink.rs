@@ -21,9 +21,12 @@ use std::time::{Duration, Instant};
 use rvisor_kernel_net::abi::{AF_INET, SOL_SOCKET};
 use rvisor_kernel_net::tcp::SocketAddr;
 use rvisor_kernel_net::wire::ip::IpAddrBytes;
+use rvisor_protocol::JobId;
 use rvisor_worker_switch::{
-    DNS_CLASS_IN, DNS_TYPE_A, DnsMessage, DnsRecord, EgressPolicy, HostUplinkConfig, IpCidr,
-    MockUpstreamResolver, UdpUpstreamResolver, build_tls_client_hello,
+    DNS_CLASS_IN, DNS_TYPE_A, DnsMessage, DnsRecord, EgressPolicy, EgressReturn, EgressUplink,
+    HostSocketUplink, HostUplinkConfig, IpCidr, MockUpstreamResolver, NicFrame, ReturnError,
+    TransportMeta, UdpUpstreamResolver, build_ipv4_tcp_packet, build_tls_client_hello,
+    parse_ip_packet, tcp_flags,
 };
 use support::{EAGAIN, WAIT, World, wait_until};
 
@@ -215,8 +218,15 @@ fn bulk_both_ways_holds_backpressure_against_a_slow_reader() {
 
     // Upload: the host does not read during the stall.
     let (go_tx, go_rx) = mpsc::channel::<()>();
+    let written = Arc::new(AtomicU64::new(0));
+    let server_written = Arc::clone(&written);
     let server = thread::spawn(move || {
         let mut conn = accept(&listener);
+        // A fixed send buffer, so what the server holds is known.
+        socket2::SockRef::from(&conn)
+            .set_send_buffer_size(64 << 10)
+            .unwrap();
+        let written = server_written;
         go_rx.recv().unwrap();
         let mut buf = vec![0u8; 256 << 10];
         let mut got = 0usize;
@@ -230,7 +240,6 @@ fn bulk_both_ways_holds_backpressure_against_a_slow_reader() {
         }
         // Download: write everything; the sandbox stalls its reads.
         let chunk: Vec<u8> = (0..1 << 20).map(pattern).collect();
-        let written = Arc::new(AtomicU64::new(0));
         let mut sent = 0usize;
         while sent < TOTAL {
             let off = sent % chunk.len();
@@ -282,6 +291,14 @@ fn bulk_both_ways_holds_backpressure_against_a_slow_reader() {
     assert!(
         before < GATEWAY_BOUND,
         "the uplink pushed {before} bytes at a sandbox that reads nothing"
+    );
+    // What the server wrote and the gateway stack has not taken sits in the server's send
+    // buffer, the uplink's host socket and at most one chunk in the uplink.
+    // `bytes_to_sandbox` also counts the upload's one-byte answer.
+    let held = (written.load(Ordering::Relaxed) + 1).saturating_sub(before);
+    assert!(
+        held < 1 << 20,
+        "{held} bytes between the server and the gateway stack"
     );
     let mut buf = vec![0u8; 256 << 10];
     let mut got = 0usize;
@@ -688,4 +705,304 @@ fn an_idle_uplink_does_not_wake() {
     thread::sleep(Duration::from_millis(1000));
     let passes = world.stats().loop_passes - before;
     assert!(passes <= 2, "{passes} loop passes in an idle second");
+}
+
+/// Unread bytes in the receive queue of the loopback TCP socket `local` -> `remote`, from
+/// `/proc/net/tcp`.
+fn loopback_rx_queue(local: u16, remote: u16) -> Option<usize> {
+    let table = std::fs::read_to_string("/proc/net/tcp").ok()?;
+    let want = (
+        format!("0100007F:{local:04X}"),
+        format!("0100007F:{remote:04X}"),
+    );
+    table.lines().skip(1).find_map(|line| {
+        let f: Vec<&str> = line.split_whitespace().collect();
+        (f.get(1) == Some(&want.0.as_str()) && f.get(2) == Some(&want.1.as_str()))
+            .then(|| usize::from_str_radix(f[4].split(':').nth(1)?, 16).ok())
+            .flatten()
+    })
+}
+
+#[test]
+fn a_host_socket_buffers_a_bounded_amount_for_a_guest_that_stops_reading() {
+    // A guest downloads fast, so the kernel would autotune the host socket's receive buffer
+    // up, then stops reading. The uplink stops reading the host socket; what the kernel then
+    // queues on it must stay within the fixed buffer (the kernel doubles `SO_RCVBUF`).
+    const BOUND: usize = 640 << 10;
+    let world = loopback_world();
+    let sandbox = world.sandbox(allow_dialled());
+    let (listener, port) = host_listener();
+
+    let sock = sandbox.connect(dialled(port));
+    let mut conn = accept(&listener);
+    let uplink_port = conn.peer_addr().unwrap().port();
+    let writer = thread::spawn(move || {
+        let chunk = vec![0x5au8; 256 << 10];
+        conn.set_write_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        while conn.write_all(&chunk).is_ok() {}
+    });
+    let mut buf = vec![0u8; 256 << 10];
+    let mut got = 0usize;
+    wait_until("the guest's first 16 MiB", || {
+        if let Some(n) = sandbox.recv_some(sock, &mut buf) {
+            got += n;
+        }
+        got >= 16 << 20
+    });
+    thread::sleep(Duration::from_millis(1500));
+    let queued = loopback_rx_queue(uplink_port, port).expect("the uplink's host socket");
+    assert!(
+        queued <= BOUND,
+        "{queued} bytes queued on the uplink's host socket"
+    );
+    writer.join().unwrap();
+    sandbox.close(sock);
+}
+
+#[test]
+fn a_few_sandboxes_cannot_take_the_whole_flow_budget() {
+    let world = World::new(
+        HostUplinkConfig {
+            max_flows: 16,
+            max_flows_per_sandbox: 16,
+            max_udp_per_sandbox: 16,
+            ..redirect_to_loopback()
+        },
+        Arc::new(MockUpstreamResolver::new()),
+    );
+    let greedy = world.sandbox(allow_dialled());
+    let other = world.sandbox(allow_dialled());
+    let host = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let port = host.local_addr().unwrap().port();
+    let (listener, tcp_port) = host_listener();
+
+    let socks: Vec<_> = (0..16).map(|_| greedy.udp_socket()).collect();
+    for sock in &socks {
+        greedy.udp_send(*sock, b"x", dialled(port));
+    }
+    wait_until("the greedy sandbox's datagrams", || {
+        let s = world.stats();
+        s.udp_opened + s.refused_capacity == 16
+    });
+    let s = world.stats();
+    assert_eq!(
+        s.udp_opened, 12,
+        "three quarters of the budget, then the fair share"
+    );
+    assert_eq!(s.refused_capacity, 4);
+
+    let sock = other.connect(dialled(tcp_port));
+    drop(accept(&listener));
+    other.close(sock);
+}
+
+#[test]
+fn at_its_udp_cap_a_sandbox_reuses_its_idlest_socket() {
+    let world = World::new(
+        HostUplinkConfig {
+            max_udp_per_sandbox: 4,
+            ..redirect_to_loopback()
+        },
+        Arc::new(MockUpstreamResolver::new()),
+    );
+    let sandbox = world.sandbox(allow_dialled());
+    let host = UdpSocket::bind("127.0.0.1:0").unwrap();
+    host.set_read_timeout(Some(WAIT)).unwrap();
+    let port = host.local_addr().unwrap().port();
+
+    // A fresh source port per request, as a resolver or NTP client does.
+    let mut buf = [0u8; 64];
+    for i in 0..6u8 {
+        let sock = sandbox.udp_socket();
+        sandbox.udp_send(sock, &[i], dialled(port));
+        let (n, from) = host.recv_from(&mut buf).unwrap();
+        assert_eq!(&buf[..n], &[i]);
+        host.send_to(&[i, i], from).unwrap();
+        assert_eq!(sandbox.udp_recv(sock).0, [i, i]);
+    }
+    let s = world.stats();
+    assert_eq!((s.udp_opened, s.udp_open, s.udp_evicted), (6, 4, 2));
+    assert_eq!(s.refused_capacity, 0);
+}
+
+#[derive(Default)]
+struct CaptureReturn(std::sync::Mutex<Vec<NicFrame>>);
+
+impl EgressReturn for CaptureReturn {
+    fn deliver(&self, _job: JobId, frame: NicFrame) -> Result<(), ReturnError> {
+        self.0.lock().unwrap().push(frame);
+        Ok(())
+    }
+}
+
+fn returned_tcp_flags(ret: &CaptureReturn) -> Vec<u8> {
+    ret.0
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|f| match parse_ip_packet(&f.payload)?.transport {
+            TransportMeta::Tcp { flags, .. } => Some(flags),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_syn_with_fin_or_rst_never_gets_a_handshake_from_a_refused_destination() {
+    let ret = Arc::new(CaptureReturn::default());
+    let weak = Arc::downgrade(&ret) as std::sync::Weak<dyn EgressReturn>;
+    let uplink = HostSocketUplink::spawn(HostUplinkConfig::default(), weak).unwrap();
+    let job = JobId::new(1, 1);
+    let (src, dst) = (
+        Ipv4Addr::new(203, 0, 113, 10),
+        Ipv4Addr::new(169, 254, 169, 254),
+    );
+    let syn = |port: u16, flags: u8| {
+        NicFrame::new_ip(build_ipv4_tcp_packet(
+            src,
+            dst,
+            port,
+            80,
+            1000,
+            0,
+            flags,
+            65535,
+            &[],
+        ))
+    };
+    uplink.send(job, syn(1025, tcp_flags::SYN | tcp_flags::FIN));
+    uplink.send(job, syn(1026, tcp_flags::SYN | tcp_flags::RST));
+    uplink.send(job, syn(1027, tcp_flags::SYN));
+    wait_until("the bare SYN's reset", || {
+        !returned_tcp_flags(&ret).is_empty()
+    });
+    thread::sleep(Duration::from_millis(200));
+    let flags = returned_tcp_flags(&ret);
+    assert_eq!(
+        flags,
+        [tcp_flags::RST | tcp_flags::ACK],
+        "only the bare SYN is answered"
+    );
+    let stats = uplink.stats();
+    assert_eq!(stats.unsupported_frames, 2);
+    assert_eq!(stats.refused_destination, 1);
+    assert!(stats.running);
+}
+
+/// A loopback listener whose accept queue is full, so further SYNs are dropped: connects to it
+/// neither succeed nor fail until they time out.
+fn black_hole() -> (socket2::Socket, Vec<TcpStream>, u16) {
+    use socket2::{Domain, Socket, Type};
+    let sock = Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
+    sock.bind(&StdSocketAddr::from((Ipv4Addr::LOCALHOST, 0)).into())
+        .unwrap();
+    sock.listen(0).unwrap();
+    let port = sock.local_addr().unwrap().as_socket().unwrap().port();
+    let mut filler = Vec::new();
+    for _ in 0..4 {
+        let s = Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
+        s.set_nonblocking(true).unwrap();
+        let _ = s.connect(&StdSocketAddr::from((Ipv4Addr::LOCALHOST, port)).into());
+        filler.push(TcpStream::from(s));
+    }
+    thread::sleep(Duration::from_millis(100));
+    (sock, filler, port)
+}
+
+#[test]
+fn a_connect_that_times_out_reaches_the_guest_as_a_reset_after_the_timeout() {
+    const TIMEOUT: Duration = Duration::from_millis(400);
+    let world = World::new(
+        HostUplinkConfig {
+            connect_timeout: TIMEOUT,
+            ..redirect_to_loopback()
+        },
+        Arc::new(MockUpstreamResolver::new()),
+    );
+    let sandbox = world.sandbox(allow_dialled());
+    let (_listener, _filler, port) = black_hole();
+
+    let started = Instant::now();
+    assert_eq!(sandbox.try_connect(dialled(port)), Err(ECONNREFUSED));
+    assert!(started.elapsed() >= TIMEOUT, "{:?}", started.elapsed());
+    let stats = world.stats();
+    assert_eq!((stats.connect_failed, stats.tcp_open), (1, 0));
+}
+
+#[test]
+fn a_guest_reset_after_its_fin_resets_a_silent_host() {
+    let world = loopback_world();
+    let sandbox = world.sandbox(allow_dialled());
+    let (listener, port) = host_listener();
+
+    let sock = sandbox.connect(dialled(port));
+    let mut conn = accept(&listener);
+    sandbox.shutdown_write(sock);
+    let mut buf = [0u8; 16];
+    assert_eq!(conn.read(&mut buf).unwrap(), 0, "the guest's FIN");
+    // The host says nothing more; the guest aborts.
+    let mut linger = [0u8; 8];
+    linger[..4].copy_from_slice(&1i32.to_ne_bytes());
+    sandbox
+        .stack
+        .tcp_setsockopt(sock, SOL_SOCKET, 13, &linger, sandbox.now_us())
+        .unwrap();
+    sandbox.close(sock);
+    wait_until("the uplink to drop the flow", || {
+        world.stats().tcp_open == 0
+    });
+    conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let err = conn
+        .write_all(&[0u8; 1])
+        .and_then(|_| conn.read(&mut buf).map(|_| ()));
+    assert!(err.is_err(), "the host connection was reset");
+}
+
+#[test]
+fn a_host_reset_after_its_fin_resets_a_silent_guest() {
+    let world = loopback_world();
+    let sandbox = world.sandbox(allow_dialled());
+    let (listener, port) = host_listener();
+
+    let sock = sandbox.connect(dialled(port));
+    let conn = accept(&listener);
+    conn.shutdown(Shutdown::Write).unwrap();
+    assert_eq!(sandbox.recv_to_end(sock), b"");
+    socket2::SockRef::from(&conn)
+        .set_linger(Some(Duration::ZERO))
+        .unwrap();
+    drop(conn);
+    wait_until("the uplink to drop the flow", || {
+        world.stats().tcp_open == 0
+    });
+    wait_until("the guest's connection to be reset", || {
+        matches!(
+            sandbox.stack.tcp_state(sock),
+            None | Some(rvisor_kernel_net::tcp::TcpState::Closed)
+        )
+    });
+}
+
+#[test]
+fn an_expired_lease_resets_the_sandboxs_host_connections() {
+    let world = loopback_world();
+    let sandbox = world.sandbox(allow_dialled());
+    let (listener, port) = host_listener();
+
+    let _sock = sandbox.connect(dialled(port));
+    let mut conn = accept(&listener);
+    world
+        .switch
+        .update_lease_deadline(sandbox.job_id, 0)
+        .unwrap();
+    // The next frame towards the fenced sandbox tells the uplink it is gone.
+    conn.write_all(b"anyone there?").unwrap();
+    wait_until("the uplink to drop the fenced sandbox", || {
+        world.stats().tcp_open == 0
+    });
+    conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut buf = [0u8; 1];
+    let err = conn.read(&mut buf).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::ConnectionReset);
 }
