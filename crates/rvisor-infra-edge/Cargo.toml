@@ -55,3 +55,7 @@ harness = false
 [[bench]]
 name = "guest_tcp_3col"
 harness = false
+
+[[bench]]
+name = "multihost_tunnel"
+harness = false

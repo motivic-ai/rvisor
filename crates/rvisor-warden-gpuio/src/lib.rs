@@ -68,9 +68,11 @@ pub use error::{BrokerError, BrokerErrorCode, Result};
 pub use protocol::{
     AttachReply, AttachRole, BROKER_MAGIC, BrokerFd, BrokerFdInfo, BrokerStateSnapshot,
     CommitReply, DEFAULT_ARENA_BASE, DEFAULT_ARENA_SIZE, DEFAULT_MAX_IOCTL_PARAM_LEN,
-    DEFAULT_WORKER_COUNT, FdKind, FrameHeader, IoctlResult, MAX_CONTROL_PAYLOAD_LEN,
-    MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION, PollLatchResult, Request, Response,
-    TransientMapInfo, TransientMappingId, WardenRole, is_supported_version, negotiate_version,
+    DEFAULT_WORKER_COUNT, FdKind, FrameHeader, IOCTL_FLAG_PATCHED, IoctlPatch, IoctlPatchKind,
+    IoctlResult, MAX_CONTROL_PAYLOAD_LEN, MAX_IOCTL_PATCHES, MAX_PATCH_OFFSET,
+    MIN_SUPPORTED_PROTOCOL_VERSION, PATCHES_PROTOCOL_VERSION, PROTOCOL_VERSION, PollLatchResult,
+    Request, Response, TransientMapInfo, TransientMappingId, WardenRole, is_supported_version,
+    negotiate_version,
 };
 #[cfg(target_os = "linux")]
 pub use ring::{IOCTL_RING_CAPACITY, IoctlJobRequest, IoctlRing};
