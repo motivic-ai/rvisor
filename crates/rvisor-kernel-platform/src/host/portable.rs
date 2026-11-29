@@ -205,6 +205,10 @@ impl Host for PortableHost {
         PORTABLE_PAGE_SIZE
     }
 
+    fn alloc_region_zero_filled(&self) -> bool {
+        true
+    }
+
     fn alloc_region(&self, len: usize) -> Result<HostRegion, HostError> {
         self.alloc_zeroed_region(len, RegionKind::PrivateAnon)
     }
