@@ -18,101 +18,66 @@ pub trait ObjectKind: Copy + Clone + Eq + PartialEq + core::fmt::Debug + 'static
     const IS_COUNTED: bool;
 }
 
-macro_rules! define_kind {
-    ($(#[$meta:meta])* $name:ident, $id:expr, $label:expr, $counted:expr) => {
-        $(#[$meta])*
-        #[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
-        pub struct $name;
+macro_rules! define_kinds {
+    ($(
+        $(#[$meta:meta])*
+        $name:ident = ($id:expr, $label:expr, $counted:expr);
+    )*) => {
+        $(
+            $(#[$meta])*
+            #[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
+            pub struct $name;
 
-        impl ObjectKind for $name {
-            const KIND_ID: u16 = $id;
-            const NAME: &'static str = $label;
-            const IS_COUNTED: bool = $counted;
-        }
+            impl ObjectKind for $name {
+                const KIND_ID: u16 = $id;
+                const NAME: &'static str = $label;
+                const IS_COUNTED: bool = $counted;
+            }
+        )*
     };
 }
 
-define_kind!(
+define_kinds! {
     /// Guest execution thread (`Task` row).
-    Task, 1, "task", false
-);
-define_kind!(
+    Task = (1, "task", false);
     /// Process / thread group owning tasks and pending group signals.
-    ThreadGroup, 2, "thread_group", false
-);
-define_kind!(
+    ThreadGroup = (2, "thread_group", false);
     /// Shareable signal handler table (`CLONE_SIGHAND`). Counted.
-    SignalHandlers, 3, "signal_handlers", true
-);
-define_kind!(
+    SignalHandlers = (3, "signal_handlers", true);
     /// Guest virtual address space. Counted.
-    AddressSpace, 4, "address_space", true
-);
-define_kind!(
+    AddressSpace = (4, "address_space", true);
     /// Single virtual memory area mapping inside an address space.
-    Mapping, 5, "mapping", false
-);
-define_kind!(
+    Mapping = (5, "mapping", false);
     /// File backing content (extent map, size, and reverse mapping set).
-    FileContent, 6, "file_content", false
-);
-define_kind!(
+    FileContent = (6, "file_content", false);
     /// Contiguous run of memory frames (counted by range, not handle).
-    Extent, 7, "extent", false
-);
-define_kind!(
+    Extent = (7, "extent", false);
     /// Wait entry linked into a wait queue (task, epoll, or async wake kind).
-    WaitEntry, 8, "wait_entry", false
-);
-define_kind!(
+    WaitEntry = (8, "wait_entry", false);
     /// Wait queue attached to a waitable kernel object.
-    WaitQueue, 9, "wait_queue", false
-);
-define_kind!(
+    WaitQueue = (9, "wait_queue", false);
     /// Open file description (`struct file`). Counted.
-    FileDescription, 10, "file_description", true
-);
-define_kind!(
+    FileDescription = (10, "file_description", true);
     /// Process file descriptor table. Counted.
-    FdTable, 11, "fd_table", true
-);
-define_kind!(
+    FdTable = (11, "fd_table", true);
     /// Directory tree entry (owned by tree + external pin word, not refcounted).
-    Dentry, 12, "dentry", false
-);
-define_kind!(
+    Dentry = (12, "dentry", false);
     /// Filesystem inode (freed when both pins and link count reach zero). Counted.
-    Inode, 13, "inode", true
-);
-define_kind!(
+    Inode = (13, "inode", true);
     /// Mounted filesystem instance node. Counted.
-    Mount, 14, "mount", true
-);
-define_kind!(
+    Mount = (14, "mount", true);
     /// Superblock / filesystem instance owning its own local table set. Counted.
-    Filesystem, 15, "filesystem", true
-);
-define_kind!(
+    Filesystem = (15, "filesystem", true);
     /// Task filesystem context (root, cwd, umask). Counted.
-    FsContext, 16, "fs_context", true
-);
-define_kind!(
+    FsContext = (16, "fs_context", true);
     /// Kernel namespace object (mount, pid, uts, ipc, net, user). Counted.
-    Namespace, 17, "namespace", true
-);
-define_kind!(
+    Namespace = (17, "namespace", true);
     /// Immutable task credentials (uid/gid/capabilities). Counted.
-    Credentials, 18, "credentials", true
-);
-define_kind!(
+    Credentials = (18, "credentials", true);
     /// Shared-memory segment (SysV / POSIX shm). Counted.
-    ShmSegment, 19, "shm_segment", true
-);
-define_kind!(
+    ShmSegment = (19, "shm_segment", true);
     /// Unix domain socket endpoint. Counted.
-    UnixEndpoint, 20, "unix_endpoint", true
-);
-define_kind!(
+    UnixEndpoint = (20, "unix_endpoint", true);
     /// Frozen immutable string/path component row.
-    FrozenStr, 21, "frozen_str", false
-);
+    FrozenStr = (21, "frozen_str", false);
+}
