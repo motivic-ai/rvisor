@@ -41,6 +41,14 @@ pub(crate) fn put_opt_u64(out: &mut Vec<u8>, v: Option<u64>) {
     }
 }
 
+/// Encode an optional trailing [`LeaseTerm`] fence while keeping `None` byte-identical
+/// to legacy payloads lacking the optional trailing tag.
+pub(crate) fn put_trailing_opt_lease_term(out: &mut Vec<u8>, v: Option<LeaseTerm>) {
+    if let Some(lt) = v {
+        put_opt_u64(out, Some(lt.0));
+    }
+}
+
 pub(crate) fn put_host_probe(out: &mut Vec<u8>, probe: &HostProbe) {
     out.push(probe.arch as u8);
     out.extend_from_slice(&probe.cpu_feature_fingerprint);
@@ -265,6 +273,18 @@ impl<'a> Cursor<'a> {
                 value: u64::from(v),
             }),
         }
+    }
+
+    /// Decode an optional trailing [`LeaseTerm`] fence, accepting legacy payloads with
+    /// zero remaining bytes (`None`) as well as explicit `0` (`None`) and `1 + u64` (`Some`).
+    pub(crate) fn get_trailing_opt_lease_term(
+        &mut self,
+        field: &'static str,
+    ) -> Result<Option<LeaseTerm>, WireError> {
+        if self.remaining() == 0 {
+            return Ok(None);
+        }
+        self.get_opt_u64(field).map(|opt| opt.map(LeaseTerm))
     }
 
     pub(crate) fn get_str(&mut self, field: &'static str) -> Result<String, WireError> {
