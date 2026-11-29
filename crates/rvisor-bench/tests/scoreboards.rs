@@ -123,6 +123,7 @@ fn runtime_scoreboard_measures_native_and_handles_missing_runsc_and_warden_truth
         runsc_bin: None,
         runsc_platform: "systrap".to_owned(),
         warden_bin: None,
+        rvisor_platforms: Vec::new(),
         probe_bin: None,
         skip_runsc: true,
     };
@@ -162,7 +163,10 @@ fn runtime_scoreboard_measures_native_and_handles_missing_runsc_and_warden_truth
         ));
     }
     assert!(matches!(report.runsc.startup_ms, MetricCell::Empty { .. }));
-    assert!(matches!(report.rvisor.startup_ms, MetricCell::Empty { .. }));
+    assert!(matches!(
+        report.rvisor[0].startup_ms,
+        MetricCell::Empty { .. }
+    ));
 
     let table = report.format_table();
     assert!(table.contains("| Metric | native (host) |"));
@@ -198,19 +202,23 @@ fn runtime_scoreboard_invokes_mock_warden_direct_flag() {
         runsc_bin: None,
         runsc_platform: "systrap".to_owned(),
         warden_bin: Some(mock_warden),
+        rvisor_platforms: Vec::new(),
         probe_bin: None,
         skip_runsc: true,
     };
     let report = run_runtime_scoreboard(&cfg).expect("run runtime with mock warden");
     assert!(matches!(
-        report.rvisor.startup_ms,
+        report.rvisor[0].startup_ms,
         MetricCell::Measured { .. }
     ));
     assert!(matches!(
-        report.rvisor.snapshot_ms,
+        report.rvisor[0].snapshot_ms,
         MetricCell::Empty { .. }
     ));
-    assert!(matches!(report.rvisor.restore_ms, MetricCell::Empty { .. }));
+    assert!(matches!(
+        report.rvisor[0].restore_ms,
+        MetricCell::Empty { .. }
+    ));
 }
 
 #[cfg(unix)]
@@ -250,17 +258,18 @@ fn runtime_scoreboard_measures_mock_warden_snapshot_roundtrip_and_compares_basel
         runsc_bin: None,
         runsc_platform: "systrap".to_owned(),
         warden_bin: Some(mock_warden),
+        rvisor_platforms: Vec::new(),
         probe_bin: None,
         skip_runsc: true,
     };
     let report = run_runtime_scoreboard(&cfg).expect("run runtime with snapshot mock warden");
     assert!(matches!(
-        report.rvisor.snapshot_ms,
+        report.rvisor[0].snapshot_ms,
         MetricCell::Measured { value, detail: Some(ref d), .. }
             if (value - 4.25).abs() < 1e-6 && d.contains("stw=0.75 ms") && d.contains("data=256 KiB")
     ));
     assert!(matches!(
-        report.rvisor.restore_ms,
+        report.rvisor[0].restore_ms,
         MetricCell::Measured { value, detail: Some(ref d), .. }
             if (value - 1.80).abs() < 1e-6 && d.contains("lazy")
     ));
@@ -323,7 +332,7 @@ fn compare_baseline_never_borrows_values_across_columns_or_pending_fields() {
         pagefault_pages: 16,
         native: native_base,
         runsc: runsc_base,
-        rvisor: RuntimeColumn::unavailable("rvisor", None, None, "pending"),
+        rvisor: vec![RuntimeColumn::unavailable("rvisor", None, None, "pending")],
     };
     base_runtime
         .save_json(&runtime_baseline_path)
@@ -421,4 +430,38 @@ fn cli_rejects_live_with_ssh_and_emits_compare_with_json_on_stderr() {
     let stderr = String::from_utf8_lossy(&cmp_json.stderr);
     assert!(stdout.trim().starts_with('{') && stdout.trim().ends_with('}'));
     assert!(stderr.contains("Drain Comparison vs Baseline"));
+}
+
+#[test]
+fn runtime_platform_matrix_gets_one_keyed_column_per_platform() {
+    let tmp = TempDir::new("platform-matrix");
+    let path = tmp.path().join("matrix.json");
+    let mut systrap = RuntimeColumn::unavailable("rvisor", None, Some("systrap".into()), "p");
+    systrap.syscall_ns = MetricCell::measured(2000.0, "ns/call", None);
+    let mut kvm = RuntimeColumn::unavailable("rvisor", None, Some("kvm".into()), "p");
+    kvm.syscall_ns = MetricCell::measured(900.0, "ns/call", None);
+    let report = RuntimeBenchReport {
+        host_os: "linux",
+        host_arch: "x86_64",
+        host_cpus: 4,
+        workload_kind: "test".to_owned(),
+        startup_iters: 1,
+        syscall_iters: 1,
+        pagefault_pages: 1,
+        native: RuntimeColumn::unavailable("native", None, None, "p"),
+        runsc: RuntimeColumn::unavailable("runsc", None, Some("systrap".into()), "p"),
+        rvisor: vec![systrap, kvm],
+    };
+    let table = report.format_table();
+    assert!(table.contains("rvisor (RVISOR_PLATFORM=systrap) | rvisor (RVISOR_PLATFORM=kvm) |"));
+    assert!(table.contains("|---|---|---|---|---|"));
+    let json = report.format_json();
+    assert!(json.contains("\"rvisor-systrap\":") && json.contains("\"rvisor-kvm\":"));
+    assert!(!json.contains("\"rvisor\":"));
+    report.save_json(&path).expect("save matrix baseline");
+    let diff = report.compare_baseline_file(&path).expect("compare matrix");
+    assert!(diff.contains("rvisor-systrap.syscall_ns") && diff.contains("rvisor-kvm.syscall_ns"));
+
+    let auto = RuntimeColumn::unavailable("rvisor", None, Some("auto".into()), "p");
+    assert_eq!(auto.key(), "rvisor");
 }
