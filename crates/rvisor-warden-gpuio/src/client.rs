@@ -19,6 +19,7 @@ use crate::protocol::{
     TransientMapInfo, TransientMappingId, WardenRole,
 };
 use crate::ring::{IoctlJobRequest, IoctlRing};
+use crate::sys;
 use crate::uds::{UdsFrameReader, send_frame};
 
 struct DemuxState {
@@ -30,6 +31,8 @@ struct DemuxState {
 /// Safe, `Send + Sync` client handle to a running [`crate::BrokerServer`].
 pub struct BrokerClient {
     writer: Mutex<UnixStream>,
+    /// `writer`'s descriptor, polled without its lock (valid while `writer` lives).
+    sock_fd: RawFd,
     demux: Mutex<DemuxState>,
     demux_cv: Condvar,
     next_corr: AtomicU64,
@@ -126,6 +129,7 @@ impl BrokerClient {
 
         Ok(Self {
             writer: Mutex::new(stream),
+            sock_fd,
             demux: Mutex::new(DemuxState {
                 reader: Some(reader),
                 completed: HashMap::new(),
@@ -245,12 +249,10 @@ impl BrokerClient {
         arena_len: u32,
     ) -> Result<IoctlResult> {
         if let Some(ring) = self.ring.get() {
-            return ring.submit_and_wait(IoctlJobRequest::plain(
-                fd,
-                request,
-                arena_offset,
-                arena_len,
-            ));
+            return ring.submit_and_wait_while(
+                IoctlJobRequest::plain(fd, request, arena_offset, arena_len),
+                || self.broker_connected(),
+            );
         }
         self.ioctl_via_uds(fd, request, arena_offset, arena_len)
     }
@@ -268,7 +270,7 @@ impl BrokerClient {
     ) -> Result<IoctlResult> {
         let req = self.patched_request(fd, request, arena_offset, arena_len, patches)?;
         if let Some(ring) = self.ring.get() {
-            return ring.submit_and_wait(req);
+            return ring.submit_and_wait_while(req, || self.broker_connected());
         }
         self.uds_ioctl(req)
     }
@@ -283,6 +285,13 @@ impl BrokerClient {
         patches: [IoctlPatch; MAX_IOCTL_PATCHES],
     ) -> Result<IoctlResult> {
         self.uds_ioctl(self.patched_request(fd, request, arena_offset, arena_len, patches)?)
+    }
+
+    /// Whether the broker still holds its end of the control socket (it closes on broker exit).
+    fn broker_connected(&self) -> bool {
+        let gone = libc::POLLHUP | libc::POLLERR | libc::POLLRDHUP;
+        !sys::poll_once_nonblocking(self.sock_fd, libc::POLLRDHUP)
+            .is_ok_and(|revents| revents & gone != 0)
     }
 
     fn patched_request(

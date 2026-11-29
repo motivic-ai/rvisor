@@ -27,7 +27,7 @@ use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Barrier, Mutex};
+use std::sync::{Arc, Barrier, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -1314,8 +1314,96 @@ fn subproc_warden_helper() {
                 thread::sleep(Duration::from_secs(60));
             }
         }
+        "blocking_broker" => {
+            let mut cfg = BrokerConfig::new(&sock);
+            cfg.arena_base = std::env::var("RVISOR_GPUIO_HELPER_ARENA_BASE")
+                .unwrap()
+                .parse()
+                .unwrap();
+            cfg.arena_size = 2 * 1024 * 1024;
+            cfg.workers = 1;
+            let exec = Arc::new(MarkThenHangExecutor { marker });
+            let server = BrokerServer::bind_with_executor(cfg, exec).expect("bind helper broker");
+            fs::write(&gate, "bound").unwrap();
+            server.run().expect("helper broker run");
+        }
         other => panic!("unknown helper role: {other}"),
     }
+}
+
+/// Writes `marker` when a worker enters the ioctl, then never returns.
+struct MarkThenHangExecutor {
+    marker: PathBuf,
+}
+
+impl IoctlExecutor for MarkThenHangExecutor {
+    unsafe fn execute(
+        &self,
+        _raw_fd: RawFd,
+        _request: u64,
+        _arg: *mut libc::c_void,
+        _arena_len: u32,
+    ) -> rvisor_warden_gpuio::Result<i32> {
+        fs::write(&self.marker, "entered").unwrap();
+        loop {
+            thread::sleep(Duration::from_secs(60));
+        }
+    }
+}
+
+#[test]
+fn ring_ioctl_fails_when_broker_process_is_killed_mid_call() {
+    let dir = TempDir::new("broker-killed-mid-ioctl");
+    let sock = dir.join("broker.sock");
+    let entered = dir.join("ioctl_entered");
+    let bound = dir.join("bound");
+
+    let mut broker = ChildGuard::new(
+        Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "subproc_warden_helper", "--nocapture"])
+            .env("RVISOR_GPUIO_HELPER_ROLE", "blocking_broker")
+            .env("RVISOR_GPUIO_HELPER_SOCK", &sock)
+            .env("RVISOR_GPUIO_HELPER_MARKER", &entered)
+            .env("RVISOR_GPUIO_HELPER_GATE", &bound)
+            .env(
+                "RVISOR_GPUIO_HELPER_ARENA_BASE",
+                next_test_arena_base().to_string(),
+            )
+            .spawn()
+            .expect("spawn helper broker"),
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !bound.exists() {
+        assert!(Instant::now() < deadline, "helper broker never bound");
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    let client = Arc::new(BrokerClient::connect(&sock).unwrap());
+    let null_fd = client.open_device("/dev/null", libc::O_RDONLY).unwrap();
+
+    let (tx, rx) = mpsc::channel();
+    let c = Arc::clone(&client);
+    thread::spawn(move || {
+        let lease = c.arena().alloc(64).unwrap();
+        let _ = tx.send(c.ioctl_with_lease(null_fd, 1, &lease));
+    });
+    while !entered.exists() {
+        assert!(Instant::now() < deadline, "ioctl never reached the broker");
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    broker.kill_and_wait();
+
+    let res = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("ring ioctl still waiting 5 s after the broker was killed");
+    assert_eq!(res, Err(BrokerError::Closed));
+
+    let lease = client.arena().alloc(64).unwrap();
+    assert_eq!(
+        client.ioctl_with_lease(null_fd, 2, &lease),
+        Err(BrokerError::Closed)
+    );
 }
 
 #[test]

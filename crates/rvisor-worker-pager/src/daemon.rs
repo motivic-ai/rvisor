@@ -54,6 +54,9 @@ pub struct PagerConfig {
     pub cache_dir: PathBuf,
     /// Strict byte budget for cached committed fetch units (default 256 MiB).
     pub max_cache_bytes: u64,
+    /// Most bytes of cache files one job may be handed over its life (default `None`:
+    /// `max_cache_bytes`); see [`CacheConfig::max_job_bytes`].
+    pub max_job_bytes: Option<u64>,
     /// Runtime fetch unit in bytes (default [`DEFAULT_FETCH_UNIT`] = 256 KiB).
     pub fetch_unit_bytes: usize,
     /// Cryptographic leaf verification mode (default [`VerifyMode::Eager`]).
@@ -81,6 +84,7 @@ impl fmt::Debug for PagerConfig {
         f.debug_struct("PagerConfig")
             .field("cache_dir", &self.cache_dir)
             .field("max_cache_bytes", &self.max_cache_bytes)
+            .field("max_job_bytes", &self.max_job_bytes)
             .field("fetch_unit_bytes", &self.fetch_unit_bytes)
             .field("verify_mode", &self.verify_mode)
             .field("freshness_window_f_ms", &self.freshness_window_f_ms)
@@ -104,6 +108,7 @@ impl PagerConfig {
         Self {
             cache_dir: cache_dir.into(),
             max_cache_bytes: 256 * 1024 * 1024,
+            max_job_bytes: None,
             fetch_unit_bytes: DEFAULT_FETCH_UNIT,
             verify_mode: VerifyMode::Eager,
             freshness_window_f_ms: DEFAULT_FRESHNESS_WINDOW_F_MS,
@@ -179,7 +184,7 @@ impl DaemonShared {
             relay.revoke_sandbox(job_id);
         }
         self.peers.release_for_job(job_id);
-        self.cache.release_all_pins(job_id);
+        self.cache.release_job(job_id);
     }
 }
 
@@ -230,6 +235,7 @@ impl PagerDaemon {
         let cache_cfg = CacheConfig {
             cache_dir: config.cache_dir.clone(),
             max_cache_bytes: config.max_cache_bytes,
+            max_job_bytes: config.max_job_bytes,
             fetch_unit_bytes: config.fetch_unit_bytes,
             verify_mode: config.verify_mode,
             boot_id_override: config.boot_id_override.clone(),
@@ -293,8 +299,8 @@ impl PagerDaemon {
         self.shared.register_sandbox(reg)
     }
 
-    /// Unregister `job_id`, releasing all held blob pins, volume session bindings, and uncached
-    /// peer transfers owned by that sandbox.
+    /// Unregister `job_id`, releasing all held blob pins, its `max_job_bytes` charge, volume
+    /// session bindings, and uncached peer transfers owned by that sandbox.
     pub fn unregister_sandbox(&self, job_id: JobId) {
         self.shared.unregister_sandbox(job_id);
     }
@@ -804,7 +810,8 @@ fn serve_session(
     endpoint.close();
 
     // Phase 3: If the sandbox disconnected during normal operation (NOT during daemon shutdown /
-    // restart), release all pins held by `job_id` so unpinned cache files can be evicted.
+    // restart), release all pins held by `job_id` so unpinned cache files can be evicted. Its
+    // charge stays until the worker unregisters it, unless that already happened.
     if !shared.shutdown.load(Ordering::Acquire) {
         let should_release = {
             let mut active = shared
@@ -820,7 +827,11 @@ fn serve_session(
         };
         if should_release {
             shared.peers.release_for_job(job_id);
-            shared.cache.release_all_pins(job_id);
+            if shared.lookup_sandbox(job_id).is_ok() {
+                shared.cache.release_all_pins(job_id);
+            } else {
+                shared.cache.release_job(job_id);
+            }
         }
     }
 }
@@ -992,6 +1003,7 @@ pub fn run_pager_main(args: &[String]) -> Result<(), PagerError> {
     let mut s3_access_key: String = String::new();
     let mut s3_secret_key: String = String::new();
     let mut max_cache_bytes: u64 = 256 * 1024 * 1024;
+    let mut max_job_bytes: Option<u64> = None;
     let mut fetch_unit_bytes: usize = DEFAULT_FETCH_UNIT;
     let mut verify_mode = VerifyMode::Eager;
     let mut freshness_window_f_ms: u64 = DEFAULT_FRESHNESS_WINDOW_F_MS;
@@ -1008,8 +1020,12 @@ pub fn run_pager_main(args: &[String]) -> Result<(), PagerError> {
                      rvisor-worker-pager --cache-dir <PATH> [--socket <PATH>] [--admin-socket <PATH>] [--addr-file <PATH>]\n                      \
                      [--blob-dir <PATH> | --store-dir <PATH>] [--volume-addr <HOST:PORT|unix:///PATH>]\n                      \
                      [--s3-endpoint <URL> --s3-bucket <NAME> --s3-region <REG> --s3-access-key <ID> --s3-secret-key <KEY>]\n                      \
-                     [--max-cache-bytes <N>] [--fetch-unit-bytes <N>] [--verify-mode <eager|lazy|skip-trusted>]\n                      \
-                     [--freshness-window-ms <N>] [--exit-after-ms <N>] [--exit-on-stdin-eof]",
+                     [--max-cache-bytes <N>] [--max-job-bytes <N>] [--fetch-unit-bytes <N>] [--verify-mode <eager|lazy|skip-trusted>]\n                      \
+                     [--freshness-window-ms <N>] [--exit-after-ms <N>] [--exit-on-stdin-eof]\n\n\
+                     --max-job-bytes <N>  bytes of cache files one job may be handed over its whole life\n\
+                     (default: --max-cache-bytes). Each distinct file costs its blob's full length rounded\n\
+                     up to whole fetch units, plus 8 KiB; nothing is refunded until the job is unregistered,\n\
+                     and a resolve past the bound fails.",
                     env!("CARGO_PKG_VERSION")
                 );
                 return Ok(());
@@ -1057,6 +1073,12 @@ pub fn run_pager_main(args: &[String]) -> Result<(), PagerError> {
                 max_cache_bytes = raw.parse().map_err(|e| {
                     PagerError::InvalidConfig(format!("invalid --max-cache-bytes {raw:?}: {e}"))
                 })?;
+            }
+            "--max-job-bytes" => {
+                let raw = next_arg(args, &mut i, "--max-job-bytes")?;
+                max_job_bytes = Some(raw.parse().map_err(|e| {
+                    PagerError::InvalidConfig(format!("invalid --max-job-bytes {raw:?}: {e}"))
+                })?);
             }
             "--fetch-unit-bytes" => {
                 let raw = next_arg(args, &mut i, "--fetch-unit-bytes")?;
@@ -1143,6 +1165,7 @@ pub fn run_pager_main(args: &[String]) -> Result<(), PagerError> {
 
     let mut cfg = PagerConfig::new(cache_dir);
     cfg.max_cache_bytes = max_cache_bytes;
+    cfg.max_job_bytes = max_job_bytes;
     cfg.fetch_unit_bytes = fetch_unit_bytes;
     cfg.verify_mode = verify_mode;
     cfg.freshness_window_f_ms = freshness_window_f_ms;
@@ -1541,6 +1564,7 @@ fn encode_stats(s: &CacheStats) -> String {
         ("evicted_bytes", s.evicted_bytes),
         ("held_blobs", s.held_blobs as u64),
         ("held_bytes", s.held_bytes),
+        ("quota_denials", s.quota_denials),
         ("recovered_blobs", s.recovered_blobs as u64),
         ("recovered_units", s.recovered_units),
         ("boot_cache_discarded", u64::from(s.boot_cache_discarded)),
@@ -1577,6 +1601,7 @@ fn decode_stats(body: &str) -> Result<CacheStats, PagerError> {
             "evicted_bytes" => s.evicted_bytes = n,
             "held_blobs" => s.held_blobs = n as usize,
             "held_bytes" => s.held_bytes = n,
+            "quota_denials" => s.quota_denials = n,
             "recovered_blobs" => s.recovered_blobs = n as usize,
             "recovered_units" => s.recovered_units = n,
             "boot_cache_discarded" => s.boot_cache_discarded = n != 0,
@@ -1619,6 +1644,7 @@ mod tests {
             evicted_bytes: 13,
             held_blobs: 14,
             held_bytes: 15,
+            quota_denials: 18,
             recovered_blobs: 16,
             recovered_units: 17,
             boot_cache_discarded: true,

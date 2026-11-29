@@ -714,7 +714,9 @@ fn x86_64_ptrace_kick_prelatched_inflight_and_thread_pinning() {
     let kicker = thread::spawn(move || {
         // SAFETY: `counter_addr` stays mapped in `host` until after `kicker.join()`.
         let counter = unsafe { &*(counter_addr as *const AtomicU64) };
-        while counter.load(Ordering::Acquire) == 0 {
+        // Kicks after the deadline too: `run` then returns and the `rbx` check below fails.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while counter.load(Ordering::Acquire) == 0 && Instant::now() < deadline {
             thread::yield_now();
         }
         plat_kicker.kick(vcpu).expect("in-flight kick");
@@ -1376,12 +1378,15 @@ fn x86_64_ptrace_concurrent_destroy_race_zero_deadlock_zero_zombie() {
         let destroyer = thread::spawn(move || {
             // SAFETY: `counter_addr` stays mapped until after `destroyer.join()`.
             let counter = unsafe { &*(counter_addr as *const AtomicU64) };
-            while counter.load(Ordering::Acquire) == 0 {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while counter.load(Ordering::Acquire) == 0 && Instant::now() < deadline {
                 thread::yield_now();
             }
+            let guest_ran = counter.load(Ordering::Acquire) != 0;
             p_destroy
                 .destroy_address_space(space)
                 .expect("destroy space during run");
+            assert!(guest_ran, "guest loop never ran before the destroy");
         });
 
         let vcpu = plat.new_vcpu(&VcpuConfig::default()).expect("vcpu");
