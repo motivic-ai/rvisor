@@ -37,7 +37,7 @@ use rvisor_kernel_abi::signal::{
     SS_DISABLE, SigInfo, SigSet, SignalStack,
 };
 
-use crate::arm64::{ARM64_LAYOUT, FpState, GeneralRegs, Regs, UserPtRegs, pstate};
+use crate::arm64::{ARM64_LAYOUT, FpState, Regs, UserPtRegs, pstate};
 use crate::{BuiltSignalFrame, RestoredSignalState, SignalFrameError, SignalFrameLayout};
 
 /// Size of `siginfo_t` in bytes.
@@ -137,9 +137,13 @@ pub const fn validate_frame_addr(frame_addr: u64) -> Result<(), SignalFrameError
 }
 
 /// Build an arm64 Linux `rt_sigframe` into the caller-provided buffer `out` (zero heap allocation)
-/// and compute the guest layout and signal-handler entry registers.
+/// and compute the guest layout and signal-handler entry general registers.
+///
+/// The interrupted task's floating-point/SIMD state (`fp`) is passed separately from
+/// `interrupted` general registers; the signal handler enters with clean default FP state.
 pub fn build_rt_sigframe_into(
     interrupted: &Regs,
+    fp: &FpState,
     siginfo: &SigInfo,
     action: &KernelSigAction,
     old_mask: SigSet,
@@ -157,7 +161,7 @@ pub fn build_rt_sigframe_into(
     }
 
     let (frame_addr, on_altstack) =
-        select_sigframe_addr(interrupted.general.pt.sp, action.flags, altstack)?;
+        select_sigframe_addr(interrupted.pt.sp, action.flags, altstack)?;
 
     let frame = &mut out[..RT_SIGFRAME_SIZE];
     frame.fill(0);
@@ -190,16 +194,16 @@ pub fn build_rt_sigframe_into(
         0
     };
     write_u64_le(sc, SC_FAULT_ADDRESS_OFFSET, fault_address);
-    for (i, &reg) in interrupted.general.pt.x.iter().enumerate() {
+    for (i, &reg) in interrupted.pt.x.iter().enumerate() {
         write_u64_le(sc, SC_REGS_OFFSET + i * 8, reg);
     }
-    write_u64_le(sc, SC_SP_OFFSET, interrupted.general.pt.sp);
-    write_u64_le(sc, SC_PC_OFFSET, interrupted.general.pt.pc);
-    write_u64_le(sc, SC_PSTATE_OFFSET, interrupted.general.pt.pstate);
+    write_u64_le(sc, SC_SP_OFFSET, interrupted.pt.sp);
+    write_u64_le(sc, SC_PC_OFFSET, interrupted.pt.pc);
+    write_u64_le(sc, SC_PSTATE_OFFSET, interrupted.pt.pstate);
 
     // 4. sigcontext.__reserved: fpsimd_context at +0 (528 bytes), (0, 0) end marker at +528.
     let reserved = &mut sc[SC_RESERVED_OFFSET..SC_RESERVED_OFFSET + SC_RESERVED_SIZE];
-    write_fpsimd_context(&mut reserved[..FPSIMD_CONTEXT_SIZE], &interrupted.fp);
+    write_fpsimd_context(&mut reserved[..FPSIMD_CONTEXT_SIZE], fp);
     write_u32_le(reserved, END_MARKER_OFFSET, 0);
     write_u32_le(reserved, END_MARKER_OFFSET + 4, 0);
 
@@ -221,32 +225,39 @@ pub fn build_rt_sigframe_into(
     };
 
     let mut handler_regs = Regs::default();
-    handler_regs.general.pt.x[0] = siginfo.signo as u64;
-    handler_regs.general.pt.x[1] = info_addr;
-    handler_regs.general.pt.x[2] = ucontext_addr;
-    handler_regs.general.pt.x[30] = restorer_addr;
-    handler_regs.general.pt.sp = frame_addr;
-    handler_regs.general.pt.pc = action.handler;
-    handler_regs.general.pt.pstate = pstate::MODE_EL0T;
-    handler_regs.general.tpidr_el0 = interrupted.general.tpidr_el0;
-    handler_regs.general.orig_x0 = 0;
-    handler_regs.fp = FpState::default();
+    handler_regs.pt.x[0] = siginfo.signo as u64;
+    handler_regs.pt.x[1] = info_addr;
+    handler_regs.pt.x[2] = ucontext_addr;
+    handler_regs.pt.x[30] = restorer_addr;
+    handler_regs.pt.sp = frame_addr;
+    handler_regs.pt.pc = action.handler;
+    handler_regs.pt.pstate = pstate::MODE_EL0T;
+    handler_regs.tpidr_el0 = interrupted.tpidr_el0;
+    handler_regs.orig_x0 = 0;
 
     Ok((layout, handler_regs))
 }
 
 /// Build an arm64 Linux `rt_sigframe` into an owned buffer along with its guest layout
-/// and signal-handler entry registers.
+/// and signal-handler entry general registers.
 pub fn build_rt_sigframe(
     interrupted: &Regs,
+    fp: &FpState,
     siginfo: &SigInfo,
     action: &KernelSigAction,
     old_mask: SigSet,
     altstack: SignalStack,
 ) -> Result<BuiltSignalFrame<Regs>, SignalFrameError> {
     let mut bytes = vec![0u8; RT_SIGFRAME_SIZE];
-    let (layout, handler_regs) =
-        build_rt_sigframe_into(interrupted, siginfo, action, old_mask, altstack, &mut bytes)?;
+    let (layout, handler_regs) = build_rt_sigframe_into(
+        interrupted,
+        fp,
+        siginfo,
+        action,
+        old_mask,
+        altstack,
+        &mut bytes,
+    )?;
     Ok(BuiltSignalFrame {
         layout,
         bytes,
@@ -254,7 +265,7 @@ pub fn build_rt_sigframe(
     })
 }
 
-/// Parse an arm64 `ucontext_t` buffer (`>= 4560` bytes) and return the restored CPU registers,
+/// Parse an arm64 `ucontext_t` buffer (`>= 4560` bytes) and return the restored general registers,
 /// FP/SIMD state, signal mask, and altstack while preserving `current_tpidr_el0`.
 ///
 /// Callers applying `sigmask` to a task should strip uncatchable signals via
@@ -262,7 +273,7 @@ pub fn build_rt_sigframe(
 pub fn parse_ucontext(
     ucontext: &[u8],
     current_tpidr_el0: u64,
-) -> Result<RestoredSignalState<Regs>, SignalFrameError> {
+) -> Result<RestoredSignalState<Regs, FpState>, SignalFrameError> {
     if ucontext.len() < UCONTEXT_SIZE {
         return Err(SignalFrameError::BufferTooSmall {
             expected: UCONTEXT_SIZE,
@@ -287,16 +298,14 @@ pub fn parse_ucontext(
     let fp = parse_reserved_records(reserved)?;
 
     let regs = Regs {
-        general: GeneralRegs {
-            pt: UserPtRegs { x, sp, pc, pstate },
-            tpidr_el0: current_tpidr_el0,
-            orig_x0: 0,
-        },
-        fp,
+        pt: UserPtRegs { x, sp, pc, pstate },
+        tpidr_el0: current_tpidr_el0,
+        orig_x0: 0,
     };
 
     Ok(RestoredSignalState {
         regs,
+        fp,
         sigmask,
         altstack,
     })
@@ -307,7 +316,7 @@ pub fn parse_ucontext(
 pub fn parse_rt_sigframe(
     frame: &[u8],
     current_tpidr_el0: u64,
-) -> Result<RestoredSignalState<Regs>, SignalFrameError> {
+) -> Result<RestoredSignalState<Regs, FpState>, SignalFrameError> {
     if frame.len() < RT_SIGFRAME_SIZE {
         return Err(SignalFrameError::BufferTooSmall {
             expected: RT_SIGFRAME_SIZE,
@@ -325,18 +334,18 @@ pub fn parse_rt_sigframe_at(
     frame_addr: u64,
     frame: &[u8],
     current_tpidr_el0: u64,
-) -> Result<RestoredSignalState<Regs>, SignalFrameError> {
+) -> Result<RestoredSignalState<Regs, FpState>, SignalFrameError> {
     validate_frame_addr(frame_addr)?;
     parse_rt_sigframe(frame, current_tpidr_el0)
 }
 
 /// Restore arm64 signal state from a full `rt_sigframe` buffer, preserving
-/// `current_regs.general.tpidr_el0`.
+/// `current_regs.tpidr_el0`.
 pub fn restore_rt_sigframe(
     frame: &[u8],
     current_regs: &Regs,
-) -> Result<RestoredSignalState<Regs>, SignalFrameError> {
-    parse_rt_sigframe(frame, current_regs.general.tpidr_el0)
+) -> Result<RestoredSignalState<Regs, FpState>, SignalFrameError> {
+    parse_rt_sigframe(frame, current_regs.tpidr_el0)
 }
 
 /// Read the `siginfo_t` section from the start of an arm64 `rt_sigframe` buffer.
@@ -550,27 +559,28 @@ mod tests {
         BUS_ADRERR, SA_SIGINFO, SEGV_MAPERR, SIGALRM, SIGTERM, SIGUSR1,
     };
 
-    fn sample_interrupted_regs() -> Regs {
+    fn sample_interrupted_state() -> (Regs, FpState) {
         let mut regs = Regs::default();
-        for (i, reg) in regs.general.pt.x.iter_mut().enumerate() {
+        for (i, reg) in regs.pt.x.iter_mut().enumerate() {
             *reg = 0x1000_0000_0000_0000 + (i as u64) * 0x0101_0101_0001;
         }
         // Intentionally unaligned SP (+8) to verify frame_addr aligns down to 16 bytes.
-        regs.general.pt.sp = ARM64_LAYOUT.default_stack_top - 8;
-        regs.general.pt.pc = 0x0000_0000_0040_1234;
-        // Real ARMv8.6-A (Apple M3 Pro) EL0t pstate: NZCV Z|C + SSBS bit 12.
-        regs.general.pt.pstate = 0x6000_1000;
-        regs.general.tpidr_el0 = 0x0000_7efe_0012_3450;
-        regs.general.orig_x0 = 0xdead_beef;
-        for (i, vreg) in regs.fp.vregs.iter_mut().enumerate() {
+        regs.pt.sp = ARM64_LAYOUT.default_stack_top - 8;
+        regs.pt.pc = 0x0000_0000_0040_1234;
+        // Real ARMv8.6-A EL0t pstate: NZCV Z|C + SSBS bit 12.
+        regs.pt.pstate = 0x6000_1000;
+        regs.tpidr_el0 = 0x0000_7efe_0012_3450;
+        regs.orig_x0 = 0xdead_beef;
+        let mut fp = FpState::default();
+        for (i, vreg) in fp.vregs.iter_mut().enumerate() {
             *vreg = [
                 0xa000_0000_0000_0000 | ((i as u64) << 8) | 0x01,
                 0xb000_0000_0000_0000 | ((i as u64) << 8) | 0x02,
             ];
         }
-        regs.fp.fpsr = 0x0800_0015;
-        regs.fp.fpcr = 0x0340_0000;
-        regs
+        fp.fpsr = 0x0800_0015;
+        fp.fpcr = 0x0340_0000;
+        (regs, fp)
     }
 
     fn reserved_offset_in_frame() -> usize {
@@ -583,7 +593,7 @@ mod tests {
 
     #[test]
     fn roundtrip_with_real_hardware_pstate_and_restorer_vs_trampoline() {
-        let interrupted = sample_interrupted_regs();
+        let (interrupted, interrupted_fp) = sample_interrupted_state();
         let old_mask = SigSet::of(SIGUSR1).union(SigSet::of(SIGTERM));
         let altstack = SignalStack {
             sp: 0x0000_7efe_1000_0000,
@@ -600,8 +610,15 @@ mod tests {
             restorer: 0x0000_0000_0040_ffff, // ignored when SA_RESTORER is unset
             mask: SigSet::EMPTY,
         };
-        let built = build_rt_sigframe(&interrupted, &siginfo, &action_tramp, old_mask, altstack)
-            .expect("build must succeed");
+        let built = build_rt_sigframe(
+            &interrupted,
+            &interrupted_fp,
+            &siginfo,
+            &action_tramp,
+            old_mask,
+            altstack,
+        )
+        .expect("build must succeed");
 
         assert_eq!(built.bytes.len(), RT_SIGFRAME_SIZE);
         assert_eq!(built.layout.frame_size, RT_SIGFRAME_SIZE);
@@ -614,24 +631,17 @@ mod tests {
         );
         assert!(!built.layout.on_altstack);
 
-        assert_eq!(built.handler_regs.general.pt.x[0], SIGSEGV as u64);
-        assert_eq!(built.handler_regs.general.pt.x[1], built.layout.info_addr);
+        assert_eq!(built.handler_regs.pt.x[0], SIGSEGV as u64);
+        assert_eq!(built.handler_regs.pt.x[1], built.layout.info_addr);
+        assert_eq!(built.handler_regs.pt.x[2], built.layout.ucontext_addr);
         assert_eq!(
-            built.handler_regs.general.pt.x[2],
-            built.layout.ucontext_addr
-        );
-        assert_eq!(
-            built.handler_regs.general.pt.x[30],
+            built.handler_regs.pt.x[30],
             ARM64_LAYOUT.sigreturn_trampoline_addr
         );
-        assert_eq!(built.handler_regs.general.pt.sp, built.layout.frame_addr);
-        assert_eq!(built.handler_regs.general.pt.pc, action_tramp.handler);
-        assert_eq!(built.handler_regs.general.pt.pstate, pstate::MODE_EL0T);
-        assert_eq!(
-            built.handler_regs.general.tpidr_el0,
-            interrupted.general.tpidr_el0
-        );
-        assert_eq!(built.handler_regs.fp, FpState::default());
+        assert_eq!(built.handler_regs.pt.sp, built.layout.frame_addr);
+        assert_eq!(built.handler_regs.pt.pc, action_tramp.handler);
+        assert_eq!(built.handler_regs.pt.pstate, pstate::MODE_EL0T);
+        assert_eq!(built.handler_regs.tpidr_el0, interrupted.tpidr_el0);
 
         assert_eq!(read_siginfo(&built.bytes), Ok(siginfo));
         assert_eq!(read_fault_address(&built.bytes), Ok(0x0000_0000_dead_0000));
@@ -640,27 +650,27 @@ mod tests {
         let res = reserved_offset_in_frame();
         assert_eq!(read_u32_le(&built.bytes, res), FPSIMD_MAGIC);
         assert_eq!(read_u32_le(&built.bytes, res + 4), 528);
-        assert_eq!(read_u32_le(&built.bytes, res + 8), interrupted.fp.fpsr);
-        assert_eq!(read_u32_le(&built.bytes, res + 12), interrupted.fp.fpcr);
+        assert_eq!(read_u32_le(&built.bytes, res + 8), interrupted_fp.fpsr);
+        assert_eq!(read_u32_le(&built.bytes, res + 12), interrupted_fp.fpcr);
         assert_eq!(
             read_u64_le(&built.bytes, res + 16),
-            interrupted.fp.vregs[0][0]
+            interrupted_fp.vregs[0][0]
         );
         assert_eq!(
             read_u64_le(&built.bytes, res + 24),
-            interrupted.fp.vregs[0][1]
+            interrupted_fp.vregs[0][1]
         );
         assert_eq!(read_u32_le(&built.bytes, res + 528), 0);
         assert_eq!(read_u32_le(&built.bytes, res + 532), 0);
 
         // Restore via restore_rt_sigframe while handler changed tpidr_el0 to test preservation.
         let mut handler_now = built.handler_regs;
-        handler_now.general.tpidr_el0 = 0x0000_7efe_9999_8880;
+        handler_now.tpidr_el0 = 0x0000_7efe_9999_8880;
         let restored = restore_rt_sigframe(&built.bytes, &handler_now).expect("restore must pass");
-        assert_eq!(restored.regs.general.pt, interrupted.general.pt);
-        assert_eq!(restored.regs.general.tpidr_el0, 0x0000_7efe_9999_8880);
-        assert_eq!(restored.regs.general.orig_x0, 0);
-        assert_eq!(restored.regs.fp, interrupted.fp);
+        assert_eq!(restored.regs.pt, interrupted.pt);
+        assert_eq!(restored.regs.tpidr_el0, 0x0000_7efe_9999_8880);
+        assert_eq!(restored.regs.orig_x0, 0);
+        assert_eq!(restored.fp, interrupted_fp);
         assert_eq!(restored.sigmask, old_mask);
         assert_eq!(restored.altstack, altstack);
 
@@ -671,16 +681,22 @@ mod tests {
             restorer: 0x0000_0000_0040_8888,
             mask: SigSet::EMPTY,
         };
-        let built_r =
-            build_rt_sigframe(&interrupted, &siginfo, &action_restorer, old_mask, altstack)
-                .expect("build with SA_RESTORER must succeed");
+        let built_r = build_rt_sigframe(
+            &interrupted,
+            &interrupted_fp,
+            &siginfo,
+            &action_restorer,
+            old_mask,
+            altstack,
+        )
+        .expect("build with SA_RESTORER must succeed");
         assert_eq!(built_r.layout.restorer_addr, 0x0000_0000_0040_8888);
-        assert_eq!(built_r.handler_regs.general.pt.x[30], 0x0000_0000_0040_8888);
+        assert_eq!(built_r.handler_regs.pt.x[30], 0x0000_0000_0040_8888);
     }
 
     #[test]
     fn fault_address_set_only_for_sigsegv_and_sigbus() {
-        let interrupted = sample_interrupted_regs();
+        let (interrupted, interrupted_fp) = sample_interrupted_state();
         let action = KernelSigAction {
             handler: 0x40_1000,
             flags: 0,
@@ -695,19 +711,33 @@ mod tests {
         };
 
         let bus_info = SigInfo::fault(SIGBUS, BUS_ADRERR, 0x1234_5678);
-        let built_bus = build_rt_sigframe(&interrupted, &bus_info, &action, SigSet::EMPTY, alt)
-            .expect("SIGBUS build");
+        let built_bus = build_rt_sigframe(
+            &interrupted,
+            &interrupted_fp,
+            &bus_info,
+            &action,
+            SigSet::EMPTY,
+            alt,
+        )
+        .expect("SIGBUS build");
         assert_eq!(read_fault_address(&built_bus.bytes), Ok(0x1234_5678));
 
         let alrm_info = SigInfo::fault(SIGALRM, 0, 0x9999_9999);
-        let built_alrm = build_rt_sigframe(&interrupted, &alrm_info, &action, SigSet::EMPTY, alt)
-            .expect("SIGALRM build");
+        let built_alrm = build_rt_sigframe(
+            &interrupted,
+            &interrupted_fp,
+            &alrm_info,
+            &action,
+            SigSet::EMPTY,
+            alt,
+        )
+        .expect("SIGALRM build");
         assert_eq!(read_fault_address(&built_alrm.bytes), Ok(0));
     }
 
     #[test]
     fn altstack_selection_nested_and_overflow_checks() {
-        let mut interrupted = sample_interrupted_regs();
+        let (mut interrupted, interrupted_fp) = sample_interrupted_state();
         let siginfo = SigInfo::fault(SIGUSR1, 0, 0);
         let action = KernelSigAction {
             handler: 0x40_2000,
@@ -723,8 +753,15 @@ mod tests {
             _pad: 0,
             size: RT_SIGFRAME_SIZE as u64,
         };
-        let built = build_rt_sigframe(&interrupted, &siginfo, &action, SigSet::EMPTY, exact_alt)
-            .expect("exact-size aligned altstack must fit");
+        let built = build_rt_sigframe(
+            &interrupted,
+            &interrupted_fp,
+            &siginfo,
+            &action,
+            SigSet::EMPTY,
+            exact_alt,
+        )
+        .expect("exact-size aligned altstack must fit");
         assert!(built.layout.on_altstack);
         assert_eq!(built.layout.frame_addr, 0x2000_0000);
 
@@ -732,6 +769,7 @@ mod tests {
         assert_eq!(
             build_rt_sigframe(
                 &built.handler_regs,
+                &FpState::default(),
                 &siginfo,
                 &action,
                 SigSet::EMPTY,
@@ -749,6 +787,7 @@ mod tests {
         };
         let first = build_rt_sigframe(
             &interrupted,
+            &interrupted_fp,
             &siginfo,
             &action,
             SigSet::EMPTY,
@@ -761,6 +800,7 @@ mod tests {
         );
         let second = build_rt_sigframe(
             &first.handler_regs,
+            &FpState::default(),
             &siginfo,
             &action,
             SigSet::EMPTY,
@@ -778,7 +818,14 @@ mod tests {
             size: (RT_SIGFRAME_SIZE - 1) as u64,
         };
         assert_eq!(
-            build_rt_sigframe(&interrupted, &siginfo, &action, SigSet::EMPTY, small_alt),
+            build_rt_sigframe(
+                &interrupted,
+                &interrupted_fp,
+                &siginfo,
+                &action,
+                SigSet::EMPTY,
+                small_alt
+            ),
             Err(SignalFrameError::AltStackTooSmall)
         );
 
@@ -792,6 +839,7 @@ mod tests {
         assert_eq!(
             build_rt_sigframe(
                 &interrupted,
+                &interrupted_fp,
                 &siginfo,
                 &action,
                 SigSet::EMPTY,
@@ -807,22 +855,35 @@ mod tests {
             _pad: 0,
             size: 100,
         };
-        let fallback =
-            build_rt_sigframe(&interrupted, &siginfo, &action, SigSet::EMPTY, disabled_alt)
-                .expect("SS_DISABLE falls back to normal stack");
+        let fallback = build_rt_sigframe(
+            &interrupted,
+            &interrupted_fp,
+            &siginfo,
+            &action,
+            SigSet::EMPTY,
+            disabled_alt,
+        )
+        .expect("SS_DISABLE falls back to normal stack");
         assert!(!fallback.layout.on_altstack);
 
         // Main stack overflow when SP < RT_SIGFRAME_SIZE.
-        interrupted.general.pt.sp = 1024;
+        interrupted.pt.sp = 1024;
         assert_eq!(
-            build_rt_sigframe(&interrupted, &siginfo, &action, SigSet::EMPTY, disabled_alt),
+            build_rt_sigframe(
+                &interrupted,
+                &interrupted_fp,
+                &siginfo,
+                &action,
+                SigSet::EMPTY,
+                disabled_alt
+            ),
             Err(SignalFrameError::StackOverflow)
         );
     }
 
     #[test]
     fn pstate_rejects_every_forbidden_bit_class_and_accepts_hardware_ssbs() {
-        let interrupted = sample_interrupted_regs();
+        let (interrupted, interrupted_fp) = sample_interrupted_state();
         let siginfo = SigInfo::fault(SIGUSR1, 0, 0);
         let action = KernelSigAction {
             handler: 0x40_1000,
@@ -831,14 +892,21 @@ mod tests {
             mask: SigSet::EMPTY,
         };
         let alt = SignalStack::default();
-        let built = build_rt_sigframe(&interrupted, &siginfo, &action, SigSet::EMPTY, alt)
-            .expect("baseline frame");
+        let built = build_rt_sigframe(
+            &interrupted,
+            &interrupted_fp,
+            &siginfo,
+            &action,
+            SigSet::EMPTY,
+            alt,
+        )
+        .expect("baseline frame");
 
         // Real hardware pstate values accepted.
         for valid in [
             pstate::MODE_EL0T,
             pstate::NZCV_MASK,
-            0x6000_1000, // Apple M3 Pro ARMv8.6-A (Z|C + SSBS)
+            0x6000_1000,
             pstate::SSBS_BIT,
         ] {
             assert_eq!(validate_user_pstate(valid), Ok(valid));
@@ -874,7 +942,7 @@ mod tests {
             let mut tampered = built.bytes.clone();
             write_u64_le(&mut tampered, pstate_offset_in_frame(), tampered_pstate);
             assert_eq!(
-                parse_rt_sigframe(&tampered, interrupted.general.tpidr_el0),
+                parse_rt_sigframe(&tampered, interrupted.tpidr_el0),
                 Err(SignalFrameError::InvalidProcessorState(tampered_pstate)),
                 "must reject {label}"
             );
@@ -890,7 +958,7 @@ mod tests {
 
     #[test]
     fn reserved_record_chain_validation_and_unknown_record_skipping() {
-        let interrupted = sample_interrupted_regs();
+        let (interrupted, interrupted_fp) = sample_interrupted_state();
         let siginfo = SigInfo::fault(SIGUSR1, 0, 0);
         let action = KernelSigAction {
             handler: 0x40_1000,
@@ -900,6 +968,7 @@ mod tests {
         };
         let built = build_rt_sigframe(
             &interrupted,
+            &interrupted_fp,
             &siginfo,
             &action,
             SigSet::EMPTY,
@@ -916,7 +985,7 @@ mod tests {
         write_u32_le(&mut with_unknown, res + 4, 16);
         write_u64_le(&mut with_unknown, res + 8, 0x9200_0004);
         // fpsimd_context at offset 16..544.
-        write_fpsimd_context(&mut with_unknown[res + 16..res + 16 + 528], &interrupted.fp);
+        write_fpsimd_context(&mut with_unknown[res + 16..res + 16 + 528], &interrupted_fp);
         // Another unknown record at offset 544..576 (size 32).
         write_u32_le(&mut with_unknown, res + 544, 0x1234_5678);
         write_u32_le(&mut with_unknown, res + 548, 32);
@@ -924,11 +993,11 @@ mod tests {
         write_u32_le(&mut with_unknown, res + 576, 0);
         write_u32_le(&mut with_unknown, res + 580, 0);
         let restored = parse_rt_sigframe(&with_unknown, 0).expect("unknown aligned records ok");
-        assert_eq!(restored.regs.fp, interrupted.fp);
+        assert_eq!(restored.fp, interrupted_fp);
 
         // 2. Duplicate FPSIMD_MAGIC rejected.
         let mut dup = built.bytes.clone();
-        write_fpsimd_context(&mut dup[res + 528..res + 528 + 528], &interrupted.fp);
+        write_fpsimd_context(&mut dup[res + 528..res + 528 + 528], &interrupted_fp);
         write_u32_le(&mut dup, res + 1056, 0);
         write_u32_le(&mut dup, res + 1060, 0);
         assert_eq!(
@@ -1028,7 +1097,7 @@ mod tests {
 
     #[test]
     fn build_into_zeroes_dirty_buffer_and_validates_signal_range() {
-        let interrupted = sample_interrupted_regs();
+        let (interrupted, interrupted_fp) = sample_interrupted_state();
         let action = KernelSigAction {
             handler: 0x40_1000,
             flags: 0,
@@ -1041,20 +1110,45 @@ mod tests {
         for bad_sig in [-1, 0, 65] {
             let info = SigInfo::fault(bad_sig, 0, 0);
             assert_eq!(
-                build_rt_sigframe(&interrupted, &info, &action, SigSet::EMPTY, alt),
+                build_rt_sigframe(
+                    &interrupted,
+                    &interrupted_fp,
+                    &info,
+                    &action,
+                    SigSet::EMPTY,
+                    alt
+                ),
                 Err(SignalFrameError::InvalidSignal(bad_sig))
             );
         }
         for ok_sig in [1, 64] {
             let info = SigInfo::fault(ok_sig, 0, 0);
-            assert!(build_rt_sigframe(&interrupted, &info, &action, SigSet::EMPTY, alt).is_ok());
+            assert!(
+                build_rt_sigframe(
+                    &interrupted,
+                    &interrupted_fp,
+                    &info,
+                    &action,
+                    SigSet::EMPTY,
+                    alt
+                )
+                .is_ok()
+            );
         }
 
         // Buffer too small rejected.
         let mut short = [0u8; RT_SIGFRAME_SIZE - 1];
         let info = SigInfo::fault(SIGUSR1, 0, 0);
         assert_eq!(
-            build_rt_sigframe_into(&interrupted, &info, &action, SigSet::EMPTY, alt, &mut short),
+            build_rt_sigframe_into(
+                &interrupted,
+                &interrupted_fp,
+                &info,
+                &action,
+                SigSet::EMPTY,
+                alt,
+                &mut short
+            ),
             Err(SignalFrameError::BufferTooSmall {
                 expected: RT_SIGFRAME_SIZE,
                 actual: RT_SIGFRAME_SIZE - 1,
@@ -1065,6 +1159,7 @@ mod tests {
         let mut dirty = [0xAAu8; RT_SIGFRAME_SIZE];
         let (_layout, _handler) = build_rt_sigframe_into(
             &interrupted,
+            &interrupted_fp,
             &info,
             &action,
             SigSet::of(SIGUSR1),
@@ -1105,6 +1200,7 @@ mod tests {
         assert_eq!(
             build_rt_sigframe(
                 &interrupted,
+                &interrupted_fp,
                 &info,
                 &onstack_action,
                 SigSet::EMPTY,
@@ -1117,8 +1213,15 @@ mod tests {
         // must NOT leak (si_pid, si_uid) from siginfo.fields[0..8] into fault_address.
         for code in [0i32, -6i32] {
             let user_segv = SigInfo::fault(SIGSEGV, code, 0x0000_03e8_0000_04d2);
-            let built = build_rt_sigframe(&interrupted, &user_segv, &action, SigSet::EMPTY, alt)
-                .expect("user-sent SIGSEGV builds cleanly");
+            let built = build_rt_sigframe(
+                &interrupted,
+                &interrupted_fp,
+                &user_segv,
+                &action,
+                SigSet::EMPTY,
+                alt,
+            )
+            .expect("user-sent SIGSEGV builds cleanly");
             assert_eq!(
                 read_fault_address(&built.bytes),
                 Ok(0),
@@ -1135,7 +1238,7 @@ mod tests {
             size: 0x4000,
         };
         let mut on_alt_regs = interrupted;
-        on_alt_regs.general.pt.sp = active_alt.sp + 256; // not enough room for 4688B frame
+        on_alt_regs.pt.sp = active_alt.sp + 256; // not enough room for 4688B frame
         let no_onstack_action = KernelSigAction {
             flags: 0, // no SA_ONSTACK
             ..action
@@ -1143,6 +1246,7 @@ mod tests {
         assert_eq!(
             build_rt_sigframe(
                 &on_alt_regs,
+                &interrupted_fp,
                 &info,
                 &no_onstack_action,
                 SigSet::EMPTY,

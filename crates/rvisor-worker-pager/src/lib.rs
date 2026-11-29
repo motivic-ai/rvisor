@@ -20,7 +20,7 @@ pub use cache::{
     ResolvedBlobRange, VerifyMode,
 };
 pub use client::{PagerClient, ResolvedRange, default_pager_ring_config};
-pub use daemon::{PagerConfig, PagerDaemon, run_pager_main};
+pub use daemon::{PagerAdminClient, PagerConfig, PagerDaemon, run_pager_main};
 pub use error::{ErrorCode, PagerError};
 pub use external::{
     ExternalCache, ExternalFetcher, ExternalRangeStoreFetcher, ResolvedExternalRange,
@@ -37,7 +37,7 @@ pub use proto::{
     PrefetchRange, RequestFrame, ResponseFrame, decode_request, decode_response, encode_request,
     encode_response, is_supported_proto_version, negotiate_version, negotiate_version_range,
 };
-pub use relay::{VolumeRelay, VolumeRelayBackend};
+pub use relay::{SocketVolumeRelayBackend, VolumeRelay, VolumeRelayBackend, VolumeRelayEndpoint};
 pub use upload::{
     ClockFn, DEFAULT_FRESHNESS_WINDOW_F_MS, DEFAULT_MAX_EXISTENCE_ENTRIES, ExistenceCache,
     PagerUploader, UploadConfig, UploadStats, is_within_freshness_window, system_now_unix_ms,

@@ -4,7 +4,7 @@ use std::fmt;
 use std::io;
 
 use rvisor_blob::BlobError;
-use rvisor_protocol::{JobId, PlacementEpoch, WireError};
+use rvisor_protocol::{JobId, LeaderTerm, PlacementEpoch, WireError};
 
 /// Quota dimension that was exceeded.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
@@ -103,6 +103,11 @@ pub enum VolumeError {
     Blob(BlobError),
     /// Underlying I/O error.
     Io(io::Error),
+    /// This replica is not currently the consensus leader for the volume's replicated log.
+    NotLeader {
+        leader_hint: Option<String>,
+        term: LeaderTerm,
+    },
     /// Structured error received from a remote volume server over the wire.
     Remote { code: u16, message: String },
 }
@@ -137,6 +142,7 @@ impl VolumeError {
             Self::Wire(_) => 24,
             Self::Blob(_) => 25,
             Self::Io(_) => 26,
+            Self::NotLeader { .. } => 27,
             Self::Remote { code, .. } => *code,
         }
     }
@@ -228,6 +234,14 @@ impl fmt::Display for VolumeError {
             Self::Wire(err) => write!(f, "wire error: {err}"),
             Self::Blob(err) => write!(f, "blob error: {err}"),
             Self::Io(err) => write!(f, "I/O error: {err}"),
+            Self::NotLeader { leader_hint, term } => match leader_hint {
+                Some(hint) => write!(
+                    f,
+                    "not volume log leader at term {} (leader hint: {hint})",
+                    term.0
+                ),
+                None => write!(f, "not volume log leader at term {}", term.0),
+            },
             Self::Remote { code, message } => {
                 write!(f, "remote volume error (code {code}): {message}")
             }
