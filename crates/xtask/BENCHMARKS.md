@@ -100,7 +100,7 @@ Canonical's `ubuntu-base` tarball from `cdimage.ubuntu.com`, release 24.04.5.
   One HTTPS GET per architecture, no registry token and no pull limit. The digests in
   `crates/xtask/src/main.rs` are the ones in that directory's `SHA256SUMS` (which Canonical signs in
   `SHA256SUMS.gpg`; the signature was not checked here).
-- 24.04.5 is the last point release of 24.04, so no later release can displace it. On 2026-11-29 the
+- 24.04.5 is the last point release Canonical plans for 24.04, so a later release is unlikely to displace it. On 2026-11-29 the
   directory lists 24.04.3, 24.04.4 and 24.04.5 and no longer lists 24.04, 24.04.1 or 24.04.2 (the
   22.04 directory still lists all six of its releases), which is why the pin is not on an earlier
   one.
@@ -140,7 +140,9 @@ the decompression) and not by the host's `tar`:
   nodes, no fifos and no extended attributes. Every file in the tree is owned by the user who ran
   the command.
 - The tree is unpacked beside its destination and renamed into place; a tree whose recorded digest
-  is not the pinned one is replaced.
+  is not the pinned one is replaced. A run that finds the tree already current after its own unpack
+  (another run installed it meanwhile) discards its copy. A run killed mid-unpack leaves its
+  `.ubuntu-rootfs.tmp-<pid>-<n>` directory beside the tree; nothing removes it, delete it by hand.
 
 Checked against GNU tar on this host, for both tarballs: `tar -xpzf <tarball> --no-same-owner` into
 an empty directory, then `diff -r --no-dereference` against `ubuntu-rootfs/` reports no difference,

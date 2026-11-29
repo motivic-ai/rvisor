@@ -171,7 +171,7 @@ fn safe_rel(name: &str) -> Result<PathBuf, String> {
 fn header_name(header: &[u8]) -> Result<String, String> {
     let name = text(&header[..100])?;
     let prefix = text(&header[345..500])?;
-    if &header[257..262] == b"ustar" && !prefix.is_empty() {
+    if &header[257..263] == b"ustar\0" && !prefix.is_empty() {
         return Ok(format!("{prefix}/{name}"));
     }
     Ok(name)
@@ -339,7 +339,19 @@ mod tests {
         let outside = TempDir::new();
         let target = outside.0.to_str().unwrap();
         fs::write(outside.0.join("secret"), "s").unwrap();
-        let cases: [&[Vec<u8>]; 7] = [
+        let mut prefixed = entry("escape", b'0', "", 0o644, 0, b"x");
+        prefixed[345..347].copy_from_slice(b"..");
+        let cases: [&[Vec<u8>]; 10] = [
+            &[
+                entry("PaxHeaders/x", b'x', "", 0o644, 0, b"18 path=../escape\n"),
+                entry("escape", b'0', "", 0o644, 0, b"x"),
+            ],
+            &[prefixed],
+            &[
+                entry("file", b'0', "", 0o644, 0, b"x"),
+                entry("PaxHeaders/x", b'x', "", 0o644, 0, b"20 linkpath=../file\n"),
+                entry("link", b'1', "file", 0o644, 0, b""),
+            ],
             &[entry("../escape", b'0', "", 0o644, 0, b"x")],
             &[entry("a/../../escape", b'0', "", 0o644, 0, b"x")],
             &[entry("/escape", b'0', "", 0o644, 0, b"x")],

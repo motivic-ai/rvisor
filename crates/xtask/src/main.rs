@@ -38,7 +38,7 @@ const BUSYBOX_APK_SHA256_AARCH64: &str =
     "6fd7ea97062beb51fa785ba858f823e1dfe4daf6bfa91ff4d5359b1061988c69";
 const BUSYBOX_APK_SHA256_X86_64: &str =
     "feef45f02f31ee30b6b47eed9b643a0f99e63a21a08a90e7c680066a712405bd";
-/// Canonical's `ubuntu-base` tarball for 24.04.5, the last point release of 24.04.
+/// Canonical's `ubuntu-base` tarball for 24.04.5, the last point release Canonical plans for 24.04.
 const UBUNTU_BASE_URL: &str = "https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release";
 const UBUNTU_BASE_SHA256_ARM64: &str =
     "a91d5a93010193712d346d761372b7c9db6dfcf093893161c64ca107f05914f2";
@@ -1042,23 +1042,33 @@ fn download_pinned(url: &str, sha256: &str, dst: &Path) -> Result<(), String> {
     res
 }
 
-/// `target/fixtures/<arch>-linux-gnu/`, present once `fixtures --ubuntu` has run for `arch`.
+fn ubuntu_base(arch: &str) -> (&'static str, &'static str) {
+    match arch {
+        "aarch64" => ("arm64", UBUNTU_BASE_SHA256_ARM64),
+        _ => ("amd64", UBUNTU_BASE_SHA256_AMD64),
+    }
+}
+
+fn ubuntu_rootfs_is_current(out_dir: &Path, sha256: &str) -> bool {
+    out_dir.join("ubuntu-rootfs").is_dir()
+        && fs::read_to_string(out_dir.join("ubuntu-rootfs.sha256"))
+            .is_ok_and(|s| s.trim() == sha256)
+}
+
+/// `target/fixtures/<arch>-linux-gnu/`, once `fixtures --ubuntu` has installed the pinned release there.
 fn ubuntu_fixture_dir(root: &Path, arch: &str) -> Option<PathBuf> {
     let dir = root
         .join("target")
         .join("fixtures")
         .join(format!("{arch}-linux-gnu"));
-    dir.join("ubuntu-rootfs.sha256").is_file().then_some(dir)
+    ubuntu_rootfs_is_current(&dir, ubuntu_base(arch).1).then_some(dir)
 }
 
 /// Installs the pinned `ubuntu-base.tar.gz` in `target/fixtures/<arch>-linux-gnu/` and, beside it,
 /// the tree unpacked as the calling user (`ubuntu-rootfs/`), the list of what that unpack leaves out
 /// (`ubuntu-rootfs.dropped`) and the digest of the tarball the tree came from (`ubuntu-rootfs.sha256`).
 fn fetch_ubuntu(root: &Path, arch: &str) -> Result<PathBuf, String> {
-    let (deb_arch, sha256) = match arch {
-        "aarch64" => ("arm64", UBUNTU_BASE_SHA256_ARM64),
-        _ => ("amd64", UBUNTU_BASE_SHA256_AMD64),
-    };
+    let (deb_arch, sha256) = ubuntu_base(arch);
     let out_dir = root
         .join("target")
         .join("fixtures")
@@ -1069,11 +1079,15 @@ fn fetch_ubuntu(root: &Path, arch: &str) -> Result<PathBuf, String> {
 
     let rootfs = out_dir.join("ubuntu-rootfs");
     let stamp = out_dir.join("ubuntu-rootfs.sha256");
-    if rootfs.is_dir() && fs::read_to_string(&stamp).is_ok_and(|s| s.trim() == sha256) {
+    if ubuntu_rootfs_is_current(&out_dir, sha256) {
         return Ok(out_dir);
     }
     let tmp = unique_tmp_path(&rootfs);
     let res = unpack_tar_gz(&tarball, &tmp).and_then(|dropped| {
+        if ubuntu_rootfs_is_current(&out_dir, sha256) {
+            return fs::remove_dir_all(&tmp)
+                .map_err(|e| format!("failed to remove {}: {e}", tmp.display()));
+        }
         let install = || {
             let _ = fs::remove_file(&stamp);
             if rootfs.exists() {
