@@ -34,6 +34,11 @@ use crate::error::WardenError;
 use crate::image::ResolvedColdBoot;
 use crate::snapshot::{LiveRestoreInfo, LiveSnapshotOps, LiveSnapshotState};
 
+/// Default 2 MiB (512 x 4 KiB pages) slab size for `ExtentPool` anonymous backing
+/// regions so large multi-megabyte guest working sets avoid per-page `memfd` FD
+/// exhaustion (`EMFILE`) and stay well within KVM memslot limits.
+const WARDEN_EXTENT_SLAB_PAGES: u32 = 512;
+
 /// Mask stripping the 4-bit extent-tree object namespace prefix to recover a raw object ID.
 const OBJECT_ID_RAW_MASK: u64 = (1u64 << 60) - 1;
 
@@ -400,7 +405,7 @@ impl RunningSandbox {
         let _ = ensure_host_initialized();
 
         let quiescence = QuiescenceDomain::new();
-        let pool = Arc::new(ExtentPool::new());
+        let pool = Arc::new(ExtentPool::with_min_slab_pages(WARDEN_EXTENT_SLAB_PAGES));
         let tasks = Arc::new(TaskTables::new(Arc::clone(&quiescence))?);
         let mm = Arc::new(MmManager::new(
             tasks.table_set(),
@@ -507,7 +512,7 @@ impl RunningSandbox {
         let _ = ensure_host_initialized();
 
         let quiescence = QuiescenceDomain::new();
-        let pool = Arc::new(ExtentPool::new());
+        let pool = Arc::new(ExtentPool::with_min_slab_pages(WARDEN_EXTENT_SLAB_PAGES));
         let tasks = Arc::new(TaskTables::new(Arc::clone(&quiescence))?);
         let mm = Arc::new(MmManager::new(
             tasks.table_set(),
@@ -688,10 +693,9 @@ impl RunningSandbox {
 
         let vcpu_id = next_vcpu_id();
         let teardown_gate = Arc::new(RwLock::new(true));
-        let (vcpu_init_tx, vcpu_init_rx) =
-            mpsc::sync_channel::<Result<(VcpuId, TaskControl), rvisor_kernel_core::PlatformError>>(
-                1,
-            );
+        let (vcpu_init_tx, vcpu_init_rx) = mpsc::sync_channel::<
+            Result<(VcpuId, TaskControl), rvisor_kernel_core::PlatformError>,
+        >(1);
         let (done_tx, done_rx) = mpsc::channel();
 
         let runner_platform = Arc::clone(&platform);
@@ -703,111 +707,116 @@ impl RunningSandbox {
         // `PtracePlatform` pins each `VcpuId` to the OS thread that called `new_vcpu`
         // (`caps().vcpu_thread_movable == false`), so create, run, and destroy the
         // vCPU all on the dedicated `warden-vcpu-0` runner thread.
-        let runner_thread = match thread::Builder::new()
-            .name("warden-vcpu-0".into())
-            .spawn(move || {
-                let mut thread = runner_quiescence.register();
-                let vcpu = match runner_platform.new_vcpu(&VcpuConfig {
-                    id: vcpu_id,
-                    cpu_features: Default::default(),
+        let runner_thread =
+            match thread::Builder::new()
+                .name("warden-vcpu-0".into())
+                .spawn(move || {
+                    let mut thread = runner_quiescence.register();
+                    let vcpu = match runner_platform.new_vcpu(&VcpuConfig {
+                        id: vcpu_id,
+                        cpu_features: Default::default(),
+                    }) {
+                        Ok(v) => v,
+                        Err(err) => {
+                            teardown_task_and_mm(
+                                &runner_tasks,
+                                mm.as_ref(),
+                                Some(owner),
+                                0,
+                                thread_group,
+                                as_handle,
+                                &lazy_backing_files,
+                                &restored_files,
+                                &thread,
+                            );
+                            drop(mm);
+                            drop(runner_tasks);
+                            drop(thread);
+                            drop(pool);
+                            drop(runner_platform);
+                            let _ = vcpu_init_tx.send(Err(err));
+                            return;
+                        }
+                    };
+
+                    let runner_control = TaskControl::new(
+                        Arc::clone(&runner_platform) as Arc<dyn Platform>,
+                        Arc::clone(&runner_tasks),
+                        thread_group,
+                        vcpu,
+                    );
+                    let _ = vcpu_init_tx.send(Ok((vcpu, runner_control.clone())));
+                    let vcpu_guard = VcpuCleanupGuard::new(Arc::clone(&runner_platform), vcpu);
+                    let run_res = run_task_loop(
+                        runner_platform.as_ref(),
+                        mm.as_ref(),
+                        &runner_tasks,
+                        vcpu,
+                        pspace,
+                        owner,
+                        thread_group,
+                        as_handle,
+                        &mut thread,
+                    );
+                    drop(vcpu_guard);
+
+                    let (result, stats) = match run_res {
+                        Ok(outcome) => {
+                            runner_control.notify_exited(outcome.exit);
+                            runner_tasks.exit_task(
+                                outcome.owner,
+                                outcome.exit.code_or_signal(),
+                                &thread,
+                            );
+                            close_teardown_gate(&runner_gate, &mut thread);
+                            teardown_mm_and_files(
+                                &runner_tasks,
+                                mm.as_ref(),
+                                thread_group,
+                                as_handle,
+                                &lazy_backing_files,
+                                &restored_files,
+                                &thread,
+                            );
+                            (Ok(outcome.exit), Some(outcome.stats))
+                        }
+                        Err(err) => {
+                            close_teardown_gate(&runner_gate, &mut thread);
+                            teardown_mm_and_files(
+                                &runner_tasks,
+                                mm.as_ref(),
+                                thread_group,
+                                as_handle,
+                                &lazy_backing_files,
+                                &restored_files,
+                                &thread,
+                            );
+                            (Err(err), None)
+                        }
+                    };
+
+                    // Drop `MmManager` explicitly before sampling `pool.live_frames()` so the
+                    // shared trampoline extent is released as well. Because `teardown_gate` is
+                    // now closed and `LiveSnapshotState` only holds a `Weak<MmManager>`, the
+                    // runner holds the sole strong reference here.
+                    drop(mm);
+                    let live_frames_after_teardown = pool.live_frames();
+                    drop(runner_tasks);
+                    drop(thread);
+                    drop(pool);
+                    drop(runner_platform);
+
+                    let _ = done_tx.send(SandboxCompletion {
+                        result,
+                        stats,
+                        live_frames_after_teardown,
+                    });
                 }) {
-                    Ok(v) => v,
-                    Err(err) => {
-                        teardown_task_and_mm(
-                            &runner_tasks,
-                            mm.as_ref(),
-                            Some(owner),
-                            0,
-                            thread_group,
-                            as_handle,
-                            &lazy_backing_files,
-                            &restored_files,
-                            &thread,
-                        );
-                        drop(mm);
-                        drop(runner_tasks);
-                        drop(thread);
-                        drop(pool);
-                        drop(runner_platform);
-                        let _ = vcpu_init_tx.send(Err(err));
-                        return;
-                    }
-                };
-
-                let runner_control = TaskControl::new(
-                    Arc::clone(&runner_platform) as Arc<dyn Platform>,
-                    Arc::clone(&runner_tasks),
-                    thread_group,
-                    vcpu,
-                );
-                let _ = vcpu_init_tx.send(Ok((vcpu, runner_control.clone())));
-                let vcpu_guard = VcpuCleanupGuard::new(Arc::clone(&runner_platform), vcpu);
-                let run_res = run_task_loop(
-                    runner_platform.as_ref(),
-                    mm.as_ref(),
-                    &runner_tasks,
-                    vcpu,
-                    pspace,
-                    owner,
-                    thread_group,
-                    as_handle,
-                    &mut thread,
-                );
-                drop(vcpu_guard);
-
-                let (result, stats) = match run_res {
-                    Ok(outcome) => {
-                        runner_control.notify_exited(outcome.exit);
-                        runner_tasks.exit_task(outcome.owner, outcome.exit.code_or_signal(), &thread);
-                        close_teardown_gate(&runner_gate, &mut thread);
-                        teardown_mm_and_files(
-                            &runner_tasks,
-                            mm.as_ref(),
-                            thread_group,
-                            as_handle,
-                            &lazy_backing_files,
-                            &restored_files,
-                            &thread,
-                        );
-                        (Ok(outcome.exit), Some(outcome.stats))
-                    }
-                    Err(err) => {
-                        close_teardown_gate(&runner_gate, &mut thread);
-                        teardown_mm_and_files(
-                            &runner_tasks,
-                            mm.as_ref(),
-                            thread_group,
-                            as_handle,
-                            &lazy_backing_files,
-                            &restored_files,
-                            &thread,
-                        );
-                        (Err(err), None)
-                    }
-                };
-
-                // Drop `MmManager` explicitly before sampling `pool.live_frames()` so the
-                // shared trampoline extent is released as well. Because `teardown_gate` is
-                // now closed and `LiveSnapshotState` only holds a `Weak<MmManager>`, the
-                // runner holds the sole strong reference here.
-                drop(mm);
-                let live_frames_after_teardown = pool.live_frames();
-                drop(runner_tasks);
-                drop(thread);
-                drop(pool);
-                drop(runner_platform);
-
-                let _ = done_tx.send(SandboxCompletion {
-                    result,
-                    stats,
-                    live_frames_after_teardown,
-                });
-            }) {
-            Ok(handle) => handle,
-            Err(err) => {
-                return Err(WardenError::ThreadSpawn(err));
-            }
-        };
+                Ok(handle) => handle,
+                Err(err) => {
+                    return Err(WardenError::ThreadSpawn(err));
+                }
+            };
 
         let (vcpu, control) = match vcpu_init_rx.recv() {
             Ok(Ok(pair)) => pair,
