@@ -10,6 +10,8 @@
 //! - `exec-threaded`: a thread blocks in `futex` while the main thread execs `exec-target`.
 //! - `exec-race`: two threads call `execve` at once; exactly one image runs.
 //! - `exec-target`: prints `target <argv[2]> <envp[0]>` and exits 42.
+//! - `rwx-fork` (x86-64): a writable and executable private page with a hot syscall site is
+//!   write-protected by fork; the kernel's write of a syscall result into it is then read back.
 
 #![no_main]
 
@@ -35,6 +37,15 @@ unsafe extern "C" {
     ) -> c_int;
     fn pthread_join(t: usize, ret: *mut *mut c_void) -> c_int;
     fn syscall(n: i64, ...) -> i64;
+    #[cfg(target_arch = "x86_64")]
+    fn mmap(
+        a: *mut c_void,
+        len: usize,
+        prot: c_int,
+        flags: c_int,
+        fd: c_int,
+        off: i64,
+    ) -> *mut c_void;
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -215,6 +226,44 @@ fn mode_exec_target(argv: &[&[u8]], envp: *const *const c_char) -> c_int {
     42
 }
 
+#[cfg(target_arch = "x86_64")]
+fn mode_rwx_fork() -> c_int {
+    // PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS
+    let p = unsafe { mmap(std::ptr::null_mut(), 4096, 7, 0x22, -1, 0) } as *mut u8;
+    if p as isize == -1 {
+        return 90;
+    }
+    // mov $39, %eax; syscall; ret (getpid, the shape libc wrappers have)
+    let code = [0xb8u8, 39, 0, 0, 0, 0x0f, 0x05, 0xc3];
+    unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), p, code.len()) };
+    let call: extern "C" fn() -> i64 = unsafe { std::mem::transmute(p) };
+    let buf = unsafe { p.add(0x800) };
+    unsafe { buf.write_volatile(0x11) };
+    let me = call();
+    let pid = unsafe { fork() };
+    if pid == 0 {
+        unsafe { _exit(0) };
+    }
+    if pid < 0 || wait_code(pid) != 0 {
+        return 91;
+    }
+    for _ in 0..500 {
+        if call() != me {
+            return 92;
+        }
+    }
+    // uname(2): the kernel writes `sysname` at the start of the buffer.
+    if unsafe { syscall(63, buf) } != 0 {
+        return 93;
+    }
+    if unsafe { buf.read_volatile() } == 0x11 {
+        say(b"rwx-fork stale\n");
+        return 94;
+    }
+    say(b"rwx-fork ok\n");
+    0
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn main(
     argc: c_int,
@@ -234,6 +283,8 @@ pub extern "C" fn main(
         Some(b"exec-threaded") => mode_exec_threaded(),
         Some(b"exec-race") => mode_exec_race(),
         Some(b"exec-target") => mode_exec_target(&args, envp),
+        #[cfg(target_arch = "x86_64")]
+        Some(b"rwx-fork") => mode_rwx_fork(),
         _ => 2,
     }
 }
