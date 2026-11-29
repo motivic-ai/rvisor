@@ -189,6 +189,52 @@ fn udp_drops_and_sockets(port: u16) -> Option<(u64, usize)> {
     (!drops.is_empty()).then(|| (drops.iter().sum(), drops.len()))
 }
 
+const SWITCH_THREAD: &str = "bench-switch";
+const EDGE_TUNNEL_THREAD: &str = "rvisor-edge-tun";
+// /proc reports utime and stime in USER_HZ ticks, 100 per second on Linux.
+const TICK_MS: u64 = 10;
+
+// User + system CPU of this process's threads whose name starts with `prefix`, in ms.
+fn thread_cpu_ms(prefix: &str) -> u64 {
+    let Ok(dir) = std::fs::read_dir("/proc/self/task") else {
+        return 0;
+    };
+    dir.flatten()
+        .filter_map(|t| std::fs::read_to_string(t.path().join("stat")).ok())
+        .filter_map(|stat| {
+            let (head, tail) = stat.rsplit_once(')')?;
+            let name = head.split_once('(')?.1;
+            let f: Vec<&str> = tail.split_whitespace().collect();
+            let ticks = f.get(11)?.parse::<u64>().ok()? + f.get(12)?.parse::<u64>().ok()?;
+            name.starts_with(prefix).then_some(ticks * TICK_MS)
+        })
+        .sum()
+}
+
+// Busy (non-idle, non-iowait) CPU of the whole host from /proc/stat, in ms.
+fn host_busy_ms() -> u64 {
+    let stat = std::fs::read_to_string("/proc/stat").unwrap_or_default();
+    let f: Vec<u64> = stat
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .split_whitespace()
+        .skip(1)
+        .filter_map(|v| v.parse().ok())
+        .collect();
+    let total: u64 = f.iter().take(8).sum();
+    let idle = f.get(3).copied().unwrap_or(0) + f.get(4).copied().unwrap_or(0);
+    (total - idle) * TICK_MS
+}
+
+fn env_flag(name: &str) -> Res<bool> {
+    match env::var(name).as_deref() {
+        Err(_) | Ok("0") => Ok(false),
+        Ok("1") => Ok(true),
+        Ok(v) => Err(format!("{name} must be 0 or 1, got `{v}`")),
+    }
+}
+
 struct Ctl {
     reader: BufReader<TcpStream>,
     writer: TcpStream,
@@ -291,11 +337,13 @@ fn serve_switch(listener: TcpListener) -> Res<()> {
     let local_ip = conn.local_addr().ctx("local addr")?.ip();
     let edge_ip = conn.peer_addr().ctx("peer addr")?.ip();
     let mut ctl = Ctl::new(conn)?;
-    let hello = fields(&ctl.recv()?, "HELLO", 3)?;
+    let hello = fields(&ctl.recv()?, "HELLO", 5)?;
     let edge_tunnel = SocketAddr::new(edge_ip, hello[0] as u16);
     let (port_base, port_len) = (hello[1] as u16, hello[2] as u16);
+    let (tunnel_gso, event_loop) = (hello[3] == 1, hello[4] == 1);
 
     let mut cfg = SwitchConfig::new(WORKER, REGION, [0x5A; 32], [0xC3; 32]);
+    cfg.tunnel_tx_gso = tunnel_gso;
     cfg.tunnel_crypto.intra_region_key = Some(INTRA_KEY);
     cfg.edge_addrs.insert(REGION, edge_tunnel);
     cfg.default_edge_addr = Some(edge_tunnel);
@@ -303,6 +351,7 @@ fn serve_switch(listener: TcpListener) -> Res<()> {
     let transport =
         UdpTunnelTransport::bind(SocketAddr::new(local_ip, 0)).ctx("bind switch tunnel")?;
     let tunnel_port = transport.local_addr().port();
+    let kernel_gso = u8::from(transport.gso_enabled());
     let (tun_rcv, tun_snd) = transport.effective_socket_buffer_sizes();
     let switch = Switch::new(
         cfg,
@@ -351,23 +400,33 @@ fn serve_switch(listener: TcpListener) -> Res<()> {
     thread::scope(|s| {
         let stop = &stop;
         let switch = &switch;
-        // Busy poll, as `run_until(stop, Duration::ZERO)` did when these numbers were recorded.
-        s.spawn(move || {
-            while !stop.load(Ordering::Relaxed) {
-                switch.poll_once();
-            }
-        });
+        // Busy poll by default, as `run_until(stop, Duration::ZERO)` did when the first numbers
+        // were recorded; `RVISOR_NET_SWITCH_LOOP=run` runs production's `Switch::run`.
+        let dataplane = thread::Builder::new()
+            .name(SWITCH_THREAD.into())
+            .spawn_scoped(s, move || {
+                if event_loop {
+                    switch.run();
+                } else {
+                    while !stop.load(Ordering::Relaxed) {
+                        switch.poll_once();
+                    }
+                }
+            })
+            .ctx("spawn switch thread")?;
         s.spawn(move || guest_loop(guest_nic, port_base, guest_rx, stop));
         s.spawn(|| udp_echo_loop(&udp_echo, stop));
         s.spawn(|| tcp_loop(&tcp, stop));
         let r = (|| {
             ctl.send(&format!(
-                "READY {tunnel_port} {udp_port} {tcp_port} {tun_rcv} {tun_snd} {}",
+                "READY {tunnel_port} {udp_port} {tcp_port} {tun_rcv} {tun_snd} {} {kernel_gso}",
                 host_mtu(local_ip)
             ))?;
             switch_commands(&mut ctl, switch, local_ip, edge_ip, &guest_tx)
         })();
         stop.store(true, Ordering::Release);
+        switch.stop();
+        let _ = dataplane.join();
         r
     })?;
     println!("role=switch done");
@@ -389,11 +448,12 @@ fn switch_commands(
                 let v = fields(&line, "UDP_BULK", 2)?;
                 let dst = SocketAddr::new(edge_ip, v[0] as u16);
                 let sent = blast_udp(local_ip, dst, v[1])?;
-                ctl.send(&format!("DONE {sent} {sent}"))?;
+                ctl.send(&format!("DONE {sent} {sent} 0"))?;
             }
             Some("TUN_BULK") => {
                 let secs = fields(&line, "TUN_BULK", 1)?[0];
                 let before = switch.stats().tunnel_tx_datagrams;
+                let cpu_before = thread_cpu_ms(SWITCH_THREAD);
                 let (tx, rx) = mpsc::channel();
                 guest.send((secs, tx)).ctx("guest gone")?;
                 let sent = rx
@@ -409,7 +469,8 @@ fn switch_commands(
                     }
                     after = now;
                 }
-                ctl.send(&format!("DONE {sent} {}", after - before))?;
+                let cpu = thread_cpu_ms(SWITCH_THREAD) - cpu_before;
+                ctl.send(&format!("DONE {sent} {} {cpu}", after - before))?;
             }
             Some("BYE") => return ctl.send("BYE"),
             _ => return Err(format!("unknown command `{line}`")),
@@ -616,6 +677,9 @@ struct Params {
     rounds: usize,
     warmup: usize,
     bulk_secs: u64,
+    tunnel_gso: bool,
+    switch_run: bool,
+    tunnel_rx_gro: bool,
 }
 
 impl Params {
@@ -630,6 +694,17 @@ impl Params {
             rounds,
             warmup: rounds / 10,
             bulk_secs,
+            tunnel_gso: env_flag("RVISOR_NET_TUNNEL_GSO")?,
+            switch_run: match env::var("RVISOR_NET_SWITCH_LOOP").as_deref() {
+                Err(_) | Ok("spin") => false,
+                Ok("run") => true,
+                Ok(v) => {
+                    return Err(format!(
+                        "RVISOR_NET_SWITCH_LOOP must be spin or run, got `{v}`"
+                    ));
+                }
+            },
+            tunnel_rx_gro: env_flag("RVISOR_EDGE_TUNNEL_RX_GRO")?,
         })
     }
 }
@@ -647,12 +722,14 @@ struct Bulk {
     sent: u64,
     on_wire: u64,
     received: u64,
+    switch_cpu_ms: u64,
 }
 
 #[derive(Default)]
 struct Trials {
     rtt: [Vec<Rtt>; 3],
     bulk: [Vec<Bulk>; 3],
+    cpu: Vec<[f64; 2]>,
 }
 
 const COLS: [&str; 3] = ["native UDP", "tunnel (RVTN v2 HMAC)", "native TCP"];
@@ -693,7 +770,12 @@ fn drive(switch_ctl: SocketAddr, mode: &str, p: &Params) -> Res<()> {
         "RVISOR_EDGE_TUNNEL_RX_THREADS",
         DEFAULT_TUNNEL_RX_THREADS as u64,
     )? as usize;
-    println!("edge tunnel_rx_batch={tunnel_rx_batch} tunnel_rx_threads={tunnel_rx_threads}");
+    println!(
+        "edge tunnel_rx_batch={tunnel_rx_batch} tunnel_rx_threads={tunnel_rx_threads} tunnel_rx_gro={}; switch tunnel_tx_gso={} loop={}",
+        u8::from(p.tunnel_rx_gro),
+        u8::from(p.tunnel_gso),
+        if p.switch_run { "run" } else { "spin" }
+    );
     let router = EdgeRouter::new(
         EdgeRouterConfig {
             local_region_id: REGION,
@@ -701,6 +783,7 @@ fn drive(switch_ctl: SocketAddr, mode: &str, p: &Params) -> Res<()> {
             intra_region_key: Some(INTRA_KEY),
             tunnel_rx_batch,
             tunnel_rx_threads,
+            tunnel_rx_gro: p.tunnel_rx_gro,
             ..EdgeRouterConfig::default()
         },
         dir.clone(),
@@ -720,14 +803,31 @@ fn drive(switch_ctl: SocketAddr, mode: &str, p: &Params) -> Res<()> {
 
     let ready = ctl.call(
         &format!(
-            "HELLO {} {} {}",
+            "HELLO {} {} {} {} {}",
             edge.tunnel_addr().port(),
             grant.first_port(),
-            grant.port_count
+            grant.port_count,
+            u8::from(p.tunnel_gso),
+            u8::from(p.switch_run)
         ),
         "READY",
-        6,
+        7,
     )?;
+    println!(
+        "kernel: switch UDP_SEGMENT {}, edge UDP_GRO {}",
+        if ready[6] == 1 {
+            "available"
+        } else {
+            "refused"
+        },
+        if !p.tunnel_rx_gro {
+            "not requested"
+        } else if edge.tunnel_rx_gro_enabled() {
+            "on"
+        } else {
+            "refused"
+        }
+    );
     let tunnel = SocketAddr::new(switch_ip, ready[0] as u16);
     let udp_echo = SocketAddr::new(switch_ip, ready[1] as u16);
     let tcp = SocketAddr::new(switch_ip, ready[2] as u16);
@@ -811,23 +911,24 @@ fn drive(switch_ctl: SocketAddr, mode: &str, p: &Params) -> Res<()> {
             udp_drops(tunnel_port),
             udp_drops(peer_port),
         ];
-        let bulk = [
-            udp_bulk(
-                &mut ctl,
-                &native_rx,
-                &format!("UDP_BULK {native_port} {}", p.bulk_secs),
-                BULK_PAYLOAD,
-                p.bulk_secs,
-            )?,
-            udp_bulk(
-                &mut ctl,
-                &peer,
-                &format!("TUN_BULK {}", p.bulk_secs),
-                BULK_PAYLOAD + IP_UDP_HDR,
-                p.bulk_secs,
-            )?,
-            tcp_bulk(tcp, p.bulk_secs)?,
-        ];
+        let native = udp_bulk(
+            &mut ctl,
+            &native_rx,
+            &format!("UDP_BULK {native_port} {}", p.bulk_secs),
+            BULK_PAYLOAD,
+            p.bulk_secs,
+        )?;
+        let (edge_cpu0, host0) = (thread_cpu_ms(EDGE_TUNNEL_THREAD), host_busy_ms());
+        let tunnel = udp_bulk(
+            &mut ctl,
+            &peer,
+            &format!("TUN_BULK {}", p.bulk_secs),
+            BULK_PAYLOAD + IP_UDP_HDR,
+            p.bulk_secs,
+        )?;
+        let edge_cpu = thread_cpu_ms(EDGE_TUNNEL_THREAD) - edge_cpu0;
+        let host_cpu = host_busy_ms() - host0;
+        let bulk = [native, tunnel, tcp_bulk(tcp, p.bulk_secs)?];
         for (i, b) in bulk.iter().enumerate() {
             let loss = if b.sent == 0 {
                 String::new()
@@ -851,10 +952,28 @@ fn drive(switch_ctl: SocketAddr, mode: &str, p: &Params) -> Res<()> {
             _ => "n/a".to_owned(),
         };
         let tunnel_socks = udp_drops_and_sockets(tunnel_port).map_or(0, |(_, n)| n);
+        let per_gb = |ms: u64, datagrams: u64| {
+            ms as f64 / 1e3 / (datagrams as f64 * BULK_PAYLOAD as f64 / 1e9)
+        };
         println!(
-            "  kernel rcvbuf drops this trial (/proc/net/udp): native UDP receiver {}, edge tunnel socket {} (sum of {tunnel_socks} sockets), tunnel peer socket {}",
+            "  cpu tunnel bulk: switch thread {} ms = {:.2} s/GB sent, edge tunnel reactors {edge_cpu} ms = {:.2} s/GB received, edge host busy {host_cpu} ms (all processes)",
+            tunnel.switch_cpu_ms,
+            per_gb(tunnel.switch_cpu_ms, tunnel.on_wire),
+            per_gb(edge_cpu, tunnel.received),
+        );
+        all.cpu.push([
+            per_gb(tunnel.switch_cpu_ms, tunnel.on_wire),
+            per_gb(edge_cpu, tunnel.received),
+        ]);
+        println!(
+            "  kernel rcvbuf drops this trial (/proc/net/udp): native UDP receiver {}, edge tunnel socket {} (sum of {tunnel_socks} sockets{}), tunnel peer socket {}",
             d(0, native_port),
             d(1, tunnel_port),
+            if edge.tunnel_rx_gro_enabled() {
+                "; under UDP_GRO one drop can be a whole coalesced receive, read loss="
+            } else {
+                ""
+            },
             d(2, peer_port)
         );
     }
@@ -878,6 +997,21 @@ fn drive(switch_ctl: SocketAddr, mode: &str, p: &Params) -> Res<()> {
             COLS[i],
             spread(&g)
         );
+    }
+    let loss: Vec<f64> = all.bulk[1]
+        .iter()
+        .map(|b| 100.0 * b.sent.saturating_sub(b.received) as f64 / b.sent.max(1) as f64)
+        .collect();
+    println!("  bulk switch->edge  tunnel loss % {}", spread(&loss));
+    for (i, side) in [
+        "switch thread s/GB sent",
+        "edge tunnel reactors s/GB received",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let v: Vec<f64> = all.cpu.iter().map(|c| c[i]).collect();
+        println!("  cpu tunnel bulk {side:<35} {}", spread(&v));
     }
     let m = edge.metrics();
     println!("edge metrics: {m:?}");
@@ -1002,11 +1136,11 @@ fn udp_bulk(ctl: &mut Ctl, sock: &UdpSocket, cmd: &str, len: usize, secs: u64) -
             }
             (n, first.map_or(Duration::ZERO, |f| last - f))
         });
-        let reply = ctl.call_within(cmd, "DONE", 2, Duration::from_secs(secs) + PHASE_DEADLINE);
+        let reply = ctl.call_within(cmd, "DONE", 3, Duration::from_secs(secs) + PHASE_DEADLINE);
         done.store(true, Ordering::Release);
         let (received, span) = rx.join().map_err(|_| "bulk receiver panicked".to_owned())?;
         let reply = reply?;
-        let (sent, on_wire) = (reply[0], reply[1]);
+        let (sent, on_wire, switch_cpu_ms) = (reply[0], reply[1], reply[2]);
         if received == 0 {
             return Err(format!("`{cmd}`: nothing received ({sent} sent)"));
         }
@@ -1015,6 +1149,7 @@ fn udp_bulk(ctl: &mut Ctl, sock: &UdpSocket, cmd: &str, len: usize, secs: u64) -
             sent,
             on_wire,
             received,
+            switch_cpu_ms,
         })
     })
 }
@@ -1042,6 +1177,7 @@ fn tcp_bulk(dst: SocketAddr, secs: u64) -> Res<Bulk> {
         sent: 0,
         on_wire: 0,
         received: 0,
+        switch_cpu_ms: 0,
     })
 }
 

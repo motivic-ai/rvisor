@@ -315,6 +315,8 @@ pub struct MoveInSummary {
 pub struct SwitchStats {
     pub local_forwarded_frames: u64,
     pub tunnel_tx_datagrams: u64,
+    /// Sends that handed the transport more than one tunnel datagram ([`SwitchConfig::tunnel_tx_gso`]).
+    pub tunnel_tx_batched_sends: u64,
     pub tunnel_rx_datagrams: u64,
     pub gso_segments_emitted: u64,
     pub gro_frames_delivered: u64,
@@ -2026,16 +2028,19 @@ impl Switch {
         let Some(dst) = run.dst.take() else {
             return;
         };
-        let sent = if run.count == 1 {
-            usize::from(self.transport.send_to(dst, &run.buf).is_ok())
-        } else {
+        let batched = run.count > 1;
+        let sent = if batched {
             self.transport.send_segments(dst, &run.buf, run.seg)
+        } else {
+            usize::from(self.transport.send_to(dst, &run.buf).is_ok())
         };
         run.buf.clear();
         run.count = 0;
         run.closed = false;
         drop(run);
-        self.state.lock().unwrap().stats.tunnel_tx_datagrams += sent as u64;
+        let mut st = self.state.lock().unwrap();
+        st.stats.tunnel_tx_datagrams += sent as u64;
+        st.stats.tunnel_tx_batched_sends += u64::from(batched);
     }
 }
 
