@@ -557,6 +557,7 @@ impl RunningSandbox {
         };
 
         loaded.install_into_task(&tasks, &mut owner);
+        tasks.set_comm_from_exec_path(owner.handle(), &boot.execfn);
 
         Self::spawn_runner(
             platform,

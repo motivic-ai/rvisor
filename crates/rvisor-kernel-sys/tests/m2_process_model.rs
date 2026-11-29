@@ -647,6 +647,76 @@ fn clone_thread_shares_address_space_and_sets_tids() {
     }
 }
 
+/// musl's `pthread_join` and Linux's `mm_release` use non-private futex ops on
+/// the `CLONE_CHILD_CLEARTID` word; the exit-path wake must reach such a waiter.
+#[test]
+fn thread_exit_wakes_non_private_futex_wait_on_cleartid() {
+    for arch in ARCHES {
+        let (mut env, mut init) = Env::new(arch);
+        let page = env.mmap(init.address_space, PAGE, MAP_PRIVATE);
+        let ctid = page + 16;
+        let flags = CLONE_VM
+            | CLONE_FS
+            | CLONE_FILES
+            | CLONE_SIGHAND
+            | CLONE_THREAD
+            | CLONE_CHILD_SETTID
+            | CLONE_CHILD_CLEARTID;
+        let tid = ret(env.clone(&mut init, flags, page + 0x800, 0, ctid, 0)) as u32;
+        let child = env.take_spawned();
+        let futex_nr = match arch {
+            ArchKind::Arm64 => a64::SYS_FUTEX,
+            ArchKind::X86_64 => x64::SYS_FUTEX,
+        };
+        std::thread::scope(|s| {
+            let env_ref = &env;
+            let init_ref = &mut init;
+            let waiter = s.spawn(move || {
+                let mut thread = env_ref._quiescence.register();
+                let mut deferred = DeferredList::new();
+                let mut ctx = SyscallCtx {
+                    mm: env_ref.mm.as_ref(),
+                    tasks: &env_ref.tasks,
+                    owner: &mut init_ref.owner,
+                    thread_group: init_ref.thread_group,
+                    address_space: init_ref.address_space,
+                    thread: &mut thread,
+                    deferred: &mut deferred,
+                    syscall_nr: futex_nr,
+                    orig_arg0: ctid,
+                    fp_restored: false,
+                    vfs: None,
+                    fd_table: None,
+                    fs_ctx: None,
+                    net: None,
+                    kernel: env_ref.kernel.as_ref(),
+                };
+                // FUTEX_WAIT (0) without FUTEX_PRIVATE_FLAG, no timeout.
+                let a = SyscallArgs {
+                    args: [ctid, 0, u64::from(tid), 0, 0, 0],
+                };
+                match arch {
+                    ArchKind::Arm64 => dispatch_syscall_arm64(futex_nr as usize, &mut ctx, &a),
+                    ArchKind::X86_64 => dispatch_syscall_x86_64(futex_nr as usize, &mut ctx, &a),
+                }
+            });
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while env_ref.tasks.futex_table().live_waiter_count() == 0 {
+                assert!(Instant::now() < deadline, "waiter never queued");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            env_ref.exit(child, TaskExit::Exited(0));
+            assert_eq!(
+                waiter.join().unwrap(),
+                SyscallOutcome::Return(0),
+                "{arch:?}"
+            );
+        });
+        assert_eq!(env.read_u32(init.address_space, ctid), 0);
+        env.teardown(init);
+    }
+}
+
 #[test]
 fn clone_rejects_invalid_flags_and_clone3_sizes() {
     for arch in ARCHES {
@@ -900,6 +970,11 @@ fn execve_replaces_image_resets_handlers_and_closes_cloexec() {
         let usr1 = env.tasks.sigaction(tg, SIGUSR1, None, &env.thread).unwrap();
         let usr2 = env.tasks.sigaction(tg, SIGUSR2, None, &env.thread).unwrap();
         assert_eq!(usr1.handler, SIG_DFL, "caught handler reset");
+        assert_eq!(
+            &env.tasks.comm(init.owner.handle())[..11],
+            b"proc-model\0",
+            "comm is the exec path's basename"
+        );
         assert_eq!(usr2.handler, SIG_IGN, "ignored stays ignored");
         assert!(files.get_fd_flags(keep_fd).is_ok());
         assert_eq!(files.get_fd_flags(cloexec_fd), Err(Errno::EBADF));

@@ -14,13 +14,16 @@ use rvisor_kernel_arch::{AddressSpaceLayout, ArchKind};
 use rvisor_kernel_core::kind::{AddressSpace, FsContext, Task, ThreadGroup};
 use rvisor_kernel_core::{Access, Platform, SpaceId};
 use rvisor_kernel_fs::{EpollEvent, FdTable, Vfs};
-use rvisor_kernel_mm::{FaultError, FaultResolution, MmError, MmManager};
+use rvisor_kernel_mm::{FaultError, FaultResolution, MmError, MmManager, ResolvedGuestWord};
 use rvisor_kernel_net::sockabi::{LinuxSockAddr, decode_sockaddr, encode_sockaddr};
 use rvisor_kernel_net::vfs_seam::NetSubsystem;
 use rvisor_kernel_table::{DeferredList, Handle, PrivateOwner, RegisteredThread};
 use rvisor_kernel_task::TaskTables;
 
 use crate::process::Kernel;
+
+/// Non-faulting `u32` reader handed out by [`GuestMm::with_resident_u32_reader`].
+pub type GuestU32Reader<'a> = dyn Fn(u64) -> Option<u32> + 'a;
 
 /// Object-safe interface to guest virtual memory management (`rvisor-kernel-mm`).
 ///
@@ -143,6 +146,32 @@ pub trait GuestMm: Send + Sync {
         as_handle: Handle<AddressSpace>,
     ) -> Result<(), MmError> {
         let _ = (thread, as_handle);
+        Err(MmError::Unsupported)
+    }
+
+    /// Resolve the guest `u32` at `uaddr` to its resident backing (`None` if not
+    /// resident) for a futex value check. Call with no kernel lock held.
+    /// The default (no extent-backed memory) fails futex value checks with `EINVAL`.
+    fn resolve_guest_word(
+        &self,
+        _as_handle: Handle<AddressSpace>,
+        _uaddr: u64,
+    ) -> Result<Option<ResolvedGuestWord>, MmError> {
+        Err(MmError::Unsupported)
+    }
+
+    /// Non-faulting load of a resolved word, safe under `LockLevel::FutexBucket`.
+    fn load_resolved_u32(&self, _word: &ResolvedGuestWord) -> Option<u32> {
+        None
+    }
+
+    /// Run `f` with a non-faulting `u32` reader while the address space's active
+    /// map is held shared (no remap or CoW break interleaves); `f` must not block.
+    fn with_resident_u32_reader(
+        &self,
+        _as_handle: Handle<AddressSpace>,
+        _f: &mut dyn FnMut(&GuestU32Reader<'_>),
+    ) -> Result<(), MmError> {
         Err(MmError::Unsupported)
     }
 
@@ -283,6 +312,29 @@ impl<P: Platform> GuestMm for MmManager<P> {
         as_handle: Handle<AddressSpace>,
     ) -> Result<(), MmError> {
         MmManager::dec_ref(self, thread, as_handle).map(|_| ())
+    }
+
+    #[inline]
+    fn resolve_guest_word(
+        &self,
+        as_handle: Handle<AddressSpace>,
+        uaddr: u64,
+    ) -> Result<Option<ResolvedGuestWord>, MmError> {
+        MmManager::resolve_guest_word(self, as_handle, uaddr)
+    }
+
+    #[inline]
+    fn load_resolved_u32(&self, word: &ResolvedGuestWord) -> Option<u32> {
+        MmManager::load_resolved_u32(self, word)
+    }
+
+    #[inline]
+    fn with_resident_u32_reader(
+        &self,
+        as_handle: Handle<AddressSpace>,
+        f: &mut dyn FnMut(&GuestU32Reader<'_>),
+    ) -> Result<(), MmError> {
+        MmManager::with_resident_u32_reader(self, as_handle, |load| f(load))
     }
 
     #[inline]

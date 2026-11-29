@@ -1084,6 +1084,7 @@ fn execve_inner(
     if let Some(ft) = ctx.fd_table {
         vfs.close_on_exec(ctx.thread, ft);
     }
+    tasks.set_comm_from_exec_path(me, &path);
     tasks.restart_record_mut(ctx.owner).clear();
     loaded.install_into_task(tasks, ctx.owner);
     Ok(())

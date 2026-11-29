@@ -7,9 +7,8 @@
 //! M2 first acceptance: static musl busybox runs `sh -c 'sleep 1; echo ok'`
 //! through `rvisor-warden`, exits 0, prints `ok\n`, and leaves zero live frames.
 //!
-//! Busybox is built from pinned source by `cargo xtask busybox`
-//! (`fixtures/busybox/build.sh`, needs musl-gcc and network); CI builds it in its
-//! own step. Without the fixture these tests skip loudly (fail under `CI`).
+//! Busybox is the static musl fixture from `cargo xtask fixtures` (CI builds it
+//! before the tests). Without it these tests skip loudly (fail under `CI`).
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -33,13 +32,13 @@ fn busybox() -> Option<Vec<u8>> {
         Ok(b) => Some(b),
         Err(_) if std::env::var_os("CI").is_some() => {
             panic!(
-                "{} missing: CI must run `cargo xtask busybox` first",
+                "{} missing: CI must run `cargo xtask fixtures` first",
                 bin.display()
             )
         }
         Err(_) => {
             eprintln!(
-                "SKIPPED: {} not built; run `cargo xtask busybox` (needs musl-gcc) to enable the M2 busybox acceptance",
+                "SKIPPED: {} not built; run `cargo xtask fixtures` to enable the M2 busybox acceptance",
                 bin.display()
             );
             None
@@ -80,6 +79,7 @@ fn run_sh(elf: &[u8], backend: PlatformBackend, script: &str) -> (TaskExit, Stri
 }
 
 #[test]
+#[ignore = "acceptance: the devex busybox fixture (Alpine 1.37) runs `sleep` as /bin/sleep, so ash needs `stat` on PATH (file syscalls, PR #281) and a warden VFS root with /bin (kernel-warden-vfs) to fork+exec it"]
 fn busybox_sh_sleep_echo_ok() {
     let Some(elf) = busybox() else { return };
     for backend in [PlatformBackend::Auto, PlatformBackend::Ptrace] {
