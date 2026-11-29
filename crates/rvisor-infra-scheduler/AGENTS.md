@@ -36,6 +36,6 @@ cargo xtask test rvisor-infra-scheduler acceptance_n3
 
 - **Join latency budget:** Pushing newly joined workers into the active worker table immediately on `join` is essential to the sub-second join target; never wait for periodic heartbeats/telemetry before placing onto a fresh worker.
 - **Monotonic leases only:** Lease durations are monotonic milliseconds, never wall-clock timestamps (waiting for clock sync breaks fast spot joins).
-- **Strict job-tier filter:** General-tier sandboxes accept zero rollback risk and must never be placed on workers with `probe.reclaimable == true`.
-- **No head-of-line blocking in batches:** Handle per-item `SpawnAdmitReply` and `SpawnReadyEvent` asynchronously as they arrive; one slow sandbox in a batch must not stall readiness for the rest.
-- **Safe re-placement:** Never re-place a sandbox whose first worker did not refuse it unless a `CancelRequest` returned `CancelStatus::Cancelled` or the worker's lease expired.
+- **Strict job-tier filter:** General-tier jobs accept zero rollback risk and must never be placed on workers with `probe.reclaimable == true`.
+- **No head-of-line blocking in batches:** Handle per-item `SpawnAdmitReply` and `SpawnReadyEvent` asynchronously as they arrive; one slow job in a batch must not stall readiness for the rest.
+- **Safe re-placement:** Never re-place a job whose first worker did not refuse it unless a `CancelRequest` returned `CancelStatus::Cancelled` or the worker's lease expired.
