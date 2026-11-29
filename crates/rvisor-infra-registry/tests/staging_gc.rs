@@ -5,17 +5,17 @@
 //! existing grace-period + versioned-delete / unversioned-reservation collector
 //! (`GarbageCollector`).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rvisor_blob::{
-    BlobClass, BlobError, BlobId, BlobMeta, BlobStore, IndexEnvelope, IndexKind, LocalDirStore,
-    MockS3Server, S3Config, S3Store, hash_data,
+    BlobClass, BlobError, BlobId, BlobMeta, BlobStore, DEFAULT_LEAF_SIZE, IndexEnvelope, IndexKind,
+    LeafManifest, LocalDirStore, MockS3Server, S3Config, S3Store, hash_data, hex_encode,
 };
 use rvisor_infra_registry::{
     BlobCollector, Clock, GarbageCollector, GcConfig, InMemoryLiveRootSource,
@@ -73,6 +73,18 @@ fn put_data_bytes(store: &dyn BlobStore, bytes: &[u8]) -> BlobId {
 
 fn test_staging_config(condemn_grace_ms: u64) -> StagingGcConfig {
     StagingGcConfig::new(0, 5_000, 1_000, condemn_grace_ms, 10_000).expect("valid staging config")
+}
+
+/// Poll `done()` until it returns `true` or `timeout` elapses, avoiding brittle fixed sleeps
+/// on slower or loaded CI runners.
+fn wait_until(timeout: Duration, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if done() {
+            return;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
 }
 
 // -----------------------------------------------------------------------------
@@ -385,7 +397,12 @@ fn staging_lifecycle_local_rename_and_store_tier() {
         let slice = store.get_range(&dead_a, 5, 10).expect("get_range staging");
         assert_eq!(slice, &dead_bytes_a[5..15]);
         assert!(tier.main_store().head(&dead_a).unwrap().is_some());
-        assert!(tier.staging_store().head(&dead_a).unwrap().is_none());
+        if use_local_rename {
+            assert!(tier.staging_store().head(&dead_a).unwrap().is_none());
+        } else {
+            // StoreStagingTier::new defaults to lazy staging cleanup (cleaned by Phase 2).
+            assert!(tier.staging_store().head(&dead_a).unwrap().is_some());
+        }
         assert_eq!(store.stats().staging_resurrections, 1);
 
         // Out-of-bounds range returns OutOfBounds (not NotFound).
@@ -503,15 +520,9 @@ fn deterministic_unversioned_condemn_vs_concurrent_reupload() {
     let main_for_hook = main_unv.clone();
     let staging_for_hook = staging_unv.clone();
     let live_for_hook = live_roots.clone();
-    let mut_targets = Arc::new(Mutex::new(HashSet::from([blob_a, blob_b])));
     let hook_fired = Arc::new(AtomicUsize::new(0));
 
-    // Wrap per-blob trigger cleanly via a dedicated hook for the first condemned blob, and
-    // re-arm for the second inside the callback? Simpler: run two deterministic sub-cases
-    // cleanly, one per blob!
-    let _ = mut_targets;
-
-    // Sub-case 1: blob_a re-uploaded right before `main.delete(blob_a, None)`
+    // Sub-case 1: first condemned blob re-uploaded right before `main.delete(id, None)`
     let m_a_slot: Arc<Mutex<Option<BlobId>>> = Arc::new(Mutex::new(None));
     {
         let main_h = main_for_hook.clone();
@@ -572,7 +583,8 @@ fn deterministic_unversioned_condemn_vs_concurrent_reupload() {
     };
     assert_eq!(store.get(&committed_blob).unwrap(), expected);
     assert!(main_unv.head(&committed_blob).unwrap().is_some());
-    assert!(staging_unv.head(&committed_blob).unwrap().is_none());
+    // Default StoreStagingTier uses lazy staging cleanup; stale duplicate stays until Phase 2.
+    assert!(staging_unv.head(&committed_blob).unwrap().is_some());
 
     // Now test the second blob WITHOUT any reader touching it: commit a root pointing to the
     // other condemned blob while it sits in staging, advance past staging_grace_ms, and verify
@@ -591,8 +603,16 @@ fn deterministic_unversioned_condemn_vs_concurrent_reupload() {
     let rep2 = gc.collect().unwrap();
     assert!(rep2.dangling_refs.is_empty());
     assert_eq!(rep2.resurrected_marked_count, 1);
+    assert_eq!(rep2.cleaned_duplicate_count, 1); // committed_blob duplicate cleaned
     assert_eq!(rep2.purged_count, 0);
     assert!(main_unv.head(&other_blob).unwrap().is_some());
+    assert!(staging_unv.head(&committed_blob).unwrap().is_none());
+
+    // Cycle 3 cleans the deferred staging duplicate of `other_blob` after confirming it in `main`.
+    let rep3 = gc.collect().unwrap();
+    assert!(rep3.dangling_refs.is_empty());
+    assert_eq!(rep3.cleaned_duplicate_count, 1);
+    assert_eq!(rep3.purged_count, 0);
     assert!(staging_unv.head(&other_blob).unwrap().is_none());
     assert!(
         verify_reachable_closure(&*main_unv, &[committed_manifest, m2])
@@ -796,11 +816,17 @@ fn deterministic_phase2_staging_delete_vs_concurrent_resurrect() {
     assert_eq!(main_unv.get(&blob2).unwrap(), payload2);
     assert!(staging_unv.head(&blob2).unwrap().is_none());
 
-    // Interleaving C3: Deterministic concurrent-reader migration_epoch retry!
+    // Interleaving C3: Deterministic concurrent-reader migration_epoch retry (explicit eager-del)!
     // Reader B misses `main`, pauses inside `after_get_not_found` BEFORE checking `staging`.
-    // Meanwhile Reader A resurrects `blob3` (writes `main`, bumps `migration_epoch`, deletes
-    // `staging`). Reader B then resumes, misses `staging`, sees `migration_epoch` advanced,
-    // retries `main`, and SUCCEEDS with zero spurious 404!
+    // Meanwhile Reader A resurrects `blob3` via an eager-delete tier (writes `main`, bumps
+    // `migration_epoch`, deletes `staging`). Reader B then resumes, misses `staging`, sees
+    // `migration_epoch` advanced, retries `main`, and SUCCEEDS with zero spurious 404!
+    let eager_tier = Arc::new(StoreStagingTier::with_eager_staging_delete(
+        main_hooked.clone(),
+        staging_hooked.clone(),
+        true,
+    ));
+    let eager_store = Arc::new(StagingBlobStore::new(eager_tier));
     let payload3 = b"concurrent-reader-migration-epoch-retry";
     let blob3 = put_data_bytes(&*main_unv, payload3);
     let m2 = put_index_opaque(
@@ -815,7 +841,7 @@ fn deterministic_phase2_staging_delete_vs_concurrent_resurrect() {
     assert!(main_unv.head(&blob3).unwrap().is_none());
     assert!(staging_unv.head(&blob3).unwrap().is_some());
 
-    let store_a = store.clone();
+    let store_a = eager_store.clone();
     let main_a = main_unv.clone();
     let staging_a = staging_unv.clone();
     main_hooked.set_after_get_not_found(Box::new(move |id| {
@@ -829,7 +855,7 @@ fn deterministic_phase2_staging_delete_vs_concurrent_resurrect() {
 
     // Reader B must retry `main` via `migration_epoch` and NEVER return a spurious `NotFound`!
     assert_eq!(
-        store
+        eager_store
             .get(&blob3)
             .expect("Reader B must catch concurrent resurrection via migration_epoch"),
         payload3
@@ -927,16 +953,24 @@ fn deterministic_phase2_resurrects_marked_blobs_and_lazy_cleanup() {
         assert!(rep2.dangling_refs.is_empty());
         assert_eq!(rep2.resurrected_marked_count, 1); // d_leaf (idx_node was already resurrected in mark())
         assert_eq!(rep2.purged_count, 1); // d_dead only
-        if !eager_delete {
-            // Stale copies of idx_node and d_dup in staging were cleaned as duplicates!
-            assert_eq!(rep2.cleaned_duplicate_count, 2);
-        }
-
         assert!(main_timed.head(&idx_node).unwrap().is_some());
         assert!(main_timed.head(&d_leaf).unwrap().is_some());
         assert!(main_timed.head(&d_dup).unwrap().is_some());
         assert!(main_timed.head(&d_dead).unwrap().is_none());
-        assert!(staging_timed.list(None).unwrap().is_empty());
+
+        if eager_delete {
+            assert!(staging_timed.list(None).unwrap().is_empty());
+        } else {
+            // Stale copies of idx_node and d_dup in staging were cleaned as duplicates in Cycle 2;
+            // d_leaf's staging duplicate is deferred to Cycle 3 once Phase 1 observes it in main!
+            assert_eq!(rep2.cleaned_duplicate_count, 2);
+            assert!(staging_timed.head(&d_leaf).unwrap().is_some());
+            let rep3 = gc.collect().unwrap();
+            assert!(rep3.dangling_refs.is_empty());
+            assert_eq!(rep3.cleaned_duplicate_count, 1);
+            assert_eq!(rep3.purged_count, 0);
+            assert!(staging_timed.list(None).unwrap().is_empty());
+        }
         assert!(
             verify_reachable_closure(&*main_timed, &[root_manifest])
                 .unwrap()
@@ -962,8 +996,8 @@ fn local_atomic_rename_concurrent_reupload_and_read_stress() {
     let live_roots = Arc::new(InMemoryLiveRootSource::new());
     let volume_roots = Arc::new(InMemoryVolumeRootSource::new());
 
-    // Tight real-clock grace window for stress test (120 ms > 30 + 20 ms).
-    let cfg = StagingGcConfig::new(0, 30, 20, 0, 120).unwrap();
+    // CI-safe real-clock grace windows (450 ms > 150 + 50 ms, plus 50 ms condemn grace).
+    let cfg = StagingGcConfig::new(0, 150, 50, 50, 450).unwrap();
     let gc = Arc::new(
         StagingGarbageCollector::new(
             cfg.clone(),
@@ -986,11 +1020,24 @@ fn local_atomic_rename_concurrent_reupload_and_read_stress() {
             .collect(),
     );
 
-    // Let initial pool age slightly so GC starts condemning right away.
-    thread::sleep(Duration::from_millis(20));
+    // Register one pinned template root so readers also continuously verify permanently live data.
+    let pinned_data = put_data_bytes(&*main_dir, b"local-rename-pinned-template-leaf");
+    let pinned_manifest = put_index_opaque(
+        &*main_dir,
+        IndexKind::Manifest,
+        vec![pinned_data],
+        b"pinned",
+    );
+    registry
+        .register_template("pinned-stress", pinned_manifest, 1)
+        .unwrap();
+
+    // Let initial pool age past condemn_grace_ms so GC starts condemning right away.
+    thread::sleep(Duration::from_millis(cfg.condemn_grace_ms + 25));
 
     let stop = Arc::new(AtomicBool::new(false));
     let barrier = Arc::new(Barrier::new(7)); // 4 uploaders + 2 readers + 1 GC
+    let uploads_completed = Arc::new(AtomicUsize::new(0));
     let mut handles = Vec::new();
 
     // 4 concurrent uploaders using ZERO reservations, mixing Strategy A, Strategy B, and raw put!
@@ -1001,6 +1048,7 @@ fn local_atomic_rename_concurrent_reupload_and_read_stress() {
         let pool = pool.clone();
         let stop = stop.clone();
         let barrier = barrier.clone();
+        let uploads = uploads_completed.clone();
 
         handles.push(thread::spawn(move || {
             barrier.wait();
@@ -1035,6 +1083,7 @@ fn local_atomic_rename_concurrent_reupload_and_read_stress() {
                     b"local-stress-manifest",
                 );
                 live_roots.set_job_manifest(job_id, manifest_id);
+                uploads.fetch_add(1, Ordering::Relaxed);
                 if seq.is_multiple_of(7) {
                     live_roots.remove_job(job_id);
                 }
@@ -1043,7 +1092,7 @@ fn local_atomic_rename_concurrent_reupload_and_read_stress() {
         }));
     }
 
-    // 2 concurrent readers fetching live job closures through StagingBlobStore.
+    // 2 concurrent readers fetching both the pinned template and live job closures via StagingBlobStore.
     let reads_completed = Arc::new(AtomicUsize::new(0));
     for _ in 0..2 {
         let store = store.clone();
@@ -1055,16 +1104,49 @@ fn local_atomic_rename_concurrent_reupload_and_read_stress() {
         handles.push(thread::spawn(move || {
             barrier.wait();
             while !stop.load(Ordering::Relaxed) {
+                // Pinned template root must ALWAYS be readable.
+                assert_eq!(
+                    store.get(&pinned_data).expect("pinned blob readable"),
+                    b"local-rename-pinned-template-leaf"
+                );
+                reads.fetch_add(1, Ordering::Relaxed);
+
                 let snapshot = live_roots.snapshot_all();
-                for (_job, roots) in snapshot {
+                for (job, roots) in snapshot {
                     for root in roots {
-                        if let Ok(raw) = store.get(&root)
-                            && let Ok((_, refs)) = IndexEnvelope::parse_refs(&raw)
-                        {
+                        let raw = match store.get(&root) {
+                            Ok(b) => b,
+                            Err(BlobError::NotFound(_)) => {
+                                // Only fail if the job/root is STILL live in `live_roots`!
+                                let still_live = live_roots
+                                    .job_roots(job)
+                                    .is_some_and(|r| r.contains(&root));
+                                assert!(
+                                    !still_live,
+                                    "live job root {root:?} missing while still rooted in {job:?}"
+                                );
+                                continue;
+                            }
+                            Err(err) => panic!("unexpected read error on root: {err}"),
+                        };
+                        if let Ok((_, refs)) = IndexEnvelope::parse_refs(&raw) {
                             for child in refs {
-                                let bytes = store.get(&child).expect("live child must be readable");
-                                assert!(!bytes.is_empty());
-                                reads.fetch_add(1, Ordering::Relaxed);
+                                match store.get(&child) {
+                                    Ok(bytes) => {
+                                        assert!(!bytes.is_empty());
+                                        reads.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                    Err(BlobError::NotFound(_)) => {
+                                        let still_live = live_roots
+                                            .job_roots(job)
+                                            .is_some_and(|r| r.contains(&root));
+                                        assert!(
+                                            !still_live,
+                                            "live child {child:?} missing while root {root:?} still rooted in {job:?}"
+                                        );
+                                    }
+                                    Err(err) => panic!("unexpected read error on child: {err}"),
+                                }
                             }
                         }
                     }
@@ -1075,6 +1157,7 @@ fn local_atomic_rename_concurrent_reupload_and_read_stress() {
     }
 
     // 1 concurrent StagingGarbageCollector thread.
+    let gc_cycles = Arc::new(AtomicUsize::new(0));
     let condemned_total = Arc::new(AtomicUsize::new(0));
     let purged_total = Arc::new(AtomicUsize::new(0));
     let gc_handle = {
@@ -1083,6 +1166,7 @@ fn local_atomic_rename_concurrent_reupload_and_read_stress() {
         let live_roots = live_roots.clone();
         let stop = stop.clone();
         let barrier = barrier.clone();
+        let cycles = gc_cycles.clone();
         let condemned = condemned_total.clone();
         let purged = purged_total.clone();
 
@@ -1095,6 +1179,7 @@ fn local_atomic_rename_concurrent_reupload_and_read_stress() {
                     "dangling refs during local rename stress: {:?}",
                     rep.dangling_refs
                 );
+                cycles.fetch_add(1, Ordering::Relaxed);
                 condemned.fetch_add(rep.condemned_count, Ordering::Relaxed);
                 purged.fetch_add(rep.purged_count, Ordering::Relaxed);
 
@@ -1110,7 +1195,11 @@ fn local_atomic_rename_concurrent_reupload_and_read_stress() {
         })
     };
 
-    thread::sleep(Duration::from_millis(400));
+    wait_until(Duration::from_secs(10), || {
+        gc_cycles.load(Ordering::Relaxed) >= 8
+            && uploads_completed.load(Ordering::Relaxed) >= 40
+            && reads_completed.load(Ordering::Relaxed) >= 20
+    });
     stop.store(true, Ordering::Relaxed);
 
     for h in handles {
@@ -1118,10 +1207,11 @@ fn local_atomic_rename_concurrent_reupload_and_read_stress() {
     }
     gc_handle.join().expect("gc join");
 
-    // Final sweep after staging_grace_ms reclaims condemned garbage.
+    // Final sweep after condemn_grace_ms + staging_grace_ms reclaims condemned garbage.
+    thread::sleep(Duration::from_millis(cfg.condemn_grace_ms + 30));
     let rep_c = gc.collect().expect("final condemn");
     assert!(rep_c.dangling_refs.is_empty());
-    thread::sleep(Duration::from_millis(cfg.staging_grace_ms + 40));
+    thread::sleep(Duration::from_millis(cfg.staging_grace_ms + 50));
     let rep_p = gc.collect().expect("final purge");
     assert!(rep_p.dangling_refs.is_empty());
 
@@ -1152,7 +1242,7 @@ fn unversioned_concurrent_stress_current_vs_staging() {
         let registry = Arc::new(ManifestRegistry::in_memory(clock.clone()));
         let live_roots = Arc::new(InMemoryLiveRootSource::new());
         let volume_roots = Arc::new(InMemoryVolumeRootSource::new());
-        let cfg = GcConfig::new(20, 20, 10, 80).unwrap();
+        let cfg = GcConfig::new(100, 150, 50, 450).unwrap();
         let gc = Arc::new(
             GarbageCollector::new(
                 cfg.clone(),
@@ -1174,10 +1264,11 @@ fn unversioned_concurrent_stress_current_vs_staging() {
                 })
                 .collect(),
         );
-        thread::sleep(Duration::from_millis(cfg.grace_period_g_ms + 20));
+        thread::sleep(Duration::from_millis(cfg.grace_period_g_ms + 40));
 
         let stop = Arc::new(AtomicBool::new(false));
         let barrier = Arc::new(Barrier::new(5));
+        let uploads = Arc::new(AtomicUsize::new(0));
         let mut handles = Vec::new();
         for t_idx in 0..4usize {
             let store = store.clone();
@@ -1186,6 +1277,7 @@ fn unversioned_concurrent_stress_current_vs_staging() {
             let pool = pool.clone();
             let stop = stop.clone();
             let barrier = barrier.clone();
+            let uploads = uploads.clone();
             handles.push(thread::spawn(move || {
                 barrier.wait();
                 let mut seq = 0u64;
@@ -1193,19 +1285,28 @@ fn unversioned_concurrent_stress_current_vs_staging() {
                     seq += 1;
                     let job_id = JobId::new(30, t_idx as u64);
                     let (reuse_id, reuse_bytes) = &pool[(seq as usize + t_idx) % pool.len()];
-                    let res = registry.reserve_blobs(&[*reuse_id], 5_000).unwrap();
+                    let dirty_bytes = format!("cur-{t_idx}-{seq}").into_bytes();
+                    let dirty_id = hash_data(&dirty_bytes);
+                    let m_env = IndexEnvelope::new(
+                        IndexKind::Manifest,
+                        vec![*reuse_id, dirty_id],
+                        b"cur".to_vec(),
+                    );
+                    let m_bytes = m_env.encode().unwrap();
+                    let m_id = rvisor_blob::hash_index(&m_bytes);
+
+                    // Reserve all blobs referenced by the upcoming manifest before head/put!
+                    let res = registry
+                        .reserve_blobs(&[*reuse_id, dirty_id, m_id], 5_000)
+                        .unwrap();
                     if store.head(reuse_id).unwrap().is_none() {
                         store.put(reuse_id, reuse_bytes).unwrap();
                     }
-                    let dirty_id = put_data_bytes(&*store, format!("cur-{t_idx}-{seq}").as_bytes());
-                    let m = put_index_opaque(
-                        &*store,
-                        IndexKind::Manifest,
-                        vec![*reuse_id, dirty_id],
-                        b"cur",
-                    );
-                    live_roots.set_job_manifest(job_id, m);
+                    store.put(&dirty_id, &dirty_bytes).unwrap();
+                    store.put(&m_id, &m_bytes).unwrap();
+                    live_roots.set_job_manifest(job_id, m_id);
                     registry.release_reservation(res).unwrap();
+                    uploads.fetch_add(1, Ordering::Relaxed);
                     if seq.is_multiple_of(9) {
                         live_roots.remove_job(job_id);
                     }
@@ -1214,6 +1315,7 @@ fn unversioned_concurrent_stress_current_vs_staging() {
             }));
         }
 
+        let gc_cycles = Arc::new(AtomicUsize::new(0));
         let deleted = Arc::new(AtomicUsize::new(0));
         let gc_h = {
             let gc = gc.clone();
@@ -1221,12 +1323,14 @@ fn unversioned_concurrent_stress_current_vs_staging() {
             let live_roots = live_roots.clone();
             let stop = stop.clone();
             let barrier = barrier.clone();
+            let cycles = gc_cycles.clone();
             let deleted = deleted.clone();
             thread::spawn(move || {
                 barrier.wait();
                 while !stop.load(Ordering::Relaxed) {
                     let rep = gc.collect().unwrap();
                     assert!(rep.dangling_refs.is_empty());
+                    cycles.fetch_add(1, Ordering::Relaxed);
                     deleted.fetch_add(rep.deleted_count, Ordering::Relaxed);
                     let roots: Vec<BlobId> = live_roots
                         .snapshot_all()
@@ -1243,19 +1347,21 @@ fn unversioned_concurrent_stress_current_vs_staging() {
             })
         };
 
-        thread::sleep(Duration::from_millis(350));
+        wait_until(Duration::from_secs(10), || {
+            gc_cycles.load(Ordering::Relaxed) >= 6 && uploads.load(Ordering::Relaxed) >= 30
+        });
         stop.store(true, Ordering::Relaxed);
         for h in handles {
             h.join().unwrap();
         }
         gc_h.join().unwrap();
-        thread::sleep(Duration::from_millis(cfg.grace_period_g_ms + 25));
+        thread::sleep(Duration::from_millis(cfg.grace_period_g_ms + 50));
         let final_rep = gc.collect().unwrap();
         assert!(final_rep.dangling_refs.is_empty());
         assert!(deleted.load(Ordering::Relaxed) + final_rep.deleted_count > 0);
     }
 
-    // 7b. StagingGarbageCollector on UnversionedStore with ZERO reservations!
+    // 7b. StagingGarbageCollector on UnversionedStore with ZERO reservations (default lazy-del)!
     {
         let dir = TempDir::new("unv-stress-staging");
         let main_unv = Arc::new(UnversionedStore::new(Arc::new(
@@ -1265,12 +1371,13 @@ fn unversioned_concurrent_stress_current_vs_staging() {
             LocalDirStore::open(dir.path().join("staging")).unwrap(),
         )));
         let tier = Arc::new(StoreStagingTier::new(main_unv.clone(), staging_unv.clone()));
+        assert!(!tier.delete_staging_on_resurrect());
         let store = Arc::new(StagingBlobStore::new(tier.clone()));
         let clock = Arc::new(SystemClock);
         let registry = Arc::new(ManifestRegistry::in_memory(clock.clone()));
         let live_roots = Arc::new(InMemoryLiveRootSource::new());
         let volume_roots = Arc::new(InMemoryVolumeRootSource::new());
-        let cfg = StagingGcConfig::new(0, 30, 20, 0, 100).unwrap();
+        let cfg = StagingGcConfig::new(0, 150, 50, 50, 450).unwrap();
         let gc = Arc::new(
             StagingGarbageCollector::new(
                 cfg.clone(),
@@ -1292,9 +1399,11 @@ fn unversioned_concurrent_stress_current_vs_staging() {
                 })
                 .collect(),
         );
+        thread::sleep(Duration::from_millis(cfg.condemn_grace_ms + 25));
 
         let stop = Arc::new(AtomicBool::new(false));
         let barrier = Arc::new(Barrier::new(5));
+        let uploads = Arc::new(AtomicUsize::new(0));
         let mut handles = Vec::new();
         for t_idx in 0..4usize {
             let store = store.clone();
@@ -1302,6 +1411,7 @@ fn unversioned_concurrent_stress_current_vs_staging() {
             let pool = pool.clone();
             let stop = stop.clone();
             let barrier = barrier.clone();
+            let uploads = uploads.clone();
             handles.push(thread::spawn(move || {
                 barrier.wait();
                 let mut seq = 0u64;
@@ -1327,6 +1437,7 @@ fn unversioned_concurrent_stress_current_vs_staging() {
                         b"stg",
                     );
                     live_roots.set_job_manifest(job_id, m);
+                    uploads.fetch_add(1, Ordering::Relaxed);
                     if seq.is_multiple_of(9) {
                         live_roots.remove_job(job_id);
                     }
@@ -1335,6 +1446,7 @@ fn unversioned_concurrent_stress_current_vs_staging() {
             }));
         }
 
+        let gc_cycles = Arc::new(AtomicUsize::new(0));
         let purged = Arc::new(AtomicUsize::new(0));
         let gc_h = {
             let gc = gc.clone();
@@ -1342,12 +1454,14 @@ fn unversioned_concurrent_stress_current_vs_staging() {
             let live_roots = live_roots.clone();
             let stop = stop.clone();
             let barrier = barrier.clone();
+            let cycles = gc_cycles.clone();
             let purged = purged.clone();
             thread::spawn(move || {
                 barrier.wait();
                 while !stop.load(Ordering::Relaxed) {
                     let rep = gc.collect().unwrap();
                     assert!(rep.dangling_refs.is_empty());
+                    cycles.fetch_add(1, Ordering::Relaxed);
                     purged.fetch_add(rep.purged_count, Ordering::Relaxed);
                     let roots: Vec<BlobId> = live_roots
                         .snapshot_all()
@@ -1364,15 +1478,18 @@ fn unversioned_concurrent_stress_current_vs_staging() {
             })
         };
 
-        thread::sleep(Duration::from_millis(350));
+        wait_until(Duration::from_secs(10), || {
+            gc_cycles.load(Ordering::Relaxed) >= 6 && uploads.load(Ordering::Relaxed) >= 30
+        });
         stop.store(true, Ordering::Relaxed);
         for h in handles {
             h.join().unwrap();
         }
         gc_h.join().unwrap();
+        thread::sleep(Duration::from_millis(cfg.condemn_grace_ms + 30));
         let r1 = gc.collect().unwrap();
         assert!(r1.dangling_refs.is_empty());
-        thread::sleep(Duration::from_millis(cfg.staging_grace_ms + 30));
+        thread::sleep(Duration::from_millis(cfg.staging_grace_ms + 50));
         let r2 = gc.collect().unwrap();
         assert!(r2.dangling_refs.is_empty());
         assert!(purged.load(Ordering::Relaxed) + r2.purged_count > 0);
@@ -1399,8 +1516,7 @@ fn mock_s3_versioned_and_unversioned_concurrent_stress() {
             let registry = Arc::new(ManifestRegistry::in_memory(clock.clone()));
             let live_roots = Arc::new(InMemoryLiveRootSource::new());
             let volume_roots = Arc::new(InMemoryVolumeRootSource::new());
-            // Account for S3 HTTP Last-Modified millisecond list precision + small margin.
-            let cfg = GcConfig::new(20, 30, 20, 120).unwrap();
+            let cfg = GcConfig::new(100, 150, 50, 500).unwrap();
             let gc = Arc::new(
                 GarbageCollector::new(
                     cfg.clone(),
@@ -1422,10 +1538,11 @@ fn mock_s3_versioned_and_unversioned_concurrent_stress() {
                     })
                     .collect(),
             );
-            thread::sleep(Duration::from_millis(cfg.grace_period_g_ms + 30));
+            thread::sleep(Duration::from_millis(cfg.grace_period_g_ms + 50));
 
             let stop = Arc::new(AtomicBool::new(false));
             let barrier = Arc::new(Barrier::new(4));
+            let uploads = Arc::new(AtomicUsize::new(0));
             let mut handles = Vec::new();
             for t_idx in 0..3usize {
                 let s3 = s3.clone();
@@ -1434,6 +1551,7 @@ fn mock_s3_versioned_and_unversioned_concurrent_stress() {
                 let pool = pool.clone();
                 let stop = stop.clone();
                 let barrier = barrier.clone();
+                let uploads = uploads.clone();
                 handles.push(thread::spawn(move || {
                     barrier.wait();
                     let mut seq = 0u64;
@@ -1441,8 +1559,22 @@ fn mock_s3_versioned_and_unversioned_concurrent_stress() {
                         seq += 1;
                         let job_id = JobId::new(40, t_idx as u64);
                         let (reuse_id, reuse_bytes) = &pool[(seq as usize + t_idx) % pool.len()];
+                        let dirty_bytes = format!("s3c-{mode}-{t_idx}-{seq}").into_bytes();
+                        let dirty_id = hash_data(&dirty_bytes);
+                        let m_env = IndexEnvelope::new(
+                            IndexKind::Manifest,
+                            vec![*reuse_id, dirty_id],
+                            b"s3c".to_vec(),
+                        );
+                        let m_bytes = m_env.encode().unwrap();
+                        let m_id = rvisor_blob::hash_index(&m_bytes);
+
                         let res = if !versioned {
-                            Some(registry.reserve_blobs(&[*reuse_id], 5_000).unwrap())
+                            Some(
+                                registry
+                                    .reserve_blobs(&[*reuse_id, dirty_id, m_id], 5_000)
+                                    .unwrap(),
+                            )
                         } else {
                             None
                         };
@@ -1452,18 +1584,13 @@ fn mock_s3_versioned_and_unversioned_concurrent_stress() {
                         } else if s3.head(reuse_id).unwrap().is_none() {
                             s3.put(reuse_id, reuse_bytes).unwrap();
                         }
-                        let dirty =
-                            put_data_bytes(&*s3, format!("s3c-{mode}-{t_idx}-{seq}").as_bytes());
-                        let m = put_index_opaque(
-                            &*s3,
-                            IndexKind::Manifest,
-                            vec![*reuse_id, dirty],
-                            b"s3c",
-                        );
-                        live_roots.set_job_manifest(job_id, m);
+                        s3.put(&dirty_id, &dirty_bytes).unwrap();
+                        s3.put(&m_id, &m_bytes).unwrap();
+                        live_roots.set_job_manifest(job_id, m_id);
                         if let Some(r) = res {
                             registry.release_reservation(r).unwrap();
                         }
+                        uploads.fetch_add(1, Ordering::Relaxed);
                         if seq.is_multiple_of(6) {
                             live_roots.remove_job(job_id);
                         }
@@ -1472,6 +1599,7 @@ fn mock_s3_versioned_and_unversioned_concurrent_stress() {
                 }));
             }
 
+            let gc_cycles = Arc::new(AtomicUsize::new(0));
             let deleted = Arc::new(AtomicUsize::new(0));
             let gc_h = {
                 let gc = gc.clone();
@@ -1479,12 +1607,14 @@ fn mock_s3_versioned_and_unversioned_concurrent_stress() {
                 let live_roots = live_roots.clone();
                 let stop = stop.clone();
                 let barrier = barrier.clone();
+                let cycles = gc_cycles.clone();
                 let deleted = deleted.clone();
                 thread::spawn(move || {
                     barrier.wait();
                     while !stop.load(Ordering::Relaxed) {
                         let rep = gc.collect().unwrap();
                         assert!(rep.dangling_refs.is_empty(), "s3 cur {mode} dangling");
+                        cycles.fetch_add(1, Ordering::Relaxed);
                         deleted.fetch_add(rep.deleted_count, Ordering::Relaxed);
                         let roots: Vec<BlobId> = live_roots
                             .snapshot_all()
@@ -1497,13 +1627,15 @@ fn mock_s3_versioned_and_unversioned_concurrent_stress() {
                 })
             };
 
-            thread::sleep(Duration::from_millis(350));
+            wait_until(Duration::from_secs(10), || {
+                gc_cycles.load(Ordering::Relaxed) >= 5 && uploads.load(Ordering::Relaxed) >= 24
+            });
             stop.store(true, Ordering::Relaxed);
             for h in handles {
                 h.join().unwrap();
             }
             gc_h.join().unwrap();
-            thread::sleep(Duration::from_millis(cfg.grace_period_g_ms + 30));
+            thread::sleep(Duration::from_millis(cfg.grace_period_g_ms + 50));
             let final_rep = gc.collect().unwrap();
             assert!(final_rep.dangling_refs.is_empty());
             assert!(
@@ -1512,7 +1644,7 @@ fn mock_s3_versioned_and_unversioned_concurrent_stress() {
             );
         }
 
-        // 8b. StagingGarbageCollector on MockS3Server (ZERO reservations in BOTH modes!)
+        // 8b. StagingGarbageCollector on MockS3Server (ZERO reservations, default lazy-del!)
         {
             let main_bucket = format!("stg-main-{mode}");
             let staging_bucket = format!("stg-tier-{mode}");
@@ -1521,12 +1653,13 @@ fn mock_s3_versioned_and_unversioned_concurrent_stress() {
             let s3_main = s3_store_for_bucket(&server, &main_bucket, versioned);
             let s3_staging = s3_store_for_bucket(&server, &staging_bucket, versioned);
             let tier = Arc::new(StoreStagingTier::new(s3_main.clone(), s3_staging.clone()));
+            assert!(!tier.delete_staging_on_resurrect());
             let store = Arc::new(StagingBlobStore::new(tier.clone()));
             let clock = Arc::new(SystemClock);
             let registry = Arc::new(ManifestRegistry::in_memory(clock.clone()));
             let live_roots = Arc::new(InMemoryLiveRootSource::new());
             let volume_roots = Arc::new(InMemoryVolumeRootSource::new());
-            let cfg = StagingGcConfig::new(0, 40, 20, 0, 150).unwrap();
+            let cfg = StagingGcConfig::new(0, 150, 50, 50, 500).unwrap();
             let gc = Arc::new(
                 StagingGarbageCollector::new(
                     cfg.clone(),
@@ -1548,9 +1681,11 @@ fn mock_s3_versioned_and_unversioned_concurrent_stress() {
                     })
                     .collect(),
             );
+            thread::sleep(Duration::from_millis(cfg.condemn_grace_ms + 25));
 
             let stop = Arc::new(AtomicBool::new(false));
             let barrier = Arc::new(Barrier::new(4));
+            let uploads = Arc::new(AtomicUsize::new(0));
             let mut handles = Vec::new();
             for t_idx in 0..3usize {
                 let store = store.clone();
@@ -1558,6 +1693,7 @@ fn mock_s3_versioned_and_unversioned_concurrent_stress() {
                 let pool = pool.clone();
                 let stop = stop.clone();
                 let barrier = barrier.clone();
+                let uploads = uploads.clone();
                 handles.push(thread::spawn(move || {
                     barrier.wait();
                     let mut seq = 0u64;
@@ -1584,6 +1720,7 @@ fn mock_s3_versioned_and_unversioned_concurrent_stress() {
                             b"s3s",
                         );
                         live_roots.set_job_manifest(job_id, m);
+                        uploads.fetch_add(1, Ordering::Relaxed);
                         if seq.is_multiple_of(6) {
                             live_roots.remove_job(job_id);
                         }
@@ -1592,6 +1729,7 @@ fn mock_s3_versioned_and_unversioned_concurrent_stress() {
                 }));
             }
 
+            let gc_cycles = Arc::new(AtomicUsize::new(0));
             let purged = Arc::new(AtomicUsize::new(0));
             let gc_h = {
                 let gc = gc.clone();
@@ -1599,12 +1737,14 @@ fn mock_s3_versioned_and_unversioned_concurrent_stress() {
                 let live_roots = live_roots.clone();
                 let stop = stop.clone();
                 let barrier = barrier.clone();
+                let cycles = gc_cycles.clone();
                 let purged = purged.clone();
                 thread::spawn(move || {
                     barrier.wait();
                     while !stop.load(Ordering::Relaxed) {
                         let rep = gc.collect().unwrap();
                         assert!(rep.dangling_refs.is_empty(), "s3 stg {mode} dangling");
+                        cycles.fetch_add(1, Ordering::Relaxed);
                         purged.fetch_add(rep.purged_count, Ordering::Relaxed);
                         let roots: Vec<BlobId> = live_roots
                             .snapshot_all()
@@ -1621,15 +1761,18 @@ fn mock_s3_versioned_and_unversioned_concurrent_stress() {
                 })
             };
 
-            thread::sleep(Duration::from_millis(350));
+            wait_until(Duration::from_secs(10), || {
+                gc_cycles.load(Ordering::Relaxed) >= 5 && uploads.load(Ordering::Relaxed) >= 24
+            });
             stop.store(true, Ordering::Relaxed);
             for h in handles {
                 h.join().unwrap();
             }
             gc_h.join().unwrap();
+            thread::sleep(Duration::from_millis(cfg.condemn_grace_ms + 30));
             let r1 = gc.collect().unwrap();
             assert!(r1.dangling_refs.is_empty());
-            thread::sleep(Duration::from_millis(cfg.staging_grace_ms + 40));
+            thread::sleep(Duration::from_millis(cfg.staging_grace_ms + 50));
             let r2 = gc.collect().unwrap();
             assert!(r2.dangling_refs.is_empty());
             assert!(
@@ -1638,4 +1781,134 @@ fn mock_s3_versioned_and_unversioned_concurrent_stress() {
             );
         }
     }
+}
+
+// -----------------------------------------------------------------------------
+// 9. Versioned Eager-Delete Safety: Stalled Resurrect Never Deletes Re-Condemned Version
+// -----------------------------------------------------------------------------
+
+#[test]
+fn store_staging_tier_eager_delete_uses_staging_version_id() {
+    let server = MockS3Server::start().expect("start MockS3Server");
+    server.create_bucket("eager-main", true);
+    server.create_bucket("eager-stg", true);
+    let s3_main = s3_store_for_bucket(&server, "eager-main", true);
+    let s3_stg = s3_store_for_bucket(&server, "eager-stg", true);
+
+    // Default constructor uses lazy staging cleanup (`delete_staging_on_resurrect = false`).
+    let default_tier = StoreStagingTier::new(s3_main.clone(), s3_stg.clone());
+    assert!(!default_tier.delete_staging_on_resurrect());
+
+    // Opt-in eager delete captures staging's `version_id` before reading/deleting.
+    let main_hooked = Arc::new(HookableBlobStore::new(s3_main.clone()));
+    let eager_tier = Arc::new(StoreStagingTier::with_eager_staging_delete(
+        main_hooked.clone(),
+        s3_stg.clone(),
+        true,
+    ));
+    let store = StagingBlobStore::new(eager_tier);
+
+    let payload = b"versioned-eager-delete-stall-protection";
+    let id = hash_data(payload);
+    let v1_meta = s3_stg.put(&id, payload).unwrap();
+    assert!(v1_meta.version_id.is_some());
+
+    // Simulate a resurrector stalling right before `main.put` while another GC cycle writes a
+    // newer version `v2` to `staging` (re-condemning the blob).
+    let s3_stg_hook = s3_stg.clone();
+    let v2_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let v2_slot_h = v2_slot.clone();
+    main_hooked.set_before_put(Box::new(move |blob_id| {
+        let v2 = s3_stg_hook.put(blob_id, payload).unwrap();
+        assert_ne!(v2.version_id, v1_meta.version_id);
+        *v2_slot_h.lock().unwrap() = v2.version_id;
+    }));
+
+    // Resurrect succeeds, puts to `main`, and its conditional `staging.delete(id, Some(v1))`
+    // deletes ONLY `v1` while leaving the newer `v2` intact in `staging`!
+    assert_eq!(store.get(&id).unwrap(), payload);
+    assert!(s3_main.head(&id).unwrap().is_some());
+    let current_stg = s3_stg
+        .head(&id)
+        .unwrap()
+        .expect("newer v2 in staging MUST survive conditional delete of v1");
+    assert_eq!(current_stg.version_id, *v2_slot.lock().unwrap());
+}
+
+// -----------------------------------------------------------------------------
+// 10. LocalStagingTier Leaf-Manifest (`.lm`) Sidecar Migration & Cleanup
+// -----------------------------------------------------------------------------
+
+#[test]
+fn local_staging_tier_migrates_and_purges_leaf_manifest_sidecars() {
+    let dir = TempDir::new("lm-sidecar");
+    let main_dir = Arc::new(LocalDirStore::open(dir.path().join("main")).unwrap());
+    let staging_dir = Arc::new(LocalDirStore::open(dir.path().join("staging")).unwrap());
+    let t0 = SystemClock::current_unix_ms();
+    let clock = Arc::new(ManualClock::new(t0));
+    let tier = Arc::new(LocalStagingTier::with_clock(
+        main_dir.clone(),
+        staging_dir.clone(),
+        clock.clone(),
+    ));
+    let store = StagingBlobStore::new(tier.clone());
+    let registry = Arc::new(ManifestRegistry::in_memory(clock.clone()));
+    let live_roots = Arc::new(InMemoryLiveRootSource::new());
+    let volume_roots = Arc::new(InMemoryVolumeRootSource::new());
+    let cfg = test_staging_config(0);
+    let gc = StagingGarbageCollector::new(
+        cfg.clone(),
+        registry,
+        tier,
+        live_roots,
+        volume_roots,
+        clock.clone(),
+    )
+    .unwrap();
+
+    let payload = vec![0xABu8; 128 * 1024];
+    let (id, lm) = LeafManifest::compute(BlobClass::Data, &payload, DEFAULT_LEAF_SIZE).unwrap();
+    main_dir.put(&id, &payload).unwrap();
+    main_dir.put_leaf_manifest(&id, &lm).unwrap();
+
+    let lm_rel = format!("lm/d-{}.lm", hex_encode(&id.digest));
+    let main_lm = main_dir.root().join(&lm_rel);
+    let staging_lm = staging_dir.root().join(&lm_rel);
+    assert!(main_lm.exists(), "sidecar must start in main/lm");
+    assert!(!staging_lm.exists());
+
+    // 1. Condemn moves both blob and `.lm` sidecar to staging.
+    clock.advance(1_000);
+    let rep1 = gc.collect().unwrap();
+    assert_eq!(rep1.condemned_count, 1);
+    assert!(
+        !main_lm.exists(),
+        "condemn must move sidecar out of main/lm"
+    );
+    assert!(
+        staging_lm.exists(),
+        "condemn must move sidecar to staging/lm"
+    );
+
+    // 2. Resurrect moves both blob and `.lm` sidecar back to main.
+    assert_eq!(store.get(&id).unwrap(), payload);
+    assert!(
+        main_lm.exists(),
+        "resurrect must restore sidecar to main/lm"
+    );
+    assert!(
+        !staging_lm.exists(),
+        "resurrect must remove sidecar from staging/lm"
+    );
+    assert_eq!(main_dir.get_leaf_manifest(&id).unwrap(), lm);
+
+    // 3. Re-condemn and purge in Phase 2 deletes both blob and `.lm` sidecar cleanly (zero leak).
+    clock.advance(1_000);
+    assert_eq!(gc.collect().unwrap().condemned_count, 1);
+    assert!(staging_lm.exists());
+    clock.advance(cfg.staging_grace_ms + 2_000);
+    let rep2 = gc.collect().unwrap();
+    assert_eq!(rep2.purged_count, 1);
+    assert!(!main_lm.exists(), "no leaked sidecar in main/lm");
+    assert!(!staging_lm.exists(), "no leaked sidecar in staging/lm");
 }

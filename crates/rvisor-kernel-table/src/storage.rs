@@ -25,6 +25,73 @@ use std::sync::Mutex;
 
 use rvisor_kernel_core::{HostError, HostRegion, host};
 
+/// RAII guard that releases a newly allocated/mapped [`HostRegion`] if dropped
+/// before being explicitly disarmed (prevents leaks on assertion failure,
+/// error return, or panic inside slot initialization).
+pub(crate) struct RegionGuard {
+    region: Option<HostRegion>,
+}
+
+impl RegionGuard {
+    #[inline]
+    pub(crate) fn new(region: HostRegion) -> Self {
+        Self {
+            region: Some(region),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn region(&self) -> HostRegion {
+        self.region.expect("RegionGuard already disarmed")
+    }
+
+    #[inline]
+    pub(crate) fn disarm(mut self) -> HostRegion {
+        self.region.take().expect("RegionGuard already disarmed")
+    }
+}
+
+impl Drop for RegionGuard {
+    fn drop(&mut self) {
+        if let Some(region) = self.region.take()
+            && let Some(h) = rvisor_kernel_core::try_host()
+        {
+            let _ = h.release_region(region.id);
+        }
+    }
+}
+
+/// Private, unshared backing region for a single chunk staged during
+/// `Table::restore_*` BEFORE publication into any [`ChunkedArray`] spine.
+///
+/// If any error or unwinding panic occurs before the infallible commit phase,
+/// dropping `StagedChunk` releases the never-published [`HostRegion`] cleanly
+/// with zero quiescence hazards and zero visibility to concurrent readers.
+pub(crate) struct StagedChunk {
+    pub(crate) chunk_idx: usize,
+    guard: RegionGuard,
+}
+
+impl StagedChunk {
+    #[inline]
+    pub(crate) fn region(&self) -> HostRegion {
+        self.guard.region()
+    }
+
+    #[inline]
+    pub(crate) fn into_guard(self) -> RegionGuard {
+        self.guard
+    }
+}
+
+/// Private, unshared overflow radix nodes (L1 + L2) staged ahead of the
+/// infallible commit phase so even overflow-chunk publication requires zero
+/// `Host` allocations and can never partially publish on OOM/error/panic.
+pub(crate) struct StagedRadix {
+    l1: Option<RegionGuard>,
+    l2: Vec<(usize, RegionGuard)>,
+}
+
 /// Number of chunks stored inline in the direct fast-path array.
 /// At default `chunk_len = 1024`, 16 direct chunks cover 16,384 rows with a
 /// single atomic load and zero indirection.
@@ -109,21 +176,23 @@ impl<T> ChunkedArray<T> {
         self.chunk_len
     }
 
-    /// Required backing byte length for one chunk, rounded up to the host page
-    /// size.
+    /// Required backing byte length for one chunk, rounded up to both the host
+    /// page size and the 4 KiB snapshot dirty-page granularity.
     #[inline]
     pub(crate) fn chunk_byte_len(&self) -> usize {
         let raw = self
             .chunk_len
             .checked_mul(core::mem::size_of::<T>())
             .expect("chunk byte length overflow");
-        let page = host().page_size().max(1);
+        let page = host().page_size().max(crate::persist::SNAPSHOT_PAGE_SIZE);
         let min_len = raw.max(page);
         let rem = min_len % page;
         if rem == 0 {
             min_len
         } else {
-            min_len + (page - rem)
+            min_len
+                .checked_add(page - rem)
+                .expect("chunk_byte_len alignment overflow")
         }
     }
 
@@ -216,12 +285,21 @@ impl<T> ChunkedArray<T> {
         }
 
         let byte_len = self.chunk_byte_len();
+        let required = self
+            .chunk_len
+            .checked_mul(core::mem::size_of::<T>())
+            .expect("chunk byte length overflow");
         let region = host().alloc_region(byte_len)?;
+        let guard = RegionGuard::new(region);
         assert!(
-            region.len >= self.chunk_len * core::mem::size_of::<T>(),
+            region.base != 0,
+            "Host::alloc_region returned null base address"
+        );
+        assert!(
+            region.len >= required,
             "Host::alloc_region returned undersized region ({} < {})",
             region.len,
-            self.chunk_len * core::mem::size_of::<T>()
+            required
         );
         let align = core::mem::align_of::<T>();
         assert!(
@@ -232,15 +310,16 @@ impl<T> ChunkedArray<T> {
 
         let base = region.base as *mut T;
         for i in 0..self.chunk_len {
-            // SAFETY: `base` points to freshly allocated, exclusively owned
-            // region memory of at least `chunk_len * size_of::<T>()` bytes,
-            // aligned to `align_of::<T>()`, not yet published to any reader.
+            // SAFETY: `base` points to freshly allocated, non-null, exclusively
+            // owned region memory of at least `chunk_len * size_of::<T>()`
+            // bytes, aligned to `align_of::<T>()`, not yet published to any
+            // reader. If `init_slot` panics, `guard` releases `region`.
             unsafe {
                 init_slot(base.add(i), i);
             }
         }
 
-        self.publish_chunk_locked(&mut acc, chunk_idx, region, base)?;
+        self.publish_chunk_locked(&mut acc, chunk_idx, guard, base)?;
         Ok(base)
     }
 
@@ -264,23 +343,288 @@ impl<T> ChunkedArray<T> {
             "cannot attach private mapping to already-present chunk {chunk_idx}"
         );
         let byte_len = self.chunk_byte_len();
+        let required = self
+            .chunk_len
+            .checked_mul(core::mem::size_of::<T>())
+            .expect("chunk byte length overflow");
         let region = host().map_readonly_private(source_id, offset, byte_len)?;
-        assert!(region.len >= self.chunk_len * core::mem::size_of::<T>());
-        assert!(region.base % core::mem::align_of::<T>() == 0);
+        let guard = RegionGuard::new(region);
+        assert!(
+            region.base != 0,
+            "Host::map_readonly_private returned null base address"
+        );
+        assert!(
+            region.len >= required,
+            "Host::map_readonly_private returned undersized region ({} < {})",
+            region.len,
+            required
+        );
+        assert!(
+            region.base % core::mem::align_of::<T>() == 0,
+            "Host::map_readonly_private base {:#x} not aligned to {}",
+            region.base,
+            core::mem::align_of::<T>()
+        );
         let base = region.base as *mut T;
-        self.publish_chunk_locked(&mut acc, chunk_idx, region, base)?;
+        self.publish_chunk_locked(&mut acc, chunk_idx, guard, base)?;
         Ok(region)
+    }
+
+    /// Stage a fresh private anonymous chunk via `host().alloc_region(...)` and
+    /// run `init_slot` on every slot WITHOUT publishing it into `self`.
+    pub(crate) fn stage_chunk_with(
+        &self,
+        chunk_idx: usize,
+        mut init_slot: impl FnMut(*mut T, usize),
+    ) -> Result<StagedChunk, HostError> {
+        assert!(
+            chunk_idx < MAX_CHUNKS,
+            "chunk_idx {chunk_idx} exceeds MAX_CHUNKS ({MAX_CHUNKS})"
+        );
+        let byte_len = self.chunk_byte_len();
+        let required = self
+            .chunk_len
+            .checked_mul(core::mem::size_of::<T>())
+            .expect("chunk byte length overflow");
+        let region = host().alloc_region(byte_len)?;
+        let guard = RegionGuard::new(region);
+        assert!(
+            region.base != 0,
+            "Host::alloc_region returned null base address"
+        );
+        assert!(
+            region.len >= required,
+            "Host::alloc_region returned undersized region ({} < {})",
+            region.len,
+            required
+        );
+        let align = core::mem::align_of::<T>();
+        assert!(
+            region.base % align == 0,
+            "Host::alloc_region base {:#x} not aligned to {align}",
+            region.base
+        );
+
+        let base = region.base as *mut T;
+        for i in 0..self.chunk_len {
+            // SAFETY: `base` points to freshly allocated, non-null, exclusively
+            // owned region memory of at least `chunk_len * size_of::<T>()`
+            // bytes, aligned to `align_of::<T>()`, not yet published to any
+            // reader. If `init_slot` panics, `guard` releases `region`.
+            unsafe {
+                init_slot(base.add(i), i);
+            }
+        }
+        Ok(StagedChunk { chunk_idx, guard })
+    }
+
+    /// Stage a read-only private (`MAP_PRIVATE`) base mapping from
+    /// `host().map_readonly_private(source_id, offset, byte_len)` WITHOUT
+    /// touching its pages and WITHOUT publishing it into `self`.
+    ///
+    /// # Safety
+    /// The mapped bytes in `(source_id, offset, byte_len)` must already form a
+    /// valid initialized `[T; chunk_len]` representation (or become valid after
+    /// exclusive pre-publication overlays on the returned `StagedChunk`).
+    pub(crate) unsafe fn stage_readonly_private_chunk(
+        &self,
+        chunk_idx: usize,
+        source_id: u64,
+        offset: u64,
+    ) -> Result<StagedChunk, HostError> {
+        assert!(
+            chunk_idx < MAX_CHUNKS,
+            "chunk_idx {chunk_idx} exceeds MAX_CHUNKS ({MAX_CHUNKS})"
+        );
+        let byte_len = self.chunk_byte_len();
+        let required = self
+            .chunk_len
+            .checked_mul(core::mem::size_of::<T>())
+            .expect("chunk byte length overflow");
+        let region = host().map_readonly_private(source_id, offset, byte_len)?;
+        let guard = RegionGuard::new(region);
+        assert!(
+            region.base != 0,
+            "Host::map_readonly_private returned null base address"
+        );
+        assert!(
+            region.len >= required,
+            "Host::map_readonly_private returned undersized region ({} < {})",
+            region.len,
+            required
+        );
+        assert!(
+            region.base % core::mem::align_of::<T>() == 0,
+            "Host::map_readonly_private base {:#x} not aligned to {}",
+            region.base,
+            core::mem::align_of::<T>()
+        );
+        Ok(StagedChunk { chunk_idx, guard })
+    }
+
+    /// Privately allocate and initialize all overflow radix nodes (L1 + L2)
+    /// needed to commit `chunk_indices` without touching `self`.
+    pub(crate) fn stage_radix_for_chunks(
+        &self,
+        chunk_indices: &[usize],
+    ) -> Result<StagedRadix, HostError> {
+        let mut l1_indices: Vec<usize> = chunk_indices
+            .iter()
+            .copied()
+            .filter(|&idx| {
+                assert!(
+                    idx < MAX_CHUNKS,
+                    "chunk_idx {idx} exceeds MAX_CHUNKS ({MAX_CHUNKS})"
+                );
+                idx >= DIRECT_CHUNKS
+            })
+            .map(|idx| idx >> RADIX_SHIFT)
+            .collect();
+        l1_indices.sort_unstable();
+        l1_indices.dedup();
+
+        if l1_indices.is_empty() {
+            return Ok(StagedRadix {
+                l1: None,
+                l2: Vec::new(),
+            });
+        }
+
+        let l1_byte_len = align_up_page(core::mem::size_of::<L1Node<T>>());
+        let l1_region = host().alloc_region(l1_byte_len)?;
+        let l1_guard = RegionGuard::new(l1_region);
+        assert!(
+            l1_region.base != 0,
+            "Host::alloc_region returned null base address for staged L1 node"
+        );
+        assert!(l1_region.len >= core::mem::size_of::<L1Node<T>>());
+        assert!(l1_region.base % core::mem::align_of::<L1Node<T>>() == 0);
+        let l1_ptr = l1_region.base as *mut L1Node<T>;
+        // SAFETY: Exclusively owned freshly allocated non-null region.
+        unsafe {
+            for i in 0..RADIX_FANOUT {
+                ptr::write(
+                    ptr::addr_of_mut!((*l1_ptr).l2[i]),
+                    AtomicPtr::new(ptr::null_mut()),
+                );
+            }
+        }
+
+        let l2_byte_len = align_up_page(core::mem::size_of::<L2Node<T>>());
+        let mut l2_guards = Vec::with_capacity(l1_indices.len());
+        for l1_idx in l1_indices {
+            let l2_region = host().alloc_region(l2_byte_len)?;
+            let l2_guard = RegionGuard::new(l2_region);
+            assert!(
+                l2_region.base != 0,
+                "Host::alloc_region returned null base address for staged L2 node"
+            );
+            assert!(l2_region.len >= core::mem::size_of::<L2Node<T>>());
+            assert!(l2_region.base % core::mem::align_of::<L2Node<T>>() == 0);
+            let l2_ptr = l2_region.base as *mut L2Node<T>;
+            // SAFETY: Exclusively owned freshly allocated non-null region.
+            unsafe {
+                for i in 0..RADIX_FANOUT {
+                    ptr::write(
+                        ptr::addr_of_mut!((*l2_ptr).ptrs[i]),
+                        AtomicPtr::new(ptr::null_mut()),
+                    );
+                }
+                (*l1_ptr).l2[l1_idx].store(l2_ptr, Ordering::Relaxed);
+            }
+            l2_guards.push((l1_idx, l2_guard));
+        }
+
+        Ok(StagedRadix {
+            l1: Some(l1_guard),
+            l2: l2_guards,
+        })
+    }
+
+    /// Infallibly publish all privately staged chunks and overflow radix nodes
+    /// into a freshly empty [`ChunkedArray<T>`].
+    ///
+    /// Performs ZERO `Host` calls and reserves map capacity before disarming
+    /// any `RegionGuard`. Direct chunk pointers are published with `Release`;
+    /// overflow chunk pointers are populated into the still-private L2 nodes
+    /// before a single `Release` store publishes `self.overflow`.
+    pub(crate) fn commit_staged_chunks(&self, radix: StagedRadix, chunks: Vec<StagedChunk>) {
+        let mut acc = self.regions.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(
+            acc.chunks.is_empty()
+                && acc.l1_region.is_none()
+                && acc.l2_regions.is_empty()
+                && self.overflow.load(Ordering::Acquire).is_null(),
+            "commit_staged_chunks requires a freshly empty ChunkedArray"
+        );
+
+        let l1_ptr = radix
+            .l1
+            .as_ref()
+            .map_or(ptr::null_mut(), |g| g.region().base as *mut L1Node<T>);
+
+        // Pre-verify all preconditions and reserve map storage BEFORE disarming
+        // any RegionGuard so publication itself cannot panic or leak.
+        for staged in &chunks {
+            let chunk_idx = staged.chunk_idx;
+            assert!(chunk_idx < MAX_CHUNKS);
+            if chunk_idx >= DIRECT_CHUNKS {
+                assert!(
+                    !l1_ptr.is_null(),
+                    "staged overflow chunk {chunk_idx} missing StagedRadix"
+                );
+                let l1_idx = chunk_idx >> RADIX_SHIFT;
+                // SAFETY: `l1_ptr` is exclusively owned by `radix` and initialized.
+                let l2_ptr = unsafe { (*l1_ptr).l2[l1_idx].load(Ordering::Relaxed) };
+                assert!(
+                    !l2_ptr.is_null(),
+                    "staged overflow chunk {chunk_idx} missing L2 node {l1_idx}"
+                );
+            }
+        }
+        acc.chunks.reserve(chunks.len());
+        acc.l2_regions.reserve(radix.l2.len());
+
+        for staged in chunks {
+            let chunk_idx = staged.chunk_idx;
+            let region = staged.into_guard().disarm();
+            let base = region.base as *mut T;
+            let prev = acc.chunks.insert(chunk_idx, region);
+            debug_assert!(prev.is_none(), "duplicate staged chunk_idx {chunk_idx}");
+            if chunk_idx < DIRECT_CHUNKS {
+                self.direct[chunk_idx].store(base, Ordering::Release);
+            } else {
+                let l1_idx = chunk_idx >> RADIX_SHIFT;
+                let l2_idx = chunk_idx & RADIX_MASK;
+                // SAFETY: `l1_ptr` and `l2_ptr` are still private (not yet
+                // published into `self.overflow`) and validated non-null above.
+                unsafe {
+                    let l2_ptr = (*l1_ptr).l2[l1_idx].load(Ordering::Relaxed);
+                    (*l2_ptr).ptrs[l2_idx].store(base, Ordering::Release);
+                }
+            }
+        }
+
+        if let Some(l1_guard) = radix.l1 {
+            for (l1_idx, l2_guard) in radix.l2 {
+                acc.l2_regions.insert(l1_idx, l2_guard.disarm());
+            }
+            let l1_region = l1_guard.disarm();
+            let l1_raw = l1_region.base as *mut L1Node<T>;
+            acc.l1_region = Some(l1_region);
+            self.overflow.store(l1_raw, Ordering::Release);
+        }
     }
 
     fn publish_chunk_locked(
         &self,
         acc: &mut RegionAccounting,
         chunk_idx: usize,
-        region: HostRegion,
+        guard: RegionGuard,
         base: *mut T,
     ) -> Result<(), HostError> {
         if chunk_idx < DIRECT_CHUNKS {
-            acc.chunks.insert(chunk_idx, region);
+            acc.chunks.insert(chunk_idx, guard.disarm());
             self.direct[chunk_idx].store(base, Ordering::Release);
             return Ok(());
         }
@@ -290,7 +634,7 @@ impl<T> ChunkedArray<T> {
         let l2_idx = chunk_idx & RADIX_MASK;
         let l2_ptr = self.ensure_l2_locked(acc, l1_ptr, l1_idx)?;
 
-        acc.chunks.insert(chunk_idx, region);
+        acc.chunks.insert(chunk_idx, guard.disarm());
         // SAFETY: `l2_ptr` is initialized and owned by `self` until drop.
         unsafe {
             (*l2_ptr).ptrs[l2_idx].store(base, Ordering::Release);
@@ -305,11 +649,16 @@ impl<T> ChunkedArray<T> {
         }
         let byte_len = align_up_page(core::mem::size_of::<L1Node<T>>());
         let region = host().alloc_region(byte_len)?;
+        let guard = RegionGuard::new(region);
+        assert!(
+            region.base != 0,
+            "Host::alloc_region returned null base address for L1 node"
+        );
         assert!(region.len >= core::mem::size_of::<L1Node<T>>());
         assert!(region.base % core::mem::align_of::<L1Node<T>>() == 0);
         let ptr = region.base as *mut L1Node<T>;
-        // SAFETY: Exclusively owned freshly allocated region; initialize every
-        // `AtomicPtr` slot to null before publishing.
+        // SAFETY: Exclusively owned freshly allocated non-null region;
+        // initialize every `AtomicPtr` slot to null before publishing.
         unsafe {
             for i in 0..RADIX_FANOUT {
                 ptr::write(
@@ -318,7 +667,7 @@ impl<T> ChunkedArray<T> {
                 );
             }
         }
-        acc.l1_region = Some(region);
+        acc.l1_region = Some(guard.disarm());
         self.overflow.store(ptr, Ordering::Release);
         Ok(ptr)
     }
@@ -336,11 +685,16 @@ impl<T> ChunkedArray<T> {
         }
         let byte_len = align_up_page(core::mem::size_of::<L2Node<T>>());
         let region = host().alloc_region(byte_len)?;
+        let guard = RegionGuard::new(region);
+        assert!(
+            region.base != 0,
+            "Host::alloc_region returned null base address for L2 node"
+        );
         assert!(region.len >= core::mem::size_of::<L2Node<T>>());
         assert!(region.base % core::mem::align_of::<L2Node<T>>() == 0);
         let ptr = region.base as *mut L2Node<T>;
-        // SAFETY: Exclusively owned freshly allocated region; initialize every
-        // `AtomicPtr` slot to null before publishing.
+        // SAFETY: Exclusively owned freshly allocated non-null region;
+        // initialize every `AtomicPtr` slot to null before publishing.
         unsafe {
             for i in 0..RADIX_FANOUT {
                 ptr::write(
@@ -349,7 +703,7 @@ impl<T> ChunkedArray<T> {
                 );
             }
         }
-        acc.l2_regions.insert(l1_idx, region);
+        acc.l2_regions.insert(l1_idx, guard.disarm());
         // SAFETY: `l1` is initialized and alive until drop.
         unsafe {
             (*l1).l2[l1_idx].store(ptr, Ordering::Release);
@@ -399,6 +753,44 @@ impl<T> ChunkedArray<T> {
     pub(crate) fn present_chunk_count(&self) -> usize {
         self.regions.lock().unwrap().chunks.len()
     }
+
+    /// Sorted list of chunk indices currently present in this array.
+    pub(crate) fn present_chunk_indices(&self) -> Vec<usize> {
+        let acc = self.regions.lock().unwrap();
+        let mut indices: Vec<usize> = acc.chunks.keys().copied().collect();
+        indices.sort_unstable();
+        indices
+    }
+
+    /// Detach and release every data chunk AND overflow radix L1/L2 node
+    /// currently attached to this array.
+    ///
+    /// Used exclusively to roll back a failed restore on a fresh, unshared
+    /// table (or a failed column registration before publication), leaving
+    /// `allocated_bytes() == 0`.
+    pub(crate) fn clear_all_chunks_for_rollback(&self) {
+        let mut acc = self.regions.lock().unwrap_or_else(|e| e.into_inner());
+        self.regions.clear_poison();
+        for slot in &self.direct {
+            slot.store(ptr::null_mut(), Ordering::Release);
+        }
+        self.overflow.store(ptr::null_mut(), Ordering::Release);
+        if let Some(h) = rvisor_kernel_core::try_host() {
+            for (_, region) in acc.chunks.drain() {
+                let _ = h.release_region(region.id);
+            }
+            for (_, region) in acc.l2_regions.drain() {
+                let _ = h.release_region(region.id);
+            }
+            if let Some(region) = acc.l1_region.take() {
+                let _ = h.release_region(region.id);
+            }
+        } else {
+            acc.chunks.clear();
+            acc.l2_regions.clear();
+            acc.l1_region = None;
+        }
+    }
 }
 
 impl<T> Drop for ChunkedArray<T> {
@@ -408,7 +800,7 @@ impl<T> Drop for ChunkedArray<T> {
         let Some(h) = rvisor_kernel_core::try_host() else {
             return;
         };
-        let acc = self.regions.get_mut().unwrap();
+        let acc = self.regions.get_mut().unwrap_or_else(|e| e.into_inner());
         for (_, region) in acc.chunks.drain() {
             let _ = h.release_region(region.id);
         }
@@ -429,7 +821,9 @@ fn align_up_page(len: usize) -> usize {
     if rem == 0 {
         min_len
     } else {
-        min_len + (page - rem)
+        min_len
+            .checked_add(page - rem)
+            .expect("align_up_page overflow")
     }
 }
 

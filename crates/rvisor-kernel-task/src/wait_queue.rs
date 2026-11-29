@@ -520,6 +520,26 @@ impl WaitTable {
         self.notify_inner(queue, events, usize::MAX, true, thread, deferred, |_| {})
     }
 
+    /// Notify **every** live [`WaitQueue`] in this table for a post-clone epoch
+    /// reset (Package S5b), updating each queue's `sandbox_epoch` and waking
+    /// all attached task/epoll/async entries.
+    pub fn notify_all_queues_clone_reset(
+        &self,
+        events: u32,
+        thread: &RegisteredThread,
+        deferred: &mut DeferredList,
+    ) -> Result<NotifyResult, HostError> {
+        let mut live_queues = Vec::new();
+        self.queues.for_each_live(|q| live_queues.push(q));
+        let mut total = NotifyResult::default();
+        for q in live_queues {
+            let r = self.notify_clone_reset(q, events, thread, deferred)?;
+            total.task_wakes += r.task_wakes;
+            total.deferred_wakes += r.deferred_wakes;
+        }
+        Ok(total)
+    }
+
     /// Variant of [`Self::notify`] that invokes `on_inline_task_wake(task)` for
     /// each task woken inline under `LockLevel::WaitQueue` (useful for
     /// instrumentation and tests; `on_inline_task_wake` must not acquire any
@@ -595,7 +615,7 @@ impl WaitTable {
                         WAKE_KIND_TASK => {
                             let is_exclusive = (spec.flags & WAIT_FLAG_EXCLUSIVE) != 0;
                             if result.task_wakes < max_task_wakes
-                                && (!is_exclusive || !woke_exclusive_task)
+                                && (force_clone_reset || !is_exclusive || !woke_exclusive_task)
                             {
                                 let _ = self.waiters.wake_event(spec.task);
                                 on_inline_task_wake(spec.task);
