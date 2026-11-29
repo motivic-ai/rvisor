@@ -202,7 +202,9 @@ impl DataClient {
             ));
         };
         let resp_hdr = raw.validate(true)?;
-        if resp_hdr.stream_id != sid {
+        // A stream-0 `Draining` frame is the server's shutdown notice: this request did not run.
+        let shutdown_notice = resp_hdr.status == StatusCode::Draining && resp_hdr.stream_id == 0;
+        if resp_hdr.stream_id != sid && !shutdown_notice {
             return Err(DataError::InvalidFrame(format!(
                 "stream_id mismatch: expected {sid}, got {}",
                 resp_hdr.stream_id

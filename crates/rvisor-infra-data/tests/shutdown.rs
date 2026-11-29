@@ -1,0 +1,1079 @@
+#![forbid(unsafe_code)]
+#![cfg(unix)]
+
+//! `rvisor-infra-data` under `SIGTERM`: a single node in every durability mode, the bounds on
+//! the exit, a rolling restart of a three-process Raft cluster under load, and (ignored, a
+//! benchmark) the write gap clients see when the leader gets `SIGTERM` against `SIGKILL`.
+//!
+//! Clients here never resend a non-idempotent request after an ambiguous failure: a request is
+//! acknowledged, cleanly refused (`Draining`, `NotLeader`, or no connection: not applied, so it
+//! is sent again), or counted as unknown and dropped.
+
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use rvisor_infra_data::{
+    CreateOrOpenReq, DataClient, DataError, FRAME_HEADER_LEN, ObjectKind, Opcode, RawFrameHeader,
+    StatusCode,
+};
+
+const WRITERS: usize = 4;
+const RETRY_FOR: Duration = Duration::from_secs(30);
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "rvisor-data-shutdown-{label}-{}-{n}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        Self(dir)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A server process with its stderr in a file; killed and reaped on drop.
+struct Proc {
+    child: Child,
+    exit: Option<ExitStatus>,
+    stderr: PathBuf,
+}
+
+impl Proc {
+    fn spawn(mut cmd: Command, stderr: PathBuf) -> Self {
+        let log = fs::File::create(&stderr).expect("create stderr log");
+        let child = cmd
+            .stdout(Stdio::null())
+            .stderr(log)
+            .spawn()
+            .expect("spawn rvisor-infra-data");
+        Self {
+            child,
+            exit: None,
+            stderr,
+        }
+    }
+
+    fn signal(&self, sig: &str) {
+        let status = Command::new("kill")
+            .arg(sig)
+            .arg(self.child.id().to_string())
+            .status()
+            .expect("run kill on a tracked pid");
+        assert!(status.success(), "kill {sig} failed: {status}");
+    }
+
+    fn exited(&mut self) -> Option<ExitStatus> {
+        if self.exit.is_none() {
+            self.exit = self.child.try_wait().expect("try_wait");
+        }
+        self.exit
+    }
+
+    fn wait_exit(&mut self, timeout: Duration) -> Option<ExitStatus> {
+        let deadline = Instant::now() + timeout;
+        while self.exited().is_none() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(1));
+        }
+        self.exit
+    }
+
+    fn kill(&mut self) {
+        if self.exited().is_none() {
+            let _ = self.child.kill();
+            self.exit = self.child.wait().ok();
+        }
+    }
+
+    fn stderr(&self) -> String {
+        fs::read_to_string(&self.stderr).unwrap_or_default()
+    }
+}
+
+impl Drop for Proc {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
+
+fn wait_for<T>(what: &str, timeout: Duration, mut f: impl FnMut() -> Option<T>) -> T {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(v) = f() {
+            return v;
+        }
+        assert!(Instant::now() < deadline, "timed out: {what}");
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Wait for `proc` to publish `addr_file`; `None` if it exited first.
+fn published_addr(proc: &mut Proc, addr_file: &Path) -> Option<String> {
+    wait_for("addr file", RETRY_FOR, || {
+        if let Ok(s) = fs::read_to_string(addr_file)
+            && !s.trim().is_empty()
+        {
+            return Some(Some(s.trim().to_owned()));
+        }
+        proc.exited().map(|_| None)
+    })
+}
+
+fn ms(d: Duration) -> f64 {
+    d.as_secs_f64() * 1e3
+}
+
+// --- clients ---
+
+enum Outcome<T> {
+    Acked(T),
+    /// Not applied, and the server said so: safe to send again.
+    Refused,
+    Unknown(DataError),
+}
+
+/// Follows `NotLeader` hints, leaves a node that says `Draining`, walks the member list when a
+/// node is gone.
+struct Client {
+    addrs: Vec<String>,
+    target: usize,
+    conn: Option<DataClient>,
+    /// A node that said `Draining`: hints naming it are not followed for a while.
+    shunned: Option<(usize, Instant)>,
+    /// Where the last unknown outcome came from.
+    failed_on: usize,
+    draining: u64,
+    redirects: u64,
+}
+
+impl Client {
+    fn new(addrs: &[String], target: usize) -> Self {
+        Self {
+            addrs: addrs.to_vec(),
+            target,
+            conn: None,
+            shunned: None,
+            failed_on: target,
+            draining: 0,
+            redirects: 0,
+        }
+    }
+
+    fn is_shunned(&self, node: usize) -> bool {
+        self.shunned
+            .is_some_and(|(n, until)| n == node && Instant::now() < until)
+    }
+
+    fn rotate(&mut self) {
+        self.conn = None;
+        for step in 1..=self.addrs.len() {
+            let next = (self.target + step) % self.addrs.len();
+            if !self.is_shunned(next) {
+                self.target = next;
+                return;
+            }
+        }
+        // Every node is draining (a single node): come back later.
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    fn attempt<T>(
+        &mut self,
+        op: &mut impl FnMut(&mut DataClient) -> Result<T, DataError>,
+    ) -> Outcome<T> {
+        if self.conn.is_none() {
+            let Ok(conn) = DataClient::connect_str(&self.addrs[self.target]) else {
+                self.rotate();
+                return Outcome::Refused;
+            };
+            let timeout = Some(Duration::from_secs(10));
+            conn.set_timeouts(timeout, timeout).expect("set timeouts");
+            self.conn = Some(conn);
+        }
+        match op(self.conn.as_mut().expect("connected")) {
+            Ok(v) => Outcome::Acked(v),
+            Err(DataError::NotLeader { leader_addr, .. }) => {
+                self.redirects += 1;
+                match self.addrs.iter().position(|a| *a == leader_addr) {
+                    Some(hint) if hint != self.target && !self.is_shunned(hint) => {
+                        self.target = hint;
+                        self.conn = None;
+                    }
+                    _ => self.rotate(),
+                }
+                Outcome::Refused
+            }
+            Err(DataError::Draining(_)) => {
+                self.draining += 1;
+                self.shunned = Some((self.target, Instant::now() + Duration::from_secs(1)));
+                self.rotate();
+                Outcome::Refused
+            }
+            Err(err) => {
+                self.failed_on = self.target;
+                self.rotate();
+                Outcome::Unknown(err)
+            }
+        }
+    }
+
+    /// One non-idempotent request: sent again only after a clean refusal. `None` once `stop`
+    /// is set while it is still being refused.
+    fn write<T>(
+        &mut self,
+        stop: &AtomicBool,
+        mut op: impl FnMut(&mut DataClient) -> Result<T, DataError>,
+    ) -> Option<Result<T, DataError>> {
+        let deadline = Instant::now() + RETRY_FOR;
+        loop {
+            match self.attempt(&mut op) {
+                Outcome::Acked(v) => return Some(Ok(v)),
+                Outcome::Unknown(err) => return Some(Err(err)),
+                Outcome::Refused if stop.load(Ordering::Relaxed) => return None,
+                Outcome::Refused => {
+                    assert!(Instant::now() < deadline, "refused for {RETRY_FOR:?}");
+                    thread::sleep(Duration::from_millis(2));
+                }
+            }
+        }
+    }
+
+    /// A setup request on a quiet cluster: any failure but a clean refusal is a test failure.
+    fn must<T>(
+        &mut self,
+        what: &str,
+        op: impl FnMut(&mut DataClient) -> Result<T, DataError>,
+    ) -> T {
+        match self.write(&AtomicBool::new(false), op) {
+            Some(Ok(v)) => v,
+            Some(Err(err)) => panic!("{what}: {err}"),
+            None => unreachable!(),
+        }
+    }
+
+    /// An idempotent request, retried through any failure.
+    fn read<T>(
+        &mut self,
+        what: &str,
+        mut op: impl FnMut(&mut DataClient) -> Result<T, DataError>,
+    ) -> T {
+        let deadline = Instant::now() + RETRY_FOR;
+        loop {
+            match self.attempt(&mut op) {
+                Outcome::Acked(v) => return v,
+                Outcome::Unknown(err) => {
+                    assert!(Instant::now() < deadline, "{what} kept failing: {err}");
+                }
+                Outcome::Refused => {
+                    assert!(
+                        Instant::now() < deadline,
+                        "{what} refused for {RETRY_FOR:?}"
+                    );
+                }
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+}
+
+struct Ack {
+    at: Instant,
+    node: usize,
+}
+
+struct Unknown {
+    at: Instant,
+    node: usize,
+    err: String,
+}
+
+#[derive(Default)]
+struct Tally {
+    counter_acked: i64,
+    counter_unknown: i64,
+    ring_acked: Vec<(u64, Vec<u8>)>,
+    ring_unknown: Vec<Vec<u8>>,
+    acks: Vec<Ack>,
+    unknown: Vec<Unknown>,
+    draining: u64,
+    redirects: u64,
+}
+
+struct Load {
+    stop: Arc<AtomicBool>,
+    acked: Arc<AtomicU64>,
+    writers: Vec<JoinHandle<Tally>>,
+}
+
+impl Load {
+    /// `WRITERS` clients alternating a durable `CounterAdd(+1)` and a durable one-item
+    /// `RingAppend` of a unique payload.
+    fn start(addrs: &[String], target: usize, ctr: u64, ring: u64) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let acked = Arc::new(AtomicU64::new(0));
+        let writers = (0..WRITERS)
+            .map(|w| {
+                let (stop, acked) = (Arc::clone(&stop), Arc::clone(&acked));
+                let mut cli = Client::new(addrs, target);
+                thread::spawn(move || {
+                    let mut t = Tally::default();
+                    for n in 0u64.. {
+                        let Some(res) = cli.write(&stop, |c| c.counter_add(ctr, 1, true)) else {
+                            break;
+                        };
+                        let at = Instant::now();
+                        match res {
+                            Ok(_) => {
+                                t.counter_acked += 1;
+                                t.acks.push(Ack {
+                                    at,
+                                    node: cli.target,
+                                });
+                                acked.fetch_add(1, Ordering::Relaxed);
+                            }
+                            Err(err) => {
+                                t.counter_unknown += 1;
+                                t.unknown.push(Unknown {
+                                    at,
+                                    node: cli.failed_on,
+                                    err: err.to_string(),
+                                });
+                            }
+                        }
+                        let payload = format!("w{w}-{n}").into_bytes();
+                        let Some(res) =
+                            cli.write(&stop, |c| c.ring_append_batch(ring, &[&payload], true))
+                        else {
+                            break;
+                        };
+                        let at = Instant::now();
+                        match res {
+                            Ok(r) => {
+                                t.ring_acked.push((r.first_seq, payload));
+                                t.acks.push(Ack {
+                                    at,
+                                    node: cli.target,
+                                });
+                                acked.fetch_add(1, Ordering::Relaxed);
+                            }
+                            Err(err) => {
+                                t.ring_unknown.push(payload);
+                                t.unknown.push(Unknown {
+                                    at,
+                                    node: cli.failed_on,
+                                    err: err.to_string(),
+                                });
+                            }
+                        }
+                        if stop.load(Ordering::Relaxed) {
+                            break;
+                        }
+                    }
+                    t.draining = cli.draining;
+                    t.redirects = cli.redirects;
+                    t
+                })
+            })
+            .collect();
+        Self {
+            stop,
+            acked,
+            writers,
+        }
+    }
+
+    fn acked(&self) -> u64 {
+        self.acked.load(Ordering::Relaxed)
+    }
+
+    fn wait_acked(&self, at_least: u64, what: &str) {
+        wait_for(what, RETRY_FOR, || (self.acked() >= at_least).then_some(()));
+    }
+
+    fn finish(self) -> Vec<Tally> {
+        self.stop.store(true, Ordering::Relaxed);
+        self.writers
+            .into_iter()
+            .map(|w| w.join().expect("writer thread"))
+            .collect()
+    }
+}
+
+struct Verdict {
+    counter: i64,
+    counter_acked: i64,
+    ring_items: usize,
+    ring_acked: usize,
+    unknown: usize,
+    lost: i64,
+    duplicated: i64,
+}
+
+/// Read the counter and the whole ring back and hold them against what the writers saw.
+fn audit(cli: &mut Client, ctr: u64, ring: u64, tallies: &[Tally]) -> Verdict {
+    let counter = cli.read("read counter", |c| c.counter_get(ctr, false));
+    let mut items: HashMap<u64, Vec<u8>> = HashMap::new();
+    let mut from = 0;
+    loop {
+        let resp = cli.read("read ring", |c| c.ring_fetch(ring, "audit", from, 0, 0, 0));
+        items.extend(resp.items.into_iter().map(|it| (it.seq, it.payload)));
+        if resp.next_seq >= resp.tail_seq {
+            break;
+        }
+        from = resp.next_seq;
+    }
+
+    let counter_acked: i64 = tallies.iter().map(|t| t.counter_acked).sum();
+    let counter_unknown: i64 = tallies.iter().map(|t| t.counter_unknown).sum();
+    let ring_acked: Vec<&(u64, Vec<u8>)> = tallies.iter().flat_map(|t| &t.ring_acked).collect();
+    let sent: HashSet<&Vec<u8>> = ring_acked
+        .iter()
+        .map(|(_, p)| p)
+        .chain(tallies.iter().flat_map(|t| &t.ring_unknown))
+        .collect();
+    let ring_lost = ring_acked
+        .iter()
+        .filter(|(seq, p)| items.get(seq) != Some(p))
+        .count() as i64;
+    let mut seen = HashSet::new();
+    let ring_dup = items
+        .values()
+        .filter(|p| !seen.insert(*p) || !sent.contains(p))
+        .count() as i64;
+    Verdict {
+        counter,
+        counter_acked,
+        ring_items: items.len(),
+        ring_acked: ring_acked.len(),
+        unknown: tallies.iter().map(|t| t.unknown.len()).sum(),
+        lost: (counter_acked - counter).max(0) + ring_lost,
+        duplicated: (counter - counter_acked - counter_unknown).max(0) + ring_dup,
+    }
+}
+
+// --- single node ---
+
+struct Single {
+    dir: TempDir,
+    runs: u32,
+    durability: &'static str,
+}
+
+impl Single {
+    fn new(label: &str, durability: &'static str) -> Self {
+        Self {
+            dir: TempDir::new(label),
+            runs: 0,
+            durability,
+        }
+    }
+
+    fn start(&mut self, extra: &[&str]) -> (Proc, Vec<String>) {
+        self.runs += 1;
+        let addr_file = self.dir.0.join(format!("addr-{}", self.runs));
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_rvisor-infra-data"));
+        cmd.arg("--state-dir")
+            .arg(self.dir.0.join("state"))
+            .args(["--durability", self.durability])
+            .arg("--addr-file")
+            .arg(&addr_file)
+            .args(extra);
+        let mut proc = Proc::spawn(cmd, self.dir.0.join(format!("stderr-{}", self.runs)));
+        let addr = published_addr(&mut proc, &addr_file)
+            .unwrap_or_else(|| panic!("server exited at startup: {}", proc.stderr()));
+        (proc, vec![addr])
+    }
+}
+
+fn named(kind: ObjectKind, name: &str) -> CreateOrOpenReq {
+    CreateOrOpenReq::named(kind, "app", name)
+}
+
+fn read_frame_header(stream: &mut TcpStream) -> RawFrameHeader {
+    let mut hdr = [0u8; FRAME_HEADER_LEN];
+    stream.read_exact(&mut hdr).expect("read frame header");
+    RawFrameHeader::decode(&hdr)
+}
+
+/// SIGTERM under load: exit 0, no unknown outcome, and after a restart on the same state
+/// directory every acknowledged write is there exactly once. The writes carry `FLAG_DURABLE`:
+/// without it (and without `durable_default`) a single node never logs a write at all, so no
+/// restart keeps it. In `buffered` mode the acknowledgement does not wait for the disk either.
+fn single_node_sigterm_under_load(durability: &'static str) {
+    let mut node = Single::new(durability, durability);
+    let (mut proc, addrs) = node.start(&[]);
+    let mut admin = Client::new(&addrs, 0);
+    let ctr = admin.must("counter", |c| {
+        c.create_or_open(&named(ObjectKind::Counter, "hits"))
+    });
+    let ring = admin.must("ring", |c| {
+        c.create_or_open(&named(ObjectKind::Ring, "events"))
+    });
+    let quiet = admin.must("ring", |c| {
+        c.create_or_open(&named(ObjectKind::Ring, "quiet"))
+    });
+
+    // Parked in a long-poll, idle after one request, and stuck half-way through a header.
+    let parked = {
+        let addr = addrs[0].clone();
+        let quiet = quiet.object_id;
+        thread::spawn(move || {
+            let mut c = DataClient::connect_str(&addr).expect("connect long-poll client");
+            c.ring_fetch(quiet, "parked", 0, 0, 0, 60_000)
+                .map(|r| r.items.len())
+        })
+    };
+    let mut idle = DataClient::connect_str(&addrs[0]).expect("connect idle client");
+    idle.ping(1).expect("ping");
+    let mut half = TcpStream::connect(&addrs[0]).expect("connect half-frame client");
+    half.write_all(b"RVDT\x01\x00")
+        .expect("write half a header");
+
+    let load = Load::start(&addrs, 0, ctr.object_id, ring.object_id);
+    load.wait_acked(400, "load before SIGTERM");
+    let sent = Instant::now();
+    proc.signal("-TERM");
+    let status = proc
+        .wait_exit(Duration::from_secs(10))
+        .unwrap_or_else(|| panic!("no exit after SIGTERM: {}", proc.stderr()));
+    let exit = sent.elapsed();
+    let tallies = load.finish();
+    assert_eq!(status.code(), Some(0), "stderr: {}", proc.stderr());
+
+    let unknown: Vec<&str> = tallies
+        .iter()
+        .flat_map(|t| t.unknown.iter().map(|u| u.err.as_str()))
+        .collect();
+    assert!(unknown.is_empty(), "unknown outcomes: {unknown:?}");
+    assert!(
+        tallies.iter().all(|t| t.draining > 0),
+        "every writer is told Draining"
+    );
+    match parked.join().expect("long-poll client") {
+        Ok(0) | Err(DataError::Draining(_)) => {}
+        other => panic!("parked long-poll: {other:?}"),
+    }
+    // The idle connection was closed, yet its next request reads the shutdown notice.
+    assert!(matches!(
+        idle.counter_add(ctr.object_id, 1, true),
+        Err(DataError::Draining(_))
+    ));
+    let notice = read_frame_header(&mut half);
+    assert_eq!(
+        (notice.status, notice.stream_id, notice.opcode),
+        (StatusCode::Draining as u16, 0, Opcode::Ping as u16)
+    );
+
+    let acked: u64 = tallies.iter().map(|t| t.acks.len() as u64).sum();
+    eprintln!("single {durability}: acked={acked} exit_ms={:.1}", ms(exit));
+    if durability == "memory" {
+        return;
+    }
+    let (_proc, addrs) = node.start(&[]);
+    let mut cli = Client::new(&addrs, 0);
+    let v = audit(&mut cli, ctr.object_id, ring.object_id, &tallies);
+    assert_eq!((v.lost, v.duplicated), (0, 0));
+    assert_eq!(v.counter, v.counter_acked);
+    assert_eq!(v.ring_items, v.ring_acked);
+}
+
+#[test]
+fn sigterm_single_node_memory() {
+    single_node_sigterm_under_load("memory");
+}
+
+#[test]
+fn sigterm_single_node_buffered() {
+    single_node_sigterm_under_load("buffered");
+}
+
+#[test]
+fn sigterm_single_node_fdatasync() {
+    single_node_sigterm_under_load("fdatasync");
+}
+
+#[test]
+fn sigint_stops_cleanly_too() {
+    let mut node = Single::new("sigint", "buffered");
+    let (mut proc, addrs) = node.start(&[]);
+    let mut cli = Client::new(&addrs, 0);
+    let ctr = cli.must("counter", |c| {
+        c.create_or_open(&named(ObjectKind::Counter, "hits"))
+    });
+    cli.must("add", |c| c.counter_add(ctr.object_id, 5, true));
+    proc.signal("-INT");
+    let status = proc
+        .wait_exit(Duration::from_secs(10))
+        .expect("exit after SIGINT");
+    assert_eq!(status.code(), Some(0), "stderr: {}", proc.stderr());
+    let (_proc, addrs) = node.start(&[]);
+    let mut cli = Client::new(&addrs, 0);
+    assert_eq!(cli.read("get", |c| c.counter_get(ctr.object_id, false)), 5);
+}
+
+/// A client that asks for far more than it reads leaves its connection thread blocked in
+/// `write`, which no drain can finish.
+fn stuck_client(addr: &str, cli: &mut Client) -> DataClient {
+    let dict = cli.must("dict", |c| {
+        c.create_or_open(&named(ObjectKind::Dict, "big"))
+    });
+    let value = vec![7u8; 1 << 20];
+    cli.must("put", |c| {
+        c.dict_put(dict.object_id, &[(b"k", &value)], false)
+    });
+    let mut stuck = DataClient::connect_str(addr).expect("connect stuck client");
+    let mut req = Vec::new();
+    req.extend_from_slice(&dict.object_id.to_le_bytes());
+    req.extend_from_slice(&1u32.to_le_bytes());
+    req.extend_from_slice(&1u32.to_le_bytes());
+    req.push(b'k');
+    for _ in 0..256 {
+        stuck
+            .send_pipelined(Opcode::DictGet, 0, &req)
+            .expect("queue DictGet");
+    }
+    stuck.flush().expect("send DictGets");
+    // Let the server fill both socket buffers.
+    thread::sleep(Duration::from_millis(300));
+    stuck
+}
+
+/// The deadline: a stuck client cannot hold the process, and what was acknowledged before the
+/// deadline is flushed even though the stop is not clean.
+#[test]
+fn sigterm_deadline_bounds_the_exit_and_still_flushes() {
+    let mut node = Single::new("deadline", "buffered");
+    let (mut proc, addrs) = node.start(&["--shutdown-timeout-ms", "400"]);
+    let mut cli = Client::new(&addrs, 0);
+    let ctr = cli.must("counter", |c| {
+        c.create_or_open(&named(ObjectKind::Counter, "hits"))
+    });
+    for _ in 0..100 {
+        cli.must("add", |c| c.counter_add(ctr.object_id, 1, true));
+    }
+    let _stuck = stuck_client(&addrs[0], &mut cli);
+
+    let sent = Instant::now();
+    proc.signal("-TERM");
+    let status = proc
+        .wait_exit(Duration::from_secs(10))
+        .unwrap_or_else(|| panic!("no exit at the deadline: {}", proc.stderr()));
+    let exit = sent.elapsed();
+    eprintln!("deadline: exit_ms={:.1}", ms(exit));
+    assert_eq!(status.code(), Some(1), "stderr: {}", proc.stderr());
+    assert!(
+        exit >= Duration::from_millis(400),
+        "exited before the deadline"
+    );
+    // 400 ms of drain plus the 1 s the final flush is allowed.
+    assert!(
+        exit < Duration::from_millis(1_400 + 600),
+        "exit took {exit:?}"
+    );
+    assert!(proc.stderr().contains("shutdown was not clean"));
+
+    let (_proc, addrs) = node.start(&[]);
+    let mut cli = Client::new(&addrs, 0);
+    assert_eq!(
+        cli.read("get", |c| c.counter_get(ctr.object_id, false)),
+        100
+    );
+}
+
+#[test]
+fn second_sigterm_exits_at_once() {
+    let mut node = Single::new("twice", "memory");
+    let (mut proc, addrs) = node.start(&["--shutdown-timeout-ms", "60000"]);
+    let mut cli = Client::new(&addrs, 0);
+    let _stuck = stuck_client(&addrs[0], &mut cli);
+
+    proc.signal("-TERM");
+    assert!(
+        proc.wait_exit(Duration::from_millis(500)).is_none(),
+        "the drain should be waiting on the stuck client"
+    );
+    proc.signal("-TERM");
+    let status = proc
+        .wait_exit(Duration::from_secs(5))
+        .unwrap_or_else(|| panic!("no exit after the second SIGTERM: {}", proc.stderr()));
+    assert_eq!(status.code(), Some(1));
+}
+
+// --- three-process Raft cluster ---
+
+struct Member {
+    id: u64,
+    proc: Proc,
+    client: String,
+    raft: String,
+    starts: u32,
+}
+
+/// Three `rvisor-infra-data --node-id` processes. They start on ephemeral ports and find each
+/// other through addr files; a restarted member has to come back on the addresses its peers
+/// hold, so it binds the two ports it was given the first time.
+struct Cluster {
+    dir: TempDir,
+    members: Vec<Member>,
+}
+
+impl Cluster {
+    fn start(label: &str) -> Self {
+        let dir = TempDir::new(label);
+        let file = |id: u64, kind: &str| dir.0.join(format!("node-{id}.{kind}"));
+        let ids = [1u64, 2, 3];
+        let mut procs: Vec<Proc> = ids
+            .iter()
+            .map(|&id| {
+                let mut cmd = Self::base_cmd(&dir, id);
+                cmd.arg("--addr-file")
+                    .arg(file(id, "addr"))
+                    .arg("--raft-addr-file")
+                    .arg(file(id, "raft"));
+                for peer in ids.iter().filter(|&&p| p != id) {
+                    cmd.arg("--raft-peer").arg(format!(
+                        "{peer}=@{},@{}",
+                        file(*peer, "raft").display(),
+                        file(*peer, "addr").display()
+                    ));
+                }
+                Proc::spawn(cmd, file(id, "stderr-1"))
+            })
+            .collect();
+        let members = ids
+            .iter()
+            .zip(procs.drain(..))
+            .map(|(&id, mut proc)| {
+                let mut addr = |kind: &str| {
+                    published_addr(&mut proc, &file(id, kind))
+                        .unwrap_or_else(|| panic!("node {id} exited: {}", proc.stderr()))
+                };
+                let (client, raft) = (addr("addr"), addr("raft"));
+                Member {
+                    id,
+                    proc,
+                    client,
+                    raft,
+                    starts: 1,
+                }
+            })
+            .collect();
+        Self { dir, members }
+    }
+
+    fn base_cmd(dir: &TempDir, id: u64) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_rvisor-infra-data"));
+        cmd.arg("--node-id")
+            .arg(id.to_string())
+            .arg("--state-dir")
+            .arg(dir.0.join(format!("state-{id}")))
+            .args(["--durability", "fdatasync", "--region", "us-east"]);
+        cmd
+    }
+
+    fn addrs(&self) -> Vec<String> {
+        self.members.iter().map(|m| m.client.clone()).collect()
+    }
+
+    /// Start member `idx` again on its state directory and its two addresses. Another process
+    /// on this host may hold one of the ports for a moment, so a failed bind is tried again.
+    fn restart(&mut self, idx: usize) {
+        for _ in 0..50 {
+            let m = &self.members[idx];
+            let starts = m.starts + 1;
+            let addr_file = self.dir.0.join(format!("node-{}.addr-{starts}", m.id));
+            let mut cmd = Self::base_cmd(&self.dir, m.id);
+            cmd.args(["--listen", &m.client, "--raft-listen", &m.raft])
+                .arg("--addr-file")
+                .arg(&addr_file);
+            for peer in self.members.iter().filter(|p| p.id != m.id) {
+                cmd.arg("--raft-peer")
+                    .arg(format!("{}={},{}", peer.id, peer.raft, peer.client));
+            }
+            let stderr = self.dir.0.join(format!("node-{}.stderr-{starts}", m.id));
+            let mut proc = Proc::spawn(cmd, stderr);
+            let up = published_addr(&mut proc, &addr_file).is_some();
+            let m = &mut self.members[idx];
+            m.starts = starts;
+            if up {
+                m.proc = proc;
+                return;
+            }
+            let err = proc.stderr();
+            assert!(
+                err.contains("failed to bind"),
+                "node {} restart: {err}",
+                m.id
+            );
+            thread::sleep(Duration::from_millis(100));
+        }
+        panic!(
+            "node {} could not bind its addresses again",
+            self.members[idx].id
+        );
+    }
+
+    fn stderr(&self) -> String {
+        self.members
+            .iter()
+            .map(|m| format!("--- node {} ---\n{}", m.id, m.proc.stderr()))
+            .collect()
+    }
+}
+
+/// The leader as a linearizable read finds it. It can move again at any time.
+fn find_leader(cli: &mut Client, ctr: u64) -> usize {
+    cli.read("find the leader", |c| c.counter_get(ctr, false));
+    cli.target
+}
+
+/// Every member gets SIGTERM and is started again, the leader first, while four clients write.
+/// Nothing acknowledged is lost, nothing is applied twice, no request sent to a member that was
+/// shutting down ends with an unknown outcome, and a session opened before the restarts keeps
+/// its ephemeral object.
+#[test]
+fn raft_rolling_restart_under_load_loses_nothing() {
+    let mut cluster = Cluster::start("rolling");
+    let addrs = cluster.addrs();
+    let mut admin = Client::new(&addrs, 0);
+    let ctr = admin
+        .must("counter", |c| {
+            c.create_or_open(&named(ObjectKind::Counter, "hits"))
+        })
+        .object_id;
+    let ring = admin
+        .must("ring", |c| {
+            c.create_or_open(&named(ObjectKind::Ring, "events"))
+        })
+        .object_id;
+    let (session, _) = admin.must("session", |c| c.open_session(120_000, "rolling"));
+    let ephemeral = admin
+        .must("ephemeral counter", |c| {
+            c.create_or_open(&CreateOrOpenReq::ephemeral(
+                ObjectKind::Counter,
+                "app",
+                session,
+            ))
+        })
+        .object_id;
+    admin.must("write ephemeral", |c| c.counter_add(ephemeral, 7, true));
+
+    let load = Load::start(&addrs, admin.target, ctr, ring);
+    load.wait_acked(100, "load before the first restart");
+
+    // (member, SIGTERM sent, member serving again)
+    let mut windows: Vec<(usize, Instant, Instant)> = Vec::new();
+    let leader = find_leader(&mut admin, ctr);
+    let order = [leader, (leader + 1) % 3, (leader + 2) % 3];
+    for idx in order {
+        let was_leader = find_leader(&mut admin, ctr) == idx;
+        let m = &mut cluster.members[idx];
+        let sent = Instant::now();
+        m.proc.signal("-TERM");
+        let status = m.proc.wait_exit(Duration::from_secs(10));
+        let exit = sent.elapsed();
+        let code = status.and_then(|s| s.code());
+        assert_eq!(code, Some(0), "node {}: {}", m.id, m.proc.stderr());
+        let id = m.id;
+        cluster.restart(idx);
+
+        // The member is back once it has applied everything acknowledged before it returned.
+        let floor = admin.read("read counter", |c| c.counter_get(ctr, false));
+        wait_for("restarted member catches up", RETRY_FOR, || {
+            let mut c = DataClient::connect_str(&addrs[idx]).ok()?;
+            (c.counter_get(ctr, true).ok()? >= floor).then_some(())
+        });
+        windows.push((idx, sent, Instant::now()));
+        eprintln!(
+            "rolling: node={id} was_leader={was_leader} exit_ms={:.1} back_ms={:.1}",
+            ms(exit),
+            ms(sent.elapsed())
+        );
+        load.wait_acked(load.acked() + 100, "load after a restart");
+    }
+
+    let tallies = load.finish();
+    let v = audit(&mut admin, ctr, ring, &tallies);
+    let draining: u64 = tallies.iter().map(|t| t.draining).sum();
+    let redirects: u64 = tallies.iter().map(|t| t.redirects).sum();
+    let unknown: Vec<&Unknown> = tallies.iter().flat_map(|t| &t.unknown).collect();
+    let from_shutdown: Vec<String> = unknown
+        .iter()
+        .filter(|u| {
+            windows
+                .iter()
+                .any(|&(idx, from, to)| u.node == idx && from <= u.at && u.at <= to)
+        })
+        .map(|u| format!("node {}: {}", cluster.members[u.node].id, u.err))
+        .collect();
+    eprintln!(
+        "rolling: counter={} acked={} ring_items={} ring_acked={} unknown={} unknown_from_shutdown={} \
+         draining={draining} redirects={redirects} lost={} duplicated={}",
+        v.counter,
+        v.counter_acked,
+        v.ring_items,
+        v.ring_acked,
+        v.unknown,
+        from_shutdown.len(),
+        v.lost,
+        v.duplicated
+    );
+    for u in &unknown {
+        eprintln!(
+            "rolling: unknown on node {}: {}",
+            cluster.members[u.node].id, u.err
+        );
+    }
+    assert_eq!((v.lost, v.duplicated), (0, 0), "{}", cluster.stderr());
+    assert!(from_shutdown.is_empty(), "{from_shutdown:?}");
+    assert!(draining > 0, "no client was told Draining by the leader");
+    if v.unknown == 0 {
+        assert_eq!(v.counter, v.counter_acked);
+        assert_eq!(v.ring_items, v.ring_acked);
+    }
+
+    admin.read("heartbeat", |c| c.heartbeat_session(session, 0));
+    assert_eq!(
+        admin.read("read ephemeral", |c| c.counter_get(ephemeral, false)),
+        7
+    );
+}
+
+// --- benchmark: leader SIGTERM against leader SIGKILL ---
+
+struct GapRow {
+    gap_ms: f64,
+    failover_ms: f64,
+    unknown: usize,
+}
+
+/// A fresh cluster, four durable writers, one signal to the leader. `gap_ms` is the silence
+/// that ends at the first write acknowledged by another member: no client had a write
+/// acknowledged for that long.
+fn leader_gap_trial(trial: usize, sigterm: bool) -> GapRow {
+    let name = if sigterm { "TERM" } else { "KILL" };
+    let mut cluster = Cluster::start(&format!("gap-{name}-{trial}"));
+    let addrs = cluster.addrs();
+    let mut admin = Client::new(&addrs, 0);
+    let ctr = admin
+        .must("counter", |c| {
+            c.create_or_open(&named(ObjectKind::Counter, "hits"))
+        })
+        .object_id;
+    let mut ring_req = named(ObjectKind::Ring, "events");
+    ring_req.capacity = 1 << 22;
+    ring_req.max_bytes = 1 << 30;
+    let ring = admin
+        .must("ring", |c| c.create_or_open(&ring_req))
+        .object_id;
+
+    let load = Load::start(&addrs, admin.target, ctr, ring);
+    load.wait_acked(1, "first write");
+    thread::sleep(Duration::from_secs(1));
+    let leader = find_leader(&mut admin, ctr);
+    let m = &mut cluster.members[leader];
+    let sent = Instant::now();
+    let (exit_ms, code) = if sigterm {
+        m.proc.signal("-TERM");
+        let status = m.proc.wait_exit(Duration::from_secs(10));
+        (ms(sent.elapsed()), status.and_then(|s| s.code()))
+    } else {
+        m.proc.kill();
+        (ms(sent.elapsed()), None)
+    };
+    load.wait_acked(load.acked() + WRITERS as u64, "writes after the signal");
+    thread::sleep(Duration::from_secs(1));
+    let tallies = load.finish();
+    let v = audit(&mut admin, ctr, ring, &tallies);
+
+    let mut acks: Vec<&Ack> = tallies.iter().flat_map(|t| &t.acks).collect();
+    acks.sort_by_key(|a| a.at);
+    let first_other = acks
+        .iter()
+        .position(|a| a.at >= sent && a.node != leader)
+        .expect("a write acknowledged by another member after the signal");
+    let failover_ms = ms(acks[first_other].at - sent);
+    let gap_ms = ms(acks[first_other].at - acks[first_other.saturating_sub(1)].at);
+    let last_old_ms = acks
+        .iter()
+        .rfind(|a| a.node == leader)
+        .map_or(f64::NAN, |a| {
+            if a.at >= sent {
+                ms(a.at - sent)
+            } else {
+                -ms(sent - a.at)
+            }
+        });
+    println!(
+        "[trial={trial}] signal={name} leader=node-{} exit_ms={exit_ms:.1} exit_code={code:?} \
+         last_old_leader_ack_ms={last_old_ms:.1} failover_ms={failover_ms:.1} gap_ms={gap_ms:.1} \
+         acked={} unknown={} draining={} redirects={} lost={} duplicated={}",
+        cluster.members[leader].id,
+        acks.len(),
+        v.unknown,
+        tallies.iter().map(|t| t.draining).sum::<u64>(),
+        tallies.iter().map(|t| t.redirects).sum::<u64>(),
+        v.lost,
+        v.duplicated,
+    );
+    for u in tallies.iter().flat_map(|t| &t.unknown) {
+        println!("[trial={trial}] signal={name} unknown: {}", u.err);
+    }
+    assert_eq!((v.lost, v.duplicated), (0, 0), "{}", cluster.stderr());
+    GapRow {
+        gap_ms,
+        failover_ms,
+        unknown: v.unknown,
+    }
+}
+
+#[test]
+#[ignore = "benchmark: cargo test --release -p rvisor-infra-data --test shutdown -- --ignored --nocapture --test-threads=1"]
+fn bench_leader_sigterm_vs_sigkill_gap() {
+    let trials: usize = std::env::var("RVISOR_DATA_SHUTDOWN_TRIALS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(3);
+    let mut rows: [Vec<GapRow>; 2] = [Vec::new(), Vec::new()];
+    for trial in 1..=trials {
+        // Alternate which signal goes first so neither always runs on the quieter host.
+        for sigterm in [trial % 2 == 1, trial % 2 == 0] {
+            rows[usize::from(sigterm)].push(leader_gap_trial(trial, sigterm));
+        }
+    }
+    let span = |rows: &[GapRow], f: fn(&GapRow) -> f64| {
+        let (lo, hi) = rows
+            .iter()
+            .map(f)
+            .fold((f64::MAX, f64::MIN), |(lo, hi), x| (lo.min(x), hi.max(x)));
+        format!("{lo:.1}-{hi:.1}")
+    };
+    println!("--- leader stop, {WRITERS} durable writers, {trials} trials each (min-max) ---");
+    println!("| signal | gap_ms | failover_ms | unknown outcomes |");
+    println!("|---|---|---|---|");
+    for (name, rows) in [("SIGTERM", &rows[1]), ("SIGKILL", &rows[0])] {
+        println!(
+            "| {name} | {} | {} | {} |",
+            span(rows, |r| r.gap_ms),
+            span(rows, |r| r.failover_ms),
+            span(rows, |r| r.unknown as f64),
+        );
+    }
+}

@@ -10,6 +10,9 @@ use std::net::{SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+#[cfg(unix)]
+use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -24,6 +27,10 @@ use rvisor_infra_log::raft::{
 };
 
 const PEER_ADDR_FILE_WAIT: Duration = Duration::from_secs(60);
+const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(3_000);
+/// Past the shutdown timeout, the final WAL flush gets this long before the process is cut off.
+#[cfg(unix)]
+const SHUTDOWN_HARD_SLACK: Duration = Duration::from_secs(1);
 
 struct RaftPeer {
     id: NodeId,
@@ -50,6 +57,7 @@ struct CliArgs {
     remote_regions: HashMap<String, String>,
     blob_spill_threshold: usize,
     max_connections: usize,
+    shutdown_timeout: Duration,
 }
 
 fn usage() -> &'static str {
@@ -66,6 +74,7 @@ fn usage() -> &'static str {
        --remote-region <name=addr>      Remote regional leader endpoint (repeatable)\n\
        --blob-spill-threshold <bytes>   Large-value blob spill threshold in bytes (default: 65536)\n\
        --max-connections <count>        Maximum concurrent client connections (default: 1024)\n\
+       --shutdown-timeout-ms <ms>       How long SIGTERM/SIGINT waits for connections to drain (default: 3000)\n\
        -h, --help                       Print this help message and exit\n\n\
      Raft replication (one regional group; every member lists every other member):\n\
        --node-id <u64>                  This node's Raft ID (>= 1); enables Raft mode\n\
@@ -76,7 +85,14 @@ fn usage() -> &'static str {
      earlier run (use a fresh directory per launch). Only the Raft address is needed to start.\n\
      In Raft mode every write is proposed to Raft whatever FLAG_DURABLE says, leader reads pay a\n\
      ReadIndex round unless FLAG_STALE_OK, and a follower answers writes and non-stale reads with\n\
-     NotLeader carrying the leader's client address (empty while no leader is known).\n"
+     NotLeader carrying the leader's client address (empty while no leader is known).\n\n\
+     Shutdown: SIGTERM or SIGINT drains and exits 0. New requests are refused with Draining (not\n\
+     applied; retry on another member), requests already running are answered, a Raft member\n\
+     then stops its Raft node (a leader's group elects a successor after its election timeout),\n\
+     each connection gets a stream-0 Draining frame and is closed, and the WAL is flushed and\n\
+     synced in every durability mode. If connections are still open after --shutdown-timeout-ms\n\
+     the WAL is flushed anyway and the exit status is 1; one second later, or on a second\n\
+     signal, the process exits 1 at once.\n"
 }
 
 fn parse_raft_peer(spec: &str) -> Result<RaftPeer, String> {
@@ -112,6 +128,7 @@ fn parse_args(args: &[String]) -> Result<Option<CliArgs>, String> {
     let mut remote_regions = HashMap::new();
     let mut blob_spill_threshold = DEFAULT_BLOB_SPILL_THRESHOLD;
     let mut max_connections = DEFAULT_MAX_CONNECTIONS;
+    let mut shutdown_timeout = DEFAULT_SHUTDOWN_TIMEOUT;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -202,6 +219,13 @@ fn parse_args(args: &[String]) -> Result<Option<CliArgs>, String> {
                     return Err("--max-connections must be >= 1".into());
                 }
             }
+            "--shutdown-timeout-ms" => {
+                let v = next_val()?;
+                shutdown_timeout = v
+                    .parse::<u64>()
+                    .map(Duration::from_millis)
+                    .map_err(|_| format!("invalid --shutdown-timeout-ms `{v}`"))?;
+            }
             other => {
                 return Err(format!(
                     "unknown argument `{other}`\n\n{}",
@@ -267,6 +291,7 @@ fn parse_args(args: &[String]) -> Result<Option<CliArgs>, String> {
         remote_regions,
         blob_spill_threshold,
         max_connections,
+        shutdown_timeout,
     }))
 }
 
@@ -338,6 +363,28 @@ fn start_raft(
     Ok(Arc::new(RaftDataLog::from_node(Arc::new(node))))
 }
 
+/// First SIGTERM or SIGINT sets `stop`; a second one finds it set and exits at once. A watchdog
+/// exits once `limit` has passed since the first, whatever the drain is stuck on.
+#[cfg(unix)]
+fn stop_on_signals(stop: &Arc<AtomicBool>, limit: Duration) -> Result<(), String> {
+    use signal_hook::consts::{SIGINT, SIGTERM};
+    for sig in [SIGTERM, SIGINT] {
+        signal_hook::flag::register_conditional_shutdown(sig, 1, Arc::clone(stop))
+            .and_then(|_| signal_hook::flag::register(sig, Arc::clone(stop)))
+            .map_err(|e| format!("failed to install the handler for signal {sig}: {e}"))?;
+    }
+    let stop = Arc::clone(stop);
+    thread::spawn(move || {
+        while !stop.load(Ordering::Relaxed) {
+            thread::sleep(Duration::from_millis(100));
+        }
+        thread::sleep(limit);
+        eprintln!("rvisor-infra-data: shutdown still running after {limit:?}, exiting");
+        process::exit(1);
+    });
+    Ok(())
+}
+
 fn run() -> Result<(), String> {
     let raw_args: Vec<String> = env::args().skip(1).collect();
     let Some(cli) = parse_args(&raw_args)? else {
@@ -392,15 +439,25 @@ fn run() -> Result<(), String> {
     };
 
     let service = Arc::new(
-        DataService::open(cfg, log, blob_store, Arc::new(SystemClock::new()))
-            .map_err(|e| format!("failed to initialize data service: {e}"))?,
+        DataService::open(
+            cfg,
+            Arc::clone(&log),
+            blob_store,
+            Arc::new(SystemClock::new()),
+        )
+        .map_err(|e| format!("failed to initialize data service: {e}"))?,
     );
 
     let endpoint = ListenEndpoint::parse(&cli.listen)
         .map_err(|e| format!("invalid --listen endpoint: {e}"))?;
-    let server = DataServer::bind(endpoint, service)
+    let mut server = DataServer::bind(endpoint, service)
         .map_err(|e| format!("failed to bind listener: {e}"))?
-        .with_max_connections(cli.max_connections);
+        .with_max_connections(cli.max_connections)
+        .with_shutdown_timeout(cli.shutdown_timeout);
+    if let Some(raft_log) = &raft_log {
+        let raft_log = Arc::clone(raft_log);
+        server = server.on_writes_stopped(move || raft_log.shutdown());
+    }
 
     if let Some(ref addr_file) = cli.addr_file {
         server
@@ -429,9 +486,18 @@ fn run() -> Result<(), String> {
     println!("RVISOR_DATA_URL={bound}");
     let _ = io::stdout().flush();
 
-    server
-        .serve_forever()
-        .map_err(|e| format!("data server exited with error: {e}"))
+    // Until here a signal kills the process as before: nothing has been acknowledged yet.
+    let stop = Arc::new(AtomicBool::new(false));
+    #[cfg(unix)]
+    stop_on_signals(&stop, cli.shutdown_timeout + SHUTDOWN_HARD_SLACK)?;
+
+    let served = server.serve_until(stop);
+    if let Some(raft_log) = &raft_log {
+        raft_log.shutdown();
+    }
+    let flushed = log.flush();
+    served.map_err(|e| format!("shutdown was not clean: {e}"))?;
+    flushed.map_err(|e| format!("failed to flush the WAL at shutdown: {e}"))
 }
 
 fn main() {
