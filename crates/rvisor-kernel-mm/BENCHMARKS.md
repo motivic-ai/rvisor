@@ -336,137 +336,286 @@ Reopen conditions are under "Snapshot Capture Cost".
 
 ## Snapshot Capture Cost (follow-up to #280)
 
-Same machine and toolchain as above, commit `8a9b294` (branch `kernel-mm-fault-followup` on
+Same machine and toolchain as above, commit `0e54c45` (branch `kernel-mm-fault-followup` on
 `main` at `ac7dc1a`), `bench` profile for `fault_path`, `release` for `snapshot_runsc_bench`.
-1-minute load average 15–33 during the runs.
+1-minute load average 15–20 during the runs.
 
 The sparse pass of `fault_path` now runs a real Full capture (`SnapshotEngine::capture_snapshot`
 into a `MemoryStore`) after the guest touches 64 pages spread over 16 MiB, and reports the
 capture's wall time, `dirty_pages_scanned`, `zero_pages_folded`, and the host memory committed
 in this process's memfds (`st_blocks`, one count per inode) before and after the capture. It
-does this twice per window, with `CaptureOptions::discard_zero_pages` off and on. A Delta taken
-after an empty base scans the same pages, since every installed writable page is dirty.
+does this twice per window in the same invocation, with `CaptureOptions::discard_zero_pages`
+off and then on. A Delta taken after an empty base scans the same pages, since every installed
+writable page is dirty.
 
-`discard_zero_pages` (new, default on) returns each zero-folded frozen extent page to the host
-after reading it (`ExtentPool::discard_zero_pages` -> `Host::discard_pages`, which is
-`FALLOC_FL_PUNCH_HOLE` on the memfd), coalesced into runs. The frozen hold makes every writer
-copy-on-write until commit ends, so a punched page keeps its content (zero).
+`discard_zero_pages` (new, default on) returns zero-folded pages of **private anonymous VMAs**
+to the host after reading them (`ExtentPool::discard_zero_pages` -> `Host::discard_pages`,
+`FALLOC_FL_PUNCH_HOLE` on the memfd), coalesced into runs. Those pages are immutable until
+commit ends: the frozen hold makes them shared, and every writer to an anonymous page breaks
+copy-on-write once it is shared. That is not true of every frozen page. A clean `MAP_PRIVATE`
+file page captured through the address space is the `FileContent`'s own cached extent, and
+`MmManager::write_file` writes it in place while a private mapper exists (the warden passes no
+`file_contents` to capture, so nothing marks it copy-on-write). Discarding such a page after a
+racing `pwrite` wipes the live write, so file-backed and shared pages are never discarded
+(`FrozenPageRun::discardable`; regression test
+`live_pwrite_to_clean_private_file_page_survives_capture`). Fault-around pages are always
+anonymous, so the restriction costs this measurement nothing.
 
 ```sh
 for i in 1 2 3; do cargo bench -p rvisor-kernel-mm --bench fault_path; done
-# interleaved 5x, discard off then on (pairs 4-5 ran on first):
-RVISOR_BENCH_KEEP_ZERO_PAGES=1 cargo test --release -p rvisor-warden --test snapshot_runsc_bench -- --ignored --nocapture --test-threads=1
-cargo test --release -p rvisor-warden --test snapshot_runsc_bench -- --ignored --nocapture --test-threads=1
+# then 5 pairs, each pair one invocation with discard off followed by one with it on:
+for i in 1 2 3 4 5; do
+  RVISOR_BENCH_KEEP_ZERO_PAGES=1 cargo test --release -p rvisor-warden --test snapshot_runsc_bench -- --ignored --nocapture --test-threads=1
+  cargo test --release -p rvisor-warden --test snapshot_runsc_bench -- --ignored --nocapture --test-threads=1
+done
 ```
 
-### Raw output (`fault_path`, systrap rows; 3 runs)
+### Raw output (`fault_path`, 3 runs, all platforms; KVM is nested)
 
 ```text
-=== fault_path run 1 12:56:03 loadavg: 29.18 19.51 18.49
-systrap     fault_around=   1/1    touch= 29.134 us/page (min  13.241, max 165.277) | mmap+touch= 29.136 us/page | handle_fault= 16.354 us/fault | faults=1024
-systrap     fault_around=  16/16   touch= 14.887 us/page (min  10.162, max  18.667) | mmap+touch= 14.887 us/page | handle_fault= 81.445 us/fault | faults=64
-systrap     fault_around=  64/64   touch=  5.843 us/page (min   5.027, max   6.555) | mmap+touch=  5.844 us/page | handle_fault= 70.569 us/fault | faults=16
-systrap     fault_around=  16/512  touch=  4.281 us/page (min   3.838, max   7.527) | mmap+touch=  4.281 us/page | handle_fault= 77.699 us/fault | faults=7
-systrap     fault_around=1024/1024 touch=  3.218 us/page (min   2.288, max   3.567) | mmap+touch=  3.219 us/page | handle_fault=151.997 us/fault | faults=1
+=== fault_path run 1 13:25:43 loadavg: 18.95 26.86 25.38
+systrap     bare Platform::map 1 page =   4.862 us | pool alloc+extent_run+mark_dirty 1 page =   0.446 us
+systrap     fault_around=   1/1    touch= 10.800 us/page (min  10.480, max  11.567) | mmap+touch= 10.801 us/page | handle_fault=  6.007 us/fault | faults=1024
+systrap     fault_around=  16/16   touch=  3.434 us/page (min   2.895, max   4.329) | mmap+touch=  3.435 us/page | handle_fault= 12.041 us/fault | faults=64
+systrap     fault_around=  64/64   touch=  4.155 us/page (min   3.882, max   4.417) | mmap+touch=  4.156 us/page | handle_fault= 56.310 us/fault | faults=16
+systrap     fault_around=  16/512  touch=  2.768 us/page (min   2.601, max   3.027) | mmap+touch=  2.769 us/page | handle_fault= 49.485 us/fault | faults=7
+systrap     fault_around=1024/1024 touch=  2.229 us/page (min   2.167, max   2.674) | mmap+touch=  2.229 us/page | handle_fault= 61.797 us/fault | faults=1
 systrap     fault_around=   1/1    sparse 64 touched / 4096 pages: faults=64 backed_frames=66 stub_rss=296 KiB warden_rss_shmem_delta=0 KiB
-systrap     fault_around=   1/1    sparse Full capture discard_zero_pages=false:   1687 us dirty_pages_scanned=65 zero_pages_folded=0 memfd_committed=288 -> 288 KiB warden_rss_shmem_delta=256 KiB
+systrap     fault_around=   1/1    sparse Full capture discard_zero_pages=false:    741 us dirty_pages_scanned=65 zero_pages_folded=0 memfd_committed=288 -> 288 KiB warden_rss_shmem_delta=256 KiB
 systrap     fault_around=  16/16   sparse 64 touched / 4096 pages: faults=64 backed_frames=1026 stub_rss=296 KiB warden_rss_shmem_delta=0 KiB
-systrap     fault_around=  16/16   sparse Full capture discard_zero_pages=false:   7888 us dirty_pages_scanned=1025 zero_pages_folded=960 memfd_committed=288 -> 4128 KiB warden_rss_shmem_delta=4096 KiB
+systrap     fault_around=  16/16   sparse Full capture discard_zero_pages=false:   4720 us dirty_pages_scanned=1025 zero_pages_folded=960 memfd_committed=288 -> 4128 KiB warden_rss_shmem_delta=4096 KiB
 systrap     fault_around=  64/64   sparse 64 touched / 4096 pages: faults=64 backed_frames=4098 stub_rss=296 KiB warden_rss_shmem_delta=0 KiB
-systrap     fault_around=  64/64   sparse Full capture discard_zero_pages=false:  28829 us dirty_pages_scanned=4097 zero_pages_folded=4032 memfd_committed=288 -> 16416 KiB warden_rss_shmem_delta=16384 KiB
+systrap     fault_around=  64/64   sparse Full capture discard_zero_pages=false:  17919 us dirty_pages_scanned=4097 zero_pages_folded=4032 memfd_committed=288 -> 16416 KiB warden_rss_shmem_delta=16384 KiB
 systrap     fault_around=  16/512  sparse 64 touched / 4096 pages: faults=64 backed_frames=1026 stub_rss=296 KiB warden_rss_shmem_delta=0 KiB
-systrap     fault_around=  16/512  sparse Full capture discard_zero_pages=false:   7160 us dirty_pages_scanned=1025 zero_pages_folded=960 memfd_committed=288 -> 4128 KiB warden_rss_shmem_delta=4096 KiB
+systrap     fault_around=  16/512  sparse Full capture discard_zero_pages=false:   4849 us dirty_pages_scanned=1025 zero_pages_folded=960 memfd_committed=288 -> 4128 KiB warden_rss_shmem_delta=4096 KiB
 systrap     fault_around=1024/1024 sparse 64 touched / 4096 pages: faults=4 backed_frames=4098 stub_rss=296 KiB warden_rss_shmem_delta=0 KiB
-systrap     fault_around=1024/1024 sparse Full capture discard_zero_pages=false:  29588 us dirty_pages_scanned=4097 zero_pages_folded=4032 memfd_committed=288 -> 16416 KiB warden_rss_shmem_delta=16384 KiB
-systrap     fault_around=   1/1    sparse Full capture discard_zero_pages=true :   1041 us dirty_pages_scanned=65 zero_pages_folded=0 memfd_committed=288 -> 288 KiB warden_rss_shmem_delta=256 KiB
-systrap     fault_around=  16/16   sparse Full capture discard_zero_pages=true :   7572 us dirty_pages_scanned=1025 zero_pages_folded=960 memfd_committed=288 -> 288 KiB warden_rss_shmem_delta=256 KiB
-systrap     fault_around=  64/64   sparse Full capture discard_zero_pages=true :  31504 us dirty_pages_scanned=4097 zero_pages_folded=4032 memfd_committed=288 -> 288 KiB warden_rss_shmem_delta=256 KiB
-systrap     fault_around=  16/512  sparse Full capture discard_zero_pages=true :   8599 us dirty_pages_scanned=1025 zero_pages_folded=960 memfd_committed=288 -> 288 KiB warden_rss_shmem_delta=256 KiB
-systrap     fault_around=1024/1024 sparse Full capture discard_zero_pages=true :  30223 us dirty_pages_scanned=4097 zero_pages_folded=4032 memfd_committed=288 -> 288 KiB warden_rss_shmem_delta=256 KiB
-=== fault_path run 2 12:56:15 loadavg: 32.76 20.61 18.86
-systrap     fault_around=   1/1    touch= 13.560 us/page (min  10.819, max  23.157) | mmap+touch= 13.561 us/page | handle_fault=  7.620 us/fault | faults=1024
-systrap     fault_around=  16/16   touch= 10.700 us/page (min   6.036, max  11.895) | mmap+touch= 10.700 us/page | handle_fault= 57.493 us/fault | faults=64
-systrap     fault_around=  64/64   touch=  4.671 us/page (min   4.330, max   5.348) | mmap+touch=  4.672 us/page | handle_fault= 63.788 us/fault | faults=16
-systrap     fault_around=  16/512  touch=  3.486 us/page (min   3.171, max   3.676) | mmap+touch=  3.488 us/page | handle_fault= 66.414 us/fault | faults=7
-systrap     fault_around=1024/1024 touch=  2.476 us/page (min   2.286, max   3.185) | mmap+touch=  2.477 us/page | handle_fault= 74.912 us/fault | faults=1
-systrap     fault_around=   1/1    sparse Full capture discard_zero_pages=false:    855 us dirty_pages_scanned=65 zero_pages_folded=0 memfd_committed=288 -> 288 KiB warden_rss_shmem_delta=256 KiB
-systrap     fault_around=  16/16   sparse Full capture discard_zero_pages=false:   6969 us dirty_pages_scanned=1025 zero_pages_folded=960 memfd_committed=288 -> 4128 KiB warden_rss_shmem_delta=4096 KiB
-systrap     fault_around=  64/64   sparse Full capture discard_zero_pages=false:  20382 us dirty_pages_scanned=4097 zero_pages_folded=4032 memfd_committed=288 -> 16416 KiB warden_rss_shmem_delta=16384 KiB
-systrap     fault_around=  16/512  sparse Full capture discard_zero_pages=false:   4627 us dirty_pages_scanned=1025 zero_pages_folded=960 memfd_committed=288 -> 4128 KiB warden_rss_shmem_delta=4096 KiB
-systrap     fault_around=1024/1024 sparse Full capture discard_zero_pages=false:  17893 us dirty_pages_scanned=4097 zero_pages_folded=4032 memfd_committed=288 -> 16416 KiB warden_rss_shmem_delta=16384 KiB
-systrap     fault_around=   1/1    sparse Full capture discard_zero_pages=true :    931 us dirty_pages_scanned=65 zero_pages_folded=0 memfd_committed=288 -> 288 KiB warden_rss_shmem_delta=256 KiB
-systrap     fault_around=  16/16   sparse Full capture discard_zero_pages=true :   5545 us dirty_pages_scanned=1025 zero_pages_folded=960 memfd_committed=288 -> 288 KiB warden_rss_shmem_delta=256 KiB
-systrap     fault_around=  64/64   sparse Full capture discard_zero_pages=true :  22598 us dirty_pages_scanned=4097 zero_pages_folded=4032 memfd_committed=288 -> 288 KiB warden_rss_shmem_delta=256 KiB
-systrap     fault_around=  16/512  sparse Full capture discard_zero_pages=true :   5237 us dirty_pages_scanned=1025 zero_pages_folded=960 memfd_committed=288 -> 288 KiB warden_rss_shmem_delta=256 KiB
-systrap     fault_around=1024/1024 sparse Full capture discard_zero_pages=true :  18258 us dirty_pages_scanned=4097 zero_pages_folded=4032 memfd_committed=288 -> 288 KiB warden_rss_shmem_delta=256 KiB
-=== fault_path run 3 12:56:17 loadavg: 32.76 20.61 18.86
-systrap     fault_around=   1/1    touch= 25.773 us/page (min  19.705, max 113.440) | mmap+touch= 25.777 us/page | handle_fault= 15.014 us/fault | faults=1024
-systrap     fault_around=  16/16   touch= 13.756 us/page (min  13.239, max  18.895) | mmap+touch= 13.757 us/page | handle_fault= 71.908 us/fault | faults=64
-systrap     fault_around=  64/64   touch=  5.632 us/page (min   5.445, max   6.592) | mmap+touch=  5.633 us/page | handle_fault= 82.937 us/fault | faults=16
-systrap     fault_around=  16/512  touch=  4.045 us/page (min   3.885, max   8.121) | mmap+touch=  4.046 us/page | handle_fault= 85.566 us/fault | faults=7
-systrap     fault_around=1024/1024 touch=  3.211 us/page (min   2.364, max   3.380) | mmap+touch=  3.212 us/page | handle_fault= 79.881 us/fault | faults=1
-systrap     fault_around=   1/1    sparse Full capture discard_zero_pages=false:   1278 us dirty_pages_scanned=65 zero_pages_folded=0 memfd_committed=288 -> 288 KiB warden_rss_shmem_delta=256 KiB
-systrap     fault_around=  16/16   sparse Full capture discard_zero_pages=false:   8226 us dirty_pages_scanned=1025 zero_pages_folded=960 memfd_committed=288 -> 4128 KiB warden_rss_shmem_delta=4096 KiB
-systrap     fault_around=  64/64   sparse Full capture discard_zero_pages=false:  27882 us dirty_pages_scanned=4097 zero_pages_folded=4032 memfd_committed=288 -> 16416 KiB warden_rss_shmem_delta=16384 KiB
-systrap     fault_around=  16/512  sparse Full capture discard_zero_pages=false:   6441 us dirty_pages_scanned=1025 zero_pages_folded=960 memfd_committed=288 -> 4128 KiB warden_rss_shmem_delta=4096 KiB
-systrap     fault_around=1024/1024 sparse Full capture discard_zero_pages=false:  17856 us dirty_pages_scanned=4097 zero_pages_folded=4032 memfd_committed=288 -> 16416 KiB warden_rss_shmem_delta=16384 KiB
-systrap     fault_around=   1/1    sparse Full capture discard_zero_pages=true :    700 us dirty_pages_scanned=65 zero_pages_folded=0 memfd_committed=288 -> 288 KiB warden_rss_shmem_delta=256 KiB
-systrap     fault_around=  16/16   sparse Full capture discard_zero_pages=true :   5490 us dirty_pages_scanned=1025 zero_pages_folded=960 memfd_committed=288 -> 288 KiB warden_rss_shmem_delta=256 KiB
-systrap     fault_around=  64/64   sparse Full capture discard_zero_pages=true :  19320 us dirty_pages_scanned=4097 zero_pages_folded=4032 memfd_committed=288 -> 288 KiB warden_rss_shmem_delta=256 KiB
-systrap     fault_around=  16/512  sparse Full capture discard_zero_pages=true :   5042 us dirty_pages_scanned=1025 zero_pages_folded=960 memfd_committed=288 -> 288 KiB warden_rss_shmem_delta=256 KiB
-systrap     fault_around=1024/1024 sparse Full capture discard_zero_pages=true :  18813 us dirty_pages_scanned=4097 zero_pages_folded=4032 memfd_committed=288 -> 288 KiB warden_rss_shmem_delta=256 KiB
---- sparse touch rows (faults/backed_frames/stub_rss) were identical in runs 1-3; shown for run 1 only
+systrap     fault_around=1024/1024 sparse Full capture discard_zero_pages=false:  17369 us dirty_pages_scanned=4097 zero_pages_folded=4032 memfd_committed=288 -> 16416 KiB warden_rss_shmem_delta=16384 KiB
+systrap     fault_around=   1/1    sparse Full capture discard_zero_pages=true :    718 us dirty_pages_scanned=65 zero_pages_folded=0 memfd_committed=288 -> 288 KiB warden_rss_shmem_delta=256 KiB
+systrap     fault_around=  16/16   sparse Full capture discard_zero_pages=true :   5485 us dirty_pages_scanned=1025 zero_pages_folded=960 memfd_committed=288 -> 288 KiB warden_rss_shmem_delta=256 KiB
+systrap     fault_around=  64/64   sparse Full capture discard_zero_pages=true :  20895 us dirty_pages_scanned=4097 zero_pages_folded=4032 memfd_committed=288 -> 288 KiB warden_rss_shmem_delta=256 KiB
+systrap     fault_around=  16/512  sparse Full capture discard_zero_pages=true :   5496 us dirty_pages_scanned=1025 zero_pages_folded=960 memfd_committed=288 -> 288 KiB warden_rss_shmem_delta=256 KiB
+systrap     fault_around=1024/1024 sparse Full capture discard_zero_pages=true :  21277 us dirty_pages_scanned=4097 zero_pages_folded=4032 memfd_committed=288 -> 288 KiB warden_rss_shmem_delta=256 KiB
+ptrace      fault_around=   1/1    touch=123.383 us/page (min 121.450, max 124.928) | mmap+touch=123.384 us/page | handle_fault= 80.562 us/fault | faults=1024
+ptrace      fault_around=  16/16   touch=  9.875 us/page (min   9.772, max  10.003) | mmap+touch=  9.876 us/page | handle_fault= 80.500 us/fault | faults=64
+ptrace      fault_around=  64/64   touch=  4.092 us/page (min   3.968, max   4.375) | mmap+touch=  4.093 us/page | handle_fault= 82.930 us/fault | faults=16
+ptrace      fault_around=  16/512  touch=  3.031 us/page (min   2.983, max   3.103) | mmap+touch=  3.032 us/page | handle_fault= 91.247 us/fault | faults=7
+ptrace      fault_around=1024/1024 touch=  2.161 us/page (min   2.148, max   2.395) | mmap+touch=  2.162 us/page | handle_fault= 90.382 us/fault | faults=1
+ptrace      fault_around=   1/1    sparse 64 touched / 4096 pages: faults=64 backed_frames=66 stub_rss=n/a KiB warden_rss_shmem_delta=0 KiB
+ptrace      fault_around=   1/1    sparse Full capture discard_zero_pages=false:   4899 us dirty_pages_scanned=65 zero_pages_folded=0 memfd_committed=280 -> 280 KiB warden_rss_shmem_delta=256 KiB
+ptrace      fault_around=  16/16   sparse 64 touched / 4096 pages: faults=64 backed_frames=1026 stub_rss=n/a KiB warden_rss_shmem_delta=0 KiB
+ptrace      fault_around=  16/16   sparse Full capture discard_zero_pages=false:   8455 us dirty_pages_scanned=1025 zero_pages_folded=960 memfd_committed=280 -> 4120 KiB warden_rss_shmem_delta=4096 KiB
+ptrace      fault_around=  64/64   sparse 64 touched / 4096 pages: faults=64 backed_frames=4098 stub_rss=n/a KiB warden_rss_shmem_delta=0 KiB
+ptrace      fault_around=  64/64   sparse Full capture discard_zero_pages=false:  23180 us dirty_pages_scanned=4097 zero_pages_folded=4032 memfd_committed=280 -> 16408 KiB warden_rss_shmem_delta=16384 KiB
+ptrace      fault_around=  16/512  sparse 64 touched / 4096 pages: faults=64 backed_frames=1026 stub_rss=n/a KiB warden_rss_shmem_delta=0 KiB
+ptrace      fault_around=  16/512  sparse Full capture discard_zero_pages=false:   8778 us dirty_pages_scanned=1025 zero_pages_folded=960 memfd_committed=280 -> 4120 KiB warden_rss_shmem_delta=4096 KiB
+ptrace      fault_around=1024/1024 sparse 64 touched / 4096 pages: faults=4 backed_frames=4098 stub_rss=n/a KiB warden_rss_shmem_delta=0 KiB
+ptrace      fault_around=1024/1024 sparse Full capture discard_zero_pages=false:  18431 us dirty_pages_scanned=4097 zero_pages_folded=4032 memfd_committed=280 -> 16408 KiB warden_rss_shmem_delta=16384 KiB
+ptrace      fault_around=   1/1    sparse Full capture discard_zero_pages=true :   4962 us dirty_pages_scanned=65 zero_pages_folded=0 memfd_committed=280 -> 280 KiB warden_rss_shmem_delta=256 KiB
+ptrace      fault_around=  16/16   sparse Full capture discard_zero_pages=true :   9436 us dirty_pages_scanned=1025 zero_pages_folded=960 memfd_committed=280 -> 280 KiB warden_rss_shmem_delta=256 KiB
+ptrace      fault_around=  64/64   sparse Full capture discard_zero_pages=true :  24850 us dirty_pages_scanned=4097 zero_pages_folded=4032 memfd_committed=280 -> 280 KiB warden_rss_shmem_delta=256 KiB
+ptrace      fault_around=  16/512  sparse Full capture discard_zero_pages=true :   9141 us dirty_pages_scanned=1025 zero_pages_folded=960 memfd_committed=280 -> 280 KiB warden_rss_shmem_delta=256 KiB
+ptrace      fault_around=1024/1024 sparse Full capture discard_zero_pages=true :  21351 us dirty_pages_scanned=4097 zero_pages_folded=4032 memfd_committed=280 -> 280 KiB warden_rss_shmem_delta=256 KiB
+kvm         fault_around=   1/1    touch= 20.901 us/page (min  20.897, max  21.591) | mmap+touch= 20.902 us/page | handle_fault=  0.611 us/fault | faults=1024
+kvm         fault_around=  16/16   touch= 12.302 us/page (min  11.682, max  12.586) | mmap+touch= 12.303 us/page | handle_fault=  2.196 us/fault | faults=64
+kvm         fault_around=  64/64   touch= 10.893 us/page (min  10.654, max  11.682) | mmap+touch= 10.894 us/page | handle_fault=  6.863 us/fault | faults=16
+kvm         fault_around=  16/512  touch= 11.153 us/page (min  10.690, max  11.166) | mmap+touch= 11.154 us/page | handle_fault= 13.331 us/fault | faults=7
+kvm         fault_around=1024/1024 touch= 10.661 us/page (min  10.644, max  10.710) | mmap+touch= 10.662 us/page | handle_fault= 35.877 us/fault | faults=1
+kvm         fault_around=   1/1    sparse 64 touched / 4096 pages: faults=64 backed_frames=66 stub_rss=n/a KiB warden_rss_shmem_delta=264 KiB
+kvm         fault_around=   1/1    sparse Full capture discard_zero_pages=false:    453 us dirty_pages_scanned=65 zero_pages_folded=0 memfd_committed=280 -> 280 KiB warden_rss_shmem_delta=256 KiB
+kvm         fault_around=  16/16   sparse 64 touched / 4096 pages: faults=64 backed_frames=1026 stub_rss=n/a KiB warden_rss_shmem_delta=264 KiB
+kvm         fault_around=  16/16   sparse Full capture discard_zero_pages=false:   3414 us dirty_pages_scanned=1025 zero_pages_folded=960 memfd_committed=280 -> 4120 KiB warden_rss_shmem_delta=4096 KiB
+kvm         fault_around=  64/64   sparse 64 touched / 4096 pages: faults=64 backed_frames=4098 stub_rss=n/a KiB warden_rss_shmem_delta=264 KiB
+kvm         fault_around=  64/64   sparse Full capture discard_zero_pages=false:  17342 us dirty_pages_scanned=4097 zero_pages_folded=4032 memfd_committed=280 -> 16408 KiB warden_rss_shmem_delta=16384 KiB
+kvm         fault_around=  16/512  sparse 64 touched / 4096 pages: faults=64 backed_frames=1026 stub_rss=n/a KiB warden_rss_shmem_delta=264 KiB
+kvm         fault_around=  16/512  sparse Full capture discard_zero_pages=false:   3429 us dirty_pages_scanned=1025 zero_pages_folded=960 memfd_committed=280 -> 4120 KiB warden_rss_shmem_delta=4096 KiB
+kvm         fault_around=1024/1024 sparse 64 touched / 4096 pages: faults=4 backed_frames=4098 stub_rss=n/a KiB warden_rss_shmem_delta=264 KiB
+kvm         fault_around=1024/1024 sparse Full capture discard_zero_pages=false:  17207 us dirty_pages_scanned=4097 zero_pages_folded=4032 memfd_committed=280 -> 16408 KiB warden_rss_shmem_delta=16384 KiB
+kvm         fault_around=   1/1    sparse Full capture discard_zero_pages=true :    465 us dirty_pages_scanned=65 zero_pages_folded=0 memfd_committed=280 -> 280 KiB warden_rss_shmem_delta=256 KiB
+kvm         fault_around=  16/16   sparse Full capture discard_zero_pages=true :   4602 us dirty_pages_scanned=1025 zero_pages_folded=960 memfd_committed=280 -> 280 KiB warden_rss_shmem_delta=256 KiB
+kvm         fault_around=  64/64   sparse Full capture discard_zero_pages=true :  20509 us dirty_pages_scanned=4097 zero_pages_folded=4032 memfd_committed=280 -> 280 KiB warden_rss_shmem_delta=256 KiB
+kvm         fault_around=  16/512  sparse Full capture discard_zero_pages=true :   4580 us dirty_pages_scanned=1025 zero_pages_folded=960 memfd_committed=280 -> 280 KiB warden_rss_shmem_delta=256 KiB
+kvm         fault_around=1024/1024 sparse Full capture discard_zero_pages=true :  21273 us dirty_pages_scanned=4097 zero_pages_folded=4032 memfd_committed=280 -> 280 KiB warden_rss_shmem_delta=256 KiB
+=== fault_path run 2 13:25:49 loadavg: 17.39 26.27 25.21
+systrap     bare Platform::map 1 page =   7.006 us | pool alloc+extent_run+mark_dirty 1 page =   0.351 us
+systrap     fault_around=   1/1    touch= 12.400 us/page (min  10.616, max  19.630) | mmap+touch= 12.400 us/page | handle_fault=  6.593 us/fault | faults=1024
+systrap     fault_around=  16/16   touch=  6.675 us/page (min   3.982, max  10.545) | mmap+touch=  6.676 us/page | handle_fault= 33.588 us/fault | faults=64
+systrap     fault_around=  64/64   touch=  4.729 us/page (min   4.133, max   4.949) | mmap+touch=  4.729 us/page | handle_fault= 59.163 us/fault | faults=16
+systrap     fault_around=  16/512  touch=  3.093 us/page (min   2.793, max   3.415) | mmap+touch=  3.093 us/page | handle_fault= 59.772 us/fault | faults=7
+systrap     fault_around=1024/1024 touch=  2.450 us/page (min   2.177, max   3.105) | mmap+touch=  2.451 us/page | handle_fault= 74.110 us/fault | faults=1
+systrap     fault_around=   1/1    sparse 64 touched / 4096 pages: faults=64 backed_frames=66 stub_rss=296 KiB warden_rss_shmem_delta=0 KiB
+systrap     fault_around=   1/1    sparse Full capture discard_zero_pages=false:    851 us dirty_pages_scanned=65 zero_pages_folded=0 memfd_committed=288 -> 288 KiB warden_rss_shmem_delta=256 KiB
+systrap     fault_around=  16/16   sparse 64 touched / 4096 pages: faults=64 backed_frames=1026 stub_rss=296 KiB warden_rss_shmem_delta=0 KiB
+systrap     fault_around=  16/16   sparse Full capture discard_zero_pages=false:   5430 us dirty_pages_scanned=1025 zero_pages_folded=960 memfd_committed=288 -> 4128 KiB warden_rss_shmem_delta=4096 KiB
+systrap     fault_around=  64/64   sparse 64 touched / 4096 pages: faults=64 backed_frames=4098 stub_rss=296 KiB warden_rss_shmem_delta=0 KiB
+systrap     fault_around=  64/64   sparse Full capture discard_zero_pages=false:  19088 us dirty_pages_scanned=4097 zero_pages_folded=4032 memfd_committed=288 -> 16416 KiB warden_rss_shmem_delta=16384 KiB
+systrap     fault_around=  16/512  sparse 64 touched / 4096 pages: faults=64 backed_frames=1026 stub_rss=296 KiB warden_rss_shmem_delta=0 KiB
+systrap     fault_around=  16/512  sparse Full capture discard_zero_pages=false:   4694 us dirty_pages_scanned=1025 zero_pages_folded=960 memfd_committed=288 -> 4128 KiB warden_rss_shmem_delta=4096 KiB
+systrap     fault_around=1024/1024 sparse 64 touched / 4096 pages: faults=4 backed_frames=4098 stub_rss=296 KiB warden_rss_shmem_delta=0 KiB
+systrap     fault_around=1024/1024 sparse Full capture discard_zero_pages=false:  17206 us dirty_pages_scanned=4097 zero_pages_folded=4032 memfd_committed=288 -> 16416 KiB warden_rss_shmem_delta=16384 KiB
+systrap     fault_around=   1/1    sparse Full capture discard_zero_pages=true :    854 us dirty_pages_scanned=65 zero_pages_folded=0 memfd_committed=288 -> 288 KiB warden_rss_shmem_delta=256 KiB
+systrap     fault_around=  16/16   sparse Full capture discard_zero_pages=true :   6414 us dirty_pages_scanned=1025 zero_pages_folded=960 memfd_committed=288 -> 288 KiB warden_rss_shmem_delta=256 KiB
+systrap     fault_around=  64/64   sparse Full capture discard_zero_pages=true :  21841 us dirty_pages_scanned=4097 zero_pages_folded=4032 memfd_committed=288 -> 288 KiB warden_rss_shmem_delta=256 KiB
+systrap     fault_around=  16/512  sparse Full capture discard_zero_pages=true :   6504 us dirty_pages_scanned=1025 zero_pages_folded=960 memfd_committed=288 -> 288 KiB warden_rss_shmem_delta=256 KiB
+systrap     fault_around=1024/1024 sparse Full capture discard_zero_pages=true :  21615 us dirty_pages_scanned=4097 zero_pages_folded=4032 memfd_committed=288 -> 288 KiB warden_rss_shmem_delta=256 KiB
+ptrace      fault_around=   1/1    touch=136.327 us/page (min 134.293, max 137.788) | mmap+touch=136.329 us/page | handle_fault= 87.959 us/fault | faults=1024
+ptrace      fault_around=  16/16   touch= 10.695 us/page (min  10.226, max  11.397) | mmap+touch= 10.696 us/page | handle_fault= 88.855 us/fault | faults=64
+ptrace      fault_around=  64/64   touch=  4.606 us/page (min   4.408, max   4.623) | mmap+touch=  4.607 us/page | handle_fault= 96.702 us/fault | faults=16
+ptrace      fault_around=  16/512  touch=  3.308 us/page (min   3.277, max   3.333) | mmap+touch=  3.310 us/page | handle_fault= 98.544 us/fault | faults=7
+ptrace      fault_around=1024/1024 touch=  2.288 us/page (min   2.272, max   2.436) | mmap+touch=  2.289 us/page | handle_fault=108.917 us/fault | faults=1
+ptrace      fault_around=   1/1    sparse 64 touched / 4096 pages: faults=64 backed_frames=66 stub_rss=n/a KiB warden_rss_shmem_delta=0 KiB
+ptrace      fault_around=   1/1    sparse Full capture discard_zero_pages=false:   5313 us dirty_pages_scanned=65 zero_pages_folded=0 memfd_committed=280 -> 280 KiB warden_rss_shmem_delta=256 KiB
+ptrace      fault_around=  16/16   sparse 64 touched / 4096 pages: faults=64 backed_frames=1026 stub_rss=n/a KiB warden_rss_shmem_delta=0 KiB
+ptrace      fault_around=  16/16   sparse Full capture discard_zero_pages=false:   9704 us dirty_pages_scanned=1025 zero_pages_folded=960 memfd_committed=280 -> 4120 KiB warden_rss_shmem_delta=4096 KiB
+ptrace      fault_around=  64/64   sparse 64 touched / 4096 pages: faults=64 backed_frames=4098 stub_rss=n/a KiB warden_rss_shmem_delta=0 KiB
+ptrace      fault_around=  64/64   sparse Full capture discard_zero_pages=false:  30815 us dirty_pages_scanned=4097 zero_pages_folded=4032 memfd_committed=280 -> 16408 KiB warden_rss_shmem_delta=16384 KiB
+ptrace      fault_around=  16/512  sparse 64 touched / 4096 pages: faults=64 backed_frames=1026 stub_rss=n/a KiB warden_rss_shmem_delta=0 KiB
+ptrace      fault_around=  16/512  sparse Full capture discard_zero_pages=false:   9689 us dirty_pages_scanned=1025 zero_pages_folded=960 memfd_committed=280 -> 4120 KiB warden_rss_shmem_delta=4096 KiB
+ptrace      fault_around=1024/1024 sparse 64 touched / 4096 pages: faults=4 backed_frames=4098 stub_rss=n/a KiB warden_rss_shmem_delta=0 KiB
+ptrace      fault_around=1024/1024 sparse Full capture discard_zero_pages=false:  20808 us dirty_pages_scanned=4097 zero_pages_folded=4032 memfd_committed=280 -> 16408 KiB warden_rss_shmem_delta=16384 KiB
+ptrace      fault_around=   1/1    sparse Full capture discard_zero_pages=true :   5572 us dirty_pages_scanned=65 zero_pages_folded=0 memfd_committed=280 -> 280 KiB warden_rss_shmem_delta=256 KiB
+ptrace      fault_around=  16/16   sparse Full capture discard_zero_pages=true :  12174 us dirty_pages_scanned=1025 zero_pages_folded=960 memfd_committed=280 -> 280 KiB warden_rss_shmem_delta=256 KiB
+ptrace      fault_around=  64/64   sparse Full capture discard_zero_pages=true :  27442 us dirty_pages_scanned=4097 zero_pages_folded=4032 memfd_committed=280 -> 280 KiB warden_rss_shmem_delta=256 KiB
+ptrace      fault_around=  16/512  sparse Full capture discard_zero_pages=true :  10377 us dirty_pages_scanned=1025 zero_pages_folded=960 memfd_committed=280 -> 280 KiB warden_rss_shmem_delta=256 KiB
+ptrace      fault_around=1024/1024 sparse Full capture discard_zero_pages=true :  26634 us dirty_pages_scanned=4097 zero_pages_folded=4032 memfd_committed=280 -> 280 KiB warden_rss_shmem_delta=256 KiB
+kvm         fault_around=   1/1    touch= 26.096 us/page (min  23.274, max  27.973) | mmap+touch= 26.097 us/page | handle_fault=  0.921 us/fault | faults=1024
+kvm         fault_around=  16/16   touch= 12.649 us/page (min  12.069, max  13.232) | mmap+touch= 12.650 us/page | handle_fault=  5.032 us/fault | faults=64
+kvm         fault_around=  64/64   touch= 13.880 us/page (min  12.194, max  15.288) | mmap+touch= 13.882 us/page | handle_fault= 23.153 us/fault | faults=16
+kvm         fault_around=  16/512  touch= 12.723 us/page (min  11.923, max  14.271) | mmap+touch= 12.723 us/page | handle_fault= 32.680 us/fault | faults=7
+kvm         fault_around=1024/1024 touch= 11.954 us/page (min  11.453, max  13.560) | mmap+touch= 11.955 us/page | handle_fault=127.291 us/fault | faults=1
+kvm         fault_around=   1/1    sparse 64 touched / 4096 pages: faults=64 backed_frames=66 stub_rss=n/a KiB warden_rss_shmem_delta=264 KiB
+kvm         fault_around=   1/1    sparse Full capture discard_zero_pages=false:    599 us dirty_pages_scanned=65 zero_pages_folded=0 memfd_committed=280 -> 280 KiB warden_rss_shmem_delta=256 KiB
+kvm         fault_around=  16/16   sparse 64 touched / 4096 pages: faults=64 backed_frames=1026 stub_rss=n/a KiB warden_rss_shmem_delta=264 KiB
+kvm         fault_around=  16/16   sparse Full capture discard_zero_pages=false:   4976 us dirty_pages_scanned=1025 zero_pages_folded=960 memfd_committed=280 -> 4120 KiB warden_rss_shmem_delta=4096 KiB
+kvm         fault_around=  64/64   sparse 64 touched / 4096 pages: faults=64 backed_frames=4098 stub_rss=n/a KiB warden_rss_shmem_delta=264 KiB
+kvm         fault_around=  64/64   sparse Full capture discard_zero_pages=false:  17679 us dirty_pages_scanned=4097 zero_pages_folded=4032 memfd_committed=280 -> 16408 KiB warden_rss_shmem_delta=16384 KiB
+kvm         fault_around=  16/512  sparse 64 touched / 4096 pages: faults=64 backed_frames=1026 stub_rss=n/a KiB warden_rss_shmem_delta=264 KiB
+kvm         fault_around=  16/512  sparse Full capture discard_zero_pages=false:   3771 us dirty_pages_scanned=1025 zero_pages_folded=960 memfd_committed=280 -> 4120 KiB warden_rss_shmem_delta=4096 KiB
+kvm         fault_around=1024/1024 sparse 64 touched / 4096 pages: faults=4 backed_frames=4098 stub_rss=n/a KiB warden_rss_shmem_delta=264 KiB
+kvm         fault_around=1024/1024 sparse Full capture discard_zero_pages=false:  20444 us dirty_pages_scanned=4097 zero_pages_folded=4032 memfd_committed=280 -> 16408 KiB warden_rss_shmem_delta=16384 KiB
+kvm         fault_around=   1/1    sparse Full capture discard_zero_pages=true :    476 us dirty_pages_scanned=65 zero_pages_folded=0 memfd_committed=280 -> 280 KiB warden_rss_shmem_delta=256 KiB
+kvm         fault_around=  16/16   sparse Full capture discard_zero_pages=true :   5219 us dirty_pages_scanned=1025 zero_pages_folded=960 memfd_committed=280 -> 280 KiB warden_rss_shmem_delta=256 KiB
+kvm         fault_around=  64/64   sparse Full capture discard_zero_pages=true :  24390 us dirty_pages_scanned=4097 zero_pages_folded=4032 memfd_committed=280 -> 280 KiB warden_rss_shmem_delta=256 KiB
+kvm         fault_around=  16/512  sparse Full capture discard_zero_pages=true :   4524 us dirty_pages_scanned=1025 zero_pages_folded=960 memfd_committed=280 -> 280 KiB warden_rss_shmem_delta=256 KiB
+kvm         fault_around=1024/1024 sparse Full capture discard_zero_pages=true :  19965 us dirty_pages_scanned=4097 zero_pages_folded=4032 memfd_committed=280 -> 280 KiB warden_rss_shmem_delta=256 KiB
+=== fault_path run 3 13:25:51 loadavg: 17.39 26.27 25.21
+systrap     bare Platform::map 1 page =   5.144 us | pool alloc+extent_run+mark_dirty 1 page =   0.347 us
+systrap     fault_around=   1/1    touch= 11.458 us/page (min  10.211, max  12.690) | mmap+touch= 11.459 us/page | handle_fault=  6.161 us/fault | faults=1024
+systrap     fault_around=  16/16   touch=  4.100 us/page (min   2.923, max   5.313) | mmap+touch=  4.101 us/page | handle_fault= 17.058 us/fault | faults=64
+systrap     fault_around=  64/64   touch=  4.220 us/page (min   3.874, max   4.527) | mmap+touch=  4.221 us/page | handle_fault= 57.277 us/fault | faults=16
+systrap     fault_around=  16/512  touch=  2.768 us/page (min   2.647, max   3.281) | mmap+touch=  2.769 us/page | handle_fault= 48.414 us/fault | faults=7
+systrap     fault_around=1024/1024 touch=  2.178 us/page (min   2.168, max   2.364) | mmap+touch=  2.179 us/page | handle_fault= 61.396 us/fault | faults=1
+systrap     fault_around=   1/1    sparse 64 touched / 4096 pages: faults=64 backed_frames=66 stub_rss=296 KiB warden_rss_shmem_delta=0 KiB
+systrap     fault_around=   1/1    sparse Full capture discard_zero_pages=false:    887 us dirty_pages_scanned=65 zero_pages_folded=0 memfd_committed=288 -> 288 KiB warden_rss_shmem_delta=256 KiB
+systrap     fault_around=  16/16   sparse 64 touched / 4096 pages: faults=64 backed_frames=1026 stub_rss=296 KiB warden_rss_shmem_delta=0 KiB
+systrap     fault_around=  16/16   sparse Full capture discard_zero_pages=false:   5428 us dirty_pages_scanned=1025 zero_pages_folded=960 memfd_committed=288 -> 4128 KiB warden_rss_shmem_delta=4096 KiB
+systrap     fault_around=  64/64   sparse 64 touched / 4096 pages: faults=64 backed_frames=4098 stub_rss=296 KiB warden_rss_shmem_delta=0 KiB
+systrap     fault_around=  64/64   sparse Full capture discard_zero_pages=false:  18469 us dirty_pages_scanned=4097 zero_pages_folded=4032 memfd_committed=288 -> 16416 KiB warden_rss_shmem_delta=16384 KiB
+systrap     fault_around=  16/512  sparse 64 touched / 4096 pages: faults=64 backed_frames=1026 stub_rss=296 KiB warden_rss_shmem_delta=0 KiB
+systrap     fault_around=  16/512  sparse Full capture discard_zero_pages=false:   4613 us dirty_pages_scanned=1025 zero_pages_folded=960 memfd_committed=288 -> 4128 KiB warden_rss_shmem_delta=4096 KiB
+systrap     fault_around=1024/1024 sparse 64 touched / 4096 pages: faults=4 backed_frames=4098 stub_rss=296 KiB warden_rss_shmem_delta=0 KiB
+systrap     fault_around=1024/1024 sparse Full capture discard_zero_pages=false:  18930 us dirty_pages_scanned=4097 zero_pages_folded=4032 memfd_committed=288 -> 16416 KiB warden_rss_shmem_delta=16384 KiB
+systrap     fault_around=   1/1    sparse Full capture discard_zero_pages=true :    725 us dirty_pages_scanned=65 zero_pages_folded=0 memfd_committed=288 -> 288 KiB warden_rss_shmem_delta=256 KiB
+systrap     fault_around=  16/16   sparse Full capture discard_zero_pages=true :   5366 us dirty_pages_scanned=1025 zero_pages_folded=960 memfd_committed=288 -> 288 KiB warden_rss_shmem_delta=256 KiB
+systrap     fault_around=  64/64   sparse Full capture discard_zero_pages=true :  22122 us dirty_pages_scanned=4097 zero_pages_folded=4032 memfd_committed=288 -> 288 KiB warden_rss_shmem_delta=256 KiB
+systrap     fault_around=  16/512  sparse Full capture discard_zero_pages=true :   5204 us dirty_pages_scanned=1025 zero_pages_folded=960 memfd_committed=288 -> 288 KiB warden_rss_shmem_delta=256 KiB
+systrap     fault_around=1024/1024 sparse Full capture discard_zero_pages=true :  21418 us dirty_pages_scanned=4097 zero_pages_folded=4032 memfd_committed=288 -> 288 KiB warden_rss_shmem_delta=256 KiB
+ptrace      fault_around=   1/1    touch=128.801 us/page (min 126.166, max 130.077) | mmap+touch=128.802 us/page | handle_fault= 83.957 us/fault | faults=1024
+ptrace      fault_around=  16/16   touch= 10.677 us/page (min  10.170, max  12.868) | mmap+touch= 10.678 us/page | handle_fault= 89.708 us/fault | faults=64
+ptrace      fault_around=  64/64   touch=  4.671 us/page (min   4.656, max   4.985) | mmap+touch=  4.671 us/page | handle_fault= 96.839 us/fault | faults=16
+ptrace      fault_around=  16/512  touch=  3.387 us/page (min   3.137, max   3.685) | mmap+touch=  3.388 us/page | handle_fault=103.510 us/fault | faults=7
+ptrace      fault_around=1024/1024 touch=  2.402 us/page (min   2.221, max   2.510) | mmap+touch=  2.403 us/page | handle_fault= 96.132 us/fault | faults=1
+ptrace      fault_around=   1/1    sparse 64 touched / 4096 pages: faults=64 backed_frames=66 stub_rss=n/a KiB warden_rss_shmem_delta=0 KiB
+ptrace      fault_around=   1/1    sparse Full capture discard_zero_pages=false:   6192 us dirty_pages_scanned=65 zero_pages_folded=0 memfd_committed=280 -> 280 KiB warden_rss_shmem_delta=256 KiB
+ptrace      fault_around=  16/16   sparse 64 touched / 4096 pages: faults=64 backed_frames=1026 stub_rss=n/a KiB warden_rss_shmem_delta=0 KiB
+ptrace      fault_around=  16/16   sparse Full capture discard_zero_pages=false:  10531 us dirty_pages_scanned=1025 zero_pages_folded=960 memfd_committed=280 -> 4120 KiB warden_rss_shmem_delta=4096 KiB
+ptrace      fault_around=  64/64   sparse 64 touched / 4096 pages: faults=64 backed_frames=4098 stub_rss=n/a KiB warden_rss_shmem_delta=0 KiB
+ptrace      fault_around=  64/64   sparse Full capture discard_zero_pages=false:  25534 us dirty_pages_scanned=4097 zero_pages_folded=4032 memfd_committed=280 -> 16408 KiB warden_rss_shmem_delta=16384 KiB
+ptrace      fault_around=  16/512  sparse 64 touched / 4096 pages: faults=64 backed_frames=1026 stub_rss=n/a KiB warden_rss_shmem_delta=0 KiB
+ptrace      fault_around=  16/512  sparse Full capture discard_zero_pages=false:  10436 us dirty_pages_scanned=1025 zero_pages_folded=960 memfd_committed=280 -> 4120 KiB warden_rss_shmem_delta=4096 KiB
+ptrace      fault_around=1024/1024 sparse 64 touched / 4096 pages: faults=4 backed_frames=4098 stub_rss=n/a KiB warden_rss_shmem_delta=0 KiB
+ptrace      fault_around=1024/1024 sparse Full capture discard_zero_pages=false:  22058 us dirty_pages_scanned=4097 zero_pages_folded=4032 memfd_committed=280 -> 16408 KiB warden_rss_shmem_delta=16384 KiB
+ptrace      fault_around=   1/1    sparse Full capture discard_zero_pages=true :   5496 us dirty_pages_scanned=65 zero_pages_folded=0 memfd_committed=280 -> 280 KiB warden_rss_shmem_delta=256 KiB
+ptrace      fault_around=  16/16   sparse Full capture discard_zero_pages=true :  11476 us dirty_pages_scanned=1025 zero_pages_folded=960 memfd_committed=280 -> 280 KiB warden_rss_shmem_delta=256 KiB
+ptrace      fault_around=  64/64   sparse Full capture discard_zero_pages=true :  27290 us dirty_pages_scanned=4097 zero_pages_folded=4032 memfd_committed=280 -> 280 KiB warden_rss_shmem_delta=256 KiB
+ptrace      fault_around=  16/512  sparse Full capture discard_zero_pages=true :  10760 us dirty_pages_scanned=1025 zero_pages_folded=960 memfd_committed=280 -> 280 KiB warden_rss_shmem_delta=256 KiB
+ptrace      fault_around=1024/1024 sparse Full capture discard_zero_pages=true :  25975 us dirty_pages_scanned=4097 zero_pages_folded=4032 memfd_committed=280 -> 280 KiB warden_rss_shmem_delta=256 KiB
+kvm         fault_around=   1/1    touch= 25.514 us/page (min  24.138, max  27.017) | mmap+touch= 25.515 us/page | handle_fault=  0.957 us/fault | faults=1024
+kvm         fault_around=  16/16   touch= 12.161 us/page (min  12.106, max  13.137) | mmap+touch= 12.162 us/page | handle_fault=  5.289 us/fault | faults=64
+kvm         fault_around=  64/64   touch= 12.242 us/page (min  11.571, max  13.097) | mmap+touch= 12.243 us/page | handle_fault= 18.917 us/fault | faults=16
+kvm         fault_around=  16/512  touch= 11.966 us/page (min  11.846, max  12.105) | mmap+touch= 11.967 us/page | handle_fault= 36.601 us/fault | faults=7
+kvm         fault_around=1024/1024 touch= 11.214 us/page (min  10.787, max  13.416) | mmap+touch= 11.215 us/page | handle_fault= 90.375 us/fault | faults=1
+kvm         fault_around=   1/1    sparse 64 touched / 4096 pages: faults=64 backed_frames=66 stub_rss=n/a KiB warden_rss_shmem_delta=264 KiB
+kvm         fault_around=   1/1    sparse Full capture discard_zero_pages=false:    482 us dirty_pages_scanned=65 zero_pages_folded=0 memfd_committed=280 -> 280 KiB warden_rss_shmem_delta=256 KiB
+kvm         fault_around=  16/16   sparse 64 touched / 4096 pages: faults=64 backed_frames=1026 stub_rss=n/a KiB warden_rss_shmem_delta=264 KiB
+kvm         fault_around=  16/16   sparse Full capture discard_zero_pages=false:   3752 us dirty_pages_scanned=1025 zero_pages_folded=960 memfd_committed=280 -> 4120 KiB warden_rss_shmem_delta=4096 KiB
+kvm         fault_around=  64/64   sparse 64 touched / 4096 pages: faults=64 backed_frames=4098 stub_rss=n/a KiB warden_rss_shmem_delta=264 KiB
+kvm         fault_around=  64/64   sparse Full capture discard_zero_pages=false:  18072 us dirty_pages_scanned=4097 zero_pages_folded=4032 memfd_committed=280 -> 16408 KiB warden_rss_shmem_delta=16384 KiB
+kvm         fault_around=  16/512  sparse 64 touched / 4096 pages: faults=64 backed_frames=1026 stub_rss=n/a KiB warden_rss_shmem_delta=264 KiB
+kvm         fault_around=  16/512  sparse Full capture discard_zero_pages=false:   4765 us dirty_pages_scanned=1025 zero_pages_folded=960 memfd_committed=280 -> 4120 KiB warden_rss_shmem_delta=4096 KiB
+kvm         fault_around=1024/1024 sparse 64 touched / 4096 pages: faults=4 backed_frames=4098 stub_rss=n/a KiB warden_rss_shmem_delta=264 KiB
+kvm         fault_around=1024/1024 sparse Full capture discard_zero_pages=false:  19088 us dirty_pages_scanned=4097 zero_pages_folded=4032 memfd_committed=280 -> 16408 KiB warden_rss_shmem_delta=16384 KiB
+kvm         fault_around=   1/1    sparse Full capture discard_zero_pages=true :    470 us dirty_pages_scanned=65 zero_pages_folded=0 memfd_committed=280 -> 280 KiB warden_rss_shmem_delta=256 KiB
+kvm         fault_around=  16/16   sparse Full capture discard_zero_pages=true :   5066 us dirty_pages_scanned=1025 zero_pages_folded=960 memfd_committed=280 -> 280 KiB warden_rss_shmem_delta=256 KiB
+kvm         fault_around=  64/64   sparse Full capture discard_zero_pages=true :  21052 us dirty_pages_scanned=4097 zero_pages_folded=4032 memfd_committed=280 -> 280 KiB warden_rss_shmem_delta=256 KiB
+kvm         fault_around=  16/512  sparse Full capture discard_zero_pages=true :   4472 us dirty_pages_scanned=1025 zero_pages_folded=960 memfd_committed=280 -> 280 KiB warden_rss_shmem_delta=256 KiB
+kvm         fault_around=1024/1024 sparse Full capture discard_zero_pages=true :  21267 us dirty_pages_scanned=4097 zero_pages_folded=4032 memfd_committed=280 -> 280 KiB warden_rss_shmem_delta=256 KiB
 ```
 
-ptrace and KVM (nested) sparse captures, min–max of 3 runs, µs and committed KiB after capture
-(before: 280 KiB on both):
+Capture rows, min–max of the 3 runs (time, and committed KiB after the capture; 288 KiB on
+systrap and 280 KiB on ptrace/KVM before it):
 
-| window | ptrace off | ptrace on | KVM off | KVM on |
-|---|---|---|---|---|
-| `1/1` | 2278–6124 µs, 280 | 1815–5429 µs, 280 | 458–597 µs, 280 | 455–691 µs, 280 |
-| `16/512` | 7785–10339 µs, 4120 | 8878–10155 µs, 280 | 3416–5874 µs, 4120 | 4632–7505 µs, 280 |
-| `1024/1024` | 16971–27719 µs, 16408 | 20550–29638 µs, 280 | 13558–21443 µs, 16408 | 17042–32388 µs, 280 |
+| window | systrap off | systrap on | ptrace off | ptrace on | KVM off | KVM on |
+|---|---|---|---|---|---|---|
+| `1/1` | 0.74–0.89 ms, 288 | 0.72–0.85 ms, 288 | 4.9–6.2 ms, 280 | 5.0–5.6 ms, 280 | 0.45–0.60 ms, 280 | 0.47–0.48 ms, 280 |
+| `16/512` | 4.6–4.8 ms, 4128 | 5.2–6.5 ms, 288 | 8.8–10.4 ms, 4120 | 9.1–10.8 ms, 280 | 3.4–4.8 ms, 4120 | 4.5–4.6 ms, 280 |
+| `64/64` | 17.9–19.1 ms, 16416 | 20.9–22.1 ms, 288 | 23.2–30.8 ms, 16408 | 24.9–27.4 ms, 280 | 17.3–18.1 ms, 16408 | 20.5–24.4 ms, 280 |
+| eager | 17.2–18.9 ms, 16416 | 21.3–21.6 ms, 288 | 18.4–22.1 ms, 16408 | 21.4–26.6 ms, 280 | 17.2–20.4 ms, 16408 | 20.0–21.3 ms, 280 |
 
-### Raw output (`snapshot_runsc_bench`, dense 16 MiB guest, last trial of each run)
+### Raw output (`snapshot_runsc_bench`, dense 16 MiB guest)
+
+All 10 invocations exited 0. The capture lines were identical in every run of each mode:
 
 ```text
-discard_zero_pages=false   (runs keep-1, keep-3, keep-4, keep-5; keep-2 exited 101, see below)
+discard_zero_pages=false   (keep runs 1-5)
 ptrace_capture (last trial): full_dirty_pages_scanned=4114 delta_dirty_pages_scanned=17 memfd_committed_kib before_full=16400 after_full=16460 after_delta=16464
 kvm_capture (last trial): full_dirty_pages_scanned=4114 delta_dirty_pages_scanned=17 memfd_committed_kib before_full=16400 after_full=16460 after_delta=16460
-discard_zero_pages=true    (runs discard-1 .. discard-5, identical every run)
+discard_zero_pages=true    (discard runs 1-5)
 ptrace_capture (last trial): full_dirty_pages_scanned=4114 delta_dirty_pages_scanned=17 memfd_committed_kib before_full=16400 after_full=16400 after_delta=16404
 kvm_capture (last trial): full_dirty_pages_scanned=4114 delta_dirty_pages_scanned=17 memfd_committed_kib before_full=16400 after_full=16400 after_delta=16400
 ```
 
-| Row (3-trial median per run) | discard off (4 runs) | discard on (5 runs) |
+| Row (3-trial median per run, runs 1–5) | discard off | discard on |
 |---|---|---|
-| Ptrace Full STW pause, ms | 1.79, 1.83, 1.96, 2.08 | 2.20, 2.30, 2.59, 1.98, 1.75 |
-| Ptrace Full total, ms | 24.65, 54.42, 24.52, 21.22 | 40.15, 44.32, 38.66, 25.79, 25.65 |
-| KVM Full total, ms | 40.52, 23.91, 12.04, 12.39 | 16.07, 28.70, 22.55, 18.56, 13.58 |
-| Ptrace Delta STW pause, ms | 0.49, 0.46, 0.45, 0.47 | 0.47, 0.49, 0.56, 0.48, 0.51 |
+| Ptrace Full STW pause, ms | 1.96, 2.05, 1.80, 2.52, 1.74 | 1.84, 2.19, 1.89, 2.05, 1.83 |
+| Ptrace Full total, ms | 25.22, 22.43, 22.51, 30.37, 41.42 | 25.72, 46.57, 25.54, 25.86, 24.07 |
+| KVM Full STW pause, ms | 0.38, 0.57, 0.52, 0.42, 0.38 | 0.40, 0.39, 0.37, 0.39, 0.36 |
+| KVM Full total, ms | 11.74, 25.87, 19.22, 12.95, 22.85 | 18.51, 13.81, 17.90, 12.58, 13.71 |
+| Ptrace Delta STW pause, ms | 0.39, 0.41, 0.41, 0.44, 0.45 | 0.41, 0.49, 0.40, 0.47, 0.40 |
 
-Run keep-2 failed with `live Delta snapshot: SandboxExited`: the guest exits 180 ms after
-printing `P1`, and under load the Delta came too late. Discard is off in that run, so it is the
-bench's timing window, not this change.
+An earlier run of this bench at `8a9b294` (before the anonymous-only restriction) once exited
+101 with `live Delta snapshot: SandboxExited` with discard off: the guest exits 180 ms after
+printing `P1`, and under load the Delta came too late. None of the 10 runs above hit it.
 
 ### Decision
 
-1. **Capture did commit memfd holes; now measured.** With discard off, one Full capture of the
+1. **Capture commits never-written pages; measured.** With discard off, one Full capture of the
    sparse pass leaves 4128 KiB committed for `16/512` and 16416 KiB for eager, against 288 KiB
    for `1/1` (systrap; ptrace and KVM alike). Every backed page is scanned:
    `dirty_pages_scanned` 65 / 1025 / 4097.
-2. **`discard_zero_pages` on by default.** It brings every window back to the touched pages
-   (288 KiB) after capture. Capture time with and without it overlaps in every row on all three
-   platforms (on ptrace and KVM the `64/64` and eager rows lean slower with discard, by less
-   than the spread), and on the dense 16 MiB guest it changes nothing but the 60 KiB of zero pages it
-   frees (16460 -> 16400 KiB). STW pause is unaffected (discard runs in the commit phase);
-   the ptrace medians above move with load, and the equal-load pairs 4–5 overlap.
-3. **Still `16/512`, not eager.** Discard removes eager's memory cost but not its scan cost:
-   a Full capture of the sparse 16 MiB region takes 17.9–30.2 ms for eager against 4.6–8.6 ms
+2. **`discard_zero_pages` on by default, with a measured cost.** It brings every window back to
+   the touched pages after capture. It is not free: the punch holes add 0.4–1.9 ms to a `16/512`
+   capture and 1.8–4.4 ms to `64/64` and eager on systrap (no overlap on those rows), and the
+   ptrace and KVM rows lean the same way. That time is in the background commit, not the
+   stop-the-world pause (pause medians overlap above). On the dense 16 MiB guest it frees
+   the 60 KiB of zero pages (16460 -> 16400 KiB) and the totals overlap. Returning
+   3.75 MiB per sparse 16 MiB of fault-around is worth about a millisecond of background work;
+   turn it off per capture if commit latency matters more than host memory.
+3. **Still `16/512`, not eager.** Discard removes eager's memory cost but not its scan cost: a
+   Full capture of the sparse 16 MiB region takes 17.2–21.6 ms for eager against 4.6–6.5 ms
    for `16/512` on systrap (no overlap), and that grows with every reserved byte of anonymous
-   memory (heap and thread-stack reservations), while eager's dense-touch gain is
-   2.5–3.2 vs 3.5–4.3 µs/page in these runs (about 4 ms per 16 MiB touched). `16/512` is
-   settled against `1/1` and against eager on this host.
+   memory (heap and thread-stack reservations). Eager's dense-touch gain in these runs is
+   2.18–2.45 vs 2.77–3.09 µs/page on systrap (medians), about 2.5 ms per 16 MiB touched.
+   `16/512` is settled against `1/1` and against eager on this host.
 
 Reopen if capture can skip never-written pages without reading them (a `Host` call answering
 `SEEK_DATA`/`SEEK_HOLE` on the backing memfd, which is a `rvisor-kernel-core` contract change),
