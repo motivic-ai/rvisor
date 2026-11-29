@@ -22,6 +22,7 @@ pub mod imds;
 pub mod journal;
 pub mod pool;
 pub mod probe;
+pub mod stage_trace;
 pub mod supervisor;
 pub mod telemetry;
 pub mod wire;
