@@ -155,3 +155,43 @@ Ordered to get real guest workloads running and measured against `runsc` soonest
 11. **M10 D5 & M11 cross-host live move (coarse)**
     - Goal (M10 D5): Ingest NVIDIA driver userspace libraries as an `RVIM` blob layer mounted alongside GPU device nodes (`rvisor-image`, `rvisor-warden`). Depends on: `gpu` swath + native GPU host (`#134`). Size: `small`.
     - Goal (M11): Stream dirty extents/memfds directly between workers during live migration and hand off `VolumeSession` with placement-epoch fencing (`rvisor-worker-pager`, `rvisor-warden-volume`, `rvisor-infra-volume`). Depends on: M5/M9 + multi-machine network (`#229`). Size: `large`.
+
+---
+
+## Decisions
+
+### Made
+
+- **Blob hash, leaf size, cap, compression, fetch unit:** `HashAlgorithm::Sha256Leaf` (`rotary-sha256` multi-lane SHA-256), `DEFAULT_LEAF_SIZE = 64 KiB`, `DEFAULT_BLOB_CAP = 8 MiB`, per-leaf `lz4_flex` (`RVFB`) with raw passthrough on incompressible leaves, `DEFAULT_FETCH_UNIT = 256 KiB`.
+  - Settled by: `crates/rvisor-blob/BENCHMARKS.md` ("Run 1 — Linux 6.18.58").
+  - Reopened if: real WAN S3 request pricing + 64 GiB cold-fault measurements show a 16 MiB cap or 1 MiB fetch unit cuts cold-start latency or API bill without hurting dedupe (`#139`/`#229`).
+- **Ring wakeup & FD passing:** Adaptive brief spin (`DEFAULT_SPIN_ITERS = 1024`) before Dekker-ordered `eventfd` arming (~90x lower p50 RTT than immediate `eventfd`); keep `SCM_RIGHTS` off per-page/per-packet hot paths (`38.6 us` for 1 fd).
+  - Settled by: `crates/rvisor-ring/BENCHMARKS.md` ("Run 1 — Linux 6.18.58").
+  - Reopened if: high-density CPU oversubscription on 64+ sandboxes/host shows spin waste exceeding `eventfd` wakeup savings.
+- **Pager range verification mode:** `VerifyMode::Eager` by default (`295–305 us` eager vs `241–258 us` lazy cold 256 KiB resolve; avoids cross-tenant unverified cache poisoning).
+  - Settled by: `crates/rvisor-worker-pager/BENCHMARKS.md` ("Run 1 & Repeat Run 2 — Linux 6.18.58" / "Decisions Settled").
+  - Reopened if: native arm64 without SHA2 hardware extensions shows verification dominating local-NVMe fetch latency (`#139`).
+- **Delta snapshots & working-set prefetch (`#100`):** Flat CoW 64-way `ExtentTree` (`RVET`, depth-invariant `0.17–0.26 ms` warm restore across depth 1/10/100/full) + tenant-isolated `BlobProfile` (`RVBP`, empty `IndexEnvelope::refs`, `7.74x` cold S3 speedup) + `HotSetHintIndex` (`RVHS`, `60.6x` cold S3 speedup) + `FamilyArenaStore` / `FamilyCollector` for fork trees.
+  - Settled by: `crates/rvisor-worker-pager/BENCHMARKS.md` ("Issue `#100` — Delta Snapshots (`ExtentTree`), `BlobProfile`, `HotSetHintIndex`, and Family Copy-Out") and `crates/rvisor-infra-registry/BENCHMARKS.md` ("Issue `#100` — Wide/Deep Agent Fork-Tree 3-Way GC Comparison").
+  - Reopened if: real multi-GiB guest workloads show extent-tree fragmentation or `HotSetHintIndex` bloat exceeding upload savings.
+- **Global GC vs staging-tier GC (`#62` / `#139`):** Keep `GarbageCollector` (grace period + versioned `DELETE ?versionId=`) as default for versioned S3 (`1,644.7 ms`, `103 req`, `0.07 MiB` vs `S3StagingTier` `5,532.0 ms`, `410 req`, `0.19 MiB` on real `rustfs 1.0.7`); use `S3StagingTier` (`CopyObject`, lazy-del) for unversioned S3 opt-in and `LocalStagingTier` for unversioned POSIX.
+  - Settled by: `crates/rvisor-infra-registry/BENCHMARKS.md` ("Headline Summary", "Decision & Recommendation", and "Real S3 Comparator (`rustfs 1.0.7` in Local Docker) vs `MockS3Server` (Issues `#62` & `#139`)").
+  - Reopened if: real AWS S3 `10^6–10^7` object `ListObjectVersions` tail latency / cost under heavy overwrite churn reverses the comparison (`#139`/`#229`).
+- **Shared-volume lease engine (`#110`):** Retain `rvisor-infra-volume`'s native integer-keyed lease engine + recall-only `BinaryHeap` expiry (`2.0x–63x` faster than `rvisor-lease` adapter and `10.07x` W3 / `18.5x` RPC speedup at 2,000 leases); keep `rvisor-lease` in `[dev-dependencies]` only.
+  - Settled by: `crates/rvisor-infra-volume/BENCHMARKS.md` ("Authoritative Run (Issue `#110` Evaluation)" and "Decision for Issue `#110`").
+  - Reopened if: `rvisor-lease` adds integer keys, exclusive-vs-shared-read/write transitions, directory leases, and recall grace windows at parity speed.
+- **Warden volume client hot path:** Local Exclusive-lease byte-range locks + 4 KiB dirty overlay (`180.6–197.0 ns/tx`, `0` RPCs; `26.2x–34.8x` faster than `SharedWrite`), V3 dir-lease batching (`6` vs `1,010` RPCs), reusable `RxHalf::recv_buf`.
+  - Settled by: `crates/rvisor-warden-volume/BENCHMARKS.md` ("Run Set 1 — Reusable `RingVolumeTransport` RX Buffer" / "Decisions Settled").
+  - Reopened if: multi-sandbox contended workloads show batching latency hurting close-to-open recall tail latency.
+- **Warden `ExtentPool` slab size & `WarmPageCache` batching (`#187`):** `with_min_slab_pages(512)` (2 MiB slabs) to avoid `EMFILE`/KVM memslot exhaustion; 64-page contiguous `WarmPageCache` batching (`1.63x` `Ptrace` restore speedup).
+  - Settled by: `crates/rvisor-warden/BENCHMARKS.md` ("3-Column Cold-Start & Live 16 MiB Guest Snapshot / Lazy Pager Restore (`snapshot_runsc_bench`)").
+  - Reopened if: Step 6 eager `Platform::map` bulk-mapping supersedes per-fault `WarmPageCache` batching.
+
+### Open
+
+- **Real AWS S3 `ListObjectVersions` vs `ListObjectsV2` + `CopyObject` + 24h Lifecycle pricing at `10^5`–`10^7` objects:** Settled by running Step 7 (`real_s3_gc_bench`) against the rented versioned + unversioned AWS S3 buckets (`#139`, `#229`).
+- **Eager bulk `Platform::map` vs demand fault on warm-profile restore:** Settled by Step 6 comparing `snapshot_runsc_bench` full-16-MiB-verify against `runsc`'s `37.12–37.82 ms` in the same run.
+- **Which storage tier counts as durable for manifest commit & volume `fsync` (M4/M9):** Local NVMe disk with async upload vs synchronous remote S3 upload. Settled by bare-metal NVMe `fsync`/`rename` vs real AWS S3 `PUT` latency measurements on rented hardware (`#139`, `#229`).
+- **Live 3-column VFS storage & SQLite/NFS shared-volume performance (`native | runsc | rvisor`):** Settled by Step 5 (`storage_runsc_bench.rs`) and Step 10 (`M9 V7` SQLite rollback-journal + small-file unpack vs local `ExtentFs` and NFS).
+- **Same-host fork child start latency on large dirty heaps (M3 decision 6: peer frozen-extent handoff vs hash+upload):** Settled by measuring 256 MiB / 4 GiB / 64 GiB dirty-heap fork pause + child-start latency once M3 Demo 3 runs on non-nested KVM (`#229`).
+- **Concurrent writers inside one 4 KiB shared-volume extent (M9 decision 5: last-publish-wins vs client rebase on stale extent version):** Settled by M9 V2/V4 workload testing and owner sign-off.
