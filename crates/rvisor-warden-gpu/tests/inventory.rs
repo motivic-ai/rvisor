@@ -300,7 +300,7 @@ fn slot_classes_group_whole_cards_and_mig_slices() {
     pci_ids(&fx, "0000:5e:00.0", "0x20b5\n");
     fx.file(
         &format!("{nv}/gpus/0000:5e:00.0/information"),
-        &information("NVIDIA A100 80GB PCIe", UUID0, "0000:5e:00.0", 2, "No"),
+        &information("NVIDIA A100-PCIE-80GB", UUID0, "0000:5e:00.0", 2, "No"),
     )
     .file(&format!("{nv}/capabilities/gpu0/mig/gi2/access"), &cap(21))
     .file(&format!("{nv}/capabilities/gpu0/mig/gi5/access"), &cap(48));
@@ -324,7 +324,6 @@ fn slot_classes_group_whole_cards_and_mig_slices() {
         pci_vendor_id: 0x10de,
         pci_device_id: 0x20b5,
         memory_mib: 81_920,
-        model: "NVIDIA A100 80GB PCIe".into(),
         driver_version: "580.105.08".into(),
         mig_profile: String::new(),
     };
@@ -332,17 +331,22 @@ fn slot_classes_group_whole_cards_and_mig_slices() {
         pci_vendor_id: 0x10de,
         pci_device_id: 0x2330,
         memory_mib,
-        model: "NVIDIA H100 80GB HBM3".into(),
         driver_version: "580.105.08".into(),
         mig_profile: mig_profile.into(),
     };
-    let slots = |class, count| GpuSlotClass { class, count };
+    let slots = |class, model: &str, count| GpuSlotClass {
+        class,
+        model: model.into(),
+        count,
+    };
+    // gpu1 and gpu2 spell their model differently and are one class, shown under the model
+    // of the slot named first.
     assert_eq!(
         classes,
         [
-            slots(a100, 2),
-            slots(h100("1g.10gb", 10_240), 2),
-            slots(h100("3g.40gb", 40_960), 1),
+            slots(a100, "NVIDIA A100-PCIE-80GB", 2),
+            slots(h100("1g.10gb", 10_240), "NVIDIA H100 80GB HBM3", 2),
+            slots(h100("3g.40gb", 40_960), "NVIDIA H100 80GB HBM3", 1),
         ]
     );
 

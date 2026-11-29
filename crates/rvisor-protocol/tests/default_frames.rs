@@ -2,7 +2,8 @@
 
 //! Frames built without naming a version stay at v2 and keep the bytes they had before
 //! `JOIN_GPU_CLASSES_VERSION` existed, so a build that knows nothing newer than v2 still reads
-//! them. The one frame such a build refuses is a `JoinRequest` its sender framed at v3.
+//! them. The one frame such a build refuses is a `JoinRequest` its sender framed at
+//! `JOIN_GPU_CLASSES_VERSION`.
 //!
 //! `golden/default_frames_v2.txt` holds what the commit named in its first line emitted for
 //! the samples below; `lines()` is what this build emits.
@@ -10,16 +11,17 @@
 use rvisor_protocol::{
     AdmitDecision, Attempt, BlobClass, BlobId, BlobTag, CancelRequest, CancelResponse,
     CancelStatus, DrainRequest, DrainResponse, ExitReason, ExitRecord, ExitReport, FrameHeader,
-    HashAlgorithm, HostArch, HostProbe, JobId, JobLimits, JoinRequest, JoinResponse, LeaderTerm,
-    LeaseRenewRequest, LeaseRenewResponse, LeaseTerm, PlacementEpoch, RECORD_VERSION, ReadyOutcome,
-    RefusalReason, ShardWatermark, SnapshotMode, SnapshotParts, SnapshotRequest, SnapshotResponse,
-    SnapshotStatus, SpawnAdmitReply, SpawnBatch, SpawnItem, SpawnMode, SpawnReadyEvent,
-    SpawnSource, TelemetryBatch, TerminateRequest, TerminateResponse, TerminateStatus,
-    WardenControlMessage, WardenStartColdBoot, WardenStatus, WardenTerminate, WireError,
-    WorkerMessage,
+    HashAlgorithm, HostArch, HostProbe, JOIN_GPU_CLASSES_VERSION, JobId, JobLimits, JoinRequest,
+    JoinResponse, LeaderTerm, LeaseRenewRequest, LeaseRenewResponse, LeaseTerm, PlacementEpoch,
+    RECORD_VERSION, ReadyOutcome, RefusalReason, ShardWatermark, SnapshotMode, SnapshotParts,
+    SnapshotRequest, SnapshotResponse, SnapshotStatus, SpawnAdmitReply, SpawnBatch, SpawnItem,
+    SpawnMode, SpawnReadyEvent, SpawnSource, TelemetryBatch, TerminateRequest, TerminateResponse,
+    TerminateStatus, WardenControlMessage, WardenStartColdBoot, WardenStatus, WardenTerminate,
+    WireError, WorkerMessage,
 };
 
 const GOLDEN: &str = include_str!("golden/default_frames_v2.txt");
+const V: u16 = JOIN_GPU_CLASSES_VERSION;
 
 fn join() -> JoinRequest {
     JoinRequest {
@@ -380,55 +382,54 @@ fn default_frames_are_v2_and_byte_identical_to_the_golden_file() {
 }
 
 #[test]
-fn a_v2_build_reads_a_default_join_and_refuses_a_v3_join() {
+fn a_v2_build_reads_a_default_join_and_refuses_a_join_with_classes() {
     let msg = WorkerMessage::JoinRequest(join());
     let default = msg.encode_frame(7).unwrap();
     assert_eq!(v2_build_decode(&default).unwrap(), msg);
     assert_eq!(default, msg.encode_frame_with_version(2, 7).unwrap());
 
-    let v3 = msg.encode_frame_with_version(3, 7).unwrap();
-    assert_eq!(v2_build_decode(&v3), Err(WireError::UnsupportedVersion(3)));
-    assert_eq!(WorkerMessage::decode_frame(&v3).unwrap().1, msg);
+    let listed = msg.encode_frame_with_version(V, 7).unwrap();
+    assert_eq!(
+        v2_build_decode(&listed),
+        Err(WireError::UnsupportedVersion(V))
+    );
+    assert_eq!(WorkerMessage::decode_frame(&listed).unwrap().1, msg);
 }
 
 #[test]
-fn v3_exists_for_the_join_alone_and_no_session_negotiates_it() {
-    use rvisor_protocol::{
-        JOIN_GPU_CLASSES_VERSION, PROTOCOL_VERSION, is_supported_version,
-        negotiate_protocol_version,
-    };
-    assert_eq!((PROTOCOL_VERSION, JOIN_GPU_CLASSES_VERSION), (2, 3));
-    assert!(is_supported_version(2) && !is_supported_version(3));
-    assert_eq!(negotiate_protocol_version(1, 3), Some(2));
-    assert_eq!(negotiate_protocol_version(3, 3), None);
+fn the_class_list_version_exists_for_the_join_alone_and_no_session_negotiates_it() {
+    use rvisor_protocol::{PROTOCOL_VERSION, is_supported_version, negotiate_protocol_version};
+    assert!(V > PROTOCOL_VERSION && !is_supported_version(V));
+    assert_eq!(negotiate_protocol_version(1, V), Some(PROTOCOL_VERSION));
+    assert_eq!(negotiate_protocol_version(V, V), None);
 
-    let refused = Err(WireError::UnsupportedVersion(3));
+    let refused = Err(WireError::UnsupportedVersion(V));
     for (name, msg) in worker_samples().into_iter().skip(1) {
-        assert_eq!(msg.encode_frame_with_version(3, 7), refused, "{name}");
+        assert_eq!(msg.encode_frame_with_version(V, 7), refused, "{name}");
     }
     for (name, msg) in warden_samples() {
-        assert_eq!(msg.encode_frame_with_version(3, 7), refused, "{name}");
+        assert_eq!(msg.encode_frame_with_version(V, 7), refused, "{name}");
     }
 
-    // Any other frame relabelled v3 is refused at the header, as a v2 build refuses it.
+    // Any other frame relabelled is refused at the header, as a build without the list refuses it.
     for line in GOLDEN.lines().filter(|l| !l.starts_with('#')) {
         let (name, hex) = line.split_once(' ').unwrap();
         let mut frame = unhex(hex);
-        frame[4] = 3;
+        frame[4] = V as u8;
         let header = FrameHeader::decode(&frame);
         let payload = &frame[FrameHeader::WIRE_LEN..];
         let msg_type = u16::from_le_bytes([frame[6], frame[7]]);
         if name == "join_request" {
-            assert_eq!(header.unwrap().version, 3);
+            assert_eq!(header.unwrap().version, V);
             continue;
         }
-        assert_eq!(header, Err(WireError::UnsupportedVersion(3)), "{name}");
+        assert_eq!(header, Err(WireError::UnsupportedVersion(V)), "{name}");
         if name.starts_with("warden_") {
-            let got = WardenControlMessage::decode_payload(3, msg_type, payload);
-            assert_eq!(got, Err(WireError::UnsupportedVersion(3)), "{name}");
+            let got = WardenControlMessage::decode_payload(V, msg_type, payload);
+            assert_eq!(got, Err(WireError::UnsupportedVersion(V)), "{name}");
         } else {
-            let got = WorkerMessage::decode_payload(3, msg_type, payload);
-            assert_eq!(got, Err(WireError::UnsupportedVersion(3)), "{name}");
+            let got = WorkerMessage::decode_payload(V, msg_type, payload);
+            assert_eq!(got, Err(WireError::UnsupportedVersion(V)), "{name}");
         }
     }
 }

@@ -123,8 +123,9 @@ impl HostGpuInventory {
     /// card, a card whose PCI ids could not be read, a whole card that has GPU instances, a
     /// GPU instance procfs does not list or that comes without a profile, a slot named twice,
     /// a string or a class count over the wire bounds. `/dev/dxg` adapters are not slots.
+    /// A class carries the model of its first slot named.
     pub fn slot_classes(&self, slots: &[GpuSlotDetail]) -> io::Result<Vec<GpuSlotClass>> {
-        let mut counts: BTreeMap<GpuClass, u16> = BTreeMap::new();
+        let mut counts: BTreeMap<GpuClass, (String, u16)> = BTreeMap::new();
         for (i, slot) in slots.iter().enumerate() {
             let minor = slot.host_minor;
             let bad = |why: &str| invalid(format!("GPU slot {minor}/{:?}: {why}", slot.mig_gi_id));
@@ -159,15 +160,16 @@ impl HostGpuInventory {
                 pci_vendor_id,
                 pci_device_id,
                 memory_mib: slot.memory_mib,
-                model: gpu.model.clone(),
                 driver_version: nv.driver_version.clone(),
                 mig_profile: slot.mig_profile.clone(),
             };
             let fits = |s: &String| s.len() <= MAX_GPU_CLASS_STRING_LEN;
-            if !(fits(&class.model) && fits(&class.driver_version) && fits(&class.mig_profile)) {
+            if !(fits(&gpu.model) && fits(&class.driver_version) && fits(&class.mig_profile)) {
                 return Err(bad("string over MAX_GPU_CLASS_STRING_LEN"));
             }
-            let count = counts.entry(class).or_default();
+            let (_, count) = counts
+                .entry(class)
+                .or_insert_with(|| (gpu.model.clone(), 0));
             *count = count.checked_add(1).ok_or_else(|| bad("too many slots"))?;
         }
         if counts.len() > MAX_GPU_SLOT_CLASSES {
@@ -178,7 +180,11 @@ impl HostGpuInventory {
         }
         Ok(counts
             .into_iter()
-            .map(|(class, count)| GpuSlotClass { class, count })
+            .map(|(class, (model, count))| GpuSlotClass {
+                class,
+                model,
+                count,
+            })
             .collect())
     }
 }

@@ -1,36 +1,42 @@
 #![forbid(unsafe_code)]
 
-//! `HostProbe::gpu_classes` on `JoinRequest`: carried by a v3 frame, dropped by an older one.
+//! `HostProbe::gpu_classes` on `JoinRequest`: carried by a frame at `JOIN_GPU_CLASSES_VERSION`
+//! (`V`), dropped by any frame below it.
 
 use rvisor_protocol::{
     FrameHeader, GpuClass, GpuSlotClass, HostArch, HostProbe, JOIN_GPU_CLASSES_VERSION,
     JoinRequest, MAX_GPU_CLASS_STRING_LEN, MAX_GPU_SLOT_CLASSES, MIN_SUPPORTED_PROTOCOL_VERSION,
-    PROTOCOL_VERSION, WireError, WorkerMessage,
+    PROTOCOL_VERSION, WireError, WorkerMessage, is_supported_version,
 };
 
+const V: u16 = JOIN_GPU_CLASSES_VERSION;
 const MSG_JOIN_REQ: u16 = 1;
 const BAD: WireError = WireError::InvalidField("host_probe.gpu_classes");
 
-fn class(model: &str, pci_device_id: u16, mig_profile: &str, memory_mib: u32) -> GpuClass {
+fn class(pci_device_id: u16, mig_profile: &str, memory_mib: u32) -> GpuClass {
     GpuClass {
         pci_vendor_id: 0x10de,
         pci_device_id,
         memory_mib,
-        model: model.into(),
         driver_version: "580.105.08".into(),
         mig_profile: mig_profile.into(),
     }
 }
 
-fn slots(class: GpuClass, count: u16) -> GpuSlotClass {
-    GpuSlotClass { class, count }
+fn slots(class: GpuClass, model: &str, count: u16) -> GpuSlotClass {
+    GpuSlotClass {
+        class,
+        model: model.into(),
+        count,
+    }
 }
 
 fn mixed_host() -> Vec<GpuSlotClass> {
+    let (a100, h100) = ("NVIDIA A100 80GB PCIe", "NVIDIA H100 80GB HBM3");
     vec![
-        slots(class("NVIDIA A100 80GB PCIe", 0x20b5, "", 81_920), 2),
-        slots(class("NVIDIA H100 80GB HBM3", 0x2330, "1g.10gb", 10_240), 7),
-        slots(class("NVIDIA H100 80GB HBM3", 0x2330, "3g.40gb", 40_960), 1),
+        slots(class(0x20b5, "", 81_920), a100, 2),
+        slots(class(0x2330, "1g.10gb", 10_240), h100, 7),
+        slots(class(0x2330, "3g.40gb", 40_960), h100, 1),
     ]
 }
 
@@ -75,7 +81,7 @@ fn probe(msg: WorkerMessage) -> HostProbe {
     }
 }
 
-/// A v3 join payload whose class list is `count` followed by `tail`.
+/// A join payload at `V` whose class list is `count` followed by `tail`.
 fn raw_join(count: u16, tail: &[u8]) -> Vec<u8> {
     let mut out = payload(&join(Vec::new()), 2);
     out.extend_from_slice(&count.to_le_bytes());
@@ -97,78 +103,123 @@ fn raw_class(count: u16, model: &[u8], driver_version: &[u8], mig_profile: &[u8]
 }
 
 #[test]
-fn v3_join_round_trips_gpu_classes() {
-    assert_eq!(JOIN_GPU_CLASSES_VERSION, 3);
+fn join_round_trips_gpu_classes() {
+    assert_eq!(V, 4);
     for classes in [Vec::new(), mixed_host()] {
         let msg = join(classes);
-        let frame = msg.encode_frame_with_version(3, 9).unwrap();
+        let frame = msg.encode_frame_with_version(V, 9).unwrap();
         let (hdr, decoded) = WorkerMessage::decode_frame(&frame).unwrap();
-        assert_eq!(hdr.version, 3);
+        assert_eq!(hdr.version, V);
         assert_eq!(decoded, msg);
     }
     assert_eq!(
-        join(Vec::new()).encode_frame_with_version(4, 9),
-        Err(WireError::UnsupportedVersion(4))
+        join(Vec::new()).encode_frame_with_version(V + 1, 9),
+        Err(WireError::UnsupportedVersion(V + 1))
     );
 }
 
-/// One step per field, each with every later field moving the other way.
+/// Below `V` this build says nothing new: a join is refused where the version is not a session
+/// version, and has the layout without the list where it is. So version 3 means whatever
+/// `PROTOCOL_VERSION` makes of it.
 #[test]
-fn wire_order_is_vendor_device_memory_model_driver_profile() {
-    let class = |vendor, device, memory_mib, model: &str, driver: &str, profile: &str| GpuClass {
+fn a_join_below_the_class_list_version_is_a_session_frame_without_the_list() {
+    let bare = payload(&join(Vec::new()), 2);
+    for version in 0..V {
+        let got = join(mixed_host()).encode_frame_with_version(version, 1);
+        if is_supported_version(version) {
+            let frame = got.unwrap();
+            assert_eq!(frame[FrameHeader::WIRE_LEN..], bare[..], "v{version}");
+            let read = decode(version, &bare).unwrap();
+            assert!(probe(read).gpu_classes.is_empty());
+        } else {
+            assert_eq!(got, Err(WireError::UnsupportedVersion(version)));
+            assert_eq!(
+                decode(version, &bare),
+                Err(WireError::UnsupportedVersion(version))
+            );
+        }
+    }
+}
+
+/// One step per field, each with every later field, and the model, moving the other way.
+#[test]
+fn wire_order_is_vendor_device_memory_driver_profile() {
+    let class = |vendor, device, memory_mib, driver: &str, profile: &str| GpuClass {
         pci_vendor_id: vendor,
         pci_device_id: device,
         memory_mib,
-        model: model.into(),
         driver_version: driver.into(),
         mig_profile: profile.into(),
     };
     let ascending = [
-        class(1, 9, 9, "z", "z", "z"),
-        class(2, 1, 9, "z", "z", "z"),
-        class(2, 2, 1, "z", "z", "z"),
-        class(2, 2, 2, "a", "z", "z"),
-        class(2, 2, 2, "b", "a", "z"),
-        class(2, 2, 2, "b", "b", "a"),
-        class(2, 2, 2, "b", "b", "b"),
+        class(1, 9, 9, "z", "z"),
+        class(2, 1, 9, "z", "z"),
+        class(2, 2, 1, "z", "z"),
+        class(2, 2, 2, "a", "z"),
+        class(2, 2, 2, "b", "a"),
+        class(2, 2, 2, "b", "b"),
         // Strings order by their bytes: a prefix first, length does not decide.
-        class(2, 2, 2, "b", "b", "ba"),
-        class(2, 2, 2, "b", "b", "c"),
-        class(2, 2, 2, "b", "b", "é"),
+        class(2, 2, 2, "b", "ba"),
+        class(2, 2, 2, "b", "c"),
+        class(2, 2, 2, "b", "é"),
     ];
     for pair in ascending.windows(2) {
         assert!(pair[0] < pair[1], "{pair:?}");
-        let up = vec![slots(pair[0].clone(), 1), slots(pair[1].clone(), 1)];
-        let down = vec![slots(pair[1].clone(), 1), slots(pair[0].clone(), 1)];
-        let bytes = payload(&join(up.clone()), 3);
-        assert_eq!(probe(decode(3, &bytes).unwrap()).gpu_classes, up);
-        assert_eq!(join(down).encode_frame_with_version(3, 1), Err(BAD));
+        let up = vec![
+            slots(pair[0].clone(), "z", 1),
+            slots(pair[1].clone(), "a", 1),
+        ];
+        let down = vec![up[1].clone(), up[0].clone()];
+        let bytes = payload(&join(up.clone()), V);
+        assert_eq!(probe(decode(V, &bytes).unwrap()).gpu_classes, up);
+        assert_eq!(join(down).encode_frame_with_version(V, 1), Err(BAD));
 
         // The same two classes on the wire in descending order.
         let v2_len = payload(&join(Vec::new()), 2).len();
-        let first = payload(&join(vec![up[0].clone()]), 3)[v2_len + 2..].to_vec();
-        let second = payload(&join(vec![up[1].clone()]), 3)[v2_len + 2..].to_vec();
-        assert_eq!(decode(3, &raw_join(2, &[second, first].concat())), Err(BAD));
+        let first = payload(&join(vec![up[0].clone()]), V)[v2_len + 2..].to_vec();
+        let second = payload(&join(vec![up[1].clone()]), V)[v2_len + 2..].to_vec();
+        assert_eq!(decode(V, &raw_join(2, &[second, first].concat())), Err(BAD));
     }
 }
 
+/// The model is carried and is not part of the class: two entries that differ only in it are
+/// one class named twice.
 #[test]
-fn v3_join_appends_the_class_list_to_the_v2_layout() {
-    let one = vec![slots(class("H100", 0x2330, "1g.10gb", 10_240), 7)];
-    let v3 = payload(&join(one), 3);
+fn model_is_carried_and_does_not_tell_classes_apart() {
+    let h100 = class(0x2330, "", 81_920);
+    let one = join(vec![slots(h100.clone(), "NVIDIA H100 80GB HBM3", 4)]);
+    let other = join(vec![slots(h100.clone(), "H100", 4)]);
+    assert_ne!(payload(&one, V), payload(&other, V));
+    assert_eq!(decode(V, &payload(&other, V)).unwrap(), other);
+    assert_eq!(
+        probe(one).gpu_classes[0].class,
+        probe(other).gpu_classes[0].class
+    );
+
+    let twice = vec![
+        slots(h100.clone(), "H100", 1),
+        slots(h100, "NVIDIA H100", 1),
+    ];
+    assert_eq!(join(twice).encode_frame_with_version(V, 1), Err(BAD));
+}
+
+#[test]
+fn join_appends_the_class_list_to_the_v2_layout() {
+    let one = vec![slots(class(0x2330, "1g.10gb", 10_240), "H100", 7)];
+    let listed = payload(&join(one), V);
     let v2 = payload(&join(Vec::new()), 2);
-    assert_eq!(v3[..v2.len()], v2[..]);
+    assert_eq!(listed[..v2.len()], v2[..]);
 
     let mut tail = vec![1, 0];
     tail.extend_from_slice(&[7, 0, 0xde, 0x10, 0x30, 0x23, 0x00, 0x28, 0, 0]);
     tail.extend_from_slice(b"\x04\x00H100\x0a\x00580.105.08\x07\x001g.10gb");
-    assert_eq!(v3[v2.len()..], tail[..]);
-    assert_eq!(payload(&join(Vec::new()), 3)[v2.len()..], [0, 0]);
+    assert_eq!(listed[v2.len()..], tail[..]);
+    assert_eq!(payload(&join(Vec::new()), V)[v2.len()..], [0, 0]);
 }
 
 #[test]
 fn older_frames_drop_gpu_classes_and_keep_gpu_count() {
-    for version in [1, 2] {
+    for version in MIN_SUPPORTED_PROTOCOL_VERSION..=PROTOCOL_VERSION {
         let bytes = payload(&join(mixed_host()), version);
         assert_eq!(bytes, payload(&join(Vec::new()), version));
         let probe = probe(decode(version, &bytes).unwrap());
@@ -179,69 +230,75 @@ fn older_frames_drop_gpu_classes_and_keep_gpu_count() {
 
 #[test]
 fn a_layout_read_at_the_wrong_version_is_refused() {
-    let v3 = payload(&join(mixed_host()), 3);
+    let listed = payload(&join(mixed_host()), V);
     let v2 = payload(&join(mixed_host()), 2);
     assert_eq!(
-        decode(2, &v3),
-        Err(WireError::TrailingBytes(v3.len() - v2.len()))
+        decode(2, &listed),
+        Err(WireError::TrailingBytes(listed.len() - v2.len()))
     );
     assert!(matches!(
-        decode(3, &v2),
+        decode(V, &v2),
         Err(WireError::BufferTooShort { .. })
     ));
 }
 
 #[test]
 fn every_truncation_and_any_trailing_byte_is_refused() {
-    let mut bytes = payload(&join(mixed_host()), 3);
+    let mut bytes = payload(&join(mixed_host()), V);
     for len in 0..bytes.len() {
         assert!(
             matches!(
-                decode(3, &bytes[..len]),
+                decode(V, &bytes[..len]),
                 Err(WireError::BufferTooShort { .. })
             ),
             "prefix of {len} bytes"
         );
     }
     bytes.push(0);
-    assert_eq!(decode(3, &bytes), Err(WireError::TrailingBytes(1)));
+    assert_eq!(decode(V, &bytes), Err(WireError::TrailingBytes(1)));
 }
 
 #[test]
 fn limits_are_inclusive() {
     let long = "m".repeat(MAX_GPU_CLASS_STRING_LEN);
-    let mut widest = class(&long, 0x2330, &long, u32::MAX);
+    let mut widest = class(0x2330, &long, u32::MAX);
     widest.driver_version = long.clone();
     let mut classes: Vec<_> = (0..MAX_GPU_SLOT_CLASSES as u16 - 1)
-        .map(|device| slots(class("card", device, "", 0), u16::MAX))
+        .map(|device| slots(class(device, "", 0), "card", u16::MAX))
         .collect();
-    classes.push(slots(widest, 1));
+    classes.push(slots(widest, &long, 1));
     let msg = join(classes);
-    let bytes = payload(&msg, 3);
-    assert_eq!(decode(3, &bytes).unwrap(), msg);
+    let bytes = payload(&msg, V);
+    assert_eq!(decode(V, &bytes).unwrap(), msg);
 }
 
 #[test]
 fn encode_refuses_a_malformed_class_list_only_where_it_is_carried() {
-    let a100 = class("NVIDIA A100 80GB PCIe", 0x20b5, "", 81_920);
-    let h100 = class("NVIDIA H100 80GB HBM3", 0x2330, "", 81_920);
+    let a100 = class(0x20b5, "", 81_920);
+    let h100 = class(0x2330, "", 81_920);
     let long = "m".repeat(MAX_GPU_CLASS_STRING_LEN + 1);
     let mut long_driver = a100.clone();
     long_driver.driver_version = long.clone();
     let malformed = [
-        vec![slots(a100.clone(), 0)],
-        vec![slots(h100.clone(), 1), slots(a100.clone(), 1)],
-        vec![slots(a100.clone(), 1), slots(a100.clone(), 2)],
-        vec![slots(class(&long, 0x20b5, "", 0), 1)],
-        vec![slots(class("card", 0x20b5, &long, 0), 1)],
-        vec![slots(long_driver, 1)],
+        vec![slots(a100.clone(), "card", 0)],
+        vec![
+            slots(h100.clone(), "card", 1),
+            slots(a100.clone(), "card", 1),
+        ],
+        vec![
+            slots(a100.clone(), "card", 1),
+            slots(a100.clone(), "card", 2),
+        ],
+        vec![slots(class(0x20b5, "", 0), &long, 1)],
+        vec![slots(class(0x20b5, &long, 0), "card", 1)],
+        vec![slots(long_driver, "card", 1)],
         (0..=MAX_GPU_SLOT_CLASSES as u16)
-            .map(|device| slots(class("card", device, "", 0), 1))
+            .map(|device| slots(class(device, "", 0), "card", 1))
             .collect(),
     ];
     for classes in malformed {
         let msg = join(classes);
-        assert_eq!(msg.encode_frame_with_version(3, 1), Err(BAD), "{msg:?}");
+        assert_eq!(msg.encode_frame_with_version(V, 1), Err(BAD), "{msg:?}");
         // A frame that drops the list is the frame of a host that reported none.
         for version in MIN_SUPPORTED_PROTOCOL_VERSION..=PROTOCOL_VERSION {
             assert_eq!(payload(&msg, version), payload(&join(Vec::new()), version));
@@ -252,29 +309,29 @@ fn encode_refuses_a_malformed_class_list_only_where_it_is_carried() {
 #[test]
 fn decode_bounds_every_length_and_refuses_a_malformed_class_list() {
     let good = raw_class(1, b"H100", b"580.105.08", b"");
-    assert!(decode(3, &raw_join(1, &good)).is_ok());
+    assert!(decode(V, &raw_join(1, &good)).is_ok());
 
     // Lengths over the bounds are refused before the bytes they claim are looked at.
     assert_eq!(
-        decode(3, &raw_join(MAX_GPU_SLOT_CLASSES as u16 + 1, &[])),
+        decode(V, &raw_join(MAX_GPU_SLOT_CLASSES as u16 + 1, &[])),
         Err(BAD)
     );
     let over = (MAX_GPU_CLASS_STRING_LEN as u16 + 1).to_le_bytes();
     let mut long_model = good[..10].to_vec();
     long_model.extend_from_slice(&over);
-    assert_eq!(decode(3, &raw_join(1, &long_model)), Err(BAD));
+    assert_eq!(decode(V, &raw_join(1, &long_model)), Err(BAD));
 
     let zero_count = raw_class(0, b"H100", b"580.105.08", b"");
-    assert_eq!(decode(3, &raw_join(1, &zero_count)), Err(BAD));
+    assert_eq!(decode(V, &raw_join(1, &zero_count)), Err(BAD));
 
     let bad_utf8 = raw_class(1, &[0xff, 0xfe], b"580.105.08", b"");
-    assert_eq!(decode(3, &raw_join(1, &bad_utf8)), Err(BAD));
+    assert_eq!(decode(V, &raw_join(1, &bad_utf8)), Err(BAD));
 
     let slice = raw_class(1, b"H100", b"580.105.08", b"1g.10gb");
     let ascending = [good.clone(), slice.clone()].concat();
-    assert!(decode(3, &raw_join(2, &ascending)).is_ok());
+    assert!(decode(V, &raw_join(2, &ascending)).is_ok());
     let descending = [slice, good.clone()].concat();
-    assert_eq!(decode(3, &raw_join(2, &descending)), Err(BAD));
+    assert_eq!(decode(V, &raw_join(2, &descending)), Err(BAD));
     let duplicate = [good.clone(), good].concat();
-    assert_eq!(decode(3, &raw_join(2, &duplicate)), Err(BAD));
+    assert_eq!(decode(V, &raw_join(2, &duplicate)), Err(BAD));
 }

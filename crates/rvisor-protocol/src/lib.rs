@@ -48,8 +48,9 @@ pub const MIN_SUPPORTED_PROTOCOL_VERSION: u16 = 1;
 ///
 /// It is above [`PROTOCOL_VERSION`] on purpose. No frame is built at it unless the sender
 /// names it, no session negotiates it, and `JoinRequest` is the only message that has it: a
-/// build that knows nothing newer than [`PROTOCOL_VERSION`] refuses the frame header.
-pub const JOIN_GPU_CLASSES_VERSION: u16 = 3;
+/// build that does not know it refuses the frame header. It is not 3: that number is left to
+/// the next session version, where a join keeps the v2 layout.
+pub const JOIN_GPU_CLASSES_VERSION: u16 = 4;
 
 /// Current fixed-layout persisted log record version.
 pub const RECORD_VERSION: u16 = 1;

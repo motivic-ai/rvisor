@@ -11,7 +11,7 @@ use crate::{
     is_supported_version,
 };
 
-/// A session version, or the one frame above it: a `JoinRequest` at [`JOIN_GPU_CLASSES_VERSION`].
+/// A session version, or a `JoinRequest` at [`JOIN_GPU_CLASSES_VERSION`].
 fn is_supported_frame(version: u16, msg_type: u16) -> bool {
     is_supported_version(version)
         || (version == JOIN_GPU_CLASSES_VERSION && msg_type == WorkerMessage::MSG_JOIN_REQ)
@@ -82,22 +82,21 @@ pub enum HostArch {
 /// Most GPU slot classes one host may report in [`HostProbe::gpu_classes`].
 pub const MAX_GPU_SLOT_CLASSES: usize = 64;
 
-/// Longest `model`, `driver_version` or `mig_profile` of a [`GpuClass`], in bytes.
+/// Longest `model`, `driver_version` or `mig_profile` of a [`GpuSlotClass`], in bytes.
 pub const MAX_GPU_CLASS_STRING_LEN: usize = 128;
 
-/// What a GPU placement or a GPU restore has to match exactly. Nothing in it identifies a host.
+/// What a GPU restore has to match exactly; a new job matches all of it but `driver_version`.
+/// Nothing in it identifies a host.
 ///
-/// Wire rule: classes compare by `pci_vendor_id`, then `pci_device_id`, `memory_mib`, `model`,
+/// Wire rule: classes compare by `pci_vendor_id`, then `pci_device_id`, `memory_mib`,
 /// `driver_version`, `mig_profile`, strings by their bytes. `Ord` is derived, so the fields
 /// must stay declared in that order.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Hash, Ord, PartialOrd)]
 pub struct GpuClass {
     pub pci_vendor_id: u16,
     pub pci_device_id: u16,
-    /// Memory of one slot in MiB (`0` when the worker did not determine it).
+    /// Memory of one slot in MiB.
     pub memory_mib: u32,
-    /// Card model as the driver names it, e.g. `NVIDIA H100 80GB HBM3`.
-    pub model: String,
     /// Host driver version, e.g. `580.105.08`.
     pub driver_version: String,
     /// MIG profile (e.g. `1g.10gb`) when a slot is a slice of a card; empty for a whole card.
@@ -108,6 +107,9 @@ pub struct GpuClass {
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub struct GpuSlotClass {
     pub class: GpuClass,
+    /// Card model as the driver names it, e.g. `NVIDIA H100 80GB HBM3`. For display only: it
+    /// is not part of the class, and two hosts may spell it differently for one class.
+    pub model: String,
     pub count: u16,
 }
 
@@ -132,7 +134,7 @@ pub struct HostProbe {
     pub warden_build_digest: Digest,
     /// Assignable GPU slots by class: strictly ascending by [`GpuClass`], no zero `count`, at
     /// most [`MAX_GPU_SLOT_CLASSES`]. Carried, and checked, only by a `JoinRequest` framed at
-    /// [`JOIN_GPU_CLASSES_VERSION`]; a v1 or v2 frame, which is what `encode_frame` builds,
+    /// [`JOIN_GPU_CLASSES_VERSION`]; a frame below it, which is what `encode_frame` builds,
     /// drops it unread and its reader sees `gpu_count` alone.
     pub gpu_classes: Vec<GpuSlotClass>,
 }
@@ -621,7 +623,7 @@ impl WorkerMessage {
                         put_u16(&mut payload, slot.class.pci_vendor_id);
                         put_u16(&mut payload, slot.class.pci_device_id);
                         put_u32(&mut payload, slot.class.memory_mib);
-                        put_str(&mut payload, &slot.class.model)?;
+                        put_str(&mut payload, &slot.model)?;
                         put_str(&mut payload, &slot.class.driver_version)?;
                         put_str(&mut payload, &slot.class.mig_profile)?;
                     }
@@ -909,16 +911,21 @@ impl WorkerMessage {
                         return Err(WireError::InvalidField(GPU_CLASSES_FIELD));
                     }
                     for _ in 0..count {
+                        let count = cur.get_u16()?;
+                        let pci_vendor_id = cur.get_u16()?;
+                        let pci_device_id = cur.get_u16()?;
+                        let memory_mib = cur.get_u32()?;
+                        let model = cur.get_gpu_class_str()?;
                         gpu_classes.push(GpuSlotClass {
-                            count: cur.get_u16()?,
                             class: GpuClass {
-                                pci_vendor_id: cur.get_u16()?,
-                                pci_device_id: cur.get_u16()?,
-                                memory_mib: cur.get_u32()?,
-                                model: cur.get_gpu_class_str()?,
+                                pci_vendor_id,
+                                pci_device_id,
+                                memory_mib,
                                 driver_version: cur.get_gpu_class_str()?,
                                 mig_profile: cur.get_gpu_class_str()?,
                             },
+                            model,
+                            count,
                         });
                     }
                     validate_gpu_classes(&gpu_classes)?;
@@ -1317,7 +1324,7 @@ fn validate_gpu_classes(classes: &[GpuSlotClass]) -> Result<(), WireError> {
         && classes.windows(2).all(|w| w[0].class < w[1].class)
         && classes.iter().all(|slot| {
             let c = &slot.class;
-            slot.count != 0 && fits(&c.model) && fits(&c.driver_version) && fits(&c.mig_profile)
+            slot.count != 0 && fits(&slot.model) && fits(&c.driver_version) && fits(&c.mig_profile)
         });
     if ok {
         Ok(())
