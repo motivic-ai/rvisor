@@ -52,11 +52,11 @@
    - **Depends on:** `rvisor-worker --personality data` (merged, PR #182); `kernel` x86-64 warden guest execution & guest-to-warden channel seam (Issues #13, #172); `devex` `rvisor-bench` integration.
    - **Size:** Medium.
 
-3. **Move `rvisor-infra-data` + `python/src/rvisor/data_client.py` from `RVDT` v1 to `RVRP` v2, after one more `rvisor-rpc` hook.**
-   - **State:** the 5 hooks are in PR #231. `DataRpcHandler` / `DataRpcServer` (`src/rpc.rs`) serve `DataService` over `RvrpServer` and are tested (`tests/rvrp.rs`), but the same-run bench (`tests/rvrp_bench.rs`, decision 4) loses on pipelined durable bursts and long-poll wakes, so `main.rs` still serves `RVDT`.
-   - **Next:** `[to:devex]` ask: call `flush_durable_batch` (or a new end-of-chunk hook) whenever a read chunk contained a `FLAG_DURABLE` call, parked or not. Then park burst-eligible durable writes into a per-connection list and commit them in the hook on the connection thread; re-run `rvrp_bench`; if level, swap `DataServer` onto `RvrpServer`, move `DataClient`, `replication.rs` peer calls and `data_client.py` onto `RVRP` framing, rewrite `WIRE_PROTOCOL.md` section 1, delete the `RVDT` framing, and port the raw-frame tests in `tests/integration.rs`.
-   - **Done when:** `cargo test -p rvisor-rpc -p rvisor-infra-data` exits 0; `cargo xtask e2e` passes `0 failed, 0 skipped`; `rvrp_bench` same-trial ratios level on all six cases; 3-trial `comparator_bench` matches the `RVDT` numbers within spread.
-   - **Depends on:** Step 1; the `rvisor-rpc` hook above (devex).
+3. **Re-measure `RVDT` v1 vs `RVRP` v2 for `rvisor-infra-data` once `rvisor-rpc` has the hook in issue #321; move only if level.**
+   - **State:** `DataRpcHandler` / `DataRpcServer` (`src/rpc.rs`) serve `DataService` over `RvrpServer`, tested by `tests/rvrp.rs`. The same-run bench (`tests/rvrp_bench.rs`, decision 4) did not show them level, so `main.rs` serves `RVDT`.
+   - **Next:** issue #321 asks devex to call `flush_durable_batch` (or a new end-of-chunk hook) whenever a read chunk contained a `FLAG_DURABLE` call, parked or not. With it, commit parked durable writes as one burst inside the hook on the connection thread and re-run `rvrp_bench`; the long-poll hop needs its own answer. If every row is level, the move also covers `DataClient`, the `replication.rs` peer calls, `python/src/rvisor/data_client.py`, `WIRE_PROTOCOL.md`, the raw-frame tests in `tests/integration.rs`, and the per-connection gaps listed in `WIRE_PROTOCOL.md` section 6.
+   - **Done when:** `rvrp_bench` shows every row level; then `cargo test -p rvisor-rpc -p rvisor-infra-data` exits 0, `cargo xtask e2e` passes `0 failed, 0 skipped`, and 3-trial `comparator_bench` matches the `RVDT` numbers within spread.
+   - **Depends on:** Step 1; issue #321 (devex).
    - **Size:** Medium.
 
 4. **Expose Multi-Raft CLI flags on `rvisor-infra-data` and wire `DataService::live_blob_roots()` into `rvisor-infra-registry` GC (M4/M9 GC safety).**
@@ -112,9 +112,13 @@
    - **Settled by:** `crates/rvisor-worker-data/BENCHMARKS.md` ("Spread Summary", Sections 1 & 2 at `bc153c7`): single-reader `ShmRing` Queue (`batch=64`) reaches `144.70–147.52 M msgs/s` (64 B, 45.7–46.2× competing multi-reader broker) and `27.07–28.25 GiB/s` (4 KiB); cross-process `WardenDataClient <-> WorkerDataDaemon` over `RingPair` hits `43.55–44.46 M msgs/s` (64 B, `batch=256`) and `240 ns` p50 `Ping` RTT.
    - **Reopen if:** Multi-reader overwriting same-machine `Ring` requires >44 M msgs/s without relay mediation (if so, add the `unsafe` overwriting ring inside `rvisor-ring`, as agreed with `storage` on Issue #110).
 
-4. **Keep `RVDT` v1 as the served protocol for now; move to `RVRP` v2 (`rvisor_rpc::RvrpServer`) once `rvisor-rpc` calls its end-of-chunk hook for parked durable calls.**
-   - **Settled by:** `crates/rvisor-infra-data/BENCHMARKS.md` ("`RVDT` v1 server vs `RVRP` v2", `794bc90`, `cargo test --release -p rvisor-infra-data --test rvrp_bench -- --ignored --nocapture --test-threads=1`, two runs × 6 trials, same-trial pairs). Level: `RingAppend 64 B B=1024 pipe=8` (`RVRP`/`RVDT` median 1.00 / 0.95), `DictGet 16c B=64` (0.93 / 0.92, spread 0.52–1.83), `CounterAdd 16c P=1 fdatasync` (1.09 / 0.94). Lost: `CounterAdd 16c P=16 fdatasync` 0.53–0.91 in all 6 trials of run 1 (median 0.88; run 2 median 0.85), and long-poll `RingFetch` wake 0.71–0.96 in all 12 trials (p50 157.9–200.6 µs vs 80.5–181.6 µs). Both come from parking: a call that may block runs on a per-connection worker and its reply crosses back to the event loop (two hops per durable wave, one per wake). Parking cannot be skipped today: running durable writes inline (`RVRP-inline`) keeps P=1 level but loses the burst (0.04–0.09× at P=16), because `flush_durable_batch` only runs when a durable call returned `Ready`.
-   - **Reopen when:** `rvisor-rpc` invokes the end-of-chunk hook for chunks with parked `FLAG_DURABLE` calls (ask drafted for `[to:devex]`). Then commit parked durable writes as one burst inside the hook on the connection thread, re-run `rvrp_bench`, and migrate (server, `DataClient`, `python/src/rvisor/data_client.py`, `WIRE_PROTOCOL.md`, delete `RVDT` framing) if `CounterAdd` P=16 and the long-poll pairs come out level. `DataRpcServer` / `DataRpcHandler` (`src/rpc.rs`, `tests/rvrp.rs`) are already in the crate for that.
+4. **Keep `RVDT` v1 as the served protocol; `RvrpServer` (PR #231 hooks) was not shown level with it.**
+   - **Settled by:** `crates/rvisor-infra-data/BENCHMARKS.md` ("`RVDT` v1 server vs `RVRP` v2", `794bc90`, `cargo test --release -p rvisor-infra-data --test rvrp_bench -- --ignored --nocapture --test-threads=1`, two runs × 6 same-trial pairs). One reading for every row:
+     - Loss: long-poll `RingFetch` wake, with `RVRP` behind in 12/12 pairs (0.71–0.96).
+     - Probable small losses, behind in 11/12 pairs: `DictGet 1c P=1` (medians 0.92 / 0.96), `RingAppend 64 B B=1024 pipe=8` (0.94 / 0.99), and `CounterAdd 16c P=16 fdatasync` (0.83 / 0.85). The P=16 ratios span 0.53–1.30, so that row is "not shown level", not a sized loss.
+     - Undecided, behind in 9/12 pairs: `DictGet 16c B=64` and `CounterAdd 16c P=1 fdatasync`.
+     - Cause: parked calls run on a per-connection worker and their replies cross back to the event loop. Parking cannot be skipped today: inline durable writes lose the burst (0.04–0.09× at P=16), because `flush_durable_batch` only runs when a durable call returned `Ready`.
+   - **Reopen when:** issue #321 (`rvisor-rpc` end-of-chunk hook for parked `FLAG_DURABLE` calls) lands, or anything else changes the parked path. Re-run `rvrp_bench`. Move only if every row comes out level.
 
 5. **Pipelined durable burst coalescing + decoupled `GroupCommitHandle` + disk-backed WAL without duplicate RAM clones + slice-by-16 pure-Rust CRC32C (Wave 3, `222bcdf`, not yet on `main`).**
    - **Settled by:** `crates/rvisor-infra-data/COMPARATOR_BENCHMARKS.md` on branch `data-wave3-lease-raft-hillclimb` (`3578225`, "Before vs. After Wave 3"): `CounterAdd 16c P=16 WAL fdatasync` jumped **25.75×** (`3.3–5.5k -> 127.0–158.4k ops/s`, beating Valkey 7.2 `106.9–119.9k` by **1.17×**); `Lock 16c fdatasync` jumped **1.61×** (**1.47×** Valkey); `RingAppend 4 KiB B=256 WAL buf` jumped **1.59×** (**1.46×** NATS JS File).
@@ -167,7 +171,7 @@
 ## 6. Asked of Others
 
 - **From `devex` (Issue #111, PR #185 comment `7257807604`):**
-  - The 5 hooks are in PR #231. One more, measured in decision 4: call `flush_durable_batch` (or a new end-of-chunk hook) at the end of every read chunk that contained a `FLAG_DURABLE` call, including parked ones, so pipelined durable writes can be committed as one burst on the connection thread without two thread hops (Step 3).
+  - The 5 hooks are in PR #231. One more, issue #321 (decision 4): call `flush_durable_batch` (or a new end-of-chunk hook) at the end of every read chunk that contained a `FLAG_DURABLE` call, including parked ones, so pipelined durable writes can be committed as one burst on the connection thread without two thread hops (Step 3).
   - Coordinate `rvisor-bench` 3-column (`native | runsc | rvisor`) guest data-primitive scoreboard integration once the warden guest channel is wired (Step 2).
 - **From `control` (Issues #113, #216):**
   - Implement a `bare` supervised-process `JobRuntime` variant (`runtime` byte reserved in `rvisor-protocol`) and `rvisor-worker` supervisor path so `rvisor-infra-data` replicas run as non-reclaimable `bare` jobs on `on-demand` capacity (Step 7).

@@ -18,7 +18,7 @@ use rvisor_infra_data::{
     DataRpcHandler, DataRpcServer, DataService, DataServiceConfig, DurabilityMode, ListenEndpoint,
     LocalWalDataLog, ObjectKind, Opcode, SystemClock,
 };
-use rvisor_rpc::{CallOptions, ClientConnectConfig, SyncClientConn, UnaryCall};
+use rvisor_rpc::{CallOptions, ClientConn, ClientConnectConfig, SyncClientConn, UnaryCall};
 
 struct TempDir(PathBuf);
 
@@ -263,4 +263,20 @@ fn calls_behind_a_parked_call_keep_connection_order() {
     let _tail = r.read_u64().unwrap();
     assert_eq!(r.read_u32().unwrap(), 0);
     assert!(replies[1].is_ok());
+}
+
+#[test]
+fn unary_call_split_across_frames_is_rejected() {
+    let server = start(DataService::in_memory());
+    let BoundAddress::Tcp(addr) = server.bound_addr() else {
+        unreachable!()
+    };
+    let conn = ClientConn::connect(*addr, ClientConnectConfig::default()).expect("connect");
+    let mut stream = conn
+        .open_stream(method_id(Opcode::Ping), &CallOptions::default())
+        .expect("open");
+    stream.send(&7u64.to_le_bytes()).expect("send");
+    stream.close_send().expect("half-close");
+    let err = stream.recv_next().expect_err("must be rejected");
+    assert_eq!(err.code, rvisor_rpc::StatusCode::InvalidArgument, "{err:?}");
 }

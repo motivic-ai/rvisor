@@ -511,6 +511,34 @@ fn ring_fetch_longpoll(proto: Proto) -> Res {
     })
 }
 
+/// Median of a sorted slice (mean of the two middle values for an even count).
+fn median(sorted: &[f64]) -> f64 {
+    let n = sorted.len();
+    if n % 2 == 1 {
+        sorted[n / 2]
+    } else {
+        (sorted[n / 2 - 1] + sorted[n / 2]) / 2.0
+    }
+}
+
+/// `git` HEAD of the checkout and whether the tree is dirty, so a log records its commit.
+fn checkout_commit() -> String {
+    let git = |args: &[&str]| {
+        std::process::Command::new("git")
+            .args(args)
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+    };
+    match (git(&["rev-parse", "HEAD"]), git(&["status", "--porcelain"])) {
+        (Some(head), Some(st)) if st.is_empty() => head,
+        (Some(head), Some(_)) => format!("{head} (dirty tree)"),
+        _ => "unknown (git unavailable)".into(),
+    }
+}
+
 fn row(label: &str, unit: &str, proto: Proto, r: Res) {
     println!(
         "  {label:<38} {:<11} {:>12.0} {unit:<7} p50={:>8.1}us p99={:>9.1}us",
@@ -565,6 +593,7 @@ fn rvdt_vs_rvrp_same_run() {
         .collect();
     let mut rates = vec![Vec::<[f64; 3]>::new(); selected.len()];
     println!("=== rvisor-infra-data: RVDT v1 DataServer vs RVRP v2 RvrpServer (same run) ===");
+    println!("commit: {}", checkout_commit());
     for trial in 0..trials {
         println!("--- trial {}/{trials} ---", trial + 1);
         for (i, (label, unit, f, inline)) in selected.iter().enumerate() {
@@ -605,7 +634,7 @@ fn rvdt_vs_rvrp_same_run() {
                     "ratio {:.2}-{:.2} (median {:.2})",
                     ratios[0],
                     ratios[ratios.len() - 1],
-                    ratios[ratios.len() / 2]
+                    median(&ratios)
                 )
             };
             println!(

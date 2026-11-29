@@ -166,10 +166,13 @@ struct ConnWorker {
     cv: Condvar,
     pending: AtomicUsize,
     running_stream: AtomicU64,
+    stopping: AtomicBool,
 }
 
+type WorkerThreads = Arc<Mutex<Vec<JoinHandle<()>>>>;
+
 impl ConnWorker {
-    fn spawn(service: Arc<DataService>, conn_id: u64) -> Arc<Self> {
+    fn spawn(service: Arc<DataService>, conn_id: u64, threads: &WorkerThreads) -> Arc<Self> {
         let w = Arc::new(Self {
             service,
             conn_id,
@@ -181,13 +184,19 @@ impl ConnWorker {
             cv: Condvar::new(),
             pending: AtomicUsize::new(0),
             running_stream: AtomicU64::new(0),
+            stopping: AtomicBool::new(false),
         });
         let runner = Arc::clone(&w);
         let spawned = thread::Builder::new()
             .name("rvisor-data-rvrp-slow".into())
             .spawn(move || runner.run());
-        if spawned.is_err() {
-            w.queue.lock().unwrap_or_else(|e| e.into_inner()).closed = true;
+        match spawned {
+            Ok(h) => {
+                let mut list = threads.lock().unwrap_or_else(|e| e.into_inner());
+                list.retain(|h| !h.is_finished());
+                list.push(h);
+            }
+            Err(_) => w.queue.lock().unwrap_or_else(|e| e.into_inner()).closed = true,
         }
         w
     }
@@ -208,6 +217,8 @@ impl ConnWorker {
     }
 
     fn close(&self) {
+        // Pairs with `run_one`: either it sees `stopping`, or we see its stream and cancel it.
+        self.stopping.store(true, Ordering::SeqCst);
         let dropped: Vec<Parked> = {
             let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
             q.closed = true;
@@ -215,7 +226,7 @@ impl ConnWorker {
         };
         drop(dropped);
         self.cv.notify_one();
-        let sid = self.running_stream.load(Ordering::Acquire);
+        let sid = self.running_stream.load(Ordering::SeqCst);
         if sid != 0 {
             self.service.cancel_stream_for_conn(self.conn_id, sid);
         }
@@ -260,6 +271,10 @@ impl ConnWorker {
                 batch.extend(q.calls.drain(..));
             }
             while let Some(call) = batch.pop_front() {
+                if self.stopping.load(Ordering::SeqCst) {
+                    call.responder.finish_err(closed_err());
+                    continue;
+                }
                 if self.is_burst_candidate(&call)
                     && batch.front().is_some_and(|c| self.is_burst_candidate(c))
                 {
@@ -295,7 +310,12 @@ impl ConnWorker {
                 .finish_err(RpcError::new(RpcStatus::Cancelled, "cancelled by peer"));
             return;
         }
-        self.running_stream.store(call.stream_id, Ordering::Release);
+        self.running_stream.store(call.stream_id, Ordering::SeqCst);
+        if self.stopping.load(Ordering::SeqCst) {
+            self.running_stream.store(0, Ordering::SeqCst);
+            call.responder.finish_err(closed_err());
+            return;
+        }
         let (res, _) = self.service.dispatch_frame_for_conn(
             self.conn_id,
             call.opcode,
@@ -304,7 +324,7 @@ impl ConnWorker {
             call.payload,
             out,
         );
-        self.running_stream.store(0, Ordering::Release);
+        self.running_stream.store(0, Ordering::SeqCst);
         finish(
             call.responder,
             res.map(|()| out.as_slice()).map_err(|e| to_rpc_error(&e)),
@@ -313,6 +333,10 @@ impl ConnWorker {
             *out = BinWriter::with_capacity(64 * 1024);
         }
     }
+}
+
+fn closed_err() -> RpcError {
+    RpcError::new(RpcStatus::Cancelled, "connection closed")
 }
 
 fn push_burst(
@@ -364,6 +388,7 @@ static NEXT_CONN_ID: AtomicU64 = AtomicU64::new(1 << 32);
 pub struct DataRpcHandler {
     service: Arc<DataService>,
     inline_durable_writes: bool,
+    workers: WorkerThreads,
 }
 
 impl DataRpcHandler {
@@ -371,6 +396,7 @@ impl DataRpcHandler {
         Self {
             service,
             inline_durable_writes: false,
+            workers: Arc::default(),
         }
     }
 
@@ -394,6 +420,14 @@ impl DataRpcHandler {
         reply_out: &mut Vec<u8>,
         responder: Option<&LazyResponder<'_>>,
     ) -> Result<UnaryAction, RpcError> {
+        // `RvrpServer` runs a unary call opened without `FLAG_HALF_CLOSE` on its own thread,
+        // outside this connection's state and order; data calls must be one `OPEN` frame.
+        let Some(responder) = responder else {
+            return Err(RpcError::new(
+                RpcStatus::InvalidArgument,
+                "data calls must be a single OPEN frame with FLAG_HALF_CLOSE",
+            ));
+        };
         let opcode = opcode_of(ctx.method_id).ok_or_else(|| {
             RpcError::new(
                 RpcStatus::Unimplemented,
@@ -415,12 +449,9 @@ impl DataRpcHandler {
                 .worker
                 .as_ref()
                 .is_some_and(|w| w.pending.load(Ordering::Acquire) > 0);
-            if let Some(responder) = responder
-                && !always_inline
-                && (queued || self.parks(opcode, flags, body))
-            {
+            if !always_inline && (queued || self.parks(opcode, flags, body)) {
                 let worker = conn.worker.get_or_insert_with(|| {
-                    ConnWorker::spawn(Arc::clone(&self.service), conn.conn_id)
+                    ConnWorker::spawn(Arc::clone(&self.service), conn.conn_id, &self.workers)
                 });
                 let parked = Parked {
                     opcode,
@@ -500,6 +531,7 @@ pub struct DataRpcServer {
     bound: BoundAddress,
     stop: Arc<AtomicBool>,
     reaper: Option<JoinHandle<()>>,
+    workers: WorkerThreads,
 }
 
 impl DataRpcServer {
@@ -510,6 +542,7 @@ impl DataRpcServer {
         max_connections: usize,
     ) -> Result<Self, DataError> {
         let service = Arc::clone(&handler.service);
+        let workers = Arc::clone(&handler.workers);
         let handler: Arc<dyn RpcHandler> = Arc::new(handler);
         let mut cfg = RvrpServerConfig {
             max_message_bytes: MAX_DATA_FRAME_LEN,
@@ -545,6 +578,7 @@ impl DataRpcServer {
             bound,
             stop,
             reaper: Some(reaper),
+            workers,
         })
     }
 
@@ -556,11 +590,16 @@ impl DataRpcServer {
         &self.service
     }
 
-    /// Wake blocked waiters, stop the listener and connections, and join the reaper.
+    /// Wake blocked waiters, stop the listener and connections, and join the reaper and
+    /// every connection worker, so no thread still holds the service afterwards.
     pub fn shutdown(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
         self.service.signal_shutdown();
         self.server.shutdown();
+        let workers = std::mem::take(&mut *self.workers.lock().unwrap_or_else(|e| e.into_inner()));
+        for h in workers {
+            let _ = h.join();
+        }
         if let Some(h) = self.reaper.take() {
             let _ = h.join();
         }
