@@ -2032,8 +2032,9 @@ impl PumpShared {
 }
 
 /// Reusable warden-side event-driven shared-memory NIC pump bridging [`WardenShmNicHandle`] to
-/// any [`WardenNicDriver`] with zero busy-spin polling, microsecond `eventfd` RX wakeup,
-/// condvar-parked TX + timer wheel, and exact live-migration cursor handoff.
+/// any [`WardenNicDriver`]: `eventfd` RX wakeup, TX pushed inline on the thread that queued it,
+/// a condvar-parked TX/timer thread woken only for timers and backpressure, and exact
+/// live-migration cursor handoff.
 pub struct WardenShmNicPump {
     driver: Arc<dyn WardenNicDriver>,
     shared: Arc<PumpShared>,

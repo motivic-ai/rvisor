@@ -124,6 +124,7 @@ fn median_min_max(mut v: Vec<f64>) -> (f64, f64, f64) {
 
 type Queue = Mutex<VecDeque<(NicFrameMeta, Vec<u8>)>>;
 
+#[allow(clippy::type_complexity)]
 fn drain_queue(
     q: &Queue,
     emit: &mut dyn FnMut(NicFrameMeta, &[u8]) -> Result<(), ShmNicError>,
