@@ -2134,7 +2134,6 @@ fn fixed_root_identity() {
 fn mmap_flags_follow_linux_do_mmap() {
     const MAP_SHARED: u64 = 0x01;
     const MAP_SHARED_VALIDATE: u64 = 0x03;
-    const MAP_FIXED: u64 = 0x10;
     const MAP_32BIT: u64 = 0x40;
     const MAP_GROWSDOWN: u64 = 0x100;
     const MAP_FIXED_NOREPLACE: u64 = 0x10_0000;
