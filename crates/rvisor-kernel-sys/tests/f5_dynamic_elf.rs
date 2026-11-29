@@ -771,8 +771,10 @@ fn f5_rejects_truncated_images_huge_phdr_tables_and_bad_vdso_base() {
         X86_64_LAYOUT.default_pie_base,
     ] {
         let e = env(arch);
-        let mut spec = ElfLoadSpec::default();
-        spec.vdso_base = Some(bad);
+        let spec = ElfLoadSpec {
+            vdso_base: Some(bad),
+            ..ElfLoadSpec::default()
+        };
         let res = load_elf64(
             &e.mm,
             &e.thread,

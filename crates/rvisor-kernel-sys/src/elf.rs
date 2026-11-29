@@ -786,7 +786,7 @@ impl<'a> ElfFile<'a> {
         let mut raw = vec![0u8; table.len()];
         read_exact(mm, image, size, table.start as u64, &mut raw)?;
         let mut phdrs = Vec::with_capacity(usize::from(ehdr.e_phnum));
-        for (index, chunk) in raw.chunks_exact(ELF64_PHDR_SIZE).enumerate() {
+        for (index, chunk) in raw.as_chunks::<ELF64_PHDR_SIZE>().0.iter().enumerate() {
             let phdr = Elf64Phdr::parse(chunk)?;
             phdr.validate_in_image(index, size_usize)?;
             phdrs.push(phdr);
