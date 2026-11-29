@@ -13,6 +13,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, Ordering::Relaxed};
 use std::time::Instant;
 
+use rvisor_kernel_core::ExtentRun;
 use rvisor_warden_gpu::abi::constants as c;
 use rvisor_warden_gpu::abi::structs::{
     NvIoctlCardInfo, Nvos21Parameters, Nvos54Parameters, Nvos64Parameters,
@@ -205,6 +206,7 @@ extern "C" fn forked_child() {
     // SAFETY: plain system call.
     PID.store(unsafe { libc::getpid() }, Relaxed);
     stats::forked_child();
+    crate::standin::forked_child();
 }
 
 fn ensure() -> Result<&'static State, c_int> {
@@ -447,7 +449,7 @@ impl State {
                     request,
                     arg,
                     len,
-                    &SelfMemory,
+                    &SelfMemory(Some(self.proxy.passthrough().broker())),
                     &|n: i32| Some(guest(entry(n))).filter(|g| g.0 != 0),
                 )
             })
@@ -474,6 +476,12 @@ impl State {
             Ok(_) => {}
         }
         out
+    }
+
+    /// What a handler pinning `[addr, addr + len)` gets from guest memory.
+    pub fn back(&self, addr: u64, len: u64, write: bool) -> Result<ExtentRun, c_int> {
+        let memory = SelfMemory(Some(self.proxy.passthrough().broker()));
+        memory.backing(addr, len, write).map_err(|e| errno_of(&e))
     }
 
     /// `D <frontend|control|alloc|uvm> <number> count=N` per call the proxy refused.
@@ -541,7 +549,7 @@ fn sub_of(node: Node, request: u64, arg: u64) -> (u32, u32) {
     };
     let mut head = [0u8; HEAD];
     if size < nested + 4
-        || SelfMemory
+        || SelfMemory(None)
             .read_bytes(arg, &mut head[..size.min(HEAD)])
             .is_err()
     {
@@ -627,8 +635,9 @@ pub fn alias(old: c_int, new: c_int) {
     }
 }
 
-/// This process as guest memory: a bad address is `EFAULT`, never a fault here.
-struct SelfMemory;
+/// This process as guest memory: a bad address is `EFAULT`, never a fault here. With the
+/// broker, a range can be given region backing (see `standin`).
+struct SelfMemory<'a>(Option<&'a GpuioBrokerTransport>);
 
 fn copy(addr: u64, local: *mut u8, len: usize, write: bool) -> Result<(), PassthroughError> {
     if len == 0 {
@@ -662,13 +671,20 @@ fn copy(addr: u64, local: *mut u8, len: usize, write: bool) -> Result<(), Passth
     }
 }
 
-impl GuestMemory for SelfMemory {
+impl GuestMemory for SelfMemory<'_> {
     fn read_bytes(&self, addr: u64, buf: &mut [u8]) -> Result<(), PassthroughError> {
         copy(addr, buf.as_mut_ptr(), buf.len(), false)
     }
 
     fn write_bytes(&self, addr: u64, data: &[u8]) -> Result<(), PassthroughError> {
         copy(addr, data.as_ptr().cast_mut(), data.len(), true)
+    }
+
+    fn backing(&self, addr: u64, len: u64, write: bool) -> Result<ExtentRun, PassthroughError> {
+        let broker = self.0.ok_or_else(|| {
+            PassthroughError::InvalidArgument("no broker for region backing".into())
+        })?;
+        crate::standin::backing(broker, addr, len, write)
     }
 }
 

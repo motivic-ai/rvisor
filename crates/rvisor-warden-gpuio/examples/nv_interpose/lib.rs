@@ -28,6 +28,7 @@
 // variadic integer argument is passed exactly like a named one.
 #![allow(invalid_runtime_symbol_definitions)]
 
+mod standin;
 mod state;
 mod stats;
 
@@ -271,7 +272,18 @@ pub unsafe extern "C" fn ioctl(fd: c_int, request: c_ulong, arg: *mut c_void) ->
     }
 }
 
-type Mmap = unsafe extern "C" fn(*mut c_void, size_t, c_int, c_int, c_int, off_t) -> *mut c_void;
+/// Test hook: gives `[addr, addr + len)` region backing as an OS-descriptor allocation
+/// would, before any handler asks for it. Returns 0 or an errno.
+#[unsafe(no_mangle)]
+pub extern "C" fn rvisor_nv_interpose_back(addr: u64, len: u64, write: c_int) -> c_int {
+    match state::get().map(|st| st.back(addr, len, write != 0)) {
+        Some(Ok(_)) => 0,
+        Some(Err(errno)) => errno,
+        None => libc::ENODEV,
+    }
+}
+
+type Mmap =unsafe extern "C" fn(*mut c_void, size_t, c_int, c_int, c_int, off_t) -> *mut c_void;
 
 fn map(
     addr: *mut c_void,
