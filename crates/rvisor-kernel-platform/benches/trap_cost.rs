@@ -152,7 +152,7 @@ mod x86_64_bench {
         for _ in 0..TRAP_WARMUP {
             let exit = platform.run(vcpu, space, &mut regs).expect("warmup run");
             assert_eq!(exit, Exit::Syscall, "{name}: expected Exit::Syscall");
-            debug_assert_eq!(regs.orig_rax, SYS_GETPID);
+            assert_eq!(regs.orig_rax, SYS_GETPID, "{name}: expected SYS_getpid");
             regs.rax = 1234;
         }
 
@@ -161,8 +161,8 @@ mod x86_64_bench {
             let t0 = Instant::now();
             let exit = platform.run(vcpu, space, &mut regs).expect("measured run");
             let dt = t0.elapsed().as_nanos() as u64;
-            debug_assert_eq!(exit, Exit::Syscall);
-            debug_assert_eq!(regs.orig_rax, SYS_GETPID);
+            assert_eq!(exit, Exit::Syscall, "{name}: expected Exit::Syscall");
+            assert_eq!(regs.orig_rax, SYS_GETPID, "{name}: expected SYS_getpid");
             regs.rax = 1234;
             samples.push(dt);
         }
@@ -267,7 +267,7 @@ mod x86_64_bench {
 
         let ptrace = PtracePlatform::new().expect("PtracePlatform::new");
         let ptrace_traps = bench_platform_traps("ptrace", &host, &ptrace, 1);
-        print_trap_row("PtracePlatform (unpinned)", &ptrace_traps);
+        print_trap_row("PtracePlatform (PTRACE_SYSEMU)", &ptrace_traps);
 
         let systrap_futex = SeccompTrapPlatform::with_config(SeccompTrapConfig::pure_futex())
             .expect("SeccompTrapPlatform pure_futex");
