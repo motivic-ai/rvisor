@@ -252,7 +252,8 @@ cell() {
     echo "C column=$col workload=$w run=$i exit=$rc correct=$ok wall_ms=$(((t1 - t0) / 1000000)) ioctls=$ioctls ioctl_us=$((ns / 1000)) gpu_holders_before=$holders"
     if [ "$i" = 1 ] || [ "$ok" = no ]; then
         shown "$w" "$dir/out" | sed 's/^/    out: /'
-        cat "$dir"/st.* 2>/dev/null | sed -E 's/pid=[0-9]+/pid=N/; s/^/    stat: /'
+        cat "$dir"/st.* 2>/dev/null | grep -v '^K ' | sed -E 's/pid=[0-9]+/pid=N/; s/^/    stat: /'
+        cat "$dir"/st.* 2>/dev/null | grep '^K ' | sort -t= -k3 -n -r | head -n 8 | sed 's/^/    stat: /'
         [ -f "$dir/log" ] && grep -E 'refused|errno|failed|denied' "$dir/log" | head -n 8 | sed -E 's/^[0-9]+ /    log: /'
     fi
     cat "$dir"/st.* 2>/dev/null | sed -n "s/^K /K column=$col workload=$w run=$i /p" >> "$WORK/kinds"
