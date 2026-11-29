@@ -1934,7 +1934,7 @@ impl TxWakeState {
     }
 
     fn wake(&self) {
-        self.tx_wakeups.fetch_add(1, Ordering::Relaxed);
+        self.tx_wakeups.fetch_add(1, Ordering::Release);
         let mut ctrl = self.control.lock().unwrap_or_else(|e| e.into_inner());
         ctrl.tx_pending = true;
         self.cvar.notify_one();
@@ -2102,12 +2102,12 @@ impl WardenShmNicPump {
     /// Return a snapshot of runtime RX/TX/timer/wakeup counters.
     pub fn stats(&self) -> WardenNicPumpStats {
         WardenNicPumpStats {
-            rx_frames: self.shared.rx_frames.load(Ordering::Relaxed),
-            rx_bytes: self.shared.rx_bytes.load(Ordering::Relaxed),
-            tx_frames: self.shared.tx_frames.load(Ordering::Relaxed),
-            tx_bytes: self.shared.tx_bytes.load(Ordering::Relaxed),
-            timer_polls: self.shared.timer_polls.load(Ordering::Relaxed),
-            tx_wakeups: self.shared.tx_wake.tx_wakeups.load(Ordering::Relaxed),
+            rx_frames: self.shared.rx_frames.load(Ordering::Acquire),
+            rx_bytes: self.shared.rx_bytes.load(Ordering::Acquire),
+            tx_frames: self.shared.tx_frames.load(Ordering::Acquire),
+            tx_bytes: self.shared.tx_bytes.load(Ordering::Acquire),
+            timer_polls: self.shared.timer_polls.load(Ordering::Acquire),
+            tx_wakeups: self.shared.tx_wake.tx_wakeups.load(Ordering::Acquire),
         }
     }
 
@@ -2269,6 +2269,15 @@ fn run_rx_loop(
             }
         }
 
+        // Publish RX stats and the updated ring consumer cursor before invoking
+        // `process_rx_batch`, so any observer woken by the driver sees consistent
+        // RX counters and cursor even on weakly-ordered architectures (arm64).
+        shared.rx_frames.fetch_add(count as u64, Ordering::Release);
+        shared.rx_bytes.fetch_add(batch_bytes, Ordering::Release);
+        shared
+            .rx_consumer_idx
+            .store(rx.rx_consumer_idx(), Ordering::Release);
+
         if count <= RX_STACK_BATCH {
             let mut stack_batch = [(EMPTY_NIC_META, EMPTY_SLICE); RX_STACK_BATCH];
             for ((dst, &meta), buf) in stack_batch
@@ -2289,12 +2298,6 @@ fn run_rx_loop(
                 .collect();
             driver.process_rx_batch(&heap_batch);
         }
-
-        shared.rx_frames.fetch_add(count as u64, Ordering::Relaxed);
-        shared.rx_bytes.fetch_add(batch_bytes, Ordering::Relaxed);
-        shared
-            .rx_consumer_idx
-            .store(rx.rx_consumer_idx(), Ordering::Release);
 
         // Notify TX/timer thread in case `process_rx_batch` generated ACKs/SYN-ACKs/RSTs or
         // armed new delayed-ACK/retransmit timers.
@@ -2326,10 +2329,10 @@ fn drain_tx_into_ring(
         backpressure_timeout,
     ) {
         Ok(()) => {
-            shared.tx_frames.fetch_add(1, Ordering::Relaxed);
+            shared.tx_frames.fetch_add(1, Ordering::Release);
             shared
                 .tx_bytes
-                .fetch_add(packet.len() as u64, Ordering::Relaxed);
+                .fetch_add(packet.len() as u64, Ordering::Release);
             Ok(())
         }
         Err(err) if err.is_timed_out() || err.is_would_block() => {
@@ -2408,8 +2411,8 @@ fn run_tx_loop(
 
         if timer_due_now {
             next_deadline = None;
+            shared.timer_polls.fetch_add(1, Ordering::Release);
             driver.poll_timers();
-            shared.timer_polls.fetch_add(1, Ordering::Relaxed);
             let (bp, closed) = drain_tx_into_ring(
                 &mut tx,
                 driver.as_ref(),
@@ -2500,8 +2503,8 @@ fn run_tx_loop(
             WakeReason::TxPending => {}
             WakeReason::TimerElapsed => {
                 next_deadline = None;
+                shared.timer_polls.fetch_add(1, Ordering::Release);
                 driver.poll_timers();
-                shared.timer_polls.fetch_add(1, Ordering::Relaxed);
             }
         }
     }

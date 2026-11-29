@@ -24,10 +24,10 @@ use rvisor_worker_switch::{
     MockUpstreamResolver, NIC_PROTOCOL_VERSION, NicError, NicFrame, NicFrameFlags, NicPort,
     RateLimits, SHM_NIC_DEFAULT_CAPACITY, SHM_NIC_MAX_MSG_LEN, SandboxRegistration,
     SharedMemNicPort, ShmNicError, Switch, SwitchConfig, TransportMeta, UdpTunnelTransport,
-    VirtNicFrameHeader, WardenNicDriver, WardenNicPumpConfig, WardenShmNicHandle, WardenShmNicPump,
-    build_ipv4_tcp_packet, build_ipv6_tcp_packet, build_ipv6_udp_packet, decode_shm_frame,
-    default_shm_nic_ring_config, encode_shm_frame, nic_frame_from_meta, nic_frame_meta_from_header,
-    nic_frame_to_meta, parse_ip_packet, tcp_flags,
+    VirtNicFrameHeader, WardenNicDriver, WardenNicPumpConfig, WardenNicPumpStats,
+    WardenShmNicHandle, WardenShmNicPump, build_ipv4_tcp_packet, build_ipv6_tcp_packet,
+    build_ipv6_udp_packet, decode_shm_frame, default_shm_nic_ring_config, encode_shm_frame,
+    nic_frame_from_meta, nic_frame_meta_from_header, nic_frame_to_meta, parse_ip_packet, tcp_flags,
 };
 
 static TEMP_CTR: AtomicUsize = AtomicUsize::new(0);
@@ -1642,11 +1642,34 @@ fn shm_nic_pump_bidirectional_low_latency_wakeup_ping_pong_and_64k_gso() {
     assert_eq!(got_meta_2.gso_mss, 1440);
     assert_eq!(sw.stats().gso_segments_emitted, 0);
 
-    // Verify exact stats and RX cursors on both pumps.
+    // Verify exact stats and RX cursors on both pumps. Wait briefly for the
+    // background TX threads to finish publishing `tx_frames`/`tx_bytes` after
+    // the last frame was popped from the shared ring (important on weakly
+    // ordered multi-core systems such as arm64).
     let expected_frames = u64::from(PING_ROUNDS) + 2;
     let expected_bytes = u64::from(PING_ROUNDS) * 64 + 65_536 + 65_596;
-    let stats_a = pump_a.stats();
-    let stats_b = pump_b.stats();
+    let wait_for_stats = |pump: &WardenShmNicPump,
+                          pred: &dyn Fn(&WardenNicPumpStats) -> bool|
+     -> WardenNicPumpStats {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let s = pump.stats();
+            if pred(&s) || Instant::now() >= deadline {
+                return s;
+            }
+            thread::yield_now();
+        }
+    };
+    let stats_a = wait_for_stats(&pump_a, &|s| {
+        s.rx_frames == expected_frames
+            && s.tx_frames == expected_frames
+            && s.tx_bytes == expected_bytes
+    });
+    let stats_b = wait_for_stats(&pump_b, &|s| {
+        s.rx_frames == expected_frames
+            && s.tx_frames == expected_frames
+            && s.tx_bytes == expected_bytes
+    });
     assert_eq!(stats_a.rx_frames, expected_frames);
     assert_eq!(stats_a.rx_bytes, expected_bytes);
     assert_eq!(stats_a.tx_frames, expected_frames);
@@ -1711,10 +1734,15 @@ fn shm_nic_pump_bidirectional_low_latency_wakeup_ping_pong_and_64k_gso() {
             expected_seq
         );
     }
-    assert_eq!(bp_pump.stats().tx_frames, u64::from(BP_FRAMES));
-    assert_eq!(bp_pump.stats().tx_bytes, u64::from(BP_FRAMES) * 900);
+    let bp_stats = wait_for_stats(&bp_pump, &|s| {
+        s.tx_frames == u64::from(BP_FRAMES) && s.tx_bytes == u64::from(BP_FRAMES) * 900
+    });
+    assert_eq!(bp_stats.tx_frames, u64::from(BP_FRAMES));
+    assert_eq!(bp_stats.tx_bytes, u64::from(BP_FRAMES) * 900);
     bp_port.close();
     bp_pump.shutdown();
+    assert_eq!(bp_pump.stats().tx_frames, u64::from(BP_FRAMES));
+    assert_eq!(bp_pump.stats().tx_bytes, u64::from(BP_FRAMES) * 900);
 }
 
 /// Timer-wheel mock driver emitting a TX packet whenever a scheduled deadline expires.
@@ -1832,7 +1860,16 @@ fn shm_nic_pump_timer_wheel_wakeup_and_immediate_shutdown() {
     }
 
     assert_eq!(driver.fired_count(), 3);
-    let stats_after_timers = pump.stats();
+    // Wait briefly for the background TX thread to finish publishing the final
+    // `tx_frames`/`tx_bytes` counters after the ring consumer popped `"rto-2"`.
+    let stats_deadline = Instant::now() + Duration::from_secs(2);
+    let stats_after_timers = loop {
+        let s = pump.stats();
+        if (s.tx_frames == 3 && s.tx_bytes == 15) || Instant::now() >= stats_deadline {
+            break s;
+        }
+        thread::yield_now();
+    };
     assert!(stats_after_timers.timer_polls >= 3);
     assert_eq!(stats_after_timers.tx_frames, 3);
     assert_eq!(stats_after_timers.tx_bytes, 15);
