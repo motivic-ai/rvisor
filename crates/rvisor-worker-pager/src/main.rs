@@ -1,6 +1,9 @@
 #![forbid(unsafe_code)]
 
 fn main() {
-    eprintln!("rvisor-worker-pager: not yet implemented");
-    std::process::exit(1);
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Err(err) = rvisor_worker_pager::run_pager_main(&args) {
+        eprintln!("rvisor-worker-pager: {err}");
+        std::process::exit(1);
+    }
 }
