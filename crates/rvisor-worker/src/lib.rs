@@ -31,6 +31,7 @@ pub use cli::{CliAction, Personality, WorkerConfig, main_entry, parse_args};
 pub use exposure::{
     DEFAULT_INITIAL_DRAIN_RATE_BPS, ExposureConfig, ExposureTracker, JobExposureEntry,
     LocalSnapshotBackend, SnapshotBackend, SnapshotExecution, SnapshotTask,
+    WARDEN_SNAPSHOT_TIMEOUT, WardenSnapshotBackend,
 };
 pub use hooks::{
     BlobSpecValidator, DefaultGpuCleanupAdapter, GpuCleanupHook, GpuCleanupReason,

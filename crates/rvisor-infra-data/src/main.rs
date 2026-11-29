@@ -1,29 +1,42 @@
 #![forbid(unsafe_code)]
 
-//! Standalone binary entry point for `rvisor-infra-data`.
-//!
-//! Usage:
-//! ```text
-//! rvisor-infra-data [--listen <host:port|unix:///path>]
-//!                   [--state-dir <dir>] [--blob-dir <dir>] [--addr-file <path>]
-//!                   [--region <name>] [--region-id <u32>]
-//!                   [--durability <memory|buffered|fdatasync>]
-//!                   [--peer <addr>]... [--remote-region <name=addr>]...
-//!                   [--blob-spill-threshold <bytes>]
-//! ```
+//! Standalone binary entry point for `rvisor-infra-data`. See [`usage`] for the flags.
 
 use std::collections::HashMap;
 use std::env;
+use std::fs;
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::net::{SocketAddr, ToSocketAddrs};
+use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use rvisor_blob::{BlobStore, LocalDirStore, MemoryStore};
 use rvisor_infra_data::{
-    DEFAULT_BLOB_SPILL_THRESHOLD, DEFAULT_MAX_CONNECTIONS, DataServer, DataService,
-    DataServiceConfig, DurabilityMode, ListenEndpoint, LocalWalDataLog, SystemClock,
+    DEFAULT_BLOB_SPILL_THRESHOLD, DEFAULT_MAX_CONNECTIONS, DataLog, DataRaftStateMachine,
+    DataServer, DataService, DataServiceConfig, DurabilityMode, ListenEndpoint, LocalWalDataLog,
+    RaftDataLog, SystemClock, write_addr_file,
 };
+use rvisor_infra_log::raft::{
+    BoundRaftNode, ClusterConfig, NodeId, RaftConfig, RaftNode, WalDurability,
+};
+
+const PEER_ADDR_FILE_WAIT: Duration = Duration::from_secs(60);
+
+struct RaftPeer {
+    id: NodeId,
+    raft_addr: String,
+    client_addr: Option<String>,
+}
+
+struct RaftArgs {
+    node_id: NodeId,
+    listen: String,
+    addr_file: Option<PathBuf>,
+    peers: Vec<RaftPeer>,
+}
 
 struct CliArgs {
     listen: String,
@@ -33,7 +46,7 @@ struct CliArgs {
     region: String,
     region_id: u32,
     durability: DurabilityMode,
-    peers: Vec<String>,
+    raft: Option<RaftArgs>,
     remote_regions: HashMap<String, String>,
     blob_spill_threshold: usize,
     max_connections: usize,
@@ -43,18 +56,45 @@ fn usage() -> &'static str {
     "Usage: rvisor-infra-data [OPTIONS]\n\n\
      High-throughput binary RVDT v1 data primitives service.\n\n\
      Options:\n\
-       --listen <addr|unix://path>      Listen address (default: 127.0.0.1:0)\n\
-       --state-dir <dir>                Persistent WAL state directory (optional for --durability memory)\n\
+       --listen <addr|unix://path>      Client listen address (default: 127.0.0.1:0)\n\
+       --state-dir <dir>                Persistent state directory (WAL, Raft log in <dir>/raft, blobs)\n\
        --blob-dir <dir>                 Blob spill directory (default: <state-dir>/blobs)\n\
-       --addr-file <path>               Atomically write bound address once listening\n\
+       --addr-file <path>               Atomically write the bound client address once listening\n\
        --region <name>                  Local region name (default: local)\n\
        --region-id <u32>                Local numeric region ID (default: 1)\n\
        --durability <mode>              WAL mode: memory | buffered | fdatasync (default: fdatasync if --state-dir, else memory)\n\
-       --peer <addr>                    Regional replication peer address (repeatable)\n\
        --remote-region <name=addr>      Remote regional leader endpoint (repeatable)\n\
        --blob-spill-threshold <bytes>   Large-value blob spill threshold in bytes (default: 65536)\n\
        --max-connections <count>        Maximum concurrent client connections (default: 1024)\n\
-       -h, --help                       Print this help message and exit\n"
+       -h, --help                       Print this help message and exit\n\n\
+     Raft replication (one regional group; every member lists every other member):\n\
+       --node-id <u64>                  This node's Raft ID (>= 1); enables Raft mode\n\
+       --raft-listen <host:port>        Raft peer listen address (default: 127.0.0.1:0)\n\
+       --raft-addr-file <path>          Atomically write the bound Raft address once listening\n\
+       --raft-peer <id>=<raft>[,<client>]  Another member (repeatable); <client> is returned in NotLeader redirects; either address may be @<path> to wait up to 60s for that member's --raft-addr-file / --addr-file\n\n\
+     Each node deletes its own addr files at startup; a peer's file must not survive from an\n\
+     earlier run (use a fresh directory per launch). Only the Raft address is needed to start.\n\
+     In Raft mode every write is proposed to Raft whatever FLAG_DURABLE says, leader reads pay a\n\
+     ReadIndex round unless FLAG_STALE_OK, and a follower answers writes and non-stale reads with\n\
+     NotLeader carrying the leader's client address (empty while no leader is known).\n"
+}
+
+fn parse_raft_peer(spec: &str) -> Result<RaftPeer, String> {
+    let bad = || format!("invalid --raft-peer `{spec}` (expected <id>=<raft>[,<client>])");
+    let (id, addrs) = spec.split_once('=').ok_or_else(bad)?;
+    let id = id.parse::<NodeId>().map_err(|_| bad())?;
+    let (raft_addr, client_addr) = match addrs.split_once(',') {
+        Some((r, c)) => (r, Some(c)),
+        None => (addrs, None),
+    };
+    if id == 0 || raft_addr.is_empty() || client_addr.is_some_and(str::is_empty) {
+        return Err(bad());
+    }
+    Ok(RaftPeer {
+        id,
+        raft_addr: raft_addr.to_owned(),
+        client_addr: client_addr.map(str::to_owned),
+    })
 }
 
 fn parse_args(args: &[String]) -> Result<Option<CliArgs>, String> {
@@ -65,7 +105,10 @@ fn parse_args(args: &[String]) -> Result<Option<CliArgs>, String> {
     let mut region = String::from("local");
     let mut region_id = 1u32;
     let mut durability: Option<DurabilityMode> = None;
-    let mut peers = Vec::new();
+    let mut node_id: Option<NodeId> = None;
+    let mut raft_listen: Option<String> = None;
+    let mut raft_addr_file: Option<PathBuf> = None;
+    let mut raft_peers: Vec<RaftPeer> = Vec::new();
     let mut remote_regions = HashMap::new();
     let mut blob_spill_threshold = DEFAULT_BLOB_SPILL_THRESHOLD;
     let mut max_connections = DEFAULT_MAX_CONNECTIONS;
@@ -117,7 +160,19 @@ fn parse_args(args: &[String]) -> Result<Option<CliArgs>, String> {
                     }
                 });
             }
-            "--peer" => peers.push(next_val()?),
+            "--node-id" => {
+                let v = next_val()?;
+                let id = v
+                    .parse::<NodeId>()
+                    .map_err(|_| format!("invalid --node-id `{v}`"))?;
+                if id == 0 {
+                    return Err("--node-id must be >= 1".into());
+                }
+                node_id = Some(id);
+            }
+            "--raft-listen" => raft_listen = Some(next_val()?),
+            "--raft-addr-file" => raft_addr_file = Some(PathBuf::from(next_val()?)),
+            "--raft-peer" => raft_peers.push(parse_raft_peer(&next_val()?)?),
             "--remote-region" => {
                 let spec = next_val()?;
                 let Some((rname, raddr)) = spec.split_once('=') else {
@@ -174,6 +229,32 @@ fn parse_args(args: &[String]) -> Result<Option<CliArgs>, String> {
         );
     }
 
+    let raft = match node_id {
+        Some(node_id) => {
+            let mut seen = vec![node_id];
+            for p in &raft_peers {
+                if seen.contains(&p.id) {
+                    return Err(format!("duplicate Raft node id {} in --raft-peer", p.id));
+                }
+                seen.push(p.id);
+            }
+            Some(RaftArgs {
+                node_id,
+                listen: raft_listen.unwrap_or_else(|| "127.0.0.1:0".into()),
+                addr_file: raft_addr_file,
+                peers: raft_peers,
+            })
+        }
+        None => {
+            if raft_listen.is_some() || raft_addr_file.is_some() || !raft_peers.is_empty() {
+                return Err(
+                    "--raft-listen, --raft-addr-file and --raft-peer require --node-id".into(),
+                );
+            }
+            None
+        }
+    };
+
     Ok(Some(CliArgs {
         listen,
         state_dir,
@@ -182,11 +263,79 @@ fn parse_args(args: &[String]) -> Result<Option<CliArgs>, String> {
         region,
         region_id,
         durability: resolved_durability,
-        peers,
+        raft,
         remote_regions,
         blob_spill_threshold,
         max_connections,
     }))
+}
+
+/// Resolve an address spec: a literal address, or `@<path>` naming an addr file that another
+/// process writes atomically once it is listening.
+fn resolve_addr_spec(spec: &str) -> Result<String, String> {
+    let Some(path) = spec.strip_prefix('@') else {
+        return Ok(spec.to_owned());
+    };
+    let deadline = Instant::now() + PEER_ADDR_FILE_WAIT;
+    loop {
+        if let Ok(s) = fs::read_to_string(Path::new(path)) {
+            let s = s.trim();
+            if !s.is_empty() {
+                return Ok(s.to_owned());
+            }
+        }
+        if Instant::now() >= deadline {
+            return Err(format!("timed out waiting for addr file {path}"));
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn to_socket_addr(spec: &str) -> Result<SocketAddr, String> {
+    spec.to_socket_addrs()
+        .map_err(|e| format!("invalid Raft address `{spec}`: {e}"))?
+        .next()
+        .ok_or_else(|| format!("Raft address `{spec}` resolved to nothing"))
+}
+
+/// Raft mode: the Raft listener is bound and published before peers are resolved, so members
+/// started together on ephemeral ports can find each other through their addr files.
+fn start_raft(
+    cli: &CliArgs,
+    raft: &RaftArgs,
+) -> Result<Arc<RaftDataLog<RaftNode<DataRaftStateMachine>>>, String> {
+    let bound = BoundRaftNode::<DataRaftStateMachine>::bind(to_socket_addr(&raft.listen)?)
+        .map_err(|e| format!("failed to bind --raft-listen {}: {e}", raft.listen))?;
+    if let Some(ref path) = raft.addr_file {
+        write_addr_file(path, &bound.addr)
+            .map_err(|e| format!("failed to write raft addr file {}: {e}", path.display()))?;
+    }
+
+    let mut members = vec![(raft.node_id, bound.addr)];
+    for p in &raft.peers {
+        members.push((p.id, to_socket_addr(&resolve_addr_spec(&p.raft_addr)?)?));
+    }
+    members.sort_unstable_by_key(|&(id, _)| id);
+    let cluster = ClusterConfig::try_voters_only(members)
+        .map_err(|e| format!("invalid Raft membership: {e}"))?;
+
+    let durability = match cli.durability {
+        DurabilityMode::InMemory => WalDurability::InMemory,
+        DurabilityMode::WalBuffered => WalDurability::WriteOnly,
+        DurabilityMode::WalFdatasyncGroupCommit => WalDurability::Fdatasync,
+    };
+    let raft_dir = match durability {
+        WalDurability::InMemory => None,
+        _ => cli.state_dir.as_ref().map(|d| d.join("raft")),
+    };
+    let cfg = RaftConfig::new(raft.node_id, cluster, durability, raft_dir);
+    let node = RaftNode::spawn(
+        cfg,
+        DataRaftStateMachine::new(cli.region.clone(), cli.region_id),
+        Some(bound),
+    )
+    .map_err(|e| format!("failed to start Raft node {}: {e}", raft.node_id))?;
+    Ok(Arc::new(RaftDataLog::from_node(Arc::new(node))))
 }
 
 fn run() -> Result<(), String> {
@@ -195,9 +344,27 @@ fn run() -> Result<(), String> {
         print!("{}", usage());
         return Ok(());
     };
+    // A peer waiting on `@<path>` must never read the address of a previous run.
+    let raft_addr_file = cli.raft.as_ref().and_then(|r| r.addr_file.as_ref());
+    for path in cli.addr_file.iter().chain(raft_addr_file) {
+        match fs::remove_file(path) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                return Err(format!(
+                    "failed to remove stale addr file {}: {e}",
+                    path.display()
+                ));
+            }
+            _ => {}
+        }
+    }
 
-    let log = match (&cli.state_dir, cli.durability) {
-        (Some(dir), mode) if mode != DurabilityMode::InMemory => Arc::new(
+    let raft_log = match cli.raft {
+        Some(ref raft) => Some(start_raft(&cli, raft)?),
+        None => None,
+    };
+    let log: Arc<dyn DataLog> = match (&raft_log, &cli.state_dir, cli.durability) {
+        (Some(raft_log), _, _) => Arc::clone(raft_log) as Arc<dyn DataLog>,
+        (None, Some(dir), mode) if mode != DurabilityMode::InMemory => Arc::new(
             LocalWalDataLog::open(dir, mode)
                 .map_err(|e| format!("failed to open WAL in {}: {e}", dir.display()))?,
         ),
@@ -206,6 +373,7 @@ fn run() -> Result<(), String> {
 
     let resolved_blob_dir = cli
         .blob_dir
+        .clone()
         .or_else(|| cli.state_dir.as_ref().map(|d| d.join("blobs")));
     let blob_store: Arc<dyn BlobStore> = match resolved_blob_dir {
         Some(dir) => Arc::new(
@@ -216,11 +384,10 @@ fn run() -> Result<(), String> {
     };
 
     let cfg = DataServiceConfig {
-        region_name: cli.region,
+        region_name: cli.region.clone(),
         region_id: cli.region_id,
         blob_spill_threshold: cli.blob_spill_threshold,
-        peers: cli.peers,
-        remote_regions: cli.remote_regions,
+        remote_regions: cli.remote_regions.clone(),
         ..DataServiceConfig::default()
     };
 
@@ -242,6 +409,22 @@ fn run() -> Result<(), String> {
     }
 
     let bound = server.bound_addr().to_string();
+    if let (Some(raft_log), Some(raft)) = (&raft_log, &cli.raft) {
+        raft_log.set_peer_addr(raft.node_id, bound.clone());
+        for p in &raft.peers {
+            let Some(spec) = p.client_addr.clone() else {
+                continue;
+            };
+            let (raft_log, id) = (Arc::clone(raft_log), p.id);
+            thread::spawn(move || match resolve_addr_spec(&spec) {
+                Ok(addr) => raft_log.set_peer_addr(id, addr),
+                Err(e) => eprintln!(
+                    "rvisor-infra-data: redirects to Raft node {id} carry no address: {e}"
+                ),
+            });
+        }
+    }
+
     println!("listening={bound}");
     println!("RVISOR_DATA_URL={bound}");
     let _ = io::stdout().flush();

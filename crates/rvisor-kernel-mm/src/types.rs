@@ -26,6 +26,9 @@ pub enum MappingKind {
     PrivateExtent = 5,
     /// File-backed `mmap` mapping referencing a [`FileContent`] row.
     File = 6,
+    /// Anonymous copy of a file without a [`FileContent`] (TmpFs / MemFs `MAP_PRIVATE`).
+    /// `madvise` never discards it, because a refault could not restore the file bytes.
+    FileSnapshot = 7,
 }
 
 impl MappingKind {
@@ -38,9 +41,21 @@ impl MappingKind {
             4 => Self::Trampoline,
             5 => Self::PrivateExtent,
             6 => Self::File,
+            7 => Self::FileSnapshot,
             _ => Self::Anonymous,
         }
     }
+}
+
+/// `madvise(2)` operations implemented by [`crate::MmManager::madvise`].
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum Madvise {
+    /// Validate that the range is fully mapped (advisory hints).
+    Check,
+    /// `MADV_DONTNEED`.
+    DontNeed,
+    /// `MADV_FREE` (anonymous memory only).
+    Free,
 }
 
 /// Bitmask of mapping attributes stored in [`MappingRow::flags`].
@@ -63,6 +78,8 @@ impl MappingFlags {
     pub const IMMUTABLE: Self = Self(1 << 5);
     /// File-backed mapping referencing a `FileContent` object.
     pub const FILE: Self = Self(1 << 6);
+    /// Shared file mapping whose fd was not writable: `mprotect` may not add `PROT_WRITE`.
+    pub const NO_MAYWRITE: Self = Self(1 << 7);
 
     #[inline]
     pub const fn union(self, other: Self) -> Self {

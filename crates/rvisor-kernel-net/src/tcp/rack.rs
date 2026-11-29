@@ -32,6 +32,8 @@ pub struct SentSegRecord {
     pub xmit_ts_us: u64,
     pub retransmitted: bool,
     pub lost: bool,
+    /// Already delivered by a SACK, so a later ACK does not count it again.
+    pub sacked: bool,
 }
 
 /// Compact per-connection transmitted-segment tracker driving RFC 8985 RACK-TLP.
@@ -46,6 +48,11 @@ pub struct SentSegTracker {
     /// DSACK persistence counter (RFC 8985 §6.2).
     pub reo_wnd_persist: u8,
     pub reo_wnd_incr: u8,
+    /// RFC 8985 `RACK.rtt`: RTT of the most recently sent segment delivered so far.
+    rack_rtt_us: u64,
+    /// Latest transmit timestamp recorded. Callers on different threads can arrive at the
+    /// shard lock with clocks read out of order; RACK needs send order to match time order.
+    last_xmit_us: u64,
 }
 
 impl SentSegTracker {
@@ -66,6 +73,11 @@ impl SentSegTracker {
         if !seq_lt(seq_start, seq_end) {
             return;
         }
+        // Equal times fall back to sequence order, which only holds for original sends: a
+        // retransmission is stamped strictly after everything sent before it.
+        let floor = self.last_xmit_us + u64::from(retransmitted);
+        let now_us = now_us.max(floor);
+        self.last_xmit_us = now_us;
         if retransmitted {
             // Update existing overlapping records' timestamp & mark retransmitted.
             let mut updated = false;
@@ -74,6 +86,7 @@ impl SentSegTracker {
                     rec.xmit_ts_us = now_us;
                     rec.retransmitted = true;
                     rec.lost = false;
+                    rec.sacked = false;
                     updated = true;
                 }
             }
@@ -90,6 +103,7 @@ impl SentSegTracker {
             xmit_ts_us: now_us,
             retransmitted,
             lost: false,
+            sacked: false,
         });
     }
 
@@ -121,7 +135,10 @@ impl SentSegTracker {
         }
 
         // Check every tracked segment that was newly acknowledged (cumulatively or by SACK).
-        for rec in &self.records {
+        for rec in &mut self.records {
+            if rec.sacked {
+                continue;
+            }
             let newly_cum_acked = seq_gt(new_una, prev_una)
                 && seq_ge(rec.seq_start, prev_una)
                 && seq_le(rec.seq_end, new_una);
@@ -132,6 +149,7 @@ impl SentSegTracker {
             if !newly_cum_acked && !newly_sacked {
                 continue;
             }
+            rec.sacked = newly_sacked;
 
             // RFC 8985 §6.2 Step 2: ignore retransmitted segments whose xmit_ts + min_rtt > now.
             let sample = now_us.saturating_sub(rec.xmit_ts_us);
@@ -150,8 +168,8 @@ impl SentSegTracker {
                 rtt_sample_us = Some(sample32);
             }
 
-            // Detect reordering: a segment with end_seq < fack was delivered out of order.
-            if self.has_fack && seq_lt(rec.seq_end, self.fack) {
+            // Detect reordering: an original transmission delivered below fack (§6.2 step 3).
+            if !rec.retransmitted && self.has_fack && seq_lt(rec.seq_end, self.fack) {
                 warm.warm_flags |= WARM_FLAG_REORDERED;
             }
             if !self.has_fack || seq_gt(rec.seq_end, self.fack) {
@@ -166,6 +184,7 @@ impl SentSegTracker {
             {
                 warm.rack_xmit_ts_us = rec.xmit_ts_us;
                 warm.rack_end_seq = rec.seq_end;
+                self.rack_rtt_us = sample;
             }
         }
 
@@ -206,6 +225,12 @@ impl SentSegTracker {
             return (None, None);
         }
         let reo_wnd = warm.rack_reo_wnd_us as u64;
+        // A restored connection has the warm row but not this tracker's RACK.rtt yet.
+        let rack_rtt = if self.rack_rtt_us > 0 {
+            self.rack_rtt_us
+        } else {
+            warm.rack_min_rtt_us as u64
+        };
         let mut first_lost: Option<(u32, u32)> = None;
         let mut earliest_wait: Option<u64> = None;
 
@@ -221,11 +246,8 @@ impl SentSegTracker {
                 continue;
             }
 
-            let elapsed_since_xmit = now_us.saturating_sub(rec.xmit_ts_us);
-            let rack_elapsed = warm.rack_xmit_ts_us.saturating_sub(rec.xmit_ts_us);
-            if rack_elapsed >= reo_wnd
-                || elapsed_since_xmit >= reo_wnd.saturating_add(warm.rack_min_rtt_us as u64)
-            {
+            let due = rec.xmit_ts_us + rack_rtt + reo_wnd;
+            if due <= now_us {
                 rec.lost = true;
                 let s = if seq_lt(rec.seq_start, snd_una) {
                     snd_una
@@ -236,12 +258,7 @@ impl SentSegTracker {
                     first_lost = Some((s, rec.seq_end));
                 }
             } else {
-                let remaining = reo_wnd.saturating_sub(rack_elapsed);
-                let deadline = now_us.saturating_add(remaining.max(1_000));
-                earliest_wait = Some(match earliest_wait {
-                    Some(prev) => prev.min(deadline),
-                    None => deadline,
-                });
+                earliest_wait = Some(earliest_wait.map_or(due, |prev: u64| prev.min(due)));
             }
         }
 

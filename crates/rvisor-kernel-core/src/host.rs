@@ -95,6 +95,13 @@ pub trait Host: Send + Sync + 'static {
     /// passed to [`crate::Platform::map`].
     fn alloc_region(&self, len: usize) -> Result<HostRegion, HostError>;
 
+    /// `true` if [`Self::alloc_region`] always returns freshly zero-filled pages
+    /// (e.g. new anonymous mappings), so callers may skip writing zeroes and leave
+    /// untouched pages unfaulted. Defaults to `false`.
+    fn alloc_region_zero_filled(&self) -> bool {
+        false
+    }
+
     /// Allocate a zero-initialized shareable read/write guest backing region of at
     /// least `len` bytes (e.g., `memfd_create` mapped `MAP_SHARED` on Linux).
     ///

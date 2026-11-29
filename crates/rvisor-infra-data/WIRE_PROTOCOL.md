@@ -16,8 +16,8 @@ Shared contract between `rvisor-infra-data` (Rust server/client), `rvisor-worker
 
 ### Flags (`u16`)
 - `0x0001` `FLAG_RESPONSE`: `0` = request, `1` = response
-- `0x0002` `FLAG_DURABLE`: `1` = wait for WAL/quorum before ack
-- `0x0004` `FLAG_STALE_OK`: `1` = allow local possibly-stale read on `global` object
+- `0x0002` `FLAG_DURABLE`: `1` = wait for WAL before ack (in Raft mode every mutation is quorum-committed before ack regardless)
+- `0x0004` `FLAG_STALE_OK`: `1` = allow local possibly-stale read on `global` object, or without a `ReadIndex` round in Raft mode (section 6)
 - `0x0008` `FLAG_STREAM_END`: `1` = final frame for this `stream_id` (always set on unary responses)
 - `0x0010` `FLAG_CANCEL`: `1` = cancel in-flight `stream_id`
 
@@ -47,7 +47,7 @@ Shared contract between `rvisor-infra-data` (Rust server/client), `rvisor-worker
 - `15` `TxConflict` (payload: `msg: str`)
 - `16` `Timeout` (payload: `msg: str`)
 - `17` `Cancelled` (payload: `msg: str`)
-- `18` `NotLeader` (payload: `leader_addr: str, msg: str`)
+- `18` `NotLeader` (payload: `leader_addr: str, msg: str`); see section 6
 - `19` `InternalError` (payload: `msg: str`)
 - `20` `Draining` (payload: `msg: str`)
 
@@ -194,6 +194,32 @@ Shared contract between `rvisor-infra-data` (Rust server/client), `rvisor-worker
 - `0x0702` `SyncCounterDelta`:
   - Req: `namespace: str, name: str, source_region_id: u32, slot_count: u32` + `slot_count * (region_id: u32, pos: u64, neg: u64)`
   - Resp: `merged_value: i64`
-- `0x0703` `ReplicateLogBatch`:
-  - Req: `leader_term: u64, prev_log_index: u64, commit_index: u64, entry_count: u32` + `entry_count * (index: u64, term: u64, payload: bytes)`
-  - Resp: `success: u8, match_index: u64, current_term: u64`
+- `0x0703`: reserved. It was `ReplicateLogBatch`, the hand-rolled regional replication RPC, removed in favour of Raft (section 6); servers now reject it as an unknown opcode with `InvalidFrame`.
+
+## 6. Regional Replication (Raft)
+
+Replication within a region runs on `rvisor_infra_log::raft` over its own `RVRF` peer protocol on a separate listener (`--raft-listen`); none of it is carried in `RVDT`. A server started with `--node-id` is one member of a Raft group:
+
+- Mutating opcodes (`OpenSession`, `HeartbeatSession`, `CloseSession`, `CreateOrOpenObject`, `DeleteObject`, `RingAppend`, `QueuePut`, `QueueGet`, `QueueAck`, `QueueNack`, `DictPut`, `DictDelete`, `DictCas`, `DictTx`, `DictClear`, `CounterAdd`, `CounterSet`, `CounterCas`, `LockAcquire`, `LockRelease`, `LockRenew`, `FutureResolve`, `FutureSubscribe`, `FutureAckNotification`) succeed only on the leader and are acknowledged after the entry is committed by a majority, with or without `FLAG_DURABLE`. The exception is queue delivery state: an un-acked `QueueGet` delivery and `QueueNack` stay on the leader, so after a failover un-acked messages are ready again (at-least-once).
+- Sessions are replicated. Each `HeartbeatSession` costs one quorum commit, and a heartbeat never shortens the current expiry. An ephemeral object is committed when it is created. It stays attached to its session across a failover, and the current leader reaps it when the session closes or lapses. Only a leader that has synced its term runs the reaper.
+- Session expiry, standalone ephemeral TTLs and lock TTLs are absolute times on the wall clock of the leader that wrote them, and are compared against the current leader's wall clock. Clock skew between members shifts every deadline by that skew after a failover.
+- A `QueueGet` that hands out a delivery confirms leadership with a `ReadIndex` round before replying. If the round fails, the delivery is released straight away rather than at its visibility timeout.
+- Versions: every member of a Raft group must run the same build. An older member cannot apply entries it does not know and diverges silently, so upgrade the whole group together. Snapshots (`RVDS` v2) and local WAL files (`RVDW` v2) are read by this build at v1 or v2. A v1 WAL is upgraded in place when opened, and older builds then reject it with "unsupported WAL version".
+- Reads (`ListObjects`, `RingFetch`, `RingSeek`, `RingStats`, `QueueStats`, `DictGet`, `DictKeys`, `DictLen`, `CounterGet`, `LockCheck`, `FutureAwait`) are served by the leader after a `ReadIndex` round confirms it still leads, so a deposed leader cannot answer them. Each read runs its own round (sharing one was measured slower, `BENCHMARKS.md`). The first request after a leader takes over a term also resyncs from the committed state. With `FLAG_STALE_OK` the leader skips the `ReadIndex` round, and a follower serves the read from its local applied state; either may then be stale.
+- Some mutating requests are answered without proposing anything, because the answer comes from local state. Examples: a `DictCas` or `CounterCas` mismatch, `LockContended`, a counter bound rejection, opening an existing object, an unknown session. Such an answer is sent only after a `ReadIndex` round confirms leadership. If that round fails, the client gets `NotLeader` or `Timeout` instead.
+- A follower answers those mutating opcodes, and those reads without `FLAG_STALE_OK`, with `NotLeader`; other opcodes are not leader-checked. `leader_addr` is the leader's client address as configured through `--raft-peer <id>=<raft>,<client>`, empty while no leader is known, or `node-<id>` when the leader's client address was not configured. The request was not applied, so a client may resend it to `leader_addr`.
+- A `NotLeader` is a clean rejection. Any failure of a proposal after it reached Raft is reported as `Timeout`, because it may still commit. A dropped connection or `Timeout` after a non-idempotent request (`CounterAdd`, `RingAppend`, `QueuePut`, `LockAcquire`, ...) was sent is ambiguous: the write may have committed. Clients must not resend such a request blindly.
+- Lock fencing tokens are part of the replicated state, so a grant after a leader change is fenced strictly above every grant before it. A lease that was live at failover stays held until it expires.
+- Known gap:
+  - **CRDT sync deltas.** `SyncDictDelta` and `SyncCounterDelta` are proposed to Raft only for `durable_default` objects. For any other object a merged delta stays on the leader and is lost at failover. Both are max-merge CRDTs, so the next sync from the remote region repairs the loss.
+
+## 7. `RVRP` v2 mapping (`src/rpc.rs`, not served by the binary yet)
+
+`DataRpcServer` serves the same payloads over `rvisor_rpc::RvrpServer`; the binary still speaks `RVDT` v1 (see `BENCHMARKS.md`, decision 4 of `docs/roadmap/data.md`).
+
+- Transport: `RVRP` v2 `HELLO` handshake, then one unary call per stream: `OPEN | FLAG_HALF_CLOSE | FLAG_NO_META` carrying the request payload of section 5, answered by `DATA | FLAG_END_STREAM` (status `0`) carrying the response payload, or `END_STREAM` with an error.
+- Method id: `0x1000 | opcode` (`rvisor_rpc::data_method_id`).
+- Flags: `FLAG_DURABLE` → `RVRP` `0x08`, `FLAG_STALE_OK` → `RVRP` `0x10`. `FLAG_CANCEL` has no equivalent, and an `RVRP` `CANCEL` frame only stops a parked call that has not started yet. `CancelStream` (`target_stream_id` = the `RVRP` stream id) always runs inline and wakes the target once it is waiting; a cancel that overtakes a still-queued call is lost (open gap).
+- Errors: `END_STREAM.aux` carries the `RVRP` status (`InvalidFrame`/`InvalidArgument` → `InvalidArgument`, `Unauthorized` → `PermissionDenied`, `Timeout` → `DeadlineExceeded`, `InternalError` → `Internal`, the others by name, domain codes `256..=266`); `details` carries the section 3 error payload unchanged.
+- Single frame only: a unary call opened without `FLAG_HALF_CLOSE` (request body in later `DATA` frames) is rejected with `InvalidArgument`. `RvrpServer` would run it on its own thread, outside the connection's order and `CancelStream` scope.
+- Ordering: a connection executes its calls in order. Calls that may block run on a per-connection worker; once one is queued, later calls on that connection queue behind it, so replies also arrive in order.

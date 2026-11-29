@@ -35,12 +35,49 @@ To keep `cargo xtask check` (`cargo check --workspace --all-targets` and `cargo 
     `RealIoctlExecutor`, and two-phase `Standby`/`CommitActive` upgrade state (`BrokerServer`,
     `BrokerShutdownHandle`).
   - `client` — warden-side broker client (`BrokerClient`).
+  - `devcgroup` — host device-cgroup confinement (`DeviceCgroup`, `DeviceRule`): see below.
   - `sys` and `uds` — internal Linux syscall and `SCM_RIGHTS` UDS helpers.
   - `tests/broker_acceptance.rs` — multi-process acceptance suite (`#![cfg(target_os = "linux")]`).
+  - `tests/device_cgroup.rs` — confinement tests; they need root and print `skipping: ...` and
+    pass without it (CI is not root).
   - `examples/ipc_bench` — cross-process IPC transport benchmark (`examples/ipc_bench/linux.rs`;
     non-Linux stub exits `1`).
   - `examples/dxg_bench` — live `/dev/dxg` direct vs. broker benchmark (`examples/dxg_bench/linux.rs`;
     non-Linux stub exits `1`).
+  - `examples/patch_bench` — real `BrokerServer` child + `BrokerClient` ioctl latency with and without
+    struct-embedded descriptor patches (`examples/patch_bench/linux.rs`; non-Linux stub exits `1`).
+  - `examples/native_gpu_probe` — native NVIDIA confirmation probe (broker hop on a real RM control,
+    cross-process device-fd `mmap`, UVM process binding; `--self-test` runs without a GPU). It
+    reads NVIDIA struct layouts from `rvisor-warden-gpu::abi` through a Linux-only
+    dev-dependency; that dev-dependency cycle (`rvisor-warden-gpu` depends on this crate) is
+    intended and only affects examples and tests. Driven by
+    `crates/rvisor-warden-gpu/tools/native_gpu_probe.sh`; see that crate's `BENCHMARKS.md`.
+
+## Device cgroup confinement
+
+`DeviceCgroup::create(parent, name, rules)` makes a fresh cgroup v2 directory and attaches a
+hand-assembled `BPF_PROG_TYPE_CGROUP_DEVICE` allowlist with `BPF_F_ALLOW_MULTI`, so ancestor
+programs attached with `ALLOW_MULTI` (systemd, runc, crun) still apply and every program must
+allow. An ancestor attached with `BPF_F_ALLOW_OVERRIDE` would be replaced by ours rather than
+combined, so `create` queries every ancestor and refuses in that case. Default deny; block devices
+are always denied; a request passes a rule only if every access bit it asks for (`ACCESS_READ`,
+`ACCESS_WRITE`, `ACCESS_MKNOD`) is granted. `confine(&mut Command)` joins the child to the cgroup
+in a `pre_exec` hook (one `write(2)` of `0` to `cgroup.procs`), so nothing runs unconfined after
+`fork`. Dropping the handle removes the directory; reap or `kill()` its processes first.
+
+- cgroup v2 only. A v1 `devices` fallback is not implemented: current distributions, systemd and
+  Kubernetes default to v2, and on v1 `create` returns `Unsupported` so the caller can refuse to
+  hand out GPUs instead of running a broker unconfined.
+- The kernel checks device access at `open(2)` and `mknod(2)` only; descriptors inherited across
+  `exec` are not re-checked.
+- Confinement holds only if the broker runs as a non-root uid without `CAP_SYS_ADMIN`, `CAP_BPF`
+  or `CAP_NET_ADMIN` (set `Command::uid` / `gid`); a root broker can migrate out of the cgroup or
+  detach the program. Callers must refuse GPU placement when they cannot spawn it that way.
+- Rule lists that would exceed `BPF_MAXINSNS` (4096 instructions, about 800 rules) are rejected
+  with `InvalidInput` before anything is created.
+- Run the tests as root without building as root (x86-64 host shown); `RVISOR_DEVCG_REQUIRE=1`
+  turns a privilege skip into a failure:
+  `cargo test -p rvisor-warden-gpuio --lib --test device_cgroup --config 'target.x86_64-unknown-linux-gnu.runner="sudo -n env RVISOR_DEVCG_REQUIRE=1"'`.
 
 ## Commands
 
@@ -53,4 +90,22 @@ cargo xtask test rvisor-warden-gpuio
 
 # Cross-process IPC transport benchmark (Linux, see BENCHMARKS.md):
 cargo run --release -p rvisor-warden-gpuio --example ipc_bench
+
+# Real-broker ioctl latency with/without descriptor patches (Linux, see BENCHMARKS.md):
+cargo run --release -p rvisor-warden-gpuio --example patch_bench -- --rounds 3
+# Native NVIDIA probe self-test (no GPU needed) and the full probe report:
+cargo run --release -p rvisor-warden-gpuio --example native_gpu_probe -- --self-test
+crates/rvisor-warden-gpu/tools/native_gpu_probe.sh --self-test
 ```
+
+## Struct-embedded descriptors (`IoctlPatch`)
+
+The broker stays ABI-agnostic. A warden that needs a broker descriptor or a pointer to a nested
+struct inside an ioctl block sends up to `MAX_IOCTL_PATCHES` (2) `IoctlPatch`es with the ioctl
+(`IOCTL_FLAG_PATCHED`, protocol `>= 3`, carried in the ring slot's former padding and in the UDS
+`Ioctl` frame). The broker validates them (descriptor in its table, aligned in-block offsets, no
+overlap, relocated pointer inside the block), copies the block into a per-worker scratch buffer
+that ends at a `PROT_NONE` guard page, applies the patches there, runs the ioctl on the copy,
+restores the patched bytes and copies the block back. Patched fields are input-only. Every pointer
+into a patched block must itself be patched; nested buffers that are not must live in another
+lease.

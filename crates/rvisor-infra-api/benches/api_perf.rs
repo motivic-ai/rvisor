@@ -653,6 +653,7 @@ fn populate_ingress_routes(
                     network_id: 10_000 + tid,
                     port: 8443,
                     tls_mode: IngressTlsMode::Terminate,
+                    auth_mode: Default::default(),
                 },
                 Some(cert_id),
             )
@@ -675,6 +676,7 @@ fn populate_ingress_routes(
                     network_id: 10_000 + tid,
                     port: 8443,
                     tls_mode: IngressTlsMode::Terminate,
+                    auth_mode: Default::default(),
                 },
                 None,
             )
@@ -1716,15 +1718,72 @@ fn run_arm5_http_vs_rvrp() {
     drop(cluster_c8);
 }
 
+/// Arm 6: one create per fresh TCP connection, so accept-to-serve latency is on the path
+/// (SDK calls and the e2e create bench open a connection per request).
+fn run_arm6_fresh_connection() {
+    const WARMUP: usize = 200;
+    const CREATES: usize = 2_000;
+    println!("\n## Arm 6: fresh TCP connection per create (1 shard, c=1)");
+    let cluster = BenchIngestCluster::start("fresh-conn", 1, Duration::from_micros(100));
+    let addr = cluster.addr();
+    let mut req_hex = String::with_capacity(32);
+    let mut body = String::with_capacity(128);
+    let mut latencies_ns = Vec::with_capacity(CREATES);
+    for i in 0..WARMUP + CREATES {
+        format_request_id_hex(6, 0, i as u64, &mut req_hex);
+        body.clear();
+        let _ = write!(
+            &mut body,
+            r#"{{"request_id":"{req_hex}","tier":"on-demand","memory_mib":256}}"#
+        );
+        let t0 = Instant::now();
+        let mut client = KeepAliveHttpClient::connect(addr);
+        let (status, resp_body) = client.post_json("/v1/sandboxes", &cluster.bearer_header, &body);
+        let elapsed_ns = t0.elapsed().as_nanos() as u64;
+        assert_eq!(
+            status, 201,
+            "fresh-connection create failed ({status}): {resp_body}"
+        );
+        drop(client);
+        if i >= WARMUP {
+            latencies_ns.push(elapsed_ns);
+        }
+    }
+    let lat = summarize_ns(&mut latencies_ns);
+    println!(
+        "fresh-conn c=1 n={CREATES}: p50 {:.1} us, p95 {:.1} us, p99 {:.1} us, mean {:.1} us",
+        lat.p50 / 1e3,
+        lat.p95 / 1e3,
+        lat.p99 / 1e3,
+        lat.mean / 1e3
+    );
+    assert_eq!(
+        cluster.committed_counts().iter().sum::<usize>(),
+        WARMUP + CREATES
+    );
+}
+
 fn main() {
     println!("=== rvisor-infra-api release performance benchmark ===");
     println!(
         "Topology: loopback TCP HTTP/1.1 keep-alive + RVRP binary ApiServer + remote LogServer shards (ephemeral 127.0.0.1:0)"
     );
 
-    run_arm1_ingest();
-    run_arm2_ingress_directory();
-    run_arm3_alias_directory();
-    run_arm4_internal_signer();
-    run_arm5_http_vs_rvrp();
+    let only: Vec<String> = std::env::args()
+        .skip(1)
+        .filter(|a| a.starts_with("arm"))
+        .collect();
+    let arms: [(&str, fn()); 6] = [
+        ("arm1", run_arm1_ingest),
+        ("arm2", run_arm2_ingress_directory),
+        ("arm3", run_arm3_alias_directory),
+        ("arm4", run_arm4_internal_signer),
+        ("arm5", run_arm5_http_vs_rvrp),
+        ("arm6", run_arm6_fresh_connection),
+    ];
+    for (name, run) in arms {
+        if only.is_empty() || only.iter().any(|a| a == name) {
+            run();
+        }
+    }
 }
