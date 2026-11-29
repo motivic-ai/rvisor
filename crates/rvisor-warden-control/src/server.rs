@@ -853,7 +853,36 @@ fn handle_client_message(
                 )
                 .is_ok(),
         },
+        WardenControlMessage::RenewLease { lease_deadline_ms } => {
+            let reply = {
+                let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                match state.lifecycle {
+                    LifecycleState::Starting { .. } | LifecycleState::Running => {
+                        let now = std::time::Instant::now();
+                        state.lease_fence = Some(match state.lease_fence {
+                            Some(cur) => cur.extend_monotonic_at(now, lease_deadline_ms),
+                            None => LeaseFence::from_instant_and_ms(now, lease_deadline_ms),
+                        });
+                        WardenControlMessage::RenewLeaseAck
+                            .encode_frame_with_version(header.version, corr_id)
+                            .ok()
+                    }
+                    LifecycleState::Idle | LifecycleState::Exited { .. } => None,
+                }
+            };
+            match reply {
+                Some(frame) => conn.send_frame(&frame).is_ok(),
+                None => conn
+                    .send_error(
+                        corr_id,
+                        error_codes::INVALID_STATE,
+                        "cannot renew lease when warden is not running",
+                    )
+                    .is_ok(),
+            }
+        }
         WardenControlMessage::HelloAck { .. }
+        | WardenControlMessage::RenewLeaseAck
         | WardenControlMessage::Ready
         | WardenControlMessage::Status(_)
         | WardenControlMessage::Exited(_)
