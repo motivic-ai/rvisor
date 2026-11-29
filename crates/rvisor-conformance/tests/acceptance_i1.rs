@@ -211,10 +211,10 @@ fn run_gate_g1_end_to_end(fixture_name: &str) {
         create_status == 200 || create_status == 201,
         "create failed ({create_status}): {create_body}"
     );
-    let sandbox_id = create_body
+    let job_id = create_body
         .lines()
-        .find_map(|l| l.strip_prefix("sandbox_id="))
-        .expect("sandbox_id in create response")
+        .find_map(|l| l.strip_prefix("job_id="))
+        .expect("job_id in create response")
         .trim()
         .to_owned();
 
@@ -226,7 +226,7 @@ fn run_gate_g1_end_to_end(fixture_name: &str) {
     let (term_status, term_body) = http_request(
         api_addr,
         "POST",
-        &format!("/v1/sandboxes/{sandbox_id}/terminate"),
+        &format!("/v1/sandboxes/{job_id}/terminate"),
         "",
     );
     assert_eq!(term_status, 200, "terminate failed: {term_body}");
@@ -234,7 +234,7 @@ fn run_gate_g1_end_to_end(fixture_name: &str) {
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut final_body = String::new();
     while Instant::now() < deadline {
-        let (st, body) = http_request(api_addr, "GET", &format!("/v1/sandboxes/{sandbox_id}"), "");
+        let (st, body) = http_request(api_addr, "GET", &format!("/v1/sandboxes/{job_id}"), "");
         if st == 200 && body.contains("exit_code=0") {
             final_body = body;
             break;
