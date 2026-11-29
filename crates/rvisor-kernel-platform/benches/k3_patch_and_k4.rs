@@ -89,8 +89,10 @@ mod x86_64_k3_k4 {
 
     const PR_SET_NO_NEW_PRIVS: c_long = 38;
     const SECCOMP_SET_MODE_FILTER: c_long = 1;
+    const SECCOMP_RET_KILL_PROCESS: u32 = 0x8000_0000;
     const SECCOMP_RET_TRAP: u32 = 0x0003_0000;
     const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
+    const AUDIT_ARCH_X86_64: u32 = 0xc000_003e;
 
     // BPF instruction opcodes for seccomp filter.
     const BPF_LD_W_ABS: u16 = 0x20;
@@ -98,6 +100,7 @@ mod x86_64_k3_k4 {
     const BPF_JMP_JGE_K: u16 = 0x35;
     const BPF_RET_K: u16 = 0x06;
     const OFF_SECCOMP_NR: u32 = 0;
+    const OFF_SECCOMP_ARCH: u32 = 4;
     const OFF_SECCOMP_IP_HI: u32 = 12;
 
     // Linux x86-64 `ucontext_t` GPR offsets (`uc_mcontext.gregs`).
@@ -1322,115 +1325,87 @@ mod x86_64_k3_k4 {
                 }
 
                 // Install real `SECCOMP_RET_TRAP` BPF filter:
-                // - If IP_HI == 0 (guest VA < 4 GiB): ALWAYS `SECCOMP_RET_TRAP` (`SIGSYS`)!
+                // - Reject non-x86-64 ABI syscalls (32-bit `int 0x80` / x32) with `SECCOMP_RET_KILL_PROCESS`.
+                // - If IP_HI == 0 (guest VA < 4 GiB): ALWAYS `SECCOMP_RET_TRAP` (`SIGSYS`).
                 // - If IP_HI >= 1 (trusted stub runtime at PIE 0x55xx..): allow ONLY
-                //   `SYS_rt_sigreturn`, `SYS_mprotect`, `SYS_exit_group`!
-                let filter: [SockFilter; 7] = [
-                    // [0] Load high 32 bits of instruction pointer.
+                //   `SYS_rt_sigreturn`, `SYS_mprotect`, and `SYS_exit_group`.
+                let filter_exact: [SockFilter; 11] = [
+                    // 0: load arch
+                    SockFilter {
+                        code: BPF_LD_W_ABS,
+                        jt: 0,
+                        jf: 0,
+                        k: OFF_SECCOMP_ARCH,
+                    },
+                    // 1: if arch == AUDIT_ARCH_X86_64 -> 2, else -> 10 (KILL_PROCESS)
+                    SockFilter {
+                        code: BPF_JMP_JEQ_K,
+                        jt: 0,
+                        jf: 8,
+                        k: AUDIT_ARCH_X86_64,
+                    },
+                    // 2: load IP_HI
                     SockFilter {
                         code: BPF_LD_W_ABS,
                         jt: 0,
                         jf: 0,
                         k: OFF_SECCOMP_IP_HI,
                     },
-                    // [1] If IP_HI >= 1 (trusted stub runtime) -> check allowlist [2]; else -> trap [6].
-                    SockFilter {
-                        code: BPF_JMP_JGE_K,
-                        jt: 0,
-                        jf: 4,
-                        k: 1,
-                    },
-                    // [2] Load syscall nr.
-                    SockFilter {
-                        code: BPF_LD_W_ABS,
-                        jt: 0,
-                        jf: 0,
-                        k: OFF_SECCOMP_NR,
-                    },
-                    // [3] Allow `rt_sigreturn`, `mprotect`, `exit_group`.
-                    SockFilter {
-                        code: BPF_JMP_JEQ_K,
-                        jt: 2,
-                        jf: 0,
-                        k: SYS_RT_SIGRETURN as u32,
-                    },
-                    SockFilter {
-                        code: BPF_JMP_JEQ_K,
-                        jt: 1,
-                        jf: 0,
-                        k: SYS_MPROTECT as u32,
-                    },
-                    SockFilter {
-                        code: BPF_JMP_JEQ_K,
-                        jt: 0,
-                        jf: 1,
-                        k: SYS_EXIT_GROUP as u32,
-                    },
-                    // [6] Actually wait: jt=0 on [5] lands at [6], jf=1 lands at [7] -> fix jump targets!
-                    SockFilter {
-                        code: BPF_RET_K,
-                        jt: 0,
-                        jf: 0,
-                        k: SECCOMP_RET_ALLOW,
-                    },
-                ];
-                let _ = filter;
-                let filter_exact: [SockFilter; 8] = [
-                    // 0: load IP_HI
-                    SockFilter {
-                        code: BPF_LD_W_ABS,
-                        jt: 0,
-                        jf: 0,
-                        k: OFF_SECCOMP_IP_HI,
-                    },
-                    // 1: if IP_HI >= 1 -> 2, else -> 7 (TRAP)
+                    // 3: if IP_HI >= 1 -> 4, else -> 9 (TRAP)
                     SockFilter {
                         code: BPF_JMP_JGE_K,
                         jt: 0,
                         jf: 5,
                         k: 1,
                     },
-                    // 2: load nr
+                    // 4: load nr
                     SockFilter {
                         code: BPF_LD_W_ABS,
                         jt: 0,
                         jf: 0,
                         k: OFF_SECCOMP_NR,
                     },
-                    // 3: nr == rt_sigreturn -> 6 (ALLOW)
+                    // 5: nr == rt_sigreturn -> 8 (ALLOW)
                     SockFilter {
                         code: BPF_JMP_JEQ_K,
                         jt: 2,
                         jf: 0,
                         k: SYS_RT_SIGRETURN as u32,
                     },
-                    // 4: nr == mprotect -> 6 (ALLOW)
+                    // 6: nr == mprotect -> 8 (ALLOW)
                     SockFilter {
                         code: BPF_JMP_JEQ_K,
                         jt: 1,
                         jf: 0,
                         k: SYS_MPROTECT as u32,
                     },
-                    // 5: nr == exit_group -> 6 (ALLOW), else -> 7 (TRAP)
+                    // 7: nr == exit_group -> 8 (ALLOW), else -> 9 (TRAP)
                     SockFilter {
                         code: BPF_JMP_JEQ_K,
                         jt: 0,
                         jf: 1,
                         k: SYS_EXIT_GROUP as u32,
                     },
-                    // 6: ALLOW
+                    // 8: ALLOW
                     SockFilter {
                         code: BPF_RET_K,
                         jt: 0,
                         jf: 0,
                         k: SECCOMP_RET_ALLOW,
                     },
-                    // 7: TRAP (guest syscalls)
+                    // 9: TRAP (guest syscalls)
                     SockFilter {
                         code: BPF_RET_K,
                         jt: 0,
                         jf: 0,
                         k: SECCOMP_RET_TRAP,
+                    },
+                    // 10: KILL_PROCESS (wrong ABI arch)
+                    SockFilter {
+                        code: BPF_RET_K,
+                        jt: 0,
+                        jf: 0,
+                        k: SECCOMP_RET_KILL_PROCESS,
                     },
                 ];
                 if syscall(SYS_PRCTL, PR_SET_NO_NEW_PRIVS, 1i64, 0i64, 0i64, 0i64) != 0 {
@@ -1495,22 +1470,34 @@ mod x86_64_k3_k4 {
             (*shm).state.store(STATE_STUB_RUNNING, Ordering::Release);
         }
 
-        let read_guest_bytes = |va: u64, len: usize| -> Option<&[u8]> {
+        let read_guest_vec = |va: u64, len: usize| -> Option<Vec<u8>> {
             let end = va.checked_add(len as u64)?;
             if va >= stack_base && end <= stack_base + stack_len as u64 {
                 let off = (va - stack_base) as usize;
-                // SAFETY: Valid warden stack mapping.
-                return Some(unsafe {
-                    core::slice::from_raw_parts(stack_ptr.cast::<u8>().add(off), len)
-                });
+                let mut out = vec![0u8; len];
+                // SAFETY: Valid warden stack mapping; stub is stopped at `STATE_STUB_EXIT`.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        stack_ptr.cast::<u8>().add(off),
+                        out.as_mut_ptr(),
+                        len,
+                    );
+                }
+                return Some(out);
             }
             for s in &segs {
                 if va >= s.va && end <= s.va + s.len as u64 {
                     let off = (va - s.va) as usize;
-                    // SAFETY: Valid warden segment mapping.
-                    return Some(unsafe {
-                        core::slice::from_raw_parts(s.warden_map.ptr.cast::<u8>().add(off), len)
-                    });
+                    let mut out = vec![0u8; len];
+                    // SAFETY: Valid warden segment mapping; stub is stopped at `STATE_STUB_EXIT`.
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(
+                            s.warden_map.ptr.cast::<u8>().add(off),
+                            out.as_mut_ptr(),
+                            len,
+                        );
+                    }
+                    return Some(out);
                 }
             }
             None
@@ -1585,7 +1572,8 @@ mod x86_64_k3_k4 {
                 SYS_GETPID => 4242,
                 SYS_CLOCK_GETTIME => {
                     let ns = host.monotonic_nanos();
-                    if write_guest_u64s(a1, ns / 1_000_000_000, ns % 1_000_000_000) {
+                    if (a1 & 7) == 0 && write_guest_u64s(a1, ns / 1_000_000_000, ns % 1_000_000_000)
+                    {
                         0
                     } else {
                         -14
@@ -1593,8 +1581,8 @@ mod x86_64_k3_k4 {
                 }
                 SYS_WRITE => {
                     let len = a2 as usize;
-                    if let Some(bytes) = read_guest_bytes(a1, len) {
-                        stdout.extend_from_slice(bytes);
+                    if let Some(bytes) = read_guest_vec(a1, len) {
+                        stdout.extend_from_slice(&bytes);
                         len as i64
                     } else {
                         -14
@@ -1637,7 +1625,7 @@ mod x86_64_k3_k4 {
                 *hits += 1;
                 if *hits == HOT_PATCH_THRESHOLD {
                     let page_rem = (PAGE_U64 - (rip & 0xfff)) as usize;
-                    if let Some(site_window) = read_guest_bytes(syscall_va, 2 + page_rem.min(15))
+                    if let Some(site_window) = read_guest_vec(syscall_va, 2 + page_rem.min(15))
                         && site_window[0] == 0x0f
                         && site_window[1] == 0x05
                         && let Some(post_len) = decode_relocatable_post_syscall(&site_window[2..])
@@ -1758,6 +1746,9 @@ mod x86_64_k3_k4 {
             match nr {
                 SYS_GETPID => 4242,
                 SYS_CLOCK_GETTIME => {
+                    if a1 == 0 || (a1 & 7) != 0 {
+                        return -14;
+                    }
                     let ns = (*(*st).host_ptr).monotonic_nanos();
                     let dst = a1 as *mut i64;
                     core::ptr::write_unaligned(dst, (ns / 1_000_000_000) as i64);
@@ -1765,6 +1756,9 @@ mod x86_64_k3_k4 {
                     0
                 }
                 SYS_WRITE => {
+                    if a1 == 0 || a2 > 65_536 {
+                        return -14;
+                    }
                     let len = a2 as usize;
                     let slice = core::slice::from_raw_parts(a1 as *const u8, len);
                     (*(*st).stdout_ptr).extend_from_slice(slice);
@@ -1794,7 +1788,12 @@ mod x86_64_k3_k4 {
     }
 
     #[unsafe(naked)]
-    extern "C" fn k4_enter_guest(_entry: u64, _guest_sp: u64, _saved_rsp_out: *mut u64) {
+    extern "C" fn k4_enter_guest(
+        _entry: u64,
+        _guest_sp: u64,
+        _saved_rsp_out: *mut u64,
+        _pkru_guest_mask: u32,
+    ) {
         naked_asm!(
             "push rbx",
             "push rbp",
@@ -1804,7 +1803,15 @@ mod x86_64_k3_k4 {
             "push r15",
             "mov [rdx], rsp",
             "mov rsp, rsi",
-            "mov rax, rdi",
+            "mov r12, rdi",
+            "test ecx, ecx",
+            "jz 2f",
+            "mov eax, ecx",
+            "xor ecx, ecx",
+            "xor edx, edx",
+            "wrpkru",
+            "2:",
+            "mov rax, r12",
             "xor rbx, rbx",
             "xor rcx, rcx",
             "xor rdx, rdx",
@@ -1815,6 +1822,7 @@ mod x86_64_k3_k4 {
             "xor r9, r9",
             "xor r10, r10",
             "xor r11, r11",
+            "xor r12, r12",
             "jmp rax",
         );
     }
@@ -1827,22 +1835,10 @@ mod x86_64_k3_k4 {
     fn emit_k4_common_trampoline(pkru_guest_mask: u32) -> Vec<u8> {
         let mut c = Vec::with_capacity(256);
         let warden_stack_top = (K4_STACK_VA + K4_STACK_SIZE as u64) - 64;
-        // Preserve `r11` (slot_resume), `rcx` (next_rip), and guest `rsp` in private warden stack
-        // without touching guest `rsp` (zero red-zone clobber!).
-        // First, unlock warden pkey (`wrpkru(0)`) if hardware PKU is enabled.
-        if pkru_guest_mask != 0 {
-            // Save rax, rdx, rcx in registers? Wait: rcx is next_rip; we can save rax/rdx on warden
-            // stack ONLY AFTER unlocking PKRU, so use scratch or keep `K4_STACK_VA` in pkey 0 for 3 insns,
-            // or save rax/rdx in r12? No — preserve guest regs! `r11` & `rcx` are clobbered by syscall,
-            // Wait: `wrpkru` needs eax=0, ecx=0, edx=0! Save `rdx` in `xchg`/`mov`? We can keep the tiny
-            // trampoline stack in pkey 0 while warden state (`K4State`) is in `warden_pkey`, OR save
-            // rax/rdx on trampoline scratch page (pkey 0) then `wrpkru(0)`!
-            c.extend_from_slice(&[0x48, 0x87, 0xe4]); // xchg rsp, rsp (placeholder noop)
-        }
-        // Switch from guest `rsp` to warden trampoline stack via fixed immediate (zero guest stack touch!).
-        // Store guest `rsp` at `[warden_stack_top + 0]` using `r11`? No, `r11` holds `slot_resume`!
-        // Use `[rip + ...]` scratch? Better: put 2 u64 scratch slots at end of `K4_STACK_VA` and use `xchg`!
-        // `mov rcx, rsp` (guest `next_rip` isn't needed by `k4_syscall_dispatch`!), then `mov rsp, warden_stack_top`!
+        // Switch from guest `rsp` to the trampoline stack (`K4_STACK_VA`, kept in pkey 0
+        // while `K4State` is isolated in `warden_pkey` via `pkey_mprotect` when OSPKE=1)
+        // without touching guest `rsp` (zero red-zone clobber). `rcx` is clobbered by the
+        // Linux `syscall` ABI, so use it to carry guest `rsp` onto the trampoline stack.
         c.extend_from_slice(&[0x48, 0x89, 0xe1]); // mov rcx, rsp
         c.extend_from_slice(&[0x48, 0xbc]); // mov rsp, imm64
         c.extend_from_slice(&warden_stack_top.to_le_bytes());
@@ -1857,6 +1853,19 @@ mod x86_64_k3_k4 {
         c.extend_from_slice(&[0x41, 0x50]); // push r8
         c.extend_from_slice(&[0x41, 0x51]); // push r9
         // 8 pushes = 64 bytes -> RSP still 16B-aligned!
+        // Save all 16 guest XMM registers (`xmm0`..`xmm15`, 256 bytes) and clear DF (`cld`)
+        // so compiled Rust inside `k4_syscall_dispatch` obeys the Linux `syscall` ABI
+        // (which preserves all guest SIMD registers and does not guarantee DF=0).
+        c.push(0xfc); // cld
+        c.extend_from_slice(&[0x48, 0x81, 0xec, 0x00, 0x01, 0x00, 0x00]); // sub rsp, 256
+        for i in 0u8..16 {
+            let disp = (i as u32 * 16).to_le_bytes();
+            if i >= 8 {
+                c.push(0x44); // REX.R
+            }
+            c.extend_from_slice(&[0x0f, 0x29, 0x84 | ((i & 7) << 3), 0x24]);
+            c.extend_from_slice(&disp);
+        }
         if pkru_guest_mask != 0 {
             c.push(0x50); // push rax (nr)
             c.push(0x52); // push rdx (align 16B)
@@ -1866,8 +1875,6 @@ mod x86_64_k3_k4 {
             c.extend_from_slice(&[0x0f, 0x01, 0xef]); // wrpkru
             c.push(0x5a); // pop rdx
             c.push(0x58); // pop rax
-            // Restore rdx from stack (pushed above)
-            c.extend_from_slice(&[0x48, 0x8b, 0x54, 0x24, 0x18]); // mov rdx, [rsp+24]
         }
         // Rearrange Linux syscall args `(rax=nr, rdi=a0, rsi=a1, rdx=a2, r10=a3, r8=a4, r9=a5)`
         // into System V C ABI `(rdi=nr, rsi=a0, rdx=a1, rcx=a2, r8=a3, r9=a4, [rsp]=a5)`:
@@ -1900,6 +1907,17 @@ mod x86_64_k3_k4 {
             c.extend_from_slice(&[0x0f, 0x01, 0xef]); // wrpkru
             c.pop_or_emit_pop_rax();
         }
+
+        // Restore all 16 guest XMM registers (`xmm0`..`xmm15`).
+        for i in 0u8..16 {
+            let disp = (i as u32 * 16).to_le_bytes();
+            if i >= 8 {
+                c.push(0x44); // REX.R
+            }
+            c.extend_from_slice(&[0x0f, 0x28, 0x84 | ((i & 7) << 3), 0x24]);
+            c.extend_from_slice(&disp);
+        }
+        c.extend_from_slice(&[0x48, 0x81, 0xc4, 0x00, 0x01, 0x00, 0x00]); // add rsp, 256
 
         // Restore all guest GPRs preserved by `syscall` ABI + `r11` (slot_resume) + guest `rsp`!
         c.extend_from_slice(&[0x41, 0x59]); // pop r9
@@ -2266,7 +2284,7 @@ mod x86_64_k3_k4 {
         // SAFETY: Jumps into patched `scoreboard_guest` and returns via `k4_leave_guest` on `exit_group`.
         unsafe {
             let saved_rsp_ptr = core::ptr::addr_of_mut!((*st).saved_host_rsp);
-            k4_enter_guest(entry, initial_rsp, saved_rsp_ptr);
+            k4_enter_guest(entry, initial_rsp, saved_rsp_ptr, pkru_guest_mask);
         }
         K4_ACTIVE_STATE.store(0, Ordering::Release);
 
