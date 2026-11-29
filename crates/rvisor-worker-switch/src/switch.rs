@@ -24,8 +24,9 @@ use crate::policy::{
 };
 use crate::ratelimit::{RateLimits, SandboxRateLimiter};
 use crate::tunnel::{
-    MovedControlPayload, NonceGenerator, TUNNEL_PROTOCOL_VERSION, TunnelCrypto, TunnelError,
-    TunnelFlags, TunnelHeader, TunnelTransport, decode_tunnel_datagram, encode_tunnel_datagram,
+    MovedPayload, NonceGenerator, TUNNEL_PROTOCOL_VERSION, TunnelCrypto, TunnelError, TunnelFlags,
+    TunnelHeader, TunnelMessageType, TunnelTransport, decode_tunnel_datagram,
+    encode_tunnel_datagram,
 };
 
 // ============================================================================
@@ -187,6 +188,7 @@ impl SwitchConfig {
             address_config: AddressConfig::default(),
             tunnel_crypto: TunnelCrypto {
                 inter_region_key,
+                inter_region_key_id: 0,
                 intra_region_key: None,
             },
             policy_token_key,
@@ -720,7 +722,7 @@ impl Switch {
 
         // Forward all drained frames to target switch stamped with `new_epoch`.
         for frame in &drained {
-            let mut tunnel_flags = TunnelFlags::DATA;
+            let mut tunnel_flags = TunnelFlags::NONE;
             if frame.header.flags.contains(NicFrameFlags::CONTROL_ENDPOINT) {
                 tunnel_flags = TunnelFlags::CONTROL_ENDPOINT;
             } else if frame
@@ -740,6 +742,7 @@ impl Switch {
             for seg in segments {
                 self.send_tunnel_packet(
                     target_addr,
+                    TunnelMessageType::Data,
                     tunnel_flags,
                     network_id,
                     job_id,
@@ -1304,7 +1307,8 @@ impl Switch {
                 for seg in segments {
                     let _ = self.send_tunnel_packet(
                         worker_addr,
-                        TunnelFlags::DATA,
+                        TunnelMessageType::Data,
+                        TunnelFlags::NONE,
                         src_network,
                         dst_id,
                         region_id,
@@ -1385,6 +1389,7 @@ impl Switch {
                 if let Some(edge) = edge_addr {
                     let _ = self.send_tunnel_packet(
                         edge,
+                        TunnelMessageType::Data,
                         TunnelFlags::EGRESS_OUTBOUND,
                         src_network,
                         src_id,
@@ -1476,24 +1481,36 @@ impl Switch {
 
         self.state.lock().unwrap().stats.tunnel_rx_datagrams += 1;
 
-        // 1. `MOVED_CONTROL` reply updating peer location cache.
-        if header.flags.contains(TunnelFlags::MOVED_CONTROL) {
-            if let Ok(moved) = MovedControlPayload::decode(&payload) {
-                let mut st = self.state.lock().unwrap();
-                st.stats.moved_control_received += 1;
-                st.location_cache.apply_moved(
-                    moved.job_id,
-                    moved.new_worker_id,
-                    moved.new_worker_addr,
-                    moved.new_region_id,
-                    moved.new_epoch,
-                    now,
-                );
+        // 1. Control frames (`Moved` & `UnknownSandbox`) updating peer location cache.
+        match header.msg_type {
+            TunnelMessageType::Moved => {
+                if let Ok(moved) = MovedPayload::decode(&payload) {
+                    let mut st = self.state.lock().unwrap();
+                    st.stats.moved_control_received += 1;
+                    st.location_cache.apply_moved(
+                        header.job_id,
+                        moved.new_worker_id,
+                        moved.new_worker_addr,
+                        moved.new_region_id,
+                        moved.new_epoch,
+                        now,
+                    );
+                }
+                return;
             }
-            return;
+            TunnelMessageType::UnknownSandbox => {
+                let mut st = self.state.lock().unwrap();
+                if let Some(cached) = st.location_cache.get(header.job_id, now)
+                    && header.epoch >= cached.epoch
+                {
+                    st.location_cache.remove(header.job_id);
+                }
+                return;
+            }
+            TunnelMessageType::Data | TunnelMessageType::HairpinEncap => {}
         }
 
-        let dst_id = header.dst_job_id;
+        let dst_id = header.job_id;
         let is_control = header.flags.contains(TunnelFlags::CONTROL_ENDPOINT);
         let is_dedicated_ingress = header.flags.contains(TunnelFlags::DEDICATED_INGRESS);
         let is_egress_return = header.flags.contains(TunnelFlags::EGRESS_RETURN);
@@ -1542,13 +1559,13 @@ impl Switch {
                 } else if !is_control
                     && !is_dedicated_ingress
                     && !is_egress_return
-                    && header.src_network_id != sb.network_id
+                    && header.network_id != sb.network_id
                     && !sb
                         .policy_engine
                         .policy
-                        .allows_cross_network(header.src_network_id)
+                        .allows_cross_network(header.network_id)
                 {
-                    // Destination switch ALWAYS re-validates src_network_id == dst.network_id!
+                    // Destination switch ALWAYS re-validates network_id == dst.network_id!
                     st.stats.cross_tenant_drops += 1;
                     RxAction::Handled
                 } else if now >= sb.lease_deadline_ms {
@@ -1590,7 +1607,7 @@ impl Switch {
                 } else if !is_control
                     && !is_dedicated_ingress
                     && !is_egress_return
-                    && header.src_network_id != pending.network_id
+                    && header.network_id != pending.network_id
                 {
                     st.stats.cross_tenant_drops += 1;
                 } else if pending.buffered.len() < pending.cap {
@@ -1617,7 +1634,7 @@ impl Switch {
                 if !is_control
                     && !is_dedicated_ingress
                     && !is_egress_return
-                    && header.src_network_id != moving.network_id
+                    && header.network_id != moving.network_id
                 {
                     st.stats.cross_tenant_drops += 1;
                     RxAction::Handled
@@ -1655,11 +1672,12 @@ impl Switch {
             } else if is_egress_return {
                 TunnelFlags::EGRESS_RETURN
             } else {
-                TunnelFlags::DATA
+                TunnelFlags::NONE
             };
 
             let _ = self.send_tunnel_packet(
                 target_addr,
+                TunnelMessageType::Data,
                 fwd_flags,
                 network_id,
                 dst_id,
@@ -1668,19 +1686,19 @@ impl Switch {
                 &payload,
             );
 
-            // Notify peer/edge with `Moved` control frame so its cache advances!
-            let moved = MovedControlPayload {
-                job_id: dst_id,
+            // Notify peer/edge with canonical `Moved` control frame so its cache advances!
+            let moved = MovedPayload {
                 new_worker_id: target_worker_id,
-                new_worker_addr: target_addr,
-                new_region_id: target_region_id,
                 new_epoch,
+                new_region_id: target_region_id,
+                new_worker_addr: target_addr,
             };
             let moved_bytes = moved.encode();
             if self
                 .send_tunnel_packet(
                     peer_addr,
-                    TunnelFlags::MOVED_CONTROL,
+                    TunnelMessageType::Moved,
+                    TunnelFlags::NONE,
                     network_id,
                     dst_id,
                     header.src_region_id,
@@ -1698,22 +1716,23 @@ impl Switch {
     fn send_tunnel_packet(
         &self,
         dst_addr: SocketAddr,
+        msg_type: TunnelMessageType,
         flags: TunnelFlags,
-        src_network_id: u64,
-        dst_job_id: JobId,
+        network_id: u64,
+        job_id: JobId,
         dst_region_id: u16,
         epoch: PlacementEpoch,
         payload: &[u8],
     ) -> Result<(), SwitchError> {
         let hdr = TunnelHeader {
             version: TUNNEL_PROTOCOL_VERSION,
+            msg_type,
             flags,
-            src_network_id,
-            dst_job_id,
+            job_id,
             src_region_id: self.config.region_id,
             dst_region_id,
+            network_id,
             epoch,
-            nonce: [0u8; 12],
             payload_len: payload.len() as u32,
         };
         let wire =

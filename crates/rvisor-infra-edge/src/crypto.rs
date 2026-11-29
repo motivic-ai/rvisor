@@ -263,6 +263,11 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
 
 /// Compute HMAC-SHA256(key, data) per RFC 2104.
 pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
+    hmac_sha256_parts(key, &[data])
+}
+
+/// Compute HMAC-SHA256(key, parts[0] || parts[1] || ...) per RFC 2104 without copying.
+pub fn hmac_sha256_parts(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
     let mut key_block = [0u8; 64];
     if key.len() > 64 {
         let hashed = sha256(key);
@@ -280,7 +285,9 @@ pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
 
     let mut inner = Sha256::new();
     inner.update(&ipad);
-    inner.update(data);
+    for part in parts {
+        inner.update(part);
+    }
     let inner_digest = inner.finalize();
 
     let mut outer = Sha256::new();
@@ -292,6 +299,12 @@ pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
 /// Verify an HMAC-SHA256 tag in constant time.
 pub fn verify_hmac_sha256(key: &[u8], data: &[u8], expected_tag: &[u8; 32]) -> bool {
     let computed = hmac_sha256(key, data);
+    ct_eq(&computed, expected_tag)
+}
+
+/// Verify an HMAC-SHA256 tag over multiple message slices in constant time.
+pub fn verify_hmac_sha256_parts(key: &[u8], parts: &[&[u8]], expected_tag: &[u8; 32]) -> bool {
+    let computed = hmac_sha256_parts(key, parts);
     ct_eq(&computed, expected_tag)
 }
 
