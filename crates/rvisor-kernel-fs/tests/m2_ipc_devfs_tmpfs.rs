@@ -26,10 +26,10 @@ use rvisor_kernel_abi::signal::{SIGHUP, SIGINT, SIGQUIT, SIGTSTP, SIGUSR1, SIGWI
 use rvisor_kernel_core::kind::{FsContext, Task};
 use rvisor_kernel_core::{Host, HostError, HostRegion, RegionId, init_host};
 use rvisor_kernel_fs::{
-    AttrTree, DEFAULT_PIPE_CAPACITY, ECHO, ECHONL, EFD_CLOEXEC, EFD_NONBLOCK, EFD_SEMAPHORE,
+    AttrTree, CreateInodeSpec, DEFAULT_PIPE_CAPACITY, ECHO, ECHONL, EFD_CLOEXEC, EFD_NONBLOCK, EFD_SEMAPHORE,
     EPOLL_CLOEXEC, EPOLL_CTL_ADD, EPOLL_CTL_DEL, EPOLL_CTL_MOD, EPOLLERR, EPOLLET, EPOLLHUP,
     EPOLLIN, EPOLLONESHOT, EpollEvent, EpollWaitOutcome, EventCounterAttr, FD_CLOEXEC, FIONREAD,
-    FdTable, ICANON, MemFs, MountFlags, O_CLOEXEC, O_NONBLOCK, OPOST, OpenFlags, PIPE_BUF,
+    FdTable, FileKind, FileOpContext, FileOps, GuestMemoryIo, ICANON, MemFs, MountFlags, O_CLOEXEC, O_NONBLOCK, OPOST, OpenFlags, PIPE_BUF,
     PollEvents, PollFd, PollOutcome, PtyIoctl, PtyIoctlResult, PtySignalEvent, PtySignalSink,
     S_IFCHR, S_IFIFO, S_IFMT, S_ISVTX, SeekFrom, TIOCGPGRP, TIOCGPTN, TIOCSPGRP, TIOCSPTLCK,
     Termios, TmpFsConfig, UtimeSpec, VERASE, VMIN, VTIME, Vfs, Winsize, major, makedev, minor,
@@ -3770,4 +3770,164 @@ fn audit_6_minor_select_hup_write_isig_same_len_and_epoll_poll_readiness() {
     env.vfs.close(&env.thread, &env.fds, rfd).unwrap();
     env.vfs.close(&env.thread, &env.fds, wfd).unwrap();
     env.vfs.close(&env.thread, &env.fds, ep).unwrap();
+}
+
+/// Custom char-device kind used by the per-open hook / guest-memory ioctl seam test.
+struct SeamDevOps {
+    opens: AtomicUsize,
+    releases: Mutex<Vec<(u64, u64)>>,
+}
+
+const SEAM_KIND: FileKind = FileKind(FileKind::CUSTOM_BASE + 7);
+const SEAM_NODE_OK: u64 = 5;
+const SEAM_NODE_DENIED: u64 = 6;
+const SEAM_IOCTL: u64 = 0xC008_4601;
+
+impl FileOps for SeamDevOps {
+    fn read(&self, _ctx: &FileOpContext<'_>, _buf: &mut [u8]) -> Result<usize, Errno> {
+        Err(Errno::EINVAL)
+    }
+
+    fn write(&self, _ctx: &FileOpContext<'_>, _data: &[u8]) -> Result<usize, Errno> {
+        Err(Errno::EINVAL)
+    }
+
+    fn on_open(
+        &self,
+        _thread: &RegisteredThread,
+        inode_backend_id: u64,
+        _flags: OpenFlags,
+    ) -> Result<(u64, u64), Errno> {
+        if inode_backend_id == SEAM_NODE_DENIED {
+            return Err(Errno::ENXIO);
+        }
+        let n = self.opens.fetch_add(1, Ordering::AcqRel) as u64;
+        Ok((100 + n, inode_backend_id))
+    }
+
+    fn ioctl_with_memory(
+        &self,
+        ctx: &FileOpContext<'_>,
+        cmd: u64,
+        arg: u64,
+        mem: &dyn GuestMemoryIo,
+    ) -> Result<u64, Errno> {
+        if cmd != SEAM_IOCTL {
+            return Err(Errno::ENOTTY);
+        }
+        let mut word = [0u8; 8];
+        mem.copy_in(arg, &mut word)?;
+        let out = u64::from_le_bytes(word) ^ ctx.backend_id;
+        mem.copy_out(arg, &out.to_le_bytes())?;
+        Ok(ctx.backend_aux)
+    }
+
+    fn release(&self, ctx: &FileOpContext<'_>) {
+        self.releases
+            .lock()
+            .unwrap()
+            .push((ctx.backend_id, ctx.backend_aux));
+    }
+}
+
+struct FlatGuestMemory {
+    base: u64,
+    bytes: Mutex<Vec<u8>>,
+}
+
+impl GuestMemoryIo for FlatGuestMemory {
+    fn copy_in(&self, addr: u64, dst: &mut [u8]) -> Result<(), Errno> {
+        let off = addr.checked_sub(self.base).ok_or(Errno::EFAULT)? as usize;
+        let bytes = self.bytes.lock().unwrap();
+        let src = bytes.get(off..off + dst.len()).ok_or(Errno::EFAULT)?;
+        dst.copy_from_slice(src);
+        Ok(())
+    }
+
+    fn copy_out(&self, addr: u64, src: &[u8]) -> Result<(), Errno> {
+        let off = addr.checked_sub(self.base).ok_or(Errno::EFAULT)? as usize;
+        let mut bytes = self.bytes.lock().unwrap();
+        let dst = bytes.get_mut(off..off + src.len()).ok_or(Errno::EFAULT)?;
+        dst.copy_from_slice(src);
+        Ok(())
+    }
+}
+
+#[test]
+fn devfs_custom_char_dev_open_hook_guest_memory_ioctl_and_release() {
+    let env = TestEnv::new();
+    env.vfs
+        .mkdir(&env.thread, env.fs_ctx, b"/dev", 0o755)
+        .unwrap();
+    let (devfs, _devpts) = env
+        .vfs
+        .mount_devfs(&env.thread, env.fs_ctx, b"/dev")
+        .unwrap();
+    let ops = Arc::new(SeamDevOps {
+        opens: AtomicUsize::new(0),
+        releases: Mutex::new(Vec::new()),
+    });
+    env.vfs
+        .register_file_ops(SEAM_KIND, Arc::clone(&ops) as Arc<dyn FileOps>);
+    let fs = devfs.filesystem();
+    for (name, tag) in [(&b"seam"[..], SEAM_NODE_OK), (b"seam-denied", SEAM_NODE_DENIED)] {
+        let spec = CreateInodeSpec::char_dev(0o666, makedev(240, tag as u32), SEAM_KIND, tag);
+        fs.create_entry(&env.thread, fs.root_dentry(), name, &spec, false)
+            .unwrap();
+    }
+
+    let open = |path: &[u8], flags| env.vfs.open(&env.thread, env.fs_ctx, &env.fds, path, flags, 0);
+    let mem = FlatGuestMemory {
+        base: 0x1000,
+        bytes: Mutex::new(vec![0u8; 64]),
+    };
+
+    // Each open gets its own per-open backend id; the inode tag lands in backend_aux.
+    let fd_a = open(b"/dev/seam", OpenFlags::RDWR).unwrap();
+    let fd_b = open(b"/dev/seam", OpenFlags::RDWR).unwrap();
+    assert_eq!(ops.opens.load(Ordering::Acquire), 2);
+
+    mem.copy_out(0x1008, &0xF0u64.to_le_bytes()).unwrap();
+    let ret = env
+        .vfs
+        .ioctl_with_memory(&env.thread, &env.fds, fd_b, SEAM_IOCTL, 0x1008, &mem)
+        .unwrap();
+    assert_eq!(ret, SEAM_NODE_OK);
+    let mut word = [0u8; 8];
+    mem.copy_in(0x1008, &mut word).unwrap();
+    assert_eq!(u64::from_le_bytes(word), 0xF0 ^ 101);
+    assert_eq!(
+        env.vfs
+            .ioctl_with_memory(&env.thread, &env.fds, fd_b, SEAM_IOCTL, 0x9000, &mem),
+        Err(Errno::EFAULT)
+    );
+
+    // Hook errors fail the open; O_PATH opens never reach the hook and cannot ioctl.
+    assert_eq!(open(b"/dev/seam-denied", OpenFlags::RDWR), Err(Errno::ENXIO));
+    let path_fd = open(b"/dev/seam", OpenFlags::PATH).unwrap();
+    assert_eq!(ops.opens.load(Ordering::Acquire), 2);
+    assert_eq!(
+        env.vfs
+            .ioctl_with_memory(&env.thread, &env.fds, path_fd, SEAM_IOCTL, 0x1008, &mem),
+        Err(Errno::EBADF)
+    );
+
+    // Built-in kinds keep their scalar `ioctl` behaviour through the memory-aware path.
+    let null_fd = open(b"/dev/null", OpenFlags::RDWR).unwrap();
+    assert_eq!(
+        env.vfs
+            .ioctl_with_memory(&env.thread, &env.fds, null_fd, SEAM_IOCTL, 0x1008, &mem),
+        Err(Errno::ENOTTY)
+    );
+
+    for fd in [fd_a, fd_b, null_fd] {
+        env.vfs.close(&env.thread, &env.fds, fd).unwrap();
+    }
+    let mut released = ops.releases.lock().unwrap().clone();
+    released.sort_unstable();
+    assert_eq!(
+        released,
+        vec![(100, SEAM_NODE_OK), (101, SEAM_NODE_OK)]
+    );
+    env.vfs.close(&env.thread, &env.fds, path_fd).unwrap();
 }
