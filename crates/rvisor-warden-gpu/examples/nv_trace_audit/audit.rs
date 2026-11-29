@@ -643,9 +643,10 @@ impl Audit<'_> {
         // The trace names GPUs by host id where a guest would use our virtual ids.
         if matches!(d.key, Key::Control(cmd) if cmd >> 16 == 0) {
             for (_, bytes) in input.iter_mut().skip(1 + usize::from(d.xfer)) {
-                for word in bytes.chunks_exact_mut(4) {
-                    if let Some(i) = self.host_ids.iter().position(|&h| h == u32_at(word, 0)) {
-                        word.copy_from_slice(&(VIRTUAL_GPU_ID_BASE + i as u32).to_le_bytes());
+                for word in bytes.as_chunks_mut::<4>().0 {
+                    let id = u32::from_le_bytes(*word);
+                    if let Some(i) = self.host_ids.iter().position(|&h| h == id) {
+                        *word = (VIRTUAL_GPU_ID_BASE + i as u32).to_le_bytes();
                     }
                 }
             }
@@ -1106,7 +1107,13 @@ pub fn audit(text: &str, cfg: &Config) -> (String, Vec<Row>) {
                 if matches!(d.key, Key::Control(cmd) if list.contains(&cmd))
                     && let Some(nested) = regions.get(1 + usize::from(d.xfer))
                 {
-                    for id in nested.post.chunks_exact(4).map(|b| u32_at(b, 0)) {
+                    for id in nested
+                        .post
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|b| u32::from_le_bytes(*b))
+                    {
                         if id != 0 && id != u32::MAX && !host_ids.contains(&id) {
                             host_ids.push(id);
                         }
@@ -1333,7 +1340,7 @@ pub fn combined(traces: &[(String, Vec<Row>)], gvisor: Option<&Gvisor>) -> Strin
         l = labels.join(" / ")
     );
     let _ = writeln!(o, "|---|---|---|---|---|---|---|---|");
-    let (mut denied, mut split, mut looser) = (0, [0; 3], 0);
+    let (mut denied, mut unjudged, mut split, mut looser) = (0, 0, [0; 3], 0);
     for (i, call) in order.iter().enumerate() {
         let hits: Vec<Option<&Row>> = traces
             .iter()
@@ -1372,8 +1379,11 @@ pub fn combined(traces: &[(String, Vec<Row>)], gvisor: Option<&Gvisor>) -> Strin
             .flatten()
             .next()
             .expect("a call comes from some trace");
-        let is_denied = hits.iter().flatten().any(|r| !r.handled);
+        // Not judged: the proxy read memory the recorder did not capture.
+        let is_unjudged = verdicts.iter().any(|v| v.starts_with("NOT CAPTURED"));
+        let is_denied = !is_unjudged && hits.iter().flatten().any(|r| !r.handled);
         denied += usize::from(is_denied);
+        unjudged += usize::from(is_unjudged);
         let gv = match (gvisor, first.gvisor) {
             (None, _) => "-".to_string(),
             (Some(_), None) => "not an NVIDIA call".to_string(),
@@ -1390,13 +1400,14 @@ pub fn combined(traces: &[(String, Vec<Row>)], gvisor: Option<&Gvisor>) -> Strin
                         (false, format!("denies (not in table): {}", refusal(table)))
                     }
                 };
-                match (is_denied, allows) {
-                    (true, true) => split[0] += 1,
-                    (true, false) => split[if known { 1 } else { 2 }] += 1,
-                    (false, false) => looser += 1,
-                    (false, true) => {}
+                match (is_unjudged, is_denied, allows) {
+                    (true, ..) | (_, false, true) => {}
+                    (_, true, true) => split[0] += 1,
+                    (_, true, false) => split[if known { 1 } else { 2 }] += 1,
+                    (_, false, false) => looser += 1,
                 }
                 let tag = match (is_denied, allows, known) {
+                    _ if is_unjudged => "(not judged) ",
                     (true, true, _) => "(a) ",
                     (true, false, true) => "(b) ",
                     (true, false, false) => "(c) ",
@@ -1417,7 +1428,11 @@ pub fn combined(traces: &[(String, Vec<Row>)], gvisor: Option<&Gvisor>) -> Strin
             verdicts.join("; ")
         );
     }
-    let _ = writeln!(o, "denied: {denied} of {} distinct calls", order.len());
+    let _ = writeln!(
+        o,
+        "denied: {denied} of {} distinct calls; not judged (not captured): {unjudged}",
+        order.len()
+    );
     if gvisor.is_some() {
         let [a, b, c] = split;
         let _ = writeln!(
