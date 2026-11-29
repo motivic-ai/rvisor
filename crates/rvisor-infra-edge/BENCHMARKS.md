@@ -5235,7 +5235,7 @@ exit=0
 
 ```
 
-## 10. Per-Request Cost of the API-Fed Hashed-Token Check (`ServiceAuthConfig::HashedTokens`, Issue 278)
+## 13. Per-Request Cost of the API-Fed Hashed-Token Check (`ServiceAuthConfig::HashedTokens`, Issue 278)
 
 ### Environment & Reproduction
 
