@@ -5,7 +5,8 @@
 //! index blobs keep live volumes and snapshots discoverable as garbage-collection roots from
 //! envelopes alone.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -268,6 +269,28 @@ impl VolumeState {
     }
 }
 
+const MIN_RECALL_HEAP_COMPACT_THRESHOLD: usize = 4096;
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+enum RecallExpiryTarget {
+    File {
+        inode: InodeId,
+        job_id: JobId,
+        epoch: LeaseEpoch,
+    },
+    Dir {
+        dir_inode: InodeId,
+        epoch: DirLeaseEpoch,
+    },
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+struct RecallExpiryEntry {
+    deadline_ms: u64,
+    volume_id: VolumeId,
+    target: RecallExpiryTarget,
+}
+
 #[derive(Default)]
 struct ServiceState {
     last_applied_index: u64,
@@ -279,14 +302,65 @@ struct ServiceState {
     pauses: BTreeMap<JobId, u64>,
     leader_grace_until_ms: u64,
     recall_queues: BTreeMap<(VolumeId, JobId), Vec<RecallNotice>>,
+    /// Recall-only min-heap keyed by conservative lower-bound deadline (`deadline_ms <= effective_deadline`).
+    /// Keeps `tick_timeouts_locked()` O(1) on the uncontended RPC hot path (empty heap) and O(k log R)
+    /// when `k` recalls expire, without touching non-recalled leases.
+    recall_heap: BinaryHeap<Reverse<RecallExpiryEntry>>,
+    recall_heap_compact_at: usize,
 }
 
 impl ServiceState {
     fn new() -> Self {
         Self {
             next_session_id: 1,
+            recall_heap_compact_at: MIN_RECALL_HEAP_COMPACT_THRESHOLD,
             ..Self::default()
         }
+    }
+
+    fn schedule_recall_expiry(
+        &mut self,
+        deadline_ms: u64,
+        volume_id: VolumeId,
+        target: RecallExpiryTarget,
+    ) {
+        self.recall_heap.push(Reverse(RecallExpiryEntry {
+            deadline_ms,
+            volume_id,
+            target,
+        }));
+        if self.recall_heap.len() >= self.recall_heap_compact_at {
+            self.compact_recall_heap();
+        }
+    }
+
+    fn compact_recall_heap(&mut self) {
+        let volumes = &self.volumes;
+        self.recall_heap.retain(|Reverse(entry)| {
+            let Some(vol) = volumes.get(&entry.volume_id) else {
+                return false;
+            };
+            match entry.target {
+                RecallExpiryTarget::File {
+                    inode,
+                    job_id,
+                    epoch,
+                } => vol
+                    .file_leases
+                    .get(&inode)
+                    .and_then(|m| m.get(&job_id))
+                    .is_some_and(|l| l.epoch == epoch && l.recall.is_some()),
+                RecallExpiryTarget::Dir { dir_inode, epoch } => vol
+                    .dir_leases
+                    .get(&dir_inode)
+                    .is_some_and(|dl| dl.epoch == epoch && dl.recall.is_some()),
+            }
+        });
+        self.recall_heap_compact_at = self
+            .recall_heap
+            .len()
+            .saturating_mul(4)
+            .max(MIN_RECALL_HEAP_COMPACT_THRESHOLD);
     }
 
     fn push_recall(&mut self, volume_id: VolumeId, target_job: JobId, notice: RecallNotice) {
@@ -1238,28 +1312,74 @@ impl VolumeService {
     }
 
     fn tick_timeouts_locked(&self, state: &mut ServiceState) -> Result<usize, VolumeError> {
+        if state.recall_heap.is_empty() {
+            return Ok(0);
+        }
         let now = self.clock.now_unix_ms();
-        let mut expired_files = Vec::new();
-        let mut expired_dirs = Vec::new();
+        if now < state.leader_grace_until_ms {
+            return Ok(0);
+        }
+        if state
+            .recall_heap
+            .peek()
+            .is_none_or(|Reverse(top)| top.deadline_ms > now)
+        {
+            return Ok(0);
+        }
 
-        for (&vol_id, vol) in &state.volumes {
-            for (&ino, leases) in &vol.file_leases {
-                for (&job_id, lease) in leases {
-                    if let Some(recall) = &lease.recall {
-                        let deadline = effective_recall_deadline(
-                            recall,
-                            job_id,
-                            &state.pauses,
-                            state.leader_grace_until_ms,
-                        );
-                        if now >= deadline {
-                            expired_files.push((vol_id, ino, job_id, lease.epoch));
-                        }
+        let mut expired = Vec::new();
+        let mut rescheduled = Vec::new();
+
+        while let Some(&Reverse(top)) = state.recall_heap.peek() {
+            if top.deadline_ms > now {
+                break;
+            }
+            state.recall_heap.pop();
+
+            let Some(vol) = state.volumes.get(&top.volume_id) else {
+                continue;
+            };
+            match top.target {
+                RecallExpiryTarget::File {
+                    inode,
+                    job_id,
+                    epoch,
+                } => {
+                    let Some(lease) = vol.file_leases.get(&inode).and_then(|m| m.get(&job_id))
+                    else {
+                        continue;
+                    };
+                    if lease.epoch != epoch {
+                        continue;
+                    }
+                    let Some(recall) = &lease.recall else {
+                        continue;
+                    };
+                    let deadline = effective_recall_deadline(
+                        recall,
+                        job_id,
+                        &state.pauses,
+                        state.leader_grace_until_ms,
+                    );
+                    if now >= deadline {
+                        expired.push(top);
+                    } else {
+                        rescheduled.push(RecallExpiryEntry {
+                            deadline_ms: deadline,
+                            ..top
+                        });
                     }
                 }
-            }
-            for (&dir_ino, dl) in &vol.dir_leases {
-                if let Some(recall) = &dl.recall {
+                RecallExpiryTarget::Dir { dir_inode, epoch } => {
+                    let Some(dl) = vol.dir_leases.get(&dir_inode) else {
+                        continue;
+                    };
+                    if dl.epoch != epoch {
+                        continue;
+                    }
+                    let Some(recall) = &dl.recall else {
+                        continue;
+                    };
                     let deadline = effective_recall_deadline(
                         recall,
                         dl.job_id,
@@ -1267,34 +1387,68 @@ impl VolumeService {
                         state.leader_grace_until_ms,
                     );
                     if now >= deadline {
-                        expired_dirs.push((vol_id, dir_ino, dl.epoch));
+                        expired.push(top);
+                    } else {
+                        rescheduled.push(RecallExpiryEntry {
+                            deadline_ms: deadline,
+                            ..top
+                        });
                     }
                 }
             }
         }
 
+        for entry in rescheduled {
+            state.recall_heap.push(Reverse(entry));
+        }
+
+        if expired.is_empty() {
+            return Ok(0);
+        }
+
+        expired.sort_unstable_by_key(|e| match e.target {
+            RecallExpiryTarget::File {
+                inode,
+                job_id,
+                epoch,
+            } => (
+                0u8,
+                e.volume_id,
+                inode,
+                job_id.shard,
+                job_id.sequence,
+                epoch,
+            ),
+            RecallExpiryTarget::Dir { dir_inode, epoch } => {
+                (1u8, e.volume_id, dir_inode, 0, 0, epoch)
+            }
+        });
+
         let mut revoked = 0usize;
-        for (volume_id, inode, job_id, epoch) in expired_files {
-            self.append_and_apply_locked(
-                state,
-                LogCommand::RevokeFileLease {
-                    volume_id,
+        for (idx, entry) in expired.iter().copied().enumerate() {
+            let cmd = match entry.target {
+                RecallExpiryTarget::File {
+                    inode,
+                    job_id,
+                    epoch,
+                } => LogCommand::RevokeFileLease {
+                    volume_id: entry.volume_id,
                     inode,
                     job_id,
                     epoch,
                 },
-            )?;
-            revoked += 1;
-        }
-        for (volume_id, dir_inode, epoch) in expired_dirs {
-            self.append_and_apply_locked(
-                state,
-                LogCommand::RevokeDirLease {
-                    volume_id,
+                RecallExpiryTarget::Dir { dir_inode, epoch } => LogCommand::RevokeDirLease {
+                    volume_id: entry.volume_id,
                     dir_inode,
                     epoch,
                 },
-            )?;
+            };
+            if let Err(err) = self.append_and_apply_locked(state, cmd) {
+                for &rem in &expired[idx..] {
+                    state.recall_heap.push(Reverse(rem));
+                }
+                return Err(err);
+            }
             revoked += 1;
         }
         Ok(revoked)
@@ -2920,6 +3074,7 @@ fn apply_log_command(
             silence_deadline_ms,
         } => {
             let mut notices = Vec::new();
+            let mut scheduled = Vec::new();
             if let Some(vol) = state.volumes.get_mut(&volume_id)
                 && let Some(leases) = vol.file_leases.get_mut(&inode)
             {
@@ -2927,12 +3082,27 @@ fn apply_log_command(
                     if let Some(lease) = leases.get_mut(&target_job)
                         && lease.recall.is_none()
                     {
-                        lease.recall = Some(RecallState {
+                        let recall = RecallState {
                             issued_at_ms,
                             silence_deadline_ms,
                             last_bytes_remaining: None,
                             reason,
-                        });
+                        };
+                        let eff_deadline = effective_recall_deadline(
+                            &recall,
+                            target_job,
+                            &state.pauses,
+                            state.leader_grace_until_ms,
+                        );
+                        lease.recall = Some(recall);
+                        scheduled.push((
+                            eff_deadline,
+                            RecallExpiryTarget::File {
+                                inode,
+                                job_id: target_job,
+                                epoch: lease.epoch,
+                            },
+                        ));
                         notices.push((
                             target_job,
                             RecallNotice::FileRecall {
@@ -2944,6 +3114,9 @@ fn apply_log_command(
                         ));
                     }
                 }
+            }
+            for (deadline_ms, target) in scheduled {
+                state.schedule_recall_expiry(deadline_ms, volume_id, target);
             }
             for (target_job, notice) in notices {
                 state.push_recall(volume_id, target_job, notice);
@@ -2957,18 +3130,27 @@ fn apply_log_command(
             issued_at_ms,
             silence_deadline_ms,
         } => {
-            let notice = if let Some(vol) = state.volumes.get_mut(&volume_id)
+            let issued = if let Some(vol) = state.volumes.get_mut(&volume_id)
                 && let Some(dl) = vol.dir_leases.get_mut(&dir_inode)
                 && dl.recall.is_none()
             {
-                dl.recall = Some(RecallState {
+                let recall = RecallState {
                     issued_at_ms,
                     silence_deadline_ms,
                     last_bytes_remaining: None,
                     reason,
-                });
+                };
+                let eff_deadline = effective_recall_deadline(
+                    &recall,
+                    dl.job_id,
+                    &state.pauses,
+                    state.leader_grace_until_ms,
+                );
+                dl.recall = Some(recall);
                 Some((
                     dl.job_id,
+                    eff_deadline,
+                    dl.epoch,
                     RecallNotice::DirRecall {
                         volume_id,
                         dir_inode,
@@ -2979,7 +3161,12 @@ fn apply_log_command(
             } else {
                 None
             };
-            if let Some((target_job, n)) = notice {
+            if let Some((target_job, eff_deadline, epoch, n)) = issued {
+                state.schedule_recall_expiry(
+                    eff_deadline,
+                    volume_id,
+                    RecallExpiryTarget::Dir { dir_inode, epoch },
+                );
                 state.push_recall(volume_id, target_job, n);
             }
             Ok(VolumeResponse::Unit)
@@ -2990,17 +3177,33 @@ fn apply_log_command(
             silence_deadline_ms,
         } => {
             let mut notices = Vec::new();
+            let mut scheduled = Vec::new();
             if let Some(vol) = state.volumes.get_mut(&volume_id) {
                 vol.quiescing = true;
                 for (&inode, leases) in &mut vol.file_leases {
                     for (&job_id, lease) in leases.iter_mut() {
                         if lease.recall.is_none() {
-                            lease.recall = Some(RecallState {
+                            let recall = RecallState {
                                 issued_at_ms,
                                 silence_deadline_ms,
                                 last_bytes_remaining: None,
                                 reason: RecallReason::SnapshotQuiesce,
-                            });
+                            };
+                            let eff_deadline = effective_recall_deadline(
+                                &recall,
+                                job_id,
+                                &state.pauses,
+                                state.leader_grace_until_ms,
+                            );
+                            lease.recall = Some(recall);
+                            scheduled.push((
+                                eff_deadline,
+                                RecallExpiryTarget::File {
+                                    inode,
+                                    job_id,
+                                    epoch: lease.epoch,
+                                },
+                            ));
                             notices.push((
                                 job_id,
                                 RecallNotice::FileRecall {
@@ -3015,12 +3218,26 @@ fn apply_log_command(
                 }
                 for (&dir_inode, dl) in &mut vol.dir_leases {
                     if dl.recall.is_none() {
-                        dl.recall = Some(RecallState {
+                        let recall = RecallState {
                             issued_at_ms,
                             silence_deadline_ms,
                             last_bytes_remaining: None,
                             reason: RecallReason::SnapshotQuiesce,
-                        });
+                        };
+                        let eff_deadline = effective_recall_deadline(
+                            &recall,
+                            dl.job_id,
+                            &state.pauses,
+                            state.leader_grace_until_ms,
+                        );
+                        dl.recall = Some(recall);
+                        scheduled.push((
+                            eff_deadline,
+                            RecallExpiryTarget::Dir {
+                                dir_inode,
+                                epoch: dl.epoch,
+                            },
+                        ));
                         notices.push((
                             dl.job_id,
                             RecallNotice::DirRecall {
@@ -3032,6 +3249,9 @@ fn apply_log_command(
                         ));
                     }
                 }
+            }
+            for (deadline_ms, target) in scheduled {
+                state.schedule_recall_expiry(deadline_ms, volume_id, target);
             }
             for (target_job, notice) in notices {
                 state.push_recall(volume_id, target_job, notice);
@@ -3133,21 +3353,6 @@ fn apply_log_command(
             grace_until_ms,
         } => {
             state.leader_grace_until_ms = state.leader_grace_until_ms.max(grace_until_ms);
-            for vol in state.volumes.values_mut() {
-                for leases in vol.file_leases.values_mut() {
-                    for lease in leases.values_mut() {
-                        if let Some(recall) = &mut lease.recall {
-                            recall.silence_deadline_ms =
-                                recall.silence_deadline_ms.max(grace_until_ms);
-                        }
-                    }
-                }
-                for dl in vol.dir_leases.values_mut() {
-                    if let Some(recall) = &mut dl.recall {
-                        recall.silence_deadline_ms = recall.silence_deadline_ms.max(grace_until_ms);
-                    }
-                }
-            }
             Ok(VolumeResponse::Unit)
         }
         LogCommand::ApplyImport {
@@ -4516,5 +4721,314 @@ fn apply_volume_mutation(
         other => Err(VolumeError::InvalidArgument(format!(
             "unsupported session mutation request: {other:?}"
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use rvisor_blob::MemoryStore;
+
+    use super::*;
+    use crate::clock::ManualClock;
+    use crate::log::{LocalWalVolumeLog, LogEntry};
+
+    struct ToggleLeaderLog {
+        is_leader: AtomicBool,
+        inner: LocalWalVolumeLog,
+    }
+
+    impl ToggleLeaderLog {
+        fn new() -> Self {
+            Self {
+                is_leader: AtomicBool::new(true),
+                inner: LocalWalVolumeLog::in_memory(),
+            }
+        }
+    }
+
+    impl VolumeLog for ToggleLeaderLog {
+        fn append(&self, payload: &[u8]) -> Result<u64, VolumeError> {
+            if !self.is_leader.load(Ordering::SeqCst) {
+                return Err(VolumeError::NotLeader {
+                    leader_hint: None,
+                    term: self.inner.leader_term(),
+                });
+            }
+            self.inner.append(payload)
+        }
+
+        fn replay_from(&self, from_index: u64) -> Result<Vec<LogEntry>, VolumeError> {
+            self.inner.replay_from(from_index)
+        }
+
+        fn leader_term(&self) -> LeaderTerm {
+            self.inner.leader_term()
+        }
+
+        fn compact_up_to(&self, up_to_index: u64) -> Result<(), VolumeError> {
+            self.inner.compact_up_to(up_to_index)
+        }
+
+        fn last_index(&self) -> u64 {
+            self.inner.last_index()
+        }
+    }
+
+    #[test]
+    fn recall_heap_recovers_pending_file_and_dir_recalls_across_wal_replay() {
+        let store = Arc::new(MemoryStore::new());
+        let log = Arc::new(LocalWalVolumeLog::in_memory());
+        let clock = Arc::new(ManualClock::new(1_000));
+        let cfg = VolumeServiceConfig {
+            recall_silence_ms: 5_000,
+            leader_grace_ms: 10_000,
+            ..VolumeServiceConfig::default()
+        };
+
+        let svc1 =
+            VolumeService::open(store.clone(), log.clone(), clock.clone(), None, cfg.clone())
+                .unwrap();
+        svc1.create_volume(1, VolumeConfig::default()).unwrap();
+        let (sa, _, _) = svc1
+            .open_session(1, JobId::new(1, 1), PlacementEpoch(1), vec![])
+            .unwrap();
+        let (sb, _, _) = svc1
+            .open_session(1, JobId::new(1, 2), PlacementEpoch(1), vec![])
+            .unwrap();
+
+        // Create file + directory, acquire leases under job 1.
+        let VolumeResponse::Attr { attr: f_attr } = svc1
+            .execute(VolumeRequestEnvelope {
+                session_id: sa,
+                seq: 1,
+                request: VolumeRequest::Create {
+                    parent: ROOT_INODE,
+                    name: "f".into(),
+                    mode: 0o644,
+                    uid: 0,
+                    gid: 0,
+                    exclusive: true,
+                },
+            })
+            .unwrap()
+        else {
+            unreachable!();
+        };
+        let VolumeResponse::Attr { attr: d_attr } = svc1
+            .execute(VolumeRequestEnvelope {
+                session_id: sa,
+                seq: 2,
+                request: VolumeRequest::Mkdir {
+                    parent: ROOT_INODE,
+                    name: "d".into(),
+                    mode: 0o755,
+                    uid: 0,
+                    gid: 0,
+                },
+            })
+            .unwrap()
+        else {
+            unreachable!();
+        };
+        let VolumeResponse::LeaseGranted { epoch: f_ep, .. } = svc1
+            .execute(VolumeRequestEnvelope {
+                session_id: sa,
+                seq: 3,
+                request: VolumeRequest::AcquireLease {
+                    inode: f_attr.inode,
+                    mode: LeaseMode::Exclusive,
+                },
+            })
+            .unwrap()
+        else {
+            unreachable!();
+        };
+        let VolumeResponse::DirLeaseGranted { epoch: d_ep, .. } = svc1
+            .execute(VolumeRequestEnvelope {
+                session_id: sa,
+                seq: 4,
+                request: VolumeRequest::AcquireDirLease {
+                    dir_inode: d_attr.inode,
+                    reserved_ino_count: 8,
+                },
+            })
+            .unwrap()
+        else {
+            unreachable!();
+        };
+
+        // Trigger both file recall and dir recall at T=1_000 (initial deadline 6_000).
+        assert!(matches!(
+            svc1.execute(VolumeRequestEnvelope {
+                session_id: sb,
+                seq: 1,
+                request: VolumeRequest::AcquireLease {
+                    inode: f_attr.inode,
+                    mode: LeaseMode::Exclusive,
+                },
+            })
+            .unwrap(),
+            VolumeResponse::LeasePendingRecall { .. }
+        ));
+        assert!(matches!(
+            svc1.execute(VolumeRequestEnvelope {
+                session_id: sb,
+                seq: 2,
+                request: VolumeRequest::AcquireDirLease {
+                    dir_inode: d_attr.inode,
+                    reserved_ino_count: 4,
+                },
+            })
+            .unwrap(),
+            VolumeResponse::DirLeasePendingRecall { .. }
+        ));
+
+        // Extend dir recall via progress at T=4_000 -> deadline 9_000.
+        clock.set_ms(4_000);
+        svc1.execute(VolumeRequestEnvelope {
+            session_id: sa,
+            seq: 5,
+            request: VolumeRequest::ReportRecallProgress {
+                inode: d_attr.inode,
+                epoch: d_ep,
+                bytes_remaining: 512,
+            },
+        })
+        .unwrap();
+        let _ = f_ep;
+
+        // Reopen service from WAL (simulating restart / failover replay).
+        drop(svc1);
+        let svc2 = VolumeService::open(store, log, clock.clone(), None, cfg).unwrap();
+
+        clock.set_ms(5_999);
+        assert_eq!(svc2.tick_timeouts().unwrap(), 0);
+        // At T=6_000, file recall expires while progress-extended dir recall survives until 9_000.
+        clock.set_ms(6_000);
+        assert_eq!(svc2.tick_timeouts().unwrap(), 1);
+        clock.set_ms(8_999);
+        assert_eq!(svc2.tick_timeouts().unwrap(), 0);
+        clock.set_ms(9_000);
+        assert_eq!(svc2.tick_timeouts().unwrap(), 1);
+    }
+
+    #[test]
+    fn recall_heap_preserves_entries_on_not_leader_error_and_compacts_under_churn() {
+        let store = Arc::new(MemoryStore::new());
+        let log = Arc::new(ToggleLeaderLog::new());
+        let clock = Arc::new(ManualClock::new(1_000));
+        let svc = VolumeService::open(
+            store,
+            log.clone(),
+            clock.clone(),
+            None,
+            VolumeServiceConfig {
+                recall_silence_ms: 5_000,
+                ..VolumeServiceConfig::default()
+            },
+        )
+        .unwrap();
+        svc.create_volume(1, VolumeConfig::default()).unwrap();
+        let (sa, _, _) = svc
+            .open_session(1, JobId::new(1, 1), PlacementEpoch(1), vec![])
+            .unwrap();
+        let (sb, _, _) = svc
+            .open_session(1, JobId::new(1, 2), PlacementEpoch(1), vec![])
+            .unwrap();
+        let VolumeResponse::Attr { attr } = svc
+            .execute(VolumeRequestEnvelope {
+                session_id: sa,
+                seq: 1,
+                request: VolumeRequest::Create {
+                    parent: ROOT_INODE,
+                    name: "hot".into(),
+                    mode: 0o644,
+                    uid: 0,
+                    gid: 0,
+                    exclusive: true,
+                },
+            })
+            .unwrap()
+        else {
+            unreachable!();
+        };
+
+        // Part 1: NotLeader during tick_timeouts() must NOT lose the expired recall entry.
+        svc.execute(VolumeRequestEnvelope {
+            session_id: sa,
+            seq: 2,
+            request: VolumeRequest::AcquireLease {
+                inode: attr.inode,
+                mode: LeaseMode::Exclusive,
+            },
+        })
+        .unwrap();
+        assert!(matches!(
+            svc.execute(VolumeRequestEnvelope {
+                session_id: sb,
+                seq: 1,
+                request: VolumeRequest::AcquireLease {
+                    inode: attr.inode,
+                    mode: LeaseMode::Exclusive,
+                },
+            })
+            .unwrap(),
+            VolumeResponse::LeasePendingRecall { .. }
+        ));
+        clock.set_ms(6_000);
+        log.is_leader.store(false, Ordering::SeqCst);
+        assert!(matches!(
+            svc.tick_timeouts(),
+            Err(VolumeError::NotLeader { .. })
+        ));
+        log.is_leader.store(true, Ordering::SeqCst);
+        assert_eq!(svc.tick_timeouts().unwrap(), 1);
+
+        // Part 2: Graceful release before deadline across > 4096 recalls compacts the heap cleanly.
+        let mut seq_a = 10u64;
+        for seq_b in (10u64..).take(MIN_RECALL_HEAP_COMPACT_THRESHOLD + 200) {
+            let VolumeResponse::LeaseGranted { epoch, .. } = svc
+                .execute(VolumeRequestEnvelope {
+                    session_id: sa,
+                    seq: seq_a,
+                    request: VolumeRequest::AcquireLease {
+                        inode: attr.inode,
+                        mode: LeaseMode::Exclusive,
+                    },
+                })
+                .unwrap()
+            else {
+                unreachable!();
+            };
+            seq_a += 1;
+            let _ = svc
+                .execute(VolumeRequestEnvelope {
+                    session_id: sb,
+                    seq: seq_b,
+                    request: VolumeRequest::AcquireLease {
+                        inode: attr.inode,
+                        mode: LeaseMode::Exclusive,
+                    },
+                })
+                .unwrap();
+            svc.execute(VolumeRequestEnvelope {
+                session_id: sa,
+                seq: seq_a,
+                request: VolumeRequest::ReleaseLease {
+                    inode: attr.inode,
+                    epoch,
+                },
+            })
+            .unwrap();
+            seq_a += 1;
+        }
+        let guard = svc.state.lock().unwrap();
+        assert!(
+            guard.recall_heap.len() < MIN_RECALL_HEAP_COMPACT_THRESHOLD,
+            "expected recall_heap compaction to prune released entries, got {}",
+            guard.recall_heap.len()
+        );
     }
 }
