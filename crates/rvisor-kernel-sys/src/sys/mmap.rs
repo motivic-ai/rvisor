@@ -16,6 +16,7 @@ use rvisor_kernel_fs::{CHAR_DEV_ZERO, FileKind};
 
 use crate::sys::_fs::{file_info, tri};
 use crate::sys::_sock::require_vfs;
+use crate::sys::_task::over_data_limit;
 use crate::{SyscallArgs, SyscallCtx, SyscallOutcome};
 
 pub const SYSCALL_NAME: &str = "mmap";
@@ -66,6 +67,13 @@ pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
         return Errno::EINVAL.into();
     }
     let flags = tri!(map_flags(flags));
+    // Linux `may_expand_vm`: private writable mappings other than stacks are data.
+    if prot & PROT_WRITE != 0 && flags & (MAP_SHARED | MAP_STACK) == 0 {
+        let data = ctx.mm.data_vm(ctx.address_space).unwrap_or(0);
+        if over_data_limit(ctx, data.saturating_add(len.div_ceil(page).saturating_mul(page))) {
+            return Errno::ENOMEM.into();
+        }
+    }
     if (flags & MAP_ANONYMOUS) == 0 {
         return mmap_fd(ctx, addr, len, prot, flags, fd, offset);
     }

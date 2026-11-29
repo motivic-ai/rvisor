@@ -49,6 +49,16 @@ pub trait GuestMm: Send + Sync {
     /// Query the current program break without modifying it.
     fn current_brk(&self, as_handle: Handle<AddressSpace>) -> Result<u64, MmError>;
 
+    /// Start of the program break (`brk_start`).
+    fn brk_start(&self, _as_handle: Handle<AddressSpace>) -> Result<u64, MmError> {
+        Err(MmError::Unsupported)
+    }
+
+    /// Bytes of private writable non-stack mappings (Linux `mm->data_vm`).
+    fn data_vm(&self, _as_handle: Handle<AddressSpace>) -> Result<u64, MmError> {
+        Err(MmError::Unsupported)
+    }
+
     /// Linux anonymous `mmap(2)` accepting raw `PROT_*` and `MAP_*` bits.
     fn mmap_anonymous_abi(
         &self,
@@ -251,6 +261,16 @@ impl<P: Platform> GuestMm for MmManager<P> {
     #[inline]
     fn current_brk(&self, as_handle: Handle<AddressSpace>) -> Result<u64, MmError> {
         MmManager::current_brk(self, as_handle)
+    }
+
+    #[inline]
+    fn brk_start(&self, as_handle: Handle<AddressSpace>) -> Result<u64, MmError> {
+        MmManager::brk_start(self, as_handle)
+    }
+
+    #[inline]
+    fn data_vm(&self, as_handle: Handle<AddressSpace>) -> Result<u64, MmError> {
+        MmManager::data_vm(self, as_handle)
     }
 
     #[inline]

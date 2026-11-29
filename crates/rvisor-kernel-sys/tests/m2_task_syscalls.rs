@@ -2218,3 +2218,78 @@ fn mmap_flags_follow_linux_do_mmap() {
         env.teardown();
     }
 }
+
+/// gVisor `MMapTest.{NoExceedLimitData,ExceedLimitData,ExceedLimitDataPrlimit}`; Linux
+/// `check_data_rlimit` (brk) and `may_expand_vm` (private writable mappings).
+#[test]
+fn rlimit_data_limits_brk_and_private_writable_mmap() {
+    const RLIMIT_DATA: u64 = 2;
+    const MAP_SHARED: u64 = 0x01;
+    const MAP_STACK: u64 = 0x2_0000;
+    let private = u64::from(MAP_PRIVATE | MAP_ANONYMOUS);
+    let (r, rw) = (u64::from(PROT_READ), u64::from(PROT_READ | PROT_WRITE));
+    for arch in ARCHES {
+        let mut env = new_env(arch);
+        let buf = map_rw(&env, PAGE_U64);
+        let set_limit = |env: &mut Env, cur: u64| {
+            write(
+                env,
+                buf,
+                &[cur.to_le_bytes(), u64::MAX.to_le_bytes()].concat(),
+            );
+            assert_eq!(
+                call(env, "prlimit64", a(&[0, RLIMIT_DATA, buf, 0])),
+                SyscallOutcome::Return(0)
+            );
+        };
+        let mmap = |env: &mut Env, prot: u64, flags: u64| {
+            call(env, "mmap", a(&[0, PAGE_U64, prot, flags, u64::MAX, 0]))
+        };
+        let start = 0x1000_0000;
+        env.mm.init_brk(env.as_handle, start).unwrap();
+        assert_eq!(
+            ret_of(call(&mut env, "brk", a(&[start + 8192]))),
+            start + 8192
+        );
+
+        set_limit(&mut env, 0);
+        assert_eq!(
+            ret_of(call(&mut env, "brk", a(&[start + 16384]))),
+            start + 8192,
+            "brk past RLIMIT_DATA leaves the break"
+        );
+        assert_eq!(mmap(&mut env, rw, private), err(Errno::ENOMEM));
+        for (prot, flags) in [
+            (r, private),
+            (rw, MAP_SHARED | u64::from(MAP_ANONYMOUS)),
+            (rw, private | MAP_STACK),
+        ] {
+            assert!(
+                matches!(mmap(&mut env, prot, flags), SyscallOutcome::Return(_)),
+                "{arch:?} prot {prot:#x} flags {flags:#x} is not data"
+            );
+        }
+
+        let data = env.mm.data_vm(env.as_handle).unwrap();
+        set_limit(&mut env, data + PAGE_U64);
+        assert!(matches!(
+            mmap(&mut env, rw, private),
+            SyscallOutcome::Return(_)
+        ));
+        assert_eq!(mmap(&mut env, rw, private), err(Errno::ENOMEM));
+
+        set_limit(&mut env, u64::MAX);
+        assert!(matches!(
+            mmap(&mut env, rw, private),
+            SyscallOutcome::Return(_)
+        ));
+        env.teardown();
+    }
+}
+
+fn ret_of(o: SyscallOutcome) -> u64 {
+    match o {
+        SyscallOutcome::Return(v) => v,
+        other => panic!("expected a return value, got {other:?}"),
+    }
+}

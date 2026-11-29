@@ -2744,6 +2744,22 @@ impl<P: Platform> MmManager<P> {
         Ok(idx.to_infos())
     }
 
+    /// Bytes of private writable mappings other than stacks: Linux `mm->data_vm`,
+    /// what `RLIMIT_DATA` limits.
+    pub fn data_vm(&self, as_handle: Handle<AddressSpace>) -> Result<u64, MmError> {
+        let data = |v: &VmaInfo| {
+            v.flags.contains(MappingFlags::PRIVATE)
+                && !v.flags.contains(MappingFlags::STACK)
+                && v.prot.contains(Prot::WRITE)
+        };
+        Ok(self
+            .list_vmas(as_handle)?
+            .iter()
+            .filter(|v| data(v))
+            .map(|v| v.len())
+            .sum())
+    }
+
     /// Look up the VMA covering `addr`, if any.
     pub fn lookup_vma(
         &self,
