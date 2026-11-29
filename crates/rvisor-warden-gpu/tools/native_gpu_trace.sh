@@ -1,0 +1,273 @@
+#!/usr/bin/env bash
+# Records what the real NVIDIA userspace asks the driver (nvidia-smi, CUDA with and
+# without unified memory) and replays each trace offline through NvidiaProxy. Prints
+# one report: counts, names, sizes and verdicts, never payload bytes. Steps are
+# independent; a failing or hanging step is reported and the next one runs.
+#
+#   crates/rvisor-warden-gpu/tools/native_gpu_trace.sh 2>&1 | tee native_gpu_trace.txt
+#   crates/rvisor-warden-gpu/tools/native_gpu_trace.sh --self-test
+#
+# Needs: Rust toolchain (rust-toolchain.toml), a C compiler, and on the GPU host the
+# NVIDIA kernel module, nvidia-smi and the CUDA toolkit (nvcc); strace if present.
+# Env: CUDA_HOME; TRACE_BUDGET_S (default 900), a hard ceiling on the whole run;
+# TRACE_DIR, where the raw traces stay (default target/native_gpu_trace/<utc>);
+# NVIDIA_USERSPACE_ROOT, a directory of <version>/ trees unpacked from NVIDIA's .run
+# installer (--extract-only), used when the installed userspace does not match the
+# loaded module.
+set -u
+
+ROOT=$(cd "$(dirname "$0")/../../.." && pwd)
+cd "$ROOT" || exit 1
+TOOLS="$ROOT/crates/rvisor-warden-gpu/tools"
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/rvisor-native-gpu-trace.XXXXXX")
+trap 'rm -rf "$WORK"' EXIT
+BUDGET_END=$(($(date +%s) + ${TRACE_BUDGET_S:-900}))
+SELF_TEST=0
+[ "${1:-}" = "--self-test" ] && SELF_TEST=1
+TRACE_DIR=${TRACE_DIR:-$ROOT/target/native_gpu_trace/$(date -u +%Y%m%dT%H%M%SZ)-$$}
+[ "$SELF_TEST" = 1 ] && TRACE_DIR="$WORK/traces"
+mkdir -p "$TRACE_DIR" || exit 1
+BIN="${CARGO_TARGET_DIR:-$ROOT/target}/release/examples"
+SUMMARY=()
+STATUS=0
+
+section() { printf '\n######## %s ########\n' "$1"; }
+
+# run LABEL TIMEOUT_S CMD...: prints the command, its output, exit status and wall time.
+run() {
+    local label=$1 secs=$2 t0 t1 rc left
+    shift 2
+    left=$((BUDGET_END - $(date +%s)))
+    if [ "$left" -lt 5 ]; then
+        printf -- '--- %s: skipped (TRACE_BUDGET_S exhausted)\n' "$label"
+        SUMMARY+=("$label: skipped (budget)")
+        return 125
+    fi
+    [ "$secs" -gt "$left" ] && secs=$left
+    local shown="$*"
+    shown=${shown//"$WORK"/\$WORK}
+    shown=${shown//"$TRACE_DIR"/\$TRACE_DIR}
+    shown=${shown//"$BIN"/\$BIN}
+    shown=${shown//"$ROOT"/.}
+    [ -n "${NVIDIA_USERSPACE_ROOT:-}" ] && shown=${shown//"$NVIDIA_USERSPACE_ROOT"/\$NVIDIA_USERSPACE_ROOT}
+    printf -- '--- %s\n$ %s\n' "$label" "$shown"
+    t0=$(date +%s%N)
+    timeout -k 10 "$secs" "$@" 2>&1
+    rc=$?
+    t1=$(date +%s%N)
+    [ "$rc" -eq 124 ] && echo "(timed out after ${secs}s)"
+    printf -- '--- %s: exit=%d wall_ms=%d\n' "$label" "$rc" $(((t1 - t0) / 1000000))
+    SUMMARY+=("$label: exit=$rc")
+    return "$rc"
+}
+
+have() { command -v "$1" >/dev/null 2>&1; }
+
+section "native_gpu_trace.sh"
+echo "date_utc: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+echo "commit: $(git -C "$ROOT" rev-parse HEAD 2>/dev/null || echo unknown)"
+echo "mode: $([ "$SELF_TEST" = 1 ] && echo self-test || echo trace)"
+echo "kernel: $(uname -srm)"
+grep -m1 PRETTY_NAME /etc/os-release 2>/dev/null
+rustc --version 2>&1
+cc --version 2>&1 | head -n 1
+have strace && strace -V 2>&1 | head -n 1 || echo "strace: not found (no cross-check)"
+
+section "driver and userspace"
+LOADED=$(cat /sys/module/nvidia/version 2>/dev/null)
+HAVE_NV=0
+[ -e /dev/nvidiactl ] && [ -n "$LOADED" ] && HAVE_NV=1
+SMI=""
+LIBDIR=""
+if [ "$HAVE_NV" = 0 ]; then
+    echo "native_gpu_trace.sh: no NVIDIA device nodes (/dev/nvidiactl absent): nothing to record"
+else
+    echo "loaded module: $LOADED"
+    ls /dev/nvidiactl /dev/nvidia[0-9]* /dev/nvidia-uvm /dev/nvidia-uvm-tools 2>&1
+    SYSTEM=$(readlink -f "$(ldconfig -p 2>/dev/null | awk '/libnvidia-ml\.so\.1 /{print $NF; exit}')" 2>/dev/null)
+    SYSTEM=${SYSTEM##*libnvidia-ml.so.}
+    echo "installed userspace: ${SYSTEM:-<none>}"
+    TREE="${NVIDIA_USERSPACE_ROOT:-}/$LOADED"
+    if [ "$SYSTEM" = "$LOADED" ] && have nvidia-smi; then
+        SMI=$(command -v nvidia-smi)
+        echo "userspace used: $LOADED (installed)"
+    elif [ -n "${NVIDIA_USERSPACE_ROOT:-}" ] && [ -x "$TREE/nvidia-smi" ]; then
+        # The unpacked tree has no SONAME links: make them.
+        LIBDIR="$WORK/nvlib"
+        mkdir -p "$LIBDIR"
+        for f in "$TREE"/lib*.so*; do
+            [ -f "$f" ] || continue
+            ln -sf "$f" "$LIBDIR/$(basename "$f")"
+            soname=$(readelf -d "$f" 2>/dev/null | sed -n 's/.*(SONAME).*\[\(.*\)\]/\1/p')
+            [ -n "$soname" ] && ln -sf "$f" "$LIBDIR/$soname"
+        done
+        SMI="$TREE/nvidia-smi"
+        echo "userspace used: $LOADED (unpacked under \$NVIDIA_USERSPACE_ROOT, selected by LD_LIBRARY_PATH)"
+    else
+        echo "native_gpu_trace.sh: no userspace matching the loaded module (set NVIDIA_USERSPACE_ROOT): nothing to record"
+        HAVE_NV=0
+    fi
+fi
+DRIVER=$LOADED
+CUDA_HOME=${CUDA_HOME:-}
+if [ -z "$CUDA_HOME" ]; then
+    if [ -f /usr/local/cuda/include/cuda.h ]; then CUDA_HOME=/usr/local/cuda
+    elif have nvcc; then CUDA_HOME=$(dirname "$(dirname "$(command -v nvcc)")"); fi
+fi
+NVCC=nvcc
+[ -n "$CUDA_HOME" ] && [ -x "$CUDA_HOME/bin/nvcc" ] && NVCC="$CUDA_HOME/bin/nvcc"
+have "$NVCC" && "$NVCC" --version | tail -n 2
+# What every recorded program runs with.
+NVENV=("LD_LIBRARY_PATH=${LIBDIR:+$LIBDIR:}${CUDA_HOME:+$CUDA_HOME/lib64:}${LD_LIBRARY_PATH:-}")
+
+section "build"
+EXAMPLES=(-p rvisor-warden-gpu --example nv_trace_audit -p rvisor-warden-gpuio --example nv_trace_selftest)
+run "cargo build nv_trace_audit nv_trace_selftest" 900 \
+    cargo build --quiet --release --manifest-path "$ROOT/Cargo.toml" "${EXAMPLES[@]}" || STATUS=1
+AUDIT="$BIN/nv_trace_audit"
+# Without a driver the self-test uses the newest profile in the version tree.
+[ -z "$DRIVER" ] && DRIVER=$("$AUDIT" --newest-profile 2>/dev/null)
+echo "driver version for layouts: ${DRIVER:-<none>}"
+run "layout tables" 30 sh -c '"$0" --driver "$1" --shim-tables > "$2"' \
+    "$AUDIT" "$DRIVER" "$WORK/nvtrace_tables.h" || STATUS=1
+run "cc nvtrace.c" 60 cc -O2 -Wall -Wextra -fPIC -shared -pthread -DNVT_TABLES='"nvtrace_tables.h"' \
+    -I"$WORK" -o "$WORK/libnvtrace.so" "$TOOLS/native_gpu_trace/nvtrace.c" -ldl || STATUS=1
+if [ "$HAVE_NV" = 1 ]; then
+    for p in cuda_plain cuda_uvm; do
+        if have "$NVCC"; then
+            run "nvcc $p.cu" 180 "$NVCC" -O2 -o "$WORK/$p" "$TOOLS/native_gpu_probe/$p.cu"
+        else
+            echo "nvcc not found: $p not recorded"
+        fi
+    done
+fi
+
+LABELS=()
+# record NAME TIMEOUT_S CMD...: runs CMD under the recorder (and strace when present);
+# the program's own output and the raw trace stay in $TRACE_DIR.
+record() {
+    local name=$1 secs=$2 trace="$TRACE_DIR/$1.trace" n=0 sn=0 sa=0
+    shift 2
+    local cmd=(env "${NVENV[@]}" "NVTRACE_OUT=$trace" ${NVTRACE_PATHS:+"NVTRACE_PATHS=$NVTRACE_PATHS"}
+        "LD_PRELOAD=$WORK/libnvtrace.so" "$@")
+    have strace && cmd=(strace -f -y -qq -e trace=ioctl -o "$TRACE_DIR/$name.strace" "${cmd[@]}")
+    rm -f "$trace"
+    run "record $name" "$secs" sh -c 'out=$0; exec "$@" > "$out" 2>&1' "$TRACE_DIR/$name.out" "${cmd[@]}"
+    echo "program output: $(wc -l < "$TRACE_DIR/$name.out") lines (kept in \$TRACE_DIR/$name.out)"
+    grep -m1 -E '^(cuda_[a-z]+|nv_trace_selftest): ' "$TRACE_DIR/$name.out"
+    [ -s "$trace" ] || { echo "record $name: no trace written"; return 1; }
+    n=$(grep -c '^I ' "$trace")
+    if [ -f "$TRACE_DIR/$name.strace" ]; then
+        sa=$(grep -c -E '(^| )ioctl\(' "$TRACE_DIR/$name.strace")
+        sn=$(grep -c -E "(^| )ioctl\([0-9]+<(${STRACE_PATHS:-/dev/nvidia})" "$TRACE_DIR/$name.strace")
+        echo "cross-check $name: recorder ioctls=$n; strace ioctls on the recorded nodes=$sn (all ioctls=$sa); missed by the recorder=$((sn - n))"
+    else
+        echo "cross-check $name: recorder ioctls=$n; strace absent"
+    fi
+    echo "raw trace: $(stat -c %s "$trace") bytes, sha256 $(sha256sum "$trace" | cut -d' ' -f1)"
+    LABELS+=("$name")
+}
+
+section "record"
+ALIASES=()
+if [ "$SELF_TEST" = 1 ]; then
+    # Stand-in devices: every ioctl fails, and the recorder must still log each one.
+    export NVTRACE_PATHS=/dev/null:/dev/zero:/dev/full
+    STRACE_PATHS='/dev/null|/dev/zero|/dev/full'
+    ALIASES=(--alias /dev/null=/dev/nvidiactl --alias /dev/zero=/dev/nvidia0 --alias /dev/full=/dev/nvidia-uvm)
+    record selftest 60 "$BIN/nv_trace_selftest" /dev/null /dev/zero /dev/full || STATUS=1
+    unset NVTRACE_PATHS
+fi
+if [ "$HAVE_NV" = 1 ]; then
+    record nvidia-smi 60 "$SMI"
+    record nvidia-smi-q 60 "$SMI" -q
+    record nvidia-smi-csv 60 "$SMI" --query-gpu=name,driver_version,memory.total,memory.used,utilization.gpu --format=csv
+    for p in cuda_plain cuda_uvm; do
+        [ -x "$WORK/$p" ] && record "$p" 120 "$WORK/$p"
+    done
+fi
+
+# overhead LABEL CMD...: CMD without the recorder, with statistics only and with the full
+# trace, five interleaved rounds. The value is the program's own ns_per_ioctl when it
+# prints one, else its wall time in microseconds.
+overhead() {
+    local label=$1 i mode t0 t1 out v pre
+    shift
+    local none=() stats=() trace=()
+    for i in 1 2 3 4 5; do
+        for mode in none stats trace; do
+            if [ $((BUDGET_END - $(date +%s))) -lt 60 ]; then
+                echo "overhead $label: stopped (TRACE_BUDGET_S nearly exhausted)"
+                break 2
+            fi
+            pre=("${NVENV[@]}" ${NVTRACE_PATHS:+"NVTRACE_PATHS=$NVTRACE_PATHS"})
+            [ "$mode" = stats ] && pre+=("NVTRACE_STATS=$WORK/ov.stats" "LD_PRELOAD=$WORK/libnvtrace.so")
+            [ "$mode" = trace ] && pre+=("NVTRACE_OUT=$WORK/ov.trace" "LD_PRELOAD=$WORK/libnvtrace.so")
+            rm -f "$WORK"/ov.trace "$WORK"/ov.stats.*
+            t0=$(date +%s%N)
+            out=$(timeout -k 5 120 env "${pre[@]}" "$@" 2>&1) || { echo "overhead $label: $mode run failed"; break 2; }
+            t1=$(date +%s%N)
+            v=$(sed -n 's/.*ns_per_ioctl=\([0-9]*\).*/\1/p' <<< "$out")
+            [ -z "$v" ] && v=$(((t1 - t0) / 1000))
+            eval "$mode+=(\"\$v\")"
+        done
+        echo "overhead $label round $i: none=${none[-1]} stats=${stats[-1]} trace=${trace[-1]}"
+    done
+    for mode in none stats trace; do
+        eval "out=\${$mode[*]-}"
+        # shellcheck disable=SC2086 # one value per word
+        [ -n "$out" ] && echo "overhead $label $mode: $(printf '%s\n' $out | sort -n \
+            | awk '{a[NR]=$1} END {printf "median=%s min=%s max=%s n=%d", a[int((NR+1)/2)], a[1], a[NR], NR}')"
+    done
+    rm -f "$WORK"/ov.trace "$WORK"/ov.stats.*
+}
+
+section "recorder overhead"
+echo "per-call cost: ns per control-shaped ioctl on /dev/null (fails in the kernel at once), 100000 calls"
+NVTRACE_PATHS=/dev/null overhead "loop (ns per ioctl)" "$BIN/nv_trace_selftest" --bench 100000 /dev/null
+if [ -x "$WORK/cuda_plain" ]; then
+    echo "whole program: wall time of cuda_plain in microseconds"
+    overhead "cuda_plain (wall us)" "$WORK/cuda_plain"
+    run "statistics of one cuda_plain run" 120 env "${NVENV[@]}" "NVTRACE_STATS=$WORK/stats" \
+        "LD_PRELOAD=$WORK/libnvtrace.so" "$WORK/cuda_plain"
+    echo "busiest five by total time (of $(grep -c '^K ' "$WORK"/stats.* 2>/dev/null) kinds):"
+    head -n 1 "$WORK"/stats.* 2>/dev/null | sed -E 's/pid=[0-9]+/pid=N/'
+    grep -h '^K ' "$WORK"/stats.* 2>/dev/null | sort -t= -k3 -n -r | head -n 5
+fi
+if [ "$SELF_TEST" = 1 ]; then
+    run "statistics of the stand-in program" 60 env NVTRACE_PATHS=/dev/null:/dev/zero:/dev/full \
+        "NVTRACE_STATS=$WORK/stats" "LD_PRELOAD=$WORK/libnvtrace.so" \
+        "$BIN/nv_trace_selftest" /dev/null /dev/zero /dev/full || STATUS=1
+    cat "$WORK"/stats.* 2>/dev/null | sed -E 's/pid=[0-9]+/pid=N/'
+    for want in '^nvstat 1 pid=[0-9]+ mode=native ioctls=9 ' '^K other 0x2a 0x1f0 count=1 ' \
+        '^K other 0x2b 0xdead00 count=1 ' '^K other 0x30000001 0x0 count=2 total_ns=[0-9]+ p50_ns=[0-9]+ p99_ns=[0-9]+ max_ns=[0-9]+$'; do
+        grep -q -E "$want" "$WORK"/stats.* 2>/dev/null || { echo "self-test: statistics lack: $want"; STATUS=1; }
+    done
+fi
+
+section "audit"
+ARGS=()
+for l in ${LABELS[@]+"${LABELS[@]}"}; do ARGS+=(--label "$l" "$TRACE_DIR/$l.trace"); done
+if [ "${#ARGS[@]}" -eq 0 ]; then
+    echo "no trace recorded: nothing to audit"
+else
+    run "nv_trace_audit" 300 "$AUDIT" --driver "$DRIVER" ${ALIASES[@]+"${ALIASES[@]}"} "${ARGS[@]}" \
+        | tee "$WORK/audit.txt"
+    [ "${PIPESTATUS[0]}" -eq 0 ] || STATUS=1
+fi
+if [ "$SELF_TEST" = 1 ]; then
+    # The worklist lines the stand-in program must produce.
+    for want in 'RM_ALLOC class 0x0041' 'RM_ALLOC class 0x0080' 'RM_ALLOC class 0xdead00' \
+        'RM_CONTROL 0x000001f0' 'NV_ESC_REGISTER_FD' 'UVM_INITIALIZE' '^denied: [1-9]'; do
+        grep -q -E "$want" "$WORK/audit.txt" 2>/dev/null || { echo "self-test: report lacks: $want"; STATUS=1; }
+    done
+fi
+
+section "summary"
+echo "raw traces are not posted: they stay in \$TRACE_DIR on the host that recorded them"
+printf '%s\n' ${SUMMARY[@]+"${SUMMARY[@]}"}
+grep -E '^denied: ' "$WORK/audit.txt" 2>/dev/null
+if [ "$SELF_TEST" = 1 ]; then
+    [ "$STATUS" = 0 ] && echo "native_gpu_trace.sh --self-test: PASS" || echo "native_gpu_trace.sh --self-test: FAIL"
+fi
+exit "$STATUS"
