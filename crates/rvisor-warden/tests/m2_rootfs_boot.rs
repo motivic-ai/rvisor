@@ -414,11 +414,7 @@ fn direct_run_platform_flag_selects_backend_and_rejects_unknown() {
     fs::set_permissions(&elf, fs::Permissions::from_mode(0o755)).unwrap();
     let elf = elf.to_str().unwrap();
 
-    let mut platforms = vec!["auto", "ptrace"];
-    if cfg!(target_arch = "x86_64") {
-        platforms.push("systrap");
-    }
-    for p in platforms {
+    for p in ["auto", "ptrace", "systrap"] {
         let mut cmd = warden(&["--platform", p, "--run", elf, "--", "noroot"]);
         cmd.env("RVISOR_PLATFORM", "bogus");
         let (status, out, err) = run_warden(cmd, b"");

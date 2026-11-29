@@ -47,22 +47,26 @@ const OBJECT_ID_RAW_MASK: u64 = (1u64 << 60) - 1;
 /// Selectable native guest execution [`Platform`] backend.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
 pub enum PlatformBackend {
-    /// Host default backend (`SeccompTrapPlatform` on Linux `x86_64`, `PtracePlatform`
-    /// on Linux `aarch64`), overridable via `RVISOR_PLATFORM=auto|systrap|kvm|ptrace`.
+    /// Host default backend (`SeccompTrapPlatform` on Linux `x86_64` and `aarch64`), overridable via
+    /// `RVISOR_PLATFORM=auto|systrap|ptrace` (plus `kvm` on `x86_64`).
     #[default]
     Auto,
     /// Linux `ptrace`-based userspace interception (`linux/aarch64` and `linux/x86_64`).
     Ptrace,
     /// Linux `/dev/kvm` hardware-virtualized guest execution (`linux/x86_64`).
     Kvm,
-    /// Linux seccomp-BPF SIGSYS trap backend (`linux/x86_64`).
+    /// Linux seccomp-BPF SIGSYS trap backend (`linux/aarch64` and `linux/x86_64`).
     SeccompTrap,
 }
 
 impl PlatformBackend {
-    /// Backend chosen by `auto`: `SeccompTrap` on Linux `x86_64`, `Ptrace` elsewhere.
+    /// Backend chosen by `auto`: `SeccompTrap` on Linux `x86_64` and `aarch64`,
+    /// `Ptrace` elsewhere.
     pub const fn host_default() -> Self {
-        if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        if cfg!(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )) {
             Self::SeccompTrap
         } else {
             Self::Ptrace
@@ -70,22 +74,24 @@ impl PlatformBackend {
     }
 
     /// Parse a `--platform` / `RVISOR_PLATFORM` value (`auto|systrap|kvm|ptrace`);
-    /// `auto` resolves to [`Self::host_default`].
+    /// `auto` resolves to [`Self::host_default`]. `kvm` is `x86_64`-only.
     pub fn parse(name: &str) -> Result<Self, String> {
-        let x86 = cfg!(all(target_os = "linux", target_arch = "x86_64"));
+        let linux = cfg!(target_os = "linux");
+        let x86 = linux && cfg!(target_arch = "x86_64");
+        let systrap = x86 || (linux && cfg!(target_arch = "aarch64"));
         match name.trim().to_ascii_lowercase().as_str() {
             "auto" => Ok(Self::host_default()),
             "ptrace" => Ok(Self::Ptrace),
-            "systrap" | "seccomp-trap" if x86 => Ok(Self::SeccompTrap),
+            "systrap" | "seccomp-trap" if systrap => Ok(Self::SeccompTrap),
             "kvm" if x86 => Ok(Self::Kvm),
             other => Err(format!(
                 "unsupported platform {other:?} on {}/{} (expected one of: {})",
                 std::env::consts::OS,
                 std::env::consts::ARCH,
-                if x86 {
-                    "auto, systrap, kvm, ptrace"
-                } else {
-                    "auto, ptrace"
+                match (x86, systrap) {
+                    (true, _) => "auto, systrap, kvm, ptrace",
+                    (false, true) => "auto, systrap, ptrace",
+                    _ => "auto, ptrace",
                 }
             )),
         }
@@ -227,8 +233,7 @@ impl RunningSandbox {
     }
 
     /// Launch a resolved cold-boot ELF binary on the host's default native guest
-    /// [`Platform`] backend (`SeccompTrapPlatform` on Linux `x86_64`, `PtracePlatform`
-    /// on Linux `aarch64`), honoring `RVISOR_PLATFORM=auto|systrap|kvm|ptrace`.
+    /// [`Platform`] backend (`SeccompTrapPlatform` on Linux `x86_64` and `aarch64`), honoring `RVISOR_PLATFORM=auto|systrap|kvm|ptrace`.
     ///
     /// Returns [`WardenError::UnsupportedPlatform`] on host OS/architectures without
     /// a supported native guest execution backend.
@@ -323,7 +328,10 @@ impl RunningSandbox {
         })
     }
 
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
     fn launch_systrap_with_registry(
         registry: Arc<BackingRegistry>,
         boot: ResolvedColdBoot,
@@ -335,7 +343,10 @@ impl RunningSandbox {
         Self::launch_with_platform_and_fs(platform, boot, fs)
     }
 
-    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    #[cfg(not(all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )))]
     fn launch_systrap_with_registry(
         _registry: Arc<BackingRegistry>,
         _boot: ResolvedColdBoot,
@@ -344,13 +355,13 @@ impl RunningSandbox {
         Err(WardenError::UnsupportedPlatform {
             os: std::env::consts::OS,
             arch: std::env::consts::ARCH,
-            detail: "native SeccompTrapPlatform execution currently requires linux/x86_64",
+            detail: "native SeccompTrapPlatform execution requires linux/aarch64 or linux/x86_64",
         })
     }
 
     /// Restore a live sandbox lazily from `manifest_id` in `store` on the host's
-    /// default native [`Platform`] backend (`SeccompTrapPlatform` on Linux `x86_64`,
-    /// `PtracePlatform` on Linux `aarch64`), honoring `RVISOR_PLATFORM=auto|systrap|kvm|ptrace`.
+    /// default native [`Platform`] backend (`SeccompTrapPlatform` on Linux `x86_64` and
+    /// `aarch64`), honoring `RVISOR_PLATFORM=auto|systrap|kvm|ptrace`.
     pub fn restore_native(
         store: &Arc<dyn BlobStore>,
         manifest_id: &BlobId,
@@ -447,7 +458,10 @@ impl RunningSandbox {
         })
     }
 
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
     fn restore_systrap_with_registry(
         registry: Arc<BackingRegistry>,
         store: &Arc<dyn BlobStore>,
@@ -460,7 +474,10 @@ impl RunningSandbox {
         Self::restore_with_platform(platform, store, manifest_id, options)
     }
 
-    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    #[cfg(not(all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )))]
     fn restore_systrap_with_registry(
         _registry: Arc<BackingRegistry>,
         _store: &Arc<dyn BlobStore>,
@@ -470,7 +487,7 @@ impl RunningSandbox {
         Err(WardenError::UnsupportedPlatform {
             os: std::env::consts::OS,
             arch: std::env::consts::ARCH,
-            detail: "native SeccompTrapPlatform restore currently requires linux/x86_64",
+            detail: "native SeccompTrapPlatform restore requires linux/aarch64 or linux/x86_64",
         })
     }
 
