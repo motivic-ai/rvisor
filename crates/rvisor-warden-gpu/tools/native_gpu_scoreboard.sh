@@ -162,6 +162,13 @@ chmod -R a+rX "$WORK"
 QUERY=--query-gpu=index,name,uuid,pci.bus_id
 WORKLOADS=(nvidia-smi cuda_plain cuda_uvm)
 COLUMNS=(native runsc-systrap runsc-kvm interposed)
+# SCOREBOARD_SPLIT=1: interposed variants that split its overhead. `passthrough`: the same
+# hooks, no proxy, the driver called directly (interposition alone). `interposed-spin`: both
+# ring sides spin SPLIT_SPIN iterations before sleeping on the futex (default 256).
+# `interposed-pinned`: the broker on the last CPU, the program on the others.
+SPLIT_SPIN=${SPLIT_SPIN:-262144}
+LAST_CPU=$(($(nproc) - 1))
+[ "${SCOREBOARD_SPLIT:-0}" = 1 ] && COLUMNS+=(passthrough interposed-spin interposed-pinned)
 
 # argv WORKLOAD COLUMN: the workload's command line as that column sees it.
 argv() {
@@ -238,8 +245,15 @@ cell() {
     # shellcheck disable=SC2046 # argv is split on purpose
     case $col in
         native) set -- env "${host_env[@]}" "NVTRACE_STATS=$dir/st" "LD_PRELOAD=$WORK/libnvtrace.so" $(argv "$w" "$col") ;;
-        interposed) set -- env "${host_env[@]}" "RVISOR_NV_BROKER=$BROKER" "RVISOR_NV_STATS=$dir/st" \
-            "RVISOR_NV_LOG=$dir/log" "LD_PRELOAD=$INTERPOSER" $(argv "$w" "$col") ;;
+        interposed | passthrough | interposed-spin | interposed-pinned)
+            local variant=()
+            case $col in
+                passthrough) variant=("RVISOR_NV_PASSTHROUGH=1") ;;
+                interposed-spin) variant=("RVISOR_GPUIO_SPIN=$SPLIT_SPIN") ;;
+                interposed-pinned) variant=("RVISOR_NV_BROKER_CPU=$LAST_CPU" taskset -c "0-$((LAST_CPU - 1))") ;;
+            esac
+            set -- env "${host_env[@]}" "RVISOR_NV_BROKER=$BROKER" "RVISOR_NV_STATS=$dir/st" \
+                "RVISOR_NV_LOG=$dir/log" "LD_PRELOAD=$INTERPOSER" "${variant[@]}" $(argv "$w" "$col") ;;
         runsc-*)
             id="rvisor-scoreboard-$$-$w-$i"
             bundle "$(argv "$w" "$col")" "$dir"
@@ -389,6 +403,32 @@ for w in "${WORKLOADS[@]}"; do
             printf "%12.1f us  over %d calls of the kinds both columns issued\n", sum / 1000, calls
         }' "$WORK/kinds" 2>/dev/null | sed "s/^/$w: /"
 done
+
+if [ "${SCOREBOARD_SPLIT:-0}" = 1 ]; then
+    section "split of the interposed time"
+    echo "per workload and interposed column, summed over the kinds it shares with native (median"
+    echo "over runs per kind), ms: call = in the interposer's hook; ring = of it, ring submission"
+    echo "to completion; driver = the native column's time for the same kinds; proxy = call - ring;"
+    echo "hop = ring - driver (the broker's hop, its staging and the driver call there)"
+    for w in "${WORKLOADS[@]}"; do
+        for col in interposed interposed-spin interposed-pinned passthrough; do
+            awk -v w="workload=$w" -v c="column=$col" '
+                function med(list,   n, a, i, j, t) {
+                    n = split(list, a, " ")
+                    for (i = 2; i <= n; i++) for (j = i; j > 1 && a[j - 1] + 0 > a[j] + 0; j--) { t = a[j]; a[j] = a[j - 1]; a[j - 1] = t }
+                    return a[int((n + 1) / 2)]
+                }
+                function val(f,   kv) { split(f, kv, "="); return kv[2] }
+                $3 != w { next }
+                $2 == "column=native" { k = $5 " " $6 " " $7; nat[k] = nat[k] " " val($9) }
+                $2 == c { k = $5 " " $6 " " $7; tot[k] = tot[k] " " val($9); ring[k] = ring[k] " " val($13); cnt[k] = val($8) }
+                END {
+                    for (k in tot) if (k in nat) { T += med(tot[k]); R += med(ring[k]); N += med(nat[k]); n += cnt[k] }
+                    if (n) printf "%-11s %-18s calls=%d call=%.1f ring=%.1f driver=%.1f proxy=%.1f hop=%.1f\n", substr(w, 10), substr(c, 8), n, T / 1e6, R / 1e6, N / 1e6, (T - R) / 1e6, (R - N) / 1e6
+                }' "$WORK/kinds" 2>/dev/null
+        done
+    done
+fi
 
 section "summary"
 printf '%s\n' "${SUMMARY[@]}"
