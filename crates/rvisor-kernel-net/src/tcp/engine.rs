@@ -103,6 +103,9 @@ pub struct ControlSocketState {
     pub bound_ip: Option<IpAddrBytes>,
     pub bound_port: u16,
     pub listening: bool,
+    /// Listener that takes SYNs for any destination address and port
+    /// ([`TcpEngine::listen_any_destination`]); never set through the socket syscalls.
+    pub any_destination: bool,
     pub shutdown_rd: bool,
     pub backlog: u32,
     pub syn_backlog: u32,
@@ -232,9 +235,24 @@ impl ControlTable {
     fn match_listener(&self, dst_ip: &IpAddrBytes, dst_port: u16, flow_hash: u64) -> Option<u32> {
         let mut exact_matches: Vec<u32> = Vec::new();
         let mut wildcard_matches: Vec<u32> = Vec::new();
+        let mut any_destination: Option<u32> = None;
 
         for s in self.sockets.values() {
-            if !s.listening || s.shutdown_rd || s.bound_port != dst_port {
+            if !s.listening || s.shutdown_rd {
+                continue;
+            }
+            if s.any_destination {
+                let family_ok = if dst_ip.version == 4 {
+                    s.domain == AF_INET as u8 || !s.sockopts.ipv6_v6only
+                } else {
+                    s.domain == AF_INET6 as u8
+                };
+                if family_ok && any_destination.is_none_or(|id| s.id < id) {
+                    any_destination = Some(s.id);
+                }
+                continue;
+            }
+            if s.bound_port != dst_port {
                 continue;
             }
             let Some(bip) = s.bound_ip else {
@@ -279,7 +297,7 @@ impl ControlTable {
             wildcard_matches.sort_unstable();
             wildcard_matches
         } else {
-            return None;
+            return any_destination;
         };
 
         // SO_REUSEPORT deterministic distribution across listeners by flow hash!
@@ -450,6 +468,7 @@ impl TcpEngine {
                 bound_ip: None,
                 bound_port: 0,
                 listening: false,
+                any_destination: false,
                 shutdown_rd: false,
                 backlog: 0,
                 syn_backlog: 128,
@@ -475,7 +494,7 @@ impl TcpEngine {
         let mut ctrl = self.control.write().unwrap();
         let (domain, reuse_addr, reuse_port, v6only) = {
             let s = ctrl.sockets.get(&id).ok_or(Errno::EBADF)?;
-            if s.promoted.is_some() || s.bound_port != 0 {
+            if s.promoted.is_some() || s.bound_port != 0 || s.any_destination {
                 return Err(Errno::EINVAL);
             }
             (
@@ -541,7 +560,7 @@ impl TcpEngine {
 
         let (needs_port, ip) = {
             let s = ctrl.sockets.get(&id).ok_or(Errno::EBADF)?;
-            if s.promoted.is_some() {
+            if s.promoted.is_some() || s.any_destination {
                 return Err(Errno::EINVAL);
             }
             let default_ip = if s.domain == AF_INET as u8 {
@@ -568,6 +587,29 @@ impl TcpEngine {
         s.shutdown_rd = false;
         s.backlog = eff_backlog;
         s.syn_backlog = eff_backlog.max(1);
+        Ok(())
+    }
+
+    /// Listen for connections to any destination address and port, for a gateway that
+    /// terminates flows addressed to hosts the stack does not own. A bound listener that matches
+    /// a SYN still wins. An accepted connection's local address ([`Self::getsockname`]) is the
+    /// destination the peer dialled. `sock` must be unbound; it takes no port.
+    pub fn listen_any_destination(&self, sock: TcpSocketId, backlog: u32) -> Result<(), Errno> {
+        let TcpSocketId::Control(id) = sock else {
+            return Err(Errno::EINVAL);
+        };
+        let max_backlog = self.somaxconn.load(Ordering::Relaxed);
+        let eff_backlog = backlog.clamp(1, max_backlog);
+        let mut ctrl = self.control.write().unwrap();
+        let s = ctrl.sockets.get_mut(&id).ok_or(Errno::EBADF)?;
+        if s.promoted.is_some() || s.listening || s.bound_port != 0 {
+            return Err(Errno::EINVAL);
+        }
+        s.listening = true;
+        s.any_destination = true;
+        s.shutdown_rd = false;
+        s.backlog = eff_backlog;
+        s.syn_backlog = eff_backlog;
         Ok(())
     }
 
