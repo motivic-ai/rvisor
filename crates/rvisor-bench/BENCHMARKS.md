@@ -82,9 +82,9 @@ cargo xtask bench runtime \
 | Snapshot | *(no meaning for native host process)* | *(empty: `runsc` not found in PATH)* | *(warden snapshot CLI not wired in `--run` mode)* |
 | Restore | *(no meaning for native host process)* | *(empty: `runsc` not found in PATH)* | *(warden restore CLI not wired in `--run` mode)* |
 
-### 1b-2. Arm64 `rvisor-warden` on `SeccompTrapPlatform` vs `PtracePlatform` (`3359e01`, 5 Alternating Runs, Docker VM)
+### 1b-2. Arm64 `rvisor-warden` on `SeccompTrapPlatform` vs `PtracePlatform` (`2d65b9c`, 5 Alternating Runs, Docker VM)
 
-Both backends from the same `rvisor-warden` release binary, selected per invocation with `RVISOR_PLATFORM`, alternated back to back in one container session at commit `3359e01` (`rustc 1.100.0`, `--release`, probe built by `cc` Debian `12.2.0`). Machine: Apple M3 Pro host, Linux arm64 in Docker Desktop (`Linux 6.12.54-linuxkit aarch64`, 11 vCPUs, 7.7 GiB RAM, 4 KiB pages, `transparent_hugepage=always`, Docker default seccomp so `Seccomp_filters: 1`, no `runsc`). The VM is shared with other agents' builds; no other containers of ours ran during the measurement. **Never mixed with the tables above** (different machine).
+Both backends come from the same `rvisor-warden` release binary. Each invocation selects one with `RVISOR_PLATFORM`, and the two alternated back to back in one container session at commit `2d65b9c` (`rustc 1.100.0`, `--release`, probe built by `cc` Debian `12.2.0`). Snapshot and restore use `rvisor-warden --run --snapshot-roundtrip` (#236). Machine: Apple M3 Pro host, Linux arm64 in Docker Desktop (`Linux 6.12.54-linuxkit aarch64`, 11 vCPUs, 7.7 GiB RAM, 4 KiB pages, `transparent_hugepage=always`, Docker default seccomp so `Seccomp_filters: 1`, no `runsc`). Other agents share the VM, and one other agent's `rvisor-dev` container was running just before the measurement started. **Never mixed with the tables above** (different machine).
 
 Command (inside `rvisor-dev:arm64`, `CARGO_TARGET_DIR=target/linux-arm64`):
 
@@ -101,13 +101,14 @@ done
 
 | Metric | `native` (all 10 runs) | `runsc` | `rvisor` `SeccompTrapPlatform` (5 runs) | `rvisor` `PtracePlatform` (5 runs) |
 |---|---|---|---|---|
-| Start-up (p50 per run) | `0.15–0.20 ms` | *(empty: `runsc` not installed in the VM)* | `8.01–8.95 ms` (median `8.12 ms`) | `8.03–11.78 ms` (median `9.10 ms`) |
-| Syscall (`getpid`, 20,000 iters) | `193.22–217.85 ns/call` | *(empty)* | **`1,252.48–1,363.78 ns/call` (median `1,287.37`)** | `108,014.91–113,442.32 ns/call` (median `111,010.13`) |
-| Page fault (256 × 4 KiB anon, touch) | `0.96–2.03 us/4KiB` | *(empty)* | **`8.03–17.81 us/4KiB` (median `8.89`)** | `152.14–164.51 us/4KiB` (median `155.86`) |
-| Memory per sandbox (host PSS) | `12–16 KiB` | *(empty)* | `4,124–4,126 KiB` (`procs=2`) | `4,097–4,100 KiB` (`procs=2`) |
-| Snapshot / Restore | *(no meaning)* | *(empty)* | *(empty: `rvisor-warden` has no `--snapshot-roundtrip` CLI)* | *(empty: same)* |
+| Start-up (p50 per run) | `0.14–0.17 ms` | *(empty: `runsc` not installed in the VM)* | `6.97–8.09 ms` (median `7.33 ms`) | `7.05–7.95 ms` (median `7.70 ms`) |
+| Syscall (`getpid`, 20,000 iters) | `193.19–195.08 ns/call` | *(empty)* | **`1,237.24–1,439.16 ns/call` (median `1,242.75`)** | `105,988.68–108,021.33 ns/call` (median `107,664.21`) |
+| Page fault (256 × 4 KiB anon, touch) | `0.59–2.55 us/4KiB` | *(empty)* | **`7.19–7.72 us/4KiB` (median `7.41`)** | `156.83–164.60 us/4KiB` (median `158.75`) |
+| Memory per sandbox (host PSS) | `12–16 KiB` | *(empty)* | `4,286–4,291 KiB` (`procs=2`) | `4,255 KiB` (all 5, `procs=2`) |
+| Snapshot (256 dirty pages, p50 per run) | *(no meaning)* | *(empty)* | **`2.58–3.60 ms` (median `3.04`, `stw=0.34–0.40 ms`)** | `21.25–22.37 ms` (median `21.30`, `stw=19.04–19.25 ms`) |
+| Restore (lazy, p50 per run) | *(no meaning)* | *(empty)* | `1.26–1.36 ms` (median `1.31`) | `1.07–1.37 ms` (median `1.16`) |
 
-Decided from it: `SeccompTrapPlatform` is the arm64 `rvisor-warden` default (`RVISOR_PLATFORM` unset or `auto`). The syscall gap (`~86x` at the medians) and page-fault gap (`~17.5x`) are far wider than either spread. Start-up and memory ranges overlap or differ by under 1%, so nothing is decided on those rows.
+Decided from it: `SeccompTrapPlatform` is the arm64 `rvisor-warden` default (`RVISOR_PLATFORM` unset or `auto`). At the medians, `PtracePlatform` is `~87x` slower on syscalls, `~21x` slower on page faults and `~7x` slower to snapshot (its stop-the-world pause is `~19 ms` against `~0.4 ms`). In all three rows the two ranges are disjoint. Nothing is decided on start-up, memory or restore. Start-up and restore ranges overlap (on restore, `PtracePlatform` has the lower median). The memory difference is `34 KiB` (under 1%).
 
 ### 1c. Historical Baseline — Prior glibc Static Probe (`1b90afc`)
 
@@ -170,7 +171,7 @@ Drives `NullWorkerState` directly in-process across 100 spot jobs (34 `Move`, 33
 4. **Freestanding zero-libc multi-arch probe (Issue #200):** Switching `rvisor-bench runtime` from a `~750 KiB` glibc static probe to a `~9.8 KiB` freestanding zero-libc static ELF (`x86_64` + `aarch64`) using only Gate-G1 syscalls removed glibc CRT startup noise (dropping native start-up from `0.38 ms` -> `0.20 ms`, native PSS from `724 KiB` -> `20 KiB`, and `runsc` start-up from `34.44 ms` -> `31.86 ms`), enabled direct execution on Gate-G1 `rvisor-warden --run` (verified live on `Linux (arm64)` CI), and separated touch-only `page_fault_us` from `mmap+fault` in line with PR #195.
 5. **Unprivileged `runsc` OCI checkpoint/restore via `unshare -Urm` (Issue #140):** `runsc release-20261123.2` explicitly rejects `--rootless` on `create`/`restore` (`Rootless mode not supported with "create"`), and `unshare -Ur` alone fails mount setup. Running standard OCI `runsc --platform=systrap --ignore-cgroups --network=none create/start/checkpoint/restore` inside a single unprivileged `unshare -Urm` user+mount namespace with file-redirected stdio (so daemonized sentry/gofer processes do not hold open parent pipe descriptors) and an `EXIT` trap (`runsc delete -force`) measures real `runsc` checkpoint (`15.99 ms` median for 1,024 guaranteed non-zero dirty pages = `4,158 KiB` checkpoint) and lazy background restore (`45.61 ms` median) with zero root privileges or host configuration changes.
 
-6. **Arm64 `rvisor-warden` default backend:** `SeccompTrapPlatform` over `PtracePlatform`, from table 1b-2 (`1,287 ns` vs `111,010 ns` median `getpid`, `8.9 us` vs `155.9 us` median 4 KiB fault, 5 alternating runs each on one machine).
+6. **Arm64 `rvisor-warden` default backend:** `SeccompTrapPlatform` over `PtracePlatform`, from table 1b-2 (`1,243 ns` vs `107,664 ns` median `getpid`, `7.4 us` vs `158.8 us` median 4 KiB fault, `3.0 ms` vs `21.3 ms` median snapshot, 5 alternating runs each on one machine).
 
 ## Not Measured Here
 
@@ -281,7 +282,7 @@ host: linux/aarch64 (4 CPUs) | workload: freestanding-static-elf (6-syscall zero
 | Restore | (no meaning for native host process) | (runsc not found in PATH) | (warden restore CLI not wired in --run mode) |
 ```
 
-## Verbatim Raw Output — Arm64 `rvisor-warden` `SeccompTrapPlatform` vs `PtracePlatform` (Commit `3359e01`, Docker VM)
+## Verbatim Raw Output — Arm64 `rvisor-warden` `SeccompTrapPlatform` vs `PtracePlatform` (Commit `2d65b9c`, Docker VM)
 
 Cargo build lines and workspace-manifest warnings removed; every scoreboard table is verbatim.
 
@@ -292,12 +293,12 @@ host: linux/aarch64 (11 CPUs) | workload: freestanding-static-elf (6-syscall zer
 
 | Metric | native (host) | runsc (--platform=systrap) | rvisor |
 |---|---|---|---|
-| Start-up (p50) | 0.19 ms (min=0.16, max=0.23) | (runsc not found in PATH) | 8.95 ms (min=7.89, max=10.04) |
-| Syscall (`getpid`) | 201.71 ns/call | (runsc not found in PATH) | 1268.89 ns/call |
-| Page fault (4 KiB anon) | 1.13 us/4KiB (mmap+fault=1.14 us/4KiB) | (runsc not found in PATH) | 8.03 us/4KiB (mmap+fault=8.05 us/4KiB) |
-| Memory per sandbox (host PSS) | 16.00 KiB (procs=1, anon=12 KiB, rss=16 KiB, guest_rss=12 KiB) | (runsc not found in PATH) | 4126.00 KiB (procs=2, anon=1616 KiB, rss=5152 KiB) |
-| Snapshot | (no meaning for native host process) | (runsc not found in PATH) | (warden snapshot CLI unavailable (exited with exit status: 2: rvisor-warden: unexpected argument `--snapshot-roundtrip`)) |
-| Restore | (no meaning for native host process) | (runsc not found in PATH) | (warden snapshot CLI unavailable (exited with exit status: 2: rvisor-warden: unexpected argument `--snapshot-roundtrip`)) |
+| Start-up (p50) | 0.15 ms (min=0.14, max=0.22) | (runsc not found in PATH) | 8.09 ms (min=6.76, max=9.05) |
+| Syscall (`getpid`) | 194.56 ns/call | (runsc not found in PATH) | 1242.75 ns/call |
+| Page fault (4 KiB anon) | 1.14 us/4KiB (mmap+fault=1.15 us/4KiB) | (runsc not found in PATH) | 7.19 us/4KiB (mmap+fault=7.22 us/4KiB) |
+| Memory per sandbox (host PSS) | 16.00 KiB (procs=1, anon=12 KiB, rss=16 KiB, guest_rss=12 KiB) | (runsc not found in PATH) | 4287.00 KiB (procs=2, anon=1616 KiB, rss=5316 KiB) |
+| Snapshot | (no meaning for native host process) | (runsc not found in PATH) | 3.10 ms (min=2.89, max=3.70, pages=256, stw=0.35 ms, data=1032 KiB) |
+| Restore | (no meaning for native host process) | (runsc not found in PATH) | 1.34 ms (min=1.18, max=1.67, lazy) |
 
 === RUN 1 RVISOR_PLATFORM=ptrace ===
 === rvisor 3-column runtime scoreboard (native | runsc | rvisor) ===
@@ -305,12 +306,12 @@ host: linux/aarch64 (11 CPUs) | workload: freestanding-static-elf (6-syscall zer
 
 | Metric | native (host) | runsc (--platform=systrap) | rvisor |
 |---|---|---|---|
-| Start-up (p50) | 0.20 ms (min=0.17, max=0.27) | (runsc not found in PATH) | 8.97 ms (min=7.94, max=10.11) |
-| Syscall (`getpid`) | 196.85 ns/call | (runsc not found in PATH) | 108014.91 ns/call |
-| Page fault (4 KiB anon) | 1.01 us/4KiB (mmap+fault=1.02 us/4KiB) | (runsc not found in PATH) | 152.14 us/4KiB (mmap+fault=153.09 us/4KiB) |
-| Memory per sandbox (host PSS) | 16.00 KiB (procs=1, anon=12 KiB, rss=16 KiB, guest_rss=12 KiB) | (runsc not found in PATH) | 4100.00 KiB (procs=2, anon=1620 KiB, rss=5124 KiB) |
-| Snapshot | (no meaning for native host process) | (runsc not found in PATH) | (warden snapshot CLI unavailable (exited with exit status: 2: rvisor-warden: unexpected argument `--snapshot-roundtrip`)) |
-| Restore | (no meaning for native host process) | (runsc not found in PATH) | (warden snapshot CLI unavailable (exited with exit status: 2: rvisor-warden: unexpected argument `--snapshot-roundtrip`)) |
+| Start-up (p50) | 0.15 ms (min=0.15, max=0.19) | (runsc not found in PATH) | 7.70 ms (min=6.95, max=8.99) |
+| Syscall (`getpid`) | 193.19 ns/call | (runsc not found in PATH) | 107341.27 ns/call |
+| Page fault (4 KiB anon) | 1.04 us/4KiB (mmap+fault=1.05 us/4KiB) | (runsc not found in PATH) | 156.83 us/4KiB (mmap+fault=157.72 us/4KiB) |
+| Memory per sandbox (host PSS) | 16.00 KiB (procs=1, anon=12 KiB, rss=16 KiB, guest_rss=12 KiB) | (runsc not found in PATH) | 4255.00 KiB (procs=2, anon=1624 KiB, rss=5280 KiB) |
+| Snapshot | (no meaning for native host process) | (runsc not found in PATH) | 21.30 ms (min=21.17, max=21.33, pages=256, stw=19.19 ms, data=1032 KiB) |
+| Restore | (no meaning for native host process) | (runsc not found in PATH) | 1.18 ms (min=1.08, max=1.22, lazy) |
 
 === RUN 2 RVISOR_PLATFORM=systrap ===
 === rvisor 3-column runtime scoreboard (native | runsc | rvisor) ===
@@ -318,12 +319,12 @@ host: linux/aarch64 (11 CPUs) | workload: freestanding-static-elf (6-syscall zer
 
 | Metric | native (host) | runsc (--platform=systrap) | rvisor |
 |---|---|---|---|
-| Start-up (p50) | 0.17 ms (min=0.17, max=1.09) | (runsc not found in PATH) | 8.12 ms (min=7.98, max=9.91) |
-| Syscall (`getpid`) | 193.95 ns/call | (runsc not found in PATH) | 1287.37 ns/call |
-| Page fault (4 KiB anon) | 0.97 us/4KiB (mmap+fault=0.98 us/4KiB) | (runsc not found in PATH) | 8.61 us/4KiB (mmap+fault=8.63 us/4KiB) |
-| Memory per sandbox (host PSS) | 12.00 KiB (procs=1, anon=8 KiB, rss=12 KiB, guest_rss=8 KiB) | (runsc not found in PATH) | 4124.00 KiB (procs=2, anon=1616 KiB, rss=5152 KiB) |
-| Snapshot | (no meaning for native host process) | (runsc not found in PATH) | (warden snapshot CLI unavailable (exited with exit status: 2: rvisor-warden: unexpected argument `--snapshot-roundtrip`)) |
-| Restore | (no meaning for native host process) | (runsc not found in PATH) | (warden snapshot CLI unavailable (exited with exit status: 2: rvisor-warden: unexpected argument `--snapshot-roundtrip`)) |
+| Start-up (p50) | 0.14 ms (min=0.13, max=0.16) | (runsc not found in PATH) | 7.33 ms (min=6.61, max=8.27) |
+| Syscall (`getpid`) | 194.60 ns/call | (runsc not found in PATH) | 1238.78 ns/call |
+| Page fault (4 KiB anon) | 0.62 us/4KiB (mmap+fault=0.63 us/4KiB) | (runsc not found in PATH) | 7.72 us/4KiB (mmap+fault=7.74 us/4KiB) |
+| Memory per sandbox (host PSS) | 12.00 KiB (procs=1, anon=8 KiB, rss=12 KiB, guest_rss=8 KiB) | (runsc not found in PATH) | 4290.00 KiB (procs=2, anon=1620 KiB, rss=5312 KiB) |
+| Snapshot | (no meaning for native host process) | (runsc not found in PATH) | 2.58 ms (min=2.45, max=3.85, pages=256, stw=0.37 ms, data=1032 KiB) |
+| Restore | (no meaning for native host process) | (runsc not found in PATH) | 1.26 ms (min=1.19, max=1.58, lazy) |
 
 === RUN 2 RVISOR_PLATFORM=ptrace ===
 === rvisor 3-column runtime scoreboard (native | runsc | rvisor) ===
@@ -331,12 +332,12 @@ host: linux/aarch64 (11 CPUs) | workload: freestanding-static-elf (6-syscall zer
 
 | Metric | native (host) | runsc (--platform=systrap) | rvisor |
 |---|---|---|---|
-| Start-up (p50) | 0.18 ms (min=0.15, max=0.18) | (runsc not found in PATH) | 11.78 ms (min=9.97, max=13.05) |
-| Syscall (`getpid`) | 193.79 ns/call | (runsc not found in PATH) | 108799.47 ns/call |
-| Page fault (4 KiB anon) | 1.28 us/4KiB (mmap+fault=1.29 us/4KiB) | (runsc not found in PATH) | 155.54 us/4KiB (mmap+fault=156.41 us/4KiB) |
-| Memory per sandbox (host PSS) | 16.00 KiB (procs=1, anon=12 KiB, rss=16 KiB, guest_rss=12 KiB) | (runsc not found in PATH) | 4097.00 KiB (procs=2, anon=1616 KiB, rss=5120 KiB) |
-| Snapshot | (no meaning for native host process) | (runsc not found in PATH) | (warden snapshot CLI unavailable (exited with exit status: 2: rvisor-warden: unexpected argument `--snapshot-roundtrip`)) |
-| Restore | (no meaning for native host process) | (runsc not found in PATH) | (warden snapshot CLI unavailable (exited with exit status: 2: rvisor-warden: unexpected argument `--snapshot-roundtrip`)) |
+| Start-up (p50) | 0.15 ms (min=0.13, max=0.19) | (runsc not found in PATH) | 7.95 ms (min=6.77, max=8.26) |
+| Syscall (`getpid`) | 194.02 ns/call | (runsc not found in PATH) | 108021.33 ns/call |
+| Page fault (4 KiB anon) | 0.59 us/4KiB (mmap+fault=0.60 us/4KiB) | (runsc not found in PATH) | 157.51 us/4KiB (mmap+fault=158.45 us/4KiB) |
+| Memory per sandbox (host PSS) | 16.00 KiB (procs=1, anon=12 KiB, rss=16 KiB, guest_rss=12 KiB) | (runsc not found in PATH) | 4255.00 KiB (procs=2, anon=1624 KiB, rss=5280 KiB) |
+| Snapshot | (no meaning for native host process) | (runsc not found in PATH) | 21.28 ms (min=21.27, max=21.55, pages=256, stw=19.25 ms, data=1032 KiB) |
+| Restore | (no meaning for native host process) | (runsc not found in PATH) | 1.07 ms (min=1.05, max=1.16, lazy) |
 
 === RUN 3 RVISOR_PLATFORM=systrap ===
 === rvisor 3-column runtime scoreboard (native | runsc | rvisor) ===
@@ -344,12 +345,12 @@ host: linux/aarch64 (11 CPUs) | workload: freestanding-static-elf (6-syscall zer
 
 | Metric | native (host) | runsc (--platform=systrap) | rvisor |
 |---|---|---|---|
-| Start-up (p50) | 0.16 ms (min=0.15, max=0.29) | (runsc not found in PATH) | 8.82 ms (min=8.04, max=10.13) |
-| Syscall (`getpid`) | 217.85 ns/call | (runsc not found in PATH) | 1363.78 ns/call |
-| Page fault (4 KiB anon) | 1.17 us/4KiB (mmap+fault=1.18 us/4KiB) | (runsc not found in PATH) | 9.71 us/4KiB (mmap+fault=9.74 us/4KiB) |
-| Memory per sandbox (host PSS) | 16.00 KiB (procs=1, anon=12 KiB, rss=16 KiB, guest_rss=12 KiB) | (runsc not found in PATH) | 4124.00 KiB (procs=2, anon=1616 KiB, rss=5152 KiB) |
-| Snapshot | (no meaning for native host process) | (runsc not found in PATH) | (warden snapshot CLI unavailable (exited with exit status: 2: rvisor-warden: unexpected argument `--snapshot-roundtrip`)) |
-| Restore | (no meaning for native host process) | (runsc not found in PATH) | (warden snapshot CLI unavailable (exited with exit status: 2: rvisor-warden: unexpected argument `--snapshot-roundtrip`)) |
+| Start-up (p50) | 0.15 ms (min=0.14, max=0.19) | (runsc not found in PATH) | 6.97 ms (min=6.63, max=8.22) |
+| Syscall (`getpid`) | 193.32 ns/call | (runsc not found in PATH) | 1257.49 ns/call |
+| Page fault (4 KiB anon) | 2.55 us/4KiB (mmap+fault=2.56 us/4KiB) | (runsc not found in PATH) | 7.41 us/4KiB (mmap+fault=7.44 us/4KiB) |
+| Memory per sandbox (host PSS) | 12.00 KiB (procs=1, anon=8 KiB, rss=12 KiB, guest_rss=8 KiB) | (runsc not found in PATH) | 4291.00 KiB (procs=2, anon=1620 KiB, rss=5320 KiB) |
+| Snapshot | (no meaning for native host process) | (runsc not found in PATH) | 3.60 ms (min=2.79, max=4.71, pages=256, stw=0.40 ms, data=1032 KiB) |
+| Restore | (no meaning for native host process) | (runsc not found in PATH) | 1.31 ms (min=1.09, max=1.66, lazy) |
 
 === RUN 3 RVISOR_PLATFORM=ptrace ===
 === rvisor 3-column runtime scoreboard (native | runsc | rvisor) ===
@@ -357,12 +358,12 @@ host: linux/aarch64 (11 CPUs) | workload: freestanding-static-elf (6-syscall zer
 
 | Metric | native (host) | runsc (--platform=systrap) | rvisor |
 |---|---|---|---|
-| Start-up (p50) | 0.19 ms (min=0.15, max=1.25) | (runsc not found in PATH) | 8.03 ms (min=7.83, max=9.00) |
-| Syscall (`getpid`) | 193.22 ns/call | (runsc not found in PATH) | 113442.32 ns/call |
-| Page fault (4 KiB anon) | 2.03 us/4KiB (mmap+fault=2.04 us/4KiB) | (runsc not found in PATH) | 164.51 us/4KiB (mmap+fault=165.39 us/4KiB) |
-| Memory per sandbox (host PSS) | 12.00 KiB (procs=1, anon=8 KiB, rss=12 KiB, guest_rss=8 KiB) | (runsc not found in PATH) | 4100.00 KiB (procs=2, anon=1620 KiB, rss=5124 KiB) |
-| Snapshot | (no meaning for native host process) | (runsc not found in PATH) | (warden snapshot CLI unavailable (exited with exit status: 2: rvisor-warden: unexpected argument `--snapshot-roundtrip`)) |
-| Restore | (no meaning for native host process) | (runsc not found in PATH) | (warden snapshot CLI unavailable (exited with exit status: 2: rvisor-warden: unexpected argument `--snapshot-roundtrip`)) |
+| Start-up (p50) | 0.15 ms (min=0.15, max=0.17) | (runsc not found in PATH) | 7.76 ms (min=6.88, max=8.23) |
+| Syscall (`getpid`) | 195.08 ns/call | (runsc not found in PATH) | 107664.21 ns/call |
+| Page fault (4 KiB anon) | 0.74 us/4KiB (mmap+fault=0.75 us/4KiB) | (runsc not found in PATH) | 164.60 us/4KiB (mmap+fault=165.53 us/4KiB) |
+| Memory per sandbox (host PSS) | 16.00 KiB (procs=1, anon=12 KiB, rss=16 KiB, guest_rss=12 KiB) | (runsc not found in PATH) | 4255.00 KiB (procs=2, anon=1620 KiB, rss=5280 KiB) |
+| Snapshot | (no meaning for native host process) | (runsc not found in PATH) | 22.37 ms (min=17.27, max=23.60, pages=256, stw=19.12 ms, data=1032 KiB) |
+| Restore | (no meaning for native host process) | (runsc not found in PATH) | 1.37 ms (min=1.28, max=1.46, lazy) |
 
 === RUN 4 RVISOR_PLATFORM=systrap ===
 === rvisor 3-column runtime scoreboard (native | runsc | rvisor) ===
@@ -370,12 +371,12 @@ host: linux/aarch64 (11 CPUs) | workload: freestanding-static-elf (6-syscall zer
 
 | Metric | native (host) | runsc (--platform=systrap) | rvisor |
 |---|---|---|---|
-| Start-up (p50) | 0.18 ms (min=0.16, max=0.22) | (runsc not found in PATH) | 8.01 ms (min=7.85, max=9.17) |
-| Syscall (`getpid`) | 204.89 ns/call | (runsc not found in PATH) | 1290.38 ns/call |
-| Page fault (4 KiB anon) | 1.29 us/4KiB (mmap+fault=1.30 us/4KiB) | (runsc not found in PATH) | 17.81 us/4KiB (mmap+fault=17.83 us/4KiB) |
-| Memory per sandbox (host PSS) | 16.00 KiB (procs=1, anon=12 KiB, rss=16 KiB, guest_rss=12 KiB) | (runsc not found in PATH) | 4126.00 KiB (procs=2, anon=1616 KiB, rss=5152 KiB) |
-| Snapshot | (no meaning for native host process) | (runsc not found in PATH) | (warden snapshot CLI unavailable (exited with exit status: 2: rvisor-warden: unexpected argument `--snapshot-roundtrip`)) |
-| Restore | (no meaning for native host process) | (runsc not found in PATH) | (warden snapshot CLI unavailable (exited with exit status: 2: rvisor-warden: unexpected argument `--snapshot-roundtrip`)) |
+| Start-up (p50) | 0.17 ms (min=0.15, max=0.22) | (runsc not found in PATH) | 8.01 ms (min=7.74, max=8.29) |
+| Syscall (`getpid`) | 193.64 ns/call | (runsc not found in PATH) | 1439.16 ns/call |
+| Page fault (4 KiB anon) | 0.90 us/4KiB (mmap+fault=0.92 us/4KiB) | (runsc not found in PATH) | 7.24 us/4KiB (mmap+fault=7.28 us/4KiB) |
+| Memory per sandbox (host PSS) | 16.00 KiB (procs=1, anon=12 KiB, rss=16 KiB, guest_rss=12 KiB) | (runsc not found in PATH) | 4289.00 KiB (procs=2, anon=1620 KiB, rss=5312 KiB) |
+| Snapshot | (no meaning for native host process) | (runsc not found in PATH) | 3.04 ms (min=2.99, max=3.61, pages=256, stw=0.38 ms, data=1032 KiB) |
+| Restore | (no meaning for native host process) | (runsc not found in PATH) | 1.36 ms (min=1.36, max=1.57, lazy) |
 
 === RUN 4 RVISOR_PLATFORM=ptrace ===
 === rvisor 3-column runtime scoreboard (native | runsc | rvisor) ===
@@ -383,12 +384,12 @@ host: linux/aarch64 (11 CPUs) | workload: freestanding-static-elf (6-syscall zer
 
 | Metric | native (host) | runsc (--platform=systrap) | rvisor |
 |---|---|---|---|
-| Start-up (p50) | 0.18 ms (min=0.15, max=0.20) | (runsc not found in PATH) | 9.10 ms (min=7.83, max=10.03) |
-| Syscall (`getpid`) | 194.67 ns/call | (runsc not found in PATH) | 111010.13 ns/call |
-| Page fault (4 KiB anon) | 0.96 us/4KiB (mmap+fault=0.96 us/4KiB) | (runsc not found in PATH) | 155.86 us/4KiB (mmap+fault=156.72 us/4KiB) |
-| Memory per sandbox (host PSS) | 16.00 KiB (procs=1, anon=12 KiB, rss=16 KiB, guest_rss=12 KiB) | (runsc not found in PATH) | 4100.00 KiB (procs=2, anon=1620 KiB, rss=5124 KiB) |
-| Snapshot | (no meaning for native host process) | (runsc not found in PATH) | (warden snapshot CLI unavailable (exited with exit status: 2: rvisor-warden: unexpected argument `--snapshot-roundtrip`)) |
-| Restore | (no meaning for native host process) | (runsc not found in PATH) | (warden snapshot CLI unavailable (exited with exit status: 2: rvisor-warden: unexpected argument `--snapshot-roundtrip`)) |
+| Start-up (p50) | 0.16 ms (min=0.15, max=0.25) | (runsc not found in PATH) | 7.24 ms (min=6.56, max=8.25) |
+| Syscall (`getpid`) | 193.93 ns/call | (runsc not found in PATH) | 105988.68 ns/call |
+| Page fault (4 KiB anon) | 0.59 us/4KiB (mmap+fault=0.60 us/4KiB) | (runsc not found in PATH) | 158.75 us/4KiB (mmap+fault=159.62 us/4KiB) |
+| Memory per sandbox (host PSS) | 12.00 KiB (procs=1, anon=8 KiB, rss=12 KiB, guest_rss=8 KiB) | (runsc not found in PATH) | 4255.00 KiB (procs=2, anon=1620 KiB, rss=5276 KiB) |
+| Snapshot | (no meaning for native host process) | (runsc not found in PATH) | 21.41 ms (min=21.18, max=21.75, pages=256, stw=19.24 ms, data=1032 KiB) |
+| Restore | (no meaning for native host process) | (runsc not found in PATH) | 1.16 ms (min=1.07, max=1.25, lazy) |
 
 === RUN 5 RVISOR_PLATFORM=systrap ===
 === rvisor 3-column runtime scoreboard (native | runsc | rvisor) ===
@@ -396,12 +397,12 @@ host: linux/aarch64 (11 CPUs) | workload: freestanding-static-elf (6-syscall zer
 
 | Metric | native (host) | runsc (--platform=systrap) | rvisor |
 |---|---|---|---|
-| Start-up (p50) | 0.16 ms (min=0.15, max=0.17) | (runsc not found in PATH) | 8.11 ms (min=6.81, max=9.03) |
-| Syscall (`getpid`) | 193.27 ns/call | (runsc not found in PATH) | 1252.48 ns/call |
-| Page fault (4 KiB anon) | 1.08 us/4KiB (mmap+fault=1.09 us/4KiB) | (runsc not found in PATH) | 8.89 us/4KiB (mmap+fault=8.97 us/4KiB) |
-| Memory per sandbox (host PSS) | 12.00 KiB (procs=1, anon=8 KiB, rss=12 KiB, guest_rss=8 KiB) | (runsc not found in PATH) | 4124.00 KiB (procs=2, anon=1616 KiB, rss=5152 KiB) |
-| Snapshot | (no meaning for native host process) | (runsc not found in PATH) | (warden snapshot CLI unavailable (exited with exit status: 2: rvisor-warden: unexpected argument `--snapshot-roundtrip`)) |
-| Restore | (no meaning for native host process) | (runsc not found in PATH) | (warden snapshot CLI unavailable (exited with exit status: 2: rvisor-warden: unexpected argument `--snapshot-roundtrip`)) |
+| Start-up (p50) | 0.16 ms (min=0.13, max=0.22) | (runsc not found in PATH) | 7.16 ms (min=6.93, max=8.15) |
+| Syscall (`getpid`) | 193.43 ns/call | (runsc not found in PATH) | 1237.24 ns/call |
+| Page fault (4 KiB anon) | 0.61 us/4KiB (mmap+fault=0.62 us/4KiB) | (runsc not found in PATH) | 7.41 us/4KiB (mmap+fault=7.43 us/4KiB) |
+| Memory per sandbox (host PSS) | 16.00 KiB (procs=1, anon=12 KiB, rss=16 KiB, guest_rss=12 KiB) | (runsc not found in PATH) | 4286.00 KiB (procs=2, anon=1616 KiB, rss=5312 KiB) |
+| Snapshot | (no meaning for native host process) | (runsc not found in PATH) | 2.88 ms (min=2.36, max=4.05, pages=256, stw=0.34 ms, data=1032 KiB) |
+| Restore | (no meaning for native host process) | (runsc not found in PATH) | 1.27 ms (min=1.24, max=1.57, lazy) |
 
 === RUN 5 RVISOR_PLATFORM=ptrace ===
 === rvisor 3-column runtime scoreboard (native | runsc | rvisor) ===
@@ -409,12 +410,12 @@ host: linux/aarch64 (11 CPUs) | workload: freestanding-static-elf (6-syscall zer
 
 | Metric | native (host) | runsc (--platform=systrap) | rvisor |
 |---|---|---|---|
-| Start-up (p50) | 0.15 ms (min=0.14, max=0.18) | (runsc not found in PATH) | 9.10 ms (min=8.97, max=10.81) |
-| Syscall (`getpid`) | 193.53 ns/call | (runsc not found in PATH) | 111425.84 ns/call |
-| Page fault (4 KiB anon) | 1.13 us/4KiB (mmap+fault=1.14 us/4KiB) | (runsc not found in PATH) | 163.06 us/4KiB (mmap+fault=163.98 us/4KiB) |
-| Memory per sandbox (host PSS) | 12.00 KiB (procs=1, anon=8 KiB, rss=12 KiB, guest_rss=8 KiB) | (runsc not found in PATH) | 4100.00 KiB (procs=2, anon=1620 KiB, rss=5124 KiB) |
-| Snapshot | (no meaning for native host process) | (runsc not found in PATH) | (warden snapshot CLI unavailable (exited with exit status: 2: rvisor-warden: unexpected argument `--snapshot-roundtrip`)) |
-| Restore | (no meaning for native host process) | (runsc not found in PATH) | (warden snapshot CLI unavailable (exited with exit status: 2: rvisor-warden: unexpected argument `--snapshot-roundtrip`)) |
+| Start-up (p50) | 0.16 ms (min=0.15, max=0.17) | (runsc not found in PATH) | 7.05 ms (min=6.89, max=7.77) |
+| Syscall (`getpid`) | 194.70 ns/call | (runsc not found in PATH) | 108008.90 ns/call |
+| Page fault (4 KiB anon) | 0.59 us/4KiB (mmap+fault=0.60 us/4KiB) | (runsc not found in PATH) | 161.50 us/4KiB (mmap+fault=162.39 us/4KiB) |
+| Memory per sandbox (host PSS) | 12.00 KiB (procs=1, anon=8 KiB, rss=12 KiB, guest_rss=8 KiB) | (runsc not found in PATH) | 4255.00 KiB (procs=2, anon=1624 KiB, rss=5280 KiB) |
+| Snapshot | (no meaning for native host process) | (runsc not found in PATH) | 21.25 ms (min=21.10, max=21.28, pages=256, stw=19.04 ms, data=1032 KiB) |
+| Restore | (no meaning for native host process) | (runsc not found in PATH) | 1.08 ms (min=1.05, max=1.10, lazy) |
 
 ```
 
