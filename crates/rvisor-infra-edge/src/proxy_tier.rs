@@ -358,6 +358,8 @@ pub struct ResolvedService {
     pub exposure: ExposureMode,
     pub matched_hostname: String,
     pub is_custom_domain: bool,
+    /// Per-domain certificate the directory binds to `matched_hostname`, when it names one.
+    pub cert_id: Option<u64>,
     pub pool: Arc<ServicePool>,
 }
 
@@ -365,6 +367,15 @@ pub struct ResolvedService {
 pub trait IngressDirectory: Send + Sync {
     fn resolve_hostname(&self, hostname: &str) -> Result<ResolvedService, IngressResolveError>;
     fn get_service_pool(&self, service_id: &str) -> Option<Arc<ServicePool>>;
+
+    /// Answer without blocking on I/O, or `None` when only [`Self::resolve_hostname`] can.
+    /// Directories that never block keep the default.
+    fn resolve_hostname_cached(
+        &self,
+        hostname: &str,
+    ) -> Option<Result<ResolvedService, IngressResolveError>> {
+        Some(self.resolve_hostname(hostname))
+    }
 }
 
 struct RegisteredService {
@@ -623,6 +634,7 @@ impl IngressDirectory for InMemoryIngressDirectory {
                 exposure: svc.spec.exposure,
                 matched_hostname: normalized,
                 is_custom_domain: false,
+                cert_id: None,
                 pool: Arc::clone(&svc.pool),
             });
         }
@@ -641,6 +653,7 @@ impl IngressDirectory for InMemoryIngressDirectory {
                         exposure: ExposureMode::DedicatedUrl,
                         matched_hostname: normalized,
                         is_custom_domain: true,
+                        cert_id: None,
                         pool: Arc::clone(&svc.pool),
                     })
                 }
