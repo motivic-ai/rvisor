@@ -9,6 +9,7 @@
 
 pub mod error;
 pub mod format;
+pub mod json;
 pub mod reader;
 
 pub use error::ImageError;
