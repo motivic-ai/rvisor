@@ -183,7 +183,7 @@ shown() {
                       ($4 == h[4] ? "as-native" : "differs"); next } { print }' "$2"
     else
         head -n 5 "$2"
-    fi
+    fi | sed -E 's/[0-9a-fA-F]{4,8}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]/<pci>/g; s/GPU-[0-9a-fA-F-]{36}/<uuid>/g'
 }
 
 # bundle PROGRAM_ARGV STATS_DIR: an OCI bundle over the read-only host root.
@@ -223,7 +223,7 @@ done
 # cell COLUMN WORKLOAD RUN: one timed run; prints a `C` line and, for a first or failed
 # run, the program's output and statistics.
 cell() {
-    local col=$1 w=$2 i=$3 dir="$WORK/cells/$1/$2/$3" t0 t1 rc ok ioctls ns id
+    local col=$1 w=$2 i=$3 dir="$WORK/cells/$1/$2/$3" t0 t1 rc ok ioctls ns id holders
     mkdir -p "$dir"
     chmod 777 "$dir"
     local host_env=("CUDA_CACHE_DISABLE=1" "LD_LIBRARY_PATH=${LIBDIR:+$LIBDIR:}${CUDA_HOME:+$CUDA_HOME/lib64}")
@@ -239,6 +239,8 @@ cell() {
             set -- $SUDO "$RUNSC" --root "$WORK/runsc-root" --platform="${col#runsc-}" "${RUNSC_FLAGS[@]}" \
                 run --bundle "$WORK/bundle" "$id" ;;
     esac
+    # Another process holding the GPU open spares the run the adapter's initialisation.
+    holders=$(find /proc/[0-9]*/fd -lname '/dev/nvidia[0-9]*' 2>/dev/null | wc -l)
     t0=$(date +%s%N)
     timeout -k 10 120 "$@" > "$dir/out" 2>&1
     rc=$?
@@ -247,7 +249,7 @@ cell() {
     correct "$w" "$dir/out" "$rc" && ok=yes || ok=no
     ioctls=$(cat "$dir"/st.* 2>/dev/null | awk '/^nvstat/ { for (f = 1; f <= NF; f++) if ($f ~ /^ioctls=/) s += substr($f, 8) } END { print s + 0 }')
     ns=$(cat "$dir"/st.* 2>/dev/null | awk '/^nvstat/ { for (f = 1; f <= NF; f++) if ($f ~ /^ioctl_ns=/) s += substr($f, 10) } END { print s + 0 }')
-    echo "C column=$col workload=$w run=$i exit=$rc correct=$ok wall_ms=$(((t1 - t0) / 1000000)) ioctls=$ioctls ioctl_us=$((ns / 1000))"
+    echo "C column=$col workload=$w run=$i exit=$rc correct=$ok wall_ms=$(((t1 - t0) / 1000000)) ioctls=$ioctls ioctl_us=$((ns / 1000)) gpu_holders_before=$holders"
     if [ "$i" = 1 ] || [ "$ok" = no ]; then
         shown "$w" "$dir/out" | sed 's/^/    out: /'
         cat "$dir"/st.* 2>/dev/null | sed -E 's/pid=[0-9]+/pid=N/; s/^/    stat: /'
