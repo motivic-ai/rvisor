@@ -2910,125 +2910,6 @@ mod tests {
         assert!(t0.elapsed() < Duration::from_secs(1));
     }
 
-    const GRO_KEY: [u8; 32] = [0x5C; 32];
-
-    fn gro_edge(gro: bool) -> (EdgeUdpNode, UdpSocket) {
-        gso_edge(gro, false)
-    }
-
-    fn gso_edge(gro: bool, internet_gso: bool) -> (EdgeUdpNode, UdpSocket) {
-        let dir = Arc::new(InMemoryDirectory::new(1024, 64));
-        let router = EdgeRouter::new(
-            EdgeRouterConfig {
-                intra_region_key: Some(GRO_KEY),
-                tunnel_rx_gro: gro,
-                internet_tx_gso: internet_gso,
-                ..EdgeRouterConfig::default()
-            },
-            dir.clone(),
-            dir.clone(),
-            dir,
-        );
-        let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
-        configure_udp_socket_buffers(&peer, DEFAULT_UDP_SOCKET_BUF_BYTES, 0);
-        peer.set_read_timeout(Some(Duration::from_millis(200)))
-            .unwrap();
-        let lo: SocketAddr = "127.0.0.1:0".parse().unwrap();
-        let node = EdgeUdpNode::spawn(router, lo, lo, lo, Some(peer.local_addr().unwrap()))
-            .expect("spawn EdgeUdpNode");
-        (node, peer)
-    }
-
-    // One RVTN datagram whose inner UDP payload is `seq` padded to `len` bytes.
-    fn gro_frame(seq: u16, len: usize) -> Vec<u8> {
-        let hdr = TunnelHeader::data(
-            JobId::new(1, 9),
-            7,
-            PlacementEpoch(1),
-            1,
-            1,
-            TunnelFlags::NONE,
-            0,
-        );
-        let mut body = vec![0xA5; len];
-        body[..2].copy_from_slice(&seq.to_be_bytes());
-        let inner = crate::packet::build_ipv4_udp_packet(
-            Ipv4Addr::new(198, 51, 100, 9),
-            Ipv4Addr::new(203, 0, 113, 9),
-            2000,
-            4000,
-            &body,
-        );
-        let mut frame = Vec::new();
-        encode_intra_region_frame_into(&hdr, &inner, Some(&GRO_KEY), &mut frame).unwrap();
-        frame
-    }
-
-    // One UDP_SEGMENT send of `frames` laid end to end, segment size the first frame's.
-    #[cfg(target_os = "linux")]
-    fn gso_send(sock: &UdpSocket, dst: SocketAddr, frames: &[Vec<u8>]) {
-        use nix::sys::socket::{ControlMessage, MsgFlags, SockaddrStorage, sendmsg};
-        use std::os::fd::AsRawFd;
-        let seg = frames[0].len() as u16;
-        let buf = frames.concat();
-        sendmsg(
-            sock.as_raw_fd(),
-            &[io::IoSlice::new(&buf)],
-            &[ControlMessage::UdpGsoSegments(&seg)],
-            MsgFlags::empty(),
-            Some(&SockaddrStorage::from(dst)),
-        )
-        .expect("UDP_SEGMENT send");
-    }
-
-    fn gro_seqs(peer: &UdpSocket, want: usize) -> Vec<u16> {
-        gro_seqs_and_lens(peer, want)
-            .into_iter()
-            .map(|(s, _)| s)
-            .collect()
-    }
-
-    fn gro_seqs_and_lens(peer: &UdpSocket, want: usize) -> Vec<(u16, usize)> {
-        let mut buf = [0u8; 2048];
-        let mut got = Vec::new();
-        while got.len() < want {
-            let Ok(n) = peer.recv(&mut buf) else {
-                break;
-            };
-            assert!(n >= 30);
-            got.push((u16::from_be_bytes([buf[28], buf[29]]), n));
-        }
-        got
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn internet_gso_sends_every_packet_in_order_with_its_size() {
-        let (mut node, peer) = gso_edge(true, true);
-        let switch = UdpSocket::bind("127.0.0.1:0").unwrap();
-        let dst = node.tunnel_addr();
-        let mut frames: Vec<Vec<u8>> = (0..40).map(|i| gro_frame(i, 1264)).collect();
-        frames.push(gro_frame(40, 100));
-        gso_send(&switch, dst, &frames);
-        let sizes = [64usize, 64, 1264, 1264, 300, 300, 300, 10, 1264];
-        for (i, &len) in sizes.iter().enumerate() {
-            switch
-                .send_to(&gro_frame(100 + i as u16, len), dst)
-                .unwrap();
-        }
-        let mut want: Vec<(u16, usize)> = (0..41)
-            .map(|i| (i, 28 + if i == 40 { 100 } else { 1264 }))
-            .collect();
-        want.extend(
-            sizes
-                .iter()
-                .enumerate()
-                .map(|(i, &l)| (100 + i as u16, 28 + l)),
-        );
-        assert_eq!(gro_seqs_and_lens(&peer, want.len()), want);
-        node.shutdown();
-    }
-
     #[test]
     fn send_coalesced_keeps_order_and_sizes_with_and_without_gso() {
         let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -3075,56 +2956,176 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn gro_reactor_verifies_every_coalesced_segment_and_keeps_order() {
-        let (mut node, peer) = gro_edge(true);
-        assert!(node.tunnel_rx_gro_enabled());
-        let switch = UdpSocket::bind("127.0.0.1:0").unwrap();
-        let dst = node.tunnel_addr();
-
-        // 40 full segments and a short last one, in one send.
-        let mut frames: Vec<Vec<u8>> = (0..40).map(|i| gro_frame(i, 1264)).collect();
-        frames.push(gro_frame(40, 100));
-        gso_send(&switch, dst, &frames);
-        assert_eq!(gro_seqs(&peer, 41), (0..41).collect::<Vec<u16>>());
-
-        // A tampered segment in the middle of a coalesced receive: only it is dropped.
-        let mut frames: Vec<Vec<u8>> = (100..120).map(|i| gro_frame(i, 1264)).collect();
-        let mid = frames[7].len() / 2;
-        frames[7][mid] ^= 0x01;
-        gso_send(&switch, dst, &frames);
-        let want: Vec<u16> = (100..120).filter(|&s| s != 107).collect();
-        assert_eq!(gro_seqs(&peer, want.len()), want);
-
-        // Mixed sizes, sent one datagram at a time, as a switch without UDP_SEGMENT does.
-        for (i, len) in [64usize, 1264, 300, 1264, 1264, 10].into_iter().enumerate() {
-            switch
-                .send_to(&gro_frame(200 + i as u16, len), dst)
-                .unwrap();
-        }
-        assert_eq!(gro_seqs(&peer, 6), (200..206).collect::<Vec<u16>>());
-        assert!(gro_seqs(&peer, 1).is_empty(), "nothing extra delivered");
-        node.shutdown();
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn reactor_without_gro_still_takes_a_segmented_send() {
-        let (mut node, peer) = gro_edge(false);
-        assert!(!node.tunnel_rx_gro_enabled());
-        let switch = UdpSocket::bind("127.0.0.1:0").unwrap();
-        let frames: Vec<Vec<u8>> = (0..30).map(|i| gro_frame(i, 1264)).collect();
-        gso_send(&switch, node.tunnel_addr(), &frames);
-        assert_eq!(gro_seqs(&peer, 30), (0..30).collect::<Vec<u16>>());
-        node.shutdown();
-    }
-
     #[test]
     fn udp_gro_refused_is_reported_not_fatal() {
         let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let fd = std::os::fd::AsFd::as_fd(&tcp).try_clone_to_owned().unwrap();
         assert!(!enable_udp_gro(&UdpSocket::from(fd)));
+    }
+
+    #[cfg(target_os = "linux")]
+    mod udp_offload {
+        use super::*;
+
+        const GRO_KEY: [u8; 32] = [0x5C; 32];
+
+        fn gro_edge(gro: bool) -> (EdgeUdpNode, UdpSocket) {
+            gso_edge(gro, false)
+        }
+
+        fn gso_edge(gro: bool, internet_gso: bool) -> (EdgeUdpNode, UdpSocket) {
+            let dir = Arc::new(InMemoryDirectory::new(1024, 64));
+            let router = EdgeRouter::new(
+                EdgeRouterConfig {
+                    intra_region_key: Some(GRO_KEY),
+                    tunnel_rx_gro: gro,
+                    internet_tx_gso: internet_gso,
+                    ..EdgeRouterConfig::default()
+                },
+                dir.clone(),
+                dir.clone(),
+                dir,
+            );
+            let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+            configure_udp_socket_buffers(&peer, DEFAULT_UDP_SOCKET_BUF_BYTES, 0);
+            peer.set_read_timeout(Some(Duration::from_millis(200)))
+                .unwrap();
+            let lo: SocketAddr = "127.0.0.1:0".parse().unwrap();
+            let node = EdgeUdpNode::spawn(router, lo, lo, lo, Some(peer.local_addr().unwrap()))
+                .expect("spawn EdgeUdpNode");
+            (node, peer)
+        }
+
+        // One RVTN datagram whose inner UDP payload is `seq` padded to `len` bytes.
+        fn gro_frame(seq: u16, len: usize) -> Vec<u8> {
+            let hdr = TunnelHeader::data(
+                JobId::new(1, 9),
+                7,
+                PlacementEpoch(1),
+                1,
+                1,
+                TunnelFlags::NONE,
+                0,
+            );
+            let mut body = vec![0xA5; len];
+            body[..2].copy_from_slice(&seq.to_be_bytes());
+            let inner = crate::packet::build_ipv4_udp_packet(
+                Ipv4Addr::new(198, 51, 100, 9),
+                Ipv4Addr::new(203, 0, 113, 9),
+                2000,
+                4000,
+                &body,
+            );
+            let mut frame = Vec::new();
+            encode_intra_region_frame_into(&hdr, &inner, Some(&GRO_KEY), &mut frame).unwrap();
+            frame
+        }
+
+        // One UDP_SEGMENT send of `frames` laid end to end, segment size the first frame's.
+        fn gso_send(sock: &UdpSocket, dst: SocketAddr, frames: &[Vec<u8>]) {
+            use nix::sys::socket::{ControlMessage, MsgFlags, SockaddrStorage, sendmsg};
+            use std::os::fd::AsRawFd;
+            let seg = frames[0].len() as u16;
+            let buf = frames.concat();
+            sendmsg(
+                sock.as_raw_fd(),
+                &[io::IoSlice::new(&buf)],
+                &[ControlMessage::UdpGsoSegments(&seg)],
+                MsgFlags::empty(),
+                Some(&SockaddrStorage::from(dst)),
+            )
+            .expect("UDP_SEGMENT send");
+        }
+
+        fn gro_seqs(peer: &UdpSocket, want: usize) -> Vec<u16> {
+            gro_seqs_and_lens(peer, want)
+                .into_iter()
+                .map(|(s, _)| s)
+                .collect()
+        }
+
+        fn gro_seqs_and_lens(peer: &UdpSocket, want: usize) -> Vec<(u16, usize)> {
+            let mut buf = [0u8; 2048];
+            let mut got = Vec::new();
+            while got.len() < want {
+                let Ok(n) = peer.recv(&mut buf) else {
+                    break;
+                };
+                assert!(n >= 30);
+                got.push((u16::from_be_bytes([buf[28], buf[29]]), n));
+            }
+            got
+        }
+
+        #[test]
+        fn internet_gso_sends_every_packet_in_order_with_its_size() {
+            let (mut node, peer) = gso_edge(true, true);
+            let switch = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let dst = node.tunnel_addr();
+            let mut frames: Vec<Vec<u8>> = (0..40).map(|i| gro_frame(i, 1264)).collect();
+            frames.push(gro_frame(40, 100));
+            gso_send(&switch, dst, &frames);
+            let sizes = [64usize, 64, 1264, 1264, 300, 300, 300, 10, 1264];
+            for (i, &len) in sizes.iter().enumerate() {
+                switch
+                    .send_to(&gro_frame(100 + i as u16, len), dst)
+                    .unwrap();
+            }
+            let mut want: Vec<(u16, usize)> = (0..41)
+                .map(|i| (i, 28 + if i == 40 { 100 } else { 1264 }))
+                .collect();
+            want.extend(
+                sizes
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &l)| (100 + i as u16, 28 + l)),
+            );
+            assert_eq!(gro_seqs_and_lens(&peer, want.len()), want);
+            node.shutdown();
+        }
+
+        #[test]
+        fn gro_reactor_verifies_every_coalesced_segment_and_keeps_order() {
+            let (mut node, peer) = gro_edge(true);
+            assert!(node.tunnel_rx_gro_enabled());
+            let switch = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let dst = node.tunnel_addr();
+
+            // 40 full segments and a short last one, in one send.
+            let mut frames: Vec<Vec<u8>> = (0..40).map(|i| gro_frame(i, 1264)).collect();
+            frames.push(gro_frame(40, 100));
+            gso_send(&switch, dst, &frames);
+            assert_eq!(gro_seqs(&peer, 41), (0..41).collect::<Vec<u16>>());
+
+            // A tampered segment in the middle of a coalesced receive: only it is dropped.
+            let mut frames: Vec<Vec<u8>> = (100..120).map(|i| gro_frame(i, 1264)).collect();
+            let mid = frames[7].len() / 2;
+            frames[7][mid] ^= 0x01;
+            gso_send(&switch, dst, &frames);
+            let want: Vec<u16> = (100..120).filter(|&s| s != 107).collect();
+            assert_eq!(gro_seqs(&peer, want.len()), want);
+
+            // Mixed sizes, sent one datagram at a time, as a switch without UDP_SEGMENT does.
+            for (i, len) in [64usize, 1264, 300, 1264, 1264, 10].into_iter().enumerate() {
+                switch
+                    .send_to(&gro_frame(200 + i as u16, len), dst)
+                    .unwrap();
+            }
+            assert_eq!(gro_seqs(&peer, 6), (200..206).collect::<Vec<u16>>());
+            assert!(gro_seqs(&peer, 1).is_empty(), "nothing extra delivered");
+            node.shutdown();
+        }
+
+        #[test]
+        fn reactor_without_gro_still_takes_a_segmented_send() {
+            let (mut node, peer) = gro_edge(false);
+            assert!(!node.tunnel_rx_gro_enabled());
+            let switch = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let frames: Vec<Vec<u8>> = (0..30).map(|i| gro_frame(i, 1264)).collect();
+            gso_send(&switch, node.tunnel_addr(), &frames);
+            assert_eq!(gro_seqs(&peer, 30), (0..30).collect::<Vec<u16>>());
+            node.shutdown();
+        }
     }
 
     #[test]

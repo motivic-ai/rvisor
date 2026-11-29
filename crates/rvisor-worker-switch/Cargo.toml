@@ -12,8 +12,10 @@ rvisor-protocol = { workspace = true }
 ring = { workspace = true }
 rvisor-ring = { workspace = true }
 mio = { workspace = true, features = ["os-ext"] }
-nix = { workspace = true }
 socket2 = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+nix = { workspace = true }
 
 [lints]
 workspace = true
