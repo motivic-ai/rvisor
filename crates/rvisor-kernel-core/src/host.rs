@@ -15,12 +15,16 @@
 use std::cell::Cell;
 use std::sync::OnceLock;
 
-/// Opaque identifier for a host-managed memory region (private or shareable backing).
+/// Opaque identifier for a host-managed memory region (private anonymous,
+/// shareable backing, or read-only file-backed).
 ///
-/// One ID type names both private regions ([`Host::alloc_region`],
-/// [`Host::map_readonly_private`]) and shareable guest backing regions
-/// ([`Host::alloc_backing`]). Passing a private region ID to
-/// [`crate::Platform::map`] MUST fail with [`crate::PlatformError::InvalidArgument`].
+/// One ID type names private anonymous regions ([`Host::alloc_region`]),
+/// shareable guest backing regions ([`Host::alloc_backing`]), and read-only
+/// file-backed regions ([`Host::map_readonly_private`]). Passing a private
+/// anonymous region ID from [`Host::alloc_region`] to [`crate::Platform::map`]
+/// MUST fail with [`crate::PlatformError::InvalidArgument`]; shareable backing
+/// regions from [`Host::alloc_backing`] and read-only file-backed regions from
+/// [`Host::map_readonly_private`] (when mapped read-only/exec) are accepted.
 ///
 /// Plain integer data (never a table handle) so `rvisor-kernel-core` stays
 /// below `rvisor-kernel-table`.
@@ -96,7 +100,10 @@ pub trait Host: Send + Sync + 'static {
     /// via [`crate::ExtentRun`].
     fn alloc_backing(&self, len: usize) -> Result<HostRegion, HostError>;
 
-    /// Map `len` bytes at `offset` from read-only source `source_id` privately (copy-on-write).
+    /// Map `len` bytes at `offset` from read-only source `source_id` privately
+    /// (copy-on-write in the warden) while remaining backed by the registered
+    /// read-only source fd so [`crate::Platform::map`] may map it read-only/exec
+    /// into guest address spaces (rejecting writable `Platform::map` requests).
     fn map_readonly_private(
         &self,
         source_id: u64,

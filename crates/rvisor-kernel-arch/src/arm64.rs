@@ -75,6 +75,10 @@ pub mod pstate {
     pub const I_BIT: u64 = 0x0000_0080;
     pub const A_BIT: u64 = 0x0000_0100;
     pub const D_BIT: u64 = 0x0000_0200;
+    /// Speculative Store Bypass Safe (ARMv8.5-A+, live in EL0t PSTATE on Apple Silicon / Neoverse).
+    pub const SSBS_BIT: u64 = 0x0000_1000;
+    /// Software Step bit (MDSCR/PSTATE.SS, bit 21).
+    pub const SS_BIT: u64 = 0x0020_0000;
     pub const NZCV_MASK: u64 = 0xF000_0000;
     /// Architectural RES0 bits in `SPSR_EL1` for AArch64 user mode.
     pub const RES0_MASK: u64 = 0xFFFF_FFFF_0CDF_E020;
