@@ -1,0 +1,513 @@
+//! Ergonomic safe client (`PagerClient`) for communicating with `rvisor-worker-pager` over
+//! [`rvisor_ring::RingPair`].
+//!
+//! Tracks locally held blob pins so that after a pager daemon restart,
+//! [`PagerClient::reconnect_and_redeclare`] (or [`PagerClient::reconnect_endpoint_and_redeclare`])
+//! re-establishes the ring pair, negotiates the wire version, and sends `RedeclarePins` in one
+//! call.
+
+use std::collections::HashSet;
+use std::fs::File;
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use rvisor_blob::{BlobClass, BlobId, BlobMeta, ExternalPin};
+use rvisor_protocol::JobId;
+use rvisor_ring::{
+    DEFAULT_SPIN_ITERS, MemfdRegion, RingConfig, RingEndpoint, RingPair, RingPairConfig,
+};
+
+use crate::error::PagerError;
+use crate::proto::{
+    DEFAULT_PAGER_MAX_MSG_LEN, DEFAULT_PAGER_RING_CAPACITY, MIN_PAGER_PROTO_VERSION,
+    PAGER_PROTO_VERSION, PagerRequest, PagerResponse, PrefetchRange, decode_response,
+    encode_request, is_supported_proto_version,
+};
+
+/// Default per-RPC timeout on [`PagerClient`].
+const DEFAULT_CLIENT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Default [`RingPairConfig`] sized for pager IPC sessions (256 KiB rings, 128 KiB max frame).
+pub fn default_pager_ring_config() -> RingPairConfig {
+    let cfg = RingConfig::new(DEFAULT_PAGER_RING_CAPACITY, DEFAULT_PAGER_MAX_MSG_LEN)
+        .expect("default pager ring constants are valid");
+    RingPairConfig::symmetric(cfg)
+}
+
+/// Resolved byte range and read-only host cache file descriptor returned by
+/// [`PagerClient::resolve_blob`] and [`PagerClient::resolve_external`].
+#[derive(Debug)]
+pub struct ResolvedRange {
+    /// Read-only open file descriptor referring to the shared host cache file.
+    pub file: File,
+    /// Starting byte offset of the contiguous present fetch-unit span.
+    pub present_offset: u64,
+    /// Byte length of the contiguous present fetch-unit span.
+    pub present_len: u64,
+    /// Total byte length of the resolved blob or external object.
+    pub total_len: u64,
+}
+
+/// Warden-side IPC client for `rvisor-worker-pager`.
+#[derive(Debug)]
+pub struct PagerClient {
+    job_id: JobId,
+    endpoint: RingEndpoint,
+    negotiated_version: u16,
+    next_req_id: u64,
+    socket_path: Option<PathBuf>,
+    ring_cfg: RingPairConfig,
+    held_pins: HashSet<BlobId>,
+    io_timeout: Option<Duration>,
+    rx_buf: Vec<u8>,
+}
+
+impl PagerClient {
+    /// Connect to a `PagerDaemon` listening on `socket_path` using the default pager ring config.
+    pub fn connect_unix(job_id: JobId, socket_path: impl AsRef<Path>) -> Result<Self, PagerError> {
+        Self::connect_unix_with_config(job_id, socket_path, default_pager_ring_config())
+    }
+
+    /// Connect to a `PagerDaemon` listening on `socket_path` with an explicit [`RingPairConfig`].
+    pub fn connect_unix_with_config(
+        job_id: JobId,
+        socket_path: impl AsRef<Path>,
+        ring_cfg: RingPairConfig,
+    ) -> Result<Self, PagerError> {
+        let path = socket_path.as_ref().to_path_buf();
+        let stream = UnixStream::connect(&path)?;
+        let endpoint = RingPair::send_to_peer(&stream, ring_cfg)?;
+        let mut client = Self::from_endpoint_inner(job_id, endpoint, Some(path), ring_cfg)?;
+        client.perform_hello()?;
+        Ok(client)
+    }
+
+    /// Wrap an already-established [`RingEndpoint`] (e.g. from [`RingPair::create`]) and run the
+    /// version-negotiation `Hello` handshake.
+    pub fn connect_endpoint(job_id: JobId, endpoint: RingEndpoint) -> Result<Self, PagerError> {
+        let mut client =
+            Self::from_endpoint_inner(job_id, endpoint, None, default_pager_ring_config())?;
+        client.perform_hello()?;
+        Ok(client)
+    }
+
+    /// Accept an incoming pager connection on a warden-bound [`UnixListener`] (supporting jailed
+    /// wardens that bind one listening socket before entering their jail) and complete the
+    /// `RingPair` + `Hello` handshakes.
+    pub fn accept_from_unix_listener(
+        job_id: JobId,
+        listener: &UnixListener,
+    ) -> Result<Self, PagerError> {
+        let (stream, _) = listener.accept()?;
+        let endpoint = RingPair::attach_from_peer(&stream, DEFAULT_SPIN_ITERS)?;
+        let mut client =
+            Self::from_endpoint_inner(job_id, endpoint, None, default_pager_ring_config())?;
+        client.perform_hello()?;
+        Ok(client)
+    }
+
+    fn from_endpoint_inner(
+        job_id: JobId,
+        endpoint: RingEndpoint,
+        socket_path: Option<PathBuf>,
+        ring_cfg: RingPairConfig,
+    ) -> Result<Self, PagerError> {
+        Ok(Self {
+            job_id,
+            endpoint,
+            negotiated_version: PAGER_PROTO_VERSION,
+            next_req_id: 1,
+            socket_path,
+            ring_cfg,
+            held_pins: HashSet::new(),
+            io_timeout: Some(DEFAULT_CLIENT_TIMEOUT),
+            rx_buf: Vec::with_capacity(4096),
+        })
+    }
+
+    /// Override the blocking I/O timeout for ring requests and responses.
+    pub fn with_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.io_timeout = timeout;
+        self
+    }
+
+    /// Return the negotiated pager IPC wire protocol version.
+    pub const fn negotiated_version(&self) -> u16 {
+        self.negotiated_version
+    }
+
+    /// Return this client's sandbox [`JobId`].
+    pub const fn job_id(&self) -> JobId {
+        self.job_id
+    }
+
+    /// Borrow the set of [`BlobId`]s currently tracked as pinned by this client.
+    pub fn held_pins(&self) -> &HashSet<BlobId> {
+        &self.held_pins
+    }
+
+    /// Resolve and pin `[offset, offset + len)` of a content-addressed blob.
+    pub fn resolve_blob(
+        &mut self,
+        blob_id: BlobId,
+        offset: u64,
+        len: u64,
+    ) -> Result<ResolvedRange, PagerError> {
+        let req = PagerRequest::ResolveBlob {
+            blob_id,
+            offset,
+            len,
+        };
+        let (resp, fd_opt) = self.call(&req, None)?;
+        match resp {
+            PagerResponse::Resolved {
+                present_offset,
+                present_len,
+                total_len,
+            } => {
+                let fd = fd_opt.ok_or_else(|| {
+                    PagerError::Protocol("Resolved response missing cache file descriptor".into())
+                })?;
+                self.held_pins.insert(blob_id);
+                Ok(ResolvedRange {
+                    file: File::from(fd),
+                    present_offset,
+                    present_len,
+                    total_len,
+                })
+            }
+            PagerResponse::Error { code, message } => Err(PagerError::from_wire(code, message)),
+            other => Err(PagerError::Protocol(format!(
+                "unexpected response to ResolveBlob: {other:?}"
+            ))),
+        }
+    }
+
+    /// Resolve `[offset, offset + len)` of a worker-authorized external bucket object pinned by
+    /// `VersionId` or `ETag`.
+    pub fn resolve_external(
+        &mut self,
+        grant_id: u32,
+        key: impl Into<String>,
+        pin: ExternalPin,
+        offset: u64,
+        len: u64,
+    ) -> Result<ResolvedRange, PagerError> {
+        let req = PagerRequest::ResolveExternal {
+            grant_id,
+            key: key.into(),
+            pin,
+            offset,
+            len,
+        };
+        let (resp, fd_opt) = self.call(&req, None)?;
+        match resp {
+            PagerResponse::Resolved {
+                present_offset,
+                present_len,
+                total_len,
+            } => {
+                let fd = fd_opt.ok_or_else(|| {
+                    PagerError::Protocol(
+                        "ResolveExternal response missing cache file descriptor".into(),
+                    )
+                })?;
+                Ok(ResolvedRange {
+                    file: File::from(fd),
+                    present_offset,
+                    present_len,
+                    total_len,
+                })
+            }
+            PagerResponse::Error { code, message } => Err(PagerError::from_wire(code, message)),
+            other => Err(PagerError::Protocol(format!(
+                "unexpected response to ResolveExternal: {other:?}"
+            ))),
+        }
+    }
+
+    /// Unpin `blob_id` for this sandbox.
+    pub fn unpin_blob(&mut self, blob_id: BlobId) -> Result<(), PagerError> {
+        let req = PagerRequest::UnpinBlob { blob_id };
+        let (resp, _) = self.call(&req, None)?;
+        match resp {
+            PagerResponse::Ok => {
+                self.held_pins.remove(&blob_id);
+                Ok(())
+            }
+            PagerResponse::Error { code, message } => Err(PagerError::from_wire(code, message)),
+            other => Err(PagerError::Protocol(format!(
+                "unexpected response to UnpinBlob: {other:?}"
+            ))),
+        }
+    }
+
+    /// Explicitly re-declare the full set of pinned blobs held by this sandbox (used after pager
+    /// daemon restarts).
+    pub fn redeclare_pins(&mut self, blobs: &[BlobId]) -> Result<(), PagerError> {
+        let req = PagerRequest::RedeclarePins {
+            blobs: blobs.to_vec(),
+        };
+        let (resp, _) = self.call(&req, None)?;
+        match resp {
+            PagerResponse::Ok => {
+                self.held_pins.clear();
+                self.held_pins.extend(blobs.iter().copied());
+                Ok(())
+            }
+            PagerResponse::Error { code, message } => Err(PagerError::from_wire(code, message)),
+            other => Err(PagerError::Protocol(format!(
+                "unexpected response to RedeclarePins: {other:?}"
+            ))),
+        }
+    }
+
+    /// Request asynchronous background prefetch of `targets` into the pager cache.
+    pub fn prefetch(&mut self, targets: &[PrefetchRange]) -> Result<(), PagerError> {
+        let req = PagerRequest::Prefetch {
+            targets: targets.to_vec(),
+        };
+        let (resp, _) = self.call(&req, None)?;
+        match resp {
+            PagerResponse::Ok => Ok(()),
+            PagerResponse::Error { code, message } => Err(PagerError::from_wire(code, message)),
+            other => Err(PagerError::Protocol(format!(
+                "unexpected response to Prefetch: {other:?}"
+            ))),
+        }
+    }
+
+    /// Upload `[offset, offset + len)` from `memfd` via `SCM_RIGHTS`.
+    ///
+    /// The pager takes a private kernel copy via `pread(2)` before hashing and uploading, and
+    /// returns `(BlobId, BlobMeta)` only once durable storage succeeds.
+    pub fn put_memfd(
+        &mut self,
+        class: BlobClass,
+        memfd: &MemfdRegion,
+        offset: u64,
+        len: u64,
+    ) -> Result<(BlobId, BlobMeta), PagerError> {
+        self.put_fd(class, memfd.as_fd(), offset, len)
+    }
+
+    /// Upload `[offset, offset + len)` from a raw borrowed file descriptor via `SCM_RIGHTS`.
+    pub fn put_fd(
+        &mut self,
+        class: BlobClass,
+        fd: BorrowedFd<'_>,
+        offset: u64,
+        len: u64,
+    ) -> Result<(BlobId, BlobMeta), PagerError> {
+        let req = PagerRequest::PutMemfd { class, offset, len };
+        let (resp, _) = self.call(&req, Some(fd))?;
+        match resp {
+            PagerResponse::PutComplete { blob_id, meta } => Ok((blob_id, meta)),
+            PagerResponse::Error { code, message } => Err(PagerError::from_wire(code, message)),
+            other => Err(PagerError::Protocol(format!(
+                "unexpected response to PutMemfd: {other:?}"
+            ))),
+        }
+    }
+
+    /// Serve `memfd` (`0..total_len`) as an uncached live-migration peer transfer under
+    /// `transfer_key`.
+    pub fn peer_serve(
+        &mut self,
+        transfer_key: impl Into<String>,
+        memfd: &MemfdRegion,
+        total_len: u64,
+    ) -> Result<(), PagerError> {
+        let req = PagerRequest::PeerServe {
+            transfer_key: transfer_key.into(),
+            total_len,
+        };
+        let (resp, _) = self.call(&req, Some(memfd.as_fd()))?;
+        match resp {
+            PagerResponse::Ok => Ok(()),
+            PagerResponse::Error { code, message } => Err(PagerError::from_wire(code, message)),
+            other => Err(PagerError::Protocol(format!(
+                "unexpected response to PeerServe: {other:?}"
+            ))),
+        }
+    }
+
+    /// Pull `len` bytes from peer transfer `transfer_key` at `src_offset` directly into
+    /// `dst_memfd` at `dst_offset` (uncached).
+    pub fn peer_pull(
+        &mut self,
+        transfer_key: impl Into<String>,
+        src_offset: u64,
+        dst_memfd: &MemfdRegion,
+        dst_offset: u64,
+        len: u64,
+    ) -> Result<(), PagerError> {
+        let req = PagerRequest::PeerPull {
+            transfer_key: transfer_key.into(),
+            src_offset,
+            dst_offset,
+            len,
+        };
+        let (resp, _) = self.call(&req, Some(dst_memfd.as_fd()))?;
+        match resp {
+            PagerResponse::Ok => Ok(()),
+            PagerResponse::Error { code, message } => Err(PagerError::from_wire(code, message)),
+            other => Err(PagerError::Protocol(format!(
+                "unexpected response to PeerPull: {other:?}"
+            ))),
+        }
+    }
+
+    /// Release a previously served live-migration peer transfer.
+    pub fn peer_release(&mut self, transfer_key: impl Into<String>) -> Result<(), PagerError> {
+        let req = PagerRequest::PeerRelease {
+            transfer_key: transfer_key.into(),
+        };
+        let (resp, _) = self.call(&req, None)?;
+        match resp {
+            PagerResponse::Ok => Ok(()),
+            PagerResponse::Error { code, message } => Err(PagerError::from_wire(code, message)),
+            other => Err(PagerError::Protocol(format!(
+                "unexpected response to PeerRelease: {other:?}"
+            ))),
+        }
+    }
+
+    /// Send a shared-volume RPC payload through the worker-authenticated volume relay (M9 V8).
+    pub fn volume_relay_call(
+        &mut self,
+        volume_id: u64,
+        seq: u64,
+        payload: &[u8],
+    ) -> Result<Vec<u8>, PagerError> {
+        let req = PagerRequest::VolumeRelay {
+            volume_id,
+            seq,
+            payload: payload.to_vec(),
+        };
+        let (resp, _) = self.call(&req, None)?;
+        match resp {
+            PagerResponse::VolumeRelayReply { payload } => Ok(payload),
+            PagerResponse::Error { code, message } => Err(PagerError::from_wire(code, message)),
+            other => Err(PagerError::Protocol(format!(
+                "unexpected response to VolumeRelay: {other:?}"
+            ))),
+        }
+    }
+
+    /// Reconnect to the restarted pager daemon on the previously connected Unix socket path,
+    /// negotiate protocol version, and immediately re-declare all locally held pins.
+    pub fn reconnect_and_redeclare(&mut self) -> Result<(), PagerError> {
+        let path = self.socket_path.clone().ok_or_else(|| {
+            PagerError::InvalidConfig(
+                "client was not connected via Unix socket; use reconnect_endpoint_and_redeclare"
+                    .into(),
+            )
+        })?;
+        let stream = UnixStream::connect(&path)?;
+        let new_endpoint = RingPair::send_to_peer(&stream, self.ring_cfg)?;
+        self.reconnect_endpoint_and_redeclare(new_endpoint)
+    }
+
+    /// Replace the underlying [`RingEndpoint`] (after a pager restart), run `Hello`, and
+    /// immediately send `RedeclarePins` for all locally held pins.
+    pub fn reconnect_endpoint_and_redeclare(
+        &mut self,
+        new_endpoint: RingEndpoint,
+    ) -> Result<(), PagerError> {
+        self.endpoint.close();
+        self.endpoint = new_endpoint;
+        self.negotiated_version = PAGER_PROTO_VERSION;
+        self.perform_hello()?;
+        let pins: Vec<BlobId> = self.held_pins.iter().copied().collect();
+        self.redeclare_pins(&pins)?;
+        Ok(())
+    }
+
+    /// Close the underlying shared-memory rings cleanly.
+    pub fn close(&mut self) {
+        self.endpoint.close();
+    }
+
+    fn perform_hello(&mut self) -> Result<(), PagerError> {
+        let req = PagerRequest::Hello {
+            min_version: MIN_PAGER_PROTO_VERSION,
+            max_version: PAGER_PROTO_VERSION,
+            job_id: self.job_id,
+        };
+        let (resp, _) = self.call(&req, None)?;
+        match resp {
+            PagerResponse::HelloAck { negotiated_version } => {
+                if !is_supported_proto_version(negotiated_version) {
+                    return Err(PagerError::UnsupportedVersion {
+                        found: negotiated_version,
+                        min: MIN_PAGER_PROTO_VERSION,
+                        max: PAGER_PROTO_VERSION,
+                    });
+                }
+                self.negotiated_version = negotiated_version;
+                Ok(())
+            }
+            PagerResponse::Error { code, message } => Err(PagerError::from_wire(code, message)),
+            other => Err(PagerError::Protocol(format!(
+                "unexpected response to Hello: {other:?}"
+            ))),
+        }
+    }
+
+    fn call(
+        &mut self,
+        req: &PagerRequest,
+        send_fd: Option<BorrowedFd<'_>>,
+    ) -> Result<(PagerResponse, Option<OwnedFd>), PagerError> {
+        let expected_send_fds = req.expected_fd_count();
+        if (expected_send_fds == 1) != send_fd.is_some() {
+            return Err(PagerError::InvalidRequest(
+                "request file descriptor presence does not match message type".into(),
+            ));
+        }
+
+        let req_id = self.next_req_id;
+        self.next_req_id = self.next_req_id.wrapping_add(1).max(1);
+
+        let encoded = encode_request(self.negotiated_version, req_id, req)?;
+        if let Some(fd) = send_fd {
+            self.endpoint.send_all_fds(&req_id.to_le_bytes(), &[fd])?;
+        }
+        self.endpoint.send_blocking(&encoded, self.io_timeout)?;
+
+        self.rx_buf.clear();
+        let _ = self
+            .endpoint
+            .recv_blocking(&mut self.rx_buf, self.io_timeout)?;
+        let frame = decode_response(&self.rx_buf)?;
+        if frame.req_id != req_id {
+            return Err(PagerError::Protocol(format!(
+                "mismatched response req_id: expected {req_id}, got {}",
+                frame.req_id
+            )));
+        }
+
+        let recv_fd = if frame.response.expected_fd_count() > 0 {
+            let (tag, mut fds) = self.endpoint.recv_all_fds(8, 1)?;
+            if tag.as_slice() != req_id.to_le_bytes() {
+                return Err(PagerError::Protocol(
+                    "SCM_RIGHTS response correlation tag does not match req_id".into(),
+                ));
+            }
+            if fds.len() != 1 {
+                return Err(PagerError::Protocol(format!(
+                    "expected 1 SCM_RIGHTS fd, received {}",
+                    fds.len()
+                )));
+            }
+            fds.pop()
+        } else {
+            None
+        };
+
+        Ok((frame.response, recv_fd))
+    }
+}
