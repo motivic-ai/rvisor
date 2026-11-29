@@ -13,6 +13,7 @@
 
 pub mod filter;
 mod log_handle;
+pub mod membership_bridge;
 pub mod plugin;
 pub mod reservations;
 mod scheduler;
@@ -25,6 +26,11 @@ pub use filter::{
     MIN_X86_64_USER_VA_BITS, PlacementCandidate, REQUIRED_PAGE_SIZE_BYTES, StageContext, StageSpec,
     check_host_guardrails, classify_affinity, compute_placement_score, deterministic_tie_breaker,
     filter_candidate, resolve_sticky_target, run_builtin_stages, select_worker,
+};
+pub use membership_bridge::{
+    MembershipBridgeConfig, MembershipBridgeHandle, MembershipBridgeStats, MembershipSource,
+    MembershipWorkerBridge, MembershipWorkerSink, SnapshotReconcileSummary,
+    membership_locality_to_worker_locality,
 };
 pub use plugin::{
     BatchDecisionTrace, BatchMemoryLayout, BatchPlacementRequest, BatchPlacementResult,
