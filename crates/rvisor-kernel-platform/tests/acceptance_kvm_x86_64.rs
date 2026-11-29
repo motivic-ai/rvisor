@@ -1096,29 +1096,37 @@ fn writer_progress(seq: usize, period: Duration, shootdown: bool) -> Progress {
     }
 }
 
-/// Kicks, and TLB shootdowns, 100 us apart (more often than the kernel kicks today) leave
-/// a guest loop advancing when `run` resumes it after each `Exit::Kicked`. Windows without
-/// progress come from the host descheduling the vCPU thread; a starved vCPU has none.
+/// Kicks, and TLB shootdowns, at least 100 us apart (more often than the kernel kicks today)
+/// leave a guest loop advancing when `run` resumes it after each `Exit::Kicked`. Windows
+/// without progress come from the host descheduling the vCPU thread; a starved vCPU has none.
 #[test]
 fn kvm_x86_64_kicks_and_shootdowns_100us_apart_leave_a_guest_loop_advancing() {
     if try_kvm().is_none() {
         return;
     }
-    for seq in [0, 1] {
-        for shootdown in [false, true] {
-            let p = writer_progress(seq, Duration::from_micros(100), shootdown);
-            let case = format!("sync_regs={} shootdown={shootdown}", seq == 0);
-            println!(
-                "{case}: advanced in {} of {PROGRESS_WINDOWS} windows, {} events, {} kicked returns",
-                p.advanced, p.events, p.kicked
-            );
-            assert!(
-                p.advanced * 2 >= PROGRESS_WINDOWS,
-                "{case}: guest advanced in only {} of {PROGRESS_WINDOWS} 25 ms windows",
-                p.advanced
-            );
+    run_bounded(Duration::from_secs(60), |step| {
+        for seq in [0, 1] {
+            for shootdown in [false, true] {
+                let case = format!("sync_regs={} shootdown={shootdown}", seq == 0);
+                step(case.clone());
+                let p = writer_progress(seq, Duration::from_micros(100), shootdown);
+                println!(
+                    "{case}: advanced in {} of {PROGRESS_WINDOWS} windows, {} events, {} kicked \
+                     returns",
+                    p.advanced, p.events, p.kicked
+                );
+                assert!(
+                    p.advanced * 2 >= PROGRESS_WINDOWS,
+                    "{case}: guest advanced in only {} of {PROGRESS_WINDOWS} 25 ms windows",
+                    p.advanced
+                );
+                assert!(
+                    shootdown || p.kicked > 0,
+                    "{case}: no kick made `run` return"
+                );
+            }
         }
-    }
+    });
 }
 
 #[test]
