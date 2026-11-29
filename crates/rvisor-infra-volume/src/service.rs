@@ -1,0 +1,4441 @@
+//! Per-volume replicated metadata state machine (`V1`, `V3`, `V4`, `V5`, `V6`).
+//!
+//! All state mutations pass through [`VolumeLog`] before updating in-memory state so restarts
+//! and leader failovers replay deterministically. Copy-on-write [`VolumeTreeNode`](rvisor_blob::IndexKind::VolumeTreeNode)
+//! index blobs keep live volumes and snapshots discoverable as garbage-collection roots from
+//! envelopes alone.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+use rvisor_blob::{BlobSlice, BlobStore, DEFAULT_BLOB_CAP};
+use rvisor_protocol::{BlobId, JobId, LeaderTerm, PlacementEpoch, WireError};
+
+use crate::bucket::ExternalObjectStore;
+use crate::clock::{Clock, SystemClock};
+use crate::error::{QuotaKind, VolumeError};
+use crate::log::VolumeLog;
+use crate::proto::{
+    BinReader, BinWriter, ByteRangeLock, DirBatchOp, DirEntry, DirLeaseEpoch, EXTENT_ALIGN, Extent,
+    ExtentBacking, ExtentDelta, ExternalExtentRef, FileKind, HeldLease, ImportedBucketObject,
+    InodeAttr, InodeId, LeaseEpoch, LeaseMode, LockKind, LockResult, ROOT_INODE, RecallNotice,
+    RecallReason, SessionId, SnapshotId, VolumeConfig, VolumeGcRoots, VolumeId, VolumeRequest,
+    VolumeRequestEnvelope, VolumeResponse, decode_extent_backing, decode_extent_delta,
+    decode_held_lease, decode_request, decode_volume_config, encode_extent_backing,
+    encode_extent_delta, encode_held_lease, encode_request, encode_volume_config,
+};
+use crate::tree::{CowVolumeTree, TreeInode, VolumeTreeSnapshot, shard_for_inode};
+
+const LOG_CMD_VERSION: u16 = 1;
+const DEFAULT_FLUSH_THRESHOLD_OPS: u32 = 64;
+
+/// Tunable policy parameters for [`VolumeService`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VolumeServiceConfig {
+    /// Silence deadline in milliseconds before a non-responsive lease holder is revoked.
+    pub recall_silence_ms: u64,
+    /// Grace extension applied to all active lease and recall timers after a leader change.
+    pub leader_grace_ms: u64,
+    /// Maximum operations allowed in a single [`VolumeRequest::PublishDirBatch`].
+    pub max_dir_batch_ops: usize,
+    /// Maximum cached applied-sequence replies retained per active session.
+    pub max_session_dedup_entries: usize,
+}
+
+impl Default for VolumeServiceConfig {
+    fn default() -> Self {
+        Self {
+            recall_silence_ms: 5_000,
+            leader_grace_ms: 10_000,
+            max_dir_batch_ops: 1024,
+            max_session_dedup_entries: 1024,
+        }
+    }
+}
+
+/// Persisted snapshot metadata retained inside a volume.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SnapshotRecord {
+    pub snapshot_id: SnapshotId,
+    pub root_blob: BlobId,
+    pub log_index: u64,
+    pub created_unix_ms: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct RecallState {
+    issued_at_ms: u64,
+    silence_deadline_ms: u64,
+    last_bytes_remaining: Option<u64>,
+    reason: RecallReason,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct FileLeaseState {
+    job_id: JobId,
+    mode: LeaseMode,
+    epoch: LeaseEpoch,
+    recall: Option<RecallState>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct DirLeaseState {
+    dir_inode: InodeId,
+    job_id: JobId,
+    epoch: DirLeaseEpoch,
+    ino_start: InodeId,
+    ino_count: u32,
+    used_inodes: BTreeSet<InodeId>,
+    nested_dirs: BTreeSet<InodeId>,
+    granted_at_ms: u64,
+    recall: Option<RecallState>,
+}
+
+/// Inclusive byte interval `[lo, hi]` held under a `Shared` or `Exclusive` advisory lock.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+struct LockedInterval {
+    kind: LockKind,
+    lo: u64,
+    hi: u64,
+}
+
+#[derive(Clone, Debug)]
+struct SessionState {
+    session_id: SessionId,
+    placement_epoch: PlacementEpoch,
+    applied_seqs: BTreeMap<u64, VolumeResponse>,
+}
+
+#[derive(Clone, Debug)]
+struct VolumeState {
+    config: VolumeConfig,
+    next_inode: InodeId,
+    next_lease_epoch: LeaseEpoch,
+    next_snapshot_id: SnapshotId,
+    inodes: BTreeMap<InodeId, TreeInode>,
+    used_bytes: u64,
+    used_inodes: u64,
+    cow_tree: CowVolumeTree,
+    dirty_shards: BTreeSet<u64>,
+    dirty_ops: u32,
+    unflushed_tail_blobs: BTreeSet<BlobId>,
+    snapshots: Vec<SnapshotRecord>,
+    file_leases: BTreeMap<InodeId, BTreeMap<JobId, FileLeaseState>>,
+    dir_leases: BTreeMap<InodeId, DirLeaseState>,
+    dir_lease_owner_by_inode: BTreeMap<InodeId, InodeId>,
+    locks: BTreeMap<InodeId, BTreeMap<(JobId, u64), Vec<LockedInterval>>>,
+    quiescing: bool,
+}
+
+impl VolumeState {
+    fn new(config: VolumeConfig, created_unix_ms: u64, cow_tree: CowVolumeTree) -> Self {
+        let (root_uid, root_gid) = config.ownership.map_to_canonical(0, 0).unwrap_or((0, 0));
+        let root_node = TreeInode {
+            attr: InodeAttr {
+                inode: ROOT_INODE,
+                parent: ROOT_INODE,
+                kind: FileKind::Directory,
+                mode: 0o755,
+                uid: root_uid,
+                gid: root_gid,
+                size: 0,
+                mtime_unix_ms: created_unix_ms,
+                atime_unix_ms: created_unix_ms,
+                nlink: 2,
+            },
+            entries: BTreeMap::new(),
+            extents: BTreeMap::new(),
+        };
+        let mut inodes = BTreeMap::new();
+        inodes.insert(ROOT_INODE, root_node);
+        Self {
+            config,
+            next_inode: ROOT_INODE + 1,
+            next_lease_epoch: 1,
+            next_snapshot_id: 1,
+            inodes,
+            used_bytes: 0,
+            used_inodes: 1,
+            cow_tree,
+            dirty_shards: BTreeSet::new(),
+            dirty_ops: 0,
+            unflushed_tail_blobs: BTreeSet::new(),
+            snapshots: Vec::new(),
+            file_leases: BTreeMap::new(),
+            dir_leases: BTreeMap::new(),
+            dir_lease_owner_by_inode: BTreeMap::new(),
+            locks: BTreeMap::new(),
+            quiescing: false,
+        }
+    }
+
+    fn flush_threshold(&self) -> u32 {
+        if self.config.flush_threshold_ops == 0 {
+            DEFAULT_FLUSH_THRESHOLD_OPS
+        } else {
+            self.config.flush_threshold_ops
+        }
+    }
+
+    fn alloc_inode(&mut self) -> InodeId {
+        let id = self.next_inode;
+        self.next_inode = self.next_inode.saturating_add(1);
+        id
+    }
+
+    fn alloc_lease_epoch(&mut self) -> LeaseEpoch {
+        let ep = self.next_lease_epoch;
+        self.next_lease_epoch = self.next_lease_epoch.saturating_add(1);
+        ep
+    }
+
+    fn mark_dirty_inode(&mut self, inode: InodeId) {
+        self.dirty_shards.insert(shard_for_inode(inode));
+        self.dirty_ops = self.dirty_ops.saturating_add(1);
+    }
+
+    fn record_backing_blobs(&mut self, backing: &ExtentBacking) {
+        if let ExtentBacking::Blob(slice) = backing {
+            self.unflushed_tail_blobs.insert(slice.blob_id);
+        }
+    }
+
+    fn has_active_leases(&self) -> bool {
+        !self.dir_leases.is_empty() || self.file_leases.values().any(|m| !m.is_empty())
+    }
+
+    fn active_lease_holders(&self) -> Vec<JobId> {
+        let mut holders = BTreeSet::new();
+        for leases in self.file_leases.values() {
+            for &job_id in leases.keys() {
+                holders.insert(job_id);
+            }
+        }
+        for dl in self.dir_leases.values() {
+            holders.insert(dl.job_id);
+        }
+        holders.into_iter().collect()
+    }
+
+    fn check_inode_quota(&self, additional: u64) -> Result<(), VolumeError> {
+        if self.config.max_inodes == 0 {
+            return Ok(());
+        }
+        let next = self.used_inodes.saturating_add(additional);
+        if next > self.config.max_inodes {
+            return Err(VolumeError::QuotaExceeded {
+                kind: QuotaKind::Inodes,
+                used: next,
+                limit: self.config.max_inodes,
+            });
+        }
+        Ok(())
+    }
+
+    fn check_byte_quota(&self, additional: u64) -> Result<(), VolumeError> {
+        if self.config.max_bytes == 0 {
+            return Ok(());
+        }
+        let next = self.used_bytes.saturating_add(additional);
+        if next > self.config.max_bytes {
+            return Err(VolumeError::QuotaExceeded {
+                kind: QuotaKind::Bytes,
+                used: next,
+                limit: self.config.max_bytes,
+            });
+        }
+        Ok(())
+    }
+
+    fn remove_dir_lease(&mut self, dir_inode: InodeId) {
+        if let Some(dl) = self.dir_leases.remove(&dir_inode) {
+            self.dir_lease_owner_by_inode.remove(&dl.dir_inode);
+            for nested in dl.nested_dirs {
+                self.dir_lease_owner_by_inode.remove(&nested);
+            }
+        }
+    }
+
+    fn conflicting_dir_lease(&self, dir_inode: InodeId, caller: JobId) -> Option<(InodeId, JobId)> {
+        let &root_dir = self.dir_lease_owner_by_inode.get(&dir_inode)?;
+        let dl = self.dir_leases.get(&root_dir)?;
+        if dl.job_id != caller {
+            Some((root_dir, dl.job_id))
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Default)]
+struct ServiceState {
+    last_applied_index: u64,
+    next_session_id: SessionId,
+    volumes: BTreeMap<VolumeId, VolumeState>,
+    active_sessions: BTreeMap<(VolumeId, JobId), SessionState>,
+    session_to_key: BTreeMap<SessionId, (VolumeId, JobId)>,
+    fenced_sessions: BTreeSet<SessionId>,
+    pauses: BTreeMap<JobId, u64>,
+    leader_grace_until_ms: u64,
+    recall_queues: BTreeMap<(VolumeId, JobId), Vec<RecallNotice>>,
+}
+
+impl ServiceState {
+    fn new() -> Self {
+        Self {
+            next_session_id: 1,
+            ..Self::default()
+        }
+    }
+
+    fn push_recall(&mut self, volume_id: VolumeId, target_job: JobId, notice: RecallNotice) {
+        let queue = self
+            .recall_queues
+            .entry((volume_id, target_job))
+            .or_default();
+        if !queue.contains(&notice) {
+            queue.push(notice);
+        }
+    }
+
+    fn resolve_session(&self, session_id: SessionId) -> Result<(VolumeId, JobId), VolumeError> {
+        if self.fenced_sessions.contains(&session_id) {
+            return Err(VolumeError::StaleSession(session_id));
+        }
+        self.session_to_key
+            .get(&session_id)
+            .copied()
+            .ok_or(VolumeError::StaleSession(session_id))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic WAL LogCommand representation
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+struct ResolvedImportFile {
+    rel_path: Vec<String>,
+    size: u64,
+    mtime_unix_ms: u64,
+    extents: Vec<ExtentDelta>,
+}
+
+#[derive(Clone, Debug)]
+struct MaterializedLiveExtent {
+    volume_id: VolumeId,
+    inode: InodeId,
+    file_offset: u64,
+    new_backing: ExtentBacking,
+}
+
+#[derive(Clone, Debug)]
+enum LogCommand {
+    CreateVolume {
+        volume_id: VolumeId,
+        config: VolumeConfig,
+        initial_root_blob: BlobId,
+        created_unix_ms: u64,
+    },
+    OpenSession {
+        volume_id: VolumeId,
+        job_id: JobId,
+        placement_epoch: PlacementEpoch,
+        held_leases: Vec<HeldLease>,
+    },
+    SessionOp {
+        session_id: SessionId,
+        seq: u64,
+        now_unix_ms: u64,
+        request: VolumeRequest,
+    },
+    AnnouncePause {
+        job_id: JobId,
+        until_unix_ms: u64,
+    },
+    IssueFileRecall {
+        volume_id: VolumeId,
+        inode: InodeId,
+        targets: Vec<JobId>,
+        reason: RecallReason,
+        issued_at_ms: u64,
+        silence_deadline_ms: u64,
+    },
+    IssueDirRecall {
+        volume_id: VolumeId,
+        dir_inode: InodeId,
+        reason: RecallReason,
+        issued_at_ms: u64,
+        silence_deadline_ms: u64,
+    },
+    StartQuiesce {
+        volume_id: VolumeId,
+        issued_at_ms: u64,
+        silence_deadline_ms: u64,
+    },
+    CommitSnapshot {
+        volume_id: VolumeId,
+        snapshot_id: SnapshotId,
+        root_blob: BlobId,
+        log_index: u64,
+        created_unix_ms: u64,
+    },
+    RootFlushed {
+        volume_id: VolumeId,
+        root_blob: BlobId,
+        log_index: u64,
+    },
+    RevokeFileLease {
+        volume_id: VolumeId,
+        inode: InodeId,
+        job_id: JobId,
+        epoch: LeaseEpoch,
+    },
+    RevokeDirLease {
+        volume_id: VolumeId,
+        dir_inode: InodeId,
+        epoch: DirLeaseEpoch,
+    },
+    LeaderChange {
+        new_term: LeaderTerm,
+        grace_until_ms: u64,
+    },
+    ApplyImport {
+        volume_id: VolumeId,
+        target_dir: InodeId,
+        now_unix_ms: u64,
+        files: Vec<ResolvedImportFile>,
+    },
+    ExportMaterialized {
+        rewritten_snapshots: Vec<(VolumeId, SnapshotId, BlobId)>,
+        materialized_extents: Vec<MaterializedLiveExtent>,
+    },
+}
+
+impl LogCommand {
+    fn encode(&self) -> Result<Vec<u8>, VolumeError> {
+        let mut w = BinWriter::new();
+        w.put_u16(LOG_CMD_VERSION);
+        match self {
+            Self::CreateVolume {
+                volume_id,
+                config,
+                initial_root_blob,
+                created_unix_ms,
+            } => {
+                w.put_u8(1);
+                w.put_u64(*volume_id);
+                encode_volume_config(&mut w, config);
+                w.put_blob_id(initial_root_blob);
+                w.put_u64(*created_unix_ms);
+            }
+            Self::OpenSession {
+                volume_id,
+                job_id,
+                placement_epoch,
+                held_leases,
+            } => {
+                w.put_u8(2);
+                w.put_u64(*volume_id);
+                w.put_job_id(*job_id);
+                w.put_u64(placement_epoch.0);
+                w.put_len(held_leases.len())?;
+                for l in held_leases {
+                    encode_held_lease(&mut w, l);
+                }
+            }
+            Self::SessionOp {
+                session_id,
+                seq,
+                now_unix_ms,
+                request,
+            } => {
+                w.put_u8(3);
+                w.put_u64(*session_id);
+                w.put_u64(*seq);
+                w.put_u64(*now_unix_ms);
+                encode_request(&mut w, request)?;
+            }
+            Self::AnnouncePause {
+                job_id,
+                until_unix_ms,
+            } => {
+                w.put_u8(4);
+                w.put_job_id(*job_id);
+                w.put_u64(*until_unix_ms);
+            }
+            Self::IssueFileRecall {
+                volume_id,
+                inode,
+                targets,
+                reason,
+                issued_at_ms,
+                silence_deadline_ms,
+            } => {
+                w.put_u8(5);
+                w.put_u64(*volume_id);
+                w.put_u64(*inode);
+                w.put_len(targets.len())?;
+                for &j in targets {
+                    w.put_job_id(j);
+                }
+                w.put_u8(*reason as u8);
+                w.put_u64(*issued_at_ms);
+                w.put_u64(*silence_deadline_ms);
+            }
+            Self::IssueDirRecall {
+                volume_id,
+                dir_inode,
+                reason,
+                issued_at_ms,
+                silence_deadline_ms,
+            } => {
+                w.put_u8(6);
+                w.put_u64(*volume_id);
+                w.put_u64(*dir_inode);
+                w.put_u8(*reason as u8);
+                w.put_u64(*issued_at_ms);
+                w.put_u64(*silence_deadline_ms);
+            }
+            Self::StartQuiesce {
+                volume_id,
+                issued_at_ms,
+                silence_deadline_ms,
+            } => {
+                w.put_u8(7);
+                w.put_u64(*volume_id);
+                w.put_u64(*issued_at_ms);
+                w.put_u64(*silence_deadline_ms);
+            }
+            Self::CommitSnapshot {
+                volume_id,
+                snapshot_id,
+                root_blob,
+                log_index,
+                created_unix_ms,
+            } => {
+                w.put_u8(8);
+                w.put_u64(*volume_id);
+                w.put_u64(*snapshot_id);
+                w.put_blob_id(root_blob);
+                w.put_u64(*log_index);
+                w.put_u64(*created_unix_ms);
+            }
+            Self::RootFlushed {
+                volume_id,
+                root_blob,
+                log_index,
+            } => {
+                w.put_u8(9);
+                w.put_u64(*volume_id);
+                w.put_blob_id(root_blob);
+                w.put_u64(*log_index);
+            }
+            Self::RevokeFileLease {
+                volume_id,
+                inode,
+                job_id,
+                epoch,
+            } => {
+                w.put_u8(10);
+                w.put_u64(*volume_id);
+                w.put_u64(*inode);
+                w.put_job_id(*job_id);
+                w.put_u64(*epoch);
+            }
+            Self::RevokeDirLease {
+                volume_id,
+                dir_inode,
+                epoch,
+            } => {
+                w.put_u8(11);
+                w.put_u64(*volume_id);
+                w.put_u64(*dir_inode);
+                w.put_u64(*epoch);
+            }
+            Self::LeaderChange {
+                new_term,
+                grace_until_ms,
+            } => {
+                w.put_u8(12);
+                w.put_u64(new_term.0);
+                w.put_u64(*grace_until_ms);
+            }
+            Self::ApplyImport {
+                volume_id,
+                target_dir,
+                now_unix_ms,
+                files,
+            } => {
+                w.put_u8(13);
+                w.put_u64(*volume_id);
+                w.put_u64(*target_dir);
+                w.put_u64(*now_unix_ms);
+                w.put_len(files.len())?;
+                for f in files {
+                    w.put_len(f.rel_path.len())?;
+                    for seg in &f.rel_path {
+                        w.put_str(seg)?;
+                    }
+                    w.put_u64(f.size);
+                    w.put_u64(f.mtime_unix_ms);
+                    w.put_len(f.extents.len())?;
+                    for d in &f.extents {
+                        encode_extent_delta(&mut w, d)?;
+                    }
+                }
+            }
+            Self::ExportMaterialized {
+                rewritten_snapshots,
+                materialized_extents,
+            } => {
+                w.put_u8(14);
+                w.put_len(rewritten_snapshots.len())?;
+                for &(vid, sid, blob) in rewritten_snapshots {
+                    w.put_u64(vid);
+                    w.put_u64(sid);
+                    w.put_blob_id(&blob);
+                }
+                w.put_len(materialized_extents.len())?;
+                for m in materialized_extents {
+                    w.put_u64(m.volume_id);
+                    w.put_u64(m.inode);
+                    w.put_u64(m.file_offset);
+                    encode_extent_backing(&mut w, &m.new_backing)?;
+                }
+            }
+        }
+        Ok(w.into_vec())
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self, VolumeError> {
+        let mut r = BinReader::new(bytes);
+        let version = r.get_u16()?;
+        if version != LOG_CMD_VERSION {
+            return Err(VolumeError::Wire(WireError::UnsupportedVersion(version)));
+        }
+        let cmd = match r.get_u8()? {
+            1 => Self::CreateVolume {
+                volume_id: r.get_u64()?,
+                config: decode_volume_config(&mut r)?,
+                initial_root_blob: r.get_blob_id()?,
+                created_unix_ms: r.get_u64()?,
+            },
+            2 => {
+                let volume_id = r.get_u64()?;
+                let job_id = r.get_job_id()?;
+                let placement_epoch = PlacementEpoch(r.get_u64()?);
+                let n = r.get_len(17)?;
+                let mut held_leases = Vec::with_capacity(n);
+                for _ in 0..n {
+                    held_leases.push(decode_held_lease(&mut r)?);
+                }
+                Self::OpenSession {
+                    volume_id,
+                    job_id,
+                    placement_epoch,
+                    held_leases,
+                }
+            }
+            3 => Self::SessionOp {
+                session_id: r.get_u64()?,
+                seq: r.get_u64()?,
+                now_unix_ms: r.get_u64()?,
+                request: decode_request(&mut r)?,
+            },
+            4 => Self::AnnouncePause {
+                job_id: r.get_job_id()?,
+                until_unix_ms: r.get_u64()?,
+            },
+            5 => {
+                let volume_id = r.get_u64()?;
+                let inode = r.get_u64()?;
+                let n = r.get_len(10)?;
+                let mut targets = Vec::with_capacity(n);
+                for _ in 0..n {
+                    targets.push(r.get_job_id()?);
+                }
+                let reason = RecallReason::from_u8(r.get_u8()?)?;
+                let issued_at_ms = r.get_u64()?;
+                let silence_deadline_ms = r.get_u64()?;
+                Self::IssueFileRecall {
+                    volume_id,
+                    inode,
+                    targets,
+                    reason,
+                    issued_at_ms,
+                    silence_deadline_ms,
+                }
+            }
+            6 => Self::IssueDirRecall {
+                volume_id: r.get_u64()?,
+                dir_inode: r.get_u64()?,
+                reason: RecallReason::from_u8(r.get_u8()?)?,
+                issued_at_ms: r.get_u64()?,
+                silence_deadline_ms: r.get_u64()?,
+            },
+            7 => Self::StartQuiesce {
+                volume_id: r.get_u64()?,
+                issued_at_ms: r.get_u64()?,
+                silence_deadline_ms: r.get_u64()?,
+            },
+            8 => Self::CommitSnapshot {
+                volume_id: r.get_u64()?,
+                snapshot_id: r.get_u64()?,
+                root_blob: r.get_blob_id()?,
+                log_index: r.get_u64()?,
+                created_unix_ms: r.get_u64()?,
+            },
+            9 => Self::RootFlushed {
+                volume_id: r.get_u64()?,
+                root_blob: r.get_blob_id()?,
+                log_index: r.get_u64()?,
+            },
+            10 => Self::RevokeFileLease {
+                volume_id: r.get_u64()?,
+                inode: r.get_u64()?,
+                job_id: r.get_job_id()?,
+                epoch: r.get_u64()?,
+            },
+            11 => Self::RevokeDirLease {
+                volume_id: r.get_u64()?,
+                dir_inode: r.get_u64()?,
+                epoch: r.get_u64()?,
+            },
+            12 => Self::LeaderChange {
+                new_term: LeaderTerm(r.get_u64()?),
+                grace_until_ms: r.get_u64()?,
+            },
+            13 => {
+                let volume_id = r.get_u64()?;
+                let target_dir = r.get_u64()?;
+                let now_unix_ms = r.get_u64()?;
+                let nf = r.get_len(24)?;
+                let mut files = Vec::with_capacity(nf);
+                for _ in 0..nf {
+                    let np = r.get_len(4)?;
+                    let mut rel_path = Vec::with_capacity(np);
+                    for _ in 0..np {
+                        rel_path.push(r.get_string()?);
+                    }
+                    let size = r.get_u64()?;
+                    let mtime_unix_ms = r.get_u64()?;
+                    let ne = r.get_len(17)?;
+                    let mut extents = Vec::with_capacity(ne);
+                    for _ in 0..ne {
+                        extents.push(decode_extent_delta(&mut r)?);
+                    }
+                    files.push(ResolvedImportFile {
+                        rel_path,
+                        size,
+                        mtime_unix_ms,
+                        extents,
+                    });
+                }
+                Self::ApplyImport {
+                    volume_id,
+                    target_dir,
+                    now_unix_ms,
+                    files,
+                }
+            }
+            14 => {
+                let ns = r.get_len(16 + BlobId::WIRE_LEN)?;
+                let mut rewritten_snapshots = Vec::with_capacity(ns);
+                for _ in 0..ns {
+                    rewritten_snapshots.push((r.get_u64()?, r.get_u64()?, r.get_blob_id()?));
+                }
+                let ne = r.get_len(25)?;
+                let mut materialized_extents = Vec::with_capacity(ne);
+                for _ in 0..ne {
+                    materialized_extents.push(MaterializedLiveExtent {
+                        volume_id: r.get_u64()?,
+                        inode: r.get_u64()?,
+                        file_offset: r.get_u64()?,
+                        new_backing: decode_extent_backing(&mut r)?,
+                    });
+                }
+                Self::ExportMaterialized {
+                    rewritten_snapshots,
+                    materialized_extents,
+                }
+            }
+            other => {
+                return Err(VolumeError::Wire(WireError::InvalidDiscriminant {
+                    field: "log_command",
+                    value: u64::from(other),
+                }));
+            }
+        };
+        r.finish()?;
+        Ok(cmd)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// POSIX advisory byte-range lock interval arithmetic
+// ---------------------------------------------------------------------------
+
+fn lock_range_inclusive(start: u64, len: u64) -> (u64, u64) {
+    if len == 0 {
+        (start, u64::MAX)
+    } else {
+        (start, start.saturating_add(len - 1))
+    }
+}
+
+fn intervals_overlap(a_lo: u64, a_hi: u64, b_lo: u64, b_hi: u64) -> bool {
+    a_lo <= b_hi && b_lo <= a_hi
+}
+
+fn has_lock_conflict(
+    inode_locks: &BTreeMap<(JobId, u64), Vec<LockedInterval>>,
+    requester: (JobId, u64),
+    kind: LockKind,
+    lo: u64,
+    hi: u64,
+) -> bool {
+    if kind == LockKind::Unlock {
+        return false;
+    }
+    for (&owner, intervals) in inode_locks {
+        if owner == requester {
+            continue;
+        }
+        for iv in intervals {
+            if !intervals_overlap(lo, hi, iv.lo, iv.hi) {
+                continue;
+            }
+            match (kind, iv.kind) {
+                (LockKind::Shared, LockKind::Shared) => {}
+                _ => return true,
+            }
+        }
+    }
+    false
+}
+
+/// Apply `LockKind::{Shared, Exclusive, Unlock}` over inclusive `[lo, hi]` for one owner,
+/// splitting overlapping locks cleanly and coalescing adjacent/overlapping locks of the same kind.
+fn apply_owner_lock(intervals: &mut Vec<LockedInterval>, kind: LockKind, lo: u64, hi: u64) {
+    let mut updated = Vec::with_capacity(intervals.len() + 2);
+    for iv in intervals.drain(..) {
+        if !intervals_overlap(iv.lo, iv.hi, lo, hi) {
+            updated.push(iv);
+            continue;
+        }
+        if iv.lo < lo {
+            updated.push(LockedInterval {
+                kind: iv.kind,
+                lo: iv.lo,
+                hi: lo - 1,
+            });
+        }
+        if iv.hi > hi {
+            updated.push(LockedInterval {
+                kind: iv.kind,
+                lo: hi + 1,
+                hi: iv.hi,
+            });
+        }
+    }
+
+    if kind != LockKind::Unlock {
+        updated.push(LockedInterval { kind, lo, hi });
+    }
+
+    updated.sort_by_key(|iv| (iv.lo, iv.hi));
+
+    // Coalesce adjacent or overlapping intervals of identical LockKind.
+    let mut merged: Vec<LockedInterval> = Vec::with_capacity(updated.len());
+    for iv in updated {
+        if let Some(last) = merged.last_mut()
+            && last.kind == iv.kind
+            && (iv.lo <= last.hi || (last.hi < u64::MAX && last.hi + 1 == iv.lo))
+        {
+            last.hi = last.hi.max(iv.hi);
+            continue;
+        }
+        merged.push(iv);
+    }
+
+    *intervals = merged;
+}
+
+// ---------------------------------------------------------------------------
+// Filename, extent, and backing helpers
+// ---------------------------------------------------------------------------
+
+fn validate_name(name: &str) -> Result<(), VolumeError> {
+    if name.is_empty() || name == "." || name == ".." || name.contains('/') || name.contains('\0') {
+        return Err(VolumeError::InvalidArgument(format!(
+            "invalid filename: {name:?}"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_extent_delta(delta: &ExtentDelta) -> Result<(), VolumeError> {
+    if !delta.file_offset.is_multiple_of(EXTENT_ALIGN) {
+        return Err(VolumeError::InvalidArgument(format!(
+            "extent file_offset {} is not {EXTENT_ALIGN}-byte aligned",
+            delta.file_offset
+        )));
+    }
+    if delta.len == 0 {
+        return Err(VolumeError::InvalidArgument(
+            "extent delta len must be > 0".into(),
+        ));
+    }
+    if delta.backing.byte_len() != delta.len {
+        return Err(VolumeError::InvalidArgument(format!(
+            "extent delta len {} does not match backing len {}",
+            delta.len,
+            delta.backing.byte_len()
+        )));
+    }
+    if delta.file_offset.checked_add(delta.len).is_none() {
+        return Err(VolumeError::InvalidArgument(
+            "extent file_offset + len overflow".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn slice_backing(
+    backing: &ExtentBacking,
+    rel_offset: u64,
+    new_len: u64,
+) -> Result<ExtentBacking, VolumeError> {
+    match backing {
+        ExtentBacking::Blob(slice) => {
+            let off_u32 = u32::try_from(rel_offset)
+                .ok()
+                .and_then(|r| slice.offset.checked_add(r))
+                .ok_or_else(|| VolumeError::InvalidArgument("blob slice offset overflow".into()))?;
+            let len_u32 = u32::try_from(new_len).map_err(|_| {
+                VolumeError::InvalidArgument("blob slice length exceeds u32".into())
+            })?;
+            Ok(ExtentBacking::Blob(BlobSlice {
+                blob_id: slice.blob_id,
+                offset: off_u32,
+                len: len_u32,
+            }))
+        }
+        ExtentBacking::External(ext) => {
+            let new_off = ext.offset.checked_add(rel_offset).ok_or_else(|| {
+                VolumeError::InvalidArgument("external extent offset overflow".into())
+            })?;
+            Ok(ExtentBacking::External(ExternalExtentRef {
+                grant_id: ext.grant_id,
+                bucket: ext.bucket.clone(),
+                key: ext.key.clone(),
+                pin: ext.pin.clone(),
+                offset: new_off,
+                len: new_len,
+            }))
+        }
+    }
+}
+
+fn extent_version_at(extents: &BTreeMap<u64, Extent>, offset: u64) -> u64 {
+    if let Some((_, ext)) = extents.range(..=offset).next_back()
+        && offset < ext.file_offset.saturating_add(ext.len)
+    {
+        return ext.version;
+    }
+    0
+}
+
+fn apply_extent_delta(
+    extents: &mut BTreeMap<u64, Extent>,
+    delta: ExtentDelta,
+) -> Result<(u64, u64), VolumeError> {
+    validate_extent_delta(&delta)?;
+    let d_start = delta.file_offset;
+    let d_end = d_start + delta.len;
+
+    let overlapping_keys: Vec<u64> = extents
+        .iter()
+        .filter(|(_, e)| e.file_offset < d_end && e.file_offset + e.len > d_start)
+        .map(|(&k, _)| k)
+        .collect();
+
+    // Pre-validate that no right-hand split falls on an unaligned offset.
+    for &k in &overlapping_keys {
+        let e = &extents[&k];
+        if e.file_offset + e.len > d_end && !d_end.is_multiple_of(EXTENT_ALIGN) {
+            return Err(VolumeError::InvalidArgument(format!(
+                "non-4KiB-aligned delta end {d_end} cannot split existing extent [{}, {})",
+                e.file_offset,
+                e.file_offset + e.len
+            )));
+        }
+    }
+
+    let mut max_prev_version = 0u64;
+    let mut reinserts = Vec::new();
+    for k in overlapping_keys {
+        let e = extents.remove(&k).expect("key collected from map");
+        max_prev_version = max_prev_version.max(e.version);
+        let e_start = e.file_offset;
+        let e_end = e_start + e.len;
+
+        if e_start < d_start {
+            let left_len = d_start - e_start;
+            let left_backing = slice_backing(&e.backing, 0, left_len)?;
+            reinserts.push(Extent {
+                file_offset: e_start,
+                len: left_len,
+                backing: left_backing,
+                version: e.version,
+            });
+        }
+        if e_end > d_end {
+            let right_rel = d_end - e_start;
+            let right_len = e_end - d_end;
+            let right_backing = slice_backing(&e.backing, right_rel, right_len)?;
+            reinserts.push(Extent {
+                file_offset: d_end,
+                len: right_len,
+                backing: right_backing,
+                version: e.version,
+            });
+        }
+    }
+
+    for r in reinserts {
+        extents.insert(r.file_offset, r);
+    }
+
+    let new_version = max_prev_version.saturating_add(1);
+    extents.insert(
+        d_start,
+        Extent {
+            file_offset: d_start,
+            len: delta.len,
+            backing: delta.backing,
+            version: new_version,
+        },
+    );
+    Ok((d_start, new_version))
+}
+
+fn truncate_extents(extents: &mut BTreeMap<u64, Extent>, new_size: u64) -> Result<(), VolumeError> {
+    let to_remove: Vec<u64> = extents.range(new_size..).map(|(&k, _)| k).collect();
+    for k in to_remove {
+        extents.remove(&k);
+    }
+    if let Some((&k, ext)) = extents.range(..new_size).next_back()
+        && k + ext.len > new_size
+    {
+        let trimmed_len = new_size - k;
+        let trimmed_backing = slice_backing(&ext.backing, 0, trimmed_len)?;
+        let new_ver = ext.version.saturating_add(1);
+        let entry = extents.get_mut(&k).expect("key exists");
+        entry.len = trimmed_len;
+        entry.backing = trimmed_backing;
+        entry.version = new_ver;
+    }
+    Ok(())
+}
+
+fn effective_recall_deadline(
+    recall: &RecallState,
+    job_id: JobId,
+    pauses: &BTreeMap<JobId, u64>,
+    leader_grace_until_ms: u64,
+) -> u64 {
+    let pause_until = pauses.get(&job_id).copied().unwrap_or(0);
+    recall
+        .silence_deadline_ms
+        .max(pause_until)
+        .max(leader_grace_until_ms)
+}
+
+fn read_inode_bytes(
+    store: &dyn BlobStore,
+    external_store: Option<&dyn ExternalObjectStore>,
+    node: &TreeInode,
+) -> Result<Vec<u8>, VolumeError> {
+    if node.attr.kind != FileKind::Regular {
+        return Err(VolumeError::IsDir(node.attr.inode));
+    }
+    let size = usize::try_from(node.attr.size)
+        .map_err(|_| VolumeError::InvalidArgument("file size exceeds platform usize".into()))?;
+    let mut out = vec![0u8; size];
+    for ext in node.extents.values() {
+        if ext.file_offset >= node.attr.size {
+            continue;
+        }
+        let copy_len = ext.len.min(node.attr.size - ext.file_offset) as usize;
+        if copy_len == 0 {
+            continue;
+        }
+        let bytes = match &ext.backing {
+            ExtentBacking::Blob(slice) => {
+                store.get_range(&slice.blob_id, u64::from(slice.offset), copy_len)?
+            }
+            ExtentBacking::External(ext_ref) => {
+                let Some(ext_store) = external_store else {
+                    return Err(VolumeError::ExternalStore(
+                        "external object store not configured for external extent read".into(),
+                    ));
+                };
+                ext_store.get_range_pinned(
+                    &ext_ref.bucket,
+                    &ext_ref.key,
+                    &ext_ref.pin,
+                    ext_ref.offset,
+                    copy_len as u64,
+                )?
+            }
+        };
+        let dst_start = ext.file_offset as usize;
+        out[dst_start..dst_start + copy_len].copy_from_slice(&bytes);
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// VolumeService
+// ---------------------------------------------------------------------------
+
+/// Replicated per-volume metadata service.
+pub struct VolumeService {
+    store: Arc<dyn BlobStore>,
+    log: Arc<dyn VolumeLog>,
+    clock: Arc<dyn Clock>,
+    external_store: Option<Arc<dyn ExternalObjectStore>>,
+    config: VolumeServiceConfig,
+    state: Mutex<ServiceState>,
+    condvar: Condvar,
+}
+
+impl VolumeService {
+    /// Open (or recover via WAL replay) a [`VolumeService`].
+    pub fn open(
+        store: Arc<dyn BlobStore>,
+        log: Arc<dyn VolumeLog>,
+        clock: Arc<dyn Clock>,
+        external_store: Option<Arc<dyn ExternalObjectStore>>,
+        config: VolumeServiceConfig,
+    ) -> Result<Self, VolumeError> {
+        let mut state = ServiceState::new();
+        let entries = log.replay_from(1)?;
+        for entry in entries {
+            let cmd = LogCommand::decode(&entry.payload)?;
+            apply_log_command(&mut state, &*store, &config, entry.index, cmd, true)?;
+            state.last_applied_index = entry.index;
+        }
+        Ok(Self {
+            store,
+            log,
+            clock,
+            external_store,
+            config,
+            state: Mutex::new(state),
+            condvar: Condvar::new(),
+        })
+    }
+
+    /// Convenience constructor using [`SystemClock`], default [`VolumeServiceConfig`], and no
+    /// external bucket store.
+    pub fn with_system_clock(
+        store: Arc<dyn BlobStore>,
+        log: Arc<dyn VolumeLog>,
+    ) -> Result<Self, VolumeError> {
+        Self::open(
+            store,
+            log,
+            Arc::new(SystemClock),
+            None,
+            VolumeServiceConfig::default(),
+        )
+    }
+
+    pub fn blob_store(&self) -> &Arc<dyn BlobStore> {
+        &self.store
+    }
+
+    pub fn log(&self) -> &Arc<dyn VolumeLog> {
+        &self.log
+    }
+
+    pub fn clock(&self) -> &Arc<dyn Clock> {
+        &self.clock
+    }
+
+    pub fn external_store(&self) -> Option<&Arc<dyn ExternalObjectStore>> {
+        self.external_store.as_ref()
+    }
+
+    pub fn config(&self) -> &VolumeServiceConfig {
+        &self.config
+    }
+
+    /// Create a new volume with `config` and persist its initial root `VolumeTreeNode`.
+    pub fn create_volume(
+        &self,
+        volume_id: VolumeId,
+        config: VolumeConfig,
+    ) -> Result<(InodeId, BlobId), VolumeError> {
+        match self.execute(VolumeRequestEnvelope {
+            session_id: 0,
+            seq: 0,
+            request: VolumeRequest::CreateVolume { volume_id, config },
+        })? {
+            VolumeResponse::VolumeCreated {
+                root_inode,
+                root_blob,
+                ..
+            } => Ok((root_inode, root_blob)),
+            other => Err(VolumeError::InvalidArgument(format!(
+                "unexpected response to CreateVolume: {other:?}"
+            ))),
+        }
+    }
+
+    /// Open a fenced, deduplicated metadata session for `(volume_id, job_id, placement_epoch)`.
+    pub fn open_session(
+        &self,
+        volume_id: VolumeId,
+        job_id: JobId,
+        placement_epoch: PlacementEpoch,
+        held_leases: Vec<HeldLease>,
+    ) -> Result<(SessionId, LeaderTerm, Vec<HeldLease>), VolumeError> {
+        match self.execute(VolumeRequestEnvelope {
+            session_id: 0,
+            seq: 0,
+            request: VolumeRequest::OpenSession {
+                volume_id,
+                job_id,
+                placement_epoch,
+                held_leases,
+            },
+        })? {
+            VolumeResponse::SessionOpened {
+                session_id,
+                leader_term,
+                revoked_leases,
+            } => Ok((session_id, leader_term, revoked_leases)),
+            other => Err(VolumeError::InvalidArgument(format!(
+                "unexpected response to OpenSession: {other:?}"
+            ))),
+        }
+    }
+
+    /// Process expired file/directory lease recalls at `clock.now_unix_ms()`, revoking any silent
+    /// or pause-overrunning holders via replicated log commands.
+    pub fn tick_timeouts(&self) -> Result<usize, VolumeError> {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let revoked = self.tick_timeouts_locked(&mut guard)?;
+        if revoked > 0 {
+            self.condvar.notify_all();
+        }
+        Ok(revoked)
+    }
+
+    fn tick_timeouts_locked(&self, state: &mut ServiceState) -> Result<usize, VolumeError> {
+        let now = self.clock.now_unix_ms();
+        let mut expired_files = Vec::new();
+        let mut expired_dirs = Vec::new();
+
+        for (&vol_id, vol) in &state.volumes {
+            for (&ino, leases) in &vol.file_leases {
+                for (&job_id, lease) in leases {
+                    if let Some(recall) = &lease.recall {
+                        let deadline = effective_recall_deadline(
+                            recall,
+                            job_id,
+                            &state.pauses,
+                            state.leader_grace_until_ms,
+                        );
+                        if now >= deadline {
+                            expired_files.push((vol_id, ino, job_id, lease.epoch));
+                        }
+                    }
+                }
+            }
+            for (&dir_ino, dl) in &vol.dir_leases {
+                if let Some(recall) = &dl.recall {
+                    let deadline = effective_recall_deadline(
+                        recall,
+                        dl.job_id,
+                        &state.pauses,
+                        state.leader_grace_until_ms,
+                    );
+                    if now >= deadline {
+                        expired_dirs.push((vol_id, dir_ino, dl.epoch));
+                    }
+                }
+            }
+        }
+
+        let mut revoked = 0usize;
+        for (volume_id, inode, job_id, epoch) in expired_files {
+            self.append_and_apply_locked(
+                state,
+                LogCommand::RevokeFileLease {
+                    volume_id,
+                    inode,
+                    job_id,
+                    epoch,
+                },
+            )?;
+            revoked += 1;
+        }
+        for (volume_id, dir_inode, epoch) in expired_dirs {
+            self.append_and_apply_locked(
+                state,
+                LogCommand::RevokeDirLease {
+                    volume_id,
+                    dir_inode,
+                    epoch,
+                },
+            )?;
+            revoked += 1;
+        }
+        Ok(revoked)
+    }
+
+    /// Notify the state machine of a consensus leader change, extending all active lease and
+    /// recall timers by `config.leader_grace_ms` (`B:F14.5`).
+    pub fn on_leader_change(&self) -> Result<LeaderTerm, VolumeError> {
+        let term = self.log.leader_term();
+        let grace_until_ms = self
+            .clock
+            .now_unix_ms()
+            .saturating_add(self.config.leader_grace_ms);
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.append_and_apply_locked(
+            &mut guard,
+            LogCommand::LeaderChange {
+                new_term: term,
+                grace_until_ms,
+            },
+        )?;
+        Ok(term)
+    }
+
+    /// Take a volume snapshot (`quiesce = false`: O(1) fork of committed state; `quiesce = true`:
+    /// recalls active leases first and returns [`VolumeError::QuiescePending`] until drained).
+    pub fn snapshot_volume(
+        &self,
+        volume_id: VolumeId,
+        quiesce: bool,
+    ) -> Result<(SnapshotId, BlobId, u64), VolumeError> {
+        match self.execute(VolumeRequestEnvelope {
+            session_id: 0,
+            seq: 0,
+            request: VolumeRequest::SnapshotVolume { volume_id, quiesce },
+        })? {
+            VolumeResponse::Snapshot {
+                snapshot_id,
+                root_blob,
+                log_index,
+            } => Ok((snapshot_id, root_blob, log_index)),
+            other => Err(VolumeError::InvalidArgument(format!(
+                "unexpected response to SnapshotVolume: {other:?}"
+            ))),
+        }
+    }
+
+    /// Blocking snapshot helper: for `quiesce = true`, issues recalls and waits on the internal
+    /// condition variable until all lease holders publish & release (or time out) up to `timeout`.
+    pub fn snapshot_volume_wait(
+        &self,
+        volume_id: VolumeId,
+        quiesce: bool,
+        timeout: Duration,
+    ) -> Result<(SnapshotId, BlobId, u64), VolumeError> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            match self.snapshot_volume(volume_id, quiesce) {
+                Ok(res) => return Ok(res),
+                Err(VolumeError::QuiescePending { pending_holders }) => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        return Err(VolumeError::QuiescePending { pending_holders });
+                    }
+                    let wait_for = (deadline - now).min(Duration::from_millis(25));
+                    let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    let _ = self
+                        .condvar
+                        .wait_timeout(guard, wait_for)
+                        .unwrap_or_else(|e| e.into_inner());
+                }
+                Err(other) => return Err(other),
+            }
+        }
+    }
+
+    /// Explicitly flush all dirty CoW shards for `volume_id` to `BlobStore`, updating
+    /// `committed_root` and clearing `unflushed_tail_blobs`.
+    pub fn flush_volume(&self, volume_id: VolumeId) -> Result<BlobId, VolumeError> {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let log_index = guard.last_applied_index;
+        let root_blob = {
+            let vol = guard
+                .volumes
+                .get_mut(&volume_id)
+                .ok_or(VolumeError::NoSuchVolume(volume_id))?;
+            vol.cow_tree.flush_dirty(
+                &*self.store,
+                volume_id,
+                vol.next_inode,
+                log_index,
+                &vol.inodes,
+                &vol.dirty_shards,
+            )?
+        };
+        self.append_and_apply_locked(
+            &mut guard,
+            LogCommand::RootFlushed {
+                volume_id,
+                root_blob,
+                log_index,
+            },
+        )?;
+        Ok(root_blob)
+    }
+
+    /// Return all garbage-collection roots (`committed_root` + historical snapshots + unflushed
+    /// tail blobs) for `volume_id` (`B:F13`).
+    pub fn gc_roots(&self, volume_id: VolumeId) -> Result<VolumeGcRoots, VolumeError> {
+        match self.execute(VolumeRequestEnvelope {
+            session_id: 0,
+            seq: 0,
+            request: VolumeRequest::QueryGcRoots { volume_id },
+        })? {
+            VolumeResponse::GcRoots(roots) => Ok(roots),
+            other => Err(VolumeError::InvalidArgument(format!(
+                "unexpected response to QueryGcRoots: {other:?}"
+            ))),
+        }
+    }
+
+    /// Drain pending [`RecallNotice`] events queued for `(volume_id, job_id)`.
+    pub fn poll_recalls(&self, volume_id: VolumeId, job_id: JobId) -> Vec<RecallNotice> {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .recall_queues
+            .remove(&(volume_id, job_id))
+            .unwrap_or_default()
+    }
+
+    /// Return the current committed root [`BlobId`] for retained snapshot `snapshot_id`.
+    pub fn snapshot_root(
+        &self,
+        volume_id: VolumeId,
+        snapshot_id: SnapshotId,
+    ) -> Result<BlobId, VolumeError> {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let vol = guard
+            .volumes
+            .get(&volume_id)
+            .ok_or(VolumeError::NoSuchVolume(volume_id))?;
+        vol.snapshots
+            .iter()
+            .find(|s| s.snapshot_id == snapshot_id)
+            .map(|s| s.root_blob)
+            .ok_or_else(|| VolumeError::NotFound(format!("snapshot {snapshot_id}")))
+    }
+
+    /// Read full logical bytes of regular file `inode` from `volume_id`.
+    pub fn read_file_bytes(
+        &self,
+        volume_id: VolumeId,
+        inode: InodeId,
+    ) -> Result<Vec<u8>, VolumeError> {
+        let node = {
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let vol = guard
+                .volumes
+                .get(&volume_id)
+                .ok_or(VolumeError::NoSuchVolume(volume_id))?;
+            vol.inodes
+                .get(&inode)
+                .cloned()
+                .ok_or_else(|| VolumeError::NotFound(format!("inode {inode}")))?
+        };
+        read_inode_bytes(&*self.store, self.external_store.as_deref(), &node)
+    }
+
+    /// Read full logical bytes of regular file `inode` from an immutable snapshot `root_blob`.
+    pub fn read_snapshot_file_bytes(
+        &self,
+        root_blob: BlobId,
+        inode: InodeId,
+    ) -> Result<Vec<u8>, VolumeError> {
+        let (snap, _) = VolumeTreeSnapshot::load(&*self.store, root_blob)?;
+        let node = snap
+            .inodes
+            .get(&inode)
+            .ok_or_else(|| VolumeError::NotFound(format!("snapshot inode {inode}")))?;
+        read_inode_bytes(&*self.store, self.external_store.as_deref(), node)
+    }
+
+    /// Inspect all advisory byte-range locks currently held on `(volume_id, inode)`.
+    pub fn list_locks(
+        &self,
+        volume_id: VolumeId,
+        inode: InodeId,
+    ) -> Result<Vec<(JobId, ByteRangeLock)>, VolumeError> {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let vol = guard
+            .volumes
+            .get(&volume_id)
+            .ok_or(VolumeError::NoSuchVolume(volume_id))?;
+        let mut out = Vec::new();
+        if let Some(inode_locks) = vol.locks.get(&inode) {
+            for (&(job_id, owner), intervals) in inode_locks {
+                for iv in intervals {
+                    let len = if iv.hi == u64::MAX {
+                        0
+                    } else {
+                        iv.hi - iv.lo + 1
+                    };
+                    out.push((
+                        job_id,
+                        ByteRangeLock {
+                            owner,
+                            kind: iv.kind,
+                            start: iv.lo,
+                            len,
+                        },
+                    ));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Execute a single wire-protocol [`VolumeRequestEnvelope`] against the replicated state machine.
+    pub fn execute(&self, env: VolumeRequestEnvelope) -> Result<VolumeResponse, VolumeError> {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = self.tick_timeouts_locked(&mut guard)?;
+
+        let result = match env.request {
+            VolumeRequest::CreateVolume { volume_id, config } => {
+                self.handle_create_volume(&mut guard, volume_id, config)
+            }
+            VolumeRequest::GetVolumeInfo { volume_id } => {
+                let vol = guard
+                    .volumes
+                    .get(&volume_id)
+                    .ok_or(VolumeError::NoSuchVolume(volume_id))?;
+                Ok(VolumeResponse::VolumeInfo {
+                    volume_id,
+                    config: vol.config.clone(),
+                    committed_root: vol.cow_tree.committed_root,
+                    log_index: guard.last_applied_index,
+                    used_bytes: vol.used_bytes,
+                    used_inodes: vol.used_inodes,
+                    snapshot_count: vol.snapshots.len() as u64,
+                })
+            }
+            VolumeRequest::OpenSession {
+                volume_id,
+                job_id,
+                placement_epoch,
+                held_leases,
+            } => self.handle_open_session(
+                &mut guard,
+                volume_id,
+                job_id,
+                placement_epoch,
+                held_leases,
+            ),
+            VolumeRequest::AnnouncePause {
+                job_id,
+                until_unix_ms,
+            } => {
+                self.append_and_apply_locked(
+                    &mut guard,
+                    LogCommand::AnnouncePause {
+                        job_id,
+                        until_unix_ms,
+                    },
+                )?;
+                Ok(VolumeResponse::Unit)
+            }
+            VolumeRequest::SnapshotVolume { volume_id, quiesce } => {
+                self.handle_snapshot_volume(&mut guard, volume_id, quiesce)
+            }
+            VolumeRequest::QueryGcRoots { volume_id } => {
+                let vol = guard
+                    .volumes
+                    .get(&volume_id)
+                    .ok_or(VolumeError::NoSuchVolume(volume_id))?;
+                let mut roots = BTreeSet::new();
+                if !vol.cow_tree.committed_root.is_zero() {
+                    roots.insert(vol.cow_tree.committed_root);
+                }
+                for snap in &vol.snapshots {
+                    if !snap.root_blob.is_zero() {
+                        roots.insert(snap.root_blob);
+                    }
+                }
+                Ok(VolumeResponse::GcRoots(VolumeGcRoots {
+                    root_index_blobs: roots.into_iter().collect(),
+                    unflushed_tail_blobs: vol.unflushed_tail_blobs.iter().copied().collect(),
+                }))
+            }
+            VolumeRequest::PollRecalls { volume_id, job_id } => {
+                let notices = guard
+                    .recall_queues
+                    .remove(&(volume_id, job_id))
+                    .unwrap_or_default();
+                Ok(VolumeResponse::Recalls { notices })
+            }
+            VolumeRequest::ImportBucketPrefix {
+                volume_id,
+                grant_id,
+                bucket,
+                prefix,
+                target_dir,
+                objects,
+                eager,
+            } => self.handle_import_bucket_prefix(
+                &mut guard, volume_id, grant_id, bucket, prefix, target_dir, objects, eager,
+            ),
+            VolumeRequest::ExportBucketPrefix {
+                volume_id,
+                bucket,
+                prefix,
+                source_dir,
+            } => {
+                self.handle_export_bucket_prefix(&mut guard, volume_id, bucket, prefix, source_dir)
+            }
+            session_req => {
+                self.handle_session_request(&mut guard, env.session_id, env.seq, session_req)
+            }
+        };
+
+        if result.is_ok() {
+            self.condvar.notify_all();
+        }
+        result
+    }
+
+    fn append_and_apply_locked(
+        &self,
+        state: &mut ServiceState,
+        cmd: LogCommand,
+    ) -> Result<(u64, VolumeResponse), VolumeError> {
+        let encoded = cmd.encode()?;
+        let idx = self.log.append(&encoded)?;
+        let resp = apply_log_command(state, &*self.store, &self.config, idx, cmd, false)?;
+        state.last_applied_index = idx;
+        Ok((idx, resp))
+    }
+
+    fn maybe_auto_flush_locked(
+        &self,
+        state: &mut ServiceState,
+        volume_id: VolumeId,
+    ) -> Result<(), VolumeError> {
+        let should_flush = {
+            let Some(vol) = state.volumes.get(&volume_id) else {
+                return Ok(());
+            };
+            !vol.dirty_shards.is_empty() && vol.dirty_ops >= vol.flush_threshold()
+        };
+        if !should_flush {
+            return Ok(());
+        }
+        let log_index = state.last_applied_index;
+        let root_blob = {
+            let vol = state
+                .volumes
+                .get_mut(&volume_id)
+                .ok_or(VolumeError::NoSuchVolume(volume_id))?;
+            vol.cow_tree.flush_dirty(
+                &*self.store,
+                volume_id,
+                vol.next_inode,
+                log_index,
+                &vol.inodes,
+                &vol.dirty_shards,
+            )?
+        };
+        self.append_and_apply_locked(
+            state,
+            LogCommand::RootFlushed {
+                volume_id,
+                root_blob,
+                log_index,
+            },
+        )?;
+        Ok(())
+    }
+
+    fn handle_create_volume(
+        &self,
+        state: &mut ServiceState,
+        volume_id: VolumeId,
+        config: VolumeConfig,
+    ) -> Result<VolumeResponse, VolumeError> {
+        if state.volumes.contains_key(&volume_id) {
+            return Err(VolumeError::VolumeAlreadyExists(volume_id));
+        }
+        let now = self.clock.now_unix_ms();
+        let (root_uid, root_gid) = config.ownership.map_to_canonical(0, 0)?;
+        let mut init_inodes = BTreeMap::new();
+        init_inodes.insert(
+            ROOT_INODE,
+            TreeInode {
+                attr: InodeAttr {
+                    inode: ROOT_INODE,
+                    parent: ROOT_INODE,
+                    kind: FileKind::Directory,
+                    mode: 0o755,
+                    uid: root_uid,
+                    gid: root_gid,
+                    size: 0,
+                    mtime_unix_ms: now,
+                    atime_unix_ms: now,
+                    nlink: 2,
+                },
+                entries: BTreeMap::new(),
+                extents: BTreeMap::new(),
+            },
+        );
+        let init_snap = VolumeTreeSnapshot {
+            volume_id,
+            next_inode: ROOT_INODE + 1,
+            log_index: 0,
+            inodes: init_inodes,
+        };
+        let (initial_root_blob, _) = init_snap.store(&*self.store)?;
+
+        let (_, resp) = self.append_and_apply_locked(
+            state,
+            LogCommand::CreateVolume {
+                volume_id,
+                config,
+                initial_root_blob,
+                created_unix_ms: now,
+            },
+        )?;
+        Ok(resp)
+    }
+
+    fn handle_open_session(
+        &self,
+        state: &mut ServiceState,
+        volume_id: VolumeId,
+        job_id: JobId,
+        placement_epoch: PlacementEpoch,
+        held_leases: Vec<HeldLease>,
+    ) -> Result<VolumeResponse, VolumeError> {
+        if !state.volumes.contains_key(&volume_id) {
+            return Err(VolumeError::NoSuchVolume(volume_id));
+        }
+        if let Some(existing) = state.active_sessions.get(&(volume_id, job_id))
+            && placement_epoch < existing.placement_epoch
+        {
+            return Err(VolumeError::StalePlacementEpoch {
+                current: existing.placement_epoch,
+                offered: placement_epoch,
+            });
+        }
+
+        let (_, mut resp) = self.append_and_apply_locked(
+            state,
+            LogCommand::OpenSession {
+                volume_id,
+                job_id,
+                placement_epoch,
+                held_leases,
+            },
+        )?;
+        if let VolumeResponse::SessionOpened { leader_term, .. } = &mut resp {
+            *leader_term = self.log.leader_term();
+        }
+        Ok(resp)
+    }
+
+    fn handle_snapshot_volume(
+        &self,
+        state: &mut ServiceState,
+        volume_id: VolumeId,
+        quiesce: bool,
+    ) -> Result<VolumeResponse, VolumeError> {
+        let now = self.clock.now_unix_ms();
+        let active_holders = {
+            let vol = state
+                .volumes
+                .get(&volume_id)
+                .ok_or(VolumeError::NoSuchVolume(volume_id))?;
+            if quiesce && vol.has_active_leases() {
+                Some(vol.active_lease_holders())
+            } else {
+                None
+            }
+        };
+
+        if let Some(pending_holders) = active_holders {
+            let deadline = now.saturating_add(self.config.recall_silence_ms);
+            self.append_and_apply_locked(
+                state,
+                LogCommand::StartQuiesce {
+                    volume_id,
+                    issued_at_ms: now,
+                    silence_deadline_ms: deadline,
+                },
+            )?;
+            return Err(VolumeError::QuiescePending { pending_holders });
+        }
+
+        // Flush any dirty CoW shards (O(dirty_shards), or O(1) no-op if already flushed).
+        let log_index = state.last_applied_index;
+        let (snapshot_id, root_blob) = {
+            let vol = state
+                .volumes
+                .get_mut(&volume_id)
+                .ok_or(VolumeError::NoSuchVolume(volume_id))?;
+            let root_blob = vol.cow_tree.flush_dirty(
+                &*self.store,
+                volume_id,
+                vol.next_inode,
+                log_index,
+                &vol.inodes,
+                &vol.dirty_shards,
+            )?;
+            (vol.next_snapshot_id, root_blob)
+        };
+
+        let (_, resp) = self.append_and_apply_locked(
+            state,
+            LogCommand::CommitSnapshot {
+                volume_id,
+                snapshot_id,
+                root_blob,
+                log_index,
+                created_unix_ms: now,
+            },
+        )?;
+        Ok(resp)
+    }
+
+    fn handle_session_request(
+        &self,
+        state: &mut ServiceState,
+        session_id: SessionId,
+        seq: u64,
+        req: VolumeRequest,
+    ) -> Result<VolumeResponse, VolumeError> {
+        let (volume_id, job_id) = state.resolve_session(session_id)?;
+
+        // Idempotent retry check for committed replies.
+        if seq > 0
+            && let Some(session) = state.active_sessions.get(&(volume_id, job_id))
+            && let Some(cached) = session.applied_seqs.get(&seq)
+        {
+            return Ok(cached.clone());
+        }
+
+        let now = self.clock.now_unix_ms();
+
+        // Check read-only ops and pre-flight recall triggers before appending to WAL.
+        match &req {
+            VolumeRequest::Lookup { parent, .. } => {
+                if let Some((root_dir, holder)) = state
+                    .volumes
+                    .get(&volume_id)
+                    .ok_or(VolumeError::NoSuchVolume(volume_id))?
+                    .conflicting_dir_lease(*parent, job_id)
+                {
+                    self.issue_dir_recall_locked(
+                        state,
+                        volume_id,
+                        root_dir,
+                        RecallReason::DirLookup,
+                        now,
+                    )?;
+                    return Err(VolumeError::DirLeasePendingRecall {
+                        dir_inode: root_dir,
+                        holder_job_id: holder,
+                    });
+                }
+                return apply_read_only_request(state, volume_id, job_id, &req);
+            }
+            VolumeRequest::Readdir { dir } => {
+                if let Some((root_dir, holder)) = state
+                    .volumes
+                    .get(&volume_id)
+                    .ok_or(VolumeError::NoSuchVolume(volume_id))?
+                    .conflicting_dir_lease(*dir, job_id)
+                {
+                    self.issue_dir_recall_locked(
+                        state,
+                        volume_id,
+                        root_dir,
+                        RecallReason::DirLookup,
+                        now,
+                    )?;
+                    return Err(VolumeError::DirLeasePendingRecall {
+                        dir_inode: root_dir,
+                        holder_job_id: holder,
+                    });
+                }
+                return apply_read_only_request(state, volume_id, job_id, &req);
+            }
+            VolumeRequest::Getattr { inode } => {
+                let conflict = {
+                    let vol = state
+                        .volumes
+                        .get(&volume_id)
+                        .ok_or(VolumeError::NoSuchVolume(volume_id))?;
+                    vol.conflicting_dir_lease(*inode, job_id).or_else(|| {
+                        vol.inodes
+                            .get(inode)
+                            .and_then(|n| vol.conflicting_dir_lease(n.attr.parent, job_id))
+                    })
+                };
+                if let Some((root_dir, holder)) = conflict {
+                    self.issue_dir_recall_locked(
+                        state,
+                        volume_id,
+                        root_dir,
+                        RecallReason::DirLookup,
+                        now,
+                    )?;
+                    return Err(VolumeError::DirLeasePendingRecall {
+                        dir_inode: root_dir,
+                        holder_job_id: holder,
+                    });
+                }
+                return apply_read_only_request(state, volume_id, job_id, &req);
+            }
+            VolumeRequest::CheckWritableSharedMmap { .. } => {
+                return apply_read_only_request(state, volume_id, job_id, &req);
+            }
+            _ => {}
+        }
+
+        // Pre-flight conflict & recall checks for mutating/lease operations so recalls are
+        // logged cleanly without polluting applied_seqs or mutating state on transient conflicts.
+        if let Some(early) =
+            self.preflight_conflicts_and_recalls(state, volume_id, job_id, now, &req)?
+        {
+            return early;
+        }
+
+        // Dry-run validation before writing to WAL so invalid requests never clutter the log.
+        validate_mutating_request(state, &self.config, volume_id, job_id, &req)?;
+
+        let (_, resp) = self.append_and_apply_locked(
+            state,
+            LogCommand::SessionOp {
+                session_id,
+                seq,
+                now_unix_ms: now,
+                request: req,
+            },
+        )?;
+
+        self.maybe_auto_flush_locked(state, volume_id)?;
+        Ok(resp)
+    }
+
+    fn issue_dir_recall_locked(
+        &self,
+        state: &mut ServiceState,
+        volume_id: VolumeId,
+        dir_inode: InodeId,
+        reason: RecallReason,
+        now_ms: u64,
+    ) -> Result<(), VolumeError> {
+        let needs_log = {
+            let vol = state
+                .volumes
+                .get(&volume_id)
+                .ok_or(VolumeError::NoSuchVolume(volume_id))?;
+            vol.dir_leases
+                .get(&dir_inode)
+                .is_some_and(|dl| dl.recall.is_none())
+        };
+        if needs_log {
+            let deadline = now_ms.saturating_add(self.config.recall_silence_ms);
+            self.append_and_apply_locked(
+                state,
+                LogCommand::IssueDirRecall {
+                    volume_id,
+                    dir_inode,
+                    reason,
+                    issued_at_ms: now_ms,
+                    silence_deadline_ms: deadline,
+                },
+            )?;
+        }
+        Ok(())
+    }
+
+    fn issue_file_recall_locked(
+        &self,
+        state: &mut ServiceState,
+        volume_id: VolumeId,
+        inode: InodeId,
+        targets: Vec<JobId>,
+        reason: RecallReason,
+        now_ms: u64,
+    ) -> Result<(), VolumeError> {
+        let fresh_targets: Vec<JobId> = {
+            let vol = state
+                .volumes
+                .get(&volume_id)
+                .ok_or(VolumeError::NoSuchVolume(volume_id))?;
+            let Some(leases) = vol.file_leases.get(&inode) else {
+                return Ok(());
+            };
+            targets
+                .into_iter()
+                .filter(|j| leases.get(j).is_some_and(|l| l.recall.is_none()))
+                .collect()
+        };
+        if !fresh_targets.is_empty() {
+            let deadline = now_ms.saturating_add(self.config.recall_silence_ms);
+            self.append_and_apply_locked(
+                state,
+                LogCommand::IssueFileRecall {
+                    volume_id,
+                    inode,
+                    targets: fresh_targets,
+                    reason,
+                    issued_at_ms: now_ms,
+                    silence_deadline_ms: deadline,
+                },
+            )?;
+        }
+        Ok(())
+    }
+
+    fn preflight_conflicts_and_recalls(
+        &self,
+        state: &mut ServiceState,
+        volume_id: VolumeId,
+        job_id: JobId,
+        now_ms: u64,
+        req: &VolumeRequest,
+    ) -> Result<Option<Result<VolumeResponse, VolumeError>>, VolumeError> {
+        match req {
+            VolumeRequest::Create { parent, .. }
+            | VolumeRequest::Mkdir { parent, .. }
+            | VolumeRequest::Unlink { parent, .. } => {
+                if let Some((root_dir, holder)) = state
+                    .volumes
+                    .get(&volume_id)
+                    .ok_or(VolumeError::NoSuchVolume(volume_id))?
+                    .conflicting_dir_lease(*parent, job_id)
+                {
+                    self.issue_dir_recall_locked(
+                        state,
+                        volume_id,
+                        root_dir,
+                        RecallReason::DirMutation,
+                        now_ms,
+                    )?;
+                    return Ok(Some(Err(VolumeError::DirLeasePendingRecall {
+                        dir_inode: root_dir,
+                        holder_job_id: holder,
+                    })));
+                }
+            }
+            VolumeRequest::Rename {
+                old_parent,
+                new_parent,
+                ..
+            } => {
+                let mut conflicts = Vec::new();
+                {
+                    let vol = state
+                        .volumes
+                        .get(&volume_id)
+                        .ok_or(VolumeError::NoSuchVolume(volume_id))?;
+                    if let Some(c) = vol.conflicting_dir_lease(*old_parent, job_id) {
+                        conflicts.push(c);
+                    }
+                    if let Some(c) = vol.conflicting_dir_lease(*new_parent, job_id)
+                        && !conflicts.contains(&c)
+                    {
+                        conflicts.push(c);
+                    }
+                }
+                if !conflicts.is_empty() {
+                    let first = conflicts[0];
+                    for (root_dir, _) in conflicts {
+                        self.issue_dir_recall_locked(
+                            state,
+                            volume_id,
+                            root_dir,
+                            RecallReason::RenameConflict,
+                            now_ms,
+                        )?;
+                    }
+                    return Ok(Some(Err(VolumeError::DirLeasePendingRecall {
+                        dir_inode: first.0,
+                        holder_job_id: first.1,
+                    })));
+                }
+            }
+            VolumeRequest::AcquireLease { inode, mode } => {
+                let (quiescing, dir_conflict, file_conflicts, reason) = {
+                    let vol = state
+                        .volumes
+                        .get(&volume_id)
+                        .ok_or(VolumeError::NoSuchVolume(volume_id))?;
+                    if vol.quiescing {
+                        (true, None, Vec::new(), RecallReason::WriteConflict)
+                    } else {
+                        let node = vol
+                            .inodes
+                            .get(inode)
+                            .ok_or_else(|| VolumeError::NotFound(format!("inode {inode}")))?;
+                        if node.attr.kind != FileKind::Regular {
+                            return Ok(Some(Err(VolumeError::IsDir(*inode))));
+                        }
+                        let dc = vol.conflicting_dir_lease(node.attr.parent, job_id);
+                        let mut fc = Vec::new();
+                        let reason = match mode {
+                            LeaseMode::Exclusive => RecallReason::ExclusiveConflict,
+                            LeaseMode::SharedWrite => RecallReason::WriteConflict,
+                        };
+                        if let Some(leases) = vol.file_leases.get(inode) {
+                            for (&other_job, lease) in leases {
+                                if other_job == job_id {
+                                    continue;
+                                }
+                                let conflicts = match (mode, lease.mode) {
+                                    (LeaseMode::Exclusive, _) => true,
+                                    (LeaseMode::SharedWrite, LeaseMode::Exclusive) => true,
+                                    (LeaseMode::SharedWrite, LeaseMode::SharedWrite) => false,
+                                };
+                                if conflicts {
+                                    fc.push(other_job);
+                                }
+                            }
+                        }
+                        (false, dc, fc, reason)
+                    }
+                };
+                if quiescing {
+                    return Ok(Some(Err(VolumeError::QuiesceInProgress(volume_id))));
+                }
+                if let Some((root_dir, holder)) = dir_conflict {
+                    self.issue_dir_recall_locked(
+                        state,
+                        volume_id,
+                        root_dir,
+                        RecallReason::DirLookup,
+                        now_ms,
+                    )?;
+                    return Ok(Some(Err(VolumeError::DirLeasePendingRecall {
+                        dir_inode: root_dir,
+                        holder_job_id: holder,
+                    })));
+                }
+                if !file_conflicts.is_empty() {
+                    let first_holder = file_conflicts[0];
+                    self.issue_file_recall_locked(
+                        state,
+                        volume_id,
+                        *inode,
+                        file_conflicts,
+                        reason,
+                        now_ms,
+                    )?;
+                    return Ok(Some(Ok(VolumeResponse::LeasePendingRecall {
+                        holder_job_id: first_holder,
+                    })));
+                }
+            }
+            VolumeRequest::AcquireDirLease { dir_inode, .. } => {
+                let (quiescing, conflict) = {
+                    let vol = state
+                        .volumes
+                        .get(&volume_id)
+                        .ok_or(VolumeError::NoSuchVolume(volume_id))?;
+                    if vol.quiescing {
+                        (true, None)
+                    } else {
+                        let node = vol
+                            .inodes
+                            .get(dir_inode)
+                            .ok_or_else(|| VolumeError::NotFound(format!("inode {dir_inode}")))?;
+                        if node.attr.kind != FileKind::Directory {
+                            return Ok(Some(Err(VolumeError::NotDir(*dir_inode))));
+                        }
+                        (false, vol.conflicting_dir_lease(*dir_inode, job_id))
+                    }
+                };
+                if quiescing {
+                    return Ok(Some(Err(VolumeError::QuiesceInProgress(volume_id))));
+                }
+                if let Some((root_dir, holder)) = conflict {
+                    self.issue_dir_recall_locked(
+                        state,
+                        volume_id,
+                        root_dir,
+                        RecallReason::ExclusiveConflict,
+                        now_ms,
+                    )?;
+                    return Ok(Some(Ok(VolumeResponse::DirLeasePendingRecall {
+                        holder_job_id: holder,
+                    })));
+                }
+            }
+            VolumeRequest::Truncate { inode, .. }
+            | VolumeRequest::Setattr {
+                inode,
+                size: Some(_),
+                ..
+            } => {
+                let holder = {
+                    let vol = state
+                        .volumes
+                        .get(&volume_id)
+                        .ok_or(VolumeError::NoSuchVolume(volume_id))?;
+                    vol.file_leases.get(inode).and_then(|leases| {
+                        leases.iter().find_map(|(&other_job, l)| {
+                            if other_job != job_id && l.mode == LeaseMode::Exclusive {
+                                Some(other_job)
+                            } else {
+                                None
+                            }
+                        })
+                    })
+                };
+                if let Some(holder_job_id) = holder {
+                    self.issue_file_recall_locked(
+                        state,
+                        volume_id,
+                        *inode,
+                        vec![holder_job_id],
+                        RecallReason::TruncateConflict,
+                        now_ms,
+                    )?;
+                    return Ok(Some(Err(VolumeError::LeasePendingRecall {
+                        inode: *inode,
+                        holder_job_id,
+                    })));
+                }
+            }
+            VolumeRequest::Lock { inode, kind, .. } if *kind != LockKind::Unlock => {
+                // Another job holding an Exclusive lease may have local locks not yet handed over;
+                // recall it first so it calls HandoverLocks + Publish + ReleaseLease (`B:F14.5`).
+                let holder = {
+                    let vol = state
+                        .volumes
+                        .get(&volume_id)
+                        .ok_or(VolumeError::NoSuchVolume(volume_id))?;
+                    vol.file_leases.get(inode).and_then(|leases| {
+                        leases.iter().find_map(|(&other_job, l)| {
+                            if other_job != job_id && l.mode == LeaseMode::Exclusive {
+                                Some(other_job)
+                            } else {
+                                None
+                            }
+                        })
+                    })
+                };
+                if let Some(holder_job_id) = holder {
+                    self.issue_file_recall_locked(
+                        state,
+                        volume_id,
+                        *inode,
+                        vec![holder_job_id],
+                        RecallReason::ExclusiveConflict,
+                        now_ms,
+                    )?;
+                    return Ok(Some(Err(VolumeError::LeasePendingRecall {
+                        inode: *inode,
+                        holder_job_id,
+                    })));
+                }
+            }
+            _ => {}
+        }
+        Ok(None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_import_bucket_prefix(
+        &self,
+        state: &mut ServiceState,
+        volume_id: VolumeId,
+        grant_id: u64,
+        bucket: String,
+        prefix: String,
+        target_dir: InodeId,
+        objects: Vec<ImportedBucketObject>,
+        eager: bool,
+    ) -> Result<VolumeResponse, VolumeError> {
+        {
+            let vol = state
+                .volumes
+                .get(&volume_id)
+                .ok_or(VolumeError::NoSuchVolume(volume_id))?;
+            let dir = vol
+                .inodes
+                .get(&target_dir)
+                .ok_or_else(|| VolumeError::NotFound(format!("inode {target_dir}")))?;
+            if dir.attr.kind != FileKind::Directory {
+                return Err(VolumeError::NotDir(target_dir));
+            }
+        }
+
+        let resolved_objs: Vec<ImportedBucketObject> = if !objects.is_empty() {
+            objects
+        } else {
+            let ext_store = self.external_store.as_deref().ok_or_else(|| {
+                VolumeError::ExternalStore(
+                    "external object store not configured for bucket import".into(),
+                )
+            })?;
+            ext_store
+                .list_prefix(&bucket, &prefix)?
+                .into_iter()
+                .map(|m| ImportedBucketObject {
+                    key: m.key,
+                    size: m.size,
+                    pin: m.pin,
+                    mtime_unix_ms: m.mtime_unix_ms,
+                })
+                .collect()
+        };
+
+        let mut files = Vec::with_capacity(resolved_objs.len());
+        let cap = DEFAULT_BLOB_CAP as u64;
+
+        for obj in resolved_objs {
+            let stripped = obj
+                .key
+                .strip_prefix(&prefix)
+                .unwrap_or(&obj.key)
+                .trim_start_matches('/');
+            if stripped.is_empty() {
+                continue;
+            }
+            let rel_path: Vec<String> = stripped
+                .split('/')
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect();
+            if rel_path.is_empty() {
+                continue;
+            }
+            for seg in &rel_path {
+                validate_name(seg)?;
+            }
+
+            let mut extents = Vec::new();
+            if obj.size > 0 {
+                if eager {
+                    let ext_store = self.external_store.as_deref().ok_or_else(|| {
+                        VolumeError::ExternalStore(
+                            "external object store not configured for eager bucket import".into(),
+                        )
+                    })?;
+                    let raw =
+                        ext_store.get_range_pinned(&bucket, &obj.key, &obj.pin, 0, obj.size)?;
+                    let mut off = 0u64;
+                    for chunk in raw.chunks(DEFAULT_BLOB_CAP) {
+                        let (blob_id, _) = self.store.put_data(chunk)?;
+                        let len = chunk.len() as u64;
+                        extents.push(ExtentDelta {
+                            file_offset: off,
+                            len,
+                            backing: ExtentBacking::Blob(BlobSlice {
+                                blob_id,
+                                offset: 0,
+                                len: chunk.len() as u32,
+                            }),
+                        });
+                        off += len;
+                    }
+                } else {
+                    let mut off = 0u64;
+                    while off < obj.size {
+                        let chunk = cap.min(obj.size - off);
+                        extents.push(ExtentDelta {
+                            file_offset: off,
+                            len: chunk,
+                            backing: ExtentBacking::External(ExternalExtentRef {
+                                grant_id,
+                                bucket: bucket.clone(),
+                                key: obj.key.clone(),
+                                pin: obj.pin.clone(),
+                                offset: off,
+                                len: chunk,
+                            }),
+                        });
+                        off += chunk;
+                    }
+                }
+            }
+
+            files.push(ResolvedImportFile {
+                rel_path,
+                size: obj.size,
+                mtime_unix_ms: obj.mtime_unix_ms,
+                extents,
+            });
+        }
+
+        // Pre-validate quotas before appending.
+        {
+            let vol = state
+                .volumes
+                .get(&volume_id)
+                .ok_or(VolumeError::NoSuchVolume(volume_id))?;
+            let total_new_bytes: u64 = files.iter().map(|f| f.size).sum();
+            vol.check_byte_quota(total_new_bytes)?;
+            vol.check_inode_quota(files.len() as u64)?;
+        }
+
+        let now = self.clock.now_unix_ms();
+        let (_, resp) = self.append_and_apply_locked(
+            state,
+            LogCommand::ApplyImport {
+                volume_id,
+                target_dir,
+                now_unix_ms: now,
+                files,
+            },
+        )?;
+        self.maybe_auto_flush_locked(state, volume_id)?;
+        Ok(resp)
+    }
+
+    fn handle_export_bucket_prefix(
+        &self,
+        state: &mut ServiceState,
+        volume_id: VolumeId,
+        bucket: String,
+        prefix: String,
+        source_dir: InodeId,
+    ) -> Result<VolumeResponse, VolumeError> {
+        let ext_store = self.external_store.as_deref().ok_or_else(|| {
+            VolumeError::ExternalStore(
+                "external object store not configured for bucket export".into(),
+            )
+        })?;
+
+        // Step 1: Collect all files under `source_dir` and their target object keys.
+        let export_files = {
+            let vol = state
+                .volumes
+                .get(&volume_id)
+                .ok_or(VolumeError::NoSuchVolume(volume_id))?;
+            let dir = vol
+                .inodes
+                .get(&source_dir)
+                .ok_or_else(|| VolumeError::NotFound(format!("inode {source_dir}")))?;
+            if dir.attr.kind != FileKind::Directory {
+                return Err(VolumeError::NotDir(source_dir));
+            }
+            let mut collected = Vec::new();
+            collect_export_files(vol, source_dir, "", &mut collected)?;
+            collected
+        };
+
+        let mut target_keys: BTreeSet<(String, String)> = BTreeSet::new();
+        let mut export_plan: Vec<(String, TreeInode)> = Vec::with_capacity(export_files.len());
+        for (rel_path, node) in export_files {
+            let key = join_bucket_key(&prefix, &rel_path);
+            target_keys.insert((bucket.clone(), key.clone()));
+            export_plan.push((key, node));
+        }
+
+        // Step 2: Materialize EVERY external extent in ANY retained snapshot or live volume
+        // referencing `(bucket, key)` in `target_keys` into immutable BlobStore data blobs
+        // BEFORE overwriting any bucket object (`B:F17.2`)!
+        let mut rewritten_snapshots: Vec<(VolumeId, SnapshotId, BlobId)> = Vec::new();
+        let mut materialized_extents: Vec<MaterializedLiveExtent> = Vec::new();
+        let mut materialized_count = 0u64;
+
+        for (&vid, vol) in &state.volumes {
+            // 2a. Check every retained snapshot root.
+            for snap in &vol.snapshots {
+                let (mut tree_snap, _) = VolumeTreeSnapshot::load(&*self.store, snap.root_blob)?;
+                let mut snap_dirty = false;
+                for node in tree_snap.inodes.values_mut() {
+                    for ext in node.extents.values_mut() {
+                        if let ExtentBacking::External(ext_ref) = &ext.backing
+                            && target_keys.contains(&(ext_ref.bucket.clone(), ext_ref.key.clone()))
+                        {
+                            let raw = ext_store.get_range_pinned(
+                                &ext_ref.bucket,
+                                &ext_ref.key,
+                                &ext_ref.pin,
+                                ext_ref.offset,
+                                ext_ref.len,
+                            )?;
+                            let (blob_id, _) = self.store.put_data(&raw)?;
+                            ext.backing = ExtentBacking::Blob(BlobSlice {
+                                blob_id,
+                                offset: 0,
+                                len: raw.len() as u32,
+                            });
+                            snap_dirty = true;
+                            materialized_count += 1;
+                        }
+                    }
+                }
+                if snap_dirty {
+                    let (new_root, _) = tree_snap.store(&*self.store)?;
+                    rewritten_snapshots.push((vid, snap.snapshot_id, new_root));
+                }
+            }
+
+            // 2b. Check every live inode in this volume (including other volumes and unmodified
+            // files in the exporting volume so no live inode keeps a broken old ETag pin!).
+            for node in vol.inodes.values() {
+                for ext in node.extents.values() {
+                    if let ExtentBacking::External(ext_ref) = &ext.backing
+                        && target_keys.contains(&(ext_ref.bucket.clone(), ext_ref.key.clone()))
+                    {
+                        let raw = ext_store.get_range_pinned(
+                            &ext_ref.bucket,
+                            &ext_ref.key,
+                            &ext_ref.pin,
+                            ext_ref.offset,
+                            ext_ref.len,
+                        )?;
+                        let (blob_id, _) = self.store.put_data(&raw)?;
+                        materialized_extents.push(MaterializedLiveExtent {
+                            volume_id: vid,
+                            inode: node.attr.inode,
+                            file_offset: ext.file_offset,
+                            new_backing: ExtentBacking::Blob(BlobSlice {
+                                blob_id,
+                                offset: 0,
+                                len: raw.len() as u32,
+                            }),
+                        });
+                        materialized_count += 1;
+                    }
+                }
+            }
+        }
+
+        let rewritten_snapshot_count = rewritten_snapshots.len() as u64;
+        if !rewritten_snapshots.is_empty() || !materialized_extents.is_empty() {
+            self.append_and_apply_locked(
+                state,
+                LogCommand::ExportMaterialized {
+                    rewritten_snapshots,
+                    materialized_extents,
+                },
+            )?;
+        }
+
+        // Step 3: Read current live file bytes (now safely backed by BlobStore or unconflicted
+        // external pins) and write each object to the destination bucket prefix!
+        let now = self.clock.now_unix_ms();
+        let mut files_exported = 0u64;
+        let mut bytes_exported = 0u64;
+
+        for (key, orig_node) in export_plan {
+            let current_node = state
+                .volumes
+                .get(&volume_id)
+                .and_then(|v| v.inodes.get(&orig_node.attr.inode))
+                .cloned()
+                .unwrap_or(orig_node);
+            let data = read_inode_bytes(&*self.store, Some(ext_store), &current_node)?;
+            ext_store.put_object(&bucket, &key, &data, now)?;
+            files_exported += 1;
+            bytes_exported += data.len() as u64;
+        }
+
+        Ok(VolumeResponse::ExportBucket {
+            files_exported,
+            bytes_exported,
+            materialized_extents: materialized_count,
+            rewritten_snapshots: rewritten_snapshot_count,
+        })
+    }
+}
+
+fn join_bucket_key(prefix: &str, rel_path: &str) -> String {
+    if prefix.is_empty() {
+        rel_path.to_owned()
+    } else if prefix.ends_with('/') {
+        format!("{prefix}{rel_path}")
+    } else {
+        format!("{prefix}/{rel_path}")
+    }
+}
+
+fn collect_export_files(
+    vol: &VolumeState,
+    dir_ino: InodeId,
+    cur_rel: &str,
+    out: &mut Vec<(String, TreeInode)>,
+) -> Result<(), VolumeError> {
+    let dir = vol
+        .inodes
+        .get(&dir_ino)
+        .ok_or_else(|| VolumeError::NotFound(format!("inode {dir_ino}")))?;
+    for (name, &child_ino) in &dir.entries {
+        let child = vol
+            .inodes
+            .get(&child_ino)
+            .ok_or_else(|| VolumeError::NotFound(format!("inode {child_ino}")))?;
+        let next_rel = if cur_rel.is_empty() {
+            name.clone()
+        } else {
+            format!("{cur_rel}/{name}")
+        };
+        match child.attr.kind {
+            FileKind::Regular => out.push((next_rel, child.clone())),
+            FileKind::Directory => collect_export_files(vol, child_ino, &next_rel, out)?,
+            FileKind::Symlink => {}
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Read-only execution and dry-run validation
+// ---------------------------------------------------------------------------
+
+fn apply_read_only_request(
+    state: &ServiceState,
+    volume_id: VolumeId,
+    job_id: JobId,
+    req: &VolumeRequest,
+) -> Result<VolumeResponse, VolumeError> {
+    let vol = state
+        .volumes
+        .get(&volume_id)
+        .ok_or(VolumeError::NoSuchVolume(volume_id))?;
+    match req {
+        VolumeRequest::Lookup { parent, name } => {
+            validate_name(name)?;
+            let dir = vol
+                .inodes
+                .get(parent)
+                .ok_or_else(|| VolumeError::NotFound(format!("inode {parent}")))?;
+            if dir.attr.kind != FileKind::Directory {
+                return Err(VolumeError::NotDir(*parent));
+            }
+            let &child_ino = dir
+                .entries
+                .get(name)
+                .ok_or_else(|| VolumeError::NotFound(format!("{parent}/{name}")))?;
+            let child = vol
+                .inodes
+                .get(&child_ino)
+                .ok_or_else(|| VolumeError::NotFound(format!("inode {child_ino}")))?;
+            Ok(VolumeResponse::Attr {
+                attr: child.attr.clone(),
+            })
+        }
+        VolumeRequest::Readdir { dir } => {
+            let dir_node = vol
+                .inodes
+                .get(dir)
+                .ok_or_else(|| VolumeError::NotFound(format!("inode {dir}")))?;
+            if dir_node.attr.kind != FileKind::Directory {
+                return Err(VolumeError::NotDir(*dir));
+            }
+            let mut entries = Vec::with_capacity(dir_node.entries.len());
+            for (name, &child_ino) in &dir_node.entries {
+                if let Some(child) = vol.inodes.get(&child_ino) {
+                    entries.push(DirEntry {
+                        name: name.clone(),
+                        inode: child_ino,
+                        kind: child.attr.kind,
+                    });
+                }
+            }
+            Ok(VolumeResponse::Readdir { entries })
+        }
+        VolumeRequest::Getattr { inode } => {
+            let node = vol
+                .inodes
+                .get(inode)
+                .ok_or_else(|| VolumeError::NotFound(format!("inode {inode}")))?;
+            Ok(VolumeResponse::Getattr {
+                attr: node.attr.clone(),
+                extents: node.extents.values().cloned().collect(),
+            })
+        }
+        VolumeRequest::CheckWritableSharedMmap { inode } => {
+            let node = vol
+                .inodes
+                .get(inode)
+                .ok_or_else(|| VolumeError::NotFound(format!("inode {inode}")))?;
+            if node.attr.kind != FileKind::Regular {
+                return Err(VolumeError::IsDir(*inode));
+            }
+            let holder_epoch = vol
+                .file_leases
+                .get(inode)
+                .and_then(|m| m.get(&job_id))
+                .and_then(|l| (l.mode == LeaseMode::Exclusive).then_some(l.epoch));
+            Ok(VolumeResponse::WritableSharedMmapAllowed {
+                allowed: holder_epoch.is_some(),
+                holder_epoch,
+            })
+        }
+        _ => Err(VolumeError::InvalidArgument(
+            "non-read-only request dispatched to read-only handler".into(),
+        )),
+    }
+}
+
+fn validate_mutating_request(
+    state: &ServiceState,
+    config: &VolumeServiceConfig,
+    volume_id: VolumeId,
+    job_id: JobId,
+    req: &VolumeRequest,
+) -> Result<(), VolumeError> {
+    // Dry-run against a clone of the single volume state (fast, guarantees 100% identical checks).
+    let mut vol_clone = state
+        .volumes
+        .get(&volume_id)
+        .ok_or(VolumeError::NoSuchVolume(volume_id))?
+        .clone();
+    let _ = apply_volume_mutation(&mut vol_clone, config, job_id, 0, req)?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic state-machine application (live + WAL replay)
+// ---------------------------------------------------------------------------
+
+fn apply_log_command(
+    state: &mut ServiceState,
+    store: &dyn BlobStore,
+    config: &VolumeServiceConfig,
+    log_index: u64,
+    cmd: LogCommand,
+    is_replay: bool,
+) -> Result<VolumeResponse, VolumeError> {
+    match cmd {
+        LogCommand::CreateVolume {
+            volume_id,
+            config: vol_cfg,
+            initial_root_blob,
+            created_unix_ms,
+        } => {
+            let cow_tree = if !initial_root_blob.is_zero() {
+                VolumeTreeSnapshot::load(store, initial_root_blob)
+                    .map(|(_, cow)| cow)
+                    .unwrap_or(CowVolumeTree {
+                        shard_blobs: BTreeMap::new(),
+                        committed_root: initial_root_blob,
+                        committed_log_index: 0,
+                    })
+            } else {
+                CowVolumeTree::default()
+            };
+            let vol = VolumeState::new(vol_cfg, created_unix_ms, cow_tree);
+            state.volumes.insert(volume_id, vol);
+            Ok(VolumeResponse::VolumeCreated {
+                volume_id,
+                root_inode: ROOT_INODE,
+                root_blob: initial_root_blob,
+            })
+        }
+        LogCommand::OpenSession {
+            volume_id,
+            job_id,
+            placement_epoch,
+            held_leases,
+        } => {
+            let vol = state
+                .volumes
+                .get(&volume_id)
+                .ok_or(VolumeError::NoSuchVolume(volume_id))?;
+
+            let mut revoked_leases = Vec::new();
+            for held in &held_leases {
+                let valid = match *held {
+                    HeldLease::File { inode, mode, epoch } => vol
+                        .file_leases
+                        .get(&inode)
+                        .and_then(|m| m.get(&job_id))
+                        .is_some_and(|l| l.mode == mode && l.epoch == epoch),
+                    HeldLease::Dir { dir_inode, epoch } => vol
+                        .dir_leases
+                        .get(&dir_inode)
+                        .is_some_and(|dl| dl.job_id == job_id && dl.epoch == epoch),
+                };
+                if !valid {
+                    revoked_leases.push(*held);
+                }
+            }
+
+            if let Some(old) = state.active_sessions.remove(&(volume_id, job_id)) {
+                state.session_to_key.remove(&old.session_id);
+                state.fenced_sessions.insert(old.session_id);
+            }
+
+            let session_id = state.next_session_id;
+            state.next_session_id = state.next_session_id.saturating_add(1);
+            state.active_sessions.insert(
+                (volume_id, job_id),
+                SessionState {
+                    session_id,
+                    placement_epoch,
+                    applied_seqs: BTreeMap::new(),
+                },
+            );
+            state.session_to_key.insert(session_id, (volume_id, job_id));
+
+            Ok(VolumeResponse::SessionOpened {
+                session_id,
+                leader_term: LeaderTerm(1),
+                revoked_leases,
+            })
+        }
+        LogCommand::SessionOp {
+            session_id,
+            seq,
+            now_unix_ms,
+            request,
+        } => {
+            let (volume_id, job_id) = state.resolve_session(session_id)?;
+            if seq > 0
+                && let Some(session) = state.active_sessions.get(&(volume_id, job_id))
+                && let Some(cached) = session.applied_seqs.get(&seq)
+            {
+                return Ok(cached.clone());
+            }
+
+            let vol = state
+                .volumes
+                .get_mut(&volume_id)
+                .ok_or(VolumeError::NoSuchVolume(volume_id))?;
+            let resp = apply_volume_mutation(vol, config, job_id, now_unix_ms, &request)?;
+
+            if seq > 0
+                && !matches!(
+                    resp,
+                    VolumeResponse::LeasePendingRecall { .. }
+                        | VolumeResponse::DirLeasePendingRecall { .. }
+                )
+                && let Some(session) = state.active_sessions.get_mut(&(volume_id, job_id))
+            {
+                session.applied_seqs.insert(seq, resp.clone());
+                while session.applied_seqs.len() > config.max_session_dedup_entries {
+                    if let Some(&oldest) = session.applied_seqs.keys().next() {
+                        session.applied_seqs.remove(&oldest);
+                    } else {
+                        break;
+                    }
+                }
+            }
+
+            Ok(resp)
+        }
+        LogCommand::AnnouncePause {
+            job_id,
+            until_unix_ms,
+        } => {
+            let entry = state.pauses.entry(job_id).or_insert(0);
+            *entry = (*entry).max(until_unix_ms);
+            Ok(VolumeResponse::Unit)
+        }
+        LogCommand::IssueFileRecall {
+            volume_id,
+            inode,
+            targets,
+            reason,
+            issued_at_ms,
+            silence_deadline_ms,
+        } => {
+            let mut notices = Vec::new();
+            if let Some(vol) = state.volumes.get_mut(&volume_id)
+                && let Some(leases) = vol.file_leases.get_mut(&inode)
+            {
+                for target_job in targets {
+                    if let Some(lease) = leases.get_mut(&target_job)
+                        && lease.recall.is_none()
+                    {
+                        lease.recall = Some(RecallState {
+                            issued_at_ms,
+                            silence_deadline_ms,
+                            last_bytes_remaining: None,
+                            reason,
+                        });
+                        notices.push((
+                            target_job,
+                            RecallNotice::FileRecall {
+                                volume_id,
+                                inode,
+                                epoch: lease.epoch,
+                                reason,
+                            },
+                        ));
+                    }
+                }
+            }
+            for (target_job, notice) in notices {
+                state.push_recall(volume_id, target_job, notice);
+            }
+            Ok(VolumeResponse::Unit)
+        }
+        LogCommand::IssueDirRecall {
+            volume_id,
+            dir_inode,
+            reason,
+            issued_at_ms,
+            silence_deadline_ms,
+        } => {
+            let notice = if let Some(vol) = state.volumes.get_mut(&volume_id)
+                && let Some(dl) = vol.dir_leases.get_mut(&dir_inode)
+                && dl.recall.is_none()
+            {
+                dl.recall = Some(RecallState {
+                    issued_at_ms,
+                    silence_deadline_ms,
+                    last_bytes_remaining: None,
+                    reason,
+                });
+                Some((
+                    dl.job_id,
+                    RecallNotice::DirRecall {
+                        volume_id,
+                        dir_inode,
+                        epoch: dl.epoch,
+                        reason,
+                    },
+                ))
+            } else {
+                None
+            };
+            if let Some((target_job, n)) = notice {
+                state.push_recall(volume_id, target_job, n);
+            }
+            Ok(VolumeResponse::Unit)
+        }
+        LogCommand::StartQuiesce {
+            volume_id,
+            issued_at_ms,
+            silence_deadline_ms,
+        } => {
+            let mut notices = Vec::new();
+            if let Some(vol) = state.volumes.get_mut(&volume_id) {
+                vol.quiescing = true;
+                for (&inode, leases) in &mut vol.file_leases {
+                    for (&job_id, lease) in leases.iter_mut() {
+                        if lease.recall.is_none() {
+                            lease.recall = Some(RecallState {
+                                issued_at_ms,
+                                silence_deadline_ms,
+                                last_bytes_remaining: None,
+                                reason: RecallReason::SnapshotQuiesce,
+                            });
+                            notices.push((
+                                job_id,
+                                RecallNotice::FileRecall {
+                                    volume_id,
+                                    inode,
+                                    epoch: lease.epoch,
+                                    reason: RecallReason::SnapshotQuiesce,
+                                },
+                            ));
+                        }
+                    }
+                }
+                for (&dir_inode, dl) in &mut vol.dir_leases {
+                    if dl.recall.is_none() {
+                        dl.recall = Some(RecallState {
+                            issued_at_ms,
+                            silence_deadline_ms,
+                            last_bytes_remaining: None,
+                            reason: RecallReason::SnapshotQuiesce,
+                        });
+                        notices.push((
+                            dl.job_id,
+                            RecallNotice::DirRecall {
+                                volume_id,
+                                dir_inode,
+                                epoch: dl.epoch,
+                                reason: RecallReason::SnapshotQuiesce,
+                            },
+                        ));
+                    }
+                }
+            }
+            for (target_job, notice) in notices {
+                state.push_recall(volume_id, target_job, notice);
+            }
+            Ok(VolumeResponse::Unit)
+        }
+        LogCommand::CommitSnapshot {
+            volume_id,
+            snapshot_id,
+            root_blob,
+            log_index: snap_log_index,
+            created_unix_ms,
+        } => {
+            let vol = state
+                .volumes
+                .get_mut(&volume_id)
+                .ok_or(VolumeError::NoSuchVolume(volume_id))?;
+            vol.quiescing = false;
+            vol.next_snapshot_id = vol.next_snapshot_id.max(snapshot_id.saturating_add(1));
+            vol.snapshots.push(SnapshotRecord {
+                snapshot_id,
+                root_blob,
+                log_index: snap_log_index,
+                created_unix_ms,
+            });
+            vol.dirty_shards.clear();
+            vol.dirty_ops = 0;
+            vol.unflushed_tail_blobs.clear();
+            if is_replay {
+                if let Ok((_, cow)) = VolumeTreeSnapshot::load(store, root_blob) {
+                    vol.cow_tree = cow;
+                } else {
+                    vol.cow_tree.committed_root = root_blob;
+                    vol.cow_tree.committed_log_index = snap_log_index;
+                }
+            }
+            Ok(VolumeResponse::Snapshot {
+                snapshot_id,
+                root_blob,
+                log_index: snap_log_index,
+            })
+        }
+        LogCommand::RootFlushed {
+            volume_id,
+            root_blob,
+            log_index: flushed_idx,
+        } => {
+            let vol = state
+                .volumes
+                .get_mut(&volume_id)
+                .ok_or(VolumeError::NoSuchVolume(volume_id))?;
+            vol.dirty_shards.clear();
+            vol.dirty_ops = 0;
+            vol.unflushed_tail_blobs.clear();
+            if is_replay {
+                if let Ok((_, cow)) = VolumeTreeSnapshot::load(store, root_blob) {
+                    vol.cow_tree = cow;
+                } else {
+                    vol.cow_tree.committed_root = root_blob;
+                    vol.cow_tree.committed_log_index = flushed_idx;
+                }
+            }
+            Ok(VolumeResponse::Unit)
+        }
+        LogCommand::RevokeFileLease {
+            volume_id,
+            inode,
+            job_id,
+            epoch,
+        } => {
+            if let Some(vol) = state.volumes.get_mut(&volume_id)
+                && let Some(leases) = vol.file_leases.get_mut(&inode)
+                && leases.get(&job_id).is_some_and(|l| l.epoch == epoch)
+            {
+                leases.remove(&job_id);
+                if leases.is_empty() {
+                    vol.file_leases.remove(&inode);
+                }
+            }
+            Ok(VolumeResponse::Unit)
+        }
+        LogCommand::RevokeDirLease {
+            volume_id,
+            dir_inode,
+            epoch,
+        } => {
+            if let Some(vol) = state.volumes.get_mut(&volume_id)
+                && vol
+                    .dir_leases
+                    .get(&dir_inode)
+                    .is_some_and(|dl| dl.epoch == epoch)
+            {
+                vol.remove_dir_lease(dir_inode);
+            }
+            Ok(VolumeResponse::Unit)
+        }
+        LogCommand::LeaderChange {
+            new_term: _,
+            grace_until_ms,
+        } => {
+            state.leader_grace_until_ms = state.leader_grace_until_ms.max(grace_until_ms);
+            for vol in state.volumes.values_mut() {
+                for leases in vol.file_leases.values_mut() {
+                    for lease in leases.values_mut() {
+                        if let Some(recall) = &mut lease.recall {
+                            recall.silence_deadline_ms =
+                                recall.silence_deadline_ms.max(grace_until_ms);
+                        }
+                    }
+                }
+                for dl in vol.dir_leases.values_mut() {
+                    if let Some(recall) = &mut dl.recall {
+                        recall.silence_deadline_ms = recall.silence_deadline_ms.max(grace_until_ms);
+                    }
+                }
+            }
+            Ok(VolumeResponse::Unit)
+        }
+        LogCommand::ApplyImport {
+            volume_id,
+            target_dir,
+            now_unix_ms,
+            files,
+        } => {
+            let vol = state
+                .volumes
+                .get_mut(&volume_id)
+                .ok_or(VolumeError::NoSuchVolume(volume_id))?;
+            let (uid, gid) = vol.config.ownership.map_to_canonical(0, 0)?;
+            let mut files_imported = 0u64;
+            let mut dirs_created = 0u64;
+            let mut bytes_imported = 0u64;
+
+            for file in files {
+                let mut cur_dir = target_dir;
+                let depth = file.rel_path.len();
+                for dir_name in &file.rel_path[..depth - 1] {
+                    let existing = vol
+                        .inodes
+                        .get(&cur_dir)
+                        .and_then(|d| d.entries.get(dir_name).copied());
+                    if let Some(child_ino) = existing {
+                        let child = vol
+                            .inodes
+                            .get(&child_ino)
+                            .ok_or_else(|| VolumeError::NotFound(format!("inode {child_ino}")))?;
+                        if child.attr.kind != FileKind::Directory {
+                            return Err(VolumeError::NotDir(child_ino));
+                        }
+                        cur_dir = child_ino;
+                    } else {
+                        vol.check_inode_quota(1)?;
+                        let new_dir = vol.alloc_inode();
+                        vol.inodes.insert(
+                            new_dir,
+                            TreeInode {
+                                attr: InodeAttr {
+                                    inode: new_dir,
+                                    parent: cur_dir,
+                                    kind: FileKind::Directory,
+                                    mode: 0o755,
+                                    uid,
+                                    gid,
+                                    size: 0,
+                                    mtime_unix_ms: now_unix_ms,
+                                    atime_unix_ms: now_unix_ms,
+                                    nlink: 2,
+                                },
+                                entries: BTreeMap::new(),
+                                extents: BTreeMap::new(),
+                            },
+                        );
+                        if let Some(parent_node) = vol.inodes.get_mut(&cur_dir) {
+                            parent_node.entries.insert(dir_name.clone(), new_dir);
+                            parent_node.attr.nlink = parent_node.attr.nlink.saturating_add(1);
+                            parent_node.attr.mtime_unix_ms = now_unix_ms;
+                        }
+                        vol.used_inodes += 1;
+                        vol.mark_dirty_inode(cur_dir);
+                        vol.mark_dirty_inode(new_dir);
+                        dirs_created += 1;
+                        cur_dir = new_dir;
+                    }
+                }
+
+                let file_name = &file.rel_path[depth - 1];
+                let existing = vol
+                    .inodes
+                    .get(&cur_dir)
+                    .and_then(|d| d.entries.get(file_name).copied());
+
+                if let Some(old_ino) = existing {
+                    let old_size = vol.inodes.get(&old_ino).map_or(0, |n| n.attr.size);
+                    if file.size > old_size {
+                        vol.check_byte_quota(file.size - old_size)?;
+                        vol.used_bytes += file.size - old_size;
+                    } else {
+                        vol.used_bytes = vol.used_bytes.saturating_sub(old_size - file.size);
+                    }
+                    let mut extents = BTreeMap::new();
+                    for delta in file.extents {
+                        vol.record_backing_blobs(&delta.backing);
+                        apply_extent_delta(&mut extents, delta)?;
+                    }
+                    if let Some(node) = vol.inodes.get_mut(&old_ino) {
+                        node.extents = extents;
+                        node.attr.size = file.size;
+                        node.attr.mtime_unix_ms = file.mtime_unix_ms;
+                    }
+                    vol.mark_dirty_inode(old_ino);
+                } else {
+                    vol.check_inode_quota(1)?;
+                    vol.check_byte_quota(file.size)?;
+                    let new_ino = vol.alloc_inode();
+                    let mut extents = BTreeMap::new();
+                    for delta in file.extents {
+                        vol.record_backing_blobs(&delta.backing);
+                        apply_extent_delta(&mut extents, delta)?;
+                    }
+                    vol.inodes.insert(
+                        new_ino,
+                        TreeInode {
+                            attr: InodeAttr {
+                                inode: new_ino,
+                                parent: cur_dir,
+                                kind: FileKind::Regular,
+                                mode: 0o644,
+                                uid,
+                                gid,
+                                size: file.size,
+                                mtime_unix_ms: file.mtime_unix_ms,
+                                atime_unix_ms: now_unix_ms,
+                                nlink: 1,
+                            },
+                            entries: BTreeMap::new(),
+                            extents,
+                        },
+                    );
+                    if let Some(parent_node) = vol.inodes.get_mut(&cur_dir) {
+                        parent_node.entries.insert(file_name.clone(), new_ino);
+                        parent_node.attr.mtime_unix_ms = now_unix_ms;
+                    }
+                    vol.used_inodes += 1;
+                    vol.used_bytes += file.size;
+                    vol.mark_dirty_inode(cur_dir);
+                    vol.mark_dirty_inode(new_ino);
+                }
+
+                files_imported += 1;
+                bytes_imported += file.size;
+            }
+
+            let _ = log_index;
+            Ok(VolumeResponse::ImportBucket {
+                files_imported,
+                dirs_created,
+                bytes_imported,
+            })
+        }
+        LogCommand::ExportMaterialized {
+            rewritten_snapshots,
+            materialized_extents,
+        } => {
+            for (vid, sid, new_root) in rewritten_snapshots {
+                if let Some(vol) = state.volumes.get_mut(&vid)
+                    && let Some(snap) = vol.snapshots.iter_mut().find(|s| s.snapshot_id == sid)
+                {
+                    snap.root_blob = new_root;
+                }
+            }
+            for m in materialized_extents {
+                if let Some(vol) = state.volumes.get_mut(&m.volume_id) {
+                    vol.record_backing_blobs(&m.new_backing);
+                    if let Some(node) = vol.inodes.get_mut(&m.inode)
+                        && let Some(ext) = node.extents.get_mut(&m.file_offset)
+                    {
+                        ext.backing = m.new_backing;
+                        ext.version = ext.version.saturating_add(1);
+                    }
+                    vol.mark_dirty_inode(m.inode);
+                }
+            }
+            Ok(VolumeResponse::Unit)
+        }
+    }
+}
+
+fn apply_volume_mutation(
+    vol: &mut VolumeState,
+    config: &VolumeServiceConfig,
+    job_id: JobId,
+    now_ms: u64,
+    req: &VolumeRequest,
+) -> Result<VolumeResponse, VolumeError> {
+    match req {
+        VolumeRequest::Create {
+            parent,
+            name,
+            mode,
+            uid,
+            gid,
+            exclusive,
+        } => {
+            validate_name(name)?;
+            let parent_node = vol
+                .inodes
+                .get(parent)
+                .ok_or_else(|| VolumeError::NotFound(format!("inode {parent}")))?;
+            if parent_node.attr.kind != FileKind::Directory {
+                return Err(VolumeError::NotDir(*parent));
+            }
+            if let Some(&existing_ino) = parent_node.entries.get(name) {
+                if *exclusive {
+                    return Err(VolumeError::AlreadyExists(format!("{parent}/{name}")));
+                }
+                let existing = vol
+                    .inodes
+                    .get(&existing_ino)
+                    .ok_or_else(|| VolumeError::NotFound(format!("inode {existing_ino}")))?;
+                if existing.attr.kind == FileKind::Directory {
+                    return Err(VolumeError::IsDir(existing_ino));
+                }
+                return Ok(VolumeResponse::Attr {
+                    attr: existing.attr.clone(),
+                });
+            }
+
+            vol.check_inode_quota(1)?;
+            let (mapped_uid, mapped_gid) = vol.config.ownership.map_to_canonical(*uid, *gid)?;
+            let ino = vol.alloc_inode();
+            let attr = InodeAttr {
+                inode: ino,
+                parent: *parent,
+                kind: FileKind::Regular,
+                mode: *mode,
+                uid: mapped_uid,
+                gid: mapped_gid,
+                size: 0,
+                mtime_unix_ms: now_ms,
+                atime_unix_ms: now_ms,
+                nlink: 1,
+            };
+            vol.inodes.insert(
+                ino,
+                TreeInode {
+                    attr: attr.clone(),
+                    entries: BTreeMap::new(),
+                    extents: BTreeMap::new(),
+                },
+            );
+            let p = vol.inodes.get_mut(parent).expect("parent exists");
+            p.entries.insert(name.clone(), ino);
+            p.attr.mtime_unix_ms = now_ms;
+            vol.used_inodes += 1;
+            vol.mark_dirty_inode(*parent);
+            vol.mark_dirty_inode(ino);
+            Ok(VolumeResponse::Attr { attr })
+        }
+        VolumeRequest::Mkdir {
+            parent,
+            name,
+            mode,
+            uid,
+            gid,
+        } => {
+            validate_name(name)?;
+            let parent_node = vol
+                .inodes
+                .get(parent)
+                .ok_or_else(|| VolumeError::NotFound(format!("inode {parent}")))?;
+            if parent_node.attr.kind != FileKind::Directory {
+                return Err(VolumeError::NotDir(*parent));
+            }
+            if parent_node.entries.contains_key(name) {
+                return Err(VolumeError::AlreadyExists(format!("{parent}/{name}")));
+            }
+            vol.check_inode_quota(1)?;
+            let (mapped_uid, mapped_gid) = vol.config.ownership.map_to_canonical(*uid, *gid)?;
+            let ino = vol.alloc_inode();
+            let attr = InodeAttr {
+                inode: ino,
+                parent: *parent,
+                kind: FileKind::Directory,
+                mode: *mode,
+                uid: mapped_uid,
+                gid: mapped_gid,
+                size: 0,
+                mtime_unix_ms: now_ms,
+                atime_unix_ms: now_ms,
+                nlink: 2,
+            };
+            vol.inodes.insert(
+                ino,
+                TreeInode {
+                    attr: attr.clone(),
+                    entries: BTreeMap::new(),
+                    extents: BTreeMap::new(),
+                },
+            );
+            let p = vol.inodes.get_mut(parent).expect("parent exists");
+            p.entries.insert(name.clone(), ino);
+            p.attr.nlink = p.attr.nlink.saturating_add(1);
+            p.attr.mtime_unix_ms = now_ms;
+            vol.used_inodes += 1;
+            vol.mark_dirty_inode(*parent);
+            vol.mark_dirty_inode(ino);
+            Ok(VolumeResponse::Attr { attr })
+        }
+        VolumeRequest::Unlink {
+            parent,
+            name,
+            is_dir,
+        } => {
+            validate_name(name)?;
+            let child_ino = {
+                let p = vol
+                    .inodes
+                    .get(parent)
+                    .ok_or_else(|| VolumeError::NotFound(format!("inode {parent}")))?;
+                if p.attr.kind != FileKind::Directory {
+                    return Err(VolumeError::NotDir(*parent));
+                }
+                *p.entries
+                    .get(name)
+                    .ok_or_else(|| VolumeError::NotFound(format!("{parent}/{name}")))?
+            };
+            if child_ino == ROOT_INODE {
+                return Err(VolumeError::InvalidArgument(
+                    "cannot unlink root directory".into(),
+                ));
+            }
+            let (kind, child_size, empty) = {
+                let child = vol
+                    .inodes
+                    .get(&child_ino)
+                    .ok_or_else(|| VolumeError::NotFound(format!("inode {child_ino}")))?;
+                (child.attr.kind, child.attr.size, child.entries.is_empty())
+            };
+            if *is_dir {
+                if kind != FileKind::Directory {
+                    return Err(VolumeError::NotDir(child_ino));
+                }
+                if !empty {
+                    return Err(VolumeError::NotEmpty(child_ino));
+                }
+            } else if kind == FileKind::Directory {
+                return Err(VolumeError::IsDir(child_ino));
+            }
+
+            if let Some(p) = vol.inodes.get_mut(parent) {
+                p.entries.remove(name);
+                if *is_dir {
+                    p.attr.nlink = p.attr.nlink.saturating_sub(1);
+                }
+                p.attr.mtime_unix_ms = now_ms;
+            }
+            vol.inodes.remove(&child_ino);
+            vol.file_leases.remove(&child_ino);
+            vol.locks.remove(&child_ino);
+            vol.remove_dir_lease(child_ino);
+            vol.used_inodes = vol.used_inodes.saturating_sub(1);
+            vol.used_bytes = vol.used_bytes.saturating_sub(child_size);
+            vol.mark_dirty_inode(*parent);
+            vol.mark_dirty_inode(child_ino);
+            Ok(VolumeResponse::Unit)
+        }
+        VolumeRequest::Rename {
+            old_parent,
+            old_name,
+            new_parent,
+            new_name,
+        } => {
+            validate_name(old_name)?;
+            validate_name(new_name)?;
+            let src_ino = {
+                let op = vol
+                    .inodes
+                    .get(old_parent)
+                    .ok_or_else(|| VolumeError::NotFound(format!("inode {old_parent}")))?;
+                if op.attr.kind != FileKind::Directory {
+                    return Err(VolumeError::NotDir(*old_parent));
+                }
+                *op.entries
+                    .get(old_name)
+                    .ok_or_else(|| VolumeError::NotFound(format!("{old_parent}/{old_name}")))?
+            };
+            let dst_existing = {
+                let np = vol
+                    .inodes
+                    .get(new_parent)
+                    .ok_or_else(|| VolumeError::NotFound(format!("inode {new_parent}")))?;
+                if np.attr.kind != FileKind::Directory {
+                    return Err(VolumeError::NotDir(*new_parent));
+                }
+                np.entries.get(new_name).copied()
+            };
+
+            if old_parent == new_parent && old_name == new_name {
+                return Ok(VolumeResponse::Unit);
+            }
+            if dst_existing == Some(src_ino) {
+                return Ok(VolumeResponse::Unit);
+            }
+
+            let src_kind = vol
+                .inodes
+                .get(&src_ino)
+                .ok_or_else(|| VolumeError::NotFound(format!("inode {src_ino}")))?
+                .attr
+                .kind;
+
+            // Ancestor loop check when moving a directory: walk up from `new_parent` to `ROOT_INODE`.
+            if src_kind == FileKind::Directory {
+                let mut cur = *new_parent;
+                loop {
+                    if cur == src_ino {
+                        return Err(VolumeError::LoopDetected {
+                            src: src_ino,
+                            dst_parent: *new_parent,
+                        });
+                    }
+                    if cur == ROOT_INODE {
+                        break;
+                    }
+                    cur = vol
+                        .inodes
+                        .get(&cur)
+                        .ok_or_else(|| VolumeError::NotFound(format!("inode {cur}")))?
+                        .attr
+                        .parent;
+                }
+            }
+
+            // Validate replacement compatibility if destination already exists.
+            if let Some(dst_ino) = dst_existing {
+                let dst_node = vol
+                    .inodes
+                    .get(&dst_ino)
+                    .ok_or_else(|| VolumeError::NotFound(format!("inode {dst_ino}")))?;
+                if src_kind == FileKind::Directory {
+                    if dst_node.attr.kind != FileKind::Directory {
+                        return Err(VolumeError::NotDir(dst_ino));
+                    }
+                    if !dst_node.entries.is_empty() {
+                        return Err(VolumeError::NotEmpty(dst_ino));
+                    }
+                } else if dst_node.attr.kind == FileKind::Directory {
+                    return Err(VolumeError::IsDir(dst_ino));
+                }
+            }
+
+            // Apply atomic cross-directory rename.
+            if let Some(dst_ino) = dst_existing {
+                let removed_size = vol.inodes.get(&dst_ino).map_or(0, |n| n.attr.size);
+                vol.inodes.remove(&dst_ino);
+                vol.file_leases.remove(&dst_ino);
+                vol.locks.remove(&dst_ino);
+                vol.remove_dir_lease(dst_ino);
+                vol.used_inodes = vol.used_inodes.saturating_sub(1);
+                vol.used_bytes = vol.used_bytes.saturating_sub(removed_size);
+                vol.mark_dirty_inode(dst_ino);
+            }
+
+            if let Some(op) = vol.inodes.get_mut(old_parent) {
+                op.entries.remove(old_name);
+                if src_kind == FileKind::Directory && old_parent != new_parent {
+                    op.attr.nlink = op.attr.nlink.saturating_sub(1);
+                }
+                op.attr.mtime_unix_ms = now_ms;
+            }
+            if let Some(np) = vol.inodes.get_mut(new_parent) {
+                np.entries.insert(new_name.clone(), src_ino);
+                if src_kind == FileKind::Directory
+                    && old_parent != new_parent
+                    && dst_existing.is_none()
+                {
+                    np.attr.nlink = np.attr.nlink.saturating_add(1);
+                }
+                np.attr.mtime_unix_ms = now_ms;
+            }
+            if let Some(src) = vol.inodes.get_mut(&src_ino) {
+                src.attr.parent = *new_parent;
+            }
+
+            vol.mark_dirty_inode(*old_parent);
+            vol.mark_dirty_inode(*new_parent);
+            vol.mark_dirty_inode(src_ino);
+            Ok(VolumeResponse::Unit)
+        }
+        VolumeRequest::Setattr {
+            inode,
+            mode,
+            uid,
+            gid,
+            size,
+            mtime_unix_ms,
+            atime_unix_ms,
+        } => {
+            let ownership = vol.config.ownership;
+            let (old_size, kind, cur_uid, cur_gid) = {
+                let node = vol
+                    .inodes
+                    .get(inode)
+                    .ok_or_else(|| VolumeError::NotFound(format!("inode {inode}")))?;
+                (node.attr.size, node.attr.kind, node.attr.uid, node.attr.gid)
+            };
+
+            if let Some(new_size) = *size {
+                if kind != FileKind::Regular {
+                    return Err(VolumeError::IsDir(*inode));
+                }
+                if new_size > old_size {
+                    vol.check_byte_quota(new_size - old_size)?;
+                }
+            }
+
+            let new_uid_gid = if uid.is_some() || gid.is_some() {
+                let u = uid.unwrap_or(cur_uid);
+                let g = gid.unwrap_or(cur_gid);
+                Some(ownership.map_to_canonical(u, g)?)
+            } else {
+                None
+            };
+
+            let node = vol.inodes.get_mut(inode).expect("inode exists");
+            if let Some(m) = *mode {
+                node.attr.mode = m;
+            }
+            if let Some((mu, mg)) = new_uid_gid {
+                node.attr.uid = mu;
+                node.attr.gid = mg;
+            }
+            if let Some(mt) = *mtime_unix_ms {
+                node.attr.mtime_unix_ms = mt;
+            }
+            if let Some(at) = *atime_unix_ms {
+                node.attr.atime_unix_ms = at;
+            }
+            if let Some(new_size) = *size {
+                if new_size < old_size {
+                    truncate_extents(&mut node.extents, new_size)?;
+                    node.attr.size = new_size;
+                    vol.used_bytes = vol.used_bytes.saturating_sub(old_size - new_size);
+                } else if new_size > old_size {
+                    node.attr.size = new_size;
+                    vol.used_bytes = vol.used_bytes.saturating_add(new_size - old_size);
+                }
+            }
+            let attr = vol.inodes[inode].attr.clone();
+            vol.mark_dirty_inode(*inode);
+            Ok(VolumeResponse::Attr { attr })
+        }
+        VolumeRequest::Truncate {
+            inode,
+            new_size,
+            lease_epoch,
+            mtime_unix_ms,
+        } => {
+            if let Some(ep) = *lease_epoch {
+                let expected = vol
+                    .file_leases
+                    .get(inode)
+                    .and_then(|m| m.get(&job_id))
+                    .map(|l| l.epoch);
+                if expected != Some(ep) {
+                    return Err(VolumeError::StaleLeaseEpoch {
+                        inode: *inode,
+                        expected,
+                        provided: ep,
+                    });
+                }
+            }
+            let old_size = {
+                let node = vol
+                    .inodes
+                    .get(inode)
+                    .ok_or_else(|| VolumeError::NotFound(format!("inode {inode}")))?;
+                if node.attr.kind != FileKind::Regular {
+                    return Err(VolumeError::IsDir(*inode));
+                }
+                node.attr.size
+            };
+            if *new_size > old_size {
+                vol.check_byte_quota(*new_size - old_size)?;
+            }
+            let node = vol.inodes.get_mut(inode).expect("inode exists");
+            if *new_size < old_size {
+                truncate_extents(&mut node.extents, *new_size)?;
+                node.attr.size = *new_size;
+                node.attr.mtime_unix_ms = *mtime_unix_ms;
+                vol.used_bytes = vol.used_bytes.saturating_sub(old_size - *new_size);
+            } else {
+                node.attr.size = *new_size;
+                node.attr.mtime_unix_ms = *mtime_unix_ms;
+                vol.used_bytes = vol.used_bytes.saturating_add(*new_size - old_size);
+            }
+            let attr = vol.inodes[inode].attr.clone();
+            vol.mark_dirty_inode(*inode);
+            Ok(VolumeResponse::Attr { attr })
+        }
+        VolumeRequest::AcquireLease { inode, mode } => {
+            let node = vol
+                .inodes
+                .get(inode)
+                .ok_or_else(|| VolumeError::NotFound(format!("inode {inode}")))?;
+            if node.attr.kind != FileKind::Regular {
+                return Err(VolumeError::IsDir(*inode));
+            }
+            let size = node.attr.size;
+            let extents: Vec<Extent> = node.extents.values().cloned().collect();
+            let extent_versions: Vec<(u64, u64)> =
+                extents.iter().map(|e| (e.file_offset, e.version)).collect();
+
+            // Check if caller already holds a compatible lease.
+            if let Some(existing) = vol.file_leases.get(inode).and_then(|m| m.get(&job_id))
+                && existing.mode == *mode
+            {
+                return Ok(VolumeResponse::LeaseGranted {
+                    epoch: existing.epoch,
+                    extent_versions,
+                    size,
+                    extents,
+                });
+            }
+
+            let epoch = vol.alloc_lease_epoch();
+            vol.file_leases.entry(*inode).or_default().insert(
+                job_id,
+                FileLeaseState {
+                    job_id,
+                    mode: *mode,
+                    epoch,
+                    recall: None,
+                },
+            );
+            Ok(VolumeResponse::LeaseGranted {
+                epoch,
+                extent_versions,
+                size,
+                extents,
+            })
+        }
+        VolumeRequest::ReleaseLease { inode, epoch } => {
+            let expected = vol
+                .file_leases
+                .get(inode)
+                .and_then(|m| m.get(&job_id))
+                .map(|l| l.epoch);
+            if expected != Some(*epoch) {
+                return Err(VolumeError::StaleLeaseEpoch {
+                    inode: *inode,
+                    expected,
+                    provided: *epoch,
+                });
+            }
+            if let Some(leases) = vol.file_leases.get_mut(inode) {
+                leases.remove(&job_id);
+                if leases.is_empty() {
+                    vol.file_leases.remove(inode);
+                }
+            }
+            Ok(VolumeResponse::Unit)
+        }
+        VolumeRequest::Publish {
+            inode,
+            lease_epoch,
+            deltas,
+            mtime_unix_ms,
+            expected_base_versions,
+        } => {
+            // Strictly fence stale or revoked lease epochs.
+            let expected_epoch = vol
+                .file_leases
+                .get(inode)
+                .and_then(|m| m.get(&job_id))
+                .map(|l| l.epoch);
+            if expected_epoch != Some(*lease_epoch) {
+                return Err(VolumeError::StaleLeaseEpoch {
+                    inode: *inode,
+                    expected: expected_epoch,
+                    provided: *lease_epoch,
+                });
+            }
+
+            let node = vol
+                .inodes
+                .get(inode)
+                .ok_or_else(|| VolumeError::NotFound(format!("inode {inode}")))?;
+            if node.attr.kind != FileKind::Regular {
+                return Err(VolumeError::IsDir(*inode));
+            }
+
+            // Validate optional optimistic base extent versions (`B:F14.4`).
+            if let Some(expected_vers) = expected_base_versions {
+                for &(offset, expected_ver) in expected_vers {
+                    let actual_ver = extent_version_at(&node.extents, offset);
+                    if actual_ver != expected_ver {
+                        return Err(VolumeError::ExtentVersionConflict {
+                            inode: *inode,
+                            file_offset: offset,
+                            expected: expected_ver,
+                            actual: actual_ver,
+                        });
+                    }
+                }
+            }
+
+            // Validate all deltas and compute monotonic new size before mutating.
+            let old_size = node.attr.size;
+            let mut max_end = old_size;
+            for delta in deltas {
+                validate_extent_delta(delta)?;
+                max_end = max_end.max(delta.file_offset + delta.len);
+            }
+            if max_end > old_size {
+                vol.check_byte_quota(max_end - old_size)?;
+            }
+
+            // Apply atomically onto a clone of the extent map first so any alignment conflict
+            // leaves the inode untouched.
+            let mut next_extents = vol.inodes[inode].extents.clone();
+            let mut committed_versions = Vec::with_capacity(deltas.len());
+            for delta in deltas {
+                let (off, ver) = apply_extent_delta(&mut next_extents, delta.clone())?;
+                committed_versions.push((off, ver));
+            }
+
+            for delta in deltas {
+                vol.record_backing_blobs(&delta.backing);
+            }
+
+            let node_mut = vol.inodes.get_mut(inode).expect("inode exists");
+            node_mut.extents = next_extents;
+            // Monotonic size raise: Publish NEVER shrinks file size (`B:F14.4`).
+            node_mut.attr.size = node_mut.attr.size.max(max_end);
+            node_mut.attr.mtime_unix_ms = (*mtime_unix_ms).max(node_mut.attr.mtime_unix_ms);
+            let new_size = node_mut.attr.size;
+            if new_size > old_size {
+                vol.used_bytes = vol.used_bytes.saturating_add(new_size - old_size);
+            }
+            vol.mark_dirty_inode(*inode);
+
+            Ok(VolumeResponse::Publish {
+                new_size,
+                committed_versions,
+            })
+        }
+        VolumeRequest::Lock {
+            inode,
+            owner,
+            kind,
+            start,
+            len,
+        } => {
+            let node = vol
+                .inodes
+                .get(inode)
+                .ok_or_else(|| VolumeError::NotFound(format!("inode {inode}")))?;
+            if node.attr.kind != FileKind::Regular {
+                return Err(VolumeError::IsDir(*inode));
+            }
+            let revalidated_size = node.attr.size;
+            let extent_versions: Vec<(u64, u64)> = node
+                .extents
+                .values()
+                .map(|e| (e.file_offset, e.version))
+                .collect();
+
+            let (lo, hi) = lock_range_inclusive(*start, *len);
+            let key = (job_id, *owner);
+            let inode_locks = vol.locks.entry(*inode).or_default();
+
+            if has_lock_conflict(inode_locks, key, *kind, lo, hi) {
+                return Ok(VolumeResponse::Lock {
+                    result: LockResult::Contended,
+                    revalidated_size,
+                    extent_versions,
+                });
+            }
+
+            let owner_intervals = inode_locks.entry(key).or_default();
+            apply_owner_lock(owner_intervals, *kind, lo, hi);
+            if owner_intervals.is_empty() {
+                inode_locks.remove(&key);
+            }
+            if inode_locks.is_empty() {
+                vol.locks.remove(inode);
+            }
+
+            Ok(VolumeResponse::Lock {
+                result: LockResult::Acquired,
+                revalidated_size,
+                extent_versions,
+            })
+        }
+        VolumeRequest::HandoverLocks {
+            inode,
+            lease_epoch,
+            locks,
+        } => {
+            let lease_ok = vol
+                .file_leases
+                .get(inode)
+                .and_then(|m| m.get(&job_id))
+                .is_some_and(|l| l.mode == LeaseMode::Exclusive && l.epoch == *lease_epoch);
+            if !lease_ok {
+                let expected = vol
+                    .file_leases
+                    .get(inode)
+                    .and_then(|m| m.get(&job_id))
+                    .map(|l| l.epoch);
+                return Err(VolumeError::StaleLeaseEpoch {
+                    inode: *inode,
+                    expected,
+                    provided: *lease_epoch,
+                });
+            }
+
+            // Replace any prior locks held by `job_id` on `inode` with the handed-over set.
+            let inode_locks = vol.locks.entry(*inode).or_default();
+            inode_locks.retain(|&(j, _), _| j != job_id);
+            for l in locks {
+                if l.kind == LockKind::Unlock {
+                    continue;
+                }
+                let (lo, hi) = lock_range_inclusive(l.start, l.len);
+                let intervals = inode_locks.entry((job_id, l.owner)).or_default();
+                apply_owner_lock(intervals, l.kind, lo, hi);
+            }
+            if inode_locks.is_empty() {
+                vol.locks.remove(inode);
+            }
+            Ok(VolumeResponse::Unit)
+        }
+        VolumeRequest::AcquireDirLease {
+            dir_inode,
+            reserved_ino_count,
+        } => {
+            let node = vol
+                .inodes
+                .get(dir_inode)
+                .ok_or_else(|| VolumeError::NotFound(format!("inode {dir_inode}")))?;
+            if node.attr.kind != FileKind::Directory {
+                return Err(VolumeError::NotDir(*dir_inode));
+            }
+            if *reserved_ino_count == 0 {
+                return Err(VolumeError::InvalidArgument(
+                    "reserved_ino_count must be > 0".into(),
+                ));
+            }
+
+            // If caller already holds a dir lease on `dir_inode`, return it idempotently.
+            if let Some(existing) = vol.dir_leases.get(dir_inode)
+                && existing.job_id == job_id
+            {
+                return Ok(VolumeResponse::DirLeaseGranted {
+                    epoch: existing.epoch,
+                    ino_start: existing.ino_start,
+                    ino_count: existing.ino_count,
+                });
+            }
+
+            let epoch = vol.alloc_lease_epoch();
+            let ino_start = vol.next_inode;
+            vol.next_inode = vol
+                .next_inode
+                .checked_add(u64::from(*reserved_ino_count))
+                .ok_or_else(|| VolumeError::InvalidArgument("inode space exhausted".into()))?;
+
+            vol.dir_leases.insert(
+                *dir_inode,
+                DirLeaseState {
+                    dir_inode: *dir_inode,
+                    job_id,
+                    epoch,
+                    ino_start,
+                    ino_count: *reserved_ino_count,
+                    used_inodes: BTreeSet::new(),
+                    nested_dirs: BTreeSet::new(),
+                    granted_at_ms: now_ms,
+                    recall: None,
+                },
+            );
+            vol.dir_lease_owner_by_inode.insert(*dir_inode, *dir_inode);
+
+            Ok(VolumeResponse::DirLeaseGranted {
+                epoch,
+                ino_start,
+                ino_count: *reserved_ino_count,
+            })
+        }
+        VolumeRequest::ReleaseDirLease { dir_inode, epoch } => {
+            let expected = vol
+                .dir_leases
+                .get(dir_inode)
+                .filter(|dl| dl.job_id == job_id)
+                .map(|dl| dl.epoch);
+            if expected != Some(*epoch) {
+                return Err(VolumeError::StaleLeaseEpoch {
+                    inode: *dir_inode,
+                    expected,
+                    provided: *epoch,
+                });
+            }
+            vol.remove_dir_lease(*dir_inode);
+            Ok(VolumeResponse::Unit)
+        }
+        VolumeRequest::PublishDirBatch {
+            dir_inode,
+            epoch,
+            ops,
+        } => {
+            if ops.len() > config.max_dir_batch_ops {
+                return Err(VolumeError::InvalidArgument(format!(
+                    "dir batch has {} ops, max is {}",
+                    ops.len(),
+                    config.max_dir_batch_ops
+                )));
+            }
+            let expected = vol
+                .dir_leases
+                .get(dir_inode)
+                .filter(|dl| dl.job_id == job_id)
+                .map(|dl| dl.epoch);
+            if expected != Some(*epoch) {
+                return Err(VolumeError::StaleLeaseEpoch {
+                    inode: *dir_inode,
+                    expected,
+                    provided: *epoch,
+                });
+            }
+
+            let ownership = vol.config.ownership;
+            let mut applied = 0u32;
+
+            for op in ops {
+                match op {
+                    DirBatchOp::CreateFile {
+                        parent,
+                        inode,
+                        name,
+                        mode,
+                        uid,
+                        gid,
+                        extents,
+                        size,
+                        mtime_unix_ms,
+                    } => {
+                        validate_name(name)?;
+                        {
+                            let dl = vol.dir_leases.get(dir_inode).expect("lease validated");
+                            let parent_allowed =
+                                *parent == *dir_inode || dl.nested_dirs.contains(parent);
+                            if !parent_allowed {
+                                return Err(VolumeError::PermissionDenied(format!(
+                                    "parent inode {parent} is not covered by dir lease {dir_inode}"
+                                )));
+                            }
+                            let range_end = dl.ino_start + u64::from(dl.ino_count);
+                            if *inode < dl.ino_start || *inode >= range_end {
+                                return Err(VolumeError::PermissionDenied(format!(
+                                    "inode {inode} outside reserved dir lease range [{}..{range_end})",
+                                    dl.ino_start
+                                )));
+                            }
+                            if dl.used_inodes.contains(inode) || vol.inodes.contains_key(inode) {
+                                return Err(VolumeError::AlreadyExists(format!(
+                                    "reserved inode {inode} already in use"
+                                )));
+                            }
+                        }
+
+                        let p = vol
+                            .inodes
+                            .get(parent)
+                            .ok_or_else(|| VolumeError::NotFound(format!("inode {parent}")))?;
+                        if p.attr.kind != FileKind::Directory {
+                            return Err(VolumeError::NotDir(*parent));
+                        }
+                        if p.entries.contains_key(name) {
+                            return Err(VolumeError::AlreadyExists(format!("{parent}/{name}")));
+                        }
+
+                        let mut max_end = *size;
+                        for d in extents {
+                            validate_extent_delta(d)?;
+                            max_end = max_end.max(d.file_offset + d.len);
+                        }
+                        vol.check_inode_quota(1)?;
+                        vol.check_byte_quota(max_end)?;
+
+                        let (mapped_uid, mapped_gid) = ownership.map_to_canonical(*uid, *gid)?;
+                        let mut ext_map = BTreeMap::new();
+                        for d in extents {
+                            vol.record_backing_blobs(&d.backing);
+                            apply_extent_delta(&mut ext_map, d.clone())?;
+                        }
+
+                        vol.inodes.insert(
+                            *inode,
+                            TreeInode {
+                                attr: InodeAttr {
+                                    inode: *inode,
+                                    parent: *parent,
+                                    kind: FileKind::Regular,
+                                    mode: *mode,
+                                    uid: mapped_uid,
+                                    gid: mapped_gid,
+                                    size: max_end,
+                                    mtime_unix_ms: *mtime_unix_ms,
+                                    atime_unix_ms: *mtime_unix_ms,
+                                    nlink: 1,
+                                },
+                                entries: BTreeMap::new(),
+                                extents: ext_map,
+                            },
+                        );
+                        if let Some(p_mut) = vol.inodes.get_mut(parent) {
+                            p_mut.entries.insert(name.clone(), *inode);
+                            p_mut.attr.mtime_unix_ms = *mtime_unix_ms;
+                        }
+                        if let Some(dl) = vol.dir_leases.get_mut(dir_inode) {
+                            dl.used_inodes.insert(*inode);
+                        }
+                        vol.used_inodes += 1;
+                        vol.used_bytes = vol.used_bytes.saturating_add(max_end);
+                        vol.mark_dirty_inode(*parent);
+                        vol.mark_dirty_inode(*inode);
+                        applied += 1;
+                    }
+                    DirBatchOp::Mkdir {
+                        parent,
+                        inode,
+                        name,
+                        mode,
+                        uid,
+                        gid,
+                        mtime_unix_ms,
+                    } => {
+                        validate_name(name)?;
+                        {
+                            let dl = vol.dir_leases.get(dir_inode).expect("lease validated");
+                            let parent_allowed =
+                                *parent == *dir_inode || dl.nested_dirs.contains(parent);
+                            if !parent_allowed {
+                                return Err(VolumeError::PermissionDenied(format!(
+                                    "parent inode {parent} is not covered by dir lease {dir_inode}"
+                                )));
+                            }
+                            let range_end = dl.ino_start + u64::from(dl.ino_count);
+                            if *inode < dl.ino_start || *inode >= range_end {
+                                return Err(VolumeError::PermissionDenied(format!(
+                                    "inode {inode} outside reserved dir lease range [{}..{range_end})",
+                                    dl.ino_start
+                                )));
+                            }
+                            if dl.used_inodes.contains(inode) || vol.inodes.contains_key(inode) {
+                                return Err(VolumeError::AlreadyExists(format!(
+                                    "reserved inode {inode} already in use"
+                                )));
+                            }
+                        }
+
+                        let p = vol
+                            .inodes
+                            .get(parent)
+                            .ok_or_else(|| VolumeError::NotFound(format!("inode {parent}")))?;
+                        if p.attr.kind != FileKind::Directory {
+                            return Err(VolumeError::NotDir(*parent));
+                        }
+                        if p.entries.contains_key(name) {
+                            return Err(VolumeError::AlreadyExists(format!("{parent}/{name}")));
+                        }
+
+                        vol.check_inode_quota(1)?;
+                        let (mapped_uid, mapped_gid) = ownership.map_to_canonical(*uid, *gid)?;
+
+                        vol.inodes.insert(
+                            *inode,
+                            TreeInode {
+                                attr: InodeAttr {
+                                    inode: *inode,
+                                    parent: *parent,
+                                    kind: FileKind::Directory,
+                                    mode: *mode,
+                                    uid: mapped_uid,
+                                    gid: mapped_gid,
+                                    size: 0,
+                                    mtime_unix_ms: *mtime_unix_ms,
+                                    atime_unix_ms: *mtime_unix_ms,
+                                    nlink: 2,
+                                },
+                                entries: BTreeMap::new(),
+                                extents: BTreeMap::new(),
+                            },
+                        );
+                        if let Some(p_mut) = vol.inodes.get_mut(parent) {
+                            p_mut.entries.insert(name.clone(), *inode);
+                            p_mut.attr.nlink = p_mut.attr.nlink.saturating_add(1);
+                            p_mut.attr.mtime_unix_ms = *mtime_unix_ms;
+                        }
+                        // Nested directory created under a dir lease is leased to the same creator
+                        // until the lease is released (`V3`, `B:F15.2`).
+                        if let Some(dl) = vol.dir_leases.get_mut(dir_inode) {
+                            dl.used_inodes.insert(*inode);
+                            dl.nested_dirs.insert(*inode);
+                        }
+                        vol.dir_lease_owner_by_inode.insert(*inode, *dir_inode);
+                        vol.used_inodes += 1;
+                        vol.mark_dirty_inode(*parent);
+                        vol.mark_dirty_inode(*inode);
+                        applied += 1;
+                    }
+                    DirBatchOp::Unlink {
+                        parent,
+                        name,
+                        is_dir,
+                    } => {
+                        validate_name(name)?;
+                        {
+                            let dl = vol.dir_leases.get(dir_inode).expect("lease validated");
+                            let parent_allowed =
+                                *parent == *dir_inode || dl.nested_dirs.contains(parent);
+                            if !parent_allowed {
+                                return Err(VolumeError::PermissionDenied(format!(
+                                    "parent inode {parent} is not covered by dir lease {dir_inode}"
+                                )));
+                            }
+                        }
+                        let child_ino = {
+                            let p = vol
+                                .inodes
+                                .get(parent)
+                                .ok_or_else(|| VolumeError::NotFound(format!("inode {parent}")))?;
+                            *p.entries
+                                .get(name)
+                                .ok_or_else(|| VolumeError::NotFound(format!("{parent}/{name}")))?
+                        };
+                        let (kind, size, empty) = {
+                            let c = vol.inodes.get(&child_ino).ok_or_else(|| {
+                                VolumeError::NotFound(format!("inode {child_ino}"))
+                            })?;
+                            (c.attr.kind, c.attr.size, c.entries.is_empty())
+                        };
+                        if *is_dir {
+                            if kind != FileKind::Directory {
+                                return Err(VolumeError::NotDir(child_ino));
+                            }
+                            if !empty {
+                                return Err(VolumeError::NotEmpty(child_ino));
+                            }
+                        } else if kind == FileKind::Directory {
+                            return Err(VolumeError::IsDir(child_ino));
+                        }
+                        if let Some(p_mut) = vol.inodes.get_mut(parent) {
+                            p_mut.entries.remove(name);
+                            if *is_dir {
+                                p_mut.attr.nlink = p_mut.attr.nlink.saturating_sub(1);
+                            }
+                            p_mut.attr.mtime_unix_ms = now_ms;
+                        }
+                        vol.inodes.remove(&child_ino);
+                        if let Some(dl) = vol.dir_leases.get_mut(dir_inode) {
+                            dl.nested_dirs.remove(&child_ino);
+                        }
+                        vol.dir_lease_owner_by_inode.remove(&child_ino);
+                        vol.used_inodes = vol.used_inodes.saturating_sub(1);
+                        vol.used_bytes = vol.used_bytes.saturating_sub(size);
+                        vol.mark_dirty_inode(*parent);
+                        vol.mark_dirty_inode(child_ino);
+                        applied += 1;
+                    }
+                    DirBatchOp::Setattr {
+                        inode,
+                        mode,
+                        uid,
+                        gid,
+                        mtime_unix_ms,
+                    } => {
+                        let (cur_uid, cur_gid, parent) = {
+                            let n = vol
+                                .inodes
+                                .get(inode)
+                                .ok_or_else(|| VolumeError::NotFound(format!("inode {inode}")))?;
+                            (n.attr.uid, n.attr.gid, n.attr.parent)
+                        };
+                        {
+                            let dl = vol.dir_leases.get(dir_inode).expect("lease validated");
+                            let covered = *inode == *dir_inode
+                                || dl.nested_dirs.contains(inode)
+                                || parent == *dir_inode
+                                || dl.nested_dirs.contains(&parent);
+                            if !covered {
+                                return Err(VolumeError::PermissionDenied(format!(
+                                    "inode {inode} is not covered by dir lease {dir_inode}"
+                                )));
+                            }
+                        }
+                        let new_ug =
+                            if uid.is_some() || gid.is_some() {
+                                Some(ownership.map_to_canonical(
+                                    uid.unwrap_or(cur_uid),
+                                    gid.unwrap_or(cur_gid),
+                                )?)
+                            } else {
+                                None
+                            };
+                        let n = vol.inodes.get_mut(inode).expect("inode exists");
+                        if let Some(m) = *mode {
+                            n.attr.mode = m;
+                        }
+                        if let Some((mu, mg)) = new_ug {
+                            n.attr.uid = mu;
+                            n.attr.gid = mg;
+                        }
+                        if let Some(mt) = *mtime_unix_ms {
+                            n.attr.mtime_unix_ms = mt;
+                        }
+                        vol.mark_dirty_inode(*inode);
+                        applied += 1;
+                    }
+                }
+            }
+
+            Ok(VolumeResponse::PublishDirBatch { applied })
+        }
+        VolumeRequest::ReportRecallProgress {
+            inode,
+            epoch,
+            bytes_remaining,
+        } => {
+            let new_deadline = now_ms.saturating_add(config.recall_silence_ms);
+
+            // Check file lease recall first.
+            if let Some(lease) = vol
+                .file_leases
+                .get_mut(inode)
+                .and_then(|m| m.get_mut(&job_id))
+                && lease.epoch == *epoch
+            {
+                if let Some(recall) = &mut lease.recall {
+                    recall.silence_deadline_ms = recall.silence_deadline_ms.max(new_deadline);
+                    recall.last_bytes_remaining = Some(*bytes_remaining);
+                }
+                return Ok(VolumeResponse::Unit);
+            }
+
+            // Otherwise check directory lease recall.
+            if let Some(dl) = vol.dir_leases.get_mut(inode)
+                && dl.job_id == job_id
+                && dl.epoch == *epoch
+            {
+                if let Some(recall) = &mut dl.recall {
+                    recall.silence_deadline_ms = recall.silence_deadline_ms.max(new_deadline);
+                    recall.last_bytes_remaining = Some(*bytes_remaining);
+                }
+                return Ok(VolumeResponse::Unit);
+            }
+
+            Err(VolumeError::StaleLeaseEpoch {
+                inode: *inode,
+                expected: None,
+                provided: *epoch,
+            })
+        }
+        VolumeRequest::CompactInode {
+            inode,
+            replacements,
+        } => {
+            let node_kind = vol
+                .inodes
+                .get(inode)
+                .ok_or_else(|| VolumeError::NotFound(format!("inode {inode}")))?
+                .attr
+                .kind;
+            if node_kind != FileKind::Regular {
+                return Err(VolumeError::IsDir(*inode));
+            }
+
+            let mut swapped_offsets = Vec::new();
+            let mut skipped_offsets = Vec::new();
+            let mut new_blobs = Vec::new();
+
+            {
+                let node = vol.inodes.get_mut(inode).expect("inode exists");
+                for swap in replacements {
+                    if !swap.file_offset.is_multiple_of(EXTENT_ALIGN)
+                        || swap.len == 0
+                        || swap.new_backing.byte_len() != swap.len
+                        || swap.expected_versions.is_empty()
+                    {
+                        return Err(VolumeError::InvalidArgument(format!(
+                            "invalid CompactSwap at offset {}",
+                            swap.file_offset
+                        )));
+                    }
+                    let Some(s_end) = swap.file_offset.checked_add(swap.len) else {
+                        return Err(VolumeError::InvalidArgument(
+                            "CompactSwap range overflow".into(),
+                        ));
+                    };
+
+                    if s_end > node.attr.size {
+                        skipped_offsets.push(swap.file_offset);
+                        continue;
+                    }
+
+                    // Collect all existing extents overlapping `[swap.file_offset, s_end)`.
+                    let overlapping: Vec<&Extent> = node
+                        .extents
+                        .values()
+                        .filter(|e| {
+                            e.file_offset < s_end && e.file_offset + e.len > swap.file_offset
+                        })
+                        .collect();
+
+                    let matches = overlapping.len() == swap.expected_versions.len()
+                        && overlapping.iter().all(|e| {
+                            e.file_offset >= swap.file_offset && e.file_offset + e.len <= s_end
+                        })
+                        && swap.expected_versions.iter().all(|&(exp_off, exp_ver)| {
+                            node.extents
+                                .get(&exp_off)
+                                .is_some_and(|e| e.version == exp_ver)
+                        });
+
+                    if !matches {
+                        skipped_offsets.push(swap.file_offset);
+                        continue;
+                    }
+
+                    let mut max_ver = 0u64;
+                    let keys: Vec<u64> = overlapping.iter().map(|e| e.file_offset).collect();
+                    for k in keys {
+                        if let Some(old) = node.extents.remove(&k) {
+                            max_ver = max_ver.max(old.version);
+                        }
+                    }
+
+                    if let ExtentBacking::Blob(slice) = &swap.new_backing {
+                        new_blobs.push(slice.blob_id);
+                    }
+                    node.extents.insert(
+                        swap.file_offset,
+                        Extent {
+                            file_offset: swap.file_offset,
+                            len: swap.len,
+                            backing: swap.new_backing.clone(),
+                            version: max_ver.saturating_add(1),
+                        },
+                    );
+                    swapped_offsets.push(swap.file_offset);
+                }
+            }
+
+            for b in new_blobs {
+                vol.unflushed_tail_blobs.insert(b);
+            }
+            if !swapped_offsets.is_empty() {
+                vol.mark_dirty_inode(*inode);
+            }
+
+            Ok(VolumeResponse::Compact {
+                swapped_offsets,
+                skipped_offsets,
+            })
+        }
+        other => Err(VolumeError::InvalidArgument(format!(
+            "unsupported session mutation request: {other:?}"
+        ))),
+    }
+}

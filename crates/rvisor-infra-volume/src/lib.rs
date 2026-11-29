@@ -8,12 +8,15 @@
 //! locks with handover, constant-time & quiesced snapshots, conditional compaction,
 //! bucket-backed lazy import & safe export, quotas, and ownership mapping), and wire server.
 
+pub mod bucket;
 pub mod clock;
 pub mod error;
 pub mod log;
 pub mod proto;
+pub mod service;
 pub mod tree;
 
+pub use bucket::{ExternalObjectMeta, ExternalObjectStore, InMemoryBucketStore};
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use error::{QuotaKind, VolumeError};
 pub use log::{LocalWalVolumeLog, LogEntry, VolumeLog, WAL_MAGIC, WAL_VERSION};
@@ -27,6 +30,7 @@ pub use proto::{
     VolumeRequestEnvelope, VolumeResponse, WireVolumeError, is_supported_volume_version,
     negotiate_volume_version,
 };
+pub use service::{SnapshotRecord, VolumeService, VolumeServiceConfig};
 pub use tree::{
     CowVolumeTree, TREE_SHARD_FANOUT, TreeInode, VOLUME_TREE_PAYLOAD_VERSION, VolumeTreeSnapshot,
     shard_for_inode, walk_reachable_blobs,
