@@ -129,7 +129,7 @@ fn systrap_x86_64_syscall_trap_regs_tls_and_thread_movability() {
         .expect("new_vcpu");
 
     // Verify stub process starts with ZERO mappings below X86_64_LAYOUT.stub_reserved.start
-    // and ONLY fd 3 (STUB_SOCK_FD) open (no leaked fds 0, 1, 2 or parent fds).
+    // and ONLY fds 3 (STUB_SOCK_FD) and 4 (MM reply memfd) open (no leaked fds 0, 1, 2 or parent fds).
     let stub_pid = plat.stub_pid(space).expect("stub pid");
     let maps = fs::read_to_string(format!("/proc/{stub_pid}/maps")).expect("read stub maps");
     for line in maps.lines() {
@@ -152,8 +152,8 @@ fn systrap_x86_64_syscall_trap_regs_tls_and_thread_movability() {
     open_fds.sort();
     assert_eq!(
         open_fds,
-        vec!["3".to_owned()],
-        "stub must close fds 0, 1, 2 and all inherited warden fds"
+        vec!["3".to_owned(), "4".to_owned()],
+        "stub must close fds 0, 1, 2 and all inherited warden fds (3 = socket, 4 = MM reply memfd)"
     );
 
     // Allocate 3 guest pages: code (0x10_0000), stack (0x11_0000), TLS (0x12_0000).

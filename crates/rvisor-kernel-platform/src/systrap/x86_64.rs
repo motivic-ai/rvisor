@@ -30,7 +30,7 @@
 //! - Seccomp filters are per thread, inherited at `clone`, and can only be added to.
 //!   Thread 0 installs the MM-thread filter at bootstrap: `[mm_start + 2 .. vcpu_start)`
 //!   allows `{futex, mmap, mprotect, munmap, recvmsg, close, dup3, exit_group,
-//!   sigaltstack, rt_sigsuspend}`, `write` on fd 3, `clone` with exactly [`VCPU_CLONE_FLAGS`] and
+//!   sigaltstack, rt_sigsuspend}`, `pwrite64` on the reply fd, `clone` with exactly [`VCPU_CLONE_FLAGS`] and
 //!   `prctl(PR_SET_SECCOMP)`; `[vcpu_start + 2 .. code_end)` allows only
 //!   `{rt_sigreturn, futex, rt_sigtimedwait, exit_group}` (plus `arch_prctl` without
 //!   `FSGSBASE`) and kills the process otherwise; everything else traps, which on
@@ -55,10 +55,11 @@
 //!   separate lock and go to Thread 0, so they never wait on a running vCPU; Linux
 //!   `mprotect`/`munmap` flush the TLB of every CPU running the mm before returning,
 //!   so no vCPU thread can observe the old mapping once the RPC returns. Every MM RPC
-//!   completes with one status byte Thread 0 writes to the stub socket from a table in
-//!   the sealed code (`write` is allowed only on fd 3 and only from the MM window, which
-//!   vCPU threads cannot use), so running guest code can neither complete an RPC early
-//!   nor forge its result; `mm_ack_seq` / `mm_ret` in RW shared memory are hints only.
+//!   completes with one byte Thread 0 `pwrite64`s from a sealed-code table into a reply
+//!   memfd that the stub never maps (`pwrite64` is allowed only on that fd and only from
+//!   the MM window, which vCPU threads cannot use), so running guest code can neither
+//!   complete an RPC early nor forge its result; `mm_ack_seq` / `mm_ret` in RW shared
+//!   memory only drive spinning and wakeups.
 //! - Backing fds are sent to the stub once and kept at warden-chosen fd numbers
 //!   (`CMD_MMAP_INSTALL` / `CMD_MMAP_FD`); the stub always receives `SCM_RIGHTS` on
 //!   fd 0 and never trusts the fd number in its guest-writable cmsg buffer.
@@ -137,6 +138,8 @@ const MM_REQ_SIZE: usize = 0x0_1000;
 /// RW process-wide shared page: MM response channel and MM-thread BPF template (`+0x05000..+0x06000`).
 const PROC_SHM_OFFSET: u64 = 0x0_5000;
 const PROC_SHM_SIZE: usize = 0x0_1000;
+/// Warden-only mapping of the MM reply memfd (never mapped in the stub).
+const MM_REPLY_SIZE: usize = 0x1000;
 /// 4 KiB `PROT_NONE` guard, then the 32 KiB MM-thread stack (`+0x07000..+0x0f000`).
 const STUB_MM_STACK_OFFSET: u64 = 0x0_7000;
 const STUB_MM_STACK_SIZE: u64 = 0x0_8000;
@@ -162,6 +165,13 @@ const LINUX_TASK_SIZE_MAX: u64 = 0x0000_7fff_ffff_f000;
 
 /// Fixed file descriptor number inside the stub process for the Unix socketpair.
 const STUB_SOCK_FD: i32 = 3;
+/// Fixed stub fd of the MM reply memfd: Thread 0 `pwrite64`s each MM status byte into it.
+/// The stub never maps it, so guest code cannot write it.
+const STUB_REPLY_FD: i32 = 4;
+/// Warden-side fds handed to the spawner are first moved to `>= SPAWN_FD_MIN` so they
+/// can never collide with the fixed stub fds.
+const SPAWN_FD_MIN: usize = 10;
+const F_DUPFD_CLOEXEC: usize = 1030;
 
 /// Raw-cloned spawner thread stack size (16 KiB).
 const SPAWNER_STACK_SIZE: usize = 16 * 1024;
@@ -400,7 +410,7 @@ const SECCOMP_DATA_ARG0_LO: u32 = 16;
 const MAX_BPF_INSNS: usize = 48;
 
 const SYS_CLONE_NR: u32 = 56;
-const SYS_WRITE_NR: u32 = 1;
+const SYS_PWRITE64_NR: u32 = 18;
 const SYS_PRCTL_NR: u32 = 157;
 const PR_SET_SECCOMP: u32 = 22;
 
@@ -424,7 +434,7 @@ const VCPU_ALLOWED_SYSCALLS_NO_FSGSBASE: &[u32] = &[
 ];
 
 /// Syscalls the MM-thread filter allows from `[mm_start+2..vcpu_start)`, besides `clone`
-/// (exact [`VCPU_CLONE_FLAGS`]), `write(STUB_SOCK_FD)` (MM status replies) and
+/// (exact [`VCPU_CLONE_FLAGS`]), `pwrite64(STUB_REPLY_FD)` (MM status replies) and
 /// `prctl(PR_SET_SECCOMP)`. `sigaltstack` and
 /// `rt_sigsuspend` serve the vCPU-thread boot path, which runs MM-window code before its
 /// own filter is installed.
@@ -614,7 +624,7 @@ struct SpawnRequest {
     parent_sock_fd: i32,
     child_sock_fd: i32,
     max_fd_fallback: u32,
-    _pad: u32,
+    reply_fd: i32,
     probe_start_slot: u64,
     entry_off: u64,
     result: isize,
@@ -657,6 +667,7 @@ const _: () = {
     assert!(offset_of!(SpawnRequest, parent_sock_fd) == 24);
     assert!(offset_of!(SpawnRequest, child_sock_fd) == 28);
     assert!(offset_of!(SpawnRequest, max_fd_fallback) == 32);
+    assert!(offset_of!(SpawnRequest, reply_fd) == 36);
     assert!(offset_of!(SpawnRequest, probe_start_slot) == 40);
     assert!(offset_of!(SpawnRequest, entry_off) == 48);
     assert!(offset_of!(SpawnRequest, result) == 56);
@@ -842,10 +853,10 @@ global_asm!(
     "js .Lst_boot_fatal",
     "ret",
 
-    // MM reply status bytes 0..=255 (sealed, read-only data; see `.Lst_mm_reply`).
+    // MM reply bytes: entry i = i + 1 (sealed, read-only data; see `.Lst_mm_reply`).
     ".Lst_status_table:",
-    ".set .Lst_status_idx, 0",
-    ".rept 256",
+    ".set .Lst_status_idx, 1",
+    ".rept 255",
     ".byte .Lst_status_idx",
     ".set .Lst_status_idx, .Lst_status_idx + 1",
     ".endr",
@@ -1152,10 +1163,11 @@ global_asm!(
     "mov rsi, qword ptr [r15 + {OFF_MM_ARG1}]",
     "syscall",
 
-    // --- Completion. The authoritative result is one status byte Thread 0 writes to
-    // STUB_SOCK_FD, taken from a sealed-code table and selected by a register: guest
-    // code can neither write that socket nor change the byte. 0 = success, 1..=254 =
-    // errno, 255 = any other failure. `mm_ret` / `mm_ack_seq` in RW ProcShm are hints.
+    // --- Completion. The authoritative result is one byte Thread 0 `pwrite64`s into the
+    // reply memfd (STUB_REPLY_FD, never mapped in the stub), taken from a sealed-code table
+    // and selected by a register: guest code can neither write that file nor change the
+    // byte. Byte = status + 1 with status 0 = success, 1..=253 = errno, 254 = any other
+    // failure; 0 means "no reply yet". `mm_ret` / `mm_ack_seq` in RW ProcShm are hints.
     ".Lst_mm_done_zero:",                           // success iff rax == 0
     "test rax, rax",
     "jz .Lst_mm_ok",
@@ -1168,19 +1180,20 @@ global_asm!(
     "mov r13, rax",
     "neg r13",
     "lea rcx, [r13 - 1]",
-    "cmp rcx, 253",
+    "cmp rcx, 252",
     "jbe .Lst_mm_reply",
-    "mov r13d, 255",
+    "mov r13d, 254",
     "jmp .Lst_mm_reply",
     ".Lst_mm_ok:",
     "mov qword ptr [r12 + {OFF_MM_RET}], rax",
     "xor r13d, r13d",
     ".Lst_mm_reply:",
-    "mov eax, 1",                                   // SYS_WRITE(STUB_SOCK_FD, &table[r13], 1)
-    "mov edi, {STUB_SOCK_FD}",
+    "mov eax, 18",                                  // SYS_PWRITE64(STUB_REPLY_FD, &table[r13], 1, 0)
+    "mov edi, {STUB_REPLY_FD}",
     "lea rsi, [rip + .Lst_status_table]",
     "add rsi, r13",
     "mov edx, 1",
+    "xor r10d, r10d",
     "syscall",
 
     ".Lst_mm_publish_ack:",
@@ -1862,6 +1875,12 @@ global_asm!(
     "test rax, rax",
     "js .Lst_child_die_109",
     ".Lst_child_sock_ready:",
+    "mov eax, 33",                                  // SYS_DUP2(reply_fd >= 10, STUB_REPLY_FD)
+    "movsxd rdi, dword ptr [r15 + {REQ_REPLY_FD}]",
+    "mov esi, {STUB_REPLY_FD}",
+    "syscall",
+    "test rax, rax",
+    "js .Lst_child_die_109",
 
     "mov eax, 3",                                   // close(0)
     "xor edi, edi",
@@ -1925,6 +1944,12 @@ global_asm!(
     "mov eax, 3",
     "syscall",
     "5:",
+    "mov edi, dword ptr [r15 + {REQ_REPLY_FD}]",
+    "cmp edi, r14d",
+    "jb 7f",
+    "mov eax, 3",
+    "syscall",
+    "7:",
     "mov edi, dword ptr [r15 + {REQ_CHILD_SOCK_FD}]",
     "cmp edi, r14d",
     "jb .Lst_child_fds_done",
@@ -1979,7 +2004,8 @@ global_asm!(
     MM_STACK_TOP = const STUB_MM_STACK_TOP,
     VCPU_CLONE_FLAGS = const VCPU_CLONE_FLAGS,
     STUB_SOCK_FD = const STUB_SOCK_FD,
-    STUB_SOCK_FD_NEXT = const (STUB_SOCK_FD + 1),
+    STUB_SOCK_FD_NEXT = const (STUB_REPLY_FD + 1),
+    STUB_REPLY_FD = const STUB_REPLY_FD,
     FP_XSTATE_MAGIC1 = const FP_XSTATE_MAGIC1,
     AUDIT_ARCH_X86_64 = const AUDIT_ARCH_X86_64,
     SYS_SECCOMP = const SYS_SECCOMP,
@@ -2127,6 +2153,7 @@ global_asm!(
     REQ_VCPU_SHM_FD = const offset_of!(SpawnRequest, vcpu_shm_fd),
     REQ_PARENT_SOCK_FD = const offset_of!(SpawnRequest, parent_sock_fd),
     REQ_CHILD_SOCK_FD = const offset_of!(SpawnRequest, child_sock_fd),
+    REQ_REPLY_FD = const offset_of!(SpawnRequest, reply_fd),
     REQ_MAX_FD_FALLBACK = const offset_of!(SpawnRequest, max_fd_fallback),
     REQ_PROBE_START_SLOT = const offset_of!(SpawnRequest, probe_start_slot),
     REQ_ENTRY_OFF = const offset_of!(SpawnRequest, entry_off),
@@ -2578,12 +2605,12 @@ fn build_mm_bpf(
         b.jeq(nr, BpfJump::Allow, BpfJump::Next);
     }
     b.jeq(SYS_CLONE_NR, BpfJump::Label(clone), BpfJump::Next);
-    b.jeq(SYS_WRITE_NR, BpfJump::Label(write), BpfJump::Next);
+    b.jeq(SYS_PWRITE64_NR, BpfJump::Label(write), BpfJump::Next);
     b.jeq(SYS_PRCTL_NR, BpfJump::Label(prctl), BpfJump::Trap);
 
     b.bind(write);
     b.ld(SECCOMP_DATA_ARG0_LO);
-    b.jeq(STUB_SOCK_FD as u32, BpfJump::Allow, BpfJump::Trap);
+    b.jeq(STUB_REPLY_FD as u32, BpfJump::Allow, BpfJump::Trap);
 
     b.bind(clone);
     b.ld(SECCOMP_DATA_ARG0_LO);
@@ -2806,59 +2833,6 @@ fn send_fd_over_socket(sock_fd: i32, fd_to_send: i32) -> Result<(), PlatformErro
     }
 }
 
-const SYS_RECVFROM: usize = 45;
-const SYS_POLL: usize = 7;
-const MSG_DONTWAIT: usize = 0x40;
-const POLLIN: i16 = 1;
-
-/// Non-blocking receive of one MM status byte: `Ok(None)` if none is queued yet,
-/// `Err` on EOF (the stub is gone) or a socket error.
-fn recv_status_byte(sock_fd: i32) -> Result<Option<u8>, i32> {
-    let mut byte = 0u8;
-    // SAFETY: `byte` is a valid 1-byte buffer; no source address is requested.
-    match sys::decode_ret(unsafe {
-        sys::syscall6(
-            SYS_RECVFROM,
-            sock_fd as isize as usize,
-            (&raw mut byte) as usize,
-            1,
-            MSG_DONTWAIT,
-            0,
-            0,
-        )
-    }) {
-        Ok(1) => Ok(Some(byte)),
-        Ok(_) => Err(Errno::EIO.raw()),
-        Err(e) if e == Errno::EAGAIN.raw() || e == Errno::EINTR.raw() => Ok(None),
-        Err(e) => Err(e),
-    }
-}
-
-/// Wait up to `timeout_ms` for `fd` to become readable; `false` on timeout.
-fn poll_readable(fd: i32, timeout_ms: i32) -> bool {
-    #[repr(C)]
-    struct PollFd {
-        fd: i32,
-        events: i16,
-        revents: i16,
-    }
-    let mut pfd = PollFd {
-        fd,
-        events: POLLIN,
-        revents: 0,
-    };
-    // SAFETY: `pfd` is one valid `struct pollfd`.
-    let ret = unsafe {
-        sys::syscall3(
-            SYS_POLL,
-            (&raw mut pfd) as usize,
-            1,
-            timeout_ms as isize as usize,
-        )
-    };
-    ret != 0
-}
-
 fn decode_x86_fault_access(trapno: u64, err: u64) -> Access {
     if trapno != X86_TRAP_PF {
         return Access::UNKNOWN;
@@ -2918,7 +2892,7 @@ fn init_stub_spawner() -> Result<&'static StubSpawner, PlatformError> {
             parent_sock_fd: -1,
             child_sock_fd: -1,
             max_fd_fallback: FALLBACK_MAX_FD_CAP as u32,
-            _pad: 0,
+            reply_fd: -1,
             probe_start_slot: 0,
             entry_off: 0,
             result: 0,
@@ -2976,12 +2950,14 @@ fn init_stub_spawner() -> Result<&'static StubSpawner, PlatformError> {
 }
 
 impl StubSpawner {
+    #[allow(clippy::too_many_arguments)]
     fn spawn_stub(
         &self,
         code_fd: i32,
         mm_req_fd: i32,
         proc_shm_fd: i32,
         vcpu_shm_fd: i32,
+        reply_fd: i32,
         parent_sock_fd: i32,
         child_sock_fd: i32,
     ) -> Result<i32, PlatformError> {
@@ -3000,6 +2976,7 @@ impl StubSpawner {
             core::ptr::write_volatile(&raw mut (*req_ptr).mm_req_fd, mm_req_fd);
             core::ptr::write_volatile(&raw mut (*req_ptr).proc_shm_fd, proc_shm_fd);
             core::ptr::write_volatile(&raw mut (*req_ptr).vcpu_shm_fd, vcpu_shm_fd);
+            core::ptr::write_volatile(&raw mut (*req_ptr).reply_fd, reply_fd);
             core::ptr::write_volatile(&raw mut (*req_ptr).parent_sock_fd, parent_sock_fd);
             core::ptr::write_volatile(&raw mut (*req_ptr).child_sock_fd, child_sock_fd);
             core::ptr::write_volatile(&raw mut (*req_ptr).max_fd_fallback, fallback_max_close_fd());
@@ -3197,6 +3174,8 @@ struct StubProcess {
     _mm_req: SharedMapping,
     _proc_shm: SharedMapping,
     _vcpu_shm: SharedMapping,
+    _mm_reply: SharedMapping,
+    _reply_fd: OwnedFd,
     _mm_req_fd: OwnedFd,
     _proc_shm_fd: OwnedFd,
     _vcpu_shm_fd: OwnedFd,
@@ -3224,9 +3203,23 @@ impl StubProcess {
         let mm_req_fd = create_memfd(b"rvisor-systrap-mmreq\0", sys::MFD_CLOEXEC, MM_REQ_SIZE)?;
         let proc_shm_fd = create_memfd(b"rvisor-systrap-proc\0", sys::MFD_CLOEXEC, PROC_SHM_SIZE)?;
         let vcpu_shm_fd = create_memfd(b"rvisor-systrap-vcpu\0", sys::MFD_CLOEXEC, VCPU_SHM_SIZE)?;
+        let reply_fd = create_memfd(b"rvisor-systrap-reply\0", sys::MFD_CLOEXEC, MM_REPLY_SIZE)?;
         let mm_req = SharedMapping::new(&mm_req_fd, MM_REQ_SIZE)?;
         let proc_shm = SharedMapping::new(&proc_shm_fd, PROC_SHM_SIZE)?;
         let vcpu_shm = SharedMapping::new(&vcpu_shm_fd, VCPU_SHM_SIZE)?;
+        let mm_reply = SharedMapping::new(&reply_fd, MM_REPLY_SIZE)?;
+        // SAFETY: `F_DUPFD_CLOEXEC` on a live fd returns a new fd `>= SPAWN_FD_MIN`.
+        let reply_fd_high = OwnedFd::new(
+            sys::decode_ret(unsafe {
+                sys::syscall3(
+                    sys::SYS_FCNTL,
+                    reply_fd.as_raw_fd() as isize as usize,
+                    F_DUPFD_CLOEXEC,
+                    SPAWN_FD_MIN,
+                )
+            })
+            .map_err(errno_to_platform_error)? as i32,
+        );
         let mm_req_ptr = mm_req.addr as *mut MmReqPage;
         let proc_shm_ptr = proc_shm.addr as *mut ProcShm;
         let vcpu_shm_ptr = vcpu_shm.addr as *mut VcpuShm;
@@ -3257,9 +3250,11 @@ impl StubProcess {
             mm_req_ro.as_raw_fd(),
             proc_shm_fd.as_raw_fd(),
             vcpu_shm_fd.as_raw_fd(),
+            reply_fd_high.as_raw_fd(),
             parent_sock.as_raw_fd(),
             child_sock.as_raw_fd(),
         )?;
+        drop(reply_fd_high);
         drop(child_sock);
         drop(mm_req_ro);
 
@@ -3289,13 +3284,15 @@ impl StubProcess {
             _mm_req: mm_req,
             _proc_shm: proc_shm,
             _vcpu_shm: vcpu_shm,
+            _mm_reply: mm_reply,
+            _reply_fd: reply_fd,
             _mm_req_fd: mm_req_fd,
             _proc_shm_fd: proc_shm_fd,
             _vcpu_shm_fd: vcpu_shm_fd,
         };
 
         // Thread 0 replies 0 on the socket once its filter is installed.
-        match stub.wait_mm_reply(0) {
+        match stub.wait_mm_reply() {
             Ok(0) => {}
             Ok(_) => {
                 stub.terminate_and_reap();
@@ -3639,6 +3636,19 @@ impl StubProcess {
     }
 
     #[inline]
+    fn shm_mm_warden_sleeping(&self) -> &AtomicU32 {
+        // SAFETY: As in `mm_req_seq`, for `proc_shm_ptr`.
+        unsafe { raw_atomic(&raw const (*self.proc_shm_ptr).mm_warden_sleeping) }
+    }
+
+    /// First word of the warden's mapping of the reply memfd (byte 0 = reply).
+    #[inline]
+    fn mm_reply(&self) -> &AtomicU32 {
+        // SAFETY: `_mm_reply` maps at least 4 page-aligned bytes for `self`'s lifetime.
+        unsafe { raw_atomic(self._mm_reply.addr as *const AtomicU32) }
+    }
+
+    #[inline]
     fn shm_mm_ack_seq(&self) -> &AtomicU32 {
         // SAFETY: As in `mm_req_seq`, for `proc_shm_ptr`.
         unsafe { raw_atomic(&raw const (*self.proc_shm_ptr).mm_ack_seq) }
@@ -3776,24 +3786,35 @@ impl StubProcess {
         }
     }
 
-    /// Wait for Thread 0's status byte for request `expected_seq` on the stub socket.
+    /// Wait for Thread 0's reply byte for request `expected_seq` and return its status.
     ///
-    /// Only Thread 0 can write that socket (the vCPU filter traps `write` everywhere),
-    /// and the byte comes from sealed code, so a guest can neither complete an RPC early
-    /// nor forge its result. The RW `mm_ack_seq` is only a hint that ends the spin.
-    /// - On every 50 ms poll timeout, re-issues `FUTEX_WAKE` on `mm_req.mm_seq`, defeating
-    ///   hostile clearing of `mm_sleeping` (B1), and checks for stub exit.
+    /// Only Thread 0 can write the reply memfd (the stub never maps it, and `pwrite64` is
+    /// allowed only from the MM window, which vCPU threads cannot use), and the byte comes
+    /// from sealed code, so a guest can neither complete an RPC early nor forge its result.
+    /// The RW `mm_ack_seq` / `mm_warden_sleeping` only drive spinning and futex wakeups.
+    /// - On every 50 ms `ETIMEDOUT` or `EINTR`, re-issues `FUTEX_WAKE` on `mm_req.mm_seq`,
+    ///   defeating hostile clearing of `mm_sleeping` (B1), and checks for stub exit.
     /// - Enforces [`INTERNAL_RPC_TIMEOUT_NS`]; on expiry kills and reaps fail-closed (B2).
-    fn wait_mm_reply(&self, expected_seq: u32) -> Result<u8, PlatformError> {
-        let sock = self.parent_sock.as_raw_fd();
+    fn wait_mm_reply(&self) -> Result<u8, PlatformError> {
+        let reply = self.mm_reply();
+        let done = || match reply.load(Ordering::Acquire) & 0xff {
+            0 => None,
+            b => Some((b - 1) as u8),
+        };
+        if let Some(status) = done() {
+            return Ok(status);
+        }
+        if self.proc_dead() {
+            return Err(self.fail_proc_dead());
+        }
+
         if self.spin_tsc != 0 {
-            let ack = self.shm_mm_ack_seq();
             let deadline = rdtsc().wrapping_add(self.spin_tsc);
-            'spin: loop {
+            loop {
                 for _ in 0..16 {
                     core::hint::spin_loop();
-                    if ack.load(Ordering::Acquire) == expected_seq {
-                        break 'spin;
+                    if let Some(status) = done() {
+                        return Ok(status);
                     }
                 }
                 if rdtsc().wrapping_sub(deadline) < (1u64 << 63) {
@@ -3802,28 +3823,36 @@ impl StubProcess {
             }
         }
 
+        let ack = self.shm_mm_ack_seq();
+        let warden_sleeping = self.shm_mm_warden_sleeping();
         let wait_start_ns = monotonic_nanos();
         loop {
-            match recv_status_byte(sock) {
-                Ok(Some(status)) => return Ok(status),
-                Ok(None) => {}
-                Err(_) => {
-                    self.terminate_and_reap();
-                    return Err(PlatformError::Backend(Errno::ESRCH.raw()));
-                }
+            if let Some(status) = done() {
+                return Ok(status);
             }
             if self.proc_dead() {
                 return Err(self.fail_proc_dead());
             }
-            if monotonic_nanos().saturating_sub(wait_start_ns) >= INTERNAL_RPC_TIMEOUT_NS {
-                self.terminate_and_reap();
-                return Err(PlatformError::Backend(Errno::EIO.raw()));
+            warden_sleeping.store(1, Ordering::SeqCst);
+            let hint = ack.load(Ordering::SeqCst);
+            if let Some(status) = done() {
+                warden_sleeping.store(0, Ordering::Release);
+                return Ok(status);
             }
-            if !poll_readable(sock, (FUTEX_POLL_NS / 1_000_000) as i32) {
+            let err = futex_wait_timeout(ack, hint, FUTEX_POLL_NS);
+            warden_sleeping.store(0, Ordering::Release);
+            if let Some(status) = done() {
+                return Ok(status);
+            }
+            if err == Errno::ETIMEDOUT.raw() || err == Errno::EINTR.raw() {
                 if self.poll_stub_exited() {
                     return Err(PlatformError::Backend(Errno::ESRCH.raw()));
                 }
                 futex_wake_shared(self.mm_req_seq(), 1);
+            }
+            if monotonic_nanos().saturating_sub(wait_start_ns) >= INTERNAL_RPC_TIMEOUT_NS {
+                self.terminate_and_reap();
+                return Err(PlatformError::Backend(Errno::EIO.raw()));
             }
         }
     }
@@ -3918,7 +3947,7 @@ impl StubProcess {
         }
     }
 
-    /// Submit one MM RPC to Thread 0 and wait for its status byte on the socket.
+    /// Submit one MM RPC to Thread 0 and wait for its reply byte.
     fn mm_rpc_locked(
         &self,
         guard: &mut MmInner,
@@ -3931,8 +3960,8 @@ impl StubProcess {
         // `mm_ack_seq` is only a spin hint (a guest can forge it); reset it anyway so an
         // honest stub's previous ack never shortens this spin.
         self.shm_mm_ack_seq().store(prev_seq, Ordering::Relaxed);
-        // SAFETY: Caller holds `mm_lock`, and Thread 0 replied to the previous request on the
-        // socket, so it is parked waiting on `mm_req.mm_seq != prev_seq`.
+        // SAFETY: Caller holds `mm_lock`, and Thread 0 replied to the previous request, so
+        // it is parked waiting on `mm_req.mm_seq != prev_seq`.
         unsafe {
             core::ptr::write_volatile(&raw mut (*self.mm_req_ptr).mm_cmd, cmd);
             core::ptr::write_volatile(&raw mut (*self.mm_req_ptr).mm_arg0, args[0]);
@@ -3946,13 +3975,14 @@ impl StubProcess {
             send_fd_over_socket(self.parent_sock.as_raw_fd(), fd)?;
         }
         guard.mm_seq = next_seq;
+        self.mm_reply().store(0, Ordering::SeqCst);
         self.signal_mm_to_stub(next_seq);
-        match self.wait_mm_reply(next_seq)? {
+        match self.wait_mm_reply()? {
             0 => Ok(()),
-            255 if matches!(cmd, CMD_MMAP | CMD_MMAP_INSTALL | CMD_MMAP_FD) => {
+            254 if matches!(cmd, CMD_MMAP | CMD_MMAP_INSTALL | CMD_MMAP_FD) => {
                 Err(PlatformError::InvalidAddress)
             }
-            255 => Err(PlatformError::Backend(Errno::EIO.raw())),
+            254 => Err(PlatformError::Backend(Errno::EIO.raw())),
             errno => Err(errno_to_platform_error(i32::from(errno))),
         }
     }
@@ -5129,7 +5159,7 @@ mod tests {
             for &nr in MM_ALLOWED_SYSCALLS {
                 assert_eq!(eval_bpf(prog, nr, AUDIT_ARCH_X86_64, ip), SECCOMP_RET_ALLOW);
             }
-            for &forbidden in &[0u32, 15, 59, 128, 158, 257, 317] {
+            for &forbidden in &[0u32, 1, 15, 59, 128, 158, 257, 317] {
                 assert_ne!(
                     eval_bpf(prog, forbidden, AUDIT_ARCH_X86_64, ip),
                     SECCOMP_RET_ALLOW
@@ -5182,10 +5212,11 @@ mod tests {
         ] {
             assert_eq!(eval_arg0(56, flags), SECCOMP_RET_TRAP);
         }
-        assert_eq!(eval_arg0(1, STUB_SOCK_FD as u32), SECCOMP_RET_ALLOW);
-        for fd in [0u32, 1, 2, 4, 16] {
-            assert_eq!(eval_arg0(1, fd), SECCOMP_RET_TRAP);
+        assert_eq!(eval_arg0(18, STUB_REPLY_FD as u32), SECCOMP_RET_ALLOW);
+        for fd in [0u32, 1, 2, 3, 16] {
+            assert_eq!(eval_arg0(18, fd), SECCOMP_RET_TRAP);
         }
+        assert_eq!(eval_arg0(1, STUB_REPLY_FD as u32), SECCOMP_RET_TRAP);
         assert_eq!(eval_arg0(157, PR_SET_SECCOMP), SECCOMP_RET_ALLOW);
         for opt in [1u32, 38, 0x5967_7a00] {
             assert_eq!(eval_arg0(157, opt), SECCOMP_RET_TRAP);
