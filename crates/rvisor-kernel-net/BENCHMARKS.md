@@ -14,6 +14,7 @@ This file is the consolidated benchmark index for all four `rvisor-kernel-net` p
 | **T3 & T4** | `AF_UNIX` stream throughput, 10,000-socket cycle-collector GC pause, `NETLINK_ROUTE` dump latency | `cargo test -p rvisor-kernel-net --release --test acceptance_t3_t4 bench_t3_t4 -- --nocapture` | Linux 6.18.58 (3x, re-measured from `7a9e433`) | `b9cd313` | [Below](#packages-t3--t4-af_unix-gc--netlink_route-benchmarks) |
 | **Step 2** | `NetStack` TX path: frames routed under the emitting lock so `tx_queue` keeps per-flow order (section 6 of `t2_tcp_bench`) | `cargo bench -p rvisor-kernel-net --bench t2_tcp_bench` (`-- netstack` for section 6 alone) | Linux 6.18.58 (3x A/B interleaved) | `35695e6` | [Below](#network-roadmap-step-2-netstack-tx-path-and-tx_queue-order) |
 | **Window scale + RACK** | Receive window scale sized for the autotuned buffer (section 7: one flow over an emulated bandwidth-delay product), RACK on every ACK (sections 1 and 6 for cost) | `cargo bench -p rvisor-kernel-net --bench t2_tcp_bench -- bdp` (`-- bulk`, `-- netstack` for sections 1 and 6) | Linux 6.18.58 (3x A/B interleaved) | `6118a2f` | [Below](#receive-window-scale-and-rack-on-every-ack) |
+| **TSval monotonic** | TCP timestamps never go backwards within a connection (sections 1 and 6 for cost) | `cargo bench -p rvisor-kernel-net --bench t2_tcp_bench -- bulk` (`-- netstack`) | Linux 6.18.58 (A/B interleaved, 11 + 9 pairs) | `7c8e877` | [Below](#tcp-timestamps-monotonic-per-connection) |
 
 ---
 
@@ -1650,6 +1651,308 @@ inlined   0.732    0.561
 | 8 flows, 8 sender threads + NIC thread, Gbps | 10.52 [3.86-13.38] |
 | 64 B round trip p50, us | 0.90 [0.70-0.99] |
 | 64 B round trip p99, us | 1.21 [1.17-2.24] |
+```
+
+</details>
+
+## TCP Timestamps Monotonic per Connection
+
+Senders read the clock before they take the shard lock, so two threads sending on one connection
+could put an older TSval on a later segment. The peer's RFC 7323 PAWS check drops such a segment
+and answers with a duplicate ACK; that was the source of the retransmit bursts in
+`guest_tcp_3col` (`crates/rvisor-infra-edge/BENCHMARKS.md`, 6a.4). Each connection now keeps the
+latest clock a TSval was made from (`AuxConnState::tsval_clock_us`, not serialised) and never
+goes below it. Also: a SYN cookie's TSval is no longer up to 63 ms ahead of the connection's
+clock, a `TS.Recent` outdated by 24 idle days is replaced (RFC 7323 §5.5), and a restored
+connection ages `TS.Recent` from the last ACK (`TimersRow::last_activity_us`) instead of from 0,
+so PAWS keeps working after a restore on a clock past 24 days. Tests in
+`tests/spurious_retransmit.rs`; four fail without the change.
+
+Memory: `AuxConnState` grows from 288 to 296 bytes (`size_of`, measured with a throwaway test),
+8 bytes per connection slot; nothing is added to the snapshot.
+
+- **Command**: `cargo bench -p rvisor-kernel-net --bench t2_tcp_bench -- bulk` (section 1) and
+  `-- netstack` (section 6). Two binaries built back to back on base `079f8d3`: "before" is
+  `7aae811` (the PAWS counter only, `main`'s TCP), "after" is `7c8e877`. Interleaved: 3 rounds of
+  (section 1 before, after, section 6 before, after), then 8 more pairs of section 1 and 6 more
+  pairs of section 6.
+- **Toolchain / profile**: `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `bench` profile (optimised).
+- **Machine**: x86-64 AMD Ryzen 9 9950X3D (16 cores / 32 threads), 78 GiB RAM, Ubuntu 24.04 under
+  WSL2, Linux 6.18.58. Shared with other agents: load average 69-116 during these runs (raw
+  output), far busier than for earlier sections, so absolute numbers here are not comparable
+  with them.
+
+| 64 B round trip p50 (us), every pair | before | after |
+|---|---|---|
+| S1 software csum, 11 pairs | 1.283 1.323 1.202 1.372 1.313 1.232 1.292 1.343 1.202 1.273 1.333 | 1.132 1.172 3.045 1.302 1.313 1.233 1.212 1.182 1.212 1.172 1.253 |
+| S1 offloaded csum, 11 pairs | 0.952 1.032 1.002 1.042 1.062 0.912 1.002 1.012 0.942 0.912 1.112 | 0.882 0.962 1.002 1.032 1.032 1.001 0.962 0.972 0.972 0.942 0.951 |
+| S6, 9 pairs | 1.03 1.05 1.03 1.00 1.05 1.02 1.02 1.00 1.01 | 1.07 1.07 1.07 1.01 1.05 1.03 1.04 1.05 1.03 |
+
+| Throughput (Gbps), 3 rounds | before run 1 / 2 / 3 | after run 1 / 2 / 3 |
+|---|---:|---:|
+| S1 1500 B bulk, software csum | 14.71 / 18.92 / 23.93 | 17.22 / 19.58 / 20.16 |
+| S1 1500 B bulk, offloaded csum | 23.75 / 36.80 / 34.87 | 32.74 / 33.30 / 32.80 |
+| S1 64 KiB GSO bulk, offloaded csum | 63.56 / 105.11 / 94.99 | 90.61 / 89.63 / 49.80 |
+| S6 1 flow, 1 thread | 25.79 / 28.84 / 30.01 | 26.15 / 32.02 / 25.40 |
+| S6 1 flow, sender + NIC thread | 15.27 / 19.48 / 16.80 | 21.30 / 12.65 / 16.19 |
+| S6 8 flows, 8 senders + NIC thread | 12.79 / 11.85 / 9.39 | 9.74 / 10.13 / 11.19 |
+
+**What this decides**: throughput spreads are wider than every gap. The two round-trip sections
+point opposite ways: section 1 (engine directly) is lower after in 7 of 11 pairs for each checksum
+mode (equal in 1, higher in 3), section 6 (through `NetStack`) is 0.00-0.05 us higher after in
+all 9 pairs, inside the 0.95-1.14 us min-max of the 7 repetitions within each run. One fixed cost cannot lower one and
+raise the other, so this reads as code layout and host noise, but a section 6 cost of up to
+0.05 us is not ruled out on this host. Kept: the change removes the PAWS drops behind the
+`guest_tcp_3col` bursts.
+
+<details>
+<summary>Raw output (3 interleaved rounds of sections 1 and 6, then 8 pairs of section 1 and 6 pairs of section 6)</summary>
+
+```text
+=== run 1 bulk before loadavg: 69.17 90.41 105.53
+# rvisor-kernel-net Packages T2 & T8 Release Benchmark
+Plain-data table bytes/conn (V1): 420 B (Header 4 + Tuple 64 + Hot 64 + Warm 128 + BufMeta 32 + Timers 64 + Opts 32 + Stats 32)
+
+## 1. Single-Flow Bulk Throughput (64 MiB) & 64 B Ping-Pong RTT (5,000 rounds)
+| Mode | 1500 B Bulk (Gbps) | 1500 B Frames | 64 KiB GSO Bulk (Gbps) | GSO Frames | 64B RTT p50 (us) | 64B RTT p99 (us) |
+|---|---:|---:|---:|---:|---:|---:|
+| Software 64-bit csum |    14.71 |      46014 |    56.62 |     1454 |  1.283 |  3.466 |
+| Offloaded csum |    23.75 |      46014 |    63.56 |     1454 |  0.952 |  2.635 |
+
+=== run 1 bulk after loadavg: 69.17 90.41 105.53
+# rvisor-kernel-net Packages T2 & T8 Release Benchmark
+Plain-data table bytes/conn (V1): 420 B (Header 4 + Tuple 64 + Hot 64 + Warm 128 + BufMeta 32 + Timers 64 + Opts 32 + Stats 32)
+
+## 1. Single-Flow Bulk Throughput (64 MiB) & 64 B Ping-Pong RTT (5,000 rounds)
+| Mode | 1500 B Bulk (Gbps) | 1500 B Frames | 64 KiB GSO Bulk (Gbps) | GSO Frames | 64B RTT p50 (us) | 64B RTT p99 (us) |
+|---|---:|---:|---:|---:|---:|---:|
+| Software 64-bit csum |    17.22 |      46014 |    52.80 |     1454 |  1.132 |  3.106 |
+| Offloaded csum |    32.74 |      46014 |    90.61 |     1454 |  0.882 |  2.796 |
+
+=== run 1 netstack before loadavg: 69.17 90.41 105.53
+## 6. NetStack TX Path (tcp_send -> tx_queue -> drain_tx_batch, 16 KiB writes, 1460 B MSS, 7 reps: median [min-max])
+| Case | Result |
+|---|---:|
+| 1 flow, 1 thread (send + pump), Gbps | 25.79 [20.23-32.34] |
+| 1 flow, sender thread + NIC thread, Gbps | 15.27 [13.48-17.62] |
+| 8 flows, 8 sender threads + NIC thread, Gbps | 12.79 [10.02-15.82] |
+| 64 B round trip p50, us | 1.03 [1.01-1.06] |
+| 64 B round trip p99, us | 3.12 [2.49-3.43] |
+
+=== run 1 netstack after loadavg: 71.80 90.60 105.51
+## 6. NetStack TX Path (tcp_send -> tx_queue -> drain_tx_batch, 16 KiB writes, 1460 B MSS, 7 reps: median [min-max])
+| Case | Result |
+|---|---:|
+| 1 flow, 1 thread (send + pump), Gbps | 26.15 [21.67-30.39] |
+| 1 flow, sender thread + NIC thread, Gbps | 21.30 [9.38-26.94] |
+| 8 flows, 8 sender threads + NIC thread, Gbps | 9.74 [7.43-14.68] |
+| 64 B round trip p50, us | 1.07 [1.01-1.14] |
+| 64 B round trip p99, us | 2.90 [1.47-3.63] |
+
+=== run 2 bulk before loadavg: 71.80 90.60 105.51
+# rvisor-kernel-net Packages T2 & T8 Release Benchmark
+Plain-data table bytes/conn (V1): 420 B (Header 4 + Tuple 64 + Hot 64 + Warm 128 + BufMeta 32 + Timers 64 + Opts 32 + Stats 32)
+
+## 1. Single-Flow Bulk Throughput (64 MiB) & 64 B Ping-Pong RTT (5,000 rounds)
+| Mode | 1500 B Bulk (Gbps) | 1500 B Frames | 64 KiB GSO Bulk (Gbps) | GSO Frames | 64B RTT p50 (us) | 64B RTT p99 (us) |
+|---|---:|---:|---:|---:|---:|---:|
+| Software 64-bit csum |    18.92 |      46014 |    58.83 |     1454 |  1.323 |  3.176 |
+| Offloaded csum |    36.80 |      46014 |   105.11 |     1454 |  1.032 |  2.575 |
+
+=== run 2 bulk after loadavg: 71.80 90.60 105.51
+# rvisor-kernel-net Packages T2 & T8 Release Benchmark
+Plain-data table bytes/conn (V1): 420 B (Header 4 + Tuple 64 + Hot 64 + Warm 128 + BufMeta 32 + Timers 64 + Opts 32 + Stats 32)
+
+## 1. Single-Flow Bulk Throughput (64 MiB) & 64 B Ping-Pong RTT (5,000 rounds)
+| Mode | 1500 B Bulk (Gbps) | 1500 B Frames | 64 KiB GSO Bulk (Gbps) | GSO Frames | 64B RTT p50 (us) | 64B RTT p99 (us) |
+|---|---:|---:|---:|---:|---:|---:|
+| Software 64-bit csum |    19.58 |      46014 |    59.95 |     1454 |  1.172 |  3.436 |
+| Offloaded csum |    33.30 |      46014 |    89.63 |     1454 |  0.962 |  3.287 |
+
+=== run 2 netstack before loadavg: 71.80 90.60 105.51
+## 6. NetStack TX Path (tcp_send -> tx_queue -> drain_tx_batch, 16 KiB writes, 1460 B MSS, 7 reps: median [min-max])
+| Case | Result |
+|---|---:|
+| 1 flow, 1 thread (send + pump), Gbps | 28.84 [21.82-31.11] |
+| 1 flow, sender thread + NIC thread, Gbps | 19.48 [15.71-22.95] |
+| 8 flows, 8 sender threads + NIC thread, Gbps | 11.85 [10.73-13.00] |
+| 64 B round trip p50, us | 1.05 [1.02-1.06] |
+| 64 B round trip p99, us | 1.70 [1.28-2.80] |
+
+=== run 2 netstack after loadavg: 70.69 90.06 105.25
+## 6. NetStack TX Path (tcp_send -> tx_queue -> drain_tx_batch, 16 KiB writes, 1460 B MSS, 7 reps: median [min-max])
+| Case | Result |
+|---|---:|
+| 1 flow, 1 thread (send + pump), Gbps | 32.02 [23.46-35.99] |
+| 1 flow, sender thread + NIC thread, Gbps | 12.65 [9.56-19.54] |
+| 8 flows, 8 sender threads + NIC thread, Gbps | 10.13 [8.28-10.49] |
+| 64 B round trip p50, us | 1.07 [1.04-1.09] |
+| 64 B round trip p99, us | 2.62 [1.31-2.82] |
+
+=== run 3 bulk before loadavg: 68.95 89.38 104.95
+# rvisor-kernel-net Packages T2 & T8 Release Benchmark
+Plain-data table bytes/conn (V1): 420 B (Header 4 + Tuple 64 + Hot 64 + Warm 128 + BufMeta 32 + Timers 64 + Opts 32 + Stats 32)
+
+## 1. Single-Flow Bulk Throughput (64 MiB) & 64 B Ping-Pong RTT (5,000 rounds)
+| Mode | 1500 B Bulk (Gbps) | 1500 B Frames | 64 KiB GSO Bulk (Gbps) | GSO Frames | 64B RTT p50 (us) | 64B RTT p99 (us) |
+|---|---:|---:|---:|---:|---:|---:|
+| Software 64-bit csum |    23.93 |      46014 |    59.23 |     1454 |  1.202 |  1.703 |
+| Offloaded csum |    34.87 |      46014 |    94.99 |     1454 |  1.002 |  1.343 |
+
+=== run 3 bulk after loadavg: 68.95 89.38 104.95
+# rvisor-kernel-net Packages T2 & T8 Release Benchmark
+Plain-data table bytes/conn (V1): 420 B (Header 4 + Tuple 64 + Hot 64 + Warm 128 + BufMeta 32 + Timers 64 + Opts 32 + Stats 32)
+
+## 1. Single-Flow Bulk Throughput (64 MiB) & 64 B Ping-Pong RTT (5,000 rounds)
+| Mode | 1500 B Bulk (Gbps) | 1500 B Frames | 64 KiB GSO Bulk (Gbps) | GSO Frames | 64B RTT p50 (us) | 64B RTT p99 (us) |
+|---|---:|---:|---:|---:|---:|---:|
+| Software 64-bit csum |    20.16 |      46014 |    48.28 |     1454 |  3.045 |  4.919 |
+| Offloaded csum |    32.80 |      46014 |    49.80 |     1454 |  1.002 |  1.313 |
+
+=== run 3 netstack before loadavg: 68.95 89.38 104.95
+## 6. NetStack TX Path (tcp_send -> tx_queue -> drain_tx_batch, 16 KiB writes, 1460 B MSS, 7 reps: median [min-max])
+| Case | Result |
+|---|---:|
+| 1 flow, 1 thread (send + pump), Gbps | 30.01 [26.07-30.53] |
+| 1 flow, sender thread + NIC thread, Gbps | 16.80 [12.52-22.81] |
+| 8 flows, 8 sender threads + NIC thread, Gbps | 9.39 [8.67-11.32] |
+| 64 B round trip p50, us | 1.03 [0.97-1.05] |
+| 64 B round trip p99, us | 3.00 [2.65-3.26] |
+
+=== run 3 netstack after loadavg: 68.95 89.38 104.95
+## 6. NetStack TX Path (tcp_send -> tx_queue -> drain_tx_batch, 16 KiB writes, 1460 B MSS, 7 reps: median [min-max])
+| Case | Result |
+|---|---:|
+| 1 flow, 1 thread (send + pump), Gbps | 25.40 [15.26-30.47] |
+| 1 flow, sender thread + NIC thread, Gbps | 16.19 [7.39-19.07] |
+| 8 flows, 8 sender threads + NIC thread, Gbps | 11.19 [9.00-13.14] |
+| 64 B round trip p50, us | 1.07 [1.05-1.10] |
+| 64 B round trip p99, us | 2.62 [1.33-3.30] |
+
+
+# 8 more pairs of section 1 (table rows only)
+=== pair 1 before loadavg: 69.93 88.57 104.43
+| Software 64-bit csum |    15.88 |      46014 |    35.01 |     1454 |  1.372 |  3.005 |
+| Offloaded csum |    28.07 |      46014 |    88.20 |     1454 |  1.042 |  1.412 |
+=== pair 1 after loadavg: 69.93 88.57 104.43
+| Software 64-bit csum |    23.09 |      46014 |    59.36 |     1454 |  1.302 |  3.236 |
+| Offloaded csum |    21.93 |      46014 |    94.99 |     1454 |  1.032 |  2.946 |
+=== pair 2 before loadavg: 69.93 88.57 104.43
+| Software 64-bit csum |    24.48 |      46014 |    41.84 |     1454 |  1.313 |  2.775 |
+| Offloaded csum |    37.22 |      46014 |    89.63 |     1454 |  1.062 |  1.493 |
+=== pair 2 after loadavg: 69.93 88.57 104.43
+| Software 64-bit csum |    19.98 |      46014 |    62.42 |     1454 |  1.313 |  1.693 |
+| Offloaded csum |    30.65 |      46014 |   103.32 |     1454 |  1.032 |  2.976 |
+=== pair 3 before loadavg: 70.57 88.39 104.29
+| Software 64-bit csum |    25.02 |      46014 |    61.40 |     1454 |  1.232 |  3.827 |
+| Offloaded csum |    34.77 |      46014 |    99.75 |     1454 |  0.912 |  3.035 |
+=== pair 3 after loadavg: 70.57 88.39 104.29
+| Software 64-bit csum |    21.37 |      46014 |    60.35 |     1454 |  1.233 |  3.106 |
+| Offloaded csum |    25.25 |      46014 |    99.83 |     1454 |  1.001 |  1.232 |
+=== pair 4 before loadavg: 70.57 88.39 104.29
+| Software 64-bit csum |    22.58 |      46014 |    43.26 |     1454 |  1.292 |  3.567 |
+| Offloaded csum |    27.76 |      46014 |    96.07 |     1454 |  1.002 |  2.645 |
+=== pair 4 after loadavg: 70.57 88.39 104.29
+| Software 64-bit csum |    23.96 |      46014 |    61.31 |     1454 |  1.212 |  3.005 |
+| Offloaded csum |    34.36 |      46014 |    97.64 |     1454 |  0.962 |  2.244 |
+=== pair 5 before loadavg: 70.57 88.39 104.29
+| Software 64-bit csum |    16.45 |      46014 |    37.28 |     1454 |  1.343 |  3.096 |
+| Offloaded csum |    27.59 |      46014 |    96.40 |     1454 |  1.012 |  1.292 |
+=== pair 5 after loadavg: 70.57 88.39 104.29
+| Software 64-bit csum |    22.98 |      46014 |    49.47 |     1454 |  1.182 |  3.376 |
+| Offloaded csum |    24.76 |      46014 |    89.32 |     1454 |  0.972 |  2.785 |
+=== pair 6 before loadavg: 70.57 88.39 104.29
+| Software 64-bit csum |    24.00 |      46014 |    60.46 |     1454 |  1.202 |  3.095 |
+| Offloaded csum |    26.83 |      46014 |    90.57 |     1454 |  0.942 |  1.333 |
+=== pair 6 after loadavg: 70.57 88.39 104.29
+| Software 64-bit csum |    22.23 |      46014 |    53.16 |     1454 |  1.212 |  1.513 |
+| Offloaded csum |    30.25 |      46014 |    97.56 |     1454 |  0.972 |  1.302 |
+=== pair 7 before loadavg: 70.57 88.39 104.29
+| Software 64-bit csum |    17.56 |      46014 |    62.37 |     1454 |  1.273 |  4.017 |
+| Offloaded csum |    28.47 |      46014 |    95.98 |     1454 |  0.912 |  2.655 |
+=== pair 7 after loadavg: 70.57 88.39 104.29
+| Software 64-bit csum |    22.30 |      46014 |    62.39 |     1454 |  1.172 |  1.493 |
+| Offloaded csum |    28.94 |      46014 |    97.59 |     1454 |  0.942 |  1.212 |
+=== pair 8 before loadavg: 70.57 88.39 104.29
+| Software 64-bit csum |    20.08 |      46014 |    58.08 |     1454 |  1.333 |  3.357 |
+| Offloaded csum |    35.87 |      46014 |    94.28 |     1454 |  1.112 |  1.232 |
+=== pair 8 after loadavg: 70.57 88.39 104.29
+| Software 64-bit csum |    25.84 |      46014 |    59.16 |     1454 |  1.253 |  2.405 |
+| Offloaded csum |    33.82 |      46014 |    97.50 |     1454 |  0.951 |  1.243 |
+
+# 6 more pairs of section 6 (table rows only)
+=== pair 1 before loadavg: 76.76 89.12 104.36
+| 1 flow, 1 thread (send + pump), Gbps | 24.79 [22.11-30.51] |
+| 1 flow, sender thread + NIC thread, Gbps | 19.94 [14.09-25.60] |
+| 8 flows, 8 sender threads + NIC thread, Gbps | 9.62 [7.21-10.66] |
+| 64 B round trip p50, us | 1.00 [0.99-1.03] |
+| 64 B round trip p99, us | 3.07 [2.91-3.19] |
+=== pair 1 after loadavg: 81.98 90.00 104.56
+| 1 flow, 1 thread (send + pump), Gbps | 30.19 [28.91-30.76] |
+| 1 flow, sender thread + NIC thread, Gbps | 14.99 [10.20-17.51] |
+| 8 flows, 8 sender threads + NIC thread, Gbps | 11.26 [9.29-12.78] |
+| 64 B round trip p50, us | 1.01 [0.98-1.04] |
+| 64 B round trip p99, us | 2.88 [2.56-3.10] |
+=== pair 2 before loadavg: 81.98 90.00 104.56
+| 1 flow, 1 thread (send + pump), Gbps | 25.24 [16.80-28.61] |
+| 1 flow, sender thread + NIC thread, Gbps | 26.36 [13.86-31.60] |
+| 8 flows, 8 sender threads + NIC thread, Gbps | 8.79 [7.35-13.19] |
+| 64 B round trip p50, us | 1.05 [1.01-1.07] |
+| 64 B round trip p99, us | 2.86 [2.52-3.16] |
+=== pair 2 after loadavg: 89.83 91.49 104.97
+| 1 flow, 1 thread (send + pump), Gbps | 26.86 [21.89-28.15] |
+| 1 flow, sender thread + NIC thread, Gbps | 18.56 [11.49-20.90] |
+| 8 flows, 8 sender threads + NIC thread, Gbps | 8.82 [8.19-10.83] |
+| 64 B round trip p50, us | 1.05 [1.00-1.08] |
+| 64 B round trip p99, us | 2.97 [2.78-3.20] |
+=== pair 3 before loadavg: 94.65 92.47 105.21
+| 1 flow, 1 thread (send + pump), Gbps | 18.74 [11.13-31.88] |
+| 1 flow, sender thread + NIC thread, Gbps | 22.08 [18.39-25.78] |
+| 8 flows, 8 sender threads + NIC thread, Gbps | 9.89 [7.06-11.49] |
+| 64 B round trip p50, us | 1.02 [0.98-1.04] |
+| 64 B round trip p99, us | 2.90 [2.55-3.36] |
+=== pair 3 after loadavg: 94.65 92.47 105.21
+| 1 flow, 1 thread (send + pump), Gbps | 27.44 [25.57-31.08] |
+| 1 flow, sender thread + NIC thread, Gbps | 18.78 [12.27-25.29] |
+| 8 flows, 8 sender threads + NIC thread, Gbps | 10.10 [7.87-13.16] |
+| 64 B round trip p50, us | 1.03 [0.99-1.04] |
+| 64 B round trip p99, us | 1.85 [1.60-2.94] |
+=== pair 4 before loadavg: 101.49 93.92 105.61
+| 1 flow, 1 thread (send + pump), Gbps | 24.32 [17.09-31.33] |
+| 1 flow, sender thread + NIC thread, Gbps | 18.18 [10.31-20.48] |
+| 8 flows, 8 sender threads + NIC thread, Gbps | 9.27 [5.66-10.33] |
+| 64 B round trip p50, us | 1.02 [0.98-1.06] |
+| 64 B round trip p99, us | 2.89 [2.38-3.21] |
+=== pair 4 after loadavg: 106.41 95.07 105.92
+| 1 flow, 1 thread (send + pump), Gbps | 29.61 [28.56-31.85] |
+| 1 flow, sender thread + NIC thread, Gbps | 13.22 [10.04-25.03] |
+| 8 flows, 8 sender threads + NIC thread, Gbps | 11.99 [8.82-15.09] |
+| 64 B round trip p50, us | 1.04 [1.03-1.10] |
+| 64 B round trip p99, us | 2.42 [2.29-2.79] |
+=== pair 5 before loadavg: 106.41 95.07 105.92
+| 1 flow, 1 thread (send + pump), Gbps | 28.37 [21.56-32.13] |
+| 1 flow, sender thread + NIC thread, Gbps | 23.47 [16.08-27.06] |
+| 8 flows, 8 sender threads + NIC thread, Gbps | 11.73 [7.48-13.19] |
+| 64 B round trip p50, us | 1.00 [0.95-1.03] |
+| 64 B round trip p99, us | 2.35 [1.39-3.00] |
+=== pair 5 after loadavg: 113.83 96.79 106.42
+| 1 flow, 1 thread (send + pump), Gbps | 21.90 [13.20-29.26] |
+| 1 flow, sender thread + NIC thread, Gbps | 13.19 [5.67-20.80] |
+| 8 flows, 8 sender threads + NIC thread, Gbps | 10.10 [6.80-14.25] |
+| 64 B round trip p50, us | 1.05 [1.03-1.07] |
+| 64 B round trip p99, us | 3.33 [2.62-6.17] |
+=== pair 6 before loadavg: 116.08 97.54 106.61
+| 1 flow, 1 thread (send + pump), Gbps | 28.07 [25.48-31.71] |
+| 1 flow, sender thread + NIC thread, Gbps | 11.49 [4.12-25.31] |
+| 8 flows, 8 sender threads + NIC thread, Gbps | 10.24 [7.58-16.18] |
+| 64 B round trip p50, us | 1.01 [0.99-1.03] |
+| 64 B round trip p99, us | 3.11 [2.78-4.48] |
+=== pair 6 after loadavg: 116.08 97.54 106.61
+| 1 flow, 1 thread (send + pump), Gbps | 29.21 [20.44-30.29] |
+| 1 flow, sender thread + NIC thread, Gbps | 19.53 [10.01-24.53] |
+| 8 flows, 8 sender threads + NIC thread, Gbps | 8.80 [7.46-16.50] |
+| 64 B round trip p50, us | 1.03 [0.99-1.06] |
+| 64 B round trip p99, us | 2.80 [2.34-3.91] |
 ```
 
 </details>
