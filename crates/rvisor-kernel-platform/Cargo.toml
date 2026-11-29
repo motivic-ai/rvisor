@@ -24,6 +24,10 @@ name = "trap_cost"
 harness = false
 
 [[bench]]
+name = "device_map"
+harness = false
+
+[[bench]]
 name = "runsc_scoreboard"
 harness = false
 
@@ -32,9 +36,17 @@ name = "k2_ring0"
 harness = false
 
 [[bench]]
+name = "systrap_smp"
+harness = false
+
+[[bench]]
 name = "k3_patch_and_k4"
 harness = false
 
 [[bench]]
 name = "systrap_mt"
+harness = false
+
+[[bench]]
+name = "cpu_features"
 harness = false

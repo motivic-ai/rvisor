@@ -4,6 +4,7 @@ This document records reproducible optimised (`--release`) baseline measurements
 
 ## Environment & Metadata
 
+- **In-sandbox loopback TCP rows:** `2274b13` (`devex-bench-net`, on `main` `d8702f6`)
 - **First x86-64 `rvisor` column, platform matrix (current):** `f5133cf` (`devex-bench-platform-matrix`, PR #251, on `main` `61f006a` with #217 and #236)
 - **Freestanding runtime + `runsc` `unshare -Urm` checkpoint/restore commit:** `35910e6f881c380e8f0193264d979949a39c3be3` (`storage-bench-snapshot-row`, Issue #140)
 - **Prior freestanding runtime scoreboard commit:** `8819dc8120e3e7a4db93940c3b43284490d7ce90` (`devex-bench-freestanding-probe`, Issue #200)
@@ -281,6 +282,58 @@ Settled on this machine (no overlap across the three runs). Most spreads are muc
 
 Not measured: KVM (no `/dev/kvm` on the rented VM; nested KVM only on the shared host, §0).
 
+### 0b. In-Sandbox Loopback TCP Rows (`2274b13`, 3 Back-to-Back Runs, Roadmap Step 6, Issue 192)
+
+New rows in `cargo xtask bench runtime`. The same freestanding probe binary (`tcp 50 1000 16777216`) runs under every column. It opens one loopback TCP pair inside the sandbox, single-threaded, over nonblocking sockets and `epoll_pwait`. That is the same syscall pattern as the network swath's `guest_tcp_3col` loopback guest (`crates/rvisor-infra-edge/benches/guest_tcp_3col.rs`). The probe reports the p50 and p99 RTT of 1,000 64 B ping-pongs, after 50 warm-up rounds, and the time to move 16 MiB one way in 16 KiB writes. The probe reads the clock with a raw `clock_gettime` syscall (it has no vDSO), so every RTT sample contains one clock syscall, which traps in the `runsc` and `rvisor` columns; the columns stay like-for-like, but the sample is the round trip plus that. `runsc` runs with `--network=none`, which still gives the sandbox its netstack loopback.
+
+Command (machine, toolchain and `runsc` as in §0; `df -h /` showed 79 GiB free; load average 17-19 on 32 threads at the start of each run):
+
+```bash
+cargo build --release --bin rvisor-warden
+for i in 1 2 3; do
+  cat /proc/loadavg
+  cargo xtask bench runtime --startup-iters 10 --syscall-iters 200000 --pagefault-pages 1024 \
+    --warden-bin target/release/rvisor-warden --rvisor-platforms systrap,kvm,ptrace
+done
+```
+
+3-run ranges, TCP rows only (the other rows of these runs are in the raw output below):
+
+| Metric | `native` | `runsc` `release-20261123.2` systrap, `--network=none` | `rvisor` systrap / kvm / ptrace (warden on `main` `d8702f6`) |
+|---|---|---|---|
+| Loopback TCP 64 B RTT p50 | `11.21–13.27 us` (p99 `29–84 us`) | `107.03–134.09 us` (p99 `478–648 us`) | empty: `tcp_error=socket errno=38` |
+| Loopback TCP bulk, 16 MiB one way | `13,950–28,676 Mbps` | `475–1,843 Mbps` | empty: `tcp_error=socket errno=38` |
+
+The `rvisor` cells are empty because `rvisor-warden --run` on `main` builds no `NetSubsystem`, so `socket(2)` returns `ENOSYS`. PR #265 (network/kernel, open) adds it. To check the probe against that warden, one extra invocation at the same commit, immediately after the three runs, passed `--warden-bin` a warden built from #265's head `481eb9d`. That warden is not on `main`, so this run is interim and is not a settled result:
+
+| Metric (one run, #265 warden) | `native` | `runsc` systrap | `rvisor` systrap | `rvisor` kvm (nested) | `rvisor` ptrace |
+|---|---|---|---|---|---|
+| Loopback TCP 64 B RTT p50 | `11.32 us` | `114.60 us` | `16.68 us` | `67.50 us` | `232.80 us` |
+| Loopback TCP bulk, 16 MiB | `26,976 Mbps` | `1,665 Mbps` | `6,236 Mbps` | `2,990 Mbps` | `1,533 Mbps` |
+
+Settled by the three runs (no overlap between the ranges):
+
+- In-sandbox loopback RTT under `runsc` is 8–12x native (`107–134 us` against `11–13 us`).
+- `runsc` bulk is below native in every run, but its own spread is about 4x (`475–1,843 Mbps`), so only the direction is settled, not the ratio.
+
+Not settled: anything about `rvisor` (the warden on `main` cannot run the rows; the #265 run is a single interim run).
+
+Check at `71c6aad` (this branch merged with `main` `e243abb`, which has the process model, #312, and the file syscalls, #281; #265 is still open): one run of the same command exited 0, and all six `rvisor` TCP cells still read `tcp_error=socket errno=38`. The host was at load average 100 on 32 threads at the start of that run, so its numbers (raw output below) say nothing about speed and are not part of the ranges above. The probe's `tcp` mode at `71c6aad` differs from `2274b13` only in set-up, outside both timed regions: the client socket is no longer polled for writability once it is connected. (The probe also gained a `hello` mode from `main`; the TCP rows do not run it.)
+
+Comparison with the network swath's numbers for the same workload. In the same session, at this commit, `cargo xtask bench net` (one invocation of 3 interleaved trials, load average 16.8 at its start) reported for its loopback workload, as median `[min–max]` (its raw output was not kept and `crates/rvisor-infra-edge/BENCHMARKS.md` does not hold this run, so the table below is a claim, not a measurement; the network swath's own record of this bench is that file):
+
+| Workload 1, in-sandbox loopback (`guest_tcp_3col`, in-process harness, 4 MiB bulk) | 64 B RTT p50 | Bulk |
+|---|---|---|
+| native Linux | `11.32 us` `[11.29–11.36]` | `9,364.7 Mbps` `[9,237.1–19,445.3]` |
+| `runsc --platform=systrap --network=none` | `124.03 us` `[112.84–130.60]` | `161.0 Mbps` `[134.0–161.7]` |
+| rvisor `SeccompTrapPlatform` | `19.16 us` `[16.27–20.78]` | `9,033.2 Mbps` `[8,655.6–9,259.6]` |
+| rvisor `KvmPlatform` | `67.75 us` `[66.11–68.08]` | `4,195.3 Mbps` `[1,799.9–4,393.4]` |
+| rvisor `PtracePlatform` | `209.47 us` `[204.85–227.55]` | `1,078.4 Mbps` `[1,056.0–1,613.6]` |
+
+- **RTT agrees.** Native and `runsc` overlap or nearly overlap between the two harnesses. The interim #265 warden values (`16.68`, `67.50`, `232.80 us`) sit inside or next to the network bench's in-process ranges, and next to its warden rows in issue 192 (systrap `16.51 us`, kvm `67.64 us` as that comment reads after an edit on 2026-11-29; measured on PR #334, which is not on `main`). The probe is C and the network guest is Rust and musl; they use the same socket and epoll calls per round trip, and whether the network guest's clock read also traps was not checked. The difference in guest code does not show at this resolution.
+- **Bulk differs, and why is not decided.** This row moves 16 MiB and the network bench moves 4 MiB; `guest_tcp_3col` runs `rvisor` in-process (the guest under a platform backend inside the bench process, not the `rvisor-warden` binary); and native bulk swings 2x between runs in both harnesses. The probe run by hand under `runsc` gave `131`, `132` and `634 Mbps` with 4 MiB and `443`, `454` and `832 Mbps` with 16 MiB. The command of those six runs was not recorded, so they are a claim and not a measurement, and the two sets overlap each other and the 3-run range above (`475–1,843 Mbps`). Read `runsc` bulk as a direction only.
+- Workload 2 (sandbox to sandbox through the switch) and Layers 1–4 need a host-side switch and peer. They stay in `guest_tcp_3col`, which `cargo xtask bench net` now runs in one command.
+
 ### 1. Three-Column Runtime Scoreboard — Freestanding Probe + `runsc` OCI Checkpoint/Restore (`35910e6`, 3 Back-to-Back Runs, Issue #140)
 
 Command:
@@ -486,7 +539,85 @@ Drives `NullWorkerState` directly in-process across 100 spot jobs (34 `Move`, 33
 - **Bare-metal KVM:** the `rvisor` kvm column in §0 is nested KVM under WSL2; the quiet rented VM in §0a has no `/dev/kvm`; bare metal is not available (issue 229).
 - **KVM platform (`runsc --platform=kvm`):** This WSL2 host exposes `/dev/kvm` only via nested virtualisation, which yields unrealistic KVM exit timings.
 - **Live control-plane join (`membership_commit`, `scheduler_push`) and live M5 spot drain:** Measured here against an in-process mock / `NullWorkerState`; live N1+N2+N3+N4 join and M5 C6 drain will be recorded once those daemons are wired end-to-end.
+- **`rvisor` loopback TCP on `main`:** the warden on `main` has no `NetSubsystem` (`socket` returns `ENOSYS`) until PR #265; the only `rvisor` TCP numbers here are the one interim run in §0b. The TCP rows are not in the CI scoreboard check yet.
 - **Native arm64 timings on this host:** This machine is x86-64; native arm64 runtime + live `rvisor-warden` numbers run directly on GitHub Actions `ubuntu-24.04-arm` CI (§1b), in a Docker VM on an Apple M3 Pro (§1b-2) and on a rented native arm64 VM with `runsc` (§1b-3).
+
+## Verbatim Raw Output — In-Sandbox Loopback TCP Rows (Commit `2274b13`)
+
+Three runs with the warden on `main`, then the extra interim run with PR #265's warden (`481eb9d`). Build warnings on stderr are omitted.
+
+```text
+### run 1 loadavg: 17.53 22.97 24.10 3/959 1169293
+=== rvisor 3-column runtime scoreboard (native | runsc | rvisor) ===
+host: linux/x86_64 (32 CPUs) | workload: freestanding-static-elf (zero-libc: noop, getpid, mmap-fault, VmRSS, loopback TCP) | startup_iters=10 | syscall_iters=200000 | pagefault_pages=1024
+| Metric | native (host) | runsc (runsc version release-20261123.2, --platform=systrap) | rvisor (RVISOR_PLATFORM=systrap) | rvisor (RVISOR_PLATFORM=kvm) | rvisor (RVISOR_PLATFORM=ptrace) |
+| Start-up (p50) | 0.23 ms (min=0.22, max=0.28) | 43.40 ms (min=39.18, max=50.10) | 3.65 ms (min=3.46, max=3.79) | 43.76 ms (min=27.04, max=56.40) | 3.76 ms (min=3.53, max=4.05) |
+| Syscall (`getpid`) | 87.20 ns/call | 2557.02 ns/call | 1669.75 ns/call | 8452.61 ns/call | 21607.09 ns/call |
+| Page fault (4 KiB anon) | 1.27 us/4KiB (mmap+fault=1.27 us/4KiB) | 2.30 us/4KiB (mmap+fault=2.46 us/4KiB) | 3.39 us/4KiB (mmap+fault=3.40 us/4KiB) | 10.29 us/4KiB (mmap+fault=10.32 us/4KiB) | 3.05 us/4KiB (mmap+fault=3.13 us/4KiB) |
+| Memory per sandbox (host PSS) | 24.00 KiB (procs=1, anon=12 KiB, rss=24 KiB, guest_rss=20 KiB) | 49946.00 KiB (procs=8, anon=14084 KiB, rss=68212 KiB, guest_rss=1692 KiB) | 4485.00 KiB (procs=2, anon=1640 KiB, rss=6268 KiB) | 4505.00 KiB (procs=1, anon=1688 KiB, rss=6284 KiB) | 4540.00 KiB (procs=2, anon=1636 KiB, rss=6332 KiB) |
+| Snapshot | (no meaning for native host process) | 16.39 ms (min=15.81, max=20.17, pages=1024, ckpt=4158 KiB, unshare -Urm) | 13.97 ms (min=13.27, max=17.52, pages=1024, stw=0.28 ms, data=4120 KiB) | 10.91 ms (min=10.13, max=11.79, pages=1024, stw=0.15 ms, data=4120 KiB) | 12.72 ms (min=11.47, max=13.42, pages=1024, stw=0.81 ms, data=4120 KiB) |
+| Restore | (no meaning for native host process) | 40.06 ms (min=39.51, max=42.00, background=true, unshare -Urm) | 2.35 ms (min=1.87, max=3.77, lazy) | 2.70 ms (min=2.56, max=2.72, lazy) | 1.84 ms (min=1.68, max=2.00, lazy) |
+| Loopback TCP 64 B RTT (p50, in-sandbox; runsc --network=none keeps netstack loopback) | 11.21 us (p99=29.23 us, n=1000) | 107.03 us (p99=477.76 us, n=1000) | (exited with exit status: 4: tcp_error=socket errno=38) | (exited with exit status: 4: tcp_error=socket errno=38) | (exited with exit status: 4: tcp_error=socket errno=38) |
+| Loopback TCP bulk (16 MiB one way, in-sandbox) | 17215.56 Mbps (7.80 ms) | 1842.72 Mbps (72.84 ms) | (exited with exit status: 4: tcp_error=socket errno=38) | (exited with exit status: 4: tcp_error=socket errno=38) | (exited with exit status: 4: tcp_error=socket errno=38) |
+exit=0
+### run 2 loadavg: 16.84 22.64 23.98 9/986 1171894
+=== rvisor 3-column runtime scoreboard (native | runsc | rvisor) ===
+host: linux/x86_64 (32 CPUs) | workload: freestanding-static-elf (zero-libc: noop, getpid, mmap-fault, VmRSS, loopback TCP) | startup_iters=10 | syscall_iters=200000 | pagefault_pages=1024
+| Metric | native (host) | runsc (runsc version release-20261123.2, --platform=systrap) | rvisor (RVISOR_PLATFORM=systrap) | rvisor (RVISOR_PLATFORM=kvm) | rvisor (RVISOR_PLATFORM=ptrace) |
+| Start-up (p50) | 0.23 ms (min=0.22, max=0.38) | 49.99 ms (min=44.01, max=53.40) | 4.33 ms (min=4.02, max=5.34) | 48.31 ms (min=39.85, max=103.81) | 4.98 ms (min=4.68, max=5.37) |
+| Syscall (`getpid`) | 90.83 ns/call | 2764.18 ns/call | 1642.80 ns/call | 12445.73 ns/call | 19043.82 ns/call |
+| Page fault (4 KiB anon) | 1.27 us/4KiB (mmap+fault=1.27 us/4KiB) | 2.39 us/4KiB (mmap+fault=2.58 us/4KiB) | 2.64 us/4KiB (mmap+fault=2.65 us/4KiB) | 15.01 us/4KiB (mmap+fault=15.04 us/4KiB) | 3.81 us/4KiB (mmap+fault=3.92 us/4KiB) |
+| Memory per sandbox (host PSS) | 24.00 KiB (procs=1, anon=12 KiB, rss=24 KiB, guest_rss=20 KiB) | 49932.00 KiB (procs=8, anon=14076 KiB, rss=67936 KiB, guest_rss=1128 KiB) | 4467.00 KiB (procs=2, anon=1640 KiB, rss=6260 KiB) | 4545.00 KiB (procs=1, anon=1688 KiB, rss=6344 KiB) | 4486.00 KiB (procs=2, anon=1640 KiB, rss=6240 KiB) |
+| Snapshot | (no meaning for native host process) | 17.90 ms (min=17.35, max=20.84, pages=1024, ckpt=4158 KiB, unshare -Urm) | 10.89 ms (min=10.86, max=11.02, pages=1024, stw=0.27 ms, data=4120 KiB) | 13.27 ms (min=11.38, max=13.82, pages=1024, stw=0.19 ms, data=4120 KiB) | 14.98 ms (min=14.04, max=15.65, pages=1024, stw=1.00 ms, data=4120 KiB) |
+| Restore | (no meaning for native host process) | 42.99 ms (min=39.72, max=44.13, background=true, unshare -Urm) | 1.94 ms (min=1.71, max=1.97, lazy) | 2.90 ms (min=2.63, max=3.83, lazy) | 2.09 ms (min=1.83, max=2.20, lazy) |
+| Loopback TCP 64 B RTT (p50, in-sandbox; runsc --network=none keeps netstack loopback) | 11.62 us (p99=36.93 us, n=1000) | 111.81 us (p99=565.38 us, n=1000) | (exited with exit status: 4: tcp_error=socket errno=38) | (exited with exit status: 4: tcp_error=socket errno=38) | (exited with exit status: 4: tcp_error=socket errno=38) |
+| Loopback TCP bulk (16 MiB one way, in-sandbox) | 28676.36 Mbps (4.68 ms) | 474.90 Mbps (282.62 ms) | (exited with exit status: 4: tcp_error=socket errno=38) | (exited with exit status: 4: tcp_error=socket errno=38) | (exited with exit status: 4: tcp_error=socket errno=38) |
+exit=0
+### run 3 loadavg: 18.88 22.81 24.02 14/1003 1176836
+=== rvisor 3-column runtime scoreboard (native | runsc | rvisor) ===
+host: linux/x86_64 (32 CPUs) | workload: freestanding-static-elf (zero-libc: noop, getpid, mmap-fault, VmRSS, loopback TCP) | startup_iters=10 | syscall_iters=200000 | pagefault_pages=1024
+| Metric | native (host) | runsc (runsc version release-20261123.2, --platform=systrap) | rvisor (RVISOR_PLATFORM=systrap) | rvisor (RVISOR_PLATFORM=kvm) | rvisor (RVISOR_PLATFORM=ptrace) |
+| Start-up (p50) | 0.25 ms (min=0.22, max=0.37) | 46.53 ms (min=44.27, max=49.88) | 4.56 ms (min=4.13, max=5.93) | 44.09 ms (min=28.17, max=52.36) | 4.59 ms (min=4.39, max=4.71) |
+| Syscall (`getpid`) | 91.80 ns/call | 3329.57 ns/call | 2063.14 ns/call | 9160.51 ns/call | 23168.80 ns/call |
+| Page fault (4 KiB anon) | 1.30 us/4KiB (mmap+fault=1.30 us/4KiB) | 2.43 us/4KiB (mmap+fault=2.62 us/4KiB) | 3.16 us/4KiB (mmap+fault=3.17 us/4KiB) | 11.11 us/4KiB (mmap+fault=11.14 us/4KiB) | 3.26 us/4KiB (mmap+fault=3.40 us/4KiB) |
+| Memory per sandbox (host PSS) | 28.00 KiB (procs=1, anon=16 KiB, rss=28 KiB, guest_rss=24 KiB) | 50632.00 KiB (procs=8, anon=14080 KiB, rss=68620 KiB, guest_rss=612 KiB) | 4546.00 KiB (procs=2, anon=1640 KiB, rss=6344 KiB) | 4520.00 KiB (procs=1, anon=1692 KiB, rss=6316 KiB) | 4553.00 KiB (procs=2, anon=1644 KiB, rss=6344 KiB) |
+| Snapshot | (no meaning for native host process) | 15.69 ms (min=14.64, max=18.05, pages=1024, ckpt=4158 KiB, unshare -Urm) | 12.11 ms (min=11.75, max=14.42, pages=1024, stw=0.39 ms, data=4120 KiB) | 19.97 ms (min=13.87, max=30.32, pages=1024, stw=0.16 ms, data=4120 KiB) | 17.11 ms (min=15.80, max=18.22, pages=1024, stw=0.93 ms, data=4120 KiB) |
+| Restore | (no meaning for native host process) | 42.95 ms (min=40.57, max=44.03, background=true, unshare -Urm) | 2.18 ms (min=1.89, max=2.60, lazy) | 4.53 ms (min=4.36, max=4.99, lazy) | 2.00 ms (min=1.73, max=3.71, lazy) |
+| Loopback TCP 64 B RTT (p50, in-sandbox; runsc --network=none keeps netstack loopback) | 13.27 us (p99=84.03 us, n=1000) | 134.09 us (p99=647.82 us, n=1000) | (exited with exit status: 4: tcp_error=socket errno=38) | (exited with exit status: 4: tcp_error=socket errno=38) | (exited with exit status: 4: tcp_error=socket errno=38) |
+| Loopback TCP bulk (16 MiB one way, in-sandbox) | 13949.69 Mbps (9.62 ms) | 1644.25 Mbps (81.63 ms) | (exited with exit status: 4: tcp_error=socket errno=38) | (exited with exit status: 4: tcp_error=socket errno=38) | (exited with exit status: 4: tcp_error=socket errno=38) |
+exit=0
+### extra run (warden from PR #265 head 481eb9d, not on main)
+=== rvisor 3-column runtime scoreboard (native | runsc | rvisor) ===
+host: linux/x86_64 (32 CPUs) | workload: freestanding-static-elf (zero-libc: noop, getpid, mmap-fault, VmRSS, loopback TCP) | startup_iters=10 | syscall_iters=200000 | pagefault_pages=1024
+| Metric | native (host) | runsc (runsc version release-20261123.2, --platform=systrap) | rvisor (RVISOR_PLATFORM=systrap) | rvisor (RVISOR_PLATFORM=kvm) | rvisor (RVISOR_PLATFORM=ptrace) |
+| Start-up (p50) | 0.26 ms (min=0.23, max=0.38) | 40.48 ms (min=39.51, max=41.58) | 6.88 ms (min=5.96, max=7.42) | 52.07 ms (min=31.48, max=64.46) | 7.81 ms (min=7.44, max=8.74) |
+| Syscall (`getpid`) | 87.63 ns/call | 2846.32 ns/call | 1910.96 ns/call | 9499.95 ns/call | 20640.58 ns/call |
+| Page fault (4 KiB anon) | 1.32 us/4KiB (mmap+fault=1.32 us/4KiB) | 2.51 us/4KiB (mmap+fault=2.71 us/4KiB) | 3.19 us/4KiB (mmap+fault=3.20 us/4KiB) | 11.01 us/4KiB (mmap+fault=11.04 us/4KiB) | 3.20 us/4KiB (mmap+fault=3.29 us/4KiB) |
+| Memory per sandbox (host PSS) | 28.00 KiB (procs=1, anon=16 KiB, rss=28 KiB, guest_rss=24 KiB) | 50661.00 KiB (procs=8, anon=14288 KiB, rss=69120 KiB, guest_rss=108 KiB) | 7874.00 KiB (procs=2, anon=3688 KiB, rss=9672 KiB) | 7900.00 KiB (procs=1, anon=3732 KiB, rss=9696 KiB) | 7689.00 KiB (procs=2, anon=3688 KiB, rss=9488 KiB) |
+| Snapshot | (no meaning for native host process) | 17.84 ms (min=17.33, max=40.90, pages=1024, ckpt=4158 KiB, unshare -Urm) | 11.12 ms (min=11.10, max=12.66, pages=1024, stw=0.30 ms, data=4120 KiB) | 18.45 ms (min=16.65, max=29.97, pages=1024, stw=0.16 ms, data=4120 KiB) | 25.16 ms (min=15.61, max=26.77, pages=1024, stw=1.06 ms, data=4120 KiB) |
+| Restore | (no meaning for native host process) | 43.90 ms (min=40.12, max=50.68, background=true, unshare -Urm) | 3.20 ms (min=3.05, max=3.77, lazy) | 5.15 ms (min=3.70, max=8.96, lazy) | 3.60 ms (min=2.60, max=5.57, lazy) |
+| Loopback TCP 64 B RTT (p50, in-sandbox; runsc --network=none keeps netstack loopback) | 11.32 us (p99=33.18 us, n=1000) | 114.60 us (p99=568.58 us, n=1000) | 16.68 us (p99=46.04 us, n=1000) | 67.50 us (p99=116.53 us, n=1000) | 232.80 us (p99=334.85 us, n=1000) |
+| Loopback TCP bulk (16 MiB one way, in-sandbox) | 26975.74 Mbps (4.98 ms) | 1665.00 Mbps (80.61 ms) | 6235.90 Mbps (21.52 ms) | 2989.71 Mbps (44.89 ms) | 1532.99 Mbps (87.55 ms) |
+exit=0
+```
+
+One check run at `71c6aad` (merged with `main` `e243abb`), same command, on a host at load average 100. Not part of the ranges in §0b.
+
+```text
+### check run loadavg: 100.25 90.33 61.65 151/1456 3349170
+=== rvisor 3-column runtime scoreboard (native | runsc | rvisor) ===
+host: linux/x86_64 (32 CPUs) | workload: freestanding-static-elf (zero-libc: noop, getpid, mmap-fault, VmRSS, loopback TCP) | startup_iters=10 | syscall_iters=200000 | pagefault_pages=1024
+| Metric | native (host) | runsc (runsc version release-20261123.2, --platform=systrap) | rvisor (RVISOR_PLATFORM=systrap) | rvisor (RVISOR_PLATFORM=kvm) | rvisor (RVISOR_PLATFORM=ptrace) |
+| Start-up (p50) | 0.33 ms (min=0.30, max=0.50) | 77.48 ms (min=59.88, max=256.91) | 27.58 ms (min=13.97, max=34.95) | 70.46 ms (min=51.36, max=102.59) | 13.12 ms (min=7.97, max=18.09) |
+| Syscall (`getpid`) | 111.33 ns/call | 14605.28 ns/call | 6887.98 ns/call | 21329.52 ns/call | 25391.96 ns/call |
+| Page fault (4 KiB anon) | 1.38 us/4KiB (mmap+fault=1.38 us/4KiB) | 8.97 us/4KiB (mmap+fault=9.01 us/4KiB) | 5.09 us/4KiB (mmap+fault=5.10 us/4KiB) | 27.73 us/4KiB (mmap+fault=27.78 us/4KiB) | 3.65 us/4KiB (mmap+fault=3.69 us/4KiB) |
+| Memory per sandbox (host PSS) | 24.00 KiB (procs=1, anon=12 KiB, rss=24 KiB, guest_rss=20 KiB) | 31965.00 KiB (procs=8, anon=13944 KiB, rss=67436 KiB, guest_rss=1520 KiB) | 5123.00 KiB (procs=2, anon=1776 KiB, rss=6884 KiB) | 5132.00 KiB (procs=1, anon=1792 KiB, rss=6936 KiB) | 5043.00 KiB (procs=2, anon=1744 KiB, rss=6844 KiB) |
+| Snapshot | (no meaning for native host process) | 88.19 ms (min=63.82, max=320.80, pages=1024, ckpt=4158 KiB, unshare -Urm) | 67.09 ms (min=28.07, max=207.26, pages=1024, stw=1.08 ms, data=4120 KiB) | 105.36 ms (min=40.55, max=3209.04, pages=1024, stw=0.11 ms, data=4120 KiB) | 36.59 ms (min=27.56, max=83.89, pages=1024, stw=0.55 ms, data=4120 KiB) |
+| Restore | (no meaning for native host process) | 163.95 ms (min=135.05, max=188.50, background=true, unshare -Urm) | 17.98 ms (min=4.11, max=43.36, lazy) | 238.60 ms (min=2.26, max=857.49, lazy) | 8.95 ms (min=2.94, max=10.04, lazy) |
+| Loopback TCP 64 B RTT (p50, in-sandbox; runsc --network=none keeps netstack loopback) | 12.74 us (p99=42.00 us, n=1000) | 367.27 us (p99=1148.95 us, n=1000) | (exited with exit status: 4: tcp_error=socket errno=38) | (exited with exit status: 4: tcp_error=socket errno=38) | (exited with exit status: 4: tcp_error=socket errno=38) |
+| Loopback TCP bulk (16 MiB one way, in-sandbox) | 20710.99 Mbps (6.48 ms) | 1069.36 Mbps (125.51 ms) | (exited with exit status: 4: tcp_error=socket errno=38) | (exited with exit status: 4: tcp_error=socket errno=38) | (exited with exit status: 4: tcp_error=socket errno=38) |
+exit=0
+```
 
 ## Verbatim Raw Output — Quiet Rented x86-64 Machine (Commit `07a05b5`, Issue 272)
 
@@ -1143,4 +1274,182 @@ Speed (secondary):
   drain_p99_ms        : 0.002 ms
   drain_max_ms        : 0.004 ms
   total_drain_ms      : 0.036 ms  (within 30000 ms notice: true)
+```
+
+## Runtime scoreboard with the libc-shaped `getpid` row, `SeccompTrapPlatform` patching off vs on (Commit `6edcb41`)
+
+`Syscall (`getpid`, libc-shaped site)` runs `getpid` through `mov $39, %eax; syscall` (`syscall-libc` probe mode), the shape glibc and musl wrappers emit and the one gVisor's systrap and rvisor's `usertrap` patch. The existing `Syscall (`getpid`)` row compiles to `mov %reg,%rax; syscall` (gcc hoists the number out of the loop into a register: `%rdi` before this commit, `%rsi` at it), which neither runtime patches. Recorded by the platform-x86 swath; the decision is in `crates/rvisor-kernel-platform/BENCHMARKS.md` ("syscall-site patching (`usertrap`): off vs on").
+
+- **Machine:** AMD Ryzen 9 9950X3D (16C/32T), Ubuntu 24.04 under WSL2, `Linux 6.18.58.1-microsoft-standard-WSL2`, shared host, 1-minute load 19.0–19.9 during the runs
+- **Toolchain:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `release`; probe built by the bench with `gcc 13.3.0 -O2`
+- **runsc:** `release-20261123.2`, `--platform=systrap`
+- **Command:** five interleaved pairs, patching off (`RVISOR_SYSTRAP_PATCH=0`) then on:
+
+```sh
+cargo build --release --bin rvisor-warden
+RVISOR_SYSTRAP_PATCH=0 cargo xtask bench runtime --warden-bin target/release/rvisor-warden --startup-iters 10 --syscall-iters 200000 --pagefault-pages 1024
+cargo xtask bench runtime --warden-bin target/release/rvisor-warden --startup-iters 10 --syscall-iters 200000 --pagefault-pages 1024
+```
+
+`getpid` ns/call, median (min–max). The rvisor cells are over the five runs of their mode. `runsc` and native do not read the switch, so their cells are over all ten runs.
+
+| Row | native | runsc | rvisor, patching off | rvisor, patching on |
+|---|---|---|---|---|
+| `getpid` (`mov %rsi,%rax; syscall`) | 87.3 (84.1–93.6) | 2,574.9 (2,478.6–2,729.8) | 1,796.9 (1,616.6–1,945.6) | 1,925.8 (1,839.0–1,998.5) |
+| `getpid`, libc-shaped site | 86.8 (84.5–89.9) | 534.4 (456.6–693.3) | 1,724.2 (1,692.2–1,790.0) | **350.3 (319.2–576.7)** |
+
+The bold rvisor cell overlaps the `runsc` cell beside it (319–577 against 457–693): the medians differ, the ranges do not separate. The two row shapes hold for the gcc that built the probe here; the devex review of PR #350 found that clang 18.1.3 compiles the old row to `mov $39, %eax; syscall` too (not re-checked by the author), and the bench does not print which compiler it used. On arm64 the two rows are the same instructions and nothing patches them, so a difference between them there is noise.
+
+Per pair (off / on), libc-shaped row: runsc 540.9 / 528.0, 456.6 / 693.3, 508.2 / 551.4, 668.8 / 472.6, 472.3 / 572.5; rvisor 1,708.2 / 350.3, 1,741.1 / 338.1, 1,724.2 / 447.5, 1,790.0 / 576.7, 1,692.2 / 319.2.
+
+### Verbatim raw output, all ten runs
+
+```text
+pair 1 off 13:27:26 load: 19.68 24.10 24.50
+=== rvisor 3-column runtime scoreboard (native | runsc | rvisor) ===
+host: linux/x86_64 (32 CPUs) | workload: freestanding-static-elf (6-syscall zero-libc: noop, getpid, mmap-fault, VmRSS) | startup_iters=10 | syscall_iters=200000 | pagefault_pages=1024
+| Metric | native (host) | runsc (runsc version release-20261123.2, --platform=systrap) | rvisor |
+|---|---|---|---|
+| Start-up (p50) | 0.25 ms (min=0.24, max=0.29) | 40.62 ms (min=38.24, max=42.67) | 3.77 ms (min=3.56, max=4.11) |
+| Syscall (`getpid`) | 89.70 ns/call | 2622.73 ns/call | 1829.69 ns/call |
+| Syscall (`getpid`, libc-shaped site) | 87.27 ns/call | 540.85 ns/call | 1708.19 ns/call |
+| Page fault (4 KiB anon) | 1.29 us/4KiB (mmap+fault=1.30 us/4KiB) | 2.29 us/4KiB (mmap+fault=2.46 us/4KiB) | 2.95 us/4KiB (mmap+fault=2.96 us/4KiB) |
+| Memory per sandbox (host PSS) | 24.00 KiB (procs=1, anon=16 KiB, rss=24 KiB, guest_rss=20 KiB) | 32646.00 KiB (procs=8, anon=14528 KiB, rss=68676 KiB, guest_rss=1212 KiB) | 4706.00 KiB (procs=2, anon=1672 KiB, rss=6500 KiB) |
+| Snapshot | (no meaning for native host process) | 14.63 ms (min=13.21, max=17.29, pages=1024, ckpt=4158 KiB, unshare -Urm) | 11.26 ms (min=9.79, max=11.34, pages=1024, stw=0.34 ms, data=4116 KiB) |
+| Restore | (no meaning for native host process) | 37.24 ms (min=36.75, max=38.02, background=true, unshare -Urm) | 1.91 ms (min=1.89, max=2.12, lazy) |
+```
+
+```text
+pair 1 on 13:27:29 load: 19.87 24.07 24.49
+=== rvisor 3-column runtime scoreboard (native | runsc | rvisor) ===
+host: linux/x86_64 (32 CPUs) | workload: freestanding-static-elf (6-syscall zero-libc: noop, getpid, mmap-fault, VmRSS) | startup_iters=10 | syscall_iters=200000 | pagefault_pages=1024
+| Metric | native (host) | runsc (runsc version release-20261123.2, --platform=systrap) | rvisor |
+|---|---|---|---|
+| Start-up (p50) | 0.26 ms (min=0.23, max=0.33) | 40.79 ms (min=38.54, max=42.07) | 3.83 ms (min=3.56, max=4.24) |
+| Syscall (`getpid`) | 89.00 ns/call | 2729.77 ns/call | 1903.10 ns/call |
+| Syscall (`getpid`, libc-shaped site) | 86.95 ns/call | 527.96 ns/call | 350.33 ns/call |
+| Page fault (4 KiB anon) | 1.37 us/4KiB (mmap+fault=1.38 us/4KiB) | 2.32 us/4KiB (mmap+fault=2.50 us/4KiB) | 2.62 us/4KiB (mmap+fault=2.64 us/4KiB) |
+| Memory per sandbox (host PSS) | 20.00 KiB (procs=1, anon=12 KiB, rss=20 KiB, guest_rss=16 KiB) | 50398.00 KiB (procs=8, anon=14172 KiB, rss=68820 KiB, guest_rss=984 KiB) | 4748.00 KiB (procs=2, anon=1672 KiB, rss=6540 KiB) |
+| Snapshot | (no meaning for native host process) | 14.26 ms (min=14.17, max=14.83, pages=1024, ckpt=4158 KiB, unshare -Urm) | 9.72 ms (min=9.57, max=10.33, pages=1024, stw=0.30 ms, data=4116 KiB) |
+| Restore | (no meaning for native host process) | 38.33 ms (min=36.32, max=38.89, background=true, unshare -Urm) | 1.89 ms (min=1.83, max=1.90, lazy) |
+```
+
+```text
+pair 2 off 13:27:32 load: 19.87 24.07 24.49
+=== rvisor 3-column runtime scoreboard (native | runsc | rvisor) ===
+host: linux/x86_64 (32 CPUs) | workload: freestanding-static-elf (6-syscall zero-libc: noop, getpid, mmap-fault, VmRSS) | startup_iters=10 | syscall_iters=200000 | pagefault_pages=1024
+| Metric | native (host) | runsc (runsc version release-20261123.2, --platform=systrap) | rvisor |
+|---|---|---|---|
+| Start-up (p50) | 0.24 ms (min=0.23, max=0.27) | 38.20 ms (min=36.95, max=40.46) | 3.82 ms (min=3.48, max=4.13) |
+| Syscall (`getpid`) | 85.84 ns/call | 2567.37 ns/call | 1616.59 ns/call |
+| Syscall (`getpid`, libc-shaped site) | 86.01 ns/call | 456.62 ns/call | 1741.08 ns/call |
+| Page fault (4 KiB anon) | 1.29 us/4KiB (mmap+fault=1.30 us/4KiB) | 2.36 us/4KiB (mmap+fault=2.52 us/4KiB) | 2.52 us/4KiB (mmap+fault=2.52 us/4KiB) |
+| Memory per sandbox (host PSS) | 24.00 KiB (procs=1, anon=16 KiB, rss=24 KiB, guest_rss=20 KiB) | 50499.00 KiB (procs=8, anon=14388 KiB, rss=68828 KiB, guest_rss=1508 KiB) | 4643.00 KiB (procs=2, anon=1672 KiB, rss=6432 KiB) |
+| Snapshot | (no meaning for native host process) | 17.67 ms (min=16.18, max=18.85, pages=1024, ckpt=4158 KiB, unshare -Urm) | 13.86 ms (min=13.17, max=14.41, pages=1024, stw=0.32 ms, data=4116 KiB) |
+| Restore | (no meaning for native host process) | 41.99 ms (min=40.61, max=45.96, background=true, unshare -Urm) | 3.14 ms (min=1.97, max=3.91, lazy) |
+```
+
+```text
+pair 2 on 13:27:35 load: 19.40 23.90 24.43
+=== rvisor 3-column runtime scoreboard (native | runsc | rvisor) ===
+host: linux/x86_64 (32 CPUs) | workload: freestanding-static-elf (6-syscall zero-libc: noop, getpid, mmap-fault, VmRSS) | startup_iters=10 | syscall_iters=200000 | pagefault_pages=1024
+| Metric | native (host) | runsc (runsc version release-20261123.2, --platform=systrap) | rvisor |
+|---|---|---|---|
+| Start-up (p50) | 0.24 ms (min=0.22, max=0.35) | 44.73 ms (min=39.72, max=58.20) | 3.78 ms (min=3.58, max=3.99) |
+| Syscall (`getpid`) | 85.93 ns/call | 2518.61 ns/call | 1998.48 ns/call |
+| Syscall (`getpid`, libc-shaped site) | 84.65 ns/call | 693.33 ns/call | 338.09 ns/call |
+| Page fault (4 KiB anon) | 1.19 us/4KiB (mmap+fault=1.19 us/4KiB) | 2.49 us/4KiB (mmap+fault=2.68 us/4KiB) | 2.85 us/4KiB (mmap+fault=2.86 us/4KiB) |
+| Memory per sandbox (host PSS) | 20.00 KiB (procs=1, anon=12 KiB, rss=20 KiB, guest_rss=16 KiB) | 50255.00 KiB (procs=8, anon=14152 KiB, rss=68560 KiB, guest_rss=200 KiB) | 4726.00 KiB (procs=2, anon=1672 KiB, rss=6520 KiB) |
+| Snapshot | (no meaning for native host process) | 102.32 ms (min=68.02, max=114.96, pages=1024, ckpt=4158 KiB, unshare -Urm) | 13.98 ms (min=13.64, max=15.82, pages=1024, stw=0.36 ms, data=4116 KiB) |
+| Restore | (no meaning for native host process) | 80.70 ms (min=70.53, max=147.38, background=true, unshare -Urm) | 2.13 ms (min=2.05, max=2.69, lazy) |
+```
+
+```text
+pair 3 off 13:27:38 load: 19.40 23.90 24.43
+=== rvisor 3-column runtime scoreboard (native | runsc | rvisor) ===
+host: linux/x86_64 (32 CPUs) | workload: freestanding-static-elf (6-syscall zero-libc: noop, getpid, mmap-fault, VmRSS) | startup_iters=10 | syscall_iters=200000 | pagefault_pages=1024
+| Metric | native (host) | runsc (runsc version release-20261123.2, --platform=systrap) | rvisor |
+|---|---|---|---|
+| Start-up (p50) | 0.29 ms (min=0.25, max=0.34) | 45.00 ms (min=41.71, max=53.65) | 4.49 ms (min=3.96, max=4.95) |
+| Syscall (`getpid`) | 89.68 ns/call | 2677.55 ns/call | 1750.65 ns/call |
+| Syscall (`getpid`, libc-shaped site) | 89.88 ns/call | 508.24 ns/call | 1724.15 ns/call |
+| Page fault (4 KiB anon) | 1.31 us/4KiB (mmap+fault=1.31 us/4KiB) | 2.25 us/4KiB (mmap+fault=2.46 us/4KiB) | 2.72 us/4KiB (mmap+fault=2.73 us/4KiB) |
+| Memory per sandbox (host PSS) | 24.00 KiB (procs=1, anon=16 KiB, rss=24 KiB, guest_rss=20 KiB) | 50418.00 KiB (procs=8, anon=14312 KiB, rss=68684 KiB, guest_rss=732 KiB) | 4700.00 KiB (procs=2, anon=1672 KiB, rss=6492 KiB) |
+| Snapshot | (no meaning for native host process) | 16.95 ms (min=15.25, max=19.56, pages=1024, ckpt=4158 KiB, unshare -Urm) | 12.27 ms (min=12.16, max=12.69, pages=1024, stw=0.33 ms, data=4116 KiB) |
+| Restore | (no meaning for native host process) | 46.30 ms (min=46.08, max=50.20, background=true, unshare -Urm) | 4.18 ms (min=2.86, max=5.45, lazy) |
+```
+
+```text
+pair 3 on 13:27:42 load: 19.53 23.85 24.41
+=== rvisor 3-column runtime scoreboard (native | runsc | rvisor) ===
+host: linux/x86_64 (32 CPUs) | workload: freestanding-static-elf (6-syscall zero-libc: noop, getpid, mmap-fault, VmRSS) | startup_iters=10 | syscall_iters=200000 | pagefault_pages=1024
+| Metric | native (host) | runsc (runsc version release-20261123.2, --platform=systrap) | rvisor |
+|---|---|---|---|
+| Start-up (p50) | 0.29 ms (min=0.24, max=0.51) | 43.65 ms (min=41.06, max=48.06) | 3.94 ms (min=3.67, max=4.58) |
+| Syscall (`getpid`) | 93.60 ns/call | 2574.63 ns/call | 1839.03 ns/call |
+| Syscall (`getpid`, libc-shaped site) | 88.78 ns/call | 551.39 ns/call | 447.45 ns/call |
+| Page fault (4 KiB anon) | 1.24 us/4KiB (mmap+fault=1.24 us/4KiB) | 2.36 us/4KiB (mmap+fault=2.92 us/4KiB) | 2.94 us/4KiB (mmap+fault=2.96 us/4KiB) |
+| Memory per sandbox (host PSS) | 20.00 KiB (procs=1, anon=12 KiB, rss=20 KiB, guest_rss=16 KiB) | 50718.00 KiB (procs=8, anon=14488 KiB, rss=68788 KiB, guest_rss=420 KiB) | 4794.00 KiB (procs=2, anon=1672 KiB, rss=6588 KiB) |
+| Snapshot | (no meaning for native host process) | 17.85 ms (min=15.95, max=18.01, pages=1024, ckpt=4158 KiB, unshare -Urm) | 11.64 ms (min=11.35, max=12.62, pages=1024, stw=0.34 ms, data=4116 KiB) |
+| Restore | (no meaning for native host process) | 39.31 ms (min=37.17, max=39.55, background=true, unshare -Urm) | 2.47 ms (min=1.97, max=3.54, lazy) |
+```
+
+```text
+pair 4 off 13:27:44 load: 19.49 23.77 24.38
+=== rvisor 3-column runtime scoreboard (native | runsc | rvisor) ===
+host: linux/x86_64 (32 CPUs) | workload: freestanding-static-elf (6-syscall zero-libc: noop, getpid, mmap-fault, VmRSS) | startup_iters=10 | syscall_iters=200000 | pagefault_pages=1024
+| Metric | native (host) | runsc (runsc version release-20261123.2, --platform=systrap) | rvisor |
+|---|---|---|---|
+| Start-up (p50) | 0.23 ms (min=0.22, max=0.25) | 43.83 ms (min=42.49, max=47.26) | 4.12 ms (min=3.56, max=4.65) |
+| Syscall (`getpid`) | 84.52 ns/call | 2614.29 ns/call | 1796.91 ns/call |
+| Syscall (`getpid`, libc-shaped site) | 85.31 ns/call | 668.83 ns/call | 1790.04 ns/call |
+| Page fault (4 KiB anon) | 1.28 us/4KiB (mmap+fault=1.28 us/4KiB) | 3.07 us/4KiB (mmap+fault=3.29 us/4KiB) | 2.79 us/4KiB (mmap+fault=2.80 us/4KiB) |
+| Memory per sandbox (host PSS) | 20.00 KiB (procs=1, anon=12 KiB, rss=20 KiB, guest_rss=16 KiB) | 50159.00 KiB (procs=8, anon=14240 KiB, rss=68676 KiB, guest_rss=564 KiB) | 4726.00 KiB (procs=2, anon=1672 KiB, rss=6520 KiB) |
+| Snapshot | (no meaning for native host process) | 15.04 ms (min=14.92, max=16.78, pages=1024, ckpt=4158 KiB, unshare -Urm) | 11.48 ms (min=9.84, max=11.70, pages=1024, stw=0.32 ms, data=4116 KiB) |
+| Restore | (no meaning for native host process) | 39.79 ms (min=37.38, max=40.01, background=true, unshare -Urm) | 2.11 ms (min=2.07, max=2.12, lazy) |
+```
+
+```text
+pair 4 on 13:27:48 load: 19.49 23.77 24.38
+=== rvisor 3-column runtime scoreboard (native | runsc | rvisor) ===
+host: linux/x86_64 (32 CPUs) | workload: freestanding-static-elf (6-syscall zero-libc: noop, getpid, mmap-fault, VmRSS) | startup_iters=10 | syscall_iters=200000 | pagefault_pages=1024
+| Metric | native (host) | runsc (runsc version release-20261123.2, --platform=systrap) | rvisor |
+|---|---|---|---|
+| Start-up (p50) | 0.28 ms (min=0.23, max=0.42) | 39.19 ms (min=37.16, max=40.53) | 3.85 ms (min=3.66, max=4.30) |
+| Syscall (`getpid`) | 88.76 ns/call | 2575.20 ns/call | 1925.75 ns/call |
+| Syscall (`getpid`, libc-shaped site) | 88.89 ns/call | 472.60 ns/call | 576.68 ns/call |
+| Page fault (4 KiB anon) | 1.30 us/4KiB (mmap+fault=1.30 us/4KiB) | 2.31 us/4KiB (mmap+fault=2.47 us/4KiB) | 2.60 us/4KiB (mmap+fault=2.61 us/4KiB) |
+| Memory per sandbox (host PSS) | 20.00 KiB (procs=1, anon=12 KiB, rss=20 KiB, guest_rss=16 KiB) | 50938.00 KiB (procs=8, anon=14380 KiB, rss=68884 KiB, guest_rss=60 KiB) | 4867.00 KiB (procs=2, anon=1672 KiB, rss=6652 KiB) |
+| Snapshot | (no meaning for native host process) | 14.18 ms (min=13.36, max=14.23, pages=1024, ckpt=4158 KiB, unshare -Urm) | 10.24 ms (min=9.61, max=10.45, pages=1024, stw=0.32 ms, data=4116 KiB) |
+| Restore | (no meaning for native host process) | 39.24 ms (min=35.78, max=40.25, background=true, unshare -Urm) | 1.95 ms (min=1.90, max=2.31, lazy) |
+```
+
+```text
+pair 5 off 13:27:50 load: 19.05 23.61 24.33
+=== rvisor 3-column runtime scoreboard (native | runsc | rvisor) ===
+host: linux/x86_64 (32 CPUs) | workload: freestanding-static-elf (6-syscall zero-libc: noop, getpid, mmap-fault, VmRSS) | startup_iters=10 | syscall_iters=200000 | pagefault_pages=1024
+| Metric | native (host) | runsc (runsc version release-20261123.2, --platform=systrap) | rvisor |
+|---|---|---|---|
+| Start-up (p50) | 0.27 ms (min=0.24, max=0.29) | 39.42 ms (min=37.48, max=41.34) | 3.72 ms (min=3.49, max=4.10) |
+| Syscall (`getpid`) | 84.54 ns/call | 2478.58 ns/call | 1945.61 ns/call |
+| Syscall (`getpid`, libc-shaped site) | 86.68 ns/call | 472.27 ns/call | 1692.20 ns/call |
+| Page fault (4 KiB anon) | 1.26 us/4KiB (mmap+fault=1.26 us/4KiB) | 2.43 us/4KiB (mmap+fault=2.57 us/4KiB) | 2.56 us/4KiB (mmap+fault=2.58 us/4KiB) |
+| Memory per sandbox (host PSS) | 20.00 KiB (procs=1, anon=12 KiB, rss=20 KiB, guest_rss=16 KiB) | 50628.00 KiB (procs=8, anon=14452 KiB, rss=69084 KiB, guest_rss=588 KiB) | 4799.00 KiB (procs=2, anon=1672 KiB, rss=6588 KiB) |
+| Snapshot | (no meaning for native host process) | 13.56 ms (min=12.89, max=14.36, pages=1024, ckpt=4158 KiB, unshare -Urm) | 11.54 ms (min=11.11, max=12.20, pages=1024, stw=0.29 ms, data=4116 KiB) |
+| Restore | (no meaning for native host process) | 36.33 ms (min=35.86, max=39.55, background=true, unshare -Urm) | 1.79 ms (min=1.74, max=1.87, lazy) |
+```
+
+```text
+pair 5 on 13:27:53 load: 19.05 23.61 24.33
+=== rvisor 3-column runtime scoreboard (native | runsc | rvisor) ===
+host: linux/x86_64 (32 CPUs) | workload: freestanding-static-elf (6-syscall zero-libc: noop, getpid, mmap-fault, VmRSS) | startup_iters=10 | syscall_iters=200000 | pagefault_pages=1024
+| Metric | native (host) | runsc (runsc version release-20261123.2, --platform=systrap) | rvisor |
+|---|---|---|---|
+| Start-up (p50) | 0.26 ms (min=0.23, max=0.37) | 39.28 ms (min=38.38, max=40.08) | 3.83 ms (min=3.41, max=4.29) |
+| Syscall (`getpid`) | 84.07 ns/call | 2506.58 ns/call | 1963.21 ns/call |
+| Syscall (`getpid`, libc-shaped site) | 84.45 ns/call | 572.46 ns/call | 319.20 ns/call |
+| Page fault (4 KiB anon) | 1.24 us/4KiB (mmap+fault=1.24 us/4KiB) | 2.29 us/4KiB (mmap+fault=2.44 us/4KiB) | 3.00 us/4KiB (mmap+fault=3.01 us/4KiB) |
+| Memory per sandbox (host PSS) | 20.00 KiB (procs=1, anon=12 KiB, rss=20 KiB, guest_rss=16 KiB) | 50875.00 KiB (procs=8, anon=14188 KiB, rss=69076 KiB, guest_rss=28 KiB) | 4752.00 KiB (procs=2, anon=1672 KiB, rss=6540 KiB) |
+| Snapshot | (no meaning for native host process) | 13.90 ms (min=13.51, max=14.66, pages=1024, ckpt=4158 KiB, unshare -Urm) | 11.20 ms (min=10.07, max=12.14, pages=1024, stw=0.30 ms, data=4116 KiB) |
+| Restore | (no meaning for native host process) | 36.95 ms (min=36.16, max=37.22, background=true, unshare -Urm) | 1.90 ms (min=1.79, max=1.93, lazy) |
 ```
