@@ -219,3 +219,52 @@ Three more invocations at `304b718` did not finish. The host volume hit ENOSPC, 
 ### Decision
 
 Nothing is decided. Clone p50 is 55–71 ms and cold boot p50 is 62–83 ms; the spread between trials is wider than the gap, and p99 is dominated by host load. Both paths share the same fixed cost: spawning a warden process, the worker's connect backoff, and host init. The restore step does not stand out at this size. The comparison against `runsc` restore belongs in the e2e bench in `rvisor-bench`, on a quiet host.
+
+---
+
+## No-GPU start-up with and without the GPU wiring (`gpu_startup`)
+
+The question is whether linking `rvisor-warden-gpu` into the warden, and the GPU hook in `SandboxFs::build`, costs a sandbox without GPUs anything. Each run is timed from spawn to exit of `rvisor-warden --run <probe> -- none`, where the probe is `tests/guests/gpu_probe.rs`, which lists `/dev` and exits; the platform is the default, `SeccompTrapPlatform`. Two binaries are compared: the one `cargo bench` builds, and a baseline built from the same tree with this change reverted. They alternate run by run within each round, after one warm-up run each.
+
+- **Command:** `RVISOR_WARDEN_BASELINE=<baseline binary> cargo bench -p rvisor-warden --bench gpu_startup -- <runs> 3`. The baseline is `cargo build --release -p rvisor-warden` of the tree of `main` at `ebf36dd` merged with PR #375 at `9f8aded`, which is this branch's tree without its own diff.
+- **Commit:** `8670215` (the bench and the with-GPU-code binary); baseline as above.
+- **Toolchain & build profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `bench` profile (inherits `release`, no workspace overrides) and `--release` for the baseline.
+- **Machine:** x86-64, AMD Ryzen 9 9950X3D 16C/32T, Ubuntu 24.04 under WSL2, Linux 6.18. The host was heavily shared: the 1-minute load average was 101 to 124 on 32 hardware threads during all three invocations.
+- **Binary size:** `9,651,336` bytes with the GPU code, `8,882,664` bytes for the baseline (`+768,672`, `+8.7 %`; most of it is the NVIDIA ABI tables in `.rodata`, which a no-GPU start never touches).
+- **Exit status:** `0` for each invocation.
+
+### Raw Output
+
+```text
+# invocation 1 (-- 30 3)
+round 1 with-gpu-code: median=33648 us p10=22581 us p90=47275 us (n=30)
+round 1 baseline: median=32141 us p10=26366 us p90=38277 us (n=30)
+round 2 with-gpu-code: median=35895 us p10=27186 us p90=51752 us (n=30)
+round 2 baseline: median=31844 us p10=24427 us p90=58337 us (n=30)
+round 3 with-gpu-code: median=32399 us p10=21962 us p90=41511 us (n=30)
+round 3 baseline: median=32850 us p10=23642 us p90=42426 us (n=30)
+# invocation 2 (-- 50 3)
+round 1 with-gpu-code: median=32151 us p10=25361 us p90=49339 us (n=50)
+round 1 baseline: median=32552 us p10=24256 us p90=55247 us (n=50)
+round 2 with-gpu-code: median=32689 us p10=23739 us p90=47494 us (n=50)
+round 2 baseline: median=33927 us p10=25623 us p90=45598 us (n=50)
+round 3 with-gpu-code: median=36273 us p10=26780 us p90=53399 us (n=50)
+round 3 baseline: median=33678 us p10=26801 us p90=46579 us (n=50)
+# invocation 3 (-- 50 3)
+round 1 with-gpu-code: median=31323 us p10=23584 us p90=46949 us (n=50)
+round 1 baseline: median=30918 us p10=23298 us p90=43643 us (n=50)
+round 2 with-gpu-code: median=43188 us p10=31891 us p90=66493 us (n=50)
+round 2 baseline: median=41328 us p10=32093 us p90=56048 us (n=50)
+round 3 with-gpu-code: median=45568 us p10=33430 us p90=74529 us (n=50)
+round 3 baseline: median=44514 us p10=32288 us p90=68106 us (n=50)
+```
+
+### Decision
+
+The measurement decides nothing. Per round, the median gap (with the GPU code minus the baseline) runs from `-1.2` to `+4.1 ms`, while p10 to p90 within a round spans `15` to `41 ms`. The spread is several times wider than any gap, so on this host the benchmark cannot tell whether a cost of a few milliseconds exists. The claim that a sandbox without GPUs pays nothing therefore rests on the code, not on these numbers:
+
+- the hook is a single `if let Some` on a `None` field;
+- no GPU type is constructed, no broker is connected, and no thread is started;
+- the extra `.rodata` is mapped lazily and never read.
+
+To be re-run on a quiet host; a gap that comes out wider than the spread there reopens this.
