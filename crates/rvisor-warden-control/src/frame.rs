@@ -114,6 +114,14 @@ fn read_frame_internal<R: Read, F: Fn() -> bool>(
 
     let header = match FrameHeader::decode(&hdr_buf) {
         Ok(h) => h,
+        Err(WireError::FrameTooLarge { len, .. }) => {
+            let correlation_id = u64::from_le_bytes(hdr_buf[12..20].try_into().unwrap());
+            return Err(FrameError::PayloadTooLarge {
+                correlation_id,
+                payload_len: len,
+                max_payload_len,
+            });
+        }
         Err(source) => {
             // If magic matched (e.g., UnsupportedVersion), preserve correlation_id from header.
             let correlation_id = if hdr_buf[0..4] == FRAME_MAGIC {

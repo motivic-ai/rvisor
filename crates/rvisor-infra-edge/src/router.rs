@@ -1,0 +1,1587 @@
+//! T7a Stateless L3/L4 Edge Router and L10 Cross-Region Hairpin Relay.
+//!
+//! Forwarding path holds **zero per-flow state**:
+//! - Dedicated public IPv4/IPv6 ingress maps `dst_ip -> JobId -> SandboxLocation`
+//!   and forwards all fragments cleanly.
+//! - Shared-IPv4 egress return maps `(dst_ipv4, dst_port / icmp_id)` and ICMPv4
+//!   error quoted inner `(inner_src_ip, inner_src_port / inner_icmp_id)` through
+//!   port-block ownership to `JobId -> SandboxLocation`, deterministically
+//!   dropping non-first IPv4 fragments (`fragment_offset > 0`).
+//! - Cold cache misses hold packets briefly (bounded count and TTL) while lookups
+//!   resolve so the first reply of a flow avoids a TCP RTO.
+//! - Monotonic `PlacementEpoch` fencing, immediate `Moved` / `UnknownSandbox`
+//!   handling, and `on_worker_departed` membership eviction prevent routing loops
+//!   and blackholes.
+//! - Cross-region hairpin relay (L10) encapsulates return and outbound traffic
+//!   for sandboxes running in another region inside RFC 8439 ChaCha20-Poly1305
+//!   authenticated and encrypted inter-region UDP frames with anti-replay windows.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use rvisor_protocol::{JobId, PlacementEpoch, WorkerId};
+
+use crate::crypto::ReplayWindow;
+use crate::packet::{Ipv4TransportInfo, ParsedPacket, parse_ip_packet};
+use crate::tunnel::{
+    MovedPayload, TUNNEL_FLAG_DEDICATED_IP, TUNNEL_FLAG_EGRESS_RETURN,
+    TUNNEL_FLAG_HAIRPIN_OUTBOUND, TUNNEL_FLAG_HAIRPIN_RETURN, TunnelHeader, TunnelMessageType,
+    encode_data_frame_into, open_hairpin_frame, peek_hairpin_meta, seal_hairpin_frame,
+};
+
+/// Authoritative location of a running sandbox.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SandboxLocation {
+    pub job_id: JobId,
+    pub worker_id: WorkerId,
+    pub worker_addr: SocketAddr,
+    pub epoch: PlacementEpoch,
+    pub network_id: u64,
+    pub region_id: u16,
+}
+
+/// Result of querying a pluggable lookup backend.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum LookupResult<T> {
+    /// Mapping resolved synchronously.
+    Found(T),
+    /// Mapping does not exist.
+    NotFound,
+    /// Lookup is cold / in flight; hold packet briefly and retry.
+    Pending,
+}
+
+/// Pluggable directory mapping dedicated public IPs (IPv4 or IPv6) to `JobId`.
+pub trait DedicatedIpLookup: Send + Sync {
+    fn lookup_dedicated_ip(&self, ip: IpAddr) -> LookupResult<JobId>;
+}
+
+/// Pluggable directory mapping shared egress `(public_ipv4, port_or_icmp_id)` to `JobId`.
+pub trait PortBlockLookup: Send + Sync {
+    fn lookup_port_block(&self, public_ip: Ipv4Addr, port: u16) -> LookupResult<JobId>;
+}
+
+/// Pluggable directory mapping `JobId` to its current [`SandboxLocation`].
+pub trait LocationLookup: Send + Sync {
+    fn lookup_location(&self, job_id: JobId) -> LookupResult<SandboxLocation>;
+}
+
+/// Configuration for a remote region's L10 encrypted hairpin peer edge.
+#[derive(Clone, Debug)]
+pub struct RemoteRegionPeer {
+    pub region_id: u16,
+    pub peer_edge_addr: SocketAddr,
+    pub key_id: u16,
+    /// 32-byte ChaCha20-Poly1305 key used when sending from this region to `region_id`.
+    pub tx_key: [u8; 32],
+    /// 32-byte ChaCha20-Poly1305 key used when receiving from `region_id`.
+    pub rx_key: [u8; 32],
+}
+
+/// Configuration knobs for [`EdgeRouter`].
+#[derive(Clone, Debug)]
+pub struct EdgeRouterConfig {
+    /// Region identifier owned by this edge router.
+    pub local_region_id: u16,
+    /// Shared egress public IPv4 addresses owned by this region.
+    pub shared_egress_ips: HashSet<Ipv4Addr>,
+    /// Dedicated public IP addresses owned by this region (used for L10 outbound source validation).
+    pub local_dedicated_ips: HashSet<IpAddr>,
+    /// Map from remote public IPs to their origin `region_id` (used on remote edges for L10 outbound hairpin).
+    pub remote_public_ip_regions: HashMap<IpAddr, u16>,
+    /// Start of egress port block range (default `1024`).
+    pub port_block_start: u16,
+    /// Size of each egress port block in ports (default `64`).
+    pub port_block_size: u16,
+    /// TTL for cached `SandboxLocation` and binding entries.
+    pub cache_ttl: Duration,
+    /// Maximum packets held per cold-lookup key.
+    pub max_held_per_key: usize,
+    /// Global cap on simultaneously held packets across all cold keys.
+    pub max_total_held: usize,
+    /// Maximum time a packet is held waiting for a cold lookup before dropping.
+    pub hold_ttl: Duration,
+}
+
+impl Default for EdgeRouterConfig {
+    fn default() -> Self {
+        Self {
+            local_region_id: 1,
+            shared_egress_ips: HashSet::new(),
+            local_dedicated_ips: HashSet::new(),
+            remote_public_ip_regions: HashMap::new(),
+            port_block_start: 1024,
+            port_block_size: 64,
+            cache_ttl: Duration::from_secs(30),
+            max_held_per_key: 16,
+            max_total_held: 4096,
+            hold_ttl: Duration::from_millis(50),
+        }
+    }
+}
+
+/// Reason a packet was dropped by the edge router.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum DropReason {
+    MalformedPacket,
+    NonFirstFragmentOnSharedEgressIp,
+    IcmpQuotedSourceMismatch,
+    UnsupportedSharedEgressTransport,
+    DedicatedIpNotFound,
+    PortBlockNotFound,
+    LocationNotFound,
+    HoldQueueFull,
+    HoldTimeout,
+    UnknownRemoteRegion,
+    HairpinAuthFailed,
+    HairpinReplayRejected,
+    HairpinSourceNotOwned,
+    StaleEpoch,
+    InvalidTunnelFrame,
+}
+
+/// Key identifying a cold lookup currently holding packets.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub enum HoldKey {
+    DedicatedIp(IpAddr),
+    PortBlock { ip: Ipv4Addr, block_index: u16 },
+    SandboxLocation(JobId),
+}
+
+/// Action returned by [`EdgeRouter::route_internet_packet`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum RouteAction {
+    /// Forward encapsulated `Data` tunnel frame to a local worker switch.
+    ForwardToWorker {
+        worker_id: WorkerId,
+        worker_addr: SocketAddr,
+        job_id: JobId,
+        epoch: PlacementEpoch,
+        frame: Vec<u8>,
+    },
+    /// Forward L10 encrypted `HairpinEncap` frame to a remote region's edge.
+    HairpinToRegion {
+        target_region_id: u16,
+        peer_edge_addr: SocketAddr,
+        job_id: JobId,
+        epoch: PlacementEpoch,
+        frame: Vec<u8>,
+    },
+    /// Packet held briefly while cold lookup completes.
+    Held { key: HoldKey },
+    /// Packet dropped.
+    Dropped(DropReason),
+}
+
+/// Zero-allocation result returned by [`EdgeRouter::route_internet_packet_fast`].
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum FastRouteOutcome {
+    ForwardToWorker {
+        worker_id: WorkerId,
+        worker_addr: SocketAddr,
+        job_id: JobId,
+        epoch: PlacementEpoch,
+    },
+    HairpinToRegion {
+        target_region_id: u16,
+        peer_edge_addr: SocketAddr,
+        job_id: JobId,
+        epoch: PlacementEpoch,
+    },
+    Held(HoldKey),
+    Dropped(DropReason),
+}
+
+/// Result of handling a UDP datagram received from a worker switch.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum WorkerControlAction {
+    /// Cache was updated from a `Moved` notification.
+    MovedApplied {
+        job_id: JobId,
+        new_worker_id: WorkerId,
+        new_epoch: PlacementEpoch,
+        released_actions: Vec<RouteAction>,
+    },
+    /// Cache entry was evicted due to `UnknownSandbox`.
+    UnknownSandboxEvicted { job_id: JobId },
+    /// Stale `Moved` / `UnknownSandbox` notification was ignored.
+    IgnoredStaleEpoch,
+    /// Outbound packet from a local worker whose source IP belongs to this region: emit to internet.
+    EmitToInternet { payload: Vec<u8> },
+    /// Outbound packet from a local worker stamped with another region's public IP: hairpin via L10.
+    HairpinToOriginRegion {
+        origin_region_id: u16,
+        peer_edge_addr: SocketAddr,
+        job_id: JobId,
+        frame: Vec<u8>,
+    },
+    /// Invalid or rejected frame.
+    Dropped(DropReason),
+}
+
+/// Result of handling a UDP datagram received on the L10 inter-region socket.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum InterRegionAction {
+    /// Decrypted return traffic routed to a local worker switch.
+    ForwardToWorker {
+        worker_id: WorkerId,
+        worker_addr: SocketAddr,
+        job_id: JobId,
+        epoch: PlacementEpoch,
+        frame: Vec<u8>,
+    },
+    /// Decrypted return traffic held briefly pending local location lookup.
+    Held { key: HoldKey },
+    /// Decrypted outbound reply stamped with our region's public IP: emit to internet.
+    EmitToInternet { payload: Vec<u8> },
+    /// Rejected due to auth failure, replay, stale epoch, or invalid source IP.
+    Dropped(DropReason),
+}
+
+/// Counters exposed by [`EdgeRouter`] for observability and verification.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct EdgeRouterMetrics {
+    pub dedicated_ingress_routed: u64,
+    pub dedicated_fragments_forwarded: u64,
+    pub egress_returns_routed: u64,
+    pub icmp_errors_routed: u64,
+    pub non_first_fragments_dropped: u64,
+    pub packets_held: u64,
+    pub held_packets_delivered: u64,
+    pub hold_overflow_drops: u64,
+    pub hold_timeout_drops: u64,
+    pub cache_hits: u64,
+    pub cache_misses: u64,
+    pub moved_updates_applied: u64,
+    pub unknown_sandbox_evictions: u64,
+    pub worker_departure_evictions: u64,
+    pub stale_epochs_rejected: u64,
+    pub hairpin_return_sent: u64,
+    pub hairpin_return_received: u64,
+    pub hairpin_outbound_sent: u64,
+    pub hairpin_outbound_emitted: u64,
+    pub hairpin_auth_failures: u64,
+    pub hairpin_replay_rejects: u64,
+    pub malformed_packets_dropped: u64,
+}
+
+#[derive(Clone, Debug)]
+struct CachedBinding<T> {
+    value: T,
+    expires_at: Instant,
+}
+
+#[derive(Clone, Debug)]
+struct CachedLocation {
+    location: SandboxLocation,
+    expires_at: Instant,
+}
+
+#[derive(Clone, Debug)]
+struct HeldPacket {
+    raw_packet: Vec<u8>,
+    received_at: Instant,
+    flags: u16,
+    /// Used when already decrypted from an L10 hairpin return frame.
+    pre_resolved_sandbox: Option<JobId>,
+}
+
+struct PeerState {
+    peer: RemoteRegionPeer,
+    tx_seq: u64,
+    replay_window: ReplayWindow,
+}
+
+/// Stateless L3/L4 edge router with monotonic-epoch caching, cold-lookup hold,
+/// membership eviction, and L10 authenticated cross-region hairpin relay.
+pub struct EdgeRouter {
+    config: EdgeRouterConfig,
+    dedicated_lookup: Arc<dyn DedicatedIpLookup>,
+    port_block_lookup: Arc<dyn PortBlockLookup>,
+    location_lookup: Arc<dyn LocationLookup>,
+
+    dedicated_cache: HashMap<IpAddr, CachedBinding<JobId>>,
+    port_block_cache: HashMap<(Ipv4Addr, u16), CachedBinding<JobId>>,
+    location_cache: HashMap<JobId, CachedLocation>,
+    highest_seen_epoch: HashMap<JobId, PlacementEpoch>,
+    worker_index: HashMap<WorkerId, HashSet<JobId>>,
+
+    pending_holds: HashMap<HoldKey, VecDeque<HeldPacket>>,
+    total_held: usize,
+
+    region_peers: HashMap<u16, PeerState>,
+    metrics: EdgeRouterMetrics,
+}
+
+impl EdgeRouter {
+    /// Construct a new [`EdgeRouter`].
+    pub fn new(
+        config: EdgeRouterConfig,
+        dedicated_lookup: Arc<dyn DedicatedIpLookup>,
+        port_block_lookup: Arc<dyn PortBlockLookup>,
+        location_lookup: Arc<dyn LocationLookup>,
+    ) -> Self {
+        Self {
+            config,
+            dedicated_lookup,
+            port_block_lookup,
+            location_lookup,
+            dedicated_cache: HashMap::new(),
+            port_block_cache: HashMap::new(),
+            location_cache: HashMap::new(),
+            highest_seen_epoch: HashMap::new(),
+            worker_index: HashMap::new(),
+            pending_holds: HashMap::new(),
+            total_held: 0,
+            region_peers: HashMap::new(),
+            metrics: EdgeRouterMetrics::default(),
+        }
+    }
+
+    /// Register or update a remote regional peer edge for L10 hairpin relay.
+    pub fn add_remote_region_peer(&mut self, peer: RemoteRegionPeer) {
+        self.region_peers.insert(
+            peer.region_id,
+            PeerState {
+                peer,
+                tx_seq: 1,
+                replay_window: ReplayWindow::new(),
+            },
+        );
+    }
+
+    /// Register a remote public IP as belonging to `origin_region_id` for L10 outbound hairpin.
+    pub fn register_remote_public_ip(&mut self, ip: IpAddr, origin_region_id: u16) {
+        self.config
+            .remote_public_ip_regions
+            .insert(ip, origin_region_id);
+    }
+
+    /// Return a snapshot of current metrics.
+    pub fn metrics(&self) -> EdgeRouterMetrics {
+        self.metrics.clone()
+    }
+
+    /// Return the local region ID.
+    pub fn local_region_id(&self) -> u16 {
+        self.config.local_region_id
+    }
+
+    /// Return the number of currently held packets waiting for cold lookups.
+    pub fn held_packet_count(&self) -> usize {
+        self.total_held
+    }
+
+    /// Look up the currently cached location for `job_id` (if valid and unexpired).
+    pub fn cached_location(&self, job_id: JobId, now: Instant) -> Option<&SandboxLocation> {
+        self.location_cache
+            .get(&job_id)
+            .filter(|e| e.expires_at > now)
+            .map(|e| &e.location)
+    }
+
+    /// Apply a `SandboxLocation` update respecting monotonic `PlacementEpoch` fencing.
+    ///
+    /// Returns `true` if applied or refreshed, `false` if rejected as stale.
+    pub fn update_location_cache(&mut self, loc: SandboxLocation, now: Instant) -> bool {
+        if let Some(&highest) = self.highest_seen_epoch.get(&loc.job_id) {
+            if loc.epoch < highest {
+                self.metrics.stale_epochs_rejected += 1;
+                return false;
+            }
+            if loc.epoch == highest
+                && let Some(existing) = self.location_cache.get(&loc.job_id)
+                && existing.location.worker_id != loc.worker_id
+            {
+                self.metrics.stale_epochs_rejected += 1;
+                return false;
+            }
+        }
+
+        if let Some(old) = self.location_cache.remove(&loc.job_id)
+            && let Some(set) = self.worker_index.get_mut(&old.location.worker_id)
+        {
+            set.remove(&loc.job_id);
+            if set.is_empty() {
+                self.worker_index.remove(&old.location.worker_id);
+            }
+        }
+
+        self.highest_seen_epoch.insert(loc.job_id, loc.epoch);
+        self.worker_index
+            .entry(loc.worker_id)
+            .or_default()
+            .insert(loc.job_id);
+        self.location_cache.insert(
+            loc.job_id,
+            CachedLocation {
+                location: loc,
+                expires_at: now + self.config.cache_ttl,
+            },
+        );
+        true
+    }
+
+    /// Immediately evict every cached sandbox entry pointing to a departed worker.
+    ///
+    /// Highest seen placement epochs are preserved so stale lookup replicas can never
+    /// repopulate the departed worker's old epoch.
+    pub fn on_worker_departed(&mut self, worker_id: WorkerId) -> usize {
+        let Some(sandboxes) = self.worker_index.remove(&worker_id) else {
+            return 0;
+        };
+        let count = sandboxes.len();
+        for sid in sandboxes {
+            self.location_cache.remove(&sid);
+        }
+        self.metrics.worker_departure_evictions += count as u64;
+        count
+    }
+
+    /// Evict a cached egress port block binding (e.g., on release notification).
+    pub fn evict_port_block_cache(&mut self, ip: Ipv4Addr, port: u16) {
+        if let Some(block_idx) = self.port_to_block_index(port) {
+            self.port_block_cache.remove(&(ip, block_idx));
+        }
+    }
+
+    /// Route an inbound raw IPv4/IPv6 packet from the internet.
+    pub fn route_internet_packet(&mut self, raw_packet: &[u8], now: Instant) -> RouteAction {
+        let mut frame = Vec::new();
+        match self.route_internet_packet_fast(raw_packet, now, &mut frame) {
+            FastRouteOutcome::ForwardToWorker {
+                worker_id,
+                worker_addr,
+                job_id,
+                epoch,
+            } => RouteAction::ForwardToWorker {
+                worker_id,
+                worker_addr,
+                job_id,
+                epoch,
+                frame,
+            },
+            FastRouteOutcome::HairpinToRegion {
+                target_region_id,
+                peer_edge_addr,
+                job_id,
+                epoch,
+            } => RouteAction::HairpinToRegion {
+                target_region_id,
+                peer_edge_addr,
+                job_id,
+                epoch,
+                frame,
+            },
+            FastRouteOutcome::Held(key) => RouteAction::Held { key },
+            FastRouteOutcome::Dropped(reason) => RouteAction::Dropped(reason),
+        }
+    }
+
+    /// Zero-allocation hot path for routing an inbound internet packet into a reusable `out_frame` buffer.
+    pub fn route_internet_packet_fast(
+        &mut self,
+        raw_packet: &[u8],
+        now: Instant,
+        out_frame: &mut Vec<u8>,
+    ) -> FastRouteOutcome {
+        let parsed = match parse_ip_packet(raw_packet) {
+            Ok(p) => p,
+            Err(_) => {
+                self.metrics.malformed_packets_dropped += 1;
+                return FastRouteOutcome::Dropped(DropReason::MalformedPacket);
+            }
+        };
+
+        match parsed {
+            ParsedPacket::Ipv4 {
+                dst_ip, transport, ..
+            } if self.config.shared_egress_ips.contains(&dst_ip) => {
+                self.route_shared_egress_ipv4(raw_packet, dst_ip, transport, now, out_frame)
+            }
+            ParsedPacket::Ipv4 {
+                dst_ip,
+                is_fragmented,
+                transport,
+                ..
+            } => {
+                let is_icmp_err = matches!(transport, Ipv4TransportInfo::IcmpError { .. });
+                self.route_dedicated_ip(
+                    raw_packet,
+                    IpAddr::V4(dst_ip),
+                    is_fragmented,
+                    is_icmp_err,
+                    now,
+                    out_frame,
+                )
+            }
+            ParsedPacket::Ipv6 {
+                dst_ip,
+                is_fragmented,
+                ..
+            } => self.route_dedicated_ip(
+                raw_packet,
+                IpAddr::V6(dst_ip),
+                is_fragmented,
+                false,
+                now,
+                out_frame,
+            ),
+        }
+    }
+
+    fn route_shared_egress_ipv4(
+        &mut self,
+        raw_packet: &[u8],
+        dst_ip: Ipv4Addr,
+        transport: Ipv4TransportInfo,
+        now: Instant,
+        out_frame: &mut Vec<u8>,
+    ) -> FastRouteOutcome {
+        let (lookup_port, is_icmp_error) = match transport {
+            Ipv4TransportInfo::NonFirstFragment { .. } => {
+                self.metrics.non_first_fragments_dropped += 1;
+                return FastRouteOutcome::Dropped(DropReason::NonFirstFragmentOnSharedEgressIp);
+            }
+            Ipv4TransportInfo::Ports { dst_port, .. } => (dst_port, false),
+            Ipv4TransportInfo::IcmpEcho { id, .. } => (id, false),
+            Ipv4TransportInfo::IcmpError {
+                inner_src_ip,
+                inner_source_port_or_id,
+                ..
+            } => {
+                if inner_src_ip != dst_ip {
+                    return FastRouteOutcome::Dropped(DropReason::IcmpQuotedSourceMismatch);
+                }
+                (inner_source_port_or_id, true)
+            }
+            Ipv4TransportInfo::Other { .. } => {
+                return FastRouteOutcome::Dropped(DropReason::UnsupportedSharedEgressTransport);
+            }
+        };
+
+        let Some(block_index) = self.port_to_block_index(lookup_port) else {
+            return FastRouteOutcome::Dropped(DropReason::PortBlockNotFound);
+        };
+
+        let job_id = match self.resolve_port_block_cached(dst_ip, block_index, lookup_port, now) {
+            LookupResult::Found(sid) => sid,
+            LookupResult::NotFound => {
+                return FastRouteOutcome::Dropped(DropReason::PortBlockNotFound);
+            }
+            LookupResult::Pending => {
+                let key = HoldKey::PortBlock {
+                    ip: dst_ip,
+                    block_index,
+                };
+                return self.hold_packet(
+                    key,
+                    HeldPacket {
+                        raw_packet: raw_packet.to_vec(),
+                        received_at: now,
+                        flags: TUNNEL_FLAG_EGRESS_RETURN,
+                        pre_resolved_sandbox: None,
+                    },
+                );
+            }
+        };
+
+        let outcome = self.forward_to_sandbox_fast(
+            job_id,
+            raw_packet,
+            TUNNEL_FLAG_EGRESS_RETURN,
+            now,
+            out_frame,
+        );
+        if matches!(
+            outcome,
+            FastRouteOutcome::ForwardToWorker { .. } | FastRouteOutcome::HairpinToRegion { .. }
+        ) {
+            if is_icmp_error {
+                self.metrics.icmp_errors_routed += 1;
+            } else {
+                self.metrics.egress_returns_routed += 1;
+            }
+        }
+        outcome
+    }
+
+    fn route_dedicated_ip(
+        &mut self,
+        raw_packet: &[u8],
+        dst_ip: IpAddr,
+        is_fragmented: bool,
+        is_icmp_error: bool,
+        now: Instant,
+        out_frame: &mut Vec<u8>,
+    ) -> FastRouteOutcome {
+        let job_id = match self.resolve_dedicated_ip_cached(dst_ip, now) {
+            LookupResult::Found(sid) => sid,
+            LookupResult::NotFound => {
+                return FastRouteOutcome::Dropped(DropReason::DedicatedIpNotFound);
+            }
+            LookupResult::Pending => {
+                let key = HoldKey::DedicatedIp(dst_ip);
+                return self.hold_packet(
+                    key,
+                    HeldPacket {
+                        raw_packet: raw_packet.to_vec(),
+                        received_at: now,
+                        flags: TUNNEL_FLAG_DEDICATED_IP,
+                        pre_resolved_sandbox: None,
+                    },
+                );
+            }
+        };
+
+        let outcome = self.forward_to_sandbox_fast(
+            job_id,
+            raw_packet,
+            TUNNEL_FLAG_DEDICATED_IP,
+            now,
+            out_frame,
+        );
+        if matches!(
+            outcome,
+            FastRouteOutcome::ForwardToWorker { .. } | FastRouteOutcome::HairpinToRegion { .. }
+        ) {
+            self.metrics.dedicated_ingress_routed += 1;
+            if is_fragmented {
+                self.metrics.dedicated_fragments_forwarded += 1;
+            }
+            if is_icmp_error {
+                self.metrics.icmp_errors_routed += 1;
+            }
+        }
+        outcome
+    }
+
+    fn forward_to_sandbox_fast(
+        &mut self,
+        job_id: JobId,
+        raw_packet: &[u8],
+        flags: u16,
+        now: Instant,
+        out_frame: &mut Vec<u8>,
+    ) -> FastRouteOutcome {
+        let loc = match self.resolve_location_cached(job_id, now) {
+            LookupResult::Found(l) => l,
+            LookupResult::NotFound => {
+                return FastRouteOutcome::Dropped(DropReason::LocationNotFound);
+            }
+            LookupResult::Pending => {
+                let key = HoldKey::SandboxLocation(job_id);
+                return self.hold_packet(
+                    key,
+                    HeldPacket {
+                        raw_packet: raw_packet.to_vec(),
+                        received_at: now,
+                        flags,
+                        pre_resolved_sandbox: Some(job_id),
+                    },
+                );
+            }
+        };
+
+        if loc.region_id == self.config.local_region_id {
+            let hdr = TunnelHeader::data(
+                loc.job_id,
+                loc.network_id,
+                loc.epoch,
+                self.config.local_region_id,
+                loc.region_id,
+                flags,
+                raw_packet.len() as u32,
+            );
+            if encode_data_frame_into(&hdr, raw_packet, out_frame).is_err() {
+                return FastRouteOutcome::Dropped(DropReason::InvalidTunnelFrame);
+            }
+            FastRouteOutcome::ForwardToWorker {
+                worker_id: loc.worker_id,
+                worker_addr: loc.worker_addr,
+                job_id: loc.job_id,
+                epoch: loc.epoch,
+            }
+        } else {
+            // L10 cross-region hairpin relay: authenticate & encrypt with ChaCha20-Poly1305.
+            let Some(peer_state) = self.region_peers.get_mut(&loc.region_id) else {
+                return FastRouteOutcome::Dropped(DropReason::UnknownRemoteRegion);
+            };
+            let seq = peer_state.tx_seq;
+            peer_state.tx_seq = peer_state.tx_seq.wrapping_add(1);
+            let hdr = TunnelHeader::data(
+                loc.job_id,
+                loc.network_id,
+                loc.epoch,
+                self.config.local_region_id,
+                loc.region_id,
+                flags | TUNNEL_FLAG_HAIRPIN_RETURN,
+                0,
+            );
+            match seal_hairpin_frame(
+                &hdr,
+                &peer_state.peer.tx_key,
+                peer_state.peer.key_id,
+                seq,
+                raw_packet,
+            ) {
+                Ok(sealed) => {
+                    *out_frame = sealed;
+                    self.metrics.hairpin_return_sent += 1;
+                    FastRouteOutcome::HairpinToRegion {
+                        target_region_id: loc.region_id,
+                        peer_edge_addr: peer_state.peer.peer_edge_addr,
+                        job_id: loc.job_id,
+                        epoch: loc.epoch,
+                    }
+                }
+                Err(_) => FastRouteOutcome::Dropped(DropReason::InvalidTunnelFrame),
+            }
+        }
+    }
+
+    fn port_to_block_index(&self, port: u16) -> Option<u16> {
+        if self.config.port_block_size == 0 || port < self.config.port_block_start {
+            return None;
+        }
+        Some((port - self.config.port_block_start) / self.config.port_block_size)
+    }
+
+    fn resolve_dedicated_ip_cached(&mut self, ip: IpAddr, now: Instant) -> LookupResult<JobId> {
+        if let Some(entry) = self.dedicated_cache.get(&ip)
+            && entry.expires_at > now
+        {
+            self.metrics.cache_hits += 1;
+            return LookupResult::Found(entry.value);
+        }
+        self.metrics.cache_misses += 1;
+        match self.dedicated_lookup.lookup_dedicated_ip(ip) {
+            LookupResult::Found(sid) => {
+                self.dedicated_cache.insert(
+                    ip,
+                    CachedBinding {
+                        value: sid,
+                        expires_at: now + self.config.cache_ttl,
+                    },
+                );
+                LookupResult::Found(sid)
+            }
+            other => other,
+        }
+    }
+
+    fn resolve_port_block_cached(
+        &mut self,
+        ip: Ipv4Addr,
+        block_index: u16,
+        port: u16,
+        now: Instant,
+    ) -> LookupResult<JobId> {
+        if let Some(entry) = self.port_block_cache.get(&(ip, block_index))
+            && entry.expires_at > now
+        {
+            self.metrics.cache_hits += 1;
+            return LookupResult::Found(entry.value);
+        }
+        self.metrics.cache_misses += 1;
+        match self.port_block_lookup.lookup_port_block(ip, port) {
+            LookupResult::Found(sid) => {
+                self.port_block_cache.insert(
+                    (ip, block_index),
+                    CachedBinding {
+                        value: sid,
+                        expires_at: now + self.config.cache_ttl,
+                    },
+                );
+                LookupResult::Found(sid)
+            }
+            other => other,
+        }
+    }
+
+    fn resolve_location_cached(
+        &mut self,
+        job_id: JobId,
+        now: Instant,
+    ) -> LookupResult<SandboxLocation> {
+        if let Some(entry) = self.location_cache.get(&job_id)
+            && entry.expires_at > now
+        {
+            self.metrics.cache_hits += 1;
+            return LookupResult::Found(entry.location.clone());
+        }
+        self.metrics.cache_misses += 1;
+        match self.location_lookup.lookup_location(job_id) {
+            LookupResult::Found(loc) => {
+                if self.update_location_cache(loc.clone(), now) {
+                    LookupResult::Found(loc)
+                } else if let Some(cached) = self.location_cache.get(&job_id) {
+                    LookupResult::Found(cached.location.clone())
+                } else {
+                    LookupResult::NotFound
+                }
+            }
+            other => other,
+        }
+    }
+
+    fn hold_packet(&mut self, key: HoldKey, pkt: HeldPacket) -> FastRouteOutcome {
+        if self.total_held >= self.config.max_total_held {
+            self.metrics.hold_overflow_drops += 1;
+            return FastRouteOutcome::Dropped(DropReason::HoldQueueFull);
+        }
+        let queue = self.pending_holds.entry(key).or_default();
+        if queue.len() >= self.config.max_held_per_key {
+            self.metrics.hold_overflow_drops += 1;
+            return FastRouteOutcome::Dropped(DropReason::HoldQueueFull);
+        }
+        queue.push_back(pkt);
+        self.total_held += 1;
+        self.metrics.packets_held += 1;
+        FastRouteOutcome::Held(key)
+    }
+
+    /// Re-query pending cold-lookup keys, expire timed-out packets, and emit newly routable packets.
+    pub fn poll_pending_holds(&mut self, now: Instant) -> Vec<RouteAction> {
+        if self.pending_holds.is_empty() {
+            return Vec::new();
+        }
+        let keys: Vec<HoldKey> = self.pending_holds.keys().copied().collect();
+        let mut actions = Vec::new();
+
+        for key in keys {
+            // First expire any packets that exceeded hold_ttl.
+            let mut should_remove = false;
+            if let Some(q) = self.pending_holds.get_mut(&key) {
+                while let Some(front) = q.front() {
+                    if now.saturating_duration_since(front.received_at) >= self.config.hold_ttl {
+                        q.pop_front();
+                        self.total_held = self.total_held.saturating_sub(1);
+                        self.metrics.hold_timeout_drops += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if q.is_empty() {
+                    should_remove = true;
+                }
+            }
+            if should_remove {
+                self.pending_holds.remove(&key);
+                continue;
+            }
+
+            // Re-check lookup readiness for this key.
+            let resolved = match key {
+                HoldKey::DedicatedIp(ip) => match self.dedicated_lookup.lookup_dedicated_ip(ip) {
+                    LookupResult::Found(sid) => {
+                        self.dedicated_cache.insert(
+                            ip,
+                            CachedBinding {
+                                value: sid,
+                                expires_at: now + self.config.cache_ttl,
+                            },
+                        );
+                        Some(true)
+                    }
+                    LookupResult::NotFound => Some(false),
+                    LookupResult::Pending => None,
+                },
+                HoldKey::PortBlock { ip, block_index } => {
+                    let probe_port = self
+                        .config
+                        .port_block_start
+                        .saturating_add(block_index.saturating_mul(self.config.port_block_size));
+                    match self.port_block_lookup.lookup_port_block(ip, probe_port) {
+                        LookupResult::Found(sid) => {
+                            self.port_block_cache.insert(
+                                (ip, block_index),
+                                CachedBinding {
+                                    value: sid,
+                                    expires_at: now + self.config.cache_ttl,
+                                },
+                            );
+                            Some(true)
+                        }
+                        LookupResult::NotFound => Some(false),
+                        LookupResult::Pending => None,
+                    }
+                }
+                HoldKey::SandboxLocation(sid) => match self.location_lookup.lookup_location(sid) {
+                    LookupResult::Found(loc) => {
+                        self.update_location_cache(loc, now);
+                        Some(true)
+                    }
+                    LookupResult::NotFound => Some(false),
+                    LookupResult::Pending => None,
+                },
+            };
+
+            let Some(found) = resolved else {
+                continue;
+            };
+
+            let Some(mut queue) = self.pending_holds.remove(&key) else {
+                continue;
+            };
+            self.total_held = self.total_held.saturating_sub(queue.len());
+
+            if !found {
+                continue;
+            }
+
+            while let Some(held) = queue.pop_front() {
+                if let Some(sid) = held.pre_resolved_sandbox {
+                    let mut frame = Vec::new();
+                    let outcome = self.forward_to_sandbox_fast(
+                        sid,
+                        &held.raw_packet,
+                        held.flags,
+                        now,
+                        &mut frame,
+                    );
+                    match outcome {
+                        FastRouteOutcome::ForwardToWorker {
+                            worker_id,
+                            worker_addr,
+                            job_id,
+                            epoch,
+                        } => {
+                            self.metrics.held_packets_delivered += 1;
+                            actions.push(RouteAction::ForwardToWorker {
+                                worker_id,
+                                worker_addr,
+                                job_id,
+                                epoch,
+                                frame,
+                            });
+                        }
+                        FastRouteOutcome::HairpinToRegion {
+                            target_region_id,
+                            peer_edge_addr,
+                            job_id,
+                            epoch,
+                        } => {
+                            self.metrics.held_packets_delivered += 1;
+                            actions.push(RouteAction::HairpinToRegion {
+                                target_region_id,
+                                peer_edge_addr,
+                                job_id,
+                                epoch,
+                                frame,
+                            });
+                        }
+                        FastRouteOutcome::Held(_) | FastRouteOutcome::Dropped(_) => {}
+                    }
+                } else {
+                    let action = self.route_internet_packet(&held.raw_packet, now);
+                    if matches!(
+                        action,
+                        RouteAction::ForwardToWorker { .. } | RouteAction::HairpinToRegion { .. }
+                    ) {
+                        self.metrics.held_packets_delivered += 1;
+                        actions.push(action);
+                    }
+                }
+            }
+        }
+
+        actions
+    }
+
+    /// Handle a UDP frame received from a local worker switch (`Moved`, `UnknownSandbox`, or outbound `Data`).
+    pub fn handle_worker_frame(&mut self, frame: &[u8], now: Instant) -> WorkerControlAction {
+        let Ok(hdr) = TunnelHeader::decode(frame) else {
+            return WorkerControlAction::Dropped(DropReason::InvalidTunnelFrame);
+        };
+        let body = &frame[TunnelHeader::WIRE_LEN..];
+        if body.len() < hdr.payload_len as usize {
+            return WorkerControlAction::Dropped(DropReason::InvalidTunnelFrame);
+        }
+        let payload = &body[..hdr.payload_len as usize];
+
+        match hdr.msg_type {
+            TunnelMessageType::Moved => {
+                let Ok(moved) = MovedPayload::decode(payload) else {
+                    return WorkerControlAction::Dropped(DropReason::InvalidTunnelFrame);
+                };
+                // Moved must strictly advance epoch to prevent routing loops.
+                if let Some(&highest) = self.highest_seen_epoch.get(&hdr.job_id)
+                    && moved.new_epoch <= highest
+                {
+                    self.metrics.stale_epochs_rejected += 1;
+                    return WorkerControlAction::IgnoredStaleEpoch;
+                }
+                let loc = SandboxLocation {
+                    job_id: hdr.job_id,
+                    worker_id: moved.new_worker_id,
+                    worker_addr: moved.new_worker_addr,
+                    epoch: moved.new_epoch,
+                    network_id: hdr.network_id,
+                    region_id: moved.new_region_id,
+                };
+                self.update_location_cache(loc, now);
+                self.metrics.moved_updates_applied += 1;
+
+                // Release any packets held for this sandbox now that we know its new worker.
+                let released = self.release_held_for_sandbox(hdr.job_id, now);
+                WorkerControlAction::MovedApplied {
+                    job_id: hdr.job_id,
+                    new_worker_id: moved.new_worker_id,
+                    new_epoch: moved.new_epoch,
+                    released_actions: released,
+                }
+            }
+            TunnelMessageType::UnknownSandbox => {
+                if let Some(&highest) = self.highest_seen_epoch.get(&hdr.job_id)
+                    && hdr.epoch < highest
+                {
+                    self.metrics.stale_epochs_rejected += 1;
+                    return WorkerControlAction::IgnoredStaleEpoch;
+                }
+                if let Some(old) = self.location_cache.remove(&hdr.job_id)
+                    && let Some(set) = self.worker_index.get_mut(&old.location.worker_id)
+                {
+                    set.remove(&hdr.job_id);
+                    if set.is_empty() {
+                        self.worker_index.remove(&old.location.worker_id);
+                    }
+                }
+                self.metrics.unknown_sandbox_evictions += 1;
+                WorkerControlAction::UnknownSandboxEvicted { job_id: hdr.job_id }
+            }
+            TunnelMessageType::Data => {
+                let Ok(parsed) = parse_ip_packet(payload) else {
+                    self.metrics.malformed_packets_dropped += 1;
+                    return WorkerControlAction::Dropped(DropReason::MalformedPacket);
+                };
+                let src_ip = parsed.src_ip();
+                let explicit_remote =
+                    hdr.dst_region_id != 0 && hdr.dst_region_id != self.config.local_region_id;
+                let origin_region = if explicit_remote {
+                    Some(hdr.dst_region_id)
+                } else {
+                    self.config.remote_public_ip_regions.get(&src_ip).copied()
+                };
+
+                if let Some(origin_region_id) = origin_region
+                    && origin_region_id != self.config.local_region_id
+                {
+                    let Some(peer_state) = self.region_peers.get_mut(&origin_region_id) else {
+                        return WorkerControlAction::Dropped(DropReason::UnknownRemoteRegion);
+                    };
+                    let seq = peer_state.tx_seq;
+                    peer_state.tx_seq = peer_state.tx_seq.wrapping_add(1);
+                    let hairpin_hdr = TunnelHeader::data(
+                        hdr.job_id,
+                        hdr.network_id,
+                        hdr.epoch,
+                        self.config.local_region_id,
+                        origin_region_id,
+                        hdr.flags | TUNNEL_FLAG_HAIRPIN_OUTBOUND,
+                        0,
+                    );
+                    match seal_hairpin_frame(
+                        &hairpin_hdr,
+                        &peer_state.peer.tx_key,
+                        peer_state.peer.key_id,
+                        seq,
+                        payload,
+                    ) {
+                        Ok(sealed) => {
+                            self.metrics.hairpin_outbound_sent += 1;
+                            WorkerControlAction::HairpinToOriginRegion {
+                                origin_region_id,
+                                peer_edge_addr: peer_state.peer.peer_edge_addr,
+                                job_id: hdr.job_id,
+                                frame: sealed,
+                            }
+                        }
+                        Err(_) => WorkerControlAction::Dropped(DropReason::InvalidTunnelFrame),
+                    }
+                } else {
+                    WorkerControlAction::EmitToInternet {
+                        payload: payload.to_vec(),
+                    }
+                }
+            }
+            TunnelMessageType::HairpinEncap => {
+                WorkerControlAction::Dropped(DropReason::InvalidTunnelFrame)
+            }
+        }
+    }
+
+    /// Handle an L10 authenticated & encrypted UDP frame received from another region's edge.
+    pub fn handle_inter_region_frame(&mut self, frame: &[u8], now: Instant) -> InterRegionAction {
+        let Ok(meta) = peek_hairpin_meta(frame) else {
+            self.metrics.hairpin_auth_failures += 1;
+            return InterRegionAction::Dropped(DropReason::HairpinAuthFailed);
+        };
+        if meta.header.dst_region_id != self.config.local_region_id {
+            self.metrics.hairpin_auth_failures += 1;
+            return InterRegionAction::Dropped(DropReason::HairpinAuthFailed);
+        }
+
+        let (rx_key, expected_key_id) = {
+            let Some(peer_state) = self.region_peers.get(&meta.header.src_region_id) else {
+                self.metrics.hairpin_auth_failures += 1;
+                return InterRegionAction::Dropped(DropReason::UnknownRemoteRegion);
+            };
+            if peer_state.peer.key_id != meta.key_id {
+                self.metrics.hairpin_auth_failures += 1;
+                return InterRegionAction::Dropped(DropReason::HairpinAuthFailed);
+            }
+            if !peer_state.replay_window.check(meta.seq) {
+                self.metrics.hairpin_replay_rejects += 1;
+                return InterRegionAction::Dropped(DropReason::HairpinReplayRejected);
+            }
+            (peer_state.peer.rx_key, peer_state.peer.key_id)
+        };
+        debug_assert_eq!(expected_key_id, meta.key_id);
+
+        let Ok((verified_meta, plaintext)) = open_hairpin_frame(frame, &rx_key) else {
+            self.metrics.hairpin_auth_failures += 1;
+            return InterRegionAction::Dropped(DropReason::HairpinAuthFailed);
+        };
+
+        // Commit sequence number into replay window only after AEAD tag passes!
+        if let Some(peer_state) = self
+            .region_peers
+            .get_mut(&verified_meta.header.src_region_id)
+            && !peer_state.replay_window.accept(verified_meta.seq)
+        {
+            self.metrics.hairpin_replay_rejects += 1;
+            return InterRegionAction::Dropped(DropReason::HairpinReplayRejected);
+        }
+
+        let flags = verified_meta.header.flags;
+        if (flags & TUNNEL_FLAG_HAIRPIN_RETURN) != 0 {
+            // Return traffic arriving from origin region -> forward to local worker hosting sandbox.
+            let sid = verified_meta.header.job_id;
+            if let Some(&highest) = self.highest_seen_epoch.get(&sid)
+                && verified_meta.header.epoch < highest
+            {
+                self.metrics.stale_epochs_rejected += 1;
+                return InterRegionAction::Dropped(DropReason::StaleEpoch);
+            }
+            let loc = match self.resolve_location_cached(sid, now) {
+                LookupResult::Found(l) => l,
+                LookupResult::NotFound => {
+                    return InterRegionAction::Dropped(DropReason::LocationNotFound);
+                }
+                LookupResult::Pending => {
+                    let key = HoldKey::SandboxLocation(sid);
+                    match self.hold_packet(
+                        key,
+                        HeldPacket {
+                            raw_packet: plaintext,
+                            received_at: now,
+                            flags: flags & !TUNNEL_FLAG_HAIRPIN_RETURN,
+                            pre_resolved_sandbox: Some(sid),
+                        },
+                    ) {
+                        FastRouteOutcome::Held(k) => return InterRegionAction::Held { key: k },
+                        FastRouteOutcome::Dropped(r) => return InterRegionAction::Dropped(r),
+                        _ => return InterRegionAction::Dropped(DropReason::LocationNotFound),
+                    }
+                }
+            };
+            if loc.region_id != self.config.local_region_id {
+                return InterRegionAction::Dropped(DropReason::LocationNotFound);
+            }
+            let data_hdr = TunnelHeader::data(
+                loc.job_id,
+                loc.network_id,
+                loc.epoch,
+                verified_meta.header.src_region_id,
+                self.config.local_region_id,
+                flags,
+                plaintext.len() as u32,
+            );
+            let mut out = Vec::new();
+            if encode_data_frame_into(&data_hdr, &plaintext, &mut out).is_err() {
+                return InterRegionAction::Dropped(DropReason::InvalidTunnelFrame);
+            }
+            self.metrics.hairpin_return_received += 1;
+            InterRegionAction::ForwardToWorker {
+                worker_id: loc.worker_id,
+                worker_addr: loc.worker_addr,
+                job_id: loc.job_id,
+                epoch: loc.epoch,
+                frame: out,
+            }
+        } else if (flags & TUNNEL_FLAG_HAIRPIN_OUTBOUND) != 0 {
+            // Outbound reply arriving from remote worker region stamped with THIS region's public IP.
+            let Ok(parsed) = parse_ip_packet(&plaintext) else {
+                self.metrics.malformed_packets_dropped += 1;
+                return InterRegionAction::Dropped(DropReason::MalformedPacket);
+            };
+            let src_ip = parsed.src_ip();
+            let owned_locally = match src_ip {
+                IpAddr::V4(v4) => {
+                    self.config.shared_egress_ips.contains(&v4)
+                        || self.config.local_dedicated_ips.contains(&src_ip)
+                }
+                IpAddr::V6(_) => self.config.local_dedicated_ips.contains(&src_ip),
+            };
+            if !owned_locally {
+                return InterRegionAction::Dropped(DropReason::HairpinSourceNotOwned);
+            }
+            self.metrics.hairpin_outbound_emitted += 1;
+            InterRegionAction::EmitToInternet { payload: plaintext }
+        } else {
+            InterRegionAction::Dropped(DropReason::InvalidTunnelFrame)
+        }
+    }
+
+    fn release_held_for_sandbox(&mut self, job_id: JobId, now: Instant) -> Vec<RouteAction> {
+        let Some(mut queue) = self.pending_holds.remove(&HoldKey::SandboxLocation(job_id)) else {
+            return Vec::new();
+        };
+        self.total_held = self.total_held.saturating_sub(queue.len());
+        let mut out = Vec::new();
+        while let Some(held) = queue.pop_front() {
+            let mut frame = Vec::new();
+            match self.forward_to_sandbox_fast(
+                job_id,
+                &held.raw_packet,
+                held.flags,
+                now,
+                &mut frame,
+            ) {
+                FastRouteOutcome::ForwardToWorker {
+                    worker_id,
+                    worker_addr,
+                    job_id,
+                    epoch,
+                } => {
+                    self.metrics.held_packets_delivered += 1;
+                    out.push(RouteAction::ForwardToWorker {
+                        worker_id,
+                        worker_addr,
+                        job_id,
+                        epoch,
+                        frame,
+                    });
+                }
+                FastRouteOutcome::HairpinToRegion {
+                    target_region_id,
+                    peer_edge_addr,
+                    job_id,
+                    epoch,
+                } => {
+                    self.metrics.held_packets_delivered += 1;
+                    out.push(RouteAction::HairpinToRegion {
+                        target_region_id,
+                        peer_edge_addr,
+                        job_id,
+                        epoch,
+                        frame,
+                    });
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+}
+
+/// Real UDP socket runtime driving an [`EdgeRouter`] on loopback or production sockets.
+///
+/// Shuts down and joins its reactor thread cleanly on drop.
+pub struct EdgeUdpNode {
+    router: Arc<Mutex<EdgeRouter>>,
+    internet_addr: SocketAddr,
+    tunnel_addr: SocketAddr,
+    inter_region_addr: SocketAddr,
+    stop: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl EdgeUdpNode {
+    /// Bind UDP sockets (pass `127.0.0.1:0` in tests) and spawn the edge forwarding loop.
+    pub fn spawn(
+        router: EdgeRouter,
+        internet_bind: SocketAddr,
+        tunnel_bind: SocketAddr,
+        inter_region_bind: SocketAddr,
+        internet_egress_peer: Option<SocketAddr>,
+    ) -> io::Result<Self> {
+        let internet_sock = UdpSocket::bind(internet_bind)?;
+        let tunnel_sock = UdpSocket::bind(tunnel_bind)?;
+        let inter_region_sock = UdpSocket::bind(inter_region_bind)?;
+
+        internet_sock.set_nonblocking(true)?;
+        tunnel_sock.set_nonblocking(true)?;
+        inter_region_sock.set_nonblocking(true)?;
+
+        let internet_addr = internet_sock.local_addr()?;
+        let tunnel_addr = tunnel_sock.local_addr()?;
+        let inter_region_addr = inter_region_sock.local_addr()?;
+
+        let router = Arc::new(Mutex::new(router));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let router_bg = Arc::clone(&router);
+        let stop_bg = Arc::clone(&stop);
+
+        let handle = thread::Builder::new()
+            .name("rvisor-edge-udp".into())
+            .spawn(move || {
+                let mut rx_buf = [0u8; 65_536];
+                let mut tx_buf = Vec::with_capacity(2048);
+                while !stop_bg.load(Ordering::Relaxed) {
+                    let mut did_work = false;
+                    let now = Instant::now();
+
+                    // 1. Drain inbound internet packets.
+                    while let Ok((n, _src)) = internet_sock.recv_from(&mut rx_buf) {
+                        did_work = true;
+                        let outcome = {
+                            let mut guard = router_bg.lock().unwrap();
+                            guard.route_internet_packet_fast(&rx_buf[..n], now, &mut tx_buf)
+                        };
+                        match outcome {
+                            FastRouteOutcome::ForwardToWorker { worker_addr, .. } => {
+                                let _ = tunnel_sock.send_to(&tx_buf, worker_addr);
+                            }
+                            FastRouteOutcome::HairpinToRegion { peer_edge_addr, .. } => {
+                                let _ = inter_region_sock.send_to(&tx_buf, peer_edge_addr);
+                            }
+                            FastRouteOutcome::Held(_) | FastRouteOutcome::Dropped(_) => {}
+                        }
+                    }
+
+                    // 2. Drain worker switch tunnel frames (Moved, UnknownSandbox, outbound Data).
+                    while let Ok((n, _src)) = tunnel_sock.recv_from(&mut rx_buf) {
+                        did_work = true;
+                        let action = {
+                            let mut guard = router_bg.lock().unwrap();
+                            guard.handle_worker_frame(&rx_buf[..n], now)
+                        };
+                        match action {
+                            WorkerControlAction::MovedApplied {
+                                released_actions, ..
+                            } => {
+                                for act in released_actions {
+                                    dispatch_route_action(&act, &tunnel_sock, &inter_region_sock);
+                                }
+                            }
+                            WorkerControlAction::EmitToInternet { payload } => {
+                                if let Some(peer) = internet_egress_peer {
+                                    let _ = internet_sock.send_to(&payload, peer);
+                                }
+                            }
+                            WorkerControlAction::HairpinToOriginRegion {
+                                peer_edge_addr,
+                                frame,
+                                ..
+                            } => {
+                                let _ = inter_region_sock.send_to(&frame, peer_edge_addr);
+                            }
+                            WorkerControlAction::UnknownSandboxEvicted { .. }
+                            | WorkerControlAction::IgnoredStaleEpoch
+                            | WorkerControlAction::Dropped(_) => {}
+                        }
+                    }
+
+                    // 3. Drain L10 inter-region encrypted frames.
+                    while let Ok((n, _src)) = inter_region_sock.recv_from(&mut rx_buf) {
+                        did_work = true;
+                        let action = {
+                            let mut guard = router_bg.lock().unwrap();
+                            guard.handle_inter_region_frame(&rx_buf[..n], now)
+                        };
+                        match action {
+                            InterRegionAction::ForwardToWorker {
+                                worker_addr, frame, ..
+                            } => {
+                                let _ = tunnel_sock.send_to(&frame, worker_addr);
+                            }
+                            InterRegionAction::EmitToInternet { payload } => {
+                                if let Some(peer) = internet_egress_peer {
+                                    let _ = internet_sock.send_to(&payload, peer);
+                                }
+                            }
+                            InterRegionAction::Held { .. } | InterRegionAction::Dropped(_) => {}
+                        }
+                    }
+
+                    // 4. Poll pending cold-lookup holds.
+                    let released = {
+                        let mut guard = router_bg.lock().unwrap();
+                        if guard.held_packet_count() > 0 {
+                            guard.poll_pending_holds(now)
+                        } else {
+                            Vec::new()
+                        }
+                    };
+                    if !released.is_empty() {
+                        did_work = true;
+                        for act in released {
+                            dispatch_route_action(&act, &tunnel_sock, &inter_region_sock);
+                        }
+                    }
+
+                    if !did_work {
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                }
+            })?;
+
+        Ok(Self {
+            router,
+            internet_addr,
+            tunnel_addr,
+            inter_region_addr,
+            stop,
+            handle: Some(handle),
+        })
+    }
+
+    pub fn internet_addr(&self) -> SocketAddr {
+        self.internet_addr
+    }
+
+    pub fn tunnel_addr(&self) -> SocketAddr {
+        self.tunnel_addr
+    }
+
+    pub fn inter_region_addr(&self) -> SocketAddr {
+        self.inter_region_addr
+    }
+
+    pub fn add_remote_region_peer(&self, peer: RemoteRegionPeer) {
+        self.router.lock().unwrap().add_remote_region_peer(peer);
+    }
+
+    pub fn register_remote_public_ip(&self, ip: IpAddr, origin_region_id: u16) {
+        self.router
+            .lock()
+            .unwrap()
+            .register_remote_public_ip(ip, origin_region_id);
+    }
+
+    pub fn on_worker_departed(&self, worker_id: WorkerId) -> usize {
+        self.router.lock().unwrap().on_worker_departed(worker_id)
+    }
+
+    pub fn metrics(&self) -> EdgeRouterMetrics {
+        self.router.lock().unwrap().metrics()
+    }
+
+    pub fn shutdown(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for EdgeUdpNode {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn dispatch_route_action(
+    action: &RouteAction,
+    tunnel_sock: &UdpSocket,
+    inter_region_sock: &UdpSocket,
+) {
+    match action {
+        RouteAction::ForwardToWorker {
+            worker_addr, frame, ..
+        } => {
+            let _ = tunnel_sock.send_to(frame, worker_addr);
+        }
+        RouteAction::HairpinToRegion {
+            peer_edge_addr,
+            frame,
+            ..
+        } => {
+            let _ = inter_region_sock.send_to(frame, peer_edge_addr);
+        }
+        RouteAction::Held { .. } | RouteAction::Dropped(_) => {}
+    }
+}
+
+/// Simple thread-safe in-memory directory implementing all three lookup traits
+/// (useful for tests, local stacks, and benchmarks).
+#[derive(Default)]
+pub struct InMemoryDirectory {
+    dedicated: Mutex<HashMap<IpAddr, LookupResult<JobId>>>,
+    port_blocks: Mutex<HashMap<(Ipv4Addr, u16), LookupResult<JobId>>>,
+    locations: Mutex<HashMap<JobId, LookupResult<SandboxLocation>>>,
+    port_block_start: u16,
+    port_block_size: u16,
+}
+
+impl InMemoryDirectory {
+    pub fn new(port_block_start: u16, port_block_size: u16) -> Self {
+        Self {
+            dedicated: Mutex::new(HashMap::new()),
+            port_blocks: Mutex::new(HashMap::new()),
+            locations: Mutex::new(HashMap::new()),
+            port_block_start,
+            port_block_size,
+        }
+    }
+
+    pub fn set_dedicated_ip(&self, ip: IpAddr, result: LookupResult<JobId>) {
+        self.dedicated.lock().unwrap().insert(ip, result);
+    }
+
+    pub fn set_port_block(&self, ip: Ipv4Addr, block_index: u16, result: LookupResult<JobId>) {
+        self.port_blocks
+            .lock()
+            .unwrap()
+            .insert((ip, block_index), result);
+    }
+
+    pub fn set_location(&self, job_id: JobId, result: LookupResult<SandboxLocation>) {
+        self.locations.lock().unwrap().insert(job_id, result);
+    }
+}
+
+impl DedicatedIpLookup for InMemoryDirectory {
+    fn lookup_dedicated_ip(&self, ip: IpAddr) -> LookupResult<JobId> {
+        self.dedicated
+            .lock()
+            .unwrap()
+            .get(&ip)
+            .cloned()
+            .unwrap_or(LookupResult::NotFound)
+    }
+}
+
+impl PortBlockLookup for InMemoryDirectory {
+    fn lookup_port_block(&self, public_ip: Ipv4Addr, port: u16) -> LookupResult<JobId> {
+        if self.port_block_size == 0 || port < self.port_block_start {
+            return LookupResult::NotFound;
+        }
+        let block_index = (port - self.port_block_start) / self.port_block_size;
+        self.port_blocks
+            .lock()
+            .unwrap()
+            .get(&(public_ip, block_index))
+            .cloned()
+            .unwrap_or(LookupResult::NotFound)
+    }
+}
+
+impl LocationLookup for InMemoryDirectory {
+    fn lookup_location(&self, job_id: JobId) -> LookupResult<SandboxLocation> {
+        self.locations
+            .lock()
+            .unwrap()
+            .get(&job_id)
+            .cloned()
+            .unwrap_or(LookupResult::NotFound)
+    }
+}
