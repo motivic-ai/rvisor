@@ -46,8 +46,8 @@ pub use ingest::{
     ingest_docker_save, ingest_oci_dir, ingest_oci_tar, ingest_single_binary,
 };
 pub use overlay::{
-    ImageOverlay, OverlayCommitResult, OverlayEntry, OverlayExtentPatch, OverlayFileData,
-    OverlayMetadataPatch, OverlayNodeMeta, OverlayPatchData, apply_overlay_to_image,
+    ImageOverlay, OverlayCommitResult, OverlayExtentPatch, OverlayMetadataPatch, OverlayNodeMeta,
+    OverlayPatchData, apply_overlay_to_image,
 };
 pub use reader::{DirEntryRef, ImageReader, MAX_SYMLINK_DEPTH, ResolvedExtent};
 pub use registry::{

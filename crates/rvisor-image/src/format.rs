@@ -137,19 +137,6 @@ impl InodeKind {
         }
     }
 
-    /// Return the Linux `getdents64` `d_type` value for this inode kind
-    /// (`DT_REG=8`, `DT_DIR=4`, `DT_LNK=10`, `DT_CHR=2`, `DT_BLK=6`, `DT_FIFO=1`).
-    pub const fn d_type(self) -> u8 {
-        match self {
-            Self::Fifo => 1,
-            Self::CharDevice => 2,
-            Self::Directory => 4,
-            Self::BlockDevice => 6,
-            Self::Regular => 8,
-            Self::Symlink => 10,
-        }
-    }
-
     /// Return `true` if this inode is a directory.
     pub const fn is_dir(self) -> bool {
         matches!(self, Self::Directory)
@@ -207,17 +194,6 @@ impl ImageInode {
     /// Return the combined POSIX `st_mode` value (`S_IFMT | perm`).
     pub const fn full_mode(&self) -> u32 {
         self.kind.mode_type_bits() | (self.mode & MODE_PERM_MASK)
-    }
-
-    /// Return the modification timestamp as non-negative nanoseconds since the Unix epoch
-    /// (`0` if `mtime_sec < 0`, saturating at `u64::MAX` on overflow).
-    pub const fn mtime_ns(&self) -> u64 {
-        if self.mtime_sec < 0 {
-            return 0;
-        }
-        (self.mtime_sec as u64)
-            .saturating_mul(1_000_000_000)
-            .saturating_add(self.mtime_nsec as u64)
     }
 
     /// Encode `(rdev_major, rdev_minor)` into the Linux userspace 64-bit `stat::st_rdev` format
