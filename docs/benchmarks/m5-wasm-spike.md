@@ -1,6 +1,8 @@
 # M5 WebAssembly Scheduler Plugin Host Benchmark Spike
 
-## Executive Summary & Recommendation
+> **Status: Interim measurement (reproducibility note per `AGENTS.md`).** The measurements below were collected on Linux `6.6.87.2-microsoft-standard-WSL2` using a standalone scratch benchmark crate under `/tmp` that was not committed to the repository. Per the repository Benchmarks rule, this selection (`wasmtime 51.0.0` minimal) is treated as an **interim** decision and will be re-verified and settled via a committed `benches/` target and `BENCHMARKS.md` inside `crates/rvisor-infra-scheduler` when M5 Package C4 lands.
+
+## Executive Summary & Interim Recommendation
 
 This spike benchmarks WebAssembly embedding candidates for the M5 scheduler and autoscaler plugin host (`rvisor-infra-scheduler` and `rvisor-infra-autoscaler`) against an idiomatic native Rust baseline, running identical `pack` and `spread` batch placement algorithms over a 64-byte-per-worker columnar table.
 
