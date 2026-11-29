@@ -1045,7 +1045,7 @@ Recorded for the gpu swath's device-mmap piece. It answers two questions for a g
 - **Host environment:** Ubuntu 24.04 (`x86_64`) under WSL2 (a Hyper-V guest, not bare-metal Linux), shared with other agents' builds and tests. The 1-minute load average was 23 before the first run, 26 after it, and 29 to 36 during the other seven.
 - **Kernel:** `Linux 6.18.58.1-microsoft-standard-WSL2 x86_64` (4 KiB pages)
 - **Toolchain & profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `bench` profile
-- **Measured commit:** `5a74354` (branch `gpu-device-mmap`)
+- **Measured commit:** `5a74354` (branch `gpu-device-mmap`). The registration function for the stand-in was renamed afterwards (`register_device_for_test`); nothing measured changed.
 - **Device stand-in:** a sparse `memfd` for the mappings, `/dev/zero` for registration. This host has no NVIDIA device nodes, so nothing here measures a real driver's `mmap` or `release` handler.
 
 ## Reproducible Command

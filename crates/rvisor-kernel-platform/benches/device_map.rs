@@ -356,7 +356,7 @@ mod bench {
                 offset: 0,
                 len,
             });
-            let device_id = registry.register_device_unchecked(memfd(ADDR + len).into());
+            let device_id = registry.register_device_for_test(memfd(ADDR + len).into());
             let device = MapSource::Device(DeviceRange {
                 device_id,
                 offset: ADDR,

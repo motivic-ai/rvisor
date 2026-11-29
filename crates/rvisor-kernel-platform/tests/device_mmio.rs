@@ -141,7 +141,7 @@ impl Sandbox {
         let host = LinuxHost::with_registry(Arc::clone(&registry));
         let plat = PtracePlatform::with_registry(Arc::clone(&registry)).expect("PtracePlatform");
         let device_id =
-            registry.register_device_unchecked(dev.try_clone().expect("dup device").into());
+            registry.register_device_for_test(dev.try_clone().expect("dup device").into());
         let vcpu = plat
             .new_vcpu(&VcpuConfig {
                 id: VcpuId(1),
@@ -362,7 +362,7 @@ fn device_mmio_mapping_past_the_end_of_the_device_is_a_bus_fault() {
     let sb = Sandbox::new();
     let page = |i: u64| DEV_ADDR + i * PAGE;
     let short = memfd(&format!("{}-short", sb.dev_name), page(1));
-    let id = sb.plat.registry().register_device_unchecked(short.into());
+    let id = sb.plat.registry().register_device_for_test(short.into());
 
     // The length is not checked against the device: four pages map, one is backed.
     sb.plat
@@ -403,7 +403,7 @@ fn device_mmio_teardown_with_live_mappings_and_no_descriptor_leak() {
     // mapping that was there, and no descriptor behind in the stub.
     let read_only = File::open(format!("/proc/self/fd/{}", sb.dev.as_raw_fd()))
         .expect("reopen device read-only");
-    let read_only_id = registry.register_device_unchecked(read_only.into());
+    let read_only_id = registry.register_device_for_test(read_only.into());
     for _ in 0..3 {
         assert_eq!(
             sb.plat
