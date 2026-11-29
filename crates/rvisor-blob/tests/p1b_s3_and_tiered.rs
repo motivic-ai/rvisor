@@ -1212,3 +1212,127 @@ fn memory_store_and_edge_cases_empty_blob_timeout_fallback_and_vhost() {
         Some(expected_target.as_str())
     );
 }
+
+#[test]
+fn review_regressions_versioned_list_fallback_delete_pin_verify_and_revoke_race() {
+    // 1. Versioned S3Store::list() returns real VersionIds usable directly in conditional delete().
+    let server = MockS3Server::start_with_bucket("ver-gc", true).unwrap();
+    let s3 = S3Store::new(s3_config_for(&server, "ver-gc", true)).unwrap();
+    let (id, put_meta) = s3.put_data(b"versioned-gc-blob").unwrap();
+    let listed = s3.list(Some(BlobClass::Data)).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].0, id);
+    assert_eq!(listed[0].1.version_id, put_meta.version_id);
+    assert!(s3.delete(&id, listed[0].1.version_id.as_deref()).unwrap());
+    assert_eq!(s3.head(&id).unwrap(), None);
+
+    // 2. TieredStore::delete() must NOT delete from read-only fallback tiers.
+    let cache = Arc::new(MemoryStore::new());
+    let durable = Arc::new(MemoryStore::new());
+    let fallback = Arc::new(MemoryStore::new());
+    let (fb_id, _) = fallback.put_data(b"cross-region-master-copy").unwrap();
+    let tiered = TieredStore::new(vec![
+        Tier::cache("ram", cache.clone()),
+        Tier::durable("local-s3", durable.clone()),
+        Tier::fallback("remote-region", fallback.clone()),
+    ])
+    .unwrap();
+    let (_, meta) = tiered.put_data(b"cross-region-master-copy").unwrap();
+    assert!(cache.head(&fb_id).unwrap().is_some());
+    assert!(durable.head(&fb_id).unwrap().is_some());
+    assert!(tiered.delete(&fb_id, meta.version_id.as_deref()).unwrap());
+    assert!(cache.head(&fb_id).unwrap().is_none());
+    assert!(durable.head(&fb_id).unwrap().is_none());
+    assert!(
+        fallback.head(&fb_id).unwrap().is_some(),
+        "read-only fallback tier must never be deleted by TieredStore::delete"
+    );
+
+    // 3. ExternalRangeStore::get_range rejects response with mismatched ETag even if server ignores If-Match.
+    struct LyingProxyTransport;
+    impl HttpTransport for LyingProxyTransport {
+        fn send(&self, _req: HttpRequest) -> Result<HttpResponse, BlobError> {
+            Ok(HttpResponse {
+                status: 206,
+                reason: "Partial Content".into(),
+                headers: vec![
+                    ("etag".into(), "\"different-etag-v2\"".into()),
+                    ("content-range".into(), "bytes 0-3/4".into()),
+                ],
+                body: b"v2!!".to_vec(),
+            })
+        }
+    }
+    let ext = ExternalRangeStore::with_transport(Arc::new(LyingProxyTransport));
+    ext.register_grant(BucketMountGrant {
+        tenant_id: 77,
+        grant_id: 1,
+        bucket: "ext-bkt".into(),
+        prefix: "data/".into(),
+        endpoint: "http://127.0.0.1:9000".into(),
+        region: "us-east-1".into(),
+        credentials: S3Credentials::new("ak", "sk"),
+        read_only: true,
+    })
+    .unwrap();
+    let obj_ref = rvisor_blob::ExternalObjectRef {
+        grant_id: 1,
+        key: "data/file.bin".into(),
+        pin: ExternalPin::Etag("original-etag-v1".into()),
+    };
+    let err = ext.get_range(77, &obj_ref, 0, 4).unwrap_err();
+    assert!(
+        matches!(err, BlobError::ExternalContentChanged { .. }),
+        "expected ExternalContentChanged on mismatched ETag header, got {err:?}"
+    );
+
+    // 4. Concurrent revoke_grant during in-flight get_range_cached must not leave cached bytes behind.
+    struct RevokingTransport {
+        store: std::sync::Mutex<Option<Arc<ExternalRangeStore>>>,
+    }
+    impl HttpTransport for RevokingTransport {
+        fn send(&self, _req: HttpRequest) -> Result<HttpResponse, BlobError> {
+            if let Some(s) = self.store.lock().unwrap().as_ref() {
+                s.revoke_grant(88, 2);
+            }
+            Ok(HttpResponse {
+                status: 206,
+                reason: "Partial Content".into(),
+                headers: vec![
+                    ("etag".into(), "\"etag-ok\"".into()),
+                    ("content-range".into(), "bytes 0-3/4".into()),
+                ],
+                body: b"good".to_vec(),
+            })
+        }
+    }
+    let transport = Arc::new(RevokingTransport {
+        store: std::sync::Mutex::new(None),
+    });
+    let race_ext = Arc::new(ExternalRangeStore::with_transport(transport.clone()));
+    *transport.store.lock().unwrap() = Some(Arc::clone(&race_ext));
+    race_ext
+        .register_grant(BucketMountGrant {
+            tenant_id: 88,
+            grant_id: 2,
+            bucket: "race-bkt".into(),
+            prefix: String::new(),
+            endpoint: "http://127.0.0.1:9000".into(),
+            region: "us-east-1".into(),
+            credentials: S3Credentials::new("ak", "sk"),
+            read_only: true,
+        })
+        .unwrap();
+    let race_ref = rvisor_blob::ExternalObjectRef {
+        grant_id: 2,
+        key: "secret.bin".into(),
+        pin: ExternalPin::Etag("etag-ok".into()),
+    };
+    let bytes = race_ext.get_range_cached(88, &race_ref, 0, 4).unwrap();
+    assert_eq!(bytes, b"good");
+    assert_eq!(
+        race_ext.cache_len(),
+        0,
+        "revoked grant must not leave stale entries in ExternalRangeStore cache"
+    );
+}

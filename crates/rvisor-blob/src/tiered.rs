@@ -673,9 +673,14 @@ impl BlobStore for TieredStore {
                     any_deleted = true;
                 }
             }
-            // Invalidate non-durable upper/fallback caches unconditionally once durable delete
-            // passes version checks.
-            for tier in self.tiers.iter().filter(|t| !t.durable) {
+            // Invalidate non-durable cache tiers unconditionally once durable delete
+            // passes version checks; never delete from read-only fallback tiers
+            // (`!durable && !write_through && !populate_on_read`).
+            for tier in self
+                .tiers
+                .iter()
+                .filter(|t| !t.durable && (t.write_through || t.populate_on_read))
+            {
                 if tier.store.delete(id, None)? {
                     any_deleted = true;
                 }

@@ -16,6 +16,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use crate::error::BlobError;
@@ -123,6 +124,7 @@ type CacheEntryKey = (ExternalCacheKey, u64, usize);
 /// Tenant-authorized, content-pinned ranged reader for Bring-Your-Own-Bucket (BYOB) mounts.
 pub struct ExternalRangeStore {
     grants: RwLock<HashMap<(u64, u32), RegisteredGrant>>,
+    grant_epoch: AtomicU64,
     cache: RwLock<HashMap<CacheEntryKey, Vec<u8>>>,
     transport: Arc<dyn HttpTransport>,
     path_style: bool,
@@ -156,6 +158,7 @@ impl ExternalRangeStore {
     pub fn with_transport(transport: Arc<dyn HttpTransport>) -> Self {
         Self {
             grants: RwLock::new(HashMap::new()),
+            grant_epoch: AtomicU64::new(0),
             cache: RwLock::new(HashMap::new()),
             transport,
             path_style: true,
@@ -180,28 +183,25 @@ impl ExternalRangeStore {
         let normalized_prefix = normalize_and_validate_prefix(&grant.prefix)?;
 
         let key = (grant.tenant_id, grant.grant_id);
-        self.grants
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(
-                key,
-                RegisteredGrant {
-                    grant,
-                    endpoint,
-                    normalized_prefix,
-                },
-            );
+        let mut grants = self.grants.write().unwrap_or_else(|e| e.into_inner());
+        self.grant_epoch.fetch_add(1, Ordering::AcqRel);
+        grants.insert(
+            key,
+            RegisteredGrant {
+                grant,
+                endpoint,
+                normalized_prefix,
+            },
+        );
         Ok(())
     }
 
     /// Revoke a single grant for `tenant_id` and purge any cached entries for its bucket.
     pub fn revoke_grant(&self, tenant_id: u64, grant_id: u32) -> bool {
-        let removed = self
-            .grants
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&(tenant_id, grant_id));
+        let mut grants = self.grants.write().unwrap_or_else(|e| e.into_inner());
+        let removed = grants.remove(&(tenant_id, grant_id));
         if let Some(reg) = removed {
+            self.grant_epoch.fetch_add(1, Ordering::AcqRel);
             self.cache
                 .write()
                 .unwrap_or_else(|e| e.into_inner())
@@ -216,10 +216,9 @@ impl ExternalRangeStore {
 
     /// Revoke all grants and purge all cached entries belonging to `tenant_id`.
     pub fn revoke_tenant(&self, tenant_id: u64) {
-        self.grants
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .retain(|&(tid, _), _| tid != tenant_id);
+        let mut grants = self.grants.write().unwrap_or_else(|e| e.into_inner());
+        self.grant_epoch.fetch_add(1, Ordering::AcqRel);
+        grants.retain(|&(tid, _), _| tid != tenant_id);
         self.cache
             .write()
             .unwrap_or_else(|e| e.into_inner())
@@ -429,6 +428,7 @@ impl ExternalRangeStore {
         let resp = self.transport.send(req)?;
         match resp.status {
             206 => {
+                verify_response_pin(&resp, &reg.grant.bucket, obj)?;
                 if resp.body.len() != len {
                     let total = resp
                         .header("content-range")
@@ -443,6 +443,7 @@ impl ExternalRangeStore {
                 Ok(resp.body)
             }
             200 => {
+                verify_response_pin(&resp, &reg.grant.bucket, obj)?;
                 let total = resp.body.len() as u64;
                 let end = offset.checked_add(len_u64).ok_or(BlobError::OutOfBounds {
                     offset,
@@ -456,7 +457,17 @@ impl ExternalRangeStore {
                         total,
                     });
                 }
-                Ok(resp.body[offset as usize..end as usize].to_vec())
+                let start_usize = usize::try_from(offset).map_err(|_| BlobError::OutOfBounds {
+                    offset,
+                    len: len_u64,
+                    total,
+                })?;
+                let end_usize = usize::try_from(end).map_err(|_| BlobError::OutOfBounds {
+                    offset,
+                    len: len_u64,
+                    total,
+                })?;
+                Ok(resp.body[start_usize..end_usize].to_vec())
             }
             404 | 412 => Err(BlobError::ExternalContentChanged {
                 bucket: reg.grant.bucket,
@@ -493,6 +504,7 @@ impl ExternalRangeStore {
         offset: u64,
         len: usize,
     ) -> Result<Vec<u8>, BlobError> {
+        let epoch_before = self.grant_epoch.load(Ordering::Acquire);
         let ck = self.cache_key(tenant_id, obj)?;
         let entry_key = (ck, offset, len);
         if let Some(hit) = self
@@ -506,10 +518,16 @@ impl ExternalRangeStore {
         }
 
         let bytes = self.get_range(tenant_id, obj, offset, len)?;
-        self.cache
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(entry_key, bytes.clone());
+        // Hold grants read lock across epoch/grant check + cache insert so a concurrent
+        // `revoke_grant` / `revoke_tenant` (which holds grants write lock) cannot interleave
+        // and leave revoked-grant bytes stranded in `self.cache`.
+        let _grants_guard = self.grants.read().unwrap_or_else(|e| e.into_inner());
+        if self.grant_epoch.load(Ordering::Acquire) == epoch_before {
+            self.cache
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(entry_key, bytes.clone());
+        }
         Ok(bytes)
     }
 
@@ -605,6 +623,42 @@ impl ExternalRangeStore {
         validate_key_within_prefix(&reg.normalized_prefix, key)?;
         Ok(reg)
     }
+}
+
+fn verify_response_pin(
+    resp: &crate::s3::HttpResponse,
+    bucket: &str,
+    obj: &ExternalObjectRef,
+) -> Result<(), BlobError> {
+    match &obj.pin {
+        ExternalPin::Etag(expected) => {
+            if let Some(actual) = resp.header("etag").map(normalize_etag)
+                && !actual.is_empty()
+                && actual != normalize_etag(expected)
+            {
+                return Err(BlobError::ExternalContentChanged {
+                    bucket: bucket.to_owned(),
+                    key: obj.key.clone(),
+                    expected_pin: obj.pin.to_string(),
+                });
+            }
+        }
+        ExternalPin::VersionId(expected) => {
+            if let Some(actual) = resp
+                .header("x-amz-version-id")
+                .map(str::trim)
+                .filter(|v| !v.is_empty() && *v != "null")
+                && actual != expected
+            {
+                return Err(BlobError::ExternalContentChanged {
+                    bucket: bucket.to_owned(),
+                    key: obj.key.clone(),
+                    expected_pin: obj.pin.to_string(),
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 fn normalize_and_validate_prefix(prefix: &str) -> Result<String, BlobError> {

@@ -25,6 +25,7 @@ use crate::store::{BlobMeta, BlobStore};
 
 const MAX_HEADER_LINES: usize = 256;
 const MAX_HEADER_BYTES: usize = 64 * 1024;
+const MAX_RESPONSE_BODY_BYTES: usize = 256 * 1024 * 1024;
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_IO_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -212,12 +213,29 @@ impl HttpTransport for PlainHttpTransport {
             let cl: usize = cl_val.parse().map_err(|e| {
                 BlobError::InvalidFormat(format!("invalid Content-Length {cl_val:?}: {e}"))
             })?;
-            let mut buf = vec![0u8; cl];
-            reader.read_exact(&mut buf)?;
+            if cl > MAX_RESPONSE_BODY_BYTES {
+                return Err(BlobError::InvalidFormat(format!(
+                    "HTTP response Content-Length {cl} exceeds safety limit {MAX_RESPONSE_BODY_BYTES}"
+                )));
+            }
+            let mut buf = Vec::with_capacity(cl.min(1024 * 1024));
+            let n = reader.by_ref().take(cl as u64).read_to_end(&mut buf)?;
+            if n != cl {
+                return Err(BlobError::Io(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    format!("HTTP response body truncated: expected {cl} bytes, got {n}"),
+                )));
+            }
             buf
         } else {
             let mut buf = Vec::new();
-            reader.read_to_end(&mut buf)?;
+            let mut limited = reader.by_ref().take((MAX_RESPONSE_BODY_BYTES as u64) + 1);
+            limited.read_to_end(&mut buf)?;
+            if buf.len() > MAX_RESPONSE_BODY_BYTES {
+                return Err(BlobError::InvalidFormat(format!(
+                    "HTTP response body exceeded safety limit {MAX_RESPONSE_BODY_BYTES}"
+                )));
+            }
             buf
         };
 
@@ -333,8 +351,25 @@ fn read_chunked_body<R: BufRead>(reader: &mut R) -> Result<Vec<u8>, BlobError> {
             break;
         }
         let start = out.len();
-        out.resize(start + chunk_len, 0);
-        reader.read_exact(&mut out[start..])?;
+        let new_len = start.checked_add(chunk_len).ok_or_else(|| {
+            BlobError::InvalidFormat("HTTP chunked response size overflowed usize".into())
+        })?;
+        if new_len > MAX_RESPONSE_BODY_BYTES {
+            return Err(BlobError::InvalidFormat(format!(
+                "HTTP chunked response exceeded safety limit {MAX_RESPONSE_BODY_BYTES}"
+            )));
+        }
+        out.reserve(chunk_len.min(1024 * 1024));
+        let n = reader
+            .by_ref()
+            .take(chunk_len as u64)
+            .read_to_end(&mut out)?;
+        if n != chunk_len {
+            return Err(BlobError::Io(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!("HTTP chunk truncated: expected {chunk_len} bytes, got {n}"),
+            )));
+        }
         // Consume mandatory CRLF after chunk payload.
         let mut crlf = [0u8; 2];
         reader.read_exact(&mut crlf)?;
@@ -1149,6 +1184,21 @@ impl BlobStore for S3Store {
     }
 
     fn list(&self, class: Option<BlobClass>) -> Result<Vec<(BlobId, BlobMeta)>, BlobError> {
+        // On versioned buckets, `ListObjectsV2` only returns ETags rather than real
+        // `x-amz-version-id` tokens. Delegate to `list_versions` and project the latest
+        // version of each blob so callers (including GC sweep) receive real `version_id`s
+        // compatible with conditional `delete(id, meta.version_id.as_deref())`.
+        if self.config.versioned {
+            let mut out: Vec<(BlobId, BlobMeta)> = self
+                .list_versions(class)?
+                .into_iter()
+                .filter(|v| v.is_latest)
+                .map(|v| (v.id, v.meta))
+                .collect();
+            out.sort_by_key(|(id, _)| *id);
+            return Ok(out);
+        }
+
         let classes: &[BlobClass] = match class {
             Some(BlobClass::Data) => &[BlobClass::Data],
             Some(BlobClass::Index) => &[BlobClass::Index],
