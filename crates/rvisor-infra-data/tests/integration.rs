@@ -2430,7 +2430,10 @@ fn m1_inflight_streams_scoped_by_conn_id() {
     // Cancel finds (100, 1) only once t_a has registered it.
     let registered_by = Instant::now() + Duration::from_secs(30);
     while !svc.cancel_stream_for_conn(100, 1) {
-        assert!(Instant::now() < registered_by, "stream (100, 1) never registered");
+        assert!(
+            Instant::now() < registered_by,
+            "stream (100, 1) never registered"
+        );
         thread::sleep(Duration::from_millis(1));
     }
     assert_eq!(
