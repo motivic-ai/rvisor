@@ -15,6 +15,7 @@ pub mod ingest;
 pub mod json;
 pub mod reader;
 pub mod registry;
+pub mod spec;
 
 pub use build::{
     BUILD_INDEX_HEADER_LEN, BUILD_INDEX_MAGIC, BUILD_INDEX_VERSION, BUILD_STEP_ENTRY_LEN,
@@ -42,6 +43,10 @@ pub use registry::{
     HttpRegistryTransport, ImageRef, ImageReference, OciRegistryClient, PullOptions, PullResult,
     PullStats, RegistryAuth, RegistryHttpTransport, RegistryRequest, RegistryResponse,
     TargetPlatform, pull_oci_image,
+};
+pub use spec::{
+    IMAGE_BUILD_FLAG_NO_CACHE, IMAGE_BUILD_SPEC_HEADER_LEN, IMAGE_BUILD_SPEC_MAGIC,
+    IMAGE_BUILD_SPEC_VERSION, ImageBuildBase, ImageBuildSpec, MIN_IMAGE_BUILD_SPEC_VERSION,
 };
 
 #[cfg(test)]

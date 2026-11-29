@@ -19,6 +19,7 @@ pub mod snapshot;
 pub mod split;
 pub mod store;
 pub mod tiered;
+pub mod tls;
 
 pub use rvisor_protocol::{BlobClass, BlobId, BlobTag, Digest, HashAlgorithm};
 
@@ -42,7 +43,8 @@ pub use hash::{
 pub use key::{format_key, hex_decode_32, hex_encode, parse_key};
 pub use mock_s3::MockS3Server;
 pub use s3::{
-    HttpRequest, HttpResponse, HttpTransport, ObjectVersion, PlainHttpTransport, S3Config, S3Store,
+    HeadObjectResponse, HttpRequest, HttpResponse, HttpTransport, ListPageStats, ObjectVersion,
+    PlainHttpTransport, S3Config, S3Store,
 };
 pub use sigv4::{
     ParsedAuthorization, S3Credentials, SigV4Request, SignedHeaders, hmac_sha256, sign_request,
@@ -56,6 +58,7 @@ pub use snapshot::{
 pub use split::{BlobSlice, ExtentPacker, split_fixed};
 pub use store::{BlobMeta, BlobStore, LocalDirStore};
 pub use tiered::{MemoryStore, Tier, TieredStore};
+pub use tls::{RustlsHttpTransport, decode_pem_certificates};
 
 /// Default verification leaf size (64 KiB).
 pub const DEFAULT_LEAF_SIZE: u32 = 64 * 1024;
