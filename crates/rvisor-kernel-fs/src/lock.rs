@@ -6,7 +6,7 @@
 //! - OFD and `flock` locks belong to a [`FileDescription`] and go away with its last
 //!   reference ([`FileReleaseHook`]).
 //! - Byte ranges of one file sit in a start-sorted `Vec` ([`RangeLocks`]); see
-//!   `BENCHMARKS.md` for the comparison with a segment `BTreeMap`.
+//!   this crate's `BENCHMARKS.md` for the comparison with a segment `BTreeMap`.
 //! - Waiters park in [`WaitKind::Interruptible`] and retry after every release on
 //!   their file; nothing is held across the wait, so a signal or a stop-the-world
 //!   unwind leaves no trace.
