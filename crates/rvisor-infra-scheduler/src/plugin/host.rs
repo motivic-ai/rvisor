@@ -12,7 +12,7 @@
 //! - Parallel background shadow mode with agreement/diff metrics & traces.
 //! - Deterministic batch recording and offline replay.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
@@ -1245,36 +1245,54 @@ fn execute_single_wasm_bucket(
                 &mut mem[layout.workers_off..layout.workers_off + layout.workers_len],
             );
 
-            // Refresh per-worker host eligibility bits at `now`, AND for OnDemand batches
-            // scrub reclaimable workers so the plugin NEVER sees them in linear memory!
+            // Fast-path: when `table` is synced and no worker's lease has expired by `now`,
+            // `REGION_FLAG_HOST_ELIGIBLE` bits are already exact in the copied SoA buffer!
             let rf_base = layout.workers_off + layout.col_offsets.region_flags;
             let cpu_base = layout.workers_off + layout.col_offsets.free_cpu_millis;
             let mem_base = layout.workers_off + layout.col_offsets.free_memory_mib;
             let wid_base = layout.workers_off + layout.col_offsets.worker_id;
-            for idx in 0..w {
-                let rf_orig = table.region_flags[idx];
-                let draining = (rf_orig & crate::table::REGION_FLAG_DRAINING) != 0;
-                let reclaimable = (rf_orig & REGION_FLAG_RECLAIMABLE) != 0;
-                let host_ok =
-                    table.host_meta[idx].passes_host_liveness_and_guardrails(draining, now);
-                if scrub_reclaimable && reclaimable {
-                    // Scrub reclaimable worker entry in the linear-memory copy.
+
+            if table.needs_eligibility_rescan(now) {
+                for idx in 0..w {
+                    let rf_orig = table.region_flags[idx];
+                    let draining = (rf_orig & crate::table::REGION_FLAG_DRAINING) != 0;
+                    let reclaimable = (rf_orig & REGION_FLAG_RECLAIMABLE) != 0;
+                    let host_ok =
+                        table.host_meta[idx].passes_host_liveness_and_guardrails(draining, now);
+                    if scrub_reclaimable && reclaimable {
+                        let off4 = idx * 4;
+                        let off8 = idx * 8;
+                        let scrubbed_rf = rf_orig & !REGION_FLAG_HOST_ELIGIBLE;
+                        mem[rf_base + off4..rf_base + off4 + 4]
+                            .copy_from_slice(&scrubbed_rf.to_le_bytes());
+                        mem[cpu_base + off4..cpu_base + off4 + 4]
+                            .copy_from_slice(&0u32.to_le_bytes());
+                        mem[mem_base + off4..mem_base + off4 + 4]
+                            .copy_from_slice(&0u32.to_le_bytes());
+                        mem[wid_base + off8..wid_base + off8 + 8]
+                            .copy_from_slice(&0u64.to_le_bytes());
+                    } else if !host_ok && (rf_orig & REGION_FLAG_HOST_ELIGIBLE) != 0 {
+                        let off4 = idx * 4;
+                        let cleared = rf_orig & !REGION_FLAG_HOST_ELIGIBLE;
+                        mem[rf_base + off4..rf_base + off4 + 4]
+                            .copy_from_slice(&cleared.to_le_bytes());
+                    } else if host_ok && (rf_orig & REGION_FLAG_HOST_ELIGIBLE) == 0 {
+                        let off4 = idx * 4;
+                        let set = rf_orig | REGION_FLAG_HOST_ELIGIBLE;
+                        mem[rf_base + off4..rf_base + off4 + 4].copy_from_slice(&set.to_le_bytes());
+                    }
+                }
+            } else if scrub_reclaimable {
+                // O(reclaimable) scrub so OnDemand invocations NEVER see reclaimable workers.
+                for &idx in table.reclaimable_indices() {
                     let off4 = idx * 4;
                     let off8 = idx * 8;
-                    let scrubbed_rf = rf_orig & !REGION_FLAG_HOST_ELIGIBLE;
+                    let scrubbed_rf = table.region_flags[idx] & !REGION_FLAG_HOST_ELIGIBLE;
                     mem[rf_base + off4..rf_base + off4 + 4]
                         .copy_from_slice(&scrubbed_rf.to_le_bytes());
                     mem[cpu_base + off4..cpu_base + off4 + 4].copy_from_slice(&0u32.to_le_bytes());
                     mem[mem_base + off4..mem_base + off4 + 4].copy_from_slice(&0u32.to_le_bytes());
                     mem[wid_base + off8..wid_base + off8 + 8].copy_from_slice(&0u64.to_le_bytes());
-                } else if !host_ok && (rf_orig & REGION_FLAG_HOST_ELIGIBLE) != 0 {
-                    let off4 = idx * 4;
-                    let cleared = rf_orig & !REGION_FLAG_HOST_ELIGIBLE;
-                    mem[rf_base + off4..rf_base + off4 + 4].copy_from_slice(&cleared.to_le_bytes());
-                } else if host_ok && (rf_orig & REGION_FLAG_HOST_ELIGIBLE) == 0 {
-                    let off4 = idx * 4;
-                    let set = rf_orig | REGION_FLAG_HOST_ELIGIBLE;
-                    mem[rf_base + off4..rf_base + off4 + 4].copy_from_slice(&set.to_le_bytes());
                 }
             }
 
@@ -1376,16 +1394,13 @@ fn execute_single_wasm_bucket(
     };
 
     // 3. Authoritative host post-validation against all 6 generated built-in filter stages!
+    //    Uses a sparse capacity overlay (`O(R + B)`) instead of cloning 3 * W columns (`240 KiB` at W=20k).
     let val_start = Instant::now();
-    let mut eff_cpu: Vec<u32> = table.free_cpu_millis.clone();
-    let mut eff_mem: Vec<u32> = table.free_memory_mib.clone();
-    let mut eff_active: Vec<u32> = table.active_jobs.clone();
+    let mut overlay = SparseCapacityOverlay::with_capacity(abi_reserved.len() + b);
     for r in &abi_reserved {
         let wi = r.worker_idx as usize;
         if wi < w {
-            eff_cpu[wi] = eff_cpu[wi].saturating_sub(r.cpu_millis);
-            eff_mem[wi] = eff_mem[wi].saturating_sub(r.memory_mib);
-            eff_active[wi] = eff_active[wi].saturating_add(r.active_jobs);
+            overlay.spend(wi, r.cpu_millis, r.memory_mib, r.active_jobs);
         }
     }
 
@@ -1407,6 +1422,7 @@ fn execute_single_wasm_bucket(
                 if wi >= w || table.worker_id[wi] != out.worker_id || out.worker_id == 0 {
                     Err(FallbackReason::InvalidPluginOutput)
                 } else {
+                    let (eff_cpu, eff_mem, _) = overlay.effective(table, wi);
                     let row = table.row(wi);
                     let meta = table.host_meta[wi];
                     let ctx = StageContext {
@@ -1416,8 +1432,8 @@ fn execute_single_wasm_bucket(
                         user_va_bits: meta.user_va_bits,
                         connected: meta.connected,
                         lease_expired: now >= meta.lease_expires_at,
-                        effective_free_cpu_millis: eff_cpu[wi],
-                        effective_free_memory_mib: eff_mem[wi],
+                        effective_free_cpu_millis: eff_cpu,
+                        effective_free_memory_mib: eff_mem,
                         request: req,
                         request_tier: tier_res,
                         excluded: item.excluded_workers.contains(&row.worker_id),
@@ -1433,9 +1449,7 @@ fn execute_single_wasm_bucket(
 
         match validation_res {
             Ok(Some((wi, wid))) => {
-                eff_cpu[wi] = eff_cpu[wi].saturating_sub(req.cpu_millis);
-                eff_mem[wi] = eff_mem[wi].saturating_sub(req.memory_mib);
-                eff_active[wi] = eff_active[wi].saturating_add(1);
+                overlay.spend(wi, req.cpu_millis, req.memory_mib, 1);
                 placed_count += 1;
 
                 let affinity = AffinityTier::from_u32(p_tr.affinity_tier);
@@ -1474,7 +1488,7 @@ fn execute_single_wasm_bucket(
                     fallback_reason: FallbackReason::None,
                 });
                 if cfg.trace_enabled {
-                    let sr = count_builtin_rejections(table, &eff_cpu, &eff_mem, item, now);
+                    let sr = count_builtin_rejections(table, &overlay, item, now);
                     req_traces.push(RequestDecisionTrace {
                         request_index: i as u32,
                         job_id: item.job_id,
@@ -1492,9 +1506,7 @@ fn execute_single_wasm_bucket(
                 fallback_count += 1;
                 let (dec, tr) = place_single_native(
                     table,
-                    &mut eff_cpu,
-                    &mut eff_mem,
-                    &mut eff_active,
+                    &mut overlay,
                     item,
                     i as u32,
                     seed,
@@ -1601,6 +1613,46 @@ pub fn place_batch_native(
     )
 }
 
+/// Sparse O(R + B) per-batch capacity overlay avoiding cloning `3 * W` columns
+/// (`240 KiB` at `W = 20,000`) on every placement batch.
+struct SparseCapacityOverlay {
+    deltas: HashMap<usize, (u32, u32, u32)>,
+}
+
+impl SparseCapacityOverlay {
+    fn with_capacity(cap: usize) -> Self {
+        Self {
+            deltas: HashMap::with_capacity(cap),
+        }
+    }
+
+    #[inline]
+    fn spend(&mut self, wi: usize, cpu: u32, mem: u32, jobs: u32) {
+        let entry = self.deltas.entry(wi).or_insert((0, 0, 0));
+        entry.0 = entry.0.saturating_add(cpu);
+        entry.1 = entry.1.saturating_add(mem);
+        entry.2 = entry.2.saturating_add(jobs);
+    }
+
+    #[inline]
+    fn effective(&self, table: &WorkerTable, wi: usize) -> (u32, u32, u32) {
+        let base_cpu = table.free_cpu_millis[wi];
+        let base_mem = table.free_memory_mib[wi];
+        let base_active = table.active_jobs[wi];
+        if self.deltas.is_empty() {
+            return (base_cpu, base_mem, base_active);
+        }
+        match self.deltas.get(&wi) {
+            Some(&(sc, sm, sj)) => (
+                base_cpu.saturating_sub(sc),
+                base_mem.saturating_sub(sm),
+                base_active.saturating_add(sj),
+            ),
+            None => (base_cpu, base_mem, base_active),
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn place_batch_native_with_extra(
     table: &WorkerTable,
@@ -1626,21 +1678,16 @@ fn place_batch_native_with_extra(
     let w = table.len();
     let b = requests.len();
 
-    let mut eff_cpu: Vec<u32> = table.free_cpu_millis.clone();
-    let mut eff_mem: Vec<u32> = table.free_memory_mib.clone();
-    let mut eff_active: Vec<u32> = table.active_jobs.clone();
+    let mut overlay =
+        SparseCapacityOverlay::with_capacity(reservations.total_count() + extra_reserved.len() + b);
     for (wid, totals) in reservations.iter_nonzero_totals() {
         if let Some(wi) = table.index_of(wid) {
-            eff_cpu[wi] = eff_cpu[wi].saturating_sub(totals.cpu_millis);
-            eff_mem[wi] = eff_mem[wi].saturating_sub(totals.memory_mib);
-            eff_active[wi] = eff_active[wi].saturating_add(totals.active_jobs);
+            overlay.spend(wi, totals.cpu_millis, totals.memory_mib, totals.active_jobs);
         }
     }
     for &(wi, cpu, mem, jobs) in extra_reserved {
         if wi < w {
-            eff_cpu[wi] = eff_cpu[wi].saturating_sub(cpu);
-            eff_mem[wi] = eff_mem[wi].saturating_sub(mem);
-            eff_active[wi] = eff_active[wi].saturating_add(jobs);
+            overlay.spend(wi, cpu, mem, jobs);
         }
     }
 
@@ -1659,9 +1706,7 @@ fn place_batch_native_with_extra(
         let (dec, tr) = if use_sample {
             place_single_native_sampled(
                 table,
-                &mut eff_cpu,
-                &mut eff_mem,
-                &mut eff_active,
+                &mut overlay,
                 item,
                 req_idx as u32,
                 seed,
@@ -1674,9 +1719,7 @@ fn place_batch_native_with_extra(
         } else {
             place_single_native(
                 table,
-                &mut eff_cpu,
-                &mut eff_mem,
-                &mut eff_active,
+                &mut overlay,
                 item,
                 req_idx as u32,
                 seed,
@@ -1724,9 +1767,7 @@ fn place_batch_native_with_extra(
 #[allow(clippy::too_many_arguments)]
 fn place_single_native(
     table: &WorkerTable,
-    eff_cpu: &mut [u32],
-    eff_mem: &mut [u32],
-    eff_active: &mut [u32],
+    overlay: &mut SparseCapacityOverlay,
     item: &BatchPlacementRequest,
     req_idx: u32,
     seed: u64,
@@ -1749,6 +1790,7 @@ fn place_single_native(
     let mut best: Option<(usize, WorkerId, AffinityTier, i64)> = None;
 
     for wi in 0..w {
+        let (eff_cpu, eff_mem, eff_active) = overlay.effective(table, wi);
         let row = table.row(wi);
         let meta = table.host_meta[wi];
         let ctx = StageContext {
@@ -1758,8 +1800,8 @@ fn place_single_native(
             user_va_bits: meta.user_va_bits,
             connected: meta.connected,
             lease_expired: now >= meta.lease_expires_at,
-            effective_free_cpu_millis: eff_cpu[wi],
-            effective_free_memory_mib: eff_mem[wi],
+            effective_free_cpu_millis: eff_cpu,
+            effective_free_memory_mib: eff_mem,
             request: req,
             request_tier: tier_res,
             excluded: item.excluded_workers.contains(&row.worker_id),
@@ -1784,11 +1826,11 @@ fn place_single_native(
             affinity,
             tier,
             row.is_reclaimable(),
-            eff_cpu[wi],
+            eff_cpu,
             row.total_cpu_millis,
-            eff_mem[wi],
+            eff_mem,
             row.total_memory_mib,
-            eff_active[wi],
+            eff_active,
             req.cpu_millis,
             req.memory_mib,
             row.worker_id,
@@ -1807,9 +1849,7 @@ fn place_single_native(
     }
 
     finalize_single_native(
-        eff_cpu,
-        eff_mem,
-        eff_active,
+        overlay,
         item,
         req_idx,
         w as u32,
@@ -1822,9 +1862,7 @@ fn place_single_native(
 #[allow(clippy::too_many_arguments)]
 fn place_single_native_sampled(
     table: &WorkerTable,
-    eff_cpu: &mut [u32],
-    eff_mem: &mut [u32],
-    eff_active: &mut [u32],
+    overlay: &mut SparseCapacityOverlay,
     item: &BatchPlacementRequest,
     req_idx: u32,
     seed: u64,
@@ -1868,6 +1906,7 @@ fn place_single_native_sampled(
             (x.wrapping_mul(0x2545_F491_4F6C_DD1D) % (w as u64)) as usize
         };
 
+        let (eff_cpu, eff_mem, eff_active) = overlay.effective(table, wi);
         let row = table.row(wi);
         let meta = table.host_meta[wi];
         let ctx = StageContext {
@@ -1877,8 +1916,8 @@ fn place_single_native_sampled(
             user_va_bits: meta.user_va_bits,
             connected: meta.connected,
             lease_expired: now >= meta.lease_expires_at,
-            effective_free_cpu_millis: eff_cpu[wi],
-            effective_free_memory_mib: eff_mem[wi],
+            effective_free_cpu_millis: eff_cpu,
+            effective_free_memory_mib: eff_mem,
             request: req,
             request_tier: tier_res,
             excluded: item.excluded_workers.contains(&row.worker_id),
@@ -1903,11 +1942,11 @@ fn place_single_native_sampled(
             affinity,
             tier,
             row.is_reclaimable(),
-            eff_cpu[wi],
+            eff_cpu,
             row.total_cpu_millis,
-            eff_mem[wi],
+            eff_mem,
             row.total_memory_mib,
-            eff_active[wi],
+            eff_active,
             req.cpu_millis,
             req.memory_mib,
             row.worker_id,
@@ -1926,9 +1965,7 @@ fn place_single_native_sampled(
     }
 
     finalize_single_native(
-        eff_cpu,
-        eff_mem,
-        eff_active,
+        overlay,
         item,
         req_idx,
         total_iters as u32,
@@ -1940,9 +1977,7 @@ fn place_single_native_sampled(
 
 #[allow(clippy::too_many_arguments)]
 fn finalize_single_native(
-    eff_cpu: &mut [u32],
-    eff_mem: &mut [u32],
-    eff_active: &mut [u32],
+    overlay: &mut SparseCapacityOverlay,
     item: &BatchPlacementRequest,
     req_idx: u32,
     candidates_evaluated: u32,
@@ -1951,9 +1986,7 @@ fn finalize_single_native(
     fallback_reason: FallbackReason,
 ) -> (PlacementDecision, RequestDecisionTrace) {
     let (chosen_worker_id, affinity_tier, score) = if let Some((wi, wid, aff, sc)) = best {
-        eff_cpu[wi] = eff_cpu[wi].saturating_sub(item.request.cpu_millis);
-        eff_mem[wi] = eff_mem[wi].saturating_sub(item.request.memory_mib);
-        eff_active[wi] = eff_active[wi].saturating_add(1);
+        overlay.spend(wi, item.request.cpu_millis, item.request.memory_mib, 1);
         (Some(wid), aff, sc)
     } else {
         (None, AffinityTier::None, -1)
@@ -1981,14 +2014,14 @@ fn finalize_single_native(
 
 fn count_builtin_rejections(
     table: &WorkerTable,
-    eff_cpu: &[u32],
-    eff_mem: &[u32],
+    overlay: &SparseCapacityOverlay,
     item: &BatchPlacementRequest,
     now: Instant,
 ) -> StageRejectionCounts {
     let mut counts = StageRejectionCounts::default();
     let tier_res = item.request.flags.tier().map_err(|_| ());
     for wi in 0..table.len() {
+        let (eff_cpu, eff_mem, _) = overlay.effective(table, wi);
         let row = table.row(wi);
         let meta = table.host_meta[wi];
         let ctx = StageContext {
@@ -1998,8 +2031,8 @@ fn count_builtin_rejections(
             user_va_bits: meta.user_va_bits,
             connected: meta.connected,
             lease_expired: now >= meta.lease_expires_at,
-            effective_free_cpu_millis: eff_cpu[wi],
-            effective_free_memory_mib: eff_mem[wi],
+            effective_free_cpu_millis: eff_cpu,
+            effective_free_memory_mib: eff_mem,
             request: &item.request,
             request_tier: tier_res,
             excluded: item.excluded_workers.contains(&row.worker_id),

@@ -318,6 +318,10 @@ pub struct WorkerTable {
     soa_bytes: Vec<u8>,
     soa_dirty: bool,
     mutable_dirty: bool,
+    // Earliest active lease expiration among host-eligible workers (O(1) fast-path check).
+    earliest_eligible_lease_expiry: Option<Instant>,
+    // Dense indices of reclaimable workers (for fast O(reclaimable) OnDemand scrubbing).
+    reclaimable_indices: Vec<usize>,
 }
 
 impl WorkerTable {
@@ -348,6 +352,8 @@ impl WorkerTable {
             soa_bytes: Vec::with_capacity(cap * WORKER_SOA_STRIDE_BYTES),
             soa_dirty: false,
             mutable_dirty: false,
+            earliest_eligible_lease_expiry: None,
+            reclaimable_indices: Vec::new(),
         }
     }
 
@@ -579,13 +585,34 @@ impl WorkerTable {
         true
     }
 
+    /// Returns `true` if any currently eligible worker's monotonic lease may have expired
+    /// by `now` (or if the SoA cache has not yet been synchronized).
+    #[inline]
+    pub fn needs_eligibility_rescan(&self, now: Instant) -> bool {
+        self.soa_dirty
+            || self
+                .earliest_eligible_lease_expiry
+                .is_some_and(|exp| now >= exp)
+    }
+
+    /// Dense column indices of workers with `reclaimable != 0` (synchronized by [`Self::sync_soa_bytes`]).
+    #[inline]
+    pub fn reclaimable_indices(&self) -> &[usize] {
+        &self.reclaimable_indices
+    }
+
     /// Recompute `REGION_FLAG_HOST_ELIGIBLE` for every worker at `now` and update
     /// the packed SoA buffer if any bit changed.
     pub fn refresh_host_eligibility(&mut self, now: Instant) {
         let mut changed = false;
+        let mut earliest: Option<Instant> = None;
         for idx in 0..self.len() {
             let draining = (self.region_flags[idx] & REGION_FLAG_DRAINING) != 0;
             let eligible = self.host_meta[idx].passes_host_liveness_and_guardrails(draining, now);
+            if eligible {
+                let exp = self.host_meta[idx].lease_expires_at;
+                earliest = Some(earliest.map_or(exp, |cur| cur.min(exp)));
+            }
             let old = self.region_flags[idx];
             let new = if eligible {
                 old | REGION_FLAG_HOST_ELIGIBLE
@@ -597,6 +624,7 @@ impl WorkerTable {
                 changed = true;
             }
         }
+        self.earliest_eligible_lease_expiry = earliest;
         if changed {
             self.soa_dirty = true;
         }
@@ -645,6 +673,21 @@ impl WorkerTable {
                 &mut self.soa_bytes[off.last_telemetry_ms..],
                 &self.last_telemetry_ms,
             );
+
+            self.reclaimable_indices.clear();
+            let mut earliest: Option<Instant> = None;
+            for idx in 0..w {
+                let rf = self.region_flags[idx];
+                if (rf & REGION_FLAG_RECLAIMABLE) != 0 {
+                    self.reclaimable_indices.push(idx);
+                }
+                if (rf & REGION_FLAG_HOST_ELIGIBLE) != 0 {
+                    let exp = self.host_meta[idx].lease_expires_at;
+                    earliest = Some(earliest.map_or(exp, |cur| cur.min(exp)));
+                }
+            }
+            self.earliest_eligible_lease_expiry = earliest;
+
             self.soa_dirty = false;
             self.mutable_dirty = false;
         } else if self.mutable_dirty {
