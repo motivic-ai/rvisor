@@ -392,7 +392,8 @@ fn select_sigframe_addr(
     } else {
         None
     };
-    let already_on_alt = alt_end.is_some_and(|end| cur_sp >= altstack.sp && cur_sp <= end);
+    // Linux `on_sig_stack()` for a descending stack: `(ss_sp, ss_sp + ss_size]`.
+    let already_on_alt = alt_end.is_some_and(|end| cur_sp > altstack.sp && cur_sp <= end);
     let use_altstack = (action_flags & SA_ONSTACK) != 0 && alt_enabled;
 
     if use_altstack {
@@ -765,10 +766,26 @@ mod tests {
         assert!(built.layout.on_altstack);
         assert_eq!(built.layout.frame_addr, 0x2000_0000);
 
-        // Nested signal while already at bottom of exact-size altstack -> AltStackTooSmall.
+        // At sp == ss_sp the task is not on the altstack (Linux `on_sig_stack()`), so a
+        // nested SA_ONSTACK signal starts again from the top, as Linux does.
+        assert_eq!(built.handler_regs.pt.sp, exact_alt.sp);
+        let nested = build_rt_sigframe(
+            &built.handler_regs,
+            &FpState::default(),
+            &siginfo,
+            &action,
+            SigSet::EMPTY,
+            exact_alt,
+        )
+        .expect("sp == ss_sp is off the altstack");
+        assert_eq!(nested.layout.frame_addr, 0x2000_0000);
+
+        // One byte above ss_sp is on the altstack, and a nested frame cannot fit.
+        let mut just_above = built.handler_regs;
+        just_above.pt.sp = exact_alt.sp + 16;
         assert_eq!(
             build_rt_sigframe(
-                &built.handler_regs,
+                &just_above,
                 &FpState::default(),
                 &siginfo,
                 &action,

@@ -592,7 +592,7 @@ like moments when the host kept the endpoint vCPUs awake, and they do not change
 - No arm64 run and no bare-metal run. The per-wakeup cost (`~30-35 us` of switch CPU per wakeup
   here) is this nested-virtualised host's and will differ on bare metal.
 - The endpoints are bare ring handles, not `WardenShmNicPump` + `NetStack`. The guest-level
-  effect is in `crates/rvisor-infra-edge/BENCHMARKS.md` (section 11).
+  effect is in `crates/rvisor-infra-edge/BENCHMARKS.md` (section 12).
 
 ### Raw Output
 

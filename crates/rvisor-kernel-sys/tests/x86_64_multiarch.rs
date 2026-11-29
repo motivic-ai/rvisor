@@ -653,6 +653,7 @@ fn x86_64_and_g1_adjacent_syscalls_dispatch_and_semantics() {
             fd_table: None,
             fs_ctx: None,
             net: None,
+            kernel: None,
         };
         assert_eq!(
             dispatch_syscall_x86_64(

@@ -1828,6 +1828,7 @@ fn run_4layer_live_guest<P: Platform + 'static>(platform: Arc<P>, platform_label
         fd_table: Some(&fds),
         fs_ctx: Some(fs_ctx),
         net: Some(&guest_net),
+        kernel: None,
     };
 
     let outcome = run_task_loop_with_services(
@@ -2066,6 +2067,7 @@ fn run_loopback_live_guest<P: Platform + 'static>(platform: Arc<P>, platform_lab
         fd_table: Some(&fds),
         fs_ctx: Some(fs_ctx),
         net: Some(&guest_net),
+        kernel: None,
     };
 
     let outcome = run_task_loop_with_services(
