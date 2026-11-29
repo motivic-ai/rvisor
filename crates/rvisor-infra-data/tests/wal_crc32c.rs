@@ -2,7 +2,8 @@
 
 //! The WAL record checksum is CRC32C whichever code computes it: a file framed here with a
 //! bit-at-a-time CRC32C replays through `LocalWalDataLog`, and a file `LocalWalDataLog` wrote
-//! verifies under the same bit-at-a-time function.
+//! verifies under the same bit-at-a-time function. With `crc-bench`, a WAL written under one
+//! `RVISOR_DATA_CRC32C` implementation replays under the other, each in its own child process.
 
 use std::fs;
 use std::path::PathBuf;
@@ -139,4 +140,70 @@ fn wal_written_by_the_log_verifies_under_bitwise_crc32c() {
         rest = tail;
     }
     assert!(rest.is_empty());
+}
+
+#[cfg(feature = "crc-bench")]
+mod across_implementations {
+    use super::*;
+    use std::path::Path;
+    use std::process::Command;
+
+    use rvisor_infra_data::util::crc32c_impl;
+
+    const DIR_VAR: &str = "RVISOR_DATA_CRC32C_TEST_DIR";
+
+    fn run_child(test: &str, crc_impl: &str, dir: &Path) {
+        let status = Command::new(std::env::current_exe().expect("current exe"))
+            .args([test, "--exact", "--include-ignored", "--test-threads=1"])
+            .env("RVISOR_DATA_CRC32C", crc_impl)
+            .env(DIR_VAR, dir)
+            .status()
+            .expect("run child");
+        assert!(status.success(), "{test} under {crc_impl}: {status}");
+        let marker = dir.join(format!("{test}.done"));
+        assert!(marker.is_file(), "{test} did not run under {crc_impl}");
+        fs::remove_file(marker).expect("remove marker");
+    }
+
+    fn child_dir() -> Option<PathBuf> {
+        let dir = PathBuf::from(std::env::var_os(DIR_VAR)?);
+        let want = std::env::var("RVISOR_DATA_CRC32C").expect("implementation");
+        assert_eq!(crc32c_impl(), want);
+        Some(dir)
+    }
+
+    #[test]
+    #[ignore = "child of wal_written_under_one_implementation_replays_under_the_other"]
+    fn child_write() {
+        let Some(dir) = child_dir() else { return };
+        let log = LocalWalDataLog::open(&dir, DurabilityMode::WalBuffered).expect("open wal");
+        for payload in payloads() {
+            log.append(&payload).expect("append");
+        }
+        drop(log);
+        fs::write(dir.join("across_implementations::child_write.done"), b"").expect("marker");
+    }
+
+    #[test]
+    #[ignore = "child of wal_written_under_one_implementation_replays_under_the_other"]
+    fn child_replay() {
+        let Some(dir) = child_dir() else { return };
+        let log = LocalWalDataLog::open(&dir, DurabilityMode::WalBuffered).expect("open wal");
+        let entries = log.replay_from(1).expect("replay");
+        let replayed: Vec<Vec<u8>> = entries.into_iter().map(|e| e.payload).collect();
+        assert_eq!(replayed, payloads());
+        fs::write(dir.join("across_implementations::child_replay.done"), b"").expect("marker");
+    }
+
+    #[test]
+    fn wal_written_under_one_implementation_replays_under_the_other() {
+        for (writer, reader) in [
+            ("slice-by-16", "crc32c-crate"),
+            ("crc32c-crate", "slice-by-16"),
+        ] {
+            let dir = TempDir::new();
+            run_child("across_implementations::child_write", writer, &dir.0);
+            run_child("across_implementations::child_replay", reader, &dir.0);
+        }
+    }
 }

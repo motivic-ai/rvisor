@@ -92,6 +92,13 @@ jobs:
         timeout-minutes: 10
         run: cargo test ${{ steps.plan.outputs.tests }}
 
+      - name: Lint and test rvisor-infra-data with its off-by-default crc-bench feature
+        if: steps.plan.outputs.tests == '--workspace' || contains(steps.plan.outputs.tests, '-p rvisor-infra-data')
+        timeout-minutes: 10
+        run: |
+          cargo clippy -p rvisor-infra-data --features crc-bench --all-targets -- -D warnings
+          cargo test -p rvisor-infra-data --features crc-bench --lib --test wal_crc32c
+
       - name: Run join scoreboard
         if: steps.plan.outputs.stack != 'false'
         run: cargo xtask bench join

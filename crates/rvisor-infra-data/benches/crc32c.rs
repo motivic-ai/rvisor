@@ -1,24 +1,21 @@
 #![forbid(unsafe_code)]
 
-//! CRC32C on the WAL path: the crate's slice-by-16 tables against the CRC32C instructions of the
-//! CPU, and how much of a buffered `RingAppend` batch the checksum is.
+//! CRC32C on the WAL path: the crate's slice-by-16 tables against the `crc32c` crate (the CPU's
+//! CRC32C instructions after run-time detection), in isolation and end to end.
 //!
 //! ```sh
-//! cargo bench -p rvisor-infra-data --bench crc32c
+//! cargo bench -p rvisor-infra-data --features crc-bench --bench crc32c
 //! ```
 //!
-//! Part 1 times both functions on the same buffers in alternating windows. The instructions are
-//! reached through the `crc32c` crate: no safe code can call them (see `BENCHMARKS.md`).
+//! Part 1 times both functions on the same buffers in alternating windows. No safe code can call
+//! the instructions itself (see `BENCHMARKS.md`).
 //!
-//! Part 2 starts the `rvisor-infra-data` binary with `--durability buffered` and appends
-//! `4 KiB, B=1024` batches with `durable=true`, the shape of the comparator's
-//! `RingAppend 4 KiB B=1024 WAL buf` row, and reports the server's on-CPU time per batch from
-//! `/proc/<pid>/task/*/schedstat` (Linux only; `n/a` elsewhere). Other builds of the server can be measured in the same
-//! run, trials alternating, by naming them after `--`:
-//!
-//! ```sh
-//! cargo bench -p rvisor-infra-data --bench crc32c -- stub=/path/to/other/rvisor-infra-data
-//! ```
+//! Part 2 starts the `rvisor-infra-data` binary of this build with `--durability buffered`, once
+//! per implementation per trial (order rotated), choosing the WAL checksum through
+//! `RVISOR_DATA_CRC32C`, and appends `B=1024` batches with `durable=true`: the comparator's
+//! `RingAppend 4 KiB B=1024 WAL buf` row, and the same at 1 KiB and 64 B. It reports msgs/s,
+//! batch p50 and the server's on-CPU time per batch from `/proc/<pid>/task/*/schedstat` (Linux
+//! only; `n/a` elsewhere). State lives under `TMPDIR`.
 
 use std::env;
 use std::fs;
@@ -30,17 +27,19 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use rvisor_infra_data::util::crc32c_update;
+use rvisor_infra_data::util::crc32c_slice16;
 use rvisor_infra_data::{CreateOrOpenReq, DataClient, ObjectKind};
 
 const SIZES: [usize; 5] = [64, 1 << 10, 4 << 10, 64 << 10, 4 << 20];
 const WINDOW: Duration = Duration::from_millis(100);
 const WINDOWS: usize = 5;
 
-const PAYLOAD: usize = 4096;
+const IMPLS: [&str; 2] = ["slice-by-16", "crc32c-crate"];
+const PAYLOADS: [usize; 3] = [4096, 1024, 64];
 const BATCH: usize = 1024;
+const BYTES_PER_TRIAL: usize = 256 << 20;
+const MIN_WAVES: usize = 64;
 const WARMUP_WAVES: usize = 2;
-const WAVES: usize = 64;
 const TRIALS: usize = 3;
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(15);
 const SOCKET_TIMEOUT: Duration = Duration::from_secs(30);
@@ -90,11 +89,11 @@ fn micro() {
     );
     for len in SIZES {
         let data = &buf[..len];
-        assert_eq!(crc32c_update(7, data), crc32c::crc32c_append(7, data));
+        assert_eq!(crc32c_slice16(7, data), crc32c::crc32c_append(7, data));
         let mut soft = Vec::with_capacity(WINDOWS);
         let mut hard = Vec::with_capacity(WINDOWS);
         for _ in 0..WINDOWS {
-            soft.push(gb_per_s(crc32c_update, data));
+            soft.push(gb_per_s(crc32c_slice16, data));
             hard.push(gb_per_s(crc32c::crc32c_append, data));
         }
         let (soft, hard) = (median(soft), median(hard));
@@ -145,12 +144,13 @@ struct Server {
 }
 
 impl Server {
-    fn spawn(bin: &Path) -> Self {
+    fn spawn(bin: &Path, crc_impl: &str) -> Self {
         let tmp = TempDir::new();
         let addr_file = tmp.0.join("addr.txt");
         let state_dir = tmp.0.join("state");
         fs::create_dir_all(&state_dir).expect("create state dir");
         let child = Command::new(bin)
+            .env("RVISOR_DATA_CRC32C", crc_impl)
             .args(["--listen", "127.0.0.1:0", "--durability", "buffered"])
             .arg("--addr-file")
             .arg(&addr_file)
@@ -199,8 +199,8 @@ fn cpu_ns(pid: u32) -> Option<u64> {
     Some(sum)
 }
 
-fn append_trial(bin: &Path, items: &[Vec<u8>]) -> (f64, f64, Option<f64>) {
-    let server = Server::spawn(bin);
+fn append_trial(crc_impl: &str, items: &[Vec<u8>], waves: usize) -> (f64, f64, Option<f64>) {
+    let server = Server::spawn(Path::new(env!("CARGO_BIN_EXE_rvisor-infra-data")), crc_impl);
     let mut client = DataClient::connect_tcp(server.addr).expect("connect");
     client
         .set_timeouts(Some(SOCKET_TIMEOUT), Some(SOCKET_TIMEOUT))
@@ -215,83 +215,86 @@ fn append_trial(bin: &Path, items: &[Vec<u8>]) -> (f64, f64, Option<f64>) {
             .ring_append_batch(ring, items, true)
             .expect("warmup append");
     }
-    let mut waves_us = Vec::with_capacity(WAVES);
+    let mut waves_us = Vec::with_capacity(waves);
     let pid = server.child.id();
     let cpu0 = cpu_ns(pid);
     let t0 = Instant::now();
-    for _ in 0..WAVES {
+    for _ in 0..waves {
         let tw = Instant::now();
         client.ring_append_batch(ring, items, true).expect("append");
         waves_us.push(tw.elapsed().as_secs_f64() * 1e6);
     }
-    let rate = (WAVES * BATCH) as f64 / t0.elapsed().as_secs_f64();
+    let rate = (waves * BATCH) as f64 / t0.elapsed().as_secs_f64();
     let cpu_us = cpu0
         .zip(cpu_ns(pid))
-        .map(|(a, b)| (b - a) as f64 / WAVES as f64 / 1e3);
+        .map(|(a, b)| (b - a) as f64 / waves as f64 / 1e3);
     (rate, median(waves_us), cpu_us)
 }
 
-fn wal_row() {
-    let mut builds = vec![(
-        "this build".to_string(),
-        PathBuf::from(env!("CARGO_BIN_EXE_rvisor-infra-data")),
-    )];
-    for arg in env::args().skip(1) {
-        if let Some((label, path)) = arg.split_once('=') {
-            builds.push((label.to_string(), PathBuf::from(path)));
-        }
+fn span(v: &mut [f64], digits: usize) -> String {
+    v.sort_by(f64::total_cmp);
+    match (v.first(), v.last()) {
+        (Some(lo), Some(hi)) => format!("{lo:.digits$}-{hi:.digits$}"),
+        _ => "n/a".to_string(),
     }
-    let items: Vec<Vec<u8>> = (0..BATCH).map(|i| vec![i as u8; PAYLOAD]).collect();
+}
+
+fn wal_row(payload: usize) {
+    let items: Vec<Vec<u8>> = (0..BATCH).map(|i| vec![i as u8; payload]).collect();
+    let waves = MIN_WAVES.max(BYTES_PER_TRIAL / (BATCH * payload));
     println!(
-        "--- RingAppend {PAYLOAD} B, B={BATCH}, durable=true, WAL buffered, 1 client over TCP \
-         loopback, {WAVES} waves after {WARMUP_WAVES} warm-up, {TRIALS} trials ---"
+        "--- RingAppend {payload} B, B={BATCH}, durable=true, WAL buffered, 1 client over TCP \
+         loopback, {waves} waves after {WARMUP_WAVES} warm-up, {TRIALS} trials ---"
     );
-    let mut rates = vec![Vec::with_capacity(TRIALS); builds.len()];
-    let mut p50s = vec![Vec::with_capacity(TRIALS); builds.len()];
-    let mut cpus = vec![Vec::with_capacity(TRIALS); builds.len()];
+    let mut rates = [const { Vec::new() }; IMPLS.len()];
+    let mut p50s = [const { Vec::new() }; IMPLS.len()];
+    let mut cpus = [const { Vec::new() }; IMPLS.len()];
     for trial in 0..TRIALS {
-        for k in 0..builds.len() {
-            let i = (trial + k) % builds.len();
-            let (label, bin) = &builds[i];
-            let (rate, p50_us, cpu_us) = append_trial(bin, &items);
+        for k in 0..IMPLS.len() {
+            let i = (trial + k) % IMPLS.len();
+            let (rate, p50_us, cpu_us) = append_trial(IMPLS[i], &items, waves);
             let cpu = cpu_us.map_or("n/a".to_string(), |us| format!("{us:.1} us"));
             println!(
-                "trial {}  {label:<12} {rate:>9.0} msgs/s  batch p50 {p50_us:>7.1} us  \
+                "trial {}  {:<12} {rate:>9.0} msgs/s  batch p50 {p50_us:>8.1} us  \
                  server cpu/batch {cpu}",
-                trial + 1
+                trial + 1,
+                IMPLS[i]
             );
             rates[i].push(rate);
             p50s[i].push(p50_us);
             cpus[i].extend(cpu_us);
         }
     }
-    let span = |v: &mut Vec<f64>, digits: usize| {
-        v.sort_by(f64::total_cmp);
-        match (v.first(), v.last()) {
-            (Some(lo), Some(hi)) => format!("{lo:.digits$}-{hi:.digits$}"),
-            _ => "n/a".to_string(),
-        }
-    };
-    for (i, (label, _)) in builds.iter().enumerate() {
+    for (i, name) in IMPLS.iter().enumerate() {
         println!(
-            "{label:<12} {} msgs/s  batch p50 {} us  server cpu/batch {} us (min-max of {TRIALS})",
+            "{name:<12} {} msgs/s  batch p50 {} us  server cpu/batch {} us (min-max of {TRIALS})",
             span(&mut rates[i], 0),
             span(&mut p50s[i], 1),
             span(&mut cpus[i], 1)
         );
     }
-
-    let record = random_bytes(BATCH * PAYLOAD);
-    let us = |gb_per_s: f64| record.len() as f64 / gb_per_s / 1e3;
+    let us = |f: fn(u32, &[u8]) -> u32| {
+        let mut passes = 0u32;
+        let t0 = Instant::now();
+        while t0.elapsed() < WINDOW {
+            let crc = items.iter().fold(0, |crc, item| f(crc, black_box(item)));
+            black_box(crc);
+            passes += 1;
+        }
+        t0.elapsed().as_secs_f64() * 1e6 / f64::from(passes)
+    };
     println!(
-        "checksum of one {} MiB batch: slice-by-16 {:.1} us, crc32c crate {:.1} us",
-        record.len() >> 20,
-        us(gb_per_s(crc32c_update, &record)),
-        us(gb_per_s(crc32c::crc32c_append, &record))
+        "checksum of one batch's items, one call per item, mean over {} ms: slice-by-16 {:.1} us, \
+         crc32c crate {:.1} us",
+        WINDOW.as_millis(),
+        us(crc32c_slice16),
+        us(crc32c::crc32c_append)
     );
 }
 
 fn main() {
     micro();
-    wal_row();
+    for payload in PAYLOADS {
+        wal_row(payload);
+    }
 }
