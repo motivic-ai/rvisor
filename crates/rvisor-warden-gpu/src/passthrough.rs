@@ -189,6 +189,8 @@ pub enum PassthroughError {
     BrokerErrno { op: &'static str, errno: i32 },
     /// Operation is forbidden while attached to the broker in [`BrokerRole::Standby`].
     StandbyRoleViolation(&'static str),
+    /// Warden connection was demoted or is no longer the active broker attachment.
+    BrokerNotActive(&'static str),
     /// Lease-deadline fence fired; wait aborted immediately without hanging.
     Fenced,
     /// Quiesced wait for in-flight ioctls timed out.
@@ -230,6 +232,12 @@ impl fmt::Display for PassthroughError {
             }
             Self::StandbyRoleViolation(op) => {
                 write!(f, "operation `{op}` forbidden while attached as standby")
+            }
+            Self::BrokerNotActive(op) => {
+                write!(
+                    f,
+                    "operation `{op}` rejected because warden is no longer active"
+                )
             }
             Self::Fenced => write!(f, "passthrough device fenced by lease deadline"),
             Self::DrainTimedOut { remaining } => {
@@ -309,6 +317,86 @@ pub trait BrokerTransport: Send + Sync {
 
     /// Capacity in bytes of the broker's shared parameter arena.
     fn arena_capacity(&self) -> usize;
+
+    /// Issue an ioctl whose `primary` struct embeds a 64-bit user pointer at
+    /// `ptr_field_offset` pointing to `nested`.
+    ///
+    /// Stages `[primary | aligned_nested]` contiguously in the broker's
+    /// fixed-address arena, writes the exact broker-space VA of `nested` (or
+    /// `0` when `nested` is empty) into the pointer field, executes the ioctl,
+    /// copies back `primary` and `nested` only when `ret >= 0`, and restores
+    /// `primary`'s original pointer field so broker VAs never escape.
+    fn ioctl_with_nested_arena(
+        &self,
+        fd: BrokerFdId,
+        request: u64,
+        primary: &mut [u8],
+        ptr_field_offset: usize,
+        nested: &mut [u8],
+    ) -> Result<i32, PassthroughError> {
+        let ptr_end = ptr_field_offset.checked_add(8).ok_or_else(|| {
+            PassthroughError::InvalidArgument("nested pointer field offset overflow".into())
+        })?;
+        if ptr_end > primary.len() {
+            return Err(PassthroughError::InvalidArgument(format!(
+                "nested pointer field [{ptr_field_offset}..{ptr_end}) out of bounds for primary len {}",
+                primary.len()
+            )));
+        }
+        let mut orig_ptr = [0u8; 8];
+        orig_ptr.copy_from_slice(&primary[ptr_field_offset..ptr_end]);
+
+        let effective_cap = MAX_IOCTL_PARAM_BYTES.min(self.arena_capacity());
+        let (nested_rel_offset, total_len) = if nested.is_empty() {
+            (0usize, primary.len())
+        } else {
+            let rel = primary.len().checked_next_multiple_of(64).ok_or(
+                PassthroughError::ParamTooLarge {
+                    len: primary.len(),
+                    max: effective_cap,
+                },
+            )?;
+            let total = rel
+                .checked_add(nested.len())
+                .ok_or(PassthroughError::ParamTooLarge {
+                    len: usize::MAX,
+                    max: effective_cap,
+                })?;
+            (rel, total)
+        };
+        if total_len > effective_cap {
+            return Err(PassthroughError::ParamTooLarge {
+                len: total_len,
+                max: effective_cap,
+            });
+        }
+
+        let mut combined = vec![0u8; total_len];
+        combined[..primary.len()].copy_from_slice(primary);
+        let nested_va = if nested.is_empty() {
+            0u64
+        } else {
+            combined[nested_rel_offset..nested_rel_offset + nested.len()].copy_from_slice(nested);
+            self.arena_base()
+                .checked_add(nested_rel_offset as u64)
+                .ok_or_else(|| {
+                    PassthroughError::InvalidArgument("nested arena VA overflow".into())
+                })?
+        };
+        combined[ptr_field_offset..ptr_end].copy_from_slice(&nested_va.to_le_bytes());
+
+        let ret = self.ioctl(fd, request, 0, &mut combined)?;
+        if ret >= 0 {
+            primary.copy_from_slice(&combined[..primary.len()]);
+            primary[ptr_field_offset..ptr_end].copy_from_slice(&orig_ptr);
+            if !nested.is_empty() {
+                nested.copy_from_slice(
+                    &combined[nested_rel_offset..nested_rel_offset + nested.len()],
+                );
+            }
+        }
+        Ok(ret)
+    }
 }
 
 /// Hook invoked by [`PassthroughDevice::dispatch_ioctl`] to check allowlists,

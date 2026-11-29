@@ -20,5 +20,9 @@ ring = { workspace = true }
 workspace = true
 
 [[bench]]
+name = "t2_tcp_bench"
+harness = false
+
+[[bench]]
 name = "tls_split"
 harness = false

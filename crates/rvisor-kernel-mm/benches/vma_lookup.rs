@@ -84,6 +84,10 @@ impl Host for BenchHost {
         })
     }
 
+    fn alloc_backing(&self, len: usize) -> Result<HostRegion, HostError> {
+        self.alloc_region(len)
+    }
+
     fn map_readonly_private(&self, _: u64, _: u64, _: usize) -> Result<HostRegion, HostError> {
         Err(HostError::Unsupported)
     }
@@ -97,6 +101,10 @@ impl Host for BenchHost {
             .ok_or(HostError::NotFound)
     }
 
+    fn discard_pages(&self, _: RegionId, _: usize, _: usize) -> Result<(), HostError> {
+        Err(HostError::Unsupported)
+    }
+
     fn dirty_pages(
         &self,
         _: RegionId,
@@ -108,7 +116,16 @@ impl Host for BenchHost {
         Ok(0)
     }
 
+    fn fill_random(&self, buf: &mut [u8]) -> Result<(), HostError> {
+        buf.fill(0x5A);
+        Ok(())
+    }
+
     fn monotonic_nanos(&self) -> u64 {
+        0
+    }
+
+    fn boottime_nanos(&self) -> u64 {
         0
     }
 
