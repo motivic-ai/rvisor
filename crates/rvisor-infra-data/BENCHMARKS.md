@@ -517,7 +517,7 @@ trial=3 op=CounterGetStale clients=16 ops/s=580339 p50_us=17 p99_us=130 redirect
 
 The harness for the rented-machine run in [`MULTIHOST.md`](MULTIHOST.md), run here with all three nodes on one host over loopback. It is the WSL2 baseline for that run, not a multi-host number. Nothing is decided from it.
 
-- **Commit:** `5ca00c1` (branch `data-raft-multihost`). Later commits on the branch change only docs and the wording of one log line.
+- **Commit:** `5ca00c1` (branch `data-raft-multihost`). After it the branch changes docs and one log line, and merges `data-raft-reads`, which brings `src/rpc.rs` (RVRP, not on the path measured here) and a visibility change in `server.rs`. The run was not repeated after the merge.
 - **Toolchain:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0 (3acc79c0c 2026-11-05)`, `--release`. `nats-server` v2.10.7 (Ubuntu package `2.10.7-1ubuntu0.3`).
 - **Machine:** x86-64 AMD Ryzen 9 9950X3D (16C/32T), 78 GiB RAM, Ubuntu 24.04 under WSL2, Linux `6.18.58.1-microsoft-standard-WSL2`. `fdatasync` lands on a WSL2 VHDX, not real NVMe. The host was shared with other agents' builds and tests (load average 9.0 at the start, 17.9 at the end, on 32 threads).
 - **Command** (one invocation, 3 trials, 4 min 59 s wall time, exit 0):
