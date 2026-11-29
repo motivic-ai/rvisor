@@ -6,9 +6,9 @@ use rvisor_sdk::{
     ClientConfig, CreateMode, CreateSandboxRequest, ENV_API_KEY, ENV_API_URL, ENV_GATEWAY_URL,
     ENV_PLATFORM_GATEWAY_URL, Error, ExecRequest, ExitReason, JobId, JobTier, JsonNumber,
     JsonObject, JsonValue, PreemptionOutcome, SnapshotMode, decode_hex, encode_hex, format_job_id,
-    generate_request_id, parse_create_mode, parse_digest, parse_exit_reason, parse_job_id,
-    parse_job_tier, parse_json, parse_preemption_outcome, parse_request_id, resolve_api_key_with,
-    resolve_api_url_with,
+    generate_request_id, job_tier_str, parse_create_mode, parse_digest, parse_exit_reason,
+    parse_job_id, parse_job_tier, parse_json, parse_preemption_outcome, parse_request_id,
+    resolve_api_key_with, resolve_api_url_with,
 };
 
 #[test]
@@ -171,6 +171,8 @@ fn ids_hex_and_enums_roundtrip() {
 
     assert_eq!(parse_job_tier("on-demand").unwrap(), JobTier::OnDemand);
     assert_eq!(parse_job_tier("spot").unwrap(), JobTier::Spot);
+    assert_eq!(parse_job_tier("batch").unwrap(), JobTier::Batch);
+    assert_eq!(job_tier_str(JobTier::Batch), "batch");
     assert!(parse_job_tier("gold").is_err());
     assert!(parse_job_tier("general").is_err());
 

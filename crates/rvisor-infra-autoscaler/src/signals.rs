@@ -12,7 +12,7 @@ use rvisor_protocol::{HostArch, HostProbe, JobTier, ShapeClassId};
 pub enum CapacityPool {
     /// Non-reclaimable on-demand capacity (eligible for [`JobTier::OnDemand`] and overflow [`JobTier::Spot`]).
     OnDemand = 0,
-    /// Reclaimable spot capacity (eligible ONLY for [`JobTier::Spot`]; never hosts [`JobTier::OnDemand`]).
+    /// Reclaimable spot capacity (eligible ONLY for [`JobTier::Spot`] and [`JobTier::Batch`]; never hosts [`JobTier::OnDemand`]).
     Spot = 1,
 }
 
@@ -25,8 +25,8 @@ impl CapacityPool {
     /// Returns `true` if a job of `tier` is permitted to run in this capacity pool.
     pub const fn accepts_tier(self, tier: JobTier) -> bool {
         match (self, tier) {
-            (Self::OnDemand, JobTier::OnDemand | JobTier::Spot) => true,
-            (Self::Spot, JobTier::Spot) => true,
+            (Self::OnDemand, JobTier::OnDemand | JobTier::Spot | JobTier::Batch) => true,
+            (Self::Spot, JobTier::Spot | JobTier::Batch) => true,
             (Self::Spot, JobTier::OnDemand) => false,
         }
     }

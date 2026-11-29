@@ -98,7 +98,7 @@ impl PassPolicy {
     /// [`PreemptionOutcome::Terminate`]).
     #[inline]
     pub const fn is_exempt_from_exposure(&self) -> bool {
-        matches!(self.tier, JobTier::Spot)
+        self.tier.is_reclaimable()
             && matches!(self.preemption_outcome, PreemptionOutcome::Terminate)
     }
 

@@ -712,7 +712,7 @@ impl DrainOrchestrator {
         let mut spot_jobs: Vec<HostedJob> = source
             .jobs
             .iter()
-            .filter(|j| j.tier == JobTier::Spot)
+            .filter(|j| j.tier.is_reclaimable())
             .cloned()
             .collect();
         spot_jobs.sort_by_key(|j| {
@@ -879,7 +879,7 @@ impl DrainOrchestrator {
         let recoverable_moves: Vec<&HostedJob> = non_terminate
             .iter()
             .copied()
-            .filter(|j| j.tier == JobTier::Spot && j.last_committed_pass.is_some())
+            .filter(|j| j.tier.is_reclaimable() && j.last_committed_pass.is_some())
             .collect();
         let placements = batch_place_moves(
             source,
@@ -1376,7 +1376,7 @@ fn batch_place_moves(
             };
             let same_az = u8::from(source.locality.same_az_as(&target.locality));
             let tier_preference = match job.tier {
-                JobTier::Spot => u8::from(target.probe.reclaimable),
+                JobTier::Spot | JobTier::Batch => u8::from(target.probe.reclaimable),
                 JobTier::OnDemand => 0,
             };
             let score = MoveTargetScore {
