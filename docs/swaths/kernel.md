@@ -77,10 +77,10 @@ Both lists include `placeholder.rs`, a test entry on a number no Linux syscall u
 ### Gaps that matter to integrators
 
 - **No networking in the warden:** it passes `net: None`, so every socket syscall is `ENOSYS`, `AF_UNIX` included. Network's PR #265 attaches `NetSubsystem`.
-- **Missing:** `select`, `pselect6` (readline's wait on arm64), `setitimer`/`alarm`, `timerfd`, `signalfd`, `inotify`, `memfd_create`, `mremap`, `capget`, `execveat`, `flock` (storage's PR #372), `copy_file_range`, `/proc/self/auxv`.
-- **arm64 glibc:** anonymous `mmap` with `MAP_DENYWRITE` returns `EINVAL`, which stops every dynamically linked Ubuntu arm64 binary (issue 423).
+- **Missing:** `setitimer`/`alarm` and `timer_create` (so coreutils `timeout` never fires), `timerfd`, `signalfd`, `inotify`, `memfd_create`, `mremap`, `capget`, `flock` (storage's PR #372), `fcntl` record locks (`F_SETLK` is `EINVAL`, so `dpkg` and `apt` cannot lock), `setfsuid`/`setfsgid`. Extended attributes are not stored: `getxattr` is `ENODATA`, lists are empty, and set/remove are `EOPNOTSUPP`.
+- **Per-process `/proc` for children:** forked and exec'd processes show `Name: rvisor` in `status` and empty `maps`, `auxv` is recorded for init only, and `/proc/self/fd/<n>` cannot reopen the console, so `echo > /dev/stdout` is `EACCES`.
 - **TmpFs files and `mmap`:** a file in `/`, `/tmp` or `/dev/shm` moves into a `FileContent` on its first `mmap` (#378), so `MAP_SHARED` works and truncation invalidates mappings. Once a sandbox has mapped any TmpFs file, live snapshot is refused for the rest of its life.
-- **`--rootfs` copies the whole tree into memory at boot,** file by file: regular files, directories, symlinks and permission bits; owners and special files are not kept. Boot time and memory grow with the tree.
+- **`--rootfs` copies the whole tree into memory at boot,** file by file: regular files, directories and symlinks with permission bits, mtimes and owners (the owner of the directory itself shown as root); FIFOs, sockets and devices are left out with one stderr line. Boot time and memory grow with the tree: the pinned `ubuntu:24.04` root (3,448 entries, 75 MB) boots `/bin/true` in about 0.25 s at about 98 MB RSS in a release build. Each `getdents64` call snapshots the whole directory, so listing a directory of n entries costs O(n²/batch).
 - **No vDSO** on `main` (draft PR #297), so every `clock_gettime` traps; `AT_HWCAP` is 0 on arm64. x86-64 AVX state is lost across signal handlers (issue 384).
 
 ## Seams other swaths build against
