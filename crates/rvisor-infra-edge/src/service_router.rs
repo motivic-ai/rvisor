@@ -68,7 +68,19 @@ use crate::proxy_tier::{
     ReplicaWakeup, RequestContext, ScaleFromZeroCoordinator, ScaleFromZeroError, ServicePool,
     inject_client_ip_headers,
 };
+use crate::service_domains::{
+    ServiceDomainRegistry, ServiceDomainResolveError, extract_host_without_port,
+    matches_wildcard_service_domain, normalize_dns_hostname, normalize_service_domain,
+};
 use crate::sni_proxy::{PROXY_V2_SIGNATURE, ProxyV2Header};
+
+/// Single-constant switch controlling whether `@app.server(...)` services require
+/// bearer-token authentication by default (Issue #210).
+///
+/// Flipping this one constant changes the default policy returned by
+/// [`ServiceAuthConfig::default_for_service`], [`ServiceAuthConfig::for_service`],
+/// and [`ServiceRouterConfig::with_default_service_auth`].
+pub const DEFAULT_SERVICE_AUTH_REQUIRED: bool = true;
 
 /// Boxed error type returned by streaming HTTP bodies.
 pub type RouterError = Box<dyn std::error::Error + Send + Sync>;
@@ -138,13 +150,26 @@ impl fmt::Debug for TlsKeySource {
 }
 
 /// TLS termination configuration for [`ServiceRouter`].
+///
+/// Supports both single-certificate termination ([`Self::local_der`] / [`Self::remote_signer`])
+/// and multi-certificate SNI selection serving a platform wildcard certificate
+/// (`*.<service_domain>`) alongside per-domain custom certificates ([`Self::with_service_domain`]
+/// and [`Self::with_custom_domain_cert`]).
 #[derive(Clone, Debug)]
 pub struct ServiceTlsConfig {
+    /// Primary / platform wildcard certificate (`*.<service_domain>`) and key source.
     pub key_source: TlsKeySource,
     /// ALPN protocols advertised in preference order (default: `["h2", "http/1.1"]`).
     pub alpn_protocols: Vec<Vec<u8>>,
     /// Maximum time allowed for an out-of-process remote signature RPC (default: 5s).
     pub remote_sign_timeout: Duration,
+    /// Optional platform wildcard service domain (e.g. `"svc.rvisor.local"`).
+    /// When set, `key_source` acts as the wildcard certificate for `*.<service_domain>`.
+    pub service_domain: Option<String>,
+    /// Optional per-domain certificates keyed by custom domain hostname (normalized to
+    /// lowercase ASCII on build/lookup). Supports both [`TlsKeySource::LocalDer`] and
+    /// [`TlsKeySource::RemoteSigner`].
+    pub custom_domain_certs: HashMap<String, TlsKeySource>,
 }
 
 impl ServiceTlsConfig {
@@ -157,6 +182,8 @@ impl ServiceTlsConfig {
             },
             alpn_protocols: vec![b"h2".to_vec(), b"http/1.1".to_vec()],
             remote_sign_timeout: Duration::from_secs(5),
+            service_domain: None,
+            custom_domain_certs: HashMap::new(),
         }
     }
 
@@ -178,11 +205,36 @@ impl ServiceTlsConfig {
             },
             alpn_protocols: vec![b"h2".to_vec(), b"http/1.1".to_vec()],
             remote_sign_timeout: Duration::from_secs(5),
+            service_domain: None,
+            custom_domain_certs: HashMap::new(),
         }
+    }
+
+    /// Configure the platform wildcard service domain (e.g. `"svc.rvisor.local"`)
+    /// served by `self.key_source`.
+    pub fn with_service_domain(mut self, service_domain: impl Into<String>) -> Self {
+        self.service_domain = Some(service_domain.into());
+        self
+    }
+
+    /// Attach a per-domain certificate ([`TlsKeySource::LocalDer`] or
+    /// [`TlsKeySource::RemoteSigner`]) for a custom tenant domain hostname.
+    pub fn with_custom_domain_cert(
+        mut self,
+        hostname: impl Into<String>,
+        key_source: TlsKeySource,
+    ) -> Self {
+        self.custom_domain_certs.insert(hostname.into(), key_source);
+        self
     }
 }
 
 /// Declarative edge authentication policy evaluated BEFORE pool selection or scale-from-zero.
+///
+/// Note: [`Default`] remains [`ServiceAuthConfig::Public`] for low-level router tests;
+/// `@app.server(...)` service pool builders should use [`ServiceAuthConfig::default_for_service`]
+/// or [`ServiceAuthConfig::for_service`], which are governed by the single-constant switch
+/// [`DEFAULT_SERVICE_AUTH_REQUIRED`].
 #[derive(Clone, Default)]
 pub enum ServiceAuthConfig {
     /// No authentication required.
@@ -190,7 +242,40 @@ pub enum ServiceAuthConfig {
     Public,
     /// Require `Authorization: Bearer <token>` matching one of the configured secret tokens
     /// via constant-time comparison (`ring::constant_time::verify_slices_are_equal`).
+    /// An empty token list fails closed (`401 Unauthorized` for every request).
     BearerTokens(Vec<Vec<u8>>),
+}
+
+impl ServiceAuthConfig {
+    /// Build the default authentication policy for a service according to
+    /// [`DEFAULT_SERVICE_AUTH_REQUIRED`].
+    ///
+    /// - When [`DEFAULT_SERVICE_AUTH_REQUIRED`] is `true`, returns
+    ///   [`ServiceAuthConfig::BearerTokens`]. If `tokens` is empty, every request fails
+    ///   closed with `401 Unauthorized` before touching the pool or waking from zero.
+    /// - When [`DEFAULT_SERVICE_AUTH_REQUIRED`] is `false`, returns
+    ///   [`ServiceAuthConfig::Public`].
+    pub fn default_for_service(tokens: Vec<Vec<u8>>) -> Self {
+        Self::for_service(None, tokens)
+    }
+
+    /// Build the authentication policy for a service with an optional explicit override:
+    /// - `None`: defer to [`DEFAULT_SERVICE_AUTH_REQUIRED`].
+    /// - `Some(true)`: require bearer-token authentication (`BearerTokens(tokens)`).
+    /// - `Some(false)`: allow unauthenticated public traffic (`Public`).
+    pub fn for_service(auth_override: Option<bool>, tokens: Vec<Vec<u8>>) -> Self {
+        let required = auth_override.unwrap_or(DEFAULT_SERVICE_AUTH_REQUIRED);
+        if required {
+            Self::BearerTokens(tokens)
+        } else {
+            Self::Public
+        }
+    }
+
+    /// Return `true` if incoming requests must present a matching bearer token.
+    pub fn requires_auth(&self) -> bool {
+        matches!(self, Self::BearerTokens(_))
+    }
 }
 
 impl fmt::Debug for ServiceAuthConfig {
@@ -220,6 +305,12 @@ pub struct ServiceRouterConfig {
     pub client_ip_forwarding: ClientIpForwardingConfig,
     /// Authentication gate evaluated before touching the pool or scale-from-zero.
     pub auth: ServiceAuthConfig,
+    /// Optional service URL & custom-domain ownership registry (Issue #210).
+    /// When set, both TLS SNI certificate selection and HTTP `Host` / `:authority`
+    /// dispatch verify that the target hostname belongs to this active service (either
+    /// its generated FQDN or a verified custom domain) and fail closed on unverified
+    /// (`PendingProof`) or deleted/tombstoned (`ServiceDeleted`) domains.
+    pub domain_registry: Option<Arc<ServiceDomainRegistry>>,
     /// Default graceful drain timeout for replica scale-down and router shutdown (default: 30s).
     pub drain_timeout: Duration,
     /// Upstream TCP connect + handshake timeout per replica (default: 3s).
@@ -235,6 +326,29 @@ pub struct ServiceRouterConfig {
     pub load_ttl: Duration,
 }
 
+impl ServiceRouterConfig {
+    /// Apply [`ServiceAuthConfig::default_for_service`] (governed by
+    /// [`DEFAULT_SERVICE_AUTH_REQUIRED`]) to this router configuration.
+    pub fn with_default_service_auth(mut self, tokens: Vec<Vec<u8>>) -> Self {
+        self.auth = ServiceAuthConfig::default_for_service(tokens);
+        self
+    }
+
+    /// Apply [`ServiceAuthConfig::for_service`] with an optional explicit auth override
+    /// (`None` falls back to [`DEFAULT_SERVICE_AUTH_REQUIRED`]).
+    pub fn with_service_auth(mut self, auth_override: Option<bool>, tokens: Vec<Vec<u8>>) -> Self {
+        self.auth = ServiceAuthConfig::for_service(auth_override, tokens);
+        self
+    }
+
+    /// Attach a live [`ServiceDomainRegistry`] enforcing generated URLs, verified custom
+    /// domains, and anti-takeover tombstones on TLS SNI and HTTP `Host` dispatch.
+    pub fn with_domain_registry(mut self, registry: Arc<ServiceDomainRegistry>) -> Self {
+        self.domain_registry = Some(registry);
+        self
+    }
+}
+
 impl Default for ServiceRouterConfig {
     fn default() -> Self {
         Self {
@@ -246,6 +360,7 @@ impl Default for ServiceRouterConfig {
             expect_proxy_v2: false,
             client_ip_forwarding: ClientIpForwardingConfig::default(),
             auth: ServiceAuthConfig::Public,
+            domain_registry: None,
             drain_timeout: Duration::from_secs(30),
             upstream_connect_timeout: Duration::from_secs(3),
             upstream_h2_prior_knowledge: false,
@@ -266,6 +381,7 @@ impl fmt::Debug for ServiceRouterConfig {
             .field("expect_proxy_v2", &self.expect_proxy_v2)
             .field("client_ip_forwarding", &self.client_ip_forwarding)
             .field("auth", &self.auth)
+            .field("domain_registry", &self.domain_registry)
             .field("drain_timeout", &self.drain_timeout)
             .field("upstream_connect_timeout", &self.upstream_connect_timeout)
             .field(
@@ -423,10 +539,15 @@ impl QueueWaitTracker {
 }
 
 // ===========================================================================
-// 3. TLS ServerConfig Builder (Local DER + Out-of-Process AsyncRemoteSignerPool)
+// 3. TLS ServerConfig Builder (Local DER + Out-of-Process AsyncRemoteSignerPool
+//    + Multi-Certificate Wildcard & Custom-Domain SNI Resolution)
 // ===========================================================================
 
-fn build_rustls_server_config(tls_cfg: &ServiceTlsConfig) -> io::Result<Arc<ServerConfig>> {
+fn build_rustls_server_config(
+    tls_cfg: &ServiceTlsConfig,
+    service_id: &str,
+    domain_registry: Option<Arc<ServiceDomainRegistry>>,
+) -> io::Result<(Arc<ServerConfig>, Arc<ServiceCertResolver>)> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let alpn = if tls_cfg.alpn_protocols.is_empty() {
         vec![b"h2".to_vec(), b"http/1.1".to_vec()]
@@ -434,7 +555,100 @@ fn build_rustls_server_config(tls_cfg: &ServiceTlsConfig) -> io::Result<Arc<Serv
         tls_cfg.alpn_protocols.clone()
     };
 
-    let mut server_cfg = match &tls_cfg.key_source {
+    let (default_cert, _default_cert_id) = build_certified_key(
+        provider.as_ref(),
+        &tls_cfg.key_source,
+        tls_cfg.remote_sign_timeout,
+    )?;
+
+    let normalized_service_domain = match (&tls_cfg.service_domain, &domain_registry) {
+        (Some(raw), Some(reg)) => {
+            let norm = normalize_service_domain(raw).map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("tls service_domain: {e}"),
+                )
+            })?;
+            if norm != reg.service_domain() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "tls service_domain `{norm}` does not match ServiceDomainRegistry `{}`",
+                        reg.service_domain()
+                    ),
+                ));
+            }
+            Some(norm)
+        }
+        (Some(raw), None) => Some(normalize_service_domain(raw).map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("tls service_domain: {e}"),
+            )
+        })?),
+        (None, Some(reg)) => Some(reg.service_domain().to_owned()),
+        (None, None) => None,
+    };
+
+    let mut custom_certs = HashMap::with_capacity(tls_cfg.custom_domain_certs.len());
+    for (raw_host, ks) in &tls_cfg.custom_domain_certs {
+        let norm_host = normalize_dns_hostname(raw_host).map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("tls custom domain `{raw_host}`: {e}"),
+            )
+        })?;
+        let (certified_key, cert_id) =
+            build_certified_key(provider.as_ref(), ks, tls_cfg.remote_sign_timeout)?;
+        custom_certs.insert(
+            norm_host,
+            StoredDomainCert {
+                cert_id,
+                certified_key,
+            },
+        );
+    }
+
+    let any_remote_signer = matches!(tls_cfg.key_source, TlsKeySource::RemoteSigner { .. })
+        || tls_cfg
+            .custom_domain_certs
+            .values()
+            .any(|ks| matches!(ks, TlsKeySource::RemoteSigner { .. }));
+
+    let resolver = Arc::new(ServiceCertResolver {
+        provider: Arc::clone(&provider),
+        remote_sign_timeout: tls_cfg.remote_sign_timeout,
+        service_id: service_id.to_owned(),
+        service_domain: normalized_service_domain,
+        domain_registry,
+        default_cert,
+        custom_certs: RwLock::new(custom_certs),
+    });
+
+    // Remote signing pool strictly enforces RFC 8446 §4.4.3 TLS 1.3 CertificateVerify prefix.
+    let versions: &[&rustls::SupportedProtocolVersion] = if any_remote_signer {
+        &[&rustls::version::TLS13]
+    } else {
+        &[&rustls::version::TLS13, &rustls::version::TLS12]
+    };
+
+    let mut server_cfg = ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(versions)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("tls cfg: {e}")))?
+        .with_no_client_auth()
+        .with_cert_resolver(Arc::clone(&resolver) as Arc<dyn ResolvesServerCert>);
+
+    server_cfg.alpn_protocols = alpn;
+    server_cfg.send_tls13_tickets = 0;
+    Ok((Arc::new(server_cfg), resolver))
+}
+
+fn build_certified_key(
+    provider: &rustls::crypto::CryptoProvider,
+    key_source: &TlsKeySource,
+    remote_sign_timeout: Duration,
+) -> io::Result<(Arc<CertifiedKey>, Option<u64>)> {
+    match key_source {
         TlsKeySource::LocalDer {
             cert_chain_der,
             private_key_der,
@@ -449,15 +663,26 @@ fn build_rustls_server_config(tls_cfg: &ServiceTlsConfig) -> io::Result<Arc<Serv
                 .iter()
                 .map(|c| CertificateDer::from(c.clone()))
                 .collect();
-            let key = load_private_key_der(provider.as_ref(), private_key_der)?;
-            ServerConfig::builder_with_provider(provider)
-                .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("tls cfg: {e}")))?
-                .with_no_client_auth()
-                .with_single_cert(certs, key)
+            let key_der = load_private_key_der(provider, private_key_der)?;
+            let signing_key = provider
+                .key_provider
+                .load_private_key(key_der)
                 .map_err(|e| {
-                    io::Error::new(io::ErrorKind::InvalidInput, format!("tls cert: {e}"))
-                })?
+                    io::Error::new(io::ErrorKind::InvalidInput, format!("tls key: {e}"))
+                })?;
+            let certified = CertifiedKey::new(certs, signing_key);
+            certified.end_entity_cert().map_err(|e| {
+                io::Error::new(io::ErrorKind::InvalidInput, format!("tls cert: {e}"))
+            })?;
+            if let Err(rustls::Error::InconsistentKeys(rustls::InconsistentKeys::KeyMismatch)) =
+                certified.keys_match()
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "TLS certificate public key does not match private key",
+                ));
+            }
+            Ok((Arc::new(certified), None))
         }
         TlsKeySource::RemoteSigner {
             cert_chain_der,
@@ -483,21 +708,14 @@ fn build_rustls_server_config(tls_cfg: &ServiceTlsConfig) -> io::Result<Arc<Serv
                 hostname: hostname.clone(),
                 cert_id: *cert_id,
                 scheme,
-                timeout: tls_cfg.remote_sign_timeout,
+                timeout: remote_sign_timeout,
             });
-            let certified = Arc::new(CertifiedKey::new(certs, signing_key));
-            // Remote signing pool strictly enforces RFC 8446 §4.4.3 TLS 1.3 CertificateVerify prefix.
-            ServerConfig::builder_with_provider(provider)
-                .with_protocol_versions(&[&rustls::version::TLS13])
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("tls13: {e}")))?
-                .with_no_client_auth()
-                .with_cert_resolver(Arc::new(StaticCertResolver(certified)))
+            Ok((
+                Arc::new(CertifiedKey::new(certs, signing_key)),
+                Some(*cert_id),
+            ))
         }
-    };
-
-    server_cfg.alpn_protocols = alpn;
-    server_cfg.send_tls13_tickets = 0;
-    Ok(Arc::new(server_cfg))
+    }
 }
 
 fn load_private_key_der(
@@ -553,12 +771,114 @@ fn detect_remote_sign_scheme(leaf_cert_der: &[u8]) -> RemoteSignScheme {
     }
 }
 
-#[derive(Debug)]
-struct StaticCertResolver(Arc<CertifiedKey>);
+struct StoredDomainCert {
+    cert_id: Option<u64>,
+    certified_key: Arc<CertifiedKey>,
+}
 
-impl ResolvesServerCert for StaticCertResolver {
-    fn resolve(&self, _client_hello: rustls::server::ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
-        Some(Arc::clone(&self.0))
+struct ServiceCertResolver {
+    provider: Arc<rustls::crypto::CryptoProvider>,
+    remote_sign_timeout: Duration,
+    service_id: String,
+    service_domain: Option<String>,
+    domain_registry: Option<Arc<ServiceDomainRegistry>>,
+    default_cert: Arc<CertifiedKey>,
+    custom_certs: RwLock<HashMap<String, StoredDomainCert>>,
+}
+
+impl fmt::Debug for ServiceCertResolver {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let custom_count = self.custom_certs.read().unwrap().len();
+        f.debug_struct("ServiceCertResolver")
+            .field("service_id", &self.service_id)
+            .field("service_domain", &self.service_domain)
+            .field("has_registry", &self.domain_registry.is_some())
+            .field("custom_cert_count", &custom_count)
+            .finish()
+    }
+}
+
+impl ServiceCertResolver {
+    fn upsert_custom_cert(&self, hostname: &str, key_source: &TlsKeySource) -> io::Result<()> {
+        let norm_host = normalize_dns_hostname(hostname).map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid custom domain `{hostname}`: {e}"),
+            )
+        })?;
+        let (certified_key, cert_id) =
+            build_certified_key(self.provider.as_ref(), key_source, self.remote_sign_timeout)?;
+        self.custom_certs.write().unwrap().insert(
+            norm_host,
+            StoredDomainCert {
+                cert_id,
+                certified_key,
+            },
+        );
+        Ok(())
+    }
+
+    fn remove_custom_cert(&self, hostname: &str) -> bool {
+        let Ok(norm_host) = normalize_dns_hostname(hostname) else {
+            return false;
+        };
+        self.custom_certs
+            .write()
+            .unwrap()
+            .remove(&norm_host)
+            .is_some()
+    }
+}
+
+impl ResolvesServerCert for ServiceCertResolver {
+    fn resolve(&self, client_hello: rustls::server::ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        // 1. Registry-backed mode (Issue #210): fail closed on missing SNI, unverified
+        //    (`PendingProof`), tombstoned (`DanglingTombstone`), deleted, or foreign hosts.
+        if let Some(ref registry) = self.domain_registry {
+            let sni = client_hello.server_name()?;
+            let norm_sni = normalize_dns_hostname(sni).ok()?;
+            let resolved = registry
+                .resolve_for_service(&self.service_id, &norm_sni)
+                .ok()?;
+            if !resolved.is_custom_domain {
+                if !matches_wildcard_service_domain(&resolved.hostname, registry.service_domain()) {
+                    return None;
+                }
+                return Some(Arc::clone(&self.default_cert));
+            }
+            // Verified custom domain MUST serve its per-domain cert (never fall back to wildcard).
+            let guard = self.custom_certs.read().unwrap();
+            let stored = guard.get(&resolved.hostname)?;
+            if let (Some(stored_id), Some(expected_id)) = (stored.cert_id, resolved.cert_id)
+                && stored_id != expected_id
+            {
+                return None;
+            }
+            return Some(Arc::clone(&stored.certified_key));
+        }
+
+        // 2. Multi-certificate SNI mode without a registry (wildcard domain + custom certs).
+        let custom_guard = self.custom_certs.read().unwrap();
+        let has_custom = !custom_guard.is_empty();
+        if self.service_domain.is_some() || has_custom {
+            let sni = client_hello.server_name()?;
+            let norm_sni = normalize_dns_hostname(sni).ok()?;
+            if let Some(stored) = custom_guard.get(&norm_sni) {
+                return Some(Arc::clone(&stored.certified_key));
+            }
+            drop(custom_guard);
+            if let Some(ref svc_domain) = self.service_domain {
+                if matches_wildcard_service_domain(&norm_sni, svc_domain) {
+                    return Some(Arc::clone(&self.default_cert));
+                }
+                return None;
+            }
+            return Some(Arc::clone(&self.default_cert));
+        }
+        drop(custom_guard);
+
+        // 3. Legacy single-certificate mode (backward compatible with local_der / remote_signer).
+        Some(Arc::clone(&self.default_cert))
     }
 }
 
@@ -1166,7 +1486,21 @@ impl RouterCore {
     ) -> Response<RouterBody> {
         self.counters.total_requests.fetch_add(1, Ordering::Relaxed);
 
-        // 1. Authentication gate FIRST — BEFORE touching the pool or triggering scale-from-zero!
+        // 0. Optional service-domain / custom-domain ownership check FIRST — fail closed
+        //    with `404 Not Found` on unknown, unverified (`PendingProof`), or deleted /
+        //    tombstoned (`ServiceDeleted`) hosts BEFORE auth, pool lookup, or wakeup!
+        if let Some(ref registry) = self.config.domain_registry
+            && let Err(err) = check_request_domain(registry, &self.config.service_id, &req, &meta)
+        {
+            let reason = match err {
+                ServiceDomainResolveError::ServiceDeleted => "service deleted",
+                ServiceDomainResolveError::DomainNotVerified => "custom domain not verified",
+                ServiceDomainResolveError::NotFound => "unknown service host",
+            };
+            return build_error_response(StatusCode::NOT_FOUND, None, reason);
+        }
+
+        // 1. Authentication gate — BEFORE touching the pool or triggering scale-from-zero!
         if !check_auth(&self.config.auth, req.headers()) {
             self.counters.rejected_auth.fetch_add(1, Ordering::Relaxed);
             return build_401_response();
@@ -1692,8 +2026,45 @@ where
 }
 
 // ===========================================================================
-// 8. Auth, RequestContext, Header Sanitization & Client-IP Forwarding Helpers
+// 8. Domain Gate, Auth, RequestContext, Header Sanitization & Client-IP Helpers
 // ===========================================================================
+
+fn check_request_domain(
+    registry: &ServiceDomainRegistry,
+    service_id: &str,
+    req: &Request<Incoming>,
+    meta: &ConnMeta,
+) -> Result<(), ServiceDomainResolveError> {
+    if req.headers().get_all(header::HOST).iter().count() > 1 {
+        return Err(ServiceDomainResolveError::NotFound);
+    }
+    let host_hdr = req
+        .headers()
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .and_then(extract_host_without_port);
+    let uri_host = req.uri().authority().map(|a| a.host());
+
+    if let (Some(h), Some(u)) = (host_hdr, uri_host)
+        && !h
+            .trim_end_matches('.')
+            .eq_ignore_ascii_case(u.trim_end_matches('.'))
+    {
+        return Err(ServiceDomainResolveError::NotFound);
+    }
+
+    let effective = host_hdr
+        .or(uri_host)
+        .or_else(|| {
+            meta.authority
+                .as_deref()
+                .and_then(extract_host_without_port)
+        })
+        .ok_or(ServiceDomainResolveError::NotFound)?;
+
+    registry.resolve_for_service(service_id, effective)?;
+    Ok(())
+}
 
 fn check_auth(auth: &ServiceAuthConfig, headers: &http::HeaderMap) -> bool {
     let ServiceAuthConfig::BearerTokens(tokens) = auth else {
@@ -1982,6 +2353,7 @@ struct ShutdownCommand {
 pub struct ServiceRouter {
     listen_addr: SocketAddr,
     core: Arc<RouterCore>,
+    cert_resolver: Option<Arc<ServiceCertResolver>>,
     shutdown_tx: Option<oneshot::Sender<ShutdownCommand>>,
     runtime_thread: Option<JoinHandle<()>>,
 }
@@ -1990,9 +2362,16 @@ impl ServiceRouter {
     /// Start a production [`ServiceRouter`] on its own dedicated Tokio runtime with
     /// `config.worker_threads` worker threads (clamped `>= 1`).
     pub fn start(config: ServiceRouterConfig, pool: Arc<ServicePool>) -> io::Result<Self> {
-        let tls_acceptor = match &config.tls {
-            Some(tls_cfg) => Some(TlsAcceptor::from(build_rustls_server_config(tls_cfg)?)),
-            None => None,
+        let (tls_acceptor, cert_resolver) = match &config.tls {
+            Some(tls_cfg) => {
+                let (server_cfg, resolver) = build_rustls_server_config(
+                    tls_cfg,
+                    &config.service_id,
+                    config.domain_registry.clone(),
+                )?;
+                (Some(TlsAcceptor::from(server_cfg)), Some(resolver))
+            }
+            None => (None, None),
         };
 
         let worker_threads = config.worker_threads.max(1);
@@ -2055,6 +2434,7 @@ impl ServiceRouter {
         Ok(Self {
             listen_addr,
             core,
+            cert_resolver,
             shutdown_tx: Some(shutdown_tx),
             runtime_thread: Some(runtime_thread),
         })
@@ -2068,6 +2448,35 @@ impl ServiceRouter {
     /// Access the live [`ServicePool`] backing this router.
     pub fn pool(&self) -> &Arc<ServicePool> {
         &self.core.pool
+    }
+
+    /// Dynamically install or rotate a per-domain TLS certificate ([`TlsKeySource::LocalDer`]
+    /// or [`TlsKeySource::RemoteSigner`]) for `hostname` on this running TLS router.
+    ///
+    /// When a [`ServiceDomainRegistry`] is attached, installing a certificate never bypasses
+    /// proof-of-ownership or deleted-service tombstones: the SNI resolver still verifies that
+    /// `hostname` is actively [`crate::service_domains::CustomDomainState::Verified`] for this
+    /// service on every handshake.
+    pub fn upsert_custom_domain_cert(
+        &self,
+        hostname: &str,
+        key_source: &TlsKeySource,
+    ) -> io::Result<()> {
+        let Some(ref resolver) = self.cert_resolver else {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "cannot install custom domain cert on a non-TLS ServiceRouter",
+            ));
+        };
+        resolver.upsert_custom_cert(hostname, key_source)
+    }
+
+    /// Remove a previously installed per-domain TLS certificate for `hostname`.
+    pub fn remove_custom_domain_cert(&self, hostname: &str) -> bool {
+        let Some(ref resolver) = self.cert_resolver else {
+            return false;
+        };
+        resolver.remove_custom_cert(hostname)
     }
 
     /// Snapshot live autoscaler & operational signals.
@@ -2481,5 +2890,59 @@ async fn serve_client_connection(
             let conn = auto.serve_connection_with_upgrades(TokioIo::new(stream), svc);
             let _ = watcher.watch(conn).await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_service_auth_constant_and_fail_closed_empty_tokens() {
+        const { assert!(DEFAULT_SERVICE_AUTH_REQUIRED) };
+
+        let default_with_tokens = ServiceAuthConfig::default_for_service(vec![b"tok-1".to_vec()]);
+        assert_eq!(
+            default_with_tokens.requires_auth(),
+            DEFAULT_SERVICE_AUTH_REQUIRED
+        );
+
+        let default_empty = ServiceAuthConfig::default_for_service(Vec::new());
+        assert_eq!(default_empty.requires_auth(), DEFAULT_SERVICE_AUTH_REQUIRED);
+
+        // Fail-closed check: BearerTokens(vec![]) rejects every request (missing or present header).
+        let mut no_hdr = http::HeaderMap::new();
+        assert!(!check_auth(
+            &ServiceAuthConfig::BearerTokens(vec![]),
+            &no_hdr
+        ));
+        no_hdr.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer anything"),
+        );
+        assert!(!check_auth(
+            &ServiceAuthConfig::BearerTokens(vec![]),
+            &no_hdr
+        ));
+
+        // Explicit per-service overrides work independently of DEFAULT_SERVICE_AUTH_REQUIRED.
+        let forced_public = ServiceAuthConfig::for_service(Some(false), vec![b"tok-1".to_vec()]);
+        assert!(!forced_public.requires_auth());
+        assert!(check_auth(&forced_public, &http::HeaderMap::new()));
+
+        let forced_auth = ServiceAuthConfig::for_service(Some(true), vec![b"tok-1".to_vec()]);
+        assert!(forced_auth.requires_auth());
+        assert!(!check_auth(&forced_auth, &http::HeaderMap::new()));
+        let mut valid_hdr = http::HeaderMap::new();
+        valid_hdr.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer tok-1"),
+        );
+        assert!(check_auth(&forced_auth, &valid_hdr));
+
+        // ServiceRouterConfig builder hooks cleanly.
+        let cfg =
+            ServiceRouterConfig::default().with_default_service_auth(vec![b"s3cr3t".to_vec()]);
+        assert_eq!(cfg.auth.requires_auth(), DEFAULT_SERVICE_AUTH_REQUIRED);
     }
 }
