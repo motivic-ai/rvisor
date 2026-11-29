@@ -1,0 +1,346 @@
+//! `NETLINK_ROUTE` message handlers (`RTM_GETLINK`, `RTM_GETADDR`, `RTM_GETROUTE`).
+
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+use rvisor_kernel_abi::errno::Errno;
+
+use crate::abi::{AF_INET, AF_INET6, AF_UNSPEC, net_errno};
+use crate::iface::{Interface, InterfaceAddr, InterfaceTable, RouteEntry};
+use crate::netlink::wire::{
+    IFA_ADDRESS, IFA_FLAGS, IFA_LABEL, IFA_LOCAL, IFLA_ADDRESS, IFLA_BROADCAST, IFLA_IFNAME,
+    IFLA_MTU, IFLA_OPERSTATE, IFLA_TXQLEN, IfAddrMsg, IfInfoMsg, NLM_F_ACK, NLM_F_DUMP,
+    NLM_F_MULTI, NLM_F_ROOT, NLMSG_DONE, NLMSG_ERROR, NLMSG_NOOP, NetlinkMsgBuilder, NlMsgErr,
+    NlMsgHeader, ParsedNetlinkMsg, RTA_DST, RTA_GATEWAY, RTA_OIF, RTA_PREFSRC, RTA_PRIORITY,
+    RTA_TABLE, RTM_GETADDR, RTM_GETLINK, RTM_GETROUTE, RTM_NEWADDR, RTM_NEWLINK, RTM_NEWROUTE,
+    RtMsg, parse_rtattrs,
+};
+
+/// Maximum bytes packed into a single multi-part response datagram before splitting.
+const MAX_DUMP_DATAGRAM_BYTES: usize = 16 * 1024;
+
+/// Process one parsed `NETLINK_ROUTE` request and append response datagrams to `responses`.
+pub fn dispatch_route_message(
+    req: &ParsedNetlinkMsg<'_>,
+    port_id: u32,
+    ifaces: &InterfaceTable,
+    responses: &mut Vec<Vec<u8>>,
+) {
+    let hdr = req.header;
+    let is_dump = (hdr.nlmsg_flags & NLM_F_DUMP) == NLM_F_DUMP
+        || (hdr.nlmsg_flags & NLM_F_ROOT) == NLM_F_ROOT;
+
+    match hdr.nlmsg_type {
+        NLMSG_NOOP => {
+            if (hdr.nlmsg_flags & NLM_F_ACK) != 0 {
+                responses.push(build_error_msg(hdr, port_id, 0));
+            }
+        }
+        RTM_GETLINK => {
+            if is_dump {
+                handle_getlink_dump(hdr, port_id, ifaces, responses);
+            } else {
+                handle_getlink_single(hdr, req.payload, port_id, ifaces, responses);
+            }
+        }
+        RTM_GETADDR => {
+            if is_dump {
+                handle_getaddr_dump(hdr, req.payload, port_id, ifaces, responses);
+            } else {
+                responses.push(build_error_msg(hdr, port_id, -net_errno::EOPNOTSUPP.raw()));
+            }
+        }
+        RTM_GETROUTE => {
+            if is_dump {
+                handle_getroute_dump(hdr, req.payload, port_id, ifaces, responses);
+            } else {
+                handle_getroute_single(hdr, req.payload, port_id, ifaces, responses);
+            }
+        }
+        _ => {
+            responses.push(build_error_msg(hdr, port_id, -net_errno::EOPNOTSUPP.raw()));
+        }
+    }
+}
+
+fn handle_getlink_dump(
+    req: NlMsgHeader,
+    port_id: u32,
+    ifaces: &InterfaceTable,
+    responses: &mut Vec<Vec<u8>>,
+) {
+    let mut batch = Vec::new();
+    for iface in ifaces.interfaces() {
+        let msg = encode_newlink(iface, NLM_F_MULTI, req.nlmsg_seq, port_id);
+        push_or_flush_batch(&mut batch, &msg, responses);
+    }
+    let done = build_done_msg(req.nlmsg_seq, port_id);
+    push_or_flush_batch(&mut batch, &done, responses);
+    if !batch.is_empty() {
+        responses.push(batch);
+    }
+}
+
+fn handle_getlink_single(
+    req: NlMsgHeader,
+    payload: &[u8],
+    port_id: u32,
+    ifaces: &InterfaceTable,
+    responses: &mut Vec<Vec<u8>>,
+) {
+    let Ok(info) = IfInfoMsg::from_bytes(payload) else {
+        responses.push(build_error_msg(req, port_id, -Errno::EINVAL.raw()));
+        return;
+    };
+
+    let target = if info.ifi_index > 0 {
+        ifaces.get_by_index(info.ifi_index as u32)
+    } else if payload.len() > IfInfoMsg::LEN {
+        let Ok(attrs) = parse_rtattrs(&payload[IfInfoMsg::LEN..]) else {
+            responses.push(build_error_msg(req, port_id, -Errno::EINVAL.raw()));
+            return;
+        };
+        let mut found = None;
+        for attr in attrs {
+            if attr.rta_type == IFLA_IFNAME {
+                let raw = attr.value.split(|&b| b == 0).next().unwrap_or(&[]);
+                if let Ok(name) = core::str::from_utf8(raw) {
+                    found = ifaces.get_by_name(name);
+                }
+                break;
+            }
+        }
+        found
+    } else {
+        None
+    };
+
+    match target {
+        Some(iface) => {
+            responses.push(encode_newlink(iface, 0, req.nlmsg_seq, port_id));
+            if (req.nlmsg_flags & NLM_F_ACK) != 0 {
+                responses.push(build_error_msg(req, port_id, 0));
+            }
+        }
+        None => {
+            responses.push(build_error_msg(req, port_id, -Errno::ENODEV.raw()));
+        }
+    }
+}
+
+fn handle_getaddr_dump(
+    req: NlMsgHeader,
+    payload: &[u8],
+    port_id: u32,
+    ifaces: &InterfaceTable,
+    responses: &mut Vec<Vec<u8>>,
+) {
+    // Support both 1-byte `rtgenmsg` (glibc/musl `getifaddrs`) and full 8-byte `ifaddrmsg`.
+    let family_filter = payload.first().copied().unwrap_or(AF_UNSPEC as u8);
+    let ifindex_filter = if payload.len() >= IfAddrMsg::LEN {
+        IfAddrMsg::from_bytes(payload)
+            .map(|m| m.ifa_index)
+            .unwrap_or(0)
+    } else {
+        0
+    };
+
+    let mut batch = Vec::new();
+    for (ifindex, addr) in ifaces.iter_addrs(family_filter) {
+        if ifindex_filter != 0 && ifindex != ifindex_filter {
+            continue;
+        }
+        let msg = encode_newaddr(ifindex, addr, NLM_F_MULTI, req.nlmsg_seq, port_id);
+        push_or_flush_batch(&mut batch, &msg, responses);
+    }
+    let done = build_done_msg(req.nlmsg_seq, port_id);
+    push_or_flush_batch(&mut batch, &done, responses);
+    if !batch.is_empty() {
+        responses.push(batch);
+    }
+}
+
+fn handle_getroute_dump(
+    req: NlMsgHeader,
+    payload: &[u8],
+    port_id: u32,
+    ifaces: &InterfaceTable,
+    responses: &mut Vec<Vec<u8>>,
+) {
+    // Support both 1-byte `rtgenmsg` and full 12-byte `rtmsg`.
+    let family_filter = payload.first().copied().unwrap_or(AF_UNSPEC as u8);
+
+    let mut batch = Vec::new();
+    for route in ifaces.iter_routes(family_filter) {
+        let msg = encode_newroute(route, NLM_F_MULTI, req.nlmsg_seq, port_id);
+        push_or_flush_batch(&mut batch, &msg, responses);
+    }
+    let done = build_done_msg(req.nlmsg_seq, port_id);
+    push_or_flush_batch(&mut batch, &done, responses);
+    if !batch.is_empty() {
+        responses.push(batch);
+    }
+}
+
+fn handle_getroute_single(
+    req: NlMsgHeader,
+    payload: &[u8],
+    port_id: u32,
+    ifaces: &InterfaceTable,
+    responses: &mut Vec<Vec<u8>>,
+) {
+    let Ok(rtm) = RtMsg::from_bytes(payload) else {
+        responses.push(build_error_msg(req, port_id, -Errno::EINVAL.raw()));
+        return;
+    };
+    let Ok(attrs) = parse_rtattrs(&payload[RtMsg::LEN..]) else {
+        responses.push(build_error_msg(req, port_id, -Errno::EINVAL.raw()));
+        return;
+    };
+
+    let mut dst_ip: Option<IpAddr> = None;
+    for attr in attrs {
+        if attr.rta_type == RTA_DST {
+            dst_ip = match (rtm.rtm_family as u16, attr.value.len()) {
+                (AF_INET, 4) => Some(IpAddr::V4(Ipv4Addr::new(
+                    attr.value[0],
+                    attr.value[1],
+                    attr.value[2],
+                    attr.value[3],
+                ))),
+                (AF_INET6, 16) => {
+                    let mut octets = [0u8; 16];
+                    octets.copy_from_slice(attr.value);
+                    Some(IpAddr::V6(Ipv6Addr::from(octets)))
+                }
+                _ => {
+                    responses.push(build_error_msg(req, port_id, -Errno::EINVAL.raw()));
+                    return;
+                }
+            };
+            break;
+        }
+    }
+
+    let Some(target) = dst_ip else {
+        responses.push(build_error_msg(req, port_id, -Errno::EINVAL.raw()));
+        return;
+    };
+
+    match ifaces.lookup_route(target) {
+        Some(route) => {
+            responses.push(encode_newroute(route, 0, req.nlmsg_seq, port_id));
+            if (req.nlmsg_flags & NLM_F_ACK) != 0 {
+                responses.push(build_error_msg(req, port_id, 0));
+            }
+        }
+        None => {
+            responses.push(build_error_msg(req, port_id, -net_errno::ENETUNREACH.raw()));
+        }
+    }
+}
+
+fn push_or_flush_batch(batch: &mut Vec<u8>, msg: &[u8], responses: &mut Vec<Vec<u8>>) {
+    if !batch.is_empty() && batch.len() + msg.len() > MAX_DUMP_DATAGRAM_BYTES {
+        responses.push(core::mem::take(batch));
+    }
+    batch.extend_from_slice(msg);
+}
+
+fn encode_newlink(iface: &Interface, flags: u16, seq: u32, pid: u32) -> Vec<u8> {
+    let mut b = NetlinkMsgBuilder::new(RTM_NEWLINK, flags, seq, pid);
+    let info = IfInfoMsg {
+        ifi_family: AF_UNSPEC as u8,
+        ifi_pad: 0,
+        ifi_type: iface.arp_type,
+        ifi_index: iface.index as i32,
+        ifi_flags: iface.flags,
+        ifi_change: 0,
+    };
+    b.push_payload(&info.to_bytes());
+    b.push_attr_cstr(IFLA_IFNAME, &iface.name);
+    b.push_attr_u32(IFLA_TXQLEN, iface.txqlen);
+    b.push_attr_u8(IFLA_OPERSTATE, iface.operstate);
+    b.push_attr_u32(IFLA_MTU, iface.mtu);
+    b.push_attr(IFLA_ADDRESS, &iface.mac);
+    b.push_attr(IFLA_BROADCAST, &iface.broadcast);
+    b.finish()
+}
+
+fn encode_newaddr(ifindex: u32, addr: &InterfaceAddr, flags: u16, seq: u32, pid: u32) -> Vec<u8> {
+    let mut b = NetlinkMsgBuilder::new(RTM_NEWADDR, flags, seq, pid);
+    let hdr = IfAddrMsg {
+        ifa_family: addr.family(),
+        ifa_prefixlen: addr.prefix_len,
+        ifa_flags: (addr.flags & 0xff) as u8,
+        ifa_scope: addr.scope,
+        ifa_index: ifindex,
+    };
+    b.push_payload(&hdr.to_bytes());
+
+    push_ip_attr(&mut b, IFA_ADDRESS, addr.addr);
+    if let Some(local) = addr.local {
+        push_ip_attr(&mut b, IFA_LOCAL, local);
+    }
+    if let Some(label) = &addr.label {
+        b.push_attr_cstr(IFA_LABEL, label);
+    }
+    b.push_attr_u32(IFA_FLAGS, addr.flags);
+    b.finish()
+}
+
+fn encode_newroute(route: &RouteEntry, flags: u16, seq: u32, pid: u32) -> Vec<u8> {
+    let mut b = NetlinkMsgBuilder::new(RTM_NEWROUTE, flags, seq, pid);
+    let rtm = RtMsg {
+        rtm_family: route.family,
+        rtm_dst_len: route.dst_len,
+        rtm_src_len: 0,
+        rtm_tos: 0,
+        rtm_table: if route.table <= 255 {
+            route.table as u8
+        } else {
+            0
+        },
+        rtm_protocol: route.protocol,
+        rtm_scope: route.scope,
+        rtm_type: route.route_type,
+        rtm_flags: route.flags,
+    };
+    b.push_payload(&rtm.to_bytes());
+    b.push_attr_u32(RTA_TABLE, route.table);
+    if let Some(dst) = route.dst
+        && route.dst_len > 0
+    {
+        push_ip_attr(&mut b, RTA_DST, dst);
+    }
+    if let Some(prefsrc) = route.prefsrc {
+        push_ip_attr(&mut b, RTA_PREFSRC, prefsrc);
+    }
+    if let Some(gw) = route.gateway {
+        push_ip_attr(&mut b, RTA_GATEWAY, gw);
+    }
+    b.push_attr_u32(RTA_OIF, route.oif);
+    if route.priority != 0 {
+        b.push_attr_u32(RTA_PRIORITY, route.priority);
+    }
+    b.finish()
+}
+
+fn push_ip_attr(b: &mut NetlinkMsgBuilder, attr_type: u16, ip: IpAddr) {
+    match ip {
+        IpAddr::V4(v4) => b.push_attr(attr_type, &v4.octets()),
+        IpAddr::V6(v6) => b.push_attr(attr_type, &v6.octets()),
+    }
+}
+
+pub fn build_done_msg(seq: u32, pid: u32) -> Vec<u8> {
+    let mut b = NetlinkMsgBuilder::new(NLMSG_DONE, NLM_F_MULTI, seq, pid);
+    b.push_payload(&0i32.to_ne_bytes());
+    b.finish()
+}
+
+pub fn build_error_msg(orig: NlMsgHeader, pid: u32, error: i32) -> Vec<u8> {
+    let mut b = NetlinkMsgBuilder::new(NLMSG_ERROR, 0, orig.nlmsg_seq, pid);
+    let err = NlMsgErr { error, msg: orig };
+    b.push_payload(&err.to_bytes());
+    b.finish()
+}
