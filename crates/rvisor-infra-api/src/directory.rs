@@ -21,14 +21,15 @@
 //!   private key material ONLY to authorized remote-signer queries, and always redacts
 //!   private key bytes in `Debug`, `Display`, and public metadata views.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt;
 use std::net::SocketAddr;
 use std::sync::{Arc, RwLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rvisor_protocol::{JobId, TenantId};
 
+use crate::service_auth::ServiceAuthMode;
 use crate::tenancy::{constant_time_eq, encode_hex, fill_random_bytes};
 
 /// Default platform wildcard apps domain (`<label>.apps.rvisor.local`).
@@ -493,6 +494,8 @@ pub enum IngressTarget {
         network_id: u64,
         port: u16,
         tls_mode: IngressTlsMode,
+        /// Recorded for the warden's TLS end, which is where a single job's check will sit.
+        auth_mode: ServiceAuthMode,
     },
     ReplicaPool {
         service_id: String,
@@ -502,6 +505,7 @@ pub enum IngressTarget {
         scale_from_zero: bool,
         drain_timeout_ms: u32,
         replicas: Vec<ReplicaEndpoint>,
+        auth_mode: ServiceAuthMode,
     },
 }
 
@@ -583,6 +587,123 @@ struct IngressDirectoryInner {
     custom_domains: BTreeMap<String, CustomDomainRecord>,
     routes: BTreeMap<String, IngressRouteRecord>,
     acme_http01: HashMap<(String, String), AcmeHttp01Challenge>,
+    /// `service_id -> hosts` of its replica-pool routes; mirrors `routes`.
+    service_hosts: HashMap<String, BTreeSet<String>>,
+    /// Platform labels freed by a delete, held for their last owner (see [`ReleasedLabels`]).
+    released: ReleasedLabels,
+}
+
+/// How long a deleted platform label stays reserved for the tenant that last held it.
+pub const RELEASED_LABEL_HOLD: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+/// Reservations one tenant may hold; past it, that tenant's oldest is dropped.
+pub const MAX_RELEASED_LABELS_PER_TENANT: usize = 1024;
+
+/// A freed platform label is held for its last owner, so clients that still send that owner's
+/// tokens to the host cannot hand them to a tenant that claims it next.
+#[derive(Default)]
+struct ReleasedLabels {
+    /// `host -> (last owner, when it was freed)`.
+    by_host: HashMap<String, (TenantId, Instant)>,
+    by_tenant: HashMap<TenantId, VecDeque<String>>,
+}
+
+impl ReleasedLabels {
+    /// The tenant `host` is held for, if the hold is still running.
+    fn holder(&self, host: &str, now: Instant) -> Option<TenantId> {
+        self.by_host
+            .get(host)
+            .filter(|(_, at)| now.saturating_duration_since(*at) < RELEASED_LABEL_HOLD)
+            .map(|(tid, _)| *tid)
+    }
+
+    fn release(&mut self, host: String, tenant_id: TenantId, now: Instant) {
+        self.forget(&host);
+        let queue = self.by_tenant.entry(tenant_id).or_default();
+        queue.push_back(host.clone());
+        let evicted = (queue.len() > MAX_RELEASED_LABELS_PER_TENANT)
+            .then(|| queue.pop_front())
+            .flatten();
+        self.by_host.insert(host, (tenant_id, now));
+        if let Some(old) = evicted {
+            self.by_host.remove(&old);
+        }
+    }
+
+    fn forget(&mut self, host: &str) {
+        if let Some((tid, _)) = self.by_host.remove(host)
+            && let Some(queue) = self.by_tenant.get_mut(&tid)
+        {
+            queue.retain(|h| h != host);
+            if queue.is_empty() {
+                self.by_tenant.remove(&tid);
+            }
+        }
+    }
+}
+
+fn effective_service_auth(
+    guard: &IngressDirectoryInner,
+    service_id: &str,
+) -> Option<(TenantId, ServiceAuthMode)> {
+    let mut found: Option<(TenantId, ServiceAuthMode)> = None;
+    let hosts = guard.service_hosts.get(service_id)?;
+    for route in hosts.iter().filter_map(|h| guard.routes.get(h)) {
+        let IngressTarget::ReplicaPool {
+            service_id: sid,
+            tenant_id,
+            auth_mode,
+            ..
+        } = &route.target
+        else {
+            return None;
+        };
+        if sid != service_id || *tenant_id != route.tenant_id {
+            return None;
+        }
+        found = match found {
+            None => Some((*tenant_id, *auth_mode)),
+            Some((owner, _)) if owner != *tenant_id => return None,
+            Some((owner, mode)) if mode.requires_token() => Some((owner, mode)),
+            Some((owner, _)) => Some((owner, *auth_mode)),
+        };
+    }
+    found
+}
+
+/// A lookup answers with the service's effective mode, not the one route's own declaration.
+fn lookup_target(guard: &IngressDirectoryInner, route: &IngressRouteRecord) -> IngressTarget {
+    let mut target = route.target.clone();
+    if let IngressTarget::ReplicaPool {
+        service_id,
+        auth_mode,
+        ..
+    } = &mut target
+    {
+        *auth_mode = effective_service_auth(guard, service_id)
+            .map_or(ServiceAuthMode::BearerToken, |(_, mode)| mode);
+    }
+    target
+}
+
+fn index_route(
+    hosts: &mut HashMap<String, BTreeSet<String>>,
+    route: &IngressRouteRecord,
+    add: bool,
+) {
+    let IngressTarget::ReplicaPool { service_id, .. } = &route.target else {
+        return;
+    };
+    if add {
+        hosts
+            .entry(service_id.clone())
+            .or_default()
+            .insert(route.hostname.clone());
+    } else if let Some(set) = hosts.get_mut(service_id) {
+        set.remove(&route.hostname);
+        if set.is_empty() {
+            hosts.remove(service_id);
+        }
+    }
 }
 
 /// Thread-safe shared-address ingress name & service directory (Issue #105).
@@ -651,6 +772,8 @@ impl IngressDirectory {
                 custom_domains: BTreeMap::new(),
                 routes: BTreeMap::new(),
                 acme_http01: HashMap::new(),
+                service_hosts: HashMap::new(),
+                released: ReleasedLabels::default(),
             })),
         })
     }
@@ -945,9 +1068,30 @@ impl IngressDirectory {
         is_admin: bool,
         raw_host: &str,
         exposure_mode: ExposureMode,
-        mut target: IngressTarget,
+        target: IngressTarget,
         cert_id: Option<u64>,
     ) -> Result<IngressRouteRecord, DirectoryError> {
+        self.upsert_route_replacing(
+            tenant_id,
+            is_admin,
+            raw_host,
+            exposure_mode,
+            target,
+            cert_id,
+        )
+        .map(|(rec, _)| rec)
+    }
+
+    /// [`Self::upsert_route`], also returning the route it replaced, taken under the same lock.
+    pub fn upsert_route_replacing(
+        &self,
+        tenant_id: TenantId,
+        is_admin: bool,
+        raw_host: &str,
+        exposure_mode: ExposureMode,
+        mut target: IngressTarget,
+        cert_id: Option<u64>,
+    ) -> Result<(IngressRouteRecord, Option<IngressRouteRecord>), DirectoryError> {
         let host = normalize_hostname(raw_host)?;
         if let IngressTarget::ReplicaPool {
             tenant_id: pool_tid,
@@ -997,6 +1141,14 @@ impl IngressDirectory {
             if let Some(existing) = guard.routes.get(&host)
                 && !is_admin
                 && existing.tenant_id != tenant_id
+            {
+                return Err(DirectoryError::DomainAlreadyClaimed(host));
+            }
+            if !is_admin
+                && guard
+                    .released
+                    .holder(&host, Instant::now())
+                    .is_some_and(|holder| holder != tenant_id)
             {
                 return Err(DirectoryError::DomainAlreadyClaimed(host));
             }
@@ -1058,8 +1210,14 @@ impl IngressDirectory {
             version: ver,
             updated_at_unix_ms: now_unix_ms(),
         };
-        guard.routes.insert(host, rec.clone());
-        Ok(rec)
+        let inner = &mut *guard;
+        inner.released.forget(&host);
+        let replaced = inner.routes.insert(host, rec.clone());
+        if let Some(old) = &replaced {
+            index_route(&mut inner.service_hosts, old, false);
+        }
+        index_route(&mut inner.service_hosts, &rec, true);
+        Ok((rec, replaced))
     }
 
     /// Delete an ingress route owned by `tenant_id` (or any route if `is_admin`).
@@ -1081,7 +1239,39 @@ impl IngressDirectory {
         }
         let removed = guard.routes.remove(&host);
         guard.directory_version = guard.directory_version.saturating_add(1);
+        if let Some(r) = &removed {
+            let inner = &mut *guard;
+            index_route(&mut inner.service_hosts, r, false);
+            if r.domain_kind == DomainKind::PlatformWildcard {
+                inner
+                    .released
+                    .release(host.clone(), r.tenant_id, Instant::now());
+            }
+        }
+        // Tombstone: a verified custom domain whose route is deleted needs fresh proof before
+        // anyone (its old owner included) can route it again, so a dangling CNAME is inert.
+        let ver = guard.directory_version;
+        if removed
+            .as_ref()
+            .is_some_and(|r| r.domain_kind == DomainKind::Custom)
+            && let Some(domain) = guard.custom_domains.get_mut(&host)
+            && matches!(domain.ownership, DomainOwnership::Verified { .. })
+        {
+            domain.ownership = DomainOwnership::Revoked;
+            domain.version = ver;
+            domain.updated_at_unix_ms = now_unix_ms();
+            guard.acme_http01.retain(|(h, _), _| h != &host);
+        }
         Ok(removed)
+    }
+
+    /// Owner, effective auth mode and `directory_version` of a replica-pool service, over every
+    /// route naming it. `None` if no route does or if routes disagree on the owner. The service
+    /// is public only if every one of its routes says so.
+    pub fn service_auth(&self, service_id: &str) -> Option<(TenantId, ServiceAuthMode, u64)> {
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        effective_service_auth(&guard, service_id.trim())
+            .map(|(owner, mode)| (owner, mode, guard.directory_version))
     }
 
     /// Fail-closed SNI hostname lookup consumed by `rvisor-infra-edge`.
@@ -1151,7 +1341,7 @@ impl IngressDirectory {
                     tenant_id: route.tenant_id,
                     domain_kind: DomainKind::PlatformWildcard,
                     exposure_mode: route.exposure_mode,
-                    target: route.target.clone(),
+                    target: lookup_target(&guard, route),
                     cert_id,
                     cert_tenant_id,
                     ownership: None,
@@ -1191,7 +1381,7 @@ impl IngressDirectory {
                             tenant_id: route.tenant_id,
                             domain_kind: DomainKind::Custom,
                             exposure_mode: route.exposure_mode,
-                            target: route.target.clone(),
+                            target: lookup_target(&guard, route),
                             cert_id: route.cert_id.unwrap_or(0),
                             cert_tenant_id: route.tenant_id,
                             ownership: Some(domain.ownership.clone()),
@@ -1817,6 +2007,7 @@ mod tests {
             network_id: 10,
             port: 8080,
             tls_mode: IngressTlsMode::Terminate,
+            auth_mode: Default::default(),
         };
 
         // 1. Platform wildcard single label accepted and resolves immediately.
@@ -1934,6 +2125,7 @@ mod tests {
                 },
                 scale_from_zero: true,
                 drain_timeout_ms: 15_000,
+                auth_mode: Default::default(),
                 replicas: vec![ReplicaEndpoint {
                     job_id: JobId::new(1, 2),
                     endpoint: "[fd00::1:2]:8443".into(),
@@ -2093,6 +2285,7 @@ mod tests {
                 network_id: 5,
                 port: 443,
                 tls_mode: IngressTlsMode::Terminate,
+                auth_mode: Default::default(),
             },
             Some(42),
         )
@@ -2130,6 +2323,7 @@ mod tests {
                 network_id: 6,
                 port: 443,
                 tls_mode: IngressTlsMode::Terminate,
+                auth_mode: Default::default(),
             },
             None,
         )
@@ -2189,6 +2383,7 @@ mod tests {
                     balancing_policy: BalancingPolicy::RoundRobin,
                     scale_from_zero: true,
                     drain_timeout_ms: 5_000,
+                    auth_mode: Default::default(),
                     replicas: vec![ReplicaEndpoint {
                         job_id: JobId::new(0, 1),
                         endpoint: "not-a-valid-sockaddr".to_owned(),
@@ -2218,6 +2413,7 @@ mod tests {
                     balancing_policy: BalancingPolicy::RoundRobin,
                     scale_from_zero: true,
                     drain_timeout_ms: 5_000,
+                    auth_mode: Default::default(),
                     replicas: vec![ReplicaEndpoint {
                         job_id: JobId::new(0, 99),
                         endpoint: "127.0.0.1:9999".to_owned(),
@@ -2244,6 +2440,7 @@ mod tests {
                 balancing_policy: BalancingPolicy::RoundRobin,
                 scale_from_zero: true,
                 drain_timeout_ms: 5_000,
+                auth_mode: Default::default(),
                 replicas: vec![ReplicaEndpoint {
                     job_id: JobId::new(0, 2),
                     endpoint: "127.0.0.1:8082".to_owned(),
@@ -2310,5 +2507,69 @@ mod tests {
             .unwrap();
         assert_eq!(mat_rb.cert_id, 1);
         assert_eq!(mat_rb.private_key.as_bytes(), b"KEY-V1");
+    }
+
+    #[test]
+    fn released_label_hold_expires() {
+        let mut held = ReleasedLabels::default();
+        let t0 = Instant::now();
+        held.release("a.apps.rvisor.local".into(), 1, t0);
+        let at = |d: Duration| held.holder("a.apps.rvisor.local", t0 + d);
+        assert_eq!(at(Duration::ZERO), Some(1));
+        assert_eq!(at(RELEASED_LABEL_HOLD - Duration::from_secs(1)), Some(1));
+        assert_eq!(at(RELEASED_LABEL_HOLD), None);
+    }
+
+    #[test]
+    fn released_label_holds_are_bounded_per_tenant() {
+        let dir = IngressDirectory::new("apps.rvisor.local").unwrap();
+        let target = |n: u64| IngressTarget::SingleJob {
+            job_id: JobId::new(0, n),
+            network_id: 1,
+            port: 80,
+            tls_mode: IngressTlsMode::Terminate,
+            auth_mode: Default::default(),
+        };
+        let host = |i: usize| format!("l{i}.apps.rvisor.local");
+        for i in 0..=MAX_RELEASED_LABELS_PER_TENANT {
+            dir.upsert_route(
+                1,
+                false,
+                &host(i),
+                ExposureMode::SharedProxy,
+                target(1),
+                None,
+            )
+            .unwrap();
+            dir.delete_route(1, false, &host(i)).unwrap();
+        }
+        // The oldest hold was dropped to stay within the cap; the newest is still held.
+        dir.upsert_route(
+            2,
+            false,
+            &host(0),
+            ExposureMode::SharedProxy,
+            target(2),
+            None,
+        )
+        .unwrap();
+        let last = host(MAX_RELEASED_LABELS_PER_TENANT);
+        assert!(matches!(
+            dir.upsert_route(2, false, &last, ExposureMode::SharedProxy, target(2), None),
+            Err(DirectoryError::DomainAlreadyClaimed(_))
+        ));
+        dir.upsert_route(1, false, &last, ExposureMode::SharedProxy, target(1), None)
+            .unwrap();
+        let guard = dir.inner.read().unwrap();
+        assert!(guard.released.by_host.len() <= MAX_RELEASED_LABELS_PER_TENANT);
+        assert_eq!(
+            guard.released.by_host.len(),
+            guard
+                .released
+                .by_tenant
+                .values()
+                .map(VecDeque::len)
+                .sum::<usize>()
+        );
     }
 }
