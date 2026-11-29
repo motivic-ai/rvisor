@@ -1,6 +1,9 @@
 #![forbid(unsafe_code)]
 
-//! Durable 3-node regional replication: write throughput and latency per replication path.
+//! Durable 3-node Raft regional replication: write throughput and latency.
+//!
+//! The hand-rolled `ReplicateLogBatch` path this was compared against was removed after the
+//! measurement recorded in `BENCHMARKS.md`.
 //!
 //! ```sh
 //! cargo test --release -p rvisor-infra-data --test replication_bench -- --ignored --nocapture --test-threads=1
@@ -17,8 +20,7 @@ use std::time::{Duration, Instant};
 use rvisor_blob::MemoryStore;
 use rvisor_infra_data::{
     CreateOrOpenReq, DataClient, DataError, DataRaftStateMachine, DataServer, DataServerHandle,
-    DataService, DataServiceConfig, DurabilityMode, ListenEndpoint, LocalWalDataLog, ObjectKind,
-    RaftDataLog, SystemClock,
+    DataService, DataServiceConfig, ListenEndpoint, ObjectKind, RaftDataLog, SystemClock,
 };
 use rvisor_infra_log::raft::{
     BoundRaftNode, ClusterConfig, RaftConfig, RaftNode, ReplicatedLog, WalDurability,
@@ -56,12 +58,6 @@ impl Drop for TempDirGuard {
 }
 
 #[derive(Copy, Clone, Debug, Eq, Hash, PartialEq)]
-enum ReplPath {
-    HandRolled,
-    Raft,
-}
-
-#[derive(Copy, Clone, Debug, Eq, Hash, PartialEq)]
 enum Op {
     CounterAdd,
     RingAppend,
@@ -91,50 +87,6 @@ fn serve(svc: DataService) -> DataServerHandle {
     DataServer::bind(ListenEndpoint::Tcp("127.0.0.1:0".into()), Arc::new(svc))
         .expect("bind DataServer")
         .spawn()
-}
-
-fn wal(dir: &Path) -> Arc<LocalWalDataLog> {
-    Arc::new(LocalWalDataLog::open(dir, DurabilityMode::WalFdatasyncGroupCommit).expect("wal"))
-}
-
-fn start_hand_rolled() -> Group {
-    let dir = TempDirGuard::new("hand");
-    let mut servers = Vec::new();
-    let mut peers = Vec::new();
-    for i in 1..=2 {
-        let svc = DataService::open(
-            DataServiceConfig::default(),
-            wal(&dir.path().join(format!("f{i}"))),
-            Arc::new(MemoryStore::new()),
-            Arc::new(SystemClock::new()),
-        )
-        .expect("open follower");
-        let s = serve(svc);
-        peers.push(s.bound_addr().to_string());
-        servers.push(s);
-    }
-    let cfg = DataServiceConfig {
-        peers,
-        ..DataServiceConfig::default()
-    };
-    let leader = serve(
-        DataService::open(
-            cfg,
-            wal(&dir.path().join("leader")),
-            Arc::new(MemoryStore::new()),
-            Arc::new(SystemClock::new()),
-        )
-        .expect("open leader"),
-    );
-    let leader_addr = leader.bound_addr().to_string();
-    servers.push(leader);
-    Group {
-        addrs: vec![leader_addr.clone()],
-        leader: leader_addr,
-        servers,
-        rafts: Vec::new(),
-        _dir: dir,
-    }
 }
 
 fn start_raft() -> Group {
@@ -260,21 +212,21 @@ impl Writer {
 
 /// `clients` threads, each on its own object, issue one durable op at a time.
 fn run_cell(group: &Group, op: Op, clients: usize) -> Cell {
+    let kind = match op {
+        Op::CounterAdd => ObjectKind::Counter,
+        Op::RingAppend => ObjectKind::Ring,
+    };
     let start = Arc::new(Barrier::new(clients + 1));
     let workers: Vec<_> = (0..clients)
         .map(|t| {
             let mut w = Writer::new(group.addrs.clone(), group.leader.clone());
+            let req = CreateOrOpenReq::named(kind, "bench", format!("{op:?}-{t}"));
+            let obj = w
+                .call(|c| c.create_or_open(&req))
+                .expect("create object")
+                .object_id;
             let start = Arc::clone(&start);
             thread::spawn(move || {
-                let kind = match op {
-                    Op::CounterAdd => ObjectKind::Counter,
-                    Op::RingAppend => ObjectKind::Ring,
-                };
-                let req = CreateOrOpenReq::named(kind, "bench", format!("{op:?}-{t}"));
-                let obj = w
-                    .call(|c| c.create_or_open(&req))
-                    .expect("create object")
-                    .object_id;
                 let one = |w: &mut Writer| match op {
                     Op::CounterAdd => w.call(|c| c.counter_add(obj, 1, true)).is_some(),
                     Op::RingAppend => w
@@ -332,53 +284,40 @@ fn run_cell(group: &Group, op: Op, clients: usize) -> Cell {
 
 #[test]
 #[ignore = "benchmark: run with --release --ignored --nocapture"]
-fn bench_durable_3node_replication_paths() {
-    let mut results: HashMap<(ReplPath, Op, usize), Vec<Cell>> = HashMap::new();
+fn bench_durable_3node_raft() {
+    let mut results: HashMap<(Op, usize), Vec<Cell>> = HashMap::new();
     for trial in 1..=TRIALS {
-        let mut order = [ReplPath::HandRolled, ReplPath::Raft];
-        if trial % 2 == 0 {
-            order.reverse();
-        }
-        for path in order {
-            for op in [Op::CounterAdd, Op::RingAppend] {
-                for clients in CLIENTS {
-                    let group = match path {
-                        ReplPath::HandRolled => start_hand_rolled(),
-                        ReplPath::Raft => start_raft(),
-                    };
-                    let cell = run_cell(&group, op, clients);
-                    println!(
-                        "trial={trial} path={path:?} op={op:?} clients={clients} ops/s={:.0} p50_us={} p99_us={} redirects={} errors={}",
-                        cell.ops_per_s, cell.p50_us, cell.p99_us, cell.redirects, cell.errors
-                    );
-                    results.entry((path, op, clients)).or_default().push(cell);
-                }
+        for op in [Op::CounterAdd, Op::RingAppend] {
+            for clients in CLIENTS {
+                let group = start_raft();
+                let cell = run_cell(&group, op, clients);
+                println!(
+                    "trial={trial} op={op:?} clients={clients} ops/s={:.0} p50_us={} p99_us={} redirects={} errors={}",
+                    cell.ops_per_s, cell.p50_us, cell.p99_us, cell.redirects, cell.errors
+                );
+                results.entry((op, clients)).or_default().push(cell);
             }
         }
     }
 
-    println!(
-        "\n| op | clients | path | ops/s (min-max) | p50 us (min-max) | p99 us (min-max) | errors |"
-    );
-    println!("|---|---:|---|---:|---:|---:|---:|");
+    println!("\n| op | clients | ops/s (min-max) | p50 us (min-max) | p99 us (min-max) | errors |");
+    println!("|---|---:|---:|---:|---:|---:|");
     for op in [Op::CounterAdd, Op::RingAppend] {
         for clients in CLIENTS {
-            for path in [ReplPath::HandRolled, ReplPath::Raft] {
-                let cells = &results[&(path, op, clients)];
-                let span = |f: &dyn Fn(&Cell) -> f64| {
-                    let v: Vec<f64> = cells.iter().map(f).collect();
-                    let lo = v.iter().copied().fold(f64::INFINITY, f64::min);
-                    let hi = v.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-                    format!("{lo:.0}-{hi:.0}")
-                };
-                println!(
-                    "| {op:?} | {clients} | {path:?} | {} | {} | {} | {} |",
-                    span(&|c| c.ops_per_s),
-                    span(&|c| c.p50_us as f64),
-                    span(&|c| c.p99_us as f64),
-                    cells.iter().map(|c| c.errors).sum::<u64>()
-                );
-            }
+            let cells = &results[&(op, clients)];
+            let span = |f: &dyn Fn(&Cell) -> f64| {
+                let v: Vec<f64> = cells.iter().map(f).collect();
+                let lo = v.iter().copied().fold(f64::INFINITY, f64::min);
+                let hi = v.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                format!("{lo:.0}-{hi:.0}")
+            };
+            println!(
+                "| {op:?} | {clients} | {} | {} | {} | {} |",
+                span(&|c| c.ops_per_s),
+                span(&|c| c.p50_us as f64),
+                span(&|c| c.p99_us as f64),
+                cells.iter().map(|c| c.errors).sum::<u64>()
+            );
         }
     }
 }

@@ -270,6 +270,17 @@ impl<L: ReplicatedLog + ?Sized> RaftDataLog<L> {
         }
     }
 
+    /// A proposal that fails with `NotLeader` after it was handed to Raft may still commit under
+    /// the next leader, so it is reported as an ambiguous `Timeout`, never as a clean redirect.
+    fn map_propose_error(&self, err: RaftError) -> DataError {
+        match err {
+            RaftError::NotLeader { .. } | RaftError::StaleLeaderTerm { .. } => DataError::Timeout(
+                format!("leadership lost before commit, outcome unknown: {err}"),
+            ),
+            other => self.map_raft_error(other),
+        }
+    }
+
     pub(crate) fn map_raft_error(&self, err: RaftError) -> DataError {
         match err {
             RaftError::NotLeader {
@@ -327,10 +338,11 @@ impl RaftDataLog<RaftNode<DataRaftStateMachine>> {
 
 impl<L: ReplicatedLog + ?Sized> DataLog for RaftDataLog<L> {
     fn append(&self, payload: &[u8]) -> Result<u64, DataError> {
+        self.check_leader()?;
         let receipt = self
             .log
             .propose(payload.to_vec())
-            .map_err(|e| self.map_raft_error(e))?;
+            .map_err(|e| self.map_propose_error(e))?;
         Ok(receipt.index)
     }
 
@@ -338,22 +350,12 @@ impl<L: ReplicatedLog + ?Sized> DataLog for RaftDataLog<L> {
         if payloads.is_empty() {
             return Ok(Vec::new());
         }
+        self.check_leader()?;
         let receipts = self
             .log
             .propose_batch(payloads.to_vec())
-            .map_err(|e| self.map_raft_error(e))?;
+            .map_err(|e| self.map_propose_error(e))?;
         Ok(receipts.into_iter().map(|r| r.index).collect())
-    }
-
-    fn append_replicated(
-        &self,
-        _index: u64,
-        _term: LeaderTerm,
-        _payload: &[u8],
-    ) -> Result<u64, DataError> {
-        Err(DataError::InvalidArgument(
-            "append_replicated is managed internally by Raft consensus".into(),
-        ))
     }
 
     fn replay_from(&self, from_index: u64) -> Result<Vec<DataLogEntry>, DataError> {

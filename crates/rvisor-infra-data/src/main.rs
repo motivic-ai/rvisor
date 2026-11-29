@@ -46,7 +46,6 @@ struct CliArgs {
     region: String,
     region_id: u32,
     durability: DurabilityMode,
-    peers: Vec<String>,
     raft: Option<RaftArgs>,
     remote_regions: HashMap<String, String>,
     blob_spill_threshold: usize,
@@ -64,7 +63,6 @@ fn usage() -> &'static str {
        --region <name>                  Local region name (default: local)\n\
        --region-id <u32>                Local numeric region ID (default: 1)\n\
        --durability <mode>              WAL mode: memory | buffered | fdatasync (default: fdatasync if --state-dir, else memory)\n\
-       --peer <addr>                    Hand-rolled regional replication peer address (repeatable)\n\
        --remote-region <name=addr>      Remote regional leader endpoint (repeatable)\n\
        --blob-spill-threshold <bytes>   Large-value blob spill threshold in bytes (default: 65536)\n\
        --max-connections <count>        Maximum concurrent client connections (default: 1024)\n\
@@ -108,7 +106,6 @@ fn parse_args(args: &[String]) -> Result<Option<CliArgs>, String> {
     let mut region = String::from("local");
     let mut region_id = 1u32;
     let mut durability: Option<DurabilityMode> = None;
-    let mut peers = Vec::new();
     let mut node_id: Option<NodeId> = None;
     let mut raft_listen: Option<String> = None;
     let mut raft_addr_file: Option<PathBuf> = None;
@@ -164,7 +161,6 @@ fn parse_args(args: &[String]) -> Result<Option<CliArgs>, String> {
                     }
                 });
             }
-            "--peer" => peers.push(next_val()?),
             "--node-id" => {
                 let v = next_val()?;
                 let id = v
@@ -236,9 +232,6 @@ fn parse_args(args: &[String]) -> Result<Option<CliArgs>, String> {
 
     let raft = match node_id {
         Some(node_id) => {
-            if !peers.is_empty() {
-                return Err("--peer cannot be combined with --node-id (Raft mode)".into());
-            }
             let mut seen = vec![node_id];
             for p in &raft_peers {
                 if seen.contains(&p.id) {
@@ -271,7 +264,6 @@ fn parse_args(args: &[String]) -> Result<Option<CliArgs>, String> {
         region,
         region_id,
         durability: resolved_durability,
-        peers,
         raft,
         remote_regions,
         blob_spill_threshold,
@@ -383,7 +375,6 @@ fn run() -> Result<(), String> {
         region_name: cli.region.clone(),
         region_id: cli.region_id,
         blob_spill_threshold: cli.blob_spill_threshold,
-        peers: cli.peers.clone(),
         remote_regions: cli.remote_regions.clone(),
         ..DataServiceConfig::default()
     };

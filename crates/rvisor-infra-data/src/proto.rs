@@ -203,7 +203,6 @@ pub enum Opcode {
     // Replication & Cross-Region Sync (0x07xx)
     SyncDictDelta = 0x0701,
     SyncCounterDelta = 0x0702,
-    ReplicateLogBatch = 0x0703,
 }
 
 impl Opcode {
@@ -256,7 +255,6 @@ impl Opcode {
 
             0x0701 => Some(Self::SyncDictDelta),
             0x0702 => Some(Self::SyncCounterDelta),
-            0x0703 => Some(Self::ReplicateLogBatch),
 
             _ => None,
         }
@@ -1315,20 +1313,6 @@ pub struct CounterDeltaSlot {
     pub region_id: u32,
     pub pos: u64,
     pub neg: u64,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ReplicateLogEntry {
-    pub index: u64,
-    pub term: u64,
-    pub payload: Vec<u8>,
-}
-
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-pub struct ReplicateLogBatchResp {
-    pub success: bool,
-    pub match_index: u64,
-    pub current_term: u64,
 }
 
 /// Helper to read a frame while ignoring spurious `WouldBlock`/`TimedOut` on idle sockets only
