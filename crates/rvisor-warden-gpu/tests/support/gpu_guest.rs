@@ -258,6 +258,238 @@ fn nvidia_steps() -> Result<(), c_int> {
     Ok(())
 }
 
+// `fds` mode: the driver's own layouts (never instantiated, only measured), for ioctls
+// whose parameter block names other descriptors. Must match `gpu_chardev.rs`.
+use std::mem::offset_of;
+
+#[allow(dead_code)]
+#[repr(C)]
+struct NvPciInfo {
+    domain: u32,
+    bus: u8,
+    slot: u8,
+    function: u8,
+    vendor_id: u16,
+    device_id: u16,
+}
+
+#[allow(dead_code)]
+#[repr(C)]
+struct NvCardInfo {
+    valid: u8,
+    pci_info: NvPciInfo,
+    gpu_id: u32,
+    interrupt_line: u16,
+    reg_address: u64,
+    reg_size: u64,
+    fb_address: u64,
+    fb_size: u64,
+    minor_number: u32,
+    dev_name: [u8; 10],
+}
+
+#[allow(dead_code)]
+#[repr(C)]
+struct NvAllocOsEvent {
+    h_client: u32,
+    h_device: u32,
+    fd: u32,
+    status: u32,
+}
+
+#[allow(dead_code)]
+#[repr(C)]
+struct Nvos33WithFd {
+    h_client: u32,
+    h_device: u32,
+    h_memory: u32,
+    offset: u64,
+    length: u64,
+    p_linear_address: u64,
+    status: u32,
+    flags: u32,
+    fd: i32,
+}
+
+#[allow(dead_code)]
+#[repr(C)]
+struct UvmMmInitialize {
+    uvm_fd: i32,
+    rm_status: u32,
+}
+
+#[allow(dead_code)]
+#[repr(C)]
+struct UvmRegisterGpu {
+    gpu_uuid: [u8; 16],
+    numa_enabled: u8,
+    numa_node_id: i32,
+    rm_ctrl_fd: i32,
+    h_client: u32,
+    h_smc_part_ref: u32,
+    rm_status: u32,
+}
+
+const O_CREAT: c_int = 0o100;
+const O_PATH: c_int = 0o10000000;
+const CARD_TABLE: usize = NV_MAX_DEVICES * size_of::<NvCardInfo>();
+const NV_ESC_CARD_INFO_REAL: u32 = iowr(NV_MAGIC, 0xC8, CARD_TABLE as u32);
+const NV_ESC_ATTACH_ONE_GPU: u32 = iowr(NV_MAGIC, 0xD4, 4);
+const NV_ESC_REGISTER_FD: u32 = iowr(NV_MAGIC, 0xC9, 4);
+const NV_ESC_ALLOC_OS_EVENT: u32 = iowr(NV_MAGIC, 0xCE, size_of::<NvAllocOsEvent>() as u32);
+const NV_ESC_RM_MAP_MEMORY: u32 = iowr(NV_MAGIC, 0x4E, size_of::<Nvos33WithFd>() as u32);
+const UVM_INITIALIZE: u32 = 0x3000_0001;
+const UVM_REGISTER_GPU: u32 = 0x25;
+const UVM_MM_INITIALIZE: u32 = 0x4B;
+const VISIBLE_GPU_UUID: [u8; 16] = [0xBB; 16];
+const DRIVER_STATUS: u32 = 0x77;
+/// First id of the proxy's descriptor side table: an id, never a number in this task's table.
+const PROXY_FD_ID_BASE: c_int = 100;
+
+unsafe extern "C" {
+    fn dup2(old: c_int, new: c_int) -> c_int;
+}
+
+fn put_u32(buf: &mut [u8], off: usize, v: u32) {
+    buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+}
+
+/// Prints `OUT <name> <hex>`: what an ioctl copied out, for the host's leak scan.
+fn dump(name: &str, buf: &[u8]) {
+    let hex: String = buf.iter().map(|b| format!("{b:02x}")).collect();
+    say(&format!("OUT {name} {hex}\n"));
+}
+
+/// Issues `req` on `on` with `fd` at `fd_off` of `block`; `Ok` when it failed with `EINVAL`
+/// and copied nothing out.
+fn refused(on: c_int, req: u32, block: &[u8], fd_off: usize, fd: c_int) -> Result<(), ()> {
+    let mut sent = block.to_vec();
+    put_u32(&mut sent, fd_off, fd as u32);
+    let mut buf = sent.clone();
+    expect_errno(ioctl_ptr(on, req, buf.as_mut_ptr()), EINVAL)?;
+    if buf == sent { Ok(()) } else { Err(()) }
+}
+
+fn fd_steps() -> Result<(), c_int> {
+    let ctl_a = open_dev(b"/dev/nvidiactl\0");
+    let ctl_b = open_dev(b"/dev/nvidiactl\0");
+    let gpu = open_dev(b"/dev/nvidia0\0");
+    let uvm = open_dev(b"/dev/nvidia-uvm\0");
+    let uvm_mm = open_dev(b"/dev/nvidia-uvm\0");
+    let null = open_dev(b"/dev/null\0");
+    let file = unsafe { open(b"/scratch\0".as_ptr().cast(), O_RDWR | O_CREAT, 0o600) };
+    let path = unsafe { open(b"/dev/nvidiactl\0".as_ptr().cast(), O_PATH) };
+    if [ctl_a, ctl_b, gpu, uvm, uvm_mm, null, file, path].iter().any(|&fd| fd < 0) {
+        return Err(60);
+    }
+    // The second control file lives on at a number unrelated to open order; its first
+    // number stays closed.
+    let ctl = unsafe { dup2(ctl_b, 40) };
+    if ctl != 40 || unsafe { close(ctl_b) } != 0 {
+        return Err(61);
+    }
+    let not_gpu_files =
+        [file, path, null, 1, ctl_b, -1, 9999, PROXY_FD_ID_BASE, PROXY_FD_ID_BASE + 1];
+
+    // Enumeration in the driver's layout: one card, renumbered, then attached by its id.
+    let mut cards = [0xABu8; CARD_TABLE];
+    if ioctl_ptr(ctl_a, NV_ESC_CARD_INFO_REAL, cards.as_mut_ptr()) != 0 {
+        return Err(62);
+    }
+    let (first, rest) = cards.split_at(size_of::<NvCardInfo>());
+    let device_id_off = offset_of!(NvCardInfo, pci_info) + offset_of!(NvPciInfo, device_id);
+    let gpu_id = u32_at(first, offset_of!(NvCardInfo, gpu_id));
+    if first[offset_of!(NvCardInfo, valid)] != 1
+        || gpu_id != VIRTUAL_GPU_ID
+        || u32_at(first, offset_of!(NvCardInfo, minor_number)) != 0
+        || u16::from_le_bytes([first[device_id_off], first[device_id_off + 1]])
+            != ASSIGNED_PCI_DEVICE_ID
+        || rest.iter().any(|&b| b != 0)
+    {
+        return Err(63);
+    }
+    dump("card_info", first);
+    let mut ids = [gpu_id];
+    if ioctl_ptr(ctl_a, NV_ESC_ATTACH_ONE_GPU, ids.as_mut_ptr()) != 0 || ids[0] != gpu_id {
+        return Err(64);
+    }
+
+    // NV_ESC_REGISTER_FD: `ctl_fd` must be a control file of this sandbox.
+    let mut reg_fd = ctl.to_le_bytes();
+    if ioctl_ptr(gpu, NV_ESC_REGISTER_FD, reg_fd.as_mut_ptr()) != 0 || reg_fd != ctl.to_le_bytes() {
+        return Err(65);
+    }
+    for (i, bad) in not_gpu_files.into_iter().chain([uvm, gpu]).enumerate() {
+        refused(gpu, NV_ESC_REGISTER_FD, &[0; 4], 0, bad).map_err(|()| 70 + i as c_int)?;
+    }
+
+    // NV_ESC_ALLOC_OS_EVENT and NV_ESC_RM_MAP_MEMORY: any frontend file.
+    let mut event = [0u8; size_of::<NvAllocOsEvent>()];
+    let event_fd = offset_of!(NvAllocOsEvent, fd);
+    put_u32(&mut event, event_fd, ctl as u32);
+    let sent = event;
+    if ioctl_ptr(ctl_a, NV_ESC_ALLOC_OS_EVENT, event.as_mut_ptr()) != 0
+        || u32_at(&event, event_fd) != ctl as u32
+        || u32_at(&event, offset_of!(NvAllocOsEvent, status)) != DRIVER_STATUS
+    {
+        return Err(81);
+    }
+    dump("alloc_os_event", &event);
+    for (i, bad) in not_gpu_files.into_iter().chain([uvm]).enumerate() {
+        refused(ctl_a, NV_ESC_ALLOC_OS_EVENT, &sent, event_fd, bad)
+            .map_err(|()| 100 + i as c_int)?;
+    }
+    let mut map = [0u8; size_of::<Nvos33WithFd>()];
+    let map_fd = offset_of!(Nvos33WithFd, fd);
+    put_u32(&mut map, map_fd, gpu as u32);
+    let sent = map;
+    if ioctl_ptr(ctl_a, NV_ESC_RM_MAP_MEMORY, map.as_mut_ptr()) != 0
+        || u32_at(&map, map_fd) != gpu as u32
+        || u32_at(&map, offset_of!(Nvos33WithFd, status)) != DRIVER_STATUS
+    {
+        return Err(82);
+    }
+    dump("rm_map_memory", &map);
+    refused(ctl_a, NV_ESC_RM_MAP_MEMORY, &sent, map_fd, file).map_err(|()| 83)?;
+    refused(ctl_a, NV_ESC_RM_MAP_MEMORY, &sent, map_fd, uvm).map_err(|()| 84)?;
+
+    // UVM: `uvmFd` must be a UVM file, `rmCtrlFd` a frontend file.
+    let mut init = [0u8; 16];
+    if ioctl_ptr(uvm, UVM_INITIALIZE, init.as_mut_ptr()) != 0 || init != [0u8; 16] {
+        return Err(85);
+    }
+    let mut mm = [0u8; size_of::<UvmMmInitialize>()];
+    put_u32(&mut mm, 0, uvm as u32);
+    let sent = mm;
+    if ioctl_ptr(uvm_mm, UVM_MM_INITIALIZE, mm.as_mut_ptr()) != 0 || mm != sent {
+        return Err(86);
+    }
+    dump("uvm_mm_initialize", &mm);
+    for (i, bad) in not_gpu_files.into_iter().chain([ctl, gpu]).enumerate() {
+        refused(uvm_mm, UVM_MM_INITIALIZE, &sent, 0, bad).map_err(|()| 120 + i as c_int)?;
+    }
+    let mut register = [0u8; size_of::<UvmRegisterGpu>()];
+    let rm_ctrl_fd = offset_of!(UvmRegisterGpu, rm_ctrl_fd);
+    register[..16].copy_from_slice(&VISIBLE_GPU_UUID);
+    put_u32(&mut register, rm_ctrl_fd, ctl as u32);
+    let sent = register;
+    if ioctl_ptr(uvm, UVM_REGISTER_GPU, register.as_mut_ptr()) != 0 || register != sent {
+        return Err(87);
+    }
+    dump("uvm_register_gpu", &register);
+    // A negative `rmCtrlFd` means "no RM client" and is not a descriptor.
+    for (i, bad) in not_gpu_files.into_iter().filter(|&fd| fd >= 0).chain([uvm]).enumerate() {
+        refused(uvm, UVM_REGISTER_GPU, &sent, rm_ctrl_fd, bad).map_err(|()| 140 + i as c_int)?;
+    }
+
+    for fd in [file, path, null, ctl, ctl_a, gpu, uvm, uvm_mm] {
+        if unsafe { close(fd) } != 0 {
+            return Err(88);
+        }
+    }
+    Ok(())
+}
+
 fn dxg_enum_first(dxg: c_int) -> Result<AdapterInfo, c_int> {
     let mut count = EnumAdapters3 { filter: ENUM_FILTER_ALL, ..Default::default() };
     if ioctl_ptr(dxg, LX_DXENUMADAPTERS3, &mut count) != 0 || count.adapter_count != 1 {
@@ -551,6 +783,7 @@ pub extern "C" fn main(argc: c_int, argv: *const *const i8) -> c_int {
         std::str::from_utf8(arg(i)).ok().and_then(|s| s.parse().ok()).unwrap_or(default)
     };
     let result = match arg(1) {
+        b"fds" => fd_steps(),
         b"nvidia" => nvidia_steps(),
         b"dxg" => dxg_steps(),
         b"bench" => bench_steps(parse(2, 2000), parse(3, 3)),

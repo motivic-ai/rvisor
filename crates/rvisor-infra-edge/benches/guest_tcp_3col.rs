@@ -1358,21 +1358,29 @@ done
         }
     }
 
+    /// Runs the switch on its own thread: the production event loop ([`Switch::run`]), or with
+    /// `GUEST_TCP_3COL_SWITCH_LOOP=spin` the pre-event-loop pump (spin, yield, 50 us sleeps).
     struct SwitchPumpGuard {
+        sw: Arc<Switch>,
         stop: Arc<AtomicBool>,
         handle: Option<JoinHandle<()>>,
     }
 
     impl SwitchPumpGuard {
         fn spawn(sw: Arc<Switch>) -> Self {
+            let spin = std::env::var("GUEST_TCP_3COL_SWITCH_LOOP").is_ok_and(|v| v == "spin");
             let stop = Arc::new(AtomicBool::new(false));
-            let stop_bg = Arc::clone(&stop);
+            let (bg, stop_bg) = (Arc::clone(&sw), Arc::clone(&stop));
             let handle = thread::Builder::new()
                 .name("rvisor-bench-switch-pump".to_owned())
                 .spawn(move || {
+                    if !spin {
+                        bg.run();
+                        return;
+                    }
                     let mut idle_iters = 0u32;
                     while !stop_bg.load(Ordering::Acquire) {
-                        if sw.poll_once() > 0 {
+                        if bg.poll_once() > 0 {
                             idle_iters = 0;
                         } else {
                             idle_iters = idle_iters.saturating_add(1);
@@ -1388,6 +1396,7 @@ done
                 })
                 .expect("spawn switch pump");
             Self {
+                sw,
                 stop,
                 handle: Some(handle),
             }
@@ -1395,6 +1404,7 @@ done
 
         fn stop_and_join(&mut self) {
             self.stop.store(true, Ordering::Release);
+            self.sw.stop();
             if let Some(h) = self.handle.take() {
                 let _ = h.join();
             }
@@ -3555,6 +3565,10 @@ pub extern "C" fn main(argc: c_int, argv: *const *const u8) -> c_int {
             "=== End-to-End 3-Column Live Guest TCP Benchmark (native Linux | gVisor runsc | rvisor) ==="
         );
         println!("trials={TRIALS}");
+        println!(
+            "switch_loop={}",
+            std::env::var("GUEST_TCP_3COL_SWITCH_LOOP").unwrap_or_else(|_| "epoll".to_owned())
+        );
         println!(
             "workload1_loopback: rtt_warmup={LO_RTT_WARMUP} rtt_iters={LO_RTT_ITERS} (64 B ping-pong), bulk={LO_BULK_CHUNKS}x{LO_BULK_CHUNK_BYTES} B ({} MiB)",
             (LO_BULK_CHUNKS * LO_BULK_CHUNK_BYTES) / (1024 * 1024)
