@@ -6,6 +6,7 @@
 
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, VecDeque};
+use std::env;
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -17,15 +18,17 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use rvisor_protocol::{
-    AdmitDecision, Attempt, BlobId, CancelRequest, CancelResponse, CancelStatus, DrainRequest,
-    DrainResponse, ExitReason, ExitRecord, ExitReport, JobId, JobLimits, JoinRequest, LeaderTerm,
-    LeaseRenewRequest, LeaseRenewResponse, LeaseTerm, MIN_SUPPORTED_PROTOCOL_VERSION,
-    PROTOCOL_VERSION, PlacementEpoch, PreemptionOutcome, ReadyOutcome, RefusalReason, RequestId,
-    SnapshotMode, SnapshotParts, SnapshotRequest, SnapshotResponse, SnapshotStatus,
-    SpawnAdmitReply, SpawnBatch, SpawnItem, SpawnReadyEvent, SpawnSource, TerminateRequest,
-    TerminateResponse, TerminateStatus, WorkerId, WorkerMessage, is_supported_version,
+    AdmitDecision, Attempt, BlobId, CancelRequest, CancelResponse, CancelStatus,
+    DEFAULT_FRAME_VERSION, DrainRequest, DrainResponse, ExitReason, ExitRecord, ExitReport, JobId,
+    JobLimits, JobRuntime, JoinRequest, LeaderTerm, LeaseRenewRequest, LeaseRenewResponse,
+    LeaseTerm, MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION, PlacementEpoch, PreemptionOutcome,
+    ReadyOutcome, RefusalReason, RequestId, SnapshotMode, SnapshotParts, SnapshotRequest,
+    SnapshotResponse, SnapshotStatus, SpawnAdmitReply, SpawnBatch, SpawnItem, SpawnReadyEvent,
+    SpawnSource, TerminateRequest, TerminateResponse, TerminateStatus, WorkerId, WorkerMessage,
+    is_supported_version,
 };
 
+use crate::bare;
 use crate::cli::WorkerConfig;
 use crate::exposure::{
     ExposureConfig, ExposureTracker, SnapshotBackend, SnapshotTask, WardenSnapshotBackend,
@@ -674,6 +677,7 @@ impl WorkerShared {
                 // Remove per-sandbox files ONLY after the worker journal has durably
                 // captured the ExitRecord in `exit_outbox`.
                 let _ = fs::remove_file(socket_path);
+                let _ = fs::remove_dir_all(bare::job_dir(exit_journal_path));
                 let _ = fs::remove_file(exit_journal_path);
             }
             Err(err) => {
@@ -688,6 +692,14 @@ impl WorkerShared {
         }
 
         self.outbox_cv.notify_all();
+    }
+
+    pub(crate) fn remaining_fenced_lease_ms(&self) -> u64 {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.self_fenced {
+            return 0;
+        }
+        state.remaining_fenced_lease_ms(Instant::now())
     }
 
     fn next_correlation_id(&self) -> u64 {
@@ -801,7 +813,7 @@ pub fn run(config: WorkerConfig) -> io::Result<()> {
 
     let mut recovered_sandboxes: HashMap<JobId, ActiveSandboxEntry> = HashMap::new();
     let mut reattached_wardens: Vec<ReattachedWarden> = Vec::new();
-    let mut consumed_exit_journals: Vec<(PathBuf, Option<PathBuf>)> = Vec::new();
+    let mut consumed_exit_journals: Vec<(PathBuf, PathBuf, bool)> = Vec::new();
     let mut used_cpu_millis: u32 = 0;
     let mut used_memory_mib: u32 = 0;
 
@@ -812,12 +824,11 @@ pub fn run(config: WorkerConfig) -> io::Result<()> {
                 used_cpu_millis = used_cpu_millis.saturating_add(active.limits.cpu_millis);
                 used_memory_mib = used_memory_mib.saturating_add(active.limits.memory_mib);
                 let initial_bytes = u64::from(active.limits.memory_mib).saturating_mul(1024 * 1024);
-                exposure.register_job(
-                    active.job_id,
-                    initial_bytes,
-                    PreemptionOutcome::Move,
-                    Instant::now(),
-                );
+                let outcome = match active.runtime {
+                    JobRuntime::Bare => PreemptionOutcome::Terminate,
+                    JobRuntime::Rvisor => PreemptionOutcome::Move,
+                };
+                exposure.register_job(active.job_id, initial_bytes, outcome, Instant::now());
                 let endpoint = active.control_socket_path.to_string_lossy().into_owned();
                 request_index.insert(
                     (active.request_id, active.attempt),
@@ -863,12 +874,11 @@ pub fn run(config: WorkerConfig) -> io::Result<()> {
                     }
                 }
                 exit_outbox.insert((record.job_id, record.attempt, record.epoch), record);
-                if consume_exit_journal {
-                    consumed_exit_journals
-                        .push((active.control_socket_path, Some(active.exit_journal_path)));
-                } else {
-                    consumed_exit_journals.push((active.control_socket_path, None));
-                }
+                consumed_exit_journals.push((
+                    active.control_socket_path,
+                    active.exit_journal_path,
+                    consume_exit_journal,
+                ));
             }
         }
     }
@@ -1005,10 +1015,11 @@ pub fn run(config: WorkerConfig) -> io::Result<()> {
 
     if journal_dirty {
         journal.save(&worker_state.snapshot_journal())?;
-        for (sock, ej) in consumed_exit_journals {
+        for (sock, exit_journal, consumed) in consumed_exit_journals {
             let _ = fs::remove_file(sock);
-            if let Some(ej_path) = ej {
-                let _ = fs::remove_file(ej_path);
+            let _ = fs::remove_dir_all(bare::job_dir(&exit_journal));
+            if consumed {
+                let _ = fs::remove_file(exit_journal);
             }
         }
     }
@@ -1119,10 +1130,12 @@ pub fn run(config: WorkerConfig) -> io::Result<()> {
     );
 
     // Spawn inbound `--listen` accept loop so direct control callers (e.g. terminate) also work.
+    // A peer there negotiated nothing, so it is answered at a version an N-1 caller reads.
     let listener_shared = Arc::clone(&shared);
+    let peer_version = negotiated_protocol_version.min(DEFAULT_FRAME_VERSION);
     match thread::Builder::new()
         .name("worker-listen".into())
-        .spawn(move || run_inbound_listener(listener, listener_shared, negotiated_protocol_version))
+        .spawn(move || run_inbound_listener(listener, listener_shared, peer_version))
     {
         Ok(h) => bg_threads.push(h),
         Err(err) => {
@@ -1392,6 +1405,12 @@ fn run_connection_loop(
         };
 
         let (hdr, msg) = frame;
+        // An inbound `--listen` peer is unauthenticated: it may only deliver a direct
+        // `TerminateRequest` (the API's path). Everything else arrives on the outbound
+        // control-plane session the worker opened itself.
+        if is_inbound_peer && !matches!(msg, WorkerMessage::TerminateRequest(_)) {
+            continue;
+        }
         match msg {
             WorkerMessage::SpawnBatch(batch) => {
                 if let Err(err) = handle_spawn_batch(&shared, &writer, hdr.correlation_id, batch) {
@@ -1408,9 +1427,13 @@ fn run_connection_loop(
                 }
             }
             WorkerMessage::TerminateRequest(req) => {
-                if let Err(err) =
-                    handle_terminate_request(&shared, &writer, hdr.correlation_id, req)
-                {
+                if let Err(err) = handle_terminate_request(
+                    &shared,
+                    &writer,
+                    hdr.correlation_id,
+                    req,
+                    is_inbound_peer,
+                ) {
                     eprintln!(
                         "rvisor-worker: journal persistence error during TerminateRequest: {err}"
                     );
@@ -1428,9 +1451,7 @@ fn run_connection_loop(
                 handle_exit_ack(&shared, job_id, attempt, epoch);
             }
             WorkerMessage::LeaseRenewResponse(resp) => {
-                // Accept lease renewal replies ONLY from the outbound control-plane
-                // session; inbound `--listen` peers must never extend or revoke the lease.
-                if !is_inbound_peer && shared.negotiated_protocol_version >= 2 {
+                if shared.negotiated_protocol_version >= 2 {
                     handle_lease_renew_response(&shared, hdr.correlation_id, resp);
                 }
             }
@@ -1746,6 +1767,17 @@ fn admit_fresh_item(
 
     let initial_exposure_bytes = u64::from(item.limits.memory_mib).saturating_mul(1024 * 1024);
     let is_manifest = matches!(item.source, SpawnSource::Manifest { .. });
+    let bare = matches!(item.source, SpawnSource::Bare { .. });
+    let bare_bin = if bare && bare::SUPPORTED {
+        env::current_exe().ok()
+    } else {
+        None
+    };
+    let outcome = if bare {
+        PreemptionOutcome::Terminate
+    } else {
+        PreemptionOutcome::Move
+    };
 
     // Enforce the exact same `<= now_ms` cutoff used by `prune_expired_entries`
     // and `handle_cancel_request`: once a request's deadline has passed, its
@@ -1758,7 +1790,9 @@ fn admit_fresh_item(
         Some(RefusalReason::Draining)
     } else if let Err(reason) = spec_validation {
         Some(reason)
-    } else if is_manifest && shared.negotiated_protocol_version < 2 {
+    } else if (is_manifest && shared.negotiated_protocol_version < 2)
+        || (bare && bare_bin.is_none())
+    {
         Some(RefusalReason::UnsupportedBuild)
     } else if state.sandboxes.contains_key(&item.job_id) {
         Some(RefusalReason::InvalidSpec)
@@ -1770,9 +1804,7 @@ fn admit_fresh_item(
     {
         Some(RefusalReason::Tombstoned)
     } else if !state.can_fit(item.limits)
-        || !state
-            .exposure
-            .can_admit(initial_exposure_bytes, PreemptionOutcome::Move)
+        || !state.exposure.can_admit(initial_exposure_bytes, outcome)
     {
         Some(RefusalReason::NoCapacity)
     } else {
@@ -1790,7 +1822,11 @@ fn admit_fresh_item(
         return Ok(ItemAdmission::Refuse(reason));
     }
 
-    let prestarted = shared.pool.try_acquire();
+    let prestarted = if bare {
+        None
+    } else {
+        shared.pool.try_acquire()
+    };
     let pool_stage = if prestarted.is_some() {
         "pool_hit"
     } else {
@@ -1806,11 +1842,11 @@ fn admit_fresh_item(
         shared.sandbox_paths(item.job_id, item.attempt, item.epoch)
     };
     let now = Instant::now();
-    let lease_fence_deadline = state.fenced_lease_deadline();
-    let lease_deadline_ms = state.remaining_fenced_lease_ms(now);
-    let control = Arc::new(SandboxControl::new_with_version(
-        shared.negotiated_protocol_version,
-    ));
+    // v3 changed no warden message, and a fresh warden has agreed to nothing yet.
+    let warden_protocol_version = shared
+        .negotiated_protocol_version
+        .min(DEFAULT_FRAME_VERSION);
+    let control = Arc::new(SandboxControl::new_with_version(warden_protocol_version));
     let key = (item.request_id, item.attempt);
 
     let record = ActiveSandboxRecord {
@@ -1823,6 +1859,11 @@ fn admit_fresh_item(
         deadline_unix_ms: item.deadline_unix_ms,
         control_socket_path: socket_path.clone(),
         exit_journal_path: exit_journal_path.clone(),
+        runtime: if bare {
+            JobRuntime::Bare
+        } else {
+            JobRuntime::Rvisor
+        },
     };
 
     if leader_term_advanced {
@@ -1852,22 +1893,19 @@ fn admit_fresh_item(
     // Placement is durably admitted and accounted locally: advance per-shard
     // placement watermark and register initial exposure bytes.
     state.watermarks.record_applied(item.job_id);
-    state.exposure.register_job(
-        item.job_id,
-        initial_exposure_bytes,
-        PreemptionOutcome::Move,
-        now,
-    );
+    state
+        .exposure
+        .register_job(item.job_id, initial_exposure_bytes, outcome, now);
+    let bare_job_dir = bare.then(|| bare::job_dir(&exit_journal_path));
 
     Ok(ItemAdmission::Launch(Box::new(FreshLaunchSpec {
         item,
         worker_id: state.worker_id,
-        lease_fence_deadline,
-        lease_deadline_ms,
-        warden_protocol_version: shared.negotiated_protocol_version,
+        warden_protocol_version,
         socket_path,
         exit_journal_path,
-        warden_bin: shared.warden_bin.clone(),
+        warden_bin: bare_bin.unwrap_or_else(|| shared.warden_bin.clone()),
+        bare_job_dir,
         inherit_warden_stdout: shared.inherit_warden_stdout,
         blob_dir: shared.blob_dir.clone(),
         correlation_id,
@@ -1961,11 +1999,14 @@ fn handle_cancel_request(
     Ok(())
 }
 
+/// An inbound `--listen` peer is unauthenticated, so its request never moves the worker's
+/// leader term, and a wrong lease term is answered like an unknown job.
 fn handle_terminate_request(
     shared: &WorkerShared,
     writer: &FrameWriter,
     correlation_id: u64,
     req: TerminateRequest,
+    inbound: bool,
 ) -> io::Result<()> {
     enum Lookup {
         Immediate(TerminateStatus),
@@ -1975,14 +2016,15 @@ fn handle_terminate_request(
     let lookup = {
         let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
-        if state.self_fenced
-            || req.lease_term != state.lease_term
-            || state.lease_expired(now)
-            || req.leader_term < state.highest_leader_term
+        if state.self_fenced || state.lease_expired(now) {
+            Lookup::Immediate(TerminateStatus::StaleTerm)
+        } else if inbound && req.lease_term != state.lease_term {
+            Lookup::Immediate(TerminateStatus::NotFound)
+        } else if req.lease_term != state.lease_term || req.leader_term < state.highest_leader_term
         {
             Lookup::Immediate(TerminateStatus::StaleTerm)
         } else {
-            if req.leader_term > state.highest_leader_term {
+            if !inbound && req.leader_term > state.highest_leader_term {
                 let prev = state.highest_leader_term;
                 state.highest_leader_term = req.leader_term;
                 if let Err(err) = shared.persist_locked(&state) {
@@ -2278,6 +2320,8 @@ fn handle_snapshot_request(
             if let Some(entry) = state.sandboxes.get(&req.job_id) {
                 if entry.record.epoch != req.epoch {
                     Lookup::Immediate(SnapshotStatus::StaleTerm, "stale placement epoch".into())
+                } else if entry.record.runtime == JobRuntime::Bare {
+                    Lookup::Immediate(SnapshotStatus::Failed, "a bare job has no snapshot".into())
                 } else if !entry.control.is_alive() {
                     Lookup::Immediate(
                         SnapshotStatus::AlreadyExited,
@@ -3344,6 +3388,7 @@ mod tests {
                     deadline_unix_ms: 4_000_000_000_000,
                     control_socket_path: tmp.0.join("s.sock"),
                     exit_journal_path: tmp.0.join("s.exit"),
+                    runtime: JobRuntime::Rvisor,
                 },
                 control: Arc::clone(&control),
             },
@@ -3450,6 +3495,7 @@ mod tests {
                     deadline_unix_ms: 4_000_000_000_000,
                     control_socket_path: tmp.0.join("s.sock"),
                     exit_journal_path: tmp.0.join("s.exit"),
+                    runtime: JobRuntime::Rvisor,
                 },
                 control: Arc::clone(&control),
             },
@@ -3538,6 +3584,7 @@ mod tests {
                         deadline_unix_ms: 4_000_000_000_000,
                         control_socket_path: tmp.0.join("s.sock"),
                         exit_journal_path: tmp.0.join("s.exit"),
+                        runtime: JobRuntime::Rvisor,
                     },
                     control: Arc::clone(&control),
                 },
@@ -3722,6 +3769,7 @@ mod tests {
                         deadline_unix_ms: 4_000_000_000_000,
                         control_socket_path: tmp.0.join("s.sock"),
                         exit_journal_path: tmp.0.join("s.exit"),
+                        runtime: JobRuntime::Rvisor,
                     },
                     control: Arc::clone(&control),
                 },
@@ -3824,6 +3872,7 @@ mod tests {
                 memory_mib: 64,
             },
             deadline_unix_ms: 4_000_000_000_000,
+            tenant_id: 0,
         };
         let mut guard = shared.state.lock().unwrap();
         let resolved = check_locked_fence_or_existing(

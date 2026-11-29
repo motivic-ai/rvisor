@@ -3,7 +3,7 @@
 use std::fmt;
 use std::io;
 
-use rvisor_blob::{BlobError, BlobId, format_key};
+use rvisor_blob::{BlobError, BlobId, FamilyId, format_key};
 
 /// Why a blob reference encountered during garbage-collection mark was broken.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -60,6 +60,12 @@ pub enum RegistryError {
     InvalidInput(String),
     /// Requested registry item does not exist.
     NotFound(String),
+    /// A registration named a blob that is in no store global mark reads roots from.
+    BlobNotUploaded(BlobId),
+    /// A registration found the snapshot's lease lapsed, so GC may have swept what it references.
+    LeaseLapsed(BlobId),
+    /// A family's base image is still uploaded, with everything it references, so it stays pinned.
+    BaseImageInUse(FamilyId),
     /// Underlying blob store or envelope error.
     Blob(BlobError),
     /// A live root provider failed during mark; GC aborts fail-closed and deletes nothing.
@@ -81,6 +87,21 @@ impl fmt::Display for RegistryError {
             Self::InvalidGcConfig(msg) => write!(f, "invalid GC configuration: {msg}"),
             Self::InvalidInput(msg) => write!(f, "invalid registry input: {msg}"),
             Self::NotFound(msg) => write!(f, "registry entry not found: {msg}"),
+            Self::BlobNotUploaded(id) => write!(
+                f,
+                "blob {} is not in the store; upload it before registering it",
+                format_key(id).unwrap_or_else(|_| format!("{id:?}"))
+            ),
+            Self::LeaseLapsed(id) => write!(
+                f,
+                "the lease of snapshot {} has lapsed; upload it and every blob it references again, then register it again",
+                format_key(id).unwrap_or_else(|_| format!("{id:?}"))
+            ),
+            Self::BaseImageInUse(fid) => write!(
+                f,
+                "the base image of family {} is still uploaded and whole; only a lost one can be unpinned",
+                fid.0
+            ),
             Self::Blob(err) => write!(f, "blob error: {err}"),
             Self::RootSource { source, message } => {
                 write!(f, "root source '{source}' failed: {message}")

@@ -8,11 +8,16 @@
 //! - `linux-test <crate> [filter...] [--unconfined] [--rebuild]`: runs `<crate>`'s tests on Linux
 //!   (natively on Linux; inside the arm64 Linux dev container on macOS)
 //! - `conform [args...]`: runs the conformance harness (`rvisor-conformance`, release build)
-//! - `bench <name> [args...]`: runs benchmarks and scoreboards (`rvisor-bench`, release build)
+//! - `bench <name> [args...]`: runs benchmarks and scoreboards (`rvisor-bench`, release build);
+//!   `bench net` runs `cargo bench -p rvisor-infra-edge --bench guest_tcp_3col`;
+//!   `bench storage` runs the storage swath's `storage_runsc_bench` and `snapshot_runsc_bench`
 //! - `local-stack [args...]`: runs the one-command local stack (`rvisor local up`)
 //! - `e2e [args...]`: runs the Python SDK unit tests and unified `e2e/run_e2e.py` suite
-//! - `fixtures [--arch arm64|x86_64|all]`: builds the musl-static gate test binaries under `target/fixtures/`
-//!   and fetches a pinned static musl `busybox` (choice and costs in `BENCHMARKS.md`)
+//! - `fixtures [--arch arm64|x86_64|all] [--ubuntu]`: builds the musl-static gate test binaries under
+//!   `target/fixtures/` and fetches a pinned static musl `busybox`; `--ubuntu` also fetches and unpacks
+//!   a pinned Ubuntu 24.04 root filesystem (choices and costs in `BENCHMARKS.md`)
+
+mod untar;
 
 use std::env;
 use std::fs;
@@ -35,6 +40,12 @@ const BUSYBOX_APK_SHA256_AARCH64: &str =
     "6fd7ea97062beb51fa785ba858f823e1dfe4daf6bfa91ff4d5359b1061988c69";
 const BUSYBOX_APK_SHA256_X86_64: &str =
     "feef45f02f31ee30b6b47eed9b643a0f99e63a21a08a90e7c680066a712405bd";
+/// Canonical's `ubuntu-base` tarball for 24.04.5, the last point release Canonical plans for 24.04.
+const UBUNTU_BASE_URL: &str = "https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release";
+const UBUNTU_BASE_SHA256_ARM64: &str =
+    "a91d5a93010193712d346d761372b7c9db6dfcf093893161c64ca107f05914f2";
+const UBUNTU_BASE_SHA256_AMD64: &str =
+    "e77b6f10c2590cef872b33ee9f635a0e3fd1f57fb074c0e52b5c7f56147a0c86";
 const EM_X86_64: u16 = 62;
 const EM_AARCH64: u16 = 183;
 
@@ -103,10 +114,14 @@ fn print_usage() {
          \x20                                        Run <crate>'s tests on Linux (native or arm64 dev container)\n\
          \x20 conform [args...]                      Run conformance suite in release mode (rvisor-conformance)\n\
          \x20 bench <name> [args...]                 Run benchmark or scoreboard in release mode (e.g. `bench join`)\n\
+         \x20 bench net [args...]                    Run the network swath's guest TCP bench (`guest_tcp_3col`)\n\
+         \x20 bench storage                          Run the storage swath's 3-column benches (rootfs/volume, snapshot)\n\
          \x20 local-stack [up|smoke] [--no-build] [args...]\n\
          \x20                                        Build fresh binaries and run `rvisor local <up|smoke>`\n\
          \x20 e2e [--no-build] [args...]             Run Python SDK unit tests and `e2e/run_e2e.py`\n\
-         \x20 fixtures [--arch arm64|x86_64|all]     Build musl-static gate test fixtures"
+         \x20 fixtures [--arch arm64|x86_64|all] [--ubuntu]\n\
+         \x20                                        Build musl-static gate test fixtures; with --ubuntu, also\n\
+         \x20                                        fetch and unpack the pinned Ubuntu 24.04 root filesystem"
     );
 }
 
@@ -208,6 +223,9 @@ fn cmd_test(root: &Path, args: &[String]) -> Result<(), String> {
             cmd.env("RVISOR_X86_64_FIXTURES_DIR", x86_64_dir);
         }
     }
+    if let Some(dir) = ubuntu_fixture_dir(root, env::consts::ARCH) {
+        cmd.env("RVISOR_UBUNTU_FIXTURE_DIR", dir);
+    }
 
     run_checked(&mut cmd, &format!("cargo test -p {crate_name}"))
 }
@@ -246,6 +264,9 @@ fn cmd_linux_test(root: &Path, args: &[String]) -> Result<(), String> {
                 cmd.env("RVISOR_X86_64_FIXTURES_DIR", x86_64_dir);
             }
         }
+        if let Some(dir) = ubuntu_fixture_dir(root, env::consts::ARCH) {
+            cmd.env("RVISOR_UBUNTU_FIXTURE_DIR", dir);
+        }
         return run_checked(&mut cmd, &format!("native linux test -p {crate_name}"));
     }
 
@@ -277,6 +298,12 @@ fn cmd_linux_test(root: &Path, args: &[String]) -> Result<(), String> {
                     "RVISOR_X86_64_FIXTURES_DIR=/work/target/fixtures/x86_64-linux-musl",
                 ]);
             }
+        }
+        if ubuntu_fixture_dir(root, "aarch64").is_some() {
+            docker.args([
+                "-e",
+                "RVISOR_UBUNTU_FIXTURE_DIR=/work/target/fixtures/aarch64-linux-gnu",
+            ]);
         }
         if unconfined {
             docker.args(["--security-opt", "seccomp=unconfined"]);
@@ -315,6 +342,9 @@ fn cmd_bench(root: &Path, args: &[String]) -> Result<(), String> {
     if args.is_empty() {
         return Err("usage: cargo xtask bench <name> [args...] (try `cargo xtask bench list` or `cargo xtask bench join`)".into());
     }
+    if args[0] == "storage" {
+        return bench_storage(root, &args[1..]);
+    }
     if args[0] == "create" {
         let mut build = Command::new("cargo");
         build.current_dir(root).args([
@@ -332,10 +362,66 @@ fn cmd_bench(root: &Path, args: &[String]) -> Result<(), String> {
         run_checked(&mut build, "build create-bench binaries (--release)")?;
     }
     let mut cmd = Command::new("cargo");
-    cmd.current_dir(root)
-        .args(["run", "--release", "-p", "rvisor-bench", "--"])
-        .args(args);
+    cmd.current_dir(root);
+    if args[0] == "net" {
+        cmd.args([
+            "bench",
+            "-p",
+            "rvisor-infra-edge",
+            "--bench",
+            "guest_tcp_3col",
+        ]);
+        if args.len() > 1 {
+            cmd.arg("--").args(&args[1..]);
+        }
+    } else {
+        cmd.args(["run", "--release", "-p", "rvisor-bench", "--"])
+            .args(args);
+    }
     run_checked(&mut cmd, "cargo xtask bench (--release)")
+}
+
+const STORAGE_BENCHES: [(&str, &str); 2] = [
+    ("rvisor-image", "storage_runsc_bench"),
+    ("rvisor-warden", "snapshot_runsc_bench"),
+];
+
+fn bench_storage(root: &Path, args: &[String]) -> Result<(), String> {
+    if !args.is_empty() {
+        return Err("usage: cargo xtask bench storage (takes no arguments)".into());
+    }
+    let mut failed = Vec::new();
+    for (pkg, test) in STORAGE_BENCHES {
+        let target = ["test", "--release", "-p", pkg, "--test", test];
+        let mut build = Command::new("cargo");
+        build.current_dir(root).args(target).arg("--no-run");
+        let mut run = Command::new("timeout");
+        run.current_dir(root)
+            .args(["1800", "cargo"])
+            .args(target)
+            .args(["--", "--ignored", "--nocapture", "--test-threads=1"]);
+        let result =
+            run_checked(&mut build, &format!("build {test} (--release)")).and_then(|()| match run
+                .status()
+            {
+                Ok(s) if s.success() => Ok(()),
+                Ok(s) if s.code() == Some(124) => Err(format!("{test} timed out after 1800 s")),
+                Ok(s) => Err(format!("{test} failed ({s})")),
+                Err(e) => Err(format!("failed to spawn `timeout` for {test}: {e}")),
+            });
+        if let Err(e) = result {
+            eprintln!("{e}");
+            failed.push(test);
+        }
+    }
+    if failed.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "cargo xtask bench storage: failed: {}",
+            failed.join(", ")
+        ))
+    }
 }
 
 fn flag_value<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
@@ -525,8 +611,9 @@ enum FixtureArch {
     Auto,
 }
 
-fn parse_fixture_arch(args: &[String]) -> Result<FixtureArch, String> {
+fn parse_fixture_args(args: &[String]) -> Result<(FixtureArch, bool), String> {
     let mut arch = FixtureArch::Auto;
+    let mut ubuntu = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -546,19 +633,20 @@ fn parse_fixture_arch(args: &[String]) -> Result<FixtureArch, String> {
                     }
                 };
             }
+            "--ubuntu" => ubuntu = true,
             other => {
                 return Err(format!(
-                    "unknown `fixtures` argument `{other}` (usage: cargo xtask fixtures [--arch arm64|x86_64|all])"
+                    "unknown `fixtures` argument `{other}` (usage: cargo xtask fixtures [--arch arm64|x86_64|all] [--ubuntu])"
                 ));
             }
         }
         i += 1;
     }
-    Ok(arch)
+    Ok((arch, ubuntu))
 }
 
 fn cmd_fixtures(root: &Path, args: &[String]) -> Result<(), String> {
-    let arch = parse_fixture_arch(args)?;
+    let (arch, ubuntu) = parse_fixture_args(args)?;
     match arch {
         FixtureArch::Arm64 => {
             let out_dir = build_arm64_fixtures(root)?;
@@ -602,6 +690,22 @@ fn cmd_fixtures(root: &Path, args: &[String]) -> Result<(), String> {
                     "==> Skipped x86_64 fixture (`{MUSL_X86_64_TARGET}` not installed; run `rustup target add {MUSL_X86_64_TARGET}` to enable)"
                 );
             }
+        }
+    }
+    if ubuntu {
+        let arches: &[&str] = match arch {
+            FixtureArch::Arm64 => &["aarch64"],
+            FixtureArch::X86_64 => &["x86_64"],
+            FixtureArch::All => &["aarch64", "x86_64"],
+            FixtureArch::Auto if env::consts::ARCH == "aarch64" => &["aarch64"],
+            FixtureArch::Auto => &["x86_64"],
+        };
+        for arch in arches {
+            let dir = fetch_ubuntu(root, arch)?;
+            println!(
+                "==> Ubuntu 24.04 {arch} `ubuntu-base.tar.gz` and `ubuntu-rootfs/` in {}",
+                dir.display()
+            );
         }
     }
     Ok(())
@@ -954,31 +1058,12 @@ fn fetch_busybox(
     machine: u16,
 ) -> Result<(), String> {
     let cache_dir = root.join("target").join("fixtures").join("downloads");
-    fs::create_dir_all(&cache_dir)
-        .map_err(|e| format!("failed to create {}: {e}", cache_dir.display()))?;
     let apk = cache_dir.join(format!("{arch}-{BUSYBOX_APK}"));
-    if !apk.is_file() || sha256_file(&apk)? != sha256 {
-        let url = format!("{BUSYBOX_APK_URL}/{arch}/{BUSYBOX_APK}");
-        let tmp = unique_tmp_path(&apk);
-        let mut curl = Command::new("curl");
-        curl.args(["-fsSL", "--retry", "3", "--max-time", "300", "-o"])
-            .arg(&tmp)
-            .arg(&url);
-        let res = run_checked(&mut curl, &format!("download {url}")).and_then(|()| {
-            let got = sha256_file(&tmp)?;
-            if got != sha256 {
-                return Err(format!(
-                    "sha256 mismatch for {url}: expected {sha256}, got {got}"
-                ));
-            }
-            fs::rename(&tmp, &apk)
-                .map_err(|e| format!("failed to rename to {}: {e}", apk.display()))
-        });
-        if res.is_err() {
-            let _ = fs::remove_file(&tmp);
-            return res;
-        }
-    }
+    download_pinned(
+        &format!("{BUSYBOX_APK_URL}/{arch}/{BUSYBOX_APK}"),
+        sha256,
+        &apk,
+    )?;
 
     let dst = out_dir.join("busybox");
     if fixture_is_up_to_date(&apk, &dst) {
@@ -990,6 +1075,120 @@ fn fetch_busybox(
     });
     let _ = fs::remove_dir_all(&tmp_dir);
     res
+}
+
+/// Downloads `url` to `dst` unless `dst` already has the pinned digest.
+fn download_pinned(url: &str, sha256: &str, dst: &Path) -> Result<(), String> {
+    if dst.is_file() && sha256_file(dst)? == sha256 {
+        return Ok(());
+    }
+    if let Some(dir) = dst.parent() {
+        fs::create_dir_all(dir).map_err(|e| format!("failed to create {}: {e}", dir.display()))?;
+    }
+    let tmp = unique_tmp_path(dst);
+    let mut curl = Command::new("curl");
+    curl.args(["-fsSL", "--retry", "3", "--max-time", "300", "-o"])
+        .arg(&tmp)
+        .arg(url);
+    let res = run_checked(&mut curl, &format!("download {url}")).and_then(|()| {
+        let got = sha256_file(&tmp)?;
+        if got != sha256 {
+            return Err(format!(
+                "sha256 mismatch for {url}: expected {sha256}, got {got}"
+            ));
+        }
+        fs::rename(&tmp, dst).map_err(|e| format!("failed to rename to {}: {e}", dst.display()))
+    });
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    res
+}
+
+fn ubuntu_base(arch: &str) -> (&'static str, &'static str) {
+    match arch {
+        "aarch64" => ("arm64", UBUNTU_BASE_SHA256_ARM64),
+        _ => ("amd64", UBUNTU_BASE_SHA256_AMD64),
+    }
+}
+
+fn ubuntu_rootfs_is_current(out_dir: &Path, sha256: &str) -> bool {
+    out_dir.join("ubuntu-rootfs").is_dir()
+        && fs::read_to_string(out_dir.join("ubuntu-rootfs.sha256"))
+            .is_ok_and(|s| s.trim() == sha256)
+}
+
+/// `target/fixtures/<arch>-linux-gnu/`, once `fixtures --ubuntu` has installed the pinned release there.
+fn ubuntu_fixture_dir(root: &Path, arch: &str) -> Option<PathBuf> {
+    let dir = root
+        .join("target")
+        .join("fixtures")
+        .join(format!("{arch}-linux-gnu"));
+    ubuntu_rootfs_is_current(&dir, ubuntu_base(arch).1).then_some(dir)
+}
+
+/// Installs the pinned `ubuntu-base.tar.gz` in `target/fixtures/<arch>-linux-gnu/` and, beside it,
+/// the tree unpacked as the calling user (`ubuntu-rootfs/`), the list of what that unpack leaves out
+/// (`ubuntu-rootfs.dropped`) and the digest of the tarball the tree came from (`ubuntu-rootfs.sha256`).
+fn fetch_ubuntu(root: &Path, arch: &str) -> Result<PathBuf, String> {
+    let (deb_arch, sha256) = ubuntu_base(arch);
+    let out_dir = root
+        .join("target")
+        .join("fixtures")
+        .join(format!("{arch}-linux-gnu"));
+    let tarball = out_dir.join("ubuntu-base.tar.gz");
+    let url = format!("{UBUNTU_BASE_URL}/ubuntu-base-24.04.5-base-{deb_arch}.tar.gz");
+    download_pinned(&url, sha256, &tarball)?;
+
+    let rootfs = out_dir.join("ubuntu-rootfs");
+    let stamp = out_dir.join("ubuntu-rootfs.sha256");
+    if ubuntu_rootfs_is_current(&out_dir, sha256) {
+        return Ok(out_dir);
+    }
+    let tmp = unique_tmp_path(&rootfs);
+    let res = unpack_tar_gz(&tarball, &tmp).and_then(|dropped| {
+        if ubuntu_rootfs_is_current(&out_dir, sha256) {
+            return fs::remove_dir_all(&tmp)
+                .map_err(|e| format!("failed to remove {}: {e}", tmp.display()));
+        }
+        let install = || {
+            let _ = fs::remove_file(&stamp);
+            if rootfs.exists() {
+                fs::remove_dir_all(&rootfs)?;
+            }
+            fs::rename(&tmp, &rootfs)?;
+            fs::write(
+                out_dir.join("ubuntu-rootfs.dropped"),
+                dropped.join("\n") + "\n",
+            )?;
+            fs::write(&stamp, format!("{sha256}\n"))
+        };
+        install()
+            .map_err(|e: std::io::Error| format!("failed to install {}: {e}", rootfs.display()))
+    });
+    if res.is_err() {
+        let _ = fs::remove_dir_all(&tmp);
+    }
+    res.map(|()| out_dir)
+}
+
+fn unpack_tar_gz(tarball: &Path, dest: &Path) -> Result<Vec<String>, String> {
+    let mut gzip = Command::new("gzip")
+        .arg("-dc")
+        .arg(tarball)
+        .stdout(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("failed to spawn gzip: {e}"))?;
+    let stdout = gzip.stdout.take().expect("stdout was piped");
+    let res = untar::unpack(BufReader::new(stdout), dest);
+    let status = gzip
+        .wait()
+        .map_err(|e| format!("failed while waiting for gzip: {e}"))?;
+    let dropped = res?;
+    if !status.success() {
+        return Err(format!("gzip -dc {} failed ({status})", tarball.display()));
+    }
+    Ok(dropped)
 }
 
 fn extract_busybox(apk: &Path, tmp_dir: &Path, machine: u16) -> Result<PathBuf, String> {
@@ -2147,21 +2346,25 @@ mod tests {
     }
 
     #[test]
-    fn parse_fixture_arch_handles_flags() {
-        assert_eq!(parse_fixture_arch(&[]).unwrap(), FixtureArch::Auto);
+    fn parse_fixture_args_handles_flags() {
+        let parse = |args: &[&str]| {
+            parse_fixture_args(&args.iter().map(|a| (*a).to_owned()).collect::<Vec<_>>())
+        };
+        assert_eq!(parse(&[]).unwrap(), (FixtureArch::Auto, false));
         assert_eq!(
-            parse_fixture_arch(&["--arch".into(), "arm64".into()]).unwrap(),
-            FixtureArch::Arm64
+            parse(&["--arch", "arm64"]).unwrap(),
+            (FixtureArch::Arm64, false)
         );
         assert_eq!(
-            parse_fixture_arch(&["--arch".into(), "x86_64".into()]).unwrap(),
-            FixtureArch::X86_64
+            parse(&["--arch", "x86_64"]).unwrap(),
+            (FixtureArch::X86_64, false)
         );
         assert_eq!(
-            parse_fixture_arch(&["--arch".into(), "all".into()]).unwrap(),
-            FixtureArch::All
+            parse(&["--ubuntu", "--arch", "all"]).unwrap(),
+            (FixtureArch::All, true)
         );
-        assert!(parse_fixture_arch(&["--arch".into(), "riscv64".into()]).is_err());
+        assert_eq!(parse(&["--ubuntu"]).unwrap(), (FixtureArch::Auto, true));
+        assert!(parse(&["--arch", "riscv64"]).is_err());
     }
 
     #[test]

@@ -71,7 +71,7 @@
 //! not share an in-process `migration_epoch` may see a transient 404 unless they retry `main`
 //! once.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
@@ -80,13 +80,14 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, UNIX_EPOCH};
 
 use rvisor_blob::{
-    BlobClass, BlobError, BlobId, BlobMeta, BlobStore, IndexEnvelope, LocalDirStore, S3Store,
+    BlobClass, BlobError, BlobId, BlobMeta, BlobStore, FamilyArenaStore, LocalDirStore, S3Store,
     hex_encode,
 };
 
 use crate::clock::{Clock, SystemClock};
 use crate::error::{DanglingReason, DanglingRef, RegistryError};
-use crate::gc::{GarbageCollector, GcReport};
+use crate::family::FamilyRegistry;
+use crate::gc::{FamilyArenas, GarbageCollector, GcReport, Traced, trace_roots};
 use crate::registry::ManifestRegistry;
 use crate::roots::{LiveRootSource, VolumeRootSource};
 
@@ -1434,6 +1435,7 @@ pub struct StagingGarbageCollector {
     store: StagingBlobStore<dyn StagingTier>,
     live_roots: Arc<dyn LiveRootSource>,
     volume_roots: Arc<dyn VolumeRootSource>,
+    families: Option<FamilyArenas>,
     clock: Arc<dyn Clock>,
     collect_lock: Mutex<()>,
 }
@@ -1442,6 +1444,7 @@ impl std::fmt::Debug for StagingGarbageCollector {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("StagingGarbageCollector")
             .field("config", &self.config)
+            .field("has_family_registry", &self.families.is_some())
             .finish()
     }
 }
@@ -1465,9 +1468,25 @@ impl StagingGarbageCollector {
             store,
             live_roots,
             volume_roots,
+            families: None,
             clock,
             collect_lock: Mutex::new(()),
         })
+    }
+
+    /// Attach a [`FamilyRegistry`] so staging mark protects every active family's `base_image`,
+    /// active profile / hot-set hint blobs, and live non-family snapshots, reading index blobs
+    /// absent from the tier out of `arena` (see [`GarbageCollector::with_family_registry`]).
+    pub fn with_family_registry(
+        mut self,
+        families: Arc<FamilyRegistry>,
+        arena: Arc<FamilyArenaStore>,
+    ) -> Self {
+        self.families = Some(FamilyArenas {
+            registry: families,
+            arena,
+        });
+        self
     }
 
     /// Return the active [`StagingGcConfig`].
@@ -1490,79 +1509,28 @@ impl StagingGarbageCollector {
 
         // Gather ONLY committed roots — no pre-upload reservations or MarkLease needed!
         let mut root_ids = self.registry.collect_committed_roots(mark_start_ms);
+        if let Some(fa) = &self.families {
+            root_ids.extend(fa.registry.global_roots_at(mark_start_ms));
+        }
         let live_job_roots = self.live_roots.live_job_roots()?;
         let volume_roots = self.volume_roots.live_volume_roots()?;
 
         root_ids.extend(live_job_roots);
         root_ids.extend(volume_roots.iter_all());
 
-        let mut marked: HashSet<BlobId> = HashSet::new();
-        let mut parent_of: HashMap<BlobId, Option<BlobId>> = HashMap::new();
-        let mut queue: VecDeque<(Option<BlobId>, BlobId)> = VecDeque::new();
-        let mut root_count = 0usize;
-
-        for id in root_ids {
-            if marked.insert(id) {
-                root_count += 1;
-                parent_of.insert(id, None);
-                queue.push_back((None, id));
-            }
-        }
-
-        let mut dangling_refs = Vec::new();
-        let mut dangling_ids = HashSet::new();
-
-        while let Some((parent, id)) = queue.pop_front() {
-            if id.tag.class() != BlobClass::Index {
-                continue;
-            }
-
-            let bytes = if self.config.verify_index_blobs {
-                self.store.get_verified(&id)
-            } else {
-                self.store.get(&id)
-            };
-
-            match bytes {
-                Ok(raw) => match IndexEnvelope::parse_refs(&raw) {
-                    Ok((_kind, refs)) => {
-                        for child in refs {
-                            if marked.insert(child) {
-                                parent_of.insert(child, Some(id));
-                                queue.push_back((Some(id), child));
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        dangling_ids.insert(id);
-                        dangling_refs.push(DanglingRef {
-                            parent,
-                            missing: id,
-                            reason: DanglingReason::InvalidIndexEnvelope(err.to_string()),
-                        });
-                    }
-                },
-                Err(BlobError::NotFound(_)) => {
-                    dangling_ids.insert(id);
-                    dangling_refs.push(DanglingRef {
-                        parent,
-                        missing: id,
-                        reason: DanglingReason::MissingIndexBlob,
-                    });
-                }
-                Err(err @ BlobError::BlobIdMismatch { .. }) if self.config.verify_index_blobs => {
-                    dangling_ids.insert(id);
-                    dangling_refs.push(DanglingRef {
-                        parent,
-                        missing: id,
-                        reason: DanglingReason::InvalidIndexEnvelope(err.to_string()),
-                    });
-                }
-                Err(other) => {
-                    return Err(RegistryError::Blob(other));
-                }
-            }
-        }
+        let Traced {
+            root_count,
+            marked,
+            parent_of,
+            mut dangling_refs,
+            dangling_ids,
+        } = trace_roots(
+            &self.store,
+            self.families.as_ref().map(FamilyArenas::view),
+            self.config.verify_index_blobs,
+            root_ids,
+            None,
+        )?;
 
         sort_dangling_refs(&mut dangling_refs);
 

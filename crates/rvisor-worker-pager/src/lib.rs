@@ -19,7 +19,7 @@ pub mod workingset;
 
 pub use cache::{
     CacheConfig, CacheStats, LazyVerifyFailureHook, PagerBlobStore, PagerCache, PlainBlobStore,
-    ResolvedBlobRange, VerifyMode,
+    ResolvedBlobRange, VerifyMode, file_charge,
 };
 pub use client::{PagerClient, ResolvedRange, default_pager_ring_config};
 pub use daemon::{PagerAdminClient, PagerConfig, PagerDaemon, run_pager_main};
@@ -47,6 +47,7 @@ pub use proto::{
 pub use relay::{SocketVolumeRelayBackend, VolumeRelay, VolumeRelayBackend, VolumeRelayEndpoint};
 pub use store_adapter::{
     DEFAULT_MAX_CACHED_FDS, PagerCacheBlobStore, PagerClientBlobStore, PagerStoreStats,
+    PhysicalReadRange, ProfileRecordingBlobStore, RecordedProfileArtifacts,
 };
 pub use upload::{
     ClockFn, DEFAULT_FRESHNESS_WINDOW_F_MS, DEFAULT_MAX_EXISTENCE_ENTRIES, ExistenceCache,

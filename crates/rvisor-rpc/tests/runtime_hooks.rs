@@ -12,23 +12,23 @@
 #[cfg(unix)]
 use std::fs;
 use std::io::{Read, Write};
-use std::net::TcpStream;
+use std::net::{Shutdown, TcpStream};
 #[cfg(unix)]
 use std::path::PathBuf;
 #[cfg(unix)]
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
-use std::thread;
+use std::sync::{Arc, Barrier, Mutex};
+use std::thread::{self, ThreadId};
 use std::time::{Duration, Instant};
 
 use rvisor_rpc::{
     CURRENT_PROTOCOL_VERSION, CallOptions, ClientConn, ClientConnectConfig, DEFAULT_CONN_WINDOW,
     DEFAULT_STREAM_WINDOW, FLAG_ACK, FLAG_DURABLE, FLAG_HALF_CLOSE, FLAG_NO_META, FRAME_DATA,
-    FRAME_HEADER_LEN, FRAME_HELLO, FRAME_OPEN, FRAME_PING, FrameHeader, HelloPayload,
-    LazyResponder, MAX_READ_BYTES_PER_TICK, MIN_PROTOCOL_VERSION, RecvItem, RequestContext,
-    RpcError, RpcHandler, RvrpServer, RvrpServerConfig, StatusCode, SyncClientConn, UnaryAction,
-    UnaryCall, UnaryResponder, data_method_id, effective_read_cap_per_tick,
+    FRAME_END_STREAM, FRAME_HEADER_LEN, FRAME_HELLO, FRAME_OPEN, FRAME_PING, FrameHeader,
+    HelloPayload, LazyResponder, MAX_READ_BYTES_PER_TICK, MIN_PROTOCOL_VERSION, RecvItem,
+    RequestContext, RpcError, RpcHandler, RvrpServer, RvrpServerConfig, StatusCode, SyncClientConn,
+    UnaryAction, UnaryCall, UnaryResponder, data_method_id, effective_read_cap_per_tick,
 };
 
 const METHOD_ECHO: u16 = data_method_id(0x01);
@@ -36,6 +36,7 @@ const METHOD_PARK: u16 = data_method_id(0x02);
 const METHOD_DROP_RESPONDER: u16 = data_method_id(0x03);
 const METHOD_FORGET_PARK: u16 = data_method_id(0x04);
 const METHOD_OVERSIZED_REPLY: u16 = data_method_id(0x05);
+const METHOD_GATE: u16 = data_method_id(0x06);
 
 #[cfg(unix)]
 struct TempDir(PathBuf);
@@ -649,5 +650,373 @@ fn pr231_review_regressions_non_inline_durable_dup_stream_ordering_and_sync_pois
 
     drop(sync_cli);
     drop(mux);
+    server.shutdown();
+}
+
+/// Parks `METHOD_PARK` calls and finishes them inside `flush_durable_batch`.
+#[derive(Default)]
+struct ParkedBurstHandler {
+    pending: Mutex<Vec<(UnaryResponder, Vec<u8>)>>,
+    flush_sizes: Mutex<Vec<usize>>,
+    call_threads: Mutex<Vec<ThreadId>>,
+    flush_threads: Mutex<Vec<ThreadId>>,
+    fail_flush: AtomicBool,
+    hold_parked: AtomicBool,
+    gate: Option<Barrier>,
+}
+
+impl RpcHandler for ParkedBurstHandler {
+    fn handle_unary(&self, _ctx: &RequestContext, req_body: &[u8]) -> Result<Vec<u8>, RpcError> {
+        Ok([b"ok:", req_body].concat())
+    }
+
+    fn handle_unary_async(
+        &self,
+        ctx: &RequestContext,
+        req_body: &[u8],
+        reply_out: &mut Vec<u8>,
+        responder: &LazyResponder<'_>,
+    ) -> Result<UnaryAction, RpcError> {
+        self.call_threads
+            .lock()
+            .unwrap()
+            .push(thread::current().id());
+        if ctx.method_id == METHOD_GATE
+            && let Some(gate) = &self.gate
+        {
+            gate.wait();
+            gate.wait();
+        }
+        if ctx.method_id != METHOD_PARK {
+            self.handle_unary_into(ctx, req_body, reply_out)?;
+            return Ok(UnaryAction::Ready);
+        }
+        let ticket = responder.park()?;
+        self.pending
+            .lock()
+            .unwrap()
+            .push((ticket, req_body.to_vec()));
+        Ok(UnaryAction::Pending)
+    }
+
+    fn flush_durable_batch(&self) -> Result<(), RpcError> {
+        self.flush_threads
+            .lock()
+            .unwrap()
+            .push(thread::current().id());
+        let parked = if self.hold_parked.load(Ordering::Acquire) {
+            Vec::new()
+        } else {
+            std::mem::take(&mut *self.pending.lock().unwrap())
+        };
+        self.flush_sizes.lock().unwrap().push(parked.len());
+        for (ticket, body) in parked {
+            ticket.finish_ok(&[b"done:", body.as_slice()].concat());
+        }
+        if self.fail_flush.load(Ordering::Acquire) {
+            return Err(RpcError::new(
+                StatusCode::DataLoss,
+                "injected flush failure",
+            ));
+        }
+        Ok(())
+    }
+}
+
+const INLINE: u8 = FLAG_HALF_CLOSE | FLAG_NO_META;
+
+fn raw_connect(server: &RvrpServer) -> TcpStream {
+    let mut raw = TcpStream::connect(server.addr()).expect("raw connect");
+    raw.set_nodelay(true).unwrap();
+    raw.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let hp = HelloPayload {
+        min_version: MIN_PROTOCOL_VERSION,
+        max_version: CURRENT_PROTOCOL_VERSION,
+        max_message_bytes: 32 * 1024,
+        initial_stream_window: DEFAULT_STREAM_WINDOW,
+        initial_conn_window: DEFAULT_CONN_WINDOW,
+    }
+    .encode();
+    raw.write_all(&raw_frame(FRAME_HELLO, 0, 0, 0, 0, &hp))
+        .unwrap();
+    let (ack, _) = read_raw_frame(&mut raw);
+    assert_eq!(ack.frame_type, FRAME_HELLO);
+    raw
+}
+
+fn raw_frame(
+    frame_type: u8,
+    flags: u8,
+    method_id: u16,
+    stream_id: u32,
+    aux: u32,
+    body: &[u8],
+) -> Vec<u8> {
+    let hdr = FrameHeader {
+        frame_type,
+        flags,
+        method_id,
+        stream_id,
+        payload_len: body.len() as u32,
+        aux,
+    };
+    [&hdr.encode()[..], body].concat()
+}
+
+fn raw_open(flags: u8, method_id: u16, stream_id: u32, body: &[u8]) -> Vec<u8> {
+    raw_frame(FRAME_OPEN, flags, method_id, stream_id, 5000, body)
+}
+
+fn read_raw_frame(raw: &mut TcpStream) -> (FrameHeader, Vec<u8>) {
+    let mut rh = [0u8; FRAME_HEADER_LEN];
+    raw.read_exact(&mut rh).expect("read frame header");
+    let hdr = FrameHeader::decode(&rh);
+    let mut body = vec![0u8; hdr.payload_len as usize];
+    raw.read_exact(&mut body).expect("read frame body");
+    (hdr, body)
+}
+
+fn start_parked_burst_server() -> (Arc<ParkedBurstHandler>, RvrpServer) {
+    let handler = Arc::new(ParkedBurstHandler::default());
+    let server = RvrpServer::start(
+        RvrpServerConfig::default(),
+        Arc::clone(&handler) as Arc<dyn RpcHandler>,
+    )
+    .expect("start server");
+    (handler, server)
+}
+
+#[test]
+fn parked_durable_burst_gets_one_flush_on_the_connection_thread() {
+    let (handler, mut server) = start_parked_burst_server();
+    let mut raw = raw_connect(&server);
+
+    let mut burst = Vec::new();
+    for i in 0..16u32 {
+        let body = format!("d{i}");
+        burst.extend(raw_open(
+            INLINE | FLAG_DURABLE,
+            METHOD_PARK,
+            2 * i + 1,
+            body.as_bytes(),
+        ));
+    }
+    raw.write_all(&burst).unwrap();
+
+    for i in 0..16u32 {
+        let (hdr, body) = read_raw_frame(&mut raw);
+        assert_eq!(hdr.frame_type, FRAME_DATA);
+        assert_eq!(
+            hdr.stream_id,
+            2 * i + 1,
+            "replies leave in the order finished"
+        );
+        assert_eq!(body, format!("done:d{i}").into_bytes());
+    }
+    assert_eq!(
+        *handler.flush_sizes.lock().unwrap(),
+        [16],
+        "one flush for the whole read chunk, after all 16 calls were parked"
+    );
+    let call_threads = handler.call_threads.lock().unwrap();
+    let conn_thread = call_threads[0];
+    assert!(call_threads.iter().all(|t| *t == conn_thread));
+    assert_eq!(*handler.flush_threads.lock().unwrap(), [conn_thread]);
+
+    drop(raw);
+    server.shutdown();
+}
+
+#[test]
+fn replies_finished_in_the_flush_hook_precede_ready_replies_and_ping_ack() {
+    let (handler, mut server) = start_parked_burst_server();
+    let mut raw = raw_connect(&server);
+
+    let mut chunk = Vec::new();
+    chunk.extend(raw_open(INLINE, METHOD_ECHO, 1, b"a"));
+    chunk.extend(raw_open(INLINE | FLAG_DURABLE, METHOD_PARK, 3, b"b"));
+    chunk.extend(raw_open(INLINE | FLAG_DURABLE, METHOD_ECHO, 5, b"c"));
+    chunk.extend(raw_open(INLINE | FLAG_DURABLE, METHOD_PARK, 7, b"d"));
+    chunk.extend(raw_frame(FRAME_PING, 0, 0, 0, 42, &[]));
+    chunk.extend(raw_open(INLINE | FLAG_DURABLE, METHOD_PARK, 9, b"e"));
+    raw.write_all(&chunk).unwrap();
+
+    let expect: [(u32, &[u8]); 4] = [(3, b"done:b"), (7, b"done:d"), (1, b"ok:a"), (5, b"ok:c")];
+    for (sid, body) in expect {
+        let (hdr, got) = read_raw_frame(&mut raw);
+        assert_eq!((hdr.frame_type, hdr.stream_id), (FRAME_DATA, sid));
+        assert_eq!(got, body);
+    }
+    let (ping, _) = read_raw_frame(&mut raw);
+    assert_eq!(
+        (ping.frame_type, ping.flags & FLAG_ACK, ping.aux),
+        (FRAME_PING, FLAG_ACK, 42)
+    );
+    let (hdr, got) = read_raw_frame(&mut raw);
+    assert_eq!((hdr.frame_type, hdr.stream_id), (FRAME_DATA, 9));
+    assert_eq!(got, b"done:e");
+    assert_eq!(*handler.flush_sizes.lock().unwrap(), [2, 1]);
+
+    drop(raw);
+    server.shutdown();
+}
+
+#[test]
+fn parked_calls_without_flag_durable_never_run_the_flush_hook() {
+    let (handler, mut server) = start_parked_burst_server();
+    let mut raw = raw_connect(&server);
+
+    let mut chunk = Vec::new();
+    chunk.extend(raw_open(INLINE, METHOD_PARK, 1, b"p"));
+    chunk.extend(raw_open(INLINE, METHOD_ECHO, 3, b"q"));
+    chunk.extend(raw_frame(FRAME_PING, 0, 0, 0, 7, &[]));
+    raw.write_all(&chunk).unwrap();
+
+    let (hdr, got) = read_raw_frame(&mut raw);
+    assert_eq!((hdr.frame_type, hdr.stream_id), (FRAME_DATA, 3));
+    assert_eq!(got, b"ok:q");
+    let (ping, _) = read_raw_frame(&mut raw);
+    assert_eq!((ping.frame_type, ping.aux), (FRAME_PING, 7));
+    assert!(handler.flush_sizes.lock().unwrap().is_empty());
+
+    let (ticket, _) = handler.pending.lock().unwrap().pop().expect("parked call");
+    ticket.finish_ok(b"late");
+    let (hdr, got) = read_raw_frame(&mut raw);
+    assert_eq!((hdr.frame_type, hdr.stream_id), (FRAME_DATA, 1));
+    assert_eq!(got, b"late");
+    assert!(handler.flush_sizes.lock().unwrap().is_empty());
+
+    drop(raw);
+    server.shutdown();
+}
+
+#[test]
+fn flush_hook_error_fails_ready_durable_replies_but_not_parked_ones() {
+    let (handler, mut server) = start_parked_burst_server();
+    handler.fail_flush.store(true, Ordering::Release);
+    let mut raw = raw_connect(&server);
+
+    let mut chunk = Vec::new();
+    chunk.extend(raw_open(INLINE | FLAG_DURABLE, METHOD_PARK, 1, b"p"));
+    chunk.extend(raw_open(INLINE | FLAG_DURABLE, METHOD_ECHO, 3, b"q"));
+    chunk.extend(raw_open(INLINE, METHOD_ECHO, 5, b"r"));
+    raw.write_all(&chunk).unwrap();
+
+    let (hdr, got) = read_raw_frame(&mut raw);
+    assert_eq!((hdr.frame_type, hdr.stream_id), (FRAME_DATA, 1));
+    assert_eq!(got, b"done:p");
+    let (hdr, _) = read_raw_frame(&mut raw);
+    assert_eq!((hdr.frame_type, hdr.stream_id), (FRAME_END_STREAM, 3));
+    assert_eq!(hdr.aux, StatusCode::DataLoss as u32);
+    let (hdr, got) = read_raw_frame(&mut raw);
+    assert_eq!((hdr.frame_type, hdr.stream_id), (FRAME_DATA, 5));
+    assert_eq!(got, b"ok:r");
+    assert_eq!(*handler.flush_sizes.lock().unwrap(), [1]);
+
+    drop(raw);
+    server.shutdown();
+}
+
+fn assert_closed_by_server(raw: &mut TcpStream) {
+    match raw.read(&mut [0u8; 16]) {
+        Ok(0) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {}
+        other => panic!("expected the server to close the connection, got {other:?}"),
+    }
+}
+
+#[test]
+fn protocol_error_after_parked_durable_calls_flushes_once_and_closes() {
+    // Finished in the hook: the reply is written before the connection closes.
+    let (handler, mut server) = start_parked_burst_server();
+    let mut raw = raw_connect(&server);
+    let mut chunk = raw_open(INLINE | FLAG_DURABLE, METHOD_PARK, 1, b"p");
+    chunk.extend(raw_frame(FRAME_HELLO, 0, 0, 0, 0, &[]));
+    raw.write_all(&chunk).unwrap();
+    let (hdr, got) = read_raw_frame(&mut raw);
+    assert_eq!((hdr.frame_type, hdr.stream_id), (FRAME_DATA, 1));
+    assert_eq!(got, b"done:p");
+    assert_closed_by_server(&mut raw);
+    assert_eq!(*handler.flush_sizes.lock().unwrap(), [1]);
+    server.shutdown();
+
+    // Left parked by the hook: the responder outlives the connection and finishes into nothing.
+    let (handler, mut server) = start_parked_burst_server();
+    handler.hold_parked.store(true, Ordering::Release);
+    let mut raw = raw_connect(&server);
+    raw.write_all(&chunk).unwrap();
+    assert_closed_by_server(&mut raw);
+    assert_eq!(*handler.flush_sizes.lock().unwrap(), [0]);
+    let (ticket, _) = handler.pending.lock().unwrap().pop().expect("parked call");
+    assert!(ticket.is_cancelled());
+    ticket.finish_ok(b"too late");
+    server.shutdown();
+}
+
+/// Lets the gated call go even when the test panics, so the server can shut down.
+struct ReleaseOnDrop<'a>(&'a Barrier);
+
+impl Drop for ReleaseOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.wait();
+    }
+}
+
+/// Holds the connection thread in a `METHOD_GATE` call while `chunk` and a half close are
+/// sent, so the server reads both in one read.
+fn send_last_chunk_with_eof(chunk: &[u8]) -> (Arc<ParkedBurstHandler>, RvrpServer, TcpStream) {
+    let handler = Arc::new(ParkedBurstHandler {
+        gate: Some(Barrier::new(2)),
+        ..Default::default()
+    });
+    let server = RvrpServer::start(
+        RvrpServerConfig::default(),
+        Arc::clone(&handler) as Arc<dyn RpcHandler>,
+    )
+    .expect("start server");
+    let mut raw = raw_connect(&server);
+    raw.write_all(&raw_open(INLINE, METHOD_GATE, 1, b"g"))
+        .unwrap();
+    let gate = handler.gate.as_ref().unwrap();
+    gate.wait();
+    let release = ReleaseOnDrop(gate);
+    raw.write_all(chunk).unwrap();
+    raw.shutdown(Shutdown::Write).unwrap();
+    drop(release);
+    let (hdr, got) = read_raw_frame(&mut raw);
+    assert_eq!((hdr.frame_type, hdr.stream_id), (FRAME_DATA, 1));
+    assert_eq!(got, b"ok:g");
+    (handler, server, raw)
+}
+
+#[test]
+fn replies_to_the_chunk_read_with_end_of_stream_reach_a_half_closed_peer() {
+    let mut chunk = raw_open(INLINE, METHOD_ECHO, 3, b"a");
+    chunk.extend(raw_open(INLINE | FLAG_DURABLE, METHOD_ECHO, 5, b"b"));
+    chunk.extend(raw_open(INLINE | FLAG_DURABLE, METHOD_PARK, 7, b"c"));
+    let (handler, mut server, mut raw) = send_last_chunk_with_eof(&chunk);
+    let expect: [(u32, &[u8]); 3] = [(7, b"done:c"), (3, b"ok:a"), (5, b"ok:b")];
+    for (sid, body) in expect {
+        let (hdr, got) = read_raw_frame(&mut raw);
+        assert_eq!((hdr.frame_type, hdr.stream_id), (FRAME_DATA, sid));
+        assert_eq!(got, body);
+    }
+    assert_closed_by_server(&mut raw);
+    assert_eq!(*handler.flush_sizes.lock().unwrap(), [1]);
+    server.shutdown();
+
+    // Still parked at end of stream: cancelled, as on any disconnect, since a half close and
+    // a full close look the same to the server.
+    let mut chunk = raw_open(INLINE, METHOD_PARK, 3, b"p");
+    chunk.extend(raw_open(INLINE, METHOD_ECHO, 5, b"q"));
+    let (handler, mut server, mut raw) = send_last_chunk_with_eof(&chunk);
+    let (hdr, got) = read_raw_frame(&mut raw);
+    assert_eq!((hdr.frame_type, hdr.stream_id), (FRAME_DATA, 5));
+    assert_eq!(got, b"ok:q");
+    assert_closed_by_server(&mut raw);
+    assert!(handler.flush_sizes.lock().unwrap().is_empty());
+    let (ticket, _) = handler.pending.lock().unwrap().pop().expect("parked call");
+    assert!(ticket.is_cancelled());
+    ticket.finish_ok(b"too late");
     server.shutdown();
 }

@@ -125,7 +125,7 @@ pub fn is_image_build_spec_envelope(raw_blob: &[u8]) -> bool {
 
 fn extract_validated_spec_id(item: &SpawnItem) -> Result<Option<BlobId>, RefusalReason> {
     let spec_id = match item.source {
-        SpawnSource::ColdBoot { spec } => spec,
+        SpawnSource::ColdBoot { spec } | SpawnSource::Bare { spec } => spec,
         SpawnSource::Manifest { spec, .. } => spec,
     };
     if spec_id.is_zero() {
@@ -1253,6 +1253,7 @@ mod tests {
                 memory_mib: 64,
             },
             deadline_unix_ms: 4_000_000_000_000,
+            tenant_id: 0,
         };
 
         assert_eq!(
@@ -1402,6 +1403,7 @@ mod tests {
                 memory_mib: 64,
             },
             deadline_unix_ms: 4_000_000_000_000,
+            tenant_id: 0,
         };
 
         for mode in [

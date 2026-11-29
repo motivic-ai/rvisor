@@ -3,11 +3,12 @@
 
 use crate::ids::{
     Attempt, BlobId, Digest, JobId, LeaderTerm, LeaseTerm, PlacementEpoch, RequestId, ShardId,
-    WorkerId,
+    TenantId, WorkerId,
 };
 use crate::records::ExitRecord;
 use crate::{
-    FRAME_MAGIC, MAX_FRAME_PAYLOAD_LEN, PROTOCOL_VERSION, WireError, is_supported_version,
+    DEFAULT_FRAME_VERSION, FRAME_MAGIC, MAX_FRAME_PAYLOAD_LEN, SPAWN_BARE_PROTOCOL_VERSION,
+    SPAWN_TENANT_PROTOCOL_VERSION, WireError, is_supported_version,
 };
 
 /// Fixed 20-byte frame header preceding every binary protocol message.
@@ -131,6 +132,10 @@ pub enum SpawnSource {
     Manifest { manifest: BlobId, spec: BlobId },
     /// Cold-boot from a spec index blob (the spec itself names the image blob; used in G1 and template builds).
     ColdBoot { spec: BlobId },
+    /// Run a [`crate::JobRuntime::Bare`] job: the spec index blob is a cold-boot spec whose image
+    /// is a data blob holding the executable, started directly by the worker with no warden.
+    /// On the wire from [`SPAWN_BARE_PROTOCOL_VERSION`]; an older frame cannot carry it.
+    Bare { spec: BlobId },
 }
 
 /// Resource limits for a spawned job.
@@ -151,6 +156,11 @@ pub struct SpawnItem {
     pub mode: SpawnMode,
     pub limits: JobLimits,
     pub deadline_unix_ms: u64,
+    /// Tenant that owns the job (`JobCreateRequest::tenant_id`), so the worker can
+    /// place the sandbox on its tenant's network without trusting the spec. On the
+    /// wire from [`SPAWN_TENANT_PROTOCOL_VERSION`]; an older frame decodes it as `0`, which
+    /// therefore means "not named" there (it is also the operator tenant of bare jobs).
+    pub tenant_id: TenantId,
 }
 
 /// Batched spawn push from a shard leader to a worker.
@@ -531,9 +541,9 @@ impl WorkerMessage {
     const MSG_SNAPSHOT_REQ: u16 = 17;
     const MSG_SNAPSHOT_RESP: u16 = 18;
 
-    /// Encode this message with a versioned [`FrameHeader`] at [`PROTOCOL_VERSION`].
+    /// Encode this message with a versioned [`FrameHeader`] at [`DEFAULT_FRAME_VERSION`].
     pub fn encode_frame(&self, correlation_id: u64) -> Result<Vec<u8>, WireError> {
-        self.encode_frame_with_version(PROTOCOL_VERSION, correlation_id)
+        self.encode_frame_with_version(DEFAULT_FRAME_VERSION, correlation_id)
     }
 
     /// Encode this message with an explicit supported wire protocol `version`.
@@ -598,11 +608,21 @@ impl WorkerMessage {
                             payload.push(1);
                             payload.extend_from_slice(&spec.to_bytes());
                         }
+                        SpawnSource::Bare { spec } => {
+                            if version < SPAWN_BARE_PROTOCOL_VERSION {
+                                return Err(WireError::UnsupportedVersion(version));
+                            }
+                            payload.push(2);
+                            payload.extend_from_slice(&spec.to_bytes());
+                        }
                     }
                     payload.push(item.mode as u8);
                     put_u32(&mut payload, item.limits.cpu_millis);
                     put_u32(&mut payload, item.limits.memory_mib);
                     put_u64(&mut payload, item.deadline_unix_ms);
+                    if version >= SPAWN_TENANT_PROTOCOL_VERSION {
+                        put_u64(&mut payload, item.tenant_id);
+                    }
                 }
                 Self::MSG_SPAWN_BATCH
             }
@@ -892,6 +912,10 @@ impl WorkerMessage {
                             let spec = BlobId::from_bytes(cur.get_array::<33>()?);
                             SpawnSource::ColdBoot { spec }
                         }
+                        2 if version >= SPAWN_BARE_PROTOCOL_VERSION => {
+                            let spec = BlobId::from_bytes(cur.get_array::<33>()?);
+                            SpawnSource::Bare { spec }
+                        }
                         v => {
                             return Err(WireError::InvalidDiscriminant {
                                 field: "spawn_item.source",
@@ -914,6 +938,11 @@ impl WorkerMessage {
                         memory_mib: cur.get_u32()?,
                     };
                     let deadline_unix_ms = cur.get_u64()?;
+                    let tenant_id = if version >= SPAWN_TENANT_PROTOCOL_VERSION {
+                        cur.get_u64()?
+                    } else {
+                        0
+                    };
                     items.push(SpawnItem {
                         request_id,
                         job_id,
@@ -923,6 +952,7 @@ impl WorkerMessage {
                         mode,
                         limits,
                         deadline_unix_ms,
+                        tenant_id,
                     });
                 }
                 Self::SpawnBatch(SpawnBatch {

@@ -27,11 +27,26 @@ pub const SYSCALL_NR_X86_64: Option<usize> = Some(SYS_FCNTL_X86_64 as usize);
 fn encode_status_flags_for_arch(arch: ArchKind, flags: OpenFlags) -> u32 {
     let raw = flags.bits();
     let mut out = raw & (O_ACCMODE | O_APPEND | O_NONBLOCK | O_PATH);
-    if flags.contains(OpenFlags::DIRECTORY) {
-        out |= match arch {
-            ArchKind::Arm64 => rvisor_kernel_abi::arm64::O_DIRECTORY,
-            ArchKind::X86_64 => rvisor_kernel_abi::x86_64::O_DIRECTORY,
-        };
+    let (dir, largefile, direct) = match arch {
+        ArchKind::Arm64 => (
+            rvisor_kernel_abi::arm64::O_DIRECTORY,
+            rvisor_kernel_abi::arm64::O_LARGEFILE,
+            rvisor_kernel_abi::arm64::O_DIRECT,
+        ),
+        ArchKind::X86_64 => (
+            rvisor_kernel_abi::x86_64::O_DIRECTORY,
+            rvisor_kernel_abi::x86_64::O_LARGEFILE,
+            rvisor_kernel_abi::x86_64::O_DIRECT,
+        ),
+    };
+    for (flag, guest) in [
+        (OpenFlags::DIRECTORY, dir),
+        (OpenFlags::LARGEFILE, largefile),
+        (OpenFlags::DIRECT, direct),
+    ] {
+        if flags.contains(flag) {
+            out |= guest;
+        }
     }
     out
 }

@@ -19,9 +19,16 @@ rvisor-kernel-mm = { workspace = true }
 rvisor-kernel-arch = { workspace = true }
 rvisor-kernel-core = { workspace = true, features = ["test-host"] }
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+rvisor-kernel-platform = { workspace = true }
+
 [lints]
 workspace = true
 
 [[bench]]
 name = "file_locks"
+harness = false
+
+[[bench]]
+name = "tmpfs_io"
 harness = false
