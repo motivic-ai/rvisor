@@ -41,6 +41,7 @@ use crate::passthrough::{
 };
 use crate::pinned::PinId;
 
+mod rm_alloc;
 mod staged;
 
 // ---------------------------------------------------------------------------
@@ -1130,6 +1131,8 @@ pub struct NvidiaProxy<B: BrokerTransport> {
     uvm_initialized_with_sharing: AtomicBool,
     /// UVM fds whose sharing mode exists only because the proxy forced it.
     uvm_sharing_added: Mutex<BTreeSet<GuestFd>>,
+    /// Host device instance per virtual GPU index, as the driver last reported it.
+    device_instances: Mutex<BTreeMap<u32, u32>>,
 }
 
 impl<B: BrokerTransport> NvidiaProxy<B> {
@@ -1223,6 +1226,7 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
             gate: SnapshotGate::new(),
             uvm_initialized_with_sharing: AtomicBool::new(false),
             uvm_sharing_added: Mutex::new(BTreeSet::new()),
+            device_instances: Mutex::new(BTreeMap::new()),
         }
     }
 

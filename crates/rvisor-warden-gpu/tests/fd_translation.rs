@@ -18,10 +18,11 @@ use rvisor_kernel_core::{ExtentRun, Prot};
 use rvisor_warden_gpu::abi::constants as c;
 use rvisor_warden_gpu::abi::structs::{
     Nv0000CtrlOsUnixExportObjectToFdParams, Nv0005AllocParameters, NvIoctlAllocOsEvent,
-    NvIoctlNvos02ParametersWithFd, NvIoctlNvos33ParametersWithFd, NvIoctlRegisterFd, NvIoctlXfer,
-    Nvos02Parameters, Nvos21Parameters, Nvos32Parameters, Nvos33Parameters, Nvos54Parameters,
-    Nvos55Parameters, Nvos64Parameters, UvmMapExternalAllocationParams, UvmMmInitializeParams,
-    UvmRegisterChannelParams, UvmRegisterGpuParams, UvmRegisterGpuVaspaceParams,
+    NvIoctlCardInfo, NvIoctlNvos02ParametersWithFd, NvIoctlNvos33ParametersWithFd,
+    NvIoctlRegisterFd, NvIoctlXfer, NvPciInfo, Nvos02Parameters, Nvos21Parameters,
+    Nvos32Parameters, Nvos33Parameters, Nvos54Parameters, Nvos55Parameters, Nvos64Parameters,
+    UvmMapExternalAllocationParams, UvmMmInitializeParams, UvmRegisterChannelParams,
+    UvmRegisterGpuParams, UvmRegisterGpuVaspaceParams,
 };
 use rvisor_warden_gpu::abi::{NvHandle, NvP64, NvUuid};
 use rvisor_warden_gpu::nvidia::{
@@ -606,7 +607,7 @@ fn rm_alloc_os_event_translates_nested_event_fd_and_other_real_classes_fail_clos
 
     let before = rig.dispatched();
     // pRightsRequested, a non-frontend event fd, and real-layout classes without a
-    // ported handler (here NV01_DEVICE_0 over NVOS64) never reach the driver.
+    // ported handler (here NV_MEMORY_MULTICAST_FABRIC over NVOS64) never reach the driver.
     let rights = Nvos64Parameters {
         h_root: NvHandle(CLIENT),
         h_object_parent: NvHandle(DEVICE),
@@ -635,11 +636,11 @@ fn rm_alloc_os_event_translates_nested_event_fd_and_other_real_classes_fail_clos
         rig.ioctl(&rig.ctl, nv_iowr(c::NV_ESC_RM_ALLOC, 48), 48)
             .is_err()
     );
-    let device = Nvos64Parameters {
-        h_class: c::NV01_DEVICE_0.raw(),
+    let unported = Nvos64Parameters {
+        h_class: c::NV_MEMORY_MULTICAST_FABRIC.raw(),
         ..plain
     };
-    rig.put(A, &device.to_bytes());
+    rig.put(A, &unported.to_bytes());
     assert!(matches!(
         rig.ioctl(&rig.ctl, nv_iowr(c::NV_ESC_RM_ALLOC, 48), 48),
         Err(PassthroughError::IoctlDenied { .. })
@@ -1110,5 +1111,67 @@ fn real_layout_rm_control_denies_host_instance_uuid_controls() {
             Err(PassthroughError::IoctlDenied { .. })
         ));
     }
+    assert_eq!(rig.dispatched(), before);
+}
+
+#[test]
+fn card_info_real_layout_lists_only_assigned_gpus_renumbered() {
+    let rig = Rig::new();
+    let len = 32 * NvIoctlCardInfo::SIZE;
+    let req = nv_iowr(c::NV_ESC_CARD_INFO, len);
+    let host_card = |minor: u32| NvIoctlCardInfo {
+        valid: 1,
+        pci_info: NvPciInfo {
+            bus: 0x10 + minor as u8,
+            vendor_id: 0x10DE,
+            device_id: 0x2330,
+            ..Default::default()
+        },
+        gpu_id: minor << 8,
+        interrupt_line: 16,
+        reg_address: 0xF000_0000 + (u64::from(minor) << 24),
+        reg_size: 16 << 20,
+        minor_number: minor,
+        dev_name: *b"host-gpu-n",
+        ..Default::default()
+    };
+    // The rig's GPU is host minor 3; the driver also lists two that are not assigned.
+    let listed = |minors: &'static [u32]| {
+        move |_: u64, buf: &mut [u8]| {
+            buf.fill(0);
+            for (slot, &minor) in minors.iter().enumerate() {
+                let entry = &mut buf[slot * NvIoctlCardInfo::SIZE..];
+                host_card(minor).write_bytes(entry).unwrap();
+            }
+            0
+        }
+    };
+    let call = || {
+        rig.put(A, &vec![0xAB; len]);
+        let ret = rig.ioctl(&rig.ctl, req, len);
+        (ret, rig.get(A, len))
+    };
+
+    rig.respond(listed(&[0, 3, 5]));
+    let (ret, out) = call();
+    assert_eq!(ret, Ok(0));
+    let visible = NvIoctlCardInfo {
+        gpu_id: rig.proxy.assigned_gpus()[0].virtual_gpu_id,
+        minor_number: 0,
+        dev_name: [0; 10],
+        ..host_card(3)
+    };
+    let (first, rest) = out.split_at(NvIoctlCardInfo::SIZE);
+    assert_eq!(first, visible.to_bytes());
+    assert!(rest.iter().all(|&b| b == 0), "unassigned cards leak");
+
+    // A card the driver does not list is not invented; a failed call copies nothing out.
+    rig.respond(listed(&[0, 5]));
+    assert!(call().1.iter().all(|&b| b == 0));
+    rig.respond(|_, _| -5);
+    assert_eq!(call(), (Ok(-5), vec![0xAB; len]));
+
+    let before = rig.dispatched();
+    assert!(rig.ioctl(&rig.ctl, req, len - 8).is_err());
     assert_eq!(rig.dispatched(), before);
 }
