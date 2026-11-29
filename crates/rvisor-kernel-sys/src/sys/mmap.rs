@@ -52,10 +52,14 @@ pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
         return mmap_fd(ctx, addr, len, prot, flags, fd, offset);
     }
 
-    match ctx
-        .mm
-        .mmap_anonymous_abi(ctx.thread, ctx.address_space, addr, len, prot, flags)
-    {
+    match ctx.mm.mmap_anonymous_abi(
+        ctx.thread,
+        ctx.address_space,
+        addr,
+        len,
+        prot,
+        flags & !MAP_IGNORED,
+    ) {
         Ok(mapped_addr) => SyscallOutcome::Return(mapped_addr),
         Err(err) => err.to_errno().into(),
     }

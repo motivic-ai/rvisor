@@ -1711,6 +1711,30 @@ fn mmap_tmpfs_snapshot_devzero_and_errnos() {
     });
 }
 
+/// `ld.so` reserves a library with `MAP_DENYWRITE` (arm64 Ubuntu's 64 KiB `p_align`);
+/// Linux ignores it and the other legacy hint flags on anonymous mappings too.
+#[test]
+fn mmap_anonymous_ignores_denywrite_and_hint_flags() {
+    const MAP_DENYWRITE: u64 = 0x0800;
+    const MAP_NORESERVE: u64 = 0x4000;
+    const MAP_POPULATE: u64 = 0x8000;
+    each_arch(|env| {
+        let reserve = MAP_PRIVATE | MAP_ANONYMOUS | MAP_DENYWRITE;
+        let SyscallOutcome::Return(va) = mmap(env, 4 * PAGE, 0, reserve, u64::MAX, 0) else {
+            panic!("PROT_NONE MAP_DENYWRITE reservation");
+        };
+        assert!(env.mm.copy_out(env.as_handle, va, b"x").is_err());
+        let hints = MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_POPULATE;
+        let SyscallOutcome::Return(rw) =
+            mmap(env, PAGE, PROT_READ | PROT_WRITE, hints, u64::MAX, 0)
+        else {
+            panic!("MAP_NORESERVE | MAP_POPULATE anonymous mapping");
+        };
+        env.mm.copy_out(env.as_handle, rw, b"ok").unwrap();
+        assert_eq!(env.read(rw, 2), b"ok");
+    });
+}
+
 #[test]
 fn madvise_dontneed_semantics_and_advice_validation() {
     each_arch(|env| {
