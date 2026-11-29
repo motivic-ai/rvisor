@@ -161,4 +161,16 @@ Ordered to get a real x86-64 guest workload running and measured 3-column (`nati
   - Repo hygiene: `"general"` job tier is rejected everywhere (`on-demand`/`spot` only; Python adds `batch`); never use fixed `/tmp` paths or fixed ports in tests; NEVER self-merge `[contract]` PRs (orchestrator merges them).
 
 ## Asked of others
-_(writing next)_
+
+### Waiting on other swaths / orchestrator
+- **Orchestrator:** Merge `[contract]` PR #231 (`rvisor-rpc` runtime hooks) once CI is green and marked ready.
+- **`platform-x86` & `kernel` (Issue #172, PR #217, PR #215):** Rebase and merge PR #217 (x86-64 Gate G1 `rvisor-warden`; already has devex `+1/APPROVED`) to unblock Steps 1, 2, and 5; merge PR #215 (M2 VFS/procfs) and M2 F9 (`exec`/PTY) to unblock Tier 1 conformance and Step 7 (`m2` E2E).
+- **`storage` & `kernel` (Issue #140, PR #236, PR #233, PR #232):** Merge PR #236 (`rvisor-warden --run --snapshot-roundtrip` + Issue #227 `live_snapshot_restore` CI flake fix) to unblock the `rvisor` snapshot/restore cells in `rvisor-bench runtime` (Step 1), and PR #233/#232 for Steps 6–7.
+- **`network` (Issue #192, PR #191, PR #235):** Merge PR #191 (live guest TCP 3-column benchmark) to unblock Step 6 (`rvisor-bench net`), and PR #235 (single-label service URLs) for M6 E2E.
+- **`control` (Issues #212, #216):** Land server-side compute primitive endpoints (`/v1/functions`, `/v1/workflows`, `/v1/services`, `/v1/builds`, `JobTier::Batch`) for Step 9, and M2/M3 `exec`/`snapshot`/`fork` API routes for Steps 7–8.
+- **`data` (Issue #111):** Confirm PR #231 hooks satisfy `rvisor-infra-data` migration onto `rvisor-rpc` (`RVRP` v2) and signal when `rvisor-infra-data` accepts `RVRP` v2 so `python/src/rvisor/data.py` can switch from `RVDT` v1 to unified `RVRP` v2.
+
+### Hardware to request (Issue #229)
+- **Bare-metal non-nested KVM (1× x86-64, 1× arm64 Linux ≥ 6.10; pending quota):** Request once PR #217 + PR #236 merge (~15 min/arch). Needs `rustc 1.100.0` (with musl targets), `gcc`, `runsc` (`release-20261123.2`). Command: `cargo build --release --bin rvisor-warden && for i in 1 2 3; do cargo xtask bench runtime --startup-iters 10 --syscall-iters 200000 --pagefault-pages 1024 --warden-bin target/release/rvisor-warden; done` (plus `cargo xtask conform run --preset g1-adjacent --compare-runners all --warden-bin target/release/rvisor-warden` if prebuilt gVisor bins are mounted). Settles true 3-column `native | runsc | rvisor` numbers without WSL2 nested KVM or shared-host noise.
+- **2× small 4-vCPU Linux x86-64 machines on real network + NVMe (available now; ~15 min):** Request after Step 4 (`RVRP` SDK/CLI) merges (and again for M4/M5 cross-host pager/drain runs). Needs `rustc 1.100.0`, `python3`. Replaces WSL2 loopback-only numbers in `crates/rvisor-rpc/BENCHMARKS.md` and measures multi-node `rvisor-bench join` / `loadgen` / `RVRP` TLS 1.3.
+- **Native Linux x86-64 with NVIDIA GPU + MIG (pending quota; M10 only):** Request only after M10 D3/D8 land on `main` to run Package D10 3-column GPU proxy/snapshot benchmarks against `runsc --nvproxy`.
