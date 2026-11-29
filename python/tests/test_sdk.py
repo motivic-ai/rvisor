@@ -1731,6 +1731,77 @@ class TestSdkModalSurfaceAndTransport(unittest.TestCase):
         self.assertTrue(any("runtime.rvisor.startup_ms" in line for line in diff_lines))
         self.assertTrue(any("runtime.native.memory_kib" in line for line in diff_lines))
 
+        # Defensive guard when runtime_comparison is None in a saved baseline.
+        self.assertEqual(
+            mod._compare_scoreboards(
+                {"create_ms": {"p50": 1.0, "p99": 2.0}, "runtime_comparison": None},
+                {"create_ms": {"p50": 1.0, "p99": 2.0}, "runtime_comparison": None},
+            )[:1],
+            ["  create_ms.p50 : 1.000 ms vs 1.000 ms (+0.000 ms / +0.0%)"],
+        )
+
+        # Invalid arguments rejected cleanly when enabled=True.
+        with self.assertRaises(ValueError):
+            mod._collect_runtime_comparison(enabled=True, startup_iters=0)
+        with self.assertRaises(ValueError):
+            mod._collect_runtime_comparison(enabled=True, syscall_iters=-1)
+        with self.assertRaises(ValueError):
+            mod._collect_runtime_comparison(enabled=True, pagefault_pages=0)
+        with self.assertRaises(ValueError):
+            mod._collect_runtime_comparison(enabled=True, runsc_platform="   ")
+        with self.assertRaises(ValueError):
+            mod._collect_runtime_comparison(enabled=True, warden_bin="/nonexistent/rvisor-warden-missing")
+
+        # Exercise enabled=True with mocked rvisor-bench (both JSON success and non-zero exit).
+        import tempfile
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory(prefix="rvisor-e2e-rt-test-") as td:
+            ok_bench = os.path.join(td, "mock-bench-ok")
+            payload = json.dumps(
+                {
+                    "scoreboard": "runtime",
+                    "host_os": "linux",
+                    "host_arch": "x86_64",
+                    "host_cpus": 8,
+                    "workload_kind": "freestanding-static-elf",
+                    "startup_iters": 2,
+                    "syscall_iters": 100,
+                    "pagefault_pages": 8,
+                    "columns": sample_rc["columns"],
+                }
+            )
+            with open(ok_bench, "w", encoding="utf-8") as fh:
+                fh.write(f"#!/bin/sh\ncat <<'EOF'\n{payload}\nEOF\n")
+            os.chmod(ok_bench, 0o755)
+
+            with mock.patch.object(mod, "_find_workspace_binary", side_effect=lambda name, **_: ok_bench if name == "rvisor-bench" else None):
+                res_ok = mod._collect_runtime_comparison(
+                    enabled=True, startup_iters=2, syscall_iters=100, pagefault_pages=8
+                )
+            self.assertEqual(res_ok["source"], "rvisor-bench")
+            self.assertEqual(res_ok["host_cpus"], 8)
+            self.assertEqual(res_ok["rvisor"]["status"], "measured")
+            self.assertAlmostEqual(res_ok["rvisor"]["p50_ms"], 3.64)
+
+            fail_bench = os.path.join(td, "mock-bench-fail")
+            with open(fail_bench, "w", encoding="utf-8") as fh:
+                fh.write("#!/bin/sh\necho 'simulated bench boom' >&2\nexit 7\n")
+            os.chmod(fail_bench, 0o755)
+
+            with (
+                mock.patch.object(mod, "_find_workspace_binary", side_effect=lambda name, **_: fail_bench if name == "rvisor-bench" else None),
+                mock.patch.object(mod.shutil, "which", side_effect=lambda name: None if name == "runsc" else "/bin/true"),
+            ):
+                res_fail = mod._collect_runtime_comparison(
+                    enabled=True, startup_iters=2, syscall_iters=100, pagefault_pages=8
+                )
+            self.assertEqual(res_fail["source"], "fallback-true")
+            self.assertIn("rc=7", res_fail["rvisor_bench_error"])
+            self.assertIn("simulated bench boom", res_fail["rvisor_bench_error"])
+            self.assertIn("simulated bench boom", res_fail["rvisor"]["reason"])
+            self.assertIn("simulated bench boom", mod._format_runtime_table(res_fail))
+
 
 if __name__ == "__main__":
     unittest.main()

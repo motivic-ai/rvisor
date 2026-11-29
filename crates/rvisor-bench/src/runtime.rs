@@ -542,7 +542,7 @@ int main(int argc, char **argv) {
     if (strcmp(argv[1], "pagefault") == 0) {
         long pages = (argc >= 3) ? strtol(argv[2], NULL, 10) : 1024;
         if (pages < 1) pages = 1;
-        if ((unsigned long)pages > (1UL << 40)) return 3;
+        if ((unsigned long long)pages > (1ULL << 40)) return 3;
         size_t len = (size_t)pages * 4096ULL;
         uint64_t t0 = now_ns();
         char *buf = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);

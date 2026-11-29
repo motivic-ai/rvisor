@@ -11,9 +11,9 @@ This document records reproducible optimised (`--release`) baseline measurements
 - **Kernel:** `Linux 6.18.58.1-microsoft-standard-WSL2 x86_64`
 - **gVisor comparator:** `runsc version release-20261123.2` (`spec: 1.2.1`), `--platform=systrap` (`--rootless --ignore-cgroups --network=none do -quiet`)
 
-## Summary Tables (3 Back-to-Back Runs)
+## Summary Tables
 
-### 1. Three-Column Runtime Scoreboard — Freestanding 6-Syscall Static ELF (`8819dc8`, Issue #200)
+### 1. Three-Column Runtime Scoreboard — Freestanding 6-Syscall Static ELF (`8819dc8`, 3 Back-to-Back Runs, Issue #200)
 
 Command:
 
@@ -35,7 +35,7 @@ Same `~9.8 KiB` freestanding zero-libc static x86-64 ELF probe binary (`noop`, `
 | Snapshot | *(no meaning for native host process)* | *(unavailable under rootless `runsc do`; requires full OCI bundle + checkpoint/restore)* | *(empty: pending warden snapshot CLI)* |
 | Restore | *(no meaning for native host process)* | *(unavailable under rootless `runsc do`; requires full OCI bundle + checkpoint/restore)* | *(empty: pending warden restore CLI)* |
 
-### 1b. Live Arm64 `rvisor-warden` Runtime Scoreboard (`0ce646b`, GitHub Actions `ubuntu-24.04-arm`)
+### 1b. Live Arm64 `rvisor-warden` Runtime Scoreboard (`0ce646b`, Single CI Run on `ubuntu-24.04-arm`)
 
 Measured directly on a separate arm64 Linux host (GitHub Actions `ubuntu-24.04-arm`, `linux/aarch64`, 4 CPUs, CI run `46275996415`, commit `0ce646b`, `rustc 1.100.0`, `--release`, `rvisor-warden` `PtracePlatform`). **Never mixed with the x86-64 table above** (different machine/arch, and `runsc` is not installed on the runner):
 
