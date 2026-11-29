@@ -49,7 +49,7 @@ Shared contract between `rvisor-infra-data` (Rust server/client), `rvisor-worker
 - `17` `Cancelled` (payload: `msg: str`)
 - `18` `NotLeader` (payload: `leader_addr: str, msg: str`); see section 6
 - `19` `InternalError` (payload: `msg: str`)
-- `20` `Draining` (payload: `msg: str`)
+- `20` `Draining` (payload: `msg: str`); the request was not applied, see section 8
 
 ## 4. Shared Enums (`u8`)
 - `ObjectKind`: `1 = Ring`, `2 = Queue`, `3 = Dict`, `4 = Counter`, `5 = Lock`, `6 = RLock`, `7 = RWLock`, `8 = Future`

@@ -875,6 +875,7 @@ fn raft_rolling_restart_under_load_loses_nothing() {
         .object_id;
     admin.must("write ephemeral", |c| c.counter_add(ephemeral, 7, true));
 
+    let began = Instant::now();
     let load = Load::start(&addrs, admin.target, ctr, ring);
     load.wait_acked(100, "load before the first restart");
 
@@ -902,7 +903,8 @@ fn raft_rolling_restart_under_load_loses_nothing() {
         });
         windows.push((idx, sent, Instant::now()));
         eprintln!(
-            "rolling: node={id} was_leader={was_leader} exit_ms={:.1} back_ms={:.1}",
+            "rolling: node={id} was_leader={was_leader} sigterm_at_ms={:.0} exit_ms={:.1} back_ms={:.1}",
+            ms(sent - began),
             ms(exit),
             ms(sent.elapsed())
         );
@@ -914,18 +916,23 @@ fn raft_rolling_restart_under_load_loses_nothing() {
     let draining: u64 = tallies.iter().map(|t| t.draining).sum();
     let redirects: u64 = tallies.iter().map(|t| t.redirects).sum();
     let unknown: Vec<&Unknown> = tallies.iter().flat_map(|t| &t.unknown).collect();
+    let in_window = |u: &Unknown, same_node: bool| {
+        windows
+            .iter()
+            .any(|&(idx, from, to)| (u.node == idx) == same_node && from <= u.at && u.at <= to)
+    };
+    // From a member between its SIGTERM and its return: the shutdown's doing.
     let from_shutdown: Vec<String> = unknown
         .iter()
-        .filter(|u| {
-            windows
-                .iter()
-                .any(|&(idx, from, to)| u.node == idx && from <= u.at && u.at <= to)
-        })
+        .filter(|u| in_window(u, true))
         .map(|u| format!("node {}: {}", cluster.members[u.node].id, u.err))
         .collect();
+    // From another member while one was away: a leader that lost its quorum to a slow disk.
+    let beside_shutdown = unknown.iter().filter(|u| in_window(u, false)).count();
     eprintln!(
         "rolling: counter={} acked={} ring_items={} ring_acked={} unknown={} unknown_from_shutdown={} \
-         draining={draining} redirects={redirects} lost={} duplicated={}",
+         unknown_on_other_members_meanwhile={beside_shutdown} draining={draining} \
+         redirects={redirects} lost={} duplicated={}",
         v.counter,
         v.counter_acked,
         v.ring_items,
@@ -937,8 +944,10 @@ fn raft_rolling_restart_under_load_loses_nothing() {
     );
     for u in &unknown {
         eprintln!(
-            "rolling: unknown on node {}: {}",
-            cluster.members[u.node].id, u.err
+            "rolling: unknown at_ms={:.0} on node {}: {}",
+            ms(u.at - began),
+            cluster.members[u.node].id,
+            u.err
         );
     }
     assert_eq!((v.lost, v.duplicated), (0, 0), "{}", cluster.stderr());
@@ -958,17 +967,33 @@ fn raft_rolling_restart_under_load_loses_nothing() {
 
 // --- benchmark: leader SIGTERM against leader SIGKILL ---
 
+#[derive(Clone, Copy, PartialEq)]
+enum Stop {
+    Term,
+    Kill,
+    /// Control: the same load for the same time on an undisturbed cluster.
+    Nothing,
+}
+
 struct GapRow {
+    /// The member signalled had acknowledged the last write before the signal.
+    led: bool,
     gap_ms: f64,
     failover_ms: f64,
-    unknown: usize,
+    max_silence_ms: f64,
+    unknown_stopped: usize,
+    unknown_other: usize,
 }
 
 /// A fresh cluster, four durable writers, one signal to the leader. `gap_ms` is the silence
-/// that ends at the first write acknowledged by another member: no client had a write
-/// acknowledged for that long.
-fn leader_gap_trial(trial: usize, sigterm: bool) -> GapRow {
-    let name = if sigterm { "TERM" } else { "KILL" };
+/// that ends at the first write acknowledged by another member after the signal: no client had
+/// a write acknowledged for that long. `failover_ms` runs from the signal to that write.
+fn leader_gap_trial(trial: usize, stop: Stop) -> GapRow {
+    let name = match stop {
+        Stop::Term => "TERM",
+        Stop::Kill => "KILL",
+        Stop::Nothing => "NONE",
+    };
     let mut cluster = Cluster::start(&format!("gap-{name}-{trial}"));
     let addrs = cluster.addrs();
     let mut admin = Client::new(&addrs, 0);
@@ -990,13 +1015,17 @@ fn leader_gap_trial(trial: usize, sigterm: bool) -> GapRow {
     let leader = find_leader(&mut admin, ctr);
     let m = &mut cluster.members[leader];
     let sent = Instant::now();
-    let (exit_ms, code) = if sigterm {
-        m.proc.signal("-TERM");
-        let status = m.proc.wait_exit(Duration::from_secs(10));
-        (ms(sent.elapsed()), status.and_then(|s| s.code()))
-    } else {
-        m.proc.kill();
-        (ms(sent.elapsed()), None)
+    let (exit_ms, code) = match stop {
+        Stop::Term => {
+            m.proc.signal("-TERM");
+            let status = m.proc.wait_exit(Duration::from_secs(10));
+            (ms(sent.elapsed()), status.and_then(|s| s.code()))
+        }
+        Stop::Kill => {
+            m.proc.kill();
+            (ms(sent.elapsed()), None)
+        }
+        Stop::Nothing => (0.0, None),
     };
     load.wait_acked(load.acked() + WRITERS as u64, "writes after the signal");
     thread::sleep(Duration::from_secs(1));
@@ -1005,42 +1034,58 @@ fn leader_gap_trial(trial: usize, sigterm: bool) -> GapRow {
 
     let mut acks: Vec<&Ack> = tallies.iter().flat_map(|t| &t.acks).collect();
     acks.sort_by_key(|a| a.at);
-    let first_other = acks
+    let max_silence_ms = acks
+        .windows(2)
+        .map(|w| ms(w[1].at - w[0].at))
+        .fold(0.0, f64::max);
+    let led = acks.iter().rfind(|a| a.at < sent).map(|a| a.node) == Some(leader);
+    let (failover_ms, gap_ms) = acks
         .iter()
         .position(|a| a.at >= sent && a.node != leader)
-        .expect("a write acknowledged by another member after the signal");
-    let failover_ms = ms(acks[first_other].at - sent);
-    let gap_ms = ms(acks[first_other].at - acks[first_other.saturating_sub(1)].at);
-    let last_old_ms = acks
-        .iter()
-        .rfind(|a| a.node == leader)
-        .map_or(f64::NAN, |a| {
-            if a.at >= sent {
-                ms(a.at - sent)
-            } else {
-                -ms(sent - a.at)
-            }
+        .filter(|_| stop != Stop::Nothing)
+        .map_or((f64::NAN, f64::NAN), |i| {
+            let before = acks[i.saturating_sub(1)].at;
+            (ms(acks[i].at - sent), ms(acks[i].at - before))
         });
+    let unknown: Vec<&Unknown> = tallies.iter().flat_map(|t| &t.unknown).collect();
+    let unknown_stopped = unknown
+        .iter()
+        .filter(|u| stop != Stop::Nothing && u.node == leader && u.at >= sent)
+        .count();
+    let acked_by: HashSet<usize> = acks.iter().map(|a| a.node).collect();
     println!(
-        "[trial={trial}] signal={name} leader=node-{} exit_ms={exit_ms:.1} exit_code={code:?} \
-         last_old_leader_ack_ms={last_old_ms:.1} failover_ms={failover_ms:.1} gap_ms={gap_ms:.1} \
-         acked={} unknown={} draining={} redirects={} lost={} duplicated={}",
+        "[trial={trial}] signal={name} leader=node-{} led={led} exit_ms={exit_ms:.1} exit_code={code:?} \
+         failover_ms={failover_ms:.1} gap_ms={gap_ms:.1} max_silence_ms={max_silence_ms:.1} acked={} \
+         acked_by_members={} unknown_on_stopped_leader={unknown_stopped} unknown_elsewhere={} \
+         draining={} redirects={} lost={} duplicated={}",
         cluster.members[leader].id,
         acks.len(),
-        v.unknown,
+        acked_by.len(),
+        unknown.len() - unknown_stopped,
         tallies.iter().map(|t| t.draining).sum::<u64>(),
         tallies.iter().map(|t| t.redirects).sum::<u64>(),
         v.lost,
         v.duplicated,
     );
-    for u in tallies.iter().flat_map(|t| &t.unknown) {
-        println!("[trial={trial}] signal={name} unknown: {}", u.err);
+    for u in &unknown {
+        let at = if u.at >= sent {
+            ms(u.at - sent)
+        } else {
+            -ms(sent - u.at)
+        };
+        println!(
+            "[trial={trial}] signal={name} unknown at {at:.1} ms from the signal on node-{}: {}",
+            cluster.members[u.node].id, u.err
+        );
     }
     assert_eq!((v.lost, v.duplicated), (0, 0), "{}", cluster.stderr());
     GapRow {
+        led,
         gap_ms,
         failover_ms,
-        unknown: v.unknown,
+        max_silence_ms,
+        unknown_stopped,
+        unknown_other: unknown.len() - unknown_stopped,
     }
 }
 
@@ -1051,29 +1096,44 @@ fn bench_leader_sigterm_vs_sigkill_gap() {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(3);
-    let mut rows: [Vec<GapRow>; 2] = [Vec::new(), Vec::new()];
+    let kinds = [Stop::Term, Stop::Kill, Stop::Nothing];
+    let mut rows: [Vec<GapRow>; 3] = [Vec::new(), Vec::new(), Vec::new()];
     for trial in 1..=trials {
-        // Alternate which signal goes first so neither always runs on the quieter host.
-        for sigterm in [trial % 2 == 1, trial % 2 == 0] {
-            rows[usize::from(sigterm)].push(leader_gap_trial(trial, sigterm));
+        // Rotate the order so no kind always runs first.
+        for k in 0..kinds.len() {
+            let k = (k + trial) % kinds.len();
+            rows[k].push(leader_gap_trial(trial, kinds[k]));
         }
     }
     let span = |rows: &[GapRow], f: fn(&GapRow) -> f64| {
         let (lo, hi) = rows
             .iter()
+            .filter(|r| r.led)
             .map(f)
             .fold((f64::MAX, f64::MIN), |(lo, hi), x| (lo.min(x), hi.max(x)));
-        format!("{lo:.1}-{hi:.1}")
+        if lo > hi {
+            "-".to_owned()
+        } else {
+            format!("{lo:.1}-{hi:.1}")
+        }
     };
-    println!("--- leader stop, {WRITERS} durable writers, {trials} trials each (min-max) ---");
-    println!("| signal | gap_ms | failover_ms | unknown outcomes |");
-    println!("|---|---|---|---|");
-    for (name, rows) in [("SIGTERM", &rows[1]), ("SIGKILL", &rows[0])] {
+    println!(
+        "--- leader stop, {WRITERS} durable writers, {trials} trials each, min-max over trials \
+         whose signal reached the leader ---"
+    );
+    println!(
+        "| leader gets | trials | gap_ms | failover_ms | max_silence_ms | unknown on stopped leader | unknown elsewhere |"
+    );
+    println!("|---|---|---|---|---|---|---|");
+    for (name, rows) in ["SIGTERM", "SIGKILL", "nothing"].iter().zip(&rows) {
         println!(
-            "| {name} | {} | {} | {} |",
+            "| {name} | {} | {} | {} | {} | {} | {} |",
+            rows.iter().filter(|r| r.led).count(),
             span(rows, |r| r.gap_ms),
             span(rows, |r| r.failover_ms),
-            span(rows, |r| r.unknown as f64),
+            span(rows, |r| r.max_silence_ms),
+            span(rows, |r| r.unknown_stopped as f64),
+            span(rows, |r| r.unknown_other as f64),
         );
     }
 }

@@ -1442,9 +1442,8 @@ fn unix_socket_and_standalone_binary_lifecycle() {
         .expect("put");
     drop(client);
 
-    // Send SIGTERM to our exact spawned child PID and verify SIGTERM termination + post-SIGTERM
-    // WAL recovery!
-    use std::os::unix::process::ExitStatusExt;
+    // Send SIGTERM to our exact spawned child PID and verify a clean exit + post-SIGTERM WAL
+    // recovery!
     let pid_str = guard.pid().to_string();
     let kill_status = Command::new("kill")
         .args(["-TERM", &pid_str])
@@ -1454,11 +1453,7 @@ fn unix_socket_and_standalone_binary_lifecycle() {
     let status = guard
         .wait_with_timeout(Duration::from_secs(3))
         .expect("binary should exit promptly on SIGTERM");
-    assert_eq!(
-        status.signal(),
-        Some(15),
-        "expected SIGTERM (signal 15), got {status:?}"
-    );
+    assert_eq!(status.code(), Some(0), "SIGTERM is a clean stop");
 
     // Reopen WAL + blobs from the same state_dir and verify durable write survived SIGTERM!
     let log_after = Arc::new(
