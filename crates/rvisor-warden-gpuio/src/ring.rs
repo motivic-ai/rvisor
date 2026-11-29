@@ -21,6 +21,7 @@ use std::mem;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering, fence};
 use std::thread;
+use std::time::Duration;
 
 use crate::error::{BrokerError, BrokerErrorCode, Result};
 use crate::protocol::{BrokerFd, IOCTL_FLAG_PATCHED, IoctlPatch, IoctlResult, MAX_IOCTL_PATCHES};
@@ -38,6 +39,9 @@ const RING_VERSION: u32 = 2;
 /// Bounded adaptive spin iterations before entering cross-process `FUTEX_WAIT`
 /// (0% idle CPU when quiescent; eliminates kernel wakeup latency under bursts).
 const SPIN_ITERS: u32 = 256;
+
+/// How long a client sleeps on a slot before asking whether the broker connection ended.
+const PEER_CHECK_INTERVAL: Duration = Duration::from_millis(100);
 
 const SLOT_IDLE: u32 = 0;
 const SLOT_SUBMITTED: u32 = 1;
@@ -134,6 +138,8 @@ pub struct IoctlRing {
     map_len: usize,
     /// Authoritative process-private revocation flag (never writable by peer processes).
     local_revoked: AtomicBool,
+    /// Client side: the broker connection ended, so nothing will complete a slot again.
+    peer_closed: AtomicBool,
 }
 
 // SAFETY: Cross-thread and cross-process access goes strictly through atomic fields.
@@ -163,6 +169,7 @@ impl IoctlRing {
             ptr,
             map_len,
             local_revoked: AtomicBool::new(false),
+            peer_closed: AtomicBool::new(false),
         };
         let hdr = ring.header();
         hdr.magic.store(RING_MAGIC, Ordering::Relaxed);
@@ -205,6 +212,7 @@ impl IoctlRing {
             ptr,
             map_len,
             local_revoked: AtomicBool::new(false),
+            peer_closed: AtomicBool::new(false),
         };
         let hdr = ring.header();
         let magic = hdr.magic.load(Ordering::Acquire);
@@ -285,14 +293,34 @@ impl IoctlRing {
         }
     }
 
+    /// Error for a client call on a ring that takes no more work.
+    #[cold]
+    fn retired_error(&self) -> BrokerError {
+        if self.peer_closed.load(Ordering::Acquire) {
+            BrokerError::Closed
+        } else {
+            BrokerError::NotActive
+        }
+    }
+
     /// Submits an ioctl request from a warden thread and waits for its completion.
     pub fn submit_and_wait(&self, req: IoctlJobRequest) -> Result<IoctlResult> {
+        self.submit_and_wait_while(req, || true)
+    }
+
+    /// [`Self::submit_and_wait`] that fails with [`BrokerError::Closed`] once `peer_alive`
+    /// returns `false`. It is asked only after [`PEER_CHECK_INTERVAL`] asleep on the slot.
+    pub fn submit_and_wait_while(
+        &self,
+        req: IoctlJobRequest,
+        peer_alive: impl Fn() -> bool,
+    ) -> Result<IoctlResult> {
         let hdr = self.header();
 
         // 1. Allocate a free completion slot (`0..64`) from the atomic bitmap.
         let slot_idx = loop {
             if self.is_revoked_client() {
-                return Err(BrokerError::NotActive);
+                return Err(self.retired_error());
             }
             let bm = hdr.free_bitmap.load(Ordering::Acquire);
             if bm == 0 {
@@ -333,7 +361,7 @@ impl IoctlRing {
             if self.is_revoked_client() {
                 slot.state.store(SLOT_IDLE, Ordering::Release);
                 hdr.free_bitmap.fetch_or(slot_mask, Ordering::Release);
-                return Err(BrokerError::NotActive);
+                return Err(self.retired_error());
             }
             let pos = hdr.prod_tail.load(Ordering::Relaxed);
             let cell = &hdr.queue[(pos as usize) & RING_MASK];
@@ -388,6 +416,10 @@ impl IoctlRing {
             if slot.state.load(Ordering::Acquire) == SLOT_DONE {
                 return Self::consume_completion(hdr, slot, slot_mask);
             }
+            // The slot stays allocated: a dead broker's ring is never used again.
+            if self.peer_closed.load(Ordering::Acquire) {
+                return Err(BrokerError::Closed);
+            }
 
             if self.is_revoked_client() {
                 match slot.state.compare_exchange(
@@ -425,8 +457,12 @@ impl IoctlRing {
             if self.is_revoked_client() && cur_state != SLOT_WORKER_CLAIMED {
                 continue;
             }
-            if slot.done_futex.load(Ordering::SeqCst) == WAIT_SLEEPING {
-                sys::futex_wait(&slot.done_futex, WAIT_SLEEPING);
+            if slot.done_futex.load(Ordering::SeqCst) == WAIT_SLEEPING
+                && !sys::futex_wait_timeout(&slot.done_futex, WAIT_SLEEPING, PEER_CHECK_INTERVAL)
+                && !peer_alive()
+            {
+                self.peer_closed.store(true, Ordering::Release);
+                self.local_revoked.store(true, Ordering::SeqCst);
             }
         }
     }

@@ -10,6 +10,7 @@ use std::mem::{self, MaybeUninit};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::ptr;
 use std::sync::atomic::AtomicU32;
+use std::time::Duration;
 
 use crate::error::{BrokerError, Result};
 
@@ -247,6 +248,28 @@ pub fn futex_wait(word: &AtomicU32, expected: u32) {
             0 as libc::c_long,
         );
     }
+}
+
+/// [`futex_wait`] bounded by `timeout`; returns `false` only when the wait timed out.
+#[inline]
+pub fn futex_wait_timeout(word: &AtomicU32, expected: u32, timeout: Duration) -> bool {
+    let ts = libc::timespec {
+        tv_sec: timeout.as_secs() as _,
+        tv_nsec: timeout.subsec_nanos() as _,
+    };
+    // SAFETY: as in `futex_wait`; `ts` is a valid relative timeout that outlives the call.
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_futex,
+            word as *const AtomicU32 as *const u32,
+            libc::FUTEX_WAIT as libc::c_long,
+            expected as libc::c_long,
+            &ts as *const libc::timespec,
+            ptr::null::<u32>(),
+            0 as libc::c_long,
+        )
+    };
+    !(rc < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ETIMEDOUT))
 }
 
 /// Cross-process Linux `FUTEX_WAKE` (shared futex; no `FUTEX_PRIVATE_FLAG`).
