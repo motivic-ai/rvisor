@@ -1,6 +1,8 @@
 //! Platform backends (`ptrace`, `seccomp-trap`, `kvm`) and Linux/portable
 //! [`rvisor_kernel_core::Host`] implementations.
 
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub mod cpu;
 pub mod host;
 pub mod kvm;
 pub mod ptrace;
@@ -15,6 +17,9 @@ pub use systrap::SeccompTrapConfig;
 
 #[cfg(target_os = "linux")]
 pub use host::LinuxHost;
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub use cpu::host_cpu_features;
 
 #[cfg(all(
     target_os = "linux",

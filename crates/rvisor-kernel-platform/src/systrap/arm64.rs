@@ -712,6 +712,15 @@ global_asm!(
 
     // 1. Zero guest TLS register (`tpidr_el0`).
     "msr tpidr_el0, xzr",
+    //    Disable pointer-authentication address keys before Thread 1 is cloned, so guest
+    //    signatures do not depend on this process's keys (ignore error: no PAC on host).
+    "mov x0, #60",                          // PR_PAC_SET_ENABLED_KEYS
+    "mov x1, #15",                          // APIA|APIB|APDA|APDB
+    "mov x2, #0",
+    "mov x3, #0",
+    "mov x4, #0",
+    "mov x8, #167",                         // SYS_PRCTL
+    "svc #0",
 
     // 2. Block all maskable signals on Thread 0 permanently before unmapping warden VMAs.
     "sub sp, sp, #64",
