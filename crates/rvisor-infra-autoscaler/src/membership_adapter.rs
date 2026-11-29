@@ -10,7 +10,8 @@
 //! - [`MembershipDrainBackend`]: concrete [`DrainBackend`] adapter that commits
 //!   real C0 cordons (`mark_draining`) with wall-clock-to-monotonic remaining
 //!   duration conversion before draining, and exposes fast-path cloud-confirmed
-//!   termination (`mark_cloud_terminated`) fenced on exact `LeaseTerm` equality.
+//!   termination (`mark_cloud_terminated_fenced`) atomically fenced on exact
+//!   `LeaseTerm` equality inside C0's Raft state machine.
 //! - Conversion helpers bridging C0 [`WorkerRecord`]s and [`MembershipEvent`]s
 //!   directly into [`WorkerDrainTarget`], [`WorkerRolloutState`], and [`WorkerEvent`].
 
@@ -201,42 +202,21 @@ impl MembershipAutoscalerClient {
     /// Commit fast-path cloud-confirmed termination for `(worker_id, lease_term)` to C0,
     /// bypassing the monotonic lease TTL so scheduler shards evict the worker immediately.
     ///
-    /// Performs strict `lease_term` equality fencing on the same leader connection
-    /// immediately before committing `mark_cloud_terminated`: rejects both stale lower
-    /// terms (e.g. worker already rejoined under a higher `LeaseTerm`) and bogus higher
-    /// terms without terminating a mismatched active session.
+    /// Enforces atomic strict `lease_term` equality fencing inside C0's Raft state
+    /// machine via `mark_cloud_terminated_fenced`, rejecting both stale lower terms
+    /// (e.g. worker already rejoined under a higher `LeaseTerm`) and bogus higher terms
+    /// in a single round-trip with zero TOCTOU window.
     pub fn confirm_terminated(
         &self,
         worker_id: WorkerId,
         lease_term: LeaseTerm,
     ) -> Result<WorkerRecord, AutoscalerError> {
         match &*self.backend {
-            ClientBackend::InProcess { node } => {
-                if let Some(existing) = node.get_worker(worker_id).map_err(map_membership_error)?
-                    && !existing.status.is_departed()
-                    && existing.lease_term != lease_term
-                {
-                    return Err(map_membership_error(MembershipError::StaleLeaseTerm {
-                        worker_id,
-                        expected: existing.lease_term,
-                        actual: lease_term,
-                    }));
-                }
-                node.mark_cloud_terminated(worker_id)
-                    .map_err(map_membership_error)
-            }
+            ClientBackend::InProcess { node } => node
+                .mark_cloud_terminated_fenced(worker_id, lease_term)
+                .map_err(map_membership_error),
             ClientBackend::Tcp { .. } => self.execute_on_tcp_leader(|client| {
-                let live = client.list_workers(false)?;
-                if let Some(existing) = live.iter().find(|w| w.worker_id == worker_id)
-                    && existing.lease_term != lease_term
-                {
-                    return Err(MembershipError::StaleLeaseTerm {
-                        worker_id,
-                        expected: existing.lease_term,
-                        actual: lease_term,
-                    });
-                }
-                client.mark_cloud_terminated(worker_id)
+                client.mark_cloud_terminated_fenced(worker_id, lease_term)
             }),
         }
     }
@@ -922,6 +902,29 @@ mod tests {
             .expect("exact lease_term must succeed");
         assert!(rec.status.is_departed());
         assert!(tcp_client.list_workers().unwrap().is_empty());
+
+        // Retrying with the exact departed lease_term is idempotent; stale term stays rejected.
+        let rec_again = tcp_client
+            .confirm_terminated(wid, current_lt)
+            .expect("idempotent retry on exact lease_term");
+        assert_eq!(rec_again, rec);
+        assert!(
+            tcp_client
+                .confirm_terminated(wid, j1.record.lease_term)
+                .is_err()
+        );
+
+        // Rejoin bumps LeaseTerm -> replaying old `current_lt` MUST be fenced cleanly!
+        let j3 = node
+            .join_with_locality(
+                sample_join_req("fenced-w", 41010, true),
+                MembershipLocality::new("us-east-1", "us-east-1a", "vpc-1"),
+            )
+            .expect("rejoin after termination");
+        assert_eq!(j3.record.worker_id, wid);
+        assert!(j3.record.lease_term > current_lt);
+        assert!(tcp_client.confirm_terminated(wid, current_lt).is_err());
+        assert_eq!(tcp_client.list_workers().unwrap().len(), 1);
 
         server.shutdown();
         node.shutdown();

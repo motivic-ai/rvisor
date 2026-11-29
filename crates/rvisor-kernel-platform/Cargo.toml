@@ -22,3 +22,7 @@ harness = false
 [[bench]]
 name = "trap_cost"
 harness = false
+
+[[bench]]
+name = "runsc_scoreboard"
+harness = false

@@ -830,8 +830,10 @@ version = "0.1.0"
 dependencies = [
  "lz4_flex",
  "rotary-sha256",
+ "rustls",
  "rvisor-protocol",
  "sha2 0.11.2",
+ "webpki-roots",
 ]
 
 [[package]]

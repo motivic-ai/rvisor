@@ -244,7 +244,28 @@ impl MembershipClient {
         &mut self,
         worker_id: WorkerId,
     ) -> Result<WorkerRecord, MembershipError> {
-        match self.call(&MembershipMessage::MarkCloudTerminated { worker_id })? {
+        self.mark_cloud_terminated_inner(worker_id, None)
+    }
+
+    /// Atomically fence fast-path cloud-confirmed termination on exact
+    /// `expected_lease_term` inside the Raft state machine.
+    pub fn mark_cloud_terminated_fenced(
+        &mut self,
+        worker_id: WorkerId,
+        expected_lease_term: LeaseTerm,
+    ) -> Result<WorkerRecord, MembershipError> {
+        self.mark_cloud_terminated_inner(worker_id, Some(expected_lease_term))
+    }
+
+    fn mark_cloud_terminated_inner(
+        &mut self,
+        worker_id: WorkerId,
+        expected_lease_term: Option<LeaseTerm>,
+    ) -> Result<WorkerRecord, MembershipError> {
+        match self.call(&MembershipMessage::MarkCloudTerminated {
+            worker_id,
+            expected_lease_term,
+        })? {
             MembershipMessage::MarkCloudTerminatedReply {
                 record: Some(rec),
                 error: None,
