@@ -1125,6 +1125,8 @@ pub struct NvidiaProxy<B: BrokerTransport> {
     object_tree: RwLock<RmObjectTree>,
     gate: SnapshotGate,
     uvm_initialized_with_sharing: AtomicBool,
+    /// UVM fds whose sharing mode exists only because the proxy forced it.
+    uvm_sharing_added: Mutex<BTreeSet<GuestFd>>,
 }
 
 impl<B: BrokerTransport> NvidiaProxy<B> {
@@ -1217,6 +1219,7 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
             object_tree: RwLock::new(RmObjectTree::new()),
             gate: SnapshotGate::new(),
             uvm_initialized_with_sharing: AtomicBool::new(false),
+            uvm_sharing_added: Mutex::new(BTreeSet::new()),
         }
     }
 
@@ -1497,7 +1500,12 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
 
     /// Close a guest GPU FD.
     pub fn close_fd(&self, guest_fd: GuestFd) -> Result<PassthroughFd, PassthroughError> {
-        self.passthrough.close_fd(guest_fd)
+        let closed = self.passthrough.close_fd(guest_fd)?;
+        self.uvm_sharing_added
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&guest_fd);
+        Ok(closed)
     }
 
     /// Free an RM client and return its [`CascadeFreeReport`] for deferred cleanup.
@@ -1593,6 +1601,7 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
             pending_free: None,
             pending_uvm_alloc: None,
             pending_uvm_free: None,
+            pending_uvm_init_flags: None,
         };
 
         self.passthrough.dispatch_ioctl(
@@ -1725,6 +1734,7 @@ struct NvidiaTranslator<'a, B: BrokerTransport> {
     pending_free: Option<NvRmFreeParams>,
     pending_uvm_alloc: Option<UvmManagedAllocParams>,
     pending_uvm_free: Option<UvmManagedAllocParams>,
+    pending_uvm_init_flags: Option<u64>,
 }
 
 impl<B: BrokerTransport> NvidiaTranslator<'_, B> {
@@ -2344,6 +2354,7 @@ impl<B: BrokerTransport> IoctlTranslator for NvidiaTranslator<'_, B> {
             VirtualDeviceKind::NvidiaUvm => match request {
                 UVM_INITIALIZE => {
                     let mut params = UvmInitializeParams::decode(param_buf)?;
+                    self.pending_uvm_init_flags = Some(params.flags);
                     // Always force multi-process sharing mode so broker + stub mappings stay decoupled.
                     params.flags |= UVM_INIT_FLAGS_MULTI_PROCESS_SHARING_MODE;
                     param_buf[..UvmInitializeParams::WIRE_LEN].copy_from_slice(&params.encode());
@@ -2715,13 +2726,35 @@ impl<B: BrokerTransport> IoctlTranslator for NvidiaTranslator<'_, B> {
             }
             VirtualDeviceKind::NvidiaUvm => match request {
                 UVM_INITIALIZE => {
-                    let params = UvmInitializeParams::decode(param_buf)?;
+                    let mut params = UvmInitializeParams::decode(param_buf)?;
                     if params.rm_status == 0
                         && (params.flags & UVM_INIT_FLAGS_MULTI_PROCESS_SHARING_MODE) != 0
                     {
                         self.proxy
                             .uvm_initialized_with_sharing
                             .store(true, Ordering::Release);
+                    }
+                    // gVisor `uvm.go` `uvmInitialize`: expose the forced flag only if the
+                    // guest asked for it, and remember that it was added.
+                    if let Some(orig) = self.pending_uvm_init_flags.take() {
+                        let added = orig & UVM_INIT_FLAGS_MULTI_PROCESS_SHARING_MODE == 0;
+                        if params.rm_status == 0 {
+                            let mut set = self
+                                .proxy
+                                .uvm_sharing_added
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            if added {
+                                set.insert(fd.guest_fd);
+                            } else {
+                                set.remove(&fd.guest_fd);
+                            }
+                        }
+                        if added {
+                            params.flags &= !UVM_INIT_FLAGS_MULTI_PROCESS_SHARING_MODE;
+                            param_buf[..UvmInitializeParams::WIRE_LEN]
+                                .copy_from_slice(&params.encode());
+                        }
                     }
                     Ok(())
                 }

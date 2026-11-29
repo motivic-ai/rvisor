@@ -15,8 +15,8 @@ use crate::abi::structs::{
     Nv0000CtrlOsUnixExportObjectToFdParams, Nv0000CtrlOsUnixGetExportObjectInfoParams,
     Nv0000CtrlOsUnixImportObjectFromFdParams, Nv0005AllocParameters, NvIoctlAllocOsEvent,
     NvIoctlFreeOsEvent, NvIoctlNvos02ParametersWithFd, NvIoctlNvos33ParametersWithFd,
-    NvIoctlRegisterFd, NvIoctlXfer, Nvos21Parameters, Nvos54Parameters, Nvos55Parameters,
-    Nvos64Parameters, UvmGpuMappingAttributes, UvmMapExternalAllocationParams,
+    NvIoctlRegisterFd, NvIoctlXfer, Nvos21Parameters, Nvos32Parameters, Nvos54Parameters,
+    Nvos55Parameters, Nvos64Parameters, UvmGpuMappingAttributes, UvmMapExternalAllocationParams,
     UvmMmInitializeParams, UvmRegisterChannelParams, UvmRegisterGpuParams,
     UvmRegisterGpuVaspaceParams,
 };
@@ -88,6 +88,14 @@ fn check_layout(
     Ok(())
 }
 
+/// Little-endian `u64` at `off`; the low 4 bytes for a 32-bit field.
+fn read_u64(buf: &[u8], off: usize) -> u64 {
+    let mut b = [0u8; 8];
+    let n = buf.len().saturating_sub(off).min(8);
+    b[..n].copy_from_slice(&buf[off..off + n]);
+    u64::from_le_bytes(b)
+}
+
 fn read_guest<M: GuestMemory>(mem: &M, addr: u64, len: usize) -> Result<Vec<u8>> {
     let mut buf = vec![0u8; len];
     mem.read_bytes(addr, &mut buf)?;
@@ -134,6 +142,7 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
                         | HandlerKind::RmAllocMemory
                         | HandlerKind::RmMapMemory
                         | HandlerKind::RmDupObject
+                        | HandlerKind::RmVidHeapControl
                         | HandlerKind::RmControl
                         | HandlerKind::RmAlloc
                 ) {
@@ -195,6 +204,10 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
                                 HandlerKind::RmDupObject => {
                                     layout(Nvos55Parameters::C_NAME, Nvos55Parameters::SIZE)?;
                                     self.rm_dup_object(fd, request, addr, len, mem)
+                                }
+                                HandlerKind::RmVidHeapControl => {
+                                    layout(Nvos32Parameters::C_NAME, Nvos32Parameters::SIZE)?;
+                                    self.rm_vid_heap_control(fd, request, addr, len, mem)
                                 }
                                 HandlerKind::RmControl => {
                                     layout(Nvos54Parameters::C_NAME, Nvos54Parameters::SIZE)?;
@@ -306,6 +319,15 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
     }
 
     fn embedded_fd(&self, fds: &dyn GuestFdTable, raw: i32, class: FdClass) -> Result<BrokerFdId> {
+        self.embedded_entry(fds, raw, class).map(|e| e.broker_fd)
+    }
+
+    fn embedded_entry(
+        &self,
+        fds: &dyn GuestFdTable,
+        raw: i32,
+        class: FdClass,
+    ) -> Result<PassthroughFd> {
         let guest_fd = fds
             .resolve(raw)
             .ok_or_else(|| invalid(format!("embedded fd {raw} is not open")))?;
@@ -326,7 +348,7 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
                 "embedded fd {raw} is not a {class:?} descriptor"
             )));
         }
-        Ok(entry.broker_fd)
+        Ok(entry)
     }
 
     fn host_uuid(&self, guest: &NvUuid) -> Result<NvUuid> {
@@ -873,16 +895,94 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
     ) -> Result<i32> {
         let primary = read_guest(mem, addr, UvmMmInitializeParams::SIZE)?;
         let p = UvmMmInitializeParams::from_bytes(&primary).map_err(abi_err)?;
-        let uvm = self.embedded_fd(fds, p.uvm_fd, FdClass::Uvm)?;
+        let uvm = self.embedded_entry(fds, p.uvm_fd, FdClass::Uvm)?;
         let mut staged = StagedIoctl {
             primary,
             nested: None,
             fd_patch: Some(FdPatch {
                 offset: offset_of!(UvmMmInitializeParams, uvm_fd),
-                fd: uvm,
+                fd: uvm.broker_fd,
             }),
         };
-        self.finish(fd, request, addr, mem, &mut staged, 0)
+        let ret = self.passthrough.dispatch_staged(fd, request, &mut staged)?;
+        if ret < 0 {
+            return Ok(ret);
+        }
+        // Sharing mode the guest never asked for makes the host answer NOTHING_TO_DO;
+        // the guest expects the default first-initialize NV_OK.
+        let status_off = offset_of!(UvmMmInitializeParams, rm_status);
+        let status = &mut staged.primary[status_off..status_off + 4];
+        let added = self
+            .uvm_sharing_added
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&uvm.guest_fd);
+        if added && u32::from_le_bytes((&*status).try_into().unwrap()) == c::NV_WARN_NOTHING_TO_DO {
+            status.copy_from_slice(&0u32.to_le_bytes());
+        }
+        mem.write_bytes(addr, &staged.primary)?;
+        Ok(ret)
+    }
+
+    /// `NV_ESC_RM_VID_HEAP_CONTROL`, `NVOS32_FUNCTION_ALLOC_SIZE` only. gVisor
+    /// `frontend.go` `rmVidHeapControlCommon`, `frontend_unsafe.go`
+    /// `rmVidHeapControlAllocSize`. `ALLOC_OS_DESCRIPTOR` needs guest page pinning.
+    fn rm_vid_heap_control<M: GuestMemory>(
+        &self,
+        fd: &PassthroughFd,
+        request: u64,
+        addr: u64,
+        len: usize,
+        mem: &M,
+    ) -> Result<i32> {
+        exact_frontend_len(request, len, Nvos32Parameters::SIZE)?;
+        let primary = read_guest(mem, addr, len)?;
+        let p = Nvos32Parameters::from_bytes(&primary).map_err(abi_err)?;
+        if p.function != c::NVOS32_FUNCTION_ALLOC_SIZE {
+            return Err(PassthroughError::IoctlDenied {
+                request: u64::from(p.function),
+                required: crate::passthrough::CapabilityMask::NONE,
+            });
+        }
+        self.require_client(p.h_root.0)?;
+        let address_off = c::NVOS32_ALLOC_SIZE_ADDRESS_OFFSET as usize;
+        let address = read_u64(&primary, address_off);
+        let nested = if address == 0 {
+            None
+        } else {
+            Some((address_off, read_guest(mem, address, 8)?))
+        };
+        let mut staged = StagedIoctl {
+            primary,
+            nested,
+            fd_patch: None,
+        };
+        let ret = self.passthrough.dispatch_staged(fd, request, &mut staged)?;
+        if ret < 0 {
+            return Ok(ret);
+        }
+        let out = Nvos32Parameters::from_bytes(&staged.primary).map_err(abi_err)?;
+        if out.status == 0 {
+            let out_u32 = |off: u32| read_u64(&staged.primary, off as usize) as u32;
+            let h_memory = out_u32(c::NVOS32_ALLOC_SIZE_HMEMORY_OFFSET);
+            // Virtual ranges hold no memory; other placements count as VRAM (conservative).
+            let bytes = if out_u32(c::NVOS32_ALLOC_SIZE_FLAGS_OFFSET)
+                & c::NVOS32_ALLOC_FLAGS_VIRTUAL
+                != 0
+            {
+                0
+            } else {
+                read_u64(&staged.primary, c::NVOS32_ALLOC_SIZE_SIZE_OFFSET as usize)
+            };
+            self.track_object(
+                p.h_root.0,
+                p.h_object_parent.0,
+                h_memory,
+                RmObjectKind::DeviceMemory { bytes },
+            )?;
+        }
+        self.write_out(addr, mem, &staged, address)?;
+        Ok(ret)
     }
 
     /// Dispatches `staged` and, when `ret >= 0`, copies the primary struct (and the nested
