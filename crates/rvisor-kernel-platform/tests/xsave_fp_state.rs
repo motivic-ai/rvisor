@@ -248,11 +248,13 @@ fn extended_state_round_trips<P: Platform>(g: &Guest<P>) {
     }
 }
 
+type Mangle = Box<dyn Fn(&mut Vec<u8>)>;
+
 /// Images no kernel would load are cleaned up, never refused at run time, never fatal.
 fn hostile_images_are_sanitised<P: Platform>(g: &Guest<P>) {
     let size = g.size();
     let features = g.plat.caps().fp_state.feature_mask;
-    let mut mangles: Vec<(&str, Box<dyn Fn(&mut Vec<u8>)>)> = vec![
+    let mut mangles: Vec<(&str, Mangle)> = vec![
         ("mxcsr", Box::new(|b| b[MXCSR..MXCSR + 4].fill(0xff))),
         ("bytes 416..512", Box::new(|b| b[416..512].fill(0xa5))),
         ("all ones", Box::new(|b| b.fill(0xff))),
@@ -262,7 +264,7 @@ fn hostile_images_are_sanitised<P: Platform>(g: &Guest<P>) {
         ),
     ];
     if size > 512 {
-        mangles.extend::<[(&str, Box<dyn Fn(&mut Vec<u8>)>); 4]>([
+        mangles.extend::<[(&str, Mangle); 4]>([
             ("header reserved", Box::new(|b| b[528..576].fill(0x5a))),
             ("xstate_bv all bits", Box::new(|b| wr64(b, BV, u64::MAX))),
             ("xcomp_bv", Box::new(|b| wr64(b, BV + 8, 1 << 1))),
