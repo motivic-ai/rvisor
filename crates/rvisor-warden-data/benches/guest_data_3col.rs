@@ -1,12 +1,13 @@
 //! Three-column guest data benchmark: native Linux | runsc | rvisor.
 //!
 //! One static musl guest (`guest/data_guest.rs`) runs Dict put/get round trips one at a time
-//! (p50/p99), pipelined Ring append batches and Queue put/get batches against one
-//! `rvisor-infra-data` server process (`DataServer`, in-memory durability, Unix socket).
+//! (p50/p99), pipelined Ring append batches and Queue put/get batches against a fresh
+//! `rvisor-infra-data` server process per guest run (`DataServer`, in-memory, Unix socket).
 //! Native and runsc connect the server's Unix socket; rvisor opens `/run/rvisor/data`, whose
-//! `DataFile` forwards to the same socket.
+//! `DataFile` forwards to it. Column order rotates every trial.
 //!
-//! `cargo bench -p rvisor-warden-data --bench guest_data_3col`
+//! `cargo bench -p rvisor-warden-data --bench guest_data_3col` (`RUNSC` overrides the `runsc`
+//! found on `PATH`).
 
 #![forbid(unsafe_code)]
 
@@ -44,7 +45,8 @@ mod bench {
     use rvisor_warden_data::{DATA_FILE_PATH, DataFile, WriteMode};
 
     use crate::guest_harness::{
-        ChildGuard, TempDir, compile_guest, kvm, ptrace, run_bounded, run_rvisor, systrap,
+        ChildGuard, TempDir, compile_guest, kvm, ptrace, run_bounded, run_bounded_with, run_rvisor,
+        systrap,
     };
 
     const TRIALS: usize = 3;
@@ -56,7 +58,12 @@ mod bench {
     const QUEUE_BATCH: usize = 64;
     const MSG_BYTES: usize = 64;
     const RUN_TIMEOUT: Duration = Duration::from_secs(180);
-    const RUNSC: &str = "/usr/local/bin/runsc";
+    const RUNSC_FLAGS: [&str; 4] = [
+        "--rootless",
+        "--network=none",
+        "--ignore-cgroups",
+        "--platform=systrap",
+    ];
 
     const METRICS: &[(&str, &str, &str)] = &[
         ("dict_put", "p50_ns", "Dict put p50 (us)"),
@@ -102,6 +109,46 @@ mod bench {
             std::thread::sleep(Duration::from_millis(10));
         }
         guard
+    }
+
+    fn runsc_bin() -> PathBuf {
+        std::env::var_os("RUNSC").map_or_else(|| PathBuf::from("runsc"), PathBuf::from)
+    }
+
+    fn runsc_run(root: &Path, guest: &Path, args: Vec<String>) -> Result<Sample, String> {
+        let runsc = runsc_bin();
+        let root = format!("--root={}", root.display());
+        run_bounded_with(
+            Command::new(&runsc)
+                .arg(&root)
+                .args(RUNSC_FLAGS)
+                .args(["--host-uds=open", "do", "-quiet"])
+                .arg(guest)
+                .args(args),
+            RUN_TIMEOUT,
+            || runsc_delete_all(&runsc, &root),
+        )
+        .and_then(|o| parse(&o))
+    }
+
+    /// Force-delete every container under this run's own `--root`, sandbox and gofer included.
+    fn runsc_delete_all(runsc: &Path, root: &str) {
+        let runsc_cmd = || {
+            let mut c = Command::new(runsc);
+            c.arg(root).args(RUNSC_FLAGS);
+            c
+        };
+        let ids = run_bounded(
+            runsc_cmd().args(["list", "-quiet"]),
+            Duration::from_secs(10),
+        )
+        .unwrap_or_default();
+        for id in ids.split_whitespace() {
+            let _ = run_bounded(
+                runsc_cmd().args(["delete", "-force", id]),
+                Duration::from_secs(30),
+            );
+        }
     }
 
     fn guest_args(transport: &str, path: &str, tag: &str) -> Vec<String> {
@@ -188,12 +235,8 @@ mod bench {
         let tmp = TempDir::new("rvisor-wdata-3col");
         let guest = compile_guest(&tmp.0).expect("build data guest");
         let elf = std::fs::read(&guest).expect("read guest");
-        let sock = tmp.0.join("data.sock");
-        let sock_str = sock.to_str().expect("utf8 socket path").to_string();
-        let _server = spawn_server(&sock);
-
         let runsc_version = run_bounded(
-            Command::new(RUNSC).arg("--version"),
+            Command::new(runsc_bin()).arg("--version"),
             Duration::from_secs(10),
         )
         .map(|v| v.lines().map(str::trim).collect::<Vec<_>>().join("; "));
@@ -209,7 +252,8 @@ mod bench {
             elf.len()
         );
         println!(
-            "server: one rvisor-infra-data DataServer process (in-memory), unix socket {sock_str}"
+            "server: a fresh rvisor-infra-data DataServer process (in-memory) per guest run, unix socket in {}",
+            tmp.0.display()
         );
         println!(
             "workload: dict {DICT_ITERS} put+get round trips ({MSG_BYTES} B values, 10% warm-up) | ring {RING_FRAMES} appends x {RING_BATCH} msgs, pipeline {RING_PIPE} | queue {QUEUE_ROUNDS} rounds x {QUEUE_BATCH} msgs (put then get, single_reader auto-ack) | {MSG_BYTES} B msgs"
@@ -219,7 +263,7 @@ mod bench {
             String::from_utf8_lossy(DATA_FILE_PATH)
         );
         match &runsc_version {
-            Ok(v) => println!("runsc: {RUNSC} ({v})"),
+            Ok(v) => println!("runsc: {} ({v})", runsc_bin().display()),
             Err(e) => println!("runsc: unavailable ({e})"),
         }
         println!("kvm: {kvm_tag}");
@@ -242,12 +286,26 @@ mod bench {
             })
             .collect();
 
+        let n = cols.len();
         for trial in 1..=TRIALS {
-            for (i, col) in cols.iter_mut().enumerate() {
+            let order: Vec<usize> = (0..n).map(|k| (k + trial - 1) % n).collect();
+            println!(
+                "trial {trial} order: {}",
+                order
+                    .iter()
+                    .map(|&i| cols[i].label.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" -> ")
+            );
+            for i in order {
+                let col = &mut cols[i];
                 if col.error.is_some() {
                     continue;
                 }
                 let tag = format!("t{trial}-c{i}");
+                let sock = tmp.0.join(format!("{tag}.sock"));
+                let sock_str = sock.to_str().expect("utf8 socket path").to_string();
+                let server = spawn_server(&sock);
                 let res = match i {
                     0 => run_bounded(
                         Command::new(&guest).args(guest_args("unix", &sock_str, &tag)),
@@ -255,26 +313,11 @@ mod bench {
                     )
                     .and_then(|o| parse(&o)),
                     1 => match &runsc_version {
-                        Ok(_) => run_bounded(
-                            Command::new(RUNSC)
-                                .arg(format!(
-                                    "--root={}",
-                                    tmp.0.join(format!("runsc-{trial}")).display()
-                                ))
-                                .args([
-                                    "--rootless",
-                                    "--network=none",
-                                    "--ignore-cgroups",
-                                    "--platform=systrap",
-                                    "--host-uds=open",
-                                    "do",
-                                    "-quiet",
-                                ])
-                                .arg(&guest)
-                                .args(guest_args("unix", &sock_str, &tag)),
-                            RUN_TIMEOUT,
-                        )
-                        .and_then(|o| parse(&o)),
+                        Ok(_) => runsc_run(
+                            &tmp.0.join(format!("runsc-{tag}")),
+                            &guest,
+                            guest_args("unix", &sock_str, &tag),
+                        ),
                         Err(e) => Err(format!("runsc unavailable: {e}")),
                     },
                     2 => rvisor_run(systrap(), &elf, &sock, WriteMode::Forward, &tag),
@@ -282,6 +325,7 @@ mod bench {
                     4 => rvisor_run(ptrace(), &elf, &sock, WriteMode::Forward, &tag),
                     _ => rvisor_run(kvm(), &elf, &sock, WriteMode::Forward, &tag),
                 };
+                drop(server);
                 match res {
                     Ok(s) => {
                         println!("{}", fmt_line(&col.label, trial, &s));

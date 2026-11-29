@@ -75,6 +75,9 @@ ring = "0.17"
 # External dependencies (network swath: safe SO_RCVBUF/SO_SNDBUF tuning on UDP sockets without unsafe; pulls in only libc on Unix, 0 proc-macros)
 socket2 = "0.6"
 
+# External dependencies (data swath: safe recv/send with MSG_DONTWAIT and poll on host Unix sockets without unsafe; already in the lock graph, 0 proc-macros)
+rustix = { version = "1", default-features = false, features = ["std", "net", "event"] }
+
 # External dependencies (network swath: production L7 ServiceRouter HTTP/1.1+HTTP/2+TLS 1.3; 0 proc-macros, no CMake)
 bytes = "1"
 http = "1"

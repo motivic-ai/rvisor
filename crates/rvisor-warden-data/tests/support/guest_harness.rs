@@ -8,12 +8,13 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_arch::ArchKind;
+use rvisor_kernel_core::kind::{AddressSpace, FsContext, Task, ThreadGroup};
 use rvisor_kernel_core::{Platform, VcpuConfig, VcpuId, host, init_host};
 use rvisor_kernel_frames::ExtentPool;
 use rvisor_kernel_fs::{
@@ -27,7 +28,7 @@ use rvisor_kernel_sys::{
     ElfLoadSpec, NoopHooks, RunLoopServices, TaskControl, TaskExit, load_static_elf64,
     run_task_loop_with_services,
 };
-use rvisor_kernel_table::{DeferredList, QuiescenceDomain};
+use rvisor_kernel_table::{DeferredList, Handle, PrivateOwner, QuiescenceDomain, RegisteredThread};
 use rvisor_kernel_task::{SpawnedTask, TaskHandleSet, TaskTables};
 use rvisor_warden_data::{DATA_FILE_DIR, DataFile, mount_data_file};
 
@@ -82,34 +83,54 @@ impl Drop for ChildGuard {
 
 /// Run `cmd` to completion with `timeout`, returning stdout on exit 0.
 pub fn run_bounded(cmd: &mut Command, timeout: Duration) -> Result<String, String> {
+    run_bounded_with(cmd, timeout, || {})
+}
+
+/// As [`run_bounded`]; on timeout `on_timeout` runs before the child is killed, to stop any
+/// processes the child started. Output readers are waited for at most [`DRAIN_TIMEOUT`].
+pub fn run_bounded_with(
+    cmd: &mut Command,
+    timeout: Duration,
+    on_timeout: impl FnOnce(),
+) -> Result<String, String> {
     let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("spawn failed: {e}"))?;
-    let mut out = child.stdout.take().expect("piped stdout");
-    let mut err = child.stderr.take().expect("piped stderr");
-    let out_t = thread::spawn(move || {
-        let mut s = String::new();
-        let _ = out.read_to_string(&mut s);
-        s
-    });
-    let err_t = thread::spawn(move || {
-        let mut s = String::new();
-        let _ = err.read_to_string(&mut s);
-        s
-    });
+    let out = drain(child.stdout.take().expect("piped stdout"));
+    let err = drain(child.stderr.take().expect("piped stderr"));
     let mut guard = ChildGuard(Some(child));
     let status = guard.wait_timeout(timeout);
+    if status.is_err() {
+        on_timeout();
+    }
     drop(guard);
-    let stdout = out_t.join().unwrap_or_default();
-    let stderr = err_t.join().unwrap_or_default();
+    let deadline = Instant::now() + DRAIN_TIMEOUT;
+    let collect = |rx: mpsc::Receiver<String>| {
+        rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .unwrap_or_else(|_| "<pipe still held open by a leftover process>".into())
+    };
+    let stdout = collect(out);
+    let stderr = collect(err);
     match status {
         Ok(s) if s.success() => Ok(stdout),
         Ok(s) => Err(format!("{s}\nstdout:\n{stdout}\nstderr:\n{stderr}")),
         Err(e) => Err(format!("{e}\nstdout:\n{stdout}\nstderr:\n{stderr}")),
     }
+}
+
+pub const DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn drain(mut pipe: impl Read + Send + 'static) -> mpsc::Receiver<String> {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let mut s = String::new();
+        let _ = pipe.read_to_string(&mut s);
+        let _ = tx.send(s);
+    });
+    rx
 }
 
 /// Compile the guest as a static musl x86-64 ELF in `dir`, returning its path.
@@ -272,6 +293,37 @@ fn console_lock() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(|e| e.into_inner())
 }
 
+struct Teardown<'a, P: Platform> {
+    thread: RegisteredThread,
+    vfs: &'a Vfs,
+    fds: &'a FdTable,
+    fs_ctx: Handle<FsContext>,
+    tasks: &'a TaskTables,
+    mm: &'a MmManager<P>,
+    space: Option<Handle<AddressSpace>>,
+    thread_group: Option<Handle<ThreadGroup>>,
+    owner: Option<PrivateOwner<Task>>,
+}
+
+impl<P: Platform> Drop for Teardown<'_, P> {
+    fn drop(&mut self) {
+        let t = &self.thread;
+        self.vfs.close_all_fds(t, self.fds);
+        self.vfs.unpin_fs_context(t, self.fs_ctx);
+        if let Some(owner) = self.owner.take() {
+            self.tasks.exit_task(owner, 0, t);
+        }
+        if let Some(tg) = self.thread_group {
+            let mut deferred = DeferredList::new();
+            let _ = self.tasks.reap_thread_group(tg, t, &mut deferred);
+            self.tasks.drain_deferred_list(&mut deferred, t, |_| {});
+        }
+        if let Some(space) = self.space {
+            let _ = self.mm.destroy_address_space(t, space);
+        }
+    }
+}
+
 /// Run `elf` on `platform` with `data_file` mounted at `/run/rvisor/data`, returning the
 /// guest's stdout once it exits 0.
 pub fn run_rvisor<P: Platform + 'static>(
@@ -297,7 +349,7 @@ pub fn run_rvisor<P: Platform + 'static>(
     .map_err(|e| err("MmManager::new", &e))?;
 
     let vfs = Vfs::with_tasks(Arc::clone(&tasks)).map_err(|e| err("Vfs::with_tasks", &e))?;
-    let mut thread = quiescence.register();
+    let thread = quiescence.register();
     let root = MemFs::new(
         Arc::clone(&quiescence),
         &thread,
@@ -310,40 +362,60 @@ pub fn run_rvisor<P: Platform + 'static>(
         .create_root_fs_context(&thread, 0o022)
         .map_err(|e| err("create_root_fs_context", &e))?;
     let fds = FdTable::with_default_limit();
+    let data_mount;
+    let mut td = Teardown {
+        thread,
+        vfs: &vfs,
+        fds: &fds,
+        fs_ctx,
+        tasks: &tasks,
+        mm: &mm,
+        space: None,
+        thread_group: None,
+        owner: None,
+    };
 
     let stdio_kind = FileKind(FileKind::CUSTOM_BASE);
     vfs.register_file_ops(stdio_kind, Arc::new(StdioFileOps));
     for _ in 0..3 {
-        vfs.create_anon_fd(&thread, &fds, stdio_kind, OpenFlags::RDWR, 0, 0)
+        vfs.create_anon_fd(&td.thread, &fds, stdio_kind, OpenFlags::RDWR, 0, 0)
             .map_err(|e| err("install stdio fd", &e))?;
     }
-    let (_data_tree, _data_mount) =
-        mount_data_file(&vfs, &thread, fs_ctx, DATA_FILE_DIR, data_file)
-            .map_err(|e| err("mount_data_file", &e))?;
+    data_mount = mount_data_file(&vfs, &td.thread, fs_ctx, DATA_FILE_DIR, data_file)
+        .map_err(|e| err("mount_data_file", &e))?;
 
     let as_handle = mm
-        .create_address_space(&thread)
+        .create_address_space(&td.thread)
         .map_err(|e| err("create_address_space", &e))?;
+    td.space = Some(as_handle);
     let SpawnedTask {
         thread_group,
-        mut owner,
+        owner,
         ..
     } = tasks
         .spawn_init_process(
-            &thread,
+            &td.thread,
             TaskHandleSet {
                 address_space: as_handle,
                 ..TaskHandleSet::default()
             },
         )
         .map_err(|e| err("spawn_init_process", &e))?;
+    td.thread_group = Some(thread_group);
+    let owner = td.owner.insert(owner);
     let argv: Vec<&[u8]> = argv.iter().map(|a| a.as_bytes()).collect();
-    let loaded = load_static_elf64(&mm, &thread, as_handle, elf, &ElfLoadSpec::new(&argv, &[]))
-        .map_err(|e| err("load_static_elf64", &e))?;
+    let loaded = load_static_elf64(
+        &mm,
+        &td.thread,
+        as_handle,
+        elf,
+        &ElfLoadSpec::new(&argv, &[]),
+    )
+    .map_err(|e| err("load_static_elf64", &e))?;
     if loaded.arch != ArchKind::X86_64 {
         return Err(format!("guest arch {:?}", loaded.arch));
     }
-    loaded.install_into_task(&tasks, &mut owner);
+    loaded.install_into_task(&tasks, owner);
 
     let pspace = mm
         .platform_space(as_handle)
@@ -378,6 +450,7 @@ pub fn run_rvisor<P: Platform + 'static>(
         fs_ctx: Some(fs_ctx),
         net: None,
     };
+    let owner = td.owner.take().expect("owner installed above");
     let outcome = run_task_loop_with_services(
         platform.as_ref(),
         &mm,
@@ -387,7 +460,7 @@ pub fn run_rvisor<P: Platform + 'static>(
         owner,
         thread_group,
         as_handle,
-        &mut thread,
+        &mut td.thread,
         &mut NoopHooks,
         services,
     );
@@ -399,14 +472,9 @@ pub fn run_rvisor<P: Platform + 'static>(
     let stdout =
         String::from_utf8_lossy(&console.lock().unwrap_or_else(|e| e.into_inner())).into_owned();
 
-    vfs.close_all_fds(&thread, &fds);
-    vfs.unpin_fs_context(&thread, fs_ctx);
-    let mut deferred = DeferredList::new();
-    tasks.exit_task(outcome.owner, 0, &thread);
-    let _ = tasks.reap_thread_group(thread_group, &thread, &mut deferred);
-    tasks.drain_deferred_list(&mut deferred, &thread, |_| {});
-    mm.destroy_address_space(&thread, as_handle)
-        .map_err(|e| err("destroy_address_space", &e))?;
+    td.owner = Some(outcome.owner);
+    drop(td);
+    drop(data_mount);
     drop(mm);
 
     if fired {

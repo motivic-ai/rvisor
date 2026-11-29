@@ -5,6 +5,9 @@
 //
 // `unix` connects a Unix socket at <path>; `file` opens <path> (the rvisor data file).
 // Every reply is checked; on success prints one key=value line per workload and DATA_GUEST_OK.
+// `no_main`: musl's crt calls the C `main` below directly, skipping Rust's `lang_start` setup
+// (stdio poll, SIGPIPE, stack-guard sigaltstack) as the kernel-sys socket guest does; the only
+// unsafe is reading argv from that C entry.
 #![no_main]
 
 use std::ffi::{CStr, c_char, c_int};
@@ -147,10 +150,11 @@ impl Conn {
         Ok(())
     }
 
-    fn recv(&mut self, id: u64) -> Res<&[u8]> {
+    fn recv(&mut self, id: u64, op: u16) -> Res<&[u8]> {
         self.fill(HDR)?;
         let h = &self.rx[self.start..self.start + HDR];
         let flags = u16::from_le_bytes([h[6], h[7]]);
+        let rop = u16::from_le_bytes([h[8], h[9]]);
         let status = u16::from_le_bytes([h[10], h[11]]);
         let sid = u64::from_le_bytes(h[12..20].try_into().unwrap());
         let len = u32::from_le_bytes(h[20..24].try_into().unwrap()) as usize;
@@ -159,6 +163,9 @@ impl Conn {
         }
         if sid != id {
             return Err(format!("reply stream {sid} != {id}"));
+        }
+        if rop != op {
+            return Err(format!("reply opcode {rop:#06x} != {op:#06x}"));
         }
         self.fill(HDR + len)?;
         let a = self.start + HDR;
@@ -195,7 +202,7 @@ impl Conn {
         put_bytes(t, b"");
         self.send()?;
         let mut r = Rd {
-            b: self.recv(id)?,
+            b: self.recv(id, OP_CREATE)?,
             o: 0,
         };
         let oid = r.u64()?;
@@ -238,7 +245,7 @@ fn dict(c: &mut Conn, tag: &str, iters: usize, msg: usize) -> Res<()> {
         put_bytes(&mut c.tx, &val);
         c.send()?;
         let mut r = Rd {
-            b: c.recv(id)?,
+            b: c.recv(id, OP_DICT_PUT)?,
             o: 0,
         };
         r.u64()?;
@@ -253,7 +260,7 @@ fn dict(c: &mut Conn, tag: &str, iters: usize, msg: usize) -> Res<()> {
         put_bytes(&mut c.tx, key.as_bytes());
         c.send()?;
         let mut r = Rd {
-            b: c.recv(id)?,
+            b: c.recv(id, OP_DICT_GET)?,
             o: 0,
         };
         if r.u32()? != 1 || r.u8()? != 1 {
@@ -279,11 +286,15 @@ fn dict(c: &mut Conn, tag: &str, iters: usize, msg: usize) -> Res<()> {
         put_bytes(&mut c.tx, key.as_bytes());
         c.send()?;
         let mut r = Rd {
-            b: c.recv(id)?,
+            b: c.recv(id, OP_DICT_GET)?,
             o: 0,
         };
         if r.u32()? != 1 || r.u8()? != 1 {
             return Err(format!("DictGet {key} missing"));
+        }
+        r.u64()?;
+        if r.bytes()? != val.as_slice() {
+            return Err(format!("DictGet {key} returned wrong value"));
         }
     }
     let mean = t0.elapsed().as_nanos() as u64 / iters as u64;
@@ -329,7 +340,7 @@ fn ring(c: &mut Conn, tag: &str, frames: usize, batch: usize, pipe: usize, msg: 
         }
         let id = inflight.pop_front().unwrap();
         let mut r = Rd {
-            b: c.recv(id)?,
+            b: c.recv(id, OP_RING_APPEND)?,
             o: 0,
         };
         let first = r.u64()?;
@@ -351,7 +362,7 @@ fn ring(c: &mut Conn, tag: &str, frames: usize, batch: usize, pipe: usize, msg: 
     put_u32(&mut c.tx, 0);
     c.send()?;
     let mut r = Rd {
-        b: c.recv(id)?,
+        b: c.recv(id, OP_RING_FETCH)?,
         o: 0,
     };
     r.u64()?;
@@ -394,7 +405,7 @@ fn queue(c: &mut Conn, tag: &str, rounds: usize, batch: usize, msg: usize) -> Re
         }
         c.send()?;
         let mut r = Rd {
-            b: c.recv(id)?,
+            b: c.recv(id, OP_QUEUE_PUT)?,
             o: 0,
         };
         let first = r.u64()?;
@@ -410,7 +421,7 @@ fn queue(c: &mut Conn, tag: &str, rounds: usize, batch: usize, msg: usize) -> Re
         put_u64(&mut c.tx, 0);
         put_u8(&mut c.tx, 1);
         c.send()?;
-        let payload = c.recv(id)?;
+        let payload = c.recv(id, OP_QUEUE_GET)?;
         let mut r = Rd { b: payload, o: 0 };
         if r.u32()? as usize != batch {
             return Err("QueueGet returned short batch".into());
