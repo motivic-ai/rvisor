@@ -1,6 +1,6 @@
 # `rvisor-infra-scheduler` Benchmarks
 
-Committed, reproducible `--release` benchmarks for the M5 Packages C3 & C4 columnar worker table (`64 B/worker` SoA), copy-per-call Wasm linear-memory refresh (`A:F17.3`), Wasmtime Cranelift JIT plugin host (`pack.wasm` and `spread.wasm` with deterministic fuel metering ON and 4 MiB `StoreLimits`), live atomic plugin swaps, and adversarial `OutOfFuel` containment.
+Committed, reproducible `--release` benchmarks for the M5 Packages C3 & C4 columnar worker table (`64 B/worker` SoA), copy-per-call Wasm linear-memory refresh with cross-call scratch/tail zeroing, Wasmtime Cranelift JIT plugin host (`pack.wasm` and `spread.wasm` with fail-closed deterministic fuel metering ON, multi-memory OFF, and 4 MiB / 1024-table-element `StoreLimits`), `OnDemand` reclaimable-worker linear-memory scrubbing, live atomic plugin swaps, and adversarial `OutOfFuel` containment.
 
 This benchmark settles the interim Wasmtime selection from PR #47 (`docs/benchmarks/m5-wasm-spike.md`) per `AGENTS.md` and Issue #51.
 
@@ -16,7 +16,7 @@ Benchmark source: [`benches/plugin_host.rs`](benches/plugin_host.rs).
 
 ## Run — Linux 6.18.58.1 (3 back-to-back trials)
 
-- **Commit:** `dfceeac6dd5d25cfb055642332d17dc5b746528f` (`dfceeac`, branch `control-c3-c4-scheduler`)
+- **Commit:** `3929b7f3f1fa41be486a94849d6afa767d375d6a` (`3929b7f`, branch `control-c3-c4-scheduler`)
 - **Toolchain:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0 (3acc79c0c 2026-11-05)`, LLVM `23.1.5`
 - **Build profile:** `bench` (`--release` / optimized)
 - **Dependency:** `wasmtime 51.0.0` (`default-features = false, features = ["cranelift", "runtime", "std"]`)
@@ -25,45 +25,51 @@ Benchmark source: [`benches/plugin_host.rs`](benches/plugin_host.rs).
 
 ### Summary & Spread Across 3 Trials
 
-#### 1. Linear-Memory Copy-Per-Call Cost (`64 B/worker` SoA, `A:F17.3`)
+#### 1. Linear-Memory Copy-Per-Call Cost (`64 B/worker` SoA)
 
 | Workers (`W`) | Copy Size | Trial 1 (p50 \| p99) | Trial 2 (p50 \| p99) | Trial 3 (p50 \| p99) | 3-Trial p50 Spread (Bandwidth) |
 |---:|---:|---:|---:|---:|---:|
-| 1,000 | 64,000 B (62.5 KiB) | 0.54 µs \| 0.56 µs | 0.56 µs \| 0.58 µs | 0.55 µs \| 0.68 µs | **0.54–0.56 µs** (114.1–118.3 GB/s) |
-| 20,000 | 1,280,000 B (1,250.0 KiB) | 17.43 µs \| 29.69 µs | 17.57 µs \| 29.56 µs | 17.33 µs \| 31.72 µs | **17.33–17.57 µs** (72.8–73.8 GB/s) |
+| 1,000 | 64,000 B (62.5 KiB) | 0.55 µs \| 0.56 µs | 0.55 µs \| 0.64 µs | 0.53 µs \| 0.54 µs | **0.53–0.55 µs** (116.2–120.5 GB/s) |
+| 20,000 | 1,280,000 B (1,250.0 KiB) | 17.91 µs \| 30.57 µs | 17.90 µs \| 30.93 µs | 17.65 µs \| 29.84 µs | **17.65–17.91 µs** (71.5–72.5 GB/s) |
 
-#### 2. Batch Placement — Production Sampled Mode (`k=32` + Sticky Fast-Path, Fuel ON, Full Copy + 6-Stage Host Verify)
+#### 2. Batch Placement — Production Sampled Mode (`k=32` + Sticky Fast-Path, Fuel ON, Full Copy + Cross-Call Zeroing + 6-Stage Host Verify)
 
 | `W` | `B` | Native `pack` p50 (Spread) | Wasmtime `pack` p50 (Spread) | Wasmtime `spread` p50 (Spread) | Wasmtime `pack` Throughput | WT / Native |
 |---:|---:|---:|---:|---:|---:|---:|
-| 1,000 | 1 | 1.88–1.90 µs | 2.44–2.48 µs | 2.44–2.48 µs | 402.4k–410.7k pl/s | 1.28x–1.31x |
-| 1,000 | 64 | 41.75–42.22 µs | **23.39–23.89 µs** | **23.58–24.03 µs** | **2.68M–2.74M pl/s** | 0.56x–0.57x |
-| 1,000 | 512 | 343.86–347.61 µs | **192.28–195.00 µs** | **192.85–193.79 µs** | **2.63M–2.66M pl/s** | 0.55x–0.56x |
-| 20,000 | 1 | 6.65–6.96 µs | 24.99–26.16 µs | 24.83–26.20 µs | 38.2k–40.0k pl/s | 3.63x–3.78x |
-| 20,000 | 64 | 57.68–59.24 µs | **53.78–55.34 µs** | **54.22–55.32 µs** | **1.16M–1.19M pl/s** | 0.93x–0.95x |
-| 20,000 | 512 | 435.52–666.59 µs | **263.87–431.98 µs** | **268.00–277.54 µs** | **1.19M–1.94M pl/s** (`spread`: **1.84M–1.91M**) | 0.59x–0.65x |
+| 1,000 | 1 | 1.90–1.93 µs | 2.65–2.75 µs | 2.69–2.77 µs | 363.0k–376.8k pl/s | 1.39x–1.42x |
+| 1,000 | 64 | 42.23–42.83 µs | **23.60–24.12 µs** | **23.73–24.38 µs** | **2.65M–2.71M pl/s** | 0.56x |
+| 1,000 | 512 | 345.42–360.85 µs | **190.54–194.36 µs** | **191.67–196.16 µs** | **2.63M–2.69M pl/s** | 0.54x–0.55x |
+| 20,000 | 1 | 6.84–7.07 µs | 25.33–25.91 µs | 25.60–25.88 µs | 38.6k–39.5k pl/s | 3.64x–3.73x |
+| 20,000 | 64 | 58.44–59.81 µs | **54.77–55.33 µs** | **54.60–55.40 µs** | **1.16M–1.17M pl/s** | 0.92x–0.94x |
+| 20,000 | 512 | 431.68–435.09 µs | **261.47–271.91 µs** | **264.75–273.41 µs** | **1.88M–1.96M pl/s** (`spread`: **1.87M–1.93M**) | 0.60x–0.63x |
 
-#### 3. Batch Placement — Exact Full Scan (`k=0`, Fuel ON, Full Copy + 6-Stage Host Verify)
+#### 2b. `OnDemand` Reclaimable-Scrubbing Overhead (`W=20,000, B=64, k=32`, 6,667 Reclaimable Workers Scrubbed/Call)
+
+| `W` | `B` | Native `pack` p50 (Spread) | Wasmtime `pack` p50 (Spread) | Wasmtime `spread` p50 (Spread) | Wasmtime Throughput (`pack` \| `spread`) | WT / Native |
+|---:|---:|---:|---:|---:|---:|---:|
+| 20,000 | 64 | 57.79–59.23 µs | **58.84–61.22 µs** | **58.80–59.89 µs** | **1.05M–1.09M** \| **1.07M–1.09M pl/s** | 1.02x–1.03x |
+
+#### 3. Batch Placement — Exact Full Scan (`k=0`, Fuel ON, Full Copy + Cross-Call Zeroing + 6-Stage Host Verify)
 
 | `W` | `B` | Native `pack` p50 (Spread) | Wasmtime `pack` p50 (Spread) | Wasmtime `spread` p50 (Spread) | WT / Native |
 |---:|---:|---:|---:|---:|---:|
-| 1,000 | 1 | 21.26–21.87 µs | 8.63–8.99 µs | 8.58–8.92 µs | 0.41x |
-| 1,000 | 64 | 1,140.62–1,214.64 µs | 346.92–367.80 µs | 346.71–361.70 µs | 0.30x–0.31x |
-| 1,000 | 512 | 9,497.86–9,835.23 µs | 2,876.25–2,889.15 µs | 2,840.32–2,861.75 µs | 0.29x–0.30x |
-| 20,000 | 1 | 372.55–587.83 µs | 156.41–295.11 µs | 157.62–290.61 µs | 0.42x–0.50x |
-| 20,000 | 64 | 23,432.58–23,858.31 µs | 28,470.62–29,306.87 µs | 28,451.50–28,585.21 µs | 1.21x–1.23x |
+| 1,000 | 1 | 21.52–21.94 µs | 8.85–9.19 µs | 8.82–9.16 µs | 0.41x–0.42x |
+| 1,000 | 64 | 1,149.52–1,170.58 µs | 349.33–356.11 µs | 349.58–356.53 µs | 0.30x |
+| 1,000 | 512 | 9,457.00–9,857.28 µs | 2,826.22–2,903.12 µs | 2,807.87–2,871.81 µs | 0.29x–0.30x |
+| 20,000 | 1 | 371.58–381.03 µs | 155.14–159.92 µs | 155.05–159.03 µs | 0.42x |
+| 20,000 | 64 | 23,061.81–23,617.08 µs | 28,189.80–28,980.63 µs | 28,582.54–29,114.18 µs | 1.21x–1.23x |
 
-*Why Wasmtime outperforms the Native path at `W=1,000` and sampled `B >= 64`:* The Native path evaluates all 6 Repo Rule 6 generated `BUILTIN_STAGES` function pointers and checks `SparseCapacityOverlay` per candidate worker, whereas Wasmtime runs a compact Cranelift-compiled linear-memory loop with guard-page bounds checks during candidate selection and runs the 6 host stages once per accepted placement during authoritative host post-validation. At `W=20,000, B=1`, Wasmtime pays the fixed ~17.4 µs `1.28 MiB` linear-memory refresh copy on a single request (`3.63x–3.78x` Native), which amortizes cleanly by `B=64` (`0.93x–0.95x`).
+*Why Wasmtime outperforms the Native path at `W=1,000` and sampled `B >= 64`:* The Native path evaluates all 6 Repo Rule 6 generated `BUILTIN_STAGES` function pointers and checks `SparseCapacityOverlay` per candidate worker, whereas Wasmtime runs a compact Cranelift-compiled linear-memory loop with guard-page bounds checks during candidate selection and runs the 6 host stages once per accepted placement during authoritative host post-validation. At `W=20,000, B=1`, Wasmtime pays the fixed ~17.8 µs `1.28 MiB` linear-memory refresh copy on a single request (`3.64x–3.73x` Native), which amortizes cleanly by `B=64` (`0.92x–0.94x`).
 
 #### 4. Cold Compilation, Live Atomic Swap, and Hostile Fuel Containment
 
 | Operation | Trial 1 (p50 \| p99) | Trial 2 (p50 \| p99) | Trial 3 (p50 \| p99) | 3-Trial p50 Spread |
 |---|---:|---:|---:|---:|
-| Cold `Module::new` (`spread.wasm`, 1,554 B) | 2,113.17 µs \| 2,179.02 µs | 2,155.98 µs \| 2,480.81 µs | 2,038.72 µs \| 2,122.28 µs | **2.04–2.16 ms** |
-| Pre-compiled live swap (instantiate + pre-touch + atomic flip) | 783.16 µs \| 839.52 µs | 761.74 µs \| 829.29 µs | 733.48 µs \| 795.54 µs | **733.5–783.2 µs** |
-| Swap + immediate first `W=20k, B=64, k=32` batch | 856.63 µs \| 956.16 µs | 832.67 µs \| 894.93 µs | 810.89 µs \| 854.88 µs | **810.9–856.6 µs** (~71–77 µs batch) |
-| Hostile `infinite_loop.wasm` (`fuel = 100k`, trap + reset + fallback) | 49.79 µs \| 71.62 µs | 47.63 µs \| 120.81 µs | 46.68 µs \| 65.30 µs | **46.7–49.8 µs** |
-| Hostile `infinite_loop.wasm` (`fuel = 1M`, trap + reset + fallback) | 116.85 µs \| 141.20 µs | 118.84 µs \| 203.18 µs | 112.06 µs \| 186.46 µs | **112.1–118.8 µs** |
+| Cold `Module::new` (`spread.wasm`, 1,554 B) | 2,238.93 µs \| 2,647.25 µs | 2,051.45 µs \| 2,191.33 µs | 2,154.48 µs \| 3,397.64 µs | **2.05–2.24 ms** |
+| Pre-compiled live swap (instantiate + pre-grow 20k + pre-touch + atomic flip) | 401.62 µs \| 459.14 µs | 379.56 µs \| 520.95 µs | 401.83 µs \| 466.13 µs | **379.6–401.8 µs** |
+| Swap + immediate first `W=20k, B=64, k=32` batch | 468.62 µs \| 832.86 µs | 450.47 µs \| 539.73 µs | 475.26 µs \| 563.32 µs | **450.5–475.3 µs** (~67–73 µs batch) |
+| Hostile `infinite_loop.wasm` (`fuel = 100k`, trap + reset + fallback) | 69.19 µs \| 423.94 µs | 67.29 µs \| 103.85 µs | 70.01 µs \| 105.67 µs | **67.3–70.0 µs** |
+| Hostile `infinite_loop.wasm` (`fuel = 1M`, trap + reset + fallback) | 139.06 µs \| 665.12 µs | 133.42 µs \| 178.06 µs | 139.93 µs \| 225.63 µs | **133.4–139.9 µs** |
 
 ---
 
@@ -71,42 +77,46 @@ Benchmark source: [`benches/plugin_host.rs`](benches/plugin_host.rs).
 
 ```text
 --- Trial 1 ---
-    Finished `bench` profile [optimized] target(s) in 0.07s
+    Finished `bench` profile [optimized] target(s) in 0.05s
      Running benches/plugin_host.rs (target/release/build/rvisor-infra-scheduler/d8625e89286b7647/out/plugin_host-d8625e89286b7647)
 === rvisor-infra-scheduler M5 C3/C4 plugin host release benchmark ===
 ABI: 64 B/worker SoA | Fuel metering: ON (budget=50000000) | Memory cap: 4 MiB
 Determinism check: PASS (Native == Wasmtime pack & spread bit-for-bit, W=1000, B=64, k=32)
 
-[1] Linear-Memory Worker-Table Copy Cost (64 B/worker SoA, A:F17.3)
-  W=  1000 (  64000 B =   62.5 KiB): p50=   0.54 us | p99=   0.56 us | bw= 118.3 GB/s
-  W= 20000 (1280000 B = 1250.0 KiB): p50=  17.43 us | p99=  29.69 us | bw=  73.4 GB/s
+[1] Linear-Memory Worker-Table Copy Cost (64 B/worker SoA)
+  W=  1000 (  64000 B =   62.5 KiB): p50=   0.55 us | p99=   0.56 us | bw= 116.2 GB/s
+  W= 20000 (1280000 B = 1250.0 KiB): p50=  17.91 us | p99=  30.57 us | bw=  71.5 GB/s
 
 [2] Batch Placement — Production Sampled Mode (k=32 + sticky fast-path, Fuel ON, full copy + host verify)
        W    B |        Native pack |        Wasmtime pack |      Wasmtime spread | WT/Native
-    1000    1 |    1.90 us ( 525.2k/s) |    2.48 us ( 402.4k/s) |    2.48 us ( 404.0k/s) |     1.31x
-    1000   64 |   41.95 us (1525.6k/s) |   23.89 us (2679.3k/s) |   23.89 us (2679.4k/s) |     0.57x
-    1000  512 |  343.86 us (1489.0k/s) |  193.53 us (2645.6k/s) |  193.16 us (2650.7k/s) |     0.56x
-   20000    1 |    6.91 us ( 144.6k/s) |   26.16 us (  38.2k/s) |   26.20 us (  38.2k/s) |     3.78x
-   20000   64 |   59.24 us (1080.4k/s) |   55.34 us (1156.5k/s) |   55.32 us (1156.9k/s) |     0.93x
-   20000  512 |  444.65 us (1151.5k/s) |  264.11 us (1938.6k/s) |  268.00 us (1910.4k/s) |     0.59x
+    1000    1 |    1.91 us ( 522.5k/s) |    2.71 us ( 368.3k/s) |    2.77 us ( 361.7k/s) |     1.42x
+    1000   64 |   42.83 us (1494.5k/s) |   24.12 us (2653.6k/s) |   24.32 us (2631.7k/s) |     0.56x
+    1000  512 |  350.81 us (1459.5k/s) |  194.36 us (2634.3k/s) |  196.16 us (2610.1k/s) |     0.55x
+   20000    1 |    7.07 us ( 141.4k/s) |   25.91 us (  38.6k/s) |   25.88 us (  38.6k/s) |     3.66x
+   20000   64 |   59.04 us (1084.0k/s) |   55.33 us (1156.8k/s) |   55.40 us (1155.3k/s) |     0.94x
+   20000  512 |  431.68 us (1186.1k/s) |  271.91 us (1883.0k/s) |  273.41 us (1872.6k/s) |     0.63x
+
+[2b] OnDemand Reclaimable-Scrubbing Overhead (W=20000, B=64, k=32, 6667 reclaimable scrubbed/call)
+       W    B |        Native pack |        Wasmtime pack |      Wasmtime spread | WT/Native
+   20000   64 |   59.23 us (1080.5k/s) |   61.22 us (1045.5k/s) |   59.89 us (1068.6k/s) |     1.03x
 
 [3] Batch Placement — Exact Full Scan (k=0, Fuel ON, full copy + host verify)
        W    B |        Native pack |        Wasmtime pack |      Wasmtime spread | WT/Native
-    1000    1 |   21.32 us (  46.9k/s) |    8.69 us ( 115.1k/s) |    8.68 us ( 115.2k/s) |     0.41x
-    1000   64 | 1154.28 us (  55.4k/s) |  356.12 us ( 179.7k/s) |  359.72 us ( 177.9k/s) |     0.31x
-    1000  512 | 9600.30 us (  53.3k/s) | 2889.15 us ( 177.2k/s) | 2844.71 us ( 180.0k/s) |     0.30x
-   20000    1 |  587.83 us (   1.7k/s) |  295.11 us (   3.4k/s) |  290.61 us (   3.4k/s) |     0.50x
-   20000   64 | 23858.31 us (   2.7k/s) | 29306.87 us (   2.2k/s) | 28585.21 us (   2.2k/s) |     1.23x
+    1000    1 |   21.94 us (  45.6k/s) |    9.19 us ( 108.9k/s) |    9.16 us ( 109.2k/s) |     0.42x
+    1000   64 | 1170.58 us (  54.7k/s) |  356.11 us ( 179.7k/s) |  356.53 us ( 179.5k/s) |     0.30x
+    1000  512 | 9857.28 us (  51.9k/s) | 2903.12 us ( 176.4k/s) | 2871.81 us ( 178.3k/s) |     0.29x
+   20000    1 |  381.03 us (   2.6k/s) |  159.92 us (   6.3k/s) |  159.03 us (   6.3k/s) |     0.42x
+   20000   64 | 23617.08 us (   2.7k/s) | 28980.63 us (   2.2k/s) | 29114.18 us (   2.2k/s) |     1.23x
 
 [4] Cold Compilation & Live Atomic Plugin Swap (`pack` <-> `spread`)
-  Cold Module::new (spread.wasm, 1554 B): p50=2113.17 us | p99=2179.02 us
+  Cold Module::new (spread.wasm, 1554 B): p50=2238.93 us | p99=2647.25 us
   Built-in Wasm binary sizes: pack.wasm=1554 B, spread.wasm=1554 B
-  Pre-compiled live swap (instantiate + pre-touch + atomic flip): p50= 783.16 us | p99= 839.52 us
-  Swap + immediate first batch (W=20k, B=64, k=32): p50= 856.63 us | p99= 956.16 us
+  Pre-compiled live swap (instantiate + pre-grow 20k + pre-touch + atomic flip): p50= 401.62 us | p99= 459.14 us
+  Swap + immediate first batch (W=20k, B=64, k=32): p50= 468.62 us | p99= 832.86 us
 
 [5] Adversarial Infinite-Loop Containment (`OutOfFuel` Trap + Fallback)
-  fuel=   100000: trap + reset + fallback p50=  49.79 us | p99=  71.62 us
-  fuel=  1000000: trap + reset + fallback p50= 116.85 us | p99= 141.20 us
+  fuel=   100000: trap + reset + fallback p50=  69.19 us | p99= 423.94 us
+  fuel=  1000000: trap + reset + fallback p50= 139.06 us | p99= 665.12 us
 --- Trial 2 ---
     Finished `bench` profile [optimized] target(s) in 0.05s
      Running benches/plugin_host.rs (target/release/build/rvisor-infra-scheduler/d8625e89286b7647/out/plugin_host-d8625e89286b7647)
@@ -114,36 +124,40 @@ Determinism check: PASS (Native == Wasmtime pack & spread bit-for-bit, W=1000, B
 ABI: 64 B/worker SoA | Fuel metering: ON (budget=50000000) | Memory cap: 4 MiB
 Determinism check: PASS (Native == Wasmtime pack & spread bit-for-bit, W=1000, B=64, k=32)
 
-[1] Linear-Memory Worker-Table Copy Cost (64 B/worker SoA, A:F17.3)
-  W=  1000 (  64000 B =   62.5 KiB): p50=   0.56 us | p99=   0.58 us | bw= 114.1 GB/s
-  W= 20000 (1280000 B = 1250.0 KiB): p50=  17.57 us | p99=  29.56 us | bw=  72.8 GB/s
+[1] Linear-Memory Worker-Table Copy Cost (64 B/worker SoA)
+  W=  1000 (  64000 B =   62.5 KiB): p50=   0.55 us | p99=   0.64 us | bw= 116.2 GB/s
+  W= 20000 (1280000 B = 1250.0 KiB): p50=  17.90 us | p99=  30.93 us | bw=  71.5 GB/s
 
 [2] Batch Placement — Production Sampled Mode (k=32 + sticky fast-path, Fuel ON, full copy + host verify)
        W    B |        Native pack |        Wasmtime pack |      Wasmtime spread | WT/Native
-    1000    1 |    1.90 us ( 525.5k/s) |    2.44 us ( 410.7k/s) |    2.44 us ( 410.7k/s) |     1.28x
-    1000   64 |   42.22 us (1515.7k/s) |   23.82 us (2686.6k/s) |   24.03 us (2663.1k/s) |     0.56x
-    1000  512 |  347.61 us (1472.9k/s) |  195.00 us (2625.6k/s) |  193.79 us (2642.0k/s) |     0.56x
-   20000    1 |    6.96 us ( 143.6k/s) |   25.25 us (  39.6k/s) |   25.13 us (  39.8k/s) |     3.63x
-   20000   64 |   57.68 us (1109.5k/s) |   54.79 us (1168.2k/s) |   55.32 us (1157.0k/s) |     0.95x
-   20000  512 |  666.59 us ( 768.1k/s) |  431.98 us (1185.2k/s) |  277.54 us (1844.8k/s) |     0.65x
+    1000    1 |    1.93 us ( 517.1k/s) |    2.75 us ( 363.0k/s) |    2.74 us ( 365.5k/s) |     1.42x
+    1000   64 |   42.73 us (1497.6k/s) |   24.05 us (2661.3k/s) |   24.38 us (2625.3k/s) |     0.56x
+    1000  512 |  360.85 us (1418.9k/s) |  193.15 us (2650.8k/s) |  194.44 us (2633.1k/s) |     0.54x
+   20000    1 |    6.95 us ( 143.8k/s) |   25.33 us (  39.5k/s) |   25.60 us (  39.1k/s) |     3.64x
+   20000   64 |   58.44 us (1095.2k/s) |   54.86 us (1166.6k/s) |   55.13 us (1160.9k/s) |     0.94x
+   20000  512 |  434.98 us (1177.1k/s) |  268.65 us (1905.8k/s) |  272.13 us (1881.5k/s) |     0.62x
+
+[2b] OnDemand Reclaimable-Scrubbing Overhead (W=20000, B=64, k=32, 6667 reclaimable scrubbed/call)
+       W    B |        Native pack |        Wasmtime pack |      Wasmtime spread | WT/Native
+   20000   64 |   58.03 us (1102.8k/s) |   59.40 us (1077.5k/s) |   59.00 us (1084.8k/s) |     1.02x
 
 [3] Batch Placement — Exact Full Scan (k=0, Fuel ON, full copy + host verify)
        W    B |        Native pack |        Wasmtime pack |      Wasmtime spread | WT/Native
-    1000    1 |   21.87 us (  45.7k/s) |    8.99 us ( 111.3k/s) |    8.92 us ( 112.1k/s) |     0.41x
-    1000   64 | 1214.64 us (  52.7k/s) |  367.80 us ( 174.0k/s) |  361.70 us ( 176.9k/s) |     0.30x
-    1000  512 | 9835.23 us (  52.1k/s) | 2876.25 us ( 178.0k/s) | 2861.75 us ( 178.9k/s) |     0.29x
-   20000    1 |  372.55 us (   2.7k/s) |  156.41 us (   6.4k/s) |  157.62 us (   6.3k/s) |     0.42x
-   20000   64 | 23432.58 us (   2.7k/s) | 28679.36 us (   2.2k/s) | 28574.91 us (   2.2k/s) |     1.22x
+    1000    1 |   21.74 us (  46.0k/s) |    8.98 us ( 111.4k/s) |    9.05 us ( 110.5k/s) |     0.41x
+    1000   64 | 1167.53 us (  54.8k/s) |  354.82 us ( 180.4k/s) |  355.42 us ( 180.1k/s) |     0.30x
+    1000  512 | 9633.62 us (  53.1k/s) | 2865.00 us ( 178.7k/s) | 2824.19 us ( 181.3k/s) |     0.30x
+   20000    1 |  374.09 us (   2.7k/s) |  157.08 us (   6.4k/s) |  156.81 us (   6.4k/s) |     0.42x
+   20000   64 | 23265.37 us (   2.8k/s) | 28189.80 us (   2.3k/s) | 28582.54 us (   2.2k/s) |     1.21x
 
 [4] Cold Compilation & Live Atomic Plugin Swap (`pack` <-> `spread`)
-  Cold Module::new (spread.wasm, 1554 B): p50=2155.98 us | p99=2480.81 us
+  Cold Module::new (spread.wasm, 1554 B): p50=2051.45 us | p99=2191.33 us
   Built-in Wasm binary sizes: pack.wasm=1554 B, spread.wasm=1554 B
-  Pre-compiled live swap (instantiate + pre-touch + atomic flip): p50= 761.74 us | p99= 829.29 us
-  Swap + immediate first batch (W=20k, B=64, k=32): p50= 832.67 us | p99= 894.93 us
+  Pre-compiled live swap (instantiate + pre-grow 20k + pre-touch + atomic flip): p50= 379.56 us | p99= 520.95 us
+  Swap + immediate first batch (W=20k, B=64, k=32): p50= 450.47 us | p99= 539.73 us
 
 [5] Adversarial Infinite-Loop Containment (`OutOfFuel` Trap + Fallback)
-  fuel=   100000: trap + reset + fallback p50=  47.63 us | p99= 120.81 us
-  fuel=  1000000: trap + reset + fallback p50= 118.84 us | p99= 203.18 us
+  fuel=   100000: trap + reset + fallback p50=  67.29 us | p99= 103.85 us
+  fuel=  1000000: trap + reset + fallback p50= 133.42 us | p99= 178.06 us
 --- Trial 3 ---
     Finished `bench` profile [optimized] target(s) in 0.04s
      Running benches/plugin_host.rs (target/release/build/rvisor-infra-scheduler/d8625e89286b7647/out/plugin_host-d8625e89286b7647)
@@ -151,53 +165,58 @@ Determinism check: PASS (Native == Wasmtime pack & spread bit-for-bit, W=1000, B
 ABI: 64 B/worker SoA | Fuel metering: ON (budget=50000000) | Memory cap: 4 MiB
 Determinism check: PASS (Native == Wasmtime pack & spread bit-for-bit, W=1000, B=64, k=32)
 
-[1] Linear-Memory Worker-Table Copy Cost (64 B/worker SoA, A:F17.3)
-  W=  1000 (  64000 B =   62.5 KiB): p50=   0.55 us | p99=   0.68 us | bw= 116.2 GB/s
-  W= 20000 (1280000 B = 1250.0 KiB): p50=  17.33 us | p99=  31.72 us | bw=  73.8 GB/s
+[1] Linear-Memory Worker-Table Copy Cost (64 B/worker SoA)
+  W=  1000 (  64000 B =   62.5 KiB): p50=   0.53 us | p99=   0.54 us | bw= 120.5 GB/s
+  W= 20000 (1280000 B = 1250.0 KiB): p50=  17.65 us | p99=  29.84 us | bw=  72.5 GB/s
 
 [2] Batch Placement — Production Sampled Mode (k=32 + sticky fast-path, Fuel ON, full copy + host verify)
        W    B |        Native pack |        Wasmtime pack |      Wasmtime spread | WT/Native
-    1000    1 |    1.88 us ( 531.1k/s) |    2.44 us ( 409.2k/s) |    2.44 us ( 410.7k/s) |     1.30x
-    1000   64 |   41.75 us (1532.9k/s) |   23.39 us (2736.7k/s) |   23.58 us (2714.6k/s) |     0.56x
-    1000  512 |  346.90 us (1475.9k/s) |  192.28 us (2662.9k/s) |  192.85 us (2655.0k/s) |     0.55x
-   20000    1 |    6.65 us ( 150.3k/s) |   24.99 us (  40.0k/s) |   24.83 us (  40.3k/s) |     3.76x
-   20000   64 |   58.02 us (1103.0k/s) |   53.78 us (1189.9k/s) |   54.22 us (1180.5k/s) |     0.93x
-   20000  512 |  435.52 us (1175.6k/s) |  263.87 us (1940.4k/s) |  268.01 us (1910.4k/s) |     0.61x
+    1000    1 |    1.90 us ( 525.5k/s) |    2.65 us ( 376.8k/s) |    2.69 us ( 371.1k/s) |     1.39x
+    1000   64 |   42.23 us (1515.4k/s) |   23.60 us (2711.7k/s) |   23.73 us (2696.9k/s) |     0.56x
+    1000  512 |  345.42 us (1482.2k/s) |  190.54 us (2687.1k/s) |  191.67 us (2671.3k/s) |     0.55x
+   20000    1 |    6.84 us ( 146.2k/s) |   25.51 us (  39.2k/s) |   25.74 us (  38.8k/s) |     3.73x
+   20000   64 |   59.81 us (1070.0k/s) |   54.77 us (1168.6k/s) |   54.60 us (1172.1k/s) |     0.92x
+   20000  512 |  435.09 us (1176.8k/s) |  261.47 us (1958.2k/s) |  264.75 us (1933.9k/s) |     0.60x
+
+[2b] OnDemand Reclaimable-Scrubbing Overhead (W=20000, B=64, k=32, 6667 reclaimable scrubbed/call)
+       W    B |        Native pack |        Wasmtime pack |      Wasmtime spread | WT/Native
+   20000   64 |   57.79 us (1107.5k/s) |   58.84 us (1087.7k/s) |   58.80 us (1088.4k/s) |     1.02x
 
 [3] Batch Placement — Exact Full Scan (k=0, Fuel ON, full copy + host verify)
        W    B |        Native pack |        Wasmtime pack |      Wasmtime spread | WT/Native
-    1000    1 |   21.26 us (  47.0k/s) |    8.63 us ( 115.9k/s) |    8.58 us ( 116.6k/s) |     0.41x
-    1000   64 | 1140.62 us (  56.1k/s) |  346.92 us ( 184.5k/s) |  346.71 us ( 184.6k/s) |     0.30x
-    1000  512 | 9497.86 us (  53.9k/s) | 2881.32 us ( 177.7k/s) | 2840.32 us ( 180.3k/s) |     0.30x
-   20000    1 |  381.56 us (   2.6k/s) |  159.73 us (   6.3k/s) |  157.74 us (   6.3k/s) |     0.42x
-   20000   64 | 23607.75 us (   2.7k/s) | 28470.62 us (   2.2k/s) | 28451.50 us (   2.2k/s) |     1.21x
+    1000    1 |   21.52 us (  46.5k/s) |    8.85 us ( 113.1k/s) |    8.82 us ( 113.3k/s) |     0.41x
+    1000   64 | 1149.52 us (  55.7k/s) |  349.33 us ( 183.2k/s) |  349.58 us ( 183.1k/s) |     0.30x
+    1000  512 | 9457.00 us (  54.1k/s) | 2826.22 us ( 181.2k/s) | 2807.87 us ( 182.3k/s) |     0.30x
+   20000    1 |  371.58 us (   2.7k/s) |  155.14 us (   6.4k/s) |  155.05 us (   6.4k/s) |     0.42x
+   20000   64 | 23061.81 us (   2.8k/s) | 28351.53 us (   2.3k/s) | 28858.65 us (   2.2k/s) |     1.23x
 
 [4] Cold Compilation & Live Atomic Plugin Swap (`pack` <-> `spread`)
-  Cold Module::new (spread.wasm, 1554 B): p50=2038.72 us | p99=2122.28 us
+  Cold Module::new (spread.wasm, 1554 B): p50=2154.48 us | p99=3397.64 us
   Built-in Wasm binary sizes: pack.wasm=1554 B, spread.wasm=1554 B
-  Pre-compiled live swap (instantiate + pre-touch + atomic flip): p50= 733.48 us | p99= 795.54 us
-  Swap + immediate first batch (W=20k, B=64, k=32): p50= 810.89 us | p99= 854.88 us
+  Pre-compiled live swap (instantiate + pre-grow 20k + pre-touch + atomic flip): p50= 401.83 us | p99= 466.13 us
+  Swap + immediate first batch (W=20k, B=64, k=32): p50= 475.26 us | p99= 563.32 us
 
 [5] Adversarial Infinite-Loop Containment (`OutOfFuel` Trap + Fallback)
-  fuel=   100000: trap + reset + fallback p50=  46.68 us | p99=  65.30 us
-  fuel=  1000000: trap + reset + fallback p50= 112.06 us | p99= 186.46 us
+  fuel=   100000: trap + reset + fallback p50=  70.01 us | p99= 105.67 us
+  fuel=  1000000: trap + reset + fallback p50= 139.93 us | p99= 225.63 us
 ```
 
 ---
 
 ## Decisions Settled
 
-1. **Interim Wasmtime Selection from PR #47 is Settled (Adopt `wasmtime 51.0.0`, pruned features, Fuel ON, 4 MiB `StoreLimits`):**
-   - Confirmed on Linux `6.18.58.1` with committed production code (`benches/plugin_host.rs`) across 3 consecutive trials with tight spread:
-     - **Copy-per-call (`A:F17.3`):** Refreshing the entire 20,000-worker 64 B/worker SoA table (`1.28 MiB`) takes **17.33–17.57 µs** (`72.8–73.8 GB/s`), confirming that pure-function copy isolation per batch is inexpensive and requires no unsafe shared-memory tricks.
-     - **Single-core throughput clears M5 1M/s target:** With fuel metering ON, full per-call copy, decision traces, and authoritative 6-stage host post-validation, a single shard core achieves **1.16M–1.19M pl/s** (`W=20,000, B=64`) and **1.84M–1.94M pl/s** (`W=20,000, B=512`, `spread`/`pack`) in production sampled mode (`k=32`), and **2.63M–2.74M pl/s** at `W=1,000`.
-     - **Exact full-scan plugins remain viable:** Even an unoptimized `O(B * W)` full-scan plugin (`k=0`) executes `W=1,000, B=64` in **0.35–0.37 ms** and `W=20,000, B=64` in **28.5–29.3 ms** (`1.21x–1.23x` Native), safely within the 200 ms end-to-end create budget.
-     - **Zero-downtime live swap & hostile containment:** Off-hot-path compilation (`2.04–2.16 ms`) + pre-touched instantiation (`733–783 µs`) enables sub-millisecond atomic policy swaps (`pack` <-> `spread`) with no first-batch minor page-fault spike. Adversarial infinite loops trap deterministically via `Trap::OutOfFuel` and fall back to the built-in native placer in **46.7–49.8 µs** (`100k` fuel) or **112.1–118.8 µs** (`1M` fuel).
+1. **Interim Wasmtime Selection from PR #47 is Settled (Adopt `wasmtime 51.0.0`, pruned features, Fuel ON, multi-memory OFF, 4 MiB / 1024-table-element `StoreLimits`):**
+   - Confirmed on Linux `6.18.58.1` with committed hardened production code (`benches/plugin_host.rs`) across 3 consecutive trials with tight spread:
+     - **Copy-per-call isolation:** Refreshing the entire 20,000-worker 64 B/worker SoA table (`1.28 MiB`) takes **17.65–17.91 µs** (`71.5–72.5 GB/s`), confirming that pure-function copy isolation per batch (including zeroing the 4 KiB scratch prefix and up to 64 KiB tail bytes) is inexpensive and requires no unsafe shared-memory tricks.
+     - **Single-core throughput clears M5 1M/s target:** With fail-closed fuel metering ON, full per-call copy + cross-call linear-memory zeroing, decision traces, and authoritative 6-stage host post-validation, a single shard core achieves **1.16M–1.17M pl/s** (`W=20,000, B=64`) and **1.87M–1.96M pl/s** (`W=20,000, B=512`, `spread`/`pack`) in production sampled mode (`k=32`), and **2.63M–2.71M pl/s** at `W=1,000`.
+     - **`OnDemand` reclaimable scrubbing stays above 1M/s:** Scrubbing 6,667 reclaimable workers (33% of a 20,000-worker fleet) from Wasm linear memory on every `OnDemand` batch adds only ~4–6 µs (`58.80–61.22 µs`, **1.05M–1.09M pl/s**, `1.02x–1.03x` Native).
+     - **Exact full-scan plugins remain viable:** Even an unoptimized `O(B * W)` full-scan plugin (`k=0`) executes `W=1,000, B=64` in **0.35–0.36 ms** and `W=20,000, B=64` in **28.2–29.1 ms** (`1.21x–1.23x` Native), safely within the 200 ms end-to-end create budget.
+     - **Zero-downtime live swap & hostile containment:** Off-hot-path compilation (`2.05–2.24 ms`) + pre-grown/pre-touched 20k-worker instantiation (`379.6–401.8 µs`) enables sub-half-millisecond atomic policy swaps (`pack` <-> `spread`) with no first-batch minor page-fault spike. Adversarial infinite loops trap deterministically via `Trap::OutOfFuel` and fall back to the built-in native placer in **67.3–70.0 µs** (`100k` fuel) or **133.4–139.9 µs** (`1M` fuel).
 2. **Pure-Rust MVP Wasm Emitter for Built-In Plugins:**
    - Emitting `pack.wasm` (`1,554 B`) and `spread.wasm` (`1,554 B`) directly from pure safe Rust (`src/plugin/wasm_gen.rs`) avoids pulling `wat` into `[workspace.dependencies]` while producing bit-for-bit identical placements to Native Rust across both `Pack` and `Spread`.
 
 ## Not Measured on This Host
 
 - Native `arm64` Linux Cranelift JIT execution and cache-line behavior (this host is `x86_64` WSL2).
-- Bare-metal Linux minor page-fault latency (WSL2 virtualizes memory management; pre-touching linear memory off the hot path mitigates page-fault jitter regardless).
+- Bare-metal Linux minor page-fault latency (WSL2 virtualizes memory management; pre-growing and pre-touching linear memory off the hot path mitigates page-fault jitter regardless).
 - Multi-shard scaling on server CPUs with smaller per-socket L3 caches (this CPU has a 96 MiB shared L3 cache; on smaller L3 caches with >32 concurrent shards at `W=20,000`, full `1.28 MiB` copies may become DRAM-bandwidth-bound).
