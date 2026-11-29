@@ -126,6 +126,7 @@ impl ApiRpcHandler {
             record_version: RECORD_VERSION,
             blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
             kind: JobKind::Sandbox,
+            runtime: rvisor_protocol::JobRuntime::Rvisor,
             shape_class: 0,
             tenant_id: effective_tenant_id,
             request_id: raw_request_id,
