@@ -1,5 +1,5 @@
 //! NVIDIA virtualized GPU proxy, enumeration filtering, MIG isolation,
-//! UVM initialization rewrite, and snapshot gate (D3 / D4 / D7).
+//! UVM initialization rewrite, and snapshot gate.
 //!
 //! Responsibilities:
 //! - Renumbers assigned host GPUs strictly from `0..N` in guest-visible minors,
@@ -21,7 +21,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rvisor_kernel_core::{ExtentRun, Prot};
 
@@ -119,6 +119,9 @@ pub const NV_CLASS_MULTICAST_OBJECT: u32 = 0x0000_00FB;
 
 /// Base for virtualized guest GPU IDs (renumbered deterministically `0..N`).
 pub const VIRTUAL_GPU_ID_BASE: u32 = 0x0001_0000;
+
+/// Maximum per-object VRAM or UVM allocation size accepted by the NVIDIA proxy (16 TiB).
+pub const MAX_GPU_ALLOC_BYTES: u64 = 16 * 1024 * 1024 * 1024 * 1024;
 
 // ---------------------------------------------------------------------------
 // GPU Identity, MIG assignment, and Wire Parameter Codecs (zero unsafe)
@@ -623,7 +626,7 @@ impl UvmManagedAllocParams {
 }
 
 // ---------------------------------------------------------------------------
-// Snapshot Gate (Hazard S:D6.2)
+// Snapshot Gate
 // ---------------------------------------------------------------------------
 
 /// Identifies whether an ioctl originates from untrusted guest threads or the
@@ -679,10 +682,32 @@ impl From<PassthroughError> for NvidiaError {
 struct GateInner {
     state: GateState,
     held_waiters: usize,
+    active_mutators: usize,
 }
 
-/// Synchronized snapshot gate preventing guest threads from creating new GPU
-/// contexts, UVM allocations, or graphics/video state between lock and unlock.
+/// RAII guard tracking an in-flight state-mutating device open or ioctl so the
+/// snapshot orchestrator can wait for all pre-arm mutators to finish before
+/// auditing checkpointability or VRAM totals.
+pub struct GateOperationGuard<'a> {
+    gate: &'a SnapshotGate,
+    tracked_mutator: bool,
+}
+
+impl Drop for GateOperationGuard<'_> {
+    fn drop(&mut self) {
+        if self.tracked_mutator {
+            let mut inner = self.gate.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.active_mutators = inner.active_mutators.saturating_sub(1);
+            if inner.active_mutators == 0 {
+                self.gate.cv.notify_all();
+            }
+        }
+    }
+}
+
+/// Synchronized snapshot gate preventing guest threads from opening new GPU
+/// descriptors or creating new contexts, UVM allocations, or graphics/video
+/// state between lock and unlock.
 #[derive(Debug)]
 pub struct SnapshotGate {
     inner: Mutex<GateInner>,
@@ -701,6 +726,7 @@ impl SnapshotGate {
             inner: Mutex::new(GateInner {
                 state: GateState::Open,
                 held_waiters: 0,
+                active_mutators: 0,
             }),
             cv: Condvar::new(),
         }
@@ -719,21 +745,75 @@ impl SnapshotGate {
             .held_waiters
     }
 
+    /// Number of state-mutating operations (device opens / allocations) currently in flight.
+    pub fn active_mutator_count(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .active_mutators
+    }
+
     /// Arm the gate ONLY once every CUDA process lock has returned.
     ///
     /// Passing `locks_acquired == false` returns [`NvidiaError::GateArmedBeforeLocks`].
+    /// If the gate is already [`GateState::Fenced`], fencing is sticky and this
+    /// returns [`NvidiaError::Passthrough(PassthroughError::Fenced)`].
     pub fn arm_after_locks(&self, locks_acquired: bool) -> Result<(), NvidiaError> {
         if !locks_acquired {
             return Err(NvidiaError::GateArmedBeforeLocks);
         }
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.state == GateState::Fenced {
+            return Err(NvidiaError::Passthrough(PassthroughError::Fenced));
+        }
         inner.state = GateState::Armed;
         Ok(())
     }
 
+    /// Wait until every in-flight state-mutating operation that entered before
+    /// the gate was armed completes, aborting immediately if fenced.
+    pub fn wait_active_mutators_drain(&self, timeout: Duration) -> Result<(), PassthroughError> {
+        let deadline = Instant::now() + timeout;
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        while inner.active_mutators > 0 {
+            if inner.state == GateState::Fenced {
+                return Err(PassthroughError::Fenced);
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(PassthroughError::DrainTimedOut {
+                    remaining: inner.active_mutators,
+                });
+            }
+            let (new_inner, wait_res) = self
+                .cv
+                .wait_timeout(inner, deadline - now)
+                .unwrap_or_else(|e| e.into_inner());
+            inner = new_inner;
+            if inner.state == GateState::Fenced {
+                return Err(PassthroughError::Fenced);
+            }
+            if wait_res.timed_out() && inner.active_mutators > 0 {
+                return Err(PassthroughError::DrainTimedOut {
+                    remaining: inner.active_mutators,
+                });
+            }
+        }
+        if inner.state == GateState::Fenced {
+            return Err(PassthroughError::Fenced);
+        }
+        Ok(())
+    }
+
     /// Open the gate and release every held guest thread.
+    ///
+    /// Does NOT overwrite [`GateState::Fenced`]; clearing a lease fence requires
+    /// an explicit [`Self::clear_fence`] call after control-plane lease confirmation.
     pub fn open(&self) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.state == GateState::Fenced {
+            return;
+        }
         inner.state = GateState::Open;
         self.cv.notify_all();
     }
@@ -746,45 +826,69 @@ impl SnapshotGate {
         self.cv.notify_all();
     }
 
-    /// Enforce gate rules for an incoming ioctl.
+    /// Explicitly clear a sticky [`GateState::Fenced`] state after a fresh lease is granted.
+    pub fn clear_fence(&self) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.state == GateState::Fenced {
+            inner.state = GateState::Open;
+            self.cv.notify_all();
+        }
+    }
+
+    /// Enter a gated operation, returning an RAII [`GateOperationGuard`] that
+    /// tracks active mutators until the operation finishes.
     ///
-    /// Checkpoint helper calls ALWAYS pass through while armed. State-creating
-    /// guest calls block until the gate opens (or fail immediately if fenced).
+    /// Only checkpoint-helper checkpoint-control calls (`helper_bypass == true`)
+    /// pass through when [`GateState::Armed`]. State-creating guest operations
+    /// block until the gate opens (or fail immediately if fenced).
+    pub fn enter_operation(
+        &self,
+        helper_bypass: bool,
+        creates_gpu_state: bool,
+    ) -> Result<GateOperationGuard<'_>, PassthroughError> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.state == GateState::Fenced {
+            return Err(PassthroughError::Fenced);
+        }
+        if helper_bypass || !creates_gpu_state {
+            return Ok(GateOperationGuard {
+                gate: self,
+                tracked_mutator: false,
+            });
+        }
+
+        if inner.state == GateState::Armed {
+            inner.held_waiters += 1;
+            while inner.state == GateState::Armed {
+                inner = self.cv.wait(inner).unwrap_or_else(|e| e.into_inner());
+            }
+            inner.held_waiters = inner.held_waiters.saturating_sub(1);
+            if inner.state == GateState::Fenced {
+                return Err(PassthroughError::Fenced);
+            }
+        }
+
+        inner.active_mutators += 1;
+        Ok(GateOperationGuard {
+            gate: self,
+            tracked_mutator: true,
+        })
+    }
+
+    /// Convenience non-guard check matching prior callers.
     pub fn check_or_wait(
         &self,
         caller: IoctlCaller,
         creates_gpu_state: bool,
     ) -> Result<(), PassthroughError> {
-        if caller == IoctlCaller::CheckpointHelper || !creates_gpu_state {
-            let state = self.state();
-            if state == GateState::Fenced {
-                return Err(PassthroughError::Fenced);
-            }
-            return Ok(());
-        }
-
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        match inner.state {
-            GateState::Open => Ok(()),
-            GateState::Fenced => Err(PassthroughError::Fenced),
-            GateState::Armed => {
-                inner.held_waiters += 1;
-                while inner.state == GateState::Armed {
-                    inner = self.cv.wait(inner).unwrap_or_else(|e| e.into_inner());
-                }
-                inner.held_waiters = inner.held_waiters.saturating_sub(1);
-                match inner.state {
-                    GateState::Open => Ok(()),
-                    GateState::Fenced => Err(PassthroughError::Fenced),
-                    GateState::Armed => unreachable!(),
-                }
-            }
-        }
+        let _guard =
+            self.enter_operation(caller == IoctlCaller::CheckpointHelper, creates_gpu_state)?;
+        Ok(())
     }
 }
 
 // ---------------------------------------------------------------------------
-// NVIDIA Proxy (D3 / D4 / D7)
+// NVIDIA Proxy
 // ---------------------------------------------------------------------------
 
 /// Capability-segmented NVIDIA proxy wrapping [`PassthroughDevice`],
@@ -801,10 +905,12 @@ pub struct NvidiaProxy<B: BrokerTransport> {
 
 impl<B: BrokerTransport> NvidiaProxy<B> {
     /// Construct a new NVIDIA proxy, strictly renumbering assigned host GPUs
-    /// from `0..N` in guest-visible minors, device instances, and virtual GPU IDs.
+    /// from `0..N` in guest-visible minors, device instances, and virtual GPU IDs
+    /// (capped at [`NV_MAX_DEVICES`] matching the NVIDIA ioctl wire table limit).
     pub fn new(broker: B, host_gpus: Vec<HostGpuConfig>, capabilities: CapabilityMask) -> Self {
         let assigned_gpus: Vec<AssignedGpu> = host_gpus
             .into_iter()
+            .take(NV_MAX_DEVICES)
             .enumerate()
             .map(|(idx, cfg)| {
                 let v_idx = idx as u32;
@@ -909,6 +1015,12 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
         self.passthrough.in_flight_tracker().trigger_lease_fence();
     }
 
+    /// Explicitly clear a previous lease-deadline fence after control-plane confirmation.
+    pub fn clear_lease_fence(&self) {
+        self.passthrough.in_flight_tracker().clear_fence();
+        self.gate.clear_fence();
+    }
+
     /// Check whether this GPU proxy's current state is eligible for GPU checkpointing.
     ///
     /// Inspects the RM object tree (UVM, graphics, video, MIG refs, IMEX,
@@ -942,8 +1054,9 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
         }
     }
 
-    /// Open `/dev/nvidiactl`.
+    /// Open `/dev/nvidiactl` (gated while snapshot gate is armed).
     pub fn open_ctl(&self, flags: u32) -> Result<PassthroughFd, PassthroughError> {
+        let _gate_guard = self.gate.enter_operation(false, true)?;
         self.passthrough.open_device_node(
             "/dev/nvidiactl",
             VirtualDeviceKind::NvidiaCtl,
@@ -954,7 +1067,7 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
         )
     }
 
-    /// Open virtual GPU device `/dev/nvidia<virtual_minor>` (strictly `0..N`).
+    /// Open virtual GPU device `/dev/nvidia<virtual_minor>` (strictly `0..N`, gated while armed).
     ///
     /// Translates `virtual_minor` to the assigned `host_minor` inside the broker.
     /// Attempting to open an unassigned minor fails with [`PassthroughError::DeviceNotAssigned`].
@@ -963,6 +1076,7 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
         virtual_minor: u32,
         flags: u32,
     ) -> Result<PassthroughFd, PassthroughError> {
+        let _gate_guard = self.gate.enter_operation(false, true)?;
         let assigned = self
             .assigned_gpus
             .get(virtual_minor as usize)
@@ -979,8 +1093,9 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
         )
     }
 
-    /// Open `/dev/nvidia-uvm`.
+    /// Open `/dev/nvidia-uvm` (gated while snapshot gate is armed).
     pub fn open_uvm(&self, flags: u32) -> Result<PassthroughFd, PassthroughError> {
+        let _gate_guard = self.gate.enter_operation(false, true)?;
         self.passthrough.open_device_node(
             "/dev/nvidia-uvm",
             VirtualDeviceKind::NvidiaUvm,
@@ -991,7 +1106,7 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
         )
     }
 
-    /// Open a MIG capability node `/dev/nvidia-caps/nvidia-cap<cap_minor>`.
+    /// Open a MIG capability node `/dev/nvidia-caps/nvidia-cap<cap_minor>` (gated while armed).
     ///
     /// Allowed ONLY when `MIG` capability is enabled AND `cap_minor` matches one
     /// of this sandbox's assigned MIG GI/CI capability minors.
@@ -1000,6 +1115,7 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
         cap_minor: u32,
         flags: u32,
     ) -> Result<PassthroughFd, PassthroughError> {
+        let _gate_guard = self.gate.enter_operation(false, true)?;
         if !self.capabilities.contains(CapabilityMask::MIG) {
             return Err(PassthroughError::DeviceNotAssigned(format!(
                 "/dev/nvidia-caps/nvidia-cap{cap_minor} (MIG capability disabled)"
@@ -1026,13 +1142,14 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
         )
     }
 
-    /// Open an explicit non-savable custom device descriptor (for testing/extensibility).
+    /// Open an explicit non-savable custom device descriptor (gated while armed).
     pub fn open_non_savable_device(
         &self,
         host_path: &str,
         kind_id: u32,
         flags: u32,
     ) -> Result<PassthroughFd, PassthroughError> {
+        let _gate_guard = self.gate.enter_operation(false, true)?;
         self.passthrough.open_device_node(
             host_path,
             VirtualDeviceKind::Custom {
@@ -1070,8 +1187,17 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
         param_len: usize,
         guest_mem: &M,
     ) -> Result<i32, PassthroughError> {
+        // Scope CheckpointHelper bypass strictly to RM control commands (which
+        // further verify the sub-command is a checkpoint control in translate_in).
+        let helper_bypass = caller == IoctlCaller::CheckpointHelper && request == NV_ESC_RM_CONTROL;
+        if caller == IoctlCaller::CheckpointHelper && !helper_bypass {
+            return Err(PassthroughError::IoctlDenied {
+                request,
+                required: CapabilityMask::COMPUTE,
+            });
+        }
         let creates_state = is_state_creating_ioctl(request);
-        self.gate.check_or_wait(caller, creates_state)?;
+        let _gate_guard = self.gate.enter_operation(helper_bypass, creates_state)?;
 
         let mut translator = NvidiaTranslator {
             caller,
@@ -1110,26 +1236,16 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
 fn is_state_creating_ioctl(request: u64) -> bool {
     matches!(
         request,
-        NV_ESC_RM_ALLOC
-            | NV_ESC_RM_ALLOC_MEMORY
-            | NV_ESC_RM_DUP_OBJECT
-            | UVM_INITIALIZE
-            | UVM_REGISTER_GPU
-            | UVM_ALLOC_MANAGED
+        NV_ESC_RM_ALLOC | UVM_INITIALIZE | UVM_REGISTER_GPU | UVM_ALLOC_MANAGED
     )
 }
 
 fn build_nvidia_ioctl_filter() -> CapabilityIoctlFilter {
     let mut f = CapabilityIoctlFilter::new();
-    let compute_or_utility = CapabilityMask::NONE; // Checked per-control where needed; base control calls require UTILITY or COMPUTE.
+    let compute_or_utility = CapabilityMask::NONE; // Checked per-control in translate_in.
     f.allow(
         NV_ESC_CARD_INFO,
         CapabilityMask::UTILITY,
-        IoctlCopyPolicy::READ_WRITE,
-    );
-    f.allow(
-        NV_ESC_REGISTER_FD,
-        CapabilityMask::COMPUTE,
         IoctlCopyPolicy::READ_WRITE,
     );
     f.allow(
@@ -1137,18 +1253,14 @@ fn build_nvidia_ioctl_filter() -> CapabilityIoctlFilter {
         CapabilityMask::UTILITY,
         IoctlCopyPolicy::READ_WRITE,
     );
+    // WRITE_ONLY: driver reads translated host GPU IDs; never copy host IDs back to guest.
     f.allow(
         NV_ESC_ATTACH_GPUS_TO_FD,
         CapabilityMask::COMPUTE,
-        IoctlCopyPolicy::READ_WRITE,
+        IoctlCopyPolicy::WRITE_ONLY,
     );
     f.allow(
         NV_ESC_RM_ALLOC,
-        CapabilityMask::COMPUTE,
-        IoctlCopyPolicy::READ_WRITE,
-    );
-    f.allow(
-        NV_ESC_RM_ALLOC_MEMORY,
         CapabilityMask::COMPUTE,
         IoctlCopyPolicy::READ_WRITE,
     );
@@ -1163,11 +1275,6 @@ fn build_nvidia_ioctl_filter() -> CapabilityIoctlFilter {
         IoctlCopyPolicy::READ_WRITE,
     );
     f.allow(
-        NV_ESC_RM_DUP_OBJECT,
-        CapabilityMask::COMPUTE,
-        IoctlCopyPolicy::READ_WRITE,
-    );
-    f.allow(
         UVM_INITIALIZE,
         CapabilityMask::COMPUTE,
         IoctlCopyPolicy::READ_WRITE,
@@ -1177,10 +1284,11 @@ fn build_nvidia_ioctl_filter() -> CapabilityIoctlFilter {
         CapabilityMask::COMPUTE,
         IoctlCopyPolicy::READ_WRITE,
     );
+    // WRITE_ONLY: driver reads translated physical host UUID; never copy host UUID back to guest.
     f.allow(
         UVM_REGISTER_GPU,
         CapabilityMask::COMPUTE,
-        IoctlCopyPolicy::READ_WRITE,
+        IoctlCopyPolicy::WRITE_ONLY,
     );
     f.allow(
         UVM_ALLOC_MANAGED,
@@ -1212,6 +1320,22 @@ impl<B: BrokerTransport> NvidiaTranslator<'_, B> {
         cmd: u32,
         held: CapabilityMask,
     ) -> Result<(), PassthroughError> {
+        // CheckpointHelper may ONLY invoke checkpoint control commands, never ordinary guest controls.
+        if self.caller == IoctlCaller::CheckpointHelper
+            && !matches!(
+                cmd,
+                NV_CTRL_CMD_CHECKPOINT_LOCK
+                    | NV_CTRL_CMD_CHECKPOINT_SAVE
+                    | NV_CTRL_CMD_CHECKPOINT_RESTORE
+                    | NV_CTRL_CMD_CHECKPOINT_UNLOCK
+            )
+        {
+            return Err(PassthroughError::IoctlDenied {
+                request: u64::from(cmd),
+                required: CapabilityMask::COMPUTE,
+            });
+        }
+
         let required = match cmd {
             NV0000_CTRL_CMD_GPU_GET_ATTACHED_IDS
             | NV0000_CTRL_CMD_GPU_GET_PROBED_IDS
@@ -1260,7 +1384,11 @@ impl<B: BrokerTransport> NvidiaTranslator<'_, B> {
         match p.h_class {
             NV01_ROOT_CLIENT => Ok(RmObjectKind::RootClient),
             NV01_DEVICE_0 => {
-                let v_idx = p.arg0 as u32;
+                let v_idx = u32::try_from(p.arg0).map_err(|_| {
+                    PassthroughError::ValidationFailed(
+                        "NV01_DEVICE_0 virtual GPU index exceeds u32".into(),
+                    )
+                })?;
                 if self.proxy.assigned_gpus.get(v_idx as usize).is_none() {
                     return Err(PassthroughError::DeviceNotAssigned(format!(
                         "virtual GPU {v_idx}"
@@ -1271,7 +1399,11 @@ impl<B: BrokerTransport> NvidiaTranslator<'_, B> {
                 })
             }
             NV20_SUBDEVICE_0 => {
-                let v_idx = p.arg0 as u32;
+                let v_idx = u32::try_from(p.arg0).map_err(|_| {
+                    PassthroughError::ValidationFailed(
+                        "NV20_SUBDEVICE_0 virtual GPU index exceeds u32".into(),
+                    )
+                })?;
                 if self.proxy.assigned_gpus.get(v_idx as usize).is_none() {
                     return Err(PassthroughError::DeviceNotAssigned(format!(
                         "virtual GPU {v_idx}"
@@ -1282,7 +1414,15 @@ impl<B: BrokerTransport> NvidiaTranslator<'_, B> {
                 })
             }
             NV_CLASS_COMPUTE_CONTEXT => Ok(RmObjectKind::ComputeContext),
-            NV_CLASS_DEVICE_MEMORY => Ok(RmObjectKind::DeviceMemory { bytes: p.arg0 }),
+            NV_CLASS_DEVICE_MEMORY => {
+                if p.arg0 > MAX_GPU_ALLOC_BYTES {
+                    return Err(PassthroughError::ValidationFailed(format!(
+                        "DeviceMemory allocation {} exceeds cap {}",
+                        p.arg0, MAX_GPU_ALLOC_BYTES
+                    )));
+                }
+                Ok(RmObjectKind::DeviceMemory { bytes: p.arg0 })
+            }
             NV_CLASS_HOST_PINNED_MEMORY => Ok(RmObjectKind::HostPinnedMemory {
                 pin_id: PinId(p.arg0),
             }),
@@ -1311,8 +1451,12 @@ impl<B: BrokerTransport> NvidiaTranslator<'_, B> {
                         required: CapabilityMask::MIG,
                     });
                 }
-                let gi_id = p.arg0 as u32;
-                let ci_id = p.arg1 as u32;
+                let gi_id = u32::try_from(p.arg0).map_err(|_| {
+                    PassthroughError::ValidationFailed("MIG GI ID exceeds u32".into())
+                })?;
+                let ci_id = u32::try_from(p.arg1).map_err(|_| {
+                    PassthroughError::ValidationFailed("MIG CI ID exceeds u32".into())
+                })?;
                 let matches_assigned = self.proxy.assigned_gpus.iter().any(|g| {
                     g.mig_slice
                         .as_ref()
@@ -1346,7 +1490,8 @@ impl<B: BrokerTransport> IoctlTranslator for NvidiaTranslator<'_, B> {
                 max: MAX_IOCTL_PARAM_BYTES,
             });
         }
-        // UVM ioctls are only valid on `/dev/nvidia-uvm`.
+        // Enforce strict device-kind segregation so frontend ioctls cannot run on
+        // UVM/MIG-caps/custom FDs and UVM ioctls cannot run on frontend FDs.
         let is_uvm_req = matches!(
             request,
             UVM_INITIALIZE
@@ -1355,9 +1500,28 @@ impl<B: BrokerTransport> IoctlTranslator for NvidiaTranslator<'_, B> {
                 | UVM_ALLOC_MANAGED
                 | UVM_FREE_MANAGED
         );
+        let is_frontend_req = matches!(
+            request,
+            NV_ESC_CARD_INFO
+                | NV_ESC_CHECK_VERSION_STR
+                | NV_ESC_ATTACH_GPUS_TO_FD
+                | NV_ESC_RM_ALLOC
+                | NV_ESC_RM_FREE
+                | NV_ESC_RM_CONTROL
+        );
         if is_uvm_req && !matches!(fd.device_kind, VirtualDeviceKind::NvidiaUvm) {
             return Err(PassthroughError::ValidationFailed(
                 "UVM ioctl issued on non-UVM descriptor".into(),
+            ));
+        }
+        if is_frontend_req
+            && !matches!(
+                fd.device_kind,
+                VirtualDeviceKind::NvidiaCtl | VirtualDeviceKind::NvidiaGpu { .. }
+            )
+        {
+            return Err(PassthroughError::ValidationFailed(
+                "NVIDIA frontend ioctl issued on non-frontend descriptor".into(),
             ));
         }
         self.proxy.filter.check(request, fd.capabilities)
@@ -1402,6 +1566,62 @@ impl<B: BrokerTransport> IoctlTranslator for NvidiaTranslator<'_, B> {
             NV_ESC_RM_ALLOC => {
                 let mut params = NvRmAllocParams::decode(param_buf)?;
                 let kind = self.classify_rm_alloc(&params)?;
+
+                // Pre-validate RM object tree preconditions BEFORE dispatching to the broker.
+                self.proxy.with_object_tree(|tree| match kind {
+                    RmObjectKind::RootClient => {
+                        if params.h_object_new != params.h_root {
+                            return Err(PassthroughError::ValidationFailed(
+                                "NV01_ROOT_CLIENT requires h_object_new == h_root".into(),
+                            ));
+                        }
+                        let c = RmClientHandle(params.h_root);
+                        if tree.get(c, RmObjectHandle(c.0)).is_some() {
+                            return Err(PassthroughError::ValidationFailed(format!(
+                                "duplicate RM client 0x{:x}",
+                                c.0
+                            )));
+                        }
+                        Ok(())
+                    }
+                    other => {
+                        let c = RmClientHandle(params.h_root);
+                        let parent = RmObjectHandle(params.h_object_parent);
+                        let obj = RmObjectHandle(params.h_object_new);
+                        if tree.get(c, RmObjectHandle(c.0)).is_none() {
+                            return Err(PassthroughError::ValidationFailed(format!(
+                                "unknown RM client 0x{:x}",
+                                c.0
+                            )));
+                        }
+                        if tree.get(c, parent).is_none() {
+                            return Err(PassthroughError::ValidationFailed(format!(
+                                "unknown RM parent (0x{:x}, 0x{:x})",
+                                c.0, parent.0
+                            )));
+                        }
+                        if tree.get(c, obj).is_some() {
+                            return Err(PassthroughError::ValidationFailed(format!(
+                                "duplicate RM object (0x{:x}, 0x{:x})",
+                                c.0, obj.0
+                            )));
+                        }
+                        let vram = other.device_vram_bytes();
+                        if vram > 0
+                            && (tree.total_device_vram_bytes().checked_add(vram).is_none()
+                                || tree.client_vram_bytes(c).checked_add(vram).is_none()
+                                || tree.total_tracked_gpu_bytes().checked_add(vram).is_none())
+                        {
+                            return Err(PassthroughError::ValidationFailed(
+                                "DeviceMemory allocation overflows VRAM accounting".into(),
+                            ));
+                        }
+                        Ok(())
+                    }
+                })?;
+
+                // Save original pre-translated params for object tree insertion & arg0 restoration.
+                let orig = params;
                 // Translate virtual GPU index to host minor in arg0 for Device/SubDevice.
                 if let RmObjectKind::Device { virtual_gpu_index }
                 | RmObjectKind::SubDevice { virtual_gpu_index } = kind
@@ -1409,13 +1629,6 @@ impl<B: BrokerTransport> IoctlTranslator for NvidiaTranslator<'_, B> {
                     let assigned = &self.proxy.assigned_gpus[virtual_gpu_index as usize];
                     params.arg0 = u64::from(assigned.host_minor);
                     param_buf[..NvRmAllocParams::WIRE_LEN].copy_from_slice(&params.encode());
-                }
-                // Save original pre-translated params for object tree insertion on success.
-                let mut orig = params;
-                if let RmObjectKind::Device { virtual_gpu_index }
-                | RmObjectKind::SubDevice { virtual_gpu_index } = kind
-                {
-                    orig.arg0 = u64::from(virtual_gpu_index);
                 }
                 self.pending_alloc = Some(orig);
                 Ok(())
@@ -1511,11 +1724,12 @@ impl<B: BrokerTransport> IoctlTranslator for NvidiaTranslator<'_, B> {
                 let mut uuid_bytes = [0u8; 16];
                 uuid_bytes.copy_from_slice(&param_buf[0..16]);
                 let requested = GpuUuid(uuid_bytes);
+                // Accept ONLY guest-visible UUID (never raw physical host_uuid for MIG slices).
                 let assigned = self
                     .proxy
                     .assigned_gpus
                     .iter()
-                    .find(|g| g.visible_uuid() == requested || g.host_uuid == requested)
+                    .find(|g| g.visible_uuid() == requested)
                     .ok_or_else(|| {
                         PassthroughError::DeviceNotAssigned(format!("GPU UUID {requested}"))
                     })?;
@@ -1525,11 +1739,39 @@ impl<B: BrokerTransport> IoctlTranslator for NvidiaTranslator<'_, B> {
             }
             UVM_ALLOC_MANAGED => {
                 let params = UvmManagedAllocParams::decode(param_buf)?;
-                if params.bytes == 0 {
+                if params.bytes == 0 || params.bytes > MAX_GPU_ALLOC_BYTES {
+                    return Err(PassthroughError::ValidationFailed(format!(
+                        "UVM_ALLOC_MANAGED invalid allocation size {}",
+                        params.bytes
+                    )));
+                }
+                if params.h_object == params.h_client {
                     return Err(PassthroughError::ValidationFailed(
-                        "UVM_ALLOC_MANAGED bytes must be non-zero".into(),
+                        "UVM_ALLOC_MANAGED h_object must differ from h_client".into(),
                     ));
                 }
+                self.proxy.with_object_tree(|tree| {
+                    let c = RmClientHandle(params.h_client);
+                    let o = RmObjectHandle(params.h_object);
+                    if tree.get(c, o).is_some() {
+                        return Err(PassthroughError::ValidationFailed(format!(
+                            "duplicate UVM object (0x{:x}, 0x{:x})",
+                            c.0, o.0
+                        )));
+                    }
+                    if tree.total_uvm_bytes().checked_add(params.bytes).is_none()
+                        || tree.client_uvm_bytes(c).checked_add(params.bytes).is_none()
+                        || tree
+                            .total_tracked_gpu_bytes()
+                            .checked_add(params.bytes)
+                            .is_none()
+                    {
+                        return Err(PassthroughError::ValidationFailed(
+                            "UVM allocation overflows GPU memory accounting".into(),
+                        ));
+                    }
+                    Ok(())
+                })?;
                 self.pending_uvm_alloc = Some(params);
                 Ok(())
             }
@@ -1569,7 +1811,7 @@ impl<B: BrokerTransport> IoctlTranslator for NvidiaTranslator<'_, B> {
 
                 // Clear entire output buffer so unassigned GPUs leave zero residual bytes.
                 param_buf.fill(0);
-                for assigned in &self.proxy.assigned_gpus {
+                for assigned in self.proxy.assigned_gpus.iter().take(NV_MAX_DEVICES) {
                     let matched = host_entries.iter().find(|e| {
                         e.gpu_id == assigned.host_gpu_id || e.minor_number == assigned.host_minor
                     });
@@ -1592,22 +1834,34 @@ impl<B: BrokerTransport> IoctlTranslator for NvidiaTranslator<'_, B> {
             }
             NV_ESC_RM_ALLOC => {
                 if let Some(orig) = self.pending_alloc.take() {
-                    let out_params = NvRmAllocParams::decode(param_buf)?;
+                    let mut out_params = NvRmAllocParams::decode(param_buf)?;
+                    let kind = self.classify_rm_alloc(&orig)?;
+                    // Always reverse-translate arg0 back to virtual_gpu_index so host_minor
+                    // NEVER leaks back into guest memory!
+                    if matches!(
+                        kind,
+                        RmObjectKind::Device { .. } | RmObjectKind::SubDevice { .. }
+                    ) {
+                        out_params.arg0 = orig.arg0;
+                        param_buf[..NvRmAllocParams::WIRE_LEN]
+                            .copy_from_slice(&out_params.encode());
+                    }
                     if out_params.status == 0 {
-                        let kind = self.classify_rm_alloc(&orig)?;
                         self.proxy.with_object_tree_mut(|tree| match kind {
-                            RmObjectKind::RootClient => {
-                                let _ = tree.create_client(RmClientHandle(orig.h_root));
-                            }
-                            other => {
-                                let _ = tree.alloc_object(
+                            RmObjectKind::RootClient => tree
+                                .create_client(RmClientHandle(orig.h_root))
+                                .map(|_| ())
+                                .map_err(|e| PassthroughError::ValidationFailed(e.to_string())),
+                            other => tree
+                                .alloc_object(
                                     RmClientHandle(orig.h_root),
                                     RmObjectHandle(orig.h_object_parent),
                                     RmObjectHandle(orig.h_object_new),
                                     other,
-                                );
-                            }
-                        });
+                                )
+                                .map(|_| ())
+                                .map_err(|e| PassthroughError::ValidationFailed(e.to_string())),
+                        })?;
                     }
                 }
                 Ok(())
@@ -1619,12 +1873,14 @@ impl<B: BrokerTransport> IoctlTranslator for NvidiaTranslator<'_, B> {
                         self.proxy.with_object_tree_mut(|tree| {
                             let c = RmClientHandle(orig.h_root);
                             let o = RmObjectHandle(orig.h_object_old);
-                            if o.0 == c.0 {
-                                let _ = tree.free_client(c);
+                            let res = if o.0 == c.0 {
+                                tree.free_client(c)
                             } else {
-                                let _ = tree.free_object(c, o);
-                            }
-                        });
+                                tree.free_object(c, o)
+                            };
+                            res.map(|_| ())
+                                .map_err(|e| PassthroughError::ValidationFailed(e.to_string()))
+                        })?;
                     }
                 }
                 Ok(())
@@ -1632,8 +1888,15 @@ impl<B: BrokerTransport> IoctlTranslator for NvidiaTranslator<'_, B> {
             NV_ESC_RM_CONTROL => {
                 let hdr = NvRmControlHeader::decode(param_buf)?;
                 let payload_len = hdr.params_size as usize;
-                let payload = &mut param_buf
-                    [NvRmControlHeader::WIRE_LEN..NvRmControlHeader::WIRE_LEN + payload_len];
+                let payload_end = NvRmControlHeader::WIRE_LEN
+                    .checked_add(payload_len)
+                    .filter(|&end| end <= param_buf.len())
+                    .ok_or_else(|| {
+                        PassthroughError::ValidationFailed(
+                            "NV_ESC_RM_CONTROL response params_size exceeds parameter block".into(),
+                        )
+                    })?;
+                let payload = &mut param_buf[NvRmControlHeader::WIRE_LEN..payload_end];
                 match self.last_rm_control_cmd {
                     Some(
                         NV0000_CTRL_CMD_GPU_GET_ATTACHED_IDS | NV0000_CTRL_CMD_GPU_GET_PROBED_IDS,
@@ -1725,13 +1988,9 @@ impl<B: BrokerTransport> IoctlTranslator for NvidiaTranslator<'_, B> {
                             }
                         }
                         payload.fill(0);
-                        payload[0..4]
-                            .copy_from_slice(&(allowed_entries.len() as u32).to_le_bytes());
-                        for (idx, entry) in allowed_entries
-                            .iter()
-                            .take(NvMigPartitionEntry::MAX_ENTRIES)
-                            .enumerate()
-                        {
+                        let written = allowed_entries.len().min(NvMigPartitionEntry::MAX_ENTRIES);
+                        payload[0..4].copy_from_slice(&(written as u32).to_le_bytes());
+                        for (idx, entry) in allowed_entries.iter().take(written).enumerate() {
                             let off = 4 + idx * NvMigPartitionEntry::WIRE_LEN;
                             entry.encode(&mut payload[off..off + NvMigPartitionEntry::WIRE_LEN]);
                         }
@@ -1759,15 +2018,19 @@ impl<B: BrokerTransport> IoctlTranslator for NvidiaTranslator<'_, B> {
                             let c = RmClientHandle(orig.h_client);
                             let root = RmObjectHandle(orig.h_client);
                             if tree.get(c, root).is_none() {
-                                let _ = tree.create_client(c);
+                                tree.create_client(c).map_err(|e| {
+                                    PassthroughError::ValidationFailed(e.to_string())
+                                })?;
                             }
-                            let _ = tree.alloc_object(
+                            tree.alloc_object(
                                 c,
                                 root,
                                 RmObjectHandle(orig.h_object),
                                 RmObjectKind::UvmAllocation { bytes: orig.bytes },
-                            );
-                        });
+                            )
+                            .map(|_| ())
+                            .map_err(|e| PassthroughError::ValidationFailed(e.to_string()))
+                        })?;
                     }
                 }
                 Ok(())
@@ -1777,11 +2040,13 @@ impl<B: BrokerTransport> IoctlTranslator for NvidiaTranslator<'_, B> {
                     let out = UvmManagedAllocParams::decode(param_buf)?;
                     if out.rm_status == 0 {
                         self.proxy.with_object_tree_mut(|tree| {
-                            let _ = tree.free_object(
+                            tree.free_object(
                                 RmClientHandle(orig.h_client),
                                 RmObjectHandle(orig.h_object),
-                            );
-                        });
+                            )
+                            .map(|_| ())
+                            .map_err(|e| PassthroughError::ValidationFailed(e.to_string()))
+                        })?;
                     }
                 }
                 Ok(())
@@ -2026,8 +2291,16 @@ impl BrokerTransport for MockNvidiaBroker {
             NV_ESC_RM_CONTROL => {
                 let mut hdr = NvRmControlHeader::decode(param_buf)?;
                 let payload_len = hdr.params_size as usize;
-                let payload = &mut param_buf
-                    [NvRmControlHeader::WIRE_LEN..NvRmControlHeader::WIRE_LEN + payload_len];
+                let payload_end = NvRmControlHeader::WIRE_LEN
+                    .checked_add(payload_len)
+                    .filter(|&end| end <= param_buf.len())
+                    .ok_or_else(|| {
+                        PassthroughError::ValidationFailed(
+                            "mock driver: NV_ESC_RM_CONTROL params_size exceeds parameter block"
+                                .into(),
+                        )
+                    })?;
+                let payload = &mut param_buf[NvRmControlHeader::WIRE_LEN..payload_end];
                 match hdr.cmd {
                     NV0000_CTRL_CMD_GPU_GET_ATTACHED_IDS | NV0000_CTRL_CMD_GPU_GET_PROBED_IDS => {
                         if payload.len() < NV_MAX_DEVICES * 4 {

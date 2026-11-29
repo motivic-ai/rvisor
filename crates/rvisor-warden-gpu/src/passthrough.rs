@@ -1,4 +1,4 @@
-//! Passthrough device framework (D1).
+//! Passthrough device framework.
 //!
 //! Mediates untrusted guest device operations (`open`, `close`, `ioctl`,
 //! transient DMA mirror mappings, and edge-triggered poll latches) across the
@@ -888,8 +888,10 @@ impl<B: BrokerTransport> PassthroughDevice<B> {
         // Stage 4a: Filter & Translate response in the private buffer.
         translator.translate_out(&fd, request, ioctl_ret, &mut private_buf)?;
 
-        // Stage 4b: Copy-Out back to guest memory.
-        if copy_policy.copy_out && param_len > 0 {
+        // Stage 4b: Copy-Out back to guest memory only when the ioctl succeeded.
+        // Skipping copy-out on negative return codes prevents untranslated host
+        // parameter bytes from leaking back into guest memory on driver errors.
+        if ioctl_ret >= 0 && copy_policy.copy_out && param_len > 0 {
             guest_mem.write_bytes(guest_param_addr, &private_buf)?;
         }
 

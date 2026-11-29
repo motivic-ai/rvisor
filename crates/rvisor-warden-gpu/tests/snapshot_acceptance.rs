@@ -1,8 +1,9 @@
 #![forbid(unsafe_code)]
 
-//! Acceptance tests for GPU snapshot/restore orchestrator (D8), GPU scrub &
-//! health-check engine (D6), and critical checkpoint hazards (Demos 4, 5, 6,
-//! Hazards S:D6.1–S:D6.4, S:D8.4a, gVisor #16723 & #17899).
+//! Acceptance tests for the GPU snapshot/restore orchestrator, GPU scrub &
+//! health-check engine, and checkpoint/restore edge cases (including gVisor
+//! #16723 non-leader CUDA FD discovery and gVisor #17899 restore-thread fault
+//! deadlock protection).
 
 use std::fs;
 use std::path::PathBuf;
@@ -23,14 +24,15 @@ use rvisor_warden_gpu::object_tree::{
 use rvisor_warden_gpu::passthrough::{AtomicGuestMemory, CapabilityMask, PassthroughError};
 use rvisor_warden_gpu::pinned::{AddressSpaceId, InMemoryExtentBacking, PinnedExtentTracker};
 use rvisor_warden_gpu::scrub::{
-    DirtyReason, FileCleanMarkStore, GpuLeaseState, GpuScrubManager, GpuSlotKey, HealthError,
+    CleanMarkStore, CleanMarkStoreError, DirtyReason, FileCleanMarkStore, GpuLeaseState,
+    GpuScrubManager, GpuSlotKey, HealthError, HealthReport, MemoryCleanMarkStore,
     MockGpuHealthChecker, MockGpuScrubber, ScrubError, ScrubManagerError,
 };
 use rvisor_warden_gpu::snapshot::{
-    CheckpointStorageMode, CudaDriverError, DeviceMappingFault, GpuSnapshotImage,
-    GpuSnapshotOrchestrator, InMemoryCustomStorageSink, MockCudaCheckpointDriver,
-    MockCudaProcessState, MockSandboxProcessControl, SandboxProcessControl, SnapshotConfig,
-    SnapshotError, TaskInfo,
+    CheckpointStorageMode, CudaDriverError, DeviceMappingFault, GPU_SNAPSHOT_MAGIC,
+    GPU_SNAPSHOT_VERSION, GpuSnapshotImage, GpuSnapshotOrchestrator, InMemoryCustomStorageSink,
+    MockCudaCheckpointDriver, MockCudaProcessState, MockSandboxProcessControl,
+    SandboxProcessControl, SnapshotConfig, SnapshotError, TaskInfo,
 };
 
 static TEMP_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -107,7 +109,7 @@ fn seed_checkpointable_vram(proxy: &NvidiaProxy<MockNvidiaBroker>, client: u32, 
 }
 
 #[test]
-fn demo4_live_snapshot_resume_and_clone_with_uuid_remap_and_inherited_headroom() {
+fn live_snapshot_resume_and_clone_with_uuid_remap_and_inherited_headroom() {
     const MIB: u64 = 1024 * 1024;
     let vram_size: u64 = 4 * MIB;
     let base_limit: u64 = 10 * MIB;
@@ -364,7 +366,7 @@ fn restore_enforces_exact_card_model_pci_id_and_driver_version_match() {
 }
 
 #[test]
-fn demo5_pre_checkpoint_refusal_for_uvm_mig_graphics_and_non_savable_fd_leaves_sandbox_healthy() {
+fn pre_checkpoint_refusal_for_uvm_mig_graphics_and_non_savable_fd_leaves_sandbox_healthy() {
     let orch = GpuSnapshotOrchestrator::new(SnapshotConfig::default());
 
     // Helper verifying that every refusal executes BEFORE any checkpoint() call
@@ -1026,8 +1028,8 @@ fn lease_deadline_fence_cancels_wait_on_blocking_ioctl_immediately() {
 }
 
 #[test]
-fn demo6_gpu_scrub_state_machine_persisted_clean_marks_restart_and_quarantine() {
-    let tmp = UniqueTempDir::new("gpu-scrub-demo6");
+fn gpu_scrub_state_machine_persisted_clean_marks_restart_and_quarantine() {
+    let tmp = UniqueTempDir::new("gpu-scrub-lifecycle");
     let boot_1 = "host-boot-uuid-0001";
     let boot_2 = "host-boot-uuid-0002";
 
@@ -1070,7 +1072,13 @@ fn demo6_gpu_scrub_state_machine_persisted_clean_marks_restart_and_quarantine() 
     ));
 
     let after_hc = mgr
-        .finish_health_check(&whole_gpu, Ok(Default::default()))
+        .finish_health_check(
+            &whole_gpu,
+            Ok(HealthReport {
+                canary_passed: true,
+                uncorrectable_ecc_errors: 0,
+            }),
+        )
         .unwrap();
     assert!(after_hc.is_clean());
 
@@ -1102,8 +1110,8 @@ fn demo6_gpu_scrub_state_machine_persisted_clean_marks_restart_and_quarantine() 
         Err(ScrubManagerError::NotAssignable { .. })
     ));
 
-    // 5. Demo 6: kill workload mid-computation -> Dirty -> failed health check quarantines
-    //    the card as Faulted so the next tenant cannot be poisoned!
+    // 5. Killing a workload mid-computation marks Dirty, and a failed health check
+    //    quarantines the card as Faulted so the next tenant cannot be poisoned.
     let job_11 = JobId::new(1, 11);
     mgr.assign(&mig_a, job_11).unwrap();
     mgr.release_on_kill(&mig_a, job_11).unwrap();
@@ -1179,4 +1187,469 @@ fn demo6_gpu_scrub_state_machine_persisted_clean_marks_restart_and_quarantine() 
     // Reboot with boot_2 invalidates boot_1's clean mark!
     let mgr_rebooted = GpuScrubManager::new([mig_b], boot_2, mgr_reboot_prep.into_store());
     assert!(mgr_rebooted.state(&mig_b).unwrap().is_dirty());
+}
+
+#[test]
+fn snapshot_codec_rejects_allocation_bombs_invalid_bools_and_corrupt_pinned_extents() {
+    // 1. Allocation-bomb payload claiming u32::MAX UUID entries in a tiny buffer.
+    let mut bomb = Vec::new();
+    bomb.extend_from_slice(&GPU_SNAPSHOT_MAGIC);
+    bomb.extend_from_slice(&GPU_SNAPSHOT_VERSION.to_le_bytes());
+    bomb.extend_from_slice(&0u32.to_le_bytes()); // model_name len = 0
+    bomb.extend_from_slice(&0x10DEu16.to_le_bytes()); // vendor
+    bomb.extend_from_slice(&0x2330u16.to_le_bytes()); // device
+    bomb.extend_from_slice(&0u32.to_le_bytes()); // driver_version len = 0
+    bomb.push(0); // slice_profile = None
+    bomb.extend_from_slice(&u32::MAX.to_le_bytes()); // uuid_count = u32::MAX!
+    assert!(matches!(
+        GpuSnapshotImage::from_bytes(&bomb),
+        Err(SnapshotError::CodecError(_))
+    ));
+
+    // 2. Build a real valid snapshot image, then mutate specific fields to test codec guards.
+    let gpu = h100_gpu(0, 0x100, 0x42);
+    let proxy = NvidiaProxy::new(
+        MockNvidiaBroker::new(vec![gpu.clone()]),
+        vec![gpu.clone()],
+        CapabilityMask::DEFAULT_COMPUTE,
+    );
+    let ctl = proxy.open_ctl(0).unwrap();
+    let gpu0 = proxy.open_gpu(0, 0).unwrap();
+    seed_checkpointable_vram(&proxy, 0x10, 4096);
+
+    let mut backing = InMemoryExtentBacking::new();
+    let mut pinned = PinnedExtentTracker::new();
+    let range = GuestRange::new(0x1000_0000, 4096);
+    let ext = backing.alloc_extent(AddressSpaceId(1), range, vec![0x33; 4096], false);
+    pinned
+        .pin_range(
+            gpu0.broker_fd,
+            AddressSpaceId(1),
+            range,
+            ext,
+            None,
+            &mut backing,
+        )
+        .unwrap();
+
+    let mut ctrl = MockSandboxProcessControl::new(1024 * 1024, 0);
+    ctrl.add_task(TaskInfo {
+        tid: 1,
+        tgid: 1,
+        is_leader: true,
+        open_device_fds: vec![ctl.guest_fd, gpu0.guest_fd],
+    });
+    let mut driver = MockCudaCheckpointDriver::new(true);
+    driver.register_process(1, gpu.uuid, vec![0x11; 4096], None);
+
+    let orch = GpuSnapshotOrchestrator::new(SnapshotConfig::default());
+    let (valid_image, _) = orch
+        .live_snapshot_and_resume(&proxy, &pinned, &backing, &mut ctrl, &mut driver, None)
+        .unwrap();
+
+    // Mutate pinned extent byte length mismatch in encoded bytes -> rejected!
+    let mut bad_pin = valid_image.clone();
+    bad_pin.pinned_extents[0].bytes.truncate(16);
+    assert!(matches!(
+        GpuSnapshotImage::from_bytes(&bad_pin.to_bytes()),
+        Err(SnapshotError::CodecError(_))
+    ));
+
+    // Mutate guest_range overflow -> rejected!
+    let mut overflow_pin = valid_image.clone();
+    overflow_pin.pinned_extents[0].guest_range = GuestRange::new(u64::MAX - 16, 4096);
+    assert!(matches!(
+        GpuSnapshotImage::from_bytes(&overflow_pin.to_bytes()),
+        Err(SnapshotError::CodecError(_))
+    ));
+
+    // Invalid boolean byte (> 1) for gate_armed -> rejected!
+    let mut bad_bool = Vec::new();
+    bad_bool.extend_from_slice(&GPU_SNAPSHOT_MAGIC);
+    bad_bool.extend_from_slice(&GPU_SNAPSHOT_VERSION.to_le_bytes());
+    bad_bool.extend_from_slice(&0u32.to_le_bytes()); // model
+    bad_bool.extend_from_slice(&0x10DEu16.to_le_bytes());
+    bad_bool.extend_from_slice(&0x2330u16.to_le_bytes());
+    bad_bool.extend_from_slice(&0u32.to_le_bytes()); // driver
+    bad_bool.push(0); // slice_profile = None
+    bad_bool.extend_from_slice(&0u32.to_le_bytes()); // uuid_count = 0
+    bad_bool.extend_from_slice(&0u64.to_le_bytes()); // headroom
+    bad_bool.extend_from_slice(&0u64.to_le_bytes()); // tracked_vram
+    bad_bool.extend_from_slice(&0u64.to_le_bytes()); // guest_ram
+    bad_bool.extend_from_slice(&0u64.to_le_bytes()); // spilled
+    bad_bool.push(0); // spill_window = None
+    bad_bool.push(0); // storage_mode = GuestRam
+    bad_bool.push(2); // INVALID bool byte!
+    assert!(matches!(
+        GpuSnapshotImage::from_bytes(&bad_bool),
+        Err(SnapshotError::CodecError(_))
+    ));
+
+    // Huge parked_tasks allocation bomb right after valid gate_armed byte -> rejected!
+    let mut parked_bomb = bad_bool;
+    *parked_bomb.last_mut().unwrap() = 1; // valid gate_armed = true
+    parked_bomb.extend_from_slice(&u32::MAX.to_le_bytes()); // parked_count = u32::MAX!
+    assert!(matches!(
+        GpuSnapshotImage::from_bytes(&parked_bomb),
+        Err(SnapshotError::CodecError(_))
+    ));
+}
+
+#[test]
+fn partial_checkpoint_rollback_multi_process_restore_abort_and_spilled_clone() {
+    const MIB: u64 = 1024 * 1024;
+    let src_gpu = h100_gpu(0, 0x100, 0x21);
+    let proxy = NvidiaProxy::new(
+        MockNvidiaBroker::new(vec![src_gpu.clone()]),
+        vec![src_gpu.clone()],
+        CapabilityMask::DEFAULT_COMPUTE,
+    );
+    let fd1 = proxy.open_ctl(0).unwrap();
+    let fd2 = proxy.open_ctl(0).unwrap();
+    seed_checkpointable_vram(&proxy, 0x10, 2 * MIB);
+    seed_checkpointable_vram(&proxy, 0x20, 2 * MIB);
+
+    // Part A: Two CUDA processes (100, 200). Process 100 checkpoints cleanly, then process 200
+    // triggers restore-thread watchdog abort -> rollback MUST restore process 100 BEFORE
+    // unlocking both 100 and 200 (MockCudaCheckpointDriver enforces strict Locked|Restored check!).
+    {
+        let mut ctrl = MockSandboxProcessControl::new(8 * MIB, 3 * MIB);
+        ctrl.add_task(TaskInfo {
+            tid: 100,
+            tgid: 100,
+            is_leader: true,
+            open_device_fds: vec![fd1.guest_fd],
+        });
+        ctrl.add_task(TaskInfo {
+            tid: 200,
+            tgid: 200,
+            is_leader: true,
+            open_device_fds: vec![fd2.guest_fd],
+        });
+        ctrl.add_task(TaskInfo {
+            tid: 300,
+            tgid: 300,
+            is_leader: true,
+            open_device_fds: vec![],
+        });
+        let mut driver = MockCudaCheckpointDriver::new(true);
+        driver.register_process(100, src_gpu.uuid, vec![0xAA; (2 * MIB) as usize], Some(199));
+        driver.register_process(200, src_gpu.uuid, vec![0xBB; (2 * MIB) as usize], Some(299));
+        driver.inject_fault_during_checkpoint = Some(DeviceMappingFault {
+            tgid: 200,
+            tid: 299,
+            fault_addr: 0x7F00_AAAA,
+        });
+
+        let orch = GpuSnapshotOrchestrator::new(SnapshotConfig::default());
+        let err = orch
+            .take_snapshot(
+                &proxy,
+                &PinnedExtentTracker::new(),
+                &InMemoryExtentBacking::new(),
+                &mut ctrl,
+                &mut driver,
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(
+            err,
+            SnapshotError::RestoreThreadFaulted {
+                tgid: 200,
+                tid: 299,
+                fault_addr: 0x7F00_AAAA,
+            }
+        );
+        // BOTH processes cleanly restored & unlocked back to Running; zero leaked RAM/headroom!
+        assert_eq!(
+            driver.process_state(100),
+            Some(MockCudaProcessState::Running)
+        );
+        assert_eq!(
+            driver.process_state(200),
+            Some(MockCudaProcessState::Running)
+        );
+        assert_eq!(ctrl.memory_usage_bytes(), 3 * MIB);
+        assert_eq!(ctrl.memory_headroom_bytes(), 0);
+        assert!(!ctrl.is_process_paused(300));
+        assert_eq!(proxy.gate().state(), GateState::Open);
+    }
+
+    // Part B: Multi-process restore abort (process 100 succeeds and frees 2 MiB, then process 200
+    // trips restore-thread watchdog) -> frees ONLY remaining 2 MiB with ZERO double-free!
+    // Also exercises cloning a spilled snapshot onto a tight-RAM target (inherits spill_window!).
+    {
+        let mut ctrl = MockSandboxProcessControl::new(4 * MIB, 3 * MIB);
+        ctrl.set_spill_window(Some(MIB));
+        ctrl.add_task(TaskInfo {
+            tid: 100,
+            tgid: 100,
+            is_leader: true,
+            open_device_fds: vec![fd1.guest_fd],
+        });
+        ctrl.add_task(TaskInfo {
+            tid: 200,
+            tgid: 200,
+            is_leader: true,
+            open_device_fds: vec![fd2.guest_fd],
+        });
+        let mut driver = MockCudaCheckpointDriver::new(true);
+        driver.register_process(100, src_gpu.uuid, vec![0xAA; (2 * MIB) as usize], Some(199));
+        driver.register_process(200, src_gpu.uuid, vec![0xBB; (2 * MIB) as usize], Some(299));
+
+        let orch = GpuSnapshotOrchestrator::new(SnapshotConfig::default());
+        let (image, _) = orch
+            .live_snapshot_and_resume(
+                &proxy,
+                &PinnedExtentTracker::new(),
+                &InMemoryExtentBacking::new(),
+                &mut ctrl,
+                &mut driver,
+                None,
+            )
+            .unwrap();
+        assert_eq!(image.state.spill_window_bytes, Some(MIB));
+        assert_eq!(image.state.headroom_bytes, MIB);
+        assert_eq!(image.state.spilled_bytes, 3 * MIB);
+
+        // Clone onto a tight 4 MiB RAM target (3 MiB base usage) WITHOUT manually setting spill window:
+        // restore_from_snapshot MUST inherit spill_window_bytes = Some(1 MiB) so it doesn't OOM!
+        let target_gpu = h100_gpu(2, 0x300, 0x99);
+        let target_proxy = NvidiaProxy::new(
+            MockNvidiaBroker::new(vec![target_gpu.clone()]),
+            vec![target_gpu.clone()],
+            CapabilityMask::DEFAULT_COMPUTE,
+        );
+        let mut target_ctrl = MockSandboxProcessControl::new(4 * MIB, 3 * MIB);
+        let mut target_driver = MockCudaCheckpointDriver::new(true);
+        orch.restore_from_snapshot(
+            &image,
+            &target_proxy,
+            &mut target_ctrl,
+            &mut target_driver,
+            None,
+        )
+        .unwrap();
+        assert_eq!(target_ctrl.memory_usage_bytes(), 3 * MIB);
+        assert_eq!(target_ctrl.spilled_bytes(), 0);
+        assert_eq!(target_ctrl.memory_headroom_bytes(), 0);
+        assert_eq!(target_driver.process_gpu_uuid(100), Some(target_gpu.uuid));
+        assert_eq!(target_driver.process_gpu_uuid(200), Some(target_gpu.uuid));
+
+        // Now test multi-process watchdog abort on process 200 (after process 100 already freed 2 MiB):
+        // base_usage = 3 MiB MUST stay exact (zero underflow/double-free)!
+        let mut abort_ctrl = MockSandboxProcessControl::new(10 * MIB, 3 * MIB);
+        let mut abort_driver = MockCudaCheckpointDriver::new(true);
+        abort_driver.inject_fault_during_restore = Some(DeviceMappingFault {
+            tgid: 200,
+            tid: 299,
+            fault_addr: 0x7F00_BBBB,
+        });
+        let err = orch
+            .restore_from_snapshot(
+                &image,
+                &target_proxy,
+                &mut abort_ctrl,
+                &mut abort_driver,
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(
+            err,
+            SnapshotError::RestoreThreadFaulted {
+                tgid: 200,
+                tid: 299,
+                fault_addr: 0x7F00_BBBB,
+            }
+        );
+        assert_eq!(abort_ctrl.memory_usage_bytes(), 3 * MIB);
+        assert_eq!(abort_ctrl.spilled_bytes(), 0);
+        assert_eq!(abort_ctrl.memory_headroom_bytes(), 0);
+        assert_eq!(target_proxy.gate().state(), GateState::Open);
+    }
+}
+
+struct FailingRemoveStore {
+    inner: MemoryCleanMarkStore,
+    fail_remove: bool,
+}
+
+impl CleanMarkStore for FailingRemoveStore {
+    fn verify_clean_mark(&self, slot: &GpuSlotKey, boot_id: &str) -> Option<u64> {
+        self.inner.verify_clean_mark(slot, boot_id)
+    }
+
+    fn write_clean_mark(
+        &mut self,
+        slot: &GpuSlotKey,
+        boot_id: &str,
+        generation: u64,
+    ) -> Result<(), CleanMarkStoreError> {
+        self.inner.write_clean_mark(slot, boot_id, generation)
+    }
+
+    fn remove_clean_mark(&mut self, slot: &GpuSlotKey) -> Result<(), CleanMarkStoreError> {
+        if self.fail_remove {
+            return Err(CleanMarkStoreError::new("simulated disk EIO"));
+        }
+        self.inner.remove_clean_mark(slot)
+    }
+}
+
+#[test]
+fn scrub_health_report_quarantines_failed_canary_ecc_u64_max_gen_and_store_io_errors() {
+    let tmp = UniqueTempDir::new("gpu-scrub-regressions");
+    let slot = GpuSlotKey::whole_gpu(0, GpuUuid([0x55; 16]));
+    let boot = "boot-regress";
+
+    // 1. On-disk clean mark with generation == u64::MAX is rejected cleanly (starts Dirty, no overflow!).
+    let mark_path = tmp.path.join(slot.stable_filename());
+    fs::write(
+        &mark_path,
+        format!(
+            "rvisor-gpu-clean-mark-v1\nboot_id={boot}\ngeneration={}\n",
+            u64::MAX
+        ),
+    )
+    .unwrap();
+    let store = FileCleanMarkStore::new(&tmp.path).unwrap();
+    let mut mgr = GpuScrubManager::new([slot], boot, store);
+    assert!(mgr.state(&slot).unwrap().is_dirty());
+
+    // 2. HealthReport with canary_passed = false quarantines slot to Faulted!
+    mgr.begin_scrub(&slot).unwrap();
+    mgr.finish_scrub(&slot, Ok(Default::default())).unwrap();
+    let st = mgr
+        .finish_health_check(
+            &slot,
+            Ok(HealthReport {
+                canary_passed: false,
+                uncorrectable_ecc_errors: 0,
+            }),
+        )
+        .unwrap();
+    assert!(st.is_faulted());
+
+    // 3. HealthReport with uncorrectable_ecc_errors > 0 quarantines slot to Faulted!
+    mgr.reclaim_faulted_for_rescrub(&slot).unwrap();
+    mgr.begin_scrub(&slot).unwrap();
+    mgr.finish_scrub(&slot, Ok(Default::default())).unwrap();
+    let st = mgr
+        .finish_health_check(
+            &slot,
+            Ok(HealthReport {
+                canary_passed: true,
+                uncorrectable_ecc_errors: 2,
+            }),
+        )
+        .unwrap();
+    assert!(st.is_faulted());
+
+    // 4. Store I/O error on remove_clean_mark MUST NOT block fail-safe Dirty / Faulted transitions!
+    let mut fail_store = FailingRemoveStore {
+        inner: MemoryCleanMarkStore::new(),
+        fail_remove: false,
+    };
+    fail_store.write_clean_mark(&slot, boot, 1).unwrap();
+    let mut fail_mgr = GpuScrubManager::new([slot], boot, fail_store);
+    fail_mgr.assign(&slot, JobId::new(1, 99)).unwrap();
+
+    // Simulate disk EIO when releasing a killed workload -> slot MUST still become Dirty!
+    let mut st_inner = fail_mgr.into_store();
+    st_inner.fail_remove = true;
+    // Re-create assigned state via clean mark -> assign (with remove ok) -> then enable EIO:
+    st_inner.fail_remove = false;
+    st_inner.write_clean_mark(&slot, boot, 2).unwrap();
+    let mut mgr_io = GpuScrubManager::new([slot], boot, st_inner);
+    mgr_io.assign(&slot, JobId::new(1, 100)).unwrap();
+
+    // Flip EIO flag on a new store-failing test for health check too.
+    let mut store2 = FailingRemoveStore {
+        inner: MemoryCleanMarkStore::new(),
+        fail_remove: false,
+    };
+    store2.write_clean_mark(&slot, boot, 3).unwrap();
+    // Test fail-safe Faulted transition even when remove_clean_mark fails!
+    let mut mgr_hc = GpuScrubManager::new([slot], boot, store2);
+    mgr_hc.assign(&slot, JobId::new(1, 101)).unwrap();
+    mgr_hc.release_on_kill(&slot, JobId::new(1, 101)).unwrap();
+    mgr_hc.begin_scrub(&slot).unwrap();
+    mgr_hc.finish_scrub(&slot, Ok(Default::default())).unwrap();
+    let mut s_fault = mgr_hc.into_store();
+    s_fault.fail_remove = true;
+    // Put a fresh manager in HealthChecking via FailingRemoveStore that fails ONLY on remove
+    // after begin_scrub:
+    struct FailSecondRemoveStore {
+        removes_seen: usize,
+    }
+    impl CleanMarkStore for FailSecondRemoveStore {
+        fn verify_clean_mark(&self, _slot: &GpuSlotKey, _boot_id: &str) -> Option<u64> {
+            None
+        }
+        fn write_clean_mark(
+            &mut self,
+            _slot: &GpuSlotKey,
+            _boot_id: &str,
+            _generation: u64,
+        ) -> Result<(), CleanMarkStoreError> {
+            Ok(())
+        }
+        fn remove_clean_mark(&mut self, _slot: &GpuSlotKey) -> Result<(), CleanMarkStoreError> {
+            self.removes_seen += 1;
+            if self.removes_seen >= 2 {
+                return Err(CleanMarkStoreError::new(
+                    "simulated disk EIO on fault cleanup",
+                ));
+            }
+            Ok(())
+        }
+    }
+    let mut mgr_eio = GpuScrubManager::new([slot], boot, FailSecondRemoveStore { removes_seen: 0 });
+    mgr_eio.begin_scrub(&slot).unwrap(); // 1st remove ok
+    mgr_eio.finish_scrub(&slot, Ok(Default::default())).unwrap();
+    // 2nd remove returns EIO during failed health check -> error propagated AND slot IS Faulted!
+    assert!(matches!(
+        mgr_eio.finish_health_check(&slot, Err(HealthError::new("Xid 48"))),
+        Err(ScrubManagerError::Store(_))
+    ));
+    assert!(
+        mgr_eio.state(&slot).unwrap().is_faulted(),
+        "slot MUST be quarantined as Faulted even when store remove fails"
+    );
+
+    // Same fail-safe guarantee on release_on_kill when remove_clean_mark returns EIO!
+    struct FailReleaseRemoveStore {
+        removes_seen: usize,
+    }
+    impl CleanMarkStore for FailReleaseRemoveStore {
+        fn verify_clean_mark(&self, _slot: &GpuSlotKey, _boot_id: &str) -> Option<u64> {
+            Some(5)
+        }
+        fn write_clean_mark(
+            &mut self,
+            _slot: &GpuSlotKey,
+            _boot_id: &str,
+            _generation: u64,
+        ) -> Result<(), CleanMarkStoreError> {
+            Ok(())
+        }
+        fn remove_clean_mark(&mut self, _slot: &GpuSlotKey) -> Result<(), CleanMarkStoreError> {
+            self.removes_seen += 1;
+            if self.removes_seen >= 2 {
+                return Err(CleanMarkStoreError::new("simulated disk EIO on release"));
+            }
+            Ok(())
+        }
+    }
+    let mut mgr_rel_eio =
+        GpuScrubManager::new([slot], boot, FailReleaseRemoveStore { removes_seen: 0 });
+    mgr_rel_eio.assign(&slot, JobId::new(1, 200)).unwrap(); // 1st remove ok
+    assert!(matches!(
+        mgr_rel_eio.release_on_kill(&slot, JobId::new(1, 200)),
+        Err(ScrubManagerError::Store(_))
+    ));
+    assert!(
+        mgr_rel_eio.state(&slot).unwrap().is_dirty(),
+        "slot MUST transition to Dirty even when store remove fails"
+    );
 }

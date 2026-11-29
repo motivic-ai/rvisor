@@ -1,4 +1,4 @@
-//! GPU & MIG-slice scrub and health-check lifecycle state machine (D6).
+//! GPU & MIG-slice scrub and health-check lifecycle state machine.
 //!
 //! Ensures freed GPUs and MIG slices cannot leak residual tenant memory or pass
 //! a faulted card to the next tenant:
@@ -337,7 +337,7 @@ impl CleanMarkStore for FileCleanMarkStore {
         }
         let gen_str = lines.next()?.strip_prefix("generation=")?;
         let generation = gen_str.parse::<u64>().ok()?;
-        if lines.next().is_some() {
+        if generation == u64::MAX || lines.next().is_some() {
             return None;
         }
         Some(generation)
@@ -362,12 +362,22 @@ impl CleanMarkStore for FileCleanMarkStore {
         let mut file = File::create(&tmp_path).map_err(|e| {
             CleanMarkStoreError::new(format!("create {} failed: {e}", tmp_path.display()))
         })?;
-        file.write_all(payload.as_bytes()).map_err(|e| {
-            CleanMarkStoreError::new(format!("write {} failed: {e}", tmp_path.display()))
-        })?;
-        file.sync_all().map_err(|e| {
-            CleanMarkStoreError::new(format!("sync {} failed: {e}", tmp_path.display()))
-        })?;
+        if let Err(e) = file.write_all(payload.as_bytes()) {
+            drop(file);
+            let _ = fs::remove_file(&tmp_path);
+            return Err(CleanMarkStoreError::new(format!(
+                "write {} failed: {e}",
+                tmp_path.display()
+            )));
+        }
+        if let Err(e) = file.sync_all() {
+            drop(file);
+            let _ = fs::remove_file(&tmp_path);
+            return Err(CleanMarkStoreError::new(format!(
+                "sync {} failed: {e}",
+                tmp_path.display()
+            )));
+        }
         drop(file);
 
         fs::rename(&tmp_path, &final_path).map_err(|e| {
@@ -410,7 +420,7 @@ impl CleanMarkStore for MemoryCleanMarkStore {
     fn verify_clean_mark(&self, slot: &GpuSlotKey, boot_id: &str) -> Option<u64> {
         self.marks
             .get(slot)
-            .and_then(|(b, g)| (b == boot_id).then_some(*g))
+            .and_then(|(b, g)| (b == boot_id && *g != u64::MAX).then_some(*g))
     }
 
     fn write_clean_mark(
@@ -458,11 +468,11 @@ impl<S: CleanMarkStore> GpuScrubManager<S> {
 
         for slot in inventory {
             let state = match store.verify_clean_mark(&slot, &boot_id) {
-                Some(generation) => {
+                Some(generation) if generation < u64::MAX => {
                     max_gen = max_gen.max(generation);
                     GpuLeaseState::Clean { generation }
                 }
-                None => GpuLeaseState::Dirty {
+                _ => GpuLeaseState::Dirty {
                     reason: DirtyReason::ColdStartNoCleanMark,
                 },
             };
@@ -473,7 +483,7 @@ impl<S: CleanMarkStore> GpuScrubManager<S> {
             boot_id,
             store,
             slots,
-            next_generation: max_gen + 1,
+            next_generation: max_gen.checked_add(1).unwrap_or(1),
         }
     }
 
@@ -591,8 +601,10 @@ impl<S: CleanMarkStore> GpuScrubManager<S> {
                 });
             }
         }
-        self.store.remove_clean_mark(slot)?;
+        // Fail-safe ordering: transition in-memory state to Dirty unconditionally
+        // BEFORE attempting store cleanup so I/O failures never leave the slot Assigned.
         self.slots.insert(*slot, GpuLeaseState::Dirty { reason });
+        self.store.remove_clean_mark(slot)?;
         Ok(())
     }
 
@@ -662,19 +674,38 @@ impl<S: CleanMarkStore> GpuScrubManager<S> {
         }
 
         match outcome {
-            Ok(_) => {
+            Ok(report) if report.canary_passed && report.uncorrectable_ecc_errors == 0 => {
                 let generation = self.next_generation;
-                self.next_generation += 1;
+                let next_gen = self.next_generation.checked_add(1).ok_or_else(|| {
+                    CleanMarkStoreError::new("clean-mark generation counter exhausted")
+                })?;
                 self.store
                     .write_clean_mark(slot, &self.boot_id, generation)?;
+                self.next_generation = next_gen;
                 let state = GpuLeaseState::Clean { generation };
                 self.slots.insert(*slot, state.clone());
                 Ok(state)
             }
-            Err(err) => {
+            Ok(report) => {
+                let reason = if !report.canary_passed {
+                    "health check canary failed".to_owned()
+                } else {
+                    format!(
+                        "health check reported {} uncorrectable ECC error(s)",
+                        report.uncorrectable_ecc_errors
+                    )
+                };
+                // Fail-safe ordering: quarantine in memory FIRST before removing clean mark.
+                let state = GpuLeaseState::Faulted { reason };
+                self.slots.insert(*slot, state.clone());
                 self.store.remove_clean_mark(slot)?;
+                Ok(state)
+            }
+            Err(err) => {
+                // Fail-safe ordering: quarantine in memory FIRST before removing clean mark.
                 let state = GpuLeaseState::Faulted { reason: err.reason };
                 self.slots.insert(*slot, state.clone());
+                self.store.remove_clean_mark(slot)?;
                 Ok(state)
             }
         }
@@ -715,13 +746,14 @@ impl<S: CleanMarkStore> GpuScrubManager<S> {
                 attempted: "reclaim_faulted_for_rescrub",
             });
         }
-        self.store.remove_clean_mark(slot)?;
+        // Fail-safe ordering: update in-memory state before store cleanup.
         self.slots.insert(
             *slot,
             GpuLeaseState::Dirty {
                 reason: DirtyReason::RecoveredFromFault,
             },
         );
+        self.store.remove_clean_mark(slot)?;
         Ok(())
     }
 }

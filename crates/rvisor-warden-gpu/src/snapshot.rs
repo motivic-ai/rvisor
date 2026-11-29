@@ -1,4 +1,4 @@
-//! GPU snapshot, live resume, and clone/restore orchestrator (D8).
+//! GPU snapshot, live resume, and clone/restore orchestrator.
 //!
 //! Implements the safe seven-step GPU snapshot sequence:
 //! 1. **Complete CUDA process discovery**: scans ALL tasks' FD tables (not just
@@ -483,6 +483,9 @@ pub trait SandboxProcessControl {
     /// Optional bounded resident window for spilling checkpoint pages to disk.
     fn spill_window_bytes(&self) -> Option<u64>;
 
+    /// Configure the bounded resident spill window (inherited by clones before restore).
+    fn set_spill_window(&mut self, window_bytes: Option<u64>);
+
     /// Total checkpoint bytes currently spilled to disk outside resident RAM.
     fn spilled_bytes(&self) -> u64;
 
@@ -630,32 +633,78 @@ impl GpuSnapshotOrchestrator {
 
         let hardware = GpuHardwareSpec::from_assigned(proxy.assigned_gpus())?;
 
-        // Step 1: Complete CUDA process discovery across ALL tasks (leaders + non-leaders).
-        let all_tasks = process_ctrl.all_tasks();
-        let all_tgids: BTreeSet<u32> = all_tasks.iter().map(|t| t.tgid).collect();
-        let cuda_tgids = Self::discover_cuda_processes(proxy, process_ctrl);
-        let non_cuda_tgids: Vec<u32> = all_tgids.difference(&cuda_tgids).copied().collect();
-        let cuda_tgid_list: Vec<u32> = cuda_tgids.into_iter().collect();
+        // Steps 1–3: Discover ALL CUDA processes (leaders + non-leaders), lock all
+        // with gate OPEN, arm the gate, drain pre-arm state mutators, and re-verify
+        // no newly opened CUDA process escaped locking before auditing checkpointability.
+        let mut locked_tgids: Vec<u32> = Vec::new();
+        let mut locked_set: BTreeSet<u32> = BTreeSet::new();
+        let mut all_tgids: BTreeSet<u32>;
+        const MAX_DISCOVERY_PASSES: usize = 4;
+        let mut converged = false;
 
-        // Step 2: Two-phase Lock All with timeout while processes run and gate is OPEN!
-        let mut locked_tgids = Vec::with_capacity(cuda_tgid_list.len());
-        for &tgid in &cuda_tgid_list {
-            if proxy.passthrough().in_flight_tracker().is_fenced() {
-                unlock_all_reverse(driver, &locked_tgids);
-                return Err(SnapshotError::Fenced);
+        for _ in 0..MAX_DISCOVERY_PASSES {
+            let all_tasks = process_ctrl.all_tasks();
+            all_tgids = all_tasks.iter().map(|t| t.tgid).collect();
+            let discovered = Self::discover_cuda_processes(proxy, process_ctrl);
+            let newly_discovered: Vec<u32> = discovered.difference(&locked_set).copied().collect();
+
+            // Lock any newly discovered CUDA processes while the gate is OPEN so
+            // in-flight CUDA calls and callbacks drain cleanly.
+            for tgid in newly_discovered {
+                if proxy.passthrough().in_flight_tracker().is_fenced() {
+                    unlock_all_reverse(driver, &locked_tgids);
+                    return Err(SnapshotError::Fenced);
+                }
+                if let Err(err) = driver.lock_process(tgid, self.config.lock_timeout) {
+                    unlock_all_reverse(driver, &locked_tgids);
+                    return Err(SnapshotError::LockFailed(err));
+                }
+                locked_tgids.push(tgid);
+                locked_set.insert(tgid);
             }
-            if let Err(err) = driver.lock_process(tgid, self.config.lock_timeout) {
-                // Clean rollback: unlock every already-locked process; gate was NEVER armed.
+
+            // Arm the gate ONLY AFTER all currently discovered locks returned.
+            if let Err(err) = proxy.arm_gate_after_locks(true) {
                 unlock_all_reverse(driver, &locked_tgids);
-                return Err(SnapshotError::LockFailed(err));
+                return Err(SnapshotError::from(err));
             }
-            locked_tgids.push(tgid);
+
+            // Drain any pre-arm device opens / state-creating ioctls before checking convergence.
+            if let Err(err) = proxy
+                .gate()
+                .wait_active_mutators_drain(self.config.ioctl_drain_timeout)
+            {
+                unlock_all_reverse(driver, &locked_tgids);
+                proxy.open_gate();
+                return Err(SnapshotError::from(err));
+            }
+
+            // Re-scan after gate is armed and pre-arm mutators drained to guarantee
+            // no process opened a GPU descriptor during the lock window.
+            let post_arm_cuda = Self::discover_cuda_processes(proxy, process_ctrl);
+            if post_arm_cuda.is_subset(&locked_set) {
+                let _ = all_tgids;
+                converged = true;
+                break;
+            }
+            // Open gate before locking newly discovered processes so locks never deadlock.
+            proxy.open_gate();
         }
 
-        // Step 3: Arm proxy gate ONLY AFTER all locks returned, then check checkpointability.
-        proxy.arm_gate_after_locks(true)?;
+        if !converged {
+            unlock_all_reverse(driver, &locked_tgids);
+            proxy.open_gate();
+            return Err(SnapshotError::ProcessControl(
+                "CUDA process discovery did not converge before snapshot".into(),
+            ));
+        }
+
+        let all_tasks = process_ctrl.all_tasks();
+        let all_tgids: BTreeSet<u32> = all_tasks.iter().map(|t| t.tgid).collect();
+        let non_cuda_tgids: Vec<u32> = all_tgids.difference(&locked_set).copied().collect();
+
         if let Err(reasons) = proxy.check_checkpointable() {
-            // Demo 5 invariant: refuse BEFORE any checkpoint() call; sandbox stays healthy!
+            // Pre-checkpoint refusal BEFORE any checkpoint() call; sandbox stays healthy.
             unlock_all_reverse(driver, &locked_tgids);
             proxy.open_gate();
             return Err(SnapshotError::NotCheckpointable(reasons));
@@ -679,13 +728,18 @@ impl GpuSnapshotOrchestrator {
         let mut paused_non_cuda = Vec::with_capacity(non_cuda_tgids.len());
         for &tgid in &non_cuda_tgids {
             if let Err(err) = process_ctrl.pause_process(tgid) {
-                rollback_before_stw(
+                rollback_snapshot_state(
                     proxy,
                     driver,
                     process_ctrl,
+                    &hardware.gpu_uuids,
                     &locked_tgids,
+                    &[],
                     &paused_non_cuda,
                     0,
+                    custom_sink
+                        .as_deref()
+                        .map(|s| s as &(dyn CustomStorageSink + 's)),
                 );
                 return Err(err);
             }
@@ -700,13 +754,18 @@ impl GpuSnapshotOrchestrator {
                     restore_tids.insert(tgid, tid);
                 }
                 Err(err) => {
-                    rollback_before_stw(
+                    rollback_snapshot_state(
                         proxy,
                         driver,
                         process_ctrl,
+                        &hardware.gpu_uuids,
                         &locked_tgids,
+                        &[],
                         &paused_non_cuda,
                         0,
+                        custom_sink
+                            .as_deref()
+                            .map(|s| s as &(dyn CustomStorageSink + 's)),
                     );
                     return Err(SnapshotError::Driver(err));
                 }
@@ -720,26 +779,36 @@ impl GpuSnapshotOrchestrator {
 
         for &tgid in &locked_tgids {
             if proxy.passthrough().in_flight_tracker().is_fenced() {
-                rollback_before_stw(
+                rollback_snapshot_state(
                     proxy,
                     driver,
                     process_ctrl,
+                    &hardware.gpu_uuids,
                     &locked_tgids,
+                    &checkpointed,
                     &paused_non_cuda,
                     total_guest_ram_bytes,
+                    custom_sink
+                        .as_deref()
+                        .map(|s| s as &(dyn CustomStorageSink + 's)),
                 );
                 return Err(SnapshotError::Fenced);
             }
 
-            // Process any device-mapping faults before/during checkpoint with watchdog!
+            // Process any device-mapping faults before checkpoint with watchdog.
             if let Err(err) = handle_device_faults_with_watchdog(process_ctrl, &restore_tids) {
-                rollback_before_stw(
+                rollback_snapshot_state(
                     proxy,
                     driver,
                     process_ctrl,
+                    &hardware.gpu_uuids,
                     &locked_tgids,
+                    &checkpointed,
                     &paused_non_cuda,
                     total_guest_ram_bytes,
+                    custom_sink
+                        .as_deref()
+                        .map(|s| s as &(dyn CustomStorageSink + 's)),
                 );
                 return Err(err);
             }
@@ -752,32 +821,22 @@ impl GpuSnapshotOrchestrator {
             ) {
                 Ok(art) => art,
                 Err(err) => {
-                    rollback_before_stw(
+                    rollback_snapshot_state(
                         proxy,
                         driver,
                         process_ctrl,
+                        &hardware.gpu_uuids,
                         &locked_tgids,
+                        &checkpointed,
                         &paused_non_cuda,
                         total_guest_ram_bytes,
+                        custom_sink
+                            .as_deref()
+                            .map(|s| s as &(dyn CustomStorageSink + 's)),
                     );
                     return Err(SnapshotError::Driver(err));
                 }
             };
-
-            // Also check faults emitted during the checkpoint call itself!
-            if let Err(err) = handle_device_faults_with_watchdog(process_ctrl, &restore_tids) {
-                total_guest_ram_bytes =
-                    total_guest_ram_bytes.saturating_add(artifact.guest_ram_bytes);
-                rollback_before_stw(
-                    proxy,
-                    driver,
-                    process_ctrl,
-                    &locked_tgids,
-                    &paused_non_cuda,
-                    total_guest_ram_bytes,
-                );
-                return Err(err);
-            }
 
             total_guest_ram_bytes = total_guest_ram_bytes.saturating_add(artifact.guest_ram_bytes);
             all_custom_extents.extend(artifact.custom_extents.iter().copied());
@@ -786,34 +845,83 @@ impl GpuSnapshotOrchestrator {
                 restore_thread_tid: restore_tids.get(&tgid).copied().flatten(),
                 artifact,
             });
+
+            // Check faults emitted during the checkpoint call itself (after recording
+            // `checkpointed` so rollback restores this process before unlocking!).
+            if let Err(err) = handle_device_faults_with_watchdog(process_ctrl, &restore_tids) {
+                rollback_snapshot_state(
+                    proxy,
+                    driver,
+                    process_ctrl,
+                    &hardware.gpu_uuids,
+                    &locked_tgids,
+                    &checkpointed,
+                    &paused_non_cuda,
+                    total_guest_ram_bytes,
+                    custom_sink
+                        .as_deref()
+                        .map(|s| s as &(dyn CustomStorageSink + 's)),
+                );
+                return Err(err);
+            }
         }
 
-        // Step 6: Drain in-flight host device ioctls (aborts immediately on lease fence!),
-        // stop the world, and copy driver-pinned guest extents.
+        // Step 6: Stop the world FIRST so no new ioctls or faults can start, THEN
+        // drain any remaining in-flight host ioctls (aborts immediately on lease fence),
+        // drain any final device-mapping faults, and copy driver-pinned guest extents.
+        if let Err(err) = process_ctrl.stop_the_world() {
+            rollback_snapshot_state(
+                proxy,
+                driver,
+                process_ctrl,
+                &hardware.gpu_uuids,
+                &locked_tgids,
+                &checkpointed,
+                &paused_non_cuda,
+                total_guest_ram_bytes,
+                custom_sink
+                    .as_deref()
+                    .map(|s| s as &(dyn CustomStorageSink + 's)),
+            );
+            return Err(err);
+        }
+
         if let Err(err) = proxy
             .passthrough()
             .in_flight_tracker()
             .wait_quiesced_drain(self.config.ioctl_drain_timeout)
         {
-            rollback_before_stw(
+            let _ = process_ctrl.resume_all();
+            rollback_snapshot_state(
                 proxy,
                 driver,
                 process_ctrl,
+                &hardware.gpu_uuids,
                 &locked_tgids,
+                &checkpointed,
                 &paused_non_cuda,
                 total_guest_ram_bytes,
+                custom_sink
+                    .as_deref()
+                    .map(|s| s as &(dyn CustomStorageSink + 's)),
             );
             return Err(SnapshotError::from(err));
         }
 
-        if let Err(err) = process_ctrl.stop_the_world() {
-            rollback_before_stw(
+        if let Err(err) = handle_device_faults_with_watchdog(process_ctrl, &restore_tids) {
+            let _ = process_ctrl.resume_all();
+            rollback_snapshot_state(
                 proxy,
                 driver,
                 process_ctrl,
+                &hardware.gpu_uuids,
                 &locked_tgids,
+                &checkpointed,
                 &paused_non_cuda,
                 total_guest_ram_bytes,
+                custom_sink
+                    .as_deref()
+                    .map(|s| s as &(dyn CustomStorageSink + 's)),
             );
             return Err(err);
         }
@@ -822,13 +930,18 @@ impl GpuSnapshotOrchestrator {
             Ok(records) => records,
             Err(err) => {
                 let _ = process_ctrl.resume_all();
-                rollback_before_stw(
+                rollback_snapshot_state(
                     proxy,
                     driver,
                     process_ctrl,
+                    &hardware.gpu_uuids,
                     &locked_tgids,
+                    &checkpointed,
                     &paused_non_cuda,
                     total_guest_ram_bytes,
+                    custom_sink
+                        .as_deref()
+                        .map(|s| s as &(dyn CustomStorageSink + 's)),
                 );
                 return Err(SnapshotError::Pinned(err));
             }
@@ -869,15 +982,7 @@ impl GpuSnapshotOrchestrator {
         custom_sink: Option<&(dyn CustomStorageSink + 's)>,
     ) -> Result<RestoreReport, SnapshotError> {
         let remapping = DeviceRemapping::identity(&image.hardware.gpu_uuids);
-        self.finish_restore(
-            image,
-            proxy,
-            process_ctrl,
-            driver,
-            custom_sink,
-            remapping,
-            false,
-        )
+        self.finish_restore(image, proxy, process_ctrl, driver, custom_sink, remapping)
     }
 
     /// Step 7b: Clone or restore a [`GpuSnapshotImage`] onto target GPU(s).
@@ -895,6 +1000,10 @@ impl GpuSnapshotOrchestrator {
         custom_sink: Option<&(dyn CustomStorageSink + 's)>,
     ) -> Result<RestoreReport, SnapshotError> {
         // Strict hardware + PCI ID + driver version check + UUID remapping.
+        if image.state.storage_mode == CheckpointStorageMode::CustomStorage && custom_sink.is_none()
+        {
+            return Err(SnapshotError::MissingCustomStorageSink);
+        }
         let remapping = DeviceRemapping::compute(&image.hardware, target_proxy.assigned_gpus())?;
 
         // Reconstruct RM object tree on target proxy from snapshot state.
@@ -907,12 +1016,16 @@ impl GpuSnapshotOrchestrator {
             target_proxy.arm_gate_after_locks(true)?;
         }
 
-        // Inherit table-persisted memory headroom BEFORE loading checkpoint guest RAM
-        // so the clone is NOT OOM-killed at its base limit (Hazard S:D6.3 / Demo 4)!
+        // Inherit spill window & table-persisted memory headroom BEFORE loading
+        // checkpoint guest RAM so clones never OOM at their base limit or spill window.
+        target_process_ctrl.set_spill_window(image.state.spill_window_bytes);
         target_process_ctrl.set_memory_headroom(image.state.headroom_bytes);
-        if image.state.guest_ram_checkpoint_bytes > 0 {
-            target_process_ctrl
-                .allocate_guest_anonymous_ram(image.state.guest_ram_checkpoint_bytes)?;
+        if image.state.guest_ram_checkpoint_bytes > 0
+            && let Err(err) = target_process_ctrl
+                .allocate_guest_anonymous_ram(image.state.guest_ram_checkpoint_bytes)
+        {
+            cleanup_restore_failure(target_proxy, target_process_ctrl, 0);
+            return Err(err);
         }
 
         // Inherit parked tasks from snapshot table state.
@@ -927,11 +1040,10 @@ impl GpuSnapshotOrchestrator {
             target_driver,
             custom_sink,
             remapping,
-            true,
         )
     }
 
-    /// Convenience helper running a complete live snapshot + source resume (Demo 4).
+    /// Convenience helper running a complete live snapshot + source resume.
     pub fn live_snapshot_and_resume<'s, B: BrokerTransport>(
         &self,
         proxy: &NvidiaProxy<B>,
@@ -965,61 +1077,70 @@ impl GpuSnapshotOrchestrator {
         driver: &mut dyn CudaCheckpointDriver,
         custom_sink: Option<&(dyn CustomStorageSink + 's)>,
         remapping: DeviceRemapping,
-        is_clone_or_restore: bool,
     ) -> Result<RestoreReport, SnapshotError> {
+        // Track exact remaining unfreed guest RAM so error paths never double-free
+        // across multiple processes and never leak on source-resume aborts.
+        let mut remaining_guest_ram = image.state.guest_ram_checkpoint_bytes;
+
         if image.state.storage_mode == CheckpointStorageMode::CustomStorage && custom_sink.is_none()
         {
+            cleanup_restore_failure(proxy, process_ctrl, remaining_guest_ram);
             return Err(SnapshotError::MissingCustomStorageSink);
         }
 
         let inherited_headroom = process_ctrl.memory_headroom_bytes();
         let mut restore_tids: BTreeMap<u32, Option<u32>> = BTreeMap::new();
         for proc_rec in &image.cuda_processes {
-            let tid = driver
-                .get_restore_thread_id(proc_rec.tgid)?
-                .or(proc_rec.restore_thread_tid);
+            let tid = match driver.get_restore_thread_id(proc_rec.tgid) {
+                Ok(t) => t.or(proc_rec.restore_thread_tid),
+                Err(err) => {
+                    cleanup_restore_failure(proxy, process_ctrl, remaining_guest_ram);
+                    return Err(SnapshotError::Driver(err));
+                }
+            };
             restore_tids.insert(proc_rec.tgid, tid);
         }
 
         let mut restored_tgids = Vec::with_capacity(image.cuda_processes.len());
         for proc_rec in &image.cuda_processes {
             if proxy.passthrough().in_flight_tracker().is_fenced() {
+                cleanup_restore_failure(proxy, process_ctrl, remaining_guest_ram);
                 return Err(SnapshotError::Fenced);
             }
 
             // Watchdog before restore (gVisor #17899).
             if let Err(err) = handle_device_faults_with_watchdog(process_ctrl, &restore_tids) {
-                if is_clone_or_restore {
-                    process_ctrl.free_guest_anonymous_ram(image.state.guest_ram_checkpoint_bytes);
-                }
-                process_ctrl.set_memory_headroom(0);
-                let _ = process_ctrl.unpark_all_tasks();
-                proxy.open_gate();
+                cleanup_restore_failure(proxy, process_ctrl, remaining_guest_ram);
                 return Err(err);
             }
 
-            driver.restore_process(
+            if let Err(err) = driver.restore_process(
                 proc_rec.tgid,
                 &proc_rec.artifact,
                 &remapping,
                 process_ctrl,
                 custom_sink,
-            )?;
+            ) {
+                cleanup_restore_failure(proxy, process_ctrl, remaining_guest_ram);
+                return Err(SnapshotError::Driver(err));
+            }
 
             // Watchdog after restore call.
             if let Err(err) = handle_device_faults_with_watchdog(process_ctrl, &restore_tids) {
-                if is_clone_or_restore {
-                    process_ctrl.free_guest_anonymous_ram(image.state.guest_ram_checkpoint_bytes);
-                }
-                process_ctrl.set_memory_headroom(0);
-                let _ = process_ctrl.unpark_all_tasks();
-                proxy.open_gate();
+                let _ = driver.unlock_process(proc_rec.tgid);
+                cleanup_restore_failure(proxy, process_ctrl, remaining_guest_ram);
                 return Err(err);
             }
 
-            driver.unlock_process(proc_rec.tgid)?;
+            if let Err(err) = driver.unlock_process(proc_rec.tgid) {
+                cleanup_restore_failure(proxy, process_ctrl, remaining_guest_ram);
+                return Err(SnapshotError::Driver(err));
+            }
+
             if proc_rec.artifact.guest_ram_bytes > 0 {
-                process_ctrl.free_guest_anonymous_ram(proc_rec.artifact.guest_ram_bytes);
+                let to_free = proc_rec.artifact.guest_ram_bytes.min(remaining_guest_ram);
+                process_ctrl.free_guest_anonymous_ram(to_free);
+                remaining_guest_ram = remaining_guest_ram.saturating_sub(to_free);
             }
             restored_tgids.push(proc_rec.tgid);
         }
@@ -1029,7 +1150,12 @@ impl GpuSnapshotOrchestrator {
         process_ctrl.set_memory_headroom(0);
         let unparked_tasks = process_ctrl.unpark_all_tasks();
         proxy.open_gate();
-        process_ctrl.resume_all()?;
+        if let Err(err) = process_ctrl.resume_all() {
+            if remaining_guest_ram > 0 {
+                process_ctrl.free_guest_anonymous_ram(remaining_guest_ram);
+            }
+            return Err(err);
+        }
 
         Ok(RestoreReport {
             remapping,
@@ -1042,20 +1168,51 @@ impl GpuSnapshotOrchestrator {
     }
 }
 
+fn cleanup_restore_failure<B: BrokerTransport>(
+    proxy: &NvidiaProxy<B>,
+    process_ctrl: &mut dyn SandboxProcessControl,
+    remaining_guest_ram: u64,
+) {
+    if remaining_guest_ram > 0 {
+        process_ctrl.free_guest_anonymous_ram(remaining_guest_ram);
+    }
+    process_ctrl.set_memory_headroom(0);
+    let _ = process_ctrl.unpark_all_tasks();
+    proxy.open_gate();
+}
+
 fn unlock_all_reverse(driver: &mut dyn CudaCheckpointDriver, locked_tgids: &[u32]) {
     for &tgid in locked_tgids.iter().rev() {
         let _ = driver.unlock_process(tgid);
     }
 }
 
-fn rollback_before_stw<B: BrokerTransport>(
+#[allow(clippy::too_many_arguments)]
+fn rollback_snapshot_state<'s, B: BrokerTransport>(
     proxy: &NvidiaProxy<B>,
     driver: &mut dyn CudaCheckpointDriver,
     process_ctrl: &mut dyn SandboxProcessControl,
+    source_uuids: &[GpuUuid],
     locked_tgids: &[u32],
+    checkpointed: &[CheckpointedProcess],
     paused_non_cuda: &[u32],
     charged_guest_ram: u64,
+    custom_sink: Option<&(dyn CustomStorageSink + 's)>,
 ) {
+    // Restore already-checkpointed processes in place (identity UUID remap)
+    // BEFORE unlocking so no process is left in Checkpointed state on abort.
+    if !checkpointed.is_empty() {
+        let identity = DeviceRemapping::identity(source_uuids);
+        for rec in checkpointed.iter().rev() {
+            let _ = driver.restore_process(
+                rec.tgid,
+                &rec.artifact,
+                &identity,
+                process_ctrl,
+                custom_sink,
+            );
+        }
+    }
     unlock_all_reverse(driver, locked_tgids);
     if charged_guest_ram > 0 {
         process_ctrl.free_guest_anonymous_ram(charged_guest_ram);
@@ -1065,9 +1222,7 @@ fn rollback_before_stw<B: BrokerTransport>(
     for &tgid in paused_non_cuda.iter().rev() {
         let _ = process_ctrl.resume_process(tgid);
     }
-    if !proxy.passthrough().in_flight_tracker().is_fenced() {
-        proxy.open_gate();
-    }
+    proxy.open_gate();
 }
 
 fn handle_device_faults_with_watchdog(
@@ -1194,13 +1349,17 @@ impl GpuSnapshotImage {
         }
 
         // Hardware spec.
+        const MAX_SNAPSHOT_RECORDS: usize = 1_000_000;
+        const GPU_EXTENT_REF_WIRE_LEN: usize = 33 + 24 + 16 + 4 + 8;
+
         let model_name = r.read_str()?;
         let pci_vendor_id = r.read_u16()?;
         let pci_device_id = r.read_u16()?;
         let driver_version = r.read_str()?;
         let slice_profile = r.read_opt_str()?;
-        let uuid_count = r.read_u32()? as usize;
-        let mut gpu_uuids = Vec::with_capacity(uuid_count);
+        let (uuid_count, uuid_cap) =
+            r.read_bounded_count(16, crate::nvidia::NV_MAX_DEVICES, "gpu_uuids")?;
+        let mut gpu_uuids = Vec::with_capacity(uuid_cap);
         for _ in 0..uuid_count {
             gpu_uuids.push(GpuUuid(r.read_fixed::<16>()?));
         }
@@ -1228,9 +1387,10 @@ impl GpuSnapshotImage {
                 )));
             }
         };
-        let gate_armed = r.read_u8()? != 0;
-        let parked_count = r.read_u32()? as usize;
-        let mut parked_tasks = Vec::with_capacity(parked_count);
+        let gate_armed = r.read_bool("gate_armed")?;
+        let (parked_count, parked_cap) =
+            r.read_bounded_count(4, MAX_SNAPSHOT_RECORDS, "parked_tasks")?;
+        let mut parked_tasks = Vec::with_capacity(parked_cap);
         for _ in 0..parked_count {
             parked_tasks.push(r.read_u32()?);
         }
@@ -1238,15 +1398,17 @@ impl GpuSnapshotImage {
         // Object tree.
         let total_device_vram_bytes = r.read_u64()?;
         let total_uvm_bytes = r.read_u64()?;
-        let entry_count = r.read_u32()? as usize;
-        let mut entries = Vec::with_capacity(entry_count);
+        let (entry_count, entry_cap) =
+            r.read_bounded_count(14, MAX_SNAPSHOT_RECORDS, "object_tree.entries")?;
+        let mut entries = Vec::with_capacity(entry_cap);
         for _ in 0..entry_count {
             let client = RmClientHandle(r.read_u32()?);
             let object = RmObjectHandle(r.read_u32()?);
             let parent = r.read_opt_u32()?.map(RmObjectHandle);
             let kind = decode_rm_kind(&mut r)?;
-            let dep_count = r.read_u32()? as usize;
-            let mut extra_deps = Vec::with_capacity(dep_count);
+            let (dep_count, dep_cap) =
+                r.read_bounded_count(8, MAX_SNAPSHOT_RECORDS, "object_tree.extra_deps")?;
+            let mut extra_deps = Vec::with_capacity(dep_cap);
             for _ in 0..dep_count {
                 extra_deps.push((RmClientHandle(r.read_u32()?), RmObjectHandle(r.read_u32()?)));
             }
@@ -1265,15 +1427,20 @@ impl GpuSnapshotImage {
         };
 
         // CUDA processes.
-        let proc_count = r.read_u32()? as usize;
-        let mut cuda_processes = Vec::with_capacity(proc_count);
+        let (proc_count, proc_cap) =
+            r.read_bounded_count(21, MAX_SNAPSHOT_RECORDS, "cuda_processes")?;
+        let mut cuda_processes = Vec::with_capacity(proc_cap);
         for _ in 0..proc_count {
             let tgid = r.read_u32()?;
             let restore_thread_tid = r.read_opt_u32()?;
             let opaque_driver_bytes = r.read_bytes()?;
             let guest_ram_bytes = r.read_u64()?;
-            let ext_count = r.read_u32()? as usize;
-            let mut custom_extents = Vec::with_capacity(ext_count);
+            let (ext_count, ext_cap) = r.read_bounded_count(
+                GPU_EXTENT_REF_WIRE_LEN,
+                MAX_SNAPSHOT_RECORDS,
+                "artifact.custom_extents",
+            )?;
+            let mut custom_extents = Vec::with_capacity(ext_cap);
             for _ in 0..ext_count {
                 custom_extents.push(decode_gpu_extent_ref(&mut r)?);
             }
@@ -1290,8 +1457,9 @@ impl GpuSnapshotImage {
         }
 
         // Pinned extents.
-        let pin_count = r.read_u32()? as usize;
-        let mut pinned_extents = Vec::with_capacity(pin_count);
+        let (pin_count, pin_cap) =
+            r.read_bounded_count(64, MAX_SNAPSHOT_RECORDS, "pinned_extents")?;
+        let mut pinned_extents = Vec::with_capacity(pin_cap);
         for _ in 0..pin_count {
             let pin_id = PinId(r.read_u64()?);
             let owner_fd = BrokerFdId(r.read_u32()?);
@@ -1303,6 +1471,15 @@ impl GpuSnapshotImage {
                 len: r.read_u64()?,
             };
             let bytes = r.read_bytes()?;
+            if guest_range.end().is_none()
+                || guest_range.len != extent.len
+                || extent.offset.checked_add(extent.len).is_none()
+                || extent.len != bytes.len() as u64
+            {
+                return Err(SnapshotError::CodecError(
+                    "malformed pinned_extent range or byte length mismatch".into(),
+                ));
+            }
             pinned_extents.push(PinnedSnapshotRecord {
                 pin_id,
                 owner_fd,
@@ -1314,8 +1491,12 @@ impl GpuSnapshotImage {
         }
 
         // Custom storage extents.
-        let custom_count = r.read_u32()? as usize;
-        let mut custom_storage_extents = Vec::with_capacity(custom_count);
+        let (custom_count, custom_cap) = r.read_bounded_count(
+            GPU_EXTENT_REF_WIRE_LEN,
+            MAX_SNAPSHOT_RECORDS,
+            "custom_storage_extents",
+        )?;
+        let mut custom_storage_extents = Vec::with_capacity(custom_cap);
         for _ in 0..custom_count {
             custom_storage_extents.push(decode_gpu_extent_ref(&mut r)?);
         }
@@ -1469,6 +1650,42 @@ impl<'a> ByteReader<'a> {
     fn read_fixed<const N: usize>(&mut self) -> Result<[u8; N], SnapshotError> {
         let s = self.read_slice(N)?;
         Ok(s.try_into().unwrap())
+    }
+
+    fn remaining(&self) -> usize {
+        self.buf.len().saturating_sub(self.pos)
+    }
+
+    fn read_bounded_count(
+        &mut self,
+        min_entry_bytes: usize,
+        max_count: usize,
+        field: &'static str,
+    ) -> Result<(usize, usize), SnapshotError> {
+        let count = self.read_u32()? as usize;
+        if count > max_count {
+            return Err(SnapshotError::CodecError(format!(
+                "{field} count {count} exceeds cap {max_count}"
+            )));
+        }
+        if let Some(max_possible) = self.remaining().checked_div(min_entry_bytes)
+            && count > max_possible
+        {
+            return Err(SnapshotError::CodecError(format!(
+                "{field} count {count} exceeds remaining payload capacity ({max_possible})"
+            )));
+        }
+        Ok((count, count.min(1024)))
+    }
+
+    fn read_bool(&mut self, field: &'static str) -> Result<bool, SnapshotError> {
+        match self.read_u8()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            v => Err(SnapshotError::CodecError(format!(
+                "invalid boolean byte {v} for {field}"
+            ))),
+        }
     }
 
     fn read_u8(&mut self) -> Result<u8, SnapshotError> {
@@ -1692,6 +1909,10 @@ impl SandboxProcessControl for MockSandboxProcessControl {
         self.spill_window_bytes
     }
 
+    fn set_spill_window(&mut self, window_bytes: Option<u64>) {
+        self.spill_window_bytes = window_bytes;
+    }
+
     fn spilled_bytes(&self) -> u64 {
         self.spilled_bytes
     }
@@ -1889,6 +2110,15 @@ impl CudaCheckpointDriver for MockCudaCheckpointDriver {
                     tgid,
                     reason: "unknown CUDA process".into(),
                 })?;
+        if !matches!(
+            proc_entry.state,
+            MockCudaProcessState::Locked | MockCudaProcessState::Restored
+        ) {
+            return Err(CudaDriverError::InvalidState {
+                tgid,
+                expected: "Locked or Restored",
+            });
+        }
         proc_entry.state = MockCudaProcessState::Running;
         Ok(())
     }

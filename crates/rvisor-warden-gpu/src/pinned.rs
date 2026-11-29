@@ -1,4 +1,4 @@
-//! Driver-pinned guest extent tracker (D2).
+//! Driver-pinned guest extent tracker.
 //!
 //! Passthrough device drivers perform DMA directly against pinned host pages,
 //! bypassing guest CPU page tables and dirty logs. This module enforces the
@@ -79,6 +79,13 @@ pub enum PinnedError {
         guest_range: GuestRange,
         extent_len: u64,
     },
+    /// Range overlaps an already-pinned range in the same address space.
+    OverlappingPin {
+        guest_range: GuestRange,
+        existing_pin: PinId,
+    },
+    /// Attempted to fork an address space onto itself.
+    InvalidForkSpaces(AddressSpaceId),
     /// Backing failed to break sharing before pinning.
     SharingNotBroken(ExtentRun),
     /// Fork produced a child extent that still aliases the parent's pinned extent.
@@ -108,6 +115,17 @@ impl fmt::Display for PinnedError {
                 "invalid pinned range [0x{:x}, +0x{:x}) with extent len 0x{extent_len:x}",
                 guest_range.start, guest_range.len
             ),
+            Self::OverlappingPin {
+                guest_range,
+                existing_pin,
+            } => write!(
+                f,
+                "pinned range [0x{:x}, +0x{:x}) overlaps existing pin {}",
+                guest_range.start, guest_range.len, existing_pin.0
+            ),
+            Self::InvalidForkSpaces(space) => {
+                write!(f, "cannot fork address space {} onto itself", space.0)
+            }
             Self::SharingNotBroken(ext) => {
                 write!(f, "extent {:?} remained shared after break_sharing", ext)
             }
@@ -174,6 +192,24 @@ pub struct PinnedExtentTracker {
     pins: BTreeMap<PinId, PinnedExtent>,
 }
 
+fn ranges_overlap(a: GuestRange, b: GuestRange) -> bool {
+    let (Some(a_end), Some(b_end)) = (a.end(), b.end()) else {
+        return false;
+    };
+    a.len > 0 && b.len > 0 && a.start < b_end && b.start < a_end
+}
+
+fn extents_overlap(a: ExtentRun, b: ExtentRun) -> bool {
+    if a.backing != b.backing || a.len == 0 || b.len == 0 {
+        return false;
+    }
+    let (Some(a_end), Some(b_end)) = (a.offset.checked_add(a.len), b.offset.checked_add(b.len))
+    else {
+        return true;
+    };
+    a.offset < b_end && b.offset < a_end
+}
+
 impl PinnedExtentTracker {
     pub fn new() -> Self {
         Self {
@@ -185,7 +221,8 @@ impl PinnedExtentTracker {
     /// Pin `guest_range` backed by `extent` on behalf of `owner_fd`.
     ///
     /// Breaks copy-on-write sharing BEFORE recording the pin so the driver
-    /// always receives exclusive host frames.
+    /// always receives exclusive host frames, and rejects overlapping pins in
+    /// the same address space.
     pub fn pin_range(
         &mut self,
         owner_fd: BrokerFdId,
@@ -199,10 +236,18 @@ impl PinnedExtentTracker {
             || guest_range.end().is_none()
             || !guest_range.is_page_aligned(PINNED_PAGE_SIZE)
             || extent.len != guest_range.len
+            || extent.offset.checked_add(extent.len).is_none()
         {
             return Err(PinnedError::InvalidRange {
                 guest_range,
                 extent_len: extent.len,
+            });
+        }
+
+        if let Some(existing) = self.pins_overlapping(address_space, guest_range).first() {
+            return Err(PinnedError::OverlappingPin {
+                guest_range,
+                existing_pin: existing.id,
             });
         }
 
@@ -212,6 +257,17 @@ impl PinnedExtentTracker {
         } else {
             extent
         };
+        if exclusive_extent.len != guest_range.len
+            || exclusive_extent
+                .offset
+                .checked_add(exclusive_extent.len)
+                .is_none()
+        {
+            return Err(PinnedError::InvalidRange {
+                guest_range,
+                extent_len: exclusive_extent.len,
+            });
+        }
         if backing.is_extent_shared(exclusive_extent) {
             return Err(PinnedError::SharingNotBroken(exclusive_extent));
         }
@@ -281,6 +337,10 @@ impl PinnedExtentTracker {
         child_space: AddressSpaceId,
         backing: &mut dyn ExtentMemoryOps,
     ) -> Result<Vec<ForkCopiedExtent>, PinnedError> {
+        if parent_space == child_space {
+            return Err(PinnedError::InvalidForkSpaces(parent_space));
+        }
+
         let parent_pins = self.pinned_ranges_for_space(parent_space);
         let mut copied = Vec::with_capacity(parent_pins.len());
 
@@ -294,8 +354,20 @@ impl PinnedExtentTracker {
             let child_extent =
                 backing.alloc_private_extent_copy(child_space, pin.guest_range, &buf)?;
 
-            // Verify parent's pinned extent was NOT made shared and child does not alias it.
-            if child_extent == pin.extent || backing.is_extent_shared(pin.extent) {
+            if child_extent.len != pin.guest_range.len
+                || child_extent.offset.checked_add(child_extent.len).is_none()
+            {
+                return Err(PinnedError::InvalidRange {
+                    guest_range: pin.guest_range,
+                    extent_len: child_extent.len,
+                });
+            }
+
+            // Verify neither extent is shared and their backing byte intervals do not overlap.
+            if extents_overlap(child_extent, pin.extent)
+                || backing.is_extent_shared(pin.extent)
+                || backing.is_extent_shared(child_extent)
+            {
                 return Err(PinnedError::ForkAliasedPinnedExtent {
                     pin_id: pin.id,
                     parent_extent: pin.extent,
@@ -360,6 +432,15 @@ impl PinnedExtentTracker {
     /// Look up a single pin by ID.
     pub fn get(&self, id: PinId) -> Option<PinnedExtent> {
         self.pins.get(&id).copied()
+    }
+
+    /// List all pinned extents in `space` overlapping `range`.
+    pub fn pins_overlapping(&self, space: AddressSpaceId, range: GuestRange) -> Vec<PinnedExtent> {
+        self.pins
+            .values()
+            .filter(|p| p.address_space == space && ranges_overlap(p.guest_range, range))
+            .copied()
+            .collect()
     }
 
     /// Returns `true` if `addr` in `space` lies inside any pinned guest range.
@@ -437,7 +518,47 @@ impl InMemoryExtentBacking {
         run
     }
 
-    /// Simulate a host device DMA write directly to a backing extent, bypassing CPU page tables.
+    /// Allocate a sub-extent mapping `[sub_offset, sub_offset + guest_range.len)` of a backing buffer.
+    pub fn alloc_sub_extent(
+        &mut self,
+        space: AddressSpaceId,
+        guest_range: GuestRange,
+        backing_bytes: Vec<u8>,
+        sub_offset: u64,
+        shared: bool,
+    ) -> Result<ExtentRun, PinnedError> {
+        let end = sub_offset
+            .checked_add(guest_range.len)
+            .ok_or(PinnedError::InvalidRange {
+                guest_range,
+                extent_len: backing_bytes.len() as u64,
+            })?;
+        if end > backing_bytes.len() as u64 {
+            return Err(PinnedError::InvalidRange {
+                guest_range,
+                extent_len: backing_bytes.len() as u64,
+            });
+        }
+        let id = self.next_backing_id;
+        self.next_backing_id += 1;
+        let run = ExtentRun {
+            backing: rvisor_kernel_core::BackingId(id),
+            offset: sub_offset,
+            len: guest_range.len,
+        };
+        self.extents.insert(
+            id,
+            MockExtentData {
+                bytes: backing_bytes,
+                shared,
+            },
+        );
+        self.va_map.insert((space, guest_range.start), run);
+        Ok(run)
+    }
+
+    /// Simulate a host device DMA write directly to a backing extent at relative `offset`,
+    /// honoring `extent.offset..extent.offset + extent.len` and bypassing CPU page tables.
     pub fn simulate_dma_write(
         &mut self,
         extent: ExtentRun,
@@ -448,13 +569,26 @@ impl InMemoryExtentBacking {
             .extents
             .get_mut(&extent.backing.0)
             .ok_or_else(|| PinnedError::BackingError("unknown extent backing".into()))?;
-        let end = offset
+        let rel_end = offset
             .checked_add(data.len())
             .ok_or_else(|| PinnedError::BackingError("DMA write overflow".into()))?;
-        if end > entry.bytes.len() {
+        if (rel_end as u64) > extent.len {
+            return Err(PinnedError::BackingError(
+                "DMA write exceeds extent length".into(),
+            ));
+        }
+        let base = usize::try_from(extent.offset)
+            .map_err(|_| PinnedError::BackingError("extent offset overflow".into()))?;
+        let abs_start = base
+            .checked_add(offset)
+            .ok_or_else(|| PinnedError::BackingError("DMA start overflow".into()))?;
+        let abs_end = base
+            .checked_add(rel_end)
+            .ok_or_else(|| PinnedError::BackingError("DMA end overflow".into()))?;
+        if abs_end > entry.bytes.len() {
             return Err(PinnedError::BackingError("DMA write out of bounds".into()));
         }
-        entry.bytes[offset..end].copy_from_slice(data);
+        entry.bytes[abs_start..abs_end].copy_from_slice(data);
         Ok(())
     }
 
@@ -486,11 +620,13 @@ impl InMemoryExtentBacking {
         self.va_map.get(&(space, guest_start)).copied()
     }
 
-    /// Read the current raw bytes stored in `extent`.
+    /// Read the current raw bytes stored in the slice covered by `extent`.
     pub fn extent_bytes(&self, extent: ExtentRun) -> Option<&[u8]> {
-        self.extents
-            .get(&extent.backing.0)
-            .map(|e| e.bytes.as_slice())
+        let entry = self.extents.get(&extent.backing.0)?;
+        let start = usize::try_from(extent.offset).ok()?;
+        let len = usize::try_from(extent.len).ok()?;
+        let end = start.checked_add(len)?;
+        entry.bytes.get(start..end)
     }
 }
 
@@ -507,11 +643,25 @@ impl ExtentMemoryOps for InMemoryExtentBacking {
         guest_range: GuestRange,
         extent: ExtentRun,
     ) -> Result<ExtentRun, PinnedError> {
-        let orig = self
-            .extents
-            .get(&extent.backing.0)
-            .ok_or_else(|| PinnedError::BackingError("unknown extent backing".into()))?
-            .clone();
+        let slice = {
+            let orig = self
+                .extents
+                .get(&extent.backing.0)
+                .ok_or_else(|| PinnedError::BackingError("unknown extent backing".into()))?;
+            let start = usize::try_from(extent.offset)
+                .map_err(|_| PinnedError::BackingError("offset overflow".into()))?;
+            let len = usize::try_from(extent.len)
+                .map_err(|_| PinnedError::BackingError("length overflow".into()))?;
+            let end = start
+                .checked_add(len)
+                .ok_or_else(|| PinnedError::BackingError("extent range overflow".into()))?;
+            if end > orig.bytes.len() {
+                return Err(PinnedError::BackingError(
+                    "break_sharing extent out of bounds".into(),
+                ));
+            }
+            orig.bytes[start..end].to_vec()
+        };
         let new_id = self.next_backing_id;
         self.next_backing_id += 1;
         let new_run = ExtentRun {
@@ -522,7 +672,7 @@ impl ExtentMemoryOps for InMemoryExtentBacking {
         self.extents.insert(
             new_id,
             MockExtentData {
-                bytes: orig.bytes,
+                bytes: slice,
                 shared: false,
             },
         );

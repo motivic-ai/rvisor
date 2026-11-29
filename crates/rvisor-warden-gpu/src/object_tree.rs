@@ -1,4 +1,4 @@
-//! Arena-backed NVIDIA RM object dependency tree (D3).
+//! Arena-backed NVIDIA RM object dependency tree.
 //!
 //! Tracks NVIDIA Resource Manager clients (`RootClient`) and child objects
 //! using generational handles (`RmSlotHandle`) stored in a flat arena with zero
@@ -320,6 +320,8 @@ pub enum ObjectTreeError {
         object: RmObjectHandle,
     },
     InvalidRootKind,
+    /// Allocation would overflow 64-bit VRAM or UVM byte accounting.
+    AccountingOverflow,
 }
 
 impl fmt::Display for ObjectTreeError {
@@ -345,6 +347,9 @@ impl fmt::Display for ObjectTreeError {
             ),
             Self::InvalidRootKind => {
                 write!(f, "RootClient objects must be created via create_client")
+            }
+            Self::AccountingOverflow => {
+                write!(f, "GPU memory accounting overflow")
             }
         }
     }
@@ -541,6 +546,35 @@ impl RmObjectTree {
             .get(&(client, parent))
             .ok_or(ObjectTreeError::UnknownParent { client, parent })?;
 
+        // Validate VRAM & UVM accounting with checked arithmetic BEFORE inserting the slot.
+        let vram = kind.device_vram_bytes();
+        let uvm = kind.uvm_bytes();
+        let new_total_vram = self
+            .total_device_vram_bytes
+            .checked_add(vram)
+            .ok_or(ObjectTreeError::AccountingOverflow)?;
+        let new_client_vram = self
+            .client_vram
+            .get(&client)
+            .copied()
+            .unwrap_or(0)
+            .checked_add(vram)
+            .ok_or(ObjectTreeError::AccountingOverflow)?;
+        let new_total_uvm = self
+            .total_uvm_bytes
+            .checked_add(uvm)
+            .ok_or(ObjectTreeError::AccountingOverflow)?;
+        let new_client_uvm = self
+            .client_uvm
+            .get(&client)
+            .copied()
+            .unwrap_or(0)
+            .checked_add(uvm)
+            .ok_or(ObjectTreeError::AccountingOverflow)?;
+        new_total_vram
+            .checked_add(new_total_uvm)
+            .ok_or(ObjectTreeError::AccountingOverflow)?;
+
         let mut deps = BTreeSet::new();
         deps.insert(parent_handle);
 
@@ -560,19 +594,11 @@ impl RmObjectTree {
             parent_node.rdeps.insert(handle);
         }
 
-        // Update VRAM & UVM accounting.
-        let vram = kind.device_vram_bytes();
-        if vram > 0 {
-            self.total_device_vram_bytes = self.total_device_vram_bytes.saturating_add(vram);
-            let entry = self.client_vram.entry(client).or_insert(0);
-            *entry = entry.saturating_add(vram);
-        }
-        let uvm = kind.uvm_bytes();
-        if uvm > 0 {
-            self.total_uvm_bytes = self.total_uvm_bytes.saturating_add(uvm);
-            let entry = self.client_uvm.entry(client).or_insert(0);
-            *entry = entry.saturating_add(uvm);
-        }
+        // Commit checked VRAM & UVM totals.
+        self.total_device_vram_bytes = new_total_vram;
+        self.client_vram.insert(client, new_client_vram);
+        self.total_uvm_bytes = new_total_uvm;
+        self.client_uvm.insert(client, new_client_uvm);
 
         Ok(handle)
     }

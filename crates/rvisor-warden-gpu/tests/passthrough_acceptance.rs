@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
-//! Acceptance tests for GPU passthrough framework (D1), driver-pinned extents (D2),
-//! RM object tree & NVIDIA virtualization (D3/D4/D7), and TOCTOU safety (Demo 1, 3, 9).
+//! Acceptance tests for the GPU passthrough framework, driver-pinned extents,
+//! RM object tree, NVIDIA & MIG virtualization, and TOCTOU safety.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -10,10 +10,11 @@ use std::time::{Duration, Instant};
 
 use rvisor_kernel_core::{BackingId, ExtentRun, GuestRange, Prot};
 use rvisor_warden_gpu::nvidia::{
-    GpuUuid, HostGpuConfig, IoctlCaller, MigSliceAssignment, MockNvidiaBroker,
-    NV_CLASS_COMPUTE_CONTEXT, NV_CLASS_DEVICE_MEMORY, NV_CLASS_GRAPHICS_CONTEXT,
+    GateState, GpuUuid, HostGpuConfig, IoctlCaller, MAX_GPU_ALLOC_BYTES, MigSliceAssignment,
+    MockNvidiaBroker, NV_CLASS_COMPUTE_CONTEXT, NV_CLASS_DEVICE_MEMORY, NV_CLASS_GRAPHICS_CONTEXT,
     NV_CLASS_MIG_PARTITION_REF, NV_CLASS_VIDEO_CONTEXT, NV_CTRL_CMD_CHECKPOINT_SAVE,
-    NV_ESC_ATTACH_GPUS_TO_FD, NV_ESC_CARD_INFO, NV_ESC_RM_ALLOC, NV_ESC_RM_CONTROL, NV_MAX_DEVICES,
+    NV_ESC_ATTACH_GPUS_TO_FD, NV_ESC_CARD_INFO, NV_ESC_REGISTER_FD, NV_ESC_RM_ALLOC,
+    NV_ESC_RM_ALLOC_MEMORY, NV_ESC_RM_CONTROL, NV_ESC_RM_DUP_OBJECT, NV_MAX_DEVICES,
     NV0000_CTRL_CMD_GPU_GET_ATTACHED_IDS, NV0000_CTRL_CMD_GPU_GET_ID_INFO_V2,
     NV0000_CTRL_CMD_GPU_GET_PROBED_IDS, NV0000_CTRL_CMD_GPU_GET_UUID_FROM_GPU_ID,
     NV0000_CTRL_CMD_NVD_GET_DUMP, NV0000_CTRL_GPU_INVALID_ID, NV01_DEVICE_0, NV01_ROOT_CLIENT,
@@ -24,12 +25,13 @@ use rvisor_warden_gpu::nvidia::{
     UvmInitializeParams, UvmManagedAllocParams, VIRTUAL_GPU_ID_BASE,
 };
 use rvisor_warden_gpu::object_tree::{
-    DeferredCleanup, NonCheckpointableReason, RmClientHandle, RmObjectHandle, RmObjectKind,
-    RmObjectTree,
+    DeferredCleanup, NonCheckpointableReason, ObjectTreeError, RmClientHandle, RmObjectHandle,
+    RmObjectKind, RmObjectTree,
 };
 use rvisor_warden_gpu::passthrough::{
     AtomicGuestMemory, BrokerFdId, BrokerRole, BrokerTransport, CapabilityMask, GuestMemory,
-    MAX_IOCTL_PARAM_BYTES, PassthroughDevice, PassthroughError, VirtualDeviceKind,
+    MAX_IOCTL_PARAM_BYTES, PassthroughDevice, PassthroughError, TransientMapId, TransientMapping,
+    VirtualDeviceKind,
 };
 use rvisor_warden_gpu::pinned::{
     AddressSpaceId, ExtentMemoryOps, InMemoryExtentBacking, PinId, PinnedError, PinnedExtentTracker,
@@ -72,7 +74,7 @@ fn encode_rm_control(cmd: u32, payload: &[u8]) -> Vec<u8> {
 }
 
 #[test]
-fn demo1_gpu_enumeration_and_strict_zero_based_renumbering() {
+fn gpu_enumeration_and_strict_zero_based_renumbering() {
     // Host has 4 physical GPUs (minors 0..=3).
     let host_gpus = vec![
         make_host_gpu(0, 0x0000_0100, 0x10),
@@ -286,7 +288,7 @@ fn demo1_gpu_enumeration_and_strict_zero_based_renumbering() {
 }
 
 #[test]
-fn demo3_two_tenants_on_two_mig_slices_stay_strictly_isolated() {
+fn two_tenants_on_two_mig_slices_stay_strictly_isolated() {
     let slice_a = MigSliceAssignment {
         gi_id: 1,
         ci_id: 0,
@@ -469,7 +471,7 @@ fn demo3_two_tenants_on_two_mig_slices_stay_strictly_isolated() {
 }
 
 #[test]
-fn demo9_toctou_immunity_under_concurrent_hostile_mutator_assault() {
+fn toctou_immunity_under_concurrent_hostile_mutator_assault() {
     // Host has 2 GPUs; sandbox is assigned ONLY host GPU 1 (host_gpu_id = 0x2222).
     let unassigned = make_host_gpu(0, 0x1111, 0x01);
     let assigned = make_host_gpu(1, 0x2222, 0x02);
@@ -1005,8 +1007,8 @@ fn pinned_extents_fork_eager_copy_prevents_parent_cow_divergence_and_captures_dm
     assert!(!backing.is_extent_shared(pin.extent));
     assert!(!backing.is_extent_shared(copied[0].child_extent));
 
-    // 3. Hazard S:D13.3 proof: parent's next CPU write stays on the EXACT driver-pinned extent
-    //    (zero CoW relocation away from DMA pages!), while child's eager copy is untouched!
+    // 3. Parent's next CPU write stays on the EXACT driver-pinned extent
+    //    (zero CoW relocation away from DMA pages), while child's eager copy is untouched.
     let parent_written_extent = backing
         .simulate_guest_cpu_write(parent_as, range.start, 0, &[0x99, 0x88, 0x77, 0x66])
         .unwrap();
@@ -1055,7 +1057,7 @@ fn snapshot_gate_holds_guest_state_creation_while_helper_passes_through() {
     let ctl = proxy.open_ctl(0).unwrap();
     let mem = Arc::new(AtomicGuestMemory::new(0x70_0000, 4096));
 
-    // Hazard S:D6.2: gate MUST NOT arm before locks succeed.
+    // Gate MUST NOT arm before locks succeed.
     assert_eq!(
         proxy.arm_gate_after_locks(false),
         Err(NvidiaError::GateArmedBeforeLocks)
@@ -1244,4 +1246,631 @@ fn broker_standby_commit_rule_transient_mirror_raii_and_poll_latch() {
     dev.broker().inject_poll_event(pre_open_broker_fd, 0x0005);
     assert_eq!(dev.take_poll_latch(fd.guest_fd).unwrap(), 0x0005);
     assert_eq!(dev.take_poll_latch(fd.guest_fd).unwrap(), 0);
+}
+
+#[test]
+fn host_identifiers_never_leak_into_guest_memory_and_mig_rejects_physical_uuid() {
+    let mut mig_gpu = make_host_gpu(7, 0x0000_0777, 0x77);
+    let physical_uuid = mig_gpu.uuid;
+    let mig_uuid = GpuUuid([0xEE; 16]);
+    mig_gpu.mig_slice = Some(MigSliceAssignment {
+        gi_id: 2,
+        ci_id: 1,
+        gi_cap_minor: 11,
+        ci_cap_minor: 12,
+        slice_profile: "2g.20gb".into(),
+        mig_uuid,
+        memory_bytes: 20 * 1024 * 1024 * 1024,
+    });
+
+    let caps = CapabilityMask::DEFAULT_COMPUTE.union(CapabilityMask::MIG);
+    let proxy = NvidiaProxy::new(
+        MockNvidiaBroker::new(vec![mig_gpu.clone()]),
+        vec![mig_gpu],
+        caps,
+    );
+    let ctl = proxy.open_ctl(0).unwrap();
+    let gpu0 = proxy.open_gpu(0, 0).unwrap();
+    let uvm = proxy.open_uvm(0).unwrap();
+    let mem = AtomicGuestMemory::new(0x90_0000, 4096);
+
+    // 1. NV_ESC_ATTACH_GPUS_TO_FD is WRITE_ONLY: host GPU ID 0x777 MUST NOT overwrite guest memory.
+    mem.write_bytes(0x90_0000, &VIRTUAL_GPU_ID_BASE.to_le_bytes())
+        .unwrap();
+    proxy
+        .ioctl(
+            IoctlCaller::Guest,
+            gpu0.guest_fd,
+            NV_ESC_ATTACH_GPUS_TO_FD,
+            0x90_0000,
+            4,
+            &mem,
+        )
+        .unwrap();
+    let mut after_attach = [0u8; 4];
+    mem.read_bytes(0x90_0000, &mut after_attach).unwrap();
+    assert_eq!(u32::from_le_bytes(after_attach), VIRTUAL_GPU_ID_BASE);
+
+    // 2. NV_ESC_RM_ALLOC for NV01_DEVICE_0 translates arg0=0 -> host_minor=7 for driver,
+    //    then reverse-translates arg0 back to 0 so host_minor=7 NEVER leaks to guest!
+    let alloc_root = NvRmAllocParams {
+        h_root: 0x5000,
+        h_object_parent: 0x5000,
+        h_object_new: 0x5000,
+        h_class: NV01_ROOT_CLIENT,
+        ..Default::default()
+    };
+    mem.write_bytes(0x90_0100, &alloc_root.encode()).unwrap();
+    proxy
+        .ioctl(
+            IoctlCaller::Guest,
+            ctl.guest_fd,
+            NV_ESC_RM_ALLOC,
+            0x90_0100,
+            NvRmAllocParams::WIRE_LEN,
+            &mem,
+        )
+        .unwrap();
+
+    let alloc_dev = NvRmAllocParams {
+        h_root: 0x5000,
+        h_object_parent: 0x5000,
+        h_object_new: 0x5001,
+        h_class: NV01_DEVICE_0,
+        arg0: 0, // virtual GPU 0 (host_minor = 7)
+        ..Default::default()
+    };
+    mem.write_bytes(0x90_0100, &alloc_dev.encode()).unwrap();
+    proxy
+        .ioctl(
+            IoctlCaller::Guest,
+            ctl.guest_fd,
+            NV_ESC_RM_ALLOC,
+            0x90_0100,
+            NvRmAllocParams::WIRE_LEN,
+            &mem,
+        )
+        .unwrap();
+    let mut out_raw = [0u8; NvRmAllocParams::WIRE_LEN];
+    mem.read_bytes(0x90_0100, &mut out_raw).unwrap();
+    let out_dev = NvRmAllocParams::decode(&out_raw).unwrap();
+    assert_eq!(
+        out_dev.arg0, 0,
+        "host minor must not leak back into guest arg0"
+    );
+
+    // 3. Non-zero upper 32 bits on virtual GPU index or MIG GI/CI MUST fail (no u64->u32 truncation).
+    let truncated_mig = NvRmAllocParams {
+        h_root: 0x5000,
+        h_object_parent: 0x5000,
+        h_object_new: 0x5002,
+        h_class: NV_CLASS_MIG_PARTITION_REF,
+        arg0: (1u64 << 32) | 2, // upper 32 bits non-zero!
+        arg1: 1,
+        ..Default::default()
+    };
+    mem.write_bytes(0x90_0100, &truncated_mig.encode()).unwrap();
+    assert!(matches!(
+        proxy.ioctl(
+            IoctlCaller::Guest,
+            ctl.guest_fd,
+            NV_ESC_RM_ALLOC,
+            0x90_0100,
+            NvRmAllocParams::WIRE_LEN,
+            &mem,
+        ),
+        Err(PassthroughError::ValidationFailed(_))
+    ));
+
+    // 4. UVM_REGISTER_GPU on MIG tenant rejects physical host UUID (no probing oracle)
+    //    and accepts MIG UUID without copying physical UUID back to guest memory.
+    mem.write_bytes(0x90_0200, physical_uuid.as_bytes())
+        .unwrap();
+    assert!(matches!(
+        proxy.ioctl(
+            IoctlCaller::Guest,
+            uvm.guest_fd,
+            UVM_REGISTER_GPU,
+            0x90_0200,
+            16,
+            &mem,
+        ),
+        Err(PassthroughError::DeviceNotAssigned(_))
+    ));
+
+    mem.write_bytes(0x90_0200, mig_uuid.as_bytes()).unwrap();
+    proxy
+        .ioctl(
+            IoctlCaller::Guest,
+            uvm.guest_fd,
+            UVM_REGISTER_GPU,
+            0x90_0200,
+            16,
+            &mem,
+        )
+        .unwrap();
+    let mut after_uvm = [0u8; 16];
+    mem.read_bytes(0x90_0200, &mut after_uvm).unwrap();
+    assert_eq!(
+        GpuUuid(after_uvm),
+        mig_uuid,
+        "physical host UUID must never leak back into guest memory"
+    );
+}
+
+#[test]
+fn unimplemented_ioctls_device_kind_segregation_and_accounting_overflow_fail_closed() {
+    let gpu = make_host_gpu(0, 0x0100, 0x01);
+    let proxy = NvidiaProxy::new(
+        MockNvidiaBroker::new(vec![gpu.clone()]),
+        vec![gpu],
+        CapabilityMask::DEFAULT_COMPUTE,
+    );
+    let ctl = proxy.open_ctl(0).unwrap();
+    let uvm = proxy.open_uvm(0).unwrap();
+    let custom = proxy
+        .open_non_savable_device("/dev/nvidia-modeset", 99, 0)
+        .unwrap();
+    let mem = AtomicGuestMemory::new(0xA0_0000, 4096);
+
+    // 1. Unimplemented RM/FD ioctls fail closed with IoctlDenied.
+    for req in [
+        NV_ESC_REGISTER_FD,
+        NV_ESC_RM_ALLOC_MEMORY,
+        NV_ESC_RM_DUP_OBJECT,
+    ] {
+        assert!(matches!(
+            proxy.ioctl(IoctlCaller::Guest, ctl.guest_fd, req, 0xA0_0000, 32, &mem),
+            Err(PassthroughError::IoctlDenied { .. })
+        ));
+    }
+
+    // 2. Frontend ioctls rejected on UVM and Custom FDs; UVM ioctls rejected on frontend FDs.
+    let card_len = NV_MAX_DEVICES * NvCardInfoEntry::WIRE_LEN;
+    assert!(matches!(
+        proxy.ioctl(
+            IoctlCaller::Guest,
+            uvm.guest_fd,
+            NV_ESC_CARD_INFO,
+            0xA0_0000,
+            card_len,
+            &mem,
+        ),
+        Err(PassthroughError::ValidationFailed(_))
+    ));
+    assert!(matches!(
+        proxy.ioctl(
+            IoctlCaller::Guest,
+            custom.guest_fd,
+            NV_ESC_CARD_INFO,
+            0xA0_0000,
+            card_len,
+            &mem,
+        ),
+        Err(PassthroughError::ValidationFailed(_))
+    ));
+    assert!(matches!(
+        proxy.ioctl(
+            IoctlCaller::Guest,
+            ctl.guest_fd,
+            UVM_INITIALIZE,
+            0xA0_0000,
+            UvmInitializeParams::WIRE_LEN,
+            &mem,
+        ),
+        Err(PassthroughError::ValidationFailed(_))
+    ));
+
+    // 3. Duplicate RM handles and oversized allocations fail closed before broker dispatch.
+    let alloc_root = NvRmAllocParams {
+        h_root: 0x8000,
+        h_object_parent: 0x8000,
+        h_object_new: 0x8000,
+        h_class: NV01_ROOT_CLIENT,
+        ..Default::default()
+    };
+    mem.write_bytes(0xA0_0000, &alloc_root.encode()).unwrap();
+    proxy
+        .ioctl(
+            IoctlCaller::Guest,
+            ctl.guest_fd,
+            NV_ESC_RM_ALLOC,
+            0xA0_0000,
+            NvRmAllocParams::WIRE_LEN,
+            &mem,
+        )
+        .unwrap();
+    // Duplicate client rejected!
+    assert!(matches!(
+        proxy.ioctl(
+            IoctlCaller::Guest,
+            ctl.guest_fd,
+            NV_ESC_RM_ALLOC,
+            0xA0_0000,
+            NvRmAllocParams::WIRE_LEN,
+            &mem,
+        ),
+        Err(PassthroughError::ValidationFailed(_))
+    ));
+    // Oversized VRAM allocation exceeding MAX_GPU_ALLOC_BYTES rejected!
+    let huge_vram = NvRmAllocParams {
+        h_root: 0x8000,
+        h_object_parent: 0x8000,
+        h_object_new: 0x8001,
+        h_class: NV_CLASS_DEVICE_MEMORY,
+        arg0: MAX_GPU_ALLOC_BYTES + 1,
+        ..Default::default()
+    };
+    mem.write_bytes(0xA0_0000, &huge_vram.encode()).unwrap();
+    assert!(matches!(
+        proxy.ioctl(
+            IoctlCaller::Guest,
+            ctl.guest_fd,
+            NV_ESC_RM_ALLOC,
+            0xA0_0000,
+            NvRmAllocParams::WIRE_LEN,
+            &mem,
+        ),
+        Err(PassthroughError::ValidationFailed(_))
+    ));
+
+    // 4. Direct RmObjectTree checked arithmetic rejects u64 overflow cleanly with zero corruption.
+    let mut tree = RmObjectTree::new();
+    let c = RmClientHandle(1);
+    tree.create_client(c).unwrap();
+    tree.alloc_object(
+        c,
+        RmObjectHandle(1),
+        RmObjectHandle(2),
+        RmObjectKind::DeviceMemory {
+            bytes: u64::MAX - 100,
+        },
+    )
+    .unwrap();
+    let live_before = tree.live_count();
+    assert_eq!(
+        tree.alloc_object(
+            c,
+            RmObjectHandle(1),
+            RmObjectHandle(3),
+            RmObjectKind::DeviceMemory { bytes: 200 },
+        ),
+        Err(ObjectTreeError::AccountingOverflow)
+    );
+    assert_eq!(tree.live_count(), live_before);
+    assert_eq!(tree.total_device_vram_bytes(), u64::MAX - 100);
+}
+
+struct MaliciousResponseBroker {
+    corrupt_params_size: bool,
+    return_negative: bool,
+}
+
+impl BrokerTransport for MaliciousResponseBroker {
+    fn open_device(&self, _path: &str, _flags: u32) -> Result<BrokerFdId, PassthroughError> {
+        Ok(BrokerFdId(1))
+    }
+    fn close_fd(&self, _fd: BrokerFdId) -> Result<(), PassthroughError> {
+        Ok(())
+    }
+    fn ioctl(
+        &self,
+        _fd: BrokerFdId,
+        _request: u64,
+        _arena_offset: u64,
+        param_buf: &mut [u8],
+    ) -> Result<i32, PassthroughError> {
+        if self.return_negative {
+            // Mutate buffer with sentinel host secret; negative return MUST skip copy-out!
+            param_buf.fill(0xFE);
+            return Ok(-1);
+        }
+        if self.corrupt_params_size && param_buf.len() >= NvRmControlHeader::WIRE_LEN {
+            // Corrupt response header params_size to u32::MAX to test OOB guard in translate_out!
+            param_buf[16..20].copy_from_slice(&u32::MAX.to_le_bytes());
+        }
+        Ok(0)
+    }
+    fn import_fd(&self, _external_fd: u32) -> Result<BrokerFdId, PassthroughError> {
+        Ok(BrokerFdId(2))
+    }
+    fn export_fd(&self, _fd: BrokerFdId) -> Result<u32, PassthroughError> {
+        Ok(2)
+    }
+    fn map_transient(
+        &self,
+        extent: ExtentRun,
+        _prot: Prot,
+    ) -> Result<TransientMapping, PassthroughError> {
+        Ok(TransientMapping {
+            id: TransientMapId(1),
+            broker_va: 0x1000,
+            len: extent.len,
+        })
+    }
+    fn unmap_transient(&self, _id: TransientMapId) -> Result<(), PassthroughError> {
+        Ok(())
+    }
+    fn arm_poll(&self, _fd: BrokerFdId, _events: u32) -> Result<(), PassthroughError> {
+        Ok(())
+    }
+    fn take_poll_latch(&self, _fd: BrokerFdId) -> Result<u32, PassthroughError> {
+        Ok(0)
+    }
+    fn arena_base(&self) -> u64 {
+        0x7F00_0000_0000
+    }
+    fn arena_capacity(&self) -> usize {
+        4 * 1024 * 1024
+    }
+}
+
+#[test]
+fn malformed_broker_response_negative_ret_and_gpu_count_caps_never_panic_or_leak() {
+    let gpu = make_host_gpu(0, 0x100, 0x01);
+    let mem = AtomicGuestMemory::new(0xB0_0000, 4096);
+
+    // 1. Corrupted response params_size returns ValidationFailed instead of slicing OOB.
+    let bad_proxy = NvidiaProxy::new(
+        MaliciousResponseBroker {
+            corrupt_params_size: true,
+            return_negative: false,
+        },
+        vec![gpu.clone()],
+        CapabilityMask::DEFAULT_COMPUTE,
+    );
+    let ctl = bad_proxy.open_ctl(0).unwrap();
+    let mut payload = [0u8; Nv0000GpuIdInfoV2::WIRE_LEN];
+    Nv0000GpuIdInfoV2 {
+        gpu_id: VIRTUAL_GPU_ID_BASE,
+        ..Default::default()
+    }
+    .encode(&mut payload);
+    let req = encode_rm_control(NV0000_CTRL_CMD_GPU_GET_ID_INFO_V2, &payload);
+    mem.write_bytes(0xB0_0000, &req).unwrap();
+    assert!(matches!(
+        bad_proxy.ioctl(
+            IoctlCaller::Guest,
+            ctl.guest_fd,
+            NV_ESC_RM_CONTROL,
+            0xB0_0000,
+            req.len(),
+            &mem,
+        ),
+        Err(PassthroughError::ValidationFailed(_))
+    ));
+
+    // 2. Negative ioctl return skips copy-out so untranslated host buffer does not overwrite guest!
+    let neg_proxy = NvidiaProxy::new(
+        MaliciousResponseBroker {
+            corrupt_params_size: false,
+            return_negative: true,
+        },
+        vec![gpu],
+        CapabilityMask::DEFAULT_COMPUTE,
+    );
+    let neg_ctl = neg_proxy.open_ctl(0).unwrap();
+    mem.write_bytes(0xB0_0100, &req).unwrap();
+    let ret = neg_proxy
+        .ioctl(
+            IoctlCaller::Guest,
+            neg_ctl.guest_fd,
+            NV_ESC_RM_CONTROL,
+            0xB0_0100,
+            req.len(),
+            &mem,
+        )
+        .unwrap();
+    assert_eq!(ret, -1);
+    let mut guest_after = vec![0u8; req.len()];
+    mem.read_bytes(0xB0_0100, &mut guest_after).unwrap();
+    assert_eq!(
+        guest_after, req,
+        "negative ioctl return must NOT copy mutated private buffer back to guest"
+    );
+
+    // 3. > NV_MAX_DEVICES GPUs and > MAX_ENTRIES MIG slices cap cleanly to wire limits.
+    let mut many_gpus = Vec::new();
+    for i in 0..40u32 {
+        let mut g = make_host_gpu(i, 0x1000 + i, i as u8);
+        g.mig_slice = Some(MigSliceAssignment {
+            gi_id: i,
+            ci_id: 0,
+            gi_cap_minor: i * 2,
+            ci_cap_minor: i * 2 + 1,
+            slice_profile: "1g.10gb".into(),
+            mig_uuid: GpuUuid([i as u8; 16]),
+            memory_bytes: 10 << 30,
+        });
+        many_gpus.push(g);
+    }
+    let big_proxy = NvidiaProxy::new(
+        MockNvidiaBroker::new(many_gpus.clone()),
+        many_gpus,
+        CapabilityMask::DEFAULT_COMPUTE.union(CapabilityMask::MIG),
+    );
+    assert_eq!(big_proxy.assigned_gpus().len(), NV_MAX_DEVICES);
+    let big_ctl = big_proxy.open_ctl(0).unwrap();
+    big_proxy
+        .ioctl(
+            IoctlCaller::Guest,
+            big_ctl.guest_fd,
+            NV_ESC_CARD_INFO,
+            0xB0_0000,
+            NV_MAX_DEVICES * NvCardInfoEntry::WIRE_LEN,
+            &mem,
+        )
+        .unwrap();
+    let mig_req = encode_rm_control(
+        NV2080_CTRL_CMD_GPU_GET_PARTITIONS,
+        &[0u8; NvMigPartitionEntry::TOTAL_WIRE_LEN],
+    );
+    mem.write_bytes(0xB0_0800, &mig_req).unwrap();
+    big_proxy
+        .ioctl(
+            IoctlCaller::Guest,
+            big_ctl.guest_fd,
+            NV_ESC_RM_CONTROL,
+            0xB0_0800,
+            mig_req.len(),
+            &mem,
+        )
+        .unwrap();
+    let mut mig_resp = vec![0u8; mig_req.len()];
+    mem.read_bytes(0xB0_0800, &mut mig_resp).unwrap();
+    let count = u32::from_le_bytes(
+        mig_resp[NvRmControlHeader::WIRE_LEN..NvRmControlHeader::WIRE_LEN + 4]
+            .try_into()
+            .unwrap(),
+    );
+    assert_eq!(count as usize, NvMigPartitionEntry::MAX_ENTRIES);
+}
+
+#[test]
+fn pinned_extents_overlap_rejection_sub_extent_offsets_and_self_fork_rejection() {
+    let mut backing = InMemoryExtentBacking::new();
+    let space = AddressSpaceId(1);
+    let range_a = GuestRange::new(0x10_0000, 4096);
+    let range_overlap = GuestRange::new(0x10_0000, 8192);
+
+    // Allocate a shared 16 KiB backing and map a 4 KiB sub-extent at offset 4096.
+    let mut raw = vec![0x11u8; 16_384];
+    raw[4096..8192].fill(0x5A);
+    let sub_ext = backing
+        .alloc_sub_extent(space, range_a, raw, 4096, true)
+        .unwrap();
+
+    let mut tracker = PinnedExtentTracker::new();
+    let fd = BrokerFdId(9);
+    let pin = tracker
+        .pin_range(fd, space, range_a, sub_ext, None, &mut backing)
+        .unwrap();
+    // break_sharing MUST have copied only the 4 KiB slice [4096..8192] filled with 0x5A!
+    assert_eq!(pin.extent.len, 4096);
+    assert_eq!(
+        backing.extent_bytes(pin.extent).unwrap(),
+        &vec![0x5Au8; 4096]
+    );
+
+    // Overlapping pin in the same address space MUST be rejected.
+    let ext_b = backing.alloc_extent(
+        space,
+        GuestRange::new(0x20_0000, 8192),
+        vec![0; 8192],
+        false,
+    );
+    assert!(matches!(
+        tracker.pin_range(fd, space, range_overlap, ext_b, None, &mut backing),
+        Err(PinnedError::OverlappingPin { existing_pin, .. }) if existing_pin == pin.id
+    ));
+    assert_eq!(tracker.pins_overlapping(space, range_overlap).len(), 1);
+
+    // Self-fork (parent == child) MUST be rejected.
+    assert_eq!(
+        tracker.on_guest_fork(space, space, &mut backing),
+        Err(PinnedError::InvalidForkSpaces(space))
+    );
+
+    // Sub-extent DMA write respects extent.offset..extent.offset + extent.len.
+    let range_c = GuestRange::new(0x30_0000, 4096);
+    let sub_unshared = backing
+        .alloc_sub_extent(space, range_c, vec![0x22; 16_384], 8192, false)
+        .unwrap();
+    let pin_c = tracker
+        .pin_range(fd, space, range_c, sub_unshared, None, &mut backing)
+        .unwrap();
+    backing
+        .simulate_dma_write(pin_c.extent, 0, &[0xDE, 0xAD, 0xBE, 0xEF])
+        .unwrap();
+    let captured = tracker.copy_pinned_during_pause(true, &backing).unwrap();
+    let rec_c = captured.iter().find(|r| r.pin_id == pin_c.id).unwrap();
+    assert_eq!(&rec_c.bytes[..4], &[0xDE, 0xAD, 0xBE, 0xEF]);
+}
+
+#[test]
+fn snapshot_gate_sticky_fence_open_gating_and_helper_bypass_scope() {
+    let gpu = make_host_gpu(0, 0x100, 0x01);
+    let proxy = Arc::new(NvidiaProxy::new(
+        MockNvidiaBroker::new(vec![gpu.clone()]),
+        vec![gpu],
+        CapabilityMask::DEFAULT_COMPUTE,
+    ));
+    let ctl = proxy.open_ctl(0).unwrap();
+    let mem = AtomicGuestMemory::new(0xC0_0000, 4096);
+
+    // Arm gate after locks.
+    proxy.arm_gate_after_locks(true).unwrap();
+
+    // 1. Opening a new GPU FD while gate is armed blocks until gate opens.
+    let p_bg = Arc::clone(&proxy);
+    let open_done = Arc::new(AtomicBool::new(false));
+    let open_done_bg = Arc::clone(&open_done);
+    let open_thread = thread::spawn(move || {
+        p_bg.open_gpu(0, 0).unwrap();
+        open_done_bg.store(true, Ordering::Release);
+    });
+    let t0 = Instant::now();
+    while proxy.gate().held_waiter_count() == 0 {
+        assert!(t0.elapsed() < Duration::from_secs(2));
+        thread::yield_now();
+    }
+    assert!(!open_done.load(Ordering::Acquire));
+
+    // 2. CheckpointHelper is DENIED for non-checkpoint ioctls (e.g. NV_ESC_RM_ALLOC or GET_ATTACHED_IDS).
+    let alloc_root = NvRmAllocParams {
+        h_root: 0x9000,
+        h_object_parent: 0x9000,
+        h_object_new: 0x9000,
+        h_class: NV01_ROOT_CLIENT,
+        ..Default::default()
+    };
+    mem.write_bytes(0xC0_0000, &alloc_root.encode()).unwrap();
+    assert!(matches!(
+        proxy.ioctl(
+            IoctlCaller::CheckpointHelper,
+            ctl.guest_fd,
+            NV_ESC_RM_ALLOC,
+            0xC0_0000,
+            NvRmAllocParams::WIRE_LEN,
+            &mem,
+        ),
+        Err(PassthroughError::IoctlDenied { .. })
+    ));
+    let attached_req = encode_rm_control(
+        NV0000_CTRL_CMD_GPU_GET_ATTACHED_IDS,
+        &[0u8; NV_MAX_DEVICES * 4],
+    );
+    mem.write_bytes(0xC0_0100, &attached_req).unwrap();
+    assert!(matches!(
+        proxy.ioctl(
+            IoctlCaller::CheckpointHelper,
+            ctl.guest_fd,
+            NV_ESC_RM_CONTROL,
+            0xC0_0100,
+            attached_req.len(),
+            &mem,
+        ),
+        Err(PassthroughError::IoctlDenied { .. })
+    ));
+
+    // Release gate so background open completes cleanly.
+    proxy.open_gate();
+    open_thread.join().unwrap();
+    assert!(open_done.load(Ordering::Acquire));
+
+    // 3. Fenced state is sticky across open_gate() and arm_gate_after_locks(true)!
+    proxy.trigger_lease_fence();
+    assert_eq!(proxy.gate().state(), GateState::Fenced);
+    proxy.open_gate();
+    assert_eq!(
+        proxy.gate().state(),
+        GateState::Fenced,
+        "open_gate() must NEVER overwrite sticky Fenced state"
+    );
+    assert_eq!(
+        proxy.arm_gate_after_locks(true),
+        Err(NvidiaError::Passthrough(PassthroughError::Fenced))
+    );
+    proxy.clear_lease_fence();
+    assert_eq!(proxy.gate().state(), GateState::Open);
 }
