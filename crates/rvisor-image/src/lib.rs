@@ -7,12 +7,18 @@
 //! every content-addressed data blob backing file extents, and whose binary payload encodes
 //! flat, fixed-layout inode/dirent/extent tables with image-local inode IDs (`1..=N`, root `1`).
 
+pub mod dockerfile;
 pub mod error;
 pub mod format;
 pub mod ingest;
 pub mod json;
 pub mod reader;
 
+pub use dockerfile::{
+    AddInstruction, ArgDecl, CommandForm, CopyInstruction, CopySource, DockerIgnore, Dockerfile,
+    Healthcheck, Heredoc, Instruction, InstructionKind, KeyValue, ParserDirectives, RunInstruction,
+    Stage, StageBase, expand_vars, expand_word,
+};
 pub use error::ImageError;
 pub use format::{
     DIRENT_RECORD_LEN, EXTENT_RECORD_LEN, IMAGE_HEADER_LEN, IMAGE_MAGIC, IMAGE_VERSION,
