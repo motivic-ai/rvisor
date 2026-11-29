@@ -34,6 +34,7 @@ RUNS = {
     "rvisor-conformance": {"rvisor-infra-api", "rvisor-infra-scheduler", "rvisor-warden", "rvisor-worker"},
     "rvisor-infra-autoscaler": {"rvisor-infra-api"},
     "rvisor-infra-edge": {"rvisor-infra-api"},
+    "rvisor-sdk": {"rvisor-infra-api"},
     "rvisor-worker-data": {"rvisor-warden-data"},
 }
 STACK = {"rvisor", "rvisor-bench", "rvisor-infra-api", "rvisor-infra-scheduler", "rvisor-infra-data"}
