@@ -274,7 +274,7 @@ cargo bench -p rvisor-infra-api --bench service_auth
 
 Source: [`benches/service_auth.rs`](benches/service_auth.rs). Each line is the median of 5 rounds of mean ns/op (rounds min..max in brackets); 3 back-to-back invocations below.
 
-- **Commit:** `a23e36874253a9c5fc7dd562375ef11b1a235044` (branch `control-service-auth`)
+- **Commit:** run at `a23e368` (branch `control-service-auth` before its rebase onto `main`); the same bench is `76621df8dc932e55546c497c398a1b3b2e209941` after the rebase, with `rvisor-infra-api` and its dependency crates byte-identical (only `Cargo.lock` entries of unrelated kernel crates differ)
 - **Toolchain:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0 (3acc79c0c 2026-11-05)`, `ring 0.17.14`; `bench` profile
 - **Machine:** x86-64, AMD Ryzen 9 9950X3D 16C/32T, 78 GiB, Ubuntu 24.04 under WSL2, Linux 6.18.58.1; shared with other agents' builds
 - **Setup:** 1,001 tokens in the `ServiceTokenStore` (1,000 workspace fillers over 50 tenants + the hot service token); directory of `R` routes, `R - 1` single-job fillers plus the one `ReplicaPool` route of the service.
