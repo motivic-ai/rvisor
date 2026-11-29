@@ -15,7 +15,7 @@ use rvisor_kernel_core::kind::AddressSpace;
 use rvisor_kernel_core::{Platform, VcpuId};
 use rvisor_kernel_mm::MmManager;
 use rvisor_kernel_table::{Handle, QuiescenceDomain};
-use rvisor_kernel_task::{ClockOffsets, ClockRebase, StopTheWorldCoordinator, TaskTables};
+use rvisor_kernel_task::{ClockOffsets, StopTheWorldCoordinator, TaskTables};
 use rvisor_protocol::JobId;
 use rvisor_warden_snapshot::{
     BackingStatsSnapshot, BlobProfile, BlobProfileRecorder, CaptureInput, CaptureOptions,
@@ -25,6 +25,7 @@ use rvisor_warden_snapshot::{
 use rvisor_worker_pager::{PagerClient, PagerClientBlobStore};
 
 use crate::error::WardenError;
+use crate::vdso::GuestVdso;
 
 /// Connect to a host `PagerDaemon` over its Unix socket (`rvisor-ring` shared-memory
 /// IPC) and wrap the session as a thread-safe [`PagerClientBlobStore`] usable directly
@@ -91,7 +92,7 @@ pub(crate) struct LiveSnapshotState<P: Platform + 'static> {
     pub(crate) exited: Arc<AtomicBool>,
     pub(crate) teardown_gate: Arc<RwLock<bool>>,
     pub(crate) lineage: Mutex<SnapshotLineage>,
-    pub(crate) clock_rebase: ClockRebase,
+    pub(crate) vdso: Option<Arc<GuestVdso>>,
     pub(crate) profile_recorder: Option<Arc<BlobProfileRecorder>>,
     pub(crate) backings: Vec<Arc<SnapshotExtentBacking>>,
 }
@@ -123,7 +124,7 @@ impl<P: Platform + 'static> LiveSnapshotOps for LiveSnapshotState<P> {
                 tasks: &self.tasks,
                 stw: &self.stw,
                 quiescence: &self.quiescence,
-                clock_rebase: Some(&self.clock_rebase),
+                clock_rebase: Some(self.tasks.clock_rebase()),
                 mm: Some(mm.as_ref()),
                 address_spaces: &spaces,
                 file_contents: &[],
@@ -132,10 +133,17 @@ impl<P: Platform + 'static> LiveSnapshotOps for LiveSnapshotState<P> {
             };
             let platform = Arc::clone(&self.platform);
             let vcpu = self.vcpu;
+            if let Some(vdso) = &self.vdso {
+                vdso.freeze_for_snapshot();
+            }
             let frozen =
                 SnapshotEngine::prepare_snapshot_stw(&input, options, &lineage_guard, |_task_h| {
                     let _ = platform.kick(vcpu);
-                })?;
+                });
+            if let Some(vdso) = &self.vdso {
+                vdso.calibrate();
+            }
+            let frozen = frozen?;
             if frozen.live_tasks_count() == 0 {
                 return Err(WardenError::SandboxExited);
             }

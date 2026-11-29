@@ -15,16 +15,14 @@ use rvisor_kernel_abi::signal::SigInfo;
 use rvisor_kernel_core::kind::{AddressSpace, FileContent, Task, ThreadGroup};
 use rvisor_kernel_core::{Platform, VcpuConfig, VcpuId, init_host, try_host};
 use rvisor_kernel_frames::ExtentPool;
-use rvisor_kernel_mm::{MmConfig, MmManager};
+use rvisor_kernel_mm::MmManager;
 use rvisor_kernel_platform::{BackingRegistry, ConsoleSink};
 use rvisor_kernel_sys::{
     ElfLoadSpec, RunLoopError, RunLoopStats, TaskControl, TaskExit, load_static_elf64,
     run_task_loop,
 };
 use rvisor_kernel_table::{DeferredList, Handle, PrivateOwner, QuiescenceDomain, RegisteredThread};
-use rvisor_kernel_task::{
-    ClockRebase, SpawnedTask, StopTheWorldCoordinator, TaskHandleSet, TaskTables,
-};
+use rvisor_kernel_task::{SpawnedTask, StopTheWorldCoordinator, TaskHandleSet, TaskTables};
 use rvisor_warden_snapshot::{
     BackingStatsSnapshot, BlobProfile, CaptureOptions, CommittedSnapshot, RestoreInput,
     RestoreOptions, SchemaRegistry, SnapshotEngine, SnapshotError, SnapshotLineage,
@@ -33,6 +31,7 @@ use rvisor_warden_snapshot::{
 use crate::error::WardenError;
 use crate::image::ResolvedColdBoot;
 use crate::snapshot::{LiveRestoreInfo, LiveSnapshotOps, LiveSnapshotState};
+use crate::vdso::GuestVdso;
 
 /// Default 2 MiB (512 x 4 KiB pages) slab size for `ExtentPool` anonymous backing
 /// regions so large multi-megabyte guest working sets avoid per-page `memfd` FD
@@ -480,7 +479,7 @@ impl RunningSandbox {
             tasks.table_set(),
             Arc::clone(&pool),
             Arc::clone(&platform),
-            MmConfig::default(),
+            crate::vdso::mm_config(),
         )?);
 
         let setup_thread = quiescence.register();
@@ -559,7 +558,6 @@ impl RunningSandbox {
             Vec::new(),
             Vec::new(),
             SnapshotLineage::default(),
-            ClockRebase::new(),
             None,
             Vec::new(),
         )
@@ -587,9 +585,8 @@ impl RunningSandbox {
             tasks.table_set(),
             Arc::clone(&pool),
             Arc::clone(&platform),
-            MmConfig::default(),
+            crate::vdso::mm_config(),
         )?);
-        let clock_rebase = ClockRebase::new();
         let schema_registry = SchemaRegistry::new();
 
         let setup_thread = quiescence.register();
@@ -597,7 +594,7 @@ impl RunningSandbox {
         let mut empty_tables: [&mut dyn rvisor_warden_snapshot::SnapshotTableTarget; 0] = [];
         let mut restore_input = RestoreInput {
             schema_registry: &schema_registry,
-            clock_rebase: &clock_rebase,
+            clock_rebase: tasks.clock_rebase(),
             tasks: Some(&tasks),
             mm: Some(mm.as_ref()),
             thread: Some(&setup_thread),
@@ -715,7 +712,6 @@ impl RunningSandbox {
             restored.lazy_backing_files,
             restored.restored_files,
             restored.lineage,
-            clock_rebase,
             restored.profile_recorder,
             restored.backings,
         )?;
@@ -738,7 +734,6 @@ impl RunningSandbox {
         lazy_backing_files: Vec<Handle<FileContent>>,
         restored_files: Vec<(u64, Handle<FileContent>)>,
         lineage: SnapshotLineage,
-        clock_rebase: ClockRebase,
         profile_recorder: Option<Arc<rvisor_warden_snapshot::BlobProfileRecorder>>,
         backings: Vec<Arc<rvisor_warden_snapshot::SnapshotExtentBacking>>,
     ) -> Result<Self, WardenError> {
@@ -760,6 +755,25 @@ impl RunningSandbox {
                 return Err(WardenError::Mm(err));
             }
         };
+        let vdso = match GuestVdso::start(mm.as_ref(), Arc::clone(&tasks)) {
+            Ok(v) => v,
+            Err(err) => {
+                teardown_task_and_mm(
+                    &tasks,
+                    mm.as_ref(),
+                    Some(owner),
+                    0,
+                    thread_group,
+                    as_handle,
+                    &lazy_backing_files,
+                    &restored_files,
+                    &setup_thread,
+                );
+                drop(mm);
+                return Err(err);
+            }
+        };
+        let runner_vdso = VdsoOwner(vdso.clone());
 
         // Release the setup thread's quiescence registration before spawning the runner
         // so the setup thread never pins reclamation epochs or STW safe points.
@@ -821,6 +835,7 @@ impl RunningSandbox {
                         Ok(v) => v,
                         Err(err) => {
                             runner_exited.store(true, Ordering::Release);
+                            drop(runner_vdso);
                             teardown_task_and_mm(
                                 &runner_tasks,
                                 mm.as_ref(),
@@ -903,7 +918,9 @@ impl RunningSandbox {
                     // Drop `MmManager` explicitly before sampling `pool.live_frames()` so the
                     // shared trampoline extent is released as well. Because `teardown_gate` is
                     // now closed and `LiveSnapshotState` only holds a `Weak<MmManager>`, the
-                    // runner holds the sole strong reference here.
+                    // runner holds the sole strong reference here. The `vvar` page holds its
+                    // own extent reference, so release it first.
+                    drop(runner_vdso);
                     drop(mm);
                     let live_frames_after_teardown = pool.live_frames();
                     drop(runner_tasks);
@@ -949,7 +966,7 @@ impl RunningSandbox {
             exited,
             teardown_gate,
             lineage: Mutex::new(lineage),
-            clock_rebase,
+            vdso,
             profile_recorder,
             backings,
         });
@@ -1189,6 +1206,17 @@ impl<P: Platform> Drop for PreSpawnCleanupGuard<P> {
             );
             drop(state.mm);
             drop(thread);
+        }
+    }
+}
+
+/// Stops a sandbox's `vvar` recalibration and releases its page when dropped.
+struct VdsoOwner(Option<Arc<GuestVdso>>);
+
+impl Drop for VdsoOwner {
+    fn drop(&mut self) {
+        if let Some(vdso) = self.0.take() {
+            vdso.shutdown();
         }
     }
 }
