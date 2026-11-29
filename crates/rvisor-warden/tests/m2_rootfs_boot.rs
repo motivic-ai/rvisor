@@ -710,6 +710,12 @@ fn live_snapshot_is_refused_after_the_guest_changes_tmp() {
 }
 
 #[test]
+fn live_snapshot_is_refused_while_an_unlinked_tmpfs_file_is_mapped() {
+    let err = snapshot_held_probe(None, &["mapgone", "idle"]).unwrap_err();
+    assert!(err.contains("guest mapped a tmpfs file"), "{err}");
+}
+
+#[test]
 fn live_snapshot_is_refused_after_dup_over_a_console_fd() {
     let err = snapshot_held_probe(None, &["redirect", "idle"]).unwrap_err();
     assert!(err.contains("guest changed its open fds"), "{err}");

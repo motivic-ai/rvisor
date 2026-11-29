@@ -77,13 +77,28 @@ impl Vfs {
     /// Construct a new [`Vfs`] sharing an existing sandbox [`TaskTables`] (so wait queues,
     /// `TaskWaiterTable`, `DeferredPool`, and `sandbox_epoch` are shared with task/syscall layers).
     pub fn with_tasks(tasks: Arc<TaskTables>) -> Result<Arc<Self>, HostError> {
+        Self::with_mem_store(tasks, MemFileStore::new())
+    }
+
+    /// [`Self::with_tasks`] with `MemFs` / `TmpFs` file bytes in `content` (the sandbox's
+    /// `MmManager`), so those files are real `MAP_SHARED` / `MAP_PRIVATE` file mappings.
+    pub fn with_content_host(
+        tasks: Arc<TaskTables>,
+        content: Arc<dyn FileContentHost>,
+    ) -> Result<Arc<Self>, HostError> {
+        Self::with_mem_store(tasks, MemFileStore::with_content_host(content))
+    }
+
+    fn with_mem_store(
+        tasks: Arc<TaskTables>,
+        mem_store: Arc<MemFileStore>,
+    ) -> Result<Arc<Self>, HostError> {
         let quiescence = Arc::clone(tasks.quiescence());
         let core_tables = TableSet::new(Arc::clone(&quiescence));
         let mounts = MountTable::new(&core_tables)?;
         let files = FileDescriptionTable::new(&core_tables)?;
         let fs_contexts = FsContextTable::new(&core_tables)?;
         let ops = FileOpsRegistry::new();
-        let mem_store = MemFileStore::new();
         let extent_store = ExtentFileStore::new();
         let attr_store = AttrFileStore::new();
         let epoll = EpollRegistry::new(Arc::clone(&tasks));
@@ -206,6 +221,12 @@ impl Vfs {
     #[inline]
     pub fn mem_store(&self) -> &Arc<MemFileStore> {
         &self.mem_store
+    }
+
+    /// Free every `MemFs` / `TmpFs` regular file's `FileContent` now (sandbox teardown,
+    /// after the address spaces are gone and before the content host is dropped).
+    pub fn release_file_contents(&self, thread: &RegisteredThread) {
+        self.mem_store.release_all(thread);
     }
 
     #[inline]
@@ -783,7 +804,7 @@ impl Vfs {
                 let backend_id = self.mem_store.alloc_buffer();
                 let spec = CreateInodeSpec::regular(perms, backend_id);
                 if let Err(e) = fs.create_entry(thread, parent, &rp.name, &spec, false) {
-                    self.mem_store.remove_buffer(backend_id);
+                    self.mem_store.remove_buffer(thread, backend_id);
                     return Err(e);
                 }
                 return Ok(());
@@ -1324,7 +1345,7 @@ impl Vfs {
                             .truncate_with_fs(meta.backend_id, 0, Some(&fs));
                         let now = host().realtime_nanos();
                         let _ = fs.update_inode_meta(target.inode, |m| {
-                            m.size = 0;
+                            m.size = self.mem_store.file_size(meta.backend_id).unwrap_or(0);
                             m.mtime_ns = now;
                             m.ctime_ns = now;
                         });
@@ -1601,7 +1622,7 @@ impl Vfs {
                     match fs.create_entry(thread, rp.parent.dentry, &rp.name, &spec, true) {
                         Ok(pair) => pair,
                         Err(e) => {
-                            self.mem_store.remove_buffer(backend_id);
+                            self.mem_store.remove_buffer(thread, backend_id);
                             return Err(e);
                         }
                     }
@@ -1716,7 +1737,7 @@ impl Vfs {
                 .truncate_with_fs(meta.backend_id, new_len, Some(&fs))?;
             let now = host().realtime_nanos();
             fs.update_inode_meta(target.inode, |m| {
-                m.size = new_len;
+                m.size = self.mem_store.file_size(meta.backend_id).unwrap_or(new_len);
                 m.mtime_ns = now;
                 m.ctime_ns = now;
             })
@@ -1754,7 +1775,7 @@ impl Vfs {
                 .truncate_with_fs(ctx.backend_id, new_len, Some(fs))?;
             let now = host().realtime_nanos();
             fs.update_inode_meta(ctx.inode, |m| {
-                m.size = new_len;
+                m.size = self.mem_store.file_size(ctx.backend_id).unwrap_or(new_len);
                 m.mtime_ns = now;
                 m.ctime_ns = now;
             })
@@ -1955,7 +1976,8 @@ impl Vfs {
     }
 
     /// Return the `rvisor-kernel-mm` `Handle<FileContent>` attached to the open descriptor `fd`
-    /// (for `mmap(2)` on `ExtentFs` and other `FileContent`-backed files).
+    /// (for `mmap(2)`). A `MemFs` / `TmpFs` file moves into the content host here, on its
+    /// first `mmap`, if the VFS has one ([`Self::with_content_host`]).
     pub fn file_content_for_fd(
         &self,
         thread: &RegisteredThread,
@@ -1969,11 +1991,13 @@ impl Vfs {
             let Some(fs) = ctx.fs else {
                 return Ok(None);
             };
-            let pin = thread.pin();
-            let fc = fs
-                .file_content_of(&pin, ctx.inode)
-                .unwrap_or(Handle::INVALID);
-            Ok(fc.is_valid().then_some(fc))
+            let fc = fs.file_content_of(&thread.pin(), ctx.inode);
+            if fc.is_none() && ctx.kind == FileKind::REGULAR {
+                return self
+                    .mem_store
+                    .file_content(thread, ctx.backend_id, fs, ctx.inode);
+            }
+            Ok(fc)
         })
     }
 
