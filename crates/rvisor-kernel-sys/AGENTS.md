@@ -150,6 +150,26 @@ cargo xtask test rvisor-kernel-sys acceptance_r7d
 
 ---
 
+## M2 process model (`src/process.rs`)
+
+- `Kernel` is the sandbox-wide state: a `TaskSpawner` (the warden or a test starts host threads; this crate never does), the `VcpuRegistry` used for kicks, vfork waits, and threads zapped by `execve`. Every task runs `run_guest_task` on its own host thread and vCPU. The task's exit path, not `exit.rs`, handles `CLONE_CHILD_CLEARTID` (write 0 + futex wake), the robust list, and the release of the address space, files, and fs context, before `exit_task_with_status` notifies the parent.
+- Kick a task through `ctx.kernel.vcpus()` whenever you queue a signal it must see while running guest code. `exit_group` and init's death already do this.
+- `execve` swaps the address space through `ctx.address_space`. The run loop picks the new space up after the syscall. It loads through F5's `load_elf64`, mapping the file's `FileContent` when there is one, and resolves `PT_INTERP` through the same VFS view.
+- Traps:
+  - A vfork parent waits at the run-loop top, not inside the syscall, so stop-the-world can park it.
+  - `execve` marks its thread group exec-in-progress (`Kernel::begin_exec`). Every other thread of the group exits at its next safe point. That includes a second exec-er and a thread cloned during the exec. Each one is woken by a task-directed `SIGKILL` that must never be delivered, so the run loop checks `is_zapped` right before each `deliver_pending_signals`.
+  - `SIGCHLD` with `SIG_DFL` is discarded, not queued.
+  - A thread exiting after `exit_group` reports the group's status, not its own.
+- A task that starts after init's death exits as `SIGKILL` at once; `kill_all` may have missed it.
+- Live snapshot refuses a sandbox with more than one task, and restore refuses a manifest with more than one task. Multi-process snapshot is M3 work.
+- Not done:
+  - `unshare_files` before exec's `close_on_exec`: a table shared via `CLONE_FILES` without `CLONE_THREAD` loses its `O_CLOEXEC` descriptors in the other process too.
+  - `__WCLONE` returns `EINVAL`.
+  - `waitid` requires `WEXITED`.
+- arm64 `SeccompTrapPlatform` runs one vCPU per address space at a time with no preemption (#298), so a spinning thread starves its siblings there. x86-64 got one stub thread per vCPU in #323.
+
+---
+
 ## M2 Task, Signal, Identity and System-Query Syscalls (`tests/m2_task_syscalls.rs`)
 
 - **Futex value checks never walk the active map under `FutexBucket`:** `futex.rs` resolves the word to its backing extent outside all locks (`GuestMm::resolve_guest_word`), loads it through the extent under the bucket lock, and `GuestFutexMemory::still_current` re-resolves it after queueing so a CoW break or remap in between retries instead of losing a wake-up.
