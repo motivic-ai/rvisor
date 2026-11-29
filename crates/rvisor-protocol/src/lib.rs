@@ -40,7 +40,23 @@ pub use worker::{GpuClass, GpuSlotClass, MAX_GPU_CLASS_STRING_LEN, MAX_GPU_SLOT_
 /// Version 2 adds M5 control-plane messages (`TelemetryBatch`, `LeaseRenew*`,
 /// `Snapshot*`, and `WardenControlMessage::RenewLease*`) while keeping all v1
 /// frame layouts identical and negotiating `[MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION]`.
-pub const PROTOCOL_VERSION: u16 = 2;
+///
+/// Version 3 adds [`SpawnSource::Bare`] (source tag 2 of a spawn item) and changes no other
+/// layout. A new tag, message or field is a new version: it is encoded and decoded only at that
+/// version or above, and its sender uses it only on a session that negotiated it.
+pub const PROTOCOL_VERSION: u16 = 3;
+
+/// Version of a frame built without naming one (`encode_frame`): one below
+/// [`PROTOCOL_VERSION`], the newest that a peer at `N - 1` also reads.
+///
+/// A frame carries [`PROTOCOL_VERSION`] only on a session whose two ends negotiated it
+/// (`JoinResponse`, `HelloAck`). Everything sent before or without a negotiation (a `JoinRequest`
+/// or `Hello`, a direct `TerminateRequest` to a worker's listen port, a warden's replies) stays
+/// at or below this, so raising [`PROTOCOL_VERSION`] changes no byte an `N - 1` peer receives.
+pub const DEFAULT_FRAME_VERSION: u16 = PROTOCOL_VERSION - 1;
+
+/// First version whose `SpawnBatch` may carry [`SpawnSource::Bare`].
+pub const SPAWN_BARE_PROTOCOL_VERSION: u16 = 3;
 
 /// Oldest wire protocol version accepted by this build (supports `N` and `N - 1`).
 pub const MIN_SUPPORTED_PROTOCOL_VERSION: u16 = 1;
@@ -49,7 +65,8 @@ pub const MIN_SUPPORTED_PROTOCOL_VERSION: u16 = 1;
 ///
 /// It is above [`PROTOCOL_VERSION`] on purpose. No frame is built at it unless the sender
 /// names it, no session negotiates it, and `JoinRequest` is the only message that has it. It
-/// is not 3: that number is left to the next session version, where a join keeps the v2 layout.
+/// is not 3: that is the session version of [`SpawnSource::Bare`], where a join keeps the v2
+/// layout.
 ///
 /// Only [`FrameHeader::decode_worker`] passes such a header; `FrameHeader::decode`, the
 /// warden channel and every reader built before this constant refuse it. A sender must expect

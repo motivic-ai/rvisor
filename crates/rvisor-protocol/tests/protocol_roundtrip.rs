@@ -2,17 +2,18 @@
 
 use rvisor_protocol::{
     AdmitDecision, AffinityHint, Attempt, BlobClass, BlobId, BlobTag, CancelRequest,
-    CancelResponse, CancelStatus, CreateFlags, CreateMode, DrainRequest, DrainResponse, ExitReason,
-    ExitRecord, ExitReport, FrameHeader, HashAlgorithm, HostArch, HostProbe, JobCreateRequest,
-    JobId, JobKind, JobLimits, JobRuntime, JobTier, JoinRequest, JoinResponse, LeaderTerm,
-    LeaseTerm, MAX_FRAME_PAYLOAD_LEN, MIN_SUPPORTED_PROTOCOL_VERSION, MIN_SUPPORTED_RECORD_VERSION,
-    PROTOCOL_VERSION, PlacementEpoch, PlacementKind, PlacementRecord, PreemptionOutcome,
-    RECORD_VERSION, ReadyOutcome, RefusalReason, SnapshotMode, SnapshotParts, SpawnAdmitReply,
-    SpawnBatch, SpawnItem, SpawnMode, SpawnReadyEvent, SpawnSource, TerminateRequest,
-    TerminateResponse, TerminateStatus, WardenControlMessage, WardenSnapshot,
-    WardenSnapshotCommitted, WardenStartColdBoot, WardenStartFromManifest, WardenStatus,
-    WardenTerminate, WireError, WorkerMessage, deterministic_cron_firing_id,
-    is_supported_record_version, is_supported_version, negotiate_protocol_version,
+    CancelResponse, CancelStatus, CreateFlags, CreateMode, DEFAULT_FRAME_VERSION, DrainRequest,
+    DrainResponse, ExitReason, ExitRecord, ExitReport, FrameHeader, HashAlgorithm, HostArch,
+    HostProbe, JobCreateRequest, JobId, JobKind, JobLimits, JobRuntime, JobTier, JoinRequest,
+    JoinResponse, LeaderTerm, LeaseTerm, MAX_FRAME_PAYLOAD_LEN, MIN_SUPPORTED_PROTOCOL_VERSION,
+    MIN_SUPPORTED_RECORD_VERSION, PROTOCOL_VERSION, PlacementEpoch, PlacementKind, PlacementRecord,
+    PreemptionOutcome, RECORD_VERSION, ReadyOutcome, RefusalReason, SPAWN_BARE_PROTOCOL_VERSION,
+    SnapshotMode, SnapshotParts, SpawnAdmitReply, SpawnBatch, SpawnItem, SpawnMode,
+    SpawnReadyEvent, SpawnSource, TerminateRequest, TerminateResponse, TerminateStatus,
+    WardenControlMessage, WardenSnapshot, WardenSnapshotCommitted, WardenStartColdBoot,
+    WardenStartFromManifest, WardenStatus, WardenTerminate, WireError, WorkerMessage,
+    deterministic_cron_firing_id, is_supported_record_version, is_supported_version,
+    negotiate_protocol_version,
 };
 
 #[test]
@@ -37,6 +38,7 @@ fn create_record_fixed_192_bytes_and_flags() {
         record_version: RECORD_VERSION,
         blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
         kind: JobKind::Sandbox,
+        runtime: JobRuntime::Rvisor,
         shape_class: 7,
         tenant_id: 42,
         request_id: [0xAB; 16],
@@ -104,18 +106,58 @@ fn create_record_fixed_192_bytes_and_flags() {
     let rbytes = resume.encode().unwrap();
     assert_eq!(JobCreateRequest::decode(&rbytes).unwrap(), resume);
 
-    // Byte 146 is the runtime: only `rvisor` (0) exists and anything else is refused.
+    // Byte 146 is the runtime: `rvisor` (0), `bare` (1), and anything else is refused.
     assert_eq!(rbytes[146], JobRuntime::Rvisor as u8);
     assert_eq!(JobRuntime::Rvisor as u8, 0);
-    let mut other_runtime = rbytes;
-    other_runtime[146] = 1;
-    assert_eq!(
-        JobCreateRequest::decode(&other_runtime),
-        Err(WireError::InvalidDiscriminant {
-            field: "create_record.runtime",
-            value: 1
-        })
-    );
+    assert_eq!(JobRuntime::Bare as u8, 1);
+    assert_eq!(JobRuntime::default(), JobRuntime::Rvisor);
+    assert_eq!(JobRuntime::Rvisor.as_str(), "rvisor");
+    assert_eq!(JobRuntime::Bare.as_str(), "bare");
+    for value in [2u8, 0x7F, 0xFF] {
+        let mut unknown_runtime = rbytes;
+        unknown_runtime[146] = value;
+        assert_eq!(
+            JobCreateRequest::decode(&unknown_runtime),
+            Err(WireError::InvalidDiscriminant {
+                field: "create_record.runtime",
+                value: u64::from(value)
+            })
+        );
+    }
+
+    // A bare job starts from a spec blob only: it round-trips as a create without a manifest,
+    // and is refused on both encode and decode as a resume or with a manifest.
+    let mut bare = req;
+    bare.runtime = JobRuntime::Bare;
+    bare.manifest_digest = [0u8; 32];
+    let bare_bytes = bare.encode().unwrap();
+    assert_eq!(bare_bytes[146], JobRuntime::Bare as u8);
+    assert_eq!(JobCreateRequest::decode(&bare_bytes).unwrap(), bare);
+    let mut bare_manifest = bare;
+    bare_manifest.manifest_digest = [0x11; 32];
+    assert!(matches!(
+        bare_manifest.encode(),
+        Err(WireError::InvalidField(_))
+    ));
+    let mut bare_resume = resume;
+    bare_resume.runtime = JobRuntime::Bare;
+    bare_resume.manifest_digest = [0u8; 32];
+    assert!(matches!(
+        bare_resume.encode(),
+        Err(WireError::InvalidField(_))
+    ));
+    let mut decoded_bare_resume = rbytes;
+    decoded_bare_resume[146] = JobRuntime::Bare as u8;
+    assert!(matches!(
+        JobCreateRequest::decode(&decoded_bare_resume),
+        Err(WireError::InvalidField(_))
+    ));
+    let mut decoded_bare_manifest = bytes;
+    decoded_bare_manifest[146] = JobRuntime::Bare as u8;
+    assert!(matches!(
+        JobCreateRequest::decode(&decoded_bare_manifest),
+        Err(WireError::InvalidField(_))
+    ));
 
     // Reserved bytes must be zero.
     let mut dirty = rbytes;
@@ -141,6 +183,7 @@ fn compute_request(
         record_version: RECORD_VERSION,
         blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
         kind,
+        runtime: JobRuntime::Rvisor,
         shape_class: 3,
         tenant_id: 9,
         request_id: [0x5A; 16],
@@ -344,6 +387,105 @@ fn placement_and_exit_records_fixed_64_bytes() {
     assert_eq!(ExitRecord::decode(&e_bytes).unwrap(), e);
 }
 
+/// Raising `PROTOCOL_VERSION` must not change a frame built without naming a version: a peer one
+/// version behind reads those before, or without, any negotiation.
+#[test]
+fn default_frames_stay_one_version_behind() {
+    assert_eq!(DEFAULT_FRAME_VERSION, PROTOCOL_VERSION - 1);
+    let previous_build_reads = |frame: &[u8]| {
+        let version = u16::from_le_bytes([frame[4], frame[5]]);
+        (MIN_SUPPORTED_PROTOCOL_VERSION..PROTOCOL_VERSION).contains(&version)
+    };
+
+    let terminate = WorkerMessage::TerminateRequest(TerminateRequest {
+        leader_term: LeaderTerm(1),
+        lease_term: LeaseTerm(2),
+        job_id: JobId::new(1, 3),
+        epoch: PlacementEpoch(1),
+        grace_ms: 4,
+    });
+    let frame = terminate.encode_frame(7).unwrap();
+    assert_eq!(
+        frame,
+        terminate
+            .encode_frame_with_version(DEFAULT_FRAME_VERSION, 7)
+            .unwrap()
+    );
+    assert!(previous_build_reads(&frame));
+    assert!(!previous_build_reads(
+        &terminate
+            .encode_frame_with_version(PROTOCOL_VERSION, 7)
+            .unwrap()
+    ));
+
+    let ready = WardenControlMessage::Ready;
+    let frame = ready.encode_frame(7).unwrap();
+    assert_eq!(
+        frame,
+        ready
+            .encode_frame_with_version(DEFAULT_FRAME_VERSION, 7)
+            .unwrap()
+    );
+    assert!(previous_build_reads(&frame));
+}
+
+#[test]
+fn spawn_source_bare_has_its_own_wire_tag() {
+    let item = SpawnItem {
+        request_id: [9; 16],
+        job_id: JobId::new(1, 1),
+        attempt: Attempt(1),
+        epoch: PlacementEpoch(1),
+        source: SpawnSource::Bare {
+            spec: BlobId::new(
+                BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
+                [0xDD; 32],
+            ),
+        },
+        mode: SpawnMode::Clone,
+        limits: JobLimits::default(),
+        deadline_unix_ms: 1,
+    };
+    let batch = WorkerMessage::SpawnBatch(SpawnBatch {
+        leader_term: LeaderTerm(1),
+        lease_term: LeaseTerm(1),
+        items: vec![item],
+    });
+    let frame = batch.encode_frame_with_version(3, 1).unwrap();
+    // Header, two terms, count, request id, job id, attempt, epoch, then the source tag.
+    let tag_at = FrameHeader::WIRE_LEN + 8 + 8 + 4 + 16 + 10 + 4 + 8;
+    assert_eq!(frame[tag_at], 2);
+    assert_eq!(WorkerMessage::decode_frame(&frame).unwrap().1, batch);
+
+    // The tag exists from version 3: no older frame is built with it or read with it.
+    assert_eq!(SPAWN_BARE_PROTOCOL_VERSION, 3);
+    assert_eq!(batch.encode_frame(1), Err(WireError::UnsupportedVersion(2)));
+    for version in [1, 2] {
+        assert_eq!(
+            batch.encode_frame_with_version(version, 1),
+            Err(WireError::UnsupportedVersion(version))
+        );
+        let mut older = frame.clone();
+        older[4..6].copy_from_slice(&version.to_le_bytes());
+        assert_eq!(
+            WorkerMessage::decode_frame(&older),
+            Err(WireError::InvalidDiscriminant {
+                field: "spawn_item.source",
+                value: 2
+            })
+        );
+    }
+    let mut unknown = frame.clone();
+    unknown[tag_at] = 3;
+    assert_eq!(
+        WorkerMessage::decode_frame(&unknown),
+        Err(WireError::InvalidDiscriminant {
+            field: "spawn_item.source",
+            value: 3
+        })
+    );
+}
+
 #[test]
 fn worker_and_warden_messages_roundtrip() {
     let idx_tag = BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index);
@@ -413,6 +555,21 @@ fn worker_and_warden_messages_roundtrip() {
                     limits: JobLimits {
                         cpu_millis: 2000,
                         memory_mib: 1024,
+                    },
+                    deadline_unix_ms: 1_900_000_000_000,
+                },
+                SpawnItem {
+                    request_id: [3; 16],
+                    job_id: JobId::new(2, 102),
+                    attempt: Attempt(1),
+                    epoch: PlacementEpoch(1),
+                    source: SpawnSource::Bare {
+                        spec: BlobId::new(idx_tag, [0xDD; 32]),
+                    },
+                    mode: SpawnMode::Clone,
+                    limits: JobLimits {
+                        cpu_millis: 500,
+                        memory_mib: 128,
                     },
                     deadline_unix_ms: 1_900_000_000_000,
                 },
@@ -626,6 +783,7 @@ fn versioning_negotiation_frame_cap_and_blob_tag_validation() {
         record_version: RECORD_VERSION,
         blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Data),
         kind: JobKind::Sandbox,
+        runtime: JobRuntime::Rvisor,
         shape_class: 0,
         tenant_id: 1,
         request_id: [1; 16],
@@ -653,8 +811,9 @@ fn protocol_v2_messages_round_trip_and_v1_rejects_v2_only_messages() {
         SnapshotStatus, TelemetryBatch,
     };
 
-    assert_eq!(PROTOCOL_VERSION, 2);
+    assert_eq!(PROTOCOL_VERSION, 3);
     assert_eq!(MIN_SUPPORTED_PROTOCOL_VERSION, 1);
+    assert_eq!(negotiate_protocol_version(1, 3), Some(3));
     assert_eq!(negotiate_protocol_version(1, 1), Some(1));
     assert_eq!(negotiate_protocol_version(1, 2), Some(2));
     assert_eq!(negotiate_protocol_version(2, 2), Some(2));
