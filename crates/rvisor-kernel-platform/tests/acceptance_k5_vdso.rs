@@ -1311,6 +1311,9 @@ mod arm64_live_tests {
                 }
             });
 
+            while calibrations.load(Ordering::Relaxed) == 0 {
+                thread::yield_now();
+            }
             let res = platform.run(vcpu, space, &mut regs).expect("run");
             done.store(true, Ordering::Relaxed);
             writer.join().expect("writer thread joined");
