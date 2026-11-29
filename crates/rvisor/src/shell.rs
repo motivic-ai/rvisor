@@ -208,9 +208,14 @@ pub(crate) fn interact(
     pump_stdin(writer.clone());
 
     let mut stdout = io::stdout().lock();
+    let mut started = false;
     loop {
         match session.recv()? {
-            ConsoleEvent::Start { .. } => send_window_size(&writer),
+            ConsoleEvent::Start { .. } => {
+                if !std::mem::replace(&mut started, true) {
+                    send_window_size(&writer);
+                }
+            }
             ConsoleEvent::Output(bytes) => {
                 stdout.write_all(bytes)?;
                 stdout.flush()?;
