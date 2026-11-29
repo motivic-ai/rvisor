@@ -1,3 +1,4 @@
+// CI scope probe; this branch is never merged.
 #![forbid(unsafe_code)]
 
 //! Guest virtual address spaces, VMA mappings, file backing content (`FileContent`),
