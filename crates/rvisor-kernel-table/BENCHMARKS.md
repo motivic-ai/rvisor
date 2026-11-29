@@ -4,6 +4,83 @@ This file records the reproducible Spike 1 measurements that settle the object-m
 
 ---
 
+## Table setup: lazy zero-filled chunk publication (`table_setup`, measured at `69d001c`)
+
+- **Command:** `cargo bench -p rvisor-kernel-table --bench table_setup` (`[[bench]] harness = false`, bench profile), run 3 times back to back.
+- **Commit:** `69d001c` on the branch of PR #344 (`refs/pull/344/head`). The commits after it on that branch change only this file.
+- **Toolchain:** rustc 1.100.0 (0ef1bc386 2026-11-09), cargo 1.100.0.
+- **Machine:** x86-64, AMD Ryzen 9 9950X3D, 16 cores / 32 threads, WSL2, Linux 6.18.58. A shared host under heavy load from other builds: 1-minute load average 100 to 105 around the runs.
+- **What it measures:** one `rvisor-kernel-fs` `Filesystem`'s worth of tables: dentry, inode and string tables with the same column kinds, a 4096/64 child hash, and one live row per table.
+  - The host does `mmap` + `madvise(MADV_NOHUGEPAGE)`, like `LinuxHost`.
+  - Eager and lazy run in the same process by toggling `Host::alloc_region_zero_filled`.
+  - Every row type in the bench is one the crate certifies as all-zero (`is_plain_zero_fill_init` / `is_atomic_zero_fill_init` in `src/plain.rs`). Eager writes every slot of such a chunk (a memset; on `main` it is a typed per-slot write). Lazy publishes the zero-filled region untouched.
+  - A row type the crate does not certify is written slot by slot whatever the host says. The bench has none, so it does not measure that path.
+
+### Raw output (run 1)
+
+## Part 1: fs-like table set (100 sets kept alive per round, 5 rounds)
+| config | chunk init | us/set (median, min..max) | host regions/set | RssAnon KiB/set (median) |
+|---|---|---|---|---|
+| small (256 slots, 16 shards), hash 4096/64 | eager (write every slot) | 220.6 (207.2..335.5) | 23 | 168.0 |
+| small (256 slots, 16 shards), hash 4096/64 | lazy (host zero-filled) | 258.3 (172.3..259.5) | 23 | 120.0 |
+| default (1024 slots, 64 shards), hash 4096/64 | eager (write every slot) | 627.3 (338.0..929.8) | 23 | 364.0 |
+| default (1024 slots, 64 shards), hash 4096/64 | lazy (host zero-filled) | 234.5 (206.5..460.1) | 23 | 120.0 |
+
+## Part 2: one host region, 2000 regions per row
+| region | ns/region: map only | + touch first page | + touch every page |
+|---|---|---|---|
+| 4 KiB | 3345 | 6108 | 5768 |
+| 16 KiB | 4166 | 10183 | 11185 |
+| 64 KiB | 3416 | 5534 | 40259 |
+
+### Raw output (run 2)
+
+## Part 1: fs-like table set (100 sets kept alive per round, 5 rounds)
+| config | chunk init | us/set (median, min..max) | host regions/set | RssAnon KiB/set (median) |
+|---|---|---|---|---|
+| small (256 slots, 16 shards), hash 4096/64 | eager (write every slot) | 227.1 (204.4..309.4) | 23 | 168.0 |
+| small (256 slots, 16 shards), hash 4096/64 | lazy (host zero-filled) | 218.1 (185.2..278.1) | 23 | 120.0 |
+| default (1024 slots, 64 shards), hash 4096/64 | eager (write every slot) | 455.7 (335.9..1042.4) | 23 | 364.1 |
+| default (1024 slots, 64 shards), hash 4096/64 | lazy (host zero-filled) | 200.6 (187.7..216.3) | 23 | 120.0 |
+
+## Part 2: one host region, 2000 regions per row
+| region | ns/region: map only | + touch first page | + touch every page |
+|---|---|---|---|
+| 4 KiB | 3258 | 5571 | 5661 |
+| 16 KiB | 3406 | 5982 | 11970 |
+| 64 KiB | 3529 | 5758 | 38922 |
+
+### Raw output (run 3)
+
+## Part 1: fs-like table set (100 sets kept alive per round, 5 rounds)
+| config | chunk init | us/set (median, min..max) | host regions/set | RssAnon KiB/set (median) |
+|---|---|---|---|---|
+| small (256 slots, 16 shards), hash 4096/64 | eager (write every slot) | 245.3 (212.1..404.3) | 23 | 168.0 |
+| small (256 slots, 16 shards), hash 4096/64 | lazy (host zero-filled) | 473.8 (372.3..661.3) | 23 | 120.0 |
+| default (1024 slots, 64 shards), hash 4096/64 | eager (write every slot) | 1477.7 (402.2..1759.7) | 23 | 364.1 |
+| default (1024 slots, 64 shards), hash 4096/64 | lazy (host zero-filled) | 749.4 (302.5..1095.9) | 23 | 120.0 |
+
+## Part 2: one host region, 2000 regions per row
+| region | ns/region: map only | + touch first page | + touch every page |
+|---|---|---|---|
+| 4 KiB | 4663 | 27170 | 26632 |
+| 16 KiB | 5656 | 34461 | 38545 |
+| 64 KiB | 12880 | 33551 | 65660 |
+
+### Decided
+
+- **Memory: settled.** Lazy publication cuts resident memory per table set from 168.0 to 120.0 KiB (`TableConfig::small`, all 3 runs) and from 364.0 (run 1) or 364.1 (runs 2 and 3) to 120.0 KiB (default). Before the certification gate was added the same bench gave 168.0 to 120.0 and 364.0 to 120.0, so the gate costs the bench's row types nothing.
+  - Interim, not committed evidence: the previous author measured a full warden sandbox VFS (PR #299, 9 filesystems) in-process at about 1848 to 1216 KiB `RssAnon`, about 630 KiB per sandbox, with an uncommitted micro-test before the certification gate existed. It has not been re-measured. The table-level rows above are the committed evidence.
+- **Time: not decided.** The spread between runs on this loaded host is wider than the gap.
+  - Default config: lazy has the lower median in each run (234.5 vs 627.3, 200.6 vs 455.7, 749.4 vs 1477.7 us/set), but the medians range over 200.6 to 749.4 (lazy) and 455.7 to 1477.7 (eager) across runs, and they overlap.
+  - Small config: lazy is slower in runs 1 and 3 (258.3 vs 220.6, 473.8 vs 245.3) and faster in run 2 (218.1 vs 227.1).
+  - Sandbox start-up was not measured. This change is made for the memory.
+- **What still costs set-up time:** the 23 host regions per filesystem. Across the 3 runs, Part 2 puts a 4 KiB region at 3.3 to 4.7 us to map and 5.6 to 27.2 us with its first page touched.
+  - Packing a table's columns into fewer regions is the follow-up for start-up.
+  - It is not done here because persistence (dump, `MAP_PRIVATE` restore, dirty tracking) works per column chunk region.
+
+---
+
 ## Authoritative Run (Linux 6.18.58, Commit `e80c7cd`)
 
 - **Command:** `cargo bench -p rvisor-kernel-table --bench spike1`
