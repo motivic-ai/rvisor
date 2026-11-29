@@ -34,13 +34,14 @@
 //!    the exact reason if `runsc` or `unshare -Urm` is unavailable on the host.
 
 use std::fs;
-use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
-use std::thread;
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use rvisor_blob::{BlobStore, LocalDirStore};
@@ -65,6 +66,12 @@ const DELTA_DIRTY_PAGES: u64 = 16; // 64 KiB mutated (0.39% of 16 MiB)
 const P0_SLEEP_MS: u64 = 180; // Phase-0 sleep window for rvisor Full snapshot
 const P1_WAIT_MS: u64 = 500; // Phase-1 CLOCK_REALTIME window for rvisor Delta & runsc checkpoint
 const P1_POLL_STEP_NS: u64 = 250_000; // 250 us nanosleep step inside CLOCK_REALTIME wait loop
+
+const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+const COLDSTART_TIMEOUT: Duration = Duration::from_secs(30);
+const RUNSC_CMD_TIMEOUT: Duration = Duration::from_secs(30);
+const RUNSC_CLEANUP_TIMEOUT: Duration = Duration::from_secs(10);
+const SESSION_REPLY_GRACE: Duration = Duration::from_secs(5);
 
 const SALT_V0: u64 = 0xA55A_0000_0000_0000;
 const SALT_V1: u64 = 0x5AA5_1111_0000_0000;
@@ -284,17 +291,23 @@ impl X86Asm {
         self.emit(&[0x48, 0x03, 0x44, 0x24, 0x08]); // add rax, [rsp + 8] (tv_nsec)
     }
 
-    /// Wait until `CLOCK_REALTIME` advances by `wait_ms`, sleeping in short `step_ns`
-    /// `nanosleep` increments so BOTH `rvisor` and gVisor `runsc` (which pauses
-    /// `CLOCK_MONOTONIC` across checkpoint/restore while advancing `CLOCK_REALTIME`)
-    /// resume immediately after restore once the wall-clock deadline has elapsed.
-    /// Uses `r13` for the deadline; preserves `rbx`, `r12`, `r14`, `r15`.
-    fn emit_realtime_wait_ms(&mut self, wait_ms: u64, step_ns: u64) {
-        self.emit(&[0x48, 0x83, 0xEC, 0x20]); // sub rsp, 32 ([rsp..16]=ts, [rsp+16..32]=sleep req)
+    /// Set `r13 = CLOCK_REALTIME + wait_ms` (ns). Preserves `rbx`, `r12`, `r14`, `r15`.
+    fn emit_realtime_deadline_ms(&mut self, wait_ms: u64) {
+        self.emit(&[0x48, 0x83, 0xEC, 0x10]); // sub rsp, 16
         self.emit_read_realtime_ns_to_rax();
         self.mov_r64_imm64(2, wait_ms * 1_000_000);
         self.emit(&[0x48, 0x01, 0xD0]); // add rax, rdx
         self.emit(&[0x49, 0x89, 0xC5]); // mov r13, rax (deadline_ns)
+        self.emit(&[0x48, 0x83, 0xC4, 0x10]); // add rsp, 16
+    }
+
+    /// Wait until `CLOCK_REALTIME >= r13`, sleeping in short `step_ns` `nanosleep`
+    /// increments so BOTH `rvisor` and gVisor `runsc` (which pauses
+    /// `CLOCK_MONOTONIC` across checkpoint/restore while advancing `CLOCK_REALTIME`)
+    /// resume immediately after restore once the wall-clock deadline has elapsed.
+    /// Preserves `rbx`, `r12`, `r13`, `r14`, `r15`.
+    fn emit_realtime_wait_until_r13(&mut self, step_ns: u64) {
+        self.emit(&[0x48, 0x83, 0xEC, 0x20]); // sub rsp, 32 ([rsp..16]=ts, [rsp+16..32]=sleep req)
         self.mov_r64_imm64(0, 0);
         self.emit(&[0x48, 0x89, 0x44, 0x24, 0x10]); // mov [rsp + 16], 0 (tv_sec)
         self.mov_r64_imm64(0, step_ns);
@@ -492,8 +505,9 @@ fn build_snapshot_bench_elf(
     a.emit_nanosleep_ms(p0_sleep_ms);
 
     a.emit_touch_pages_stride(0, dirty_pages, SALT_V1);
+    a.emit_realtime_deadline_ms(p1_wait_ms);
     a.emit_write_stdout(b"P1\n");
-    a.emit_realtime_wait_ms(p1_wait_ms, P1_POLL_STEP_NS);
+    a.emit_realtime_wait_until_r13(P1_POLL_STEP_NS);
 
     // Emit immediate post-sleep resume marker so restore benchmarks measure BOTH
     // time-to-first-resumed-syscall (ready) AND full 16 MiB page-fault + verify wall time!
@@ -551,10 +565,59 @@ fn fmt_ms(samples: &[f64]) -> String {
     format!("{med:.2} ms ({min:.2}..{max:.2})")
 }
 
+struct CmdOutput {
+    status: ExitStatus,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    elapsed: Duration,
+}
+
+/// Reap `child` within `timeout`, otherwise kill and reap it and return `None`.
+fn wait_or_kill(child: &mut Child, timeout: Duration) -> Option<ExitStatus> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Some(status),
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_micros(50)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+
+/// Run `cmd` with stdout/stderr redirected to files (never pipes, so a daemonized
+/// grandchild cannot hold them open), killing it if it outlives `timeout`.
+fn run_timeout(cmd: &mut Command, timeout: Duration) -> Result<CmdOutput, String> {
+    let dir = TempDirGuard::new("rvisor-bench-cmd");
+    let out_path = dir.path().join("out");
+    let err_path = dir.path().join("err");
+    let out = fs::File::create(&out_path).map_err(|e| format!("create stdout file: {e}"))?;
+    let err = fs::File::create(&err_path).map_err(|e| format!("create stderr file: {e}"))?;
+    let t0 = Instant::now();
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(out)
+        .stderr(err)
+        .spawn()
+        .map_err(|e| format!("spawn {cmd:?}: {e}"))?;
+    let status = wait_or_kill(&mut child, timeout)
+        .ok_or_else(|| format!("{cmd:?} timed out after {timeout:?}"))?;
+    let elapsed = t0.elapsed();
+    Ok(CmdOutput {
+        status,
+        stdout: fs::read(&out_path).unwrap_or_default(),
+        stderr: fs::read(&err_path).unwrap_or_default(),
+        elapsed,
+    })
+}
+
 fn find_runsc() -> Option<(PathBuf, String)> {
     let candidates = ["/usr/local/bin/runsc", "/usr/bin/runsc", "runsc"];
     for cand in candidates {
-        let out = Command::new(cand).arg("--version").output();
+        let out = run_timeout(Command::new(cand).arg("--version"), PROBE_TIMEOUT);
         if let Ok(out) = out
             && out.status.success()
         {
@@ -579,14 +642,8 @@ fn kvm_available() -> bool {
 }
 
 fn run_command_expect_ok(cmd: &mut Command, label: &str) -> Duration {
-    let t0 = Instant::now();
-    let out = cmd
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
+    let out = run_timeout(cmd, COLDSTART_TIMEOUT)
         .unwrap_or_else(|e| panic!("failed to run {label}: {e}"));
-    let elapsed = t0.elapsed();
     assert!(
         out.status.success(),
         "{label} failed ({:?}): stdout={:?} stderr={:?}",
@@ -599,7 +656,7 @@ fn run_command_expect_ok(cmd: &mut Command, label: &str) -> Duration {
         "{label} missing OK marker: {:?}",
         String::from_utf8_lossy(&out.stdout)
     );
-    elapsed
+    out.elapsed
 }
 
 #[derive(Default)]
@@ -862,6 +919,7 @@ fn bench_rvisor_backend(
 const UNSHARE_SH_DRIVER: &str = r#"
 while IFS= read -r count; do
     [ "$count" = "EXIT" ] && break
+    IFS= read -r t_sec || break
     IFS= read -r out_file || break
     IFS= read -r err_file || break
     set --
@@ -871,7 +929,7 @@ while IFS= read -r count; do
         set -- "$@" "$arg"
         i=$((i + 1))
     done
-    "$@" </dev/null >"$out_file" 2>"$err_file"
+    timeout -k 2 "$t_sec" "$@" </dev/null >"$out_file" 2>"$err_file"
     printf 'RC:%d\n' "$?"
 done
 "#;
@@ -951,13 +1009,11 @@ fn write_oci_bundle(bundle_dir: &Path, guest_elf: &[u8]) -> Result<(), String> {
 }
 
 fn probe_unshare_urm() -> Result<(), String> {
-    let out = Command::new("unshare")
-        .args(["-Urm", "--", "/bin/sh", "-c", "printf OK"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .map_err(|e| format!("unshare -Urm unavailable: {e}"))?;
+    let out = run_timeout(
+        Command::new("unshare").args(["-Urm", "--", "/bin/sh", "-c", "printf OK"]),
+        PROBE_TIMEOUT,
+    )
+    .map_err(|e| format!("unshare -Urm unavailable: {e}"))?;
     if !out.status.success() || out.stdout != b"OK" {
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
         return Err(format!(
@@ -970,26 +1026,27 @@ fn probe_unshare_urm() -> Result<(), String> {
 
 /// Persistent unprivileged `unshare -Urm` OCI command session.
 ///
-/// Every `runsc` invocation runs inside the exact same user+mount namespace with
-/// stdin redirected from `/dev/null` and stdout/stderr redirected to regular files
-/// so background sentry/gofer processes never hold protocol pipes open. `Drop`
-/// guarantees `runsc delete -force` on every tracked container and reaps the
-/// `unshare` child even on panic.
+/// Every `runsc` invocation runs inside the same user+mount namespace under
+/// `timeout(1)`, with stdin from `/dev/null` and stdout/stderr redirected to
+/// regular files so background sentry/gofer processes never hold protocol pipes
+/// open. Replies are read on a separate thread and awaited with a deadline. Any
+/// failure poisons the session; `Drop` then kills and reaps the shell and runs a
+/// fresh, bounded `unshare -Urm -- runsc delete -force` for every tracked container.
 struct UnshareRunscSession {
     child: Child,
-    stdin: BufWriter<ChildStdin>,
-    stdout: BufReader<ChildStdout>,
+    stdin: ChildStdin,
+    replies: mpsc::Receiver<String>,
     runsc_bin: PathBuf,
     root_dir: PathBuf,
     tmp_dir: PathBuf,
     active_cids: Vec<String>,
     cmd_seq: u64,
+    poisoned: bool,
 }
 
 impl UnshareRunscSession {
     fn spawn(runsc_bin: &Path, root_dir: &Path, tmp_dir: &Path) -> Result<Self, String> {
-        let session_err_path = tmp_dir.join("unshare-session.err");
-        let session_err = fs::File::create(&session_err_path)
+        let session_err = fs::File::create(tmp_dir.join("unshare-session.err"))
             .map_err(|e| format!("create session stderr file: {e}"))?;
         let mut child = Command::new("unshare")
             .args(["-Urm", "--", "/bin/sh", "-c", UNSHARE_SH_DRIVER])
@@ -998,27 +1055,27 @@ impl UnshareRunscSession {
             .stderr(Stdio::from(session_err))
             .spawn()
             .map_err(|e| format!("spawn unshare -Urm session: {e}"))?;
-        let stdin = BufWriter::new(
-            child
-                .stdin
-                .take()
-                .ok_or_else(|| "missing unshare stdin".to_owned())?,
-        );
-        let stdout = BufReader::new(
-            child
-                .stdout
-                .take()
-                .ok_or_else(|| "missing unshare stdout".to_owned())?,
-        );
+        let stdin = child.stdin.take().expect("piped stdin");
+        let stdout = child.stdout.take().expect("piped stdout");
+        let (tx, replies) = mpsc::channel();
+        thread::spawn(move || {
+            for line in BufReader::new(stdout).lines() {
+                let Ok(line) = line else { break };
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
         Ok(Self {
             child,
             stdin,
-            stdout,
+            replies,
             runsc_bin: runsc_bin.to_path_buf(),
             root_dir: root_dir.to_path_buf(),
             tmp_dir: tmp_dir.to_path_buf(),
             active_cids: Vec::new(),
             cmd_seq: 0,
+            poisoned: false,
         })
     }
 
@@ -1028,47 +1085,75 @@ impl UnshareRunscSession {
         }
     }
 
+    fn runsc_argv(&self, sub_args: &[&str]) -> Vec<String> {
+        let mut argv = vec![
+            self.runsc_bin.to_string_lossy().into_owned(),
+            format!("--root={}", self.root_dir.display()),
+            "--platform=systrap".to_owned(),
+            "--ignore-cgroups".to_owned(),
+            "--network=none".to_owned(),
+        ];
+        argv.extend(sub_args.iter().map(|a| (*a).to_owned()));
+        argv
+    }
+
     fn runsc_to_files(
         &mut self,
         sub_args: &[&str],
         out_file: &Path,
         err_file: &Path,
+        timeout: Duration,
     ) -> Result<i32, String> {
-        let root_flag = format!("--root={}", self.root_dir.display());
-        let runsc_str = self.runsc_bin.to_string_lossy().into_owned();
-        let mut argv: Vec<String> = Vec::with_capacity(5 + sub_args.len());
-        argv.push(runsc_str);
-        argv.push(root_flag);
-        argv.push("--platform=systrap".to_owned());
-        argv.push("--ignore-cgroups".to_owned());
-        argv.push("--network=none".to_owned());
-        for arg in sub_args {
-            argv.push((*arg).to_owned());
+        if self.poisoned {
+            return Err("unshare -Urm session poisoned by an earlier failure".to_owned());
         }
+        let result = self.exchange(sub_args, out_file, err_file, timeout);
+        self.poisoned |= result.is_err();
+        result
+    }
 
-        writeln!(self.stdin, "{}", argv.len()).map_err(|e| format!("write count: {e}"))?;
-        writeln!(self.stdin, "{}", out_file.display()).map_err(|e| format!("write out: {e}"))?;
-        writeln!(self.stdin, "{}", err_file.display()).map_err(|e| format!("write err: {e}"))?;
+    fn exchange(
+        &mut self,
+        sub_args: &[&str],
+        out_file: &Path,
+        err_file: &Path,
+        timeout: Duration,
+    ) -> Result<i32, String> {
+        let argv = self.runsc_argv(sub_args);
+        let timeout = timeout.max(Duration::from_millis(100));
+        let mut msg = format!(
+            "{}\n{:.3}\n{}\n{}\n",
+            argv.len(),
+            timeout.as_secs_f64(),
+            out_file.display(),
+            err_file.display()
+        );
         for arg in &argv {
-            writeln!(self.stdin, "{arg}").map_err(|e| format!("write arg: {e}"))?;
+            msg.push_str(arg);
+            msg.push('\n');
         }
         self.stdin
-            .flush()
-            .map_err(|e| format!("flush stdin: {e}"))?;
+            .write_all(msg.as_bytes())
+            .and_then(|()| self.stdin.flush())
+            .map_err(|e| format!("write session command: {e}"))?;
 
-        let mut line = String::new();
-        let n = self
-            .stdout
-            .read_line(&mut line)
-            .map_err(|e| format!("read session rc: {e}"))?;
-        if n == 0 {
-            let err_txt =
-                fs::read_to_string(self.tmp_dir.join("unshare-session.err")).unwrap_or_default();
-            return Err(format!(
-                "unshare -Urm session closed unexpectedly: {}",
-                err_txt.trim()
-            ));
-        }
+        let reply_timeout = timeout + SESSION_REPLY_GRACE;
+        let line = match self.replies.recv_timeout(reply_timeout) {
+            Ok(line) => line,
+            Err(RecvTimeoutError::Timeout) => {
+                return Err(format!(
+                    "unshare -Urm session gave no reply to {sub_args:?} within {reply_timeout:?}"
+                ));
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                let err_txt = fs::read_to_string(self.tmp_dir.join("unshare-session.err"))
+                    .unwrap_or_default();
+                return Err(format!(
+                    "unshare -Urm session closed unexpectedly: {}",
+                    err_txt.trim()
+                ));
+            }
+        };
         let code_str = line
             .trim()
             .strip_prefix("RC:")
@@ -1078,44 +1163,49 @@ impl UnshareRunscSession {
             .map_err(|e| format!("parse exit code {code_str:?}: {e}"))
     }
 
-    fn runsc_capture(&mut self, sub_args: &[&str]) -> Result<(i32, String, String), String> {
+    fn runsc_capture(
+        &mut self,
+        sub_args: &[&str],
+        timeout: Duration,
+    ) -> Result<(i32, String, String), String> {
         let seq = self.cmd_seq;
         self.cmd_seq += 1;
         let out_file = self.tmp_dir.join(format!("cmd-{seq}.out"));
         let err_file = self.tmp_dir.join(format!("cmd-{seq}.err"));
-        let rc = self.runsc_to_files(sub_args, &out_file, &err_file)?;
+        let rc = self.runsc_to_files(sub_args, &out_file, &err_file, timeout)?;
         let out_txt = fs::read_to_string(&out_file).unwrap_or_default();
         let err_txt = fs::read_to_string(&err_file).unwrap_or_default();
         Ok((rc, out_txt, err_txt))
     }
 
+    /// Untracks `cid` only once `delete -force` succeeded; otherwise `Drop` retries it.
     fn delete_container(&mut self, cid: &str) {
-        let _ = self.runsc_capture(&["delete", "-force", cid]);
-        self.active_cids.retain(|c| c != cid);
+        if matches!(
+            self.runsc_capture(&["delete", "-force", cid], RUNSC_CLEANUP_TIMEOUT),
+            Ok((0, _, _))
+        ) {
+            self.active_cids.retain(|c| c != cid);
+        }
     }
 }
 
 impl Drop for UnshareRunscSession {
     fn drop(&mut self) {
-        let cids = std::mem::take(&mut self.active_cids);
-        for cid in cids {
-            let _ = self.runsc_capture(&["delete", "-force", &cid]);
+        for cid in self.active_cids.clone() {
+            self.delete_container(&cid);
         }
-        let _ = writeln!(self.stdin, "EXIT");
-        let _ = self.stdin.flush();
-        let deadline = Instant::now() + Duration::from_secs(2);
-        loop {
-            match self.child.try_wait() {
-                Ok(Some(_)) => return,
-                Ok(None) if Instant::now() < deadline => {
-                    thread::sleep(Duration::from_millis(5));
-                }
-                _ => {
-                    let _ = self.child.kill();
-                    let _ = self.child.wait();
-                    return;
-                }
-            }
+        let grace = if self.poisoned {
+            Duration::ZERO
+        } else {
+            let _ = self.stdin.write_all(b"EXIT\n");
+            Duration::from_secs(2)
+        };
+        let _ = wait_or_kill(&mut self.child, grace);
+        for cid in std::mem::take(&mut self.active_cids) {
+            let mut cmd = Command::new("unshare");
+            cmd.args(["-Urm", "--"])
+                .args(self.runsc_argv(&["delete", "-force", &cid]));
+            let _ = run_timeout(&mut cmd, RUNSC_CLEANUP_TIMEOUT);
         }
     }
 }
@@ -1154,6 +1244,36 @@ fn wait_for_file_marker(path: &Path, needle: &[u8], timeout: Duration) -> Option
     }
 }
 
+/// Joins the watcher thread on scope exit, signalling `stop` first so a panic
+/// does not leave it polling until its own deadline.
+struct WatcherGuard<T> {
+    stop: Arc<AtomicBool>,
+    handle: Option<JoinHandle<T>>,
+}
+
+impl<T: Send + 'static> WatcherGuard<T> {
+    fn new(stop: Arc<AtomicBool>, f: impl FnOnce() -> T + Send + 'static) -> Self {
+        Self {
+            stop,
+            handle: Some(thread::spawn(f)),
+        }
+    }
+
+    fn join(mut self) -> T {
+        let handle = self.handle.take().expect("watcher handle");
+        handle.join().expect("join stdout watcher")
+    }
+}
+
+impl<T> Drop for WatcherGuard<T> {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 fn measure_runsc_detach_restore(
     session: &mut UnshareRunscSession,
     bundle_dir: &Path,
@@ -1171,7 +1291,7 @@ fn measure_runsc_detach_restore(
     let stop_w = Arc::clone(&stop);
     let watch_path = out_file.clone();
     let t0 = Instant::now();
-    let watcher = thread::spawn(move || -> (Option<f64>, Option<f64>) {
+    let watcher = WatcherGuard::new(stop, move || -> (Option<f64>, Option<f64>) {
         let mut resumed_ms: Option<f64> = None;
         let mut verified_ms: Option<f64> = None;
         let deadline = t0 + Duration::from_secs(10);
@@ -1207,6 +1327,7 @@ fn measure_runsc_detach_restore(
             ],
             &out_file,
             &err_file,
+            RUNSC_CMD_TIMEOUT,
         )
         .expect("runsc restore --detach session error");
     let cmd_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -1216,8 +1337,7 @@ fn measure_runsc_detach_restore(
         "runsc restore --background={background} --detach {cid} failed (rc={rc}): {err_txt:?}"
     );
 
-    let (resumed_ms, verified_ms) = watcher.join().expect("join stdout watcher");
-    stop.store(true, Ordering::Relaxed);
+    let (resumed_ms, verified_ms) = watcher.join();
     let out_bytes = fs::read(&out_file).unwrap_or_default();
     let resumed_ms = resumed_ms.unwrap_or_else(|| {
         panic!(
@@ -1237,13 +1357,16 @@ fn measure_runsc_detach_restore(
     let stop_deadline = Instant::now() + Duration::from_secs(5);
     loop {
         let (st_rc, st_out, _) = session
-            .runsc_capture(&["state", cid])
+            .runsc_capture(&["state", cid], RUNSC_CLEANUP_TIMEOUT)
             .expect("runsc state after restore");
         if st_rc == 0 && st_out.contains("\"stopped\"") {
             break;
         }
         let (w_rc, w_out, _) = session
-            .runsc_capture(&["wait", cid])
+            .runsc_capture(
+                &["wait", cid],
+                stop_deadline.saturating_duration_since(Instant::now()),
+            )
             .expect("runsc wait after restore");
         if w_rc == 0 {
             assert!(
@@ -1292,6 +1415,7 @@ fn bench_runsc_checkpoint_restore(
             &["create", "--bundle", &bundle_str, &cid_orig],
             &orig_out,
             &orig_err,
+            RUNSC_CMD_TIMEOUT,
         )?;
         if rc != 0 {
             let err_txt = fs::read_to_string(&orig_err).unwrap_or_default();
@@ -1304,7 +1428,8 @@ fn bench_runsc_checkpoint_restore(
             panic!("runsc create trial {trial} failed (rc={rc}): {err_txt:?}");
         }
 
-        let (start_rc, _, start_err) = session.runsc_capture(&["start", &cid_orig])?;
+        let (start_rc, _, start_err) =
+            session.runsc_capture(&["start", &cid_orig], RUNSC_CMD_TIMEOUT)?;
         if start_rc != 0 {
             if trial == 0 {
                 return Err(format!(
@@ -1324,7 +1449,8 @@ fn bench_runsc_checkpoint_restore(
             });
 
         // Verify container is actively running before checkpointing.
-        let (st_rc, st_out, st_err) = session.runsc_capture(&["state", &cid_orig])?;
+        let (st_rc, st_out, st_err) =
+            session.runsc_capture(&["state", &cid_orig], RUNSC_CMD_TIMEOUT)?;
         assert_eq!(st_rc, 0, "runsc state failed: {st_err:?}");
         assert!(
             st_out.contains("\"running\""),
@@ -1334,7 +1460,8 @@ fn bench_runsc_checkpoint_restore(
         // 1. Measure 16 MiB `runsc checkpoint --image-path=<ckpt_dir>`
         let image_flag = format!("--image-path={}", ckpt_dir.display());
         let t_ckpt = Instant::now();
-        let (ck_rc, _, ck_err) = session.runsc_capture(&["checkpoint", &image_flag, &cid_orig])?;
+        let (ck_rc, _, ck_err) =
+            session.runsc_capture(&["checkpoint", &image_flag, &cid_orig], RUNSC_CMD_TIMEOUT)?;
         let ckpt_ms = t_ckpt.elapsed().as_secs_f64() * 1000.0;
         if ck_rc != 0 {
             if trial == 0 {
@@ -1432,6 +1559,7 @@ fn bench_runsc_checkpoint_restore(
             ],
             &fg_out,
             &fg_err,
+            RUNSC_CMD_TIMEOUT,
         )?;
         let fg_ms = t_fg.elapsed().as_secs_f64() * 1000.0;
         let fg_out_bytes = fs::read(&fg_out).unwrap_or_default();
@@ -1453,6 +1581,54 @@ fn bench_runsc_checkpoint_restore(
     }
 
     Ok(m)
+}
+
+const FAKE_RUNSC_SH: &str = r#"#!/bin/sh
+printf '%s\n' "$*" >> "$(dirname "$0")/calls.log"
+case "$*" in *hang*) exec sleep 60 ;; esac
+"#;
+
+#[test]
+fn runsc_session_bounds_wedged_command_and_dead_shell_cleanup() {
+    if let Err(reason) = probe_unshare_urm() {
+        eprintln!("skipping: {reason}");
+        return;
+    }
+    let dir = TempDirGuard::new("rvisor-runsc-session-drop");
+    let fake = dir.path().join("fake-runsc");
+    fs::write(&fake, FAKE_RUNSC_SH).expect("write fake runsc");
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).expect("chmod fake runsc");
+    let root = dir.path().join("root");
+    fs::create_dir_all(&root).expect("mkdir root");
+
+    let mut session = UnshareRunscSession::spawn(&fake, &root, dir.path()).expect("spawn session");
+    let t0 = Instant::now();
+    let (rc, _, _) = session
+        .runsc_capture(&["hang"], Duration::from_secs(1))
+        .expect("reply after shell-side timeout");
+    assert_eq!(rc, 124, "timeout(1) exit code");
+    assert!(t0.elapsed() < Duration::from_secs(5), "{:?}", t0.elapsed());
+
+    session.track_container("cid-orphan");
+    session.child.kill().expect("kill session shell");
+    session.child.wait().expect("reap session shell");
+    assert!(
+        session
+            .runsc_capture(&["state", "cid-orphan"], Duration::from_secs(1))
+            .is_err()
+    );
+    assert!(session.poisoned);
+
+    let t1 = Instant::now();
+    drop(session);
+    assert!(t1.elapsed() < Duration::from_secs(10), "{:?}", t1.elapsed());
+    let calls = fs::read_to_string(dir.path().join("calls.log")).expect("read calls.log");
+    assert!(
+        calls
+            .lines()
+            .any(|l| l.ends_with("delete -force cid-orphan")),
+        "fresh fallback delete missing: {calls:?}"
+    );
 }
 
 #[test]
