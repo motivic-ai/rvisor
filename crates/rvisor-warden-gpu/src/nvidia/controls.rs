@@ -144,6 +144,7 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
             c::NV0000_CTRL_CMD_SYNC_GPU_BOOST_GROUP_INFO => self.boost_groups(&call, mem),
             c::NV0000_CTRL_CMD_GPU_GET_ACTIVE_DEVICE_IDS => self.active_devices(&call, mem),
             c::NV0000_CTRL_CMD_SYSTEM_GET_P2P_CAPS_MATRIX => self.p2p_matrix(&call, mem),
+            c::NV2080_CTRL_CMD_NVLINK_GET_NVLINK_STATUS => self.nvlink_status(&call, mem),
             c::NV2080_CTRL_CMD_GR_GET_INFO => {
                 type P = Nv2080CtrlGrGetInfoParams;
                 self.list_control(
@@ -592,6 +593,65 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
                 out[list..list + 4 * max].copy_from_slice(&guest[list..list + 4 * max]);
             }
             Ok(0)
+        })
+    }
+
+    /// `NV2080_CTRL_CMD_NVLINK_GET_NVLINK_STATUS`: the per-link entries describe the
+    /// remote end (another host GPU or switch), so the answer reaches the guest only when
+    /// the GPU has no enabled link; otherwise `NV_ERR_NOT_SUPPORTED`, as on a GPU without
+    /// NVLink. gVisor forwards it unexamined.
+    fn nvlink_status<M: GuestMemory>(&self, call: &Call<'_>, mem: &M) -> Result<i32> {
+        use crate::abi::structs::{
+            Nv2080CtrlCmdNvlinkGetNvlinkStatusParams as V550,
+            Nv2080CtrlCmdNvlinkGetNvlinkStatusParamsV570 as V570,
+            Nv2080CtrlCmdNvlinkGetNvlinkStatusParamsV580 as V580,
+            Nv2080CtrlCmdNvlinkGetNvlinkStatusParamsV595 as V595,
+            Nv2080CtrlCmdNvlinkGetNvlinkStatusParamsV620 as V620, Nv2080CtrlNvlinkLinkMask,
+            Nv2080CtrlNvlinkLinkMaskV620,
+        };
+        let wide = |links: usize, masks: usize, n: usize| (links + masks, 8 * n);
+        let (c_name, size, extra) = match call.spec.max_payload as usize {
+            V550::SIZE => (V550::C_NAME, V550::SIZE, None),
+            V570::SIZE => (V570::C_NAME, V570::SIZE, None),
+            V580::SIZE => (
+                V580::C_NAME,
+                V580::SIZE,
+                Some(wide(
+                    offset_of!(V580, enabled_links),
+                    offset_of!(Nv2080CtrlNvlinkLinkMask, masks),
+                    1,
+                )),
+            ),
+            V595::SIZE => (
+                V595::C_NAME,
+                V595::SIZE,
+                Some(wide(
+                    offset_of!(V595, enabled_links),
+                    offset_of!(Nv2080CtrlNvlinkLinkMask, masks),
+                    1,
+                )),
+            ),
+            _ => (
+                V620::C_NAME,
+                V620::SIZE,
+                Some(wide(
+                    offset_of!(V620, enabled_links),
+                    offset_of!(Nv2080CtrlNvlinkLinkMaskV620, masks),
+                    2,
+                )),
+            ),
+        };
+        let guest = self.control_params(call, mem, c_name, size)?;
+        self.run_nested(call, mem, Ok(guest), |out| {
+            let mut mask = out[..4].to_vec();
+            if let Some((off, len)) = extra {
+                mask.extend_from_slice(&out[off..off + len]);
+            }
+            Ok(if mask.iter().all(|&b| b == 0) {
+                0
+            } else {
+                c::NV_ERR_NOT_SUPPORTED
+            })
         })
     }
 

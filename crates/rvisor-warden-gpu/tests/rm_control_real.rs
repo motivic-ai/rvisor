@@ -620,3 +620,28 @@ fn boost_groups_active_devices_and_p2p_matrix_name_assigned_gpus_only() {
     assert_eq!((r.ret, r.out.status), (Ok(0), c::NV_ERR_INVALID_ARGUMENT));
     assert_eq!(rig.dispatched(), before);
 }
+
+#[test]
+fn nvlink_status_reaches_the_guest_only_without_links() {
+    let rig = Rig::new();
+    let client = rig.client();
+    let cmd = c::NV2080_CTRL_CMD_NVLINK_GET_NVLINK_STATUS;
+    let size = rig
+        .proxy
+        .driver_abi()
+        .unwrap()
+        .rm_control(cmd)
+        .unwrap()
+        .max_payload as usize;
+    rig.control(client, 0x5D, cmd, &vec![0; size]).ok();
+    rig.hook(move |req, buf| {
+        ((req & 0xFF) as u32 == c::NV_ESC_RM_CONTROL).then(|| {
+            buf[NESTED..NESTED + 4].copy_from_slice(&1u32.to_le_bytes());
+            buf[NESTED + 100] = 0xEE;
+            0
+        })
+    });
+    let r = rig.control(client, 0x5D, cmd, &vec![0; size]);
+    assert_eq!((r.ret, r.out.status), (Ok(0), c::NV_ERR_NOT_SUPPORTED));
+    assert!(r.params.iter().all(|&b| b == 0));
+}
