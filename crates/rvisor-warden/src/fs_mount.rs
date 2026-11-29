@@ -137,7 +137,7 @@ impl SandboxFs {
         content_host: Arc<dyn FileContentHost>,
         config: SandboxFsConfig,
     ) -> Result<Self, WardenError> {
-        let vfs = Vfs::with_tasks(Arc::clone(tasks))?;
+        let vfs = Vfs::with_content_host(Arc::clone(tasks), Arc::clone(&content_host))?;
         let quiescence = Arc::clone(vfs.quiescence());
 
         let (extent_root, tmpfs_root) = match &config.root {
@@ -560,6 +560,7 @@ impl SandboxFs {
             tty.shutdown(&self.vfs, thread);
         }
         self.vfs.close_all_fds(thread, &self.fd_table);
+        self.vfs.release_file_contents(thread);
         self.vfs.unpin_fs_context(thread, self.fs_ctx);
         if let Some(efs) = &self.extent_root {
             let _ = efs.unmount(thread);
@@ -584,7 +585,8 @@ impl Drop for SandboxFs {
 /// empty root with the console on fds 0/1/2. A live snapshot is therefore refused
 /// unless the root is [`RootSource::Empty`] and the init task's fd table (which
 /// description and fd flags each fd has), its cwd, root, umask and controlling
-/// tty, and every tmpfs (`/`, `/tmp`, `/dev/shm`) are as they were at boot.
+/// tty, and every tmpfs (`/`, `/tmp`, `/dev/shm`) are as they were at boot, and
+/// no tmpfs file has been mapped (its pages live in a `FileContent` capture skips).
 /// Not caught: a tmpfs overwrite that keeps its size, status flags set on the
 /// console fds, and writes under `/run/rvisor`.
 #[derive(Clone)]
@@ -630,6 +632,9 @@ impl FsSnapshotGuard {
             |(t, base): &(Weak<TmpFs>, _)| t.upgrade().is_some_and(|t| tmpfs_usage(&t) == *base);
         if !self.tmpfs.iter().all(unchanged) {
             return Some("guest changed a tmpfs");
+        }
+        if vfs.mem_store().ever_paged() {
+            return Some("guest mapped a tmpfs file");
         }
         None
     }
@@ -762,6 +767,12 @@ impl<P: Platform + 'static> FileContentHost for WeakMmHost<P> {
         match self.0.upgrade() {
             Some(mm) => FileContentHost::destroy_file_content(&*mm, thread, fc),
             None => Ok(()),
+        }
+    }
+
+    fn release_file_content(&self, thread: &RegisteredThread, fc: Handle<FileContent>) {
+        if let Some(mm) = self.0.upgrade() {
+            FileContentHost::release_file_content(&*mm, thread, fc);
         }
     }
 }

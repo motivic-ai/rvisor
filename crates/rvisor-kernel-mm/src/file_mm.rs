@@ -298,6 +298,38 @@ impl<P: Platform> MmManager<P> {
         Ok(())
     }
 
+    /// Drop the owner's reference to `fc` (an unlinked, closed file): destroy it now if
+    /// nothing maps it, else when its last mapping goes away (`munmap`, exit), as a Linux
+    /// VMA keeps its file alive.
+    pub fn release_file_content(
+        &self,
+        thread: &RegisteredThread,
+        fc: Handle<FileContent>,
+    ) -> Result<(), MmError> {
+        let fc_slot = self.get_fc_slot(fc)?;
+        {
+            let _fc_w = self
+                .fc_lock
+                .write(&self.fc_table, fc)
+                .ok_or(MmError::InvalidFileContent)?;
+            let mut st = fc_slot
+                .state
+                .try_write()
+                .expect("fc_lock guarantees exclusivity");
+            if st.destroyed {
+                return Err(MmError::InvalidFileContent);
+            }
+            if !st.rmap.is_empty() {
+                st.orphaned = true;
+                return Ok(());
+            }
+        }
+        match self.destroy_file_content(thread, fc) {
+            Err(MmError::Busy) => self.release_file_content(thread, fc),
+            other => other,
+        }
+    }
+
     fn create_file_content_inner(
         &self,
         thread: &RegisteredThread,
@@ -1028,18 +1060,19 @@ impl<P: Platform> MmManager<P> {
     /// Synchronously write-protect all writable mappings in `as_handle` (for M3 snapshots
     /// and Hazard A:F6 testing).
     ///
-    /// For every `MAP_SHARED` file mapping in `as_handle`, also marks the underlying
-    /// `FileContent` copy-on-write and write-protects every other `MAP_SHARED` mapper
-    /// via [`Self::write_protect_file_content`], strictly preserving lock order and never
-    /// holding `AddressSpaceMapping (40)` across `Platform::protect`.
+    /// For every file mapping in `as_handle` (shared or private), also marks the underlying
+    /// `FileContent` copy-on-write and write-protects every `MAP_SHARED` mapper via
+    /// [`Self::write_protect_file_content`], so a later `write_file` copies up instead of
+    /// changing a clean page a snapshot still reads (issue 347). Strictly preserves lock
+    /// order and never holds `AddressSpaceMapping (40)` across `Platform::protect`.
     pub fn write_protect_address_space(
         &self,
         as_handle: Handle<AddressSpace>,
     ) -> Result<(), MmError> {
         let slot = self.get_slot(as_handle)?;
 
-        // Step 1: Under AddressSpaceMapping (40, read), collect all distinct MAP_SHARED FileContents.
-        let shared_fcs: BTreeSet<Handle<FileContent>> = {
+        // Step 1: Under AddressSpaceMapping (40, read), collect all distinct mapped FileContents.
+        let mapped_fcs: BTreeSet<Handle<FileContent>> = {
             let _map_r = self
                 .mapping_lock
                 .read(&self.as_table, as_handle)
@@ -1050,14 +1083,14 @@ impl<P: Platform> MmManager<P> {
                 .expect("mapping_lock guarantees reader safety");
             idx.entries()
                 .iter()
-                .filter(|e| e.is_file_backed() && e.flags.is_shared())
+                .filter(|e| e.is_file_backed())
                 .map(|e| e.file_content)
                 .collect()
         };
 
-        // Step 2: With Level 40 dropped, write-protect every referenced MAP_SHARED FileContent
+        // Step 2: With Level 40 dropped, write-protect every referenced FileContent
         // (strictly Level 50 -> Level 100 across all mappers).
-        for fc in shared_fcs {
+        for fc in mapped_fcs {
             match self.write_protect_file_content(fc) {
                 Ok(()) | Err(MmError::InvalidFileContent) => {}
                 Err(e) => return Err(e),
@@ -1284,6 +1317,7 @@ impl<P: Platform> MmManager<P> {
                 Err(e) => {
                     if had_overlap {
                         self.finish_fixed_unmap_on_error(
+                            thread,
                             as_handle,
                             &slot,
                             map_w,
@@ -1303,6 +1337,7 @@ impl<P: Platform> MmManager<P> {
                 self.remove_single_vma_locked(thread, &mut map_w, &slot, vma_h);
                 if had_overlap {
                     self.finish_fixed_unmap_on_error(
+                        thread,
                         as_handle,
                         &slot,
                         map_w,
@@ -1319,12 +1354,12 @@ impl<P: Platform> MmManager<P> {
             if had_overlap {
                 let Some(active_w) = self.active_lock.write(&self.as_table, as_handle) else {
                     drop(map_w);
-                    self.release_pending_rmap_unpins(&pending_unpins);
+                    self.release_pending_rmap_unpins(thread, &pending_unpins);
                     return Err(MmError::InvalidAddressSpace);
                 };
                 drop(map_w);
                 let unmap_res = self.unmap_active_range_locked(active_w, &slot, start, end);
-                self.release_pending_rmap_unpins(&pending_unpins);
+                self.release_pending_rmap_unpins(thread, &pending_unpins);
                 let released = unmap_res?;
                 self.release_slices(released);
             }
@@ -2957,7 +2992,11 @@ impl<P: Platform> MmManager<P> {
 
     /// Remove temporary `PendingRmapUnpin` entries after `Platform::unmap` completes,
     /// acquiring `fc_lock (50)` with ZERO other locks held.
-    pub(crate) fn release_pending_rmap_unpins(&self, unpins: &[PendingRmapUnpin]) {
+    pub(crate) fn release_pending_rmap_unpins(
+        &self,
+        thread: &RegisteredThread,
+        unpins: &[PendingRmapUnpin],
+    ) {
         if unpins.is_empty() {
             return;
         }
@@ -2966,6 +3005,7 @@ impl<P: Platform> MmManager<P> {
             0,
             "release_pending_rmap_unpins must be invoked with zero kernel locks held"
         );
+        let mut unmapped_orphans = Vec::new();
         for unpin in unpins {
             let Ok(fc_slot) = self.get_fc_slot(unpin.file_content) else {
                 continue;
@@ -2983,9 +3023,15 @@ impl<P: Platform> MmManager<P> {
                 }
                 st.rmap
                     .remove(unpin.file_page_start, unpin.as_handle, unpin.token_handle);
+                if st.orphaned && st.rmap.is_empty() {
+                    unmapped_orphans.push(unpin.file_content);
+                }
                 st.rmap.len()
             };
             fc_w.write(&self.fc_meta).rmap_count = rmap_len as u32;
+        }
+        for fc in unmapped_orphans {
+            let _ = self.destroy_file_content(thread, fc);
         }
     }
 
