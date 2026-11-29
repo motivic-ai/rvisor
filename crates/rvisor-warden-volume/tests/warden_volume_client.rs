@@ -1,4 +1,6 @@
 //! Comprehensive integration test suite for `rvisor-warden-volume` (M9 V2 + V3).
+
+#![forbid(unsafe_code)]
 //!
 //! Covers:
 //! - Uncontended exclusive-lease writes & local POSIX byte-range locks with ZERO service RPCs
@@ -2692,4 +2694,53 @@ fn write_open_auto_falls_back_to_shared_write_and_resume_reconciles_revoked_leas
         b"dirty-before-stop".len() as u64
     );
     assert_eq!(resumed.read(ha2, 0, 32).unwrap(), b"dirty-before-stop");
+}
+
+#[test]
+fn review_fixes_dir_lease_lookup_fresh_size_and_unlock_releases_idle_lease() {
+    let srv = MockVolumeServer::new(15);
+    let blobs = MockBlobStore::new();
+
+    let mount = SharedVolumeMount::mount(
+        MountConfig::new(15, JobId::new(0, 1), PlacementEpoch(1)),
+        Arc::clone(&srv),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+
+    // 1. File created under an active directory lease and written locally MUST report its
+    //    up-to-date size via `lookup()` (not stale `size: 0` from creation time).
+    mount.acquire_dir_lease(ROOT_INODE).unwrap();
+    let f = mount.create(ROOT_INODE, "sized.bin", 0o644, 0, 0).unwrap();
+    let h = mount.open(f.inode, OpenFlags::READ_WRITE).unwrap();
+    mount.write(h, 0, &[0x5Au8; 1234]).unwrap();
+    let looked_up = mount.lookup(ROOT_INODE, "sized.bin").unwrap();
+    assert_eq!(
+        looked_up.size, 1234,
+        "lookup under dir lease must reflect latest written local_size"
+    );
+    mount.close(h).unwrap();
+    mount.flush_dir_batch(ROOT_INODE).unwrap();
+    let looked_up_after_flush = mount.lookup(ROOT_INODE, "sized.bin").unwrap();
+    assert_eq!(looked_up_after_flush.size, 1234);
+
+    // 2. When a write handle is closed while holding a local exclusive byte-range lock, the
+    //    Exclusive lease stays held until `unlock()`, and `unlock()` releases the now-idle lease!
+    let h2 = mount.open(f.inode, OpenFlags::EXCLUSIVE_WRITE).unwrap();
+    assert_eq!(
+        mount.lock(f.inode, 77, LockKind::Exclusive, 0, 0).unwrap(),
+        LockResult::Acquired
+    );
+    mount.write(h2, 0, b"locked-payload").unwrap();
+    mount.close(h2).unwrap();
+    assert!(
+        mount.file_lease(f.inode).is_some(),
+        "lease must remain held while local lock is still active"
+    );
+    mount.unlock(f.inode, 77, 0, 0).unwrap();
+    assert!(
+        mount.file_lease(f.inode).is_none(),
+        "releasing the final local lock after close must release the idle Exclusive lease"
+    );
 }

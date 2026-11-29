@@ -302,7 +302,17 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
     /// Look up `name` inside `parent`, consulting the local directory-lease overlay first.
     pub fn lookup(&self, parent: InodeId, name: &str) -> Result<InodeAttr, VolumeClientError> {
         match self.dir_leases.lookup_local(parent, name) {
-            LocalLookupResult::Hit(attr) => return Ok(attr),
+            LocalLookupResult::Hit(mut attr) => {
+                let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(entry) = cache.inodes.get(&attr.inode) {
+                    attr = entry.attr.clone();
+                    attr.size = entry.local_size;
+                    if let Some(mtime) = entry.dirty_mtime_unix_ms {
+                        attr.mtime_unix_ms = mtime;
+                    }
+                }
+                return Ok(attr);
+            }
             LocalLookupResult::Tombstoned | LocalLookupResult::UnpublishedParentMiss => {
                 return Err(VolumeClientError::NotFound(format!("{parent}/{name}")));
             }
@@ -966,11 +976,12 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
             let step = (PAGE_SIZE - in_page).min(read_len - cursor);
 
             enum PageLookup {
-                Copied,
-                Hole,
+                Copied(usize),
+                Hole(usize),
                 NeedFetch {
                     ext_offset: u64,
                     ext_version: u64,
+                    copy_n: usize,
                     backing: ExtentBacking,
                 },
             }
@@ -984,7 +995,7 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
                 if let Some(dirty) = entry.dirty_pages.get(&page_off) {
                     out[cursor..cursor + step]
                         .copy_from_slice(&dirty.data[in_page..in_page + step]);
-                    PageLookup::Copied
+                    PageLookup::Copied(step)
                 } else if let Some(clean) = entry.find_clean_extent_covering(cur_off) {
                     let ext_rel = (cur_off - clean.extent.file_offset) as usize;
                     let ext_avail = (clean.extent.len as usize).saturating_sub(ext_rel);
@@ -993,37 +1004,51 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
                         let actual_n = copy_n.min(bytes.len().saturating_sub(ext_rel));
                         out[cursor..cursor + actual_n]
                             .copy_from_slice(&bytes[ext_rel..ext_rel + actual_n]);
-                        PageLookup::Copied
+                        PageLookup::Copied(copy_n)
                     } else {
                         PageLookup::NeedFetch {
                             ext_offset: clean.extent.file_offset,
                             ext_version: clean.extent.version,
+                            copy_n,
                             backing: clean.extent.backing.clone(),
                         }
                     }
                 } else {
-                    PageLookup::Hole
+                    // Advance only up to the next clean extent within this page (if any), so a
+                    // sub-page hole never skips a following extent inside the same 4 KiB page.
+                    let hole_n = entry
+                        .clean_extents
+                        .range((cur_off + 1)..)
+                        .next()
+                        .map(|(&next_off, _)| (next_off - cur_off).min(step as u64) as usize)
+                        .unwrap_or(step);
+                    PageLookup::Hole(hole_n)
                 }
             };
 
-            if let PageLookup::NeedFetch {
-                ext_offset,
-                ext_version,
-                backing,
-            } = action
-            {
-                let fetched = self.read_backing(&backing)?;
-                let ext_rel = (cur_off - ext_offset) as usize;
-                let copy_n = step.min(fetched.len().saturating_sub(ext_rel));
-                out[cursor..cursor + copy_n].copy_from_slice(&fetched[ext_rel..ext_rel + copy_n]);
+            let advance = match action {
+                PageLookup::Copied(n) | PageLookup::Hole(n) => n,
+                PageLookup::NeedFetch {
+                    ext_offset,
+                    ext_version,
+                    copy_n,
+                    backing,
+                } => {
+                    let fetched = self.read_backing(&backing)?;
+                    let ext_rel = (cur_off - ext_offset) as usize;
+                    let actual_n = copy_n.min(fetched.len().saturating_sub(ext_rel));
+                    out[cursor..cursor + actual_n]
+                        .copy_from_slice(&fetched[ext_rel..ext_rel + actual_n]);
 
-                let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(entry) = cache.inodes.get_mut(&inode) {
-                    entry.populate_clean_bytes(ext_offset, ext_version, fetched);
+                    let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(entry) = cache.inodes.get_mut(&inode) {
+                        entry.populate_clean_bytes(ext_offset, ext_version, fetched);
+                    }
+                    copy_n
                 }
-            }
+            };
 
-            cursor += step;
+            cursor += advance.max(1);
         }
 
         Ok(out)
@@ -1433,14 +1458,26 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
         start: u64,
         len: u64,
     ) -> Result<(), VolumeClientError> {
+        let mut handled_locally = false;
+        let mut became_idle = false;
         {
             let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(entry) = cache.inodes.get_mut(&inode)
                 && entry.has_active_exclusive_lease()
             {
                 entry.local_locks.unlock(owner, start, len);
-                return Ok(());
+                handled_locally = true;
+                became_idle = entry.open_write_handles == 0
+                    && entry.writable_shared_mmaps == 0
+                    && entry.local_locks.is_empty()
+                    && !entry.has_dirty_data();
             }
+        }
+        if handled_locally {
+            if became_idle {
+                self.maybe_release_idle_lease(inode)?;
+            }
+            return Ok(());
         }
 
         // Non-exclusive unlock (`B:F14.1`): ALWAYS publish dirty data BEFORE unlocking,

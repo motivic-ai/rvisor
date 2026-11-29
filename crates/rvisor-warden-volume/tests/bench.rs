@@ -8,6 +8,8 @@
 //! Automatically scales iteration counts down under debug builds so
 //! `cargo xtask test rvisor-warden-volume` (`--include-ignored`) completes rapidly.
 
+#![forbid(unsafe_code)]
+
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
