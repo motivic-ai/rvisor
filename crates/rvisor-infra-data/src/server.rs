@@ -476,7 +476,8 @@ fn run_accept_loop(
     loop {
         workers.retain(|(h, _)| !h.is_finished());
         if deadline.is_none() && stop.load(Ordering::Relaxed) {
-            let until = shutdown_timeout.and_then(|t| Instant::now().checked_add(t));
+            let began = Instant::now();
+            let until = shutdown_timeout.and_then(|t| began.checked_add(t));
             service.signal_shutdown();
             // What is already in the backlog is served its notice; a later connect is refused.
             if let Some(l) = listener.take() {
@@ -497,6 +498,10 @@ fn run_accept_loop(
             if let Some(hook) = on_writes_stopped.take() {
                 wait_for_dispatches(&workers, reaper, until);
                 hook();
+                eprintln!(
+                    "rvisor-infra-data: Raft node stopped {} ms into the drain",
+                    began.elapsed().as_millis()
+                );
             }
             deadline = Some(until);
         }

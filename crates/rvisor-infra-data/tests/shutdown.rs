@@ -984,7 +984,9 @@ fn raft_rolling_restart_under_load_loses_nothing() {
 /// that real requests were still dispatching at the deadline, or when a write on it ended with
 /// the ambiguous `not leader` of a leader that lost its quorum to a slow host (issue 301). A
 /// stop held by the non-reading client's own request fails the test, and so does any other
-/// unknown outcome.
+/// unknown outcome. The leader logs when it stopped its Raft node: a stop at the deadline fails
+/// the test, and a failover past the deadline after an early stop (an election the host slowed
+/// down) is inconclusive.
 #[test]
 fn raft_leader_stop_is_not_held_by_a_client_that_does_not_read() {
     const DEADLINE: Duration = Duration::from_millis(3_000);
@@ -1041,9 +1043,15 @@ fn raft_leader_stop_is_not_held_by_a_client_that_does_not_read() {
             .lines()
             .find(|l| l.contains("still dispatching"))
             .map(str::to_owned);
+        let raft_stop_ms: u64 = stderr
+            .lines()
+            .find_map(|l| l.strip_prefix("rvisor-infra-data: Raft node stopped "))
+            .and_then(|l| l.split(' ').next()?.parse().ok())
+            .unwrap_or_else(|| panic!("no Raft stop logged: {stderr}"));
         eprintln!(
             "stuck: attempt={attempt} stuck={stuck} led={led} exit_ms={:.1} code={:?} \
-             failover_ms={:.1} unknown_on_stopped_leader={} lost={} duplicated={} cut={cut:?}",
+             raft_stop_ms={raft_stop_ms} failover_ms={:.1} unknown_on_stopped_leader={} lost={} \
+             duplicated={} cut={cut:?}",
             ms(exit),
             status.code(),
             ms(failover),
@@ -1073,16 +1081,19 @@ fn raft_leader_stop_is_not_held_by_a_client_that_does_not_read() {
         } else {
             None
         };
+        let why = why.or_else(|| {
+            // Not held: the leader stopped its node early; the election took the rest.
+            assert!(
+                raft_stop_ms < DEADLINE.as_millis() as u64,
+                "the Raft stop waited {raft_stop_ms} ms"
+            );
+            (failover >= DEADLINE).then_some("the election after an early Raft stop was slow")
+        });
         if let Some(why) = why {
             inconclusive.push(format!("attempt {attempt}: {why}"));
             continue;
         }
         assert!(unknown.is_empty(), "{unknown:?}");
-        // Held, the stop would wait out the deadline and then an election.
-        assert!(
-            failover < DEADLINE,
-            "failover took {failover:?}: the stuck client held the Raft stop"
-        );
         return;
     }
     panic!("no conclusive trial: {inconclusive:?}");
