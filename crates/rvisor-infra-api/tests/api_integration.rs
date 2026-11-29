@@ -1462,3 +1462,65 @@ fn auth_www_authenticate_header_multiplicity_and_empty_cli_api_key_fallback() {
     );
     assert_eq!(accepted.status, 200);
 }
+
+#[test]
+fn cli_refuses_non_loopback_listen_without_a_key() {
+    let tmp = TempDir::new("rvisor-api-open-refused");
+    let out = Command::new(env!("CARGO_BIN_EXE_rvisor-infra-api"))
+        .env_remove("RVISOR_API_KEY")
+        .arg("--listen")
+        .arg("0.0.0.0:0")
+        .arg("--state-dir")
+        .arg(&tmp.0)
+        .output()
+        .expect("run rvisor-infra-api");
+    assert_eq!(out.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("without an API key"),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn cli_api_key_file_guards_a_non_loopback_listener() {
+    let tmp = TempDir::new("rvisor-api-key-file");
+    let key_file = tmp.0.join("api.key");
+    let addr_file = tmp.0.join("api.addr");
+    let state_dir = tmp.0.join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+    fs::write(&key_file, "file-key-123\n").unwrap();
+    let _child = ChildGuard::spawn(
+        Command::new(env!("CARGO_BIN_EXE_rvisor-infra-api"))
+            .env_remove("RVISOR_API_KEY")
+            .arg("--listen")
+            .arg("0.0.0.0:0")
+            .arg("--api-key-file")
+            .arg(&key_file)
+            .arg("--state-dir")
+            .arg(&state_dir)
+            .arg("--addr-file")
+            .arg(&addr_file),
+    );
+    let bound = wait_for_addr_file(&addr_file, Duration::from_secs(5));
+    let addr = SocketAddr::from(([127, 0, 0, 1], bound.port()));
+    let denied = http_send(
+        addr,
+        "GET",
+        "/v1/sandboxes",
+        &[("Accept", "application/json")],
+        "",
+    );
+    assert_eq!(denied.status, 401);
+    let allowed = http_send(
+        addr,
+        "GET",
+        "/v1/sandboxes",
+        &[
+            ("Accept", "application/json"),
+            ("Authorization", "Bearer file-key-123"),
+        ],
+        "",
+    );
+    assert_eq!(allowed.status, 200);
+}
