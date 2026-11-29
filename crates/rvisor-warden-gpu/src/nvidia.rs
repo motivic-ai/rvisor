@@ -34,11 +34,14 @@ use crate::object_tree::{
     RmObjectTree, RmObjectTreeSnapshot,
 };
 use crate::passthrough::{
-    BrokerFdId, BrokerTransport, CapabilityIoctlFilter, CapabilityMask, GuestFd, GuestMemory,
-    IoctlCopyPolicy, IoctlTranslator, MAX_IOCTL_PARAM_BYTES, PassthroughDevice, PassthroughError,
-    PassthroughFd, TransientMapId, TransientMapping, VirtualDeviceKind,
+    BrokerFdId, BrokerTransport, CapabilityIoctlFilter, CapabilityMask, GuestFd, GuestFdTable,
+    GuestMemory, IoctlCopyPolicy, IoctlTranslator, MAX_IOCTL_PARAM_BYTES, PassthroughDevice,
+    PassthroughError, PassthroughFd, TransientMapId, TransientMapping, VirtualDeviceKind,
+    identity_fd_table,
 };
 use crate::pinned::PinId;
+
+mod staged;
 
 // ---------------------------------------------------------------------------
 // NVIDIA ioctl command numbers & constants (public Linux open-gpu ABI values)
@@ -1506,7 +1509,8 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
     }
 
     /// Execute an NVIDIA ioctl through the [`SnapshotGate`] and TOCTOU-immune
-    /// [`PassthroughDevice::dispatch_ioctl`] pipeline.
+    /// [`PassthroughDevice::dispatch_ioctl`] pipeline, resolving descriptors embedded in
+    /// ioctl structs as [`GuestFd`] numbers ([`identity_fd_table`]).
     pub fn ioctl<M: GuestMemory>(
         &self,
         caller: IoctlCaller,
@@ -1516,11 +1520,45 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
         param_len: usize,
         guest_mem: &M,
     ) -> Result<i32, PassthroughError> {
-        let device_kind = self
-            .passthrough
-            .lookup_fd(guest_fd)
-            .map(|fd| fd.device_kind);
+        self.ioctl_with_fds(
+            caller,
+            guest_fd,
+            request,
+            guest_param_addr,
+            param_len,
+            guest_mem,
+            &identity_fd_table,
+        )
+    }
+
+    /// [`Self::ioctl`] with `fds` resolving descriptor numbers embedded in ioctl structs
+    /// (`ctl_fd`, `rmCtrlFd`, event and mapping fds) in the calling task's table.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ioctl_with_fds<M: GuestMemory>(
+        &self,
+        caller: IoctlCaller,
+        guest_fd: GuestFd,
+        request: u64,
+        guest_param_addr: u64,
+        param_len: usize,
+        guest_mem: &M,
+        fds: &dyn GuestFdTable,
+    ) -> Result<i32, PassthroughError> {
+        let entry = self.passthrough.lookup_fd(guest_fd);
+        let device_kind = entry.as_ref().map(|fd| fd.device_kind);
         let is_uvm_fd = matches!(device_kind, Some(VirtualDeviceKind::NvidiaUvm));
+        let is_frontend_fd = matches!(
+            device_kind,
+            Some(VirtualDeviceKind::NvidiaCtl | VirtualDeviceKind::NvidiaGpu { .. })
+        );
+        if caller == IoctlCaller::Guest
+            && is_frontend_fd
+            && extract_frontend_nr(request) == Some(crate::abi::constants::NV_ESC_IOCTL_XFER_CMD)
+        {
+            let (inner, addr, len) =
+                self.unwrap_xfer(request, guest_param_addr, param_len, guest_mem)?;
+            return self.ioctl_with_fds(caller, guest_fd, inner, addr, len, guest_mem, fds);
+        }
 
         // Scope CheckpointHelper bypass strictly to RM control commands on
         // non-UVM frontend FDs (both bare `NV_ESC_RM_CONTROL` and Linux
@@ -1537,6 +1575,14 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
         }
         let creates_state = is_state_creating_ioctl(request, device_kind);
         let _gate_guard = self.gate.enter_operation(helper_bypass, creates_state)?;
+
+        if caller == IoctlCaller::Guest
+            && let Some(fd) = &entry
+            && let Some(res) =
+                self.staged_ioctl(fd, request, guest_param_addr, param_len, guest_mem, fds)
+        {
+            return res;
+        }
 
         let mut translator = NvidiaTranslator {
             caller,
@@ -1573,12 +1619,30 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
 }
 
 fn is_state_creating_ioctl(request: u64, device_kind: Option<VirtualDeviceKind>) -> bool {
-    let is_frontend_alloc =
-        extract_frontend_nr(request) == Some(crate::abi::constants::NV_ESC_RM_ALLOC);
+    use crate::abi::constants as c;
+    let is_frontend_alloc = extract_frontend_nr(request).is_some_and(|nr| {
+        matches!(
+            nr,
+            c::NV_ESC_RM_ALLOC
+                | c::NV_ESC_RM_ALLOC_MEMORY
+                | c::NV_ESC_RM_DUP_OBJECT
+                | c::NV_ESC_RM_MAP_MEMORY
+                | c::NV_ESC_RM_VID_HEAP_CONTROL
+                | c::NV_ESC_ALLOC_OS_EVENT
+        )
+    });
     let is_uvm_state_creating = matches!(
         request,
         UVM_INITIALIZE | UVM_REGISTER_GPU | UVM_ABI_REGISTER_GPU | UVM_ALLOC_MANAGED
-    );
+    ) || u32::try_from(request).is_ok_and(|cmd| {
+        matches!(
+            cmd,
+            c::UVM_REGISTER_GPU_VASPACE
+                | c::UVM_REGISTER_CHANNEL
+                | c::UVM_MAP_EXTERNAL_ALLOCATION
+                | c::UVM_MM_INITIALIZE
+        )
+    });
     match device_kind {
         Some(VirtualDeviceKind::NvidiaCtl | VirtualDeviceKind::NvidiaGpu { .. }) => {
             is_frontend_alloc
