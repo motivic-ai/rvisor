@@ -6,11 +6,12 @@ Owned crates (x86-64 side, shared with `platform-arm64`):
 
 Host environment for all local measurements below:
 - Machine: `wolfram-rtx` (AMD Ryzen 9 9950X3D, 16 cores / 32 threads, 80 GiB RAM)
-- OS/Kernel: Ubuntu 24.04 x86-64 under WSL2 (`Linux 6.6.87.2-microsoft-standard-WSL2`)
+- OS/Kernel: Ubuntu 24.04 x86-64 under WSL 3.0.5 — currently `Linux 6.18.58.1-microsoft-standard-WSL2` (upgraded from `6.6.87.2-microsoft-standard-WSL2` per `#54`; earlier numbers remain labeled with `6.6.87.2`)
 - Toolchain: `rustc 1.100.0` (installed `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl` targets via `rustup target add`)
 - Hardware/kernel probes verified empirically:
   - `PTRACE_SYSEMU`, `PTRACE_GETREGSET(NT_PRSTATUS)`, `PTRACE_GETREGSET(NT_PRFPREG)`: **supported**
   - `SECCOMP_RET_TRAP` + `SIGSYS` `ucontext_t`: **supported**
+  - `PAGEMAP_SCAN` ioctl (`0xc0606610`) & `userfaultfd(UFFD_USER_MODE_ONLY)` with `UFFD_FEATURE_WP_ASYNC` + `UFFD_FEATURE_WP_UNPOPULATED`: **supported** on Linux 6.18.58
   - `/dev/kvm`: **accessible** (KVM API v12, `KVM_CAP_NR_MEMSLOTS = 32764`, `KVM_CAP_EXT_CPUID = 1`, `KVM_CAP_XSAVE = 1`, `KVM_CAP_IMMEDIATE_EXIT = 1`, `KVM_CAP_MANUAL_DIRTY_LOG_PROTECT2 = 3`, `KVM_CAP_X86_DISABLE_EXITS = 14`) via **nested virtualization** (AMD-V under Microsoft Hyper-V). KVM works for full functional verification; **KVM timings under nested virtualization are NOT realistic bare-metal timings** and are always explicitly labeled as such.
   - `arch_prctl(ARCH_SET_CPUID)`: returns `-1` (`ENODEV`, errno 19) on AMD Zen 5 under Hyper-V/WSL2 (`cpu_feature_masking = false` on ptrace/seccomp-trap, `true` on KVM via `KVM_SET_CPUID2`).
 
@@ -18,12 +19,12 @@ Host environment for all local measurements below:
 
 | Piece | Branch / PR | Status | Notes |
 |---|---|---|---|
-| `[contract]` Multi-arch x86-64, per-arch ABI, FP-out-of-Regs, Host region split, object-safe `Platform` (#20) | `platform-x86-arch` / [PR #46](https://github.com/motivic-ai/rvisor/pull/46) | Draft PR open, non-author review running | Next: merge `origin/main` & adapt newly merged `rvisor-kernel-frames` (`R2`) call sites + address review findings |
-| Shared `LinuxHost` + `PortableHost` + `BackingRegistry` (#20 Host contract) | `platform-x86-host` / [PR #52](https://github.com/motivic-ai/rvisor/pull/52) | Draft PR open (stacked on #46), 12/12 passing | Will retarget to `main` after #46 merges; non-author review queued |
+| `[contract]` Multi-arch x86-64, per-arch ABI, FP-out-of-Regs, Host region split, object-safe `Platform` (#20) | `platform-x86-arch` / [PR #46](https://github.com/motivic-ai/rvisor/pull/46) | CI green on x86_64 & arm64; non-author review running | Adapted `rvisor-kernel-frames` (`#35`); next: merge newly landed `platform-arm64-a1` (`#39`) on `main` & apply review findings |
+| Shared `LinuxHost` + `PortableHost` + `BackingRegistry` + `PAGEMAP_SCAN` (#20 Host contract) | `platform-x86-host` / [PR #52](https://github.com/motivic-ai/rvisor/pull/52) | CI green on x86_64 & arm64; non-author review running | Added `BackingDescriptor.file_offset`, shareable read-only `map_readonly_private`, `PAGEMAP_SCAN` fast path, `benches/dirty_pages.rs`, and `BENCHMARKS.md` |
 | x86-64 `PtracePlatform` (`PTRACE_SYSEMU`, Rule H2 stub) | `platform-x86-ptrace` | Parallel agent running | Unblocks `kernel` on x86-64 |
 | x86-64 `SeccompTrapPlatform` (`SECCOMP_RET_TRAP` + shared-mem spin/futex + patching arm) | `platform-x86-systrap` | Parallel agent running | Non-KVM fast backend |
 | x86-64 `KvmPlatform` (K1: warden on host, large memslots + `KVM_GET_DIRTY_LOG` + 4-level PT) | `platform-x86-kvm` | Parallel agent running | KVM baseline + native dirty tracking |
-| Unified trap-cost comparison (native vs ptrace vs seccomp-trap vs KVM) | Pending integration | Queued after backends land | Side-by-side numbers in repo |
+| Unified trap-cost comparison (native vs ptrace vs seccomp-trap vs KVM) | Pending integration | Queued after backends land | Committed bench + `BENCHMARKS.md` (`#51`) |
 
 ## Contracts & Decisions Other Swaths Can Rely On (Issue #20 / PR #46)
 
@@ -37,8 +38,9 @@ Host environment for all local measurements below:
 2. **`Host` region split & test isolation (`rvisor-kernel-core` & `rvisor-kernel-platform::host`):**
    - Single ID type `RegionId(u64)` (replaces `BackingId`).
    - `Host::alloc_region(len)` allocates private anonymous memory (`MAP_PRIVATE | MAP_ANONYMOUS`, zero host fds; rejected by `Platform::map`).
-   - `Host::alloc_backing(len)` allocates shareable guest backing memory (`memfd_create` + `MAP_SHARED` on Linux; accepted by `Platform::map`).
-   - `BackingRegistry` pins shareable descriptors via `Arc<OwnedFd>` so concurrent `release_region`/`unregister_source` cannot close an fd mid-map; `lookup_shareable_backing(RegionId)` rejects private regions.
+   - `Host::alloc_backing(len)` allocates shareable swappable guest backing memory (`memfd_create` + `MAP_SHARED` on Linux, never hugetlbfs; accepted by `Platform::map`).
+   - `Host::map_readonly_private(source_id, offset, len)` maps CoW in the warden and registers `fd: Some(src_fd), file_offset: offset, writable: false, shareable: true` in `BackingRegistry` so `Platform::map` can map it read-only/exec while rejecting writable mappings.
+   - `BackingRegistry` pins shareable descriptors via `Arc<OwnedFd>` so concurrent `release_region`/`unregister_source` cannot close an fd mid-map; `lookup_shareable_backing(RegionId)` rejects private anonymous regions.
    - Additive G1 methods: `discard_pages` (`MADV_DONTNEED` for private anon; `fallocate(FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE)` for memfd; `Unsupported` for private file), `fill_random` (`getrandom`), `boottime_nanos` (`CLOCK_BOOTTIME`).
    - Scoped test override under `rvisor-kernel-core` feature `test-host` (`enter_scoped_host` / `with_scoped_host`).
 3. **Object-safe `&dyn Platform` (`rvisor-kernel-core`):**
@@ -52,12 +54,24 @@ Host environment for all local measurements below:
 
 ## Measurements
 
-### `/proc/self/pagemap` Batched `Host::dirty_pages` Scan (`LinuxHost`, `--release`)
-Measured on `wolfram-rtx` (AMD Ryzen 9 9950X3D, WSL2 Linux 6.6.87.2, 4 KiB pages, 2,048-entry `pread` chunks, 25% pages dirtied, 100 iterations):
-- `PrivateFile` 16 MiB (4,096 pages, 1,024 dirty): **9.3 µs/scan** (441.8 M pages/s, 1,685.2 GiB/s)
-- `SharedMemfd` 16 MiB (4,096 pages, 1,024 dirty): **8.4 µs/scan** (484.9 M pages/s, 1,849.9 GiB/s)
-- `PrivateFile` 64 MiB (16,384 pages, 4,096 dirty): **35.8 µs/scan** (458.2 M pages/s, 1,747.9 GiB/s)
-- `SharedMemfd` 64 MiB (16,384 pages, 4,096 dirty): **34.5 µs/scan** (474.4 M pages/s, 1,809.7 GiB/s)
+### Linux Dirty-Page Scanning (`crates/rvisor-kernel-platform/BENCHMARKS.md`)
+Reproducible command (commit `bb450f8` on `platform-x86-host`):
+`cargo bench -p rvisor-kernel-platform --bench dirty_pages`
+
+Measured on `wolfram-rtx` (AMD Ryzen 9 9950X3D, WSL 3.0.5, **Linux 6.18.58.1-microsoft-standard-WSL2**, 4 KiB pages, `--release`):
+- **`SharedMemfd` 64 MiB (16,384 pages):**
+  - `0% clean`: `pread(2048)` **21.6 µs** vs `PAGEMAP_SCAN` **1.0 µs** (**21.1x faster**, 16.0 G pages/s)
+  - `1% sparse` (164 dirty): `pread` **30.2 µs** vs `PAGEMAP_SCAN` **15.9 µs** (**1.90x faster**)
+  - `25% contiguous` (4,096 dirty): `pread` **64.0 µs** vs `PAGEMAP_SCAN` **37.8 µs** (**1.69x faster**)
+  - `100% dense` (16,384 dirty): `pread` **199.0 µs** vs `PAGEMAP_SCAN` **141.0 µs** (**1.41x faster**)
+  - `25% strided` (4,096 isolated pages): `pread` **67.4 µs** vs `PAGEMAP_SCAN` **73.5 µs** (0.92x)
+- **`PrivateFile` 64 MiB (with read fault-around):** `pread` wins 25%–100% (`152.9–209.5 µs` vs `179.7–308.0 µs` on `PAGEMAP_SCAN`, due to `PAGE_IS_FILE` per-PTE folio lookup).
+- **`UFFD_FEATURE_WP_ASYNC` + `PAGEMAP_SCAN` incremental tracking (64 MiB `SharedMemfd`, zero fault-handler thread):** `10.0 µs` clean scan, `43.7 µs` 1%-dirty scan+rearm, `533.0 ns/page` in-kernel WP fault.
+- **Decision:** `LinuxHost::dirty_pages` uses `PAGEMAP_SCAN` for `SharedMemfd` and `PrivateAnon` on 4 KiB-page Linux 6.7+ (cached runtime fallback to `pread` on `< 6.7`), and batched `pread(2048)` for `PrivateFile`.
+
+Prior Linux 6.6.87.2 measurement (before `#54`, `tests/host_tests.rs`, `--release`, 25% strided dirty, sparse file without explicit fault-around, batched `pread(2048)` only):
+- `PrivateFile`: 16 MiB `9.3 µs` (441.8 Mp/s), 64 MiB `35.8 µs` (457.3 Mp/s)
+- `SharedMemfd`: 16 MiB `8.4 µs` (487.5 Mp/s), 64 MiB `34.5 µs` (475.1 Mp/s)
 
 ### Trap Cost Across Backends
 *(Pending completion of `platform-x86-ptrace`, `platform-x86-systrap`, and `platform-x86-kvm`.)*
