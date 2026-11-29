@@ -150,6 +150,123 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 9 filtered out; fini
 4. **Default 512 KiB NIC ring with `SHM_NIC_MAX_MSG_LEN = 65_824` bytes**:
    - Sizing `default_shm_nic_ring_config()` from `RingConfig::nic_default()` with `max_msg_len = 32 + 65_536 + 256` guarantees full 64 KiB TCP GSO payloads plus IPv6/TCP/options headers traverse without truncation while staying interoperable with `rvisor_ring::NicFrameMeta`.
 
+### Native arm64 Run (Issue `#373`)
+
+One invocation, run by the orchestrator on a rented machine and posted on issue `#373`. The
+x86-64 column repeats the medians above so both can be read in one place. It is a different
+host, kernel and commit: not a comparison, and a gap between the columns decides nothing.
+
+- **Command**: `cargo bench -q -p rvisor-worker-switch --bench nic_ring_bench` under
+  `timeout 1500`, from a clean clone of `main`. Exit `0`.
+- **Commit**: `3cd2f55`
+- **Toolchain / profile**: `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `bench` profile (optimised).
+- **Machine**: rented native arm64, Neoverse-V1 (Graviton3), 8 vCPUs, 30 GiB, 4 KiB pages, Linux
+  `7.0.0-1018-aws`, Ubuntu 24.04.5. Nothing else ran on it.
+- **Repetitions**: one, so there is no spread.
+
+| Case | arm64, this run | x86-64 median above (`c2d92a7`; different host, not a comparison) |
+|---|---:|---:|
+| 64 KiB GSO, `InMemoryNicPort`, Gbps | 237.41 | 629.39 |
+| 64 KiB GSO, `SharedMemNicPort` 0-alloc, Gbps | 145.93 | 219.12 |
+| 64 KiB GSO, `SharedMemNicPort` via `NicPort::tx_dequeue_batch`, Gbps | 18.61 | 23.26 |
+| 64 KiB GSO, `UnixNicPort`, Gbps | 19.29 | 19.57 |
+| 1,500 B batches, `SharedMemNicPort`, Mpps | 3.232 | 8.644 |
+| 1,500 B batches, `InMemoryNicPort`, Mpps | 1.638 | 3.513 |
+| 1,500 B batches, `UnixNicPort`, Mpps | 0.497 | 0.753 |
+| 64 B round trip, `SharedMemNicPort` spin, p50 / p99 us | 0.68 / 4.06 | 0.21 / 4.10 |
+| 64 B round trip, `InMemoryNicPort` spin, p50 / p99 us | 1.04 / 6.42 | 0.35 / 0.56 |
+| 64 B round trip, `SharedMemNicPort` `eventfd` `spin=0`, p50 / p99 us | 8.75 / 12.87 | 51.72 / 99.26 |
+| 64 B round trip, `SharedMemNicPort` `eventfd` idle 50 us, p50 / p99 us | 9.12 / 13.71 | 51.80 / 117.03 |
+| 64 B round trip, `UnixNicPort`, p50 / p99 us | 10.51 / 14.27 | 30.54 / 54.17 |
+| Cutover drain of 64 frames, `SharedMemNicPort`, p50 / p99 us | 13.28 / 19.38 | 5.77 / 8.59 |
+| Cutover drain of 64 frames, `UnixNicPort`, p50 / p99 us | 1.43 / 1.85 | 1.66 / 3.30 |
+| Cutover drain of 64 frames, `InMemoryNicPort`, p50 / p99 us | 0.55 / 0.60 | 0.22 / 0.28 |
+
+What it decides, comparing rows of this one invocation:
+
+1. **Decision 1 holds on arm64.** `SharedMemNicPort` moves 1,500 B batches at 6.5x `UnixNicPort`
+   and 2.0x `InMemoryNicPort`, and its spinning 64 B round trip is 0.68 us against
+   `UnixNicPort`'s 10.51 us.
+2. **Decision 2 holds.** The 0-alloc receive path carries 64 KiB frames at 145.93 Gbps against
+   18.61 Gbps through the allocating `NicPort::tx_dequeue_batch`, which is level with
+   `UnixNicPort` (19.29 Gbps).
+3. **Decision 3 holds in substance, not in its figure.** Draining 64 queued frames out of shared
+   memory took 13.28 us p50 / 19.38 us p99 here, not under 10 us. It is still microseconds.
+4. **Nothing closer is settled.** A blocking `eventfd` round trip (8.75 us) and a Unix stream
+   round trip (10.51 us) are near each other, and one run has no spread to judge that by.
+
+Not run: a second invocation; warden and switch in separate processes (threads of one process
+here, as above); 64 KiB pages (the machine has 4 KiB pages).
+
+<details>
+<summary>Machine facts printed by the setup step (verbatim from issue 373)</summary>
+
+```text
+net.core.rmem_max = 4194304
+net.core.wmem_max = 4194304
+step=sysctl exit=0
+7.0.0-1018-aws
+4096
+CPU(s):                                  8
+Model name:                              Neoverse-V1
+Flags:                                   fp asimd evtstrm aes pmull sha1 sha2 crc32 atomics fphp asimdhp cpuid asimdrdm jscvt fcma lrcpc dcpop sha3 sm3 sm4 asimddp sha512 sve asimdfhm dit uscat ilrcpc flagm paca pacg dcpodp svei8mm svebf16 i8mm bf16 dgh rng
+               total        used        free      shared  buff/cache   available
+Mem:              30           1          26           0           3          29
+PRETTY_NAME="Ubuntu 24.04.5 LTS"
+rustc 1.100.0 (0ef1bc386 2026-11-09)
+```
+
+</details>
+
+<details>
+<summary>Raw output: <code>nic_ring_bench</code> on native arm64 at <code>3cd2f55</code> (verbatim from issue 373)</summary>
+
+```text
+=== rvisor-worker-switch nic_ring_bench ===
+warning: unused workspace dependency `rvisor-infra-data`
+  --> Cargo.toml:49:1
+   |
+49 | rvisor-infra-data = { path = "crates/rvisor-infra-data" }
+   | ^^^^^^^^^^^^^^^^^
+   |
+   = note: `cargo::unused_workspace_dependencies` is set to `warn` by default
+help: consider removing the workspace dependency `rvisor-infra-data`
+warning: unused workspace dependency `rvisor-warden-guestfs`
+  --> Cargo.toml:36:1
+   |
+36 | rvisor-warden-guestfs = { path = "crates/rvisor-warden-guestfs" }
+   | ^^^^^^^^^^^^^^^^^^^^^
+   |
+help: consider removing the workspace dependency `rvisor-warden-guestfs`
+=== rvisor-worker-switch NIC Transport Benchmark (InMemory vs SharedMem vs Unix) ===
+
+=== 1. 64 KiB GSO Throughput (8192 x 65596 B frames, 2-thread TX -> Switch) ===
+  InMemoryNicPort            |   237.41 Gbps |   2210.4 ns/frame | bytes=537362432
+  SharedMemNicPort (NicPort) |    18.61 Gbps |  28198.4 ns/frame | bytes=537362432
+  SharedMemNicPort (0-alloc) |   145.93 Gbps |   3596.1 ns/frame | bytes=537362432
+  UnixNicPort                |    19.29 Gbps |  27206.6 ns/frame | bytes=537362432
+
+=== 2. 1,500 B MTU Batch Throughput (100000 x 1500 B frames, batch=32) ===
+  InMemoryNicPort  |   1.638 Mpps |   19.65 Gbps | elapsed=0.061s
+  SharedMemNicPort |   3.232 Mpps |   38.78 Gbps | elapsed=0.031s
+  UnixNicPort      |   0.497 Mpps |    5.97 Gbps | elapsed=0.201s
+
+=== 3. 64 B Ping-Pong Round-Trip Latency (p50 / p99 us) ===
+  InMemoryNicPort (spin)                 | n=10000 | mean=   1.52 us | p50=   1.04 us | p99=   6.42 us
+  SharedMemNicPort (spin=4096)           | n=10000 | mean=   0.75 us | p50=   0.68 us | p99=   4.06 us
+  SharedMemNicPort (eventfd spin=0)      | n= 5000 | mean=   8.90 us | p50=   8.75 us | p99=  12.87 us
+  SharedMemNicPort (eventfd-idle 50us)   | n= 1000 | mean=   9.34 us | p50=   9.12 us | p99=  13.71 us
+  UnixNicPort (framed unix stream)       | n= 5000 | mean=   9.93 us | p50=  10.51 us | p99=  14.27 us
+
+=== 4. Live-Move Cutover Drain Latency (64 queued x 1,500 B RX frames) ===
+  InMemoryNicPort  | n= 500 | p50=   0.55 us (   8.6 ns/frame) | p99=   0.60 us
+  SharedMemNicPort | n= 500 | p50=  13.28 us ( 207.6 ns/frame) | p99=  19.38 us
+  UnixNicPort      | n= 200 | p50=   1.43 us (  22.4 ns/frame) | p99=   1.85 us
+step=nic_ring_bench exit=0
+```
+
+</details>
+
 ### What Was Not Measured Here
 
 - Multi-process NUMA / cross-socket scaling across 64+ sandboxes on bare-metal Linux (measured across threads on a single WSL2 Linux 6.18.58 host).
@@ -321,10 +438,156 @@ Run 2:
    trip. A 200 us window tried earlier (uncommitted run) burned `~250%` of a core under trickle
    traffic. Reopen on a quiet bare-metal host if spin shows an RTT win beyond spread there.
 
+### Native arm64 Run (Issue `#373`)
+
+One invocation of 5 interleaved trials, run by the orchestrator on a rented machine and posted
+on issue `#373`. The x86-64 columns repeat the medians above so both can be read in one place.
+They come from a different, loaded host and another commit: not a comparison, and a gap between
+the columns decides nothing.
+
+- **Command**: `ulimit -n 65536`, then
+  `cargo bench -q -p rvisor-worker-switch --bench l2_wakeup_bench` under `timeout 1500`, from a
+  clean clone of `main`. Exit `0`.
+- **Commit**: `c41fb73`. The other five benchmarks of issue `#373` ran at `3cd2f55` on a first
+  machine of the same shape. There this one exited `101`: the session's soft open-file limit was
+  1024 and the idle window panicked with "Too many open files" (output below). It ran again alone
+  on a second machine after `main` had moved. No commit between `3cd2f55` and `c41fb73` touches
+  `crates/rvisor-worker-switch` or `crates/rvisor-ring`.
+- **Toolchain / profile**: `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `bench` profile (optimised).
+- **Machine**: rented native arm64, Neoverse-V1, 8 vCPUs, 30 GiB, 4 KiB pages, Linux
+  `7.0.0-1018-aws`, Ubuntu 24.04.5. Nothing else ran on it.
+- **Open files**: 100 idle pumps hold 14 descriptors each (counted on x86-64 Linux 6.18). The
+  benchmark now reads its soft limit from `/proc/self/limits` before measuring and exits `1`
+  with the limit it needs (1,436 as counted there) when the limit is lower.
+
+| Strategy | RTT p50 (us) | RTT p99 (us) | pump CPU / RTT (us) | idle CPU, 100 pumps (% core) | trickle CPU, 100 pumps (% core) |
+|---|---:|---:|---:|---:|---:|
+| blocking, 25ms (old) | 21.84 `[21.50–22.06]` | 29.16 `[28.10–29.78]` | 18.13 `[17.61–18.82]` | 1.167 `[1.159–1.223]` | 8.52 `[8.42–8.77]` |
+| inline TX | 15.56 `[15.48–15.73]` | 22.67 `[21.72–23.03]` | 8.95 `[8.61–9.24]` | 0.061 `[0.058–0.061]` | 3.93 `[3.87–3.98]` |
+| inline TX + 25us spin | 7.07 `[7.00–7.10]` | 13.40 `[12.59–13.97]` | 14.83 `[14.63–14.85]` | 0.059 `[0.059–0.061]` | 29.05 `[28.97–29.06]` |
+| inline TX + 50us spin | 7.07 `[6.89–7.25]` | 13.59 `[12.28–14.52]` | 14.65 `[14.36–14.72]` | 0.060 `[0.058–0.065]` | 54.06 `[54.04–54.07]` |
+
+The x86-64 medians above (`d1eb164`, run 1 / run 2; different host, not a comparison):
+
+| Strategy | RTT p50 (us) | pump CPU / RTT (us) | idle CPU (% core) | trickle CPU (% core) |
+|---|---:|---:|---:|---:|
+| blocking, 25ms (old) | 166.55 / 160.03 | 111.93 / 107.26 | 7.940 / 6.950 | 40.98 / 43.62 |
+| inline TX | 47.86 / 32.77 | 32.10 / 25.00 | 0.225 / 0.196 | 18.48 / 14.86 |
+| inline TX + 25us spin | 86.22 / 96.76 | 73.30 / 87.69 | 0.211 / 0.196 | 43.22 / 41.76 |
+| inline TX + 50us spin | 34.38 / 33.21 | 66.99 / 71.23 | 0.214 / 0.204 | 69.87 / 67.02 |
+
+What it decides, comparing rows of this one invocation (spreads are over its 5 trials):
+
+1. **Decisions 1 and 2 hold on a quiet arm64 machine.** Inline TX against the old pump: RTT p50
+   15.56 against 21.84 us, pump CPU per round trip 8.95 against 18.13 us, 100 idle pumps 0.061%
+   against 1.167% of a core, trickle 3.93% against 8.52%. No spread overlaps in any column. The
+   RTT gain is beyond spread here, which the loaded x86-64 host could not show.
+2. **Decision 3 (RX spin off) meets the condition it set for being reopened**, except that this
+   is a rented 8-vCPU machine that was not said to be bare metal. A 25 us spin window halves RTT p50, 7.07
+   `[7.00–7.10]` against 15.56 `[15.48–15.73]` us. The price in the same run is 14.83 against
+   8.95 us of pump CPU per round trip and 29.05% against 3.93% of a core for 100 trickling pumps
+   (7.4x). A 50 us window gives the same RTT for 54.06% of a core, so it has no case. The default
+   (`rx_spin = 0`) is not changed by this record: it is one invocation on one machine, and the
+   trade is 8.5 us per round trip against CPU spent spinning in every sandbox that receives
+   traffic.
+
+Not run: a second invocation; this benchmark on the same machine and commit as the other five;
+warden and switch in separate processes; the production switch loop (the bench's switch thread
+spins); 64 KiB pages.
+
+<details>
+<summary>Raw output: <code>l2_wakeup_bench</code> on native arm64 at <code>c41fb73</code>, open-file limit raised (verbatim from issue 373)</summary>
+
+```text
+open files before: soft 1024 hard 1048576
+open files now: soft 65536
+=== rvisor-worker-switch l2_wakeup_bench ===
+warning: unused workspace dependency `rvisor-infra-data`
+  --> Cargo.toml:50:1
+   |
+50 | rvisor-infra-data = { path = "crates/rvisor-infra-data" }
+   | ^^^^^^^^^^^^^^^^^
+   |
+   = note: `cargo::unused_workspace_dependencies` is set to `warn` by default
+help: consider removing the workspace dependency `rvisor-infra-data`
+warning: unused workspace dependency `rvisor-warden-guestfs`
+  --> Cargo.toml:36:1
+   |
+36 | rvisor-warden-guestfs = { path = "crates/rvisor-warden-guestfs" }
+   | ^^^^^^^^^^^^^^^^^^^^^
+   |
+help: consider removing the workspace dependency `rvisor-warden-guestfs`
+=== L2 wakeup strategy: WardenShmNicPump + Switch local forwarding ===
+trials=5 rtt=200+2000 x 64 B echo | idle/trickle: 100 pumps, 3 s window, trickle 1 frame/pump/10 ms
+  trial 1 | blocking, 25ms (old)     | rtt p50=  21.84 us p99=  28.10 us cpu/rtt= 18.13 us | idle= 1.223% | trickle=  8.77%
+  trial 1 | inline TX                | rtt p50=  15.48 us p99=  22.74 us cpu/rtt=  9.24 us | idle= 0.058% | trickle=  3.97%
+  trial 1 | inline TX + 25us spin    | rtt p50=   7.00 us p99=  13.40 us cpu/rtt= 14.63 us | idle= 0.059% | trickle= 29.05%
+  trial 1 | inline TX + 50us spin    | rtt p50=   7.25 us p99=  13.03 us cpu/rtt= 14.72 us | idle= 0.059% | trickle= 54.06%
+  trial 2 | blocking, 25ms (old)     | rtt p50=  21.50 us p99=  29.42 us cpu/rtt= 17.61 us | idle= 1.167% | trickle=  8.48%
+  trial 2 | inline TX                | rtt p50=  15.57 us p99=  22.45 us cpu/rtt=  8.95 us | idle= 0.061% | trickle=  3.87%
+  trial 2 | inline TX + 25us spin    | rtt p50=   7.10 us p99=  12.59 us cpu/rtt= 14.83 us | idle= 0.059% | trickle= 28.97%
+  trial 2 | inline TX + 50us spin    | rtt p50=   7.07 us p99=  12.28 us cpu/rtt= 14.70 us | idle= 0.058% | trickle= 54.07%
+  trial 3 | blocking, 25ms (old)     | rtt p50=  22.06 us p99=  29.16 us cpu/rtt= 18.82 us | idle= 1.163% | trickle=  8.42%
+  trial 3 | inline TX                | rtt p50=  15.56 us p99=  21.72 us cpu/rtt=  8.61 us | idle= 0.061% | trickle=  3.98%
+  trial 3 | inline TX + 25us spin    | rtt p50=   7.07 us p99=  13.97 us cpu/rtt= 14.85 us | idle= 0.059% | trickle= 29.05%
+  trial 3 | inline TX + 50us spin    | rtt p50=   7.11 us p99=  13.59 us cpu/rtt= 14.65 us | idle= 0.061% | trickle= 54.07%
+  trial 4 | blocking, 25ms (old)     | rtt p50=  22.00 us p99=  29.78 us cpu/rtt= 18.72 us | idle= 1.159% | trickle=  8.77%
+  trial 4 | inline TX                | rtt p50=  15.73 us p99=  23.03 us cpu/rtt=  9.21 us | idle= 0.059% | trickle=  3.89%
+  trial 4 | inline TX + 25us spin    | rtt p50=   7.04 us p99=  12.72 us cpu/rtt= 14.67 us | idle= 0.059% | trickle= 29.06%
+  trial 4 | inline TX + 50us spin    | rtt p50=   6.89 us p99=  14.52 us cpu/rtt= 14.36 us | idle= 0.060% | trickle= 54.04%
+  trial 5 | blocking, 25ms (old)     | rtt p50=  21.52 us p99=  28.55 us cpu/rtt= 17.77 us | idle= 1.168% | trickle=  8.52%
+  trial 5 | inline TX                | rtt p50=  15.51 us p99=  22.67 us cpu/rtt=  8.64 us | idle= 0.061% | trickle=  3.93%
+  trial 5 | inline TX + 25us spin    | rtt p50=   7.09 us p99=  13.47 us cpu/rtt= 14.83 us | idle= 0.061% | trickle= 29.01%
+  trial 5 | inline TX + 50us spin    | rtt p50=   7.07 us p99=  14.23 us cpu/rtt= 14.63 us | idle= 0.065% | trickle= 54.06%
+
+| Strategy | RTT p50 (us) | RTT p99 (us) | pump CPU / RTT (us) | idle CPU, 100 pumps (% core) | trickle CPU, 100 pumps (% core) |
+|---|---:|---:|---:|---:|---:|
+| blocking, 25ms (old) | 21.84 `[21.50–22.06]` | 29.16 `[28.10–29.78]` | 18.13 `[17.61–18.82]` | 1.167 `[1.159–1.223]` | 8.52 `[8.42–8.77]` |
+| inline TX | 15.56 `[15.48–15.73]` | 22.67 `[21.72–23.03]` | 8.95 `[8.61–9.24]` | 0.061 `[0.058–0.061]` | 3.93 `[3.87–3.98]` |
+| inline TX + 25us spin | 7.07 `[7.00–7.10]` | 13.40 `[12.59–13.97]` | 14.83 `[14.63–14.85]` | 0.059 `[0.059–0.061]` | 29.05 `[28.97–29.06]` |
+| inline TX + 50us spin | 7.07 `[6.89–7.25]` | 13.59 `[12.28–14.52]` | 14.65 `[14.36–14.72]` | 0.060 `[0.058–0.065]` | 54.06 `[54.04–54.07]` |
+step=l2_wakeup_bench exit=0
+```
+
+</details>
+
+<details>
+<summary>Raw output: the first attempt at <code>3cd2f55</code>, soft open-file limit 1024, exit 101 (verbatim from issue 373)</summary>
+
+```text
+=== rvisor-worker-switch l2_wakeup_bench ===
+warning: unused workspace dependency `rvisor-infra-data`
+  --> Cargo.toml:49:1
+   |
+49 | rvisor-infra-data = { path = "crates/rvisor-infra-data" }
+   | ^^^^^^^^^^^^^^^^^
+   |
+   = note: `cargo::unused_workspace_dependencies` is set to `warn` by default
+help: consider removing the workspace dependency `rvisor-infra-data`
+warning: unused workspace dependency `rvisor-warden-guestfs`
+  --> Cargo.toml:36:1
+   |
+36 | rvisor-warden-guestfs = { path = "crates/rvisor-warden-guestfs" }
+   | ^^^^^^^^^^^^^^^^^^^^^
+   |
+help: consider removing the workspace dependency `rvisor-warden-guestfs`
+=== L2 wakeup strategy: WardenShmNicPump + Switch local forwarding ===
+trials=5 rtt=200+2000 x 64 B echo | idle/trickle: 100 pumps, 3 s window, trickle 1 frame/pump/10 ms
+
+thread 'main' (4107) panicked at crates/rvisor-worker-switch/benches/l2_wakeup_bench.rs:390:10:
+idle pump: Ring(Io(Os { code: 24, kind: TooManyOpenFiles, message: "Too many open files" }))
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+error: bench failed, to rerun pass `-p rvisor-worker-switch --bench l2_wakeup_bench`
+step=l2_wakeup_bench exit=101
+```
+
+</details>
+
 ### What Was Not Measured Here
 
-- Bare-metal or non-virtualised Linux, arm64: wakeup cost under WSL2 nested virtualisation is
-  likely much higher than bare metal, which inflates every hop this change removes.
+- Bare-metal Linux: wakeup cost under WSL2 nested virtualisation is likely much higher than
+  bare metal, which inflates every hop this change removes. One native arm64 run on a rented
+  machine is recorded above.
 - A quiet host: other agents were compiling throughout (load figures above).
 - Cross-process warden/switch (`SCM_RIGHTS`); both pumps and the switch run in one process.
 - A production switch loop: `Switch` has no blocking wait yet (`run_until` sleeps, the bench loop
@@ -441,9 +704,230 @@ What one intra-region tunnel datagram costs to authenticate: the sender builds `
 5. **AES-128-GCM encrypt is the fastest option by 3.3-3.9x over `ring::hmac`** (439-534 ns per 1,500 B) and would also add confidentiality, but it is not adopted here. It needs a new wire version (a per-datagram nonce or sequence on every intra-region frame and a 16 B tag in place of the 32 B HMAC), and it makes the region-wide `tunnel_key` depend on every switch and edge never repeating a nonce, across restarts too. A repeated GCM nonce exposes the authentication key and allows forgeries; HMAC has no such failure mode. If the end-to-end MAC cost is still significant after this change, this is the next candidate, with per-sender nonce prefixes and a key that is new for every process lifetime.
 6. **One MAC per 65,000 B GSO super-frame is not adopted.** With `ring::hmac` it costs 54-59 us against 72-80 us for 44 per-segment MACs (about 25% less). But the tunnel never carries super-frames: `Switch` cuts inner TCP GSO frames into MSS segments (`segment_tcp_gso`) before UDP encapsulation, and each segment is its own datagram that the edge verifies and forwards on its own. A MAC over the super-frame would mean sending datagrams larger than the MTU (IP fragmentation on a real NIC), or the receiver putting the pieces back together before it can verify any of them.
 
+### Native arm64 Run (Issue `#373`)
+
+One invocation of 5 interleaved rounds, run by the orchestrator on a rented machine and posted
+on issue `#373`. The x86-64 column repeats the three invocations above so both can be read in
+one place. It is a different host, kernel and commit: not a comparison, and a gap between the
+columns decides nothing.
+
+- **Command**: `cargo bench -q -p rvisor-worker-switch --bench tunnel_mac_bench` under
+  `timeout 1500`, from a clean clone of `main`. Exit `0`.
+- **Commit**: `3cd2f55`
+- **Toolchain / profile**: `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `bench` profile (optimised).
+- **Machine**: rented native arm64, Neoverse-V1 (Graviton3), 8 vCPUs, 30 GiB, 4 KiB pages, Linux
+  `7.0.0-1018-aws`, Ubuntu 24.04.5. CPU flags include `aes pmull sha1 sha2 sha3 sha512`. Nothing
+  else ran on it.
+- **Repetitions**: one invocation; median `[min-max]` over its 5 rounds, ns per encode + verify.
+
+| MAC | arm64, 1 x 1,500 B | arm64, 1 x 65,000 B | arm64, 44 x <=1,500 B | x86-64 above, 1 x 1,500 B (`2623bf4`, invocations 1 / 2 / 3; different host, not a comparison) |
+|---|---:|---:|---:|---:|
+| crate path, no MAC (Layer 3 baseline) | 135.4 `[135.1-135.6]` | 2,479.3 `[2,478.8-2,490.0]` | 6,128.1 `[6,123.1-6,135.9]` | 79 / 66 / 71 |
+| pure-Rust HMAC-SHA256 (old) | 15,853.4 `[15,851.6-15,854.2]` | 567,617.1 `[567,507.1-567,857.3]` | 689,393.6 `[689,262.1-690,277.8]` | 11,488 / 9,149 / 10,874 |
+| `ring::hmac`, key built per packet | 2,489.1 `[2,480.2-2,489.9]` | 81,680.6 `[81,668.2-81,694.8]` | 108,821.3 `[108,447.3-108,889.7]` | 1,790 / 1,644 / 1,741 |
+| crate path, HMAC-SHA256 (shipped, via `ring::hmac`) | 2,616.5 `[2,611.9-2,618.4]` | 81,450.0 `[81,443.4-81,464.5]` | 113,967.2 `[113,883.7-114,128.2]` | 1,871 / 1,831 / 1,900 |
+| `ring::hmac`, cached key | 2,376.1 `[2,366.9-2,379.0]` | 81,565.9 `[81,559.7-81,583.6]` | 103,828.6 `[103,639.3-103,983.5]` | 1,700 / 1,602 / 1,720 |
+| `ring` AES-128-GCM, MAC only | 3,339.8 `[3,338.0-3,342.3]` | 134,250.2 `[134,112.1-134,424.4]` | 145,542.0 `[145,425.6-145,581.1]` | 1,815 / 1,745 / 1,984 |
+| `ring` AES-128-GCM, encrypt | 1,067.2 `[1,066.4-1,067.8]` | 30,202.3 `[30,187.3-30,233.0]` | 47,109.1 `[46,922.0-47,113.8]` | 458 / 439 / 534 |
+| `ring` ChaCha20-Poly1305, MAC only | 1,953.6 `[1,949.9-1,958.9]` | 55,687.4 `[55,670.8-55,715.6]` | 85,344.1 `[85,232.7-85,446.4]` | 995 / 975 / 1,134 |
+| `ring` ChaCha20-Poly1305, encrypt | 3,220.2 `[3,217.8-3,221.8]` | 110,100.9 `[110,088.8-110,251.2]` | 140,176.0 `[140,158.4-140,207.4]` | 1,344 / 1,288 / 1,445 |
+
+What it decides, comparing rows of this one invocation against the numbered decisions above:
+
+1. **Decision 2 (`ring::hmac` shipped) holds on arm64.** The crate path costs 2,616.5 ns per
+   1,500 B segment against 15,853.4 ns for the old pure-Rust HMAC, 6.1x, with round spreads
+   under 0.3% of either. The MAC is 95% of the crate path's per-segment cost (135.4 ns without).
+2. **Decision 3 (cached key or key per packet) reads differently here, and stays undecided.** The
+   cached key is 4.5% faster at 1,500 B (2,376.1 against 2,489.1 ns) and 4.6% at 44 segments,
+   and the round spreads do not overlap, where on x86-64 they did. One invocation on one
+   machine; what shipped is unchanged.
+3. **Decision 4 holds more strongly.** AES-128-GCM over AAD only costs 34% more than `ring::hmac`
+   here (3,339.8 against 2,489.1 ns). ChaCha20-Poly1305 MAC-only is 1.27x faster than `ring::hmac`.
+4. **Decision 5 is unchanged.** AES-128-GCM encrypt is still the fastest row, 2.3x faster than
+   `ring::hmac` (1,067.2 ns). The reasons it is not adopted are about nonces, not speed.
+5. **Decision 6 is unchanged.** One MAC over a 65,000 B super-frame costs 25% less than 44
+   per-segment MACs (81,680.6 against 108,821.3 ns), as on x86-64, and the tunnel still never
+   carries a super-frame.
+
+Not run: a second invocation, so there is no spread between invocations; more than one thread;
+any network I/O; an arm64 CPU without the SHA2 and AES instructions.
+
+<details>
+<summary>Raw output: <code>tunnel_mac_bench</code> on native arm64 at <code>3cd2f55</code> (verbatim from issue 373)</summary>
+
+```text
+=== rvisor-worker-switch tunnel_mac_bench ===
+warning: unused workspace dependency `rvisor-infra-data`
+  --> Cargo.toml:49:1
+   |
+49 | rvisor-infra-data = { path = "crates/rvisor-infra-data" }
+   | ^^^^^^^^^^^^^^^^^
+   |
+   = note: `cargo::unused_workspace_dependencies` is set to `warn` by default
+help: consider removing the workspace dependency `rvisor-infra-data`
+warning: unused workspace dependency `rvisor-warden-guestfs`
+  --> Cargo.toml:36:1
+   |
+36 | rvisor-warden-guestfs = { path = "crates/rvisor-warden-guestfs" }
+   | ^^^^^^^^^^^^^^^^^^^^^
+   |
+help: consider removing the workspace dependency `rvisor-warden-guestfs`
+round 1 | crate path, no MAC (L3 baseline)   | 1 x 1,500 B  |      135.1 ns/op |   88.80 Gbps
+round 1 | crate path, no MAC (L3 baseline)   | 1 x 65,000 B |     2490.0 ns/op |  208.84 Gbps
+round 1 | crate path, no MAC (L3 baseline)   | 44 x <=1,500 B |     6134.2 ns/op |   84.77 Gbps
+round 1 | crate path, HMAC-SHA256 (shipped)  | 1 x 1,500 B  |     2611.9 ns/op |    4.59 Gbps
+round 1 | crate path, HMAC-SHA256 (shipped)  | 1 x 65,000 B |    81446.7 ns/op |    6.38 Gbps
+round 1 | crate path, HMAC-SHA256 (shipped)  | 44 x <=1,500 B |   113883.7 ns/op |    4.57 Gbps
+round 1 | pure-Rust HMAC-SHA256 (old)        | 1 x 1,500 B  |    15852.2 ns/op |    0.76 Gbps
+round 1 | pure-Rust HMAC-SHA256 (old)        | 1 x 65,000 B |   567621.5 ns/op |    0.92 Gbps
+round 1 | pure-Rust HMAC-SHA256 (old)        | 44 x <=1,500 B |   689264.9 ns/op |    0.75 Gbps
+round 1 | ring::hmac, key per packet         | 1 x 1,500 B  |     2480.2 ns/op |    4.84 Gbps
+round 1 | ring::hmac, key per packet         | 1 x 65,000 B |    81693.4 ns/op |    6.37 Gbps
+round 1 | ring::hmac, key per packet         | 44 x <=1,500 B |   108447.3 ns/op |    4.79 Gbps
+round 1 | ring::hmac, cached key             | 1 x 1,500 B  |     2366.9 ns/op |    5.07 Gbps
+round 1 | ring::hmac, cached key             | 1 x 65,000 B |    81569.1 ns/op |    6.37 Gbps
+round 1 | ring::hmac, cached key             | 44 x <=1,500 B |   103737.7 ns/op |    5.01 Gbps
+round 1 | ring AES-128-GCM, MAC only         | 1 x 1,500 B  |     3338.0 ns/op |    3.59 Gbps
+round 1 | ring AES-128-GCM, MAC only         | 1 x 65,000 B |   134112.1 ns/op |    3.88 Gbps
+round 1 | ring AES-128-GCM, MAC only         | 44 x <=1,500 B |   145425.6 ns/op |    3.58 Gbps
+round 1 | ring AES-128-GCM, encrypt          | 1 x 1,500 B  |     1066.4 ns/op |   11.25 Gbps
+round 1 | ring AES-128-GCM, encrypt          | 1 x 65,000 B |    30187.3 ns/op |   17.23 Gbps
+round 1 | ring AES-128-GCM, encrypt          | 44 x <=1,500 B |    46922.0 ns/op |   11.08 Gbps
+round 1 | ring ChaCha20-Poly1305, MAC only   | 1 x 1,500 B  |     1949.9 ns/op |    6.15 Gbps
+round 1 | ring ChaCha20-Poly1305, MAC only   | 1 x 65,000 B |    55670.8 ns/op |    9.34 Gbps
+round 1 | ring ChaCha20-Poly1305, MAC only   | 44 x <=1,500 B |    85232.7 ns/op |    6.10 Gbps
+round 1 | ring ChaCha20-Poly1305, encrypt    | 1 x 1,500 B  |     3217.8 ns/op |    3.73 Gbps
+round 1 | ring ChaCha20-Poly1305, encrypt    | 1 x 65,000 B |   110185.0 ns/op |    4.72 Gbps
+round 1 | ring ChaCha20-Poly1305, encrypt    | 44 x <=1,500 B |   140177.4 ns/op |    3.71 Gbps
+round 2 | crate path, no MAC (L3 baseline)   | 1 x 1,500 B  |      135.6 ns/op |   88.51 Gbps
+round 2 | crate path, no MAC (L3 baseline)   | 1 x 65,000 B |     2479.3 ns/op |  209.74 Gbps
+round 2 | crate path, no MAC (L3 baseline)   | 44 x <=1,500 B |     6128.1 ns/op |   84.86 Gbps
+round 2 | crate path, HMAC-SHA256 (shipped)  | 1 x 1,500 B  |     2616.7 ns/op |    4.59 Gbps
+round 2 | crate path, HMAC-SHA256 (shipped)  | 1 x 65,000 B |    81450.0 ns/op |    6.38 Gbps
+round 2 | crate path, HMAC-SHA256 (shipped)  | 44 x <=1,500 B |   113967.2 ns/op |    4.56 Gbps
+round 2 | pure-Rust HMAC-SHA256 (old)        | 1 x 1,500 B  |    15854.2 ns/op |    0.76 Gbps
+round 2 | pure-Rust HMAC-SHA256 (old)        | 1 x 65,000 B |   567507.1 ns/op |    0.92 Gbps
+round 2 | pure-Rust HMAC-SHA256 (old)        | 44 x <=1,500 B |   690277.8 ns/op |    0.75 Gbps
+round 2 | ring::hmac, key per packet         | 1 x 1,500 B  |     2489.9 ns/op |    4.82 Gbps
+round 2 | ring::hmac, key per packet         | 1 x 65,000 B |    81668.2 ns/op |    6.37 Gbps
+round 2 | ring::hmac, key per packet         | 44 x <=1,500 B |   108791.7 ns/op |    4.78 Gbps
+round 2 | ring::hmac, cached key             | 1 x 1,500 B  |     2376.5 ns/op |    5.05 Gbps
+round 2 | ring::hmac, cached key             | 1 x 65,000 B |    81565.1 ns/op |    6.38 Gbps
+round 2 | ring::hmac, cached key             | 44 x <=1,500 B |   103828.6 ns/op |    5.01 Gbps
+round 2 | ring AES-128-GCM, MAC only         | 1 x 1,500 B  |     3341.4 ns/op |    3.59 Gbps
+round 2 | ring AES-128-GCM, MAC only         | 1 x 65,000 B |   134182.0 ns/op |    3.88 Gbps
+round 2 | ring AES-128-GCM, MAC only         | 44 x <=1,500 B |   145581.1 ns/op |    3.57 Gbps
+round 2 | ring AES-128-GCM, encrypt          | 1 x 1,500 B  |     1067.8 ns/op |   11.24 Gbps
+round 2 | ring AES-128-GCM, encrypt          | 1 x 65,000 B |    30212.7 ns/op |   17.21 Gbps
+round 2 | ring AES-128-GCM, encrypt          | 44 x <=1,500 B |    47112.1 ns/op |   11.04 Gbps
+round 2 | ring ChaCha20-Poly1305, MAC only   | 1 x 1,500 B  |     1953.6 ns/op |    6.14 Gbps
+round 2 | ring ChaCha20-Poly1305, MAC only   | 1 x 65,000 B |    55687.4 ns/op |    9.34 Gbps
+round 2 | ring ChaCha20-Poly1305, MAC only   | 44 x <=1,500 B |    85344.1 ns/op |    6.09 Gbps
+round 2 | ring ChaCha20-Poly1305, encrypt    | 1 x 1,500 B  |     3220.2 ns/op |    3.73 Gbps
+round 2 | ring ChaCha20-Poly1305, encrypt    | 1 x 65,000 B |   110251.2 ns/op |    4.72 Gbps
+round 2 | ring ChaCha20-Poly1305, encrypt    | 44 x <=1,500 B |   140176.0 ns/op |    3.71 Gbps
+round 3 | crate path, no MAC (L3 baseline)   | 1 x 1,500 B  |      135.4 ns/op |   88.64 Gbps
+round 3 | crate path, no MAC (L3 baseline)   | 1 x 65,000 B |     2478.8 ns/op |  209.78 Gbps
+round 3 | crate path, no MAC (L3 baseline)   | 44 x <=1,500 B |     6123.1 ns/op |   84.92 Gbps
+round 3 | crate path, HMAC-SHA256 (shipped)  | 1 x 1,500 B  |     2618.4 ns/op |    4.58 Gbps
+round 3 | crate path, HMAC-SHA256 (shipped)  | 1 x 65,000 B |    81464.5 ns/op |    6.38 Gbps
+round 3 | crate path, HMAC-SHA256 (shipped)  | 44 x <=1,500 B |   114018.9 ns/op |    4.56 Gbps
+round 3 | pure-Rust HMAC-SHA256 (old)        | 1 x 1,500 B  |    15851.6 ns/op |    0.76 Gbps
+round 3 | pure-Rust HMAC-SHA256 (old)        | 1 x 65,000 B |   567857.3 ns/op |    0.92 Gbps
+round 3 | pure-Rust HMAC-SHA256 (old)        | 44 x <=1,500 B |   689469.7 ns/op |    0.75 Gbps
+round 3 | ring::hmac, key per packet         | 1 x 1,500 B  |     2489.1 ns/op |    4.82 Gbps
+round 3 | ring::hmac, key per packet         | 1 x 65,000 B |    81694.8 ns/op |    6.37 Gbps
+round 3 | ring::hmac, key per packet         | 44 x <=1,500 B |   108821.3 ns/op |    4.78 Gbps
+round 3 | ring::hmac, cached key             | 1 x 1,500 B  |     2379.0 ns/op |    5.04 Gbps
+round 3 | ring::hmac, cached key             | 1 x 65,000 B |    81565.9 ns/op |    6.38 Gbps
+round 3 | ring::hmac, cached key             | 44 x <=1,500 B |   103983.5 ns/op |    5.00 Gbps
+round 3 | ring AES-128-GCM, MAC only         | 1 x 1,500 B  |     3342.3 ns/op |    3.59 Gbps
+round 3 | ring AES-128-GCM, MAC only         | 1 x 65,000 B |   134424.4 ns/op |    3.87 Gbps
+round 3 | ring AES-128-GCM, MAC only         | 44 x <=1,500 B |   145542.0 ns/op |    3.57 Gbps
+round 3 | ring AES-128-GCM, encrypt          | 1 x 1,500 B  |     1067.7 ns/op |   11.24 Gbps
+round 3 | ring AES-128-GCM, encrypt          | 1 x 65,000 B |    30202.3 ns/op |   17.22 Gbps
+round 3 | ring AES-128-GCM, encrypt          | 44 x <=1,500 B |    47113.8 ns/op |   11.04 Gbps
+round 3 | ring ChaCha20-Poly1305, MAC only   | 1 x 1,500 B  |     1953.5 ns/op |    6.14 Gbps
+round 3 | ring ChaCha20-Poly1305, MAC only   | 1 x 65,000 B |    55680.5 ns/op |    9.34 Gbps
+round 3 | ring ChaCha20-Poly1305, MAC only   | 44 x <=1,500 B |    85338.5 ns/op |    6.09 Gbps
+round 3 | ring ChaCha20-Poly1305, encrypt    | 1 x 1,500 B  |     3221.8 ns/op |    3.72 Gbps
+round 3 | ring ChaCha20-Poly1305, encrypt    | 1 x 65,000 B |   110098.9 ns/op |    4.72 Gbps
+round 3 | ring ChaCha20-Poly1305, encrypt    | 44 x <=1,500 B |   140207.4 ns/op |    3.71 Gbps
+round 4 | crate path, no MAC (L3 baseline)   | 1 x 1,500 B  |      135.4 ns/op |   88.64 Gbps
+round 4 | crate path, no MAC (L3 baseline)   | 1 x 65,000 B |     2478.9 ns/op |  209.77 Gbps
+round 4 | crate path, no MAC (L3 baseline)   | 44 x <=1,500 B |     6135.9 ns/op |   84.75 Gbps
+round 4 | crate path, HMAC-SHA256 (shipped)  | 1 x 1,500 B  |     2616.5 ns/op |    4.59 Gbps
+round 4 | crate path, HMAC-SHA256 (shipped)  | 1 x 65,000 B |    81443.4 ns/op |    6.38 Gbps
+round 4 | crate path, HMAC-SHA256 (shipped)  | 44 x <=1,500 B |   114128.2 ns/op |    4.56 Gbps
+round 4 | pure-Rust HMAC-SHA256 (old)        | 1 x 1,500 B  |    15853.5 ns/op |    0.76 Gbps
+round 4 | pure-Rust HMAC-SHA256 (old)        | 1 x 65,000 B |   567544.9 ns/op |    0.92 Gbps
+round 4 | pure-Rust HMAC-SHA256 (old)        | 44 x <=1,500 B |   689262.1 ns/op |    0.75 Gbps
+round 4 | ring::hmac, key per packet         | 1 x 1,500 B  |     2489.2 ns/op |    4.82 Gbps
+round 4 | ring::hmac, key per packet         | 1 x 65,000 B |    81680.6 ns/op |    6.37 Gbps
+round 4 | ring::hmac, key per packet         | 44 x <=1,500 B |   108848.8 ns/op |    4.78 Gbps
+round 4 | ring::hmac, cached key             | 1 x 1,500 B  |     2376.1 ns/op |    5.05 Gbps
+round 4 | ring::hmac, cached key             | 1 x 65,000 B |    81583.6 ns/op |    6.37 Gbps
+round 4 | ring::hmac, cached key             | 44 x <=1,500 B |   103849.6 ns/op |    5.01 Gbps
+round 4 | ring AES-128-GCM, MAC only         | 1 x 1,500 B  |     3339.8 ns/op |    3.59 Gbps
+round 4 | ring AES-128-GCM, MAC only         | 1 x 65,000 B |   134250.2 ns/op |    3.87 Gbps
+round 4 | ring AES-128-GCM, MAC only         | 44 x <=1,500 B |   145519.9 ns/op |    3.57 Gbps
+round 4 | ring AES-128-GCM, encrypt          | 1 x 1,500 B  |     1067.1 ns/op |   11.25 Gbps
+round 4 | ring AES-128-GCM, encrypt          | 1 x 65,000 B |    30195.1 ns/op |   17.22 Gbps
+round 4 | ring AES-128-GCM, encrypt          | 44 x <=1,500 B |    47109.1 ns/op |   11.04 Gbps
+round 4 | ring ChaCha20-Poly1305, MAC only   | 1 x 1,500 B  |     1958.9 ns/op |    6.13 Gbps
+round 4 | ring ChaCha20-Poly1305, MAC only   | 1 x 65,000 B |    55705.4 ns/op |    9.33 Gbps
+round 4 | ring ChaCha20-Poly1305, MAC only   | 44 x <=1,500 B |    85446.4 ns/op |    6.09 Gbps
+round 4 | ring ChaCha20-Poly1305, encrypt    | 1 x 1,500 B  |     3220.8 ns/op |    3.73 Gbps
+round 4 | ring ChaCha20-Poly1305, encrypt    | 1 x 65,000 B |   110088.8 ns/op |    4.72 Gbps
+round 4 | ring ChaCha20-Poly1305, encrypt    | 44 x <=1,500 B |   140158.4 ns/op |    3.71 Gbps
+round 5 | crate path, no MAC (L3 baseline)   | 1 x 1,500 B  |      135.3 ns/op |   88.66 Gbps
+round 5 | crate path, no MAC (L3 baseline)   | 1 x 65,000 B |     2481.1 ns/op |  209.59 Gbps
+round 5 | crate path, no MAC (L3 baseline)   | 44 x <=1,500 B |     6127.9 ns/op |   84.86 Gbps
+round 5 | crate path, HMAC-SHA256 (shipped)  | 1 x 1,500 B  |     2616.0 ns/op |    4.59 Gbps
+round 5 | crate path, HMAC-SHA256 (shipped)  | 1 x 65,000 B |    81459.8 ns/op |    6.38 Gbps
+round 5 | crate path, HMAC-SHA256 (shipped)  | 44 x <=1,500 B |   113935.4 ns/op |    4.56 Gbps
+round 5 | pure-Rust HMAC-SHA256 (old)        | 1 x 1,500 B  |    15853.4 ns/op |    0.76 Gbps
+round 5 | pure-Rust HMAC-SHA256 (old)        | 1 x 65,000 B |   567617.1 ns/op |    0.92 Gbps
+round 5 | pure-Rust HMAC-SHA256 (old)        | 44 x <=1,500 B |   689393.6 ns/op |    0.75 Gbps
+round 5 | ring::hmac, key per packet         | 1 x 1,500 B  |     2483.3 ns/op |    4.83 Gbps
+round 5 | ring::hmac, key per packet         | 1 x 65,000 B |    81679.4 ns/op |    6.37 Gbps
+round 5 | ring::hmac, key per packet         | 44 x <=1,500 B |   108889.7 ns/op |    4.78 Gbps
+round 5 | ring::hmac, cached key             | 1 x 1,500 B  |     2373.1 ns/op |    5.06 Gbps
+round 5 | ring::hmac, cached key             | 1 x 65,000 B |    81559.7 ns/op |    6.38 Gbps
+round 5 | ring::hmac, cached key             | 44 x <=1,500 B |   103639.3 ns/op |    5.02 Gbps
+round 5 | ring AES-128-GCM, MAC only         | 1 x 1,500 B  |     3339.7 ns/op |    3.59 Gbps
+round 5 | ring AES-128-GCM, MAC only         | 1 x 65,000 B |   134291.9 ns/op |    3.87 Gbps
+round 5 | ring AES-128-GCM, MAC only         | 44 x <=1,500 B |   145545.0 ns/op |    3.57 Gbps
+round 5 | ring AES-128-GCM, encrypt          | 1 x 1,500 B  |     1067.2 ns/op |   11.24 Gbps
+round 5 | ring AES-128-GCM, encrypt          | 1 x 65,000 B |    30233.0 ns/op |   17.20 Gbps
+round 5 | ring AES-128-GCM, encrypt          | 44 x <=1,500 B |    47073.8 ns/op |   11.05 Gbps
+round 5 | ring ChaCha20-Poly1305, MAC only   | 1 x 1,500 B  |     1955.4 ns/op |    6.14 Gbps
+round 5 | ring ChaCha20-Poly1305, MAC only   | 1 x 65,000 B |    55715.6 ns/op |    9.33 Gbps
+round 5 | ring ChaCha20-Poly1305, MAC only   | 44 x <=1,500 B |    85417.0 ns/op |    6.09 Gbps
+round 5 | ring ChaCha20-Poly1305, encrypt    | 1 x 1,500 B  |     3219.7 ns/op |    3.73 Gbps
+round 5 | ring ChaCha20-Poly1305, encrypt    | 1 x 65,000 B |   110100.9 ns/op |    4.72 Gbps
+round 5 | ring ChaCha20-Poly1305, encrypt    | 44 x <=1,500 B |   140175.4 ns/op |    3.71 Gbps
+
+=== Encode + verify, single thread, 5 interleaved rounds: median [min-max] ns/op (payload Gbps at median) ===
+| MAC | 1 x 1,500 B | 1 x 65,000 B | 44 x <=1,500 B |
+|---|---:|---:|---:|
+| crate path, no MAC (L3 baseline) | 135.4 [135.1-135.6] (88.64 Gbps) | 2479.3 [2478.8-2490.0] (209.74 Gbps) | 6128.1 [6123.1-6135.9] (84.86 Gbps) |
+| crate path, HMAC-SHA256 (shipped) | 2616.5 [2611.9-2618.4] (4.59 Gbps) | 81450.0 [81443.4-81464.5] (6.38 Gbps) | 113967.2 [113883.7-114128.2] (4.56 Gbps) |
+| pure-Rust HMAC-SHA256 (old) | 15853.4 [15851.6-15854.2] (0.76 Gbps) | 567617.1 [567507.1-567857.3] (0.92 Gbps) | 689393.6 [689262.1-690277.8] (0.75 Gbps) |
+| ring::hmac, key per packet | 2489.1 [2480.2-2489.9] (4.82 Gbps) | 81680.6 [81668.2-81694.8] (6.37 Gbps) | 108821.3 [108447.3-108889.7] (4.78 Gbps) |
+| ring::hmac, cached key | 2376.1 [2366.9-2379.0] (5.05 Gbps) | 81565.9 [81559.7-81583.6] (6.38 Gbps) | 103828.6 [103639.3-103983.5] (5.01 Gbps) |
+| ring AES-128-GCM, MAC only | 3339.8 [3338.0-3342.3] (3.59 Gbps) | 134250.2 [134112.1-134424.4] (3.87 Gbps) | 145542.0 [145425.6-145581.1] (3.57 Gbps) |
+| ring AES-128-GCM, encrypt | 1067.2 [1066.4-1067.8] (11.24 Gbps) | 30202.3 [30187.3-30233.0] (17.22 Gbps) | 47109.1 [46922.0-47113.8] (11.04 Gbps) |
+| ring ChaCha20-Poly1305, MAC only | 1953.6 [1949.9-1958.9] (6.14 Gbps) | 55687.4 [55670.8-55715.6] (9.34 Gbps) | 85344.1 [85232.7-85446.4] (6.09 Gbps) |
+| ring ChaCha20-Poly1305, encrypt | 3220.2 [3217.8-3221.8] (3.73 Gbps) | 110100.9 [110088.8-110251.2] (4.72 Gbps) | 140176.0 [140158.4-140207.4] (3.71 Gbps) |
+step=tunnel_mac_bench exit=0
+```
+
+</details>
+
 ### What Was Not Measured Here
 
-- arm64 (ARMv8 SHA2 / AES instructions), and x86-64 CPUs without SHA-NI.
+- x86-64 CPUs without SHA-NI, and arm64 beyond the one run above (a CPU with the ARMv8 SHA2 / AES instructions).
 - More than one thread, and any network I/O: the numbers are CPU cost only.
 - `UDP_SEGMENT` / `UDP_GRO` and the end-to-end effect, which is in `crates/rvisor-infra-edge/BENCHMARKS.md`.
 
