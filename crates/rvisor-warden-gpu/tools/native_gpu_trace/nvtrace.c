@@ -212,7 +212,8 @@ static size_t safe_copy(void *dst, uintptr_t src, size_t len) {
     if (!src || !len) return 0;
     if (!no_pvm) {
         struct iovec l = {dst, len}, r = {(void *)src, len};
-        long pid = rsys(SYS_getpid);
+        // Our own memory: a vfork child shares it, and hooks pass foreign children through.
+        long pid = self_pid;
         long n = rsys(SYS_process_vm_readv, pid, &l, 1L, &r, 1L, 0L);
         if (n >= 0) return n;
         if (errno == EFAULT) {
