@@ -366,6 +366,8 @@ for i in 1 2 3 4 5; do
 done
 ```
 
+This loop selects the backend only at the commit it ran at. Since #251 the bench clears `RVISOR_PLATFORM` for the warden unless `--rvisor-platforms` is given, so from there on the same comparison is one invocation with `--rvisor-platforms systrap,ptrace`.
+
 | Metric | `native` (all 10 runs) | `runsc` | `rvisor` `SeccompTrapPlatform` (5 runs) | `rvisor` `PtracePlatform` (5 runs) |
 |---|---|---|---|---|
 | Start-up (p50 per run) | `0.14–0.17 ms` | *(empty: `runsc` not installed in the VM)* | `6.97–8.09 ms` (median `7.33 ms`) | `7.05–7.95 ms` (median `7.70 ms`) |
@@ -395,7 +397,9 @@ for i in 1 2 3 4 5; do
 done
 ```
 
-Each invocation measures `native` and `runsc` again next to one `rvisor` backend, so those two columns have 10 samples and each `rvisor` column has 5. Cells are the median with the range across runs in brackets; all 60 cells of the 10 tables were measured (no failure, no empty cell other than the native snapshot and restore, which have no meaning).
+This loop selects the backend only at the commit it ran at. Since #251 the bench clears `RVISOR_PLATFORM` for the warden unless `--rvisor-platforms` is given, so from there on the same comparison is one invocation with `--rvisor-platforms systrap,ptrace`.
+
+Each invocation measures `native` and `runsc` again next to one `rvisor` backend, so those two columns have 10 samples and each `rvisor` column has 5. Cells are the median with the range across runs in brackets; all 160 measurable cells of the 10 tables were measured (no failure; the only empty cells are the 20 native snapshot and restore cells, which have no meaning).
 
 | Metric | `native` (10 runs) | `runsc` systrap (10 runs) | `rvisor` `SeccompTrapPlatform` (5 runs) | `rvisor` `PtracePlatform` (5 runs) |
 |---|---|---|---|---|
@@ -807,14 +811,14 @@ host: linux/aarch64 (11 CPUs) | workload: freestanding-static-elf (6-syscall zer
 
 ## Verbatim Raw Output — Native Arm64 Three-Column Run (Commit `ea8ca39`, Rented Arm64 VM, Issue 14)
 
-As posted by the orchestrator in issue 14 (comment `7260962621`, the part before the second branch is checked out), which had already removed cargo's `Compiling` and `Downloaded` lines and colour codes. Removed here as well: the three `unused workspace dependency` manifest warnings cargo repeats before every command. The first eleven lines are the machine header: CPU count and model and memory in GiB (added by the orchestrator), then the output of `uname -a`, `nproc`, `grep Seccomp /proc/self/status`, `runsc --version` and `rustc --version`. Every scoreboard table is verbatim.
+As posted by the orchestrator in issue 14 (comment `7260962621`, the part before the second branch is checked out), which had already removed cargo's `Compiling` and `Downloaded` lines and colour codes. Removed here as well: the three `unused workspace dependency` manifest warnings cargo repeats before every command. The first eleven lines are the machine header: CPU count and model and memory in GiB (added by the orchestrator), then the output of `uname -a`, `nproc`, `grep Seccomp /proc/self/status`, `runsc --version` and `rustc --version`. The host name field is removed from the `uname -a` line. Every scoreboard table is verbatim.
 
 ```text
 CPU(s):                                  4
 Model name:                              Neoverse-V1
                total        used        free      shared  buff/cache   available
 Mem:              15           0          11           0           3          14
-Linux bench 7.0.0-1018-aws #19~24.04.1-Ubuntu SMP PREEMPT Thu Nov 12 17:51:09 UTC 2026 aarch64 aarch64 aarch64 GNU/Linux
+Linux 7.0.0-1018-aws #19~24.04.1-Ubuntu SMP PREEMPT Thu Nov 12 17:51:09 UTC 2026 aarch64 aarch64 aarch64 GNU/Linux
 4
 Seccomp:	0
 Seccomp_filters:	0
