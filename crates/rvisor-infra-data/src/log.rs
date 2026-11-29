@@ -9,7 +9,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{BufReader, ErrorKind, IoSlice, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -296,6 +296,452 @@ struct WalState {
     buffered_poisoned: Option<String>,
 }
 
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn poisoned_err(err: &str) -> DataError {
+    DataError::Io(format!(
+        "WAL group-commit committer poisoned after I/O failure: {err}"
+    ))
+}
+
+struct PendingWrites {
+    bytes: Vec<u8>,
+    /// Enqueue calls buffered in `bytes`.
+    enqueues: u64,
+    /// Sync token of the newest enqueued record; bumped by every enqueue.
+    next_seq: u64,
+    /// Set once a write or sync fails; never cleared until reopen.
+    poisoned: Option<String>,
+    leader_waiting: bool,
+}
+
+struct SyncProgress {
+    /// Highest token written and `fdatasync`ed.
+    synced_seq: u64,
+    /// A leader owns `LeaderIo` and is writing.
+    leading: bool,
+    /// Compaction is swapping the file; no leader may start.
+    paused: bool,
+    waiters: u32,
+    poisoned: Option<String>,
+}
+
+struct LeaderIo {
+    file: File,
+    buf: Vec<u8>,
+    recent_enqueues: [u64; 2],
+    disjoint_target: u64,
+    last_sync: Duration,
+    syncs: u64,
+}
+
+/// Leader/follower group commit: the first waiter to find no sync in flight writes and syncs
+/// everything pending on its own thread; waiters arriving meanwhile queue and are synced by the
+/// next leader. Lock order: `io` before `pending`; `sync` is never held with either.
+struct GroupCommitHandle {
+    pending: Mutex<PendingWrites>,
+    pending_cv: Condvar,
+    sync: Mutex<SyncProgress>,
+    sync_cv: Condvar,
+    io: Mutex<LeaderIo>,
+    synced_seq_atomic: AtomicU64,
+    poisoned_atomic: AtomicBool,
+}
+
+impl GroupCommitHandle {
+    fn new(file: File) -> Self {
+        Self {
+            pending: Mutex::new(PendingWrites {
+                bytes: Vec::with_capacity(64 * 1024),
+                enqueues: 0,
+                next_seq: 0,
+                poisoned: None,
+                leader_waiting: false,
+            }),
+            pending_cv: Condvar::new(),
+            sync: Mutex::new(SyncProgress {
+                synced_seq: 0,
+                leading: false,
+                paused: false,
+                waiters: 0,
+                poisoned: None,
+            }),
+            sync_cv: Condvar::new(),
+            io: Mutex::new(LeaderIo {
+                file,
+                buf: Vec::with_capacity(64 * 1024),
+                recent_enqueues: [1, 1],
+                disjoint_target: 0,
+                last_sync: Duration::ZERO,
+                syncs: 0,
+            }),
+            synced_seq_atomic: AtomicU64::new(0),
+            poisoned_atomic: AtomicBool::new(false),
+        }
+    }
+
+    fn push(&self, len: usize, encode: impl FnOnce(&mut Vec<u8>)) -> Result<u64, DataError> {
+        let mut q = lock(&self.pending);
+        if let Some(ref err) = q.poisoned {
+            return Err(poisoned_err(err));
+        }
+        q.bytes.reserve(len);
+        encode(&mut q.bytes);
+        q.enqueues += 1;
+        q.next_seq += 1;
+        let seq = q.next_seq;
+        let wake = q.leader_waiting;
+        drop(q);
+        if wake {
+            self.pending_cv.notify_one();
+        }
+        Ok(seq)
+    }
+
+    /// Enqueue raw `bytes` and return the token `wait_synced` must wait for.
+    #[cfg(test)]
+    fn enqueue(&self, bytes: &[u8]) -> Result<u64, DataError> {
+        self.push(bytes.len(), |buf| buf.extend_from_slice(bytes))
+    }
+
+    fn enqueue_record(
+        &self,
+        kind: u8,
+        index: u64,
+        term: u64,
+        payload: &[u8],
+    ) -> Result<u64, DataError> {
+        self.enqueue_record_parts(kind, index, term, &[], payload)
+    }
+
+    fn enqueue_record_parts(
+        &self,
+        kind: u8,
+        index: u64,
+        term: u64,
+        prefix: &[u8],
+        payload: &[u8],
+    ) -> Result<u64, DataError> {
+        let hdr = encode_record_header_parts(kind, index, term, prefix, payload);
+        let len = WAL_RECORD_HEADER_LEN + prefix.len() + payload.len();
+        self.push(len, |buf| {
+            buf.extend_from_slice(&hdr);
+            buf.extend_from_slice(prefix);
+            buf.extend_from_slice(payload);
+        })
+    }
+
+    /// Encode a contiguous batch of `REC_KIND_ENTRY` records under one lock acquisition.
+    fn enqueue_records_batch(
+        &self,
+        first_index: u64,
+        term: u64,
+        payloads: &[Vec<u8>],
+    ) -> Result<u64, DataError> {
+        let headers: Vec<_> = payloads
+            .iter()
+            .zip(first_index..)
+            .map(|(p, idx)| encode_record_header(REC_KIND_ENTRY, idx, term, p))
+            .collect();
+        let len = payloads
+            .iter()
+            .map(|p| WAL_RECORD_HEADER_LEN + p.len())
+            .sum();
+        self.push(len, |buf| {
+            for (hdr, payload) in headers.iter().zip(payloads) {
+                buf.extend_from_slice(hdr);
+                buf.extend_from_slice(payload);
+            }
+        })
+    }
+
+    fn current_sync_seq(&self) -> Result<u64, DataError> {
+        let q = lock(&self.pending);
+        match q.poisoned {
+            Some(ref err) => Err(poisoned_err(err)),
+            None => Ok(q.next_seq),
+        }
+    }
+
+    #[inline]
+    fn synced_seq_fast(&self) -> u64 {
+        self.synced_seq_atomic.load(Ordering::Acquire)
+    }
+
+    fn is_synced(&self, target_seq: u64) -> Result<bool, DataError> {
+        let s = lock(&self.sync);
+        match s.poisoned {
+            Some(ref err) => Err(poisoned_err(err)),
+            None => Ok(s.synced_seq >= target_seq),
+        }
+    }
+
+    /// Block until `target_seq` is durable, leading the sync when none is in flight.
+    /// Never returns `Ok(())` once poisoned.
+    fn wait_synced(&self, target_seq: u64) -> Result<(), DataError> {
+        if target_seq == 0 {
+            return Ok(());
+        }
+        if self.synced_seq_fast() >= target_seq && !self.poisoned_atomic.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let mut s = lock(&self.sync);
+        loop {
+            if let Some(ref err) = s.poisoned {
+                return Err(DataError::Io(format!(
+                    "WAL group-commit fsync failed: {err}"
+                )));
+            }
+            if s.synced_seq >= target_seq {
+                return Ok(());
+            }
+            if s.leading || s.paused {
+                s = self.wait_sync_cv(s);
+                continue;
+            }
+            s.leading = true;
+            drop(s);
+            let led_seq = self.lead();
+            s = lock(&self.sync);
+            if s.poisoned.is_none() && led_seq < target_seq {
+                return Err(DataError::InternalError(format!(
+                    "WAL sync token {target_seq} was never issued (latest {led_seq})"
+                )));
+            }
+        }
+    }
+
+    fn wait_sync_cv<'a>(
+        &self,
+        mut s: MutexGuard<'a, SyncProgress>,
+    ) -> MutexGuard<'a, SyncProgress> {
+        s.waiters += 1;
+        s = self.sync_cv.wait(s).unwrap_or_else(|e| e.into_inner());
+        s.waiters -= 1;
+        s
+    }
+
+    /// Write and sync everything pending; the caller has set `sync.leading`. Returns the
+    /// newest token the batch covered.
+    fn lead(&self) -> u64 {
+        let mut io_guard = lock(&self.io);
+        let io = &mut *io_guard;
+        let target = io.recent_enqueues[0]
+            .max(io.recent_enqueues[1])
+            .max(std::mem::take(&mut io.disjoint_target));
+        let (seq, enqueues, mut err) = {
+            let mut q = lock(&self.pending);
+            if target > 1 && q.enqueues < target && q.bytes.len() < COALESCE_FLUSH_BYTES {
+                q = self.coalesce(q, target, io.last_sync);
+            }
+            io.buf.clear();
+            std::mem::swap(&mut io.buf, &mut q.bytes);
+            (
+                q.next_seq,
+                std::mem::take(&mut q.enqueues),
+                q.poisoned.clone(),
+            )
+        };
+        if err.is_none() && !io.buf.is_empty() {
+            io.syncs += 1;
+            let started = Instant::now();
+            let res = io
+                .file
+                .write_all(&io.buf)
+                .and_then(|()| io.file.sync_data());
+            io.last_sync = started.elapsed();
+            err = res.err().map(|e| e.to_string());
+        }
+        io.recent_enqueues = [io.recent_enqueues[1], enqueues.max(1)];
+        let arrived = {
+            let mut q = lock(&self.pending);
+            if let Some(ref msg) = err {
+                q.poisoned.get_or_insert_with(|| msg.clone());
+            }
+            q.enqueues
+        };
+        if arrived > 0 {
+            io.disjoint_target = enqueues.saturating_add(arrived);
+        }
+        drop(io_guard);
+        let wake = {
+            let mut s = lock(&self.sync);
+            match err {
+                None => {
+                    if seq > s.synced_seq {
+                        s.synced_seq = seq;
+                        self.synced_seq_atomic.store(seq, Ordering::Release);
+                    }
+                }
+                Some(msg) => {
+                    s.poisoned.get_or_insert(msg);
+                    self.poisoned_atomic.store(true, Ordering::Release);
+                }
+            }
+            s.leading = false;
+            s.waiters > 0
+        };
+        if wake {
+            self.sync_cv.notify_all();
+        }
+        seq
+    }
+
+    /// Hold the batch open for bounded settle/idle windows while recent batches show more
+    /// concurrent writers than are queued, so split waves share one `fdatasync`. Never waits
+    /// longer than the last sync took: past that, a second sync is cheaper than the wait.
+    fn coalesce<'a>(
+        &self,
+        mut q: MutexGuard<'a, PendingWrites>,
+        target: u64,
+        last_sync: Duration,
+    ) -> MutexGuard<'a, PendingWrites> {
+        let now = Instant::now();
+        let hard_deadline = now + HARD_COALESCE_CAP.min(last_sync);
+        let mut idle_deadline = now + INITIAL_SETTLE_WAIT;
+        let mut seen = q.enqueues;
+        q.leader_waiting = true;
+        while q.enqueues < target && q.bytes.len() < COALESCE_FLUSH_BYTES && q.poisoned.is_none() {
+            let cur = Instant::now();
+            let deadline = hard_deadline.min(idle_deadline);
+            if cur >= deadline {
+                break;
+            }
+            let (next, res) = self
+                .pending_cv
+                .wait_timeout(q, deadline - cur)
+                .unwrap_or_else(|e| e.into_inner());
+            q = next;
+            if q.enqueues > seen {
+                seen = q.enqueues;
+                idle_deadline = Instant::now() + IDLE_GAP_WAIT;
+            } else if res.timed_out() {
+                break;
+            }
+        }
+        q.leader_waiting = false;
+        q
+    }
+
+    /// Sync everything queued and stop new leaders while compaction swaps the file.
+    /// Caller MUST hold `LocalWalDataLog::inner` so nothing is enqueued meanwhile.
+    fn pause_and_drain(&self) -> Result<(), DataError> {
+        let seq = self.current_sync_seq()?;
+        self.wait_synced(seq)
+            .map_err(|e| DataError::Io(format!("WAL drain failed: {e}")))?;
+        let mut s = lock(&self.sync);
+        while s.leading {
+            s = self.wait_sync_cv(s);
+        }
+        if let Some(ref err) = s.poisoned {
+            return Err(DataError::Io(format!("WAL drain failed: {err}")));
+        }
+        s.paused = true;
+        Ok(())
+    }
+
+    /// Permanently fail every pending and future sync, then release a paused committer.
+    fn poison(&self, msg: String) {
+        lock(&self.pending).poisoned = Some(msg.clone());
+        lock(&self.sync).poisoned = Some(msg);
+        self.poisoned_atomic.store(true, Ordering::Release);
+        self.resume(None);
+    }
+
+    /// Let leaders run again, optionally on a freshly compacted file.
+    fn resume(&self, new_file: Option<File>) {
+        if let Some(f) = new_file {
+            lock(&self.io).file = f;
+        }
+        lock(&self.sync).paused = false;
+        self.sync_cv.notify_all();
+    }
+}
+
+impl Drop for GroupCommitHandle {
+    fn drop(&mut self) {
+        let unsynced = !lock(&self.pending).bytes.is_empty();
+        if unsynced && lock(&self.sync).poisoned.is_none() {
+            self.lead();
+        }
+    }
+}
+
+#[allow(clippy::large_enum_variant)]
+enum Committer {
+    Leader(GroupCommitHandle),
+    Thread(ThreadGroupCommit),
+}
+
+macro_rules! committer_fwd {
+    ($self:ident, $c:ident => $e:expr) => {
+        match $self {
+            Committer::Leader($c) => $e,
+            Committer::Thread($c) => $e,
+        }
+    };
+}
+
+impl Committer {
+    fn open(file: File) -> Self {
+        if std::env::var_os("RVISOR_DATA_WAL_COMMITTER").is_some_and(|v| v == "thread") {
+            Self::Thread(ThreadGroupCommit::spawn(file))
+        } else {
+            Self::Leader(GroupCommitHandle::new(file))
+        }
+    }
+    fn enqueue_record(
+        &self,
+        kind: u8,
+        index: u64,
+        term: u64,
+        payload: &[u8],
+    ) -> Result<u64, DataError> {
+        committer_fwd!(self, c => c.enqueue_record(kind, index, term, payload))
+    }
+    fn enqueue_record_parts(
+        &self,
+        kind: u8,
+        index: u64,
+        term: u64,
+        prefix: &[u8],
+        payload: &[u8],
+    ) -> Result<u64, DataError> {
+        committer_fwd!(self, c => c.enqueue_record_parts(kind, index, term, prefix, payload))
+    }
+    fn enqueue_records_batch(
+        &self,
+        first_index: u64,
+        term: u64,
+        payloads: &[Vec<u8>],
+    ) -> Result<u64, DataError> {
+        committer_fwd!(self, c => c.enqueue_records_batch(first_index, term, payloads))
+    }
+    fn current_sync_seq(&self) -> Result<u64, DataError> {
+        committer_fwd!(self, c => c.current_sync_seq())
+    }
+    fn synced_seq_fast(&self) -> u64 {
+        committer_fwd!(self, c => c.synced_seq_fast())
+    }
+    fn is_synced(&self, target_seq: u64) -> Result<bool, DataError> {
+        committer_fwd!(self, c => c.is_synced(target_seq))
+    }
+    fn wait_synced(&self, target_seq: u64) -> Result<(), DataError> {
+        committer_fwd!(self, c => c.wait_synced(target_seq))
+    }
+    fn pause_and_drain(&self) -> Result<(), DataError> {
+        committer_fwd!(self, c => c.pause_and_drain())
+    }
+    fn poison(&self, msg: String) {
+        committer_fwd!(self, c => c.poison(msg))
+    }
+    fn resume(&self, new_file: Option<File>) {
+        committer_fwd!(self, c => c.resume(new_file))
+    }
+}
+
 struct GroupCommitEnqueueState {
     pending_bytes: Vec<u8>,
     /// Number of distinct writer enqueue calls currently buffered in `pending_bytes`.
@@ -330,12 +776,12 @@ struct GroupCommitShared {
     poisoned_atomic: AtomicBool,
 }
 
-struct GroupCommitHandle {
+struct ThreadGroupCommit {
     shared: Arc<GroupCommitShared>,
     thread: Option<JoinHandle<()>>,
 }
 
-impl GroupCommitHandle {
+impl ThreadGroupCommit {
     fn spawn(mut file: File) -> Self {
         let shared = Arc::new(GroupCommitShared {
             enqueue_mu: Mutex::new(GroupCommitEnqueueState {
@@ -525,34 +971,6 @@ impl GroupCommitHandle {
             shared,
             thread: Some(thread),
         }
-    }
-
-    /// Enqueue raw `bytes` and return the monotonic `sync_seq` that `wait_synced` must wait for.
-    /// Rejects writes immediately if the committer is poisoned or stopped.
-    #[cfg(test)]
-    fn enqueue(&self, bytes: &[u8]) -> Result<u64, DataError> {
-        let mut q = self
-            .shared
-            .enqueue_mu
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if let Some(ref err) = q.poisoned_error {
-            return Err(DataError::Io(format!(
-                "WAL group-commit committer poisoned after I/O failure: {err}"
-            )));
-        }
-        if q.stop {
-            return Err(DataError::Draining(
-                "WAL group-commit committer stopped".into(),
-            ));
-        }
-        q.pending_bytes.extend_from_slice(bytes);
-        q.pending_enqueues += 1;
-        q.next_sync_seq += 1;
-        let seq = q.next_sync_seq;
-        drop(q);
-        self.shared.commit_cv.notify_one();
-        Ok(seq)
     }
 
     /// Encode one record directly into `pending_bytes` (zero intermediate buffer allocation).
@@ -835,7 +1253,7 @@ impl GroupCommitHandle {
     }
 }
 
-impl Drop for GroupCommitHandle {
+impl Drop for ThreadGroupCommit {
     fn drop(&mut self) {
         {
             let mut q = self
@@ -870,7 +1288,7 @@ pub struct LocalWalDataLog {
     state_dir: Option<PathBuf>,
     wal_path: Option<PathBuf>,
     inner: Mutex<WalState>,
-    group_commit: Option<GroupCommitHandle>,
+    group_commit: Option<Committer>,
 }
 
 impl std::fmt::Debug for LocalWalDataLog {
@@ -1038,7 +1456,7 @@ impl LocalWalDataLog {
         let (buffered_file, group_commit) = match mode {
             DurabilityMode::InMemory => (None, None),
             DurabilityMode::WalBuffered => (Some(file), None),
-            DurabilityMode::WalFdatasyncGroupCommit => (None, Some(GroupCommitHandle::spawn(file))),
+            DurabilityMode::WalFdatasyncGroupCommit => (None, Some(Committer::open(file))),
         };
 
         Ok(Self {
@@ -1364,9 +1782,7 @@ impl DataLog for LocalWalDataLog {
     }
 
     fn synced_token(&self) -> Option<u64> {
-        self.group_commit
-            .as_ref()
-            .map(GroupCommitHandle::synced_seq_fast)
+        self.group_commit.as_ref().map(Committer::synced_seq_fast)
     }
 
     fn append_batch(&self, payloads: &[Vec<u8>]) -> Result<Vec<u64>, DataError> {
@@ -1651,7 +2067,7 @@ mod tests {
         fs::write(&path, b"RVDW\x01\x00\x00\x00\x00\x00\x00\x00").expect("seed wal");
         // Open read-only so write_all fails with EBADF in the committer thread!
         let ro_file = OpenOptions::new().read(true).open(&path).expect("open ro");
-        let gc = GroupCommitHandle::spawn(ro_file);
+        let gc = GroupCommitHandle::new(ro_file);
 
         let seq1 = gc.enqueue(b"record-1").expect("first enqueue succeeds");
         let err1 = gc.wait_synced(seq1).unwrap_err();
@@ -1671,37 +2087,217 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn group_commit_wait_synced_returns_draining_on_stop_before_target() {
-        let dir = fresh_dir("stop");
-        let path = dir.join("wal.bin");
-        let file = OpenOptions::new()
+    fn rw_file(path: &Path) -> File {
+        OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(true)
-            .open(&path)
-            .expect("open wal");
-        let gc = GroupCommitHandle::spawn(file);
+            .open(path)
+            .expect("open wal")
+    }
 
-        // Manually mark stop without syncing seq 99 -> wait_synced MUST return Err(Draining)!
-        {
-            let mut q = gc.shared.enqueue_mu.lock().unwrap();
-            q.stop = true;
-        }
-        {
-            let mut s = gc.shared.sync_mu.lock().unwrap();
-            s.stop = true;
-        }
-        gc.shared.commit_cv.notify_all();
-        gc.shared.synced_cv.notify_all();
-        let err = gc.wait_synced(99).unwrap_err();
-        assert!(
-            matches!(err, DataError::Draining(_)),
-            "expected Draining error when stopped before sync, got {err:?}"
-        );
-
+    #[test]
+    fn group_commit_wait_synced_rejects_unissued_token() {
+        let dir = fresh_dir("unissued");
+        let gc = GroupCommitHandle::new(rw_file(&dir.join("wal.bin")));
+        let seq = gc.enqueue(b"one").unwrap();
+        let err = gc.wait_synced(seq + 5).unwrap_err();
+        assert!(matches!(err, DataError::InternalError(_)), "{err:?}");
+        assert_eq!(gc.synced_seq_fast(), seq);
+        gc.wait_synced(seq).unwrap();
         drop(gc);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn group_commit_concurrent_writers_land_in_token_order_and_share_syncs() {
+        const THREADS: u32 = 16;
+        const PER_THREAD: u32 = 200;
+        let dir = fresh_dir("concurrent");
+        let path = dir.join("wal.bin");
+        let gc = GroupCommitHandle::new(rw_file(&path));
+        let tokens: Vec<Vec<u64>> = thread::scope(|s| {
+            let handles: Vec<_> = (0..THREADS)
+                .map(|tid| {
+                    let gc = &gc;
+                    s.spawn(move || {
+                        (0..PER_THREAD)
+                            .map(|i| {
+                                let mut chunk = [0u8; 8];
+                                chunk[..4].copy_from_slice(&tid.to_le_bytes());
+                                chunk[4..].copy_from_slice(&i.to_le_bytes());
+                                let seq = gc.enqueue(&chunk).unwrap();
+                                gc.wait_synced(seq).unwrap();
+                                assert!(gc.synced_seq_fast() >= seq);
+                                seq
+                            })
+                            .collect()
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        let total = u64::from(THREADS * PER_THREAD);
+        assert_eq!(gc.synced_seq_fast(), total);
+        let syncs = lock(&gc.io).syncs;
+        assert!(syncs < total, "{syncs} syncs for {total} writes");
+
+        let bytes = fs::read(&path).unwrap();
+        assert_eq!(bytes.len() as u64, total * 8);
+        let file_seqs: Vec<u64> = bytes
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|c| {
+                let tid = u32::from_le_bytes(c[..4].try_into().unwrap());
+                let i = u32::from_le_bytes(c[4..].try_into().unwrap());
+                tokens[tid as usize][i as usize]
+            })
+            .collect();
+        assert_eq!(file_seqs, (1..=total).collect::<Vec<_>>());
+        drop(gc);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn group_commit_failed_sync_fails_every_waiter_and_never_advances() {
+        let dir = fresh_dir("fail-after-ok");
+        let path = dir.join("wal.bin");
+        let gc = GroupCommitHandle::new(rw_file(&path));
+        let ok_seq = gc.enqueue(b"durable").unwrap();
+        gc.wait_synced(ok_seq).unwrap();
+
+        gc.pause_and_drain().unwrap();
+        gc.resume(Some(OpenOptions::new().read(true).open(&path).unwrap()));
+        let results: Vec<Result<(), DataError>> = thread::scope(|s| {
+            let handles: Vec<_> = (0..8)
+                .map(|_| {
+                    let gc = &gc;
+                    s.spawn(move || gc.enqueue(b"lost").and_then(|seq| gc.wait_synced(seq)))
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        for res in results {
+            assert!(matches!(res, Err(DataError::Io(_))), "{res:?}");
+        }
+        assert_eq!(gc.synced_seq_fast(), ok_seq);
+        assert!(gc.wait_synced(ok_seq).is_err());
+        assert!(gc.current_sync_seq().is_err());
+        assert!(gc.enqueue(b"later").is_err());
+        assert!(gc.pause_and_drain().is_err());
+        drop(gc);
+        assert_eq!(fs::read(&path).unwrap(), b"durable");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn group_commit_pause_holds_leaders_until_resume_installs_new_file() {
+        let dir = fresh_dir("pause");
+        let old_path = dir.join("old.bin");
+        let new_path = dir.join("new.bin");
+        let gc = GroupCommitHandle::new(rw_file(&old_path));
+        let a = gc.enqueue(b"A").unwrap();
+        gc.pause_and_drain().unwrap();
+        assert_eq!(gc.synced_seq_fast(), a);
+        assert_eq!(fs::read(&old_path).unwrap(), b"A");
+
+        let b = gc.enqueue(b"B").unwrap();
+        thread::scope(|s| {
+            let waiter = s.spawn(|| gc.wait_synced(b));
+            thread::sleep(Duration::from_millis(50));
+            assert_eq!(gc.synced_seq_fast(), a, "a leader ran while paused");
+            gc.resume(Some(rw_file(&new_path)));
+            waiter.join().unwrap().unwrap();
+        });
+        assert_eq!(fs::read(&old_path).unwrap(), b"A");
+        assert_eq!(fs::read(&new_path).unwrap(), b"B");
+        drop(gc);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod committer_bench {
+    use super::*;
+
+    fn run(name: &str, threads: usize, think_us: u64, payload: usize, committer: Committer) {
+        const OPS: usize = 1_000;
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "rvisor-wal-committer-bench-{}-{id}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("wal.bin");
+        let c = committer(&path);
+        let payload = vec![0u8; payload];
+        let t0 = Instant::now();
+        let mut lats: Vec<u64> = thread::scope(|s| {
+            let handles: Vec<_> = (0..threads)
+                .map(|_| {
+                    s.spawn(|| {
+                        let mut lats = Vec::with_capacity(OPS);
+                        for _ in 0..OPS {
+                            let t = Instant::now();
+                            let seq = c.enqueue_record(REC_KIND_ENTRY, 1, 1, &payload).unwrap();
+                            c.wait_synced(seq).unwrap();
+                            lats.push(t.elapsed().as_nanos() as u64);
+                            if think_us > 0 {
+                                thread::sleep(Duration::from_micros(think_us));
+                            }
+                        }
+                        lats
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .flat_map(|h| h.join().unwrap())
+                .collect()
+        });
+        let elapsed = t0.elapsed();
+        lats.sort_unstable();
+        println!(
+            "  {name:<6} threads={threads:<2} think={think_us:>2}us record={:>4}B {:>9.0} ops/s  p50={:>7.1}us  p99={:>8.1}us",
+            payload.len(),
+            lats.len() as f64 / elapsed.as_secs_f64(),
+            lats[lats.len() / 2] as f64 / 1e3,
+            lats[lats.len() * 99 / 100] as f64 / 1e3,
+        );
+        drop(c);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    type Committer = fn(&Path) -> super::Committer;
+
+    fn open(path: &Path) -> File {
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(path)
+            .unwrap()
+    }
+
+    /// In-process WAL committer cost with no server or socket: one enqueue + `wait_synced` per
+    /// op, `think` sleeps between ops per thread. Point `TMPDIR` at tmpfs to take `fdatasync`
+    /// out of the measurement.
+    #[test]
+    #[ignore = "benchmark: cargo test --release -p rvisor-infra-data --lib committer_bench -- --ignored --nocapture"]
+    fn bench_thread_vs_leader_committer() {
+        for (threads, think_us) in [(1, 0), (16, 0), (16, 50)] {
+            for payload in [64, 5_000] {
+                run("thread", threads, think_us, payload, |p| {
+                    super::Committer::Thread(ThreadGroupCommit::spawn(open(p)))
+                });
+                run("leader", threads, think_us, payload, |p| {
+                    super::Committer::Leader(GroupCommitHandle::new(open(p)))
+                });
+            }
+        }
     }
 }

@@ -145,6 +145,8 @@ enum RvisorMode {
     Memory,
     Buffered,
     Fdatasync,
+    /// `fdatasync` on the dedicated committer thread that preceded leader/follower group commit.
+    FdatasyncThread,
 }
 
 impl RvisorMode {
@@ -152,7 +154,7 @@ impl RvisorMode {
         match self {
             Self::Memory => "memory",
             Self::Buffered => "buffered",
-            Self::Fdatasync => "fdatasync",
+            Self::Fdatasync | Self::FdatasyncThread => "fdatasync",
         }
     }
 }
@@ -184,6 +186,11 @@ impl RvisorServerGuard {
             let state_dir = tmp.path().join("state");
             fs::create_dir_all(&state_dir).expect("create rvisor state dir");
             cmd.args(["--state-dir", state_dir.to_str().expect("utf8 state dir")]);
+        }
+        if mode == RvisorMode::FdatasyncThread {
+            cmd.env("RVISOR_DATA_WAL_COMMITTER", "thread");
+        } else {
+            cmd.env_remove("RVISOR_DATA_WAL_COMMITTER");
         }
         cmd.stdin(Stdio::null()).stdout(stdout).stderr(stderr);
 
@@ -3273,5 +3280,163 @@ fn bench_4_ring_and_queue_vs_nats() {
             print_queue_row("rvisor Queue 4-readers (competing + explicit ack)", rv_4c);
             print_queue_row("nats JS WorkQueue 4-readers (competing + +ACK)", js_wq_4c);
         }
+    }
+}
+
+// ============================================================================
+// Benchmark 5: durable write rows only, every local committer against Valkey always
+// ============================================================================
+
+#[test]
+#[ignore = "benchmark: requires valkey-server"]
+fn bench_5_durable_committers() {
+    let Some(valkey_bin) = find_binary("valkey-server", VALKEY_FALLBACKS) else {
+        println!(
+            "SKIP bench_5_durable_committers: comparator binary `valkey-server` not found in PATH or {VALKEY_FALLBACKS:?}"
+        );
+        return;
+    };
+    let rvisor = [
+        (
+            "rvisor WAL buffered ",
+            RvisorServerGuard::spawn("c5-buf", RvisorMode::Buffered),
+        ),
+        (
+            "rvisor fsync thread ",
+            RvisorServerGuard::spawn("c5-thread", RvisorMode::FdatasyncThread),
+        ),
+        (
+            "rvisor fsync leader ",
+            RvisorServerGuard::spawn("c5-leader", RvisorMode::Fdatasync),
+        ),
+    ];
+    let vk = ValkeyServerGuard::spawn(&valkey_bin, "c5-aof", ValkeyMode::AofAlways);
+    let ids: Vec<(u64, u64)> = rvisor
+        .iter()
+        .map(|(_, srv)| {
+            let mut c = connect_rvisor(srv.addr());
+            let cnt = c
+                .create_or_open(&CreateOrOpenReq::named(ObjectKind::Counter, "bench", "c5"))
+                .expect("create counter")
+                .object_id;
+            let dict = c
+                .create_or_open(&CreateOrOpenReq::named(ObjectKind::Dict, "bench", "d5"))
+                .expect("create dict")
+                .object_id;
+            (cnt, dict)
+        })
+        .collect();
+    let vk_label = "valkey appendfsync=always";
+
+    println!("\n=== [5] Durable writes: buffered, thread committer, leader committer, Valkey ===");
+    for conns in [1usize, 16] {
+        let (p1, p16, batches, cycles) = if conns == 1 {
+            (2_000, 300, 300, 500)
+        } else {
+            (300, 60, 60, 60)
+        };
+        println!("\n--- [5] {conns} client(s) ---");
+        for ((label, srv), &(cnt, _)) in rvisor.iter().zip(&ids) {
+            let r = bench_rvisor_counter(srv.addr(), cnt, conns, 1, true, p1, p1 / 10);
+            print_kv_row(
+                &format!("CounterAdd {conns}c P=1   {label}"),
+                "ops/s",
+                r,
+                "op",
+            );
+        }
+        let v = bench_valkey_incrby(vk.addr(), b"c5", conns, 1, p1, p1 / 10);
+        print_kv_row(
+            &format!("INCRBY     {conns}c P=1   {vk_label}"),
+            "ops/s",
+            v,
+            "op",
+        );
+
+        for ((label, srv), &(cnt, _)) in rvisor.iter().zip(&ids) {
+            let r = bench_rvisor_counter(srv.addr(), cnt, conns, 16, true, p16, p16 / 10);
+            print_kv_row(
+                &format!("CounterAdd {conns}c P=16  {label}"),
+                "ops/s",
+                r,
+                "wave",
+            );
+        }
+        let v = bench_valkey_incrby(vk.addr(), b"c5", conns, 16, p16, p16 / 10);
+        print_kv_row(
+            &format!("INCRBY     {conns}c P=16  {vk_label}"),
+            "ops/s",
+            v,
+            "wave",
+        );
+
+        for ((label, srv), &(_, dict)) in rvisor.iter().zip(&ids) {
+            let r =
+                bench_rvisor_dict_single(srv.addr(), dict, conns, 1, 64, true, false, p1, p1 / 10);
+            print_kv_row(
+                &format!("DictPut    {conns}c P=1   {label}"),
+                "ops/s",
+                r,
+                "op",
+            );
+        }
+        let v = bench_valkey_single(vk.addr(), conns, 1, 64, false, p1, p1 / 10);
+        print_kv_row(
+            &format!("SET        {conns}c P=1   {vk_label}"),
+            "ops/s",
+            v,
+            "op",
+        );
+
+        for ((label, srv), &(_, dict)) in rvisor.iter().zip(&ids) {
+            let r = bench_rvisor_dict_batch(
+                srv.addr(),
+                dict,
+                conns,
+                64,
+                64,
+                true,
+                false,
+                batches,
+                batches / 10,
+            );
+            print_kv_row(
+                &format!("DictPut    {conns}c B=64  {label}"),
+                "keys/s",
+                r,
+                "batch",
+            );
+        }
+        let v = bench_valkey_mset_mget(vk.addr(), conns, 64, 64, false, batches, batches / 10);
+        print_kv_row(
+            &format!("MSET       {conns}c B=64  {vk_label}"),
+            "keys/s",
+            v,
+            "batch",
+        );
+
+        for (i, (label, srv)) in rvisor.iter().enumerate() {
+            let tag = format!("c5-{i}-{conns}c");
+            let r = bench_rvisor_lock_cycles(srv.addr(), &tag, conns, cycles, cycles / 10);
+            print_kv_row(
+                &format!("Lock       {conns}c       {label}"),
+                "cyc/s",
+                r,
+                "cycle",
+            );
+        }
+        let v = bench_valkey_lock_cycles(
+            vk.addr(),
+            &format!("c5-{conns}c"),
+            conns,
+            cycles,
+            cycles / 10,
+        );
+        print_kv_row(
+            &format!("Lock       {conns}c       {vk_label}"),
+            "cyc/s",
+            v,
+            "cycle",
+        );
     }
 }
