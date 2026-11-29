@@ -1242,8 +1242,10 @@ fn x86_64_ptrace_gp_fault_classified_as_signal_not_fault() {
     assert_eq!(regs.rip, code_addr);
 
     // 2. Non-canonical memory reference also raises #GP (SIGSEGV/SI_KERNEL) -> Exit::Signal.
+    // Use an address non-canonical on BOTH 4-level (LA48) and 5-level (LA57) x86-64 paging
+    // (bits 56..63 != sign-extension of bit 56; `1 << 48` is canonical on LA57 hosts).
     regs.rip = code_addr + 0x10;
-    regs.rdi = 0x0001_0000_0000_0000;
+    regs.rdi = 0x1000_0000_0000_0000;
     match plat.run(vcpu, space, &mut regs).expect("run non-canonical") {
         Exit::Signal(info) => {
             assert_eq!(info.signo, SIGSEGV);

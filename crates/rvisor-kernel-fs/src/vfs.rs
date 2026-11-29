@@ -819,7 +819,22 @@ impl Vfs {
             backend_aux,
         };
         match self.files.alloc(thread, spec) {
-            Ok(file_h) => Ok(PinnedFile(file_h)),
+            Ok(file_h) => {
+                if kind == FileKind::ATTR
+                    && let Err(e) = self.attr_store.notify_open(
+                        file_h,
+                        target.inode,
+                        meta.ino,
+                        flags,
+                        backend_id,
+                        backend_aux,
+                    )
+                {
+                    self.unpin_file(thread, PinnedFile(file_h));
+                    return Err(e);
+                }
+                Ok(PinnedFile(file_h))
+            }
             Err(e) => {
                 if kind == FileKind::ATTR {
                     // Clean up allocated attr open state on OOM.
@@ -1024,10 +1039,27 @@ impl Vfs {
         fd: u32,
         f: impl FnOnce(&dyn FileOps, &FileOpContext<'_>) -> Result<R, Errno>,
     ) -> Result<R, Errno> {
+        struct UnpinGuard<'a> {
+            vfs: &'a Vfs,
+            thread: &'a RegisteredThread,
+            pinned: Option<PinnedFile>,
+        }
+        impl Drop for UnpinGuard<'_> {
+            fn drop(&mut self) {
+                if let Some(pinned) = self.pinned.take() {
+                    self.vfs.unpin_file(self.thread, pinned);
+                }
+            }
+        }
+
         let pinned = fd_table.get_and_pin(thread, &self.files, fd)?;
-        let res = self.with_pinned_file_ops(thread, pinned.handle(), f);
-        self.unpin_file(thread, pinned);
-        res
+        let handle = pinned.handle();
+        let _unpin = UnpinGuard {
+            vfs: self,
+            thread,
+            pinned: Some(pinned),
+        };
+        self.with_pinned_file_ops(thread, handle, f)
     }
 
     /// Dispatch a [`FileOps`] call directly on an already-pinned `Handle<FileDescription>`.

@@ -24,3 +24,7 @@ workspace = true
 [[bench]]
 name = "vma_lookup"
 harness = false
+
+[[bench]]
+name = "rmap_lookup"
+harness = false

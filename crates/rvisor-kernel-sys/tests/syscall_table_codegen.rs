@@ -2,6 +2,7 @@
 
 #[path = "../codegen.rs"]
 mod codegen;
+mod common;
 
 use std::fs;
 use std::path::PathBuf;
@@ -140,69 +141,82 @@ fn placeholder_syscall_is_generated_and_dispatched() {
     assert_eq!(entry_active.nr, PLACEHOLDER_SYSCALL_NR);
     assert_eq!(entry_active.name, "placeholder");
 
+    let mut env = common::TestKernelEnv::new_stub();
+
     let spec = sys::REGISTERED_SYSCALLS
         .iter()
         .find(|s| s.name == "placeholder")
         .expect("placeholder present in REGISTERED_SYSCALLS");
     assert_eq!(spec.nr_arm64, Some(PLACEHOLDER_SYSCALL_NR));
     assert_eq!(spec.nr_x86_64, Some(PLACEHOLDER_SYSCALL_NR));
-    assert_eq!(
-        (spec.handler)(&SyscallArgs {
-            args: [7, 0, 0, 0, 0, 0]
-        }),
-        SyscallOutcome::Return(7)
-    );
+    {
+        let mut ctx = env.make_ctx();
+        assert_eq!(
+            (spec.handler)(
+                &mut ctx,
+                &SyscallArgs {
+                    args: [7, 0, 0, 0, 0, 0]
+                }
+            ),
+            SyscallOutcome::Return(7)
+        );
+    }
 
     let default_args = SyscallArgs::default();
     let value_args = SyscallArgs {
         args: [42, 0, 0, 0, 0, 0],
     };
 
-    assert_eq!(
-        dispatch_syscall_arm64(PLACEHOLDER_SYSCALL_NR, &default_args),
-        SyscallOutcome::Error(Errno::ENOSYS)
-    );
-    assert_eq!(
-        dispatch_syscall_arm64(PLACEHOLDER_SYSCALL_NR, &value_args),
-        SyscallOutcome::Return(42)
-    );
-
-    assert_eq!(
-        dispatch_syscall_x86_64(PLACEHOLDER_SYSCALL_NR, &default_args),
-        SyscallOutcome::Error(Errno::ENOSYS)
-    );
-    assert_eq!(
-        dispatch_syscall_x86_64(PLACEHOLDER_SYSCALL_NR, &value_args),
-        SyscallOutcome::Return(42)
-    );
-
-    assert_eq!(
-        dispatch_syscall(PLACEHOLDER_SYSCALL_NR, &default_args),
-        SyscallOutcome::Error(Errno::ENOSYS)
-    );
-    assert_eq!(
-        dispatch_syscall(PLACEHOLDER_SYSCALL_NR, &value_args),
-        SyscallOutcome::Return(42)
-    );
-
-    // Unregistered and out-of-range slots return ENOSYS cleanly across all tables.
-    for nr in [PLACEHOLDER_SYSCALL_NR - 1, MAX_SYSCALL_NR, usize::MAX] {
-        assert!(lookup_syscall_arm64(nr).is_none());
-        assert!(lookup_syscall_x86_64(nr).is_none());
-        assert!(lookup_syscall(nr).is_none());
+    {
+        let mut ctx = env.make_ctx();
         assert_eq!(
-            dispatch_syscall_arm64(nr, &default_args),
+            dispatch_syscall_arm64(PLACEHOLDER_SYSCALL_NR, &mut ctx, &default_args),
             SyscallOutcome::Error(Errno::ENOSYS)
         );
         assert_eq!(
-            dispatch_syscall_x86_64(nr, &default_args),
+            dispatch_syscall_arm64(PLACEHOLDER_SYSCALL_NR, &mut ctx, &value_args),
+            SyscallOutcome::Return(42)
+        );
+
+        assert_eq!(
+            dispatch_syscall_x86_64(PLACEHOLDER_SYSCALL_NR, &mut ctx, &default_args),
             SyscallOutcome::Error(Errno::ENOSYS)
         );
         assert_eq!(
-            dispatch_syscall(nr, &default_args),
+            dispatch_syscall_x86_64(PLACEHOLDER_SYSCALL_NR, &mut ctx, &value_args),
+            SyscallOutcome::Return(42)
+        );
+
+        assert_eq!(
+            dispatch_syscall(PLACEHOLDER_SYSCALL_NR, &mut ctx, &default_args),
             SyscallOutcome::Error(Errno::ENOSYS)
         );
+        assert_eq!(
+            dispatch_syscall(PLACEHOLDER_SYSCALL_NR, &mut ctx, &value_args),
+            SyscallOutcome::Return(42)
+        );
+
+        // Unregistered and out-of-range slots return ENOSYS cleanly across all tables.
+        for nr in [PLACEHOLDER_SYSCALL_NR - 1, MAX_SYSCALL_NR, usize::MAX] {
+            assert!(lookup_syscall_arm64(nr).is_none());
+            assert!(lookup_syscall_x86_64(nr).is_none());
+            assert!(lookup_syscall(nr).is_none());
+            assert_eq!(
+                dispatch_syscall_arm64(nr, &mut ctx, &default_args),
+                SyscallOutcome::Error(Errno::ENOSYS)
+            );
+            assert_eq!(
+                dispatch_syscall_x86_64(nr, &mut ctx, &default_args),
+                SyscallOutcome::Error(Errno::ENOSYS)
+            );
+            assert_eq!(
+                dispatch_syscall(nr, &mut ctx, &default_args),
+                SyscallOutcome::Error(Errno::ENOSYS)
+            );
+        }
     }
+
+    env.teardown();
 }
 
 #[test]
