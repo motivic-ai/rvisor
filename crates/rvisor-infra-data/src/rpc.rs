@@ -368,6 +368,11 @@ struct ConnLocal {
     out: BinWriter,
     req: Vec<u8>,
     worker: Option<Arc<ConnWorker>>,
+    burst: Vec<Parked>,
+    burst_bytes: usize,
+    frames: Vec<BufferedBurstFrame>,
+    responders: Vec<UnaryResponder>,
+    results: Vec<(FrameHeader, Result<Vec<u8>, DataError>)>,
 }
 
 impl Drop for ConnLocal {
@@ -413,6 +418,40 @@ impl DataRpcHandler {
                 && self.service.is_durable_burst_candidate(opcode, flags, body))
     }
 
+    /// Commit the durable writes parked on this connection thread with one group-commit
+    /// wait and finish their responders here, in arrival order.
+    fn commit_burst(&self, conn: &mut ConnLocal) {
+        conn.burst_bytes = 0;
+        if conn.burst.len() == 1 {
+            let call = conn.burst.pop().expect("length checked");
+            let (res, _) = self.service.dispatch_frame_for_conn(
+                conn.conn_id,
+                call.opcode,
+                call.flags,
+                call.stream_id,
+                call.payload,
+                &mut conn.out,
+            );
+            finish(
+                call.responder,
+                res.map(|()| conn.out.as_slice())
+                    .map_err(|e| to_rpc_error(&e)),
+            );
+            return;
+        }
+        if conn.burst.is_empty() {
+            return;
+        }
+        for call in conn.burst.drain(..) {
+            push_burst(call, &mut conn.frames, &mut conn.responders);
+        }
+        self.service
+            .dispatch_durable_burst(conn.conn_id, &mut conn.frames, &mut conn.results);
+        for (responder, (_, res)) in conn.responders.drain(..).zip(conn.results.drain(..)) {
+            finish(responder, res.as_deref().map_err(to_rpc_error));
+        }
+    }
+
     fn call(
         &self,
         ctx: &RequestContext,
@@ -443,12 +482,44 @@ impl DataRpcHandler {
                 out: BinWriter::with_capacity(64 * 1024),
                 req: Vec::with_capacity(64 * 1024),
                 worker: None,
+                burst: Vec::new(),
+                burst_bytes: 0,
+                frames: Vec::new(),
+                responders: Vec::new(),
+                results: Vec::new(),
             });
             let always_inline = matches!(opcode, Opcode::Ping | Opcode::CancelStream);
             let queued = conn
                 .worker
                 .as_ref()
                 .is_some_and(|w| w.pending.load(Ordering::Acquire) > 0);
+            // A burst-eligible write flagged durable on the wire waits on this thread for
+            // `flush_durable_batch`, which runs once the read chunk it came in is parsed.
+            if !queued
+                && !self.inline_durable_writes
+                && ctx.is_durable()
+                && body.len() <= MAX_BURST_BYTES
+                && self.service.is_durable_burst_candidate(opcode, flags, body)
+            {
+                if conn.burst.len() == MAX_BURST_FRAMES
+                    || conn.burst_bytes + body.len() > MAX_BURST_BYTES
+                {
+                    self.commit_burst(conn);
+                }
+                conn.burst_bytes += body.len();
+                conn.burst.push(Parked {
+                    opcode,
+                    flags,
+                    stream_id,
+                    payload: body.to_vec(),
+                    responder: responder.park()?,
+                });
+                return Ok(UnaryAction::Pending);
+            }
+            // Anything else runs after the writes parked before it.
+            if !always_inline {
+                self.commit_burst(conn);
+            }
             if !always_inline && (queued || self.parks(opcode, flags, body)) {
                 let worker = conn.worker.get_or_insert_with(|| {
                     ConnWorker::spawn(Arc::clone(&self.service), conn.conn_id, &self.workers)
@@ -521,6 +592,15 @@ impl RpcHandler for DataRpcHandler {
         responder: &LazyResponder<'_>,
     ) -> Result<UnaryAction, RpcError> {
         self.call(ctx, req_body, reply_out, Some(responder))
+    }
+
+    fn flush_durable_batch(&self) -> Result<(), RpcError> {
+        CONN.with(|cell| {
+            if let Some(conn) = cell.borrow_mut().as_mut() {
+                self.commit_burst(conn);
+            }
+        });
+        Ok(())
     }
 }
 
