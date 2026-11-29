@@ -65,14 +65,45 @@
 //!   demand only, never on the hot `run` path), and memory-mapping RPCs over
 //!   raw-pointer-accessed shared memory using a Dekker-ordered spin-before-
 //!   futex handshake (`FUTEX_WAIT` / `FUTEX_WAKE`, zero `ptrace` on hot path).
-//! - Future syscall-site patching (`usertrap`) needs a thread's [`VcpuShm`] from guest
-//!   context without the guest stack or registers. x86-64 has no per-thread
-//!   descriptor 64-bit code can install (`set_thread_area` is compat-only and returns
-//!   `ENOSYS` from 64-bit code; the LDT is per mm), so the identity must come from the
-//!   `%gs` base as in gVisor, pointing at the slot's page. With `FSGSBASE` a guest can
-//!   `wrgsbase` at will, so the patched path must validate the page (inside the
-//!   `VcpuShm` array, self-consistent) and fall back to the trapping path otherwise;
-//!   guests that use `%gs` lose the fast path, not correctness or isolation.
+//! - Syscall-site patching (`usertrap`, needs `FSGSBASE`, `SeccompTrapConfig::patch_threshold`):
+//!   a `mov $nr, %eax; syscall` (`b8 imm32 0f 05`, both in one page, page mapped exactly
+//!   `R|X` from a backing with no writable alias) that traps `patch_threshold` times
+//!   becomes `jmp *disp32` (`ff 24 25 disp32`) through a slot of the read-only jump table
+//!   at [`USERTRAP_TABLE`]. The slot points at a 16-byte per-site trampoline in the stub
+//!   region (`movabs rcx, (nr << 48) | (site + 7); jmp __rvisor_stub_ut_entry`). Every
+//!   decision comes from the warden's own mapping table and the backing bytes it `pread`s.
+//!   - The patch lives only in a stub-private copy of the page (a slot of the per-space
+//!     usertrap memfd, mapped from an `O_RDONLY` fd), swapped in with one `mmap` on the
+//!     MM thread. A thread that ran the old `mov` and then fetches `site + 5` from the new
+//!     page hits `0x06` (`#UD`) with `rax = nr`; the warden turns `#UD` at `site + 5` of a
+//!     patched site into the syscall in `rax` (also when the guest jumps there). Backing
+//!     memfds and snapshots never see patched bytes. `protect` over a patched page puts the
+//!     backing back first; `map`/`unmap` over it forget it; a writable mapping of the same
+//!     backing page in any space drops every copy (`UtIndex`).
+//!   - Identity: 64-bit Linux has no per-thread descriptor (`set_thread_area` is
+//!     compat-only, the LDT is per mm), so a guest `gs_base` of 0 is virtualised as
+//!     "hardware `%gs` = this thread's [`VcpuShm`]". `__rvisor_stub_ut_entry` checks
+//!     `rdgsbase` against the `VcpuShm` array (from the RO page) without touching rflags
+//!     (`lahf`/`seto`, restored with `add al, 0x7f; sahf`) or the guest stack; any other
+//!     `%gs` (arch_prctl or `wrgsbase`) raises `#UD` at `__rvisor_stub_ut_fallback` and the
+//!     warden decodes the syscall from `rcx`. A guest that does `wrgsbase(0)` and then
+//!     dereferences `%gs` sees its `VcpuShm` after its next trap.
+//!   - The patched path saves registers exactly as a trap reports them (`rcx` = return
+//!     `rip`, `r11` = rflags, `orig_rax` = `rax` = `nr`), publishes `EXIT_SYSCALL_PATCHED`
+//!     and runs the same bounded-spin-then-futex command loop with `r13 = 0` (FP state is
+//!     in registers: `CMD_GET_FP` is `fxsave64`, `CMD_SET_FP` is `xrstor64` with
+//!     `XSTATE_BV = 3`). Resume restores everything with a short stack at the top of the
+//!     thread's own page and `jmp gs:[ut_ret]`; a non-virtual `gs_base` or `TF` resumes
+//!     through `ud2` -> signal handler -> `rt_sigreturn` instead.
+//!   - Signals are unblocked on the patched path. `KICK_SIG` landing in stub code is
+//!     latched in `VcpuShm::ut_kick` and reported as `Exit::Kicked` at the next resume (or
+//!     cleared by `CMD_DRAIN_KICK`); in the resume tail the handler reports it at once with
+//!     the warden's resume registers. A synchronous signal at a trampoline entry (only `TF`)
+//!     is reported at the site; resuming with `TF` at a patched site runs its `mov` in the
+//!     warden and resumes at `site + 5`.
+//!   - All shared pages stay untrusted: a guest can forge anything there, which only
+//!     misroutes its own syscalls or kills its own stub. The patched path adds no syscall:
+//!     it only reaches the vCPU-window `futex` the trap path already uses.
 
 use core::arch::{asm, global_asm};
 use core::cell::UnsafeCell;

@@ -780,3 +780,137 @@ K4 Security Trade-Off (B:F7.1, B:F7.3):
 
 1. **Interim: build production K3 syscall-site patching for non-KVM hosts.** Removing `SIGSYS` + `rt_sigreturn` takes the platform floor from microseconds to tens or hundreds of nanoseconds on this host, but the prototype is not a like-for-like comparison (caveat 1), so the size of the win in the warden is unsettled. The production design (gVisor-style `mov $nr, %eax; syscall` -> `jmp *abs32` via `USERTRAP_TABLE`, staged `0x06` patching, stub-private text copies, bounded spin) is in `docs/designs/k3-patching-and-k4-mpk.md` section 3. Settled when it lands and `cargo xtask bench runtime` measures it against `runsc` in one run.
 2. **Do not build K4 for multi-tenant hosts.** Its no-`WRPKRU`, no-isolation lower bound (3.6 ns) leaves little to gain over patched K3, and it gives up the process boundary (`WRPKRU` is unprivileged; one process holds guest and warden). Real `WRPKRU` cost is pending a bare-metal `OSPKE=1` host.
+
+---
+
+# x86-64 `SeccompTrapPlatform` syscall-site patching (`usertrap`): off vs on
+
+Production K3 patching (`docs/designs/k3-patching-and-k4-mpk.md` section 3): hot `mov $nr, %eax; syscall` sites jump to stub code that hands the syscall to the warden over shared memory without `SIGSYS` + `rt_sigreturn`. Patching off is `SeccompTrapConfig::patch_threshold = 0` (`RVISOR_SYSTRAP_PATCH=0` for the warden); on is the default threshold of 16 traps.
+
+## Environment
+
+- **Host hardware:** AMD Ryzen 9 9950X3D (16 cores / 32 threads, two CCDs), 80 GiB RAM
+- **Host environment:** Ubuntu 24.04 under WSL2 (Hyper-V guest VM), `Linux 6.18.58.1-microsoft-standard-WSL2`, `FSGSBASE` on
+- **Load:** shared with other agents' builds and tests; 1-minute load average 25–55 during these runs (recorded per run below), root filesystem 92% full. This is a noisy host.
+- **Toolchain & profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `bench` / `release` profile
+- **Commit:** `00810a1` (branch `platform-x86-usertrap`, on top of PR #323 and `origin/main` `f4d0762`)
+- **Comparator:** `runsc version release-20261123.2` (`--platform=systrap`), in the same `cargo xtask bench runtime` invocations
+
+## Reproducible commands
+
+```sh
+# Five runs; each runs the whole suite with patching off, then on, in one process.
+for i in 1 2 3 4 5; do cargo bench -p rvisor-kernel-platform --bench systrap_mt; done
+
+# Five interleaved pairs (off, on, off, on, ...) of the three-column scoreboard.
+cargo build --release --bin rvisor-warden
+RVISOR_SYSTRAP_PATCH=0 cargo xtask bench runtime --warden-bin target/release/rvisor-warden --startup-iters 10 --syscall-iters 200000 --pagefault-pages 1024
+cargo xtask bench runtime --warden-bin target/release/rvisor-warden --startup-iters 10 --syscall-iters 200000 --pagefault-pages 1024
+```
+
+## Platform (`systrap_mt`), five runs: median (min–max)
+
+Load average at the start of runs 1–5: 25.1, 25.6, 36.3, 55.1, 50.9. Latency in µs, throughput in M syscalls/s.
+
+| Row | Patching off | Patching on |
+|---|---|---|
+| single-vCPU `getpid` p50 | 2.01 (1.85–2.05) | **0.58** (0.34–1.07) |
+| single-vCPU `getpid` p99 | 4.01 (3.13–161.61) | 2.48 (1.17–129.68) |
+| 1 vCPU, one space | 0.37 (0.12–0.51) | **1.09** (0.22–2.19) |
+| 2 vCPUs, one space | 0.31 (0.18–0.93) | 1.24 (0.03–4.46) |
+| 4 vCPUs, one space | 0.32 (0.05–0.73) | **2.33** (0.85–3.51) |
+| 8 vCPUs, one space | 0.59 (0.29–0.67) | **2.52** (0.63–4.98) |
+| 8 vCPUs, one space each | 0.43 (0.07–3.27) | 3.99 (0.32–6.00) |
+| 4 KiB `map` p50, idle space | 2.01 (1.86–2.54) | 2.25 (1.80–2.44) |
+| 4 KiB `protect` p50, idle space | 1.09 (0.87–1.33) | 1.06 (0.92–1.36) |
+| 4 KiB `unmap` p50, idle space | 1.64 (1.42–2.02) | 1.81 (1.39–2.00) |
+| 4 KiB `map` p50, another vCPU spinning | 2.14 (1.87–116.56) | 2.25 (1.80–3.13) |
+
+Per-run single-vCPU p50 (off / on): 1.96 / 0.79, 2.05 / 1.07, 2.01 / 0.34, 2.01 / 0.58, 1.85 / 0.38. With patching on, the `usertrap counters` line of the first space shows 24–32 `SIGSYS` exits against 1.9–11.0 M patched exits per run: 16 traps of the `getpid` site before it is patched, plus the spinner site, which traps only a few times per run (it was patched in run 5 only). With patching off every exit is a `SIGSYS` (0.7–2.1 M per run).
+
+A pinned spot check before these runs at the same code (`taskset -c 0-7` and `taskset -c 0,8`, one run each, load ~27): single-vCPU p50 off 1.55 / 1.53 µs, on 0.29 / 0.31 µs.
+
+### Representative raw output (run 1)
+
+```text
+=== SeccompTrapPlatform (spin_ns=50us) multi-vCPU benchmark, patching off ===
+single-vCPU getpid trap                      | p50=    1.96 us | p99=    3.13 us | mean=    2.09 us | n=10000
+4 KiB mm ops, no vCPU running                | map p50=    1.92 us p99=    5.92 | protect p50=    1.09 us p99=    1.61 | unmap p50=    1.55 us p99=    3.68 | n=500
+4 KiB mm ops, another vCPU spinning          | map p50=    1.87 us p99=    5.20 | protect p50=    1.07 us p99=    1.28 | unmap p50=    1.52 us p99=    1.77 | n=200
+                                             | spinner traps during window = 13
+1-vCPU getpid throughput (one space)         | aggregate=   0.507 Mtraps/s | per-vCPU=   0.507 Mtraps/s | traps=253568
+2-vCPU getpid throughput (one space)         | aggregate=   0.925 Mtraps/s | per-vCPU=   0.462 Mtraps/s | traps=462447
+4-vCPU getpid throughput (one space)         | aggregate=   0.732 Mtraps/s | per-vCPU=   0.183 Mtraps/s | traps=366185
+8-vCPU getpid throughput (one space)         | aggregate=   0.671 Mtraps/s | per-vCPU=   0.084 Mtraps/s | traps=335379
+1-vCPU getpid throughput (one space each)    | aggregate=   0.494 Mtraps/s | per-vCPU=   0.494 Mtraps/s | traps=247088
+2-vCPU getpid throughput (one space each)    | aggregate=   0.932 Mtraps/s | per-vCPU=   0.466 Mtraps/s | traps=465969
+4-vCPU getpid throughput (one space each)    | aggregate=   1.605 Mtraps/s | per-vCPU=   0.401 Mtraps/s | traps=802610
+8-vCPU getpid throughput (one space each)    | aggregate=   0.428 Mtraps/s | per-vCPU=   0.054 Mtraps/s | traps=214030
+usertrap counters (first space)              | patched sites=0 sigsys exits=2141517 patched exits=0
+=== SeccompTrapPlatform (spin_ns=50us) multi-vCPU benchmark, patching on ===
+single-vCPU getpid trap                      | p50=    0.79 us | p99=    1.44 us | mean=    0.85 us | n=10000
+4 KiB mm ops, no vCPU running                | map p50=    2.44 us p99=   22.56 | protect p50=    1.36 us p99=    3.15 | unmap p50=    2.00 us p99=    4.28 | n=500
+4 KiB mm ops, another vCPU spinning          | map p50=    1.85 us p99=    7.79 | protect p50=    0.96 us p99=    4.14 | unmap p50=    1.46 us p99=    4.96 | n=200
+                                             | spinner traps during window = 12
+1-vCPU getpid throughput (one space)         | aggregate=   1.751 Mtraps/s | per-vCPU=   1.751 Mtraps/s | traps=875325
+2-vCPU getpid throughput (one space)         | aggregate=   2.996 Mtraps/s | per-vCPU=   1.498 Mtraps/s | traps=1497906
+4-vCPU getpid throughput (one space)         | aggregate=   3.366 Mtraps/s | per-vCPU=   0.841 Mtraps/s | traps=1682863
+8-vCPU getpid throughput (one space)         | aggregate=   2.521 Mtraps/s | per-vCPU=   0.315 Mtraps/s | traps=1260656
+1-vCPU getpid throughput (one space each)    | aggregate=   1.738 Mtraps/s | per-vCPU=   1.738 Mtraps/s | traps=869227
+2-vCPU getpid throughput (one space each)    | aggregate=   1.686 Mtraps/s | per-vCPU=   0.843 Mtraps/s | traps=843025
+4-vCPU getpid throughput (one space each)    | aggregate=   1.831 Mtraps/s | per-vCPU=   0.458 Mtraps/s | traps=915633
+8-vCPU getpid throughput (one space each)    | aggregate=   3.990 Mtraps/s | per-vCPU=   0.499 Mtraps/s | traps=1995059
+usertrap counters (first space)              | patched sites=1 sigsys exits=28 patched exits=6888597
+```
+
+## Warden (`cargo xtask bench runtime`), five interleaved pairs
+
+`getpid` ns/call, same invocation for all three columns:
+
+| Pair (load) | native off / on | runsc off-run / on-run | rvisor off / on |
+|---|---|---|---|
+| 1 (50.2) | 107.4 / 96.2 | 3,886.0 / 5,978.0 | 2,339.3 / 2,018.4 |
+| 2 (49.3) | 92.7 / 89.6 | 2,791.7 / 2,657.9 | 1,712.7 / 1,801.2 |
+| 3 (46.7) | 90.6 / 89.0 | 2,683.9 / 2,728.0 | 1,798.8 / 1,947.6 |
+| 4 (44.6) | 86.5 / 100.1 | 2,789.0 / 9,023.9 | 1,901.0 / 2,227.0 |
+| 5 (45.8) | 99.8 / 94.1 | 2,718.9 / 3,053.0 | 1,909.8 / 1,691.0 |
+| median (min–max) | 92.7 / 94.1 | 2,789.0 (2,683.9–3,886.0) / 3,053.0 (2,657.9–9,023.9) | **1,901.0 (1,712.7–2,339.3) / 1,947.6 (1,691.0–2,227.0)** |
+
+Start-up, page fault, memory, snapshot and restore are unchanged within spread (raw output below). The `runsc` column does not depend on the switch; its two columns are just its runs beside each rvisor run.
+
+**Patching does not move this scoreboard.** gcc `-O2` compiles the probe's `raw_syscall0(SYS_GETPID)` loop (`crates/rvisor-bench/src/runtime.rs`) as `mov $0x27,%edi` before the loop and `mov %rdi,%rax; syscall` inside it. That is not the `b8 imm32 0f 05` shape that rvisor or gVisor patches, so all three columns measure the trap path. glibc's wrappers do emit `mov $nr, %eax; syscall`. An uncommitted variant of the probe with `asm("mov $39, %%eax; syscall")` in the loop (three runs, load ~45, not a decision basis) gave native 95–112 ns, runsc 682–2,034 ns, rvisor 2,016–3,360 ns with patching off and 660–1,113 ns with it on. The probe belongs to `devex`; changing it is raised with the lead.
+
+### Representative raw output (pair 2)
+
+```text
+pair 2 off 13:21:24 load: 49.33 34.54 26.46
+=== rvisor 3-column runtime scoreboard (native | runsc | rvisor) ===
+host: linux/x86_64 (32 CPUs) | workload: freestanding-static-elf (6-syscall zero-libc: noop, getpid, mmap-fault, VmRSS) | startup_iters=10 | syscall_iters=200000 | pagefault_pages=1024
+| Metric | native (host) | runsc (runsc version release-20261123.2, --platform=systrap) | rvisor |
+|---|---|---|---|
+| Start-up (p50) | 0.30 ms (min=0.26, max=0.35) | 44.85 ms (min=38.57, max=47.74) | 4.32 ms (min=4.07, max=4.64) |
+| Syscall (`getpid`) | 92.74 ns/call | 2791.67 ns/call | 1712.73 ns/call |
+| Page fault (4 KiB anon) | 1.42 us/4KiB (mmap+fault=1.42 us/4KiB) | 2.49 us/4KiB (mmap+fault=2.68 us/4KiB) | 2.71 us/4KiB (mmap+fault=2.73 us/4KiB) |
+| Memory per sandbox (host PSS) | 20.00 KiB (procs=1, anon=12 KiB, rss=20 KiB, guest_rss=16 KiB) | 50298.00 KiB (procs=8, anon=14060 KiB, rss=68628 KiB, guest_rss=1860 KiB) | 4744.00 KiB (procs=2, anon=1672 KiB, rss=6540 KiB) |
+| Snapshot | (no meaning for native host process) | 14.38 ms (min=13.82, max=14.72, pages=1024, ckpt=4158 KiB, unshare -Urm) | 13.87 ms (min=13.85, max=14.48, pages=1024, stw=0.32 ms, data=4116 KiB) |
+| Restore | (no meaning for native host process) | 38.61 ms (min=37.34, max=41.03, background=true, unshare -Urm) | 2.06 ms (min=1.93, max=2.08, lazy) |
+
+pair 2 on 13:21:27 load: 49.33 34.54 26.46
+=== rvisor 3-column runtime scoreboard (native | runsc | rvisor) ===
+host: linux/x86_64 (32 CPUs) | workload: freestanding-static-elf (6-syscall zero-libc: noop, getpid, mmap-fault, VmRSS) | startup_iters=10 | syscall_iters=200000 | pagefault_pages=1024
+| Metric | native (host) | runsc (runsc version release-20261123.2, --platform=systrap) | rvisor |
+|---|---|---|---|
+| Start-up (p50) | 0.26 ms (min=0.23, max=0.30) | 40.62 ms (min=39.46, max=41.52) | 3.91 ms (min=3.64, max=4.21) |
+| Syscall (`getpid`) | 89.60 ns/call | 2657.88 ns/call | 1801.18 ns/call |
+| Page fault (4 KiB anon) | 1.35 us/4KiB (mmap+fault=1.36 us/4KiB) | 2.43 us/4KiB (mmap+fault=2.65 us/4KiB) | 2.58 us/4KiB (mmap+fault=2.59 us/4KiB) |
+| Memory per sandbox (host PSS) | 20.00 KiB (procs=1, anon=12 KiB, rss=20 KiB, guest_rss=16 KiB) | 50998.00 KiB (procs=8, anon=14764 KiB, rss=69520 KiB, guest_rss=1824 KiB) | 4717.00 KiB (procs=2, anon=1672 KiB, rss=6512 KiB) |
+| Snapshot | (no meaning for native host process) | 13.98 ms (min=13.86, max=15.61, pages=1024, ckpt=4158 KiB, unshare -Urm) | 13.62 ms (min=11.38, max=13.88, pages=1024, stw=0.31 ms, data=4116 KiB) |
+| Restore | (no meaning for native host process) | 38.21 ms (min=36.09, max=38.96, background=true, unshare -Urm) | 1.96 ms (min=1.93, max=2.02, lazy) |
+```
+
+## Decisions driven by these measurements
+
+1. **Adopt syscall-site patching, on by default on `FSGSBASE` hosts.** Platform single-vCPU `getpid` p50 drops from 2.01 µs (1.85–2.05) to 0.58 µs (0.34–1.07); the ranges do not overlap in any run. Throughput of several vCPUs in one space, which flattened near 0.6 M/s with one `SIGSYS` + `rt_sigreturn` per syscall (process-wide `sighand->siglock`), rises to a median of 2.5 M/s at 8 vCPUs. The worst on-run (0.63) still overlaps the best off-run (0.67) at 8 vCPUs, so the size of the multi-vCPU gain is not settled on this host.
+2. **`map` / `protect` / `unmap` cost is unchanged within spread** (the patched-page index adds a mutex and a range lookup to writable `map`s once a space has patched pages).
+3. **Warden-level gain: not measured by the committed scoreboard** (its hot site is not patchable, see above). Settled once the probe's loop has the glibc shape and the scoreboard is re-run with `runsc` in the same run.
+4. **The fast path is still about 0.3 µs pinned, not the prototype's tens of ns.** Each syscall moves the full register block (four cache lines) plus the state line between cores, both ways, and runs the warden's `run` bookkeeping. Not profiled on this host.
