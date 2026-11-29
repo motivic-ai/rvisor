@@ -19,7 +19,9 @@ struct Reaped(Child);
 impl Drop for Reaped {
     fn drop(&mut self) {
         let group = format!("-{}", self.0.id());
-        let _ = Command::new("kill").args(["-s", "KILL", "--", &group]).status();
+        let _ = Command::new("kill")
+            .args(["-s", "KILL", "--", &group])
+            .status();
         let _ = self.0.wait();
     }
 }
