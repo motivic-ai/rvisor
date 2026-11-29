@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 
-//! Scheduler host, built-in filter stages, and 1-RTT worker join (`rvisor-infra-scheduler` v0).
+//! Scheduler host, Repo Rule 6 generated built-in filter stages, 64-byte/worker columnar SoA
+//! table, per-shard watermark-reconciled reservations, sticky restore affinity,
+//! and Wasmtime WebAssembly plugin host (`M5 C3 + C4`).
 //!
 //! Supports both:
 //! - **Embedded colocated log mode** (default when `--log` is omitted): opens a
@@ -11,15 +13,47 @@
 
 pub mod filter;
 mod log_handle;
+pub mod membership_bridge;
+pub mod plugin;
+pub mod reservations;
 mod scheduler;
+pub mod stages;
+pub mod table;
 pub mod wire;
 
 pub use filter::{
-    FilterReject, MIN_ARM64_USER_VA_BITS, MIN_X86_64_USER_VA_BITS, PlacementCandidate,
-    REQUIRED_PAGE_SIZE_BYTES, check_host_guardrails, filter_candidate, select_worker,
+    AffinityTier, BUILTIN_STAGES, BuiltinPolicy, FilterReject, MIN_ARM64_USER_VA_BITS,
+    MIN_X86_64_USER_VA_BITS, PlacementCandidate, REQUIRED_PAGE_SIZE_BYTES, StageContext, StageSpec,
+    check_host_guardrails, classify_affinity, compute_placement_score, deterministic_tie_breaker,
+    filter_candidate, resolve_sticky_target, run_builtin_stages, select_worker,
+};
+pub use membership_bridge::{
+    MembershipBridgeConfig, MembershipBridgeHandle, MembershipBridgeStats, MembershipSource,
+    MembershipWorkerBridge, MembershipWorkerSink, SnapshotReconcileSummary,
+    membership_locality_to_worker_locality,
+};
+pub use plugin::{
+    BatchDecisionTrace, BatchMemoryLayout, BatchPlacementRequest, BatchPlacementResult,
+    CompiledPlugin, DECISION_TRACE_SCHEMA_VERSION, DEFAULT_FUEL_BUDGET, FallbackReason,
+    MAX_PLUGIN_MEMORY_BYTES, PLUGIN_ABI_VERSION, PlacementDecision, PluginError, PluginHost,
+    PluginHostConfig, PluginInstance, RecordedBatch, RecordedWorker, ReplayDecodeError,
+    RequestDecisionTrace, ShadowDiffReport, ShadowMetrics, ShadowRequestDiff, StageRejectionCounts,
+    TraceDecodeError, build_hostile_bypass_wasm, build_infinite_loop_wasm, build_oom_plugin_wasm,
+    build_pack_plugin_wasm, build_spread_plugin_wasm, builtin_pack_plugin, builtin_spread_plugin,
+    compare_replay, place_batch_native, replay_batch_with_plugin, shared_wasmtime_engine,
+};
+pub use reservations::{
+    ReservationTracker, ShardReservation, ShardWatermark, TelemetryReconcileOutcome,
+    WorkerReservedTotals, WorkerTelemetryBatch,
 };
 pub use scheduler::{
     CancelPlacementOutcome, DEFAULT_FENCE_MARGIN_MS, DEFAULT_LEASE_DURATION_MS,
     DEFAULT_MAX_CONNECTIONS, DEFAULT_TELEMETRY_INTERVAL_MS, LogMode, MAX_LEASE_DURATION_MS,
     MAX_SPAWN_BATCH_ITEMS, SchedulerConfig, SchedulerServer,
+};
+pub use table::{
+    DEFAULT_JOIN_SHAPE_CLASS, MAX_REMEMBERED_LOCALITIES, REGION_FLAG_DRAINING,
+    REGION_FLAG_HOST_ELIGIBLE, REGION_FLAG_RECLAIMABLE, SoaColumnOffsets,
+    WORKER_SOA_MUTABLE_STRIDE_BYTES, WORKER_SOA_STRIDE_BYTES, WorkerHostMeta, WorkerLocality,
+    WorkerRow, WorkerTable,
 };

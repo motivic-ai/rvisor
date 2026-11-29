@@ -133,15 +133,22 @@ fn accept_with_timeout(listener: &TcpListener, timeout: Duration) -> TcpStream {
 }
 
 fn read_worker_frame(stream: &mut TcpStream) -> (FrameHeader, WorkerMessage) {
-    let mut hdr_buf = [0u8; FrameHeader::WIRE_LEN];
-    stream.read_exact(&mut hdr_buf).expect("read frame header");
-    let hdr = FrameHeader::decode(&hdr_buf).expect("decode frame header");
-    let mut full = Vec::with_capacity(FrameHeader::WIRE_LEN + hdr.payload_len as usize);
-    full.extend_from_slice(&hdr_buf);
-    let mut payload = vec![0u8; hdr.payload_len as usize];
-    stream.read_exact(&mut payload).expect("read frame payload");
-    full.extend_from_slice(&payload);
-    WorkerMessage::decode_frame(&full).expect("decode WorkerMessage")
+    loop {
+        let mut hdr_buf = [0u8; FrameHeader::WIRE_LEN];
+        stream.read_exact(&mut hdr_buf).expect("read frame header");
+        let hdr = FrameHeader::decode(&hdr_buf).expect("decode frame header");
+        let mut full = Vec::with_capacity(FrameHeader::WIRE_LEN + hdr.payload_len as usize);
+        full.extend_from_slice(&hdr_buf);
+        let mut payload = vec![0u8; hdr.payload_len as usize];
+        stream.read_exact(&mut payload).expect("read frame payload");
+        full.extend_from_slice(&payload);
+        let (hdr, msg) = WorkerMessage::decode_frame(&full).expect("decode WorkerMessage");
+        // Ignore periodic v2 TelemetryBatch heartbeats in the N4 mock control plane.
+        if matches!(msg, WorkerMessage::TelemetryBatch(_)) {
+            continue;
+        }
+        return (hdr, msg);
+    }
 }
 
 fn write_worker_msg(stream: &mut TcpStream, msg: &WorkerMessage, corr: u64) {
@@ -1300,6 +1307,7 @@ fn argv0_dispatch_addr_file_boot_error_and_hard_kill_fallback() {
         ("rvisor-worker-pager", "pager"),
         ("rvisor-worker-switch", "switch"),
         ("rvisor-warden-gpuio", "gpuio"),
+        ("rvisor-worker-data", "rvisor-worker-data"),
     ] {
         let link = tmp.0.join(link_name);
         symlink(worker_bin, &link).expect("create personality symlink");
@@ -1350,6 +1358,23 @@ fn argv0_dispatch_addr_file_boot_error_and_hard_kill_fallback() {
         switch_out.status.success(),
         "bundled switch --self-check failed: {}",
         String::from_utf8_lossy(&switch_out.stderr)
+    );
+
+    // - data: starts and exits cleanly via --personality data --exit-after-ms
+    let data_sock = tmp.0.join("data-relay.sock");
+    let data_out = Command::new(worker_bin)
+        .arg("--personality")
+        .arg("data")
+        .arg("--socket")
+        .arg(&data_sock)
+        .arg("--exit-after-ms")
+        .arg("10")
+        .output()
+        .expect("run bundled data personality");
+    assert!(
+        data_out.status.success(),
+        "bundled data relay failed: {}",
+        String::from_utf8_lossy(&data_out.stderr)
     );
 
     // - gpuio: rejects missing required --socket cleanly with non-zero status

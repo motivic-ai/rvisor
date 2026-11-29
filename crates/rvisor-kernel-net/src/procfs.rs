@@ -10,6 +10,7 @@ use crate::abi::AF_INET;
 use crate::iface::{Interface, RT_TABLE_MAIN, RouteEntry};
 use crate::tcp::{CongestionAlgo, TcpProcEntry};
 use crate::udp::UdpProcEntry;
+use crate::unix::types::{UnixAddr, UnixProcEntry};
 use crate::wire::ip::IpAddrBytes;
 
 /// Per-interface RX/TX counters exposed via `/proc/net/dev`.
@@ -28,6 +29,10 @@ pub struct InterfaceCounters {
 /// Network stack sysctl tunables (`/proc/sys/net/*`).
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct SysctlConfig {
+    /// Maximum socket receive buffer size (`net.core.rmem_max`).
+    pub rmem_max: u32,
+    /// Maximum socket send buffer size (`net.core.wmem_max`).
+    pub wmem_max: u32,
     /// `[min, default, max]` TCP receive buffer sizes in bytes (`net.ipv4.tcp_rmem`).
     pub tcp_rmem: [u32; 3],
     /// `[min, default, max]` TCP send buffer sizes in bytes (`net.ipv4.tcp_wmem`).
@@ -42,6 +47,8 @@ pub struct SysctlConfig {
     pub tcp_window_scaling: bool,
     /// Enable stateless SYN cookies under SYN-queue overflow (`net.ipv4.tcp_syncookies`).
     pub tcp_syncookies: bool,
+    /// RFC 3168 Explicit Congestion Notification mode (`net.ipv4.tcp_ecn`: 0=off, 1=on, 2=passive).
+    pub tcp_ecn: u8,
     /// Ephemeral local port range `[low, high]` (`net.ipv4.ip_local_port_range`).
     pub ip_local_port_range: (u16, u16),
     /// Maximum listen backlog cap (`net.core.somaxconn`).
@@ -51,6 +58,8 @@ pub struct SysctlConfig {
 impl Default for SysctlConfig {
     fn default() -> Self {
         Self {
+            rmem_max: 4 * 1024 * 1024,
+            wmem_max: 4 * 1024 * 1024,
             tcp_rmem: [4096, 131_072, 4 * 1024 * 1024],
             tcp_wmem: [4096, 16_384, 4 * 1024 * 1024],
             tcp_congestion_control: CongestionAlgo::Cubic,
@@ -58,6 +67,7 @@ impl Default for SysctlConfig {
             tcp_timestamps: true,
             tcp_window_scaling: true,
             tcp_syncookies: true,
+            tcp_ecn: 0,
             ip_local_port_range: (32_768, 60_999),
             somaxconn: 4096,
         }
@@ -76,6 +86,8 @@ impl SysctlConfig {
     /// Read a `/proc/sys/net/*` sysctl value as a Linux newline-terminated string.
     pub fn get_sysctl(&self, path: &str) -> Option<String> {
         match Self::normalize_key(path).as_str() {
+            "net/core/rmem_max" => Some(format!("{}\n", self.rmem_max)),
+            "net/core/wmem_max" => Some(format!("{}\n", self.wmem_max)),
             "net/ipv4/tcp_rmem" => Some(format!(
                 "{}\t{}\t{}\n",
                 self.tcp_rmem[0], self.tcp_rmem[1], self.tcp_rmem[2]
@@ -94,6 +106,7 @@ impl SysctlConfig {
                 Some(format!("{}\n", u8::from(self.tcp_window_scaling)))
             }
             "net/ipv4/tcp_syncookies" => Some(format!("{}\n", u8::from(self.tcp_syncookies))),
+            "net/ipv4/tcp_ecn" => Some(format!("{}\n", self.tcp_ecn)),
             "net/ipv4/ip_local_port_range" => Some(format!(
                 "{}\t{}\n",
                 self.ip_local_port_range.0, self.ip_local_port_range.1
@@ -107,6 +120,22 @@ impl SysctlConfig {
     pub fn set_sysctl(&mut self, path: &str, value: &str) -> Result<(), Errno> {
         let v = value.trim();
         match Self::normalize_key(path).as_str() {
+            "net/core/rmem_max" => {
+                let val: u32 = v.parse().map_err(|_| Errno::EINVAL)?;
+                if val < crate::sockopt::MIN_SO_RCVBUF {
+                    return Err(Errno::EINVAL);
+                }
+                self.rmem_max = val;
+                Ok(())
+            }
+            "net/core/wmem_max" => {
+                let val: u32 = v.parse().map_err(|_| Errno::EINVAL)?;
+                if val < crate::sockopt::MIN_SO_SNDBUF {
+                    return Err(Errno::EINVAL);
+                }
+                self.wmem_max = val;
+                Ok(())
+            }
             "net/ipv4/tcp_rmem" => {
                 let parts = parse_u32_triple(v)?;
                 if parts[0] < 4096 || parts[0] > parts[1] || parts[1] > parts[2] {
@@ -141,6 +170,14 @@ impl SysctlConfig {
             }
             "net/ipv4/tcp_syncookies" => {
                 self.tcp_syncookies = parse_bool_int(v)?;
+                Ok(())
+            }
+            "net/ipv4/tcp_ecn" => {
+                let val: u8 = v.parse().map_err(|_| Errno::EINVAL)?;
+                if val > 2 {
+                    return Err(Errno::EINVAL);
+                }
+                self.tcp_ecn = val;
                 Ok(())
             }
             "net/ipv4/ip_local_port_range" => {
@@ -400,5 +437,54 @@ pub fn format_proc_net_route(routes: &[RouteEntry], interfaces: &[Interface]) ->
         );
     }
     let _ = Ipv6Addr::LOCALHOST;
+    out
+}
+
+/// Format `/proc/net/unix` (AF_UNIX stream, datagram, and seqpacket sockets).
+pub fn format_proc_net_unix(entries: &[UnixProcEntry]) -> String {
+    let mut out = String::from("Num       RefCount Protocol Flags    Type St Inode Path\n");
+    for e in entries {
+        let num = ((e.id.generation as u64) << 32) | (e.id.index as u64);
+        match &e.local_addr {
+            UnixAddr::Unbound => {
+                let _ = writeln!(
+                    out,
+                    "{num:016x}: {rc:08X} {proto:08X} {flags:08X} {ty:04X} {st:02X} {ino}",
+                    rc = e.ref_count,
+                    proto = e.protocol,
+                    flags = e.flags,
+                    ty = e.sock_type,
+                    st = e.state,
+                    ino = e.inode,
+                );
+            }
+            UnixAddr::Pathname(p) => {
+                let path_str = String::from_utf8_lossy(p);
+                let _ = writeln!(
+                    out,
+                    "{num:016x}: {rc:08X} {proto:08X} {flags:08X} {ty:04X} {st:02X} {ino} {path_str}",
+                    rc = e.ref_count,
+                    proto = e.protocol,
+                    flags = e.flags,
+                    ty = e.sock_type,
+                    st = e.state,
+                    ino = e.inode,
+                );
+            }
+            UnixAddr::Abstract(name) => {
+                let name_str = String::from_utf8_lossy(name);
+                let _ = writeln!(
+                    out,
+                    "{num:016x}: {rc:08X} {proto:08X} {flags:08X} {ty:04X} {st:02X} {ino} @{name_str}",
+                    rc = e.ref_count,
+                    proto = e.protocol,
+                    flags = e.flags,
+                    ty = e.sock_type,
+                    st = e.state,
+                    ino = e.inode,
+                );
+            }
+        }
+    }
     out
 }

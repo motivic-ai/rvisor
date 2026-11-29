@@ -11,28 +11,103 @@ import threading
 from typing import Any, Callable, Iterator, Mapping, Sequence, TypeVar
 
 from .client import Client, generate_request_id, resolve_api_key, resolve_api_url
+from .data import (
+    ABSENT,
+    CasResult,
+    Counter,
+    Dict,
+    DictEntry,
+    DictKeysPage,
+    DictTxDelete,
+    DictTxPut,
+    Future,
+    FutureControl,
+    FutureHandle,
+    FutureNotification,
+    LeaseHandle,
+    LeaseInfo,
+    Lock,
+    Queue,
+    QueueMessage,
+    QueuePutResult,
+    QueueStats,
+    RLock,
+    RWLock,
+    Ring,
+    RingAppendResult,
+    RingEntry,
+    RingSeekResult,
+    RingStats,
+    _register_active_frame_getter,
+    get_default_data_client,
+    reset_default_data_client,
+)
+from .data_client import (
+    Consistency,
+    DataClient,
+    DataSession,
+    LockMode,
+    ObjectKind,
+    StatusCode,
+    resolve_data_url,
+)
 from .errors import (
     ApiError,
+    BoundViolationError,
+    CasMismatchError,
     ConfigurationError,
+    DataError,
+    DataTimeoutError,
+    FutureError,
+    FutureResolvedError,
+    LockContendedError,
+    LockError,
+    LockExpiredError,
+    LockNotHeldError,
+    LockTakenError,
     NotFoundError,
+    NotLeaderError,
+    RingLaggedError,
     RvisorError,
     TimeoutError,
     TransportError,
+    TxConflictError,
     UnsupportedOperationError,
 )
 from .types import (
+    AliasBinding,
+    AliasListResponse,
+    ApiKeyMetadata,
     CreateMode,
+    CustomDomainRecord,
+    DeleteAliasResponse,
+    DeleteIngressRouteResponse,
     ExecResult,
     ExitReason,
+    FrontendQuotasResponse,
+    FrontendSandboxItem,
+    FrontendSandboxResponse,
+    FrontendSandboxesResponse,
+    FrontendSandboxesSummary,
+    FrontendWorkersResponse,
+    FrontendWorkersSummary,
     HealthStatus,
+    IngressLookupResponse,
+    IngressRouteRecord,
+    IssuedApiKey,
     JobTier,
     PreemptionOutcome,
     SandboxExit,
     SandboxInfo,
+    ShardQuotaUsage,
     Snapshot,
     SnapshotMode,
+    TenantQuotaSnapshot,
+    TenantRecord,
     TerminateOutcome,
     TerminateResponse,
+    TierQuotaConfig,
+    TierQuotaUsage,
     WorkerInfo,
     validate_digest,
     validate_job_id,
@@ -44,12 +119,113 @@ _T = TypeVar("_T")
 
 @dataclass
 class _AppRunFrame:
-    """Per-run isolated state for `with app.run():` (thread- and nested-run-safe)."""
+    """Per-run isolated state for `with app.run():` (thread- and nested-run-safe).
+
+    Both the HTTP control-plane `Client` and binary `RVDT` `DataClient` / `DataSession`
+    are initialized lazily on first use, so control-plane-only runs never require
+    `RVISOR_DATA_URL` and data-only runs never require `RVISOR_API_URL`.
+    """
 
     app: App
-    client: Client
+    _client: Client | None = None
+    _owns_client: bool = False
+    _data_client: DataClient | None = None
+    _owns_data_client: bool = False
+    _data_session: DataSession | None = None
+    _extra_sessions: dict[int, DataSession] = field(default_factory=dict)
     tracked_sandboxes: list[Sandbox] = field(default_factory=list)
     lock: threading.Lock = field(default_factory=threading.Lock)
+
+    @property
+    def client(self) -> Client:
+        return self.get_client()
+
+    def get_client(self) -> Client:
+        with self.lock:
+            if self._client is None:
+                self._client = Client(url=self.app._url, api_key=self.app._api_key)
+                self._owns_client = True
+            return self._client
+
+    def get_data_client(self) -> DataClient:
+        with self.lock:
+            if self._data_client is None:
+                self._data_client = get_default_data_client(
+                    data_url=self.app._data_url,
+                    _use_active_frame=False,
+                )
+                self._owns_data_client = False
+            return self._data_client
+
+    def get_data_client_and_session(
+        self,
+        *,
+        need_session: bool = False,
+    ) -> tuple[DataClient, int]:
+        dc = self.get_data_client()
+        if not need_session:
+            return dc, 0
+        with self.lock:
+            if self._data_session is None:
+                self._data_session = DataSession(dc, label=f"app:{self.app.name}")
+            return dc, self._data_session.session_id
+
+    def get_session_for_client(self, data_client: DataClient) -> int:
+        with self.lock:
+            if self._data_client is data_client:
+                if self._data_session is None:
+                    self._data_session = DataSession(
+                        data_client, label=f"app:{self.app.name}"
+                    )
+                return self._data_session.session_id
+            key = id(data_client)
+            sess = self._extra_sessions.get(key)
+            if sess is None:
+                sess = DataSession(data_client, label=f"app:{self.app.name}")
+                self._extra_sessions[key] = sess
+            return sess.session_id
+
+    def close_data_sessions(self) -> None:
+        with self.lock:
+            primary = self._data_session
+            self._data_session = None
+            extras = list(self._extra_sessions.values())
+            self._extra_sessions.clear()
+        for sess in extras:
+            try:
+                sess.close()
+            except RvisorError:
+                pass
+        if primary is not None:
+            try:
+                primary.close()
+            except RvisorError:
+                pass
+
+    def stop_data_session_heartbeats(self) -> None:
+        """Stop and join local session heartbeat threads without closing server sessions."""
+        with self.lock:
+            primary = self._data_session
+            self._data_session = None
+            extras = list(self._extra_sessions.values())
+            self._extra_sessions.clear()
+        for sess in extras:
+            sess.stop_heartbeat()
+        if primary is not None:
+            primary.stop_heartbeat()
+
+    def close_owned_clients(self) -> None:
+        with self.lock:
+            http_client = self._client if self._owns_client else None
+            data_client = self._data_client if self._owns_data_client else None
+            if self._owns_client:
+                self._client = None
+            if self._owns_data_client:
+                self._data_client = None
+        if http_client is not None:
+            http_client.close()
+        if data_client is not None:
+            data_client.close()
 
     def track(self, sb: Sandbox) -> None:
         with self.lock:
@@ -62,6 +238,7 @@ class _AppRunFrame:
 
 # Active `App.run()` frame (isolated per thread / asyncio task / nested block).
 _ACTIVE_FRAME: ContextVar[_AppRunFrame | None] = ContextVar("rvisor_active_frame", default=None)
+_register_active_frame_getter(_ACTIVE_FRAME.get)
 
 # Default lazily-cached client keyed by (resolved_url, resolved_api_key) so
 # changing RVISOR_API_URL in tests or scripts automatically targets the new server.
@@ -96,7 +273,7 @@ def _get_default_client(client: Client | None = None, app: App | None = None) ->
 
 
 def reset_default_client() -> None:
-    """Close and clear the cached default process-wide client."""
+    """Close and clear the cached default process-wide HTTP and data clients."""
     global _DEFAULT_CLIENT_KEY, _DEFAULT_CLIENT
     with _DEFAULT_CLIENT_LOCK:
         old = _DEFAULT_CLIENT
@@ -104,6 +281,7 @@ def reset_default_client() -> None:
         _DEFAULT_CLIENT_KEY = None
     if old is not None:
         old.close()
+    reset_default_data_client()
 
 
 @dataclass(frozen=True)
@@ -381,6 +559,10 @@ class Sandbox:
             return info.exit.exit_code
         return None
 
+    def bind_alias(self, alias: str, *, network_id: int | None = None) -> AliasBinding:
+        """Bind a tenant-scoped alias (`PUT /v1/aliases/<alias>`) to this sandbox."""
+        return self._client.set_alias(alias, self._info.job_id, network_id=network_id)
+
     def exec(
         self,
         *cmd: str | Sequence[str],
@@ -499,11 +681,13 @@ class App:
         *,
         url: str | None = None,
         api_key: str | None = None,
+        data_url: str | None = None,
         cleanup_on_exit: bool = True,
     ) -> None:
         self.name = name
         self._url = url
         self._api_key = api_key
+        self._data_url = data_url
         self._cleanup_on_exit = cleanup_on_exit
         self._functions: dict[str, Callable[..., Any]] = {}
 
@@ -520,16 +704,65 @@ class App:
         kwargs.setdefault("app", self)
         return Sandbox(**kwargs)
 
+    def ring(self, name: str | None = None, **kwargs: Any) -> Ring:
+        """Create or open a `Ring` scoped to this `App`'s namespace / ephemeral session."""
+        kwargs.setdefault("app", self)
+        return Ring(name, **kwargs)
+
+    def queue(self, name: str | None = None, **kwargs: Any) -> Queue:
+        """Create or open a `Queue` scoped to this `App`'s namespace / ephemeral session."""
+        kwargs.setdefault("app", self)
+        return Queue(name, **kwargs)
+
+    def dict(self, name: str | None = None, **kwargs: Any) -> Dict:
+        """Create or open a `Dict` scoped to this `App`'s namespace / ephemeral session."""
+        kwargs.setdefault("app", self)
+        return Dict(name, **kwargs)
+
+    def counter(self, name: str | None = None, **kwargs: Any) -> Counter:
+        """Create or open a `Counter` scoped to this `App`'s namespace / ephemeral session."""
+        kwargs.setdefault("app", self)
+        return Counter(name, **kwargs)
+
+    def lock(self, name: str | None = None, **kwargs: Any) -> Lock:
+        """Create or open a `Lock` scoped to this `App`'s namespace / ephemeral session."""
+        kwargs.setdefault("app", self)
+        return Lock(name, **kwargs)
+
+    def rlock(self, name: str | None = None, **kwargs: Any) -> RLock:
+        """Create or open an `RLock` scoped to this `App`'s namespace / ephemeral session."""
+        kwargs.setdefault("app", self)
+        return RLock(name, **kwargs)
+
+    def rwlock(self, name: str | None = None, **kwargs: Any) -> RWLock:
+        """Create or open an `RWLock` scoped to this `App`'s namespace / ephemeral session."""
+        kwargs.setdefault("app", self)
+        return RWLock(name, **kwargs)
+
+    def future(
+        self,
+        name: str | None = None,
+        **kwargs: Any,
+    ) -> tuple[FutureHandle, FutureControl]:
+        """Create a `Future` scoped to this `App`'s namespace / ephemeral session."""
+        kwargs.setdefault("app", self)
+        return Future(name, **kwargs)
+
     @contextmanager
-    def run(self, *, client: Client | None = None) -> Iterator[App]:
-        """Run a block with this `App` active, cleaning up newly owned sandboxes on exit."""
-        owns_client = client is None
-        active_client = (
-            client
-            if client is not None
-            else Client(url=self._url, api_key=self._api_key)
+    def run(
+        self,
+        *,
+        client: Client | None = None,
+        data_client: DataClient | None = None,
+    ) -> Iterator[App]:
+        """Run a block with this `App` active, cleaning up sandboxes and ephemeral data on exit."""
+        frame = _AppRunFrame(
+            app=self,
+            _client=client,
+            _owns_client=False,
+            _data_client=data_client,
+            _owns_data_client=False,
         )
-        frame = _AppRunFrame(app=self, client=active_client)
         token = _ACTIVE_FRAME.set(frame)
         try:
             yield self
@@ -543,8 +776,10 @@ class App:
                         sb.terminate()
                     except RvisorError:
                         pass
-            if owns_client:
-                active_client.close()
+                frame.close_data_sessions()
+            else:
+                frame.stop_data_session_heartbeats()
+            frame.close_owned_clients()
 
     def function(self, fn: Callable[..., _T] | None = None) -> Any:
         """Register a function that automatically executes inside `with self.run():`."""
@@ -567,8 +802,173 @@ class App:
         return self.function(fn)
 
 
+class _FrontendNamespace:
+    """Read-only `/v1/frontend/*` JSON display namespace (`rvisor.frontend.*`)."""
+
+    @staticmethod
+    def sandboxes(*, client: Client | None = None) -> FrontendSandboxesResponse:
+        """Read-only JSON display summary of sandboxes (`GET /v1/frontend/sandboxes`)."""
+        return _get_default_client(client=client).frontend_sandboxes()
+
+    @staticmethod
+    def sandbox(job_id: str, *, client: Client | None = None) -> FrontendSandboxResponse:
+        """Read-only JSON display view of one sandbox (`GET /v1/frontend/sandboxes/<id>`)."""
+        return _get_default_client(client=client).frontend_sandbox(job_id)
+
+    @staticmethod
+    def workers(*, client: Client | None = None) -> FrontendWorkersResponse:
+        """Read-only JSON display summary of workers (`GET /v1/frontend/workers`)."""
+        return _get_default_client(client=client).frontend_workers()
+
+    @staticmethod
+    def quotas(
+        *,
+        tenant_id: int | None = None,
+        client: Client | None = None,
+    ) -> FrontendQuotasResponse:
+        """Read-only JSON display of tenant quotas (`GET /v1/frontend/quotas`)."""
+        return _get_default_client(client=client).frontend_quotas(tenant_id=tenant_id)
+
+
+class _AliasesNamespace:
+    """Tenant-scoped sandbox alias directory (`rvisor.aliases.*`)."""
+
+    @staticmethod
+    def list(*, client: Client | None = None) -> AliasListResponse:
+        return _get_default_client(client=client).list_aliases()
+
+    @staticmethod
+    def get(alias: str, *, client: Client | None = None) -> AliasBinding:
+        return _get_default_client(client=client).get_alias(alias)
+
+    @staticmethod
+    def set(
+        alias: str,
+        job_id: str,
+        *,
+        network_id: int | None = None,
+        client: Client | None = None,
+    ) -> AliasBinding:
+        return _get_default_client(client=client).set_alias(alias, job_id, network_id=network_id)
+
+    @staticmethod
+    def delete(alias: str, *, client: Client | None = None) -> DeleteAliasResponse:
+        return _get_default_client(client=client).delete_alias(alias)
+
+
+class _TenantsNamespace:
+    """Tenant, API key, and quota management (`rvisor.tenants.*`)."""
+
+    @staticmethod
+    def create(
+        tenant_id: int,
+        *,
+        name: str | None = None,
+        quota_mode: str | None = None,
+        enabled: bool | None = None,
+        issue_key: bool = False,
+        api_key: str | None = None,
+        client: Client | None = None,
+    ) -> TenantRecord:
+        return _get_default_client(client=client).create_tenant(
+            tenant_id,
+            name=name,
+            quota_mode=quota_mode,
+            enabled=enabled,
+            issue_key=issue_key,
+            api_key=api_key,
+        )
+
+    @staticmethod
+    def list(*, client: Client | None = None) -> list[TenantRecord]:
+        return _get_default_client(client=client).list_tenants()
+
+    @staticmethod
+    def get(tenant_id: int, *, client: Client | None = None) -> TenantRecord:
+        return _get_default_client(client=client).get_tenant(tenant_id)
+
+    @staticmethod
+    def issue_key(
+        tenant_id: int,
+        *,
+        label: str | None = None,
+        api_key: str | None = None,
+        client: Client | None = None,
+    ) -> IssuedApiKey:
+        return _get_default_client(client=client).issue_tenant_key(
+            tenant_id, label=label, api_key=api_key
+        )
+
+    @staticmethod
+    def keys(tenant_id: int, *, client: Client | None = None) -> list[ApiKeyMetadata]:
+        return _get_default_client(client=client).list_tenant_keys(tenant_id)
+
+    @staticmethod
+    def quotas(tenant_id: int, *, client: Client | None = None) -> TenantQuotaSnapshot:
+        return _get_default_client(client=client).get_tenant_quotas(tenant_id)
+
+
+class _IngressNamespace:
+    """Shared-address ingress route & custom-domain directory (`rvisor.ingress.*`)."""
+
+    @staticmethod
+    def upsert_route(
+        hostname: str,
+        *,
+        job_id: str,
+        port: int = 8080,
+        network_id: int | None = None,
+        exposure_mode: str = "shared_proxy",
+        tls_mode: str = "terminate",
+        cert_id: int | None = None,
+        tenant_id: int | None = None,
+        client: Client | None = None,
+    ) -> IngressRouteRecord:
+        return _get_default_client(client=client).upsert_ingress_route(
+            hostname,
+            job_id=job_id,
+            port=port,
+            network_id=network_id,
+            exposure_mode=exposure_mode,
+            tls_mode=tls_mode,
+            cert_id=cert_id,
+            tenant_id=tenant_id,
+        )
+
+    @staticmethod
+    def delete_route(hostname: str, *, client: Client | None = None) -> DeleteIngressRouteResponse:
+        return _get_default_client(client=client).delete_ingress_route(hostname)
+
+    @staticmethod
+    def lookup(hostname: str, *, client: Client | None = None) -> IngressLookupResponse:
+        return _get_default_client(client=client).lookup_ingress(hostname)
+
+    @staticmethod
+    def register_domain(hostname: str, *, client: Client | None = None) -> CustomDomainRecord:
+        return _get_default_client(client=client).register_ingress_domain(hostname)
+
+    @staticmethod
+    def get_domain(hostname: str, *, client: Client | None = None) -> CustomDomainRecord:
+        return _get_default_client(client=client).get_ingress_domain(hostname)
+
+    @staticmethod
+    def verify_domain(
+        hostname: str, txt_token: str, *, client: Client | None = None
+    ) -> CustomDomainRecord:
+        return _get_default_client(client=client).verify_ingress_domain(hostname, txt_token)
+
+    @staticmethod
+    def revoke_domain(hostname: str, *, client: Client | None = None) -> CustomDomainRecord:
+        return _get_default_client(client=client).revoke_ingress_domain(hostname)
+
+
 class _RvisorNamespace:
     """Namespace exposed via `from rvisor import rvisor`."""
+
+    frontend = _FrontendNamespace()
+    aliases = _AliasesNamespace()
+    tenants = _TenantsNamespace()
+    ingress = _IngressNamespace()
 
     App = App
     Sandbox = Sandbox
@@ -587,6 +987,61 @@ class _RvisorNamespace:
     WorkerInfo = WorkerInfo
     TerminateResponse = TerminateResponse
     HealthStatus = HealthStatus
+    FrontendSandboxesSummary = FrontendSandboxesSummary
+    FrontendSandboxItem = FrontendSandboxItem
+    FrontendSandboxesResponse = FrontendSandboxesResponse
+    FrontendSandboxResponse = FrontendSandboxResponse
+    FrontendWorkersSummary = FrontendWorkersSummary
+    FrontendWorkersResponse = FrontendWorkersResponse
+    TierQuotaConfig = TierQuotaConfig
+    ShardQuotaUsage = ShardQuotaUsage
+    TierQuotaUsage = TierQuotaUsage
+    TenantQuotaSnapshot = TenantQuotaSnapshot
+    FrontendQuotasResponse = FrontendQuotasResponse
+    AliasBinding = AliasBinding
+    AliasListResponse = AliasListResponse
+    DeleteAliasResponse = DeleteAliasResponse
+    ApiKeyMetadata = ApiKeyMetadata
+    IssuedApiKey = IssuedApiKey
+    TenantRecord = TenantRecord
+    IngressRouteRecord = IngressRouteRecord
+    DeleteIngressRouteResponse = DeleteIngressRouteResponse
+    IngressLookupResponse = IngressLookupResponse
+    CustomDomainRecord = CustomDomainRecord
+
+    # Data primitives & client
+    Ring = Ring
+    Queue = Queue
+    Dict = Dict
+    Counter = Counter
+    Lock = Lock
+    RLock = RLock
+    RWLock = RWLock
+    Future = Future
+    FutureHandle = FutureHandle
+    FutureControl = FutureControl
+    FutureNotification = FutureNotification
+    RingEntry = RingEntry
+    RingAppendResult = RingAppendResult
+    RingSeekResult = RingSeekResult
+    RingStats = RingStats
+    QueueMessage = QueueMessage
+    QueuePutResult = QueuePutResult
+    QueueStats = QueueStats
+    DictEntry = DictEntry
+    DictKeysPage = DictKeysPage
+    DictTxPut = DictTxPut
+    DictTxDelete = DictTxDelete
+    CasResult = CasResult
+    LeaseHandle = LeaseHandle
+    LeaseInfo = LeaseInfo
+    ABSENT = ABSENT
+    DataClient = DataClient
+    DataSession = DataSession
+    Consistency = Consistency
+    ObjectKind = ObjectKind
+    LockMode = LockMode
+    StatusCode = StatusCode
 
     # Exceptions
     RvisorError = RvisorError
@@ -596,6 +1051,20 @@ class _RvisorNamespace:
     NotFoundError = NotFoundError
     UnsupportedOperationError = UnsupportedOperationError
     TimeoutError = TimeoutError
+    DataError = DataError
+    DataTimeoutError = DataTimeoutError
+    NotLeaderError = NotLeaderError
+    RingLaggedError = RingLaggedError
+    LockError = LockError
+    LockContendedError = LockContendedError
+    LockExpiredError = LockExpiredError
+    LockTakenError = LockTakenError
+    LockNotHeldError = LockNotHeldError
+    FutureResolvedError = FutureResolvedError
+    FutureError = FutureError
+    CasMismatchError = CasMismatchError
+    BoundViolationError = BoundViolationError
+    TxConflictError = TxConflictError
 
     @staticmethod
     def connect(
@@ -606,6 +1075,26 @@ class _RvisorNamespace:
     ) -> Client:
         """Create an explicit `Client` targeting `url` (or `RVISOR_API_URL`)."""
         return Client(url=url, api_key=api_key, timeout=timeout)
+
+    @staticmethod
+    def connect_data(
+        url: str | None = None,
+        *,
+        timeout: float = 30.0,
+        pool_size: int = 32,
+    ) -> DataClient:
+        """Create an explicit binary `RVDT` v1 `DataClient` targeting `url` (or `RVISOR_DATA_URL`)."""
+        return DataClient(url=url, timeout=timeout, pool_size=pool_size)
+
+    @staticmethod
+    def resolve_data_url(url: str | None = None) -> str:
+        """Resolve `url` or `RVISOR_DATA_URL`."""
+        return resolve_data_url(url)
+
+    @staticmethod
+    def reset_default_data_client() -> None:
+        """Close and drop the cached default `DataClient`."""
+        reset_default_data_client()
 
     @staticmethod
     def health(*, client: Client | None = None) -> HealthStatus:

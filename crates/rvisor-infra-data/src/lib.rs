@@ -1,16 +1,47 @@
 #![forbid(unsafe_code)]
 
 //! Data primitives service (`rvisor-infra-data`): `Ring`, `Queue`, `Dict`, `Counter`,
-//! `Lock`, `RLock`, `RWLock`, and `Future`.
+//! `Lock`, `RLock`, `RWLock`, and `Future`, speaking the binary `RVDT` v1 wire protocol.
 
+pub mod catalog;
+pub mod client;
+pub mod counter;
+pub mod dict;
+pub mod error;
+pub mod future;
+pub mod lock;
+pub mod log;
+pub mod proto;
+pub mod queue;
+pub mod replication;
+pub mod ring;
+pub mod server;
+pub mod service;
+pub mod util;
+
+pub use rvisor_blob::BlobId;
 pub use rvisor_lease::FencingToken;
 pub use rvisor_protocol::WireError;
 
-/// Binary wire protocol magic bytes (`"RVDT"`).
-pub const DATA_FRAME_MAGIC: [u8; 4] = *b"RVDT";
-
-/// Current wire protocol version.
-pub const DATA_PROTO_VERSION: u16 = 1;
-
-/// Oldest wire protocol version supported (`N` and `N - 1`).
-pub const MIN_DATA_PROTO_VERSION: u16 = 1;
+pub use catalog::{BlobSpiller, DEFAULT_BLOB_SPILL_THRESHOLD, ObjectMeta, StoredValue};
+pub use client::DataClient;
+pub use dict::PreparedDictTxWrite;
+pub use error::{DataError, StatusCode};
+pub use log::{DataLog, DataLogEntry, DurabilityMode, LocalWalDataLog, MAX_WAL_RECORD_PAYLOAD};
+pub use proto::{
+    BinReader, BinWriter, Consistency, CounterCasResp, CounterDeltaSlot, CreateOrOpenReq,
+    CreateOrOpenResp, DATA_FRAME_MAGIC, DATA_PROTO_VERSION, DictCasResp, DictDeltaEntry,
+    DictGetItem, DictKeysResp, DictTxWrite, FLAG_CANCEL, FLAG_DURABLE, FLAG_RESPONSE,
+    FLAG_STALE_OK, FLAG_STREAM_END, FRAME_HEADER_LEN, FrameHeader, FutureAwaitResp,
+    FutureSubscribeResp, HelloResp, KNOWN_FLAGS_MASK, LockAcquireResp, LockCheckResp, LockMode,
+    LockRenewResp, MAX_DATA_FRAME_LEN, MAX_SINGLE_ITEM_PAYLOAD_LEN, MIN_DATA_PROTO_VERSION,
+    OBJ_FLAG_SINGLE_READER, ObjectKind, ObjectSummary, Opcode, QueueDelivery, QueuePutResp,
+    QueueStatsResp, RawFrameHeader, ReplicateLogBatchResp, ReplicateLogEntry, RingAppendResp,
+    RingFetchItem, RingFetchResp, RingSeekResp, RingStatsResp, is_supported_data_version,
+    negotiate_data_version,
+};
+pub use server::{
+    BoundAddress, DEFAULT_MAX_CONNECTIONS, DataServer, DataServerHandle, ListenEndpoint,
+};
+pub use service::{DataService, DataServiceConfig};
+pub use util::{Clock, FastBuildHasher, ManualClock, SystemClock};

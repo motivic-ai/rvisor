@@ -1,0 +1,2272 @@
+//! Tenant alias directory, shared-address ingress name/service directory, and
+//! certificate key source (`rvisor-infra-api` — Issues #12 & #105).
+//!
+//! Security & isolation invariants:
+//! - [`TenantAliasDirectory`] maps `(tenant_id, alias) -> JobId` with strict per-tenant
+//!   isolation and provides a `(network_id, alias) -> JobId` lookup seam for
+//!   `rvisor-worker-switch`'s internal DNS proxy.
+//! - [`IngressDirectory`] keys routes by normalized lowercase SNI hostname with a
+//!   strictly monotonic `directory_version: u64` for edge cache invalidation and
+//!   negative TTLs:
+//!   - Strictly separates the platform apps wildcard domain (`<label>.<apps-domain>`,
+//!     single ASCII DNS label `<= 63` bytes) from reserved control-plane domains
+//!     (`api.*`, `console.*` are always rejected for tenant registration).
+//!   - Custom tenant domains enforce explicit ownership states
+//!     ([`DomainOwnership::PendingOwnership`], [`DomainOwnership::Verified`],
+//!     [`DomainOwnership::Revoked`]) plus ACME HTTP-01 challenge token lookup and
+//!     **fail closed** on any domain that is not currently `Verified` for the route's
+//!     owning tenant.
+//! - [`CertificateKeySource`] stores certificate chains and private keys keyed by
+//!   `(tenant_id, cert_id)` (plus wildcard & verified custom-domain certs), returns
+//!   private key material ONLY to authorized remote-signer queries, and always redacts
+//!   private key bytes in `Debug`, `Display`, and public metadata views.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fmt;
+use std::net::SocketAddr;
+use std::sync::{Arc, RwLock};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use rvisor_protocol::{JobId, TenantId};
+
+use crate::tenancy::{constant_time_eq, encode_hex, fill_random_bytes};
+
+/// Default platform wildcard apps domain (`<label>.apps.rvisor.local`).
+pub const DEFAULT_APPS_DOMAIN: &str = "apps.rvisor.local";
+
+/// Reserved tenant ID owning platform-wide wildcard certificates.
+pub const PLATFORM_WILDCARD_TENANT_ID: TenantId = 0;
+
+/// Default certificate ID assigned to the platform `*.<apps-domain>` wildcard cert.
+pub const PLATFORM_WILDCARD_CERT_ID: u64 = 1;
+
+const MAX_DNS_LABEL_LEN: usize = 63;
+const MAX_DNS_NAME_LEN: usize = 253;
+
+/// Errors returned by alias, ingress directory, and certificate key source operations.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum DirectoryError {
+    InvalidAlias(String),
+    InvalidHostname(String),
+    InvalidPlatformLabel(String),
+    ReservedControlPlaneDomain(String),
+    DomainNotFound(String),
+    DomainAlreadyClaimed(String),
+    DomainNotVerified(String),
+    DomainRevoked(String),
+    InvalidVerificationToken,
+    Forbidden(String),
+    UnauthorizedSigner,
+    CertificateNotFound { tenant_id: TenantId, cert_id: u64 },
+    InvalidInput(String),
+    RngFailed(String),
+}
+
+impl fmt::Display for DirectoryError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidAlias(msg) => write!(f, "invalid alias: {msg}"),
+            Self::InvalidHostname(msg) => write!(f, "invalid hostname: {msg}"),
+            Self::InvalidPlatformLabel(msg) => write!(f, "invalid platform apps label: {msg}"),
+            Self::ReservedControlPlaneDomain(host) => {
+                write!(
+                    f,
+                    "hostname `{host}` is reserved for control-plane API/console use"
+                )
+            }
+            Self::DomainNotFound(host) => write!(f, "domain `{host}` not found"),
+            Self::DomainAlreadyClaimed(host) => {
+                write!(f, "domain `{host}` is already claimed by another tenant")
+            }
+            Self::DomainNotVerified(host) => {
+                write!(f, "custom domain `{host}` is not verified")
+            }
+            Self::DomainRevoked(host) => write!(f, "custom domain `{host}` has been revoked"),
+            Self::InvalidVerificationToken => f.write_str("domain ownership TXT token mismatch"),
+            Self::Forbidden(msg) => f.write_str(msg),
+            Self::UnauthorizedSigner => {
+                f.write_str("caller is not authorized to retrieve certificate private keys")
+            }
+            Self::CertificateNotFound { tenant_id, cert_id } => {
+                write!(f, "certificate ({tenant_id}, {cert_id}) not found")
+            }
+            Self::InvalidInput(msg) => f.write_str(msg),
+            Self::RngFailed(msg) => write!(f, "CSPRNG unavailable: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for DirectoryError {}
+
+// ============================================================================
+// 1. Tenant Alias Directory (Issue #12)
+// ============================================================================
+
+/// Single per-tenant sandbox alias binding (`(tenant_id, alias) -> JobId`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AliasBinding {
+    pub tenant_id: TenantId,
+    pub network_id: u64,
+    pub alias: String,
+    pub job_id: JobId,
+    pub updated_at_unix_ms: u64,
+}
+
+#[derive(Default)]
+struct AliasStoreInner {
+    by_tenant: BTreeMap<(TenantId, String), AliasBinding>,
+    /// Stores `(owning_tenant_id, job_id)` so cross-tenant writes/deletes can never
+    /// hijack or remove another tenant's internal DNS binding (B4).
+    by_network: HashMap<(u64, String), (TenantId, JobId)>,
+    /// Binds each `network_id` to its sole owning `TenantId` once claimed (B4).
+    network_owners: HashMap<u64, TenantId>,
+}
+
+/// Strictly tenant-isolated sandbox alias directory (`(tenant_id, alias) -> JobId`).
+#[derive(Clone, Default)]
+pub struct TenantAliasDirectory {
+    inner: Arc<RwLock<AliasStoreInner>>,
+}
+
+impl fmt::Debug for TenantAliasDirectory {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let count = self.inner.read().map(|g| g.by_tenant.len()).unwrap_or(0);
+        f.debug_struct("TenantAliasDirectory")
+            .field("binding_count", &count)
+            .finish()
+    }
+}
+
+impl TenantAliasDirectory {
+    /// Construct an empty alias directory.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Bind `(tenant_id, alias)` to `job_id` (scoped to `network_id`).
+    ///
+    /// Enforces exclusive per-tenant ownership of each `network_id` so one tenant
+    /// can never overwrite or delete another tenant's internal DNS entries.
+    pub fn set(
+        &self,
+        tenant_id: TenantId,
+        network_id: u64,
+        raw_alias: &str,
+        job_id: JobId,
+    ) -> Result<AliasBinding, DirectoryError> {
+        let alias = normalize_dns_label(raw_alias).map_err(DirectoryError::InvalidAlias)?;
+        if job_id.is_zero() {
+            return Err(DirectoryError::InvalidInput(
+                "alias target job_id must be non-zero".to_owned(),
+            ));
+        }
+        let binding = AliasBinding {
+            tenant_id,
+            network_id,
+            alias: alias.clone(),
+            job_id,
+            updated_at_unix_ms: now_unix_ms(),
+        };
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(&owner) = guard.network_owners.get(&network_id)
+            && owner != tenant_id
+        {
+            return Err(DirectoryError::Forbidden(format!(
+                "network_id {network_id} belongs to another tenant"
+            )));
+        }
+        if let Some(&(owner, _)) = guard.by_network.get(&(network_id, alias.clone()))
+            && owner != tenant_id
+        {
+            return Err(DirectoryError::Forbidden(format!(
+                "alias `{alias}` on network_id {network_id} belongs to another tenant"
+            )));
+        }
+        guard.network_owners.entry(network_id).or_insert(tenant_id);
+
+        if let Some(prev) = guard
+            .by_tenant
+            .insert((tenant_id, alias.clone()), binding.clone())
+            && prev.network_id != network_id
+            && guard
+                .by_network
+                .get(&(prev.network_id, alias.clone()))
+                .is_some_and(|(owner, _)| *owner == tenant_id)
+        {
+            guard.by_network.remove(&(prev.network_id, alias.clone()));
+        }
+        guard
+            .by_network
+            .insert((network_id, alias), (tenant_id, job_id));
+        Ok(binding)
+    }
+
+    /// Look up `(tenant_id, alias)`. Never exposes bindings from another tenant.
+    pub fn get(&self, tenant_id: TenantId, raw_alias: &str) -> Option<AliasBinding> {
+        let alias = normalize_dns_label(raw_alias).ok()?;
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        guard.by_tenant.get(&(tenant_id, alias)).cloned()
+    }
+
+    /// Delete `(tenant_id, alias)` and return the removed binding if present.
+    pub fn delete(&self, tenant_id: TenantId, raw_alias: &str) -> Option<AliasBinding> {
+        let alias = normalize_dns_label(raw_alias).ok()?;
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        let removed = guard.by_tenant.remove(&(tenant_id, alias.clone()))?;
+        if guard
+            .by_network
+            .get(&(removed.network_id, alias.clone()))
+            .is_some_and(|(owner, _)| *owner == tenant_id)
+        {
+            guard.by_network.remove(&(removed.network_id, alias));
+        }
+        Some(removed)
+    }
+
+    /// List all aliases owned by `tenant_id`.
+    pub fn list_for_tenant(&self, tenant_id: TenantId) -> Vec<AliasBinding> {
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        guard
+            .by_tenant
+            .iter()
+            .filter(|((tid, _), _)| *tid == tenant_id)
+            .map(|(_, b)| b.clone())
+            .collect()
+    }
+
+    /// Network-scoped DNS proxy lookup seam (`(network_id, alias) -> JobId`, Issue #12 §3).
+    pub fn lookup_by_network(&self, network_id: u64, raw_alias: &str) -> Option<JobId> {
+        let alias = normalize_dns_label(raw_alias).ok()?;
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        guard
+            .by_network
+            .get(&(network_id, alias))
+            .map(|(_, job_id)| *job_id)
+    }
+
+    /// Network-scoped lookup returning both the owning [`TenantId`] and [`JobId`].
+    pub fn lookup_by_network_owner(
+        &self,
+        network_id: u64,
+        raw_alias: &str,
+    ) -> Option<(TenantId, JobId)> {
+        let alias = normalize_dns_label(raw_alias).ok()?;
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        guard.by_network.get(&(network_id, alias)).copied()
+    }
+}
+
+// ============================================================================
+// 2. Shared-Address Ingress Name & Service Directory (Issue #105)
+// ============================================================================
+
+/// Classification of an ingress hostname.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub enum DomainKind {
+    /// Single-label subdomain `<label>.<apps-domain>` under the platform wildcard cert.
+    PlatformWildcard,
+    /// Tenant-owned custom domain requiring verified ownership proof.
+    Custom,
+}
+
+impl DomainKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PlatformWildcard => "platform_wildcard",
+            Self::Custom => "custom",
+        }
+    }
+}
+
+/// Explicit ownership verification state for custom tenant domains (Issue #105).
+///
+/// The edge proxy MUST fail closed unless a custom domain is in [`Self::Verified`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum DomainOwnership {
+    PendingOwnership {
+        txt_token: String,
+    },
+    Verified {
+        tenant_id: TenantId,
+        owner_since_unix_ms: u64,
+    },
+    Revoked,
+}
+
+impl DomainOwnership {
+    pub const fn state_str(&self) -> &'static str {
+        match self {
+            Self::PendingOwnership { .. } => "pending_ownership",
+            Self::Verified { .. } => "verified",
+            Self::Revoked => "revoked",
+        }
+    }
+}
+
+/// Custom tenant domain record tracked in [`IngressDirectory`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CustomDomainRecord {
+    pub hostname: String,
+    pub tenant_id: TenantId,
+    pub ownership: DomainOwnership,
+    pub version: u64,
+    pub updated_at_unix_ms: u64,
+}
+
+/// ACME HTTP-01 challenge response entry (`/.well-known/acme-challenge/<token>`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AcmeHttp01Challenge {
+    pub hostname: String,
+    pub tenant_id: TenantId,
+    pub token: String,
+    pub key_authorization: String,
+    pub version: u64,
+}
+
+/// How a job or service is exposed at the network edge (Issue #105).
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
+pub enum ExposureMode {
+    /// Default port-443 shared-address proxy URL (`<label>.<apps-domain>`).
+    #[default]
+    SharedProxy,
+    /// Direct L3/L4 public IPv6 reachability bypassing the proxy tier.
+    PublicIpv6,
+    /// Custom tenant domain routed through the shared-address proxy tier.
+    DedicatedUrl,
+}
+
+impl ExposureMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::SharedProxy => "shared_proxy",
+            Self::PublicIpv6 => "public_ipv6",
+            Self::DedicatedUrl => "dedicated_url",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "shared_proxy" | "shared-proxy" | "sharedproxy" => Ok(Self::SharedProxy),
+            "public_ipv6" | "public-ipv6" | "publicipv6" => Ok(Self::PublicIpv6),
+            "dedicated_url" | "dedicated-url" | "dedicatedurl" => Ok(Self::DedicatedUrl),
+            other => Err(format!(
+                "invalid exposure_mode `{other}`: expected `shared_proxy`, `public_ipv6`, or `dedicated_url`"
+            )),
+        }
+    }
+}
+
+/// Per-port TLS handling mode on a single-job ingress target.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
+pub enum IngressTlsMode {
+    #[default]
+    Terminate,
+    Passthrough,
+}
+
+impl IngressTlsMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Terminate => "terminate",
+            Self::Passthrough => "passthrough",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "terminate" => Ok(Self::Terminate),
+            "passthrough" => Ok(Self::Passthrough),
+            other => Err(format!(
+                "invalid tls_mode `{other}`: expected `terminate` or `passthrough`"
+            )),
+        }
+    }
+}
+
+/// Load-balancing policy for replica-pool ingress targets (Issue #105).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub enum BalancingPolicy {
+    #[default]
+    RoundRobin,
+    LeastInFlight,
+    BoundedConsistentHash {
+        key: String,
+        load_bound: u32,
+    },
+    LeastLoadedReported,
+}
+
+impl BalancingPolicy {
+    pub const fn kind_str(&self) -> &'static str {
+        match self {
+            Self::RoundRobin => "round_robin",
+            Self::LeastInFlight => "least_in_flight",
+            Self::BoundedConsistentHash { .. } => "bounded_consistent_hash",
+            Self::LeastLoadedReported => "least_loaded_reported",
+        }
+    }
+}
+
+/// Health / drain state of one replica in a [`IngressTarget::ReplicaPool`].
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
+pub enum ReplicaState {
+    #[default]
+    Ready,
+    Draining,
+}
+
+impl ReplicaState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ready => "ready",
+            Self::Draining => "draining",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "ready" => Ok(Self::Ready),
+            "draining" => Ok(Self::Draining),
+            other => Err(format!(
+                "invalid replica state `{other}`: expected `ready` or `draining`"
+            )),
+        }
+    }
+}
+
+/// Single replica endpoint inside a [`IngressTarget::ReplicaPool`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReplicaEndpoint {
+    pub job_id: JobId,
+    pub endpoint: String,
+    pub state: ReplicaState,
+    pub reported_load_score: u32,
+}
+
+/// Target descriptor for an ingress route (single job or multi-replica service pool).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum IngressTarget {
+    SingleJob {
+        job_id: JobId,
+        network_id: u64,
+        port: u16,
+        tls_mode: IngressTlsMode,
+    },
+    ReplicaPool {
+        service_id: String,
+        tenant_id: TenantId,
+        network_id: u64,
+        balancing_policy: BalancingPolicy,
+        scale_from_zero: bool,
+        drain_timeout_ms: u32,
+        replicas: Vec<ReplicaEndpoint>,
+    },
+}
+
+/// Stored ingress route binding an SNI hostname to an exposure mode and target.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct IngressRouteRecord {
+    pub hostname: String,
+    pub tenant_id: TenantId,
+    pub domain_kind: DomainKind,
+    pub exposure_mode: ExposureMode,
+    pub target: IngressTarget,
+    pub cert_id: Option<u64>,
+    pub version: u64,
+    pub updated_at_unix_ms: u64,
+}
+
+/// Successful fail-closed lookup response consumed by `rvisor-infra-edge`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct IngressLookupRecord {
+    pub hostname: String,
+    pub directory_version: u64,
+    pub tenant_id: TenantId,
+    pub domain_kind: DomainKind,
+    pub exposure_mode: ExposureMode,
+    pub target: IngressTarget,
+    pub cert_id: u64,
+    pub cert_tenant_id: TenantId,
+    pub ownership: Option<DomainOwnership>,
+}
+
+/// Outcome of [`IngressDirectory::lookup`], always carrying the monotonic `directory_version`
+/// so edges can invalidate caches and apply negative TTLs cleanly.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum IngressLookupOutcome {
+    /// Hostname is valid, verified (if custom), and routable.
+    Resolved(IngressLookupRecord),
+    /// Hostname is malformed.
+    InvalidHostname { directory_version: u64 },
+    /// Hostname belongs to reserved control-plane API/console namespace (never tenant-routable).
+    ReservedDomain {
+        hostname: String,
+        directory_version: u64,
+    },
+    /// No route registered for this hostname.
+    NotFound {
+        hostname: String,
+        directory_version: u64,
+    },
+    /// Fail-closed: custom domain is unregistered or still `PendingOwnership` (or tenant mismatch).
+    BlockedUnverified {
+        hostname: String,
+        directory_version: u64,
+        reason: &'static str,
+    },
+    /// Fail-closed: custom domain was explicitly `Revoked`.
+    BlockedRevoked {
+        hostname: String,
+        directory_version: u64,
+    },
+}
+
+/// Fail-closed lookup result for resolving a replica-pool service by `service_id`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum IngressServiceLookup {
+    /// Service matched a currently routable ingress route.
+    Found {
+        route: IngressRouteRecord,
+        directory_version: u64,
+    },
+    /// No currently routable route exists for `service_id`.
+    NotFound { directory_version: u64 },
+}
+
+struct IngressDirectoryInner {
+    apps_domain: String,
+    reserved_domains: BTreeSet<String>,
+    directory_version: u64,
+    active_wildcard_cert_id: Option<u64>,
+    custom_domains: BTreeMap<String, CustomDomainRecord>,
+    routes: BTreeMap<String, IngressRouteRecord>,
+    acme_http01: HashMap<(String, String), AcmeHttp01Challenge>,
+}
+
+/// Thread-safe shared-address ingress name & service directory (Issue #105).
+#[derive(Clone)]
+pub struct IngressDirectory {
+    inner: Arc<RwLock<IngressDirectoryInner>>,
+}
+
+impl Default for IngressDirectory {
+    fn default() -> Self {
+        Self::new(DEFAULT_APPS_DOMAIN).expect("default apps domain is valid")
+    }
+}
+
+impl fmt::Debug for IngressDirectory {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (apps, ver, routes, domains) = self
+            .inner
+            .read()
+            .map(|g| {
+                (
+                    g.apps_domain.clone(),
+                    g.directory_version,
+                    g.routes.len(),
+                    g.custom_domains.len(),
+                )
+            })
+            .unwrap_or_default();
+        f.debug_struct("IngressDirectory")
+            .field("apps_domain", &apps)
+            .field("directory_version", &ver)
+            .field("routes", &routes)
+            .field("custom_domains", &domains)
+            .finish()
+    }
+}
+
+impl IngressDirectory {
+    /// Construct a new ingress directory serving platform wildcard apps under `apps_domain`.
+    pub fn new(apps_domain: &str) -> Result<Self, DirectoryError> {
+        let normalized = normalize_hostname(apps_domain)?;
+        if !normalized.contains('.') {
+            return Err(DirectoryError::InvalidHostname(
+                "apps_domain must contain at least two DNS labels".to_owned(),
+            ));
+        }
+        let mut reserved_domains = BTreeSet::new();
+        // Reserve platform control-plane API & console domains strictly (Minor 8)
+        // without blocking unrelated custom tenant domains like `api.customer.com`.
+        reserved_domains.insert(format!("api.{normalized}"));
+        reserved_domains.insert(format!("console.{normalized}"));
+        reserved_domains.insert("api.rvisor.dev".to_owned());
+        reserved_domains.insert("console.rvisor.dev".to_owned());
+        if let Some((_, parent)) = normalized.split_once('.')
+            && parent.contains('.')
+        {
+            reserved_domains.insert(format!("api.{parent}"));
+            reserved_domains.insert(format!("console.{parent}"));
+        }
+        Ok(Self {
+            inner: Arc::new(RwLock::new(IngressDirectoryInner {
+                apps_domain: normalized,
+                reserved_domains,
+                directory_version: 1,
+                active_wildcard_cert_id: None,
+                custom_domains: BTreeMap::new(),
+                routes: BTreeMap::new(),
+                acme_http01: HashMap::new(),
+            })),
+        })
+    }
+
+    /// Return the normalized platform apps wildcard domain (e.g. `apps.rvisor.local`).
+    pub fn apps_domain(&self) -> String {
+        self.inner
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .apps_domain
+            .clone()
+    }
+
+    /// Return the current strictly monotonic directory version.
+    pub fn directory_version(&self) -> u64 {
+        self.inner
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .directory_version
+    }
+
+    /// Return the active platform wildcard certificate ID advertised on wildcard route lookups.
+    pub fn active_wildcard_cert_id(&self) -> u64 {
+        self.inner
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .active_wildcard_cert_id
+            .unwrap_or(PLATFORM_WILDCARD_CERT_ID)
+    }
+
+    /// Return the explicitly configured wildcard certificate ID if one was rotated or pinned.
+    pub fn explicit_wildcard_cert_id(&self) -> Option<u64> {
+        self.inner
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .active_wildcard_cert_id
+    }
+
+    /// Rotate the active platform wildcard certificate ID advertised on platform wildcard lookups,
+    /// bumping `directory_version` so edges refresh cached entries cleanly.
+    pub fn set_active_wildcard_cert_id(&self, cert_id: u64) -> Result<u64, DirectoryError> {
+        if cert_id == 0 {
+            return Err(DirectoryError::InvalidInput(
+                "wildcard cert_id must be non-zero".to_owned(),
+            ));
+        }
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        guard.active_wildcard_cert_id = Some(cert_id);
+        guard.directory_version = guard.directory_version.saturating_add(1);
+        Ok(guard.directory_version)
+    }
+
+    /// Register an additional explicit control-plane reserved domain (e.g. `control.rvisor.dev`).
+    pub fn add_reserved_domain(&self, raw_host: &str) -> Result<(), DirectoryError> {
+        let host = normalize_hostname(raw_host)?;
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        guard.reserved_domains.insert(host);
+        guard.directory_version = guard.directory_version.saturating_add(1);
+        Ok(())
+    }
+
+    /// Register a custom tenant domain in [`DomainOwnership::PendingOwnership`].
+    ///
+    /// Rejects `api.*` / `console.*` / reserved control domains and platform wildcard subdomains.
+    pub fn register_custom_domain(
+        &self,
+        tenant_id: TenantId,
+        raw_host: &str,
+    ) -> Result<CustomDomainRecord, DirectoryError> {
+        let host = normalize_hostname(raw_host)?;
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+
+        if is_reserved_control_domain(&host, &guard.reserved_domains) {
+            return Err(DirectoryError::ReservedControlPlaneDomain(host));
+        }
+        if is_under_domain(&host, &guard.apps_domain) || host == guard.apps_domain {
+            return Err(DirectoryError::InvalidHostname(format!(
+                "`{host}` is inside the platform apps domain `{}` and cannot be registered as a custom domain",
+                guard.apps_domain
+            )));
+        }
+        if !host.contains('.') {
+            return Err(DirectoryError::InvalidHostname(format!(
+                "custom domain `{host}` must be a fully qualified domain name"
+            )));
+        }
+
+        if let Some(existing) = guard.custom_domains.get(&host) {
+            match &existing.ownership {
+                DomainOwnership::Verified {
+                    tenant_id: owner, ..
+                } if *owner != tenant_id => {
+                    return Err(DirectoryError::DomainAlreadyClaimed(host));
+                }
+                DomainOwnership::PendingOwnership { .. } if existing.tenant_id != tenant_id => {
+                    return Err(DirectoryError::DomainAlreadyClaimed(host));
+                }
+                _ => {}
+            }
+        }
+
+        let mut token_bytes = [0u8; 16];
+        fill_random_bytes(&mut token_bytes).map_err(DirectoryError::RngFailed)?;
+        let txt_token = format!("rvisor-verify={}", encode_hex(&token_bytes));
+
+        guard.directory_version = guard.directory_version.saturating_add(1);
+        let ver = guard.directory_version;
+        let rec = CustomDomainRecord {
+            hostname: host.clone(),
+            tenant_id,
+            ownership: DomainOwnership::PendingOwnership { txt_token },
+            version: ver,
+            updated_at_unix_ms: now_unix_ms(),
+        };
+        guard.custom_domains.insert(host, rec.clone());
+        Ok(rec)
+    }
+
+    /// Verify a custom tenant domain by proving possession of its `txt_token`,
+    /// transitioning `PendingOwnership -> Verified` and bumping `directory_version`.
+    ///
+    /// Requires `is_admin == true` (attesting out-of-band DNS TXT verification, B7) so a
+    /// tenant cannot self-verify arbitrary domains by echoing back the `txt_token` returned
+    /// at registration time.
+    pub fn verify_custom_domain(
+        &self,
+        _tenant_id: TenantId,
+        is_admin: bool,
+        raw_host: &str,
+        provided_txt_token: &str,
+    ) -> Result<CustomDomainRecord, DirectoryError> {
+        if !is_admin {
+            return Err(DirectoryError::Forbidden(
+                "custom domain verification requires admin DNS TXT attestation".to_owned(),
+            ));
+        }
+        let host = normalize_hostname(raw_host)?;
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        let Some(existing) = guard.custom_domains.get(&host).cloned() else {
+            return Err(DirectoryError::DomainNotFound(host));
+        };
+
+        match &existing.ownership {
+            DomainOwnership::PendingOwnership { txt_token } => {
+                if !constant_time_eq(provided_txt_token.trim().as_bytes(), txt_token.as_bytes()) {
+                    return Err(DirectoryError::InvalidVerificationToken);
+                }
+            }
+            DomainOwnership::Verified { .. } => {
+                return Ok(existing);
+            }
+            DomainOwnership::Revoked => {
+                return Err(DirectoryError::DomainRevoked(host));
+            }
+        }
+
+        guard.directory_version = guard.directory_version.saturating_add(1);
+        let ver = guard.directory_version;
+        let now = now_unix_ms();
+        let updated = CustomDomainRecord {
+            hostname: host.clone(),
+            tenant_id: existing.tenant_id,
+            ownership: DomainOwnership::Verified {
+                tenant_id: existing.tenant_id,
+                owner_since_unix_ms: now,
+            },
+            version: ver,
+            updated_at_unix_ms: now,
+        };
+        guard.custom_domains.insert(host, updated.clone());
+        Ok(updated)
+    }
+
+    /// Revoke a custom tenant domain, immediately causing lookups and ACME tokens to fail closed
+    /// and bumping `directory_version`.
+    pub fn revoke_custom_domain(
+        &self,
+        tenant_id: TenantId,
+        is_admin: bool,
+        raw_host: &str,
+    ) -> Result<CustomDomainRecord, DirectoryError> {
+        let host = normalize_hostname(raw_host)?;
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        let Some(existing) = guard.custom_domains.get(&host).cloned() else {
+            return Err(DirectoryError::DomainNotFound(host));
+        };
+        if !is_admin && existing.tenant_id != tenant_id {
+            return Err(DirectoryError::Forbidden(format!(
+                "domain `{host}` belongs to another tenant"
+            )));
+        }
+
+        guard.directory_version = guard.directory_version.saturating_add(1);
+        let ver = guard.directory_version;
+        let updated = CustomDomainRecord {
+            hostname: host.clone(),
+            tenant_id: existing.tenant_id,
+            ownership: DomainOwnership::Revoked,
+            version: ver,
+            updated_at_unix_ms: now_unix_ms(),
+        };
+        guard.custom_domains.insert(host.clone(), updated.clone());
+        guard.acme_http01.retain(|(h, _), _| h != &host);
+        Ok(updated)
+    }
+
+    /// Retrieve custom domain metadata by normalized hostname.
+    pub fn get_custom_domain(&self, raw_host: &str) -> Option<CustomDomainRecord> {
+        let host = normalize_hostname(raw_host).ok()?;
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        guard.custom_domains.get(&host).cloned()
+    }
+
+    /// Register or update an ACME HTTP-01 challenge response for a non-revoked custom domain.
+    pub fn set_acme_http01(
+        &self,
+        tenant_id: TenantId,
+        is_admin: bool,
+        raw_host: &str,
+        token: &str,
+        key_authorization: &str,
+    ) -> Result<AcmeHttp01Challenge, DirectoryError> {
+        let host = normalize_hostname(raw_host)?;
+        let token = token.trim();
+        let key_auth = key_authorization.trim();
+        if token.is_empty()
+            || token.len() > 128
+            || !token
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        {
+            return Err(DirectoryError::InvalidInput(
+                "invalid ACME HTTP-01 token".to_owned(),
+            ));
+        }
+        if key_auth.is_empty() || key_auth.len() > 512 {
+            return Err(DirectoryError::InvalidInput(
+                "invalid ACME HTTP-01 key_authorization".to_owned(),
+            ));
+        }
+
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        let Some(domain) = guard.custom_domains.get(&host).cloned() else {
+            return Err(DirectoryError::DomainNotFound(host));
+        };
+        if !is_admin && domain.tenant_id != tenant_id {
+            return Err(DirectoryError::Forbidden(format!(
+                "domain `{host}` belongs to another tenant"
+            )));
+        }
+        if matches!(domain.ownership, DomainOwnership::Revoked) {
+            return Err(DirectoryError::DomainRevoked(host));
+        }
+
+        guard.directory_version = guard.directory_version.saturating_add(1);
+        let entry = AcmeHttp01Challenge {
+            hostname: host.clone(),
+            tenant_id: domain.tenant_id,
+            token: token.to_owned(),
+            key_authorization: key_auth.to_owned(),
+            version: guard.directory_version,
+        };
+        guard
+            .acme_http01
+            .insert((host, token.to_owned()), entry.clone());
+        Ok(entry)
+    }
+
+    /// Look up an ACME HTTP-01 challenge token on port 80 (fails closed if domain is revoked).
+    pub fn lookup_acme_http01(&self, raw_host: &str, token: &str) -> Option<AcmeHttp01Challenge> {
+        let host = normalize_hostname(raw_host).ok()?;
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        let domain = guard.custom_domains.get(&host)?;
+        if matches!(domain.ownership, DomainOwnership::Revoked) {
+            return None;
+        }
+        guard
+            .acme_http01
+            .get(&(host, token.trim().to_owned()))
+            .cloned()
+    }
+
+    /// Register or update an ingress route for either a platform wildcard host
+    /// (`<label>.<apps-domain>`) or a custom tenant domain.
+    ///
+    /// Always rejects reserved control-plane domains (`api.*`, `console.*`) and invalid
+    /// multi-label platform wildcard hostnames. Custom domain routes may be pre-staged
+    /// while `PendingOwnership`, but [`Self::lookup`] strictly fails closed until `Verified`.
+    pub fn upsert_route(
+        &self,
+        tenant_id: TenantId,
+        is_admin: bool,
+        raw_host: &str,
+        exposure_mode: ExposureMode,
+        mut target: IngressTarget,
+        cert_id: Option<u64>,
+    ) -> Result<IngressRouteRecord, DirectoryError> {
+        let host = normalize_hostname(raw_host)?;
+        if let IngressTarget::ReplicaPool {
+            tenant_id: pool_tid,
+            service_id,
+            ..
+        } = &mut target
+        {
+            let trimmed = service_id.trim();
+            if trimmed.is_empty() {
+                return Err(DirectoryError::InvalidInput(
+                    "replica_pool target requires non-empty service_id".to_owned(),
+                ));
+            }
+            if trimmed.len() != service_id.len() {
+                *service_id = trimmed.to_owned();
+            }
+            if *pool_tid != tenant_id {
+                return Err(DirectoryError::Forbidden(
+                    "replica_pool target tenant_id does not match route owner".to_owned(),
+                ));
+            }
+        }
+
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        if is_reserved_control_domain(&host, &guard.reserved_domains) {
+            return Err(DirectoryError::ReservedControlPlaneDomain(host));
+        }
+        if host == guard.apps_domain {
+            return Err(DirectoryError::InvalidPlatformLabel(
+                "bare apps domain cannot be bound; provide a single subdomain label".to_owned(),
+            ));
+        }
+
+        let domain_kind = if is_under_domain(&host, &guard.apps_domain) {
+            let suffix = format!(".{}", guard.apps_domain);
+            let prefix = host.strip_suffix(&suffix).unwrap_or("");
+            if prefix.contains('.') {
+                return Err(DirectoryError::InvalidPlatformLabel(format!(
+                    "`{host}` must be a single label under `{}` (max 63 ASCII bytes)",
+                    guard.apps_domain
+                )));
+            }
+            normalize_dns_label(prefix).map_err(DirectoryError::InvalidPlatformLabel)?;
+            if prefix == "api" || prefix == "console" {
+                return Err(DirectoryError::ReservedControlPlaneDomain(host));
+            }
+            if let Some(existing) = guard.routes.get(&host)
+                && !is_admin
+                && existing.tenant_id != tenant_id
+            {
+                return Err(DirectoryError::DomainAlreadyClaimed(host));
+            }
+            DomainKind::PlatformWildcard
+        } else {
+            if !host.contains('.') {
+                return Err(DirectoryError::InvalidHostname(format!(
+                    "ingress hostname `{host}` must be a valid FQDN"
+                )));
+            }
+            if let Some(domain) = guard.custom_domains.get(&host) {
+                if !is_admin && domain.tenant_id != tenant_id {
+                    return Err(DirectoryError::DomainAlreadyClaimed(host));
+                }
+                if matches!(domain.ownership, DomainOwnership::Revoked) {
+                    return Err(DirectoryError::DomainRevoked(host));
+                }
+            } else if let Some(existing) = guard.routes.get(&host)
+                && !is_admin
+                && existing.tenant_id != tenant_id
+            {
+                return Err(DirectoryError::DomainAlreadyClaimed(host));
+            }
+            DomainKind::Custom
+        };
+
+        // Enforce exclusive per-tenant ownership of `ReplicaPool.service_id` across all routes
+        // so one tenant can never hijack or DoS another tenant's scale-from-zero wakeup.
+        // Multiple hostnames owned by the same tenant may share a `service_id`.
+        if let IngressTarget::ReplicaPool { service_id, .. } = &target {
+            for (other_host, other_route) in &guard.routes {
+                if other_host == &host {
+                    continue;
+                }
+                if let IngressTarget::ReplicaPool {
+                    service_id: other_sid,
+                    tenant_id: other_pool_tid,
+                    ..
+                } = &other_route.target
+                    && other_sid == service_id
+                    && (other_route.tenant_id != tenant_id || *other_pool_tid != tenant_id)
+                {
+                    return Err(DirectoryError::Forbidden(format!(
+                        "service_id `{service_id}` is already owned by another tenant"
+                    )));
+                }
+            }
+        }
+
+        guard.directory_version = guard.directory_version.saturating_add(1);
+        let ver = guard.directory_version;
+        let rec = IngressRouteRecord {
+            hostname: host.clone(),
+            tenant_id,
+            domain_kind,
+            exposure_mode,
+            target,
+            cert_id,
+            version: ver,
+            updated_at_unix_ms: now_unix_ms(),
+        };
+        guard.routes.insert(host, rec.clone());
+        Ok(rec)
+    }
+
+    /// Delete an ingress route owned by `tenant_id` (or any route if `is_admin`).
+    pub fn delete_route(
+        &self,
+        tenant_id: TenantId,
+        is_admin: bool,
+        raw_host: &str,
+    ) -> Result<Option<IngressRouteRecord>, DirectoryError> {
+        let host = normalize_hostname(raw_host)?;
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        let Some(existing) = guard.routes.get(&host) else {
+            return Ok(None);
+        };
+        if !is_admin && existing.tenant_id != tenant_id {
+            return Err(DirectoryError::Forbidden(format!(
+                "route for `{host}` belongs to another tenant"
+            )));
+        }
+        let removed = guard.routes.remove(&host);
+        guard.directory_version = guard.directory_version.saturating_add(1);
+        Ok(removed)
+    }
+
+    /// Fail-closed SNI hostname lookup consumed by `rvisor-infra-edge`.
+    ///
+    /// - Normalizes `raw_host` to lowercase ASCII.
+    /// - Always rejects reserved control domains (`api.*`, `console.*`).
+    /// - For custom domains, FAILS CLOSED unless [`DomainOwnership::Verified`] matches
+    ///   the route's owning tenant.
+    /// - Always returns the current monotonic `directory_version` for cache invalidation.
+    pub fn lookup(&self, raw_host: &str) -> IngressLookupOutcome {
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        let dir_ver = guard.directory_version;
+
+        let Ok(host) = normalize_hostname(raw_host) else {
+            return IngressLookupOutcome::InvalidHostname {
+                directory_version: dir_ver,
+            };
+        };
+
+        if is_reserved_control_domain(&host, &guard.reserved_domains) {
+            return IngressLookupOutcome::ReservedDomain {
+                hostname: host,
+                directory_version: dir_ver,
+            };
+        }
+
+        let Some(route) = guard.routes.get(&host) else {
+            // Even when no route exists yet, surface explicit revoked/pending status if known.
+            if let Some(domain) = guard.custom_domains.get(&host) {
+                match domain.ownership {
+                    DomainOwnership::Revoked => {
+                        return IngressLookupOutcome::BlockedRevoked {
+                            hostname: host,
+                            directory_version: dir_ver,
+                        };
+                    }
+                    DomainOwnership::PendingOwnership { .. } => {
+                        return IngressLookupOutcome::BlockedUnverified {
+                            hostname: host,
+                            directory_version: dir_ver,
+                            reason: "domain_pending_ownership",
+                        };
+                    }
+                    DomainOwnership::Verified { .. } => {}
+                }
+            }
+            return IngressLookupOutcome::NotFound {
+                hostname: host,
+                directory_version: dir_ver,
+            };
+        };
+
+        match route.domain_kind {
+            DomainKind::PlatformWildcard => {
+                let (cert_tenant_id, cert_id) = match route.cert_id {
+                    Some(cid) => (route.tenant_id, cid),
+                    None => (
+                        PLATFORM_WILDCARD_TENANT_ID,
+                        guard
+                            .active_wildcard_cert_id
+                            .unwrap_or(PLATFORM_WILDCARD_CERT_ID),
+                    ),
+                };
+                IngressLookupOutcome::Resolved(IngressLookupRecord {
+                    hostname: host,
+                    directory_version: dir_ver,
+                    tenant_id: route.tenant_id,
+                    domain_kind: DomainKind::PlatformWildcard,
+                    exposure_mode: route.exposure_mode,
+                    target: route.target.clone(),
+                    cert_id,
+                    cert_tenant_id,
+                    ownership: None,
+                })
+            }
+            DomainKind::Custom => {
+                let Some(domain) = guard.custom_domains.get(&host) else {
+                    return IngressLookupOutcome::BlockedUnverified {
+                        hostname: host,
+                        directory_version: dir_ver,
+                        reason: "domain_not_registered",
+                    };
+                };
+                match &domain.ownership {
+                    DomainOwnership::PendingOwnership { .. } => {
+                        IngressLookupOutcome::BlockedUnverified {
+                            hostname: host,
+                            directory_version: dir_ver,
+                            reason: "domain_pending_ownership",
+                        }
+                    }
+                    DomainOwnership::Revoked => IngressLookupOutcome::BlockedRevoked {
+                        hostname: host,
+                        directory_version: dir_ver,
+                    },
+                    DomainOwnership::Verified { tenant_id, .. } => {
+                        if *tenant_id != route.tenant_id {
+                            return IngressLookupOutcome::BlockedUnverified {
+                                hostname: host,
+                                directory_version: dir_ver,
+                                reason: "domain_owner_mismatch",
+                            };
+                        }
+                        IngressLookupOutcome::Resolved(IngressLookupRecord {
+                            hostname: host,
+                            directory_version: dir_ver,
+                            tenant_id: route.tenant_id,
+                            domain_kind: DomainKind::Custom,
+                            exposure_mode: route.exposure_mode,
+                            target: route.target.clone(),
+                            cert_id: route.cert_id.unwrap_or(0),
+                            cert_tenant_id: route.tenant_id,
+                            ownership: Some(domain.ownership.clone()),
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    /// Look up a currently routable [`IngressTarget::ReplicaPool`] route by `service_id`.
+    ///
+    /// Enforces the exact same fail-closed custom-domain verification and reserved-domain
+    /// checks as [`Self::lookup`]. When `preferred_hostname` is provided, only that
+    /// normalized hostname is matched. When `preferred_hostname` is `None`, fails closed
+    /// if routes owned by more than one distinct tenant ever match `service_id`, and only
+    /// prefers a route with a `Ready` replica whose endpoint parses as a valid `SocketAddr`.
+    pub fn lookup_service(
+        &self,
+        service_id: &str,
+        preferred_hostname: Option<&str>,
+    ) -> IngressServiceLookup {
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        let dir_ver = guard.directory_version;
+        let service_id = service_id.trim();
+        if service_id.is_empty() {
+            return IngressServiceLookup::NotFound {
+                directory_version: dir_ver,
+            };
+        }
+
+        let matches_service = |route: &IngressRouteRecord| -> bool {
+            is_route_routable(route, &guard)
+                && matches!(
+                    &route.target,
+                    IngressTarget::ReplicaPool { service_id: sid, .. } if sid == service_id
+                )
+        };
+
+        if let Some(raw_host) = preferred_hostname {
+            let Ok(host) = normalize_hostname(raw_host) else {
+                return IngressServiceLookup::NotFound {
+                    directory_version: dir_ver,
+                };
+            };
+            if let Some(route) = guard.routes.get(&host)
+                && matches_service(route)
+            {
+                return IngressServiceLookup::Found {
+                    route: route.clone(),
+                    directory_version: dir_ver,
+                };
+            }
+            return IngressServiceLookup::NotFound {
+                directory_version: dir_ver,
+            };
+        }
+
+        let mut owner_tenant: Option<TenantId> = None;
+        let mut ready_match: Option<&IngressRouteRecord> = None;
+        let mut fallback: Option<&IngressRouteRecord> = None;
+
+        for route in guard.routes.values() {
+            if !matches_service(route) {
+                continue;
+            }
+            match owner_tenant {
+                None => owner_tenant = Some(route.tenant_id),
+                Some(prev_tid) if prev_tid != route.tenant_id => {
+                    return IngressServiceLookup::NotFound {
+                        directory_version: dir_ver,
+                    };
+                }
+                Some(_) => {}
+            }
+            if ready_match.is_none()
+                && let IngressTarget::ReplicaPool { replicas, .. } = &route.target
+                && replicas.iter().any(|r| {
+                    r.state == ReplicaState::Ready && r.endpoint.parse::<SocketAddr>().is_ok()
+                })
+            {
+                ready_match = Some(route);
+            }
+            if fallback.is_none() {
+                fallback = Some(route);
+            }
+        }
+
+        match ready_match.or(fallback) {
+            Some(route) => IngressServiceLookup::Found {
+                route: route.clone(),
+                directory_version: dir_ver,
+            },
+            None => IngressServiceLookup::NotFound {
+                directory_version: dir_ver,
+            },
+        }
+    }
+}
+
+fn is_route_routable(route: &IngressRouteRecord, guard: &IngressDirectoryInner) -> bool {
+    if is_reserved_control_domain(&route.hostname, &guard.reserved_domains) {
+        return false;
+    }
+    match route.domain_kind {
+        DomainKind::PlatformWildcard => true,
+        DomainKind::Custom => guard
+            .custom_domains
+            .get(&route.hostname)
+            .is_some_and(|domain| {
+                matches!(
+                    domain.ownership,
+                    DomainOwnership::Verified { tenant_id, .. } if tenant_id == route.tenant_id
+                )
+            }),
+    }
+}
+
+// ============================================================================
+// 3. Certificate Key Source (Issue #105)
+// ============================================================================
+
+/// Opaque private key bytes whose `Debug` and `Display` implementations ALWAYS redact
+/// the key material so secrets can never leak into logs, traces, or JSON output.
+#[derive(Clone, Eq, PartialEq)]
+pub struct PrivateKeyBytes(Vec<u8>);
+
+impl PrivateKeyBytes {
+    /// Wrap raw private key bytes (PEM or DER).
+    pub fn new(bytes: impl Into<Vec<u8>>) -> Self {
+        Self(bytes.into())
+    }
+
+    /// Access the raw private key bytes (for authorized remote-signer caches only).
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+
+    /// Returns `true` if empty.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl fmt::Debug for PrivateKeyBytes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("<redacted-private-key>")
+    }
+}
+
+impl fmt::Display for PrivateKeyBytes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("<redacted-private-key>")
+    }
+}
+
+/// Public certificate metadata safe for API responses and dashboards (contains NO private key).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CertificateMetadata {
+    pub tenant_id: TenantId,
+    pub cert_id: u64,
+    pub hostname: Option<String>,
+    pub is_wildcard: bool,
+    pub cert_chain_pem: String,
+    pub created_at_unix_ms: u64,
+    pub expires_at_unix_ms: Option<u64>,
+}
+
+/// Full certificate + private key bundle returned ONLY to authorized worker/proxy remote signers.
+///
+/// `Debug` redacts `private_key` automatically via [`PrivateKeyBytes`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CertificateMaterial {
+    pub tenant_id: TenantId,
+    pub cert_id: u64,
+    pub hostname: Option<String>,
+    pub is_wildcard: bool,
+    pub cert_chain_pem: String,
+    pub private_key: PrivateKeyBytes,
+    pub created_at_unix_ms: u64,
+    pub expires_at_unix_ms: Option<u64>,
+}
+
+impl CertificateMaterial {
+    /// Project to public metadata without private key bytes.
+    pub fn metadata(&self) -> CertificateMetadata {
+        CertificateMetadata {
+            tenant_id: self.tenant_id,
+            cert_id: self.cert_id,
+            hostname: self.hostname.clone(),
+            is_wildcard: self.is_wildcard,
+            cert_chain_pem: self.cert_chain_pem.clone(),
+            created_at_unix_ms: self.created_at_unix_ms,
+            expires_at_unix_ms: self.expires_at_unix_ms,
+        }
+    }
+}
+
+#[derive(Default)]
+struct CertStoreInner {
+    by_key: BTreeMap<(TenantId, u64), CertificateMaterial>,
+    /// Keyed strictly by `(tenant_id, normalized_hostname) -> cert_id` so one tenant
+    /// can never overwrite or shadow another tenant's certificate index entry (B6).
+    by_hostname: HashMap<(TenantId, String), u64>,
+}
+
+/// Thread-safe certificate & private key source keyed by `(tenant_id, cert_id)` (Issue #105).
+///
+/// Private key material is handed out ONLY via authorized signer lookups and is never
+/// persisted into warden snapshots or returned on public/tenant metadata endpoints.
+#[derive(Clone, Default)]
+pub struct CertificateKeySource {
+    inner: Arc<RwLock<CertStoreInner>>,
+}
+
+impl fmt::Debug for CertificateKeySource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let count = self.inner.read().map(|g| g.by_key.len()).unwrap_or(0);
+        f.debug_struct("CertificateKeySource")
+            .field("cert_count", &count)
+            .finish()
+    }
+}
+
+impl CertificateKeySource {
+    /// Construct an empty certificate key source.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Store or update a certificate + private key keyed by `(tenant_id, cert_id)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn store_certificate(
+        &self,
+        tenant_id: TenantId,
+        cert_id: u64,
+        hostname: Option<&str>,
+        is_wildcard: bool,
+        cert_chain_pem: String,
+        private_key: PrivateKeyBytes,
+        expires_at_unix_ms: Option<u64>,
+    ) -> Result<CertificateMetadata, DirectoryError> {
+        if cert_id == 0 {
+            return Err(DirectoryError::InvalidInput(
+                "cert_id must be non-zero".to_owned(),
+            ));
+        }
+        if cert_chain_pem.trim().is_empty() {
+            return Err(DirectoryError::InvalidInput(
+                "cert_chain_pem must not be empty".to_owned(),
+            ));
+        }
+        if private_key.is_empty() {
+            return Err(DirectoryError::InvalidInput(
+                "private_key must not be empty".to_owned(),
+            ));
+        }
+
+        let normalized_host = match hostname {
+            Some(raw) if !raw.trim().is_empty() => {
+                let cleaned = raw.trim();
+                if let Some(wild_base) = cleaned.strip_prefix("*.") {
+                    if tenant_id != PLATFORM_WILDCARD_TENANT_ID {
+                        return Err(DirectoryError::Forbidden(
+                            "wildcard certificates may only be stored under the platform wildcard tenant"
+                                .to_owned(),
+                        ));
+                    }
+                    let base = normalize_hostname(wild_base)?;
+                    Some(format!("*.{base}"))
+                } else {
+                    Some(normalize_hostname(cleaned)?)
+                }
+            }
+            _ => None,
+        };
+
+        if is_wildcard && tenant_id != PLATFORM_WILDCARD_TENANT_ID {
+            return Err(DirectoryError::Forbidden(
+                "wildcard certificates may only be stored under the platform wildcard tenant"
+                    .to_owned(),
+            ));
+        }
+
+        let material = CertificateMaterial {
+            tenant_id,
+            cert_id,
+            hostname: normalized_host.clone(),
+            is_wildcard,
+            cert_chain_pem,
+            private_key,
+            created_at_unix_ms: now_unix_ms(),
+            expires_at_unix_ms,
+        };
+        let meta = material.metadata();
+
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        // Clean up any previous hostname index entry owned by this `(tenant_id, cert_id)` (B6).
+        let prev_host = guard
+            .by_key
+            .get(&(tenant_id, cert_id))
+            .and_then(|prev| prev.hostname.clone());
+        if let Some(prev_host) = prev_host
+            && guard.by_hostname.get(&(tenant_id, prev_host.clone())) == Some(&cert_id)
+        {
+            guard.by_hostname.remove(&(tenant_id, prev_host));
+        }
+        guard.by_key.insert((tenant_id, cert_id), material);
+        if let Some(h) = normalized_host {
+            guard.by_hostname.insert((tenant_id, h), cert_id);
+        }
+        Ok(meta)
+    }
+
+    /// Store the platform wildcard certificate (`*.<apps-domain>`).
+    pub fn store_wildcard_certificate(
+        &self,
+        cert_id: u64,
+        apps_domain: &str,
+        cert_chain_pem: String,
+        private_key: PrivateKeyBytes,
+        expires_at_unix_ms: Option<u64>,
+    ) -> Result<CertificateMetadata, DirectoryError> {
+        let base = normalize_hostname(apps_domain)?;
+        let pattern = format!("*.{base}");
+        self.store_certificate(
+            PLATFORM_WILDCARD_TENANT_ID,
+            cert_id,
+            Some(&pattern),
+            true,
+            cert_chain_pem,
+            private_key,
+            expires_at_unix_ms,
+        )
+    }
+
+    /// Store an ACME-issued leaf certificate for a custom tenant domain ONLY if the domain
+    /// is currently [`DomainOwnership::Verified`] for `tenant_id` in `directory`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn store_verified_custom_cert(
+        &self,
+        directory: &IngressDirectory,
+        tenant_id: TenantId,
+        cert_id: u64,
+        raw_host: &str,
+        cert_chain_pem: String,
+        private_key: PrivateKeyBytes,
+        expires_at_unix_ms: Option<u64>,
+    ) -> Result<CertificateMetadata, DirectoryError> {
+        let host = normalize_hostname(raw_host)?;
+        let Some(domain) = directory.get_custom_domain(&host) else {
+            return Err(DirectoryError::DomainNotVerified(host));
+        };
+        match domain.ownership {
+            DomainOwnership::Verified {
+                tenant_id: owner, ..
+            } if owner == tenant_id => {}
+            DomainOwnership::Revoked => return Err(DirectoryError::DomainRevoked(host)),
+            _ => return Err(DirectoryError::DomainNotVerified(host)),
+        }
+        self.store_certificate(
+            tenant_id,
+            cert_id,
+            Some(&host),
+            false,
+            cert_chain_pem,
+            private_key,
+            expires_at_unix_ms,
+        )
+    }
+
+    /// Return the active platform wildcard `cert_id` stored for `*.<apps_domain>`, if any.
+    pub fn active_wildcard_cert_id(&self, apps_domain: &str) -> Option<u64> {
+        let base = normalize_hostname(apps_domain).ok()?;
+        let wild = format!("*.{base}");
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        let &cid = guard
+            .by_hostname
+            .get(&(PLATFORM_WILDCARD_TENANT_ID, wild))?;
+        let mat = guard.by_key.get(&(PLATFORM_WILDCARD_TENANT_ID, cid))?;
+        if mat.tenant_id == PLATFORM_WILDCARD_TENANT_ID && mat.is_wildcard {
+            Some(cid)
+        } else {
+            None
+        }
+    }
+
+    /// Public non-secret metadata lookup for `(tenant_id, cert_id)`.
+    pub fn get_metadata(&self, tenant_id: TenantId, cert_id: u64) -> Option<CertificateMetadata> {
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        guard
+            .by_key
+            .get(&(tenant_id, cert_id))
+            .map(CertificateMaterial::metadata)
+    }
+
+    /// List public certificate metadata owned by `tenant_id`.
+    pub fn list_metadata_for_tenant(&self, tenant_id: TenantId) -> Vec<CertificateMetadata> {
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        guard
+            .by_key
+            .iter()
+            .filter(|((tid, _), _)| *tid == tenant_id)
+            .map(|(_, m)| m.metadata())
+            .collect()
+    }
+
+    /// Fetch certificate + private key material strictly for an authorized worker/proxy signer.
+    pub fn fetch_for_signer(
+        &self,
+        authorized_signer: bool,
+        tenant_id: TenantId,
+        cert_id: u64,
+    ) -> Result<CertificateMaterial, DirectoryError> {
+        if !authorized_signer {
+            return Err(DirectoryError::UnauthorizedSigner);
+        }
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        guard
+            .by_key
+            .get(&(tenant_id, cert_id))
+            .cloned()
+            .ok_or(DirectoryError::CertificateNotFound { tenant_id, cert_id })
+    }
+
+    /// Resolve certificate + private key for an SNI hostname strictly for an authorized signer,
+    /// failing closed on unverified or revoked custom domains and strictly enforcing tenant
+    /// ownership (`mat.tenant_id == lookup.cert_tenant_id`, B6).
+    pub fn fetch_for_sni_signer(
+        &self,
+        authorized_signer: bool,
+        directory: &IngressDirectory,
+        raw_host: &str,
+    ) -> Result<CertificateMaterial, DirectoryError> {
+        if !authorized_signer {
+            return Err(DirectoryError::UnauthorizedSigner);
+        }
+        let lookup = match directory.lookup(raw_host) {
+            IngressLookupOutcome::Resolved(rec) => rec,
+            IngressLookupOutcome::BlockedRevoked { hostname, .. } => {
+                return Err(DirectoryError::DomainRevoked(hostname));
+            }
+            IngressLookupOutcome::BlockedUnverified { hostname, .. } => {
+                return Err(DirectoryError::DomainNotVerified(hostname));
+            }
+            IngressLookupOutcome::ReservedDomain { hostname, .. } => {
+                return Err(DirectoryError::ReservedControlPlaneDomain(hostname));
+            }
+            IngressLookupOutcome::InvalidHostname { .. } => {
+                return Err(DirectoryError::InvalidHostname(raw_host.to_owned()));
+            }
+            IngressLookupOutcome::NotFound { hostname, .. } => {
+                return Err(DirectoryError::DomainNotFound(hostname));
+            }
+        };
+
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        if lookup.domain_kind == DomainKind::PlatformWildcard
+            && lookup.cert_tenant_id == PLATFORM_WILDCARD_TENANT_ID
+        {
+            if let Some(explicit_cid) = directory.explicit_wildcard_cert_id()
+                && let Some(mat) = guard
+                    .by_key
+                    .get(&(PLATFORM_WILDCARD_TENANT_ID, explicit_cid))
+                && mat.tenant_id == PLATFORM_WILDCARD_TENANT_ID
+                && mat.is_wildcard
+            {
+                return Ok(mat.clone());
+            }
+            let wild = format!("*.{}", directory.apps_domain());
+            if let Some(&cid) = guard.by_hostname.get(&(PLATFORM_WILDCARD_TENANT_ID, wild))
+                && let Some(mat) = guard.by_key.get(&(PLATFORM_WILDCARD_TENANT_ID, cid))
+                && mat.tenant_id == PLATFORM_WILDCARD_TENANT_ID
+                && mat.is_wildcard
+            {
+                return Ok(mat.clone());
+            }
+        }
+        if lookup.cert_id != 0
+            && let Some(mat) = guard.by_key.get(&(lookup.cert_tenant_id, lookup.cert_id))
+            && mat.tenant_id == lookup.cert_tenant_id
+        {
+            return Ok(mat.clone());
+        }
+        if let Some(&cid) = guard
+            .by_hostname
+            .get(&(lookup.cert_tenant_id, lookup.hostname.clone()))
+            && let Some(mat) = guard.by_key.get(&(lookup.cert_tenant_id, cid))
+            && mat.tenant_id == lookup.cert_tenant_id
+        {
+            return Ok(mat.clone());
+        }
+        Err(DirectoryError::CertificateNotFound {
+            tenant_id: lookup.cert_tenant_id,
+            cert_id: lookup.cert_id,
+        })
+    }
+}
+
+// ============================================================================
+// Hostname / DNS Label Validation & Normalization Helpers
+// ============================================================================
+
+/// Normalize and validate a single ASCII DNS label (`1..=63` bytes, `[a-z0-9-]`, no leading/trailing `-`).
+pub fn normalize_dns_label(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("label must not be empty".to_owned());
+    }
+    if trimmed.len() > MAX_DNS_LABEL_LEN {
+        return Err(format!(
+            "label `{trimmed}` exceeds maximum {MAX_DNS_LABEL_LEN} ASCII bytes"
+        ));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    if bytes[0] == b'-' || bytes[bytes.len() - 1] == b'-' {
+        return Err(format!("label `{trimmed}` must not start or end with `-`"));
+    }
+    if !bytes
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+    {
+        return Err(format!("label `{trimmed}` contains invalid DNS characters"));
+    }
+    Ok(lower)
+}
+
+/// Normalize and validate a lowercase ASCII SNI hostname (strips optional single trailing root `.`).
+pub fn normalize_hostname(raw: &str) -> Result<String, DirectoryError> {
+    let trimmed = raw.trim();
+    let without_root = trimmed.strip_suffix('.').unwrap_or(trimmed);
+    if without_root.is_empty() || without_root.len() > MAX_DNS_NAME_LEN {
+        return Err(DirectoryError::InvalidHostname(format!(
+            "hostname `{raw}` length must be in 1..={MAX_DNS_NAME_LEN}"
+        )));
+    }
+    // Reject any embedded whitespace BEFORE splitting on `.` (Minor 2).
+    if without_root.chars().any(char::is_whitespace) {
+        return Err(DirectoryError::InvalidHostname(format!(
+            "hostname `{raw}` must not contain internal whitespace"
+        )));
+    }
+    if without_root.starts_with('.') || without_root.ends_with('.') || without_root.contains("..") {
+        return Err(DirectoryError::InvalidHostname(format!(
+            "hostname `{raw}` has empty DNS label"
+        )));
+    }
+    let mut normalized_labels = Vec::new();
+    for label in without_root.split('.') {
+        let norm = normalize_dns_label(label)
+            .map_err(|msg| DirectoryError::InvalidHostname(format!("in `{raw}`: {msg}")))?;
+        normalized_labels.push(norm);
+    }
+    Ok(normalized_labels.join("."))
+}
+
+fn is_under_domain(host: &str, domain: &str) -> bool {
+    if host.len() <= domain.len() + 1 {
+        return false;
+    }
+    host.ends_with(domain) && host.as_bytes()[host.len() - domain.len() - 1] == b'.'
+}
+
+fn is_reserved_control_domain(host: &str, reserved_domains: &BTreeSet<String>) -> bool {
+    if reserved_domains.contains(host) {
+        return true;
+    }
+    for reserved in reserved_domains {
+        if is_under_domain(host, reserved) {
+            return true;
+        }
+    }
+    false
+}
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn alias_directory_isolates_tenants_and_supports_network_lookup() {
+        let dir = TenantAliasDirectory::new();
+        let b1 = dir.set(1, 100, "Web-App", JobId::new(0, 1)).unwrap();
+        assert_eq!(b1.alias, "web-app");
+
+        let b2 = dir.set(2, 200, "web-app", JobId::new(1, 9)).unwrap();
+        assert_eq!(b2.job_id, JobId::new(1, 9));
+
+        assert_eq!(dir.get(1, "WEB-APP").unwrap().job_id, JobId::new(0, 1));
+        assert_eq!(dir.get(2, "web-app").unwrap().job_id, JobId::new(1, 9));
+        assert_eq!(dir.get(3, "web-app"), None);
+
+        assert_eq!(
+            dir.lookup_by_network(100, "web-app"),
+            Some(JobId::new(0, 1))
+        );
+        assert_eq!(
+            dir.lookup_by_network(200, "web-app"),
+            Some(JobId::new(1, 9))
+        );
+        assert_eq!(dir.lookup_by_network(100, "missing"), None);
+
+        assert!(dir.delete(1, "web-app").is_some());
+        assert_eq!(dir.get(1, "web-app"), None);
+        assert_eq!(dir.get(2, "web-app").unwrap().job_id, JobId::new(1, 9));
+    }
+
+    #[test]
+    fn ingress_directory_enforces_domain_isolation_and_fail_closed_verification() {
+        let dir = IngressDirectory::new("apps.rvisor.local").unwrap();
+        let v0 = dir.directory_version();
+
+        let single_target = IngressTarget::SingleJob {
+            job_id: JobId::new(0, 5),
+            network_id: 10,
+            port: 8080,
+            tls_mode: IngressTlsMode::Terminate,
+        };
+
+        // 1. Platform wildcard single label accepted and resolves immediately.
+        let r = dir
+            .upsert_route(
+                1,
+                false,
+                "My-App.Apps.Rvisor.Local",
+                ExposureMode::SharedProxy,
+                single_target.clone(),
+                None,
+            )
+            .unwrap();
+        assert_eq!(r.hostname, "my-app.apps.rvisor.local");
+        assert!(dir.directory_version() > v0);
+
+        match dir.lookup("MY-APP.APPS.RVISOR.LOCAL.") {
+            IngressLookupOutcome::Resolved(rec) => {
+                assert_eq!(rec.hostname, "my-app.apps.rvisor.local");
+                assert_eq!(rec.domain_kind, DomainKind::PlatformWildcard);
+                assert_eq!(rec.cert_id, PLATFORM_WILDCARD_CERT_ID);
+            }
+            other => panic!("expected Resolved, got {other:?}"),
+        }
+
+        // 2. Multi-label or >63 byte platform label rejected; api.*/console.* strictly rejected!
+        assert!(matches!(
+            dir.upsert_route(
+                1,
+                false,
+                "nested.sub.apps.rvisor.local",
+                ExposureMode::SharedProxy,
+                single_target.clone(),
+                None,
+            ),
+            Err(DirectoryError::InvalidPlatformLabel(_))
+        ));
+        let long_label = format!("{}.apps.rvisor.local", "a".repeat(64));
+        assert!(matches!(
+            dir.upsert_route(
+                1,
+                false,
+                &long_label,
+                ExposureMode::SharedProxy,
+                single_target.clone(),
+                None,
+            ),
+            Err(DirectoryError::InvalidHostname(_))
+        ));
+        // Internal whitespace in hostname must be rejected before label splitting (Minor 2).
+        assert!(matches!(
+            normalize_hostname("foo . bar.com"),
+            Err(DirectoryError::InvalidHostname(_))
+        ));
+
+        for forbidden in [
+            "api.rvisor.dev",
+            "console.rvisor.dev",
+            "foo.api.rvisor.dev",
+            "api.apps.rvisor.local",
+            "console.apps.rvisor.local",
+            "api.rvisor.local",
+            "console.rvisor.local",
+        ] {
+            assert!(
+                matches!(
+                    dir.register_custom_domain(1, forbidden),
+                    Err(DirectoryError::ReservedControlPlaneDomain(_))
+                ),
+                "expected {forbidden} to be rejected"
+            );
+            assert!(
+                matches!(
+                    dir.upsert_route(
+                        1,
+                        false,
+                        forbidden,
+                        ExposureMode::DedicatedUrl,
+                        single_target.clone(),
+                        None,
+                    ),
+                    Err(DirectoryError::ReservedControlPlaneDomain(_))
+                ),
+                "expected route on {forbidden} to be rejected"
+            );
+        }
+
+        // Unrelated customer domains like `api.customer.com` are NOT blocked (Minor 8)
+        // unless explicitly added via `add_reserved_domain`.
+        assert!(dir.register_custom_domain(1, "api.customer.com").is_ok());
+        dir.add_reserved_domain("control.customer.com").unwrap();
+        assert!(matches!(
+            dir.register_custom_domain(1, "control.customer.com"),
+            Err(DirectoryError::ReservedControlPlaneDomain(_))
+        ));
+
+        // 3. Custom domain starts PendingOwnership -> FAILS CLOSED even with route attached!
+        let pending = dir.register_custom_domain(1, "App.Example.COM").unwrap();
+        let txt_token = match &pending.ownership {
+            DomainOwnership::PendingOwnership { txt_token } => txt_token.clone(),
+            other => panic!("expected PendingOwnership, got {other:?}"),
+        };
+        dir.upsert_route(
+            1,
+            false,
+            "app.example.com",
+            ExposureMode::DedicatedUrl,
+            IngressTarget::ReplicaPool {
+                service_id: "svc-frontend".into(),
+                tenant_id: 1,
+                network_id: 10,
+                balancing_policy: BalancingPolicy::BoundedConsistentHash {
+                    key: "session".into(),
+                    load_bound: 125,
+                },
+                scale_from_zero: true,
+                drain_timeout_ms: 15_000,
+                replicas: vec![ReplicaEndpoint {
+                    job_id: JobId::new(1, 2),
+                    endpoint: "[fd00::1:2]:8443".into(),
+                    state: ReplicaState::Ready,
+                    reported_load_score: 12,
+                }],
+            },
+            Some(99),
+        )
+        .unwrap();
+
+        assert!(matches!(
+            dir.lookup("app.example.com"),
+            IngressLookupOutcome::BlockedUnverified {
+                reason: "domain_pending_ownership",
+                ..
+            }
+        ));
+
+        // ACME HTTP-01 challenge works while PendingOwnership.
+        dir.set_acme_http01(1, false, "app.example.com", "tok123", "tok123.thumbprint")
+            .unwrap();
+        assert_eq!(
+            dir.lookup_acme_http01("APP.EXAMPLE.COM", "tok123")
+                .unwrap()
+                .key_authorization,
+            "tok123.thumbprint"
+        );
+
+        // Tenant self-verification must be rejected even with the valid TXT token (B7).
+        assert!(matches!(
+            dir.verify_custom_domain(1, false, "app.example.com", &txt_token),
+            Err(DirectoryError::Forbidden(_))
+        ));
+
+        // Wrong TXT token fails verification even for admin.
+        assert_eq!(
+            dir.verify_custom_domain(1, true, "app.example.com", "wrong-token"),
+            Err(DirectoryError::InvalidVerificationToken)
+        );
+
+        // Correct TXT token from admin transitions to Verified, bumps directory_version, and lookup resolves!
+        let v_before_verify = dir.directory_version();
+        let verified = dir
+            .verify_custom_domain(1, true, "app.example.com", &txt_token)
+            .unwrap();
+        assert!(matches!(
+            verified.ownership,
+            DomainOwnership::Verified { tenant_id: 1, .. }
+        ));
+        let v_after_verify = dir.directory_version();
+        assert!(v_after_verify > v_before_verify);
+
+        match dir.lookup("APP.EXAMPLE.COM") {
+            IngressLookupOutcome::Resolved(rec) => {
+                assert_eq!(rec.directory_version, v_after_verify);
+                assert_eq!(rec.exposure_mode, ExposureMode::DedicatedUrl);
+                assert_eq!(rec.cert_id, 99);
+            }
+            other => panic!("expected Resolved after verify, got {other:?}"),
+        }
+
+        // Revoking immediately fails closed on both route lookup and ACME token lookup!
+        let v_before_revoke = dir.directory_version();
+        let revoked = dir
+            .revoke_custom_domain(1, false, "app.example.com")
+            .unwrap();
+        assert_eq!(revoked.ownership, DomainOwnership::Revoked);
+        assert!(dir.directory_version() > v_before_revoke);
+        assert!(matches!(
+            dir.lookup("app.example.com"),
+            IngressLookupOutcome::BlockedRevoked { .. }
+        ));
+        assert!(
+            dir.lookup_acme_http01("app.example.com", "tok123")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn certificate_key_source_redacts_private_key_and_gates_signer_access() {
+        let dir = IngressDirectory::new("apps.rvisor.local").unwrap();
+        let certs = CertificateKeySource::new();
+
+        let secret_key = b"SUPER-SECRET-PRIVATE-KEY-MATERIAL-DO-NOT-LEAK";
+        let meta = certs
+            .store_wildcard_certificate(
+                PLATFORM_WILDCARD_CERT_ID,
+                "apps.rvisor.local",
+                "-----BEGIN CERTIFICATE-----\nMOCK\n-----END CERTIFICATE-----".into(),
+                PrivateKeyBytes::new(secret_key),
+                Some(2_000_000_000_000),
+            )
+            .unwrap();
+        assert!(meta.is_wildcard);
+
+        // Unauthorized caller rejected.
+        assert_eq!(
+            certs.fetch_for_signer(
+                false,
+                PLATFORM_WILDCARD_TENANT_ID,
+                PLATFORM_WILDCARD_CERT_ID
+            ),
+            Err(DirectoryError::UnauthorizedSigner)
+        );
+
+        // Authorized signer receives material, while Debug/Display strictly redact private key bytes!
+        let mat = certs
+            .fetch_for_signer(true, PLATFORM_WILDCARD_TENANT_ID, PLATFORM_WILDCARD_CERT_ID)
+            .unwrap();
+        assert_eq!(mat.private_key.as_bytes(), secret_key);
+
+        let dbg_str = format!("{mat:?}");
+        assert!(dbg_str.contains("<redacted-private-key>"));
+        assert!(!dbg_str.contains("SUPER-SECRET"));
+        assert_eq!(format!("{}", mat.private_key), "<redacted-private-key>");
+
+        // Custom domain cert cannot be stored before Verified.
+        let pending = dir.register_custom_domain(5, "custom.test.org").unwrap();
+        let txt = match pending.ownership {
+            DomainOwnership::PendingOwnership { txt_token } => txt_token,
+            _ => unreachable!(),
+        };
+        assert!(matches!(
+            certs.store_verified_custom_cert(
+                &dir,
+                5,
+                42,
+                "custom.test.org",
+                "CERT".into(),
+                PrivateKeyBytes::new(b"priv"),
+                None,
+            ),
+            Err(DirectoryError::DomainNotVerified(_))
+        ));
+
+        dir.verify_custom_domain(5, true, "custom.test.org", &txt)
+            .unwrap();
+        certs
+            .store_verified_custom_cert(
+                &dir,
+                5,
+                42,
+                "custom.test.org",
+                "CERT".into(),
+                PrivateKeyBytes::new(b"priv-42"),
+                None,
+            )
+            .unwrap();
+        dir.upsert_route(
+            5,
+            false,
+            "custom.test.org",
+            ExposureMode::DedicatedUrl,
+            IngressTarget::SingleJob {
+                job_id: JobId::new(0, 1),
+                network_id: 5,
+                port: 443,
+                tls_mode: IngressTlsMode::Terminate,
+            },
+            Some(42),
+        )
+        .unwrap();
+
+        let fetched = certs
+            .fetch_for_sni_signer(true, &dir, "CUSTOM.TEST.ORG")
+            .unwrap();
+        assert_eq!(fetched.private_key.as_bytes(), b"priv-42");
+
+        // After revocation, SNI signer fetch also fails closed!
+        dir.revoke_custom_domain(5, false, "custom.test.org")
+            .unwrap();
+        assert!(matches!(
+            certs.fetch_for_sni_signer(true, &dir, "custom.test.org"),
+            Err(DirectoryError::DomainRevoked(_))
+        ));
+
+        // B6 regression: Tenant 6 claims & verifies the revoked domain without uploading a cert;
+        // SNI signer lookup MUST NOT return Tenant 5's private key!
+        let pending_b = dir.register_custom_domain(6, "custom.test.org").unwrap();
+        let txt_b = match pending_b.ownership {
+            DomainOwnership::PendingOwnership { txt_token } => txt_token,
+            _ => unreachable!(),
+        };
+        dir.verify_custom_domain(6, true, "custom.test.org", &txt_b)
+            .unwrap();
+        dir.upsert_route(
+            6,
+            false,
+            "custom.test.org",
+            ExposureMode::DedicatedUrl,
+            IngressTarget::SingleJob {
+                job_id: JobId::new(0, 2),
+                network_id: 6,
+                port: 443,
+                tls_mode: IngressTlsMode::Terminate,
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            certs.fetch_for_sni_signer(true, &dir, "custom.test.org"),
+            Err(DirectoryError::CertificateNotFound {
+                tenant_id: 6,
+                cert_id: 0,
+            })
+        );
+
+        // Tenant 6 cannot store a wildcard certificate under a non-platform tenant_id (B6).
+        assert!(matches!(
+            certs.store_certificate(
+                6,
+                1,
+                Some("*.apps.rvisor.local"),
+                false,
+                "CERT".into(),
+                PrivateKeyBytes::new(b"evil-wild"),
+                None,
+            ),
+            Err(DirectoryError::Forbidden(_))
+        ));
+        assert!(matches!(
+            certs.store_certificate(
+                6,
+                1,
+                Some("custom.test.org"),
+                true,
+                "CERT".into(),
+                PrivateKeyBytes::new(b"evil-wild-flag"),
+                None,
+            ),
+            Err(DirectoryError::Forbidden(_))
+        ));
+    }
+
+    #[test]
+    fn service_id_ownership_and_wildcard_cert_rotation() {
+        let dir = IngressDirectory::new("apps.rvisor.local").unwrap();
+        let certs = CertificateKeySource::new();
+
+        // 1. Service ID ownership: trim whitespace, allow same-tenant multi-host sharing,
+        //    and strictly forbid cross-tenant collision.
+        let rec_a1 = dir
+            .upsert_route(
+                10,
+                false,
+                "shop.apps.rvisor.local",
+                ExposureMode::SharedProxy,
+                IngressTarget::ReplicaPool {
+                    service_id: "  web  ".to_owned(),
+                    tenant_id: 10,
+                    network_id: 10,
+                    balancing_policy: BalancingPolicy::RoundRobin,
+                    scale_from_zero: true,
+                    drain_timeout_ms: 5_000,
+                    replicas: vec![ReplicaEndpoint {
+                        job_id: JobId::new(0, 1),
+                        endpoint: "not-a-valid-sockaddr".to_owned(),
+                        state: ReplicaState::Ready,
+                        reported_load_score: 0,
+                    }],
+                },
+                None,
+            )
+            .unwrap();
+        assert!(matches!(
+            rec_a1.target,
+            IngressTarget::ReplicaPool { ref service_id, .. } if service_id == "web"
+        ));
+
+        // Another tenant cannot claim the same service_id (even with whitespace padding).
+        assert!(matches!(
+            dir.upsert_route(
+                20,
+                false,
+                "evil.apps.rvisor.local",
+                ExposureMode::SharedProxy,
+                IngressTarget::ReplicaPool {
+                    service_id: " web ".to_owned(),
+                    tenant_id: 20,
+                    network_id: 20,
+                    balancing_policy: BalancingPolicy::RoundRobin,
+                    scale_from_zero: true,
+                    drain_timeout_ms: 5_000,
+                    replicas: vec![ReplicaEndpoint {
+                        job_id: JobId::new(0, 99),
+                        endpoint: "127.0.0.1:9999".to_owned(),
+                        state: ReplicaState::Ready,
+                        reported_load_score: 0,
+                    }],
+                },
+                None,
+            ),
+            Err(DirectoryError::Forbidden(_))
+        ));
+
+        // Same tenant can bind a second hostname to the same service_id, and lookup_service
+        // skips an unparseable sibling endpoint in favor of the healthy SocketAddr route.
+        dir.upsert_route(
+            10,
+            false,
+            "shop-alt.apps.rvisor.local",
+            ExposureMode::SharedProxy,
+            IngressTarget::ReplicaPool {
+                service_id: "web".to_owned(),
+                tenant_id: 10,
+                network_id: 10,
+                balancing_policy: BalancingPolicy::RoundRobin,
+                scale_from_zero: true,
+                drain_timeout_ms: 5_000,
+                replicas: vec![ReplicaEndpoint {
+                    job_id: JobId::new(0, 2),
+                    endpoint: "127.0.0.1:8082".to_owned(),
+                    state: ReplicaState::Ready,
+                    reported_load_score: 0,
+                }],
+            },
+            None,
+        )
+        .unwrap();
+        match dir.lookup_service("web", None) {
+            IngressServiceLookup::Found { route, .. } => {
+                assert_eq!(route.hostname, "shop-alt.apps.rvisor.local");
+            }
+            other => panic!("expected Found healthy sibling route, got {other:?}"),
+        }
+
+        // 2. Wildcard cert rotation to cert_id != 1 (plus explicit rollback).
+        certs
+            .store_wildcard_certificate(
+                1,
+                "apps.rvisor.local",
+                "CERT-V1".to_owned(),
+                PrivateKeyBytes::new(b"KEY-V1"),
+                None,
+            )
+            .unwrap();
+        let mat1 = certs
+            .fetch_for_sni_signer(true, &dir, "shop.apps.rvisor.local")
+            .unwrap();
+        assert_eq!(mat1.cert_id, 1);
+        assert_eq!(mat1.private_key.as_bytes(), b"KEY-V1");
+
+        // Rotate to cert_id = 2 without even touching IngressDirectory -> resolves cert_id = 2.
+        certs
+            .store_wildcard_certificate(
+                2,
+                "apps.rvisor.local",
+                "CERT-V2".to_owned(),
+                PrivateKeyBytes::new(b"KEY-V2"),
+                None,
+            )
+            .unwrap();
+        assert_eq!(certs.active_wildcard_cert_id("apps.rvisor.local"), Some(2));
+        let mat2 = certs
+            .fetch_for_sni_signer(true, &dir, "shop.apps.rvisor.local")
+            .unwrap();
+        assert_eq!(mat2.cert_id, 2);
+        assert_eq!(mat2.private_key.as_bytes(), b"KEY-V2");
+
+        // Explicit pin/rotation on IngressDirectory bumps directory_version and updates lookup.
+        let v_before = dir.directory_version();
+        let v_after = dir.set_active_wildcard_cert_id(2).unwrap();
+        assert!(v_after > v_before);
+        match dir.lookup("shop.apps.rvisor.local") {
+            IngressLookupOutcome::Resolved(rec) => assert_eq!(rec.cert_id, 2),
+            other => panic!("expected Resolved, got {other:?}"),
+        }
+
+        // Explicit rollback to cert_id = 1 resolves KEY-V1 again.
+        dir.set_active_wildcard_cert_id(1).unwrap();
+        let mat_rb = certs
+            .fetch_for_sni_signer(true, &dir, "shop.apps.rvisor.local")
+            .unwrap();
+        assert_eq!(mat_rb.cert_id, 1);
+        assert_eq!(mat_rb.private_key.as_bytes(), b"KEY-V1");
+    }
+}
