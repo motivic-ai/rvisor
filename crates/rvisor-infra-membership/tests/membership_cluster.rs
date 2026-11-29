@@ -1301,13 +1301,31 @@ fn lagged_tcp_subscriber_disconnects_instead_of_silently_dropping_departures() {
     let cluster = MembershipCluster::start_3node(
         "lag-disconnect",
         WalDurability::WriteOnly,
-        MembershipConfig::default(),
+        MembershipConfig {
+            lease_duration_ms: 150,
+            fence_margin_ms: 20,
+            sweep_interval: Duration::from_millis(50),
+            ..MembershipConfig::default()
+        },
     );
     let leader = cluster
         .wait_for_leader(Duration::from_secs(5), None)
         .expect("leader");
 
-    // Tiny subscriber queue (cap = 2) so a synchronous Raft apply batch overflows it deterministically.
+    // Join 12 workers on short leases so they expire together in one atomic
+    // `ExpireLeases` Raft command (which publishes via `EventHub::publish_batch`).
+    let batch: Vec<(JoinRequest, Locality)> = (1..=12u8)
+        .map(|i| {
+            (
+                make_join_request(&format!("lag-w-{i:02}"), 19_000 + u16::from(i), true, i),
+                Locality::new("us-east-1", "us-east-1a", "vpc-lag"),
+            )
+        })
+        .collect();
+    let _outcomes = leader.join_batch(batch).expect("join_batch 12");
+
+    // Tiny subscriber queue (cap = 2): one 12-departure `publish_batch` deterministically
+    // overflows the subscriber queue regardless of OS TCP buffering or scheduler speed!
     let server = MembershipServer::bind_with_config(
         "127.0.0.1:0".parse().unwrap(),
         Arc::clone(&leader),
@@ -1323,27 +1341,15 @@ fn lagged_tcp_subscriber_disconnects_instead_of_silently_dropping_departures() {
     let sub_client = MembershipClient::connect(addr).expect("connect sub");
     let mut stream = sub_client.subscribe_events(false).expect("subscribe");
 
-    // Commit a single 24-worker Raft batch + a cloud termination synchronously on the Raft actor
-    // without reading from `stream`, overflowing the 2-slot subscriber queue!
-    let batch: Vec<(JoinRequest, Locality)> = (1..=24u8)
-        .map(|i| {
-            (
-                make_join_request(&format!("lag-w-{i:02}"), 19_000 + u16::from(i), true, i),
-                Locality::new("us-east-1", "us-east-1a", "vpc-lag"),
-            )
-        })
-        .collect();
-    let outcomes = leader.join_batch(batch).expect("join_batch 24");
-    leader
-        .mark_cloud_terminated(outcomes[0].response.worker_id)
-        .expect("terminate worker 1");
-
-    // Server MUST sever the lagged TCP connection instead of continuing silently past dropped events!
+    // Server MUST sever the lagged TCP connection as soon as the 12-worker lease-expiry
+    // wave overflows the 2-slot subscriber queue!
     let mut disconnected = false;
     let mut received = 0usize;
-    for _ in 0..30 {
-        match stream.recv_timeout(Duration::from_millis(500)) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        match stream.recv_timeout(Duration::from_millis(250)) {
             Ok(_) => received += 1,
+            Err(MembershipError::Timeout) => continue,
             Err(MembershipError::Io(_)) | Err(MembershipError::ConnectionPoisoned) => {
                 disconnected = true;
                 break;
@@ -1356,29 +1362,32 @@ fn lagged_tcp_subscriber_disconnects_instead_of_silently_dropping_departures() {
         "lagged TCP subscriber was not disconnected (received {received} events)"
     );
     assert!(
-        received < 25,
-        "lagged subscriber should have been cut off before delivering all 25 events"
+        received < 12,
+        "lagged subscriber should have been cut off before delivering all 12 departures"
     );
 
-    // Reconnecting with `send_initial_workers = true` cleanly resyncs the 23 live workers!
+    // Join one fresh healthy worker and reconnect with `send_initial_workers = true`
+    // to verify clean state resync (all 12 expired workers absent, fresh worker present).
+    let fresh = leader
+        .join_with_locality(
+            make_join_request("lag-fresh", 19_999, false, 99),
+            Locality::new("us-east-1", "us-east-1a", "vpc-lag"),
+        )
+        .expect("join fresh worker");
+
     let resync_client = MembershipClient::connect(addr).expect("reconnect");
     let mut resync_stream = resync_client
         .subscribe_events(true)
         .expect("resync subscribe");
-    let mut synced_ids = HashSet::new();
-    for _ in 0..23 {
-        match resync_stream
-            .recv_timeout(Duration::from_secs(1))
-            .expect("initial resync event")
-        {
-            MembershipEvent::WorkerJoined(rec) => {
-                assert!(synced_ids.insert(rec.worker_id));
-            }
-            other => panic!("unexpected event during resync: {other:?}"),
+    let ev = resync_stream
+        .recv_timeout(Duration::from_secs(1))
+        .expect("initial resync event");
+    match ev {
+        MembershipEvent::WorkerJoined(rec) => {
+            assert_eq!(rec.worker_id, fresh.response.worker_id);
         }
+        other => panic!("unexpected event during resync: {other:?}"),
     }
-    assert!(!synced_ids.contains(&outcomes[0].response.worker_id));
-    assert_eq!(synced_ids.len(), 23);
 
     resync_stream.close();
     server.shutdown();

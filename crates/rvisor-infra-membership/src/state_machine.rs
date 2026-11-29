@@ -659,6 +659,7 @@ impl MembershipStateMachine {
 
             MembershipCommand::ExpireLeases { candidates } => {
                 let mut departed_count = 0u32;
+                let mut departures = Vec::new();
                 for c in candidates {
                     if let Some(rec) = self.workers.get_mut(&c.worker_id)
                         && !rec.status.is_departed()
@@ -672,13 +673,15 @@ impl MembershipStateMachine {
                         let lt = rec.lease_term;
                         self.local_deadlines.remove(&wid);
                         departed_count += 1;
-                        self.last_event_seq =
-                            self.events.publish(MembershipEvent::WorkerDeparted {
-                                worker_id: wid,
-                                lease_term: lt,
-                                reason: DepartureReason::LeaseExpired,
-                            });
+                        departures.push(MembershipEvent::WorkerDeparted {
+                            worker_id: wid,
+                            lease_term: lt,
+                            reason: DepartureReason::LeaseExpired,
+                        });
                     }
+                }
+                if !departures.is_empty() {
+                    self.last_event_seq = self.events.publish_batch(departures);
                 }
                 let mut out = Vec::with_capacity(5);
                 out.push(REPLY_OK);

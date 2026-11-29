@@ -67,6 +67,24 @@ impl SubChannel {
         self.cv.notify_one();
     }
 
+    pub(crate) fn push_batch(&self, events: &[(u64, MembershipEvent)]) {
+        if events.is_empty() {
+            return;
+        }
+        let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        if q.closed {
+            return;
+        }
+        for (seq, event) in events {
+            if q.events.len() >= q.capacity {
+                q.events.pop_front();
+                q.dropped = q.dropped.saturating_add(1);
+            }
+            q.events.push_back((*seq, event.clone()));
+        }
+        self.cv.notify_one();
+    }
+
     pub(crate) fn close(&self) {
         let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
         q.closed = true;
@@ -312,6 +330,71 @@ impl EventHub {
             sub.push(seq, event.clone());
         }
         seq
+    }
+
+    /// Publish a batch of events atomically per subscriber, acquiring each
+    /// subscriber's queue lock once so burst apply waves avoid per-event lock
+    /// churn and report queue lag deterministically.
+    pub fn publish_batch(&self, events: Vec<MembershipEvent>) -> u64 {
+        if events.is_empty() {
+            let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            return guard.next_seq;
+        }
+        let (sequenced, last_seq, live_subs, hooks) = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.closed {
+                return guard.next_seq;
+            }
+            let mut sequenced = Vec::with_capacity(events.len());
+            let mut has_departure = false;
+            for ev in events {
+                if matches!(ev, MembershipEvent::WorkerDeparted { .. }) {
+                    has_departure = true;
+                }
+                guard.next_seq = guard.next_seq.saturating_add(1);
+                sequenced.push((guard.next_seq, ev));
+            }
+            let last_seq = guard.next_seq;
+            let mut live = Vec::with_capacity(guard.subscribers.len());
+            guard.subscribers.retain(|w| {
+                if let Some(arc) = w.upgrade() {
+                    live.push(arc);
+                    true
+                } else {
+                    false
+                }
+            });
+            let hooks = if has_departure {
+                guard
+                    .departure_hooks
+                    .iter()
+                    .map(|(_, cb)| Arc::clone(cb))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            (sequenced, last_seq, live, hooks)
+        };
+
+        if !hooks.is_empty() {
+            for (_, ev) in &sequenced {
+                if let MembershipEvent::WorkerDeparted {
+                    worker_id,
+                    lease_term,
+                    reason,
+                } = ev
+                {
+                    for hook in &hooks {
+                        hook(*worker_id, *lease_term, *reason);
+                    }
+                }
+            }
+        }
+
+        for sub in live_subs {
+            sub.push_batch(&sequenced);
+        }
+        last_seq
     }
 
     /// Invoke all registered departure hooks directly (used when `InstallSnapshot`
