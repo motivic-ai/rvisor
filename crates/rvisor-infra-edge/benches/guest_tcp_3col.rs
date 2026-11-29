@@ -2947,6 +2947,7 @@ pub extern "C" fn main(argc: c_int, argv: *const *const u8) -> c_int {
             fd_table: Some(&fds),
             fs_ctx: Some(fs_ctx),
             net: Some(guest_net),
+            kernel: None,
         };
 
         let outcome = run_task_loop_with_services(
