@@ -10,7 +10,11 @@
 //!   hostname ownership verification)
 //! - `POST /v1/internal/ingress/sign` (Admin or dedicated `ingress_signer_token`,
 //!   strict RFC 8446 §4.4.3 98-byte server `CertificateVerify` prefix validation,
-//!   per-tenant token-bucket rate limiting, pluggable [`IngressRemoteSigner`])
+//!   per-tenant token-bucket rate limiting, pluggable [`IngressRemoteSigner`], in-process
+//!   [`RingIngressRemoteSigner`] by default in the binary)
+//! - `GET /v1/internal/ingress/service-auth?service_id=<id>` and
+//!   `POST /v1/internal/ingress/service-auth/verify` (Admin or `ingress_signer_token`;
+//!   see [`crate::service_auth`])
 
 use std::collections::HashMap;
 use std::fmt;
@@ -20,6 +24,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use ring::rand::SystemRandom;
+use ring::signature::{
+    ECDSA_P256_SHA256_ASN1_SIGNING, ECDSA_P384_SHA384_ASN1_SIGNING, EcdsaKeyPair, Ed25519KeyPair,
+};
 use rvisor_protocol::{JobId, TenantId};
 
 use crate::directory::{
@@ -31,6 +39,10 @@ use crate::http::{HttpRequest, HttpResponse};
 use crate::json::{JsonObject, JsonValue};
 use crate::routes::{ApiState, extract_bearer_token, format_job_id, get_non_null};
 use crate::routes_m5::{parse_json_body_object, require_admin};
+use crate::service_auth::{
+    SERVICE_AUTH_SNAPSHOT_PATH, SERVICE_AUTH_VERIFY_PATH, handle_internal_service_auth_snapshot,
+    handle_internal_service_auth_verify,
+};
 use crate::tenancy::{AuthIdentity, TokenBucket};
 
 /// Default wakeup wait timeout (ms) when the caller omits `timeout_ms`.
@@ -276,6 +288,7 @@ fn select_ready_replica(replicas: &[ReplicaEndpoint]) -> Option<(JobId, SocketAd
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 pub enum IngressSignScheme {
     EcdsaP256Sha256,
+    EcdsaP384Sha384,
     Ed25519,
 }
 
@@ -283,6 +296,7 @@ impl IngressSignScheme {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::EcdsaP256Sha256 => "ecdsa_p256_sha256",
+            Self::EcdsaP384Sha384 => "ecdsa_p384_sha384",
             Self::Ed25519 => "ed25519",
         }
     }
@@ -290,9 +304,10 @@ impl IngressSignScheme {
     pub fn parse(raw: &str) -> Result<Self, String> {
         match raw.trim() {
             "ecdsa_p256_sha256" => Ok(Self::EcdsaP256Sha256),
+            "ecdsa_p384_sha384" => Ok(Self::EcdsaP384Sha384),
             "ed25519" => Ok(Self::Ed25519),
             other => Err(format!(
-                "unsupported signature scheme `{other}`: expected `ecdsa_p256_sha256` or `ed25519`"
+                "unsupported signature scheme `{other}`: expected `ecdsa_p256_sha256`, `ecdsa_p384_sha384` or `ed25519`"
             )),
         }
     }
@@ -343,6 +358,79 @@ pub trait IngressRemoteSigner: Send + Sync {
         request: &IngressSignRequest,
         material: &CertificateMaterial,
     ) -> Result<Vec<u8>, IngressSignError>;
+}
+
+/// In-process signer over `ring`. The stored key is PKCS#8: a `PRIVATE KEY` PEM block, base64
+/// DER text (what the edge stores), or raw DER. ECDSA signatures are ASN.1 DER as TLS 1.3 sends
+/// them. The key is parsed per call; nothing is cached.
+pub struct RingIngressRemoteSigner {
+    rng: SystemRandom,
+}
+
+impl Default for RingIngressRemoteSigner {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RingIngressRemoteSigner {
+    pub fn new() -> Self {
+        Self {
+            rng: SystemRandom::new(),
+        }
+    }
+}
+
+impl IngressRemoteSigner for RingIngressRemoteSigner {
+    fn sign(
+        &self,
+        request: &IngressSignRequest,
+        material: &CertificateMaterial,
+    ) -> Result<Vec<u8>, IngressSignError> {
+        let der = pkcs8_der(material.private_key.as_bytes())?;
+        let mismatch = |e: ring::error::KeyRejected| {
+            IngressSignError::UnsupportedScheme(format!(
+                "certificate key is not a {} PKCS#8 key: {e}",
+                request.scheme.as_str()
+            ))
+        };
+        let ecdsa = |alg| {
+            EcdsaKeyPair::from_pkcs8(alg, &der, &self.rng)
+                .map_err(mismatch)?
+                .sign(&self.rng, &request.payload)
+                .map(|s| s.as_ref().to_vec())
+                .map_err(|_| IngressSignError::BackendFailed("ECDSA signing failed".to_owned()))
+        };
+        match request.scheme {
+            IngressSignScheme::EcdsaP256Sha256 => ecdsa(&ECDSA_P256_SHA256_ASN1_SIGNING),
+            IngressSignScheme::EcdsaP384Sha384 => ecdsa(&ECDSA_P384_SHA384_ASN1_SIGNING),
+            IngressSignScheme::Ed25519 => Ok(Ed25519KeyPair::from_pkcs8_maybe_unchecked(&der)
+                .map_err(mismatch)?
+                .sign(&request.payload)
+                .as_ref()
+                .to_vec()),
+        }
+    }
+}
+
+fn pkcs8_der(key: &[u8]) -> Result<Vec<u8>, IngressSignError> {
+    const BEGIN: &str = "-----BEGIN PRIVATE KEY-----";
+    const END: &str = "-----END PRIVATE KEY-----";
+    let unsupported = |msg: &str| IngressSignError::UnsupportedScheme(msg.to_owned());
+    let Ok(text) = std::str::from_utf8(key) else {
+        return Ok(key.to_vec());
+    };
+    let text = text.trim();
+    if !text.starts_with("-----BEGIN") {
+        return Ok(base64_decode(text).unwrap_or_else(|_| key.to_vec()));
+    }
+    let body = text
+        .strip_prefix(BEGIN)
+        .and_then(|rest| rest.split_once(END))
+        .map(|(b, _)| b)
+        .ok_or_else(|| unsupported("certificate key must be a PKCS#8 `PRIVATE KEY` PEM block"))?;
+    let b64: String = body.split_ascii_whitespace().collect();
+    base64_decode(&b64).map_err(|e| unsupported(&format!("invalid PEM base64: {e}")))
 }
 
 /// Per-tenant token-bucket rate limit configuration for `POST /v1/internal/ingress/sign`.
@@ -496,7 +584,13 @@ pub fn build_tls13_server_cert_verify_payload(transcript_hash: &[u8]) -> Result<
 
 /// Returns `true` for internal signer-token-capable endpoints (`/certs/fetch` and `/sign`).
 pub(crate) fn is_internal_signer_path(path: &str) -> bool {
-    path == "/v1/internal/ingress/certs/fetch" || path == "/v1/internal/ingress/sign"
+    matches!(
+        path,
+        "/v1/internal/ingress/certs/fetch"
+            | "/v1/internal/ingress/sign"
+            | SERVICE_AUTH_SNAPSHOT_PATH
+            | SERVICE_AUTH_VERIFY_PATH
+    )
 }
 
 /// Dispatch internal admin-only endpoints (`/v1/internal/aliases`, `/v1/internal/ingress/wakeup`).
@@ -560,6 +654,20 @@ pub(crate) fn dispatch_internal_signer(req: &HttpRequest, state: &ApiState) -> H
         return resp;
     }
 
+    if req.path == SERVICE_AUTH_SNAPSHOT_PATH {
+        if req.method != "GET" && req.method != "HEAD" {
+            return HttpResponse::error(
+                true,
+                405,
+                "Method Not Allowed",
+                "method_not_allowed",
+                "use GET",
+            )
+            .with_header("Allow", "GET, HEAD");
+        }
+        return handle_internal_service_auth_snapshot(req, state);
+    }
+
     if req.method != "POST" {
         return HttpResponse::error(
             true,
@@ -576,6 +684,9 @@ pub(crate) fn dispatch_internal_signer(req: &HttpRequest, state: &ApiState) -> H
     }
     if req.path == "/v1/internal/ingress/sign" {
         return handle_internal_ingress_sign(req, state);
+    }
+    if req.path == SERVICE_AUTH_VERIFY_PATH {
+        return handle_internal_service_auth_verify(req, state);
     }
 
     HttpResponse::error(
@@ -980,7 +1091,7 @@ fn handle_internal_ingress_sign(req: &HttpRequest, state: &ApiState) -> HttpResp
             400,
             "Bad Request",
             "invalid_scheme",
-            "`scheme` must be `ecdsa_p256_sha256` or `ed25519`",
+            "`scheme` must be `ecdsa_p256_sha256`, `ecdsa_p384_sha384` or `ed25519`",
             dir_ver,
         );
     };
