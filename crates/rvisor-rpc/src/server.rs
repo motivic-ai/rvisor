@@ -224,7 +224,7 @@ impl UnaryResponder {
             return;
         }
         self.completed = true;
-        let wake = {
+        {
             let mut g = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
             g.streams.remove(&self.stream_id);
             g.active_handlers = g.active_handlers.saturating_sub(1);
@@ -239,13 +239,8 @@ impl UnaryResponder {
                     result,
                 );
             }
-            // The connection thread clears `reading` before it locks `inner` to write, so
-            // a reply queued while it is set is written by that pass without a wake.
-            !self.shared.reading.load(Ordering::Acquire)
-        };
-        if wake {
-            let _ = self.shared.waker.wake();
         }
+        let _ = self.shared.waker.wake();
     }
 }
 
@@ -352,8 +347,6 @@ struct ServerConnShared {
     draining: AtomicBool,
     last_accepted_stream_id: AtomicU32,
     active_streams: AtomicUsize,
-    /// Set while the connection thread reads and dispatches a chunk; its write pass follows.
-    reading: AtomicBool,
 }
 
 struct ServerConnInner {
@@ -970,7 +963,6 @@ fn run_server_conn(
         draining: AtomicBool::new(false),
         last_accepted_stream_id: AtomicU32::new(0),
         active_streams: AtomicUsize::new(0),
-        reading: AtomicBool::new(false),
     });
 
     {
@@ -1039,7 +1031,6 @@ fn run_server_conn(
 
         hit_read_cap = false;
         if readable {
-            shared.reading.store(true, Ordering::Release);
             let read_cap = effective_read_cap_per_tick(
                 cfg.max_read_bytes_per_tick,
                 parse_state.max_message_bytes,
@@ -1075,7 +1066,6 @@ fn run_server_conn(
                 }
                 Err(_) => break,
             }
-            shared.reading.store(false, Ordering::Release);
         }
 
         {
