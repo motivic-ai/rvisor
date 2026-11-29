@@ -76,6 +76,11 @@ pub fn forked_child() {
 }
 
 pub extern "C" fn write() {
+    if let Some(st) = crate::state::get() {
+        for line in st.denied_lines().lines() {
+            crate::state::log(format_args!("denied {}", &line[2..]));
+        }
+    }
     let Some(path) = path() else { return };
     let mut kinds: Vec<(Kind, Vec<u64>)> = match SAMPLES.lock().as_ref() {
         Some(kinds) => kinds.iter().map(|(k, v)| (*k, v.clone())).collect(),
@@ -107,6 +112,9 @@ pub extern "C" fn write() {
             rank(0.99),
             v[v.len() - 1],
         );
+    }
+    if let Some(st) = crate::state::get() {
+        out += &st.denied_lines();
     }
     let _ = std::fs::write(format!("{path}.{pid}"), out);
 }

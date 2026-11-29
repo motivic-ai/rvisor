@@ -21,7 +21,7 @@ use rvisor_warden_gpu::abi::{DriverAbi, DriverVersion};
 use rvisor_warden_gpu::broker_transport::GpuioBrokerTransport;
 use rvisor_warden_gpu::inventory::{NvidiaGpu, host_gpu_inventory};
 use rvisor_warden_gpu::nvidia::{
-    GpuUuid, HostGpuConfig, IoctlCaller, NV_MAX_DEVICES, NV0000_CTRL_GPU_INVALID_ID, NvidiaProxy,
+    DeniedCall, GpuUuid, HostGpuConfig, IoctlCaller, NV_MAX_DEVICES, NV0000_CTRL_GPU_INVALID_ID, NvidiaProxy,
 };
 use rvisor_warden_gpu::passthrough::{
     BrokerTransport, CapabilityMask, GuestFd, GuestMemory, PassthroughError, VirtualDeviceKind,
@@ -471,6 +471,21 @@ impl State {
             Err(e) => log(format_args!("refused {}: {e}", call())),
             Ok(ret) if config().log_all => log(format_args!("ok {} ret={ret} ns={ns}", call())),
             Ok(_) => {}
+        }
+        out
+    }
+
+    /// `D <frontend|control|alloc|uvm> <number> count=N` per call the proxy refused.
+    pub fn denied_lines(&self) -> String {
+        let mut out = String::new();
+        for (call, n) in self.proxy.denied_calls() {
+            let (kind, nr) = match call {
+                DeniedCall::Frontend(nr) => ("frontend", nr),
+                DeniedCall::Control(nr) => ("control", nr),
+                DeniedCall::Alloc(nr) => ("alloc", nr),
+                DeniedCall::Uvm(nr) => ("uvm", nr),
+            };
+            out += &format!("D {kind} {nr:#x} count={n}\n");
         }
         out
     }
