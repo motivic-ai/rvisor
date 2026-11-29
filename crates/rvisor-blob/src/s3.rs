@@ -120,11 +120,11 @@ impl HttpTransport for PlainHttpTransport {
 }
 
 pub(crate) fn validate_request(req: &HttpRequest) -> Result<(), BlobError> {
-    validate_no_crlf("method", &req.method)?;
-    validate_no_crlf("target", &req.target)?;
-    validate_no_crlf("host", &req.host_header)?;
+    validate_request_token("method", &req.method, false)?;
+    validate_request_token("target", &req.target, false)?;
+    validate_request_token("host", &req.host_header, false)?;
     for (k, v) in &req.headers {
-        validate_no_crlf("header name", k)?;
+        validate_request_token("header name", k, true)?;
         validate_no_crlf("header value", v)?;
     }
     Ok(())
@@ -280,6 +280,22 @@ pub(crate) fn execute_http_over_stream<S: Read + Write>(
         headers,
         body,
     })
+}
+
+fn validate_request_token(field: &str, value: &str, forbid_colon: bool) -> Result<(), BlobError> {
+    if value.is_empty() {
+        return Err(BlobError::InvalidFormat(format!(
+            "HTTP {field} must not be empty"
+        )));
+    }
+    if value.bytes().any(|b| {
+        b == b'\r' || b == b'\n' || b == 0 || b == b' ' || b == b'\t' || (forbid_colon && b == b':')
+    }) {
+        return Err(BlobError::InvalidFormat(format!(
+            "HTTP {field} contains forbidden character"
+        )));
+    }
+    Ok(())
 }
 
 fn validate_no_crlf(field: &str, value: &str) -> Result<(), BlobError> {
@@ -945,10 +961,20 @@ impl S3Store {
                 let xml = std::str::from_utf8(&resp.body).map_err(|e| {
                     BlobError::InvalidFormat(format!("CopyObject XML is not UTF-8: {e}"))
                 })?;
-                if xml.contains("<Error>") {
-                    return Err(http_status_err(&resp));
+                if let Some(err_block) = iter_xml_blocks(xml, "Error").into_iter().next() {
+                    return match parse_xml_tag(err_block, "Code").as_deref() {
+                        Some("NoSuchKey" | "NoSuchVersion") => Err(BlobError::NotFound(*dst_id)),
+                        _ => Err(http_status_err(&resp)),
+                    };
                 }
-                let last_written_unix_ms = parse_xml_tag(xml, "LastModified")
+                let Some(result_block) =
+                    iter_xml_blocks(xml, "CopyObjectResult").into_iter().next()
+                else {
+                    return Err(BlobError::InvalidFormat(
+                        "CopyObject HTTP 200 response missing <CopyObjectResult> element".into(),
+                    ));
+                };
+                let last_written_unix_ms = parse_xml_tag(result_block, "LastModified")
                     .and_then(|s| parse_iso8601_utc_ms(&s))
                     .or_else(|| resp.header("last-modified").and_then(parse_http_date_ms))
                     .or_else(|| resp.header("date").and_then(parse_http_date_ms))
@@ -959,7 +985,7 @@ impl S3Store {
                     .map(str::trim)
                     .filter(|v| !v.is_empty() && *v != "null")
                     .map(str::to_owned);
-                let xml_etag = parse_xml_tag(xml, "ETag")
+                let xml_etag = parse_xml_tag(result_block, "ETag")
                     .map(|e| normalize_etag(&e))
                     .filter(|e| !e.is_empty());
                 let header_etag = resp
@@ -1102,11 +1128,17 @@ impl S3Store {
             if !truncated {
                 break;
             }
-            continuation_token =
-                parse_xml_tag(xml, "NextContinuationToken").filter(|s| !s.is_empty());
-            if continuation_token.is_none() {
+            let Some(next_token) =
+                parse_xml_tag(xml, "NextContinuationToken").filter(|s| !s.is_empty())
+            else {
                 break;
+            };
+            if continuation_token.as_deref() == Some(next_token.as_str()) {
+                return Err(BlobError::InvalidFormat(format!(
+                    "ListObjectsV2 server repeated NextContinuationToken {next_token:?} with IsTruncated=true"
+                )));
             }
+            continuation_token = Some(next_token);
         }
 
         Ok(stats)
@@ -1190,11 +1222,19 @@ impl S3Store {
             if !truncated {
                 break;
             }
-            key_marker = parse_xml_tag(xml, "NextKeyMarker").filter(|s| !s.is_empty());
-            version_id_marker = parse_xml_tag(xml, "NextVersionIdMarker").filter(|s| !s.is_empty());
-            if key_marker.is_none() {
+            let next_key_marker = parse_xml_tag(xml, "NextKeyMarker").filter(|s| !s.is_empty());
+            let next_version_id_marker =
+                parse_xml_tag(xml, "NextVersionIdMarker").filter(|s| !s.is_empty());
+            if next_key_marker.is_none() {
                 break;
             }
+            if next_key_marker == key_marker && next_version_id_marker == version_id_marker {
+                return Err(BlobError::InvalidFormat(format!(
+                    "ListObjectVersions server repeated markers ({next_key_marker:?}, {next_version_id_marker:?}) with IsTruncated=true"
+                )));
+            }
+            key_marker = next_key_marker;
+            version_id_marker = next_version_id_marker;
         }
 
         Ok(stats)
@@ -1343,12 +1383,19 @@ impl S3Store {
                 if !truncated {
                     break;
                 }
-                key_marker = parse_xml_tag(xml, "NextKeyMarker").filter(|s| !s.is_empty());
-                version_id_marker =
+                let next_key_marker = parse_xml_tag(xml, "NextKeyMarker").filter(|s| !s.is_empty());
+                let next_version_id_marker =
                     parse_xml_tag(xml, "NextVersionIdMarker").filter(|s| !s.is_empty());
-                if key_marker.is_none() {
+                if next_key_marker.is_none() {
                     break;
                 }
+                if next_key_marker == key_marker && next_version_id_marker == version_id_marker {
+                    return Err(BlobError::InvalidFormat(format!(
+                        "ListObjectVersions server repeated markers ({next_key_marker:?}, {next_version_id_marker:?}) with IsTruncated=true"
+                    )));
+                }
+                key_marker = next_key_marker;
+                version_id_marker = next_version_id_marker;
             }
         }
 
@@ -1686,11 +1733,17 @@ impl BlobStore for S3Store {
                 if !truncated {
                     break;
                 }
-                continuation_token =
-                    parse_xml_tag(xml, "NextContinuationToken").filter(|s| !s.is_empty());
-                if continuation_token.is_none() {
+                let Some(next_token) =
+                    parse_xml_tag(xml, "NextContinuationToken").filter(|s| !s.is_empty())
+                else {
                     break;
+                };
+                if continuation_token.as_deref() == Some(next_token.as_str()) {
+                    return Err(BlobError::InvalidFormat(format!(
+                        "ListObjectsV2 server repeated NextContinuationToken {next_token:?} with IsTruncated=true"
+                    )));
                 }
+                continuation_token = Some(next_token);
             }
         }
 

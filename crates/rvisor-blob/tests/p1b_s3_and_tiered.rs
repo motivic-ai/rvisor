@@ -1501,3 +1501,164 @@ fn s3_admin_copy_object_rustls_and_paginated_listing() {
         Err(BlobError::InvalidConfig(_))
     ));
 }
+
+#[test]
+fn review_pr189_pagination_loop_guard_copy_object_200_error_and_request_validation() {
+    use rvisor_blob::RustlsHttpTransport;
+    use std::sync::atomic::AtomicUsize;
+
+    struct StaticXmlTransport {
+        body: Vec<u8>,
+        calls: AtomicUsize,
+    }
+
+    impl StaticXmlTransport {
+        fn new(xml: &str) -> Arc<Self> {
+            Arc::new(Self {
+                body: xml.as_bytes().to_vec(),
+                calls: AtomicUsize::new(0),
+            })
+        }
+    }
+
+    impl HttpTransport for StaticXmlTransport {
+        fn send(&self, _req: HttpRequest) -> Result<HttpResponse, BlobError> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            assert!(n < 5, "pagination failed to terminate on repeated marker");
+            Ok(HttpResponse {
+                status: 200,
+                reason: "OK".into(),
+                headers: vec![("content-type".into(), "application/xml".into())],
+                body: self.body.clone(),
+            })
+        }
+    }
+
+    // 1. Echoing ListObjectsV2 continuation token terminates with InvalidFormat.
+    let v2_echo = StaticXmlTransport::new(
+        r#"<?xml version="1.0" encoding="UTF-8"?><ListBucketResult><IsTruncated>true</IsTruncated><NextContinuationToken>stuck-tok</NextContinuationToken></ListBucketResult>"#,
+    );
+    let mut unv_cfg = S3Config::new("http://127.0.0.1:9", "us-east-1", "bkt", "ak", "sk");
+    unv_cfg.versioned = false;
+    let v2_store = S3Store::with_transport(unv_cfg, v2_echo.clone()).unwrap();
+    assert!(matches!(
+        v2_store.list_objects_v2_paginated("d/", Some(100), |_| Ok(())),
+        Err(BlobError::InvalidFormat(_))
+    ));
+    assert_eq!(v2_echo.calls.load(Ordering::SeqCst), 2);
+    v2_echo.calls.store(0, Ordering::SeqCst);
+    assert!(matches!(
+        v2_store.list(Some(BlobClass::Data)),
+        Err(BlobError::InvalidFormat(_))
+    ));
+    assert_eq!(v2_echo.calls.load(Ordering::SeqCst), 2);
+
+    // 2. Echoing ListObjectVersions markers terminate with InvalidFormat.
+    let ver_echo = StaticXmlTransport::new(
+        r#"<?xml version="1.0" encoding="UTF-8"?><ListVersionsResult><IsTruncated>true</IsTruncated><NextKeyMarker>d/same</NextKeyMarker><NextVersionIdMarker>v-same</NextVersionIdMarker></ListVersionsResult>"#,
+    );
+    let mut ver_cfg = S3Config::new("http://127.0.0.1:9", "us-east-1", "bkt", "ak", "sk");
+    ver_cfg.versioned = true;
+    let ver_store = S3Store::with_transport(ver_cfg.clone(), ver_echo.clone()).unwrap();
+    assert!(matches!(
+        ver_store.list_versions_paginated("d/", Some(100), |_, _| Ok(())),
+        Err(BlobError::InvalidFormat(_))
+    ));
+    assert_eq!(ver_echo.calls.load(Ordering::SeqCst), 2);
+    ver_echo.calls.store(0, Ordering::SeqCst);
+    assert!(matches!(
+        ver_store.list_versions(Some(BlobClass::Data)),
+        Err(BlobError::InvalidFormat(_))
+    ));
+    assert_eq!(ver_echo.calls.load(Ordering::SeqCst), 2);
+
+    // 3. CopyObject HTTP 200 with <Error xmlns="..."> and missing <CopyObjectResult>.
+    let dst_id = hash_data(b"copy-target-blob");
+
+    let err_no_such_key = StaticXmlTransport::new(
+        r#"<?xml version="1.0" encoding="UTF-8"?><Error xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Code>NoSuchKey</Code><Message>missing</Message></Error>"#,
+    );
+    let s = S3Store::with_transport(ver_cfg.clone(), err_no_such_key).unwrap();
+    assert!(matches!(
+        s.copy_object("bkt", "d/missing", &dst_id),
+        Err(BlobError::NotFound(id)) if id == dst_id
+    ));
+
+    let err_no_such_ver = StaticXmlTransport::new(
+        r#"<Error xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Code>NoSuchVersion</Code></Error>"#,
+    );
+    let s = S3Store::with_transport(ver_cfg.clone(), err_no_such_ver).unwrap();
+    assert!(matches!(
+        s.copy_object("bkt", "d/missing", &dst_id),
+        Err(BlobError::NotFound(id)) if id == dst_id
+    ));
+
+    let err_internal = StaticXmlTransport::new(
+        r#"<Error xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Code>InternalError</Code><Message>copy failed mid-stream</Message></Error>"#,
+    );
+    let s = S3Store::with_transport(ver_cfg.clone(), err_internal).unwrap();
+    assert!(matches!(
+        s.copy_object("bkt", "d/src", &dst_id),
+        Err(BlobError::HttpStatus { status: 200, .. })
+    ));
+
+    let missing_result = StaticXmlTransport::new(r#"<UnexpectedXml><Ok/></UnexpectedXml>"#);
+    let s = S3Store::with_transport(ver_cfg.clone(), missing_result).unwrap();
+    assert!(matches!(
+        s.copy_object("bkt", "d/src", &dst_id),
+        Err(BlobError::InvalidFormat(_))
+    ));
+
+    let valid_ns_result = StaticXmlTransport::new(
+        r#"<CopyObjectResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><ETag>"0123456789abcdef"</ETag><LastModified>2026-11-29T00:00:00.000Z</LastModified></CopyObjectResult>"#,
+    );
+    let s = S3Store::with_transport(ver_cfg, valid_ns_result).unwrap();
+    let meta = s.copy_object("bkt", "d/src", &dst_id).unwrap();
+    assert_eq!(meta.version_id.as_deref(), Some("0123456789abcdef"));
+
+    // 4. Hardened HTTP/1.1 request validation rejects whitespace in method/target/host and
+    //    colon/whitespace/empty in header names before opening any socket.
+    let base_req = || HttpRequest {
+        scheme: "http".into(),
+        method: "GET".into(),
+        url_host: "127.0.0.1:1".into(),
+        host_header: "127.0.0.1:1".into(),
+        target: "/bucket/key".into(),
+        headers: vec![("x-amz-date".into(), "20261129T000000Z".into())],
+        body: Vec::new(),
+    };
+    let mut bad_reqs = Vec::new();
+    for bad_method in ["", "GET POST", "GET\t"] {
+        let mut r = base_req();
+        r.method = bad_method.into();
+        bad_reqs.push(r);
+    }
+    for bad_target in ["", "/a b", "/a\tb"] {
+        let mut r = base_req();
+        r.target = bad_target.into();
+        bad_reqs.push(r);
+    }
+    for bad_host in ["", "evil host:80", "evil\thost"] {
+        let mut r = base_req();
+        r.host_header = bad_host.into();
+        bad_reqs.push(r);
+    }
+    for bad_hdr in ["", "Bad:Name", "Bad Name", "Bad\tName"] {
+        let mut r = base_req();
+        r.headers.push((bad_hdr.into(), "val".into()));
+        bad_reqs.push(r);
+    }
+
+    let plain = PlainHttpTransport::default();
+    let tls = RustlsHttpTransport::default();
+    for bad in bad_reqs {
+        assert!(
+            matches!(plain.send(bad.clone()), Err(BlobError::InvalidFormat(_))),
+            "PlainHttpTransport must reject malformed request: {bad:?}"
+        );
+        assert!(
+            matches!(tls.send(bad.clone()), Err(BlobError::InvalidFormat(_))),
+            "RustlsHttpTransport must reject malformed request: {bad:?}"
+        );
+    }
+}

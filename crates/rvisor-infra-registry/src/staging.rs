@@ -174,6 +174,12 @@ pub trait StagingTier: Send + Sync {
 
     /// Move `id` from `main` to `staging` without ever leaving an empty gap where `id` is
     /// absent from both tiers.
+    ///
+    /// Implementations backed by server-side copy protocols whose response omits object length
+    /// (such as S3 `CopyObject` in [`S3StagingTier`]) may return
+    /// `CondemnOutcome::Condemned { bytes: 0 }` to avoid an extra paid `HEAD` RPC; callers
+    /// requiring byte counts should consult prior `list()` metadata (as
+    /// [`StagingGarbageCollector::sweep_phase1_condemn`] does).
     fn condemn(
         &self,
         id: &BlobId,
@@ -182,6 +188,11 @@ pub trait StagingTier: Send + Sync {
 
     /// Promote `id` from `staging` back to `main`, ensuring `main` is durable before any
     /// removal from `staging` and before returning.
+    ///
+    /// Implementations backed by server-side copy protocols whose response omits object length
+    /// (such as S3 `CopyObject` in [`S3StagingTier`]) may return `main_meta.size == 0` to keep
+    /// resurrection to a single RPC; callers needing exact object byte length should use prior
+    /// `list()` metadata or issue an explicit `main_store().head(id)`.
     fn resurrect(&self, id: &BlobId) -> Result<ResurrectOutcome, BlobError>;
 
     /// Read `id` from `staging` and promote it back to `main`, returning `Ok(None)` if absent
@@ -718,6 +729,14 @@ impl<M: BlobStore, S: BlobStore> StagingTier for StoreStagingTier<M, S> {
 /// - `resurrect_and_get_range`: promotes via server-side `CopyObject` and fetches ONLY the
 ///   requested byte range from `main` (avoiding full-blob client downloads on range reads).
 /// - Defaults to lazy staging cleanup (`delete_staging_on_resurrect = false`).
+///
+/// # Intentional `size == 0` Metadata Contract
+/// S3 `<CopyObjectResult>` XML responses omit object byte length. To preserve the 1-RPC
+/// server-side copy contract without paying an extra `HEAD` round-trip, [`Self::condemn`]
+/// returns `CondemnOutcome::Condemned { bytes: 0 }` and [`Self::resurrect`] returns
+/// `BlobMeta { size: 0, .. }`. Callers requiring exact byte counts should use prior `list()`
+/// metadata (as [`StagingGarbageCollector::sweep_phase1_condemn`] does) or call
+/// `main_store().head(id)` explicitly.
 pub struct S3StagingTier {
     main: Arc<S3Store>,
     staging: Arc<S3Store>,
@@ -838,6 +857,10 @@ impl StagingTier for S3StagingTier {
         &*self.staging
     }
 
+    /// Condemn `id` via 1-RPC server-side `CopyObject` (`staging.copy_blob_from(&self.main, id)`)
+    /// followed by `main.delete`. Intentionally reports `bytes: 0` (from S3 `CopyObject`'s
+    /// sizeless XML response) rather than issuing an extra `HEAD` RPC; callers needing byte
+    /// accounting use prior `list()` metadata.
     fn condemn(
         &self,
         id: &BlobId,
@@ -862,6 +885,10 @@ impl StagingTier for S3StagingTier {
         }
     }
 
+    /// Resurrect `id` via 1-RPC server-side `CopyObject` (`main.copy_blob_from(&self.staging, id)`).
+    /// Intentionally leaves `main_meta.size == 0` (omitted by S3 `CopyObject`) rather than paying
+    /// an extra `HEAD` RPC; callers requiring object size should consult prior `list()` metadata
+    /// or call `main_store().head(id)`.
     fn resurrect(&self, id: &BlobId) -> Result<ResurrectOutcome, BlobError> {
         let staging_ver = if self.delete_staging_on_resurrect {
             let Some(meta) = self.staging.head(id)? else {

@@ -279,9 +279,40 @@ fn generate_tls_chain(base_dir: &Path) -> GeneratedTlsMaterial {
     }
 }
 
-/// RAII wrapper around an ephemeral local `rustfs/rustfs:latest` Docker container.
-struct RustFsContainer {
+/// Immediate RAII guard that force-removes a Docker container on `Drop`.
+///
+/// Constructed immediately after `docker run -d` returns a container ID so panics during
+/// `docker port` or readiness polling never leak containers.
+struct ContainerGuard {
     container_id: String,
+}
+
+impl ContainerGuard {
+    fn new(container_id: String) -> Self {
+        Self { container_id }
+    }
+
+    fn id(&self) -> &str {
+        &self.container_id
+    }
+}
+
+impl Drop for ContainerGuard {
+    fn drop(&mut self) {
+        let _ = run_cmd_timeout(
+            "docker",
+            &["rm", "-f", &self.container_id],
+            Duration::from_secs(15),
+        );
+    }
+}
+
+/// RAII wrapper around an ephemeral local `rustfs/rustfs:latest` Docker container.
+///
+/// Field declaration order matters: `container` is dropped (stopping and removing the Docker
+/// container) strictly before `_temp_dir` cleans up mounted host volumes.
+struct RustFsContainer {
+    container: ContainerGuard,
     endpoint: String,
     port: u16,
     ca_cert_pem: Option<Vec<u8>>,
@@ -372,11 +403,14 @@ impl RustFsContainer {
         );
         let container_id = String::from_utf8_lossy(&out.stdout).trim().to_owned();
         assert!(!container_id.is_empty(), "empty container ID");
+        // Wrap container_id in RAII ContainerGuard immediately before any fallible step
+        // (such as `docker port` or readiness checks) so panics can never leak a container.
+        let container_guard = ContainerGuard::new(container_id);
 
         // Discover ephemeral host port bound to container port 9000.
         let port_out = run_cmd_timeout(
             "docker",
-            &["port", &container_id, "9000"],
+            &["port", container_guard.id(), "9000"],
             Duration::from_secs(10),
         )
         .expect("docker port");
@@ -404,7 +438,7 @@ impl RustFsContainer {
         let wrong_ca_cert_pem = tls_mat.as_ref().map(|m| m.wrong_ca_cert_pem.clone());
 
         let container = Self {
-            container_id,
+            container: container_guard,
             endpoint,
             port,
             ca_cert_pem,
@@ -461,7 +495,7 @@ impl RustFsContainer {
 
         let logs = run_cmd_timeout(
             "docker",
-            &["logs", "--tail", "40", &self.container_id],
+            &["logs", "--tail", "40", self.container.id()],
             Duration::from_secs(5),
         )
         .map(|o| {
@@ -474,7 +508,8 @@ impl RustFsContainer {
         .unwrap_or_default();
         panic!(
             "rustfs container {} ({}) not ready within {timeout:?} (last_err={last_err}):\n{logs}",
-            self.container_id, self.endpoint
+            self.container.id(),
+            self.endpoint
         );
     }
 
@@ -490,16 +525,6 @@ impl RustFsContainer {
         self.wrong_ca_cert_pem
             .as_deref()
             .expect("not a TLS container")
-    }
-}
-
-impl Drop for RustFsContainer {
-    fn drop(&mut self) {
-        let _ = run_cmd_timeout(
-            "docker",
-            &["rm", "-f", &self.container_id],
-            Duration::from_secs(15),
-        );
     }
 }
 
