@@ -244,14 +244,27 @@ fn ensure_workspace_bins(profile_dir: &Path) {
     });
 }
 
-fn workspace_bin(name: &str) -> PathBuf {
+fn target_profile_dir() -> PathBuf {
     let exe = std::env::current_exe().expect("current_exe");
-    // test binary lives in <target>/<profile>/deps/<test-bin>
-    let profile_dir = exe
-        .parent()
-        .and_then(Path::parent)
-        .expect("target profile dir");
-    ensure_workspace_bins(profile_dir);
+    // Cargo 1.100+ places test binaries under `<target>/<profile>/build/<pkg>/<hash>/out/<test>`
+    // (older Cargo used `<target>/<profile>/deps/<test>`). Walk up to `<target>/<profile>`.
+    for ancestor in exe.ancestors().skip(1) {
+        if matches!(
+            ancestor.file_name().and_then(|s| s.to_str()),
+            Some("debug" | "release")
+        ) {
+            return ancestor.to_path_buf();
+        }
+    }
+    if let Some(dir) = std::env::var_os("CARGO_TARGET_DIR") {
+        return PathBuf::from(dir).join("debug");
+    }
+    workspace_root().join("target").join("debug")
+}
+
+fn workspace_bin(name: &str) -> PathBuf {
+    let profile_dir = target_profile_dir();
+    ensure_workspace_bins(&profile_dir);
     let candidate = profile_dir.join(name);
     assert!(
         candidate.is_file(),
