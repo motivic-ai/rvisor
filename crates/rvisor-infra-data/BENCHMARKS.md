@@ -575,7 +575,7 @@ Counter add (durable=true fdatasync, 16-thread group-commit):       5237 ops/s (
 ## Raft Leader Stop: SIGTERM vs SIGKILL (write-unavailable gap)
 
 - **Command:** `cargo test --release -p rvisor-infra-data --test shutdown -- --ignored --nocapture --test-threads=1 bench_leader`, run three times back to back.
-- **Commit:** `e514ce7` (branch `data-graceful-term`). There the Raft stop waited on a per-request count of replicated mutations. The stop order changed after review (`d0d3885`: count connections in their request loop, then the reaper), so the measurement was repeated at `3fb7e75`, in the subsection after the raw output below. The first one is kept for the record.
+- **Commit:** `e514ce7` (branch `data-graceful-term`). There the Raft stop waited on a per-request count of replicated mutations. The stop order changed after review (`d0d3885`: count connections in their request loop, then the reaper), so the measurement was repeated at `3fb7e75`, and again at `61ed502` after the stop moved to per-connection dispatch flags. Both are in the subsections after the raw output below; the latest is the one that describes the code. The first two are kept for the record.
 - **Toolchain / profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0 (3acc79c0c 2026-11-05)`, `--release` test profile.
 - **Machine:** x86-64 AMD Ryzen 9 9950X3D (16C/32T), 78 GiB RAM, Ubuntu 24.04 under WSL2, Linux `6.18.58.1-microsoft-standard-WSL2`. `fdatasync` lands on a WSL2 VHDX, not real NVMe. Shared host: 1-minute load average 70-108 on 32 threads during the runs.
 - **Method:** every trial starts a fresh three-process cluster (`--durability fdatasync`, default election timeout 120-240 ms with PreVote) and runs four clients that alternate a durable `CounterAdd` and a one-item durable `RingAppend`, follow `NotLeader` hints, and leave a member that answers `Draining` for one second. Each trial sends one signal to the leader: SIGTERM, SIGKILL, or nothing (the control, same load for the same time). `gap_ms` is the silence, across all clients, that ends at the first write acknowledged by another member after the signal; `failover_ms` runs from the signal to that write; `max_silence_ms` is the longest silence in the trial. An unknown outcome is a write whose answer was neither an acknowledgement nor a clean refusal (`NotLeader`, `Draining`). After each trial the counter and the ring are read back: `lost` and `duplicated` were 0 in every trial. The order of the three kinds rotates from trial to trial.
@@ -845,6 +845,132 @@ test bench_leader_sigterm_vs_sigkill_gap ... [trial=1] signal=KILL leader=node-3
 | nothing | 3 | - | - | 32.2-88.4 | 0.0-0.0 | 0.0-0.0 |
 ok
 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 7 filtered out; finished in 22.30s
+```
+
+### Re-run at `61ed502` (stop once no connection is dispatching)
+
+- **Command, toolchain, machine, method:** as above, three runs back to back. 1-minute load average 32-45 on 32 threads.
+- **What changed since `3fb7e75`:** each connection in Raft mode raises its own flag around a dispatch, and the Raft stop waits for those flags and for the reaper. It no longer waits for idle connections. A connection blocked writing to a client that does not read no longer holds the stop either; `tests/shutdown.rs` `raft_leader_stop_is_not_held_by_a_client_that_does_not_read` covers that. The listener closes at the start of the drain. The process exits 161-171 ms after SIGTERM.
+
+| run | leader gets | gap_ms | failover_ms | unknown outcomes on the stopped leader | unknown on other members |
+|---|---|---|---|---|---|
+| 1 | SIGTERM | 128.1-1482.1 | 134.6-1497.1 | 0 | 0 |
+| 1 | SIGKILL | 140.8-221.2 | 140.9-220.4 | 4 | 0 |
+| 1 | nothing | - | - | 0 | 0 |
+| 2 | SIGTERM | 144.0-164.2 | 151.5-188.6 | 0 | 0 |
+| 2 | SIGKILL | 142.8-229.8 | 142.4-228.6 | 4 | 0 |
+| 2 | nothing | - | - | 0 | 0 |
+| 3 | SIGTERM | 166.3-270.4 | 176.1-279.3 | 0 | 0 |
+| 3 | SIGKILL | 171.5-246.8 | 171.1-245.0 | 4 | 0 |
+| 3 | nothing | - | - | 0 | 0 |
+
+- Unknown outcomes on the stopped leader: 0 in 9 of 9 SIGTERM trials and 4 in 9 of 9 SIGKILL trials, as in the two earlier measurements.
+- Gap: the ranges overlap in every run, so nothing is decided. One SIGTERM trial (run 1, trial 3) took 1497 ms to fail over, with 1140 redirects. That is the sign of an election that took several rounds; the other eight SIGTERM trials took 135-279 ms. The earlier measurements had a SIGKILL trial like it (630 ms at `e514ce7`), so this one trial says nothing about the signal.
+- Issue 426 (leadership transfer, accepted by control) is what would shorten the gap after SIGTERM.
+
+#### Run 1 at `61ed502`
+
+```text
+running 1 test
+test bench_leader_sigterm_vs_sigkill_gap ... [trial=1] signal=KILL leader=node-1 led=true exit_ms=2.8 exit_code=None failover_ms=140.9 gap_ms=140.8 max_silence_ms=140.8 acked=870 acked_by_members=2 unknown_on_stopped_leader=4 unknown_elsewhere=0 draining=0 redirects=100 lost=0 duplicated=0
+[trial=1] signal=KILL unknown at 2.7 ms from the signal on node-1: io error: server closed connection before reply
+[trial=1] signal=KILL unknown at 2.7 ms from the signal on node-1: io error: server closed connection before reply
+[trial=1] signal=KILL unknown at 2.7 ms from the signal on node-1: io error: server closed connection before reply
+[trial=1] signal=KILL unknown at 2.7 ms from the signal on node-1: io error: server closed connection before reply
+[trial=1] signal=NONE leader=node-1 led=true exit_ms=0.0 exit_code=None failover_ms=NaN gap_ms=NaN max_silence_ms=18.5 acked=986 acked_by_members=1 unknown_on_stopped_leader=0 unknown_elsewhere=0 draining=0 redirects=0 lost=0 duplicated=0
+[trial=1] signal=TERM leader=node-1 led=true exit_ms=167.2 exit_code=Some(0) failover_ms=198.9 gap_ms=185.8 max_silence_ms=185.8 acked=794 acked_by_members=2 unknown_on_stopped_leader=0 unknown_elsewhere=0 draining=4 redirects=274 lost=0 duplicated=0
+[trial=2] signal=NONE leader=node-3 led=true exit_ms=0.0 exit_code=None failover_ms=NaN gap_ms=NaN max_silence_ms=52.9 acked=850 acked_by_members=1 unknown_on_stopped_leader=0 unknown_elsewhere=0 draining=0 redirects=0 lost=0 duplicated=0
+[trial=2] signal=TERM leader=node-1 led=true exit_ms=165.6 exit_code=Some(0) failover_ms=134.6 gap_ms=128.1 max_silence_ms=128.1 acked=930 acked_by_members=2 unknown_on_stopped_leader=0 unknown_elsewhere=0 draining=4 redirects=180 lost=0 duplicated=0
+[trial=2] signal=KILL leader=node-2 led=true exit_ms=2.2 exit_code=None failover_ms=160.3 gap_ms=161.4 max_silence_ms=161.4 acked=872 acked_by_members=2 unknown_on_stopped_leader=4 unknown_elsewhere=0 draining=0 redirects=107 lost=0 duplicated=0
+[trial=2] signal=KILL unknown at 2.2 ms from the signal on node-2: io error: server closed connection before reply
+[trial=2] signal=KILL unknown at 2.1 ms from the signal on node-2: io error: server closed connection before reply
+[trial=2] signal=KILL unknown at 2.0 ms from the signal on node-2: io error: server closed connection before reply
+[trial=2] signal=KILL unknown at 2.0 ms from the signal on node-2: io error: server closed connection before reply
+[trial=3] signal=TERM leader=node-1 led=true exit_ms=165.0 exit_code=Some(0) failover_ms=1497.1 gap_ms=1482.1 max_silence_ms=1482.1 acked=934 acked_by_members=2 unknown_on_stopped_leader=0 unknown_elsewhere=0 draining=4 redirects=1140 lost=0 duplicated=0
+[trial=3] signal=KILL leader=node-2 led=true exit_ms=1.1 exit_code=None failover_ms=220.4 gap_ms=221.2 max_silence_ms=221.2 acked=1104 acked_by_members=2 unknown_on_stopped_leader=4 unknown_elsewhere=0 draining=0 redirects=115 lost=0 duplicated=0
+[trial=3] signal=KILL unknown at 1.0 ms from the signal on node-2: io error: server closed connection before reply
+[trial=3] signal=KILL unknown at 0.9 ms from the signal on node-2: io error: server closed connection before reply
+[trial=3] signal=KILL unknown at 0.9 ms from the signal on node-2: io error: server closed connection before reply
+[trial=3] signal=KILL unknown at 0.9 ms from the signal on node-2: io error: server closed connection before reply
+[trial=3] signal=NONE leader=node-1 led=true exit_ms=0.0 exit_code=None failover_ms=NaN gap_ms=NaN max_silence_ms=7.5 acked=826 acked_by_members=1 unknown_on_stopped_leader=0 unknown_elsewhere=0 draining=0 redirects=0 lost=0 duplicated=0
+--- leader stop, 4 durable writers, 3 trials each, min-max over trials whose signal reached the leader ---
+| leader gets | trials | gap_ms | failover_ms | max_silence_ms | unknown on stopped leader | unknown elsewhere |
+|---|---|---|---|---|---|---|
+| SIGTERM | 3 | 128.1-1482.1 | 134.6-1497.1 | 128.1-1482.1 | 0.0-0.0 | 0.0-0.0 |
+| SIGKILL | 3 | 140.8-221.2 | 140.9-220.4 | 140.8-221.2 | 4.0-4.0 | 0.0-0.0 |
+| nothing | 3 | - | - | 7.5-52.9 | 0.0-0.0 | 0.0-0.0 |
+ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 8 filtered out; finished in 22.82s
+```
+
+#### Run 2 at `61ed502`
+
+```text
+running 1 test
+test bench_leader_sigterm_vs_sigkill_gap ... [trial=1] signal=KILL leader=node-2 led=true exit_ms=2.1 exit_code=None failover_ms=142.4 gap_ms=142.8 max_silence_ms=142.8 acked=986 acked_by_members=2 unknown_on_stopped_leader=4 unknown_elsewhere=0 draining=0 redirects=100 lost=0 duplicated=0
+[trial=1] signal=KILL unknown at 2.0 ms from the signal on node-2: io error: server closed connection before reply
+[trial=1] signal=KILL unknown at 2.0 ms from the signal on node-2: io error: server closed connection before reply
+[trial=1] signal=KILL unknown at 1.9 ms from the signal on node-2: io error: server closed connection before reply
+[trial=1] signal=KILL unknown at 1.9 ms from the signal on node-2: io error: server closed connection before reply
+[trial=1] signal=NONE leader=node-3 led=true exit_ms=0.0 exit_code=None failover_ms=NaN gap_ms=NaN max_silence_ms=12.9 acked=672 acked_by_members=1 unknown_on_stopped_leader=0 unknown_elsewhere=0 draining=0 redirects=0 lost=0 duplicated=0
+[trial=1] signal=TERM leader=node-2 led=true exit_ms=170.7 exit_code=Some(0) failover_ms=188.6 gap_ms=164.2 max_silence_ms=164.2 acked=424 acked_by_members=2 unknown_on_stopped_leader=0 unknown_elsewhere=0 draining=4 redirects=98 lost=0 duplicated=0
+[trial=2] signal=NONE leader=node-3 led=true exit_ms=0.0 exit_code=None failover_ms=NaN gap_ms=NaN max_silence_ms=14.6 acked=470 acked_by_members=1 unknown_on_stopped_leader=0 unknown_elsewhere=0 draining=0 redirects=0 lost=0 duplicated=0
+[trial=2] signal=TERM leader=node-3 led=true exit_ms=162.8 exit_code=Some(0) failover_ms=151.5 gap_ms=144.0 max_silence_ms=144.0 acked=1066 acked_by_members=2 unknown_on_stopped_leader=0 unknown_elsewhere=0 draining=4 redirects=138 lost=0 duplicated=0
+[trial=2] signal=KILL leader=node-3 led=true exit_ms=1.5 exit_code=None failover_ms=228.6 gap_ms=229.8 max_silence_ms=229.8 acked=762 acked_by_members=2 unknown_on_stopped_leader=4 unknown_elsewhere=0 draining=0 redirects=139 lost=0 duplicated=0
+[trial=2] signal=KILL unknown at 1.7 ms from the signal on node-3: io error: server closed connection before reply
+[trial=2] signal=KILL unknown at 1.5 ms from the signal on node-3: io error: server closed connection before reply
+[trial=2] signal=KILL unknown at 1.4 ms from the signal on node-3: io error: server closed connection before reply
+[trial=2] signal=KILL unknown at 1.7 ms from the signal on node-3: io error: server closed connection before reply
+[trial=3] signal=TERM leader=node-2 led=true exit_ms=168.3 exit_code=Some(0) failover_ms=163.1 gap_ms=156.2 max_silence_ms=156.2 acked=658 acked_by_members=2 unknown_on_stopped_leader=0 unknown_elsewhere=0 draining=4 redirects=108 lost=0 duplicated=0
+[trial=3] signal=KILL leader=node-3 led=true exit_ms=4.0 exit_code=None failover_ms=175.2 gap_ms=177.6 max_silence_ms=177.6 acked=726 acked_by_members=2 unknown_on_stopped_leader=4 unknown_elsewhere=0 draining=0 redirects=121 lost=0 duplicated=0
+[trial=3] signal=KILL unknown at 4.0 ms from the signal on node-3: io error: server closed connection before reply
+[trial=3] signal=KILL unknown at 3.9 ms from the signal on node-3: io error: server closed connection before reply
+[trial=3] signal=KILL unknown at 3.9 ms from the signal on node-3: io error: server closed connection before reply
+[trial=3] signal=KILL unknown at 3.9 ms from the signal on node-3: io error: server closed connection before reply
+[trial=3] signal=NONE leader=node-3 led=true exit_ms=0.0 exit_code=None failover_ms=NaN gap_ms=NaN max_silence_ms=7.8 acked=866 acked_by_members=1 unknown_on_stopped_leader=0 unknown_elsewhere=0 draining=0 redirects=0 lost=0 duplicated=0
+--- leader stop, 4 durable writers, 3 trials each, min-max over trials whose signal reached the leader ---
+| leader gets | trials | gap_ms | failover_ms | max_silence_ms | unknown on stopped leader | unknown elsewhere |
+|---|---|---|---|---|---|---|
+| SIGTERM | 3 | 144.0-164.2 | 151.5-188.6 | 144.0-164.2 | 0.0-0.0 | 0.0-0.0 |
+| SIGKILL | 3 | 142.8-229.8 | 142.4-228.6 | 142.8-229.8 | 4.0-4.0 | 0.0-0.0 |
+| nothing | 3 | - | - | 7.8-14.6 | 0.0-0.0 | 0.0-0.0 |
+ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 8 filtered out; finished in 21.22s
+```
+
+#### Run 3 at `61ed502`
+
+```text
+running 1 test
+test bench_leader_sigterm_vs_sigkill_gap ... [trial=1] signal=KILL leader=node-3 led=true exit_ms=1.1 exit_code=None failover_ms=171.1 gap_ms=171.5 max_silence_ms=171.5 acked=928 acked_by_members=2 unknown_on_stopped_leader=4 unknown_elsewhere=0 draining=0 redirects=124 lost=0 duplicated=0
+[trial=1] signal=KILL unknown at 1.0 ms from the signal on node-3: io error: server closed connection before reply
+[trial=1] signal=KILL unknown at 1.0 ms from the signal on node-3: io error: server closed connection before reply
+[trial=1] signal=KILL unknown at 0.9 ms from the signal on node-3: io error: server closed connection before reply
+[trial=1] signal=KILL unknown at 0.9 ms from the signal on node-3: io error: server closed connection before reply
+[trial=1] signal=NONE leader=node-1 led=true exit_ms=0.0 exit_code=None failover_ms=NaN gap_ms=NaN max_silence_ms=10.6 acked=752 acked_by_members=1 unknown_on_stopped_leader=0 unknown_elsewhere=0 draining=0 redirects=0 lost=0 duplicated=0
+[trial=1] signal=TERM leader=node-2 led=true exit_ms=161.1 exit_code=Some(0) failover_ms=279.3 gap_ms=270.4 max_silence_ms=270.4 acked=638 acked_by_members=2 unknown_on_stopped_leader=0 unknown_elsewhere=0 draining=4 redirects=196 lost=0 duplicated=0
+[trial=2] signal=NONE leader=node-2 led=true exit_ms=0.0 exit_code=None failover_ms=NaN gap_ms=NaN max_silence_ms=23.2 acked=556 acked_by_members=1 unknown_on_stopped_leader=0 unknown_elsewhere=0 draining=0 redirects=0 lost=0 duplicated=0
+[trial=2] signal=TERM leader=node-2 led=true exit_ms=166.2 exit_code=Some(0) failover_ms=253.6 gap_ms=241.8 max_silence_ms=241.8 acked=608 acked_by_members=2 unknown_on_stopped_leader=0 unknown_elsewhere=0 draining=4 redirects=120 lost=0 duplicated=0
+[trial=2] signal=KILL leader=node-2 led=true exit_ms=7.1 exit_code=None failover_ms=172.8 gap_ms=176.2 max_silence_ms=176.2 acked=508 acked_by_members=2 unknown_on_stopped_leader=4 unknown_elsewhere=0 draining=0 redirects=58 lost=0 duplicated=0
+[trial=2] signal=KILL unknown at 6.8 ms from the signal on node-2: io error: server closed connection before reply
+[trial=2] signal=KILL unknown at 6.4 ms from the signal on node-2: io error: server closed connection before reply
+[trial=2] signal=KILL unknown at 7.9 ms from the signal on node-2: io error: server closed connection before reply
+[trial=2] signal=KILL unknown at 8.1 ms from the signal on node-2: io error: server closed connection before reply
+[trial=3] signal=TERM leader=node-3 led=true exit_ms=168.1 exit_code=Some(0) failover_ms=176.1 gap_ms=166.3 max_silence_ms=166.3 acked=646 acked_by_members=2 unknown_on_stopped_leader=0 unknown_elsewhere=0 draining=4 redirects=160 lost=0 duplicated=0
+[trial=3] signal=KILL leader=node-3 led=true exit_ms=1.9 exit_code=None failover_ms=245.0 gap_ms=246.8 max_silence_ms=246.8 acked=740 acked_by_members=2 unknown_on_stopped_leader=4 unknown_elsewhere=0 draining=0 redirects=176 lost=0 duplicated=0
+[trial=3] signal=KILL unknown at 1.7 ms from the signal on node-3: io error: server closed connection before reply
+[trial=3] signal=KILL unknown at 1.5 ms from the signal on node-3: io error: server closed connection before reply
+[trial=3] signal=KILL unknown at 1.6 ms from the signal on node-3: io error: server closed connection before reply
+[trial=3] signal=KILL unknown at 1.6 ms from the signal on node-3: io error: server closed connection before reply
+[trial=3] signal=NONE leader=node-2 led=true exit_ms=0.0 exit_code=None failover_ms=NaN gap_ms=NaN max_silence_ms=16.0 acked=736 acked_by_members=1 unknown_on_stopped_leader=0 unknown_elsewhere=0 draining=0 redirects=0 lost=0 duplicated=0
+--- leader stop, 4 durable writers, 3 trials each, min-max over trials whose signal reached the leader ---
+| leader gets | trials | gap_ms | failover_ms | max_silence_ms | unknown on stopped leader | unknown elsewhere |
+|---|---|---|---|---|---|---|
+| SIGTERM | 3 | 166.3-270.4 | 176.1-279.3 | 166.3-270.4 | 0.0-0.0 | 0.0-0.0 |
+| SIGKILL | 3 | 171.5-246.8 | 171.1-245.0 | 171.5-246.8 | 4.0-4.0 | 0.0-0.0 |
+| nothing | 3 | - | - | 10.6-23.2 | 0.0-0.0 | 0.0-0.0 |
+ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 8 filtered out; finished in 21.61s
 ```
 
 ## WAL Group Commit: Thread Committer vs Leader/Follower (tmpfs: leader/follower; WSL2 disk: nothing decided)
