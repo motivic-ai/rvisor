@@ -11,7 +11,8 @@
 //!    calls). It refuses unauthenticated requests on new TLS 1.3 + H2 connections and on one warm
 //!    H2 connection, checks the hook was never called, then measures both children idle.
 //! 2. Refused wake: release `rvisor-warden --run` of a hand-built static guest that writes one
-//!    byte and exits, per platform: time to that byte, time to exit, CPU, peak RSS / PSS.
+//!    byte and exits, per platform: time to that byte, time to exit, CPU, PSS x time from spawn
+//!    to reap (sampled every 1 ms in separate runs), and peak RSS / PSS of a held guest.
 //!
 //! `AUTH_WAKE_IDLE_SECS` shortens the idle window for development runs (default 60).
 //! `RVISOR_WARDEN_BIN` skips the `cargo build --release -p rvisor-warden` step.
@@ -53,6 +54,8 @@ const WARM_REQS: usize = 20_000;
 const WAKES: usize = 100;
 const HOLD_WAKES: usize = 5;
 const HOLD_MS: u64 = 300;
+const MEM_WAKES: usize = 30;
+const MEM_SAMPLE_EVERY: Duration = Duration::from_millis(1);
 const SETTLE: Duration = Duration::from_secs(2);
 const CONTROL_HOLD: Duration = Duration::from_millis(200);
 const USER_HZ: f64 = 100.0;
@@ -236,8 +239,9 @@ struct RouterStats {
 // /proc sampling
 // ===========================================================================
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 struct ProcSample {
+    tids: Vec<u32>,
     cpu_ns: u64,
     ctx_switches: u64,
     threads: u64,
@@ -263,6 +267,9 @@ fn sample_pid(pid: u32) -> ProcSample {
     if let Ok(tasks) = fs::read_dir(format!("/proc/{pid}/task")) {
         for task in tasks.flatten() {
             s.threads += 1;
+            if let Some(tid) = task.file_name().to_str().and_then(|n| n.parse().ok()) {
+                s.tids.push(tid);
+            }
             if let Ok(sched) = fs::read_to_string(task.path().join("schedstat")) {
                 s.cpu_ns += sched
                     .split_whitespace()
@@ -276,6 +283,7 @@ fn sample_pid(pid: u32) -> ProcSample {
             }
         }
     }
+    s.tids.sort_unstable();
     s.fds = fs::read_dir(format!("/proc/{pid}/fd")).map_or(0, |d| d.count() as u64);
     if let Ok(st) = fs::read_to_string(format!("/proc/{pid}/status")) {
         s.rss_kib = status_kib(&st, "VmRSS:");
@@ -288,25 +296,51 @@ fn sample_pid(pid: u32) -> ProcSample {
 }
 
 fn descendants(root: u32) -> Vec<u32> {
-    let mut parent_of = Vec::new();
-    if let Ok(entries) = fs::read_dir("/proc") {
-        for e in entries.flatten() {
-            let Some(pid) = e.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) else {
-                continue;
-            };
-            if let Ok(st) = fs::read_to_string(e.path().join("status")) {
-                parent_of.push((pid, status_kib(&st, "PPid:") as u32));
-            }
-        }
-    }
     let mut tree = vec![root];
     let mut i = 0;
     while i < tree.len() {
-        let p = tree[i];
-        tree.extend(parent_of.iter().filter(|(_, pp)| *pp == p).map(|(c, _)| *c));
+        let pid = tree[i];
+        if let Ok(tasks) = fs::read_dir(format!("/proc/{pid}/task")) {
+            for task in tasks.flatten() {
+                if let Ok(kids) = fs::read_to_string(task.path().join("children")) {
+                    tree.extend(
+                        kids.split_whitespace()
+                            .filter_map(|k| k.parse::<u32>().ok()),
+                    );
+                }
+            }
+        }
         i += 1;
     }
     tree
+}
+
+fn tree_pss_kib(root: u32) -> u64 {
+    descendants(root)
+        .iter()
+        .filter_map(|pid| fs::read_to_string(format!("/proc/{pid}/smaps_rollup")).ok())
+        .map(|roll| status_kib(&roll, "Pss:"))
+        .sum()
+}
+
+/// Run time and context switches between two samples of one process; fails if its thread set changed,
+/// since `schedstat` only covers threads alive at sample time.
+fn delta(a: &ProcSample, b: &ProcSample) -> BenchResult<(u64, u64)> {
+    if a.tids != b.tids {
+        return Err(format!(
+            "router thread set changed: {:?} -> {:?}",
+            a.tids, b.tids
+        ));
+    }
+    let cpu = b
+        .cpu_ns
+        .checked_sub(a.cpu_ns)
+        .ok_or("cpu time went backwards")?;
+    let ctx = b
+        .ctx_switches
+        .checked_sub(a.ctx_switches)
+        .ok_or("context switches went backwards")?;
+    Ok((cpu, ctx))
 }
 
 fn sample_tree(root: u32) -> ProcSample {
@@ -587,6 +621,8 @@ struct WakeCost {
     first_byte_ms: Vec<f64>,
     exit_ms: Vec<f64>,
     cpu_ms_per_wake: f64,
+    pss_kib_s: Vec<f64>,
+    pss_samples: Vec<f64>,
     peak_rss_kib: u64,
     peak_pss_kib: u64,
     peak_procs: u64,
@@ -609,7 +645,33 @@ fn measure_wake(
         run.wait_success()?;
         exit_ms.push(t0.elapsed().as_secs_f64() * 1e3);
     }
-    let cpu_ms_per_wake = (reaped_children_cpu_ns()? - cpu0) as f64 / 1e6 / WAKES as f64;
+    let cpu = reaped_children_cpu_ns()?
+        .checked_sub(cpu0)
+        .ok_or("reaped child cpu went backwards")?;
+    let cpu_ms_per_wake = cpu as f64 / 1e6 / WAKES as f64;
+
+    let mut pss_kib_s = Vec::with_capacity(MEM_WAKES);
+    let mut pss_samples = Vec::with_capacity(MEM_WAKES);
+    for _ in 0..MEM_WAKES {
+        let (mut run, t0) = WardenRun::spawn(warden, platform, exit_guest)?;
+        let pid = run.child.id();
+        let (mut area, mut last_t, mut last_pss, mut n) = (0.0, 0.0, 0.0, 0u32);
+        loop {
+            let done = !matches!(run.child.try_wait(), Ok(None));
+            let pss = if done { 0.0 } else { tree_pss_kib(pid) as f64 };
+            let t = t0.elapsed().as_secs_f64();
+            area += (pss + last_pss) / 2.0 * (t - last_t);
+            (last_t, last_pss) = (t, pss);
+            if done {
+                break;
+            }
+            n += 1;
+            thread::sleep(MEM_SAMPLE_EVERY);
+        }
+        run.wait_success()?;
+        pss_kib_s.push(area);
+        pss_samples.push(f64::from(n));
+    }
 
     let (mut peak_rss_kib, mut peak_pss_kib, mut peak_procs, mut peak_threads) = (0, 0, 0, 0);
     for _ in 0..HOLD_WAKES {
@@ -630,6 +692,8 @@ fn measure_wake(
         first_byte_ms,
         exit_ms,
         cpu_ms_per_wake,
+        pss_kib_s,
+        pss_samples,
         peak_rss_kib,
         peak_pss_kib,
         peak_procs,
@@ -647,13 +711,14 @@ struct IdleCost {
     end: ProcSample,
 }
 
-fn idle_cost(a: ProcSample, b: ProcSample, secs: f64) -> IdleCost {
+fn idle_cost(a: &ProcSample, b: ProcSample, secs: f64) -> BenchResult<IdleCost> {
     let per_min = 60.0 / secs;
-    IdleCost {
-        cpu_us_per_min: (b.cpu_ns - a.cpu_ns) as f64 / 1e3 * per_min,
-        ctx_per_min: (b.ctx_switches - a.ctx_switches) as f64 * per_min,
+    let (cpu, ctx) = delta(a, &b)?;
+    Ok(IdleCost {
+        cpu_us_per_min: cpu as f64 / 1e3 * per_min,
+        ctx_per_min: ctx as f64 * per_min,
         end: b,
-    }
+    })
 }
 
 struct Trial {
@@ -701,18 +766,18 @@ fn run_trial(
                 refuse_on_new_conn(addr, tls, client_cfg).await?;
             }
             let mut new_conn_us = Vec::with_capacity(NEW_CONNS);
-            let c0 = sample_pid(rpid).cpu_ns;
+            let c0 = sample_pid(rpid);
             for _ in 0..NEW_CONNS {
                 new_conn_us.push(refuse_on_new_conn(addr, tls, client_cfg).await?);
             }
-            let new_cpu = (sample_pid(rpid).cpu_ns - c0) as f64 / 1e3 / NEW_CONNS as f64;
+            let new_cpu = delta(&c0, &sample_pid(rpid))?.0 as f64 / 1e3 / NEW_CONNS as f64;
 
             let (mut sender, handle) = connect_h2(addr, tls, client_cfg).await?;
             for _ in 0..WARMUP_CONNS {
                 request(&mut sender, None).await?;
             }
             let mut warm_us = Vec::with_capacity(WARM_REQS);
-            let c0 = sample_pid(rpid).cpu_ns;
+            let c0 = sample_pid(rpid);
             for _ in 0..WARM_REQS {
                 let t0 = Instant::now();
                 let status = request(&mut sender, None).await?;
@@ -721,7 +786,7 @@ fn run_trial(
                     return Err(format!("expected 401 on warm connection, got {status}"));
                 }
             }
-            let warm_cpu = (sample_pid(rpid).cpu_ns - c0) as f64 / 1e3 / WARM_REQS as f64;
+            let warm_cpu = delta(&c0, &sample_pid(rpid))?.0 as f64 / 1e3 / WARM_REQS as f64;
             drop(sender);
             handle.abort();
             Ok::<_, String>((new_conn_us, new_cpu, warm_us, warm_cpu))
@@ -743,8 +808,8 @@ fn run_trial(
         sample_pid(rpid),
         t0.elapsed().as_secs_f64(),
     );
-    let idle_empty = idle_cost(e0, e1, secs);
-    let idle_router = idle_cost(r0, r1, secs);
+    let idle_empty = idle_cost(&e0, e1, secs)?;
+    let idle_router = idle_cost(&r0, r1, secs)?;
 
     let control_status = rt.block_on(async {
         let (mut sender, handle) = connect_h2(addr, tls, client_cfg).await?;
@@ -845,12 +910,15 @@ fn print_trial(i: usize, t: &Trial, idle_secs: u64) {
     for (platform, cost) in &t.wakes {
         match cost {
             Ok(w) => println!(
-                "refused wake, rvisor-warden --run ({platform}, N={WAKES}): first_guest_byte p50={:.2} ms p99={:.2} ms | exit p50={:.2} ms p99={:.2} ms | cpu={:.2} ms/wake | peak (N={HOLD_WAKES} held) rss={} KiB pss={} KiB procs={} threads={}",
+                "refused wake, rvisor-warden --run ({platform}, N={WAKES}): first_guest_byte p50={:.2} ms p99={:.2} ms | exit p50={:.2} ms p99={:.2} ms | cpu={:.2} ms/wake | pss x time spawn->reap (N={MEM_WAKES}) p50={:.2} KiB*s p99={:.2} KiB*s samples p50={} | peak (N={HOLD_WAKES} held) rss={} KiB pss={} KiB procs={} threads={}",
                 pct(&w.first_byte_ms, 50.0),
                 pct(&w.first_byte_ms, 99.0),
                 pct(&w.exit_ms, 50.0),
                 pct(&w.exit_ms, 99.0),
                 w.cpu_ms_per_wake,
+                pct(&w.pss_kib_s, 50.0),
+                pct(&w.pss_kib_s, 99.0),
+                pct(&w.pss_samples, 50.0),
                 w.peak_rss_kib,
                 w.peak_pss_kib,
                 w.peak_procs,
@@ -974,15 +1042,18 @@ fn print_summary(trials: &[Trial]) {
                 / (w.cpu_ms_per_wake * 1e3 - t.new_conn_router_cpu_us))
         );
         println!(
-            "break-even {platform} memory (refused conns/min) = router pss x 60 s / (wake peak pss x exit p50): {}",
-            wcol(&|t, w| t.idle_router.end.pss_kib as f64 * 60.0
-                / (w.peak_pss_kib as f64 * pct(&w.exit_ms, 50.0) / 1e3))
+            "wake {platform:<8} pss x time p50 (KiB*s):    {}",
+            wcol(&|_, w| pct(&w.pss_kib_s, 50.0))
+        );
+        println!(
+            "break-even {platform} memory (refused conns/min) = router pss x 60 s / wake pss x time p50: {}",
+            wcol(&|t, w| t.idle_router.end.pss_kib as f64 * 60.0 / pct(&w.pss_kib_s, 50.0))
         );
         println!(
             "break-even {platform} memory, router pss minus empty pss: {}",
             wcol(
                 &|t, w| (t.idle_router.end.pss_kib as f64 - t.idle_empty.end.pss_kib as f64) * 60.0
-                    / (w.peak_pss_kib as f64 * pct(&w.exit_ms, 50.0) / 1e3)
+                    / pct(&w.pss_kib_s, 50.0)
             )
         );
     }
