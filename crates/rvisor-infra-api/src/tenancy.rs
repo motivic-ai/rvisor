@@ -590,6 +590,11 @@ impl QuotaReservation {
         Self { inner: None }
     }
 
+    /// The create behind this reservation passed the rate limit and the quota.
+    pub fn is_charged(&self) -> bool {
+        self.inner.is_some()
+    }
+
     /// Commit the reservation after the shard log accepted the request.
     ///
     /// If `deduplicated` is `true`, no new live charge is recorded so idempotent retries
@@ -1213,6 +1218,34 @@ impl TenantRegistry {
             ReserveAttempt::IdempotentHit => Ok(QuotaReservation::noop()),
             ReserveAttempt::Exceeded(denial) => Err(denial),
         }
+    }
+
+    /// The job a committed create with this request id made, while the registry remembers it.
+    pub fn known_request_job(
+        &self,
+        shard_id: ShardId,
+        tenant_id: TenantId,
+        request_id: RequestId,
+        now_unix_ms: u64,
+    ) -> Option<JobId> {
+        let guard = self.accounting.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .known_requests
+            .get(&(shard_id, tenant_id, request_id))
+            .filter(|e| e.deadline_unix_ms >= now_unix_ms && !e.job_id.is_zero())
+            .map(|e| e.job_id)
+    }
+
+    /// Take one create token from a registered tenant's rate limits (a no-op for others).
+    pub fn charge_create_rate(
+        &self,
+        tenant_id: TenantId,
+        tier: JobTier,
+    ) -> Result<(), QuotaDenial> {
+        let Some(tenant) = self.get_tenant(tenant_id) else {
+            return Ok(());
+        };
+        self.check_rate_limits(&tenant, tier, tenant.quota_for_tier(tier))
     }
 
     fn check_rate_limits(

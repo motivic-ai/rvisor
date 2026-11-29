@@ -143,6 +143,7 @@ jobs:
           cargo build --bin rvisor --bin rvisor-infra-scheduler --bin rvisor-infra-api --bin rvisor-infra-data --bin rvisor-worker --bin rvisor-warden
           timeout 120 target/debug/rvisor local smoke --mode real --worker real --bin-dir target/debug
           RVISOR_REQUIRE_REAL_WORKER=1 timeout 300 cargo test -p rvisor --test local_real_worker -- --nocapture
+          RVISOR_REQUIRE_REAL_WORKER=1 timeout 300 cargo test -p rvisor-infra-api --test create_inline_spec_real_worker -- --nocapture
           PYTHONDONTWRITEBYTECODE=1 timeout 300 python3 e2e/run_e2e.py --local-stack --local-mode real --worker real --tier g1
 
       - name: Run Gate G1 Package I1 end-to-end suite (Linux live warden)

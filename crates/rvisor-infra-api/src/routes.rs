@@ -906,8 +906,10 @@ fn handle_create_sandbox(
         }
     }
 
-    let composed = if parsed.inline_given {
-        let Some(specs) = &state.spec_store else {
+    let specs = match (parsed.inline_given, &state.spec_store) {
+        (false, _) => None,
+        (true, Some(specs)) => Some(specs),
+        (true, None) => {
             return HttpResponse::error(
                 wants_json,
                 501,
@@ -915,34 +917,7 @@ fn handle_create_sandbox(
                 "inline_spec_unavailable",
                 "this API has no blob store (`--blob-dir`): create with `spec_digest`",
             );
-        };
-        match specs.compose(std::mem::take(&mut parsed.inline)) {
-            Ok(spec) => {
-                parsed.spec_digest = spec.id.digest;
-                Some((specs, spec))
-            }
-            Err(ComposeError::Invalid(msg)) => {
-                return HttpResponse::error(
-                    wants_json,
-                    400,
-                    "Bad Request",
-                    "invalid_request",
-                    &msg,
-                );
-            }
-            Err(ComposeError::UnknownImage) => {
-                return HttpResponse::error(
-                    wants_json,
-                    400,
-                    "Bad Request",
-                    "unknown_image",
-                    "`image` is not an image alias or the 66-hex id of a stored blob",
-                );
-            }
-            Err(ComposeError::Store(err)) => return spec_store_unavailable(&err, wants_json),
         }
-    } else {
-        None
     };
 
     let now_ms = now_unix_ms();
@@ -999,10 +974,42 @@ fn handle_create_sandbox(
         Err(denial) => return quota_denial_response(&denial, wants_json),
     };
 
-    if let Some((specs, spec)) = &composed
-        && let Err(err) = specs.put(spec)
-    {
-        return spec_store_unavailable(&err, wants_json);
+    if let Some(specs) = specs {
+        let raw_id_allowed = !matches!(auth, AuthIdentity::Tenant(_));
+        let spec = match specs.compose(std::mem::take(&mut parsed.inline), raw_id_allowed) {
+            Ok(spec) => spec,
+            Err(err) => return compose_error_response(err, wants_json),
+        };
+        parsed.spec_digest = spec.id.digest;
+        job_req.spec_digest = spec.id.digest;
+        match state.tenants.known_request_job(
+            target_shard,
+            effective_tenant_id,
+            log_request_id,
+            now_ms,
+        ) {
+            Some(job) => {
+                let recorded = match state.backend.query_job(job) {
+                    Ok(st) => st.create_request.map(|r| r.spec_digest),
+                    Err(err) => return backend_unavailable_response(&err, wants_json),
+                };
+                if recorded.is_some_and(|d| names_other_spec(d, parsed.spec_digest)) {
+                    return request_id_conflict(wants_json);
+                }
+            }
+            None => {
+                if !reservation.is_charged()
+                    && let Err(denial) = state
+                        .tenants
+                        .charge_create_rate(effective_tenant_id, parsed.tier)
+                {
+                    return quota_denial_response(&denial, wants_json);
+                }
+                if let Err(err) = specs.put(&spec) {
+                    return spec_store_unavailable(&err, wants_json);
+                }
+            }
+        }
     }
 
     let (outcome, verified_dedup_status) =
@@ -1027,18 +1034,12 @@ fn handle_create_sandbox(
                     let other_tenant = matches!(auth, AuthIdentity::Tenant(auth_tid)
                         if !queried.found
                             || queried.create_request.is_none_or(|r| r.tenant_id != auth_tid));
-                    // The record this request id wrote names something else to run.
                     let other_spec = queried.create_request.is_some_and(|r| {
-                        r.request_id == log_request_id && r.spec_digest != parsed.spec_digest
+                        r.request_id == log_request_id
+                            && names_other_spec(r.spec_digest, parsed.spec_digest)
                     });
                     if other_tenant || other_spec {
-                        return HttpResponse::error(
-                            wants_json,
-                            409,
-                            "Conflict",
-                            "request_id_conflict",
-                            "request_id conflicts with an existing sandbox",
-                        );
+                        return request_id_conflict(wants_json);
                     }
                     Some(queried)
                 } else {
@@ -1134,6 +1135,37 @@ fn handle_create_sandbox(
     };
 
     format_sandbox_response(&view, status_code, reason, wants_json, false)
+}
+
+/// Both a recorded create and its retry name a spec, and not the same one.
+fn names_other_spec(recorded: Digest, requested: Digest) -> bool {
+    recorded != [0u8; 32] && requested != [0u8; 32] && recorded != requested
+}
+
+fn request_id_conflict(wants_json: bool) -> HttpResponse {
+    HttpResponse::error(
+        wants_json,
+        409,
+        "Conflict",
+        "request_id_conflict",
+        "request_id conflicts with an existing sandbox",
+    )
+}
+
+fn compose_error_response(err: ComposeError, wants_json: bool) -> HttpResponse {
+    match err {
+        ComposeError::Invalid(msg) => {
+            HttpResponse::error(wants_json, 400, "Bad Request", "invalid_request", &msg)
+        }
+        ComposeError::UnknownImage => HttpResponse::error(
+            wants_json,
+            400,
+            "Bad Request",
+            "unknown_image",
+            "`image` is not an image alias or the 66-hex id of a stored blob",
+        ),
+        ComposeError::Store(err) => spec_store_unavailable(&err, wants_json),
+    }
 }
 
 fn spec_store_unavailable(err: &rvisor_blob::BlobError, wants_json: bool) -> HttpResponse {

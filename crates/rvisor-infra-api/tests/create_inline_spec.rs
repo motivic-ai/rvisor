@@ -14,9 +14,13 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use rvisor_blob::{
-    BlobClass, BlobId, BlobStore, BlobTag, ColdBootSpec, HashAlgorithm, LocalDirStore,
+    BlobClass, BlobError, BlobId, BlobMeta, BlobStore, BlobTag, ColdBootSpec, HashAlgorithm,
+    LocalDirStore,
 };
-use rvisor_infra_api::{ApiBackend, ApiConfig, ApiServer, MAX_INLINE_SPEC_BYTES, SpecStore};
+use rvisor_infra_api::{
+    ApiBackend, ApiConfig, ApiServer, MAX_INLINE_SPEC_BYTES, SpecStore, TenantQuotaMode,
+    TenantRecord, TenantRegistry, TierQuota,
+};
 use rvisor_infra_log::{ShardLog, SharedShardLog};
 use rvisor_protocol::{JobId, LeaderTerm};
 
@@ -169,6 +173,15 @@ impl Stack {
     }
 
     fn start_with_key(with_store: bool, admin_key: Option<&str>) -> Self {
+        Self::build(with_store, admin_key, None, None)
+    }
+
+    fn build(
+        with_store: bool,
+        admin_key: Option<&str>,
+        tenants: Option<TenantRegistry>,
+        spec_backend: Option<Arc<dyn BlobStore>>,
+    ) -> Self {
         let dir = TempDir::new("rvisor-api-inline-spec");
         let store = Arc::new(LocalDirStore::open(dir.0.join("blobs")).expect("open blob dir"));
         let (image, _) = store.put_data(b"\x7fELF not really").expect("put image");
@@ -181,8 +194,12 @@ impl Stack {
             ApiBackend::EmbeddedLog(log.clone()),
         )
         .with_api_key(admin_key.map(str::to_owned));
+        if let Some(tenants) = tenants {
+            cfg = cfg.with_tenants(tenants);
+        }
         if with_store {
-            let specs = SpecStore::new(store.clone())
+            let backend = spec_backend.unwrap_or_else(|| store.clone());
+            let specs = SpecStore::new(backend)
                 .with_image_alias("ubuntu", image)
                 .unwrap()
                 .with_image_alias("gone", missing)
@@ -472,6 +489,202 @@ fn inline_fields_never_make_a_bare_job() {
     assert_eq!(r.status, 400, "{}", r.body);
     assert!(r.body.contains("spec_digest"), "{}", r.body);
     assert!(open.log.list_jobs().is_empty() && keyed.log.list_jobs().is_empty());
+}
+
+const TENANT: u64 = 7;
+
+fn tenant_registry(quota: TierQuota) -> (TenantRegistry, String) {
+    let tenants = TenantRegistry::new();
+    let mut record = TenantRecord::new(TENANT, "inline", TenantQuotaMode::HomeShard);
+    record.on_demand = quota;
+    tenants.create_tenant(record).unwrap();
+    let key = tenants
+        .issue_api_key(TENANT, "inline")
+        .unwrap()
+        .plaintext_key;
+    (tenants, key)
+}
+
+fn index_blobs(store: &LocalDirStore) -> usize {
+    store.list(Some(BlobClass::Index)).unwrap().len()
+}
+
+#[test]
+fn a_known_request_id_cannot_write_specs_past_the_rate_limit() {
+    let (tenants, key) = tenant_registry(TierQuota::new(100, 1, 1 << 20).with_burst(1));
+    let stack = Stack::build(true, Some("admin-key"), Some(tenants), None);
+    let rid = "0123456789abcdef0123456789abcdef";
+    let first = post_as(
+        stack.addr(),
+        &key,
+        &format!(r#"{{"request_id":"{rid}","image":"ubuntu","argv":["/bin/sh"]}}"#),
+    );
+    assert_eq!(first.status, 201, "{}", first.body);
+    assert_eq!(index_blobs(&stack.store), 1);
+
+    let fresh = post_as(
+        stack.addr(),
+        &key,
+        r#"{"request_id":"ffffffffffffffffffffffffffffffff","image":"ubuntu","argv":["/bin/ls"]}"#,
+    );
+    assert_eq!(fresh.status, 429, "{}", fresh.body);
+    assert_eq!(
+        index_blobs(&stack.store),
+        1,
+        "a rate-limited create wrote a spec"
+    );
+
+    let filler = "x".repeat(60 * 1024);
+    for i in 0..40 {
+        let r = post_as(
+            stack.addr(),
+            &key,
+            &format!(
+                r#"{{"request_id":"{rid}","image":"ubuntu","argv":["/bin/sh","{i}{filler}"]}}"#
+            ),
+        );
+        assert_eq!(r.status, 409, "{}", r.body);
+        assert_eq!(r.error(), Some("request_id_conflict"));
+    }
+    let same = post_as(
+        stack.addr(),
+        &key,
+        &format!(r#"{{"request_id":"{rid}","image":"ubuntu","argv":["/bin/sh"]}}"#),
+    );
+    assert_eq!(same.status, 200, "{}", same.body);
+    assert_eq!(index_blobs(&stack.store), 1, "a 409 wrote a spec");
+
+    assert_eq!(stack.log.list_jobs().len(), 1);
+}
+
+#[test]
+fn a_tenant_names_images_by_alias_and_the_admin_by_raw_id() {
+    let (tenants, key) = tenant_registry(TierQuota::unlimited());
+    let stack = Stack::build(true, Some("admin-key"), Some(tenants), None);
+    let raw = format!(r#"{{"image":"{}","argv":[]}}"#, stack.image_hex());
+
+    let tenant_raw = post_as(stack.addr(), &key, &raw);
+    assert_eq!(tenant_raw.status, 400, "{}", tenant_raw.body);
+    assert_eq!(tenant_raw.error(), Some("invalid_request"));
+    let (missing, _) = rvisor_blob::MemoryStore::new()
+        .put_data(b"never stored here")
+        .unwrap();
+    let tenant_missing_raw = post_as(
+        stack.addr(),
+        &key,
+        &format!(r#"{{"image":"{}","argv":[]}}"#, hex(&missing.to_bytes())),
+    );
+    assert_eq!(
+        (tenant_missing_raw.status, &tenant_missing_raw.body),
+        (tenant_raw.status, &tenant_raw.body),
+        "a tenant learns nothing about a raw id"
+    );
+    let tenant_alias = post_as(stack.addr(), &key, r#"{"image":"ubuntu","argv":[]}"#);
+    assert_eq!(tenant_alias.status, 201, "{}", tenant_alias.body);
+
+    let admin_raw = post_as(stack.addr(), "admin-key", &raw);
+    assert_eq!(admin_raw.status, 201, "{}", admin_raw.body);
+    let answers: Vec<(u16, String)> = [
+        r#"{"image":"debian","argv":[]}"#.to_owned(),
+        r#"{"image":"gone","argv":[]}"#.to_owned(),
+        format!(r#"{{"image":"{}","argv":[]}}"#, hex(&missing.to_bytes())),
+    ]
+    .iter()
+    .map(|b| {
+        let r = post_as(stack.addr(), "admin-key", b);
+        (r.status, r.body)
+    })
+    .collect();
+    assert_eq!(answers[0].0, 400);
+    assert!(answers.iter().all(|a| a == &answers[0]), "{answers:?}");
+    let tenant_unknown = post_as(stack.addr(), &key, r#"{"image":"debian","argv":[]}"#);
+    assert_eq!((tenant_unknown.status, tenant_unknown.body), answers[0]);
+    assert_eq!(stack.log.list_jobs().len(), 2);
+}
+
+/// Reads from a real store, refuses every write.
+struct ReadOnlyStore(Arc<LocalDirStore>);
+
+impl BlobStore for ReadOnlyStore {
+    fn put(&self, _: &BlobId, _: &[u8]) -> Result<BlobMeta, BlobError> {
+        Err(BlobError::Io(std::io::Error::other("disk full")))
+    }
+    fn get(&self, id: &BlobId) -> Result<Vec<u8>, BlobError> {
+        self.0.get(id)
+    }
+    fn get_range(&self, id: &BlobId, offset: u64, len: usize) -> Result<Vec<u8>, BlobError> {
+        self.0.get_range(id, offset, len)
+    }
+    fn head(&self, id: &BlobId) -> Result<Option<BlobMeta>, BlobError> {
+        self.0.head(id)
+    }
+    fn delete(&self, id: &BlobId, expected_version: Option<&str>) -> Result<bool, BlobError> {
+        self.0.delete(id, expected_version)
+    }
+    fn list(&self, class: Option<BlobClass>) -> Result<Vec<(BlobId, BlobMeta)>, BlobError> {
+        self.0.list(class)
+    }
+}
+
+#[test]
+fn a_store_failure_is_a_503_and_releases_the_quota() {
+    let (tenants, key) = tenant_registry(TierQuota::new(1, 100, 1 << 20));
+    let dir = TempDir::new("rvisor-api-inline-ro");
+    let real = Arc::new(LocalDirStore::open(&dir.0).unwrap());
+    let stack = Stack::build(
+        true,
+        Some("admin-key"),
+        Some(tenants),
+        Some(Arc::new(ReadOnlyStore(real.clone()))),
+    );
+    real.put_data(b"\x7fELF not really").unwrap();
+
+    let r = post_as(
+        stack.addr(),
+        &key,
+        r#"{"image":"ubuntu","argv":["/bin/sh"]}"#,
+    );
+    assert_eq!(r.status, 503, "{}", r.body);
+    assert_eq!(r.error(), Some("spec_store_unavailable"));
+    assert!(stack.log.list_jobs().is_empty());
+
+    let next = post_as(
+        stack.addr(),
+        &key,
+        &format!(r#"{{"spec_digest":"{}"}}"#, "ab".repeat(32)),
+    );
+    assert_eq!(
+        next.status, 201,
+        "the 503 kept its quota slot: {}",
+        next.body
+    );
+}
+
+#[test]
+fn a_torn_spec_file_is_rewritten() {
+    let stack = Stack::start(true);
+    let body = r#"{"image":"ubuntu","argv":["/bin/bash"],"tty":true}"#;
+    let first = post(stack.addr(), body);
+    assert_eq!(first.status, 201, "{}", first.body);
+    let id = spec_id(first.field("spec_digest").unwrap());
+    let good = stack.store.get(&id).unwrap();
+    stack.store.put(&id, &good[..good.len() / 2]).unwrap();
+
+    let again = post(stack.addr(), body);
+    assert_eq!(again.status, 201, "{}", again.body);
+    assert_eq!(stack.store.get(&id).unwrap(), good);
+}
+
+#[test]
+fn env_entry_count_is_bounded() {
+    let stack = Stack::start(true);
+    let env: Vec<String> = (0..=256).map(|i| format!("\"K{i}\":\"v\"")).collect();
+    let r = post(
+        stack.addr(),
+        &format!(r#"{{"image":"ubuntu","env":{{{}}}}}"#, env.join(",")),
+    );
+    assert_eq!(r.status, 400, "{}", r.body);
+    assert!(r.body.contains("`env` has 257 entries"), "{}", r.body);
 }
 
 fn wait_for_addr_file(path: &Path) -> SocketAddr {

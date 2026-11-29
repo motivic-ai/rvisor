@@ -155,7 +155,13 @@ pub(crate) struct ComposedSpec {
 }
 
 impl SpecStore {
-    pub(crate) fn compose(&self, inline: InlineSpec) -> Result<ComposedSpec, ComposeError> {
+    /// `raw_id_allowed` is false for a tenant key: until images have owners, a tenant names
+    /// an image only through an alias.
+    pub(crate) fn compose(
+        &self,
+        inline: InlineSpec,
+        raw_id_allowed: bool,
+    ) -> Result<ComposedSpec, ComposeError> {
         let total: usize = inline.argv.iter().chain(&inline.env).map(String::len).sum();
         if total > MAX_INLINE_SPEC_BYTES {
             return Err(ComposeError::Invalid(format!(
@@ -165,7 +171,11 @@ impl SpecStore {
         let name = inline.image.ok_or_else(|| {
             ComposeError::Invalid("`image` is required with `argv`, `env` or `tty`".into())
         })?;
-        let image = if looks_like_id(&name) {
+        let image = if looks_like_id(&name) && !raw_id_allowed {
+            return Err(ComposeError::Invalid(
+                "a tenant key names `image` by alias; a raw blob id needs the admin key".into(),
+            ));
+        } else if looks_like_id(&name) {
             parse_blob_id_hex(&name).ok_or_else(|| {
                 ComposeError::Invalid(
                     "`image` must be a 66-hex blob id (tag byte + digest, the `image_id` rvisor-image prints) or an image alias"
@@ -197,10 +207,13 @@ impl SpecStore {
         })
     }
 
+    /// Write the spec unless the store already holds exactly these bytes (a file torn by a
+    /// host crash is rewritten).
     pub(crate) fn put(&self, spec: &ComposedSpec) -> Result<(), BlobError> {
-        if self.store.head(&spec.id)?.is_none() {
-            self.store.put(&spec.id, &spec.bytes)?;
+        match self.store.get(&spec.id) {
+            Ok(stored) if stored == spec.bytes => Ok(()),
+            Ok(_) | Err(BlobError::NotFound(_)) => self.store.put(&spec.id, &spec.bytes).map(drop),
+            Err(err) => Err(err),
         }
-        Ok(())
     }
 }
