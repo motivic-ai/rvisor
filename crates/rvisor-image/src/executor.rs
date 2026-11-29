@@ -950,10 +950,8 @@ impl<'a, S: BlobStore + ?Sized> ImageBuildExecutor<'a, S> {
             overlay.mkdir(&copy_plan.abs_dest, dir_meta)?;
         }
 
-        // Source paths already copied, per hardlinked inode, so later names link to them.
-        let mut linked: HashMap<ImageInodeId, &str> = HashMap::new();
         for (dest_path, entry) in &copy_plan.entries {
-            let ino = match entry {
+            let (ino, named, link_to) = match entry {
                 ResolvedCopyEntry::RemoteUrl { url, .. } => {
                     return Err(ImageError::BuildPlan(format!(
                         "remote URL ADD source {url:?} is not supported by offline ImageBuildExecutor"
@@ -965,12 +963,16 @@ impl<'a, S: BlobStore + ?Sized> ImageBuildExecutor<'a, S> {
                     overlay.write_file_with_meta(dest_path, meta, bytes.clone())?;
                     continue;
                 }
-                ResolvedCopyEntry::Inode(ino) | ResolvedCopyEntry::SourceFile(ino) => *ino,
+                ResolvedCopyEntry::Source {
+                    ino,
+                    named,
+                    link_to,
+                } => (*ino, *named, link_to),
             };
             let src_reader = source_reader.expect("source entry has a reader");
             let inode = src_reader.getattr(ino)?;
             if unpack
-                && matches!(entry, ResolvedCopyEntry::SourceFile(_))
+                && named
                 && inode.kind.is_regular()
                 && let Some(kind) =
                     sniff_archive(&src_reader.read_file_range(active_store, ino, 0, 64 * 1024)?)
@@ -979,12 +981,9 @@ impl<'a, S: BlobStore + ?Sized> ImageBuildExecutor<'a, S> {
                     "ADD cannot unpack the local {kind} archive for {dest_path:?} yet; add --unpack=false to copy it as a file"
                 )));
             }
-            if inode.kind.is_regular() && inode.nlink > 1 {
-                if let Some(first) = linked.get(&ino) {
-                    overlay.link(dest_path, first)?;
-                    continue;
-                }
-                linked.insert(ino, dest_path);
+            if let Some(first) = link_to {
+                overlay.link(dest_path, first)?;
+                continue;
             }
             copy_inode(
                 &mut overlay,

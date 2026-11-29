@@ -2212,35 +2212,31 @@ fn r2_committed_image_extent_beyond_resident_blob_rejected() {
 // Review regressions, round 3 (PR #232)
 // ---------------------------------------------------------------------------
 
-fn time_patch_calls(n: u64) -> std::time::Duration {
+/// How the commit time grows with the number of calls is timed by
+/// `bench_many_patch_calls_scale_linearly` in `overlay_executor_bench.rs`.
+#[test]
+fn r3_p1_many_patch_calls_commit_exactly_the_patched_bytes() {
+    let n = 16_000u64;
     let mem = MemoryStore::new();
     let mut ov = ImageOverlay::new();
-    let size = n * 8192;
     for i in 0..n {
         let patch = OverlayExtentPatch::bytes(i * 8192, vec![(i % 251) as u8; 4096]);
-        ov.patch_file_extents("/f", size, vec![patch]).unwrap();
+        ov.patch_file_extents("/f", n * 8192, vec![patch]).unwrap();
     }
-    let start = std::time::Instant::now();
-    let r = commit(&mem, None, &ov);
-    let elapsed = start.elapsed();
+    let committed = apply_overlay_to_image(&mem, None, &ov, &IngestOptions::default()).unwrap();
+    assert_eq!(committed.data_bytes_written, n * 4096);
+    let r = committed.reader;
     let ino = r.resolve_path("/f").unwrap().unwrap();
-    assert_eq!(r.getattr(ino).unwrap().size, size);
-    elapsed
-}
-
-#[test]
-fn r3_p1_many_patch_calls_scale_linearly() {
-    let small = time_patch_calls(4_000);
-    let large = time_patch_calls(16_000);
-    // 4x the calls: linear is ~4x, the old quadratic replay was ~16x. Loose for a shared host.
-    assert!(
-        large < small * 10 + std::time::Duration::from_millis(500),
-        "4k calls {small:?}, 16k calls {large:?}"
-    );
-    assert!(
-        large < std::time::Duration::from_secs(10),
-        "16k calls {large:?}"
-    );
+    assert_eq!(r.getattr(ino).unwrap().size, n * 8192);
+    for i in [0, 1, 250, 251, n / 2, n - 1] {
+        let mut want = vec![(i % 251) as u8; 4096];
+        want.resize(8192, 0);
+        assert_eq!(
+            r.read_file_range(&mem, ino, i * 8192, 8192).unwrap(),
+            want,
+            "call {i}"
+        );
+    }
 }
 
 #[test]
@@ -2316,4 +2312,515 @@ fn r3_p3_copy_preserves_hardlinks() {
         r.resolve_path("/x/b").unwrap()
     );
     assert_eq!(attr(&r, "/x/a").nlink, 2);
+}
+
+// ---------------------------------------------------------------------------
+// Review regressions, round 4 (PR #232)
+// ---------------------------------------------------------------------------
+
+/// Everything a guest could observe in `reader`: config, and per path the kind, metadata,
+/// content and which earlier path shares its inode.
+fn logical_dump(reader: &ImageReader, store: &MemoryStore) -> String {
+    use std::fmt::Write as _;
+    let mut out = format!("{:?}\n", reader.config());
+    let mut first_path = BTreeMap::new();
+    let mut stack = vec![(reader.root_inode(), "/".to_owned())];
+    while let Some((ino, path)) = stack.pop() {
+        let i = reader.getattr(ino).unwrap();
+        let body = match i.kind {
+            InodeKind::Regular => {
+                let bytes = reader.read_file(store, ino).unwrap();
+                format!("{} bytes {:?}", bytes.len(), rvisor_blob::hash_data(&bytes))
+            }
+            InodeKind::Symlink => format!("-> {:?}", reader.readlink(ino).unwrap()),
+            _ => String::new(),
+        };
+        let inode_of = first_path.entry(ino).or_insert_with(|| path.clone());
+        writeln!(
+            out,
+            "{path} {:?} {:o} {}:{} mtime={}.{} nlink={} rdev={}:{} inode={inode_of} {body}",
+            i.kind,
+            i.mode,
+            i.uid,
+            i.gid,
+            i.mtime_sec,
+            i.mtime_nsec,
+            i.nlink,
+            i.rdev_major,
+            i.rdev_minor
+        )
+        .unwrap();
+        if i.kind.is_dir() {
+            let mut children: Vec<_> = reader
+                .readdir(ino)
+                .unwrap()
+                .iter()
+                .map(|e| (String::from_utf8_lossy(e.name).into_owned(), e.inode))
+                .collect();
+            children.sort();
+            for (name, child) in children.into_iter().rev() {
+                stack.push((child, format!("{}/{name}", path.trim_end_matches('/'))));
+            }
+        }
+    }
+    out
+}
+
+/// Writes everything a `RUN` step is told into `/run.log`, so each input shows in the image.
+struct EchoRunner;
+
+impl StepRunner for EchoRunner {
+    fn run_step(&self, ctx: &RunStepContext<'_>) -> Result<RunStepOutput, ImageError> {
+        let log = format!(
+            "{:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?}",
+            ctx.command,
+            ctx.workdir,
+            ctx.user,
+            ctx.shell,
+            ctx.env,
+            ctx.heredocs,
+            ctx.mounts,
+            ctx.network,
+            ctx.security
+        );
+        let mut ov = ImageOverlay::new();
+        ov.write_file("/run.log", log.into_bytes())?;
+        Ok(RunStepOutput::Overlay(ov))
+    }
+}
+
+struct CacheCase {
+    name: String,
+    dockerfile: String,
+    ctx: ImageOverlay,
+    build_arg: Option<(&'static str, &'static str)>,
+    base: Option<BlobId>,
+}
+
+/// Contexts that differ from each other in one property of `/d/b` (or of a third name `/d/c`).
+fn cache_case_contexts() -> Vec<(&'static str, ImageOverlay)> {
+    let file = OverlayNodeMeta::default_file();
+    let dir = OverlayNodeMeta::default_dir();
+    let with_meta = |meta: OverlayNodeMeta| {
+        move |ov: &mut ImageOverlay| {
+            ov.write_file_with_meta("/d/b", meta, b"same".to_vec())
+                .unwrap();
+        }
+    };
+    let builders: Vec<(&'static str, Box<dyn Fn(&mut ImageOverlay)>)> = vec![
+        ("separate", Box::new(with_meta(file))),
+        (
+            "linked",
+            Box::new(|ov| {
+                ov.link("/d/b", "/d/a").unwrap();
+            }),
+        ),
+        (
+            "content",
+            Box::new(|ov| {
+                ov.write_file("/d/b", b"diff").unwrap();
+            }),
+        ),
+        (
+            "longer",
+            Box::new(|ov| {
+                ov.write_file("/d/b", b"same-but-longer").unwrap();
+            }),
+        ),
+        (
+            "mode",
+            Box::new(with_meta(OverlayNodeMeta {
+                mode: 0o755,
+                ..file
+            })),
+        ),
+        ("uid", Box::new(with_meta(OverlayNodeMeta { uid: 7, ..file }))),
+        ("gid", Box::new(with_meta(OverlayNodeMeta { gid: 7, ..file }))),
+        (
+            "mtime-sec",
+            Box::new(with_meta(OverlayNodeMeta {
+                mtime_sec: 7,
+                ..file
+            })),
+        ),
+        (
+            "mtime-nsec",
+            Box::new(with_meta(OverlayNodeMeta {
+                mtime_nsec: 7,
+                ..file
+            })),
+        ),
+        (
+            "symlink",
+            Box::new(|ov| {
+                ov.symlink("/d/b", "a").unwrap();
+            }),
+        ),
+        (
+            "symlink-elsewhere",
+            Box::new(|ov| {
+                ov.symlink("/d/b", "zzzz").unwrap();
+            }),
+        ),
+        (
+            "dir",
+            Box::new(move |ov| {
+                ov.mkdir("/d/b", dir).unwrap();
+            }),
+        ),
+        (
+            "dir-mode",
+            Box::new(move |ov| {
+                ov.mkdir("/d/b", OverlayNodeMeta { mode: 0o700, ..dir })
+                    .unwrap();
+            }),
+        ),
+        (
+            "fifo",
+            Box::new(move |ov| {
+                ov.mknod_fifo("/d/b", file).unwrap();
+            }),
+        ),
+        (
+            "char-1-3",
+            Box::new(move |ov| {
+                ov.mknod_char("/d/b", file, 1, 3).unwrap();
+            }),
+        ),
+        (
+            "char-1-5",
+            Box::new(move |ov| {
+                ov.mknod_char("/d/b", file, 1, 5).unwrap();
+            }),
+        ),
+        (
+            "block-1-3",
+            Box::new(move |ov| {
+                ov.mknod_block("/d/b", file, 1, 3).unwrap();
+            }),
+        ),
+        (
+            "three-separate",
+            Box::new(|ov| {
+                ov.write_file("/d/b", b"same").unwrap();
+                ov.write_file("/d/c", b"same").unwrap();
+            }),
+        ),
+        (
+            "three-linked",
+            Box::new(|ov| {
+                ov.link("/d/b", "/d/a").unwrap();
+                ov.link("/d/c", "/d/a").unwrap();
+            }),
+        ),
+        (
+            "first-two-linked",
+            Box::new(|ov| {
+                ov.link("/d/b", "/d/a").unwrap();
+                ov.write_file("/d/c", b"same").unwrap();
+            }),
+        ),
+        (
+            "last-two-linked",
+            Box::new(|ov| {
+                ov.write_file("/d/b", b"same").unwrap();
+                ov.link("/d/c", "/d/b").unwrap();
+            }),
+        ),
+        (
+            "outer-two-linked",
+            Box::new(|ov| {
+                ov.write_file("/d/b", b"same").unwrap();
+                ov.link("/d/c", "/d/a").unwrap();
+            }),
+        ),
+    ];
+    builders
+        .into_iter()
+        .map(|(name, build)| {
+            let mut ov = ImageOverlay::new();
+            ov.write_file("/d/a", b"same").unwrap();
+            build(&mut ov);
+            (name, ov)
+        })
+        .collect()
+}
+
+fn cache_cases(store: &MemoryStore) -> Vec<CacheCase> {
+    let mut cases = Vec::new();
+
+    // One instruction over contexts that differ in one source property.
+    let per_context = [
+        "COPY d /x/",
+        "COPY d/a d/b /x/",
+        "COPY d/* /x/",
+        "COPY d d/b /x/",
+        "COPY --parents d/a d/b /x/",
+        "COPY --parents d /x/",
+        "COPY --chown=5:6 --chmod=600 d /x/",
+        "ADD d /x/",
+        "ADD d/a d/b /x/",
+        "COPY d /s/\nFROM scratch\nCOPY --from=0 /s /x/",
+        "COPY d /s/\nFROM scratch\nCOPY --from=0 /s/a /s/b /x/",
+    ];
+    for (ctx_name, ctx) in cache_case_contexts() {
+        for line in per_context {
+            cases.push(CacheCase {
+                name: format!("{ctx_name}: {line}"),
+                dockerfile: format!("FROM scratch\n{line}\n"),
+                ctx: ctx.clone(),
+                build_arg: None,
+                base: None,
+            });
+        }
+    }
+
+    // One context under instructions that differ in one flag or spelling.
+    let tar = tar_bytes(&[("inner/hello.txt", b"hello")]);
+    let mut rich = ImageOverlay::new();
+    rich.write_file("/d/a", b"same").unwrap();
+    rich.write_file("/d/b", b"same").unwrap();
+    rich.write_file("/a", b"same").unwrap();
+    rich.write_file("/a.tar", tar.clone()).unwrap();
+    rich.write_file("/t/a.tar", tar).unwrap();
+    rich.symlink("/link", "a").unwrap();
+    rich.symlink("/dlink", "d").unwrap();
+    rich.mkdir("/e", OverlayNodeMeta::default_dir()).unwrap();
+    let per_instruction = [
+        "COPY d /x/",
+        "COPY d /x",
+        "COPY d/ /x/",
+        "COPY d/. /x",
+        "COPY dlink /x/",
+        "COPY d/a /x/",
+        "COPY d/a /x",
+        "COPY d/a /x/a",
+        "COPY d/b /x/a",
+        "COPY a /x/",
+        "COPY link /x/a",
+        "COPY d/a d/b /x",
+        "COPY d/* /x",
+        "COPY --chown=1:2 d /x/",
+        "COPY --chown=1 d /x/",
+        "COPY --chown=1:1 d /x/",
+        "COPY --chown=:2 d /x/",
+        "COPY --chmod=700 d /x/",
+        "COPY --chmod=u+x d /x/",
+        "COPY --chmod=a+X d /x/",
+        "COPY --link d /x/",
+        "COPY --exclude=a d /x/",
+        "COPY --exclude=d/a d /x/",
+        "COPY --exclude=d/b d /x/",
+        "COPY --exclude=*/b d /x/",
+        "COPY --parents d/a /x/",
+        "COPY --parents d /x/",
+        "COPY e /x",
+        "COPY e /x/",
+        "COPY <<a /x/\nsame\na",
+        "COPY <<a /x\nsame\na",
+        "COPY <<a /x/\nother\na",
+        "COPY <<-a /x/\n\tsame\na",
+        "ADD d /x/",
+        "ADD --link d /x/",
+        "ADD --exclude=d/a d /x/",
+        "ADD d/a /x/",
+        "ADD t/ /out/",
+        "ADD t /out",
+        "ADD a.tar /out/",
+        "ADD t/a.tar /out/",
+        "ADD *.tar /out/",
+        "ADD --unpack=true a.tar /out/",
+        "ADD --unpack=false a.tar /out/",
+        "ADD --unpack=false t/ /out/",
+        "COPY a.tar /out/",
+        "COPY t/ /out/",
+        "WORKDIR /w",
+        "WORKDIR w",
+        "WORKDIR /w/",
+        "WORKDIR /v",
+        "WORKDIR /w\nCOPY d x/",
+        "WORKDIR /v\nCOPY d x/",
+        "WORKDIR /x\nCOPY d/a /x",
+        "WORKDIR /y\nCOPY d/a /x",
+        "USER 1",
+        "USER 2",
+        "USER 1\nCOPY d /x/",
+        "USER 1\nRUN id",
+        "ENV A=1",
+        "ENV A=2",
+        "ENV A=1\nRUN env",
+        "ENV A=2\nRUN env",
+        "ARG V=1",
+        "ARG V=1\nRUN echo $V",
+        "ARG V=1\nCOPY d /$V/",
+        "ARG V=1\nENV W=$V",
+        "ARG V=1\nWORKDIR /$V",
+        "RUN id",
+        "RUN [\"id\"]",
+        "RUN --network=none id",
+        "RUN --security=insecure id",
+        "RUN --mount=type=cache,target=/c id",
+        "RUN <<EOF\nid\nEOF",
+        "RUN <<EOF\nwho\nEOF",
+        "SHELL [\"/bin/bash\", \"-c\"]\nRUN id",
+        "SHELL [\"/bin/bash\", \"-c\"]\nCMD id",
+        "SHELL [\"/bin/bash\", \"-c\"]\nENTRYPOINT id",
+        "CMD id",
+        "CMD [\"id\"]",
+        "ENTRYPOINT id",
+        "ENTRYPOINT [\"id\"]",
+        "CMD [\"a\"]\nENTRYPOINT [\"id\"]",
+        "LABEL a=b",
+        "EXPOSE 80",
+        "VOLUME /v",
+        "STOPSIGNAL 9",
+    ];
+    for line in per_instruction {
+        for build_arg in [None, Some(("V", "2"))] {
+            if build_arg.is_some() && !line.starts_with("ARG") {
+                continue;
+            }
+            cases.push(CacheCase {
+                name: format!("rich {build_arg:?}: {line}"),
+                dockerfile: format!("FROM scratch\n{line}\n"),
+                ctx: rich.clone(),
+                build_arg,
+                base: None,
+            });
+        }
+    }
+
+    // Instructions whose result depends on the base: three bases under one reference.
+    let base = |workdir: &str, passwd: &str, x_is_dir: bool| {
+        let mut ov = ImageOverlay::new();
+        ov.write_file("/etc/passwd", passwd).unwrap();
+        ov.write_file("/etc/group", "staff:x:300:\n").unwrap();
+        ov.write_file(if x_is_dir { "/x/keep" } else { "/x" }, b"keep")
+            .unwrap();
+        ov.set_config(ImageConfig {
+            working_dir: workdir.to_owned(),
+            ..ImageConfig::default()
+        });
+        commit(store, None, &ov).image_id()
+    };
+    let bases = [
+        ("dir /x", base("/x", "app:x:100:200::/:/bin/sh\n", true)),
+        ("other ids", base("/x", "app:x:101:201::/:/bin/sh\n", true)),
+        ("other workdir", base("/srv", "app:x:100:200::/:/bin/sh\n", true)),
+        ("file /x", base("/", "app:x:100:200::/:/bin/sh\n", false)),
+    ];
+    let per_base = [
+        "COPY d/a /x",
+        "COPY d/a x",
+        "COPY d/a .",
+        "COPY d/a keep",
+        "COPY d /x",
+        "COPY e /x",
+        "COPY d/a /etc/passwd",
+        "COPY --chown=app d /y/",
+        "COPY --chown=app:staff d /y/",
+        "COPY --chown=100:200 d /y/",
+        "ADD d/a /x",
+        "WORKDIR sub",
+        "RUN id",
+    ];
+    for (base_name, base_id) in bases {
+        for line in per_base {
+            cases.push(CacheCase {
+                name: format!("base {base_name}: {line}"),
+                dockerfile: format!("FROM base:1\n{line}\n"),
+                ctx: rich.clone(),
+                build_arg: None,
+                base: Some(base_id),
+            });
+        }
+    }
+    cases
+}
+
+fn run_cache_case(
+    store: &MemoryStore,
+    case: &CacheCase,
+    cache: Option<BlobId>,
+) -> Result<rvisor_image::ImageBuildResult, String> {
+    let mut ctx_ov = case.ctx.clone();
+    ctx_ov.write_file("/Dockerfile", &*case.dockerfile).unwrap();
+    let ctx = apply_overlay_to_image(store, None, &ctx_ov, &IngestOptions::default()).unwrap();
+    let mut spec = ImageBuildSpec::new(ctx.image_id);
+    if let Some((k, v)) = case.build_arg {
+        spec = spec.with_build_arg(k, v);
+    }
+    if let Some(id) = case.base {
+        spec = spec.with_stage_base_blob("base:1", id);
+    }
+    if let Some(id) = cache {
+        spec = spec.with_cache_index(id);
+    }
+    ImageBuildExecutor::new(store)
+        .with_step_runner(&EchoRunner)
+        .execute_spec(&spec)
+        .map_err(|e| e.to_string())
+}
+
+/// The property behind the step cache: a key names one result. Every case is built cold; no two
+/// steps anywhere may share a key and differ in what they produced, and every case built warm
+/// from the union of all the cold builds must end as its cold build did, error included.
+#[test]
+fn r4_step_cache_key_covers_every_input_that_changes_a_step() {
+    let mem = MemoryStore::new();
+    let cases = cache_cases(&mem);
+    let dump = |id: &BlobId| logical_dump(&ImageReader::load(&mem, id).unwrap(), &mem);
+
+    let mut by_key: BTreeMap<_, (String, String)> = BTreeMap::new();
+    let mut union = BuildIndex::new();
+    let mut cold = Vec::new();
+    let mut collisions = Vec::new();
+    for case in &cases {
+        let res = run_cache_case(&mem, case, None);
+        if let Ok(res) = &res {
+            for rec in &res.step_records {
+                let produced = dump(&rec.image_id);
+                match by_key.get(&rec.cache_key) {
+                    Some((_, first)) if *first == produced => {}
+                    Some((first_case, _)) => collisions.push(format!(
+                        "step {}.{} of {:?} shares a key with a different result in {first_case:?}",
+                        rec.stage_index, rec.step_index, case.name
+                    )),
+                    None => {
+                        by_key.insert(rec.cache_key, (case.name.clone(), produced));
+                        union.insert_step(rec.cache_key, rec.image_id);
+                    }
+                }
+            }
+        }
+        cold.push(res.map(|r| dump(&r.final_image_id)));
+    }
+    assert!(collisions.is_empty(), "{}", collisions.join("\n"));
+    assert!(
+        cold.iter().filter(|r| r.is_err()).count() < cases.len() / 4,
+        "most cases are meant to build: {:?}",
+        cases
+            .iter()
+            .zip(&cold)
+            .filter_map(|(c, r)| r.as_ref().err().map(|e| (&c.name, e)))
+            .collect::<Vec<_>>()
+    );
+
+    let union_id = union.store(&mem).unwrap();
+    let mut hits = 0;
+    let mut differing = Vec::new();
+    for (case, cold) in cases.iter().zip(&cold) {
+        let warm = run_cache_case(&mem, case, Some(union_id)).map(|r| {
+            hits += r.cache_hits;
+            dump(&r.final_image_id)
+        });
+        if warm != *cold {
+            differing.push(format!(
+                "{:?}\n  cold: {cold:?}\n  warm: {warm:?}",
+                case.name
+            ));
+        }
+    }
+    assert!(differing.is_empty(), "{}", differing.join("\n"));
+    assert!(hits >= cases.len(), "the warm builds used the cache: {hits}");
 }

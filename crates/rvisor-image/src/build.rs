@@ -1035,10 +1035,14 @@ pub fn compute_step_cache_key<S: BlobStore + ?Sized>(
 
 #[derive(Clone, Debug)]
 pub(crate) enum ResolvedCopyEntry {
-    Inode(ImageInodeId),
-    /// A file named by a source itself rather than found inside a copied directory; `ADD`
-    /// unpacks these when they are archives.
-    SourceFile(ImageInodeId),
+    Source {
+        ino: ImageInodeId,
+        /// Named by a source itself rather than found inside a copied directory; `ADD` unpacks
+        /// these when they are archives.
+        named: bool,
+        /// Destination of an earlier entry that is a hardlink of this one in the source.
+        link_to: Option<String>,
+    },
     Heredoc(Vec<u8>),
     RemoteUrl {
         url: String,
@@ -1132,6 +1136,23 @@ pub(crate) fn resolve_copy_or_add_plan(
         }
     }
 
+    let mut first_dest: HashMap<ImageInodeId, &str> = HashMap::new();
+    for (dest_path, entry) in &mut entries {
+        let (ResolvedCopyEntry::Source { ino, link_to, .. }, Some(reader)) = (entry, source_reader)
+        else {
+            continue;
+        };
+        let inode = reader.getattr(*ino)?;
+        if inode.kind.is_regular() && inode.nlink > 1 {
+            match first_dest.get(ino) {
+                Some(first) => *link_to = Some((*first).to_owned()),
+                None => {
+                    first_dest.insert(*ino, dest_path);
+                }
+            }
+        }
+    }
+
     Ok(ResolvedCopyPlan {
         abs_dest,
         dest_is_dir,
@@ -1185,12 +1206,17 @@ fn hash_copy_or_add_inputs<S: BlobStore + ?Sized>(
                 hash_str(h, url);
                 hash_opt_str(h, checksum.as_deref());
             }
-            ResolvedCopyEntry::Inode(ino) | ResolvedCopyEntry::SourceFile(ino) => {
+            ResolvedCopyEntry::Source {
+                ino,
+                named,
+                link_to,
+            } => {
                 let src_fs = copy_source
                     .as_ref()
-                    .expect("Inode entry only created when copy_source is Some");
+                    .expect("Source entry only created when copy_source is Some");
                 let inode = src_fs.reader.getattr(*ino)?;
-                h.update([2u8, inode.kind as u8]);
+                h.update([2u8, u8::from(*named), inode.kind as u8]);
+                hash_opt_str(h, link_to.as_deref());
                 // Mode (with --chmod override hashed above, plus source mode).
                 h.update(inode.mode.to_le_bytes());
                 h.update(inode.uid.to_le_bytes());
@@ -1300,7 +1326,7 @@ fn collect_matched_inodes(
             } else {
                 abs_dest.to_owned()
             };
-            out.insert(target, ResolvedCopyEntry::SourceFile(ino));
+            out.insert(target, named_source(ino));
         }
         return Ok(false);
     }
@@ -1357,11 +1383,19 @@ fn collect_matched_inodes(
             } else {
                 abs_dest.to_owned()
             };
-            out.insert(target, ResolvedCopyEntry::SourceFile(ino));
+            out.insert(target, named_source(ino));
         }
     }
 
     Ok(copied_dir)
+}
+
+fn named_source(ino: ImageInodeId) -> ResolvedCopyEntry {
+    ResolvedCopyEntry::Source {
+        ino,
+        named: true,
+        link_to: None,
+    }
 }
 
 fn walk_image_dir(
@@ -1383,7 +1417,11 @@ fn walk_image_dir(
         }
         out.insert(
             join_abs(dest_prefix, &rel[src_skip..]),
-            ResolvedCopyEntry::Inode(ino),
+            ResolvedCopyEntry::Source {
+                ino,
+                named: false,
+                link_to: None,
+            },
         );
         Ok(true)
     })
