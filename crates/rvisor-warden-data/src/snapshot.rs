@@ -18,6 +18,7 @@
 //!   - **STRIPS 100% of in-flight queue claims** (returns an empty `in_flight_claims` list).
 //!   - Guarantees two clones can NEVER believe they share an exclusive lock or queue delivery!
 
+use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 use rvisor_lease::FencingToken;
@@ -25,7 +26,7 @@ use rvisor_lease::FencingToken;
 use super::client::WardenDataClient;
 use super::error::WardenDataError;
 use super::guardian::{HeldLeaseRecord, LeaseGuardian, LeaseKind};
-use super::proto::{MAX_BATCH_ITEMS, MAX_NAME_LEN, WireReader};
+use super::proto::{MAX_BATCH_ITEMS, MAX_NAME_LEN, WireReader, duration_to_ms_ceil};
 
 /// Magic bytes prefixing every encoded [`DataSessionSnapshot`] (`"RVDS"`).
 pub const DATA_SNAPSHOT_MAGIC: [u8; 4] = *b"RVDS";
@@ -67,7 +68,7 @@ impl From<&HeldLeaseRecord> for SnapshotHeldLease {
             kind: rec.kind,
             fencing_token: rec.fencing_token,
             wall_deadline_ms: rec.wall_deadline_ms,
-            safety_margin_ms: u64::try_from(rec.safety_margin.as_millis()).unwrap_or(u64::MAX),
+            safety_margin_ms: duration_to_ms_ceil(rec.safety_margin),
             reentrant_depth: rec.reentrant_depth,
         }
     }
@@ -172,7 +173,20 @@ impl DataSessionSnapshot {
         }
 
         write_count(&mut out, self.held_leases.len(), "held_leases")?;
+        let mut seen_leases = HashSet::with_capacity(self.held_leases.len().min(1024));
         for l in &self.held_leases {
+            if l.safety_margin_ms == 0 {
+                return Err(WardenDataError::Snapshot(format!(
+                    "held lease safety_margin_ms must be >= 1 for object_id={} resource={:?}",
+                    l.object_id, l.resource
+                )));
+            }
+            if !seen_leases.insert((l.object_id, l.resource.as_str())) {
+                return Err(WardenDataError::Snapshot(format!(
+                    "duplicate held lease entry for object_id={} resource={:?}",
+                    l.object_id, l.resource
+                )));
+            }
             out.extend_from_slice(&l.object_id.to_le_bytes());
             write_str(&mut out, &l.resource)?;
             out.push(l.kind as u8);
@@ -239,6 +253,7 @@ impl DataSessionSnapshot {
 
         let n_leases = read_count(&mut r, "held_leases")?;
         let mut held_leases = Vec::with_capacity(n_leases.min(1024));
+        let mut seen_leases = HashSet::with_capacity(n_leases.min(1024));
         for _ in 0..n_leases {
             let object_id = r
                 .get_u64()
@@ -247,6 +262,11 @@ impl DataSessionSnapshot {
                 .get_str(MAX_NAME_LEN)
                 .map_err(|e| WardenDataError::Snapshot(e.to_string()))?
                 .to_owned();
+            if !seen_leases.insert((object_id, resource.clone())) {
+                return Err(WardenDataError::Snapshot(format!(
+                    "duplicate held lease entry for object_id={object_id} resource={resource:?}"
+                )));
+            }
             let kind_raw = r
                 .get_u8()
                 .map_err(|e| WardenDataError::Snapshot(e.to_string()))?;
@@ -263,6 +283,11 @@ impl DataSessionSnapshot {
             let safety_margin_ms = r
                 .get_u64()
                 .map_err(|e| WardenDataError::Snapshot(e.to_string()))?;
+            if safety_margin_ms == 0 {
+                return Err(WardenDataError::Snapshot(format!(
+                    "held lease safety_margin_ms must be >= 1 for object_id={object_id} resource={resource:?}"
+                )));
+            }
             let reentrant_depth = r
                 .get_u32()
                 .map_err(|e| WardenDataError::Snapshot(e.to_string()))?;
@@ -310,6 +335,8 @@ impl DataSessionSnapshot {
     }
 
     /// Restore this snapshot for a **resume** of the same sandbox identity:
+    /// - Validates all held leases (unique `(object_id, resource)`, `safety_margin_ms >= 1`)
+    ///   atomically BEFORE clearing or mutating `guardian`.
     /// - Preserves open Ring cursors.
     /// - Installs all previously held leases onto `guardian` marked with
     ///   `needs_verification = true` so the warden MUST verify each lease with the server before
@@ -319,18 +346,37 @@ impl DataSessionSnapshot {
         guardian: &LeaseGuardian,
         now: Instant,
     ) -> Result<RestoredDataSession, WardenDataError> {
-        guardian.clear_all_leases();
+        let mut seen = HashSet::with_capacity(self.held_leases.len());
+        let mut pending = Vec::with_capacity(self.held_leases.len());
         for lease in &self.held_leases {
-            let rec = HeldLeaseRecord::new_pending_verification(
-                lease.object_id,
-                lease.resource.clone(),
-                lease.kind,
-                lease.fencing_token,
-                now,
-                lease.wall_deadline_ms,
-                Duration::from_millis(lease.safety_margin_ms),
-            )
-            .with_reentrant_depth(lease.reentrant_depth);
+            if lease.safety_margin_ms == 0 {
+                return Err(WardenDataError::Snapshot(format!(
+                    "held lease safety_margin_ms must be >= 1 for object_id={} resource={:?}",
+                    lease.object_id, lease.resource
+                )));
+            }
+            if !seen.insert((lease.object_id, lease.resource.as_str())) {
+                return Err(WardenDataError::Snapshot(format!(
+                    "duplicate held lease entry for object_id={} resource={:?}",
+                    lease.object_id, lease.resource
+                )));
+            }
+            pending.push(
+                HeldLeaseRecord::new_pending_verification(
+                    lease.object_id,
+                    lease.resource.clone(),
+                    lease.kind,
+                    lease.fencing_token,
+                    now,
+                    lease.wall_deadline_ms,
+                    Duration::from_millis(lease.safety_margin_ms),
+                )
+                .with_reentrant_depth(lease.reentrant_depth),
+            );
+        }
+
+        guardian.clear_all_leases();
+        for rec in pending {
             guardian.register_lease(rec)?;
         }
 

@@ -318,6 +318,7 @@ enum CachedStop {
 struct GuardianTable {
     by_object: HashMap<u64, ObjectLeases>,
     total_leases: usize,
+    unverified_count: usize,
     earliest_server_deadline: Option<Instant>,
     earliest_safe_stop: CachedStop,
 }
@@ -327,6 +328,7 @@ impl GuardianTable {
         Self {
             by_object: HashMap::new(),
             total_leases: 0,
+            unverified_count: 0,
             earliest_server_deadline: None,
             earliest_safe_stop: CachedStop::None,
         }
@@ -336,10 +338,14 @@ impl GuardianTable {
         let mut min_server: Option<Instant> = None;
         let mut min_stop = CachedStop::None;
         let mut count = 0usize;
+        let mut unverified = 0usize;
 
         for bucket in self.by_object.values() {
             bucket.for_each(|rec| {
                 count += 1;
+                if rec.needs_verification {
+                    unverified += 1;
+                }
                 min_server = Some(match min_server {
                     Some(cur) => cur.min(rec.monotonic_deadline),
                     None => rec.monotonic_deadline,
@@ -354,6 +360,7 @@ impl GuardianTable {
             });
         }
         self.total_leases = count;
+        self.unverified_count = unverified;
         self.earliest_server_deadline = min_server;
         self.earliest_safe_stop = min_stop;
     }
@@ -433,11 +440,20 @@ impl LeaseGuardian {
 
     /// Register a newly acquired distributed lease (`Lock`, `RLock`, `RWLockRead`, `RWLockWrite`).
     ///
+    /// - Rejects `safety_margin == Duration::ZERO` so every lease enforces a strictly-before-expiry
+    ///   stop lead time.
     /// - Rejects fencing-token regressions (`fencing_token < existing.fencing_token`) for the same
     ///   `(object_id, resource)`.
+    /// - Rejects equal-token overwrites for non-reentrant leases (`Lock`, `RWLockRead`,
+    ///   `RWLockWrite`) or kind mismatches.
     /// - For [`LeaseKind::RLock`] re-entry with the same `fencing_token`, increments
     ///   `reentrant_depth` and advances the deadline if newer.
     pub fn register_lease(&self, record: HeldLeaseRecord) -> Result<(), WardenDataError> {
+        if record.safety_margin.is_zero() {
+            return Err(WardenDataError::InvalidRequest(
+                "lease safety_margin must be > 0".into(),
+            ));
+        }
         {
             let mut table = self.inner.table.write().unwrap_or_else(|e| e.into_inner());
             if let Some(bucket) = table.by_object.get_mut(&record.object_id) {
@@ -450,18 +466,25 @@ impl LeaseGuardian {
                             got: record.fencing_token,
                         });
                     }
-                    if record.kind == LeaseKind::RLock
-                        && existing.kind == LeaseKind::RLock
-                        && record.fencing_token == existing.fencing_token
-                    {
-                        existing.reentrant_depth = existing.reentrant_depth.saturating_add(1);
-                        if record.monotonic_deadline > existing.monotonic_deadline {
-                            existing.monotonic_deadline = record.monotonic_deadline;
-                            existing.wall_deadline_ms = record.wall_deadline_ms;
-                            existing.breach_fired = false;
+                    if record.fencing_token == existing.fencing_token {
+                        if record.kind == LeaseKind::RLock && existing.kind == LeaseKind::RLock {
+                            existing.reentrant_depth = existing.reentrant_depth.saturating_add(1);
+                            if record.monotonic_deadline > existing.monotonic_deadline {
+                                existing.monotonic_deadline = record.monotonic_deadline;
+                                existing.wall_deadline_ms = record.wall_deadline_ms;
+                                existing.breach_fired = false;
+                            }
+                            existing.safety_margin =
+                                existing.safety_margin.max(record.safety_margin);
+                            existing.needs_verification |= record.needs_verification;
+                        } else {
+                            return Err(WardenDataError::StaleFencingToken {
+                                object_id: record.object_id,
+                                resource: record.resource,
+                                expected: existing.fencing_token,
+                                got: record.fencing_token,
+                            });
                         }
-                        existing.safety_margin = record.safety_margin;
-                        existing.needs_verification = record.needs_verification;
                     } else {
                         bucket.insert(record);
                     }
@@ -481,7 +504,8 @@ impl LeaseGuardian {
 
     /// Extend an existing held lease's monotonic and wall-clock deadlines upon server renewal.
     ///
-    /// Rejects unknown leases and mismatched/stale fencing tokens.
+    /// Rejects unknown leases, mismatched/stale fencing tokens, `safety_margin == Duration::ZERO`,
+    /// and backwards deadline regressions (`new_monotonic_deadline < existing.monotonic_deadline`).
     pub fn renew_lease(
         &self,
         object_id: u64,
@@ -491,6 +515,13 @@ impl LeaseGuardian {
         new_wall_deadline_ms: u64,
         new_safety_margin: Option<Duration>,
     ) -> Result<(), WardenDataError> {
+        if let Some(margin) = new_safety_margin
+            && margin.is_zero()
+        {
+            return Err(WardenDataError::InvalidRequest(
+                "lease safety_margin must be > 0".into(),
+            ));
+        }
         {
             let mut table = self.inner.table.write().unwrap_or_else(|e| e.into_inner());
             let Some(bucket) = table.by_object.get_mut(&object_id) else {
@@ -512,6 +543,11 @@ impl LeaseGuardian {
                     expected: rec.fencing_token,
                     got: fencing_token,
                 });
+            }
+            if new_monotonic_deadline < rec.monotonic_deadline {
+                return Err(WardenDataError::InvalidRequest(format!(
+                    "renew_lease cannot move monotonic_deadline backwards for object={object_id} resource={resource:?}"
+                )));
             }
             rec.monotonic_deadline = new_monotonic_deadline;
             rec.wall_deadline_ms = new_wall_deadline_ms;
@@ -625,6 +661,7 @@ impl LeaseGuardian {
             let mut table = self.inner.table.write().unwrap_or_else(|e| e.into_inner());
             table.by_object.clear();
             table.total_leases = 0;
+            table.unverified_count = 0;
             table.earliest_server_deadline = None;
             table.earliest_safe_stop = CachedStop::None;
         }
@@ -710,6 +747,11 @@ impl LeaseGuardian {
     /// this guardian's [`Self::earliest_safe_stop_deadline`], returning whichever stop deadline
     /// occurs first so the warden always freezes before either the placement lease OR any held
     /// distributed data lock expires.
+    ///
+    /// Fails closed when [`Self::has_unverified_leases`] is `true` (e.g. immediately after
+    /// `restore_resume` before server verification completes), returning `Some(now)` (or an even
+    /// earlier `sandbox_fence_deadline`) so guest execution cannot proceed until every restored
+    /// lease is verified or dropped.
     pub fn effective_fence_deadline(
         &self,
         sandbox_fence_deadline: Option<Instant>,
@@ -718,15 +760,25 @@ impl LeaseGuardian {
     }
 
     /// Deterministic version of [`Self::effective_fence_deadline`].
+    ///
+    /// Fails closed to `Some(now)` (or earlier `sandbox_fence_deadline`) whenever any restored
+    /// lease still requires server verification.
     pub fn effective_fence_deadline_at(
         &self,
         sandbox_fence_deadline: Option<Instant>,
         now: Instant,
     ) -> Option<Instant> {
-        match (
-            sandbox_fence_deadline,
-            self.earliest_safe_stop_deadline_at(now),
-        ) {
+        let table = self.inner.table.read().unwrap_or_else(|e| e.into_inner());
+        let data_deadline = if table.unverified_count > 0 {
+            Some(now)
+        } else {
+            match table.earliest_safe_stop {
+                CachedStop::None => None,
+                CachedStop::Immediate => Some(now),
+                CachedStop::At(t) => Some(t),
+            }
+        };
+        match (sandbox_fence_deadline, data_deadline) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (Some(a), None) => Some(a),
             (None, Some(b)) => Some(b),
@@ -736,8 +788,10 @@ impl LeaseGuardian {
 
     /// Remaining safe milliseconds until the earliest held lease forces a guest freeze (suitable
     /// for feeding into `rvisor_warden_control::LeaseFence::from_instant_and_ms`).
+    ///
+    /// Fails closed to `Some(0)` whenever any restored lease still requires server verification.
     pub fn fence_remaining_ms_at(&self, now: Instant) -> Option<u64> {
-        let stop = self.earliest_safe_stop_deadline_at(now)?;
+        let stop = self.effective_fence_deadline_at(None, now)?;
         let rem = stop.saturating_duration_since(now);
         Some(u64::try_from(rem.as_millis()).unwrap_or(u64::MAX))
     }
@@ -829,19 +883,12 @@ impl LeaseGuardian {
     /// Returns `true` if any restored lease is still awaiting server-side re-verification before
     /// guest execution may resume.
     pub fn has_unverified_leases(&self) -> bool {
-        let table = self.inner.table.read().unwrap_or_else(|e| e.into_inner());
-        let mut any = false;
-        for bucket in table.by_object.values() {
-            bucket.for_each(|rec| {
-                if rec.needs_verification {
-                    any = true;
-                }
-            });
-            if any {
-                break;
-            }
-        }
-        any
+        self.inner
+            .table
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .unverified_count
+            > 0
     }
 
     /// Return all restored leases still awaiting server-side re-verification.
@@ -896,6 +943,16 @@ impl LeaseGuardian {
             .name("warden-lease-watchdog".into())
             .spawn(move || {
                 while !stop_thread.load(Ordering::Acquire) {
+                    // Sample the wake sequence BEFORE reading deadlines so any concurrent
+                    // `register_lease` / `renew_lease` / `shutdown` notification occurring before
+                    // we re-acquire `wake_lock` causes an immediate re-check instead of a lost
+                    // wakeup!
+                    let observed_seq = *guardian
+                        .inner
+                        .wake_lock
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+
                     let _ = guardian.poll_deadlines();
                     if stop_thread.load(Ordering::Acquire) {
                         break;
@@ -919,6 +976,9 @@ impl LeaseGuardian {
                         .unwrap_or_else(|e| e.into_inner());
                     if stop_thread.load(Ordering::Acquire) {
                         break;
+                    }
+                    if *seq_guard != observed_seq {
+                        continue;
                     }
                     let _ = guardian
                         .inner

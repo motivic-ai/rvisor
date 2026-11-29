@@ -26,6 +26,7 @@ use std::time::{Duration, Instant};
 use rvisor_ring::{RingConfig, RingPairConfig};
 use rvisor_worker_data::{
     LocalMultiReaderQueue, WorkerDataConfig, WorkerDataDaemon, create_local_shm_queue,
+    default_shm_queue_ring_config,
 };
 
 use warden_data::{FencingToken, HeldLeaseRecord, LeaseGuardian, LeaseKind, WardenDataClient};
@@ -181,11 +182,9 @@ fn bench_shm_queue_single_reader_vs_multi_reader() {
         };
 
         // Arm B: Direct single-reader ShmRing Queue (BATCHED: up to 64 msgs packed per frame,
-        // 1 MiB L2-resident ring + 64 KiB max packed frame for optimal cache locality).
+        // using the settled `default_shm_queue_ring_config()` — 1 MiB ring + 64 KiB max frame).
         let batched_rate = {
-            let cfg = RingConfig::new(1024 * 1024, 64 * 1024)
-                .unwrap()
-                .with_spin_iters(4096);
+            let cfg = default_shm_queue_ring_config();
             let (mut prod, mut cons) = create_local_shm_queue(cfg).unwrap();
             let batch_storage: Vec<Vec<u8>> = (0..BATCH_SIZE).map(|_| payload.clone()).collect();
             let batches = count_aligned / BATCH_SIZE;

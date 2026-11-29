@@ -17,23 +17,21 @@
 //! # Competing Multi-Reader Broker Mode
 //!
 //! [`LocalMultiReaderQueue`] provides competing-consumer semantics (monotonic delivery IDs,
-//! visibility timeouts with O(1) amortized expiry check via min-heap, `ack`, and `nack`) so
-//! multi-reader queues run locally without network hops and can be benchmarked directly against
-//! single-reader `ShmRing` on the same machine.
+//! visibility timeouts with exact O(log N) expiry tracking via `BTreeSet` cleaned immediately on
+//! `ack`/`nack`, FIFO reclaim ordering, `ack`, and `nack`) so multi-reader queues run locally
+//! without network hops and can be benchmarked directly against single-reader `ShmRing` on the
+//! same machine.
 
-use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::os::fd::{BorrowedFd, OwnedFd, RawFd};
-use std::sync::{Condvar, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use rvisor_ring::{MultiProducer, RingConfig, RingConsumer, RingError, RingProducer, ShmRing};
 
 use crate::error::WorkerDataError;
-use crate::proto::{
-    DEFAULT_DATA_MAX_MSG_LEN, DEFAULT_DATA_RING_CAPACITY, DEFAULT_DATA_SPIN_ITERS, MAX_BATCH_ITEMS,
-    QueueDelivery,
-};
+use crate::proto::{BatchSliceIter, MAX_BATCH_ITEMS, QueueDelivery};
 
 /// Tag byte identifying a single unbatched message frame (`[0x00][payload...]`).
 const TAG_SINGLE: u8 = 0x00;
@@ -44,12 +42,33 @@ const TAG_BATCH: u8 = 0x01;
 /// Fixed header overhead of a packed batch frame (`tag: u8 + count: u32`).
 const BATCH_HEADER_LEN: usize = 5;
 
-/// Default [`RingConfig`] for direct shared-memory single-reader queues (1 MiB ring, 512 KiB max
-/// frame, adaptive spin).
+/// Default shared-memory ring data-region capacity for direct single-reader queues (1 MiB,
+/// sized for L2 cache residency).
+pub const DEFAULT_SHM_QUEUE_RING_CAPACITY: u32 = 1024 * 1024;
+
+/// Default maximum packed frame length for direct single-reader queues (64 KiB, aligned with
+/// `tests/bench.rs` and `BENCHMARKS.md`).
+pub const DEFAULT_SHM_QUEUE_MAX_MSG_LEN: u32 = 64 * 1024;
+
+/// Default adaptive busy-spin iterations for direct single-reader queues.
+pub const DEFAULT_SHM_QUEUE_SPIN_ITERS: u32 = 4096;
+
+/// Hard upper bound on queue visibility timeouts (24 hours), preventing monotonic `Instant`
+/// overflow when callers supply untrusted durations over the wire.
+pub const MAX_VISIBILITY_TIMEOUT_MS: u64 = 24 * 60 * 60 * 1000;
+
+/// Hard upper bound on queue visibility timeouts as a [`Duration`].
+pub const MAX_VISIBILITY_TIMEOUT: Duration = Duration::from_millis(MAX_VISIBILITY_TIMEOUT_MS);
+
+/// Default [`RingConfig`] for direct shared-memory single-reader queues (1 MiB L2-resident ring,
+/// 64 KiB max packed frame, 4096 adaptive spin iterations).
 pub fn default_shm_queue_ring_config() -> RingConfig {
-    RingConfig::new(DEFAULT_DATA_RING_CAPACITY, DEFAULT_DATA_MAX_MSG_LEN)
-        .expect("default shm queue ring constants are valid")
-        .with_spin_iters(DEFAULT_DATA_SPIN_ITERS)
+    RingConfig::new(
+        DEFAULT_SHM_QUEUE_RING_CAPACITY,
+        DEFAULT_SHM_QUEUE_MAX_MSG_LEN,
+    )
+    .expect("default shm queue ring constants are valid")
+    .with_spin_iters(DEFAULT_SHM_QUEUE_SPIN_ITERS)
 }
 
 /// Create a paired direct shared-memory single-reader queue (`(producer, consumer)`) over a fresh
@@ -139,6 +158,9 @@ impl LocalShmQueueProducer {
     /// Push ALL messages in `msgs`, automatically packing them into maximal `rvisor-ring` frames
     /// (up to `max_msg_len` per frame) and blocking with adaptive spin + `eventfd` when full.
     ///
+    /// Pre-validates all item lengths before sending any partial chunks so an oversized item later
+    /// in `msgs` never causes partial publication.
+    ///
     /// Returns the number of packed frames written to the shared-memory ring.
     pub fn push_batch_blocking<B: AsRef<[u8]>>(
         &mut self,
@@ -149,7 +171,8 @@ impl LocalShmQueueProducer {
             return Ok(0);
         }
         let max_len = self.producer.max_msg_len() as usize;
-        let deadline = timeout.map(|d| Instant::now() + d);
+        validate_batch_item_lengths(msgs, max_len)?;
+        let deadline = timeout.and_then(|d| Instant::now().checked_add(d));
         let mut idx = 0usize;
         let mut frames = 0usize;
 
@@ -273,6 +296,8 @@ impl LocalShmQueueMultiProducer {
     }
 
     /// Pack and push all messages in `msgs` across one or more `rvisor-ring` frames.
+    ///
+    /// Pre-validates all item lengths before sending any partial chunks.
     pub fn push_batch_blocking<B: AsRef<[u8]>>(
         &mut self,
         msgs: &[B],
@@ -282,7 +307,8 @@ impl LocalShmQueueMultiProducer {
             return Ok(0);
         }
         let max_len = self.producer.max_msg_len() as usize;
-        let deadline = timeout.map(|d| Instant::now() + d);
+        validate_batch_item_lengths(msgs, max_len)?;
+        let deadline = timeout.and_then(|d| Instant::now().checked_add(d));
         let mut idx = 0usize;
         let mut frames = 0usize;
 
@@ -454,6 +480,8 @@ impl LocalShmQueueConsumer {
     }
 
     fn decode_newly_popped_one(&mut self, out: &mut Vec<u8>) -> Result<usize, WorkerDataError> {
+        self.batch_remaining = 0;
+        self.batch_offset = 0;
         let Some(&tag) = self.rx_buf.first() else {
             return Err(WorkerDataError::Protocol("empty shm queue frame".into()));
         };
@@ -465,6 +493,11 @@ impl LocalShmQueueConsumer {
             }
             TAG_BATCH => {
                 let count = parse_batch_frame_header(&self.rx_buf)?;
+                // Validate the entire packed batch (every length-prefixed slice + exact EOF)
+                // up-front before setting `batch_remaining` so a torn/corrupt frame can never
+                // permanently wedge the consumer.
+                let _ =
+                    BatchSliceIter::parse_exact(&self.rx_buf[BATCH_HEADER_LEN..], count as usize)?;
                 self.batch_offset = BATCH_HEADER_LEN;
                 self.batch_remaining = count;
                 self.pop_from_buffered_batch(out)
@@ -476,7 +509,14 @@ impl LocalShmQueueConsumer {
     }
 
     fn pop_from_buffered_batch(&mut self, out: &mut Vec<u8>) -> Result<usize, WorkerDataError> {
-        let slice = next_batch_item(&self.rx_buf, &mut self.batch_offset)?;
+        let slice = match next_batch_item(&self.rx_buf, &mut self.batch_offset) {
+            Ok(s) => s,
+            Err(err) => {
+                self.batch_remaining = 0;
+                self.batch_offset = 0;
+                return Err(err);
+            }
+        };
         self.batch_remaining -= 1;
         out.clear();
         out.extend_from_slice(slice);
@@ -487,6 +527,8 @@ impl LocalShmQueueConsumer {
     where
         F: FnMut(&[u8]),
     {
+        self.batch_remaining = 0;
+        self.batch_offset = 0;
         let Some(&tag) = self.rx_buf.first() else {
             return Err(WorkerDataError::Protocol("empty shm queue frame".into()));
         };
@@ -497,9 +539,16 @@ impl LocalShmQueueConsumer {
             }
             TAG_BATCH => {
                 let count = parse_batch_frame_header(&self.rx_buf)?;
-                self.batch_offset = BATCH_HEADER_LEN;
-                self.batch_remaining = count;
-                self.drain_buffered_batch(on_msg)
+                // Validate the entire packed batch (all items + exact EOF) BEFORE invoking
+                // `on_msg` or mutating cursor state.
+                let iter =
+                    BatchSliceIter::parse_exact(&self.rx_buf[BATCH_HEADER_LEN..], count as usize)?;
+                let mut yielded = 0usize;
+                for slice in iter {
+                    on_msg(slice);
+                    yielded += 1;
+                }
+                Ok(yielded)
             }
             other => Err(WorkerDataError::Protocol(format!(
                 "unknown shm queue frame tag 0x{other:02x}"
@@ -514,7 +563,14 @@ impl LocalShmQueueConsumer {
         let count = self.batch_remaining as usize;
         let mut yielded = 0usize;
         while self.batch_remaining > 0 {
-            let slice = next_batch_item(&self.rx_buf, &mut self.batch_offset)?;
+            let slice = match next_batch_item(&self.rx_buf, &mut self.batch_offset) {
+                Ok(s) => s,
+                Err(err) => {
+                    self.batch_remaining = 0;
+                    self.batch_offset = 0;
+                    return Err(err);
+                }
+            };
             self.batch_remaining -= 1;
             on_msg(slice);
             yielded += 1;
@@ -603,6 +659,30 @@ fn encode_single_into(
     Ok(())
 }
 
+#[inline]
+fn validate_batch_item_lengths<B: AsRef<[u8]>>(
+    msgs: &[B],
+    max_len: usize,
+) -> Result<(), WorkerDataError> {
+    for item in msgs {
+        let needed =
+            item.as_ref()
+                .len()
+                .checked_add(1)
+                .ok_or(WorkerDataError::MessageTooLarge {
+                    len: usize::MAX,
+                    max: max_len,
+                })?;
+        if needed > max_len {
+            return Err(WorkerDataError::MessageTooLarge {
+                len: needed,
+                max: max_len,
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Pack as many leading messages from `msgs` as fit into `out` within `max_len` bytes.
 fn pack_batch_chunk<B: AsRef<[u8]>>(
     out: &mut Vec<u8>,
@@ -619,7 +699,12 @@ fn pack_batch_chunk<B: AsRef<[u8]>>(
             len: usize::MAX,
             max: max_len,
         })?;
-    if msgs.len() == 1 || BATCH_HEADER_LEN + 4 + first.len() > max_len {
+    if msgs.len() == 1
+        || BATCH_HEADER_LEN
+            .saturating_add(4)
+            .saturating_add(first.len())
+            > max_len
+    {
         if single_needed > max_len {
             return Err(WorkerDataError::MessageTooLarge {
                 len: single_needed,
@@ -646,10 +731,15 @@ fn pack_batch_chunk<B: AsRef<[u8]>>(
                 len: usize::MAX,
                 max: max_len,
             })?;
-        if out.len() + entry_len > max_len {
+        if out.len().saturating_add(entry_len) > max_len {
             break;
         }
-        out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+        let item_len =
+            u32::try_from(bytes.len()).map_err(|_| WorkerDataError::MessageTooLarge {
+                len: entry_len,
+                max: max_len,
+            })?;
+        out.extend_from_slice(&item_len.to_le_bytes());
         out.extend_from_slice(bytes);
         packed += 1;
     }
@@ -726,29 +816,30 @@ struct MultiReaderInner {
     capacity: usize,
     default_visibility: Duration,
     next_seq: u64,
-    next_delivery_id: u64,
     ready: VecDeque<QueuedItem>,
     in_flight: HashMap<u64, InFlightItem>,
-    /// Min-heap of `(deadline, delivery_id)` for O(1) expiry checks on `get`.
-    expiries: BinaryHeap<Reverse<(Instant, u64)>>,
+    /// Ordered set of `(deadline, delivery_id)` kept strictly 1:1 with `in_flight` (removed
+    /// immediately on `ack`/`nack` so stale entries can never leak memory).
+    expiries: BTreeSet<(Instant, u64)>,
 }
 
 impl MultiReaderInner {
     fn reclaim_expired_at(&mut self, now: Instant) -> usize {
-        let mut reclaimed = 0usize;
-        while let Some(&Reverse((dl, delivery_id))) = self.expiries.peek() {
+        let mut expired_items = Vec::new();
+        while let Some(&(dl, delivery_id)) = self.expiries.first() {
             if dl > now {
                 break;
             }
-            self.expiries.pop();
-            let expired = self
-                .in_flight
-                .get(&delivery_id)
-                .is_some_and(|entry| entry.deadline == dl);
-            if expired && let Some(entry) = self.in_flight.remove(&delivery_id) {
-                self.ready.push_front(entry.item);
-                reclaimed += 1;
+            self.expiries.pop_first();
+            if let Some(entry) = self.in_flight.remove(&delivery_id) {
+                expired_items.push(entry.item);
             }
+        }
+        let reclaimed = expired_items.len();
+        // Push in reverse order so reclaimed items stay in FIFO `(deadline, delivery_id)` order
+        // at the front of `ready`.
+        for item in expired_items.into_iter().rev() {
+            self.ready.push_front(item);
         }
         reclaimed
     }
@@ -766,6 +857,7 @@ impl MultiReaderInner {
 pub struct LocalMultiReaderQueue {
     inner: Mutex<MultiReaderInner>,
     ready_cv: Condvar,
+    delivery_id_gen: Arc<AtomicU64>,
 }
 
 impl std::fmt::Debug for LocalMultiReaderQueue {
@@ -775,29 +867,48 @@ impl std::fmt::Debug for LocalMultiReaderQueue {
             .field("capacity", &guard.capacity)
             .field("ready", &guard.ready.len())
             .field("in_flight", &guard.in_flight.len())
+            .field("expiries", &guard.expiries.len())
             .finish()
     }
 }
 
 impl LocalMultiReaderQueue {
-    /// Create a bounded competing multi-reader queue.
+    /// Create a bounded competing multi-reader queue with a queue-local delivery ID generator.
     pub fn new(capacity: usize, default_visibility: Duration) -> Result<Self, WorkerDataError> {
+        Self::with_delivery_id_generator(capacity, default_visibility, Arc::new(AtomicU64::new(1)))
+    }
+
+    /// Create a bounded competing multi-reader queue sharing an external atomic delivery ID
+    /// generator (used by `WorkerDataDaemon` to issue daemon-wide unique delivery IDs across all
+    /// queues).
+    pub fn with_delivery_id_generator(
+        capacity: usize,
+        default_visibility: Duration,
+        delivery_id_gen: Arc<AtomicU64>,
+    ) -> Result<Self, WorkerDataError> {
         if capacity == 0 {
             return Err(WorkerDataError::InvalidConfig(
                 "queue capacity must be >= 1".into(),
             ));
+        }
+        if default_visibility > MAX_VISIBILITY_TIMEOUT {
+            return Err(WorkerDataError::InvalidConfig(format!(
+                "default visibility timeout {}ms exceeds maximum {}ms",
+                default_visibility.as_millis(),
+                MAX_VISIBILITY_TIMEOUT_MS
+            )));
         }
         Ok(Self {
             inner: Mutex::new(MultiReaderInner {
                 capacity,
                 default_visibility,
                 next_seq: 0,
-                next_delivery_id: 1,
                 ready: VecDeque::with_capacity(capacity.min(4096)),
                 in_flight: HashMap::new(),
-                expiries: BinaryHeap::new(),
+                expiries: BTreeSet::new(),
             }),
             ready_cv: Condvar::new(),
+            delivery_id_gen,
         })
     }
 
@@ -809,7 +920,7 @@ impl LocalMultiReaderQueue {
             return Err(WorkerDataError::QueueFull);
         }
         let seq = guard.next_seq;
-        guard.next_seq += 1;
+        guard.next_seq = guard.next_seq.saturating_add(1);
         guard.ready.push_back(QueuedItem {
             seq,
             attempts: 0,
@@ -837,7 +948,7 @@ impl LocalMultiReaderQueue {
         let first_seq = guard.next_seq;
         for slice in items {
             let seq = guard.next_seq;
-            guard.next_seq += 1;
+            guard.next_seq = guard.next_seq.saturating_add(1);
             guard.ready.push_back(QueuedItem {
                 seq,
                 attempts: 0,
@@ -851,7 +962,8 @@ impl LocalMultiReaderQueue {
     }
 
     /// Claim up to `max_items` ready messages at an explicit monotonic timestamp `now` (enabling
-    /// deterministic visibility-timeout tests).
+    /// deterministic visibility-timeout tests). Clamps oversized `visibility_timeout` values to
+    /// [`MAX_VISIBILITY_TIMEOUT`] so monotonic `Instant` arithmetic can never overflow.
     pub fn get_at(
         &self,
         consumer_id: u64,
@@ -859,16 +971,19 @@ impl LocalMultiReaderQueue {
         visibility_timeout: Option<Duration>,
         now: Instant,
     ) -> Vec<QueueDelivery> {
-        self.get_capped_at(consumer_id, max_items, usize::MAX, visibility_timeout, now)
+        let clamped_vis = visibility_timeout.map(|v| v.min(MAX_VISIBILITY_TIMEOUT));
+        self.get_capped_at(consumer_id, max_items, usize::MAX, clamped_vis, now)
             .unwrap_or_default()
     }
 
-    /// Claim up to `max_items` ready messages whose serialized `RVDR` delivery payload stays within
-    /// `max_frame_bytes` (each delivery uses `24 + payload.len()` bytes after the 24-byte header).
+    /// Claim up to `max_items` (capped at [`MAX_BATCH_ITEMS`]) ready messages whose serialized
+    /// `RVDR` delivery payload stays within `max_frame_bytes` (each delivery uses
+    /// `24 + payload.len()` bytes after the 24-byte header).
     ///
-    /// Never moves an item to `in_flight` if even the first ready item cannot fit in
-    /// `max_frame_bytes`, returning `Err(WorkerDataError::MessageTooLarge)` instead of leaking an
-    /// undeliverable lease.
+    /// Rejects `visibility_timeout > MAX_VISIBILITY_TIMEOUT` with
+    /// [`WorkerDataError::InvalidRequest`] instead of silently overflowing `Instant`. Never moves
+    /// an item to `in_flight` if even the first ready item cannot fit in `max_frame_bytes`,
+    /// returning `Err(WorkerDataError::MessageTooLarge)` instead of leaking an undeliverable lease.
     pub fn get_capped_at(
         &self,
         consumer_id: u64,
@@ -877,19 +992,30 @@ impl LocalMultiReaderQueue {
         visibility_timeout: Option<Duration>,
         now: Instant,
     ) -> Result<Vec<QueueDelivery>, WorkerDataError> {
+        if let Some(vis) = visibility_timeout
+            && vis > MAX_VISIBILITY_TIMEOUT
+        {
+            return Err(WorkerDataError::InvalidRequest(format!(
+                "visibility timeout {}ms exceeds maximum {}ms",
+                vis.as_millis(),
+                MAX_VISIBILITY_TIMEOUT_MS
+            )));
+        }
         if max_items == 0 {
             return Ok(Vec::new());
         }
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.reclaim_expired_at(now);
         let vis = visibility_timeout.unwrap_or(guard.default_visibility);
-        let deadline = now.checked_add(vis).unwrap_or(now);
+        let deadline = now.checked_add(vis).ok_or_else(|| {
+            WorkerDataError::InvalidRequest("visibility timeout overflows monotonic clock".into())
+        })?;
 
         const FRAME_OVERHEAD: usize = 24; // 20-byte RVDR header + 4-byte count
         const PER_ITEM_OVERHEAD: usize = 24; // delivery_id(8) + seq(8) + attempts(4) + len(4)
         let mut used_bytes = FRAME_OVERHEAD;
 
-        let take = max_items.min(guard.ready.len());
+        let take = max_items.min(guard.ready.len()).min(MAX_BATCH_ITEMS);
         let mut out = Vec::with_capacity(take.min(256));
         for _ in 0..take {
             let Some(front) = guard.ready.front() else {
@@ -906,10 +1032,9 @@ impl LocalMultiReaderQueue {
                 break;
             }
             if let Some(mut item) = guard.ready.pop_front() {
-                used_bytes += item_bytes;
+                used_bytes = used_bytes.saturating_add(item_bytes);
                 item.attempts = item.attempts.saturating_add(1);
-                let delivery_id = guard.next_delivery_id;
-                guard.next_delivery_id += 1;
+                let delivery_id = self.delivery_id_gen.fetch_add(1, Ordering::Relaxed);
                 let delivery = QueueDelivery {
                     delivery_id,
                     seq: item.seq,
@@ -924,7 +1049,7 @@ impl LocalMultiReaderQueue {
                         deadline,
                     },
                 );
-                guard.expiries.push(Reverse((deadline, delivery_id)));
+                guard.expiries.insert((deadline, delivery_id));
                 out.push(delivery);
             }
         }
@@ -953,21 +1078,22 @@ impl LocalMultiReaderQueue {
         if max_items == 0 {
             return Vec::new();
         }
-        let deadline = timeout.map(|d| Instant::now() + d);
+        let deadline = timeout.and_then(|d| Instant::now().checked_add(d));
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             let now = Instant::now();
             guard.reclaim_expired_at(now);
             if !guard.ready.is_empty() {
-                let vis = visibility_timeout.unwrap_or(guard.default_visibility);
+                let vis = visibility_timeout
+                    .unwrap_or(guard.default_visibility)
+                    .min(MAX_VISIBILITY_TIMEOUT);
                 let vis_dl = now.checked_add(vis).unwrap_or(now);
-                let take = max_items.min(guard.ready.len());
-                let mut out = Vec::with_capacity(take);
+                let take = max_items.min(guard.ready.len()).min(MAX_BATCH_ITEMS);
+                let mut out = Vec::with_capacity(take.min(256));
                 for _ in 0..take {
                     if let Some(mut item) = guard.ready.pop_front() {
                         item.attempts = item.attempts.saturating_add(1);
-                        let delivery_id = guard.next_delivery_id;
-                        guard.next_delivery_id += 1;
+                        let delivery_id = self.delivery_id_gen.fetch_add(1, Ordering::Relaxed);
                         let delivery = QueueDelivery {
                             delivery_id,
                             seq: item.seq,
@@ -982,14 +1108,14 @@ impl LocalMultiReaderQueue {
                                 deadline: vis_dl,
                             },
                         );
-                        guard.expiries.push(Reverse((vis_dl, delivery_id)));
+                        guard.expiries.insert((vis_dl, delivery_id));
                         out.push(delivery);
                     }
                 }
                 return out;
             }
 
-            let next_expiry = guard.expiries.peek().map(|Reverse((dl, _))| *dl);
+            let next_expiry = guard.expiries.first().map(|&(dl, _)| dl);
             let wake_at = match (deadline, next_expiry) {
                 (Some(a), Some(b)) => Some(a.min(b)),
                 (Some(a), None) => Some(a),
@@ -1033,7 +1159,8 @@ impl LocalMultiReaderQueue {
     pub fn ack_at(&self, delivery_id: u64, now: Instant) -> Result<(), WorkerDataError> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.reclaim_expired_at(now);
-        if guard.in_flight.remove(&delivery_id).is_some() {
+        if let Some(entry) = guard.in_flight.remove(&delivery_id) {
+            guard.expiries.remove(&(entry.deadline, delivery_id));
             Ok(())
         } else {
             Err(WorkerDataError::DeliveryNotFound(delivery_id))
@@ -1046,7 +1173,8 @@ impl LocalMultiReaderQueue {
         guard.reclaim_expired_at(Instant::now());
         let mut acked = 0u32;
         for &id in delivery_ids {
-            if guard.in_flight.remove(&id).is_some() {
+            if let Some(entry) = guard.in_flight.remove(&id) {
+                guard.expiries.remove(&(entry.deadline, id));
                 acked += 1;
             }
         }
@@ -1065,22 +1193,28 @@ impl LocalMultiReaderQueue {
         let Some(entry) = guard.in_flight.remove(&delivery_id) else {
             return Err(WorkerDataError::DeliveryNotFound(delivery_id));
         };
+        guard.expiries.remove(&(entry.deadline, delivery_id));
         guard.ready.push_front(entry.item);
         drop(guard);
         self.ready_cv.notify_one();
         Ok(())
     }
 
-    /// Negative-acknowledge a batch of delivery IDs, returning the count released back to ready.
+    /// Negative-acknowledge a batch of delivery IDs, returning the count released back to ready
+    /// in FIFO order matching `delivery_ids`.
     pub fn nack_batch(&self, delivery_ids: &[u64]) -> u32 {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.reclaim_expired_at(Instant::now());
-        let mut nacked = 0u32;
+        let mut to_requeue = Vec::new();
         for &id in delivery_ids {
             if let Some(entry) = guard.in_flight.remove(&id) {
-                guard.ready.push_front(entry.item);
-                nacked += 1;
+                guard.expiries.remove(&(entry.deadline, id));
+                to_requeue.push(entry.item);
             }
+        }
+        let nacked = to_requeue.len() as u32;
+        for item in to_requeue.into_iter().rev() {
+            guard.ready.push_front(item);
         }
         drop(guard);
         if nacked > 0 {
@@ -1116,5 +1250,12 @@ impl LocalMultiReaderQueue {
     pub fn in_flight_len(&self) -> usize {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.in_flight.len()
+    }
+
+    /// Current number of entries in the visibility expiry index (strictly equal to
+    /// [`Self::in_flight_len`]).
+    pub fn tracked_expiry_count(&self) -> usize {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.expiries.len()
     }
 }

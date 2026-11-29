@@ -5,6 +5,8 @@
 //! response decoders read directly from a reusable `rx_buf`, eliminating per-RPC buffer
 //! allocations on the shared-memory hot path.
 
+use std::time::Duration;
+
 use super::error::WardenDataError;
 
 /// Binary IPC magic for worker-local data rings (`"RVDR"`).
@@ -30,6 +32,34 @@ pub const MAX_NAME_LEN: usize = 4096;
 
 pub const MSG_KIND_REQUEST: u8 = 1;
 pub const MSG_KIND_RESPONSE: u8 = 2;
+
+// Wire `StatusCode` values (must stay identical with `rvisor-worker-data::error::StatusCode`).
+pub const STATUS_INVALID_REQUEST: u16 = 1;
+pub const STATUS_NOT_FOUND: u16 = 2;
+pub const STATUS_QUEUE_FULL: u16 = 3;
+pub const STATUS_DELIVERY_NOT_FOUND: u16 = 4;
+pub const STATUS_UNSUPPORTED_VERSION: u16 = 5;
+pub const STATUS_PROTOCOL: u16 = 6;
+pub const STATUS_UNAUTHORIZED: u16 = 7;
+pub const STATUS_UPSTREAM_UNAVAILABLE: u16 = 8;
+pub const STATUS_MESSAGE_TOO_LARGE: u16 = 9;
+pub const STATUS_INTERNAL: u16 = 10;
+
+/// Convert a [`Duration`] to milliseconds, rounding any non-zero sub-millisecond remainder UP so
+/// non-zero durations (`> 0`) never silently truncate to `0 ms`.
+#[inline]
+pub(crate) fn duration_to_ms_ceil(d: Duration) -> u64 {
+    if d.is_zero() {
+        return 0;
+    }
+    let ms = d.as_millis();
+    let ceil_ms = if !d.subsec_nanos().is_multiple_of(1_000_000) {
+        ms.saturating_add(1)
+    } else {
+        ms
+    };
+    u64::try_from(ceil_ms).unwrap_or(u64::MAX).max(1)
+}
 
 // Request opcodes (must stay byte-for-byte identical with `rvisor-worker-data::proto`).
 pub const OP_HELLO: u8 = 0x01;
@@ -102,6 +132,87 @@ pub struct FrameHeader {
     pub req_id: u64,
     pub payload_len: u32,
 }
+
+/// Zero-copy validated iterator over length-prefixed byte slices (`[len: u32 LE][bytes...]`).
+#[derive(Clone, Copy, Debug)]
+pub struct BatchSliceIter<'a> {
+    bytes: &'a [u8],
+    offset: usize,
+    remaining: usize,
+}
+
+impl<'a> BatchSliceIter<'a> {
+    /// Validate that `count` length-prefixed items exactly span `bytes` without truncation or
+    /// trailing garbage, returning a zero-copy iterator.
+    pub fn parse_exact(bytes: &'a [u8], count: usize) -> Result<Self, WardenDataError> {
+        if count > MAX_BATCH_ITEMS {
+            return Err(WardenDataError::Protocol(format!(
+                "batch count {count} exceeds maximum {MAX_BATCH_ITEMS}"
+            )));
+        }
+        let mut off = 0usize;
+        for _ in 0..count {
+            let end_len = off
+                .checked_add(4)
+                .ok_or_else(|| WardenDataError::Protocol("batch length offset overflow".into()))?;
+            if end_len > bytes.len() {
+                return Err(WardenDataError::Protocol(
+                    "truncated batch item length".into(),
+                ));
+            }
+            let item_len =
+                u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
+                    as usize;
+            let next = end_len
+                .checked_add(item_len)
+                .ok_or_else(|| WardenDataError::Protocol("batch item offset overflow".into()))?;
+            if next > bytes.len() {
+                return Err(WardenDataError::Protocol(
+                    "truncated batch item payload".into(),
+                ));
+            }
+            off = next;
+        }
+        if off != bytes.len() {
+            return Err(WardenDataError::Protocol(
+                "trailing bytes after batch items".into(),
+            ));
+        }
+        Ok(Self {
+            bytes,
+            offset: 0,
+            remaining: count,
+        })
+    }
+}
+
+impl<'a> Iterator for BatchSliceIter<'a> {
+    type Item = &'a [u8];
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.remaining == 0 {
+            return None;
+        }
+        let item_len = u32::from_le_bytes([
+            self.bytes[self.offset],
+            self.bytes[self.offset + 1],
+            self.bytes[self.offset + 2],
+            self.bytes[self.offset + 3],
+        ]) as usize;
+        let start = self.offset + 4;
+        let end = start + item_len;
+        self.offset = end;
+        self.remaining -= 1;
+        Some(&self.bytes[start..end])
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.remaining, Some(self.remaining))
+    }
+}
+
+impl ExactSizeIterator for BatchSliceIter<'_> {}
 
 /// Bounds-checked little-endian binary reader.
 pub struct WireReader<'a> {

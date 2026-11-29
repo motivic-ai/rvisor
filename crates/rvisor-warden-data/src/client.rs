@@ -15,16 +15,16 @@ use rvisor_ring::{RingEndpoint, RingPair};
 
 use super::error::WardenDataError;
 use super::proto::{
-    DEFAULT_WARDEN_SPIN_ITERS, MAX_BATCH_ITEMS, MIN_WORKER_DATA_PROTO_VERSION, MSG_KIND_RESPONSE,
-    OP_ERROR, OP_HELLO_ACK, OP_PONG, OP_QUEUE_ACKED, OP_QUEUE_DELIVERIES, OP_QUEUE_NACKED,
-    OP_QUEUE_OPENED, OP_QUEUE_PUT_ACK, OP_RING_APPENDED, OP_RING_FETCHED, OP_RING_LAGGED,
-    OP_RING_OPENED, OP_RING_SEEKED, OP_UPSTREAM_RELAY_REPLY, QueueDelivery, RingEntry, SeekTarget,
-    WORKER_DATA_PROTO_VERSION, WireReader, decode_error_body, decode_frame_header,
-    decode_ring_lagged_body, encode_hello_into, encode_ping_into, encode_queue_ack_into,
-    encode_queue_create_or_open_into, encode_queue_get_into, encode_queue_nack_into,
-    encode_queue_put_batch_into, encode_ring_append_batch_into, encode_ring_create_or_open_into,
-    encode_ring_fetch_into, encode_ring_seek_into, encode_upstream_relay_into,
-    is_supported_proto_version,
+    BatchSliceIter, DEFAULT_WARDEN_SPIN_ITERS, MAX_BATCH_ITEMS, MIN_WORKER_DATA_PROTO_VERSION,
+    MSG_KIND_RESPONSE, OP_ERROR, OP_HELLO_ACK, OP_PONG, OP_QUEUE_ACKED, OP_QUEUE_DELIVERIES,
+    OP_QUEUE_NACKED, OP_QUEUE_OPENED, OP_QUEUE_PUT_ACK, OP_RING_APPENDED, OP_RING_FETCHED,
+    OP_RING_LAGGED, OP_RING_OPENED, OP_RING_SEEKED, OP_UPSTREAM_RELAY_REPLY, QueueDelivery,
+    RingEntry, SeekTarget, WORKER_DATA_PROTO_VERSION, WireReader, decode_error_body,
+    decode_frame_header, decode_ring_lagged_body, duration_to_ms_ceil, encode_hello_into,
+    encode_ping_into, encode_queue_ack_into, encode_queue_create_or_open_into,
+    encode_queue_get_into, encode_queue_nack_into, encode_queue_put_batch_into,
+    encode_ring_append_batch_into, encode_ring_create_or_open_into, encode_ring_fetch_into,
+    encode_ring_seek_into, encode_upstream_relay_into, is_supported_proto_version,
 };
 use super::snapshot::{SnapshotQueueClaim, SnapshotRingCursor};
 
@@ -95,6 +95,7 @@ pub struct WardenDataClient {
     sandbox_id: u64,
     endpoint: RingEndpoint,
     negotiated_version: u16,
+    hello_done: bool,
     worker_max_msg_len: u32,
     next_req_id: u64,
     timeout: Option<Duration>,
@@ -108,8 +109,9 @@ pub struct WardenDataClient {
     ring_cursors: HashMap<(u64, u64), u64>,
     /// Map of open `queue_id -> queue_name` for snapshot capture.
     queue_names: HashMap<u64, String>,
-    /// Active unacknowledged queue claims (`delivery_id -> (queue_name, seq)`).
-    in_flight_claims: HashMap<u64, (String, u64)>,
+    /// Active unacknowledged queue claims keyed by `(queue_id, delivery_id) -> (queue_name, seq)`
+    /// so claims from distinct queues can never collide even against servers with per-queue IDs.
+    in_flight_claims: HashMap<(u64, u64), (String, u64)>,
 }
 
 impl WardenDataClient {
@@ -136,7 +138,13 @@ impl WardenDataClient {
         timeout: Option<Duration>,
     ) -> Result<Self, WardenDataError> {
         let stream = UnixStream::connect(socket_path.as_ref())?;
+        let sock_timeout = timeout.map(|d| d.max(Duration::from_micros(1)));
+        stream.set_read_timeout(sock_timeout)?;
+        stream.set_write_timeout(sock_timeout)?;
         let endpoint = RingPair::attach_from_peer(&stream, spin_iters)?;
+        let _ = stream.set_read_timeout(None);
+        let _ = stream.set_write_timeout(None);
+        drop(stream);
         Self::connect_endpoint_with_timeout(endpoint, sandbox_id, timeout)
     }
 
@@ -160,6 +168,7 @@ impl WardenDataClient {
             sandbox_id,
             endpoint,
             negotiated_version: WORKER_DATA_PROTO_VERSION,
+            hello_done: false,
             worker_max_msg_len: 0,
             next_req_id: 1,
             timeout,
@@ -198,9 +207,12 @@ impl WardenDataClient {
     pub fn ping(&mut self) -> Result<(), WardenDataError> {
         let req_id = self.alloc_req_id();
         encode_ping_into(&mut self.tx_buf, self.negotiated_version, req_id)?;
-        let op = self.exchange(req_id)?;
+        let (op, _ver) = self.exchange(req_id)?;
         match op {
-            OP_PONG => Ok(()),
+            OP_PONG => {
+                WireReader::new(&self.rx_buf[20..]).expect_eof()?;
+                Ok(())
+            }
             OP_ERROR => Err(decode_error_body(&self.rx_buf[20..])?),
             other => Err(WardenDataError::Protocol(format!(
                 "unexpected response opcode 0x{other:02x} to Ping"
@@ -222,7 +234,7 @@ impl WardenDataClient {
             name,
             capacity,
         )?;
-        let op = self.exchange(req_id)?;
+        let (op, _ver) = self.exchange(req_id)?;
         match op {
             OP_RING_OPENED => {
                 let mut r = WireReader::new(&self.rx_buf[20..]);
@@ -269,7 +281,7 @@ impl WardenDataClient {
             ring_id,
             items,
         )?;
-        let op = self.exchange(req_id)?;
+        let (op, _ver) = self.exchange(req_id)?;
         match op {
             OP_RING_APPENDED => {
                 let mut r = WireReader::new(&self.rx_buf[20..]);
@@ -316,8 +328,9 @@ impl WardenDataClient {
         })
     }
 
-    /// Zero-per-item-allocation Ring fetch: invokes `on_item(seq, payload_slice)` for each entry
-    /// decoded directly out of the client's reusable `rx_buf`.
+    /// Zero-per-item-allocation Ring fetch: validates all slices and exact EOF up-front, then
+    /// invokes `on_item(seq, payload_slice)` for each entry decoded directly out of the client's
+    /// reusable `rx_buf`.
     pub fn ring_fetch_slices<F>(
         &mut self,
         ring_id: u64,
@@ -339,7 +352,7 @@ impl WardenDataClient {
             max_items,
             max_bytes,
         )?;
-        let op = self.exchange(req_id)?;
+        let (op, _ver) = self.exchange(req_id)?;
         match op {
             OP_RING_FETCHED => {
                 let mut r = WireReader::new(&self.rx_buf[20..]);
@@ -347,16 +360,12 @@ impl WardenDataClient {
                 let next_seq = r.get_u64()?;
                 let tail_seq = r.get_u64()?;
                 let count = r.get_u32()? as usize;
-                if count > MAX_BATCH_ITEMS {
-                    return Err(WardenDataError::Protocol(format!(
-                        "RingFetched count {count} exceeds maximum {MAX_BATCH_ITEMS}"
-                    )));
-                }
-                for idx in 0..count {
-                    let payload = r.get_bytes()?;
+                // Validate every slice length + exact EOF BEFORE invoking `on_item` or advancing
+                // tracked cursor state!
+                let iter = BatchSliceIter::parse_exact(r.rest(), count)?;
+                for (idx, payload) in iter.enumerate() {
                     on_item(start_seq.saturating_add(idx as u64), payload);
                 }
-                r.expect_eof()?;
                 self.ring_cursors.insert((ring_id, reader_id), next_seq);
                 Ok(RingFetchMeta {
                     start_seq,
@@ -389,7 +398,7 @@ impl WardenDataClient {
             reader_id,
             target,
         )?;
-        let op = self.exchange(req_id)?;
+        let (op, _ver) = self.exchange(req_id)?;
         match op {
             OP_RING_SEEKED => {
                 let mut r = WireReader::new(&self.rx_buf[20..]);
@@ -420,7 +429,7 @@ impl WardenDataClient {
         default_visibility_timeout: Duration,
     ) -> Result<QueueHandleInfo, WardenDataError> {
         let req_id = self.alloc_req_id();
-        let vis_ms = u64::try_from(default_visibility_timeout.as_millis()).unwrap_or(u64::MAX);
+        let vis_ms = duration_to_ms_ceil(default_visibility_timeout);
         encode_queue_create_or_open_into(
             &mut self.tx_buf,
             self.negotiated_version,
@@ -429,7 +438,7 @@ impl WardenDataClient {
             capacity,
             vis_ms,
         )?;
-        let op = self.exchange(req_id)?;
+        let (op, _ver) = self.exchange(req_id)?;
         match op {
             OP_QUEUE_OPENED => {
                 let mut r = WireReader::new(&self.rx_buf[20..]);
@@ -469,7 +478,7 @@ impl WardenDataClient {
             queue_id,
             items,
         )?;
-        let op = self.exchange(req_id)?;
+        let (op, _ver) = self.exchange(req_id)?;
         match op {
             OP_QUEUE_PUT_ACK => {
                 let mut r = WireReader::new(&self.rx_buf[20..]);
@@ -491,7 +500,8 @@ impl WardenDataClient {
     }
 
     /// Claim up to `max_items` deliveries from `queue_id` with an optional visibility timeout
-    /// (`Duration::ZERO` uses the queue's default visibility timeout).
+    /// (`Duration::ZERO` uses the queue's default visibility timeout; non-zero sub-millisecond
+    /// durations round up to `1 ms`).
     pub fn queue_get(
         &mut self,
         queue_id: u64,
@@ -500,7 +510,7 @@ impl WardenDataClient {
         visibility_timeout: Duration,
     ) -> Result<Vec<QueueDelivery>, WardenDataError> {
         let req_id = self.alloc_req_id();
-        let vis_ms = u64::try_from(visibility_timeout.as_millis()).unwrap_or(u64::MAX);
+        let vis_ms = duration_to_ms_ceil(visibility_timeout);
         encode_queue_get_into(
             &mut self.tx_buf,
             self.negotiated_version,
@@ -510,7 +520,7 @@ impl WardenDataClient {
             max_items,
             vis_ms,
         )?;
-        let op = self.exchange(req_id)?;
+        let (op, _ver) = self.exchange(req_id)?;
         match op {
             OP_QUEUE_DELIVERIES => {
                 let mut r = WireReader::new(&self.rx_buf[20..]);
@@ -520,19 +530,21 @@ impl WardenDataClient {
                         "QueueDeliveries count {count} exceeds maximum {MAX_BATCH_ITEMS}"
                     )));
                 }
+                let min_bytes = count.checked_mul(24).ok_or_else(|| {
+                    WardenDataError::Protocol("QueueDeliveries byte length overflow".into())
+                })?;
+                if r.remaining() < min_bytes {
+                    return Err(WardenDataError::Protocol(format!(
+                        "truncated QueueDeliveries frame: count={count} requires at least {min_bytes} bytes, only {} remaining",
+                        r.remaining()
+                    )));
+                }
                 let mut items = Vec::with_capacity(count);
-                let qname = self
-                    .queue_names
-                    .get(&queue_id)
-                    .cloned()
-                    .unwrap_or_else(|| format!("queue:{queue_id}"));
                 for _ in 0..count {
                     let delivery_id = r.get_u64()?;
                     let seq = r.get_u64()?;
                     let attempts = r.get_u32()?;
                     let payload = r.get_bytes()?.to_vec();
-                    self.in_flight_claims
-                        .insert(delivery_id, (qname.clone(), seq));
                     items.push(QueueDelivery {
                         delivery_id,
                         seq,
@@ -541,6 +553,15 @@ impl WardenDataClient {
                     });
                 }
                 r.expect_eof()?;
+                let qname = self
+                    .queue_names
+                    .get(&queue_id)
+                    .cloned()
+                    .unwrap_or_else(|| format!("queue:{queue_id}"));
+                for item in &items {
+                    self.in_flight_claims
+                        .insert((queue_id, item.delivery_id), (qname.clone(), item.seq));
+                }
                 Ok(items)
             }
             OP_ERROR => Err(decode_error_body(&self.rx_buf[20..])?),
@@ -564,14 +585,14 @@ impl WardenDataClient {
             queue_id,
             delivery_ids,
         )?;
-        let op = self.exchange(req_id)?;
+        let (op, _ver) = self.exchange(req_id)?;
         match op {
             OP_QUEUE_ACKED => {
                 let mut r = WireReader::new(&self.rx_buf[20..]);
                 let count = r.get_u32()?;
                 r.expect_eof()?;
-                for id in delivery_ids {
-                    self.in_flight_claims.remove(id);
+                for &id in delivery_ids {
+                    self.in_flight_claims.remove(&(queue_id, id));
                 }
                 Ok(count)
             }
@@ -596,14 +617,14 @@ impl WardenDataClient {
             queue_id,
             delivery_ids,
         )?;
-        let op = self.exchange(req_id)?;
+        let (op, _ver) = self.exchange(req_id)?;
         match op {
             OP_QUEUE_NACKED => {
                 let mut r = WireReader::new(&self.rx_buf[20..]);
                 let count = r.get_u32()?;
                 r.expect_eof()?;
-                for id in delivery_ids {
-                    self.in_flight_claims.remove(id);
+                for &id in delivery_ids {
+                    self.in_flight_claims.remove(&(queue_id, id));
                 }
                 Ok(count)
             }
@@ -628,7 +649,7 @@ impl WardenDataClient {
             object_id,
             payload,
         )?;
-        let op = self.exchange(req_id)?;
+        let (op, _ver) = self.exchange(req_id)?;
         match op {
             OP_UPSTREAM_RELAY_REPLY => {
                 let mut r = WireReader::new(&self.rx_buf[20..]);
@@ -670,13 +691,20 @@ impl WardenDataClient {
         let mut out: Vec<SnapshotQueueClaim> = self
             .in_flight_claims
             .iter()
-            .map(|(&delivery_id, (queue_name, seq))| SnapshotQueueClaim {
-                queue_name: queue_name.clone(),
-                delivery_id,
-                seq: *seq,
-            })
+            .map(
+                |(&(_queue_id, delivery_id), (queue_name, seq))| SnapshotQueueClaim {
+                    queue_name: queue_name.clone(),
+                    delivery_id,
+                    seq: *seq,
+                },
+            )
             .collect();
-        out.sort_by_key(|c| c.delivery_id);
+        out.sort_by(|a, b| {
+            a.queue_name
+                .cmp(&b.queue_name)
+                .then(a.delivery_id.cmp(&b.delivery_id))
+                .then(a.seq.cmp(&b.seq))
+        });
         out
     }
 
@@ -713,7 +741,7 @@ impl WardenDataClient {
             WORKER_DATA_PROTO_VERSION,
             self.sandbox_id,
         )?;
-        let op = self.exchange(req_id)?;
+        let (op, header_version) = self.exchange(req_id)?;
         match op {
             OP_HELLO_ACK => {
                 let mut r = WireReader::new(&self.rx_buf[20..]);
@@ -727,8 +755,16 @@ impl WardenDataClient {
                         max: WORKER_DATA_PROTO_VERSION,
                     });
                 }
+                if header_version != negotiated {
+                    return Err(WardenDataError::UnsupportedVersion {
+                        found: header_version,
+                        min: negotiated,
+                        max: negotiated,
+                    });
+                }
                 self.negotiated_version = negotiated;
                 self.worker_max_msg_len = worker_max_msg_len;
+                self.hello_done = true;
                 Ok(())
             }
             OP_ERROR => Err(decode_error_body(&self.rx_buf[20..])?),
@@ -746,9 +782,9 @@ impl WardenDataClient {
     }
 
     /// Send `self.tx_buf` and receive the matching response directly into `self.rx_buf` with zero
-    /// buffer reallocations, validating header framing and `req_id`.
+    /// buffer reallocations, validating header framing, wire version, and `req_id`.
     #[inline]
-    fn exchange(&mut self, expected_req_id: u64) -> Result<u8, WardenDataError> {
+    fn exchange(&mut self, expected_req_id: u64) -> Result<(u8, u16), WardenDataError> {
         let max_tx = self.endpoint.tx().max_msg_len() as usize;
         if self.tx_buf.len() > max_tx {
             return Err(WardenDataError::MessageTooLarge {
@@ -766,12 +802,26 @@ impl WardenDataClient {
                 hdr.msg_kind
             )));
         }
+        if !is_supported_proto_version(hdr.version) {
+            return Err(WardenDataError::UnsupportedVersion {
+                found: hdr.version,
+                min: MIN_WORKER_DATA_PROTO_VERSION,
+                max: WORKER_DATA_PROTO_VERSION,
+            });
+        }
+        if self.hello_done && hdr.version != self.negotiated_version {
+            return Err(WardenDataError::UnsupportedVersion {
+                found: hdr.version,
+                min: self.negotiated_version,
+                max: self.negotiated_version,
+            });
+        }
         if hdr.req_id != expected_req_id && hdr.op_code != OP_ERROR {
             return Err(WardenDataError::Protocol(format!(
                 "RVDR req_id mismatch: expected {expected_req_id}, got {}",
                 hdr.req_id
             )));
         }
-        Ok(hdr.op_code)
+        Ok((hdr.op_code, hdr.version))
     }
 }

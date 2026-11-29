@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::fs;
 use std::io::ErrorKind;
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -24,19 +24,40 @@ use rvisor_ring::{
 
 use crate::error::{StatusCode, WorkerDataError};
 use crate::proto::{
-    DEFAULT_DATA_MAX_MSG_LEN, DEFAULT_DATA_RING_CAPACITY, DEFAULT_DATA_SPIN_ITERS, RequestView,
-    WORKER_DATA_PROTO_VERSION, decode_request_view, default_data_ring_pair_config,
+    DEFAULT_DATA_MAX_MSG_LEN, DEFAULT_DATA_RING_CAPACITY, DEFAULT_DATA_SPIN_ITERS, RVDR_HEADER_LEN,
+    RequestView, WORKER_DATA_PROTO_VERSION, decode_request_view, default_data_ring_pair_config,
     encode_error_into, encode_hello_ack_into, encode_pong_into, encode_queue_acked_into,
     encode_queue_deliveries_into, encode_queue_nacked_into, encode_queue_opened_into,
     encode_queue_put_ack_into, encode_ring_appended_into, encode_ring_lagged_into,
     encode_ring_opened_into, encode_ring_seeked_into, encode_upstream_reply_into,
-    negotiate_version,
+    negotiate_version, truncate_utf8,
 };
-use crate::shm_queue::LocalMultiReaderQueue;
+use crate::shm_queue::{LocalMultiReaderQueue, MAX_VISIBILITY_TIMEOUT, MAX_VISIBILITY_TIMEOUT_MS};
 use crate::shm_ring::LocalRing;
 
 /// Socket timeout applied only during the initial Unix-socket `RingPair` `SCM_RIGHTS` handshake.
 const HANDSHAKE_SOCK_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Default upper bound on per-Ring entry retention capacity (`1,048,576` entries).
+pub const DEFAULT_MAX_RING_CAPACITY: u32 = 1_048_576;
+
+/// Default upper bound on per-Queue entry capacity (`1,048,576` entries).
+pub const DEFAULT_MAX_QUEUE_CAPACITY: u32 = 1_048_576;
+
+/// Default maximum number of distinct local Rings per daemon.
+pub const DEFAULT_MAX_RINGS: usize = 1024;
+
+/// Default maximum number of distinct local Queues per daemon.
+pub const DEFAULT_MAX_QUEUES: usize = 1024;
+
+/// Default maximum number of concurrent client sessions per daemon.
+pub const DEFAULT_MAX_SESSIONS: usize = 1024;
+
+/// Default maximum number of distinct `(sandbox_id, reader_id)` cursors tracked per Ring.
+pub const DEFAULT_MAX_READERS_PER_RING: usize = 1024;
+
+/// Default maximum time a newly attached session has to send its initial `Hello` frame.
+pub const DEFAULT_HELLO_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Optional upstream forwarding hook installed on [`WorkerDataDaemon`] for remote data objects
 /// (e.g. forwarding `RVDT` payloads to `rvisor-infra-data` across the cluster).
@@ -60,10 +81,24 @@ pub struct WorkerDataConfig {
     pub ring_config: RingPairConfig,
     /// Default bounded entry retention for newly created local Rings when caller passes `0`.
     pub default_ring_capacity: u32,
+    /// Hard upper bound on client-requested local Ring capacity (defends against remote OOM).
+    pub max_ring_capacity: u32,
     /// Default bounded capacity for newly created local Queues when caller passes `0`.
     pub default_queue_capacity: u32,
+    /// Hard upper bound on client-requested local Queue capacity (defends against remote OOM).
+    pub max_queue_capacity: u32,
+    /// Maximum number of distinct local Rings allowed in the daemon catalog.
+    pub max_rings: usize,
+    /// Maximum number of distinct local Queues allowed in the daemon catalog.
+    pub max_queues: usize,
+    /// Maximum number of concurrent client sessions accepted by the daemon.
+    pub max_sessions: usize,
+    /// Maximum number of distinct `(sandbox_id, reader_id)` cursors tracked per Ring.
+    pub max_readers_per_ring: usize,
     /// Default visibility timeout for newly created local Queues when caller passes `0`.
     pub default_visibility_timeout: Duration,
+    /// Maximum time a newly attached session may remain idle before sending `Hello`.
+    pub hello_timeout: Duration,
     /// Poll interval used by session loops so shutdown/drop exits promptly without affecting
     /// active adaptive-spin RTT.
     pub session_poll_interval: Duration,
@@ -76,8 +111,15 @@ impl Default for WorkerDataConfig {
         Self {
             ring_config: default_data_ring_pair_config(),
             default_ring_capacity: 65_536,
+            max_ring_capacity: DEFAULT_MAX_RING_CAPACITY,
             default_queue_capacity: 65_536,
+            max_queue_capacity: DEFAULT_MAX_QUEUE_CAPACITY,
+            max_rings: DEFAULT_MAX_RINGS,
+            max_queues: DEFAULT_MAX_QUEUES,
+            max_sessions: DEFAULT_MAX_SESSIONS,
+            max_readers_per_ring: DEFAULT_MAX_READERS_PER_RING,
             default_visibility_timeout: Duration::from_secs(30),
+            hello_timeout: DEFAULT_HELLO_TIMEOUT,
             session_poll_interval: Duration::from_millis(25),
             peer_cred_validator: None,
         }
@@ -89,11 +131,18 @@ impl fmt::Debug for WorkerDataConfig {
         f.debug_struct("WorkerDataConfig")
             .field("ring_config", &self.ring_config)
             .field("default_ring_capacity", &self.default_ring_capacity)
+            .field("max_ring_capacity", &self.max_ring_capacity)
             .field("default_queue_capacity", &self.default_queue_capacity)
+            .field("max_queue_capacity", &self.max_queue_capacity)
+            .field("max_rings", &self.max_rings)
+            .field("max_queues", &self.max_queues)
+            .field("max_sessions", &self.max_sessions)
+            .field("max_readers_per_ring", &self.max_readers_per_ring)
             .field(
                 "default_visibility_timeout",
                 &self.default_visibility_timeout,
             )
+            .field("hello_timeout", &self.hello_timeout)
             .field("session_poll_interval", &self.session_poll_interval)
             .field(
                 "has_peer_cred_validator",
@@ -137,6 +186,8 @@ struct DaemonShared {
     config: WorkerDataConfig,
     catalog: RwLock<ObjectCatalog>,
     upstream: RwLock<Option<Arc<dyn UpstreamDataRelay>>>,
+    /// Daemon-wide monotonic queue delivery ID generator preventing cross-queue ID collisions.
+    next_delivery_id: Arc<AtomicU64>,
     accepted_sessions: AtomicU64,
     active_sessions: AtomicU64,
     requests_handled: AtomicU64,
@@ -144,6 +195,24 @@ struct DaemonShared {
 }
 
 impl DaemonShared {
+    fn try_acquire_session_slot(self: &Arc<Self>) -> Option<SessionPermit> {
+        loop {
+            let cur = self.active_sessions.load(Ordering::Acquire);
+            if cur as usize >= self.config.max_sessions {
+                return None;
+            }
+            if self
+                .active_sessions
+                .compare_exchange(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return Some(SessionPermit {
+                    shared: Arc::clone(self),
+                });
+            }
+        }
+    }
+
     fn create_or_open_ring(
         &self,
         name: &str,
@@ -153,6 +222,12 @@ impl DaemonShared {
             return Err(WorkerDataError::InvalidRequest(
                 "ring name must not be empty".into(),
             ));
+        }
+        if requested_capacity > self.config.max_ring_capacity {
+            return Err(WorkerDataError::InvalidRequest(format!(
+                "requested ring capacity {requested_capacity} exceeds max_ring_capacity {}",
+                self.config.max_ring_capacity
+            )));
         }
         {
             let cat = self.catalog.read().unwrap_or_else(|e| e.into_inner());
@@ -168,12 +243,21 @@ impl DaemonShared {
         {
             return Ok((id, Arc::clone(ring)));
         }
+        if cat.rings.len() >= self.config.max_rings {
+            return Err(WorkerDataError::InvalidRequest(format!(
+                "ring limit {} reached",
+                self.config.max_rings
+            )));
+        }
         let cap = if requested_capacity == 0 {
             self.config.default_ring_capacity
         } else {
             requested_capacity
         };
-        let ring = Arc::new(LocalRing::new(cap)?);
+        let ring = Arc::new(LocalRing::with_max_readers(
+            cap,
+            self.config.max_readers_per_ring,
+        )?);
         let id = cat.next_id;
         cat.next_id += 1;
         cat.rings_by_name.insert(name.to_owned(), id);
@@ -202,6 +286,17 @@ impl DaemonShared {
                 "queue name must not be empty".into(),
             ));
         }
+        if requested_capacity > self.config.max_queue_capacity {
+            return Err(WorkerDataError::InvalidRequest(format!(
+                "requested queue capacity {requested_capacity} exceeds max_queue_capacity {}",
+                self.config.max_queue_capacity
+            )));
+        }
+        if default_visibility_ms > MAX_VISIBILITY_TIMEOUT_MS {
+            return Err(WorkerDataError::InvalidRequest(format!(
+                "default visibility timeout {default_visibility_ms}ms exceeds maximum {MAX_VISIBILITY_TIMEOUT_MS}ms"
+            )));
+        }
         {
             let cat = self.catalog.read().unwrap_or_else(|e| e.into_inner());
             if let Some(&id) = cat.queues_by_name.get(name)
@@ -216,6 +311,12 @@ impl DaemonShared {
         {
             return Ok((id, Arc::clone(q)));
         }
+        if cat.queues.len() >= self.config.max_queues {
+            return Err(WorkerDataError::InvalidRequest(format!(
+                "queue limit {} reached",
+                self.config.max_queues
+            )));
+        }
         let cap = if requested_capacity == 0 {
             self.config.default_queue_capacity
         } else {
@@ -226,7 +327,11 @@ impl DaemonShared {
         } else {
             Duration::from_millis(default_visibility_ms)
         };
-        let queue = Arc::new(LocalMultiReaderQueue::new(cap, vis)?);
+        let queue = Arc::new(LocalMultiReaderQueue::with_delivery_id_generator(
+            cap,
+            vis,
+            Arc::clone(&self.next_delivery_id),
+        )?);
         let id = cat.next_id;
         cat.next_id += 1;
         cat.queues_by_name.insert(name.to_owned(), id);
@@ -276,11 +381,70 @@ impl WorkerDataDaemon {
     /// Construct a new [`WorkerDataDaemon`] with the given configuration.
     pub fn new(config: WorkerDataConfig) -> Result<Self, WorkerDataError> {
         config.ring_config.validate()?;
+        if config.max_ring_capacity == 0 {
+            return Err(WorkerDataError::InvalidConfig(
+                "max_ring_capacity must be >= 1".into(),
+            ));
+        }
+        if config.default_ring_capacity == 0
+            || config.default_ring_capacity > config.max_ring_capacity
+        {
+            return Err(WorkerDataError::InvalidConfig(format!(
+                "default_ring_capacity ({}) must be in 1..={}",
+                config.default_ring_capacity, config.max_ring_capacity
+            )));
+        }
+        if config.max_queue_capacity == 0 {
+            return Err(WorkerDataError::InvalidConfig(
+                "max_queue_capacity must be >= 1".into(),
+            ));
+        }
+        if config.default_queue_capacity == 0
+            || config.default_queue_capacity > config.max_queue_capacity
+        {
+            return Err(WorkerDataError::InvalidConfig(format!(
+                "default_queue_capacity ({}) must be in 1..={}",
+                config.default_queue_capacity, config.max_queue_capacity
+            )));
+        }
+        if config.max_rings == 0 {
+            return Err(WorkerDataError::InvalidConfig(
+                "max_rings must be >= 1".into(),
+            ));
+        }
+        if config.max_queues == 0 {
+            return Err(WorkerDataError::InvalidConfig(
+                "max_queues must be >= 1".into(),
+            ));
+        }
+        if config.max_sessions == 0 {
+            return Err(WorkerDataError::InvalidConfig(
+                "max_sessions must be >= 1".into(),
+            ));
+        }
+        if config.max_readers_per_ring == 0 {
+            return Err(WorkerDataError::InvalidConfig(
+                "max_readers_per_ring must be >= 1".into(),
+            ));
+        }
+        if config.default_visibility_timeout > MAX_VISIBILITY_TIMEOUT {
+            return Err(WorkerDataError::InvalidConfig(format!(
+                "default_visibility_timeout {}ms exceeds maximum {}ms",
+                config.default_visibility_timeout.as_millis(),
+                MAX_VISIBILITY_TIMEOUT_MS
+            )));
+        }
+        if config.hello_timeout.is_zero() {
+            return Err(WorkerDataError::InvalidConfig(
+                "hello_timeout must be > 0".into(),
+            ));
+        }
         Ok(Self {
             shared: Arc::new(DaemonShared {
                 config,
                 catalog: RwLock::new(ObjectCatalog::new()),
                 upstream: RwLock::new(None),
+                next_delivery_id: Arc::new(AtomicU64::new(1)),
                 accepted_sessions: AtomicU64::new(0),
                 active_sessions: AtomicU64::new(0),
                 requests_handled: AtomicU64::new(0),
@@ -323,6 +487,7 @@ impl WorkerDataDaemon {
         }
 
         let listener = UnixListener::bind(&path)?;
+        listener.set_nonblocking(true)?;
         let shared = Arc::clone(&self.shared);
         let sessions = Arc::new(Mutex::new(Vec::<JoinHandle<()>>::new()));
         let sessions_accept = Arc::clone(&sessions);
@@ -423,9 +588,16 @@ impl WorkerDataHandle {
         if shared.shutdown.load(Ordering::Acquire) {
             return Err(WorkerDataError::Closed);
         }
+        reap_finished_sessions(&self.session_threads);
+        let Some(permit) = shared.try_acquire_session_slot() else {
+            return Err(WorkerDataError::InvalidRequest(format!(
+                "max concurrent sessions ({}) reached",
+                shared.config.max_sessions
+            )));
+        };
         let handle = thread::Builder::new()
             .name("worker-data-sess".into())
-            .spawn(move || serve_session(shared, endpoint))?;
+            .spawn(move || serve_session(shared, endpoint, permit))?;
         push_session_handle(&self.session_threads, handle);
         Ok(())
     }
@@ -444,10 +616,6 @@ impl WorkerDataHandle {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take();
-        if let Some(path) = &sock_path {
-            // Unblock `listener.incoming()` promptly.
-            let _ = UnixStream::connect(path);
-        }
 
         if let Some(handle) = self
             .listener_thread
@@ -480,6 +648,19 @@ impl Drop for WorkerDataHandle {
     }
 }
 
+fn reap_finished_sessions(threads: &Mutex<Vec<JoinHandle<()>>>) {
+    let mut guard = threads.lock().unwrap_or_else(|e| e.into_inner());
+    let mut i = 0;
+    while i < guard.len() {
+        if guard[i].is_finished() {
+            let finished = guard.swap_remove(i);
+            let _ = finished.join();
+        } else {
+            i += 1;
+        }
+    }
+}
+
 fn push_session_handle(threads: &Mutex<Vec<JoinHandle<()>>>, handle: JoinHandle<()>) {
     let mut guard = threads.lock().unwrap_or_else(|e| e.into_inner());
     let mut i = 0;
@@ -499,72 +680,111 @@ fn accept_unix_loop(
     shared: Arc<DaemonShared>,
     sessions: Arc<Mutex<Vec<JoinHandle<()>>>>,
 ) {
-    for incoming in listener.incoming() {
-        if shared.shutdown.load(Ordering::Acquire) {
-            break;
-        }
-        let Ok(stream) = incoming else {
-            if shared.shutdown.load(Ordering::Acquire) {
-                break;
-            }
-            continue;
-        };
-        if shared.shutdown.load(Ordering::Acquire) {
-            break;
-        }
+    let idle_sleep = shared
+        .config
+        .session_poll_interval
+        .clamp(Duration::from_millis(1), Duration::from_millis(5));
 
-        let conn_shared = Arc::clone(&shared);
-        if let Ok(handle) = thread::Builder::new()
-            .name("worker-data-unix-sess".into())
-            .spawn(move || {
-                let _ = stream.set_read_timeout(Some(HANDSHAKE_SOCK_TIMEOUT));
-                let _ = stream.set_write_timeout(Some(HANDSHAKE_SOCK_TIMEOUT));
-
-                // Authenticate connecting peer credentials via `SO_PEERCRED` before allocating
-                // shared-memory rings.
-                let Ok(cred) = peer_cred(&stream) else {
-                    return;
+    while !shared.shutdown.load(Ordering::Acquire) {
+        match listener.accept() {
+            Ok((stream, _addr)) => {
+                if shared.shutdown.load(Ordering::Acquire) {
+                    break;
+                }
+                reap_finished_sessions(&sessions);
+                let Some(permit) = shared.try_acquire_session_slot() else {
+                    drop(stream);
+                    continue;
                 };
-                if let Some(validator) = &conn_shared.config.peer_cred_validator
-                    && validator(cred).is_err()
-                {
-                    return;
+                if stream.set_nonblocking(false).is_err() {
+                    drop(permit);
+                    drop(stream);
+                    continue;
                 }
 
-                // Daemon creates the sealed `RingPair` with daemon-enforced size quotas and passes
-                // the client half's 6 fds over `SCM_RIGHTS`.
-                let Ok(endpoint) = RingPair::send_to_peer(&stream, conn_shared.config.ring_config)
-                else {
-                    return;
-                };
-                let _ = stream.set_read_timeout(None);
-                let _ = stream.set_write_timeout(None);
-                serve_session(conn_shared, endpoint);
-            })
-        {
-            push_session_handle(&sessions, handle);
+                let conn_shared = Arc::clone(&shared);
+                if let Ok(handle) = thread::Builder::new()
+                    .name("worker-data-unix-sess".into())
+                    .spawn(move || {
+                        let _ = stream.set_read_timeout(Some(HANDSHAKE_SOCK_TIMEOUT));
+                        let _ = stream.set_write_timeout(Some(HANDSHAKE_SOCK_TIMEOUT));
+
+                        // Authenticate connecting peer credentials via `SO_PEERCRED` before
+                        // allocating shared-memory rings.
+                        let Ok(cred) = peer_cred(&stream) else {
+                            return;
+                        };
+                        if let Some(validator) = &conn_shared.config.peer_cred_validator
+                            && validator(cred).is_err()
+                        {
+                            return;
+                        }
+
+                        // Daemon creates the sealed `RingPair` with daemon-enforced size quotas
+                        // and passes the client half's 6 fds over `SCM_RIGHTS`.
+                        let Ok(endpoint) =
+                            RingPair::send_to_peer(&stream, conn_shared.config.ring_config)
+                        else {
+                            return;
+                        };
+                        // Clear handshake timeouts and immediately drop the duplicate Unix socket
+                        // FD (RingEndpoint already owns its companion clone) so sessions never
+                        // leak an extra FD.
+                        let _ = stream.set_read_timeout(None);
+                        let _ = stream.set_write_timeout(None);
+                        drop(stream);
+
+                        serve_session(conn_shared, endpoint, permit);
+                    })
+                {
+                    push_session_handle(&sessions, handle);
+                }
+            }
+            Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                reap_finished_sessions(&sessions);
+                thread::sleep(idle_sleep);
+            }
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => {
+                if shared.shutdown.load(Ordering::Acquire) {
+                    break;
+                }
+                thread::sleep(idle_sleep);
+            }
         }
     }
 }
 
-struct ActiveSessionGuard {
+struct SessionPermit {
     shared: Arc<DaemonShared>,
 }
 
-impl Drop for ActiveSessionGuard {
+impl Drop for SessionPermit {
     fn drop(&mut self) {
-        self.shared.active_sessions.fetch_sub(1, Ordering::Relaxed);
+        self.shared.active_sessions.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
-fn serve_session(shared: Arc<DaemonShared>, mut endpoint: RingEndpoint) {
-    shared.accepted_sessions.fetch_add(1, Ordering::Relaxed);
-    shared.active_sessions.fetch_add(1, Ordering::Relaxed);
-    let _active_guard = ActiveSessionGuard {
-        shared: Arc::clone(&shared),
-    };
+fn encode_error_fitting_frame(
+    out: &mut Vec<u8>,
+    version: u16,
+    req_id: u64,
+    code: StatusCode,
+    message: &str,
+    max_frame_bytes: usize,
+) -> Result<(), WorkerDataError> {
+    let max_msg_bytes = max_frame_bytes.saturating_sub(RVDR_HEADER_LEN + 6);
+    let capped = truncate_utf8(message, max_msg_bytes);
+    encode_error_into(out, version, req_id, code, capped)
+}
 
-    let poll_interval = shared.config.session_poll_interval;
+fn serve_session(shared: Arc<DaemonShared>, mut endpoint: RingEndpoint, _permit: SessionPermit) {
+    shared.accepted_sessions.fetch_add(1, Ordering::Relaxed);
+
+    let poll_interval = shared
+        .config
+        .session_poll_interval
+        .max(Duration::from_millis(1));
     let max_frame_bytes = endpoint.tx().max_msg_len() as usize;
 
     // Reusable per-session scratch buffers (zero allocation per RPC on the hot path!).
@@ -572,14 +792,26 @@ fn serve_session(shared: Arc<DaemonShared>, mut endpoint: RingEndpoint) {
     let mut tx_buf = Vec::with_capacity(max_frame_bytes.min(64 * 1024));
     let mut delivery_id_scratch = Vec::<u64>::with_capacity(64);
 
-    // Phase 1: Version-negotiating `Hello` handshake.
+    // Phase 1: Version-negotiating `Hello` handshake (bounded by `hello_timeout`).
+    let hello_deadline = Instant::now().checked_add(shared.config.hello_timeout);
     let (sandbox_id, negotiated_version) = loop {
         if shared.shutdown.load(Ordering::Acquire) {
             endpoint.close();
             return;
         }
+        let step = match hello_deadline {
+            Some(dl) => {
+                let now = Instant::now();
+                if now >= dl {
+                    endpoint.close();
+                    return;
+                }
+                dl.duration_since(now).min(poll_interval)
+            }
+            None => poll_interval,
+        };
         rx_buf.clear();
-        match endpoint.recv_blocking(&mut rx_buf, Some(poll_interval)) {
+        match endpoint.recv_blocking(&mut rx_buf, Some(step)) {
             Ok(_) => {}
             Err(RingError::TimedOut) => continue,
             Err(_) => {
@@ -592,9 +824,23 @@ fn serve_session(shared: Arc<DaemonShared>, mut endpoint: RingEndpoint) {
             Ok(f) => f,
             Err(err) => {
                 let (code, msg) = err.to_wire();
-                if encode_error_into(&mut tx_buf, WORKER_DATA_PROTO_VERSION, 0, code, &msg).is_ok()
+                if encode_error_fitting_frame(
+                    &mut tx_buf,
+                    WORKER_DATA_PROTO_VERSION,
+                    0,
+                    code,
+                    &msg,
+                    max_frame_bytes,
+                )
+                .is_ok()
                 {
-                    let _ = endpoint.send_blocking(&tx_buf, Some(Duration::from_secs(5)));
+                    let _ = send_with_shutdown(
+                        &mut endpoint,
+                        &tx_buf,
+                        &shared.shutdown,
+                        poll_interval,
+                        Duration::from_secs(5),
+                    );
                 }
                 endpoint.close();
                 return;
@@ -607,14 +853,24 @@ fn serve_session(shared: Arc<DaemonShared>, mut endpoint: RingEndpoint) {
             sandbox_id,
         } = frame.request
         else {
-            let _ = encode_error_into(
+            if encode_error_fitting_frame(
                 &mut tx_buf,
                 WORKER_DATA_PROTO_VERSION,
                 frame.header.req_id,
                 StatusCode::Protocol,
                 "first RVDR request on session must be Hello",
-            );
-            let _ = endpoint.send_blocking(&tx_buf, Some(Duration::from_secs(5)));
+                max_frame_bytes,
+            )
+            .is_ok()
+            {
+                let _ = send_with_shutdown(
+                    &mut endpoint,
+                    &tx_buf,
+                    &shared.shutdown,
+                    poll_interval,
+                    Duration::from_secs(5),
+                );
+            }
             endpoint.close();
             return;
         };
@@ -623,14 +879,24 @@ fn serve_session(shared: Arc<DaemonShared>, mut endpoint: RingEndpoint) {
             Ok(v) => v,
             Err(err) => {
                 let (code, msg) = err.to_wire();
-                let _ = encode_error_into(
+                if encode_error_fitting_frame(
                     &mut tx_buf,
                     WORKER_DATA_PROTO_VERSION,
                     frame.header.req_id,
                     code,
                     &msg,
-                );
-                let _ = endpoint.send_blocking(&tx_buf, Some(Duration::from_secs(5)));
+                    max_frame_bytes,
+                )
+                .is_ok()
+                {
+                    let _ = send_with_shutdown(
+                        &mut endpoint,
+                        &tx_buf,
+                        &shared.shutdown,
+                        poll_interval,
+                        Duration::from_secs(5),
+                    );
+                }
                 endpoint.close();
                 return;
             }
@@ -644,9 +910,14 @@ fn serve_session(shared: Arc<DaemonShared>, mut endpoint: RingEndpoint) {
             endpoint.tx().max_msg_len(),
         )
         .is_err()
-            || endpoint
-                .send_blocking(&tx_buf, Some(Duration::from_secs(5)))
-                .is_err()
+            || send_with_shutdown(
+                &mut endpoint,
+                &tx_buf,
+                &shared.shutdown,
+                poll_interval,
+                Duration::from_secs(5),
+            )
+            .is_err()
         {
             endpoint.close();
             return;
@@ -672,8 +943,24 @@ fn serve_session(shared: Arc<DaemonShared>, mut endpoint: RingEndpoint) {
             Ok(f) => f,
             Err(err) => {
                 let (code, msg) = err.to_wire();
-                let _ = encode_error_into(&mut tx_buf, negotiated_version, 0, code, &msg);
-                let _ = endpoint.send_blocking(&tx_buf, Some(Duration::from_secs(5)));
+                if encode_error_fitting_frame(
+                    &mut tx_buf,
+                    negotiated_version,
+                    0,
+                    code,
+                    &msg,
+                    max_frame_bytes,
+                )
+                .is_ok()
+                {
+                    let _ = send_with_shutdown(
+                        &mut endpoint,
+                        &tx_buf,
+                        &shared.shutdown,
+                        poll_interval,
+                        Duration::from_secs(5),
+                    );
+                }
                 break;
             }
         };
@@ -686,8 +973,24 @@ fn serve_session(shared: Arc<DaemonShared>, mut endpoint: RingEndpoint) {
                 max: negotiated_version,
             };
             let (code, msg) = err.to_wire();
-            let _ = encode_error_into(&mut tx_buf, negotiated_version, req_id, code, &msg);
-            let _ = endpoint.send_blocking(&tx_buf, Some(Duration::from_secs(5)));
+            if encode_error_fitting_frame(
+                &mut tx_buf,
+                negotiated_version,
+                req_id,
+                code,
+                &msg,
+                max_frame_bytes,
+            )
+            .is_ok()
+            {
+                let _ = send_with_shutdown(
+                    &mut endpoint,
+                    &tx_buf,
+                    &shared.shutdown,
+                    poll_interval,
+                    Duration::from_secs(5),
+                );
+            }
             break;
         }
 
@@ -704,7 +1007,16 @@ fn serve_session(shared: Arc<DaemonShared>, mut endpoint: RingEndpoint) {
 
         if let Err(err) = encode_res {
             let (code, msg) = err.to_wire();
-            if encode_error_into(&mut tx_buf, negotiated_version, req_id, code, &msg).is_err() {
+            if encode_error_fitting_frame(
+                &mut tx_buf,
+                negotiated_version,
+                req_id,
+                code,
+                &msg,
+                max_frame_bytes,
+            )
+            .is_err()
+            {
                 break;
             }
         }
@@ -715,7 +1027,16 @@ fn serve_session(shared: Arc<DaemonShared>, mut endpoint: RingEndpoint) {
                 max: max_frame_bytes,
             };
             let (code, msg) = err.to_wire();
-            if encode_error_into(&mut tx_buf, negotiated_version, req_id, code, &msg).is_err() {
+            if encode_error_fitting_frame(
+                &mut tx_buf,
+                negotiated_version,
+                req_id,
+                code,
+                &msg,
+                max_frame_bytes,
+            )
+            .is_err()
+            {
                 break;
             }
         }
@@ -743,16 +1064,21 @@ fn send_with_shutdown(
     poll_interval: Duration,
     max_wait: Duration,
 ) -> Result<(), RingError> {
-    let deadline = Instant::now() + max_wait;
+    let deadline = Instant::now().checked_add(max_wait);
     loop {
         if shutdown.load(Ordering::Acquire) {
             return Err(RingError::Closed);
         }
-        let now = Instant::now();
-        if now >= deadline {
-            return Err(RingError::TimedOut);
-        }
-        let step = deadline.duration_since(now).min(poll_interval);
+        let step = match deadline {
+            Some(dl) => {
+                let now = Instant::now();
+                if now >= dl {
+                    return Err(RingError::TimedOut);
+                }
+                dl.duration_since(now).min(poll_interval)
+            }
+            None => poll_interval,
+        };
         match endpoint.send_blocking(msg, Some(step)) {
             Ok(()) => return Ok(()),
             Err(RingError::TimedOut) => continue,
@@ -802,10 +1128,11 @@ fn handle_request(
             max_bytes,
         } => {
             let ring = shared.get_ring(ring_id)?;
-            ring.fetch_into_rvdr_frame(
+            ring.fetch_into_rvdr_frame_scoped(
                 tx_buf,
                 version,
                 req_id,
+                sandbox_id,
                 reader_id,
                 max_items,
                 max_bytes,
@@ -818,7 +1145,7 @@ fn handle_request(
             target,
         } => {
             let ring = shared.get_ring(ring_id)?;
-            match ring.seek(reader_id, target) {
+            match ring.seek_scoped(sandbox_id, reader_id, target) {
                 Ok((cursor, earliest_seq, tail_seq)) => {
                     encode_ring_seeked_into(tx_buf, version, req_id, cursor, earliest_seq, tail_seq)
                 }
@@ -857,6 +1184,11 @@ fn handle_request(
             max_items,
             visibility_timeout_ms,
         } => {
+            if visibility_timeout_ms > MAX_VISIBILITY_TIMEOUT_MS {
+                return Err(WorkerDataError::InvalidRequest(format!(
+                    "visibility timeout {visibility_timeout_ms}ms exceeds maximum {MAX_VISIBILITY_TIMEOUT_MS}ms"
+                )));
+            }
             let queue = shared.get_queue(queue_id)?;
             let vis = if visibility_timeout_ms == 0 {
                 None
@@ -1026,12 +1358,15 @@ pub fn run_data_relay_main(args: &[String]) -> Result<(), WorkerDataError> {
     })?;
 
     let ring_cfg = RingConfig::new(ring_capacity, max_msg_len)?.with_spin_iters(spin_iters);
+    let defaults = WorkerDataConfig::default();
     let cfg = WorkerDataConfig {
         ring_config: RingPairConfig::symmetric(ring_cfg),
         default_ring_capacity,
+        max_ring_capacity: defaults.max_ring_capacity.max(default_ring_capacity),
         default_queue_capacity,
+        max_queue_capacity: defaults.max_queue_capacity.max(default_queue_capacity),
         default_visibility_timeout: Duration::from_millis(visibility_timeout_ms),
-        ..WorkerDataConfig::default()
+        ..defaults
     };
 
     let daemon = WorkerDataDaemon::new(cfg)?;

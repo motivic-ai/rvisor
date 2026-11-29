@@ -847,10 +847,10 @@ fn end_to_end_resume_and_clone_ring_cursor_restoration() {
         ))
         .unwrap();
 
-    // Upstream relay not installed => clean error!
+    // Upstream relay not installed => clean typed error!
     assert!(matches!(
         parent.upstream_relay(1, b"x"),
-        Err(WardenDataError::RemoteError { code: 8, .. })
+        Err(WardenDataError::UpstreamUnavailable(_))
     ));
 
     let snap_bytes = DataSessionSnapshot::capture_from_session(&parent, &parent_guardian)
@@ -874,4 +874,906 @@ fn end_to_end_resume_and_clone_ring_cursor_restoration() {
     assert_eq!(remaining.items.len(), 6);
     assert_eq!(remaining.items[0].payload, b"seq-4");
     assert_eq!(remaining.items[5].payload, b"seq-9");
+}
+
+// ===========================================================================
+// 6. Security, DoS, Wire Hardening, & Adversarial Regression Tests
+// ===========================================================================
+
+#[test]
+fn b1_local_ring_lazy_allocation_and_daemon_resource_caps() {
+    // LocalRing must allocate circular slots lazily up to `capacity`, not upfront.
+    let big_ring = LocalRing::new(1_000_000).unwrap();
+    assert_eq!(big_ring.allocated_slots(), 0);
+    big_ring.append(b"one");
+    big_ring.append(b"two");
+    big_ring.append(b"three");
+    assert_eq!(big_ring.allocated_slots(), 3);
+
+    // Daemon enforces max_ring_capacity, max_queue_capacity, max_rings, max_queues,
+    // and max_readers_per_ring with `InvalidRequest` instead of OOM.
+    let cfg = WorkerDataConfig {
+        default_ring_capacity: 16,
+        max_ring_capacity: 64,
+        default_queue_capacity: 16,
+        max_queue_capacity: 32,
+        max_rings: 2,
+        max_queues: 2,
+        max_readers_per_ring: 2,
+        ..WorkerDataConfig::default()
+    };
+    let daemon = WorkerDataDaemon::new(cfg).unwrap();
+    let handle = daemon.start_in_process();
+    let (client_ep, server_ep) = RingPair::create(default_data_ring_pair_config()).unwrap();
+    handle.attach_endpoint(server_ep).unwrap();
+    let mut client = WardenDataClient::connect_endpoint(client_ep, 1).unwrap();
+
+    // Oversized ring / queue capacity rejected cleanly with InvalidRequest.
+    assert!(matches!(
+        client.ring_create_or_open("oom-ring", u32::MAX),
+        Err(WardenDataError::InvalidRequest(_))
+    ));
+    assert!(matches!(
+        client.queue_create_or_open("oom-queue", u32::MAX, Duration::from_secs(5)),
+        Err(WardenDataError::InvalidRequest(_))
+    ));
+
+    // max_rings = 2 enforced; re-opening existing rings still succeeds.
+    let r1 = client.ring_create_or_open("r1", 16).unwrap();
+    let _r2 = client.ring_create_or_open("r2", 16).unwrap();
+    assert_eq!(
+        client.ring_create_or_open("r1", 0).unwrap().ring_id,
+        r1.ring_id
+    );
+    assert!(matches!(
+        client.ring_create_or_open("r3", 16),
+        Err(WardenDataError::InvalidRequest(_))
+    ));
+
+    // max_queues = 2 enforced; re-opening existing queues still succeeds.
+    let q1 = client
+        .queue_create_or_open("q1", 16, Duration::from_secs(5))
+        .unwrap();
+    let _q2 = client
+        .queue_create_or_open("q2", 16, Duration::from_secs(5))
+        .unwrap();
+    assert_eq!(
+        client
+            .queue_create_or_open("q1", 0, Duration::ZERO)
+            .unwrap()
+            .queue_id,
+        q1.queue_id
+    );
+    assert!(matches!(
+        client.queue_create_or_open("q3", 16, Duration::from_secs(5)),
+        Err(WardenDataError::InvalidRequest(_))
+    ));
+
+    // max_readers_per_ring = 2 enforced on both fetch and seek.
+    client.ring_append(r1.ring_id, b"msg").unwrap();
+    let _ = client.ring_fetch(r1.ring_id, 1, 1, 0).unwrap();
+    let _ = client.ring_fetch(r1.ring_id, 2, 1, 0).unwrap();
+    assert!(matches!(
+        client.ring_fetch(r1.ring_id, 3, 1, 0),
+        Err(WardenDataError::InvalidRequest(_))
+    ));
+    assert!(matches!(
+        client.ring_seek(r1.ring_id, 3, WardenSeekTarget::Earliest),
+        Err(WardenDataError::InvalidRequest(_))
+    ));
+    // Existing readers remain usable.
+    assert!(client.ring_fetch(r1.ring_id, 1, 1, 0).is_ok());
+
+    client.close();
+    handle.shutdown();
+}
+
+#[test]
+fn b2_multi_reader_queue_expiries_cleanup_visibility_cap_and_fifo_requeue() {
+    use rvisor_worker_data::MAX_VISIBILITY_TIMEOUT_MS;
+
+    // Oversized default visibility timeout rejected on construction.
+    assert!(matches!(
+        LocalMultiReaderQueue::new(4, Duration::from_millis(MAX_VISIBILITY_TIMEOUT_MS + 1)),
+        Err(WorkerDataError::InvalidConfig(_))
+    ));
+
+    let q = LocalMultiReaderQueue::new(16, Duration::from_secs(60)).unwrap();
+    let t0 = Instant::now();
+
+    for i in 0..8u32 {
+        q.put(format!("item-{i}").into_bytes()).unwrap();
+    }
+
+    // Claim 4 items: expiry index stays strictly 1:1 with in_flight.
+    let batch = q.get_at(1, 4, Some(Duration::from_secs(60)), t0);
+    assert_eq!(batch.len(), 4);
+    assert_eq!(q.in_flight_len(), 4);
+    assert_eq!(q.tracked_expiry_count(), 4);
+
+    // Individual ack + batch ack + individual nack + batch nack remove expiries IMMEDIATELY!
+    q.ack_at(batch[0].delivery_id, t0).unwrap();
+    assert_eq!(q.in_flight_len(), 3);
+    assert_eq!(q.tracked_expiry_count(), 3);
+
+    assert_eq!(q.ack_batch(&[batch[1].delivery_id]), 1);
+    assert_eq!(q.in_flight_len(), 2);
+    assert_eq!(q.tracked_expiry_count(), 2);
+
+    q.nack_at(batch[2].delivery_id, t0).unwrap();
+    assert_eq!(q.in_flight_len(), 1);
+    assert_eq!(q.tracked_expiry_count(), 1);
+
+    assert_eq!(q.nack_batch(&[batch[3].delivery_id]), 1);
+    assert_eq!(q.in_flight_len(), 0);
+    assert_eq!(
+        q.tracked_expiry_count(),
+        0,
+        "expiries set must be empty immediately after ack/nack with zero leaked entries"
+    );
+
+    // Instant overflow protection: get_capped_at rejects oversized visibility timeout without
+    // claiming or immediately expiring the item; get_at clamps safely.
+    assert!(matches!(
+        q.get_capped_at(1, 1, 4096, Some(Duration::MAX), t0),
+        Err(WorkerDataError::InvalidRequest(_))
+    ));
+    assert_eq!(q.in_flight_len(), 0);
+    let clamped = q.get_at(1, 1, Some(Duration::MAX), t0);
+    assert_eq!(clamped.len(), 1);
+    // Clamped to MAX_VISIBILITY_TIMEOUT (24h), so it MUST NOT expire at t0 + 1s!
+    assert_eq!(q.reclaim_expired_at(t0 + Duration::from_secs(1)), 0);
+    assert_eq!(q.in_flight_len(), 1);
+    q.ack_at(clamped[0].delivery_id, t0 + Duration::from_secs(1))
+        .unwrap();
+    assert_eq!(q.tracked_expiry_count(), 0);
+
+    // Daemon wire RPC also rejects visibility_timeout_ms > MAX_VISIBILITY_TIMEOUT_MS.
+    let daemon = WorkerDataDaemon::new(WorkerDataConfig::default()).unwrap();
+    let handle = daemon.start_in_process();
+    let (client_ep, server_ep) = RingPair::create(default_data_ring_pair_config()).unwrap();
+    handle.attach_endpoint(server_ep).unwrap();
+    let mut client = WardenDataClient::connect_endpoint(client_ep, 1).unwrap();
+    assert!(matches!(
+        client.queue_create_or_open(
+            "bad-vis",
+            8,
+            Duration::from_millis(MAX_VISIBILITY_TIMEOUT_MS + 1)
+        ),
+        Err(WardenDataError::InvalidRequest(_))
+    ));
+    let qh = client
+        .queue_create_or_open("good-vis", 8, Duration::from_secs(5))
+        .unwrap();
+    client.queue_put(qh.queue_id, b"v").unwrap();
+    assert!(matches!(
+        client.queue_get(
+            qh.queue_id,
+            1,
+            1,
+            Duration::from_millis(MAX_VISIBILITY_TIMEOUT_MS + 1)
+        ),
+        Err(WardenDataError::InvalidRequest(_))
+    ));
+    client.close();
+    handle.shutdown();
+
+    // m1: FIFO order preserved across multi-item `nack_batch` and `reclaim_expired_at`.
+    let fq = LocalMultiReaderQueue::new(16, Duration::from_millis(100)).unwrap();
+    fq.put_batch_slices([b"a".as_slice(), b"b", b"c", b"d"].into_iter())
+        .unwrap();
+    let claimed = fq.get_at(1, 3, Some(Duration::from_millis(100)), t0);
+    let ids: Vec<u64> = claimed.iter().map(|d| d.delivery_id).collect();
+    assert_eq!(fq.nack_batch(&ids), 3);
+    let after_nack = fq.get_at(2, 4, Some(Duration::from_millis(100)), t0);
+    let payloads_nack: Vec<&[u8]> = after_nack.iter().map(|d| d.payload.as_slice()).collect();
+    assert_eq!(payloads_nack, vec![b"a", b"b", b"c", b"d"]);
+
+    // Expire all 4 together at t0 + 200ms => reclaimed in exact FIFO order [a, b, c, d].
+    assert_eq!(fq.reclaim_expired_at(t0 + Duration::from_millis(200)), 4);
+    assert_eq!(fq.tracked_expiry_count(), 0);
+    let after_exp = fq.get_at(
+        3,
+        4,
+        Some(Duration::from_secs(5)),
+        t0 + Duration::from_millis(200),
+    );
+    let payloads_exp: Vec<&[u8]> = after_exp.iter().map(|d| d.payload.as_slice()).collect();
+    assert_eq!(payloads_exp, vec![b"a", b"b", b"c", b"d"]);
+}
+
+#[test]
+fn b4_shm_queue_consumer_adversarial_torn_and_trailing_frames_never_wedge() {
+    use rvisor_ring::ShmRing;
+    use rvisor_worker_data::LocalShmQueueConsumer;
+
+    let cfg = RingConfig::new(16 * 1024, 1024).unwrap();
+    let (mut raw_prod, raw_cons) = ShmRing::create_pair(cfg).unwrap();
+    let mut cons = LocalShmQueueConsumer::from_consumer(raw_cons);
+
+    // Construct a torn batch frame: TAG_BATCH, count=2, item0="ok", item1 len=100 but only 2 bytes.
+    let mut torn_batch = vec![0x01u8];
+    torn_batch.extend_from_slice(&2u32.to_le_bytes());
+    torn_batch.extend_from_slice(&2u32.to_le_bytes());
+    torn_batch.extend_from_slice(b"ok");
+    torn_batch.extend_from_slice(&100u32.to_le_bytes());
+    torn_batch.extend_from_slice(b"ab");
+
+    // Construct a batch frame with trailing garbage byte after all valid items.
+    let mut trailing_batch = vec![0x01u8];
+    trailing_batch.extend_from_slice(&2u32.to_le_bytes());
+    trailing_batch.extend_from_slice(&2u32.to_le_bytes());
+    trailing_batch.extend_from_slice(b"aa");
+    trailing_batch.extend_from_slice(&2u32.to_le_bytes());
+    trailing_batch.extend_from_slice(b"bb");
+    trailing_batch.push(0xFF); // trailing garbage!
+
+    let bad_frames: Vec<&[u8]> = vec![
+        b"",                             // empty frame
+        &[0x99, 1, 2],                   // unknown tag
+        &[0x01, 0x02, 0x00],             // truncated batch header
+        &[0x01, 0, 0, 0, 0],             // zero count
+        &[0x01, 0x01, 0x00, 0x01, 0x00], // count = 65537 > MAX_BATCH_ITEMS
+        &torn_batch,                     // torn item 2
+        &trailing_batch,                 // trailing garbage
+    ];
+
+    // Path 1: `try_drain_frame` must reject every bad frame with 0 callback invocations,
+    // leave `arm_wakeup` un-wedged, and deliver the valid frame pushed immediately after.
+    for (idx, bad) in bad_frames.iter().enumerate() {
+        raw_prod.try_push(bad).unwrap();
+        let mut called = 0usize;
+        let err = cons.try_drain_frame(|_| called += 1).unwrap_err();
+        assert!(
+            matches!(err, WorkerDataError::Protocol(_)),
+            "bad frame #{idx} expected Protocol error, got {err:?}"
+        );
+        assert_eq!(called, 0, "bad frame #{idx} must not invoke on_msg");
+        // Consumer must not believe buffered items remain!
+        assert!(cons.arm_wakeup().unwrap());
+        cons.disarm_wakeup().unwrap();
+
+        // Next valid single frame must decode cleanly.
+        let mut ok_frame = vec![0x00u8];
+        ok_frame.extend_from_slice(b"healthy");
+        raw_prod.try_push(&ok_frame).unwrap();
+        let mut seen = Vec::new();
+        assert_eq!(cons.try_drain_frame(|s| seen.push(s.to_vec())).unwrap(), 1);
+        assert_eq!(seen, vec![b"healthy".to_vec()]);
+    }
+
+    // Path 2: `try_pop` must also reject torn and trailing frames without wedging.
+    let mut out = Vec::new();
+    for bad in [&torn_batch, &trailing_batch] {
+        raw_prod.try_push(bad).unwrap();
+        assert!(matches!(
+            cons.try_pop(&mut out),
+            Err(WorkerDataError::Protocol(_))
+        ));
+        assert!(cons.arm_wakeup().unwrap());
+        cons.disarm_wakeup().unwrap();
+
+        let mut ok_batch = vec![0x01u8];
+        ok_batch.extend_from_slice(&2u32.to_le_bytes());
+        ok_batch.extend_from_slice(&2u32.to_le_bytes());
+        ok_batch.extend_from_slice(b"m1");
+        ok_batch.extend_from_slice(&2u32.to_le_bytes());
+        ok_batch.extend_from_slice(b"m2");
+        raw_prod.try_push(&ok_batch).unwrap();
+        cons.try_pop(&mut out).unwrap();
+        assert_eq!(out, b"m1");
+        // While item 2 is buffered locally, arm_wakeup returns Ok(false).
+        assert!(!cons.arm_wakeup().unwrap());
+        cons.try_pop(&mut out).unwrap();
+        assert_eq!(out, b"m2");
+        assert!(cons.arm_wakeup().unwrap());
+        cons.disarm_wakeup().unwrap();
+    }
+}
+
+#[test]
+fn b5_ring_fetch_and_queue_get_capped_at_max_batch_items() {
+    use rvisor_ring::RingPairConfig;
+    use rvisor_worker_data::{
+        MAX_BATCH_ITEMS, QueueDelivery, WORKER_DATA_PROTO_VERSION,
+        proto::encode_queue_deliveries_into,
+    };
+
+    // Guard in `encode_queue_deliveries_into`.
+    let too_many: Vec<QueueDelivery> = (0..=MAX_BATCH_ITEMS)
+        .map(|i| QueueDelivery {
+            delivery_id: i as u64 + 1,
+            seq: i as u64,
+            attempts: 1,
+            payload: Vec::new(),
+        })
+        .collect();
+    let mut buf = Vec::new();
+    assert!(matches!(
+        encode_queue_deliveries_into(&mut buf, WORKER_DATA_PROTO_VERSION, 1, &too_many),
+        Err(WorkerDataError::Protocol(_))
+    ));
+
+    // Large RingPair frame (>= 2 MiB) so >65,536 empty entries would easily fit in one frame
+    // if server failed to cap item count at MAX_BATCH_ITEMS.
+    let ring_cfg = RingConfig::new(4 * 1024 * 1024, 2 * 1024 * 1024).unwrap();
+    let cfg = WorkerDataConfig {
+        ring_config: RingPairConfig::symmetric(ring_cfg),
+        default_ring_capacity: 131_072,
+        default_queue_capacity: 131_072,
+        ..WorkerDataConfig::default()
+    };
+    let daemon = WorkerDataDaemon::new(cfg).unwrap();
+    let handle = daemon.start_in_process();
+    let (client_ep, server_ep) = RingPair::create(RingPairConfig::symmetric(ring_cfg)).unwrap();
+    handle.attach_endpoint(server_ep).unwrap();
+    let mut client = WardenDataClient::connect_endpoint(client_ep, 7).unwrap();
+
+    let total = MAX_BATCH_ITEMS + 64;
+    let ring = client
+        .ring_create_or_open("huge-empty-ring", 131_072)
+        .unwrap();
+    let empty_chunk: Vec<&[u8]> = vec![b"".as_slice(); 1024];
+    for _ in 0..(total / 1024) {
+        client
+            .ring_append_batch(ring.ring_id, &empty_chunk)
+            .unwrap();
+    }
+    let rem = total % 1024;
+    if rem > 0 {
+        client
+            .ring_append_batch(ring.ring_id, &empty_chunk[..rem])
+            .unwrap();
+    }
+
+    // Requesting unlimited (`max_items = 0`) MUST cap at MAX_BATCH_ITEMS and decode cleanly.
+    let first_meta = client
+        .ring_fetch_slices(ring.ring_id, 1, 0, 0, |_, _| {})
+        .unwrap();
+    assert_eq!(first_meta.count, MAX_BATCH_ITEMS);
+    assert_eq!(first_meta.next_seq, MAX_BATCH_ITEMS as u64);
+
+    let second_meta = client
+        .ring_fetch_slices(ring.ring_id, 1, 100_000, 0, |_, _| {})
+        .unwrap();
+    assert_eq!(second_meta.count, 64);
+    assert_eq!(second_meta.next_seq, total as u64);
+
+    // Queue with > MAX_BATCH_ITEMS empty entries: QueueGet with max_items=100_000 caps cleanly.
+    let q = client
+        .queue_create_or_open("huge-empty-queue", 131_072, Duration::from_secs(30))
+        .unwrap();
+    for _ in 0..(total / 1024) {
+        client.queue_put_batch(q.queue_id, &empty_chunk).unwrap();
+    }
+    if rem > 0 {
+        client
+            .queue_put_batch(q.queue_id, &empty_chunk[..rem])
+            .unwrap();
+    }
+    let got1 = client
+        .queue_get(q.queue_id, 1, 100_000, Duration::from_secs(30))
+        .unwrap();
+    assert!(got1.len() <= MAX_BATCH_ITEMS);
+    assert_eq!(got1.len(), MAX_BATCH_ITEMS);
+    let got2 = client
+        .queue_get(q.queue_id, 1, 100_000, Duration::from_secs(30))
+        .unwrap();
+    assert_eq!(got2.len(), 64);
+
+    client.close();
+    handle.shutdown();
+}
+
+#[test]
+fn b6_daemon_multi_queue_delivery_id_isolation() {
+    let daemon = WorkerDataDaemon::new(WorkerDataConfig::default()).unwrap();
+    let handle = daemon.start_in_process();
+    let (client_ep, server_ep) = RingPair::create(default_data_ring_pair_config()).unwrap();
+    handle.attach_endpoint(server_ep).unwrap();
+    let mut client = WardenDataClient::connect_endpoint(client_ep, 11).unwrap();
+
+    let qa = client
+        .queue_create_or_open("alpha", 16, Duration::from_secs(30))
+        .unwrap();
+    let qb = client
+        .queue_create_or_open("beta", 16, Duration::from_secs(30))
+        .unwrap();
+    client.queue_put(qa.queue_id, b"from-alpha").unwrap();
+    client.queue_put(qb.queue_id, b"from-beta").unwrap();
+
+    let da = client
+        .queue_get(qa.queue_id, 1, 1, Duration::from_secs(30))
+        .unwrap();
+    let db = client
+        .queue_get(qb.queue_id, 1, 1, Duration::from_secs(30))
+        .unwrap();
+    assert_eq!(da.len(), 1);
+    assert_eq!(db.len(), 1);
+    // Daemon issues globally unique delivery IDs across queues.
+    assert_ne!(da[0].delivery_id, db[0].delivery_id);
+
+    let claims = client.in_flight_claims_snapshot();
+    assert_eq!(claims.len(), 2);
+    assert_eq!(claims[0].queue_name, "alpha");
+    assert_eq!(claims[1].queue_name, "beta");
+
+    // Acking alpha preserves beta's claim cleanly.
+    assert_eq!(
+        client.queue_ack(qa.queue_id, &[da[0].delivery_id]).unwrap(),
+        1
+    );
+    let remaining = client.in_flight_claims_snapshot();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].queue_name, "beta");
+    assert_eq!(remaining[0].delivery_id, db[0].delivery_id);
+
+    client.close();
+    handle.shutdown();
+}
+
+#[test]
+fn m1_same_worker_clone_restore_does_not_clobber_parent_ring_cursor() {
+    let dir = TempTestDir::new("clone-cursor-iso");
+    let sock = dir.path().join("iso.sock");
+    let daemon = WorkerDataDaemon::new(WorkerDataConfig::default()).unwrap();
+    let _handle = daemon.start_unix(&sock).unwrap();
+
+    // Parent (sandbox 100) writes 10 items and reads 0..4 (cursor = 4).
+    let mut parent = WardenDataClient::connect_unix(&sock, 100).unwrap();
+    let p_ring = parent.ring_create_or_open("shared-log", 128).unwrap();
+    let msgs: Vec<Vec<u8>> = (0..10u32)
+        .map(|i| format!("entry-{i}").into_bytes())
+        .collect();
+    parent.ring_append_batch(p_ring.ring_id, &msgs).unwrap();
+    let first4 = parent.ring_fetch(p_ring.ring_id, 1, 4, 0).unwrap();
+    assert_eq!(first4.next_seq, 4);
+
+    // Snapshot taken at cursor 4.
+    let parent_guardian = LeaseGuardian::new();
+    let snap_bytes = DataSessionSnapshot::capture_from_session(&parent, &parent_guardian)
+        .encode()
+        .unwrap();
+
+    // Parent continues advancing past the snapshot to cursor 7 (reads seq 4, 5, 6)!
+    let next3 = parent.ring_fetch(p_ring.ring_id, 1, 3, 0).unwrap();
+    assert_eq!((next3.start_seq, next3.next_seq), (4, 7));
+
+    // Clone connects with a fresh sandbox_id = 200 and restores the snapshot cursor (4) for the
+    // SAME reader_id = 1!
+    let mut clone_client = WardenDataClient::connect_unix(&sock, 200).unwrap();
+    let clone_guardian = LeaseGuardian::new();
+    let restored = DataSessionSnapshot::decode(&snap_bytes)
+        .unwrap()
+        .restore_clone(200, &clone_guardian);
+    restored.apply_to_client(&mut clone_client).unwrap();
+
+    // Clone reads 4..10 independently.
+    let c_ring = clone_client.ring_create_or_open("shared-log", 0).unwrap();
+    let clone_items = clone_client.ring_fetch(c_ring.ring_id, 1, 0, 0).unwrap();
+    assert_eq!((clone_items.start_seq, clone_items.next_seq), (4, 10));
+    assert_eq!(clone_items.items.len(), 6);
+    assert_eq!(clone_items.items[0].payload, b"entry-4");
+
+    // Parent's cursor MUST still be at 7 — NOT rewound to 4 or moved to 10!
+    let parent_rest = parent.ring_fetch(p_ring.ring_id, 1, 0, 0).unwrap();
+    assert_eq!((parent_rest.start_seq, parent_rest.next_seq), (7, 10));
+    assert_eq!(parent_rest.items.len(), 3);
+    assert_eq!(parent_rest.items[0].payload, b"entry-7");
+    assert_eq!(parent_rest.items[2].payload, b"entry-9");
+
+    parent.close();
+    clone_client.close();
+}
+
+#[test]
+fn m2_ring_fetch_small_max_bytes_returns_one_item_and_oversized_preserves_cursor() {
+    use rvisor_worker_data::{DataResponse, WORKER_DATA_PROTO_VERSION, proto::decode_response};
+
+    let ring = LocalRing::new(8).unwrap();
+    ring.append(&[0x11u8; 100]);
+    ring.append(&[0x22u8; 100]);
+
+    // Small caller max_bytes=10 (< 100), but max_frame_bytes=4096 easily fits 1 entry:
+    // MUST return 1 item cleanly instead of MessageTooLarge!
+    let mut tx = Vec::new();
+    ring.fetch_into_rvdr_frame(&mut tx, WORKER_DATA_PROTO_VERSION, 1, 1, 0, 10, 4096)
+        .unwrap();
+    let (_, resp) = decode_response(&tx).unwrap();
+    match resp {
+        DataResponse::RingFetched {
+            start_seq,
+            next_seq,
+            items,
+            ..
+        } => {
+            assert_eq!((start_seq, next_seq), (0, 1));
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].payload.len(), 100);
+        }
+        other => panic!("expected RingFetched, got {other:?}"),
+    }
+
+    // Now test an entry that genuinely exceeds max_frame_bytes: MUST fail with MessageTooLarge
+    // without advancing reader cursor!
+    let ring2 = LocalRing::new(4).unwrap();
+    ring2.append(&[0x33u8; 512]);
+    let err = ring2
+        .fetch_into_rvdr_frame(&mut tx, WORKER_DATA_PROTO_VERSION, 2, 9, 0, 0, 256)
+        .unwrap_err();
+    assert!(matches!(err, WorkerDataError::MessageTooLarge { .. }));
+    assert_eq!(ring2.reader_cursor(9), Some(0));
+
+    // Also verify small max_bytes end-to-end through WardenDataClient + WorkerDataDaemon.
+    let daemon = WorkerDataDaemon::new(WorkerDataConfig::default()).unwrap();
+    let handle = daemon.start_in_process();
+    let (client_ep, server_ep) = RingPair::create(default_data_ring_pair_config()).unwrap();
+    handle.attach_endpoint(server_ep).unwrap();
+    let mut client = WardenDataClient::connect_endpoint(client_ep, 5).unwrap();
+    let r = client.ring_create_or_open("small-max-bytes", 8).unwrap();
+    client
+        .ring_append_batch(r.ring_id, &[vec![0xAA; 128], vec![0xBB; 128]])
+        .unwrap();
+    let got1 = client.ring_fetch(r.ring_id, 1, 10, 16).unwrap();
+    assert_eq!(got1.items.len(), 1);
+    assert_eq!(got1.items[0].payload, vec![0xAA; 128]);
+    let got2 = client.ring_fetch(r.ring_id, 1, 10, 16).unwrap();
+    assert_eq!(got2.items.len(), 1);
+    assert_eq!(got2.items[0].payload, vec![0xBB; 128]);
+    client.close();
+    handle.shutdown();
+}
+
+#[test]
+fn m3_proto_error_utf8_truncation_and_decode_response_validation() {
+    use rvisor_worker_data::{
+        DataResponse, MAX_NAME_LEN, StatusCode, WORKER_DATA_PROTO_VERSION,
+        proto::{
+            MSG_KIND_RESPONSE, OP_PONG, OP_QUEUE_DELIVERIES, begin_frame, decode_response,
+            encode_error_into, finish_frame,
+        },
+    };
+
+    // Multi-byte UTF-8 error message > MAX_NAME_LEN truncates cleanly on char boundary.
+    let huge_utf8 = "🦀".repeat(MAX_NAME_LEN); // 4 * 4096 = 16384 bytes
+    let mut buf = Vec::new();
+    encode_error_into(
+        &mut buf,
+        WORKER_DATA_PROTO_VERSION,
+        42,
+        StatusCode::Internal,
+        &huge_utf8,
+    )
+    .unwrap();
+    let (hdr, resp) = decode_response(&buf).unwrap();
+    assert_eq!(hdr.req_id, 42);
+    match resp {
+        DataResponse::Error { code, message } => {
+            assert_eq!(code, StatusCode::Internal as u16);
+            assert!(message.len() <= MAX_NAME_LEN);
+            assert!(message.len() >= MAX_NAME_LEN - 3);
+            assert!(message.chars().all(|c| c == '🦀'));
+        }
+        other => panic!("expected Error response, got {other:?}"),
+    }
+
+    // Unsupported header.version rejected by decode_response.
+    let mut bad_ver = Vec::new();
+    begin_frame(&mut bad_ver, 99, MSG_KIND_RESPONSE, OP_PONG, 1);
+    finish_frame(&mut bad_ver).unwrap();
+    assert!(matches!(
+        decode_response(&bad_ver),
+        Err(WorkerDataError::UnsupportedVersion { found: 99, .. })
+    ));
+
+    // Inflated QueueDeliveries count with truncated body rejected BEFORE large allocation.
+    let mut bad_q = Vec::new();
+    begin_frame(
+        &mut bad_q,
+        WORKER_DATA_PROTO_VERSION,
+        MSG_KIND_RESPONSE,
+        OP_QUEUE_DELIVERIES,
+        2,
+    );
+    bad_q.extend_from_slice(&50_000u32.to_le_bytes());
+    finish_frame(&mut bad_q).unwrap();
+    assert!(matches!(
+        decode_response(&bad_q),
+        Err(WorkerDataError::Protocol(_))
+    ));
+}
+
+#[test]
+fn m4_session_caps_hello_timeout_unlinked_socket_shutdown_and_client_timeout() {
+    use std::os::unix::net::UnixListener;
+
+    // 1) hello_timeout closes silent sessions and frees session slots; max_sessions enforced.
+    let cfg = WorkerDataConfig {
+        max_sessions: 2,
+        hello_timeout: Duration::from_millis(80),
+        session_poll_interval: Duration::from_millis(10),
+        ..WorkerDataConfig::default()
+    };
+    let daemon = WorkerDataDaemon::new(cfg).unwrap();
+    let handle = daemon.start_in_process();
+
+    // Attach 1 silent endpoint (never sends Hello) + 1 active client => hits max_sessions = 2.
+    let (silent_client_ep, silent_server_ep) =
+        RingPair::create(default_data_ring_pair_config()).unwrap();
+    handle.attach_endpoint(silent_server_ep).unwrap();
+
+    let (c1_ep, s1_ep) = RingPair::create(default_data_ring_pair_config()).unwrap();
+    handle.attach_endpoint(s1_ep).unwrap();
+    let mut c1 = WardenDataClient::connect_endpoint(c1_ep, 1).unwrap();
+    c1.ping().unwrap();
+
+    // 3rd session MUST be rejected while 2 are active.
+    let (_c3_ep, s3_ep) = RingPair::create(default_data_ring_pair_config()).unwrap();
+    assert!(matches!(
+        handle.attach_endpoint(s3_ep),
+        Err(WorkerDataError::InvalidRequest(_))
+    ));
+
+    // Wait for silent session to hit hello_timeout (80ms) and free its slot!
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while handle.stats().active_sessions > 1 && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(handle.stats().active_sessions, 1);
+    drop(silent_client_ep);
+
+    // Now a new session attaches cleanly!
+    let (c2_ep, s2_ep) = RingPair::create(default_data_ring_pair_config()).unwrap();
+    handle.attach_endpoint(s2_ep).unwrap();
+    let mut c2 = WardenDataClient::connect_endpoint(c2_ep, 2).unwrap();
+    c2.ping().unwrap();
+    c1.close();
+    c2.close();
+    handle.shutdown();
+
+    // 2) Shutdown MUST NOT hang if the Unix socket file was externally unlinked!
+    let dir = TempTestDir::new("unlink-shutdown");
+    let sock = dir.path().join("ephemeral.sock");
+    let daemon2 = WorkerDataDaemon::new(WorkerDataConfig::default()).unwrap();
+    let handle2 = daemon2.start_unix(&sock).unwrap();
+    assert!(sock.exists());
+    fs::remove_file(&sock).unwrap();
+    let t_shut = Instant::now();
+    handle2.shutdown();
+    assert!(
+        t_shut.elapsed() < Duration::from_secs(1),
+        "shutdown hung after external socket unlink ({:?})",
+        t_shut.elapsed()
+    );
+
+    // 3) Client connect_unix_with_config respects timeout when peer stalls before SCM_RIGHTS!
+    let stall_dir = TempTestDir::new("stall-client");
+    let stall_sock = stall_dir.path().join("stall.sock");
+    let listener = UnixListener::bind(&stall_sock).unwrap();
+    let accept_thread = thread::spawn(move || {
+        if let Ok((_stream, _)) = listener.accept() {
+            thread::sleep(Duration::from_millis(400));
+        }
+    });
+    let t_conn = Instant::now();
+    let err = WardenDataClient::connect_unix_with_config(
+        &stall_sock,
+        1,
+        64,
+        Some(Duration::from_millis(80)),
+    )
+    .unwrap_err();
+    assert!(
+        t_conn.elapsed() < Duration::from_secs(1),
+        "client connect should time out promptly, elapsed {:?}",
+        t_conn.elapsed()
+    );
+    assert!(matches!(
+        err,
+        WardenDataError::Ring(_) | WardenDataError::Io(_) | WardenDataError::TimedOut
+    ));
+    accept_thread.join().unwrap();
+}
+
+#[test]
+fn m3_shm_queue_push_batch_blocking_prevalidates_before_partial_send() {
+    let cfg = RingConfig::new(4096, 64).unwrap();
+    let (mut prod, mut cons) = create_local_shm_queue(cfg).unwrap();
+
+    // Items 0..4 each fit in 64 bytes (and span >1 chunk), while item 4 is 64 bytes (+1 tag = 65 > 64).
+    // Pre-validation MUST reject the entire call before publishing a single chunk!
+    let batch: Vec<Vec<u8>> = vec![
+        vec![0x11; 30],
+        vec![0x22; 30],
+        vec![0x33; 30],
+        vec![0x44; 30],
+        vec![0xFF; 64],
+    ];
+    assert!(matches!(
+        prod.push_batch_blocking(&batch, Some(Duration::from_secs(1))),
+        Err(WorkerDataError::MessageTooLarge { len: 65, max: 64 })
+    ));
+    let mut out = Vec::new();
+    assert!(matches!(
+        cons.try_pop(&mut out),
+        Err(WorkerDataError::Ring(RingError::Empty))
+    ));
+
+    // Same guarantee for LocalShmQueueMultiProducer.
+    let mut mp = prod.into_multi_producer();
+    assert!(matches!(
+        mp.push_batch_blocking(&batch, Some(Duration::from_secs(1))),
+        Err(WorkerDataError::MessageTooLarge { len: 65, max: 64 })
+    ));
+    assert!(matches!(
+        cons.try_pop(&mut out),
+        Err(WorkerDataError::Ring(RingError::Empty))
+    ));
+}
+
+#[test]
+fn m7_local_ring_capacity_one_edge_cases() {
+    use rvisor_worker_data::{DataResponse, WORKER_DATA_PROTO_VERSION, proto::decode_response};
+
+    let ring = LocalRing::new(1).unwrap();
+    assert_eq!(ring.capacity(), 1);
+    assert_eq!(ring.allocated_slots(), 0);
+
+    assert_eq!(ring.append(b"first"), 0);
+    assert_eq!(ring.allocated_slots(), 1);
+    assert_eq!((ring.earliest_seq(), ring.tail_seq()), (0, 1));
+
+    // Reader 1 reads seq 0; reader 2 never reads yet.
+    let f0 = ring.fetch(1, 0, 0).unwrap();
+    assert_eq!(f0.items.len(), 1);
+    assert_eq!(f0.items[0].payload, b"first");
+
+    // Second append overwrites slot 0 (earliest advances to 1, tail = 2).
+    assert_eq!(ring.append(b"second"), 1);
+    assert_eq!(ring.allocated_slots(), 1);
+    assert_eq!((ring.earliest_seq(), ring.tail_seq()), (1, 2));
+
+    // Reader 1 (at 1) reads seq 1 cleanly via fetch_into_rvdr_frame.
+    let mut tx = Vec::new();
+    ring.fetch_into_rvdr_frame(&mut tx, WORKER_DATA_PROTO_VERSION, 1, 1, 0, 0, 4096)
+        .unwrap();
+    let (_, resp) = decode_response(&tx).unwrap();
+    match resp {
+        DataResponse::RingFetched {
+            start_seq,
+            next_seq,
+            items,
+            ..
+        } => {
+            assert_eq!((start_seq, next_seq), (1, 2));
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].payload, b"second");
+        }
+        other => panic!("expected RingFetched, got {other:?}"),
+    }
+
+    // Third append makes reader 1 (at 2) still valid, then fourth append lags reader 1!
+    assert_eq!(ring.append(b"third"), 2);
+    assert_eq!(ring.append(b"fourth"), 3);
+    assert!(matches!(
+        ring.fetch(1, 0, 0),
+        Err(WorkerDataError::RingLagged {
+            requested_seq: 2,
+            earliest_seq: 3,
+            tail_seq: 4
+        })
+    ));
+    assert_eq!(ring.seek(1, SeekTarget::Earliest).unwrap(), (3, 3, 4));
+    let f3 = ring.fetch(1, 0, 0).unwrap();
+    assert_eq!(f3.items.len(), 1);
+    assert_eq!(f3.items[0].payload, b"fourth");
+}
+
+#[test]
+fn m7_adversarial_malformed_rvdr_frames_against_daemon() {
+    use rvisor_worker_data::{
+        DataResponse, StatusCode, WORKER_DATA_PROTO_VERSION,
+        proto::{
+            MSG_KIND_REQUEST, MSG_KIND_RESPONSE, OP_HELLO, OP_PING, begin_frame, decode_response,
+            finish_frame,
+        },
+    };
+
+    let daemon = WorkerDataDaemon::new(WorkerDataConfig::default()).unwrap();
+    let handle = daemon.start_in_process();
+
+    let send_raw_expect_error = |frames: Vec<Vec<u8>>, expected_code: StatusCode| {
+        let (mut client_ep, server_ep) = RingPair::create(default_data_ring_pair_config()).unwrap();
+        handle.attach_endpoint(server_ep).unwrap();
+        let mut rx = Vec::new();
+        for (idx, frame) in frames.iter().enumerate() {
+            client_ep
+                .send_blocking(frame, Some(Duration::from_secs(2)))
+                .unwrap();
+            client_ep
+                .recv_blocking(&mut rx, Some(Duration::from_secs(2)))
+                .unwrap();
+            let (_, resp) = decode_response(&rx).unwrap();
+            if idx + 1 == frames.len() {
+                match resp {
+                    DataResponse::Error { code, .. } => assert_eq!(code, expected_code as u16),
+                    other => panic!("expected Error({expected_code:?}), got {other:?}"),
+                }
+            }
+        }
+        client_ep.close();
+    };
+
+    let valid_hello = || {
+        let mut f = Vec::new();
+        begin_frame(
+            &mut f,
+            WORKER_DATA_PROTO_VERSION,
+            MSG_KIND_REQUEST,
+            OP_HELLO,
+            1,
+        );
+        f.extend_from_slice(&1u16.to_le_bytes());
+        f.extend_from_slice(&1u16.to_le_bytes());
+        f.extend_from_slice(&55u64.to_le_bytes());
+        finish_frame(&mut f).unwrap();
+        f
+    };
+
+    // 1) Bad magic.
+    send_raw_expect_error(vec![b"NOPE0123456789abcdef".to_vec()], StatusCode::Protocol);
+    // 2) Truncated header (< 20 bytes).
+    send_raw_expect_error(vec![b"RVDR\x01\x00".to_vec()], StatusCode::Protocol);
+    // 3) Wrong msg_kind (response sent as request).
+    let mut bad_kind = Vec::new();
+    begin_frame(&mut bad_kind, 1, MSG_KIND_RESPONSE, OP_HELLO, 1);
+    finish_frame(&mut bad_kind).unwrap();
+    send_raw_expect_error(vec![bad_kind], StatusCode::Protocol);
+    // 4) Non-Hello first request.
+    let mut first_ping = Vec::new();
+    begin_frame(&mut first_ping, 1, MSG_KIND_REQUEST, OP_PING, 1);
+    finish_frame(&mut first_ping).unwrap();
+    send_raw_expect_error(vec![first_ping], StatusCode::Protocol);
+    // 5) Unsupported Hello version range.
+    let mut bad_hello_ver = Vec::new();
+    begin_frame(&mut bad_hello_ver, 99, MSG_KIND_REQUEST, OP_HELLO, 1);
+    bad_hello_ver.extend_from_slice(&99u16.to_le_bytes());
+    bad_hello_ver.extend_from_slice(&100u16.to_le_bytes());
+    bad_hello_ver.extend_from_slice(&1u64.to_le_bytes());
+    finish_frame(&mut bad_hello_ver).unwrap();
+    send_raw_expect_error(vec![bad_hello_ver], StatusCode::UnsupportedVersion);
+    // 6) Duplicate Hello after Hello.
+    send_raw_expect_error(vec![valid_hello(), valid_hello()], StatusCode::Protocol);
+    // 7) Mismatched version after Hello.
+    let mut bad_post_ver = Vec::new();
+    begin_frame(&mut bad_post_ver, 99, MSG_KIND_REQUEST, OP_PING, 2);
+    finish_frame(&mut bad_post_ver).unwrap();
+    send_raw_expect_error(
+        vec![valid_hello(), bad_post_ver],
+        StatusCode::UnsupportedVersion,
+    );
+    // 8) Unknown opcode after Hello.
+    let mut bad_op = Vec::new();
+    begin_frame(&mut bad_op, 1, MSG_KIND_REQUEST, 0x7E, 2);
+    finish_frame(&mut bad_op).unwrap();
+    send_raw_expect_error(vec![valid_hello(), bad_op], StatusCode::Protocol);
+    // 9) Trailing bytes on OP_PING after Hello.
+    let mut trailing_ping = Vec::new();
+    begin_frame(&mut trailing_ping, 1, MSG_KIND_REQUEST, OP_PING, 2);
+    trailing_ping.push(0xAA);
+    finish_frame(&mut trailing_ping).unwrap();
+    send_raw_expect_error(vec![valid_hello(), trailing_ping], StatusCode::Protocol);
+
+    // Daemon must remain completely healthy for legitimate clients afterward!
+    let (client_ep, server_ep) = RingPair::create(default_data_ring_pair_config()).unwrap();
+    handle.attach_endpoint(server_ep).unwrap();
+    let mut healthy = WardenDataClient::connect_endpoint(client_ep, 999).unwrap();
+    healthy.ping().unwrap();
+    let r = healthy.ring_create_or_open("post-adversarial", 8).unwrap();
+    healthy.ring_append(r.ring_id, b"alive").unwrap();
+    let got = healthy.ring_fetch(r.ring_id, 1, 1, 0).unwrap();
+    assert_eq!(got.items.len(), 1);
+    assert_eq!(got.items[0].payload, b"alive");
+    healthy.close();
+    handle.shutdown();
 }

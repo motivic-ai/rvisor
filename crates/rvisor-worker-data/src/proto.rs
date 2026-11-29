@@ -823,6 +823,12 @@ pub fn encode_queue_deliveries_into(
     req_id: u64,
     items: &[QueueDelivery],
 ) -> Result<(), WorkerDataError> {
+    if items.len() > MAX_BATCH_ITEMS {
+        return Err(WorkerDataError::Protocol(format!(
+            "QueueDeliveries count {} exceeds maximum {MAX_BATCH_ITEMS}",
+            items.len()
+        )));
+    }
     begin_frame(out, version, MSG_KIND_RESPONSE, OP_QUEUE_DELIVERIES, req_id);
     let count = u32::try_from(items.len())
         .map_err(|_| WorkerDataError::Protocol("delivery count overflow".into()))?;
@@ -884,7 +890,21 @@ pub fn encode_upstream_reply_into(
     finish_frame(out)
 }
 
-/// Encode `Error` into `out`.
+/// Truncate `s` to at most `max_bytes` while staying on a valid UTF-8 character boundary.
+#[inline]
+pub(crate) fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+/// Encode `Error` into `out`, truncating `message` to [`MAX_NAME_LEN`] on a valid UTF-8 boundary
+/// so error replies always decode within wire string bounds.
 pub fn encode_error_into(
     out: &mut Vec<u8>,
     version: u16,
@@ -892,12 +912,13 @@ pub fn encode_error_into(
     code: StatusCode,
     message: &str,
 ) -> Result<(), WorkerDataError> {
+    let capped = truncate_utf8(message, MAX_NAME_LEN);
     begin_frame(out, version, MSG_KIND_RESPONSE, OP_ERROR, req_id);
     out.extend_from_slice(&(code as u16).to_le_bytes());
-    let len = u32::try_from(message.len())
+    let len = u32::try_from(capped.len())
         .map_err(|_| WorkerDataError::Protocol("error message length overflow".into()))?;
     out.extend_from_slice(&len.to_le_bytes());
-    out.extend_from_slice(message.as_bytes());
+    out.extend_from_slice(capped.as_bytes());
     finish_frame(out)
 }
 
@@ -909,6 +930,13 @@ pub fn decode_response(frame: &[u8]) -> Result<(FrameHeader, DataResponse), Work
             "expected RVDR response kind ({MSG_KIND_RESPONSE}), got {}",
             header.msg_kind
         )));
+    }
+    if !is_supported_proto_version(header.version) {
+        return Err(WorkerDataError::UnsupportedVersion {
+            found: header.version,
+            min: MIN_WORKER_DATA_PROTO_VERSION,
+            max: WORKER_DATA_PROTO_VERSION,
+        });
     }
     let mut r = WireReader::new(body);
     let resp = match header.op_code {
@@ -1013,6 +1041,15 @@ pub fn decode_response(frame: &[u8]) -> Result<(FrameHeader, DataResponse), Work
             if count > MAX_BATCH_ITEMS {
                 return Err(WorkerDataError::Protocol(format!(
                     "QueueDeliveries count {count} exceeds maximum {MAX_BATCH_ITEMS}"
+                )));
+            }
+            let min_bytes = count.checked_mul(24).ok_or_else(|| {
+                WorkerDataError::Protocol("QueueDeliveries byte length overflow".into())
+            })?;
+            if r.remaining() < min_bytes {
+                return Err(WorkerDataError::Protocol(format!(
+                    "truncated QueueDeliveries frame: count={count} requires at least {min_bytes} bytes, only {} remaining",
+                    r.remaining()
                 )));
             }
             let mut items = Vec::with_capacity(count);

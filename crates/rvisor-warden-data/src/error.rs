@@ -6,6 +6,13 @@ use std::io;
 use rvisor_lease::{FencingToken, WireError};
 use rvisor_ring::RingError;
 
+use super::proto::{
+    MIN_WORKER_DATA_PROTO_VERSION, STATUS_DELIVERY_NOT_FOUND, STATUS_INTERNAL,
+    STATUS_INVALID_REQUEST, STATUS_MESSAGE_TOO_LARGE, STATUS_NOT_FOUND, STATUS_PROTOCOL,
+    STATUS_QUEUE_FULL, STATUS_UNAUTHORIZED, STATUS_UNSUPPORTED_VERSION,
+    STATUS_UPSTREAM_UNAVAILABLE, WORKER_DATA_PROTO_VERSION,
+};
+
 /// Errors returned by [`super::client::WardenDataClient`], [`super::guardian::LeaseGuardian`],
 /// and [`super::snapshot::DataSessionSnapshot`].
 #[derive(Debug)]
@@ -16,6 +23,16 @@ pub enum WardenDataError {
     Ring(RingError),
     /// Underlying wire decoding error.
     Wire(WireError),
+    /// Caller supplied invalid request or lease arguments.
+    InvalidRequest(String),
+    /// Requested ring, queue, or object was not found on the daemon.
+    NotFound(String),
+    /// Peer failed daemon authorization checks.
+    Unauthorized(String),
+    /// Daemon has no upstream data relay backend configured.
+    UpstreamUnavailable(String),
+    /// Daemon reported an internal error.
+    RemoteInternal(String),
     /// Ring consumer cursor fell behind the ring's bounded retention window.
     RingLagged {
         requested_seq: u64,
@@ -52,7 +69,7 @@ pub enum WardenDataError {
     UnsupportedVersion { found: u16, min: u16, max: u16 },
     /// Framing or wire protocol violation.
     Protocol(String),
-    /// Error status returned by `WorkerDataDaemon`.
+    /// Unknown or unrecognized error status code returned by `WorkerDataDaemon`.
     RemoteError { code: u16, message: String },
     /// Payload exceeds the ring's configured `max_msg_len`.
     MessageTooLarge { len: usize, max: usize },
@@ -65,13 +82,59 @@ pub enum WardenDataError {
 }
 
 impl WardenDataError {
-    /// Map a wire error status code and message returned by `WorkerDataDaemon`.
+    /// Map a wire error status code and message returned by `WorkerDataDaemon` into its typed
+    /// [`WardenDataError`] variant.
     pub fn from_remote(code: u16, message: String) -> Self {
         match code {
-            3 => Self::QueueFull,
+            STATUS_INVALID_REQUEST => Self::InvalidRequest(message),
+            STATUS_NOT_FOUND => Self::NotFound(message),
+            STATUS_QUEUE_FULL => Self::QueueFull,
+            STATUS_DELIVERY_NOT_FOUND => {
+                let id = parse_delivery_not_found_id(&message).unwrap_or(0);
+                Self::DeliveryNotFound(id)
+            }
+            STATUS_UNSUPPORTED_VERSION => {
+                let (found, min, max) = parse_unsupported_version(&message).unwrap_or((
+                    0,
+                    MIN_WORKER_DATA_PROTO_VERSION,
+                    WORKER_DATA_PROTO_VERSION,
+                ));
+                Self::UnsupportedVersion { found, min, max }
+            }
+            STATUS_PROTOCOL => Self::Protocol(message),
+            STATUS_UNAUTHORIZED => Self::Unauthorized(message),
+            STATUS_UPSTREAM_UNAVAILABLE => Self::UpstreamUnavailable(message),
+            STATUS_MESSAGE_TOO_LARGE => {
+                let (len, max) = parse_message_too_large(&message).unwrap_or((0, 0));
+                Self::MessageTooLarge { len, max }
+            }
+            STATUS_INTERNAL => Self::RemoteInternal(message),
             _ => Self::RemoteError { code, message },
         }
     }
+}
+
+fn parse_delivery_not_found_id(msg: &str) -> Option<u64> {
+    let rest = msg.strip_prefix("delivery ")?;
+    rest.split_whitespace().next()?.parse().ok()
+}
+
+fn parse_unsupported_version(msg: &str) -> Option<(u16, u16, u16)> {
+    let rest = msg.strip_prefix("unsupported RVDR version ")?;
+    let (found_str, tail) = rest.split_once(" (supported ")?;
+    let range_str = tail.strip_suffix(')')?;
+    let (min_str, max_str) = range_str.split_once("..=")?;
+    Some((
+        found_str.parse().ok()?,
+        min_str.parse().ok()?,
+        max_str.parse().ok()?,
+    ))
+}
+
+fn parse_message_too_large(msg: &str) -> Option<(usize, usize)> {
+    let rest = msg.strip_prefix("message length ")?;
+    let (len_str, max_str) = rest.split_once(" exceeds max ")?;
+    Some((len_str.parse().ok()?, max_str.parse().ok()?))
 }
 
 impl fmt::Display for WardenDataError {
@@ -80,6 +143,13 @@ impl fmt::Display for WardenDataError {
             Self::Io(err) => write!(f, "warden-data I/O error: {err}"),
             Self::Ring(err) => write!(f, "warden-data ring error: {err}"),
             Self::Wire(err) => write!(f, "warden-data wire error: {err}"),
+            Self::InvalidRequest(msg) => write!(f, "warden-data invalid request: {msg}"),
+            Self::NotFound(msg) => write!(f, "warden-data object not found: {msg}"),
+            Self::Unauthorized(msg) => write!(f, "warden-data unauthorized: {msg}"),
+            Self::UpstreamUnavailable(msg) => {
+                write!(f, "warden-data upstream relay unavailable: {msg}")
+            }
+            Self::RemoteInternal(msg) => write!(f, "worker-data internal error: {msg}"),
             Self::RingLagged {
                 requested_seq,
                 earliest_seq,
