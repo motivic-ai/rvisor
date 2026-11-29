@@ -1738,7 +1738,10 @@ fn run_arm6_fresh_connection() {
         let mut client = KeepAliveHttpClient::connect(addr);
         let (status, resp_body) = client.post_json("/v1/sandboxes", &cluster.bearer_header, &body);
         let elapsed_ns = t0.elapsed().as_nanos() as u64;
-        assert_eq!(status, 201, "fresh-connection create failed ({status}): {resp_body}");
+        assert_eq!(
+            status, 201,
+            "fresh-connection create failed ({status}): {resp_body}"
+        );
         drop(client);
         if i >= WARMUP {
             latencies_ns.push(elapsed_ns);
@@ -1752,7 +1755,10 @@ fn run_arm6_fresh_connection() {
         lat.p99 / 1e3,
         lat.mean / 1e3
     );
-    assert_eq!(cluster.committed_counts().iter().sum::<usize>(), WARMUP + CREATES);
+    assert_eq!(
+        cluster.committed_counts().iter().sum::<usize>(),
+        WARMUP + CREATES
+    );
 }
 
 fn main() {
