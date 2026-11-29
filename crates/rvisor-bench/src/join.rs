@@ -468,6 +468,7 @@ fn run_mock_join_cp(listener: TcpListener, stop: &AtomicBool) -> Result<LiveJoin
         .set_nonblocking(true)
         .map_err(|e| format!("set_nonblocking on mock listener failed: {e}"))?;
     let accept_deadline = Instant::now() + Duration::from_secs(10);
+    let mut accept_polls = 0u32;
     let mut stream = loop {
         match listener.accept() {
             Ok((stream, _)) => break stream,
@@ -478,7 +479,14 @@ fn run_mock_join_cp(listener: TcpListener, stop: &AtomicBool) -> Result<LiveJoin
                 if Instant::now() >= accept_deadline {
                     return Err("timed out waiting for null-worker TCP connection".to_owned());
                 }
-                thread::sleep(Duration::from_millis(2));
+                accept_polls = accept_polls.saturating_add(1);
+                if accept_polls <= 20 {
+                    thread::yield_now();
+                } else if accept_polls <= 60 {
+                    thread::sleep(Duration::from_micros(50));
+                } else {
+                    thread::sleep(Duration::from_millis(1));
+                }
             }
             Err(e) => return Err(format!("accept null-worker failed: {e}")),
         }
