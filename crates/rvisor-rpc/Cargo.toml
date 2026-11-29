@@ -1,0 +1,25 @@
+[package]
+name = "rvisor-rpc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "rvrpc-codegen"
+path = "src/bin/rvrpc_codegen.rs"
+
+[[bench]]
+name = "rvrp_vs_rvdt"
+harness = false
+
+[dependencies]
+mio = { workspace = true }
+rustls = { workspace = true }
+rustls-pki-types = { workspace = true }
+
+[dev-dependencies]
+ring = { workspace = true }

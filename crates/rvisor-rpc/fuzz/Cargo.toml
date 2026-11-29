@@ -1,0 +1,22 @@
+[package]
+name = "rvisor-rpc-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+rvisor-rpc = { path = ".." }
+
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "decode_frame"
+path = "fuzz_targets/decode_frame.rs"
+test = false
+doc = false
+bench = false
