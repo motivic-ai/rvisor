@@ -391,7 +391,7 @@ version = "0.1.0"
 name = "rvisor-ring"
 version = "0.1.0"
 dependencies = [
- "rvisor-protocol",
+ "libc",
 ]
 
 [[package]]
