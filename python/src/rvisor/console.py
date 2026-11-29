@@ -76,7 +76,8 @@ class ConsoleSession:
 
     With `heartbeat_timeout` (seconds), once the server has sent a heartbeat, a `recv` that
     sees no frame for that long raises `TransportError`: a server that sends no heartbeats
-    is never declared dead for being quiet.
+    is never declared dead for being quiet. On TLS a connection that dies in the middle of a
+    record is not noticed: the wait sees the first part as readable and the read then blocks.
     """
 
     def __init__(
