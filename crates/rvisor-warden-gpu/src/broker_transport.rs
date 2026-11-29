@@ -18,7 +18,7 @@ use rvisor_warden_gpuio::{
 };
 
 use crate::passthrough::{
-    BrokerFdId, BrokerTransport, MAX_IOCTL_PARAM_BYTES, PassthroughError, StagedIoctl,
+    BrokerFdId, BrokerTransport, MAX_IOCTL_PARAM_BYTES, PassthroughError, StagedBlock, StagedIoctl,
     TransientMapId, TransientMapping, staged_nested_offset,
 };
 
@@ -631,6 +631,49 @@ impl BrokerTransport for GpuioBrokerTransport {
                 block[r.clone()].copy_from_slice(&orig[r]);
             }
             staged.read_back(&block);
+        }
+        Ok(res.ret)
+    }
+
+    /// Stages the block in one lease with each pointer field holding the broker address
+    /// of its target inside that lease.
+    fn ioctl_block(
+        &self,
+        fd: BrokerFdId,
+        request: u64,
+        block: &mut StagedBlock,
+    ) -> Result<i32, PassthroughError> {
+        block.check()?;
+        let len = block.bytes.len();
+        let cap = self.effective_ioctl_cap();
+        let len_u32 = u32::try_from(len)
+            .ok()
+            .filter(|_| len <= cap)
+            .ok_or(PassthroughError::ParamTooLarge { len, max: cap })?;
+        let err = |op, e| map_broker_error(op, e, self.arena_capacity());
+        let mut staged = block.bytes.clone();
+        let mut lease = self.alloc_arena_lease(len)?;
+        for &(field, target) in &block.ptrs {
+            let va = lease
+                .broker_va_at(target)
+                .map_err(|e| err("ioctl_block_va", e))?;
+            staged[field..field + 8].copy_from_slice(&va.to_le_bytes());
+        }
+        lease
+            .write(0, &staged)
+            .map_err(|e| err("ioctl_block_write", e))?;
+        let res = self
+            .client
+            .ioctl(BrokerFd(fd.0), request, lease.offset() as u64, len_u32)
+            .map_err(|e| err("ioctl", e))?;
+        if res.ret >= 0 {
+            lease
+                .read(0, &mut staged)
+                .map_err(|e| err("ioctl_block_read", e))?;
+            for &(field, _) in &block.ptrs {
+                staged[field..field + 8].copy_from_slice(&block.bytes[field..field + 8]);
+            }
+            block.bytes = staged;
         }
         Ok(res.ret)
     }

@@ -78,6 +78,8 @@ SPARSE_PATHS = [
     "src/common/shared/inc/",
     "src/nvidia/arch/nvalloc/unix/include/",
     "src/nvidia/generated/g_allclasses.h",
+    "src/nvidia/interface/deprecated/rmapi_deprecated.h",
+    "kernel-open/nvidia-uvm/nvCpuUuid.c",
 ]
 
 # Explicitly denied unbounded debug controls (capable of requesting up to 1 GiB+ guest transfers).
@@ -100,6 +102,9 @@ class CommandDef:
     struct_aliases: Tuple[str, ...] = ()  # Alternate C struct names across versions (e.g. BSP->NVDEC)
     min_major: Optional[int] = None
     max_major: Optional[int] = None
+    # Command number of a command the open headers do not define (it must not disagree
+    # with them where they do).
+    number: Optional[int] = None
 
 
 # ---------------------------------------------------------------------------
@@ -156,6 +161,8 @@ RM_ALLOC_COMMANDS: List[CommandDef] = [
     CommandDef("NV01_ROOT_CLIENT", None, "RmAllocRootClient", COMP_UTIL, max_payload=4),
     CommandDef("NV01_DEVICE_0", "NV0080_ALLOC_PARAMETERS", "RmAllocDevice", COMP_UTIL),
     CommandDef("NV20_SUBDEVICE_0", "NV2080_ALLOC_PARAMETERS", "RmAllocSubdevice", COMP_UTIL),
+    CommandDef("NV2081_BINAPI", "NV2081_ALLOC_PARAMETERS", "Simple", COMP_UTIL),
+    CommandDef("NV20_SUBDEVICE_DIAG", None, "Simple", COMP_UTIL, max_payload=0),
     CommandDef("NV01_CONTEXT_DMA", "NV_CONTEXT_DMA_ALLOCATION_PARAMS", "Simple", "GRAPHICS"),
     CommandDef("NV01_EVENT_OS_EVENT", "NV0005_ALLOC_PARAMETERS", "RmAllocEventOsEvent", COMP_UTIL),
     CommandDef("NV_EVENT_BUFFER", "NV_EVENT_BUFFER_ALLOC_PARAMETERS", "RmAllocEventBuffer", "PROFILING"),
@@ -205,6 +212,8 @@ RM_ALLOC_COMMANDS: List[CommandDef] = [
     CommandDef("BLACKWELL_USERMODE_A", "NV_HOPPER_USERMODE_A_PARAMS", "Simple", COMP_UTIL),
     CommandDef("GF100_SUBDEVICE_MASTER", None, "Simple", COMP_UTIL, max_payload=0),
     CommandDef("GF100_SUBDEVICE_INFOROM", None, "Simple", COMP_UTIL, max_payload=0),
+    CommandDef("MPS_COMPUTE", None, "Simple", COMP_UTIL, max_payload=0),
+    CommandDef("HOPPER_SEC2_WORK_LAUNCH_A", None, "Simple", COMP_UTIL, max_payload=0),
     CommandDef("NV_CONFIDENTIAL_COMPUTE", "NV_CONFIDENTIAL_COMPUTE_ALLOC_PARAMS", "Simple", COMP_UTIL),
     # Graphics engines (capability-gated)
     CommandDef("FERMI_TWOD_A", "NV_GR_ALLOCATION_PARAMETERS", "Simple", "GRAPHICS"),
@@ -227,7 +236,7 @@ RM_ALLOC_COMMANDS: List[CommandDef] = [
     # P2P / Profiling
     CommandDef("NV50_P2P", "NV503B_ALLOC_PARAMETERS", "Simple", COMP_UTIL),
     CommandDef("NV50_THIRD_PARTY_P2P", "NV503C_ALLOC_PARAMETERS", "Simple", COMP_UTIL),
-    CommandDef("GT200_DEBUGGER", "NV83DE_ALLOC_PARAMETERS", "Simple", "PROFILING"),
+    CommandDef("GT200_DEBUGGER", "NV83DE_ALLOC_PARAMETERS", "Simple", COMP_UTIL),
     CommandDef("GF100_PROFILER", None, "Simple", "PROFILING", max_payload=0),
     CommandDef("MAXWELL_PROFILER_DEVICE", "NVB2CC_ALLOC_PARAMETERS", "Simple", "PROFILING"),
     # MIG GI/CI partition reference classes (capability-gated to MIG)
@@ -394,6 +403,60 @@ RM_CONTROL_COMMANDS: List[CommandDef] = [
     CommandDef("NVC637_CTRL_CMD_EXEC_PARTITIONS_GET", "NVC637_CTRL_EXEC_PARTITIONS_GET_PARAMS", "Simple", "MIG"),
     CommandDef("NVC637_CTRL_CMD_GET_UUID", "NVC637_CTRL_GET_UUID_PARAMS", "Simple", "MIG"),
     CommandDef("NVC638_CTRL_CMD_GET_UUID", "NVC638_CTRL_GET_UUID_PARAMS", "Simple", "MIG"),
+    # Controls gVisor nvproxy allows under compute/utility (`rmControlSimple` unless noted)
+    CommandDef("NV0000_CTRL_CMD_NVD_GET_TIMESTAMP", "NV0000_CTRL_NVD_GET_TIMESTAMP_PARAMS", "Simple", COMP_UTIL),
+    CommandDef("NV0000_CTRL_CMD_OS_UNIX_EXPORT_OBJECTS_TO_FD", "NV0000_CTRL_OS_UNIX_EXPORT_OBJECTS_TO_FD_PARAMS", "RmControlHasFrontendFd", COMP_UTIL),
+    CommandDef("NV0000_CTRL_CMD_OS_UNIX_IMPORT_OBJECTS_FROM_FD", "NV0000_CTRL_OS_UNIX_IMPORT_OBJECTS_FROM_FD_PARAMS", "RmControlHasFrontendFd", COMP_UTIL),
+    CommandDef("NV0041_CTRL_CMD_GET_MEM_PAGE_SIZE", "NV0041_CTRL_GET_MEM_PAGE_SIZE_PARAMS", "Simple", COMP_UTIL),
+    CommandDef("NV0041_CTRL_CMD_GET_SURFACE_INFO", "NV0041_CTRL_GET_SURFACE_INFO_PARAMS", "RmControlHasInfoList", COMP_UTIL),
+    CommandDef("NV0090_CTRL_CMD_PROGRAM_VIDMEM_PROMOTE", "NV0090_CTRL_PROGRAM_VIDMEM_PROMOTE_PARAMS", "Simple", COMP_UTIL),
+    CommandDef("NV0090_CTRL_CMD_SET_LG_SECTOR_PROMOTION", "NV0090_CTRL_SET_LG_SECTOR_PROMOTION_PARAMS", "Simple", COMP_UTIL),
+    CommandDef("NV00DE_CTRL_CMD_REQUEST_DATA_POLL", "NV00DE_CTRL_REQUEST_DATA_POLL_PARAMS", "Simple", COMP_UTIL),
+    CommandDef("NV00FE_CTRL_CMD_RESIZE_QUEUE", "NV00FE_CTRL_RESIZE_QUEUE_PARAMS", "Simple", COMP_UTIL),
+    CommandDef("NV00FE_CTRL_CMD_SUBMIT_OPERATIONS", "NV00FE_CTRL_SUBMIT_OPERATIONS_PARAMS", "Simple", COMP_UTIL),
+    CommandDef("NV2080_CTRL_CMD_BIOS_GET_INFO", "NV2080_CTRL_BIOS_GET_INFO_PARAMS", "RmControlHasInfoList", COMP_UTIL),
+    CommandDef("NV2080_CTRL_CMD_BUS_GET_PEX_LANE_COUNTERS", "NV2080_CTRL_CMD_BUS_GET_PEX_LANE_COUNTERS_PARAMS", "Simple", COMP_UTIL),
+    CommandDef("NV2080_CTRL_CMD_CE_GET_LCE_SHIM_INFO", "NV2080_CTRL_CE_GET_LCE_SHIM_INFO_PARAMS", "Simple", COMP_UTIL),
+    CommandDef("NV2080_CTRL_CMD_GET_GPU_FABRIC_PROBE_INFO", "NV2080_CTRL_CMD_GET_GPU_FABRIC_PROBE_INFO_PARAMS", "Simple", COMP_UTIL),
+    CommandDef("NV2080_CTRL_CMD_GPU_ACQUIRE_COMPUTE_MODE_RESERVATION", None, "Simple", COMP_UTIL, max_payload=0, number=0x20800145),
+    CommandDef("NV2080_CTRL_CMD_GPU_RELEASE_COMPUTE_MODE_RESERVATION", None, "Simple", COMP_UTIL, max_payload=0, number=0x20800146),
+    CommandDef("NV2080_CTRL_CMD_GPU_GET_COMPUTE_PROFILE_CAPACITY", "NV2080_CTRL_GPU_GET_COMPUTE_PROFILE_CAPACITY_PARAMS", "Simple", COMP_UTIL),
+    CommandDef("NV2080_CTRL_CMD_GRMGR_GET_GR_FS_INFO", "NV2080_CTRL_GRMGR_GET_GR_FS_INFO_PARAMS", "Simple", COMP_UTIL),
+    CommandDef("NV2080_CTRL_CMD_GR_GET_GFX_GPC_AND_TPC_INFO", "NV2080_CTRL_GR_GET_GFX_GPC_AND_TPC_INFO_PARAMS", "Simple", COMP_UTIL),
+    CommandDef("NV2080_CTRL_CMD_GR_GET_SM_ISSUE_RATE_MODIFIER", "NV2080_CTRL_GR_GET_SM_ISSUE_RATE_MODIFIER_PARAMS", "Simple", COMP_UTIL),
+    CommandDef("NV2080_CTRL_CMD_GR_GET_SM_ISSUE_RATE_MODIFIER_V2", "NV2080_CTRL_GR_GET_SM_ISSUE_RATE_MODIFIER_V2_PARAMS", "Simple", COMP_UTIL),
+    CommandDef("NV2080_CTRL_CMD_GSP_GET_FEATURES", "NV2080_CTRL_GSP_GET_FEATURES_PARAMS", "Simple", COMP_UTIL),
+    CommandDef("NV2080_CTRL_CMD_NVLINK_GET_COUNTERS_V2", "NV2080_CTRL_NVLINK_GET_COUNTERS_V2_PARAMS", "Simple", COMP_UTIL),
+    CommandDef("NV2080_CTRL_CMD_NVLINK_GET_L1_THRESHOLD", "NV2080_CTRL_NVLINK_GET_L1_THRESHOLD_PARAMS", "Simple", COMP_UTIL),
+    CommandDef("NV2080_CTRL_CMD_NVLINK_GET_L1_TOGGLE", "NV2080_CTRL_NVLINK_GET_L1_TOGGLE_PARAMS", "Simple", COMP_UTIL),
+    CommandDef("NV2080_CTRL_CMD_NVLINK_GET_POWER_STATE", "NV2080_CTRL_NVLINK_GET_POWER_STATE_PARAMS", "Simple", COMP_UTIL),
+    CommandDef("NV2080_CTRL_CMD_NVLINK_GET_SUPPORTED_COUNTERS", "NV2080_CTRL_NVLINK_GET_SUPPORTED_COUNTERS_PARAMS", "Simple", COMP_UTIL),
+    CommandDef("NV2080_CTRL_NVLINK_GET_FIRMWARE_VERSION_INFO", "NV2080_CTRL_NVLINK_GET_FIRMWARE_VERSION_INFO_PARAMS", "Simple", COMP_UTIL),
+    CommandDef("NV2080_CTRL_CMD_PERF_GET_GPUMON_PERFMON_UTIL_SAMPLES_V2", "NV2080_CTRL_PERF_GET_GPUMON_PERFMON_UTIL_SAMPLES_V2_PARAMS", "Simple", COMP_UTIL),
+    CommandDef("NV2080_CTRL_CMD_PERF_GET_VID_ENG_PERFMON_SAMPLE", "NV2080_CTRL_PERF_GET_VID_ENG_PERFMON_SAMPLE_PARAMS", "Simple", COMP_UTIL),
+    CommandDef("NV2080_CTRL_CMD_RC_RELEASE_WATCHDOG_REQUESTS", None, "Simple", COMP_UTIL, max_payload=0),
+    CommandDef("NV2080_CTRL_CMD_RC_SOFT_DISABLE_WATCHDOG", None, "Simple", COMP_UTIL, max_payload=0),
+    CommandDef("NV2080_CTRL_CMD_THERMAL_SYSTEM_EXECUTE_V2", "NV2080_CTRL_THERMAL_SYSTEM_EXECUTE_V2_PARAMS", "Simple", COMP_UTIL),
+    CommandDef("NV2080_CTRL_CMD_TIMER_SET_GR_TICK_FREQ", "NV2080_CTRL_CMD_TIMER_SET_GR_TICK_FREQ_PARAMS", "Simple", COMP_UTIL),
+    CommandDef("NV208F_CTRL_CMD_GPU_VERIFY_INFOROM", "NV208F_CTRL_GPU_VERIFY_INFOROM_PARAMS", "Simple", COMP_UTIL),
+    CommandDef("NV503C_CTRL_CMD_REGISTER_VA_SPACE", "NV503C_CTRL_REGISTER_VA_SPACE_PARAMS", "Simple", COMP_UTIL),
+    CommandDef("NV503C_CTRL_CMD_UNREGISTER_VA_SPACE", "NV503C_CTRL_UNREGISTER_VA_SPACE_PARAMS", "Simple", COMP_UTIL),
+    CommandDef("NV503C_CTRL_CMD_REGISTER_VIDMEM", "NV503C_CTRL_REGISTER_VIDMEM_PARAMS", "Simple", COMP_UTIL),
+    CommandDef("NV503C_CTRL_CMD_UNREGISTER_VIDMEM", "NV503C_CTRL_UNREGISTER_VIDMEM_PARAMS", "Simple", COMP_UTIL),
+    CommandDef("NV83DE_CTRL_CMD_DEBUG_CLEAR_ALL_SM_ERROR_STATES", "NV83DE_CTRL_DEBUG_CLEAR_ALL_SM_ERROR_STATES_PARAMS", "Simple", COMP_UTIL),
+    CommandDef("NV83DE_CTRL_CMD_DEBUG_READ_ALL_SM_ERROR_STATES", "NV83DE_CTRL_DEBUG_READ_ALL_SM_ERROR_STATES_PARAMS", "Simple", COMP_UTIL),
+    CommandDef("NV83DE_CTRL_CMD_DEBUG_RESUME_CONTEXT", None, "Simple", COMP_UTIL, max_payload=0),
+    CommandDef("NV83DE_CTRL_CMD_DEBUG_SUSPEND_CONTEXT", "NV83DE_CTRL_CMD_DEBUG_SUSPEND_CONTEXT_PARAMS", "Simple", COMP_UTIL),
+    CommandDef("NV83DE_CTRL_CMD_DEBUG_SET_EXCEPTION_MASK", "NV83DE_CTRL_DEBUG_SET_EXCEPTION_MASK_PARAMS", "Simple", COMP_UTIL),
+    CommandDef("NV83DE_CTRL_CMD_DEBUG_SET_MODE_ERRBAR_DEBUG", "NV83DE_CTRL_DEBUG_SET_MODE_ERRBAR_DEBUG_PARAMS", "Simple", COMP_UTIL),
+    CommandDef("NV83DE_CTRL_CMD_DEBUG_SET_MODE_MMU_DEBUG", "NV83DE_CTRL_DEBUG_SET_MODE_MMU_DEBUG_PARAMS", "Simple", COMP_UTIL),
+    CommandDef("NV906F_CTRL_GET_CLASS_ENGINEID", "NV906F_CTRL_GET_CLASS_ENGINEID_PARAMS", "Simple", COMP_UTIL),
+    CommandDef("NV906F_CTRL_CMD_RESET_CHANNEL", "NV906F_CTRL_CMD_RESET_CHANNEL_PARAMS", "Simple", COMP_UTIL),
+    CommandDef("NV906F_CTRL_CMD_GET_MMU_FAULT_INFO", "NV906F_CTRL_GET_MMU_FAULT_INFO_PARAMS", "Simple", COMP_UTIL),
+    CommandDef("NV90E6_CTRL_CMD_MASTER_GET_VIRTUAL_FUNCTION_ERROR_CONT_INTR_MASK", "NV90E6_CTRL_MASTER_GET_VIRTUAL_FUNCTION_ERROR_CONT_INTR_MASK_PARAMS", "Simple", COMP_UTIL),
+    CommandDef("NVC56F_CTRL_CMD_GET_KMB", "NVC56F_CTRL_CMD_GET_KMB_PARAMS", "Simple", COMP_UTIL),
+    CommandDef("NV_CONF_COMPUTE_CTRL_CMD_GPU_GET_NUM_SECURE_CHANNELS", "NV_CONF_COMPUTE_CTRL_CMD_GPU_GET_NUM_SECURE_CHANNELS_PARAMS", "Simple", COMP_UTIL),
+    CommandDef("NV_CONF_COMPUTE_CTRL_CMD_GPU_GET_KEY_ROTATION_STATE", "NV_CONF_COMPUTE_CTRL_CMD_GPU_GET_KEY_ROTATION_STATE_PARAMS", "Simple", COMP_UTIL),
 ]
 
 UVM_COMMANDS: List[CommandDef] = [
@@ -442,11 +505,48 @@ EXTRA_NON_UVM_MACRO_CONSTS: List[str] = [
     "NVOS32_FUNCTION_ALLOC_OS_DESCRIPTOR",
     "NVOS32_ALLOC_FLAGS_VIRTUAL",
     "NV_MEMORY_VIRTUAL_SYSMEM_DYNAMIC_HVASPACE",
+    "NV01_EVENT",
+    "NV0000_CTRL_GPU_INVALID_ID",
+    "NV0000_CTRL_GPU_ATTACH_ALL_PROBED_IDS",
+    "NV0000_CTRL_GPU_DETACH_ALL_ATTACHED_IDS",
+    "NV0000_CTRL_SYSTEM_GET_BUILD_VERSION_V2_MAX_STRING_SIZE",
+    "NVOS02_FLAGS_ALLOC_NONE",
+    "NVOS02_FLAGS_ALLOC_USER_READ_ONLY_YES",
+    "NVOS02_FLAGS_MAPPING_NO_MAP",
+    "NV01_MEMORY_SYSTEM_OS_DESCRIPTOR",
 ]
 
 # Extra non-UVM enum constants (e.g. `NV_STATUS` codes) to extract from real headers
 EXTRA_NON_UVM_ENUM_CONSTS: List[str] = [
     "NV_WARN_NOTHING_TO_DO",
+    "NV_ERR_INVALID_ARGUMENT",
+    "NV_ERR_OBJECT_NOT_FOUND",
+    "NV_ERR_NOT_SUPPORTED",
+    "NV_ERR_INVALID_CLASS",
+    "NV_ERR_INVALID_CLIENT",
+    "NV_ERR_INVALID_OBJECT_HANDLE",
+    "NV_ERR_INVALID_LIMIT",
+    "NV_ERR_INVALID_ADDRESS",
+]
+
+# Constants read as literal `#define NAME <integer>` lines from headers that do not
+# compile on their own: (name, path in the driver tree).
+HEADER_LITERAL_CONSTS: List[Tuple[str, str]] = [
+    ("RM_GSS_LEGACY_MASK", "src/nvidia/interface/deprecated/rmapi_deprecated.h"),
+]
+
+# `const NvProcessorUuid NAME = {{ 16 bytes }};` definitions, emitted as `[u8; 16]`:
+# (name, path in the driver tree).
+SOURCE_UUID_CONSTS: List[Tuple[str, str]] = [
+    ("NV_PROCESSOR_UUID_CPU_DEFAULT", "kernel-open/nvidia-uvm/nvCpuUuid.c"),
+]
+
+# `#define NAME hi:lo` bit fields read from headers, emitted as `NAME_SHIFT` (lo) and
+# `NAME_MASK` (unshifted): (name, path in the driver tree).
+HEADER_DRF_FIELDS: List[Tuple[str, str]] = [
+    ("NVOS02_FLAGS_ALLOC", "src/common/sdk/nvidia/inc/nvos.h"),
+    ("NVOS02_FLAGS_ALLOC_USER_READ_ONLY", "src/common/sdk/nvidia/inc/nvos.h"),
+    ("NVOS02_FLAGS_MAPPING", "src/common/sdk/nvidia/inc/nvos.h"),
 ]
 
 # Byte offsets of members nested inside anonymous unions/structs, emitted as
@@ -534,11 +634,32 @@ CODEGEN_NON_UVM_STRUCTS: List[str] = [
     "NV0080_CTRL_GR_ROUTE_INFO",
     "NV0000_CTRL_GPU_GET_ID_INFO_PARAMS",
     "NV0000_CTRL_GPU_ATTACH_IDS_PARAMS",
+    "NV0000_CTRL_GPU_DETACH_IDS_PARAMS",
+    "NV0000_CTRL_GPU_GET_ATTACHED_IDS_PARAMS",
+    "NV0000_CTRL_GPU_GET_ID_INFO_V2_PARAMS",
+    "NV0000_CTRL_GPU_GET_PCI_INFO_PARAMS",
+    "NV0000_CTRL_GPU_GET_UUID_INFO_PARAMS",
+    "NV0080_CTRL_GPU_GET_CLASSLIST_PARAMS",
+    "NV0080_CTRL_FIFO_GET_CHANNELLIST_PARAMS",
+    "NV2080_CTRL_BUS_GET_INFO_PARAMS",
+    "NV2080_CTRL_BIOS_GET_INFO_PARAMS",
+    "NV0041_CTRL_GET_SURFACE_INFO_PARAMS",
+    "NV0000_CTRL_GPU_QUERY_DRAIN_STATE_PARAMS",
+    "NV0000_CTRL_GPU_ASYNC_ATTACH_ID_PARAMS",
+    "NV0000_CTRL_GPU_WAIT_ATTACH_ID_PARAMS",
+    "NV0000_CTRL_OS_UNIX_EXPORT_OBJECTS_TO_FD_PARAMS",
+    "NV0000_CTRL_OS_UNIX_IMPORT_OBJECTS_FROM_FD_PARAMS",
+    "NV2080_CTRL_GPU_GET_ID_PARAMS",
+    "NV503C_CTRL_REGISTER_VA_SPACE_PARAMS",
     "NV0000_CTRL_GPU_GET_PROBED_IDS_PARAMS",
     "NV0000_CTRL_GPU_GET_UUID_FROM_GPU_ID_PARAMS",
     "NV0000_CTRL_SYSTEM_GET_BUILD_VERSION_PARAMS",
     "NV0000_CTRL_SYSTEM_GET_BUILD_VERSION_V2_PARAMS",
     "NV0000_CTRL_SYSTEM_GET_P2P_CAPS_PARAMS",
+    "NV0000_CTRL_SYSTEM_GET_P2P_CAPS_MATRIX_PARAMS",
+    "NV0000_SYNC_GPU_BOOST_GROUP_INFO_PARAMS",
+    "NV0000_CTRL_GPU_GET_ACTIVE_DEVICE_IDS_PARAMS",
+    "NV2080_CTRL_CMD_NVLINK_GET_NVLINK_STATUS_PARAMS",
     "NV0000_CTRL_OS_UNIX_EXPORT_OBJECT",
     "NV0000_CTRL_OS_UNIX_EXPORT_OBJECT_TO_FD_PARAMS",
     "NV0000_CTRL_OS_UNIX_IMPORT_OBJECT_FROM_FD_PARAMS",
@@ -826,6 +947,25 @@ class AstIndex:
                 return cur
             cur = nxt
         return cur
+
+    def typedef_array_dims(self, base_name: str) -> List[int]:
+        """Array dimensions a typedef chain adds (e.g. `typedef NvU32 ROW[8]` -> [8])."""
+        dims: List[int] = []
+        seen: Set[str] = set()
+        cur = strip_qualifiers_and_arrays(base_name)
+        while cur and cur not in seen:
+            seen.add(cur)
+            td = self.typedefs_by_name.get(cur)
+            if td is None:
+                break
+            t = td.get("type", {})
+            qt = t.get("qualType", "")
+            dims += parse_array_dims(qt)
+            nxt = strip_qualifiers_and_arrays(t.get("desugaredQualType") or qt)
+            if not nxt or nxt == cur:
+                break
+            cur = nxt
+        return dims
 
     def resolve_record_by_name(self, name: str) -> Optional[Dict[str, Any]]:
         """Resolves a C typedef name or struct/union tag name to its complete RecordDecl."""
@@ -1435,8 +1575,8 @@ def extract_domain(
                 type_obj = ch.get("type", {})
                 qt = type_obj.get("qualType", "")
                 dqt = type_obj.get("desugaredQualType", qt)
-                dims = parse_array_dims(qt)
                 base_qt = strip_qualifiers_and_arrays(qt)
+                dims = parse_array_dims(qt) + idx.typedef_array_dims(base_qt)
                 base_dqt = idx.resolve_typedef_canonical(strip_qualifiers_and_arrays(dqt))
                 foff = base_eval[f"__OFF_{fk}"]
                 fsz = base_eval[f"__FSZ_{fk}"]
@@ -1555,6 +1695,34 @@ def extract_tag(tag: str, checkout: Path) -> Dict[str, Any]:
         )
 
     all_consts = {**non_uvm["constants"], **uvm["constants"]}
+    for cmd in non_uvm_cmds + UVM_COMMANDS:
+        if cmd.number is not None and all_consts.setdefault(cmd.name, cmd.number) != cmd.number:
+            raise RuntimeError(
+                f"[{tag}] {cmd.name}: headers say 0x{all_consts[cmd.name]:x}, not 0x{cmd.number:x}"
+            )
+    for name, rel in HEADER_LITERAL_CONSTS:
+        text = (checkout / rel).read_text(encoding="utf-8", errors="replace")
+        m = re.search(rf"^#define\s+{name}\s+(0[xX][0-9a-fA-F]+|\d+)[uU]?\s*$", text, re.MULTILINE)
+        if m is None:
+            raise RuntimeError(f"[{tag}] no literal `#define {name}` in {rel}")
+        all_consts[name] = int(m.group(1), 0)
+    uuid_consts: Dict[str, str] = {}
+    for name, rel in SOURCE_UUID_CONSTS:
+        text = (checkout / rel).read_text(encoding="utf-8", errors="replace")
+        text = re.sub(r"//[^\n]*", "", text)
+        m = re.search(rf"\b{name}\s*=\s*\{{\s*\{{([^}}]*)\}}", text)
+        vals = re.findall(r"0x([0-9a-fA-F]{2})\b", m.group(1)) if m else []
+        if len(vals) != 16:
+            raise RuntimeError(f"[{tag}] no 16-byte initializer for `{name}` in {rel}")
+        uuid_consts[name] = "".join(vals).lower()
+    for name, rel in HEADER_DRF_FIELDS:
+        text = (checkout / rel).read_text(encoding="utf-8", errors="replace")
+        m = re.search(rf"^#define\s+{name}\s+(\d+):(\d+)\s*$", text, re.MULTILINE)
+        if m is None:
+            raise RuntimeError(f"[{tag}] no bit field `#define {name} hi:lo` in {rel}")
+        hi, lo = int(m.group(1)), int(m.group(2))
+        all_consts[f"{name}_SHIFT"] = lo
+        all_consts[f"{name}_MASK"] = (1 << (hi - lo + 1)) - 1
     all_structs = {**non_uvm["structs"], **uvm["structs"]}
     cmd_struct_map = {**non_uvm["cmd_struct_map"], **uvm["cmd_struct_map"]}
 
@@ -1650,6 +1818,7 @@ def extract_tag(tag: str, checkout: Path) -> Dict[str, Any]:
         "tag": tag,
         "targets_verified": TARGET_TRIPLES,
         "constants": dict(sorted(all_consts.items())),
+        "uuid_constants": uuid_consts,
         "structs": dict(sorted(all_structs.items())),
         "tables": {
             "frontend": frontend_table,
@@ -1814,6 +1983,14 @@ def gen_constants_rs(tags: List[str], extracted: Dict[str, Dict[str, Any]]) -> s
                 lines.append(f"pub const {cname}: u64 = 0x{latest_val:x};")
             else:
                 lines.append(f"pub const {cname}: u32 = 0x{latest_val:x};")
+
+    for name, _ in SOURCE_UUID_CONSTS:
+        vals = {extracted[t]["uuid_constants"][name] for t in tags}
+        if len(vals) != 1:
+            raise RuntimeError(f"{name} differs between tags")
+        hexs = vals.pop()
+        body = ", ".join(f"0x{hexs[i:i + 2]}" for i in range(0, 32, 2))
+        lines.append(f"pub const {name}: [u8; 16] = [{body}];")
 
     # Emit explicitly denied unbounded debug controls table
     lines.append("")

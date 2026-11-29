@@ -1,0 +1,280 @@
+"""`RVRP` v2 transport tests for the Python SDK.
+
+The live cases run against a real `rvisor-infra-api --rpc-listen` process when the binary has been
+built (`cargo build --bin rvisor-infra-api`), on ephemeral ports in a fresh temp directory.
+"""
+
+from __future__ import annotations
+
+import os
+import queue
+import shutil
+import subprocess
+import tempfile
+import threading
+import unittest
+from unittest import mock
+
+from rvisor import rvisor
+from rvisor import rpc
+from rvisor.client import Client, resolve_api_url
+from rvisor.errors import (
+    ApiError,
+    ConfigurationError,
+    NotFoundError,
+    TimeoutError as RvisorTimeoutError,
+    TransportError,
+)
+from rvisor.rvrpc_runtime import RvrpError, StatusCode
+from rvisor.types import JobTier, PreemptionOutcome
+
+_REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+_CRATE_PY = os.path.join(_REPO, "crates", "rvisor-rpc", "python")
+_SDK_PY = os.path.join(_REPO, "python", "src", "rvisor")
+_ADMIN = "rvk_py_rpc_test_admin"
+_RPC_ENV = ("RVISOR_API_URL", "RVISOR_GATEWAY_URL", "RVISOR_PLATFORM_GATEWAY_URL", "RVISOR_RPC_URL")
+
+
+def _api_bin() -> str | None:
+    for profile in ("debug", "release"):
+        path = os.path.join(_REPO, "target", profile, "rvisor-infra-api")
+        if os.access(path, os.X_OK):
+            return path
+    return None
+
+
+class VendoredRuntimeTest(unittest.TestCase):
+    @unittest.skipUnless(os.path.isdir(_CRATE_PY), "not running from a repository checkout")
+    def test_vendored_files_match_rvisor_rpc(self) -> None:
+        for name in ("rvrpc_runtime.py", "rvisor_edge_rvrpc.py"):
+            with open(os.path.join(_CRATE_PY, name), "rb") as a, open(
+                os.path.join(_SDK_PY, name), "rb"
+            ) as b:
+                self.assertEqual(a.read(), b.read(), f"{name} drifted; re-copy from {_CRATE_PY}")
+
+
+class ConfigTest(unittest.TestCase):
+    def setUp(self) -> None:
+        patcher = mock.patch.dict(os.environ, {}, clear=False)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        for key in _RPC_ENV + ("RVISOR_RPC_CA_CERT",):
+            os.environ.pop(key, None)
+
+    def test_url_parsing(self) -> None:
+        self.assertEqual(rpc.parse_rpc_url("rvrp://127.0.0.1:7/"), ("127.0.0.1", 7, False))
+        self.assertEqual(rpc.parse_rpc_url("rvrps://[::1]:9"), ("::1", 9, True))
+        for bad in ("http://x:1", "rvrp://x", "rvrp://:1", "rvrp://x:0", "rvrp://x:1/p", "rvrp://u@x:1"):
+            with self.assertRaises(ConfigurationError, msg=bad):
+                rpc.parse_rpc_url(bad)
+        self.assertTrue(rpc.is_rpc_url(" rvrps://h:1"))
+        self.assertFalse(rpc.is_rpc_url("http://h:1"))
+
+    def test_env_selection(self) -> None:
+        os.environ["RVISOR_RPC_URL"] = "rvrp://127.0.0.1:9"
+        only = Client()
+        self.assertEqual((only.base_url, only.rpc_url), ("rvrp://127.0.0.1:9", "rvrp://127.0.0.1:9"))
+        self.assertEqual(resolve_api_url(), "rvrp://127.0.0.1:9")
+        with self.assertRaises(ConfigurationError):
+            only.list_workers()
+
+        os.environ["RVISOR_API_URL"] = "http://127.0.0.1:8"
+        both = Client()
+        self.assertEqual((both.base_url, both.rpc_url), ("http://127.0.0.1:8", "rvrp://127.0.0.1:9"))
+
+        from rvisor import sdk
+
+        sdk.reset_default_client()
+        self.addCleanup(sdk.reset_default_client)
+        self.assertEqual(sdk._get_default_client().rpc_url, "rvrp://127.0.0.1:9")
+
+        explicit = Client("http://127.0.0.1:7")
+        self.assertIsNone(explicit.rpc_url)
+        with self.assertRaises(ConfigurationError):
+            explicit.ping()
+        self.assertEqual(Client("http://h:1", rpc_url="rvrp://h:2").rpc_url, "rvrp://h:2")
+        with self.assertRaises(ConfigurationError):
+            Client("rvrps://h:2")
+
+    def test_error_mapping(self) -> None:
+        def m(code: StatusCode) -> Exception:
+            return rpc.map_rpc_error(RvrpError(code, "boom"), "Get")
+
+        self.assertIsInstance(m(StatusCode.NOT_FOUND), NotFoundError)
+        self.assertEqual(m(StatusCode.NOT_FOUND).status, 404)
+        self.assertIsInstance(m(StatusCode.UNIMPLEMENTED), rvisor.UnsupportedOperationError)
+        self.assertIsInstance(m(StatusCode.DEADLINE_EXCEEDED), RvisorTimeoutError)
+        for code, status in (
+            (StatusCode.UNAUTHENTICATED, 401),
+            (StatusCode.PERMISSION_DENIED, 403),
+            (StatusCode.FAILED_PRECONDITION, 409),
+            (StatusCode.RESOURCE_EXHAUSTED, 429),
+            (StatusCode.UNAVAILABLE, 503),
+            (StatusCode.INTERNAL, 500),
+        ):
+            err = m(code)
+            self.assertIsInstance(err, ApiError)
+            self.assertEqual(err.status, status)
+            self.assertIn("rvrp:Get", str(err))
+
+    def test_connect_refused_is_transport_error(self) -> None:
+        import socket
+
+        s = socket.socket()
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+        s.close()
+        with self.assertRaises(TransportError):
+            Client(f"rvrp://127.0.0.1:{port}").get_sandbox("0:1")
+
+
+def _stop(proc: subprocess.Popen) -> None:
+    if proc.poll() is None:
+        proc.kill()
+    proc.wait(timeout=10)
+    if proc.stdout is not None:
+        proc.stdout.close()
+
+
+def _start_api(state_dir: str, rpc_listen: str = "127.0.0.1:0") -> tuple[subprocess.Popen, str, str]:
+    """Start `rvisor-infra-api`; returns `(proc, http_url, rpc_url)` and kills it on failure."""
+    proc = subprocess.Popen(
+        [
+            _api_bin(),
+            "--listen", "127.0.0.1:0",
+            "--rpc-listen", rpc_listen,
+            "--state-dir", state_dir,
+            "--api-key", _ADMIN,
+            "--ready-timeout-ms", "200",
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        lines: queue.Queue[str] = queue.Queue()
+
+        def pump() -> None:
+            for line in proc.stdout:
+                lines.put(line)
+
+        threading.Thread(target=pump, daemon=True).start()
+        http = rpc_addr = None
+        while http is None or rpc_addr is None:
+            line = lines.get(timeout=15)
+            if line.startswith("listening="):
+                http = line.split("=", 1)[1].strip()
+            elif line.startswith("rpc_listen="):
+                rpc_addr = line.split("=", 1)[1].strip()
+        return proc, f"http://{http}", f"rvrp://{rpc_addr}"
+    except BaseException:
+        _stop(proc)
+        raise
+
+
+@unittest.skipUnless(_api_bin(), "build rvisor-infra-api first (cargo build --bin rvisor-infra-api)")
+class LiveApiTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.tmp = tempfile.mkdtemp(prefix=f"rvisor-py-rpc-{os.getpid()}-")
+        try:
+            cls.proc, cls.http_url, cls.rpc_url = _start_api(os.path.join(cls.tmp, "state"))
+        except BaseException:
+            shutil.rmtree(cls.tmp, ignore_errors=True)
+            raise
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        _stop(cls.proc)
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def client(self, **kw) -> Client:
+        c = Client(self.http_url, api_key=kw.pop("api_key", _ADMIN), rpc_url=self.rpc_url, **kw)
+        self.addCleanup(c.close)
+        return c
+
+    def test_lifecycle_over_rvrp(self) -> None:
+        c = self.client()
+        self.assertGreater(c.ping(), 0.0)
+        req_id = rvisor.generate_request_id()
+        created = c.create_sandbox(
+            request_id=req_id,
+            tier=JobTier.SPOT,
+            preemption_outcome=PreemptionOutcome.STOP,
+            spec_digest="ab" * 32,
+            wait_ready=False,
+        )
+        self.assertEqual((created.state, created.tier), ("pending", JobTier.SPOT))
+        self.assertEqual(c.create_sandbox(request_id=req_id, wait_ready=False).id, created.id)
+
+        got = c.get_sandbox(created.id)
+        self.assertEqual((got.id, got.preemption_outcome), (created.id, PreemptionOutcome.STOP))
+        self.assertFalse(got.is_exited)
+        http_only = Client(self.http_url, api_key=_ADMIN)
+        self.addCleanup(http_only.close)
+        self.assertEqual(http_only.get_sandbox(created.id).tier, JobTier.SPOT)
+        other = http_only.create_sandbox(wait_ready=False)
+        ids = {s.id for s in c.list_sandboxes()}
+        self.assertTrue({created.id, other.id} <= ids)
+
+        with self.assertRaises(NotFoundError):
+            c.get_sandbox("0:999999999")
+        with self.assertRaises(ApiError) as unplaced:
+            c.terminate_sandbox(created.id, grace_ms=0)
+        self.assertEqual(unplaced.exception.status, 409)
+
+        chunks = c.stream_exec(created.id, stdin=b"hi", chunk_count=2, chunk_bytes=8)
+        self.assertEqual([ch.data for ch in chunks], [b"x" * 8, b"x" * 8, b"hi"])
+        self.assertEqual([ch.seq for ch in chunks], [0, 1, 2])
+
+        # Resume is not expressible over RVRP and stays on HTTP.
+        with self.assertRaises(NotFoundError) as resume:
+            c.create_sandbox(mode="resume", job_id="0:999999998", wait_ready=False)
+        self.assertNotIn("rvrp:", str(resume.exception))
+
+    def test_auth_and_rpc_only(self) -> None:
+        with self.assertRaises(ApiError) as bad:
+            self.client(api_key="wrong").get_sandbox("0:1")
+        self.assertEqual(bad.exception.status, 401)
+
+        only = Client(self.rpc_url, api_key=_ADMIN)
+        self.addCleanup(only.close)
+        self.assertTrue(only.health().ok)
+        sb = only.create_sandbox(wait_ready=False)
+        self.assertEqual(only.get_sandbox(sb.id).id, sb.id)
+
+    def test_threads_share_one_connection(self) -> None:
+        from concurrent.futures import ThreadPoolExecutor
+
+        c = self.client()
+        sb = c.create_sandbox(wait_ready=False)
+        with ThreadPoolExecutor(16) as pool:
+            ids = list(pool.map(lambda _: c.get_sandbox(sb.id).id, range(256)))
+        self.assertEqual(set(ids), {sb.id})
+
+    def test_reconnects_after_the_api_restarts_on_the_same_port(self) -> None:
+        tmp = tempfile.mkdtemp(prefix=f"rvisor-py-rpc-restart-{os.getpid()}-")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        proc, _, url = _start_api(os.path.join(tmp, "a"))
+        self.addCleanup(_stop, proc)
+        streamer, pinger = Client(url, api_key=_ADMIN), Client(url, api_key=_ADMIN)
+        for c in (streamer, pinger):
+            self.addCleanup(c.close)
+        sb = streamer.create_sandbox(wait_ready=False)
+        self.assertEqual(len(streamer.stream_exec(sb.id, chunk_count=1, chunk_bytes=4)), 1)
+        self.assertGreater(pinger.ping(), 0.0)
+
+        _stop(proc)
+        proc, _, _ = _start_api(os.path.join(tmp, "b"), url.removeprefix("rvrp://"))
+        self.addCleanup(_stop, proc)
+        fresh = Client(url, api_key=_ADMIN)
+        self.addCleanup(fresh.close)
+        sb = fresh.create_sandbox(wait_ready=False)
+        self.assertEqual(len(streamer.stream_exec(sb.id, chunk_count=1, chunk_bytes=4)), 1)
+        self.assertGreater(pinger.ping(), 0.0)
+        self.assertEqual(pinger.get_sandbox(sb.id).id, sb.id)
+
+
+if __name__ == "__main__":
+    unittest.main()

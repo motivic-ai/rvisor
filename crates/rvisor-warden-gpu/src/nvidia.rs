@@ -41,7 +41,11 @@ use crate::passthrough::{
 };
 use crate::pinned::PinId;
 
+mod controls;
+mod os_desc;
+mod rm_alloc;
 mod staged;
+mod uvm;
 
 // ---------------------------------------------------------------------------
 // NVIDIA ioctl command numbers & constants (public Linux open-gpu ABI values)
@@ -197,6 +201,15 @@ pub struct MigSliceAssignment {
     pub memory_bytes: u64,
 }
 
+/// A PCI location, `domain:bus:slot.function`.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub struct PciLocation {
+    pub domain: u32,
+    pub bus: u8,
+    pub slot: u8,
+    pub function: u8,
+}
+
 /// Description of a physical host GPU (or MIG slice) assigned to a sandbox.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HostGpuConfig {
@@ -213,6 +226,10 @@ pub struct HostGpuConfig {
     pub uuid: GpuUuid,
     pub total_vram_bytes: u64,
     pub mig_slice: Option<MigSliceAssignment>,
+    /// UUID the guest sees; `None`: the host's. The proxy never makes one up.
+    pub guest_uuid: Option<GpuUuid>,
+    /// PCI location the guest sees; `None`: the host's.
+    pub guest_pci: Option<PciLocation>,
 }
 
 /// Guest-virtualized GPU assignment with virtual minor & instance strictly `0..N`.
@@ -236,14 +253,18 @@ pub struct AssignedGpu {
     pub host_uuid: GpuUuid,
     pub total_vram_bytes: u64,
     pub mig_slice: Option<MigSliceAssignment>,
+    /// UUID the guest sees outside a MIG slice.
+    pub guest_uuid: GpuUuid,
+    /// PCI location the guest sees; `None`: the host's.
+    pub guest_pci: Option<PciLocation>,
 }
 
 impl AssignedGpu {
-    /// UUID exposed to the guest (`mig_uuid` when running on a MIG slice, otherwise `host_uuid`).
+    /// UUID exposed to the guest (`mig_uuid` when running on a MIG slice, otherwise `guest_uuid`).
     pub fn visible_uuid(&self) -> GpuUuid {
         self.mig_slice
             .as_ref()
-            .map_or(self.host_uuid, |m| m.mig_uuid)
+            .map_or(self.guest_uuid, |m| m.mig_uuid)
     }
 
     /// Host character device path (`/dev/nvidia<host_minor>`).
@@ -635,6 +656,19 @@ impl UvmManagedAllocParams {
 // ---------------------------------------------------------------------------
 // Snapshot Gate
 // ---------------------------------------------------------------------------
+
+/// A call the ABI-wired proxy refused, by the number that selects its handler.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub enum DeniedCall {
+    /// Frontend escape number (`_IOC_NR`).
+    Frontend(u32),
+    /// `NVOS54_PARAMETERS.cmd`, answered `NV_ERR_NOT_SUPPORTED` as gVisor does.
+    Control(u32),
+    /// Allocation class, answered `NV_ERR_INVALID_CLASS` as gVisor does.
+    Alloc(u32),
+    /// `/dev/nvidia-uvm` command.
+    Uvm(u32),
+}
 
 /// Identifies whether an ioctl originates from untrusted guest threads or the
 /// trusted checkpoint/restore helper.
@@ -1107,6 +1141,10 @@ const fn is_safe_uvm_simple(cmd: u32) -> bool {
     matches!(
         cmd,
         c::UVM_PAGEABLE_MEM_ACCESS
+            | c::UVM_CREATE_RANGE_GROUP
+            | c::UVM_SET_RANGE_GROUP
+            | c::UVM_MIGRATE_RANGE_GROUP
+            | c::UVM_CREATE_EXTERNAL_RANGE
             | c::UVM_VALIDATE_VA_RANGE
             | c::UVM_FREE
             | c::UVM_UNSET_PREFERRED_LOCATION
@@ -1130,6 +1168,14 @@ pub struct NvidiaProxy<B: BrokerTransport> {
     uvm_initialized_with_sharing: AtomicBool,
     /// UVM fds whose sharing mode exists only because the proxy forced it.
     uvm_sharing_added: Mutex<BTreeSet<GuestFd>>,
+    /// Host device instance per virtual GPU index, as the driver last reported it.
+    device_instances: Mutex<BTreeMap<u32, u32>>,
+    denied: Mutex<BTreeMap<DeniedCall, u64>>,
+    /// Length of the mapping a frontend fd was readied for (gVisor `mmapLength`).
+    mmap_contexts: Mutex<BTreeMap<GuestFd, u64>>,
+    /// Broker mappings of OS-descriptor objects, by `(client, object)`.
+    os_desc_pins: Mutex<BTreeMap<(u32, u32), os_desc::OsDescPin>>,
+    next_pin: AtomicU64,
 }
 
 impl<B: BrokerTransport> NvidiaProxy<B> {
@@ -1208,6 +1254,8 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
                     host_uuid: cfg.uuid,
                     total_vram_bytes: cfg.total_vram_bytes,
                     mig_slice: cfg.mig_slice,
+                    guest_uuid: cfg.guest_uuid.unwrap_or(cfg.uuid),
+                    guest_pci: cfg.guest_pci,
                 }
             })
             .collect();
@@ -1223,7 +1271,30 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
             gate: SnapshotGate::new(),
             uvm_initialized_with_sharing: AtomicBool::new(false),
             uvm_sharing_added: Mutex::new(BTreeSet::new()),
+            device_instances: Mutex::new(BTreeMap::new()),
+            denied: Mutex::new(BTreeMap::new()),
+            mmap_contexts: Mutex::new(BTreeMap::new()),
+            os_desc_pins: Mutex::new(BTreeMap::new()),
+            next_pin: AtomicU64::new(1),
         }
+    }
+
+    /// Length of the mapping `NV_ESC_RM_MAP_MEMORY` (or a mapped `NV01_MEMORY_SYSTEM`
+    /// allocation) readied `fd` for, if any.
+    pub fn mmap_length(&self, fd: GuestFd) -> Option<u64> {
+        let contexts = self.mmap_contexts.lock().unwrap_or_else(|e| e.into_inner());
+        contexts.get(&fd).copied()
+    }
+
+    /// Every call refused so far, with how often.
+    pub fn denied_calls(&self) -> Vec<(DeniedCall, u64)> {
+        let denied = self.denied.lock().unwrap_or_else(|e| e.into_inner());
+        denied.iter().map(|(&k, &n)| (k, n)).collect()
+    }
+
+    fn record_denied(&self, call: DeniedCall) {
+        let mut denied = self.denied.lock().unwrap_or_else(|e| e.into_inner());
+        *denied.entry(call).or_default() += 1;
     }
 
     /// Return the resolved generated [`DriverAbi`] if this proxy was configured
@@ -1519,7 +1590,12 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
     /// Close a guest GPU FD.
     pub fn close_fd(&self, guest_fd: GuestFd) -> Result<PassthroughFd, PassthroughError> {
         let closed = self.passthrough.close_fd(guest_fd)?;
+        self.release_os_descriptors_of(closed.broker_fd);
         self.uvm_sharing_added
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&guest_fd);
+        self.mmap_contexts
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&guest_fd);
@@ -1531,7 +1607,9 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
         &self,
         client: RmClientHandle,
     ) -> Result<CascadeFreeReport, crate::object_tree::ObjectTreeError> {
-        self.with_object_tree_mut(|t| t.free_client(client))
+        let report = self.with_object_tree_mut(|t| t.free_client(client))?;
+        self.release_os_descriptors(&report);
+        Ok(report)
     }
 
     /// Execute an NVIDIA ioctl through the [`SnapshotGate`] and TOCTOU-immune
@@ -1570,6 +1648,47 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
         guest_mem: &M,
         fds: &dyn GuestFdTable,
     ) -> Result<i32, PassthroughError> {
+        let res = self.ioctl_inner(
+            caller,
+            guest_fd,
+            request,
+            guest_param_addr,
+            param_len,
+            guest_mem,
+            fds,
+        );
+        if self.driver_abi.is_some()
+            && let Err(PassthroughError::IoctlDenied { .. }) = res
+        {
+            match self
+                .passthrough
+                .lookup_fd(guest_fd)
+                .map(|fd| fd.device_kind)
+            {
+                Some(VirtualDeviceKind::NvidiaUvm) => {
+                    self.record_denied(DeniedCall::Uvm(request as u32));
+                }
+                Some(VirtualDeviceKind::NvidiaCtl | VirtualDeviceKind::NvidiaGpu { .. }) => {
+                    let nr = extract_frontend_nr(request).unwrap_or(u32::MAX);
+                    self.record_denied(DeniedCall::Frontend(nr));
+                }
+                _ => {}
+            }
+        }
+        res
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ioctl_inner<M: GuestMemory>(
+        &self,
+        caller: IoctlCaller,
+        guest_fd: GuestFd,
+        request: u64,
+        guest_param_addr: u64,
+        param_len: usize,
+        guest_mem: &M,
+        fds: &dyn GuestFdTable,
+    ) -> Result<i32, PassthroughError> {
         let entry = self.passthrough.lookup_fd(guest_fd);
         let device_kind = entry.as_ref().map(|fd| fd.device_kind);
         let is_uvm_fd = matches!(device_kind, Some(VirtualDeviceKind::NvidiaUvm));
@@ -1591,7 +1710,7 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
         {
             let (inner, addr, len) =
                 self.unwrap_xfer(request, guest_param_addr, param_len, guest_mem)?;
-            return self.ioctl_with_fds(caller, guest_fd, inner, addr, len, guest_mem, fds);
+            return self.ioctl_inner(caller, guest_fd, inner, addr, len, guest_mem, fds);
         }
 
         // Scope CheckpointHelper bypass strictly to RM control commands on
