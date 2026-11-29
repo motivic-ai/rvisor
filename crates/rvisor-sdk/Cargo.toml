@@ -9,6 +9,10 @@ readme.workspace = true
 
 [dependencies]
 rvisor-protocol = { workspace = true }
+rvisor-rpc = { workspace = true }
+
+[dev-dependencies]
+ring = { workspace = true }
 
 [lints]
 workspace = true

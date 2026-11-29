@@ -345,6 +345,89 @@ class HttpTransport:
             f"HTTP {method_up} {target} failed on {self.base_url}: {last_exc}"
         )
 
+    def upgrade(
+        self,
+        path: str,
+        protocol: str,
+        *,
+        headers: Mapping[str, str] | None = None,
+        timeout: float | None = None,
+    ) -> tuple[socket.socket, bytes] | RawHttpResponse:
+        """`GET path` asking to switch to `protocol`, on a fresh connection outside the pool.
+
+        Returns the socket and any bytes that arrived after the `101` head, or the server's
+        ordinary answer. The socket is left blocking with no timeout.
+        """
+        self._ensure_open()
+        target = self._build_target(path)
+        req_timeout = self._timeout if timeout is None else _validate_timeout(timeout, "timeout")
+        lines = [
+            f"GET {target} HTTP/1.1",
+            f"Host: {self._host}:{self._port}",
+            "User-Agent: rvisor-python-sdk/0.1.0",
+            "Connection: Upgrade",
+            f"Upgrade: {protocol}",
+        ]
+        lines.extend(f"{k}: {v}" for k, v in _validate_headers(headers).items())
+        request = ("\r\n".join(lines) + "\r\n\r\n").encode("latin-1")
+        try:
+            sock = socket.create_connection((self._host, self._port), timeout=req_timeout)
+        except OSError as exc:
+            raise TransportError(f"failed to connect to {self.base_url}: {exc}") from exc
+        try:
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            if self._scheme == "https":
+                sock = self._get_ssl_context().wrap_socket(  # type: ignore[attr-defined]
+                    sock, server_hostname=self._host
+                )
+            sock.sendall(request)
+            buf = b""
+            while b"\r\n\r\n" not in buf:
+                chunk = sock.recv(65536)
+                if not chunk:
+                    raise TransportError(f"{self.base_url} closed the connection before answering {target}")
+                buf += chunk
+                if len(buf) > 65536:
+                    raise TransportError(f"response head from {self.base_url} is too long")
+            head, rest = buf.split(b"\r\n\r\n", 1)
+            status_line, *header_lines = head.decode("latin-1").split("\r\n")
+            parts = status_line.split(" ", 2)
+            try:
+                status = int(parts[1])
+            except (IndexError, ValueError) as exc:
+                raise TransportError(f"malformed status line {status_line!r}") from exc
+            resp_headers: dict[str, str] = {}
+            for line in header_lines:
+                name, _, value = line.partition(":")
+                resp_headers[name.strip().lower()] = value.strip()
+            if status != 101:
+                length = resp_headers.get("content-length")
+                body = rest
+                while length is None or len(body) < int(length):
+                    chunk = sock.recv(65536)
+                    if not chunk:
+                        break
+                    body += chunk
+                sock.close()
+                return RawHttpResponse(
+                    status=status,
+                    reason=parts[2] if len(parts) > 2 else "",
+                    headers=resp_headers,
+                    body=body if length is None else body[: int(length)],
+                )
+            if resp_headers.get("upgrade", "").lower() != protocol.lower():
+                raise TransportError(
+                    f"server switched to {resp_headers.get('upgrade', '')!r}, not {protocol!r}"
+                )
+            sock.settimeout(None)
+            return sock, rest
+        except OSError as exc:
+            sock.close()
+            raise TransportError(f"GET {target} failed on {self.base_url}: {exc}") from exc
+        except BaseException:
+            sock.close()
+            raise
+
     def close(self) -> None:
         """Close all idle pooled sockets and prevent further requests."""
         with self._lock:
