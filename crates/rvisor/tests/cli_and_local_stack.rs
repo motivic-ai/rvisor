@@ -503,3 +503,84 @@ fn sim_head_healthz_keep_alive_and_cli_resume_and_usage_exit_codes() {
     let status = stack.inner_mut().wait().expect("wait exit");
     assert!(status.success());
 }
+
+#[cfg(unix)]
+#[test]
+fn local_up_prints_and_writes_rvisor_data_url_when_data_bin_available() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new("local-up-data");
+    let bin_dir = tmp.path().join("bin");
+    let addr_file = tmp.path().join("api.addr");
+    let env_file = tmp.path().join("stack.env");
+    fs::create_dir_all(&bin_dir).expect("create bin_dir");
+
+    let fake_data = bin_dir.join("rvisor-infra-data");
+    let script = "#!/bin/sh\n\
+        addr_file=\"\"\n\
+        while [ \"$#\" -gt 0 ]; do\n\
+          if [ \"$1\" = \"--addr-file\" ]; then\n\
+            addr_file=\"$2\"\n\
+            shift 2\n\
+            continue\n\
+          fi\n\
+          shift\n\
+        done\n\
+        exec python3 -c \"import socket, sys, time; s = socket.socket(); s.bind(('127.0.0.1', 0)); s.listen(4); h, p = s.getsockname(); open(sys.argv[1], 'w').write(f'{h}:{p}\\n'); time.sleep(60)\" \"$addr_file\"\n";
+    fs::write(&fake_data, script).expect("write fake rvisor-infra-data");
+    let mut perms = fs::metadata(&fake_data).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&fake_data, perms).expect("chmod fake rvisor-infra-data");
+
+    let mut stack = ChildGuard::new(
+        Command::new(rvisor_bin())
+            .args([
+                "local",
+                "up",
+                "--mode",
+                "sim",
+                "--port",
+                "0",
+                "--bin-dir",
+                bin_dir.to_str().unwrap(),
+                "--addr-file",
+                addr_file.to_str().unwrap(),
+                "--env-file",
+                env_file.to_str().unwrap(),
+                "--exit-on-stdin-eof",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn rvisor local up with data service"),
+    );
+
+    let addr = wait_for_nonempty_file(&addr_file, Duration::from_secs(5));
+    let env_text = wait_for_nonempty_file(&env_file, Duration::from_secs(5));
+    let api_url = format!("http://{addr}");
+    assert!(env_text.contains(&format!("RVISOR_API_URL={api_url}")));
+    let data_line = env_text
+        .lines()
+        .find(|l| l.starts_with("RVISOR_DATA_URL="))
+        .unwrap_or_else(|| panic!("expected RVISOR_DATA_URL in env_file, got:\n{env_text}"));
+    let data_addr_str = data_line.strip_prefix("RVISOR_DATA_URL=").unwrap().trim();
+    assert!(
+        data_addr_str.parse::<std::net::SocketAddr>().is_ok(),
+        "expected SocketAddr in RVISOR_DATA_URL, got: {data_addr_str}"
+    );
+
+    // Stdout emits RVISOR_API_URL first, then RVISOR_DATA_URL.
+    let stdout = stack.inner_mut().stdout.take().unwrap();
+    let mut reader = BufReader::new(stdout);
+    let mut line1 = String::new();
+    let mut line2 = String::new();
+    reader.read_line(&mut line1).expect("read line 1");
+    reader.read_line(&mut line2).expect("read line 2");
+    assert_eq!(line1.trim(), format!("RVISOR_API_URL={api_url}"));
+    assert_eq!(line2.trim(), format!("RVISOR_DATA_URL={data_addr_str}"));
+
+    drop(stack.inner_mut().stdin.take());
+    let status = stack.inner_mut().wait().expect("wait clean exit");
+    assert!(status.success());
+}

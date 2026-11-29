@@ -1,8 +1,9 @@
 #![forbid(unsafe_code)]
 
 //! VFS core, per-filesystem columnar table sets, mount table, lock-free path walk,
-//! open file descriptions, FD table, `FsContext`, and attribute-file framework
-//! (`rvisor-kernel-fs`, Package F1).
+//! open file descriptions, FD table, `FsContext`, attribute-file framework,
+//! `tmpfs`, `devfs`, anonymous pipes, `eventfd`, `poll`/`select`/`epoll`, and
+//! Unix98 PTY + POSIX line discipline (`rvisor-kernel-fs`).
 //!
 //! # Architecture overview
 //! - **Per-filesystem table sets ([`Filesystem`]):** every mounted filesystem owns its
@@ -28,9 +29,17 @@
 //! - **Attribute-file framework ([`attr`]):** reusable `show`, `store`, per-open
 //!   [`TransactionAttr`], and lock-order-safe [`AttrNotifier`] for `procfs`, `sysfs`,
 //!   `cgroupfs`, `/proc/net`, and `/run/rvisor`.
+//! - **M2 IPC & virtual filesystems ([`pipe`], [`pty`], [`eventfd`], [`epoll`], [`tmpfs`], [`devfs`]):**
+//!   strictly ordered `PipeOrSocket (120) < EpollReady (130) < WaitQueue (150)` with
+//!   table-backed `DeferredList` epoll wakeups drained strictly at `held_lock_count() == 0`,
+//!   `sandbox_epoch` clone rescan (Hazard A:F9.3), POSIX canonical/raw PTY line discipline
+//!   with `/dev/ptmx` + dynamic `/dev/pts/<n>`, quota-capped `tmpfs`, and Rule-H1 `devfs`.
 
 pub mod abi;
 pub mod attr;
+pub mod devfs;
+pub mod epoll;
+pub mod eventfd;
 pub mod fd_table;
 pub mod file;
 pub mod fs;
@@ -39,6 +48,9 @@ pub mod memfs;
 pub mod mount;
 pub mod name;
 pub mod ops;
+pub mod pipe;
+pub mod pty;
+pub mod tmpfs;
 pub mod vfs;
 pub mod walk;
 
@@ -48,16 +60,31 @@ pub use abi::{
     O_ACCMODE, O_APPEND, O_CLOEXEC, O_CREAT, O_DIRECTORY, O_EXCL, O_NOCTTY, O_NOFOLLOW, O_NONBLOCK,
     O_PATH, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY, OpenFlags, PATH_MAX, PollEvents, RENAME_EXCHANGE,
     RENAME_NOREPLACE, S_ALLPERMS, S_IFBLK, S_IFCHR, S_IFDIR, S_IFIFO, S_IFLNK, S_IFMT, S_IFREG,
-    S_IFSOCK, S_ISGID, S_ISUID, S_ISVTX, SEEK_CUR, SEEK_END, SEEK_SET, SeekFrom, Stat,
+    S_IFSOCK, S_ISGID, S_ISUID, S_ISVTX, SEEK_CUR, SEEK_END, SEEK_SET, SeekFrom, Stat, UtimeSpec,
+    major, makedev, minor,
 };
 pub use attr::{
     AttrContext, AttrFileStore, AttrNotifier, AttrOps, AttrReadMode, AttrTree, DeferredAttrNotify,
     EventCounterAttr, ReadOnlyAttr, ReadWriteAttr, TransactionAttr,
 };
+pub use devfs::{
+    CHAR_DEV_FULL, CHAR_DEV_NULL, CHAR_DEV_PTMX, CHAR_DEV_RANDOM, CHAR_DEV_TTY, CHAR_DEV_URANDOM,
+    CHAR_DEV_ZERO, CharDevFileOps, DevFs,
+};
+pub use epoll::{
+    EPOLL_CLOEXEC, EPOLL_CTL_ADD, EPOLL_CTL_DEL, EPOLL_CTL_MOD, EPOLLERR, EPOLLET, EPOLLEXCLUSIVE,
+    EPOLLHUP, EPOLLIN, EPOLLMSG, EPOLLNVAL, EPOLLONESHOT, EPOLLOUT, EPOLLPRI, EPOLLRDBAND,
+    EPOLLRDHUP, EPOLLRDNORM, EPOLLWAKEUP, EPOLLWRBAND, EPOLLWRNORM, EpollEvent, EpollRegistry,
+    EpollWaitOutcome, MAX_EPOLL_NESTING_DEPTH, PollFd, PollOutcome, SelectReady, poll_fds,
+    select_fds,
+};
+pub use eventfd::{
+    EFD_CLOEXEC, EFD_NONBLOCK, EFD_SEMAPHORE, EVENTFD_MAX_COUNTER, EventFd, EventFdStore,
+};
 pub use fd_table::{AtomicFdSlot, DEFAULT_NOFILE_LIMIT, FdTable, MAX_FD_LIMIT};
 pub use file::{
     FileDescDropAction, FileDescHot, FileDescMeta, FileDescPins, FileDescSpec,
-    FileDescriptionTable, PinnedFile,
+    FileDescriptionTable, FileReleaseHook, PinnedFile,
 };
 pub use fs::{
     BackingEntry, CreateInodeSpec, DENTRY_FLAG_CACHED, DENTRY_FLAG_DEAD, DENTRY_FLAG_EVICTABLE,
@@ -71,6 +98,23 @@ pub use mount::{MountMeta, MountTable, PathHandle, PinnedPath};
 pub use name::{FROZEN_CHUNK_INLINE, FrozenStrChunk, FrozenStrTable, hash_name, hash_parent_name};
 pub use ops::{
     FileKind, FileOpContext, FileOps, FileOpsRegistry, MAX_FILE_KINDS, ReadinessListener,
+};
+pub use pipe::{
+    DEFAULT_PIPE_CAPACITY, F_GETPIPE_SZ, F_SETPIPE_SZ, MAX_PIPE_CAPACITY, MIN_PIPE_CAPACITY,
+    PIPE_BUF, PIPE_END_READ, PIPE_END_WRITE, Pipe, PipeStore,
+};
+pub use pty::{
+    B38400, CREAD, CS8, DevPtsFs, ECHO, ECHOCTL, ECHOE, ECHOK, ECHOKE, ECHONL, FIONREAD, HUPCL,
+    ICANON, ICRNL, IEXTEN, IGNCR, INLCR, ISIG, IUTF8, IXOFF, IXON, LineDiscipline, NCCS, NOFLSH,
+    OCRNL, ONLCR, ONLRET, ONOCR, OPOST, PTY_BUF_CAPACITY, PTY_CANON_LINE_MAX, Pty, PtyIoctl,
+    PtyIoctlResult, PtyMasterFileOps, PtyRegistry, PtySignalEvent, PtySignalSink, PtySlaveFileOps,
+    TCGETS, TCSETS, TCSETSF, TCSETSW, TIOCGPGRP, TIOCGPTLCK, TIOCGPTN, TIOCGWINSZ, TIOCNOTTY,
+    TIOCSCTTY, TIOCSPGRP, TIOCSPTLCK, TIOCSWINSZ, TOSTOP, Termios, UNIX98_PTY_SLAVE_MAJOR,
+    VDISCARD, VEOF, VEOL, VEOL2, VERASE, VINTR, VKILL, VLNEXT, VMIN, VQUIT, VREPRINT, VSTART,
+    VSTOP, VSUSP, VSWTC, VTIME, VWERASE, Winsize,
+};
+pub use tmpfs::{
+    DEFAULT_TMPFS_MAX_BYTES, DEFAULT_TMPFS_MAX_INODES, TmpFs, TmpFsConfig, TmpFsStats,
 };
 pub use vfs::Vfs;
 pub use walk::{LookupFlags, ResolvedParent, WalkStats, lookup_parent, lookup_path};
