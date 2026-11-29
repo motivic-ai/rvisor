@@ -1718,6 +1718,10 @@ fn parse_local_opts(
             "--bin-dir" => {
                 opts.bin_dir = Some(PathBuf::from(next_value(args, &mut i, "--bin-dir")?));
             }
+            "--fixtures-dir" => {
+                opts.fixtures_dir =
+                    Some(PathBuf::from(next_value(args, &mut i, "--fixtures-dir")?));
+            }
             "--strict-g1" => {
                 opts.strict_g1 = true;
             }
@@ -1793,6 +1797,17 @@ fn cmd_local_smoke(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliE
             report.exit_code, report.exit_count, report.terminate_status
         );
         println!("m2_m3: {}", report.m2_m3_status);
+        if let Some(ref guest) = report.guest {
+            println!("guest: {guest}");
+        }
+        if let (Some(ready), Some(exit)) = (report.create_to_ready_us, report.terminate_to_exit_us)
+        {
+            println!(
+                "latency: create_to_ready_ms={:.2} terminate_to_exit_ms={:.2}",
+                ready as f64 / 1000.0,
+                exit as f64 / 1000.0
+            );
+        }
     }
     Ok(EXIT_OK)
 }
@@ -1976,13 +1991,14 @@ fn print_subcommand_help(cmd: &str) {
              \x20 rvisor local smoke [OPTIONS]\n\n\
              Options:\n\
              \x20 --mode <auto|real|sim>       Stack backend (default: auto; real when binaries are ready)\n\
-             \x20 --worker <warden|null>       Worker type for real mode (default: warden)\n\
+             \x20 --worker <real|null>         Worker for real mode: rvisor-worker + rvisor-warden, or rvisor-bench null-worker (default: real)\n\
              \x20 --bind-host <IP>             API bind address (default: 127.0.0.1)\n\
              \x20 --port <0|PORT>              API listen port (default: 0 ephemeral)\n\
              \x20 --env-file <PATH>            Write RVISOR_API_URL=... atomically to PATH\n\
              \x20 --addr-file <PATH>           Write <host:port> atomically to PATH\n\
              \x20 --state-dir <DIR>            Persistent state directory (default: fresh temp dir)\n\
              \x20 --bin-dir <DIR>              Directory containing real rvisor binaries\n\
+             \x20 --fixtures-dir <DIR>         Musl guest fixtures seeded for --worker real (default: target/fixtures/<arch>-linux-musl)\n\
              \x20 --strict-g1                  Return HTTP 501 for M2/M3 endpoints in sim mode\n\
              \x20 --api-key <KEY>              Require Bearer auth key in sim mode / smoke client\n\
              \x20 --startup-timeout-ms <MS>    Startup readiness timeout (default: 10000)\n\

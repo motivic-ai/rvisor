@@ -132,8 +132,18 @@ def _run_case(
         )
 
 
-def run_g1_tier(*, strict: bool) -> list[CaseResult]:
+# Warden `Ready` precedes the guest's own `rt_sigaction(SIGTERM)`; terminate after this settle.
+_GUEST_SIGTERM_SETTLE_S = 0.25
+
+
+def run_g1_tier(*, strict: bool, guest: rvisor.Image | None = None) -> list[CaseResult]:
+    """`guest` is a seeded cold-boot image (`--worker real`); every create then boots it."""
     results: list[CaseResult] = []
+    wait_ready = True if guest is not None else None
+
+    def settle() -> None:
+        if guest is not None:
+            time.sleep(_GUEST_SIGTERM_SETTLE_S)
 
     def case_health_and_workers() -> str:
         health = rvisor.health()
@@ -144,18 +154,20 @@ def run_g1_tier(*, strict: bool) -> list[CaseResult]:
 
     def case_create_idempotent_get_list_terminate() -> str:
         req_id = rvisor.generate_request_id()
+        image = guest or rvisor.Image.ubuntu_slim()
         sb1 = rvisor.Sandbox.create(
-            image=rvisor.Image.ubuntu_slim(),
+            image=image,
             tier=rvisor.JobTier.ON_DEMAND,
             preemption_outcome=rvisor.PreemptionOutcome.MOVE,
             cpu_millis=500,
             memory_mib=256,
             request_id=req_id,
+            wait_ready=wait_ready,
         )
         terminated = False
         try:
             sb2 = rvisor.Sandbox.create(
-                image=rvisor.Image.ubuntu_slim(),
+                image=image,
                 request_id=req_id,
             )
             if sb1.id != sb2.id:
@@ -169,6 +181,7 @@ def run_g1_tier(*, strict: bool) -> list[CaseResult]:
             if sb1.id not in listed_ids:
                 raise AssertionError(f"{sb1.id} missing from GET /v1/sandboxes")
 
+            settle()
             term1 = sb1.terminate(grace_ms=5000)
             terminated = True
             final = sb1.wait(timeout=10.0)
@@ -192,14 +205,16 @@ def run_g1_tier(*, strict: bool) -> list[CaseResult]:
                     pass
 
     def case_cold_boot_and_spot_tier() -> str:
-        img = rvisor.Image.cold_boot(spec_digest="a" * 64, image_digest="b" * 64)
+        img = guest or rvisor.Image.cold_boot(spec_digest="a" * 64, image_digest="b" * 64)
         with rvisor.Sandbox(
             image=img,
             tier=rvisor.JobTier.SPOT,
             preemption_outcome=rvisor.PreemptionOutcome.STOP,
             cpu_millis=250,
             memory_mib=128,
+            wait_ready=wait_ready,
         ) as sb:
+            settle()
             info = sb.status()
             if info.tier is not None and info.tier != rvisor.JobTier.SPOT:
                 raise AssertionError(f"expected spot tier, got {info.tier}")
@@ -228,20 +243,52 @@ def run_g1_tier(*, strict: bool) -> list[CaseResult]:
     def case_app_lifecycle() -> str:
         app = rvisor.App("e2e-g1-app")
         with app.run():
-            sb = rvisor.Sandbox()
+            sb = rvisor.Sandbox(image=guest, wait_ready=wait_ready)
+            settle()
             jid = sb.id
         final = rvisor.Sandbox.from_id(jid)
         if not final.info.is_exited:
             final.wait(timeout=10.0)
         return f"App.run() created and cleaned up {jid}"
 
-    for name, fn in [
+    def case_real_guest_ready_sigterm_exit0() -> str:
+        assert guest is not None
+        t0 = time.perf_counter()
+        sb = rvisor.Sandbox.create(image=guest, wait_ready=True)
+        create_to_ready_ms = (time.perf_counter() - t0) * 1000.0
+        try:
+            if sb.status().state != "running":
+                raise AssertionError(f"expected running after wait_ready create, got {sb.state}")
+            settle()
+            if sb.status().is_exited:
+                raise AssertionError(f"guest {sb.id} exited before SIGTERM: {sb.info}")
+            t1 = time.perf_counter()
+            sb.terminate()
+            final = sb.wait(timeout=10.0, poll_interval=0.005)
+            terminate_to_exit_ms = (time.perf_counter() - t1) * 1000.0
+        except BaseException:
+            try:
+                sb.terminate()
+            except rvisor.RvisorError:
+                pass
+            raise
+        if final.exit is None or final.exit.exit_code != 0 or final.exit.exit_count != 1:
+            raise AssertionError(f"expected exit_code=0 exit_count=1, got {final.exit}")
+        return (
+            f"job_id={sb.id} create_to_ready_ms={create_to_ready_ms:.2f} "
+            f"terminate_to_exit_ms={terminate_to_exit_ms:.2f} exit_code=0"
+        )
+
+    cases: list[tuple[str, Callable[[], str | None]]] = [
         ("health_and_workers", case_health_and_workers),
         ("create_idempotent_get_list_terminate", case_create_idempotent_get_list_terminate),
         ("cold_boot_and_spot_tier", case_cold_boot_and_spot_tier),
         ("missing_sandbox_404", case_missing_sandbox_404),
         ("app_lifecycle", case_app_lifecycle),
-    ]:
+    ]
+    if guest is not None:
+        cases.append(("real_guest_ready_sigterm_exit0", case_real_guest_ready_sigterm_exit0))
+    for name, fn in cases:
         results.append(_run_case("g1", name, fn, strict=strict))
     return results
 
@@ -547,6 +594,8 @@ class _ManagedLocalStack:
         self.api_url: str | None = None
         self.api_key: str | None = api_key
         self.data_url: str | None = None
+        self.spec_digest: str | None = None
+        self.image_digest: str | None = None
         try:
             state_dir = os.path.join(self._tmpdir.name, "state")
             env_file = os.path.join(self._tmpdir.name, "stack.env")
@@ -605,6 +654,8 @@ class _ManagedLocalStack:
                     if parsed.get("RVISOR_API_URL"):
                         self.api_url = parsed["RVISOR_API_URL"]
                         self.data_url = parsed.get("RVISOR_DATA_URL") or None
+                        self.spec_digest = parsed.get("RVISOR_SPEC_DIGEST") or None
+                        self.image_digest = parsed.get("RVISOR_IMAGE_DIGEST") or None
                         break
                 if self._proc.poll() is not None:
                     break
@@ -1775,9 +1826,10 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--worker",
-        choices=("null", "warden"),
+        choices=("null", "real", "warden"),
         default="null",
-        help="Worker implementation passed to `rvisor local up` when `--local-stack` is set (default: null)",
+        help="Worker passed to `rvisor local up` when `--local-stack` is set: `real` (alias `warden`) boots "
+        "seeded musl guests on rvisor-worker + rvisor-warden (default: null)",
     )
     args = parser.parse_args(argv)
     if args.self_test and args.local_stack:
@@ -1841,8 +1893,20 @@ def main(argv: list[str] | None = None) -> int:
         all_results: list[CaseResult] = []
         scoreboard: dict[str, Any] | None = None
 
+        spec_digest = os.environ.get("RVISOR_SPEC_DIGEST")
+        image_digest = os.environ.get("RVISOR_IMAGE_DIGEST")
+        if local_stack is not None:
+            spec_digest, image_digest = local_stack.spec_digest, local_stack.image_digest
+        if args.local_stack and args.worker != "null" and not spec_digest:
+            raise RuntimeError("`rvisor local up --worker real` did not report RVISOR_SPEC_DIGEST")
+        guest = (
+            rvisor.Image.cold_boot(spec_digest=spec_digest, image_digest=image_digest)
+            if spec_digest and not args.self_test
+            else None
+        )
+
         if "g1" in tiers:
-            all_results.extend(run_g1_tier(strict=args.strict))
+            all_results.extend(run_g1_tier(strict=args.strict, guest=guest))
         if "frontend" in tiers:
             all_results.extend(run_frontend_tier(strict=args.strict))
         if "m2" in tiers:

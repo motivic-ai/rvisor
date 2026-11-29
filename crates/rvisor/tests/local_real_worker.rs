@@ -1,0 +1,262 @@
+#![forbid(unsafe_code)]
+#![cfg(target_os = "linux")]
+
+//! `rvisor local smoke|up --worker real`: real `rvisor-worker` + `rvisor-warden` booting the
+//! musl `spinloop` fixture seeded into a fresh blob dir.
+//!
+//! Skips when the sibling binaries or `cargo xtask fixtures` output are missing, unless
+//! `RVISOR_REQUIRE_REAL_WORKER=1` (set in CI) turns the skip into a failure.
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use rvisor_sdk::parse_json;
+
+const FIXTURE_SUBDIR: &str = if cfg!(target_arch = "aarch64") {
+    "aarch64-linux-musl"
+} else {
+    "x86_64-linux-musl"
+};
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "rvisor-real-worker-{label}-{}-{n}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        Self(dir)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+struct ChildGuard(Option<Child>);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+/// `<target>/<profile>` holding the real binaries, or `None` (skip) when anything is missing.
+fn real_bin_dir() -> Option<PathBuf> {
+    let rvisor = Path::new(env!("CARGO_BIN_EXE_rvisor"));
+    let bin_dir = rvisor.parent()?.to_path_buf();
+    let missing: Vec<String> = [
+        "rvisor-infra-scheduler",
+        "rvisor-infra-api",
+        "rvisor-worker",
+        "rvisor-warden",
+    ]
+    .iter()
+    .map(|b| bin_dir.join(b))
+    .chain(
+        bin_dir
+            .parent()
+            .map(|t| t.join("fixtures").join(FIXTURE_SUBDIR).join("spinloop")),
+    )
+    .filter(|p| !p.is_file())
+    .map(|p| p.display().to_string())
+    .collect();
+    if missing.is_empty() {
+        return Some(bin_dir);
+    }
+    let msg = format!(
+        "real-worker local stack prerequisites missing ({}); build them with \
+         `cargo build --bin rvisor-infra-scheduler --bin rvisor-infra-api --bin rvisor-worker --bin rvisor-warden && cargo xtask fixtures`",
+        missing.join(", ")
+    );
+    assert!(
+        std::env::var_os("RVISOR_REQUIRE_REAL_WORKER").is_none(),
+        "{msg}"
+    );
+    eprintln!("skipping: {msg}");
+    None
+}
+
+fn descendants(root: u32) -> BTreeSet<u32> {
+    let mut out = BTreeSet::new();
+    let mut queue = vec![root];
+    while let Some(pid) = queue.pop() {
+        let Ok(tasks) = fs::read_dir(format!("/proc/{pid}/task")) else {
+            continue;
+        };
+        for task in tasks.flatten() {
+            let text = fs::read_to_string(task.path().join("children")).unwrap_or_default();
+            for child in text.split_whitespace().filter_map(|t| t.parse().ok()) {
+                if out.insert(child) {
+                    queue.push(child);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn is_alive(pid: u32) -> bool {
+    fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| {
+        s.rsplit_once(") ")
+            .is_some_and(|(_, rest)| !rest.starts_with('Z'))
+    })
+}
+
+#[test]
+fn local_smoke_real_worker_boots_guest_and_sigterm_exits_zero() {
+    let Some(bin_dir) = real_bin_dir() else {
+        return;
+    };
+    let out = Command::new(env!("CARGO_BIN_EXE_rvisor"))
+        .args([
+            "--json", "local", "smoke", "--mode", "real", "--worker", "real",
+        ])
+        .arg("--bin-dir")
+        .arg(&bin_dir)
+        .args(["--startup-timeout-ms", "20000"])
+        .stdin(Stdio::null())
+        .output()
+        .expect("run rvisor local smoke");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "smoke failed ({}): {stdout}\n{}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report = parse_json(stdout.trim()).expect("smoke JSON");
+    let obj = report.as_object().expect("smoke JSON object");
+    let field = |k: &str| {
+        obj.get(k)
+            .unwrap_or_else(|| panic!("missing `{k}`: {stdout}"))
+    };
+    assert_eq!(field("ok").as_bool(), Some(true));
+    assert_eq!(field("simulator").as_bool(), Some(false));
+    assert_eq!(field("guest").as_str(), Some("spinloop"));
+    assert_eq!(field("exit_code").as_i64(), Some(0));
+    assert_eq!(field("exit_count").as_u64(), Some(1));
+    let ready_us = field("create_to_ready_us")
+        .as_u64()
+        .expect("create_to_ready_us");
+    let exit_us = field("terminate_to_exit_us")
+        .as_u64()
+        .expect("terminate_to_exit_us");
+    println!(
+        "[real-worker smoke] create_to_ready_ms={:.2} terminate_to_exit_ms={:.2}",
+        ready_us as f64 / 1000.0,
+        exit_us as f64 / 1000.0
+    );
+}
+
+#[test]
+fn local_up_real_worker_sigterm_reaps_running_wardens() {
+    let Some(bin_dir) = real_bin_dir() else {
+        return;
+    };
+    let tmp = TempDir::new("up");
+    let env_file = tmp.0.join("stack.env");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_rvisor"))
+        .args(["local", "up", "--mode", "real", "--worker", "real"])
+        .arg("--bin-dir")
+        .arg(&bin_dir)
+        .arg("--state-dir")
+        .arg(tmp.0.join("state"))
+        .arg("--env-file")
+        .arg(&env_file)
+        .args(["--startup-timeout-ms", "20000"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn rvisor local up");
+    let stdout = child.stdout.take().expect("stdout");
+    let mut guard = ChildGuard(Some(child));
+    let rvisor_pid = guard.0.as_ref().unwrap().id();
+
+    let mut env = std::collections::BTreeMap::new();
+    for line in BufReader::new(stdout).lines() {
+        let line = line.expect("read banner");
+        if let Some((k, v)) = line.split_once('=') {
+            env.insert(k.to_owned(), v.to_owned());
+        }
+        if env.contains_key("RVISOR_IMAGE_DIGEST") {
+            break;
+        }
+    }
+    let env_text = fs::read_to_string(&env_file).expect("env file");
+    for key in [
+        "RVISOR_API_URL",
+        "RVISOR_SPEC_DIGEST",
+        "RVISOR_IMAGE_DIGEST",
+    ] {
+        assert!(
+            env_text.contains(&format!("{key}={}", env[key])),
+            "{key} missing from env file: {env_text}"
+        );
+    }
+
+    let created = Command::new(env!("CARGO_BIN_EXE_rvisor"))
+        .env("RVISOR_API_URL", &env["RVISOR_API_URL"])
+        .args(["--json", "create", "--wait"])
+        .args(["--spec-digest", &env["RVISOR_SPEC_DIGEST"]])
+        .args(["--image-digest", &env["RVISOR_IMAGE_DIGEST"]])
+        .output()
+        .expect("run rvisor create");
+    let created_text = String::from_utf8_lossy(&created.stdout);
+    assert!(created.status.success(), "create failed: {created_text}");
+    let state = parse_json(created_text.trim())
+        .ok()
+        .and_then(|v| v.as_object()?.get("state")?.as_str().map(str::to_owned));
+    assert_eq!(state.as_deref(), Some("running"), "{created_text}");
+
+    let tree = descendants(rvisor_pid);
+    let wardens = tree
+        .iter()
+        .filter(|p| {
+            fs::read_to_string(format!("/proc/{p}/comm")).is_ok_and(|c| c.trim() == "rvisor-warden")
+        })
+        .count();
+    assert!(wardens > 0, "no rvisor-warden under the stack: {tree:?}");
+
+    let status = Command::new("kill")
+        .args(["-TERM", &rvisor_pid.to_string()])
+        .status()
+        .expect("kill -TERM by exact PID");
+    assert!(status.success());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let exit = loop {
+        if let Some(st) = guard.0.as_mut().unwrap().try_wait().expect("try_wait") {
+            guard.0 = None;
+            break st;
+        }
+        assert!(Instant::now() < deadline, "rvisor local up ignored SIGTERM");
+        thread::sleep(Duration::from_millis(20));
+    };
+    assert!(exit.success(), "rvisor local up exited with {exit}");
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while tree.iter().any(|&p| is_alive(p)) && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(20));
+    }
+    let leaked: Vec<u32> = tree.into_iter().filter(|&p| is_alive(p)).collect();
+    assert!(
+        leaked.is_empty(),
+        "processes leaked after SIGTERM: {leaked:?}"
+    );
+}
