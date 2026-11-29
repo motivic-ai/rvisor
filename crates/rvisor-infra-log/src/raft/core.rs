@@ -22,6 +22,9 @@ pub const DEFAULT_HEARTBEAT_INTERVAL_MS: u64 = 30;
 pub const DEFAULT_ELECTION_TIMEOUT_MIN_MS: u64 = 120;
 /// Default maximum election timeout in milliseconds.
 pub const DEFAULT_ELECTION_TIMEOUT_MAX_MS: u64 = 240;
+/// Default part of `election_timeout_min_ms` the leader lease leaves for clock drift and
+/// millisecond rounding (at least 2 ms of it).
+pub const DEFAULT_LEASE_MARGIN_MS: u64 = 30;
 /// Maximum pipelined `AppendEntries` RPCs in flight per peer in Replicate mode.
 const MAX_INFLIGHT_RPCS: usize = 32;
 /// Maximum entries sent per `AppendEntries` during Probe mode.
@@ -208,6 +211,9 @@ pub struct RaftCoreConfig {
     pub check_quorum: bool,
     /// Quorum liveness window in milliseconds before CheckQuorum steps the leader down.
     pub check_quorum_timeout_ms: u64,
+    /// The leader lease lasts `election_timeout_min_ms - lease_margin_ms` from the send time of
+    /// the latest heartbeat a quorum answered; see [`RaftCore::lease_until_ms`].
+    pub lease_margin_ms: u64,
     /// Deterministic PRNG seed for election timeout jitter.
     pub rng_seed: u64,
 }
@@ -223,6 +229,7 @@ impl RaftCoreConfig {
             pre_vote: true,
             check_quorum: true,
             check_quorum_timeout_ms: DEFAULT_ELECTION_TIMEOUT_MAX_MS * 2,
+            lease_margin_ms: DEFAULT_LEASE_MARGIN_MS,
             rng_seed: if seed == 0 { 1 } else { seed },
         }
     }
@@ -246,6 +253,8 @@ struct PeerProgress {
     last_send_ms: u64,
     last_ack_ms: u64,
     acked_read_ctx: u64,
+    /// Send time of the newest `read_ctx` this peer answered in the current term.
+    lease_ack_ms: Option<u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -312,6 +321,8 @@ pub struct RaftCore {
     peers: HashMap<NodeId, PeerProgress>,
     leader_noop_index: u64,
     read_ctx_seq: u64,
+    /// `(read_ctx, first send time)` for the contexts recent enough to extend the lease.
+    read_ctx_sent: VecDeque<(u64, u64)>,
     pending_reads: VecDeque<PendingRead>,
 }
 
@@ -378,13 +389,16 @@ impl RaftCore {
             last_config_index: snapshot_index,
             votes_granted: HashSet::new(),
             election_deadline_ms: now_ms,
-            last_leader_heard_ms: None,
+            // A restarted voter may have answered a lease heartbeat just before it went down,
+            // so it refuses votes for one election timeout as if it had just heard a leader.
+            last_leader_heard_ms: Some(now_ms),
             last_heartbeat_sent_ms: now_ms,
             leader_elected_ms: now_ms,
             rng_state: seed,
             peers: HashMap::new(),
             leader_noop_index: 0,
             read_ctx_seq: 0,
+            read_ctx_sent: VecDeque::new(),
             pending_reads: VecDeque::new(),
         };
         core.rebuild_effective_config();
@@ -528,6 +542,54 @@ impl RaftCore {
             }
         }
         out
+    }
+
+    /// Local reads on this leader are linearizable while `now_ms < lease_until_ms()`.
+    ///
+    /// Why it is safe: a voter that handles an `AppendEntries` refuses `PreVote` and (with
+    /// CheckQuorum) `RequestVote` for `election_timeout_min_ms` after it, and a freshly
+    /// started voter does the same, so nobody can win an election within that time of the
+    /// send of any heartbeat a quorum answered. The lease is dated from the send time of the
+    /// newest heartbeat a quorum (counting this leader) answered, and lasts the election
+    /// timeout minus `lease_margin_ms`, capped at `check_quorum_timeout_ms` so that this
+    /// leader, too, refuses votes while it holds it. It therefore ends before another leader
+    /// can exist, provided every voter runs the same timeouts and the margin covers clock
+    /// drift over one election timeout plus 2 ms of rounding. Requires CheckQuorum, and the
+    /// leader's no-op applied, so the local state holds every entry committed before this
+    /// term.
+    pub fn lease_until_ms(&self) -> Option<u64> {
+        if self.role != Role::Leader
+            || !self.cfg.check_quorum
+            || self.applied_index < self.leader_noop_index
+        {
+            return None;
+        }
+        let lease = self
+            .cfg
+            .election_timeout_min_ms
+            .saturating_sub(self.cfg.lease_margin_ms)
+            .min(self.cfg.check_quorum_timeout_ms);
+        if lease == 0 {
+            return None;
+        }
+        let mut acks: Vec<u64> = self
+            .config
+            .voters
+            .iter()
+            .filter_map(|&v| {
+                if v == self.cfg.id {
+                    Some(u64::MAX)
+                } else {
+                    self.peers.get(&v).and_then(|p| p.lease_ack_ms)
+                }
+            })
+            .collect();
+        let quorum = self.config.quorum_size();
+        if quorum == 0 || acks.len() < quorum {
+            return None;
+        }
+        acks.sort_unstable_by(|a, b| b.cmp(a));
+        Some(acks[quorum - 1].saturating_add(lease))
     }
 
     /// Next timer deadline in `now_ms` units so event loops can sleep accurately.
@@ -724,8 +786,7 @@ impl RaftCore {
         }
 
         let read_idx = self.commit_index.max(self.leader_noop_index);
-        self.read_ctx_seq += 1;
-        let ctx = self.read_ctx_seq;
+        let ctx = self.next_read_ctx(now_ms);
 
         let single_voter = self.config.is_voter(self.cfg.id) && self.config.quorum_size() == 1;
         self.pending_reads.push_back(PendingRead {
@@ -1418,12 +1479,20 @@ impl RaftCore {
         let last_log_idx = self.last_log_index();
         let mut need_resend = false;
         let mut read_ctx_advanced = false;
+        let ctx_sent_ms = self
+            .read_ctx_sent
+            .binary_search_by_key(&read_ctx, |&(ctx, _)| ctx)
+            .ok()
+            .map(|i| self.read_ctx_sent[i].1);
 
         if let Some(p) = self.peers.get_mut(&from) {
             p.last_ack_ms = now_ms;
             if read_ctx > p.acked_read_ctx {
                 p.acked_read_ctx = read_ctx;
                 read_ctx_advanced = true;
+                if ctx_sent_ms.is_some() {
+                    p.lease_ack_ms = ctx_sent_ms;
+                }
             }
             p.inflight_rpcs = p.inflight_rpcs.saturating_sub(1);
 
@@ -1736,6 +1805,7 @@ impl RaftCore {
         self.leader_elected_ms = now_ms;
         self.last_heartbeat_sent_ms = now_ms;
         self.read_ctx_seq = 0;
+        self.read_ctx_sent.clear();
         self.pending_reads.clear();
 
         let next_idx = self.last_log_index() + 1;
@@ -1752,6 +1822,7 @@ impl RaftCore {
                     last_send_ms: now_ms,
                     last_ack_ms: now_ms,
                     acked_read_ctx: 0,
+                    lease_ack_ms: None,
                 },
             );
         }
@@ -1767,6 +1838,7 @@ impl RaftCore {
         self.leader_noop_index = noop_index;
         self.log.push_back(noop.clone());
 
+        self.next_read_ctx(now_ms);
         self.broadcast_new_entries(noop_index, now_ms, effects);
 
         self.enqueue_persist(
@@ -1945,7 +2017,22 @@ impl RaftCore {
         }
     }
 
+    fn next_read_ctx(&mut self, now_ms: u64) -> u64 {
+        self.read_ctx_seq += 1;
+        let horizon = now_ms.saturating_sub(self.cfg.election_timeout_min_ms);
+        while self
+            .read_ctx_sent
+            .front()
+            .is_some_and(|&(_, t)| t < horizon)
+        {
+            self.read_ctx_sent.pop_front();
+        }
+        self.read_ctx_sent.push_back((self.read_ctx_seq, now_ms));
+        self.read_ctx_seq
+    }
+
     fn send_heartbeats_or_retries(&mut self, now_ms: u64, effects: &mut Vec<RaftEffect>) {
+        self.next_read_ctx(now_ms);
         let mut peer_ids: Vec<NodeId> = self.peers.keys().copied().collect();
         peer_ids.sort_unstable();
         let pipeline_rewind_ms = self
@@ -2223,6 +2310,7 @@ impl RaftCore {
                     last_send_ms: now_ms.saturating_sub(self.cfg.heartbeat_interval_ms),
                     last_ack_ms: now_ms,
                     acked_read_ctx: 0,
+                    lease_ack_ms: None,
                 });
             }
             let active: HashSet<NodeId> = cfg.all_peers(self.cfg.id).into_iter().collect();

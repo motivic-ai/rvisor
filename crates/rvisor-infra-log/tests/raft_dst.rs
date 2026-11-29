@@ -316,7 +316,11 @@ impl Simulator {
     }
 
     fn step(&mut self) {
-        self.now_ms += 20;
+        self.step_ms(20);
+    }
+
+    fn step_ms(&mut self, ms: u64) {
+        self.now_ms += ms;
         self.deliver_ready_wal();
         self.deliver_ready_net();
         self.tick_all();
@@ -1147,6 +1151,40 @@ impl Simulator {
                 self.durable_checked = self.durable_checked.max(core.commit_index());
             }
         }
+
+        // 7. Lease Safety: while a leader holds its lease, no node leads a later term and no
+        // entry of a later term is committed.
+        let newest_committed_term = self.committed_truth.values().next_back().map(|e| e.0);
+        for &id in &live_ids {
+            if !self.holds_lease(id) {
+                continue;
+            }
+            let term = self.core(id).current_term();
+            for &other in &live_ids {
+                let c = self.core(other);
+                assert!(
+                    !(c.is_leader() && c.current_term() > term),
+                    "seed {}: Lease Safety violation: node {other} leads term {} while node {id} holds a term {} lease",
+                    self.seed,
+                    c.current_term().0,
+                    term.0
+                );
+            }
+            assert!(
+                newest_committed_term.is_none_or(|t| t <= term),
+                "seed {}: Lease Safety violation: a later term committed while node {id} holds a term {} lease",
+                self.seed,
+                term.0
+            );
+        }
+    }
+
+    fn holds_lease(&self, id: NodeId) -> bool {
+        self.nodes[&id]
+            .core
+            .as_ref()
+            .and_then(RaftCore::lease_until_ms)
+            .is_some_and(|until| self.now_ms < until)
     }
 
     fn run(mut self) {
@@ -1745,7 +1783,8 @@ fn dst_blocker1_conf_change_rejected_before_current_term_noop_commit() {
 }
 
 /// Blocker #2 regression: Election Safety on duplicate `RequestVote` before `voted_for`
-/// (or a higher term for a denied vote) is persisted to WAL.
+/// (or a higher term for a denied vote) is persisted to WAL. Votes arrive after the
+/// start-up window in which a fresh core refuses them.
 #[test]
 fn dst_blocker2_duplicate_request_vote_before_hard_state_durable_no_split_vote() {
     let cfg = ClusterConfig::voters_only((1..=3u64).map(|id| (id, node_addr(id))).collect());
@@ -1777,7 +1816,7 @@ fn dst_blocker2_duplicate_request_vote_before_hard_state_durable_no_split_vote()
         last_log_term: LeaderTerm(0),
     };
     let mut eff1 = Vec::new();
-    node2.handle_rpc(rv1.clone(), 10, &mut eff1);
+    node2.handle_rpc(rv1.clone(), 200, &mut eff1);
     assert!(
         !eff1.iter().any(|e| matches!(e, RaftEffect::SendRpc { .. })),
         "first RequestVote must defer response until voted_for is durable"
@@ -1793,7 +1832,7 @@ fn dst_blocker2_duplicate_request_vote_before_hard_state_durable_no_split_vote()
     // 2. Duplicate RequestVote from candidate 1 arrives BEFORE `on_persisted`!
     //    MUST NOT send `RequestVoteResp { vote_granted: true }` early!
     let mut eff_dup = Vec::new();
-    node2.handle_rpc(rv1, 12, &mut eff_dup);
+    node2.handle_rpc(rv1, 202, &mut eff_dup);
     assert!(
         !eff_dup
             .iter()
@@ -1812,7 +1851,7 @@ fn dst_blocker2_duplicate_request_vote_before_hard_state_durable_no_split_vote()
             last_log_index: 0,
             last_log_term: LeaderTerm(0),
         },
-        20,
+        220,
         &mut eff_other,
     );
     assert!(
@@ -1829,7 +1868,7 @@ fn dst_blocker2_duplicate_request_vote_before_hard_state_durable_no_split_vote()
         PersistAck {
             persist_id: persist_id_1,
         },
-        15,
+        205,
         &mut eff_ack,
     );
     let granted_count = eff_ack
@@ -1876,7 +1915,7 @@ fn dst_blocker2_duplicate_request_vote_before_hard_state_durable_no_split_vote()
         last_log_term: LeaderTerm(0),
     };
     let mut eff_deny1 = Vec::new();
-    node2_log.handle_rpc(stale_rv.clone(), 10, &mut eff_deny1);
+    node2_log.handle_rpc(stale_rv.clone(), 210, &mut eff_deny1);
     assert!(
         !eff_deny1
             .iter()
@@ -1884,7 +1923,7 @@ fn dst_blocker2_duplicate_request_vote_before_hard_state_durable_no_split_vote()
         "denied RequestVote bumping term 1->2 must wait for WAL persist"
     );
     let mut eff_deny2 = Vec::new();
-    node2_log.handle_rpc(stale_rv, 11, &mut eff_deny2);
+    node2_log.handle_rpc(stale_rv, 211, &mut eff_deny2);
     assert!(
         !eff_deny2
             .iter()
@@ -2198,5 +2237,145 @@ fn dst_disk_stalls_with_crashes_1000_seeds() {
         );
         sim.disk_stall_pct = 10;
         sim.run();
+    }
+}
+
+/// Issue 301, leader lease: a leader cut off from both followers stops claiming its lease
+/// while it still believes it leads, and before the other two can elect a leader and commit.
+#[test]
+fn dst_partitioned_leader_lease_ends_before_a_new_leader_commits() {
+    let mut sim = Simulator::new(301_004, quiet_scenario());
+    let old = sim.run_until_leader();
+    let term = sim.core(old).current_term();
+    sim.propose_on(old, b"before");
+    settle(&mut sim, old);
+    assert!(sim.holds_lease(old), "a settled leader holds its lease");
+
+    for f in others(old) {
+        sim.block_both(old, f);
+    }
+    let mut lease_end = None;
+    let mut proposed = false;
+    for _ in 0..2_000 {
+        sim.step_ms(1);
+        if lease_end.is_none() && !sim.holds_lease(old) {
+            assert_eq!(
+                sim.core(old).role(),
+                Role::Leader,
+                "lease ends before step-down"
+            );
+            lease_end = Some(sim.now_ms);
+        }
+        if let Some(&new) = sim
+            .current_leaders()
+            .iter()
+            .find(|&&id| sim.core(id).current_term() > term)
+        {
+            if !proposed {
+                sim.propose_on(new, b"after");
+                proposed = true;
+            }
+            if sim
+                .committed_truth
+                .values()
+                .any(|(_, _, p)| p.as_slice() == b"after")
+            {
+                let lease_end = lease_end.expect("lease ended");
+                assert!(lease_end < sim.now_ms);
+                return;
+            }
+        }
+    }
+    panic!("no new leader committed a write");
+}
+
+/// A follower that answered the lease heartbeat and restarts at once must not hand its vote
+/// to another candidate inside the lease: it refuses votes for one election timeout.
+#[test]
+fn dst_restarted_follower_does_not_break_the_lease() {
+    for seed in 0..300 {
+        let mut sim = Simulator::new(301_100 + seed, quiet_scenario());
+        let leader = sim.run_until_leader();
+        let term = sim.core(leader).current_term();
+        settle(&mut sim, leader);
+        let followers = others(leader);
+        let (anchor, other) = (followers[0], followers[1]);
+
+        sim.block_both(leader, other);
+        for _ in 0..8 + seed % 8 {
+            sim.step();
+        }
+        assert!(sim.holds_lease(leader), "lease held through the anchor");
+
+        sim.crash_node(anchor);
+        sim.restart_node(anchor);
+        sim.block_both(leader, anchor);
+        let elected = (0..2_000).any(|_| {
+            sim.step_ms(1);
+            sim.current_leaders()
+                .iter()
+                .any(|&id| sim.core(id).current_term() > term)
+        });
+        assert!(elected, "seed {seed}: no new leader was elected");
+    }
+}
+
+/// Lease Safety over the partition and crash seed mix, with ReadIndex and disk stalls.
+#[test]
+fn dst_lease_safety_partitions_and_crashes_1000_seeds() {
+    for seed in 21_000..22_000 {
+        let mut sim = Simulator::new(
+            seed,
+            Scenario {
+                node_count: if seed % 2 == 0 { 3 } else { 5 },
+                pre_vote: seed % 3 != 0,
+                check_quorum: true,
+                drop_pct: 8,
+                dup_pct: 5,
+                max_net_delay_ms: 30,
+                max_wal_delay_ms: 20,
+                enable_partitions: true,
+                enable_crashes: seed % 2 == 1,
+                enable_snapshots: seed % 4 == 0,
+                enable_reconfig: seed % 5 == 0,
+                enable_read_index: true,
+                chaos_steps: 80,
+            },
+        );
+        sim.disk_stall_pct = 5;
+        sim.run();
+    }
+}
+
+/// The lease is dated from when the leader sent what a follower answered, not from when the
+/// answer arrived: an acknowledgement held back by a slow disk arrives after the follower's
+/// vote-refusal window has already run out.
+#[test]
+fn dst_lease_is_dated_from_the_send_not_the_reply() {
+    for seed in 0..300 {
+        let mut sim = Simulator::new(301_400 + seed, quiet_scenario());
+        let leader = sim.run_until_leader();
+        let term = sim.core(leader).current_term();
+        settle(&mut sim, leader);
+        let followers = others(leader);
+        let (anchor, other) = (followers[0], followers[1]);
+
+        sim.block_both(leader, other);
+        for _ in 0..seed % 8 {
+            sim.step();
+        }
+        sim.stall_disk(anchor, 150);
+        sim.propose_on(leader, b"held-back");
+        for _ in 0..5 {
+            sim.step_ms(1);
+        }
+        sim.blocked.insert((leader, anchor), true);
+        let elected = (0..2_000).any(|_| {
+            sim.step_ms(1);
+            sim.current_leaders()
+                .iter()
+                .any(|&id| sim.core(id).current_term() > term)
+        });
+        assert!(elected, "seed {seed}: no new leader was elected");
     }
 }

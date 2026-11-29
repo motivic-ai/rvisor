@@ -36,8 +36,8 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rvisor_infra_log::raft::{
-    BoundRaftNode, ClusterConfig, CreateBatchItem, NodeId, RaftConfig, RaftError,
-    ReplicatedShardLog, ShardStateMachine, WalDurability,
+    BoundRaftNode, ClusterConfig, CreateBatchItem, NodeId, NoopStateMachine, RaftConfig, RaftError,
+    RaftNode, ReplicatedLog, ReplicatedShardLog, ShardStateMachine, WalDurability,
 };
 use rvisor_protocol::{
     AffinityHint, BlobTag, CreateFlags, CreateMode, JobCreateRequest, JobId, JobKind, JobTier,
@@ -410,7 +410,8 @@ fn run_throughput_trial(
     let mut leaders = Vec::with_capacity(shards);
     for (shard_idx, cluster) in clusters.iter().enumerate() {
         let shard_id = (shard_idx + 1) as ShardId;
-        let (leader, term) = current_leader(&**cluster, None).expect("shard leader");
+        let (leader, term) =
+            wait_for_leader(&**cluster, Duration::from_secs(5), None).expect("shard leader");
         leaders.push((Arc::clone(cluster), leader, term));
 
         for worker_idx in 0..concurrency {
@@ -659,6 +660,93 @@ fn run_failover_trial(backend: &dyn Backend, trial: usize, durability: WalDurabi
     assert!(quorum_match, "surviving quorum state must match");
 }
 
+/// Linearizable reads on the leader of one in-memory 3-node cluster: a ReadIndex round per
+/// read against a lease check per read (falling back to ReadIndex without a lease), in the
+/// same trial. `applied_index` stands in for the local state-machine read.
+fn run_read_trial(trial: usize, clients: usize, secs: f64) {
+    let bounds: Vec<BoundRaftNode<NoopStateMachine>> = (0..3)
+        .map(|_| BoundRaftNode::bind_ephemeral().expect("bind"))
+        .collect();
+    let cfg = ClusterConfig::voters_only((1..=3u64).zip(bounds.iter().map(|b| b.addr)).collect());
+    let nodes: Vec<Arc<RaftNode<NoopStateMachine>>> = (1..=3u64)
+        .zip(bounds)
+        .map(|(id, b)| {
+            let rcfg = RaftConfig::new(id, cfg.clone(), WalDurability::InMemory, None);
+            Arc::new(RaftNode::spawn(rcfg, NoopStateMachine, Some(b)).expect("spawn"))
+        })
+        .collect();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let leader = loop {
+        if let Some(n) = nodes.iter().find(|n| n.is_leader() && n.has_lease()) {
+            break Arc::clone(n);
+        }
+        assert!(Instant::now() < deadline, "no leader with a lease");
+        thread::sleep(Duration::from_millis(2));
+    };
+
+    for lease in [false, true] {
+        let stop = Arc::new(AtomicBool::new(false));
+        let fallbacks = Arc::new(AtomicU64::new(0));
+        let errors = Arc::new(AtomicU64::new(0));
+        let handles: Vec<_> = (0..clients)
+            .map(|_| {
+                let (node, stop) = (Arc::clone(&leader), Arc::clone(&stop));
+                let (fallbacks, errors) = (Arc::clone(&fallbacks), Arc::clone(&errors));
+                thread::spawn(move || {
+                    let mut tracker = LatencyTracker::with_capacity(1 << 16);
+                    let mut sink = 0u64;
+                    while !stop.load(Ordering::Relaxed) {
+                        let t0 = Instant::now();
+                        let ok = if lease && node.has_lease() {
+                            true
+                        } else {
+                            if lease {
+                                fallbacks.fetch_add(1, Ordering::Relaxed);
+                            }
+                            node.read_index().is_ok()
+                        };
+                        if ok {
+                            sink = sink.wrapping_add(node.applied_index());
+                            tracker.record(t0.elapsed());
+                        } else {
+                            errors.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                    std::hint::black_box(sink);
+                    tracker
+                })
+            })
+            .collect();
+        thread::sleep(Duration::from_secs_f64(secs));
+        stop.store(true, Ordering::Relaxed);
+        let mut merged = LatencyTracker::default();
+        for h in handles {
+            merged.extend_from(&h.join().expect("reader"));
+        }
+        let reads = merged.samples_ns.len();
+        let (p50_us, _, p99_us, max_us) = merged.summary_us();
+        println!(
+            "[trial={trial}] READ mode={} clients={clients} secs={secs:.1} reads={reads} reads_per_s={:.0} p50_us={p50_us:.2} p99_us={p99_us:.2} max_us={max_us:.1} fallbacks={} errors={}",
+            if lease { "lease" } else { "read_index" },
+            reads as f64 / secs,
+            fallbacks.load(Ordering::Relaxed),
+            errors.load(Ordering::Relaxed),
+        );
+    }
+    for n in &nodes {
+        n.shutdown();
+    }
+}
+
+fn run_reads() {
+    println!(
+        "--- 1-shard (3 nodes) mem leader reads: read_index vs lease, conc=16 (3 trials x 2s) ---"
+    );
+    for trial in 1..=3 {
+        run_read_trial(trial, 16, 2.0);
+    }
+}
+
 fn run_all(backend: &dyn Backend) {
     println!("--- 1-shard (3 nodes) wal-fdatasync batch=1024 conc=8 (3 trials x 1.5s) ---");
     for trial in 1..=3 {
@@ -701,5 +789,6 @@ fn main() {
     } else {
         println!("{title}");
         run_all(&InProcess);
+        run_reads();
     }
 }

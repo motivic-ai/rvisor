@@ -1226,3 +1226,41 @@ fn cluster_appended_proposal_on_deposed_leader_reports_outcome_unknown() {
     let new_leader = wait_noop_leader(&nodes, Some(old_leader.node_id()));
     new_leader.propose(b"after".to_vec()).expect("new leader");
 }
+
+/// Leader lease on real nodes: only the leader holds it, and a leader cut off from its
+/// followers stops holding it before the new leader's first write commits.
+#[test]
+fn cluster_partitioned_leader_drops_lease_before_new_leader_commits() {
+    let nodes = spawn_noop_cluster(|_| {});
+    let old = wait_noop_leader(&nodes, None);
+    old.propose(b"before".to_vec()).expect("commit");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !old.has_lease() {
+        assert!(Instant::now() < deadline, "leader never got a lease");
+        thread::sleep(Duration::from_millis(1));
+    }
+    for n in nodes.values().filter(|n| n.node_id() != old.node_id()) {
+        assert!(!n.has_lease(), "a follower must not hold a lease");
+    }
+
+    old.set_partitioned(true);
+    let watcher = {
+        let old = Arc::clone(&old);
+        thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while old.has_lease() {
+                assert!(Instant::now() < deadline, "lease never ended");
+                std::hint::spin_loop();
+            }
+            Instant::now()
+        })
+    };
+    let new = wait_noop_leader(&nodes, Some(old.node_id()));
+    new.propose(b"after".to_vec()).expect("new leader commits");
+    let committed = Instant::now();
+    let lease_end = watcher.join().expect("watcher");
+    assert!(
+        lease_end < committed,
+        "old leader held its lease until after the new leader committed"
+    );
+}
