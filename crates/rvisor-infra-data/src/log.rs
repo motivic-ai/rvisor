@@ -35,8 +35,7 @@ pub const DATA_WAL_VERSION: u16 = 1;
 
 const WAL_FILE_HEADER_LEN: usize = 12;
 const WAL_RECORD_HEADER_LEN: usize = 25;
-/// Maximum WAL record payload length (leaves headroom for `ReplicateLogBatch` frame overhead
-/// so every WAL entry is guaranteed to fit inside a single `MAX_DATA_FRAME_LEN` replication frame).
+/// Maximum WAL record payload length (every WAL entry fits inside one `MAX_DATA_FRAME_LEN` frame).
 pub const MAX_WAL_RECORD_PAYLOAD: usize = (crate::proto::MAX_DATA_FRAME_LEN as usize) - 128;
 
 const REC_KIND_ENTRY: u8 = 1;
@@ -122,17 +121,6 @@ pub trait DataLog: Send + Sync {
 
     /// Append a batch of commands atomically and return their assigned 1-based indices.
     fn append_batch(&self, payloads: &[Vec<u8>]) -> Result<Vec<u64>, DataError>;
-
-    /// Append a follower entry replicated from a leader at a specific `(index, term)`.
-    ///
-    /// Idempotent if `index <= last_index` and the term matches; advances `leader_term` if `term`
-    /// is newer. Returns the new `last_index`.
-    fn append_replicated(
-        &self,
-        index: u64,
-        term: LeaderTerm,
-        payload: &[u8],
-    ) -> Result<u64, DataError>;
 
     /// Return all retained entries with `entry.index >= from_index` in ascending index order.
     fn replay_from(&self, from_index: u64) -> Result<Vec<DataLogEntry>, DataError>;
@@ -1385,92 +1373,6 @@ impl DataLog for LocalWalDataLog {
         let (indices, sync_seq) = self.append_batch_enqueue(payloads)?;
         self.wait_synced(sync_seq)?;
         Ok(indices)
-    }
-
-    fn append_replicated(
-        &self,
-        index: u64,
-        term: LeaderTerm,
-        payload: &[u8],
-    ) -> Result<u64, DataError> {
-        if payload.len() > MAX_WAL_RECORD_PAYLOAD {
-            return Err(DataError::InvalidArgument(format!(
-                "WAL record payload {} exceeds max {MAX_WAL_RECORD_PAYLOAD}",
-                payload.len()
-            )));
-        }
-        let (result_idx, sync_seq) = {
-            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if index <= guard.last_index {
-                if term.0 > guard.term.0 {
-                    let cur_idx = guard.last_index;
-                    let sync_seq = match self.mode {
-                        DurabilityMode::InMemory => 0,
-                        DurabilityMode::WalBuffered => {
-                            write_buffered_record(
-                                &mut guard,
-                                REC_KIND_TERM_ADVANCE,
-                                cur_idx,
-                                term.0,
-                                &[],
-                            )?;
-                            guard.disk_write_offset += WAL_RECORD_HEADER_LEN as u64;
-                            0
-                        }
-                        DurabilityMode::WalFdatasyncGroupCommit => {
-                            let gc = self.group_commit.as_ref().expect("group_commit present");
-                            let seq =
-                                gc.enqueue_record(REC_KIND_TERM_ADVANCE, cur_idx, term.0, &[])?;
-                            guard.disk_write_offset += WAL_RECORD_HEADER_LEN as u64;
-                            seq
-                        }
-                    };
-                    guard.term = term;
-                    (cur_idx, sync_seq)
-                } else {
-                    return Ok(guard.last_index);
-                }
-            } else {
-                let sync_seq = match self.mode {
-                    DurabilityMode::InMemory => {
-                        guard.entries.insert(
-                            index,
-                            DataLogEntry {
-                                index,
-                                term,
-                                payload: payload.to_vec(),
-                            },
-                        );
-                        0
-                    }
-                    DurabilityMode::WalBuffered => {
-                        write_buffered_record(&mut guard, REC_KIND_ENTRY, index, term.0, payload)?;
-                        let rec_off = guard.disk_write_offset;
-                        guard.disk_offsets.insert(index, rec_off);
-                        guard.disk_write_offset += (WAL_RECORD_HEADER_LEN + payload.len()) as u64;
-                        0
-                    }
-                    DurabilityMode::WalFdatasyncGroupCommit => {
-                        let gc = self.group_commit.as_ref().expect("group_commit present");
-                        let seq = gc.enqueue_record(REC_KIND_ENTRY, index, term.0, payload)?;
-                        let rec_off = guard.disk_write_offset;
-                        guard.disk_offsets.insert(index, rec_off);
-                        guard.disk_write_offset += (WAL_RECORD_HEADER_LEN + payload.len()) as u64;
-                        seq
-                    }
-                };
-                if term.0 > guard.term.0 {
-                    guard.term = term;
-                }
-                guard.last_index = index;
-                (index, sync_seq)
-            }
-        };
-
-        if let Some(ref gc) = self.group_commit {
-            gc.wait_synced(sync_seq)?;
-        }
-        Ok(result_idx)
     }
 
     fn replay_from(&self, from_index: u64) -> Result<Vec<DataLogEntry>, DataError> {
