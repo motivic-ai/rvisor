@@ -2,6 +2,18 @@
 
 ## Guest data primitives: native Linux | runsc | rvisor (`guest_data_3col`)
 
+**Status: interim.** The numbers below are from `49cf18b`, before review fixes: fixed column
+order every trial against one growing server. At `f338e83` the bench rotates column order
+per trial and starts a fresh server per guest run; it was run 3 times there (exit 0 each),
+but that output was lost when the worktree's `target/` was deleted by a disk cleanup, and was
+not re-run. The rvisor Ring row at or above native has not yet been confirmed under rotation.
+
+Known limit of the rvisor column: a blocking read of `/run/rvisor/data` waits in the host
+`recv` with the guest thread online in its quiescence domain (`Vfs::with_pinned_file_ops`
+holds a pin across `FileOps::read`), bounded by a 30 s `SO_RCVTIMEO` that surfaces as
+`EAGAIN`. Not an issue for these short request/reply workloads; long polls would stall
+reclamation. Needs a kernel seam (see `src/guest_file.rs` module docs).
+
 ### What it measures
 
 One static musl x86-64 guest (`guest/data_guest.rs`, built at bench start with
