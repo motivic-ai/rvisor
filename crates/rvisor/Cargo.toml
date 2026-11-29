@@ -13,7 +13,12 @@ rvisor-protocol = { workspace = true }
 rvisor-sdk = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
+rustix = { workspace = true }
 signal-hook = { workspace = true }
+
+[[bench]]
+name = "shell_echo"
+harness = false
 
 [lints]
 workspace = true
