@@ -22,9 +22,10 @@ use rvisor_protocol::{
     AdmitDecision, Attempt, BlobId, CancelRequest, CancelResponse, CancelStatus, CreateMode,
     DrainRequest, DrainResponse, ExitReport, FRAME_MAGIC, HostProbe, JobCreateRequest, JobId,
     JobKind, JobLimits, JobRuntime, JoinResponse, LeaderTerm, LeaseTerm, PlacementEpoch,
-    PlacementRecord, ReadyOutcome, RefusalReason, RequestId, ShapeClassId, ShardId,
-    SpawnAdmitReply, SpawnBatch, SpawnItem, SpawnMode, SpawnReadyEvent, SpawnSource,
-    TerminateRequest, TerminateResponse, WorkerId, WorkerMessage, negotiate_protocol_version,
+    PlacementRecord, ReadyOutcome, RefusalReason, RequestId, SPAWN_BARE_PROTOCOL_VERSION,
+    ShapeClassId, ShardId, SpawnAdmitReply, SpawnBatch, SpawnItem, SpawnMode, SpawnReadyEvent,
+    SpawnSource, TerminateRequest, TerminateResponse, WorkerId, WorkerMessage,
+    negotiate_protocol_version,
 };
 
 use crate::log_handle::{ExitAppendResult, LogHandle, PlacementAppendResult, RemoteLogHandle};
@@ -699,7 +700,7 @@ impl SchedulerState {
             let Some(job_id) = self.pending_queue.pop_front() else {
                 break;
             };
-            let Some((request, excluded, retry_after, next_attempt, next_epoch)) =
+            let Some((request, mut excluded, retry_after, next_attempt, next_epoch)) =
                 self.jobs.get(&job_id).and_then(|j| {
                     if j.phase == JobPhase::Pending {
                         Some((
@@ -745,6 +746,16 @@ impl SchedulerState {
                 earliest_retry = Some(earliest_retry.map_or(retry_at, |e| e.min(retry_at)));
                 self.pending_queue.push_back(job_id);
                 continue;
+            }
+
+            // A worker whose session predates `SpawnSource::Bare` cannot be sent one.
+            if request.runtime == JobRuntime::Bare {
+                excluded.extend(
+                    self.workers
+                        .values()
+                        .filter(|w| w.outbound.protocol_version() < SPAWN_BARE_PROTOCOL_VERSION)
+                        .map(|w| w.worker_id),
+                );
             }
 
             // Refuse to wrap or saturate Attempt / PlacementEpoch counters.

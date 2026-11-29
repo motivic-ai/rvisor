@@ -14,8 +14,8 @@ use rvisor_infra_scheduler::{
 use rvisor_protocol::{
     AffinityHint, Attempt, BlobClass, BlobId, BlobTag, CreateFlags, CreateMode, FrameHeader,
     HashAlgorithm, HostArch, HostProbe, JobCreateRequest, JobId, JobKind, JobRuntime, JobTier,
-    JoinRequest, PlacementEpoch, PreemptionOutcome, RECORD_VERSION, SpawnSource, WorkerId,
-    WorkerMessage,
+    JoinRequest, PROTOCOL_VERSION, PlacementEpoch, PreemptionOutcome, RECORD_VERSION,
+    SPAWN_BARE_PROTOCOL_VERSION, SpawnSource, WorkerId, WorkerMessage,
 };
 
 fn now_unix_ms() -> u64 {
@@ -26,6 +26,10 @@ fn now_unix_ms() -> u64 {
 }
 
 fn read_frame(stream: &mut TcpStream) -> WorkerMessage {
+    read_versioned_frame(stream).1
+}
+
+fn read_versioned_frame(stream: &mut TcpStream) -> (u16, WorkerMessage) {
     let mut hdr = [0u8; FrameHeader::WIRE_LEN];
     stream.read_exact(&mut hdr).expect("read header");
     let len = FrameHeader::decode(&hdr).unwrap().payload_len as usize;
@@ -34,10 +38,20 @@ fn read_frame(stream: &mut TcpStream) -> WorkerMessage {
     stream
         .read_exact(&mut frame[FrameHeader::WIRE_LEN..])
         .expect("read payload");
-    WorkerMessage::decode_frame(&frame).unwrap().1
+    let (header, msg) = WorkerMessage::decode_frame(&frame).unwrap();
+    (header.version, msg)
 }
 
 fn join(addr: SocketAddr, identity: &str, reclaimable: bool) -> (TcpStream, WorkerId) {
+    join_at(addr, identity, reclaimable, PROTOCOL_VERSION)
+}
+
+fn join_at(
+    addr: SocketAddr,
+    identity: &str,
+    reclaimable: bool,
+    max_protocol_version: u16,
+) -> (TcpStream, WorkerId) {
     let mut stream = TcpStream::connect(addr).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(3)))
@@ -59,14 +73,17 @@ fn join(addr: SocketAddr, identity: &str, reclaimable: bool) -> (TcpStream, Work
     };
     let join = WorkerMessage::JoinRequest(JoinRequest {
         min_protocol_version: rvisor_protocol::MIN_SUPPORTED_PROTOCOL_VERSION,
-        max_protocol_version: rvisor_protocol::PROTOCOL_VERSION,
+        max_protocol_version,
         identity: identity.into(),
         listen_addr: "127.0.0.1:0".into(),
         probe,
     });
     stream.write_all(&join.encode_frame(1).unwrap()).unwrap();
     match read_frame(&mut stream) {
-        WorkerMessage::JoinResponse(resp) => (stream, resp.worker_id),
+        WorkerMessage::JoinResponse(resp) => {
+            assert_eq!(resp.negotiated_protocol_version, max_protocol_version);
+            (stream, resp.worker_id)
+        }
         other => panic!("expected JoinResponse, got {other:?}"),
     }
 }
@@ -80,11 +97,15 @@ fn wait_for_workers(sched: &SchedulerServer, n: usize) {
 }
 
 fn bare_create(seq: u8, tier: JobTier) -> JobCreateRequest {
+    create(JobRuntime::Bare, seq, tier)
+}
+
+fn create(runtime: JobRuntime, seq: u8, tier: JobTier) -> JobCreateRequest {
     JobCreateRequest {
         record_version: RECORD_VERSION,
         blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
         kind: JobKind::Sandbox,
-        runtime: JobRuntime::Bare,
+        runtime,
         shape_class: 1,
         tenant_id: 0,
         request_id: [seq; 16],
@@ -156,5 +177,70 @@ fn bare_jobs_follow_their_tier_and_reach_the_worker_as_bare() {
             assert_eq!(batch.items[0].source, SpawnSource::Bare { spec });
         }
         other => panic!("expected SpawnBatch on the on-demand worker, got {other:?}"),
+    }
+}
+
+/// A worker one protocol version behind cannot decode `SpawnSource::Bare`, so the scheduler
+/// never sends it one: the job stays pending, the old worker's session and its other work are
+/// untouched, and the first worker whose session can carry the job gets it.
+#[test]
+fn a_bare_job_waits_for_a_worker_whose_session_can_carry_it() {
+    let sched = SchedulerServer::start(SchedulerConfig::embedded_in_memory("127.0.0.1:0"))
+        .expect("start scheduler");
+    let (mut old_stream, _) = join_at(
+        sched.local_addr(),
+        "old-1",
+        false,
+        SPAWN_BARE_PROTOCOL_VERSION - 1,
+    );
+    wait_for_workers(&sched, 1);
+
+    let log = sched.shared_log().expect("embedded log").clone();
+    let bare = log
+        .append_create(None, bare_create(0xB1, JobTier::OnDemand), now_unix_ms())
+        .expect("append bare create")
+        .job_id;
+    let sandbox = log
+        .append_create(
+            None,
+            create(JobRuntime::Rvisor, 0xB2, JobTier::OnDemand),
+            now_unix_ms(),
+        )
+        .expect("append sandbox create")
+        .job_id;
+
+    // The sandbox queued behind the bare job reaches the old worker; the bare job does not.
+    match read_versioned_frame(&mut old_stream) {
+        (version, WorkerMessage::SpawnBatch(batch)) => {
+            assert_eq!(version, SPAWN_BARE_PROTOCOL_VERSION - 1);
+            let jobs: Vec<JobId> = batch.items.iter().map(|i| i.job_id).collect();
+            assert_eq!(jobs, [sandbox]);
+        }
+        other => panic!("expected the sandbox SpawnBatch on the old worker, got {other:?}"),
+    }
+    old_stream
+        .set_read_timeout(Some(Duration::from_millis(300)))
+        .unwrap();
+    let mut byte = [0u8; 1];
+    let quiet = old_stream
+        .read(&mut byte)
+        .expect_err("old worker was sent another frame");
+    assert!(
+        matches!(
+            quiet.kind(),
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+        ),
+        "old worker session ended: {quiet}"
+    );
+
+    let (mut new_stream, _) = join(sched.local_addr(), "new-1", false);
+    match read_versioned_frame(&mut new_stream) {
+        (version, WorkerMessage::SpawnBatch(batch)) => {
+            assert_eq!(version, PROTOCOL_VERSION);
+            assert_eq!(batch.items.len(), 1);
+            assert_eq!(batch.items[0].job_id, bare);
+            assert!(matches!(batch.items[0].source, SpawnSource::Bare { .. }));
+        }
+        other => panic!("expected the bare SpawnBatch on the new worker, got {other:?}"),
     }
 }

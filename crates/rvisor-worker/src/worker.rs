@@ -19,12 +19,13 @@ use std::time::{Duration, Instant};
 
 use rvisor_protocol::{
     AdmitDecision, Attempt, BlobId, CancelRequest, CancelResponse, CancelStatus,
-    DEFAULT_FRAME_VERSION, DrainRequest, DrainResponse, ExitReason, ExitRecord, ExitReport, JobId, JobLimits, JobRuntime, JoinRequest,
-    LeaderTerm, LeaseRenewRequest, LeaseRenewResponse, LeaseTerm, MIN_SUPPORTED_PROTOCOL_VERSION,
-    PROTOCOL_VERSION, PlacementEpoch, PreemptionOutcome, ReadyOutcome, RefusalReason, RequestId,
-    SnapshotMode, SnapshotParts, SnapshotRequest, SnapshotResponse, SnapshotStatus,
-    SpawnAdmitReply, SpawnBatch, SpawnItem, SpawnReadyEvent, SpawnSource, TerminateRequest,
-    TerminateResponse, TerminateStatus, WorkerId, WorkerMessage, is_supported_version,
+    DEFAULT_FRAME_VERSION, DrainRequest, DrainResponse, ExitReason, ExitRecord, ExitReport, JobId,
+    JobLimits, JobRuntime, JoinRequest, LeaderTerm, LeaseRenewRequest, LeaseRenewResponse,
+    LeaseTerm, MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION, PlacementEpoch, PreemptionOutcome,
+    ReadyOutcome, RefusalReason, RequestId, SnapshotMode, SnapshotParts, SnapshotRequest,
+    SnapshotResponse, SnapshotStatus, SpawnAdmitReply, SpawnBatch, SpawnItem, SpawnReadyEvent,
+    SpawnSource, TerminateRequest, TerminateResponse, TerminateStatus, WorkerId, WorkerMessage,
+    is_supported_version,
 };
 
 use crate::bare;
@@ -1759,7 +1760,11 @@ fn admit_fresh_item(
     let initial_exposure_bytes = u64::from(item.limits.memory_mib).saturating_mul(1024 * 1024);
     let is_manifest = matches!(item.source, SpawnSource::Manifest { .. });
     let bare = matches!(item.source, SpawnSource::Bare { .. });
-    let bare_bin = if bare { env::current_exe().ok() } else { None };
+    let bare_bin = if bare && bare::SUPPORTED {
+        env::current_exe().ok()
+    } else {
+        None
+    };
     let outcome = if bare {
         PreemptionOutcome::Terminate
     } else {
@@ -2009,8 +2014,7 @@ fn handle_terminate_request(
             Lookup::Immediate(TerminateStatus::StaleTerm)
         } else if inbound && req.lease_term != state.lease_term {
             Lookup::Immediate(TerminateStatus::NotFound)
-        } else if req.lease_term != state.lease_term
-            || req.leader_term < state.highest_leader_term
+        } else if req.lease_term != state.lease_term || req.leader_term < state.highest_leader_term
         {
             Lookup::Immediate(TerminateStatus::StaleTerm)
         } else {
@@ -2310,6 +2314,8 @@ fn handle_snapshot_request(
             if let Some(entry) = state.sandboxes.get(&req.job_id) {
                 if entry.record.epoch != req.epoch {
                     Lookup::Immediate(SnapshotStatus::StaleTerm, "stale placement epoch".into())
+                } else if entry.record.runtime == JobRuntime::Bare {
+                    Lookup::Immediate(SnapshotStatus::Failed, "a bare job has no snapshot".into())
                 } else if !entry.control.is_alive() {
                     Lookup::Immediate(
                         SnapshotStatus::AlreadyExited,
