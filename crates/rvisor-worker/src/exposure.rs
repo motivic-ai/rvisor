@@ -18,8 +18,14 @@ use std::time::{Duration, Instant};
 
 use rvisor_blob::{BlobStore, ENVELOPE_VERSION, IndexEnvelope, IndexKind, LocalDirStore};
 use rvisor_protocol::{
-    BlobId, JobId, PlacementEpoch, PreemptionOutcome, SnapshotMode, SnapshotParts, WorkerId,
+    BlobId, JobId, PlacementEpoch, PreemptionOutcome, SnapshotMode, SnapshotParts, WardenSnapshot,
+    WorkerId,
 };
+
+use crate::supervisor::SandboxControl;
+
+/// Longest a worker waits for its warden to commit one live snapshot.
+pub const WARDEN_SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Default initial drain rate seed (100 MiB/s) before real uploads refine EWMA.
 pub const DEFAULT_INITIAL_DRAIN_RATE_BPS: u64 = 100 * 1024 * 1024;
@@ -366,7 +372,7 @@ impl ExposureTracker {
 }
 
 /// Inputs passed to a [`SnapshotBackend`] implementation.
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[derive(Copy, Clone)]
 pub struct SnapshotTask<'a> {
     pub worker_id: WorkerId,
     pub job_id: JobId,
@@ -375,6 +381,8 @@ pub struct SnapshotTask<'a> {
     pub parts: SnapshotParts,
     pub dirty_bytes: u64,
     pub blob_dir: &'a Path,
+    /// Control channel of the job's running warden.
+    pub warden: &'a SandboxControl,
 }
 
 /// Result produced by a successful [`SnapshotBackend::execute_snapshot`] call.
@@ -398,7 +406,39 @@ pub trait SnapshotBackend: Send + Sync {
     fn execute_snapshot(&self, task: SnapshotTask<'_>) -> Result<SnapshotExecution, String>;
 }
 
-/// Default local snapshot backend that writes a valid content-addressed
+/// Default backend: asks the job's warden for a live snapshot over its control
+/// socket and reports the manifest it committed into `--blob-dir`.
+#[derive(Copy, Clone, Debug, Default)]
+pub struct WardenSnapshotBackend;
+
+impl SnapshotBackend for WardenSnapshotBackend {
+    fn execute_snapshot(&self, task: SnapshotTask<'_>) -> Result<SnapshotExecution, String> {
+        let start = Instant::now();
+        let committed = task.warden.request_snapshot(
+            WardenSnapshot {
+                epoch: task.epoch,
+                mode: task.mode,
+                parts: task.parts,
+            },
+            WARDEN_SNAPSHOT_TIMEOUT,
+        )?;
+        Ok(SnapshotExecution {
+            manifest: committed.manifest,
+            captured_parts: committed.captured_parts,
+            cleared_dirty_bytes: task.dirty_bytes,
+            // Local blob-dir writes are not uploads; keep the EWMA drain rate seeded
+            // until the pager upload path reports real uploaded bytes.
+            uploaded_bytes: 0,
+            elapsed: start.elapsed().max(Duration::from_micros(1)),
+            message: format!(
+                "committed {:?} snapshot ({} bytes written)",
+                task.mode, committed.bytes_written
+            ),
+        })
+    }
+}
+
+/// Local stand-in backend that writes a valid content-addressed
 /// [`IndexEnvelope`] (`IndexKind::Manifest`) into `--blob-dir` using
 /// `rvisor-blob`.
 #[derive(Copy, Clone, Debug, Default)]
@@ -581,6 +621,7 @@ mod tests {
                 parts: SnapshotParts::FS_AND_MEMORY,
                 dirty_bytes: dirty,
                 blob_dir: &tmp.0,
+                warden: &SandboxControl::new(),
             })
             .unwrap();
         assert!(!exec.manifest.is_zero());
