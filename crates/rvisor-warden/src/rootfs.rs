@@ -161,4 +161,8 @@ impl ExtentImageSource for RvimExtentImageSource {
             .map_err(|_| Errno::EIO)?;
         Ok(dst.len())
     }
+
+    fn direct_reads(&self) -> bool {
+        self.store.ranges_are_local()
+    }
 }

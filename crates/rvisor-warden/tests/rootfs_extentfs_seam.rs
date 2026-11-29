@@ -292,6 +292,70 @@ fn partial_4k_write_in_16mib_file_copies_up_one_extent() {
     assert_eq!(g.rootfs().stats().data_extents_copied_up, 1);
 }
 
+/// Over a `LocalDirStore` the adapter opts in to `direct_reads`: reads of an untouched file
+/// fill no page cache, and stay correct for concurrent readers, after a write into a page
+/// already read, and after truncation.
+#[test]
+fn direct_reads_skip_the_page_cache_and_track_writes_and_truncation() {
+    let tmp = TempDir::new("direct");
+    let (_store, source) = ingest_tree(&tmp, &[], "");
+    assert!(source.direct_reads());
+    let m = Mounted::new(Arc::new(source));
+    let frames = m.pool.live_frames();
+    let mut want = pattern(BIG_LEN);
+    assert_eq!(m.read_all(b"/data/big"), want);
+    assert_eq!(m.pool.live_frames(), frames, "read filled the page cache");
+
+    let fd = m.open(b"/data/big", OpenFlags::RDWR).unwrap();
+    std::thread::scope(|s| {
+        for t in 0..4u64 {
+            let (m, want) = (&m, &want);
+            s.spawn(move || {
+                let thread = m.g().vfs().quiescence().register();
+                for i in 0..64u64 {
+                    let off = (t * 977 + i * 65_537) % (BIG_LEN as u64 - 8192);
+                    let mut buf = vec![0u8; 8192];
+                    let n = m
+                        .g()
+                        .vfs()
+                        .pread(&thread, m.g().fd_table(), fd, off, &mut buf)
+                        .unwrap();
+                    assert_eq!(buf[..n], want[off as usize..off as usize + n]);
+                }
+            });
+        }
+    });
+
+    const OFF: u64 = 3 * 1024 * 1024 + 100;
+    assert_eq!(
+        m.pread(fd, OFF - 100, 4096),
+        want[OFF as usize - 100..][..4096]
+    );
+    let g = m.g();
+    g.vfs()
+        .pwrite(&m.thread, g.fd_table(), fd, OFF, &[0xA5; 300])
+        .unwrap();
+    want[OFF as usize..OFF as usize + 300].fill(0xA5);
+    assert_eq!(
+        m.pread(fd, OFF - 100, 4096),
+        want[OFF as usize - 100..][..4096]
+    );
+    assert_eq!(m.read_all(b"/data/big"), want);
+
+    const SHORT: usize = 5 * 1024 * 1024 + 7;
+    g.vfs()
+        .truncate(&m.thread, g.fs_context(), b"/data/big", SHORT as u64)
+        .unwrap();
+    assert_eq!(m.read_all(b"/data/big"), want[..SHORT]);
+    g.vfs()
+        .truncate(&m.thread, g.fs_context(), b"/data/big", BIG_LEN as u64)
+        .unwrap();
+    want[SHORT..].fill(0);
+    assert_eq!(m.read_all(b"/data/big"), want);
+    m.close(fd);
+    assert_eq!(m.finish(), 0);
+}
+
 #[test]
 fn chmod_copies_metadata_only_and_unlink_leaves_whiteout() {
     let tmp = TempDir::new("meta");
@@ -919,15 +983,21 @@ mod live {
             Some((_, version)) => println!("runsc: {version} --platform=systrap"),
             None => println!("runsc: not found; its column is empty"),
         }
-        let warden = std::env::var_os("RVISOR_WARDEN_BIN")
-            .map_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_rvisor-warden")), PathBuf::from);
+        let warden = std::env::var_os("RVISOR_WARDEN_BIN").map_or_else(
+            || PathBuf::from(env!("CARGO_BIN_EXE_rvisor-warden")),
+            PathBuf::from,
+        );
         let columns = ["native", "runsc", "systrap", "ptrace", "warden-cli"];
         let mut samples: BTreeMap<String, Vec<Vec<String>>> = BTreeMap::new();
         for run in 0..BENCH_RUNS {
             let load = fs::read_to_string("/proc/loadavg").unwrap_or_default();
             println!("run {} load average: {}", run + 1, load.trim());
             for (col, name) in columns.iter().enumerate() {
-                let args = [host_file.as_os_str(), scratch.0.as_os_str(), RAND_OPS.as_ref()];
+                let args = [
+                    host_file.as_os_str(),
+                    scratch.0.as_os_str(),
+                    RAND_OPS.as_ref(),
+                ];
                 let kv = match (*name, &runsc) {
                     ("native", _) => host_read_bench(Command::new(&bin).args(args), name),
                     ("runsc", Some((runsc, _))) => host_read_bench(
