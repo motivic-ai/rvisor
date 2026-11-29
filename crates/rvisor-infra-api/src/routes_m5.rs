@@ -19,6 +19,7 @@ use crate::routes::{
     get_non_null, job_summary_to_json, membership_unavailable_response, membership_worker_to_json,
     now_unix_ms, parse_job_id, parse_json_u32, worker_summary_to_json,
 };
+use crate::service_auth::ServiceAuthMode;
 use crate::tenancy::{
     ApiKeyMetadata, AuthIdentity, TenancyError, TenantQuotaSnapshot, TenantRecord, TenantRegistry,
     TierQuota, TierQuotaUsage,
@@ -1446,6 +1447,13 @@ fn handle_ingress_delete_route(
     let tenant_id = resolve_caller_tenant_id(auth, req, None);
     match state.ingress.delete_route(tenant_id, is_admin, host) {
         Ok(Some(rec)) => {
+            if let IngressTarget::ReplicaPool { service_id, .. } = &rec.target
+                && state.ingress.service_auth(service_id).is_none()
+            {
+                state
+                    .service_tokens
+                    .revoke_service(rec.tenant_id, service_id);
+            }
             let mut obj = JsonObject::new();
             obj.insert("deleted".into(), JsonValue::from(true));
             obj.insert("hostname".into(), JsonValue::from(rec.hostname));
@@ -1709,7 +1717,10 @@ pub(crate) fn require_admin(
     }
 }
 
-fn require_authenticated(auth: AuthIdentity, wants_json: bool) -> Result<(), HttpResponse> {
+pub(crate) fn require_authenticated(
+    auth: AuthIdentity,
+    wants_json: bool,
+) -> Result<(), HttpResponse> {
     match auth {
         AuthIdentity::Admin | AuthIdentity::Tenant(_) => Ok(()),
         AuthIdentity::Unauthenticated => Err(HttpResponse::error(
@@ -1887,6 +1898,13 @@ fn parse_ingress_target_json(
                     });
                 }
             }
+            let auth_mode = match get_non_null(target_obj, "auth_mode") {
+                Some(v) => ServiceAuthMode::parse(
+                    v.as_str()
+                        .ok_or_else(|| "`auth_mode` must be a string".to_owned())?,
+                )?,
+                None => ServiceAuthMode::default(),
+            };
             Ok(IngressTarget::ReplicaPool {
                 service_id,
                 tenant_id: pool_tid,
@@ -1895,6 +1913,7 @@ fn parse_ingress_target_json(
                 scale_from_zero,
                 drain_timeout_ms,
                 replicas,
+                auth_mode,
             })
         }
         other => Err(format!(
@@ -2108,8 +2127,10 @@ fn ingress_target_to_json(target: &IngressTarget) -> JsonValue {
             scale_from_zero,
             drain_timeout_ms,
             replicas,
+            auth_mode,
         } => {
             obj.insert("kind".into(), JsonValue::from("replica_pool"));
+            obj.insert("auth_mode".into(), JsonValue::from(auth_mode.as_str()));
             obj.insert("service_id".into(), JsonValue::from(service_id.as_str()));
             obj.insert("tenant_id".into(), JsonValue::from(*tenant_id));
             obj.insert("network_id".into(), JsonValue::from(*network_id));

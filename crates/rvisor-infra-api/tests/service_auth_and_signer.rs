@@ -1,0 +1,793 @@
+#![forbid(unsafe_code)]
+
+//! Issue #210 service bearer tokens and issue #105 in-process `ring` signer, over HTTP.
+
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use ring::rand::SystemRandom;
+use ring::signature::{
+    ECDSA_P256_SHA256_ASN1, ECDSA_P256_SHA256_ASN1_SIGNING, ECDSA_P384_SHA384_ASN1,
+    ECDSA_P384_SHA384_ASN1_SIGNING, ED25519, EcdsaKeyPair, Ed25519KeyPair, KeyPair,
+    UnparsedPublicKey, VerificationAlgorithm,
+};
+use rvisor_infra_api::{
+    ApiBackend, ApiConfig, ApiServer, BalancingPolicy, DEFAULT_SERVICE_AUTH_REQUIRED,
+    DomainOwnership, ExposureMode, IngressDirectory, IngressTarget, IngressTlsMode,
+    PrivateKeyBytes, RingIngressRemoteSigner, ServiceAuthMode, TenantQuotaMode, TenantRecord,
+    TenantRegistry, build_tls13_server_cert_verify_payload, service_token_hash,
+};
+use rvisor_infra_log::{ShardLog, SharedShardLog};
+use rvisor_protocol::{JobId, LeaderTerm, TenantId};
+
+const ADMIN: &str = "Bearer svc-admin";
+const SIGNER: &str = "Bearer svc-signer";
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(prefix: &str) -> Self {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("{prefix}-{}-{n}", std::process::id()));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        Self(dir)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+struct ChildGuard(Child);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+struct Resp {
+    status: u16,
+    body: String,
+}
+
+fn http(addr: SocketAddr, method: &str, path: &str, auth: Option<&str>, body: &str) -> Resp {
+    let mut stream = TcpStream::connect(addr).expect("connect");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\n");
+    if let Some(a) = auth {
+        req.push_str(&format!("Authorization: {a}\r\n"));
+    }
+    req.push_str(&format!(
+        "Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    ));
+    stream.write_all(req.as_bytes()).unwrap();
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    let status = line.split_whitespace().nth(1).unwrap().parse().unwrap();
+    let mut len = 0usize;
+    loop {
+        let mut h = String::new();
+        reader.read_line(&mut h).unwrap();
+        let h = h.trim_end();
+        if h.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = h.split_once(':')
+            && k.eq_ignore_ascii_case("content-length")
+        {
+            len = v.trim().parse().unwrap();
+        }
+    }
+    let mut body = vec![0u8; len];
+    reader.read_exact(&mut body).unwrap();
+    Resp {
+        status,
+        body: String::from_utf8(body).unwrap(),
+    }
+}
+
+fn json_str(body: &str, key: &str) -> Option<String> {
+    let pat = format!(r#""{key}":""#);
+    let start = body.find(&pat)? + pat.len();
+    let end = body[start..].find('"')?;
+    Some(body[start..start + end].to_owned())
+}
+
+fn json_bool(body: &str, key: &str) -> Option<bool> {
+    let pat = format!(r#""{key}":"#);
+    let rest = &body[body.find(&pat)? + pat.len()..];
+    if rest.starts_with("true") {
+        Some(true)
+    } else if rest.starts_with("false") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+fn b64(input: &[u8]) -> String {
+    let mut out = String::new();
+    for chunk in input.chunks(3) {
+        let n = (u32::from(chunk[0]) << 16)
+            | (u32::from(*chunk.get(1).unwrap_or(&0)) << 8)
+            | u32::from(*chunk.get(2).unwrap_or(&0));
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(B64[((n >> (18 - 6 * i)) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+fn unb64(input: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut acc = 0u32;
+    let mut bits = 0;
+    for c in input.bytes().filter(|&c| c != b'=') {
+        acc = (acc << 6) | B64.iter().position(|&b| b == c).unwrap() as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+        }
+    }
+    out
+}
+
+fn pem(der: &[u8]) -> String {
+    let body = b64(der);
+    let lines: Vec<&str> = body
+        .as_bytes()
+        .chunks(64)
+        .map(|c| std::str::from_utf8(c).unwrap())
+        .collect();
+    format!(
+        "-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----\n",
+        lines.join("\n")
+    )
+}
+
+fn embedded_api(tenants: TenantRegistry) -> ApiServer {
+    ApiServer::start(
+        ApiConfig::new(
+            "127.0.0.1:0".parse().unwrap(),
+            ApiBackend::EmbeddedLog(SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(1)))),
+        )
+        .with_api_key(Some("svc-admin".into()))
+        .with_ingress_signer_token(Some("svc-signer".into()))
+        .with_tenants(tenants)
+        .with_ingress(IngressDirectory::new("apps.rvisor.local").unwrap())
+        .with_ingress_remote_signer(Arc::new(RingIngressRemoteSigner::new())),
+    )
+    .expect("start api")
+}
+
+fn verified_domain(api: &ApiServer, tid: TenantId, host: &str) {
+    let rec = api.ingress().register_custom_domain(tid, host).unwrap();
+    let DomainOwnership::PendingOwnership { txt_token } = rec.ownership else {
+        panic!("expected pending ownership");
+    };
+    api.ingress()
+        .verify_custom_domain(tid, true, host, &txt_token)
+        .unwrap();
+}
+
+fn pool(service_id: &str, tid: TenantId, auth_mode: ServiceAuthMode) -> IngressTarget {
+    IngressTarget::ReplicaPool {
+        service_id: service_id.into(),
+        tenant_id: tid,
+        network_id: tid,
+        balancing_policy: BalancingPolicy::RoundRobin,
+        scale_from_zero: true,
+        drain_timeout_ms: 1_000,
+        replicas: vec![],
+        auth_mode,
+    }
+}
+
+fn verify(addr: SocketAddr, service_id: &str, token: Option<&str>) -> Resp {
+    let body = match token {
+        Some(t) => format!(r#"{{"service_id":"{service_id}","token":"{t}"}}"#),
+        None => format!(r#"{{"service_id":"{service_id}"}}"#),
+    };
+    http(
+        addr,
+        "POST",
+        "/v1/internal/ingress/service-auth/verify",
+        Some(SIGNER),
+        &body,
+    )
+}
+
+fn allowed(addr: SocketAddr, service_id: &str, token: Option<&str>) -> bool {
+    let r = verify(addr, service_id, token);
+    assert_eq!(r.status, 200, "body={}", r.body);
+    json_bool(&r.body, "allowed").expect("allowed field")
+}
+
+fn two_tenants() -> (TenantRegistry, String, String) {
+    let tenants = TenantRegistry::new();
+    for (tid, name) in [(10, "a"), (20, "b")] {
+        tenants
+            .create_tenant(TenantRecord::new(tid, name, TenantQuotaMode::HomeShard))
+            .unwrap();
+    }
+    let ka = format!(
+        "Bearer {}",
+        tenants.issue_api_key(10, "a").unwrap().plaintext_key
+    );
+    let kb = format!(
+        "Bearer {}",
+        tenants.issue_api_key(20, "b").unwrap().plaintext_key
+    );
+    (tenants, ka, kb)
+}
+
+#[test]
+fn ring_signer_signs_every_scheme_and_signatures_verify() {
+    let api = embedded_api(TenantRegistry::new());
+    let addr = api.local_addr();
+    let rng = SystemRandom::new();
+
+    let p256 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
+    let p384 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P384_SHA384_ASN1_SIGNING, &rng).unwrap();
+    let ed = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+    let p256_pub = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, p256.as_ref(), &rng)
+        .unwrap()
+        .public_key()
+        .as_ref()
+        .to_vec();
+    let p384_pub = EcdsaKeyPair::from_pkcs8(&ECDSA_P384_SHA384_ASN1_SIGNING, p384.as_ref(), &rng)
+        .unwrap()
+        .public_key()
+        .as_ref()
+        .to_vec();
+    let ed_pub = Ed25519KeyPair::from_pkcs8(ed.as_ref())
+        .unwrap()
+        .public_key()
+        .as_ref()
+        .to_vec();
+
+    // PEM, base64 DER text (the edge's convention), and raw DER are all accepted.
+    let cases: [(
+        &str,
+        u64,
+        Vec<u8>,
+        &str,
+        &'static dyn VerificationAlgorithm,
+        &[u8],
+    ); 3] = [
+        (
+            "p256.example.com",
+            31,
+            pem(p256.as_ref()).into_bytes(),
+            "ecdsa_p256_sha256",
+            &ECDSA_P256_SHA256_ASN1,
+            &p256_pub,
+        ),
+        (
+            "p384.example.com",
+            32,
+            b64(p384.as_ref()).into_bytes(),
+            "ecdsa_p384_sha384",
+            &ECDSA_P384_SHA384_ASN1,
+            &p384_pub,
+        ),
+        (
+            "ed.example.com",
+            33,
+            ed.as_ref().to_vec(),
+            "ed25519",
+            &ED25519,
+            &ed_pub,
+        ),
+    ];
+    for (host, cid, key, scheme, alg, public) in cases {
+        verified_domain(&api, 10, host);
+        api.certs()
+            .store_verified_custom_cert(
+                api.ingress(),
+                10,
+                cid,
+                host,
+                "-----BEGIN CERTIFICATE-----\nX\n-----END CERTIFICATE-----\n".into(),
+                PrivateKeyBytes::new(key),
+                None,
+            )
+            .unwrap();
+        api.ingress()
+            .upsert_route(
+                10,
+                true,
+                host,
+                ExposureMode::DedicatedUrl,
+                IngressTarget::SingleJob {
+                    job_id: JobId::new(0, cid),
+                    network_id: 10,
+                    port: 8443,
+                    tls_mode: IngressTlsMode::Terminate,
+                },
+                Some(cid),
+            )
+            .unwrap();
+
+        for hash_len in [32usize, 48] {
+            let payload = build_tls13_server_cert_verify_payload(&vec![0x5a; hash_len]).unwrap();
+            let r = http(
+                addr,
+                "POST",
+                "/v1/internal/ingress/sign",
+                Some(SIGNER),
+                &format!(
+                    r#"{{"hostname":"{host}","tenant_id":10,"cert_id":{cid},"scheme":"{scheme}","payload_b64":"{}"}}"#,
+                    b64(&payload)
+                ),
+            );
+            assert_eq!(r.status, 200, "{scheme}: body={}", r.body);
+            let sig = unb64(&json_str(&r.body, "signature_b64").unwrap());
+            UnparsedPublicKey::new(alg, public)
+                .verify(&payload, &sig)
+                .unwrap_or_else(|_| panic!("{scheme} signature must verify"));
+            let mut tampered = payload.clone();
+            *tampered.last_mut().unwrap() ^= 1;
+            assert!(
+                UnparsedPublicKey::new(alg, public)
+                    .verify(&tampered, &sig)
+                    .is_err()
+            );
+        }
+    }
+
+    // A key that does not match the requested scheme is refused, not signed with.
+    let payload = build_tls13_server_cert_verify_payload(&[1; 32]).unwrap();
+    let r = http(
+        addr,
+        "POST",
+        "/v1/internal/ingress/sign",
+        Some(SIGNER),
+        &format!(
+            r#"{{"hostname":"p256.example.com","tenant_id":10,"cert_id":31,"scheme":"ed25519","payload_b64":"{}"}}"#,
+            b64(&payload)
+        ),
+    );
+    assert_eq!(r.status, 400, "body={}", r.body);
+    assert_eq!(
+        json_str(&r.body, "error").as_deref(),
+        Some("unsupported_scheme")
+    );
+}
+
+#[test]
+fn standalone_binary_signs_out_of_the_box() {
+    let dir = TempDir::new("rvisor-api-svc-sign");
+    let addr_file = dir.0.join("addr");
+    let child = Command::new(env!("CARGO_BIN_EXE_rvisor-infra-api"))
+        .args(["--listen", "127.0.0.1:0", "--state-dir"])
+        .arg(&dir.0)
+        .arg("--addr-file")
+        .arg(&addr_file)
+        .args([
+            "--api-key",
+            "svc-admin",
+            "--ingress-signer-token",
+            "svc-signer",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn rvisor-infra-api");
+    let _guard = ChildGuard(child);
+    let addr = wait_for_addr(&addr_file);
+
+    let rng = SystemRandom::new();
+    let ed = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+    let ed_pub = Ed25519KeyPair::from_pkcs8(ed.as_ref())
+        .unwrap()
+        .public_key()
+        .as_ref()
+        .to_vec();
+    let key_json = pem(ed.as_ref()).replace('\n', "\\n");
+    let r = http(
+        addr,
+        "POST",
+        "/v1/ingress/certs",
+        Some(ADMIN),
+        &format!(
+            r#"{{"cert_id":1,"is_wildcard":true,"cert_chain_pem":"-----BEGIN CERTIFICATE-----\nW\n-----END CERTIFICATE-----\n","private_key":"{key_json}"}}"#
+        ),
+    );
+    assert_eq!(r.status, 201, "body={}", r.body);
+    let r = http(
+        addr,
+        "POST",
+        "/v1/ingress/routes",
+        Some(ADMIN),
+        r#"{"hostname":"bin.apps.rvisor.local","tenant_id":5,"target":{"kind":"single_job","job_id":"0:1","network_id":5,"port":8443}}"#,
+    );
+    assert_eq!(r.status, 201, "body={}", r.body);
+
+    let payload = build_tls13_server_cert_verify_payload(&[7; 32]).unwrap();
+    let r = http(
+        addr,
+        "POST",
+        "/v1/internal/ingress/sign",
+        Some(SIGNER),
+        &format!(
+            r#"{{"hostname":"bin.apps.rvisor.local","tenant_id":0,"cert_id":1,"scheme":"ed25519","payload_b64":"{}"}}"#,
+            b64(&payload)
+        ),
+    );
+    assert_eq!(r.status, 200, "body={}", r.body);
+    let sig = unb64(&json_str(&r.body, "signature_b64").unwrap());
+    UnparsedPublicKey::new(&ED25519, &ed_pub)
+        .verify(&payload, &sig)
+        .expect("binary signature must verify");
+}
+
+fn wait_for_addr(path: &Path) -> SocketAddr {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if let Ok(s) = fs::read_to_string(path)
+            && let Ok(a) = s.trim().parse()
+        {
+            return a;
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+    panic!("no addr file at {}", path.display());
+}
+
+#[test]
+fn service_tokens_issue_revoke_verify_and_isolate_tenants() {
+    let (tenants, ka, kb) = two_tenants();
+    let api = embedded_api(tenants);
+    let addr = api.local_addr();
+
+    // A server declared without `auth_mode` requires a token by default.
+    let r = http(
+        addr,
+        "POST",
+        "/v1/ingress/routes",
+        Some(&ka),
+        r#"{"hostname":"web.apps.rvisor.local","target":{"kind":"replica_pool","service_id":"web","network_id":10}}"#,
+    );
+    assert_eq!(r.status, 201, "body={}", r.body);
+    assert_eq!(
+        json_str(&r.body, "auth_mode").as_deref(),
+        Some(ServiceAuthMode::default().as_str())
+    );
+    const { assert!(DEFAULT_SERVICE_AUTH_REQUIRED) };
+    for (tid, host, sid, mode) in [
+        (
+            10,
+            "api-a.apps.rvisor.local",
+            "api",
+            ServiceAuthMode::BearerToken,
+        ),
+        (
+            20,
+            "shop.apps.rvisor.local",
+            "shop",
+            ServiceAuthMode::BearerToken,
+        ),
+        (
+            20,
+            "open.apps.rvisor.local",
+            "open",
+            ServiceAuthMode::Public,
+        ),
+    ] {
+        api.ingress()
+            .upsert_route(
+                tid,
+                false,
+                host,
+                ExposureMode::SharedProxy,
+                pool(sid, tid, mode),
+                None,
+            )
+            .unwrap();
+    }
+
+    let issue = |auth: &str, path: &str| http(addr, "POST", path, Some(auth), r#"{"label":"ci"}"#);
+    let r = issue(&ka, "/v1/services/web/tokens");
+    assert_eq!(r.status, 201, "body={}", r.body);
+    let web_tok = json_str(&r.body, "token").unwrap();
+    let web_id = json_str(&r.body, "token_id").unwrap();
+    assert!(web_tok.starts_with("rvst_"));
+    let shop_tok = json_str(&issue(&kb, "/v1/services/shop/tokens").body, "token").unwrap();
+    let r = issue(&ka, "/v1/service-tokens");
+    assert_eq!(r.status, 201, "body={}", r.body);
+    let ws_tok = json_str(&r.body, "token").unwrap();
+
+    // Tenant B cannot see or mint tokens on A's service.
+    assert_eq!(issue(&kb, "/v1/services/web/tokens").status, 404);
+    assert_eq!(
+        http(addr, "GET", "/v1/services/web/tokens", Some(&kb), "").status,
+        404
+    );
+    assert_eq!(issue(&ka, "/v1/services/missing/tokens").status, 404);
+    assert_eq!(
+        http(addr, "POST", "/v1/services/web/tokens", None, "").status,
+        401
+    );
+
+    // Listing never returns the secret.
+    let list = http(addr, "GET", "/v1/services/web/tokens", Some(&ka), "");
+    assert_eq!(list.status, 200);
+    assert!(list.body.contains(&web_id));
+    assert!(!list.body.contains(&web_tok));
+
+    assert!(allowed(addr, "web", Some(&web_tok)));
+    assert!(!allowed(addr, "api", Some(&web_tok)), "service-scoped");
+    assert!(allowed(addr, "api", Some(&ws_tok)), "workspace-scoped");
+    assert!(!allowed(addr, "web", None));
+    assert!(!allowed(addr, "web", Some("rvst_nope.nope")));
+    // Cross-tenant: neither a service nor a workspace token crosses the tenant line.
+    assert!(!allowed(addr, "web", Some(&shop_tok)));
+    assert!(!allowed(addr, "shop", Some(&web_tok)));
+    assert!(!allowed(addr, "shop", Some(&ws_tok)));
+    assert!(allowed(addr, "shop", Some(&shop_tok)));
+    // A public server skips the check.
+    assert!(allowed(addr, "open", None));
+    assert_eq!(verify(addr, "ghost", Some(&web_tok)).status, 404);
+
+    // Tokens are never taken from a URL.
+    let r = http(
+        addr,
+        "POST",
+        &format!("/v1/internal/ingress/service-auth/verify?token={web_tok}"),
+        Some(SIGNER),
+        r#"{"service_id":"web"}"#,
+    );
+    assert_eq!(r.status, 400, "body={}", r.body);
+    assert_eq!(
+        json_str(&r.body, "error").as_deref(),
+        Some("query_not_allowed")
+    );
+
+    // Internal endpoints: tenant keys 403, nothing 401.
+    assert_eq!(
+        http(
+            addr,
+            "POST",
+            "/v1/internal/ingress/service-auth/verify",
+            Some(&ka),
+            r#"{"service_id":"web"}"#
+        )
+        .status,
+        403
+    );
+    assert_eq!(
+        http(
+            addr,
+            "GET",
+            "/v1/internal/ingress/service-auth?service_id=web",
+            None,
+            ""
+        )
+        .status,
+        401
+    );
+
+    // The snapshot carries salted hashes only, and checks out locally.
+    let snap = http(
+        addr,
+        "GET",
+        "/v1/internal/ingress/service-auth?service_id=web",
+        Some(SIGNER),
+        "",
+    );
+    assert_eq!(snap.status, 200, "body={}", snap.body);
+    assert!(!snap.body.contains(&web_tok) && !snap.body.contains(&ws_tok));
+    assert_eq!(json_bool(&snap.body, "auth_required"), Some(true));
+    let id_at = snap
+        .body
+        .find(&format!(r#""token_id":"{web_id}""#))
+        .unwrap();
+    let entry = &snap.body[snap.body[..id_at].rfind('{').unwrap()..id_at];
+    let salt: [u8; 16] = hex(&json_str(entry, "salt_hex").unwrap())
+        .try_into()
+        .unwrap();
+    let hash = hex(&json_str(entry, "hash_hex").unwrap());
+    assert_eq!(service_token_hash(&salt, &web_tok).to_vec(), hash);
+
+    // Revoke: denied after, a repeat is 404, and B cannot revoke A's token.
+    let del = format!("/v1/services/web/tokens/{web_id}");
+    assert_eq!(http(addr, "DELETE", &del, Some(&kb), "").status, 404);
+    assert!(allowed(addr, "web", Some(&web_tok)));
+    assert_eq!(http(addr, "DELETE", &del, Some(&ka), "").status, 200);
+    assert!(!allowed(addr, "web", Some(&web_tok)));
+    assert_eq!(http(addr, "DELETE", &del, Some(&ka), "").status, 404);
+    assert!(!allowed(addr, "web", Some(&web_tok)));
+    let snap2 = http(
+        addr,
+        "GET",
+        "/v1/internal/ingress/service-auth?service_id=web",
+        Some(ADMIN),
+        "",
+    );
+    assert!(!snap2.body.contains(&web_id));
+}
+
+fn hex(s: &str) -> Vec<u8> {
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+        .collect()
+}
+
+#[test]
+fn deleted_service_drops_its_tokens_and_tombstones_its_custom_domain() {
+    let (tenants, ka, kb) = two_tenants();
+    let api = embedded_api(tenants);
+    let addr = api.local_addr();
+    verified_domain(&api, 10, "shop.a-corp.example");
+    for host in ["shop.a-corp.example", "web.apps.rvisor.local"] {
+        api.ingress()
+            .upsert_route(
+                10,
+                false,
+                host,
+                ExposureMode::DedicatedUrl,
+                pool("web", 10, ServiceAuthMode::BearerToken),
+                None,
+            )
+            .unwrap();
+    }
+    let tok = json_str(
+        &http(addr, "POST", "/v1/services/web/tokens", Some(&ka), "").body,
+        "token",
+    )
+    .unwrap();
+    assert!(allowed(addr, "web", Some(&tok)));
+
+    // Detaching the custom domain alone keeps the service and its tokens.
+    let r = http(
+        addr,
+        "DELETE",
+        "/v1/ingress/routes?host=shop.a-corp.example",
+        Some(&ka),
+        "",
+    );
+    assert_eq!(r.status, 200, "body={}", r.body);
+    assert!(allowed(addr, "web", Some(&tok)));
+
+    // The domain is a tombstone: lookups fail closed with 403 and a retried upsert cannot rebind.
+    let look = http(
+        addr,
+        "GET",
+        "/v1/ingress/lookup?host=shop.a-corp.example",
+        Some(ADMIN),
+        "",
+    );
+    assert_eq!(look.status, 403, "body={}", look.body);
+    assert_eq!(
+        json_str(&look.body, "error").as_deref(),
+        Some("domain_revoked")
+    );
+    let retry = http(
+        addr,
+        "POST",
+        "/v1/ingress/routes",
+        Some(&ka),
+        r#"{"hostname":"shop.a-corp.example","target":{"kind":"replica_pool","service_id":"web","network_id":10}}"#,
+    );
+    assert_eq!(retry.status, 403, "body={}", retry.body);
+    // Another tenant can only start over with a fresh proof of ownership.
+    let claim = http(
+        addr,
+        "POST",
+        "/v1/ingress/domains",
+        Some(&kb),
+        r#"{"hostname":"shop.a-corp.example"}"#,
+    );
+    assert_eq!(claim.status, 201, "body={}", claim.body);
+    assert_eq!(
+        json_str(&claim.body, "ownership_state").as_deref(),
+        Some("pending_ownership")
+    );
+    assert_eq!(
+        http(
+            addr,
+            "GET",
+            "/v1/ingress/lookup?host=shop.a-corp.example",
+            Some(ADMIN),
+            ""
+        )
+        .status,
+        403
+    );
+
+    // Deleting the last route deletes the service: its tokens go with it, and a new service of
+    // the same name (by anyone) does not inherit them.
+    let r = http(
+        addr,
+        "DELETE",
+        "/v1/ingress/routes?host=web.apps.rvisor.local",
+        Some(&ka),
+        "",
+    );
+    assert_eq!(r.status, 200, "body={}", r.body);
+    assert_eq!(verify(addr, "web", Some(&tok)).status, 404);
+    api.ingress()
+        .upsert_route(
+            20,
+            false,
+            "web-b.apps.rvisor.local",
+            ExposureMode::SharedProxy,
+            pool("web", 20, ServiceAuthMode::BearerToken),
+            None,
+        )
+        .unwrap();
+    assert!(!allowed(addr, "web", Some(&tok)));
+    api.ingress()
+        .delete_route(20, false, "web-b.apps.rvisor.local")
+        .unwrap();
+    api.ingress()
+        .upsert_route(
+            10,
+            false,
+            "web.apps.rvisor.local",
+            ExposureMode::SharedProxy,
+            pool("web", 10, ServiceAuthMode::BearerToken),
+            None,
+        )
+        .unwrap();
+    assert!(!allowed(addr, "web", Some(&tok)));
+}
+
+#[test]
+fn mixed_route_auth_modes_fail_closed() {
+    let api = embedded_api(TenantRegistry::new());
+    let addr = api.local_addr();
+    for (host, mode) in [
+        ("m1.apps.rvisor.local", ServiceAuthMode::Public),
+        ("m2.apps.rvisor.local", ServiceAuthMode::BearerToken),
+    ] {
+        api.ingress()
+            .upsert_route(
+                10,
+                true,
+                host,
+                ExposureMode::SharedProxy,
+                pool("mixed", 10, mode),
+                None,
+            )
+            .unwrap();
+    }
+    assert!(!allowed(addr, "mixed", None));
+    api.ingress()
+        .upsert_route(
+            10,
+            true,
+            "m2.apps.rvisor.local",
+            ExposureMode::SharedProxy,
+            pool("mixed", 10, ServiceAuthMode::Public),
+            None,
+        )
+        .unwrap();
+    assert!(allowed(addr, "mixed", None));
+}

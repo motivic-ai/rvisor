@@ -29,6 +29,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use rvisor_protocol::{JobId, TenantId};
 
+use crate::service_auth::ServiceAuthMode;
 use crate::tenancy::{constant_time_eq, encode_hex, fill_random_bytes};
 
 /// Default platform wildcard apps domain (`<label>.apps.rvisor.local`).
@@ -502,6 +503,7 @@ pub enum IngressTarget {
         scale_from_zero: bool,
         drain_timeout_ms: u32,
         replicas: Vec<ReplicaEndpoint>,
+        auth_mode: ServiceAuthMode,
     },
 }
 
@@ -1081,7 +1083,63 @@ impl IngressDirectory {
         }
         let removed = guard.routes.remove(&host);
         guard.directory_version = guard.directory_version.saturating_add(1);
+        // Tombstone: a verified custom domain whose route is deleted needs fresh proof before
+        // anyone (its old owner included) can route it again, so a dangling CNAME is inert.
+        let ver = guard.directory_version;
+        if removed
+            .as_ref()
+            .is_some_and(|r| r.domain_kind == DomainKind::Custom)
+            && let Some(domain) = guard.custom_domains.get_mut(&host)
+            && matches!(domain.ownership, DomainOwnership::Verified { .. })
+        {
+            domain.ownership = DomainOwnership::Revoked;
+            domain.version = ver;
+            domain.updated_at_unix_ms = now_unix_ms();
+            guard.acme_http01.retain(|(h, _), _| h != &host);
+        }
         Ok(removed)
+    }
+
+    /// Owner, effective auth mode and `directory_version` of a replica-pool service, over every
+    /// route naming it. `None` if no route does or if routes disagree on the owner. The service
+    /// is public only if every one of its routes says so.
+    pub fn service_auth(&self, service_id: &str) -> Option<(TenantId, ServiceAuthMode, u64)> {
+        let service_id = service_id.trim();
+        if service_id.is_empty() {
+            return None;
+        }
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        let mut found: Option<(TenantId, ServiceAuthMode)> = None;
+        for route in guard.routes.values() {
+            let IngressTarget::ReplicaPool {
+                service_id: sid,
+                tenant_id,
+                auth_mode,
+                ..
+            } = &route.target
+            else {
+                continue;
+            };
+            if sid != service_id {
+                continue;
+            }
+            if *tenant_id != route.tenant_id {
+                return None;
+            }
+            found = match found {
+                None => Some((*tenant_id, *auth_mode)),
+                Some((owner, _)) if owner != *tenant_id => return None,
+                Some((owner, mode)) => Some((
+                    owner,
+                    if mode.requires_token() {
+                        mode
+                    } else {
+                        *auth_mode
+                    },
+                )),
+            };
+        }
+        found.map(|(owner, mode)| (owner, mode, guard.directory_version))
     }
 
     /// Fail-closed SNI hostname lookup consumed by `rvisor-infra-edge`.
@@ -1934,6 +1992,7 @@ mod tests {
                 },
                 scale_from_zero: true,
                 drain_timeout_ms: 15_000,
+                auth_mode: Default::default(),
                 replicas: vec![ReplicaEndpoint {
                     job_id: JobId::new(1, 2),
                     endpoint: "[fd00::1:2]:8443".into(),
@@ -2189,6 +2248,7 @@ mod tests {
                     balancing_policy: BalancingPolicy::RoundRobin,
                     scale_from_zero: true,
                     drain_timeout_ms: 5_000,
+                    auth_mode: Default::default(),
                     replicas: vec![ReplicaEndpoint {
                         job_id: JobId::new(0, 1),
                         endpoint: "not-a-valid-sockaddr".to_owned(),
@@ -2218,6 +2278,7 @@ mod tests {
                     balancing_policy: BalancingPolicy::RoundRobin,
                     scale_from_zero: true,
                     drain_timeout_ms: 5_000,
+                    auth_mode: Default::default(),
                     replicas: vec![ReplicaEndpoint {
                         job_id: JobId::new(0, 99),
                         endpoint: "127.0.0.1:9999".to_owned(),
@@ -2244,6 +2305,7 @@ mod tests {
                 balancing_policy: BalancingPolicy::RoundRobin,
                 scale_from_zero: true,
                 drain_timeout_ms: 5_000,
+                auth_mode: Default::default(),
                 replicas: vec![ReplicaEndpoint {
                     job_id: JobId::new(0, 2),
                     endpoint: "127.0.0.1:8082".to_owned(),

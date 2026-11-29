@@ -24,6 +24,7 @@ pub mod router;
 mod routes;
 mod routes_m5;
 mod rpc_edge;
+pub mod service_auth;
 pub mod tenancy;
 mod worker_rpc;
 
@@ -49,10 +50,10 @@ pub use internal_ingress::{
     DefaultIngressWakeupHandler, IngressRemoteSigner, IngressSignError, IngressSignRateLimit,
     IngressSignRequest, IngressSignScheme, IngressWakeupError, IngressWakeupHandler,
     IngressWakeupRequest, IngressWakeupResult, MAX_SIGN_RATE_LIMITER_BUCKETS,
-    MAX_WAKEUP_TIMEOUT_MS, TLS13_CERT_VERIFY_SPACES, TLS13_SERVER_CERT_VERIFY_CONTEXT,
-    TLS13_SERVER_CERT_VERIFY_PREFIX_LEN, TLS13_SERVER_CERT_VERIFY_SHA256_LEN,
-    TLS13_SERVER_CERT_VERIFY_SHA384_LEN, build_tls13_server_cert_verify_payload,
-    validate_tls13_server_cert_verify_payload,
+    MAX_WAKEUP_TIMEOUT_MS, RingIngressRemoteSigner, TLS13_CERT_VERIFY_SPACES,
+    TLS13_SERVER_CERT_VERIFY_CONTEXT, TLS13_SERVER_CERT_VERIFY_PREFIX_LEN,
+    TLS13_SERVER_CERT_VERIFY_SHA256_LEN, TLS13_SERVER_CERT_VERIFY_SHA384_LEN,
+    build_tls13_server_cert_verify_payload, validate_tls13_server_cert_verify_payload,
 };
 pub use membership_bridge::{
     MembershipApiBridge, MembershipApiBridgeConfig, MembershipApiError, MembershipWorkerView,
@@ -62,6 +63,12 @@ pub use router::{
     BatchMetrics, DEFAULT_BATCH_WINDOW, DEFAULT_LEADER_RETRY_BACKOFF, DEFAULT_MAX_BATCH_SIZE,
     DEFAULT_MAX_LEADER_RETRIES, MultiShardBackend, MultiShardConfig, ShardEndpoint,
     TenantQuotaMode, home_shard, route_create, route_request, route_resume,
+};
+pub use service_auth::{
+    DEFAULT_SERVICE_AUTH_REQUIRED, IssuedServiceToken, MAX_SERVICE_TOKENS_PER_TENANT,
+    SERVICE_TOKEN_HASH_DOMAIN, ServiceAuthDecision, ServiceAuthError, ServiceAuthMode,
+    ServiceAuthSnapshot, ServiceTokenHash, ServiceTokenMetadata, ServiceTokenScope,
+    ServiceTokenStore, authorize_service_request, service_auth_snapshot, service_token_hash,
 };
 pub use tenancy::{
     ApiKeyMetadata, AuthIdentity, IssuedApiKey, QuotaDenial, QuotaReservation, ShardUsage,
@@ -111,6 +118,8 @@ pub struct ApiConfig {
     pub ingress: IngressDirectory,
     /// Certificate & private key source keyed by `(tenant_id, cert_id)` (Issue #105).
     pub certs: CertificateKeySource,
+    /// Revocable bearer tokens for authenticated services (issue #210).
+    pub service_tokens: ServiceTokenStore,
     /// Optional pluggable scale-from-zero wakeup handler for `POST /v1/internal/ingress/wakeup`.
     pub ingress_wakeup_handler: Option<Arc<dyn IngressWakeupHandler>>,
     /// Optional pluggable remote TLS 1.3 signer for `POST /v1/internal/ingress/sign`.
@@ -152,6 +161,7 @@ impl fmt::Debug for ApiConfig {
             .field("aliases", &self.aliases)
             .field("ingress", &self.ingress)
             .field("certs", &self.certs)
+            .field("service_tokens", &self.service_tokens)
             .field(
                 "ingress_wakeup_handler",
                 &self.ingress_wakeup_handler.as_ref().map(|_| "<custom>"),
@@ -186,6 +196,7 @@ impl ApiConfig {
             aliases: TenantAliasDirectory::new(),
             ingress: IngressDirectory::default(),
             certs: CertificateKeySource::new(),
+            service_tokens: ServiceTokenStore::new(),
             ingress_wakeup_handler: None,
             ingress_remote_signer: None,
             ingress_sign_rate_limit: IngressSignRateLimit::default(),
@@ -246,6 +257,12 @@ impl ApiConfig {
     /// Supply a pre-populated [`CertificateKeySource`].
     pub fn with_certs(mut self, certs: CertificateKeySource) -> Self {
         self.certs = certs;
+        self
+    }
+
+    /// Supply a pre-populated [`ServiceTokenStore`].
+    pub fn with_service_tokens(mut self, tokens: ServiceTokenStore) -> Self {
+        self.service_tokens = tokens;
         self
     }
 
@@ -410,6 +427,7 @@ impl ApiServer {
             aliases: config.aliases,
             ingress: config.ingress,
             certs: config.certs,
+            service_tokens: config.service_tokens,
             ingress_wakeup_handler: config.ingress_wakeup_handler,
             ingress_remote_signer: config.ingress_remote_signer,
             ingress_sign_limiter: SignRateLimiter::new(config.ingress_sign_rate_limit),
@@ -567,6 +585,11 @@ impl ApiServer {
     /// Access the server's live [`CertificateKeySource`].
     pub fn certs(&self) -> &CertificateKeySource {
         &self.state.certs
+    }
+
+    /// Access the server's live [`ServiceTokenStore`].
+    pub fn service_tokens(&self) -> &ServiceTokenStore {
+        &self.state.service_tokens
     }
 
     /// Block until the accept loop terminates (used by the standalone CLI binary).
