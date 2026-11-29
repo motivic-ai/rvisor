@@ -15,9 +15,14 @@
 pub mod abi;
 pub mod addr;
 pub mod buf;
+pub mod icmp;
 pub mod iface;
+pub mod nat;
 pub mod netlink;
+pub mod procfs;
 pub mod sockopt;
+pub mod stack;
 pub mod tcp;
+pub mod udp;
 pub mod unix;
 pub mod wire;
