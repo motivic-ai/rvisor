@@ -846,3 +846,321 @@ test bench_leader_sigterm_vs_sigkill_gap ... [trial=1] signal=KILL leader=node-3
 ok
 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 7 filtered out; finished in 22.30s
 ```
+
+## WAL Group Commit: Thread Committer vs Leader/Follower (tmpfs: leader/follower; WSL2 disk: nothing decided)
+
+- **Commit:** `00f8b00`, the last commit where both committers are selectable (`RVISOR_DATA_WAL_COMMITTER=thread` picks the old dedicated committer thread; unset is leader/follower). The commit after it removed the thread committer. It stays reachable from the `data-commit-inline` branch and its pull request head. Run from a detached worktree at that commit (`git worktree add --detach <dir> 00f8b00`):
+  ```sh
+  for i in 1 2 3; do TMPDIR=/dev/shm timeout 900 cargo test --release -p rvisor-infra-data --test comparator_bench -- --ignored --nocapture --test-threads=1 bench_5; done
+  for i in 1 2 3; do TMPDIR=/tmp timeout 900 cargo test --release -p rvisor-infra-data --test comparator_bench -- --ignored --nocapture --test-threads=1 bench_5; done
+  ```
+  `TMPDIR` holds every server's state directory and Valkey's AOF, so it picks the filesystem. Each trial `1 passed; 0 failed`.
+- **Toolchain, profile:** `rustc 1.100.0`, release.
+- **Machine:** AMD Ryzen 9 9950X3D (16 cores, 32 threads), 78 GiB, Ubuntu 24.04 on WSL2, kernel 6.18. `/dev/shm` is tmpfs; `/tmp` is ext4 on the WSL2 virtual disk. Shared host: load average 110-119 on 32 threads during the run. Valkey 7.2.14, `appendfsync=always`.
+- **What it measures:** `bench_5`, every durable write row of the comparator bench, four servers in one process run: `rvisor WAL buffered` (no sync), `rvisor fsync thread`, `rvisor fsync leader`, Valkey. Both committers carry the `DictPut` change of `00f8b00`, so the columns differ only in the committer. tmpfs makes `fdatasync` nearly free, so the tmpfs rows measure the CPU and thread hand-off cost of each committer, not disk latency.
+
+### tmpfs, 3 trials, min-max
+
+| row | buffered /s | thread /s | leader /s | Valkey /s | thread p50 us | leader p50 us | leader/thread (same trial) | throughput; p50 |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| CounterAdd 1c P=1 | 7,168-35,189 | 9,739-27,589 | 13,314-31,224 | 14,644-29,666 | 32.5-35.2 | 23.0-23.9 | 0.87x-1.45x | overlap; p50 leader lower, disjoint |
+| CounterAdd 1c P=16 | 305,273-382,899 | 242,484-359,725 | 205,453-477,826 | 136,318-263,621 | 36.3-39.1 | 26.7-27.7 | 0.85x-1.54x | overlap; p50 leader lower, disjoint |
+| DictPut 1c P=1 | 24,738-35,856 | 9,209-16,878 | 26,136-39,928 | 16,777-28,320 | 34.6-36.0 | 22.2-23.4 | 1.83x-3.17x | leader ahead, disjoint; p50 leader lower, disjoint |
+| DictPut 1c B=64 | 781,474-1,161,507 | 403,186-1,096,755 | 553,401-1,192,279 | 351,437-1,016,970 | 49.8-65.9 | 41.2-42.6 | 1.09x-1.82x | overlap; p50 leader lower, disjoint |
+| Lock 1c | 6,204-11,708 | 1,595-9,948 | 9,744-12,172 | 2,943-6,850 | 84.1-102.2 | 64.9-69.8 | 0.98x-7.63x | overlap; p50 leader lower, disjoint |
+| CounterAdd 16c P=1 | 51,228-114,201 | 22,403-31,528 | 26,982-33,189 | 20,148-23,540 | 304.4-597.4 | 216.1-289.4 | 1.02x-1.21x | overlap; p50 leader lower, disjoint |
+| CounterAdd 16c P=16 | 688,697-1,009,686 | 249,022-392,831 | 253,416-490,157 | 80,000-293,299 | 346.5-532.5 | 221.9-350.5 | 1.02x-1.48x | overlap; p50 overlap |
+| DictPut 16c P=1 | 32,372-83,647 | 13,547-35,830 | 24,293-38,266 | 29,415-34,212 | 261.0-643.0 | 220.8-334.5 | 1.07x-2.40x | overlap; p50 overlap |
+| DictPut 16c B=64 | 1,023,082-1,130,326 | 418,809-546,174 | 645,222-706,738 | 620,334-1,115,558 | 1059.9-1207.0 | 645.5-1006.6 | 1.25x-1.69x | leader ahead, disjoint; p50 leader lower, disjoint |
+| Lock 16c | 21,161-27,585 | 7,834-10,258 | 16,237-20,816 | 8,853-11,293 | 742.3-1050.3 | 439.9-559.7 | 2.03x-2.07x | leader ahead, disjoint; p50 leader lower, disjoint |
+
+### WSL2 disk (ext4 on the virtual disk), 3 trials, min-max
+
+| row | buffered /s | thread /s | leader /s | Valkey /s | thread p50 us | leader p50 us | leader/thread (same trial) | throughput; p50 |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| CounterAdd 1c P=1 | 25,043-37,537 | 142-349 | 116-278 | 84-259 | 1906.8-6424.9 | 2616.0-4660.6 | 0.33x-1.96x | overlap; p50 overlap |
+| CounterAdd 1c P=16 | 271,980-541,936 | 1,536-2,943 | 1,992-3,564 | 294-3,603 | 4293.2-6461.9 | 3429.6-6216.2 | 1.01x-1.30x | overlap; p50 overlap |
+| DictPut 1c P=1 | 20,449-34,090 | 100-161 | 76-157 | 86-166 | 5304.0-7714.8 | 4402.9-6207.8 | 0.47x-1.32x | overlap; p50 overlap |
+| DictPut 1c B=64 | 468,740-1,281,428 | 10,295-17,848 | 6,948-21,101 | 6,793-14,660 | 2580.3-5323.8 | 2178.5-6640.1 | 0.53x-1.35x | overlap; p50 overlap |
+| Lock 1c | 1,689-12,323 | 30-131 | 82-131 | 31-143 | 6426.0-12092.9 | 6297.7-8320.8 | 0.82x-2.73x | overlap; p50 overlap |
+| CounterAdd 16c P=1 | 65,103-92,583 | 718-4,812 | 922-3,971 | 510-3,714 | 2586.7-6928.9 | 3023.5-10001.0 | 0.83x-1.28x | overlap; p50 overlap |
+| CounterAdd 16c P=16 | 511,312-829,599 | 4,320-33,569 | 25,736-33,385 | 34,448-39,482 | 5333.4-7580.6 | 4640.0-8228.4 | 0.91x-5.96x | overlap; p50 overlap |
+| DictPut 16c P=1 | 49,416-82,143 | 579-2,033 | 1,488-2,802 | 1,888-4,056 | 3688.9-8453.9 | 4775.4-7898.3 | 0.94x-2.57x | overlap; p50 overlap |
+| DictPut 16c B=64 | 505,515-1,143,995 | 62,263-116,262 | 23,464-116,837 | 54,215-98,273 | 6964.0-11951.0 | 8013.8-12016.9 | 0.38x-1.50x | overlap; p50 overlap |
+| Lock 16c | 4,019-38,441 | 190-1,352 | 266-951 | 143-999 | 10393.9-21091.0 | 15634.6-32608.3 | 0.57x-1.40x | overlap; p50 overlap |
+
+### What was decided
+
+- **tmpfs (hand-off cost):** leader/follower has the lower p50 with disjoint spreads on 8 of 10 rows (1-client rows: 22-24 vs 33-36 us for CounterAdd and DictPut P=1, 65-70 vs 84-102 us for Lock); on `CounterAdd 16c P=16` and `DictPut 16c P=1` the p50 spreads overlap. Throughput spreads are disjoint in its favour on `DictPut 1c P=1` (1.83-3.17x), `DictPut 16c B=64` (1.25-1.69x) and `Lock 16c` (2.03-2.07x) and overlap on the other rows; the throughput mean is dominated by load-induced tails on this host. No row has the thread committer ahead outside the spread. This supports dropping the thread committer, as `2b42313` did.
+- **WSL2 disk:** a synced op cost 1.9-7.7 ms at p50 on the 1-client P=1 rows during this run (one `fdatasync` each, slowed by the shared disk), and every row overlaps on both throughput and p50. Nothing is decided on this disk, in either direction.
+- **Not measured here:** a real NVMe disk, where `fdatasync` is 50-150 us and the hand-off saved on tmpfs is a visible share of an op. The 1-client gap to Valkey found in "Rented NVMe run" (`COMPARATOR_BENCHMARKS.md`) needs that machine to re-measure.
+- The leader/follower code at `00f8b00` predates two fixes on the branch (`085ec9b`: count writers, not enqueue calls, when deciding to wait for company; `96cbfbf`: read the thread id before taking the lock). By reading the code neither should move these rows (each `bench_5` client touches one object per burst, so enqueue calls and writers count the same); that is not measured, and the numbers above are for `00f8b00`, not the branch head.
+
+### Raw output (`00f8b00`, six trials back to back, rows only)
+
+```text
+--- tmpfs trial 1 (start 2026-11-29T20:21:36Z)
+--- [5] 1 client(s) ---
+  CounterAdd 1c P=1   rvisor WAL buffered                           7168 ops/s     op p50=   24.2us  p99=  5716.8us
+  CounterAdd 1c P=1   rvisor fsync thread                           9739 ops/s     op p50=   35.2us  p99=  1494.0us
+  CounterAdd 1c P=1   rvisor fsync leader                          13314 ops/s     op p50=   23.9us  p99=  1724.0us
+  INCRBY     1c P=1   valkey appendfsync=always                    14644 ops/s     op p50=   24.8us  p99=  1110.5us
+  CounterAdd 1c P=16  rvisor WAL buffered                         382899 ops/s     wave p50=   25.8us  p99=   112.6us
+  CounterAdd 1c P=16  rvisor fsync thread                         242484 ops/s     wave p50=   36.3us  p99=   819.4us
+  CounterAdd 1c P=16  rvisor fsync leader                         205453 ops/s     wave p50=   26.7us  p99=  1444.7us
+  INCRBY     1c P=16  valkey appendfsync=always                   136318 ops/s     wave p50=   40.4us  p99=   652.3us
+  DictPut    1c P=1   rvisor WAL buffered                          24738 ops/s     op p50=   23.0us  p99=    90.0us
+  DictPut    1c P=1   rvisor fsync thread                          16878 ops/s     op p50=   35.0us  p99=   229.4us
+  DictPut    1c P=1   rvisor fsync leader                          39928 ops/s     op p50=   22.4us  p99=    66.7us
+  SET        1c P=1   valkey appendfsync=always                    16777 ops/s     op p50=   25.5us  p99=   625.3us
+  DictPut    1c B=64  rvisor WAL buffered                        1161141 keys/s    batch p50=   39.0us  p99=   352.3us
+  DictPut    1c B=64  rvisor fsync thread                         497076 keys/s    batch p50=   53.9us  p99=  2822.9us
+  DictPut    1c B=64  rvisor fsync leader                         553401 keys/s    batch p50=   41.2us  p99=  1373.8us
+  MSET       1c B=64  valkey appendfsync=always                   351437 keys/s    batch p50=   52.1us  p99=  3546.4us
+  Lock       1c       rvisor WAL buffered                           6478 cyc/s     cycle p50=   74.9us  p99=  3985.2us
+  Lock       1c       rvisor fsync thread                           4276 cyc/s     cycle p50=   92.7us  p99=  3300.3us
+  Lock       1c       rvisor fsync leader                          11242 cyc/s     cycle p50=   64.9us  p99=   175.7us
+  Lock       1c       valkey appendfsync=always                     6850 cyc/s     cycle p50=   80.1us  p99=  3058.5us
+--- [5] 16 client(s) ---
+  CounterAdd 16c P=1   rvisor WAL buffered                         51228 ops/s     op p50=  123.6us  p99=  4012.4us
+  CounterAdd 16c P=1   rvisor fsync thread                         22403 ops/s     op p50=  597.4us  p99=  2648.1us
+  CounterAdd 16c P=1   rvisor fsync leader                         26982 ops/s     op p50=  216.1us  p99=  7527.7us
+  INCRBY     16c P=1   valkey appendfsync=always                   23540 ops/s     op p50=  248.8us  p99=  7343.1us
+  CounterAdd 16c P=16  rvisor WAL buffered                        688697 ops/s     wave p50=  101.5us  p99=  3281.5us
+  CounterAdd 16c P=16  rvisor fsync thread                        249022 ops/s     wave p50=  532.5us  p99=  7253.6us
+  CounterAdd 16c P=16  rvisor fsync leader                        253416 ops/s     wave p50=  282.3us  p99= 12889.3us
+  INCRBY     16c P=16  valkey appendfsync=always                   80000 ops/s     wave p50=  567.8us  p99= 21822.6us
+  DictPut    16c P=1   rvisor WAL buffered                         32372 ops/s     op p50=  147.6us  p99=  7267.4us
+  DictPut    16c P=1   rvisor fsync thread                         13547 ops/s     op p50=  643.0us  p99=  9248.1us
+  DictPut    16c P=1   rvisor fsync leader                         32546 ops/s     op p50=  259.5us  p99=  5310.8us
+  SET        16c P=1   valkey appendfsync=always                   32444 ops/s     op p50=  430.3us  p99=  2143.4us
+  DictPut    16c B=64  rvisor WAL buffered                       1023082 keys/s    batch p50=  315.9us  p99=  6925.6us
+  DictPut    16c B=64  rvisor fsync thread                        418809 keys/s    batch p50= 1115.1us  p99= 20815.1us
+  DictPut    16c B=64  rvisor fsync leader                        706738 keys/s    batch p50=  645.5us  p99= 13545.2us
+  MSET       16c B=64  valkey appendfsync=always                 1115558 keys/s    batch p50=  766.1us  p99=  3586.2us
+  Lock       16c       rvisor WAL buffered                         25273 cyc/s     cycle p50=  205.8us  p99=  3912.0us
+  Lock       16c       rvisor fsync thread                          7834 cyc/s     cycle p50= 1034.7us  p99= 13115.0us
+  Lock       16c       rvisor fsync leader                         16237 cyc/s     cycle p50=  559.7us  p99=  6179.5us
+  Lock       16c       valkey appendfsync=always                   11293 cyc/s     cycle p50= 1294.2us  p99=  4975.2us
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 9.81s
+--- tmpfs trial 2 (start 2026-11-29T20:21:46Z)
+--- [5] 1 client(s) ---
+  CounterAdd 1c P=1   rvisor WAL buffered                          35189 ops/s     op p50=   22.0us  p99=   126.1us
+  CounterAdd 1c P=1   rvisor fsync thread                          21529 ops/s     op p50=   32.5us  p99=   131.6us
+  CounterAdd 1c P=1   rvisor fsync leader                          31224 ops/s     op p50=   23.0us  p99=    81.1us
+  INCRBY     1c P=1   valkey appendfsync=always                    29666 ops/s     op p50=   24.5us  p99=   203.8us
+  CounterAdd 1c P=16  rvisor WAL buffered                         314232 ops/s     wave p50=   26.8us  p99=   677.6us
+  CounterAdd 1c P=16  rvisor fsync thread                         359725 ops/s     wave p50=   39.1us  p99=   152.3us
+  CounterAdd 1c P=16  rvisor fsync leader                         367421 ops/s     wave p50=   27.0us  p99=   145.1us
+  INCRBY     1c P=16  valkey appendfsync=always                   263621 ops/s     wave p50=   39.5us  p99=   163.7us
+  DictPut    1c P=1   rvisor WAL buffered                          26294 ops/s     op p50=   23.2us  p99=   109.6us
+  DictPut    1c P=1   rvisor fsync thread                           9209 ops/s     op p50=   34.6us  p99=  2401.2us
+  DictPut    1c P=1   rvisor fsync leader                          29151 ops/s     op p50=   22.2us  p99=    72.7us
+  SET        1c P=1   valkey appendfsync=always                    28320 ops/s     op p50=   24.5us  p99=   119.1us
+  DictPut    1c B=64  rvisor WAL buffered                         781474 keys/s    batch p50=   40.1us  p99=  1339.3us
+  DictPut    1c B=64  rvisor fsync thread                        1096755 keys/s    batch p50=   49.8us  p99=   163.7us
+  DictPut    1c B=64  rvisor fsync leader                        1192279 keys/s    batch p50=   41.3us  p99=   260.7us
+  MSET       1c B=64  valkey appendfsync=always                  1016970 keys/s    batch p50=   47.6us  p99=   307.8us
+  Lock       1c       rvisor WAL buffered                          11708 cyc/s     cycle p50=   64.3us  p99=   253.5us
+  Lock       1c       rvisor fsync thread                           9948 cyc/s     cycle p50=   84.1us  p99=   266.9us
+  Lock       1c       rvisor fsync leader                           9744 cyc/s     cycle p50=   69.8us  p99=   229.7us
+  Lock       1c       valkey appendfsync=always                     4649 cyc/s     cycle p50=   86.3us  p99=  3769.0us
+--- [5] 16 client(s) ---
+  CounterAdd 16c P=1   rvisor WAL buffered                        114201 ops/s     op p50=   64.7us  p99=  1783.2us
+  CounterAdd 16c P=1   rvisor fsync thread                         31528 ops/s     op p50=  304.4us  p99=  4759.8us
+  CounterAdd 16c P=1   rvisor fsync leader                         32290 ops/s     op p50=  289.4us  p99=  4371.6us
+  INCRBY     16c P=1   valkey appendfsync=always                   20794 ops/s     op p50=  297.6us  p99=  7763.4us
+  CounterAdd 16c P=16  rvisor WAL buffered                        849506 ops/s     wave p50=   89.9us  p99=  3604.1us
+  CounterAdd 16c P=16  rvisor fsync thread                        250486 ops/s     wave p50=  504.0us  p99=  7988.3us
+  CounterAdd 16c P=16  rvisor fsync leader                        370615 ops/s     wave p50=  350.5us  p99=  5050.3us
+  INCRBY     16c P=16  valkey appendfsync=always                  282970 ops/s     wave p50=  568.1us  p99=  6176.2us
+  DictPut    16c P=1   rvisor WAL buffered                         58710 ops/s     op p50=   96.2us  p99=  3276.9us
+  DictPut    16c P=1   rvisor fsync thread                         20951 ops/s     op p50=  398.4us  p99=  5758.7us
+  DictPut    16c P=1   rvisor fsync leader                         24293 ops/s     op p50=  334.5us  p99=  6004.5us
+  SET        16c P=1   valkey appendfsync=always                   29415 ops/s     op p50=  399.7us  p99=  6336.2us
+  DictPut    16c B=64  rvisor WAL buffered                       1130326 keys/s    batch p50=  219.8us  p99=  7804.2us
+  DictPut    16c B=64  rvisor fsync thread                        546174 keys/s    batch p50= 1207.0us  p99= 10925.0us
+  DictPut    16c B=64  rvisor fsync leader                        683942 keys/s    batch p50=  824.0us  p99=  9953.8us
+  MSET       16c B=64  valkey appendfsync=always                  620334 keys/s    batch p50=  854.0us  p99= 10872.4us
+  Lock       16c       rvisor WAL buffered                         27585 cyc/s     cycle p50=  197.6us  p99=  5549.8us
+  Lock       16c       rvisor fsync thread                          8438 cyc/s     cycle p50= 1050.3us  p99= 10896.3us
+  Lock       16c       rvisor fsync leader                         17139 cyc/s     cycle p50=  446.4us  p99=  7486.4us
+  Lock       16c       valkey appendfsync=always                    8853 cyc/s     cycle p50= 1306.0us  p99=  8060.4us
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 7.25s
+--- tmpfs trial 3 (start 2026-11-29T20:21:54Z)
+--- [5] 1 client(s) ---
+  CounterAdd 1c P=1   rvisor WAL buffered                          34353 ops/s     op p50=   23.1us  p99=   110.7us
+  CounterAdd 1c P=1   rvisor fsync thread                          27589 ops/s     op p50=   33.0us  p99=    80.7us
+  CounterAdd 1c P=1   rvisor fsync leader                          23987 ops/s     op p50=   23.1us  p99=    75.0us
+  INCRBY     1c P=1   valkey appendfsync=always                    15994 ops/s     op p50=   26.2us  p99=   236.3us
+  CounterAdd 1c P=16  rvisor WAL buffered                         305273 ops/s     wave p50=   29.6us  p99=   140.4us
+  CounterAdd 1c P=16  rvisor fsync thread                         310352 ops/s     wave p50=   36.8us  p99=   113.1us
+  CounterAdd 1c P=16  rvisor fsync leader                         477826 ops/s     wave p50=   27.7us  p99=   111.2us
+  INCRBY     1c P=16  valkey appendfsync=always                   164807 ops/s     wave p50=   43.1us  p99=  1721.9us
+  DictPut    1c P=1   rvisor WAL buffered                          35856 ops/s     op p50=   22.9us  p99=    86.8us
+  DictPut    1c P=1   rvisor fsync thread                          14280 ops/s     op p50=   36.0us  p99=   781.4us
+  DictPut    1c P=1   rvisor fsync leader                          26136 ops/s     op p50=   23.4us  p99=    87.5us
+  SET        1c P=1   valkey appendfsync=always                    21749 ops/s     op p50=   25.9us  p99=   100.2us
+  DictPut    1c B=64  rvisor WAL buffered                        1161507 keys/s    batch p50=   45.1us  p99=   222.1us
+  DictPut    1c B=64  rvisor fsync thread                         403186 keys/s    batch p50=   65.9us  p99=  4897.4us
+  DictPut    1c B=64  rvisor fsync leader                         734067 keys/s    batch p50=   42.6us  p99=   541.6us
+  MSET       1c B=64  valkey appendfsync=always                   701959 keys/s    batch p50=   48.7us  p99=   891.6us
+  Lock       1c       rvisor WAL buffered                           6204 cyc/s     cycle p50=   70.9us  p99=  2733.2us
+  Lock       1c       rvisor fsync thread                           1595 cyc/s     cycle p50=  102.2us  p99= 11943.6us
+  Lock       1c       rvisor fsync leader                          12172 cyc/s     cycle p50=   66.8us  p99=   186.0us
+  Lock       1c       valkey appendfsync=always                     2943 cyc/s     cycle p50=   84.9us  p99=  6153.2us
+--- [5] 16 client(s) ---
+  CounterAdd 16c P=1   rvisor WAL buffered                         56046 ops/s     op p50=   75.4us  p99=  3607.1us
+  CounterAdd 16c P=1   rvisor fsync thread                         27394 ops/s     op p50=  398.0us  p99=  4958.5us
+  CounterAdd 16c P=1   rvisor fsync leader                         33189 ops/s     op p50=  238.3us  p99=  6201.4us
+  INCRBY     16c P=1   valkey appendfsync=always                   20148 ops/s     op p50=  354.8us  p99=  9004.2us
+  CounterAdd 16c P=16  rvisor WAL buffered                       1009686 ops/s     wave p50=   99.1us  p99=  2407.5us
+  CounterAdd 16c P=16  rvisor fsync thread                        392831 ops/s     wave p50=  346.5us  p99=  5644.1us
+  CounterAdd 16c P=16  rvisor fsync leader                        490157 ops/s     wave p50=  221.9us  p99=  5957.5us
+  INCRBY     16c P=16  valkey appendfsync=always                  293299 ops/s     wave p50=  532.6us  p99=  6526.6us
+  DictPut    16c P=1   rvisor WAL buffered                         83647 ops/s     op p50=   85.4us  p99=  3574.8us
+  DictPut    16c P=1   rvisor fsync thread                         35830 ops/s     op p50=  261.0us  p99=  4433.2us
+  DictPut    16c P=1   rvisor fsync leader                         38266 ops/s     op p50=  220.8us  p99=  4479.3us
+  SET        16c P=1   valkey appendfsync=always                   34212 ops/s     op p50=  423.2us  p99=  1299.6us
+  DictPut    16c B=64  rvisor WAL buffered                       1067233 keys/s    batch p50=  304.9us  p99=  6936.3us
+  DictPut    16c B=64  rvisor fsync thread                        511672 keys/s    batch p50= 1059.9us  p99= 14189.4us
+  DictPut    16c B=64  rvisor fsync leader                        645222 keys/s    batch p50= 1006.6us  p99= 10746.6us
+  MSET       16c B=64  valkey appendfsync=always                  832625 keys/s    batch p50=  832.0us  p99=  7753.4us
+  Lock       16c       rvisor WAL buffered                         21161 cyc/s     cycle p50=  194.5us  p99=  6912.7us
+  Lock       16c       rvisor fsync thread                         10258 cyc/s     cycle p50=  742.3us  p99=  9502.8us
+  Lock       16c       rvisor fsync leader                         20816 cyc/s     cycle p50=  439.9us  p99=  5101.5us
+  Lock       16c       valkey appendfsync=always                   10077 cyc/s     cycle p50= 1346.2us  p99=  6500.0us
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 7.73s
+--- disk trial 1 (start 2026-11-29T20:22:02Z)
+--- [5] 1 client(s) ---
+  CounterAdd 1c P=1   rvisor WAL buffered                          25043 ops/s     op p50=   23.6us  p99=   222.7us
+  CounterAdd 1c P=1   rvisor fsync thread                            193 ops/s     op p50= 3968.8us  p99= 19312.2us
+  CounterAdd 1c P=1   rvisor fsync leader                            187 ops/s     op p50= 4024.9us  p99= 21595.2us
+  INCRBY     1c P=1   valkey appendfsync=always                       84 ops/s     op p50= 6164.0us  p99= 63754.6us
+  CounterAdd 1c P=16  rvisor WAL buffered                         479130 ops/s     wave p50=   27.0us  p99=    99.2us
+  CounterAdd 1c P=16  rvisor fsync thread                           2428 ops/s     wave p50= 6461.9us  p99= 13914.0us
+  CounterAdd 1c P=16  rvisor fsync leader                           2452 ops/s     wave p50= 5879.3us  p99= 23188.0us
+  INCRBY     1c P=16  valkey appendfsync=always                      294 ops/s     wave p50= 8170.1us  p99=716144.5us
+  DictPut    1c P=1   rvisor WAL buffered                          20449 ops/s     op p50=   27.3us  p99=   338.8us
+  DictPut    1c P=1   rvisor fsync thread                            100 ops/s     op p50= 7714.8us  p99= 60624.6us
+  DictPut    1c P=1   rvisor fsync leader                            132 ops/s     op p50= 4402.9us  p99= 51113.1us
+  SET        1c P=1   valkey appendfsync=always                      166 ops/s     op p50= 4027.8us  p99= 39847.8us
+  DictPut    1c B=64  rvisor WAL buffered                         468740 keys/s    batch p50=   44.8us  p99=  3073.9us
+  DictPut    1c B=64  rvisor fsync thread                          13153 keys/s    batch p50= 4012.3us  p99= 15305.8us
+  DictPut    1c B=64  rvisor fsync leader                           6948 keys/s    batch p50= 6640.1us  p99= 47925.5us
+  MSET       1c B=64  valkey appendfsync=always                     6793 keys/s    batch p50= 7045.5us  p99= 51690.8us
+  Lock       1c       rvisor WAL buffered                           1689 cyc/s     cycle p50=  127.6us  p99=  7864.4us
+  Lock       1c       rvisor fsync thread                             30 cyc/s     cycle p50=12092.9us  p99=184339.3us
+  Lock       1c       rvisor fsync leader                             82 cyc/s     cycle p50= 8131.4us  p99= 79310.6us
+  Lock       1c       valkey appendfsync=always                       86 cyc/s     cycle p50= 8674.2us  p99= 39377.3us
+--- [5] 16 client(s) ---
+  CounterAdd 16c P=1   rvisor WAL buffered                         73165 ops/s     op p50=   72.8us  p99=  3181.6us
+  CounterAdd 16c P=1   rvisor fsync thread                          1724 ops/s     op p50= 5539.0us  p99= 53914.5us
+  CounterAdd 16c P=1   rvisor fsync leader                          1986 ops/s     op p50= 5991.5us  p99= 28415.0us
+  INCRBY     16c P=1   valkey appendfsync=always                    2116 ops/s     op p50= 4841.1us  p99= 39270.6us
+  CounterAdd 16c P=16  rvisor WAL buffered                        540236 ops/s     wave p50=   80.5us  p99=  5351.0us
+  CounterAdd 16c P=16  rvisor fsync thread                         33392 ops/s     wave p50= 5333.4us  p99= 55793.3us
+  CounterAdd 16c P=16  rvisor fsync leader                         30325 ops/s     wave p50= 7529.6us  p99= 25024.8us
+  INCRBY     16c P=16  valkey appendfsync=always                   39482 ops/s     wave p50= 4763.2us  p99= 33533.2us
+  DictPut    16c P=1   rvisor WAL buffered                         57383 ops/s     op p50=  136.4us  p99=  3168.8us
+  DictPut    16c P=1   rvisor fsync thread                           579 ops/s     op p50= 8453.9us  p99=436597.4us
+  DictPut    16c P=1   rvisor fsync leader                          1488 ops/s     op p50= 7898.3us  p99= 48537.1us
+  SET        16c P=1   valkey appendfsync=always                    1941 ops/s     op p50= 6876.5us  p99= 35470.7us
+  DictPut    16c B=64  rvisor WAL buffered                        999300 keys/s    batch p50=  333.2us  p99=  7736.7us
+  DictPut    16c B=64  rvisor fsync thread                         77869 keys/s    batch p50= 9584.3us  p99= 56204.0us
+  DictPut    16c B=64  rvisor fsync leader                        116837 keys/s    batch p50= 8013.8us  p99= 18217.7us
+  MSET       16c B=64  valkey appendfsync=always                   98273 keys/s    batch p50= 8063.7us  p99= 65963.2us
+  Lock       16c       rvisor WAL buffered                         38441 cyc/s     cycle p50=  173.6us  p99=  4077.9us
+  Lock       16c       rvisor fsync thread                          1352 cyc/s     cycle p50=10393.9us  p99= 29340.1us
+  Lock       16c       rvisor fsync leader                           951 cyc/s     cycle p50=15634.6us  p99= 44215.5us
+  Lock       16c       valkey appendfsync=always                     999 cyc/s     cycle p50=14747.2us  p99= 45329.6us
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 230.41s
+--- disk trial 2 (start 2026-11-29T20:25:52Z)
+--- [5] 1 client(s) ---
+  CounterAdd 1c P=1   rvisor WAL buffered                          34564 ops/s     op p50=   23.5us  p99=    67.5us
+  CounterAdd 1c P=1   rvisor fsync thread                            349 ops/s     op p50= 1906.8us  p99= 11173.1us
+  CounterAdd 1c P=1   rvisor fsync leader                            116 ops/s     op p50= 4660.6us  p99= 38626.7us
+  INCRBY     1c P=1   valkey appendfsync=always                      145 ops/s     op p50= 4989.6us  p99= 40462.1us
+  CounterAdd 1c P=16  rvisor WAL buffered                         271980 ops/s     wave p50=   29.6us  p99=    89.2us
+  CounterAdd 1c P=16  rvisor fsync thread                           1536 ops/s     wave p50= 5093.1us  p99= 84483.1us
+  CounterAdd 1c P=16  rvisor fsync leader                           1992 ops/s     wave p50= 6216.2us  p99= 35810.3us
+  INCRBY     1c P=16  valkey appendfsync=always                     2384 ops/s     wave p50= 4014.0us  p99= 21898.8us
+  DictPut    1c P=1   rvisor WAL buffered                          30614 ops/s     op p50=   23.2us  p99=   141.7us
+  DictPut    1c P=1   rvisor fsync thread                            123 ops/s     op p50= 6599.3us  p99= 39049.8us
+  DictPut    1c P=1   rvisor fsync leader                            157 ops/s     op p50= 5300.4us  p99= 25655.5us
+  SET        1c P=1   valkey appendfsync=always                       86 ops/s     op p50= 4915.9us  p99= 44855.5us
+  DictPut    1c B=64  rvisor WAL buffered                        1281428 keys/s    batch p50=   43.3us  p99=   112.1us
+  DictPut    1c B=64  rvisor fsync thread                          10295 keys/s    batch p50= 5323.8us  p99= 25997.0us
+  DictPut    1c B=64  rvisor fsync leader                          13940 keys/s    batch p50= 3751.6us  p99= 12973.0us
+  MSET       1c B=64  valkey appendfsync=always                    13442 keys/s    batch p50= 3829.0us  p99= 12531.4us
+  Lock       1c       rvisor WAL buffered                          10958 cyc/s     cycle p50=   74.2us  p99=   250.7us
+  Lock       1c       rvisor fsync thread                            131 cyc/s     cycle p50= 6426.0us  p99= 18208.7us
+  Lock       1c       rvisor fsync leader                            131 cyc/s     cycle p50= 6297.7us  p99= 19585.6us
+  Lock       1c       valkey appendfsync=always                      143 cyc/s     cycle p50= 5774.8us  p99= 18194.3us
+--- [5] 16 client(s) ---
+  CounterAdd 16c P=1   rvisor WAL buffered                         92583 ops/s     op p50=  117.2us  p99=   798.1us
+  CounterAdd 16c P=1   rvisor fsync thread                          4812 ops/s     op p50= 2586.7us  p99=  9251.7us
+  CounterAdd 16c P=1   rvisor fsync leader                          3971 ops/s     op p50= 3023.5us  p99=  9460.4us
+  INCRBY     16c P=1   valkey appendfsync=always                    3714 ops/s     op p50= 2905.8us  p99= 16090.2us
+  CounterAdd 16c P=16  rvisor WAL buffered                        829599 ops/s     wave p50=  181.7us  p99=  1061.9us
+  CounterAdd 16c P=16  rvisor fsync thread                         33569 ops/s     wave p50= 5948.6us  p99= 23655.6us
+  CounterAdd 16c P=16  rvisor fsync leader                         33385 ops/s     wave p50= 4640.0us  p99= 22037.7us
+  INCRBY     16c P=16  valkey appendfsync=always                   34448 ops/s     wave p50= 5767.6us  p99= 28342.3us
+  DictPut    16c P=1   rvisor WAL buffered                         82143 ops/s     op p50=  108.9us  p99=  1018.1us
+  DictPut    16c P=1   rvisor fsync thread                          2031 ops/s     op p50= 3688.9us  p99= 17984.3us
+  DictPut    16c P=1   rvisor fsync leader                          2802 ops/s     op p50= 4775.4us  p99= 17761.1us
+  SET        16c P=1   valkey appendfsync=always                    4056 ops/s     op p50= 3167.6us  p99= 11790.0us
+  DictPut    16c B=64  rvisor WAL buffered                       1143995 keys/s    batch p50=  524.0us  p99=  4117.0us
+  DictPut    16c B=64  rvisor fsync thread                        116262 keys/s    batch p50= 6964.0us  p99= 28460.5us
+  DictPut    16c B=64  rvisor fsync leader                         94432 keys/s    batch p50= 9376.5us  p99= 34808.5us
+  MSET       16c B=64  valkey appendfsync=always                   97763 keys/s    batch p50= 7863.3us  p99= 48533.6us
+  Lock       16c       rvisor WAL buffered                         20855 cyc/s     cycle p50=  278.7us  p99=  8911.7us
+  Lock       16c       rvisor fsync thread                           578 cyc/s     cycle p50=21091.0us  p99=207856.4us
+  Lock       16c       rvisor fsync leader                           330 cyc/s     cycle p50=32608.3us  p99=290056.6us
+  Lock       16c       valkey appendfsync=always                     808 cyc/s     cycle p50=16889.5us  p99= 51874.6us
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 168.85s
+--- disk trial 3 (start 2026-11-29T20:28:41Z)
+--- [5] 1 client(s) ---
+  CounterAdd 1c P=1   rvisor WAL buffered                          37537 ops/s     op p50=   21.5us  p99=   108.2us
+  CounterAdd 1c P=1   rvisor fsync thread                            142 ops/s     op p50= 6424.9us  p99= 27020.0us
+  CounterAdd 1c P=1   rvisor fsync leader                            278 ops/s     op p50= 2616.0us  p99= 12907.9us
+  INCRBY     1c P=1   valkey appendfsync=always                      259 ops/s     op p50= 3476.8us  p99= 12924.8us
+  CounterAdd 1c P=16  rvisor WAL buffered                         541936 ops/s     wave p50=   26.6us  p99=   127.7us
+  CounterAdd 1c P=16  rvisor fsync thread                           2943 ops/s     wave p50= 4293.2us  p99= 20284.6us
+  CounterAdd 1c P=16  rvisor fsync leader                           3564 ops/s     wave p50= 3429.6us  p99= 23301.1us
+  INCRBY     1c P=16  valkey appendfsync=always                     3603 ops/s     wave p50= 3602.7us  p99= 12010.9us
+  DictPut    1c P=1   rvisor WAL buffered                          34090 ops/s     op p50=   23.6us  p99=    92.9us
+  DictPut    1c P=1   rvisor fsync thread                            161 ops/s     op p50= 5304.0us  p99= 24100.8us
+  DictPut    1c P=1   rvisor fsync leader                             76 ops/s     op p50= 6207.8us  p99= 88295.2us
+  SET        1c P=1   valkey appendfsync=always                      154 ops/s     op p50= 5035.8us  p99= 22876.9us
+  DictPut    1c B=64  rvisor WAL buffered                        1131093 keys/s    batch p50=   47.6us  p99=    99.7us
+  DictPut    1c B=64  rvisor fsync thread                          17848 keys/s    batch p50= 2580.3us  p99= 16066.8us
+  DictPut    1c B=64  rvisor fsync leader                          21101 keys/s    batch p50= 2178.5us  p99=  8983.0us
+  MSET       1c B=64  valkey appendfsync=always                    14660 keys/s    batch p50= 3596.8us  p99= 14292.4us
+  Lock       1c       rvisor WAL buffered                          12323 cyc/s     cycle p50=   70.7us  p99=   173.3us
+  Lock       1c       rvisor fsync thread                            116 cyc/s     cycle p50= 6847.9us  p99= 23309.4us
+  Lock       1c       rvisor fsync leader                             95 cyc/s     cycle p50= 8320.8us  p99= 56379.7us
+  Lock       1c       valkey appendfsync=always                       31 cyc/s     cycle p50= 9334.0us  p99=400783.8us
+--- [5] 16 client(s) ---
+  CounterAdd 16c P=1   rvisor WAL buffered                         65103 ops/s     op p50=  109.1us  p99=  2456.1us
+  CounterAdd 16c P=1   rvisor fsync thread                           718 ops/s     op p50= 6928.9us  p99=243211.8us
+  CounterAdd 16c P=1   rvisor fsync leader                           922 ops/s     op p50=10001.0us  p99=139780.0us
+  INCRBY     16c P=1   valkey appendfsync=always                     510 ops/s     op p50= 7134.7us  p99=565008.5us
+  CounterAdd 16c P=16  rvisor WAL buffered                        511312 ops/s     wave p50=  135.4us  p99=  6496.2us
+  CounterAdd 16c P=16  rvisor fsync thread                          4320 ops/s     wave p50= 7580.6us  p99=1026736.8us
+  CounterAdd 16c P=16  rvisor fsync leader                         25736 ops/s     wave p50= 8228.4us  p99= 35245.5us
+  INCRBY     16c P=16  valkey appendfsync=always                   35007 ops/s     wave p50= 6353.6us  p99= 20665.6us
+  DictPut    16c P=1   rvisor WAL buffered                         49416 ops/s     op p50=  158.0us  p99=  4463.9us
+  DictPut    16c P=1   rvisor fsync thread                          2033 ops/s     op p50= 7241.6us  p99= 23861.4us
+  DictPut    16c P=1   rvisor fsync leader                          1914 ops/s     op p50= 7130.8us  p99= 25580.4us
+  SET        16c P=1   valkey appendfsync=always                    1888 ops/s     op p50= 6206.7us  p99= 49259.6us
+  DictPut    16c B=64  rvisor WAL buffered                        505515 keys/s    batch p50=  628.0us  p99= 12909.3us
+  DictPut    16c B=64  rvisor fsync thread                         62263 keys/s    batch p50=11951.0us  p99= 73785.9us
+  DictPut    16c B=64  rvisor fsync leader                         23464 keys/s    batch p50=12016.9us  p99=391528.8us
+  MSET       16c B=64  valkey appendfsync=always                   54215 keys/s    batch p50= 8288.4us  p99=190000.0us
+  Lock       16c       rvisor WAL buffered                          4019 cyc/s     cycle p50=  235.1us  p99=156247.1us
+  Lock       16c       rvisor fsync thread                           190 cyc/s     cycle p50=16371.4us  p99=1347964.0us
+  Lock       16c       rvisor fsync leader                           266 cyc/s     cycle p50=23351.0us  p99=340828.3us
+  Lock       16c       valkey appendfsync=always                     143 cyc/s     cycle p50=34464.9us  p99=2676831.5us
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 257.75s
+```
