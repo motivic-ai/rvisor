@@ -4,6 +4,8 @@
 //! external bucket range cache, live-migration peer relay, and shared-volume call relay.
 
 pub mod cache;
+pub mod client;
+pub mod daemon;
 pub mod error;
 pub mod external;
 pub mod peer;
@@ -17,6 +19,8 @@ pub use cache::{
     CacheConfig, CacheStats, LazyVerifyFailureHook, PagerBlobStore, PagerCache, PlainBlobStore,
     ResolvedBlobRange, VerifyMode,
 };
+pub use client::{PagerClient, ResolvedRange, default_pager_ring_config};
+pub use daemon::{PagerConfig, PagerDaemon, run_pager_main};
 pub use error::{ErrorCode, PagerError};
 pub use external::{
     ExternalCache, ExternalFetcher, ExternalRangeStoreFetcher, ResolvedExternalRange,
