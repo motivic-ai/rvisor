@@ -5,7 +5,7 @@
 //! directory (`-O2 -static -nostdlib -no-pie -fno-stack-protector`, freestanding
 //! ELF64 using only `write`, `mmap`, `munmap`, `getpid`, `clock_gettime`,
 //! `exit_group`) and executes that exact same static ELF64 binary in one run on
-//! the same host across:
+//! the same host, for its `syscall`, `pagefault` and `writeio` workloads, across:
 //! 1. **Native Linux** (host kernel directly)
 //! 2. **`runsc`** (`--platform=systrap`, `--platform=kvm`, `--platform=ptrace`),
 //!    recording the exact `runsc --version` and leaving any unavailable cell
@@ -13,6 +13,9 @@
 //! 3. **`rvisor`** (all platform backends available on this host architecture) via
 //!    a minimal 6-syscall ELF64 loader + lazy/eager anonymous MM shim (distinct
 //!    from full `rvisor-warden`, labeled explicitly in output).
+//!
+//! The guest's `noop` start-up workload is not timed here: the shim skips ELF
+//! loading and process set-up, so `cargo xtask bench runtime` (full warden) owns it.
 //!
 //! Run in an optimized build with:
 //! `cargo bench -p rvisor-kernel-platform --bench runsc_scoreboard`
@@ -52,7 +55,9 @@ mod linux_scoreboard {
         Access, Exit, ExtentRun, GuestRange, Host, HostRegion, MapSource, Platform, Prot, SpaceId,
         VcpuConfig, VcpuId,
     };
-    use rvisor_kernel_platform::{LinuxHost, PtracePlatform};
+    use rvisor_kernel_platform::{
+        LinuxHost, PtracePlatform, SeccompTrapConfig, SeccompTrapPlatform,
+    };
 
     #[cfg(target_arch = "x86_64")]
     mod arch_ops {
@@ -156,6 +161,7 @@ mod linux_scoreboard {
 
     const SYSCALL_ITERS: u64 = 20_000;
     const PAGEFAULT_PAGES: u64 = 1_024;
+    const WRITEIO_ITERS: u64 = 20_000;
     const SUBPROCESS_TIMEOUT: Duration = Duration::from_secs(30);
 
     static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -251,10 +257,14 @@ mod linux_scoreboard {
     }
 
     fn run_command_bounded(cmd: &mut Command) -> Result<String, String> {
+        run_command_bounded_stderr(cmd, Stdio::piped())
+    }
+
+    fn run_command_bounded_stderr(cmd: &mut Command, stderr: Stdio) -> Result<String, String> {
         let child = cmd
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stderr(stderr)
             .spawn()
             .map_err(|e| format!("spawn failed: {e}"))?;
         let (code, stdout, stderr) =
@@ -779,16 +789,17 @@ mod linux_scoreboard {
                         let fd = arch_ops::arg0(&regs);
                         let buf = arch_ops::arg1(&regs);
                         let count = arch_ops::arg2(&regs) as usize;
-                        if fd == 1 || fd == 2 {
-                            if let Some(slice) = guest_slice(&guard.vmas, buf, count) {
+                        // fd 1 is captured; fd 2 is discarded like the other columns' /dev/null.
+                        let ret = match (fd, guest_slice(&guard.vmas, buf, count)) {
+                            (1, Some(slice)) => {
                                 stdout_buf.extend_from_slice(slice);
-                                arch_ops::set_ret(&mut regs, count as u64);
-                            } else {
-                                arch_ops::set_ret(&mut regs, (-14i64) as u64);
+                                count as u64
                             }
-                        } else {
-                            arch_ops::set_ret(&mut regs, (-9i64) as u64);
-                        }
+                            (2, Some(_)) => count as u64,
+                            (1 | 2, None) => (-14i64) as u64,
+                            _ => (-9i64) as u64,
+                        };
+                        arch_ops::set_ret(&mut regs, ret);
                     }
                     arch_ops::SYS_EXIT_GROUP => {
                         exit_code = Some(arch_ops::arg0(&regs) as i32);
@@ -852,12 +863,26 @@ mod linux_scoreboard {
         Ok((text, fault_count))
     }
 
+    fn host_fact(path: &str) -> String {
+        fs::read_to_string(path)
+            .map(|s| s.trim().to_string())
+            .unwrap_or_else(|e| format!("unreadable ({e})"))
+    }
+
+    fn fmt_row(sys_ns: f64, io_ns: f64, pf: &str) -> String {
+        format!(
+            "syscall={sys_ns:9.2} ns ({:6.3} us) | writeio={io_ns:9.2} ns | {pf}",
+            sys_ns / 1_000.0
+        )
+    }
+
     pub fn run() {
         let tmp = TempDir::new(arch_ops::ARCH_LABEL);
         let guest_bin = compile_guest(&tmp.0);
         let elf_bytes = fs::read(&guest_bin).expect("read compiled guest ELF64");
         let iters_str = SYSCALL_ITERS.to_string();
         let pages_str = PAGEFAULT_PAGES.to_string();
+        let io_str = WRITEIO_ITERS.to_string();
 
         let runsc_info = detect_runsc();
         println!(
@@ -865,15 +890,26 @@ mod linux_scoreboard {
             arch_ops::ARCH_LABEL
         );
         println!(
+            "host: Linux {} | {} CPUs | THP {}",
+            host_fact("/proc/sys/kernel/osrelease"),
+            std::thread::available_parallelism().map_or(0, |n| n.get()),
+            host_fact("/sys/kernel/mm/transparent_hugepage/enabled")
+        );
+        println!(
             "guest binary: scoreboard_guest.c (-O2 -static -nostdlib -no-pie, {} bytes)",
             elf_bytes.len()
         );
         match &runsc_info {
             Some((path, ver)) => println!("runsc comparator: {} ({ver})", path.display()),
-            None => println!("runsc comparator: NOT FOUND (cells left empty)"),
+            None => println!(
+                "runsc comparator: NOT FOUND (`runsc --version` failed for /usr/local/bin/runsc and PATH; cells left empty)"
+            ),
         }
         println!(
-            "workload args: syscall {SYSCALL_ITERS} iters (500 warmup) | pagefault {PAGEFAULT_PAGES} pages (4 MiB anonymous mmap)"
+            "workload args: syscall {SYSCALL_ITERS} getpid (500 warmup) | writeio {WRITEIO_ITERS} x 16 B write(2) to /dev/null (500 warmup) | pagefault {PAGEFAULT_PAGES} pages (4 MiB anonymous mmap)"
+        );
+        println!(
+            "noop (start-up): not timed here; the shim skips process set-up, see `cargo xtask bench runtime`"
         );
         println!();
 
@@ -882,66 +918,68 @@ mod linux_scoreboard {
         let native_sys_out =
             run_command_bounded(Command::new(&guest_bin).arg("syscall").arg(&iters_str))
                 .expect("native syscall");
+        let native_io_out = run_command_bounded_stderr(
+            Command::new(&guest_bin).arg("writeio").arg(&io_str),
+            Stdio::null(),
+        )
+        .expect("native writeio");
         let native_pf_out =
             run_command_bounded(Command::new(&guest_bin).arg("pagefault").arg(&pages_str))
                 .expect("native pagefault");
         let native_sys_ns = parse_kv_f64(&native_sys_out, "syscall_ns").expect("parse native sys");
+        let native_io_ns = parse_kv_f64(&native_io_out, "writeio_ns").expect("parse native io");
         let native_pf_us = parse_kv_f64(&native_pf_out, "page_fault_us").expect("parse native pf");
         let native_mf_us =
             parse_kv_f64(&native_pf_out, "mmap_and_fault_us").expect("parse native mf");
         println!(
-            "native Linux                         | syscall={:9.2} ns ({:6.3} us) | page_fault={:7.3} us (mmap+fault={:7.3} us)",
-            native_sys_ns,
-            native_sys_ns / 1_000.0,
-            native_pf_us,
-            native_mf_us
+            "{:<36} | {}",
+            "native Linux",
+            fmt_row(
+                native_sys_ns,
+                native_io_ns,
+                &format!("page_fault={native_pf_us:7.3} us (mmap+fault={native_mf_us:7.3} us)")
+            )
         );
 
-        let is_nested_virt = fs::read_to_string("/proc/cpuinfo")
-            .map(|s| {
-                s.lines().any(|l| {
-                    l.starts_with("flags") && l.split_whitespace().any(|tok| tok == "hypervisor")
-                })
+        // `/proc/cpuinfo` exposes the `hypervisor` flag only on x86-64.
+        #[cfg(target_arch = "x86_64")]
+        let kvm_tag = if fs::read_to_string("/proc/cpuinfo").is_ok_and(|s| {
+            s.lines().any(|l| {
+                l.starts_with("flags") && l.split_whitespace().any(|tok| tok == "hypervisor")
             })
-            .unwrap_or(false);
-        let kvm_tag = if is_nested_virt {
+        }) {
             "nested"
         } else {
             "bare-metal"
         };
+        #[cfg(target_arch = "aarch64")]
+        let kvm_tag = "nesting not detected on arm64";
 
         // --- Column 2: gVisor runsc ---
         println!();
         println!("--- Column 2: gVisor runsc ---");
         if let Some((ref runsc_path, _)) = runsc_info {
             for plat in ["systrap", "kvm", "ptrace"] {
-                let root_sys = tmp.0.join(format!("runsc_{plat}_sys"));
-                let root_pf = tmp.0.join(format!("runsc_{plat}_pf"));
-                let sys_res = run_command_bounded(
-                    Command::new(runsc_path)
-                        .arg(format!("--root={}", root_sys.display()))
-                        .arg("--rootless")
-                        .arg("--network=none")
-                        .arg(format!("--platform={plat}"))
-                        .arg("do")
-                        .arg(&guest_bin)
-                        .arg("syscall")
-                        .arg(&iters_str),
-                )
-                .and_then(|o| parse_kv_f64(&o, "syscall_ns"));
-
-                let pf_res = run_command_bounded(
-                    Command::new(runsc_path)
-                        .arg(format!("--root={}", root_pf.display()))
-                        .arg("--rootless")
-                        .arg("--network=none")
-                        .arg(format!("--platform={plat}"))
-                        .arg("do")
-                        .arg(&guest_bin)
-                        .arg("pagefault")
-                        .arg(&pages_str),
-                )
-                .and_then(|o| {
+                let runsc = |mode: &str, arg: &str, stderr: Stdio| {
+                    let root = tmp.0.join(format!("runsc_{plat}_{mode}"));
+                    run_command_bounded_stderr(
+                        Command::new(runsc_path)
+                            .arg(format!("--root={}", root.display()))
+                            .arg("--rootless")
+                            .arg("--network=none")
+                            .arg(format!("--platform={plat}"))
+                            .arg("do")
+                            .arg(&guest_bin)
+                            .arg(mode)
+                            .arg(arg),
+                        stderr,
+                    )
+                };
+                let sys_res = runsc("syscall", &iters_str, Stdio::piped())
+                    .and_then(|o| parse_kv_f64(&o, "syscall_ns"));
+                let io_res = runsc("writeio", &io_str, Stdio::null())
+                    .and_then(|o| parse_kv_f64(&o, "writeio_ns"));
+                let pf_res = runsc("pagefault", &pages_str, Stdio::piped()).and_then(|o| {
                     Ok((
                         parse_kv_f64(&o, "page_fault_us")?,
                         parse_kv_f64(&o, "mmap_and_fault_us")?,
@@ -950,21 +988,24 @@ mod linux_scoreboard {
 
                 let label = match plat {
                     "kvm" => format!("runsc --platform=kvm ({kvm_tag})"),
-                    "systrap" => "runsc --platform=systrap".to_string(),
-                    _ => "runsc --platform=ptrace".to_string(),
+                    _ => format!("runsc --platform={plat}"),
                 };
-                match (sys_res, pf_res) {
-                    (Ok(sns), Ok((pus, mus))) => println!(
-                        "{label:<36} | syscall={sns:9.2} ns ({:6.3} us) | page_fault={pus:7.3} us (mmap+fault={mus:7.3} us)",
-                        sns / 1_000.0
+                match (sys_res, io_res, pf_res) {
+                    (Ok(sns), Ok(ions), Ok((pus, mus))) => println!(
+                        "{label:<36} | {}",
+                        fmt_row(
+                            sns,
+                            ions,
+                            &format!("page_fault={pus:7.3} us (mmap+fault={mus:7.3} us)")
+                        )
                     ),
-                    (s, p) => {
-                        println!("{label:<36} | unavailable (syscall={s:?}, pagefault={p:?})")
-                    }
+                    (s, io, p) => println!(
+                        "{label:<36} | unavailable (syscall={s:?}, writeio={io:?}, pagefault={p:?})"
+                    ),
                 }
             }
         } else {
-            println!("runsc                                | skipped (binary not found)");
+            println!("{:<36} | empty (runsc not installed on this host)", "runsc");
         }
 
         // --- Column 3: rvisor Platform backends (same ELF64 binary) ---
@@ -973,82 +1014,67 @@ mod linux_scoreboard {
         let host = LinuxHost::new();
 
         let run_rvisor_backend = |label: &str, plat: &dyn Platform, base_id: u32| {
-            let (sys_out, _) = run_elf_on_platform(
-                &host,
-                plat,
-                base_id,
-                &elf_bytes,
-                &["scoreboard_guest", "syscall", &iters_str],
-                MmapMode::LazyDemandFault,
-            )
-            .expect("rvisor syscall run");
+            let run = |id: u32, args: &[&str], mode: MmapMode| {
+                let mut argv = vec!["scoreboard_guest"];
+                argv.extend_from_slice(args);
+                run_elf_on_platform(&host, plat, base_id + id, &elf_bytes, &argv, mode)
+                    .unwrap_or_else(|e| panic!("{label} {args:?} {mode:?}: {e}"))
+            };
+            let (sys_out, _) = run(0, &["syscall", &iters_str], MmapMode::LazyDemandFault);
             let sns = parse_kv_f64(&sys_out, "syscall_ns").expect("parse rvisor sys");
+            let (io_out, _) = run(1, &["writeio", &io_str], MmapMode::LazyDemandFault);
+            let ions = parse_kv_f64(&io_out, "writeio_ns").expect("parse rvisor io");
 
-            let (pf_lazy_out, lazy_faults) = run_elf_on_platform(
-                &host,
-                plat,
-                base_id + 1,
-                &elf_bytes,
-                &["scoreboard_guest", "pagefault", &pages_str],
-                MmapMode::LazyDemandFault,
-            )
-            .expect("rvisor lazy pagefault run");
+            let (pf_lazy_out, lazy_faults) =
+                run(2, &["pagefault", &pages_str], MmapMode::LazyDemandFault);
             let lazy_pus = parse_kv_f64(&pf_lazy_out, "page_fault_us").expect("parse lazy pf");
             let lazy_mus = parse_kv_f64(&pf_lazy_out, "mmap_and_fault_us").expect("parse lazy mf");
 
-            let (pf_eager_out, eager_faults) = run_elf_on_platform(
-                &host,
-                plat,
-                base_id + 2,
-                &elf_bytes,
-                &["scoreboard_guest", "pagefault", &pages_str],
-                MmapMode::EagerMap,
-            )
-            .expect("rvisor eager pagefault run");
+            let (pf_eager_out, eager_faults) =
+                run(3, &["pagefault", &pages_str], MmapMode::EagerMap);
             let eager_pus = parse_kv_f64(&pf_eager_out, "page_fault_us").expect("parse eager pf");
             let eager_mus =
                 parse_kv_f64(&pf_eager_out, "mmap_and_fault_us").expect("parse eager mf");
 
             println!(
-                "{label:<36} | syscall={sns:9.2} ns ({:6.3} us) | lazy_pf={lazy_pus:7.3} us (mmap+pf={lazy_mus:7.3} us, faults={lazy_faults}) | eager_mmap={eager_pus:6.3} us (mmap+pf={eager_mus:6.3} us, faults={eager_faults})",
-                sns / 1_000.0,
+                "{label:<36} | {}",
+                fmt_row(
+                    sns,
+                    ions,
+                    &format!(
+                        "lazy_pf={lazy_pus:7.3} us (mmap+pf={lazy_mus:7.3} us, faults={lazy_faults}) | eager_mmap={eager_pus:6.3} us (mmap+pf={eager_mus:6.3} us, faults={eager_faults})"
+                    )
+                )
             );
         };
 
-        let ptrace = PtracePlatform::new().expect("PtracePlatform::new");
+        let systrap_spin = SeccompTrapPlatform::new().expect("SeccompTrapPlatform::new");
+        let systrap_futex = SeccompTrapPlatform::with_config(SeccompTrapConfig::pure_futex())
+            .expect("SeccompTrapPlatform::pure_futex");
+        run_rvisor_backend("rvisor SeccompTrap (spin_ns=50us)", &systrap_spin, 10);
+        run_rvisor_backend("rvisor SeccompTrap (spin_ns=0)", &systrap_futex, 20);
+
         #[cfg(target_arch = "x86_64")]
         {
             use rvisor_kernel_core::PlatformError;
-            use rvisor_kernel_platform::{KvmPlatform, SeccompTrapConfig, SeccompTrapPlatform};
+            use rvisor_kernel_platform::KvmPlatform;
 
-            let systrap_spin = SeccompTrapPlatform::new().expect("SeccompTrapPlatform::new");
-            let systrap_futex = SeccompTrapPlatform::with_config(SeccompTrapConfig::pure_futex())
-                .expect("SeccompTrapPlatform::pure_futex");
-            let kvm_opt = match KvmPlatform::new() {
-                Ok(k) => Some(k),
-                Err(PlatformError::Unsupported) => None,
-                Err(e) => panic!("unexpected KvmPlatform::new error: {e:?}"),
-            };
-
-            run_rvisor_backend("rvisor SeccompTrap (spin_ns=50us)", &systrap_spin, 10);
-            run_rvisor_backend("rvisor SeccompTrap (spin_ns=0)", &systrap_futex, 20);
-            if let Some(ref kvm) = kvm_opt {
-                let kvm_label = format!("rvisor KvmPlatform ({kvm_tag})");
-                run_rvisor_backend(&kvm_label, kvm, 30);
-            } else {
-                println!(
+            match KvmPlatform::new() {
+                Ok(kvm) => run_rvisor_backend(&format!("rvisor KvmPlatform ({kvm_tag})"), &kvm, 30),
+                Err(PlatformError::Unsupported) => println!(
                     "{:<36} | skipped (/dev/kvm unavailable)",
                     "rvisor KvmPlatform"
-                );
+                ),
+                Err(e) => panic!("unexpected KvmPlatform::new error: {e:?}"),
             }
         }
         #[cfg(target_arch = "aarch64")]
-        {
-            println!(
-                "{:<36} | skipped (arm64 KVM unavailable on this host)",
-                "rvisor KvmPlatform"
-            );
-        }
+        println!(
+            "{:<36} | skipped (no arm64 KvmPlatform yet)",
+            "rvisor KvmPlatform"
+        );
+
+        let ptrace = PtracePlatform::new().expect("PtracePlatform::new");
         run_rvisor_backend("rvisor PtracePlatform", &ptrace, 40);
     }
 }
