@@ -133,7 +133,7 @@
 //!   at start-up, vCPU switches and `set_fp_state`/`get_fp_state`. `CMD_GET_FP` copies the
 //!   frame's first `fp_size` bytes (patched mode: `xsave64` with `fp_user_mask`);
 //!   the warden then zeroes every component whose `xstate_bv` bit is clear. `CMD_SET_FP`
-//!   copies only the `fp_ranges` holding x87, SSE, AVX and AVX-512 registers into the
+//!   copies only the `fp_ranges` holding x87, SSE, AVX, AVX-512 and APX registers into the
 //!   frame, merges `xstate_bv` within `fp_guest_mask` and clamps MXCSR, so the frame's
 //!   `_fpx_sw_bytes`, header and every other component (PKRU) stay as the kernel wrote
 //!   them (patched mode: the stub cleans the header and `xrstor64`s with RFBM =
@@ -246,7 +246,7 @@ const UT_STACK_TOP: u64 = VCPU_SHM_STRIDE;
 /// (2816 bytes) fit; components ending above it are left out of the image.
 const FP_BUF_MAX: usize = 3072;
 /// Entries of `MmReqPage::fp_ranges` (`HostXsave::guest_ranges`).
-const FP_RANGES: usize = 5;
+const FP_RANGES: usize = 6;
 /// `test r11, imm32` mask: zero iff `r11` is a page offset inside the `VcpuShm` array.
 const UT_SHM_OFF_MASK: i64 = !((MAX_VCPU_THREADS - 1) << 12) as i64;
 /// Highest syscall number a patched site may carry (encoded in bits 48..64 of `rcx`).
@@ -5897,7 +5897,7 @@ impl SeccompTrapPlatform {
             self.store_pulled_fp(other, space, lease.thread.slot, Some(saved));
         }
 
-        // 2. Push `vcpu`'s FP state into this thread (overwriting `xstate_bv = 3` cleanly).
+        // 2. Push `vcpu`'s FP state into this thread.
         stub.rpc_set_fp(lease.thread, &fp_to_load)?;
         stub.set_fp_owner(lease.thread, Some(vcpu));
         let mut vi = vcpu_state.lock_inner();

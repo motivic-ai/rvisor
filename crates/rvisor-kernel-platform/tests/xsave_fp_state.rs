@@ -138,12 +138,11 @@ impl<P: Platform> Drop for Guest<P> {
     }
 }
 
-fn systrap() -> Guest<SeccompTrapPlatform> {
+fn systrap(config: SeccompTrapConfig) -> Guest<SeccompTrapPlatform> {
     let registry = Arc::new(BackingRegistry::new());
     let host = LinuxHost::with_registry(Arc::clone(&registry));
-    let plat =
-        SeccompTrapPlatform::with_registry_and_config(registry, SeccompTrapConfig::default())
-            .expect("SeccompTrapPlatform");
+    let plat = SeccompTrapPlatform::with_registry_and_config(registry, config)
+        .expect("SeccompTrapPlatform");
     Guest::new(plat, host)
 }
 
@@ -337,18 +336,25 @@ fn pkru_is_not_loaded_from_images<P: Platform>(g: &Guest<P>) {
 
 #[test]
 fn systrap_fp_state_is_the_hosts_xsave_image() {
-    let g = systrap();
-    layout_is_the_hosts_signal_frame(&g);
-    extended_state_round_trips(&g);
-    let st = g.plat.debug_usertrap_stats(g.space).unwrap();
-    if SeccompTrapConfig::default().patch_threshold != 0 {
-        assert!(
-            st.patched_exits > 0,
-            "the patched path was not exercised: {st:?}"
-        );
+    // Trap path (the stub's signal frame) and patched path (`xsave64` / `xrstor64`).
+    for patch in [0, SeccompTrapConfig::DEFAULT_PATCH_THRESHOLD] {
+        let g = systrap(SeccompTrapConfig::default().with_patch_threshold(patch));
+        layout_is_the_hosts_signal_frame(&g);
+        extended_state_round_trips(&g);
+        let st = g.plat.debug_usertrap_stats(g.space).unwrap();
+        if patch == 0 {
+            assert_eq!(st.patched_exits, 0, "{st:?}");
+        } else if st.patched_sites == 0 {
+            eprintln!("NOTE: no syscall-site patching on this host (FSGSBASE?): {st:?}");
+        } else {
+            assert!(
+                st.patched_exits > 0,
+                "the patched path was not exercised: {st:?}"
+            );
+        }
+        hostile_images_are_sanitised(&g);
+        pkru_is_not_loaded_from_images(&g);
     }
-    hostile_images_are_sanitised(&g);
-    pkru_is_not_loaded_from_images(&g);
 }
 
 #[test]

@@ -244,13 +244,16 @@ pub const XFEATURE_MASK_OPMASK: u64 = 1 << 5;
 pub const XFEATURE_MASK_ZMM_HI256: u64 = 1 << 6;
 pub const XFEATURE_MASK_HI16_ZMM: u64 = 1 << 7;
 pub const XFEATURE_MASK_PKRU: u64 = 1 << 9;
-/// The state components a guest may load into a host thread: x87, SSE, AVX and AVX-512.
-/// PKRU, AMX, CET and anything newer are never taken from guest data.
+/// APX extended general registers `r16..r31`.
+pub const XFEATURE_MASK_APX: u64 = 1 << 19;
+/// The register state a guest may load into a host thread: x87, SSE, AVX, AVX-512 and
+/// APX. PKRU, AMX, CET and anything newer are never taken from guest data.
 pub const XFEATURE_MASK_VECTOR: u64 = XFEATURE_MASK_FPSSE
     | XFEATURE_MASK_YMM
     | XFEATURE_MASK_OPMASK
     | XFEATURE_MASK_ZMM_HI256
-    | XFEATURE_MASK_HI16_ZMM;
+    | XFEATURE_MASK_HI16_ZMM
+    | XFEATURE_MASK_APX;
 /// Byte offset of `xstate_bv` in a standard-format XSAVE image (first word of the header).
 pub const XSAVE_XSTATE_BV_OFFSET: usize = 512;
 /// Bytes of the FXSAVE area that hold registers (`fcw` through `xmm15`); `416..512` is reserved.
@@ -1376,6 +1379,10 @@ pub fn xsave_image(fx: &FpState, ext: Option<&[u8]>, size: usize) -> Vec<u8> {
 /// x87 and SSE only and initialises the rest; otherwise the components named by both the
 /// frame's `xstate_bv` and its `_fpx_sw_bytes.xfeatures` are restored and the rest
 /// initialised. Bits `layout.feature_mask` lacks are dropped rather than faulting.
+/// Two differences from Linux, neither visible to a well-formed frame: x87 and SSE whose
+/// header bits are clear are initialised even on the x87/SSE-only path, and the part of
+/// a component past a smaller frame's `xstate_size` loads as zero rather than from the
+/// bytes after the frame.
 pub fn xsave_image_from_sigframe(
     fpstate: Option<&[u8]>,
     fx: &FpState,

@@ -10,14 +10,16 @@
 //!   bytes 416..512, the header's reserved words, and every component whose `xstate_bv`
 //!   bit is clear come out zero (initial configuration), so nothing stale from a stub
 //!   stack reaches the kernel or the guest.
-//! - An image on its way to the host goes through it with `guest_mask`: x87, SSE, AVX
-//!   and AVX-512 only, `MXCSR` clamped to the host's mask, header clean. A component the
+//! - An image on its way to the host goes through it with `guest_mask`: x87, SSE, AVX,
+//!   AVX-512 and APX only, `MXCSR` clamped to the host's mask, header clean. A component the
 //!   image does not name is initialised.
 //! - Components outside `guest_mask` (`PKRU`; anything newer) are never loaded from an
 //!   image. The backends leave the host thread's own value in place, and an image read
 //!   back shows that value. A guest's `PKRU` is therefore whatever its current host
 //!   thread holds: `WRPKRU` works, but the value is neither reset on handler entry nor
 //!   restored by `rt_sigreturn`, and it does not follow a vCPU to another thread.
+//!   An image read back before the vCPU next runs (after a `set_fp_state`, or while it
+//!   holds no thread) shows `PKRU` in its initial state instead.
 
 use std::sync::OnceLock;
 
@@ -46,10 +48,8 @@ pub(crate) struct HostXsave {
     pub size: usize,
     /// `xfeatures` of a signal frame on this host.
     pub user_mask: u64,
-    /// The components `set_fp_state` loads: `user_mask` ∩ x87, SSE, AVX, AVX-512.
+    /// The components `set_fp_state` loads: `user_mask` ∩ x87, SSE, AVX, AVX-512, APX.
     pub guest_mask: u64,
-    /// Size of the `NT_X86_XSTATE` regset (covers every `XCR0` component).
-    pub regset_size: usize,
     pub mxcsr_mask: u32,
     components: Vec<Component>,
 }
@@ -71,7 +71,6 @@ impl HostXsave {
                 size: FpState::FXSAVE_SIZE,
                 user_mask: XFEATURE_MASK_FPSSE,
                 guest_mask: XFEATURE_MASK_FPSSE,
-                regset_size: 0,
                 mxcsr_mask,
                 components: Vec::new(),
             };
@@ -98,7 +97,6 @@ impl HostXsave {
             size,
             user_mask,
             guest_mask,
-            regset_size: __cpuid_count(0xd, 0).ebx as usize,
             mxcsr_mask,
             components,
         }
@@ -172,8 +170,8 @@ impl HostXsave {
     /// The `(offset, len)` byte ranges of an image that hold `guest_mask` registers:
     /// `fcw..xmm15`, then each run of adjacent `guest_mask` components. Unused entries
     /// are `(0, 0)`. Never covers `_fpx_sw_bytes` (464..512) or the header (512..576).
-    pub fn guest_ranges(&self) -> [[u32; 2]; 5] {
-        let mut out = [[0u32; 2]; 5];
+    pub fn guest_ranges(&self) -> [[u32; 2]; 6] {
+        let mut out = [[0u32; 2]; 6];
         out[0] = [0, FXSAVE_REGS_SIZE as u32];
         let mut n = 0;
         for c in self
@@ -263,7 +261,6 @@ mod tests {
         let h = HostXsave::get();
         assert_eq!(h.user_mask & XFEATURE_MASK_FPSSE, XFEATURE_MASK_FPSSE);
         assert_eq!(h.guest_mask & !XFEATURE_MASK_VECTOR, 0);
-        assert!(!h.has_header() || h.size <= h.regset_size);
         let mut end = XSTATE_MIN_SIZE;
         for c in &h.components {
             assert!(c.offset >= end, "components do not overlap");
