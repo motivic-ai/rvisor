@@ -1,0 +1,362 @@
+#![forbid(unsafe_code)]
+
+//! `rvisor-image`: put an image into a blob directory as `RVIM` and write its cold-boot spec.
+
+use std::env;
+use std::fs::File;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::time::Instant;
+
+use rvisor_blob::{BlobId, BlobStore, ColdBootSpec, LocalDirStore, hex_encode};
+use rvisor_image::{
+    ImageConfig, ImageReader, IngestOptions, IngestStats, InodeKind, PullOptions, ROOT_INODE_ID,
+    TargetPlatform, ingest_dir, ingest_docker_save, ingest_oci_dir, ingest_oci_tar,
+    ingest_rootfs_tar, pull_oci_image,
+};
+use sha2::{Digest, Sha256};
+
+const USAGE: &str = "\
+Usage:
+  rvisor-image pull <ref> --blob-dir <dir> [--platform <os/arch>] [--insecure-http] [--env K=V]... [-- <argv>...]
+  rvisor-image import <path> --blob-dir <dir> [--format <f>] [--tag <repo:tag>] [--env K=V]... [-- <argv>...]
+  rvisor-image spec <image-id> --blob-dir <dir> [--env K=V]... [-- <argv>...]
+  rvisor-image inspect <image-id> --blob-dir <dir>
+  rvisor-image ls <image-id> --blob-dir <dir> [--hash]
+
+pull     fetches <ref> (e.g. ubuntu:24.04) from its OCI registry.
+import   reads <path> as --format says: docker-save (the default for a file), oci (an OCI layout
+         directory or tarball; the default for a directory holding `oci-layout`), rootfs (one
+         tarball of a root filesystem) or dir (a directory tree; the default for a directory).
+spec     writes a cold-boot spec for an image already in the blob directory.
+inspect  prints the image's config and sizes.
+ls       prints one line per path: mode uid gid size nlink sha256 path [-> target] [dev=maj:min]
+         (sha256 is `-` unless --hash is given, and for anything but a regular file; a control
+         byte or backslash in a name or target is written as \\xNN).
+
+pull, import and spec print three lines on stdout:
+  image_id=<66 hex>      for `rvisor-warden --image`
+  image_digest=<64 hex>
+  spec_digest=<64 hex>   for a create request's `spec_digest`
+An empty <argv> boots the image's entrypoint and cmd; an image with neither needs an <argv>.
+Exit status: 0, 1 for a failure, 2 for a bad command line.";
+
+const FORMATS: [&str; 4] = ["docker-save", "oci", "rootfs", "dir"];
+const HASH_CHUNK: usize = 1 << 20;
+
+struct Args {
+    command: String,
+    target: String,
+    image_id: Option<BlobId>,
+    blob_dir: PathBuf,
+    platform: Option<TargetPlatform>,
+    tag: Option<String>,
+    format: Option<String>,
+    insecure_http: bool,
+    hash: bool,
+    env: Vec<String>,
+    argv: Vec<String>,
+}
+
+fn main() -> ExitCode {
+    let raw: Result<Vec<String>, _> = env::args_os().skip(1).map(|a| a.into_string()).collect();
+    let parsed = match raw {
+        Ok(raw) if raw.first().is_some_and(|a| a == "--help" || a == "-h") => {
+            println!("{USAGE}");
+            return ExitCode::SUCCESS;
+        }
+        Ok(raw) => parse_args(raw.into_iter()),
+        Err(_) => Err("arguments must be UTF-8".to_owned()),
+    };
+    let args = match parsed {
+        Ok(args) => args,
+        Err(msg) => {
+            eprintln!("rvisor-image: {msg}\n{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    match run(&args) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(msg) => {
+            eprintln!("rvisor-image: {msg}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
+    let command = it.next().ok_or("missing command")?;
+    if !matches!(
+        command.as_str(),
+        "pull" | "import" | "spec" | "inspect" | "ls"
+    ) {
+        return Err(format!("unknown command `{command}`"));
+    }
+    let allowed: &[&str] = match command.as_str() {
+        "pull" => &["--platform", "--insecure-http", "--env", "--"],
+        "import" => &["--format", "--tag", "--env", "--"],
+        "spec" => &["--env", "--"],
+        "ls" => &["--hash"],
+        _ => &[],
+    };
+    let mut target = None;
+    let mut blob_dir = None;
+    let mut platform = None;
+    let mut tag = None;
+    let mut format = None;
+    let mut insecure_http = false;
+    let mut hash = false;
+    let mut env = Vec::new();
+    let mut argv = Vec::new();
+    while let Some(arg) = it.next() {
+        let mut value = |flag: &str| it.next().ok_or(format!("`{flag}` requires a value"));
+        match arg.as_str() {
+            flag if flag.starts_with("--") && flag != "--blob-dir" && !allowed.contains(&flag) => {
+                return Err(format!("`{command}` does not take `{flag}`"));
+            }
+            "--" => {
+                argv.extend(it);
+                break;
+            }
+            "--blob-dir" => blob_dir = Some(PathBuf::from(value("--blob-dir")?)),
+            "--platform" => platform = Some(value("--platform")?),
+            "--tag" => tag = Some(value("--tag")?),
+            "--format" => format = Some(value("--format")?),
+            "--env" => env.push(value("--env")?),
+            "--insecure-http" => insecure_http = true,
+            "--hash" => hash = true,
+            _ if target.is_none() => target = Some(arg),
+            _ => return Err(format!("unexpected argument `{arg}`")),
+        }
+    }
+    if let Some(bad) = env.iter().find(|e| !e.contains('=') || e.starts_with('=')) {
+        return Err(format!("`--env {bad}` is not KEY=VALUE"));
+    }
+    if let Some(f) = &format
+        && !FORMATS.contains(&f.as_str())
+    {
+        return Err(format!("unknown --format `{f}`"));
+    }
+    let platform = platform
+        .map(|p| TargetPlatform::parse(&p).map_err(err))
+        .transpose()?;
+    let target = target.ok_or("missing image argument")?;
+    let image_id = match command.as_str() {
+        "spec" | "inspect" | "ls" => Some(
+            parse_blob_id_hex(&target)
+                .ok_or("<image-id> must be a 66-hex-digit blob id (tag byte + digest)")?,
+        ),
+        _ => None,
+    };
+    Ok(Args {
+        command,
+        target,
+        image_id,
+        blob_dir: blob_dir.ok_or("missing required option `--blob-dir <dir>`")?,
+        platform,
+        tag,
+        format,
+        insecure_http,
+        hash,
+        env,
+        argv,
+    })
+}
+
+fn run(args: &Args) -> Result<(), String> {
+    let store = LocalDirStore::open(&args.blob_dir)
+        .map_err(|e| format!("cannot open blob dir `{}`: {e}", args.blob_dir.display()))?;
+    let started = Instant::now();
+    let image_id = match args.command.as_str() {
+        "pull" => {
+            let mut opts = PullOptions::default().with_insecure_http(args.insecure_http);
+            if let Some(platform) = &args.platform {
+                opts = opts.with_platform(platform.clone());
+            }
+            let pulled = pull_oci_image(&store, &args.target, &opts).map_err(err)?;
+            eprintln!(
+                "pulled {} manifest={} layers={} downloaded_bytes={} blobs_written={} blobs_reused={}",
+                args.target,
+                pulled.manifest_digest,
+                pulled.pull_stats.layers_total,
+                pulled.pull_stats.bytes_downloaded,
+                pulled.pull_stats.blobs_written,
+                pulled.pull_stats.blobs_reused,
+            );
+            print_stats(&pulled.ingest_stats, started);
+            pulled.image_id
+        }
+        "import" => {
+            let mut opts = IngestOptions::default();
+            if let Some(tag) = &args.tag {
+                opts = opts.with_repo_tag(tag);
+            }
+            let ingested = import(
+                &store,
+                Path::new(&args.target),
+                args.format.as_deref(),
+                &opts,
+            )?;
+            print_stats(&ingested.stats, started);
+            ingested.image_id
+        }
+        _ => args.image_id.expect("parsed with the command"),
+    };
+    let reader = ImageReader::load(&store, &image_id).map_err(err)?;
+    let config = reader.config();
+    let mut out = std::io::stdout().lock();
+    if args.command == "inspect" {
+        return writeln!(
+            out,
+            "entrypoint={:?}\ncmd={:?}\nenv={:?}\nworking_dir={:?}\nuser={:?}\ninodes={}\ndata_blobs={}",
+            config.entrypoint,
+            config.cmd,
+            config.env,
+            config.working_dir,
+            config.user,
+            reader.inode_count(),
+            reader.refs().len(),
+        )
+        .map_err(err);
+    }
+    if args.command == "ls" {
+        return list(&mut out, &store, &reader, args.hash);
+    }
+    if args.argv.is_empty() && config.entrypoint.is_empty() && config.cmd.is_empty() {
+        return Err("the image has no entrypoint or cmd: give `-- <argv>...`".into());
+    }
+    let spec = ColdBootSpec {
+        image: image_id,
+        argv: args.argv.clone(),
+        env: args.env.clone(),
+    };
+    let (spec_id, _) = store.put_cold_boot_spec(&spec).map_err(err)?;
+    writeln!(
+        out,
+        "image_id={}\nimage_digest={}\nspec_digest={}",
+        hex_encode(&image_id.to_bytes()),
+        hex_encode(&image_id.digest),
+        hex_encode(&spec_id.digest),
+    )
+    .map_err(err)
+}
+
+fn import(
+    store: &LocalDirStore,
+    path: &Path,
+    format: Option<&str>,
+    opts: &IngestOptions,
+) -> Result<rvisor_image::IngestResult, String> {
+    let is_dir = path.is_dir();
+    let format = format.unwrap_or(match is_dir {
+        true if path.join("oci-layout").is_file() => "oci",
+        true => "dir",
+        false => "docker-save",
+    });
+    let open = || File::open(path).map_err(|e| format!("`{}`: {e}", path.display()));
+    match format {
+        "dir" => ingest_dir(store, path, ImageConfig::default(), opts),
+        "oci" if is_dir => ingest_oci_dir(store, path, opts),
+        "oci" => ingest_oci_tar(store, open()?, opts),
+        "docker-save" => ingest_docker_save(store, open()?, opts),
+        _ => ingest_rootfs_tar(store, open()?, ImageConfig::default(), opts),
+    }
+    .map_err(err)
+}
+
+fn list(
+    out: &mut impl Write,
+    store: &LocalDirStore,
+    reader: &ImageReader,
+    hash: bool,
+) -> Result<(), String> {
+    let mut stack = vec![(ROOT_INODE_ID, Vec::new())];
+    while let Some((ino, path)) = stack.pop() {
+        let inode = *reader.getattr(ino).map_err(err)?;
+        let mut line = format!(
+            "{:06o} {} {} {} {} ",
+            inode.full_mode(),
+            inode.uid,
+            inode.gid,
+            inode.size,
+            inode.nlink
+        )
+        .into_bytes();
+        if hash && inode.kind == InodeKind::Regular {
+            let mut hasher = Sha256::new();
+            let mut offset = 0;
+            while offset < inode.size {
+                let chunk = reader
+                    .read_file_range(store, ino, offset, HASH_CHUNK)
+                    .map_err(err)?;
+                hasher.update(&chunk);
+                offset += chunk.len() as u64;
+            }
+            line.extend_from_slice(hex_encode(&hasher.finalize()).as_bytes());
+        } else {
+            line.push(b'-');
+        }
+        line.push(b' ');
+        push_escaped(&mut line, if path.is_empty() { b"/" } else { &path });
+        match inode.kind {
+            InodeKind::Symlink => {
+                line.extend_from_slice(b" -> ");
+                push_escaped(&mut line, reader.readlink(ino).map_err(err)?);
+            }
+            InodeKind::CharDevice | InodeKind::BlockDevice => line.extend_from_slice(
+                format!(" dev={}:{}", inode.rdev_major, inode.rdev_minor).as_bytes(),
+            ),
+            _ => {}
+        }
+        line.push(b'\n');
+        out.write_all(&line).map_err(err)?;
+        if inode.kind == InodeKind::Directory {
+            for entry in reader.readdir(ino).map_err(err)?.into_iter().rev() {
+                let mut child = path.clone();
+                child.push(b'/');
+                child.extend_from_slice(entry.name);
+                stack.push((entry.inode, child));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn push_escaped(line: &mut Vec<u8>, bytes: &[u8]) {
+    for &b in bytes {
+        if b < 0x20 || b == b'\\' || b == 0x7f {
+            line.extend_from_slice(format!("\\x{b:02x}").as_bytes());
+        } else {
+            line.push(b);
+        }
+    }
+}
+
+fn print_stats(stats: &IngestStats, started: Instant) {
+    eprintln!(
+        "ingested inodes={} files={} logical_bytes={} unique_blob_bytes={} data_blobs={} layers={} elapsed_ms={}",
+        stats.inode_count,
+        stats.file_count,
+        stats.logical_bytes,
+        stats.unique_blob_bytes,
+        stats.blob_count,
+        stats.layers_applied,
+        started.elapsed().as_millis(),
+    );
+}
+
+fn parse_blob_id_hex(s: &str) -> Option<BlobId> {
+    if s.len() != BlobId::WIRE_LEN * 2 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut out = [0u8; BlobId::WIRE_LEN];
+    for (i, b) in out.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&s[2 * i..2 * i + 2], 16).ok()?;
+    }
+    Some(BlobId::from_bytes(out))
+}
+
+fn err(e: impl std::fmt::Display) -> String {
+    e.to_string()
+}

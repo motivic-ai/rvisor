@@ -143,7 +143,7 @@ impl<K: ObjectKind> DirectMapSafe for Handle<K> {}
 
 impl<K: ObjectKind> Plain for Handle<K> {
     const PLAIN_SIZE: usize = 8;
-    const __DIRECT_MAP_SEAL: __seal::DirectMapSeal = __seal::DirectMapSeal::from_sealed::<Self>();
+    const __DIRECT_MAP_SEAL: __seal::DirectMapSeal<Self> = __seal::DirectMapSeal::from_sealed();
     const DIRECT_MAP_COMPATIBLE: bool = Self::__DIRECT_MAP_SEAL.is_enabled();
 
     #[inline]
@@ -273,7 +273,7 @@ impl<K: ObjectKind> DirectMapSafe for AtomicHandle<K> {}
 
 impl<K: ObjectKind> AtomicRow for AtomicHandle<K> {
     const PLAIN_SIZE: usize = 8;
-    const __DIRECT_MAP_SEAL: __seal::DirectMapSeal = __seal::DirectMapSeal::from_sealed::<Self>();
+    const __DIRECT_MAP_SEAL: __seal::DirectMapSeal<Self> = __seal::DirectMapSeal::from_sealed();
     const DIRECT_MAP_COMPATIBLE: bool = Self::__DIRECT_MAP_SEAL.is_enabled();
 
     #[inline]
