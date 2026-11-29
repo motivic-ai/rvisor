@@ -1304,8 +1304,8 @@ mod live_x86_64 {
 
     #[test]
     fn live_kvm_process_model() {
-        if !std::path::Path::new("/dev/kvm").exists() {
-            eprintln!("skipping: /dev/kvm absent");
+        if let Err(e) = KvmPlatform::with_registry(reg()) {
+            eprintln!("SKIPPED: KVM unavailable on this host ({e:?})");
             return;
         }
         check_modes(

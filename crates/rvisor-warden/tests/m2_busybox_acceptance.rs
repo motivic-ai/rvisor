@@ -79,7 +79,7 @@ fn run_sh(elf: &[u8], backend: PlatformBackend, script: &str) -> (TaskExit, Stri
 }
 
 #[test]
-#[ignore = "acceptance: the devex busybox fixture (Alpine 1.37) runs `sleep` as /bin/sleep, so ash needs `stat` on PATH (file syscalls, PR #281) and a warden VFS root with /bin (kernel-warden-vfs) to fork+exec it"]
+#[ignore = "acceptance: needs the warden VFS root with /bin (PR #299): the devex busybox fixture (Alpine 1.37) runs `sleep` as /bin/sleep, and without a VFS ash's PATH `stat` is ENOSYS"]
 fn busybox_sh_sleep_echo_ok() {
     let Some(elf) = busybox() else { return };
     for backend in [PlatformBackend::Auto, PlatformBackend::Ptrace] {

@@ -29,6 +29,8 @@ pub enum MmError {
     ImmutableMapping,
     /// Range contains an unmapped hole where a full mapping is required (e.g., `mprotect`).
     NotMapped,
+    /// `mprotect` would add `PROT_WRITE` to a shared mapping of a read-only file (`EACCES`).
+    PermissionDenied,
     /// Target range already overlaps an existing mapping (`MAP_FIXED_NOREPLACE` or ELF segment load).
     Exists,
     /// Exhausted guest virtual address space or host backing memory.
@@ -61,7 +63,7 @@ impl MmError {
             | Self::InvalidLayout => Errno::EINVAL,
             Self::Busy => Errno::EBUSY,
             Self::RuleH2Violation => Errno::EINVAL,
-            Self::ImmutableMapping => Errno::EACCES,
+            Self::ImmutableMapping | Self::PermissionDenied => Errno::EACCES,
             Self::NotMapped | Self::OutOfMemory => Errno::ENOMEM,
             Self::Exists => Errno::EEXIST,
             Self::Fault { .. } | Self::BusError { .. } => Errno::EFAULT,
@@ -124,6 +126,7 @@ impl fmt::Display for MmError {
             }
             Self::ImmutableMapping => write!(f, "cannot alter immutable kernel mapping"),
             Self::NotMapped => write!(f, "address range contains an unmapped hole"),
+            Self::PermissionDenied => write!(f, "shared mapping of a read-only file"),
             Self::Exists => write!(f, "target address range overlaps an existing mapping"),
             Self::OutOfMemory => write!(f, "out of guest virtual space or host memory"),
             Self::Fault { addr, copied } => {

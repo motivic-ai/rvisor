@@ -5,14 +5,13 @@ permissions:
 
 on:
   push:
-    branches: [main, step-0]
+    branches: [main]
+    paths-ignore: ["docs/**", "**/*.md"]
   pull_request:
-    paths-ignore:
-      - "docs/**"
-      - "**/*.md"
+    paths-ignore: ["docs/**", "**/*.md"]
 
 concurrency:
-  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  group: ci-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -35,6 +34,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
 
       - name: Read pinned Rust toolchain from rust-toolchain.toml
         id: toolchain
@@ -53,10 +54,26 @@ jobs:
           components: rustfmt, clippy
           targets: aarch64-unknown-linux-musl, x86_64-unknown-linux-musl
 
+      - name: Restore compiled dependencies (saved by runs on main)
+        uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Decide what this run has to do from the files it changes
+        id: plan
+        run: |
+          set -o pipefail
+          if [ "${{ github.event_name }}" = pull_request ]; then
+            python3 .github/scripts/ci-plan.py HEAD^1 HEAD | tee -a "$GITHUB_OUTPUT"
+          else
+            python3 .github/scripts/ci-plan.py --all | tee -a "$GITHUB_OUTPUT"
+          fi
+
       - name: Run repository checks (policies, fmt, check, clippy)
         run: cargo xtask check
 
       - name: Build musl-static arm64 and x86_64 gate fixtures
+        if: steps.plan.outputs.warden != 'false'
         run: cargo xtask fixtures --arch all
 
       - name: Verify static busybox fixture runs natively
@@ -70,29 +87,36 @@ jobs:
           test "$out" = ok
 
       - name: Run default workspace tests (main stays green)
+        if: steps.plan.outputs.tests != 'none'
         timeout-minutes: 10
-        run: cargo test --workspace
+        run: cargo test ${{ steps.plan.outputs.tests }}
 
       - name: Run join scoreboard
+        if: steps.plan.outputs.stack != 'false'
         run: cargo xtask bench join
 
       - name: Run Python SDK unit tests and e2e self-test
+        if: steps.plan.outputs.stack != 'false'
         run: cargo xtask e2e
 
       - name: Verify local stack smoke (sim, strict-g1, and real N1+N2+N3+N5 control plane)
+        if: steps.plan.outputs.stack != 'false'
         run: |
           cargo build --bin rvisor --bin rvisor-infra-scheduler --bin rvisor-infra-api --bin rvisor-bench --bin rvisor-infra-data
           target/debug/rvisor local smoke --mode sim
           target/debug/rvisor local smoke --mode sim --strict-g1
           target/debug/rvisor local smoke --mode real --worker null --strict-g1 --bin-dir target/debug
           cargo test -p rvisor --test cli_and_local_stack cli_and_sdk_m5_aliases_tenants_and_ingress_against_real_stack
+          cargo test -p rvisor --test local_stack_sigterm sigterm_reaps_real_control_plane_daemons_when_built
           PYTHONDONTWRITEBYTECODE=1 python3 e2e/run_e2e.py --local-stack --local-mode real --worker null --tier g1,frontend,m5,data,compute,perf --perf-iters 15
 
       - name: Run Gate G1 Package I1 end-to-end suite (Linux live warden)
+        if: steps.plan.outputs.warden != 'false'
         timeout-minutes: 5
         run: cargo xtask linux-test rvisor-conformance acceptance_i1 --nocapture
 
       - name: Run 3-column runtime scoreboard with live rvisor-warden
+        if: steps.plan.outputs.warden != 'false'
         timeout-minutes: 5
         run: |
           set -euo pipefail
@@ -117,7 +141,7 @@ jobs:
           PY
 
       - name: Verify arm64 gate fixtures handle SIGTERM and exit 0
-        if: matrix.arch == 'arm64'
+        if: matrix.arch == 'arm64' && steps.plan.outputs.warden != 'false'
         run: |
           set -euo pipefail
           verify_sigterm_exit0() {
@@ -164,7 +188,7 @@ jobs:
           done
 
       - name: Verify x86_64 gate fixture handles SIGTERM and exits 0
-        if: matrix.arch == 'x86_64'
+        if: matrix.arch == 'x86_64' && steps.plan.outputs.warden != 'false'
         run: |
           set -euo pipefail
           bin="target/fixtures/x86_64-linux-musl/spinloop"
