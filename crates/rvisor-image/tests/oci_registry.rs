@@ -33,6 +33,10 @@ use rvisor_image::{
 use sha2::{Digest as _, Sha256};
 use tar::{Builder, EntryType, Header};
 
+#[path = "support/whiteout_cases.rs"]
+mod whiteout_cases;
+use whiteout_cases::{WhiteoutCase, whiteout_cases};
+
 struct TempDir {
     path: PathBuf,
 }
@@ -1500,6 +1504,85 @@ fn pull_refuses_a_tree_deeper_than_path_max_and_walks_a_deep_one_on_a_small_stac
         .unwrap()
         .join()
         .unwrap();
+}
+
+#[test]
+fn pull_measures_whiteouts_by_their_target() {
+    let mut b = MockOciRegistryBuilder::new("tok-wh");
+    let cases = whiteout_cases();
+    let layer = |paths: &[String]| {
+        let files: Vec<(&str, &[u8], u32)> = paths
+            .iter()
+            .map(|p| (p.as_str(), &b""[..], 0o644))
+            .collect();
+        build_gzip_layer(&files)
+    };
+    for (i, case) in cases.iter().enumerate() {
+        add_image(
+            &mut b,
+            &format!("wh/case{i}"),
+            &[layer(&case.lower), layer(&case.upper)],
+        );
+    }
+    let server = b.start();
+    let tmp = TempDir::new("pull-whiteouts");
+    let store = LocalDirStore::open(tmp.path()).expect("open store");
+    let opts = PullOptions::default().with_insecure_http(true);
+    for (i, WhiteoutCase { upper, outcome, .. }) in cases.into_iter().enumerate() {
+        let what = format!("case {i}, an upper layer of a {}-byte path", upper[0].len());
+        let res = pull_oci_image(
+            &store,
+            &format!("{}/wh/case{i}:v1", server.registry_addr),
+            &opts,
+        );
+        let Some((absent, present)) = outcome else {
+            assert!(
+                matches!(res, Err(ImageError::InvalidPath(_))),
+                "{what}: {res:?}"
+            );
+            continue;
+        };
+        let reader = ImageReader::load(&store, &res.expect(&what).image_id).unwrap();
+        for p in absent {
+            assert!(
+                reader.resolve_path(&format!("/{p}")).unwrap().is_none(),
+                "{what}"
+            );
+        }
+        for p in present {
+            assert!(
+                reader.resolve_path(&format!("/{p}")).unwrap().is_some(),
+                "{what}"
+            );
+        }
+    }
+}
+
+#[test]
+fn pull_refuses_a_multi_megabyte_path_before_splitting_it() {
+    let huge = format!("{}f", "a/".repeat(16 * 1024 * 1024));
+    let layer = build_gzip_layer(&[(&huge, b"x", 0o644)]);
+    drop(huge);
+    let mut b = MockOciRegistryBuilder::new("tok-huge");
+    add_image(&mut b, "huge/path", &[layer]);
+    let server = b.start();
+    let tmp = TempDir::new("pull-huge-path");
+
+    // 512 MiB of address space: the 32 MB path split into 16M one-byte `Vec`s needs about 900 MB.
+    let out = std::process::Command::new("sh")
+        .args(["-c", "ulimit -v 524288 && exec \"$@\"", "sh"])
+        .arg(env!("CARGO_BIN_EXE_rvisor-image"))
+        .arg("pull")
+        .arg(format!("{}/huge/path:v1", server.registry_addr))
+        .arg("--blob-dir")
+        .arg(tmp.path())
+        .args(["--insecure-http", "--", "/f"])
+        .env("MALLOC_ARENA_MAX", "2")
+        .output()
+        .expect("run rvisor-image");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("invalid path"), "{stderr}");
 }
 
 /// Optional live HTTPS pull verification against Docker Hub (`registry-1.docker.io`).

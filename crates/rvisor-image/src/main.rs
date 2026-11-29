@@ -35,8 +35,8 @@ ls       prints one line per path, its fields separated by single spaces:
            mode uid gid size nlink sha256 path [-> target] [dev=maj:min]
          sha256 is `-` unless --hash is given, and for anything but a regular file. A byte up to
          and including space, a backslash or DEL in a path or target is written as \\xNN, so
-         neither holds a space: a line splits on spaces into 7 fields, 9 for a symlink and 8 for
-         a device.
+         neither holds a space: a line splits on spaces into 7 fields, 9 for a symlink (7 if its
+         target is empty) and 8 for a device.
 
 --platform picks one image of a multi-platform index or OCI layout (default: the host's).
 pull, import and spec print three lines on stdout:
@@ -313,8 +313,11 @@ fn list(
         push_escaped(&mut line, if path.is_empty() { b"/" } else { &path });
         match inode.kind {
             InodeKind::Symlink => {
-                line.extend_from_slice(b" -> ");
-                push_escaped(&mut line, reader.readlink(ino).map_err(err)?);
+                let target = reader.readlink(ino).map_err(err)?;
+                if !target.is_empty() {
+                    line.extend_from_slice(b" -> ");
+                    push_escaped(&mut line, target);
+                }
             }
             InodeKind::CharDevice | InodeKind::BlockDevice => line.extend_from_slice(
                 format!(" dev={}:{}", inode.rdev_major, inode.rdev_minor).as_bytes(),

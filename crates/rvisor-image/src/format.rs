@@ -73,8 +73,9 @@ const MAX_NSEC: u32 = 999_999_999;
 /// Longest entry name an image may hold, in bytes (Linux `NAME_MAX`).
 pub const MAX_NAME_LEN: usize = 255;
 
-/// Longest absolute path or symlink target an image may hold, in bytes (Linux `PATH_MAX` less
-/// its NUL). It also bounds the depth of the tree: at most 2047 directories below the root.
+/// Longest absolute path or symlink target an archive entry may name at ingest, in bytes (Linux
+/// `PATH_MAX` less its NUL). A stored image may be deeper: a guest can build such a tree with
+/// relative operations, so [`ImageIndex::validate`] does not bound depth.
 pub const MAX_PATH_LEN: usize = 4095;
 
 /// Image-local inode identifier (`1..=N`, with `ImageInodeId(1)` always the root directory).
@@ -516,12 +517,6 @@ impl ImageIndex {
                             inode.id, inode.size, inode.data_len
                         )));
                     }
-                    if len > MAX_PATH_LEN {
-                        return Err(ImageError::InvalidFormat(format!(
-                            "symlink inode {} target is longer than {MAX_PATH_LEN} bytes",
-                            inode.id
-                        )));
-                    }
                 }
                 InodeKind::CharDevice | InodeKind::BlockDevice | InodeKind::Fifo => {
                     if inode.data_start != 0 || inode.data_len != 0 || inode.size != 0 {
@@ -651,23 +646,16 @@ impl ImageIndex {
     }
 
     /// Every directory is reached from the root by exactly one dirent and every inode by at least
-    /// one, so a walk from the root ends; every path fits in [`MAX_PATH_LEN`]. Linear time.
+    /// one, so a walk from the root ends. Linear time; the depth of the tree is not bounded.
     fn validate_tree(&self) -> Result<(), ImageError> {
         let mut reached = vec![false; self.inodes.len()];
         reached[0] = true;
-        let mut dirs = vec![(0usize, 0usize)];
-        while let Some((dir, path_len)) = dirs.pop() {
+        let mut dirs = vec![0usize];
+        while let Some(dir) = dirs.pop() {
             let inode = &self.inodes[dir];
             let start = inode.data_start as usize;
             for d in &self.dirents[start..start + inode.data_len as usize] {
                 let child = (d.child.0 - 1) as usize;
-                let child_len = path_len + 1 + d.name_len as usize;
-                if child_len > MAX_PATH_LEN {
-                    return Err(ImageError::InvalidFormat(format!(
-                        "inode {} sits at a path longer than {MAX_PATH_LEN} bytes",
-                        d.child
-                    )));
-                }
                 if d.kind == InodeKind::Directory {
                     if reached[child] {
                         return Err(ImageError::InvalidFormat(format!(
@@ -675,7 +663,7 @@ impl ImageIndex {
                             d.child
                         )));
                     }
-                    dirs.push((child, child_len));
+                    dirs.push(child);
                 }
                 reached[child] = true;
             }

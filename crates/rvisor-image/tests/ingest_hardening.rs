@@ -6,7 +6,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -18,6 +18,10 @@ use rvisor_image::{
     ingest_dir, ingest_oci_dir, ingest_oci_tar, ingest_rootfs_tar,
 };
 use tar::{Builder, EntryType, Header};
+
+#[path = "support/whiteout_cases.rs"]
+mod whiteout_cases;
+use whiteout_cases::{WhiteoutCase, whiteout_cases};
 
 struct TempDir(PathBuf);
 
@@ -56,14 +60,14 @@ fn on_small_stack<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> 
         .expect("join")
 }
 
-/// A tar of `(path, kind, data)`: a file's bytes, a symlink's target, nothing for a directory.
+/// A tar of `(path, kind, data)`: a file's bytes, a link's target, nothing for a directory.
 fn tar_of(entries: &[(&str, EntryType, &[u8])]) -> Vec<u8> {
     let mut builder = Builder::new(Vec::new());
     for &(path, kind, data) in entries {
         let mut header = Header::new_gnu();
         header.set_entry_type(kind);
         header.set_mode(0o755);
-        if kind == EntryType::Symlink {
+        if matches!(kind, EntryType::Symlink | EntryType::Link) {
             header.set_size(0);
             let target = std::str::from_utf8(data).expect("utf-8 target");
             builder
@@ -147,21 +151,111 @@ fn a_tree_deeper_than_path_max_is_refused() {
         )
         .is_err()
     );
+
+    let link_target = "a/".repeat(4 * 1024 * 1024);
+    let tar = tar_of(&[
+        ("a", EntryType::Regular, b"x"),
+        ("h", EntryType::Link, link_target.as_bytes()),
+    ]);
+    let err = rootfs(&tmp, &tar).map(|_| ()).unwrap_err();
+    assert!(matches!(err, ImageError::InvalidPath(_)), "{err:?}");
 }
 
 #[test]
-fn a_symlinked_parent_cannot_build_a_tree_deeper_than_path_max() {
+fn whiteouts_are_measured_by_their_target_on_import() {
+    for WhiteoutCase {
+        lower,
+        upper,
+        outcome,
+    } in whiteout_cases()
+    {
+        let layer = |paths: &[String]| {
+            let entries: Vec<(&str, EntryType, &[u8])> = paths
+                .iter()
+                .map(|p| (p.as_str(), EntryType::Regular, &b""[..]))
+                .collect();
+            tar_of(&entries)
+        };
+        let tmp = TempDir::new("whiteout");
+        let layout = tmp.path().join("layout");
+        write_layout(
+            &layout,
+            &[LayoutImage {
+                platform: None,
+                layers: vec![layer(&lower), layer(&upper)],
+                cmd: "/x",
+            }],
+            false,
+        );
+        let store = LocalDirStore::open(tmp.path().join("blobs")).unwrap();
+        let res = ingest_oci_dir(&store, &layout, &IngestOptions::default());
+        let what = format!("upper layer of a {}-byte path", upper[0].len());
+        let Some((absent, present)) = outcome else {
+            assert!(
+                matches!(res, Err(ImageError::InvalidPath(_))),
+                "{what}: {res:?}"
+            );
+            continue;
+        };
+        let reader = ImageReader::load(&store, &res.expect(&what).image_id).unwrap();
+        for p in absent {
+            assert!(
+                reader.resolve_path(&format!("/{p}")).unwrap().is_none(),
+                "{what}"
+            );
+        }
+        for p in present {
+            assert!(
+                reader.resolve_path(&format!("/{p}")).unwrap().is_some(),
+                "{what}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_symlinked_parent_builds_a_tree_deeper_than_path_max_that_loads_and_lists() {
     let tmp = TempDir::new("deep-symlink");
     let name = "n".repeat(MAX_NAME_LEN);
     let base = chain(&name, 12);
-    let below = format!("s/{}/f", chain(&name, 8));
+    let below = chain(&name, 8);
+    let deepest = format!("{base}/{below}/f");
+    assert!(deepest.len() + 1 > MAX_PATH_LEN);
     let tar = tar_of(&[
         (&format!("{base}/x"), EntryType::Regular, b"x"),
         ("s", EntryType::Symlink, base.as_bytes()),
-        (&below, EntryType::Regular, b"y"),
+        (&format!("s/{below}/f"), EntryType::Regular, b"y"),
     ]);
-    let err = rootfs(&tmp, &tar).map(|_| ()).unwrap_err();
-    assert!(err.to_string().contains("4095"), "{err}");
+    let blobs = tmp.path().join("blobs");
+    let blobs_for_thread = blobs.clone();
+    let id = on_small_stack(move || {
+        let store = LocalDirStore::open(&blobs_for_thread).unwrap();
+        let res = ingest_rootfs_tar(
+            &store,
+            tar.as_slice(),
+            ImageConfig::default(),
+            &IngestOptions::default(),
+        )
+        .expect("a tree deeper than PATH_MAX through a symlinked parent ingests");
+        let reader = ImageReader::load(&store, &res.image_id).unwrap();
+        for path in [format!("/{base}/{below}/f"), format!("/s/{below}/f")] {
+            let ino = reader.resolve_path(&path).unwrap().unwrap();
+            assert_eq!(reader.read_file(&store, ino).unwrap(), b"y");
+        }
+        hex_encode(&res.image_id.to_bytes())
+    });
+
+    let out = Command::new(env!("CARGO_BIN_EXE_rvisor-image"))
+        .args(["ls", &id, "--blob-dir", blobs.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    let listing = String::from_utf8(out.stdout).unwrap();
+    let line = format!(" /{deepest}");
+    assert!(
+        listing.lines().any(|l| l.ends_with(&line)),
+        "deepest file listed"
+    );
 }
 
 #[test]
@@ -529,21 +623,21 @@ fn a_crafted_index_with_a_cycle_is_refused_by_the_reader_and_ls() {
     let (id, _) = store.put_index(&env).unwrap();
     assert!(ImageReader::load(&store, &id).is_err());
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_rvisor-image"))
-        .args(["ls", &hex_encode(&id.to_bytes())])
-        .args(["--blob-dir", tmp.path().join("blobs").to_str().unwrap()])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
+    let mut child = ChildGuard(
+        Command::new(env!("CARGO_BIN_EXE_rvisor-image"))
+            .args(["ls", &hex_encode(&id.to_bytes())])
+            .args(["--blob-dir", tmp.path().join("blobs").to_str().unwrap()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
     let deadline = Instant::now() + Duration::from_secs(60);
     let status = loop {
-        if let Some(status) = child.try_wait().unwrap() {
+        if let Some(status) = child.0.try_wait().unwrap() {
             break Some(status);
         }
         if Instant::now() > deadline {
-            let _ = child.kill();
-            let _ = child.wait();
             break None;
         }
         std::thread::sleep(Duration::from_millis(20));
@@ -552,5 +646,41 @@ fn a_crafted_index_with_a_cycle_is_refused_by_the_reader_and_ls() {
         status.and_then(|s| s.code()),
         Some(1),
         "ls must refuse, not loop"
+    );
+}
+
+/// Kills and reaps the child when dropped, so a failing test leaks no process.
+struct ChildGuard(Child);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[test]
+fn ls_prints_no_arrow_for_an_empty_symlink_target() {
+    let tmp = TempDir::new("empty-target");
+    let store = LocalDirStore::open(tmp.path().join("blobs")).unwrap();
+    let mut index = index_with_loop_entry(5);
+    index.inodes[4] = ImageInode {
+        kind: InodeKind::Symlink,
+        mode: 0o777,
+        ..index.inodes[2]
+    };
+    index.inodes[4].id = ImageInodeId(5);
+    index.dirents[3].kind = InodeKind::Symlink;
+    let (id, _) = store.put_index(&index.to_envelope().unwrap()).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_rvisor-image"))
+        .args(["ls", &hex_encode(&id.to_bytes())])
+        .args(["--blob-dir", tmp.path().join("blobs").to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    let listing = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        listing.lines().any(|l| l == "120777 0 0 0 1 - /b/loop"),
+        "{listing}"
     );
 }

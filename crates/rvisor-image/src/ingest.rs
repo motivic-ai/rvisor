@@ -1277,7 +1277,9 @@ impl TreeState {
             };
 
             // Handle OCI whiteouts.
+            let parent_parts = parents.iter().map(Vec::as_slice);
             if name == b".wh..wh..opq" {
+                check_image_path(parent_parts)?;
                 let parent_dir = self.ensure_parent_dir(parents, layer_idx)?;
                 self.apply_opaque_whiteout(parent_dir, layer_idx);
                 continue;
@@ -1287,11 +1289,13 @@ impl TreeState {
                 if target_name.is_empty() || target_name.starts_with(b".wh.") {
                     continue;
                 }
+                check_image_path(parent_parts.chain([target_name]))?;
                 if let Some(parent_dir) = self.lookup_existing_dir(parents)? {
                     self.apply_single_whiteout(parent_dir, target_name, layer_idx);
                 }
                 continue;
             }
+            check_image_path(parent_parts.chain([name.as_slice()]))?;
 
             let parent_dir = self.ensure_parent_dir(parents, layer_idx)?;
 
@@ -1933,7 +1937,9 @@ pub(crate) fn extract_layer_delta<S: BlobStore + ?Sized>(
         };
         let parents = parents_slice.join(&b'/');
 
+        let parent_parts = parents_slice.iter().map(Vec::as_slice);
         if name == b".wh..wh..opq" {
+            check_image_path(parent_parts)?;
             ops.push(LayerOp::OpaqueWhiteout { parents });
             continue;
         }
@@ -1941,12 +1947,14 @@ pub(crate) fn extract_layer_delta<S: BlobStore + ?Sized>(
             if target_name.is_empty() || target_name.starts_with(b".wh.") {
                 continue;
             }
+            check_image_path(parent_parts.chain([target_name]))?;
             ops.push(LayerOp::SingleWhiteout {
                 parents,
                 target_name: target_name.to_vec(),
             });
             continue;
         }
+        check_image_path(parent_parts.chain([name.as_slice()]))?;
 
         match entry_type {
             EntryType::Directory => {
@@ -2417,7 +2425,17 @@ fn read_full_chunk(reader: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> 
     Ok(filled)
 }
 
+/// Longest raw archive path read: [`MAX_PATH_LEN`] with room for a leading `./`, a trailing `/`
+/// and the `.wh.` of a whiteout, refused before it is split so it costs no more than its bytes.
+const MAX_RAW_PATH_LEN: usize = MAX_PATH_LEN + 16;
+
 fn normalize_path_components(raw: &[u8]) -> Result<Vec<Vec<u8>>, ImageError> {
+    if raw.len() > MAX_RAW_PATH_LEN {
+        return Err(ImageError::InvalidPath(format!(
+            "path starting {:?} is longer than {MAX_RAW_PATH_LEN} bytes",
+            String::from_utf8_lossy(&raw[..64])
+        )));
+    }
     if raw.contains(&0) {
         return Err(ImageError::InvalidPath("path contains NUL byte".into()));
     }
@@ -2437,15 +2455,23 @@ fn normalize_path_components(raw: &[u8]) -> Result<Vec<Vec<u8>>, ImageError> {
         }
         parts.push(seg.to_vec());
     }
-    let too_long = parts.iter().any(|p| p.len() > MAX_NAME_LEN)
-        || parts.iter().map(|p| p.len() + 1).sum::<usize>() > MAX_PATH_LEN;
-    if too_long {
-        return Err(ImageError::InvalidPath(format!(
-            "path starting {:?} is longer than {MAX_PATH_LEN} bytes or has a name longer than {MAX_NAME_LEN}",
-            String::from_utf8_lossy(&raw[..raw.len().min(64)])
-        )));
-    }
     Ok(parts)
+}
+
+/// Refuse a name longer than [`MAX_NAME_LEN`] or an absolute path longer than [`MAX_PATH_LEN`]:
+/// the path an entry names, the target of a whiteout, the directory of an opaque whiteout.
+fn check_image_path<'a>(parts: impl IntoIterator<Item = &'a [u8]>) -> Result<(), ImageError> {
+    let mut len = 0;
+    for part in parts {
+        len += 1 + part.len();
+        if part.len() > MAX_NAME_LEN || len > MAX_PATH_LEN {
+            return Err(ImageError::InvalidPath(format!(
+                "name {:?} is longer than {MAX_NAME_LEN} bytes or its path longer than {MAX_PATH_LEN}",
+                String::from_utf8_lossy(&part[..part.len().min(64)])
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// The components of a [`LayerOp`] path (normalized, joined by `/`; empty for the root).
