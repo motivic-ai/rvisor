@@ -983,3 +983,53 @@ fn terminate_that_meets_a_racing_stop_cancels_it() {
         );
     }
 }
+
+#[test]
+fn a_bare_job_cannot_be_resumed_on_either_protocol() {
+    let stack = Stack::start_with(true);
+    let (status, body) = stack.post_as(
+        ADMIN_KEY,
+        "/v1/sandboxes",
+        &format!(
+            r#"{{"runtime":"bare","spec_digest":"{}","memory_mib":64}}"#,
+            hex(&[0x5c; 32])
+        ),
+    );
+    assert_eq!(status, 201, "{body}");
+    let job = job_id_of(&body);
+    let jobs_before = stack.log.list_jobs().len();
+
+    let (status, body) = stack.post_as(
+        ADMIN_KEY,
+        "/v1/sandboxes",
+        &restore_body("resume", &MANIFEST, 0x50, &job_field(job)),
+    );
+    assert_eq!(status, 400, "{body}");
+    assert!(body.contains("cannot be resumed"), "{body}");
+
+    let conn = ClientConn::connect(
+        stack.api.rpc_addr().unwrap(),
+        ClientConnectConfig::default(),
+    )
+    .expect("connect RVRP");
+    let err = EdgeServiceClient::new(conn)
+        .restore_sandbox(
+            &RestoreSandboxRequest {
+                request_id: [0x51; 16],
+                manifest_digest: MANIFEST,
+                mode: RestoreMode::Resume,
+                job_shard: job.shard,
+                job_seq: job.sequence,
+                tier: RpcTier::OnDemand,
+                preemption: RpcPreemption::Move,
+                wait_ready: false,
+                cpu_millis: 0,
+                memory_mib: 0,
+                name: String::new(),
+            },
+            &CallOptions::with_auth(ADMIN_KEY).with_deadline(Duration::from_secs(5)),
+        )
+        .unwrap_err();
+    assert_eq!(err.code, StatusCode::InvalidArgument, "{err:?}");
+    assert_eq!(stack.log.list_jobs().len(), jobs_before);
+}

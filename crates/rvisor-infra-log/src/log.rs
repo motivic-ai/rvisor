@@ -825,6 +825,13 @@ impl ShardLog {
                         got: request.kind,
                     });
                 }
+                if existing.create_request.runtime != request.runtime {
+                    return Err(LogError::JobRuntimeMismatch {
+                        job_id: target,
+                        expected: existing.create_request.runtime,
+                        got: request.runtime,
+                    });
+                }
                 target
             }
         };
@@ -1740,9 +1747,11 @@ impl ShardLog {
                                 assigned_job_id
                             )));
                         }
-                        if existing.create_request.kind != request.kind {
+                        if existing.create_request.kind != request.kind
+                            || existing.create_request.runtime != request.runtime
+                        {
                             return Err(LogError::Corruption(format!(
-                                "WAL resume kind mismatch for job {:?} at index {idx}",
+                                "WAL resume kind or runtime mismatch for job {:?} at index {idx}",
                                 assigned_job_id
                             )));
                         }

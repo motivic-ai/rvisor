@@ -215,6 +215,7 @@ impl ApiRpcHandler {
             record_version: RECORD_VERSION,
             blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
             kind: JobKind::Sandbox,
+            runtime: rvisor_protocol::JobRuntime::Rvisor,
             shape_class: 0,
             tenant_id: effective_tenant_id,
             request_id: raw_request_id,
@@ -238,6 +239,9 @@ impl ApiRpcHandler {
                         format!("sandbox {} not found", format_job_id(req.job_id)),
                     )
                 })?;
+            target
+                .resumable()
+                .map_err(|msg| RpcError::new(StatusCode::InvalidArgument, msg))?;
             job_req = target.apply(job_req);
         }
         if !manifest_allowed(&self.state, &job_req)
