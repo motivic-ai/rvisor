@@ -3357,3 +3357,240 @@ fn kvm_x86_64_huge_2m_concurrent_vcpu_live_split_and_promote_stress() {
     host.release_region(huge_reg.id).expect("release huge");
     host.release_region(code_reg.id).expect("release code");
 }
+
+/// Fallback-path injection coverage: exercises `KvmPlatform` with
+/// `KVM_CAP_SYNC_REGS` forced disabled (`has_sync_regs == false`) so every
+/// vCPU entry/exit takes the `KVM_SET_REGS` / `KVM_GET_REGS` / `KVM_SET_SREGS`
+/// ioctl fallback path across syscalls, `#PF` (READ/WRITE/EXEC), `fs_base`/`gs_base`
+/// TLS updates, multi-space `CR3` switching, in-flight `kick()`, FP state round-trip,
+/// and concurrent 2 MiB `PDE_PS` live split/promote quiescing.
+#[test]
+fn kvm_x86_64_no_sync_regs_ioctl_fallback_full_lifecycle() {
+    let registry = Arc::new(BackingRegistry::new());
+    let host = LinuxHost::with_registry(Arc::clone(&registry));
+    let kvm = match KvmPlatform::with_registry_without_sync_regs(Arc::clone(&registry)) {
+        Ok(k) => Arc::new(k),
+        Err(PlatformError::Unsupported) => {
+            eprintln!(
+                "skipping kvm_x86_64_no_sync_regs_ioctl_fallback_full_lifecycle: /dev/kvm unavailable"
+            );
+            return;
+        }
+        Err(e) => panic!("unexpected KvmPlatform::with_registry_without_sync_regs error: {e:?}"),
+    };
+    assert!(
+        !kvm.has_sync_regs(),
+        "injected KVM instance MUST disable KVM_CAP_SYNC_REGS"
+    );
+
+    const PAGE_USIZE: usize = PAGE_SIZE as usize;
+    let code_reg = host.alloc_backing(2 * PAGE_USIZE).expect("alloc code");
+    let data_reg = host.alloc_backing(2 * PAGE_USIZE).expect("alloc data");
+    let huge_reg = host.alloc_backing(HUGE_2M).expect("alloc 2M huge");
+    write_u64(data_reg.base, 0x18, 0xdead_beef_cafe_babe);
+    write_u64(data_reg.base, PAGE_USIZE + 0x18, 0x1122_3344_5566_7788);
+    write_u64(huge_reg.base, 0, 0xfeed_face_0000_0001);
+    write_u64(huge_reg.base, 511 * PAGE_USIZE, 0xfeed_face_0000_0511);
+
+    // Block 0 (+0x00): read fs:[0x18] -> rbx, store [rdi] = rbx (#PF on unmapped), SYS_getpid.
+    #[rustfmt::skip]
+    let block0: &[u8] = &[
+        0x64, 0x48, 0x8b, 0x1c, 0x25, 0x18, 0x00, 0x00, 0x00, // mov rbx, fs:[0x18]
+        0x48, 0x89, 0x1f,                                     // mov [rdi], rbx
+        0xb8, 0x27, 0x00, 0x00, 0x00,                         // mov eax, 39 (SYS_getpid)
+        0x0f, 0x05,                                           // syscall
+    ];
+    // Block 1 (+0x40): tight loop reading huge page ends + incrementing r12 (for kick + live split).
+    #[rustfmt::skip]
+    let block1: &[u8] = &[
+        0x48, 0x8b, 0x06,                   // mov rax, [rsi]
+        0x48, 0x8b, 0x1a,                   // mov rbx, [rdx]
+        0x49, 0xff, 0xc4,                   // inc r12
+        0xeb, 0xf5,                         // jmp -11
+    ];
+    write_bytes(code_reg.base, 0x00, block0);
+    write_bytes(code_reg.base, 0x40, block1);
+
+    let space_a = kvm.new_address_space().expect("space_a");
+    let space_b = kvm.new_address_space().expect("space_b");
+    let vcpu = kvm
+        .new_vcpu(&VcpuConfig {
+            id: VcpuId(1),
+            cpu_features: Default::default(),
+        })
+        .expect("new_vcpu");
+
+    let code_va = 0x0040_0000u64;
+    let tls_va = 0x0042_0000u64;
+    let fault_va = 0x0044_0000u64;
+    let huge_va = 0x0060_0000u64; // 2 MiB-aligned
+
+    for (sp, tls_off) in [(space_a, 0u64), (space_b, PAGE_SIZE)] {
+        kvm.map(
+            sp,
+            GuestRange::new(code_va, PAGE_SIZE),
+            MapSource::Extents(ExtentRun {
+                region: code_reg.id,
+                offset: 0,
+                len: PAGE_SIZE,
+            }),
+            Prot::READ.union(Prot::EXEC),
+        )
+        .expect("map code");
+        kvm.map(
+            sp,
+            GuestRange::new(tls_va, PAGE_SIZE),
+            MapSource::Extents(ExtentRun {
+                region: data_reg.id,
+                offset: tls_off,
+                len: PAGE_SIZE,
+            }),
+            Prot::READ,
+        )
+        .expect("map tls");
+    }
+
+    // 1. Space A: fs_base = tls_va -> #PF(WRITE) on unmapped fault_va -> demand-map -> resume -> Syscall.
+    let mut regs = X86_64::init_user_regs(code_va, 0x0041_0000);
+    regs.fs_base = tls_va;
+    regs.rdi = fault_va;
+    assert_eq!(
+        kvm.run(vcpu, space_a, &mut regs).expect("run fault"),
+        Exit::Fault {
+            addr: fault_va,
+            access: Access::WRITE,
+        }
+    );
+    assert_eq!(regs.rbx, 0xdead_beef_cafe_babe);
+    assert_eq!(regs.rip, code_va + 9);
+
+    kvm.map(
+        space_a,
+        GuestRange::new(fault_va, PAGE_SIZE),
+        MapSource::Extents(ExtentRun {
+            region: code_reg.id,
+            offset: PAGE_SIZE,
+            len: PAGE_SIZE,
+        }),
+        Prot::READ.union(Prot::WRITE),
+    )
+    .expect("demand-map fault_va");
+    assert_eq!(
+        kvm.run(vcpu, space_a, &mut regs).expect("run syscall"),
+        Exit::Syscall
+    );
+    assert_eq!(regs.orig_rax, 39);
+    assert_eq!(read_u64(code_reg.base, PAGE_USIZE), 0xdead_beef_cafe_babe);
+
+    // 2. Space B: CR3 switch + gs_base update + protect RO -> #PF(WRITE) on space_b.
+    kvm.map(
+        space_b,
+        GuestRange::new(fault_va, PAGE_SIZE),
+        MapSource::Extents(ExtentRun {
+            region: code_reg.id,
+            offset: PAGE_SIZE,
+            len: PAGE_SIZE,
+        }),
+        Prot::READ,
+    )
+    .expect("map RO fault_va in space_b");
+    let mut regs_b = X86_64::init_user_regs(code_va, 0x0041_0000);
+    regs_b.fs_base = tls_va;
+    regs_b.gs_base = tls_va + 0x10;
+    regs_b.rdi = fault_va;
+    assert_eq!(
+        kvm.run(vcpu, space_b, &mut regs_b)
+            .expect("run space_b RO fault"),
+        Exit::Fault {
+            addr: fault_va,
+            access: Access::WRITE,
+        }
+    );
+    assert_eq!(regs_b.rbx, 0x1122_3344_5566_7788);
+    assert_eq!(regs_b.gs_base, tls_va + 0x10);
+
+    // 3. FP state set/get round-trip under !has_sync_regs.
+    let mut fp_in = FpState::default_user();
+    fp_in.xmm_space[0] = [0x1357_9bdf_0123_4567, 0x89ab_cdef_fedc_ba98];
+    fp_in.xmm_space[15] = [0x2468_ace0_1111_2222, 0x3333_4444_5555_6666];
+    kvm.set_fp_state(vcpu, &fp_in.to_le_bytes())
+        .expect("set_fp_state");
+    let mut fp_out_bytes = [0u8; FpState::FXSAVE_SIZE];
+    kvm.get_fp_state(vcpu, &mut fp_out_bytes)
+        .expect("get_fp_state");
+    let fp_out = FpState::from_le_bytes(&fp_out_bytes);
+    assert_eq!(
+        fp_out.xmm_space[0],
+        [0x1357_9bdf_0123_4567, 0x89ab_cdef_fedc_ba98]
+    );
+    assert_eq!(
+        fp_out.xmm_space[15],
+        [0x2468_ace0_1111_2222, 0x3333_4444_5555_6666]
+    );
+
+    // 4. Concurrent 2 MiB PDE_PS live split/promote + Dekker quiesce + in-flight kick under !has_sync_regs.
+    let huge_src = MapSource::Extents(ExtentRun {
+        region: huge_reg.id,
+        offset: 0,
+        len: HUGE_2M_U64,
+    });
+    kvm.map(
+        space_a,
+        GuestRange::new(huge_va, HUGE_2M_U64),
+        huge_src,
+        Prot::READ.union(Prot::WRITE),
+    )
+    .expect("map 2M huge");
+    assert_eq!(kvm.page_table_stats(space_a).expect("stats").huge_pdes, 1);
+
+    let bar = Arc::new(std::sync::Barrier::new(2));
+    let kvm_t = Arc::clone(&kvm);
+    let bar_t = Arc::clone(&bar);
+    let runner = std::thread::spawn(move || {
+        let mut r = X86_64::init_user_regs(code_va + 0x40, 0x0041_0000);
+        r.rsi = huge_va;
+        r.rdx = huge_va + 511 * PAGE_SIZE;
+        r.r12 = 0;
+        bar_t.wait();
+        let exit = kvm_t.run(vcpu, space_a, &mut r).expect("run huge loop");
+        (exit, r)
+    });
+    bar.wait();
+    std::thread::sleep(Duration::from_millis(5));
+    for i in 0..6 {
+        if i % 2 == 0 {
+            kvm.protect(
+                space_a,
+                GuestRange::new(huge_va + 64 * PAGE_SIZE, PAGE_SIZE),
+                Prot::READ,
+            )
+            .expect("live split protect under !has_sync_regs");
+        } else {
+            kvm.unmap(
+                space_a,
+                GuestRange::new(huge_va + 64 * PAGE_SIZE, PAGE_SIZE),
+            )
+            .expect("live split unmap under !has_sync_regs");
+        }
+        kvm.map(
+            space_a,
+            GuestRange::new(huge_va, HUGE_2M_U64),
+            huge_src,
+            Prot::READ.union(Prot::WRITE),
+        )
+        .expect("live promote under !has_sync_regs");
+    }
+    kvm.kick(vcpu).expect("kick vcpu under !has_sync_regs");
+    let (exit, r_final) = runner.join().expect("join runner");
+    assert_eq!(exit, Exit::Kicked);
+    assert!(r_final.r12 > 0);
+    assert_eq!(r_final.rax, 0xfeed_face_0000_0001);
+    assert_eq!(r_final.rbx, 0xfeed_face_0000_0511);
+
+    kvm.destroy_vcpu(vcpu).expect("destroy_vcpu");
+    kvm.destroy_address_space(space_a).expect("destroy space_a");
+    kvm.destroy_address_space(space_b).expect("destroy space_b");
+    host.release_region(huge_reg.id).expect("release huge");
+    host.release_region(data_reg.id).expect("release data");
+    host.release_region(code_reg.id).expect("release code");
+}

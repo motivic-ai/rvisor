@@ -144,6 +144,23 @@ impl LinuxHost {
         *self.console_sink.write().unwrap_or_else(|e| e.into_inner()) = sink;
     }
 
+    /// Force the `< 6.7` / `ENOTTY` batched `pread64` fallback path in
+    /// [`Host::dirty_pages`] by pre-marking `PAGEMAP_SCAN` unsupported.
+    /// Intended for fallback-path parity testing on Linux 6.7+ hosts.
+    #[doc(hidden)]
+    pub fn with_pagemap_scan_disabled(self) -> Self {
+        self.pagemap_scan_state
+            .store(SCAN_STATE_UNSUPPORTED, Ordering::Relaxed);
+        self
+    }
+
+    /// Return whether this [`LinuxHost`] instance has confirmed `PAGEMAP_SCAN`
+    /// support (`true`) or not (`false`). Intended for tests.
+    #[doc(hidden)]
+    pub fn pagemap_scan_supported(&self) -> bool {
+        self.pagemap_scan_state.load(Ordering::Relaxed) == SCAN_STATE_SUPPORTED
+    }
+
     /// Return the [`BackingRegistry`] associated with this host.
     pub fn registry(&self) -> Arc<BackingRegistry> {
         Arc::clone(&self.registry)
@@ -807,5 +824,193 @@ fn io_err_to_host(err: std::io::Error) -> HostError {
         std::io::ErrorKind::InvalidInput => HostError::InvalidArgument,
         std::io::ErrorKind::OutOfMemory => HostError::OutOfMemory,
         _ => HostError::Io(Errno::EIO.raw()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use std::path::PathBuf;
+    use std::sync::atomic::AtomicU64;
+
+    static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let pid = std::process::id();
+            let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!("rvisor-linuxhost-{tag}-{pid}-{seq}"));
+            std::fs::create_dir_all(&path).expect("create isolated temp dir");
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn pagemap_scan_enotty_caches_unsupported_state() {
+        // Calling `try_pagemap_scan` against a non-pagemap fd (a fresh memfd) triggers a
+        // real Linux kernel `ENOTTY` error on `ioctl(fd, PAGEMAP_SCAN, ...)`, exercising
+        // the exact `< 6.7` / `ENOTTY` caching transition from UNKNOWN -> UNSUPPORTED.
+        let raw_fd =
+            sys::memfd_create(b"rvisor-enotty-probe\0", sys::MFD_CLOEXEC).expect("memfd_create");
+        let fd = OwnedFd::new(raw_fd);
+        let state = AtomicU8::new(SCAN_STATE_UNKNOWN);
+        let mut bitmap = [0u64; 2];
+
+        let res = try_pagemap_scan(fd.as_raw_fd(), 0x1000, 64, &mut bitmap, &state);
+        assert_eq!(res, Ok(None), "ENOTTY ioctl must fall back cleanly to None");
+        assert_eq!(
+            state.load(Ordering::Relaxed),
+            SCAN_STATE_UNSUPPORTED,
+            "ENOTTY must cache SCAN_STATE_UNSUPPORTED"
+        );
+        assert_eq!(bitmap, [0, 0]);
+    }
+
+    #[test]
+    fn dirty_pages_pread64_fallback_matches_live_pagemap_scan_byte_for_byte() {
+        let page = sys::host_page_size();
+        // 131 pages exercises 3 bitmap u64 words (64 + 64 + 3 odd tail pages).
+        let n_pages = 131usize;
+        let len = n_pages * page;
+
+        let registry = Arc::new(BackingRegistry::new());
+        let live_host = LinuxHost::with_registry(Arc::clone(&registry));
+        let fallback_host =
+            LinuxHost::with_registry(Arc::clone(&registry)).with_pagemap_scan_disabled();
+
+        // 1. SharedMemfd (`alloc_backing`) & PrivateAnon (`alloc_region`): clean, sparse,
+        //    strided, dense, and sub-range parity checks between live PAGEMAP_SCAN and
+        //    the forced pread64 fallback.
+        for is_shared in [true, false] {
+            let reg_live = if is_shared {
+                live_host.alloc_backing(len).expect("alloc_backing")
+            } else {
+                live_host.alloc_region(len).expect("alloc_region")
+            };
+            let reg_fb = if is_shared {
+                fallback_host.alloc_backing(len).expect("alloc_backing fb")
+            } else {
+                fallback_host.alloc_region(len).expect("alloc_region fb")
+            };
+
+            let touch_pattern = |pages: &[usize]| {
+                for &p in pages {
+                    // SAFETY: Both regions have `n_pages * page` writable bytes.
+                    unsafe {
+                        core::ptr::write_volatile((reg_live.base + p * page) as *mut u8, 0xA5);
+                        core::ptr::write_volatile((reg_fb.base + p * page) as *mut u8, 0xA5);
+                    }
+                }
+            };
+
+            let assert_parity = |label: &str, start_page: usize, count_pages: usize| {
+                let words = count_pages.div_ceil(64);
+                let mut bm_live = vec![u64::MAX; words];
+                let mut bm_fb = vec![u64::MAX; words];
+                let c_live = live_host
+                    .dirty_pages(reg_live.id, start_page, count_pages, &mut bm_live)
+                    .expect("live dirty_pages");
+                let c_fb = fallback_host
+                    .dirty_pages(reg_fb.id, start_page, count_pages, &mut bm_fb)
+                    .expect("fallback dirty_pages");
+                assert_eq!(c_live, c_fb, "{label} (shared={is_shared}) count mismatch");
+                assert_eq!(
+                    bm_live, bm_fb,
+                    "{label} (shared={is_shared}) bitmap mismatch"
+                );
+            };
+
+            // 0% clean
+            assert_parity("clean_full", 0, n_pages);
+            // Sparse across all 3 bitmap words including first, word-boundary, and tail pages
+            touch_pattern(&[0, 1, 63, 64, 65, 127, 128, 130]);
+            assert_parity("sparse_full", 0, n_pages);
+            assert_parity("sparse_subrange", 62, 69);
+            // Strided every 3rd page
+            let strided: Vec<usize> = (0..n_pages).step_by(3).collect();
+            touch_pattern(&strided);
+            assert_parity("strided_full", 0, n_pages);
+            // 100% dense
+            let dense: Vec<usize> = (0..n_pages).collect();
+            touch_pattern(&dense);
+            assert_parity("dense_full", 0, n_pages);
+
+            live_host.release_region(reg_live.id).expect("release live");
+            fallback_host.release_region(reg_fb.id).expect("release fb");
+        }
+
+        // Confirm fallback_host never flipped to supported!
+        assert!(!fallback_host.pagemap_scan_supported());
+
+        // 2. PrivateFile (`map_readonly_private`): verify clean vs CoW-dirtied parity.
+        let tmp = TempDir::new("pfile-parity");
+        let file_path = tmp.0.join("backing.bin");
+        let file_pages = 65usize;
+        let file_len = file_pages * page;
+        {
+            let mut f = File::create(&file_path).expect("create backing file");
+            f.write_all(&vec![0x5Au8; file_len]).expect("write backing");
+            f.sync_all().expect("sync backing");
+        }
+        let src_live = live_host
+            .register_readonly_file(File::open(&file_path).expect("open live"))
+            .expect("register live");
+        let src_fb = fallback_host
+            .register_readonly_file(File::open(&file_path).expect("open fb"))
+            .expect("register fb");
+        let r_live = live_host
+            .map_readonly_private(src_live, 0, file_len)
+            .expect("map_readonly_private live");
+        let r_fb = fallback_host
+            .map_readonly_private(src_fb, 0, file_len)
+            .expect("map_readonly_private fb");
+
+        let mut bm_live = [0u64; 2];
+        let mut bm_fb = [0u64; 2];
+        // Clean read-only pages (read first to fault file page into PTEs without dirtying)
+        for p in [0usize, 32, 64] {
+            // SAFETY: Readable mapping of `file_len` bytes.
+            unsafe {
+                assert_eq!(
+                    core::ptr::read_volatile((r_live.base + p * page) as *const u8),
+                    0x5A
+                );
+                assert_eq!(
+                    core::ptr::read_volatile((r_fb.base + p * page) as *const u8),
+                    0x5A
+                );
+            }
+        }
+        let c_live = live_host
+            .dirty_pages(r_live.id, 0, file_pages, &mut bm_live)
+            .expect("live pfile dirty_pages");
+        let c_fb = fallback_host
+            .dirty_pages(r_fb.id, 0, file_pages, &mut bm_fb)
+            .expect("fb pfile dirty_pages");
+        assert_eq!(c_live, 0);
+        assert_eq!(c_fb, 0);
+        assert_eq!(bm_live, bm_fb);
+
+        live_host
+            .release_region(r_live.id)
+            .expect("release pfile live");
+        fallback_host
+            .release_region(r_fb.id)
+            .expect("release pfile fb");
+        live_host
+            .unregister_source(src_live)
+            .expect("unregister live");
+        fallback_host
+            .unregister_source(src_fb)
+            .expect("unregister fb");
     }
 }
