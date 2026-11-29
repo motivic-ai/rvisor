@@ -29,6 +29,7 @@
 pub mod error;
 pub mod fdpass;
 pub mod memfd;
+pub mod nic;
 pub mod pair;
 pub mod ring;
 pub mod wake;
@@ -38,6 +39,12 @@ pub use fdpass::{
     MAX_FDS_PER_MSG, PeerCred, peer_cred, recv_all_fds, recv_fds, send_all_fds, send_fds,
 };
 pub use memfd::MemfdRegion;
+pub use nic::{
+    MIN_NIC_FRAME_META_VERSION, NIC_DEFAULT_CAPACITY, NIC_DEFAULT_MAX_MSG_LEN,
+    NIC_FLAG_CONTROL_ENDPOINT, NIC_FLAG_DEDICATED_INGRESS, NIC_FLAG_EGRESS, NIC_FLAG_GSO,
+    NIC_FLAG_RX_CSUM, NIC_FLAG_TX_CSUM, NIC_FRAME_META_LEN, NIC_FRAME_META_VERSION,
+    NIC_MAX_GSO_PAYLOAD_LEN, NicFrameMeta,
+};
 pub use pair::{RingEndpoint, RingPair, RingPairConfig};
 pub use ring::{
     DATA_OFFSET, DEFAULT_CAPACITY, DEFAULT_MAX_MSG_LEN, DEFAULT_SPIN_ITERS, FRAME_ALIGN,
@@ -45,6 +52,6 @@ pub use ring::{
     HEADER_OFF_FLAGS, HEADER_OFF_HEAD, HEADER_OFF_MAGIC, HEADER_OFF_MAX_MSG_LEN,
     HEADER_OFF_PROD_STATE, HEADER_OFF_TAIL, HEADER_OFF_VERSION, MAX_CAPACITY, MIN_CAPACITY,
     MIN_RING_VERSION, MultiProducer, RING_MAGIC, RING_VERSION, RingConfig, RingConsumer,
-    RingProducer, ShmRing, is_supported_ring_version,
+    RingProducer, ShmRing, StandbyRingConsumer, StandbyRingProducer, is_supported_ring_version,
 };
 pub use wake::EventFd;

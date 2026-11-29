@@ -145,6 +145,10 @@ impl WakeSender {
         signal_fd(self.fd.as_fd())
     }
 
+    pub(crate) fn as_fd(&self) -> BorrowedFd<'_> {
+        self.fd.as_fd()
+    }
+
     pub(crate) fn into_fd(self) -> OwnedFd {
         self.fd
     }
@@ -356,7 +360,10 @@ fn drain_fd(fd: BorrowedFd<'_>) -> Result<(), RingError> {
 /// Polls `fd` for readability until ready or `timeout` expires.
 ///
 /// Tracks an absolute deadline so `EINTR` retries never reset the caller's timeout.
-pub(crate) fn poll_readable(fd: BorrowedFd<'_>, timeout: Option<Duration>) -> Result<bool, RingError> {
+pub(crate) fn poll_readable(
+    fd: BorrowedFd<'_>,
+    timeout: Option<Duration>,
+) -> Result<bool, RingError> {
     let deadline = timeout.map(|d| Instant::now() + d);
 
     loop {

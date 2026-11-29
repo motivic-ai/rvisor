@@ -160,6 +160,16 @@ impl RingConfig {
         self
     }
 
+    /// Returns the default configuration sized for virtual NIC GSO/TSO rings (512 KiB capacity,
+    /// supporting 64 KiB payloads plus [`NIC_FRAME_META_LEN`](crate::NIC_FRAME_META_LEN)).
+    pub const fn nic_default() -> Self {
+        Self {
+            capacity: crate::nic::NIC_DEFAULT_CAPACITY,
+            max_msg_len: crate::nic::NIC_DEFAULT_MAX_MSG_LEN,
+            spin_iters: DEFAULT_SPIN_ITERS,
+        }
+    }
+
     /// Validates that `capacity` and `max_msg_len` satisfy ring invariants.
     pub fn validate(&self) -> Result<(), RingError> {
         if !self.capacity.is_power_of_two() {
@@ -679,9 +689,7 @@ impl RingProducer {
             return Err(RingError::Corrupted("consumer tail moved backwards"));
         }
         if tail > self.local_head {
-            return Err(RingError::Corrupted(
-                "consumer tail exceeded producer head",
-            ));
+            return Err(RingError::Corrupted("consumer tail exceeded producer head"));
         }
         if !tail.is_multiple_of(FRAME_ALIGN as u64) {
             return Err(RingError::Corrupted("consumer tail is not frame-aligned"));
@@ -905,6 +913,215 @@ impl RingProducer {
     pub fn into_multi_producer(self) -> MultiProducer {
         MultiProducer::new(self)
     }
+
+    /// Duplicates the `(shm_fd, prod_wake_rx_fd, cons_wake_tx_fd)` triple for handing this
+    /// producer endpoint over to a standby process during blue-green upgrade.
+    pub fn try_clone_handover_fds(&self) -> Result<(OwnedFd, OwnedFd, OwnedFd), RingError> {
+        Ok((
+            self.shm.try_clone_fd()?,
+            self.prod_wake_rx
+                .as_fd()
+                .try_clone_to_owned()
+                .map_err(RingError::Io)?,
+            self.cons_wake_tx
+                .as_fd()
+                .try_clone_to_owned()
+                .map_err(RingError::Io)?,
+        ))
+    }
+
+    /// Detaches this producer during a planned handover WITHOUT setting the shared `CLOSED` bit
+    /// so a committed [`StandbyRingProducer`] can seamlessly take over.
+    pub fn detach_for_handover(self) {
+        self.local_closed.store(true, Ordering::Release);
+    }
+
+    /// Returns the producer's monotonic byte cursor (`head`).
+    pub const fn producer_idx(&self) -> u64 {
+        self.local_head
+    }
+
+    /// Attempts to push up to `msgs.len()` framed messages without blocking.
+    ///
+    /// Returns `Ok(n)` with the number of messages pushed (`n >= 1`) when at least one message
+    /// succeeded; if `msgs` is empty returns `Ok(0)`; if the very first message fails, returns
+    /// that error.
+    pub fn try_push_batch<B: AsRef<[u8]>>(&mut self, msgs: &[B]) -> Result<usize, RingError> {
+        let mut pushed = 0usize;
+        for msg in msgs {
+            match self.try_push(msg.as_ref()) {
+                Ok(()) => pushed += 1,
+                Err(RingError::Full) if pushed > 0 => break,
+                Err(err) => {
+                    if pushed > 0 {
+                        return Ok(pushed);
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        Ok(pushed)
+    }
+
+    /// Reads every unconsumed frame in `[consumer_idx, self.producer_idx())` without mutating
+    /// ring indices or state flags.
+    ///
+    /// Used by a source worker switch during live migration or blue-green warden cutover to drain
+    /// in-flight RX frames after the frozen warden's published `consumer_idx` with zero dropped
+    /// or double-delivered packets.
+    pub fn drain_unconsumed_from(&self, consumer_idx: u64) -> Result<Vec<Vec<u8>>, RingError> {
+        if !consumer_idx.is_multiple_of(FRAME_ALIGN as u64) {
+            return Err(RingError::Corrupted("consumer_idx is not frame-aligned"));
+        }
+        if consumer_idx > self.local_head {
+            return Err(RingError::Corrupted("consumer_idx exceeds producer_idx"));
+        }
+        let avail = self.local_head - consumer_idx;
+        if avail > self.capacity as u64 {
+            return Err(RingError::Corrupted(
+                "unconsumed byte range exceeds ring capacity",
+            ));
+        }
+
+        let data_base = self.shm.data_ptr();
+        let mut cursor = consumer_idx;
+        let mut drained = Vec::new();
+
+        while cursor < self.local_head {
+            let remaining = self.local_head - cursor;
+            if remaining < FRAME_HEADER_SIZE as u64 {
+                return Err(RingError::Corrupted(
+                    "truncated frame header while draining unconsumed frames",
+                ));
+            }
+            let hdr_off = (cursor as usize) & self.mask;
+            // SAFETY: `data_base` is 4096-byte aligned, `hdr_off` is 8-byte aligned, and
+            // `hdr_off + 8 <= self.capacity`.
+            let (raw_len, raw_flags) = unsafe {
+                let len_raw = (*data_base.add(hdr_off).cast::<AtomicU32>()).load(Ordering::Acquire);
+                let flags_raw =
+                    (*data_base.add(hdr_off + 4).cast::<AtomicU32>()).load(Ordering::Acquire);
+                (u32::from_le(len_raw), u32::from_le(flags_raw))
+            };
+            if raw_flags != 0 {
+                return Err(RingError::Corrupted(
+                    "non-zero reserved frame flags while draining unconsumed frames",
+                ));
+            }
+            if raw_len > self.max_msg_len {
+                return Err(RingError::Corrupted(
+                    "frame length exceeds max_msg_len while draining unconsumed frames",
+                ));
+            }
+            let msg_len = raw_len as usize;
+            let frame_size = frame_size_for_payload(msg_len)?;
+            if (frame_size as u64) > remaining || frame_size > self.capacity as usize {
+                return Err(RingError::Corrupted(
+                    "frame extends past producer_idx while draining unconsumed frames",
+                ));
+            }
+
+            let mut buf = Vec::with_capacity(msg_len);
+            let payload_off = (hdr_off + FRAME_HEADER_SIZE) & self.mask;
+            let spare = &mut buf.spare_capacity_mut()[..msg_len];
+            // SAFETY: `data_base` is 4096-byte aligned, `capacity` is power-of-two >= 4096,
+            // `payload_off` is 8-byte aligned, and `msg_len <= capacity - 8`.
+            unsafe {
+                atomic_read_ring_bytes(data_base, self.capacity as usize, payload_off, spare);
+                buf.set_len(msg_len);
+            }
+            drained.push(buf);
+            cursor = cursor
+                .checked_add(frame_size as u64)
+                .ok_or(RingError::Corrupted("drain cursor overflow"))?;
+        }
+
+        Ok(drained)
+    }
+
+    /// Attaches to an existing shared-memory ring in standby mode without mutating `head`, `tail`,
+    /// or state bits. Dropping the returned [`StandbyRingProducer`] before
+    /// [`StandbyRingProducer::commit`] leaves the ring completely untouched.
+    pub fn attach_standby(
+        shm_fd: OwnedFd,
+        prod_wake_rx_fd: OwnedFd,
+        cons_wake_tx_fd: OwnedFd,
+        spin_iters: u32,
+    ) -> Result<StandbyRingProducer, RingError> {
+        let (shm, hdr) = attach_and_validate_shm(shm_fd)?;
+        let prod_wake_rx = WakeReceiver::from_fd(prod_wake_rx_fd)?;
+        let cons_wake_tx = WakeSender::from_fd(cons_wake_tx_fd)?;
+        Ok(StandbyRingProducer {
+            shm,
+            capacity: hdr.capacity,
+            max_msg_len: hdr.max_msg_len,
+            spin_iters,
+            prod_wake_rx,
+            cons_wake_tx,
+        })
+    }
+}
+
+/// Standby producer handle attached to an existing ring without mutating indices or state flags.
+///
+/// Dropping before [`Self::commit`] performs NO writes to shared memory and does NOT set
+/// `STATE_CLOSED`, allowing the previous active producer to resume over untouched state on
+/// blue-green upgrade rollback.
+#[derive(Debug)]
+pub struct StandbyRingProducer {
+    shm: Arc<ShmMapping>,
+    capacity: u32,
+    max_msg_len: u32,
+    spin_iters: u32,
+    prod_wake_rx: WakeReceiver,
+    cons_wake_tx: WakeSender,
+}
+
+impl StandbyRingProducer {
+    /// Activates this standby producer after the previous producer has retired, re-reading and
+    /// validating the latest `head`/`tail` cursors from shared memory.
+    pub fn commit(self) -> Result<RingProducer, RingError> {
+        let head = self.shm.head().load(Ordering::Acquire);
+        let tail = self.shm.tail().load(Ordering::Acquire);
+        if !head.is_multiple_of(FRAME_ALIGN as u64) || !tail.is_multiple_of(FRAME_ALIGN as u64) {
+            return Err(RingError::Corrupted(
+                "standby commit observed unaligned ring head or tail",
+            ));
+        }
+        if tail > head || (head - tail) > self.capacity as u64 {
+            return Err(RingError::Corrupted(
+                "standby commit observed inconsistent head/tail indices",
+            ));
+        }
+        self.shm
+            .prod_state()
+            .fetch_and(!STATE_CLOSED, Ordering::Release);
+        Ok(RingProducer::from_parts(
+            self.shm,
+            self.capacity,
+            self.max_msg_len,
+            self.spin_iters,
+            head,
+            tail,
+            self.prod_wake_rx,
+            self.cons_wake_tx,
+        ))
+    }
+
+    /// Returns the ring's data-region capacity in bytes.
+    pub const fn capacity(&self) -> u32 {
+        self.capacity
+    }
+
+    /// Returns the maximum payload length accepted per message.
+    pub const fn max_msg_len(&self) -> u32 {
+        self.max_msg_len
+    }
+
+    /// Duplicates the shared-memory backing file descriptor with `FD_CLOEXEC`.
+    pub fn try_clone_shm_fd(&self) -> Result<OwnedFd, RingError> {
+        self.shm.try_clone_fd()
+    }
 }
 
 impl Drop for RingProducer {
@@ -1017,9 +1234,7 @@ impl RingConsumer {
         }
         let avail = head - self.local_tail;
         if avail > self.capacity as u64 {
-            return Err(RingError::Corrupted(
-                "available bytes exceed ring capacity",
-            ));
+            return Err(RingError::Corrupted("available bytes exceed ring capacity"));
         }
         self.last_head = head;
 
@@ -1249,6 +1464,148 @@ impl RingConsumer {
     /// Sets the adaptive busy-spin iteration count used by [`Self::pop_blocking`].
     pub fn set_spin_iters(&mut self, spin_iters: u32) {
         self.spin_iters = spin_iters;
+    }
+
+    /// Duplicates the `(shm_fd, cons_wake_rx_fd, prod_wake_tx_fd)` triple for handing this
+    /// consumer endpoint over to a standby process during blue-green upgrade.
+    pub fn try_clone_handover_fds(&self) -> Result<(OwnedFd, OwnedFd, OwnedFd), RingError> {
+        Ok((
+            self.shm.try_clone_fd()?,
+            self.cons_wake_rx
+                .as_fd()
+                .try_clone_to_owned()
+                .map_err(RingError::Io)?,
+            self.prod_wake_tx
+                .as_fd()
+                .try_clone_to_owned()
+                .map_err(RingError::Io)?,
+        ))
+    }
+
+    /// Detaches this consumer during a planned handover WITHOUT setting the shared `CLOSED` bit
+    /// so a committed [`StandbyRingConsumer`] can seamlessly take over.
+    pub fn detach_for_handover(self) {
+        self.local_closed.store(true, Ordering::Release);
+    }
+
+    /// Returns the consumer's exact monotonic byte cursor (`tail`).
+    pub const fn consumer_idx(&self) -> u64 {
+        self.local_tail
+    }
+
+    /// Attempts to pop up to `max_items` framed messages without blocking, appending each message
+    /// into `out`.
+    pub fn try_pop_batch(
+        &mut self,
+        out: &mut Vec<Vec<u8>>,
+        max_items: usize,
+    ) -> Result<usize, RingError> {
+        if max_items == 0 {
+            return Ok(0);
+        }
+        let mut popped = 0usize;
+        while popped < max_items {
+            let mut buf = Vec::new();
+            match self.try_pop(&mut buf) {
+                Ok(_) => {
+                    out.push(buf);
+                    popped += 1;
+                }
+                Err(RingError::Empty) if popped > 0 => break,
+                Err(RingError::Closed) if popped > 0 => break,
+                Err(err) => {
+                    if popped > 0 {
+                        return Ok(popped);
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        Ok(popped)
+    }
+
+    /// Attaches to an existing shared-memory ring in standby mode without mutating `head`, `tail`,
+    /// or state bits. Dropping the returned [`StandbyRingConsumer`] before
+    /// [`StandbyRingConsumer::commit`] leaves the ring completely untouched.
+    pub fn attach_standby(
+        shm_fd: OwnedFd,
+        cons_wake_rx_fd: OwnedFd,
+        prod_wake_tx_fd: OwnedFd,
+        spin_iters: u32,
+    ) -> Result<StandbyRingConsumer, RingError> {
+        let (shm, hdr) = attach_and_validate_shm(shm_fd)?;
+        let cons_wake_rx = WakeReceiver::from_fd(cons_wake_rx_fd)?;
+        let prod_wake_tx = WakeSender::from_fd(prod_wake_tx_fd)?;
+        Ok(StandbyRingConsumer {
+            shm,
+            capacity: hdr.capacity,
+            max_msg_len: hdr.max_msg_len,
+            spin_iters,
+            cons_wake_rx,
+            prod_wake_tx,
+        })
+    }
+}
+
+/// Standby consumer handle attached to an existing ring without mutating indices or state flags.
+///
+/// Dropping before [`Self::commit`] performs NO writes to shared memory and does NOT set
+/// `STATE_CLOSED`, allowing the previous active consumer to resume over untouched state on
+/// blue-green upgrade rollback.
+#[derive(Debug)]
+pub struct StandbyRingConsumer {
+    shm: Arc<ShmMapping>,
+    capacity: u32,
+    max_msg_len: u32,
+    spin_iters: u32,
+    cons_wake_rx: WakeReceiver,
+    prod_wake_tx: WakeSender,
+}
+
+impl StandbyRingConsumer {
+    /// Activates this standby consumer after the previous consumer has retired, re-reading and
+    /// validating the latest `head`/`tail` cursors from shared memory.
+    pub fn commit(self) -> Result<RingConsumer, RingError> {
+        let head = self.shm.head().load(Ordering::Acquire);
+        let tail = self.shm.tail().load(Ordering::Acquire);
+        if !head.is_multiple_of(FRAME_ALIGN as u64) || !tail.is_multiple_of(FRAME_ALIGN as u64) {
+            return Err(RingError::Corrupted(
+                "standby commit observed unaligned ring head or tail",
+            ));
+        }
+        if tail > head || (head - tail) > self.capacity as u64 {
+            return Err(RingError::Corrupted(
+                "standby commit observed inconsistent head/tail indices",
+            ));
+        }
+        self.shm
+            .cons_state()
+            .fetch_and(!STATE_CLOSED, Ordering::Release);
+        Ok(RingConsumer::from_parts(
+            self.shm,
+            self.capacity,
+            self.max_msg_len,
+            self.spin_iters,
+            head,
+            tail,
+            self.cons_wake_rx,
+            self.prod_wake_tx,
+        ))
+    }
+
+    /// Returns the ring's data-region capacity in bytes.
+    pub const fn capacity(&self) -> u32 {
+        self.capacity
+    }
+
+    /// Returns the maximum payload length accepted per message.
+    pub const fn max_msg_len(&self) -> u32 {
+        self.max_msg_len
+    }
+
+    /// Duplicates the shared-memory backing file descriptor with `FD_CLOEXEC`.
+    pub fn try_clone_shm_fd(&self) -> Result<OwnedFd, RingError> {
+        self.shm.try_clone_fd()
     }
 }
 

@@ -22,9 +22,10 @@ use rvisor_ring::{
     DATA_OFFSET, DEFAULT_SPIN_ITERS, EventFd, FRAME_HEADER_SIZE, HEADER_OFF_CAPACITY,
     HEADER_OFF_DATA_OFFSET, HEADER_OFF_FLAGS, HEADER_OFF_HEAD, HEADER_OFF_MAGIC,
     HEADER_OFF_MAX_MSG_LEN, HEADER_OFF_TAIL, HEADER_OFF_VERSION, MAX_CAPACITY, MAX_FDS_PER_MSG,
-    MIN_CAPACITY, MemfdRegion, RING_VERSION, RingConfig, RingConsumer, RingError, RingPair,
-    RingPairConfig, RingProducer, ShmRing, peer_cred, recv_all_fds, recv_fds, send_all_fds,
-    send_fds,
+    MIN_CAPACITY, MemfdRegion, NIC_FLAG_DEDICATED_INGRESS, NIC_FLAG_EGRESS, NIC_FLAG_GSO,
+    NIC_FLAG_TX_CSUM, NIC_MAX_GSO_PAYLOAD_LEN, NicFrameMeta, RING_VERSION, RingConfig,
+    RingConsumer, RingError, RingPair, RingPairConfig, RingProducer, ShmRing, peer_cred,
+    recv_all_fds, recv_fds, send_all_fds, send_fds,
 };
 
 /// Unique per-test temporary directory removed automatically on drop.
@@ -433,9 +434,8 @@ fn peer_close_wakes_blocked_producer() {
         prod.try_push(&full_chunk).unwrap();
     }
 
-    let prod_thread = thread::spawn(move || {
-        prod.push_blocking(&full_chunk, Some(Duration::from_secs(5)))
-    });
+    let prod_thread =
+        thread::spawn(move || prod.push_blocking(&full_chunk, Some(Duration::from_secs(5))));
     thread::sleep(Duration::from_millis(30));
     drop(cons);
     assert!(matches!(
@@ -483,7 +483,14 @@ fn adversarial_corrupted_header_rejected_on_attach() {
         let w2 = EventFd::new().unwrap();
         let wake_rx = w1.as_fd().try_clone_to_owned().unwrap();
         let wake_tx = w2.as_fd().try_clone_to_owned().unwrap();
-        (prod, cons, shm_for_attach, shm_for_corrupt, wake_rx, wake_tx)
+        (
+            prod,
+            cons,
+            shm_for_attach,
+            shm_for_corrupt,
+            wake_rx,
+            wake_tx,
+        )
     };
 
     // Bad magic
@@ -583,8 +590,8 @@ fn adversarial_corrupted_header_rejected_on_attach() {
     // On Linux, unsealed memfd without F_SEAL_SHRINK must be rejected by attach.
     #[cfg(target_os = "linux")]
     {
-        let unsealed = MemfdRegion::create("unsealed-attack", DATA_OFFSET + MIN_CAPACITY as usize)
-            .unwrap();
+        let unsealed =
+            MemfdRegion::create("unsealed-attack", DATA_OFFSET + MIN_CAPACITY as usize).unwrap();
         unsealed.write_at(HEADER_OFF_MAGIC, b"RVSR").unwrap();
         unsealed
             .write_at(HEADER_OFF_VERSION, &RING_VERSION.to_le_bytes())
@@ -622,9 +629,15 @@ fn adversarial_runtime_corruption_returns_corrupted_without_panic() {
         let (_prod, mut cons) = ShmRing::create_pair(cfg).unwrap();
         let region = MemfdRegion::from_fd(cons.try_clone_shm_fd().unwrap()).unwrap();
         region
-            .write_at(HEADER_OFF_HEAD, &(u64::from(MIN_CAPACITY) + 8).to_ne_bytes())
+            .write_at(
+                HEADER_OFF_HEAD,
+                &(u64::from(MIN_CAPACITY) + 8).to_ne_bytes(),
+            )
             .unwrap();
-        assert!(matches!(cons.try_pop(&mut out), Err(RingError::Corrupted(_))));
+        assert!(matches!(
+            cons.try_pop(&mut out),
+            Err(RingError::Corrupted(_))
+        ));
     }
 
     // 2. Producer head unaligned.
@@ -634,7 +647,10 @@ fn adversarial_runtime_corruption_returns_corrupted_without_panic() {
         region
             .write_at(HEADER_OFF_HEAD, &13u64.to_ne_bytes())
             .unwrap();
-        assert!(matches!(cons.try_pop(&mut out), Err(RingError::Corrupted(_))));
+        assert!(matches!(
+            cons.try_pop(&mut out),
+            Err(RingError::Corrupted(_))
+        ));
     }
 
     // 3. Producer head moves backwards.
@@ -647,7 +663,10 @@ fn adversarial_runtime_corruption_returns_corrupted_without_panic() {
         region
             .write_at(HEADER_OFF_HEAD, &8u64.to_ne_bytes())
             .unwrap();
-        assert!(matches!(cons.try_pop(&mut out), Err(RingError::Corrupted(_))));
+        assert!(matches!(
+            cons.try_pop(&mut out),
+            Err(RingError::Corrupted(_))
+        ));
     }
 
     // 4. Frame length exceeds max_msg_len (and u32::MAX overflow test).
@@ -658,7 +677,10 @@ fn adversarial_runtime_corruption_returns_corrupted_without_panic() {
         region
             .write_at(DATA_OFFSET, &bad_len.to_le_bytes())
             .unwrap();
-        assert!(matches!(cons.try_pop(&mut out), Err(RingError::Corrupted(_))));
+        assert!(matches!(
+            cons.try_pop(&mut out),
+            Err(RingError::Corrupted(_))
+        ));
     }
 
     // 5. Frame length <= max_msg_len but exceeds available bytes (head - tail).
@@ -667,10 +689,11 @@ fn adversarial_runtime_corruption_returns_corrupted_without_panic() {
         let region = MemfdRegion::from_fd(cons.try_clone_shm_fd().unwrap()).unwrap();
         prod.try_push(b"tiny").unwrap(); // advances head by 16
         // Forge frame length = 512 (<= max_msg_len=1024, but frame_size=520 > avail=16).
-        region
-            .write_at(DATA_OFFSET, &512u32.to_le_bytes())
-            .unwrap();
-        assert!(matches!(cons.try_pop(&mut out), Err(RingError::Corrupted(_))));
+        region.write_at(DATA_OFFSET, &512u32.to_le_bytes()).unwrap();
+        assert!(matches!(
+            cons.try_pop(&mut out),
+            Err(RingError::Corrupted(_))
+        ));
     }
 
     // 6. Non-zero reserved frame flags.
@@ -681,7 +704,10 @@ fn adversarial_runtime_corruption_returns_corrupted_without_panic() {
         region
             .write_at(DATA_OFFSET + 4, &0xDEAD_BEEFu32.to_le_bytes())
             .unwrap();
-        assert!(matches!(cons.try_pop(&mut out), Err(RingError::Corrupted(_))));
+        assert!(matches!(
+            cons.try_pop(&mut out),
+            Err(RingError::Corrupted(_))
+        ));
     }
 
     // 7. Malicious consumer advances tail past head or moves tail backwards.
@@ -705,7 +731,10 @@ fn adversarial_runtime_corruption_returns_corrupted_without_panic() {
         region
             .write_at(HEADER_OFF_TAIL, &64u64.to_ne_bytes())
             .unwrap();
-        assert!(matches!(cons.try_pop(&mut out), Err(RingError::Corrupted(_))));
+        assert!(matches!(
+            cons.try_pop(&mut out),
+            Err(RingError::Corrupted(_))
+        ));
     }
 }
 
@@ -776,7 +805,10 @@ fn scm_rights_single_multi_and_peercred() {
     assert_eq!(&buf[..rn], b"one");
     assert_eq!(fds.len(), 1);
     let recv_mem = MemfdRegion::from_fd(fds.into_iter().next().unwrap()).unwrap();
-    assert_eq!(recv_mem.read_at_private(0, 16).unwrap(), b"hello-scm-rights");
+    assert_eq!(
+        recv_mem.read_at_private(0, 16).unwrap(),
+        b"hello-scm-rights"
+    );
 
     // Multi-fd transfer (16 distinct memfds).
     let regions: Vec<MemfdRegion> = (0..16u32)
@@ -920,11 +952,8 @@ fn ring_pair_create_and_handshake_over_unix_socket() {
             ep.recv_blocking(&mut req, Some(Duration::from_secs(5)))
                 .unwrap();
             assert_eq!(req, format!("req-{i}").as_bytes());
-            ep.send_blocking(
-                format!("resp-{i}").as_bytes(),
-                Some(Duration::from_secs(5)),
-            )
-            .unwrap();
+            ep.send_blocking(format!("resp-{i}").as_bytes(), Some(Duration::from_secs(5)))
+                .unwrap();
         }
 
         // Receive a MemfdRegion over the endpoint's companion Unix socket.
@@ -949,7 +978,9 @@ fn ring_pair_create_and_handshake_over_unix_socket() {
 
     let dirty = MemfdRegion::create("dirty-extent", 4096).unwrap();
     dirty.write_at(0, b"dirty-pages!").unwrap();
-    client_ep.send_all_fds(b"put-dirty", &[dirty.as_fd()]).unwrap();
+    client_ep
+        .send_all_fds(b"put-dirty", &[dirty.as_fd()])
+        .unwrap();
 
     server_thread.join().unwrap();
 }
@@ -1013,11 +1044,8 @@ fn cross_process_ring_pair_handshake_and_peercred() {
 
     let (server_sock, _) = listener.accept().unwrap();
 
-    let cfg = RingPairConfig::symmetric(
-        RingConfig::new(8 * 1024, 1024)
-            .unwrap()
-            .with_spin_iters(0),
-    );
+    let cfg =
+        RingPairConfig::symmetric(RingConfig::new(8 * 1024, 1024).unwrap().with_spin_iters(0));
     let mut ep = RingPair::send_to_peer(&server_sock, cfg).unwrap();
 
     // Verify SO_PEERCRED on the RingEndpoint reports the real distinct child PID!
@@ -1189,4 +1217,161 @@ fn memfd_region_truncation_returns_clean_error_with_zero_sigbus() {
     stop.store(true, Ordering::Relaxed);
     truncator.join().unwrap();
     assert!(ok_reads + truncated_reads == 2000);
+}
+
+#[test]
+fn nic_64k_gso_frame_meta_and_batch_transfer() {
+    let cfg = RingConfig::nic_default();
+    let (mut tx, mut rx) = ShmRing::create_pair(cfg).expect("create NIC GSO ring");
+
+    // Send a full 65,536-byte GSO TCP segment prefixed with NicFrameMeta.
+    let gso_payload: Vec<u8> = (0..NIC_MAX_GSO_PAYLOAD_LEN as usize)
+        .map(|i| (i.wrapping_mul(31) ^ (i >> 8)) as u8)
+        .collect();
+    let meta = NicFrameMeta::new(
+        NIC_FLAG_TX_CSUM | NIC_FLAG_GSO | NIC_FLAG_EGRESS,
+        1448,
+        NIC_MAX_GSO_PAYLOAD_LEN,
+    );
+    let encoded = meta
+        .encode_frame(&gso_payload)
+        .expect("encode 64 KiB GSO frame");
+
+    let small_meta = NicFrameMeta::new(NIC_FLAG_DEDICATED_INGRESS, 0, 5);
+    let small_frame = small_meta
+        .encode_frame(b"hello")
+        .expect("encode small frame");
+
+    let pushed = tx
+        .try_push_batch(&[encoded.as_slice(), small_frame.as_slice()])
+        .expect("batch push");
+    assert_eq!(pushed, 2);
+
+    let mut popped = Vec::new();
+    let n = rx.try_pop_batch(&mut popped, 8).expect("batch pop");
+    assert_eq!(n, 2);
+
+    let (m0, p0) = NicFrameMeta::decode_frame(&popped[0]).expect("decode GSO frame");
+    assert_eq!(m0, meta);
+    assert_eq!(p0, gso_payload.as_slice());
+
+    let (m1, p1) = NicFrameMeta::decode_frame(&popped[1]).expect("decode small frame");
+    assert_eq!(m1, small_meta);
+    assert_eq!(p1, b"hello");
+
+    // Reject invalid NicFrameMeta inputs cleanly.
+    let bad_gso = NicFrameMeta::new(NIC_FLAG_GSO, 0, 100);
+    assert!(bad_gso.encode().is_err());
+    let mut bad_reserved = meta.encode().unwrap();
+    bad_reserved[6] = 1;
+    assert!(NicFrameMeta::decode(&bad_reserved).is_err());
+}
+
+#[test]
+fn move_cutover_consumer_idx_and_drain_unconsumed_zero_duplicates() {
+    let cfg = RingConfig::new(64 * 1024, 4096).unwrap();
+    let (mut switch_tx, mut warden_rx) = ShmRing::create_pair(cfg).unwrap();
+
+    // Switch pushes 20 frames (crossing wrap-around with earlier activity).
+    for i in 0..50u32 {
+        let msg = format!("warmup-{i:04}-{}", "x".repeat(1200));
+        switch_tx.try_push(msg.as_bytes()).unwrap();
+        let mut tmp = Vec::new();
+        warden_rx.try_pop(&mut tmp).unwrap();
+    }
+
+    let mut expected_all = Vec::new();
+    for i in 0..20u32 {
+        let msg = format!("pkt-{i:04}-payload").into_bytes();
+        switch_tx.try_push(&msg).unwrap();
+        expected_all.push(msg);
+    }
+
+    // Warden consumes first 7 frames, then freezes and publishes its exact `consumer_idx`.
+    let mut delivered = Vec::new();
+    for _ in 0..7 {
+        let mut buf = Vec::new();
+        warden_rx.try_pop(&mut buf).unwrap();
+        delivered.push(buf);
+    }
+    let frozen_consumer_idx = warden_rx.consumer_idx();
+    assert!(frozen_consumer_idx < switch_tx.producer_idx());
+
+    // Source switch drains unconsumed RX frames from `frozen_consumer_idx` to forward to target.
+    let forwarded = switch_tx
+        .drain_unconsumed_from(frozen_consumer_idx)
+        .expect("drain unconsumed frames");
+    assert_eq!(forwarded.len(), 13);
+
+    delivered.extend(forwarded);
+    assert_eq!(
+        delivered, expected_all,
+        "every packet delivered exactly once with zero duplicates and zero drops"
+    );
+
+    // Invalid consumer_idx values are rejected cleanly.
+    assert!(matches!(
+        switch_tx.drain_unconsumed_from(frozen_consumer_idx + 1),
+        Err(RingError::Corrupted(_))
+    ));
+    assert!(matches!(
+        switch_tx.drain_unconsumed_from(switch_tx.producer_idx() + 8),
+        Err(RingError::Corrupted(_))
+    ));
+}
+
+#[test]
+fn standby_attach_rollback_leaves_ring_untouched_and_commit_hands_over_cleanly() {
+    let cfg = RingConfig::new(64 * 1024, 4096).unwrap();
+    let (mut tx, mut rx) = ShmRing::create_pair(cfg).unwrap();
+
+    tx.try_push(b"msg-1").unwrap();
+    tx.try_push(b"msg-2").unwrap();
+
+    let mut out = Vec::new();
+    rx.try_pop(&mut out).unwrap();
+    assert_eq!(out, b"msg-1");
+
+    // 1. Standby consumer attaches, then dies/drops BEFORE commit -> active ring is untouched!
+    let (shm_fd, w_rx, w_tx) = rx.try_clone_handover_fds().unwrap();
+    let failed_standby = RingConsumer::attach_standby(shm_fd, w_rx, w_tx, DEFAULT_SPIN_ITERS)
+        .expect("attach standby consumer");
+    drop(failed_standby);
+    assert!(
+        !tx.is_closed() && !rx.is_closed(),
+        "dropping uncommitted standby must NOT close active ring"
+    );
+
+    // Old consumer resumes cleanly and receives msg-2 and a newly pushed msg-3.
+    tx.try_push(b"msg-3").unwrap();
+    rx.try_pop(&mut out).unwrap();
+    assert_eq!(out, b"msg-2");
+
+    // 2. Successful blue-green commit: standby attaches, old consumer retires via
+    // `detach_for_handover`, standby commits and picks up msg-3 + msg-4 seamlessly!
+    let (shm_fd, w_rx, w_tx) = rx.try_clone_handover_fds().unwrap();
+    let standby_rx = RingConsumer::attach_standby(shm_fd, w_rx, w_tx, DEFAULT_SPIN_ITERS)
+        .expect("attach standby consumer 2");
+    rx.detach_for_handover();
+    let mut new_rx = standby_rx.commit().expect("commit standby consumer");
+
+    tx.try_push(b"msg-4").unwrap();
+    new_rx.try_pop(&mut out).unwrap();
+    assert_eq!(out, b"msg-3");
+    new_rx.try_pop(&mut out).unwrap();
+    assert_eq!(out, b"msg-4");
+
+    // 3. Producer standby rollback + commit works symmetrically.
+    let (p_shm, p_rx, p_tx) = tx.try_clone_handover_fds().unwrap();
+    let aborted_prod = RingProducer::attach_standby(p_shm, p_rx, p_tx, DEFAULT_SPIN_ITERS).unwrap();
+    drop(aborted_prod);
+    assert!(!tx.is_closed() && !new_rx.is_closed());
+
+    let (p_shm, p_rx, p_tx) = tx.try_clone_handover_fds().unwrap();
+    let standby_prod = RingProducer::attach_standby(p_shm, p_rx, p_tx, DEFAULT_SPIN_ITERS).unwrap();
+    tx.detach_for_handover();
+    let mut new_tx = standby_prod.commit().expect("commit standby producer");
+    new_tx.try_push(b"msg-5-from-new-tx").unwrap();
+    new_rx.try_pop(&mut out).unwrap();
+    assert_eq!(out, b"msg-5-from-new-tx");
 }

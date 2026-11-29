@@ -238,8 +238,13 @@ pub fn recv_fds(
         let mut cmsg = unsafe { libc::CMSG_FIRSTHDR(&msg) };
         while !cmsg.is_null() {
             // SAFETY: `cmsg` was returned by `CMSG_FIRSTHDR`/`CMSG_NXTHDR` within `cmsg_buf`.
-            let (level, ty, cmsg_len) =
-                unsafe { ((*cmsg).cmsg_level, (*cmsg).cmsg_type, (*cmsg).cmsg_len as usize) };
+            let (level, ty, cmsg_len) = unsafe {
+                (
+                    (*cmsg).cmsg_level,
+                    (*cmsg).cmsg_type,
+                    (*cmsg).cmsg_len as usize,
+                )
+            };
 
             if level == libc::SOL_SOCKET && ty == libc::SCM_RIGHTS {
                 if cmsg_len < header_len {
@@ -250,10 +255,12 @@ pub fn recv_fds(
                     // SAFETY: `cmsg` is valid and within `cmsg_buf`.
                     let data_ptr = unsafe { libc::CMSG_DATA(cmsg) };
                     let data_start = data_ptr as usize;
-                    let data_end = data_start.saturating_add(fd_count * core::mem::size_of::<RawFd>());
+                    let data_end =
+                        data_start.saturating_add(fd_count * core::mem::size_of::<RawFd>());
 
                     if data_start < buf_start || data_end > buf_end {
-                        parse_err = Some(RingError::Protocol("SCM_RIGHTS cmsg extends past buffer"));
+                        parse_err =
+                            Some(RingError::Protocol("SCM_RIGHTS cmsg extends past buffer"));
                     } else {
                         for idx in 0..fd_count {
                             // SAFETY: `idx * size_of::<RawFd>()` is within `[data_start, data_end]`
@@ -430,8 +437,8 @@ pub fn recv_all_fds(
             });
         }
         let cont_fds = u16::from_le_bytes([hdr_cont[6], hdr_cont[7]]) as usize;
-        let fd_offset = u32::from_le_bytes([hdr_cont[8], hdr_cont[9], hdr_cont[10], hdr_cont[11]])
-            as usize;
+        let fd_offset =
+            u32::from_le_bytes([hdr_cont[8], hdr_cont[9], hdr_cont[10], hdr_cont[11]]) as usize;
         let reserved = u32::from_le_bytes([hdr_cont[12], hdr_cont[13], hdr_cont[14], hdr_cont[15]]);
 
         if reserved != 0

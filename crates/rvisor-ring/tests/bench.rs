@@ -16,9 +16,7 @@ use std::os::unix::net::UnixStream;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use rvisor_ring::{
-    MemfdRegion, RingConfig, RingPair, RingPairConfig, ShmRing, recv_fds, send_fds,
-};
+use rvisor_ring::{MemfdRegion, RingConfig, RingPair, RingPairConfig, ShmRing, recv_fds, send_fds};
 
 fn percentile_ns(sorted: &[u64], pct: f64) -> u64 {
     if sorted.is_empty() {
@@ -104,7 +102,12 @@ fn bench_ping_pong_latency_spin_vs_eventfd() {
     for (label, spin_iters, samples, sleep_gap) in [
         ("adaptive-spin (spin=4096)", 4096u32, samples_spin, false),
         ("eventfd-wakeup (spin=0)  ", 0u32, samples_wake, false),
-        ("eventfd-idle   (spin=0)  ", 0u32, samples_wake.min(2000), true),
+        (
+            "eventfd-idle   (spin=0)  ",
+            0u32,
+            samples_wake.min(2000),
+            true,
+        ),
     ] {
         let cfg = RingPairConfig::symmetric(
             RingConfig::new(64 * 1024, 4096)

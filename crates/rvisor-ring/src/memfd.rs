@@ -241,9 +241,7 @@ pub(crate) fn create_anonymous_shm_fd(
     seal_size: bool,
 ) -> Result<OwnedFd, RingError> {
     if name.is_empty() || name.len() > MAX_MEMFD_NAME_LEN {
-        return Err(RingError::InvalidConfig(
-            "memfd name must be 1..=240 bytes",
-        ));
+        return Err(RingError::InvalidConfig("memfd name must be 1..=240 bytes"));
     }
     let c_name =
         CString::new(name).map_err(|_| RingError::InvalidConfig("memfd name contains NUL byte"))?;
