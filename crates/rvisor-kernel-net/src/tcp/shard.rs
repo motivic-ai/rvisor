@@ -3349,6 +3349,8 @@ impl TcpShard {
         emitted_any
     }
 
+    #[cold]
+    #[inline(never)]
     fn enter_fast_recovery(
         &mut self,
         idx: usize,
@@ -3373,6 +3375,8 @@ impl TcpShard {
         );
     }
 
+    #[cold]
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn retransmit_range(
         &mut self,
