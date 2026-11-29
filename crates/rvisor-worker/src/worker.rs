@@ -370,6 +370,7 @@ struct WardenRenewQueue {
 pub struct WorkerShared {
     blob_dir: PathBuf,
     warden_bin: PathBuf,
+    inherit_warden_stdout: bool,
     journal: JournalStore,
     negotiated_protocol_version: u16,
     telemetry_interval_ms: u32,
@@ -627,6 +628,7 @@ impl WorkerShared {
         socket_path: &Path,
         exit_journal_path: &Path,
     ) {
+        crate::stage_trace::emit("exit_recorded", record.job_id);
         let persisted = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let now_ms = now_unix_ms();
@@ -1018,6 +1020,7 @@ pub fn run(config: WorkerConfig) -> io::Result<()> {
             warden_bin: warden_bin.clone(),
             blob_dir: config.blob_dir.clone(),
             socket_dir: journal.dir().to_path_buf(),
+            inherit_stdout: config.inherit_warden_stdout,
         })?
     } else {
         WardenPool::disabled()
@@ -1050,6 +1053,7 @@ pub fn run(config: WorkerConfig) -> io::Result<()> {
     let shared = Arc::new(WorkerShared {
         blob_dir: config.blob_dir,
         warden_bin,
+        inherit_warden_stdout: config.inherit_warden_stdout,
         journal,
         negotiated_protocol_version,
         telemetry_interval_ms: join_resp.telemetry_interval_ms,
@@ -1477,6 +1481,7 @@ fn handle_spawn_batch(
     // Lease and leader term fencing are re-verified inside the mutex per item
     // so concurrent term updates or lease expiration cannot race across items.
     for item in batch.items {
+        crate::stage_trace::emit("worker_recv", item.job_id);
         process_single_spawn_item(
             shared,
             writer,
@@ -1786,6 +1791,12 @@ fn admit_fresh_item(
     }
 
     let prestarted = shared.pool.try_acquire();
+    let pool_stage = if prestarted.is_some() {
+        "pool_hit"
+    } else {
+        "pool_miss"
+    };
+    crate::stage_trace::emit(pool_stage, item.job_id);
     let (socket_path, exit_journal_path) = if let Some(ref pre) = prestarted {
         (
             pre.socket_path().to_path_buf(),
@@ -1857,6 +1868,7 @@ fn admit_fresh_item(
         socket_path,
         exit_journal_path,
         warden_bin: shared.warden_bin.clone(),
+        inherit_warden_stdout: shared.inherit_warden_stdout,
         blob_dir: shared.blob_dir.clone(),
         correlation_id,
         reply_writer: Arc::clone(writer),
@@ -3007,6 +3019,7 @@ fn run_exit_outbox_flusher(shared: Arc<WorkerShared>, cp_writer: Arc<FrameWriter
             if cp_writer.send(&msg, corr).is_err() {
                 return;
             }
+            crate::stage_trace::emit("exit_sent", record.job_id);
         }
 
         // Sleep until either a new exit/drain/shutdown wakes us or retry interval elapses.
@@ -3248,6 +3261,7 @@ mod tests {
         Arc::new(WorkerShared {
             blob_dir,
             warden_bin: PathBuf::from("/nonexistent/warden"),
+            inherit_warden_stdout: false,
             journal,
             negotiated_protocol_version: PROTOCOL_VERSION,
             telemetry_interval_ms: 1_000,

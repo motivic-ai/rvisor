@@ -89,6 +89,7 @@ fn main() {
         warden_bin: exe.clone(),
         blob_dir: blob_dir.clone(),
         socket_dir: pool_dir.clone(),
+        inherit_stdout: false,
     })
     .expect("start WardenPool");
     assert!(

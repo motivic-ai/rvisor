@@ -16,7 +16,11 @@
 //! 6. `NetStack` TX path (`tcp_send` -> `tx_queue` -> `drain_tx_batch`, ACKs via `process_rx_batch`):
 //!    one flow single-threaded, one flow with a sender and a NIC thread, 8 flows with 8 senders
 //!    and one NIC thread, and a 64 B round trip. `-- netstack` runs only this section.
+//! 7. One flow between two `NetStack`s over an emulated link (one-way delay, 10 Gbps bottleneck)
+//!    in virtual time, so goodput is set by the windows and not by this host's load.
+//!    `-- bdp` runs only this section; `-- bulk` runs only section 1.
 
+use std::collections::VecDeque;
 use std::net::Ipv4Addr;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -25,18 +29,18 @@ use std::thread;
 use std::time::Instant;
 
 use rvisor_kernel_abi::errno::Errno;
-use rvisor_kernel_net::abi::{DeferredActions, SandboxEpoch};
+use rvisor_kernel_net::abi::{AF_INET, DeferredActions, SandboxEpoch};
 use rvisor_kernel_net::nat::{EgressPortBlock, NatOutcome, NatTable};
-use rvisor_kernel_net::stack::{NetStack, PeerConnState, TestNet};
+use rvisor_kernel_net::stack::{NetStack, PeerConnState, TestNet, TwoNodeLink};
 use rvisor_kernel_net::tcp::{
-    ShardSnapshot, TABLE_BYTES_PER_CONN_V1, TcpConfig, TcpEngine, TcpShard,
+    ShardSnapshot, SocketAddr, TABLE_BYTES_PER_CONN_V1, TcpConfig, TcpEngine, TcpShard,
 };
 use rvisor_kernel_net::wire::ip::IpAddrBytes;
 use rvisor_kernel_net::wire::nic::{
-    ChecksumMode, NIC_FLAG_TX_CSUM, NicFrameMeta, SlabTxSink, VecTxSink,
+    CapturedFrame, ChecksumMode, NIC_FLAG_TX_CSUM, NicFrameMeta, SlabTxSink, VecTxSink,
 };
 use rvisor_kernel_net::wire::tcp::{
-    TCP_ACK, TCP_PSH, TcpOptions, TcpTxParams, build_ip_tcp_vec, parse_ip_tcp,
+    TCP_ACK, TCP_PSH, TCP_SYN, TcpOptions, TcpTxParams, build_ip_tcp_vec, parse_ip_tcp,
 };
 
 fn current_rss_kib() -> isize {
@@ -876,8 +880,156 @@ fn run_netstack_section() {
     println!("| 64 B round trip p99, us | {} |\n", med(p99));
 }
 
+// ============================================================================
+// 7. One Flow Over an Emulated Bandwidth-Delay Product (virtual time)
+// ============================================================================
+
+const BDP_LINK_GBPS: u64 = 10;
+
+/// Frames in flight one way: delivered at `.0`, in order (constant delay, FIFO bottleneck).
+#[derive(Default)]
+struct BdpPath {
+    queue: VecDeque<(u64, CapturedFrame)>,
+    busy_until_ns: u64,
+}
+
+impl BdpPath {
+    fn send(&mut self, frames: Vec<CapturedFrame>, now_us: u64, delay_us: u64, rate_gbps: u64) {
+        for f in frames {
+            let start = self.busy_until_ns.max(now_us * 1_000);
+            self.busy_until_ns = start + f.bytes.len() as u64 * 8 / rate_gbps;
+            let at = self.busy_until_ns.div_ceil(1_000) + delay_us;
+            self.queue.push_back((at, f));
+        }
+    }
+
+    fn deliver(&mut self, to: &NetStack, now_us: u64) {
+        while self.queue.front().is_some_and(|(at, _)| *at <= now_us) {
+            let (_, f) = self.queue.pop_front().unwrap();
+            to.process_rx_batch(&[(f.meta, &f.bytes)], now_us);
+        }
+    }
+}
+
+fn drain(stack: &NetStack, now_us: u64) -> Vec<CapturedFrame> {
+    let mut sink = VecTxSink::new();
+    stack.drain_tx_batch(&mut sink, now_us);
+    sink.frames
+}
+
+/// Bulk `total` bytes from `a` to `b` over a path with `rtt_us` round trip and a 10 Gbps
+/// bottleneck. Returns (goodput in simulated Gbps, largest window `b` advertised in KiB).
+fn bench_bdp_flow(rtt_us: u64, sndbuf: u32, total: usize) -> (f64, u32) {
+    let cfg = TcpConfig {
+        checksum: ChecksumMode::Offloaded,
+        default_sndbuf: sndbuf,
+        ..TcpConfig::default()
+    };
+    let link = TwoNodeLink::new(cfg);
+    let (a, b) = (&link.a, &link.b);
+    let one_way = rtt_us / 2;
+    let (mut ab, mut ba) = (BdpPath::default(), BdpPath::default());
+    let mut now = 1_000_000u64;
+
+    let srv = b.tcp_socket(AF_INET).unwrap();
+    b.tcp_bind(srv, SocketAddr::v4(0, 0, 0, 0, 7000)).unwrap();
+    b.tcp_listen(srv, 8).unwrap();
+    let cli = a.tcp_socket(AF_INET).unwrap();
+    a.tcp_connect(cli, SocketAddr::v4(10, 0, 0, 2, 7000), now)
+        .unwrap();
+
+    let chunk = vec![0x5Au8; 256 * 1024];
+    let mut rbuf = vec![0u8; 1 << 20];
+    let (mut sent, mut received) = (0usize, 0usize);
+    let mut accepted = None;
+    let mut max_wnd = 0u32;
+    let mut wscale = 0u8;
+    let mut start = None;
+    while received < total {
+        if accepted.is_none() {
+            accepted = b.tcp_accept(srv).ok().map(|(s, _)| s);
+        }
+        if let Some(srv_sock) = accepted {
+            start.get_or_insert(now);
+            while sent < total {
+                let want = chunk.len().min(total - sent);
+                match a.tcp_send(cli, &chunk[..want], now) {
+                    Ok((n, _)) if n > 0 => sent += n,
+                    _ => break,
+                }
+            }
+            while let Ok((n, _)) = b.tcp_recv(srv_sock, &mut rbuf, false, now) {
+                if n == 0 {
+                    break;
+                }
+                received += n;
+            }
+        }
+        ab.send(drain(a, now), now, one_way, BDP_LINK_GBPS);
+        let back = drain(b, now);
+        for f in &back {
+            if let Some(seg) = parse_ip_tcp(&f.bytes, ChecksumMode::Offloaded) {
+                if let Some(ws) = seg.options.window_scale {
+                    wscale = ws;
+                }
+                if seg.flags & TCP_SYN == 0 {
+                    max_wnd = max_wnd.max((seg.window as u32) << wscale);
+                }
+            }
+        }
+        ba.send(back, now, one_way, BDP_LINK_GBPS);
+        if received >= total {
+            break;
+        }
+
+        let next = [
+            ab.queue.front().map(|(t, _)| *t),
+            ba.queue.front().map(|(t, _)| *t),
+            a.next_timer_deadline_us(),
+            b.next_timer_deadline_us(),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+        .expect("a flow with data outstanding always has an event");
+        now = next.max(now + 1);
+        ab.deliver(b, now);
+        ba.deliver(a, now);
+        a.poll_timers(now);
+        b.poll_timers(now);
+    }
+    let elapsed_us = now - start.unwrap();
+    let gbps = total as f64 * 8.0 / (elapsed_us as f64 * 1e3);
+    (gbps, max_wnd / 1024)
+}
+
+fn run_bdp_section() {
+    const TOTAL: usize = 256 << 20;
+    println!(
+        "## 7. One Flow Over an Emulated Path ({BDP_LINK_GBPS} Gbps bottleneck, no loss, 256 MiB, virtual time)"
+    );
+    println!("| RTT | BDP | Sender SO_SNDBUF | Goodput (Gbps) | Largest advertised window (KiB) |");
+    println!("|---:|---:|---:|---:|---:|");
+    for rtt_us in [1_000u64, 10_000] {
+        for sndbuf in [256 * 1024u32, 4 << 20] {
+            let (gbps, wnd) = bench_bdp_flow(rtt_us, sndbuf, TOTAL);
+            println!(
+                "| {} ms | {} KiB | {} KiB | {gbps:.3} | {wnd} |",
+                rtt_us / 1_000,
+                rtt_us * BDP_LINK_GBPS * 1_000 / 8 / 1024,
+                sndbuf / 1024,
+            );
+        }
+    }
+    println!();
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "bdp") {
+        run_bdp_section();
+        return;
+    }
     if args.len() == 3 && args[1] == "--snapshot-child" {
         let n: usize = args[2].parse().expect("valid conn count");
         bench_snapshot_scale(n, 25);
@@ -894,6 +1046,7 @@ fn main() {
         TABLE_BYTES_PER_CONN_V1
     );
 
+    let bulk_only = args.iter().any(|a| a == "bulk");
     println!("## 1. Single-Flow Bulk Throughput (64 MiB) & 64 B Ping-Pong RTT (5,000 rounds)");
     let (bulk_1500_sw, f_1500_sw) =
         bench_single_flow_bulk(false, ChecksumMode::Software, 64 * 1024 * 1024);
@@ -918,6 +1071,9 @@ fn main() {
         "| Offloaded csum | {:>8.2} | {:>10} | {:>8.2} | {:>8} | {:>6.3} | {:>6.3} |\n",
         bulk_1500_off, f_1500_off, bulk_gso_off, f_gso_off, rtt_off_p50, rtt_off_p99
     );
+    if bulk_only {
+        return;
+    }
 
     println!("## 2. Multi-Core Scaling (32 Flow-Hash Shards, 1200 B Wire Frame Ingress + Recv)");
     println!(
@@ -998,4 +1154,5 @@ fn main() {
     println!();
 
     run_netstack_section();
+    run_bdp_section();
 }
