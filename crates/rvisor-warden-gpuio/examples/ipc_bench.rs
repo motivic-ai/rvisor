@@ -459,7 +459,10 @@ fn bench_uds_arena(
                         unsafe { write_tags(ptr, payload_size, tag) };
                         let st = m.call_arena(slot_off, payload_size as u32);
                         assert_eq!(st, 0);
-                        assert_eq!(unsafe { read_last_tag(ptr, payload_size) }, tag ^ TRANSFORM_XOR);
+                        assert_eq!(
+                            unsafe { read_last_tag(ptr, payload_size) },
+                            tag ^ TRANSFORM_XOR
+                        );
                     }
                     b.wait();
                     let mut lats = Vec::with_capacity(ops);
@@ -470,7 +473,10 @@ fn bench_uds_arena(
                         let st = m.call_arena(slot_off, payload_size as u32);
                         let dt = t0.elapsed().as_nanos() as u64;
                         assert_eq!(st, 0);
-                        assert_eq!(unsafe { read_last_tag(ptr, payload_size) }, tag ^ TRANSFORM_XOR);
+                        assert_eq!(
+                            unsafe { read_last_tag(ptr, payload_size) },
+                            tag ^ TRANSFORM_XOR
+                        );
                         lats.push(dt);
                     }
                     lats
@@ -713,7 +719,10 @@ fn bench_shm_futex(
                         unsafe { write_tags(ptr, payload_size, tag) };
                         let st = submit_and_wait(slot_off, payload_size as u32);
                         assert_eq!(st, 0);
-                        assert_eq!(unsafe { read_last_tag(ptr, payload_size) }, tag ^ TRANSFORM_XOR);
+                        assert_eq!(
+                            unsafe { read_last_tag(ptr, payload_size) },
+                            tag ^ TRANSFORM_XOR
+                        );
                     }
                     b.wait();
                     let mut lats = Vec::with_capacity(ops);
@@ -724,7 +733,10 @@ fn bench_shm_futex(
                         let st = submit_and_wait(slot_off, payload_size as u32);
                         let dt = t0.elapsed().as_nanos() as u64;
                         assert_eq!(st, 0);
-                        assert_eq!(unsafe { read_last_tag(ptr, payload_size) }, tag ^ TRANSFORM_XOR);
+                        assert_eq!(
+                            unsafe { read_last_tag(ptr, payload_size) },
+                            tag ^ TRANSFORM_XOR
+                        );
                         lats.push(dt);
                     }
                     lats

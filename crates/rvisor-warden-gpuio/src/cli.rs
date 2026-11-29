@@ -1,0 +1,280 @@
+//! CLI parser and library entry point (`run_broker`) for the standalone broker binary
+//! and `rvisor-worker --personality gpuio`.
+
+use std::io::{self, Write};
+use std::os::fd::{FromRawFd, OwnedFd, RawFd};
+use std::path::PathBuf;
+
+use rvisor_protocol::JobId;
+
+use crate::error::Result;
+use crate::protocol::{
+    DEFAULT_ARENA_BASE, DEFAULT_ARENA_SIZE, DEFAULT_MAX_IOCTL_PARAM_LEN, DEFAULT_WORKER_COUNT,
+};
+use crate::server::{BrokerConfig, BrokerServer};
+use crate::sys;
+
+/// Parsed command-line options for running the GPU device broker.
+#[derive(Clone, Debug)]
+pub struct CliOptions {
+    pub config: BrokerConfig,
+    pub ready_fd: Option<RawFd>,
+}
+
+/// Usage message for `rvisor-warden-gpuio`.
+pub const USAGE: &str = "\
+Usage: rvisor-warden-gpuio --socket <path> [options]
+
+Options:
+  --socket <path>            Unix domain socket path to bind and listen on (required)
+  --job-id <shard:seq>       Owning JobId (e.g. 1:42, default: 0:0)
+  --arena-size <bytes>       Shared parameter arena size in bytes (default: 16777216)
+  --arena-base <addr>        Fixed virtual address for arena, hex 0x... or dec (default: 0x300000000000)
+  --workers <n>              Bounded blocking-ioctl worker threads (default: 8)
+  --max-ioctl-param <bytes>  Maximum ioctl parameter block length (default: 1048576)
+  --allow-prefix <prefix>    Allowed device path prefix; repeatable (default: /dev)
+  --ready-fd <fd>            Write readiness line to inherited FD and close it (default: stdout)
+  -h, --help                 Show this help message and exit";
+
+/// Parses CLI arguments (excluding argv[0]).
+///
+/// Returns `Ok(None)` if `--help` / `-h` was requested.
+pub fn parse_cli_args<I, S>(args: I) -> std::result::Result<Option<CliOptions>, String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut iter = args.into_iter().map(|s| s.as_ref().to_owned());
+    let mut socket_path: Option<PathBuf> = None;
+    let mut job_id: JobId = JobId::ZERO;
+    let mut arena_size: usize = DEFAULT_ARENA_SIZE;
+    let mut arena_base: u64 = DEFAULT_ARENA_BASE;
+    let mut workers: usize = DEFAULT_WORKER_COUNT;
+    let mut max_ioctl_param_len: u32 = DEFAULT_MAX_IOCTL_PARAM_LEN;
+    let mut allowed_prefixes: Vec<PathBuf> = Vec::new();
+    let mut ready_fd: Option<RawFd> = None;
+
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "-h" | "--help" => return Ok(None),
+            "--socket" => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| "missing value for --socket".to_owned())?;
+                socket_path = Some(PathBuf::from(val));
+            }
+            "--job-id" => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| "missing value for --job-id".to_owned())?;
+                job_id =
+                    parse_job_id(&val).map_err(|e| format!("invalid --job-id `{val}`: {e}"))?;
+            }
+            "--arena-size" => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| "missing value for --arena-size".to_owned())?;
+                arena_size = parse_u64_flexible(&val)
+                    .and_then(|v| usize::try_from(v).map_err(|_| "overflow".to_owned()))
+                    .map_err(|e| format!("invalid --arena-size `{val}`: {e}"))?;
+            }
+            "--arena-base" => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| "missing value for --arena-base".to_owned())?;
+                arena_base = parse_u64_flexible(&val)
+                    .map_err(|e| format!("invalid --arena-base `{val}`: {e}"))?;
+            }
+            "--workers" => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| "missing value for --workers".to_owned())?;
+                workers = val
+                    .parse::<usize>()
+                    .map_err(|e| format!("invalid --workers `{val}`: {e}"))?;
+            }
+            "--max-ioctl-param" => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| "missing value for --max-ioctl-param".to_owned())?;
+                max_ioctl_param_len = parse_u64_flexible(&val)
+                    .and_then(|v| u32::try_from(v).map_err(|_| "overflow".to_owned()))
+                    .map_err(|e| format!("invalid --max-ioctl-param `{val}`: {e}"))?;
+            }
+            "--allow-prefix" => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| "missing value for --allow-prefix".to_owned())?;
+                allowed_prefixes.push(PathBuf::from(val));
+            }
+            "--ready-fd" => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| "missing value for --ready-fd".to_owned())?;
+                let fd = val
+                    .parse::<RawFd>()
+                    .map_err(|e| format!("invalid --ready-fd `{val}`: {e}"))?;
+                if fd < 0 {
+                    return Err(format!("--ready-fd must be non-negative, got {fd}"));
+                }
+                ready_fd = Some(fd);
+            }
+            other => {
+                return Err(format!("unknown argument `{other}`\n\n{USAGE}"));
+            }
+        }
+    }
+
+    let Some(socket_path) = socket_path else {
+        return Err(format!("missing required --socket <path>\n\n{USAGE}"));
+    };
+
+    if allowed_prefixes.is_empty() {
+        allowed_prefixes.push(PathBuf::from("/dev"));
+    }
+
+    Ok(Some(CliOptions {
+        config: BrokerConfig {
+            socket_path,
+            job_id,
+            arena_base,
+            arena_size,
+            workers,
+            max_ioctl_param_len,
+            allowed_prefixes,
+        },
+        ready_fd,
+    }))
+}
+
+fn parse_job_id(s: &str) -> std::result::Result<JobId, String> {
+    let (shard_str, seq_str) = s
+        .split_once(':')
+        .ok_or_else(|| "expected `<shard>:<sequence>`".to_owned())?;
+    let shard = shard_str
+        .parse::<u16>()
+        .map_err(|e| format!("invalid shard: {e}"))?;
+    let seq = seq_str
+        .parse::<u64>()
+        .map_err(|e| format!("invalid sequence: {e}"))?;
+    Ok(JobId::new(shard, seq))
+}
+
+fn parse_u64_flexible(s: &str) -> std::result::Result<u64, String> {
+    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        u64::from_str_radix(hex, 16).map_err(|e| e.to_string())
+    } else {
+        s.parse::<u64>().map_err(|e| e.to_string())
+    }
+}
+
+/// Binds the broker, emits readiness on `ready_fd` (or `stdout`), and runs until
+/// last-detach teardown.
+///
+/// Designed to serve both the standalone `rvisor-warden-gpuio` binary and the
+/// single-bundle `rvisor-worker --personality gpuio` entry point.
+pub fn run_broker(config: BrokerConfig, ready_fd: Option<RawFd>) -> Result<()> {
+    let server = BrokerServer::bind(config)?;
+    let ready_line = format!(
+        "READY socket={} arena_base={:#x} arena_size={}\n",
+        server.socket_path().display(),
+        server.arena_base(),
+        server.arena_size()
+    );
+
+    if let Some(fd) = ready_fd {
+        sys::write_all_raw(fd, ready_line.as_bytes())?;
+        // Close the inherited readiness pipe FD so parent readers observe EOF cleanly.
+        if fd > 2 {
+            // SAFETY: Caller passed ownership of `--ready-fd` for single-shot readiness signaling.
+            let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+            drop(owned);
+        }
+    } else {
+        let mut stdout = io::stdout().lock();
+        stdout.write_all(ready_line.as_bytes())?;
+        stdout.flush()?;
+    }
+
+    server.run()
+}
+
+/// Full CLI driver returning a POSIX exit status (`0` on clean exit, `2` on usage error,
+/// `1` on runtime failure).
+pub fn run_broker_cli<I, S>(args: I) -> i32
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let opts = match parse_cli_args(args) {
+        Ok(Some(opts)) => opts,
+        Ok(None) => {
+            println!("{USAGE}");
+            return 0;
+        }
+        Err(msg) => {
+            eprintln!("rvisor-warden-gpuio: {msg}");
+            return 2;
+        }
+    };
+
+    match run_broker(opts.config, opts.ready_fd) {
+        Ok(()) => 0,
+        Err(err) => {
+            eprintln!("rvisor-warden-gpuio: {err}");
+            1
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_cli_args_defaults_and_overrides() {
+        let opts = parse_cli_args(["--socket", "/tmp/example.sock"])
+            .unwrap()
+            .unwrap();
+        assert_eq!(opts.config.socket_path, PathBuf::from("/tmp/example.sock"));
+        assert_eq!(opts.config.arena_size, DEFAULT_ARENA_SIZE);
+        assert_eq!(opts.config.arena_base, DEFAULT_ARENA_BASE);
+        assert_eq!(opts.config.workers, DEFAULT_WORKER_COUNT);
+        assert_eq!(opts.config.max_ioctl_param_len, DEFAULT_MAX_IOCTL_PARAM_LEN);
+        assert_eq!(opts.config.allowed_prefixes, vec![PathBuf::from("/dev")]);
+        assert_eq!(opts.ready_fd, None);
+
+        let custom = parse_cli_args([
+            "--socket",
+            "/run/gpuio.sock",
+            "--arena-size",
+            "2097152",
+            "--arena-base",
+            "0x320000000000",
+            "--workers",
+            "4",
+            "--max-ioctl-param",
+            "65536",
+            "--allow-prefix",
+            "/dev",
+            "--allow-prefix",
+            "/var/tmp/test",
+            "--ready-fd",
+            "5",
+        ])
+        .unwrap()
+        .unwrap();
+        assert_eq!(custom.config.arena_size, 2 * 1024 * 1024);
+        assert_eq!(custom.config.arena_base, 0x3200_0000_0000);
+        assert_eq!(custom.config.workers, 4);
+        assert_eq!(custom.config.max_ioctl_param_len, 65_536);
+        assert_eq!(
+            custom.config.allowed_prefixes,
+            vec![PathBuf::from("/dev"), PathBuf::from("/var/tmp/test")]
+        );
+        assert_eq!(custom.ready_fd, Some(5));
+
+        assert!(parse_cli_args(["--help"]).unwrap().is_none());
+        assert!(parse_cli_args(Vec::<&str>::new()).is_err());
+    }
+}
