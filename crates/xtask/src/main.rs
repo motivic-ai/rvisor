@@ -317,6 +317,22 @@ fn cmd_bench(root: &Path, args: &[String]) -> Result<(), String> {
     if args.is_empty() {
         return Err("usage: cargo xtask bench <name> [args...] (try `cargo xtask bench list` or `cargo xtask bench join`)".into());
     }
+    if args[0] == "create" {
+        let mut build = Command::new("cargo");
+        build.current_dir(root).args([
+            "build",
+            "--release",
+            "-p",
+            "rvisor-infra-scheduler",
+            "-p",
+            "rvisor-infra-api",
+            "-p",
+            "rvisor-worker",
+            "-p",
+            "rvisor-warden",
+        ]);
+        run_checked(&mut build, "build create-bench binaries (--release)")?;
+    }
     let mut cmd = Command::new("cargo");
     cmd.current_dir(root);
     if args[0] == "net" {
