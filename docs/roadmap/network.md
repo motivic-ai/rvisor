@@ -151,8 +151,15 @@ Ordered to get real guest workloads running and measured against `runsc` soonest
    - **What would reopen it:** Hardware NIC `AF_XDP` / `io_uring` zero-copy benchmarks on bare-metal Linux outperforming UDP sockets + `socket2` on multi-host 25–100 Gbps links.
 
 6. **Per-service auth default switch (`DEFAULT_SERVICE_AUTH_REQUIRED`, PR `#235`):**
-   - **Choice (interim pending owner answer on Issue `#210`):** Implemented as one constant `pub const DEFAULT_SERVICE_AUTH_REQUIRED: bool = true;` in `crates/rvisor-infra-edge/src/service_router.rs` (fail-closed `BearerTokens(vec![])` -> `401` before pool/scale-from-zero), so flipping to public-by-default is a one-line change.
-   - **What would reopen it:** Owner decision on Issue `#210`.
+   - **Choice (owner decided on Issue `#210`: authenticated by default):** One constant `pub const DEFAULT_SERVICE_AUTH_REQUIRED: bool = true;` in `crates/rvisor-infra-edge/src/service_router.rs` (fail-closed `BearerTokens(vec![])` -> `401` before pool/scale-from-zero), so flipping to public-by-default is a one-line change.
+   - **What would reopen it:** The owner reversing the default on Issue `#210` (a one-line change).
+
+7. **Where the service token check sits — the pool's `ServiceRouter`, up whenever the server is, including at zero replicas (Issue `#210`; taken on CPU and the owner's rule, interim on memory):**
+   - **Choice:** The bearer-token check stays in `ServiceRouter`, before the pool and scale-from-zero, and not in the replica's warden, so a refused request never wakes a replica (the owner's rule on `#210`: a request that will be refused should not start a replica).
+   - **Settled on CPU by:** `crates/rvisor-infra-edge/BENCHMARKS.md` (`## 9. Where the Service Auth Check Sits`), `cargo bench -p rvisor-infra-edge --bench auth_wake_bench`, six trials at `e40e240`: an idle router uses `0 us` CPU and `0` context switches per minute; refusing a stranger on a new TLS 1.3 connection costs `0.36–0.48 ms` router CPU, against `3.3–4.1 ms` (`systrap`) / `4.8–7.5 ms` (`kvm`) for the floor of a wake (bare `rvisor-warden` boot + teardown, no TLS); `0` of `127,200` refusals reached the scale-from-zero hook. CPU break-even is `0` strangers per minute.
+   - **Interim on memory:** the router holds `2,783–2,872 KiB` PSS (`2,082–2,154 KiB` over an empty process). The measured wake floor uses less memory-time than that below `10,156–20,683` strangers/min (`systrap`) or `452–909` (`kvm`) in every trial, so at low stranger rates the measured numbers favour the wake on memory; the choice accepts about `2 MiB` PSS per authenticated server. The floor excludes warden TLS, placement, image and linger, so the real break-even is lower.
+   - **Measurement that settles memory:** a full refused wake's memory-time, with TLS terminated and the token checked in the warden, from placement through the replica's linger until scale-down (once a replica scale-down window exists), in the same run as this router.
+   - **What would reopen it:** That measurement showing a full refused wake still cheaper in memory-time than a standing router at the stranger rates servers actually see, or routers shared across servers changing the per-server cost.
 
 ### Open
 
