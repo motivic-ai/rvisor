@@ -111,13 +111,8 @@ fn sample_spawn_item(request_id: [u8; 16], seq: u64, attempt: u32) -> SpawnItem 
                 BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
                 [0xAA; 32],
             ),
-            image: BlobId::new(
-                BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Data),
-                [0xBB; 32],
-            ),
         },
         mode: SpawnMode::Clone,
-        spec_digest: [0xAA; 32],
         limits: JobLimits {
             cpu_millis: 500,
             memory_mib: 128,
@@ -161,6 +156,7 @@ fn n4_join_fencing_cancel_tombstone_drain_and_journal_restart() {
         other => panic!("expected JoinRequest, got {other:?}"),
     }
     let join_resp = WorkerMessage::JoinResponse(JoinResponse {
+        negotiated_protocol_version: rvisor_protocol::PROTOCOL_VERSION,
         worker_id: 9,
         lease_term: LeaseTerm(7),
         lease_duration_ms: 30_000,
@@ -196,6 +192,7 @@ fn n4_join_fencing_cancel_tombstone_drain_and_journal_restart() {
         lease_term: LeaseTerm(7),
         request_id: [9; 16],
         attempt: Attempt(1),
+        deadline_unix_ms: 4_000_000_000_000,
     });
     conn.write_all(&cancel.encode_frame(11).unwrap()).unwrap();
     let (_, cancel_resp) = read_frame(&mut conn);
@@ -223,6 +220,7 @@ fn n4_join_fencing_cancel_tombstone_drain_and_journal_restart() {
     let (hdr2, msg2) = read_frame(&mut conn2);
     assert!(matches!(msg2, WorkerMessage::JoinRequest(_)));
     let join_resp2 = WorkerMessage::JoinResponse(JoinResponse {
+        negotiated_protocol_version: rvisor_protocol::PROTOCOL_VERSION,
         worker_id: 9,
         lease_term: LeaseTerm(8),
         lease_duration_ms: 30_000,

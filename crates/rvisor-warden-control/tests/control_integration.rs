@@ -64,10 +64,6 @@ fn sample_start(lease_deadline_ms: u64) -> WardenStartColdBoot {
             BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
             [0x11; 32],
         ),
-        image_blob: BlobId::new(
-            BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Data),
-            [0x22; 32],
-        ),
         lease_deadline_ms,
     }
 }
