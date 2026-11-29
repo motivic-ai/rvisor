@@ -362,43 +362,91 @@ struct PeerState {
     rx: RxWindows,
 }
 
-/// Most sender salts (edge instances) one region's receive table tracks before evicting.
+/// Most sender salts (edge instances) one region keeps a live replay window for.
 pub const MAX_RX_SALTS_PER_REGION: usize = 64;
 
-/// Receive replay state for one source region: a window per sender salt, so several edges in a
-/// region each keep their own `seq` stream. Evicting the salt with the lowest `seq` raises
-/// `floor` to that salt's highest `seq`, and nothing at or below `floor` is accepted, so frames
-/// an evicted sender already delivered cannot be replayed.
+/// Most evicted salts one region remembers the highest delivered `seq` of.
+pub const MAX_RETIRED_SALTS_PER_REGION: usize = 4096;
+
+struct SaltWindow {
+    window: ReplayWindow,
+    floor: u64,
+    top: u64,
+    last_accept: u64,
+}
+
+/// Receive replay state for one source region, one window per sender salt so several edges in a
+/// region each keep their own `seq` stream. The least recently accepted salt is evicted into
+/// `retired` (salt -> highest delivered `seq`), and a returning salt only gets `seq` above that.
+/// A brand-new salt is a new sender instance with nothing delivered, so it needs no bound, except
+/// `floor`: the highest `seq` of entries dropped from a full `retired`, applied only to salts in
+/// neither map.
 #[derive(Default)]
 struct RxWindows {
-    by_salt: HashMap<u32, (ReplayWindow, u64)>,
+    live: HashMap<u32, SaltWindow>,
+    retired: HashMap<u32, u64>,
     floor: u64,
+    clock: u64,
 }
 
 impl RxWindows {
+    fn absent_floor(&self, salt: u32) -> u64 {
+        self.retired.get(&salt).copied().unwrap_or(self.floor)
+    }
+
     fn check(&self, salt: u32, seq: u64) -> bool {
-        seq > self.floor && self.by_salt.get(&salt).is_none_or(|(w, _)| w.check(seq))
+        match self.live.get(&salt) {
+            Some(s) => seq > s.floor && s.window.check(seq),
+            None => seq > self.absent_floor(salt),
+        }
     }
 
     fn accept(&mut self, salt: u32, seq: u64) -> bool {
-        if seq <= self.floor {
+        if !self.live.contains_key(&salt) {
+            let floor = self.absent_floor(salt);
+            if seq <= floor {
+                return false;
+            }
+            if self.live.len() >= MAX_RX_SALTS_PER_REGION {
+                self.retire_least_recent();
+            }
+            self.retired.remove(&salt);
+            self.live.insert(
+                salt,
+                SaltWindow {
+                    window: ReplayWindow::new(),
+                    floor,
+                    top: floor,
+                    last_accept: 0,
+                },
+            );
+        }
+        self.clock += 1;
+        let s = self.live.get_mut(&salt).unwrap();
+        if seq <= s.floor || !s.window.accept(seq) {
             return false;
         }
-        if !self.by_salt.contains_key(&salt) && self.by_salt.len() >= MAX_RX_SALTS_PER_REGION {
-            self.evict_lowest();
-        }
-        let (window, top) = self.by_salt.entry(salt).or_default();
-        if !window.accept(seq) {
-            return false;
-        }
-        *top = (*top).max(seq);
+        s.top = s.top.max(seq);
+        s.last_accept = self.clock;
         true
     }
 
-    fn evict_lowest(&mut self) {
-        if let Some((&salt, &(_, top))) = self.by_salt.iter().min_by_key(|(_, (_, top))| *top) {
-            self.by_salt.remove(&salt);
-            self.floor = self.floor.max(top);
+    fn retire_least_recent(&mut self) {
+        let Some(&salt) = self
+            .live
+            .iter()
+            .min_by_key(|(_, s)| s.last_accept)
+            .map(|(k, _)| k)
+        else {
+            return;
+        };
+        let top = self.live.remove(&salt).unwrap().top;
+        self.retired.insert(salt, top);
+        if self.retired.len() > MAX_RETIRED_SALTS_PER_REGION
+            && let Some((&old, &old_top)) = self.retired.iter().min_by_key(|(_, t)| **t)
+        {
+            self.retired.remove(&old);
+            self.floor = self.floor.max(old_top);
         }
     }
 }
@@ -484,6 +532,8 @@ impl EdgeRouter {
     /// Register or update a remote regional peer edge for L10 hairpin relay. An update keeps
     /// the nonce sequence, and keeps the receive replay state unless `rx_key` or `key_id`
     /// changed (frames sealed under the old key no longer authenticate, so resetting is safe).
+    /// A retired `(key_id, rx_key)` must never be registered again: its replay state is gone,
+    /// so every frame captured under it would be accepted once more.
     pub fn add_remote_region_peer(&mut self, peer: RemoteRegionPeer) {
         match self.region_peers.get_mut(&peer.region_id) {
             Some(state) => {
@@ -2111,6 +2161,10 @@ mod tests {
         frame
     }
 
+    fn relay_salt(frame: &[u8]) -> u32 {
+        peek_hairpin_meta(frame).unwrap().nonce_salt
+    }
+
     fn relay_nonce(frame: &[u8]) -> [u8; 12] {
         peek_hairpin_meta(frame).unwrap().prefix().nonce()
     }
@@ -2209,10 +2263,42 @@ mod tests {
         for _ in 0..MAX_RX_SALTS_PER_REGION {
             assert!(relayed(&mut rx, &relay_frame(&mut relay_router(1))));
         }
-        assert_eq!(
-            rx.region_peers[&1].rx.by_salt.len(),
-            MAX_RX_SALTS_PER_REGION
-        );
+        assert_eq!(rx.region_peers[&1].rx.live.len(), MAX_RX_SALTS_PER_REGION);
+        assert!(!relayed(&mut rx, &delivered));
+        assert!(relayed(&mut rx, &held_back));
+        assert!(!relayed(&mut rx, &held_back));
+        assert!(!relayed(&mut rx, &delivered));
+    }
+
+    #[test]
+    fn long_lived_edge_keeps_getting_through_after_salt_churn() {
+        let mut rx = relay_router(2);
+        let mut long_lived = relay_router(1);
+        assert!(relayed(&mut rx, &relay_frame(&mut long_lived)));
+        for _ in 0..2 * MAX_RX_SALTS_PER_REGION {
+            assert!(relayed(&mut rx, &relay_frame(&mut relay_router(1))));
+        }
+        for i in 0..1000 {
+            assert!(relayed(&mut rx, &relay_frame(&mut long_lived)));
+            if i % 10 == 0 {
+                assert!(relayed(&mut rx, &relay_frame(&mut relay_router(1))));
+            }
+        }
+    }
+
+    #[test]
+    fn overflowing_retired_salts_still_cannot_replay_delivered_frames() {
+        let mut rx = relay_router(2);
+        let mut first = relay_router(1);
+        let delivered = relay_frame(&mut first);
+        let held_back = relay_frame(&mut first);
+        assert!(relayed(&mut rx, &delivered));
+        for _ in 0..MAX_RX_SALTS_PER_REGION + MAX_RETIRED_SALTS_PER_REGION {
+            assert!(relayed(&mut rx, &relay_frame(&mut relay_router(1))));
+        }
+        let state = &rx.region_peers[&1].rx;
+        assert_eq!(state.retired.len(), MAX_RETIRED_SALTS_PER_REGION);
+        assert!(!state.retired.contains_key(&relay_salt(&delivered)));
         assert!(!relayed(&mut rx, &delivered));
         assert!(relayed(&mut rx, &held_back));
         assert!(!relayed(&mut rx, &held_back));
