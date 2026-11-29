@@ -1455,6 +1455,20 @@ impl WardenNicDriver for ClientPumpDriver {
 
 #[test]
 fn shm_nic_pump_bidirectional_low_latency_wakeup_ping_pong_and_64k_gso() {
+    pump_ping_pong_and_64k_gso(WardenNicPumpConfig::default());
+}
+
+/// Same traffic through the TX-thread handoff path (`inline_tx = false`) with the RX spin window on.
+#[test]
+fn shm_nic_pump_tx_thread_handoff_and_rx_spin_ping_pong_and_64k_gso() {
+    pump_ping_pong_and_64k_gso(WardenNicPumpConfig {
+        inline_tx: false,
+        rx_spin: Duration::from_micros(50),
+        ..WardenNicPumpConfig::default()
+    });
+}
+
+fn pump_ping_pong_and_64k_gso(base_cfg: WardenNicPumpConfig) {
     let cluster = ShmCluster::new();
     let sw = Arc::new(cluster.spawn_switch(1, 1));
 
@@ -1524,7 +1538,7 @@ fn shm_nic_pump_bidirectional_low_latency_wakeup_ping_pong_and_64k_gso() {
         rx_batch_size: 32,
         rx_poll_timeout: Duration::from_millis(120),
         default_timer_interval: None,
-        ..WardenNicPumpConfig::default()
+        ..base_cfg
     };
 
     let mut pump_a = WardenShmNicPump::spawn(
@@ -1677,14 +1691,21 @@ fn shm_nic_pump_bidirectional_low_latency_wakeup_ping_pong_and_64k_gso() {
     assert_eq!(stats_a.tx_bytes, expected_bytes);
     assert_eq!(stats_a.timer_polls, 0);
     // Inline TX: replies leave on the RX / waker thread, so the TX thread is rarely woken.
-    assert!(stats_a.tx_wakeups < expected_frames);
+    let tx_thread_woken_per_frame = |wakeups: u64| {
+        if pump_cfg.inline_tx {
+            wakeups < expected_frames
+        } else {
+            wakeups >= expected_frames
+        }
+    };
+    assert!(tx_thread_woken_per_frame(stats_a.tx_wakeups));
 
     assert_eq!(stats_b.rx_frames, expected_frames);
     assert_eq!(stats_b.rx_bytes, expected_bytes);
     assert_eq!(stats_b.tx_frames, expected_frames);
     assert_eq!(stats_b.tx_bytes, expected_bytes);
     assert_eq!(stats_b.timer_polls, 0);
-    assert!(stats_b.tx_wakeups < expected_frames);
+    assert!(tx_thread_woken_per_frame(stats_b.tx_wakeups));
 
     assert_eq!(pump_a.rx_consumer_idx(), port_a.rx_producer_idx());
     assert_eq!(pump_b.rx_consumer_idx(), port_b.rx_producer_idx());
