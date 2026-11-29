@@ -2023,9 +2023,7 @@ impl VolumeService {
         req: &VolumeRequest,
     ) -> Result<Option<Result<VolumeResponse, VolumeError>>, VolumeError> {
         match req {
-            VolumeRequest::Create { parent, .. }
-            | VolumeRequest::Mkdir { parent, .. }
-            | VolumeRequest::Unlink { parent, .. } => {
+            VolumeRequest::Create { parent, .. } | VolumeRequest::Mkdir { parent, .. } => {
                 if let Some((root_dir, holder)) = state
                     .volumes
                     .get(&volume_id)
@@ -2045,10 +2043,38 @@ impl VolumeService {
                     })));
                 }
             }
+            VolumeRequest::Unlink { parent, name, .. } => {
+                let conflict = {
+                    let vol = state
+                        .volumes
+                        .get(&volume_id)
+                        .ok_or(VolumeError::NoSuchVolume(volume_id))?;
+                    vol.conflicting_dir_lease(*parent, job_id).or_else(|| {
+                        vol.inodes
+                            .get(parent)
+                            .and_then(|p| p.entries.get(name))
+                            .and_then(|&child| vol.conflicting_dir_lease(child, job_id))
+                    })
+                };
+                if let Some((root_dir, holder)) = conflict {
+                    self.issue_dir_recall_locked(
+                        state,
+                        volume_id,
+                        root_dir,
+                        RecallReason::DirMutation,
+                        now_ms,
+                    )?;
+                    return Ok(Some(Err(VolumeError::DirLeasePendingRecall {
+                        dir_inode: root_dir,
+                        holder_job_id: holder,
+                    })));
+                }
+            }
             VolumeRequest::Rename {
                 old_parent,
+                old_name,
                 new_parent,
-                ..
+                new_name,
             } => {
                 let mut conflicts = Vec::new();
                 {
@@ -2056,10 +2082,27 @@ impl VolumeService {
                         .volumes
                         .get(&volume_id)
                         .ok_or(VolumeError::NoSuchVolume(volume_id))?;
-                    if let Some(c) = vol.conflicting_dir_lease(*old_parent, job_id) {
+                    for cand in [*old_parent, *new_parent] {
+                        if let Some(c) = vol.conflicting_dir_lease(cand, job_id)
+                            && !conflicts.contains(&c)
+                        {
+                            conflicts.push(c);
+                        }
+                    }
+                    if let Some(&src_ino) = vol
+                        .inodes
+                        .get(old_parent)
+                        .and_then(|p| p.entries.get(old_name))
+                        && let Some(c) = vol.conflicting_dir_lease(src_ino, job_id)
+                        && !conflicts.contains(&c)
+                    {
                         conflicts.push(c);
                     }
-                    if let Some(c) = vol.conflicting_dir_lease(*new_parent, job_id)
+                    if let Some(&dst_ino) = vol
+                        .inodes
+                        .get(new_parent)
+                        .and_then(|p| p.entries.get(new_name))
+                        && let Some(c) = vol.conflicting_dir_lease(dst_ino, job_id)
                         && !conflicts.contains(&c)
                     {
                         conflicts.push(c);
@@ -2188,28 +2231,50 @@ impl VolumeService {
                     })));
                 }
             }
-            VolumeRequest::Truncate { inode, .. }
-            | VolumeRequest::Setattr {
-                inode,
-                size: Some(_),
-                ..
-            } => {
-                let holder = {
+            VolumeRequest::Truncate { inode, .. } | VolumeRequest::Setattr { inode, .. } => {
+                let is_size_change = matches!(
+                    req,
+                    VolumeRequest::Truncate { .. } | VolumeRequest::Setattr { size: Some(_), .. }
+                );
+                let (dir_conflict, file_holder) = {
                     let vol = state
                         .volumes
                         .get(&volume_id)
                         .ok_or(VolumeError::NoSuchVolume(volume_id))?;
-                    vol.file_leases.get(inode).and_then(|leases| {
-                        leases.iter().find_map(|(&other_job, l)| {
-                            if other_job != job_id && l.mode == LeaseMode::Exclusive {
-                                Some(other_job)
-                            } else {
-                                None
-                            }
+                    let dc = vol.conflicting_dir_lease(*inode, job_id).or_else(|| {
+                        vol.inodes
+                            .get(inode)
+                            .and_then(|n| vol.conflicting_dir_lease(n.attr.parent, job_id))
+                    });
+                    let fh = if is_size_change {
+                        vol.file_leases.get(inode).and_then(|leases| {
+                            leases.iter().find_map(|(&other_job, l)| {
+                                if other_job != job_id && l.mode == LeaseMode::Exclusive {
+                                    Some(other_job)
+                                } else {
+                                    None
+                                }
+                            })
                         })
-                    })
+                    } else {
+                        None
+                    };
+                    (dc, fh)
                 };
-                if let Some(holder_job_id) = holder {
+                if let Some((root_dir, holder_job_id)) = dir_conflict {
+                    self.issue_dir_recall_locked(
+                        state,
+                        volume_id,
+                        root_dir,
+                        RecallReason::DirMutation,
+                        now_ms,
+                    )?;
+                    return Ok(Some(Err(VolumeError::DirLeasePendingRecall {
+                        dir_inode: root_dir,
+                        holder_job_id,
+                    })));
+                }
+                if let Some(holder_job_id) = file_holder {
                     self.issue_file_recall_locked(
                         state,
                         volume_id,
