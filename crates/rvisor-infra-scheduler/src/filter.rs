@@ -522,4 +522,31 @@ mod tests {
             Err(FilterReject::ExcludedWorker)
         );
     }
+
+    #[test]
+    fn builtin_filter_refuses_image_build_job_kind() {
+        let now = Instant::now();
+        let probe = base_probe(HostArch::X86_64, false);
+        let mut req = base_request(JobTier::OnDemand, 500, 256);
+        req.kind = JobKind::ImageBuild;
+
+        let candidate = PlacementCandidate {
+            worker_id: 1,
+            probe: &probe,
+            connected: true,
+            draining: false,
+            lease_expires_at: now + Duration::from_secs(30),
+            free_cpu_millis: 4000,
+            free_memory_mib: 8192,
+            active_jobs: 0,
+        };
+        assert_eq!(
+            filter_candidate(&candidate, &req, &HashSet::new(), now),
+            Err(FilterReject::UnsupportedJobKind)
+        );
+        assert_eq!(
+            select_worker(vec![candidate], &req, &HashSet::new(), now),
+            None
+        );
+    }
 }

@@ -421,6 +421,9 @@ impl PoolState {
 /// - Clean teardown releasing all remaining Host regions on drop.
 pub struct ExtentPool {
     state: RwLock<PoolState>,
+    /// Minimum anonymous backing region allocation size in 4 KiB pages (`1` by default;
+    /// wardens typically configure `512` = 2 MiB slabs to avoid per-page `memfd` FDs).
+    min_slab_pages: u32,
     /// Dirty pages flushed from backing regions that were fully released before `drain_dirty`.
     /// Lock ordering: always acquired strictly after `state` (or alone), never before `state`.
     detached_dirty: Mutex<DirtyPageSet>,
@@ -435,8 +438,17 @@ impl Default for ExtentPool {
 impl ExtentPool {
     /// Creates an empty extent pool backed by the process-wide [`rvisor_kernel_core::host()`].
     pub fn new() -> Self {
+        Self::with_min_slab_pages(1)
+    }
+
+    /// Creates an extent pool that slab-allocates anonymous backing regions of at least
+    /// `min_slab_pages` 4 KiB pages (clamped to `>= 1`), placing the excess pages onto the
+    /// reusable free list so page-by-page demand faults carve from existing host regions
+    /// instead of creating one `memfd` FD per 4 KiB page.
+    pub fn with_min_slab_pages(min_slab_pages: u32) -> Self {
         Self {
             state: RwLock::new(PoolState::new()),
+            min_slab_pages: min_slab_pages.max(1),
             detached_dirty: Mutex::new(DirtyPageSet::new()),
         }
     }
@@ -516,8 +528,10 @@ impl ExtentPool {
         }
 
         // Slow path: allocate a fresh zero-initialized shareable backing region from Host with NO lock held.
-        let host_region = host().alloc_backing(byte_len)?;
-        if let Err(err) = validate_host_region(host_region, byte_len) {
+        let alloc_pages = page_count.max(self.min_slab_pages);
+        let alloc_bytes = checked_page_bytes(alloc_pages)?;
+        let host_region = host().alloc_backing(alloc_bytes)?;
+        if let Err(err) = validate_host_region(host_region, alloc_bytes) {
             let _ = host().release_region(host_region.id);
             return Err(err);
         }
@@ -525,9 +539,15 @@ impl ExtentPool {
         let mut state = self.state.write().expect("ExtentPool lock poisoned");
         let region_id = host_region.id;
         let extent = state.alloc_extent_id();
-        state
-            .regions
-            .insert(region_id, BackingRegion::new(host_region, page_count, true));
+        let mut region = BackingRegion::new(host_region, alloc_pages, true);
+        region.live_pages = page_count;
+        state.regions.insert(region_id, region);
+        if alloc_pages > page_count {
+            state.add_free_range(
+                region_id,
+                PageRange::new(page_count, alloc_pages - page_count),
+            );
+        }
         state.extents.insert(
             extent,
             ExtentEntry {
@@ -744,6 +764,38 @@ impl ExtentPool {
             region.region_id(),
             entry.region_base_page + rel_page,
         ))
+    }
+
+    /// Explicitly marks every 4 KiB page covered by `slice` dirty in the software
+    /// dirty bitmap.
+    ///
+    /// Used by `rvisor-kernel-mm` whenever a guest fault installs or upgrades a
+    /// writable mapping in-place on an existing extent (e.g., breaking snapshot
+    /// write-protection after `FrozenExtentHold` drops on platforms without
+    /// hardware dirty tracking such as `PtracePlatform` / `SeccompTrapPlatform`).
+    pub fn mark_slice_dirty(&self, slice: ExtentSlice) -> Result<(), FrameError> {
+        if slice.page_count == 0 {
+            return Ok(());
+        }
+        let state = self.state.read().expect("ExtentPool lock poisoned");
+        let entry = state
+            .extents
+            .get(&slice.extent)
+            .ok_or(FrameError::NotResident)?;
+        if !entry
+            .refs
+            .is_range_resident(slice.start_page, slice.page_count)
+        {
+            return Err(FrameError::NotResident);
+        }
+        let region = state
+            .regions
+            .get(&entry.region_id)
+            .ok_or(FrameError::NotResident)?;
+        let abs_start = entry.region_base_page + slice.start_page;
+        let abs_end = abs_start + slice.page_count;
+        region.mark_pages_dirty(abs_start, abs_end);
+        Ok(())
     }
 
     /// Non-destructive check of whether `(extent, rel_page)` is currently marked dirty

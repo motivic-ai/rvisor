@@ -25,9 +25,9 @@ pub use worker::{
     AdmitDecision, CancelRequest, CancelResponse, CancelStatus, DrainRequest, DrainResponse,
     ExitReport, FrameHeader, HostArch, HostProbe, JobLimits, JoinRequest, JoinResponse,
     LeaseRenewRequest, LeaseRenewResponse, ReadyOutcome, RefusalReason, ShardWatermark,
-    SnapshotMode, SnapshotRequest, SnapshotResponse, SnapshotStatus, SpawnAdmitReply, SpawnBatch,
-    SpawnItem, SpawnMode, SpawnReadyEvent, SpawnSource, TelemetryBatch, TerminateRequest,
-    TerminateResponse, TerminateStatus, WorkerMessage,
+    SnapshotMode, SnapshotParts, SnapshotRequest, SnapshotResponse, SnapshotStatus,
+    SpawnAdmitReply, SpawnBatch, SpawnItem, SpawnMode, SpawnReadyEvent, SpawnSource,
+    TelemetryBatch, TerminateRequest, TerminateResponse, TerminateStatus, WorkerMessage,
 };
 
 /// Current wire protocol version.

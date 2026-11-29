@@ -11,8 +11,8 @@
 //! restart-surviving atomic journal.
 
 // Link `rvisor-blob` and `rvisor-ring` into the worker bundle; daemon personality
-// crates (`rvisor-worker-pager`, `rvisor-worker-switch`, `rvisor-warden-gpuio`)
-// are invoked directly from `cli::main_entry`.
+// crates (`rvisor-worker-pager`, `rvisor-worker-switch`, `rvisor-worker-data`,
+// `rvisor-warden-gpuio`) are invoked directly from `cli::main_entry`.
 use rvisor_ring as _;
 
 pub mod cli;
@@ -33,10 +33,12 @@ pub use exposure::{
     LocalSnapshotBackend, SnapshotBackend, SnapshotExecution, SnapshotTask,
 };
 pub use hooks::{
-    DefaultGpuCleanupAdapter, GpuCleanupHook, GpuCleanupReason, GpuCleanupReport, GpuScrubAdapter,
-    GpuSlotState, RedactedKeyMaterial, TlsKeyId, TlsSignError, TlsSignRateLimit,
-    TlsSignatureScheme, TlsSignerBackend, TlsSignerHook, WorkerHooks,
-    validate_tls13_server_verify_payload,
+    BlobSpecValidator, DefaultGpuCleanupAdapter, GpuCleanupHook, GpuCleanupReason,
+    GpuCleanupReport, GpuScrubAdapter, GpuSlotState, IMAGE_BUILD_SPEC_MAGIC,
+    MAX_SPEC_ENVELOPE_REFS, ReadOnlyLocalDirSpecValidator, RedactedKeyMaterial,
+    SnapshotCommitEvent, SnapshotCommittedHook, SpecValidatorHook, TlsKeyId, TlsSignError,
+    TlsSignRateLimit, TlsSignatureScheme, TlsSignerBackend, TlsSignerHook, WorkerHooks,
+    is_image_build_spec_envelope, validate_tls13_server_verify_payload,
 };
 pub use imds::{
     DEFAULT_IMDS_POLL_INTERVAL_MS, ImdsClient, ImdsConfig, ImdsEndpoint, ImdsError,

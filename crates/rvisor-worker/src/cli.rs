@@ -3,7 +3,11 @@
 //! Single-bundle CLI parsing and personality dispatch for `rvisor-worker`.
 
 use std::env;
+use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use crate::hooks::{SnapshotCommittedHook, SpecValidatorHook};
 
 /// Execution personalities bundled inside the single static `rvisor-worker` binary.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -12,6 +16,7 @@ pub enum Personality {
     Pager,
     Switch,
     Gpuio,
+    Data,
 }
 
 impl Personality {
@@ -22,6 +27,7 @@ impl Personality {
             "pager" => Some(Self::Pager),
             "switch" => Some(Self::Switch),
             "gpuio" => Some(Self::Gpuio),
+            "data" => Some(Self::Data),
             _ => None,
         }
     }
@@ -36,6 +42,7 @@ impl Personality {
             "rvisor-worker-pager" | "pager" => Self::Pager,
             "rvisor-worker-switch" | "switch" => Self::Switch,
             "rvisor-warden-gpuio" | "gpuio" => Self::Gpuio,
+            "rvisor-worker-data" | "data" => Self::Data,
             _ => Self::Worker,
         }
     }
@@ -47,6 +54,7 @@ impl Personality {
             Self::Pager => "pager",
             Self::Switch => "switch",
             Self::Gpuio => "gpuio",
+            Self::Data => "data",
         }
     }
 
@@ -54,7 +62,7 @@ impl Personality {
     pub const fn usage(self) -> &'static str {
         match self {
             Self::Worker => {
-                "Usage: rvisor-worker [--personality <worker|pager|switch|gpuio>] [OPTIONS]\n\n\
+                "Usage: rvisor-worker [--personality <worker|pager|switch|gpuio|data>] [OPTIONS]\n\n\
                  Per-machine worker bundle supervisor.\n\n\
                  Required options (worker personality):\n\
                    --control-plane <host:port>   Control-plane endpoint to join\n\
@@ -96,12 +104,36 @@ impl Personality {
                  Per-sandbox GPU device broker holding device descriptors across warden upgrades.\n\
                  Run with --help for full gpuio broker options.\n"
             }
+            Self::Data => {
+                "Usage: rvisor-worker-data [OPTIONS]\n\
+                   or: rvisor-worker --personality data [OPTIONS]\n\n\
+                 Per-machine data relay and shared-memory fast path for rings and queues.\n\
+                 Run with --help for full data relay options.\n"
+            }
         }
     }
 }
 
+struct CustomHookDebug;
+
+impl fmt::Debug for CustomHookDebug {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("<custom>")
+    }
+}
+
+fn opt_arc_ptr_eq<T: ?Sized>(a: &Option<Arc<T>>, b: &Option<Arc<T>>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => {
+            std::ptr::addr_eq(Arc::as_ptr(x) as *const (), Arc::as_ptr(y) as *const ())
+        }
+        _ => false,
+    }
+}
+
 /// Validated runtime configuration for the `worker` personality.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone)]
 pub struct WorkerConfig {
     pub control_plane: String,
     pub listen: String,
@@ -121,9 +153,96 @@ pub struct WorkerConfig {
     pub exposure_reserve_ms: Option<u64>,
     pub initial_drain_rate_bps: Option<u64>,
     pub pass_interval_ms: u64,
+    /// Optional admission-time spec validator invoked before reserving capacity
+    /// or spawning a warden. When `None`, `worker::run` installs a read-only
+    /// `ReadOnlyLocalDirSpecValidator` backed by `blob_dir` to refuse
+    /// `ImageBuildSpec` (`RVBS`) via O(1) bounded header inspection.
+    pub spec_validator: Option<Arc<dyn SpecValidatorHook>>,
+    /// Optional off-loop callback invoked strictly when a snapshot commits with
+    /// `SnapshotStatus::Committed`.
+    pub snapshot_committed_hook: Option<Arc<dyn SnapshotCommittedHook>>,
 }
 
+impl fmt::Debug for WorkerConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WorkerConfig")
+            .field("control_plane", &self.control_plane)
+            .field("listen", &self.listen)
+            .field("blob_dir", &self.blob_dir)
+            .field("journal_dir", &self.journal_dir)
+            .field("warden_bin", &self.warden_bin)
+            .field("identity", &self.identity)
+            .field("reclaimable", &self.reclaimable)
+            .field("reclaim_notice_ms", &self.reclaim_notice_ms)
+            .field("addr_file", &self.addr_file)
+            .field("region_id", &self.region_id)
+            .field("az_id", &self.az_id)
+            .field("vpc_id", &self.vpc_id)
+            .field("imds_endpoint", &self.imds_endpoint)
+            .field("imds_poll_interval_ms", &self.imds_poll_interval_ms)
+            .field("warden_pool_size", &self.warden_pool_size)
+            .field("exposure_reserve_ms", &self.exposure_reserve_ms)
+            .field("initial_drain_rate_bps", &self.initial_drain_rate_bps)
+            .field("pass_interval_ms", &self.pass_interval_ms)
+            .field(
+                "spec_validator",
+                &self.spec_validator.as_ref().map(|_| CustomHookDebug),
+            )
+            .field(
+                "snapshot_committed_hook",
+                &self
+                    .snapshot_committed_hook
+                    .as_ref()
+                    .map(|_| CustomHookDebug),
+            )
+            .finish()
+    }
+}
+
+impl PartialEq for WorkerConfig {
+    fn eq(&self, other: &Self) -> bool {
+        self.control_plane == other.control_plane
+            && self.listen == other.listen
+            && self.blob_dir == other.blob_dir
+            && self.journal_dir == other.journal_dir
+            && self.warden_bin == other.warden_bin
+            && self.identity == other.identity
+            && self.reclaimable == other.reclaimable
+            && self.reclaim_notice_ms == other.reclaim_notice_ms
+            && self.addr_file == other.addr_file
+            && self.region_id == other.region_id
+            && self.az_id == other.az_id
+            && self.vpc_id == other.vpc_id
+            && self.imds_endpoint == other.imds_endpoint
+            && self.imds_poll_interval_ms == other.imds_poll_interval_ms
+            && self.warden_pool_size == other.warden_pool_size
+            && self.exposure_reserve_ms == other.exposure_reserve_ms
+            && self.initial_drain_rate_bps == other.initial_drain_rate_bps
+            && self.pass_interval_ms == other.pass_interval_ms
+            && opt_arc_ptr_eq(&self.spec_validator, &other.spec_validator)
+            && opt_arc_ptr_eq(
+                &self.snapshot_committed_hook,
+                &other.snapshot_committed_hook,
+            )
+    }
+}
+
+impl Eq for WorkerConfig {}
+
 impl WorkerConfig {
+    /// Attach an admission-time [`SpecValidatorHook`].
+    pub fn with_spec_validator(mut self, validator: Arc<dyn SpecValidatorHook>) -> Self {
+        self.spec_validator = Some(validator);
+        self
+    }
+
+    /// Attach a [`SnapshotCommittedHook`] notified off the control-plane read loop
+    /// whenever a snapshot commits cleanly.
+    pub fn with_snapshot_committed_hook(mut self, hook: Arc<dyn SnapshotCommittedHook>) -> Self {
+        self.snapshot_committed_hook = Some(hook);
+        self
+    }
+
     /// Resolve the `rvisor-warden` executable path, defaulting to a sibling binary
     /// next to the current executable.
     pub fn resolved_warden_bin(&self) -> PathBuf {
@@ -182,14 +301,20 @@ where
         } else if !after_double_dash && arg == "--personality" {
             i += 1;
             let Some(val) = raw.get(i) else {
-                return Err("--personality requires a value (worker|pager|switch|gpuio)".into());
+                return Err(
+                    "--personality requires a value (worker|pager|switch|gpuio|data)".into(),
+                );
             };
             personality = Personality::parse(val).ok_or_else(|| {
-                format!("unknown --personality `{val}` (expected worker, pager, switch, or gpuio)")
+                format!(
+                    "unknown --personality `{val}` (expected worker, pager, switch, gpuio, or data)"
+                )
             })?;
         } else if !after_double_dash && let Some(val) = arg.strip_prefix("--personality=") {
             personality = Personality::parse(val).ok_or_else(|| {
-                format!("unknown --personality `{val}` (expected worker, pager, switch, or gpuio)")
+                format!(
+                    "unknown --personality `{val}` (expected worker, pager, switch, gpuio, or data)"
+                )
             })?;
         } else {
             rest.push(arg.clone());
@@ -356,6 +481,8 @@ fn parse_worker_args(args: &[String]) -> Result<WorkerConfig, String> {
         exposure_reserve_ms,
         initial_drain_rate_bps,
         pass_interval_ms,
+        spec_validator: None,
+        snapshot_committed_hook: None,
     })
 }
 
@@ -384,6 +511,13 @@ pub fn main_entry() -> i32 {
                 }
             },
             Personality::Gpuio => rvisor_warden_gpuio::run_broker_cli(&args),
+            Personality::Data => match rvisor_worker_data::run_data_relay_main(&args) {
+                Ok(()) => 0,
+                Err(err) => {
+                    eprintln!("rvisor-worker-data: {err}");
+                    1
+                }
+            },
             Personality::Worker => unreachable!("RunPersonality is only produced for non-worker"),
         },
         Ok(CliAction::RunWorker(config)) => match crate::worker::run(config) {
@@ -422,6 +556,11 @@ mod tests {
             Personality::from_argv0("rvisor-warden-gpuio"),
             Personality::Gpuio
         );
+        assert_eq!(
+            Personality::from_argv0("/usr/local/bin/rvisor-worker-data"),
+            Personality::Data
+        );
+        assert_eq!(Personality::from_argv0("data"), Personality::Data);
     }
 
     #[test]
@@ -449,6 +588,19 @@ mod tests {
             CliAction::RunPersonality {
                 personality: Personality::Gpuio,
                 args: vec!["--socket".into(), "/tmp/g.sock".into()],
+            }
+        );
+
+        let data = parse_args(
+            "rvisor-worker",
+            ["--personality", "data", "--socket", "/tmp/d.sock"],
+        )
+        .unwrap();
+        assert_eq!(
+            data,
+            CliAction::RunPersonality {
+                personality: Personality::Data,
+                args: vec!["--socket".into(), "/tmp/d.sock".into()],
             }
         );
 
@@ -501,6 +653,8 @@ mod tests {
                 exposure_reserve_ms: None,
                 initial_drain_rate_bps: None,
                 pass_interval_ms: 0,
+                spec_validator: None,
+                snapshot_committed_hook: None,
             })
         );
     }
@@ -560,7 +714,48 @@ mod tests {
                 exposure_reserve_ms: Some(5_000),
                 initial_drain_rate_bps: Some(52_428_800),
                 pass_interval_ms: 10_000,
+                spec_validator: None,
+                snapshot_committed_hook: None,
             })
         );
+    }
+
+    #[test]
+    fn worker_config_debug_formats_custom_hooks() {
+        use crate::hooks::{BlobSpecValidator, SnapshotCommitEvent};
+        use rvisor_blob::MemoryStore;
+
+        struct NoopSnapshotHook;
+        impl SnapshotCommittedHook for NoopSnapshotHook {
+            fn on_snapshot_committed(&self, _event: SnapshotCommitEvent) {}
+        }
+
+        let CliAction::RunWorker(base) = parse_args(
+            "rvisor-worker",
+            [
+                "--control-plane",
+                "127.0.0.1:7000",
+                "--listen",
+                "127.0.0.1:0",
+                "--blob-dir",
+                "/tmp/b",
+                "--journal-dir",
+                "/tmp/j",
+            ],
+        )
+        .unwrap() else {
+            panic!("expected RunWorker");
+        };
+
+        let dbg_none = format!("{base:?}");
+        assert!(dbg_none.contains("spec_validator: None"));
+        assert!(dbg_none.contains("snapshot_committed_hook: None"));
+
+        let cfg = base
+            .with_spec_validator(Arc::new(BlobSpecValidator::from_store(MemoryStore::new())))
+            .with_snapshot_committed_hook(Arc::new(NoopSnapshotHook));
+        let dbg_custom = format!("{cfg:?}");
+        assert!(dbg_custom.contains("spec_validator: Some(<custom>)"));
+        assert!(dbg_custom.contains("snapshot_committed_hook: Some(<custom>)"));
     }
 }

@@ -135,6 +135,32 @@ fn runtime_scoreboard_measures_native_and_handles_missing_runsc_and_warden_truth
         report.native.snapshot_ms,
         MetricCell::Empty { .. }
     ));
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    {
+        assert!(
+            report.workload_kind.contains("freestanding-static-elf"),
+            "expected freestanding probe on Linux x86_64/aarch64, got: {}",
+            report.workload_kind
+        );
+        assert!(matches!(
+            report.native.syscall_ns,
+            MetricCell::Measured { .. }
+        ));
+        assert!(matches!(
+            report.native.page_fault_us,
+            MetricCell::Measured {
+                detail: Some(ref d),
+                ..
+            } if d.contains("mmap+fault=")
+        ));
+        assert!(matches!(
+            report.native.memory_kib,
+            MetricCell::Measured { .. }
+        ));
+    }
     assert!(matches!(report.runsc.startup_ms, MetricCell::Empty { .. }));
     assert!(matches!(report.rvisor.startup_ms, MetricCell::Empty { .. }));
 
@@ -180,6 +206,71 @@ fn runtime_scoreboard_invokes_mock_warden_direct_flag() {
         report.rvisor.startup_ms,
         MetricCell::Measured { .. }
     ));
+    assert!(matches!(
+        report.rvisor.snapshot_ms,
+        MetricCell::Empty { .. }
+    ));
+    assert!(matches!(report.rvisor.restore_ms, MetricCell::Empty { .. }));
+}
+
+#[cfg(unix)]
+#[test]
+fn runtime_scoreboard_measures_mock_warden_snapshot_roundtrip_and_compares_baseline() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new("runtime-warden-snap");
+    let baseline = tmp.path().join("runtime-snap.json");
+    let mock_warden = tmp.path().join("mock-warden-snap");
+    fs::write(
+        &mock_warden,
+        concat!(
+            "#!/bin/sh\n",
+            "set -eu\n",
+            "if [ \"$1\" != \"--run\" ]; then exit 2; fi\n",
+            "BIN=\"$2\"\n",
+            "shift 2\n",
+            "if [ \"${1:-}\" = \"--snapshot-roundtrip\" ]; then\n",
+            "  shift 2\n",
+            "  echo 'snapshot_ms=4.25 stw_ms=0.75 restore_ms=1.80 data_bytes=262144'\n",
+            "  exit 0\n",
+            "fi\n",
+            "if [ \"${1:-}\" = \"--\" ]; then shift; fi\n",
+            "exec \"$BIN\" \"$@\"\n",
+        ),
+    )
+    .expect("write mock snapshot warden");
+    let mut perms = fs::metadata(&mock_warden).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&mock_warden, perms).unwrap();
+
+    let cfg = RuntimeBenchConfig {
+        startup_iters: 2,
+        syscall_iters: 5_000,
+        pagefault_pages: 64,
+        runsc_bin: None,
+        runsc_platform: "systrap".to_owned(),
+        warden_bin: Some(mock_warden),
+        probe_bin: None,
+        skip_runsc: true,
+    };
+    let report = run_runtime_scoreboard(&cfg).expect("run runtime with snapshot mock warden");
+    assert!(matches!(
+        report.rvisor.snapshot_ms,
+        MetricCell::Measured { value, detail: Some(ref d), .. }
+            if (value - 4.25).abs() < 1e-6 && d.contains("stw=0.75 ms") && d.contains("data=256 KiB")
+    ));
+    assert!(matches!(
+        report.rvisor.restore_ms,
+        MetricCell::Measured { value, detail: Some(ref d), .. }
+            if (value - 1.80).abs() < 1e-6 && d.contains("lazy")
+    ));
+
+    report.save_json(&baseline).expect("save snapshot baseline");
+    let diff = report
+        .compare_baseline_file(&baseline)
+        .expect("compare snapshot baseline");
+    assert!(diff.contains("rvisor.snapshot_ms"));
+    assert!(diff.contains("rvisor.restore_ms"));
 }
 
 #[test]

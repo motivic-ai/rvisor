@@ -1310,6 +1310,7 @@ fn three_node_regional_quorum_replication() {
     let f1_fut = fc1
         .create_or_open(&CreateOrOpenReq::named(ObjectKind::Future, "rep", "f1"))
         .unwrap();
+    assert!(!f1_fut.created);
     let f1_res = fc1
         .future_await(f1_fut.object_id, f1_fut.read_token, 0)
         .unwrap();
@@ -4036,4 +4037,88 @@ fn zero_copy_inline_ring_wal_recovery_and_compaction() {
     let tail_after_reopen = log3.replay_from(1).unwrap();
     assert_eq!(tail_after_reopen.len(), 1);
     assert_eq!(tail_after_reopen[0].index, compact_idx + 1);
+}
+
+#[test]
+fn replicate_log_batch_applies_earlier_persisted_entries_before_newer_batch() {
+    // Regression test from PR #138 (`a1b8225`) preserved across merge:
+    // Batch 1 persists indices 1..=3 with `commit_index = 2` (entry 3 persisted, NOT applied).
+    // Batch 2 delivers index 4 (`FutureResolve`) with `commit_index = 4` -> MUST apply 3 then 4!
+    let leader_log = Arc::new(LocalWalDataLog::in_memory());
+    let leader_svc = Arc::new(
+        DataService::open(
+            DataServiceConfig::default(),
+            Arc::clone(&leader_log) as Arc<dyn DataLog>,
+            Arc::new(MemoryStore::new()),
+            Arc::new(SystemClock::new()),
+        )
+        .unwrap(),
+    );
+    let leader = DataServer::bind(ListenEndpoint::Tcp("127.0.0.1:0".into()), leader_svc)
+        .unwrap()
+        .spawn();
+    let mut lc = DataClient::connect(leader.bound_addr()).unwrap();
+    let dict = lc
+        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Dict, "ord", "d"))
+        .unwrap();
+    lc.dict_put(dict.object_id, &[("k1", "v1")], true).unwrap();
+    let fut = lc
+        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Future, "ord", "f1"))
+        .unwrap();
+    lc.future_resolve(fut.object_id, fut.write_token, false, 0, b"ordered-ok")
+        .unwrap();
+
+    let entries = leader_log.replay_from(1).unwrap();
+    assert_eq!(entries.len(), 4);
+
+    let follower_svc = Arc::new(
+        DataService::open(
+            DataServiceConfig::default(),
+            Arc::new(LocalWalDataLog::in_memory()),
+            Arc::new(MemoryStore::new()),
+            Arc::new(SystemClock::new()),
+        )
+        .unwrap(),
+    );
+    let follower = DataServer::bind(ListenEndpoint::Tcp("127.0.0.1:0".into()), follower_svc)
+        .unwrap()
+        .spawn();
+    let mut fc = DataClient::connect(follower.bound_addr()).unwrap();
+
+    let batch1: Vec<rvisor_infra_data::ReplicateLogEntry> = entries[0..3]
+        .iter()
+        .map(|e| rvisor_infra_data::ReplicateLogEntry {
+            index: e.index,
+            term: e.term.0,
+            payload: e.payload.clone(),
+        })
+        .collect();
+    let resp1 = fc.replicate_log_batch(1, 0, 2, &batch1).unwrap();
+    assert!(resp1.success);
+    assert_eq!(resp1.match_index, 3);
+
+    let batch2 = [rvisor_infra_data::ReplicateLogEntry {
+        index: entries[3].index,
+        term: entries[3].term.0,
+        payload: entries[3].payload.clone(),
+    }];
+    let resp2 = fc.replicate_log_batch(1, 3, 4, &batch2).unwrap();
+    assert!(resp2.success);
+    assert_eq!(resp2.match_index, 4);
+
+    let f_fut = fc
+        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Future, "ord", "f1"))
+        .unwrap();
+    assert!(
+        !f_fut.created,
+        "entry 3 (CreateObject Future) must have been applied"
+    );
+    let f_res = fc
+        .future_await(f_fut.object_id, f_fut.read_token, 0)
+        .unwrap();
+    assert!(
+        f_res.resolved,
+        "entry 4 (FutureResolve) must have been applied after entry 3"
+    );
+    assert_eq!(f_res.payload, b"ordered-ok");
 }

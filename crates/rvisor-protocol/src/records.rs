@@ -18,16 +18,19 @@ pub enum JobKind {
     /// A sandbox the user drives directly; it lives until terminated or its deadline.
     #[default]
     Sandbox = 0,
+    /// A job that builds a content-addressed image from an `ImageBuildSpec` (`RVBS`) spec blob.
+    ImageBuild = 1,
 }
 
 impl JobKind {
-    /// Reserved for a job that builds an image from a multi-step recipe. Nothing produces or
-    /// accepts it yet: [`JobKind::from_u8`] refuses it like any unknown kind.
-    pub const RESERVED_IMAGE_BUILD: u8 = 1;
+    /// Discriminant value of [`JobKind::ImageBuild`] (kept for compatibility with callers
+    /// referencing the previously reserved constant).
+    pub const RESERVED_IMAGE_BUILD: u8 = Self::ImageBuild as u8;
 
     pub const fn from_u8(value: u8) -> Result<Self, WireError> {
         match value {
             0 => Ok(Self::Sandbox),
+            1 => Ok(Self::ImageBuild),
             _ => Err(WireError::InvalidDiscriminant {
                 field: "create_record.kind",
                 value: value as u64,
