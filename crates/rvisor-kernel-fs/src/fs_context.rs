@@ -18,7 +18,7 @@ const FSCTX_PIN_MASK: u32 = 0x7FFF_FFFF;
 const FSCTX_DEAD_BIT: u32 = 1 << 31;
 
 define_plain! {
-    /// Guarded per-context filesystem state (`root`, `cwd`, `umask`).
+    /// Guarded per-context filesystem state (`root`, `cwd`, `ctty_pty_id`, `umask`).
     #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
     pub struct FsContextState {
         pub root_mount: Handle<Mount>,
@@ -27,10 +27,16 @@ define_plain! {
         pub cwd_mount: Handle<Mount>,
         pub cwd_dentry: Handle<Dentry>,
         pub cwd_inode: Handle<Inode>,
+        /// Optional controlling TTY PTY ID (`0` = no controlling terminal).
+        pub ctty_pty_id: u64,
         pub umask: u32,
         pub _pad: u32,
     }
 }
+
+const _: () = {
+    assert!(core::mem::size_of::<FsContextState>() == 64);
+};
 
 impl FsContextState {
     #[inline]
@@ -101,6 +107,7 @@ impl FsContextTable {
                 cwd_mount: cwd.mount,
                 cwd_dentry: cwd.dentry,
                 cwd_inode: cwd.inode,
+                ctty_pty_id: 0,
                 umask: umask & 0o777,
                 _pad: 0,
             },
@@ -131,15 +138,19 @@ impl FsContextTable {
     }
 
     /// Clone an [`FsContext`] for `fork(2)` (without `CLONE_FS`): allocates a fresh
-    /// row with its own pins on `root` and `cwd` and identical `umask`.
+    /// row with its own pins on `root` and `cwd` and identical `umask` and controlling TTY.
     pub fn clone_context(
         &self,
         thread: &RegisteredThread,
         mounts: &MountTable,
         src: Handle<FsContext>,
     ) -> Result<Handle<FsContext>, Errno> {
-        let (root, cwd, umask) = self.pin_root_cwd_and_umask(thread, mounts, src)?;
-        self.create(thread, mounts, root, cwd, umask)
+        let (root, cwd, umask, ctty) = self.pin_root_cwd_and_meta(thread, mounts, src)?;
+        let ctx = self.create(thread, mounts, root, cwd, umask)?;
+        if ctty != 0 {
+            let _ = self.set_controlling_tty(ctx, Some(ctty));
+        }
+        Ok(ctx)
     }
 
     /// Read a copy of `(root, cwd, umask)` under shared row lock (dropped before return).
@@ -157,16 +168,16 @@ impl FsContextTable {
         mounts: &MountTable,
         ctx: Handle<FsContext>,
     ) -> Result<(PinnedPath, PinnedPath), Errno> {
-        let (root, cwd, _) = self.pin_root_cwd_and_umask(thread, mounts, ctx)?;
+        let (root, cwd, _, _) = self.pin_root_cwd_and_meta(thread, mounts, ctx)?;
         Ok((root, cwd))
     }
 
-    fn pin_root_cwd_and_umask(
+    fn pin_root_cwd_and_meta(
         &self,
         thread: &RegisteredThread,
         mounts: &MountTable,
         ctx: Handle<FsContext>,
-    ) -> Result<(PinnedPath, PinnedPath, u32), Errno> {
+    ) -> Result<(PinnedPath, PinnedPath, u32, u64), Errno> {
         let guard = self.lock.read(&self.table, ctx).ok_or(Errno::ENOENT)?;
         let snap = *guard.read(&self.state);
         let root = mounts.pin_path(thread, snap.root()).ok_or(Errno::ENOENT)?;
@@ -178,7 +189,7 @@ impl FsContextTable {
                 return Err(Errno::ENOENT);
             }
         };
-        Ok((root, cwd, snap.umask))
+        Ok((root, cwd, snap.umask, snap.ctty_pty_id))
     }
 
     /// Update `cwd` (`chdir`), transferring `new_cwd`'s pins into `ctx` and unpinning
@@ -251,6 +262,23 @@ impl FsContextTable {
     /// Read current `umask`.
     pub fn umask(&self, ctx: Handle<FsContext>) -> Result<u32, Errno> {
         Ok(self.snapshot(ctx)?.umask)
+    }
+
+    /// Attach or detach the controlling terminal PTY ID for `ctx` (used by `/dev/tty`).
+    pub fn set_controlling_tty(
+        &self,
+        ctx: Handle<FsContext>,
+        pty_id: Option<u64>,
+    ) -> Result<(), Errno> {
+        let mut guard = self.lock.write(&self.table, ctx).ok_or(Errno::ENOENT)?;
+        guard.write(&self.state).ctty_pty_id = pty_id.unwrap_or(0);
+        Ok(())
+    }
+
+    /// Return the controlling terminal PTY ID attached to `ctx`, if any.
+    pub fn controlling_tty(&self, ctx: Handle<FsContext>) -> Result<Option<u64>, Errno> {
+        let id = self.snapshot(ctx)?.ctty_pty_id;
+        Ok((id != 0).then_some(id))
     }
 
     /// Release one reference on `ctx`. When the last holder exits, unpins `root` and

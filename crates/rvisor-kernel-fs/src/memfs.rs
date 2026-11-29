@@ -47,9 +47,19 @@ impl MemFileStore {
 
     /// Free the byte buffer for `backend_id` (invoked on final inode reclamation).
     pub fn remove_buffer(&self, backend_id: u64) {
-        if backend_id != 0 {
-            self.buffers.write().unwrap().remove(&backend_id);
+        let _ = self.remove_buffer_len(backend_id);
+    }
+
+    /// Free the byte buffer for `backend_id` and return how many content bytes were freed.
+    pub fn remove_buffer_len(&self, backend_id: u64) -> usize {
+        if backend_id == 0 {
+            return 0;
         }
+        self.buffers
+            .write()
+            .unwrap()
+            .remove(&backend_id)
+            .map_or(0, |b| b.read().unwrap().len())
     }
 
     /// Look up the byte buffer for `backend_id`.
@@ -59,9 +69,31 @@ impl MemFileStore {
 
     /// Truncate or extend `backend_id` to `new_len` bytes (zero-filling on growth).
     pub fn truncate(&self, backend_id: u64, new_len: u64) -> Result<(), Errno> {
+        self.truncate_with_fs(backend_id, new_len, None)
+    }
+
+    /// Truncate or extend `backend_id` to `new_len` bytes, enforcing optional filesystem
+    /// byte quotas via [`Filesystem::adjust_bytes`].
+    pub fn truncate_with_fs(
+        &self,
+        backend_id: u64,
+        new_len: u64,
+        fs: Option<&Filesystem>,
+    ) -> Result<(), Errno> {
         let buf = self.get_buffer(backend_id).ok_or(Errno::ENOENT)?;
         let len = usize::try_from(new_len).map_err(|_| Errno::EFBIG)?;
-        buf.write().unwrap().resize(len, 0);
+        let mut data = buf.write().unwrap();
+        let old_len = data.len();
+        if let Some(fs) = fs {
+            if len > old_len {
+                let delta = i64::try_from(len - old_len).map_err(|_| Errno::EFBIG)?;
+                fs.adjust_bytes(delta)?;
+            } else if old_len > len {
+                let delta = i64::try_from(old_len - len).unwrap_or(i64::MAX);
+                let _ = fs.adjust_bytes(-delta);
+            }
+        }
+        data.resize(len, 0);
         Ok(())
     }
 }
@@ -116,6 +148,10 @@ impl FileOps for MemFileStore {
         let off = usize::try_from(write_off).map_err(|_| Errno::EFBIG)?;
         let end = off.checked_add(src.len()).ok_or(Errno::EFBIG)?;
         if end > data.len() {
+            if let Some(fs) = ctx.fs {
+                let growth = i64::try_from(end - data.len()).map_err(|_| Errno::EFBIG)?;
+                fs.adjust_bytes(growth)?;
+            }
             data.resize(end, 0);
         }
         data[off..end].copy_from_slice(src);
@@ -143,6 +179,10 @@ impl FileOps for MemFileStore {
         let off = usize::try_from(offset).map_err(|_| Errno::EFBIG)?;
         let end = off.checked_add(src.len()).ok_or(Errno::EFBIG)?;
         if end > data.len() {
+            if let Some(fs) = ctx.fs {
+                let growth = i64::try_from(end - data.len()).map_err(|_| Errno::EFBIG)?;
+                fs.adjust_bytes(growth)?;
+            }
             data.resize(end, 0);
         }
         data[off..end].copy_from_slice(src);

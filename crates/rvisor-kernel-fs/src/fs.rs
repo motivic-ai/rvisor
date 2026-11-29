@@ -34,7 +34,7 @@ use rvisor_kernel_table::{
 };
 
 use crate::abi::{
-    Dirent, RENAME_NOREPLACE, S_IFDIR, S_IFLNK, S_IFREG, Stat, is_dir, mode_to_dtype,
+    Dirent, RENAME_NOREPLACE, S_IFCHR, S_IFDIR, S_IFLNK, S_IFREG, Stat, is_dir, mode_to_dtype,
     validate_component_name,
 };
 use crate::name::{FrozenStrTable, hash_name, hash_parent_name, host_to_errno};
@@ -200,6 +200,22 @@ pub trait FsBacking: Send + Sync {
 
     /// Optional notification invoked after an inode row is permanently freed from `Table<Inode>`.
     fn on_inode_free(&self, _ino: u64, _backend_id: u64) {}
+
+    /// Optional quota hook invoked before allocating a new inode.
+    /// Return `Err(Errno::ENOSPC)` to reject inode creation (e.g. `tmpfs` `max_inodes`).
+    fn try_reserve_inode(&self) -> Result<(), Errno> {
+        Ok(())
+    }
+
+    /// Optional rollback hook if inode allocation fails after [`Self::try_reserve_inode`].
+    fn release_inode_reservation(&self) {}
+
+    /// Optional byte-quota hook invoked before growing or shrinking file content bytes.
+    /// Positive `delta` reserves bytes (returning `Err(Errno::ENOSPC)` if over cap);
+    /// negative `delta` releases bytes.
+    fn adjust_bytes(&self, _delta: i64) -> Result<(), Errno> {
+        Ok(())
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -428,6 +444,21 @@ impl CreateInodeSpec {
             size: len,
             symlink_target: Some(target),
             evictable: None,
+            explicit_ino: None,
+        }
+    }
+
+    pub fn char_dev(mode_perms: u32, rdev: u64, file_kind: FileKind, backend_id: u64) -> Self {
+        Self {
+            mode: S_IFCHR | (mode_perms & 0o7777),
+            uid: 0,
+            gid: 0,
+            rdev,
+            file_kind,
+            backend_id,
+            size: 0,
+            symlink_target: None,
+            evictable: Some(false),
             explicit_ino: None,
         }
     }
@@ -979,18 +1010,41 @@ impl Filesystem {
     // Inode operations & M2 Step 0 `Handle<FileContent>` contract
     // -----------------------------------------------------------------------
 
+    /// Adjust backing byte-quota accounting (`+delta` reserves bytes, `-delta` releases).
+    #[inline]
+    pub fn adjust_bytes(&self, delta: i64) -> Result<(), Errno> {
+        if delta == 0 {
+            return Ok(());
+        }
+        if let Some(backing) = &self.backing {
+            backing.adjust_bytes(delta)?;
+        }
+        Ok(())
+    }
+
     /// Allocate and publish a new inode in this filesystem's `Table<Inode>`.
     pub fn alloc_inode(
         &self,
         thread: &RegisteredThread,
         spec: &CreateInodeSpec,
     ) -> Result<Handle<Inode>, Errno> {
+        if let Some(backing) = &self.backing {
+            backing.try_reserve_inode()?;
+        }
         let ino = match spec.explicit_ino {
             Some(v) => v,
             None => self.next_ino.fetch_add(1, Ordering::Relaxed),
         };
         let symlink_h = match &spec.symlink_target {
-            Some(target) => self.strings.alloc(thread, target)?,
+            Some(target) => match self.strings.alloc(thread, target) {
+                Ok(h) => h,
+                Err(e) => {
+                    if let Some(backing) = &self.backing {
+                        backing.release_inode_reservation();
+                    }
+                    return Err(e);
+                }
+            },
             None => Handle::INVALID,
         };
         let now = host().realtime_nanos();
@@ -1002,6 +1056,9 @@ impl Filesystem {
             Ok(d) => d,
             Err(e) => {
                 self.strings.free(thread, symlink_h);
+                if let Some(backing) = &self.backing {
+                    backing.release_inode_reservation();
+                }
                 return Err(host_to_errno(e));
             }
         };
