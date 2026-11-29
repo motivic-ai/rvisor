@@ -1024,3 +1024,121 @@ fn live_x86_64_clone_isolation_and_optional_kvm_snapshot_restore() {
         assert_eq!(kvm_comp.live_frames_after_teardown, 0);
     }
 }
+
+// ============================================================================
+// Test 4: Guest Exits During Phase 2 Commit -> Teardown Accounting Stays Exact
+// ============================================================================
+
+#[test]
+fn live_x86_64_guest_exit_during_commit_reports_zero_live_frames() {
+    let console = ConsoleTestGuard::install();
+    let dir = TempDirGuard::new("rvisor-live-exit-during-commit");
+    let store: Arc<dyn BlobStore> =
+        Arc::new(LocalDirStore::open(dir.path().join("blobs")).expect("open LocalDirStore"));
+
+    let mut snapshots = 0;
+    for (i, sleep_ms) in [1u64, 2, 3, 5, 8].into_iter().enumerate() {
+        console.capture.clear();
+        let elf = build_single_phase_guest_elf(256, sleep_ms);
+        let mut sb = RunningSandbox::launch_native(boot_from_elf(elf)).expect("launch guest");
+        assert!(console.capture.wait_for("READY\n", Duration::from_secs(5)));
+        let snap = sb.snapshot_live(
+            &store,
+            CaptureOptions::durable_full(JobId::new(4, i as u64 + 1), HostArch::X86_64),
+        );
+        snapshots += usize::from(snap.is_ok());
+        let comp = sb
+            .recv_completion_timeout(Duration::from_secs(5))
+            .expect("guest exits on its own");
+        assert_eq!(
+            comp.result,
+            Ok(TaskExit::GroupExited(0)),
+            "sleep {sleep_ms} ms"
+        );
+        assert_eq!(
+            comp.live_frames_after_teardown,
+            0,
+            "sleep {sleep_ms} ms, snapshot ok: {}",
+            snap.is_ok()
+        );
+    }
+    assert!(snapshots > 0, "no snapshot overlapped a live guest");
+}
+
+struct ChildGuard(std::process::Child);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if matches!(self.0.try_wait(), Ok(None)) {
+            let _ = self.0.kill();
+        }
+        let _ = self.0.wait();
+    }
+}
+
+#[test]
+fn live_x86_64_cli_snapshot_roundtrip_subcommand() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::{Command, Stdio};
+
+    let dir = TempDirGuard::new("rvisor-cli-snap-roundtrip");
+    let elf_path = dir.path().join("guest_snap");
+    let blob_dir = dir.path().join("blobs");
+    let out_path = dir.path().join("stdout");
+    let err_path = dir.path().join("stderr");
+    fs::write(&elf_path, build_single_phase_guest_elf(32, 300)).expect("write guest ELF");
+    let mut perms = fs::metadata(&elf_path).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&elf_path, perms).unwrap();
+
+    let mut child = ChildGuard(
+        Command::new(env!("CARGO_BIN_EXE_rvisor-warden"))
+            .arg("--run")
+            .arg(&elf_path)
+            .arg("--snapshot-roundtrip")
+            .arg(&blob_dir)
+            .stdin(Stdio::null())
+            .stdout(fs::File::create(&out_path).expect("create stdout file"))
+            .stderr(fs::File::create(&err_path).expect("create stderr file"))
+            .spawn()
+            .expect("spawn rvisor-warden --snapshot-roundtrip"),
+    );
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let status = loop {
+        if let Some(status) = child.0.try_wait().expect("try_wait rvisor-warden") {
+            break status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "rvisor-warden --snapshot-roundtrip exceeded 60 s"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let stdout = fs::read_to_string(&out_path).expect("read stdout");
+    let stderr = fs::read_to_string(&err_path).expect("read stderr");
+    assert!(
+        status.success(),
+        "rvisor-warden --snapshot-roundtrip failed: status={status} stderr={stderr}"
+    );
+    let value = |key: &str| -> f64 {
+        let v = stdout
+            .split_whitespace()
+            .find_map(|tok| tok.strip_prefix(key))
+            .unwrap_or_else(|| panic!("missing {key} in stdout={stdout:?}"));
+        v.parse::<f64>()
+            .unwrap_or_else(|_| panic!("{key}{v} is not a number"))
+    };
+    for key in ["snapshot_ms=", "stw_ms=", "restore_ms="] {
+        let v = value(key);
+        assert!(v.is_finite() && v >= 0.0, "{key}{v}");
+    }
+    assert!(value("data_bytes=") > 0.0, "stdout={stdout:?}");
+    let manifest = stdout
+        .split_whitespace()
+        .find_map(|tok| tok.strip_prefix("manifest="))
+        .expect("manifest=");
+    assert!(
+        manifest.len() == 64 && manifest.bytes().all(|b| b.is_ascii_hexdigit()),
+        "manifest={manifest}"
+    );
+}

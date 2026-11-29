@@ -123,8 +123,25 @@ How swaths work together:
   `[to:all] ...` is an announcement from the orchestrator to every lead. A lead reads the issues
   addressed to its swath and to all when it starts a stretch of work and before it ends one, and
   answers or acts on them.
+- Every agent posts to GitHub under the same account, so every post says who wrote it. The first
+  line of an issue, a comment, a review and a pull request description, above any collapsed block,
+  names the author by role and swath (and architecture, where a swath has a lead per architecture):
+  `From the kernel lead.`, `From the platform-arm64 lead.`, `From the storage lead's reviewer.`,
+  `From the orchestrator.` Inline review comments and commit messages do not need it. Whoever starts
+  an agent, the orchestrator included, tells it what to call itself. An unsigned review does not
+  count as the review a merge needs; whoever wrote an unsigned post edits the line in.
 - Every change lands through a pull request whose title starts with its swath, for example
   `[storage] ...`. It is merged when CI is green and an agent other than its author has reviewed it.
   A lead may merge pull requests that touch only its own swath. Main stays green.
+- CI runs what a change can have broken. On a pull request, `.github/scripts/ci-plan.py` takes the
+  changed crates and the workspace crates that depend on them, and the test step runs for those; an
+  end-to-end step runs when a crate it builds or starts is among them. The script's lists are kept
+  by hand: a test that starts another crate's binary, and a new workflow step, are added there by
+  whoever writes them. `cargo xtask check` always covers the whole workspace. A pull request that
+  touches only Markdown or `docs/` starts no run and merges on review alone. A new push to a pull
+  request cancels the run of the one before, so push when you want the checks, not after every
+  commit. Pushes to `main` run everything, one run at a time with only the newest waiting, so a
+  red `main` may cover more than one merge: the lead whose swath the failing step tests finds
+  which.
 - When two swaths need the same thing, the one that needs it first builds the smallest version that
   works and says so in an issue; nobody waits on a perfect interface.
