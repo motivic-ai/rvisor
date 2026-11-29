@@ -1,0 +1,1218 @@
+//! High-throughput Rust binary client ([`DataClient`]) for `rvisor-infra-data` over TCP or Unix
+//! domain sockets, supporting both unary RPCs and pipelined bursts.
+
+use std::io::{BufReader, BufWriter, Read, Write};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+#[cfg(unix)]
+use std::os::unix::net::UnixStream;
+use std::path::Path;
+use std::time::Duration;
+
+use crate::error::{DataError, StatusCode};
+use crate::proto::{
+    BinReader, BinWriter, CounterCasResp, CounterDeltaSlot, CreateOrOpenReq, CreateOrOpenResp,
+    DATA_PROTO_VERSION, DictCasResp, DictDeltaEntry, DictGetItem, DictKeysResp, DictTxWrite,
+    FLAG_DURABLE, FLAG_STALE_OK, FrameHeader, FutureAwaitResp, FutureSubscribeResp, HelloResp,
+    LockAcquireResp, LockCheckResp, LockMode, LockRenewResp, MIN_DATA_PROTO_VERSION, ObjectKind,
+    ObjectSummary, Opcode, QueueDelivery, QueuePutResp, QueueStatsResp, ReplicateLogBatchResp,
+    ReplicateLogEntry, RingAppendResp, RingFetchItem, RingFetchResp, RingSeekResp, RingStatsResp,
+    decode_error_payload, read_raw_frame, write_frame,
+};
+use crate::server::BoundAddress;
+
+const CLIENT_BUF_CAP: usize = 256 * 1024;
+
+enum ClientTransport {
+    Tcp(TcpStream),
+    #[cfg(unix)]
+    Unix(UnixStream),
+}
+
+impl ClientTransport {
+    fn try_clone(&self) -> std::io::Result<Self> {
+        match self {
+            Self::Tcp(s) => Ok(Self::Tcp(s.try_clone()?)),
+            #[cfg(unix)]
+            Self::Unix(s) => Ok(Self::Unix(s.try_clone()?)),
+        }
+    }
+
+    fn set_read_timeout(&self, dur: Option<Duration>) -> std::io::Result<()> {
+        match self {
+            Self::Tcp(s) => s.set_read_timeout(dur),
+            #[cfg(unix)]
+            Self::Unix(s) => s.set_read_timeout(dur),
+        }
+    }
+
+    fn set_write_timeout(&self, dur: Option<Duration>) -> std::io::Result<()> {
+        match self {
+            Self::Tcp(s) => s.set_write_timeout(dur),
+            #[cfg(unix)]
+            Self::Unix(s) => s.set_write_timeout(dur),
+        }
+    }
+}
+
+impl Read for ClientTransport {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Tcp(s) => s.read(buf),
+            #[cfg(unix)]
+            Self::Unix(s) => s.read(buf),
+        }
+    }
+}
+
+impl Write for ClientTransport {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Tcp(s) => s.write(buf),
+            #[cfg(unix)]
+            Self::Unix(s) => s.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Tcp(s) => s.flush(),
+            #[cfg(unix)]
+            Self::Unix(s) => s.flush(),
+        }
+    }
+}
+
+/// Synchronous, pipelining-capable binary `RVDT` v1 client for `rvisor-infra-data`.
+pub struct DataClient {
+    reader: BufReader<ClientTransport>,
+    writer: BufWriter<ClientTransport>,
+    next_stream_id: u64,
+    req_buf: BinWriter,
+    resp_buf: Vec<u8>,
+}
+
+impl DataClient {
+    /// Connect to a TCP `rvisor-infra-data` endpoint (`TCP_NODELAY` enabled).
+    pub fn connect_tcp(addr: SocketAddr) -> Result<Self, DataError> {
+        let stream = TcpStream::connect(addr)?;
+        let _ = stream.set_nodelay(true);
+        Self::from_transport(ClientTransport::Tcp(stream))
+    }
+
+    /// Connect to a Unix domain socket `rvisor-infra-data` endpoint.
+    #[cfg(unix)]
+    pub fn connect_unix(path: impl AsRef<Path>) -> Result<Self, DataError> {
+        let stream = UnixStream::connect(path)?;
+        Self::from_transport(ClientTransport::Unix(stream))
+    }
+
+    /// Connect using a [`BoundAddress`].
+    pub fn connect(addr: &BoundAddress) -> Result<Self, DataError> {
+        match addr {
+            BoundAddress::Tcp(sa) => Self::connect_tcp(*sa),
+            #[cfg(unix)]
+            BoundAddress::Unix(p) => Self::connect_unix(p),
+        }
+    }
+
+    /// Connect using an address string (`host:port` or `unix:///path`).
+    pub fn connect_str(spec: &str) -> Result<Self, DataError> {
+        #[cfg(unix)]
+        if let Some(p) = spec
+            .strip_prefix("unix://")
+            .or_else(|| spec.strip_prefix("unix:"))
+        {
+            return Self::connect_unix(p);
+        }
+        let sa = spec
+            .to_socket_addrs()?
+            .next()
+            .ok_or_else(|| DataError::InvalidArgument(format!("cannot resolve '{spec}'")))?;
+        Self::connect_tcp(sa)
+    }
+
+    fn from_transport(t: ClientTransport) -> Result<Self, DataError> {
+        let r = t.try_clone()?;
+        Ok(Self {
+            reader: BufReader::with_capacity(CLIENT_BUF_CAP, r),
+            writer: BufWriter::with_capacity(CLIENT_BUF_CAP, t),
+            next_stream_id: 1,
+            req_buf: BinWriter::with_capacity(64 * 1024),
+            resp_buf: Vec::with_capacity(64 * 1024),
+        })
+    }
+
+    pub fn set_timeouts(
+        &self,
+        read: Option<Duration>,
+        write: Option<Duration>,
+    ) -> Result<(), DataError> {
+        self.reader.get_ref().set_read_timeout(read)?;
+        self.writer.get_ref().set_write_timeout(write)?;
+        Ok(())
+    }
+
+    fn alloc_stream_id(&mut self) -> u64 {
+        let sid = self.next_stream_id;
+        self.next_stream_id = self.next_stream_id.wrapping_add(1).max(1);
+        sid
+    }
+
+    /// Queue a raw frame into the client write buffer without flushing (for pipelined bursts).
+    pub fn send_pipelined(
+        &mut self,
+        opcode: Opcode,
+        flags: u16,
+        payload: &[u8],
+    ) -> Result<u64, DataError> {
+        let sid = self.alloc_stream_id();
+        let hdr = FrameHeader::request(opcode, flags, sid, payload.len() as u32);
+        write_frame(&mut self.writer, &hdr, payload)?;
+        Ok(sid)
+    }
+
+    /// Flush all queued pipelined frames to the socket.
+    pub fn flush(&mut self) -> Result<(), DataError> {
+        self.writer.flush()?;
+        Ok(())
+    }
+
+    /// Receive the next response frame from the server (paired with [`Self::send_pipelined`]).
+    pub fn recv_raw(&mut self) -> Result<(FrameHeader, Vec<u8>), DataError> {
+        let Some(raw) = read_raw_frame(&mut self.reader, &mut self.resp_buf)? else {
+            return Err(DataError::Io("server closed connection".into()));
+        };
+        let hdr = raw.validate(true)?;
+        if hdr.status != StatusCode::Ok {
+            return Err(decode_error_payload(hdr.status, &self.resp_buf));
+        }
+        Ok((hdr, self.resp_buf.clone()))
+    }
+
+    fn call_unary(&mut self, opcode: Opcode, flags: u16) -> Result<(), DataError> {
+        let sid = self.alloc_stream_id();
+        let payload = self.req_buf.as_slice();
+        let hdr = FrameHeader::request(opcode, flags, sid, payload.len() as u32);
+        write_frame(&mut self.writer, &hdr, payload)?;
+        self.writer.flush()?;
+
+        let Some(raw) = read_raw_frame(&mut self.reader, &mut self.resp_buf)? else {
+            return Err(DataError::Io(
+                "server closed connection before reply".into(),
+            ));
+        };
+        let resp_hdr = raw.validate(true)?;
+        if resp_hdr.stream_id != sid {
+            return Err(DataError::InvalidFrame(format!(
+                "stream_id mismatch: expected {sid}, got {}",
+                resp_hdr.stream_id
+            )));
+        }
+        if resp_hdr.status != StatusCode::Ok {
+            return Err(decode_error_payload(resp_hdr.status, &self.resp_buf));
+        }
+        Ok(())
+    }
+
+    /// Send raw bytes directly onto the socket (for negative protocol framing tests).
+    pub fn write_raw_bytes(&mut self, bytes: &[u8]) -> Result<(), DataError> {
+        self.writer.write_all(bytes)?;
+        self.writer.flush()?;
+        Ok(())
+    }
+
+    /// Read raw header + payload without checking `StatusCode::Ok` (for negative protocol tests).
+    pub fn read_raw_unvalidated(
+        &mut self,
+    ) -> Result<Option<(crate::proto::RawFrameHeader, Vec<u8>)>, DataError> {
+        let Some(raw) = read_raw_frame(&mut self.reader, &mut self.resp_buf)? else {
+            return Ok(None);
+        };
+        Ok(Some((raw, self.resp_buf.clone())))
+    }
+
+    // -----------------------------------------------------------------------
+    // Control / Session / Catalog
+    // -----------------------------------------------------------------------
+
+    pub fn hello(&mut self, client_name: &str) -> Result<HelloResp, DataError> {
+        self.hello_range(MIN_DATA_PROTO_VERSION, DATA_PROTO_VERSION, client_name)
+    }
+
+    pub fn hello_range(
+        &mut self,
+        min_ver: u16,
+        max_ver: u16,
+        client_name: &str,
+    ) -> Result<HelloResp, DataError> {
+        self.req_buf.clear();
+        self.req_buf.write_u16(min_ver);
+        self.req_buf.write_u16(max_ver);
+        self.req_buf.write_str(client_name);
+        self.call_unary(Opcode::Hello, 0)?;
+        let mut r = BinReader::new(&self.resp_buf);
+        let resp = HelloResp {
+            negotiated_ver: r.read_u16()?,
+            region_id: r.read_u32()?,
+            region_name: r.read_string()?,
+            server_id: r.read_u64()?,
+            max_frame_bytes: r.read_u32()?,
+        };
+        r.finish()?;
+        Ok(resp)
+    }
+
+    pub fn ping(&mut self, nonce: u64) -> Result<(u64, u64), DataError> {
+        self.req_buf.clear();
+        self.req_buf.write_u64(nonce);
+        self.call_unary(Opcode::Ping, 0)?;
+        let mut r = BinReader::new(&self.resp_buf);
+        let echo = r.read_u64()?;
+        let server_time_ms = r.read_u64()?;
+        r.finish()?;
+        Ok((echo, server_time_ms))
+    }
+
+    pub fn open_session(&mut self, ttl_ms: u64, label: &str) -> Result<(u64, u64), DataError> {
+        self.req_buf.clear();
+        self.req_buf.write_u64(ttl_ms);
+        self.req_buf.write_str(label);
+        self.call_unary(Opcode::OpenSession, 0)?;
+        let mut r = BinReader::new(&self.resp_buf);
+        let sid = r.read_u64()?;
+        let exp = r.read_u64()?;
+        r.finish()?;
+        Ok((sid, exp))
+    }
+
+    pub fn heartbeat_session(&mut self, session_id: u64, ttl_ms: u64) -> Result<u64, DataError> {
+        self.req_buf.clear();
+        self.req_buf.write_u64(session_id);
+        self.req_buf.write_u64(ttl_ms);
+        self.call_unary(Opcode::HeartbeatSession, 0)?;
+        let mut r = BinReader::new(&self.resp_buf);
+        let exp = r.read_u64()?;
+        r.finish()?;
+        Ok(exp)
+    }
+
+    pub fn close_session(&mut self, session_id: u64) -> Result<u32, DataError> {
+        self.req_buf.clear();
+        self.req_buf.write_u64(session_id);
+        self.call_unary(Opcode::CloseSession, 0)?;
+        let mut r = BinReader::new(&self.resp_buf);
+        let reaped = r.read_u32()?;
+        r.finish()?;
+        Ok(reaped)
+    }
+
+    pub fn create_or_open(&mut self, req: &CreateOrOpenReq) -> Result<CreateOrOpenResp, DataError> {
+        self.req_buf.clear();
+        req.encode(&mut self.req_buf);
+        self.call_unary(Opcode::CreateOrOpenObject, 0)?;
+        let mut r = BinReader::new(&self.resp_buf);
+        let resp = CreateOrOpenResp::decode(&mut r)?;
+        r.finish()?;
+        Ok(resp)
+    }
+
+    pub fn delete_object(&mut self, object_id: u64) -> Result<bool, DataError> {
+        self.req_buf.clear();
+        self.req_buf.write_u64(object_id);
+        self.call_unary(Opcode::DeleteObject, 0)?;
+        let mut r = BinReader::new(&self.resp_buf);
+        let deleted = r.read_bool_u8("deleted")?;
+        r.finish()?;
+        Ok(deleted)
+    }
+
+    pub fn list_objects(
+        &mut self,
+        namespace: &str,
+        kind_filter: Option<ObjectKind>,
+    ) -> Result<Vec<ObjectSummary>, DataError> {
+        self.req_buf.clear();
+        self.req_buf.write_str(namespace);
+        self.req_buf.write_u8(kind_filter.map_or(0, |k| k as u8));
+        self.call_unary(Opcode::ListObjects, 0)?;
+        let mut r = BinReader::new(&self.resp_buf);
+        let count = r.read_checked_count(19)?;
+        let mut items = Vec::with_capacity(count);
+        for _ in 0..count {
+            let object_id = r.read_u64()?;
+            let kind_raw = r.read_u8()?;
+            let kind = ObjectKind::from_u8(kind_raw)
+                .ok_or_else(|| DataError::InvalidFrame(format!("unknown kind {kind_raw}")))?;
+            let ephemeral = r.read_bool_u8("ephemeral")?;
+            let cons_raw = r.read_u8()?;
+            let consistency = crate::proto::Consistency::from_u8(cons_raw).ok_or_else(|| {
+                DataError::InvalidFrame(format!("unknown consistency {cons_raw}"))
+            })?;
+            let namespace = r.read_string()?;
+            let name = r.read_string()?;
+            items.push(ObjectSummary {
+                object_id,
+                kind,
+                ephemeral,
+                consistency,
+                namespace,
+                name,
+            });
+        }
+        r.finish()?;
+        Ok(items)
+    }
+
+    pub fn cancel_stream(&mut self, target_stream_id: u64) -> Result<bool, DataError> {
+        self.req_buf.clear();
+        self.req_buf.write_u64(target_stream_id);
+        self.call_unary(Opcode::CancelStream, 0)?;
+        let mut r = BinReader::new(&self.resp_buf);
+        let cancelled = r.read_bool_u8("cancelled")?;
+        r.finish()?;
+        Ok(cancelled)
+    }
+
+    // -----------------------------------------------------------------------
+    // Ring
+    // -----------------------------------------------------------------------
+
+    pub fn ring_append_batch<B: AsRef<[u8]>>(
+        &mut self,
+        object_id: u64,
+        items: &[B],
+        durable: bool,
+    ) -> Result<RingAppendResp, DataError> {
+        self.req_buf.clear();
+        self.req_buf.write_u64(object_id);
+        self.req_buf.write_u32(items.len() as u32);
+        for item in items {
+            self.req_buf.write_bytes(item.as_ref());
+        }
+        let flags = if durable { FLAG_DURABLE } else { 0 };
+        self.call_unary(Opcode::RingAppend, flags)?;
+        let mut r = BinReader::new(&self.resp_buf);
+        let resp = RingAppendResp {
+            first_seq: r.read_u64()?,
+            last_seq: r.read_u64()?,
+            tail_seq: r.read_u64()?,
+        };
+        r.finish()?;
+        Ok(resp)
+    }
+
+    /// Encode and queue a `RingAppend` request onto the write buffer without flushing (pipelining).
+    pub fn ring_append_batch_pipelined<B: AsRef<[u8]>>(
+        &mut self,
+        object_id: u64,
+        items: &[B],
+        durable: bool,
+    ) -> Result<u64, DataError> {
+        self.req_buf.clear();
+        self.req_buf.write_u64(object_id);
+        self.req_buf.write_u32(items.len() as u32);
+        for item in items {
+            self.req_buf.write_bytes(item.as_ref());
+        }
+        let flags = if durable { FLAG_DURABLE } else { 0 };
+        let sid = self.alloc_stream_id();
+        let hdr = FrameHeader::request(Opcode::RingAppend, flags, sid, self.req_buf.len() as u32);
+        write_frame(&mut self.writer, &hdr, self.req_buf.as_slice())?;
+        Ok(sid)
+    }
+
+    /// Receive a pipelined `RingAppend` response.
+    pub fn recv_ring_append(&mut self) -> Result<RingAppendResp, DataError> {
+        let Some(raw) = read_raw_frame(&mut self.reader, &mut self.resp_buf)? else {
+            return Err(DataError::Io("server closed connection".into()));
+        };
+        let hdr = raw.validate(true)?;
+        if hdr.status != StatusCode::Ok {
+            return Err(decode_error_payload(hdr.status, &self.resp_buf));
+        }
+        let mut r = BinReader::new(&self.resp_buf);
+        let resp = RingAppendResp {
+            first_seq: r.read_u64()?,
+            last_seq: r.read_u64()?,
+            tail_seq: r.read_u64()?,
+        };
+        r.finish()?;
+        Ok(resp)
+    }
+
+    pub fn ring_fetch(
+        &mut self,
+        object_id: u64,
+        reader_id: &str,
+        from_seq: u64,
+        max_items: u32,
+        max_bytes: u32,
+        wait_ms: u32,
+    ) -> Result<RingFetchResp, DataError> {
+        self.req_buf.clear();
+        self.req_buf.write_u64(object_id);
+        self.req_buf.write_str(reader_id);
+        self.req_buf.write_u64(from_seq);
+        self.req_buf.write_u32(max_items);
+        self.req_buf.write_u32(max_bytes);
+        self.req_buf.write_u32(wait_ms);
+        self.call_unary(Opcode::RingFetch, 0)?;
+        let mut r = BinReader::new(&self.resp_buf);
+        let next_seq = r.read_u64()?;
+        let tail_seq = r.read_u64()?;
+        let count = r.read_checked_count(12)?;
+        let mut items = Vec::with_capacity(count);
+        for _ in 0..count {
+            let seq = r.read_u64()?;
+            let payload = r.read_bytes_vec()?;
+            items.push(RingFetchItem { seq, payload });
+        }
+        r.finish()?;
+        Ok(RingFetchResp {
+            next_seq,
+            tail_seq,
+            items,
+        })
+    }
+
+    pub fn ring_seek(
+        &mut self,
+        object_id: u64,
+        reader_id: &str,
+        target_seq: u64,
+    ) -> Result<RingSeekResp, DataError> {
+        self.req_buf.clear();
+        self.req_buf.write_u64(object_id);
+        self.req_buf.write_str(reader_id);
+        self.req_buf.write_u64(target_seq);
+        self.call_unary(Opcode::RingSeek, 0)?;
+        let mut r = BinReader::new(&self.resp_buf);
+        let resp = RingSeekResp {
+            new_cursor: r.read_u64()?,
+            earliest_seq: r.read_u64()?,
+            tail_seq: r.read_u64()?,
+        };
+        r.finish()?;
+        Ok(resp)
+    }
+
+    pub fn ring_stats(&mut self, object_id: u64) -> Result<RingStatsResp, DataError> {
+        self.req_buf.clear();
+        self.req_buf.write_u64(object_id);
+        self.call_unary(Opcode::RingStats, 0)?;
+        let mut r = BinReader::new(&self.resp_buf);
+        let resp = RingStatsResp {
+            earliest_seq: r.read_u64()?,
+            tail_seq: r.read_u64()?,
+            len: r.read_u64()?,
+            total_bytes: r.read_u64()?,
+            capacity: r.read_u64()?,
+        };
+        r.finish()?;
+        Ok(resp)
+    }
+
+    // -----------------------------------------------------------------------
+    // Queue
+    // -----------------------------------------------------------------------
+
+    pub fn queue_put_batch<B: AsRef<[u8]>>(
+        &mut self,
+        object_id: u64,
+        items: &[B],
+        durable: bool,
+    ) -> Result<QueuePutResp, DataError> {
+        self.req_buf.clear();
+        self.req_buf.write_u64(object_id);
+        self.req_buf.write_u32(items.len() as u32);
+        for item in items {
+            self.req_buf.write_bytes(item.as_ref());
+        }
+        let flags = if durable { FLAG_DURABLE } else { 0 };
+        self.call_unary(Opcode::QueuePut, flags)?;
+        let mut r = BinReader::new(&self.resp_buf);
+        let resp = QueuePutResp {
+            first_seq: r.read_u64()?,
+            last_seq: r.read_u64()?,
+            backlog: r.read_u64()?,
+        };
+        r.finish()?;
+        Ok(resp)
+    }
+
+    pub fn queue_put_batch_pipelined<B: AsRef<[u8]>>(
+        &mut self,
+        object_id: u64,
+        items: &[B],
+        durable: bool,
+    ) -> Result<u64, DataError> {
+        self.req_buf.clear();
+        self.req_buf.write_u64(object_id);
+        self.req_buf.write_u32(items.len() as u32);
+        for item in items {
+            self.req_buf.write_bytes(item.as_ref());
+        }
+        let flags = if durable { FLAG_DURABLE } else { 0 };
+        let sid = self.alloc_stream_id();
+        let hdr = FrameHeader::request(Opcode::QueuePut, flags, sid, self.req_buf.len() as u32);
+        write_frame(&mut self.writer, &hdr, self.req_buf.as_slice())?;
+        Ok(sid)
+    }
+
+    pub fn recv_queue_put(&mut self) -> Result<QueuePutResp, DataError> {
+        let Some(raw) = read_raw_frame(&mut self.reader, &mut self.resp_buf)? else {
+            return Err(DataError::Io("server closed connection".into()));
+        };
+        let hdr = raw.validate(true)?;
+        if hdr.status != StatusCode::Ok {
+            return Err(decode_error_payload(hdr.status, &self.resp_buf));
+        }
+        let mut r = BinReader::new(&self.resp_buf);
+        let resp = QueuePutResp {
+            first_seq: r.read_u64()?,
+            last_seq: r.read_u64()?,
+            backlog: r.read_u64()?,
+        };
+        r.finish()?;
+        Ok(resp)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn queue_get(
+        &mut self,
+        object_id: u64,
+        consumer_id: &str,
+        max_items: u32,
+        wait_ms: u32,
+        visibility_timeout_ms: u64,
+        auto_ack: bool,
+    ) -> Result<Vec<QueueDelivery>, DataError> {
+        self.queue_get_with_durability(
+            object_id,
+            consumer_id,
+            max_items,
+            wait_ms,
+            visibility_timeout_ms,
+            auto_ack,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn queue_get_with_durability(
+        &mut self,
+        object_id: u64,
+        consumer_id: &str,
+        max_items: u32,
+        wait_ms: u32,
+        visibility_timeout_ms: u64,
+        auto_ack: bool,
+        durable: bool,
+    ) -> Result<Vec<QueueDelivery>, DataError> {
+        self.req_buf.clear();
+        self.req_buf.write_u64(object_id);
+        self.req_buf.write_str(consumer_id);
+        self.req_buf.write_u32(max_items);
+        self.req_buf.write_u32(wait_ms);
+        self.req_buf.write_u64(visibility_timeout_ms);
+        self.req_buf.write_u8(u8::from(auto_ack));
+        let flags = if durable { FLAG_DURABLE } else { 0 };
+        self.call_unary(Opcode::QueueGet, flags)?;
+        let mut r = BinReader::new(&self.resp_buf);
+        let count = r.read_checked_count(24)?;
+        let mut out = Vec::with_capacity(count);
+        for _ in 0..count {
+            let delivery_id = r.read_u64()?;
+            let seq = r.read_u64()?;
+            let attempts = r.read_u32()?;
+            let payload = r.read_bytes_vec()?;
+            out.push(QueueDelivery {
+                delivery_id,
+                seq,
+                attempts,
+                payload,
+            });
+        }
+        r.finish()?;
+        Ok(out)
+    }
+
+    pub fn queue_ack(
+        &mut self,
+        object_id: u64,
+        delivery_ids: &[u64],
+        durable: bool,
+    ) -> Result<u32, DataError> {
+        self.req_buf.clear();
+        self.req_buf.write_u64(object_id);
+        self.req_buf.write_u32(delivery_ids.len() as u32);
+        for &d in delivery_ids {
+            self.req_buf.write_u64(d);
+        }
+        let flags = if durable { FLAG_DURABLE } else { 0 };
+        self.call_unary(Opcode::QueueAck, flags)?;
+        let mut r = BinReader::new(&self.resp_buf);
+        let acked = r.read_u32()?;
+        r.finish()?;
+        Ok(acked)
+    }
+
+    pub fn queue_nack(&mut self, object_id: u64, delivery_ids: &[u64]) -> Result<u32, DataError> {
+        self.req_buf.clear();
+        self.req_buf.write_u64(object_id);
+        self.req_buf.write_u32(delivery_ids.len() as u32);
+        for &d in delivery_ids {
+            self.req_buf.write_u64(d);
+        }
+        self.call_unary(Opcode::QueueNack, 0)?;
+        let mut r = BinReader::new(&self.resp_buf);
+        let requeued = r.read_u32()?;
+        r.finish()?;
+        Ok(requeued)
+    }
+
+    pub fn queue_stats(&mut self, object_id: u64) -> Result<QueueStatsResp, DataError> {
+        self.req_buf.clear();
+        self.req_buf.write_u64(object_id);
+        self.call_unary(Opcode::QueueStats, 0)?;
+        let mut r = BinReader::new(&self.resp_buf);
+        let resp = QueueStatsResp {
+            queued: r.read_u64()?,
+            in_flight: r.read_u64()?,
+            total_enqueued: r.read_u64()?,
+            total_acked: r.read_u64()?,
+            total_redelivered: r.read_u64()?,
+            single_reader: r.read_bool_u8("single_reader")?,
+        };
+        r.finish()?;
+        Ok(resp)
+    }
+
+    // -----------------------------------------------------------------------
+    // Dict
+    // -----------------------------------------------------------------------
+
+    pub fn dict_get<K: AsRef<[u8]>>(
+        &mut self,
+        object_id: u64,
+        keys: &[K],
+        stale_ok: bool,
+    ) -> Result<Vec<Option<DictGetItem>>, DataError> {
+        self.req_buf.clear();
+        self.req_buf.write_u64(object_id);
+        self.req_buf.write_u32(keys.len() as u32);
+        for k in keys {
+            self.req_buf.write_bytes(k.as_ref());
+        }
+        let flags = if stale_ok { FLAG_STALE_OK } else { 0 };
+        self.call_unary(Opcode::DictGet, flags)?;
+        let mut r = BinReader::new(&self.resp_buf);
+        let count = r.read_checked_count(1)?;
+        let mut out = Vec::with_capacity(count);
+        for _ in 0..count {
+            let present = r.read_bool_u8("present")?;
+            if present {
+                let version = r.read_u64()?;
+                let value = r.read_bytes_vec()?;
+                out.push(Some(DictGetItem { version, value }));
+            } else {
+                out.push(None);
+            }
+        }
+        r.finish()?;
+        Ok(out)
+    }
+
+    pub fn dict_put<K: AsRef<[u8]>, V: AsRef<[u8]>>(
+        &mut self,
+        object_id: u64,
+        pairs: &[(K, V)],
+        durable: bool,
+    ) -> Result<(u64, u32), DataError> {
+        self.req_buf.clear();
+        self.req_buf.write_u64(object_id);
+        self.req_buf.write_u32(pairs.len() as u32);
+        for (k, v) in pairs {
+            self.req_buf.write_bytes(k.as_ref());
+            self.req_buf.write_bytes(v.as_ref());
+        }
+        let flags = if durable { FLAG_DURABLE } else { 0 };
+        self.call_unary(Opcode::DictPut, flags)?;
+        let mut r = BinReader::new(&self.resp_buf);
+        let version = r.read_u64()?;
+        let written = r.read_u32()?;
+        r.finish()?;
+        Ok((version, written))
+    }
+
+    pub fn dict_delete<K: AsRef<[u8]>>(
+        &mut self,
+        object_id: u64,
+        keys: &[K],
+        durable: bool,
+    ) -> Result<(u32, u64), DataError> {
+        self.req_buf.clear();
+        self.req_buf.write_u64(object_id);
+        self.req_buf.write_u32(keys.len() as u32);
+        for k in keys {
+            self.req_buf.write_bytes(k.as_ref());
+        }
+        let flags = if durable { FLAG_DURABLE } else { 0 };
+        self.call_unary(Opcode::DictDelete, flags)?;
+        let mut r = BinReader::new(&self.resp_buf);
+        let deleted = r.read_u32()?;
+        let version = r.read_u64()?;
+        r.finish()?;
+        Ok((deleted, version))
+    }
+
+    pub fn dict_cas(
+        &mut self,
+        object_id: u64,
+        key: &[u8],
+        expected: Option<&[u8]>,
+        new_value: Option<&[u8]>,
+        durable: bool,
+    ) -> Result<DictCasResp, DataError> {
+        self.req_buf.clear();
+        self.req_buf.write_u64(object_id);
+        self.req_buf.write_bytes(key);
+        self.req_buf.write_opt_bytes(expected);
+        self.req_buf.write_opt_bytes(new_value);
+        let flags = if durable { FLAG_DURABLE } else { 0 };
+        self.call_unary(Opcode::DictCas, flags)?;
+        let mut r = BinReader::new(&self.resp_buf);
+        let resp = DictCasResp {
+            swapped: r.read_bool_u8("swapped")?,
+            version: r.read_u64()?,
+            current: r.read_opt_bytes()?,
+        };
+        r.finish()?;
+        Ok(resp)
+    }
+
+    pub fn dict_keys(
+        &mut self,
+        object_id: u64,
+        prefix: &[u8],
+        cursor: u64,
+        limit: u32,
+        stale_ok: bool,
+    ) -> Result<DictKeysResp, DataError> {
+        self.req_buf.clear();
+        self.req_buf.write_u64(object_id);
+        self.req_buf.write_bytes(prefix);
+        self.req_buf.write_u64(cursor);
+        self.req_buf.write_u32(limit);
+        let flags = if stale_ok { FLAG_STALE_OK } else { 0 };
+        self.call_unary(Opcode::DictKeys, flags)?;
+        let mut r = BinReader::new(&self.resp_buf);
+        let next_cursor = r.read_u64()?;
+        let done = r.read_bool_u8("done")?;
+        let total_len = r.read_u64()?;
+        let count = r.read_checked_count(4)?;
+        let mut keys = Vec::with_capacity(count);
+        for _ in 0..count {
+            keys.push(r.read_bytes_vec()?);
+        }
+        r.finish()?;
+        Ok(DictKeysResp {
+            next_cursor,
+            done,
+            total_len,
+            keys,
+        })
+    }
+
+    pub fn dict_tx<K: AsRef<[u8]>>(
+        &mut self,
+        object_id: u64,
+        read_checks: &[(K, u64)],
+        writes: &[DictTxWrite],
+        durable: bool,
+    ) -> Result<(bool, u64), DataError> {
+        self.req_buf.clear();
+        self.req_buf.write_u64(object_id);
+        self.req_buf.write_u32(read_checks.len() as u32);
+        for (k, expected_ver) in read_checks {
+            self.req_buf.write_bytes(k.as_ref());
+            self.req_buf.write_u64(*expected_ver);
+        }
+        self.req_buf.write_u32(writes.len() as u32);
+        for w in writes {
+            match w {
+                DictTxWrite::Put { key, value } => {
+                    self.req_buf.write_u8(1);
+                    self.req_buf.write_bytes(key);
+                    self.req_buf.write_bytes(value);
+                }
+                DictTxWrite::Delete { key } => {
+                    self.req_buf.write_u8(2);
+                    self.req_buf.write_bytes(key);
+                }
+            }
+        }
+        let flags = if durable { FLAG_DURABLE } else { 0 };
+        self.call_unary(Opcode::DictTx, flags)?;
+        let mut r = BinReader::new(&self.resp_buf);
+        let committed = r.read_bool_u8("committed")?;
+        let new_version = r.read_u64()?;
+        r.finish()?;
+        Ok((committed, new_version))
+    }
+
+    pub fn dict_len(&mut self, object_id: u64, stale_ok: bool) -> Result<u64, DataError> {
+        self.req_buf.clear();
+        self.req_buf.write_u64(object_id);
+        let flags = if stale_ok { FLAG_STALE_OK } else { 0 };
+        self.call_unary(Opcode::DictLen, flags)?;
+        let mut r = BinReader::new(&self.resp_buf);
+        let len = r.read_u64()?;
+        r.finish()?;
+        Ok(len)
+    }
+
+    pub fn dict_clear(&mut self, object_id: u64, durable: bool) -> Result<(u64, u64), DataError> {
+        self.req_buf.clear();
+        self.req_buf.write_u64(object_id);
+        let flags = if durable { FLAG_DURABLE } else { 0 };
+        self.call_unary(Opcode::DictClear, flags)?;
+        let mut r = BinReader::new(&self.resp_buf);
+        let cleared = r.read_u64()?;
+        let version = r.read_u64()?;
+        r.finish()?;
+        Ok((cleared, version))
+    }
+
+    // -----------------------------------------------------------------------
+    // Counter
+    // -----------------------------------------------------------------------
+
+    pub fn counter_add(
+        &mut self,
+        object_id: u64,
+        delta: i64,
+        durable: bool,
+    ) -> Result<i64, DataError> {
+        self.req_buf.clear();
+        self.req_buf.write_u64(object_id);
+        self.req_buf.write_i64(delta);
+        let flags = if durable { FLAG_DURABLE } else { 0 };
+        self.call_unary(Opcode::CounterAdd, flags)?;
+        let mut r = BinReader::new(&self.resp_buf);
+        let val = r.read_i64()?;
+        r.finish()?;
+        Ok(val)
+    }
+
+    pub fn counter_get(&mut self, object_id: u64, stale_ok: bool) -> Result<i64, DataError> {
+        self.req_buf.clear();
+        self.req_buf.write_u64(object_id);
+        let flags = if stale_ok { FLAG_STALE_OK } else { 0 };
+        self.call_unary(Opcode::CounterGet, flags)?;
+        let mut r = BinReader::new(&self.resp_buf);
+        let val = r.read_i64()?;
+        r.finish()?;
+        Ok(val)
+    }
+
+    pub fn counter_set(
+        &mut self,
+        object_id: u64,
+        value: i64,
+        durable: bool,
+    ) -> Result<(i64, i64), DataError> {
+        self.req_buf.clear();
+        self.req_buf.write_u64(object_id);
+        self.req_buf.write_i64(value);
+        let flags = if durable { FLAG_DURABLE } else { 0 };
+        self.call_unary(Opcode::CounterSet, flags)?;
+        let mut r = BinReader::new(&self.resp_buf);
+        let prev = r.read_i64()?;
+        let val = r.read_i64()?;
+        r.finish()?;
+        Ok((prev, val))
+    }
+
+    pub fn counter_cas(
+        &mut self,
+        object_id: u64,
+        expected: i64,
+        new_value: i64,
+        durable: bool,
+    ) -> Result<CounterCasResp, DataError> {
+        self.req_buf.clear();
+        self.req_buf.write_u64(object_id);
+        self.req_buf.write_i64(expected);
+        self.req_buf.write_i64(new_value);
+        let flags = if durable { FLAG_DURABLE } else { 0 };
+        self.call_unary(Opcode::CounterCas, flags)?;
+        let mut r = BinReader::new(&self.resp_buf);
+        let resp = CounterCasResp {
+            swapped: r.read_bool_u8("swapped")?,
+            current_value: r.read_i64()?,
+        };
+        r.finish()?;
+        Ok(resp)
+    }
+
+    // -----------------------------------------------------------------------
+    // Lock / RLock / RWLock
+    // -----------------------------------------------------------------------
+
+    pub fn lock_acquire(
+        &mut self,
+        object_id: u64,
+        holder_id: &str,
+        mode: LockMode,
+        ttl_ms: u64,
+        wait_ms: u32,
+    ) -> Result<LockAcquireResp, DataError> {
+        self.req_buf.clear();
+        self.req_buf.write_u64(object_id);
+        self.req_buf.write_str(holder_id);
+        self.req_buf.write_u8(mode as u8);
+        self.req_buf.write_u64(ttl_ms);
+        self.req_buf.write_u32(wait_ms);
+        self.call_unary(Opcode::LockAcquire, FLAG_DURABLE)?;
+        let mut r = BinReader::new(&self.resp_buf);
+        let resp = LockAcquireResp {
+            fencing_token: r.read_u64()?,
+            expires_at_ms: r.read_u64()?,
+            reentrant_depth: r.read_u32()?,
+        };
+        r.finish()?;
+        Ok(resp)
+    }
+
+    pub fn lock_release(
+        &mut self,
+        object_id: u64,
+        holder_id: &str,
+        fencing_token: u64,
+    ) -> Result<u32, DataError> {
+        self.req_buf.clear();
+        self.req_buf.write_u64(object_id);
+        self.req_buf.write_str(holder_id);
+        self.req_buf.write_u64(fencing_token);
+        self.call_unary(Opcode::LockRelease, FLAG_DURABLE)?;
+        let mut r = BinReader::new(&self.resp_buf);
+        let remaining = r.read_u32()?;
+        r.finish()?;
+        Ok(remaining)
+    }
+
+    pub fn lock_renew(
+        &mut self,
+        object_id: u64,
+        holder_id: &str,
+        fencing_token: u64,
+        ttl_ms: u64,
+    ) -> Result<LockRenewResp, DataError> {
+        self.req_buf.clear();
+        self.req_buf.write_u64(object_id);
+        self.req_buf.write_str(holder_id);
+        self.req_buf.write_u64(fencing_token);
+        self.req_buf.write_u64(ttl_ms);
+        self.call_unary(Opcode::LockRenew, FLAG_DURABLE)?;
+        let mut r = BinReader::new(&self.resp_buf);
+        let resp = LockRenewResp {
+            fencing_token: r.read_u64()?,
+            expires_at_ms: r.read_u64()?,
+        };
+        r.finish()?;
+        Ok(resp)
+    }
+
+    pub fn lock_check(
+        &mut self,
+        object_id: u64,
+        holder_id: &str,
+        fencing_token: u64,
+    ) -> Result<LockCheckResp, DataError> {
+        self.req_buf.clear();
+        self.req_buf.write_u64(object_id);
+        self.req_buf.write_str(holder_id);
+        self.req_buf.write_u64(fencing_token);
+        self.call_unary(Opcode::LockCheck, 0)?;
+        let mut r = BinReader::new(&self.resp_buf);
+        let resp = LockCheckResp {
+            fencing_token: r.read_u64()?,
+            expires_at_ms: r.read_u64()?,
+            reentrant_depth: r.read_u32()?,
+            recall_pending: r.read_bool_u8("recall_pending")?,
+        };
+        r.finish()?;
+        Ok(resp)
+    }
+
+    // -----------------------------------------------------------------------
+    // Future
+    // -----------------------------------------------------------------------
+
+    pub fn future_resolve(
+        &mut self,
+        object_id: u64,
+        write_token: u128,
+        is_error: bool,
+        error_code: u32,
+        payload: &[u8],
+    ) -> Result<u64, DataError> {
+        self.req_buf.clear();
+        self.req_buf.write_u64(object_id);
+        self.req_buf.write_u128(write_token);
+        self.req_buf.write_u8(u8::from(is_error));
+        self.req_buf.write_u32(error_code);
+        self.req_buf.write_bytes(payload);
+        self.call_unary(Opcode::FutureResolve, FLAG_DURABLE)?;
+        let mut r = BinReader::new(&self.resp_buf);
+        let resolved_at_ms = r.read_u64()?;
+        r.finish()?;
+        Ok(resolved_at_ms)
+    }
+
+    pub fn future_await(
+        &mut self,
+        object_id: u64,
+        read_token: u128,
+        wait_ms: u32,
+    ) -> Result<FutureAwaitResp, DataError> {
+        self.req_buf.clear();
+        self.req_buf.write_u64(object_id);
+        self.req_buf.write_u128(read_token);
+        self.req_buf.write_u32(wait_ms);
+        self.call_unary(Opcode::FutureAwait, 0)?;
+        let mut r = BinReader::new(&self.resp_buf);
+        let resp = FutureAwaitResp {
+            resolved: r.read_bool_u8("resolved")?,
+            is_error: r.read_bool_u8("is_error")?,
+            error_code: r.read_u32()?,
+            payload: r.read_bytes_vec()?,
+        };
+        r.finish()?;
+        Ok(resp)
+    }
+
+    pub fn future_subscribe(
+        &mut self,
+        object_id: u64,
+        read_token: u128,
+        subscriber_id: &str,
+        wait_ms: u32,
+    ) -> Result<FutureSubscribeResp, DataError> {
+        self.req_buf.clear();
+        self.req_buf.write_u64(object_id);
+        self.req_buf.write_u128(read_token);
+        self.req_buf.write_str(subscriber_id);
+        self.req_buf.write_u32(wait_ms);
+        self.call_unary(Opcode::FutureSubscribe, FLAG_DURABLE)?;
+        let mut r = BinReader::new(&self.resp_buf);
+        let resp = FutureSubscribeResp {
+            delivered: r.read_bool_u8("delivered")?,
+            delivery_id: r.read_u64()?,
+            is_error: r.read_bool_u8("is_error")?,
+            error_code: r.read_u32()?,
+            payload: r.read_bytes_vec()?,
+        };
+        r.finish()?;
+        Ok(resp)
+    }
+
+    pub fn future_ack_notification(
+        &mut self,
+        object_id: u64,
+        delivery_id: u64,
+    ) -> Result<bool, DataError> {
+        self.req_buf.clear();
+        self.req_buf.write_u64(object_id);
+        self.req_buf.write_u64(delivery_id);
+        self.call_unary(Opcode::FutureAckNotification, FLAG_DURABLE)?;
+        let mut r = BinReader::new(&self.resp_buf);
+        let acked = r.read_bool_u8("acked")?;
+        r.finish()?;
+        Ok(acked)
+    }
+
+    // -----------------------------------------------------------------------
+    // Replication & Cross-Region Sync
+    // -----------------------------------------------------------------------
+
+    pub fn sync_dict_delta(
+        &mut self,
+        namespace: &str,
+        name: &str,
+        source_region_id: u32,
+        deltas: &[DictDeltaEntry],
+    ) -> Result<u32, DataError> {
+        self.req_buf.clear();
+        self.req_buf.write_str(namespace);
+        self.req_buf.write_str(name);
+        self.req_buf.write_u32(source_region_id);
+        self.req_buf.write_u32(deltas.len() as u32);
+        for d in deltas {
+            self.req_buf.write_bytes(&d.key);
+            self.req_buf.write_u8(u8::from(d.deleted));
+            self.req_buf.write_u64(d.hlc_ms);
+            self.req_buf.write_u32(d.logical);
+            self.req_buf.write_u32(d.region_id);
+            self.req_buf.write_bytes(&d.value);
+        }
+        self.call_unary(Opcode::SyncDictDelta, 0)?;
+        let mut r = BinReader::new(&self.resp_buf);
+        let merged = r.read_u32()?;
+        r.finish()?;
+        Ok(merged)
+    }
+
+    pub fn sync_counter_delta(
+        &mut self,
+        namespace: &str,
+        name: &str,
+        source_region_id: u32,
+        slots: &[CounterDeltaSlot],
+    ) -> Result<i64, DataError> {
+        self.req_buf.clear();
+        self.req_buf.write_str(namespace);
+        self.req_buf.write_str(name);
+        self.req_buf.write_u32(source_region_id);
+        self.req_buf.write_u32(slots.len() as u32);
+        for s in slots {
+            self.req_buf.write_u32(s.region_id);
+            self.req_buf.write_u64(s.pos);
+            self.req_buf.write_u64(s.neg);
+        }
+        self.call_unary(Opcode::SyncCounterDelta, 0)?;
+        let mut r = BinReader::new(&self.resp_buf);
+        let val = r.read_i64()?;
+        r.finish()?;
+        Ok(val)
+    }
+
+    pub fn replicate_log_batch(
+        &mut self,
+        leader_term: u64,
+        prev_log_index: u64,
+        commit_index: u64,
+        entries: &[ReplicateLogEntry],
+    ) -> Result<ReplicateLogBatchResp, DataError> {
+        self.req_buf.clear();
+        self.req_buf.write_u64(leader_term);
+        self.req_buf.write_u64(prev_log_index);
+        self.req_buf.write_u64(commit_index);
+        self.req_buf.write_u32(entries.len() as u32);
+        for e in entries {
+            self.req_buf.write_u64(e.index);
+            self.req_buf.write_u64(e.term);
+            self.req_buf.write_bytes(&e.payload);
+        }
+        self.call_unary(Opcode::ReplicateLogBatch, 0)?;
+        let mut r = BinReader::new(&self.resp_buf);
+        let resp = ReplicateLogBatchResp {
+            success: r.read_bool_u8("success")?,
+            match_index: r.read_u64()?,
+            current_term: r.read_u64()?,
+        };
+        r.finish()?;
+        Ok(resp)
+    }
+}

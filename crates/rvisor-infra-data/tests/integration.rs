@@ -1,0 +1,3597 @@
+#![forbid(unsafe_code)]
+
+//! Comprehensive unit & integration tests for `rvisor-infra-data`:
+//! wire framing validation, all 7 primitives, error paths, sessions/ephemeral cleanup,
+//! `rvisor-blob` spilling, WAL crash/torn-tail recovery, 3-node regional quorum replication,
+//! 2-region CRDT convergence + `Global` forwarding + `stale_ok`, Unix sockets, and CLI binary.
+
+use std::collections::HashMap;
+use std::fs::{self, OpenOptions};
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use rvisor_blob::{BlobStore, LocalDirStore, MemoryStore};
+use rvisor_infra_data::proto::{decode_error_payload, encode_error_payload};
+use rvisor_infra_data::{
+    BinWriter, Consistency, CreateOrOpenReq, DATA_FRAME_MAGIC, DATA_PROTO_VERSION, DataClient,
+    DataError, DataLog, DataServer, DataServerHandle, DataService, DataServiceConfig,
+    DictDeltaEntry, DictTxWrite, DurabilityMode, ListenEndpoint, LocalWalDataLog, LockMode,
+    MAX_DATA_FRAME_LEN, ManualClock, OBJ_FLAG_SINGLE_READER, ObjectKind, Opcode, RawFrameHeader,
+    StatusCode, SystemClock,
+};
+
+struct TempDirGuard {
+    path: PathBuf,
+}
+
+impl TempDirGuard {
+    fn new(tag: &str) -> Self {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "rvisor-data-test-{tag}-{}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        Self { path: dir }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+struct ChildGuard {
+    child: Option<Child>,
+}
+
+impl ChildGuard {
+    fn new(child: Child) -> Self {
+        Self { child: Some(child) }
+    }
+
+    fn pid(&self) -> u32 {
+        self.child.as_ref().expect("child present").id()
+    }
+
+    fn wait_with_timeout(&mut self, timeout: Duration) -> Option<std::process::ExitStatus> {
+        let deadline = Instant::now() + timeout;
+        let child = self.child.as_mut()?;
+        loop {
+            if let Ok(Some(status)) = child.try_wait() {
+                self.child = None;
+                return Some(status);
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut c) = self.child.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+}
+
+fn spawn_in_memory_server() -> (DataServerHandle, DataClient) {
+    let svc = Arc::new(DataService::in_memory());
+    let server =
+        DataServer::bind(ListenEndpoint::Tcp("127.0.0.1:0".into()), svc).expect("bind test server");
+    let handle = server.spawn();
+    let client = DataClient::connect(handle.bound_addr()).expect("connect client");
+    (handle, client)
+}
+
+#[test]
+fn wire_protocol_validation_and_error_roundtrips() {
+    // 1. Structured error payload round-trip for every StatusCode variant.
+    let errors = vec![
+        DataError::InvalidFrame("bad".into()),
+        DataError::InvalidArgument("arg".into()),
+        DataError::NotFound("nf".into()),
+        DataError::KindMismatch("km".into()),
+        DataError::AlreadyExists("ae".into()),
+        DataError::RingLagged {
+            requested_seq: 10,
+            earliest_seq: 50,
+            tail_seq: 100,
+            msg: "lagged".into(),
+        },
+        DataError::LockContended {
+            current_token: 7,
+            expires_at_ms: 9999,
+            msg: "busy".into(),
+        },
+        DataError::LockExpired {
+            expired_at_ms: 8888,
+            last_token: 4,
+            msg: "expired".into(),
+        },
+        DataError::LockTaken {
+            current_token: 9,
+            current_holder: "worker-2".into(),
+            msg: "taken".into(),
+        },
+        DataError::LockNotHeld("none".into()),
+        DataError::FutureAlreadyResolved("done".into()),
+        DataError::Unauthorized("denied".into()),
+        DataError::CasMismatch("mismatch".into()),
+        DataError::BoundViolated {
+            current_value: 5,
+            min_val: Some(0),
+            max_val: Some(10),
+            msg: "oob".into(),
+        },
+        DataError::TxConflict("conflict".into()),
+        DataError::Timeout("to".into()),
+        DataError::Cancelled("can".into()),
+        DataError::NotLeader {
+            leader_addr: "127.0.0.1:4242".into(),
+            msg: "redirect".into(),
+        },
+        DataError::InternalError("boom".into()),
+        DataError::Draining("bye".into()),
+    ];
+    let mut w = BinWriter::new();
+    for err in errors {
+        w.clear();
+        encode_error_payload(&err, &mut w);
+        let decoded = decode_error_payload(err.status_code(), w.as_slice());
+        assert_eq!(decoded, err);
+    }
+
+    // 2. Live server wire validation checks.
+    let (handle, mut client) = spawn_in_memory_server();
+    let hello = client.hello("test-client").expect("hello");
+    assert_eq!(hello.negotiated_ver, DATA_PROTO_VERSION);
+    assert_eq!(hello.max_frame_bytes, MAX_DATA_FRAME_LEN);
+
+    // Incompatible version negotiation
+    let ver_err = client.hello_range(99, 100, "future-client").unwrap_err();
+    assert_eq!(ver_err.status_code(), StatusCode::InvalidFrame);
+
+    // Unknown flags bit -> InvalidFrame AND connection stays framed!
+    let bad_flags_hdr = RawFrameHeader {
+        magic: DATA_FRAME_MAGIC,
+        version: DATA_PROTO_VERSION,
+        flags: 0x0080, // undefined bit
+        opcode: Opcode::Ping as u16,
+        status: 0,
+        stream_id: 77,
+        payload_len: 8,
+    };
+    let mut raw = Vec::new();
+    raw.extend_from_slice(&bad_flags_hdr.encode());
+    raw.extend_from_slice(&42u64.to_le_bytes());
+    client.write_raw_bytes(&raw).expect("write bad flags");
+    let (resp_hdr, resp_body) = client
+        .read_raw_unvalidated()
+        .expect("read resp")
+        .expect("non-eof");
+    assert_eq!(resp_hdr.status, StatusCode::InvalidFrame as u16);
+    assert_eq!(resp_hdr.stream_id, 77);
+    assert!(!resp_body.is_empty());
+
+    // Trailing bytes on Ping -> InvalidFrame AND connection stays framed!
+    let trailing_hdr = RawFrameHeader {
+        magic: DATA_FRAME_MAGIC,
+        version: DATA_PROTO_VERSION,
+        flags: 0,
+        opcode: Opcode::Ping as u16,
+        status: 0,
+        stream_id: 78,
+        payload_len: 12, // Ping expects 8 bytes
+    };
+    raw.clear();
+    raw.extend_from_slice(&trailing_hdr.encode());
+    raw.extend_from_slice(&[0u8; 12]);
+    client.write_raw_bytes(&raw).expect("write trailing");
+    let (resp_hdr, _) = client
+        .read_raw_unvalidated()
+        .expect("read resp")
+        .expect("non-eof");
+    assert_eq!(resp_hdr.status, StatusCode::InvalidFrame as u16);
+    assert_eq!(resp_hdr.stream_id, 78);
+
+    // Connection still healthy after in-band InvalidFrame errors.
+    let (nonce, _) = client.ping(12345).expect("ping still works");
+    assert_eq!(nonce, 12345);
+
+    // Oversized payload_len > 16 MiB rejected BEFORE allocating payload buffer!
+    let mut bad_client = DataClient::connect(handle.bound_addr()).expect("connect 2");
+    let oversized = RawFrameHeader {
+        magic: DATA_FRAME_MAGIC,
+        version: DATA_PROTO_VERSION,
+        flags: 0,
+        opcode: Opcode::Ping as u16,
+        status: 0,
+        stream_id: 99,
+        payload_len: MAX_DATA_FRAME_LEN + 1024,
+    };
+    bad_client
+        .write_raw_bytes(&oversized.encode())
+        .expect("write oversized header");
+    let (resp_hdr, _) = bad_client
+        .read_raw_unvalidated()
+        .expect("read oversized rejection")
+        .expect("non-eof");
+    assert_eq!(resp_hdr.status, StatusCode::InvalidFrame as u16);
+    assert_eq!(resp_hdr.stream_id, 99);
+}
+
+#[test]
+fn catalog_sessions_ephemeral_and_blob_spilling() {
+    let tmp = TempDirGuard::new("catalog-blob");
+    let clock = Arc::new(ManualClock::new(1_000_000));
+    let blob_store = Arc::new(LocalDirStore::open(tmp.path().join("blobs")).expect("blob store"));
+    let log = Arc::new(LocalWalDataLog::in_memory());
+    let cfg = DataServiceConfig {
+        blob_spill_threshold: 64 * 1024,
+        ..DataServiceConfig::default()
+    };
+    let svc = Arc::new(
+        DataService::open(
+            cfg,
+            log,
+            blob_store.clone() as Arc<dyn BlobStore>,
+            clock.clone(),
+        )
+        .expect("open service"),
+    );
+    let handle = DataServer::bind(ListenEndpoint::Tcp("127.0.0.1:0".into()), Arc::clone(&svc))
+        .expect("bind")
+        .spawn();
+    let mut client = DataClient::connect(handle.bound_addr()).expect("connect");
+
+    // Named create, re-open, KindMismatch, ListObjects
+    let d1 = client
+        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Dict, "app1", "cfg"))
+        .expect("create dict");
+    assert!(d1.created);
+    let d1_again = client
+        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Dict, "app1", "cfg"))
+        .expect("reopen dict");
+    assert!(!d1_again.created);
+    assert_eq!(d1_again.object_id, d1.object_id);
+
+    let km = client
+        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Ring, "app1", "cfg"))
+        .unwrap_err();
+    assert_eq!(km.status_code(), StatusCode::KindMismatch);
+
+    // Ephemeral objects bound to session: deleted on CloseSession
+    let (sid1, exp1) = client.open_session(5_000, "worker-a").expect("open sess");
+    assert_eq!(exp1, 1_005_000);
+    let exp1_hb = client
+        .heartbeat_session(sid1, 10_000)
+        .expect("heartbeat sess");
+    assert_eq!(exp1_hb, 1_010_000);
+
+    let eph1 = client
+        .create_or_open(&CreateOrOpenReq::ephemeral(ObjectKind::Dict, "app1", sid1))
+        .expect("eph1");
+    let eph2 = client
+        .create_or_open(&CreateOrOpenReq::ephemeral(ObjectKind::Ring, "app1", sid1))
+        .expect("eph2");
+    assert_eq!(client.list_objects("app1", None).expect("list").len(), 3);
+
+    let reaped = client.close_session(sid1).expect("close session");
+    assert_eq!(reaped, 2);
+    assert_eq!(
+        client
+            .dict_len(eph1.object_id, false)
+            .unwrap_err()
+            .status_code(),
+        StatusCode::NotFound
+    );
+    assert_eq!(
+        client.ring_stats(eph2.object_id).unwrap_err().status_code(),
+        StatusCode::NotFound
+    );
+    // Named object survives session close!
+    assert_eq!(client.dict_len(d1.object_id, false).expect("named ok"), 0);
+
+    // Ephemeral object reaped automatically on session TTL expiry!
+    let (sid2, _) = client.open_session(1_000, "worker-b").expect("open sess 2");
+    let eph3 = client
+        .create_or_open(&CreateOrOpenReq::ephemeral(
+            ObjectKind::Counter,
+            "app1",
+            sid2,
+        ))
+        .expect("eph3");
+    assert_eq!(client.counter_add(eph3.object_id, 7, false).unwrap(), 7);
+    clock.advance_ms(1_500);
+    svc.tick_reaper();
+    assert_eq!(
+        client
+            .counter_get(eph3.object_id, false)
+            .unwrap_err()
+            .status_code(),
+        StatusCode::NotFound
+    );
+
+    // Large-value blob spilling (> 64 KiB) via rvisor-blob LocalDirStore!
+    let large_val: Vec<u8> = (0..(128 * 1024)).map(|i| (i % 251) as u8).collect();
+    assert_eq!(blob_store.list(None).expect("list blobs").len(), 0);
+    client
+        .dict_put(d1.object_id, &[(&b"big"[..], large_val.as_slice())], false)
+        .expect("put large val");
+    assert_eq!(
+        blob_store.list(None).expect("list blobs after spill").len(),
+        1
+    );
+    let got = client
+        .dict_get(d1.object_id, &[&b"big"[..]], false)
+        .expect("get large val");
+    assert_eq!(got[0].as_ref().unwrap().value, large_val);
+
+    // Also spill via Ring and Future!
+    let ring = client
+        .create_or_open(&CreateOrOpenReq::named(
+            ObjectKind::Ring,
+            "app1",
+            "big-ring",
+        ))
+        .expect("big ring");
+    client
+        .ring_append_batch(ring.object_id, &[large_val.as_slice()], false)
+        .expect("ring append large");
+    let fetched = client
+        .ring_fetch(ring.object_id, "r1", u64::MAX, 10, 0, 0)
+        .expect("ring fetch large");
+    assert_eq!(fetched.items.len(), 1);
+    assert_eq!(fetched.items[0].payload, large_val);
+}
+
+#[test]
+fn ring_cursors_eviction_lag_and_long_poll() {
+    let (handle, mut client) = spawn_in_memory_server();
+    let mut req = CreateOrOpenReq::named(ObjectKind::Ring, "ns", "events");
+    req.capacity = 4;
+    let ring = client.create_or_open(&req).expect("create ring");
+
+    let app = client
+        .ring_append_batch(ring.object_id, &["m0", "m1", "m2"], false)
+        .expect("append 3");
+    assert_eq!((app.first_seq, app.last_seq, app.tail_seq), (0, 2, 3));
+
+    // Independent per-reader cursors
+    let r1 = client
+        .ring_fetch(ring.object_id, "reader-a", u64::MAX, 2, 0, 0)
+        .expect("fetch a1");
+    assert_eq!(r1.items.len(), 2);
+    assert_eq!(r1.items[0].seq, 0);
+    assert_eq!(r1.items[1].seq, 1);
+    assert_eq!(r1.next_seq, 2);
+
+    let r2 = client
+        .ring_fetch(ring.object_id, "reader-b", u64::MAX, 0, 0, 0)
+        .expect("fetch b1");
+    assert_eq!(r2.items.len(), 3);
+    assert_eq!(r2.next_seq, 3);
+
+    // Overflow capacity (4) so seqs 0,1,2 get evicted!
+    client
+        .ring_append_batch(ring.object_id, &["m3", "m4", "m5", "m6"], false)
+        .expect("append 4 more");
+    let stats = client.ring_stats(ring.object_id).expect("stats");
+    assert_eq!((stats.earliest_seq, stats.tail_seq, stats.len), (3, 7, 4));
+
+    // reader-a is at seq 2 < earliest_seq 3 -> RingLagged!
+    let err = client
+        .ring_fetch(ring.object_id, "reader-a", u64::MAX, 10, 0, 0)
+        .unwrap_err();
+    match err {
+        DataError::RingLagged {
+            requested_seq,
+            earliest_seq,
+            tail_seq,
+            ..
+        } => {
+            assert_eq!((requested_seq, earliest_seq, tail_seq), (2, 3, 7));
+        }
+        other => panic!("expected RingLagged, got {other:?}"),
+    }
+
+    // Seek reader-a to earliest (u64::MAX - 1) and tail (u64::MAX)
+    let sk = client
+        .ring_seek(ring.object_id, "reader-a", u64::MAX - 1)
+        .expect("seek earliest");
+    assert_eq!(sk.new_cursor, 3);
+    let r1_after = client
+        .ring_fetch(ring.object_id, "reader-a", u64::MAX, 10, 0, 0)
+        .expect("fetch after seek");
+    assert_eq!(r1_after.items.len(), 4);
+    assert_eq!(r1_after.items[0].payload, b"m3");
+    assert_eq!(r1_after.next_seq, 7);
+
+    // Long-poll wakeup from another thread
+    let addr = handle.bound_addr().clone();
+    let oid = ring.object_id;
+    let waiter = thread::spawn(move || {
+        let mut c2 = DataClient::connect(&addr).expect("connect waiter");
+        c2.ring_fetch(oid, "reader-a", u64::MAX, 10, 0, 2_000)
+            .expect("long poll fetch")
+    });
+    thread::sleep(Duration::from_millis(40));
+    client
+        .ring_append_batch(ring.object_id, &["woke-up!"], false)
+        .expect("append wake");
+    let woke = waiter.join().expect("waiter join");
+    assert_eq!(woke.items.len(), 1);
+    assert_eq!(woke.items[0].seq, 7);
+    assert_eq!(woke.items[0].payload, b"woke-up!");
+}
+
+#[test]
+fn queue_single_reader_and_multi_reader_ack_nack_visibility() {
+    let clock = Arc::new(ManualClock::new(50_000));
+    let svc = Arc::new(
+        DataService::open(
+            DataServiceConfig::default(),
+            Arc::new(LocalWalDataLog::in_memory()),
+            Arc::new(MemoryStore::new()),
+            clock.clone(),
+        )
+        .expect("open"),
+    );
+    let handle = DataServer::bind(ListenEndpoint::Tcp("127.0.0.1:0".into()), Arc::clone(&svc))
+        .expect("bind")
+        .spawn();
+    let mut client = DataClient::connect(handle.bound_addr()).expect("connect");
+
+    // 1. Single-reader fast path
+    let mut sr_req = CreateOrOpenReq::named(ObjectKind::Queue, "ns", "fast-q");
+    sr_req.obj_flags = OBJ_FLAG_SINGLE_READER;
+    let sr_q = client.create_or_open(&sr_req).expect("create sr queue");
+    client
+        .queue_put_batch(sr_q.object_id, &["a", "b", "c"], false)
+        .expect("put");
+    let got = client
+        .queue_get(sr_q.object_id, "solo", 10, 0, 0, false)
+        .expect("get sr");
+    assert_eq!(got.len(), 3);
+    assert!(got.iter().all(|d| d.delivery_id == 0));
+    let st = client.queue_stats(sr_q.object_id).expect("sr stats");
+    assert!(st.single_reader);
+    assert_eq!((st.queued, st.in_flight, st.total_acked), (0, 0, 3));
+
+    // 2. Competing multi-reader with ack, nack, and visibility timeout redelivery
+    let mut mr_req = CreateOrOpenReq::named(ObjectKind::Queue, "ns", "work-q");
+    mr_req.ttl_ms = 500;
+    let mr_q = client.create_or_open(&mr_req).expect("create mr queue");
+    client
+        .queue_put_batch(mr_q.object_id, &["job-1", "job-2"], false)
+        .expect("put 2");
+
+    let batch = client
+        .queue_get(mr_q.object_id, "c1", 2, 0, 500, false)
+        .expect("get 2");
+    assert_eq!(batch.len(), 2);
+    assert_ne!(batch[0].delivery_id, 0);
+    assert_eq!(batch[0].attempts, 1);
+    assert_eq!(batch[1].attempts, 1);
+
+    // Ack job-1, nack job-2 -> job-2 immediately redelivered with attempts = 2!
+    assert_eq!(
+        client
+            .queue_ack(mr_q.object_id, &[batch[0].delivery_id], false)
+            .expect("ack"),
+        1
+    );
+    assert_eq!(
+        client
+            .queue_nack(mr_q.object_id, &[batch[1].delivery_id])
+            .expect("nack"),
+        1
+    );
+    let redel = client
+        .queue_get(mr_q.object_id, "c2", 1, 0, 500, false)
+        .expect("get redel");
+    assert_eq!(redel.len(), 1);
+    assert_eq!(redel[0].payload, b"job-2");
+    assert_eq!(redel[0].attempts, 2);
+
+    // Let c2's visibility lease expire -> tick requeues job-2 with attempts = 3!
+    clock.advance_ms(600);
+    svc.tick_reaper();
+    let redel2 = client
+        .queue_get(mr_q.object_id, "c3", 1, 0, 500, false)
+        .expect("get after expiry");
+    assert_eq!(redel2.len(), 1);
+    assert_eq!(redel2[0].payload, b"job-2");
+    assert_eq!(redel2[0].attempts, 3);
+    client
+        .queue_ack(mr_q.object_id, &[redel2[0].delivery_id], false)
+        .expect("final ack");
+    let final_st = client.queue_stats(mr_q.object_id).expect("mr stats");
+    assert_eq!(
+        (
+            final_st.queued,
+            final_st.in_flight,
+            final_st.total_enqueued,
+            final_st.total_acked,
+            final_st.total_redelivered
+        ),
+        (0, 0, 2, 2, 2)
+    );
+}
+
+#[test]
+fn dict_ops_cas_keys_tx_and_crdt_properties() {
+    let (_handle, mut client) = spawn_in_memory_server();
+    let d = client
+        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Dict, "ns", "kv"))
+        .expect("create dict");
+
+    let (v1, written) = client
+        .dict_put(
+            d.object_id,
+            &[("user:1", "alice"), ("user:2", "bob"), ("meta:x", "1")],
+            false,
+        )
+        .expect("put 3");
+    assert_eq!(written, 3);
+    assert!(v1 > 0);
+    assert_eq!(client.dict_len(d.object_id, false).expect("len"), 3);
+
+    // Prefix + cursor pagination
+    let page1 = client
+        .dict_keys(d.object_id, b"user:", 0, 1, false)
+        .expect("keys p1");
+    assert_eq!(page1.keys, vec![b"user:1".to_vec()]);
+    assert_eq!(page1.total_len, 2);
+    assert!(!page1.done);
+    let page2 = client
+        .dict_keys(d.object_id, b"user:", page1.next_cursor, 5, false)
+        .expect("keys p2");
+    assert_eq!(page2.keys, vec![b"user:2".to_vec()]);
+    assert!(page2.done);
+
+    // CAS hit and miss
+    let cas_miss = client
+        .dict_cas(d.object_id, b"user:1", Some(b"wrong"), Some(b"eve"), false)
+        .expect("cas miss");
+    assert!(!cas_miss.swapped);
+    assert_eq!(cas_miss.current.as_deref(), Some(&b"alice"[..]));
+
+    let cas_hit = client
+        .dict_cas(
+            d.object_id,
+            b"user:1",
+            Some(b"alice"),
+            Some(b"alicia"),
+            false,
+        )
+        .expect("cas hit");
+    assert!(cas_hit.swapped);
+    assert_eq!(cas_hit.current.as_deref(), Some(&b"alicia"[..]));
+
+    // OCC DictTx: commit and TxConflict
+    let got = client
+        .dict_get(d.object_id, &["user:1", "user:2"], false)
+        .expect("get versions");
+    let v_u1 = got[0].as_ref().unwrap().version;
+    let v_u2 = got[1].as_ref().unwrap().version;
+
+    // Conflict check fails without mutating anything!
+    let conflict = client
+        .dict_tx(
+            d.object_id,
+            &[(b"user:1".as_slice(), v_u1 + 999)],
+            &[DictTxWrite::Put {
+                key: b"user:1".to_vec(),
+                value: b"should-not-write".to_vec(),
+            }],
+            false,
+        )
+        .unwrap_err();
+    assert_eq!(conflict.status_code(), StatusCode::TxConflict);
+
+    // Valid transaction succeeds atomically (updates user:1, deletes user:2, inserts user:3 checked absent=0)
+    let (committed, _tx_ver) = client
+        .dict_tx(
+            d.object_id,
+            &[
+                (b"user:1".as_slice(), v_u1),
+                (b"user:2".as_slice(), v_u2),
+                (b"user:3".as_slice(), 0),
+            ],
+            &[
+                DictTxWrite::Put {
+                    key: b"user:1".to_vec(),
+                    value: b"alice-v2".to_vec(),
+                },
+                DictTxWrite::Delete {
+                    key: b"user:2".to_vec(),
+                },
+                DictTxWrite::Put {
+                    key: b"user:3".to_vec(),
+                    value: b"charlie".to_vec(),
+                },
+            ],
+            false,
+        )
+        .expect("tx commit");
+    assert!(committed);
+
+    let after = client
+        .dict_get(d.object_id, &["user:1", "user:2", "user:3"], false)
+        .expect("get after tx");
+    assert_eq!(after[0].as_ref().unwrap().value, b"alice-v2");
+    assert!(after[1].is_none());
+    assert_eq!(after[2].as_ref().unwrap().value, b"charlie");
+
+    // Clear
+    let (cleared, _) = client.dict_clear(d.object_id, false).expect("clear");
+    assert_eq!(cleared, 3);
+    assert_eq!(client.dict_len(d.object_id, false).expect("len 0"), 0);
+
+    // Direct LWW-Element-Map commutativity & idempotency check via SyncDictDelta
+    let d_a = DictDeltaEntry {
+        key: b"k".to_vec(),
+        deleted: false,
+        hlc_ms: 1000,
+        logical: 0,
+        region_id: 1,
+        value: b"from-r1".to_vec(),
+    };
+    let d_b = DictDeltaEntry {
+        key: b"k".to_vec(),
+        deleted: false,
+        hlc_ms: 1000,
+        logical: 0,
+        region_id: 2,
+        value: b"from-r2".to_vec(),
+    };
+    client
+        .sync_dict_delta("crdt", "m1", 1, &[d_a.clone(), d_b.clone()])
+        .expect("merge ab");
+    client
+        .sync_dict_delta("crdt", "m2", 2, &[d_b.clone(), d_a.clone()])
+        .expect("merge ba");
+    // Re-applying same delta is idempotent (0 newly merged)
+    let idemp = client
+        .sync_dict_delta("crdt", "m1", 2, &[d_b])
+        .expect("idemp");
+    assert_eq!(idemp, 0);
+
+    let o1 = client
+        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Dict, "crdt", "m1"))
+        .unwrap();
+    let o2 = client
+        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Dict, "crdt", "m2"))
+        .unwrap();
+    assert_eq!(
+        client.dict_get(o1.object_id, &["k"], false).unwrap()[0]
+            .as_ref()
+            .unwrap()
+            .value,
+        b"from-r2"
+    );
+    assert_eq!(
+        client.dict_get(o2.object_id, &["k"], false).unwrap()[0]
+            .as_ref()
+            .unwrap()
+            .value,
+        b"from-r2"
+    );
+}
+
+#[test]
+fn counter_regional_and_global_bounds_cas() {
+    let (_handle, mut client) = spawn_in_memory_server();
+    let mut req = CreateOrOpenReq::named(ObjectKind::Counter, "ns", "quota");
+    req.consistency = Consistency::Global;
+    req.min_val = Some(0);
+    req.max_val = Some(10);
+    let c = client.create_or_open(&req).expect("create counter");
+
+    assert_eq!(client.counter_add(c.object_id, 6, false).unwrap(), 6);
+    // Exceeding max_val -> BoundViolated without modifying counter
+    let err = client.counter_add(c.object_id, 5, false).unwrap_err();
+    match err {
+        DataError::BoundViolated {
+            current_value,
+            min_val,
+            max_val,
+            ..
+        } => {
+            assert_eq!((current_value, min_val, max_val), (6, Some(0), Some(10)));
+        }
+        other => panic!("expected BoundViolated, got {other:?}"),
+    }
+    assert_eq!(client.counter_get(c.object_id, false).unwrap(), 6);
+
+    // Below min_val -> BoundViolated
+    assert_eq!(
+        client
+            .counter_add(c.object_id, -7, false)
+            .unwrap_err()
+            .status_code(),
+        StatusCode::BoundViolated
+    );
+
+    // Set and CAS
+    let (prev, cur) = client.counter_set(c.object_id, 4, false).unwrap();
+    assert_eq!((prev, cur), (6, 4));
+    let miss = client.counter_cas(c.object_id, 99, 8, false).unwrap();
+    assert!(!miss.swapped);
+    assert_eq!(miss.current_value, 4);
+    let hit = client.counter_cas(c.object_id, 4, 9, false).unwrap();
+    assert!(hit.swapped);
+    assert_eq!(hit.current_value, 9);
+}
+
+#[test]
+fn locks_rlock_rwlock_fencing_expiry_and_taken() {
+    let clock = Arc::new(ManualClock::new(10_000));
+    let svc = Arc::new(
+        DataService::open(
+            DataServiceConfig::default(),
+            Arc::new(LocalWalDataLog::in_memory()),
+            Arc::new(MemoryStore::new()),
+            clock.clone(),
+        )
+        .expect("open"),
+    );
+    let handle = DataServer::bind(ListenEndpoint::Tcp("127.0.0.1:0".into()), Arc::clone(&svc))
+        .expect("bind")
+        .spawn();
+    let mut client = DataClient::connect(handle.bound_addr()).expect("connect");
+
+    // 1. Exclusive Lock: LockContended, LockExpired, LockTaken, LockNotHeld, Renew, Monotonic FencingToken
+    let lk = client
+        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Lock, "ns", "mutex"))
+        .expect("create lock");
+    let g1 = client
+        .lock_acquire(lk.object_id, "h1", LockMode::Exclusive, 1_000, 0)
+        .expect("acq 1");
+    assert_eq!(g1.fencing_token, 1);
+    assert_eq!(g1.expires_at_ms, 11_000);
+
+    // Contended when wait_ms = 0
+    let cont = client
+        .lock_acquire(lk.object_id, "h2", LockMode::Exclusive, 1_000, 0)
+        .unwrap_err();
+    assert_eq!(cont.status_code(), StatusCode::LockContended);
+
+    // Check valid + Renew extends TTL
+    let chk = client
+        .lock_check(lk.object_id, "h1", g1.fencing_token)
+        .expect("check valid");
+    assert_eq!(chk.fencing_token, 1);
+    clock.advance_ms(500);
+    let rn = client
+        .lock_renew(lk.object_id, "h1", g1.fencing_token, 1_000)
+        .expect("renew");
+    assert_eq!(rn.expires_at_ms, 11_500);
+
+    // Let h1 expire with nobody else taking it -> LockExpired!
+    clock.advance_ms(1_100);
+    let exp_err = client
+        .lock_check(lk.object_id, "h1", g1.fencing_token)
+        .unwrap_err();
+    match exp_err {
+        DataError::LockExpired {
+            expired_at_ms,
+            last_token,
+            ..
+        } => {
+            assert_eq!(expired_at_ms, 11_500);
+            assert_eq!(last_token, 1);
+        }
+        other => panic!("expected LockExpired, got {other:?}"),
+    }
+
+    // Now h2 acquires -> token 2 > token 1; h1 check now returns LockTaken!
+    let g2 = client
+        .lock_acquire(lk.object_id, "h2", LockMode::Exclusive, 2_000, 0)
+        .expect("acq 2");
+    assert_eq!(g2.fencing_token, 2);
+    let taken_err = client
+        .lock_check(lk.object_id, "h1", g1.fencing_token)
+        .unwrap_err();
+    match taken_err {
+        DataError::LockTaken {
+            current_token,
+            current_holder,
+            ..
+        } => {
+            assert_eq!(current_token, 2);
+            assert_eq!(current_holder, "h2");
+        }
+        other => panic!("expected LockTaken, got {other:?}"),
+    }
+
+    // Voluntary release -> check returns LockNotHeld
+    assert_eq!(
+        client
+            .lock_release(lk.object_id, "h2", g2.fencing_token)
+            .expect("release h2"),
+        0
+    );
+    assert_eq!(
+        client
+            .lock_check(lk.object_id, "h2", g2.fencing_token)
+            .unwrap_err()
+            .status_code(),
+        StatusCode::LockNotHeld
+    );
+
+    // 2. RLock: reentrant depth tracking
+    let rlk = client
+        .create_or_open(&CreateOrOpenReq::named(ObjectKind::RLock, "ns", "rlock"))
+        .expect("create rlock");
+    let r1 = client
+        .lock_acquire(rlk.object_id, "h1", LockMode::Reentrant, 5_000, 0)
+        .expect("rlock 1");
+    let r2 = client
+        .lock_acquire(rlk.object_id, "h1", LockMode::Reentrant, 5_000, 0)
+        .expect("rlock 2");
+    assert_eq!(r1.fencing_token, r2.fencing_token);
+    assert_eq!(r2.reentrant_depth, 2);
+    assert_eq!(
+        client
+            .lock_release(rlk.object_id, "h1", r1.fencing_token)
+            .expect("rel 1"),
+        1
+    );
+    // Still held by h1!
+    assert_eq!(
+        client
+            .lock_acquire(rlk.object_id, "h2", LockMode::Reentrant, 5_000, 0)
+            .unwrap_err()
+            .status_code(),
+        StatusCode::LockContended
+    );
+    assert_eq!(
+        client
+            .lock_release(rlk.object_id, "h1", r1.fencing_token)
+            .expect("rel 2"),
+        0
+    );
+    // Now h2 can acquire with strictly higher fencing token
+    let r3 = client
+        .lock_acquire(rlk.object_id, "h2", LockMode::Reentrant, 5_000, 0)
+        .expect("h2 acq");
+    assert!(r3.fencing_token > r1.fencing_token);
+
+    // 3. RWLock: multiple Shared concurrent, Exclusive blocked until all Shared release
+    let rw = client
+        .create_or_open(&CreateOrOpenReq::named(ObjectKind::RWLock, "ns", "rwlock"))
+        .expect("create rwlock");
+    let s1 = client
+        .lock_acquire(rw.object_id, "r1", LockMode::Shared, 5_000, 0)
+        .expect("shared 1");
+    let s2 = client
+        .lock_acquire(rw.object_id, "r2", LockMode::Shared, 5_000, 0)
+        .expect("shared 2");
+    assert!(s2.fencing_token > s1.fencing_token);
+    assert_eq!(
+        client
+            .lock_acquire(rw.object_id, "w1", LockMode::Exclusive, 5_000, 0)
+            .unwrap_err()
+            .status_code(),
+        StatusCode::LockContended
+    );
+
+    // Blocking exclusive acquire wakes as soon as both shared readers release!
+    let addr = handle.bound_addr().clone();
+    let rw_id = rw.object_id;
+    let writer = thread::spawn(move || {
+        let mut c2 = DataClient::connect(&addr).expect("connect writer");
+        c2.lock_acquire(rw_id, "w1", LockMode::Exclusive, 5_000, 2_000)
+            .expect("writer acquired")
+    });
+    thread::sleep(Duration::from_millis(30));
+    client
+        .lock_release(rw.object_id, "r1", s1.fencing_token)
+        .unwrap();
+    client
+        .lock_release(rw.object_id, "r2", s2.fencing_token)
+        .unwrap();
+    let w_grant = writer.join().expect("writer join");
+    assert!(w_grant.fencing_token > s2.fencing_token);
+}
+
+#[test]
+fn future_capabilities_write_once_and_at_least_once_fanout() {
+    let (handle, mut client) = spawn_in_memory_server();
+    let f = client
+        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Future, "ns", "job-42"))
+        .expect("create future");
+    assert_ne!(f.read_token, 0);
+    assert_ne!(f.write_token, 0);
+    assert_ne!(f.read_token, f.write_token);
+
+    // Wrong capability tokens rejected with Unauthorized!
+    assert_eq!(
+        client
+            .future_resolve(f.object_id, f.read_token, false, 0, b"nope")
+            .unwrap_err()
+            .status_code(),
+        StatusCode::Unauthorized
+    );
+    assert_eq!(
+        client
+            .future_await(f.object_id, f.write_token, 0)
+            .unwrap_err()
+            .status_code(),
+        StatusCode::Unauthorized
+    );
+    assert_eq!(
+        client
+            .future_subscribe(f.object_id, f.write_token, "s1", 0)
+            .unwrap_err()
+            .status_code(),
+        StatusCode::Unauthorized
+    );
+
+    // Non-blocking await before resolve -> resolved = false
+    let pending = client
+        .future_await(f.object_id, f.read_token, 0)
+        .expect("await pending");
+    assert!(!pending.resolved);
+
+    // Register two fanout subscribers (one parked on wait_ms, one registered non-blocking)
+    let sub1_reg = client
+        .future_subscribe(f.object_id, f.read_token, "sub-1", 0)
+        .expect("reg sub-1");
+    assert!(!sub1_reg.delivered);
+
+    let addr = handle.bound_addr().clone();
+    let fid = f.object_id;
+    let rtok = f.read_token;
+    let sub2_thread = thread::spawn(move || {
+        let mut c2 = DataClient::connect(&addr).expect("connect sub2");
+        c2.future_subscribe(fid, rtok, "sub-2", 2_000)
+            .expect("sub2 delivered")
+    });
+
+    thread::sleep(Duration::from_millis(40));
+    let resolved_at = client
+        .future_resolve(f.object_id, f.write_token, false, 0, b"result-payload")
+        .expect("resolve");
+    assert!(resolved_at > 0);
+
+    // Second resolve fails with FutureAlreadyResolved!
+    assert_eq!(
+        client
+            .future_resolve(f.object_id, f.write_token, false, 0, b"second")
+            .unwrap_err()
+            .status_code(),
+        StatusCode::FutureAlreadyResolved
+    );
+
+    // sub-2 woke up with delivery_id > 0
+    let sub2 = sub2_thread.join().expect("sub2 join");
+    assert!(sub2.delivered);
+    assert_ne!(sub2.delivery_id, 0);
+    assert_eq!(sub2.payload, b"result-payload");
+
+    // sub-1 fetches -> delivered; does NOT ack -> redelivered with same delivery_id!
+    let sub1_a = client
+        .future_subscribe(f.object_id, f.read_token, "sub-1", 0)
+        .expect("sub1 first");
+    assert!(sub1_a.delivered);
+    assert_eq!(sub1_a.payload, b"result-payload");
+    let sub1_b = client
+        .future_subscribe(f.object_id, f.read_token, "sub-1", 0)
+        .expect("sub1 redeliver");
+    assert!(sub1_b.delivered);
+    assert_eq!(sub1_b.delivery_id, sub1_a.delivery_id);
+
+    // Once acked, no longer redelivered!
+    assert!(
+        client
+            .future_ack_notification(f.object_id, sub1_a.delivery_id)
+            .expect("ack")
+    );
+    let sub1_after = client
+        .future_subscribe(f.object_id, f.read_token, "sub-1", 0)
+        .expect("sub1 after ack");
+    assert!(!sub1_after.delivered);
+}
+
+#[test]
+fn wal_crash_restart_torn_tail_and_compaction_recovery() {
+    let tmp = TempDirGuard::new("wal-recovery");
+    let state_dir = tmp.path().join("state");
+    let blob_dir = tmp.path().join("blobs");
+    let big_val: Vec<u8> = (0..(96 * 1024)).map(|i| ((i * 7) % 256) as u8).collect();
+
+    let (fut_rt, fut_wt, sub_did, lock_tok_before);
+    {
+        let log = Arc::new(
+            LocalWalDataLog::open(&state_dir, DurabilityMode::WalFdatasyncGroupCommit)
+                .expect("open wal"),
+        );
+        let blobs = Arc::new(LocalDirStore::open(&blob_dir).expect("open blobs"));
+        let svc = Arc::new(
+            DataService::open(
+                DataServiceConfig::default(),
+                log.clone(),
+                blobs,
+                Arc::new(SystemClock::new()),
+            )
+            .expect("open svc 1"),
+        );
+        let handle = DataServer::bind(ListenEndpoint::Tcp("127.0.0.1:0".into()), svc)
+            .expect("bind")
+            .spawn();
+        let mut client = DataClient::connect(handle.bound_addr()).expect("connect");
+
+        // Durable Dict with spilled >64 KiB value
+        let d = client
+            .create_or_open(&CreateOrOpenReq::named(ObjectKind::Dict, "prod", "state"))
+            .unwrap();
+        client
+            .dict_put(
+                d.object_id,
+                &[
+                    (&b"small"[..], &b"hello"[..]),
+                    (&b"large"[..], big_val.as_slice()),
+                ],
+                true,
+            )
+            .unwrap();
+
+        // Durable Counter
+        let c = client
+            .create_or_open(&CreateOrOpenReq::named(ObjectKind::Counter, "prod", "hits"))
+            .unwrap();
+        client.counter_add(c.object_id, 42, true).unwrap();
+
+        // Durable Ring & Queue
+        let r = client
+            .create_or_open(&CreateOrOpenReq::named(ObjectKind::Ring, "prod", "log"))
+            .unwrap();
+        client
+            .ring_append_batch(r.object_id, &["e0", "e1"], true)
+            .unwrap();
+        let q = client
+            .create_or_open(&CreateOrOpenReq::named(ObjectKind::Queue, "prod", "jobs"))
+            .unwrap();
+        client
+            .queue_put_batch(q.object_id, &["j0", "j1"], true)
+            .unwrap();
+        let got = client
+            .queue_get(q.object_id, "w1", 1, 0, 5_000, false)
+            .unwrap();
+        client
+            .queue_ack(q.object_id, &[got[0].delivery_id], true)
+            .unwrap();
+
+        // Lock (fencing token must keep increasing after restart!)
+        let lk = client
+            .create_or_open(&CreateOrOpenReq::named(ObjectKind::Lock, "prod", "leader"))
+            .unwrap();
+        let g = client
+            .lock_acquire(lk.object_id, "h1", LockMode::Exclusive, 30_000, 0)
+            .unwrap();
+        lock_tok_before = g.fencing_token;
+        client
+            .lock_release(lk.object_id, "h1", g.fencing_token)
+            .unwrap();
+
+        // Future with unacked subscriber
+        let f = client
+            .create_or_open(&CreateOrOpenReq::named(
+                ObjectKind::Future,
+                "prod",
+                "promise",
+            ))
+            .unwrap();
+        fut_rt = f.read_token;
+        fut_wt = f.write_token;
+        client
+            .future_resolve(f.object_id, fut_wt, false, 0, b"durable-res")
+            .unwrap();
+        let sub = client
+            .future_subscribe(f.object_id, fut_rt, "sub-crash", 0)
+            .unwrap();
+        sub_did = sub.delivery_id;
+        // Deliberately do NOT ack before simulating crash!
+        log.flush().unwrap();
+    }
+
+    // Corrupt tail of data.wal with torn partial bytes!
+    let wal_path = state_dir.join("data.wal");
+    {
+        let mut f = OpenOptions::new().append(true).open(&wal_path).unwrap();
+        f.write_all(&[1, 99, 0, 0, 0, 255, 17]).unwrap();
+        f.sync_all().unwrap();
+    }
+
+    // Reopen fresh DataService from the same state_dir + blob_dir and verify FULL recovery!
+    let log2 = Arc::new(
+        LocalWalDataLog::open(&state_dir, DurabilityMode::WalFdatasyncGroupCommit)
+            .expect("reopen wal after torn tail"),
+    );
+    let blobs2 = Arc::new(LocalDirStore::open(&blob_dir).expect("reopen blobs"));
+    let svc2 = Arc::new(
+        DataService::open(
+            DataServiceConfig::default(),
+            log2.clone(),
+            blobs2,
+            Arc::new(SystemClock::new()),
+        )
+        .expect("reopen svc 2"),
+    );
+    let handle2 = DataServer::bind(ListenEndpoint::Tcp("127.0.0.1:0".into()), svc2)
+        .expect("bind 2")
+        .spawn();
+    let mut client2 = DataClient::connect(handle2.bound_addr()).expect("connect 2");
+
+    let d = client2
+        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Dict, "prod", "state"))
+        .unwrap();
+    assert!(!d.created);
+    let vals = client2
+        .dict_get(d.object_id, &["small", "large"], false)
+        .unwrap();
+    assert_eq!(vals[0].as_ref().unwrap().value, b"hello");
+    assert_eq!(vals[1].as_ref().unwrap().value, big_val);
+
+    let c = client2
+        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Counter, "prod", "hits"))
+        .unwrap();
+    assert_eq!(client2.counter_get(c.object_id, false).unwrap(), 42);
+
+    let r = client2
+        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Ring, "prod", "log"))
+        .unwrap();
+    let rf = client2.ring_fetch(r.object_id, "r1", 0, 10, 0, 0).unwrap();
+    assert_eq!(rf.items.len(), 2);
+    assert_eq!(rf.items[1].payload, b"e1");
+
+    let q = client2
+        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Queue, "prod", "jobs"))
+        .unwrap();
+    let qitems = client2
+        .queue_get(q.object_id, "w2", 10, 0, 5_000, false)
+        .unwrap();
+    assert_eq!(qitems.len(), 1);
+    assert_eq!(qitems[0].payload, b"j1");
+
+    let lk = client2
+        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Lock, "prod", "leader"))
+        .unwrap();
+    let g_after = client2
+        .lock_acquire(lk.object_id, "h2", LockMode::Exclusive, 30_000, 0)
+        .unwrap();
+    assert!(g_after.fencing_token > lock_tok_before);
+
+    let f = client2
+        .create_or_open(&CreateOrOpenReq::named(
+            ObjectKind::Future,
+            "prod",
+            "promise",
+        ))
+        .unwrap();
+    assert_eq!((f.read_token, f.write_token), (fut_rt, fut_wt));
+    let redel = client2
+        .future_subscribe(f.object_id, fut_rt, "sub-crash", 0)
+        .unwrap();
+    assert!(redel.delivered);
+    assert_eq!(redel.delivery_id, sub_did);
+    assert_eq!(redel.payload, b"durable-res");
+
+    // Verify WAL compaction works cleanly.
+    let last_idx = log2.last_index();
+    assert!(last_idx > 2);
+    log2.compact_up_to(last_idx - 1).expect("compact wal");
+    let remaining = log2.replay_from(1).expect("replay after compact");
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].index, last_idx);
+}
+
+#[test]
+fn three_node_regional_quorum_replication() {
+    let tmp = TempDirGuard::new("quorum-3node");
+
+    // Start 2 follower nodes first so we know their ephemeral bound ports.
+    let start_follower = |name: &str| {
+        let dir = tmp.path().join(name);
+        let log =
+            Arc::new(LocalWalDataLog::open(dir.join("wal"), DurabilityMode::WalBuffered).unwrap());
+        let blobs = Arc::new(LocalDirStore::open(dir.join("blobs")).unwrap());
+        let svc = Arc::new(
+            DataService::open(
+                DataServiceConfig::default(),
+                log,
+                blobs,
+                Arc::new(SystemClock::new()),
+            )
+            .unwrap(),
+        );
+        DataServer::bind(ListenEndpoint::Tcp("127.0.0.1:0".into()), svc)
+            .unwrap()
+            .spawn()
+    };
+
+    let f1 = start_follower("follower-1");
+    let f2 = start_follower("follower-2");
+    let f1_addr = f1.bound_addr().clone();
+    let f2_addr = f2.bound_addr().clone();
+
+    let leader_dir = tmp.path().join("leader");
+    let leader_log = Arc::new(
+        LocalWalDataLog::open(
+            leader_dir.join("wal"),
+            DurabilityMode::WalFdatasyncGroupCommit,
+        )
+        .unwrap(),
+    );
+    let leader_blobs = Arc::new(LocalDirStore::open(leader_dir.join("blobs")).unwrap());
+    let leader_cfg = DataServiceConfig {
+        peers: vec![f1_addr.to_string(), f2_addr.to_string()],
+        quorum_timeout: Duration::from_millis(600),
+        ..DataServiceConfig::default()
+    };
+    let leader_svc = Arc::new(
+        DataService::open(
+            leader_cfg,
+            leader_log,
+            leader_blobs,
+            Arc::new(SystemClock::new()),
+        )
+        .unwrap(),
+    );
+    let leader = DataServer::bind(ListenEndpoint::Tcp("127.0.0.1:0".into()), leader_svc)
+        .unwrap()
+        .spawn();
+
+    let mut lc = DataClient::connect(leader.bound_addr()).expect("connect leader");
+    let dict = lc
+        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Dict, "rep", "kv"))
+        .unwrap();
+    let big_val = vec![0xABu8; 80 * 1024];
+    lc.dict_put(
+        dict.object_id,
+        &[(&b"k1"[..], &b"v1"[..]), (&b"big"[..], big_val.as_slice())],
+        true,
+    )
+    .expect("3-node quorum put");
+
+    let fut = lc
+        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Future, "rep", "f1"))
+        .unwrap();
+    lc.future_resolve(fut.object_id, fut.write_token, false, 0, b"quorum-ok")
+        .expect("3-node quorum future resolve");
+
+    // Stop follower 2 -> 2/3 nodes still alive -> durable writes MUST still succeed!
+    f2.shutdown();
+    lc.dict_put(dict.object_id, &[("k2", "v2-with-2-of-3")], true)
+        .expect("2/3 quorum put succeeds");
+
+    // Verify surviving follower 1 receives committed durable state (commit_index advances
+    // asynchronously after quorum persist, so allow a brief bounded wait for the final commit
+    // advance frame).
+    let mut fc1 = DataClient::connect(&f1_addr).expect("connect follower 1");
+    let f1_dict = fc1
+        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Dict, "rep", "kv"))
+        .unwrap();
+    assert!(!f1_dict.created);
+    let wait_deadline = Instant::now() + Duration::from_secs(2);
+    let f1_vals = loop {
+        let vals = fc1
+            .dict_get(f1_dict.object_id, &["k1", "k2", "big"], false)
+            .unwrap();
+        if vals[1].is_some() || Instant::now() >= wait_deadline {
+            break vals;
+        }
+        thread::sleep(Duration::from_millis(5));
+    };
+    assert_eq!(f1_vals[0].as_ref().unwrap().value, b"v1");
+    assert_eq!(f1_vals[1].as_ref().unwrap().value, b"v2-with-2-of-3");
+    assert_eq!(f1_vals[2].as_ref().unwrap().value, big_val);
+
+    let f1_fut = fc1
+        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Future, "rep", "f1"))
+        .unwrap();
+    assert!(!f1_fut.created);
+    let f1_res = fc1
+        .future_await(f1_fut.object_id, f1_fut.read_token, 0)
+        .unwrap();
+    assert!(f1_res.resolved);
+    assert_eq!(f1_res.payload, b"quorum-ok");
+
+    // Stop follower 1 too -> 1/3 alive (below majority 2) -> durable write MUST fail with Timeout!
+    drop(fc1);
+    f1.shutdown();
+    let no_quorum = lc
+        .dict_put(dict.object_id, &[("k3", "cannot-commit")], true)
+        .unwrap_err();
+    assert_eq!(no_quorum.status_code(), StatusCode::Timeout);
+}
+
+#[test]
+fn two_region_crdt_convergence_and_global_forwarding_stale_ok() {
+    // Use Unix domain sockets inside a fresh TempDirGuard to wire bidirectional remote_regions
+    // with ZERO TCP port drop-and-rebind TOCTOU race!
+    let tmp = TempDirGuard::new("two-region");
+    let sock_a = tmp.path().join("region-a.sock");
+    let sock_b = tmp.path().join("region-b.sock");
+    let addr_a = format!("unix://{}", sock_a.display());
+    let addr_b = format!("unix://{}", sock_b.display());
+
+    let mut remotes_a = HashMap::new();
+    remotes_a.insert("eu-west".into(), addr_b);
+    let mut remotes_b = HashMap::new();
+    remotes_b.insert("us-east".into(), addr_a);
+
+    let svc_a = Arc::new(
+        DataService::open(
+            DataServiceConfig {
+                region_name: "us-east".into(),
+                region_id: 1,
+                remote_regions: remotes_a,
+                ..DataServiceConfig::default()
+            },
+            Arc::new(LocalWalDataLog::in_memory()),
+            Arc::new(MemoryStore::new()),
+            Arc::new(SystemClock::new()),
+        )
+        .unwrap(),
+    );
+    let svc_b = Arc::new(
+        DataService::open(
+            DataServiceConfig {
+                region_name: "eu-west".into(),
+                region_id: 2,
+                remote_regions: remotes_b,
+                ..DataServiceConfig::default()
+            },
+            Arc::new(LocalWalDataLog::in_memory()),
+            Arc::new(MemoryStore::new()),
+            Arc::new(SystemClock::new()),
+        )
+        .unwrap(),
+    );
+
+    let srv_a = DataServer::bind(ListenEndpoint::Unix(sock_a), Arc::clone(&svc_a))
+        .unwrap()
+        .spawn();
+    let srv_b = DataServer::bind(ListenEndpoint::Unix(sock_b), Arc::clone(&svc_b))
+        .unwrap()
+        .spawn();
+
+    let mut ca = DataClient::connect(srv_a.bound_addr()).unwrap();
+    let mut cb = DataClient::connect(srv_b.bound_addr()).unwrap();
+
+    // 1. Regional Dict CRDT convergence across two regions
+    let da = ca
+        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Dict, "app", "shared"))
+        .unwrap();
+    let db = cb
+        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Dict, "app", "shared"))
+        .unwrap();
+    ca.dict_put(
+        da.object_id,
+        &[("only-a", "1"), ("shared", "from-a")],
+        false,
+    )
+    .unwrap();
+    cb.dict_put(
+        db.object_id,
+        &[("only-b", "2"), ("shared", "from-b")],
+        false,
+    )
+    .unwrap();
+
+    svc_a.sync_cross_region_once();
+    svc_b.sync_cross_region_once();
+
+    let va = ca
+        .dict_get(da.object_id, &["only-a", "only-b", "shared"], false)
+        .unwrap();
+    let vb = cb
+        .dict_get(db.object_id, &["only-a", "only-b", "shared"], false)
+        .unwrap();
+    assert_eq!(va[0].as_ref().unwrap().value, b"1");
+    assert_eq!(vb[0].as_ref().unwrap().value, b"1");
+    assert_eq!(va[1].as_ref().unwrap().value, b"2");
+    assert_eq!(vb[1].as_ref().unwrap().value, b"2");
+    // Deterministic LWW convergence on conflicting key!
+    assert_eq!(va[2].as_ref().unwrap().value, vb[2].as_ref().unwrap().value);
+
+    // 2. Regional Counter PN-Counter CRDT convergence
+    let cnt_a = ca
+        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Counter, "app", "views"))
+        .unwrap();
+    let cnt_b = cb
+        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Counter, "app", "views"))
+        .unwrap();
+    ca.counter_add(cnt_a.object_id, 10, false).unwrap();
+    cb.counter_add(cnt_b.object_id, 25, false).unwrap();
+    cb.counter_add(cnt_b.object_id, -3, false).unwrap();
+
+    svc_a.sync_cross_region_once();
+    svc_b.sync_cross_region_once();
+
+    assert_eq!(ca.counter_get(cnt_a.object_id, false).unwrap(), 32);
+    assert_eq!(cb.counter_get(cnt_b.object_id, false).unwrap(), 32);
+
+    // 3. Global Dict homed in us-east, accessed via eu-west (forwarding + stale_ok!)
+    let mut greq = CreateOrOpenReq::named(ObjectKind::Dict, "app", "global-cfg");
+    greq.consistency = Consistency::Global;
+    greq.home_region = "us-east".into();
+    let gb = cb.create_or_open(&greq).unwrap();
+    let ga = ca.create_or_open(&greq).unwrap();
+
+    // Write via eu-west -> forwarded to us-east AND cached locally on eu-west
+    cb.dict_put(gb.object_id, &[("mode", "v1")], false).unwrap();
+    assert_eq!(
+        ca.dict_get(ga.object_id, &["mode"], false).unwrap()[0]
+            .as_ref()
+            .unwrap()
+            .value,
+        b"v1"
+    );
+
+    // Direct update on home leader us-east -> eu-west stale_ok=true reads cached "v1",
+    // while stale_ok=false forwards to us-east and gets fresh "v2"!
+    ca.dict_put(ga.object_id, &[("mode", "v2")], false).unwrap();
+    let stale_read = cb.dict_get(gb.object_id, &["mode"], true).unwrap();
+    assert_eq!(stale_read[0].as_ref().unwrap().value, b"v1");
+
+    let linear_read = cb.dict_get(gb.object_id, &["mode"], false).unwrap();
+    assert_eq!(linear_read[0].as_ref().unwrap().value, b"v2");
+
+    // Cache on eu-west is now refreshed to "v2"
+    let stale_after = cb.dict_get(gb.object_id, &["mode"], true).unwrap();
+    assert_eq!(stale_after[0].as_ref().unwrap().value, b"v2");
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_socket_and_standalone_binary_lifecycle() {
+    let tmp = TempDirGuard::new("unix-cli");
+
+    // 1. Unix socket transport test
+    let sock_path = tmp.path().join("data.sock");
+    let svc = Arc::new(DataService::in_memory());
+    let srv = DataServer::bind(ListenEndpoint::Unix(sock_path.clone()), svc)
+        .expect("bind unix")
+        .spawn();
+    let mut uclient = DataClient::connect_unix(&sock_path).expect("connect unix");
+    let (echo, _) = uclient.ping(777).expect("ping over unix");
+    assert_eq!(echo, 777);
+    srv.shutdown();
+
+    // 2. Standalone CLI binary test (`--listen 127.0.0.1:0 --state-dir ... --addr-file ...`)
+    let bin = env!("CARGO_BIN_EXE_rvisor-infra-data");
+    let state_dir = tmp.path().join("cli-state");
+    let addr_file = tmp.path().join("cli.addr");
+
+    let mut child = Command::new(bin)
+        .args([
+            "--listen",
+            "127.0.0.1:0",
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "--addr-file",
+            addr_file.to_str().unwrap(),
+            "--region",
+            "test-reg",
+            "--region-id",
+            "42",
+            "--durability",
+            "buffered",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn rvisor-infra-data binary");
+
+    let stdout = child.stdout.take().expect("stdout piped");
+    let mut guard = ChildGuard::new(child);
+    let mut reader = BufReader::new(stdout);
+    let mut line1 = String::new();
+    let mut line2 = String::new();
+    reader.read_line(&mut line1).expect("read listening=");
+    reader.read_line(&mut line2).expect("read RVISOR_DATA_URL=");
+    assert!(line1.starts_with("listening="), "got: {line1}");
+    assert!(line2.starts_with("RVISOR_DATA_URL="), "got: {line2}");
+
+    let bound_from_file = fs::read_to_string(&addr_file)
+        .expect("read addr file")
+        .trim()
+        .to_owned();
+    assert_eq!(line1.trim(), format!("listening={bound_from_file}"));
+    assert_eq!(line2.trim(), format!("RVISOR_DATA_URL={bound_from_file}"));
+
+    let mut client = DataClient::connect_str(&bound_from_file).expect("connect cli binary");
+    let hello = client.hello("cli-test").expect("hello cli");
+    assert_eq!(hello.region_name, "test-reg");
+    assert_eq!(hello.region_id, 42);
+    let d = client
+        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Dict, "cli", "k"))
+        .expect("create dict on cli");
+    client
+        .dict_put(d.object_id, &[("a", "b")], true)
+        .expect("put");
+    drop(client);
+
+    // Send SIGTERM to our exact spawned child PID and verify SIGTERM termination + post-SIGTERM
+    // WAL recovery!
+    use std::os::unix::process::ExitStatusExt;
+    let pid_str = guard.pid().to_string();
+    let kill_status = Command::new("kill")
+        .args(["-TERM", &pid_str])
+        .status()
+        .expect("invoke kill -TERM");
+    assert!(kill_status.success());
+    let status = guard
+        .wait_with_timeout(Duration::from_secs(3))
+        .expect("binary should exit promptly on SIGTERM");
+    assert_eq!(
+        status.signal(),
+        Some(15),
+        "expected SIGTERM (signal 15), got {status:?}"
+    );
+
+    // Reopen WAL + blobs from the same state_dir and verify durable write survived SIGTERM!
+    let log_after = Arc::new(
+        LocalWalDataLog::open(&state_dir, DurabilityMode::WalBuffered)
+            .expect("reopen WAL after SIGTERM"),
+    );
+    let blobs_after =
+        Arc::new(LocalDirStore::open(state_dir.join("blobs")).expect("reopen blobs after SIGTERM"));
+    let svc_after = Arc::new(
+        DataService::open(
+            DataServiceConfig::default(),
+            log_after,
+            blobs_after,
+            Arc::new(SystemClock::new()),
+        )
+        .expect("reopen service after SIGTERM"),
+    );
+    let srv_after = DataServer::bind(ListenEndpoint::Tcp("127.0.0.1:0".into()), svc_after)
+        .expect("bind recovery server")
+        .spawn();
+    let mut c_after = DataClient::connect(srv_after.bound_addr()).expect("connect recovery");
+    let d_after = c_after
+        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Dict, "cli", "k"))
+        .expect("reopen dict after SIGTERM");
+    assert!(!d_after.created);
+    let got_after = c_after
+        .dict_get(d_after.object_id, &["a"], false)
+        .expect("get after SIGTERM");
+    assert_eq!(got_after[0].as_ref().unwrap().value, b"b");
+}
+
+#[test]
+fn concurrent_group_commit_wal_and_dict_concurrency() {
+    let tmp = TempDirGuard::new("group-commit");
+    let state_dir = tmp.path().join("wal");
+    let blob_dir = tmp.path().join("blobs");
+
+    let handle = {
+        let log = Arc::new(
+            LocalWalDataLog::open(&state_dir, DurabilityMode::WalFdatasyncGroupCommit).unwrap(),
+        );
+        let blobs = Arc::new(LocalDirStore::open(&blob_dir).unwrap());
+        let svc = Arc::new(
+            DataService::open(
+                DataServiceConfig::default(),
+                log,
+                blobs,
+                Arc::new(SystemClock::new()),
+            )
+            .unwrap(),
+        );
+        DataServer::bind(ListenEndpoint::Tcp("127.0.0.1:0".into()), svc)
+            .unwrap()
+            .spawn()
+    };
+
+    let mut setup = DataClient::connect(handle.bound_addr()).unwrap();
+    let d = setup
+        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Dict, "gc", "shared"))
+        .unwrap();
+    let c = setup
+        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Counter, "gc", "sum"))
+        .unwrap();
+    let addr = handle.bound_addr().clone();
+    let did = d.object_id;
+    let cid = c.object_id;
+
+    let threads: Vec<_> = (0..8)
+        .map(|tid| {
+            let a = addr.clone();
+            thread::spawn(move || {
+                let mut cli = DataClient::connect(&a).unwrap();
+                for j in 0..10 {
+                    let k = format!("t{tid}-k{j}");
+                    let v = format!("val-{tid}-{j}");
+                    cli.dict_put(did, &[(k.as_str(), v.as_str())], true)
+                        .unwrap();
+                    cli.counter_add(cid, 1, true).unwrap();
+                    let got = cli.dict_get(did, &[k.as_str()], false).unwrap();
+                    assert_eq!(got[0].as_ref().unwrap().value, v.as_bytes());
+                }
+            })
+        })
+        .collect();
+    for t in threads {
+        t.join().unwrap();
+    }
+    assert_eq!(setup.dict_len(did, false).unwrap(), 80);
+    assert_eq!(setup.counter_get(cid, false).unwrap(), 80);
+    drop(setup);
+    handle.shutdown();
+
+    // Restart from WAL and verify all 80 durable writes survived!
+    let log2 = Arc::new(
+        LocalWalDataLog::open(&state_dir, DurabilityMode::WalFdatasyncGroupCommit).unwrap(),
+    );
+    let blobs2 = Arc::new(LocalDirStore::open(&blob_dir).unwrap());
+    let svc2 = Arc::new(
+        DataService::open(
+            DataServiceConfig::default(),
+            log2,
+            blobs2,
+            Arc::new(SystemClock::new()),
+        )
+        .unwrap(),
+    );
+    let handle2 = DataServer::bind(ListenEndpoint::Tcp("127.0.0.1:0".into()), svc2)
+        .unwrap()
+        .spawn();
+    let mut c2 = DataClient::connect(handle2.bound_addr()).unwrap();
+    let d2 = c2
+        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Dict, "gc", "shared"))
+        .unwrap();
+    let cnt2 = c2
+        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Counter, "gc", "sum"))
+        .unwrap();
+    assert_eq!(c2.dict_len(d2.object_id, false).unwrap(), 80);
+    assert_eq!(c2.counter_get(cnt2.object_id, false).unwrap(), 80);
+}
+
+#[test]
+fn edge_cases_max_bytes_eviction_auto_ack_lock_expiry_wakeup_and_future_error() {
+    let (handle, mut client) = spawn_in_memory_server();
+
+    // 1. Ring eviction by max_bytes
+    let mut rreq = CreateOrOpenReq::named(ObjectKind::Ring, "edge", "bytes-ring");
+    rreq.capacity = 100;
+    rreq.max_bytes = 20;
+    let ring = client.create_or_open(&rreq).unwrap();
+    client
+        .ring_append_batch(
+            ring.object_id,
+            &[b"0123456789", b"abcdefghij", b"ABCDEFGHIJ"],
+            false,
+        )
+        .unwrap();
+    let stats = client.ring_stats(ring.object_id).unwrap();
+    assert_eq!(stats.len, 2);
+    assert_eq!(stats.earliest_seq, 1);
+    assert_eq!(stats.total_bytes, 20);
+
+    // 2. Queue auto_ack = true on a normal (non-single-reader) queue returns delivery_id == 0
+    let q = client
+        .create_or_open(&CreateOrOpenReq::named(
+            ObjectKind::Queue,
+            "edge",
+            "auto-ack-q",
+        ))
+        .unwrap();
+    client
+        .queue_put_batch(q.object_id, &["x", "y"], false)
+        .unwrap();
+    let items = client
+        .queue_get(q.object_id, "c1", 2, 0, 5_000, true)
+        .unwrap();
+    assert_eq!(items.len(), 2);
+    assert!(items.iter().all(|i| i.delivery_id == 0));
+    assert_eq!(client.queue_stats(q.object_id).unwrap().in_flight, 0);
+
+    // 3. Blocking LockAcquire wakes automatically when short TTL expires + Timeout when held longer
+    let lk = client
+        .create_or_open(&CreateOrOpenReq::named(
+            ObjectKind::Lock,
+            "edge",
+            "auto-exp",
+        ))
+        .unwrap();
+    let g1 = client
+        .lock_acquire(lk.object_id, "holder-short", LockMode::Exclusive, 80, 0)
+        .unwrap();
+    // Waiting 20ms < 80ms TTL -> Timeout!
+    let to_err = client
+        .lock_acquire(
+            lk.object_id,
+            "holder-impatient",
+            LockMode::Exclusive,
+            1_000,
+            20,
+        )
+        .unwrap_err();
+    assert_eq!(to_err.status_code(), StatusCode::Timeout);
+    // Waiting 500ms > 80ms TTL -> wakes up and acquires with fencing_token > g1!
+    let g2 = client
+        .lock_acquire(
+            lk.object_id,
+            "holder-patient",
+            LockMode::Exclusive,
+            1_000,
+            500,
+        )
+        .unwrap();
+    assert!(g2.fencing_token > g1.fencing_token);
+
+    // 4. Future error resolution with >64 KiB spilled error payload
+    let fut = client
+        .create_or_open(&CreateOrOpenReq::named(
+            ObjectKind::Future,
+            "edge",
+            "err-fut",
+        ))
+        .unwrap();
+    let big_err = vec![b'E'; 72 * 1024];
+    client
+        .future_resolve(fut.object_id, fut.write_token, true, 503, &big_err)
+        .unwrap();
+    let awaited = client
+        .future_await(fut.object_id, fut.read_token, 0)
+        .unwrap();
+    assert!(awaited.resolved);
+    assert!(awaited.is_error);
+    assert_eq!(awaited.error_code, 503);
+    assert_eq!(awaited.payload, big_err);
+
+    // 5. Cross-connection stream isolation: client 1 calling cancel_stream(1) MUST NOT cancel
+    // client 2's in-flight stream_id = 1!
+    let addr = handle.bound_addr().clone();
+    let ring_id = ring.object_id;
+    let waiter = thread::spawn(move || {
+        let mut c2 = DataClient::connect(&addr).unwrap();
+        c2.ring_fetch(ring_id, "waiter", 3, 10, 0, 5_000)
+    });
+    thread::sleep(Duration::from_millis(50));
+    assert!(!client.cancel_stream(1).unwrap());
+    // Now wake waiter via append -> receives item cleanly!
+    client
+        .ring_append_batch(ring_id, &["after-non-cancel"], false)
+        .unwrap();
+    let wait_res = waiter.join().unwrap().unwrap();
+    assert_eq!(wait_res.items.len(), 1);
+    assert_eq!(wait_res.items[0].payload, b"after-non-cancel");
+}
+
+// ===========================================================================
+// Critic Review Regression Tests (B1–B6, M1–M7, and Minor Findings)
+// ===========================================================================
+
+#[test]
+fn b1_pipelined_partial_next_frame_and_blocking_op_do_not_stall() {
+    use rvisor_infra_data::{BinReader, FrameHeader};
+
+    let (handle, mut client) = spawn_in_memory_server();
+    client
+        .set_timeouts(Some(Duration::from_secs(2)), Some(Duration::from_secs(2)))
+        .unwrap();
+
+    // Build complete Request 1 (Ping nonce=111) + Request 2 (Ping nonce=222).
+    let mut req1 = Vec::new();
+    req1.extend_from_slice(&FrameHeader::request(Opcode::Ping, 0, 10, 8).encode());
+    req1.extend_from_slice(&111u64.to_le_bytes());
+
+    let mut req2 = Vec::new();
+    req2.extend_from_slice(&FrameHeader::request(Opcode::Ping, 0, 11, 8).encode());
+    req2.extend_from_slice(&222u64.to_le_bytes());
+
+    // Send Request 1 + ONLY 5 partial bytes of Request 2 in one single write!
+    let mut combined = req1.clone();
+    combined.extend_from_slice(&req2[..5]);
+    client.write_raw_bytes(&combined).unwrap();
+
+    // Response 1 MUST arrive immediately without waiting for the rest of Request 2!
+    let t0 = Instant::now();
+    let (hdr1, body1) = client.recv_raw().expect("response 1 must not stall");
+    assert!(
+        t0.elapsed() < Duration::from_millis(500),
+        "response 1 stalled on partial next frame: {:?}",
+        t0.elapsed()
+    );
+    assert_eq!(hdr1.stream_id, 10);
+    let mut r1 = BinReader::new(&body1);
+    assert_eq!(r1.read_u64().unwrap(), 111);
+    let _ = r1.read_u64().unwrap();
+    r1.finish().unwrap();
+
+    // Now send remaining bytes of Request 2 -> Response 2 MUST arrive cleanly!
+    client.write_raw_bytes(&req2[5..]).unwrap();
+    let (hdr2, body2) = client.recv_raw().expect("response 2");
+    assert_eq!(hdr2.stream_id, 11);
+    let mut r2 = BinReader::new(&body2);
+    assert_eq!(r2.read_u64().unwrap(), 222);
+    let _ = r2.read_u64().unwrap();
+    r2.finish().unwrap();
+
+    // Also verify Request 1 (Ping) + complete blocking Request 2 (RingFetch wait_ms=5000) sent
+    // together flushes Response 1 BEFORE parking on RingFetch!
+    let ring = client
+        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Ring, "b1", "wait"))
+        .unwrap();
+    let mut fetch_body = BinWriter::new();
+    fetch_body.write_u64(ring.object_id);
+    fetch_body.write_str("r1");
+    fetch_body.write_u64(0);
+    fetch_body.write_u32(10);
+    fetch_body.write_u32(0);
+    fetch_body.write_u32(5_000);
+
+    let mut burst = Vec::new();
+    burst.extend_from_slice(&FrameHeader::request(Opcode::Ping, 0, 20, 8).encode());
+    burst.extend_from_slice(&333u64.to_le_bytes());
+    burst.extend_from_slice(
+        &FrameHeader::request(Opcode::RingFetch, 0, 21, fetch_body.len() as u32).encode(),
+    );
+    burst.extend_from_slice(fetch_body.as_slice());
+    client.write_raw_bytes(&burst).unwrap();
+
+    let t1 = Instant::now();
+    let (ping_hdr, ping_body) = client
+        .recv_raw()
+        .expect("ping before blocking fetch must arrive immediately");
+    assert!(
+        t1.elapsed() < Duration::from_millis(500),
+        "ping stalled behind blocking RingFetch: {:?}",
+        t1.elapsed()
+    );
+    assert_eq!(ping_hdr.stream_id, 20);
+    let mut pr = BinReader::new(&ping_body);
+    assert_eq!(pr.read_u64().unwrap(), 333);
+
+    // Unblock the parked RingFetch from a second connection.
+    let mut waker = DataClient::connect(handle.bound_addr()).unwrap();
+    waker
+        .ring_append_batch(ring.object_id, &[b"wake"], false)
+        .unwrap();
+    let (fetch_hdr, _) = client.recv_raw().expect("ring fetch woke");
+    assert_eq!(fetch_hdr.stream_id, 21);
+}
+
+#[test]
+fn b2_response_amplification_oom_and_frame_size_bounds() {
+    use rvisor_infra_data::MAX_SINGLE_ITEM_PAYLOAD_LEN;
+
+    let (_handle, mut client) = spawn_in_memory_server();
+
+    // 1. Repeated-key DictGet amplification: 1 MiB value requested 20 times (~300 B request ->
+    // >20 MiB response) MUST fail cleanly with InvalidFrame WITHOUT OOMing or dropping the socket!
+    let dict = client
+        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Dict, "b2", "amp"))
+        .unwrap();
+    let big_val = vec![0x5Au8; 1024 * 1024]; // 1 MiB
+    client
+        .dict_put(dict.object_id, &[(&b"k"[..], big_val.as_slice())], false)
+        .unwrap();
+    let repeated_keys: Vec<&[u8]> = vec![&b"k"[..]; 20];
+    let err = client
+        .dict_get(dict.object_id, &repeated_keys, false)
+        .unwrap_err();
+    assert_eq!(err.status_code(), StatusCode::InvalidFrame);
+
+    // Connection MUST stay framed and usable after the rejected amplification request!
+    assert_eq!(client.ping(9001).unwrap().0, 9001);
+
+    // 2. DictKeys frame-size truncation: store 90 keys of 200 KiB each (~18 MiB total > 16 MiB)
+    // and verify DictKeys paginates with done == false and valid next_cursor!
+    let kdict = client
+        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Dict, "b2", "keys-cap"))
+        .unwrap();
+    for i in 0..90u32 {
+        let mut key = vec![b'a'; 200 * 1024];
+        key[0..4].copy_from_slice(&i.to_be_bytes());
+        client
+            .dict_put(kdict.object_id, &[(key.as_slice(), &b"v"[..])], false)
+            .unwrap();
+    }
+    let p1 = client
+        .dict_keys(kdict.object_id, b"", 0, 200, false)
+        .unwrap();
+    assert!(
+        !p1.done,
+        "DictKeys should truncate page to fit MAX_DATA_FRAME_LEN"
+    );
+    assert_eq!(p1.total_len, 90);
+    assert!(p1.keys.len() < 90 && !p1.keys.is_empty());
+    assert_eq!(p1.next_cursor, p1.keys.len() as u64);
+
+    let p2 = client
+        .dict_keys(kdict.object_id, b"", p1.next_cursor, 200, false)
+        .unwrap();
+    assert!(p2.done);
+    assert_eq!(p1.keys.len() + p2.keys.len(), 90);
+
+    // 3. Single-item payload cap on RingAppend and QueuePut (> MAX_DATA_FRAME_LEN - 64 rejected!).
+    let ring = client
+        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Ring, "b2", "cap-ring"))
+        .unwrap();
+    let queue = client
+        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Queue, "b2", "cap-q"))
+        .unwrap();
+    let too_big = vec![0x77u8; MAX_SINGLE_ITEM_PAYLOAD_LEN + 1];
+    assert_eq!(
+        client
+            .ring_append_batch(ring.object_id, &[too_big.as_slice()], false)
+            .unwrap_err()
+            .status_code(),
+        StatusCode::InvalidArgument
+    );
+    assert_eq!(
+        client
+            .queue_put_batch(queue.object_id, &[too_big.as_slice()], false)
+            .unwrap_err()
+            .status_code(),
+        StatusCode::InvalidArgument
+    );
+    // Boundary item of exact MAX_SINGLE_ITEM_PAYLOAD_LEN is accepted AND fetchable!
+    let max_ok = vec![0x33u8; MAX_SINGLE_ITEM_PAYLOAD_LEN];
+    client
+        .ring_append_batch(ring.object_id, &[max_ok.as_slice()], false)
+        .unwrap();
+    let rf = client
+        .ring_fetch(ring.object_id, "r", 0, 1, MAX_DATA_FRAME_LEN, 0)
+        .unwrap();
+    assert_eq!(rf.items.len(), 1);
+    assert_eq!(rf.items[0].payload.len(), MAX_SINGLE_ITEM_PAYLOAD_LEN);
+
+    client
+        .queue_put_batch(queue.object_id, &[max_ok.as_slice()], false)
+        .unwrap();
+    let qg = client
+        .queue_get(queue.object_id, "c", 1, 0, 5_000, true)
+        .unwrap();
+    assert_eq!(qg.len(), 1);
+    assert_eq!(qg[0].payload.len(), MAX_SINGLE_ITEM_PAYLOAD_LEN);
+}
+
+#[test]
+fn b3_wal_concurrent_compaction_term_durability_and_corrupt_tail_guard() {
+    use rvisor_protocol::LeaderTerm;
+
+    // 1. Concurrent append() + compact_up_to() MUST NOT lose a single entry to an unlinked WAL!
+    let tmp = TempDirGuard::new("b3-wal-compact");
+    let wal_dir = tmp.path().join("wal");
+    let log =
+        Arc::new(LocalWalDataLog::open(&wal_dir, DurabilityMode::WalFdatasyncGroupCommit).unwrap());
+
+    let writers: Vec<_> = (0..4usize)
+        .map(|tid| {
+            let l = Arc::clone(&log);
+            thread::spawn(move || {
+                let mut my_indices = Vec::new();
+                for i in 0..40u32 {
+                    let payload = format!("t{tid}-m{i}").into_bytes();
+                    let idx = l.append(&payload).expect("concurrent append");
+                    my_indices.push((idx, payload));
+                }
+                my_indices
+            })
+        })
+        .collect();
+
+    // Concurrently compact while writers are appending!
+    let mut max_compacted = 0u64;
+    for _ in 0..20 {
+        let last = log.last_index();
+        if last > max_compacted + 5 {
+            let target = last - 5;
+            log.compact_up_to(target).expect("concurrent compact_up_to");
+            max_compacted = target;
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+
+    let mut all_written: HashMap<u64, Vec<u8>> = HashMap::new();
+    for w in writers {
+        for (idx, payload) in w.join().unwrap() {
+            all_written.insert(idx, payload);
+        }
+    }
+    assert_eq!(all_written.len(), 160);
+    let final_last = log.last_index();
+    assert_eq!(final_last, 160);
+    drop(log);
+
+    // Reopen fresh WAL from disk and assert EVERY uncompacted entry survived intact!
+    let reopened =
+        LocalWalDataLog::open(&wal_dir, DurabilityMode::WalFdatasyncGroupCommit).unwrap();
+    assert_eq!(reopened.last_index(), final_last);
+    let recovered = reopened.replay_from(1).unwrap();
+    let expected_remaining = (final_last - max_compacted) as usize;
+    assert_eq!(recovered.len(), expected_remaining);
+    for entry in recovered {
+        assert_eq!(all_written.get(&entry.index), Some(&entry.payload));
+    }
+
+    // 2. advance_leader_term durability WITHOUT calling flush()!
+    let tmp_term = TempDirGuard::new("b3-term");
+    let log_t =
+        LocalWalDataLog::open(tmp_term.path(), DurabilityMode::WalFdatasyncGroupCommit).unwrap();
+    assert_eq!(
+        log_t.advance_leader_term(LeaderTerm(42)).unwrap(),
+        LeaderTerm(42)
+    );
+    // Open a second handle immediately WITHOUT dropping/flushing `log_t` first!
+    let log_t2 =
+        LocalWalDataLog::open(tmp_term.path(), DurabilityMode::WalFdatasyncGroupCommit).unwrap();
+    assert_eq!(log_t2.leader_term(), LeaderTerm(42));
+    drop(log_t2);
+    drop(log_t);
+
+    // 3. Corrupt-tail oversized payload_len (claims 15 MiB when file is tiny) MUST NOT OOM and
+    // MUST recover all prior valid records!
+    let tmp_corrupt = TempDirGuard::new("b3-corrupt-tail");
+    {
+        let l = LocalWalDataLog::open(tmp_corrupt.path(), DurabilityMode::WalFdatasyncGroupCommit)
+            .unwrap();
+        l.append(b"good-1").unwrap();
+        l.append(b"good-2").unwrap();
+    }
+    let wal_file = tmp_corrupt.path().join("data.wal");
+    {
+        let mut f = OpenOptions::new().append(true).open(&wal_file).unwrap();
+        let mut bad_hdr = [0u8; 25];
+        bad_hdr[0] = 1; // REC_KIND_ENTRY
+        bad_hdr[1..9].copy_from_slice(&3u64.to_le_bytes());
+        bad_hdr[9..17].copy_from_slice(&1u64.to_le_bytes());
+        // Huge payload_len (15 MiB) with only 4 trailing bytes!
+        bad_hdr[17..21].copy_from_slice(&(15u32 * 1024 * 1024).to_le_bytes());
+        bad_hdr[21..25].copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+        f.write_all(&bad_hdr).unwrap();
+        f.write_all(&[1, 2, 3, 4]).unwrap();
+        f.sync_all().unwrap();
+    }
+    let recovered_log =
+        LocalWalDataLog::open(tmp_corrupt.path(), DurabilityMode::WalFdatasyncGroupCommit).unwrap();
+    let entries = recovered_log.replay_from(1).unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].payload, b"good-1");
+    assert_eq!(entries[1].payload, b"good-2");
+}
+
+#[test]
+fn b4_wal_before_mutate_catalog_rollback_and_queue_first_seq_replay() {
+    use rvisor_infra_data::DataLogEntry;
+    use rvisor_protocol::LeaderTerm;
+    use std::sync::atomic::AtomicBool;
+
+    struct ToggleFailLog {
+        inner: LocalWalDataLog,
+        fail_writes: AtomicBool,
+    }
+
+    impl DataLog for ToggleFailLog {
+        fn append(&self, payload: &[u8]) -> Result<u64, DataError> {
+            if self.fail_writes.load(Ordering::SeqCst) {
+                return Err(DataError::Io("injected WAL failure".into()));
+            }
+            self.inner.append(payload)
+        }
+        fn append_enqueue(&self, payload: &[u8]) -> Result<(u64, u64), DataError> {
+            if self.fail_writes.load(Ordering::SeqCst) {
+                return Err(DataError::Io("injected WAL failure".into()));
+            }
+            self.inner.append_enqueue(payload)
+        }
+        fn wait_synced(&self, tok: u64) -> Result<(), DataError> {
+            self.inner.wait_synced(tok)
+        }
+        fn append_batch(&self, payloads: &[Vec<u8>]) -> Result<Vec<u64>, DataError> {
+            if self.fail_writes.load(Ordering::SeqCst) {
+                return Err(DataError::Io("injected WAL failure".into()));
+            }
+            self.inner.append_batch(payloads)
+        }
+        fn append_replicated(
+            &self,
+            index: u64,
+            term: LeaderTerm,
+            payload: &[u8],
+        ) -> Result<u64, DataError> {
+            if self.fail_writes.load(Ordering::SeqCst) {
+                return Err(DataError::Io("injected WAL failure".into()));
+            }
+            self.inner.append_replicated(index, term, payload)
+        }
+        fn replay_from(&self, from_index: u64) -> Result<Vec<DataLogEntry>, DataError> {
+            self.inner.replay_from(from_index)
+        }
+        fn leader_term(&self) -> LeaderTerm {
+            self.inner.leader_term()
+        }
+        fn advance_leader_term(&self, term: LeaderTerm) -> Result<LeaderTerm, DataError> {
+            self.inner.advance_leader_term(term)
+        }
+        fn last_index(&self) -> u64 {
+            self.inner.last_index()
+        }
+        fn compact_up_to(&self, up_to_index: u64) -> Result<(), DataError> {
+            self.inner.compact_up_to(up_to_index)
+        }
+        fn flush(&self) -> Result<(), DataError> {
+            self.inner.flush()
+        }
+    }
+
+    let log = Arc::new(ToggleFailLog {
+        inner: LocalWalDataLog::in_memory(),
+        fail_writes: AtomicBool::new(false),
+    });
+    let svc = Arc::new(
+        DataService::open(
+            DataServiceConfig::default(),
+            log.clone(),
+            Arc::new(MemoryStore::new()),
+            Arc::new(SystemClock::new()),
+        )
+        .unwrap(),
+    );
+    let srv = DataServer::bind(ListenEndpoint::Tcp("127.0.0.1:0".into()), Arc::clone(&svc))
+        .unwrap()
+        .spawn();
+    let mut c = DataClient::connect(srv.bound_addr()).unwrap();
+
+    // Create objects while WAL is healthy.
+    let fut = c
+        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Future, "b4", "fut"))
+        .unwrap();
+    let lk = c
+        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Lock, "b4", "lk"))
+        .unwrap();
+    let dict = c
+        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Dict, "b4", "d"))
+        .unwrap();
+    c.dict_put(dict.object_id, &[("k", "v0")], true).unwrap();
+    let cnt = c
+        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Counter, "b4", "c"))
+        .unwrap();
+    let mut q_req = CreateOrOpenReq::named(ObjectKind::Queue, "b4", "q");
+    q_req.obj_flags = OBJ_FLAG_SINGLE_READER;
+    let q = c.create_or_open(&q_req).unwrap();
+    c.queue_put_batch(q.object_id, &[b"msg0"], true).unwrap();
+
+    // Start a parked FutureAwait waiter on another thread.
+    let addr = srv.bound_addr().clone();
+    let fid = fut.object_id;
+    let rtok = fut.read_token;
+    let waiter = thread::spawn(move || {
+        let mut c2 = DataClient::connect(&addr).unwrap();
+        c2.future_await(fid, rtok, 250).unwrap()
+    });
+    thread::sleep(Duration::from_millis(30));
+
+    // Inject WAL failure!
+    log.fail_writes.store(true, Ordering::SeqCst);
+
+    // 1. Catalog rollback on CreateOrOpen failure.
+    assert!(
+        c.create_or_open(&CreateOrOpenReq::named(
+            ObjectKind::Dict,
+            "b4",
+            "rolled-back"
+        ))
+        .is_err()
+    );
+    assert!(
+        c.list_objects("b4", None)
+            .unwrap()
+            .iter()
+            .all(|o| o.name != "rolled-back"),
+        "failed CreateOrOpen MUST roll back catalog insertion"
+    );
+
+    // 2. FutureResolve MUST fail WITHOUT waking waiter or resolving future!
+    assert!(
+        c.future_resolve(fut.object_id, fut.write_token, false, 0, b"nope")
+            .is_err()
+    );
+    let waiter_res = waiter.join().unwrap();
+    assert!(
+        !waiter_res.resolved,
+        "FutureAwait waiter MUST NOT be woken when WAL commit fails"
+    );
+
+    // 3. LockAcquire MUST fail WITHOUT mutating grants or burning fencing_token!
+    assert!(
+        c.lock_acquire(lk.object_id, "h1", LockMode::Exclusive, 5_000, 0)
+            .is_err()
+    );
+
+    // 4. QueueGet durable auto-ack MUST fail WITHOUT popping msg0!
+    assert!(
+        c.queue_get_with_durability(q.object_id, "r", 1, 0, 0, true, true)
+            .is_err()
+    );
+    assert_eq!(c.queue_stats(q.object_id).unwrap().queued, 1);
+
+    // 5. DictCas, DictTx, DictClear, CounterAdd/Set/Cas MUST NOT mutate when WAL fails!
+    assert!(
+        c.dict_cas(dict.object_id, b"k", Some(b"v0"), Some(b"v1"), true)
+            .is_err()
+    );
+    assert!(c.dict_clear(dict.object_id, true).is_err());
+    assert_eq!(
+        c.dict_get(dict.object_id, &["k"], false).unwrap()[0]
+            .as_ref()
+            .unwrap()
+            .value,
+        b"v0"
+    );
+    assert!(c.counter_add(cnt.object_id, 5, true).is_err());
+    assert!(c.counter_set(cnt.object_id, 9, true).is_err());
+    assert!(c.counter_cas(cnt.object_id, 0, 7, true).is_err());
+    assert_eq!(c.counter_get(cnt.object_id, false).unwrap(), 0);
+
+    // Re-enable WAL -> ALL operations now succeed cleanly from unmutated state!
+    log.fail_writes.store(false, Ordering::SeqCst);
+    let g1 = c
+        .lock_acquire(lk.object_id, "h1", LockMode::Exclusive, 5_000, 0)
+        .unwrap();
+    assert_eq!(
+        g1.fencing_token, 1,
+        "failed WAL commit must not advance fencing_token"
+    );
+    // Also verify LockRenew, LockRelease, FutureSubscribe, FutureAckNotification, and QueueAck
+    // do NOT mutate state when WAL commit fails!
+    let mut mq_req = CreateOrOpenReq::named(ObjectKind::Queue, "b4", "mq");
+    mq_req.durable_default = true;
+    let mq = c.create_or_open(&mq_req).unwrap();
+    c.queue_put_batch(mq.object_id, &[b"m1"], true).unwrap();
+    let del_m1 = c.queue_get(mq.object_id, "w", 1, 0, 5_000, false).unwrap();
+
+    log.fail_writes.store(true, Ordering::SeqCst);
+    assert!(
+        c.lock_renew(lk.object_id, "h1", g1.fencing_token, 60_000)
+            .is_err()
+    );
+    assert_eq!(
+        c.lock_check(lk.object_id, "h1", g1.fencing_token)
+            .unwrap()
+            .expires_at_ms,
+        g1.expires_at_ms,
+        "failed WAL LockRenew must not extend expires_at_ms"
+    );
+    assert!(
+        c.lock_release(lk.object_id, "h1", g1.fencing_token)
+            .is_err()
+    );
+    assert!(
+        c.lock_check(lk.object_id, "h1", g1.fencing_token).is_ok(),
+        "failed WAL LockRelease must not release the lock"
+    );
+    assert!(
+        c.future_subscribe(fut.object_id, fut.read_token, "sub-fail", 0)
+            .is_err()
+    );
+    assert!(
+        c.queue_ack(mq.object_id, &[del_m1[0].delivery_id], true)
+            .is_err()
+    );
+    assert_eq!(
+        c.queue_stats(mq.object_id).unwrap().in_flight,
+        1,
+        "failed WAL QueueAck must leave item in-flight"
+    );
+
+    log.fail_writes.store(false, Ordering::SeqCst);
+    c.future_resolve(fut.object_id, fut.write_token, false, 0, b"ok-now")
+        .unwrap();
+    let sub_ok = c
+        .future_subscribe(fut.object_id, fut.read_token, "sub-fail", 0)
+        .unwrap();
+    assert!(sub_ok.delivered);
+    // Inject WAL failure on FutureAckNotification -> must still redeliver afterward!
+    log.fail_writes.store(true, Ordering::SeqCst);
+    assert!(
+        c.future_ack_notification(fut.object_id, sub_ok.delivery_id)
+            .is_err()
+    );
+    log.fail_writes.store(false, Ordering::SeqCst);
+    let sub_redel = c
+        .future_subscribe(fut.object_id, fut.read_token, "sub-fail", 0)
+        .unwrap();
+    assert!(
+        sub_redel.delivered,
+        "failed WAL FutureAckNotification must not mark subscriber acked"
+    );
+    assert!(
+        c.future_ack_notification(fut.object_id, sub_ok.delivery_id)
+            .unwrap()
+    );
+    assert_eq!(
+        c.queue_ack(mq.object_id, &[del_m1[0].delivery_id], true)
+            .unwrap(),
+        1
+    );
+
+    let got_q = c
+        .queue_get_with_durability(q.object_id, "r", 1, 0, 0, true, true)
+        .unwrap();
+    assert_eq!(got_q.len(), 1);
+    assert_eq!(got_q[0].payload, b"msg0");
+
+    // 6. Mixed non-durable + durable QueuePut followed by durable QueueAck + restart:
+    // WAL_CMD_QUEUE_PUT records explicit `first_seq` so WAL_CMD_QUEUE_ACK_SEQS aligns across restart!
+    let tmp = TempDirGuard::new("b4-queue-seq");
+    {
+        let wlog = Arc::new(
+            LocalWalDataLog::open(tmp.path(), DurabilityMode::WalFdatasyncGroupCommit).unwrap(),
+        );
+        let s = Arc::new(
+            DataService::open(
+                DataServiceConfig::default(),
+                wlog,
+                Arc::new(MemoryStore::new()),
+                Arc::new(SystemClock::new()),
+            )
+            .unwrap(),
+        );
+        let h = DataServer::bind(ListenEndpoint::Tcp("127.0.0.1:0".into()), s)
+            .unwrap()
+            .spawn();
+        let mut qc = DataClient::connect(h.bound_addr()).unwrap();
+        let q2 = qc
+            .create_or_open(&CreateOrOpenReq::named(ObjectKind::Queue, "b4", "mixed-q"))
+            .unwrap();
+        // Non-durable put gets seq 0; durable put gets seq 1 & 2!
+        qc.queue_put_batch(q2.object_id, &[b"ephemeral-0"], false)
+            .unwrap();
+        let dur_put = qc
+            .queue_put_batch(q2.object_id, &[b"durable-1", b"durable-2"], true)
+            .unwrap();
+        assert_eq!(dur_put.first_seq, 1);
+        // Consume ephemeral-0 (seq 0) and durable-1 (seq 1), durably acking durable-1!
+        let del = qc.queue_get(q2.object_id, "w", 2, 0, 5_000, false).unwrap();
+        assert_eq!(del[1].seq, 1);
+        qc.queue_ack(q2.object_id, &[del[1].delivery_id], true)
+            .unwrap();
+    }
+    // Restart from WAL -> durable-1 MUST stay acked, ONLY durable-2 remains!
+    {
+        let wlog2 = Arc::new(
+            LocalWalDataLog::open(tmp.path(), DurabilityMode::WalFdatasyncGroupCommit).unwrap(),
+        );
+        let s2 = Arc::new(
+            DataService::open(
+                DataServiceConfig::default(),
+                wlog2,
+                Arc::new(MemoryStore::new()),
+                Arc::new(SystemClock::new()),
+            )
+            .unwrap(),
+        );
+        let h2 = DataServer::bind(ListenEndpoint::Tcp("127.0.0.1:0".into()), s2)
+            .unwrap()
+            .spawn();
+        let mut qc2 = DataClient::connect(h2.bound_addr()).unwrap();
+        let q2 = qc2
+            .create_or_open(&CreateOrOpenReq::named(ObjectKind::Queue, "b4", "mixed-q"))
+            .unwrap();
+        let rem = qc2
+            .queue_get(q2.object_id, "w", 10, 0, 5_000, false)
+            .unwrap();
+        assert_eq!(rem.len(), 1);
+        assert_eq!(rem[0].seq, 2);
+        assert_eq!(rem[0].payload, b"durable-2");
+    }
+}
+
+#[test]
+fn b5_chunked_replicate_log_batch_catchup_over_20mib_and_contiguous_validation() {
+    use rvisor_infra_data::ReplicateLogEntry;
+
+    // 1. Validate contiguous entry index enforcement on ReplicateLogBatch!
+    let (_h, mut cli) = spawn_in_memory_server();
+    // Non-contiguous start (entries[0].index != prev_log_index + 1)
+    let bad_start = cli
+        .replicate_log_batch(
+            1,
+            0,
+            0,
+            &[ReplicateLogEntry {
+                index: 2,
+                term: 1,
+                payload: vec![1, 2, 3],
+            }],
+        )
+        .unwrap_err();
+    assert_eq!(bad_start.status_code(), StatusCode::InvalidArgument);
+    // Gap inside batch (indices 1, 3)
+    let bad_gap = cli
+        .replicate_log_batch(
+            1,
+            0,
+            0,
+            &[
+                ReplicateLogEntry {
+                    index: 1,
+                    term: 1,
+                    payload: vec![1],
+                },
+                ReplicateLogEntry {
+                    index: 3,
+                    term: 1,
+                    payload: vec![2],
+                },
+            ],
+        )
+        .unwrap_err();
+    assert_eq!(bad_gap.status_code(), StatusCode::InvalidArgument);
+
+    // 2. Lagging follower catching up >20 MiB of WAL entries via chunked ReplicateLogBatch frames!
+    let tmp = TempDirGuard::new("b5-20mib-catchup");
+    let f1_sock = tmp.path().join("f1.sock");
+    let f2_sock = tmp.path().join("f2.sock");
+    let f1_addr_str = format!("unix://{}", f1_sock.display());
+    let f2_addr_str = format!("unix://{}", f2_sock.display());
+
+    // Start follower 1 right away so leader has 2/3 quorum while follower 2 is OFFLINE!
+    let f1_svc = Arc::new(
+        DataService::open(
+            DataServiceConfig::default(),
+            Arc::new(LocalWalDataLog::in_memory()),
+            Arc::new(MemoryStore::new()),
+            Arc::new(SystemClock::new()),
+        )
+        .unwrap(),
+    );
+    let _f1 = DataServer::bind(ListenEndpoint::Unix(f1_sock), f1_svc)
+        .unwrap()
+        .spawn();
+
+    let leader_svc = Arc::new(
+        DataService::open(
+            DataServiceConfig {
+                peers: vec![f1_addr_str, f2_addr_str],
+                quorum_timeout: Duration::from_secs(5),
+                ..DataServiceConfig::default()
+            },
+            Arc::new(LocalWalDataLog::in_memory()),
+            Arc::new(MemoryStore::new()),
+            Arc::new(SystemClock::new()),
+        )
+        .unwrap(),
+    );
+    let leader = DataServer::bind(ListenEndpoint::Tcp("127.0.0.1:0".into()), leader_svc)
+        .unwrap()
+        .spawn();
+
+    let mut lc = DataClient::connect(leader.bound_addr()).unwrap();
+    let d = lc
+        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Dict, "b5", "big"))
+        .unwrap();
+
+    // Write 24 x 1 MiB = 24 MiB (> MAX_DATA_FRAME_LEN = 16 MiB!) while follower 2 is offline!
+    for i in 0..24u8 {
+        let key = format!("chunk-{i:02}");
+        let val = vec![i.wrapping_add(1); 1024 * 1024];
+        lc.dict_put(d.object_id, &[(key.as_bytes(), val.as_slice())], true)
+            .expect("quorum put with f1 alive");
+    }
+
+    // Now bring follower 2 online — it MUST catch up all 24 MiB across multiple chunked frames!
+    let f2_svc = Arc::new(
+        DataService::open(
+            DataServiceConfig::default(),
+            Arc::new(LocalWalDataLog::in_memory()),
+            Arc::new(MemoryStore::new()),
+            Arc::new(SystemClock::new()),
+        )
+        .unwrap(),
+    );
+    let _f2 = DataServer::bind(ListenEndpoint::Unix(f2_sock.clone()), Arc::clone(&f2_svc))
+        .unwrap()
+        .spawn();
+
+    let mut f2c = DataClient::connect_unix(&f2_sock).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Ok(objs) = f2c.list_objects("b5", Some(ObjectKind::Dict))
+            && let Some(obj) = objs.first()
+            && f2c.dict_len(obj.object_id, false).unwrap_or(0) == 24
+        {
+            let got = f2c
+                .dict_get(obj.object_id, &["chunk-00", "chunk-23"], false)
+                .unwrap();
+            assert_eq!(got[0].as_ref().unwrap().value.len(), 1024 * 1024);
+            assert_eq!(got[0].as_ref().unwrap().value[0], 1);
+            assert_eq!(got[1].as_ref().unwrap().value.len(), 1024 * 1024);
+            assert_eq!(got[1].as_ref().unwrap().value[0], 24);
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "lagging follower 2 failed to catch up >20 MiB WAL via chunked ReplicateLogBatch"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn b6_crdt_dirty_gen_preserves_concurrent_writes_during_sync() {
+    use rvisor_infra_data::BlobSpiller;
+    use rvisor_infra_data::StoredValue;
+    use rvisor_infra_data::counter::CounterObject;
+    use rvisor_infra_data::dict::DictObject;
+
+    let spiller = BlobSpiller::new(Arc::new(MemoryStore::new()), 64 * 1024);
+
+    // 1. DictObject dirty_gen tracking
+    let dict = DictObject::new(Consistency::Regional, 1);
+    dict.put_batch(
+        vec![(b"k1".to_vec(), StoredValue::Inline(b"v1".to_vec()))],
+        100,
+    );
+    let (snap_gen, deltas1) = dict.export_dirty_deltas_with_gen(&spiller).unwrap();
+    assert_eq!(deltas1.len(), 1);
+
+    // Concurrent local writes land BEFORE the network RPC finishes!
+    dict.put_batch(
+        vec![
+            (b"k1".to_vec(), StoredValue::Inline(b"v2".to_vec())),
+            (b"k2".to_vec(), StoredValue::Inline(b"v3".to_vec())),
+        ],
+        200,
+    );
+
+    // RPC finishes -> clear ONLY up to snap_gen!
+    dict.clear_dirty_up_to(snap_gen);
+    assert!(
+        dict.has_dirty_deltas(),
+        "concurrent Dict writes must remain dirty after clear_dirty_up_to(snap_gen)"
+    );
+    let (snap_gen2, deltas2) = dict.export_dirty_deltas_with_gen(&spiller).unwrap();
+    assert_eq!(deltas2.len(), 2);
+    dict.clear_dirty_up_to(snap_gen2);
+    assert!(!dict.has_dirty_deltas());
+
+    // 2. CounterObject dirty_gen tracking
+    let cnt = CounterObject::new(Consistency::Regional, 1, None, None).unwrap();
+    cnt.add(10).unwrap();
+    let (c_gen1, slots1) = cnt.export_delta_with_gen();
+    assert_eq!(slots1[0].pos, 10);
+
+    // Concurrent increment during RPC!
+    cnt.add(5).unwrap();
+    cnt.clear_dirty_up_to(c_gen1);
+    assert!(
+        cnt.is_dirty(),
+        "concurrent Counter update must remain dirty after clear_dirty_up_to(c_gen1)"
+    );
+    let (c_gen2, slots2) = cnt.export_delta_with_gen();
+    assert_eq!(slots2[0].pos, 15);
+    cnt.clear_dirty_up_to(c_gen2);
+    assert!(!cnt.is_dirty());
+}
+
+#[test]
+fn m1_inflight_streams_scoped_by_conn_id() {
+    let svc = Arc::new(DataService::in_memory());
+    let srv = DataServer::bind(ListenEndpoint::Tcp("127.0.0.1:0".into()), Arc::clone(&svc))
+        .unwrap()
+        .spawn();
+    let mut setup = DataClient::connect(srv.bound_addr()).unwrap();
+    let ring = setup
+        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Ring, "m1", "r"))
+        .unwrap();
+
+    // Two clients BOTH park on stream_id = 1; a third client calling cancel_stream(1) MUST NOT
+    // cancel or clobber either one!
+    let addr = srv.bound_addr().clone();
+    let oid = ring.object_id;
+    let w1 = {
+        let a = addr.clone();
+        thread::spawn(move || {
+            let mut c = DataClient::connect(&a).unwrap();
+            c.ring_fetch(oid, "r1", 0, 10, 0, 5_000)
+        })
+    };
+    let w2 = {
+        let a = addr.clone();
+        thread::spawn(move || {
+            let mut c = DataClient::connect(&a).unwrap();
+            c.ring_fetch(oid, "r2", 0, 10, 0, 5_000)
+        })
+    };
+    thread::sleep(Duration::from_millis(60));
+    assert!(!setup.cancel_stream(1).unwrap());
+    setup.ring_append_batch(oid, &[b"hello"], false).unwrap();
+    assert_eq!(w1.join().unwrap().unwrap().items[0].payload, b"hello");
+    assert_eq!(w2.join().unwrap().unwrap().items[0].payload, b"hello");
+
+    // Same conn_id cancellation cancels ONLY that (conn_id, stream_id) and leaves other conn_id
+    // untouched!
+    let mut req = BinWriter::new();
+    req.write_u64(oid);
+    req.write_str("r3");
+    req.write_u64(1);
+    req.write_u32(10);
+    req.write_u32(0);
+    req.write_u32(5_000);
+    let req_bytes = req.into_vec();
+
+    let svc_a = Arc::clone(&svc);
+    let p_a = req_bytes.clone();
+    let t_a = thread::spawn(move || {
+        let mut out = BinWriter::new();
+        svc_a
+            .dispatch_frame_for_conn(100, Opcode::RingFetch, 0, 1, p_a, &mut out)
+            .0
+    });
+    let svc_b = Arc::clone(&svc);
+    let p_b = req_bytes;
+    let t_b = thread::spawn(move || {
+        let mut out = BinWriter::new();
+        svc_b
+            .dispatch_frame_for_conn(200, Opcode::RingFetch, 0, 1, p_b, &mut out)
+            .0
+    });
+    thread::sleep(Duration::from_millis(60));
+    assert!(svc.cancel_stream_for_conn(100, 1));
+    assert_eq!(
+        t_a.join().unwrap().unwrap_err().status_code(),
+        StatusCode::Cancelled
+    );
+    // conn 200 MUST still be alive until woken by append!
+    setup.ring_append_batch(oid, &[b"for-200"], false).unwrap();
+    assert!(t_b.join().unwrap().is_ok());
+}
+
+#[test]
+fn m2_remote_region_pool_no_non_idempotent_retry_and_concurrent_pooling() {
+    use rvisor_infra_data::proto::{FrameHeader, read_raw_frame, write_frame};
+    use rvisor_infra_data::replication::{RemoteRegionPool, read_timeout_for_request};
+    use std::net::TcpListener;
+    use std::sync::atomic::AtomicUsize;
+
+    // 1. Non-idempotent CounterAdd MUST NEVER be retried after request bytes are written!
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mock_addr = listener.local_addr().unwrap().to_string();
+    let received_non_idemp = Arc::new(AtomicUsize::new(0));
+    let recv_c = Arc::clone(&received_non_idemp);
+    let mock_thread = thread::spawn(move || {
+        // Expect 1 connection for CounterAdd (drops without reply), then 2 connections for
+        // idempotent CounterGet (drops first, replies on second).
+        if let Ok((mut s, _)) = listener.accept() {
+            let mut buf = Vec::new();
+            let _ = read_raw_frame(&mut s, &mut buf);
+            recv_c.fetch_add(1, Ordering::SeqCst);
+            drop(s);
+        }
+        // Connection 2: idempotent CounterGet attempt 1 -> drop without reply
+        if let Ok((mut s, _)) = listener.accept() {
+            let mut buf = Vec::new();
+            let _ = read_raw_frame(&mut s, &mut buf);
+            drop(s);
+        }
+        // Connection 3: idempotent CounterGet attempt 2 -> reply 77i64!
+        if let Ok((mut s, _)) = listener.accept() {
+            let mut buf = Vec::new();
+            if let Ok(Some(raw)) = read_raw_frame(&mut s, &mut buf) {
+                let payload = 77i64.to_le_bytes();
+                let resp =
+                    FrameHeader::response(Opcode::CounterGet, StatusCode::Ok, raw.stream_id, 8);
+                let _ = write_frame(&mut s, &resp, &payload);
+            }
+        }
+    });
+
+    let mut map = HashMap::new();
+    map.insert("mock".to_owned(), mock_addr);
+    let pool = RemoteRegionPool::new(map);
+
+    let mut add_w = BinWriter::new();
+    add_w.write_u64(1);
+    add_w.write_i64(5);
+    let err = pool
+        .forward_raw("mock", Opcode::CounterAdd, 0, add_w.as_slice())
+        .unwrap_err();
+    assert!(matches!(err, DataError::Io(_)));
+    assert_eq!(
+        received_non_idemp.load(Ordering::SeqCst),
+        1,
+        "non-idempotent CounterAdd MUST NOT be retried after write"
+    );
+
+    let mut get_w = BinWriter::new();
+    get_w.write_u64(1);
+    let (_hdr, resp) = pool
+        .forward_raw("mock", Opcode::CounterGet, 0, get_w.as_slice())
+        .expect("idempotent CounterGet should succeed on retry");
+    assert_eq!(i64::from_le_bytes(resp.try_into().unwrap()), 77);
+    mock_thread.join().unwrap();
+
+    // 2. Per-call read timeout derived from wait_ms = max(5s, wait_ms + 5s)
+    let mut fa = BinWriter::new();
+    fa.write_u64(1);
+    fa.write_u128(2);
+    fa.write_u32(8_000);
+    assert_eq!(
+        read_timeout_for_request(Opcode::FutureAwait, fa.as_slice()),
+        Duration::from_secs(13)
+    );
+
+    // 3. Pooled concurrent forwarding: a long-poll Global FutureAwait does NOT head-of-line block
+    // concurrent forwarded Global DictPut/DictGet!
+    let tmp = TempDirGuard::new("m2-pool");
+    let home_sock = tmp.path().join("home.sock");
+    let edge_sock = tmp.path().join("edge.sock");
+    let home_addr = format!("unix://{}", home_sock.display());
+
+    let home_svc = Arc::new(
+        DataService::open(
+            DataServiceConfig {
+                region_name: "home".into(),
+                region_id: 1,
+                ..DataServiceConfig::default()
+            },
+            Arc::new(LocalWalDataLog::in_memory()),
+            Arc::new(MemoryStore::new()),
+            Arc::new(SystemClock::new()),
+        )
+        .unwrap(),
+    );
+    let _home = DataServer::bind(ListenEndpoint::Unix(home_sock), home_svc)
+        .unwrap()
+        .spawn();
+
+    let mut remotes = HashMap::new();
+    remotes.insert("home".into(), home_addr);
+    let edge_svc = Arc::new(
+        DataService::open(
+            DataServiceConfig {
+                region_name: "edge".into(),
+                region_id: 2,
+                remote_regions: remotes,
+                ..DataServiceConfig::default()
+            },
+            Arc::new(LocalWalDataLog::in_memory()),
+            Arc::new(MemoryStore::new()),
+            Arc::new(SystemClock::new()),
+        )
+        .unwrap(),
+    );
+    let edge = DataServer::bind(ListenEndpoint::Unix(edge_sock.clone()), edge_svc)
+        .unwrap()
+        .spawn();
+
+    let mut ce = DataClient::connect(edge.bound_addr()).unwrap();
+    let mut freq = CreateOrOpenReq::named(ObjectKind::Future, "m2", "gf");
+    freq.consistency = Consistency::Global;
+    freq.home_region = "home".into();
+    let gf = ce.create_or_open(&freq).unwrap();
+
+    let mut dreq = CreateOrOpenReq::named(ObjectKind::Dict, "m2", "gd");
+    dreq.consistency = Consistency::Global;
+    dreq.home_region = "home".into();
+    let gd = ce.create_or_open(&dreq).unwrap();
+
+    let edge_sock_clone = edge_sock.clone();
+    let gf_id = gf.object_id;
+    let gf_rt = gf.read_token;
+    let long_poll = thread::spawn(move || {
+        let mut c2 = DataClient::connect_unix(&edge_sock_clone).unwrap();
+        c2.future_await(gf_id, gf_rt, 3_000).unwrap()
+    });
+    thread::sleep(Duration::from_millis(50));
+
+    // While FutureAwait is parked on forwarded connection #1, DictPut MUST finish immediately on
+    // pooled connection #2 without head-of-line blocking!
+    let t0 = Instant::now();
+    ce.dict_put(gd.object_id, &[("fast", "yes")], false)
+        .unwrap();
+    assert!(
+        t0.elapsed() < Duration::from_millis(400),
+        "forwarded DictPut was head-of-line blocked by FutureAwait: {:?}",
+        t0.elapsed()
+    );
+    ce.future_resolve(gf.object_id, gf.write_token, false, 0, b"done")
+        .unwrap();
+    let awaited = long_poll.join().unwrap();
+    assert!(awaited.resolved);
+    assert_eq!(awaited.payload, b"done");
+}
+
+#[test]
+fn m3_server_bounds_max_connections() {
+    let svc = Arc::new(DataService::in_memory());
+    let srv = DataServer::bind(ListenEndpoint::Tcp("127.0.0.1:0".into()), svc)
+        .unwrap()
+        .with_max_connections(2)
+        .spawn();
+
+    let mut c1 = DataClient::connect(srv.bound_addr()).unwrap();
+    let mut c2 = DataClient::connect(srv.bound_addr()).unwrap();
+    assert_eq!(c1.ping(1).unwrap().0, 1);
+    assert_eq!(c2.ping(2).unwrap().0, 2);
+
+    // 3rd concurrent client MUST be shed cleanly while c1 & c2 remain healthy!
+    let mut c3 = DataClient::connect(srv.bound_addr()).unwrap();
+    c3.set_timeouts(
+        Some(Duration::from_millis(500)),
+        Some(Duration::from_millis(500)),
+    )
+    .unwrap();
+    assert!(
+        c3.ping(3).is_err(),
+        "3rd connection should be shed when max_connections=2"
+    );
+    assert_eq!(c1.ping(10).unwrap().0, 10);
+    assert_eq!(c2.ping(20).unwrap().0, 20);
+
+    // Dropping c2 frees a slot so a new client can connect and ping!
+    drop(c2);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if let Ok(mut c4) = DataClient::connect(srv.bound_addr())
+            && c4.ping(4).is_ok()
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "new connection should succeed after dropping an existing connection"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn m4_reaped_durable_ephemeral_objects_do_not_resurrect_after_restart() {
+    let tmp = TempDirGuard::new("m4-reap-restart");
+    let clock = Arc::new(ManualClock::new(100_000));
+    {
+        let log = Arc::new(
+            LocalWalDataLog::open(tmp.path(), DurabilityMode::WalFdatasyncGroupCommit).unwrap(),
+        );
+        let svc = Arc::new(
+            DataService::open(
+                DataServiceConfig::default(),
+                log,
+                Arc::new(MemoryStore::new()),
+                clock.clone(),
+            )
+            .unwrap(),
+        );
+        let srv = DataServer::bind(ListenEndpoint::Tcp("127.0.0.1:0".into()), Arc::clone(&svc))
+            .unwrap()
+            .spawn();
+        let mut c = DataClient::connect(srv.bound_addr()).unwrap();
+
+        // 1. Durable ephemeral Lock bound to a session -> reaped by CloseSession!
+        let (sid, _) = c.open_session(10_000, "ephem-sess").unwrap();
+        let eph_lock = c
+            .create_or_open(&CreateOrOpenReq::ephemeral(ObjectKind::Lock, "m4", sid))
+            .unwrap();
+        c.lock_acquire(eph_lock.object_id, "h1", LockMode::Exclusive, 10_000, 0)
+            .unwrap();
+        assert_eq!(c.close_session(sid).unwrap(), 1);
+
+        // 2. Standalone durable ephemeral Future (short TTL) -> reaped by tick_reaper!
+        let mut eph_fut_req = CreateOrOpenReq::ephemeral(ObjectKind::Future, "m4", 0);
+        eph_fut_req.ttl_ms = 500;
+        let eph_fut = c.create_or_open(&eph_fut_req).unwrap();
+        c.future_resolve(eph_fut.object_id, eph_fut.write_token, false, 0, b"bye")
+            .unwrap();
+        clock.advance_ms(1_000);
+        svc.tick_reaper();
+        assert!(c.list_objects("m4", None).unwrap().is_empty());
+    }
+
+    // Restart from the same WAL -> NEITHER reaped ephemeral Lock nor Future may resurrect!
+    let log2 = Arc::new(
+        LocalWalDataLog::open(tmp.path(), DurabilityMode::WalFdatasyncGroupCommit).unwrap(),
+    );
+    let svc2 = Arc::new(
+        DataService::open(
+            DataServiceConfig::default(),
+            log2,
+            Arc::new(MemoryStore::new()),
+            Arc::new(SystemClock::new()),
+        )
+        .unwrap(),
+    );
+    let srv2 = DataServer::bind(ListenEndpoint::Tcp("127.0.0.1:0".into()), svc2)
+        .unwrap()
+        .spawn();
+    let mut c2 = DataClient::connect(srv2.bound_addr()).unwrap();
+    assert!(
+        c2.list_objects("m4", None).unwrap().is_empty(),
+        "reaped durable ephemeral Lock/Future MUST NOT resurrect after WAL restart"
+    );
+}
+
+#[test]
+fn m5_lock_cancel_rwlock_shared_replay_and_quorum_commit_index() {
+    use rvisor_infra_data::Clock;
+    use rvisor_infra_data::lock::LockObject;
+    use std::sync::atomic::AtomicBool;
+
+    // 1. LockObject::acquire checks cancel BEFORE try_acquire after waking from cv.wait_timeout!
+    let clock = Arc::new(ManualClock::new(1_000));
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let cancel = Arc::new(AtomicBool::new(false));
+    let lock = Arc::new(LockObject::new(ObjectKind::Lock, 10_000));
+    let g1 = lock
+        .acquire(
+            "h1",
+            LockMode::Exclusive,
+            10_000,
+            0,
+            clock.as_ref(),
+            &shutdown,
+            None,
+        )
+        .unwrap();
+
+    let lock_w = Arc::clone(&lock);
+    let clk_w = Arc::clone(&clock);
+    let sh_w = Arc::clone(&shutdown);
+    let can_w = Arc::clone(&cancel);
+    let waiter = thread::spawn(move || {
+        lock_w.acquire(
+            "h2",
+            LockMode::Exclusive,
+            10_000,
+            5_000,
+            clk_w.as_ref(),
+            &sh_w,
+            Some(&can_w),
+        )
+    });
+    thread::sleep(Duration::from_millis(40));
+    // Set cancel AND release h1 so waiter wakes up when lock IS free -> MUST return Cancelled,
+    // NOT steal the lock!
+    cancel.store(true, Ordering::SeqCst);
+    lock.release("h1", g1.fencing_token, clock.now_ms())
+        .unwrap();
+    assert_eq!(
+        waiter.join().unwrap().unwrap_err().status_code(),
+        StatusCode::Cancelled
+    );
+    // Lock MUST still be free so h3 can acquire immediately!
+    let g3 = lock
+        .acquire(
+            "h3",
+            LockMode::Exclusive,
+            10_000,
+            0,
+            clock.as_ref(),
+            &shutdown,
+            None,
+        )
+        .expect("cancelled waiter must not have stolen the lock");
+    assert!(g3.fencing_token > g1.fencing_token);
+
+    // 2. RWLock replay_grant evicts expired non-Shared grants when replaying Shared!
+    let tmp = TempDirGuard::new("m5-rwlock-replay");
+    let clk = Arc::new(ManualClock::new(10_000));
+    let excl_tok;
+    {
+        let log = Arc::new(
+            LocalWalDataLog::open(tmp.path(), DurabilityMode::WalFdatasyncGroupCommit).unwrap(),
+        );
+        let svc = Arc::new(
+            DataService::open(
+                DataServiceConfig::default(),
+                log,
+                Arc::new(MemoryStore::new()),
+                clk.clone(),
+            )
+            .unwrap(),
+        );
+        let srv = DataServer::bind(ListenEndpoint::Tcp("127.0.0.1:0".into()), svc)
+            .unwrap()
+            .spawn();
+        let mut c = DataClient::connect(srv.bound_addr()).unwrap();
+        let rw = c
+            .create_or_open(&CreateOrOpenReq::named(ObjectKind::RWLock, "m5", "rw"))
+            .unwrap();
+        // Acquire Exclusive with short TTL (500ms) and let it expire WITHOUT release!
+        excl_tok = c
+            .lock_acquire(rw.object_id, "writer", LockMode::Exclusive, 500, 0)
+            .unwrap()
+            .fencing_token;
+        clk.advance_ms(1_000);
+        // Acquire Shared (supersedes expired Exclusive in WAL!).
+        c.lock_acquire(rw.object_id, "reader1", LockMode::Shared, 30_000, 0)
+            .unwrap();
+    }
+    // Restart from WAL -> old Exclusive grant MUST have been evicted during Shared replay!
+    {
+        let log2 = Arc::new(
+            LocalWalDataLog::open(tmp.path(), DurabilityMode::WalFdatasyncGroupCommit).unwrap(),
+        );
+        let svc2 = Arc::new(
+            DataService::open(
+                DataServiceConfig::default(),
+                log2,
+                Arc::new(MemoryStore::new()),
+                clk.clone(),
+            )
+            .unwrap(),
+        );
+        let srv2 = DataServer::bind(ListenEndpoint::Tcp("127.0.0.1:0".into()), svc2)
+            .unwrap()
+            .spawn();
+        let mut c2 = DataClient::connect(srv2.bound_addr()).unwrap();
+        let rw = c2
+            .create_or_open(&CreateOrOpenReq::named(ObjectKind::RWLock, "m5", "rw"))
+            .unwrap();
+        // Second Shared reader MUST succeed immediately!
+        c2.lock_acquire(rw.object_id, "reader2", LockMode::Shared, 30_000, 0)
+            .expect(
+                "second shared reader must not be blocked by stale exclusive grant after replay",
+            );
+        // Stale Exclusive holder MUST get LockTaken!
+        assert_eq!(
+            c2.lock_check(rw.object_id, "writer", excl_tok)
+                .unwrap_err()
+                .status_code(),
+            StatusCode::LockTaken
+        );
+    }
+
+    // 3. QuorumReplicator sends ONLY true quorum-committed commit_index (not speculative last):
+    // 5-node config (leader + 4 peers, only 1 peer alive -> 2/5 < quorum 3).
+    let tmp_q = TempDirGuard::new("m5-quorum-commit");
+    let f1_sock = tmp_q.path().join("f1.sock");
+    let dead2 = tmp_q.path().join("dead2.sock");
+    let dead3 = tmp_q.path().join("dead3.sock");
+    let dead4 = tmp_q.path().join("dead4.sock");
+
+    let f1_svc = Arc::new(
+        DataService::open(
+            DataServiceConfig::default(),
+            Arc::new(LocalWalDataLog::in_memory()),
+            Arc::new(MemoryStore::new()),
+            Arc::new(SystemClock::new()),
+        )
+        .unwrap(),
+    );
+    let _f1 = DataServer::bind(ListenEndpoint::Unix(f1_sock.clone()), Arc::clone(&f1_svc))
+        .unwrap()
+        .spawn();
+
+    let leader_svc = Arc::new(
+        DataService::open(
+            DataServiceConfig {
+                peers: vec![
+                    format!("unix://{}", f1_sock.display()),
+                    format!("unix://{}", dead2.display()),
+                    format!("unix://{}", dead3.display()),
+                    format!("unix://{}", dead4.display()),
+                ],
+                quorum_timeout: Duration::from_millis(250),
+                ..DataServiceConfig::default()
+            },
+            Arc::new(LocalWalDataLog::in_memory()),
+            Arc::new(MemoryStore::new()),
+            Arc::new(SystemClock::new()),
+        )
+        .unwrap(),
+    );
+    let leader = DataServer::bind(ListenEndpoint::Tcp("127.0.0.1:0".into()), leader_svc)
+        .unwrap()
+        .spawn();
+    let mut lc = DataClient::connect(leader.bound_addr()).unwrap();
+    // Write fails quorum (2/5 < 3)!
+    assert_eq!(
+        lc.create_or_open(&CreateOrOpenReq::named(
+            ObjectKind::Dict,
+            "m5q",
+            "uncommitted"
+        ))
+        .unwrap_err()
+        .status_code(),
+        StatusCode::Timeout
+    );
+    // Surviving follower 1 received the WAL entry, but MUST NOT have applied it because
+    // commit_index stayed 0 (no quorum)!
+    assert!(f1_svc.log().last_index() >= 1);
+    let mut f1c = DataClient::connect_unix(&f1_sock).unwrap();
+    assert!(
+        f1c.list_objects("m5q", None).unwrap().is_empty(),
+        "follower MUST NOT apply uncommitted entries before quorum commit_index advances"
+    );
+}
+
+#[test]
+fn m6_counter_checked_u64_overflow_and_regional_bounds_rejected() {
+    use rvisor_infra_data::CounterDeltaSlot;
+    use rvisor_infra_data::counter::CounterObject;
+
+    let (_handle, mut client) = spawn_in_memory_server();
+
+    // 1. Bounded Regional counter MUST be rejected with InvalidArgument!
+    let mut bad_req = CreateOrOpenReq::named(ObjectKind::Counter, "m6", "reg-bounded");
+    bad_req.consistency = Consistency::Regional;
+    bad_req.min_val = Some(10);
+    assert_eq!(
+        client.create_or_open(&bad_req).unwrap_err().status_code(),
+        StatusCode::InvalidArgument
+    );
+
+    // 2. Checked u64 overflow on Regional PN-Counter slot (never silent saturating_add)!
+    let cnt = CounterObject::new(Consistency::Regional, 1, None, None).unwrap();
+    cnt.merge_delta(&[CounterDeltaSlot {
+        region_id: 1,
+        pos: u64::MAX - 5,
+        neg: u64::MAX - 5,
+    }]);
+    assert_eq!(cnt.get(), 0);
+    // Adding +10 overflows pos slot past u64::MAX even though net value is 0 -> InvalidArgument!
+    assert_eq!(
+        cnt.add(10).unwrap_err().status_code(),
+        StatusCode::InvalidArgument
+    );
+    assert_eq!(cnt.get(), 0);
+    // Adding -10 overflows neg slot past u64::MAX -> InvalidArgument!
+    assert_eq!(
+        cnt.add(-10).unwrap_err().status_code(),
+        StatusCode::InvalidArgument
+    );
+    assert_eq!(cnt.get(), 0);
+}
+
+#[test]
+fn m7_live_blob_roots_dict_put_no_orphan_and_blob_error_preserves_messages() {
+    use rvisor_blob::{BlobClass, BlobError, BlobId, BlobMeta};
+    use rvisor_infra_data::FrameHeader;
+    use std::sync::atomic::AtomicBool;
+
+    struct ToggleFailBlobStore {
+        inner: MemoryStore,
+        fail_get: AtomicBool,
+    }
+
+    impl BlobStore for ToggleFailBlobStore {
+        fn put(&self, id: &BlobId, data: &[u8]) -> Result<BlobMeta, BlobError> {
+            self.inner.put(id, data)
+        }
+        fn get(&self, id: &BlobId) -> Result<Vec<u8>, BlobError> {
+            if self.fail_get.load(Ordering::SeqCst) {
+                return Err(BlobError::Io(std::io::Error::other(
+                    "injected blob read failure",
+                )));
+            }
+            self.inner.get(id)
+        }
+        fn get_range(&self, id: &BlobId, offset: u64, len: usize) -> Result<Vec<u8>, BlobError> {
+            if self.fail_get.load(Ordering::SeqCst) {
+                return Err(BlobError::Io(std::io::Error::other(
+                    "injected blob read failure",
+                )));
+            }
+            self.inner.get_range(id, offset, len)
+        }
+        fn head(&self, id: &BlobId) -> Result<Option<BlobMeta>, BlobError> {
+            self.inner.head(id)
+        }
+        fn delete(&self, id: &BlobId, expected_version: Option<&str>) -> Result<bool, BlobError> {
+            self.inner.delete(id, expected_version)
+        }
+        fn list(&self, class: Option<BlobClass>) -> Result<Vec<(BlobId, BlobMeta)>, BlobError> {
+            self.inner.list(class)
+        }
+    }
+
+    let blobs = Arc::new(ToggleFailBlobStore {
+        inner: MemoryStore::new(),
+        fail_get: AtomicBool::new(false),
+    });
+    let svc = Arc::new(
+        DataService::open(
+            DataServiceConfig {
+                blob_spill_threshold: 1024,
+                ..DataServiceConfig::default()
+            },
+            Arc::new(LocalWalDataLog::in_memory()),
+            blobs.clone(),
+            Arc::new(SystemClock::new()),
+        )
+        .unwrap(),
+    );
+    let srv = DataServer::bind(ListenEndpoint::Tcp("127.0.0.1:0".into()), Arc::clone(&svc))
+        .unwrap()
+        .spawn();
+    let mut c = DataClient::connect(srv.bound_addr()).unwrap();
+
+    // 1. Malformed DictPut (trailing bytes + non-existent object_id) with large payload MUST NOT
+    // spill orphan blobs into BlobStore!
+    let big = vec![0xABu8; 4096];
+    let mut bad_put = BinWriter::new();
+    bad_put.write_u64(999_999); // non-existent object
+    bad_put.write_u32(1);
+    bad_put.write_bytes(b"k");
+    bad_put.write_bytes(&big);
+    bad_put.write_u8(0xFF); // trailing garbage!
+    let mut raw = Vec::new();
+    raw.extend_from_slice(
+        &FrameHeader::request(Opcode::DictPut, 0, 50, bad_put.len() as u32).encode(),
+    );
+    raw.extend_from_slice(bad_put.as_slice());
+    c.write_raw_bytes(&raw).unwrap();
+    let (hdr, _) = c.read_raw_unvalidated().unwrap().unwrap();
+    assert_eq!(hdr.status, StatusCode::InvalidFrame as u16);
+    assert!(
+        blobs.list(None).unwrap().is_empty(),
+        "malformed DictPut MUST NOT write orphan blobs"
+    );
+
+    // Also wrong object kind MUST NOT spill orphan blobs!
+    let ring = c
+        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Ring, "m7", "ring"))
+        .unwrap();
+    assert_eq!(
+        c.dict_put(ring.object_id, &[(&b"k"[..], big.as_slice())], false)
+            .unwrap_err()
+            .status_code(),
+        StatusCode::KindMismatch
+    );
+    assert!(
+        blobs.list(None).unwrap().is_empty(),
+        "KindMismatch DictPut MUST NOT write orphan blobs"
+    );
+
+    // 2. live_blob_roots() tracks live blobs across Dict, Ring, Queue, Future!
+    let dict = c
+        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Dict, "m7", "dict"))
+        .unwrap();
+    let mut qreq = CreateOrOpenReq::named(ObjectKind::Queue, "m7", "q");
+    qreq.obj_flags = OBJ_FLAG_SINGLE_READER;
+    let q = c.create_or_open(&qreq).unwrap();
+    let fut = c
+        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Future, "m7", "fut"))
+        .unwrap();
+
+    let b1 = vec![1u8; 4096];
+    let b2 = vec![2u8; 4096];
+    let b3 = vec![3u8; 4096];
+    let b4 = vec![4u8; 4096];
+    c.dict_put(dict.object_id, &[(&b"k"[..], b1.as_slice())], false)
+        .unwrap();
+    c.ring_append_batch(ring.object_id, &[b2.as_slice()], false)
+        .unwrap();
+    c.queue_put_batch(q.object_id, &[b3.as_slice()], false)
+        .unwrap();
+    c.future_resolve(fut.object_id, fut.write_token, false, 0, &b4)
+        .unwrap();
+    assert_eq!(svc.live_blob_roots().len(), 4);
+
+    // 3. Failing BlobStore::get on RingFetch & QueueGet fast-path MUST NOT advance cursor or pop
+    // the queue entry!
+    blobs.fail_get.store(true, Ordering::SeqCst);
+    assert_eq!(
+        c.ring_fetch(ring.object_id, "r1", u64::MAX, 10, 0, 0)
+            .unwrap_err()
+            .status_code(),
+        StatusCode::InternalError
+    );
+    assert_eq!(
+        c.queue_get(q.object_id, "c1", 10, 0, 0, true)
+            .unwrap_err()
+            .status_code(),
+        StatusCode::InternalError
+    );
+    assert_eq!(c.queue_stats(q.object_id).unwrap().queued, 1);
+    assert_eq!(c.queue_stats(q.object_id).unwrap().total_acked, 0);
+
+    // Recover BlobStore -> BOTH RingFetch and QueueGet deliver their exact full payloads!
+    blobs.fail_get.store(false, Ordering::SeqCst);
+    let rf = c
+        .ring_fetch(ring.object_id, "r1", u64::MAX, 10, 0, 0)
+        .unwrap();
+    assert_eq!(rf.items.len(), 1);
+    assert_eq!(rf.items[0].payload, b2);
+    let qg = c.queue_get(q.object_id, "c1", 10, 0, 0, true).unwrap();
+    assert_eq!(qg.len(), 1);
+    assert_eq!(qg[0].payload, b3);
+    // Queue item popped -> live_blob_roots drops from 4 to 3!
+    assert_eq!(svc.live_blob_roots().len(), 3);
+}
+
+#[test]
+fn minor_fixes_rlock_ttl_dict_tx_replay_global_sync_and_delete_forward() {
+    // 1. RLock reentrant acquire MUST NEVER shrink outer lease TTL!
+    let clock = Arc::new(ManualClock::new(50_000));
+    let svc = Arc::new(
+        DataService::open(
+            DataServiceConfig::default(),
+            Arc::new(LocalWalDataLog::in_memory()),
+            Arc::new(MemoryStore::new()),
+            clock.clone(),
+        )
+        .unwrap(),
+    );
+    let srv = DataServer::bind(ListenEndpoint::Tcp("127.0.0.1:0".into()), svc)
+        .unwrap()
+        .spawn();
+    let mut c = DataClient::connect(srv.bound_addr()).unwrap();
+    let rlk = c
+        .create_or_open(&CreateOrOpenReq::named(ObjectKind::RLock, "min", "rlk"))
+        .unwrap();
+    let outer = c
+        .lock_acquire(rlk.object_id, "h1", LockMode::Reentrant, 10_000, 0)
+        .unwrap();
+    assert_eq!(outer.expires_at_ms, 60_000);
+    let inner = c
+        .lock_acquire(rlk.object_id, "h1", LockMode::Reentrant, 100, 0)
+        .unwrap();
+    assert_eq!(inner.reentrant_depth, 2);
+    assert_eq!(
+        inner.expires_at_ms, 60_000,
+        "reentrant inner acquire with shorter TTL must not shrink outer lease"
+    );
+
+    // 2. SyncDictDelta & SyncCounterDelta MUST reject Consistency::Global objects!
+    let mut gdict_req = CreateOrOpenReq::named(ObjectKind::Dict, "min", "gdict");
+    gdict_req.consistency = Consistency::Global;
+    c.create_or_open(&gdict_req).unwrap();
+    assert_eq!(
+        c.sync_dict_delta(
+            "min",
+            "gdict",
+            2,
+            &[DictDeltaEntry {
+                key: b"k".to_vec(),
+                deleted: false,
+                hlc_ms: 1,
+                logical: 0,
+                region_id: 2,
+                value: b"v".to_vec(),
+            }],
+        )
+        .unwrap_err()
+        .status_code(),
+        StatusCode::InvalidArgument
+    );
+
+    let mut gcnt_req = CreateOrOpenReq::named(ObjectKind::Counter, "min", "gcnt");
+    gcnt_req.consistency = Consistency::Global;
+    c.create_or_open(&gcnt_req).unwrap();
+    assert_eq!(
+        c.sync_counter_delta("min", "gcnt", 2, &[])
+            .unwrap_err()
+            .status_code(),
+        StatusCode::InvalidArgument
+    );
+
+    // 3. DictTx WAL replay applies atomically with a SINGLE version bump!
+    let tmp = TempDirGuard::new("minor-dict-tx");
+    let tx_ver;
+    {
+        let log = Arc::new(
+            LocalWalDataLog::open(tmp.path(), DurabilityMode::WalFdatasyncGroupCommit).unwrap(),
+        );
+        let s = Arc::new(
+            DataService::open(
+                DataServiceConfig::default(),
+                log,
+                Arc::new(MemoryStore::new()),
+                Arc::new(SystemClock::new()),
+            )
+            .unwrap(),
+        );
+        let h = DataServer::bind(ListenEndpoint::Tcp("127.0.0.1:0".into()), s)
+            .unwrap()
+            .spawn();
+        let mut tc = DataClient::connect(h.bound_addr()).unwrap();
+        let d = tc
+            .create_or_open(&CreateOrOpenReq::named(ObjectKind::Dict, "min", "txd"))
+            .unwrap();
+        let (_, v) = tc
+            .dict_tx(
+                d.object_id,
+                &[(b"a".as_slice(), 0u64), (b"b".as_slice(), 0u64)],
+                &[
+                    DictTxWrite::Put {
+                        key: b"a".to_vec(),
+                        value: b"1".to_vec(),
+                    },
+                    DictTxWrite::Put {
+                        key: b"b".to_vec(),
+                        value: b"2".to_vec(),
+                    },
+                ],
+                true,
+            )
+            .unwrap();
+        tx_ver = v;
+    }
+    {
+        let log2 = Arc::new(
+            LocalWalDataLog::open(tmp.path(), DurabilityMode::WalFdatasyncGroupCommit).unwrap(),
+        );
+        let s2 = Arc::new(
+            DataService::open(
+                DataServiceConfig::default(),
+                log2,
+                Arc::new(MemoryStore::new()),
+                Arc::new(SystemClock::new()),
+            )
+            .unwrap(),
+        );
+        let h2 = DataServer::bind(ListenEndpoint::Tcp("127.0.0.1:0".into()), s2)
+            .unwrap()
+            .spawn();
+        let mut tc2 = DataClient::connect(h2.bound_addr()).unwrap();
+        let d = tc2
+            .create_or_open(&CreateOrOpenReq::named(ObjectKind::Dict, "min", "txd"))
+            .unwrap();
+        let got = tc2.dict_get(d.object_id, &["a", "b"], false).unwrap();
+        assert_eq!(got[0].as_ref().unwrap().version, tx_ver);
+        assert_eq!(got[1].as_ref().unwrap().version, tx_ver);
+    }
+
+    // 4. handle_delete_object propagates forwarding errors on remote Global objects!
+    let tmp_g = TempDirGuard::new("minor-del-global");
+    let home_sock = tmp_g.path().join("home.sock");
+    let edge_sock = tmp_g.path().join("edge.sock");
+    let home_svc = Arc::new(
+        DataService::open(
+            DataServiceConfig {
+                region_name: "home".into(),
+                region_id: 1,
+                ..DataServiceConfig::default()
+            },
+            Arc::new(LocalWalDataLog::in_memory()),
+            Arc::new(MemoryStore::new()),
+            Arc::new(SystemClock::new()),
+        )
+        .unwrap(),
+    );
+    let home = DataServer::bind(ListenEndpoint::Unix(home_sock.clone()), home_svc)
+        .unwrap()
+        .spawn();
+
+    let mut remotes = HashMap::new();
+    remotes.insert("home".into(), format!("unix://{}", home_sock.display()));
+    let edge_svc = Arc::new(
+        DataService::open(
+            DataServiceConfig {
+                region_name: "edge".into(),
+                region_id: 2,
+                remote_regions: remotes,
+                ..DataServiceConfig::default()
+            },
+            Arc::new(LocalWalDataLog::in_memory()),
+            Arc::new(MemoryStore::new()),
+            Arc::new(SystemClock::new()),
+        )
+        .unwrap(),
+    );
+    let edge = DataServer::bind(ListenEndpoint::Unix(edge_sock), edge_svc)
+        .unwrap()
+        .spawn();
+
+    let mut ec = DataClient::connect(edge.bound_addr()).unwrap();
+    let mut greq = CreateOrOpenReq::named(ObjectKind::Dict, "min", "del-g");
+    greq.consistency = Consistency::Global;
+    greq.home_region = "home".into();
+    let gd = ec.create_or_open(&greq).unwrap();
+    // Shut down home region -> DeleteObject on edge MUST return an error and NOT silently delete!
+    home.shutdown();
+    assert!(
+        ec.delete_object(gd.object_id).is_err(),
+        "DeleteObject must propagate forwarding error when home region is unreachable"
+    );
+    assert_eq!(ec.list_objects("min", None).unwrap().len(), 1);
+}
+
+#[test]
+fn replicate_log_batch_applies_earlier_persisted_entries_before_newer_batch() {
+    // Regression test for out-of-order apply in `handle_replicate_log_batch`:
+    // Batch 1 persists indices 1..=3 with `commit_index = 2` (so index 3, `CreateObject(Future)`,
+    // is persisted in the follower WAL but not yet applied).
+    // Batch 2 delivers index 4 (`FutureResolve`) with `commit_index = 4`.
+    // The follower MUST apply index 3 BEFORE index 4 so the Future is created and resolved!
+    let leader_log = Arc::new(LocalWalDataLog::in_memory());
+    let leader_svc = Arc::new(
+        DataService::open(
+            DataServiceConfig::default(),
+            Arc::clone(&leader_log) as Arc<dyn DataLog>,
+            Arc::new(MemoryStore::new()),
+            Arc::new(SystemClock::new()),
+        )
+        .unwrap(),
+    );
+    let leader = DataServer::bind(ListenEndpoint::Tcp("127.0.0.1:0".into()), leader_svc)
+        .unwrap()
+        .spawn();
+    let mut lc = DataClient::connect(leader.bound_addr()).unwrap();
+    let dict = lc
+        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Dict, "ord", "d"))
+        .unwrap();
+    lc.dict_put(dict.object_id, &[("k1", "v1")], true).unwrap();
+    let fut = lc
+        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Future, "ord", "f1"))
+        .unwrap();
+    lc.future_resolve(fut.object_id, fut.write_token, false, 0, b"ordered-ok")
+        .unwrap();
+
+    let entries = leader_log.replay_from(1).unwrap();
+    assert_eq!(entries.len(), 4);
+
+    let follower_svc = Arc::new(
+        DataService::open(
+            DataServiceConfig::default(),
+            Arc::new(LocalWalDataLog::in_memory()),
+            Arc::new(MemoryStore::new()),
+            Arc::new(SystemClock::new()),
+        )
+        .unwrap(),
+    );
+    let follower = DataServer::bind(ListenEndpoint::Tcp("127.0.0.1:0".into()), follower_svc)
+        .unwrap()
+        .spawn();
+    let mut fc = DataClient::connect(follower.bound_addr()).unwrap();
+
+    // Batch 1: entries 1..=3 with commit_index = 2 (entry 3 persisted, NOT applied yet).
+    let batch1: Vec<rvisor_infra_data::ReplicateLogEntry> = entries[0..3]
+        .iter()
+        .map(|e| rvisor_infra_data::ReplicateLogEntry {
+            index: e.index,
+            term: e.term.0,
+            payload: e.payload.clone(),
+        })
+        .collect();
+    let resp1 = fc.replicate_log_batch(1, 0, 2, &batch1).unwrap();
+    assert!(resp1.success);
+    assert_eq!(resp1.match_index, 3);
+
+    // Batch 2: entry 4 (`FutureResolve`) with commit_index = 4 -> MUST apply 3 then 4!
+    let batch2 = [rvisor_infra_data::ReplicateLogEntry {
+        index: entries[3].index,
+        term: entries[3].term.0,
+        payload: entries[3].payload.clone(),
+    }];
+    let resp2 = fc.replicate_log_batch(1, 3, 4, &batch2).unwrap();
+    assert!(resp2.success);
+    assert_eq!(resp2.match_index, 4);
+
+    let f_fut = fc
+        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Future, "ord", "f1"))
+        .unwrap();
+    assert!(
+        !f_fut.created,
+        "entry 3 (CreateObject Future) must have been applied"
+    );
+    let f_res = fc
+        .future_await(f_fut.object_id, f_fut.read_token, 0)
+        .unwrap();
+    assert!(
+        f_res.resolved,
+        "entry 4 (FutureResolve) must have been applied after entry 3"
+    );
+    assert_eq!(f_res.payload, b"ordered-ok");
+}
