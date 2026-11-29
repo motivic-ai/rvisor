@@ -637,7 +637,7 @@ fn r3_ptrace_enforces_rule_h2_address_space_layout() {
     assert!(!platform.caps().cpu_feature_masking);
     assert!(!platform.caps().native_dirty_tracking);
     assert!(!platform.caps().precise_fault_access);
-    assert!(!platform.caps().device_mapping);
+    assert!(platform.caps().device_mapping);
     assert!(platform.caps().vcpu_thread_movable);
     assert!(
         ARM64_LAYOUT

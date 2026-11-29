@@ -45,7 +45,7 @@ use rvisor_kernel_core::{
 use crate::host::BackingRegistry;
 use crate::sys;
 
-use super::{prot_to_linux, resolve_map_source, validate_guest_range};
+use super::{prot_to_linux, resolve_device_range, resolve_map_source, validate_guest_range};
 
 /// Linux `NT_ARM_SYSTEM_CALL` ptrace regset (`uapi/linux/elf.h`), writing a 4-byte
 /// `int` to `pt_regs->syscallno` (writing `-1` clears `in_syscall(regs)` without
@@ -2036,7 +2036,7 @@ impl Platform for PtracePlatform {
             cpu_feature_masking: false,
             native_dirty_tracking: false,
             precise_fault_access: false,
-            device_mapping: false,
+            device_mapping: true,
             vcpu_thread_movable: true,
             fp_state: Arm64::DEFAULT_FP_LAYOUT,
         }
@@ -2106,7 +2106,10 @@ impl Platform for PtracePlatform {
     ) -> Result<(), PlatformError> {
         let space = self.get_space(space)?;
         validate_guest_range(&ARM64_LAYOUT, at)?;
-        let resolved = resolve_map_source(&self.registry, &ARM64_LAYOUT, at, src)?;
+        let resolved = match src {
+            MapSource::Device(dev) => resolve_device_range(&self.registry, &ARM64_LAYOUT, at, dev)?,
+            src => resolve_map_source(&self.registry, &ARM64_LAYOUT, at, src)?,
+        };
         let linux_prot = prot_to_linux(prot);
         space.ctrl.map(
             at.start,
