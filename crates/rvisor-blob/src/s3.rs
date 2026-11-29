@@ -1,0 +1,1405 @@
+//! S3-compatible [`BlobStore`] backend (`S3Store`) and pluggable HTTP/1.1 [`HttpTransport`].
+//!
+//! Uses only `std::net::TcpStream` and [`crate::sigv4`] — zero additional external crates —
+//! while keeping the transport behind [`HttpTransport`] so TLS or connection-pooling adapters
+//! can be plugged in without changing S3 protocol logic.
+
+use std::fmt;
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use rvisor_protocol::{BlobClass, BlobId};
+
+use crate::DEFAULT_LEAF_SIZE;
+use crate::error::BlobError;
+use crate::frame::{FRAMED_MAGIC, decode_framed_header};
+use crate::hash::LeafManifest;
+use crate::key::{format_key, hex_encode, parse_key};
+use crate::sigv4::{
+    S3Credentials, SigV4Request, canonical_query_string, canonical_uri, format_amz_date,
+    parse_http_date_ms, parse_iso8601_utc_ms, sign_request,
+};
+use crate::store::{BlobMeta, BlobStore};
+
+const MAX_HEADER_LINES: usize = 256;
+const MAX_HEADER_BYTES: usize = 64 * 1024;
+const MAX_RESPONSE_BODY_BYTES: usize = 256 * 1024 * 1024;
+const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const DEFAULT_IO_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Outgoing HTTP/1.1 request passed to an [`HttpTransport`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HttpRequest {
+    /// URI scheme (`"http"` or `"https"`).
+    pub scheme: String,
+    /// HTTP method (`"GET"`, `"HEAD"`, `"PUT"`, `"DELETE"`, ...).
+    pub method: String,
+    /// TCP connection target `"host:port"` (IPv6 literals bracketed).
+    pub url_host: String,
+    /// Value for the `Host` header (exact value covered by SigV4).
+    pub host_header: String,
+    /// Percent-encoded request target (`"/path"` or `"/path?query"`).
+    pub target: String,
+    /// Request headers as `(name, value)` pairs.
+    pub headers: Vec<(String, String)>,
+    /// Request body bytes.
+    pub body: Vec<u8>,
+}
+
+/// Incoming HTTP/1.1 response returned by an [`HttpTransport`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HttpResponse {
+    /// HTTP status code (e.g. `200`, `204`, `206`, `404`, `412`, `416`).
+    pub status: u16,
+    /// HTTP status reason phrase (e.g. `"OK"`).
+    pub reason: String,
+    /// Response headers as `(name, value)` pairs.
+    pub headers: Vec<(String, String)>,
+    /// Decoded response body bytes (chunked transfer encoding already decoded).
+    pub body: Vec<u8>,
+}
+
+impl HttpResponse {
+    /// Look up the first response header matching `name` (ASCII case-insensitive).
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+/// Pluggable synchronous HTTP transport used by [`S3Store`] and [`crate::ExternalRangeStore`].
+pub trait HttpTransport: Send + Sync {
+    /// Send a single HTTP request and return the full decoded response.
+    fn send(&self, req: HttpRequest) -> Result<HttpResponse, BlobError>;
+}
+
+/// Built-in plain HTTP/1.1 transport over [`std::net::TcpStream`].
+///
+/// Supports `Content-Length`, `Transfer-Encoding: chunked`, and configurable connect and I/O
+/// timeouts. Rejects `https://` URLs with [`BlobError::InvalidConfig`] so callers explicitly
+/// plug in a TLS-capable [`HttpTransport`] when connecting over HTTPS.
+#[derive(Clone, Debug)]
+pub struct PlainHttpTransport {
+    connect_timeout: Duration,
+    io_timeout: Duration,
+}
+
+impl Default for PlainHttpTransport {
+    fn default() -> Self {
+        Self::new(DEFAULT_CONNECT_TIMEOUT, DEFAULT_IO_TIMEOUT)
+    }
+}
+
+impl PlainHttpTransport {
+    /// Construct a plain HTTP/1.1 transport with explicit connect and read/write timeouts.
+    pub fn new(connect_timeout: Duration, io_timeout: Duration) -> Self {
+        Self {
+            connect_timeout,
+            io_timeout,
+        }
+    }
+}
+
+impl HttpTransport for PlainHttpTransport {
+    fn send(&self, req: HttpRequest) -> Result<HttpResponse, BlobError> {
+        if !req.scheme.eq_ignore_ascii_case("http") {
+            return Err(BlobError::InvalidConfig(format!(
+                "PlainHttpTransport only supports http:// (got {}://); supply a TLS HttpTransport",
+                req.scheme
+            )));
+        }
+        validate_no_crlf("method", &req.method)?;
+        validate_no_crlf("target", &req.target)?;
+        validate_no_crlf("host", &req.host_header)?;
+        for (k, v) in &req.headers {
+            validate_no_crlf("header name", k)?;
+            validate_no_crlf("header value", v)?;
+        }
+
+        let mut addrs = req.url_host.to_socket_addrs()?;
+        let mut last_err: Option<io::Error> = None;
+        let mut stream_opt: Option<TcpStream> = None;
+        for addr in addrs.by_ref() {
+            match TcpStream::connect_timeout(&addr, self.connect_timeout) {
+                Ok(s) => {
+                    stream_opt = Some(s);
+                    break;
+                }
+                Err(e) => last_err = Some(e),
+            }
+        }
+        let mut stream = match stream_opt {
+            Some(s) => s,
+            None => {
+                return Err(BlobError::Io(last_err.unwrap_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::AddrNotAvailable,
+                        format!("could not resolve host {}", req.url_host),
+                    )
+                })));
+            }
+        };
+
+        stream.set_read_timeout(Some(self.io_timeout))?;
+        stream.set_write_timeout(Some(self.io_timeout))?;
+        let _ = stream.set_nodelay(true);
+
+        // Serialize HTTP/1.1 request head.
+        let mut head_buf = Vec::with_capacity(512);
+        write!(head_buf, "{} {} HTTP/1.1\r\n", req.method, req.target)?;
+        write!(head_buf, "Host: {}\r\n", req.host_header)?;
+        head_buf.extend_from_slice(b"Connection: close\r\n");
+
+        let include_cl =
+            !req.body.is_empty() || matches!(req.method.as_str(), "PUT" | "POST" | "PATCH");
+        if include_cl {
+            write!(head_buf, "Content-Length: {}\r\n", req.body.len())?;
+        }
+        for (name, val) in &req.headers {
+            if name.eq_ignore_ascii_case("host")
+                || name.eq_ignore_ascii_case("connection")
+                || name.eq_ignore_ascii_case("content-length")
+            {
+                continue;
+            }
+            write!(head_buf, "{name}: {val}\r\n")?;
+        }
+        head_buf.extend_from_slice(b"\r\n");
+
+        stream.write_all(&head_buf)?;
+        if !req.body.is_empty() {
+            stream.write_all(&req.body)?;
+        }
+        stream.flush()?;
+
+        // Read HTTP/1.1 response.
+        let mut reader = BufReader::new(stream);
+        let status_line = read_crlf_line(&mut reader, MAX_HEADER_BYTES)?;
+        let (status, reason) = parse_status_line(&status_line)?;
+
+        let mut headers = Vec::new();
+        let mut total_header_bytes = status_line.len();
+        loop {
+            let line = read_crlf_line(&mut reader, MAX_HEADER_BYTES)?;
+            if line.is_empty() {
+                break;
+            }
+            total_header_bytes = total_header_bytes.saturating_add(line.len());
+            if headers.len() >= MAX_HEADER_LINES || total_header_bytes > MAX_HEADER_BYTES {
+                return Err(BlobError::InvalidFormat(
+                    "HTTP response headers exceeded safety limit".into(),
+                ));
+            }
+            let (name, val) = line.split_once(':').ok_or_else(|| {
+                BlobError::InvalidFormat(format!("malformed HTTP response header line: {line:?}"))
+            })?;
+            headers.push((name.trim().to_ascii_lowercase(), val.trim().to_owned()));
+        }
+
+        let no_body = req.method.eq_ignore_ascii_case("HEAD")
+            || status == 204
+            || status == 304
+            || (100..200).contains(&status);
+
+        let body = if no_body {
+            Vec::new()
+        } else if is_chunked(&headers) {
+            read_chunked_body(&mut reader)?
+        } else if let Some(cl_val) = find_header(&headers, "content-length") {
+            let cl: usize = cl_val.parse().map_err(|e| {
+                BlobError::InvalidFormat(format!("invalid Content-Length {cl_val:?}: {e}"))
+            })?;
+            if cl > MAX_RESPONSE_BODY_BYTES {
+                return Err(BlobError::InvalidFormat(format!(
+                    "HTTP response Content-Length {cl} exceeds safety limit {MAX_RESPONSE_BODY_BYTES}"
+                )));
+            }
+            let mut buf = Vec::with_capacity(cl.min(1024 * 1024));
+            let n = reader.by_ref().take(cl as u64).read_to_end(&mut buf)?;
+            if n != cl {
+                return Err(BlobError::Io(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    format!("HTTP response body truncated: expected {cl} bytes, got {n}"),
+                )));
+            }
+            buf
+        } else {
+            let mut buf = Vec::new();
+            let mut limited = reader.by_ref().take((MAX_RESPONSE_BODY_BYTES as u64) + 1);
+            limited.read_to_end(&mut buf)?;
+            if buf.len() > MAX_RESPONSE_BODY_BYTES {
+                return Err(BlobError::InvalidFormat(format!(
+                    "HTTP response body exceeded safety limit {MAX_RESPONSE_BODY_BYTES}"
+                )));
+            }
+            buf
+        };
+
+        Ok(HttpResponse {
+            status,
+            reason,
+            headers,
+            body,
+        })
+    }
+}
+
+fn validate_no_crlf(field: &str, value: &str) -> Result<(), BlobError> {
+    if value.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+        return Err(BlobError::InvalidFormat(format!(
+            "HTTP {field} contains forbidden control character"
+        )));
+    }
+    Ok(())
+}
+
+fn read_crlf_line<R: BufRead>(reader: &mut R, max_len: usize) -> Result<String, BlobError> {
+    let mut raw = Vec::new();
+    let mut total = 0usize;
+    loop {
+        let buf = reader.fill_buf()?;
+        if buf.is_empty() {
+            if raw.is_empty() {
+                return Err(BlobError::Io(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "unexpected EOF while reading HTTP line",
+                )));
+            }
+            break;
+        }
+        if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+            total = total.saturating_add(pos + 1);
+            if total > max_len {
+                return Err(BlobError::InvalidFormat(
+                    "HTTP line exceeded maximum length".into(),
+                ));
+            }
+            raw.extend_from_slice(&buf[..pos]);
+            reader.consume(pos + 1);
+            break;
+        }
+        let len = buf.len();
+        total = total.saturating_add(len);
+        if total > max_len {
+            return Err(BlobError::InvalidFormat(
+                "HTTP line exceeded maximum length".into(),
+            ));
+        }
+        raw.extend_from_slice(buf);
+        reader.consume(len);
+    }
+    if raw.ends_with(b"\r") {
+        raw.pop();
+    }
+    String::from_utf8(raw)
+        .map_err(|e| BlobError::InvalidFormat(format!("HTTP header line is not valid UTF-8: {e}")))
+}
+
+fn parse_status_line(line: &str) -> Result<(u16, String), BlobError> {
+    let mut parts = line.splitn(3, ' ');
+    let version = parts.next().unwrap_or("");
+    if !version.starts_with("HTTP/1.") {
+        return Err(BlobError::InvalidFormat(format!(
+            "unsupported HTTP status line: {line:?}"
+        )));
+    }
+    let code_str = parts
+        .next()
+        .ok_or_else(|| BlobError::InvalidFormat(format!("missing HTTP status code in {line:?}")))?;
+    let status: u16 = code_str.parse().map_err(|e| {
+        BlobError::InvalidFormat(format!("invalid HTTP status code {code_str:?}: {e}"))
+    })?;
+    let reason = parts.next().unwrap_or("").trim().to_owned();
+    Ok((status, reason))
+}
+
+fn find_header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.as_str())
+}
+
+fn is_chunked(headers: &[(String, String)]) -> bool {
+    headers.iter().any(|(k, v)| {
+        k.eq_ignore_ascii_case("transfer-encoding")
+            && v.split(',')
+                .any(|tok| tok.trim().eq_ignore_ascii_case("chunked"))
+    })
+}
+
+fn read_chunked_body<R: BufRead>(reader: &mut R) -> Result<Vec<u8>, BlobError> {
+    let mut out = Vec::new();
+    loop {
+        let size_line = read_crlf_line(reader, 1024)?;
+        let size_hex = size_line.split(';').next().unwrap_or("").trim();
+        let chunk_len = usize::from_str_radix(size_hex, 16).map_err(|e| {
+            BlobError::InvalidFormat(format!("invalid HTTP chunk size {size_hex:?}: {e}"))
+        })?;
+        if chunk_len == 0 {
+            // Drain optional trailer headers until empty line.
+            loop {
+                let trailer = read_crlf_line(reader, MAX_HEADER_BYTES)?;
+                if trailer.is_empty() {
+                    break;
+                }
+            }
+            break;
+        }
+        let start = out.len();
+        let new_len = start.checked_add(chunk_len).ok_or_else(|| {
+            BlobError::InvalidFormat("HTTP chunked response size overflowed usize".into())
+        })?;
+        if new_len > MAX_RESPONSE_BODY_BYTES {
+            return Err(BlobError::InvalidFormat(format!(
+                "HTTP chunked response exceeded safety limit {MAX_RESPONSE_BODY_BYTES}"
+            )));
+        }
+        out.reserve(chunk_len.min(1024 * 1024));
+        let n = reader
+            .by_ref()
+            .take(chunk_len as u64)
+            .read_to_end(&mut out)?;
+        if n != chunk_len {
+            return Err(BlobError::Io(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!("HTTP chunk truncated: expected {chunk_len} bytes, got {n}"),
+            )));
+        }
+        // Consume mandatory CRLF after chunk payload.
+        let mut crlf = [0u8; 2];
+        reader.read_exact(&mut crlf)?;
+        if crlf != *b"\r\n" {
+            return Err(BlobError::InvalidFormat(
+                "missing CRLF terminator after HTTP chunk data".into(),
+            ));
+        }
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Endpoint parsing and request building (shared with external.rs)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+pub(crate) struct ParsedEndpoint {
+    pub scheme: String,
+    pub host: String,
+    pub port: u16,
+    pub is_default_port: bool,
+    pub base_path: String,
+}
+
+impl ParsedEndpoint {
+    pub(crate) fn parse(url: &str) -> Result<Self, BlobError> {
+        let trimmed = url.trim();
+        let (scheme, rest) = if let Some(r) = trimmed.strip_prefix("http://") {
+            ("http".to_owned(), r)
+        } else if let Some(r) = trimmed.strip_prefix("https://") {
+            ("https".to_owned(), r)
+        } else {
+            return Err(BlobError::InvalidConfig(format!(
+                "S3 endpoint must start with http:// or https://, got {url:?}"
+            )));
+        };
+
+        let (authority, path_part) = match rest.find('/') {
+            Some(idx) => (&rest[..idx], &rest[idx..]),
+            None => (rest, ""),
+        };
+        if authority.is_empty() {
+            return Err(BlobError::InvalidConfig(format!(
+                "S3 endpoint is missing host: {url:?}"
+            )));
+        }
+        if authority.contains('@') || authority.contains('?') || authority.contains('#') {
+            return Err(BlobError::InvalidConfig(format!(
+                "S3 endpoint authority contains forbidden characters: {url:?}"
+            )));
+        }
+
+        let default_port: u16 = if scheme == "https" { 443 } else { 80 };
+        let (host, port) = if let Some(bracket_rest) = authority.strip_prefix('[') {
+            let end_bracket = bracket_rest.find(']').ok_or_else(|| {
+                BlobError::InvalidConfig(format!("unclosed IPv6 literal in endpoint: {url:?}"))
+            })?;
+            let host_literal = format!("[{}]", &bracket_rest[..end_bracket]);
+            let after = &bracket_rest[end_bracket + 1..];
+            let port = if after.is_empty() {
+                default_port
+            } else if let Some(p_str) = after.strip_prefix(':') {
+                p_str.parse::<u16>().map_err(|e| {
+                    BlobError::InvalidConfig(format!("invalid port in endpoint {url:?}: {e}"))
+                })?
+            } else {
+                return Err(BlobError::InvalidConfig(format!(
+                    "malformed IPv6 authority in endpoint: {url:?}"
+                )));
+            };
+            (host_literal, port)
+        } else if let Some((h, p_str)) = authority.rsplit_once(':') {
+            if h.is_empty() {
+                return Err(BlobError::InvalidConfig(format!(
+                    "empty host in endpoint: {url:?}"
+                )));
+            }
+            let port = p_str.parse::<u16>().map_err(|e| {
+                BlobError::InvalidConfig(format!("invalid port in endpoint {url:?}: {e}"))
+            })?;
+            (h.to_owned(), port)
+        } else {
+            (authority.to_owned(), default_port)
+        };
+
+        let base_path = path_part.trim_end_matches('/').to_owned();
+        Ok(Self {
+            is_default_port: port == default_port,
+            scheme,
+            host,
+            port,
+            base_path,
+        })
+    }
+
+    /// Build a fully SigV4-signed [`HttpRequest`] for an S3 bucket/key operation.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn build_signed_request(
+        &self,
+        bucket: &str,
+        path_style: bool,
+        key: &str,
+        method: &str,
+        query: &[(String, String)],
+        extra_headers: &[(String, String)],
+        body: Vec<u8>,
+        region: &str,
+        credentials: &S3Credentials,
+    ) -> HttpRequest {
+        let (url_host, host_header, raw_path) = if path_style {
+            let url_host = format!("{}:{}", self.host, self.port);
+            let host_header = if self.is_default_port {
+                self.host.clone()
+            } else {
+                url_host.clone()
+            };
+            let raw_path = if key.is_empty() {
+                format!("{}/{bucket}", self.base_path)
+            } else {
+                format!("{}/{bucket}/{key}", self.base_path)
+            };
+            (url_host, host_header, raw_path)
+        } else {
+            let vhost = format!("{bucket}.{}", self.host);
+            let url_host = format!("{vhost}:{}", self.port);
+            let host_header = if self.is_default_port {
+                vhost
+            } else {
+                url_host.clone()
+            };
+            let raw_path = if key.is_empty() {
+                if self.base_path.is_empty() {
+                    "/".to_owned()
+                } else {
+                    self.base_path.clone()
+                }
+            } else {
+                format!("{}/{key}", self.base_path)
+            };
+            (url_host, host_header, raw_path)
+        };
+
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let amz_date = format_amz_date(now_secs);
+
+        let signed = sign_request(&SigV4Request {
+            method,
+            canonical_path: &raw_path,
+            query,
+            host: &host_header,
+            extra_headers,
+            payload: &body,
+            region,
+            service: "s3",
+            credentials,
+            amz_date: &amz_date,
+        });
+
+        let encoded_path = canonical_uri(&raw_path);
+        let encoded_query = canonical_query_string(query);
+        let target = if encoded_query.is_empty() {
+            encoded_path
+        } else {
+            format!("{encoded_path}?{encoded_query}")
+        };
+
+        let mut headers = Vec::with_capacity(extra_headers.len() + 4);
+        for (k, v) in extra_headers {
+            if k.eq_ignore_ascii_case("authorization")
+                || k.eq_ignore_ascii_case("host")
+                || k.eq_ignore_ascii_case("x-amz-date")
+                || k.eq_ignore_ascii_case("x-amz-content-sha256")
+                || k.eq_ignore_ascii_case("x-amz-security-token")
+            {
+                continue;
+            }
+            headers.push((k.clone(), v.clone()));
+        }
+        headers.push(("x-amz-date".into(), signed.x_amz_date));
+        headers.push(("x-amz-content-sha256".into(), signed.x_amz_content_sha256));
+        if let Some(tok) = signed.x_amz_security_token {
+            headers.push(("x-amz-security-token".into(), tok));
+        }
+        headers.push(("Authorization".into(), signed.authorization));
+
+        HttpRequest {
+            scheme: self.scheme.clone(),
+            method: method.to_owned(),
+            url_host,
+            host_header,
+            target,
+            headers,
+            body,
+        }
+    }
+}
+
+pub(crate) fn validate_bucket_name(bucket: &str) -> Result<(), BlobError> {
+    if bucket.is_empty()
+        || bucket.contains('/')
+        || bucket.contains('?')
+        || bucket.contains('#')
+        || bucket.bytes().any(|b| b <= 0x20 || b == 0x7F)
+    {
+        return Err(BlobError::InvalidConfig(format!(
+            "invalid S3 bucket name: {bucket:?}"
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn normalize_etag(raw: &str) -> String {
+    raw.trim().trim_matches('"').to_owned()
+}
+
+pub(crate) fn quote_etag(etag: &str) -> String {
+    let trimmed = etag.trim();
+    if (trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() >= 2)
+        || trimmed.starts_with("W/\"")
+    {
+        trimmed.to_owned()
+    } else {
+        format!("\"{trimmed}\"")
+    }
+}
+
+pub(crate) fn parse_content_range_total(header: &str) -> Option<u64> {
+    let (_, total_str) = header.trim().rsplit_once('/')?;
+    if total_str == "*" {
+        return None;
+    }
+    total_str.trim().parse().ok()
+}
+
+// ---------------------------------------------------------------------------
+// S3Config, ObjectVersion, and S3Store
+// ---------------------------------------------------------------------------
+
+/// Configuration for [`S3Store`].
+///
+/// [`fmt::Debug`] redacts `secret_access_key` and `session_token`.
+#[derive(Clone)]
+pub struct S3Config {
+    /// Endpoint base URL (e.g. `"http://127.0.0.1:9000"`).
+    pub endpoint: String,
+    /// Signing region (e.g. `"us-east-1"`).
+    pub region: String,
+    /// Target S3 bucket name.
+    pub bucket: String,
+    /// Optional object key prefix (normalized to end with `'/'` when non-empty).
+    pub prefix: Option<String>,
+    /// Access key ID for AWS SigV4 signing.
+    pub access_key_id: String,
+    /// Secret access key for AWS SigV4 signing.
+    pub secret_access_key: String,
+    /// Optional STS session token (`x-amz-security-token`).
+    pub session_token: Option<String>,
+    /// When `true`, address objects as `/<bucket>/<key>`; when `false`, use `<bucket>.<host>/<key>`.
+    pub path_style: bool,
+    /// When `true`, treat the bucket as versioned (`?versionId=` conditional GC deletes).
+    pub versioned: bool,
+    /// TCP connection timeout.
+    pub connect_timeout: Duration,
+    /// Socket read/write timeout.
+    pub io_timeout: Duration,
+}
+
+impl fmt::Debug for S3Config {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("S3Config")
+            .field("endpoint", &self.endpoint)
+            .field("region", &self.region)
+            .field("bucket", &self.bucket)
+            .field("prefix", &self.prefix)
+            .field("access_key_id", &self.access_key_id)
+            .field("secret_access_key", &"[REDACTED]")
+            .field(
+                "session_token",
+                &self.session_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("path_style", &self.path_style)
+            .field("versioned", &self.versioned)
+            .field("connect_timeout", &self.connect_timeout)
+            .field("io_timeout", &self.io_timeout)
+            .finish()
+    }
+}
+
+impl S3Config {
+    /// Construct a path-style `S3Config` with sensible default timeouts (5s connect, 30s I/O).
+    pub fn new(
+        endpoint: impl Into<String>,
+        region: impl Into<String>,
+        bucket: impl Into<String>,
+        access_key_id: impl Into<String>,
+        secret_access_key: impl Into<String>,
+    ) -> Self {
+        Self {
+            endpoint: endpoint.into(),
+            region: region.into(),
+            bucket: bucket.into(),
+            prefix: None,
+            access_key_id: access_key_id.into(),
+            secret_access_key: secret_access_key.into(),
+            session_token: None,
+            path_style: true,
+            versioned: true,
+            connect_timeout: DEFAULT_CONNECT_TIMEOUT,
+            io_timeout: DEFAULT_IO_TIMEOUT,
+        }
+    }
+
+    fn credentials(&self) -> S3Credentials {
+        S3Credentials {
+            access_key_id: self.access_key_id.clone(),
+            secret_access_key: self.secret_access_key.clone(),
+            session_token: self.session_token.clone(),
+        }
+    }
+}
+
+/// Entry returned by [`S3Store::list_versions`] for versioned buckets.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ObjectVersion {
+    /// Content-addressed [`BlobId`] parsed from the S3 key.
+    pub id: BlobId,
+    /// Size, write timestamp, and `version_id` for this specific object version.
+    pub meta: BlobMeta,
+    /// Whether S3 reports this version as the current latest version.
+    pub is_latest: bool,
+}
+
+/// S3-compatible [`BlobStore`] using AWS SigV4 signing and a pluggable [`HttpTransport`].
+pub struct S3Store {
+    config: S3Config,
+    endpoint: ParsedEndpoint,
+    normalized_prefix: String,
+    transport: Arc<dyn HttpTransport>,
+}
+
+impl fmt::Debug for S3Store {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("S3Store")
+            .field("config", &self.config)
+            .field("normalized_prefix", &self.normalized_prefix)
+            .finish()
+    }
+}
+
+impl S3Store {
+    /// Construct an [`S3Store`] backed by [`PlainHttpTransport`].
+    pub fn new(config: S3Config) -> Result<Self, BlobError> {
+        let transport = Arc::new(PlainHttpTransport::new(
+            config.connect_timeout,
+            config.io_timeout,
+        ));
+        Self::with_transport(config, transport)
+    }
+
+    /// Construct an [`S3Store`] with a custom [`HttpTransport`] (e.g. TLS or mock transport).
+    pub fn with_transport(
+        config: S3Config,
+        transport: Arc<dyn HttpTransport>,
+    ) -> Result<Self, BlobError> {
+        validate_bucket_name(&config.bucket)?;
+        if config.region.is_empty() {
+            return Err(BlobError::InvalidConfig(
+                "S3Config region must not be empty".into(),
+            ));
+        }
+        let endpoint = ParsedEndpoint::parse(&config.endpoint)?;
+        let normalized_prefix = match &config.prefix {
+            Some(p) if !p.trim_matches('/').is_empty() => {
+                format!("{}/", p.trim_matches('/'))
+            }
+            _ => String::new(),
+        };
+        Ok(Self {
+            config,
+            endpoint,
+            normalized_prefix,
+            transport,
+        })
+    }
+
+    /// Return the store's configuration.
+    pub fn config(&self) -> &S3Config {
+        &self.config
+    }
+
+    /// Compute the full S3 object key (`<prefix><d|i>/<64-hex>`) for `id`.
+    pub fn object_key(&self, id: &BlobId) -> Result<String, BlobError> {
+        let rel = format_key(id)?;
+        Ok(format!("{}{rel}", self.normalized_prefix))
+    }
+
+    /// Compute the full S3 sidecar key (`<prefix>lm/<class>-<64-hex>.lm`) for `id`.
+    pub fn leaf_manifest_key(&self, id: &BlobId) -> Result<String, BlobError> {
+        let _alg = id.tag.algorithm()?;
+        Ok(format!(
+            "{}lm/{}-{}.lm",
+            self.normalized_prefix,
+            id.tag.class().key_prefix(),
+            hex_encode(&id.digest)
+        ))
+    }
+
+    /// Store a cryptographically verified [`LeafManifest`] sidecar at `<prefix>lm/<class>-<hex>.lm`.
+    pub fn put_leaf_manifest(&self, id: &BlobId, manifest: &LeafManifest) -> Result<(), BlobError> {
+        manifest.verify_id(id)?;
+        let key = self.leaf_manifest_key(id)?;
+        let encoded = manifest.encode();
+        let resp = self.send_signed(
+            "PUT",
+            &key,
+            &[],
+            &[("content-type".into(), "application/octet-stream".into())],
+            encoded,
+        )?;
+        if matches!(resp.status, 200 | 201 | 204) {
+            Ok(())
+        } else {
+            Err(http_status_err(&resp))
+        }
+    }
+
+    /// Fetch and cryptographically verify the [`LeafManifest`] for `id`.
+    ///
+    /// Reads `<prefix>lm/<class>-<hex>.lm` when present; otherwise falls back to fetching the
+    /// blob and deriving the manifest (handling both raw [`DEFAULT_LEAF_SIZE`] blobs and `RVFB`
+    /// framed blobs) and verifying it against `id`.
+    pub fn get_leaf_manifest(&self, id: &BlobId) -> Result<LeafManifest, BlobError> {
+        let _alg = id.tag.algorithm()?;
+        let key = self.leaf_manifest_key(id)?;
+        let resp = self.send_signed("GET", &key, &[], &[], Vec::new())?;
+        if resp.status == 200 {
+            let manifest = LeafManifest::decode(&resp.body)?;
+            manifest.verify_id(id)?;
+            return Ok(manifest);
+        } else if resp.status != 404 {
+            return Err(http_status_err(&resp));
+        }
+
+        let raw = self.get(id)?;
+        let (computed_id, manifest) =
+            LeafManifest::compute(id.tag.class(), &raw, DEFAULT_LEAF_SIZE)?;
+        if computed_id == *id {
+            return Ok(manifest);
+        }
+        if raw.starts_with(&FRAMED_MAGIC)
+            && let Ok(header) = decode_framed_header(&raw)
+            && header.manifest.verify_id(id).is_ok()
+        {
+            return Ok(header.manifest);
+        }
+        Err(BlobError::BlobIdMismatch {
+            expected: *id,
+            actual: computed_id,
+        })
+    }
+
+    /// List all object versions stored in a versioned bucket using `GET /<bucket>?versions`.
+    pub fn list_versions(&self, class: Option<BlobClass>) -> Result<Vec<ObjectVersion>, BlobError> {
+        let classes: &[BlobClass] = match class {
+            Some(BlobClass::Data) => &[BlobClass::Data],
+            Some(BlobClass::Index) => &[BlobClass::Index],
+            None => &[BlobClass::Data, BlobClass::Index],
+        };
+
+        let mut out = Vec::new();
+        for &cls in classes {
+            let list_prefix = format!("{}{}/", self.normalized_prefix, cls.key_prefix());
+            let mut key_marker: Option<String> = None;
+            let mut version_id_marker: Option<String> = None;
+
+            loop {
+                let mut query = vec![
+                    ("versions".into(), String::new()),
+                    ("prefix".into(), list_prefix.clone()),
+                ];
+                if let Some(km) = &key_marker {
+                    query.push(("key-marker".into(), km.clone()));
+                }
+                if let Some(vm) = &version_id_marker {
+                    query.push(("version-id-marker".into(), vm.clone()));
+                }
+
+                let resp = self.send_signed("GET", "", &query, &[], Vec::new())?;
+                if resp.status != 200 {
+                    return Err(http_status_err(&resp));
+                }
+                let xml = std::str::from_utf8(&resp.body).map_err(|e| {
+                    BlobError::InvalidFormat(format!("ListObjectVersions XML is not UTF-8: {e}"))
+                })?;
+
+                for block in iter_xml_blocks(xml, "Version") {
+                    let Some(raw_key) = parse_xml_tag(block, "Key") else {
+                        continue;
+                    };
+                    let Some(rel_key) = raw_key.strip_prefix(&self.normalized_prefix) else {
+                        continue;
+                    };
+                    let Ok(id) = parse_key(rel_key) else {
+                        continue;
+                    };
+                    let size = parse_xml_tag(block, "Size")
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .unwrap_or(0);
+                    let last_written_unix_ms = parse_xml_tag(block, "LastModified")
+                        .and_then(|s| parse_iso8601_utc_ms(&s))
+                        .unwrap_or(0);
+                    let version_id = parse_xml_tag(block, "VersionId")
+                        .filter(|v| !v.is_empty() && v != "null")
+                        .or_else(|| parse_xml_tag(block, "ETag").map(|e| normalize_etag(&e)));
+                    let is_latest = parse_xml_tag(block, "IsLatest")
+                        .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+
+                    out.push(ObjectVersion {
+                        id,
+                        meta: BlobMeta {
+                            size,
+                            last_written_unix_ms,
+                            version_id,
+                        },
+                        is_latest,
+                    });
+                }
+
+                let truncated = parse_xml_tag(xml, "IsTruncated")
+                    .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+                if !truncated {
+                    break;
+                }
+                key_marker = parse_xml_tag(xml, "NextKeyMarker").filter(|s| !s.is_empty());
+                version_id_marker =
+                    parse_xml_tag(xml, "NextVersionIdMarker").filter(|s| !s.is_empty());
+                if key_marker.is_none() {
+                    break;
+                }
+            }
+        }
+
+        out.sort_by(|a, b| {
+            a.id.cmp(&b.id)
+                .then_with(|| a.meta.version_id.cmp(&b.meta.version_id))
+        });
+        Ok(out)
+    }
+
+    fn send_signed(
+        &self,
+        method: &str,
+        key: &str,
+        query: &[(String, String)],
+        extra_headers: &[(String, String)],
+        body: Vec<u8>,
+    ) -> Result<HttpResponse, BlobError> {
+        let creds = self.config.credentials();
+        let req = self.endpoint.build_signed_request(
+            &self.config.bucket,
+            self.config.path_style,
+            key,
+            method,
+            query,
+            extra_headers,
+            body,
+            &self.config.region,
+            &creds,
+        );
+        self.transport.send(req)
+    }
+
+    fn extract_version_id(&self, resp: &HttpResponse) -> Option<String> {
+        let header_vid = resp
+            .header("x-amz-version-id")
+            .map(str::trim)
+            .filter(|v| !v.is_empty() && *v != "null")
+            .map(str::to_owned);
+        let etag = resp
+            .header("etag")
+            .map(normalize_etag)
+            .filter(|e| !e.is_empty());
+
+        if self.config.versioned {
+            header_vid.or(etag)
+        } else {
+            etag
+        }
+    }
+}
+
+impl BlobStore for S3Store {
+    fn put(&self, id: &BlobId, data: &[u8]) -> Result<BlobMeta, BlobError> {
+        let key = self.object_key(id)?;
+        let resp = self.send_signed(
+            "PUT",
+            &key,
+            &[],
+            &[("content-type".into(), "application/octet-stream".into())],
+            data.to_vec(),
+        )?;
+        if !matches!(resp.status, 200 | 201 | 204) {
+            return Err(http_status_err(&resp));
+        }
+
+        let last_written_unix_ms = resp
+            .header("last-modified")
+            .and_then(parse_http_date_ms)
+            .or_else(|| resp.header("date").and_then(parse_http_date_ms))
+            .unwrap_or_else(now_unix_ms);
+
+        let version_id = self.extract_version_id(&resp);
+        Ok(BlobMeta {
+            size: data.len() as u64,
+            last_written_unix_ms,
+            version_id,
+        })
+    }
+
+    fn get(&self, id: &BlobId) -> Result<Vec<u8>, BlobError> {
+        let key = self.object_key(id)?;
+        let resp = self.send_signed("GET", &key, &[], &[], Vec::new())?;
+        match resp.status {
+            200 => Ok(resp.body),
+            404 => Err(BlobError::NotFound(*id)),
+            _ => Err(http_status_err(&resp)),
+        }
+    }
+
+    fn get_range(&self, id: &BlobId, offset: u64, len: usize) -> Result<Vec<u8>, BlobError> {
+        let key = self.object_key(id)?;
+        let len_u64 = len as u64;
+
+        // HTTP Range header is inclusive and cannot represent a zero-length slice directly;
+        // verify existence and bounds via HEAD instead.
+        if len == 0 {
+            let Some(meta) = self.head(id)? else {
+                return Err(BlobError::NotFound(*id));
+            };
+            if offset > meta.size {
+                return Err(BlobError::OutOfBounds {
+                    offset,
+                    len: 0,
+                    total: meta.size,
+                });
+            }
+            return Ok(Vec::new());
+        }
+
+        let end_inclusive = match offset.checked_add(len_u64 - 1) {
+            Some(e) => e,
+            None => {
+                let Some(meta) = self.head(id)? else {
+                    return Err(BlobError::NotFound(*id));
+                };
+                return Err(BlobError::OutOfBounds {
+                    offset,
+                    len: len_u64,
+                    total: meta.size,
+                });
+            }
+        };
+
+        let range_val = format!("bytes={offset}-{end_inclusive}");
+        let resp =
+            self.send_signed("GET", &key, &[], &[("range".into(), range_val)], Vec::new())?;
+        match resp.status {
+            206 => {
+                if resp.body.len() != len {
+                    let total = resp
+                        .header("content-range")
+                        .and_then(parse_content_range_total)
+                        .unwrap_or_else(|| offset.saturating_add(resp.body.len() as u64));
+                    return Err(BlobError::OutOfBounds {
+                        offset,
+                        len: len_u64,
+                        total,
+                    });
+                }
+                Ok(resp.body)
+            }
+            200 => {
+                let total = resp.body.len() as u64;
+                let end = offset.checked_add(len_u64).ok_or(BlobError::OutOfBounds {
+                    offset,
+                    len: len_u64,
+                    total,
+                })?;
+                if end > total {
+                    return Err(BlobError::OutOfBounds {
+                        offset,
+                        len: len_u64,
+                        total,
+                    });
+                }
+                Ok(resp.body[offset as usize..end as usize].to_vec())
+            }
+            416 => {
+                let total = resp
+                    .header("content-range")
+                    .and_then(parse_content_range_total)
+                    .or_else(|| self.head(id).ok().flatten().map(|m| m.size))
+                    .unwrap_or(0);
+                Err(BlobError::OutOfBounds {
+                    offset,
+                    len: len_u64,
+                    total,
+                })
+            }
+            404 => Err(BlobError::NotFound(*id)),
+            _ => Err(http_status_err(&resp)),
+        }
+    }
+
+    fn head(&self, id: &BlobId) -> Result<Option<BlobMeta>, BlobError> {
+        let key = self.object_key(id)?;
+        let resp = self.send_signed("HEAD", &key, &[], &[], Vec::new())?;
+        match resp.status {
+            200 => {
+                let size = resp
+                    .header("content-length")
+                    .ok_or_else(|| {
+                        BlobError::InvalidFormat("HEAD response missing Content-Length".into())
+                    })?
+                    .parse::<u64>()
+                    .map_err(|e| {
+                        BlobError::InvalidFormat(format!("invalid HEAD Content-Length: {e}"))
+                    })?;
+                let last_written_unix_ms = resp
+                    .header("last-modified")
+                    .and_then(parse_http_date_ms)
+                    .or_else(|| resp.header("date").and_then(parse_http_date_ms))
+                    .unwrap_or(0);
+                let version_id = self.extract_version_id(&resp);
+                Ok(Some(BlobMeta {
+                    size,
+                    last_written_unix_ms,
+                    version_id,
+                }))
+            }
+            404 => Ok(None),
+            _ => Err(http_status_err(&resp)),
+        }
+    }
+
+    fn delete(&self, id: &BlobId, expected_version: Option<&str>) -> Result<bool, BlobError> {
+        let key = self.object_key(id)?;
+
+        match (expected_version, self.config.versioned) {
+            (Some(expected), true) => {
+                // Versioned bucket GC serialisation point: DELETE ?versionId=<v> removes ONLY
+                // that exact version; a concurrent rewrite creating a newer version stays intact.
+                let query = vec![("versionId".into(), expected.to_owned())];
+                let resp = self.send_signed("DELETE", &key, &query, &[], Vec::new())?;
+                match resp.status {
+                    200 | 204 => Ok(true),
+                    404 => match self.head(id)? {
+                        Some(current) => Err(BlobError::VersionMismatch {
+                            id: *id,
+                            expected: expected.to_owned(),
+                            actual: current.version_id,
+                        }),
+                        None => Ok(false),
+                    },
+                    _ => Err(http_status_err(&resp)),
+                }
+            }
+            (Some(expected), false) => {
+                let Some(meta) = self.head(id)? else {
+                    return Ok(false);
+                };
+                if meta.version_id.as_deref() != Some(expected) {
+                    return Err(BlobError::VersionMismatch {
+                        id: *id,
+                        expected: expected.to_owned(),
+                        actual: meta.version_id,
+                    });
+                }
+                let resp = self.send_signed("DELETE", &key, &[], &[], Vec::new())?;
+                match resp.status {
+                    200 | 204 => {
+                        if let Ok(lm_key) = self.leaf_manifest_key(id) {
+                            let _ = self.send_signed("DELETE", &lm_key, &[], &[], Vec::new());
+                        }
+                        Ok(true)
+                    }
+                    404 => Ok(false),
+                    _ => Err(http_status_err(&resp)),
+                }
+            }
+            (None, _) => {
+                if self.head(id)?.is_none() {
+                    return Ok(false);
+                }
+                let resp = self.send_signed("DELETE", &key, &[], &[], Vec::new())?;
+                match resp.status {
+                    200 | 204 => {
+                        if let Ok(lm_key) = self.leaf_manifest_key(id) {
+                            let _ = self.send_signed("DELETE", &lm_key, &[], &[], Vec::new());
+                        }
+                        Ok(true)
+                    }
+                    404 => Ok(false),
+                    _ => Err(http_status_err(&resp)),
+                }
+            }
+        }
+    }
+
+    fn list(&self, class: Option<BlobClass>) -> Result<Vec<(BlobId, BlobMeta)>, BlobError> {
+        // On versioned buckets, `ListObjectsV2` only returns ETags rather than real
+        // `x-amz-version-id` tokens. Delegate to `list_versions` and project the latest
+        // version of each blob so callers (including GC sweep) receive real `version_id`s
+        // compatible with conditional `delete(id, meta.version_id.as_deref())`.
+        if self.config.versioned {
+            let mut out: Vec<(BlobId, BlobMeta)> = self
+                .list_versions(class)?
+                .into_iter()
+                .filter(|v| v.is_latest)
+                .map(|v| (v.id, v.meta))
+                .collect();
+            out.sort_by_key(|(id, _)| *id);
+            return Ok(out);
+        }
+
+        let classes: &[BlobClass] = match class {
+            Some(BlobClass::Data) => &[BlobClass::Data],
+            Some(BlobClass::Index) => &[BlobClass::Index],
+            None => &[BlobClass::Data, BlobClass::Index],
+        };
+
+        let mut out = Vec::new();
+        for &cls in classes {
+            let list_prefix = format!("{}{}/", self.normalized_prefix, cls.key_prefix());
+            let mut continuation_token: Option<String> = None;
+
+            loop {
+                let mut query = vec![
+                    ("list-type".into(), "2".into()),
+                    ("prefix".into(), list_prefix.clone()),
+                ];
+                if let Some(tok) = &continuation_token {
+                    query.push(("continuation-token".into(), tok.clone()));
+                }
+
+                let resp = self.send_signed("GET", "", &query, &[], Vec::new())?;
+                if resp.status != 200 {
+                    return Err(http_status_err(&resp));
+                }
+                let xml = std::str::from_utf8(&resp.body).map_err(|e| {
+                    BlobError::InvalidFormat(format!("ListObjectsV2 XML is not UTF-8: {e}"))
+                })?;
+
+                for block in iter_xml_blocks(xml, "Contents") {
+                    let Some(raw_key) = parse_xml_tag(block, "Key") else {
+                        continue;
+                    };
+                    let Some(rel_key) = raw_key.strip_prefix(&self.normalized_prefix) else {
+                        continue;
+                    };
+                    let Ok(id) = parse_key(rel_key) else {
+                        continue;
+                    };
+                    let size = parse_xml_tag(block, "Size")
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .unwrap_or(0);
+                    let last_written_unix_ms = parse_xml_tag(block, "LastModified")
+                        .and_then(|s| parse_iso8601_utc_ms(&s))
+                        .unwrap_or(0);
+                    let version_id = parse_xml_tag(block, "ETag")
+                        .map(|e| normalize_etag(&e))
+                        .filter(|e| !e.is_empty());
+
+                    out.push((
+                        id,
+                        BlobMeta {
+                            size,
+                            last_written_unix_ms,
+                            version_id,
+                        },
+                    ));
+                }
+
+                let truncated = parse_xml_tag(xml, "IsTruncated")
+                    .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+                if !truncated {
+                    break;
+                }
+                continuation_token =
+                    parse_xml_tag(xml, "NextContinuationToken").filter(|s| !s.is_empty());
+                if continuation_token.is_none() {
+                    break;
+                }
+            }
+        }
+
+        out.sort_by_key(|(id, _)| *id);
+        Ok(out)
+    }
+}
+
+fn now_unix_ms() -> u64 {
+    let ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    u64::try_from(ms).unwrap_or(u64::MAX)
+}
+
+pub(crate) fn http_status_err(resp: &HttpResponse) -> BlobError {
+    let body_snippet = String::from_utf8_lossy(&resp.body);
+    let trimmed = body_snippet.trim();
+    let message = if trimmed.is_empty() {
+        resp.reason.clone()
+    } else if trimmed.len() > 256 {
+        let truncated: String = trimmed.chars().take(256).collect();
+        format!("{} ({truncated}...)", resp.reason)
+    } else {
+        format!("{} ({trimmed})", resp.reason)
+    };
+    BlobError::HttpStatus {
+        status: resp.status,
+        message,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Minimal, zero-dependency XML tag extraction for S3 ListObjectsV2/Versions
+// ---------------------------------------------------------------------------
+
+fn iter_xml_blocks<'a>(xml: &'a str, tag: &str) -> Vec<&'a str> {
+    let open_prefix = format!("<{tag}");
+    let close = format!("</{tag}>");
+    let mut blocks = Vec::new();
+    let mut cursor = xml;
+
+    while let Some(start_idx) = cursor.find(&open_prefix) {
+        let after_name = &cursor[start_idx + open_prefix.len()..];
+        let Some(first_ch) = after_name.chars().next() else {
+            break;
+        };
+        if first_ch != '>' && !first_ch.is_ascii_whitespace() {
+            cursor = after_name;
+            continue;
+        }
+        let Some(open_end) = after_name.find('>') else {
+            break;
+        };
+        let content_start = &after_name[open_end + 1..];
+        let Some(close_idx) = content_start.find(&close) else {
+            break;
+        };
+        blocks.push(&content_start[..close_idx]);
+        cursor = &content_start[close_idx + close.len()..];
+    }
+    blocks
+}
+
+fn parse_xml_tag(xml: &str, tag: &str) -> Option<String> {
+    let raw = iter_xml_blocks(xml, tag).into_iter().next()?;
+    Some(xml_unescape(raw))
+}
+
+pub(crate) fn xml_unescape(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp + 1..];
+        if let Some(semi) = after.find(';') {
+            let entity = &after[..semi];
+            match entity {
+                "amp" => out.push('&'),
+                "lt" => out.push('<'),
+                "gt" => out.push('>'),
+                "quot" => out.push('"'),
+                "apos" => out.push('\''),
+                num if num.starts_with("#x") || num.starts_with("#X") => {
+                    if let Ok(code) = u32::from_str_radix(&num[2..], 16)
+                        && let Some(ch) = char::from_u32(code)
+                    {
+                        out.push(ch);
+                    } else {
+                        out.push('&');
+                        out.push_str(entity);
+                        out.push(';');
+                    }
+                }
+                num if let Some(dec) = num.strip_prefix('#') => {
+                    if let Ok(code) = dec.parse::<u32>()
+                        && let Some(ch) = char::from_u32(code)
+                    {
+                        out.push(ch);
+                    } else {
+                        out.push('&');
+                        out.push_str(entity);
+                        out.push(';');
+                    }
+                }
+                _ => {
+                    out.push('&');
+                    out.push_str(entity);
+                    out.push(';');
+                }
+            }
+            rest = &after[semi + 1..];
+        } else {
+            out.push('&');
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+pub(crate) fn xml_escape(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
