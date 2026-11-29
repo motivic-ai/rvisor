@@ -17,3 +17,7 @@ rvisor-kernel-task = { workspace = true }
 
 [lints]
 workspace = true
+
+[[bench]]
+name = "vma_lookup"
+harness = false
