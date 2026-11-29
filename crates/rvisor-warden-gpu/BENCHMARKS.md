@@ -2713,3 +2713,452 @@ record cuda_plain: exit=0
 record cuda_uvm: exit=0
 denied: 113 of 178 distinct calls
 ```
+
+## Three-column scoreboard: native, `runsc --nvproxy`, interposed proxy + broker
+
+Interim record: `nvidia-smi` runs correctly in all three columns; the two CUDA programs do
+not run through the proxy yet (the interposed cells name the blocking call). This section is
+replaced by the first run with every cell correct.
+
+Command, one from a clean checkout on the NVIDIA host (`NVIDIA_USERSPACE_ROOT` only because
+this machine's installed userspace does not match its loaded module):
+`NVIDIA_USERSPACE_ROOT=<dir> crates/rvisor-warden-gpu/tools/native_gpu_scoreboard.sh`.
+Commit `1291ac3`, release profile, rustc 1.100.0, `runsc release-20261123.2`. Machine: KVM
+virtual machine, 15 vCPUs, 47 GiB RAM, one GeForce RTX 5090 (32 GiB) passed through, Ubuntu
+22.04.5, kernel 6.8.0-59, NVIDIA open kernel module 580.95.05 with the matching 580.95.05
+userspace (R580 ABI profile as same-branch fallback), CUDA toolkit 13.0. Exit status 1 (the
+interposed CUDA cells are not correct). Each cell ran 3 times, columns interleaved within a
+round; no other process held the GPU before any run (`gpu_holders_before=0`).
+
+What the columns are:
+
+- `native`: the program on the host kernel with the statistics shim of
+  `native_gpu_trace.sh` preloaded (`NVTRACE_STATS`; it adds about 0.26 us per device ioctl,
+  measured by that script).
+- `runsc-systrap`, `runsc-kvm`: `runsc --nvproxy --network=none` on that platform, the same
+  shim preloaded inside the sandbox, so its times include gVisor's trap and nvproxy cost.
+- `interposed`: the program on the host kernel with `nv_interpose` preloaded: every
+  `/dev/nvidia*` open, ioctl, mmap and poll goes through `NvidiaProxy` and a
+  `rvisor-warden-gpuio` broker child that issues the ioctls. It is the gpu swath's proxy and
+  broker under a native process: no sandbox, no rvisor kernel, no trap cost. It is not an
+  isolation boundary (the process could bypass it). Times are from entering the proxy to its
+  return, in the same format as the shim's.
+
+What it shows:
+
+- `nvidia-smi --query-gpu`: wall time median [min-max] ms: native 1216 [1213-1217],
+  systrap 1243 [1242-1247], kvm 1345 [1332-1354], interposed 1227 [1223-1229]. Under the
+  interposer it lists exactly one GPU, index 0. Its UUID and PCI bus id are the host's
+  (`uuid=as-native, bus=as-native`); under `runsc` the UUID is the host's and the bus id is
+  not. Hiding them is a known gap of the real-layout path, open with the handlers.
+- Time in device ioctls of `nvidia-smi` is not comparable across columns, wall time is:
+  natively, one ioctl (`NV_ESC_WAIT_OPEN_COMPLETE`, `gpu 0xda`, after an `O_NONBLOCK` open of
+  `nvidia0`) holds the adapter's 1 s initialisation; `runsc` and the broker open the node
+  without `O_NONBLOCK`, so the wait lands in the open (`X open ... total_ns=1001701352` in the
+  interposed statistics) and the ioctl takes 18-100 us.
+- Starting the broker child costs about 1.0 ms per process (`X broker_start`).
+- CUDA, both programs: the interposed runs stop at `NV_ESC_RM_ALLOC_MEMORY` with class
+  `NV01_MEMORY_SYSTEM_OS_DESCRIPTOR` (0x71), denied by the proxy, after 471 device ioctls and
+  25 device mmaps through the broker; `cudaMalloc` then returns 46 ("busy or unavailable").
+  The handler is in progress (the interposer's stand-in region backing for it is on this
+  branch).
+- Native CUDA wall times moved between rounds (`cuda_plain` 1384 then 1592 and 1578 ms; an
+  earlier run at `9f4fbb7` gave 1380-1393 ms), wider than the gap to `runsc-systrap`
+  (1429-1432 ms): nothing is decided between native and `runsc` here.
+
+What it decides: nothing yet beyond "the proxy and broker add no measurable wall time to
+`nvidia-smi`" (1227 [1223-1229] against 1216 [1213-1217], 11 ms apart, ranges not
+overlapping, on a program that spends 1 s in adapter initialisation). The per-ioctl
+comparison waits for the CUDA cells.
+
+Raw output (8 lines of cargo's unused-workspace-dependency warnings removed):
+
+```text
+
+######## native_gpu_scoreboard.sh ########
+date_utc: 2026-11-29T21:01:35Z
+commit: 1291ac397606d2cbff238794f10ecee3b26ea619
+kernel: Linux 6.8.0-59-generic x86_64
+PRETTY_NAME="Ubuntu 22.04.5 LTS"
+CPU(s):                               15
+Model name:                           AMD Ryzen 7 9700X 8-Core Processor
+MemTotal:       49524080 kB
+rustc 1.100.0 (0ef1bc386 2026-11-09)
+runs per cell: 3
+
+######## driver and userspace ########
+loaded module: 580.95.05
+installed userspace: 580.178.04
+userspace used: 580.95.05 (unpacked under $NVIDIA_USERSPACE_ROOT, selected by LD_LIBRARY_PATH)
+Cuda compilation tools, release 13.0, V13.0.88
+Build cuda_13.0.r13.0/compiler.36424714_0
+runsc version release-20261123.2
+spec: 1.2.1
+/dev/kvm: present
+
+######## build ########
+--- cargo build nv_interpose + broker + nv_trace_audit
+$ cargo build --quiet --release --manifest-path ./Cargo.toml -p rvisor-warden-gpuio --example nv_interpose --bin rvisor-warden-gpuio -p rvisor-warden-gpu --example nv_trace_audit
+--- cargo build nv_interpose + broker + nv_trace_audit: exit=0 wall_ms=1222
+--- layout tables
+$ sh -c "$0" --driver "$1" --shim-tables > "$2" $TARGET/release/examples/nv_trace_audit 580.95.05 $WORK/nvtrace_tables.h
+--- layout tables: exit=0 wall_ms=1
+--- cc nvtrace.c
+$ cc -O2 -fPIC -shared -pthread -DNVT_TABLES="nvtrace_tables.h" -I$WORK -o $WORK/libnvtrace.so ./crates/rvisor-warden-gpu/tools/native_gpu_trace/nvtrace.c -ldl
+--- cc nvtrace.c: exit=0 wall_ms=202
+--- nvcc cuda_plain.cu
+$ /usr/local/cuda/bin/nvcc -O2 -o $WORK/cuda_plain ./crates/rvisor-warden-gpu/tools/native_gpu_probe/cuda_plain.cu
+--- nvcc cuda_plain.cu: exit=0 wall_ms=418
+--- nvcc cuda_uvm.cu
+$ /usr/local/cuda/bin/nvcc -O2 -o $WORK/cuda_uvm ./crates/rvisor-warden-gpu/tools/native_gpu_probe/cuda_uvm.cu
+--- nvcc cuda_uvm.cu: exit=0 wall_ms=363
+
+######## cells ########
+columns: native = the program on the host kernel (with the statistics shim preloaded);
+  runsc-<platform> = runsc --nvproxy on that platform (shim preloaded inside the sandbox);
+  interposed = the program on the host kernel with nv_interpose preloaded: every /dev/nvidia*
+  call through NvidiaProxy and a broker child. Not a sandbox; no rvisor kernel, no trap cost.
+C column=native workload=nvidia-smi run=1 exit=0 correct=yes wall_ms=1213 ioctls=40 ioctl_us=1001165 gpu_holders_before=0
+    out: 0, NVIDIA GeForce RTX 5090, uuid=as-native, bus=as-native
+    stat: nvstat 1 pid=N mode=native ioctls=40 ioctl_ns=1001165972 samples=40 dropped=0
+    stat: K gpu 0xda 0x0 count=1 total_ns=999616486 p50_ns=999616486 p99_ns=999616486 max_ns=999616486
+    stat: K ctl 0x29 0x0 count=3 total_ns=659418 p50_ns=228869 p99_ns=419359 max_ns=419359
+    stat: K ctl 0x2b 0x80 count=1 total_ns=451548 p50_ns=451548 p99_ns=451548 max_ns=451548
+    stat: K ctl 0x2b 0x2080 count=1 total_ns=220890 p50_ns=220890 p99_ns=220890 max_ns=220890
+    stat: K uvm 0x30000001 0x0 count=1 total_ns=60970 p50_ns=60970 p99_ns=60970 max_ns=60970
+    stat: K ctl 0x2a 0x20800406 count=2 total_ns=26370 p50_ns=14070 p99_ns=14070 max_ns=14070
+    stat: K ctl 0x2a 0x214 count=2 total_ns=22150 p50_ns=15690 p99_ns=15690 max_ns=15690
+    stat: K ctl 0x2b 0x0 count=1 total_ns=16780 p50_ns=16780 p99_ns=16780 max_ns=16780
+C column=runsc-systrap workload=nvidia-smi run=1 exit=0 correct=yes wall_ms=1247 ioctls=37 ioctl_us=1727 gpu_holders_before=0
+    out: 0, NVIDIA GeForce RTX 5090, uuid=as-native, bus=differs
+    stat: nvstat 1 pid=N mode=native ioctls=37 ioctl_ns=1727626 samples=37 dropped=0
+    stat: K ctl 0x29 0x0 count=3 total_ns=677958 p50_ns=233490 p99_ns=407338 max_ns=407338
+    stat: K ctl 0x2b 0x80 count=1 total_ns=457459 p50_ns=457459 p99_ns=457459 max_ns=457459
+    stat: K ctl 0x2b 0x2080 count=1 total_ns=241460 p50_ns=241460 p99_ns=241460 max_ns=241460
+    stat: K ctl 0x2a 0x214 count=2 total_ns=49160 p50_ns=30050 p99_ns=30050 max_ns=30050
+    stat: K uvm 0x30000001 0x0 count=1 total_ns=44830 p50_ns=44830 p99_ns=44830 max_ns=44830
+    stat: K ctl 0x2a 0x20800406 count=2 total_ns=38740 p50_ns=23910 p99_ns=23910 max_ns=23910
+    stat: K ctl 0x2b 0x0 count=1 total_ns=33230 p50_ns=33230 p99_ns=33230 max_ns=33230
+    stat: K gpu 0xda 0x0 count=1 total_ns=21460 p50_ns=21460 p99_ns=21460 max_ns=21460
+C column=runsc-kvm workload=nvidia-smi run=1 exit=0 correct=yes wall_ms=1345 ioctls=37 ioctl_us=2598 gpu_holders_before=0
+    out: 0, NVIDIA GeForce RTX 5090, uuid=as-native, bus=differs
+    stat: nvstat 1 pid=N mode=native ioctls=37 ioctl_ns=2598146 samples=37 dropped=0
+    stat: K ctl 0x29 0x0 count=3 total_ns=713737 p50_ns=240079 p99_ns=399069 max_ns=399069
+    stat: K ctl 0x2b 0x80 count=1 total_ns=525100 p50_ns=525100 p99_ns=525100 max_ns=525100
+    stat: K ctl 0x2b 0x2080 count=1 total_ns=273420 p50_ns=273420 p99_ns=273420 max_ns=273420
+    stat: K ctl 0x2a 0x214 count=2 total_ns=166030 p50_ns=108710 p99_ns=108710 max_ns=108710
+    stat: K ctl 0x2b 0x0 count=1 total_ns=111161 p50_ns=111161 p99_ns=111161 max_ns=111161
+    stat: K ctl 0x2a 0x20800406 count=2 total_ns=108418 p50_ns=86729 p99_ns=86729 max_ns=86729
+    stat: K ctl 0xd2 0x0 count=1 total_ns=89611 p50_ns=89611 p99_ns=89611 max_ns=89611
+    stat: K gpu 0xda 0x0 count=1 total_ns=70760 p50_ns=70760 p99_ns=70760 max_ns=70760
+C column=interposed workload=nvidia-smi run=1 exit=0 correct=yes wall_ms=1227 ioctls=38 ioctl_us=2421 gpu_holders_before=0
+    out: 0, NVIDIA GeForce RTX 5090, uuid=as-native, bus=as-native
+    stat: nvstat 1 pid=N mode=interposed ioctls=38 ioctl_ns=2421630
+    stat: X copy count=145 total_ns=58869
+    stat: X mmap count=0 total_ns=0
+    stat: X open count=6 total_ns=1001701352
+    stat: X broker_start count=1 total_ns=1001486
+    stat: K ctl 0x29 0x0 count=3 total_ns=714547 p50_ns=237229 p99_ns=415379 max_ns=415379
+    stat: K ctl 0x2b 0x80 count=1 total_ns=445129 p50_ns=445129 p99_ns=445129 max_ns=445129
+    stat: K ctl 0x2b 0x2080 count=1 total_ns=333288 p50_ns=333288 p99_ns=333288 max_ns=333288
+    stat: K ctl 0x2a 0x215 count=1 total_ns=118409 p50_ns=118409 p99_ns=118409 max_ns=118409
+    stat: K ctl 0x2a 0x214 count=2 total_ns=112009 p50_ns=88089 p99_ns=88089 max_ns=88089
+    stat: K gpu 0xc9 0x0 count=2 total_ns=107919 p50_ns=61760 p99_ns=61760 max_ns=61760
+    stat: K uvm 0x30000001 0x0 count=1 total_ns=100259 p50_ns=100259 p99_ns=100259 max_ns=100259
+    stat: K gpu 0xda 0x0 count=1 total_ns=93390 p50_ns=93390 p99_ns=93390 max_ns=93390
+    log: refused open /dev/nvidia-caps/nvidia-cap1: errno 2
+    log: refused open /dev/nvidia-caps/nvidia-cap1: errno 2
+    log: refused open /dev/nvidia-caps/nvidia-cap2: errno 2
+    log: refused open /dev/nvidia-caps/nvidia-cap2: errno 2
+    log: refused gpu 0xc23046d7 sub=0x0 nested=0: ioctl parameter validation failed: NV_ESC_NUMA_INFO: host NUMA topology is not shown
+C column=native workload=nvidia-smi run=2 exit=0 correct=yes wall_ms=1217 ioctls=40 ioctl_us=1002026 gpu_holders_before=0
+C column=runsc-systrap workload=nvidia-smi run=2 exit=0 correct=yes wall_ms=1242 ioctls=37 ioctl_us=1797 gpu_holders_before=0
+C column=runsc-kvm workload=nvidia-smi run=2 exit=0 correct=yes wall_ms=1332 ioctls=37 ioctl_us=2604 gpu_holders_before=0
+C column=interposed workload=nvidia-smi run=2 exit=0 correct=yes wall_ms=1223 ioctls=38 ioctl_us=2375 gpu_holders_before=0
+C column=native workload=nvidia-smi run=3 exit=0 correct=yes wall_ms=1216 ioctls=40 ioctl_us=999833 gpu_holders_before=0
+C column=runsc-systrap workload=nvidia-smi run=3 exit=0 correct=yes wall_ms=1243 ioctls=37 ioctl_us=1747 gpu_holders_before=0
+C column=runsc-kvm workload=nvidia-smi run=3 exit=0 correct=yes wall_ms=1354 ioctls=37 ioctl_us=2510 gpu_holders_before=0
+C column=interposed workload=nvidia-smi run=3 exit=0 correct=yes wall_ms=1229 ioctls=38 ioctl_us=2250 gpu_holders_before=0
+C column=native workload=cuda_plain run=1 exit=0 correct=yes wall_ms=1384 ioctls=414 ioctl_us=102032 gpu_holders_before=0
+    out: cuda_plain: OK n=4194304 mismatches=0
+    stat: nvstat 1 pid=N mode=native ioctls=414 ioctl_ns=102032496 samples=414 dropped=0
+    stat: K uvm 0x25 0x0 count=1 total_ns=48255807 p50_ns=48255807 p99_ns=48255807 max_ns=48255807
+    stat: K uvm 0x1b 0x0 count=16 total_ns=14426499 p50_ns=968407 p99_ns=1506946 max_ns=1506946
+    stat: K ctl 0x2b 0xc96f count=16 total_ns=10093248 p50_ns=596418 p99_ns=899728 max_ns=899728
+    stat: K ctl 0x2b 0x3e count=22 total_ns=5877496 p50_ns=5920 p99_ns=4752066 max_ns=4752066
+    stat: K ctl 0x2b 0xcec0 count=8 total_ns=2830372 p50_ns=297040 p99_ns=711548 max_ns=711548
+    stat: K ctl 0x2a 0x801909 count=1 total_ns=2527903 p50_ns=2527903 p99_ns=2527903 max_ns=2527903
+    stat: K ctl 0x2b 0xa06c count=3 total_ns=2014933 p50_ns=655008 p99_ns=706588 max_ns=706588
+    stat: K ctl 0x2b 0xcab5 count=12 total_ns=1819444 p50_ns=154600 p99_ns=189899 max_ns=189899
+C column=runsc-systrap workload=cuda_plain run=1 exit=0 correct=yes wall_ms=1432 ioctls=411 ioctl_us=107927 gpu_holders_before=0
+    out: cuda_plain: OK n=4194304 mismatches=0
+    stat: nvstat 1 pid=N mode=native ioctls=411 ioctl_ns=107927688 samples=411 dropped=0
+    stat: K uvm 0x25 0x0 count=1 total_ns=48069078 p50_ns=48069078 p99_ns=48069078 max_ns=48069078
+    stat: K uvm 0x1b 0x0 count=16 total_ns=14488160 p50_ns=977887 p99_ns=1538785 max_ns=1538785
+    stat: K ctl 0x2b 0xc96f count=16 total_ns=10279953 p50_ns=598129 p99_ns=902857 max_ns=902857
+    stat: K ctl 0x2b 0x3e count=22 total_ns=5363506 p50_ns=9660 p99_ns=4131178 max_ns=4131178
+    stat: K ctl 0x2b 0xcec0 count=8 total_ns=3601828 p50_ns=407909 p99_ns=726578 max_ns=726578
+    stat: K ctl 0x2b 0xcab5 count=12 total_ns=3140393 p50_ns=268899 p99_ns=307779 max_ns=307779
+    stat: K ctl 0x2a 0x801909 count=1 total_ns=2666773 p50_ns=2666773 p99_ns=2666773 max_ns=2666773
+    stat: K ctl 0x2b 0xa06c count=3 total_ns=2263114 p50_ns=757228 p99_ns=845428 max_ns=845428
+C column=runsc-kvm workload=cuda_plain run=1 exit=0 correct=yes wall_ms=1712 ioctls=411 ioctl_us=117663 gpu_holders_before=0
+    out: cuda_plain: OK n=4194304 mismatches=0
+    stat: nvstat 1 pid=N mode=native ioctls=411 ioctl_ns=117663543 samples=411 dropped=0
+    stat: K uvm 0x25 0x0 count=1 total_ns=48275606 p50_ns=48275606 p99_ns=48275606 max_ns=48275606
+    stat: K uvm 0x1b 0x0 count=16 total_ns=15123847 p50_ns=1000318 p99_ns=1550265 max_ns=1550265
+    stat: K ctl 0x2b 0xc96f count=16 total_ns=10780942 p50_ns=614808 p99_ns=961538 max_ns=961538
+    stat: K ctl 0x2b 0x3e count=22 total_ns=5754653 p50_ns=22340 p99_ns=4223528 max_ns=4223528
+    stat: K ctl 0x2a 0x2080200a count=1 total_ns=3708210 p50_ns=3708210 p99_ns=3708210 max_ns=3708210
+    stat: K ctl 0x2b 0xcec0 count=8 total_ns=3545262 p50_ns=402929 p99_ns=733649 max_ns=733649
+    stat: K ctl 0x2b 0xcab5 count=12 total_ns=3193843 p50_ns=254050 p99_ns=347169 max_ns=347169
+    stat: K ctl 0x2a 0x801909 count=1 total_ns=2792092 p50_ns=2792092 p99_ns=2792092 max_ns=2792092
+C column=interposed workload=cuda_plain run=1 exit=1 correct=no wall_ms=1158 ioctls=471 ioctl_us=142582 gpu_holders_before=0
+    out: cuda_plain: FAIL cudaMalloc: 46 CUDA-capable device(s) is/are busy or unavailable
+    stat: nvstat 1 pid=N mode=interposed ioctls=471 ioctl_ns=142582461
+    stat: X copy count=1720 total_ns=531908
+    stat: X mmap count=25 total_ns=873878
+    stat: X open count=35 total_ns=1002057895
+    stat: X broker_start count=1 total_ns=991027
+    stat: D frontend 0x27 count=1
+    stat: K uvm 0x25 0x0 count=1 total_ns=48344283 p50_ns=48344283 p99_ns=48344283 max_ns=48344283
+    stat: K ctl 0x29 0x0 count=72 total_ns=25327114 p50_ns=433819 p99_ns=1271387 max_ns=1271387
+    stat: K uvm 0x1b 0x0 count=16 total_ns=14190699 p50_ns=931567 p99_ns=1540076 max_ns=1540076
+    stat: K uvm 0x1c 0x0 count=16 total_ns=13748802 p50_ns=834807 p99_ns=1178607 max_ns=1178607
+    stat: K ctl 0x2b 0xc96f count=16 total_ns=10629022 p50_ns=615488 p99_ns=916528 max_ns=916528
+    stat: K ctl 0x2b 0x3e count=20 total_ns=5050166 p50_ns=22391 p99_ns=4154148 max_ns=4154148
+    stat: K ctl 0x2b 0xcec0 count=8 total_ns=3539572 p50_ns=407879 p99_ns=716798 max_ns=716798
+    stat: K ctl 0x2b 0xcab5 count=12 total_ns=3061910 p50_ns=265789 p99_ns=314139 max_ns=314139
+    log: refused gpu 0xc23046d7 sub=0x0 nested=0: ioctl parameter validation failed: NV_ESC_NUMA_INFO: host NUMA topology is not shown
+    log: refused gpu 0xc0384627 sub=0x0 nested=0: ioctl 0x71 denied (required capabilities: 0x0)
+    log: denied frontend 0x27 count=1
+C column=native workload=cuda_plain run=2 exit=0 correct=yes wall_ms=1592 ioctls=414 ioctl_us=100740 gpu_holders_before=0
+C column=runsc-systrap workload=cuda_plain run=2 exit=0 correct=yes wall_ms=1429 ioctls=411 ioctl_us=110885 gpu_holders_before=0
+C column=runsc-kvm workload=cuda_plain run=2 exit=0 correct=yes wall_ms=1710 ioctls=411 ioctl_us=116277 gpu_holders_before=0
+C column=interposed workload=cuda_plain run=2 exit=1 correct=no wall_ms=1156 ioctls=471 ioctl_us=144896 gpu_holders_before=0
+    out: cuda_plain: FAIL cudaMalloc: 46 CUDA-capable device(s) is/are busy or unavailable
+    stat: nvstat 1 pid=N mode=interposed ioctls=471 ioctl_ns=144896104
+    stat: X copy count=1720 total_ns=579612
+    stat: X mmap count=25 total_ns=1019088
+    stat: X open count=35 total_ns=997312017
+    stat: X broker_start count=1 total_ns=1020577
+    stat: D frontend 0x27 count=1
+    stat: K uvm 0x25 0x0 count=1 total_ns=48368640 p50_ns=48368640 p99_ns=48368640 max_ns=48368640
+    stat: K ctl 0x29 0x0 count=72 total_ns=25445107 p50_ns=425249 p99_ns=1266266 max_ns=1266266
+    stat: K uvm 0x1b 0x0 count=16 total_ns=15065697 p50_ns=968818 p99_ns=1669115 max_ns=1669115
+    stat: K uvm 0x1c 0x0 count=16 total_ns=13145520 p50_ns=820826 p99_ns=1177177 max_ns=1177177
+    stat: K ctl 0x2b 0xc96f count=16 total_ns=10528617 p50_ns=614148 p99_ns=919267 max_ns=919267
+    stat: K ctl 0x2b 0x3e count=20 total_ns=5768495 p50_ns=25950 p99_ns=4750866 max_ns=4750866
+    stat: K ctl 0x2b 0xcec0 count=8 total_ns=3898449 p50_ns=416359 p99_ns=1003757 max_ns=1003757
+    stat: K ctl 0x2b 0xcab5 count=12 total_ns=3179912 p50_ns=255799 p99_ns=303279 max_ns=303279
+    log: refused gpu 0xc23046d7 sub=0x0 nested=0: ioctl parameter validation failed: NV_ESC_NUMA_INFO: host NUMA topology is not shown
+    log: refused gpu 0xc0384627 sub=0x0 nested=0: ioctl 0x71 denied (required capabilities: 0x0)
+    log: denied frontend 0x27 count=1
+C column=native workload=cuda_plain run=3 exit=0 correct=yes wall_ms=1578 ioctls=414 ioctl_us=103929 gpu_holders_before=0
+C column=runsc-systrap workload=cuda_plain run=3 exit=0 correct=yes wall_ms=1432 ioctls=411 ioctl_us=109817 gpu_holders_before=0
+C column=runsc-kvm workload=cuda_plain run=3 exit=0 correct=yes wall_ms=1715 ioctls=411 ioctl_us=117487 gpu_holders_before=0
+C column=interposed workload=cuda_plain run=3 exit=1 correct=no wall_ms=1160 ioctls=471 ioctl_us=144243 gpu_holders_before=0
+    out: cuda_plain: FAIL cudaMalloc: 46 CUDA-capable device(s) is/are busy or unavailable
+    stat: nvstat 1 pid=N mode=interposed ioctls=471 ioctl_ns=144243647
+    stat: X copy count=1720 total_ns=541568
+    stat: X mmap count=25 total_ns=902757
+    stat: X open count=35 total_ns=1001866549
+    stat: X broker_start count=1 total_ns=1026137
+    stat: D frontend 0x27 count=1
+    stat: K uvm 0x25 0x0 count=1 total_ns=48510947 p50_ns=48510947 p99_ns=48510947 max_ns=48510947
+    stat: K ctl 0x29 0x0 count=72 total_ns=25369142 p50_ns=426569 p99_ns=1218657 max_ns=1218657
+    stat: K uvm 0x1b 0x0 count=16 total_ns=15428484 p50_ns=970536 p99_ns=1671316 max_ns=1671316
+    stat: K uvm 0x1c 0x0 count=16 total_ns=13718780 p50_ns=835847 p99_ns=1175927 max_ns=1175927
+    stat: K ctl 0x2b 0xc96f count=16 total_ns=10768877 p50_ns=628818 p99_ns=925237 max_ns=925237
+    stat: K ctl 0x2b 0x3e count=20 total_ns=5122734 p50_ns=28120 p99_ns=4014488 max_ns=4014488
+    stat: K ctl 0x2b 0xcec0 count=8 total_ns=3603160 p50_ns=415569 p99_ns=706598 max_ns=706598
+    stat: K ctl 0x2b 0xcab5 count=12 total_ns=3291135 p50_ns=263480 p99_ns=324150 max_ns=324150
+    log: refused gpu 0xc23046d7 sub=0x0 nested=0: ioctl parameter validation failed: NV_ESC_NUMA_INFO: host NUMA topology is not shown
+    log: refused gpu 0xc0384627 sub=0x0 nested=0: ioctl 0x71 denied (required capabilities: 0x0)
+    log: denied frontend 0x27 count=1
+C column=native workload=cuda_uvm run=1 exit=0 correct=yes wall_ms=1585 ioctls=416 ioctl_us=105364 gpu_holders_before=0
+    out: cuda_uvm: OK n=4194304 mismatches=0 device="NVIDIA GeForce RTX 5090" sm_120
+    stat: nvstat 1 pid=N mode=native ioctls=416 ioctl_ns=105364230 samples=416 dropped=0
+    stat: K uvm 0x25 0x0 count=1 total_ns=48003507 p50_ns=48003507 p99_ns=48003507 max_ns=48003507
+    stat: K uvm 0x1b 0x0 count=16 total_ns=14004248 p50_ns=934767 p99_ns=1504846 max_ns=1504846
+    stat: K ctl 0x2b 0xc96f count=16 total_ns=10177171 p50_ns=616108 p99_ns=868798 max_ns=868798
+    stat: K ctl 0x2b 0x3e count=22 total_ns=5403327 p50_ns=5690 p99_ns=4281128 max_ns=4281128
+    stat: K ctl 0x2b 0x0 count=2 total_ns=4206398 p50_ns=4203468 p99_ns=4203468 max_ns=4203468
+    stat: K ctl 0x2b 0xcec0 count=8 total_ns=2751631 p50_ns=301889 p99_ns=708997 max_ns=708997
+    stat: K ctl 0x2a 0x801909 count=1 total_ns=2586873 p50_ns=2586873 p99_ns=2586873 max_ns=2586873
+    stat: K ctl 0x2b 0xa06c count=3 total_ns=2019982 p50_ns=650287 p99_ns=745717 max_ns=745717
+C column=runsc-systrap workload=cuda_uvm run=1 exit=0 correct=yes wall_ms=1429 ioctls=413 ioctl_us=108089 gpu_holders_before=0
+    out: cuda_uvm: OK n=4194304 mismatches=0 device="NVIDIA GeForce RTX 5090" sm_120
+    stat: nvstat 1 pid=N mode=native ioctls=413 ioctl_ns=108089096 samples=413 dropped=0
+    stat: K uvm 0x25 0x0 count=1 total_ns=48035609 p50_ns=48035609 p99_ns=48035609 max_ns=48035609
+    stat: K uvm 0x1b 0x0 count=16 total_ns=14411388 p50_ns=951038 p99_ns=1533345 max_ns=1533345
+    stat: K ctl 0x2b 0xc96f count=16 total_ns=10349151 p50_ns=600018 p99_ns=915477 max_ns=915477
+    stat: K ctl 0x2b 0x3e count=22 total_ns=5498960 p50_ns=13879 p99_ns=4468097 max_ns=4468097
+    stat: K ctl 0x2b 0xcec0 count=8 total_ns=3518170 p50_ns=399829 p99_ns=697808 max_ns=697808
+    stat: K ctl 0x2b 0xcab5 count=12 total_ns=3177680 p50_ns=274350 p99_ns=321699 max_ns=321699
+    stat: K ctl 0x2a 0x801909 count=1 total_ns=2580482 p50_ns=2580482 p99_ns=2580482 max_ns=2580482
+    stat: K ctl 0x2b 0xa06c count=3 total_ns=2374252 p50_ns=798617 p99_ns=900767 max_ns=900767
+C column=runsc-kvm workload=cuda_uvm run=1 exit=0 correct=yes wall_ms=1762 ioctls=413 ioctl_us=116468 gpu_holders_before=0
+    out: cuda_uvm: OK n=4194304 mismatches=0 device="NVIDIA GeForce RTX 5090" sm_120
+    stat: nvstat 1 pid=N mode=native ioctls=413 ioctl_ns=116468398 samples=413 dropped=0
+    stat: K uvm 0x25 0x0 count=1 total_ns=47504991 p50_ns=47504991 p99_ns=47504991 max_ns=47504991
+    stat: K uvm 0x1b 0x0 count=16 total_ns=15407273 p50_ns=977137 p99_ns=1522825 max_ns=1522825
+    stat: K ctl 0x2b 0xc96f count=16 total_ns=10578631 p50_ns=613788 p99_ns=922128 max_ns=922128
+    stat: K ctl 0x2b 0x3e count=22 total_ns=6154934 p50_ns=23629 p99_ns=4555597 max_ns=4555597
+    stat: K ctl 0x2a 0x801909 count=1 total_ns=4145137 p50_ns=4145137 p99_ns=4145137 max_ns=4145137
+    stat: K ctl 0x2b 0xcec0 count=8 total_ns=3591658 p50_ns=407349 p99_ns=725478 max_ns=725478
+    stat: K ctl 0x2b 0xcab5 count=12 total_ns=3225905 p50_ns=255899 p99_ns=356909 max_ns=356909
+    stat: K uvm 0x21 0x0 count=27 total_ns=2639372 p50_ns=67100 p99_ns=450189 max_ns=450189
+C column=interposed workload=cuda_uvm run=1 exit=1 correct=no wall_ms=1152 ioctls=471 ioctl_us=142914 gpu_holders_before=0
+    out: cuda_uvm: FAIL cudaMallocManaged: 46 CUDA-capable device(s) is/are busy or unavailable
+    stat: nvstat 1 pid=N mode=interposed ioctls=471 ioctl_ns=142914669
+    stat: X copy count=1720 total_ns=527328
+    stat: X mmap count=25 total_ns=885466
+    stat: X open count=35 total_ns=1000613336
+    stat: X broker_start count=1 total_ns=960677
+    stat: D frontend 0x27 count=1
+    stat: K uvm 0x25 0x0 count=1 total_ns=48192074 p50_ns=48192074 p99_ns=48192074 max_ns=48192074
+    stat: K ctl 0x29 0x0 count=72 total_ns=25004859 p50_ns=415490 p99_ns=1469086 max_ns=1469086
+    stat: K uvm 0x1b 0x0 count=16 total_ns=14274956 p50_ns=933277 p99_ns=1628765 max_ns=1628765
+    stat: K uvm 0x1c 0x0 count=16 total_ns=13286098 p50_ns=819098 p99_ns=1093846 max_ns=1093846
+    stat: K ctl 0x2b 0xc96f count=16 total_ns=10584944 p50_ns=613689 p99_ns=907167 max_ns=907167
+    stat: K ctl 0x2b 0x3e count=20 total_ns=5826141 p50_ns=25940 p99_ns=4702886 max_ns=4702886
+    stat: K ctl 0x2b 0xcec0 count=8 total_ns=3552791 p50_ns=408059 p99_ns=723179 max_ns=723179
+    stat: K ctl 0x2b 0xcab5 count=12 total_ns=3218772 p50_ns=267129 p99_ns=314379 max_ns=314379
+    log: refused gpu 0xc23046d7 sub=0x0 nested=0: ioctl parameter validation failed: NV_ESC_NUMA_INFO: host NUMA topology is not shown
+    log: refused gpu 0xc0384627 sub=0x0 nested=0: ioctl 0x71 denied (required capabilities: 0x0)
+    log: denied frontend 0x27 count=1
+C column=native workload=cuda_uvm run=2 exit=0 correct=yes wall_ms=1578 ioctls=416 ioctl_us=106507 gpu_holders_before=0
+C column=runsc-systrap workload=cuda_uvm run=2 exit=0 correct=yes wall_ms=1433 ioctls=413 ioctl_us=110150 gpu_holders_before=0
+C column=runsc-kvm workload=cuda_uvm run=2 exit=0 correct=yes wall_ms=1753 ioctls=413 ioctl_us=117778 gpu_holders_before=0
+C column=interposed workload=cuda_uvm run=2 exit=1 correct=no wall_ms=1152 ioctls=471 ioctl_us=144148 gpu_holders_before=0
+    out: cuda_uvm: FAIL cudaMallocManaged: 46 CUDA-capable device(s) is/are busy or unavailable
+    stat: nvstat 1 pid=N mode=interposed ioctls=471 ioctl_ns=144148586
+    stat: X copy count=1720 total_ns=526693
+    stat: X mmap count=25 total_ns=933574
+    stat: X open count=35 total_ns=998637543
+    stat: X broker_start count=1 total_ns=989717
+    stat: D frontend 0x27 count=1
+    stat: K uvm 0x25 0x0 count=1 total_ns=48421081 p50_ns=48421081 p99_ns=48421081 max_ns=48421081
+    stat: K ctl 0x29 0x0 count=72 total_ns=25613668 p50_ns=440110 p99_ns=1433085 max_ns=1433085
+    stat: K uvm 0x1b 0x0 count=16 total_ns=14643726 p50_ns=930176 p99_ns=1606586 max_ns=1606586
+    stat: K uvm 0x1c 0x0 count=16 total_ns=14029107 p50_ns=829068 p99_ns=1179447 max_ns=1179447
+    stat: K ctl 0x2b 0xc96f count=16 total_ns=10518729 p50_ns=615597 p99_ns=912757 max_ns=912757
+    stat: K ctl 0x2b 0x3e count=20 total_ns=5556224 p50_ns=26000 p99_ns=4470566 max_ns=4470566
+    stat: K ctl 0x2b 0xcec0 count=8 total_ns=3620717 p50_ns=413448 p99_ns=720088 max_ns=720088
+    stat: K ctl 0x2b 0xcab5 count=12 total_ns=3129012 p50_ns=266110 p99_ns=308250 max_ns=308250
+    log: refused gpu 0xc23046d7 sub=0x0 nested=0: ioctl parameter validation failed: NV_ESC_NUMA_INFO: host NUMA topology is not shown
+    log: refused gpu 0xc0384627 sub=0x0 nested=0: ioctl 0x71 denied (required capabilities: 0x0)
+    log: denied frontend 0x27 count=1
+C column=native workload=cuda_uvm run=3 exit=0 correct=yes wall_ms=1582 ioctls=416 ioctl_us=106064 gpu_holders_before=0
+C column=runsc-systrap workload=cuda_uvm run=3 exit=0 correct=yes wall_ms=1422 ioctls=413 ioctl_us=108153 gpu_holders_before=0
+C column=runsc-kvm workload=cuda_uvm run=3 exit=0 correct=yes wall_ms=1763 ioctls=413 ioctl_us=117421 gpu_holders_before=0
+C column=interposed workload=cuda_uvm run=3 exit=1 correct=no wall_ms=1156 ioctls=471 ioctl_us=145493 gpu_holders_before=0
+    out: cuda_uvm: FAIL cudaMallocManaged: 46 CUDA-capable device(s) is/are busy or unavailable
+    stat: nvstat 1 pid=N mode=interposed ioctls=471 ioctl_ns=145493619
+    stat: X copy count=1720 total_ns=523138
+    stat: X mmap count=25 total_ns=976583
+    stat: X open count=35 total_ns=1001442623
+    stat: X broker_start count=1 total_ns=1034137
+    stat: D frontend 0x27 count=1
+    stat: K uvm 0x25 0x0 count=1 total_ns=48601977 p50_ns=48601977 p99_ns=48601977 max_ns=48601977
+    stat: K ctl 0x29 0x0 count=72 total_ns=25014365 p50_ns=463299 p99_ns=1137606 max_ns=1137606
+    stat: K uvm 0x1b 0x0 count=16 total_ns=15289071 p50_ns=929586 p99_ns=1542064 max_ns=1542064
+    stat: K uvm 0x1c 0x0 count=16 total_ns=14166343 p50_ns=995557 p99_ns=1166255 max_ns=1166255
+    stat: K ctl 0x2b 0xc96f count=16 total_ns=10709000 p50_ns=624508 p99_ns=916768 max_ns=916768
+    stat: K ctl 0x2b 0x3e count=20 total_ns=5681788 p50_ns=31710 p99_ns=4296387 max_ns=4296387
+    stat: K ctl 0x2b 0xcec0 count=8 total_ns=3623889 p50_ns=414539 p99_ns=733468 max_ns=733468
+    stat: K ctl 0x2b 0xcab5 count=12 total_ns=3241196 p50_ns=263018 p99_ns=328289 max_ns=328289
+    log: refused gpu 0xc23046d7 sub=0x0 nested=0: ioctl parameter validation failed: NV_ESC_NUMA_INFO: host NUMA topology is not shown
+    log: refused gpu 0xc0384627 sub=0x0 nested=0: ioctl 0x71 denied (required capabilities: 0x0)
+    log: denied frontend 0x27 count=1
+
+######## scoreboard ########
+wall_ms and ioctl_us: median [min-max] over the runs; ok: correct runs / runs
+workload    column         ok     wall_ms                ioctls     ioctl_us
+nvidia-smi  native         3/3    1216 [1213-1217]       40         1001165 [999833-1002026]
+nvidia-smi  runsc-systrap  3/3    1243 [1242-1247]       37         1747 [1727-1797]
+nvidia-smi  runsc-kvm      3/3    1345 [1332-1354]       37         2598 [2510-2604]
+nvidia-smi  interposed     3/3    1227 [1223-1229]       38         2375 [2250-2421]
+cuda_plain  native         3/3    1578 [1384-1592]       414        102032 [100740-103929]
+cuda_plain  runsc-systrap  3/3    1432 [1429-1432]       411        109817 [107927-110885]
+cuda_plain  runsc-kvm      3/3    1712 [1710-1715]       411        117487 [116277-117663]
+cuda_plain  interposed     0/3    -                      -          -
+cuda_uvm    native         3/3    1582 [1578-1585]       416        106064 [105364-106507]
+cuda_uvm    runsc-systrap  3/3    1429 [1422-1433]       413        108153 [108089-110150]
+cuda_uvm    runsc-kvm      3/3    1762 [1753-1763]       413        117421 [116468-117778]
+cuda_uvm    interposed     0/3    -                      -          -
+
+######## hot ioctl kinds ########
+per workload the five kinds with the most native time; p50/p99 in us, median [min-max] over correct and failed runs alike
+nvidia-smi:
+  gpu 0xda 0x0               native         count=1 1 1 p50_us=999616.5 [998456.1-1000506.3] p99_us=999616.5 [998456.1-1000506.3]
+  gpu 0xda 0x0               runsc-systrap  count=1 1 1 p50_us=21.5 [19.9-26.9] p99_us=21.5 [19.9-26.9]
+  gpu 0xda 0x0               runsc-kvm      count=1 1 1 p50_us=84.7 [70.8-87.2] p99_us=84.7 [70.8-87.2]
+  gpu 0xda 0x0               interposed     count=1 1 1 p50_us=66.1 [63.0-93.4] p99_us=66.1 [63.0-93.4]
+  ctl 0x29 0x0               native         count=3 3 3 p50_us=226.7 [222.6-228.9] p99_us=416.9 [292.1-419.4]
+  ctl 0x29 0x0               runsc-systrap  count=3 3 3 p50_us=232.1 [230.3-233.5] p99_us=407.6 [407.3-430.4]
+  ctl 0x29 0x0               runsc-kvm      count=3 3 3 p50_us=243.3 [240.1-245.4] p99_us=400.7 [399.1-401.3]
+  ctl 0x29 0x0               interposed     count=3 3 3 p50_us=237.2 [236.2-241.3] p99_us=415.4 [406.9-444.2]
+  ctl 0x2b 0x80              native         count=1 1 1 p50_us=448.5 [432.9-451.5] p99_us=448.5 [432.9-451.5]
+  ctl 0x2b 0x80              runsc-systrap  count=1 1 1 p50_us=457.5 [406.4-466.7] p99_us=457.5 [406.4-466.7]
+  ctl 0x2b 0x80              runsc-kvm      count=1 1 1 p50_us=522.0 [509.3-525.1] p99_us=522.0 [509.3-525.1]
+  ctl 0x2b 0x80              interposed     count=1 1 1 p50_us=447.1 [445.1-473.1] p99_us=447.1 [445.1-473.1]
+  ctl 0x2b 0x2080            native         count=1 1 1 p50_us=220.9 [216.1-237.9] p99_us=220.9 [216.1-237.9]
+  ctl 0x2b 0x2080            runsc-systrap  count=1 1 1 p50_us=241.5 [213.0-247.7] p99_us=241.5 [213.0-247.7]
+  ctl 0x2b 0x2080            runsc-kvm      count=1 1 1 p50_us=273.4 [264.8-280.4] p99_us=273.4 [264.8-280.4]
+  ctl 0x2b 0x2080            interposed     count=1 1 1 p50_us=265.0 [255.5-333.3] p99_us=265.0 [255.5-333.3]
+  uvm 0x30000001 0x0         native         count=1 1 1 p50_us=53.2 [50.3-61.0] p99_us=53.2 [50.3-61.0]
+  uvm 0x30000001 0x0         runsc-systrap  count=1 1 1 p50_us=44.8 [41.6-67.9] p99_us=44.8 [41.6-67.9]
+  uvm 0x30000001 0x0         runsc-kvm      count=1 1 1 p50_us=50.5 [47.9-81.0] p99_us=50.5 [47.9-81.0]
+  uvm 0x30000001 0x0         interposed     count=1 1 1 p50_us=100.3 [91.0-109.0] p99_us=100.3 [91.0-109.0]
+cuda_plain:
+  uvm 0x25 0x0               native         count=1 1 1 p50_us=48134.1 [47765.4-48255.8] p99_us=48134.1 [47765.4-48255.8]
+  uvm 0x25 0x0               runsc-systrap  count=1 1 1 p50_us=48121.6 [48069.1-48449.8] p99_us=48121.6 [48069.1-48449.8]
+  uvm 0x25 0x0               runsc-kvm      count=1 1 1 p50_us=48275.6 [48096.7-48337.8] p99_us=48275.6 [48096.7-48337.8]
+  uvm 0x25 0x0               interposed     count=1 1 1 p50_us=48368.6 [48344.3-48510.9] p99_us=48368.6 [48344.3-48510.9]
+  uvm 0x1b 0x0               native         count=16 16 16 p50_us=949.4 [947.0-968.4] p99_us=1539.0 [1506.9-1632.7]
+  uvm 0x1b 0x0               runsc-systrap  count=16 16 16 p50_us=960.8 [950.6-977.9] p99_us=1538.8 [1511.5-1617.0]
+  uvm 0x1b 0x0               runsc-kvm      count=16 16 16 p50_us=1000.3 [962.5-1002.3] p99_us=1550.3 [1512.3-1602.1]
+  uvm 0x1b 0x0               interposed     count=16 16 16 p50_us=968.8 [931.6-970.5] p99_us=1669.1 [1540.1-1671.3]
+  ctl 0x2b 0xc96f            native         count=16 16 16 p50_us=593.5 [587.3-596.4] p99_us=903.0 [899.7-929.4]
+  ctl 0x2b 0xc96f            runsc-systrap  count=16 16 16 p50_us=606.6 [598.1-618.1] p99_us=926.6 [902.9-931.4]
+  ctl 0x2b 0xc96f            runsc-kvm      count=16 16 16 p50_us=614.8 [611.8-614.8] p99_us=939.7 [908.6-961.5]
+  ctl 0x2b 0xc96f            interposed     count=16 16 16 p50_us=615.5 [614.1-628.8] p99_us=919.3 [916.5-925.2]
+  ctl 0x2b 0x3e              native         count=22 22 22 p50_us=5.7 [5.7-5.9] p99_us=4440.4 [4170.3-4752.1]
+  ctl 0x2b 0x3e              runsc-systrap  count=22 22 22 p50_us=11.1 [9.7-12.4] p99_us=4131.2 [4007.2-4725.1]
+  ctl 0x2b 0x3e              runsc-kvm      count=22 22 22 p50_us=22.3 [21.5-22.6] p99_us=4482.9 [4223.5-4541.5]
+  ctl 0x2b 0x3e              interposed     count=20 20 20 p50_us=25.9 [22.4-28.1] p99_us=4154.1 [4014.5-4750.9]
+  ctl 0x2b 0xcec0            native         count=8 8 8 p50_us=297.0 [296.2-301.7] p99_us=711.5 [705.3-738.3]
+  ctl 0x2b 0xcec0            runsc-systrap  count=8 8 8 p50_us=411.1 [407.9-425.5] p99_us=724.5 [699.6-726.6]
+  ctl 0x2b 0xcec0            runsc-kvm      count=8 8 8 p50_us=402.2 [402.0-402.9] p99_us=719.6 [714.8-733.6]
+  ctl 0x2b 0xcec0            interposed     count=8 8 8 p50_us=415.6 [407.9-416.4] p99_us=716.8 [706.6-1003.8]
+cuda_uvm:
+  uvm 0x25 0x0               native         count=1 1 1 p50_us=48023.9 [48003.5-48341.7] p99_us=48023.9 [48003.5-48341.7]
+  uvm 0x25 0x0               runsc-systrap  count=1 1 1 p50_us=48035.6 [47434.1-48822.5] p99_us=48035.6 [47434.1-48822.5]
+  uvm 0x25 0x0               runsc-kvm      count=1 1 1 p50_us=47881.0 [47505.0-48421.4] p99_us=47881.0 [47505.0-48421.4]
+  uvm 0x25 0x0               interposed     count=1 1 1 p50_us=48421.1 [48192.1-48602.0] p99_us=48421.1 [48192.1-48602.0]
+  uvm 0x1b 0x0               native         count=16 16 16 p50_us=968.9 [934.8-982.1] p99_us=1489.0 [1480.5-1504.8]
+  uvm 0x1b 0x0               runsc-systrap  count=16 16 16 p50_us=951.0 [931.3-965.9] p99_us=1533.3 [1516.0-1676.6]
+  uvm 0x1b 0x0               runsc-kvm      count=16 16 16 p50_us=977.1 [975.6-991.5] p99_us=1609.8 [1522.8-1697.2]
+  uvm 0x1b 0x0               interposed     count=16 16 16 p50_us=930.2 [929.6-933.3] p99_us=1606.6 [1542.1-1628.8]
+  ctl 0x2b 0xc96f            native         count=16 16 16 p50_us=597.6 [596.2-616.1] p99_us=891.0 [868.8-916.1]
+  ctl 0x2b 0xc96f            runsc-systrap  count=16 16 16 p50_us=615.0 [600.0-617.6] p99_us=911.0 [893.6-915.5]
+  ctl 0x2b 0xc96f            runsc-kvm      count=16 16 16 p50_us=613.8 [609.4-619.0] p99_us=922.1 [919.7-943.9]
+  ctl 0x2b 0xc96f            interposed     count=16 16 16 p50_us=615.6 [613.7-624.5] p99_us=912.8 [907.2-916.8]
+  ctl 0x2b 0x3e              native         count=22 22 22 p50_us=5.8 [5.7-5.8] p99_us=4296.6 [4281.1-4306.2]
+  ctl 0x2b 0x3e              runsc-systrap  count=22 22 22 p50_us=14.5 [13.9-15.2] p99_us=4267.4 [3952.3-4468.1]
+  ctl 0x2b 0x3e              runsc-kvm      count=22 22 22 p50_us=23.6 [23.1-23.9] p99_us=4555.6 [4545.6-4674.1]
+  ctl 0x2b 0x3e              interposed     count=20 20 20 p50_us=26.0 [25.9-31.7] p99_us=4470.6 [4296.4-4702.9]
+  ctl 0x2b 0x0               native         count=2 2 2 p50_us=4469.2 [4203.5-4698.7] p99_us=4469.2 [4203.5-4698.7]
+  ctl 0x2b 0x0               runsc-systrap  count=2 2 2 p50_us=38.2 [35.8-38.4] p99_us=38.2 [35.8-38.4]
+  ctl 0x2b 0x0               runsc-kvm      count=2 2 2 p50_us=109.6 [106.3-116.7] p99_us=109.6 [106.3-116.7]
+  ctl 0x2b 0x0               interposed     count=2 2 2 p50_us=33.7 [32.2-38.2] p99_us=33.7 [32.2-38.2]
+
+######## summary ########
+cargo build nv_interpose + broker + nv_trace_audit: exit=0
+layout tables: exit=0
+cc nvtrace.c: exit=0
+nvcc cuda_plain.cu: exit=0
+nvcc cuda_uvm.cu: exit=0
+native_gpu_scoreboard.sh: some cells not correct (see C lines)
+```
