@@ -786,6 +786,10 @@ if [ "$1" != "--run" ]; then
   echo "expected --run as first arg, got: $1" >&2
   exit 2
 fi
+if [ "${RVISOR_PLATFORM:-}" != "kvm" ]; then
+  echo "expected RVISOR_PLATFORM=kvm, got: ${RVISOR_PLATFORM:-}" >&2
+  exit 4
+fi
 BIN="$2"
 shift 2
 if [ "${1:-}" = "--" ]; then
@@ -827,6 +831,7 @@ exit 139
         runner: RunnerKind::Rvisor {
             warden_bin: mock_warden.clone(),
             mode: WardenMode::Direct,
+            platform: Some("kvm".into()),
         },
         jobs: 2,
         timeout: Duration::from_secs(5),
@@ -839,6 +844,10 @@ exit 139
         extra_args: Vec::new(),
     };
 
+    assert_eq!(
+        cfg.runner.platform_label().as_deref(),
+        Some("kvm, warden-mode=direct")
+    );
     let (results, _wall_ms) = run_suite(&cfg).expect("run direct warden suite");
     assert_eq!(results.len(), 2);
 
@@ -956,6 +965,7 @@ fn rvisor_runner_speaks_warden_control_protocol_against_mock_warden() {
     let err = validate_runner(&RunnerKind::Rvisor {
         warden_bin: "/nonexistent/rvisor-warden".into(),
         mode: WardenMode::ControlSocket,
+        platform: None,
     })
     .unwrap_err();
     assert!(err.contains("warden binary not found"), "unexpected: {err}");
@@ -1134,4 +1144,53 @@ fn parsers_handle_crafted_elf_overflow_json_edge_cases_starlark_utf8_and_param_g
     assert_eq!(res.subtests[0].duration_ms, 5);
     assert_eq!(res.subtests[1].full_name, "Suite/ParamTest.Case/1");
     assert_eq!(res.subtests[1].duration_ms, 3);
+}
+
+#[test]
+fn triage_parses_strace_summary_and_ranks_missing_syscalls() {
+    use rvisor_conformance::triage::{
+        RankRow, parse_strace_summary, rank_missing, registered_syscalls,
+    };
+    use std::collections::BTreeSet;
+
+    let summary = "\
+% time     seconds  usecs/call     calls    errors syscall
+------ ----------- ----------- --------- --------- ----------------
+ 60.00    0.000006           1         5           futex
+ 40.00    0.000004           1         4         1 write
+  0.00    0.000000           0         1           execve
+  0.00    0.000000           0         2         1 wait4
+------ ----------- ----------- --------- --------- ----------------
+100.00    0.000010           1         9         1 total
+";
+    let used = parse_strace_summary(summary);
+    assert_eq!(
+        used,
+        BTreeSet::from([
+            "futex".to_string(),
+            "wait4".to_string(),
+            "write".to_string()
+        ])
+    );
+
+    let registered = registered_syscalls();
+    assert!(registered.contains("write"));
+    assert!(!registered.contains("placeholder"));
+
+    let set = |names: &[&str]| names.iter().map(|s| s.to_string()).collect::<BTreeSet<_>>();
+    let missing = vec![
+        set(&["futex"]),
+        set(&["futex", "rseq"]),
+        set(&["prctl"]),
+        set(&[]),
+    ];
+    let row = |s: &str, b, c| RankRow {
+        syscall: s.into(),
+        binaries: b,
+        cumulative_covered: c,
+    };
+    assert_eq!(
+        rank_missing(&missing),
+        vec![row("futex", 2, 1), row("prctl", 1, 2), row("rseq", 1, 3)]
+    );
 }
