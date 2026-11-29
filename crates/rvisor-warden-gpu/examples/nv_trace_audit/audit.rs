@@ -1038,6 +1038,8 @@ impl Audit<'_> {
 pub struct Row {
     pub call: String,
     pub count: usize,
+    /// Calls the driver (or whatever answered natively) failed, by errno or by status.
+    pub refused: usize,
     pub sizes: String,
     pub params: String,
     pub verdicts: String,
@@ -1230,6 +1232,7 @@ pub fn audit(text: &str, cfg: &Config) -> (String, Vec<Row>) {
             Row {
                 call: a.describe(key),
                 count: s.count,
+                refused: s.native_errno + s.native_status,
                 sizes: list(&s.sizes),
                 params: list(&s.nested_sizes),
                 verdicts: counts(&s.verdicts),
@@ -1273,10 +1276,10 @@ pub fn combined(traces: &[(String, Vec<Row>)], gvisor: Option<&Gvisor>) -> Strin
     }
     let _ = writeln!(
         o,
-        "| # | call | n: {} | block B | params B | proxy | gVisor |",
-        labels.join(" / ")
+        "| # | call | n: {l} | refused natively: {l} | block B | params B | proxy | gVisor |",
+        l = labels.join(" / ")
     );
-    let _ = writeln!(o, "|---|---|---|---|---|---|---|");
+    let _ = writeln!(o, "|---|---|---|---|---|---|---|---|");
     let (mut denied, mut split, mut looser) = (0, [0; 3], 0);
     for (i, call) in order.iter().enumerate() {
         let hits: Vec<Option<&Row>> = traces
@@ -1294,10 +1297,13 @@ pub fn combined(traces: &[(String, Vec<Row>)], gvisor: Option<&Gvisor>) -> Strin
             }
             parts.join(sep)
         };
-        let n: Vec<String> = hits
-            .iter()
-            .map(|h| h.map_or("-".into(), |r| r.count.to_string()))
-            .collect();
+        let per_trace = |f: fn(&Row) -> usize| {
+            let v: Vec<String> = hits
+                .iter()
+                .map(|h| h.map_or("-".into(), |r| f(r).to_string()))
+                .collect();
+            v.join(" / ")
+        };
         // Verdict counts differ per trace; the table keeps the verdict and drops the count.
         let mut verdicts: Vec<&str> = Vec::new();
         for r in hits.iter().flatten() {
@@ -1349,9 +1355,10 @@ pub fn combined(traces: &[(String, Vec<Row>)], gvisor: Option<&Gvisor>) -> Strin
         };
         let _ = writeln!(
             o,
-            "| {} | {call} | {} | {} | {} | {} | {gv} |",
+            "| {} | {call} | {} | {} | {} | {} | {} | {gv} |",
             i + 1,
-            n.join(" / "),
+            per_trace(|r| r.count),
+            per_trace(|r| r.refused),
             merge(|r| &r.sizes, ","),
             merge(|r| &r.params, ","),
             verdicts.join("; ")
