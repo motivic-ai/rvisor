@@ -12,37 +12,40 @@ Five-run medians, ns per `getpid` round trip, spinning hand-off (`spin_ns = 50 u
 
 | Part | ns | Share of the whole |
 |---|---:|---:|
-| Trap and `SIGSYS` delivery to the stub handler (K3 - K5) | 288 | 33 % |
-| `rt_sigreturn` (K5) | 227 | 26 % |
-| Stub handler's register work (K4 - K3) | 14 | 2 % (inside the spread) |
-| Hand-off between stub and warden processes (H1) | 270 | 31 % |
-| Rest of `Platform::run` and noise (F1 - K4 - H1) | 83 | 9 % (per-run -310 to 139) |
-| **Whole `SeccompTrapPlatform::run` (F1)** | **882** | |
-| Native `svc` (K0) | 140 | |
+| Trap and `SIGSYS` delivery to the stub handler (K3 - K5) | 297 | 31 % |
+| `rt_sigreturn` (K5) | 239 | 25 % |
+| Stub handler's register work (K4 - K3) | 22 | 2 % (inside the spread) |
+| Hand-off between stub and warden processes (H1) | 272 | 29 % |
+| Rest of `Platform::run` and noise (F1 - K4 - H1) | 120 | 13 % (per run 26 to 224) |
+| **Whole `SeccompTrapPlatform::run` (F1, the per-slot stub of #322)** | **950** | |
+| Native `svc` (K0) | 145 | |
 
-The seccomp filter (13 ns, a second one 4 ns) and live NEON state (16 ns) are inside the spread. The `SIGSYS` frame here holds one 528-byte `fpsimd` record and nothing else, guest FP writes or not; this CPU has no SVE, so whether an SVE host adds an `sve` record with register payload is open (the bench's K0s/K3s rows run only on SVE hosts).
+K4 and H1 each copy the 272-byte register block, which F1 copies once, so the "rest" row is understated by about one copy (a few ns). The seccomp filter (14 ns, a second one 2 ns) and live NEON state (10 ns) are inside the spread. The `SIGSYS` frame here holds one 528-byte `fpsimd` record and nothing else, guest FP writes or not; this CPU has no SVE, so whether an SVE host adds an `sve` record with register payload is open (the bench's K0s/K3s rows run only on SVE hosts).
 
-So about 59 % of the trap is the kernel's signal round trip, the part patching removes; the hand-off stays.
+So about 56 % of the trap (536 of 950 ns) is the kernel's signal round trip, the part patching removes; the hand-off and the rest of `run()` stay.
 
 ## 2. The ceiling, and what the prototype is and is not
 
-Row P1 is a patched site: the guest's `svc #0` replaced by `b` to a trampoline that takes the hand-off directly. It measures **274 ns against 882 ns** for the whole trap (3.2×), and is indistinguishable from the bare hand-off (H1, 270 ns).
+Row P1 is a patched site: the guest's `svc #0` replaced by `b` to a trampoline that takes the hand-off directly. It measures **282 ns against 950 ns** for the whole trap, and is indistinguishable from the bare hand-off (H1, 272 ns). 3.4× is the loose bound: P1 has no `Platform::run` bookkeeping, which stays with patching, so by the accounting of section 1 the ceiling is 950 / (282 + 120) ≈ 2.4×.
 
 What it is:
 
 - the guest loop `mov x8, #172; b tramp; b loop`, the `b` standing where the `svc #0` was;
-- a trampoline in the same page that uses only `x8` until it has saved everything else: `sub x8, x8, #172; cbnz x8, slow` (flags untouched), a one-register trylock (`swpal x8, x8, [x8]` with free = lock + 1 and held = lock, released with `dmb ish; stur x8, [x8, #-1]`), then `x0`-`x30`, `sp`, the return pc, `nzcv` and `tpidr_el0` into the shared register area, the same publish / wake / spin / `FUTEX_WAIT` sequence as the stub's command loop, a full restore, `mov x8, #172` and `b` back;
+- a trampoline in the same page that uses only `x8` until it has saved everything else: `sub x8, x8, #172; cbnz x8, slow` (flags untouched), a one-register trylock (`swpal x8, x8, [x8]` with free = lock + 1 and held = lock, released with `dmb ish; stur x8, [x8, #-1]`; this encoding is this bench's own, gVisor issue 13362 sketches free = the negated address, tested by sign), then `x0`-`x30`, `sp`, the return pc, `nzcv` and `tpidr_el0` into the shared register area, the same publish / wake / spin / `FUTEX_WAIT` sequence as the stub's command loop, a full restore, `mov x8, #172` and `b` back;
 - a warden side that mirrors `wait_for_state_inner`, `read_exit_state`, `write_resume_cmd` and `signal_cmd_to_stub`.
 
 What it is not:
 
 1. **No per-thread lookup.** One thread, so the trampoline finds its register area at a fixed address (`adr`). A real one has to find the calling vCPU's area without a free register (section 3.3); that is the hard part and costs something P1 does not contain.
-2. **No `Platform::run` bookkeeping.** F1 includes `run()`'s locks, kick handling and `run_gen` publication; P1's warden is a bare loop. That cost (about 83 ns here, unresolved) stays with patching.
+2. **No `Platform::run` bookkeeping.** F1 includes `run()`'s locks, kick handling and `run_gen` publication; P1's warden is a bare loop. That cost (about 120 ns here, unresolved) stays with patching.
 3. **Not the real stub.** The prototype child is a fork of the bench with no seccomp filter of its own, no MM thread and no hardening; the trampoline sits in ordinary memory next to the site, which `ARM64_LAYOUT` does not allow (section 3.1).
 4. **Fixed return.** It always returns to the site + 4. A syscall that changes the pc (`rt_sigreturn`, `execve`, signal delivery on return) needs another exit (section 4).
 5. **Spinning on both sides,** bounded by `spin_ns` and then futex, as the real backend; under CPU pressure both cost what the real spin costs (issue 407).
+6. **One uncontended slot.** A multi-vCPU space needs a slot table with probing and a fallback when every slot is held; the prototype's busy path is `udf`. A real one would put back `x8` and take the slow path (3.4).
+7. **No FP path.** The stub's `CMD_GET_FP` / `CMD_SET_FP` read and write the `fpsimd` record of the signal frame; a patched exit has no frame, so `get_fp_state` / `set_fp_state` (and with them guest signal delivery and snapshots) need a path that reads and writes `v0`-`v31` live, and `CMD_DRAIN_KICK` the same.
+8. **Slow path not exercised.** Every call matches the trampoline's `x8`; the slow path (an `svc` issued inside the trampoline) never runs, and its pc needs the fix-up of 3.4.
 
-With one filtered `gettid` for the lookup (about K2 = 153 ns here) and the `run()` bookkeeping, a real patched site would be about 510 ns, 40 % under F1 on this VM. That is an estimate from parts, not a measurement.
+With one filtered `gettid` for the lookup (about K2 = 159 ns here) and the `run()` bookkeeping, a real patched site would be about 560 ns, 41 % under F1 on this VM. That is an estimate from parts, not a measurement.
 
 ## 3. Feasibility, checked
 
@@ -59,13 +62,13 @@ So the shape is `svc #0` → `b`, which needs trampoline code within ±128 MiB o
 
 None, in general.
 
-- **Linux arm64 syscall ABI:** number in `x8`, arguments `x0`-`x5`, result in `x0`; the kernel preserves every other register and `NZCV`.
+- **Linux arm64 syscall ABI:** number in `x8`, arguments `x0`-`x5`, result in `x0`; the kernel preserves every other general register and `NZCV`. With SVE or SME it does not preserve everything: `Z` bits above 127, `P0`-`P15` and `FFR` read as zero after a syscall and streaming mode is left (`Documentation/arch/arm64/sve.rst`), which frees state rather than constraining the trampoline.
 - **musl 1.2.5** (`arch/aarch64/syscall_arch.h`): `register long x8 __asm__("x8") = n` as an input, clobbers `"memory", "cc"`. Its cancellable path (`__syscall_cp_asm`) does `mov x8, x1; ...; svc 0` and its cancellation handler compares the interrupted pc against `__cp_begin`/`__cp_end`.
 - **glibc 2.41** (`sysdeps/unix/sysv/linux/aarch64/sysdep.h`): `x8` as an input, clobbers only `"memory"`, so `NZCV` may be live across a glibc `svc`; `syscall()` does `uxtw x8, w0`; `__syscall_cancel_arch` does `mov x8, x1` between `__syscall_cancel_arch_start`/`_end` labels used the same way as musl's.
 - **Go** (internal ABI: `R18` reserved for the platform, `R26` closure context, `R27` assembler temporary, `R28` the current goroutine, `R29` frame pointer, `R30` link register): its syscall wrappers are leaf functions that return with `ret`, so `x30` is live after the `svc` (31 of 37 sites by the scan; 23 of 246 in busybox), which rules out `bl`. Go saves the caller's frame pointer *below* the new stack pointer (`stur x29, [sp, #-8]`, 1,996 occurrences in the Go 1.25 binary) and goroutine stacks are small with other objects next to them, so the trampoline may not write below `sp` either; AAPCS64 has no red zone.
 - **`x16`/`x17`** (intra-procedure-call scratch) were dead after the `svc` on the fall-through path at 171 of 246 busybox and 34 of 37 Go sites and unknown at the rest; that is not a guarantee, and compilers allocate them freely inside a function.
 
-What works: `x8` is free on entry by specialisation, because the trampoline is per site and knows which numbers it has seen there: `sub x8, x8, #nr; cbnz x8, slow` uses no flags, and `mov x8, #nr` puts it back. Sites with several numbers (Go's `Syscall6`) get a chain of such tests. Everything else, `NZCV` included, must be saved before use and restored, which the prototype does. With `x8` alone a trampoline can take a scratch slot with one `swpal` (LSE, ARMv8.1, present on Neoverse and Apple cores, absent on Cortex-A72-class cores; the encoding of "free" as slot + 1 and the release as `stur x8, [x8, #-1]` need no second register), which is the trick proposed in gVisor issue 13362.
+What works: `x8` is free on entry by specialisation, because the trampoline is per site and knows which numbers it has seen there: `sub x8, x8, #nr; cbnz x8, slow` uses no flags, and `mov x8, #nr` puts it back. Sites with several numbers (Go's `Syscall6`) get a chain of such tests. Everything else, `NZCV` included, must be saved before use and restored, which the prototype does. With `x8` alone a trampoline can take a scratch slot with one `swpal` (LSE, ARMv8.1, present on Neoverse and Apple cores, absent on Cortex-A72-class cores; the encoding of "free" as slot + 1 and the release as `stur x8, [x8, #-1]` need no second register), a variant of the trylock proposed in gVisor issue 13362.
 
 ### 3.3 Per-thread state when `TPIDR_EL0` belongs to the guest
 
@@ -75,32 +78,33 @@ This is the blocker. A scratch slot holds registers but does not say which vCPU 
 - `TPIDRRO_EL0` is written only by the kernel. `TPIDR2_EL0` exists only with SME and belongs to the SME lazy-save ABI. There is no counterpart of x86-64's spare `%gs`.
 - After pull request #322 every vCPU of a space is its own thread group in one shared `mm`, so no address differs per thread; the signal path finds its slot from `sp` on the slot's own sigaltstack, which a branch-entered trampoline does not have.
 
-Ways out, each with a cost: (a) a `TPIDR_EL0`-keyed table refreshed by the warden on every slow trap, falling back to `svc` on a miss or a duplicate; it never helps pure Go. (b) After saving registers into a scratch slot, branch (now with registers to spare) to stub code in `stub_reserved` that issues `gettid` from inside the filter's allowed window and maps the tid to the vCPU; robust for every guest, one filtered `svc` (about 153 ns here) per syscall, and its return path is a `br` to a per-site epilogue `mov x8, #nr; b site + 4` in the trampoline window. (c) A host kernel interface to set `TPIDRRO_EL0`, which does not exist.
+Ways out, each with a cost: (a) a `TPIDR_EL0`-keyed table refreshed by the warden on every slow trap, falling back to `svc` on a miss or a duplicate; it never helps pure Go. (b) After saving registers into a scratch slot, branch (now with registers to spare) to stub code in `stub_reserved` that issues `gettid` from inside the filter's allowed window and maps the tid to the vCPU; robust for every guest, one filtered `svc` (about 159 ns here) per syscall, and a change to `VCPU_ALLOWED_SYSCALLS` (today a `gettid` from the window is `SECCOMP_RET_KILL_PROCESS`), which the security review has to accept; and its return path is a `br` to a per-site epilogue `mov x8, #nr; b site + 4` in the trampoline window. (c) A host kernel interface to set `TPIDRRO_EL0`, which does not exist.
 
 ### 3.4 Threads at, or jumping into, a patched site
 
 - **Writing the patch.** `svc` and `b` are both in the Arm architecture's list of instructions that may be modified while other threads execute them, so a single aligned 4-byte store is seen as either the old or the new instruction (from the architecture manual's concurrent modification rule; not tested here). Another thread then runs the old `svc` (the normal trap, still correct) or the new `b`. The instruction cache still needs `dc cvau` / `ic ivau` / `dsb ish` / `isb`; writing through `/proc/<stub>/mem` with forced copy-on-write lets the kernel do that maintenance and keeps the backing `memfd` untouched (to verify when built).
 - **A thread parked in the warden** from the old path has pc = site + 4 and resumes after the site, unaffected.
 - **A branch to the site** executes `b tramp`, where the `x8` test sends any number the trampoline does not know to the slow path; a branch to site + 4 is unchanged.
+- **The slow path** (an `x8` the trampoline does not know, or every scratch slot held) issues a real `svc` from inside the trampoline, so the `SIGSYS` frame carries a trampoline pc, not site + 4. The warden must map that pc back to site + 4 before it reports registers or builds a guest signal frame; it can, because after the slow `svc` the trampoline only branches back to site + 4. Without that fix-up, musl's and glibc's cancellation checks would see a pc outside their ranges, guest signal frames would hold trampoline pcs (so trampolines could never be retired), and snapshots would capture them. Multi-number sites such as musl's `__syscall_cp_asm` (`mov x8, x1`) are exactly where the slow path runs.
 - **Inside the trampoline:** a host signal (`KICK_SIG`, from #322's kick) can land before the registers are saved; the stub handler must recognise a pc in a trampoline window and neither report those registers as guest state nor resume the guest there. Trampoline pages can be retired only after every vCPU of the space has passed a `run()` boundary since the site was unpatched.
-- **What the guest sees** is unchanged where the warden reports it: the trampoline saves pc = site + 4 and `x8` = the number, exactly what the `SIGSYS` path reports, so the warden's signal and restart emulation (and musl's and glibc's cancellation pc ranges) behave the same. Guest code that reads its own text through its mapping would see `b` instead of `svc`, as on x86-64.
+- **What the guest sees** is unchanged where the warden reports it, on the fast path and on the slow path with the fix-up above: pc = site + 4 and `x8` = the number, exactly what the `SIGSYS` path reports, so the warden's signal and restart emulation (and musl's and glibc's cancellation pc ranges) behave the same. Guest code that reads its own text through its mapping would see `b` instead of `svc`, as on x86-64.
 
 ### 3.5 Snapshots stay unpatched
 
-The stub maps guest memory `MAP_SHARED` from the backing `memfd`s (`MAP_SHARED_FIXED` in `systrap/arm64.rs`), so a patch written there would land in the snapshot and in every space sharing the region. Patched text pages must be remapped `MAP_PRIVATE` in the stub before the write, only for pages no guest mapping can write; a later `mprotect(PROT_WRITE)` or a shared writable mapping of the page unpatches it first. The trampoline windows are not guest regions, the reported registers are the unpatched ones (3.4), so a snapshot taken on a patched stub restores on any platform as an unpatched guest.
+The stub maps guest memory `MAP_SHARED` from the backing `memfd`s (`MAP_SHARED_FIXED` in `systrap/arm64.rs`), so a patch written there would land in the snapshot and in every space sharing the region. Patched text pages must be remapped `MAP_PRIVATE` in the stub before the write, only for pages no guest mapping can write; a later `mprotect(PROT_WRITE)` or a shared writable mapping of the page unpatches it first. The trampoline windows are not guest regions, and the reported registers are the unpatched ones on both paths once the slow-path pc is fixed up (3.4), so a snapshot taken on a patched stub restores on any platform as an unpatched guest.
 
 ### 3.6 Why gVisor does not do it on arm64
 
-`~/proj/gvisor/pkg/sentry/platform/systrap/usertrap/usertrap_arm64.go` only says patching "is not supported on arm64". The reason is written down by a gVisor maintainer in gVisor issue 13362 ("Missing systrap system call patching on ARM64", opened 2026-06-04): after the jump "the stub thread won't be able to find its thread stack which it can use to save the current context's state. On x86 we use the GS register, which is basically unused by userspace applications on Linux ... We don't have a similar hack for ARM." The thread then works through `x8` specialisation, the `swpa` trylock table and a `TPIDR_EL0` hash; the maintainer calls the last "a deal breaker for Go processes" and asks for per-runtime hit-rate measurements before any of it; the issue was still open, with no implementation, at its last comment (2026-09-16).
+In google/gvisor at `bed29d1f9a74a74d98c112c3f0308177a522621c`, `pkg/sentry/platform/systrap/usertrap/usertrap_arm64.go` only says patching "is not supported on arm64". The reason is written down by a gVisor maintainer in gVisor issue 13362 ("Missing systrap system call patching on ARM64", opened 2026-06-04): after the jump "the stub thread won't be able to find its thread stack which it can use to save the current context's state. On x86 we use the GS register, which is basically unused by userspace applications on Linux ... We don't have a similar hack for ARM." The thread then works through `x8` specialisation, the `swpa` trylock table and a `TPIDR_EL0` hash; the maintainer calls the last "a deal breaker for Go processes" and asks for per-runtime hit-rate measurements before any of it; the issue was still open, with no implementation, at its last comment (2026-09-16).
 
 ## 4. Recommendation
 
-**Do not build it now.** The ceiling is real (608 ns of 882 saved at the platform layer on this VM, an estimated 370 ns with a robust per-thread lookup), but the arm64 version needs a `[contract]` layout change, a per-thread lookup that costs a syscall or fails for Go, a private-text remap in the stub, trampoline-aware signal handling, and a second exit path for syscalls that change the pc. That is far more than the x86-64 version, for a win of uncertain size end to end.
+**Do not build it now.** The ceiling is real (668 ns of 950 saved at the platform layer on this VM by the loose bound, about 548 ns once `run()`'s bookkeeping stays, an estimated 390 ns with a robust per-thread lookup), but the arm64 version needs a `[contract]` layout change, a per-thread lookup that costs a syscall or fails for Go, a private-text remap in the stub, trampoline-aware signal handling, a slow-path pc fix-up, a frame-less FP path, a slot table under contention, and a second exit path for syscalls that change the pc. That is far more than the x86-64 version, for a win of uncertain size end to end.
 
 What would have to be true first:
 
 1. **Native split.** `trap_split` on native arm64 (requested on GitHub) shows the kernel part still dominating there. The rented Neoverse-V1 machine had a 230 ns native `svc` and a 2.36 µs trap, so the split there may look different.
 2. **It matters end to end.** A warden-level profile (`cargo xtask bench runtime` on `SeccompTrapPlatform`) shows the platform trap is a large share of a syscall-heavy guest's cost once the warden's own dispatch is counted.
-3. **#322 is on `main`,** so the lookup is designed against the real multi-vCPU stub.
+3. **The lookup is designed against the multi-vCPU stub of #322** (now on `main`): per-slot shared memory, vCPU threads as separate thread groups in one `mm`.
 
-If those hold, the smallest production shape is: patch only `svc #0` to `b` for hot sites (warden-chosen after N traps, never on request from guest memory) whose page lies in a new fixed trampoline window of `ARM64_LAYOUT`; per-site trampoline with `x8` specialisation; `swpal` scratch slot; `gettid` lookup in stub code in the vCPU filter's window; return by `br` to the per-site epilogue `mov x8, #nr; b site + 4`; `rt_sigreturn` from a stub-built frame (K5, about 227 ns here) when the warden changes the pc; private remap of patched pages; everything else stays on `SIGSYS`. Start with static non-PIE guests, where the text is a few MiB from a low window.
+If those hold, the smallest production shape is: patch only `svc #0` to `b` for hot sites (warden-chosen after N traps, never on request from guest memory) whose page lies in a new fixed trampoline window of `ARM64_LAYOUT`; per-site trampoline with `x8` specialisation; `swpal` scratch slot; `gettid` lookup in stub code in the vCPU filter's window; return by `br` to the per-site epilogue `mov x8, #nr; b site + 4`; a slow path (unknown `x8`, all slots held) that puts `x8` back and issues `svc`, with the warden mapping its pc to site + 4; live `v0`-`v31` reads and writes for the FP commands; `rt_sigreturn` from a stub-built frame (K5, about 239 ns here) when the warden changes the pc; private remap of patched pages; everything else stays on `SIGSYS`. Start with static non-PIE guests, where the text is a few MiB from a low window.
