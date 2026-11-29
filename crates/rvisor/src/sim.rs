@@ -160,6 +160,7 @@ struct SimState {
     next_snapshot: u64,
     idempotency: HashMap<String, JobId>,
     sandboxes: BTreeMap<JobId, SandboxInfo>,
+    sandbox_resources: BTreeMap<JobId, (u32, u32)>,
     snapshots: BTreeMap<String, String>,
     worker_endpoint: String,
 }
@@ -173,6 +174,7 @@ impl SimState {
             next_snapshot: 1,
             idempotency: HashMap::new(),
             sandboxes: BTreeMap::new(),
+            sandbox_resources: BTreeMap::new(),
             snapshots: BTreeMap::new(),
             worker_endpoint: format!("sim://{bind_addr}"),
         }
@@ -287,6 +289,7 @@ struct RawResponse {
     status: u16,
     reason: &'static str,
     content_type: &'static str,
+    extra_headers: Vec<(&'static str, &'static str)>,
     body: String,
 }
 
@@ -296,6 +299,7 @@ impl RawResponse {
             status,
             reason,
             content_type: "application/json",
+            extra_headers: Vec::new(),
             body: val.to_json_string(),
         }
     }
@@ -305,8 +309,14 @@ impl RawResponse {
             status,
             reason,
             content_type: "text/plain; charset=utf-8",
+            extra_headers: Vec::new(),
             body,
         }
+    }
+
+    fn with_header(mut self, name: &'static str, value: &'static str) -> Self {
+        self.extra_headers.push((name, value));
+        self
     }
 
     fn error(
@@ -366,12 +376,16 @@ fn write_http_response(
     let mut buf = Vec::with_capacity(160 + body_cap);
     let _ = write!(
         buf,
-        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: {conn}\r\nX-Rvisor-Mode: sim\r\n\r\n",
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: {conn}\r\nX-Rvisor-Mode: sim\r\n",
         resp.status,
         resp.reason,
         resp.content_type,
         resp.body.len()
     );
+    for (name, value) in &resp.extra_headers {
+        let _ = write!(buf, "{name}: {value}\r\n");
+    }
+    buf.extend_from_slice(b"\r\n");
     if !omit_body {
         buf.extend_from_slice(resp.body.as_bytes());
     }
@@ -946,6 +960,10 @@ fn dispatch_request(req: &ParsedRequest, state_lock: &Arc<Mutex<SimState>>) -> R
         };
     }
 
+    if path == "/v1/frontend" || path.starts_with("/v1/frontend/") {
+        return dispatch_frontend(req, path, &state);
+    }
+
     if let Some(rest) = path.strip_prefix("/v1/sandboxes/") {
         if let Some((id_str, action)) = rest.split_once('/') {
             return match action {
@@ -1219,6 +1237,13 @@ fn handle_create_sandbox(
             };
             state.idempotency.insert(req_key, id);
             state.sandboxes.insert(id, info.clone());
+            state.sandbox_resources.insert(
+                id,
+                (
+                    fields.cpu_millis.unwrap_or(1000),
+                    fields.memory_mib.unwrap_or(256),
+                ),
+            );
             format_sandbox_response(&info, 201, "Created", wants_json)
         }
         CreateMode::Resume => {
@@ -1310,6 +1335,243 @@ fn handle_list_workers(state: &SimState, wants_json: bool) -> RawResponse {
         }
         RawResponse::text(200, "OK", out)
     }
+}
+
+fn dispatch_frontend(req: &ParsedRequest, path: &str, state: &SimState) -> RawResponse {
+    if req.method != "GET" && req.method != "HEAD" {
+        return RawResponse::error(
+            true,
+            405,
+            "Method Not Allowed",
+            "method_not_allowed",
+            "/v1/frontend/* is read-only; use GET",
+        )
+        .with_header("Allow", "GET, HEAD");
+    }
+
+    if path == "/v1/frontend/sandboxes" {
+        let mut pending = 0u64;
+        let mut placed = 0u64;
+        let mut running = 0u64;
+        let mut exited = 0u64;
+        let mut items = Vec::with_capacity(state.sandboxes.len());
+        for sb in state.sandboxes.values() {
+            match sb.state.as_str() {
+                "pending" => pending += 1,
+                "placed" => placed += 1,
+                "running" => running += 1,
+                _ => exited += 1,
+            }
+            let mut val = sb.to_json_value();
+            if let JsonValue::Object(ref mut map) = val {
+                map.insert("tenant_id".into(), JsonValue::from(0u64));
+            }
+            items.push(val);
+        }
+        let mut summary = JsonObject::new();
+        summary.insert(
+            "total".into(),
+            JsonValue::from(state.sandboxes.len() as u64),
+        );
+        summary.insert("pending".into(), JsonValue::from(pending));
+        summary.insert("placed".into(), JsonValue::from(placed));
+        summary.insert("running".into(), JsonValue::from(running));
+        summary.insert("exited".into(), JsonValue::from(exited));
+        summary.insert("shard_count".into(), JsonValue::from(1u64));
+
+        let mut obj = JsonObject::new();
+        obj.insert("surface".into(), JsonValue::from("frontend_readonly_v1"));
+        obj.insert("sandboxes".into(), JsonValue::Array(items));
+        obj.insert("summary".into(), JsonValue::Object(summary));
+        return RawResponse::json(200, "OK", &JsonValue::Object(obj));
+    }
+
+    if let Some(id_str) = path.strip_prefix("/v1/frontend/sandboxes/") {
+        if id_str.is_empty() || id_str.contains('/') {
+            return RawResponse::error(true, 404, "Not Found", "not_found", "unknown route");
+        }
+        let id = match parse_job_id(id_str) {
+            Ok(id) => id,
+            Err(err) => {
+                return RawResponse::error(
+                    true,
+                    400,
+                    "Bad Request",
+                    "invalid_job_id",
+                    &err.to_string(),
+                );
+            }
+        };
+        let Some(sb) = state.sandboxes.get(&id) else {
+            return RawResponse::error(
+                true,
+                404,
+                "Not Found",
+                "not_found",
+                &format!("sandbox {id_str} not found"),
+            );
+        };
+        let (cpu_millis, memory_mib) = state
+            .sandbox_resources
+            .get(&id)
+            .copied()
+            .unwrap_or((1000, 256));
+        let mut val = sb.to_json_value();
+        if let JsonValue::Object(ref mut map) = val {
+            map.insert("surface".into(), JsonValue::from("frontend_readonly_v1"));
+            map.insert("tenant_id".into(), JsonValue::from(0u64));
+            map.insert("cpu_millis".into(), JsonValue::from(cpu_millis));
+            map.insert("memory_mib".into(), JsonValue::from(memory_mib));
+        }
+        return RawResponse::json(200, "OK", &val);
+    }
+
+    if path == "/v1/frontend/workers" {
+        let workers = state.workers();
+        let mut ready = 0u64;
+        let mut draining = 0u64;
+        let mut reclaimable = 0u64;
+        for w in &workers {
+            if w.draining.unwrap_or(false) {
+                draining += 1;
+            } else {
+                ready += 1;
+            }
+            if w.reclaimable.unwrap_or(false) {
+                reclaimable += 1;
+            }
+        }
+        let mut summary = JsonObject::new();
+        summary.insert("total".into(), JsonValue::from(workers.len() as u64));
+        summary.insert("ready".into(), JsonValue::from(ready));
+        summary.insert("draining".into(), JsonValue::from(draining));
+        summary.insert("reclaimable".into(), JsonValue::from(reclaimable));
+
+        let items: Vec<JsonValue> = workers.iter().map(WorkerInfo::to_json_value).collect();
+        let mut obj = JsonObject::new();
+        obj.insert("surface".into(), JsonValue::from("frontend_readonly_v1"));
+        obj.insert("workers".into(), JsonValue::Array(items));
+        obj.insert("summary".into(), JsonValue::Object(summary));
+        return RawResponse::json(200, "OK", &JsonValue::Object(obj));
+    }
+
+    if path == "/v1/frontend/quotas" {
+        let requested_tid = if let Some(ref q) = req.query {
+            let mut found = None;
+            for pair in q.split('&') {
+                if let Some((k, v)) = pair.split_once('=')
+                    && k == "tenant_id"
+                {
+                    match v.trim().parse::<u64>() {
+                        Ok(tid) => found = Some(tid),
+                        Err(_) => {
+                            return RawResponse::error(
+                                true,
+                                400,
+                                "Bad Request",
+                                "invalid_request",
+                                "invalid tenant_id query parameter",
+                            );
+                        }
+                    }
+                }
+            }
+            found
+        } else {
+            None
+        };
+
+        if let Some(tid) = requested_tid
+            && tid != 0
+        {
+            return RawResponse::error(
+                true,
+                404,
+                "Not Found",
+                "not_found",
+                &format!("tenant {tid} not found"),
+            );
+        }
+
+        let mut on_demand_jobs = 0u64;
+        let mut on_demand_mem = 0u64;
+        let mut spot_jobs = 0u64;
+        let mut spot_mem = 0u64;
+        for (id, sb) in &state.sandboxes {
+            if sb.is_exited() {
+                continue;
+            }
+            let mem = u64::from(state.sandbox_resources.get(id).map_or(256, |(_, m)| *m));
+            match sb.tier.unwrap_or(JobTier::OnDemand) {
+                JobTier::OnDemand => {
+                    on_demand_jobs += 1;
+                    on_demand_mem += mem;
+                }
+                JobTier::Spot => {
+                    spot_jobs += 1;
+                    spot_mem += mem;
+                }
+            }
+        }
+
+        let build_tier = |jobs: u64, mem: u64, max_jobs: u64, max_mem: u64| -> JsonValue {
+            let mut cfg = JsonObject::new();
+            cfg.insert("max_concurrent_jobs".into(), JsonValue::from(max_jobs));
+            cfg.insert("max_create_rate_per_sec".into(), JsonValue::from(1000u64));
+            cfg.insert("burst".into(), JsonValue::from(2000u64));
+            cfg.insert("max_memory_mib".into(), JsonValue::from(max_mem));
+
+            let mut s0 = JsonObject::new();
+            s0.insert("active_jobs".into(), JsonValue::from(jobs));
+            s0.insert("active_memory_mib".into(), JsonValue::from(mem));
+            let mut per_shard = JsonObject::new();
+            per_shard.insert("0".into(), JsonValue::Object(s0));
+
+            let mut usage = JsonObject::new();
+            usage.insert("configured".into(), JsonValue::Object(cfg));
+            usage.insert(
+                "per_shard_max_concurrent_jobs".into(),
+                JsonValue::from(max_jobs),
+            );
+            usage.insert("per_shard_max_memory_mib".into(), JsonValue::from(max_mem));
+            usage.insert("active_jobs".into(), JsonValue::from(jobs));
+            usage.insert("active_memory_mib".into(), JsonValue::from(mem));
+            usage.insert("per_shard".into(), JsonValue::Object(per_shard));
+            JsonValue::Object(usage)
+        };
+
+        let mut tenant = JsonObject::new();
+        tenant.insert("tenant_id".into(), JsonValue::from(0u64));
+        tenant.insert("name".into(), JsonValue::from("default"));
+        tenant.insert("quota_mode".into(), JsonValue::from("home_shard"));
+        tenant.insert("enabled".into(), JsonValue::from(true));
+        tenant.insert("shard_count".into(), JsonValue::from(1u64));
+        tenant.insert("home_shard".into(), JsonValue::from(0u64));
+        tenant.insert(
+            "on_demand".into(),
+            build_tier(on_demand_jobs, on_demand_mem, 1024, 262_144),
+        );
+        tenant.insert(
+            "spot".into(),
+            build_tier(spot_jobs, spot_mem, 2048, 524_288),
+        );
+
+        let mut obj = JsonObject::new();
+        obj.insert("surface".into(), JsonValue::from("frontend_readonly_v1"));
+        obj.insert(
+            "quotas".into(),
+            JsonValue::Array(vec![JsonValue::Object(tenant)]),
+        );
+        return RawResponse::json(200, "OK", &JsonValue::Object(obj));
+    }
+
+    RawResponse::error(
+        true,
+        404,
+        "Not Found",
+        "not_found",
+        "unknown frontend route",
+    )
 }
 
 fn handle_terminate(

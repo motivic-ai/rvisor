@@ -85,10 +85,14 @@ class _MockControlPlane:
                 content_type: str = "application/json",
                 *,
                 force_close: bool = False,
+                extra_headers: dict[str, str] | None = None,
             ) -> None:
                 self.send_response(status)
                 self.send_header("Content-Type", content_type)
                 self.send_header("Content-Length", str(len(body)))
+                if extra_headers:
+                    for hk, hv in extra_headers.items():
+                        self.send_header(hk, hv)
                 if force_close:
                     self.send_header("Connection", "close")
                     self.close_connection = True
@@ -97,9 +101,22 @@ class _MockControlPlane:
                 self.end_headers()
                 self.wfile.write(body)
 
-            def _send_json(self, status: int, obj: Any, *, force_close: bool = False) -> None:
+            def _send_json(
+                self,
+                status: int,
+                obj: Any,
+                *,
+                force_close: bool = False,
+                extra_headers: dict[str, str] | None = None,
+            ) -> None:
                 raw = json.dumps(obj, separators=(",", ":")).encode("utf-8")
-                self._send(status, raw, "application/json", force_close=force_close)
+                self._send(
+                    status,
+                    raw,
+                    "application/json",
+                    force_close=force_close,
+                    extra_headers=extra_headers,
+                )
 
             def _send_text(self, status: int, text: str, *, force_close: bool = False) -> None:
                 self._send(status, text.encode("utf-8"), "text/plain; charset=utf-8", force_close=force_close)
@@ -181,6 +198,180 @@ class _MockControlPlane:
                     self._send_json(200, {"workers": [worker]}, force_close=force_close)
                     return
 
+                if path == "/v1/frontend/sandboxes":
+                    with parent._lock:
+                        sbs = list(parent.sandboxes.values())
+                    items = []
+                    counts = {"pending": 0, "placed": 0, "running": 0, "exited": 0}
+                    for s in sbs:
+                        st = s.get("state", "exited")
+                        if st in counts:
+                            counts[st] += 1
+                        else:
+                            counts["exited"] += 1
+                        item = self._sandbox_wire(s)
+                        item["tenant_id"] = 0
+                        items.append(item)
+                    self._send_json(
+                        200,
+                        {
+                            "surface": "frontend_readonly_v1",
+                            "sandboxes": items,
+                            "summary": {
+                                "total": len(sbs),
+                                **counts,
+                                "shard_count": 1,
+                            },
+                        },
+                        force_close=force_close,
+                    )
+                    return
+
+                if path.startswith("/v1/frontend/sandboxes/"):
+                    jid = path.removeprefix("/v1/frontend/sandboxes/")
+                    with parent._lock:
+                        sb = parent.sandboxes.get(jid)
+                    if sb is None:
+                        self._send_json(
+                            404,
+                            {"error": "not_found", "message": f"sandbox {jid} not found"},
+                            force_close=force_close,
+                        )
+                        return
+                    item = self._sandbox_wire(sb)
+                    item["surface"] = "frontend_readonly_v1"
+                    item["tenant_id"] = 0
+                    item["cpu_millis"] = sb.get("cpu_millis", 1000)
+                    item["memory_mib"] = sb.get("memory_mib", 256)
+                    self._send_json(200, item, force_close=force_close)
+                    return
+
+                if path == "/v1/frontend/workers":
+                    with parent._lock:
+                        active = sum(1 for s in parent.sandboxes.values() if s["state"] == "running")
+                    worker = {
+                        "worker_id": 1,
+                        "state": "ready",
+                        "endpoint": "sim://worker-1",
+                        "arch": "x86_64",
+                        "reclaimable": False,
+                        "draining": False,
+                        "cpu_millis_total": 4000,
+                        "cpu_millis_available": 4000,
+                        "memory_mib_total": 4096,
+                        "memory_mib_available": 4096,
+                        "active_sandboxes": active,
+                        "capacity": 64,
+                        "lease_term": 1,
+                    }
+                    self._send_json(
+                        200,
+                        {
+                            "surface": "frontend_readonly_v1",
+                            "workers": [worker],
+                            "summary": {
+                                "total": 1,
+                                "ready": 1,
+                                "draining": 0,
+                                "reclaimable": 0,
+                            },
+                        },
+                        force_close=force_close,
+                    )
+                    return
+
+                if path == "/v1/frontend/quotas":
+                    query = self.path.split("?", 1)[1] if "?" in self.path else ""
+                    req_tid: int | None = None
+                    for pair in query.split("&"):
+                        if pair.startswith("tenant_id="):
+                            raw_tid = pair.split("=", 1)[1]
+                            try:
+                                req_tid = int(raw_tid)
+                            except ValueError:
+                                self._send_json(
+                                    400,
+                                    {"error": "invalid_request", "message": "invalid tenant_id"},
+                                    force_close=force_close,
+                                )
+                                return
+                    if req_tid is not None and req_tid != 0:
+                        self._send_json(
+                            404,
+                            {"error": "not_found", "message": f"tenant {req_tid} not found"},
+                            force_close=force_close,
+                        )
+                        return
+                    with parent._lock:
+                        od_jobs = sum(
+                            1
+                            for s in parent.sandboxes.values()
+                            if s.get("exit") is None and s.get("tier", "on-demand") == "on-demand"
+                        )
+                        od_mem = sum(
+                            int(s.get("memory_mib", 256))
+                            for s in parent.sandboxes.values()
+                            if s.get("exit") is None and s.get("tier", "on-demand") == "on-demand"
+                        )
+                        sp_jobs = sum(
+                            1
+                            for s in parent.sandboxes.values()
+                            if s.get("exit") is None and s.get("tier") == "spot"
+                        )
+                        sp_mem = sum(
+                            int(s.get("memory_mib", 256))
+                            for s in parent.sandboxes.values()
+                            if s.get("exit") is None and s.get("tier") == "spot"
+                        )
+                    self._send_json(
+                        200,
+                        {
+                            "surface": "frontend_readonly_v1",
+                            "quotas": [
+                                {
+                                    "tenant_id": 0,
+                                    "name": "default",
+                                    "quota_mode": "home_shard",
+                                    "enabled": True,
+                                    "shard_count": 1,
+                                    "home_shard": 0,
+                                    "on_demand": {
+                                        "configured": {
+                                            "max_concurrent_jobs": 1024,
+                                            "max_create_rate_per_sec": 1000,
+                                            "burst": 2000,
+                                            "max_memory_mib": 262144,
+                                        },
+                                        "per_shard_max_concurrent_jobs": 1024,
+                                        "per_shard_max_memory_mib": 262144,
+                                        "active_jobs": od_jobs,
+                                        "active_memory_mib": od_mem,
+                                        "per_shard": {
+                                            "0": {"active_jobs": od_jobs, "active_memory_mib": od_mem}
+                                        },
+                                    },
+                                    "spot": {
+                                        "configured": {
+                                            "max_concurrent_jobs": 2048,
+                                            "max_create_rate_per_sec": 1000,
+                                            "burst": 2000,
+                                            "max_memory_mib": 524288,
+                                        },
+                                        "per_shard_max_concurrent_jobs": 2048,
+                                        "per_shard_max_memory_mib": 524288,
+                                        "active_jobs": sp_jobs,
+                                        "active_memory_mib": sp_mem,
+                                        "per_shard": {
+                                            "0": {"active_jobs": sp_jobs, "active_memory_mib": sp_mem}
+                                        },
+                                    },
+                                }
+                            ],
+                        },
+                        force_close=force_close,
+                    )
+                    return
+
                 if path.startswith("/v1/sandboxes/"):
                     jid = path.removeprefix("/v1/sandboxes/")
                     with parent._lock:
@@ -206,6 +397,18 @@ class _MockControlPlane:
                 force_close = self._record("POST", self.path, body)
 
                 if not self._check_auth():
+                    return
+
+                if path == "/v1/frontend" or path.startswith("/v1/frontend/"):
+                    self._send_json(
+                        405,
+                        {
+                            "error": "method_not_allowed",
+                            "message": "/v1/frontend/* is read-only; use GET",
+                        },
+                        force_close=force_close,
+                        extra_headers={"Allow": "GET, HEAD"},
+                    )
                     return
 
                 payload: dict[str, Any] = json.loads(body.decode("utf-8")) if body else {}
@@ -249,6 +452,8 @@ class _MockControlPlane:
                             "spec_digest": payload.get("spec_digest"),
                             "image_digest": payload.get("image_digest"),
                             "manifest_digest": payload.get("manifest_digest"),
+                            "cpu_millis": payload.get("cpu_millis", 1000),
+                            "memory_mib": payload.get("memory_mib", 256),
                         }
                         parent.sandboxes[jid] = sb
                         if req_id:
@@ -873,6 +1078,55 @@ class TestSdkModalSurfaceAndTransport(unittest.TestCase):
                 # Very small positive timeout clamps to >= 1 ms.
                 res = sb.exec("echo", "tiny", timeout=0.0001)
                 self.assertTrue(res.ok)
+        finally:
+            srv.close()
+
+    def test_frontend_readonly_json_surface(self) -> None:
+        srv = _MockControlPlane()
+        try:
+            os.environ["RVISOR_API_URL"] = srv.url
+            rvisor.reset_default_client()
+
+            with rvisor.Sandbox(
+                tier=rvisor.JobTier.ON_DEMAND, cpu_millis=500, memory_mib=384
+            ) as sb:
+                fe_sbs = rvisor.frontend.sandboxes()
+                self.assertEqual(fe_sbs.surface, "frontend_readonly_v1")
+                self.assertEqual(fe_sbs.summary.total, 1)
+                self.assertEqual(fe_sbs.summary.running, 1)
+                self.assertEqual(fe_sbs.summary.shard_count, 1)
+                self.assertEqual([item.id for item in fe_sbs.sandboxes], [sb.id])
+
+                fe_one = rvisor.frontend.sandbox(sb.id)
+                self.assertEqual(fe_one.surface, "frontend_readonly_v1")
+                self.assertEqual(fe_one.sandbox.id, sb.id)
+                self.assertEqual(fe_one.sandbox.tenant_id, 0)
+                self.assertEqual(fe_one.sandbox.cpu_millis, 500)
+                self.assertEqual(fe_one.sandbox.memory_mib, 384)
+
+                fe_workers = rvisor.frontend.workers()
+                self.assertEqual(fe_workers.surface, "frontend_readonly_v1")
+                self.assertEqual(fe_workers.summary.total, 1)
+                self.assertEqual(fe_workers.summary.ready, 1)
+
+                fe_quotas = rvisor.frontend.quotas(tenant_id=0)
+                self.assertEqual(fe_quotas.surface, "frontend_readonly_v1")
+                self.assertEqual(len(fe_quotas.quotas), 1)
+                self.assertEqual(fe_quotas.quotas[0].tenant_id, 0)
+                self.assertEqual(fe_quotas.quotas[0].on_demand.active_jobs, 1)
+                self.assertEqual(fe_quotas.quotas[0].on_demand.active_memory_mib, 384)
+
+                with self.assertRaises(rvisor.NotFoundError):
+                    rvisor.frontend.quotas(tenant_id=999)
+
+                with self.assertRaises(ValueError):
+                    rvisor.frontend.quotas(tenant_id=-1)
+
+                # Verify read-only enforcement (POST /v1/frontend/* -> 405).
+                with rvisor.connect(srv.url) as client:
+                    with self.assertRaises(rvisor.ApiError) as ctx:
+                        client._request("POST", "/v1/frontend/sandboxes", json_body={})
+                    self.assertEqual(ctx.exception.status, 405)
         finally:
             srv.close()
 

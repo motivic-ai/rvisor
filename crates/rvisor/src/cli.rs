@@ -153,6 +153,8 @@ fn dispatch(args: &[String]) -> Result<i32, CliExit> {
         "snapshot" => cmd_snapshot(&mut global, rest),
         "fork" => cmd_fork(&mut global, rest),
         "workers" => cmd_workers(&mut global, rest),
+        "frontend" => cmd_frontend(&mut global, rest),
+        "quotas" => cmd_frontend_quotas(&mut global, rest),
         "up" => cmd_local_up(&mut global, rest),
         "local" => cmd_local(&mut global, rest),
         other => Err(CliExit::usage(format!(
@@ -699,6 +701,242 @@ fn cmd_workers(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit>
     Ok(EXIT_OK)
 }
 
+fn cmd_frontend(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> {
+    let Some(sub) = args.first().map(String::as_str) else {
+        print_subcommand_help("frontend");
+        return Ok(EXIT_USAGE);
+    };
+    match sub {
+        "-h" | "--help" | "help" => {
+            print_subcommand_help("frontend");
+            Ok(EXIT_OK)
+        }
+        "sandboxes" | "ls" => cmd_frontend_sandboxes(global, &args[1..]),
+        "sandbox" | "get" => cmd_frontend_sandbox(global, &args[1..]),
+        "workers" => cmd_frontend_workers(global, &args[1..]),
+        "quotas" => cmd_frontend_quotas(global, &args[1..]),
+        other => Err(CliExit::usage(format!(
+            "unknown `frontend` subcommand `{other}` (expected `sandboxes`, `sandbox`, `workers`, or `quotas`)"
+        ))),
+    }
+}
+
+fn cmd_frontend_sandboxes(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> {
+    let mut i = 0;
+    while i < args.len() {
+        if matches!(args[i].as_str(), "-h" | "--help") {
+            print_subcommand_help("frontend");
+            return Ok(EXIT_OK);
+        }
+        if !try_consume_global(args, &mut i, global)? {
+            return Err(CliExit::usage(format!(
+                "unexpected argument for `frontend sandboxes`: `{}`",
+                args[i]
+            )));
+        }
+        i += 1;
+    }
+
+    let client = global.build_client()?;
+    let resp = client.frontend_sandboxes().map_err(CliExit::from_sdk)?;
+    if global.json {
+        println!("{}", resp.to_json_value().to_json_string());
+    } else {
+        println!(
+            "surface={} total={} running={} pending={} placed={} exited={} shards={}",
+            resp.surface,
+            resp.summary.total,
+            resp.summary.running,
+            resp.summary.pending,
+            resp.summary.placed,
+            resp.summary.exited,
+            resp.summary.shard_count
+        );
+        if resp.sandboxes.is_empty() {
+            println!("(no sandboxes)");
+        } else {
+            println!(
+                "{:<14} {:<10} {:<10} {:<10} {:<10}",
+                "JOB_ID", "STATE", "TENANT", "WORKER", "TIER"
+            );
+            for item in &resp.sandboxes {
+                let tenant = item
+                    .tenant_id
+                    .map_or_else(|| "-".to_owned(), |t| t.to_string());
+                let worker = item
+                    .info
+                    .worker_id
+                    .map_or_else(|| "-".to_owned(), |w| w.to_string());
+                let tier = item.info.tier.map_or("-", job_tier_str);
+                println!(
+                    "{:<14} {:<10} {:<10} {:<10} {:<10}",
+                    item.info.id_string(),
+                    item.info.state,
+                    tenant,
+                    worker,
+                    tier
+                );
+            }
+        }
+    }
+    Ok(EXIT_OK)
+}
+
+fn cmd_frontend_sandbox(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> {
+    let mut id_str: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        if matches!(args[i].as_str(), "-h" | "--help") {
+            print_subcommand_help("frontend");
+            return Ok(EXIT_OK);
+        }
+        if try_consume_global(args, &mut i, global)? {
+            i += 1;
+            continue;
+        }
+        if id_str.is_none() && !args[i].starts_with('-') {
+            id_str = Some(args[i].clone());
+        } else {
+            return Err(CliExit::usage(format!(
+                "unexpected argument for `frontend sandbox`: `{}`",
+                args[i]
+            )));
+        }
+        i += 1;
+    }
+
+    let raw_id = id_str.ok_or_else(|| CliExit::usage("`frontend sandbox` requires <shard:seq>"))?;
+    let id = parse_job_id(&raw_id).map_err(CliExit::from_sdk)?;
+    let client = global.build_client()?;
+    let resp = client.frontend_sandbox(id).map_err(CliExit::from_sdk)?;
+    if global.json {
+        println!("{}", resp.to_json_value().to_json_string());
+    } else {
+        println!("surface: {}", resp.surface);
+        print_sandbox(&resp.sandbox.info, false);
+        if let Some(tid) = resp.sandbox.tenant_id {
+            println!("tenant_id: {tid}");
+        }
+        if let Some(cpu) = resp.sandbox.cpu_millis {
+            println!("cpu_millis: {cpu}");
+        }
+        if let Some(mem) = resp.sandbox.memory_mib {
+            println!("memory_mib: {mem}");
+        }
+    }
+    Ok(EXIT_OK)
+}
+
+fn cmd_frontend_workers(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> {
+    let mut i = 0;
+    while i < args.len() {
+        if matches!(args[i].as_str(), "-h" | "--help") {
+            print_subcommand_help("frontend");
+            return Ok(EXIT_OK);
+        }
+        if !try_consume_global(args, &mut i, global)? {
+            return Err(CliExit::usage(format!(
+                "unexpected argument for `frontend workers`: `{}`",
+                args[i]
+            )));
+        }
+        i += 1;
+    }
+
+    let client = global.build_client()?;
+    let resp = client.frontend_workers().map_err(CliExit::from_sdk)?;
+    if global.json {
+        println!("{}", resp.to_json_value().to_json_string());
+    } else {
+        println!(
+            "surface={} total={} ready={} draining={} reclaimable={}",
+            resp.surface,
+            resp.summary.total,
+            resp.summary.ready,
+            resp.summary.draining,
+            resp.summary.reclaimable
+        );
+        if resp.workers.is_empty() {
+            println!("(no workers)");
+        } else {
+            println!(
+                "{:<10} {:<10} {:<24} {:<10} {:<12} {:<8}",
+                "WORKER_ID", "STATE", "ENDPOINT", "ARCH", "RECLAIMABLE", "ACTIVE"
+            );
+            for w in &resp.workers {
+                let endpoint = w.endpoint.as_deref().unwrap_or("-");
+                let arch = w.arch.as_deref().unwrap_or("-");
+                let reclaim = w
+                    .reclaimable
+                    .map_or_else(|| "-".to_owned(), |b| b.to_string());
+                let active = w
+                    .active_sandboxes
+                    .map_or_else(|| "-".to_owned(), |n| n.to_string());
+                println!(
+                    "{:<10} {:<10} {:<24} {:<10} {:<12} {:<8}",
+                    w.worker_id, w.state, endpoint, arch, reclaim, active
+                );
+            }
+        }
+    }
+    Ok(EXIT_OK)
+}
+
+fn cmd_frontend_quotas(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> {
+    let mut tenant_id: Option<u64> = None;
+    let mut i = 0;
+    while i < args.len() {
+        if matches!(args[i].as_str(), "-h" | "--help") {
+            print_subcommand_help("quotas");
+            return Ok(EXIT_OK);
+        }
+        if try_consume_global(args, &mut i, global)? {
+            i += 1;
+            continue;
+        }
+        if args[i] == "--tenant-id" {
+            let raw = next_value(args, &mut i, "--tenant-id")?;
+            tenant_id = Some(parse_u64(&raw, "--tenant-id")?);
+        } else {
+            return Err(CliExit::usage(format!(
+                "unexpected argument for `quotas`: `{}`",
+                args[i]
+            )));
+        }
+        i += 1;
+    }
+
+    let client = global.build_client()?;
+    let resp = client
+        .frontend_quotas(tenant_id)
+        .map_err(CliExit::from_sdk)?;
+    if global.json {
+        println!("{}", resp.to_json_value().to_json_string());
+    } else if resp.quotas.is_empty() {
+        println!("(no tenant quotas)");
+    } else {
+        println!(
+            "{:<10} {:<14} {:<12} {:<18} {:<18}",
+            "TENANT_ID", "NAME", "MODE", "ON_DEMAND(JOBS)", "SPOT(JOBS)"
+        );
+        for q in &resp.quotas {
+            let od = format!(
+                "{}/{}",
+                q.on_demand.active_jobs, q.on_demand.configured.max_concurrent_jobs
+            );
+            let sp = format!(
+                "{}/{}",
+                q.spot.active_jobs, q.spot.configured.max_concurrent_jobs
+            );
+            println!(
+                "{:<10} {:<14} {:<12} {:<18} {:<18}",
+                q.tenant_id, q.name, q.quota_mode, od, sp
+            );
+        }
+    }
+    Ok(EXIT_OK)
+}
+
 fn cmd_local(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> {
     let Some(sub) = args.first().map(String::as_str) else {
         print_subcommand_help("local");
@@ -924,6 +1162,8 @@ fn print_root_help() {
          \x20 snapshot <ID>                Snapshot a sandbox (M2+)\n\
          \x20 fork <ID>                    Fork a sandbox (M3+)\n\
          \x20 workers                      List workers (GET /v1/workers)\n\
+         \x20 frontend <SUBCMD>            Read-only /v1/frontend/* JSON display views (sandboxes|sandbox|workers|quotas)\n\
+         \x20 quotas                       Show tenant quota usage (GET /v1/frontend/quotas)\n\
          \x20 local up | up                Start a one-command local stack (real or sim)\n\
          \x20 local smoke                  Start an ephemeral local stack and run an end-to-end smoke check\n\n\
          EXIT CODES:\n\
@@ -977,6 +1217,16 @@ fn print_subcommand_help(cmd: &str) {
             "Usage: rvisor fork <shard:sequence> [--request-id 32-HEX] [--tier on-demand|spot] [--preemption-outcome move|stop|terminate] [--wait|--no-wait] [--json]"
         ),
         "workers" => println!("Usage: rvisor workers [--url URL] [--api-key KEY] [--json]"),
+        "frontend" => println!(
+            "Usage:\n\
+             \x20 rvisor frontend sandboxes [--url URL] [--api-key KEY] [--json]\n\
+             \x20 rvisor frontend sandbox <shard:sequence> [--url URL] [--api-key KEY] [--json]\n\
+             \x20 rvisor frontend workers [--url URL] [--api-key KEY] [--json]\n\
+             \x20 rvisor frontend quotas [--tenant-id ID] [--url URL] [--api-key KEY] [--json]"
+        ),
+        "quotas" => {
+            println!("Usage: rvisor quotas [--tenant-id ID] [--url URL] [--api-key KEY] [--json]")
+        }
         "local" | "up" | "local up" | "local smoke" => println!(
             "Usage:\n\
              \x20 rvisor local up [OPTIONS]    (alias: rvisor up)\n\

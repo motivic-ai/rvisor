@@ -310,11 +310,70 @@ fn cmd_bench(root: &Path, args: &[String]) -> Result<(), String> {
     run_checked(&mut cmd, "cargo xtask bench (--release)")
 }
 
+fn flag_value<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
+    let prefix = format!("{name}=");
+    for (idx, arg) in args.iter().enumerate() {
+        if arg == name {
+            return args.get(idx + 1).map(String::as_str);
+        }
+        if let Some(val) = arg.strip_prefix(&prefix) {
+            return Some(val);
+        }
+    }
+    None
+}
+
+fn build_local_stack_bins(root: &Path, include_warden: bool) -> Result<(), String> {
+    let mut build = Command::new("cargo");
+    build.current_dir(root).args([
+        "build",
+        "--bin",
+        "rvisor",
+        "--bin",
+        "rvisor-infra-api",
+        "--bin",
+        "rvisor-infra-scheduler",
+        "--bin",
+        "rvisor-bench",
+        "--bin",
+        "rvisor-infra-data",
+    ]);
+    if include_warden {
+        build.args(["--bin", "rvisor-worker", "--bin", "rvisor-warden"]);
+    }
+    println!("==> Building fresh local-stack binaries");
+    run_checked(&mut build, "build local-stack binaries")
+}
+
 fn cmd_local_stack(root: &Path, args: &[String]) -> Result<(), String> {
+    let (subcmd, rest) = match args.first().map(String::as_str) {
+        Some("up") => ("up", &args[1..]),
+        Some("smoke") => ("smoke", &args[1..]),
+        _ => ("up", args),
+    };
+
+    let mut no_build = false;
+    let mut forwarded = Vec::with_capacity(rest.len());
+    for arg in rest {
+        if arg == "--no-build" {
+            no_build = true;
+        } else {
+            forwarded.push(arg.clone());
+        }
+    }
+
+    let is_sim = flag_value(&forwarded, "--mode").is_some_and(|m| m.eq_ignore_ascii_case("sim"));
+    let is_help = forwarded.iter().any(|a| a == "-h" || a == "--help");
+    if !no_build && !is_sim && !is_help {
+        let include_warden =
+            !flag_value(&forwarded, "--worker").is_some_and(|w| w.eq_ignore_ascii_case("null"));
+        build_local_stack_bins(root, include_warden)?;
+    }
+
     let mut cmd = Command::new("cargo");
     cmd.current_dir(root)
-        .args(["run", "-p", "rvisor", "--", "local", "up"])
-        .args(args);
+        .args(["run", "-p", "rvisor", "--", "local", subcmd])
+        .args(&forwarded);
     run_checked(&mut cmd, "cargo xtask local-stack")
 }
 
@@ -324,6 +383,24 @@ fn cmd_e2e(root: &Path, args: &[String]) -> Result<(), String> {
         Ok(existing) if !existing.is_empty() => format!("{}:{existing}", sdk_src.display()),
         _ => sdk_src.display().to_string(),
     };
+
+    // 0. If `--local-stack` is requested, ensure fresh local-stack binaries exist before running.
+    if args.iter().any(|a| a == "--local-stack") {
+        let is_sim =
+            flag_value(args, "--local-mode").is_some_and(|m| m.eq_ignore_ascii_case("sim"));
+        let include_warden =
+            flag_value(args, "--worker").is_some_and(|w| w.eq_ignore_ascii_case("warden"));
+        if !is_sim {
+            build_local_stack_bins(root, include_warden)?;
+        } else {
+            run_checked(
+                Command::new("cargo")
+                    .current_dir(root)
+                    .args(["build", "--bin", "rvisor"]),
+                "build rvisor binary",
+            )?;
+        }
+    }
 
     // 1. Always verify Python SDK unit tests first.
     println!("==> Running Python SDK unit tests");
