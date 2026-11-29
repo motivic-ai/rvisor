@@ -76,7 +76,10 @@ fn probe_elf(tmp: &Path) -> Vec<u8> {
         }
         thread::sleep(Duration::from_millis(20));
     };
-    assert!(status.success(), "rustc failed building the probe: {status}");
+    assert!(
+        status.success(),
+        "rustc failed building the probe: {status}"
+    );
     fs::read(&out).unwrap()
 }
 
@@ -93,8 +96,11 @@ fn read_msg(s: &mut TcpStream) -> (u64, WorkerMessage) {
 }
 
 fn send(s: &mut TcpStream, msg: &WorkerMessage, corr: u64) {
-    s.write_all(&msg.encode_frame_with_version(PROTOCOL_VERSION, corr).unwrap())
-        .unwrap();
+    s.write_all(
+        &msg.encode_frame_with_version(PROTOCOL_VERSION, corr)
+            .unwrap(),
+    )
+    .unwrap();
 }
 
 fn next(cp: &mut TcpStream) -> WorkerMessage {

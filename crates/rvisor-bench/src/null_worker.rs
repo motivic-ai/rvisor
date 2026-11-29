@@ -395,7 +395,11 @@ impl NullWorkerState {
             | WorkerMessage::LeaseRenewRequest(_)
             | WorkerMessage::LeaseRenewResponse(_)
             | WorkerMessage::SnapshotRequest(_)
-            | WorkerMessage::SnapshotResponse(_) => {}
+            | WorkerMessage::SnapshotResponse(_)
+            | WorkerMessage::ConsoleAttachRequest(_)
+            | WorkerMessage::ConsoleAttachResponse(_)
+            | WorkerMessage::ConsoleReadRequest(_)
+            | WorkerMessage::ConsoleReadResponse(_) => {}
         }
     }
 
