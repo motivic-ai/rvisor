@@ -812,6 +812,7 @@ impl TableImageIndex {
         schema_digest: u64,
         full_bytes: &[u8],
     ) -> Result<(Self, BlobId, u64, u64), SnapshotError> {
+        check_table_image_caps(full_bytes.len().div_ceil(blob_cap.max(1)), full_bytes.len())?;
         let base_slices = split_fixed(store, full_bytes, blob_cap)?;
         let data_bytes: u64 = base_slices.iter().map(|s| s.len as u64).sum();
         let idx = Self {
@@ -836,6 +837,11 @@ impl TableImageIndex {
         blob_cap: usize,
         delta_bytes: &[u8],
     ) -> Result<(Self, BlobId, u64, u64), SnapshotError> {
+        let (slices, bytes) = self.image_size();
+        check_table_image_caps(
+            slices.saturating_add(delta_bytes.len().div_ceil(blob_cap.max(1))),
+            bytes.saturating_add(delta_bytes.len()),
+        )?;
         let new_layer = split_fixed(store, delta_bytes, blob_cap)?;
         let data_bytes: u64 = new_layer.iter().map(|s| s.len as u64).sum();
         let mut next = self.clone();
@@ -881,6 +887,8 @@ impl TableImageIndex {
     /// Encode this [`TableImageIndex`] into an [`IndexEnvelope`] of kind
     /// [`IndexKind::TableImageIndex`].
     pub fn to_envelope(&self) -> Result<IndexEnvelope, SnapshotError> {
+        let (slices, bytes) = self.image_size();
+        check_table_image_caps(slices, bytes)?;
         let mut refs = RefTable::new();
         let mut p = Vec::new();
         p.extend_from_slice(&TABLE_IMAGE_INDEX_MAGIC);
@@ -989,6 +997,33 @@ impl TableImageIndex {
         let env = store.get_index(id)?;
         Self::from_envelope(&env)
     }
+}
+
+impl TableImageIndex {
+    /// `(slice count, byte length)` summed over the base image and every delta layer.
+    fn image_size(&self) -> (usize, usize) {
+        std::iter::once(&self.base_slices)
+            .chain(&self.delta_layers)
+            .flatten()
+            .fold((0usize, 0usize), |(n, b), s| {
+                (n + 1, b.saturating_add(s.len as usize))
+            })
+    }
+}
+
+/// Reject at write time any table image that restore would refuse to read back.
+fn check_table_image_caps(slices: usize, bytes: usize) -> Result<(), SnapshotError> {
+    if slices > MAX_TABLE_IMAGE_SLICES {
+        return Err(SnapshotError::InvalidManifest(format!(
+            "table image slice count {slices} exceeds cap {MAX_TABLE_IMAGE_SLICES}"
+        )));
+    }
+    if bytes > MAX_TABLE_IMAGE_BYTES {
+        return Err(SnapshotError::InvalidManifest(format!(
+            "table image byte length {bytes} exceeds cap {MAX_TABLE_IMAGE_BYTES}"
+        )));
+    }
+    Ok(())
 }
 
 fn checked_slices_byte_len(slices: &[BlobSlice]) -> Result<usize, SnapshotError> {

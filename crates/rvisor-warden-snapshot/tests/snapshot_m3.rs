@@ -4264,7 +4264,8 @@ fn hardening_blob_cap_table_cap_schema_profile_sparse_stw_and_exposure() {
     use rvisor_blob::{BlobSlice, hash_data};
     use rvisor_warden_snapshot::{
         ExtentBacking, ExtentEntry, ExtentTreeConfig, ExtentTreeReader, ExtentTreeWriter,
-        MAX_TABLE_IMAGE_BYTES, TableImageIndex, TablePersistMode, file_content_object_id,
+        MAX_TABLE_IMAGE_BYTES, MAX_TABLE_IMAGE_SLICES, TableImageIndex, TablePersistMode,
+        file_content_object_id,
     };
 
     let _h = test_host();
@@ -4327,6 +4328,28 @@ fn hardening_blob_cap_table_cap_schema_profile_sparse_stw_and_exposure() {
         bad_idx.load_base_bytes(store.as_ref()),
         Err(SnapshotError::InvalidManifest(_))
     ));
+    // The write path refuses what restore would refuse, before any blob is written.
+    let blobs_before = store.list(None).unwrap().len();
+    assert!(matches!(
+        bad_idx.store_to(store.as_ref()),
+        Err(SnapshotError::InvalidManifest(_))
+    ));
+    let full_chain = TableImageIndex {
+        base_slices: vec![
+            BlobSlice {
+                blob_id: fake_blob,
+                offset: 0,
+                len: 1,
+            };
+            MAX_TABLE_IMAGE_SLICES
+        ],
+        ..bad_idx.clone()
+    };
+    assert!(matches!(
+        full_chain.append_delta(store.as_ref(), 4096, &[1u8]),
+        Err(SnapshotError::InvalidManifest(_))
+    ));
+    assert_eq!(store.list(None).unwrap().len(), blobs_before);
 
     // --- Item #9: ChainedTableUpgrade uses real target schema without final `target_schema`
     //     AND returns Err (never panics) on out-of-bounds `DirectFromSource` ---
