@@ -41,9 +41,11 @@ pub use worker::{GpuClass, GpuSlotClass, MAX_GPU_CLASS_STRING_LEN, MAX_GPU_SLOT_
 /// `Snapshot*`, and `WardenControlMessage::RenewLease*`) while keeping all v1
 /// frame layouts identical and negotiating `[MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION]`.
 ///
-/// Version 3 adds [`SpawnSource::Bare`] (source tag 2 of a spawn item) and changes no other
-/// layout. A new tag, message or field is a new version: it is encoded and decoded only at that
-/// version or above, and its sender uses it only on a session that negotiated it.
+/// Version 3 adds [`SpawnSource::Bare`] (source tag 2 of a spawn item) and `SpawnItem::tenant_id`,
+/// and changes no other layout. A new tag, message or field is a new version: it is encoded and
+/// decoded only at that version or above, and its sender uses it only on a session that
+/// negotiated it. `tenant_id` joined version 3 before any release; a build from between #327 and
+/// the `tenant_id` change does not interoperate at version 3 with a build that has it.
 pub const PROTOCOL_VERSION: u16 = 3;
 
 /// Version of a frame built without naming one (`encode_frame`): one below
@@ -57,6 +59,9 @@ pub const DEFAULT_FRAME_VERSION: u16 = PROTOCOL_VERSION - 1;
 
 /// First version whose `SpawnBatch` may carry [`SpawnSource::Bare`].
 pub const SPAWN_BARE_PROTOCOL_VERSION: u16 = 3;
+
+/// First version whose `SpawnItem` carries `tenant_id` (a `u64` after `deadline_unix_ms`).
+pub const SPAWN_TENANT_PROTOCOL_VERSION: u16 = 3;
 
 /// Oldest wire protocol version accepted by this build (supports `N` and `N - 1`).
 pub const MIN_SUPPORTED_PROTOCOL_VERSION: u16 = 1;

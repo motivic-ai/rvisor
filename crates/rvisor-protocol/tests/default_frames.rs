@@ -99,6 +99,7 @@ fn worker_samples() -> Vec<(&'static str, WorkerMessage)> {
                             memory_mib: 256,
                         },
                         deadline_unix_ms: 1_900_000_000_000,
+                        tenant_id: 9,
                     },
                     SpawnItem {
                         request_id: [2; 16],
@@ -115,6 +116,7 @@ fn worker_samples() -> Vec<(&'static str, WorkerMessage)> {
                             memory_mib: 1024,
                         },
                         deadline_unix_ms: 1_900_000_000_000,
+                        tenant_id: 9,
                     },
                 ],
             }),

@@ -381,43 +381,27 @@ impl Drop for WatchdogGuard {
     }
 }
 
+/// Runs the production event loop ([`Switch::run`]) on its own thread.
 struct SwitchPumpGuard {
-    stop: Arc<AtomicBool>,
+    sw: Arc<Switch>,
     handle: Option<JoinHandle<()>>,
 }
 
 impl SwitchPumpGuard {
     fn spawn(sw: Arc<Switch>) -> Self {
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_bg = Arc::clone(&stop);
+        let bg = Arc::clone(&sw);
         let handle = thread::Builder::new()
             .name("rvisor-test-switch-pump".to_owned())
-            .spawn(move || {
-                let mut idle_iters = 0u32;
-                while !stop_bg.load(Ordering::Acquire) {
-                    if sw.poll_once() > 0 {
-                        idle_iters = 0;
-                    } else {
-                        idle_iters = idle_iters.saturating_add(1);
-                        if idle_iters < 2_000 {
-                            core::hint::spin_loop();
-                        } else if idle_iters < 2_100 {
-                            thread::yield_now();
-                        } else {
-                            thread::sleep(Duration::from_micros(50));
-                        }
-                    }
-                }
-            })
+            .spawn(move || bg.run())
             .expect("spawn switch pump thread");
         Self {
-            stop,
+            sw,
             handle: Some(handle),
         }
     }
 
     fn stop_and_join(&mut self) {
-        self.stop.store(true, Ordering::Release);
+        self.sw.stop();
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
