@@ -326,35 +326,71 @@ class RvrpClientConn:
         enforce_client_max_send: bool = True,
         connect_timeout: float = 5.0,
     ) -> None:
-        host, port_s = addr.rsplit(":", 1)
-        if host.startswith("[") and host.endswith("]"):
-            host = host[1:-1]
-        port = int(port_s)
-        raw_sock = socket.create_connection((host, port), timeout=connect_timeout)
-        sock: socket.socket = raw_sock
-        try:
-            raw_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-
+        addr_clean = addr.strip()
+        is_unix = addr_clean.startswith("unix://")
+        if is_unix:
             if ca_cert_pem is not None or ca_cert_path is not None:
-                ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-                ctx.minimum_version = ssl.TLSVersion.TLSv1_3
-                if ca_cert_pem is not None:
-                    cadata = (
-                        ca_cert_pem.decode("ascii")
-                        if isinstance(ca_cert_pem, bytes)
-                        else ca_cert_pem
-                    )
-                    ctx.load_verify_locations(cadata=cadata)
-                else:
-                    ctx.load_verify_locations(cafile=ca_cert_path)
-                sock = ctx.wrap_socket(raw_sock, server_hostname=server_hostname)
-            sock.settimeout(None)
-        except BaseException:
+                raise RvrpError(
+                    StatusCode.INVALID_ARGUMENT,
+                    "TLS over Unix domain sockets is not supported; use plaintext unix://",
+                )
+            sock_path = addr_clean[len("unix://") :]
+            if not sock_path:
+                raise RvrpError(
+                    StatusCode.INVALID_ARGUMENT,
+                    "unix:// address must include a non-empty socket path",
+                )
+            if not hasattr(socket, "AF_UNIX"):
+                raise RvrpError(
+                    StatusCode.UNIMPLEMENTED,
+                    "AF_UNIX sockets are not supported on this platform",
+                )
+            raw_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            sock: socket.socket = raw_sock
             try:
-                sock.close()
-            except OSError:
-                pass
-            raise
+                raw_sock.settimeout(connect_timeout)
+                raw_sock.connect(sock_path)
+                raw_sock.settimeout(None)
+            except BaseException:
+                try:
+                    raw_sock.close()
+                except OSError:
+                    pass
+                raise
+        else:
+            for prefix in ("rvrp://", "tcp://"):
+                if addr_clean.startswith(prefix):
+                    addr_clean = addr_clean[len(prefix) :]
+                    break
+            host, port_s = addr_clean.rsplit(":", 1)
+            if host.startswith("[") and host.endswith("]"):
+                host = host[1:-1]
+            port = int(port_s)
+            raw_sock = socket.create_connection((host, port), timeout=connect_timeout)
+            sock = raw_sock
+            try:
+                raw_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+
+                if ca_cert_pem is not None or ca_cert_path is not None:
+                    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+                    ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+                    if ca_cert_pem is not None:
+                        cadata = (
+                            ca_cert_pem.decode("ascii")
+                            if isinstance(ca_cert_pem, bytes)
+                            else ca_cert_pem
+                        )
+                        ctx.load_verify_locations(cadata=cadata)
+                    else:
+                        ctx.load_verify_locations(cafile=ca_cert_path)
+                    sock = ctx.wrap_socket(raw_sock, server_hostname=server_hostname)
+                sock.settimeout(None)
+            except BaseException:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+                raise
 
         self._sock = sock
         self._send_lock = threading.Lock()

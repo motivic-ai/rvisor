@@ -5,13 +5,19 @@ use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream as StdTcpStream};
+#[cfg(unix)]
+use std::os::unix::net::UnixStream as StdUnixStream;
+#[cfg(unix)]
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use mio::net::TcpStream as MioTcpStream;
-use mio::{Events, Interest, Poll, Token, Waker};
+#[cfg(unix)]
+use mio::net::UnixStream as MioUnixStream;
+use mio::{Events, Interest, Poll, Registry, Token, Waker};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use rustls::{ClientConfig, ClientConnection, RootCertStore, ServerConfig, ServerConnection};
@@ -928,25 +934,68 @@ impl OutBuf {
 /// Maximum plaintext bytes pulled into a connection read buffer in one event-loop
 /// iteration so a continuously streaming peer cannot trigger unbounded growth before
 /// framing validation runs.
+/// Default per-tick read cap for non-blocking `mio` loops (`256 KiB`).
+/// Connections negotiating a larger `max_message_bytes` adaptively raise their per-tick
+/// read budget up to `min(max_message_bytes, 4 MiB)` (or an explicit config override)
+/// so multi-megabyte frames ingest in a single poll tick.
 pub const MAX_READ_BYTES_PER_TICK: usize = 256 * 1024;
+/// Upper bound for automatic per-tick read budget scaling (`4 MiB`).
+pub const ADAPTIVE_READ_CAP_CEILING: usize = 4 * 1024 * 1024;
 
-/// Non-blocking plaintext or TLS 1.3 transport driven by `mio::Poll` inside one I/O thread.
+/// Compute the effective per-tick read budget given a configured floor and negotiated
+/// `max_message_bytes`.
+#[inline]
+pub fn effective_read_cap_per_tick(configured_cap: usize, negotiated_max_msg: usize) -> usize {
+    let base = if configured_cap == 0 {
+        MAX_READ_BYTES_PER_TICK
+    } else {
+        configured_cap
+    };
+    let adaptive = negotiated_max_msg
+        .saturating_add(FRAME_HEADER_LEN)
+        .min(ADAPTIVE_READ_CAP_CEILING);
+    base.max(adaptive)
+        .min((MAX_HARD_FRAME_PAYLOAD as usize).saturating_add(FRAME_HEADER_LEN))
+}
+
+/// Non-blocking plaintext TCP, Unix domain socket, or TLS 1.3 transport driven by `mio::Poll`.
 pub enum MioTransport {
     Plain(MioTcpStream),
+    #[cfg(unix)]
+    PlainUnix(MioUnixStream),
     TlsClient(MioTcpStream, Box<ClientConnection>),
     TlsServer(MioTcpStream, Box<ServerConnection>),
 }
 
 impl MioTransport {
-    pub fn tcp_mut(&mut self) -> &mut MioTcpStream {
+    pub fn register(
+        &mut self,
+        registry: &Registry,
+        token: Token,
+        interests: Interest,
+    ) -> io::Result<()> {
         match self {
-            Self::Plain(s) | Self::TlsClient(s, _) | Self::TlsServer(s, _) => s,
+            Self::Plain(s) | Self::TlsClient(s, _) | Self::TlsServer(s, _) => {
+                registry.register(s, token, interests)
+            }
+            #[cfg(unix)]
+            Self::PlainUnix(u) => registry.register(u, token, interests),
+        }
+    }
+
+    pub fn tcp_mut(&mut self) -> Option<&mut MioTcpStream> {
+        match self {
+            Self::Plain(s) | Self::TlsClient(s, _) | Self::TlsServer(s, _) => Some(s),
+            #[cfg(unix)]
+            Self::PlainUnix(_) => None,
         }
     }
 
     pub fn wants_write(&self, out_plain: &OutBuf) -> bool {
         match self {
             Self::Plain(_) => !out_plain.is_empty(),
+            #[cfg(unix)]
+            Self::PlainUnix(_) => !out_plain.is_empty(),
             Self::TlsClient(_, tls) => !out_plain.is_empty() || tls.wants_write(),
             Self::TlsServer(_, tls) => !out_plain.is_empty() || tls.wants_write(),
         }
@@ -969,47 +1018,20 @@ impl MioTransport {
         let cap = max_bytes.max(1);
         let mut scratch = [0u8; 65536];
         match self {
-            Self::Plain(tcp) => {
-                let mut total = 0usize;
-                while total < cap {
-                    let want = (cap - total).min(scratch.len());
-                    match tcp.read(&mut scratch[..want]) {
-                        Ok(0) => return Ok((true, false)),
-                        Ok(n) => {
-                            dst.extend_from_slice(&scratch[..n]);
-                            total += n;
-                        }
-                        Err(e) if e.kind() == ErrorKind::WouldBlock => return Ok((false, false)),
-                        Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                        Err(e) => return Err(e),
-                    }
-                }
-                Ok((false, true))
-            }
+            Self::Plain(tcp) => drive_plain_read(tcp, dst, cap, &mut scratch),
+            #[cfg(unix)]
+            Self::PlainUnix(unix) => drive_plain_read(unix, dst, cap, &mut scratch),
             Self::TlsClient(tcp, tls) => drive_tls_read_client(tcp, tls, dst, cap),
             Self::TlsServer(tcp, tls) => drive_tls_read_server(tcp, tls, dst, cap),
         }
     }
 
-    /// Flush queued plaintext bytes from `src` out to TCP (encrypting via TLS if enabled).
+    /// Flush queued plaintext bytes from `src` out to the underlying socket (encrypting via TLS if enabled).
     pub fn drive_write(&mut self, src: &mut OutBuf) -> io::Result<()> {
         match self {
-            Self::Plain(tcp) => {
-                while !src.is_empty() {
-                    match tcp.write(src.as_slice()) {
-                        Ok(0) => {
-                            return Err(io::Error::new(ErrorKind::WriteZero, "tcp write zero"));
-                        }
-                        Ok(n) => {
-                            src.consume(n);
-                        }
-                        Err(e) if e.kind() == ErrorKind::WouldBlock => break,
-                        Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                        Err(e) => return Err(e),
-                    }
-                }
-                Ok(())
-            }
+            Self::Plain(tcp) => drive_plain_write(tcp, src),
+            #[cfg(unix)]
+            Self::PlainUnix(unix) => drive_plain_write(unix, src),
             Self::TlsClient(tcp, tls) => loop {
                 let mut fed_any = false;
                 while !src.is_empty() && !tls.is_handshaking() {
@@ -1078,6 +1100,46 @@ impl MioTransport {
             },
         }
     }
+}
+
+fn drive_plain_read<R: Read>(
+    stream: &mut R,
+    dst: &mut Vec<u8>,
+    cap: usize,
+    scratch: &mut [u8],
+) -> io::Result<(bool, bool)> {
+    let mut total = 0usize;
+    while total < cap {
+        let want = (cap - total).min(scratch.len());
+        match stream.read(&mut scratch[..want]) {
+            Ok(0) => return Ok((true, false)),
+            Ok(n) => {
+                dst.extend_from_slice(&scratch[..n]);
+                total += n;
+            }
+            Err(e) if e.kind() == ErrorKind::WouldBlock => return Ok((false, false)),
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok((false, true))
+}
+
+fn drive_plain_write<W: Write>(stream: &mut W, src: &mut OutBuf) -> io::Result<()> {
+    while !src.is_empty() {
+        match stream.write(src.as_slice()) {
+            Ok(0) => {
+                return Err(io::Error::new(ErrorKind::WriteZero, "socket write zero"));
+            }
+            Ok(n) => {
+                src.consume(n);
+            }
+            Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 fn drive_tls_read_client(
@@ -1318,6 +1380,9 @@ pub struct ClientConnectConfig {
     pub tls: Option<Arc<ClientConfig>>,
     pub tls_server_name: String,
     pub connect_timeout: Duration,
+    /// Minimum bytes read per `mio` poll tick before yielding to frame parsing.
+    /// Automatically scales up to `min(negotiated_max_message_bytes, 4 MiB)`.
+    pub max_read_bytes_per_tick: usize,
 }
 
 impl Default for ClientConnectConfig {
@@ -1332,6 +1397,7 @@ impl Default for ClientConnectConfig {
             tls: None,
             tls_server_name: "localhost".to_owned(),
             connect_timeout: Duration::from_secs(5),
+            max_read_bytes_per_tick: MAX_READ_BYTES_PER_TICK,
         }
     }
 }
@@ -1368,7 +1434,7 @@ impl ClientConn {
             .map_err(|e| RpcError::new(StatusCode::Internal, format!("set_nonblocking: {e}")))?;
         let mio_tcp = MioTcpStream::from_std(std_tcp);
 
-        let mut transport = match cfg.tls {
+        let transport = match cfg.tls.clone() {
             Some(tls_cfg) => {
                 let sni = ServerName::try_from(cfg.tls_server_name.clone()).map_err(|e| {
                     RpcError::new(StatusCode::InvalidArgument, format!("invalid sni: {e}"))
@@ -1380,12 +1446,44 @@ impl ClientConn {
             }
             None => MioTransport::Plain(mio_tcp),
         };
+        Self::connect_with_transport(transport, cfg)
+    }
 
+    /// Connect to a local `RvrpServer` over a Unix domain socket (`unix://` IPC).
+    #[cfg(unix)]
+    pub fn connect_unix(
+        path: impl AsRef<Path>,
+        cfg: ClientConnectConfig,
+    ) -> Result<Self, RpcError> {
+        if cfg.tls.is_some() {
+            return Err(RpcError::new(
+                StatusCode::InvalidArgument,
+                "TLS over Unix domain sockets is not supported; use plaintext unix://",
+            ));
+        }
+        let path_ref = path.as_ref();
+        let std_unix = StdUnixStream::connect(path_ref).map_err(|e| {
+            RpcError::new(
+                StatusCode::Unavailable,
+                format!("connect unix `{}`: {e}", path_ref.display()),
+            )
+        })?;
+        std_unix
+            .set_nonblocking(true)
+            .map_err(|e| RpcError::new(StatusCode::Internal, format!("set_nonblocking: {e}")))?;
+        let mio_unix = MioUnixStream::from_std(std_unix);
+        Self::connect_with_transport(MioTransport::PlainUnix(mio_unix), cfg)
+    }
+
+    fn connect_with_transport(
+        mut transport: MioTransport,
+        cfg: ClientConnectConfig,
+    ) -> Result<Self, RpcError> {
         let poll = Poll::new()
             .map_err(|e| RpcError::new(StatusCode::Internal, format!("mio poll: {e}")))?;
-        poll.registry()
+        transport
             .register(
-                transport.tcp_mut(),
+                poll.registry(),
                 Token(0),
                 Interest::READABLE | Interest::WRITABLE,
             )
@@ -1415,6 +1513,7 @@ impl ClientConn {
         let mut init_out = OutBuf::with_capacity(64);
         enqueue_frame(&mut init_out, &hello_frame);
 
+        let configured_read_cap = cfg.max_read_bytes_per_tick;
         let shared = Arc::new(ClientShared {
             inner: Mutex::new(ClientInner {
                 outbound: init_out,
@@ -1444,7 +1543,7 @@ impl ClientConn {
         let io_shared = Arc::clone(&shared);
         let handle = thread::Builder::new()
             .name("rvrpc-client-io".to_owned())
-            .spawn(move || run_client_io_loop(poll, transport, io_shared))
+            .spawn(move || run_client_io_loop(poll, transport, io_shared, configured_read_cap))
             .map_err(|e| RpcError::new(StatusCode::Internal, format!("spawn io thread: {e}")))?;
 
         let guard = Arc::new(IoThreadGuard {
@@ -1967,11 +2066,81 @@ pub fn enqueue_window_update(outbound: &mut OutBuf, stream_id: u32, delta: u32) 
 /// Zero-thread-hop synchronous unary client speaking the exact 16-byte `RVRP` v2 wire
 /// protocol against any [`crate::RvrpServer`].
 ///
-/// Ideal for single-request-in-flight callers or connection pools (such as `rvisor-worker-data`
-/// / `rvisor-warden-data`) that want blocking-socket latency with zero background I/O thread
-/// wakeup overhead while staying 100% wire-compatible with multiplexed [`ClientConn`] servers.
+enum SyncStream {
+    Tcp(StdTcpStream),
+    #[cfg(unix)]
+    Unix(StdUnixStream),
+}
+
+impl SyncStream {
+    fn set_read_timeout(&self, dur: Option<Duration>) -> io::Result<()> {
+        match self {
+            Self::Tcp(s) => s.set_read_timeout(dur),
+            #[cfg(unix)]
+            Self::Unix(u) => u.set_read_timeout(dur),
+        }
+    }
+
+    fn set_write_timeout(&self, dur: Option<Duration>) -> io::Result<()> {
+        match self {
+            Self::Tcp(s) => s.set_write_timeout(dur),
+            #[cfg(unix)]
+            Self::Unix(u) => u.set_write_timeout(dur),
+        }
+    }
+}
+
+impl Read for SyncStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Tcp(s) => s.read(buf),
+            #[cfg(unix)]
+            Self::Unix(u) => u.read(buf),
+        }
+    }
+}
+
+impl Write for SyncStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Tcp(s) => s.write(buf),
+            #[cfg(unix)]
+            Self::Unix(u) => u.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::Tcp(s) => s.flush(),
+            #[cfg(unix)]
+            Self::Unix(u) => u.flush(),
+        }
+    }
+}
+
+/// One unary call entry for [`SyncClientConn::call_unary_batch`].
+pub struct UnaryCall<'a> {
+    pub method_id: u16,
+    pub body: &'a [u8],
+    pub opts: &'a CallOptions,
+}
+
+impl<'a> UnaryCall<'a> {
+    pub fn new(method_id: u16, body: &'a [u8], opts: &'a CallOptions) -> Self {
+        Self {
+            method_id,
+            body,
+            opts,
+        }
+    }
+}
+
+/// Ideal for single-request-in-flight callers, pipelined batch writers, or connection pools
+/// (such as `rvisor-worker-data` / `rvisor-warden-data`) that want blocking-socket latency
+/// over TCP or `unix://` with zero background I/O thread wakeup overhead while staying 100%
+/// wire-compatible with multiplexed [`ClientConn`] servers.
 pub struct SyncClientConn {
-    stream: StdTcpStream,
+    stream: SyncStream,
     negotiated_version: u16,
     max_message_bytes: usize,
     next_stream_id: u32,
@@ -1986,12 +2155,38 @@ impl SyncClientConn {
         if cfg.tls.is_some() {
             return Err(RpcError::new(
                 StatusCode::InvalidArgument,
-                "SyncClientConn supports plaintext TCP only; use ClientConn for TLS 1.3",
+                "SyncClientConn supports plaintext TCP/unix only; use ClientConn for TLS 1.3",
             ));
         }
-        let mut stream = StdTcpStream::connect_timeout(&addr, cfg.connect_timeout)
+        let stream = StdTcpStream::connect_timeout(&addr, cfg.connect_timeout)
             .map_err(|e| RpcError::new(StatusCode::Unavailable, format!("connect {addr}: {e}")))?;
         let _ = stream.set_nodelay(true);
+        Self::connect_stream(SyncStream::Tcp(stream), cfg)
+    }
+
+    /// Connect to a local `RvrpServer` over a Unix domain socket (`unix://` IPC).
+    #[cfg(unix)]
+    pub fn connect_unix(
+        path: impl AsRef<Path>,
+        cfg: ClientConnectConfig,
+    ) -> Result<Self, RpcError> {
+        if cfg.tls.is_some() {
+            return Err(RpcError::new(
+                StatusCode::InvalidArgument,
+                "SyncClientConn supports plaintext TCP/unix only; use ClientConn for TLS 1.3",
+            ));
+        }
+        let path_ref = path.as_ref();
+        let stream = StdUnixStream::connect(path_ref).map_err(|e| {
+            RpcError::new(
+                StatusCode::Unavailable,
+                format!("connect unix `{}`: {e}", path_ref.display()),
+            )
+        })?;
+        Self::connect_stream(SyncStream::Unix(stream), cfg)
+    }
+
+    fn connect_stream(mut stream: SyncStream, cfg: ClientConnectConfig) -> Result<Self, RpcError> {
         let _ = stream.set_read_timeout(Some(cfg.connect_timeout));
         let _ = stream.set_write_timeout(Some(cfg.connect_timeout));
 
@@ -2235,6 +2430,221 @@ impl SyncClientConn {
             }
         }
     }
+
+    /// Pipeline `calls` in a single outbound `write_all` syscall and collect all responses
+    /// in submission order (tolerating out-of-order server completion, `PING`, and `GOAWAY`).
+    ///
+    /// Pairs with [`crate::server::RpcHandler::flush_durable_batch`] so pipelined
+    /// `FLAG_DURABLE` bursts coalesce into a single server-side group-commit `fdatasync`.
+    pub fn call_unary_batch(
+        &mut self,
+        calls: &[UnaryCall<'_>],
+    ) -> Result<Vec<Result<Vec<u8>, RpcError>>, RpcError> {
+        if calls.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut overall_deadline = Instant::now();
+        let mut pending: HashMap<u32, (usize, Vec<u8>)> = HashMap::with_capacity(calls.len());
+        let mut results: Vec<Option<Result<Vec<u8>, RpcError>>> =
+            (0..calls.len()).map(|_| None).collect();
+
+        // Pre-validate and encode all frames into `self.tx_buf` before writing any bytes.
+        self.tx_buf.clear();
+        let mut next_sid = self.next_stream_id;
+        for (idx, call) in calls.iter().enumerate() {
+            let (deadline_at, deadline_ms) = compute_deadline(call.opts.deadline);
+            if deadline_ms == 0 {
+                return Err(RpcError::new(
+                    StatusCode::DeadlineExceeded,
+                    "call deadline already expired",
+                ));
+            }
+            if deadline_at > overall_deadline {
+                overall_deadline = deadline_at;
+            }
+            let stream_id = next_sid;
+            if let Some(last_id) = self.goaway_last_stream_id
+                && stream_id > last_id
+            {
+                return Err(RpcError::new(
+                    StatusCode::Unavailable,
+                    "connection is draining (GOAWAY received)",
+                ));
+            }
+            next_sid = next_sid.wrapping_add(2);
+            if next_sid == 0 {
+                next_sid = 1;
+            }
+
+            let meta_buf;
+            let (flags, payload): (u8, &[u8]) = if call.opts.is_meta_empty() {
+                (
+                    FLAG_HALF_CLOSE | FLAG_NO_META | call.opts.extra_flags(),
+                    call.body,
+                )
+            } else {
+                meta_buf = encode_open_payload(call.opts, Some(call.body))?;
+                (FLAG_HALF_CLOSE | call.opts.extra_flags(), &meta_buf)
+            };
+            if payload.len() > self.max_message_bytes {
+                return Err(RpcError::new(
+                    StatusCode::ResourceExhausted,
+                    format!(
+                        "request payload {} exceeds max_message_bytes {}",
+                        payload.len(),
+                        self.max_message_bytes
+                    ),
+                ));
+            }
+
+            let hdr = FrameHeader {
+                frame_type: FRAME_OPEN,
+                flags,
+                method_id: call.method_id,
+                stream_id,
+                payload_len: payload.len() as u32,
+                aux: deadline_ms,
+            };
+            self.tx_buf.extend_from_slice(&hdr.encode());
+            self.tx_buf.extend_from_slice(payload);
+            pending.insert(stream_id, (idx, Vec::new()));
+        }
+        self.next_stream_id = next_sid;
+
+        let rem_w = overall_deadline.saturating_duration_since(Instant::now());
+        if rem_w.is_zero() {
+            return Err(RpcError::new(
+                StatusCode::DeadlineExceeded,
+                "batch deadline exceeded before send",
+            ));
+        }
+        let _ = self.stream.set_write_timeout(Some(rem_w));
+        self.stream.write_all(&self.tx_buf).map_err(|e| {
+            if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) {
+                RpcError::new(StatusCode::DeadlineExceeded, "write OPEN batch timed out")
+            } else {
+                RpcError::new(StatusCode::Unavailable, format!("write OPEN batch: {e}"))
+            }
+        })?;
+
+        let mut rh = [0u8; FRAME_HEADER_LEN];
+        while !pending.is_empty() {
+            let rem_r = overall_deadline.saturating_duration_since(Instant::now());
+            if rem_r.is_zero() {
+                return Err(RpcError::new(
+                    StatusCode::DeadlineExceeded,
+                    "batch deadline exceeded waiting for responses",
+                ));
+            }
+            let _ = self.stream.set_read_timeout(Some(rem_r));
+            self.stream.read_exact(&mut rh).map_err(|e| {
+                if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) {
+                    RpcError::new(StatusCode::DeadlineExceeded, "read frame hdr timed out")
+                } else {
+                    RpcError::new(StatusCode::Unavailable, format!("read frame hdr: {e}"))
+                }
+            })?;
+            let fh = FrameHeader::decode(&rh);
+            fh.validate(self.max_message_bytes.saturating_add(4096))?;
+            let plen = fh.payload_len as usize;
+            self.frame_buf.resize(plen, 0);
+            if plen > 0 {
+                let rem_b = overall_deadline.saturating_duration_since(Instant::now());
+                if rem_b.is_zero() {
+                    return Err(RpcError::new(
+                        StatusCode::DeadlineExceeded,
+                        "batch deadline exceeded reading body",
+                    ));
+                }
+                let _ = self.stream.set_read_timeout(Some(rem_b));
+                self.stream.read_exact(&mut self.frame_buf).map_err(|e| {
+                    if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) {
+                        RpcError::new(StatusCode::DeadlineExceeded, "read body timed out")
+                    } else {
+                        RpcError::new(StatusCode::Unavailable, format!("read body: {e}"))
+                    }
+                })?;
+            }
+            match fh.frame_type {
+                FRAME_DATA => {
+                    if let Some((idx, mut acc)) = pending.remove(&fh.stream_id) {
+                        if acc.len().saturating_add(plen) > self.max_message_bytes {
+                            results[idx] = Some(Err(RpcError::new(
+                                StatusCode::ResourceExhausted,
+                                "accumulated unary response exceeds max_message_bytes",
+                            )));
+                            continue;
+                        }
+                        if plen > 0 {
+                            acc.extend_from_slice(&self.frame_buf);
+                        }
+                        if (fh.flags & FLAG_END_STREAM) != 0 {
+                            let code = StatusCode::from_u32(fh.aux);
+                            if code == StatusCode::Ok {
+                                results[idx] = Some(Ok(acc));
+                            } else {
+                                results[idx] = Some(Err(RpcError::new(code, "rpc failed")));
+                            }
+                        } else {
+                            pending.insert(fh.stream_id, (idx, acc));
+                        }
+                    }
+                }
+                FRAME_END_STREAM => {
+                    if let Some((idx, acc)) = pending.remove(&fh.stream_id) {
+                        let code = StatusCode::from_u32(fh.aux);
+                        if code == StatusCode::Ok {
+                            results[idx] = Some(Ok(acc));
+                        } else {
+                            let (msg, details) =
+                                decode_end_stream_payload(fh.flags, &self.frame_buf)?;
+                            results[idx] = Some(Err(RpcError::with_details(code, msg, details)));
+                        }
+                    }
+                }
+                FRAME_PING if (fh.flags & FLAG_ACK) == 0 => {
+                    let ack = FrameHeader {
+                        frame_type: FRAME_PING,
+                        flags: FLAG_ACK,
+                        method_id: 0,
+                        stream_id: 0,
+                        payload_len: 0,
+                        aux: fh.aux,
+                    };
+                    let _ = self.stream.write_all(&ack.encode());
+                }
+                FRAME_GOAWAY => {
+                    self.goaway_last_stream_id = Some(fh.aux);
+                    let rejected: Vec<u32> = pending
+                        .keys()
+                        .copied()
+                        .filter(|&sid| sid > fh.aux)
+                        .collect();
+                    for sid in rejected {
+                        if let Some((idx, _)) = pending.remove(&sid) {
+                            results[idx] = Some(Err(RpcError::new(
+                                StatusCode::Unavailable,
+                                "server sent GOAWAY before accepting stream",
+                            )));
+                        }
+                    }
+                }
+                _ => continue,
+            }
+        }
+
+        Ok(results
+            .into_iter()
+            .map(|r| {
+                r.unwrap_or_else(|| {
+                    Err(RpcError::new(
+                        StatusCode::Internal,
+                        "missing batch response entry",
+                    ))
+                })
+            })
+            .collect())
+    }
 }
 
 fn send_cancel_locked(g: &mut ClientInner, stream_id: u32, code: StatusCode) {
@@ -2252,7 +2662,12 @@ fn send_cancel_locked(g: &mut ClientInner, stream_id: u32, code: StatusCode) {
     enqueue_frame(&mut g.outbound, &f);
 }
 
-fn run_client_io_loop(mut poll: Poll, mut transport: MioTransport, shared: Arc<ClientShared>) {
+fn run_client_io_loop(
+    mut poll: Poll,
+    mut transport: MioTransport,
+    shared: Arc<ClientShared>,
+    configured_read_cap: usize,
+) {
     let mut events = Events::with_capacity(64);
     let mut read_buf: Vec<u8> = Vec::with_capacity(65536);
     let mut read_pos: usize = 0;
@@ -2310,7 +2725,11 @@ fn run_client_io_loop(mut poll: Poll, mut transport: MioTransport, shared: Arc<C
 
         hit_read_cap = false;
         if readable {
-            match transport.drive_read_bounded(&mut read_buf, MAX_READ_BYTES_PER_TICK) {
+            let read_cap = {
+                let g = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+                effective_read_cap_per_tick(configured_read_cap, g.max_message_bytes)
+            };
+            match transport.drive_read_bounded(&mut read_buf, read_cap) {
                 Ok((eof, capped)) => {
                     hit_read_cap = capped;
                     if let Err(proto_err) = parse_client_frames(&shared, &read_buf, &mut read_pos) {

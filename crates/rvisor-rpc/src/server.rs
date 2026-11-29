@@ -8,15 +8,22 @@
 //! details, `PING`/`PING(ACK)` keepalive, `GOAWAY` graceful drain, and non-disconnecting
 //! `max_message_bytes` enforcement.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::io::ErrorKind;
 use std::net::{SocketAddr, TcpListener};
-use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(unix)]
+use std::os::unix::net::UnixListener;
+#[cfg(unix)]
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use mio::net::TcpStream as MioTcpStream;
+#[cfg(unix)]
+use mio::net::UnixStream as MioUnixStream;
 use mio::{Events, Interest, Poll, Token, Waker};
 use rustls::{ServerConfig, ServerConnection};
 
@@ -27,7 +34,8 @@ use crate::wire::{
     FRAME_OPEN, FRAME_PING, FRAME_WINDOW_UPDATE, FrameHeader, HelloPayload, MAX_HARD_FRAME_PAYLOAD,
     MAX_READ_BYTES_PER_TICK, MIN_PROTOCOL_VERSION, MioTransport, OutBuf, RawFrame, RpcError,
     StatusCode, StreamEvent, StreamState, decode_open_payload_with_flags,
-    encode_end_stream_payload, enqueue_frame, enqueue_frame_parts, enqueue_window_update,
+    effective_read_cap_per_tick, encode_end_stream_payload, enqueue_frame, enqueue_frame_parts,
+    enqueue_window_update,
 };
 
 /// Server configuration for [`RvrpServer`].
@@ -40,6 +48,12 @@ pub struct RvrpServerConfig {
     pub initial_stream_window: u32,
     pub initial_conn_window: u32,
     pub tls: Option<Arc<ServerConfig>>,
+    /// Optional cap on concurrent active client connections. When `Some(n)`, inbound
+    /// connections beyond `n` are dropped immediately before spawning a connection thread.
+    pub max_connections: Option<usize>,
+    /// Minimum bytes read per `mio` poll tick before parsing frames. Automatically scales
+    /// up to `min(negotiated_max_message_bytes, 4 MiB)` so large batched frames ingest in 1 tick.
+    pub max_read_bytes_per_tick: usize,
 }
 
 impl Default for RvrpServerConfig {
@@ -52,6 +66,8 @@ impl Default for RvrpServerConfig {
             initial_stream_window: DEFAULT_STREAM_WINDOW,
             initial_conn_window: DEFAULT_CONN_WINDOW,
             tls: None,
+            max_connections: None,
+            max_read_bytes_per_tick: MAX_READ_BYTES_PER_TICK,
         }
     }
 }
@@ -86,21 +102,199 @@ impl RequestContext {
     }
 }
 
+/// Outcome returned by [`RpcHandler::handle_unary_async`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnaryAction {
+    /// Reply bytes written into `reply_out` are ready to send inline (zero thread spawn).
+    Ready,
+    /// Handler parked the request via [`LazyResponder::park`] and will complete it later.
+    Pending,
+}
+
+/// Zero-overhead parking handle passed to [`RpcHandler::handle_unary_async`].
+///
+/// On the 99% hot path where a call completes immediately, the handler simply writes into
+/// `reply_out` and returns `Ok(UnaryAction::Ready)` with zero allocation, zero mutex lock,
+/// and zero thread spawn. When a long-poll call (`wait_ms > 0` on an empty ring/queue or
+/// contended lock) needs to park without blocking the connection event loop, calling
+/// [`Self::park`] registers the stream for `CANCEL` / `GOAWAY` tracking and returns a
+/// [`UnaryResponder`] that can be resolved from any thread later.
+pub struct LazyResponder<'a> {
+    shared: &'a Arc<ServerConnShared>,
+    stream_id: u32,
+    max_message_bytes: usize,
+    deadline_at: Instant,
+    parked: Cell<bool>,
+}
+
+impl<'a> LazyResponder<'a> {
+    /// Park this unary RPC asynchronously without spawning a thread.
+    pub fn park(&self) -> Result<UnaryResponder, RpcError> {
+        if self.parked.get() {
+            return Err(RpcError::new(
+                StatusCode::Internal,
+                "unary call already parked",
+            ));
+        }
+        let cancelled = {
+            let mut g = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if g.streams.contains_key(&self.stream_id) {
+                return Err(RpcError::new(
+                    StatusCode::InvalidArgument,
+                    format!("duplicate active stream_id {}", self.stream_id),
+                ));
+            }
+            let st = StreamState::new(g.peer_stream_window);
+            let cancelled = Arc::clone(&st.cancelled);
+            g.streams.insert(self.stream_id, st);
+            g.active_handlers += 1;
+            cancelled
+        };
+        self.parked.set(true);
+        Ok(UnaryResponder {
+            shared: Arc::clone(self.shared),
+            stream_id: self.stream_id,
+            max_message_bytes: self.max_message_bytes,
+            deadline_at: self.deadline_at,
+            cancelled,
+            completed: false,
+        })
+    }
+
+    pub fn is_parked(&self) -> bool {
+        self.parked.get()
+    }
+}
+
+/// Thread-safe completion capability for a parked unary RPC (returned by [`LazyResponder::park`]).
+///
+/// Resolving via [`Self::finish_ok`] / [`Self::finish_err`] enqueues the single authoritative
+/// reply frame, decrements `active_handlers` (allowing graceful `GOAWAY` drain to finish),
+/// and wakes the connection's `mio` loop. Dropping without resolving automatically emits
+/// [`StatusCode::Internal`] so clients never hang and `active_handlers` never leaks.
+pub struct UnaryResponder {
+    shared: Arc<ServerConnShared>,
+    stream_id: u32,
+    max_message_bytes: usize,
+    deadline_at: Instant,
+    cancelled: Arc<AtomicBool>,
+    completed: bool,
+}
+
+impl UnaryResponder {
+    pub fn stream_id(&self) -> u32 {
+        self.stream_id
+    }
+
+    pub fn deadline_at(&self) -> Instant {
+        self.deadline_at
+    }
+
+    pub fn deadline_exceeded(&self) -> bool {
+        Instant::now() >= self.deadline_at
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire) || self.shared.closed.load(Ordering::Acquire)
+    }
+
+    pub fn finish_ok(mut self, body: &[u8]) {
+        self.finish_inner(Ok(body));
+    }
+
+    pub fn finish_err(mut self, err: RpcError) {
+        self.finish_inner(Err(err));
+    }
+
+    pub fn finish(mut self, result: Result<&[u8], RpcError>) {
+        self.finish_inner(result);
+    }
+
+    fn finish_inner(&mut self, result: Result<&[u8], RpcError>) {
+        if self.completed {
+            return;
+        }
+        self.completed = true;
+        {
+            let mut g = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+            g.streams.remove(&self.stream_id);
+            g.active_handlers = g.active_handlers.saturating_sub(1);
+            if !self.shared.closed.load(Ordering::Acquire) {
+                send_unary_reply_slice(
+                    &mut g.outbound,
+                    self.stream_id,
+                    self.max_message_bytes,
+                    result,
+                );
+            }
+        }
+        let _ = self.shared.waker.wake();
+    }
+}
+
+impl Drop for UnaryResponder {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.finish_inner(Err(RpcError::new(
+                StatusCode::Internal,
+                "parked unary responder dropped without completing",
+            )));
+        }
+    }
+}
+
 /// Service handler trait implemented by control-plane, data-plane, and test services.
 pub trait RpcHandler: Send + Sync + 'static {
     /// Return `true` if `method_id` uses the bidirectional streaming handler
-    /// (`handle_stream`) instead of the inline unary fast path (`handle_unary`).
+    /// (`handle_stream`) instead of the inline unary fast path (`handle_unary` /
+    /// `handle_unary_into` / `handle_unary_async`).
     fn is_streaming(&self, _method_id: u16) -> bool {
         false
     }
 
     /// Handle a unary RPC inline on the connection I/O thread (zero thread spawn).
-    ///
-    /// Note: Because inline unary handlers run directly on the connection's event loop,
-    /// long-blocking operations (such as long-poll waits) should either return `true` from
-    /// [`Self::is_streaming`] so they run on a dedicated stream thread, or stay short to
-    /// avoid head-of-line blocking sibling streams, `PING`, `CANCEL`, and `WINDOW_UPDATE`.
     fn handle_unary(&self, ctx: &RequestContext, req_body: &[u8]) -> Result<Vec<u8>, RpcError>;
+
+    /// Zero-allocation unary variant that writes its response bytes directly into a
+    /// connection-reused `reply_out` buffer. Defaults to calling [`Self::handle_unary`].
+    fn handle_unary_into(
+        &self,
+        ctx: &RequestContext,
+        req_body: &[u8],
+        reply_out: &mut Vec<u8>,
+    ) -> Result<(), RpcError> {
+        let bytes = self.handle_unary(ctx, req_body)?;
+        reply_out.extend_from_slice(&bytes);
+        Ok(())
+    }
+
+    /// Non-spawning lazy-parking unary hook for services with runtime-conditional
+    /// long-poll waits (e.g., `RingFetch`, `QueueGet`, `LockAcquire`, `FutureAwait`).
+    ///
+    /// Hot calls write into `reply_out` and return `Ok(UnaryAction::Ready)` inline with
+    /// zero allocation and zero thread spawn. Calls that must wait call `responder.park()?`
+    /// and return `Ok(UnaryAction::Pending)`. Defaults to [`Self::handle_unary_into`].
+    fn handle_unary_async(
+        &self,
+        ctx: &RequestContext,
+        req_body: &[u8],
+        reply_out: &mut Vec<u8>,
+        _responder: &LazyResponder<'_>,
+    ) -> Result<UnaryAction, RpcError> {
+        self.handle_unary_into(ctx, req_body, reply_out)?;
+        Ok(UnaryAction::Ready)
+    }
+
+    /// End-of-read-chunk durability hook for pipelined `FLAG_DURABLE` bursts.
+    ///
+    /// Called once per connection read tick before flushing buffered unary replies whenever
+    /// at least one inline unary call in that tick carried `FLAG_DURABLE` and returned
+    /// `Ok(UnaryAction::Ready)`. Services such as `rvisor-infra-data` can coalesce N
+    /// durable appends from one read chunk into a single group-commit `fdatasync`.
+    /// Returning `Err(e)` turns all staged `FLAG_DURABLE` `Ok` replies in the chunk into `Err(e)`.
+    fn flush_durable_batch(&self) -> Result<(), RpcError> {
+        Ok(())
+    }
 
     /// Handle a streaming RPC on its own handler thread.
     fn handle_stream(
@@ -122,6 +316,8 @@ struct ServerConnShared {
     waker: Waker,
     closed: AtomicBool,
     force_drop_tcp: AtomicBool,
+    draining: AtomicBool,
+    last_accepted_stream_id: AtomicU32,
 }
 
 struct ServerConnInner {
@@ -352,12 +548,57 @@ impl Drop for ServerStream {
     }
 }
 
+struct ConnSlotGuard {
+    active_conns: Arc<AtomicUsize>,
+}
+
+impl Drop for ConnSlotGuard {
+    fn drop(&mut self) {
+        self.active_conns.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn try_acquire_conn_slot(
+    active_conns: &Arc<AtomicUsize>,
+    max_connections: Option<usize>,
+) -> Option<ConnSlotGuard> {
+    if let Some(limit) = max_connections {
+        let mut cur = active_conns.load(Ordering::Acquire);
+        loop {
+            if cur >= limit {
+                return None;
+            }
+            match active_conns.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    return Some(ConnSlotGuard {
+                        active_conns: Arc::clone(active_conns),
+                    });
+                }
+                Err(actual) => cur = actual,
+            }
+        }
+    } else {
+        active_conns.fetch_add(1, Ordering::AcqRel);
+        Some(ConnSlotGuard {
+            active_conns: Arc::clone(active_conns),
+        })
+    }
+}
+
 /// Running `RVRP` server handle supporting graceful `GOAWAY` drain and clean drop shutdown.
 pub struct RvrpServer {
-    addr: SocketAddr,
+    addr: Option<SocketAddr>,
+    #[cfg(unix)]
+    unix_path: Option<PathBuf>,
     stop: Arc<AtomicBool>,
     draining: Arc<AtomicBool>,
     conns: Arc<Mutex<Vec<Arc<ServerConnShared>>>>,
+    active_conns: Arc<AtomicUsize>,
     accept_handle: Option<JoinHandle<()>>,
 }
 
@@ -375,10 +616,12 @@ impl RvrpServer {
         let stop = Arc::new(AtomicBool::new(false));
         let draining = Arc::new(AtomicBool::new(false));
         let conns: Arc<Mutex<Vec<Arc<ServerConnShared>>>> = Arc::new(Mutex::new(Vec::new()));
+        let active_conns = Arc::new(AtomicUsize::new(0));
 
         let stop_c = Arc::clone(&stop);
         let draining_c = Arc::clone(&draining);
         let conns_c = Arc::clone(&conns);
+        let active_c = Arc::clone(&active_conns);
 
         let accept_handle = thread::Builder::new()
             .name("rvrpc-accept".to_owned())
@@ -388,6 +631,11 @@ impl RvrpServer {
                     match listener.accept() {
                         Ok((std_tcp, _)) => {
                             conn_threads.retain(|h| !h.is_finished());
+                            let Some(slot) = try_acquire_conn_slot(&active_c, cfg.max_connections)
+                            else {
+                                drop(std_tcp);
+                                continue;
+                            };
                             let _ = std_tcp.set_nodelay(true);
                             if std_tcp.set_nonblocking(true).is_err() {
                                 continue;
@@ -408,6 +656,7 @@ impl RvrpServer {
                             if let Ok(h) = thread::Builder::new()
                                 .name("rvrpc-srv-conn".to_owned())
                                 .spawn(move || {
+                                    let _slot = slot;
                                     run_server_conn(
                                         transport, cfg_t, handler_t, conns_t, stop_t, draining_t,
                                     );
@@ -430,19 +679,124 @@ impl RvrpServer {
             .map_err(|e| format!("spawn accept thread: {e}"))?;
 
         Ok(Self {
-            addr,
+            addr: Some(addr),
+            #[cfg(unix)]
+            unix_path: None,
             stop,
             draining,
             conns,
+            active_conns,
+            accept_handle: Some(accept_handle),
+        })
+    }
+
+    /// Start an `RVRP` server listening on a local Unix domain socket (`unix://` IPC).
+    #[cfg(unix)]
+    pub fn start_unix(
+        path: impl AsRef<Path>,
+        cfg: RvrpServerConfig,
+        handler: Arc<dyn RpcHandler>,
+    ) -> Result<Self, String> {
+        if cfg.tls.is_some() {
+            return Err(
+                "TLS over Unix domain sockets is not supported; use plaintext unix://".to_owned(),
+            );
+        }
+        let path_buf = path.as_ref().to_path_buf();
+        let listener = UnixListener::bind(&path_buf)
+            .map_err(|e| format!("bind RVRP unix server `{}`: {e}", path_buf.display()))?;
+        listener
+            .set_nonblocking(true)
+            .map_err(|e| format!("set_nonblocking: {e}"))?;
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let draining = Arc::new(AtomicBool::new(false));
+        let conns: Arc<Mutex<Vec<Arc<ServerConnShared>>>> = Arc::new(Mutex::new(Vec::new()));
+        let active_conns = Arc::new(AtomicUsize::new(0));
+
+        let stop_c = Arc::clone(&stop);
+        let draining_c = Arc::clone(&draining);
+        let conns_c = Arc::clone(&conns);
+        let active_c = Arc::clone(&active_conns);
+
+        let accept_handle = thread::Builder::new()
+            .name("rvrpc-accept-unix".to_owned())
+            .spawn(move || {
+                let mut conn_threads: Vec<JoinHandle<()>> = Vec::new();
+                while !stop_c.load(Ordering::Acquire) && !draining_c.load(Ordering::Acquire) {
+                    match listener.accept() {
+                        Ok((std_unix, _)) => {
+                            conn_threads.retain(|h| !h.is_finished());
+                            let Some(slot) = try_acquire_conn_slot(&active_c, cfg.max_connections)
+                            else {
+                                drop(std_unix);
+                                continue;
+                            };
+                            if std_unix.set_nonblocking(true).is_err() {
+                                continue;
+                            }
+                            let mio_unix = MioUnixStream::from_std(std_unix);
+                            let transport = MioTransport::PlainUnix(mio_unix);
+                            let cfg_t = cfg.clone();
+                            let handler_t = Arc::clone(&handler);
+                            let conns_t = Arc::clone(&conns_c);
+                            let stop_t = Arc::clone(&stop_c);
+                            let draining_t = Arc::clone(&draining_c);
+                            if let Ok(h) = thread::Builder::new()
+                                .name("rvrpc-srv-uconn".to_owned())
+                                .spawn(move || {
+                                    let _slot = slot;
+                                    run_server_conn(
+                                        transport, cfg_t, handler_t, conns_t, stop_t, draining_t,
+                                    );
+                                })
+                            {
+                                conn_threads.push(h);
+                            }
+                        }
+                        Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+                drop(listener);
+                for h in conn_threads {
+                    let _ = h.join();
+                }
+            })
+            .map_err(|e| format!("spawn unix accept thread: {e}"))?;
+
+        Ok(Self {
+            addr: None,
+            unix_path: Some(path_buf),
+            stop,
+            draining,
+            conns,
+            active_conns,
             accept_handle: Some(accept_handle),
         })
     }
 
     pub fn addr(&self) -> SocketAddr {
         self.addr
+            .unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], 0)))
     }
 
-    /// Initiate graceful drain (`GOAWAY`): stop accepting new TCP connections and
+    pub fn listen_addr(&self) -> Option<SocketAddr> {
+        self.addr
+    }
+
+    #[cfg(unix)]
+    pub fn unix_path(&self) -> Option<&Path> {
+        self.unix_path.as_deref()
+    }
+
+    pub fn active_connections(&self) -> usize {
+        self.active_conns.load(Ordering::Acquire)
+    }
+
+    /// Initiate graceful drain (`GOAWAY`): stop accepting new connections and
     /// refuse new streams on every open connection while letting all currently
     /// active streams finish cleanly.
     pub fn initiate_graceful_drain(&self) {
@@ -452,7 +806,12 @@ impl RvrpServer {
             let mut g = conn.inner.lock().unwrap_or_else(|e| e.into_inner());
             if !g.draining {
                 g.draining = true;
-                let last_id = g.last_accepted_stream_id;
+                conn.draining.store(true, Ordering::Release);
+                let last_id = conn
+                    .last_accepted_stream_id
+                    .load(Ordering::Acquire)
+                    .max(g.last_accepted_stream_id);
+                g.last_accepted_stream_id = last_id;
                 let f = RawFrame {
                     header: FrameHeader {
                         frame_type: FRAME_GOAWAY,
@@ -482,6 +841,10 @@ impl RvrpServer {
         if let Some(h) = self.accept_handle.take() {
             let _ = h.join();
         }
+        #[cfg(unix)]
+        if let Some(path) = self.unix_path.take() {
+            let _ = std::fs::remove_file(path);
+        }
     }
 }
 
@@ -489,6 +852,19 @@ impl Drop for RvrpServer {
     fn drop(&mut self) {
         self.shutdown();
     }
+}
+
+struct ConnParseState {
+    handshake_done: bool,
+    max_message_bytes: usize,
+    reply_slab: Vec<u8>,
+    staged: Vec<StagedUnaryReply>,
+}
+
+struct StagedUnaryReply {
+    stream_id: u32,
+    durable: bool,
+    result: Result<(usize, usize), RpcError>,
 }
 
 fn run_server_conn(
@@ -502,10 +878,9 @@ fn run_server_conn(
     let Ok(mut poll) = Poll::new() else {
         return;
     };
-    if poll
-        .registry()
+    if transport
         .register(
-            transport.tcp_mut(),
+            poll.registry(),
             Token(0),
             Interest::READABLE | Interest::WRITABLE,
         )
@@ -536,6 +911,8 @@ fn run_server_conn(
         waker,
         closed: AtomicBool::new(false),
         force_drop_tcp: AtomicBool::new(false),
+        draining: AtomicBool::new(false),
+        last_accepted_stream_id: AtomicU32::new(0),
     });
 
     {
@@ -546,6 +923,7 @@ fn run_server_conn(
         if server_draining.load(Ordering::Acquire) {
             let mut g = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
             g.draining = true;
+            shared.draining.store(true, Ordering::Release);
             let hdr = FrameHeader {
                 frame_type: FRAME_GOAWAY,
                 flags: 0,
@@ -564,6 +942,12 @@ fn run_server_conn(
     let mut read_pos: usize = 0;
     let mut handler_threads: Vec<JoinHandle<()>> = Vec::new();
     let mut hit_read_cap = false;
+    let mut parse_state = ConnParseState {
+        handshake_done: false,
+        max_message_bytes: cfg.max_message_bytes as usize,
+        reply_slab: Vec::with_capacity(16384),
+        staged: Vec::with_capacity(64),
+    };
 
     loop {
         if shared.closed.load(Ordering::Acquire)
@@ -596,7 +980,11 @@ fn run_server_conn(
 
         hit_read_cap = false;
         if readable {
-            match transport.drive_read_bounded(&mut read_buf, MAX_READ_BYTES_PER_TICK) {
+            let read_cap = effective_read_cap_per_tick(
+                cfg.max_read_bytes_per_tick,
+                parse_state.max_message_bytes,
+            );
+            match transport.drive_read_bounded(&mut read_buf, read_cap) {
                 Ok((eof, capped)) => {
                     hit_read_cap = capped;
                     if !parse_server_frames(
@@ -606,6 +994,7 @@ fn run_server_conn(
                         &read_buf,
                         &mut read_pos,
                         &mut handler_threads,
+                        &mut parse_state,
                     ) {
                         let mut g = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
                         let _ = transport.drive_write(&mut g.outbound);
@@ -668,6 +1057,52 @@ fn run_server_conn(
     reg.retain(|c| !Arc::ptr_eq(c, &shared));
 }
 
+fn flush_staged_unary_replies(
+    shared: &Arc<ServerConnShared>,
+    handler: &Arc<dyn RpcHandler>,
+    state: &mut ConnParseState,
+    saw_durable: bool,
+) {
+    if state.staged.is_empty() {
+        return;
+    }
+    let durable_flush_err = if saw_durable {
+        handler.flush_durable_batch().err()
+    } else {
+        None
+    };
+
+    let mut g = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+    let lim = g.max_message_bytes;
+    for item in state.staged.drain(..) {
+        match item.result {
+            Ok((start, end)) => {
+                if item.durable
+                    && let Some(ref flush_err) = durable_flush_err
+                {
+                    send_unary_reply_slice(
+                        &mut g.outbound,
+                        item.stream_id,
+                        lim,
+                        Err(flush_err.clone()),
+                    );
+                } else {
+                    send_unary_reply_slice(
+                        &mut g.outbound,
+                        item.stream_id,
+                        lim,
+                        Ok(&state.reply_slab[start..end]),
+                    );
+                }
+            }
+            Err(err) => {
+                send_unary_reply_slice(&mut g.outbound, item.stream_id, lim, Err(err));
+            }
+        }
+    }
+    state.reply_slab.clear();
+}
+
 fn parse_server_frames(
     shared: &Arc<ServerConnShared>,
     cfg: &RvrpServerConfig,
@@ -675,19 +1110,21 @@ fn parse_server_frames(
     buf: &[u8],
     pos: &mut usize,
     handler_threads: &mut Vec<JoinHandle<()>>,
+    state: &mut ConnParseState,
 ) -> bool {
     let mut need_notify = false;
+    let mut saw_durable = false;
+    state.reply_slab.clear();
+    state.staged.clear();
+
     while buf.len() - *pos >= FRAME_HEADER_LEN {
         let mut hdr_arr = [0u8; FRAME_HEADER_LEN];
         hdr_arr.copy_from_slice(&buf[*pos..*pos + FRAME_HEADER_LEN]);
         let hdr = FrameHeader::decode(&hdr_arr);
         if hdr.validate(MAX_HARD_FRAME_PAYLOAD as usize).is_err() {
+            flush_staged_unary_replies(shared, handler, state, saw_durable);
             return false;
         }
-        let (handshake_done, max_msg) = {
-            let g = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
-            (g.handshake_done, g.max_message_bytes)
-        };
         let plen = hdr.payload_len as usize;
         if buf.len() - *pos < FRAME_HEADER_LEN + plen {
             break;
@@ -696,23 +1133,23 @@ fn parse_server_frames(
         *pos += FRAME_HEADER_LEN + plen;
 
         // Enforce connect-time HELLO before any other frame, and reject duplicate
-        // or ACK-flagged HELLO frames from clients.
-        if !handshake_done {
+        // or ACK-flagged HELLO frames from clients (lock-free via connection-local state).
+        if !state.handshake_done {
             if hdr.frame_type != FRAME_HELLO || (hdr.flags & FLAG_ACK) != 0 {
                 return false;
             }
         } else if hdr.frame_type == FRAME_HELLO {
+            flush_staged_unary_replies(shared, handler, state, saw_durable);
             return false;
         }
 
         // Enforce exact `max_message_bytes` on inbound RPC frames WITHOUT tearing down
         // the connection so sibling/subsequent RPCs continue cleanly.
+        let max_msg = state.max_message_bytes;
         if (hdr.frame_type == FRAME_OPEN || hdr.frame_type == FRAME_DATA) && plen > max_msg {
             let mut g = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
             let msg = format!("message size {plen} exceeds max_message_bytes {max_msg}");
             if let Some(st) = g.streams.get_mut(&hdr.stream_id) {
-                // Active streaming handler thread owns emitting the single authoritative
-                // END_STREAM via `finish_result`; queue the ResourceExhausted error cleanly.
                 st.recv_queue.push_back(StreamEvent::EndStream(
                     StatusCode::ResourceExhausted,
                     msg,
@@ -770,6 +1207,8 @@ fn parse_server_frames(
                 g.max_message_bytes = agreed_max_msg as usize;
                 g.peer_stream_window = hp.initial_stream_window as usize;
                 g.conn_send_window = hp.initial_conn_window as usize;
+                state.handshake_done = true;
+                state.max_message_bytes = agreed_max_msg as usize;
 
                 let ack_hp = HelloPayload {
                     min_version: negotiated,
@@ -793,7 +1232,9 @@ fn parse_server_frames(
                 enqueue_frame(&mut g.outbound, &ack);
             }
             FRAME_OPEN => {
-                handle_open_frame(shared, handler, hdr, payload, handler_threads);
+                if handle_open_frame(shared, handler, hdr, payload, handler_threads, state) {
+                    saw_durable = true;
+                }
             }
             FRAME_DATA => {
                 let mut g = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -858,6 +1299,8 @@ fn parse_server_frames(
             _ => {}
         }
     }
+
+    flush_staged_unary_replies(shared, handler, state, saw_durable);
     if need_notify {
         shared.cv.notify_all();
     }
@@ -878,11 +1321,11 @@ fn encode_bounded_end_stream_error(err: &RpcError, max_message_bytes: usize) -> 
     (0, err.message.as_bytes()[..end].to_vec())
 }
 
-fn send_unary_reply(
+fn send_unary_reply_slice(
     outbound: &mut OutBuf,
     stream_id: u32,
     max_message_bytes: usize,
-    result: Result<Vec<u8>, RpcError>,
+    result: Result<&[u8], RpcError>,
 ) {
     let checked = match result {
         Ok(body) if body.len() > max_message_bytes => Err(RpcError::new(
@@ -904,7 +1347,7 @@ fn send_unary_reply(
                 payload_len: body.len() as u32,
                 aux: StatusCode::Ok as u32,
             };
-            enqueue_frame_parts(outbound, &hdr, &body);
+            enqueue_frame_parts(outbound, &hdr, body);
         }
         Err(err) => {
             let (flags, payload) = encode_bounded_end_stream_error(&err, max_message_bytes);
@@ -921,57 +1364,59 @@ fn send_unary_reply(
     }
 }
 
+/// Dispatch one `FRAME_OPEN`. Returns `true` iff a `FLAG_DURABLE` inline unary `Ok` reply
+/// was staged and requires an end-of-chunk `flush_durable_batch()`.
 fn handle_open_frame(
     shared: &Arc<ServerConnShared>,
     handler: &Arc<dyn RpcHandler>,
     hdr: FrameHeader,
     payload: &[u8],
     handler_threads: &mut Vec<JoinHandle<()>>,
-) {
+    state: &mut ConnParseState,
+) -> bool {
     if hdr.stream_id == 0 {
-        return;
+        return false;
     }
-    let max_msg = {
-        let mut g = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if g.draining && hdr.stream_id > g.last_accepted_stream_id {
-            let lim = g.max_message_bytes;
-            send_unary_reply(
-                &mut g.outbound,
-                hdr.stream_id,
-                lim,
-                Err(RpcError::new(
+    let max_msg = state.max_message_bytes;
+    if shared.draining.load(Ordering::Acquire) {
+        let g = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let refused = g.draining && hdr.stream_id > g.last_accepted_stream_id;
+        drop(g);
+        if refused {
+            state.staged.push(StagedUnaryReply {
+                stream_id: hdr.stream_id,
+                durable: false,
+                result: Err(RpcError::new(
                     StatusCode::Unavailable,
                     "server is draining (GOAWAY)",
                 )),
-            );
-            return;
+            });
+            return false;
         }
-        if hdr.stream_id > g.last_accepted_stream_id {
-            g.last_accepted_stream_id = hdr.stream_id;
-        }
-        g.max_message_bytes
-    };
+    } else {
+        shared
+            .last_accepted_stream_id
+            .fetch_max(hdr.stream_id, Ordering::Release);
+    }
 
     let deadline_ms = hdr.aux;
     if deadline_ms == 0 {
-        let mut g = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
-        send_unary_reply(
-            &mut g.outbound,
-            hdr.stream_id,
-            max_msg,
-            Err(RpcError::new(
+        state.staged.push(StagedUnaryReply {
+            stream_id: hdr.stream_id,
+            durable: false,
+            result: Err(RpcError::new(
                 StatusCode::DeadlineExceeded,
                 "call deadline already expired",
             )),
-        );
-        return;
+        });
+        return false;
     }
 
     let deadline_at = Instant::now() + Duration::from_millis(u64::from(deadline_ms));
     let is_streaming = handler.is_streaming(hdr.method_id);
 
-    // Zero-copy inline fast path for unary FLAG_NO_META | FLAG_HALF_CLOSE calls:
-    // pass `payload` directly without cloning into OpenMeta.
+    // Zero-copy, zero-lock, zero-per-call-alloc inline fast path for unary
+    // `FLAG_NO_META | FLAG_HALF_CLOSE` calls (with optional non-spawning lazy parking).
     if !is_streaming
         && (hdr.flags & (FLAG_HALF_CLOSE | FLAG_NO_META)) == (FLAG_HALF_CLOSE | FLAG_NO_META)
     {
@@ -983,19 +1428,27 @@ fn handle_open_frame(
             auth_token: None,
             metadata: Vec::new(),
         };
-        let res = handler.handle_unary(&ctx, payload);
-        let mut g = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let lim = g.max_message_bytes;
-        send_unary_reply(&mut g.outbound, hdr.stream_id, lim, res);
-        return;
+        let responder = LazyResponder {
+            shared,
+            stream_id: hdr.stream_id,
+            max_message_bytes: max_msg,
+            deadline_at,
+            parked: Cell::new(false),
+        };
+        let start = state.reply_slab.len();
+        let res = handler.handle_unary_async(&ctx, payload, &mut state.reply_slab, &responder);
+        return record_inline_unary_outcome(&ctx, res, &responder, start, state);
     }
 
     let meta = match decode_open_payload_with_flags(hdr.flags, payload) {
         Ok(m) => m,
         Err(e) => {
-            let mut g = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
-            send_unary_reply(&mut g.outbound, hdr.stream_id, max_msg, Err(e));
-            return;
+            state.staged.push(StagedUnaryReply {
+                stream_id: hdr.stream_id,
+                durable: false,
+                result: Err(e),
+            });
+            return false;
         }
     };
 
@@ -1010,18 +1463,39 @@ fn handle_open_frame(
 
     if !is_streaming && (hdr.flags & FLAG_HALF_CLOSE) != 0 {
         let body = meta.inline_body.as_deref().unwrap_or(&[]);
-        let res = handler.handle_unary(&ctx, body);
-        let mut g = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let lim = g.max_message_bytes;
-        send_unary_reply(&mut g.outbound, hdr.stream_id, lim, res);
-        return;
+        let responder = LazyResponder {
+            shared,
+            stream_id: hdr.stream_id,
+            max_message_bytes: max_msg,
+            deadline_at,
+            parked: Cell::new(false),
+        };
+        let start = state.reply_slab.len();
+        let res = handler.handle_unary_async(&ctx, body, &mut state.reply_slab, &responder);
+        return record_inline_unary_outcome(&ctx, res, &responder, start, state);
     }
 
     let cancelled = {
         let mut g = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if g.draining && hdr.stream_id > g.last_accepted_stream_id {
+            let lim = g.max_message_bytes;
+            send_unary_reply_slice(
+                &mut g.outbound,
+                hdr.stream_id,
+                lim,
+                Err(RpcError::new(
+                    StatusCode::Unavailable,
+                    "server is draining (GOAWAY)",
+                )),
+            );
+            return false;
+        }
+        if hdr.stream_id > g.last_accepted_stream_id {
+            g.last_accepted_stream_id = hdr.stream_id;
+        }
         if g.streams.contains_key(&hdr.stream_id) {
             let lim = g.max_message_bytes;
-            send_unary_reply(
+            send_unary_reply_slice(
                 &mut g.outbound,
                 hdr.stream_id,
                 lim,
@@ -1030,7 +1504,7 @@ fn handle_open_frame(
                     format!("duplicate active stream_id {}", hdr.stream_id),
                 )),
             );
-            return;
+            return false;
         }
         let peer_win = g.peer_stream_window;
         let mut st = StreamState::new(peer_win);
@@ -1088,15 +1562,66 @@ fn handle_open_frame(
                 }
                 match err {
                     Some(e) => Err(e),
-                    None => match handler_c.handle_unary(&ctx, &req_buf) {
-                        Ok(resp) => stream.send_data(&resp),
-                        Err(e) => Err(e),
-                    },
+                    None => {
+                        let mut reply_buf = Vec::new();
+                        match handler_c.handle_unary_into(&ctx, &req_buf, &mut reply_buf) {
+                            Ok(()) => stream.send_data(&reply_buf),
+                            Err(e) => Err(e),
+                        }
+                    }
                 }
             };
             stream.finish_result(res);
         })
     {
         handler_threads.push(h);
+    }
+    false
+}
+
+fn record_inline_unary_outcome(
+    ctx: &RequestContext,
+    res: Result<UnaryAction, RpcError>,
+    responder: &LazyResponder<'_>,
+    start: usize,
+    state: &mut ConnParseState,
+) -> bool {
+    if responder.is_parked() {
+        // The parked UnaryResponder owns completing this stream asynchronously.
+        state.reply_slab.truncate(start);
+        return false;
+    }
+    match res {
+        Ok(UnaryAction::Ready) => {
+            let end = state.reply_slab.len();
+            let durable = ctx.is_durable();
+            state.staged.push(StagedUnaryReply {
+                stream_id: ctx.stream_id,
+                durable,
+                result: Ok((start, end)),
+            });
+            durable
+        }
+        Ok(UnaryAction::Pending) => {
+            state.reply_slab.truncate(start);
+            state.staged.push(StagedUnaryReply {
+                stream_id: ctx.stream_id,
+                durable: false,
+                result: Err(RpcError::new(
+                    StatusCode::Internal,
+                    "handler returned UnaryAction::Pending without calling responder.park()",
+                )),
+            });
+            false
+        }
+        Err(err) => {
+            state.reply_slab.truncate(start);
+            state.staged.push(StagedUnaryReply {
+                stream_id: ctx.stream_id,
+                durable: false,
+                result: Err(err),
+            });
+            false
+        }
     }
 }
