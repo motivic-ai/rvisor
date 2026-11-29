@@ -16,7 +16,7 @@ use rvisor_kernel_abi::signal::{
 };
 
 use crate::layout::{AddressRange, AddressSpaceLayout};
-use crate::{Arch, ArchKind, RestoredSignalState, SignalFrameError};
+use crate::{Arch, ArchKind, FpStateLayout, RestoredSignalState, SignalFrameError};
 
 /// Guest page size on x86-64 (4 KiB).
 pub const PAGE_SIZE: u64 = 4096;
@@ -410,45 +410,103 @@ impl FpState {
     }
 }
 
-/// Complete x86-64 guest CPU register state passed across `Platform::run`.
-///
-/// Includes an explicit 8-byte `_pad` field between the 216-byte [`UserRegs`]
-/// and 16-byte-aligned 512-byte [`FpState`] so the struct contains zero
-/// implicit padding bytes (total 736 bytes).
-#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
-#[repr(C)]
-pub struct Regs {
-    pub general: UserRegs,
-    /// Explicit alignment padding between 216-byte `general` and 16-byte-aligned `fp` (must stay 0).
-    pub _pad: u64,
-    pub fp: FpState,
+/// Default x86-64 baseline FP/SSE state layout (512-byte FXSAVE area, 16-byte aligned).
+pub const FXSAVE_FP_LAYOUT: FpStateLayout = FpStateLayout {
+    size: FpState::FXSAVE_SIZE as u32,
+    align: 16,
+    feature_mask: XFEATURE_MASK_FPSSE,
+};
+
+/// Build an x86-64 XSAVE state layout descriptor (64-byte aligned, host-dependent size and XCR0 mask).
+pub const fn xsave_fp_layout(size: u32, xcr0: u64) -> FpStateLayout {
+    FpStateLayout {
+        size,
+        align: FP_STATE_ALIGN as u32,
+        feature_mask: xcr0,
+    }
 }
 
-impl Regs {
-    /// Construct a `Regs` container with `_pad` deterministically zeroed.
-    pub const fn new(general: UserRegs, fp: FpState) -> Self {
-        Self {
-            general,
-            _pad: 0,
-            fp,
-        }
-    }
+/// Guest-observable x86-64 CPU feature descriptor recorded in scheduling shape classes and snapshots.
+///
+/// Captures the CPUID feature leaves, XCR0 feature mask, physical/virtual address
+/// widths, and `CLFLUSH` line size with zero implicit padding bytes (72 bytes total).
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+#[repr(C)]
+pub struct CpuFeatures {
+    /// 12-byte CPUID leaf 0 vendor string (e.g. `b"AuthenticAMD"` or `b"GenuineIntel"`).
+    pub vendor_id: [u8; 12],
+    /// CPUID leaf 1 ECX feature bits (SSE3, PCLMULQDQ, SSSE3, FMA, SSE4.1/4.2, POPCNT, AES, XSAVE, AVX, F16C, RDRAND).
+    pub leaf1_ecx: u32,
+    /// CPUID leaf 1 EDX feature bits (FPU, TSC, MSR, PAE, CX8, CMOV, CLFSH, MMX, FXSR, SSE, SSE2).
+    pub leaf1_edx: u32,
+    /// CPUID leaf 7 subleaf 0 EBX feature bits (FSGSBASE, BMI1, AVX2, BMI2, ERMS, INVPCID, RDSEED, ADX, CLFLUSHOPT, SHA, AVX512F...).
+    pub leaf7_ebx: u32,
+    /// CPUID leaf 7 subleaf 0 ECX feature bits (AVX512VBMI, UMIP, PKU, VAES, VPCLMULQDQ, AVX512VNNI, RDPID...).
+    pub leaf7_ecx: u32,
+    /// CPUID leaf 7 subleaf 0 EDX feature bits.
+    pub leaf7_edx: u32,
+    /// CPUID leaf 7 subleaf 1 EAX feature bits (AVX-VNNI, AVX512-BF16...).
+    pub leaf7_1_eax: u32,
+    /// CPUID extended leaf `0x8000_0001` ECX feature bits (LAHF_LM, ABM, SSE4A, PREFETCHW...).
+    pub ext_leaf1_ecx: u32,
+    /// CPUID extended leaf `0x8000_0001` EDX feature bits (SYSCALL, NX, PDPE1GB, RDTSCP, LM).
+    pub ext_leaf1_edx: u32,
+    /// Guest-visible physical address width (`CPUID 0x8000_0008 EAX[7:0]`).
+    pub phys_addr_bits: u8,
+    /// Guest-visible linear/virtual address width (`CPUID 0x8000_0008 EAX[15:8]`).
+    pub virt_addr_bits: u8,
+    /// `CLFLUSH` line size in 8-byte units (`CPUID 1 EBX[15:8]`, typically `8` = 64 bytes).
+    pub clflush_size: u8,
+    /// Explicit alignment padding byte (must stay zero).
+    pub _pad: u8,
+    /// Enabled XSAVE state component mask (`XCR0`).
+    pub xcr0: u64,
+    /// Explicit reserved space for future CPUID extensions (must stay zero).
+    pub reserved: [u64; 2],
+}
 
+impl CpuFeatures {
+    /// Returns `true` if a host exposing `self` satisfies all feature bits,
+    /// XCR0 components, and geometry required by `baseline`.
+    pub const fn is_superset_of(&self, baseline: &Self) -> bool {
+        (self.leaf1_ecx & baseline.leaf1_ecx) == baseline.leaf1_ecx
+            && (self.leaf1_edx & baseline.leaf1_edx) == baseline.leaf1_edx
+            && (self.leaf7_ebx & baseline.leaf7_ebx) == baseline.leaf7_ebx
+            && (self.leaf7_ecx & baseline.leaf7_ecx) == baseline.leaf7_ecx
+            && (self.leaf7_edx & baseline.leaf7_edx) == baseline.leaf7_edx
+            && (self.leaf7_1_eax & baseline.leaf7_1_eax) == baseline.leaf7_1_eax
+            && (self.ext_leaf1_ecx & baseline.ext_leaf1_ecx) == baseline.ext_leaf1_ecx
+            && (self.ext_leaf1_edx & baseline.ext_leaf1_edx) == baseline.ext_leaf1_edx
+            && (self.xcr0 & baseline.xcr0) == baseline.xcr0
+            && (baseline.clflush_size == 0 || self.clflush_size == baseline.clflush_size)
+            && self.virt_addr_bits >= baseline.virt_addr_bits
+            && self.phys_addr_bits >= baseline.phys_addr_bits
+    }
+}
+
+/// x86-64 guest general register state passed across `Platform::run` (216 bytes, zero padding).
+///
+/// Identical to Linux `struct user_regs_struct` ([`UserRegs`]). Floating-point /
+/// XSAVE state ([`FpState`] or variable-sized XSAVE buffer) is stored separately
+/// rather than copied by value on every trap.
+pub type Regs = UserRegs;
+
+impl UserRegs {
     /// Snapshot `rax` into `orig_rax` upon syscall entry for potential restart.
     pub fn save_orig_rax(&mut self) {
-        self.general.orig_rax = self.general.rax;
+        self.orig_rax = self.rax;
     }
 
     /// Rewind `rip` by one `syscall` instruction (2 bytes) and restore `rax = orig_rax`.
     pub fn prepare_syscall_restart(&mut self) {
-        self.general.rip = self.general.rip.wrapping_sub(SYSCALL_INSN_LEN);
-        self.general.rax = self.general.orig_rax;
+        self.rip = self.rip.wrapping_sub(SYSCALL_INSN_LEN);
+        self.rax = self.orig_rax;
     }
 
     /// Rewind `rip` by one `syscall` instruction (2 bytes) and set `rax = SYS_RESTART_SYSCALL` (219).
     pub fn prepare_restart_syscall_block(&mut self) {
-        self.general.rip = self.general.rip.wrapping_sub(SYSCALL_INSN_LEN);
-        self.general.rax = syscall::SYS_RESTART_SYSCALL;
+        self.rip = self.rip.wrapping_sub(SYSCALL_INSN_LEN);
+        self.rax = syscall::SYS_RESTART_SYSCALL;
     }
 }
 
@@ -465,12 +523,14 @@ impl Arch for X86_64 {
     const PLATFORM_NAME: &'static str = PLATFORM_NAME;
     const SIGRETURN_TRAMPOLINE: &'static [u8] = SIGRETURN_TRAMPOLINE;
     const RED_ZONE_SIZE: u64 = RED_ZONE_SIZE;
+    const DEFAULT_FP_LAYOUT: FpStateLayout = FXSAVE_FP_LAYOUT;
 
     type Regs = Regs;
     type FpState = FpState;
+    type CpuFeatures = CpuFeatures;
 
     fn init_user_regs(entry: u64, sp: u64) -> Self::Regs {
-        let general = UserRegs {
+        UserRegs {
             rip: entry,
             rsp: sp,
             cs: USER_CS,
@@ -478,56 +538,52 @@ impl Arch for X86_64 {
             eflags: eflags::DEFAULT_USER_EFLAGS,
             orig_rax: u64::MAX,
             ..UserRegs::default()
-        };
-        Regs::new(general, FpState::default_user())
+        }
+    }
+
+    fn init_fp_state() -> Self::FpState {
+        FpState::default_user()
     }
 
     fn syscall_nr(regs: &Self::Regs) -> u64 {
-        regs.general.orig_rax
+        regs.orig_rax
     }
 
     fn syscall_args(regs: &Self::Regs) -> [u64; 6] {
-        [
-            regs.general.rdi,
-            regs.general.rsi,
-            regs.general.rdx,
-            regs.general.r10,
-            regs.general.r8,
-            regs.general.r9,
-        ]
+        [regs.rdi, regs.rsi, regs.rdx, regs.r10, regs.r8, regs.r9]
     }
 
     fn syscall_ret(regs: &Self::Regs) -> u64 {
-        regs.general.rax
+        regs.rax
     }
 
     fn set_syscall_ret(regs: &mut Self::Regs, value: u64) {
-        regs.general.rax = value;
+        regs.rax = value;
     }
 
     fn ip(regs: &Self::Regs) -> u64 {
-        regs.general.rip
+        regs.rip
     }
 
     fn set_ip(regs: &mut Self::Regs, value: u64) {
-        regs.general.rip = value;
+        regs.rip = value;
     }
 
     fn sp(regs: &Self::Regs) -> u64 {
-        regs.general.rsp
+        regs.rsp
     }
 
     fn set_sp(regs: &mut Self::Regs, value: u64) {
-        regs.general.rsp = value;
+        regs.rsp = value;
     }
 
     fn tls(regs: &Self::Regs) -> u64 {
-        regs.general.fs_base
+        regs.fs_base
     }
 
     fn set_tls(regs: &mut Self::Regs, value: u64) {
-        regs.general.fs_base = value;
-        regs.general.fs = 0;
+        regs.fs_base = value;
+        regs.fs = 0;
     }
 
     fn save_syscall_restart_state(regs: &mut Self::Regs) {
@@ -540,14 +596,6 @@ impl Arch for X86_64 {
 
     fn prepare_restart_syscall_block(regs: &mut Self::Regs) {
         regs.prepare_restart_syscall_block();
-    }
-
-    fn fp_state(regs: &Self::Regs) -> &Self::FpState {
-        &regs.fp
-    }
-
-    fn fp_state_mut(regs: &mut Self::Regs) -> &mut Self::FpState {
-        &mut regs.fp
     }
 }
 
@@ -730,11 +778,13 @@ pub struct BuiltSignalFrame {
     pub fpstate_addr: u64,
     /// Contiguous frame bytes covering `[frame_sp, fpstate_addr + 516)`.
     pub bytes: Vec<u8>,
-    /// Register state prepared for entering the signal handler.
+    /// General register state prepared for entering the signal handler.
     pub handler_regs: Regs,
+    /// Clean floating-point / SSE state prepared for entering the signal handler.
+    pub handler_fp: FpState,
 }
 
-/// Build a Linux x86-64 `rt_sigframe` and compute handler-entry registers.
+/// Build a Linux x86-64 `rt_sigframe` and compute handler-entry registers and FPU state.
 ///
 /// Layout on the guest stack from lowest address (`frame_sp`) upward:
 /// - `[frame_sp .. frame_sp + 8)`: `pretcode` return address (`action.restorer` if `SA_RESTORER`,
@@ -750,6 +800,7 @@ pub struct BuiltSignalFrame {
 /// handler FPU state to [`FpState::default_user`].
 pub fn build_rt_sigframe(
     regs: &Regs,
+    fp: &FpState,
     action: &KernelSigAction,
     info: &SigInfo,
     sigmask: SigSet,
@@ -777,17 +828,16 @@ pub fn build_rt_sigframe(
     } else {
         0
     };
-    let on_altstack = alt_enabled && regs.general.rsp >= altstack.sp && regs.general.rsp < alt_end;
+    let on_altstack = alt_enabled && regs.rsp >= altstack.sp && regs.rsp < alt_end;
     let switch_to_altstack = (action.flags & SA_ONSTACK) != 0 && alt_enabled && !on_altstack;
-    let starting_at_alt_top = switch_to_altstack || (alt_enabled && regs.general.rsp == alt_end);
+    let starting_at_alt_top = switch_to_altstack || (alt_enabled && regs.rsp == alt_end);
 
     let base_sp = if switch_to_altstack {
         alt_end
     } else if starting_at_alt_top {
-        regs.general.rsp
+        regs.rsp
     } else {
-        regs.general
-            .rsp
+        regs.rsp
             .checked_sub(RED_ZONE_SIZE)
             .ok_or(SignalFrameError::StackOverflow)?
     };
@@ -830,28 +880,28 @@ pub fn build_rt_sigframe(
     };
 
     let sigcontext = SigContext {
-        r8: regs.general.r8,
-        r9: regs.general.r9,
-        r10: regs.general.r10,
-        r11: regs.general.r11,
-        r12: regs.general.r12,
-        r13: regs.general.r13,
-        r14: regs.general.r14,
-        r15: regs.general.r15,
-        rdi: regs.general.rdi,
-        rsi: regs.general.rsi,
-        rbp: regs.general.rbp,
-        rbx: regs.general.rbx,
-        rdx: regs.general.rdx,
-        rax: regs.general.rax,
-        rcx: regs.general.rcx,
-        rsp: regs.general.rsp,
-        rip: regs.general.rip,
-        eflags: regs.general.eflags,
-        cs: regs.general.cs as u16,
+        r8: regs.r8,
+        r9: regs.r9,
+        r10: regs.r10,
+        r11: regs.r11,
+        r12: regs.r12,
+        r13: regs.r13,
+        r14: regs.r14,
+        r15: regs.r15,
+        rdi: regs.rdi,
+        rsi: regs.rsi,
+        rbp: regs.rbp,
+        rbx: regs.rbx,
+        rdx: regs.rdx,
+        rax: regs.rax,
+        rcx: regs.rcx,
+        rsp: regs.rsp,
+        rip: regs.rip,
+        eflags: regs.eflags,
+        cs: regs.cs as u16,
         gs: 0,
         fs: 0,
-        ss: regs.general.ss as u16,
+        ss: regs.ss as u16,
         err: 0,
         trapno: 0,
         oldmask: sigmask.0,
@@ -883,7 +933,7 @@ pub fn build_rt_sigframe(
 
     // Write _fpstate (FXSAVE bytes 0..464, _fpx_sw_bytes 464..512, FP_XSTATE_MAGIC2 512..516).
     let fp_off = (fpstate_addr - frame_sp) as usize;
-    let fp_raw = regs.fp.to_le_bytes();
+    let fp_raw = fp.to_le_bytes();
     bytes[fp_off..fp_off + FP_SW_FRAME_OFFSET].copy_from_slice(&fp_raw[..FP_SW_FRAME_OFFSET]);
     let sw_bytes = FpxSwBytes {
         magic1: FP_XSTATE_MAGIC1,
@@ -899,21 +949,19 @@ pub fn build_rt_sigframe(
 
     // Prepare handler entry registers (preserving TLS fs_base/gs_base).
     let mut handler_regs = *regs;
-    handler_regs.general.rdi = info.signo as u64;
-    handler_regs.general.rsi = siginfo_addr;
-    handler_regs.general.rdx = ucontext_addr;
-    handler_regs.general.rax = 0;
-    handler_regs.general.rip = action.handler;
-    handler_regs.general.rsp = frame_sp;
-    handler_regs.general.orig_rax = u64::MAX;
-    handler_regs.general.cs = USER_CS;
-    handler_regs.general.ss = USER_DS;
-    handler_regs.general.ds = USER_DS;
-    handler_regs.general.es = USER_DS;
-    handler_regs.general.eflags =
-        eflags::sanitize_for_sigreturn(regs.general.eflags, regs.general.eflags)
-            & !(eflags::DF | eflags::TF | eflags::RF);
-    handler_regs.fp = FpState::default_user();
+    handler_regs.rdi = info.signo as u64;
+    handler_regs.rsi = siginfo_addr;
+    handler_regs.rdx = ucontext_addr;
+    handler_regs.rax = 0;
+    handler_regs.rip = action.handler;
+    handler_regs.rsp = frame_sp;
+    handler_regs.orig_rax = u64::MAX;
+    handler_regs.cs = USER_CS;
+    handler_regs.ss = USER_DS;
+    handler_regs.ds = USER_DS;
+    handler_regs.es = USER_DS;
+    handler_regs.eflags = eflags::sanitize_for_sigreturn(regs.eflags, regs.eflags)
+        & !(eflags::DF | eflags::TF | eflags::RF);
 
     Ok(BuiltSignalFrame {
         frame_sp,
@@ -922,6 +970,7 @@ pub fn build_rt_sigframe(
         fpstate_addr,
         bytes,
         handler_regs,
+        handler_fp: FpState::default_user(),
     })
 }
 
@@ -936,7 +985,7 @@ pub fn parse_rt_sigframe(
     current_regs: &Regs,
     ucontext_addr: u64,
     frame_bytes: &[u8],
-) -> Result<RestoredSignalState<Regs>, SignalFrameError> {
+) -> Result<RestoredSignalState<Regs, FpState>, SignalFrameError> {
     if frame_bytes.len() < UContext::SIZE {
         return Err(SignalFrameError::BufferTooSmall);
     }
@@ -981,7 +1030,7 @@ pub fn parse_rt_sigframe_split(
     current_regs: &Regs,
     ucontext_bytes: &[u8],
     fpstate_bytes: Option<&[u8]>,
-) -> Result<RestoredSignalState<Regs>, SignalFrameError> {
+) -> Result<RestoredSignalState<Regs, FpState>, SignalFrameError> {
     if ucontext_bytes.len() < UContext::SIZE {
         return Err(SignalFrameError::BufferTooSmall);
     }
@@ -995,38 +1044,37 @@ pub fn parse_rt_sigframe_split(
 
     // Preserve TLS bases and segment registers not stored in sigcontext.
     let mut restored = *current_regs;
-    restored._pad = 0;
-    restored.general.r8 = mc.r8;
-    restored.general.r9 = mc.r9;
-    restored.general.r10 = mc.r10;
-    restored.general.r11 = mc.r11;
-    restored.general.r12 = mc.r12;
-    restored.general.r13 = mc.r13;
-    restored.general.r14 = mc.r14;
-    restored.general.r15 = mc.r15;
-    restored.general.rdi = mc.rdi;
-    restored.general.rsi = mc.rsi;
-    restored.general.rbp = mc.rbp;
-    restored.general.rbx = mc.rbx;
-    restored.general.rdx = mc.rdx;
-    restored.general.rax = mc.rax;
-    restored.general.rcx = mc.rcx;
-    restored.general.rsp = mc.rsp;
-    restored.general.rip = mc.rip;
-    restored.general.eflags =
-        eflags::sanitize_for_sigreturn(current_regs.general.eflags, mc.eflags);
+    restored.r8 = mc.r8;
+    restored.r9 = mc.r9;
+    restored.r10 = mc.r10;
+    restored.r11 = mc.r11;
+    restored.r12 = mc.r12;
+    restored.r13 = mc.r13;
+    restored.r14 = mc.r14;
+    restored.r15 = mc.r15;
+    restored.rdi = mc.rdi;
+    restored.rsi = mc.rsi;
+    restored.rbp = mc.rbp;
+    restored.rbx = mc.rbx;
+    restored.rdx = mc.rdx;
+    restored.rax = mc.rax;
+    restored.rcx = mc.rcx;
+    restored.rsp = mc.rsp;
+    restored.rip = mc.rip;
+    restored.eflags = eflags::sanitize_for_sigreturn(current_regs.eflags, mc.eflags);
     // Strictly enforce CPL=3 standard 64-bit user selectors.
-    restored.general.cs = USER_CS;
-    restored.general.ss = USER_DS;
-    restored.general.orig_rax = u64::MAX;
+    restored.cs = USER_CS;
+    restored.ss = USER_DS;
+    restored.orig_rax = u64::MAX;
 
-    restored.fp = match fpstate_bytes {
+    let fp = match fpstate_bytes {
         None => FpState::default_user(),
         Some(fp_bytes) => parse_and_sanitize_fpstate(fp_bytes)?,
     };
 
     Ok(RestoredSignalState {
         regs: restored,
+        fp,
         sigmask: uc.uc_sigmask.without_uncatchable(),
         altstack: uc.uc_stack,
     })

@@ -2,13 +2,25 @@
 //!
 //! Kernel crates (`rvisor-kernel-abi` through `rvisor-kernel-sys`) reach host
 //! operating system services exclusively through [`Host`]. The implementation
-//! (e.g. `LinuxHost` in `rvisor-kernel-platform`, or a mock/portable host in
+//! (e.g. `LinuxHost` in `rvisor-kernel-platform`, or a portable/mock host in
 //! tests) is installed once at process startup via [`init_host`] rather than
 //! threaded as a generic type parameter through every kernel signature.
+//!
+//! Under `#[cfg(any(test, feature = "test-host"))]`, tests may install a
+//! per-thread scoped override via [`enter_scoped_host`] or [`with_scoped_host`]
+//! so parallel tests inside a single binary can run independent host instances
+//! and account for their own regions without interfering with one another.
 
+#[cfg(any(test, feature = "test-host"))]
+use std::cell::Cell;
 use std::sync::OnceLock;
 
-/// Opaque identifier for a host-managed memory region or backing mapping.
+/// Opaque identifier for a host-managed memory region (private or shareable backing).
+///
+/// One ID type names both private regions ([`Host::alloc_region`],
+/// [`Host::map_readonly_private`]) and shareable guest backing regions
+/// ([`Host::alloc_backing`]). Passing a private region ID to
+/// [`crate::Platform::map`] MUST fail with [`crate::PlatformError::InvalidArgument`].
 ///
 /// Plain integer data (never a table handle) so `rvisor-kernel-core` stays
 /// below `rvisor-kernel-table`.
@@ -70,8 +82,19 @@ pub trait Host: Send + Sync + 'static {
     /// Host operating system page size in bytes.
     fn page_size(&self) -> usize;
 
-    /// Allocate a zero-initialized read/write anonymous region of at least `len` bytes.
+    /// Allocate a zero-initialized private read/write anonymous region of at least
+    /// `len` bytes for kernel-internal memory (such as `rvisor-kernel-table` chunks).
+    ///
+    /// Private regions consume no host file descriptor and MUST be rejected if
+    /// passed to [`crate::Platform::map`].
     fn alloc_region(&self, len: usize) -> Result<HostRegion, HostError>;
+
+    /// Allocate a zero-initialized shareable read/write guest backing region of at
+    /// least `len` bytes (e.g., `memfd_create` mapped `MAP_SHARED` on Linux).
+    ///
+    /// Shareable backing regions are the regions accepted by [`crate::Platform::map`]
+    /// via [`crate::ExtentRun`].
+    fn alloc_backing(&self, len: usize) -> Result<HostRegion, HostError>;
 
     /// Map `len` bytes at `offset` from read-only source `source_id` privately (copy-on-write).
     fn map_readonly_private(
@@ -81,9 +104,19 @@ pub trait Host: Send + Sync + 'static {
         len: usize,
     ) -> Result<HostRegion, HostError>;
 
-    /// Release a region previously returned by [`Self::alloc_region`] or
-    /// [`Self::map_readonly_private`].
+    /// Release a region previously returned by [`Self::alloc_region`],
+    /// [`Self::alloc_backing`], or [`Self::map_readonly_private`].
     fn release_region(&self, region: RegionId) -> Result<(), HostError>;
+
+    /// Advise the host OS to discard backing pages for `page_count` 4 KiB pages
+    /// starting at `page_offset` inside `region` (e.g., `MADV_DONTNEED` for
+    /// private anonymous table chunks or `FALLOC_FL_PUNCH_HOLE` for memfd backings).
+    fn discard_pages(
+        &self,
+        region: RegionId,
+        page_offset: usize,
+        page_count: usize,
+    ) -> Result<(), HostError>;
 
     /// Query which 4 KiB pages starting at `page_offset` (for `page_count` pages)
     /// have been dirtied, writing one bit per page into `bitmap_out` (LSB of
@@ -98,8 +131,15 @@ pub trait Host: Send + Sync + 'static {
         bitmap_out: &mut [u64],
     ) -> Result<usize, HostError>;
 
-    /// Monotonic clock reading in nanoseconds.
+    /// Fill `buf` with cryptographically secure random bytes from the host OS
+    /// (used for `AT_RANDOM`, `getrandom`, and clone reseeding).
+    fn fill_random(&self, buf: &mut [u8]) -> Result<(), HostError>;
+
+    /// Monotonic clock reading (`CLOCK_MONOTONIC`) in nanoseconds.
     fn monotonic_nanos(&self) -> u64;
+
+    /// Boottime clock reading (`CLOCK_BOOTTIME`, includes suspend time) in nanoseconds.
+    fn boottime_nanos(&self) -> u64;
 
     /// Wall-clock (`CLOCK_REALTIME`) reading in nanoseconds since the Unix epoch.
     fn realtime_nanos(&self) -> u64;
@@ -110,21 +150,142 @@ pub trait Host: Send + Sync + 'static {
 
 static HOST_INSTANCE: OnceLock<&'static dyn Host> = OnceLock::new();
 
+#[cfg(any(test, feature = "test-host"))]
+thread_local! {
+    static SCOPED_HOST: Cell<Option<&'static dyn Host>> = const { Cell::new(None) };
+}
+
+/// RAII guard restoring the previous thread-local scoped [`Host`] on drop.
+#[cfg(any(test, feature = "test-host"))]
+pub struct ScopedHostGuard {
+    prev: Option<&'static dyn Host>,
+}
+
+#[cfg(any(test, feature = "test-host"))]
+impl Drop for ScopedHostGuard {
+    fn drop(&mut self) {
+        SCOPED_HOST.with(|slot| slot.set(self.prev));
+    }
+}
+
+/// Install a thread-local scoped [`Host`] override consulted before the process-wide
+/// singleton on the current thread. Restores the previous override when dropped.
+#[cfg(any(test, feature = "test-host"))]
+pub fn enter_scoped_host(instance: &'static dyn Host) -> ScopedHostGuard {
+    let prev = SCOPED_HOST.with(|slot| slot.replace(Some(instance)));
+    ScopedHostGuard { prev }
+}
+
+/// Execute `f` with `instance` installed as the thread-local scoped [`Host`] override.
+#[cfg(any(test, feature = "test-host"))]
+pub fn with_scoped_host<R>(instance: &'static dyn Host, f: impl FnOnce() -> R) -> R {
+    let _guard = enter_scoped_host(instance);
+    f()
+}
+
 /// Install the process-wide [`Host`] implementation. May succeed at most once.
 pub fn init_host(instance: &'static dyn Host) -> Result<(), HostInitError> {
     HOST_INSTANCE.set(instance).map_err(|_| HostInitError)
 }
 
-/// Return the process-wide [`Host`] implementation if initialized.
+/// Return the active [`Host`] implementation if initialized (consulting any
+/// thread-local test override before the process-wide singleton).
 pub fn try_host() -> Option<&'static dyn Host> {
+    #[cfg(any(test, feature = "test-host"))]
+    if let Some(scoped) = SCOPED_HOST.with(Cell::get) {
+        return Some(scoped);
+    }
     HOST_INSTANCE.get().copied()
 }
 
-/// Return the process-wide [`Host`] implementation, panicking with a clear
-/// message if [`init_host`] has not been called yet.
+/// Return the active [`Host`] implementation, panicking with a clear message if
+/// neither a scoped override nor [`init_host`] has been installed yet.
 pub fn host() -> &'static dyn Host {
-    HOST_INSTANCE
-        .get()
-        .copied()
-        .expect("rvisor_kernel_core::init_host must be called before using kernel crates")
+    try_host().expect("rvisor_kernel_core::init_host must be called before using kernel crates")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TestHost(u64);
+
+    impl Host for TestHost {
+        fn page_size(&self) -> usize {
+            4096
+        }
+        fn alloc_region(&self, _len: usize) -> Result<HostRegion, HostError> {
+            Err(HostError::Unsupported)
+        }
+        fn alloc_backing(&self, _len: usize) -> Result<HostRegion, HostError> {
+            Err(HostError::Unsupported)
+        }
+        fn map_readonly_private(
+            &self,
+            _source_id: u64,
+            _offset: u64,
+            _len: usize,
+        ) -> Result<HostRegion, HostError> {
+            Err(HostError::Unsupported)
+        }
+        fn release_region(&self, _region: RegionId) -> Result<(), HostError> {
+            Err(HostError::Unsupported)
+        }
+        fn discard_pages(
+            &self,
+            _region: RegionId,
+            _page_offset: usize,
+            _page_count: usize,
+        ) -> Result<(), HostError> {
+            Err(HostError::Unsupported)
+        }
+        fn dirty_pages(
+            &self,
+            _region: RegionId,
+            _page_offset: usize,
+            _page_count: usize,
+            _bitmap_out: &mut [u64],
+        ) -> Result<usize, HostError> {
+            Err(HostError::Unsupported)
+        }
+        fn fill_random(&self, buf: &mut [u8]) -> Result<(), HostError> {
+            buf.fill(self.0 as u8);
+            Ok(())
+        }
+        fn monotonic_nanos(&self) -> u64 {
+            self.0
+        }
+        fn boottime_nanos(&self) -> u64 {
+            self.0
+        }
+        fn realtime_nanos(&self) -> u64 {
+            self.0
+        }
+        fn write_console(&self, _bytes: &[u8]) {}
+    }
+
+    #[test]
+    fn scoped_host_overrides_nest_and_isolate_threads() {
+        static OUTER: TestHost = TestHost(100);
+        static INNER: TestHost = TestHost(200);
+        static OTHER: TestHost = TestHost(300);
+
+        assert!(try_host().is_none());
+        with_scoped_host(&OUTER, || {
+            assert_eq!(host().monotonic_nanos(), 100);
+            let other_seen = std::thread::spawn(|| {
+                assert!(try_host().is_none());
+                with_scoped_host(&OTHER, || host().monotonic_nanos())
+            })
+            .join()
+            .unwrap();
+            assert_eq!(other_seen, 300);
+
+            with_scoped_host(&INNER, || {
+                assert_eq!(host().monotonic_nanos(), 200);
+            });
+            assert_eq!(host().monotonic_nanos(), 100);
+        });
+        assert!(try_host().is_none());
+    }
 }

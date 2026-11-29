@@ -1,19 +1,22 @@
-//! [`Platform`] trait and the plain types it exchanges with kernel crates.
+//! Object-safe [`Platform`] trait and the plain types it exchanges with kernel crates.
 
-use rvisor_kernel_arch::{AddressSpaceLayout, ArchKind, Regs};
+use rvisor_kernel_arch::{AddressSpaceLayout, ArchKind, CpuFeatures, FpStateLayout, Regs};
 
-/// Opaque identifier of a host memory backing (such as a memfd or cached blob fd).
-///
-/// Plain data rather than a table handle so `Platform` creates no dependency on
-/// `rvisor-kernel-table` or `rvisor-kernel-frames`.
+use crate::RegionId;
+
+/// Opaque identifier of a guest address space managed by a [`Platform`].
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash, Ord, PartialOrd)]
 #[repr(transparent)]
-pub struct BackingId(pub u64);
+pub struct SpaceId(pub u64);
 
-/// Contiguous run of bytes inside a host backing region.
+/// Contiguous run of bytes inside a shareable host backing region.
+///
+/// `region` MUST refer to a shareable backing region (from [`crate::Host::alloc_backing`]
+/// or a registered read-only backing source); passing a private region from
+/// [`crate::Host::alloc_region`] returns [`PlatformError::InvalidArgument`].
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
 pub struct ExtentRun {
-    pub backing: BackingId,
+    pub region: RegionId,
     pub offset: u64,
     pub len: u64,
 }
@@ -153,8 +156,8 @@ pub struct VcpuId(pub u32);
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
 pub struct VcpuConfig {
     pub id: VcpuId,
-    /// Guest-observable CPU feature baseline mask.
-    pub cpu_feature_mask: [u64; 4],
+    /// Guest-observable CPU feature baseline descriptor.
+    pub cpu_features: CpuFeatures,
 }
 
 /// Capabilities reported by a [`Platform`] implementation.
@@ -164,15 +167,37 @@ pub struct PlatformCaps {
     pub cpu_feature_masking: bool,
     pub native_dirty_tracking: bool,
     pub precise_fault_access: bool,
+    /// Whether this backend supports [`MapSource::Device`] eager MMIO mappings.
+    pub device_mapping: bool,
+    /// Whether a [`VcpuId`] created on one OS thread may be driven by [`Platform::run`]
+    /// from a different OS thread (false for tracer-pinned `ptrace` backends).
+    pub vcpu_thread_movable: bool,
+    /// Byte size, alignment, and feature mask of the FP/SIMD/XSAVE state buffer
+    /// transferred by [`Platform::get_fp_state`] and [`Platform::set_fp_state`].
+    pub fp_state: FpStateLayout,
 }
 
-/// Per-VM dirty frame indices returned by platforms with native dirty logging.
+/// Contiguous dirty 4 KiB page range inside a shareable backing [`RegionId`].
+///
+/// Native dirty-tracking backends (e.g. KVM) translate internal guest-physical
+/// frame logs back to `(region, page_offset, page_count)` before returning them
+/// to kernel crates; kernel crates never observe guest-physical addresses.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub struct DirtyRange {
+    pub region: RegionId,
+    /// Starting 4 KiB page index within `region`.
+    pub page_offset: u64,
+    /// Number of contiguous dirty 4 KiB pages starting at `page_offset`.
+    pub page_count: u64,
+}
+
+/// VM-wide dirty memory ranges returned by platforms with native dirty logging.
 ///
 /// Backends without native dirty tracking return `None` from
 /// [`Platform::take_dirty`] and rely on write-protection faults.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct DirtyFrames {
-    pub frames: Vec<u64>,
+    pub ranges: Vec<DirtyRange>,
 }
 
 /// Errors returned by [`Platform`] operations.
@@ -199,48 +224,55 @@ impl core::fmt::Display for PlatformError {
 
 impl std::error::Error for PlatformError {}
 
-/// Execution platform boundary implemented by `ptrace`, KVM, and `seccomp-trap`
-/// in `rvisor-kernel-platform`.
+/// Object-safe execution platform boundary implemented by `ptrace`, KVM, and
+/// `seccomp-trap` in `rvisor-kernel-platform`.
 ///
 /// Invariants:
 /// - [`Self::layout`] MUST match the architecture's fixed Rule H2 layout.
 /// - [`Self::protect`] and [`Self::unmap`] return only once no vCPU can observe
 ///   the previous mapping.
+/// - [`Self::map`] accepts only shareable backing regions (never private regions
+///   from [`crate::Host::alloc_region`]), returning [`PlatformError::InvalidArgument`]
+///   otherwise.
+/// - [`Self::run`] transfers general registers only; FP/SIMD/XSAVE state is
+///   transferred separately via [`Self::get_fp_state`] / [`Self::set_fp_state`].
 /// - Guest memory reads and writes do not pass through `Platform`: the warden
 ///   accesses backing extents directly through `rvisor-kernel-mm` and
 ///   `rvisor-kernel-frames` (recording software dirty bits on every write).
+/// - If `!self.caps().vcpu_thread_movable`, callers MUST call [`Self::run`],
+///   [`Self::get_fp_state`], [`Self::set_fp_state`], and [`Self::destroy_vcpu`]
+///   from the same OS thread that called [`Self::new_vcpu`].
 pub trait Platform: Send + Sync {
-    type AddressSpace: Send + Sync;
-    type Vcpu: Send;
-
     fn caps(&self) -> PlatformCaps;
     fn layout(&self) -> AddressSpaceLayout;
-    fn new_address_space(&self) -> Result<Self::AddressSpace, PlatformError>;
-    fn new_vcpu(&self, cfg: &VcpuConfig) -> Result<Self::Vcpu, PlatformError>;
+    fn new_address_space(&self) -> Result<SpaceId, PlatformError>;
+    fn destroy_address_space(&self, space: SpaceId) -> Result<(), PlatformError>;
+    fn new_vcpu(&self, cfg: &VcpuConfig) -> Result<VcpuId, PlatformError>;
+    fn destroy_vcpu(&self, vcpu: VcpuId) -> Result<(), PlatformError>;
 
     fn map(
         &self,
-        space: &Self::AddressSpace,
+        space: SpaceId,
         at: GuestRange,
         src: MapSource,
         prot: Prot,
     ) -> Result<(), PlatformError>;
 
-    fn protect(
-        &self,
-        space: &Self::AddressSpace,
-        at: GuestRange,
-        prot: Prot,
-    ) -> Result<(), PlatformError>;
+    fn protect(&self, space: SpaceId, at: GuestRange, prot: Prot) -> Result<(), PlatformError>;
 
-    fn unmap(&self, space: &Self::AddressSpace, at: GuestRange) -> Result<(), PlatformError>;
+    fn unmap(&self, space: SpaceId, at: GuestRange) -> Result<(), PlatformError>;
 
-    fn run(
-        &self,
-        vcpu: &mut Self::Vcpu,
-        space: &Self::AddressSpace,
-        regs: &mut Regs,
-    ) -> Result<Exit, PlatformError>;
+    fn run(&self, vcpu: VcpuId, space: SpaceId, regs: &mut Regs) -> Result<Exit, PlatformError>;
+
+    /// Copy the vCPU's live FP/SIMD/XSAVE state into `out`.
+    ///
+    /// `out.len()` MUST be at least `self.caps().fp_state.size as usize`.
+    fn get_fp_state(&self, vcpu: VcpuId, out: &mut [u8]) -> Result<(), PlatformError>;
+
+    /// Load `data` into the vCPU's live FP/SIMD/XSAVE state.
+    ///
+    /// `data.len()` MUST be at least `self.caps().fp_state.size as usize`.
+    fn set_fp_state(&self, vcpu: VcpuId, data: &[u8]) -> Result<(), PlatformError>;
 
     /// Force an in-flight [`Self::run`] on `vcpu` to return [`Exit::Kicked`].
     ///
@@ -249,7 +281,13 @@ pub trait Platform: Send + Sync {
     /// than losing the wakeup across a stop-the-world or signal-delivery race.
     fn kick(&self, vcpu: VcpuId) -> Result<(), PlatformError>;
 
-    /// Drain platform-native dirty frame logs (VM-wide), or return `None` when
-    /// dirty tracking is driven by write-protection faults.
+    /// Enable or disable platform-native dirty page tracking (e.g. KVM dirty logging
+    /// during snapshot/pass windows). Backends without native dirty tracking return
+    /// [`PlatformError::Unsupported`].
+    fn set_dirty_tracking(&self, enabled: bool) -> Result<(), PlatformError>;
+
+    /// Drain platform-native dirty memory ranges (VM-wide, mapped back to
+    /// `(region, page_offset, page_count)`), or return `None` when dirty tracking
+    /// is disabled or driven by write-protection faults.
     fn take_dirty(&self) -> Option<DirtyFrames>;
 }

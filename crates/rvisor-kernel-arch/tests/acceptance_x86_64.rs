@@ -21,12 +21,13 @@ use rvisor_kernel_arch::stack::{
     build_initial_stack,
 };
 use rvisor_kernel_arch::x86_64::{
-    CANONICAL_USER_MAX, FP_SW_FRAME_OFFSET, FP_XSTATE_MAGIC1, FP_XSTATE_MAGIC2, FPSTATE_TOTAL_SIZE,
-    FpState, FpxSwBytes, Regs, SigContext, UContext, USER_CS, USER_DS, USER32_CS, UserRegs, X86_64,
-    X86_64_LAYOUT, XFEATURE_MASK_FPSSE, arch_prctl, build_rt_sigframe, eflags,
-    is_canonical_user_addr, parse_rt_sigframe, parse_rt_sigframe_split, regset, syscall,
+    CANONICAL_USER_MAX, CpuFeatures, FP_SW_FRAME_OFFSET, FP_XSTATE_MAGIC1, FP_XSTATE_MAGIC2,
+    FPSTATE_TOTAL_SIZE, FXSAVE_FP_LAYOUT, FpState, FpxSwBytes, Regs, SigContext, UContext, USER_CS,
+    USER_DS, USER32_CS, UserRegs, X86_64, X86_64_LAYOUT, XFEATURE_MASK_FPSSE, arch_prctl,
+    build_rt_sigframe, eflags, is_canonical_user_addr, parse_rt_sigframe, parse_rt_sigframe_split,
+    regset, syscall, xsave_fp_layout,
 };
-use rvisor_kernel_arch::{ActiveArch, Arch, ArchKind, SignalFrameError};
+use rvisor_kernel_arch::{ActiveArch, Arch, ArchKind, FpStateLayout, SignalFrameError};
 
 fn read_u32_le(buf: &[u8], off: usize) -> u32 {
     u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
@@ -160,16 +161,43 @@ fn x86_64_reg_and_fp_layouts_match_linux_uapi_with_zero_implicit_padding() {
         fp_default
     );
 
-    // Zero implicit padding in Regs (216 + 8 + 512 = 736).
-    assert_eq!(
-        size_of::<Regs>(),
-        size_of::<UserRegs>() + size_of::<u64>() + size_of::<FpState>()
-    );
-    assert_eq!(size_of::<Regs>(), 736);
-    assert_eq!(align_of::<Regs>(), 16);
-    assert_eq!(offset_of!(Regs, general), 0);
-    assert_eq!(offset_of!(Regs, _pad), 216);
-    assert_eq!(offset_of!(Regs, fp), 224);
+    // Regs carries general registers + TLS only (216 bytes, zero implicit padding);
+    // FP/XSAVE state is stored separately per Issue #20.
+    assert_eq!(size_of::<Regs>(), 216);
+    assert_eq!(size_of::<Regs>(), size_of::<UserRegs>());
+    assert_eq!(align_of::<Regs>(), 8);
+    assert_eq!(size_of::<FpStateLayout>(), 16);
+    assert_eq!(X86_64::DEFAULT_FP_LAYOUT, FXSAVE_FP_LAYOUT);
+    assert_eq!(FXSAVE_FP_LAYOUT.size, 512);
+    assert_eq!(FXSAVE_FP_LAYOUT.align, 16);
+    assert_eq!(FXSAVE_FP_LAYOUT.feature_mask, XFEATURE_MASK_FPSSE);
+    let avx512 = xsave_fp_layout(2688, 0xe7);
+    assert_eq!(avx512.size, 2688);
+    assert_eq!(avx512.align, 64);
+    assert_eq!(avx512.feature_mask, 0xe7);
+
+    // CpuFeatures: 72 bytes, zero implicit padding.
+    assert_eq!(size_of::<CpuFeatures>(), 72);
+    let base_cpu = CpuFeatures {
+        leaf1_ecx: 0x0018_0201,
+        leaf1_edx: 0x078b_fbff,
+        xcr0: 0x7,
+        phys_addr_bits: 46,
+        virt_addr_bits: 48,
+        clflush_size: 8,
+        ..CpuFeatures::default()
+    };
+    let host_cpu = CpuFeatures {
+        leaf1_ecx: 0x7ffa_3203,
+        leaf1_edx: 0x178b_fbff,
+        xcr0: 0xe7,
+        phys_addr_bits: 48,
+        virt_addr_bits: 48,
+        clflush_size: 8,
+        ..CpuFeatures::default()
+    };
+    assert!(host_cpu.is_superset_of(&base_cpu));
+    assert!(!base_cpu.is_superset_of(&host_cpu));
 
     // Linux signal context structs.
     assert_eq!(size_of::<FpxSwBytes>(), 48);
@@ -193,23 +221,23 @@ fn x86_64_reg_and_fp_layouts_match_linux_uapi_with_zero_implicit_padding() {
     let mut regs = X86_64::init_user_regs(0x40_1000, X86_64_LAYOUT.default_stack_top);
     assert_eq!(X86_64::ip(&regs), 0x40_1000);
     assert_eq!(X86_64::sp(&regs), X86_64_LAYOUT.default_stack_top);
-    assert_eq!(regs.general.cs, USER_CS);
-    assert_eq!(regs.general.ss, USER_DS);
-    assert_eq!(regs.general.eflags, eflags::DEFAULT_USER_EFLAGS);
-    assert_eq!(regs.general.orig_rax, u64::MAX);
-    assert_eq!(*X86_64::fp_state(&regs), FpState::default_user());
+    assert_eq!(regs.cs, USER_CS);
+    assert_eq!(regs.ss, USER_DS);
+    assert_eq!(regs.eflags, eflags::DEFAULT_USER_EFLAGS);
+    assert_eq!(regs.orig_rax, u64::MAX);
+    assert_eq!(X86_64::init_fp_state(), FpState::default_user());
 
-    regs.general.fs = 0x63;
+    regs.fs = 0x63;
     X86_64::set_tls(&mut regs, 0x7000_0000);
     assert_eq!(X86_64::tls(&regs), 0x7000_0000);
-    assert_eq!(regs.general.fs, 0);
+    assert_eq!(regs.fs, 0);
 
-    regs.general.rdi = 10;
-    regs.general.rsi = 20;
-    regs.general.rdx = 30;
-    regs.general.r10 = 40;
-    regs.general.r8 = 50;
-    regs.general.r9 = 60;
+    regs.rdi = 10;
+    regs.rsi = 20;
+    regs.rdx = 30;
+    regs.r10 = 40;
+    regs.r8 = 50;
+    regs.r9 = 60;
     assert_eq!(X86_64::syscall_args(&regs), [10, 20, 30, 40, 50, 60]);
 }
 
@@ -321,7 +349,7 @@ fn x86_64_syscall_numbers_constants_and_restart_helpers() {
 
     // Syscall restart helpers rewind rip by 2 bytes and restore rax.
     let mut regs = X86_64::init_user_regs(0x40_2002, X86_64_LAYOUT.default_stack_top);
-    regs.general.rax = syscall::SYS_NANOSLEEP;
+    regs.rax = syscall::SYS_NANOSLEEP;
     X86_64::save_syscall_restart_state(&mut regs);
     assert_eq!(X86_64::syscall_nr(&regs), syscall::SYS_NANOSLEEP);
 
@@ -334,36 +362,36 @@ fn x86_64_syscall_numbers_constants_and_restart_helpers() {
 
     X86_64::prepare_syscall_restart(&mut regs);
     assert_eq!(X86_64::ip(&regs), 0x40_2000);
-    assert_eq!(regs.general.rax, syscall::SYS_NANOSLEEP);
+    assert_eq!(regs.rax, syscall::SYS_NANOSLEEP);
 
     X86_64::set_ip(&mut regs, 0x40_3002);
     X86_64::prepare_restart_syscall_block(&mut regs);
     assert_eq!(X86_64::ip(&regs), 0x40_3000);
-    assert_eq!(regs.general.rax, syscall::SYS_RESTART_SYSCALL);
+    assert_eq!(regs.rax, syscall::SYS_RESTART_SYSCALL);
 }
 
 #[test]
 fn x86_64_signal_frame_roundtrip_normal_stack_red_zone_and_fp_state() {
     let orig_rsp = X86_64_LAYOUT.default_stack_top - 0x40;
     let mut orig = X86_64::init_user_regs(0x0000_5555_5555_1234, orig_rsp);
-    orig.general.r8 = 0x0808_0808_0808_0808;
-    orig.general.r9 = 0x0909_0909_0909_0909;
-    orig.general.r10 = 0x1010_1010_1010_1010;
-    orig.general.r11 = 0x1111_1111_1111_1111;
-    orig.general.r12 = 0x1212_1212_1212_1212;
-    orig.general.r13 = 0x1313_1313_1313_1313;
-    orig.general.r14 = 0x1414_1414_1414_1414;
-    orig.general.r15 = 0x1515_1515_1515_1515;
-    orig.general.rdi = 0xaaaa_0001;
-    orig.general.rsi = 0xaaaa_0002;
-    orig.general.rbp = 0x7eff_feff_ff00;
-    orig.general.rbx = 0xbbbb_0003;
-    orig.general.rdx = 0xcccc_0004;
-    orig.general.rax = 0xdddd_0005;
-    orig.general.rcx = 0xeeee_0006;
-    orig.general.fs_base = 0x7efe_0000_1000;
-    orig.general.gs_base = 0x7efe_0000_2000;
-    orig.general.eflags = eflags::DEFAULT_USER_EFLAGS
+    orig.r8 = 0x0808_0808_0808_0808;
+    orig.r9 = 0x0909_0909_0909_0909;
+    orig.r10 = 0x1010_1010_1010_1010;
+    orig.r11 = 0x1111_1111_1111_1111;
+    orig.r12 = 0x1212_1212_1212_1212;
+    orig.r13 = 0x1313_1313_1313_1313;
+    orig.r14 = 0x1414_1414_1414_1414;
+    orig.r15 = 0x1515_1515_1515_1515;
+    orig.rdi = 0xaaaa_0001;
+    orig.rsi = 0xaaaa_0002;
+    orig.rbp = 0x7eff_feff_ff00;
+    orig.rbx = 0xbbbb_0003;
+    orig.rdx = 0xcccc_0004;
+    orig.rax = 0xdddd_0005;
+    orig.rcx = 0xeeee_0006;
+    orig.fs_base = 0x7efe_0000_1000;
+    orig.gs_base = 0x7efe_0000_2000;
+    orig.eflags = eflags::DEFAULT_USER_EFLAGS
         | eflags::CF
         | eflags::ZF
         | eflags::OF
@@ -371,24 +399,23 @@ fn x86_64_signal_frame_roundtrip_normal_stack_red_zone_and_fp_state() {
         | eflags::TF
         | eflags::RF;
 
-    let mut fp = FpState::default_user();
-    fp.fcw = 0x027f;
-    fp.fsw = 0x3800;
-    fp.ftw = 0x00ff;
-    fp.fop = 0x0123;
-    fp.rip = 0x0000_5555_5555_1200;
-    fp.rdp = 0x0000_7eff_ff00_0000;
-    fp.mxcsr = 0x1f81;
-    fp.mxcsr_mask = 0xffff;
-    for (i, slot) in fp.st_space.iter_mut().enumerate() {
+    let mut orig_fp = FpState::default_user();
+    orig_fp.fcw = 0x027f;
+    orig_fp.fsw = 0x3800;
+    orig_fp.ftw = 0x00ff;
+    orig_fp.fop = 0x0123;
+    orig_fp.rip = 0x0000_5555_5555_1200;
+    orig_fp.rdp = 0x0000_7eff_ff00_0000;
+    orig_fp.mxcsr = 0x1f81;
+    orig_fp.mxcsr_mask = 0xffff;
+    for (i, slot) in orig_fp.st_space.iter_mut().enumerate() {
         slot[0] = 0x1111_0000_0000_0000 | (i as u64);
         slot[1] = 0x2222_0000_0000_0000 | (i as u64);
     }
-    for (i, slot) in fp.xmm_space.iter_mut().enumerate() {
+    for (i, slot) in orig_fp.xmm_space.iter_mut().enumerate() {
         slot[0] = 0xaaaa_0000_0000_0000 | (i as u64);
         slot[1] = 0xbbbb_0000_0000_0000 | (i as u64);
     }
-    orig.fp = fp;
 
     let saved_mask = SigSet::of(SIGTERM).union(SigSet::of(SIGUSR1));
     let altstack = SignalStack {
@@ -407,8 +434,15 @@ fn x86_64_signal_frame_roundtrip_normal_stack_red_zone_and_fp_state() {
         restorer: 0x0000_5555_5555_5000,
         mask: SigSet::EMPTY,
     };
-    let built = build_rt_sigframe(&orig, &action_with_restorer, &info, saved_mask, altstack)
-        .expect("build_rt_sigframe with SA_RESTORER");
+    let built = build_rt_sigframe(
+        &orig,
+        &orig_fp,
+        &action_with_restorer,
+        &info,
+        saved_mask,
+        altstack,
+    )
+    .expect("build_rt_sigframe with SA_RESTORER");
 
     // Red zone (128 bytes) below orig_rsp must remain completely untouched.
     assert!(built.fpstate_addr + FPSTATE_TOTAL_SIZE as u64 <= orig_rsp - 128);
@@ -443,49 +477,49 @@ fn x86_64_signal_frame_roundtrip_normal_stack_red_zone_and_fp_state() {
         FP_XSTATE_MAGIC2
     );
 
-    // Handler entry registers.
+    // Handler entry registers and reset FP state.
     let h = &built.handler_regs;
-    assert_eq!(h.general.rdi, SIGSEGV as u64);
-    assert_eq!(h.general.rsi, built.siginfo_addr);
-    assert_eq!(h.general.rdx, built.ucontext_addr);
-    assert_eq!(h.general.rax, 0);
-    assert_eq!(h.general.rip, action_with_restorer.handler);
-    assert_eq!(h.general.rsp, built.frame_sp);
-    assert_eq!(h.general.eflags & (eflags::DF | eflags::TF | eflags::RF), 0);
-    assert_ne!(h.general.eflags & eflags::IF, 0);
-    assert_eq!(h.general.fs_base, orig.general.fs_base);
-    assert_eq!(h.general.gs_base, orig.general.gs_base);
-    assert_eq!(h.fp, FpState::default_user());
+    assert_eq!(h.rdi, SIGSEGV as u64);
+    assert_eq!(h.rsi, built.siginfo_addr);
+    assert_eq!(h.rdx, built.ucontext_addr);
+    assert_eq!(h.rax, 0);
+    assert_eq!(h.rip, action_with_restorer.handler);
+    assert_eq!(h.rsp, built.frame_sp);
+    assert_eq!(h.eflags & (eflags::DF | eflags::TF | eflags::RF), 0);
+    assert_ne!(h.eflags & eflags::IF, 0);
+    assert_eq!(h.fs_base, orig.fs_base);
+    assert_eq!(h.gs_base, orig.gs_base);
+    assert_eq!(built.handler_fp, FpState::default_user());
 
     // Simulate `ret` popping pretcode: at rt_sigreturn entry, rsp == ucontext_addr.
     let restored = parse_rt_sigframe(&built.handler_regs, built.ucontext_addr, &built.bytes[8..])
         .expect("parse_rt_sigframe roundtrip");
     assert_eq!(restored.sigmask, saved_mask);
     assert_eq!(restored.altstack, altstack);
-    assert_eq!(restored.regs.general.r8, orig.general.r8);
-    assert_eq!(restored.regs.general.r9, orig.general.r9);
-    assert_eq!(restored.regs.general.r10, orig.general.r10);
-    assert_eq!(restored.regs.general.r11, orig.general.r11);
-    assert_eq!(restored.regs.general.r12, orig.general.r12);
-    assert_eq!(restored.regs.general.r13, orig.general.r13);
-    assert_eq!(restored.regs.general.r14, orig.general.r14);
-    assert_eq!(restored.regs.general.r15, orig.general.r15);
-    assert_eq!(restored.regs.general.rdi, orig.general.rdi);
-    assert_eq!(restored.regs.general.rsi, orig.general.rsi);
-    assert_eq!(restored.regs.general.rbp, orig.general.rbp);
-    assert_eq!(restored.regs.general.rbx, orig.general.rbx);
-    assert_eq!(restored.regs.general.rdx, orig.general.rdx);
-    assert_eq!(restored.regs.general.rax, orig.general.rax);
-    assert_eq!(restored.regs.general.rcx, orig.general.rcx);
-    assert_eq!(restored.regs.general.rsp, orig.general.rsp);
-    assert_eq!(restored.regs.general.rip, orig.general.rip);
-    assert_eq!(restored.regs.general.eflags, orig.general.eflags);
-    assert_eq!(restored.regs.general.cs, USER_CS);
-    assert_eq!(restored.regs.general.ss, USER_DS);
-    assert_eq!(restored.regs.general.orig_rax, u64::MAX);
-    assert_eq!(restored.regs.general.fs_base, orig.general.fs_base);
-    assert_eq!(restored.regs.general.gs_base, orig.general.gs_base);
-    assert_eq!(restored.regs.fp, orig.fp);
+    assert_eq!(restored.regs.r8, orig.r8);
+    assert_eq!(restored.regs.r9, orig.r9);
+    assert_eq!(restored.regs.r10, orig.r10);
+    assert_eq!(restored.regs.r11, orig.r11);
+    assert_eq!(restored.regs.r12, orig.r12);
+    assert_eq!(restored.regs.r13, orig.r13);
+    assert_eq!(restored.regs.r14, orig.r14);
+    assert_eq!(restored.regs.r15, orig.r15);
+    assert_eq!(restored.regs.rdi, orig.rdi);
+    assert_eq!(restored.regs.rsi, orig.rsi);
+    assert_eq!(restored.regs.rbp, orig.rbp);
+    assert_eq!(restored.regs.rbx, orig.rbx);
+    assert_eq!(restored.regs.rdx, orig.rdx);
+    assert_eq!(restored.regs.rax, orig.rax);
+    assert_eq!(restored.regs.rcx, orig.rcx);
+    assert_eq!(restored.regs.rsp, orig.rsp);
+    assert_eq!(restored.regs.rip, orig.rip);
+    assert_eq!(restored.regs.eflags, orig.eflags);
+    assert_eq!(restored.regs.cs, USER_CS);
+    assert_eq!(restored.regs.ss, USER_DS);
+    assert_eq!(restored.regs.orig_rax, u64::MAX);
+    assert_eq!(restored.regs.fs_base, orig.fs_base);
+    assert_eq!(restored.regs.gs_base, orig.gs_base);
+    assert_eq!(restored.fp, orig_fp);
 
     // Case B: No SA_RESTORER -> pretcode points to Rule H2 trampoline address.
     let action_no_restorer = KernelSigAction {
@@ -494,8 +528,15 @@ fn x86_64_signal_frame_roundtrip_normal_stack_red_zone_and_fp_state() {
         restorer: 0,
         mask: SigSet::EMPTY,
     };
-    let built_tramp = build_rt_sigframe(&orig, &action_no_restorer, &info, saved_mask, altstack)
-        .expect("build_rt_sigframe without SA_RESTORER");
+    let built_tramp = build_rt_sigframe(
+        &orig,
+        &orig_fp,
+        &action_no_restorer,
+        &info,
+        saved_mask,
+        altstack,
+    )
+    .expect("build_rt_sigframe without SA_RESTORER");
     assert_eq!(
         read_u64_le(&built_tramp.bytes, 0),
         X86_64_LAYOUT.sigreturn_trampoline_addr
@@ -505,6 +546,7 @@ fn x86_64_signal_frame_roundtrip_normal_stack_red_zone_and_fp_state() {
 #[test]
 fn x86_64_signal_frame_altstack_skips_red_zone_and_detects_overflow() {
     let orig = X86_64::init_user_regs(0x40_1000, X86_64_LAYOUT.default_stack_top - 0x100);
+    let orig_fp = FpState::default_user();
     let alt_base = 0x0000_7efe_1000_0000;
     let alt_size = 4096;
     let alt_top = alt_base + alt_size;
@@ -526,7 +568,7 @@ fn x86_64_signal_frame_altstack_skips_red_zone_and_detects_overflow() {
     };
 
     // First delivery switches to top of altstack: must NOT subtract 128-byte red zone.
-    let first = build_rt_sigframe(&orig, &action, &info, SigSet::EMPTY, altstack)
+    let first = build_rt_sigframe(&orig, &orig_fp, &action, &info, SigSet::EMPTY, altstack)
         .expect("first altstack delivery");
     assert!(first.frame_sp >= alt_base);
     assert!(first.fpstate_addr + FPSTATE_TOTAL_SIZE as u64 <= alt_top);
@@ -537,8 +579,15 @@ fn x86_64_signal_frame_altstack_skips_red_zone_and_detects_overflow() {
     assert_eq!((first.frame_sp + 8) % 16, 0);
 
     // Nested delivery while already running on altstack MUST respect the 128-byte red zone.
-    let nested = build_rt_sigframe(&first.handler_regs, &action, &info, SigSet::EMPTY, altstack)
-        .expect("nested altstack delivery");
+    let nested = build_rt_sigframe(
+        &first.handler_regs,
+        &first.handler_fp,
+        &action,
+        &info,
+        SigSet::EMPTY,
+        altstack,
+    )
+    .expect("nested altstack delivery");
     assert!(nested.frame_sp >= alt_base);
     assert!(nested.fpstate_addr + FPSTATE_TOTAL_SIZE as u64 <= first.frame_sp - 128);
 
@@ -550,7 +599,7 @@ fn x86_64_signal_frame_altstack_skips_red_zone_and_detects_overflow() {
         size: 512,
     };
     assert_eq!(
-        build_rt_sigframe(&orig, &action, &info, SigSet::EMPTY, tiny_alt),
+        build_rt_sigframe(&orig, &orig_fp, &action, &info, SigSet::EMPTY, tiny_alt),
         Err(SignalFrameError::StackOverflow)
     );
 }
@@ -558,6 +607,7 @@ fn x86_64_signal_frame_altstack_skips_red_zone_and_detects_overflow() {
 #[test]
 fn x86_64_signal_frame_security_sanitization_and_tampering_rejection() {
     let orig = X86_64::init_user_regs(0x40_1000, X86_64_LAYOUT.default_stack_top - 0x200);
+    let orig_fp = FpState::default_user();
     let action = KernelSigAction {
         handler: 0x40_2000,
         flags: SA_RESTORER,
@@ -574,7 +624,7 @@ fn x86_64_signal_frame_security_sanitization_and_tampering_rejection() {
         _pad: 0,
         size: 0,
     };
-    let built = build_rt_sigframe(&orig, &action, &info, SigSet::EMPTY, altstack)
+    let built = build_rt_sigframe(&orig, &orig_fp, &action, &info, SigSet::EMPTY, altstack)
         .expect("build baseline frame");
     let uc_slice = &built.bytes[8..];
 
@@ -600,11 +650,11 @@ fn x86_64_signal_frame_security_sanitization_and_tampering_rejection() {
     let restored = parse_rt_sigframe(&built.handler_regs, built.ucontext_addr, &tampered)
         .expect("sanitized restore succeeds");
     assert_eq!(
-        restored.regs.general.eflags,
+        restored.regs.eflags,
         eflags::DEFAULT_USER_EFLAGS | eflags::CF | eflags::ZF
     );
-    assert_eq!(restored.regs.general.cs, USER_CS);
-    assert_eq!(restored.regs.general.ss, USER_DS);
+    assert_eq!(restored.regs.cs, USER_CS);
+    assert_eq!(restored.regs.ss, USER_DS);
     assert!(!restored.sigmask.contains(SIGKILL));
     assert!(!restored.sigmask.contains(SIGSTOP));
     assert!(restored.sigmask.contains(SIGTERM));
@@ -678,15 +728,15 @@ fn x86_64_signal_frame_security_sanitization_and_tampering_rejection() {
         bad_mxcsr[fp_off + 28..fp_off + 32].copy_from_slice(&0xffff_ffffu32.to_le_bytes());
         let res = parse_rt_sigframe(&built.handler_regs, built.ucontext_addr, &bad_mxcsr)
             .expect("mxcsr sanitized");
-        assert_eq!(res.regs.fp.mxcsr, 0xffff);
-        assert_eq!(res.regs.fp.mxcsr_mask, 0xffff);
+        assert_eq!(res.fp.mxcsr, 0xffff);
+        assert_eq!(res.fp.mxcsr_mask, 0xffff);
 
         // Zero mxcsr_mask uses Intel SDM fallback 0xffbf.
         bad_mxcsr[fp_off + 24..fp_off + 28].copy_from_slice(&0xffff_ffffu32.to_le_bytes());
         bad_mxcsr[fp_off + 28..fp_off + 32].copy_from_slice(&0u32.to_le_bytes());
         let res = parse_rt_sigframe(&built.handler_regs, built.ucontext_addr, &bad_mxcsr)
             .expect("fallback mxcsr mask sanitized");
-        assert_eq!(res.regs.fp.mxcsr, 0xffbf);
+        assert_eq!(res.fp.mxcsr, 0xffbf);
     }
 
     // 6. Null fpstate pointer resets FPU state cleanly.
@@ -697,7 +747,7 @@ fn x86_64_signal_frame_security_sanitization_and_tampering_rejection() {
         null_fp[..UContext::SIZE].copy_from_slice(&uc.to_le_bytes());
         let res = parse_rt_sigframe(&built.handler_regs, built.ucontext_addr, &null_fp)
             .expect("null fpstate restores default user FPU");
-        assert_eq!(res.regs.fp, FpState::default_user());
+        assert_eq!(res.fp, FpState::default_user());
     }
 
     // 7. Split parse handles legacy FXSAVE frame (magic1 == 0) and relocated fpstate buffers.
@@ -711,7 +761,7 @@ fn x86_64_signal_frame_security_sanitization_and_tampering_rejection() {
             Some(&legacy_bytes),
         )
         .expect("legacy FXSAVE frame without xstate magic restores cleanly");
-        assert_eq!(res.regs.fp, legacy_fp);
+        assert_eq!(res.fp, legacy_fp);
     }
 
     // 8. ptrace eflags sanitization allows PTRACE_MUTABLE_MASK (including NT) but never IOPL/VM/VIF/VIP or clearing IF.

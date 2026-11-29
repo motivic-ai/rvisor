@@ -27,6 +27,23 @@ pub enum ArchKind {
     X86_64 = 2,
 }
 
+/// Layout and feature descriptor for an architecture's live FP/SIMD/XSAVE state buffer.
+///
+/// Stored separately from general registers (`Regs`) so variable-sized x86-64
+/// XSAVE areas (e.g. AVX-512) do not bloat `Regs` or ride along by value on
+/// every `Platform::run`. Snapshots record `feature_mask` alongside the saved
+/// FP buffer.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
+#[repr(C)]
+pub struct FpStateLayout {
+    /// Byte size of the FP/SIMD/XSAVE state buffer.
+    pub size: u32,
+    /// Required byte alignment of the buffer (e.g. 16 for arm64 FPSIMD / x86 FXSAVE, 64 for XSAVE).
+    pub align: u32,
+    /// Architecture-defined feature mask covered by the buffer (e.g. XCR0 on x86-64, FPSIMD/SVE flags on arm64).
+    pub feature_mask: u64,
+}
+
 /// Errors returned when constructing or parsing an architecture signal frame.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum SignalFrameError {
@@ -65,8 +82,9 @@ impl std::error::Error for SignalFrameError {}
 
 /// State restored from a guest signal frame during `rt_sigreturn`.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
-pub struct RestoredSignalState<R> {
+pub struct RestoredSignalState<R, F> {
     pub regs: R,
+    pub fp: F,
     pub sigmask: SigSet,
     pub altstack: SignalStack,
 }
@@ -84,12 +102,21 @@ pub trait Arch: Copy + Clone + 'static {
     const SIGRETURN_TRAMPOLINE: &'static [u8];
     /// Size in bytes of the ABI red zone below `sp` skipped before signal frame allocation.
     const RED_ZONE_SIZE: u64;
+    /// Default architectural FP/SIMD state buffer layout.
+    const DEFAULT_FP_LAYOUT: FpStateLayout;
 
+    /// General-purpose registers + thread pointer passed across `Platform::run` (no inline FP state).
     type Regs: Copy + Clone + Default + Eq + core::fmt::Debug + Send + Sync + 'static;
+    /// Base architectural floating-point / SIMD register container stored separately from `Regs`.
     type FpState: Copy + Clone + Default + Eq + core::fmt::Debug + Send + Sync + 'static;
+    /// Architecture-defined guest-observable CPU feature descriptor for vCPU configuration and snapshots.
+    type CpuFeatures: Copy + Clone + Default + Eq + core::fmt::Debug + Send + Sync + 'static;
 
-    /// Build clean initial user-mode register state for execution at `entry` with stack pointer `sp`.
+    /// Build clean initial user-mode general register state for execution at `entry` with stack pointer `sp`.
     fn init_user_regs(entry: u64, sp: u64) -> Self::Regs;
+
+    /// Build clean initial user-mode floating-point / SIMD state.
+    fn init_fp_state() -> Self::FpState;
 
     fn syscall_nr(regs: &Self::Regs) -> u64;
     fn syscall_args(regs: &Self::Regs) -> [u64; 6];
@@ -108,9 +135,6 @@ pub trait Arch: Copy + Clone + 'static {
     fn prepare_syscall_restart(regs: &mut Self::Regs);
     /// Rewind IP by `SYSCALL_INSN_LEN` and redirect execution to `SYS_RESTART_SYSCALL`.
     fn prepare_restart_syscall_block(regs: &mut Self::Regs);
-
-    fn fp_state(regs: &Self::Regs) -> &Self::FpState;
-    fn fp_state_mut(regs: &mut Self::Regs) -> &mut Self::FpState;
 }
 
 /// Active guest architecture matching the compilation target (`x86_64` on x86-64
@@ -129,8 +153,11 @@ pub use x86_64::syscall;
 #[cfg(not(target_arch = "x86_64"))]
 pub use arm64::syscall;
 
-/// Active guest register container (general registers, thread pointer, and FP state).
+/// Active guest general register container (general registers and thread pointer; FP state is stored separately).
 pub type Regs = <ActiveArch as Arch>::Regs;
 
 /// Active guest floating-point / SIMD register container.
 pub type FpState = <ActiveArch as Arch>::FpState;
+
+/// Active guest CPU feature descriptor.
+pub type CpuFeatures = <ActiveArch as Arch>::CpuFeatures;
