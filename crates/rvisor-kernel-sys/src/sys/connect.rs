@@ -9,7 +9,7 @@ use crate::sys::_sock::{
     ARM64_SYS_CONNECT, SO_ERROR, caller_creds, fd_from_arg, is_fd_nonblock, require_net,
     socklen_from_arg, wait_for_fd_readiness,
 };
-use crate::{SyscallArgs, SyscallCtx, SyscallOutcome};
+use crate::{RestartKind, SyscallArgs, SyscallCtx, SyscallOutcome};
 
 pub const SYSCALL_NAME: &str = "connect";
 pub const SYSCALL_NR_ARM64: Option<usize> = Some(ARM64_SYS_CONNECT);
@@ -48,7 +48,14 @@ pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
             if let Err(outcome) =
                 wait_for_fd_readiness(ctx, fd, PollEvents::OUT | PollEvents::ERR | PollEvents::HUP)
             {
-                return outcome;
+                // Per Linux `connect(2)` / `signal(7)`, a signal interrupting a blocking
+                // `connect()` after SYN is sent MUST return `EINTR` rather than restarting
+                // (restarting would re-invoke `connect()` on the `SYN_SENT` socket and fail
+                // with `EALREADY`). The connection continues asynchronously.
+                return match outcome {
+                    SyscallOutcome::Restart(RestartKind::Sys) => Errno::EINTR.into(),
+                    other => other,
+                };
             }
             let mut err_buf = [0u8; 4];
             match net.getsockopt(
