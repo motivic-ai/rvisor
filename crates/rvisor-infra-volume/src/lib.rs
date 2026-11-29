@@ -12,6 +12,7 @@ pub mod clock;
 pub mod error;
 pub mod log;
 pub mod proto;
+pub mod tree;
 
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use error::{QuotaKind, VolumeError};
@@ -25,4 +26,8 @@ pub use proto::{
     VolumeFrameHeader, VolumeGcRoots, VolumeId, VolumeMessage, VolumeRequest,
     VolumeRequestEnvelope, VolumeResponse, WireVolumeError, is_supported_volume_version,
     negotiate_volume_version,
+};
+pub use tree::{
+    CowVolumeTree, TREE_SHARD_FANOUT, TreeInode, VOLUME_TREE_PAYLOAD_VERSION, VolumeTreeSnapshot,
+    shard_for_inode, walk_reachable_blobs,
 };
