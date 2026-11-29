@@ -1016,6 +1016,7 @@ name = "rvisor-infra-data"
 version = "0.1.0"
 dependencies = [
  "rvisor-blob",
+ "rvisor-infra-log",
  "rvisor-lease",
  "rvisor-protocol",
 ]
