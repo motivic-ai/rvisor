@@ -272,6 +272,15 @@ pub struct World {
 
 impl World {
     pub fn new(uplink: HostUplinkConfig, upstream: Arc<dyn UpstreamResolver>) -> Self {
+        Self::with_switch_idle(uplink, upstream, Some(Duration::from_micros(200)))
+    }
+
+    /// `idle` is how long the switch loop sleeps after a pass that moved nothing; `None` yields.
+    pub fn with_switch_idle(
+        uplink: HostUplinkConfig,
+        upstream: Arc<dyn UpstreamResolver>,
+        idle: Option<Duration>,
+    ) -> Self {
         let transport = Arc::new(UdpTunnelTransport::bind("127.0.0.1:0".parse().unwrap()).unwrap());
         let switch = Arc::new(
             Switch::new(
@@ -291,7 +300,10 @@ impl World {
         let switch_loop = thread::spawn(move || {
             while !stop_bg.load(Ordering::Acquire) {
                 if sw.poll_once() == 0 {
-                    thread::sleep(Duration::from_micros(200));
+                    match idle {
+                        Some(d) => thread::sleep(d),
+                        None => thread::yield_now(),
+                    }
                 }
             }
         });
@@ -306,6 +318,11 @@ impl World {
 
     /// Register a sandbox that owns ports 1024..1088 of [`PUBLIC_IP`].
     pub fn sandbox(&self, policy: EgressPolicy) -> Sandbox {
+        self.sandbox_with_ports(policy, 64)
+    }
+
+    /// Register a sandbox that owns `port_len` ports of [`PUBLIC_IP`] from 1024.
+    pub fn sandbox_with_ports(&self, policy: EgressPolicy, port_len: u16) -> Sandbox {
         let job_id = JobId::new(1, self.next_sequence.fetch_add(1, Ordering::Relaxed));
         let (port, warden_nic) = SharedMemNicPort::pair().unwrap();
         self.switch
@@ -319,7 +336,7 @@ impl World {
                     region_id: REGION,
                     public_ipv4: PUBLIC_IP,
                     port_base: 1024,
-                    port_len: 64,
+                    port_len,
                 }],
                 dedicated_ingress_ips: vec![],
                 egress_policy: policy,
@@ -332,7 +349,7 @@ impl World {
         let identity =
             SandboxNetworkIdentity::new_default(NetJobId::new(job_id.shard, job_id.sequence));
         let stack = Arc::new(NetStack::new(identity, 4, TcpConfig::default()));
-        stack.add_egress_block(EgressPortBlock::new(REGION, PUBLIC_IP, 1024, 64));
+        stack.add_egress_block(EgressPortBlock::new(REGION, PUBLIC_IP, 1024, port_len));
         let driver = Arc::new(StackDriver {
             stack: Arc::clone(&stack),
             epoch: Instant::now(),

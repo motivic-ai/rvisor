@@ -85,6 +85,8 @@ pub struct HostUplinkStats {
     pub unsupported_frames: u64,
     /// Sandboxes the gateway holds a stack for.
     pub sandboxes: u64,
+    /// Flushes that found a sandbox's NIC full and left frames in its gateway stack.
+    pub nic_full: u64,
     /// Times the gateway thread woke from its wait.
     pub loop_passes: u64,
     /// CPU time of the gateway thread, where the host reports it.
@@ -105,6 +107,7 @@ struct Counters {
     inbox_drops: AtomicU64,
     unsupported_frames: AtomicU64,
     sandboxes: AtomicU64,
+    nic_full: AtomicU64,
     loop_passes: AtomicU64,
     thread_id: AtomicU64,
 }
@@ -183,6 +186,7 @@ impl HostSocketUplink {
             inbox_drops: get(&c.inbox_drops),
             unsupported_frames: get(&c.unsupported_frames),
             sandboxes: get(&c.sandboxes),
+            nic_full: get(&c.nic_full),
             loop_passes: get(&c.loop_passes),
             cpu_ns: thread_cpu_ns(get(&c.thread_id)),
         }

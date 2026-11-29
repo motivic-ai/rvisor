@@ -29,3 +29,7 @@ harness = false
 [[bench]]
 name = "tunnel_mac_bench"
 harness = false
+
+[[bench]]
+name = "egress_uplink_3col"
+harness = false

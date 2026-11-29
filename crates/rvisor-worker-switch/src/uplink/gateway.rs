@@ -840,6 +840,7 @@ impl Gateway {
             if sink.nic_full {
                 // The stack keeps what the NIC did not take; offer it again shortly.
                 nic_full = true;
+                self.count(|c| &c.nic_full);
                 self.touch(job);
             }
             if !actions.is_empty() {
