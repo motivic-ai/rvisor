@@ -9,7 +9,7 @@
 
 use std::collections::BTreeSet;
 use std::fs;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -45,11 +45,21 @@ impl Drop for TempDir {
     }
 }
 
+/// Stack children lead their own process groups, so only `rvisor`'s own Drop reaps them:
+/// SIGTERM the exact PID first and SIGKILL only after a bounded wait.
 struct ChildGuard(Option<Child>);
 
 impl Drop for ChildGuard {
     fn drop(&mut self) {
         if let Some(mut child) = self.0.take() {
+            let _ = Command::new("kill")
+                .args(["-TERM", &child.id().to_string()])
+                .stderr(Stdio::null())
+                .status();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < deadline && matches!(child.try_wait(), Ok(None)) {
+                thread::sleep(Duration::from_millis(20));
+            }
             let _ = child.kill();
             let _ = child.wait();
         }
@@ -123,7 +133,7 @@ fn local_smoke_real_worker_boots_guest_and_sigterm_exits_zero() {
     let Some(bin_dir) = real_bin_dir() else {
         return;
     };
-    let out = Command::new(env!("CARGO_BIN_EXE_rvisor"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_rvisor"))
         .args([
             "--json", "local", "smoke", "--mode", "real", "--worker", "real",
         ])
@@ -131,14 +141,39 @@ fn local_smoke_real_worker_boots_guest_and_sigterm_exits_zero() {
         .arg(&bin_dir)
         .args(["--startup-timeout-ms", "20000"])
         .stdin(Stdio::null())
-        .output()
-        .expect("run rvisor local smoke");
-    let stdout = String::from_utf8_lossy(&out.stdout);
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn rvisor local smoke");
+    let read = |pipe: Option<Box<dyn Read + Send>>| {
+        thread::spawn(move || {
+            let mut text = String::new();
+            if let Some(mut p) = pipe {
+                let _ = p.read_to_string(&mut text);
+            }
+            text
+        })
+    };
+    let out_reader = read(child.stdout.take().map(|p| Box::new(p) as _));
+    let err_reader = read(child.stderr.take().map(|p| Box::new(p) as _));
+    let mut guard = ChildGuard(Some(child));
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let status = loop {
+        if let Some(st) = guard.0.as_mut().unwrap().try_wait().expect("try_wait") {
+            guard.0 = None;
+            break st;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "rvisor local smoke ran past 120 s"
+        );
+        thread::sleep(Duration::from_millis(20));
+    };
+    let stdout = out_reader.join().unwrap();
     assert!(
-        out.status.success(),
-        "smoke failed ({}): {stdout}\n{}",
-        out.status,
-        String::from_utf8_lossy(&out.stderr)
+        status.success(),
+        "smoke failed ({status}): {stdout}\n{}",
+        err_reader.join().unwrap()
     );
     let report = parse_json(stdout.trim()).expect("smoke JSON");
     let obj = report.as_object().expect("smoke JSON object");
@@ -158,9 +193,10 @@ fn local_smoke_real_worker_boots_guest_and_sigterm_exits_zero() {
         .as_u64()
         .expect("terminate_to_exit_us");
     println!(
-        "[real-worker smoke] create_to_ready_ms={:.2} terminate_to_exit_ms={:.2}",
+        "[real-worker smoke] create_to_ready_ms={:.2} terminate_to_exit_ms={:.2} sigterm_retried={}",
         ready_us as f64 / 1000.0,
-        exit_us as f64 / 1000.0
+        exit_us as f64 / 1000.0,
+        field("sigterm_retried").as_bool().expect("sigterm_retried")
     );
 }
 

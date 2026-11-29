@@ -1800,6 +1800,9 @@ fn cmd_local_smoke(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliE
         if let Some(ref guest) = report.guest {
             println!("guest: {guest}");
         }
+        if report.sigterm_retried {
+            println!("sigterm_retried: yes (first guest exited 143 before its SIGTERM handler)");
+        }
         if let (Some(ready), Some(exit)) = (report.create_to_ready_us, report.terminate_to_exit_us)
         {
             println!(

@@ -1351,6 +1351,7 @@ pub struct SmokeReport {
     pub guest: Option<String>,
     pub create_to_ready_us: Option<u64>,
     pub terminate_to_exit_us: Option<u64>,
+    pub sigterm_retried: bool,
     pub elapsed_ms: u64,
 }
 
@@ -1390,13 +1391,21 @@ impl SmokeReport {
         if let Some(us) = self.terminate_to_exit_us {
             obj.insert("terminate_to_exit_us".into(), JsonValue::from(us));
         }
+        obj.insert(
+            "sigterm_retried".into(),
+            JsonValue::Bool(self.sigterm_retried),
+        );
         obj.insert("elapsed_ms".into(), JsonValue::from(self.elapsed_ms));
         JsonValue::Object(obj)
     }
 }
 
 /// Warden `Ready` precedes the guest's own `rt_sigaction(SIGTERM)`, so wait before terminating.
+/// Issue #338 tracks a guest-driven ready signal to replace both settles.
 pub const GUEST_SIGTERM_SETTLE: Duration = Duration::from_millis(250);
+pub const GUEST_SIGTERM_RETRY_SETTLE: Duration = Duration::from_secs(1);
+/// `128 + SIGTERM`: the guest died by the default action before installing its handler.
+pub const SIGTERM_DEFAULT_EXIT: i32 = 143;
 
 /// Run an end-to-end smoke suite against a fresh ephemeral local stack and cleanly tear it down.
 pub fn run_local_smoke(opts: &LocalUpOptions) -> Result<SmokeReport, String> {
@@ -1538,25 +1547,42 @@ pub fn run_local_smoke(opts: &LocalUpOptions) -> Result<SmokeReport, String> {
     };
 
     // 5. Terminate + verify exact-once exit (exit_code=0, exit_count=1).
-    if stack.guest().is_some() {
-        thread::sleep(GUEST_SIGTERM_SETTLE);
+    let sigterm = |job_id, settle| -> Result<_, String> {
+        if stack.guest().is_some() {
+            thread::sleep(settle);
+        }
+        let term_start = Instant::now();
+        let term = client
+            .terminate_sandbox(job_id, Some(5000))
+            .map_err(|e| format!("terminate failed: {e}"))?;
+        let exited = client
+            .wait_for_exit(
+                job_id,
+                WaitOptions::new()
+                    .with_poll_interval(Duration::from_millis(5))
+                    .with_timeout(Duration::from_secs(10)),
+            )
+            .map_err(|e| format!("wait_for_exit failed: {e}"))?;
+        let exit = exited
+            .exit
+            .ok_or_else(|| "sandbox reported exited without exit record".to_owned())?;
+        Ok((term, exit, term_start.elapsed()))
+    };
+    let mut job_id = created.job_id;
+    let (mut term, mut exit, mut terminate_to_exit) = sigterm(job_id, GUEST_SIGTERM_SETTLE)?;
+    let sigterm_retried = stack.guest().is_some() && exit.exit_code == SIGTERM_DEFAULT_EXIT;
+    if sigterm_retried {
+        eprintln!(
+            "[rvisor local smoke] guest {} exited {SIGTERM_DEFAULT_EXIT}: SIGTERM beat its handler; retrying once with a fresh guest",
+            created.id_string()
+        );
+        let retry_req = create_req.clone().with_request_id(generate_request_id());
+        job_id = client
+            .create_sandbox(&retry_req)
+            .map_err(|e| format!("retry create failed: {e}"))?
+            .job_id;
+        (term, exit, terminate_to_exit) = sigterm(job_id, GUEST_SIGTERM_RETRY_SETTLE)?;
     }
-    let term_start = Instant::now();
-    let term = client
-        .terminate_sandbox(created.job_id, Some(5000))
-        .map_err(|e| format!("terminate failed: {e}"))?;
-    let exited = client
-        .wait_for_exit(
-            created.job_id,
-            WaitOptions::new()
-                .with_poll_interval(Duration::from_millis(5))
-                .with_timeout(Duration::from_secs(10)),
-        )
-        .map_err(|e| format!("wait_for_exit failed: {e}"))?;
-    let terminate_to_exit = term_start.elapsed();
-    let exit = exited
-        .exit
-        .ok_or_else(|| "sandbox reported exited without exit record".to_owned())?;
     if exit.exit_code != 0 || exit.exit_count != 1 {
         return Err(format!(
             "expected exit_code=0 and exit_count=1, got exit_code={} exit_count={}",
@@ -1566,7 +1592,7 @@ pub fn run_local_smoke(opts: &LocalUpOptions) -> Result<SmokeReport, String> {
 
     // Second terminate should report already_exited and preserve exit_count=1.
     let term2 = client
-        .terminate_sandbox(created.job_id, None)
+        .terminate_sandbox(job_id, None)
         .map_err(|e| format!("second terminate failed: {e}"))?;
     if term2.status != TerminateOutcome::AlreadyExited {
         return Err(format!(
@@ -1579,7 +1605,7 @@ pub fn run_local_smoke(opts: &LocalUpOptions) -> Result<SmokeReport, String> {
         backend: stack.backend(),
         strict_g1: stack.strict_g1(),
         api_url: stack.api_url().to_owned(),
-        job_id: created.id_string(),
+        job_id: rvisor_sdk::format_job_id(job_id),
         idempotent_retry_matched: true,
         workers_count: workers.len(),
         terminate_status: term.status.as_str().to_owned(),
@@ -1589,6 +1615,7 @@ pub fn run_local_smoke(opts: &LocalUpOptions) -> Result<SmokeReport, String> {
         guest: stack.guest().map(|g| g.name.clone()),
         create_to_ready_us: stack.guest().map(|_| create_to_ready.as_micros() as u64),
         terminate_to_exit_us: stack.guest().map(|_| terminate_to_exit.as_micros() as u64),
+        sigterm_retried,
         elapsed_ms: start.elapsed().as_millis() as u64,
     })
 }

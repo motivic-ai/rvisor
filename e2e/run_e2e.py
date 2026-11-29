@@ -133,7 +133,11 @@ def _run_case(
 
 
 # Warden `Ready` precedes the guest's own `rt_sigaction(SIGTERM)`; terminate after this settle.
+# Issue #338 tracks a guest-driven ready signal to replace both settles.
 _GUEST_SIGTERM_SETTLE_S = 0.25
+_GUEST_SIGTERM_RETRY_SETTLE_S = 1.0
+# `128 + SIGTERM`: the guest died by the default action before installing its handler.
+_SIGTERM_DEFAULT_EXIT = 143
 
 
 def run_g1_tier(*, strict: bool, guest: rvisor.Image | None = None) -> list[CaseResult]:
@@ -144,6 +148,27 @@ def run_g1_tier(*, strict: bool, guest: rvisor.Image | None = None) -> list[Case
     def settle() -> None:
         if guest is not None:
             time.sleep(_GUEST_SIGTERM_SETTLE_S)
+
+    def sigterm_exit(sb: rvisor.Sandbox, *, grace_ms: int | None = None) -> tuple[Any, ...]:
+        """Settle, terminate and wait; once, retry on a fresh guest if SIGTERM beat its handler."""
+        settle()
+        t0 = time.perf_counter()
+        term = sb.terminate(grace_ms=grace_ms)
+        final = sb.wait(timeout=10.0, poll_interval=0.005)
+        ms = (time.perf_counter() - t0) * 1000.0
+        if guest is None or final.exit is None or final.exit.exit_code != _SIGTERM_DEFAULT_EXIT:
+            return sb, term, final, ms, False
+        print(
+            f"[e2e] guest {sb.id} exited {_SIGTERM_DEFAULT_EXIT} (SIGTERM beat its handler); "
+            "retrying once with a fresh guest",
+            file=sys.stderr,
+        )
+        sb = rvisor.Sandbox.create(image=guest, wait_ready=True)
+        time.sleep(_GUEST_SIGTERM_RETRY_SETTLE_S)
+        t0 = time.perf_counter()
+        term = sb.terminate(grace_ms=grace_ms)
+        final = sb.wait(timeout=10.0, poll_interval=0.005)
+        return sb, term, final, (time.perf_counter() - t0) * 1000.0, True
 
     def case_health_and_workers() -> str:
         health = rvisor.health()
@@ -181,10 +206,8 @@ def run_g1_tier(*, strict: bool, guest: rvisor.Image | None = None) -> list[Case
             if sb1.id not in listed_ids:
                 raise AssertionError(f"{sb1.id} missing from GET /v1/sandboxes")
 
-            settle()
-            term1 = sb1.terminate(grace_ms=5000)
             terminated = True
-            final = sb1.wait(timeout=10.0)
+            sb1, term1, final, _, retried = sigterm_exit(sb1, grace_ms=5000)
             if final.exit is None:
                 raise AssertionError(f"sandbox {sb1.id} exited without exit record")
             if final.exit.exit_code != 0:
@@ -196,7 +219,10 @@ def run_g1_tier(*, strict: bool, guest: rvisor.Image | None = None) -> list[Case
             if term2.status != rvisor.TerminateOutcome.ALREADY_EXITED:
                 raise AssertionError(f"second terminate expected already_exited, got {term2.status}")
 
-            return f"job_id={sb1.id}, terminate={term1.status.value}, exit_code=0, exit_count=1"
+            return (
+                f"job_id={sb1.id}, terminate={term1.status.value}, exit_code=0, exit_count=1"
+                + (", sigterm_retried" if retried else "")
+            )
         finally:
             if not terminated:
                 try:
@@ -259,13 +285,9 @@ def run_g1_tier(*, strict: bool, guest: rvisor.Image | None = None) -> list[Case
         try:
             if sb.status().state != "running":
                 raise AssertionError(f"expected running after wait_ready create, got {sb.state}")
-            settle()
             if sb.status().is_exited:
                 raise AssertionError(f"guest {sb.id} exited before SIGTERM: {sb.info}")
-            t1 = time.perf_counter()
-            sb.terminate()
-            final = sb.wait(timeout=10.0, poll_interval=0.005)
-            terminate_to_exit_ms = (time.perf_counter() - t1) * 1000.0
+            sb, _, final, terminate_to_exit_ms, retried = sigterm_exit(sb)
         except BaseException:
             try:
                 sb.terminate()
@@ -277,6 +299,7 @@ def run_g1_tier(*, strict: bool, guest: rvisor.Image | None = None) -> list[Case
         return (
             f"job_id={sb.id} create_to_ready_ms={create_to_ready_ms:.2f} "
             f"terminate_to_exit_ms={terminate_to_exit_ms:.2f} exit_code=0"
+            + (" sigterm_retried" if retried else "")
         )
 
     cases: list[tuple[str, Callable[[], str | None]]] = [
@@ -695,9 +718,11 @@ class _ManagedLocalStack:
                     try:
                         proc.wait(timeout=3.0)
                     except subprocess.TimeoutExpired:
+                        # SIGTERM the exact PID so `rvisor`'s Drop reaps its stack children;
+                        # they lead their own process groups, so the SIGKILL fallback cannot.
                         proc.terminate()
                         try:
-                            proc.wait(timeout=3.0)
+                            proc.wait(timeout=10.0)
                         except subprocess.TimeoutExpired:
                             if os.name == "posix":
                                 try:
