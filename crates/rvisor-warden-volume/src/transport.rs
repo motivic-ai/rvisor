@@ -151,6 +151,11 @@ impl Drop for RxBusyGuard<'_> {
     }
 }
 
+struct RxHalf {
+    consumer: RingConsumer,
+    recv_buf: Vec<u8>,
+}
+
 /// Shared-memory ring transport wrapping [`RingEndpoint`] to talk to the worker volume relay.
 ///
 /// Supports concurrent multi-threaded RPC callers via `correlation_id` demultiplexing,
@@ -158,7 +163,7 @@ impl Drop for RxBusyGuard<'_> {
 /// hot-swap on relay restart (`replace_endpoint`).
 pub struct RingVolumeTransport {
     tx: Mutex<RingProducer>,
-    rx: Mutex<RingConsumer>,
+    rx: Mutex<RxHalf>,
     _fd_sock: Mutex<OwnedFd>,
     demux: Mutex<DemuxState>,
     cv: Condvar,
@@ -178,7 +183,10 @@ impl RingVolumeTransport {
         let (tx, rx, fd_sock) = endpoint.split();
         Self {
             tx: Mutex::new(tx),
-            rx: Mutex::new(rx),
+            rx: Mutex::new(RxHalf {
+                consumer: rx,
+                recv_buf: Vec::with_capacity(4096),
+            }),
             _fd_sock: Mutex::new(fd_sock),
             demux: Mutex::new(DemuxState::new()),
             cv: Condvar::new(),
@@ -199,7 +207,6 @@ impl RingVolumeTransport {
         self.push_frame(&frame)?;
 
         let deadline = self.timeout.map(|d| Instant::now() + d);
-        let mut recv_buf = Vec::new();
         loop {
             let mut st = self.demux.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(ver) = st.hello_acks.remove(&corr_id) {
@@ -221,7 +228,7 @@ impl RingVolumeTransport {
                     demux: &self.demux,
                     cv: &self.cv,
                 };
-                self.pump_one_frame(&mut recv_buf, deadline)?;
+                self.pump_one_frame(deadline)?;
                 continue;
             }
             let remaining = remaining_until(deadline)?;
@@ -255,8 +262,9 @@ impl RingVolumeTransport {
         }
         {
             let mut rx = self.rx.lock().unwrap_or_else(|e| e.into_inner());
-            rx.close();
-            *rx = new_rx;
+            rx.consumer.close();
+            rx.consumer = new_rx;
+            rx.recv_buf.clear();
         }
         {
             let mut fd = self._fd_sock.lock().unwrap_or_else(|e| e.into_inner());
@@ -276,7 +284,7 @@ impl RingVolumeTransport {
             tx.close();
         }
         if let Ok(rx) = self.rx.lock() {
-            rx.close();
+            rx.consumer.close();
         }
         let mut st = self.demux.lock().unwrap_or_else(|e| e.into_inner());
         if st.closed_err.is_none() {
@@ -295,19 +303,18 @@ impl RingVolumeTransport {
 
     /// Read and dispatch one incoming frame from the response ring.
     /// Caller MUST hold `rx_busy == true` (via `RxBusyGuard`).
-    fn pump_one_frame(
-        &self,
-        recv_buf: &mut Vec<u8>,
-        deadline: Option<Instant>,
-    ) -> Result<(), VolumeClientError> {
+    fn pump_one_frame(&self, deadline: Option<Instant>) -> Result<(), VolumeClientError> {
         let remaining = remaining_until(deadline)?;
-        let pop_res = {
+        let decoded = {
             let mut rx = self.rx.lock().unwrap_or_else(|e| e.into_inner());
-            rx.pop_blocking(recv_buf, remaining)
+            let RxHalf { consumer, recv_buf } = &mut *rx;
+            match consumer.pop_blocking(recv_buf, remaining) {
+                Ok(_) => Ok(VolumeMessage::decode_frame(recv_buf)?),
+                Err(e) => Err(e),
+            }
         };
-        match pop_res {
-            Ok(_) => {
-                let (header, msg) = VolumeMessage::decode_frame(recv_buf)?;
+        match decoded {
+            Ok((header, msg)) => {
                 self.dispatch_incoming(header, msg);
                 Ok(())
             }
@@ -358,15 +365,17 @@ impl RingVolumeTransport {
             demux: &self.demux,
             cv: &self.cv,
         };
-        let mut buf = Vec::new();
         loop {
-            let pop_res = {
+            let decoded = {
                 let mut rx = self.rx.lock().unwrap_or_else(|e| e.into_inner());
-                rx.try_pop(&mut buf)
+                let RxHalf { consumer, recv_buf } = &mut *rx;
+                match consumer.try_pop(recv_buf) {
+                    Ok(_) => Ok(VolumeMessage::decode_frame(recv_buf)?),
+                    Err(e) => Err(e),
+                }
             };
-            match pop_res {
-                Ok(_) => {
-                    let (header, msg) = VolumeMessage::decode_frame(&buf)?;
+            match decoded {
+                Ok((header, msg)) => {
                     self.dispatch_incoming(header, msg);
                 }
                 Err(RingError::Empty) => return Ok(()),
@@ -398,7 +407,6 @@ impl VolumeTransport for RingVolumeTransport {
         self.push_frame(&frame)?;
 
         let deadline = self.timeout.map(|d| Instant::now() + d);
-        let mut recv_buf = Vec::new();
         loop {
             let mut st = self.demux.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(res) = st.responses.remove(&corr_id) {
@@ -419,7 +427,7 @@ impl VolumeTransport for RingVolumeTransport {
                     demux: &self.demux,
                     cv: &self.cv,
                 };
-                self.pump_one_frame(&mut recv_buf, deadline)?;
+                self.pump_one_frame(deadline)?;
                 continue;
             }
             let remaining = remaining_until(deadline)?;

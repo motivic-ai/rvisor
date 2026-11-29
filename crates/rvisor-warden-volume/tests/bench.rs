@@ -437,8 +437,15 @@ impl BenchService {
     }
 }
 
-fn spawn_ring_relay(srv: Arc<BenchService>) -> (Arc<RingVolumeTransport>, thread::JoinHandle<()>) {
-    let cfg = RingPairConfig::symmetric(RingConfig::new(512 * 1024, 128 * 1024).unwrap());
+fn spawn_ring_relay_with_spin(
+    srv: Arc<BenchService>,
+    spin_iters: u32,
+) -> (Arc<RingVolumeTransport>, thread::JoinHandle<()>) {
+    let cfg = RingPairConfig::symmetric(
+        RingConfig::new(512 * 1024, 128 * 1024)
+            .unwrap()
+            .with_spin_iters(spin_iters),
+    );
     let (client_ep, peer_ep) = RingPair::create(cfg).unwrap();
     let transport = Arc::new(RingVolumeTransport::with_timeout(
         client_ep,
@@ -450,6 +457,10 @@ fn spawn_ring_relay(srv: Arc<BenchService>) -> (Arc<RingVolumeTransport>, thread
     });
     assert_eq!(transport.handshake().unwrap(), 1);
     (transport, handle)
+}
+
+fn spawn_ring_relay(srv: Arc<BenchService>) -> (Arc<RingVolumeTransport>, thread::JoinHandle<()>) {
+    spawn_ring_relay_with_spin(srv, 4096)
 }
 
 #[test]
@@ -641,44 +652,45 @@ fn bench_dir_lease_1000_creates_batched_vs_unbatched() {
 fn bench_ring_volume_rpc_rtt() {
     let iters: usize = if cfg!(debug_assertions) { 200 } else { 20_000 };
 
-    let srv = BenchService::new();
-    let (transport, relay) = spawn_ring_relay(Arc::clone(&srv));
-    let blobs = Arc::new(BenchBlobs::default());
-
-    let mount = SharedVolumeMount::mount(
-        MountConfig::new(3 as VolumeId, JobId::new(0, 3), PlacementEpoch(1)),
-        Arc::clone(&transport),
-        Arc::clone(&blobs),
-        Arc::clone(&blobs),
-    )
-    .unwrap();
-    let f = mount.create(ROOT_INODE, "probe.txt", 0o644, 0, 0).unwrap();
-
-    // Warmup
-    for _ in 0..50 {
-        let _ = mount.getattr(f.inode).unwrap();
-    }
-
-    let mut samples = Vec::with_capacity(iters);
-    let total_t0 = Instant::now();
-    for _ in 0..iters {
-        let t = Instant::now();
-        let _ = mount.getattr(f.inode).unwrap();
-        samples.push(t.elapsed().as_nanos() as u64);
-    }
-    let total_elapsed = total_t0.elapsed();
-    samples.sort_unstable();
-    let mean = samples.iter().sum::<u64>() as f64 / samples.len() as f64;
-    let p50 = samples[samples.len() / 2];
-    let p95 = samples[(samples.len() * 95) / 100];
-    let p99 = samples[(samples.len() * 99) / 100];
-
     println!("\n=== rvisor-warden-volume RingVolumeTransport Getattr RTT (n={iters}) ===");
-    println!(
-        "  RingVolumeTransport (RVVM) | mean={mean:7.1} ns | p50={p50:6} ns | p95={p95:6} ns | p99={p99:6} ns | {:9.0} rpcs/s",
-        iters as f64 / total_elapsed.as_secs_f64()
-    );
+    for spin_iters in [1024u32, 4096u32, 8192u32] {
+        let srv = BenchService::new();
+        let (transport, relay) = spawn_ring_relay_with_spin(Arc::clone(&srv), spin_iters);
+        let blobs = Arc::new(BenchBlobs::default());
 
-    transport.close();
-    relay.join().unwrap();
+        let mount = SharedVolumeMount::mount(
+            MountConfig::new(3 as VolumeId, JobId::new(0, 3), PlacementEpoch(1)),
+            Arc::clone(&transport),
+            Arc::clone(&blobs),
+            Arc::clone(&blobs),
+        )
+        .unwrap();
+        let f = mount.create(ROOT_INODE, "probe.txt", 0o644, 0, 0).unwrap();
+
+        for _ in 0..50 {
+            let _ = mount.getattr(f.inode).unwrap();
+        }
+
+        let mut samples = Vec::with_capacity(iters);
+        let total_t0 = Instant::now();
+        for _ in 0..iters {
+            let t = Instant::now();
+            let _ = mount.getattr(f.inode).unwrap();
+            samples.push(t.elapsed().as_nanos() as u64);
+        }
+        let total_elapsed = total_t0.elapsed();
+        samples.sort_unstable();
+        let mean = samples.iter().sum::<u64>() as f64 / samples.len() as f64;
+        let p50 = samples[samples.len() / 2];
+        let p95 = samples[(samples.len() * 95) / 100];
+        let p99 = samples[(samples.len() * 99) / 100];
+
+        println!(
+            "  RingVolumeTransport (spin={spin_iters:4}) | mean={mean:7.1} ns | p50={p50:6} ns | p95={p95:6} ns | p99={p99:6} ns | {:9.0} rpcs/s",
+            iters as f64 / total_elapsed.as_secs_f64()
+        );
+
+        transport.close();
+        relay.join().unwrap();
+    }
 }
