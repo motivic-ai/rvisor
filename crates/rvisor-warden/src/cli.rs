@@ -4,12 +4,16 @@
 //! 1. Control-socket supervision mode (worker / Gate G1 contract):
 //!    `rvisor-warden --control-socket <path> --blob-dir <dir> --exit-journal <path>`
 //! 2. Direct local execution mode (Issue #6 conformance/benchmark contract):
-//!    `rvisor-warden --run <elf-path> [-- <guest-args...>]`
+//!    `rvisor-warden [--rootfs <dir>] --run <elf-path> [-- <guest-args...>]`
+//!
+//! Both modes accept `--platform=auto|systrap|kvm|ptrace` (overrides `RVISOR_PLATFORM`).
 
 use std::ffi::OsString;
 use std::path::PathBuf;
 
 use rvisor_protocol::{MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION, RECORD_VERSION};
+
+use crate::runtime::PlatformBackend;
 
 /// Arguments for control-socket supervision mode.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -17,12 +21,18 @@ pub struct ControlSocketArgs {
     pub control_socket: PathBuf,
     pub blob_dir: PathBuf,
     pub exit_journal: PathBuf,
+    /// `--platform`; [`PlatformBackend::Auto`] when absent (falls back to `RVISOR_PLATFORM`).
+    pub platform: PlatformBackend,
 }
 
 /// Arguments for direct standalone ELF execution (`--run`).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DirectRunArgs {
+    /// Host path of the ELF, or its guest path inside `rootfs` when that is set.
     pub elf_path: PathBuf,
+    /// `--rootfs <dir>`: host directory copied into the sandbox's in-memory root.
+    pub rootfs: Option<PathBuf>,
+    pub platform: PlatformBackend,
     /// Optional local blob directory for `--snapshot-roundtrip <dir>`: launches the guest,
     /// waits for a `ready` line on stdout, captures a live full snapshot, tears down the
     /// original, lazily restores from the snapshot, and prints timing metrics.
@@ -57,6 +67,8 @@ where
     let mut blob_dir: Option<PathBuf> = None;
     let mut exit_journal: Option<PathBuf> = None;
     let mut run_elf: Option<PathBuf> = None;
+    let mut rootfs: Option<PathBuf> = None;
+    let mut platform: Option<PathBuf> = None;
     let mut snapshot_roundtrip_dir: Option<PathBuf> = None;
     let mut guest_args: Vec<OsString> = Vec::new();
     let mut saw_double_dash = false;
@@ -93,6 +105,16 @@ where
                     set_once(&mut run_elf, "--run", val)?;
                     continue;
                 }
+                "--rootfs" => {
+                    let val = take_path_value("--rootfs", iter.next())?;
+                    set_once(&mut rootfs, "--rootfs", val)?;
+                    continue;
+                }
+                "--platform" => {
+                    let val = take_path_value("--platform", iter.next())?;
+                    set_once(&mut platform, "--platform", val)?;
+                    continue;
+                }
                 "--snapshot-roundtrip" => {
                     let val = take_path_value("--snapshot-roundtrip", iter.next())?;
                     set_once(&mut snapshot_roundtrip_dir, "--snapshot-roundtrip", val)?;
@@ -110,6 +132,10 @@ where
             set_once(&mut exit_journal, "--exit-journal", val)?;
         } else if let Some(val) = split_flag_equals(&arg, "--run=") {
             set_once(&mut run_elf, "--run", val)?;
+        } else if let Some(val) = split_flag_equals(&arg, "--rootfs=") {
+            set_once(&mut rootfs, "--rootfs", val)?;
+        } else if let Some(val) = split_flag_equals(&arg, "--platform=") {
+            set_once(&mut platform, "--platform", val)?;
         } else if let Some(val) = split_flag_equals(&arg, "--snapshot-roundtrip=") {
             set_once(&mut snapshot_roundtrip_dir, "--snapshot-roundtrip", val)?;
         } else {
@@ -119,6 +145,11 @@ where
 
     let has_control_flags =
         control_socket.is_some() || blob_dir.is_some() || exit_journal.is_some();
+    let platform = match platform {
+        None => PlatformBackend::Auto,
+        Some(name) => PlatformBackend::parse(&name.to_string_lossy())
+            .map_err(|e| format!("`--platform`: {e}"))?,
+    };
 
     if let Some(elf_path) = run_elf {
         if has_control_flags {
@@ -127,11 +158,20 @@ where
                     .into(),
             );
         }
+        if rootfs.is_some() && snapshot_roundtrip_dir.is_some() {
+            return Err("`--rootfs` cannot be combined with `--snapshot-roundtrip`".into());
+        }
         return Ok(WardenCommand::DirectRun(DirectRunArgs {
             elf_path,
+            rootfs,
+            platform,
             snapshot_roundtrip_dir,
             guest_args,
         }));
+    }
+
+    if rootfs.is_some() {
+        return Err("`--rootfs <dir>` is only valid with `--run <elf-path>`".into());
     }
 
     if snapshot_roundtrip_dir.is_some() {
@@ -170,6 +210,7 @@ where
         control_socket: control_socket.expect("checked"),
         blob_dir: blob_dir.expect("checked"),
         exit_journal: exit_journal.expect("checked"),
+        platform,
     }))
 }
 
@@ -216,9 +257,10 @@ fn split_flag_equals(arg: &OsString, prefix: &str) -> Option<PathBuf> {
 /// Human-readable usage message for `--help` and CLI errors.
 pub fn usage_text() -> &'static str {
     "Usage:\n  \
-     rvisor-warden --control-socket <unix-socket-path> --blob-dir <dir> --exit-journal <file-path>\n  \
-     rvisor-warden --run <elf-path> [--snapshot-roundtrip <blob-dir>] [-- <guest-args...>]\n  \
-     rvisor-warden [--wire-version | --version | --help]\n"
+     rvisor-warden [--platform <p>] --control-socket <unix-socket-path> --blob-dir <dir> --exit-journal <file-path>\n  \
+     rvisor-warden [--platform <p>] [--rootfs <dir>] --run <elf-path> [--snapshot-roundtrip <blob-dir>] [-- <guest-args...>]\n  \
+     rvisor-warden [--wire-version | --version | --help]\n\n\
+     <p> is auto|systrap|kvm|ptrace (default: RVISOR_PLATFORM, else auto)\n"
 }
 
 /// Version banner printed for `--version`.
@@ -253,6 +295,7 @@ mod tests {
                 control_socket: PathBuf::from("/tmp/w.sock"),
                 blob_dir: PathBuf::from("/tmp/blobs"),
                 exit_journal: PathBuf::from("/tmp/exit.journal"),
+                platform: PlatformBackend::Auto,
             })
         );
     }
@@ -264,6 +307,8 @@ mod tests {
             bare,
             WardenCommand::DirectRun(DirectRunArgs {
                 elf_path: PathBuf::from("/bin/guest"),
+                rootfs: None,
+                platform: PlatformBackend::Auto,
                 snapshot_roundtrip_dir: None,
                 guest_args: vec![],
             })
@@ -282,6 +327,8 @@ mod tests {
             with_args,
             WardenCommand::DirectRun(DirectRunArgs {
                 elf_path: PathBuf::from("/bin/guest"),
+                rootfs: None,
+                platform: PlatformBackend::Auto,
                 snapshot_roundtrip_dir: Some(PathBuf::from("/tmp/snap-blobs")),
                 guest_args: vec![
                     OsString::from("--gtest_filter=Read.*"),
@@ -326,5 +373,81 @@ mod tests {
         assert!(parse_args(["--run"]).is_err());
         assert!(parse_args(["--run", ""]).is_err());
         assert!(parse_args(["--run", "/bin/a", "--run", "/bin/b"]).is_err());
+        assert!(
+            parse_args([
+                "--rootfs",
+                "/r",
+                "--control-socket",
+                "/a",
+                "--blob-dir",
+                "/b",
+                "--exit-journal",
+                "/c"
+            ])
+            .is_err()
+        );
+        assert!(parse_args(["--run", "/bin/a", "--platform", "bogus"]).is_err());
+        assert!(parse_args(["--run", "/bin/a", "--platform"]).is_err());
+        assert!(parse_args(["--run", "/bin/a", "--platform=ptrace", "--platform=ptrace"]).is_err());
+    }
+
+    #[test]
+    fn parses_platform_and_rootfs_in_both_modes() {
+        let run = |extra: &[&str]| {
+            let mut args = vec!["--run", "/bin/guest"];
+            args.extend_from_slice(extra);
+            match parse_args(args).unwrap() {
+                WardenCommand::DirectRun(a) => a,
+                other => panic!("expected DirectRun, got {other:?}"),
+            }
+        };
+        assert_eq!(
+            run(&["--platform", "ptrace"]).platform,
+            PlatformBackend::Ptrace
+        );
+        assert_eq!(
+            run(&["--platform=auto"]).platform,
+            PlatformBackend::host_default()
+        );
+        let rooted = run(&["--rootfs=/srv/root"]);
+        assert_eq!(rooted.rootfs, Some(PathBuf::from("/srv/root")));
+        assert_eq!(rooted.platform, PlatformBackend::Auto);
+
+        let control = |p: &str| match parse_args([
+            "--control-socket",
+            "/tmp/w.sock",
+            "--blob-dir",
+            "/tmp/b",
+            "--exit-journal",
+            "/tmp/j",
+            p,
+        ])
+        .unwrap()
+        {
+            WardenCommand::ControlSocket(a) => a.platform,
+            other => panic!("expected ControlSocket, got {other:?}"),
+        };
+        assert_eq!(control("--platform=ptrace"), PlatformBackend::Ptrace);
+        assert_eq!(control("--platform=AUTO"), PlatformBackend::host_default());
+
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        {
+            assert_eq!(run(&["--platform=kvm"]).platform, PlatformBackend::Kvm);
+            assert_eq!(
+                run(&["--platform", "systrap"]).platform,
+                PlatformBackend::SeccompTrap
+            );
+            assert_eq!(control("--platform=kvm"), PlatformBackend::Kvm);
+            assert_eq!(control("--platform=systrap"), PlatformBackend::SeccompTrap);
+        }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            assert!(parse_args(["--run", "/bin/guest", "--platform=kvm"]).is_err());
+            assert_eq!(
+                run(&["--platform", "systrap"]).platform,
+                PlatformBackend::SeccompTrap
+            );
+            assert_eq!(control("--platform=systrap"), PlatformBackend::SeccompTrap);
+        }
     }
 }

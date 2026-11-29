@@ -8,6 +8,8 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         build-essential \
         binutils \
+        ca-certificates \
+        curl \
         file \
         musl-tools \
         procps \
