@@ -10,7 +10,7 @@
 //! persistent CoW [`ExtentTreeReader`] root — **parent manifests are NEVER read
 //! on restore**.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
@@ -28,7 +28,7 @@ use rvisor_kernel_task::{ClockOffsets, ClockRebase, DeferredItem, TaskTables};
 use rvisor_protocol::JobId;
 
 use crate::capture::{
-    CleanPageRecord, SnapshotEngine, SnapshotLineage, TableLineage, hash_dir_and_free,
+    LazyBackedRange, SnapshotEngine, SnapshotLineage, TableLineage, hash_dir_and_free,
 };
 use crate::error::SnapshotError;
 use crate::extent_tree::{ExtentBacking, ExtentTreeReader};
@@ -248,14 +248,17 @@ impl WarmPageCache {
             let shared_buf: Arc<[u8]> = Arc::from(raw);
 
             for seg in batch.segments {
-                let rel_off = (seg.blob_offset - batch.blob_offset) as usize;
+                let rel_off = seg.blob_offset.saturating_sub(batch.blob_offset) as usize;
                 let seg_end = rel_off.saturating_add(seg.len as usize).min(raw_len);
                 for p_rel in 0..seg.page_count {
-                    let abs_s = rel_off + (p_rel as usize) * PAGE_SIZE;
-                    let abs_e = (abs_s + PAGE_SIZE).min(seg_end);
+                    let Some(page_idx) = seg.page_start.checked_add(u64::from(p_rel)) else {
+                        break;
+                    };
+                    let abs_s = rel_off.saturating_add((p_rel as usize).saturating_mul(PAGE_SIZE));
+                    let abs_e = abs_s.saturating_add(PAGE_SIZE).min(seg_end);
                     let len = abs_e.saturating_sub(abs_s);
                     inserted.push((
-                        (seg.object_id, seg.page_start + (p_rel as u64)),
+                        (seg.object_id, page_idx),
                         WarmPageSlice {
                             buf: Arc::clone(&shared_buf),
                             offset: abs_s.min(raw_len),
@@ -473,8 +476,11 @@ impl SnapshotExtentBacking {
 
         let entry_end = entry.end_page().ok_or(MmError::BackingIo)?;
         let avail_pages = (entry_end - logical_page).min(u64::from(max_batch)) as u32;
+        let sub_end = logical_page
+            .checked_add(u64::from(avail_pages))
+            .ok_or(MmError::BackingIo)?;
         let sub = entry
-            .slice_pages(logical_page, logical_page + u64::from(avail_pages))
+            .slice_pages(logical_page, sub_end)
             .map_err(|_| MmError::BackingIo)?;
 
         match sub.backing {
@@ -807,7 +813,19 @@ impl SnapshotEngine {
                     fc_by_oid.insert(fc_desc.object_id, fc_handle);
                     restored_files.push((fc_desc.object_id, fc_handle));
                     backings.push(backing);
-                    lineage.lazy_backed_objects.insert(fc_desc.object_id);
+                    if max_file_pages > 0 {
+                        lineage.lazy_backed_objects.insert(fc_desc.object_id);
+                        lineage
+                            .lazy_backed_ranges
+                            .entry(fc_desc.object_id)
+                            .or_default()
+                            .push(LazyBackedRange {
+                                page_start: 0,
+                                page_end: max_file_pages,
+                                file_content: fc_handle,
+                                base_file_page: 0,
+                            });
+                    }
                 }
 
                 // Recreate AddressSpaces with lazy SnapshotExtentBacking VMAs.
@@ -860,11 +878,12 @@ impl SnapshotEngine {
                             profile_recorder.clone(),
                         )
                         .with_max_file_pages(max_vma_pages);
-                        if let Some(fid) = vma.file_object_id
-                            && fc_by_oid.contains_key(&fid)
-                        {
-                            backing_raw = backing_raw
-                                .with_fallback_object(fid, vma.file_offset / PAGE_SIZE_U64);
+                        let file_link = vma
+                            .file_object_id
+                            .filter(|fid| fc_by_oid.contains_key(fid))
+                            .map(|fid| (fid, vma.file_offset / PAGE_SIZE_U64));
+                        if let Some((fid, file_page)) = file_link {
+                            backing_raw = backing_raw.with_fallback_object(fid, file_page);
                         }
                         let backing = Arc::new(backing_raw);
                         let lazy_fc = mm.create_file_content_with_backing(
@@ -882,43 +901,39 @@ impl SnapshotEngine {
                         )?;
                         lazy_backing_files.push(lazy_fc);
                         backings.push(backing);
-                        space_has_lazy = true;
+                        if let Some(link) = file_link {
+                            lineage.lazy_file_links.insert(lazy_fc, link);
+                        }
+                        if max_vma_pages > 0 {
+                            let page_end =
+                                base_page_offset.checked_add(max_vma_pages).ok_or_else(|| {
+                                    SnapshotError::InvalidManifest(
+                                        "restored VMA page range overflow".into(),
+                                    )
+                                })?;
+                            lineage
+                                .lazy_backed_ranges
+                                .entry(space_desc.object_id)
+                                .or_default()
+                                .push(LazyBackedRange {
+                                    page_start: base_page_offset,
+                                    page_end,
+                                    file_content: lazy_fc,
+                                    base_file_page: 0,
+                                });
+                            space_has_lazy = true;
+                        }
                     }
                     if space_has_lazy {
                         lineage.lazy_backed_objects.insert(space_desc.object_id);
                     }
                     restored_spaces.push((space_desc.object_id, as_handle));
                 }
-
-                // Populate lineage clean_pages baseline from the restored tree
-                // so future delta snapshots immediately know base pointers for
-                // false-dirt filtering and clean-page reuse!
-                let mut touched_oids: HashSet<u64> = HashSet::new();
-                for s in &manifest.memory_spaces {
-                    touched_oids.insert(s.object_id);
-                }
-                for f in &manifest.file_contents {
-                    touched_oids.insert(f.object_id);
-                }
-                for entry in tree.collect_all()? {
-                    if !touched_oids.contains(&entry.object_id) {
-                        continue;
-                    }
-                    let obj_map = lineage.clean_pages.entry(entry.object_id).or_default();
-                    for rel in 0..entry.page_count {
-                        let page = entry.page_start + (rel as u64);
-                        if let Ok(sub) = entry.slice_pages(page, page + 1) {
-                            obj_map.insert(
-                                page,
-                                CleanPageRecord {
-                                    extent_id: None,
-                                    extent_page: 0,
-                                    backing: sub.backing,
-                                },
-                            );
-                        }
-                    }
-                }
+                // NOTE: Do NOT walk `tree.collect_all()` into a per-page `HashMap` here!
+                // Startup stays strictly O(VMAs + FileContents + hot BlobProfile); subsequent
+                // delta snapshots resolve base pointers on-demand through `ExtentTreeReader`
+                // ONLY for pages the guest actually faults in, while `lazy_backed_ranges`
+                // tracks exact VMA/FileContent lazy backing identity for unmap invalidation.
             }
 
             extent_tree = Some(tree);
