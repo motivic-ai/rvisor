@@ -281,7 +281,11 @@ fn shell_needs_a_spec_digest_and_refuses_what_the_server_would_ignore() {
         .unwrap();
     assert_eq!(out.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&out.stderr).contains("RVISOR_SPEC_DIGEST"));
-    for args in [&["shell", "--image", "ubuntu"][..], &["shell", "--", "ls"]] {
+    for args in [
+        &["shell", "--image", "ubuntu"][..],
+        &["shell", "--", "ls"],
+        &["shell", "--url", "rvrp://127.0.0.1:9"],
+    ] {
         let out = stack.rvisor(args).stdin(Stdio::null()).output().unwrap();
         assert_eq!(out.status.code(), Some(2), "{args:?}");
     }

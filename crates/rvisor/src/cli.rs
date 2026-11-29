@@ -571,6 +571,12 @@ fn cmd_shell(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> {
     }
 
     let client = global.build_client()?;
+    if rvisor_sdk::is_rpc_url(client.base_url()) {
+        return Err(CliExit::usage(format!(
+            "`rvisor shell` attaches over HTTP: set {} (RVRP alone has no console)",
+            rvisor_sdk::ENV_API_URL
+        )));
+    }
     let exit_client = global.build_exit_client()?;
     let signals = shell::Signals::install().map_err(|e| CliExit::err(e.to_string()))?;
     let info = client.create_sandbox(&req).map_err(CliExit::from_sdk)?;
@@ -1993,6 +1999,7 @@ fn cmd_local_smoke(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliE
         println!("smoke: PASS ({} ms)", report.elapsed_ms);
         println!("backend: {}", report.backend.as_str());
         println!("api_url: {}", report.api_url);
+        println!("rpc_url: {}", report.rpc_url.as_deref().unwrap_or("-"));
         println!("job_id: {}", report.job_id);
         println!(
             "idempotent_retry: {}",
@@ -2088,7 +2095,10 @@ fn print_root_help() {
          USAGE:\n\
          \x20 rvisor [GLOBAL OPTIONS] <COMMAND> [OPTIONS]\n\n\
          GLOBAL OPTIONS:\n\
-         \x20 --url <URL>                  API URL (env: RVISOR_API_URL, fallback RVISOR_GATEWAY_URL, RVISOR_PLATFORM_GATEWAY_URL)\n\
+         \x20 --url <URL>                  API URL (env: RVISOR_API_URL, fallback RVISOR_GATEWAY_URL, RVISOR_PLATFORM_GATEWAY_URL);\n\
+         \x20                              an rvrp:// or rvrps:// URL talks RVRP only\n\
+         \x20                              (env RVISOR_RPC_URL routes create/ls/get/wait/terminate over RVRP;\n\
+         \x20                              RVISOR_RPC_CA_CERT, RVISOR_RPC_SERVER_NAME for rvrps://)\n\
          \x20 --api-key <KEY>              Bearer API key (env: RVISOR_API_KEY)\n\
          \x20 --json                       Emit machine-readable JSON output\n\
          \x20 --request-timeout-ms <MS>    HTTP request timeout in milliseconds\n\
@@ -2237,7 +2247,7 @@ fn print_subcommand_help(cmd: &str) {
              \x20 --worker <real|null>         Worker for real mode: rvisor-worker + rvisor-warden, or rvisor-bench null-worker (default: real)\n\
              \x20 --bind-host <IP>             API bind address (default: 127.0.0.1)\n\
              \x20 --port <0|PORT>              API listen port (default: 0 ephemeral)\n\
-             \x20 --env-file <PATH>            Write RVISOR_API_URL=... atomically to PATH\n\
+             \x20 --env-file <PATH>            Write RVISOR_API_URL=... (and RVISOR_RPC_URL / RVISOR_DATA_URL) atomically to PATH\n\
              \x20 --addr-file <PATH>           Write <host:port> atomically to PATH\n\
              \x20 --state-dir <DIR>            Persistent state directory (default: fresh temp dir)\n\
              \x20 --bin-dir <DIR>              Directory containing real rvisor binaries\n\

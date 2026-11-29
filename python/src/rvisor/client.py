@@ -1,4 +1,5 @@
-"""Low-level HTTP API v1 client for the rvisor control plane."""
+"""Low-level client for the rvisor control plane: `RVRP` v2 for the sandbox lifecycle when an
+RPC URL is configured (`RVISOR_RPC_URL` or an `rvrp://` URL), HTTP/1.1 API v1 for the rest."""
 
 from __future__ import annotations
 
@@ -17,6 +18,7 @@ from .errors import (
     TransportError,
     UnsupportedOperationError,
 )
+from .rpc import ENV_RPC_URL, RpcTransport, is_rpc_url, resolve_rpc_url
 from .transport import HttpTransport, RawHttpResponse
 from .types import (
     AliasBinding,
@@ -59,10 +61,12 @@ ENV_API_URL_KEYS = (
     "RVISOR_PLATFORM_GATEWAY_URL",
 )
 ENV_API_KEY = "RVISOR_API_KEY"
+DEFAULT_TERMINATE_GRACE_MS = 5000
 
 
 def resolve_api_url(url: str | None = None, env: Mapping[str, str] | None = None) -> str:
-    """Resolve the API URL from an explicit argument or canonical environment variables."""
+    """Resolve the API URL from an explicit argument or canonical environment variables
+    (falling back to `RVISOR_RPC_URL` when no HTTP API URL is set)."""
     if url is not None and url.strip():
         return url.strip()
     source = os.environ if env is None else env
@@ -70,8 +74,11 @@ def resolve_api_url(url: str | None = None, env: Mapping[str, str] | None = None
         val = source.get(key, "").strip()
         if val:
             return val
+    rpc = resolve_rpc_url(source)
+    if rpc:
+        return rpc
     raise ConfigurationError(
-        "rvisor API URL is not configured; set RVISOR_API_URL (or pass url=...)"
+        "rvisor API URL is not configured; set RVISOR_API_URL or RVISOR_RPC_URL (or pass url=...)"
     )
 
 
@@ -91,7 +98,11 @@ def generate_request_id() -> str:
 
 
 class Client:
-    """HTTP API v1 client implementing the Issue #4 control-plane contract."""
+    """Control-plane client implementing the Issue #4 contract over HTTP/1.1 and `RVRP` v2.
+
+    An explicit `url` replaces both `RVISOR_API_URL` and `RVISOR_RPC_URL` (an `rvrp://` /
+    `rvrps://` `url` talks RVRP only); pass `rpc_url=` alongside an HTTP `url` to use both.
+    """
 
     def __init__(
         self,
@@ -101,18 +112,38 @@ class Client:
         timeout: float = 30.0,
         pool_size: int = 16,
         keep_alive: bool = True,
+        rpc_url: str | None = None,
+        rpc_ca_cert: str | None = None,
+        rpc_server_name: str | None = None,
     ) -> None:
+        explicit = url is not None and bool(url.strip())
         resolved_url = resolve_api_url(url)
+        if not explicit and rpc_url is None and not is_rpc_url(resolved_url):
+            rpc_url = resolve_rpc_url()
+        if is_rpc_url(resolved_url):
+            http_url, rpc_url = None, resolved_url
+        else:
+            http_url = resolved_url
         resolved_key = resolve_api_key(api_key)
         if resolved_key is not None and any(ch in resolved_key for ch in ("\r", "\n", "\x00")):
             raise ConfigurationError("API key contains illegal control characters")
 
         self._api_key = resolved_key
-        self._transport = HttpTransport(
-            resolved_url,
-            timeout=timeout,
-            pool_size=pool_size,
-            keep_alive=keep_alive,
+        self._transport = (
+            HttpTransport(http_url, timeout=timeout, pool_size=pool_size, keep_alive=keep_alive)
+            if http_url
+            else None
+        )
+        self._rpc = (
+            RpcTransport(
+                rpc_url,
+                api_key=resolved_key,
+                timeout=timeout,
+                ca_cert=rpc_ca_cert,
+                server_name=rpc_server_name,
+            )
+            if rpc_url
+            else None
         )
 
     @classmethod
@@ -133,10 +164,49 @@ class Client:
 
     @property
     def base_url(self) -> str:
-        return self._transport.base_url
+        if self._transport is not None:
+            return self._transport.base_url
+        return self._rpc.url if self._rpc is not None else ""
+
+    @property
+    def rpc_url(self) -> str | None:
+        """The `rvrp://` / `rvrps://` URL serving sandbox lifecycle calls, if any."""
+        return self._rpc.url if self._rpc is not None else None
 
     def close(self) -> None:
-        self._transport.close()
+        if self._transport is not None:
+            self._transport.close()
+        if self._rpc is not None:
+            self._rpc.close()
+
+    def _require_rpc(self) -> RpcTransport:
+        if self._rpc is None:
+            raise ConfigurationError(
+                f"this call needs an RVRP endpoint ({ENV_RPC_URL} or an rvrp:// url)"
+            )
+        return self._rpc
+
+    def ping(self) -> float:
+        """Send an `RVRP` keepalive `PING`; returns the round-trip time in seconds."""
+        return self._require_rpc().ping()
+
+    def stream_exec(
+        self,
+        job_id: str,
+        *,
+        stdin: bytes = b"",
+        chunk_count: int = 0,
+        chunk_bytes: int = 0,
+        delay_ms: int = 0,
+    ) -> list[Any]:
+        """Run one `RVRP` `StreamExec` request and return its `ExecStreamChunk`s."""
+        return self._require_rpc().stream_exec(
+            validate_job_id(job_id),
+            stdin=stdin,
+            chunk_count=chunk_count,
+            chunk_bytes=chunk_bytes,
+            delay_ms=delay_ms,
+        )
 
     def __enter__(self) -> Client:
         return self
@@ -169,6 +239,11 @@ class Client:
         timeout: float | None = None,
         idempotent: bool | None = None,
     ) -> RawHttpResponse:
+        if self._transport is None:
+            raise ConfigurationError(
+                f"{method} {path} needs an HTTP API URL (RVISOR_API_URL); "
+                f"this client only has RVRP endpoint {self.base_url}"
+            )
         body_bytes: bytes | None = None
         if json_body is not None:
             body_bytes = json.dumps(json_body, separators=(",", ":")).encode("utf-8")
@@ -240,7 +315,10 @@ class Client:
         raise ApiError(resp.status, message, code=code, body=raw_text)
 
     def health(self) -> HealthStatus:
-        """Call `GET /healthz`."""
+        """Call `GET /healthz` (an RVRP `PING` when the client has no HTTP endpoint)."""
+        if self._transport is None:
+            self.ping()
+            return HealthStatus(status="ok")
         resp = self._request("GET", "/healthz")
         parsed = self._try_parse_json(resp)
         if isinstance(parsed, dict) and "status" in parsed:
@@ -278,6 +356,27 @@ class Client:
 
         if mode_enum == CreateMode.RESUME and not job_id:
             raise ValueError("job_id is required when mode='resume'")
+
+        # RVRP CreateSandbox has no resume mode, manifest digest, shape class, deadline, or batch tier.
+        if (
+            self._rpc is not None
+            and mode_enum == CreateMode.CREATE
+            and job_id is None
+            and manifest_digest is None
+            and shape_class is None
+            and deadline_unix_ms is None
+            and tier_enum in (JobTier.ON_DEMAND, JobTier.SPOT)
+        ):
+            return self._rpc.create_sandbox(
+                request_id=req_id,
+                spec_digest=validate_digest(spec_digest, "spec_digest") if spec_digest else None,
+                image_digest=validate_digest(image_digest, "image_digest") if image_digest else None,
+                tier=tier_enum,
+                preemption_outcome=po_enum,
+                cpu_millis=cpu_millis,
+                memory_mib=memory_mib,
+                wait_ready=wait_ready,
+            )
 
         payload: dict[str, Any] = {
             "request_id": req_id,
@@ -319,11 +418,15 @@ class Client:
     def get_sandbox(self, job_id: str) -> SandboxInfo:
         """Inspect a sandbox via `GET /v1/sandboxes/<shard>:<sequence>`."""
         jid = validate_job_id(job_id)
+        if self._rpc is not None:
+            return self._rpc.get_sandbox(jid)
         resp = self._request("GET", f"/v1/sandboxes/{jid}")
         return self._parse_sandbox_response(resp)
 
     def list_sandboxes(self) -> list[SandboxInfo]:
         """List sandboxes via `GET /v1/sandboxes`."""
+        if self._rpc is not None:
+            return self._rpc.list_sandboxes()
         resp = self._request("GET", "/v1/sandboxes")
         parsed = self._try_parse_json(resp)
         if parsed is None:
@@ -358,6 +461,9 @@ class Client:
     ) -> TerminateResponse:
         """Terminate a sandbox via `POST /v1/sandboxes/<id>/terminate`."""
         jid = validate_job_id(job_id)
+        if self._rpc is not None:
+            grace = DEFAULT_TERMINATE_GRACE_MS if grace_ms is None else int(grace_ms)
+            return self._rpc.terminate_sandbox(jid, max(0, grace))
         body: dict[str, Any] | None = None
         if grace_ms is not None:
             body = {"grace_ms": int(grace_ms)}
@@ -390,6 +496,11 @@ class Client:
         jid = validate_job_id(job_id)
         off = self._validate_u64(offset, "offset")
         path = f"/v1/sandboxes/{jid}/attach?offset={off}&kill_on_close={int(bool(kill_on_close))}"
+        if self._transport is None:
+            raise ConfigurationError(
+                f"console attach needs an HTTP API URL (RVISOR_API_URL); "
+                f"this client only has RVRP endpoint {self.base_url}"
+            )
         headers = {"Authorization": f"Bearer {self._api_key}"} if self._api_key is not None else None
         result = self._transport.upgrade(path, CONSOLE_PROTOCOL, headers=headers)
         if isinstance(result, RawHttpResponse):

@@ -14,6 +14,7 @@ from typing import Any, Callable, Iterator, Mapping, Sequence, TypeVar
 from .client import Client, generate_request_id, resolve_api_key, resolve_api_url
 from .console import ConsoleSession, SandboxOutput
 from .console import interact as console_interact
+from .rpc import is_rpc_url, resolve_rpc_url
 from .compute import (
     AuthMode,
     BalancingPolicy,
@@ -303,15 +304,17 @@ def _get_default_client(client: Client | None = None, app: App | None = None) ->
     if frame is not None and (app is None or frame.app is app):
         return frame.client
 
-    url = resolve_api_url(app._url if app is not None else None)
+    explicit_url = app._url if app is not None else None
+    url = resolve_api_url(explicit_url)
     key = resolve_api_key(app._api_key if app is not None else None)
-    cache_key = (url, key)
+    rpc_url = None if explicit_url or is_rpc_url(url) else resolve_rpc_url()
+    cache_key = (url, key, rpc_url)
     with _DEFAULT_CLIENT_LOCK:
         if _DEFAULT_CLIENT is not None and _DEFAULT_CLIENT_KEY == cache_key:
             return _DEFAULT_CLIENT
         # Construct the new client BEFORE closing the old one so invalid config
         # never poisons the cached default client.
-        new_client = Client(url=url, api_key=key)
+        new_client = Client(url=url, api_key=key, rpc_url=rpc_url)
         old_client = _DEFAULT_CLIENT
         _DEFAULT_CLIENT = new_client
         _DEFAULT_CLIENT_KEY = cache_key

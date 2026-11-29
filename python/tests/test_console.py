@@ -16,7 +16,7 @@ import unittest
 
 from rvisor import Client, ConsoleExit, ConsoleStart, Sandbox
 from rvisor.console import interact
-from rvisor.errors import ApiError, NotFoundError, TransportError
+from rvisor.errors import ApiError, ConfigurationError, NotFoundError, TransportError
 
 API_KEY = "console-test-key"
 WAIT = 10.0
@@ -177,6 +177,11 @@ class ConsoleTests(unittest.TestCase):
         with self.assertRaises(ApiError) as caught:
             Client(self.stub.url, api_key="wrong").attach_console("0:1")
         self.assertEqual(caught.exception.status, 401)
+
+    def test_attach_needs_the_http_api(self) -> None:
+        with Client("rvrp://127.0.0.1:9", api_key=API_KEY) as rpc_only:
+            with self.assertRaises(ConfigurationError):
+                rpc_only.attach_console("0:1")
 
     def test_a_stream_that_ends_without_an_exit_is_an_error(self) -> None:
         with self.client.attach_console("0:3") as session:
