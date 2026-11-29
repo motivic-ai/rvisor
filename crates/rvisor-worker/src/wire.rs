@@ -300,7 +300,7 @@ mod tests {
     fn worker_frame_roundtrip_eof() {
         let mut buf = Vec::new();
         let msg = WorkerMessage::ExitAck {
-            sandbox_id: rvisor_protocol::SandboxId::new(2, 99),
+            job_id: rvisor_protocol::JobId::new(2, 99),
         };
         write_worker_frame(&mut buf, &msg, 55).unwrap();
         let mut cur = Cursor::new(buf);

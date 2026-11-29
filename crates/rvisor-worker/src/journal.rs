@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rvisor_protocol::{
-    Attempt, ExitRecord, LeaderTerm, PlacementEpoch, RequestId, SandboxId, SandboxLimits, WorkerId,
+    Attempt, ExitRecord, JobId, JobLimits, LeaderTerm, PlacementEpoch, RequestId, WorkerId,
 };
 
 const JOURNAL_MAGIC: [u8; 4] = *b"RVWJ";
@@ -33,12 +33,12 @@ pub struct TombstoneRecord {
 /// Active sandbox metadata recorded in the worker journal for restart re-attach.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ActiveSandboxRecord {
-    pub sandbox_id: SandboxId,
+    pub job_id: JobId,
     pub request_id: RequestId,
     pub attempt: Attempt,
     pub epoch: PlacementEpoch,
     pub worker_id: WorkerId,
-    pub limits: SandboxLimits,
+    pub limits: JobLimits,
     pub deadline_unix_ms: u64,
     pub control_socket_path: PathBuf,
     pub exit_journal_path: PathBuf,
@@ -49,7 +49,7 @@ pub struct ActiveSandboxRecord {
 pub struct JournalData {
     pub highest_leader_term: LeaderTerm,
     pub tombstones: Vec<TombstoneRecord>,
-    pub active_sandboxes: Vec<ActiveSandboxRecord>,
+    pub active_jobs: Vec<ActiveSandboxRecord>,
     pub exit_outbox: Vec<ExitRecord>,
 }
 
@@ -144,11 +144,11 @@ fn encode_journal(data: &JournalData) -> io::Result<Vec<u8>> {
         payload.extend_from_slice(&t.deadline_unix_ms.to_le_bytes());
     }
 
-    let active_len = u32::try_from(data.active_sandboxes.len())
+    let active_len = u32::try_from(data.active_jobs.len())
         .map_err(|_| io::Error::new(ErrorKind::InvalidInput, "too many active sandboxes"))?;
     payload.extend_from_slice(&active_len.to_le_bytes());
-    for s in &data.active_sandboxes {
-        payload.extend_from_slice(&s.sandbox_id.to_le_bytes());
+    for s in &data.active_jobs {
+        payload.extend_from_slice(&s.job_id.to_le_bytes());
         payload.extend_from_slice(&s.request_id);
         payload.extend_from_slice(&s.attempt.0.to_le_bytes());
         payload.extend_from_slice(&s.epoch.0.to_le_bytes());
@@ -235,9 +235,9 @@ fn decode_journal(bytes: &[u8]) -> io::Result<JournalData> {
     }
 
     let active_count = cur.get_u32()? as usize;
-    let mut active_sandboxes = Vec::with_capacity(active_count.min(1024));
+    let mut active_jobs = Vec::with_capacity(active_count.min(1024));
     for _ in 0..active_count {
-        let sandbox_id = SandboxId::from_le_bytes(cur.get_array::<10>()?);
+        let job_id = JobId::from_le_bytes(cur.get_array::<10>()?);
         let request_id = cur.get_array::<16>()?;
         let attempt = Attempt(cur.get_u32()?);
         let epoch = PlacementEpoch(cur.get_u64()?);
@@ -247,13 +247,13 @@ fn decode_journal(bytes: &[u8]) -> io::Result<JournalData> {
         let deadline_unix_ms = cur.get_u64()?;
         let control_socket_path = cur.get_path()?;
         let exit_journal_path = cur.get_path()?;
-        active_sandboxes.push(ActiveSandboxRecord {
-            sandbox_id,
+        active_jobs.push(ActiveSandboxRecord {
+            job_id,
             request_id,
             attempt,
             epoch,
             worker_id,
-            limits: SandboxLimits {
+            limits: JobLimits {
                 cpu_millis,
                 memory_mib,
             },
@@ -282,7 +282,7 @@ fn decode_journal(bytes: &[u8]) -> io::Result<JournalData> {
     Ok(JournalData {
         highest_leader_term,
         tombstones,
-        active_sandboxes,
+        active_jobs,
         exit_outbox,
     })
 }
@@ -402,13 +402,13 @@ mod tests {
                 attempt: Attempt(2),
                 deadline_unix_ms: 9_999_999_999,
             }],
-            active_sandboxes: vec![ActiveSandboxRecord {
-                sandbox_id: SandboxId::new(3, 100),
+            active_jobs: vec![ActiveSandboxRecord {
+                job_id: JobId::new(3, 100),
                 request_id: [0x11; 16],
                 attempt: Attempt(1),
                 epoch: PlacementEpoch(5),
                 worker_id: 9,
-                limits: SandboxLimits {
+                limits: JobLimits {
                     cpu_millis: 1000,
                     memory_mib: 256,
                 },
@@ -418,7 +418,7 @@ mod tests {
             }],
             exit_outbox: vec![ExitRecord {
                 record_version: RECORD_VERSION,
-                sandbox_id: SandboxId::new(1, 7),
+                job_id: JobId::new(1, 7),
                 reason: ExitReason::Exited,
                 worker_id: 9,
                 epoch: PlacementEpoch(1),

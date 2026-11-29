@@ -16,10 +16,10 @@ use std::time::{Duration, Instant};
 
 use rvisor_protocol::{
     AdmitDecision, Attempt, CancelRequest, CancelResponse, CancelStatus, DrainRequest,
-    DrainResponse, ExitRecord, ExitReport, JoinRequest, LeaderTerm, LeaseTerm, PlacementEpoch,
-    ReadyOutcome, RefusalReason, RequestId, SandboxId, SandboxLimits, SpawnAdmitReply, SpawnBatch,
-    SpawnItem, SpawnReadyEvent, SpawnSource, TerminateRequest, TerminateResponse, TerminateStatus,
-    WorkerId, WorkerMessage,
+    DrainResponse, ExitRecord, ExitReport, JobId, JobLimits, JoinRequest, LeaderTerm, LeaseTerm,
+    PlacementEpoch, ReadyOutcome, RefusalReason, RequestId, SpawnAdmitReply, SpawnBatch, SpawnItem,
+    SpawnReadyEvent, SpawnSource, TerminateRequest, TerminateResponse, TerminateStatus, WorkerId,
+    WorkerMessage,
 };
 
 use crate::cli::WorkerConfig;
@@ -54,12 +54,12 @@ pub struct JoinTrace {
 enum RequestOutcome {
     Starting,
     Running {
-        sandbox_id: SandboxId,
+        job_id: JobId,
         epoch: PlacementEpoch,
         control_endpoint: String,
     },
     Failed {
-        sandbox_id: SandboxId,
+        job_id: JobId,
         epoch: PlacementEpoch,
         code: i32,
         message: String,
@@ -87,10 +87,10 @@ struct WorkerState {
     drain_deadline: Option<Instant>,
     highest_leader_term: LeaderTerm,
     tombstones: HashMap<(RequestId, Attempt), u64>,
-    sandboxes: HashMap<SandboxId, ActiveSandboxEntry>,
+    sandboxes: HashMap<JobId, ActiveSandboxEntry>,
     request_index: HashMap<(RequestId, Attempt), RequestOutcome>,
-    exited_sandboxes: HashMap<SandboxId, (PlacementEpoch, ExitRecord)>,
-    exit_outbox: HashMap<SandboxId, ExitRecord>,
+    exited_sandboxes: HashMap<JobId, (PlacementEpoch, ExitRecord)>,
+    exit_outbox: HashMap<JobId, ExitRecord>,
 }
 
 impl WorkerState {
@@ -108,17 +108,17 @@ impl WorkerState {
             .collect();
         tombstones.sort_by_key(|t| (t.request_id, t.attempt.0));
 
-        let mut active_sandboxes: Vec<ActiveSandboxRecord> =
+        let mut active_jobs: Vec<ActiveSandboxRecord> =
             self.sandboxes.values().map(|e| e.record.clone()).collect();
-        active_sandboxes.sort_by_key(|s| s.sandbox_id);
+        active_jobs.sort_by_key(|s| s.job_id);
 
         let mut exit_outbox: Vec<ExitRecord> = self.exit_outbox.values().copied().collect();
-        exit_outbox.sort_by_key(|r| r.sandbox_id);
+        exit_outbox.sort_by_key(|r| r.job_id);
 
         JournalData {
             highest_leader_term: self.highest_leader_term,
             tombstones,
-            active_sandboxes,
+            active_jobs,
             exit_outbox,
         }
     }
@@ -152,7 +152,7 @@ impl WorkerState {
         u64::try_from(rem.as_millis()).unwrap_or(u64::MAX)
     }
 
-    fn can_fit(&self, limits: SandboxLimits) -> bool {
+    fn can_fit(&self, limits: JobLimits) -> bool {
         let Some(next_cpu) = self.used_cpu_millis.checked_add(limits.cpu_millis) else {
             return false;
         };
@@ -162,12 +162,12 @@ impl WorkerState {
         next_cpu <= self.total_cpu_millis && next_mem <= self.total_memory_mib
     }
 
-    fn reserve(&mut self, limits: SandboxLimits) {
+    fn reserve(&mut self, limits: JobLimits) {
         self.used_cpu_millis = self.used_cpu_millis.saturating_add(limits.cpu_millis);
         self.used_memory_mib = self.used_memory_mib.saturating_add(limits.memory_mib);
     }
 
-    fn release(&mut self, limits: SandboxLimits) {
+    fn release(&mut self, limits: JobLimits) {
         self.used_cpu_millis = self.used_cpu_millis.saturating_sub(limits.cpu_millis);
         self.used_memory_mib = self.used_memory_mib.saturating_sub(limits.memory_mib);
     }
@@ -197,18 +197,18 @@ impl WorkerShared {
 
     pub(crate) fn mark_sandbox_running(
         &self,
-        sandbox_id: SandboxId,
+        job_id: JobId,
         request_id: RequestId,
         attempt: Attempt,
         epoch: PlacementEpoch,
         control_endpoint: String,
     ) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if state.sandboxes.contains_key(&sandbox_id) {
+        if state.sandboxes.contains_key(&job_id) {
             state.request_index.insert(
                 (request_id, attempt),
                 RequestOutcome::Running {
-                    sandbox_id,
+                    job_id,
                     epoch,
                     control_endpoint,
                 },
@@ -218,7 +218,7 @@ impl WorkerShared {
 
     pub(crate) fn record_startup_failure(
         &self,
-        sandbox_id: SandboxId,
+        job_id: JobId,
         request_id: RequestId,
         attempt: Attempt,
         epoch: PlacementEpoch,
@@ -226,13 +226,13 @@ impl WorkerShared {
         message: String,
     ) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = state.sandboxes.remove(&sandbox_id) {
+        if let Some(entry) = state.sandboxes.remove(&job_id) {
             state.release(entry.record.limits);
         }
         state.request_index.insert(
             (request_id, attempt),
             RequestOutcome::Failed {
-                sandbox_id,
+                job_id,
                 epoch,
                 code,
                 message,
@@ -249,7 +249,7 @@ impl WorkerShared {
     ) {
         {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(entry) = state.sandboxes.remove(&record.sandbox_id) {
+            if let Some(entry) = state.sandboxes.remove(&record.job_id) {
                 state.release(entry.record.limits);
                 state.request_index.insert(
                     (entry.record.request_id, entry.record.attempt),
@@ -258,8 +258,8 @@ impl WorkerShared {
             }
             state
                 .exited_sandboxes
-                .insert(record.sandbox_id, (record.epoch, record));
-            state.exit_outbox.insert(record.sandbox_id, record);
+                .insert(record.job_id, (record.epoch, record));
+            state.exit_outbox.insert(record.job_id, record);
             self.persist_locked(&state);
         }
 
@@ -277,13 +277,13 @@ impl WorkerShared {
 
     fn sandbox_paths(
         &self,
-        sandbox_id: SandboxId,
+        job_id: JobId,
         attempt: Attempt,
         epoch: PlacementEpoch,
     ) -> (PathBuf, PathBuf) {
         let tag = format!(
             "{:x}-{:x}-{:x}-{:x}",
-            sandbox_id.shard, sandbox_id.sequence, attempt.0, epoch.0
+            job_id.shard, job_id.sequence, attempt.0, epoch.0
         );
         let dir = self.journal.dir();
         (
@@ -312,21 +312,21 @@ pub fn run(config: WorkerConfig) -> io::Result<()> {
         }
     }
 
-    let mut exit_outbox: HashMap<SandboxId, ExitRecord> = HashMap::new();
-    let mut exited_sandboxes: HashMap<SandboxId, (PlacementEpoch, ExitRecord)> = HashMap::new();
+    let mut exit_outbox: HashMap<JobId, ExitRecord> = HashMap::new();
+    let mut exited_sandboxes: HashMap<JobId, (PlacementEpoch, ExitRecord)> = HashMap::new();
     for rec in loaded.exit_outbox {
-        exit_outbox.insert(rec.sandbox_id, rec);
-        exited_sandboxes.insert(rec.sandbox_id, (rec.epoch, rec));
+        exit_outbox.insert(rec.job_id, rec);
+        exited_sandboxes.insert(rec.job_id, (rec.epoch, rec));
     }
 
-    let mut recovered_sandboxes: HashMap<SandboxId, ActiveSandboxEntry> = HashMap::new();
+    let mut recovered_sandboxes: HashMap<JobId, ActiveSandboxEntry> = HashMap::new();
     let mut request_index: HashMap<(RequestId, Attempt), RequestOutcome> = HashMap::new();
     let mut reattached_wardens: Vec<ReattachedWarden> = Vec::new();
     let mut consumed_exit_journals: Vec<(PathBuf, PathBuf)> = Vec::new();
     let mut used_cpu_millis: u32 = 0;
     let mut used_memory_mib: u32 = 0;
 
-    for active in loaded.active_sandboxes {
+    for active in loaded.active_jobs {
         match probe_and_reattach(&active) {
             RecoveryOutcome::StillAlive(reattached) => {
                 used_cpu_millis = used_cpu_millis.saturating_add(active.limits.cpu_millis);
@@ -335,13 +335,13 @@ pub fn run(config: WorkerConfig) -> io::Result<()> {
                 request_index.insert(
                     (active.request_id, active.attempt),
                     RequestOutcome::Running {
-                        sandbox_id: active.sandbox_id,
+                        job_id: active.job_id,
                         epoch: active.epoch,
                         control_endpoint: endpoint,
                     },
                 );
                 recovered_sandboxes.insert(
-                    active.sandbox_id,
+                    active.job_id,
                     ActiveSandboxEntry {
                         record: active,
                         control: Arc::clone(&reattached.control),
@@ -355,8 +355,8 @@ pub fn run(config: WorkerConfig) -> io::Result<()> {
             } => {
                 journal_dirty = true;
                 request_index.insert((active.request_id, active.attempt), RequestOutcome::Exited);
-                exited_sandboxes.insert(record.sandbox_id, (record.epoch, record));
-                exit_outbox.insert(record.sandbox_id, record);
+                exited_sandboxes.insert(record.job_id, (record.epoch, record));
+                exit_outbox.insert(record.job_id, record);
                 if consume_exit_journal {
                     consumed_exit_journals
                         .push((active.control_socket_path, active.exit_journal_path));
@@ -597,8 +597,8 @@ fn run_connection_loop(
             WorkerMessage::DrainRequest(req) => {
                 handle_drain_request(&shared, &writer, hdr.correlation_id, req);
             }
-            WorkerMessage::ExitAck { sandbox_id } => {
-                handle_exit_ack(&shared, sandbox_id);
+            WorkerMessage::ExitAck { job_id } => {
+                handle_exit_ack(&shared, job_id);
             }
             _ => {
                 // Ignore unexpected message directions on an established session.
@@ -638,7 +638,7 @@ fn handle_spawn_batch(
         for item in batch.items {
             let reply = WorkerMessage::SpawnAdmitReply(SpawnAdmitReply {
                 request_id: item.request_id,
-                sandbox_id: item.sandbox_id,
+                job_id: item.job_id,
                 attempt: item.attempt,
                 decision: AdmitDecision::Refused(reason),
             });
@@ -683,24 +683,24 @@ fn process_single_spawn_item(
             let ready_replay = match existing {
                 RequestOutcome::Starting | RequestOutcome::Exited => None,
                 RequestOutcome::Running {
-                    sandbox_id,
+                    job_id,
                     epoch,
                     control_endpoint,
                 } => Some(SpawnReadyEvent {
                     request_id: item.request_id,
-                    sandbox_id,
+                    job_id,
                     attempt: item.attempt,
                     epoch,
                     outcome: ReadyOutcome::Ready { control_endpoint },
                 }),
                 RequestOutcome::Failed {
-                    sandbox_id,
+                    job_id,
                     epoch,
                     code,
                     message,
                 } => Some(SpawnReadyEvent {
                     request_id: item.request_id,
-                    sandbox_id,
+                    job_id,
                     attempt: item.attempt,
                     epoch,
                     outcome: ReadyOutcome::Failed { code, message },
@@ -716,7 +716,7 @@ fn process_single_spawn_item(
         ItemAdmission::Refuse(reason) => {
             let reply = WorkerMessage::SpawnAdmitReply(SpawnAdmitReply {
                 request_id: item.request_id,
-                sandbox_id: item.sandbox_id,
+                job_id: item.job_id,
                 attempt: item.attempt,
                 decision: AdmitDecision::Refused(reason),
             });
@@ -725,7 +725,7 @@ fn process_single_spawn_item(
         ItemAdmission::IdempotentAdmitted(ready_replay) => {
             let reply = WorkerMessage::SpawnAdmitReply(SpawnAdmitReply {
                 request_id: item.request_id,
-                sandbox_id: item.sandbox_id,
+                job_id: item.job_id,
                 attempt: item.attempt,
                 decision: AdmitDecision::Admitted,
             });
@@ -737,7 +737,7 @@ fn process_single_spawn_item(
         ItemAdmission::Launch(launch_spec) => {
             let reply = WorkerMessage::SpawnAdmitReply(SpawnAdmitReply {
                 request_id: item.request_id,
-                sandbox_id: item.sandbox_id,
+                job_id: item.job_id,
                 attempt: item.attempt,
                 decision: AdmitDecision::Admitted,
             });
@@ -761,7 +761,7 @@ fn admit_fresh_item(
         SpawnSource::ColdBoot { spec, image } => (spec, image),
         SpawnSource::Manifest(_) => return ItemAdmission::Refuse(RefusalReason::UnsupportedBuild),
     };
-    if state.sandboxes.contains_key(&item.sandbox_id) {
+    if state.sandboxes.contains_key(&item.job_id) {
         return ItemAdmission::Refuse(RefusalReason::InvalidSpec);
     }
     if !state.can_fit(item.limits) {
@@ -770,12 +770,12 @@ fn admit_fresh_item(
 
     state.reserve(item.limits);
     let (socket_path, exit_journal_path) =
-        shared.sandbox_paths(item.sandbox_id, item.attempt, item.epoch);
+        shared.sandbox_paths(item.job_id, item.attempt, item.epoch);
     let lease_deadline_ms = state.remaining_fenced_lease_ms(Instant::now());
     let control = Arc::new(SandboxControl::new());
 
     let record = ActiveSandboxRecord {
-        sandbox_id: item.sandbox_id,
+        job_id: item.job_id,
         request_id: item.request_id,
         attempt: item.attempt,
         epoch: item.epoch,
@@ -787,7 +787,7 @@ fn admit_fresh_item(
     };
 
     state.sandboxes.insert(
-        item.sandbox_id,
+        item.job_id,
         ActiveSandboxEntry {
             record,
             control: Arc::clone(&control),
@@ -887,13 +887,13 @@ fn handle_terminate_request(
                 state.highest_leader_term = req.leader_term;
                 shared.persist_locked(&state);
             }
-            if let Some(entry) = state.sandboxes.get(&req.sandbox_id) {
+            if let Some(entry) = state.sandboxes.get(&req.job_id) {
                 if entry.record.epoch != req.epoch {
                     Lookup::Immediate(TerminateStatus::StaleTerm)
                 } else {
                     Lookup::Deliver(Arc::clone(&entry.control))
                 }
-            } else if let Some((exited_epoch, _)) = state.exited_sandboxes.get(&req.sandbox_id) {
+            } else if let Some((exited_epoch, _)) = state.exited_sandboxes.get(&req.job_id) {
                 if *exited_epoch == req.epoch {
                     Lookup::Immediate(TerminateStatus::AlreadyExited)
                 } else {
@@ -914,7 +914,7 @@ fn handle_terminate_request(
     };
 
     let resp = WorkerMessage::TerminateResponse(TerminateResponse {
-        sandbox_id: req.sandbox_id,
+        job_id: req.job_id,
         status,
     });
     let _ = writer.send(&resp, correlation_id);
@@ -928,13 +928,13 @@ fn handle_drain_request(
 ) {
     let (resp, should_flush) = {
         let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-        let active_sandboxes = u32::try_from(state.sandboxes.len()).unwrap_or(u32::MAX);
+        let active_jobs = u32::try_from(state.sandboxes.len()).unwrap_or(u32::MAX);
         let pending_exits = u32::try_from(state.exit_outbox.len()).unwrap_or(u32::MAX);
         if req.lease_term != state.lease_term {
             (
                 DrainResponse {
                     worker_id: state.worker_id,
-                    active_sandboxes,
+                    active_jobs,
                     pending_exits,
                     accepted: false,
                 },
@@ -946,7 +946,7 @@ fn handle_drain_request(
             (
                 DrainResponse {
                     worker_id: state.worker_id,
-                    active_sandboxes,
+                    active_jobs,
                     pending_exits,
                     accepted: true,
                 },
@@ -963,9 +963,9 @@ fn handle_drain_request(
     }
 }
 
-fn handle_exit_ack(shared: &WorkerShared, sandbox_id: SandboxId) {
+fn handle_exit_ack(shared: &WorkerShared, job_id: JobId) {
     let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-    if state.exit_outbox.remove(&sandbox_id).is_some() {
+    if state.exit_outbox.remove(&job_id).is_some() {
         shared.persist_locked(&state);
     }
 }
@@ -980,7 +980,7 @@ fn run_exit_outbox_flusher(shared: Arc<WorkerShared>, cp_writer: Arc<FrameWriter
                 }
                 if !state.exit_outbox.is_empty() {
                     let mut recs: Vec<ExitRecord> = state.exit_outbox.values().copied().collect();
-                    recs.sort_by_key(|r| r.sandbox_id);
+                    recs.sort_by_key(|r| r.job_id);
                     break (state.lease_term, recs);
                 }
                 state = shared

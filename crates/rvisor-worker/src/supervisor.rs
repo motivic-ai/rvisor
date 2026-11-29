@@ -244,7 +244,7 @@ pub struct FreshLaunchSpec {
 pub fn spawn_fresh_supervisor(shared: Arc<WorkerShared>, spec: FreshLaunchSpec) {
     let name = format!(
         "warden-{}-{}",
-        spec.item.sandbox_id.shard, spec.item.sandbox_id.sequence
+        spec.item.job_id.shard, spec.item.job_id.sequence
     );
     let res = thread::Builder::new().name(name).spawn(move || {
         run_fresh_supervisor(shared, spec);
@@ -258,7 +258,7 @@ pub fn spawn_fresh_supervisor(shared: Arc<WorkerShared>, spec: FreshLaunchSpec) 
 pub fn spawn_reattached_supervisor(shared: Arc<WorkerShared>, reattached: ReattachedWarden) {
     let name = format!(
         "reattach-{}-{}",
-        reattached.record.sandbox_id.shard, reattached.record.sandbox_id.sequence
+        reattached.record.job_id.shard, reattached.record.job_id.sequence
     );
     let res = thread::Builder::new().name(name).spawn(move || {
         monitor_warden_until_exit(
@@ -316,7 +316,7 @@ fn run_fresh_supervisor(shared: Arc<WorkerShared>, spec: FreshLaunchSpec) {
     };
 
     let start_msg = WardenControlMessage::StartColdBoot(WardenStartColdBoot {
-        sandbox_id: spec.item.sandbox_id,
+        job_id: spec.item.job_id,
         worker_id: spec.worker_id,
         attempt: spec.item.attempt,
         epoch: spec.item.epoch,
@@ -368,7 +368,7 @@ fn run_fresh_supervisor(shared: Arc<WorkerShared>, spec: FreshLaunchSpec) {
             Ok(FrameRead::Frame(_, WardenControlMessage::Ready)) => {
                 let endpoint = spec.socket_path.to_string_lossy().into_owned();
                 shared.mark_sandbox_running(
-                    spec.item.sandbox_id,
+                    spec.item.job_id,
                     spec.item.request_id,
                     spec.item.attempt,
                     spec.item.epoch,
@@ -376,7 +376,7 @@ fn run_fresh_supervisor(shared: Arc<WorkerShared>, spec: FreshLaunchSpec) {
                 );
                 let ready_event = WorkerMessage::SpawnReadyEvent(SpawnReadyEvent {
                     request_id: spec.item.request_id,
-                    sandbox_id: spec.item.sandbox_id,
+                    job_id: spec.item.job_id,
                     attempt: spec.item.attempt,
                     epoch: spec.item.epoch,
                     outcome: ReadyOutcome::Ready {
@@ -395,7 +395,7 @@ fn run_fresh_supervisor(shared: Arc<WorkerShared>, spec: FreshLaunchSpec) {
                 spec.control.mark_closed();
                 let failed_event = WorkerMessage::SpawnReadyEvent(SpawnReadyEvent {
                     request_id: spec.item.request_id,
-                    sandbox_id: spec.item.sandbox_id,
+                    job_id: spec.item.job_id,
                     attempt: spec.item.attempt,
                     epoch: spec.item.epoch,
                     outcome: ReadyOutcome::Failed {
@@ -451,7 +451,7 @@ fn run_fresh_supervisor(shared: Arc<WorkerShared>, spec: FreshLaunchSpec) {
     }
 
     let active_rec = ActiveSandboxRecord {
-        sandbox_id: spec.item.sandbox_id,
+        job_id: spec.item.job_id,
         request_id: spec.item.request_id,
         attempt: spec.item.attempt,
         epoch: spec.item.epoch,
@@ -523,7 +523,7 @@ fn fail_startup(
     let _ = fs::remove_file(&spec.exit_journal_path);
 
     shared.record_startup_failure(
-        spec.item.sandbox_id,
+        spec.item.job_id,
         spec.item.request_id,
         spec.item.attempt,
         spec.item.epoch,
@@ -533,7 +533,7 @@ fn fail_startup(
 
     let failed_event = WorkerMessage::SpawnReadyEvent(SpawnReadyEvent {
         request_id: spec.item.request_id,
-        sandbox_id: spec.item.sandbox_id,
+        job_id: spec.item.job_id,
         attempt: spec.item.attempt,
         epoch: spec.item.epoch,
         outcome: ReadyOutcome::Failed { code, message },
@@ -675,7 +675,7 @@ fn synthesized_exit(
 ) -> ExitRecord {
     ExitRecord {
         record_version: RECORD_VERSION,
-        sandbox_id: active.sandbox_id,
+        job_id: active.job_id,
         reason,
         worker_id: active.worker_id,
         epoch: active.epoch,

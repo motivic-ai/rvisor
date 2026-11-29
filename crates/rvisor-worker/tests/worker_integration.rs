@@ -17,10 +17,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rvisor_protocol::{
     AdmitDecision, Attempt, BlobClass, BlobId, BlobTag, CancelRequest, CancelStatus, DrainRequest,
-    ExitReason, ExitRecord, FrameHeader, HashAlgorithm, HostProbe, JoinResponse, LeaderTerm,
-    LeaseTerm, PlacementEpoch, RECORD_VERSION, ReadyOutcome, RefusalReason, SandboxId,
-    SandboxLimits, SpawnBatch, SpawnItem, SpawnMode, SpawnSource, TerminateRequest,
-    TerminateStatus, WardenControlMessage, WardenStatus, WorkerMessage,
+    ExitReason, ExitRecord, FrameHeader, HashAlgorithm, HostProbe, JobId, JobLimits, JoinResponse,
+    LeaderTerm, LeaseTerm, PlacementEpoch, RECORD_VERSION, ReadyOutcome, RefusalReason, SpawnBatch,
+    SpawnItem, SpawnMode, SpawnSource, TerminateRequest, TerminateStatus, WardenControlMessage,
+    WardenStatus, WorkerMessage,
 };
 
 struct TempDir(PathBuf);
@@ -177,7 +177,7 @@ fn make_spawn_item(
 ) -> SpawnItem {
     SpawnItem {
         request_id,
-        sandbox_id: SandboxId::new(1, seq),
+        job_id: JobId::new(1, seq),
         attempt: Attempt(attempt),
         epoch: PlacementEpoch(1),
         source: SpawnSource::ColdBoot {
@@ -192,7 +192,7 @@ fn make_spawn_item(
         },
         mode: SpawnMode::Clone,
         spec_digest: [0xAA; 32],
-        limits: SandboxLimits {
+        limits: JobLimits {
             cpu_millis,
             memory_mib,
         },
@@ -326,7 +326,7 @@ fn run_fake_warden(sock_path: &Path, blob_dir: &Path, exit_journal: &Path, mode:
     };
     // Record observed fenced lease_deadline_ms for verification by tests.
     let _ = fs::write(
-        blob_dir.join(format!("lease-ms-{}.txt", start.sandbox_id.sequence)),
+        blob_dir.join(format!("lease-ms-{}.txt", start.job_id.sequence)),
         format!("{}", start.lease_deadline_ms),
     );
     let start_info = start;
@@ -343,7 +343,7 @@ fn run_fake_warden(sock_path: &Path, blob_dir: &Path, exit_journal: &Path, mode:
         return;
     }
 
-    if mode == "slow_first" && start.sandbox_id.sequence == 1 {
+    if mode == "slow_first" && start.job_id.sequence == 1 {
         thread::sleep(Duration::from_millis(450));
     }
 
@@ -367,7 +367,7 @@ fn run_fake_warden(sock_path: &Path, blob_dir: &Path, exit_journal: &Path, mode:
                 let s = start_info;
                 let rec = ExitRecord {
                     record_version: RECORD_VERSION,
-                    sandbox_id: s.sandbox_id,
+                    job_id: s.job_id,
                     reason: ExitReason::Exited,
                     worker_id: s.worker_id,
                     epoch: s.epoch,
@@ -439,13 +439,12 @@ fn run_fake_warden(sock_path: &Path, blob_dir: &Path, exit_journal: &Path, mode:
                         WardenControlMessage::Terminate(term) => {
                             let info = start_info;
                             let _ = fs::write(
-                                blob_dir
-                                    .join(format!("terminated-{}.txt", info.sandbox_id.sequence)),
+                                blob_dir.join(format!("terminated-{}.txt", info.job_id.sequence)),
                                 format!("{}", term.grace_ms),
                             );
                             let rec = ExitRecord {
                                 record_version: RECORD_VERSION,
-                                sandbox_id: info.sandbox_id,
+                                job_id: info.job_id,
                                 reason: ExitReason::Exited,
                                 worker_id: info.worker_id,
                                 epoch: info.epoch,
@@ -509,13 +508,13 @@ fn spawn_ready_terminate_exit_ack_and_capacity_release() {
     assert!(matches!(
         admit,
         WorkerMessage::SpawnAdmitReply(r)
-            if r.sandbox_id == SandboxId::new(1, 1) && r.decision == AdmitDecision::Admitted
+            if r.job_id == JobId::new(1, 1) && r.decision == AdmitDecision::Admitted
     ));
 
     let (_, ready) = read_worker_frame(&mut conn);
     match ready {
         WorkerMessage::SpawnReadyEvent(ev) => {
-            assert_eq!(ev.sandbox_id, SandboxId::new(1, 1));
+            assert_eq!(ev.job_id, JobId::new(1, 1));
             match ev.outcome {
                 ReadyOutcome::Ready { control_endpoint } => {
                     assert!(Path::new(&control_endpoint).exists());
@@ -600,7 +599,7 @@ fn spawn_ready_terminate_exit_ack_and_capacity_release() {
         &WorkerMessage::TerminateRequest(TerminateRequest {
             leader_term: LeaderTerm(3),
             lease_term: LeaseTerm(5),
-            sandbox_id: SandboxId::new(1, 1),
+            job_id: JobId::new(1, 1),
             epoch: PlacementEpoch(99),
             grace_ms: 2_000,
         }),
@@ -618,7 +617,7 @@ fn spawn_ready_terminate_exit_ack_and_capacity_release() {
         &WorkerMessage::TerminateRequest(TerminateRequest {
             leader_term: LeaderTerm(3),
             lease_term: LeaseTerm(5),
-            sandbox_id: SandboxId::new(1, 1),
+            job_id: JobId::new(1, 1),
             epoch: PlacementEpoch(1),
             grace_ms: 2_500,
         }),
@@ -634,7 +633,7 @@ fn spawn_ready_terminate_exit_ack_and_capacity_release() {
     match exit_msg {
         WorkerMessage::ExitReport(rep) => {
             assert_eq!(rep.lease_term, LeaseTerm(5));
-            assert_eq!(rep.record.sandbox_id, SandboxId::new(1, 1));
+            assert_eq!(rep.record.job_id, JobId::new(1, 1));
             assert_eq!(rep.record.reason, ExitReason::Exited);
             assert_eq!(rep.record.exit_code, 0);
             assert_eq!(rep.record.worker_id, 11);
@@ -652,7 +651,7 @@ fn spawn_ready_terminate_exit_ack_and_capacity_release() {
     write_worker_msg(
         &mut conn,
         &WorkerMessage::ExitAck {
-            sandbox_id: SandboxId::new(1, 1),
+            job_id: JobId::new(1, 1),
         },
         106,
     );
@@ -679,7 +678,7 @@ fn spawn_ready_terminate_exit_ack_and_capacity_release() {
         &WorkerMessage::TerminateRequest(TerminateRequest {
             leader_term: LeaderTerm(3),
             lease_term: LeaseTerm(5),
-            sandbox_id: SandboxId::new(1, 1),
+            job_id: JobId::new(1, 1),
             epoch: PlacementEpoch(1),
             grace_ms: 1_000,
         }),
@@ -706,13 +705,13 @@ fn spawn_ready_terminate_exit_ack_and_capacity_release() {
     assert!(matches!(
         admit2,
         WorkerMessage::SpawnAdmitReply(r)
-            if r.sandbox_id == SandboxId::new(1, 3) && r.decision == AdmitDecision::Admitted
+            if r.job_id == JobId::new(1, 3) && r.decision == AdmitDecision::Admitted
     ));
     let (_, ready2) = read_worker_frame(&mut conn);
     assert!(matches!(
         ready2,
         WorkerMessage::SpawnReadyEvent(ev)
-            if ev.sandbox_id == SandboxId::new(1, 3)
+            if ev.job_id == JobId::new(1, 3)
                 && matches!(ev.outcome, ReadyOutcome::Ready { .. })
     ));
 
@@ -722,7 +721,7 @@ fn spawn_ready_terminate_exit_ack_and_capacity_release() {
         &WorkerMessage::TerminateRequest(TerminateRequest {
             leader_term: LeaderTerm(3),
             lease_term: LeaseTerm(5),
-            sandbox_id: SandboxId::new(1, 3),
+            job_id: JobId::new(1, 3),
             epoch: PlacementEpoch(1),
             grace_ms: 1_000,
         }),
@@ -733,7 +732,7 @@ fn spawn_ready_terminate_exit_ack_and_capacity_release() {
     write_worker_msg(
         &mut conn,
         &WorkerMessage::ExitAck {
-            sandbox_id: SandboxId::new(1, 3),
+            job_id: JobId::new(1, 3),
         },
         111,
     );
@@ -751,7 +750,7 @@ fn spawn_ready_terminate_exit_ack_and_capacity_release() {
     assert!(matches!(
         drain_resp,
         WorkerMessage::DrainResponse(r)
-            if r.accepted && r.active_sandboxes == 0 && r.pending_exits == 0
+            if r.accepted && r.active_jobs == 0 && r.pending_exits == 0
     ));
 
     drop(conn);
@@ -800,26 +799,26 @@ fn multi_item_spawn_batch_fast_item_not_blocked_by_slow_item() {
                 assert!(
                     batch_start.elapsed() < Duration::from_millis(300),
                     "SpawnAdmitReply for {:?} waited on slow startup ({:?})",
-                    r.sandbox_id,
+                    r.job_id,
                     batch_start.elapsed()
                 );
-                admits.push(r.sandbox_id);
+                admits.push(r.job_id);
             }
             WorkerMessage::SpawnReadyEvent(ev) => {
                 assert!(matches!(ev.outcome, ReadyOutcome::Ready { .. }));
-                if ev.sandbox_id == SandboxId::new(1, 2) {
+                if ev.job_id == JobId::new(1, 2) {
                     fast_ready_elapsed = Some(batch_start.elapsed());
                 }
-                ready_order.push(ev.sandbox_id);
+                ready_order.push(ev.job_id);
             }
             other => panic!("unexpected frame during batch spawn: {other:?}"),
         }
     }
 
-    assert_eq!(admits, vec![SandboxId::new(1, 1), SandboxId::new(1, 2)]);
+    assert_eq!(admits, vec![JobId::new(1, 1), JobId::new(1, 2)]);
     assert_eq!(
         ready_order,
-        vec![SandboxId::new(1, 2), SandboxId::new(1, 1)],
+        vec![JobId::new(1, 2), JobId::new(1, 1)],
         "fast item (seq 2) must become ready before slow item (seq 1)"
     );
     assert!(
@@ -835,7 +834,7 @@ fn multi_item_spawn_batch_fast_item_not_blocked_by_slow_item() {
             &WorkerMessage::TerminateRequest(TerminateRequest {
                 leader_term: LeaderTerm(1),
                 lease_term: LeaseTerm(1),
-                sandbox_id: SandboxId::new(1, seq),
+                job_id: JobId::new(1, seq),
                 epoch: PlacementEpoch(1),
                 grace_ms: 1_000,
             }),
@@ -849,7 +848,7 @@ fn multi_item_spawn_batch_fast_item_not_blocked_by_slow_item() {
             write_worker_msg(
                 &mut conn,
                 &WorkerMessage::ExitAck {
-                    sandbox_id: rep.record.sandbox_id,
+                    job_id: rep.record.job_id,
                 },
                 210 + exits,
             );
@@ -918,7 +917,7 @@ fn restart_recovers_exit_journal_written_while_worker_down() {
     match first_report {
         WorkerMessage::ExitReport(rep) => {
             assert_eq!(rep.lease_term, LeaseTerm(2));
-            assert_eq!(rep.record.sandbox_id, SandboxId::new(1, 1));
+            assert_eq!(rep.record.job_id, JobId::new(1, 1));
             assert_eq!(rep.record.reason, ExitReason::Exited);
             assert_eq!(rep.record.exit_code, 42);
             assert_eq!(rep.record.worker_id, 21);
@@ -931,14 +930,14 @@ fn restart_recovers_exit_journal_written_while_worker_down() {
     assert!(matches!(
         retry_report,
         WorkerMessage::ExitReport(rep)
-            if rep.record.sandbox_id == SandboxId::new(1, 1) && rep.record.exit_code == 42
+            if rep.record.job_id == JobId::new(1, 1) && rep.record.exit_code == 42
     ));
 
     // 7. Send ExitAck and verify outbox is now empty.
     write_worker_msg(
         &mut conn2,
         &WorkerMessage::ExitAck {
-            sandbox_id: SandboxId::new(1, 1),
+            job_id: JobId::new(1, 1),
         },
         301,
     );
@@ -956,7 +955,7 @@ fn restart_recovers_exit_journal_written_while_worker_down() {
         match msg {
             WorkerMessage::DrainResponse(r) => {
                 assert!(r.accepted);
-                assert_eq!(r.active_sandboxes, 0);
+                assert_eq!(r.active_jobs, 0);
                 assert_eq!(r.pending_exits, 0);
                 break;
             }
@@ -983,7 +982,7 @@ fn restart_recovers_exit_journal_written_while_worker_down() {
     assert!(matches!(
         drain3,
         WorkerMessage::DrainResponse(r)
-            if r.accepted && r.active_sandboxes == 0 && r.pending_exits == 0
+            if r.accepted && r.active_jobs == 0 && r.pending_exits == 0
     ));
 
     drop(conn3);
@@ -1055,7 +1054,7 @@ fn restart_reattaches_live_warden_and_terminates() {
         &WorkerMessage::TerminateRequest(TerminateRequest {
             leader_term: LeaderTerm(2),
             lease_term: LeaseTerm(2),
-            sandbox_id: SandboxId::new(1, 1),
+            job_id: JobId::new(1, 1),
             epoch: PlacementEpoch(1),
             grace_ms: 1_500,
         }),
@@ -1070,14 +1069,14 @@ fn restart_reattaches_live_warden_and_terminates() {
     assert!(matches!(
         exit_rep,
         WorkerMessage::ExitReport(rep)
-            if rep.record.sandbox_id == SandboxId::new(1, 1)
+            if rep.record.job_id == JobId::new(1, 1)
                 && rep.record.reason == ExitReason::Exited
                 && rep.record.exit_code == 0
     ));
     write_worker_msg(
         &mut conn2,
         &WorkerMessage::ExitAck {
-            sandbox_id: SandboxId::new(1, 1),
+            job_id: JobId::new(1, 1),
         },
         403,
     );
@@ -1186,7 +1185,7 @@ fn leader_term_fencing_survives_restart() {
         &WorkerMessage::TerminateRequest(TerminateRequest {
             leader_term: LeaderTerm(10),
             lease_term: LeaseTerm(2),
-            sandbox_id: SandboxId::new(1, 3),
+            job_id: JobId::new(1, 3),
             epoch: PlacementEpoch(1),
             grace_ms: 1_000,
         }),
@@ -1197,7 +1196,7 @@ fn leader_term_fencing_survives_restart() {
     write_worker_msg(
         &mut conn2,
         &WorkerMessage::ExitAck {
-            sandbox_id: SandboxId::new(1, 3),
+            job_id: JobId::new(1, 3),
         },
         505,
     );
@@ -1305,7 +1304,7 @@ fn argv0_dispatch_addr_file_boot_error_and_hard_kill_fallback() {
     let (_, drain) = read_worker_frame(&mut conn);
     assert!(matches!(
         drain,
-        WorkerMessage::DrainResponse(r) if r.accepted && r.active_sandboxes == 0
+        WorkerMessage::DrainResponse(r) if r.accepted && r.active_jobs == 0
     ));
     drop(conn);
     worker.kill_and_reap();
@@ -1358,7 +1357,7 @@ fn argv0_dispatch_addr_file_boot_error_and_hard_kill_fallback() {
         &WorkerMessage::TerminateRequest(TerminateRequest {
             leader_term: LeaderTerm(1),
             lease_term: LeaseTerm(1),
-            sandbox_id: SandboxId::new(1, 1),
+            job_id: JobId::new(1, 1),
             epoch: PlacementEpoch(1),
             grace_ms: 100,
         }),
@@ -1374,7 +1373,7 @@ fn argv0_dispatch_addr_file_boot_error_and_hard_kill_fallback() {
     let (_, exit_rep) = read_worker_frame(&mut conn2);
     match exit_rep {
         WorkerMessage::ExitReport(rep) => {
-            assert_eq!(rep.record.sandbox_id, SandboxId::new(1, 1));
+            assert_eq!(rep.record.job_id, JobId::new(1, 1));
             assert_eq!(rep.record.reason, ExitReason::Killed);
         }
         other => panic!("expected ExitReport(Killed) after grace expiry, got {other:?}"),
@@ -1382,7 +1381,7 @@ fn argv0_dispatch_addr_file_boot_error_and_hard_kill_fallback() {
     write_worker_msg(
         &mut conn2,
         &WorkerMessage::ExitAck {
-            sandbox_id: SandboxId::new(1, 1),
+            job_id: JobId::new(1, 1),
         },
         702,
     );
