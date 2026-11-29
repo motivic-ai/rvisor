@@ -2708,6 +2708,7 @@ mod tests {
                 record_version: RECORD_VERSION,
                 blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
                 kind: JobKind::Sandbox,
+                runtime: rvisor_protocol::JobRuntime::Rvisor,
                 shape_class: shape,
                 tenant_id: 1,
                 request_id: [seq as u8; 16],

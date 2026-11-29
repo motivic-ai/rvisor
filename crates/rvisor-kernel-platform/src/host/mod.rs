@@ -99,6 +99,16 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 #[derive(Debug, Default)]
 pub struct BackingRegistry {
     entries: RwLock<HashMap<RegionId, StoredBacking>>,
+    #[cfg(target_os = "linux")]
+    devices: RwLock<DeviceTable>,
+}
+
+/// Host device descriptors named by `DeviceRange::device_id`.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Default)]
+struct DeviceTable {
+    last_id: u32,
+    fds: HashMap<u32, Arc<OwnedFd>>,
 }
 
 impl BackingRegistry {
@@ -110,9 +120,7 @@ impl BackingRegistry {
 
     /// Create an isolated [`BackingRegistry`] instance.
     pub fn new() -> Self {
-        Self {
-            entries: RwLock::new(HashMap::new()),
-        }
+        Self::default()
     }
 
     /// Allocate the next globally unique non-zero region/backing/source ID.
@@ -173,6 +181,71 @@ impl BackingRegistry {
         guard
             .get(&id)
             .map(|stored| (stored.entry, stored.fd_guard.clone()))
+    }
+
+    /// Take ownership of a host character-device descriptor and return the
+    /// non-zero `device_id` that names it in
+    /// [`MapSource::Device`](rvisor_kernel_core::MapSource::Device).
+    ///
+    /// Anything that is not a character device is refused with
+    /// [`std::io::ErrorKind::InvalidInput`]: the guest gets a shared, writable
+    /// mapping of whatever is registered here, so a regular host file must
+    /// never be.
+    ///
+    /// Backends only ever `mmap` the descriptor into a guest address space; no
+    /// other call is issued on it. Keep the id registered while any guest
+    /// mapping uses it: mappings already made stay valid after
+    /// [`Self::unregister_device`] until they are unmapped, but an address
+    /// space created later (a guest `fork`) can no longer be given them.
+    #[cfg(target_os = "linux")]
+    pub fn register_device(&self, fd: std::os::fd::OwnedFd) -> std::io::Result<u32> {
+        use std::os::unix::fs::FileTypeExt;
+
+        let file = std::fs::File::from(fd);
+        if !file.metadata()?.file_type().is_char_device() {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        Ok(self.register_device_for_test(file.into()))
+    }
+
+    /// [`Self::register_device`] without the character-device check, for a
+    /// stand-in device (a `memfd`) in tests and benchmarks. The guest can write
+    /// to whatever this descriptor refers to.
+    #[doc(hidden)]
+    #[cfg(target_os = "linux")]
+    pub fn register_device_for_test(&self, fd: std::os::fd::OwnedFd) -> u32 {
+        use std::os::fd::IntoRawFd;
+
+        let mut table = self.devices.write().unwrap_or_else(|e| e.into_inner());
+        let mut id = table.last_id;
+        loop {
+            id = id.wrapping_add(1);
+            if id != 0 && !table.fds.contains_key(&id) {
+                break;
+            }
+        }
+        table.last_id = id;
+        table
+            .fds
+            .insert(id, Arc::new(OwnedFd::new(fd.into_raw_fd())));
+        id
+    }
+
+    /// Forget `device_id` and close its descriptor once no `Platform::map` call
+    /// is still using it. Returns `false` if the id was not registered.
+    #[cfg(target_os = "linux")]
+    pub fn unregister_device(&self, device_id: u32) -> bool {
+        let mut table = self.devices.write().unwrap_or_else(|e| e.into_inner());
+        let removed = table.fds.remove(&device_id);
+        // The driver's `release` may be slow: close after the table is unlocked.
+        drop(table);
+        removed.is_some()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn device(&self, device_id: u32) -> Option<Arc<OwnedFd>> {
+        let table = self.devices.read().unwrap_or_else(|e| e.into_inner());
+        table.fds.get(&device_id).cloned()
     }
 
     /// Return the number of currently registered backings.

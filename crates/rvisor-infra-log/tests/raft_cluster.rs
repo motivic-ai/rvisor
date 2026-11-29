@@ -83,6 +83,7 @@ fn make_request(
         record_version: RECORD_VERSION,
         blob_tag,
         kind: JobKind::Sandbox,
+        runtime: rvisor_protocol::JobRuntime::Rvisor,
         shape_class: 1,
         tenant_id: 77,
         request_id,
