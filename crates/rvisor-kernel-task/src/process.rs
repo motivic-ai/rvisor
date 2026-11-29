@@ -24,7 +24,7 @@ use rvisor_kernel_core::HostError;
 use rvisor_kernel_core::kind::{Task, ThreadGroup, WaitQueue};
 use rvisor_kernel_table::{
     DeferredList, GlobalWriteGuard, Handle, ListHead, ListLinks, Plain, PrivateOwner,
-    RegisteredThread, define_plain,
+    ReadLockToken, RegisteredThread, define_plain,
 };
 
 use crate::regs::{TaskFpState, TaskGeneralRegs};
@@ -1712,6 +1712,50 @@ impl TaskTables {
         let pt_guard = self.process_tree_lock.read();
         let links = self.tg_tree.read_with(&pt_guard, &self.thread_groups, tg)?;
         Some((links.pgid, links.sid))
+    }
+
+    fn is_alive_locked(&self, guard: &impl ReadLockToken, tg: Handle<ThreadGroup>) -> bool {
+        self.tg_lifecycle
+            .read_with(guard, &self.thread_groups, tg)
+            .is_some_and(|lc| lc.state == PROC_STATE_ALIVE)
+    }
+
+    /// Session of process group `pgid`, or `None` when it has no live member.
+    pub fn process_group_session(&self, pgid: u32) -> Option<u32> {
+        let pt_guard = self.process_tree_lock.read();
+        let mut sid = None;
+        self.thread_groups.for_each_live(|tg| {
+            if sid.is_none()
+                && let Some(links) = self.tg_tree.read_with(&pt_guard, &self.thread_groups, tg)
+                && links.pgid == pgid
+                && self.is_alive_locked(&pt_guard, tg)
+            {
+                sid = Some(links.sid);
+            }
+        });
+        sid
+    }
+
+    /// POSIX orphaned process group: no live member of `pgid` has a parent in
+    /// another process group of the same session.
+    pub fn is_orphaned_process_group(&self, pgid: u32) -> bool {
+        let pt_guard = self.process_tree_lock.read();
+        let mut orphaned = true;
+        self.thread_groups.for_each_live(|tg| {
+            if orphaned
+                && let Some(links) = self.tg_tree.read_with(&pt_guard, &self.thread_groups, tg)
+                && links.pgid == pgid
+                && self.is_alive_locked(&pt_guard, tg)
+                && let Some(parent) =
+                    self.tg_tree
+                        .read_with(&pt_guard, &self.thread_groups, links.parent)
+                && parent.sid == links.sid
+                && parent.pgid != pgid
+            {
+                orphaned = false;
+            }
+        });
+        orphaned
     }
 
     /// Update `tg`'s process group ID (`setpgid`). Pass `pgid == 0` to set

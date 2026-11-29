@@ -103,6 +103,12 @@ pub const fn is_uncatchable(signo: i32) -> bool {
     signo == SIGKILL || signo == SIGSTOP
 }
 
+/// Returns `true` for `SIGCONT` and the stop signals (`SIGSTOP`, `SIGTSTP`, `SIGTTIN`, `SIGTTOU`).
+#[inline]
+pub const fn is_job_control_signal(signo: i32) -> bool {
+    matches!(signo, SIGCONT | SIGSTOP | SIGTSTP | SIGTTIN | SIGTTOU)
+}
+
 /// Return the default Linux action for `signo` when its handler is `SIG_DFL`.
 #[inline]
 pub const fn default_signal_action(signo: i32) -> DefaultSignalAction {

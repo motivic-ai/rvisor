@@ -6,7 +6,8 @@
 //! 2. Direct local execution mode (Issue #6 conformance/benchmark contract):
 //!    `rvisor-warden [--rootfs <dir>] --run <elf-path> [-- <guest-args...>]`
 //!
-//! Both modes accept `--platform=auto|systrap|kvm|ptrace` (overrides `RVISOR_PLATFORM`).
+//! Both modes accept `--platform=auto|systrap|kvm|ptrace` (overrides `RVISOR_PLATFORM`)
+//! and `--tty [--tty-size <rows>x<cols>]` (the guest console is a terminal).
 
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -14,6 +15,7 @@ use std::path::PathBuf;
 use rvisor_protocol::{MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION, RECORD_VERSION};
 
 use crate::runtime::PlatformBackend;
+use crate::tty::TtySize;
 
 /// Arguments for control-socket supervision mode.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -23,6 +25,8 @@ pub struct ControlSocketArgs {
     pub exit_journal: PathBuf,
     /// `--platform`; [`PlatformBackend::Auto`] when absent (falls back to `RVISOR_PLATFORM`).
     pub platform: PlatformBackend,
+    /// `--tty`: see [`DirectRunArgs::tty`].
+    pub tty: Option<TtySize>,
 }
 
 /// Arguments for direct standalone ELF execution (`--run`).
@@ -37,6 +41,10 @@ pub struct DirectRunArgs {
     /// waits for a `ready` line on stdout, captures a live full snapshot, tears down the
     /// original, lazily restores from the snapshot, and prints timing metrics.
     pub snapshot_roundtrip_dir: Option<PathBuf>,
+    /// `--tty`: the guest console is a terminal pumped to the warden's stdin and
+    /// stdout. The size is `--tty-size` (default 24x80) unless the warden's stdin is
+    /// itself a terminal, whose size is then used and followed.
+    pub tty: Option<TtySize>,
     pub guest_args: Vec<OsString>,
 }
 
@@ -70,6 +78,8 @@ where
     let mut rootfs: Option<PathBuf> = None;
     let mut platform: Option<PathBuf> = None;
     let mut snapshot_roundtrip_dir: Option<PathBuf> = None;
+    let mut tty = false;
+    let mut tty_size: Option<PathBuf> = None;
     let mut guest_args: Vec<OsString> = Vec::new();
     let mut saw_double_dash = false;
 
@@ -120,6 +130,15 @@ where
                     set_once(&mut snapshot_roundtrip_dir, "--snapshot-roundtrip", val)?;
                     continue;
                 }
+                "--tty" => {
+                    tty = true;
+                    continue;
+                }
+                "--tty-size" => {
+                    let val = take_path_value("--tty-size", iter.next())?;
+                    set_once(&mut tty_size, "--tty-size", val)?;
+                    continue;
+                }
                 _ => {}
             }
         }
@@ -138,6 +157,8 @@ where
             set_once(&mut platform, "--platform", val)?;
         } else if let Some(val) = split_flag_equals(&arg, "--snapshot-roundtrip=") {
             set_once(&mut snapshot_roundtrip_dir, "--snapshot-roundtrip", val)?;
+        } else if let Some(val) = split_flag_equals(&arg, "--tty-size=") {
+            set_once(&mut tty_size, "--tty-size", val)?;
         } else {
             return Err(format!("unexpected argument `{}`", arg.to_string_lossy()));
         }
@@ -150,6 +171,14 @@ where
         Some(name) => PlatformBackend::parse(&name.to_string_lossy())
             .map_err(|e| format!("`--platform`: {e}"))?,
     };
+    let tty = match (tty, tty_size) {
+        (false, Some(_)) => return Err("`--tty-size` is only valid with `--tty`".into()),
+        (false, None) => None,
+        (true, None) => Some(TtySize::default()),
+        (true, Some(size)) => Some(
+            TtySize::parse(&size.to_string_lossy()).map_err(|e| format!("`--tty-size`: {e}"))?,
+        ),
+    };
 
     if let Some(elf_path) = run_elf {
         if has_control_flags {
@@ -161,11 +190,15 @@ where
         if rootfs.is_some() && snapshot_roundtrip_dir.is_some() {
             return Err("`--rootfs` cannot be combined with `--snapshot-roundtrip`".into());
         }
+        if tty.is_some() && snapshot_roundtrip_dir.is_some() {
+            return Err("`--tty` cannot be combined with `--snapshot-roundtrip`".into());
+        }
         return Ok(WardenCommand::DirectRun(DirectRunArgs {
             elf_path,
             rootfs,
             platform,
             snapshot_roundtrip_dir,
+            tty,
             guest_args,
         }));
     }
@@ -211,6 +244,7 @@ where
         blob_dir: blob_dir.expect("checked"),
         exit_journal: exit_journal.expect("checked"),
         platform,
+        tty,
     }))
 }
 
@@ -257,10 +291,12 @@ fn split_flag_equals(arg: &OsString, prefix: &str) -> Option<PathBuf> {
 /// Human-readable usage message for `--help` and CLI errors.
 pub fn usage_text() -> &'static str {
     "Usage:\n  \
-     rvisor-warden [--platform <p>] --control-socket <unix-socket-path> --blob-dir <dir> --exit-journal <file-path>\n  \
-     rvisor-warden [--platform <p>] [--rootfs <dir>] --run <elf-path> [--snapshot-roundtrip <blob-dir>] [-- <guest-args...>]\n  \
+     rvisor-warden [--platform <p>] [--tty [--tty-size <rows>x<cols>]] --control-socket <unix-socket-path> --blob-dir <dir> --exit-journal <file-path>\n  \
+     rvisor-warden [--platform <p>] [--tty [--tty-size <rows>x<cols>]] [--rootfs <dir>] --run <elf-path> [--snapshot-roundtrip <blob-dir>] [-- <guest-args...>]\n  \
      rvisor-warden [--wire-version | --version | --help]\n\n\
-     <p> is auto|systrap|kvm|ptrace (default: RVISOR_PLATFORM, else auto)\n"
+     <p> is auto|systrap|kvm|ptrace (default: RVISOR_PLATFORM, else auto)\n\
+     --tty makes the guest console a terminal on the warden's stdin/stdout; its size is\n\
+     --tty-size (default 24x80), or the host terminal's when stdin is one\n"
 }
 
 /// Version banner printed for `--version`.
@@ -296,6 +332,7 @@ mod tests {
                 blob_dir: PathBuf::from("/tmp/blobs"),
                 exit_journal: PathBuf::from("/tmp/exit.journal"),
                 platform: PlatformBackend::Auto,
+                tty: None,
             })
         );
     }
@@ -310,6 +347,7 @@ mod tests {
                 rootfs: None,
                 platform: PlatformBackend::Auto,
                 snapshot_roundtrip_dir: None,
+                tty: None,
                 guest_args: vec![],
             })
         );
@@ -330,6 +368,7 @@ mod tests {
                 rootfs: None,
                 platform: PlatformBackend::Auto,
                 snapshot_roundtrip_dir: Some(PathBuf::from("/tmp/snap-blobs")),
+                tty: None,
                 guest_args: vec![
                     OsString::from("--gtest_filter=Read.*"),
                     OsString::from("--control-socket"),
@@ -389,6 +428,42 @@ mod tests {
         assert!(parse_args(["--run", "/bin/a", "--platform", "bogus"]).is_err());
         assert!(parse_args(["--run", "/bin/a", "--platform"]).is_err());
         assert!(parse_args(["--run", "/bin/a", "--platform=ptrace", "--platform=ptrace"]).is_err());
+    }
+
+    #[test]
+    fn parses_tty_in_both_modes() {
+        let run = |extra: &[&str]| {
+            let args = [&["--run", "/bin/sh"], extra].concat();
+            match parse_args(args)? {
+                WardenCommand::DirectRun(a) => Ok(a.tty),
+                other => panic!("expected DirectRun, got {other:?}"),
+            }
+        };
+        let size = |rows, cols| Ok::<_, String>(Some(TtySize { rows, cols }));
+        assert_eq!(run(&[]), Ok(None));
+        assert_eq!(run(&["--tty"]), size(24, 80));
+        assert_eq!(run(&["--tty", "--tty-size", "50x132"]), size(50, 132));
+        assert_eq!(run(&["--tty-size=40x100", "--tty"]), size(40, 100));
+        // After `--`, `--tty` belongs to the guest.
+        assert_eq!(run(&["--", "--tty"]), Ok(None));
+        assert!(run(&["--tty-size", "50x132"]).is_err());
+        assert!(run(&["--tty", "--tty-size", "50"]).is_err());
+        assert!(run(&["--tty", "--tty-size", "0x80"]).is_err());
+        assert!(run(&["--tty", "--snapshot-roundtrip", "/tmp/b"]).is_err());
+
+        let control = parse_args([
+            "--tty",
+            "--control-socket",
+            "/tmp/w.sock",
+            "--blob-dir",
+            "/tmp/b",
+            "--exit-journal",
+            "/tmp/j",
+        ]);
+        match control.unwrap() {
+            WardenCommand::ControlSocket(a) => assert_eq!(a.tty, Some(TtySize::default())),
+            other => panic!("expected ControlSocket, got {other:?}"),
+        }
     }
 
     #[test]

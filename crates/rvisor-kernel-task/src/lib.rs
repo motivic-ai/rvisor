@@ -90,8 +90,8 @@ pub use restart::{
 pub use signal::{
     DEFAULT_MAX_RT_PENDING, DefaultSignalAction, DeliveredSignal, MINSIGSTKSZ_ARM64,
     PendingSignalQueue, PlainSigAction, QueuedSigInfo, SignalActionTable, SignalDisposition,
-    SignalQueueItem, default_signal_action, is_disposition_ignored, is_rt_signal, is_std_signal,
-    is_uncatchable, is_valid_signal,
+    SignalQueueItem, default_signal_action, is_disposition_ignored, is_job_control_signal,
+    is_rt_signal, is_std_signal, is_uncatchable, is_valid_signal,
 };
 pub use stw::{StopTheWorldCoordinator, StopWorldError, WorldStoppedGuard};
 pub use tables::{

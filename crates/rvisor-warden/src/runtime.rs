@@ -35,6 +35,7 @@ use crate::fs_mount::{FsSnapshotGuard, SandboxFs, SandboxFsConfig, WeakMmHost};
 use crate::image::ResolvedColdBoot;
 use crate::snapshot::{LiveRestoreInfo, LiveSnapshotOps, LiveSnapshotState};
 use crate::tasks::WardenSpawner;
+use crate::tty::{TtyHandle, TtySize};
 
 /// Default 2 MiB (512 x 4 KiB pages) slab size for `ExtentPool` anonymous backing
 /// regions so large multi-megabyte guest working sets avoid per-page `memfd` FD
@@ -215,6 +216,7 @@ pub struct RunningSandbox {
     completed: bool,
     live_snapshot: Arc<dyn LiveSnapshotOps>,
     fs_guard: FsSnapshotGuard,
+    tty: Option<TtyHandle>,
 }
 
 impl RunningSandbox {
@@ -839,6 +841,7 @@ impl RunningSandbox {
 
         let (init_files, init_fs_ctx) = fs.init_task_files(&setup_thread);
         let fs_guard = fs.snapshot_guard();
+        let tty = fs.tty_handle();
 
         // Release the setup thread's quiescence registration before spawning the runner
         // so the setup thread never pins reclamation epochs or STW safe points.
@@ -1058,7 +1061,16 @@ impl RunningSandbox {
             completed: false,
             live_snapshot,
             fs_guard,
+            tty,
         })
+    }
+
+    /// Set the window size of the sandbox's terminal (`SandboxFsConfig::tty`); its
+    /// foreground process group gets `SIGWINCH`. Does nothing without a terminal.
+    pub fn resize_tty(&self, size: TtySize) {
+        if let Some(tty) = &self.tty {
+            tty.resize(size);
+        }
     }
 
     /// Take a live stop-the-world snapshot (`Full` or `Delta`) of this running sandbox

@@ -23,6 +23,7 @@ use crate::error::WardenError;
 use crate::fs_mount::{RootSource, SandboxFsConfig};
 use crate::image::{ResolvedColdBoot, resolve_direct_elf, resolve_rootfs_elf};
 use crate::runtime::{RunningSandbox, SandboxCompletion, set_console_sink};
+use crate::tty::HostTerminal;
 
 const SIGNAL_POLL_SLICE: Duration = Duration::from_millis(20);
 const SNAPSHOT_READY_TIMEOUT: Duration = Duration::from_secs(10);
@@ -43,12 +44,13 @@ pub fn run_direct(args: &DirectRunArgs) -> Result<i32, WardenError> {
         Some(dir) => RootSource::HostDir(dir.clone()),
         None => RootSource::Empty,
     };
-    run_direct_with_launcher(args, |boot| {
-        RunningSandbox::launch_with_fs(
-            args.platform,
-            boot,
-            SandboxFsConfig::with_root(root.clone()),
-        )
+    let host_tty = args.tty.and_then(|_| HostTerminal::enter());
+    let fs = SandboxFsConfig {
+        tty: host_tty.as_ref().and_then(HostTerminal::size).or(args.tty),
+        ..SandboxFsConfig::with_root(root)
+    };
+    run_direct_inner(args, host_tty.as_ref(), |boot| {
+        RunningSandbox::launch_with_fs(args.platform, boot, fs.clone())
     })
 }
 
@@ -270,8 +272,16 @@ fn run_direct_snapshot_roundtrip(
 
 /// Execute `<elf-path>` with an injectable sandbox launcher (supports portable
 /// in-process unit and integration tests alongside native execution).
-pub fn run_direct_with_launcher<F>(
+pub fn run_direct_with_launcher<F>(args: &DirectRunArgs, launcher: F) -> Result<i32, WardenError>
+where
+    F: FnMut(ResolvedColdBoot) -> Result<RunningSandbox, WardenError>,
+{
+    run_direct_inner(args, None, launcher)
+}
+
+fn run_direct_inner<F>(
     args: &DirectRunArgs,
+    host_tty: Option<&HostTerminal>,
     mut launcher: F,
 ) -> Result<i32, WardenError>
 where
@@ -303,6 +313,9 @@ where
             } else {
                 let _ = sandbox.send_sigkill();
             }
+        }
+        if let Some(size) = host_tty.and_then(HostTerminal::take_resize) {
+            sandbox.resize_tty(size);
         }
 
         if let Some(comp) = sandbox.recv_completion_timeout(SIGNAL_POLL_SLICE) {

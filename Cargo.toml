@@ -87,6 +87,11 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring",
 # External dependencies (devex swath: safe SIGTERM/SIGINT handling for local stack cleanup; 0 proc-macros)
 signal-hook = { version = "0.3", default-features = false }
 
+# External dependencies (kernel swath: `rvisor-warden --tty` reads and sets the host terminal's
+# mode and window size without unsafe, and its test opens a host pty; already in the lock file
+# through wasmtime; 0 proc-macros)
+rustix = { version = "1", default-features = false, features = ["std", "termios", "pty"] }
+
 # External dependencies (shared RPC transport `rvisor-rpc`, Issue #98: mio event loop + rustls-pki-types; 0 proc-macros)
 mio = { version = "1.0", features = ["net", "os-poll"] }
 rustls-pki-types = { version = "1", features = ["std"] }

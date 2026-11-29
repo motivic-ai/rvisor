@@ -1251,6 +1251,7 @@ dependencies = [
 name = "rvisor-warden"
 version = "0.1.0"
 dependencies = [
+ "rustix",
  "rvisor-blob",
  "rvisor-image",
  "rvisor-kernel-abi",

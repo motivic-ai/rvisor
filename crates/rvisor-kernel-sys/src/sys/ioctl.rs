@@ -1,5 +1,5 @@
 //! `ioctl(2)` — handle `FIONREAD`, `FIONBIO`, `SIOCGIF*` interface queries via
-//! `NetSubsystem::socket_ifreq_ioctl`, and fall back to `Vfs::ioctl`.
+//! `NetSubsystem::socket_ifreq_ioctl`, terminal ioctls (`_tty`), and fall back to `Vfs::ioctl`.
 
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_abi::fcntl::O_NONBLOCK;
@@ -12,6 +12,7 @@ use rvisor_kernel_net::sockabi::{
 };
 
 use crate::sys::_sock::{fd_from_arg, require_vfs};
+use crate::sys::_tty::{is_tty_ioctl, tty_ioctl};
 use crate::{SyscallArgs, SyscallCtx, SyscallOutcome};
 
 pub const SYSCALL_NAME: &str = "ioctl";
@@ -121,6 +122,7 @@ pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
                 Err(err) => err.into(),
             }
         }
+        c if is_tty_ioctl(c) => tty_ioctl(ctx, vfs, fd_table, fd, cmd, arg),
         _ => match vfs.ioctl(ctx.thread, fd_table, fd, cmd, arg) {
             Ok(v) => SyscallOutcome::Return(v),
             Err(err) => err.into(),

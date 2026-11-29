@@ -552,7 +552,7 @@ pub fn run_task_loop_with_services<H: RunLoopHooks>(
                             stats,
                         });
                     }
-                    SignalDeliveryResult::Stopped { .. } => {
+                    SignalDeliveryResult::Stopped { signo } => {
                         let (returned_owner, maybe_exit) = wait_while_stopped(
                             platform,
                             vcpu,
@@ -561,6 +561,8 @@ pub fn run_task_loop_with_services<H: RunLoopHooks>(
                             thread_group,
                             thread,
                             &mut stats,
+                            signo,
+                            services.kernel,
                         )?;
                         owner = returned_owner;
                         if let Some(exit) = maybe_exit {
@@ -807,7 +809,7 @@ pub fn run_task_loop_with_services<H: RunLoopHooks>(
                                     stats,
                                 });
                             }
-                            SignalDeliveryResult::Stopped { .. } => {
+                            SignalDeliveryResult::Stopped { signo } => {
                                 let (returned_owner, maybe_exit) = wait_while_stopped(
                                     platform,
                                     vcpu,
@@ -816,6 +818,8 @@ pub fn run_task_loop_with_services<H: RunLoopHooks>(
                                     thread_group,
                                     thread,
                                     &mut stats,
+                                    signo,
+                                    services.kernel,
                                 )?;
                                 owner = returned_owner;
                                 if let Some(exit) = maybe_exit {
@@ -1124,6 +1128,11 @@ fn drain_task_deferred_with_hooks<H: RunLoopHooks>(
 /// clean safe point (with its real `blocked_mask` restored for inspection /
 /// snapshotting) and then RE-ENTER the stopped wait after unparking. Unrelated
 /// signals remain queued without resuming or busy-spinning the stopped task.
+///
+/// The parent is told of the stop and of the continue (`SIGCHLD`, `WUNTRACED` /
+/// `WCONTINUED`). A terminal stop signal does not stop a member of an orphaned
+/// process group: nobody could continue it.
+#[allow(clippy::too_many_arguments)]
 fn wait_while_stopped(
     platform: &dyn Platform,
     vcpu: VcpuId,
@@ -1132,7 +1141,22 @@ fn wait_while_stopped(
     thread_group: Handle<ThreadGroup>,
     thread: &mut RegisteredThread,
     stats: &mut RunLoopStats,
+    signo: i32,
+    kernel: Option<&Arc<Kernel>>,
 ) -> Result<(PrivateOwner<Task>, Option<TaskExit>), PlatformError> {
+    if signo != SIGSTOP
+        && tasks
+            .thread_group_pgid_sid(thread_group)
+            .is_some_and(|(pgid, _)| tasks.is_orphaned_process_group(pgid))
+    {
+        return Ok((owner, None));
+    }
+    let notify = |stopped_by: Option<i32>, thread: &RegisteredThread| match (kernel, stopped_by) {
+        (Some(k), _) => k.job_state_changed(thread_group, stopped_by, thread),
+        (None, Some(signo)) => tasks.notify_group_stopped(thread_group, signo, thread),
+        (None, None) => tasks.notify_group_continued(thread_group, thread),
+    };
+    notify(Some(signo), thread);
     let saved_blocked = tasks.blocked_mask(&owner);
     // Block all catchable signals EXCEPT `SIGCONT` while waiting in stopped state
     // so unrelated unblocked signals do not wake/spin the waiter, while `SIGKILL`
@@ -1178,6 +1202,9 @@ fn wait_while_stopped(
         if pending.contains(SIGCONT) {
             let maybe_exit = consume_uncaught_sigcont(tasks, &owner, thread_group, thread);
             tasks.set_blocked_mask(&mut owner, saved_blocked);
+            if maybe_exit.is_none() {
+                notify(None, thread);
+            }
             return Ok((owner, maybe_exit));
         }
         if pending.contains(SIGSTOP) {
@@ -1203,6 +1230,7 @@ fn wait_while_stopped(
                         let _ = tasks.queue_task_signal(owner.handle(), SIGCONT, sig.info, thread);
                     }
                     tasks.set_blocked_mask(&mut owner, saved_blocked);
+                    notify(None, thread);
                     return Ok((owner, None));
                 }
             }

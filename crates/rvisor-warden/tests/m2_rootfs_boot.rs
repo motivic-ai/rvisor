@@ -239,6 +239,7 @@ fn run_in_process(root: RootSource, args: &[&str], job: JobId) -> String {
     let fs = SandboxFsConfig {
         root,
         guest: GuestFsConfig::new(job, "tmpl", "region", JobTier::OnDemand),
+        tty: None,
     };
     let mut sandbox =
         RunningSandbox::launch_with_fs(PlatformBackend::Auto, boot, fs).expect("launch");

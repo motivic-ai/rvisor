@@ -9,7 +9,8 @@ use std::time::Duration;
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_abi::signal::{
     KernelSigAction, SA_RESETHAND, SIG_BLOCK, SIG_DFL, SIG_IGN, SIG_SETMASK, SIG_UNBLOCK, SIGCHLD,
-    SIGKILL, SS_DISABLE, SS_ONSTACK, SigInfo, SigSet, SignalStack,
+    SIGCONT, SIGKILL, SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU, SS_DISABLE, SS_ONSTACK, SigInfo, SigSet,
+    SignalStack,
 };
 use rvisor_kernel_arch::arm64::{FpState, GeneralRegs, Regs};
 use rvisor_kernel_core::kind::{
@@ -34,8 +35,8 @@ use crate::restart::{RESTART_FLAG_ACTIVE, RestartKind, RestartRecord};
 use crate::signal::{
     DEFAULT_MAX_RT_PENDING, DeliveredSignal, MINSIGSTKSZ_ARM64, PendingSignalQueue, QueuedSigInfo,
     SignalActionTable, SignalDisposition, SignalQueueItem, default_signal_action,
-    is_default_siginfo, is_disposition_ignored, is_rt_signal, is_std_signal, is_uncatchable,
-    is_valid_signal,
+    is_default_siginfo, is_disposition_ignored, is_job_control_signal, is_rt_signal, is_std_signal,
+    is_uncatchable, is_valid_signal,
 };
 use crate::wait::{SleepResult, TaskWaiterTable, WaitKind, WaitResult, WaitTicket};
 use crate::wait_queue::{DeferredAction, DeferredItem, NotifyResult, WaitTable, WakeKind};
@@ -2371,6 +2372,8 @@ impl TaskTables {
             return Err(Errno::EINVAL);
         }
         info.signo = signo;
+        let continues_stopped =
+            is_job_control_signal(signo) && self.cancel_opposing_job_signals(tg, signo, thread);
 
         let needs_item = is_rt_signal(signo) || !is_default_siginfo(&info);
         let item_draft = if needs_item {
@@ -2395,8 +2398,9 @@ impl TaskTables {
 
         // Check ignore disposition: on Linux, if handler is SIG_IGN (or default
         // ignore) and no task in the group masks the signal (e.g. for sigwait),
-        // drop immediately without queuing or waking sleepers.
-        if !is_uncatchable(signo) {
+        // drop immediately without queuing or waking sleepers. A stopped group
+        // takes `SIGCONT` whatever its disposition.
+        if !is_uncatchable(signo) && !continues_stopped {
             let sh = tg_guard.read(&self.tg_sig_state).signal_handlers;
             let bit = SigSet::of(signo).0;
             let ignored = self
@@ -2516,6 +2520,49 @@ impl TaskTables {
         }
 
         Ok(true)
+    }
+
+    /// Generating `SIGCONT` discards the group's pending stop signals and
+    /// generating a stop signal discards its pending `SIGCONT`, as on Linux.
+    /// Returns `true` when `signo` is `SIGCONT` and the group is stopped.
+    fn cancel_opposing_job_signals(
+        &self,
+        tg: Handle<ThreadGroup>,
+        signo: i32,
+        thread: &RegisteredThread,
+    ) -> bool {
+        let cancels: &[i32] = if signo == SIGCONT {
+            &[SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU]
+        } else {
+            &[SIGCONT]
+        };
+        let mut freed = Vec::new();
+        let stopped = {
+            let Some(mut tg_guard) = self.tg_signal_lock.write(&self.thread_groups, tg) else {
+                return false;
+            };
+            let state = *tg_guard.read(&self.tg_sig_state);
+            let mut pending = state.pending;
+            for &s in cancels {
+                if pending.pending_std & SigSet::of(s).0 != 0 {
+                    let (_, item) =
+                        self.dequeue_signo_from_queue_locked(&mut tg_guard, &mut pending, s, thread);
+                    freed.extend(item);
+                }
+            }
+            if pending != state.pending {
+                tg_guard.write(&self.tg_sig_state).pending = pending;
+                if let Some(a) = self.tg_atomics.get_guarded(&self.thread_groups, tg) {
+                    a.pending_summary
+                        .store(pending.pending_mask().0, Ordering::Release);
+                }
+            }
+            state.stopped != 0
+        };
+        for item in freed {
+            let _ = self.signal_items.free(thread, item);
+        }
+        signo == SIGCONT && stopped
     }
 
     /// Lock-free fast check: returns `true` if `task` currently has any

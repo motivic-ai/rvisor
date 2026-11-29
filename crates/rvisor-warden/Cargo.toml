@@ -26,6 +26,9 @@ rvisor-warden-snapshot = { workspace = true }
 rvisor-worker-pager = { workspace = true }
 signal-hook = { workspace = true }
 
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true }
+
 [dev-dependencies]
 rvisor-kernel-arch = { workspace = true }
 rvisor-kernel-core = { workspace = true, features = ["test-host"] }
