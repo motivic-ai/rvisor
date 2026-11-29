@@ -17,6 +17,7 @@ use crate::abi::{S_ALLPERMS, S_IFDIR};
 use crate::fs::{CreateInodeSpec, Filesystem, FilesystemConfig, FsBacking};
 use crate::memfs::MemFileStore;
 use crate::name::host_to_errno;
+use crate::ops::FileKind;
 
 /// Default `tmpfs` byte cap (`64 MiB`).
 pub const DEFAULT_TMPFS_MAX_BYTES: u64 = 64 * 1024 * 1024;
@@ -178,10 +179,20 @@ impl FsBacking for TmpFsBacking {
         }
     }
 
-    fn on_inode_free(&self, _ino: u64, backend_id: u64) {
+    fn on_inode_free_with_thread(
+        &self,
+        _thread: &RegisteredThread,
+        _ino: u64,
+        _inode: Handle<Inode>,
+        file_kind: FileKind,
+        backend_id: u64,
+        _nlink: u32,
+    ) {
         self.release_inode_reservation();
-        let freed = self.store.remove_buffer_len(backend_id);
-        self.sub_bytes(freed as u64);
+        if file_kind == FileKind::REGULAR && backend_id != 0 {
+            let freed = self.store.remove_buffer_len(backend_id);
+            self.sub_bytes(freed as u64);
+        }
     }
 }
 

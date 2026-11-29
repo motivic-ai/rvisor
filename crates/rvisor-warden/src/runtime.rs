@@ -45,14 +45,15 @@ const OBJECT_ID_RAW_MASK: u64 = (1u64 << 60) - 1;
 /// Selectable native guest execution [`Platform`] backend.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
 pub enum PlatformBackend {
-    /// Host default portable backend (`PtracePlatform` on Linux `aarch64` / `x86_64`).
+    /// Host default backend (`SeccompTrapPlatform` on Linux `x86_64` and `aarch64`), overridable via
+    /// `RVISOR_PLATFORM=auto|systrap|ptrace` (plus `kvm` on `x86_64`).
     #[default]
     Auto,
     /// Linux `ptrace`-based userspace interception (`linux/aarch64` and `linux/x86_64`).
     Ptrace,
     /// Linux `/dev/kvm` hardware-virtualized guest execution (`linux/x86_64`).
     Kvm,
-    /// Linux seccomp-BPF SIGSYS trap backend (`linux/x86_64`).
+    /// Linux seccomp-BPF SIGSYS trap backend (`linux/aarch64` and `linux/x86_64`).
     SeccompTrap,
 }
 
@@ -175,8 +176,61 @@ pub struct RunningSandbox {
 }
 
 impl RunningSandbox {
+    /// Resolve `PlatformBackend::Auto` using `RVISOR_PLATFORM` (ignored when an explicit
+    /// `PlatformBackend::{Ptrace, Kvm, SeccompTrap}` variant is passed via the Rust API).
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn resolve_auto_backend() -> Result<PlatformBackend, WardenError> {
+        let selected = match std::env::var("RVISOR_PLATFORM") {
+            Ok(v) => v.trim().to_ascii_lowercase(),
+            Err(std::env::VarError::NotPresent) => String::new(),
+            Err(std::env::VarError::NotUnicode(_)) => {
+                return Err(WardenError::Cli(
+                    "RVISOR_PLATFORM must be valid UTF-8 on linux/x86_64 (expected one of: auto, systrap, kvm, ptrace)"
+                        .into(),
+                ));
+            }
+        };
+        match selected.as_str() {
+            "" | "auto" | "systrap" | "seccomp-trap" => Ok(PlatformBackend::SeccompTrap),
+            "kvm" => Ok(PlatformBackend::Kvm),
+            "ptrace" => Ok(PlatformBackend::Ptrace),
+            other => Err(WardenError::Cli(format!(
+                "unsupported RVISOR_PLATFORM={other:?} on linux/x86_64 (expected one of: auto, systrap, kvm, ptrace)"
+            ))),
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn resolve_auto_backend() -> Result<PlatformBackend, WardenError> {
+        let selected = match std::env::var("RVISOR_PLATFORM") {
+            Ok(v) => v.trim().to_ascii_lowercase(),
+            Err(std::env::VarError::NotPresent) => String::new(),
+            Err(std::env::VarError::NotUnicode(_)) => {
+                return Err(WardenError::Cli(
+                    "RVISOR_PLATFORM must be valid UTF-8 on linux/aarch64 (expected one of: auto, systrap, ptrace)"
+                        .into(),
+                ));
+            }
+        };
+        match selected.as_str() {
+            "" | "auto" | "systrap" | "seccomp-trap" => Ok(PlatformBackend::SeccompTrap),
+            "ptrace" => Ok(PlatformBackend::Ptrace),
+            other => Err(WardenError::Cli(format!(
+                "unsupported RVISOR_PLATFORM={other:?} on linux/aarch64 (expected one of: auto, systrap, ptrace)"
+            ))),
+        }
+    }
+
+    #[cfg(not(all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )))]
+    fn resolve_auto_backend() -> Result<PlatformBackend, WardenError> {
+        Ok(PlatformBackend::Ptrace)
+    }
+
     /// Launch a resolved cold-boot ELF binary on the host's default native guest
-    /// [`Platform`] backend (`PtracePlatform` on Linux `aarch64` and `x86_64`).
+    /// [`Platform`] backend (`SeccompTrapPlatform` on Linux `x86_64` and `aarch64`), honoring `RVISOR_PLATFORM=auto|systrap|kvm|ptrace`.
     ///
     /// Returns [`WardenError::UnsupportedPlatform`] on host OS/architectures without
     /// a supported native guest execution backend.
@@ -185,12 +239,19 @@ impl RunningSandbox {
     }
 
     /// Launch a resolved cold-boot ELF binary on the explicitly chosen [`PlatformBackend`].
+    ///
+    /// Explicit variants (`Ptrace`, `Kvm`, `SeccompTrap`) ignore `RVISOR_PLATFORM`;
+    /// only `PlatformBackend::Auto` consults it.
     pub fn launch_on_backend(
         backend: PlatformBackend,
         boot: ResolvedColdBoot,
     ) -> Result<Self, WardenError> {
         let registry = ensure_host_initialized();
-        match backend {
+        let resolved = match backend {
+            PlatformBackend::Auto => Self::resolve_auto_backend()?,
+            explicit => explicit,
+        };
+        match resolved {
             PlatformBackend::Auto | PlatformBackend::Ptrace => {
                 Self::launch_ptrace_with_registry(registry, boot)
             }
@@ -251,7 +312,10 @@ impl RunningSandbox {
         })
     }
 
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
     fn launch_systrap_with_registry(
         registry: Arc<BackingRegistry>,
         boot: ResolvedColdBoot,
@@ -262,7 +326,10 @@ impl RunningSandbox {
         Self::launch_with_platform(platform, boot)
     }
 
-    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    #[cfg(not(all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )))]
     fn launch_systrap_with_registry(
         _registry: Arc<BackingRegistry>,
         _boot: ResolvedColdBoot,
@@ -270,12 +337,13 @@ impl RunningSandbox {
         Err(WardenError::UnsupportedPlatform {
             os: std::env::consts::OS,
             arch: std::env::consts::ARCH,
-            detail: "native SeccompTrapPlatform execution currently requires linux/x86_64",
+            detail: "native SeccompTrapPlatform execution requires linux/aarch64 or linux/x86_64",
         })
     }
 
     /// Restore a live sandbox lazily from `manifest_id` in `store` on the host's
-    /// default native [`Platform`] backend (`PtracePlatform` on Linux `aarch64`/`x86_64`).
+    /// default native [`Platform`] backend (`SeccompTrapPlatform` on Linux `x86_64` and
+    /// `aarch64`), honoring `RVISOR_PLATFORM=auto|systrap|kvm|ptrace`.
     pub fn restore_native(
         store: &Arc<dyn BlobStore>,
         manifest_id: &BlobId,
@@ -285,6 +353,9 @@ impl RunningSandbox {
     }
 
     /// Restore a live sandbox lazily from `manifest_id` in `store` on the chosen [`PlatformBackend`].
+    ///
+    /// Explicit variants (`Ptrace`, `Kvm`, `SeccompTrap`) ignore `RVISOR_PLATFORM`;
+    /// only `PlatformBackend::Auto` consults it.
     pub fn restore_on_backend(
         backend: PlatformBackend,
         store: &Arc<dyn BlobStore>,
@@ -292,7 +363,11 @@ impl RunningSandbox {
         options: RestoreOptions,
     ) -> Result<(Self, LiveRestoreInfo), WardenError> {
         let registry = ensure_host_initialized();
-        match backend {
+        let resolved = match backend {
+            PlatformBackend::Auto => Self::resolve_auto_backend()?,
+            explicit => explicit,
+        };
+        match resolved {
             PlatformBackend::Auto | PlatformBackend::Ptrace => {
                 Self::restore_ptrace_with_registry(registry, store, manifest_id, options)
             }
@@ -365,7 +440,10 @@ impl RunningSandbox {
         })
     }
 
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
     fn restore_systrap_with_registry(
         registry: Arc<BackingRegistry>,
         store: &Arc<dyn BlobStore>,
@@ -378,7 +456,10 @@ impl RunningSandbox {
         Self::restore_with_platform(platform, store, manifest_id, options)
     }
 
-    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    #[cfg(not(all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )))]
     fn restore_systrap_with_registry(
         _registry: Arc<BackingRegistry>,
         _store: &Arc<dyn BlobStore>,
@@ -388,7 +469,7 @@ impl RunningSandbox {
         Err(WardenError::UnsupportedPlatform {
             os: std::env::consts::OS,
             arch: std::env::consts::ARCH,
-            detail: "native SeccompTrapPlatform restore currently requires linux/x86_64",
+            detail: "native SeccompTrapPlatform restore requires linux/aarch64 or linux/x86_64",
         })
     }
 
@@ -884,7 +965,6 @@ impl RunningSandbox {
             profile_recorder,
             backings,
         });
-
         Ok(Self {
             quiescence,
             control,
