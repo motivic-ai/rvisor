@@ -155,6 +155,16 @@ impl Signals {
     /// Forward window-size changes; on an exit signal restore the terminal, terminate
     /// `ephemeral` and exit with 128 + the signal.
     fn watch(mut self, writer: ConsoleWriter, ephemeral: Option<Arc<Ephemeral>>) {
+        // One sender of sizes, which reads the size when it sends, so the latest one wins and
+        // the signal thread never waits on the stream.
+        let (resized, resizes) = std::sync::mpsc::channel::<()>();
+        let resize_writer = writer.clone();
+        thread::spawn(move || {
+            while resizes.recv().is_ok() {
+                while resizes.try_recv().is_ok() {}
+                send_window_size(&resize_writer);
+            }
+        });
         thread::spawn(move || {
             loop {
                 if let Some(signal) = self.exit_signal() {
@@ -167,8 +177,7 @@ impl Signals {
                     process::exit(128 + signal);
                 }
                 if self.winch.swap(false, Ordering::AcqRel) {
-                    let writer = writer.clone();
-                    thread::spawn(move || send_window_size(&writer));
+                    let _ = resized.send(());
                 }
                 let mut woken = [0u8; 64];
                 match self.wake.read(&mut woken) {
