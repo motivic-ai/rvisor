@@ -10,7 +10,12 @@
 //!   `backward` (exit 3).
 //! - `vdso_clock watch <ms>`: prints `ready`, reads through musl until its own
 //!   clock has advanced `ms` milliseconds, then prints
-//!   `ok reads=<n> max_gap_ns=<g>` (exit 0), or `backward` (exit 3).
+//!   `ok reads=<n> max_gap_ns=<g> clone_gen=<c> sys_before=<ns> fast=<ns> sys_after=<ns>`
+//!   (exit 0), or `backward` (exit 3). `clone_gen` is the `vvar` page's clone
+//!   generation; `fast` is one more musl read between two raw syscall reads.
+//! - `vdso_clock fork <n>` / `vdso_clock thread <n>`: a forked child or a second
+//!   thread does the `libc <n>` run (its `ok` line), around which the parent prints
+//!   `parent before_ns=<ns> after_ns=<ns>` from its own musl reads (exit 0).
 
 #![no_main]
 
@@ -35,6 +40,25 @@ unsafe extern "C" {
     fn syscall(nr: c_long, ...) -> c_long;
     fn getauxval(kind: u64) -> u64;
     fn write(fd: c_int, buf: *const c_void, count: usize) -> isize;
+    fn fork() -> c_int;
+    fn waitpid(pid: c_int, status: *mut c_int, options: c_int) -> c_int;
+    fn _exit(code: c_int) -> !;
+    fn pthread_create(
+        t: *mut usize,
+        attr: *const c_void,
+        f: extern "C" fn(*mut c_void) -> *mut c_void,
+        arg: *mut c_void,
+    ) -> c_int;
+    fn pthread_join(t: usize, ret: *mut *mut c_void) -> c_int;
+}
+
+/// Clone generation in the `vvar` page, which sits one page below the vDSO image.
+fn vvar_clone_generation() -> u64 {
+    let ehdr = unsafe { getauxval(AT_SYSINFO_EHDR) };
+    if ehdr == 0 {
+        return u64::MAX;
+    }
+    unsafe { ((ehdr - 4096 + 0x30) as *const u64).read_volatile() }
 }
 
 fn libc_now() -> u64 {
@@ -51,7 +75,7 @@ fn syscall_now() -> u64 {
 
 /// Stack-only line buffer so output costs exactly one `write` and no allocation.
 struct Line {
-    buf: [u8; 128],
+    buf: [u8; 256],
     len: usize,
 }
 
@@ -69,7 +93,7 @@ impl std::fmt::Write for Line {
 
 fn emit(args: std::fmt::Arguments<'_>) {
     let mut line = Line {
-        buf: [0; 128],
+        buf: [0; 256],
         len: 0,
     };
     let _ = line.write_fmt(args);
@@ -116,7 +140,55 @@ fn watch(ms: u64) -> c_int {
         prev = t;
         reads += 1;
     }
-    emit(format_args!("ok reads={reads} max_gap_ns={max_gap}\n"));
+    let clone_gen = vvar_clone_generation();
+    let (sys_before, fast, sys_after) = (syscall_now(), libc_now(), syscall_now());
+    emit(format_args!(
+        "ok reads={reads} max_gap_ns={max_gap} clone_gen={clone_gen} \
+         sys_before={sys_before} fast={fast} sys_after={sys_after}\n"
+    ));
+    0
+}
+
+fn forked(n: u64) -> c_int {
+    let before = libc_now();
+    let pid = unsafe { fork() };
+    if pid < 0 {
+        return 4;
+    }
+    if pid == 0 {
+        unsafe { _exit(timed(n, libc_now)) };
+    }
+    let mut status: c_int = -1;
+    if unsafe { waitpid(pid, &mut status, 0) } != pid || status != 0 {
+        return 5;
+    }
+    emit(format_args!(
+        "parent before_ns={before} after_ns={}\n",
+        libc_now()
+    ));
+    0
+}
+
+extern "C" fn thread_main(n: *mut c_void) -> *mut c_void {
+    timed(n as u64, libc_now) as usize as *mut c_void
+}
+
+fn threaded(n: u64) -> c_int {
+    let before = libc_now();
+    let mut thread = 0usize;
+    let mut code: *mut c_void = std::ptr::null_mut();
+    if unsafe { pthread_create(&mut thread, std::ptr::null(), thread_main, n as *mut c_void) } != 0
+        || unsafe { pthread_join(thread, &mut code) } != 0
+    {
+        return 4;
+    }
+    if !code.is_null() {
+        return 5;
+    }
+    emit(format_args!(
+        "parent before_ns={before} after_ns={}\n",
+        libc_now()
+    ));
     0
 }
 
@@ -135,6 +207,8 @@ pub extern "C" fn main(argc: c_int, argv: *const *const c_char) -> c_int {
         b"libc" => timed(n, libc_now),
         b"syscall" => timed(n, syscall_now),
         b"watch" => watch(n),
+        b"fork" => forked(n),
+        b"thread" => threaded(n),
         _ => 2,
     }
 }

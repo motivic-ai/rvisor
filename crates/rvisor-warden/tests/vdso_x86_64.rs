@@ -5,7 +5,9 @@
 //! `PtracePlatform`, and `KvmPlatform` when `/dev/kvm` is accessible): a static musl
 //! guest reads `CLOCK_MONOTONIC` 100,000 times through `AT_SYSINFO_EHDR` without one
 //! trap, inside the host's clock window, and stays on the fast path, monotonic and
-//! dead-time-free across a live snapshot, restore and clone.
+//! dead-time-free across a live snapshot and a start from its manifest (resume and
+//! clone, the `RunningSandbox::restore_*` entry that `StartFromManifest` uses), where
+//! the fresh `vvar` page follows the rebased clocks and carries the new sandbox epoch.
 
 #[path = "support/guest.rs"]
 mod guest;
@@ -92,9 +94,14 @@ fn vdso_x86_64_100k_clock_gettime_calls_never_trap_on_any_backend() {
     }
 }
 
-/// Wait for a `watch` guest to finish and return its `max_gap_ns`, asserting it stayed
-/// on the vDSO fast path (`reads` far above the syscall count).
-fn finish_watch(guard: &ConsoleGuard, backend: PlatformBackend, mut sb: RunningSandbox) -> u64 {
+/// Far above the 10 ms a vDSO clock may run ahead of or behind the syscall clock
+/// before tracking falls back, far below the 1.5 s the snapshot spends dead.
+const MAX_SKEW_NS: u64 = 100_000_000;
+
+/// Wait for a `watch` guest to finish and return its result line, asserting it stayed
+/// on the vDSO fast path (`reads` far above the syscall count) and that its vDSO clock
+/// is its syscall clock.
+fn finish_watch(guard: &ConsoleGuard, backend: PlatformBackend, mut sb: RunningSandbox) -> String {
     let comp = sb.recv_completion_timeout(WAIT).expect("guest exits");
     let out = guard.console.text();
     assert_eq!(
@@ -115,7 +122,16 @@ fn finish_watch(guard: &ConsoleGuard, backend: PlatformBackend, mut sb: RunningS
         field(line, "reads") > 100 * syscalls.max(1),
         "{backend:?}: guest is trapping clock reads: {line} with {syscalls} syscalls"
     );
-    field(line, "max_gap_ns")
+    let (before, fast, after) = (
+        field(line, "sys_before"),
+        field(line, "fast"),
+        field(line, "sys_after"),
+    );
+    assert!(
+        before <= fast + MAX_SKEW_NS && fast <= after + MAX_SKEW_NS,
+        "{backend:?}: vDSO clock {fast} is not the syscall clock {before}..{after}"
+    );
+    line.to_owned()
 }
 
 #[test]
@@ -142,11 +158,13 @@ fn vdso_x86_64_clock_stays_fast_and_monotonic_across_snapshot_restore_and_clone(
                 CaptureOptions::durable_full(JobId::new(8, 1), HostArch::X86_64),
             )
             .expect("snapshot");
-        let src_gap = finish_watch(&guard, backend, orig);
+        let src = finish_watch(&guard, backend, orig);
+        let src_gap = field(&src, "max_gap_ns");
         assert!(
             src_gap < 1_000_000_000,
             "{backend:?}: source gap {src_gap} ns"
         );
+        let src_epoch = field(&src, "clone_gen");
 
         // Dead for 1.5 s: the restored clock must neither go backward (the guest exits 3)
         // nor include the time it was not running.
@@ -159,14 +177,38 @@ fn vdso_x86_64_clock_stays_fast_and_monotonic_across_snapshot_restore_and_clone(
             ),
         ] {
             guard.console.clear();
-            let (restored, _) =
+            let host_before = monotonic_nanos();
+            let (restored, info) =
                 RunningSandbox::restore_on_backend(backend, &store, &snap.manifest_id, opts)
                     .expect("restore");
-            let gap = finish_watch(&guard, backend, restored);
+            let line = finish_watch(&guard, backend, restored);
+            let host_after = monotonic_nanos();
+            let gap = field(&line, "max_gap_ns");
             assert!(
                 gap < 1_000_000_000,
                 "{backend:?} {name}: restored clock jumped {gap} ns"
             );
+
+            // The guest's clocks are the host's minus the time it was dead.
+            let behind_host = info.clock_offsets.monotonic_offset_ns.unsigned_abs();
+            assert!(
+                info.clock_offsets.monotonic_offset_ns < 0 && behind_host >= 1_500_000_000,
+                "{backend:?} {name}: {:?}",
+                info.clock_offsets
+            );
+            let (first, last) = (field(&line, "sys_before"), field(&line, "sys_after"));
+            assert!(
+                host_before - behind_host <= first && last <= host_after - behind_host,
+                "{backend:?} {name}: guest clock {first}..{last} outside the rebased window"
+            );
+
+            let epoch = field(&line, "clone_gen");
+            assert_eq!(epoch, info.sandbox_epoch, "{backend:?} {name}");
+            if name == "clone" {
+                assert!(epoch > src_epoch, "{backend:?}: clone kept epoch {epoch}");
+            } else {
+                assert_eq!(epoch, src_epoch, "{backend:?}: resume changed the epoch");
+            }
         }
     }
 }
