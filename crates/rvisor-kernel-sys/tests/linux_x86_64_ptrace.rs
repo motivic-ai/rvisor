@@ -37,10 +37,12 @@ use rvisor_kernel_arch::x86_64::{
     syscall as x86_sys,
 };
 use rvisor_kernel_arch::{ArchKind, SignalFrameLayout};
-use rvisor_kernel_core::{Platform, VcpuConfig, VcpuId, init_host};
+use rvisor_kernel_core::{Platform, PlatformError, VcpuConfig, VcpuId, init_host};
 use rvisor_kernel_frames::{ExtentPool, PAGE_SIZE};
 use rvisor_kernel_mm::{MmConfig, MmManager};
-use rvisor_kernel_platform::{BackingRegistry, LinuxHost, PtracePlatform};
+use rvisor_kernel_platform::{
+    BackingRegistry, KvmPlatform, LinuxHost, PtracePlatform, SeccompTrapPlatform,
+};
 use rvisor_kernel_sys::{
     ElfLoadSpec, RunLoopHooks, SyscallArgs, TaskControl, TaskExit, load_static_elf64,
     run_task_loop_with_hooks,
@@ -51,12 +53,14 @@ use rvisor_kernel_task::{SpawnedTask, TaskHandleSet, TaskTables};
 const PAGE_U64: u64 = PAGE_SIZE as u64;
 
 // ============================================================================
-// Process-wide LinuxHost + PtracePlatform sharing one BackingRegistry
+// Process-wide LinuxHost + x86-64 Platforms sharing one BackingRegistry
 // ============================================================================
 
 struct X86HostState {
     host: &'static LinuxHost,
-    platform: Arc<PtracePlatform>,
+    ptrace: Arc<PtracePlatform>,
+    systrap: Option<Arc<SeccompTrapPlatform>>,
+    kvm: Option<Arc<KvmPlatform>>,
 }
 
 fn host_state() -> &'static X86HostState {
@@ -66,10 +70,26 @@ fn host_state() -> &'static X86HostState {
         let host: &'static LinuxHost =
             Box::leak(Box::new(LinuxHost::with_registry(Arc::clone(&registry))));
         let _ = init_host(host);
-        let platform = Arc::new(
-            PtracePlatform::with_registry(registry).expect("PtracePlatform::with_registry"),
+        let ptrace = Arc::new(
+            PtracePlatform::with_registry(Arc::clone(&registry))
+                .expect("PtracePlatform::with_registry"),
         );
-        X86HostState { host, platform }
+        let systrap = match SeccompTrapPlatform::with_registry(Arc::clone(&registry)) {
+            Ok(p) => Some(Arc::new(p)),
+            Err(PlatformError::Unsupported) => None,
+            Err(err) => panic!("SeccompTrapPlatform::with_registry failed unexpectedly: {err}"),
+        };
+        let kvm = match KvmPlatform::with_registry(registry) {
+            Ok(p) => Some(Arc::new(p)),
+            Err(PlatformError::Unsupported) => None,
+            Err(err) => panic!("KvmPlatform::with_registry failed unexpectedly: {err}"),
+        };
+        X86HostState {
+            host,
+            ptrace,
+            systrap,
+            kvm,
+        }
     })
 }
 
@@ -340,9 +360,7 @@ impl X86Asm {
 // Test 1: Live musl-static `x86_64-linux-musl/spinloop` on real PtracePlatform
 // ============================================================================
 
-#[test]
-fn live_x86_64_ptrace_musl_spinloop_sigterm_exits_zero() {
-    let platform = Arc::clone(&host_state().platform);
+fn run_musl_spinloop_sigterm_exits_zero<P: Platform + 'static>(platform: Arc<P>) {
     let fixture = load_x86_64_spinloop_fixture();
 
     let quiescence = QuiescenceDomain::new();
@@ -527,10 +545,9 @@ fn live_x86_64_ptrace_musl_spinloop_sigterm_exits_zero() {
 //         `arch_prctl` TLS + 128B red zone + live XMM0/XMM7/XMM15 preservation
 // ============================================================================
 
-#[test]
-fn live_x86_64_ptrace_raw_sigaction_no_sa_restorer_trampoline_and_xmm_preservation() {
-    let platform = Arc::clone(&host_state().platform);
-
+fn run_raw_sigaction_no_sa_restorer_trampoline_and_xmm_preservation<P: Platform + 'static>(
+    platform: Arc<P>,
+) {
     let code_page = 0x0000_0000_0040_0000u64;
     let code_off = 0x100usize;
     let data_page = 0x0000_0000_0050_0000u64;
@@ -884,10 +901,7 @@ fn live_x86_64_ptrace_raw_sigaction_no_sa_restorer_trampoline_and_xmm_preservati
 // Test 3: Live `g1-adjacent` syscalls + `writev` on real x86-64 PtracePlatform
 // ============================================================================
 
-#[test]
-fn live_x86_64_ptrace_g1_adjacent_syscalls_and_writev() {
-    let platform = Arc::clone(&host_state().platform);
-
+fn run_g1_adjacent_syscalls_and_writev<P: Platform + 'static>(platform: Arc<P>) {
     let code_page = 0x0000_0000_0040_0000u64;
     let code_off = 0x100usize;
     let data_page = 0x0000_0000_0050_0000u64;
@@ -1071,11 +1085,10 @@ fn live_x86_64_ptrace_g1_adjacent_syscalls_and_writev() {
 //         runs handler via Rule H2 trampoline, returns `-EINTR` in `rax`
 // ============================================================================
 
-#[test]
-fn live_x86_64_ptrace_nanosleep_interrupted_by_sigterm_writes_rem_and_returns_eintr() {
+fn run_nanosleep_interrupted_by_sigterm_writes_rem_and_returns_eintr<P: Platform + 'static>(
+    platform: Arc<P>,
+) {
     use rvisor_kernel_abi::errno::Errno;
-
-    let platform = Arc::clone(&host_state().platform);
 
     let code_page = 0x0000_0000_0040_0000u64;
     let code_off = 0x100usize;
@@ -1284,4 +1297,104 @@ fn live_x86_64_ptrace_nanosleep_interrupted_by_sigterm_writes_rem_and_returns_ei
     mm.destroy_address_space(&thread, as_handle).unwrap();
     drop(mm);
     assert_eq!(pool.live_frames(), 0, "no ExtentPool frames leaked");
+}
+
+// ============================================================================
+// Platform test matrix: PtracePlatform, SeccompTrapPlatform, KvmPlatform
+// ============================================================================
+
+#[test]
+fn live_x86_64_ptrace_musl_spinloop_sigterm_exits_zero() {
+    run_musl_spinloop_sigterm_exits_zero(Arc::clone(&host_state().ptrace));
+}
+
+#[test]
+fn live_x86_64_ptrace_raw_sigaction_no_sa_restorer_trampoline_and_xmm_preservation() {
+    run_raw_sigaction_no_sa_restorer_trampoline_and_xmm_preservation(Arc::clone(
+        &host_state().ptrace,
+    ));
+}
+
+#[test]
+fn live_x86_64_ptrace_g1_adjacent_syscalls_and_writev() {
+    run_g1_adjacent_syscalls_and_writev(Arc::clone(&host_state().ptrace));
+}
+
+#[test]
+fn live_x86_64_ptrace_nanosleep_interrupted_by_sigterm_writes_rem_and_returns_eintr() {
+    run_nanosleep_interrupted_by_sigterm_writes_rem_and_returns_eintr(Arc::clone(
+        &host_state().ptrace,
+    ));
+}
+
+#[test]
+fn live_x86_64_systrap_musl_spinloop_sigterm_exits_zero() {
+    let Some(plat) = host_state().systrap.as_ref() else {
+        eprintln!("skipping live_x86_64_systrap_*: SeccompTrapPlatform unsupported");
+        return;
+    };
+    run_musl_spinloop_sigterm_exits_zero(Arc::clone(plat));
+}
+
+#[test]
+fn live_x86_64_systrap_raw_sigaction_no_sa_restorer_trampoline_and_xmm_preservation() {
+    let Some(plat) = host_state().systrap.as_ref() else {
+        eprintln!("skipping live_x86_64_systrap_*: SeccompTrapPlatform unsupported");
+        return;
+    };
+    run_raw_sigaction_no_sa_restorer_trampoline_and_xmm_preservation(Arc::clone(plat));
+}
+
+#[test]
+fn live_x86_64_systrap_g1_adjacent_syscalls_and_writev() {
+    let Some(plat) = host_state().systrap.as_ref() else {
+        eprintln!("skipping live_x86_64_systrap_*: SeccompTrapPlatform unsupported");
+        return;
+    };
+    run_g1_adjacent_syscalls_and_writev(Arc::clone(plat));
+}
+
+#[test]
+fn live_x86_64_systrap_nanosleep_interrupted_by_sigterm_writes_rem_and_returns_eintr() {
+    let Some(plat) = host_state().systrap.as_ref() else {
+        eprintln!("skipping live_x86_64_systrap_*: SeccompTrapPlatform unsupported");
+        return;
+    };
+    run_nanosleep_interrupted_by_sigterm_writes_rem_and_returns_eintr(Arc::clone(plat));
+}
+
+#[test]
+fn live_x86_64_kvm_musl_spinloop_sigterm_exits_zero() {
+    let Some(plat) = host_state().kvm.as_ref() else {
+        eprintln!("skipping live_x86_64_kvm_*: KvmPlatform unsupported (/dev/kvm unavailable)");
+        return;
+    };
+    run_musl_spinloop_sigterm_exits_zero(Arc::clone(plat));
+}
+
+#[test]
+fn live_x86_64_kvm_raw_sigaction_no_sa_restorer_trampoline_and_xmm_preservation() {
+    let Some(plat) = host_state().kvm.as_ref() else {
+        eprintln!("skipping live_x86_64_kvm_*: KvmPlatform unsupported (/dev/kvm unavailable)");
+        return;
+    };
+    run_raw_sigaction_no_sa_restorer_trampoline_and_xmm_preservation(Arc::clone(plat));
+}
+
+#[test]
+fn live_x86_64_kvm_g1_adjacent_syscalls_and_writev() {
+    let Some(plat) = host_state().kvm.as_ref() else {
+        eprintln!("skipping live_x86_64_kvm_*: KvmPlatform unsupported (/dev/kvm unavailable)");
+        return;
+    };
+    run_g1_adjacent_syscalls_and_writev(Arc::clone(plat));
+}
+
+#[test]
+fn live_x86_64_kvm_nanosleep_interrupted_by_sigterm_writes_rem_and_returns_eintr() {
+    let Some(plat) = host_state().kvm.as_ref() else {
+        eprintln!("skipping live_x86_64_kvm_*: KvmPlatform unsupported (/dev/kvm unavailable)");
+        return;
+    };
+    run_nanosleep_interrupted_by_sigterm_writes_rem_and_returns_eintr(Arc::clone(plat));
 }
