@@ -1083,6 +1083,8 @@ dependencies = [
  "rvisor-kernel-task",
  "rvisor-protocol",
  "rvisor-warden-control",
+ "rvisor-warden-snapshot",
+ "rvisor-worker-pager",
  "signal-hook",
 ]
 

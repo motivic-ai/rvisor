@@ -26,9 +26,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
-use rvisor_blob::{
-    BlobStore, FamilyArenaStore, FamilyId, IndexEnvelope, LocalDirStore,
-};
+use rvisor_blob::{BlobStore, FamilyArenaStore, FamilyId, IndexEnvelope, LocalDirStore};
 use rvisor_kernel_abi::elf::{
     ELF_MAGIC, ELFCLASS64, ELFDATA2LSB, EM_X86_64, ET_EXEC, EV_CURRENT, PF_R, PF_X, PT_LOAD,
 };
@@ -654,7 +652,9 @@ fn live_x86_64_full_snapshot_pager_lazy_restore_and_blob_profile_warm_preload() 
         Arc::clone(&backing) as Arc<dyn PagerBlobStore>,
     )
     .expect("start PagerDaemon");
-    daemon.bind_unix(&sock_path).expect("bind PagerDaemon unix socket");
+    daemon
+        .bind_unix(&sock_path)
+        .expect("bind PagerDaemon unix socket");
 
     let job2 = JobId::new(1, 200);
     daemon
@@ -775,13 +775,14 @@ fn live_x86_64_full_snapshot_pager_lazy_restore_and_blob_profile_warm_preload() 
 fn live_x86_64_delta_chain_family_arena_and_parent_independent_gc() {
     let console = ConsoleTestGuard::install();
     let dir = TempDirGuard::new("rvisor-live-delta-chain");
-    let arenas = Arc::new(
-        FamilyArenaStore::open(dir.path().join("arenas")).expect("open FamilyArenaStore"),
-    );
+    let arenas =
+        Arc::new(FamilyArenaStore::open(dir.path().join("arenas")).expect("open FamilyArenaStore"));
     let family = FamilyId::new(42);
     let family_dir_store = arenas.family_store(family).expect("open family dir store");
-    let overlay: Arc<dyn BlobStore> =
-        arenas.overlay_store(family).expect("open FamilyOverlayStore") as Arc<dyn BlobStore>;
+    let overlay: Arc<dyn BlobStore> = arenas
+        .overlay_store(family)
+        .expect("open FamilyOverlayStore")
+        as Arc<dyn BlobStore>;
 
     let elf = build_delta_chain_guest_elf(350);
     let mut orig = RunningSandbox::launch_native(boot_from_elf(elf)).expect("launch delta guest");
@@ -794,7 +795,10 @@ fn live_x86_64_delta_chain_family_arena_and_parent_independent_gc() {
         console.capture.text()
     );
     let full = orig
-        .snapshot_live(&overlay, CaptureOptions::durable_full(job_id, HostArch::X86_64))
+        .snapshot_live(
+            &overlay,
+            CaptureOptions::durable_full(job_id, HostArch::X86_64),
+        )
         .expect("Full snapshot at P0");
     assert_eq!(full.manifest.mode, SnapshotMode::Full);
 
@@ -879,12 +883,9 @@ fn live_x86_64_delta_chain_family_arena_and_parent_independent_gc() {
     }
 
     // Restore Delta 2 and verify all 64 pages (`0..8==V1`, `8..16==V2`, `16..64==V0`) + GPRs + XMMs!
-    let (mut restored, _) = RunningSandbox::restore_native(
-        &overlay,
-        &delta2.manifest_id,
-        RestoreOptions::resume(1),
-    )
-    .expect("restore Delta 2 after ancestor manifest deletion");
+    let (mut restored, _) =
+        RunningSandbox::restore_native(&overlay, &delta2.manifest_id, RestoreOptions::resume(1))
+            .expect("restore Delta 2 after ancestor manifest deletion");
 
     let comp = restored
         .recv_completion_timeout(Duration::from_secs(5))
@@ -974,13 +975,16 @@ fn live_x86_64_clone_isolation_and_optional_kvm_snapshot_restore() {
     );
 
     // Optional live KvmPlatform verification whenever `/dev/kvm` is accessible on this host.
-    if fs::OpenOptions::new().read(true).write(true).open("/dev/kvm").is_ok() {
+    if fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/kvm")
+        .is_ok()
+    {
         console.capture.clear();
-        let mut kvm_orig = RunningSandbox::launch_on_backend(
-            PlatformBackend::Kvm,
-            boot_from_elf(elf),
-        )
-        .expect("launch live KVM guest");
+        let mut kvm_orig =
+            RunningSandbox::launch_on_backend(PlatformBackend::Kvm, boot_from_elf(elf))
+                .expect("launch live KVM guest");
         assert!(
             console.capture.wait_for("READY\n", Duration::from_secs(5)),
             "KVM guest never emitted READY; console={:?}",

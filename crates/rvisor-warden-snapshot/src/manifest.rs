@@ -1209,7 +1209,9 @@ fn encode_captured_task_state(out: &mut Vec<u8>, task: &CapturedTaskState) {
     out.extend_from_slice(&st.has_saved_sigmask.to_le_bytes());
 }
 
-fn decode_captured_task_state(r: &mut PayloadReader<'_>) -> Result<CapturedTaskState, SnapshotError> {
+fn decode_captured_task_state(
+    r: &mut PayloadReader<'_>,
+) -> Result<CapturedTaskState, SnapshotError> {
     let tid = r.read_u32()?;
     let tgid = r.read_u32()?;
     let address_space_object_id = r.read_u64()?;
