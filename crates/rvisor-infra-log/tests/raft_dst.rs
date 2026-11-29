@@ -236,6 +236,7 @@ struct Simulator {
     completed_reads: u64,
     committed_normal_count: u64,
     leadership_lost: Vec<NodeId>,
+    slow_sync_ms: HashMap<NodeId, u64>,
 }
 
 impl Simulator {
@@ -306,6 +307,7 @@ impl Simulator {
             completed_reads: 0,
             committed_normal_count: 0,
             leadership_lost: Vec::new(),
+            slow_sync_ms: HashMap::new(),
         }
     }
 
@@ -369,7 +371,9 @@ impl Simulator {
                     }
                 }
                 RaftEffect::Persist(req) => {
-                    let delay = if self.scenario.max_wal_delay_ms == 0 {
+                    let delay = if let Some(&stall) = self.slow_sync_ms.get(&from) {
+                        stall
+                    } else if self.scenario.max_wal_delay_ms == 0 {
                         0
                     } else {
                         self.rng.range(self.scenario.max_wal_delay_ms + 1)
