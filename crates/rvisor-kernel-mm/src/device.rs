@@ -1,14 +1,16 @@
 #![forbid(unsafe_code)]
 
-//! Guest mappings of host device descriptors ([`MappingKind::Device`]).
+//! Guest mappings of host device descriptors ([`crate::MappingKind::Device`]).
 //!
 //! A device range is mapped eagerly and whole through `Platform::map` with
-//! [`MapSource::Device`](rvisor_kernel_core::MapSource::Device). It has no extents: it is
-//! outside copy-on-write, dirty tracking, snapshots and guest copies (`copy_in` /
-//! `copy_out` and guest faults on it are bus errors), and `fork_cow` does not give it
-//! to the child. The per-space [`DeviceRuns`] (guarded by `AddressSpaceActive`) record
-//! what is installed; a run's [`DeviceMapping::hold`] is dropped with zero locks held
-//! once its last piece is unmapped from the platform.
+//! [`MapSource::Device`](rvisor_kernel_core::MapSource::Device), under the same
+//! `AddressSpaceActive` hold that follows its VMA's placement. It has no extents: it is
+//! outside copy-on-write, dirty tracking and snapshots, guest faults on it are bus errors,
+//! and `fork_cow` does not give it to the child. The warden's own `copy_in` / `copy_out`
+//! there are `EFAULT` for now (Linux and gVisor serve them; this needs a warden-side
+//! mapping of the descriptor). The per-space [`DeviceRuns`] record what is installed; a
+//! run's [`DeviceMapping::hold`] is dropped with zero locks held once its last piece is
+//! unmapped from the platform.
 
 use std::sync::Arc;
 
@@ -19,16 +21,18 @@ use rvisor_kernel_table::{Handle, RegisteredThread};
 
 use crate::error::MmError;
 use crate::space::MmManager;
-use crate::types::{MappingFlags, MappingKind, align_up};
+use crate::types::MappingFlags;
 
 /// What a device grants one guest `mmap`: the platform maps `device_id` at `offset`
 /// (`MAP_SHARED`). `hold` keeps whatever owns the descriptor alive and is dropped only
-/// once no part of the mapping is left in the platform.
+/// once no part of the mapping is left in the platform. `path` names the device file for
+/// listings such as `/proc/<pid>/maps`.
 #[derive(Clone)]
 pub struct DeviceMapping {
     pub device_id: u32,
     pub offset: u64,
     pub cache_mode: CacheMode,
+    pub path: Option<Arc<str>>,
     pub hold: Arc<dyn Send + Sync>,
 }
 
@@ -38,8 +42,25 @@ impl core::fmt::Debug for DeviceMapping {
             .field("device_id", &self.device_id)
             .field("offset", &self.offset)
             .field("cache_mode", &self.cache_mode)
+            .field("path", &self.path)
             .finish_non_exhaustive()
     }
+}
+
+/// One installed device range, as [`MmManager::device_mappings`] lists it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DeviceRunInfo {
+    pub start: u64,
+    pub end: u64,
+    pub device_id: u32,
+    pub offset: u64,
+    pub path: Option<Arc<str>>,
+}
+
+/// A device mapping on its way into [`MmManager::mmap_placed`].
+pub(crate) struct DeviceInstall {
+    pub map: DeviceMapping,
+    pub flags: MappingFlags,
 }
 
 #[derive(Clone, Debug)]
@@ -50,6 +71,10 @@ pub(crate) struct DeviceRun {
 }
 
 impl DeviceRun {
+    pub(crate) fn new(start: u64, end: u64, map: DeviceMapping) -> Self {
+        Self { start, end, map }
+    }
+
     fn piece(&self, start: u64, end: u64) -> Self {
         let mut map = self.map.clone();
         map.offset += start - self.start;
@@ -58,6 +83,25 @@ impl DeviceRun {
 
     pub(crate) fn range(&self) -> GuestRange {
         GuestRange::new(self.start, self.end - self.start)
+    }
+
+    pub(crate) fn device_range(&self) -> DeviceRange {
+        DeviceRange {
+            device_id: self.map.device_id,
+            offset: self.map.offset,
+            len: self.end - self.start,
+            cache_mode: self.map.cache_mode,
+        }
+    }
+
+    fn info(&self) -> DeviceRunInfo {
+        DeviceRunInfo {
+            start: self.start,
+            end: self.end,
+            device_id: self.map.device_id,
+            offset: self.map.offset,
+            path: self.map.path.clone(),
+        }
     }
 }
 
@@ -68,11 +112,16 @@ pub(crate) struct DeviceRuns(Vec<DeviceRun>);
 impl DeviceRuns {
     pub(crate) fn insert(&mut self, run: DeviceRun) {
         let pos = self.0.partition_point(|r| r.start < run.start);
+        debug_assert!(pos == 0 || self.0[pos - 1].end <= run.start);
+        debug_assert!(self.0.get(pos).is_none_or(|r| run.end <= r.start));
         self.0.insert(pos, run);
     }
 
     /// Remove `[start, end)`, keeping the pieces of runs outside it, and return what was removed.
     pub(crate) fn extract(&mut self, start: u64, end: u64) -> Vec<DeviceRun> {
+        if !self.0.iter().any(|r| r.start < end && r.end > start) {
+            return Vec::new();
+        }
         let mut removed = Vec::new();
         let mut kept = Vec::with_capacity(self.0.len());
         for run in self.0.drain(..) {
@@ -108,16 +157,17 @@ impl DeviceRuns {
         core::mem::take(&mut self.0)
     }
 
-    pub(crate) fn len(&self) -> usize {
-        self.0.len()
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
     }
 }
 
 impl<P: Platform> MmManager<P> {
     /// `MAP_SHARED` mapping of a host device: the VMA is placed like an anonymous one
-    /// (hint, top-down, `MAP_FIXED` replacing what was there), then `map` is installed
-    /// in the platform at once. `may_write == false` refuses `PROT_WRITE` now and in a
-    /// later `mprotect`; `PROT_EXEC` is always refused (`PermissionDenied`).
+    /// (hint, top-down, `MAP_FIXED` replacing what was there), and `map` is installed in
+    /// the platform before the address space can change again. `may_write == false`
+    /// refuses `PROT_WRITE` now and in a later `mprotect`; `PROT_EXEC` is always refused
+    /// (`PermissionDenied`).
     #[allow(clippy::too_many_arguments)]
     pub fn mmap_device(
         &self,
@@ -136,88 +186,46 @@ impl<P: Platform> MmManager<P> {
         if prot.exec() || (prot.write() && !may_write) {
             return Err(MmError::PermissionDenied);
         }
-        let len = align_up(len, self.layout.page_size).ok_or(MmError::OutOfMemory)?;
-        let extra = if may_write {
-            MappingFlags::DEVICE
-        } else {
-            MappingFlags::DEVICE.union(MappingFlags::NO_MAYWRITE)
-        };
-        let start = self.mmap_anonymous_kind(
-            thread,
-            as_handle,
-            addr,
-            len,
-            prot,
-            flags | MAP_ANONYMOUS,
-            MappingKind::Device,
-            extra,
-        )?;
-        if let Err(e) = self.install_device(as_handle, GuestRange::new(start, len), prot, map) {
-            let _ = self.munmap(thread, as_handle, start, len);
-            return Err(e);
+        let mut vma_flags = MappingFlags::DEVICE;
+        if !may_write {
+            vma_flags = vma_flags.union(MappingFlags::NO_MAYWRITE);
         }
-        Ok(start)
+        let device = DeviceInstall {
+            map,
+            flags: vma_flags,
+        };
+        let flags = flags | MAP_ANONYMOUS;
+        self.mmap_placed(thread, as_handle, addr, len, prot, flags, Some(device))
     }
 
-    fn install_device(
+    /// The installed device ranges of `as_handle`, in address order.
+    pub fn device_mappings(
         &self,
         as_handle: Handle<AddressSpace>,
-        at: GuestRange,
-        prot: Prot,
-        map: DeviceMapping,
-    ) -> Result<(), MmError> {
-        let slot = self.get_slot(as_handle)?;
-        let map_r = self
-            .mapping_lock
-            .read(&self.as_table, as_handle)
-            .ok_or(MmError::InvalidAddressSpace)?;
-        let end = at.start + at.len;
-        let ours = slot
-            .vma_index
-            .try_read()
-            .expect("mapping_lock guarantees reader safety")
-            .lookup(at.start)
-            .is_some_and(|v| v.kind == MappingKind::Device && v.start == at.start && v.end == end);
-        // Another guest thread unmapped or replaced the range already: nothing to install.
-        if !ours {
-            return Ok(());
-        }
-        let active_w = self
-            .active_lock
-            .write(&self.as_table, as_handle)
-            .ok_or(MmError::InvalidAddressSpace)?;
-        drop(map_r);
-        let dev = DeviceRange {
-            device_id: map.device_id,
-            offset: map.offset,
-            len: at.len,
-            cache_mode: map.cache_mode,
-        };
-        self.platform
-            .map_device(slot.platform_space, at, dev, prot)?;
-        slot.devices
-            .try_write()
-            .expect("active_lock guarantees exclusivity")
-            .insert(DeviceRun {
-                start: at.start,
-                end,
-                map,
-            });
-        drop(active_w);
-        Ok(())
-    }
-
-    /// Number of installed device runs in `as_handle` (for tests and leak checks).
-    pub fn device_run_count(&self, as_handle: Handle<AddressSpace>) -> Result<usize, MmError> {
+    ) -> Result<Vec<DeviceRunInfo>, MmError> {
         let slot = self.get_slot(as_handle)?;
         let _active_r = self
             .active_lock
             .read(&self.as_table, as_handle)
             .ok_or(MmError::InvalidAddressSpace)?;
-        Ok(slot
+        let runs = slot
             .devices
             .try_read()
-            .expect("active_lock guarantees reader safety")
-            .len())
+            .expect("active_lock guarantees reader safety");
+        Ok(runs.0.iter().map(DeviceRun::info).collect())
+    }
+
+    /// Whether `as_handle` has a device mapping (snapshot and clone refuse such a space).
+    pub fn has_device_mappings(&self, as_handle: Handle<AddressSpace>) -> Result<bool, MmError> {
+        let slot = self.get_slot(as_handle)?;
+        let _active_r = self
+            .active_lock
+            .read(&self.as_table, as_handle)
+            .ok_or(MmError::InvalidAddressSpace)?;
+        let runs = slot
+            .devices
+            .try_read()
+            .expect("active_lock guarantees reader safety");
+        Ok(!runs.is_empty())
     }
 }

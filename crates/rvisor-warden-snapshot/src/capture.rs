@@ -851,6 +851,9 @@ impl SnapshotEngine {
             kick_vcpu,
         )?;
         stopped_check()?;
+        if let Some(mm) = input.mm {
+            refuse_device_mappings(mm, input.address_spaces)?;
+        }
         let pause_start_ns = host().monotonic_nanos();
 
         // 2. Capture guest clocks via ClockRebase or raw host clocks (Rule H1).
@@ -1272,6 +1275,7 @@ impl SnapshotEngine {
         kick_vcpu: impl Fn(Handle<Task>),
     ) -> Result<InMemoryForkResult, SnapshotError> {
         let stw_guard = stw.stop_the_world(tasks, quiescence, stw_timeout, kick_vcpu)?;
+        refuse_device_mappings(mm, parent_spaces)?;
         let pause_start_ns = host().monotonic_nanos();
 
         let saved_clocks = match clock_rebase {
@@ -1611,6 +1615,24 @@ fn child_backing_slice<K: std::hash::Hash + Eq>(
         .and_then(|i| copies.get(i))
         .ok_or_else(missing)?;
     Ok(child.subrange(page_u32(start - copy_start)?, count)?)
+}
+
+/// A device mapping is host device memory, not guest RAM the format can carry: restoring
+/// it as anything else would hand the guest wrong memory at a device address.
+fn refuse_device_mappings<P: Platform>(
+    mm: &MmManager<P>,
+    spaces: &[(u64, Handle<AddressSpace>)],
+) -> Result<(), SnapshotError> {
+    for &(_, space) in spaces {
+        if mm.has_device_mappings(space)? {
+            return Err(SnapshotError::InvalidArgument(
+                "address space has a live device mapping (GPU memory); snapshot and clone \
+                 of it are not supported"
+                    .into(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn page_u32(pages: u64) -> Result<u32, SnapshotError> {

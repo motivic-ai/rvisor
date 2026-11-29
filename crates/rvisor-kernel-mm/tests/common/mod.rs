@@ -287,6 +287,8 @@ pub struct MockPlatform {
     vcpus: RwLock<HashMap<VcpuId, Mutex<MockVcpu>>>,
     events: Mutex<Vec<PlatformOpEvent>>,
     enforce_no_mapping_lock: AtomicBool,
+    /// Runs once inside the next `MapSource::Device` map, as a second guest thread would.
+    on_device_map: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl MockPlatform {
@@ -310,6 +312,7 @@ impl MockPlatform {
             vcpus: RwLock::new(HashMap::new()),
             events: Mutex::new(Vec::new()),
             enforce_no_mapping_lock: AtomicBool::new(true),
+            on_device_map: Mutex::new(None),
         })
     }
 
@@ -328,6 +331,7 @@ impl MockPlatform {
             vcpus: RwLock::new(HashMap::new()),
             events: Mutex::new(Vec::new()),
             enforce_no_mapping_lock: AtomicBool::new(true),
+            on_device_map: Mutex::new(None),
         })
     }
 
@@ -354,6 +358,11 @@ impl MockPlatform {
         let map = self.vcpus.read().unwrap();
         let entry = map.get(&vcpu).expect("valid MockVcpu");
         entry.lock().unwrap().fetched_insn_bytes.clone()
+    }
+
+    /// Run `hook` inside the next device map.
+    pub fn on_next_device_map(&self, hook: impl FnOnce() + Send + 'static) {
+        *self.on_device_map.lock().unwrap() = Some(Box::new(hook));
     }
 
     pub fn take_events(&self) -> Vec<PlatformOpEvent> {
@@ -496,6 +505,13 @@ impl Platform for MockPlatform {
             MapSource::Extents(r) => (Some(r.region), r.offset, r.len, None),
             MapSource::Device(d) => (None, d.offset, d.len, Some(d.device_id)),
         };
+        let hook = match device {
+            Some(_) => self.on_device_map.lock().unwrap().take(),
+            None => None,
+        };
+        if let Some(hook) = hook {
+            hook();
+        }
         if len != at.len {
             return Err(PlatformError::InvalidArgument);
         }

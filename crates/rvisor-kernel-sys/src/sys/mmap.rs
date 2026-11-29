@@ -1,10 +1,10 @@
 //! `mmap(2)` — anonymous and file-backed guest memory mapping enforcing Rule H2 and alignment.
 //!
-//! File mappings over an F3 `FileContent` (ExtentFs) are true `MAP_PRIVATE` / `MAP_SHARED`
-//! mappings. Files without one (TmpFs / MemFs) support `MAP_PRIVATE` as a snapshot copied
-//! into anonymous memory; `MAP_SHARED` on them is `ENODEV` until those filesystems are
-//! `FileContent`-backed. Custom file kinds (devices) answer through `FileOps::mmap` with a
-//! host descriptor the platform maps `MAP_SHARED` at the guest address.
+//! File mappings are true `MAP_PRIVATE` / `MAP_SHARED` mappings of the file's F3
+//! `FileContent` (ExtentFs, and TmpFs / MemFs when the VFS's content host is the
+//! sandbox `MmManager`); a regular file without one is `ENODEV`. Custom file kinds
+//! (devices) answer through `FileOps::mmap` with a host descriptor the platform maps
+//! `MAP_SHARED` at the guest address.
 
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_abi::mm::{MAP_ANONYMOUS, MAP_PRIVATE, MAP_SHARED, PROT_WRITE};
@@ -116,6 +116,7 @@ fn mmap_fd(
                 prot,
                 flags,
                 offset,
+                page_size: ctx.mm.layout().page_size,
             };
             let map = tri!(vfs.mmap_device(ctx.thread, fd_table, fd, &req));
             return ctx

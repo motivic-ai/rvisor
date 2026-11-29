@@ -64,6 +64,8 @@ struct Driver {
     /// Inodes the registry still has registered; a descriptor must not close under them.
     live_inodes: Arc<Mutex<BTreeMap<u32, u64>>>,
     early_closes: Mutex<u32>,
+    /// `("close" | "export", broker descriptor)` in the order they happened.
+    events: Mutex<Vec<(&'static str, u32)>>,
 }
 
 impl Driver {
@@ -74,6 +76,7 @@ impl Driver {
             open: Mutex::new(BTreeMap::new()),
             live_inodes,
             early_closes: Mutex::new(0),
+            events: Mutex::new(Vec::new()),
         }
     }
 
@@ -123,6 +126,7 @@ impl BrokerTransport for Driver {
     fn close_fd(&self, fd: BrokerFdId) -> Result<(), PassthroughError> {
         let file = self.open.lock().unwrap().remove(&fd.0);
         let file = file.ok_or(PassthroughError::UnknownBrokerFd(fd))?;
+        self.events.lock().unwrap().push(("close", fd.0));
         let ino = file.metadata().unwrap().ino();
         if self.live_inodes.lock().unwrap().values().any(|&i| i == ino) {
             *self.early_closes.lock().unwrap() += 1;
@@ -153,6 +157,7 @@ impl BrokerTransport for Driver {
         let file = open
             .get(&fd.0)
             .ok_or(PassthroughError::UnknownBrokerFd(fd))?;
+        self.events.lock().unwrap().push(("export", fd.0));
         Ok(file.try_clone().unwrap().into())
     }
 
@@ -221,6 +226,8 @@ fn proxy(driver: Driver) -> Arc<NvidiaProxy<Driver>> {
         uuid: GpuUuid::from_bytes([7; 16]),
         total_vram_bytes: 32 << 30,
         mig_slice: None,
+        guest_uuid: None,
+        guest_pci: None,
     };
     let proxy = NvidiaProxy::with_driver_version_str(
         driver,
@@ -284,6 +291,23 @@ fn gpu_mmap_and_pin_guest_maps_device_files_and_teardown_leaks_nothing() {
             mmap_word(UVM_VA, page)
         );
     }
+    // The page anonymous memory replaced kept what the guest had written to the device.
+    assert_eq!(read_word(&sys, 0), mmap_word(SYS_VA, 0));
+
+    // `vid` was closed while mapped: its broker descriptor went at its last `munmap`,
+    // before the UVM file was first exported, not at teardown.
+    let events = driver.events.lock().unwrap().clone();
+    let at = |e: (&str, u32)| events.iter().position(|&x| x == e).unwrap();
+    let vid_fd = driver.fd_of(HOST_NODE, 1);
+    let uvm_fd = driver.fd_of("/dev/nvidia-uvm", 0);
+    assert!(at(("close", vid_fd)) < at(("export", uvm_fd)), "{events:?}");
+    // `sys` and its duplicate share one open file: two exports, one descriptor.
+    let sys_fd = driver.fd_of(HOST_NODE, 0);
+    assert_eq!(
+        events.iter().filter(|&&e| e == ("export", sys_fd)).count(),
+        2
+    );
+
     // The third GPU file never had an mmap context, so nothing of it was handed out.
     let other = driver.backing(driver.fd_of(HOST_NODE, 2));
     assert_eq!(read_word(&other, 0), 0);

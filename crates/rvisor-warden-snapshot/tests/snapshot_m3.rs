@@ -12,16 +12,16 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use rvisor_blob::{BlobId, BlobStore, IndexEnvelope, IndexKind, LocalDirStore, MemoryStore};
-use rvisor_kernel_abi::mm::{MAP_ANONYMOUS, MAP_FIXED, MAP_PRIVATE};
+use rvisor_kernel_abi::mm::{MAP_ANONYMOUS, MAP_FIXED, MAP_PRIVATE, MAP_SHARED};
 use rvisor_kernel_arch::arm64::{ARM64_LAYOUT, Arm64};
 use rvisor_kernel_arch::{AddressSpaceLayout, Arch, ArchKind, Regs};
 use rvisor_kernel_core::kind::Task;
 use rvisor_kernel_core::{
-    DirtyFrames, Exit, GuestRange, Host, HostError, HostRegion, LockLevel, MapSource, Platform,
-    PlatformCaps, PlatformError, Prot, RegionId, SpaceId, VcpuConfig, VcpuId, init_host,
+    CacheMode, DirtyFrames, Exit, GuestRange, Host, HostError, HostRegion, LockLevel, MapSource,
+    Platform, PlatformCaps, PlatformError, Prot, RegionId, SpaceId, VcpuConfig, VcpuId, init_host,
 };
 use rvisor_kernel_frames::{ExtentPool, PAGE_SIZE};
-use rvisor_kernel_mm::{MmConfig, MmManager};
+use rvisor_kernel_mm::{DeviceMapping, MmConfig, MmManager};
 use rvisor_kernel_table::{
     AdditiveZeroUpgrade, ColumnDescriptor, ColumnSpec, ColumnUpgradePlan, DeferredList,
     PersistError, QuiescenceDomain, TableConfig, TableSchemaDescriptor, TableSet, define_plain,
@@ -5195,4 +5195,93 @@ fn live_pwrite_to_clean_private_file_page_survives_capture() {
         );
         mm.destroy_address_space(&reg, as_h).unwrap();
     }
+}
+
+#[test]
+fn snapshot_and_in_memory_fork_refuse_an_address_space_with_a_device_mapping() {
+    let _h = test_host();
+    let q = QuiescenceDomain::new();
+    let ts = TableSet::new(Arc::clone(&q));
+    let tasks = TaskTables::new(Arc::clone(&q)).unwrap();
+    let stw = StopTheWorldCoordinator::new();
+    let pool = Arc::new(ExtentPool::new());
+    let mm = MmManager::new(
+        &ts,
+        Arc::clone(&pool),
+        MockPlatform::new(),
+        MmConfig::default(),
+    )
+    .unwrap();
+    let reg = q.register();
+    let as_h = mm.create_address_space(&reg).unwrap();
+    let hold: Arc<dyn Send + Sync> = Arc::new(());
+    let device = DeviceMapping {
+        device_id: 3,
+        offset: 0,
+        cache_mode: CacheMode::Uncached,
+        path: Some(Arc::from("/dev/nvidia0")),
+        hold: Arc::clone(&hold),
+    };
+    let va = 0x7000_0000u64;
+    let flags = MAP_SHARED | MAP_FIXED;
+    mm.mmap_device(
+        &reg,
+        as_h,
+        va,
+        2 * PAGE_SIZE_U64,
+        rw_prot(),
+        flags,
+        true,
+        device,
+    )
+    .unwrap();
+
+    let input = CaptureInput {
+        tasks: &tasks,
+        stw: &stw,
+        quiescence: &q,
+        clock_rebase: None,
+        mm: Some(&mm),
+        address_spaces: &[(1, as_h)],
+        file_contents: &[],
+        tables: &[],
+        secrets_provider: None,
+    };
+    let opts = CaptureOptions::durable_delta(JobId::new(1, 31), HostArch::Arm64);
+    let lineage = SnapshotLineage::new();
+    let refused = SnapshotEngine::prepare_snapshot_stw(&input, opts, &lineage, |_| {});
+    assert!(
+        matches!(&refused, Err(SnapshotError::InvalidArgument(m)) if m.contains("device mapping")),
+        "{:?}",
+        refused.err()
+    );
+    assert!(!stw.is_world_stopped());
+
+    let forked = SnapshotEngine::fork_in_memory(
+        &mm,
+        &tasks,
+        &stw,
+        &q,
+        &reg,
+        None,
+        &[(1, as_h)],
+        &[],
+        JobId::new(1, 501),
+        None,
+        Duration::from_secs(2),
+        None,
+        &[],
+        |_| {},
+    );
+    assert!(
+        matches!(&forked, Err(SnapshotError::InvalidArgument(m)) if m.contains("device mapping"))
+    );
+    assert!(!stw.is_world_stopped());
+
+    // Once the device mapping is gone the same space snapshots again.
+    mm.munmap(&reg, as_h, va, 2 * PAGE_SIZE_U64).unwrap();
+    assert_eq!(Arc::strong_count(&hold), 1);
+    let opts = CaptureOptions::durable_delta(JobId::new(1, 32), HostArch::Arm64);
+    assert!(SnapshotEngine::prepare_snapshot_stw(&input, opts, &lineage, |_| {}).is_ok());
+    mm.destroy_address_space(&reg, as_h).unwrap();
 }

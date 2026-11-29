@@ -51,7 +51,6 @@ const NODE_CTL: u64 = u64::MAX;
 const NODE_UVM: u64 = u64::MAX - 1;
 const NODE_DXG: u64 = 0;
 const NVIDIA_POLL_EVENTS: u32 = PollEvents::IN.0 | PollEvents::PRI.0;
-const MMAP_PAGE: u64 = 4096;
 
 /// Host descriptors the platform may map into a guest (`MapSource::Device`). The warden
 /// backs it with its `PtracePlatform`'s `BackingRegistry::register_device` /
@@ -263,7 +262,7 @@ impl<B: BrokerTransport + 'static> FileOps for NvidiaDeviceFile<B> {
                 return Err(Errno::EINVAL);
             }
         } else {
-            let pages = |n: u64| n.div_ceil(MMAP_PAGE);
+            let pages = |n: u64| n.div_ceil(req.page_size);
             let len = self.proxy.mmap_length(guest_fd).ok_or(Errno::EINVAL)?;
             if req.offset != 0 || pages(req.len) != pages(len) {
                 return Err(Errno::EINVAL);
@@ -286,6 +285,7 @@ impl<B: BrokerTransport + 'static> FileOps for NvidiaDeviceFile<B> {
             offset: req.offset,
             // Not applied by the platform: the driver's own `mmap` picks the caching.
             cache_mode: CacheMode::Uncached,
+            path: None,
             hold: Arc::new(MappingHold {
                 registry: Arc::clone(registry),
                 device_id,

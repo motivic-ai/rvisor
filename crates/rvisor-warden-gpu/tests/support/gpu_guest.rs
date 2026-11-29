@@ -632,6 +632,7 @@ struct Nvos02WithFd {
 unsafe extern "C" {
     fn munmap(addr: *mut c_void, len: usize) -> c_int;
     fn mprotect(addr: *mut c_void, len: usize, prot: c_int) -> c_int;
+    fn dup(fd: c_int) -> c_int;
 }
 
 const NV_ESC_RM_ALLOC_MEMORY: u32 = iowr(NV_MAGIC, 0x27, size_of::<Nvos02WithFd>() as u32);
@@ -646,6 +647,7 @@ pub const MMAP_DEVICE: u32 = 0xC1D0_0002;
 pub const SYS_VA: usize = 0x3000_0000;
 pub const VID_VA: usize = 0x3100_0000;
 pub const UVM_VA: usize = 0x3200_0000;
+pub const DUP_VA: usize = 0x3300_0000;
 pub const SYS_PAGES: usize = 2;
 pub const VID_PAGES: usize = 3;
 pub const UVM_PAGES: usize = 2;
@@ -712,6 +714,18 @@ fn mmap_steps() -> Result<(), c_int> {
     if !words_match(SYS_VA, 0..SYS_PAGES) {
         return Err(204);
     }
+    // A duplicated descriptor is the same open file: same mmap context, same memory.
+    let sys_dup = unsafe { dup(sys) };
+    if map_dev(DUP_VA, SYS_PAGES * PAGE, PROT_RW, fixed, sys_dup, 0) != DUP_VA as isize {
+        return Err(230);
+    }
+    let first = unsafe { (DUP_VA as *const u64).read_volatile() };
+    if first != mmap_word(SYS_VA, 0) {
+        return Err(231);
+    }
+    if unsafe { munmap(DUP_VA as *mut c_void, SYS_PAGES * PAGE) } != 0 || unsafe { close(sys_dup) } != 0 {
+        return Err(232);
+    }
 
     // Video memory: NV_ESC_RM_MAP_MEMORY on the control file names `vid`.
     let mut map = [0u8; size_of::<Nvos33WithFd>()];
@@ -774,6 +788,15 @@ fn mmap_steps() -> Result<(), c_int> {
     let elsewhere = map_dev(UVM_VA + 0x10_0000, len, PROT_RW, fixed, uvm, UVM_VA);
     expect_errno(elsewhere as c_int, EINVAL).map_err(|()| 222)?;
     map_refused(len, PROT_RW, MAP_SHARED, uvm, UVM_VA, EINVAL).map_err(|()| 223)?;
+
+    // Anonymous memory MAP_FIXED over a live device page replaces only that page.
+    let anon = MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED;
+    if map_dev(SYS_VA, PAGE, PROT_RW, anon, -1, 0) != SYS_VA as isize {
+        return Err(225);
+    }
+    if unsafe { (SYS_VA as *const u64).read_volatile() } != 0 || !words_match(SYS_VA, [1]) {
+        return Err(226);
+    }
 
     // `sys` stays mapped and open, UVM mapped and closed: the sandbox's teardown releases both.
     for fd in [uvm, other, ctl] {

@@ -2640,7 +2640,8 @@ impl Vfs {
         })
     }
 
-    /// [`FileOps::mmap`] of descriptor `fd`: the device mapping its file grants `req`.
+    /// [`FileOps::mmap`] of descriptor `fd`: the device mapping its file grants `req`,
+    /// named by the file's path unless the device named it.
     pub fn mmap_device(
         &self,
         thread: &RegisteredThread,
@@ -2652,7 +2653,14 @@ impl Vfs {
             if ctx.flags.contains(OpenFlags::PATH) {
                 return Err(Errno::EBADF);
             }
-            ops.mmap(ctx, req)
+            let mut map = ops.mmap(ctx, req)?;
+            if map.path.is_none() {
+                let path = self
+                    .mounts
+                    .resolve_dentry_path(thread, ctx.mount, ctx.dentry);
+                map.path = path.map(Arc::from);
+            }
+            Ok(map)
         })
     }
 

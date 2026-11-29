@@ -4143,6 +4143,7 @@ impl FileOps for MapDevOps {
             device_id: ctx.backend_id as u32,
             offset: req.offset,
             cache_mode: CacheMode::Uncached,
+            path: None,
             hold: Arc::new(()),
         })
     }
@@ -4178,12 +4179,15 @@ fn devfs_custom_char_dev_mmap_hook_defaults_to_enodev() {
         prot: 3,
         flags: 1,
         offset: 4096,
+        page_size: 4096,
     };
     let mmap = |fd| env.vfs.mmap_device(&env.thread, &env.fds, fd, &req);
 
     let mapdev = open(b"/dev/mapdev", OpenFlags::RDWR);
     let map = mmap(mapdev).unwrap();
     assert_eq!((map.device_id, map.offset), (SEAM_NODE_OK as u32, 4096));
+    // A device that does not name itself is named by its file's path.
+    assert_eq!(map.path.as_deref(), Some("/dev/mapdev"));
     let seam = open(b"/dev/seam", OpenFlags::RDWR);
     assert_eq!(mmap(seam).unwrap_err(), Errno::ENODEV);
     let null_fd = open(b"/dev/null", OpenFlags::RDWR);

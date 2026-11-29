@@ -92,9 +92,10 @@ pub struct CallerFile {
 }
 
 /// A guest `mmap(2)` of a file, as [`FileOps::mmap`] sees it: `addr` is the hint, or the
-/// exact address under `MAP_FIXED` / `MAP_FIXED_NOREPLACE`; `prot` and `flags` are raw
-/// `PROT_*` / `MAP_*` bits (`MAP_SHARED` or `MAP_PRIVATE` plus placement flags); `len` is
-/// as the guest passed it, `offset` page-aligned.
+/// exact address under `MAP_FIXED` / `MAP_FIXED_NOREPLACE`. `prot` is the guest's
+/// `PROT_*` bits; `flags` are its `MAP_*` bits after `mmap(2)` normalised them (exactly one
+/// of `MAP_SHARED` / `MAP_PRIVATE`, `MAP_SHARED_VALIDATE` folded in, ignored hints
+/// dropped). `len` is as the guest passed it; `offset` is a multiple of `page_size`.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct MmapRequest {
     pub addr: u64,
@@ -102,6 +103,7 @@ pub struct MmapRequest {
     pub prot: u32,
     pub flags: u32,
     pub offset: u64,
+    pub page_size: u64,
 }
 
 /// Context passed into every [`FileOps`] dispatch call.

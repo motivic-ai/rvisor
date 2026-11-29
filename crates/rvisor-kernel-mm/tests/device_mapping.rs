@@ -12,7 +12,9 @@ use rvisor_kernel_abi::mm::{MAP_ANONYMOUS, MAP_FIXED, MAP_PRIVATE, MAP_SHARED};
 use rvisor_kernel_core::kind::AddressSpace;
 use rvisor_kernel_core::{Access, CacheMode, Prot};
 use rvisor_kernel_frames::{ExtentPool, PAGE_SIZE};
-use rvisor_kernel_mm::{DeviceMapping, FaultError, MappingKind, MmError, MmManager};
+use rvisor_kernel_mm::{
+    DeviceMapping, DeviceRunInfo, FaultError, Madvise, MappingKind, MmError, MmManager,
+};
 use rvisor_kernel_table::{Handle, RegisteredThread};
 
 use common::{MockPlatform, PlatformOpKind, mock_host};
@@ -55,6 +57,7 @@ fn device() -> (DeviceMapping, Weak<dyn Send + Sync>) {
         device_id: DEVICE_ID,
         offset: DEVICE_OFFSET,
         cache_mode: CacheMode::Uncached,
+        path: Some(Arc::from("/dev/test0")),
         hold,
     };
     (map, weak)
@@ -93,6 +96,118 @@ impl Env {
             .find(|v| v.start <= va && va < v.end)
             .map(|v| v.kind)
     }
+
+    fn runs(&self, space: Handle<AddressSpace>) -> Result<usize, MmError> {
+        self.mm.device_mappings(space).map(|r| r.len())
+    }
+}
+
+#[test]
+fn device_mapping_listing_names_the_device_and_madvise_dontneed_leaves_it() {
+    let e = env();
+    let (map, hold) = device();
+    e.map_with(2, RW, true, map).unwrap();
+    let listed = e.mm.device_mappings(e.space).unwrap();
+    let want = DeviceRunInfo {
+        start: BASE,
+        end: BASE + 2 * PAGE,
+        device_id: DEVICE_ID,
+        offset: DEVICE_OFFSET,
+        path: Some(Arc::from("/dev/test0")),
+    };
+    assert_eq!(listed, vec![want]);
+    assert_eq!(e.mm.has_device_mappings(e.space), Ok(true));
+
+    // `MADV_DONTNEED` drops nothing of a device range: it stays mapped, hold and all.
+    let (t, s) = (&e.thread, e.space);
+    e.mm.madvise(t, s, BASE, 2 * PAGE, Madvise::DontNeed)
+        .unwrap();
+    assert_eq!(
+        e.device_page(s, BASE + PAGE),
+        Some((DEVICE_OFFSET + PAGE, RW))
+    );
+    assert!(hold.upgrade().is_some());
+    assert_eq!(e.runs(s), Ok(1));
+}
+
+#[test]
+fn device_mapping_fault_around_next_to_it_stays_out_of_it() {
+    let e = env();
+    e.map(2, RW, true).unwrap();
+    // Anonymous VMAs right below and right above the device range.
+    let anon = MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED;
+    let (t, s) = (&e.thread, e.space);
+    let below = BASE - 16 * PAGE;
+    let above = BASE + 2 * PAGE;
+    e.mm.mmap_anonymous(t, s, below, 16 * PAGE, RW, anon)
+        .unwrap();
+    e.mm.mmap_anonymous(t, s, above, 16 * PAGE, RW, anon)
+        .unwrap();
+    for va in [BASE - PAGE, above] {
+        e.mm.handle_fault(s, va, Access::WRITE).unwrap();
+    }
+    for i in 0..2 {
+        assert_eq!(
+            e.device_page(s, BASE + i * PAGE),
+            Some((DEVICE_OFFSET + i * PAGE, RW))
+        );
+    }
+    let maps = e.platform.events();
+    let device_end = BASE + 2 * PAGE;
+    for ev in maps
+        .iter()
+        .filter(|ev| ev.kind == PlatformOpKind::Map && ev.region.is_some())
+    {
+        let end = ev.range.start + ev.range.len;
+        assert!(
+            end <= BASE || ev.range.start >= device_end,
+            "fault-around into {ev:?}"
+        );
+    }
+}
+
+#[test]
+fn device_mapping_map_fixed_race_between_two_device_maps_installs_one() {
+    let e = env();
+    let (first, first_hold) = device();
+    let (mut second, second_hold) = device();
+    second.offset = 0x90_0000;
+    let (inside, entered) = std::sync::mpsc::channel();
+    // While the first mapping is inside `Platform::map`, a second guest thread maps the
+    // same range: it must wait for the first install and then replace it whole.
+    e.platform.on_next_device_map(move || {
+        inside.send(()).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    });
+    std::thread::scope(|scope| {
+        let a = scope.spawn(|| e.map_with(2, RW, true, first));
+        entered.recv().unwrap();
+        let thread = e.mm.quiescence().register();
+        let flags = MAP_SHARED | MAP_FIXED;
+        let b = e.mm.mmap_device(
+            &thread,
+            e.space,
+            BASE,
+            2 * PAGE,
+            Prot::READ,
+            flags,
+            true,
+            second,
+        );
+        assert_eq!(b, Ok(BASE));
+        assert_eq!(a.join().unwrap(), Ok(BASE));
+    });
+    assert_eq!(e.runs(e.space), Ok(1));
+    assert!(
+        first_hold.upgrade().is_none(),
+        "the replaced mapping kept its hold"
+    );
+    assert!(second_hold.upgrade().is_some());
+    assert_eq!(e.device_page(e.space, BASE), Some((0x90_0000, Prot::READ)));
+    assert_eq!(
+        e.device_page(e.space, BASE + PAGE),
+        Some((0x90_0000 + PAGE, Prot::READ))
+    );
 }
 
 #[test]
@@ -117,7 +232,7 @@ fn device_mapping_installs_eagerly_and_partial_munmap_keeps_the_rest() {
         assert_eq!(e.device_page(e.space, BASE + i * PAGE), Some(want));
     }
     assert_eq!(e.kind_at(e.space, BASE), Some(MappingKind::Device));
-    assert_eq!(e.mm.device_run_count(e.space), Ok(1));
+    assert_eq!(e.runs(e.space), Ok(1));
 
     // Punch out the middle: the edges stay mapped at their own offsets.
     e.mm.munmap(&e.thread, e.space, BASE + PAGE, 2 * PAGE)
@@ -126,12 +241,12 @@ fn device_mapping_installs_eagerly_and_partial_munmap_keeps_the_rest() {
     assert_eq!(e.device_page(e.space, BASE + 2 * PAGE), None);
     let last = (DEVICE_OFFSET + 3 * PAGE, RW);
     assert_eq!(e.device_page(e.space, BASE + 3 * PAGE), Some(last));
-    assert_eq!(e.mm.device_run_count(e.space), Ok(2));
+    assert_eq!(e.runs(e.space), Ok(2));
     assert!(hold.upgrade().is_some(), "hold dropped while still mapped");
 
     e.mm.munmap(&e.thread, e.space, BASE, 4 * PAGE).unwrap();
     assert_eq!(e.device_page(e.space, BASE), None);
-    assert_eq!(e.mm.device_run_count(e.space), Ok(0));
+    assert_eq!(e.runs(e.space), Ok(0));
     assert!(hold.upgrade().is_none(), "hold outlived the last unmap");
 }
 
@@ -205,7 +320,7 @@ fn device_mapping_mprotect_never_widens_and_flags_are_checked() {
 }
 
 #[test]
-fn device_mapping_faults_are_bus_errors_and_guest_copies_never_read_it() {
+fn device_mapping_faults_are_bus_errors_and_guest_copies_are_efault_for_now() {
     let e = env();
     e.map(1, RW, true).unwrap();
     for access in [Access::READ, Access::WRITE, Access::UNKNOWN] {
@@ -243,7 +358,7 @@ fn device_mapping_is_not_inherited_by_fork_and_teardown_releases_after_unmap() {
         e.mm.handle_fault(child, BASE, Access::READ),
         Err(FaultError::SigSegv { .. })
     ));
-    assert_eq!(e.mm.device_run_count(child), Ok(0));
+    assert_eq!(e.runs(child), Ok(0));
     e.mm.destroy_address_space(&e.thread, child).unwrap();
     assert!(hold.upgrade().is_some());
     assert_eq!(e.device_page(e.space, BASE), Some((DEVICE_OFFSET, RW)));
