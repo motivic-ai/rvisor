@@ -26,12 +26,19 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use rvisor_blob::{BlobStore, ColdBootSpec, LocalDirStore, hex_encode};
 
 use crate::runtime::{
-    ProbeArtifact, RuntimeBenchConfig, prepare_probe_binary, probe_runsc_version, resolve_runsc_bin,
+    ProbeArtifact, RuntimeBenchConfig, prepare_probe_binary, probe_runsc_version,
+    resolve_runsc_bin, runsc_checkpoint_restore_samples,
 };
 
 const STEP_TIMEOUT: Duration = Duration::from_secs(10);
 const TARGET_MS: f64 = 200.0;
 const TRACE_ENV: &str = "RVISOR_STAGE_TRACE";
+/// Guest for the snapshot rows: `probe snapshot <pages> <naps>` touches `pages` pages, prints
+/// `ready`, then parks in 50 ms naps long enough to outlive a trial.
+const SNAP_PAGES: usize = 1024;
+const SNAP_NAPS: u64 = 1200;
+/// Stages of a create up to its return; the clone row's breakdown.
+const CREATE_STAGES: usize = 10;
 
 /// `(stage, measured from)`; the first group chains, the rest name their origin.
 const STAGES: &[(&str, &str)] = &[
@@ -65,6 +72,10 @@ pub struct CreateBenchConfig {
     pub runsc_bin: Option<PathBuf>,
     pub runsc_platform: String,
     pub skip_runsc: bool,
+    /// `runsc checkpoint` + `restore` cycles per trial beside the clone and resume rows.
+    pub restores: usize,
+    /// Skip the snapshot rows (clone, stop, resume, runsc checkpoint/restore).
+    pub skip_snapshot: bool,
     /// Directory holding the scheduler, api, worker and warden binaries.
     pub bin_dir: Option<PathBuf>,
 }
@@ -85,6 +96,8 @@ impl Default for CreateBenchConfig {
             runsc_bin: None,
             runsc_platform: "systrap".to_owned(),
             skip_runsc: false,
+            restores: 20,
+            skip_snapshot: false,
             bin_dir: None,
         }
     }
@@ -113,7 +126,15 @@ enum Column {
 
 struct Trial {
     columns: Vec<(String, Column)>,
+    snapshot: Snapshot,
     clock_drift_us: f64,
+}
+
+/// Snapshot rows: per-row samples in ms, plus the clone creates for their stage breakdown.
+#[derive(Default)]
+struct Snapshot {
+    rows: Vec<(&'static str, Result<Vec<f64>, String>)>,
+    clones: Vec<CreateSample>,
 }
 
 pub fn run_create_scoreboard(cfg: &CreateBenchConfig) -> Result<String, String> {
@@ -252,12 +273,152 @@ fn run_trial(
         columns.push((label, Column::Plane(res)));
     }
 
+    let snapshot = if cfg.skip_snapshot {
+        Snapshot::default()
+    } else {
+        let dir = tmp.join(format!("snap-{trial}"));
+        let snap = run_snapshot_rows(cfg, bins, probe, runsc, &dir);
+        let _ = fs::remove_dir_all(&dir);
+        snap
+    };
+
     let rt_elapsed = realtime_ns().saturating_sub(rt0) as f64;
     let mono_elapsed = mono0.elapsed().as_nanos() as f64;
     Ok(Trial {
         columns,
+        snapshot,
         clock_drift_us: (rt_elapsed - mono_elapsed) / 1000.0,
     })
+}
+
+const ROW_CLONE: &str = "rvisor plane: clone from manifest (create returned, ready)";
+const ROW_STOP: &str = "rvisor plane: stop snapshot (returned, sandbox exited)";
+const ROW_RESUME: &str = "rvisor plane: resume from manifest (create returned, ready)";
+const ROW_CKPT: &str = "runsc checkpoint (container stopped)";
+const ROW_RESTORE: &str = "runsc restore --detach (running)";
+
+fn run_snapshot_rows(
+    cfg: &CreateBenchConfig,
+    bins: &BinDir,
+    probe: &Path,
+    runsc: Result<&Path, &str>,
+    dir: &Path,
+) -> Snapshot {
+    let mut snap = Snapshot::default();
+    match run_plane_snapshot(cfg, bins, probe, &dir.join("plane")) {
+        Ok((clones, stop, resume)) => {
+            snap.rows
+                .push((ROW_CLONE, Ok(clones.iter().map(|c| c.create_ms).collect())));
+            snap.rows.push((ROW_STOP, Ok(stop)));
+            snap.rows.push((ROW_RESUME, Ok(resume)));
+            snap.clones = clones;
+        }
+        Err(e) => {
+            for row in [ROW_CLONE, ROW_STOP, ROW_RESUME] {
+                snap.rows.push((row, Err(e.clone())));
+            }
+        }
+    }
+    let runsc = runsc.map_err(str::to_owned).and_then(|bin| {
+        runsc_checkpoint_restore_samples(
+            bin,
+            &cfg.runsc_platform,
+            probe,
+            SNAP_PAGES,
+            SNAP_NAPS,
+            cfg.restores,
+            &dir.join("runsc"),
+        )
+    });
+    match runsc {
+        Ok(s) => {
+            snap.rows
+                .push((ROW_CKPT, Ok(s.iter().map(|x| x.checkpoint_ms).collect())));
+            snap.rows
+                .push((ROW_RESTORE, Ok(s.iter().map(|x| x.restore_ms).collect())));
+        }
+        Err(e) => {
+            snap.rows.push((ROW_CKPT, Err(e.clone())));
+            snap.rows.push((ROW_RESTORE, Err(e)));
+        }
+    }
+    snap
+}
+
+/// Fork-snapshot a parked template once and clone it `creates` times (each clone terminated
+/// once ready); then stop-snapshot and resume one job `creates` times. Returns the clone
+/// creates, the stop round trips and the resume round trips.
+fn run_plane_snapshot(
+    cfg: &CreateBenchConfig,
+    bins: &BinDir,
+    probe: &Path,
+    dir: &Path,
+) -> Result<(Vec<CreateSample>, Vec<f64>, Vec<f64>), String> {
+    let mut plane = Plane::start(bins, dir, 0, &cfg.platform)?;
+    let store = LocalDirStore::open(dir.join("blobs")).map_err(|e| e.to_string())?;
+    let elf = fs::read(probe).map_err(|e| e.to_string())?;
+    let (image, _) = store.put_data(&elf).map_err(|e| e.to_string())?;
+    let spec = ColdBootSpec {
+        image,
+        argv: vec![
+            "probe".into(),
+            "snapshot".into(),
+            SNAP_PAGES.to_string(),
+            SNAP_NAPS.to_string(),
+        ],
+        env: Vec::new(),
+    };
+    let (spec_blob, _) = store.put_cold_boot_spec(&spec).map_err(|e| e.to_string())?;
+    let cold = format!(
+        "spec_digest={}\nimage_digest={}\nwait_ready=true\n",
+        hex_encode(&spec_blob.digest),
+        hex_encode(&image.digest)
+    );
+    let run = |plane: &mut Plane| -> Result<_, String> {
+        let template = plane.start_parked(&cold)?;
+        let (manifest, _) = plane.snapshot(&template, "fork")?;
+        let mut clones = Vec::with_capacity(cfg.creates);
+        for i in 0..cfg.warmup + cfg.creates {
+            let body = format!(
+                "request_id={}\nmode=clone\nmanifest_digest={manifest}\nwait_ready=true\n",
+                next_request_id()
+            );
+            let sample = plane.post_ready(&body, false)?;
+            plane.terminate(&sample.job)?;
+            if i >= cfg.warmup {
+                clones.push(sample);
+            }
+        }
+        plane.terminate(&template)?;
+
+        let job = plane.start_parked(&cold)?;
+        let (mut stop, mut resume) = (Vec::new(), Vec::new());
+        for i in 0..cfg.warmup + cfg.creates {
+            let (manifest, stop_ms) = plane.snapshot(&job, "stop")?;
+            let body = format!(
+                "request_id={}\nmode=resume\njob_id={job}\nmanifest_digest={manifest}\nwait_ready=true\n",
+                next_request_id()
+            );
+            let sample = plane.post_ready(&body, false)?;
+            if i >= cfg.warmup {
+                stop.push(stop_ms);
+                resume.push(sample.create_ms);
+            }
+        }
+        plane.terminate(&job)?;
+        Ok((clones, stop, resume))
+    };
+    let (mut clones, stop, resume) =
+        run(&mut plane).map_err(|e| format!("{e}{}", plane.diagnostics()))?;
+    let traces = plane.traces();
+    for s in &mut clones {
+        for (stage, _) in &STAGES[..CREATE_STAGES] {
+            if let Some(&ns) = traces.get(&((*stage).to_owned(), s.job.clone())) {
+                s.stages_ns.insert(stage, ns);
+            }
+        }
+    }
+    Ok((clones, stop, resume))
 }
 
 fn run_proc_samples<F: Fn() -> Command>(
@@ -407,7 +568,8 @@ impl Plane {
         out
     }
 
-    fn create(&mut self, body: &str, join_grace: bool) -> Result<CreateSample, String> {
+    /// `POST /v1/sandboxes` with `wait_ready=true`; the sandbox must come back running.
+    fn post_ready(&mut self, body: &str, join_grace: bool) -> Result<CreateSample, String> {
         let deadline = Instant::now() + STEP_TIMEOUT;
         let (t0, rt0, resp) = loop {
             self.api.check_alive("rvisor-infra-api")?;
@@ -433,7 +595,20 @@ impl Plane {
         if !matches!(kv("state=").as_deref(), Some("running" | "exited")) {
             return Err(format!("create returned before ready: {}", resp.trim()));
         }
+        let mut stages_ns = HashMap::new();
+        stages_ns.insert("post", rt0);
+        stages_ns.insert("create_returned", returned_ns);
+        Ok(CreateSample {
+            create_ms,
+            stages_ns,
+            job,
+            pool_hit: false,
+        })
+    }
 
+    fn create(&mut self, body: &str, join_grace: bool) -> Result<CreateSample, String> {
+        let mut sample = self.post_ready(body, join_grace)?;
+        let job = sample.job.clone();
         let output_ns = loop {
             let (line, at) = self
                 .output
@@ -462,17 +637,65 @@ impl Plane {
             thread::sleep(Duration::from_millis(1));
         };
 
-        let mut stages_ns = HashMap::new();
-        stages_ns.insert("post", rt0);
-        stages_ns.insert("create_returned", returned_ns);
-        stages_ns.insert("first_output", output_ns);
-        stages_ns.insert("exit_observed", exit_ns);
-        Ok(CreateSample {
-            create_ms,
-            stages_ns,
-            job,
-            pool_hit: false,
-        })
+        sample.stages_ns.insert("first_output", output_ns);
+        sample.stages_ns.insert("exit_observed", exit_ns);
+        Ok(sample)
+    }
+
+    /// Cold-boot the parked snapshot guest and wait for its `ready` line.
+    fn start_parked(&mut self, body: &str) -> Result<String, String> {
+        let job = self
+            .post_ready(&format!("request_id={}\n{body}", next_request_id()), true)?
+            .job;
+        loop {
+            let (line, _) = self
+                .output
+                .recv_timeout(STEP_TIMEOUT)
+                .map_err(|_| format!("no ready line from job {job}"))?;
+            if line.starts_with("ready pages=") {
+                return Ok(job);
+            }
+        }
+    }
+
+    /// `POST /v1/sandboxes/<job>/snapshot`; returns the manifest digest and the round trip.
+    fn snapshot(&mut self, job: &str, mode: &str) -> Result<(String, f64), String> {
+        self.worker.check_alive("rvisor-worker")?;
+        let t0 = Instant::now();
+        let (status, resp) = http(
+            self.api_addr,
+            "POST",
+            &format!("/v1/sandboxes/{job}/snapshot"),
+            &format!("mode={mode}\n"),
+        )?;
+        let elapsed = ms(t0.elapsed());
+        if status != 200 {
+            return Err(format!(
+                "{mode} snapshot of {job} failed ({status}): {}",
+                resp.trim()
+            ));
+        }
+        let digest = resp
+            .lines()
+            .find_map(|l| l.strip_prefix("manifest_digest="))
+            .ok_or_else(|| format!("no manifest_digest in {resp:?}"))?;
+        Ok((digest.trim().to_owned(), elapsed))
+    }
+
+    fn terminate(&mut self, job: &str) -> Result<(), String> {
+        let (status, resp) = http(
+            self.api_addr,
+            "POST",
+            &format!("/v1/sandboxes/{job}/terminate"),
+            "grace_ms=0\n",
+        )?;
+        if status != 200 {
+            return Err(format!(
+                "terminate {job} failed ({status}): {}",
+                resp.trim()
+            ));
+        }
+        Ok(())
     }
 
     fn traces(&self) -> HashMap<(String, String), u64> {
@@ -613,6 +836,60 @@ fn format_trial(n: usize, cfg: &CreateBenchConfig, trial: &Trial) -> String {
             );
         }
     }
+    out.push_str(&format_snapshot(cfg, &trial.snapshot));
+    out
+}
+
+fn format_snapshot(cfg: &CreateBenchConfig, snap: &Snapshot) -> String {
+    let mut out = String::new();
+    if snap.rows.is_empty() {
+        return out;
+    }
+    let _ = writeln!(
+        out,
+        "\nsnapshot rows: guest `probe snapshot {SNAP_PAGES} {SNAP_NAPS}` ({} KiB touched, then parked); \
+         rvisor: one fork snapshot of a template, {n} clones (each terminated once ready), then {n} \
+         stop+resume cycles of one job, cold wardens; runsc: {} checkpoint+restore cycles, rootless under unshare -Urm",
+        SNAP_PAGES * 4,
+        cfg.restores,
+        n = cfg.creates,
+    );
+    let _ = writeln!(out, "| row | p50 / p99 ms | n |");
+    let _ = writeln!(out, "|---|---|---|");
+    for (label, row) in &snap.rows {
+        match row {
+            Ok(xs) => {
+                let _ = writeln!(out, "| {label} | {} | {} |", p50_p99(xs), xs.len());
+            }
+            Err(e) => {
+                let _ = writeln!(out, "| {label} | (not measured: {e}) | |");
+            }
+        }
+    }
+    if !snap.clones.is_empty() {
+        let _ = writeln!(
+            out,
+            "\nclone stages\n| stage | from | delta p50 / p99 ms | since post p50 / p99 ms |"
+        );
+        let _ = writeln!(out, "|---|---|---|---|");
+        for (stage, from) in &STAGES[..CREATE_STAGES] {
+            let deltas: Vec<f64> = snap
+                .clones
+                .iter()
+                .filter_map(|x| {
+                    let a = *x.stages_ns.get(stage)?;
+                    let b = *x.stages_ns.get(from)?;
+                    Some((a as f64 - b as f64) / 1e6)
+                })
+                .collect();
+            let _ = writeln!(
+                out,
+                "| {stage} | {from} | {} | {} |",
+                p50_p99(&deltas),
+                p50_p99(&offsets_ms(&snap.clones, stage))
+            );
+        }
+    }
     out
 }
 
@@ -661,6 +938,20 @@ fn format_spread(trials: &[Trial]) -> String {
             range(|v| v.0),
             range(|v| v.1)
         );
+    }
+    for (idx, (label, _)) in first.snapshot.rows.iter().enumerate() {
+        let p50s: Vec<f64> = trials
+            .iter()
+            .filter_map(|t| t.snapshot.rows.get(idx)?.1.as_ref().ok())
+            .map(|xs| percentile(xs, 50.0))
+            .collect();
+        if p50s.is_empty() {
+            let _ = writeln!(out, "{label}: not measured");
+            continue;
+        }
+        let lo = p50s.iter().copied().fold(f64::INFINITY, f64::min);
+        let hi = p50s.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let _ = writeln!(out, "{label}: {lo:.2} .. {hi:.2}");
     }
     out
 }

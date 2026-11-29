@@ -974,7 +974,16 @@ fn handle_snapshot(
         }
     };
     let mode = match parse_snapshot_mode(req) {
-        Ok(m) => m,
+        Ok(Some(m)) => m,
+        Ok(None) => {
+            return HttpResponse::error(
+                wants_json,
+                501,
+                "Not Implemented",
+                "not_implemented",
+                "snapshot modes `template` and `pass` are not served by the API yet",
+            );
+        }
         Err(msg) => {
             return HttpResponse::error(wants_json, 400, "Bad Request", "invalid_request", &msg);
         }
@@ -988,6 +997,7 @@ fn handle_snapshot(
         let mut obj = JsonObject::new();
         obj.insert("job_id".into(), JsonValue::from(format_job_id(job_id)));
         obj.insert("mode".into(), JsonValue::from(snapshot_mode_str(mode)));
+        obj.insert("snapshot_id".into(), JsonValue::from(digest.as_str()));
         obj.insert("manifest_digest".into(), JsonValue::from(digest));
         obj.insert(
             "captured_parts".into(),
@@ -999,7 +1009,7 @@ fn handle_snapshot(
             200,
             "OK",
             format!(
-                "job_id={}\nmode={}\nmanifest_digest={digest}\ncaptured_parts={}\n",
+                "job_id={}\nmode={}\nsnapshot_id={digest}\nmanifest_digest={digest}\ncaptured_parts={}\n",
                 format_job_id(job_id),
                 snapshot_mode_str(mode),
                 ok.captured_parts.0
@@ -1008,7 +1018,8 @@ fn handle_snapshot(
     }
 }
 
-fn parse_snapshot_mode(req: &HttpRequest) -> Result<SnapshotMode, String> {
+/// `fork` (keep running, the default) or `stop`; `None` for the SDK's `template` and `pass`.
+fn parse_snapshot_mode(req: &HttpRequest) -> Result<Option<SnapshotMode>, String> {
     let body = std::str::from_utf8(&req.body)
         .map_err(|_| "request body must be valid UTF-8".to_owned())?
         .trim();
@@ -1035,8 +1046,9 @@ fn parse_snapshot_mode(req: &HttpRequest) -> Result<SnapshotMode, String> {
         .map(|m| m.trim().to_ascii_lowercase())
         .as_deref()
     {
-        None | Some("fork") => Ok(SnapshotMode::Fork),
-        Some("stop") => Ok(SnapshotMode::Stop),
+        None | Some("fork") => Ok(Some(SnapshotMode::Fork)),
+        Some("stop") => Ok(Some(SnapshotMode::Stop)),
+        Some("template" | "pass") => Ok(None),
         Some(other) => Err(format!(
             "invalid snapshot mode `{other}`: expected `fork` (keep running) or `stop`"
         )),

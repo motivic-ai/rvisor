@@ -280,6 +280,10 @@ fn stop_snapshot_routes_to_the_worker_and_resume_keeps_the_job_on_its_remembered
         body.contains(&format!(r#""manifest_digest":"{}""#, manifest_hex())),
         "{body}"
     );
+    assert!(
+        body.contains(&format!(r#""snapshot_id":"{}""#, manifest_hex())),
+        "{body}"
+    );
     assert!(body.contains(r#""mode":"stop""#), "{body}");
     assert_eq!(
         stack.worker.snapshots.lock().unwrap().as_slice(),
@@ -466,6 +470,8 @@ fn snapshot_refusals_map_to_http_errors() {
     assert!(body.contains("is pending"), "{body}");
 
     let (status, _) = stack.post(&path, r#"{"mode":"pass"}"#);
+    assert_eq!(status, 501);
+    let (status, _) = stack.post(&path, r#"{"mode":"later"}"#);
     assert_eq!(status, 400);
 
     stack.run(pending, 1);
