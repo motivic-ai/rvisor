@@ -520,6 +520,18 @@ pub enum IngressLookupOutcome {
     },
 }
 
+/// Fail-closed lookup result for resolving a replica-pool service by `service_id`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum IngressServiceLookup {
+    /// Service matched a currently routable ingress route.
+    Found {
+        route: IngressRouteRecord,
+        directory_version: u64,
+    },
+    /// No currently routable route exists for `service_id`.
+    NotFound { directory_version: u64 },
+}
+
 struct IngressDirectoryInner {
     apps_domain: String,
     reserved_domains: BTreeSet<String>,
@@ -1080,6 +1092,93 @@ impl IngressDirectory {
                 }
             }
         }
+    }
+
+    /// Look up a currently routable [`IngressTarget::ReplicaPool`] route by `service_id`.
+    ///
+    /// Enforces the exact same fail-closed custom-domain verification and reserved-domain
+    /// checks as [`Self::lookup`]. When `preferred_hostname` is provided, only that
+    /// normalized hostname is matched.
+    pub fn lookup_service(
+        &self,
+        service_id: &str,
+        preferred_hostname: Option<&str>,
+    ) -> IngressServiceLookup {
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        let dir_ver = guard.directory_version;
+
+        let matches_service = |route: &IngressRouteRecord| -> bool {
+            is_route_routable(route, &guard)
+                && matches!(
+                    &route.target,
+                    IngressTarget::ReplicaPool { service_id: sid, .. } if sid == service_id
+                )
+        };
+
+        if let Some(raw_host) = preferred_hostname {
+            let Ok(host) = normalize_hostname(raw_host) else {
+                return IngressServiceLookup::NotFound {
+                    directory_version: dir_ver,
+                };
+            };
+            if let Some(route) = guard.routes.get(&host)
+                && matches_service(route)
+            {
+                return IngressServiceLookup::Found {
+                    route: route.clone(),
+                    directory_version: dir_ver,
+                };
+            }
+            return IngressServiceLookup::NotFound {
+                directory_version: dir_ver,
+            };
+        }
+
+        let mut fallback: Option<&IngressRouteRecord> = None;
+        for route in guard.routes.values() {
+            if !matches_service(route) {
+                continue;
+            }
+            if let IngressTarget::ReplicaPool { replicas, .. } = &route.target
+                && replicas.iter().any(|r| r.state == ReplicaState::Ready)
+            {
+                return IngressServiceLookup::Found {
+                    route: route.clone(),
+                    directory_version: dir_ver,
+                };
+            }
+            if fallback.is_none() {
+                fallback = Some(route);
+            }
+        }
+
+        match fallback {
+            Some(route) => IngressServiceLookup::Found {
+                route: route.clone(),
+                directory_version: dir_ver,
+            },
+            None => IngressServiceLookup::NotFound {
+                directory_version: dir_ver,
+            },
+        }
+    }
+}
+
+fn is_route_routable(route: &IngressRouteRecord, guard: &IngressDirectoryInner) -> bool {
+    if is_reserved_control_domain(&route.hostname, &guard.reserved_domains) {
+        return false;
+    }
+    match route.domain_kind {
+        DomainKind::PlatformWildcard => true,
+        DomainKind::Custom => guard
+            .custom_domains
+            .get(&route.hostname)
+            .is_some_and(|domain| {
+                matches!(
+                    domain.ownership,
+                    DomainOwnership::Verified { tenant_id, .. } if tenant_id == route.tenant_id
+                )
+            }),
     }
 }
 

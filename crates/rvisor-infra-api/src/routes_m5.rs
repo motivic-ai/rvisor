@@ -1671,7 +1671,7 @@ fn is_admin_identity(auth: AuthIdentity) -> bool {
     matches!(auth, AuthIdentity::Admin)
 }
 
-fn require_admin(
+pub(crate) fn require_admin(
     auth: AuthIdentity,
     wants_json: bool,
     tenant_msg: &str,
@@ -1737,7 +1737,7 @@ fn parse_tenant_id(raw: &str) -> Result<TenantId, String> {
     Ok(tid)
 }
 
-fn parse_json_body_object(req: &HttpRequest) -> Result<JsonObject, String> {
+pub(crate) fn parse_json_body_object(req: &HttpRequest) -> Result<JsonObject, String> {
     let body_str = std::str::from_utf8(&req.body)
         .map_err(|_| "request body must be valid UTF-8".to_owned())?
         .trim();

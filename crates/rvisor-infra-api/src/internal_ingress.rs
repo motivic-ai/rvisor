@@ -1,0 +1,1525 @@
+//! Internal ingress, wakeup, certificate fetch, remote TLS 1.3 signing, and network
+//! alias lookup endpoints consumed by `rvisor-infra-edge` and `rvisor-worker-switch`
+//! (Issues #12 & #105).
+//!
+//! Wire contract aligns byte-for-byte with `rvisor-infra-edge::api_client`:
+//! - `GET /v1/internal/aliases?network_id=<u64>&alias=<name>` (Admin-only)
+//! - `POST /v1/internal/ingress/wakeup` (Admin-only, pluggable [`IngressWakeupHandler`])
+//! - `POST /v1/internal/ingress/certs/fetch` (Admin or dedicated `ingress_signer_token`,
+//!   backed by [`CertificateKeySource::fetch_for_sni_signer`] with strict tenant &
+//!   hostname ownership verification)
+//! - `POST /v1/internal/ingress/sign` (Admin or dedicated `ingress_signer_token`,
+//!   strict RFC 8446 §4.4.3 98-byte server `CertificateVerify` prefix validation,
+//!   per-tenant token-bucket rate limiting, pluggable [`IngressRemoteSigner`])
+
+use std::collections::HashMap;
+use std::fmt;
+use std::net::SocketAddr;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use rvisor_protocol::{JobId, TenantId};
+
+use crate::directory::{
+    CertificateMaterial, DirectoryError, DomainKind, IngressDirectory, IngressLookupOutcome,
+    IngressLookupRecord, IngressServiceLookup, IngressTarget, PLATFORM_WILDCARD_TENANT_ID,
+    ReplicaEndpoint, ReplicaState, normalize_dns_label,
+};
+use crate::http::{HttpRequest, HttpResponse};
+use crate::json::{JsonObject, JsonValue};
+use crate::routes::{ApiState, extract_bearer_token, format_job_id, get_non_null};
+use crate::routes_m5::{parse_json_body_object, require_admin};
+use crate::tenancy::{AuthIdentity, TokenBucket};
+
+/// Default wakeup wait timeout (ms) when the caller omits `timeout_ms`.
+pub const DEFAULT_WAKEUP_TIMEOUT_MS: u64 = 5_000;
+
+/// Upper bound on wakeup wait timeout (ms) enforced by [`DefaultIngressWakeupHandler`].
+pub const MAX_WAKEUP_TIMEOUT_MS: u64 = 60_000;
+
+/// Default sustained per-tenant remote TLS signing rate (requests/sec).
+pub const DEFAULT_INGRESS_SIGN_RATE_PER_SEC: u32 = 100;
+
+/// Default per-tenant remote TLS signing burst capacity.
+pub const DEFAULT_INGRESS_SIGN_BURST: u32 = 20;
+
+/// 64 ASCII space bytes (`0x20`) leading every TLS 1.3 `CertificateVerify` signing input
+/// (RFC 8446 §4.4.3).
+pub const TLS13_CERT_VERIFY_SPACES: [u8; 64] = [0x20; 64];
+
+/// Exact 34-byte context string + NUL separator for TLS 1.3 server `CertificateVerify`
+/// (RFC 8446 §4.4.3).
+pub const TLS13_SERVER_CERT_VERIFY_CONTEXT: &[u8; 34] = b"TLS 1.3, server CertificateVerify\0";
+
+/// Total RFC 8446 §4.4.3 fixed prefix length (`64 + 34 = 98` bytes).
+pub const TLS13_SERVER_CERT_VERIFY_PREFIX_LEN: usize = 98;
+
+/// Expected signing payload length for SHA-256 handshake transcript hashes (`98 + 32 = 130` bytes).
+pub const TLS13_SERVER_CERT_VERIFY_SHA256_LEN: usize = 130;
+
+/// Expected signing payload length for SHA-384 handshake transcript hashes (`98 + 48 = 146` bytes).
+pub const TLS13_SERVER_CERT_VERIFY_SHA384_LEN: usize = 146;
+
+const WAKEUP_POLL_SLICE: Duration = Duration::from_millis(10);
+
+// ============================================================================
+// 1. Scale-From-Zero Wakeup Trait & Default Implementation
+// ============================================================================
+
+/// Parameters parsed from `POST /v1/internal/ingress/wakeup`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct IngressWakeupRequest {
+    pub service_id: String,
+    pub hostname: Option<String>,
+    pub timeout: Duration,
+}
+
+/// Successful scale-from-zero wakeup response returned on `200 OK`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct IngressWakeupResult {
+    pub ready: bool,
+    pub endpoint: SocketAddr,
+    pub job_id: JobId,
+    pub directory_version: u64,
+}
+
+/// Error returned by [`IngressWakeupHandler::wakeup_service`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum IngressWakeupError {
+    /// Service is not registered on any currently routable ingress route (`404`).
+    ServiceNotFound {
+        service_id: String,
+        directory_version: u64,
+    },
+    /// Replica did not become ready before `timeout` elapsed (`504`).
+    Timeout {
+        service_id: String,
+        directory_version: u64,
+        retry_after_secs: Option<u64>,
+    },
+    /// Service has no ready replica and cannot be woken right now (`503`).
+    Unavailable {
+        message: String,
+        directory_version: u64,
+        retry_after_secs: Option<u64>,
+    },
+    /// Request parameters were rejected (`400`).
+    InvalidRequest(String),
+}
+
+impl fmt::Display for IngressWakeupError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ServiceNotFound { service_id, .. } => {
+                write!(f, "service `{service_id}` not found in ingress directory")
+            }
+            Self::Timeout { service_id, .. } => {
+                write!(
+                    f,
+                    "timed out waiting for ready replica for service `{service_id}`"
+                )
+            }
+            Self::Unavailable { message, .. } => f.write_str(message),
+            Self::InvalidRequest(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl std::error::Error for IngressWakeupError {}
+
+/// Pluggable scale-from-zero wakeup handler backing `POST /v1/internal/ingress/wakeup`.
+pub trait IngressWakeupHandler: Send + Sync {
+    fn wakeup_service(
+        &self,
+        request: &IngressWakeupRequest,
+        ingress: &IngressDirectory,
+    ) -> Result<IngressWakeupResult, IngressWakeupError>;
+}
+
+/// Default [`IngressWakeupHandler`] backed directly by [`IngressDirectory`].
+///
+/// - If a routable `ReplicaPool` route for `service_id` already has a `Ready` replica
+///   with a valid `SocketAddr`, returns `Ok(IngressWakeupResult)` immediately.
+/// - If `service_id` is unknown (or only bound to an unverified/revoked custom domain),
+///   returns [`IngressWakeupError::ServiceNotFound`].
+/// - If the service exists with `scale_from_zero == false` and zero ready replicas,
+///   returns [`IngressWakeupError::Unavailable`].
+/// - If `scale_from_zero == true` and zero ready replicas exist, waits up to `timeout`
+///   for an external updater to register a ready replica in `ingress`, returning
+///   [`IngressWakeupError::Timeout`] if the deadline expires.
+#[derive(Copy, Clone, Debug, Default)]
+pub struct DefaultIngressWakeupHandler;
+
+impl IngressWakeupHandler for DefaultIngressWakeupHandler {
+    fn wakeup_service(
+        &self,
+        request: &IngressWakeupRequest,
+        ingress: &IngressDirectory,
+    ) -> Result<IngressWakeupResult, IngressWakeupError> {
+        default_wakeup_service(request, ingress, None)
+    }
+}
+
+fn default_wakeup_service(
+    request: &IngressWakeupRequest,
+    ingress: &IngressDirectory,
+    stop: Option<&AtomicBool>,
+) -> Result<IngressWakeupResult, IngressWakeupError> {
+    let clamped_timeout = request
+        .timeout
+        .min(Duration::from_millis(MAX_WAKEUP_TIMEOUT_MS));
+    let deadline = Instant::now() + clamped_timeout;
+
+    loop {
+        match ingress.lookup_service(&request.service_id, request.hostname.as_deref()) {
+            IngressServiceLookup::NotFound { directory_version } => {
+                return Err(IngressWakeupError::ServiceNotFound {
+                    service_id: request.service_id.clone(),
+                    directory_version,
+                });
+            }
+            IngressServiceLookup::Found {
+                route,
+                directory_version,
+            } => {
+                let IngressTarget::ReplicaPool {
+                    scale_from_zero,
+                    replicas,
+                    ..
+                } = route.target
+                else {
+                    return Err(IngressWakeupError::ServiceNotFound {
+                        service_id: request.service_id.clone(),
+                        directory_version,
+                    });
+                };
+
+                if let Some((job_id, endpoint)) = select_ready_replica(&replicas) {
+                    return Ok(IngressWakeupResult {
+                        ready: true,
+                        endpoint,
+                        job_id,
+                        directory_version,
+                    });
+                }
+
+                if !scale_from_zero {
+                    return Err(IngressWakeupError::Unavailable {
+                        message: format!(
+                            "service `{}` has no ready replicas and scale_from_zero is disabled",
+                            request.service_id
+                        ),
+                        directory_version,
+                        retry_after_secs: Some(1),
+                    });
+                }
+
+                if stop.is_some_and(|s| s.load(Ordering::Acquire)) {
+                    return Err(IngressWakeupError::Unavailable {
+                        message: "API server is shutting down".to_owned(),
+                        directory_version,
+                        retry_after_secs: Some(1),
+                    });
+                }
+
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(IngressWakeupError::Timeout {
+                        service_id: request.service_id.clone(),
+                        directory_version,
+                        retry_after_secs: Some(1),
+                    });
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                thread::sleep(remaining.min(WAKEUP_POLL_SLICE));
+            }
+        }
+    }
+}
+
+fn select_ready_replica(replicas: &[ReplicaEndpoint]) -> Option<(JobId, SocketAddr)> {
+    let mut best: Option<(u32, JobId, SocketAddr)> = None;
+    for rep in replicas {
+        if rep.state != ReplicaState::Ready {
+            continue;
+        }
+        let Ok(addr) = rep.endpoint.parse::<SocketAddr>() else {
+            continue;
+        };
+        match best {
+            None => best = Some((rep.reported_load_score, rep.job_id, addr)),
+            Some((best_score, _, _)) if rep.reported_load_score < best_score => {
+                best = Some((rep.reported_load_score, rep.job_id, addr));
+            }
+            _ => {}
+        }
+    }
+    best.map(|(_, job_id, addr)| (job_id, addr))
+}
+
+// ============================================================================
+// 2. Remote TLS 1.3 Signer Trait, RFC 8446 §4.4.3 Validator & Rate Limiter
+// ============================================================================
+
+/// Supported TLS 1.3 `CertificateVerify` signature schemes on `POST /v1/internal/ingress/sign`.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub enum IngressSignScheme {
+    EcdsaP256Sha256,
+    Ed25519,
+}
+
+impl IngressSignScheme {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::EcdsaP256Sha256 => "ecdsa_p256_sha256",
+            Self::Ed25519 => "ed25519",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim() {
+            "ecdsa_p256_sha256" => Ok(Self::EcdsaP256Sha256),
+            "ed25519" => Ok(Self::Ed25519),
+            other => Err(format!(
+                "unsupported signature scheme `{other}`: expected `ecdsa_p256_sha256` or `ed25519`"
+            )),
+        }
+    }
+}
+
+/// Validated RFC 8446 §4.4.3 TLS 1.3 server `CertificateVerify` signing request.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct IngressSignRequest {
+    pub hostname: String,
+    pub tenant_id: TenantId,
+    pub cert_id: u64,
+    pub scheme: IngressSignScheme,
+    /// Full RFC 8446 §4.4.3 signing input: 98-byte server context prefix + 32/48-byte hash.
+    pub payload: Vec<u8>,
+}
+
+/// Error returned by [`IngressRemoteSigner::sign`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum IngressSignError {
+    /// Signer backend is unconfigured or temporarily unavailable (`503`).
+    Unavailable(String),
+    /// Signer key cannot sign using the requested signature scheme (`400`).
+    UnsupportedScheme(String),
+    /// Signer backend failed to produce a signature (`502`).
+    BackendFailed(String),
+}
+
+impl fmt::Display for IngressSignError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unavailable(msg) => f.write_str(msg),
+            Self::UnsupportedScheme(msg) => f.write_str(msg),
+            Self::BackendFailed(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl std::error::Error for IngressSignError {}
+
+/// Pluggable remote TLS 1.3 `CertificateVerify` signer backing `POST /v1/internal/ingress/sign`.
+///
+/// The API server enforces authentication, RFC 8446 §4.4.3 prefix validation, fail-closed
+/// custom-domain ownership & tenant isolation, and per-tenant token-bucket rate limiting
+/// BEFORE invoking [`Self::sign`].
+pub trait IngressRemoteSigner: Send + Sync {
+    fn sign(
+        &self,
+        request: &IngressSignRequest,
+        material: &CertificateMaterial,
+    ) -> Result<Vec<u8>, IngressSignError>;
+}
+
+/// Per-tenant token-bucket rate limit configuration for `POST /v1/internal/ingress/sign`.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct IngressSignRateLimit {
+    /// Sustained signing rate in requests/sec per tenant (`0` rejects all signing calls).
+    pub rate_per_sec: u32,
+    /// Maximum burst tokens per tenant when `rate_per_sec > 0` (clamped `>= 1`).
+    pub burst: u32,
+}
+
+impl IngressSignRateLimit {
+    /// Construct a per-tenant signing rate limit.
+    pub const fn new(rate_per_sec: u32, burst: u32) -> Self {
+        Self {
+            rate_per_sec,
+            burst,
+        }
+    }
+
+    /// Effectively unbounded signing rate limit (convenient for throughput benchmarks).
+    pub const fn unlimited() -> Self {
+        Self {
+            rate_per_sec: u32::MAX,
+            burst: u32::MAX,
+        }
+    }
+}
+
+impl Default for IngressSignRateLimit {
+    fn default() -> Self {
+        Self {
+            rate_per_sec: DEFAULT_INGRESS_SIGN_RATE_PER_SEC,
+            burst: DEFAULT_INGRESS_SIGN_BURST,
+        }
+    }
+}
+
+/// Thread-safe per-tenant token-bucket limiter for `POST /v1/internal/ingress/sign`.
+pub(crate) struct SignRateLimiter {
+    config: IngressSignRateLimit,
+    buckets: Mutex<HashMap<TenantId, TokenBucket>>,
+}
+
+impl SignRateLimiter {
+    pub(crate) fn new(config: IngressSignRateLimit) -> Self {
+        Self {
+            config,
+            buckets: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub(crate) fn try_acquire(&self, tenant_id: TenantId, now: Instant) -> Result<(), (u64, u64)> {
+        let mut guard = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
+        let bucket = guard
+            .entry(tenant_id)
+            .or_insert_with(|| TokenBucket::new(self.config.rate_per_sec, self.config.burst, now));
+        bucket.try_acquire(now)
+    }
+}
+
+/// Strictly validate that `payload` is a compliant RFC 8446 §4.4.3 TLS 1.3 server
+/// `CertificateVerify` signing input:
+/// - Total length MUST be `130` (SHA-256 transcript hash) or `146` (SHA-384 transcript hash),
+/// - Bytes `0..64` MUST all be `0x20`,
+/// - Bytes `64..98` MUST equal `b"TLS 1.3, server CertificateVerify\0"`.
+pub fn validate_tls13_server_cert_verify_payload(payload: &[u8]) -> Result<(), String> {
+    if payload.len() != TLS13_SERVER_CERT_VERIFY_SHA256_LEN
+        && payload.len() != TLS13_SERVER_CERT_VERIFY_SHA384_LEN
+    {
+        return Err(format!(
+            "invalid RFC 8446 server CertificateVerify payload length: expected 130 (SHA-256) or 146 (SHA-384), got {}",
+            payload.len()
+        ));
+    }
+    if payload[..64] != TLS13_CERT_VERIFY_SPACES
+        || &payload[64..TLS13_SERVER_CERT_VERIFY_PREFIX_LEN] != TLS13_SERVER_CERT_VERIFY_CONTEXT
+    {
+        return Err(
+            "payload missing RFC 8446 §4.4.3 98-byte server CertificateVerify context prefix"
+                .to_owned(),
+        );
+    }
+    Ok(())
+}
+
+/// Construct a compliant RFC 8446 §4.4.3 TLS 1.3 server `CertificateVerify` signing payload
+/// from a 32-byte (SHA-256) or 48-byte (SHA-384) handshake transcript hash.
+pub fn build_tls13_server_cert_verify_payload(transcript_hash: &[u8]) -> Result<Vec<u8>, String> {
+    if transcript_hash.len() != 32 && transcript_hash.len() != 48 {
+        return Err(format!(
+            "transcript hash must be 32 or 48 bytes, got {}",
+            transcript_hash.len()
+        ));
+    }
+    let mut out = Vec::with_capacity(TLS13_SERVER_CERT_VERIFY_PREFIX_LEN + transcript_hash.len());
+    out.extend_from_slice(&TLS13_CERT_VERIFY_SPACES);
+    out.extend_from_slice(TLS13_SERVER_CERT_VERIFY_CONTEXT);
+    out.extend_from_slice(transcript_hash);
+    Ok(out)
+}
+
+// ============================================================================
+// 3. HTTP Route Dispatchers & Handlers
+// ============================================================================
+
+/// Returns `true` for internal signer-token-capable endpoints (`/certs/fetch` and `/sign`).
+pub(crate) fn is_internal_signer_path(path: &str) -> bool {
+    path == "/v1/internal/ingress/certs/fetch" || path == "/v1/internal/ingress/sign"
+}
+
+/// Dispatch internal admin-only endpoints (`/v1/internal/aliases`, `/v1/internal/ingress/wakeup`).
+pub(crate) fn dispatch_internal_admin(
+    req: &HttpRequest,
+    auth: AuthIdentity,
+    state: &ApiState,
+) -> HttpResponse {
+    if let Err(resp) = require_admin(
+        auth,
+        true,
+        "tenant API keys cannot access internal ingress or alias endpoints",
+    ) {
+        return resp;
+    }
+
+    if req.path == "/v1/internal/aliases" {
+        if req.method != "GET" && req.method != "HEAD" {
+            return HttpResponse::error(
+                true,
+                405,
+                "Method Not Allowed",
+                "method_not_allowed",
+                "use GET",
+            )
+            .with_header("Allow", "GET, HEAD");
+        }
+        return handle_internal_alias_lookup(req, state);
+    }
+
+    if req.path == "/v1/internal/ingress/wakeup" {
+        if req.method != "POST" {
+            return HttpResponse::error(
+                true,
+                405,
+                "Method Not Allowed",
+                "method_not_allowed",
+                "use POST",
+            )
+            .with_header("Allow", "POST");
+        }
+        return handle_internal_ingress_wakeup(req, state);
+    }
+
+    HttpResponse::error(
+        true,
+        404,
+        "Not Found",
+        "not_found",
+        "unknown internal route",
+    )
+}
+
+/// Dispatch internal signer endpoints (`/v1/internal/ingress/certs/fetch`, `/v1/internal/ingress/sign`).
+///
+/// Strictly requires EITHER a constant-time match against `ingress_signer_token` (when
+/// configured) OR `AuthIdentity::Admin`. Never permits tenant API keys (`403`) or
+/// unauthenticated callers (`401`).
+pub(crate) fn dispatch_internal_signer(req: &HttpRequest, state: &ApiState) -> HttpResponse {
+    if let Err(resp) = authenticate_ingress_signer(req, state) {
+        return resp;
+    }
+
+    if req.method != "POST" {
+        return HttpResponse::error(
+            true,
+            405,
+            "Method Not Allowed",
+            "method_not_allowed",
+            "use POST",
+        )
+        .with_header("Allow", "POST");
+    }
+
+    if req.path == "/v1/internal/ingress/certs/fetch" {
+        return handle_internal_cert_fetch(req, state);
+    }
+    if req.path == "/v1/internal/ingress/sign" {
+        return handle_internal_ingress_sign(req, state);
+    }
+
+    HttpResponse::error(
+        true,
+        404,
+        "Not Found",
+        "not_found",
+        "unknown internal signer route",
+    )
+}
+
+fn authenticate_ingress_signer(req: &HttpRequest, state: &ApiState) -> Result<(), HttpResponse> {
+    let unauthorized = || {
+        HttpResponse::error(
+            true,
+            401,
+            "Unauthorized",
+            "unauthorized",
+            "admin or ingress signer Authorization: Bearer <token> required",
+        )
+        .with_header("WWW-Authenticate", "Bearer")
+    };
+
+    let Some(token) = extract_bearer_token(req) else {
+        return Err(unauthorized());
+    };
+
+    if let Some(ref signer_key) = state.ingress_signer_key
+        && signer_key.verify(token)
+    {
+        return Ok(());
+    }
+
+    if let Some(ref admin_key) = state.admin_key
+        && admin_key.verify(token)
+    {
+        return Ok(());
+    }
+
+    if state.tenants.authenticate_token(token).is_some() {
+        return Err(HttpResponse::error(
+            true,
+            403,
+            "Forbidden",
+            "forbidden",
+            "tenant API keys cannot access internal ingress signer endpoints",
+        ));
+    }
+
+    Err(unauthorized())
+}
+
+// ----------------------------------------------------------------------------
+// Endpoint 1: `GET /v1/internal/aliases?network_id=<u64>&alias=<name>`
+// ----------------------------------------------------------------------------
+
+fn handle_internal_alias_lookup(req: &HttpRequest, state: &ApiState) -> HttpResponse {
+    let Some(raw_net) = req.query_param("network_id") else {
+        return HttpResponse::error(
+            true,
+            400,
+            "Bad Request",
+            "invalid_request",
+            "missing required `network_id` query parameter",
+        );
+    };
+    if raw_net.is_empty() || !raw_net.bytes().all(|b| b.is_ascii_digit()) {
+        return HttpResponse::error(
+            true,
+            400,
+            "Bad Request",
+            "invalid_request",
+            &format!("invalid `network_id` query parameter `{raw_net}`"),
+        );
+    }
+    let Ok(network_id) = raw_net.parse::<u64>() else {
+        return HttpResponse::error(
+            true,
+            400,
+            "Bad Request",
+            "invalid_request",
+            &format!("invalid `network_id` query parameter `{raw_net}`"),
+        );
+    };
+
+    let Some(raw_alias) = req.query_param("alias") else {
+        return HttpResponse::error(
+            true,
+            400,
+            "Bad Request",
+            "invalid_request",
+            "missing required `alias` query parameter",
+        );
+    };
+    let decoded_alias = match percent_decode_query(raw_alias) {
+        Ok(s) => s,
+        Err(msg) => {
+            return HttpResponse::error(true, 400, "Bad Request", "invalid_request", &msg);
+        }
+    };
+    let trimmed_alias = decoded_alias.trim();
+    if trimmed_alias.is_empty() {
+        return HttpResponse::error(
+            true,
+            400,
+            "Bad Request",
+            "invalid_request",
+            "`alias` query parameter must not be empty",
+        );
+    }
+
+    let Some((tenant_id, job_id)) = state
+        .aliases
+        .lookup_by_network_owner(network_id, trimmed_alias)
+    else {
+        return HttpResponse::error(
+            true,
+            404,
+            "Not Found",
+            "alias_not_found",
+            &format!("alias `{trimmed_alias}` not found on network_id {network_id}"),
+        );
+    };
+
+    let normalized_alias =
+        normalize_dns_label(trimmed_alias).unwrap_or_else(|_| trimmed_alias.to_owned());
+    let mut obj = JsonObject::new();
+    obj.insert("network_id".into(), JsonValue::from(network_id));
+    obj.insert("alias".into(), JsonValue::from(normalized_alias));
+    obj.insert("tenant_id".into(), JsonValue::from(tenant_id));
+    obj.insert("job_id".into(), JsonValue::from(format_job_id(job_id)));
+    HttpResponse::json(200, "OK", &JsonValue::Object(obj))
+}
+
+// ----------------------------------------------------------------------------
+// Endpoint 2: `POST /v1/internal/ingress/wakeup`
+// ----------------------------------------------------------------------------
+
+fn handle_internal_ingress_wakeup(req: &HttpRequest, state: &ApiState) -> HttpResponse {
+    let dir_ver = state.ingress.directory_version();
+    let obj = match parse_json_body_object(req) {
+        Ok(o) => o,
+        Err(msg) => {
+            return error_with_dir_version(400, "Bad Request", "invalid_request", &msg, dir_ver);
+        }
+    };
+
+    let Some(service_id_raw) = get_non_null(&obj, "service_id").and_then(JsonValue::as_str) else {
+        return error_with_dir_version(
+            400,
+            "Bad Request",
+            "invalid_request",
+            "`service_id` must be a non-empty string",
+            dir_ver,
+        );
+    };
+    let service_id = service_id_raw.trim();
+    if service_id.is_empty() {
+        return error_with_dir_version(
+            400,
+            "Bad Request",
+            "invalid_request",
+            "`service_id` must not be empty",
+            dir_ver,
+        );
+    }
+
+    let timeout_ms = match get_non_null(&obj, "timeout_ms") {
+        Some(v) => match v.as_u64() {
+            Some(ms) => ms,
+            None => {
+                return error_with_dir_version(
+                    400,
+                    "Bad Request",
+                    "invalid_request",
+                    "`timeout_ms` must be an unsigned integer",
+                    dir_ver,
+                );
+            }
+        },
+        None => DEFAULT_WAKEUP_TIMEOUT_MS,
+    };
+
+    let hostname = match get_non_null(&obj, "hostname") {
+        Some(v) => match v.as_str() {
+            Some(h) if !h.trim().is_empty() => Some(h.trim().to_owned()),
+            _ => {
+                return error_with_dir_version(
+                    400,
+                    "Bad Request",
+                    "invalid_request",
+                    "`hostname` must be a non-empty string when provided",
+                    dir_ver,
+                );
+            }
+        },
+        None => None,
+    };
+
+    let wakeup_req = IngressWakeupRequest {
+        service_id: service_id.to_owned(),
+        hostname,
+        timeout: Duration::from_millis(timeout_ms),
+    };
+
+    let outcome = match state.ingress_wakeup_handler {
+        Some(ref handler) => handler.wakeup_service(&wakeup_req, &state.ingress),
+        None => default_wakeup_service(&wakeup_req, &state.ingress, Some(&state.stop)),
+    };
+
+    match outcome {
+        Ok(res) => {
+            if !res.ready {
+                return error_with_dir_version(
+                    503,
+                    "Service Unavailable",
+                    "wakeup_not_ready",
+                    &format!("service `{service_id}` is not ready"),
+                    res.directory_version,
+                )
+                .with_header("Retry-After", "1");
+            }
+            let mut out = JsonObject::new();
+            out.insert("ready".into(), JsonValue::from(true));
+            out.insert("endpoint".into(), JsonValue::from(res.endpoint.to_string()));
+            out.insert("job_id".into(), JsonValue::from(format_job_id(res.job_id)));
+            out.insert(
+                "directory_version".into(),
+                JsonValue::from(res.directory_version),
+            );
+            HttpResponse::json(200, "OK", &JsonValue::Object(out))
+        }
+        Err(IngressWakeupError::ServiceNotFound {
+            service_id,
+            directory_version,
+        }) => error_with_dir_version(
+            404,
+            "Not Found",
+            "service_not_found",
+            &format!("service `{service_id}` not found in ingress directory"),
+            directory_version,
+        ),
+        Err(IngressWakeupError::Timeout {
+            service_id,
+            directory_version,
+            retry_after_secs,
+        }) => {
+            let resp = error_with_dir_version(
+                504,
+                "Gateway Timeout",
+                "wakeup_timeout",
+                &format!("timed out waiting for ready replica for service `{service_id}`"),
+                directory_version,
+            );
+            resp.with_header("Retry-After", retry_after_secs.unwrap_or(1).to_string())
+        }
+        Err(IngressWakeupError::Unavailable {
+            message,
+            directory_version,
+            retry_after_secs,
+        }) => {
+            let resp = error_with_dir_version(
+                503,
+                "Service Unavailable",
+                "wakeup_unavailable",
+                &message,
+                directory_version,
+            );
+            resp.with_header("Retry-After", retry_after_secs.unwrap_or(1).to_string())
+        }
+        Err(IngressWakeupError::InvalidRequest(msg)) => error_with_dir_version(
+            400,
+            "Bad Request",
+            "invalid_request",
+            &msg,
+            state.ingress.directory_version(),
+        ),
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Endpoint 3A: `POST /v1/internal/ingress/certs/fetch`
+// ----------------------------------------------------------------------------
+
+fn handle_internal_cert_fetch(req: &HttpRequest, state: &ApiState) -> HttpResponse {
+    let dir_ver = state.ingress.directory_version();
+    let obj = match parse_json_body_object(req) {
+        Ok(o) => o,
+        Err(msg) => {
+            return error_with_dir_version(400, "Bad Request", "invalid_request", &msg, dir_ver);
+        }
+    };
+
+    let Some(hostname) = get_non_null(&obj, "hostname")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return error_with_dir_version(
+            400,
+            "Bad Request",
+            "invalid_request",
+            "`hostname` must be a non-empty string",
+            dir_ver,
+        );
+    };
+
+    let Some(tenant_id) = get_non_null(&obj, "tenant_id").and_then(JsonValue::as_u64) else {
+        return error_with_dir_version(
+            400,
+            "Bad Request",
+            "invalid_request",
+            "`tenant_id` must be an unsigned integer",
+            dir_ver,
+        );
+    };
+
+    let Some(cert_id) = get_non_null(&obj, "cert_id").and_then(JsonValue::as_u64) else {
+        return error_with_dir_version(
+            400,
+            "Bad Request",
+            "invalid_request",
+            "`cert_id` must be an unsigned integer",
+            dir_ver,
+        );
+    };
+
+    let (lookup, material) =
+        match resolve_verified_cert_for_internal_signer(state, hostname, tenant_id, cert_id) {
+            Ok(pair) => pair,
+            Err(resp) => return resp,
+        };
+
+    let mut out = JsonObject::new();
+    out.insert("hostname".into(), JsonValue::from(lookup.hostname));
+    out.insert("tenant_id".into(), JsonValue::from(material.tenant_id));
+    out.insert("cert_id".into(), JsonValue::from(material.cert_id));
+    out.insert(
+        "directory_version".into(),
+        JsonValue::from(lookup.directory_version),
+    );
+    out.insert(
+        "cert_chain_pem".into(),
+        JsonValue::from(material.cert_chain_pem),
+    );
+    out.insert(
+        "private_key_b64".into(),
+        JsonValue::from(base64_encode(material.private_key.as_bytes())),
+    );
+    HttpResponse::json(200, "OK", &JsonValue::Object(out))
+}
+
+// ----------------------------------------------------------------------------
+// Endpoint 3B: `POST /v1/internal/ingress/sign`
+// ----------------------------------------------------------------------------
+
+fn handle_internal_ingress_sign(req: &HttpRequest, state: &ApiState) -> HttpResponse {
+    let dir_ver = state.ingress.directory_version();
+    let obj = match parse_json_body_object(req) {
+        Ok(o) => o,
+        Err(msg) => {
+            return error_with_dir_version(400, "Bad Request", "invalid_request", &msg, dir_ver);
+        }
+    };
+
+    let Some(hostname) = get_non_null(&obj, "hostname")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return error_with_dir_version(
+            400,
+            "Bad Request",
+            "invalid_request",
+            "`hostname` must be a non-empty string",
+            dir_ver,
+        );
+    };
+
+    let Some(tenant_id) = get_non_null(&obj, "tenant_id").and_then(JsonValue::as_u64) else {
+        return error_with_dir_version(
+            400,
+            "Bad Request",
+            "invalid_request",
+            "`tenant_id` must be an unsigned integer",
+            dir_ver,
+        );
+    };
+
+    let Some(cert_id) = get_non_null(&obj, "cert_id").and_then(JsonValue::as_u64) else {
+        return error_with_dir_version(
+            400,
+            "Bad Request",
+            "invalid_request",
+            "`cert_id` must be an unsigned integer",
+            dir_ver,
+        );
+    };
+
+    let Some(scheme_raw) = get_non_null(&obj, "scheme").and_then(JsonValue::as_str) else {
+        return error_with_dir_version(
+            400,
+            "Bad Request",
+            "invalid_scheme",
+            "`scheme` must be `ecdsa_p256_sha256` or `ed25519`",
+            dir_ver,
+        );
+    };
+    let scheme = match IngressSignScheme::parse(scheme_raw) {
+        Ok(s) => s,
+        Err(msg) => {
+            return error_with_dir_version(400, "Bad Request", "invalid_scheme", &msg, dir_ver);
+        }
+    };
+
+    let Some(payload_b64) = get_non_null(&obj, "payload_b64").and_then(JsonValue::as_str) else {
+        return error_with_dir_version(
+            400,
+            "Bad Request",
+            "invalid_signing_payload",
+            "`payload_b64` must be a standard base64 string",
+            dir_ver,
+        );
+    };
+    let payload = match base64_decode(payload_b64) {
+        Ok(bytes) => bytes,
+        Err(msg) => {
+            return error_with_dir_version(
+                400,
+                "Bad Request",
+                "invalid_signing_payload",
+                &format!("invalid `payload_b64`: {msg}"),
+                dir_ver,
+            );
+        }
+    };
+
+    // Enforce RFC 8446 §4.4.3 server CertificateVerify 98-byte prefix validation BEFORE
+    // touching the rate limiter or signer backend so this endpoint can never be abused as
+    // a generic signing oracle.
+    if let Err(msg) = validate_tls13_server_cert_verify_payload(&payload) {
+        return error_with_dir_version(
+            400,
+            "Bad Request",
+            "invalid_signing_payload",
+            &msg,
+            dir_ver,
+        );
+    }
+
+    // Fail-closed domain ownership & strict tenant/certificate verification.
+    let (lookup, material) =
+        match resolve_verified_cert_for_internal_signer(state, hostname, tenant_id, cert_id) {
+            Ok(pair) => pair,
+            Err(resp) => return resp,
+        };
+
+    // Enforce per-tenant token-bucket rate limit scoped to the verified route owner so
+    // one tenant's TLS handshake flood can never starve another tenant.
+    let bucket_tenant = lookup.tenant_id;
+    if let Err((retry_after_secs, retry_after_ms)) = state
+        .ingress_sign_limiter
+        .try_acquire(bucket_tenant, Instant::now())
+    {
+        let mut err_obj = JsonObject::new();
+        err_obj.insert("error".into(), JsonValue::from("rate_limited"));
+        err_obj.insert(
+            "message".into(),
+            JsonValue::from(format!(
+                "remote signing rate limit exceeded for tenant {bucket_tenant}"
+            )),
+        );
+        err_obj.insert("tenant_id".into(), JsonValue::from(bucket_tenant));
+        err_obj.insert("retry_after_ms".into(), JsonValue::from(retry_after_ms));
+        err_obj.insert(
+            "directory_version".into(),
+            JsonValue::from(lookup.directory_version),
+        );
+        return HttpResponse::json(429, "Too Many Requests", &JsonValue::Object(err_obj))
+            .with_header("Retry-After", retry_after_secs.to_string());
+    }
+
+    let Some(ref signer) = state.ingress_remote_signer else {
+        return error_with_dir_version(
+            503,
+            "Service Unavailable",
+            "signer_not_configured",
+            "no remote TLS signing backend is configured on this API server",
+            lookup.directory_version,
+        );
+    };
+
+    let sign_req = IngressSignRequest {
+        hostname: lookup.hostname.clone(),
+        tenant_id: material.tenant_id,
+        cert_id: material.cert_id,
+        scheme,
+        payload,
+    };
+
+    match signer.sign(&sign_req, &material) {
+        Ok(signature) if signature.is_empty() => error_with_dir_version(
+            500,
+            "Internal Server Error",
+            "empty_signature",
+            "remote signer backend returned an empty signature",
+            lookup.directory_version,
+        ),
+        Ok(signature) => {
+            let mut out = JsonObject::new();
+            out.insert("hostname".into(), JsonValue::from(lookup.hostname));
+            out.insert("tenant_id".into(), JsonValue::from(material.tenant_id));
+            out.insert("cert_id".into(), JsonValue::from(material.cert_id));
+            out.insert("scheme".into(), JsonValue::from(scheme.as_str()));
+            out.insert(
+                "signature_b64".into(),
+                JsonValue::from(base64_encode(&signature)),
+            );
+            HttpResponse::json(200, "OK", &JsonValue::Object(out))
+        }
+        Err(IngressSignError::Unavailable(msg)) => error_with_dir_version(
+            503,
+            "Service Unavailable",
+            "signer_unavailable",
+            &msg,
+            lookup.directory_version,
+        ),
+        Err(IngressSignError::UnsupportedScheme(msg)) => error_with_dir_version(
+            400,
+            "Bad Request",
+            "unsupported_scheme",
+            &msg,
+            lookup.directory_version,
+        ),
+        Err(IngressSignError::BackendFailed(msg)) => error_with_dir_version(
+            502,
+            "Bad Gateway",
+            "signer_failed",
+            &msg,
+            lookup.directory_version,
+        ),
+    }
+}
+
+/// Fail-closed SNI lookup + strict tenant ownership + `CertificateKeySource::fetch_for_sni_signer`
+/// resolution shared by `/v1/internal/ingress/certs/fetch` and `/v1/internal/ingress/sign`.
+fn resolve_verified_cert_for_internal_signer(
+    state: &ApiState,
+    raw_host: &str,
+    req_tenant_id: TenantId,
+    req_cert_id: u64,
+) -> Result<(IngressLookupRecord, CertificateMaterial), HttpResponse> {
+    let lookup = match state.ingress.lookup(raw_host) {
+        IngressLookupOutcome::Resolved(rec) => rec,
+        IngressLookupOutcome::InvalidHostname { directory_version } => {
+            return Err(error_with_dir_version(
+                400,
+                "Bad Request",
+                "invalid_hostname",
+                &format!("invalid hostname `{raw_host}`"),
+                directory_version,
+            ));
+        }
+        IngressLookupOutcome::ReservedDomain {
+            hostname,
+            directory_version,
+        } => {
+            return Err(error_with_dir_version(
+                403,
+                "Forbidden",
+                "reserved_domain",
+                &format!("hostname `{hostname}` is reserved for control-plane use"),
+                directory_version,
+            ));
+        }
+        IngressLookupOutcome::BlockedUnverified {
+            hostname,
+            directory_version,
+            reason,
+        } => {
+            return Err(error_with_dir_version(
+                403,
+                "Forbidden",
+                "domain_not_verified",
+                &format!("custom domain `{hostname}` is not verified ({reason})"),
+                directory_version,
+            ));
+        }
+        IngressLookupOutcome::BlockedRevoked {
+            hostname,
+            directory_version,
+        } => {
+            return Err(error_with_dir_version(
+                403,
+                "Forbidden",
+                "domain_revoked",
+                &format!("custom domain `{hostname}` has been revoked"),
+                directory_version,
+            ));
+        }
+        IngressLookupOutcome::NotFound {
+            hostname,
+            directory_version,
+        } => {
+            return Err(error_with_dir_version(
+                404,
+                "Not Found",
+                "not_found",
+                &format!("ingress route for `{hostname}` not found"),
+                directory_version,
+            ));
+        }
+    };
+
+    // Strict tenant ownership check BEFORE reading private key material:
+    // - For custom domains and tenant-owned certificates, `req_tenant_id` MUST equal `lookup.tenant_id`.
+    // - For platform wildcard routes using the shared wildcard certificate, `req_tenant_id` may be
+    //   either the route's owning tenant (`lookup.tenant_id`) or `PLATFORM_WILDCARD_TENANT_ID` (`0`).
+    let tenant_allowed = req_tenant_id == lookup.tenant_id
+        || (lookup.domain_kind == DomainKind::PlatformWildcard
+            && lookup.cert_tenant_id == PLATFORM_WILDCARD_TENANT_ID
+            && req_tenant_id == PLATFORM_WILDCARD_TENANT_ID);
+    if !tenant_allowed {
+        return Err(error_with_dir_version(
+            403,
+            "Forbidden",
+            "tenant_mismatch",
+            "requested tenant_id does not own this ingress hostname",
+            lookup.directory_version,
+        ));
+    }
+
+    let material = match state
+        .certs
+        .fetch_for_sni_signer(true, &state.ingress, &lookup.hostname)
+    {
+        Ok(mat) => mat,
+        Err(err) => {
+            let current_ver = state.ingress.directory_version();
+            return Err(map_cert_fetch_error(&err, current_ver));
+        }
+    };
+
+    // Defense-in-depth post-fetch tenant check preventing any concurrent domain-transfer race.
+    let mat_tenant_allowed = material.tenant_id == lookup.cert_tenant_id
+        && (material.tenant_id == req_tenant_id
+            || (lookup.domain_kind == DomainKind::PlatformWildcard
+                && material.is_wildcard
+                && material.tenant_id == PLATFORM_WILDCARD_TENANT_ID
+                && req_tenant_id == lookup.tenant_id));
+    if !mat_tenant_allowed {
+        return Err(error_with_dir_version(
+            403,
+            "Forbidden",
+            "tenant_mismatch",
+            "certificate tenant does not match requested tenant_id",
+            state.ingress.directory_version(),
+        ));
+    }
+
+    if req_cert_id != 0 && material.cert_id != req_cert_id {
+        return Err(error_with_dir_version(
+            404,
+            "Not Found",
+            "cert_not_found",
+            &format!(
+                "certificate ({}, {}) not active for hostname `{}`",
+                req_tenant_id, req_cert_id, lookup.hostname
+            ),
+            state.ingress.directory_version(),
+        ));
+    }
+
+    Ok((lookup, material))
+}
+
+fn map_cert_fetch_error(err: &DirectoryError, directory_version: u64) -> HttpResponse {
+    match err {
+        DirectoryError::CertificateNotFound { .. } => error_with_dir_version(
+            404,
+            "Not Found",
+            "cert_not_found",
+            &err.to_string(),
+            directory_version,
+        ),
+        DirectoryError::DomainNotFound(_) => error_with_dir_version(
+            404,
+            "Not Found",
+            "not_found",
+            &err.to_string(),
+            directory_version,
+        ),
+        DirectoryError::DomainRevoked(_) => error_with_dir_version(
+            403,
+            "Forbidden",
+            "domain_revoked",
+            &err.to_string(),
+            directory_version,
+        ),
+        DirectoryError::DomainNotVerified(_) => error_with_dir_version(
+            403,
+            "Forbidden",
+            "domain_not_verified",
+            &err.to_string(),
+            directory_version,
+        ),
+        DirectoryError::ReservedControlPlaneDomain(_) => error_with_dir_version(
+            403,
+            "Forbidden",
+            "reserved_domain",
+            &err.to_string(),
+            directory_version,
+        ),
+        DirectoryError::InvalidHostname(_)
+        | DirectoryError::InvalidAlias(_)
+        | DirectoryError::InvalidPlatformLabel(_)
+        | DirectoryError::InvalidInput(_) => error_with_dir_version(
+            400,
+            "Bad Request",
+            "invalid_request",
+            &err.to_string(),
+            directory_version,
+        ),
+        DirectoryError::Forbidden(_)
+        | DirectoryError::UnauthorizedSigner
+        | DirectoryError::InvalidVerificationToken => error_with_dir_version(
+            403,
+            "Forbidden",
+            "forbidden",
+            &err.to_string(),
+            directory_version,
+        ),
+        DirectoryError::DomainAlreadyClaimed(_) => error_with_dir_version(
+            409,
+            "Conflict",
+            "domain_claimed",
+            &err.to_string(),
+            directory_version,
+        ),
+        DirectoryError::RngFailed(_) => error_with_dir_version(
+            500,
+            "Internal Server Error",
+            "internal_error",
+            &err.to_string(),
+            directory_version,
+        ),
+    }
+}
+
+fn error_with_dir_version(
+    status: u16,
+    reason: &'static str,
+    code: &str,
+    message: &str,
+    directory_version: u64,
+) -> HttpResponse {
+    let mut obj = JsonObject::new();
+    obj.insert("error".into(), JsonValue::from(code));
+    obj.insert("message".into(), JsonValue::from(message));
+    obj.insert(
+        "directory_version".into(),
+        JsonValue::from(directory_version),
+    );
+    HttpResponse::json(status, reason, &JsonValue::Object(obj))
+}
+
+// ============================================================================
+// 4. Strict Pure-Std RFC 3986 Percent-Decoder & RFC 4648 Base64 Codec
+// ============================================================================
+
+/// Strictly decode RFC 3986 `%XX` percent-encoding into valid UTF-8.
+pub(crate) fn percent_decode_query(input: &str) -> Result<String, String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let Some(&hi) = bytes.get(i + 1) else {
+                return Err("truncated percent-encoding in query parameter".to_owned());
+            };
+            let Some(&lo) = bytes.get(i + 2) else {
+                return Err("truncated percent-encoding in query parameter".to_owned());
+            };
+            let h = decode_hex_nibble(hi)
+                .ok_or_else(|| "invalid hex digit in percent-encoded query parameter".to_owned())?;
+            let l = decode_hex_nibble(lo)
+                .ok_or_else(|| "invalid hex digit in percent-encoded query parameter".to_owned())?;
+            out.push((h << 4) | l);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out)
+        .map_err(|_| "percent-decoded query parameter is not valid UTF-8".to_owned())
+}
+
+fn decode_hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+const B64_ENC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/// Encode `input` into standard RFC 4648 padded Base64.
+pub(crate) fn base64_encode(input: &[u8]) -> String {
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = if chunk.len() > 1 {
+            u32::from(chunk[1])
+        } else {
+            0
+        };
+        let b2 = if chunk.len() > 2 {
+            u32::from(chunk[2])
+        } else {
+            0
+        };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+
+        out.push(B64_ENC[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(B64_ENC[((triple >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(B64_ENC[((triple >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(B64_ENC[(triple & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+/// Strictly decode standard RFC 4648 padded Base64 (rejecting non-canonical trailing bits).
+pub(crate) fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
+    let bytes = input.as_bytes();
+    if bytes.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !bytes.len().is_multiple_of(4) {
+        return Err("base64 length is not a multiple of 4".to_owned());
+    }
+
+    let decode_val = |b: u8| -> Option<u32> {
+        match b {
+            b'A'..=b'Z' => Some(u32::from(b - b'A')),
+            b'a'..=b'z' => Some(u32::from(b - b'a' + 26)),
+            b'0'..=b'9' => Some(u32::from(b - b'0' + 52)),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+
+    let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
+    let (chunks, _) = bytes.as_chunks::<4>();
+    let num_chunks = chunks.len();
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let is_last = idx + 1 == num_chunks;
+        let v0 = decode_val(chunk[0]).ok_or_else(|| "invalid base64 character".to_owned())?;
+        let v1 = decode_val(chunk[1]).ok_or_else(|| "invalid base64 character".to_owned())?;
+
+        match (chunk[2], chunk[3]) {
+            (b'=', b'=') if is_last => {
+                if (v1 & 0x0f) != 0 {
+                    return Err("non-canonical base64 padding bits".to_owned());
+                }
+                out.push(((v0 << 2) | (v1 >> 4)) as u8);
+            }
+            (c2, b'=') if is_last => {
+                let v2 = decode_val(c2).ok_or_else(|| "invalid base64 character".to_owned())?;
+                if (v2 & 0x03) != 0 {
+                    return Err("non-canonical base64 padding bits".to_owned());
+                }
+                out.push(((v0 << 2) | (v1 >> 4)) as u8);
+                out.push((((v1 & 0x0f) << 4) | (v2 >> 2)) as u8);
+            }
+            (c2, c3) => {
+                let v2 = decode_val(c2).ok_or_else(|| "invalid base64 character".to_owned())?;
+                let v3 = decode_val(c3).ok_or_else(|| "invalid base64 character".to_owned())?;
+                out.push(((v0 << 2) | (v1 >> 4)) as u8);
+                out.push((((v1 & 0x0f) << 4) | (v2 >> 2)) as u8);
+                out.push((((v2 & 0x03) << 6) | v3) as u8);
+            }
+        }
+    }
+
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn base64_rfc4648_vectors_and_strict_rejections() {
+        let vectors: &[(&[u8], &str)] = &[
+            (b"", ""),
+            (b"f", "Zg=="),
+            (b"fo", "Zm8="),
+            (b"foo", "Zm9v"),
+            (b"foob", "Zm9vYg=="),
+            (b"fooba", "Zm9vYmE="),
+            (b"foobar", "Zm9vYmFy"),
+        ];
+        for &(raw, encoded) in vectors {
+            assert_eq!(base64_encode(raw), encoded);
+            assert_eq!(base64_decode(encoded).unwrap(), raw);
+        }
+
+        let all_bytes: Vec<u8> = (0u8..=255u8).collect();
+        assert_eq!(
+            base64_decode(&base64_encode(&all_bytes)).unwrap(),
+            all_bytes
+        );
+
+        // Strict rejections: unpadded, invalid chars, non-canonical trailing bits, mid-stream padding.
+        assert!(base64_decode("Zm8").is_err());
+        assert!(base64_decode("Zm9$").is_err());
+        assert!(base64_decode("Zh==").is_err());
+        assert!(base64_decode("Zg==Zg==").is_err());
+    }
+
+    #[test]
+    fn percent_decode_query_handles_valid_and_rejects_malformed() {
+        assert_eq!(percent_decode_query("db-primary").unwrap(), "db-primary");
+        assert_eq!(
+            percent_decode_query("my%2Dservice%20v2%2fblue").unwrap(),
+            "my-service v2/blue"
+        );
+        assert!(percent_decode_query("bad%2").is_err());
+        assert!(percent_decode_query("bad%GG").is_err());
+        assert!(percent_decode_query("bad%FF").is_err());
+    }
+
+    #[test]
+    fn rfc8446_server_cert_verify_validation_strictly_rejects_oracles() {
+        let sha256 = build_tls13_server_cert_verify_payload(&[0xaa; 32]).unwrap();
+        assert_eq!(sha256.len(), 130);
+        assert!(validate_tls13_server_cert_verify_payload(&sha256).is_ok());
+
+        let sha384 = build_tls13_server_cert_verify_payload(&[0xbb; 48]).unwrap();
+        assert_eq!(sha384.len(), 146);
+        assert!(validate_tls13_server_cert_verify_payload(&sha384).is_ok());
+
+        // Reject arbitrary lengths and non-TLS oracle payloads.
+        assert!(build_tls13_server_cert_verify_payload(&[0x11; 16]).is_err());
+        assert!(validate_tls13_server_cert_verify_payload(b"sign my arbitrary message").is_err());
+        assert!(validate_tls13_server_cert_verify_payload(&sha256[..129]).is_err());
+
+        // Reject mutated leading space.
+        let mut bad_space = sha256.clone();
+        bad_space[63] = b'_';
+        assert!(validate_tls13_server_cert_verify_payload(&bad_space).is_err());
+
+        // Reject client CertificateVerify context string.
+        let mut client_ctx = Vec::with_capacity(130);
+        client_ctx.extend_from_slice(&[0x20; 64]);
+        client_ctx.extend_from_slice(b"TLS 1.3, client CertificateVerify\0");
+        client_ctx.extend_from_slice(&[0xcc; 32]);
+        assert!(validate_tls13_server_cert_verify_payload(&client_ctx).is_err());
+
+        // Reject missing trailing NUL byte.
+        let mut bad_nul = sha256;
+        bad_nul[97] = b' ';
+        assert!(validate_tls13_server_cert_verify_payload(&bad_nul).is_err());
+    }
+
+    #[test]
+    fn sign_rate_limiter_isolates_tenants_and_refills() {
+        let limiter = SignRateLimiter::new(IngressSignRateLimit::new(10, 2));
+        let t0 = Instant::now();
+        assert!(limiter.try_acquire(10, t0).is_ok());
+        assert!(limiter.try_acquire(10, t0).is_ok());
+        assert!(limiter.try_acquire(10, t0).is_err());
+
+        // Independent tenant 20 is unaffected by tenant 10's exhaustion.
+        assert!(limiter.try_acquire(20, t0).is_ok());
+
+        // After 100ms at 10 req/s, tenant 10 refills 1 token.
+        assert!(
+            limiter
+                .try_acquire(10, t0 + Duration::from_millis(100))
+                .is_ok()
+        );
+        assert!(
+            limiter
+                .try_acquire(10, t0 + Duration::from_millis(100))
+                .is_err()
+        );
+    }
+}

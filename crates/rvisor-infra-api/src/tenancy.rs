@@ -328,7 +328,7 @@ pub struct TenantQuotaSnapshot {
 
 /// Fixed-point integer micro-token bucket (`1 token = 1_000_000` micro-tokens).
 #[derive(Clone, Debug)]
-struct TokenBucket {
+pub(crate) struct TokenBucket {
     rate_per_sec: u32,
     burst: u32,
     tokens_micro: u64,
@@ -336,7 +336,7 @@ struct TokenBucket {
 }
 
 impl TokenBucket {
-    fn new(rate_per_sec: u32, burst: u32, now: Instant) -> Self {
+    pub(crate) fn new(rate_per_sec: u32, burst: u32, now: Instant) -> Self {
         let effective_burst = if rate_per_sec == 0 { 0 } else { burst.max(1) };
         Self {
             rate_per_sec,
@@ -382,7 +382,7 @@ impl TokenBucket {
         }
     }
 
-    fn check_available(&mut self, now: Instant) -> Result<(), (u64, u64)> {
+    pub(crate) fn check_available(&mut self, now: Instant) -> Result<(), (u64, u64)> {
         if self.rate_per_sec == 0 || self.burst == 0 {
             return Err((60, 60_000));
         }
@@ -398,12 +398,11 @@ impl TokenBucket {
         }
     }
 
-    fn consume(&mut self) {
+    pub(crate) fn consume(&mut self) {
         self.tokens_micro = self.tokens_micro.saturating_sub(MICRO_TOKENS_PER_UNIT);
     }
 
-    #[cfg(test)]
-    fn try_acquire(&mut self, now: Instant) -> Result<(), (u64, u64)> {
+    pub(crate) fn try_acquire(&mut self, now: Instant) -> Result<(), (u64, u64)> {
         self.check_available(now)?;
         self.consume();
         Ok(())

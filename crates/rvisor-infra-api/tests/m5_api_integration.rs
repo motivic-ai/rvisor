@@ -31,9 +31,12 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use rvisor_infra_api::{
-    ApiBackend, ApiConfig, ApiServer, DirectoryError, IngressDirectory, MultiShardConfig,
-    ShardEndpoint, TenantQuotaMode, TenantRecord, TenantRegistry, TierQuota, home_shard,
-    route_create,
+    ApiBackend, ApiConfig, ApiServer, BalancingPolicy, CertificateMaterial, DirectoryError,
+    ExposureMode, IngressDirectory, IngressRemoteSigner, IngressSignError, IngressSignRateLimit,
+    IngressSignRequest, IngressSignScheme, IngressTarget, IngressWakeupError, IngressWakeupHandler,
+    IngressWakeupRequest, IngressWakeupResult, MultiShardConfig, PrivateKeyBytes, ReplicaEndpoint,
+    ReplicaState, ShardEndpoint, TenantQuotaMode, TenantRecord, TenantRegistry, TierQuota,
+    build_tls13_server_cert_verify_payload, home_shard, route_create,
 };
 use rvisor_infra_log::rpc::WorkerSummary;
 use rvisor_infra_log::{LogServer, ReadyReport, ShardLog, SharedShardLog};
@@ -2888,4 +2891,1717 @@ fn security_b8_concurrent_reconcile_and_m1_exhausted_not_leader_returns_503() {
 
     assert_eq!(created, 2, "must create exactly 2 jobs under quota=2");
     assert_eq!(denied, 6, "remaining 6 creates must be denied with 403");
+}
+
+// ============================================================================
+// Issue #105 & #12 Internal Ingress, Wakeup, Cert Fetch, Sign & Alias Endpoints
+// ============================================================================
+
+fn test_b64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = if chunk.len() > 1 {
+            u32::from(chunk[1])
+        } else {
+            0
+        };
+        let b2 = if chunk.len() > 2 {
+            u32::from(chunk[2])
+        } else {
+            0
+        };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+fn test_b64_decode(input: &str) -> Vec<u8> {
+    let val = |b: u8| -> u32 {
+        match b {
+            b'A'..=b'Z' => u32::from(b - b'A'),
+            b'a'..=b'z' => u32::from(b - b'a' + 26),
+            b'0'..=b'9' => u32::from(b - b'0' + 52),
+            b'+' => 62,
+            b'/' => 63,
+            _ => panic!("unexpected base64 byte {b}"),
+        }
+    };
+    let bytes = input.as_bytes();
+    assert!(bytes.len().is_multiple_of(4));
+    let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
+    let (chunks, _) = bytes.as_chunks::<4>();
+    for chunk in chunks {
+        let v0 = val(chunk[0]);
+        let v1 = val(chunk[1]);
+        out.push(((v0 << 2) | (v1 >> 4)) as u8);
+        if chunk[2] != b'=' {
+            let v2 = val(chunk[2]);
+            out.push((((v1 & 0x0f) << 4) | (v2 >> 2)) as u8);
+            if chunk[3] != b'=' {
+                let v3 = val(chunk[3]);
+                out.push((((v2 & 0x03) << 6) | v3) as u8);
+            }
+        }
+    }
+    out
+}
+
+struct RecordingRemoteSigner {
+    calls: AtomicU64,
+}
+
+impl RecordingRemoteSigner {
+    fn new() -> Self {
+        Self {
+            calls: AtomicU64::new(0),
+        }
+    }
+
+    fn calls(&self) -> u64 {
+        self.calls.load(Ordering::Acquire)
+    }
+}
+
+impl IngressRemoteSigner for RecordingRemoteSigner {
+    fn sign(
+        &self,
+        request: &IngressSignRequest,
+        material: &CertificateMaterial,
+    ) -> Result<Vec<u8>, IngressSignError> {
+        self.calls.fetch_add(1, Ordering::AcqRel);
+        let tag = match request.scheme {
+            IngressSignScheme::EcdsaP256Sha256 => 0x30u8,
+            IngressSignScheme::Ed25519 => 0xed,
+        };
+        let mut sig = vec![tag, (material.cert_id & 0xff) as u8];
+        sig.extend_from_slice(&request.payload[98..]);
+        Ok(sig)
+    }
+}
+
+struct CustomWakeupHandler {
+    woken_endpoint: SocketAddr,
+    woken_job_id: JobId,
+    calls: AtomicU64,
+}
+
+impl IngressWakeupHandler for CustomWakeupHandler {
+    fn wakeup_service(
+        &self,
+        request: &IngressWakeupRequest,
+        ingress: &IngressDirectory,
+    ) -> Result<IngressWakeupResult, IngressWakeupError> {
+        self.calls.fetch_add(1, Ordering::AcqRel);
+        if request.service_id == "svc-custom-timeout" {
+            return Err(IngressWakeupError::Timeout {
+                service_id: request.service_id.clone(),
+                directory_version: ingress.directory_version(),
+                retry_after_secs: Some(2),
+            });
+        }
+        if request.service_id == "svc-zero-custom" {
+            let rec = ingress
+                .upsert_route(
+                    10,
+                    true,
+                    "zero-custom.apps.rvisor.local",
+                    ExposureMode::SharedProxy,
+                    IngressTarget::ReplicaPool {
+                        service_id: "svc-zero-custom".to_owned(),
+                        tenant_id: 10,
+                        network_id: 10,
+                        balancing_policy: BalancingPolicy::LeastInFlight,
+                        scale_from_zero: true,
+                        drain_timeout_ms: 5_000,
+                        replicas: vec![ReplicaEndpoint {
+                            job_id: self.woken_job_id,
+                            endpoint: self.woken_endpoint.to_string(),
+                            state: ReplicaState::Ready,
+                            reported_load_score: 5,
+                        }],
+                    },
+                    None,
+                )
+                .expect("upsert woken route");
+            return Ok(IngressWakeupResult {
+                ready: true,
+                endpoint: self.woken_endpoint,
+                job_id: self.woken_job_id,
+                directory_version: rec.version,
+            });
+        }
+        Err(IngressWakeupError::ServiceNotFound {
+            service_id: request.service_id.clone(),
+            directory_version: ingress.directory_version(),
+        })
+    }
+}
+
+#[test]
+fn internal_ingress_authz_matrix_config_redaction_and_cli_signer_token() {
+    // 1. ApiConfig::Debug MUST redact both api_key and ingress_signer_token.
+    let dbg_cfg = ApiConfig::new(
+        "127.0.0.1:0".parse().unwrap(),
+        ApiBackend::EmbeddedLog(SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(1)))),
+    )
+    .with_api_key(Some("secret-admin-root-123".into()))
+    .with_ingress_signer_token(Some("secret-ingress-signer-456".into()));
+    let dbg = format!("{dbg_cfg:?}");
+    assert!(!dbg.contains("secret-admin-root-123"));
+    assert!(!dbg.contains("secret-ingress-signer-456"));
+    assert!(dbg.contains("ingress_signer_token: Some(\"<redacted>\")"));
+
+    let valid_payload_b64 = test_b64_encode(
+        &build_tls13_server_cert_verify_payload(&[0x42; 32]).expect("valid RFC 8446 payload"),
+    );
+
+    // 2. Unauthenticated server (no api_key, no signer token, 0 tenants) MUST fail closed
+    //    with 401 + WWW-Authenticate: Bearer on all internal endpoints.
+    let unauth_api = ApiServer::start(ApiConfig::new(
+        "127.0.0.1:0".parse().unwrap(),
+        ApiBackend::EmbeddedLog(SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(1)))),
+    ))
+    .expect("start unauth api");
+    let uaddr = unauth_api.local_addr();
+    for (method, path, body) in [
+        ("GET", "/v1/internal/aliases?network_id=10&alias=web", ""),
+        (
+            "POST",
+            "/v1/internal/ingress/wakeup",
+            r#"{"service_id":"svc-1","timeout_ms":100}"#,
+        ),
+        (
+            "POST",
+            "/v1/internal/ingress/certs/fetch",
+            r#"{"hostname":"a.apps.rvisor.local","tenant_id":10,"cert_id":1}"#,
+        ),
+        (
+            "POST",
+            "/v1/internal/ingress/sign",
+            &format!(
+                r#"{{"hostname":"a.apps.rvisor.local","tenant_id":10,"cert_id":1,"scheme":"ecdsa_p256_sha256","payload_b64":"{valid_payload_b64}"}}"#
+            ),
+        ),
+    ] {
+        let r = http_send(
+            uaddr,
+            method,
+            path,
+            &[("Content-Type", "application/json")],
+            body,
+        );
+        assert_eq!(
+            r.status, 401,
+            "unauth {method} {path} must fail closed with 401: {}",
+            r.body
+        );
+        assert_eq!(r.header("www-authenticate"), Some("Bearer"));
+    }
+    drop(unauth_api);
+
+    // 3. Full AuthZ matrix with Admin, Tenant, Unauthenticated, and dedicated ingress_signer_token.
+    let shared_log = SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(1)));
+    let tenants = TenantRegistry::new();
+    tenants
+        .create_tenant(TenantRecord::new(10, "t-auth", TenantQuotaMode::HomeShard))
+        .unwrap();
+    let tenant_key = tenants.issue_api_key(10, "t10").unwrap().plaintext_key;
+
+    let signer = Arc::new(RecordingRemoteSigner::new());
+    let api = ApiServer::start(
+        ApiConfig::new(
+            "127.0.0.1:0".parse().unwrap(),
+            ApiBackend::EmbeddedLog(shared_log),
+        )
+        .with_api_key(Some("admin-matrix-key".into()))
+        .with_ingress_signer_token(Some("signer-matrix-token".into()))
+        .with_tenants(tenants)
+        .with_ingress(IngressDirectory::new("apps.rvisor.local").unwrap())
+        .with_ingress_remote_signer(signer),
+    )
+    .expect("start authz matrix api");
+    let addr = api.local_addr();
+
+    // Seed an alias, a ready replica-pool route, and the platform wildcard cert.
+    api.aliases().set(10, 100, "web", JobId::new(0, 7)).unwrap();
+    api.ingress()
+        .upsert_route(
+            10,
+            true,
+            "warm.apps.rvisor.local",
+            ExposureMode::SharedProxy,
+            IngressTarget::ReplicaPool {
+                service_id: "svc-warm".to_owned(),
+                tenant_id: 10,
+                network_id: 100,
+                balancing_policy: BalancingPolicy::RoundRobin,
+                scale_from_zero: true,
+                drain_timeout_ms: 5_000,
+                replicas: vec![ReplicaEndpoint {
+                    job_id: JobId::new(0, 7),
+                    endpoint: "127.0.0.1:9001".to_owned(),
+                    state: ReplicaState::Ready,
+                    reported_load_score: 10,
+                }],
+            },
+            None,
+        )
+        .unwrap();
+    api.certs()
+        .store_wildcard_certificate(
+            1,
+            "apps.rvisor.local",
+            "-----BEGIN CERTIFICATE-----\nWILDCARD\n-----END CERTIFICATE-----\n".to_owned(),
+            PrivateKeyBytes::new(b"WILDCARD-PRIVATE-KEY"),
+            None,
+        )
+        .unwrap();
+
+    let admin_hdr = "Bearer admin-matrix-key";
+    let signer_hdr = "Bearer signer-matrix-token";
+    let tenant_hdr = format!("Bearer {tenant_key}");
+    let bad_hdr = "Bearer totally-invalid-token";
+
+    let wakeup_body = r#"{"service_id":"svc-warm","timeout_ms":500}"#;
+    let fetch_body = r#"{"hostname":"warm.apps.rvisor.local","tenant_id":10,"cert_id":1}"#;
+    let sign_body = format!(
+        r#"{{"hostname":"warm.apps.rvisor.local","tenant_id":10,"cert_id":1,"scheme":"ecdsa_p256_sha256","payload_b64":"{valid_payload_b64}"}}"#
+    );
+
+    // Unauthenticated & bogus token -> 401 on all 4 internal endpoints.
+    for (method, path, body) in [
+        ("GET", "/v1/internal/aliases?network_id=100&alias=web", ""),
+        ("POST", "/v1/internal/ingress/wakeup", wakeup_body),
+        ("POST", "/v1/internal/ingress/certs/fetch", fetch_body),
+        ("POST", "/v1/internal/ingress/sign", sign_body.as_str()),
+    ] {
+        let unauth = http_send(
+            addr,
+            method,
+            path,
+            &[("Content-Type", "application/json")],
+            body,
+        );
+        assert_eq!(
+            unauth.status, 401,
+            "unauth {method} {path}: {}",
+            unauth.body
+        );
+        assert_eq!(unauth.header("www-authenticate"), Some("Bearer"));
+
+        let bogus = http_send(
+            addr,
+            method,
+            path,
+            &[
+                ("Authorization", bad_hdr),
+                ("Content-Type", "application/json"),
+            ],
+            body,
+        );
+        assert_eq!(bogus.status, 401, "bogus {method} {path}: {}", bogus.body);
+
+        // Duplicate Authorization headers MUST be rejected with 401.
+        let dup = http_send(
+            addr,
+            method,
+            path,
+            &[
+                ("Authorization", admin_hdr),
+                ("Authorization", signer_hdr),
+                ("Content-Type", "application/json"),
+            ],
+            body,
+        );
+        assert_eq!(dup.status, 401, "dup auth {method} {path}: {}", dup.body);
+
+        // Tenant API key -> 403 on all 4 internal endpoints.
+        let ten = http_send(
+            addr,
+            method,
+            path,
+            &[
+                ("Authorization", &tenant_hdr),
+                ("Content-Type", "application/json"),
+            ],
+            body,
+        );
+        assert_eq!(ten.status, 403, "tenant {method} {path}: {}", ten.body);
+
+        // Admin API key -> 200 on all 4 internal endpoints.
+        let adm = http_send(
+            addr,
+            method,
+            path,
+            &[
+                ("Authorization", admin_hdr),
+                ("Content-Type", "application/json"),
+            ],
+            body,
+        );
+        assert_eq!(adm.status, 200, "admin {method} {path}: {}", adm.body);
+    }
+
+    // ingress_signer_token -> 200 ONLY on /certs/fetch and /sign!
+    assert_eq!(
+        http_send(
+            addr,
+            "POST",
+            "/v1/internal/ingress/certs/fetch",
+            &[
+                ("Authorization", signer_hdr),
+                ("Content-Type", "application/json"),
+            ],
+            fetch_body,
+        )
+        .status,
+        200
+    );
+    assert_eq!(
+        http_send(
+            addr,
+            "POST",
+            "/v1/internal/ingress/sign",
+            &[
+                ("Authorization", signer_hdr),
+                ("Content-Type", "application/json"),
+            ],
+            &sign_body,
+        )
+        .status,
+        200
+    );
+
+    // ingress_signer_token MUST be rejected (403) on unrelated admin/tenant/internal endpoints!
+    for (method, path, body) in [
+        (
+            "POST",
+            "/v1/tenants",
+            r#"{"tenant_id":99,"name":"escalated"}"#,
+        ),
+        ("GET", "/v1/tenants", ""),
+        ("GET", "/v1/internal/aliases?network_id=100&alias=web", ""),
+        ("POST", "/v1/internal/ingress/wakeup", wakeup_body),
+        ("GET", "/v1/ingress/lookup?host=warm.apps.rvisor.local", ""),
+        ("POST", "/v1/sandboxes", "{}"),
+    ] {
+        let r = http_send(
+            addr,
+            method,
+            path,
+            &[
+                ("Authorization", signer_hdr),
+                ("Content-Type", "application/json"),
+            ],
+            body,
+        );
+        assert!(
+            r.status == 401 || r.status == 403,
+            "signer token must be rejected on {method} {path}, got {}: {}",
+            r.status,
+            r.body
+        );
+    }
+
+    // Wrong HTTP methods -> 405 Method Not Allowed.
+    assert_eq!(
+        http_send(
+            addr,
+            "POST",
+            "/v1/internal/aliases?network_id=100&alias=web",
+            &[("Authorization", admin_hdr)],
+            "",
+        )
+        .status,
+        405
+    );
+    assert_eq!(
+        http_send(
+            addr,
+            "GET",
+            "/v1/internal/ingress/wakeup",
+            &[("Authorization", admin_hdr)],
+            "",
+        )
+        .status,
+        405
+    );
+    assert_eq!(
+        http_send(
+            addr,
+            "GET",
+            "/v1/internal/ingress/certs/fetch",
+            &[("Authorization", signer_hdr)],
+            "",
+        )
+        .status,
+        405
+    );
+    assert_eq!(
+        http_send(
+            addr,
+            "GET",
+            "/v1/internal/ingress/sign",
+            &[("Authorization", signer_hdr)],
+            "",
+        )
+        .status,
+        405
+    );
+
+    // 4. Standalone CLI `--ingress-signer-token` flag smoke verification.
+    let tmp = TempDir::new("api-cli-signer-tok");
+    let state_dir = tmp.0.join("state");
+    let addr_file = tmp.0.join("api.addr");
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_rvisor-infra-api"));
+    cmd.args([
+        "--listen",
+        "127.0.0.1:0",
+        "--state-dir",
+        state_dir.to_str().unwrap(),
+        "--addr-file",
+        addr_file.to_str().unwrap(),
+        "--api-key",
+        "cli-admin-root",
+        "--ingress-signer-token",
+        "cli-signer-secret",
+    ]);
+    let _child = ChildGuard::spawn(&mut cmd);
+    let cli_addr = wait_for_addr_file(&addr_file, Duration::from_secs(5));
+
+    // Signer token rejected on POST /v1/tenants, accepted past auth on /certs/fetch (404 not_found).
+    let cli_tenants = http_send(
+        cli_addr,
+        "POST",
+        "/v1/tenants",
+        &[
+            ("Authorization", "Bearer cli-signer-secret"),
+            ("Content-Type", "application/json"),
+        ],
+        r#"{"tenant_id":5,"name":"denied"}"#,
+    );
+    assert_eq!(cli_tenants.status, 403, "body={}", cli_tenants.body);
+
+    let cli_fetch = http_send(
+        cli_addr,
+        "POST",
+        "/v1/internal/ingress/certs/fetch",
+        &[
+            ("Authorization", "Bearer cli-signer-secret"),
+            ("Content-Type", "application/json"),
+        ],
+        r#"{"hostname":"missing.apps.rvisor.local","tenant_id":1,"cert_id":1}"#,
+    );
+    assert_eq!(cli_fetch.status, 404, "body={}", cli_fetch.body);
+}
+
+#[test]
+fn internal_aliases_lookup_found_missing_bad_query_and_percent_encoding() {
+    let shared_log = SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(1)));
+    let tenants = TenantRegistry::new();
+    tenants
+        .create_tenant(TenantRecord::new(10, "t-a", TenantQuotaMode::HomeShard))
+        .unwrap();
+    tenants
+        .create_tenant(TenantRecord::new(20, "t-b", TenantQuotaMode::HomeShard))
+        .unwrap();
+    let ka = tenants.issue_api_key(10, "ka").unwrap().plaintext_key;
+    let kb = tenants.issue_api_key(20, "kb").unwrap().plaintext_key;
+
+    let api = ApiServer::start(
+        ApiConfig::new(
+            "127.0.0.1:0".parse().unwrap(),
+            ApiBackend::EmbeddedLog(shared_log),
+        )
+        .with_api_key(Some("admin-alias-key".into()))
+        .with_tenants(tenants),
+    )
+    .expect("start alias api");
+    let addr = api.local_addr();
+    let admin_hdr = "Bearer admin-alias-key";
+    let auth_a = format!("Bearer {ka}");
+    let auth_b = format!("Bearer {kb}");
+
+    // Create sandboxes and bind aliases on distinct networks.
+    let job_a1 = extract_json_str(
+        &http_send(
+            addr,
+            "POST",
+            "/v1/sandboxes",
+            &[
+                ("Authorization", &auth_a),
+                ("Content-Type", "application/json"),
+            ],
+            "{}",
+        )
+        .body,
+        "job_id",
+    )
+    .unwrap();
+    let job_b1 = extract_json_str(
+        &http_send(
+            addr,
+            "POST",
+            "/v1/sandboxes",
+            &[
+                ("Authorization", &auth_b),
+                ("Content-Type", "application/json"),
+            ],
+            "{}",
+        )
+        .body,
+        "job_id",
+    )
+    .unwrap();
+
+    assert_eq!(
+        http_send(
+            addr,
+            "PUT",
+            "/v1/aliases/db-primary",
+            &[
+                ("Authorization", &auth_a),
+                ("Content-Type", "application/json"),
+            ],
+            &format!(r#"{{"job_id":"{job_a1}","network_id":10}}"#),
+        )
+        .status,
+        200
+    );
+    assert_eq!(
+        http_send(
+            addr,
+            "PUT",
+            "/v1/aliases/db-primary",
+            &[
+                ("Authorization", &auth_b),
+                ("Content-Type", "application/json"),
+            ],
+            &format!(r#"{{"job_id":"{job_b1}","network_id":20}}"#),
+        )
+        .status,
+        200
+    );
+
+    // 1. Found on network 10 and network 20 with exact JSON fields matching api_client.rs.
+    let r10 = http_send(
+        addr,
+        "GET",
+        "/v1/internal/aliases?network_id=10&alias=db-primary",
+        &[("Authorization", admin_hdr)],
+        "",
+    );
+    assert_eq!(r10.status, 200, "body={}", r10.body);
+    assert_eq!(extract_json_str(&r10.body, "job_id"), Some(job_a1.clone()));
+    assert_eq!(
+        extract_json_str(&r10.body, "alias").as_deref(),
+        Some("db-primary")
+    );
+    assert_eq!(extract_json_u64(&r10.body, "network_id"), Some(10));
+    assert_eq!(extract_json_u64(&r10.body, "tenant_id"), Some(10));
+
+    let r20 = http_send(
+        addr,
+        "GET",
+        "/v1/internal/aliases?network_id=20&alias=db-primary",
+        &[("Authorization", admin_hdr)],
+        "",
+    );
+    assert_eq!(r20.status, 200, "body={}", r20.body);
+    assert_eq!(extract_json_str(&r20.body, "job_id"), Some(job_b1));
+    assert_eq!(extract_json_u64(&r20.body, "network_id"), Some(20));
+    assert_eq!(extract_json_u64(&r20.body, "tenant_id"), Some(20));
+
+    // 2. Percent-encoded alias (`DB%2DPRIMARY` -> `db-primary`) resolves cleanly.
+    let pct = http_send(
+        addr,
+        "GET",
+        "/v1/internal/aliases?network_id=10&alias=DB%2DPRIMARY",
+        &[("Authorization", admin_hdr)],
+        "",
+    );
+    assert_eq!(pct.status, 200, "body={}", pct.body);
+    assert_eq!(extract_json_str(&pct.body, "job_id"), Some(job_a1));
+
+    // 3. Missing alias or wrong network_id -> 404 alias_not_found.
+    for path in [
+        "/v1/internal/aliases?network_id=10&alias=missing",
+        "/v1/internal/aliases?network_id=999&alias=db-primary",
+    ] {
+        let miss = http_send(addr, "GET", path, &[("Authorization", admin_hdr)], "");
+        assert_eq!(miss.status, 404, "path={path} body={}", miss.body);
+        assert_eq!(
+            extract_json_str(&miss.body, "error").as_deref(),
+            Some("alias_not_found")
+        );
+    }
+
+    // 4. Malformed / missing query parameters -> 400 Bad Request.
+    for bad_path in [
+        "/v1/internal/aliases",
+        "/v1/internal/aliases?alias=db-primary",
+        "/v1/internal/aliases?network_id=notanumber&alias=db-primary",
+        "/v1/internal/aliases?network_id=-1&alias=db-primary",
+        "/v1/internal/aliases?network_id=10",
+        "/v1/internal/aliases?network_id=10&alias=",
+        "/v1/internal/aliases?network_id=10&alias=%20%20",
+        "/v1/internal/aliases?network_id=10&alias=bad%2",
+        "/v1/internal/aliases?network_id=10&alias=bad%ZZ",
+    ] {
+        let bad = http_send(addr, "GET", bad_path, &[("Authorization", admin_hdr)], "");
+        assert_eq!(bad.status, 400, "path={bad_path} body={}", bad.body);
+    }
+}
+
+#[test]
+fn internal_ingress_wakeup_ready_custom_handler_unknown_and_timeout() {
+    // 1. Default handler: already-ready route, unknown service, scale-from-zero timeout,
+    //    background readiness update, and scale_from_zero=false unavailable.
+    let api_default = ApiServer::start(
+        ApiConfig::new(
+            "127.0.0.1:0".parse().unwrap(),
+            ApiBackend::EmbeddedLog(SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(1)))),
+        )
+        .with_api_key(Some("admin-wake".into()))
+        .with_ingress(IngressDirectory::new("apps.rvisor.local").unwrap()),
+    )
+    .expect("start default wakeup api");
+    let addr = api_default.local_addr();
+    let admin_hdr = "Bearer admin-wake";
+
+    api_default
+        .ingress()
+        .upsert_route(
+            10,
+            true,
+            "warm.apps.rvisor.local",
+            ExposureMode::SharedProxy,
+            IngressTarget::ReplicaPool {
+                service_id: "svc-warm".to_owned(),
+                tenant_id: 10,
+                network_id: 10,
+                balancing_policy: BalancingPolicy::LeastInFlight,
+                scale_from_zero: true,
+                drain_timeout_ms: 5_000,
+                replicas: vec![
+                    ReplicaEndpoint {
+                        job_id: JobId::new(1, 1),
+                        endpoint: "127.0.0.1:18081".to_owned(),
+                        state: ReplicaState::Draining,
+                        reported_load_score: 0,
+                    },
+                    ReplicaEndpoint {
+                        job_id: JobId::new(1, 2),
+                        endpoint: "127.0.0.1:18082".to_owned(),
+                        state: ReplicaState::Ready,
+                        reported_load_score: 500,
+                    },
+                    ReplicaEndpoint {
+                        job_id: JobId::new(1, 3),
+                        endpoint: "127.0.0.1:18083".to_owned(),
+                        state: ReplicaState::Ready,
+                        reported_load_score: 50,
+                    },
+                ],
+            },
+            None,
+        )
+        .unwrap();
+
+    api_default
+        .ingress()
+        .upsert_route(
+            10,
+            true,
+            "cold.apps.rvisor.local",
+            ExposureMode::SharedProxy,
+            IngressTarget::ReplicaPool {
+                service_id: "svc-cold".to_owned(),
+                tenant_id: 10,
+                network_id: 10,
+                balancing_policy: BalancingPolicy::RoundRobin,
+                scale_from_zero: true,
+                drain_timeout_ms: 5_000,
+                replicas: vec![],
+            },
+            None,
+        )
+        .unwrap();
+
+    api_default
+        .ingress()
+        .upsert_route(
+            10,
+            true,
+            "no-sfz.apps.rvisor.local",
+            ExposureMode::SharedProxy,
+            IngressTarget::ReplicaPool {
+                service_id: "svc-no-sfz".to_owned(),
+                tenant_id: 10,
+                network_id: 10,
+                balancing_policy: BalancingPolicy::RoundRobin,
+                scale_from_zero: false,
+                drain_timeout_ms: 5_000,
+                replicas: vec![],
+            },
+            None,
+        )
+        .unwrap();
+
+    let cur_ver = api_default.ingress().directory_version();
+
+    // 1a. Already-ready route returns 200 immediately with lowest-load ready replica.
+    let warm = http_send(
+        addr,
+        "POST",
+        "/v1/internal/ingress/wakeup",
+        &[
+            ("Authorization", admin_hdr),
+            ("Content-Type", "application/json"),
+        ],
+        r#"{"service_id":"svc-warm","timeout_ms":1000}"#,
+    );
+    assert_eq!(warm.status, 200, "body={}", warm.body);
+    assert!(warm.body.contains(r#""ready":true"#));
+    assert_eq!(
+        extract_json_str(&warm.body, "endpoint").as_deref(),
+        Some("127.0.0.1:18083")
+    );
+    assert_eq!(
+        extract_json_str(&warm.body, "job_id").as_deref(),
+        Some("1:3")
+    );
+    assert_eq!(
+        extract_json_u64(&warm.body, "directory_version"),
+        Some(cur_ver)
+    );
+
+    // 1b. Unknown service returns 404 with directory_version.
+    let unknown = http_send(
+        addr,
+        "POST",
+        "/v1/internal/ingress/wakeup",
+        &[
+            ("Authorization", admin_hdr),
+            ("Content-Type", "application/json"),
+        ],
+        r#"{"service_id":"svc-unknown","timeout_ms":100}"#,
+    );
+    assert_eq!(unknown.status, 404, "body={}", unknown.body);
+    assert_eq!(
+        extract_json_str(&unknown.body, "error").as_deref(),
+        Some("service_not_found")
+    );
+    assert_eq!(
+        extract_json_u64(&unknown.body, "directory_version"),
+        Some(cur_ver)
+    );
+
+    // 1c. Scaled-to-zero service exceeding timeout returns 504 with Retry-After + directory_version.
+    let timeout_resp = http_send(
+        addr,
+        "POST",
+        "/v1/internal/ingress/wakeup",
+        &[
+            ("Authorization", admin_hdr),
+            ("Content-Type", "application/json"),
+        ],
+        r#"{"service_id":"svc-cold","timeout_ms":35}"#,
+    );
+    assert_eq!(timeout_resp.status, 504, "body={}", timeout_resp.body);
+    assert_eq!(
+        extract_json_str(&timeout_resp.body, "error").as_deref(),
+        Some("wakeup_timeout")
+    );
+    assert_eq!(
+        extract_json_u64(&timeout_resp.body, "directory_version"),
+        Some(cur_ver)
+    );
+    assert!(timeout_resp.header("retry-after").is_some());
+
+    // 1d. Service with scale_from_zero=false and 0 replicas returns 503 immediately.
+    let unavail = http_send(
+        addr,
+        "POST",
+        "/v1/internal/ingress/wakeup",
+        &[
+            ("Authorization", admin_hdr),
+            ("Content-Type", "application/json"),
+        ],
+        r#"{"service_id":"svc-no-sfz","timeout_ms":500}"#,
+    );
+    assert_eq!(unavail.status, 503, "body={}", unavail.body);
+    assert_eq!(
+        extract_json_u64(&unavail.body, "directory_version"),
+        Some(cur_ver)
+    );
+
+    // 1e. Missing/empty service_id -> 400 Bad Request.
+    for bad_body in [
+        "{}",
+        r#"{"service_id":"   ","timeout_ms":100}"#,
+        r#"{"service_id":"svc-warm","timeout_ms":"invalid"}"#,
+    ] {
+        let bad = http_send(
+            addr,
+            "POST",
+            "/v1/internal/ingress/wakeup",
+            &[
+                ("Authorization", admin_hdr),
+                ("Content-Type", "application/json"),
+            ],
+            bad_body,
+        );
+        assert_eq!(bad.status, 400, "body={bad_body} resp={}", bad.body);
+    }
+
+    // 1f. Background readiness update wakes default handler before timeout.
+    let ingress_bg = api_default.ingress().clone();
+    let updater = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(25));
+        ingress_bg
+            .upsert_route(
+                10,
+                true,
+                "cold.apps.rvisor.local",
+                ExposureMode::SharedProxy,
+                IngressTarget::ReplicaPool {
+                    service_id: "svc-cold".to_owned(),
+                    tenant_id: 10,
+                    network_id: 10,
+                    balancing_policy: BalancingPolicy::RoundRobin,
+                    scale_from_zero: true,
+                    drain_timeout_ms: 5_000,
+                    replicas: vec![ReplicaEndpoint {
+                        job_id: JobId::new(2, 9),
+                        endpoint: "127.0.0.1:19090".to_owned(),
+                        state: ReplicaState::Ready,
+                        reported_load_score: 0,
+                    }],
+                },
+                None,
+            )
+            .unwrap();
+    });
+    let woke_bg = http_send(
+        addr,
+        "POST",
+        "/v1/internal/ingress/wakeup",
+        &[
+            ("Authorization", admin_hdr),
+            ("Content-Type", "application/json"),
+        ],
+        r#"{"service_id":"svc-cold","timeout_ms":1000}"#,
+    );
+    updater.join().unwrap();
+    assert_eq!(woke_bg.status, 200, "body={}", woke_bg.body);
+    assert_eq!(
+        extract_json_str(&woke_bg.body, "endpoint").as_deref(),
+        Some("127.0.0.1:19090")
+    );
+    assert_eq!(
+        extract_json_str(&woke_bg.body, "job_id").as_deref(),
+        Some("2:9")
+    );
+    assert!(extract_json_u64(&woke_bg.body, "directory_version").unwrap() > cur_ver);
+    drop(api_default);
+
+    // 2. Custom IngressWakeupHandler waking a scale-from-zero replica and returning timeout.
+    let custom_handler = Arc::new(CustomWakeupHandler {
+        woken_endpoint: "127.0.0.1:21010".parse().unwrap(),
+        woken_job_id: JobId::new(3, 44),
+        calls: AtomicU64::new(0),
+    });
+    let api_custom = ApiServer::start(
+        ApiConfig::new(
+            "127.0.0.1:0".parse().unwrap(),
+            ApiBackend::EmbeddedLog(SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(1)))),
+        )
+        .with_api_key(Some("admin-wake-custom".into()))
+        .with_ingress(IngressDirectory::new("apps.rvisor.local").unwrap())
+        .with_ingress_wakeup_handler(Arc::clone(&custom_handler) as Arc<dyn IngressWakeupHandler>),
+    )
+    .expect("start custom wakeup api");
+    let caddr = api_custom.local_addr();
+    let c_admin = "Bearer admin-wake-custom";
+
+    let woken = http_send(
+        caddr,
+        "POST",
+        "/v1/internal/ingress/wakeup",
+        &[
+            ("Authorization", c_admin),
+            ("Content-Type", "application/json"),
+        ],
+        r#"{"service_id":"svc-zero-custom","timeout_ms":3000}"#,
+    );
+    assert_eq!(woken.status, 200, "body={}", woken.body);
+    assert!(woken.body.contains(r#""ready":true"#));
+    assert_eq!(
+        extract_json_str(&woken.body, "endpoint").as_deref(),
+        Some("127.0.0.1:21010")
+    );
+    assert_eq!(
+        extract_json_str(&woken.body, "job_id").as_deref(),
+        Some("3:44")
+    );
+    let woken_ver = extract_json_u64(&woken.body, "directory_version").unwrap();
+
+    // Subsequent GET /v1/ingress/lookup sees the newly woken replica at the exact directory_version.
+    let lookup = http_send(
+        caddr,
+        "GET",
+        "/v1/ingress/lookup?host=zero-custom.apps.rvisor.local",
+        &[("Authorization", c_admin)],
+        "",
+    );
+    assert_eq!(lookup.status, 200, "body={}", lookup.body);
+    assert_eq!(
+        extract_json_u64(&lookup.body, "directory_version"),
+        Some(woken_ver)
+    );
+    assert!(lookup.body.contains(r#""endpoint":"127.0.0.1:21010""#));
+
+    // Custom handler timeout maps to 504 with Retry-After: 2.
+    let custom_to = http_send(
+        caddr,
+        "POST",
+        "/v1/internal/ingress/wakeup",
+        &[
+            ("Authorization", c_admin),
+            ("Content-Type", "application/json"),
+        ],
+        r#"{"service_id":"svc-custom-timeout","timeout_ms":50}"#,
+    );
+    assert_eq!(custom_to.status, 504, "body={}", custom_to.body);
+    assert_eq!(custom_to.header("retry-after"), Some("2"));
+    assert_eq!(custom_handler.calls.load(Ordering::Acquire), 2);
+}
+
+#[test]
+fn internal_ingress_cert_fetch_isolation_revocation_transfer_and_wildcard() {
+    let shared_log = SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(1)));
+    let tenants = TenantRegistry::new();
+    tenants
+        .create_tenant(TenantRecord::new(10, "t-a", TenantQuotaMode::HomeShard))
+        .unwrap();
+    tenants
+        .create_tenant(TenantRecord::new(20, "t-b", TenantQuotaMode::HomeShard))
+        .unwrap();
+    let ka = tenants.issue_api_key(10, "ka").unwrap().plaintext_key;
+    let kb = tenants.issue_api_key(20, "kb").unwrap().plaintext_key;
+
+    let api = ApiServer::start(
+        ApiConfig::new(
+            "127.0.0.1:0".parse().unwrap(),
+            ApiBackend::EmbeddedLog(shared_log),
+        )
+        .with_api_key(Some("admin-cert-fetch".into()))
+        .with_ingress_signer_token(Some("signer-cert-fetch".into()))
+        .with_tenants(tenants)
+        .with_ingress(IngressDirectory::new("apps.rvisor.local").unwrap()),
+    )
+    .expect("start cert fetch api");
+    let addr = api.local_addr();
+    let admin_hdr = "Bearer admin-cert-fetch";
+    let signer_hdr = "Bearer signer-cert-fetch";
+    let auth_a = format!("Bearer {ka}");
+    let auth_b = format!("Bearer {kb}");
+
+    // Seed platform wildcard cert with raw binary DER-like bytes.
+    let wildcard_key: Vec<u8> = (0u8..64u8)
+        .map(|i| i.wrapping_mul(7).wrapping_add(3))
+        .collect();
+    api.certs()
+        .store_wildcard_certificate(
+            1,
+            "apps.rvisor.local",
+            "-----BEGIN CERTIFICATE-----\nWILD-CHAIN\n-----END CERTIFICATE-----\n".to_owned(),
+            PrivateKeyBytes::new(wildcard_key.clone()),
+            None,
+        )
+        .unwrap();
+
+    // Create sandboxes for Tenant 10 and Tenant 20.
+    let job_a = extract_json_str(
+        &http_send(
+            addr,
+            "POST",
+            "/v1/sandboxes",
+            &[
+                ("Authorization", &auth_a),
+                ("Content-Type", "application/json"),
+            ],
+            "{}",
+        )
+        .body,
+        "job_id",
+    )
+    .unwrap();
+    let job_b = extract_json_str(
+        &http_send(
+            addr,
+            "POST",
+            "/v1/sandboxes",
+            &[
+                ("Authorization", &auth_b),
+                ("Content-Type", "application/json"),
+            ],
+            "{}",
+        )
+        .body,
+        "job_id",
+    )
+    .unwrap();
+
+    // Platform wildcard route for Tenant 10.
+    assert_eq!(
+        http_send(
+            addr,
+            "POST",
+            "/v1/ingress/routes",
+            &[
+                ("Authorization", &auth_a),
+                ("Content-Type", "application/json"),
+            ],
+            &format!(
+                r#"{{"hostname":"alpha.apps.rvisor.local","job_id":"{job_a}","network_id":10}}"#
+            ),
+        )
+        .status,
+        201
+    );
+
+    // Verified custom domain for Tenant 10 with dedicated cert_id=7.
+    let reg_a = http_send(
+        addr,
+        "POST",
+        "/v1/ingress/domains",
+        &[
+            ("Authorization", &auth_a),
+            ("Content-Type", "application/json"),
+        ],
+        r#"{"hostname":"secure.tenant-a.example"}"#,
+    );
+    assert_eq!(reg_a.status, 201);
+    let txt_a = extract_json_str(&reg_a.body, "txt_token").unwrap();
+    assert_eq!(
+        http_send(
+            addr,
+            "POST",
+            "/v1/ingress/domains/secure.tenant-a.example/verify",
+            &[
+                ("Authorization", admin_hdr),
+                ("Content-Type", "application/json"),
+            ],
+            &format!(r#"{{"txt_token":"{txt_a}"}}"#),
+        )
+        .status,
+        200
+    );
+    const SECRET_A: &str = "TENANT-A-PRIVATE-KEY-DO-NOT-LEAK";
+    assert_eq!(
+        http_send(
+            addr,
+            "POST",
+            "/v1/ingress/certs",
+            &[
+                ("Authorization", &auth_a),
+                ("Content-Type", "application/json"),
+            ],
+            &format!(
+                r#"{{"cert_id":7,"hostname":"secure.tenant-a.example","cert_chain_pem":"-----BEGIN CERTIFICATE-----\nCERT-A\n-----END CERTIFICATE-----\n","private_key":"{SECRET_A}"}}"#
+            ),
+        )
+        .status,
+        201
+    );
+    assert_eq!(
+        http_send(
+            addr,
+            "POST",
+            "/v1/ingress/routes",
+            &[
+                ("Authorization", &auth_a),
+                ("Content-Type", "application/json"),
+            ],
+            &format!(
+                r#"{{"hostname":"secure.tenant-a.example","job_id":"{job_a}","network_id":10,"cert_id":7}}"#
+            ),
+        )
+        .status,
+        201
+    );
+
+    // Pending (unverified) custom domain for Tenant 10.
+    assert_eq!(
+        http_send(
+            addr,
+            "POST",
+            "/v1/ingress/domains",
+            &[
+                ("Authorization", &auth_a),
+                ("Content-Type", "application/json"),
+            ],
+            r#"{"hostname":"pending.tenant-a.example"}"#,
+        )
+        .status,
+        201
+    );
+    assert_eq!(
+        http_send(
+            addr,
+            "POST",
+            "/v1/ingress/routes",
+            &[
+                ("Authorization", &auth_a),
+                ("Content-Type", "application/json"),
+            ],
+            &format!(
+                r#"{{"hostname":"pending.tenant-a.example","job_id":"{job_a}","network_id":10}}"#
+            ),
+        )
+        .status,
+        201
+    );
+
+    // 1. Valid tenant-matched custom domain fetch (uppercase + trailing dot normalized) -> 200 OK!
+    let ok_custom = http_send(
+        addr,
+        "POST",
+        "/v1/internal/ingress/certs/fetch",
+        &[
+            ("Authorization", signer_hdr),
+            ("Content-Type", "application/json"),
+        ],
+        r#"{"hostname":"SECURE.TENANT-A.EXAMPLE.","tenant_id":10,"cert_id":7}"#,
+    );
+    assert_eq!(ok_custom.status, 200, "body={}", ok_custom.body);
+    assert_eq!(
+        extract_json_str(&ok_custom.body, "hostname").as_deref(),
+        Some("secure.tenant-a.example")
+    );
+    assert_eq!(extract_json_u64(&ok_custom.body, "tenant_id"), Some(10));
+    assert_eq!(extract_json_u64(&ok_custom.body, "cert_id"), Some(7));
+    let priv_b64 = extract_json_str(&ok_custom.body, "private_key_b64").unwrap();
+    assert_eq!(test_b64_decode(&priv_b64), SECRET_A.as_bytes());
+    assert!(ok_custom.body.contains("CERT-A"));
+
+    // 2. Wildcard cert fetch succeeds for tenant_id=0 (platform wildcard) and route owner tenant_id=10,
+    //    and strictly rejects unrelated tenant_id=20!
+    for allowed_tid in [0u64, 10u64] {
+        let w = http_send(
+            addr,
+            "POST",
+            "/v1/internal/ingress/certs/fetch",
+            &[
+                ("Authorization", signer_hdr),
+                ("Content-Type", "application/json"),
+            ],
+            &format!(
+                r#"{{"hostname":"alpha.apps.rvisor.local","tenant_id":{allowed_tid},"cert_id":1}}"#
+            ),
+        );
+        assert_eq!(w.status, 200, "tid={allowed_tid} body={}", w.body);
+        let decoded = test_b64_decode(&extract_json_str(&w.body, "private_key_b64").unwrap());
+        assert_eq!(decoded, wildcard_key);
+    }
+    let wrong_wild = http_send(
+        addr,
+        "POST",
+        "/v1/internal/ingress/certs/fetch",
+        &[
+            ("Authorization", signer_hdr),
+            ("Content-Type", "application/json"),
+        ],
+        r#"{"hostname":"alpha.apps.rvisor.local","tenant_id":20,"cert_id":1}"#,
+    );
+    assert_eq!(wrong_wild.status, 403, "body={}", wrong_wild.body);
+    assert!(!wrong_wild.body.contains(&test_b64_encode(&wildcard_key)));
+
+    // 3. Cross-tenant mismatch MUST return 403 and NEVER leak Tenant 10's private key!
+    let cross_tenant = http_send(
+        addr,
+        "POST",
+        "/v1/internal/ingress/certs/fetch",
+        &[
+            ("Authorization", signer_hdr),
+            ("Content-Type", "application/json"),
+        ],
+        r#"{"hostname":"secure.tenant-a.example","tenant_id":20,"cert_id":7}"#,
+    );
+    assert_eq!(cross_tenant.status, 403, "body={}", cross_tenant.body);
+    assert_eq!(
+        extract_json_str(&cross_tenant.body, "error").as_deref(),
+        Some("tenant_mismatch")
+    );
+    assert!(!cross_tenant.body.contains(SECRET_A));
+    assert!(
+        !cross_tenant
+            .body
+            .contains(&test_b64_encode(SECRET_A.as_bytes()))
+    );
+
+    // 4. Pending custom domain, unknown cert_id, unknown host, and reserved domain fail closed.
+    let pending = http_send(
+        addr,
+        "POST",
+        "/v1/internal/ingress/certs/fetch",
+        &[
+            ("Authorization", signer_hdr),
+            ("Content-Type", "application/json"),
+        ],
+        r#"{"hostname":"pending.tenant-a.example","tenant_id":10,"cert_id":1}"#,
+    );
+    assert_eq!(pending.status, 403, "body={}", pending.body);
+    assert_eq!(
+        extract_json_str(&pending.body, "error").as_deref(),
+        Some("domain_not_verified")
+    );
+
+    let wrong_cid = http_send(
+        addr,
+        "POST",
+        "/v1/internal/ingress/certs/fetch",
+        &[
+            ("Authorization", signer_hdr),
+            ("Content-Type", "application/json"),
+        ],
+        r#"{"hostname":"secure.tenant-a.example","tenant_id":10,"cert_id":999}"#,
+    );
+    assert_eq!(wrong_cid.status, 404, "body={}", wrong_cid.body);
+    assert_eq!(
+        extract_json_str(&wrong_cid.body, "error").as_deref(),
+        Some("cert_not_found")
+    );
+    assert!(!wrong_cid.body.contains(SECRET_A));
+
+    let missing_host = http_send(
+        addr,
+        "POST",
+        "/v1/internal/ingress/certs/fetch",
+        &[
+            ("Authorization", signer_hdr),
+            ("Content-Type", "application/json"),
+        ],
+        r#"{"hostname":"unknown.apps.rvisor.local","tenant_id":10,"cert_id":1}"#,
+    );
+    assert_eq!(missing_host.status, 404, "body={}", missing_host.body);
+
+    let reserved = http_send(
+        addr,
+        "POST",
+        "/v1/internal/ingress/certs/fetch",
+        &[
+            ("Authorization", signer_hdr),
+            ("Content-Type", "application/json"),
+        ],
+        r#"{"hostname":"api.apps.rvisor.local","tenant_id":0,"cert_id":1}"#,
+    );
+    assert_eq!(reserved.status, 403, "body={}", reserved.body);
+
+    // 5. Revoking domain immediately fails closed with 403 domain_revoked.
+    assert_eq!(
+        http_send(
+            addr,
+            "POST",
+            "/v1/ingress/domains/secure.tenant-a.example/revoke",
+            &[("Authorization", &auth_a)],
+            "",
+        )
+        .status,
+        200
+    );
+    let after_revoke = http_send(
+        addr,
+        "POST",
+        "/v1/internal/ingress/certs/fetch",
+        &[
+            ("Authorization", signer_hdr),
+            ("Content-Type", "application/json"),
+        ],
+        r#"{"hostname":"secure.tenant-a.example","tenant_id":10,"cert_id":7}"#,
+    );
+    assert_eq!(after_revoke.status, 403, "body={}", after_revoke.body);
+    assert_eq!(
+        extract_json_str(&after_revoke.body, "error").as_deref(),
+        Some("domain_revoked")
+    );
+    assert!(!after_revoke.body.contains(SECRET_A));
+
+    // 6. Transferring domain to Tenant 20 before Tenant 20 uploads a cert MUST NEVER leak Tenant 10's key!
+    let reg_b = http_send(
+        addr,
+        "POST",
+        "/v1/ingress/domains",
+        &[
+            ("Authorization", &auth_b),
+            ("Content-Type", "application/json"),
+        ],
+        r#"{"hostname":"secure.tenant-a.example"}"#,
+    );
+    assert_eq!(reg_b.status, 201);
+    let txt_b = extract_json_str(&reg_b.body, "txt_token").unwrap();
+    assert_eq!(
+        http_send(
+            addr,
+            "POST",
+            "/v1/ingress/domains/secure.tenant-a.example/verify",
+            &[
+                ("Authorization", admin_hdr),
+                ("Content-Type", "application/json"),
+            ],
+            &format!(r#"{{"txt_token":"{txt_b}"}}"#),
+        )
+        .status,
+        200
+    );
+    assert_eq!(
+        http_send(
+            addr,
+            "POST",
+            "/v1/ingress/routes",
+            &[
+                ("Authorization", &auth_b),
+                ("Content-Type", "application/json"),
+            ],
+            &format!(
+                r#"{{"hostname":"secure.tenant-a.example","job_id":"{job_b}","network_id":20}}"#
+            ),
+        )
+        .status,
+        201
+    );
+
+    let transfer_t10 = http_send(
+        addr,
+        "POST",
+        "/v1/internal/ingress/certs/fetch",
+        &[
+            ("Authorization", signer_hdr),
+            ("Content-Type", "application/json"),
+        ],
+        r#"{"hostname":"secure.tenant-a.example","tenant_id":10,"cert_id":7}"#,
+    );
+    assert_eq!(transfer_t10.status, 403, "body={}", transfer_t10.body);
+    assert!(!transfer_t10.body.contains(SECRET_A));
+
+    let transfer_t20 = http_send(
+        addr,
+        "POST",
+        "/v1/internal/ingress/certs/fetch",
+        &[
+            ("Authorization", signer_hdr),
+            ("Content-Type", "application/json"),
+        ],
+        r#"{"hostname":"secure.tenant-a.example","tenant_id":20,"cert_id":0}"#,
+    );
+    assert_eq!(transfer_t20.status, 404, "body={}", transfer_t20.body);
+    assert!(!transfer_t20.body.contains(SECRET_A));
+}
+
+#[test]
+fn internal_ingress_sign_rfc8446_validation_rate_limit_isolation_and_unconfigured_503() {
+    let sha256_payload = build_tls13_server_cert_verify_payload(&[0xaa; 32]).unwrap();
+    let sha384_payload = build_tls13_server_cert_verify_payload(&[0xbb; 48]).unwrap();
+    let sha256_b64 = test_b64_encode(&sha256_payload);
+    let sha384_b64 = test_b64_encode(&sha384_payload);
+
+    // 1. Unconfigured remote signer MUST fail closed with 503 signer_not_configured (never fake a sig).
+    let api_no_signer = ApiServer::start(
+        ApiConfig::new(
+            "127.0.0.1:0".parse().unwrap(),
+            ApiBackend::EmbeddedLog(SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(1)))),
+        )
+        .with_ingress_signer_token(Some("signer-unconf".into()))
+        .with_ingress(IngressDirectory::new("apps.rvisor.local").unwrap()),
+    )
+    .expect("start unconfigured signer api");
+    api_no_signer
+        .certs()
+        .store_wildcard_certificate(
+            1,
+            "apps.rvisor.local",
+            "-----BEGIN CERTIFICATE-----\nW\n-----END CERTIFICATE-----\n".to_owned(),
+            PrivateKeyBytes::new(b"KEY"),
+            None,
+        )
+        .unwrap();
+    api_no_signer
+        .ingress()
+        .upsert_route(
+            10,
+            true,
+            "nosig.apps.rvisor.local",
+            ExposureMode::SharedProxy,
+            IngressTarget::SingleJob {
+                job_id: JobId::new(0, 1),
+                network_id: 10,
+                port: 8443,
+                tls_mode: rvisor_infra_api::IngressTlsMode::Terminate,
+            },
+            None,
+        )
+        .unwrap();
+    let unconf_resp = http_send(
+        api_no_signer.local_addr(),
+        "POST",
+        "/v1/internal/ingress/sign",
+        &[
+            ("Authorization", "Bearer signer-unconf"),
+            ("Content-Type", "application/json"),
+        ],
+        &format!(
+            r#"{{"hostname":"nosig.apps.rvisor.local","tenant_id":10,"cert_id":1,"scheme":"ecdsa_p256_sha256","payload_b64":"{sha256_b64}"}}"#
+        ),
+    );
+    assert_eq!(unconf_resp.status, 503, "body={}", unconf_resp.body);
+    assert_eq!(
+        extract_json_str(&unconf_resp.body, "error").as_deref(),
+        Some("signer_not_configured")
+    );
+    drop(api_no_signer);
+
+    // 2. Configured IngressRemoteSigner with tight per-tenant token bucket (rate=2/s, burst=2).
+    let signer = Arc::new(RecordingRemoteSigner::new());
+    let api = ApiServer::start(
+        ApiConfig::new(
+            "127.0.0.1:0".parse().unwrap(),
+            ApiBackend::EmbeddedLog(SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(1)))),
+        )
+        .with_api_key(Some("admin-sign".into()))
+        .with_ingress_signer_token(Some("signer-live-tok".into()))
+        .with_ingress(IngressDirectory::new("apps.rvisor.local").unwrap())
+        .with_ingress_remote_signer(Arc::clone(&signer) as Arc<dyn IngressRemoteSigner>)
+        .with_ingress_sign_rate_limit(IngressSignRateLimit::new(2, 2)),
+    )
+    .expect("start signer api");
+    let addr = api.local_addr();
+    let signer_hdr = "Bearer signer-live-tok";
+
+    // Register two verified custom domains + certs for Tenant 10 and Tenant 20.
+    for (tid, host, cid) in [
+        (10u64, "sign-a.example.com", 11u64),
+        (20u64, "sign-b.example.com", 22u64),
+    ] {
+        let reg = api.ingress().register_custom_domain(tid, host).unwrap();
+        let rvisor_infra_api::DomainOwnership::PendingOwnership { txt_token } = reg.ownership
+        else {
+            panic!("expected PendingOwnership");
+        };
+        api.ingress()
+            .verify_custom_domain(tid, true, host, &txt_token)
+            .unwrap();
+        api.certs()
+            .store_verified_custom_cert(
+                api.ingress(),
+                tid,
+                cid,
+                host,
+                format!("-----BEGIN CERTIFICATE-----\nCERT-{tid}\n-----END CERTIFICATE-----\n"),
+                PrivateKeyBytes::new(format!("PRIVATE-KEY-{tid}").into_bytes()),
+                None,
+            )
+            .unwrap();
+        api.ingress()
+            .upsert_route(
+                tid,
+                true,
+                host,
+                ExposureMode::DedicatedUrl,
+                IngressTarget::SingleJob {
+                    job_id: JobId::new(0, tid),
+                    network_id: tid,
+                    port: 8443,
+                    tls_mode: rvisor_infra_api::IngressTlsMode::Terminate,
+                },
+                Some(cid),
+            )
+            .unwrap();
+    }
+
+    // 2a. Non-RFC-8446 oracle payloads, malformed base64, invalid scheme, and cross-tenant requests
+    //     MUST be rejected BEFORE touching the signer backend or consuming rate-limit tokens!
+    let mut bad_space = sha256_payload.clone();
+    bad_space[0] = b'X';
+    let mut bad_nul = sha256_payload.clone();
+    bad_nul[97] = b'!';
+    let mut client_ctx = Vec::with_capacity(130);
+    client_ctx.extend_from_slice(&[0x20; 64]);
+    client_ctx.extend_from_slice(b"TLS 1.3, client CertificateVerify\0");
+    client_ctx.extend_from_slice(&[0xcc; 32]);
+
+    for oracle_b64 in [
+        test_b64_encode(b"arbitrary non-tls oracle message"),
+        test_b64_encode(&sha256_payload[..129]),
+        test_b64_encode(&bad_space),
+        test_b64_encode(&bad_nul),
+        test_b64_encode(&client_ctx),
+        "not!valid!base64".to_owned(),
+    ] {
+        let r = http_send(
+            addr,
+            "POST",
+            "/v1/internal/ingress/sign",
+            &[
+                ("Authorization", signer_hdr),
+                ("Content-Type", "application/json"),
+            ],
+            &format!(
+                r#"{{"hostname":"sign-a.example.com","tenant_id":10,"cert_id":11,"scheme":"ecdsa_p256_sha256","payload_b64":"{oracle_b64}"}}"#
+            ),
+        );
+        assert_eq!(r.status, 400, "oracle must return 400: {}", r.body);
+        assert_eq!(
+            extract_json_str(&r.body, "error").as_deref(),
+            Some("invalid_signing_payload")
+        );
+    }
+
+    // Invalid scheme -> 400.
+    let bad_scheme = http_send(
+        addr,
+        "POST",
+        "/v1/internal/ingress/sign",
+        &[
+            ("Authorization", signer_hdr),
+            ("Content-Type", "application/json"),
+        ],
+        &format!(
+            r#"{{"hostname":"sign-a.example.com","tenant_id":10,"cert_id":11,"scheme":"rsa_pkcs1_sha256","payload_b64":"{sha256_b64}"}}"#
+        ),
+    );
+    assert_eq!(bad_scheme.status, 400, "body={}", bad_scheme.body);
+
+    // Cross-tenant signing attempt -> 403.
+    let cross = http_send(
+        addr,
+        "POST",
+        "/v1/internal/ingress/sign",
+        &[
+            ("Authorization", signer_hdr),
+            ("Content-Type", "application/json"),
+        ],
+        &format!(
+            r#"{{"hostname":"sign-a.example.com","tenant_id":20,"cert_id":11,"scheme":"ecdsa_p256_sha256","payload_b64":"{sha256_b64}"}}"#
+        ),
+    );
+    assert_eq!(cross.status, 403, "body={}", cross.body);
+    assert_eq!(
+        signer.calls(),
+        0,
+        "rejected oracle/invalid/cross-tenant requests must never reach the signer"
+    );
+
+    // 2b. Burst of 2 valid signs for Tenant 10 (SHA-256 ECDSA + SHA-384 Ed25519) -> 200 OK.
+    let s1 = http_send(
+        addr,
+        "POST",
+        "/v1/internal/ingress/sign",
+        &[
+            ("Authorization", signer_hdr),
+            ("Content-Type", "application/json"),
+        ],
+        &format!(
+            r#"{{"hostname":"sign-a.example.com","tenant_id":10,"cert_id":11,"scheme":"ecdsa_p256_sha256","payload_b64":"{sha256_b64}"}}"#
+        ),
+    );
+    assert_eq!(s1.status, 200, "body={}", s1.body);
+    let sig1 = test_b64_decode(&extract_json_str(&s1.body, "signature_b64").unwrap());
+    assert_eq!(sig1.len(), 34);
+    assert_eq!(sig1[0], 0x30);
+    assert_eq!(sig1[1], 11);
+    assert_eq!(&sig1[2..], &[0xaa; 32]);
+
+    let s2 = http_send(
+        addr,
+        "POST",
+        "/v1/internal/ingress/sign",
+        &[
+            ("Authorization", signer_hdr),
+            ("Content-Type", "application/json"),
+        ],
+        &format!(
+            r#"{{"hostname":"sign-a.example.com","tenant_id":10,"cert_id":11,"scheme":"ed25519","payload_b64":"{sha384_b64}"}}"#
+        ),
+    );
+    assert_eq!(s2.status, 200, "body={}", s2.body);
+    let sig2 = test_b64_decode(&extract_json_str(&s2.body, "signature_b64").unwrap());
+    assert_eq!(sig2.len(), 50);
+    assert_eq!(sig2[0], 0xed);
+    assert_eq!(sig2[1], 11);
+    assert_eq!(&sig2[2..], &[0xbb; 48]);
+    assert_eq!(signer.calls(), 2);
+
+    // 2c. Immediate 3rd call for Tenant 10 exhausts burst -> 429 Too Many Requests + Retry-After!
+    let s3_limited = http_send(
+        addr,
+        "POST",
+        "/v1/internal/ingress/sign",
+        &[
+            ("Authorization", signer_hdr),
+            ("Content-Type", "application/json"),
+        ],
+        &format!(
+            r#"{{"hostname":"sign-a.example.com","tenant_id":10,"cert_id":11,"scheme":"ecdsa_p256_sha256","payload_b64":"{sha256_b64}"}}"#
+        ),
+    );
+    assert_eq!(s3_limited.status, 429, "body={}", s3_limited.body);
+    assert_eq!(
+        extract_json_str(&s3_limited.body, "error").as_deref(),
+        Some("rate_limited")
+    );
+    assert!(s3_limited.header("retry-after").is_some());
+    assert_eq!(
+        signer.calls(),
+        2,
+        "rate-limited request must not invoke signer backend"
+    );
+
+    // 2d. Independent Tenant 20 has its own token bucket and succeeds immediately!
+    let t20_ok = http_send(
+        addr,
+        "POST",
+        "/v1/internal/ingress/sign",
+        &[
+            ("Authorization", signer_hdr),
+            ("Content-Type", "application/json"),
+        ],
+        &format!(
+            r#"{{"hostname":"sign-b.example.com","tenant_id":20,"cert_id":22,"scheme":"ecdsa_p256_sha256","payload_b64":"{sha256_b64}"}}"#
+        ),
+    );
+    assert_eq!(t20_ok.status, 200, "body={}", t20_ok.body);
+    assert_eq!(signer.calls(), 3);
+
+    // 2e. After refill window (> 500ms at 2 req/s), Tenant 10 succeeds again!
+    thread::sleep(Duration::from_millis(550));
+    let s4_refilled = http_send(
+        addr,
+        "POST",
+        "/v1/internal/ingress/sign",
+        &[
+            ("Authorization", signer_hdr),
+            ("Content-Type", "application/json"),
+        ],
+        &format!(
+            r#"{{"hostname":"sign-a.example.com","tenant_id":10,"cert_id":11,"scheme":"ecdsa_p256_sha256","payload_b64":"{sha256_b64}"}}"#
+        ),
+    );
+    assert_eq!(s4_refilled.status, 200, "body={}", s4_refilled.body);
+    assert_eq!(signer.calls(), 4);
 }
