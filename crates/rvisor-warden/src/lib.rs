@@ -10,6 +10,7 @@ pub mod error;
 pub mod image;
 pub mod runtime;
 pub mod snapshot;
+mod tasks;
 
 use crate::cli::{WardenCommand, parse_args, usage_text, version_text, wire_version_text};
 

@@ -40,7 +40,7 @@ use crate::wire::ip::{
 };
 use crate::wire::nic::{
     CapturedFrame, ChecksumMode, NIC_FLAG_DEDICATED_INGRESS, NIC_FLAG_EGRESS, NIC_FLAG_RX_CSUM,
-    NIC_FLAG_TX_CSUM, NicFrameMeta, TxFrameSink, VecTxSink,
+    NIC_FLAG_TX_CSUM, NicFrameMeta, TxFrameSink,
 };
 use crate::wire::tcp::parse_tcp_from_ip;
 use crate::wire::udp::parse_udp_from_ip;
@@ -50,6 +50,29 @@ pub use harness::{
     TwoNodeLink,
 };
 pub use snapshot::{NetStackSnapshot, SnapshotMode};
+
+/// Routes each frame the moment it is emitted, so the frames of one flow reach `tx_queue`
+/// and `lo_queue` in the order they were produced under its shard (or UDP/ICMP) lock.
+struct StackTx<'a> {
+    stack: &'a NetStack,
+    now_us: u64,
+    looped: bool,
+}
+
+impl TxFrameSink for StackTx<'_> {
+    #[inline]
+    fn emit_in_place<F>(&mut self, meta: NicFrameMeta, len: usize, writer: F) -> bool
+    where
+        F: FnOnce(&mut [u8]),
+    {
+        let mut bytes = vec![0u8; len];
+        writer(&mut bytes);
+        self.looped |= self
+            .stack
+            .route_frame(CapturedFrame { meta, bytes }, self.now_us);
+        true
+    }
+}
 
 /// Complete per-sandbox network stack.
 pub struct NetStack {
@@ -228,10 +251,10 @@ impl NetStack {
         now_us: u64,
     ) -> Result<(ConnHandle, DeferredActions), Errno> {
         let (v4, v6) = self.default_local_addrs();
-        let mut sink = VecTxSink::new();
-        let h = self.tcp.connect(sock, remote, v4, v6, now_us, &mut sink)?;
-        let actions = self.route_emitted_frames(sink.frames, now_us);
-        Ok((h, actions))
+        let (h, actions) = self.with_tx(now_us, |tx| {
+            self.tcp.connect(sock, remote, v4, v6, now_us, tx)
+        });
+        Ok((h?, actions))
     }
 
     pub fn tcp_send(
@@ -254,17 +277,13 @@ impl NetStack {
                     .unwrap()
                     .inspect_outbound_bytes(h, data);
                 if matches!(verdict, GuardrailVerdict::Denied(_)) {
-                    let mut sink = VecTxSink::new();
-                    let _ = self.tcp.close(sock, now_us, &mut sink);
-                    let _ = self.route_emitted_frames(sink.frames, now_us);
+                    let _ = self.with_tx(now_us, |tx| self.tcp.close(sock, now_us, tx));
                     return Err(Errno::EACCES);
                 }
             }
         }
-        let mut sink = VecTxSink::new();
-        let n = self.tcp.send(sock, data, now_us, &mut sink)?;
-        let actions = self.route_emitted_frames(sink.frames, now_us);
-        Ok((n, actions))
+        let (n, actions) = self.with_tx(now_us, |tx| self.tcp.send(sock, data, now_us, tx));
+        Ok((n?, actions))
     }
 
     pub fn tcp_recv(
@@ -274,10 +293,8 @@ impl NetStack {
         peek: bool,
         now_us: u64,
     ) -> Result<(usize, DeferredActions), Errno> {
-        let mut sink = VecTxSink::new();
-        let n = self.tcp.recv(sock, dst, peek, now_us, &mut sink)?;
-        let actions = self.route_emitted_frames(sink.frames, now_us);
-        Ok((n, actions))
+        let (n, actions) = self.with_tx(now_us, |tx| self.tcp.recv(sock, dst, peek, now_us, tx));
+        Ok((n?, actions))
     }
 
     pub fn tcp_shutdown(
@@ -287,11 +304,11 @@ impl NetStack {
         shut_wr: bool,
         now_us: u64,
     ) -> Result<DeferredActions, Errno> {
-        let mut sink = VecTxSink::new();
-        let mut actions = self
-            .tcp
-            .shutdown(sock, shut_rd, shut_wr, now_us, &mut sink)?;
-        actions.extend(self.route_emitted_frames(sink.frames, now_us));
+        let (r, tx_actions) = self.with_tx(now_us, |tx| {
+            self.tcp.shutdown(sock, shut_rd, shut_wr, now_us, tx)
+        });
+        let mut actions = r?;
+        actions.extend(tx_actions);
         Ok(actions)
     }
 
@@ -299,9 +316,9 @@ impl NetStack {
         if let Some(h) = self.tcp.resolve_conn(sock) {
             self.guardrail.lock().unwrap().remove_flow(h);
         }
-        let mut sink = VecTxSink::new();
-        let mut actions = self.tcp.close(sock, now_us, &mut sink)?;
-        actions.extend(self.route_emitted_frames(sink.frames, now_us));
+        let (r, tx_actions) = self.with_tx(now_us, |tx| self.tcp.close(sock, now_us, tx));
+        let mut actions = r?;
+        actions.extend(tx_actions);
         Ok(actions)
     }
 
@@ -313,10 +330,11 @@ impl NetStack {
         val: &[u8],
         now_us: u64,
     ) -> Result<DeferredActions, Errno> {
-        let mut sink = VecTxSink::new();
-        self.tcp
-            .setsockopt(sock, level, optname, val, now_us, &mut sink)?;
-        Ok(self.route_emitted_frames(sink.frames, now_us))
+        let (r, actions) = self.with_tx(now_us, |tx| {
+            self.tcp.setsockopt(sock, level, optname, val, now_us, tx)
+        });
+        r?;
+        Ok(actions)
     }
 
     pub fn tcp_getsockopt(
@@ -375,14 +393,13 @@ impl NetStack {
         now_us: u64,
     ) -> Result<(usize, DeferredActions), Errno> {
         let (v4, v6) = self.default_local_addrs();
-        let mut sink = VecTxSink::new();
-        let n = self
-            .udp
-            .lock()
-            .unwrap()
-            .sendto(id, payload, dest, v4, v6, &mut sink)?;
-        let actions = self.route_emitted_frames(sink.frames, now_us);
-        Ok((n, actions))
+        let (n, actions) = self.with_tx(now_us, |tx| {
+            self.udp
+                .lock()
+                .unwrap()
+                .sendto(id, payload, dest, v4, v6, tx)
+        });
+        Ok((n?, actions))
     }
 
     pub fn udp_recvfrom(
@@ -460,14 +477,13 @@ impl NetStack {
         now_us: u64,
     ) -> Result<(usize, DeferredActions), Errno> {
         let (v4, v6) = self.default_local_addrs();
-        let mut sink = VecTxSink::new();
-        let n = self
-            .icmp
-            .lock()
-            .unwrap()
-            .send_echo(id, dst_ip, echo_seq, payload, v4, v6, &mut sink)?;
-        let actions = self.route_emitted_frames(sink.frames, now_us);
-        Ok((n, actions))
+        let (n, actions) = self.with_tx(now_us, |tx| {
+            self.icmp
+                .lock()
+                .unwrap()
+                .send_echo(id, dst_ip, echo_seq, payload, v4, v6, tx)
+        });
+        Ok((n?, actions))
     }
 
     pub fn icmp_recv_echo(&self, id: IcmpSocketId) -> Result<IcmpRxMessage, Errno> {
@@ -507,32 +523,24 @@ impl NetStack {
         frames: &[(NicFrameMeta, &[u8])],
         now_us: u64,
     ) -> (usize, DeferredActions) {
-        let mut actions = DeferredActions::new();
-        let mut tx_sink = VecTxSink::new();
         let batch_mode = frames.len() > 1;
-
-        for &(meta, raw) in frames {
-            self.process_single_rx(
-                meta,
-                raw,
-                false,
-                now_us,
-                &mut tx_sink,
-                &mut actions,
-                batch_mode,
-            );
-        }
-
-        // Flush any coalesced batch ACKs before finishing batch!
-        if batch_mode {
-            self.tcp.flush_all_pending_tx(now_us, &mut tx_sink);
-        }
+        let (mut actions, tx_actions) = self.with_tx(now_us, |tx| {
+            let mut actions = DeferredActions::new();
+            for &(meta, raw) in frames {
+                self.process_single_rx(meta, raw, false, now_us, tx, &mut actions, batch_mode);
+            }
+            // Flush any coalesced batch ACKs before finishing batch!
+            if batch_mode {
+                self.tcp.flush_all_pending_tx(now_us, tx);
+            }
+            actions
+        });
 
         // Advance rx_consumer_idx cleanly at batch boundary.
         self.rx_consumer_idx
             .fetch_add(frames.len() as u64, Ordering::Release);
 
-        actions.extend(self.route_emitted_frames(tx_sink.frames, now_us));
+        actions.extend(tx_actions);
         (frames.len(), actions)
     }
 
@@ -542,9 +550,7 @@ impl NetStack {
         sink: &mut impl TxFrameSink,
         now_us: u64,
     ) -> (usize, DeferredActions) {
-        let mut staged = VecTxSink::new();
-        self.tcp.flush_all_pending_tx(now_us, &mut staged);
-        let actions = self.route_emitted_frames(staged.frames, now_us);
+        let (_, actions) = self.with_tx(now_us, |tx| self.tcp.flush_all_pending_tx(now_us, tx));
 
         let mut drained = 0usize;
         let mut q = self.tx_queue.lock().unwrap();
@@ -564,10 +570,12 @@ impl NetStack {
     /// Advance all TCP/reassembly timers at `now_us`.
     pub fn poll_timers(&self, now_us: u64) -> DeferredActions {
         self.reasm.lock().unwrap().expire(now_us);
-        let mut actions = DeferredActions::new();
-        let mut sink = VecTxSink::new();
-        self.tcp.poll_all_timers(now_us, &mut sink, &mut actions);
-        actions.extend(self.route_emitted_frames(sink.frames, now_us));
+        let (mut actions, tx_actions) = self.with_tx(now_us, |tx| {
+            let mut actions = DeferredActions::new();
+            self.tcp.poll_all_timers(now_us, tx, &mut actions);
+            actions
+        });
+        actions.extend(tx_actions);
         actions
     }
 
@@ -575,83 +583,82 @@ impl NetStack {
         self.tcp.next_timer_deadline_us()
     }
 
-    /// Route emitted frames: loopback destinations loop immediately into RX; external frames
-    /// pass through egress port-block NAT (when configured) and enqueue onto `tx_queue`.
-    fn route_emitted_frames(&self, frames: Vec<CapturedFrame>, now_us: u64) -> DeferredActions {
+    /// Run `emit` with a sink that routes every frame as it is produced, then deliver any
+    /// loopback frames it queued.
+    fn with_tx<R>(
+        &self,
+        now_us: u64,
+        emit: impl FnOnce(&mut StackTx<'_>) -> R,
+    ) -> (R, DeferredActions) {
+        let mut tx = StackTx {
+            stack: self,
+            now_us,
+            looped: false,
+        };
+        let r = emit(&mut tx);
         let mut actions = DeferredActions::new();
-        let mut loopback_frames = Vec::new();
-
-        for mut frame in frames {
-            let dst_is_local = self.is_frame_dst_local(&frame.bytes);
-            if dst_is_local {
-                {
-                    let mut st = self.stats_lo.lock().unwrap();
-                    st.tx_packets += 1;
-                    st.tx_bytes += frame.bytes.len() as u64;
-                }
-                loopback_frames.push(frame);
-            } else {
-                // Apply egress port-block NAT if blocks are configured (skipped on dedicated ingress / IPv6).
-                let nat_active = !self.nat.lock().unwrap().blocks().is_empty();
-                let mut drop_frame = false;
-                if nat_active {
-                    match self.nat.lock().unwrap().translate_outbound(
-                        &mut frame.bytes,
-                        &mut frame.meta,
-                        now_us,
-                    ) {
-                        NatOutcome::Translated { .. } | NatOutcome::Bypassed => {}
-                        NatOutcome::NoAvailablePort
-                        | NatOutcome::NoMapping
-                        | NatOutcome::Malformed => {
-                            drop_frame = true;
-                        }
-                    }
-                }
-                if !drop_frame {
-                    {
-                        let mut st = self.stats_eth0.lock().unwrap();
-                        st.tx_packets += 1;
-                        st.tx_bytes += frame.bytes.len() as u64;
-                    }
-                    self.tx_queue.lock().unwrap().push_back(frame);
-                } else {
-                    self.stats_eth0.lock().unwrap().tx_drop += 1;
-                }
-            }
+        if tx.looped {
+            self.deliver_loopback(now_us, &mut actions);
         }
+        (r, actions)
+    }
 
-        // Deliver loopback frames iteratively (bounded depth to prevent infinite loops).
-        if !loopback_frames.is_empty() {
-            self.lo_queue.lock().unwrap().extend(loopback_frames);
-            for _ in 0..64 {
-                let next = self.lo_queue.lock().unwrap().pop_front();
-                let Some(lo_frame) = next else {
-                    break;
-                };
-                let mut lo_tx = VecTxSink::new();
-                self.process_single_rx(
-                    lo_frame.meta,
-                    &lo_frame.bytes,
-                    true,
-                    now_us,
-                    &mut lo_tx,
-                    &mut actions,
-                    false,
-                );
-                if !lo_tx.frames.is_empty() {
-                    for reply in lo_tx.frames {
-                        if self.is_frame_dst_local(&reply.bytes) {
-                            self.lo_queue.lock().unwrap().push_back(reply);
-                        } else {
-                            self.tx_queue.lock().unwrap().push_back(reply);
-                        }
-                    }
-                }
+    /// Route one emitted frame: loopback destinations go to `lo_queue` (returns `true`);
+    /// external frames pass through egress port-block NAT (when configured) onto `tx_queue`.
+    fn route_frame(&self, mut frame: CapturedFrame, now_us: u64) -> bool {
+        if self.is_frame_dst_local(&frame.bytes) {
+            {
+                let mut st = self.stats_lo.lock().unwrap();
+                st.tx_packets += 1;
+                st.tx_bytes += frame.bytes.len() as u64;
             }
+            self.lo_queue.lock().unwrap().push_back(frame);
+            return true;
         }
+        // Egress port-block NAT is skipped on dedicated ingress / IPv6.
+        let keep = {
+            let mut nat = self.nat.lock().unwrap();
+            nat.blocks().is_empty()
+                || matches!(
+                    nat.translate_outbound(&mut frame.bytes, &mut frame.meta, now_us),
+                    NatOutcome::Translated { .. } | NatOutcome::Bypassed
+                )
+        };
+        if keep {
+            {
+                let mut st = self.stats_eth0.lock().unwrap();
+                st.tx_packets += 1;
+                st.tx_bytes += frame.bytes.len() as u64;
+            }
+            self.tx_queue.lock().unwrap().push_back(frame);
+        } else {
+            self.stats_eth0.lock().unwrap().tx_drop += 1;
+        }
+        false
+    }
 
-        actions
+    /// Deliver queued loopback frames into RX (bounded depth to prevent infinite loops).
+    fn deliver_loopback(&self, now_us: u64, actions: &mut DeferredActions) {
+        for _ in 0..64 {
+            let next = self.lo_queue.lock().unwrap().pop_front();
+            let Some(lo_frame) = next else {
+                break;
+            };
+            let mut tx = StackTx {
+                stack: self,
+                now_us,
+                looped: false,
+            };
+            self.process_single_rx(
+                lo_frame.meta,
+                &lo_frame.bytes,
+                true,
+                now_us,
+                &mut tx,
+                actions,
+                false,
+            );
+        }
     }
 
     fn is_frame_dst_local(&self, frame: &[u8]) -> bool {
@@ -683,7 +690,7 @@ impl NetStack {
         raw: &[u8],
         from_loopback: bool,
         now_us: u64,
-        tx_sink: &mut VecTxSink,
+        tx_sink: &mut impl TxFrameSink,
         actions: &mut DeferredActions,
         batch_mode: bool,
     ) {
@@ -823,7 +830,7 @@ impl NetStack {
         kind: IcmpErrorKind,
         quoted: crate::wire::icmp::QuotedFlow,
         now_us: u64,
-        tx_sink: &mut VecTxSink,
+        tx_sink: &mut impl TxFrameSink,
         actions: &mut DeferredActions,
     ) {
         let errno = match kind {

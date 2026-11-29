@@ -767,6 +767,17 @@ impl RingProducer {
         msg: &[u8],
         timeout: Option<Duration>,
     ) -> Result<(), RingError> {
+        self.push_blocking_or_hangup(msg, timeout, None)
+    }
+
+    /// [`Self::push_blocking`] that also fails with [`RingError::Closed`] when `hangup` (the
+    /// companion socket) reports the peer gone.
+    pub(crate) fn push_blocking_or_hangup(
+        &mut self,
+        msg: &[u8],
+        timeout: Option<Duration>,
+        hangup: Option<BorrowedFd<'_>>,
+    ) -> Result<(), RingError> {
         match self.try_push(msg) {
             Err(RingError::Full) => {}
             other => return other,
@@ -815,7 +826,7 @@ impl RingProducer {
                 }
             };
 
-            let woken = self.prod_wake_rx.wait(remaining);
+            let woken = self.prod_wake_rx.wait(remaining, hangup);
             let _ = self.prod_wake_rx.drain();
             self.shm
                 .prod_state()
@@ -1350,6 +1361,17 @@ impl RingConsumer {
         out: &mut Vec<u8>,
         timeout: Option<Duration>,
     ) -> Result<usize, RingError> {
+        self.pop_blocking_or_hangup(out, timeout, None)
+    }
+
+    /// [`Self::pop_blocking`] that also fails with [`RingError::Closed`] (after draining queued
+    /// messages) when `hangup` (the companion socket) reports the peer gone.
+    pub(crate) fn pop_blocking_or_hangup(
+        &mut self,
+        out: &mut Vec<u8>,
+        timeout: Option<Duration>,
+        hangup: Option<BorrowedFd<'_>>,
+    ) -> Result<usize, RingError> {
         match self.try_pop(out) {
             Err(RingError::Empty) => {}
             other => return other,
@@ -1398,7 +1420,7 @@ impl RingConsumer {
                 }
             };
 
-            let woken = self.cons_wake_rx.wait(remaining);
+            let woken = self.cons_wake_rx.wait(remaining, hangup);
             let _ = self.cons_wake_rx.drain();
             self.shm
                 .cons_state()
@@ -1408,6 +1430,10 @@ impl RingConsumer {
                 Ok(true) => {}
                 Ok(false) => match self.try_pop(out) {
                     Err(RingError::Empty) => return Err(RingError::TimedOut),
+                    other => return other,
+                },
+                Err(RingError::Closed) => match self.try_pop(out) {
+                    Err(RingError::Empty) => return Err(RingError::Closed),
                     other => return other,
                 },
                 Err(err) => return Err(err),

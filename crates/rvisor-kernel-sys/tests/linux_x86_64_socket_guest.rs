@@ -877,6 +877,7 @@ fn live_x86_64_ptrace_musl_guest_tcp_roundtrip_epoll_unix_and_proc_net() {
         fd_table: Some(&fds),
         fs_ctx: Some(fs_ctx),
         net: Some(&guest_net),
+        kernel: None,
     };
 
     let outcome = run_task_loop_with_services(

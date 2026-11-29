@@ -6,8 +6,9 @@ use std::process;
 use std::time::Duration;
 
 use rvisor_bench::{
-    DrainConfig, JoinReport, JoinTarget, LoadgenConfig, LoadgenTier, NullWorkerConfig,
-    RuntimeBenchConfig, run_drain_scoreboard, run_loadgen, run_null_worker, run_runtime_scoreboard,
+    CreateBenchConfig, DrainConfig, JoinReport, JoinTarget, LoadgenConfig, LoadgenTier,
+    NullWorkerConfig, RuntimeBenchConfig, run_create_scoreboard, run_drain_scoreboard, run_loadgen,
+    run_null_worker, run_runtime_scoreboard,
 };
 
 fn print_usage() {
@@ -18,6 +19,7 @@ fn print_usage() {
          \x20 join [options]            Run the worker join scoreboard (--live, --ssh, --json, --save, --compare)\n\
          \x20 drain [options]           Run the spot worker drain scoreboard (--sim, --jobs, --notice-ms, --json, --save, --compare)\n\
          \x20 runtime [options]         Run the 3-column runtime scoreboard (native | runsc | rvisor)\n\
+         \x20 create [options]          Run the end-to-end create scoreboard through the control plane\n\
          \x20 null-worker [options]     Run the protocol null worker (package N5)\n\
          \x20 loadgen [options]         Run the control-plane load generator (package N5)"
     );
@@ -66,6 +68,22 @@ fn print_runtime_usage() {
          \x20 --json                    Emit compact JSON report\n\
          \x20 --save <path>             Save JSON report to path\n\
          \x20 --compare <path>          Compare against saved JSON baseline"
+    );
+}
+
+fn print_create_usage() {
+    eprintln!(
+        "Usage: rvisor-bench create [options]\n\n\
+         Options:\n\
+         \x20 --creates <n>             Measured creates per column per trial (default: 100)\n\
+         \x20 --warmup <n>              Unmeasured warm-up runs per column (default: 5)\n\
+         \x20 --trials <n>              Back-to-back trials (default: 3)\n\
+         \x20 --pool-size <n>           Pre-started warden pool for the pooled row, 0 skips it (default: 4)\n\
+         \x20 --platform <name>         RVISOR_PLATFORM for rvisor wardens (default: systrap on x86-64)\n\
+         \x20 --runsc-bin <path>        Path to runsc binary (auto-detected from PATH)\n\
+         \x20 --runsc-platform <name>   runsc --platform value (default: systrap)\n\
+         \x20 --skip-runsc              Skip runsc column\n\
+         \x20 --bin-dir <dir>           Directory with scheduler/api/worker/warden binaries (default: own dir)"
     );
 }
 
@@ -273,6 +291,49 @@ fn cmd_drain(args: &[String]) {
                 eprintln!("error comparing drain baseline: {e}");
                 process::exit(1);
             }
+        }
+    }
+}
+
+fn cmd_create(args: &[String]) {
+    let mut cfg = CreateBenchConfig::default();
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                print_create_usage();
+                return;
+            }
+            "--creates" => {
+                cfg.creates = parse_usize(next_arg(args, &mut i, "--creates"), "--creates")
+            }
+            "--warmup" => cfg.warmup = parse_usize(next_arg(args, &mut i, "--warmup"), "--warmup"),
+            "--trials" => cfg.trials = parse_usize(next_arg(args, &mut i, "--trials"), "--trials"),
+            "--pool-size" => {
+                cfg.pool_size = parse_usize(next_arg(args, &mut i, "--pool-size"), "--pool-size");
+            }
+            "--platform" => cfg.platform = next_arg(args, &mut i, "--platform").to_owned(),
+            "--runsc-bin" => {
+                cfg.runsc_bin = Some(PathBuf::from(next_arg(args, &mut i, "--runsc-bin")));
+            }
+            "--runsc-platform" => {
+                cfg.runsc_platform = next_arg(args, &mut i, "--runsc-platform").to_owned();
+            }
+            "--skip-runsc" => cfg.skip_runsc = true,
+            "--bin-dir" => cfg.bin_dir = Some(PathBuf::from(next_arg(args, &mut i, "--bin-dir"))),
+            other => {
+                eprintln!("error: unknown `create` option: {other}");
+                print_create_usage();
+                process::exit(2);
+            }
+        }
+        i += 1;
+    }
+    match run_create_scoreboard(&cfg) {
+        Ok(report) => print!("{report}"),
+        Err(e) => {
+            eprintln!("error: create scoreboard failed: {e}");
+            process::exit(1);
         }
     }
 }
@@ -547,12 +608,16 @@ fn main() {
                 "drain        Spot worker drain scoreboard (completeness first, speed second)"
             );
             println!("runtime      Three-column runtime scoreboard (native | runsc | rvisor)");
+            println!(
+                "create       End-to-end create latency through the control plane, with stages"
+            );
             println!("null-worker  Protocol null worker speaking rvisor-protocol (package N5)");
             println!("loadgen      Concurrent control-plane load generator (package N5)");
         }
         "join" => cmd_join(&args),
         "drain" => cmd_drain(&args),
         "runtime" => cmd_runtime(&args),
+        "create" => cmd_create(&args),
         "null-worker" => cmd_null_worker(&args),
         "loadgen" => cmd_loadgen(&args),
         "-h" | "--help" | "help" => print_usage(),

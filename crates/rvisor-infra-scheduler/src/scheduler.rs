@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 use rvisor_infra_log::rpc::{CONTROL_FRAME_MAGIC, WorkerSummary};
 use rvisor_infra_log::{
     ReadyReport, ShardLog, ShardLogConfig, SharedShardLog, SyncMode, handle_control_stream,
+    stage_trace,
 };
 use rvisor_protocol::{
     AdmitDecision, Attempt, BlobId, CancelRequest, CancelResponse, CancelStatus, CreateMode,
@@ -989,6 +990,7 @@ impl SchedulerShared {
                 .append_placement(dispatch.leader_term, dispatch.placement_record)
             {
                 PlacementAppendResult::Committed(outcome) => {
+                    stage_trace::emit("placed", dispatch.job_id);
                     let should_send = {
                         let mut state = self.lock_state();
                         let now = Instant::now();
@@ -1148,6 +1150,9 @@ impl SchedulerShared {
                     // Per safe re-placement rules, do NOT immediately re-place while the
                     // worker's monotonic lease is still live; outbound is already shut down.
                     break;
+                }
+                for item in chunk {
+                    stage_trace::emit("pushed", item.job_id);
                 }
             }
         }
@@ -2849,7 +2854,10 @@ fn handle_spawn_ready_event(
         }
     };
 
-    let _ = shared.log.report_ready(report);
+    let (job_id, ready) = (report.job_id, report.ready);
+    if shared.log.report_ready(report).is_ok() && ready {
+        stage_trace::emit("ready_committed", job_id);
+    }
     if let Some(summary) = updated_summary
         && !shared.is_shutdown()
     {
@@ -2876,6 +2884,7 @@ fn handle_exit_report(
 
     let (should_ack, updated_summary) = match shared.log.append_exit(leader_term, rec) {
         ExitAppendResult::Recorded { log_index, .. } => {
+            stage_trace::emit("exit_committed", rec.job_id);
             let summary = {
                 let mut state = shared.lock_state();
                 let mut released: Option<(WorkerId, Option<u64>)> = None;
@@ -3154,6 +3163,7 @@ fn run_log_poller(shared: Arc<SchedulerShared>) {
                         // fail to compile until explicitly handled.
                         match item.request.kind {
                             JobKind::Sandbox => {
+                                stage_trace::emit("sched_seen", item.job_id);
                                 state.refused_jobs.remove(&item.job_id);
                                 state.jobs.insert(
                                     item.job_id,
