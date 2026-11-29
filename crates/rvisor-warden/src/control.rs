@@ -20,7 +20,7 @@ use rvisor_warden_control::{
 };
 
 use crate::cli::ControlSocketArgs;
-use crate::error::WardenError;
+use crate::error::{WardenError, warden_error_codes};
 use crate::image::{ResolvedColdBoot, resolve_cold_boot_from_store};
 use crate::runtime::{
     RunningSandbox, SandboxCompletion, ensure_host_initialized, monotonic_nanos, now_unix_ms,
@@ -39,6 +39,10 @@ const HOST_SIGNAL_GRACE_MS: u32 = 5_000;
 const EXITED_FLUSH_WAIT: Duration = Duration::from_millis(50);
 const EXITED_FLUSH_POLL: Duration = Duration::from_millis(5);
 
+/// Maximum byte length for `WardenControlMessage::Error` text so wire encoding
+/// (`u16::MAX` limit) can never fail and wedge `WardenControlServer` in `Starting`.
+const MAX_WIRE_ERROR_BYTES: usize = 4_096;
+
 /// Summary returned by [`run_control_socket_with_launcher`] for testing and inspection.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ControlRunOutcome {
@@ -47,6 +51,41 @@ pub struct ControlRunOutcome {
     pub exit_record: Option<ExitRecord>,
     /// Residual live `ExtentPool` frames reported after guest teardown (`0` on clean exit).
     pub live_frames_after_teardown: usize,
+}
+
+/// RAII guard ensuring `WardenControlServer::shutdown()` is always called and
+/// spawned bridge threads are always joined on normal return, error, or panic
+/// (preventing `Arc` refcount cycles from leaking `cmd_bridge` or the socket).
+struct ControlCleanupGuard {
+    server: Arc<WardenControlServer>,
+    guest_bridge: Option<thread::JoinHandle<()>>,
+    cmd_bridge: Option<thread::JoinHandle<()>>,
+}
+
+impl ControlCleanupGuard {
+    fn new(server: Arc<WardenControlServer>) -> Self {
+        Self {
+            server,
+            guest_bridge: None,
+            cmd_bridge: None,
+        }
+    }
+
+    fn shutdown_and_join(&mut self) {
+        self.server.shutdown();
+        if let Some(h) = self.cmd_bridge.take() {
+            let _ = h.join();
+        }
+        if let Some(h) = self.guest_bridge.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for ControlCleanupGuard {
+    fn drop(&mut self) {
+        self.shutdown_and_join();
+    }
 }
 
 /// Run `rvisor-warden` in standard control-socket mode using the host's native
@@ -67,6 +106,7 @@ where
     // Rule: Bind the listening Unix control socket BEFORE booting any guest.
     // The warden NEVER connects out; the worker connects to it.
     let server = Arc::new(WardenControlServer::bind(&args.control_socket)?);
+    let mut cleanup = ControlCleanupGuard::new(Arc::clone(&server));
     let _ = ensure_host_initialized();
 
     let host_signals = HostStopSignals::install();
@@ -75,7 +115,7 @@ where
     // or a `Terminate` / host stop signal ends the idle warden cleanly.
     let (start_req, mut sandbox) = loop {
         if host_signals.is_triggered() {
-            server.shutdown();
+            cleanup.shutdown_and_join();
             return Ok(ControlRunOutcome {
                 exit_record: None,
                 live_frames_after_teardown: 0,
@@ -89,14 +129,14 @@ where
                     Ok(sandbox) => break (req, sandbox),
                     Err(err) => {
                         eprintln!("rvisor-warden: cold boot failed: {err}");
-                        let _ = server.notify_start_failed(err.error_code(), err.to_string());
+                        notify_start_failed_bounded(&server, err.error_code(), &err.to_string());
                     }
                 }
             }
             Ok(Some(ControlCommand::Terminate(_))) => {
                 // Terminated while Idle before any guest started: exit cleanly without
                 // writing a fabricated zero-JobId exit journal.
-                server.shutdown();
+                cleanup.shutdown_and_join();
                 return Ok(ControlRunOutcome {
                     exit_record: None,
                     live_frames_after_teardown: 0,
@@ -107,39 +147,28 @@ where
                 continue;
             }
             Err(ControlError::Shutdown) => {
-                server.shutdown();
+                cleanup.shutdown_and_join();
                 return Ok(ControlRunOutcome {
                     exit_record: None,
                     live_frames_after_teardown: 0,
                 });
             }
             Err(err) => {
-                server.shutdown();
+                cleanup.shutdown_and_join();
                 return Err(WardenError::Control(err));
             }
         }
     };
 
-    // Phase 2: Transition control server to `Running` and reply `Ready` BEFORE
-    // polling guest completion so `Ready` can never be overtaken by `Exited` even
-    // for an instantaneous guest binary.
-    if let Err(err) = server.notify_ready() {
-        let _ = sandbox.send_sigkill();
-        drop(sandbox);
-        server.shutdown();
-        return Err(WardenError::Control(err));
-    }
-
-    // Phase 3: Supervise the running guest on a unified event channel driven by
-    // guest completion, incoming control commands, `Terminate` grace deadlines,
-    // dynamic `LeaseFence` monitoring, and host termination signals.
+    // Spawn supervision bridge threads BEFORE advertising `Ready` so a thread-spawn
+    // failure never falsely reports `Ready` or skips `ExitJournal`.
     let (event_tx, event_rx) = mpsc::channel::<MonitorEvent>();
 
     let guest_done_rx = sandbox
         .take_completion_rx()
         .expect("fresh RunningSandbox owns completion receiver");
     let guest_tx = event_tx.clone();
-    let guest_bridge = thread::Builder::new()
+    match thread::Builder::new()
         .name("warden-guest-watch".into())
         .spawn(move || {
             let comp = guest_done_rx.recv().unwrap_or(SandboxCompletion {
@@ -150,12 +179,24 @@ where
                 live_frames_after_teardown: 0,
             });
             let _ = guest_tx.send(MonitorEvent::GuestDone(comp));
-        })
-        .map_err(WardenError::ThreadSpawn)?;
+        }) {
+        Ok(h) => cleanup.guest_bridge = Some(h),
+        Err(err) => {
+            let _ = sandbox.send_sigkill();
+            drop(sandbox);
+            notify_start_failed_bounded(
+                &server,
+                warden_error_codes::INTERNAL_ERROR,
+                &format!("failed to spawn guest watch thread: {err}"),
+            );
+            cleanup.shutdown_and_join();
+            return Err(WardenError::ThreadSpawn(err));
+        }
+    }
 
     let cmd_server = Arc::clone(&server);
     let cmd_tx = event_tx;
-    let cmd_bridge = thread::Builder::new()
+    match thread::Builder::new()
         .name("warden-cmd-watch".into())
         .spawn(move || {
             while let Ok(cmd) = cmd_server.recv_command() {
@@ -163,17 +204,64 @@ where
                     break;
                 }
             }
-        })
-        .map_err(WardenError::ThreadSpawn)?;
+        }) {
+        Ok(h) => cleanup.cmd_bridge = Some(h),
+        Err(err) => {
+            let _ = sandbox.send_sigkill();
+            drop(sandbox);
+            notify_start_failed_bounded(
+                &server,
+                warden_error_codes::INTERNAL_ERROR,
+                &format!("failed to spawn command watch thread: {err}"),
+            );
+            cleanup.shutdown_and_join();
+            return Err(WardenError::ThreadSpawn(err));
+        }
+    }
 
+    // Phase 2: Transition control server to `Running` and reply `Ready` BEFORE
+    // polling guest completion so `Ready` can never be overtaken by `Exited` even
+    // for an instantaneous guest binary.
+    if let Err(err) = server.notify_ready() {
+        let _ = sandbox.send_sigkill();
+        drop(sandbox);
+        cleanup.shutdown_and_join();
+        return Err(WardenError::Control(err));
+    }
+
+    // Phase 3: Supervise the running guest on a unified event channel driven by
+    // guest completion, incoming control commands, `Terminate` grace deadlines,
+    // dynamic `LeaseFence` monitoring, and host termination signals.
     let mut term_state = TerminationState::default();
     let mut lease_expired = false;
     let mut host_signal_forwarded = false;
 
     let completion = loop {
+        // Drain any already-queued completion or commands BEFORE sampling the
+        // lease fence so a guest that already finished `exit_group(0)` is never
+        // misclassified as lease-expired.
+        let mut drained_done = None;
+        while let Ok(ev) = event_rx.try_recv() {
+            match ev {
+                MonitorEvent::GuestDone(comp) => {
+                    drained_done = Some(comp);
+                    break;
+                }
+                MonitorEvent::Command(ControlCommand::Terminate(WardenTerminate { grace_ms })) => {
+                    term_state.apply_terminate(&sandbox, grace_ms);
+                }
+                MonitorEvent::Command(_) => {}
+            }
+        }
+        if let Some(comp) = drained_done {
+            break comp;
+        }
+
         // Check dynamic monotonic lease fence (re-read every tick so `RenewLease`
-        // extensions are respected immediately).
+        // extensions are respected immediately). Skip if already force-killed by
+        // `Terminate` so a concurrent lease tick does not overwrite `Killed(9)`.
         if !lease_expired
+            && !term_state.forced_kill
             && let Some(fence) = server.lease_fence()
             && fence.is_expired()
         {
@@ -191,7 +279,7 @@ where
         // Check monotonic grace-period expiration for `Terminate { grace_ms }`.
         term_state.enforce_deadline(&sandbox);
 
-        let active_fence = if lease_expired {
+        let active_fence = if lease_expired || term_state.forced_kill {
             None
         } else {
             server.lease_fence()
@@ -220,7 +308,9 @@ where
     // and extents were already reaped/released inside the runner before sending
     // `SandboxCompletion`).
     sandbox.finish_after_completion();
-    let _ = guest_bridge.join();
+    if let Some(h) = cleanup.guest_bridge.take() {
+        let _ = h.join();
+    }
 
     // Build exact ExitRecord.
     let record = build_exit_record(
@@ -258,8 +348,7 @@ where
 
     // Shut down control server (closes sockets, joins accept/client threads,
     // disconnects `cmd_rx` so `cmd_bridge` wakes immediately, and unlinks socket).
-    server.shutdown();
-    let _ = cmd_bridge.join();
+    cleanup.shutdown_and_join();
 
     journal_res?;
 
@@ -267,6 +356,28 @@ where
         exit_record: Some(record),
         live_frames_after_teardown: completion.live_frames_after_teardown,
     })
+}
+
+fn notify_start_failed_bounded(server: &WardenControlServer, code: i32, message: &str) {
+    let bounded = truncate_wire_error(message, MAX_WIRE_ERROR_BYTES);
+    if server.notify_start_failed(code, bounded).is_err() {
+        let _ = server.notify_start_failed(code, "cold boot failed");
+    }
+}
+
+fn truncate_wire_error(msg: &str, max_bytes: usize) -> String {
+    if msg.len() <= max_bytes {
+        return msg.to_owned();
+    }
+    let suffix = "...";
+    let mut end = max_bytes.saturating_sub(suffix.len());
+    while end > 0 && !msg.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = String::with_capacity(end + suffix.len());
+    out.push_str(&msg[..end]);
+    out.push_str(suffix);
+    out
 }
 
 fn start_sandbox_from_blob_dir<F>(
@@ -309,10 +420,9 @@ impl TerminationState {
         if !self.sigterm_sent {
             self.sigterm_sent = true;
             let _ = sandbox.send_sigterm();
-        } else {
-            // Re-deliver SIGTERM / kick in case a follow-up Terminate tightened grace.
-            let _ = sandbox.send_sigterm();
         }
+        // On duplicate non-zero Terminate calls, only tighten `kill_deadline_ns`
+        // below without re-delivering SIGTERM (preserving `SA_RESETHAND` handlers).
 
         let grace_ns = u64::from(grace_ms).saturating_mul(1_000_000);
         let candidate = monotonic_nanos().saturating_add(grace_ns);
@@ -371,20 +481,18 @@ fn build_exit_record(
     forced_kill: bool,
     lease_expired: bool,
 ) -> ExitRecord {
-    let (reason, exit_code) = if lease_expired {
-        (ExitReason::Failed, -1)
-    } else {
-        match completion.result {
-            Ok(TaskExit::Exited(code) | TaskExit::GroupExited(code)) => (ExitReason::Exited, code),
-            Ok(TaskExit::Signaled { signo, .. }) => {
-                if forced_kill && signo == SIGKILL {
-                    (ExitReason::Killed, SIGKILL)
-                } else {
-                    (ExitReason::Signaled, signo)
-                }
+    let (reason, exit_code) = match completion.result {
+        Ok(TaskExit::Exited(code) | TaskExit::GroupExited(code)) => (ExitReason::Exited, code),
+        Ok(TaskExit::Signaled { signo, .. }) => {
+            if lease_expired && signo == SIGKILL {
+                (ExitReason::Failed, -1)
+            } else if forced_kill && signo == SIGKILL {
+                (ExitReason::Killed, SIGKILL)
+            } else {
+                (ExitReason::Signaled, signo)
             }
-            Err(_) => (ExitReason::Failed, -1),
         }
+        Err(_) => (ExitReason::Failed, -1),
     };
 
     ExitRecord {

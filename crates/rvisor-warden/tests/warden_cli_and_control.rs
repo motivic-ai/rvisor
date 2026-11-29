@@ -1289,7 +1289,7 @@ fn control_lifecycle_lease_fence_expiry_and_renewal() {
                 attempt: Attempt(1),
                 epoch: PlacementEpoch(1),
                 spec_blob: spec_id,
-                lease_deadline_ms: 150,
+                lease_deadline_ms: 350,
             })
             .encode_frame(1)
             .unwrap(),
@@ -1297,7 +1297,7 @@ fn control_lifecycle_lease_fence_expiry_and_renewal() {
         .unwrap();
         assert_eq!(read_warden_frame(&mut conn).1, WardenControlMessage::Ready);
 
-        // Renew lease for 5s before the 150ms fence expires.
+        // Renew lease for 5s before the 350ms fence expires.
         conn.write_all(
             &WardenControlMessage::RenewLease {
                 lease_deadline_ms: 5_000,
@@ -1311,8 +1311,8 @@ fn control_lifecycle_lease_fence_expiry_and_renewal() {
             WardenControlMessage::RenewLeaseAck
         );
 
-        // Sleep past the original 150ms lease deadline and verify sandbox is still Running.
-        thread::sleep(Duration::from_millis(220));
+        // Sleep past the original 350ms lease deadline and verify sandbox is still Running.
+        thread::sleep(Duration::from_millis(420));
         conn.write_all(&WardenControlMessage::QueryStatus.encode_frame(3).unwrap())
             .unwrap();
         assert_eq!(
@@ -1381,11 +1381,116 @@ fn direct_run_forwards_argv_and_maps_normal_exit_and_fatal_signal_codes() {
     });
     let sig_code = run_direct_with_launcher(
         &DirectRunArgs {
-            elf_path,
+            elf_path: elf_path.clone(),
             guest_args: vec![],
         },
         move |boot| RunningSandbox::launch_with_platform(Arc::clone(&plat_segv), boot),
     )
     .unwrap();
     assert_eq!(sig_code, 128 + SIGSEGV);
+
+    // 3. Runner thread panic disconnects completion channel -> returns Err promptly
+    //    (must NOT enter an infinite CPU spin loop on RecvTimeoutError::Disconnected).
+    let plat_panic = MockPlatform::new();
+    plat_panic.push_step(|_, _| panic!("simulated platform backend panic"));
+    let start = Instant::now();
+    let panic_res = run_direct_with_launcher(
+        &DirectRunArgs {
+            elf_path,
+            guest_args: vec![],
+        },
+        move |boot| RunningSandbox::launch_with_platform(Arc::clone(&plat_panic), boot),
+    );
+    assert!(
+        matches!(
+            panic_res,
+            Err(rvisor_warden::error::WardenError::RunLoop(_))
+        ),
+        "expected RunLoop error on runner panic, got {panic_res:?}"
+    );
+    assert!(
+        start.elapsed() < Duration::from_secs(3),
+        "direct run must return promptly when runner thread panics"
+    );
+}
+
+#[test]
+fn control_oversized_cold_boot_error_truncates_and_recovers_to_idle() {
+    let tmp = TempDir::new("rvisor-warden-e2e-oversized-err");
+    let blob_dir = tmp.0.join("blobs");
+    let sock_path = tmp.0.join("warden.sock");
+    let journal_path = tmp.0.join("exit.journal");
+    fs::create_dir_all(&blob_dir).unwrap();
+
+    let store = LocalDirStore::open(&blob_dir).unwrap();
+    let ingested = ingest_single_binary(
+        &store,
+        "/usr/bin/app",
+        &build_minimal_arm64_elf(0x40_0100),
+        ImageConfig::default(),
+        &IngestOptions::default(),
+    )
+    .unwrap();
+    // > 65535-byte argv[0] triggers an oversized ImageResolve error string.
+    let huge_prog = "x".repeat(70_000);
+    let (bad_spec_id, _) = store
+        .put_cold_boot_spec(&ColdBootSpec {
+            image: ingested.image_id,
+            argv: vec![huge_prog],
+            env: vec![],
+        })
+        .unwrap();
+
+    let args = ControlSocketArgs {
+        control_socket: sock_path.clone(),
+        blob_dir: blob_dir.clone(),
+        exit_journal: journal_path.clone(),
+    };
+    let server_thread = thread::spawn(move || {
+        run_control_socket_with_launcher(&args, |_| {
+            panic!("launcher must not be called for invalid image path")
+        })
+    });
+
+    let mut conn = connect_with_retry(&sock_path, Duration::from_secs(3));
+    conn.write_all(
+        &WardenControlMessage::StartColdBoot(WardenStartColdBoot {
+            job_id: JobId::new(9, 1),
+            worker_id: 1,
+            attempt: Attempt(1),
+            epoch: PlacementEpoch(1),
+            spec_blob: bad_spec_id,
+            lease_deadline_ms: 0,
+        })
+        .encode_frame(1)
+        .unwrap(),
+    )
+    .unwrap();
+    let (hdr, resp) = read_warden_frame(&mut conn);
+    assert_eq!(hdr.correlation_id, 1);
+    match resp {
+        WardenControlMessage::Error { code, message } => {
+            assert_eq!(code, warden_error_codes::IMAGE_RESOLVE_FAILED);
+            assert!(message.len() <= 4_096, "error message must be wire-bounded");
+            assert!(message.ends_with("..."));
+        }
+        other => panic!("expected truncated Error reply, got {other:?}"),
+    }
+
+    // Warden must recover back to Idle (not wedged in Starting) and accept Terminate.
+    conn.write_all(&WardenControlMessage::QueryStatus.encode_frame(2).unwrap())
+        .unwrap();
+    assert_eq!(
+        read_warden_frame(&mut conn).1,
+        WardenControlMessage::Status(WardenStatus::Idle)
+    );
+    conn.write_all(
+        &WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 })
+            .encode_frame(3)
+            .unwrap(),
+    )
+    .unwrap();
+    drop(conn);
+    let outcome = server_thread.join().unwrap().unwrap();
+    assert!(outcome.exit_record.is_none());
 }

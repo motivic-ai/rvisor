@@ -47,6 +47,8 @@ fn next_vcpu_id() -> VcpuId {
 }
 
 /// Default console sink forwarding guest `write(1/2, ...)` bytes immediately to
+/// Console sink forwarding guest console writes (`fd 1` and `fd 2`, since the
+/// Gate G1 `Host::write_console` boundary does not carry an fd) directly to
 /// the warden's `stdout` (flushing after each write so readiness markers like
 /// `ready\n` are never delayed in pipes).
 fn stdout_console_sink() -> ConsoleSink {
@@ -58,7 +60,7 @@ fn stdout_console_sink() -> ConsoleSink {
 }
 
 /// Ensure the process-wide [`rvisor_kernel_core::Host`] singleton is installed
-/// and return the [`BackingRegistry`] wired to it.
+/// and return the shared [`BackingRegistry::global`] wired to it.
 ///
 /// - On Linux: installs [`rvisor_kernel_platform::LinuxHost`] with a stdout console sink.
 /// - On non-Linux hosts (macOS, etc.): installs [`rvisor_kernel_platform::PortableHost`]
@@ -72,11 +74,11 @@ pub fn ensure_host_initialized() -> Arc<BackingRegistry> {
 
         static LINUX_HOST: OnceLock<LinuxHost> = OnceLock::new();
         let host = LINUX_HOST.get_or_init(|| {
-            let registry = Arc::new(BackingRegistry::new());
-            LinuxHost::with_registry(registry).with_console_sink(stdout_console_sink())
+            LinuxHost::with_registry(BackingRegistry::global())
+                .with_console_sink(stdout_console_sink())
         });
         let _ = init_host(host);
-        host.registry()
+        BackingRegistry::global()
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -85,11 +87,11 @@ pub fn ensure_host_initialized() -> Arc<BackingRegistry> {
 
         static PORTABLE_HOST: OnceLock<PortableHost> = OnceLock::new();
         let host = PORTABLE_HOST.get_or_init(|| {
-            let registry = Arc::new(BackingRegistry::new());
-            PortableHost::with_registry(registry).with_console_sink(stdout_console_sink())
+            PortableHost::with_registry(BackingRegistry::global())
+                .with_console_sink(stdout_console_sink())
         });
         let _ = init_host(host);
-        host.registry()
+        BackingRegistry::global()
     }
 }
 
@@ -404,19 +406,31 @@ impl RunningSandbox {
 
     /// Block for up to `timeout` waiting for the guest runner thread to finish and
     /// report its [`SandboxCompletion`].
+    ///
+    /// If the runner thread exits abnormally (e.g., panics and drops the sender),
+    /// joins the runner and returns a synthetic `Err(RunLoopError::Platform(...))`
+    /// completion rather than `None` so callers never spin on `Disconnected`.
     pub fn recv_completion_timeout(&mut self, timeout: Duration) -> Option<SandboxCompletion> {
         let rx = self.done_rx.as_ref()?;
         match rx.recv_timeout(timeout) {
             Ok(comp) => {
                 self.completed = true;
+                self.done_rx = None;
                 self.join_runner();
                 Some(comp)
             }
             Err(mpsc::RecvTimeoutError::Timeout) => None,
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 self.completed = true;
+                self.done_rx = None;
                 self.join_runner();
-                None
+                Some(SandboxCompletion {
+                    result: Err(RunLoopError::Platform(
+                        rvisor_kernel_core::PlatformError::Backend(-1),
+                    )),
+                    stats: None,
+                    live_frames_after_teardown: 0,
+                })
             }
         }
     }

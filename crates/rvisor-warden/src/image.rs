@@ -13,7 +13,7 @@ use std::fs;
 use std::path::Path;
 
 use rvisor_blob::{BlobClass, BlobId, BlobStore};
-use rvisor_image::{ImageInodeId, ImageReader, InodeKind};
+use rvisor_image::{ImageError, ImageInodeId, ImageReader, InodeKind};
 
 use crate::error::WardenError;
 
@@ -186,23 +186,29 @@ fn resolve_executable_in_image(
 
     for raw_dir in path_env.split(':') {
         let dir = if raw_dir.is_empty() || raw_dir == "." {
-            cwd
+            cwd.to_owned()
+        } else if raw_dir.starts_with('/') {
+            raw_dir.to_owned()
         } else {
-            raw_dir
+            join_posix_path(cwd, raw_dir)
         };
-        let candidate = join_posix_path(dir, prog);
-        if let Some(ino) = reader.resolve_path_follow(&candidate, true)?
-            && reader.getattr(ino)?.kind == InodeKind::Regular
-        {
-            return Ok((ino, candidate));
+        let candidate = join_posix_path(&dir, prog);
+        match reader.resolve_path_follow(&candidate, true) {
+            Ok(Some(ino)) if reader.getattr(ino)?.kind == InodeKind::Regular => {
+                return Ok((ino, candidate));
+            }
+            Ok(_) | Err(ImageError::NotADirectory(_) | ImageError::SymlinkLoop) => continue,
+            Err(err) => return Err(err.into()),
         }
     }
 
     let root_candidate = format!("/{prog}");
-    if let Some(ino) = reader.resolve_path_follow(&root_candidate, true)?
-        && reader.getattr(ino)?.kind == InodeKind::Regular
-    {
-        return Ok((ino, root_candidate));
+    match reader.resolve_path_follow(&root_candidate, true) {
+        Ok(Some(ino)) if reader.getattr(ino)?.kind == InodeKind::Regular => {
+            return Ok((ino, root_candidate));
+        }
+        Ok(_) | Err(ImageError::NotADirectory(_) | ImageError::SymlinkLoop) => {}
+        Err(err) => return Err(err.into()),
     }
 
     Err(WardenError::ImageResolve(format!(
@@ -246,10 +252,7 @@ fn merge_env(base: &[String], overrides: &[String]) -> Vec<String> {
     for entry in overrides {
         if let Some((key, _)) = entry.split_once('=') {
             let prefix = format!("{key}=");
-            if let Some(existing) = merged.iter_mut().find(|item| item.starts_with(&prefix)) {
-                *existing = entry.clone();
-                continue;
-            }
+            merged.retain(|item| !item.starts_with(&prefix));
         }
         merged.push(entry.clone());
     }
@@ -388,5 +391,40 @@ mod tests {
         let (spec_missing_id, _) = store.put_cold_boot_spec(&spec_missing).unwrap();
         let err = resolve_cold_boot_from_store(&store, &spec_missing_id).unwrap_err();
         assert!(matches!(err, WardenError::ImageResolve(_)));
+
+        // 4. PATH scan skips non-directory entries (regular file in PATH), resolves
+        //    relative PATH entries against working_dir, and deduplicates duplicate keys.
+        let cfg_rel = ImageConfig {
+            entrypoint: vec![],
+            cmd: vec![],
+            env: vec![
+                "PATH=/usr/bin/app:/nonexistent".into(),
+                "PATH=/stale".into(),
+                "DUP=one".into(),
+                "DUP=two".into(),
+            ],
+            working_dir: "/usr".into(),
+            user: "0:0".into(),
+        };
+        let ingested_rel = ingest_single_binary(
+            &store,
+            "/usr/bin/app",
+            elf_payload,
+            cfg_rel,
+            &IngestOptions::default(),
+        )
+        .unwrap();
+        let spec_rel = ColdBootSpec {
+            image: ingested_rel.image_id,
+            argv: vec!["app".into()],
+            env: vec!["PATH=/usr/bin/app:bin".into(), "DUP=override".into()],
+        };
+        let (spec_rel_id, _) = store.put_cold_boot_spec(&spec_rel).unwrap();
+        let resolved_rel = resolve_cold_boot_from_store(&store, &spec_rel_id).unwrap();
+        assert_eq!(resolved_rel.execfn, b"/usr/bin/app".to_vec());
+        assert_eq!(
+            resolved_rel.envp,
+            vec![b"PATH=/usr/bin/app:bin".to_vec(), b"DUP=override".to_vec()]
+        );
     }
 }

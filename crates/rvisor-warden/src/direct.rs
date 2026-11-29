@@ -36,8 +36,8 @@ where
     F: FnMut(ResolvedColdBoot) -> Result<RunningSandbox, WardenError>,
 {
     let boot = resolve_direct_elf(&args.elf_path, &args.guest_args)?;
-    let mut sandbox = launcher(boot)?;
     let signals = DirectSignalForwarder::install();
+    let mut sandbox = launcher(boot)?;
 
     let mut sigterm_forwarded = false;
     let mut sigint_forwarded = false;

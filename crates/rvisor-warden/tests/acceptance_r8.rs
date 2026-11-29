@@ -115,17 +115,6 @@ fn load_arm64_fixture(name: &str) -> Vec<u8> {
         .join("fixtures")
         .join("aarch64-linux-musl")
         .join(name);
-    if fallback.is_file() {
-        return fs::read(&fallback).unwrap_or_else(|e| {
-            panic!(
-                "failed to read arm64 fixture `{name}` from {}: {e}",
-                fallback.display()
-            )
-        });
-    }
-
-    // Plain `cargo test --workspace` may run before `cargo xtask fixtures`; compile
-    // the fixture on demand into a unique temporary file and clean it up immediately.
     let src_rel = match name {
         "spinloop" => "fixtures/spinloop.rs",
         "spinloop-raw-sigaction" => "fixtures/spinloop_raw_sigaction.rs",
@@ -135,12 +124,28 @@ fn load_arm64_fixture(name: &str) -> Vec<u8> {
         ),
     };
     let src = workspace_root.join(src_rel);
-    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_out = std::env::temp_dir().join(format!(
-        "rvisor-r8-fixture-{name}-{}-{seq}",
-        std::process::id()
-    ));
+
+    let fallback_fresh = fallback.is_file()
+        && match (
+            fs::metadata(&fallback).and_then(|m| m.modified()),
+            fs::metadata(&src).and_then(|m| m.modified()),
+        ) {
+            (Ok(bin_m), Ok(src_m)) => bin_m >= src_m,
+            _ => true,
+        };
+    if fallback_fresh {
+        return fs::read(&fallback).unwrap_or_else(|e| {
+            panic!(
+                "failed to read arm64 fixture `{name}` from {}: {e}",
+                fallback.display()
+            )
+        });
+    }
+
+    // Plain `cargo test --workspace` may run before `cargo xtask fixtures`; compile
+    // the fixture on demand inside an RAII TempDir so panics never leak artifacts.
+    let build_dir = TempDir::new("rvisor-r8-fixture");
+    let tmp_out = build_dir.0.join(name);
 
     let status = Command::new("rustc")
         .current_dir(&workspace_root)
@@ -165,17 +170,12 @@ fn load_arm64_fixture(name: &str) -> Vec<u8> {
                 "failed to invoke rustc to build arm64 fixture `{name}` (run `cargo xtask fixtures`): {e}"
             )
         });
-    let bytes = if status.success() {
-        fs::read(&tmp_out)
-    } else {
-        let _ = fs::remove_file(&tmp_out);
-        panic!(
-            "arm64 fixture `{name}` missing at {} and on-demand rustc build exited with {status} (run `cargo xtask fixtures`)",
-            fallback.display()
-        );
-    };
-    let _ = fs::remove_file(&tmp_out);
-    bytes.unwrap_or_else(|e| panic!("failed to read compiled fixture `{name}`: {e}"))
+    assert!(
+        status.success(),
+        "arm64 fixture `{name}` missing/stale at {} and on-demand rustc build exited with {status} (run `cargo xtask fixtures`)",
+        fallback.display()
+    );
+    fs::read(&tmp_out).unwrap_or_else(|e| panic!("failed to read compiled fixture `{name}`: {e}"))
 }
 
 fn connect_with_retry(sock: &Path, timeout: Duration) -> UnixStream {
