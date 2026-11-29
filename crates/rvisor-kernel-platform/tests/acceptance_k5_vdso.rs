@@ -443,6 +443,51 @@ fn k5_vvar_monotonic_clamping_never_steps_backward() {
 }
 
 #[test]
+fn k5_vvar_tracking_follows_off_nominal_clock_without_drift_or_backward_steps() {
+    let nominal = 24_000_000u64;
+    let c0 = 5_000_000u64;
+    let m0 = 7_000_000_000u64;
+    for ppm in [-200i64, -3, 0, 3, 200] {
+        let host_at = |c: u64, jitter: u64| -> u64 {
+            let ticks = u128::from(c - c0);
+            let ns = ticks * 1_000_000_000 * (1_000_000 + ppm) as u128
+                / (u128::from(nominal) * 1_000_000);
+            (u128::from(m0) + ns) as u64 + jitter
+        };
+        let page = VvarPage::new();
+        // SAFETY: `page` stays alive and exclusively written by `updater`.
+        let mut updater = unsafe { VvarUpdater::from_raw(page.as_mut_ptr()) }.expect("updater");
+        let mut prev = updater
+            .recalibrate_tracking(host_at(c0, 40), 0, c0, nominal, || c0)
+            .expect("first");
+        // One hour of 1 s recalibrations with 0..80 ns sampling jitter, publishing up to
+        // 2 ms of counter after the sample (a preempted warden thread).
+        for step in 1..=3600u64 {
+            let c = c0 + step * nominal;
+            let published = c + (step * 104_729) % 48_000;
+            let next = updater
+                .recalibrate_tracking(host_at(c, (step * 7919) % 81), 0, c, nominal, || {
+                    published
+                })
+                .expect("recalibrate");
+            assert_eq!(next.cntvct_base, published);
+            // Readers that finished on the old line sampled at most `published`.
+            assert!(
+                next.monotonic_at(published) >= prev.monotonic_at(published),
+                "ppm={ppm} step={step}: backward step"
+            );
+            prev = next;
+        }
+        let c_end = c0 + 3601 * nominal;
+        let lead = i128::from(prev.monotonic_at(c_end)) - i128::from(host_at(c_end, 40));
+        assert!(
+            lead.abs() < 20_000,
+            "ppm={ppm}: vDSO drifted {lead} ns from the tracked clock after 1 h"
+        );
+    }
+}
+
+#[test]
 fn k5_vvar_cross_host_snapshot_restore_prevents_clock_corruption() {
     // Source host: 24 MHz counter starting at 10_000 ticks, mono = 50s.
     let src_freq = 24_000_000u64;

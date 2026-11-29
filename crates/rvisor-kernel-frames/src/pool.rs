@@ -627,6 +627,34 @@ impl ExtentPool {
         })
     }
 
+    /// Warden-side host address of the first byte of a resident `slice`.
+    ///
+    /// The address stays valid for as long as the caller holds a reference on
+    /// `slice` (see [`Self::share_range`]); writes through it bypass software
+    /// dirty tracking.
+    pub fn host_ptr(&self, slice: ExtentSlice) -> Result<*mut u8, FrameError> {
+        if slice.page_count == 0 {
+            return Err(FrameError::InvalidLength);
+        }
+        let state = self.state.read().expect("ExtentPool lock poisoned");
+        let entry = state
+            .extents
+            .get(&slice.extent)
+            .ok_or(FrameError::NotResident)?;
+        if !entry
+            .refs
+            .is_range_resident(slice.start_page, slice.page_count)
+        {
+            return Err(FrameError::NotResident);
+        }
+        let region = state
+            .regions
+            .get(&entry.region_id)
+            .ok_or(FrameError::NotResident)?;
+        let page = entry.region_base_page as usize + slice.start_page as usize;
+        Ok(region.raw_ptr_at(page * PAGE_SIZE))
+    }
+
     /// Increments the reference count by 1 for every page in `slice`, allowing a
     /// second holder (e.g., after `fork` or shared mapping) to reference the range.
     pub fn share_range(&self, slice: ExtentSlice) -> Result<ExtentSlice, FrameError> {

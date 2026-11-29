@@ -11,7 +11,7 @@ use core::fmt;
 
 use rvisor_kernel_abi::elf::{
     AT_CLKTCK, AT_EGID, AT_ENTRY, AT_EUID, AT_GID, AT_HWCAP, AT_PAGESZ, AT_PHDR, AT_PHENT,
-    AT_PHNUM, AT_SECURE, AT_UID, PF_R, PF_W, PF_X, PT_INTERP,
+    AT_PHNUM, AT_SECURE, AT_SYSINFO_EHDR, AT_UID, PF_R, PF_W, PF_X, PT_INTERP,
 };
 use rvisor_kernel_arch::arm64::{Arm64, FpState as Arm64FpState, Regs as Arm64Regs};
 use rvisor_kernel_arch::stack::{
@@ -396,6 +396,9 @@ pub fn load_static_elf64_for_arch<A: Arch, P: Platform>(
     auxv.push(AuxvEntry::new(AT_SECURE, 0));
     auxv.push(AuxvEntry::new(AT_CLKTCK, 100));
     auxv.push(AuxvEntry::new(AT_HWCAP, 0));
+    if let Some(vdso) = mm.vdso_base() {
+        auxv.push(AuxvEntry::new(AT_SYSINFO_EHDR, vdso));
+    }
 
     let execfn = spec.execfn.or_else(|| spec.argv.first().copied());
     let stack_image = build_initial_stack::<A>(&InitialStackSpec {

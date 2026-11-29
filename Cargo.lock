@@ -1162,6 +1162,7 @@ dependencies = [
  "rvisor-kernel-abi",
  "rvisor-kernel-arch",
  "rvisor-kernel-core",
+ "rvisor-kernel-frames",
 ]
 
 [[package]]

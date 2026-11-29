@@ -26,6 +26,10 @@ pub enum MappingKind {
     PrivateExtent = 5,
     /// File-backed `mmap` mapping referencing a [`FileContent`] row.
     File = 6,
+    /// Read-only `vvar` time data page shared by every address space (immutable).
+    Vvar = 7,
+    /// Read+exec vDSO image page named by `AT_SYSINFO_EHDR` (immutable).
+    Vdso = 8,
 }
 
 impl MappingKind {
@@ -38,6 +42,8 @@ impl MappingKind {
             4 => Self::Trampoline,
             5 => Self::PrivateExtent,
             6 => Self::File,
+            7 => Self::Vvar,
+            8 => Self::Vdso,
             _ => Self::Anonymous,
         }
     }
