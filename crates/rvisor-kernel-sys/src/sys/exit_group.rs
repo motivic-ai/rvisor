@@ -11,5 +11,8 @@ pub const SYSCALL_NR_X86_64: Option<usize> = Some(231);
 pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
     let code = (args.args[0] as i32) & 0xFF;
     ctx.tasks.initiate_group_exit(ctx.thread_group, code);
+    if let Some(k) = ctx.kernel {
+        k.vcpus().kick_thread_group(ctx.tasks, ctx.thread_group);
+    }
     SyscallOutcome::ExitGroup(code)
 }

@@ -1,0 +1,1133 @@
+//! M2 process model: sandbox-wide [`Kernel`] state, task spawning, `clone`,
+//! `execve`, `vfork` completion, and task exit.
+//!
+//! Every guest task runs [`run_guest_task`] on its own host thread with its own
+//! vCPU (the interim one-host-thread-per-guest-thread model). The host thread
+//! itself is provided by a [`TaskSpawner`] (the warden, or a test harness), so
+//! this crate never creates OS threads (Rule H1).
+
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use rvisor_kernel_abi::errno::Errno;
+use rvisor_kernel_abi::signal::{SIGKILL, SigInfo, SigSet};
+use rvisor_kernel_core::kind::{AddressSpace, FileContent, FsContext, Task, ThreadGroup};
+use rvisor_kernel_core::{Platform, VcpuId};
+use rvisor_kernel_fs::{FdTable, OpenFlags, Vfs};
+use rvisor_kernel_net::vfs_seam::NetSubsystem;
+use rvisor_kernel_table::{Handle, PrivateOwner, RegisteredThread};
+use rvisor_kernel_task::{
+    ExitStatus, ForkOptions, FutexKey, FutexMemError, GuestFutexMemory, RobustListState,
+    TaskTables, ThreadCloneOptions, WaitKind, WaitResult,
+};
+
+use crate::elf::{ElfImage, ElfLoadSpec, InterpResolver, load_elf64};
+use crate::runloop::{RunLoopServices, sync_fp_from_platform};
+use crate::{
+    GuestMm, NoopHooks, RunLoopError, RunLoopStats, SyscallCtx, SyscallOutcome, TaskExit,
+    run_task_loop_with_services,
+};
+
+pub const CSIGNAL: u64 = 0x0000_00ff;
+pub const CLONE_VM: u64 = 0x0000_0100;
+pub const CLONE_FS: u64 = 0x0000_0200;
+pub const CLONE_FILES: u64 = 0x0000_0400;
+pub const CLONE_SIGHAND: u64 = 0x0000_0800;
+pub const CLONE_PIDFD: u64 = 0x0000_1000;
+pub const CLONE_PTRACE: u64 = 0x0000_2000;
+pub const CLONE_VFORK: u64 = 0x0000_4000;
+pub const CLONE_PARENT: u64 = 0x0000_8000;
+pub const CLONE_THREAD: u64 = 0x0001_0000;
+pub const CLONE_NEWNS: u64 = 0x0002_0000;
+pub const CLONE_SYSVSEM: u64 = 0x0004_0000;
+pub const CLONE_SETTLS: u64 = 0x0008_0000;
+pub const CLONE_PARENT_SETTID: u64 = 0x0010_0000;
+pub const CLONE_CHILD_CLEARTID: u64 = 0x0020_0000;
+pub const CLONE_DETACHED: u64 = 0x0040_0000;
+pub const CLONE_UNTRACED: u64 = 0x0080_0000;
+pub const CLONE_CHILD_SETTID: u64 = 0x0100_0000;
+pub const CLONE_NEWCGROUP: u64 = 0x0200_0000;
+pub const CLONE_NEWUTS: u64 = 0x0400_0000;
+pub const CLONE_NEWIPC: u64 = 0x0800_0000;
+pub const CLONE_NEWUSER: u64 = 0x1000_0000;
+pub const CLONE_NEWPID: u64 = 0x2000_0000;
+pub const CLONE_NEWNET: u64 = 0x4000_0000;
+pub const CLONE_IO: u64 = 0x8000_0000;
+
+const SUPPORTED_CLONE_FLAGS: u64 = CSIGNAL
+    | CLONE_VM
+    | CLONE_FS
+    | CLONE_FILES
+    | CLONE_SIGHAND
+    | CLONE_PTRACE
+    | CLONE_VFORK
+    | CLONE_THREAD
+    | CLONE_SYSVSEM
+    | CLONE_SETTLS
+    | CLONE_PARENT_SETTID
+    | CLONE_CHILD_CLEARTID
+    | CLONE_DETACHED
+    | CLONE_UNTRACED
+    | CLONE_CHILD_SETTID
+    | CLONE_IO;
+
+/// A task created by `clone` (or the warden for init), handed to a [`TaskSpawner`].
+pub struct NewTask {
+    pub owner: PrivateOwner<Task>,
+    pub thread_group: Handle<ThreadGroup>,
+    pub address_space: Handle<AddressSpace>,
+    pub files: Option<Arc<FdTable>>,
+    pub fs_ctx: Option<Handle<FsContext>>,
+}
+
+/// Starts the host thread for a new guest task.
+///
+/// The thread must create the task's vCPU itself (some platforms pin a vCPU to
+/// its creating thread), call [`run_guest_task`], then destroy the vCPU. On
+/// failure the task is handed back so the caller can discard it.
+pub trait TaskSpawner: Send + Sync {
+    fn spawn(&self, kernel: Arc<Kernel>, task: NewTask) -> Result<(), NewTask>;
+}
+
+/// Task to vCPU map used to kick guests out of [`Platform::run`].
+pub struct VcpuRegistry {
+    platform: Arc<dyn Platform>,
+    vcpus: Mutex<HashMap<Handle<Task>, VcpuId>>,
+}
+
+impl VcpuRegistry {
+    pub fn new(platform: Arc<dyn Platform>) -> Arc<Self> {
+        Arc::new(Self {
+            platform,
+            vcpus: Mutex::new(HashMap::new()),
+        })
+    }
+
+    pub fn insert(&self, task: Handle<Task>, vcpu: VcpuId) {
+        self.lock().insert(task, vcpu);
+    }
+
+    pub fn remove(&self, task: Handle<Task>) {
+        self.lock().remove(&task);
+    }
+
+    pub fn vcpu_of(&self, task: Handle<Task>) -> Option<VcpuId> {
+        self.lock().get(&task).copied()
+    }
+
+    pub fn len(&self) -> usize {
+        self.lock().len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn kick_task(&self, task: Handle<Task>) {
+        if let Some(vcpu) = self.vcpu_of(task) {
+            let _ = self.platform.kick(vcpu);
+        }
+    }
+
+    pub fn kick_thread_group(&self, tasks: &TaskTables, tg: Handle<ThreadGroup>) {
+        for t in tasks.thread_group_tasks(tg).unwrap_or_default() {
+            self.kick_task(t);
+        }
+    }
+
+    pub fn kick_all(&self) {
+        let vcpus: Vec<VcpuId> = self.lock().values().copied().collect();
+        for v in vcpus {
+            let _ = self.platform.kick(v);
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<Handle<Task>, VcpuId>> {
+        self.vcpus.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// Construction parameters for [`Kernel`].
+pub struct KernelConfig {
+    pub platform: Arc<dyn Platform>,
+    pub mm: Arc<dyn GuestMm>,
+    pub tasks: Arc<TaskTables>,
+    pub vfs: Option<Arc<Vfs>>,
+    pub net: Option<Arc<NetSubsystem>>,
+    pub spawner: Arc<dyn TaskSpawner>,
+}
+
+/// Sandbox-wide process state shared by every task of one sandbox.
+pub struct Kernel {
+    platform: Arc<dyn Platform>,
+    mm: Arc<dyn GuestMm>,
+    tasks: Arc<TaskTables>,
+    vfs: Option<Arc<Vfs>>,
+    net: Option<Arc<NetSubsystem>>,
+    spawner: Arc<dyn TaskSpawner>,
+    vcpus: Arc<VcpuRegistry>,
+    /// Parent task -> `CLONE_VFORK` child it waits on.
+    vforks: Mutex<HashMap<Handle<Task>, Handle<Task>>>,
+    /// Thread group -> the thread running `execve` in it. Every other thread of
+    /// that group, including one cloned during the exec, is being killed.
+    execing: Mutex<HashMap<Handle<ThreadGroup>, Handle<Task>>>,
+    exec_count: AtomicUsize,
+    init_exit: Mutex<Option<TaskExit>>,
+    stats: Mutex<RunLoopStats>,
+}
+
+impl Kernel {
+    pub fn new(cfg: KernelConfig) -> Arc<Self> {
+        let vcpus = VcpuRegistry::new(Arc::clone(&cfg.platform));
+        Arc::new(Self {
+            platform: cfg.platform,
+            mm: cfg.mm,
+            tasks: cfg.tasks,
+            vfs: cfg.vfs,
+            net: cfg.net,
+            spawner: cfg.spawner,
+            vcpus,
+            vforks: Mutex::new(HashMap::new()),
+            execing: Mutex::new(HashMap::new()),
+            exec_count: AtomicUsize::new(0),
+            init_exit: Mutex::new(None),
+            stats: Mutex::new(RunLoopStats::default()),
+        })
+    }
+
+    pub fn platform(&self) -> &Arc<dyn Platform> {
+        &self.platform
+    }
+
+    pub fn mm(&self) -> &Arc<dyn GuestMm> {
+        &self.mm
+    }
+
+    pub fn tasks(&self) -> &Arc<TaskTables> {
+        &self.tasks
+    }
+
+    pub fn vfs(&self) -> Option<&Arc<Vfs>> {
+        self.vfs.as_ref()
+    }
+
+    pub fn vcpus(&self) -> &Arc<VcpuRegistry> {
+        &self.vcpus
+    }
+
+    /// Exit of the init process's last thread, once it has exited.
+    pub fn init_exit(&self) -> Option<TaskExit> {
+        *self.init_exit.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Run-loop counters summed over every task that has finished.
+    pub fn stats(&self) -> RunLoopStats {
+        *self.stats.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Hand `task` to the spawner.
+    pub fn spawn(self: &Arc<Self>, task: NewTask) -> Result<(), NewTask> {
+        self.spawner.spawn(Arc::clone(self), task)
+    }
+
+    /// Queue `SIGKILL` to every live thread group and kick every vCPU.
+    pub fn kill_all(&self, thread: &RegisteredThread) {
+        let mut groups = HashSet::new();
+        for t in self.tasks.alive_tasks() {
+            if let Some(meta) = self.tasks.task_meta(thread, t)
+                && groups.insert(meta.thread_group)
+            {
+                let _ = self.tasks.queue_group_signal(
+                    meta.thread_group,
+                    SIGKILL,
+                    SigInfo::default(),
+                    thread,
+                );
+            }
+        }
+        self.vcpus.kick_all();
+    }
+
+    /// `task` must exit because another thread of `tg` is in `execve`.
+    pub(crate) fn is_zapped(&self, task: Handle<Task>, tg: Handle<ThreadGroup>) -> bool {
+        self.exec_count.load(Ordering::Acquire) != 0
+            && self
+                .execing
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&tg)
+                .is_some_and(|&t| t != task)
+    }
+
+    /// Claim `tg` for an `execve` by `task`. `false` if another thread got there first.
+    fn begin_exec(&self, task: Handle<Task>, tg: Handle<ThreadGroup>) -> bool {
+        let mut map = self.execing.lock().unwrap_or_else(|e| e.into_inner());
+        match map.get(&tg) {
+            Some(&t) => t == task,
+            None => {
+                map.insert(tg, task);
+                self.exec_count.fetch_add(1, Ordering::AcqRel);
+                true
+            }
+        }
+    }
+
+    fn end_exec(&self, tg: Handle<ThreadGroup>) {
+        if self
+            .execing
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&tg)
+            .is_some()
+        {
+            self.exec_count.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
+    /// Wake a sibling out of any blocking wait; the run loop exits it before
+    /// delivering this `SIGKILL`, since its group is marked exec-in-progress.
+    fn zap(&self, task: Handle<Task>, thread: &RegisteredThread) {
+        let _ = self
+            .tasks
+            .queue_task_signal(task, SIGKILL, SigInfo::default(), thread);
+        self.vcpus.kick_task(task);
+    }
+
+    pub(crate) fn has_vfork_child(&self, parent: Handle<Task>) -> bool {
+        self.vforks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&parent)
+    }
+
+    /// Release a `CLONE_VFORK` parent waiting on `child` (child exec or exit).
+    fn release_vfork(&self, child: Handle<Task>) {
+        let parent = {
+            let mut map = self.vforks.lock().unwrap_or_else(|e| e.into_inner());
+            let parent = map.iter().find(|(_, c)| **c == child).map(|(p, _)| *p);
+            if let Some(p) = parent {
+                map.remove(&p);
+            }
+            parent
+        };
+        if let Some(p) = parent {
+            self.tasks.wake_task(p);
+        }
+    }
+
+    /// Block a `CLONE_VFORK` parent until its child execs or exits.
+    ///
+    /// Returns `false` when a stop-the-world request interrupted the wait: the
+    /// caller parks at its safe point and calls again.
+    pub(crate) fn wait_vfork(
+        &self,
+        owner: &mut PrivateOwner<Task>,
+        thread_group: Handle<ThreadGroup>,
+        thread: &mut RegisteredThread,
+    ) -> bool {
+        let task = owner.handle();
+        let saved = self.tasks.blocked_mask(owner);
+        self.tasks
+            .set_blocked_mask(owner, SigSet(!SigSet::of(SIGKILL).0));
+        let done = loop {
+            let ticket = self.tasks.prepare_wait(task);
+            if !self.has_vfork_child(task)
+                || self.tasks.is_group_exiting(thread_group)
+                || self.tasks.pending_signals(owner, thread).contains(SIGKILL)
+            {
+                break true;
+            }
+            match self
+                .tasks
+                .wait_with_ticket(owner, thread, ticket, WaitKind::Interruptible, None)
+            {
+                WaitResult::InterruptedByStop => break false,
+                _ => continue,
+            }
+        };
+        self.tasks.set_blocked_mask(owner, saved);
+        if done {
+            self.vforks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&task);
+        }
+        done
+    }
+
+    /// Release everything a finished task holds and publish its exit.
+    pub fn finish_task(
+        &self,
+        mut owner: PrivateOwner<Task>,
+        thread_group: Handle<ThreadGroup>,
+        exit: TaskExit,
+        files: Option<Arc<FdTable>>,
+        fs_ctx: Option<Handle<FsContext>>,
+        thread: &RegisteredThread,
+    ) {
+        let task = owner.handle();
+        let tasks = &*self.tasks;
+        let as_handle = tasks
+            .task_handles(thread, task)
+            .map_or(Handle::INVALID, |h| h.address_space);
+        let tid = tasks.task_meta(thread, task).map_or(0, |m| m.tid);
+
+        if matches!(exit, TaskExit::GroupExited(_) | TaskExit::Signaled { .. }) {
+            self.vcpus.kick_thread_group(tasks, thread_group);
+        }
+
+        let ctid = tasks.clear_child_tid(&owner);
+        if ctid != 0 {
+            tasks.set_clear_child_tid(&mut owner, 0);
+            if self.mm.zero_user(as_handle, ctid, 4).is_ok() {
+                let key = FutexKey::Private {
+                    address_space: as_handle,
+                    uaddr: ctid,
+                };
+                let _ = tasks.futex_table().futex_wake(tasks, key, 1);
+            }
+        }
+        let (head, len) = tasks.get_robust_list(&owner);
+        if let Ok(robust) = RobustListState::new(head, len)
+            && robust.is_active()
+        {
+            let mem = CopyFutexMem {
+                mm: &*self.mm,
+                as_handle,
+            };
+            let _ = tasks
+                .futex_table()
+                .exit_robust_list(tasks, tid, as_handle, robust, &mem);
+        }
+
+        self.release_vfork(task);
+        if as_handle.is_valid() {
+            let _ = self.mm.put_address_space(thread, as_handle);
+        }
+        if let Some(vfs) = &self.vfs {
+            if let Some(table) = files.and_then(Arc::into_inner) {
+                vfs.close_all_fds(thread, &table);
+            }
+            if let Some(fc) = fs_ctx {
+                vfs.unpin_fs_context(thread, fc);
+            }
+        }
+
+        // A thread leaving after `exit_group` or a fatal signal reports the group's status.
+        let exit = match tasks.thread_group_exit_status(thread_group) {
+            Some((true, raw)) => crate::signal::decode_group_exit_status(raw),
+            _ => exit,
+        };
+        let parent = tasks
+            .thread_group_tree_info(thread_group)
+            .map_or(Handle::INVALID, |(p, _)| p);
+        let status = match exit {
+            TaskExit::Exited(c) | TaskExit::GroupExited(c) => ExitStatus::Normal(c),
+            TaskExit::Signaled { signo, core_dump } => ExitStatus::Signaled {
+                signo,
+                core_dumped: core_dump,
+            },
+        };
+        let is_init = thread_group == tasks.init_thread_group();
+        let res = tasks.exit_task_with_status(owner, status, thread);
+        if res.was_last_in_group {
+            if parent.is_valid() {
+                self.vcpus.kick_thread_group(tasks, parent);
+            }
+            if is_init {
+                *self.init_exit.lock().unwrap_or_else(|e| e.into_inner()) = Some(exit);
+                self.kill_all(thread);
+            }
+        }
+    }
+
+    fn add_stats(&self, s: RunLoopStats) {
+        let mut t = self.stats.lock().unwrap_or_else(|e| e.into_inner());
+        t.syscalls += s.syscalls;
+        t.faults += s.faults;
+        t.traps += s.traps;
+        t.kicks += s.kicks;
+        t.signals_delivered += s.signals_delivered;
+        t.deferred_drained += s.deferred_drained;
+        t.stop_parks += s.stop_parks;
+    }
+
+    /// Discard a task that never ran (spawn failure).
+    pub fn discard_task(&self, task: NewTask, thread: &RegisteredThread) {
+        let NewTask {
+            owner,
+            thread_group,
+            files,
+            fs_ctx,
+            ..
+        } = task;
+        let is_process = self
+            .tasks
+            .thread_group_meta(thread, thread_group)
+            .is_some_and(|m| m.leader == owner.handle());
+        self.finish_task(
+            owner,
+            thread_group,
+            TaskExit::Signaled {
+                signo: SIGKILL,
+                core_dump: false,
+            },
+            files,
+            fs_ctx,
+            thread,
+        );
+        if is_process {
+            let mut deferred = rvisor_kernel_table::DeferredList::new();
+            let _ = self
+                .tasks
+                .reap_thread_group(thread_group, thread, &mut deferred);
+            self.tasks
+                .drain_deferred_list(&mut deferred, thread, |_| {});
+        }
+    }
+}
+
+/// Run one guest task to completion on the calling host thread and `vcpu`,
+/// then release its resources and publish its exit to its parent.
+pub fn run_guest_task(
+    kernel: &Arc<Kernel>,
+    task: NewTask,
+    vcpu: VcpuId,
+    thread: &mut RegisteredThread,
+) -> Result<TaskExit, RunLoopError> {
+    let NewTask {
+        owner,
+        thread_group,
+        address_space,
+        files,
+        fs_ctx,
+    } = task;
+    let handle = owner.handle();
+    // Created by a clone that raced init's death: `kill_all` may have missed it.
+    if kernel.init_exit().is_some() {
+        let killed = TaskExit::Signaled {
+            signo: SIGKILL,
+            core_dump: false,
+        };
+        kernel.finish_task(owner, thread_group, killed, files, fs_ctx, thread);
+        return Ok(killed);
+    }
+    kernel.vcpus.insert(handle, vcpu);
+
+    let space = match kernel.mm.platform_space(address_space) {
+        Ok(s) => s,
+        Err(_) => {
+            kernel.vcpus.remove(handle);
+            kernel.finish_task(
+                owner,
+                thread_group,
+                TaskExit::Signaled {
+                    signo: SIGKILL,
+                    core_dump: false,
+                },
+                files,
+                fs_ctx,
+                thread,
+            );
+            return Err(RunLoopError::Platform(
+                rvisor_kernel_core::PlatformError::InvalidArgument,
+            ));
+        }
+    };
+    let services = RunLoopServices {
+        vfs: kernel.vfs.as_deref(),
+        fd_table: files.as_ref(),
+        fs_ctx,
+        net: kernel.net.as_ref(),
+        kernel: Some(kernel),
+    };
+    let res = run_task_loop_with_services(
+        kernel.platform.as_ref(),
+        kernel.mm.as_ref(),
+        &kernel.tasks,
+        vcpu,
+        space,
+        owner,
+        thread_group,
+        address_space,
+        thread,
+        &mut NoopHooks,
+        services,
+    );
+    kernel.vcpus.remove(handle);
+    match res {
+        Ok(outcome) => {
+            kernel.add_stats(outcome.stats);
+            kernel.finish_task(
+                outcome.owner,
+                thread_group,
+                outcome.exit,
+                files,
+                fs_ctx,
+                thread,
+            );
+            Ok(outcome.exit)
+        }
+        Err(err) => {
+            // The run loop dropped the task's owner: the sandbox cannot continue.
+            let as_now = kernel
+                .tasks
+                .task_handles(thread, handle)
+                .map_or(Handle::INVALID, |h| h.address_space);
+            if as_now.is_valid() {
+                let _ = kernel.mm.put_address_space(thread, as_now);
+            }
+            if let Some(vfs) = &kernel.vfs {
+                if let Some(table) = files.and_then(Arc::into_inner) {
+                    vfs.close_all_fds(thread, &table);
+                }
+                if let Some(fc) = fs_ctx {
+                    vfs.unpin_fs_context(thread, fc);
+                }
+            }
+            kernel.kill_all(thread);
+            Err(err)
+        }
+    }
+}
+
+/// Copy-based futex word access for robust-list cleanup at thread exit.
+pub(crate) struct CopyFutexMem<'a> {
+    pub(crate) mm: &'a dyn GuestMm,
+    pub(crate) as_handle: Handle<AddressSpace>,
+}
+
+impl GuestFutexMemory for CopyFutexMem<'_> {
+    fn load_u32_nonfaulting(&self, uaddr: u64) -> Result<u32, FutexMemError> {
+        if uaddr & 3 != 0 {
+            return Err(FutexMemError::Unaligned);
+        }
+        let mut b = [0u8; 4];
+        self.mm
+            .copy_in(self.as_handle, uaddr, &mut b)
+            .map_err(|_| FutexMemError::Fault)?;
+        Ok(u32::from_le_bytes(b))
+    }
+
+    fn cmpxchg_u32_nonfaulting(
+        &self,
+        uaddr: u64,
+        expected: u32,
+        desired: u32,
+    ) -> Result<Result<u32, u32>, FutexMemError> {
+        let cur = self.load_u32_nonfaulting(uaddr)?;
+        if cur != expected {
+            return Ok(Err(cur));
+        }
+        self.mm
+            .copy_out(self.as_handle, uaddr, &desired.to_le_bytes())
+            .map_err(|_| FutexMemError::Fault)?;
+        Ok(Ok(cur))
+    }
+}
+
+// ============================================================================
+// clone / fork / vfork / clone3
+// ============================================================================
+
+/// Decoded arguments shared by `clone`, `clone3`, `fork`, and `vfork`.
+#[derive(Copy, Clone, Debug, Default)]
+pub struct CloneArgs {
+    pub flags: u64,
+    pub exit_signal: u64,
+    pub stack: u64,
+    pub parent_tid: u64,
+    pub child_tid: u64,
+    pub tls: u64,
+}
+
+impl CloneArgs {
+    /// `clone(2)` raw register form (`flags` carries `exit_signal` in `CSIGNAL`).
+    pub const fn from_clone(
+        flags: u64,
+        stack: u64,
+        parent_tid: u64,
+        child_tid: u64,
+        tls: u64,
+    ) -> Self {
+        Self {
+            flags: flags & !CSIGNAL,
+            exit_signal: flags & CSIGNAL,
+            stack,
+            parent_tid,
+            child_tid,
+            tls,
+        }
+    }
+}
+
+/// Common implementation of `clone`, `clone3`, `fork`, and `vfork`.
+pub fn do_clone(ctx: &mut SyscallCtx<'_>, args: CloneArgs) -> SyscallOutcome {
+    match clone_inner(ctx, args) {
+        Ok(tid) => SyscallOutcome::Return(u64::from(tid)),
+        Err(e) => SyscallOutcome::Error(e),
+    }
+}
+
+fn clone_inner(ctx: &mut SyscallCtx<'_>, a: CloneArgs) -> Result<u32, Errno> {
+    let kernel = ctx.kernel.ok_or(Errno::ENOSYS)?;
+    let flags = a.flags;
+    if flags & !SUPPORTED_CLONE_FLAGS != 0 || a.exit_signal > 64 {
+        return Err(Errno::EINVAL);
+    }
+    if flags & CLONE_THREAD != 0 && flags & CLONE_SIGHAND == 0 {
+        return Err(Errno::EINVAL);
+    }
+    if flags & CLONE_SIGHAND != 0 && flags & CLONE_VM == 0 {
+        return Err(Errno::EINVAL);
+    }
+    let tasks = ctx.tasks;
+    let thread: &RegisteredThread = ctx.thread;
+    let parent_task = ctx.owner.handle();
+
+    if let Some(vcpu) = kernel.vcpus.vcpu_of(parent_task) {
+        let _ = sync_fp_from_platform(kernel.platform.as_ref(), vcpu, tasks, ctx.owner);
+    }
+
+    let child_as = if flags & CLONE_VM != 0 {
+        ctx.mm
+            .get_address_space(ctx.address_space)
+            .map_err(|e| e.to_errno())?;
+        ctx.address_space
+    } else {
+        ctx.mm
+            .fork_address_space(thread, ctx.address_space)
+            .map_err(|e| e.to_errno())?
+    };
+    let mm = ctx.mm;
+    let undo_as = |thread: &RegisteredThread| {
+        let _ = mm.put_address_space(thread, child_as);
+    };
+
+    let files = match (ctx.fd_table, kernel.vfs.as_ref()) {
+        (Some(ft), _) if flags & CLONE_FILES != 0 => Some(Arc::clone(ft)),
+        (Some(ft), Some(vfs)) => match vfs.clone_fd_table(thread, ft) {
+            Ok(t) => Some(t),
+            Err(e) => {
+                undo_as(thread);
+                return Err(e);
+            }
+        },
+        _ => None,
+    };
+    let fs_ctx = match (ctx.fs_ctx, kernel.vfs.as_ref()) {
+        (Some(fc), Some(vfs)) => {
+            let r = if flags & CLONE_FS != 0 {
+                vfs.fs_contexts().share(thread, fc)
+            } else {
+                vfs.fs_contexts().clone_context(thread, vfs.mounts(), fc)
+            };
+            match r {
+                Ok(c) => Some(c),
+                Err(e) => {
+                    if let (Some(t), Some(vfs)) = (files.and_then(Arc::into_inner), &kernel.vfs) {
+                        vfs.close_all_fds(thread, &t);
+                    }
+                    undo_as(thread);
+                    return Err(e);
+                }
+            }
+        }
+        _ => None,
+    };
+
+    let mut handles = tasks.task_handles(thread, parent_task).unwrap_or_default();
+    handles.address_space = child_as;
+    let ctid = if flags & (CLONE_CHILD_CLEARTID | CLONE_CHILD_SETTID) != 0 {
+        a.child_tid
+    } else {
+        0
+    };
+    let spawned = if flags & CLONE_THREAD != 0 {
+        tasks.clone_thread_with_options(
+            ctx.owner,
+            ThreadCloneOptions {
+                tls: if flags & CLONE_SETTLS != 0 {
+                    a.tls
+                } else {
+                    tasks.tls(ctx.owner)
+                },
+                stack_sp: (a.stack != 0).then_some(a.stack),
+                clear_child_tid: if flags & CLONE_CHILD_CLEARTID != 0 {
+                    ctid
+                } else {
+                    0
+                },
+                set_child_tid: if flags & CLONE_CHILD_SETTID != 0 {
+                    ctid
+                } else {
+                    0
+                },
+                handles: Some(handles),
+                ..ThreadCloneOptions::default()
+            },
+            thread,
+        )
+    } else {
+        tasks.fork_process(
+            ctx.owner,
+            ForkOptions {
+                share_sighand: flags & CLONE_SIGHAND != 0,
+                exit_signal: a.exit_signal as i32,
+                tls: (flags & CLONE_SETTLS != 0).then_some(a.tls),
+                child_sp: (a.stack != 0).then_some(a.stack),
+                clear_child_tid: if flags & CLONE_CHILD_CLEARTID != 0 {
+                    ctid
+                } else {
+                    0
+                },
+                set_child_tid: if flags & CLONE_CHILD_SETTID != 0 {
+                    ctid
+                } else {
+                    0
+                },
+                handles,
+                ..ForkOptions::default()
+            },
+            thread,
+        )
+    };
+    let spawned = match spawned {
+        Ok(s) => s,
+        Err(_) => {
+            if let Some(vfs) = &kernel.vfs {
+                if let Some(t) = files.and_then(Arc::into_inner) {
+                    vfs.close_all_fds(thread, &t);
+                }
+                if let Some(fc) = fs_ctx {
+                    vfs.unpin_fs_context(thread, fc);
+                }
+            }
+            undo_as(thread);
+            return Err(Errno::EAGAIN);
+        }
+    };
+    let tid = spawned.tid;
+
+    if flags & CLONE_PARENT_SETTID != 0 {
+        let _ = ctx.write_u32(a.parent_tid, tid);
+    }
+    if flags & CLONE_CHILD_SETTID != 0 {
+        let _ = ctx.mm.copy_out(child_as, ctid, &tid.to_le_bytes());
+    }
+    if flags & CLONE_VFORK != 0 {
+        kernel
+            .vforks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(parent_task, spawned.task);
+    }
+
+    let new_task = NewTask {
+        owner: spawned.owner,
+        thread_group: spawned.thread_group,
+        address_space: child_as,
+        files,
+        fs_ctx,
+    };
+    if let Err(back) = kernel.spawn(new_task) {
+        kernel
+            .vforks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&parent_task);
+        kernel.discard_task(back, thread);
+        return Err(Errno::EAGAIN);
+    }
+    Ok(tid)
+}
+
+// ============================================================================
+// execve
+// ============================================================================
+
+/// Upper bound on the bytes of `argv` + `envp` strings (Linux `ARG_MAX` default).
+const ARG_MAX: usize = 2 * 1024 * 1024;
+/// Upper bound on an executable image read into memory.
+const MAX_EXEC_IMAGE: usize = 256 * 1024 * 1024;
+const PATH_MAX: usize = 4096;
+
+fn read_string_array(
+    ctx: &SyscallCtx<'_>,
+    ptr: u64,
+    total: &mut usize,
+) -> Result<Vec<Vec<u8>>, Errno> {
+    let mut out = Vec::new();
+    if ptr == 0 {
+        return Ok(out);
+    }
+    for i in 0u64.. {
+        let mut b = [0u8; 8];
+        ctx.copy_in(ptr.checked_add(i * 8).ok_or(Errno::EFAULT)?, &mut b)?;
+        let p = u64::from_le_bytes(b);
+        if p == 0 {
+            break;
+        }
+        let s = ctx.read_c_string(p, ARG_MAX)?;
+        *total = total.saturating_add(s.len() + 1 + 8);
+        if *total > ARG_MAX {
+            return Err(Errno::E2BIG);
+        }
+        out.push(s);
+    }
+    Ok(out)
+}
+
+/// An executable (or interpreter) opened for loading: mapped from its
+/// `FileContent` when the filesystem has one, else read whole through the VFS.
+struct ExecFile {
+    scratch: Arc<FdTable>,
+    content: Option<Handle<FileContent>>,
+    bytes: Vec<u8>,
+}
+
+impl ExecFile {
+    fn open(
+        vfs: &Vfs,
+        thread: &RegisteredThread,
+        fs_ctx: Handle<FsContext>,
+        path: &[u8],
+    ) -> Result<Self, Errno> {
+        let scratch = FdTable::new(4);
+        let fd = vfs.open(thread, fs_ctx, &scratch, path, OpenFlags::RDONLY, 0)?;
+        let mut file = Self {
+            scratch,
+            content: None,
+            bytes: Vec::new(),
+        };
+        let res = match vfs.file_content_for_fd(thread, &file.scratch, fd) {
+            Ok(Some(fc)) => {
+                file.content = Some(fc);
+                Ok(())
+            }
+            _ => file.read_all(vfs, thread, fd),
+        };
+        match res {
+            Ok(()) => Ok(file),
+            Err(e) => {
+                file.close(vfs, thread);
+                Err(e)
+            }
+        }
+    }
+
+    fn read_all(&mut self, vfs: &Vfs, thread: &RegisteredThread, fd: u32) -> Result<(), Errno> {
+        let mut chunk = vec![0u8; 1 << 20];
+        loop {
+            match vfs.pread(
+                thread,
+                &self.scratch,
+                fd,
+                self.bytes.len() as u64,
+                &mut chunk,
+            ) {
+                Ok(0) => return Ok(()),
+                Ok(n) => {
+                    self.bytes.extend_from_slice(&chunk[..n]);
+                    if self.bytes.len() > MAX_EXEC_IMAGE {
+                        return Err(Errno::ENOMEM);
+                    }
+                }
+                Err(Errno::EISDIR) => return Err(Errno::EACCES),
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    fn image(&self) -> ElfImage<'_> {
+        match self.content {
+            Some(fc) => ElfImage::Content(fc),
+            None => ElfImage::Bytes(&self.bytes),
+        }
+    }
+
+    fn close(self, vfs: &Vfs, thread: &RegisteredThread) {
+        vfs.close_all_fds(thread, &self.scratch);
+    }
+}
+
+/// Resolves `PT_INTERP` through the exec'ing task's VFS view.
+struct VfsInterp<'a> {
+    vfs: &'a Vfs,
+    thread: &'a RegisteredThread,
+    fs_ctx: Handle<FsContext>,
+    file: Option<ExecFile>,
+}
+
+impl InterpResolver for VfsInterp<'_> {
+    fn open_interp(&mut self, path: &[u8]) -> Result<ElfImage<'_>, Errno> {
+        if let Some(old) = self.file.take() {
+            old.close(self.vfs, self.thread);
+        }
+        let file = ExecFile::open(self.vfs, self.thread, self.fs_ctx, path)?;
+        Ok(self.file.insert(file).image())
+    }
+}
+
+/// `execve(path, argv, envp)` for static executables.
+pub fn do_execve(
+    ctx: &mut SyscallCtx<'_>,
+    path_ptr: u64,
+    argv_ptr: u64,
+    envp_ptr: u64,
+) -> SyscallOutcome {
+    match execve_inner(ctx, path_ptr, argv_ptr, envp_ptr) {
+        Ok(()) => {
+            ctx.fp_restored = true;
+            SyscallOutcome::NoWriteReturn
+        }
+        Err(e) => SyscallOutcome::Error(e),
+    }
+}
+
+fn execve_inner(
+    ctx: &mut SyscallCtx<'_>,
+    path_ptr: u64,
+    argv_ptr: u64,
+    envp_ptr: u64,
+) -> Result<(), Errno> {
+    let kernel = ctx.kernel.ok_or(Errno::ENOSYS)?;
+    let path = ctx.read_c_string(path_ptr, PATH_MAX)?;
+    if path.is_empty() {
+        return Err(Errno::ENOENT);
+    }
+    let mut total = 0usize;
+    let argv = read_string_array(ctx, argv_ptr, &mut total)?;
+    let envp = read_string_array(ctx, envp_ptr, &mut total)?;
+
+    let (vfs, fs_ctx) = match (kernel.vfs.as_ref(), ctx.fs_ctx) {
+        (Some(v), Some(f)) => (v, f),
+        _ => return Err(Errno::ENOENT),
+    };
+    let exe = ExecFile::open(vfs, ctx.thread, fs_ctx, &path)?;
+    let Some(elf_mm) = ctx.mm.elf_mm() else {
+        exe.close(vfs, ctx.thread);
+        return Err(Errno::ENOSYS);
+    };
+    let new_as = match ctx.mm.create_address_space(ctx.thread) {
+        Ok(a) => a,
+        Err(e) => {
+            exe.close(vfs, ctx.thread);
+            return Err(e.to_errno());
+        }
+    };
+    let argv_refs: Vec<&[u8]> = argv.iter().map(Vec::as_slice).collect();
+    let envp_refs: Vec<&[u8]> = envp.iter().map(Vec::as_slice).collect();
+    let mut spec = ElfLoadSpec::new(&argv_refs, &envp_refs);
+    spec.execfn = Some(&path);
+    if let Some(h) = rvisor_kernel_core::try_host() {
+        let _ = h.fill_random(&mut spec.random);
+    }
+    let mut interp = VfsInterp {
+        vfs,
+        thread: ctx.thread,
+        fs_ctx,
+        file: None,
+    };
+    let res = load_elf64(elf_mm, ctx.thread, new_as, exe.image(), &mut interp, &spec);
+    if let Some(f) = interp.file.take() {
+        f.close(vfs, ctx.thread);
+    }
+    exe.close(vfs, ctx.thread);
+    let loaded = match res {
+        Ok(l) => l,
+        Err(e) => {
+            let _ = ctx.mm.put_address_space(ctx.thread, new_as);
+            return Err(e.errno());
+        }
+    };
+
+    // Kill sibling threads and wait for them to leave. A sibling that is
+    // exec'ing too wins or loses here; the loser exits from the run loop.
+    let me = ctx.owner.handle();
+    let tg = ctx.thread_group;
+    let tasks = ctx.tasks;
+    if !kernel.begin_exec(me, tg) {
+        let _ = ctx.mm.put_address_space(ctx.thread, new_as);
+        return Err(Errno::EINTR);
+    }
+    for t in tasks.thread_group_tasks(tg).unwrap_or_default() {
+        if t != me {
+            kernel.zap(t, ctx.thread);
+        }
+    }
+    let waited = tasks.wait_for_group_threads_exit(ctx.owner, 1, ctx.thread);
+    if waited.is_err() || tasks.thread_group_live_tasks(tg).is_some_and(|n| n > 1) {
+        // Host failure mid de-thread: siblings still hold their zap `SIGKILL`,
+        // so the process cannot continue (Linux's `de_thread` failure is fatal too).
+        tasks.initiate_group_exit(tg, crate::signal::encode_signal_exit_status(SIGKILL, false));
+        kernel.end_exec(tg);
+        let _ = ctx.mm.put_address_space(ctx.thread, new_as);
+        return Err(Errno::EAGAIN);
+    }
+    kernel.end_exec(tg);
+
+    let old_as = tasks
+        .swap_address_space(me, new_as)
+        .unwrap_or(ctx.address_space);
+    ctx.address_space = new_as;
+    let _ = ctx.mm.put_address_space(ctx.thread, old_as);
+    kernel.release_vfork(me);
+
+    let _ = tasks.execve_reset_signal_handlers(ctx.thread_group, ctx.thread, ctx.deferred);
+    {
+        let st = tasks.private_state_mut(ctx.owner);
+        st.sigaltstack_sp = 0;
+        st.sigaltstack_size = 0;
+        st.sigaltstack_flags = rvisor_kernel_abi::signal::SS_DISABLE;
+        st.robust_list_head = 0;
+        st.robust_list_len = 0;
+        st.clear_child_tid = 0;
+    }
+    if let Some(ft) = ctx.fd_table {
+        vfs.close_on_exec(ctx.thread, ft);
+    }
+    tasks.set_comm_from_exec_path(me, &path);
+    tasks.restart_record_mut(ctx.owner).clear();
+    loaded.install_into_task(tasks, ctx.owner);
+    Ok(())
+}
+
+// ============================================================================
+// wait4 / waitid
+// ============================================================================
+
+const WNOTHREAD: u32 = 0x2000_0000;
+const WALL: u32 = 0x4000_0000;
+const WCLONE: u32 = 0x8000_0000;
+
+/// Shared blocking child wait for `wait4` and `waitid`.
+///
+/// `Ok(None)` means `WNOHANG` found no reportable child.
+pub(crate) fn wait_child(
+    ctx: &mut SyscallCtx<'_>,
+    pid: i32,
+    options: u32,
+) -> Result<Option<rvisor_kernel_task::WaitChildResult>, SyscallOutcome> {
+    use rvisor_kernel_task::WaitChildError;
+    // `__WALL` (wait for every child) is what `wait_for_child` does anyway.
+    // `__WCLONE` (only children with a non-`SIGCHLD` exit signal) is not tracked.
+    if options & WCLONE != 0 {
+        return Err(SyscallOutcome::Error(Errno::EINVAL));
+    }
+    let options = options & !(WNOTHREAD | WALL);
+    match ctx
+        .tasks
+        .wait_for_child(ctx.owner, pid, options, ctx.thread, ctx.deferred)
+    {
+        Ok(r) => Ok(r),
+        Err(WaitChildError::Errno(e)) => Err(SyscallOutcome::Error(e)),
+        Err(WaitChildError::InterruptedBySignal) => {
+            Err(SyscallOutcome::Restart(crate::RestartKind::Sys))
+        }
+        Err(WaitChildError::InterruptedForStop) => {
+            Err(SyscallOutcome::Restart(crate::RestartKind::StopTheWorld))
+        }
+    }
+}

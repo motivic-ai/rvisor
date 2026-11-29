@@ -937,6 +937,7 @@ dependencies = [
 name = "rvisor"
 version = "0.1.0"
 dependencies = [
+ "rvisor-blob",
  "rvisor-protocol",
  "rvisor-sdk",
  "signal-hook",
@@ -966,6 +967,7 @@ name = "rvisor-conformance"
 version = "0.1.0"
 dependencies = [
  "rvisor-blob",
+ "rvisor-kernel-sys",
  "rvisor-protocol",
 ]
 
@@ -1264,6 +1266,7 @@ dependencies = [
  "rvisor-protocol",
  "rvisor-warden-control",
  "rvisor-warden-snapshot",
+ "rvisor-worker",
  "rvisor-worker-pager",
  "signal-hook",
 ]
