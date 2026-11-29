@@ -8,14 +8,14 @@
 use core::fmt;
 use core::ops::{BitAnd, BitOr, BitOrAssign};
 
-use rvisor_kernel_abi::errno::Errno;
+pub use rvisor_kernel_abi::errno::Errno;
 
 /// Linux socket-specific `Errno` constants from `include/uapi/asm-generic/errno.h`.
 ///
 /// Defined locally on top of [`Errno`] so `rvisor-kernel-net` works without
 /// modifying `rvisor-kernel-abi`.
 pub mod net_errno {
-    use rvisor_kernel_abi::errno::Errno;
+    use super::Errno;
 
     pub const ENOMSG: Errno = Errno(42);
     pub const ENOTSOCK: Errno = Errno(88);

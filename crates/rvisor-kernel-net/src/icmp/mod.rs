@@ -338,6 +338,43 @@ impl IcmpEngine {
             .ok_or(Errno::EAGAIN)
     }
 
+    /// Return the local bound address and echo identifier of `id` (`getsockname(2)`).
+    pub fn getsockname(&self, id: IcmpSocketId) -> Result<crate::tcp::SocketAddr, Errno> {
+        if !self.is_live(id) {
+            return Err(Errno::EBADF);
+        }
+        let row = IcmpSockRow::decode(self.rows.row_bytes(id.index as usize));
+        Ok(crate::tcp::SocketAddr::new(
+            IpAddrBytes {
+                version: row.ip_version,
+                bytes: row.local_ip,
+            },
+            row.echo_id,
+        ))
+    }
+
+    /// Query current Linux `POLL*` readiness flags for `id`.
+    pub fn poll_readiness(&self, id: IcmpSocketId) -> Readiness {
+        if !self.is_live(id) {
+            return Readiness::NVAL;
+        }
+        let mut r = Readiness::OUT;
+        if !self.rx_queues[id.index as usize].is_empty() {
+            r |= Readiness::IN;
+        }
+        r
+    }
+
+    /// Size in bytes of the next queued ICMP Echo Reply (`FIONREAD`/`SIOCINQ`).
+    pub fn unread_bytes(&self, id: IcmpSocketId) -> Result<usize, Errno> {
+        if !self.is_live(id) {
+            return Err(Errno::EBADF);
+        }
+        Ok(self.rx_queues[id.index as usize]
+            .front()
+            .map_or(0, |m| ICMP_HDR_LEN + m.payload.len()))
+    }
+
     pub fn close(&mut self, id: IcmpSocketId) -> Result<(), Errno> {
         if !self.is_live(id) {
             return Err(Errno::EBADF);

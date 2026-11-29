@@ -1,0 +1,430 @@
+//! Cold-boot `ColdBootSpec` and ELF executable resolution.
+//!
+//! Seamlessly supports:
+//! - Raw static ELF64 `BlobClass::Data` blobs referenced by `ColdBootSpec::image`
+//!   (Gate G1 fast path).
+//! - Full `RVIM` `IndexKind::ImageIndex` images referenced by `ColdBootSpec::image`
+//!   via `rvisor_image::ImageReader`, resolving `argv[0]` / image `entrypoint` + `cmd`
+//!   and merging image + spec environment variables.
+//! - Direct local static ELF files for `--run <elf-path> [-- <guest-args...>]`.
+
+use std::ffi::OsString;
+use std::fs;
+use std::path::Path;
+
+use rvisor_blob::{BlobClass, BlobId, BlobStore};
+use rvisor_image::{ImageError, ImageInodeId, ImageReader, InodeKind};
+
+use crate::error::WardenError;
+
+const DEFAULT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+const DEFAULT_ARGV0: &[u8] = b"/init";
+
+/// Resolved executable image bytes and process startup vectors ready for `load_static_elf64`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ResolvedColdBoot {
+    /// Raw static ELF64 binary bytes.
+    pub elf_bytes: Vec<u8>,
+    /// Guest `argv` entries (never empty).
+    pub argv: Vec<Vec<u8>>,
+    /// Guest `envp` entries (`KEY=VALUE`).
+    pub envp: Vec<Vec<u8>>,
+    /// Path emitted as `AT_EXECFN`.
+    pub execfn: Vec<u8>,
+}
+
+/// Load and hash-verify `spec_blob` from `store`, resolve `spec.image` (supporting both
+/// raw ELF `BlobClass::Data` and `IndexKind::ImageIndex` `RVIM` images), and return the
+/// executable ELF bytes, `argv`, `envp`, and `execfn`.
+pub fn resolve_cold_boot_from_store<S: BlobStore + ?Sized>(
+    store: &S,
+    spec_blob: &BlobId,
+) -> Result<ResolvedColdBoot, WardenError> {
+    let spec = store.get_cold_boot_spec(spec_blob)?;
+
+    match spec.image.tag.class() {
+        BlobClass::Data => {
+            let elf_bytes = store.get_verified(&spec.image)?;
+            if elf_bytes.is_empty() {
+                return Err(WardenError::ImageResolve(
+                    "cold-boot image data blob is empty".into(),
+                ));
+            }
+            let argv: Vec<Vec<u8>> = if spec.argv.is_empty() {
+                vec![DEFAULT_ARGV0.to_vec()]
+            } else {
+                spec.argv.iter().map(|s| s.as_bytes().to_vec()).collect()
+            };
+            let envp: Vec<Vec<u8>> = spec.env.iter().map(|s| s.as_bytes().to_vec()).collect();
+            let execfn = argv[0].clone();
+            Ok(ResolvedColdBoot {
+                elf_bytes,
+                argv,
+                envp,
+                execfn,
+            })
+        }
+        BlobClass::Index => {
+            let reader = ImageReader::load(store, &spec.image)?;
+            let cfg = reader.config();
+            let merged_env = merge_env(&cfg.env, &spec.env);
+
+            let effective_argv: Vec<String> = if !spec.argv.is_empty() {
+                spec.argv
+            } else {
+                let mut combined = Vec::with_capacity(cfg.entrypoint.len() + cfg.cmd.len());
+                combined.extend(cfg.entrypoint.iter().cloned());
+                combined.extend(cfg.cmd.iter().cloned());
+                combined
+            };
+
+            let Some(prog) = effective_argv.first() else {
+                return Err(WardenError::ImageResolve(
+                    "image defines no entrypoint or cmd and spec.argv is empty".into(),
+                ));
+            };
+
+            let (ino, resolved_path) =
+                resolve_executable_in_image(&reader, prog, &cfg.working_dir, &merged_env)?;
+            let elf_bytes = reader.read_file(store, ino)?;
+            if elf_bytes.is_empty() {
+                return Err(WardenError::ImageResolve(format!(
+                    "resolved executable `{resolved_path}` inside image is empty"
+                )));
+            }
+
+            let argv = effective_argv.into_iter().map(String::into_bytes).collect();
+            let envp = merged_env.into_iter().map(String::into_bytes).collect();
+            Ok(ResolvedColdBoot {
+                elf_bytes,
+                argv,
+                envp,
+                execfn: resolved_path.into_bytes(),
+            })
+        }
+    }
+}
+
+/// Load a static ELF binary directly from the host filesystem for `--run <elf-path>`.
+pub fn resolve_direct_elf(
+    elf_path: &Path,
+    guest_args: &[OsString],
+) -> Result<ResolvedColdBoot, WardenError> {
+    let elf_bytes = fs::read(elf_path).map_err(|source| WardenError::Io {
+        context: "failed to read ELF binary",
+        source,
+    })?;
+    if elf_bytes.is_empty() {
+        return Err(WardenError::ImageResolve(format!(
+            "ELF binary `{}` is empty",
+            elf_path.display()
+        )));
+    }
+
+    let argv0 = os_str_to_bytes(elf_path.as_os_str());
+    let mut argv = Vec::with_capacity(1 + guest_args.len());
+    argv.push(argv0.clone());
+    for arg in guest_args {
+        argv.push(os_str_to_bytes(arg.as_os_str()));
+    }
+
+    let mut envp = Vec::new();
+    for (k, v) in std::env::vars_os() {
+        let kb = os_str_to_bytes(k.as_os_str());
+        let vb = os_str_to_bytes(v.as_os_str());
+        if kb.contains(&0) || vb.contains(&0) {
+            continue;
+        }
+        let mut entry = Vec::with_capacity(kb.len() + 1 + vb.len());
+        entry.extend_from_slice(&kb);
+        entry.push(b'=');
+        entry.extend_from_slice(&vb);
+        envp.push(entry);
+    }
+
+    Ok(ResolvedColdBoot {
+        elf_bytes,
+        argv,
+        envp,
+        execfn: argv0,
+    })
+}
+
+fn resolve_executable_in_image(
+    reader: &ImageReader,
+    prog: &str,
+    working_dir: &str,
+    env: &[String],
+) -> Result<(ImageInodeId, String), WardenError> {
+    if prog.is_empty() {
+        return Err(WardenError::ImageResolve(
+            "executable argv[0] must not be empty".into(),
+        ));
+    }
+
+    let cwd = if working_dir.is_empty() {
+        "/"
+    } else {
+        working_dir
+    };
+
+    if prog.starts_with('/') {
+        return resolve_regular_path(reader, prog);
+    }
+
+    if prog.contains('/') {
+        let joined = join_posix_path(cwd, prog);
+        return resolve_regular_path(reader, &joined);
+    }
+
+    // Bare binary name: search PATH from merged environment, then `/<prog>`.
+    let path_env = env
+        .iter()
+        .rev()
+        .find_map(|entry| entry.strip_prefix("PATH="))
+        .unwrap_or(DEFAULT_PATH);
+
+    for raw_dir in path_env.split(':') {
+        let dir = if raw_dir.is_empty() || raw_dir == "." {
+            cwd.to_owned()
+        } else if raw_dir.starts_with('/') {
+            raw_dir.to_owned()
+        } else {
+            join_posix_path(cwd, raw_dir)
+        };
+        let candidate = join_posix_path(&dir, prog);
+        match reader.resolve_path_follow(&candidate, true) {
+            Ok(Some(ino)) if reader.getattr(ino)?.kind == InodeKind::Regular => {
+                return Ok((ino, candidate));
+            }
+            Ok(_) | Err(ImageError::NotADirectory(_) | ImageError::SymlinkLoop) => continue,
+            Err(err) => return Err(err.into()),
+        }
+    }
+
+    let root_candidate = format!("/{prog}");
+    match reader.resolve_path_follow(&root_candidate, true) {
+        Ok(Some(ino)) if reader.getattr(ino)?.kind == InodeKind::Regular => {
+            return Ok((ino, root_candidate));
+        }
+        Ok(_) | Err(ImageError::NotADirectory(_) | ImageError::SymlinkLoop) => {}
+        Err(err) => return Err(err.into()),
+    }
+
+    Err(WardenError::ImageResolve(format!(
+        "executable `{prog}` not found in image (PATH={path_env})"
+    )))
+}
+
+fn resolve_regular_path(
+    reader: &ImageReader,
+    path: &str,
+) -> Result<(ImageInodeId, String), WardenError> {
+    let Some(ino) = reader.resolve_path_follow(path, true)? else {
+        return Err(WardenError::ImageResolve(format!(
+            "executable path `{path}` not found in image"
+        )));
+    };
+    let attr = reader.getattr(ino)?;
+    if attr.kind != InodeKind::Regular {
+        return Err(WardenError::ImageResolve(format!(
+            "executable path `{path}` in image is {:?}, expected Regular file",
+            attr.kind
+        )));
+    }
+    Ok((ino, path.to_owned()))
+}
+
+fn join_posix_path(base: &str, rel: &str) -> String {
+    let base_trimmed = base.trim_end_matches('/');
+    if base_trimmed.is_empty() {
+        format!("/{rel}")
+    } else if base_trimmed.starts_with('/') {
+        format!("{base_trimmed}/{rel}")
+    } else {
+        format!("/{base_trimmed}/{rel}")
+    }
+}
+
+/// Merge base image environment variables with overriding `ColdBootSpec` variables.
+fn merge_env(base: &[String], overrides: &[String]) -> Vec<String> {
+    let mut merged: Vec<String> = base.to_vec();
+    for entry in overrides {
+        if let Some((key, _)) = entry.split_once('=') {
+            let prefix = format!("{key}=");
+            merged.retain(|item| !item.starts_with(&prefix));
+        }
+        merged.push(entry.clone());
+    }
+    merged
+}
+
+#[cfg(unix)]
+fn os_str_to_bytes(s: &std::ffi::OsStr) -> Vec<u8> {
+    use std::os::unix::ffi::OsStrExt;
+    s.as_bytes().to_vec()
+}
+
+#[cfg(not(unix))]
+fn os_str_to_bytes(s: &std::ffi::OsStr) -> Vec<u8> {
+    s.to_string_lossy().into_owned().into_bytes()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use rvisor_blob::{ColdBootSpec, LocalDirStore};
+    use rvisor_image::{ImageConfig, IngestOptions, ingest_single_binary};
+
+    use super::*;
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let n = SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "rvisor-warden-img-{label}-{}-{n}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&dir).expect("create temp dir");
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn resolves_raw_elf_data_blob_spec() {
+        let tmp = TempDir::new("raw");
+        let store = LocalDirStore::open(&tmp.0).unwrap();
+
+        let elf_payload = b"\x7fELF-raw-payload";
+        let (elf_id, _) = store.put_data(elf_payload).unwrap();
+        let spec = ColdBootSpec {
+            image: elf_id,
+            argv: vec!["/bin/spinloop".into(), "--flag".into()],
+            env: vec!["A=1".into()],
+        };
+        let (spec_id, _) = store.put_cold_boot_spec(&spec).unwrap();
+
+        let resolved = resolve_cold_boot_from_store(&store, &spec_id).unwrap();
+        assert_eq!(resolved.elf_bytes, elf_payload);
+        assert_eq!(
+            resolved.argv,
+            vec![b"/bin/spinloop".to_vec(), b"--flag".to_vec()]
+        );
+        assert_eq!(resolved.envp, vec![b"A=1".to_vec()]);
+        assert_eq!(resolved.execfn, b"/bin/spinloop".to_vec());
+    }
+
+    #[test]
+    fn resolves_rvim_image_index_entrypoint_and_path_lookup() {
+        let tmp = TempDir::new("rvim");
+        let store = LocalDirStore::open(&tmp.0).unwrap();
+
+        let elf_payload = b"\x7fELF-rvim-payload";
+        let cfg = ImageConfig {
+            entrypoint: vec!["/usr/bin/app".into()],
+            cmd: vec!["--default".into()],
+            env: vec!["PATH=/usr/bin:/bin".into(), "FOO=from_image".into()],
+            working_dir: "/".into(),
+            user: "0:0".into(),
+        };
+        let ingested = ingest_single_binary(
+            &store,
+            "/usr/bin/app",
+            elf_payload,
+            cfg,
+            &IngestOptions::default(),
+        )
+        .unwrap();
+
+        // 1. Empty spec.argv uses image entrypoint + cmd and merges env overrides.
+        let spec_default = ColdBootSpec {
+            image: ingested.image_id,
+            argv: vec![],
+            env: vec!["FOO=from_spec".into(), "BAR=2".into()],
+        };
+        let (spec_default_id, _) = store.put_cold_boot_spec(&spec_default).unwrap();
+        let resolved_default = resolve_cold_boot_from_store(&store, &spec_default_id).unwrap();
+        assert_eq!(resolved_default.elf_bytes, elf_payload);
+        assert_eq!(
+            resolved_default.argv,
+            vec![b"/usr/bin/app".to_vec(), b"--default".to_vec()]
+        );
+        assert_eq!(
+            resolved_default.envp,
+            vec![
+                b"PATH=/usr/bin:/bin".to_vec(),
+                b"FOO=from_spec".to_vec(),
+                b"BAR=2".to_vec()
+            ]
+        );
+        assert_eq!(resolved_default.execfn, b"/usr/bin/app".to_vec());
+
+        // 2. Bare binary name in spec.argv resolves via PATH inside the image.
+        let spec_bare = ColdBootSpec {
+            image: ingested.image_id,
+            argv: vec!["app".into(), "arg1".into()],
+            env: vec![],
+        };
+        let (spec_bare_id, _) = store.put_cold_boot_spec(&spec_bare).unwrap();
+        let resolved_bare = resolve_cold_boot_from_store(&store, &spec_bare_id).unwrap();
+        assert_eq!(resolved_bare.elf_bytes, elf_payload);
+        assert_eq!(resolved_bare.argv, vec![b"app".to_vec(), b"arg1".to_vec()]);
+        assert_eq!(resolved_bare.execfn, b"/usr/bin/app".to_vec());
+
+        // 3. Nonexistent path inside image returns ImageResolve error.
+        let spec_missing = ColdBootSpec {
+            image: ingested.image_id,
+            argv: vec!["/bin/does-not-exist".into()],
+            env: vec![],
+        };
+        let (spec_missing_id, _) = store.put_cold_boot_spec(&spec_missing).unwrap();
+        let err = resolve_cold_boot_from_store(&store, &spec_missing_id).unwrap_err();
+        assert!(matches!(err, WardenError::ImageResolve(_)));
+
+        // 4. PATH scan skips non-directory entries (regular file in PATH), resolves
+        //    relative PATH entries against working_dir, and deduplicates duplicate keys.
+        let cfg_rel = ImageConfig {
+            entrypoint: vec![],
+            cmd: vec![],
+            env: vec![
+                "PATH=/usr/bin/app:/nonexistent".into(),
+                "PATH=/stale".into(),
+                "DUP=one".into(),
+                "DUP=two".into(),
+            ],
+            working_dir: "/usr".into(),
+            user: "0:0".into(),
+        };
+        let ingested_rel = ingest_single_binary(
+            &store,
+            "/usr/bin/app",
+            elf_payload,
+            cfg_rel,
+            &IngestOptions::default(),
+        )
+        .unwrap();
+        let spec_rel = ColdBootSpec {
+            image: ingested_rel.image_id,
+            argv: vec!["app".into()],
+            env: vec!["PATH=/usr/bin/app:bin".into(), "DUP=override".into()],
+        };
+        let (spec_rel_id, _) = store.put_cold_boot_spec(&spec_rel).unwrap();
+        let resolved_rel = resolve_cold_boot_from_store(&store, &spec_rel_id).unwrap();
+        assert_eq!(resolved_rel.execfn, b"/usr/bin/app".to_vec());
+        assert_eq!(
+            resolved_rel.envp,
+            vec![b"PATH=/usr/bin/app:bin".to_vec(), b"DUP=override".to_vec()]
+        );
+    }
+}
