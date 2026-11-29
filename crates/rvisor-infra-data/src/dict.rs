@@ -4,12 +4,32 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::RwLock;
 
+use rvisor_blob::BlobId;
+
 use crate::catalog::{BlobSpiller, StoredValue};
 use crate::error::DataError;
 use crate::proto::{
     BinWriter, Consistency, DictCasResp, DictDeltaEntry, DictKeysResp, DictTxWrite,
+    MAX_DATA_FRAME_LEN,
 };
 use crate::util::FastBuildHasher;
+
+/// Pre-spilled write item for atomic `DictTx` execution and WAL replay.
+#[derive(Clone, Debug)]
+pub enum PreparedDictTxWrite {
+    Put(Vec<u8>, StoredValue),
+    Delete(Vec<u8>),
+}
+
+/// Outcome of validating a `DictCas` precondition without mutating the dictionary.
+#[derive(Clone, Debug)]
+pub enum DictCasPreview {
+    Match,
+    Mismatch {
+        version: u64,
+        current: Option<Vec<u8>>,
+    },
+}
 
 #[derive(Clone, Debug)]
 struct DictEntry {
@@ -35,8 +55,11 @@ struct DictInner {
     live_len: u64,
     last_hlc_ms: u64,
     last_logical: u32,
+    /// Monotonic generation incremented on every local Regional mutation so concurrent writes
+    /// during cross-region `SyncDictDelta` RPCs are never cleared prematurely.
+    dirty_gen: u64,
     entries: HashMap<Vec<u8>, DictEntry, FastBuildHasher>,
-    dirty_keys: HashSet<Vec<u8>, FastBuildHasher>,
+    dirty_keys: HashMap<Vec<u8>, u64, FastBuildHasher>,
 }
 
 impl DictInner {
@@ -71,7 +94,9 @@ impl DictInner {
             },
         );
         if self.consistency == Consistency::Regional {
-            self.dirty_keys.insert(key);
+            self.dirty_gen += 1;
+            let write_gen = self.dirty_gen;
+            self.dirty_keys.insert(key, write_gen);
         }
     }
 
@@ -92,7 +117,9 @@ impl DictInner {
                     region_id: self.region_id,
                 },
             );
-            self.dirty_keys.insert(key.to_vec());
+            self.dirty_gen += 1;
+            let write_gen = self.dirty_gen;
+            self.dirty_keys.insert(key.to_vec(), write_gen);
         } else {
             self.entries.remove(key);
         }
@@ -128,33 +155,60 @@ impl DictObject {
                 live_len: 0,
                 last_hlc_ms: 0,
                 last_logical: 0,
+                dirty_gen: 0,
                 entries: HashMap::with_hasher(FastBuildHasher::new()),
-                dirty_keys: HashSet::with_hasher(FastBuildHasher::new()),
+                dirty_keys: HashMap::with_hasher(FastBuildHasher::new()),
             }),
         }
     }
 
+    /// Collect all live spilled [`BlobId`]s referenced by this dictionary (GC root enumeration).
+    pub fn collect_live_blobs(&self, out: &mut HashSet<BlobId>) {
+        let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        for entry in g.entries.values() {
+            if let Some(ref val) = entry.value
+                && let Some(id) = val.blob_id()
+            {
+                out.insert(id);
+            }
+        }
+    }
+
     /// Batched `DictGet` encoding directly into `out`.
+    /// Enforces `MAX_DATA_FRAME_LEN` BEFORE allocating snapshots or writing wire bytes so
+    /// repeated-key amplification requests cannot OOM the server.
     pub fn get_batch_into_writer(
         &self,
         keys: &[&[u8]],
         spiller: &BlobSpiller,
         out: &mut BinWriter,
     ) -> Result<(), DataError> {
+        let max_frame = MAX_DATA_FRAME_LEN as usize;
         let deferred: Option<Vec<Option<(u64, StoredValue)>>>;
         {
             let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
             let mut any_spilled = false;
+            let mut wire_bytes = 4usize; // count: u32
             for &k in keys {
-                if let Some(entry) = g.entries.get(k)
+                let entry_wire = if let Some(entry) = g.entries.get(k)
                     && let Some(ref val) = entry.value
-                    && val.is_spilled()
                 {
-                    any_spilled = true;
-                    break;
+                    if val.is_spilled() {
+                        any_spilled = true;
+                    }
+                    13usize.saturating_add(val.byte_len()) // present(1) + ver(8) + len(4) + bytes
+                } else {
+                    1usize // present(1)
+                };
+                wire_bytes = wire_bytes.saturating_add(entry_wire);
+                if wire_bytes > max_frame {
+                    return Err(DataError::InvalidFrame(format!(
+                        "DictGet response exceeds max frame size {MAX_DATA_FRAME_LEN}"
+                    )));
                 }
             }
             if !any_spilled {
+                out.reserve(wire_bytes);
                 out.write_u32(keys.len() as u32);
                 for &k in keys {
                     if let Some(entry) = g.entries.get(k)
@@ -186,13 +240,27 @@ impl DictObject {
         }
 
         if let Some(snap) = deferred {
+            let start_len = out.len();
             out.write_u32(snap.len() as u32);
             for item in snap {
                 match item {
                     Some((ver, val)) => {
+                        let next_wire = (out.len() - start_len)
+                            .saturating_add(13)
+                            .saturating_add(val.byte_len());
+                        if next_wire > max_frame {
+                            return Err(DataError::InvalidFrame(format!(
+                                "DictGet response exceeds max frame size {MAX_DATA_FRAME_LEN}"
+                            )));
+                        }
                         out.write_u8(1);
                         out.write_u64(ver);
                         spiller.write_resolved_bytes(&val, out)?;
+                        if out.len() - start_len > max_frame {
+                            return Err(DataError::InvalidFrame(format!(
+                                "DictGet response exceeds max frame size {MAX_DATA_FRAME_LEN}"
+                            )));
+                        }
                     }
                     None => out.write_u8(0),
                 }
@@ -233,7 +301,59 @@ impl DictObject {
         (deleted, ver)
     }
 
-    /// Atomic compare-and-swap on a single key.
+    /// Validate a `DictCas` precondition WITHOUT mutating the dictionary (caller holds
+    /// `durable_gate` so no concurrent durable writer can race before WAL commit).
+    pub fn preview_cas(
+        &self,
+        key: &[u8],
+        expected: Option<&[u8]>,
+        spiller: &BlobSpiller,
+    ) -> Result<DictCasPreview, DataError> {
+        let snap = {
+            let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
+            g.entries
+                .get(key)
+                .and_then(|e| e.value.as_ref().map(|v| (e.version, v.clone())))
+        };
+        let (cur_bytes, cur_ver) = match snap {
+            Some((ver, val)) => (Some(spiller.resolve_to_vec(&val)?), ver),
+            None => (None, 0),
+        };
+        let matches = match (cur_bytes.as_deref(), expected) {
+            (None, None) => true,
+            (Some(a), Some(b)) => a == b,
+            _ => false,
+        };
+        if matches {
+            Ok(DictCasPreview::Match)
+        } else {
+            Ok(DictCasPreview::Mismatch {
+                version: cur_ver,
+                current: cur_bytes,
+            })
+        }
+    }
+
+    /// Apply a previously validated & WAL-committed `DictCas` mutation.
+    pub fn apply_cas_swap(
+        &self,
+        key: Vec<u8>,
+        stored_new: Option<StoredValue>,
+        now_ms: u64,
+    ) -> u64 {
+        let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        let ver = g.bump_version();
+        let hlc = g.next_hlc(now_ms);
+        match stored_new {
+            Some(v) => g.put_internal(key, v, ver, hlc),
+            None => {
+                g.delete_internal(&key, ver, hlc);
+            }
+        }
+        ver
+    }
+
+    /// Atomic compare-and-swap on a single key (non-durable direct path).
     pub fn cas(
         &self,
         key: Vec<u8>,
@@ -242,12 +362,23 @@ impl DictObject {
         now_ms: u64,
         spiller: &BlobSpiller,
     ) -> Result<DictCasResp, DataError> {
-        // Pre-spill candidate value outside write lock if it exceeds threshold.
         let stored_new = match new_value {
             Some(ref bytes) => Some(spiller.store_slice(bytes)?),
             None => None,
         };
+        self.cas_with_stored(key, expected, stored_new, new_value, now_ms, spiller)
+    }
 
+    /// Atomic compare-and-swap using an already-spilled candidate [`StoredValue`].
+    pub fn cas_with_stored(
+        &self,
+        key: Vec<u8>,
+        expected: Option<&[u8]>,
+        stored_new: Option<StoredValue>,
+        new_value: Option<Vec<u8>>,
+        now_ms: u64,
+        spiller: &BlobSpiller,
+    ) -> Result<DictCasResp, DataError> {
         let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
         let (cur_bytes, cur_ver) = match g.entries.get(&key) {
             Some(entry) if entry.value.is_some() => {
@@ -286,35 +417,50 @@ impl DictObject {
         })
     }
 
-    /// Execute an atomic multi-key optimistic concurrency transaction (`DictTx`).
-    ///
-    /// Each `(key, expected_version)` requires the key to be absent when `expected_version == 0`,
-    /// or present with exact `version == expected_version` otherwise. Any mismatch aborts the
-    /// entire transaction with [`DataError::TxConflict`].
-    pub fn tx(
-        &self,
-        read_checks: &[(Vec<u8>, u64)],
-        writes: Vec<DictTxWrite>,
-        now_ms: u64,
-        spiller: &BlobSpiller,
-    ) -> Result<u64, DataError> {
-        // Pre-spill any large values outside the write lock.
-        enum PreparedWrite {
-            Put(Vec<u8>, StoredValue),
-            Delete(Vec<u8>),
+    /// Validate OCC `DictTx` read checks WITHOUT mutating the dictionary.
+    pub fn validate_tx(&self, read_checks: &[(Vec<u8>, u64)]) -> Result<(), DataError> {
+        let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        for (key, expected_ver) in read_checks {
+            let actual_ver = g
+                .entries
+                .get(key)
+                .filter(|e| e.value.is_some())
+                .map_or(0, |e| e.version);
+            if actual_ver != *expected_ver {
+                return Err(DataError::TxConflict(format!(
+                    "version conflict on key len {}: expected {expected_ver}, actual {actual_ver}",
+                    key.len()
+                )));
+            }
         }
-        let mut prepared = Vec::with_capacity(writes.len());
+        Ok(())
+    }
+
+    /// Apply a pre-spilled list of `DictTx` writes atomically under a single write lock and a
+    /// single version bump (used by both durable commit and deterministic WAL replay).
+    pub fn apply_prepared_tx(&self, writes: Vec<PreparedDictTxWrite>, now_ms: u64) -> u64 {
+        let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        let ver = g.bump_version();
+        let hlc = g.next_hlc(now_ms);
         for w in writes {
             match w {
-                DictTxWrite::Put { key, value } => {
-                    prepared.push(PreparedWrite::Put(key, spiller.store_owned(value)?));
-                }
-                DictTxWrite::Delete { key } => {
-                    prepared.push(PreparedWrite::Delete(key));
+                PreparedDictTxWrite::Put(k, v) => g.put_internal(k, v, ver, hlc),
+                PreparedDictTxWrite::Delete(k) => {
+                    g.delete_internal(&k, ver, hlc);
                 }
             }
         }
+        ver
+    }
 
+    /// Execute an atomic multi-key optimistic concurrency transaction (`DictTx`) using already
+    /// pre-spilled writes (non-durable direct path).
+    pub fn tx_prepared(
+        &self,
+        read_checks: &[(Vec<u8>, u64)],
+        prepared: Vec<PreparedDictTxWrite>,
+        now_ms: u64,
+    ) -> Result<u64, DataError> {
         let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
         for (key, expected_ver) in read_checks {
             let actual_ver = g
@@ -334,8 +480,8 @@ impl DictObject {
         let hlc = g.next_hlc(now_ms);
         for w in prepared {
             match w {
-                PreparedWrite::Put(k, v) => g.put_internal(k, v, ver, hlc),
-                PreparedWrite::Delete(k) => {
+                PreparedDictTxWrite::Put(k, v) => g.put_internal(k, v, ver, hlc),
+                PreparedDictTxWrite::Delete(k) => {
                     g.delete_internal(&k, ver, hlc);
                 }
             }
@@ -343,7 +489,34 @@ impl DictObject {
         Ok(ver)
     }
 
-    /// Paginated prefix scan over live keys sorted lexicographically.
+    /// Execute an atomic multi-key optimistic concurrency transaction (`DictTx`).
+    ///
+    /// Each `(key, expected_version)` requires the key to be absent when `expected_version == 0`,
+    /// or present with exact `version == expected_version` otherwise. Any mismatch aborts the
+    /// entire transaction with [`DataError::TxConflict`].
+    pub fn tx(
+        &self,
+        read_checks: &[(Vec<u8>, u64)],
+        writes: Vec<DictTxWrite>,
+        now_ms: u64,
+        spiller: &BlobSpiller,
+    ) -> Result<u64, DataError> {
+        let mut prepared = Vec::with_capacity(writes.len());
+        for w in writes {
+            match w {
+                DictTxWrite::Put { key, value } => {
+                    prepared.push(PreparedDictTxWrite::Put(key, spiller.store_owned(value)?));
+                }
+                DictTxWrite::Delete { key } => {
+                    prepared.push(PreparedDictTxWrite::Delete(key));
+                }
+            }
+        }
+        self.tx_prepared(read_checks, prepared, now_ms)
+    }
+
+    /// Paginated prefix scan over live keys sorted lexicographically, strictly bounded to
+    /// `MAX_DATA_FRAME_LEN` wire bytes (truncating the page with `done = false` & `next_cursor`).
     pub fn keys(&self, prefix: &[u8], cursor: u64, limit: u32) -> DictKeysResp {
         let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
         let mut matching: Vec<&[u8]> = g
@@ -358,10 +531,23 @@ impl DictObject {
             .unwrap_or(usize::MAX)
             .min(matching.len());
         let lim = if limit == 0 { 1024 } else { limit as usize };
-        let end = start.saturating_add(lim).min(matching.len());
-        let keys: Vec<Vec<u8>> = matching[start..end].iter().map(|s| s.to_vec()).collect();
-        let next_cursor = end as u64;
-        let done = end >= matching.len();
+        let max_end = start.saturating_add(lim).min(matching.len());
+
+        // DictKeys response header: next_cursor(8) + done(1) + total_len(8) + count(4) = 21 bytes.
+        let frame_budget = MAX_DATA_FRAME_LEN as usize;
+        let mut wire_bytes = 21usize;
+        let mut keys = Vec::new();
+        for &k in &matching[start..max_end] {
+            let key_wire = 4usize.saturating_add(k.len());
+            if wire_bytes.saturating_add(key_wire) > frame_budget {
+                break;
+            }
+            wire_bytes += key_wire;
+            keys.push(k.to_vec());
+        }
+        let actual_end = start + keys.len();
+        let next_cursor = actual_end as u64;
+        let done = actual_end >= matching.len();
         DictKeysResp {
             next_cursor,
             done,
@@ -379,6 +565,10 @@ impl DictObject {
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    pub fn version(&self) -> u64 {
+        self.inner.read().unwrap_or_else(|e| e.into_inner()).version
     }
 
     /// Clear all live keys (recording tombstones in `Regional` mode so deletes converge).
@@ -447,6 +637,49 @@ impl DictObject {
             .is_empty()
     }
 
+    /// Snapshot `(dirty_gen, dirty_deltas)` BEFORE cross-region RPCs so concurrent writes made
+    /// during the RPC retain `gen > snap_gen` when [`Self::clear_dirty_up_to`] is called.
+    pub fn export_dirty_deltas_with_gen(
+        &self,
+        spiller: &BlobSpiller,
+    ) -> Result<(u64, Vec<DictDeltaEntry>), DataError> {
+        let (snap_gen, snapshot): (u64, Vec<(Vec<u8>, DictEntry)>) = {
+            let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
+            let snap_gen = g.dirty_gen;
+            let snap = g
+                .dirty_keys
+                .keys()
+                .filter_map(|k| g.entries.get(k).cloned().map(|e| (k.clone(), e)))
+                .collect();
+            (snap_gen, snap)
+        };
+
+        let mut out = Vec::with_capacity(snapshot.len());
+        for (key, entry) in snapshot {
+            let (deleted, value) = match entry.value {
+                Some(ref val) => (false, spiller.resolve_to_vec(val)?),
+                None => (true, Vec::new()),
+            };
+            out.push(DictDeltaEntry {
+                key,
+                deleted,
+                hlc_ms: entry.hlc_ms,
+                logical: entry.logical,
+                region_id: entry.region_id,
+                value,
+            });
+        }
+        Ok((snap_gen, out))
+    }
+
+    /// Clear dirty markers ONLY for keys whose write generation `<= snap_gen` (without re-reading
+    /// any spilled blobs from disk).
+    pub fn clear_dirty_up_to(&self, snap_gen: u64) {
+        let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        g.dirty_keys
+            .retain(|_, &mut write_gen| write_gen > snap_gen);
+    }
+
     /// Export dirty (or all) CRDT LWW entries for cross-region `SyncDictDelta`.
     pub fn export_deltas(
         &self,
@@ -459,7 +692,7 @@ impl DictObject {
             let keys: Vec<Vec<u8>> = if all {
                 g.entries.keys().cloned().collect()
             } else {
-                g.dirty_keys.iter().cloned().collect()
+                g.dirty_keys.keys().cloned().collect()
             };
             if clear_dirty {
                 g.dirty_keys.clear();
@@ -485,6 +718,18 @@ impl DictObject {
             });
         }
         Ok(out)
+    }
+
+    /// Check whether any incoming delta would win LWW merge (read-only check for WAL ordering).
+    pub fn would_merge_any(&self, deltas: &[DictDeltaEntry]) -> bool {
+        let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        deltas.iter().any(|d| {
+            let incoming_ts = (d.hlc_ms, d.logical, d.region_id);
+            match g.entries.get(&d.key) {
+                None => true,
+                Some(existing) => incoming_ts > existing.lww_key(),
+            }
+        })
     }
 
     /// Merge remote LWW-Element-Map deltas. Strictly commutative, associative, and idempotent:

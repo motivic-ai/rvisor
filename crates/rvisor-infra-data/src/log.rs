@@ -25,7 +25,9 @@ pub const DATA_WAL_VERSION: u16 = 1;
 
 const WAL_FILE_HEADER_LEN: usize = 12;
 const WAL_RECORD_HEADER_LEN: usize = 25;
-const MAX_WAL_RECORD_PAYLOAD: usize = 32 * 1024 * 1024;
+/// Maximum WAL record payload length (leaves headroom for `ReplicateLogBatch` frame overhead
+/// so every WAL entry is guaranteed to fit inside a single `MAX_DATA_FRAME_LEN` replication frame).
+pub const MAX_WAL_RECORD_PAYLOAD: usize = (crate::proto::MAX_DATA_FRAME_LEN as usize) - 128;
 
 const REC_KIND_ENTRY: u8 = 1;
 const REC_KIND_TERM_ADVANCE: u8 = 2;
@@ -59,6 +61,21 @@ pub struct DataLogEntry {
 pub trait DataLog: Send + Sync {
     /// Append a single serialized state-machine command and return its 1-based index.
     fn append(&self, payload: &[u8]) -> Result<u64, DataError>;
+
+    /// Enqueue a single serialized state-machine command into the WAL without blocking on disk
+    /// sync yet, returning `(log_index, sync_token)` for [`Self::wait_synced`].
+    ///
+    /// Allows callers to coalesce concurrent durable writers onto a single group-commit `fdatasync`
+    /// while preserving strict WAL ordering.
+    fn append_enqueue(&self, payload: &[u8]) -> Result<(u64, u64), DataError> {
+        let idx = self.append(payload)?;
+        Ok((idx, 0))
+    }
+
+    /// Block until the `sync_token` returned by [`Self::append_enqueue`] is durably persisted.
+    fn wait_synced(&self, _sync_token: u64) -> Result<(), DataError> {
+        Ok(())
+    }
 
     /// Append a batch of commands atomically and return their assigned 1-based indices.
     fn append_batch(&self, payloads: &[Vec<u8>]) -> Result<Vec<u64>, DataError>;
@@ -141,13 +158,17 @@ struct WalState {
     compacted_up_to: u64,
     entries: BTreeMap<u64, DataLogEntry>,
     buffered_file: Option<File>,
+    buffered_poisoned: Option<String>,
 }
 
 struct GroupCommitQueue {
     pending_bytes: Vec<u8>,
-    pending_max_index: u64,
-    synced_index: u64,
-    last_error: Option<String>,
+    /// Monotonic sequence incremented on EVERY `enqueue()` (entries, term advances, markers).
+    next_sync_seq: u64,
+    /// Highest `sync_seq` durably written + `fdatasync`ed to disk.
+    synced_seq: u64,
+    /// Permanent poison error once `write_all` or `sync_data` fails; never cleared until reopen.
+    poisoned_error: Option<String>,
     stop: bool,
     pause_requested: bool,
     paused: bool,
@@ -160,13 +181,13 @@ struct GroupCommitHandle {
 }
 
 impl GroupCommitHandle {
-    fn spawn(mut file: File, initial_index: u64) -> Self {
+    fn spawn(mut file: File) -> Self {
         let shared = Arc::new((
             Mutex::new(GroupCommitQueue {
                 pending_bytes: Vec::with_capacity(64 * 1024),
-                pending_max_index: initial_index,
-                synced_index: initial_index,
-                last_error: None,
+                next_sync_seq: 0,
+                synced_seq: 0,
+                poisoned_error: None,
                 stop: false,
                 pause_requested: false,
                 paused: false,
@@ -181,23 +202,44 @@ impl GroupCommitHandle {
             .spawn(move || {
                 let mut local_buf = Vec::with_capacity(64 * 1024);
                 loop {
-                    let (target_idx, should_stop) = {
+                    let (batch_seq, should_stop) = {
                         let mut q = bg.0.lock().unwrap_or_else(|e| e.into_inner());
                         loop {
                             if let Some(new_file) = q.replacement_file.take() {
                                 file = new_file;
                             }
-                            if q.pause_requested && q.pending_bytes.is_empty() {
-                                q.paused = true;
-                                bg.2.notify_all();
+                            if q.poisoned_error.is_some() {
+                                // Permanently poisoned: never write or advance synced_seq again.
+                                if q.pause_requested && !q.paused {
+                                    q.paused = true;
+                                    bg.2.notify_all();
+                                }
+                                if q.stop {
+                                    break (None, true);
+                                }
+                                q = bg.1.wait(q).unwrap_or_else(|e| e.into_inner());
+                                continue;
+                            }
+                            if q.paused && q.pause_requested {
+                                // Stay paused until resume() installs the replacement file and
+                                // clears pause_requested; never drain pending_bytes while paused.
+                                if q.stop {
+                                    break (None, true);
+                                }
                                 q = bg.1.wait(q).unwrap_or_else(|e| e.into_inner());
                                 continue;
                             }
                             if !q.pending_bytes.is_empty() {
                                 local_buf.clear();
                                 std::mem::swap(&mut local_buf, &mut q.pending_bytes);
-                                let max_idx = q.pending_max_index;
-                                break (Some(max_idx), false);
+                                let seq = q.next_sync_seq;
+                                break (Some(seq), false);
+                            }
+                            if q.pause_requested {
+                                q.paused = true;
+                                bg.2.notify_all();
+                                q = bg.1.wait(q).unwrap_or_else(|e| e.into_inner());
+                                continue;
                             }
                             if q.stop {
                                 break (None, true);
@@ -210,18 +252,17 @@ impl GroupCommitHandle {
                         break;
                     }
 
-                    if let Some(max_idx) = target_idx {
+                    if let Some(seq) = batch_seq {
                         let res = file.write_all(&local_buf).and_then(|()| file.sync_data());
                         let mut q = bg.0.lock().unwrap_or_else(|e| e.into_inner());
                         match res {
                             Ok(()) => {
-                                if max_idx > q.synced_index {
-                                    q.synced_index = max_idx;
+                                if seq > q.synced_seq {
+                                    q.synced_seq = seq;
                                 }
-                                q.last_error = None;
                             }
                             Err(err) => {
-                                q.last_error = Some(err.to_string());
+                                q.poisoned_error = Some(err.to_string());
                             }
                         }
                         bg.2.notify_all();
@@ -236,43 +277,85 @@ impl GroupCommitHandle {
         }
     }
 
-    /// Enqueue `bytes` representing records up to `target_index` without waiting yet.
-    fn enqueue(&self, bytes: &[u8], target_index: u64) {
+    /// Enqueue `bytes` and return the monotonic `sync_seq` that `wait_synced` must wait for.
+    /// Rejects writes immediately if the committer is poisoned or stopped.
+    fn enqueue(&self, bytes: &[u8]) -> Result<u64, DataError> {
         let mut q = self.state.0.lock().unwrap_or_else(|e| e.into_inner());
-        q.pending_bytes.extend_from_slice(bytes);
-        if target_index > q.pending_max_index {
-            q.pending_max_index = target_index;
+        if let Some(ref err) = q.poisoned_error {
+            return Err(DataError::Io(format!(
+                "WAL group-commit committer poisoned after I/O failure: {err}"
+            )));
         }
+        if q.stop {
+            return Err(DataError::Draining(
+                "WAL group-commit committer stopped".into(),
+            ));
+        }
+        q.pending_bytes.extend_from_slice(bytes);
+        q.next_sync_seq += 1;
+        let seq = q.next_sync_seq;
         self.state.1.notify_one();
+        Ok(seq)
     }
 
-    /// Block until `synced_index >= target_index`.
-    fn wait_synced(&self, target_index: u64) -> Result<(), DataError> {
+    /// Return the latest enqueued `sync_seq` (for `flush()`).
+    fn current_sync_seq(&self) -> Result<u64, DataError> {
+        let q = self.state.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref err) = q.poisoned_error {
+            return Err(DataError::Io(format!(
+                "WAL group-commit committer poisoned after I/O failure: {err}"
+            )));
+        }
+        Ok(q.next_sync_seq)
+    }
+
+    /// Block until `synced_seq >= target_seq`.
+    /// Never returns `Ok(())` if stopped or poisoned before `target_seq` is synced!
+    fn wait_synced(&self, target_seq: u64) -> Result<(), DataError> {
         let mut q = self.state.0.lock().unwrap_or_else(|e| e.into_inner());
-        while q.synced_index < target_index && q.last_error.is_none() && !q.stop {
+        while q.synced_seq < target_seq && q.poisoned_error.is_none() && !q.stop {
             q = self.state.2.wait(q).unwrap_or_else(|e| e.into_inner());
         }
-        if let Some(ref err) = q.last_error {
+        if let Some(ref err) = q.poisoned_error {
             return Err(DataError::Io(format!(
                 "WAL group-commit fsync failed: {err}"
             )));
+        }
+        if q.synced_seq < target_seq {
+            return Err(DataError::Draining(
+                "WAL group-commit thread stopped before fsync completed".into(),
+            ));
         }
         Ok(())
     }
 
     /// Flush all queued bytes and pause the committer thread while compacting/swapping the file.
+    /// Caller MUST hold `LocalWalDataLog::inner` so no concurrent `enqueue` occurs while draining.
     fn pause_and_drain(&self) -> Result<(), DataError> {
         let mut q = self.state.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref err) = q.poisoned_error {
+            return Err(DataError::Io(format!("WAL committer poisoned: {err}")));
+        }
+        if q.stop {
+            return Err(DataError::Draining("WAL committer stopped".into()));
+        }
         q.pause_requested = true;
         self.state.1.notify_one();
-        while (!q.paused || !q.pending_bytes.is_empty()) && q.last_error.is_none() && !q.stop {
+        while (!q.paused || !q.pending_bytes.is_empty()) && q.poisoned_error.is_none() && !q.stop {
             q = self.state.2.wait(q).unwrap_or_else(|e| e.into_inner());
         }
-        if let Some(err) = q.last_error.clone() {
+        if let Some(err) = q.poisoned_error.clone() {
             q.pause_requested = false;
             q.paused = false;
             self.state.1.notify_one();
             return Err(DataError::Io(format!("WAL drain failed: {err}")));
+        }
+        if q.stop {
+            q.pause_requested = false;
+            q.paused = false;
+            return Err(DataError::Draining(
+                "WAL committer stopped during compaction drain".into(),
+            ));
         }
         Ok(())
     }
@@ -294,8 +377,10 @@ impl Drop for GroupCommitHandle {
         {
             let mut q = self.state.0.lock().unwrap_or_else(|e| e.into_inner());
             q.pause_requested = false;
+            q.paused = false;
             q.stop = true;
             self.state.1.notify_all();
+            self.state.2.notify_all();
         }
         if let Some(t) = self.thread.take() {
             let _ = t.join();
@@ -338,6 +423,7 @@ impl LocalWalDataLog {
                 compacted_up_to: 0,
                 entries: BTreeMap::new(),
                 buffered_file: None,
+                buffered_poisoned: None,
             }),
             group_commit: None,
         }
@@ -370,6 +456,7 @@ impl LocalWalDataLog {
         if file_len == 0 {
             file.write_all(&encode_wal_file_header())?;
             file.sync_data()?;
+            sync_parent_dir(&dir)?;
         } else {
             let mut hdr = [0u8; WAL_FILE_HEADER_LEN];
             if file_len < WAL_FILE_HEADER_LEN as u64 {
@@ -410,7 +497,10 @@ impl LocalWalDataLog {
                 let payload_len = u32::from_le_bytes(rec_hdr[17..21].try_into().unwrap()) as usize;
                 let expected_crc = u32::from_le_bytes(rec_hdr[21..25].try_into().unwrap());
 
-                if payload_len > MAX_WAL_RECORD_PAYLOAD {
+                // Guard against oversized/corrupt payload_len BEFORE allocating!
+                let remaining_bytes =
+                    file_len.saturating_sub(valid_offset + WAL_RECORD_HEADER_LEN as u64);
+                if payload_len > MAX_WAL_RECORD_PAYLOAD || (payload_len as u64) > remaining_bytes {
                     break;
                 }
                 let mut payload = vec![0u8; payload_len];
@@ -467,9 +557,7 @@ impl LocalWalDataLog {
         let (buffered_file, group_commit) = match mode {
             DurabilityMode::InMemory => (None, None),
             DurabilityMode::WalBuffered => (Some(file), None),
-            DurabilityMode::WalFdatasyncGroupCommit => {
-                (None, Some(GroupCommitHandle::spawn(file, last_index)))
-            }
+            DurabilityMode::WalFdatasyncGroupCommit => (None, Some(GroupCommitHandle::spawn(file))),
         };
 
         Ok(Self {
@@ -482,6 +570,7 @@ impl LocalWalDataLog {
                 compacted_up_to,
                 entries,
                 buffered_file,
+                buffered_poisoned: None,
             }),
             group_commit,
         })
@@ -521,46 +610,99 @@ fn read_exact_or_eof(file: &mut File, buf: &mut [u8]) -> Result<ReadOutcome, Dat
     Ok(ReadOutcome::Full)
 }
 
+fn sync_parent_dir(dir: &Path) -> Result<(), DataError> {
+    #[cfg(unix)]
+    {
+        let dir_file = File::open(dir)?;
+        dir_file.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+    }
+    Ok(())
+}
+
+fn write_buffered(state: &mut WalState, bytes: &[u8]) -> Result<(), DataError> {
+    if let Some(ref err) = state.buffered_poisoned {
+        return Err(DataError::Io(format!(
+            "WAL buffered writer poisoned: {err}"
+        )));
+    }
+    if let Some(ref mut f) = state.buffered_file
+        && let Err(e) = f.write_all(bytes)
+    {
+        let msg = e.to_string();
+        state.buffered_poisoned = Some(msg.clone());
+        return Err(DataError::Io(msg));
+    }
+    Ok(())
+}
+
 impl DataLog for LocalWalDataLog {
     fn append(&self, payload: &[u8]) -> Result<u64, DataError> {
-        let mut encoded = Vec::with_capacity(WAL_RECORD_HEADER_LEN + payload.len());
-        let target_index = {
-            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let next_idx = guard.last_index + 1;
-            let term = guard.term;
-            if self.mode != DurabilityMode::InMemory {
-                encode_record_into(&mut encoded, REC_KIND_ENTRY, next_idx, term.0, payload)?;
-            }
-            if let Some(ref mut f) = guard.buffered_file {
-                f.write_all(&encoded)?;
-            }
-            guard.last_index = next_idx;
-            guard.entries.insert(
-                next_idx,
-                DataLogEntry {
-                    index: next_idx,
-                    term,
-                    payload: payload.to_vec(),
-                },
-            );
-            if let Some(ref gc) = self.group_commit {
-                gc.enqueue(&encoded, next_idx);
-            }
-            next_idx
-        };
+        let (idx, sync_seq) = self.append_enqueue(payload)?;
+        self.wait_synced(sync_seq)?;
+        Ok(idx)
+    }
 
-        if let Some(ref gc) = self.group_commit {
-            gc.wait_synced(target_index)?;
+    fn append_enqueue(&self, payload: &[u8]) -> Result<(u64, u64), DataError> {
+        if payload.len() > MAX_WAL_RECORD_PAYLOAD {
+            return Err(DataError::InvalidArgument(format!(
+                "WAL record payload {} exceeds max {MAX_WAL_RECORD_PAYLOAD}",
+                payload.len()
+            )));
         }
-        Ok(target_index)
+        let mut encoded = Vec::with_capacity(if self.mode == DurabilityMode::InMemory {
+            0
+        } else {
+            WAL_RECORD_HEADER_LEN + payload.len()
+        });
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let next_idx = guard.last_index + 1;
+        let term = guard.term;
+        if self.mode != DurabilityMode::InMemory {
+            encode_record_into(&mut encoded, REC_KIND_ENTRY, next_idx, term.0, payload)?;
+        }
+        write_buffered(&mut guard, &encoded)?;
+        let sync_seq = if let Some(ref gc) = self.group_commit {
+            gc.enqueue(&encoded)?
+        } else {
+            0
+        };
+        guard.last_index = next_idx;
+        guard.entries.insert(
+            next_idx,
+            DataLogEntry {
+                index: next_idx,
+                term,
+                payload: payload.to_vec(),
+            },
+        );
+        Ok((next_idx, sync_seq))
+    }
+
+    fn wait_synced(&self, sync_token: u64) -> Result<(), DataError> {
+        if let Some(ref gc) = self.group_commit {
+            gc.wait_synced(sync_token)?;
+        }
+        Ok(())
     }
 
     fn append_batch(&self, payloads: &[Vec<u8>]) -> Result<Vec<u64>, DataError> {
         if payloads.is_empty() {
             return Ok(Vec::new());
         }
+        for p in payloads {
+            if p.len() > MAX_WAL_RECORD_PAYLOAD {
+                return Err(DataError::InvalidArgument(format!(
+                    "WAL record payload {} exceeds max {MAX_WAL_RECORD_PAYLOAD}",
+                    p.len()
+                )));
+            }
+        }
         let mut encoded = Vec::new();
-        let (indices, target_index) = {
+        let (indices, sync_seq) = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let term = guard.term;
             let mut indices = Vec::with_capacity(payloads.len());
@@ -582,9 +724,12 @@ impl DataLog for LocalWalDataLog {
                     indices.push(next_idx);
                 }
             }
-            if let Some(ref mut f) = guard.buffered_file {
-                f.write_all(&encoded)?;
-            }
+            write_buffered(&mut guard, &encoded)?;
+            let sync_seq = if let Some(ref gc) = self.group_commit {
+                gc.enqueue(&encoded)?
+            } else {
+                0
+            };
             guard.last_index = next_idx;
             for (&idx, p) in indices.iter().zip(payloads.iter()) {
                 guard.entries.insert(
@@ -596,14 +741,11 @@ impl DataLog for LocalWalDataLog {
                     },
                 );
             }
-            if let Some(ref gc) = self.group_commit {
-                gc.enqueue(&encoded, next_idx);
-            }
-            (indices, next_idx)
+            (indices, sync_seq)
         };
 
         if let Some(ref gc) = self.group_commit {
-            gc.wait_synced(target_index)?;
+            gc.wait_synced(sync_seq)?;
         }
         Ok(indices)
     }
@@ -614,40 +756,68 @@ impl DataLog for LocalWalDataLog {
         term: LeaderTerm,
         payload: &[u8],
     ) -> Result<u64, DataError> {
+        if payload.len() > MAX_WAL_RECORD_PAYLOAD {
+            return Err(DataError::InvalidArgument(format!(
+                "WAL record payload {} exceeds max {MAX_WAL_RECORD_PAYLOAD}",
+                payload.len()
+            )));
+        }
         let mut encoded = Vec::new();
-        let wait_idx = {
+        let (result_idx, sync_seq) = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if term.0 > guard.term.0 {
-                guard.term = term;
-            }
             if index <= guard.last_index {
-                return Ok(guard.last_index);
-            }
-            if self.mode != DurabilityMode::InMemory {
-                encode_record_into(&mut encoded, REC_KIND_ENTRY, index, term.0, payload)?;
-            }
-            if let Some(ref mut f) = guard.buffered_file {
-                f.write_all(&encoded)?;
-            }
-            guard.last_index = index;
-            guard.entries.insert(
-                index,
-                DataLogEntry {
+                if term.0 > guard.term.0 {
+                    let cur_idx = guard.last_index;
+                    if self.mode != DurabilityMode::InMemory {
+                        encode_record_into(
+                            &mut encoded,
+                            REC_KIND_TERM_ADVANCE,
+                            cur_idx,
+                            term.0,
+                            &[],
+                        )?;
+                    }
+                    write_buffered(&mut guard, &encoded)?;
+                    let sync_seq = if let Some(ref gc) = self.group_commit {
+                        gc.enqueue(&encoded)?
+                    } else {
+                        0
+                    };
+                    guard.term = term;
+                    (cur_idx, sync_seq)
+                } else {
+                    return Ok(guard.last_index);
+                }
+            } else {
+                if self.mode != DurabilityMode::InMemory {
+                    encode_record_into(&mut encoded, REC_KIND_ENTRY, index, term.0, payload)?;
+                }
+                write_buffered(&mut guard, &encoded)?;
+                let sync_seq = if let Some(ref gc) = self.group_commit {
+                    gc.enqueue(&encoded)?
+                } else {
+                    0
+                };
+                if term.0 > guard.term.0 {
+                    guard.term = term;
+                }
+                guard.last_index = index;
+                guard.entries.insert(
                     index,
-                    term,
-                    payload: payload.to_vec(),
-                },
-            );
-            if let Some(ref gc) = self.group_commit {
-                gc.enqueue(&encoded, index);
+                    DataLogEntry {
+                        index,
+                        term,
+                        payload: payload.to_vec(),
+                    },
+                );
+                (index, sync_seq)
             }
-            index
         };
 
         if let Some(ref gc) = self.group_commit {
-            gc.wait_synced(wait_idx)?;
+            gc.wait_synced(sync_seq)?;
         }
-        Ok(wait_idx)
+        Ok(result_idx)
     }
 
     fn replay_from(&self, from_index: u64) -> Result<Vec<DataLogEntry>, DataError> {
@@ -665,27 +835,27 @@ impl DataLog for LocalWalDataLog {
 
     fn advance_leader_term(&self, term: LeaderTerm) -> Result<LeaderTerm, DataError> {
         let mut encoded = Vec::new();
-        let wait_idx = {
+        let sync_seq = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if term.0 <= guard.term.0 {
                 return Ok(guard.term);
             }
-            guard.term = term;
             let idx = guard.last_index;
             if self.mode != DurabilityMode::InMemory {
                 encode_record_into(&mut encoded, REC_KIND_TERM_ADVANCE, idx, term.0, &[])?;
             }
-            if let Some(ref mut f) = guard.buffered_file {
-                f.write_all(&encoded)?;
-            }
-            if let Some(ref gc) = self.group_commit {
-                gc.enqueue(&encoded, idx);
-            }
-            idx
+            write_buffered(&mut guard, &encoded)?;
+            let sync_seq = if let Some(ref gc) = self.group_commit {
+                gc.enqueue(&encoded)?
+            } else {
+                0
+            };
+            guard.term = term;
+            sync_seq
         };
 
         if let Some(ref gc) = self.group_commit {
-            gc.wait_synced(wait_idx)?;
+            gc.wait_synced(sync_seq)?;
         }
         Ok(term)
     }
@@ -700,57 +870,74 @@ impl DataLog for LocalWalDataLog {
     fn compact_up_to(&self, up_to_index: u64) -> Result<(), DataError> {
         static COMPACT_SEQ: AtomicU64 = AtomicU64::new(0);
 
+        // Hold `self.inner` across the ENTIRE pause_and_drain -> temp write/sync -> rename ->
+        // parent-dir sync -> gc.resume(new_file) transition so NO concurrent `append()` can ever
+        // enqueue onto or write to the old unlinked WAL file!
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref err) = guard.buffered_poisoned {
+            return Err(DataError::Io(format!(
+                "WAL buffered writer poisoned: {err}"
+            )));
+        }
+
+        let effective = up_to_index.min(guard.last_index);
+        if effective <= guard.compacted_up_to {
+            return Ok(());
+        }
+
         if let Some(ref gc) = self.group_commit {
             gc.pause_and_drain()?;
         }
 
-        let res = (|| -> Result<Option<File>, DataError> {
-            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let effective = up_to_index.min(guard.last_index);
-            if effective <= guard.compacted_up_to {
-                return Ok(None);
-            }
-            guard.compacted_up_to = effective;
-            guard.entries.retain(|&idx, _| idx > effective);
-
+        let swap_res = (|| -> Result<Option<File>, DataError> {
             let (Some(dir), Some(wal_path)) = (&self.state_dir, &self.wal_path) else {
                 return Ok(None);
             };
 
             let seq = COMPACT_SEQ.fetch_add(1, Ordering::Relaxed);
             let tmp_path = dir.join(format!(".data.wal.compact.{}.{seq}", std::process::id()));
-            {
-                let mut tmp = OpenOptions::new()
-                    .create(true)
-                    .write(true)
-                    .truncate(true)
-                    .open(&tmp_path)?;
-                tmp.write_all(&encode_wal_file_header())?;
-                let mut marker_buf = Vec::new();
-                encode_record_into(
-                    &mut marker_buf,
-                    REC_KIND_COMPACT_MARKER,
-                    guard.last_index,
-                    guard.term.0,
-                    &guard.compacted_up_to.to_le_bytes(),
-                )?;
-                tmp.write_all(&marker_buf)?;
-
-                let mut rec_buf = Vec::new();
-                for entry in guard.entries.values() {
-                    rec_buf.clear();
+            let write_res = (|| -> Result<(), DataError> {
+                {
+                    let mut tmp = OpenOptions::new()
+                        .create(true)
+                        .write(true)
+                        .truncate(true)
+                        .open(&tmp_path)?;
+                    tmp.write_all(&encode_wal_file_header())?;
+                    let mut marker_buf = Vec::new();
                     encode_record_into(
-                        &mut rec_buf,
-                        REC_KIND_ENTRY,
-                        entry.index,
-                        entry.term.0,
-                        &entry.payload,
+                        &mut marker_buf,
+                        REC_KIND_COMPACT_MARKER,
+                        guard.last_index,
+                        guard.term.0,
+                        &effective.to_le_bytes(),
                     )?;
-                    tmp.write_all(&rec_buf)?;
+                    tmp.write_all(&marker_buf)?;
+
+                    let mut rec_buf = Vec::new();
+                    for entry in guard.entries.range((effective + 1)..).map(|(_, e)| e) {
+                        rec_buf.clear();
+                        encode_record_into(
+                            &mut rec_buf,
+                            REC_KIND_ENTRY,
+                            entry.index,
+                            entry.term.0,
+                            &entry.payload,
+                        )?;
+                        tmp.write_all(&rec_buf)?;
+                    }
+                    tmp.sync_all()?;
                 }
-                tmp.sync_all()?;
+                fs::rename(&tmp_path, wal_path)?;
+                sync_parent_dir(dir)?;
+                Ok(())
+            })();
+
+            if let Err(err) = write_res {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(err);
             }
-            fs::rename(&tmp_path, wal_path)?;
+
             let mut reopened = OpenOptions::new().read(true).write(true).open(wal_path)?;
             reopened.seek(SeekFrom::End(0))?;
             if self.mode == DurabilityMode::WalBuffered {
@@ -761,8 +948,10 @@ impl DataLog for LocalWalDataLog {
             }
         })();
 
-        match res {
+        match swap_res {
             Ok(new_file) => {
+                guard.compacted_up_to = effective;
+                guard.entries.retain(|&idx, _| idx > effective);
                 if let Some(ref gc) = self.group_commit {
                     gc.resume(new_file);
                 }
@@ -778,17 +967,98 @@ impl DataLog for LocalWalDataLog {
     }
 
     fn flush(&self) -> Result<(), DataError> {
-        let last = {
+        let sync_seq = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(ref err) = guard.buffered_poisoned {
+                return Err(DataError::Io(format!(
+                    "WAL buffered writer poisoned: {err}"
+                )));
+            }
             if let Some(ref mut f) = guard.buffered_file {
                 f.flush()?;
                 f.sync_data()?;
             }
-            guard.last_index
+            if let Some(ref gc) = self.group_commit {
+                gc.current_sync_seq()?
+            } else {
+                0
+            }
         };
         if let Some(ref gc) = self.group_commit {
-            gc.wait_synced(last)?;
+            gc.wait_synced(sync_seq)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fresh_dir(tag: &str) -> PathBuf {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("rvisor-wal-unit-{tag}-{}-{id}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create unit dir");
+        dir
+    }
+
+    #[test]
+    fn group_commit_io_error_permanently_poisons_committer() {
+        let dir = fresh_dir("poison");
+        let path = dir.join("readonly.wal");
+        fs::write(&path, b"RVDW\x01\x00\x00\x00\x00\x00\x00\x00").expect("seed wal");
+        // Open read-only so write_all fails with EBADF in the committer thread!
+        let ro_file = OpenOptions::new().read(true).open(&path).expect("open ro");
+        let gc = GroupCommitHandle::spawn(ro_file);
+
+        let seq1 = gc.enqueue(b"record-1").expect("first enqueue succeeds");
+        let err1 = gc.wait_synced(seq1).unwrap_err();
+        assert!(
+            matches!(err1, DataError::Io(_)),
+            "expected Io error on failed write, got {err1:?}"
+        );
+
+        // Subsequent enqueue MUST be rejected immediately (never silently advance past failure!).
+        let err2 = gc.enqueue(b"record-2").unwrap_err();
+        assert!(
+            matches!(err2, DataError::Io(_)),
+            "expected permanent poison Io error, got {err2:?}"
+        );
+
+        drop(gc);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn group_commit_wait_synced_returns_draining_on_stop_before_target() {
+        let dir = fresh_dir("stop");
+        let path = dir.join("wal.bin");
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)
+            .expect("open wal");
+        let gc = GroupCommitHandle::spawn(file);
+
+        // Manually mark stop without syncing seq 99 -> wait_synced MUST return Err(Draining)!
+        {
+            let mut q = gc.state.0.lock().unwrap();
+            q.stop = true;
+            gc.state.1.notify_all();
+            gc.state.2.notify_all();
+        }
+        let err = gc.wait_synced(99).unwrap_err();
+        assert!(
+            matches!(err, DataError::Draining(_)),
+            "expected Draining error when stopped before sync, got {err:?}"
+        );
+
+        drop(gc);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

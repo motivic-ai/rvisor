@@ -21,6 +21,25 @@ use crate::util::{Clock, FastBuildHasher};
 pub const DEFAULT_LOCK_TTL_MS: u64 = 30_000;
 const MAX_HISTORY_ENTRIES: usize = 4096;
 
+/// Planned lock grant validated without mutating active grants (for WAL-before-mutate).
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct LockAcquirePlan {
+    pub mode: LockMode,
+    pub fencing_token: u64,
+    pub expires_at_ms: u64,
+    pub reentrant_depth: u32,
+    is_reentrant_bump: bool,
+}
+
+/// Planned lock lease renewal validated without mutating active grants (for WAL-before-mutate).
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct LockRenewPlan {
+    pub fencing_token: u64,
+    pub expires_at_ms: u64,
+    mode: LockMode,
+    depth: u32,
+}
+
 #[derive(Clone, Debug)]
 struct ActiveGrant {
     holder_id: String,
@@ -166,10 +185,11 @@ impl LockEngineState {
                 if let Some(existing) = self.grants.first_mut() {
                     if existing.holder_id == holder_id {
                         existing.depth = existing.depth.saturating_add(1);
-                        existing.expires_at_ms = expires_at_ms;
+                        // Never shrink an outer reentrant lease with a shorter inner TTL!
+                        existing.expires_at_ms = existing.expires_at_ms.max(expires_at_ms);
                         return Ok(LockAcquireResp {
                             fencing_token: existing.token.0,
-                            expires_at_ms,
+                            expires_at_ms: existing.expires_at_ms,
                             reentrant_depth: existing.depth,
                         });
                     }
@@ -254,6 +274,114 @@ impl LockEngineState {
                     fencing_token: tok.0,
                     expires_at_ms,
                     reentrant_depth: 1,
+                })
+            }
+        }
+    }
+
+    /// Check if `holder_id` could acquire `mode` right now (after `reap_expired`).
+    fn can_acquire_now(&self, holder_id: &str, mode: LockMode) -> bool {
+        match mode {
+            LockMode::Reentrant => {
+                self.grants.is_empty()
+                    || self
+                        .grants
+                        .first()
+                        .is_some_and(|gr| gr.holder_id == holder_id)
+            }
+            LockMode::Exclusive => self.grants.is_empty(),
+            LockMode::Shared => {
+                !self.grants.iter().any(|gr| gr.mode != LockMode::Shared)
+                    && self.exclusive_waiters == 0
+            }
+        }
+    }
+
+    /// Compute the exact grant plan WITHOUT mutating `self.grants` or `self.next_token`.
+    fn plan_acquire(
+        &mut self,
+        holder_id: &str,
+        mode: LockMode,
+        ttl_ms: u64,
+        now_ms: u64,
+    ) -> Result<LockAcquirePlan, DataError> {
+        self.reap_expired(now_ms);
+        let eff_ttl = if ttl_ms == 0 {
+            self.default_ttl_ms
+        } else {
+            ttl_ms
+        };
+        let expires_at_ms = now_ms.saturating_add(eff_ttl);
+
+        match mode {
+            LockMode::Reentrant => {
+                if let Some(existing) = self.grants.first() {
+                    if existing.holder_id == holder_id {
+                        return Ok(LockAcquirePlan {
+                            mode: LockMode::Reentrant,
+                            fencing_token: existing.token.0,
+                            expires_at_ms: existing.expires_at_ms.max(expires_at_ms),
+                            reentrant_depth: existing.depth.saturating_add(1),
+                            is_reentrant_bump: true,
+                        });
+                    }
+                    return Err(DataError::LockContended {
+                        current_token: existing.token.0,
+                        expires_at_ms: existing.expires_at_ms,
+                        msg: format!("RLock held by '{}'", existing.holder_id),
+                    });
+                }
+                Ok(LockAcquirePlan {
+                    mode: LockMode::Reentrant,
+                    fencing_token: self.next_token,
+                    expires_at_ms,
+                    reentrant_depth: 1,
+                    is_reentrant_bump: false,
+                })
+            }
+            LockMode::Exclusive => {
+                if let Some(existing) = self.grants.first() {
+                    return Err(DataError::LockContended {
+                        current_token: existing.token.0,
+                        expires_at_ms: existing.expires_at_ms,
+                        msg: format!("lock held by '{}'", existing.holder_id),
+                    });
+                }
+                Ok(LockAcquirePlan {
+                    mode: LockMode::Exclusive,
+                    fencing_token: self.next_token,
+                    expires_at_ms,
+                    reentrant_depth: 1,
+                    is_reentrant_bump: false,
+                })
+            }
+            LockMode::Shared => {
+                if let Some(excl) = self.grants.iter().find(|g| g.mode != LockMode::Shared) {
+                    return Err(DataError::LockContended {
+                        current_token: excl.token.0,
+                        expires_at_ms: excl.expires_at_ms,
+                        msg: format!("RWLock exclusively held by '{}'", excl.holder_id),
+                    });
+                }
+                if self.exclusive_waiters > 0 {
+                    let (tok, exp) = self
+                        .grants
+                        .first()
+                        .map_or((self.next_token.saturating_sub(1), now_ms), |g| {
+                            (g.token.0, g.expires_at_ms)
+                        });
+                    return Err(DataError::LockContended {
+                        current_token: tok,
+                        expires_at_ms: exp,
+                        msg: "RWLock has a pending exclusive writer".into(),
+                    });
+                }
+                Ok(LockAcquirePlan {
+                    mode: LockMode::Shared,
+                    fencing_token: self.next_token,
+                    expires_at_ms,
+                    reentrant_depth: 1,
+                    is_reentrant_bump: false,
                 })
             }
         }
@@ -420,6 +548,15 @@ impl LockObject {
                 .wait_timeout(g, wait_dur)
                 .unwrap_or_else(|e| e.into_inner());
             g = next_g;
+            // Check closed, shutdown, and cancel BEFORE attempting try_acquire after wakeup!
+            if g.closed || shutdown.load(Ordering::Relaxed) {
+                break Err(DataError::Draining(
+                    "lock closed during acquire wait".into(),
+                ));
+            }
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                break Err(DataError::Cancelled("lock acquire cancelled".into()));
+            }
             let now_ms = clock.now_ms();
             if let Ok(resp) = g.try_acquire(holder_id, resolved_mode, ttl_ms, now_ms, false) {
                 break Ok(resp);
@@ -434,6 +571,272 @@ impl LockObject {
             }
         }
         result
+    }
+
+    /// Validate and plan a lock acquisition WITHOUT mutating grants or `next_token`
+    /// (caller holds per-object `durable_gate`, commits WAL first, then calls
+    /// [`Self::commit_acquire`]).
+    #[allow(clippy::too_many_arguments)]
+    pub fn preview_acquire(
+        &self,
+        holder_id: &str,
+        mode: LockMode,
+        ttl_ms: u64,
+        now_ms: u64,
+        shutdown: &AtomicBool,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<LockAcquirePlan, DataError> {
+        if holder_id.is_empty() {
+            return Err(DataError::InvalidArgument(
+                "holder_id cannot be empty".into(),
+            ));
+        }
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if g.closed || shutdown.load(Ordering::Relaxed) {
+            return Err(DataError::Draining("lock closed".into()));
+        }
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err(DataError::Cancelled("lock acquire cancelled".into()));
+        }
+        let resolved_mode = g.validate_mode(mode)?;
+        g.plan_acquire(holder_id, resolved_mode, ttl_ms, now_ms)
+    }
+
+    /// Wait until the lock becomes potentially acquirable (or closed/shutdown/cancelled/timeout)
+    /// WITHOUT mutating active grants (caller does NOT hold `durable_gate` while waiting).
+    #[allow(clippy::too_many_arguments)]
+    pub fn wait_until_retryable(
+        &self,
+        holder_id: &str,
+        mode: LockMode,
+        deadline: Instant,
+        clamped_wait: u32,
+        clock: &dyn Clock,
+        shutdown: &AtomicBool,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<(), DataError> {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let resolved_mode = g.validate_mode(mode)?;
+        let is_excl = resolved_mode == LockMode::Exclusive;
+        g.waiters += 1;
+        if is_excl {
+            g.exclusive_waiters += 1;
+        }
+
+        let result = loop {
+            if g.closed || shutdown.load(Ordering::Relaxed) {
+                break Err(DataError::Draining(
+                    "lock closed during acquire wait".into(),
+                ));
+            }
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                break Err(DataError::Cancelled("lock acquire cancelled".into()));
+            }
+            let now_ms = clock.now_ms();
+            g.reap_expired(now_ms);
+            if g.can_acquire_now(holder_id, resolved_mode) {
+                break Ok(());
+            }
+            let now_inst = Instant::now();
+            if now_inst >= deadline {
+                break Err(DataError::Timeout(format!(
+                    "timed out waiting {clamped_wait}ms to acquire lock for '{holder_id}'"
+                )));
+            }
+            let mut wait_dur = deadline.saturating_duration_since(now_inst);
+            if let Some(soonest) = g.soonest_expiry_ms() {
+                let until_exp = Duration::from_millis(soonest.saturating_sub(now_ms).max(1));
+                if until_exp < wait_dur {
+                    wait_dur = until_exp;
+                }
+            }
+            let (next_g, _) = self
+                .cv
+                .wait_timeout(g, wait_dur)
+                .unwrap_or_else(|e| e.into_inner());
+            g = next_g;
+            // Check closed, shutdown, and cancel IMMEDIATELY after wakeup before returning retryable!
+            if g.closed || shutdown.load(Ordering::Relaxed) {
+                break Err(DataError::Draining(
+                    "lock closed during acquire wait".into(),
+                ));
+            }
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                break Err(DataError::Cancelled("lock acquire cancelled".into()));
+            }
+        };
+
+        g.waiters -= 1;
+        if is_excl {
+            g.exclusive_waiters -= 1;
+            if g.exclusive_waiters == 0 && g.waiters > 0 {
+                self.cv.notify_all();
+            }
+        }
+        result
+    }
+
+    /// Apply a WAL-committed [`LockAcquirePlan`] to in-memory state.
+    pub fn commit_acquire(&self, holder_id: &str, plan: LockAcquirePlan) -> LockAcquireResp {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if plan.fencing_token >= g.next_token {
+            g.next_token = plan.fencing_token + 1;
+        }
+        if plan.is_reentrant_bump
+            && let Some(existing) = g
+                .grants
+                .iter_mut()
+                .find(|gr| gr.holder_id == holder_id && gr.token.0 == plan.fencing_token)
+        {
+            existing.depth = plan.reentrant_depth;
+            existing.expires_at_ms = existing.expires_at_ms.max(plan.expires_at_ms);
+            return LockAcquireResp {
+                fencing_token: existing.token.0,
+                expires_at_ms: existing.expires_at_ms,
+                reentrant_depth: existing.depth,
+            };
+        }
+        // Remove any grant superseded by this newly committed grant (e.g., expired during fsync).
+        if plan.mode != LockMode::Shared {
+            let superseded = std::mem::take(&mut g.grants);
+            for old in superseded {
+                g.record_expired(old.token.0, old.holder_id, old.expires_at_ms);
+            }
+        } else {
+            let mut i = 0;
+            while i < g.grants.len() {
+                if g.grants[i].mode != LockMode::Shared {
+                    let old = g.grants.swap_remove(i);
+                    g.record_expired(old.token.0, old.holder_id, old.expires_at_ms);
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        g.grants.push(ActiveGrant {
+            holder_id: holder_id.to_owned(),
+            token: FencingToken(plan.fencing_token),
+            mode: plan.mode,
+            depth: plan.reentrant_depth,
+            expires_at_ms: plan.expires_at_ms,
+            recall_pending: false,
+        });
+        LockAcquireResp {
+            fencing_token: plan.fencing_token,
+            expires_at_ms: plan.expires_at_ms,
+            reentrant_depth: plan.reentrant_depth,
+        }
+    }
+
+    /// Validate a lock release WITHOUT removing or decrementing the grant (for WAL-before-mutate).
+    pub fn preview_release(
+        &self,
+        holder_id: &str,
+        fencing_token: u64,
+        now_ms: u64,
+    ) -> Result<u32, DataError> {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let reaped = g.reap_expired(now_ms);
+        if reaped > 0 && g.waiters > 0 {
+            self.cv.notify_all();
+        }
+        if let Some(gr) = g
+            .grants
+            .iter()
+            .find(|gr| gr.holder_id == holder_id && gr.token.0 == fencing_token)
+        {
+            return Ok(gr.depth.saturating_sub(1));
+        }
+        Err(g.diagnose_invalid_holder(holder_id, fencing_token))
+    }
+
+    /// Apply a WAL-committed lock release and wake waiting threads.
+    pub fn commit_release(&self, holder_id: &str, fencing_token: u64, remaining_depth: u32) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = g
+            .grants
+            .iter()
+            .position(|gr| gr.holder_id == holder_id && gr.token.0 == fencing_token)
+        {
+            if remaining_depth > 0 {
+                g.grants[pos].depth = remaining_depth;
+                return;
+            }
+            g.grants.swap_remove(pos);
+            g.record_released(fencing_token);
+            if g.waiters > 0 {
+                self.cv.notify_all();
+            }
+            return;
+        }
+        if remaining_depth == 0 {
+            g.expired_grants.remove(&fencing_token);
+            g.record_released(fencing_token);
+            if g.waiters > 0 {
+                self.cv.notify_all();
+            }
+        }
+    }
+
+    /// Validate and plan a lease renewal WITHOUT mutating `expires_at_ms` (for WAL-before-mutate).
+    pub fn preview_renew(
+        &self,
+        holder_id: &str,
+        fencing_token: u64,
+        ttl_ms: u64,
+        now_ms: u64,
+    ) -> Result<LockRenewPlan, DataError> {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let reaped = g.reap_expired(now_ms);
+        if reaped > 0 && g.waiters > 0 {
+            self.cv.notify_all();
+        }
+        let eff_ttl = if ttl_ms == 0 {
+            g.default_ttl_ms
+        } else {
+            ttl_ms
+        };
+        if let Some(gr) = g
+            .grants
+            .iter()
+            .find(|gr| gr.holder_id == holder_id && gr.token.0 == fencing_token)
+        {
+            return Ok(LockRenewPlan {
+                fencing_token: gr.token.0,
+                expires_at_ms: now_ms.saturating_add(eff_ttl),
+                mode: gr.mode,
+                depth: gr.depth,
+            });
+        }
+        Err(g.diagnose_invalid_holder(holder_id, fencing_token))
+    }
+
+    /// Apply a WAL-committed lease renewal.
+    pub fn commit_renew(&self, holder_id: &str, plan: LockRenewPlan) -> LockRenewResp {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(gr) = g
+            .grants
+            .iter_mut()
+            .find(|gr| gr.holder_id == holder_id && gr.token.0 == plan.fencing_token)
+        {
+            gr.expires_at_ms = plan.expires_at_ms;
+        } else {
+            // If background reaper expired this grant while `durable_gate` was held during WAL
+            // fsync, restore it so memory strictly matches the committed renewal in the WAL.
+            g.expired_grants.remove(&plan.fencing_token);
+            g.grants.push(ActiveGrant {
+                holder_id: holder_id.to_owned(),
+                token: FencingToken(plan.fencing_token),
+                mode: plan.mode,
+                depth: plan.depth,
+                expires_at_ms: plan.expires_at_ms,
+                recall_pending: false,
+            });
+        }
+        LockRenewResp {
+            fencing_token: plan.fencing_token,
+            expires_at_ms: plan.expires_at_ms,
+        }
     }
 
     /// Release (or decrement reentrant depth on `RLock`) a held lock grant.
@@ -568,6 +971,17 @@ impl LockObject {
             let superseded = std::mem::take(&mut g.grants);
             for old in superseded {
                 g.record_expired(old.token.0, old.holder_id, old.expires_at_ms);
+            }
+        } else {
+            // Evict any superseded non-Shared grants when replaying Shared on an RWLock!
+            let mut i = 0;
+            while i < g.grants.len() {
+                if g.grants[i].mode != LockMode::Shared {
+                    let old = g.grants.swap_remove(i);
+                    g.record_expired(old.token.0, old.holder_id, old.expires_at_ms);
+                } else {
+                    i += 1;
+                }
             }
         }
         g.grants.push(ActiveGrant {

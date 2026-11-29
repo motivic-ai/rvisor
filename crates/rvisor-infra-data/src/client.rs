@@ -587,6 +587,28 @@ impl DataClient {
         visibility_timeout_ms: u64,
         auto_ack: bool,
     ) -> Result<Vec<QueueDelivery>, DataError> {
+        self.queue_get_with_durability(
+            object_id,
+            consumer_id,
+            max_items,
+            wait_ms,
+            visibility_timeout_ms,
+            auto_ack,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn queue_get_with_durability(
+        &mut self,
+        object_id: u64,
+        consumer_id: &str,
+        max_items: u32,
+        wait_ms: u32,
+        visibility_timeout_ms: u64,
+        auto_ack: bool,
+        durable: bool,
+    ) -> Result<Vec<QueueDelivery>, DataError> {
         self.req_buf.clear();
         self.req_buf.write_u64(object_id);
         self.req_buf.write_str(consumer_id);
@@ -594,7 +616,8 @@ impl DataClient {
         self.req_buf.write_u32(wait_ms);
         self.req_buf.write_u64(visibility_timeout_ms);
         self.req_buf.write_u8(u8::from(auto_ack));
-        self.call_unary(Opcode::QueueGet, 0)?;
+        let flags = if durable { FLAG_DURABLE } else { 0 };
+        self.call_unary(Opcode::QueueGet, flags)?;
         let mut r = BinReader::new(&self.resp_buf);
         let count = r.read_checked_count(24)?;
         let mut out = Vec::with_capacity(count);

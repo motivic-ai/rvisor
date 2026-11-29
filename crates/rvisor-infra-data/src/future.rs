@@ -1,16 +1,25 @@
 //! Durable write-once `Future` primitive with separate `read_token` (`handle`) and `write_token`
 //! (`control`) capabilities, blocking `await`, and at-least-once fanout notifications.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
+
+use rvisor_blob::BlobId;
 
 use crate::catalog::{BlobSpiller, StoredValue};
 use crate::error::DataError;
 use crate::proto::{FutureAwaitResp, FutureSubscribeResp};
 use crate::ring::MAX_LONG_POLL_WAIT_MS;
 use crate::util::FastBuildHasher;
+
+/// Result of validating a `FutureSubscribe` registration without mutating state.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum FutureSubscribePlan {
+    Existing { delivery_id: u64, acked: bool },
+    New { delivery_id: u64 },
+}
 
 #[derive(Clone, Debug)]
 struct Resolution {
@@ -85,6 +94,53 @@ impl FutureObject {
     pub fn wake_waiters(&self) {
         let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if g.waiters > 0 {
+            self.cv.notify_all();
+        }
+    }
+
+    /// Collect any live spilled [`BlobId`] held by this future's resolved payload (GC root).
+    pub fn collect_live_blobs(&self, out: &mut HashSet<BlobId>) {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref res) = g.resolution
+            && let Some(id) = res.payload.blob_id()
+        {
+            out.insert(id);
+        }
+    }
+
+    /// Validate `write_token` and unresolved status WITHOUT mutating state or waking waiters
+    /// (caller commits WAL first, then calls [`Self::commit_resolve`]).
+    pub fn validate_resolve(&self, write_token: u128) -> Result<(), DataError> {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if write_token != g.write_token {
+            return Err(DataError::Unauthorized(
+                "invalid write_token for FutureResolve".into(),
+            ));
+        }
+        if g.resolution.is_some() {
+            return Err(DataError::FutureAlreadyResolved(
+                "future has already been resolved".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Apply a WAL-committed resolution and wake all blocked `await` / `subscribe` waiters.
+    pub fn commit_resolve(
+        &self,
+        resolved_at_ms: u64,
+        is_error: bool,
+        error_code: u32,
+        payload: StoredValue,
+    ) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if g.resolution.is_none() {
+            g.resolution = Some(Resolution {
+                resolved_at_ms,
+                is_error,
+                error_code,
+                payload,
+            });
             self.cv.notify_all();
         }
     }
@@ -203,6 +259,40 @@ impl FutureObject {
                 payload: Vec::new(),
             }),
         }
+    }
+
+    /// Plan a subscriber registration WITHOUT mutating state (caller commits WAL first when
+    /// `FutureSubscribePlan::New` is returned, then calls [`Self::commit_subscriber`]).
+    pub fn plan_subscriber(
+        &self,
+        read_token: u128,
+        subscriber_id: &str,
+    ) -> Result<FutureSubscribePlan, DataError> {
+        if subscriber_id.is_empty() {
+            return Err(DataError::InvalidArgument(
+                "subscriber_id cannot be empty".into(),
+            ));
+        }
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if read_token != g.read_token {
+            return Err(DataError::Unauthorized(
+                "invalid read_token for FutureSubscribe".into(),
+            ));
+        }
+        if let Some(sub) = g.subscribers.get(subscriber_id) {
+            return Ok(FutureSubscribePlan::Existing {
+                delivery_id: sub.delivery_id,
+                acked: sub.acked,
+            });
+        }
+        Ok(FutureSubscribePlan::New {
+            delivery_id: g.next_delivery_id,
+        })
+    }
+
+    /// Commit a WAL-persisted subscriber registration.
+    pub fn commit_subscriber(&self, subscriber_id: String, delivery_id: u64) {
+        self.replay_subscriber(subscriber_id, delivery_id);
     }
 
     /// Register `subscriber_id` for at-least-once delivery (requires `read_token`).
@@ -327,6 +417,15 @@ impl FutureObject {
                 payload: Vec::new(),
             }),
         }
+    }
+
+    /// Check whether `delivery_id` is currently unacknowledged WITHOUT mutating state.
+    pub fn can_ack_notification(&self, delivery_id: u64) -> bool {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(sub_id) = g.delivery_to_sub.get(&delivery_id) else {
+            return false;
+        };
+        g.subscribers.get(sub_id).is_some_and(|s| !s.acked)
     }
 
     /// Acknowledge a delivered notification so it will no longer be redelivered.

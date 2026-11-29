@@ -22,6 +22,11 @@ pub const FRAME_HEADER_LEN: usize = 24;
 /// Maximum permitted wire frame payload length (16 MiB), enforced before payload allocation.
 pub const MAX_DATA_FRAME_LEN: u32 = 16 * 1024 * 1024;
 
+/// Maximum permitted single-item payload length accepted by `RingAppend`, `QueuePut`, etc.
+/// Leaves enough headroom for response framing headers so every accepted item is guaranteed to
+/// fit inside a single `MAX_DATA_FRAME_LEN` response frame.
+pub const MAX_SINGLE_ITEM_PAYLOAD_LEN: usize = (MAX_DATA_FRAME_LEN as usize) - 64;
+
 /// Header flag: `0` = request, `1` = response.
 pub const FLAG_RESPONSE: u16 = 0x0001;
 /// Header flag: `1` = wait for WAL/quorum before ack.

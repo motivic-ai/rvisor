@@ -1,10 +1,12 @@
 //! Bounded append log (`Ring`) primitive with monotonic sequence numbers, per-reader cursors,
 //! lag detection, long-poll wakeup, and zero-copy batch ingestion.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
+
+use rvisor_blob::BlobId;
 
 use crate::catalog::{BlobSpiller, StoredValue};
 use crate::error::DataError;
@@ -102,6 +104,16 @@ impl RingObject {
         }
     }
 
+    /// Collect all live spilled [`BlobId`]s retained by this ring (GC root enumeration).
+    pub fn collect_live_blobs(&self, out: &mut HashSet<BlobId>) {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        for entry in &g.entries {
+            if let Some(id) = entry.payload.blob_id() {
+                out.insert(id);
+            }
+        }
+    }
+
     /// Append a batch of payloads under a single mutex acquisition, evicting oldest entries when
     /// over `capacity` or `max_bytes`.
     pub fn append_batch(&self, items: Vec<StoredValue>) -> RingAppendResp {
@@ -164,7 +176,7 @@ impl RingObject {
         } else {
             max_items as usize
         };
-        let frame_budget = (MAX_DATA_FRAME_LEN as usize).saturating_sub(64);
+        let frame_budget = MAX_DATA_FRAME_LEN as usize;
         let byte_budget = if max_bytes == 0 {
             DEFAULT_RING_FETCH_MAX_BYTES.min(frame_budget)
         } else {
@@ -178,9 +190,10 @@ impl RingObject {
         };
 
         // Fast path writes inline/shared slices straight into `out` under the lock with zero
-        // intermediate allocations; spilled blobs are resolved outside the lock so disk I/O never
-        // stalls concurrent producers.
+        // intermediate allocations; spilled blobs are resolved outside the lock BEFORE advancing
+        // the reader cursor so a blob read error never loses messages.
         struct DeferredSpilled {
+            start_seq: u64,
             next_seq: u64,
             tail_seq: u64,
             items: Vec<(u64, StoredValue)>,
@@ -302,11 +315,10 @@ impl RingObject {
             };
             let tail_seq = g.tail_seq;
 
-            if !reader_id.is_empty() {
-                g.cursors.insert(reader_id.to_owned(), next_seq);
-            }
-
             if !any_spilled {
+                if !reader_id.is_empty() {
+                    g.cursors.insert(reader_id.to_owned(), next_seq);
+                }
                 out.reserve(wire_bytes);
                 out.write_u64(next_seq);
                 out.write_u64(tail_seq);
@@ -321,12 +333,15 @@ impl RingObject {
                 return Ok(());
             }
 
+            // Do NOT advance `g.cursors` yet! Resolve all spilled blobs first so a blob read
+            // failure leaves the reader cursor untouched.
             let mut items = Vec::with_capacity(take_count);
             for i in 0..take_count {
                 let entry = &g.entries[start_idx + i];
                 items.push((entry.seq, entry.payload.clone()));
             }
             deferred_spilled = Some(DeferredSpilled {
+                start_seq,
                 next_seq,
                 tail_seq,
                 items,
@@ -334,12 +349,32 @@ impl RingObject {
         }
 
         if let Some(d) = deferred_spilled {
+            let mut resolved = Vec::with_capacity(d.items.len());
+            let mut actual_wire = 20usize;
+            for (seq, val) in d.items {
+                let bytes = spiller.resolve_to_vec(&val)?;
+                actual_wire = actual_wire.saturating_add(12).saturating_add(bytes.len());
+                if actual_wire > frame_budget {
+                    return Err(DataError::InvalidFrame(format!(
+                        "ring fetch resolved response exceeds max frame size {MAX_DATA_FRAME_LEN}"
+                    )));
+                }
+                resolved.push((seq, bytes));
+            }
+            if !reader_id.is_empty() {
+                let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                let cur = g.cursors.get(reader_id).copied();
+                if from_seq != u64::MAX || cur.is_none() || cur == Some(d.start_seq) {
+                    g.cursors.insert(reader_id.to_owned(), d.next_seq);
+                }
+            }
+            out.reserve(actual_wire);
             out.write_u64(d.next_seq);
             out.write_u64(d.tail_seq);
-            out.write_u32(d.items.len() as u32);
-            for (seq, val) in d.items {
+            out.write_u32(resolved.len() as u32);
+            for (seq, bytes) in resolved {
                 out.write_u64(seq);
-                spiller.write_resolved_bytes(&val, out)?;
+                out.write_bytes(&bytes);
             }
         }
         Ok(())

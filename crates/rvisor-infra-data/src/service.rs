@@ -2,32 +2,33 @@
 //! `rvisor-blob` spilling, group-commit WAL replay, regional quorum replication, and cross-region
 //! CRDT sync / global home-region forwarding.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::time::{Duration, Instant};
 
-use rvisor_blob::{BlobStore, MemoryStore};
+use rvisor_blob::{BlobId, BlobStore, MemoryStore};
 use rvisor_protocol::LeaderTerm;
 
 use crate::catalog::{
     BlobSpiller, DEFAULT_BLOB_SPILL_THRESHOLD, DEFAULT_EPHEMERAL_TTL_MS, ObjectMeta, SessionTable,
     StoredValue,
 };
-use crate::counter::CounterObject;
-use crate::dict::DictObject;
+use crate::counter::{CounterCasPreview, CounterObject};
+use crate::dict::{DictCasPreview, DictObject, PreparedDictTxWrite};
 use crate::error::DataError;
-use crate::future::FutureObject;
+use crate::future::{FutureObject, FutureSubscribePlan};
 use crate::lock::LockObject;
 use crate::log::{DataLog, LocalWalDataLog};
 use crate::proto::{
     BinReader, BinWriter, Consistency, CounterDeltaSlot, CreateOrOpenReq, CreateOrOpenResp,
-    DATA_PROTO_VERSION, DictDeltaEntry, DictTxWrite, FLAG_DURABLE, FLAG_STALE_OK, LockMode,
-    MAX_DATA_FRAME_LEN, OBJ_FLAG_SINGLE_READER, ObjectKind, Opcode, negotiate_data_version,
+    DATA_PROTO_VERSION, DictDeltaEntry, FLAG_DURABLE, FLAG_STALE_OK, LockMode, MAX_DATA_FRAME_LEN,
+    MAX_SINGLE_ITEM_PAYLOAD_LEN, OBJ_FLAG_SINGLE_READER, ObjectKind, Opcode,
+    negotiate_data_version,
 };
 use crate::queue::QueueObject;
 use crate::replication::{QuorumReplicator, RemoteRegionPool};
-use crate::ring::RingObject;
+use crate::ring::{MAX_LONG_POLL_WAIT_MS, RingObject};
 use crate::util::{
     Clock, FastBuildHasher, SystemClock, generate_capability_token, generate_server_id,
 };
@@ -88,14 +89,118 @@ enum PrimitiveBody {
     Future(FutureObject),
 }
 
+#[derive(Copy, Clone, Eq, PartialEq)]
+enum ApplySlotStatus {
+    Waiting,
+    Ready,
+    Failed,
+}
+
+struct PendingApplySlot {
+    wal_idx: u64,
+    status: ApplySlotStatus,
+    apply: Option<Box<dyn FnOnce() + Send>>,
+}
+
+/// Per-object ordered post-fsync apply queue enabling local WAL group-commit coalescing across
+/// concurrent threads on the SAME object while strictly guaranteeing:
+/// 1. In-memory state is NEVER mutated before `fdatasync` succeeds, AND
+/// 2. Concurrent durable mutations apply to memory in EXACT WAL-index order!
+struct DurableApplyQueue {
+    slots: Mutex<VecDeque<PendingApplySlot>>,
+    cv: Condvar,
+}
+
+impl DurableApplyQueue {
+    fn new() -> Self {
+        Self {
+            slots: Mutex::new(VecDeque::new()),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn enqueue(&self, wal_idx: u64, apply: Box<dyn FnOnce() + Send>) {
+        let mut q = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        q.push_back(PendingApplySlot {
+            wal_idx,
+            status: ApplySlotStatus::Waiting,
+            apply: Some(apply),
+        });
+    }
+
+    fn finish_and_drain(&self, wal_idx: u64, committed: bool) {
+        let mut q = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(slot) = q.iter_mut().find(|s| s.wal_idx == wal_idx) {
+            slot.status = if committed {
+                ApplySlotStatus::Ready
+            } else {
+                ApplySlotStatus::Failed
+            };
+            if !committed {
+                slot.apply = None;
+            }
+        }
+        loop {
+            while let Some(front) = q.front() {
+                if front.status == ApplySlotStatus::Waiting {
+                    break;
+                }
+                let mut item = q.pop_front().unwrap();
+                if item.status == ApplySlotStatus::Ready
+                    && let Some(apply_fn) = item.apply.take()
+                {
+                    apply_fn();
+                }
+            }
+            self.cv.notify_all();
+            if !q.iter().any(|s| s.wal_idx == wal_idx) {
+                return;
+            }
+            q = self.cv.wait(q).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    fn wait_empty(&self) {
+        let mut q = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        while !q.is_empty() {
+            q = self.cv.wait(q).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
 struct ObjectEntry {
     meta: ObjectMeta,
     create_params: CreateOrOpenReq,
-    logged_in_wal: AtomicBool,
+    /// Fast-path Acquire load ONLY flipped to `true` AFTER `WAL_CMD_CREATE_OBJECT` has committed.
+    logged_in_wal_fast: AtomicBool,
+    /// Serializes `WAL_CMD_CREATE_OBJECT` logging so no concurrent thread can race ahead of it.
+    wal_create_mu: Mutex<bool>,
+    /// Per-object durable write gate serializing durable WAL append + in-memory mutation order.
+    /// Untouched on non-durable hot paths (`durable == false`).
+    durable_gate: Mutex<()>,
+    /// Ordered post-fsync apply queue for local WAL group-commit coalescing.
+    pending_applies: DurableApplyQueue,
     body: PrimitiveBody,
 }
 
 impl ObjectEntry {
+    fn new(
+        meta: ObjectMeta,
+        create_params: CreateOrOpenReq,
+        logged: bool,
+        body: PrimitiveBody,
+    ) -> Self {
+        Self {
+            meta,
+            create_params,
+            logged_in_wal_fast: AtomicBool::new(logged),
+            wal_create_mu: Mutex::new(logged),
+            durable_gate: Mutex::new(()),
+            pending_applies: DurableApplyQueue::new(),
+            body,
+        }
+    }
+
     fn close_and_wake(&self) {
         match &self.body {
             PrimitiveBody::Ring(r) => r.close_and_wake(),
@@ -113,6 +218,16 @@ impl ObjectEntry {
             PrimitiveBody::Lock(l) => l.wake_waiters(),
             PrimitiveBody::Future(f) => f.wake_waiters(),
             PrimitiveBody::Dict(_) | PrimitiveBody::Counter(_) => {}
+        }
+    }
+
+    fn collect_live_blobs(&self, out: &mut HashSet<BlobId>) {
+        match &self.body {
+            PrimitiveBody::Ring(r) => r.collect_live_blobs(out),
+            PrimitiveBody::Queue(q) => q.collect_live_blobs(out),
+            PrimitiveBody::Dict(d) => d.collect_live_blobs(out),
+            PrimitiveBody::Future(f) => f.collect_live_blobs(out),
+            PrimitiveBody::Counter(_) | PrimitiveBody::Lock(_) => {}
         }
     }
 
@@ -142,8 +257,10 @@ pub struct DataService {
     remote_regions: RemoteRegionPool,
     /// Follower-side applied log index for `ReplicateLogBatch`.
     applied_index: Mutex<u64>,
-    /// Active in-flight cancellable streams: `stream_id -> cancel flag`.
-    inflight_streams: Mutex<HashMap<u64, Arc<AtomicBool>, FastBuildHasher>>,
+    /// Active in-flight cancellable streams scoped by `(conn_id, stream_id)`.
+    inflight_streams: Mutex<HashMap<(u64, u64), Arc<AtomicBool>, FastBuildHasher>>,
+    /// Fast-path hint indicating whether any object with `durable_default == true` exists.
+    any_durable_default: AtomicBool,
     shutdown: AtomicBool,
 }
 
@@ -178,6 +295,7 @@ impl DataService {
             remote_regions,
             applied_index: Mutex::new(0),
             inflight_streams: Mutex::new(HashMap::with_hasher(FastBuildHasher::new())),
+            any_durable_default: AtomicBool::new(false),
             shutdown: AtomicBool::new(false),
         };
 
@@ -224,6 +342,87 @@ impl DataService {
         !self.remote_regions.is_empty()
     }
 
+    /// Return all currently live spilled [`BlobId`] roots referenced across all objects in this
+    /// service (GC seam for `rvisor-blob` mark-and-sweep).
+    pub fn live_blob_roots(&self) -> Vec<BlobId> {
+        let entries: Vec<Arc<ObjectEntry>> = {
+            let cat = self.catalog.read().unwrap_or_else(|e| e.into_inner());
+            cat.by_id.values().cloned().collect()
+        };
+        let mut roots = HashSet::new();
+        for entry in entries {
+            entry.collect_live_blobs(&mut roots);
+        }
+        roots.into_iter().collect()
+    }
+
+    /// Returns `true` if dispatching `(opcode, flags, req_payload)` may block or perform slow
+    /// disk/network I/O (so the server MUST flush any buffered pipelined responses beforehand).
+    pub fn may_block_or_slow_op(&self, opcode: Opcode, flags: u16, req_payload: &[u8]) -> bool {
+        if (flags & FLAG_DURABLE) != 0 {
+            return true;
+        }
+        match opcode {
+            Opcode::RingFetch
+            | Opcode::QueueGet
+            | Opcode::LockAcquire
+            | Opcode::LockRelease
+            | Opcode::LockRenew
+            | Opcode::LockCheck
+            | Opcode::FutureResolve
+            | Opcode::FutureAwait
+            | Opcode::FutureSubscribe
+            | Opcode::FutureAckNotification
+            | Opcode::CreateOrOpenObject
+            | Opcode::DeleteObject
+            | Opcode::SyncDictDelta
+            | Opcode::SyncCounterDelta
+            | Opcode::ReplicateLogBatch => return true,
+            _ => {}
+        }
+        // Check Global remote-region forwarding or durable-default object writes ONLY when those
+        // features are active on this service (zero lock overhead on non-durable single-region hot
+        // paths!).
+        let has_remotes = self.has_remote_regions();
+        let has_durable_default = self.any_durable_default.load(Ordering::Relaxed);
+        if !has_remotes && !has_durable_default {
+            return false;
+        }
+        if req_payload.len() < 8 {
+            return false;
+        }
+        let object_id = u64::from_le_bytes(req_payload[0..8].try_into().unwrap());
+        let cat = self.catalog.read().unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = cat.by_id.get(&object_id) else {
+            return false;
+        };
+        if has_remotes && entry.is_remote_global(&self.cfg.region_name) {
+            let stale_ok = (flags & FLAG_STALE_OK) != 0;
+            let is_cacheable_read = matches!(
+                opcode,
+                Opcode::DictGet | Opcode::DictKeys | Opcode::DictLen | Opcode::CounterGet
+            );
+            if !(stale_ok && is_cacheable_read) {
+                return true;
+            }
+        }
+        entry.meta.durable_default
+            && matches!(
+                opcode,
+                Opcode::RingAppend
+                    | Opcode::QueuePut
+                    | Opcode::QueueAck
+                    | Opcode::DictPut
+                    | Opcode::DictDelete
+                    | Opcode::DictCas
+                    | Opcode::DictTx
+                    | Opcode::DictClear
+                    | Opcode::CounterAdd
+                    | Opcode::CounterSet
+                    | Opcode::CounterCas
+            )
+    }
+
     /// Signal graceful shutdown and wake all blocked long-poll waiters.
     pub fn signal_shutdown(&self) {
         self.shutdown.store(true, Ordering::SeqCst);
@@ -241,6 +440,25 @@ impl DataService {
 
     pub fn is_shutdown(&self) -> bool {
         self.shutdown.load(Ordering::Relaxed)
+    }
+
+    /// Persist `WAL_CMD_DELETE_OBJECT` if `entry` has been logged to the WAL (prevents reaped or
+    /// deleted durable objects from resurrecting after crash/restart).
+    fn persist_delete_if_logged(&self, entry: &ObjectEntry) -> Result<(), DataError> {
+        if entry.is_remote_global(&self.cfg.region_name) {
+            return Ok(());
+        }
+        let logged = *entry
+            .wal_create_mu
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if logged {
+            let mut w = BinWriter::with_capacity(16);
+            w.write_u8(WAL_CMD_DELETE_OBJECT);
+            w.write_u64(entry.meta.object_id);
+            self.commit_wal_bytes(w.as_slice())?;
+        }
+        Ok(())
     }
 
     /// Periodic maintenance tick: expire sessions + ephemeral objects, queue visibility timeouts,
@@ -269,6 +487,7 @@ impl DataService {
             }
             for e in removed {
                 e.close_and_wake();
+                let _ = self.persist_delete_if_logged(&e);
             }
         }
 
@@ -309,12 +528,13 @@ impl DataService {
             }
             for e in removed {
                 e.close_and_wake();
+                let _ = self.persist_delete_if_logged(&e);
             }
         }
     }
 
     /// Push dirty regional CRDT deltas (`Dict` LWW-Element-Map and `Counter` PN-Counter) to all
-    /// configured remote regional leaders.
+    /// configured remote regional leaders without losing concurrent local updates!
     pub fn sync_cross_region_once(&self) -> usize {
         if self.remote_regions.is_empty() {
             return 0;
@@ -337,7 +557,7 @@ impl DataService {
         for entry in snapshot {
             match &entry.body {
                 PrimitiveBody::Dict(dict) if dict.has_dirty_deltas() => {
-                    if let Ok(deltas) = dict.export_deltas(false, false, &self.spiller)
+                    if let Ok((snap_gen, deltas)) = dict.export_dirty_deltas_with_gen(&self.spiller)
                         && !deltas.is_empty()
                     {
                         let mut all_ok = true;
@@ -359,12 +579,12 @@ impl DataService {
                             }
                         }
                         if all_ok {
-                            let _ = dict.export_deltas(false, true, &self.spiller);
+                            dict.clear_dirty_up_to(snap_gen);
                         }
                     }
                 }
                 PrimitiveBody::Counter(counter) if counter.is_dirty() => {
-                    let slots = counter.export_delta(false);
+                    let (snap_gen, slots) = counter.export_delta_with_gen();
                     if !slots.is_empty() {
                         let mut all_ok = true;
                         for region in &peers {
@@ -385,7 +605,7 @@ impl DataService {
                             }
                         }
                         if all_ok {
-                            let _ = counter.export_delta(true);
+                            counter.clear_dirty_up_to(snap_gen);
                         }
                     }
                 }
@@ -407,25 +627,89 @@ impl DataService {
         Ok(idx)
     }
 
-    fn ensure_object_logged(&self, entry: &ObjectEntry) -> Result<(), DataError> {
-        if !entry.logged_in_wal.swap(true, Ordering::AcqRel) {
-            let (read_token, write_token) = match &entry.body {
-                PrimitiveBody::Future(f) => f.tokens(),
-                _ => (0, 0),
-            };
-            let mut w = BinWriter::with_capacity(128);
-            encode_wal_create_object(
-                &mut w,
-                entry.meta.object_id,
-                &entry.create_params,
-                read_token,
-                write_token,
+    /// Execute an unconditional durable mutation with strict WAL-before-mutate AND strict
+    /// WAL-index apply order, coalescing `fdatasync` across concurrent threads on the same object
+    /// when running single-node local WAL group commit (`self.replicator.is_none()`).
+    fn commit_ordered_durable<R: Send + 'static>(
+        &self,
+        entry: &ObjectEntry,
+        wal_payload: &[u8],
+        apply_fn: impl FnOnce() -> R + Send + 'static,
+    ) -> Result<R, DataError> {
+        if self.replicator.is_some() {
+            let _gate = entry.durable_gate.lock().unwrap_or_else(|e| e.into_inner());
+            entry.pending_applies.wait_empty();
+            self.ensure_object_logged(entry)?;
+            self.commit_wal_bytes(wal_payload)?;
+            return Ok(apply_fn());
+        }
+
+        // Local WAL group-commit coalescing path:
+        // Hold `durable_gate` ONLY while enqueueing to WAL + `pending_applies` (~microseconds),
+        // release `durable_gate` BEFORE waiting on `fdatasync`, then drain `pending_applies` in
+        // exact `wal_idx` order AFTER `fdatasync` succeeds!
+        let result_cell: Arc<Mutex<Option<R>>> = Arc::new(Mutex::new(None));
+        let cell_writer = Arc::clone(&result_cell);
+        let (wal_idx, sync_tok) = {
+            let _gate = entry.durable_gate.lock().unwrap_or_else(|e| e.into_inner());
+            self.ensure_object_logged(entry)?;
+            let (idx, tok) = self.log.append_enqueue(wal_payload)?;
+            entry.pending_applies.enqueue(
+                idx,
+                Box::new(move || {
+                    let res = apply_fn();
+                    *cell_writer.lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
+                }),
             );
-            if let Err(err) = self.commit_wal_bytes(w.as_slice()) {
-                entry.logged_in_wal.store(false, Ordering::Release);
-                return Err(err);
+            (idx, tok)
+        };
+
+        match self.log.wait_synced(sync_tok) {
+            Ok(()) => {
+                entry.pending_applies.finish_and_drain(wal_idx, true);
+                let out = result_cell
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take()
+                    .expect("committed slot must have applied");
+                Ok(out)
+            }
+            Err(err) => {
+                entry.pending_applies.finish_and_drain(wal_idx, false);
+                Err(err)
             }
         }
+    }
+
+    /// Serialize per-object `WAL_CMD_CREATE_OBJECT` persistence via `entry.wal_create_mu` so no
+    /// concurrent thread can ever observe `logged == true` before `WAL_CMD_CREATE_OBJECT` has
+    /// actually been committed to WAL + quorum!
+    fn ensure_object_logged(&self, entry: &ObjectEntry) -> Result<(), DataError> {
+        if entry.logged_in_wal_fast.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let mut logged = entry
+            .wal_create_mu
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if *logged {
+            return Ok(());
+        }
+        let (read_token, write_token) = match &entry.body {
+            PrimitiveBody::Future(f) => f.tokens(),
+            _ => (0, 0),
+        };
+        let mut w = BinWriter::with_capacity(128);
+        encode_wal_create_object(
+            &mut w,
+            entry.meta.object_id,
+            &entry.create_params,
+            read_token,
+            write_token,
+        );
+        self.commit_wal_bytes(w.as_slice())?;
+        *logged = true;
+        entry.logged_in_wal_fast.store(true, Ordering::Release);
         Ok(())
     }
 
@@ -463,8 +747,12 @@ impl DataService {
         Ok(entry)
     }
 
-    /// Register a cancellable stream guard for long-poll operations.
-    fn register_stream_cancel(&self, stream_id: u64) -> Option<StreamCancelGuard<'_>> {
+    /// Register a cancellable stream guard scoped to `(conn_id, stream_id)`.
+    fn register_stream_cancel(
+        &self,
+        conn_id: u64,
+        stream_id: u64,
+    ) -> Option<StreamCancelGuard<'_>> {
         if stream_id == 0 {
             return None;
         }
@@ -474,23 +762,24 @@ impl DataService {
                 .inflight_streams
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            map.insert(stream_id, Arc::clone(&flag));
+            map.insert((conn_id, stream_id), Arc::clone(&flag));
         }
         Some(StreamCancelGuard {
             svc: self,
+            conn_id,
             stream_id,
             flag,
         })
     }
 
-    /// Cancel an in-flight `stream_id`, waking blocked waiters promptly.
-    pub fn cancel_stream(&self, target_stream_id: u64) -> bool {
+    /// Cancel an in-flight `(conn_id, target_stream_id)`, waking blocked waiters promptly.
+    pub fn cancel_stream_for_conn(&self, conn_id: u64, target_stream_id: u64) -> bool {
         let found = {
             let map = self
                 .inflight_streams
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            if let Some(flag) = map.get(&target_stream_id) {
+            if let Some(flag) = map.get(&(conn_id, target_stream_id)) {
                 flag.store(true, Ordering::SeqCst);
                 true
             } else {
@@ -509,14 +798,27 @@ impl DataService {
         found
     }
 
-    /// Primary wire request dispatcher. Takes ownership of `req_payload` so zero-copy batch opcodes
-    /// (`RingAppend` / `QueuePut`) can wrap the frame buffer directly in an `Arc<Vec<u8>>` without
-    /// copying per-message payloads!
-    ///
-    /// Returns the unused/reusable `req_payload` buffer back to the connection loop alongside `Ok`
-    /// or `Err` so steady-state RPCs reuse memory without allocator churn.
+    /// Cancel an in-flight stream on default connection `0` (for direct `dispatch_frame` callers).
+    pub fn cancel_stream(&self, target_stream_id: u64) -> bool {
+        self.cancel_stream_for_conn(0, target_stream_id)
+    }
+
+    /// Primary wire request dispatcher (default `conn_id = 0` for direct in-process callers).
     pub fn dispatch_frame(
         &self,
+        opcode: Opcode,
+        flags: u16,
+        stream_id: u64,
+        req_payload: Vec<u8>,
+        out: &mut BinWriter,
+    ) -> (Result<(), DataError>, Vec<u8>) {
+        self.dispatch_frame_for_conn(0, opcode, flags, stream_id, req_payload, out)
+    }
+
+    /// Connection-scoped wire request dispatcher isolating `inflight_streams` by `(conn_id, stream_id)`.
+    pub fn dispatch_frame_for_conn(
+        &self,
+        conn_id: u64,
         opcode: Opcode,
         flags: u16,
         stream_id: u64,
@@ -534,15 +836,14 @@ impl DataService {
         let durable_flag = (flags & FLAG_DURABLE) != 0;
         let stale_ok = (flags & FLAG_STALE_OK) != 0;
 
-        // Zero-copy fast path for RingAppend and QueuePut (transfers `req_payload` into Arc).
+        // Zero-copy fast path for RingAppend and QueuePut (transfers `req_payload` into Arc
+        // only when no oversized spilled sibling would pin the request buffer).
         match opcode {
             Opcode::RingAppend => {
-                let res = self.handle_ring_append_owned(flags, durable_flag, req_payload, out);
-                return (res, Vec::new());
+                return self.handle_ring_append_owned(flags, durable_flag, req_payload, out);
             }
             Opcode::QueuePut => {
-                let res = self.handle_queue_put_owned(flags, durable_flag, req_payload, out);
-                return (res, Vec::new());
+                return self.handle_queue_put_owned(flags, durable_flag, req_payload, out);
             }
             _ => {}
         }
@@ -556,14 +857,16 @@ impl DataService {
             Opcode::CreateOrOpenObject => self.handle_create_or_open(&req_payload, out),
             Opcode::DeleteObject => self.handle_delete_object(&req_payload, out),
             Opcode::ListObjects => self.handle_list_objects(&req_payload, out),
-            Opcode::CancelStream => self.handle_cancel_stream(&req_payload, out),
+            Opcode::CancelStream => self.handle_cancel_stream(conn_id, &req_payload, out),
 
-            Opcode::RingFetch => self.handle_ring_fetch(flags, stream_id, &req_payload, out),
+            Opcode::RingFetch => {
+                self.handle_ring_fetch(conn_id, flags, stream_id, &req_payload, out)
+            }
             Opcode::RingSeek => self.handle_ring_seek(flags, &req_payload, out),
             Opcode::RingStats => self.handle_ring_stats(flags, &req_payload, out),
 
             Opcode::QueueGet => {
-                self.handle_queue_get(flags, durable_flag, stream_id, &req_payload, out)
+                self.handle_queue_get(conn_id, flags, durable_flag, stream_id, &req_payload, out)
             }
             Opcode::QueueAck => self.handle_queue_ack(flags, durable_flag, &req_payload, out),
             Opcode::QueueNack => self.handle_queue_nack(flags, &req_payload, out),
@@ -583,15 +886,19 @@ impl DataService {
             Opcode::CounterSet => self.handle_counter_set(flags, durable_flag, &req_payload, out),
             Opcode::CounterCas => self.handle_counter_cas(flags, durable_flag, &req_payload, out),
 
-            Opcode::LockAcquire => self.handle_lock_acquire(flags, stream_id, &req_payload, out),
+            Opcode::LockAcquire => {
+                self.handle_lock_acquire(conn_id, flags, stream_id, &req_payload, out)
+            }
             Opcode::LockRelease => self.handle_lock_release(flags, &req_payload, out),
             Opcode::LockRenew => self.handle_lock_renew(flags, &req_payload, out),
             Opcode::LockCheck => self.handle_lock_check(flags, &req_payload, out),
 
             Opcode::FutureResolve => self.handle_future_resolve(flags, &req_payload, out),
-            Opcode::FutureAwait => self.handle_future_await(flags, stream_id, &req_payload, out),
+            Opcode::FutureAwait => {
+                self.handle_future_await(conn_id, flags, stream_id, &req_payload, out)
+            }
             Opcode::FutureSubscribe => {
-                self.handle_future_subscribe(flags, stream_id, &req_payload, out)
+                self.handle_future_subscribe(conn_id, flags, stream_id, &req_payload, out)
             }
             Opcode::FutureAckNotification => {
                 self.handle_future_ack_notification(flags, &req_payload, out)
@@ -724,6 +1031,7 @@ impl DataService {
         let reaped = removed.len() as u32;
         for e in removed {
             e.close_and_wake();
+            self.persist_delete_if_logged(&e)?;
         }
         out.write_u32(reaped);
         Ok(())
@@ -749,6 +1057,14 @@ impl DataService {
             return Err(DataError::InvalidArgument(format!(
                 "min_val ({lo}) cannot exceed max_val ({hi})"
             )));
+        }
+        if req.kind == ObjectKind::Counter
+            && req.consistency == Consistency::Regional
+            && (req.min_val.is_some() || req.max_val.is_some())
+        {
+            return Err(DataError::InvalidArgument(
+                "bounded counters (min_val / max_val) require Consistency::Global".into(),
+            ));
         }
 
         let ephemeral = req.name.is_empty();
@@ -876,6 +1192,10 @@ impl DataService {
                 None
             };
 
+            let durable_default = req.durable_default || req.kind.always_durable();
+            if durable_default {
+                self.any_durable_default.store(true, Ordering::Relaxed);
+            }
             let meta = ObjectMeta {
                 object_id,
                 kind: req.kind,
@@ -885,17 +1205,12 @@ impl DataService {
                 session_id: if ephemeral { req.session_id } else { 0 },
                 standalone_expires_at_ms,
                 consistency: req.consistency,
-                durable_default: req.durable_default || req.kind.always_durable(),
+                durable_default,
                 home_region: req.home_region.clone(),
                 remote_object_id,
             };
 
-            let entry = Arc::new(ObjectEntry {
-                meta,
-                create_params: req.clone(),
-                logged_in_wal: AtomicBool::new(false),
-                body,
-            });
+            let entry = Arc::new(ObjectEntry::new(meta, req.clone(), false, body));
             cat.by_id.insert(object_id, Arc::clone(&entry));
             if !ephemeral {
                 cat.by_name
@@ -904,9 +1219,36 @@ impl DataService {
             (entry, true)
         };
 
-        // Persist named or always-durable objects to WAL + quorum immediately.
-        if created && (!entry.meta.ephemeral || entry.meta.durable_default) && !is_remote_global {
-            self.ensure_object_logged(&entry)?;
+        // Persist named or always-durable objects to WAL + quorum immediately; roll back catalog
+        // insertion if WAL/quorum persistence fails!
+        if created
+            && (!entry.meta.ephemeral || entry.meta.durable_default)
+            && !is_remote_global
+            && let Err(err) = self.ensure_object_logged(&entry)
+        {
+            let mut cat = self.catalog.write().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = cat.by_id.get(&entry.meta.object_id)
+                && Arc::ptr_eq(existing, &entry)
+            {
+                cat.by_id.remove(&entry.meta.object_id);
+                if !entry.meta.ephemeral
+                    && cat
+                        .by_name
+                        .get(&(entry.meta.namespace.clone(), entry.meta.name.clone()))
+                        == Some(&entry.meta.object_id)
+                {
+                    cat.by_name
+                        .remove(&(entry.meta.namespace.clone(), entry.meta.name.clone()));
+                }
+                if entry.meta.ephemeral && entry.meta.session_id != 0 {
+                    self.sessions
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .detach_ephemeral(entry.meta.session_id, entry.meta.object_id);
+                }
+            }
+            entry.close_and_wake();
+            return Err(err);
         }
 
         Ok(CreateOrOpenResp {
@@ -924,34 +1266,50 @@ impl DataService {
         let object_id = r.read_u64()?;
         r.finish()?;
 
+        let maybe_entry = {
+            let cat = self.catalog.read().unwrap_or_else(|e| e.into_inner());
+            cat.by_id.get(&object_id).cloned()
+        };
+
+        let Some(entry) = maybe_entry else {
+            out.write_u8(0);
+            return Ok(());
+        };
+
+        // Forward Global deletes to home_region FIRST and propagate errors (except NotFound)
+        // BEFORE removing locally!
+        if entry.is_remote_global(&self.cfg.region_name) {
+            match self.forward_object_op(&entry, Opcode::DeleteObject, 0, payload) {
+                Ok(_) | Err(DataError::NotFound(_)) => {}
+                Err(err) => return Err(err),
+            }
+        } else {
+            self.persist_delete_if_logged(&entry)?;
+        }
+
         let removed = {
             let mut cat = self.catalog.write().unwrap_or_else(|e| e.into_inner());
-            if let Some(entry) = cat.by_id.remove(&object_id) {
-                if !entry.meta.ephemeral {
+            if let Some(cur) = cat.by_id.get(&object_id)
+                && Arc::ptr_eq(cur, &entry)
+            {
+                let e = cat.by_id.remove(&object_id).unwrap();
+                if !e.meta.ephemeral {
                     cat.by_name
-                        .remove(&(entry.meta.namespace.clone(), entry.meta.name.clone()));
-                } else if entry.meta.session_id != 0 {
+                        .remove(&(e.meta.namespace.clone(), e.meta.name.clone()));
+                } else if e.meta.session_id != 0 {
                     self.sessions
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .detach_ephemeral(entry.meta.session_id, object_id);
+                        .detach_ephemeral(e.meta.session_id, object_id);
                 }
-                Some(entry)
+                Some(e)
             } else {
                 None
             }
         };
 
-        if let Some(entry) = removed {
-            entry.close_and_wake();
-            if entry.is_remote_global(&self.cfg.region_name) {
-                let _ = self.forward_object_op(&entry, Opcode::DeleteObject, 0, payload);
-            } else if entry.logged_in_wal.load(Ordering::Acquire) {
-                let mut w = BinWriter::with_capacity(16);
-                w.write_u8(WAL_CMD_DELETE_OBJECT);
-                w.write_u64(object_id);
-                self.commit_wal_bytes(w.as_slice())?;
-            }
+        if let Some(e) = removed {
+            e.close_and_wake();
             out.write_u8(1);
         } else {
             out.write_u8(0);
@@ -986,25 +1344,99 @@ impl DataService {
         };
         items.sort_unstable_by_key(|m| m.object_id);
 
-        out.write_u32(items.len() as u32);
+        let max_frame = MAX_DATA_FRAME_LEN as usize;
+        let count_pos = out.len();
+        out.write_u32(0);
+        let mut wire_bytes = 4usize;
+        let mut written = 0u32;
         for m in items {
+            let item_wire = 19usize
+                .saturating_add(m.namespace.len())
+                .saturating_add(m.name.len());
+            if wire_bytes.saturating_add(item_wire) > max_frame {
+                break;
+            }
+            wire_bytes += item_wire;
             out.write_u64(m.object_id);
             out.write_u8(m.kind as u8);
             out.write_u8(u8::from(m.ephemeral));
             out.write_u8(m.consistency as u8);
             out.write_str(&m.namespace);
             out.write_str(&m.name);
+            written += 1;
         }
+        out.patch_u32(count_pos, written);
         Ok(())
     }
 
-    fn handle_cancel_stream(&self, payload: &[u8], out: &mut BinWriter) -> Result<(), DataError> {
+    fn handle_cancel_stream(
+        &self,
+        conn_id: u64,
+        payload: &[u8],
+        out: &mut BinWriter,
+    ) -> Result<(), DataError> {
         let mut r = BinReader::new(payload);
         let target_stream_id = r.read_u64()?;
         r.finish()?;
-        let cancelled = self.cancel_stream(target_stream_id);
+        let cancelled = self.cancel_stream_for_conn(conn_id, target_stream_id);
         out.write_u8(u8::from(cancelled));
         Ok(())
+    }
+
+    /// Store batch spans with single-item size validation, zero-copy `SharedSlice` on the hot
+    /// path, and owned inline copies when large sibling payloads spill to `rvisor-blob` (so
+    /// small items never pin an oversized request buffer in memory).
+    fn store_batch_spans(
+        &self,
+        payload: Vec<u8>,
+        spans: &[(u32, u32)],
+    ) -> (Result<Vec<StoredValue>, DataError>, Vec<u8>) {
+        let mut any_spilled = false;
+        let mut inline_bytes = 0usize;
+        for &(_, len) in spans {
+            let len_usize = len as usize;
+            if len_usize > MAX_SINGLE_ITEM_PAYLOAD_LEN {
+                return (
+                    Err(DataError::InvalidArgument(format!(
+                        "item payload length {len_usize} exceeds max {MAX_SINGLE_ITEM_PAYLOAD_LEN}"
+                    ))),
+                    payload,
+                );
+            }
+            if len_usize > self.spiller.threshold() {
+                any_spilled = true;
+            } else {
+                inline_bytes = inline_bytes.saturating_add(len_usize);
+            }
+        }
+
+        let avoid_pinning =
+            any_spilled && payload.len() > inline_bytes.saturating_mul(2).saturating_add(4096);
+        if avoid_pinning {
+            let mut stored = Vec::with_capacity(spans.len());
+            for &(start, len) in spans {
+                let s = start as usize;
+                let e = s + (len as usize);
+                match self.spiller.store_slice(&payload[s..e]) {
+                    Ok(sv) => stored.push(sv),
+                    Err(err) => return (Err(err), payload),
+                }
+            }
+            return (Ok(stored), payload);
+        }
+
+        let shared_buf = Arc::new(payload);
+        let mut stored = Vec::with_capacity(spans.len());
+        for &(start, len) in spans {
+            match self.spiller.store_shared(&shared_buf, start, len) {
+                Ok(sv) => stored.push(sv),
+                Err(err) => {
+                    let recycled = Arc::try_unwrap(shared_buf).unwrap_or_default();
+                    return (Err(err), recycled);
+                }
+            }
+        }
+        (Ok(stored), Vec::new())
     }
 
     // -----------------------------------------------------------------------
@@ -1017,8 +1449,8 @@ impl DataService {
         durable_flag: bool,
         payload: Vec<u8>,
         out: &mut BinWriter,
-    ) -> Result<(), DataError> {
-        let (object_id, spans) = {
+    ) -> (Result<(), DataError>, Vec<u8>) {
+        let parsed = (|| -> Result<(u64, Vec<(u32, u32)>), DataError> {
             let mut r = BinReader::new(&payload);
             let oid = r.read_u64()?;
             let count = r.read_checked_count(4)?;
@@ -1027,48 +1459,68 @@ impl DataService {
                 spans.push(r.read_bytes_span()?);
             }
             r.finish()?;
-            (oid, spans)
+            Ok((oid, spans))
+        })();
+        let (object_id, spans) = match parsed {
+            Ok(p) => p,
+            Err(err) => return (Err(err), payload),
         };
 
-        let entry = self.lookup_object_kind(object_id, ObjectKind::Ring)?;
+        let entry = match self.lookup_object_kind(object_id, ObjectKind::Ring) {
+            Ok(e) => e,
+            Err(err) => return (Err(err), payload),
+        };
         if entry.is_remote_global(&self.cfg.region_name) {
-            let resp = self.forward_object_op(&entry, Opcode::RingAppend, flags, &payload)?;
-            out.write_raw(&resp);
-            return Ok(());
+            let res = self
+                .forward_object_op(&entry, Opcode::RingAppend, flags, &payload)
+                .map(|resp| out.write_raw(&resp));
+            return (res, payload);
         }
 
-        let shared_buf = Arc::new(payload);
-        let mut stored = Vec::with_capacity(spans.len());
-        for (start, len) in spans {
-            stored.push(self.spiller.store_shared(&shared_buf, start, len)?);
-        }
+        let (stored_res, recycled) = self.store_batch_spans(payload, &spans);
+        let stored = match stored_res {
+            Ok(s) => s,
+            Err(err) => return (Err(err), recycled),
+        };
 
         let durable = durable_flag || entry.meta.durable_default;
-        if durable && !stored.is_empty() {
-            self.ensure_object_logged(&entry)?;
+        let resp = if durable && !stored.is_empty() {
             let mut w = BinWriter::with_capacity(64 + stored.len() * 32);
             w.write_u8(WAL_CMD_RING_APPEND);
             w.write_u64(object_id);
             w.write_u32(stored.len() as u32);
             let inline = self.inline_wal_values();
             for v in &stored {
-                self.spiller.encode_wal_value(v, inline, &mut w)?;
+                if let Err(err) = self.spiller.encode_wal_value(v, inline, &mut w) {
+                    return (Err(err), recycled);
+                }
             }
-            self.commit_wal_bytes(w.as_slice())?;
-        }
-
-        let PrimitiveBody::Ring(ref ring) = entry.body else {
-            unreachable!();
+            let entry_clone = Arc::clone(&entry);
+            match self.commit_ordered_durable(&entry, w.as_slice(), move || {
+                let PrimitiveBody::Ring(ref ring) = entry_clone.body else {
+                    unreachable!();
+                };
+                ring.append_batch(stored)
+            }) {
+                Ok(r) => r,
+                Err(err) => return (Err(err), recycled),
+            }
+        } else {
+            let PrimitiveBody::Ring(ref ring) = entry.body else {
+                unreachable!();
+            };
+            ring.append_batch(stored)
         };
-        let resp = ring.append_batch(stored);
+
         out.write_u64(resp.first_seq);
         out.write_u64(resp.last_seq);
         out.write_u64(resp.tail_seq);
-        Ok(())
+        (Ok(()), recycled)
     }
 
     fn handle_ring_fetch(
         &self,
+        conn_id: u64,
         flags: u16,
         stream_id: u64,
         payload: &[u8],
@@ -1091,7 +1543,7 @@ impl DataService {
         }
 
         let guard = if wait_ms > 0 {
-            self.register_stream_cancel(stream_id)
+            self.register_stream_cancel(conn_id, stream_id)
         } else {
             None
         };
@@ -1179,8 +1631,8 @@ impl DataService {
         durable_flag: bool,
         payload: Vec<u8>,
         out: &mut BinWriter,
-    ) -> Result<(), DataError> {
-        let (object_id, spans) = {
+    ) -> (Result<(), DataError>, Vec<u8>) {
+        let parsed = (|| -> Result<(u64, Vec<(u32, u32)>), DataError> {
             let mut r = BinReader::new(&payload);
             let oid = r.read_u64()?;
             let count = r.read_checked_count(4)?;
@@ -1189,48 +1641,68 @@ impl DataService {
                 spans.push(r.read_bytes_span()?);
             }
             r.finish()?;
-            (oid, spans)
+            Ok((oid, spans))
+        })();
+        let (object_id, spans) = match parsed {
+            Ok(p) => p,
+            Err(err) => return (Err(err), payload),
         };
 
-        let entry = self.lookup_object_kind(object_id, ObjectKind::Queue)?;
+        let entry = match self.lookup_object_kind(object_id, ObjectKind::Queue) {
+            Ok(e) => e,
+            Err(err) => return (Err(err), payload),
+        };
         if entry.is_remote_global(&self.cfg.region_name) {
-            let resp = self.forward_object_op(&entry, Opcode::QueuePut, flags, &payload)?;
-            out.write_raw(&resp);
-            return Ok(());
+            let res = self
+                .forward_object_op(&entry, Opcode::QueuePut, flags, &payload)
+                .map(|resp| out.write_raw(&resp));
+            return (res, payload);
         }
 
-        let shared_buf = Arc::new(payload);
-        let mut stored = Vec::with_capacity(spans.len());
-        for (start, len) in spans {
-            stored.push(self.spiller.store_shared(&shared_buf, start, len)?);
-        }
-
-        let durable = durable_flag || entry.meta.durable_default;
-        if durable && !stored.is_empty() {
-            self.ensure_object_logged(&entry)?;
-            let mut w = BinWriter::with_capacity(64 + stored.len() * 32);
-            w.write_u8(WAL_CMD_QUEUE_PUT);
-            w.write_u64(object_id);
-            w.write_u32(stored.len() as u32);
-            let inline = self.inline_wal_values();
-            for v in &stored {
-                self.spiller.encode_wal_value(v, inline, &mut w)?;
-            }
-            self.commit_wal_bytes(w.as_slice())?;
-        }
+        let (stored_res, recycled) = self.store_batch_spans(payload, &spans);
+        let stored = match stored_res {
+            Ok(s) => s,
+            Err(err) => return (Err(err), recycled),
+        };
 
         let PrimitiveBody::Queue(ref queue) = entry.body else {
             unreachable!();
         };
-        let resp = queue.put_batch(stored);
+        let durable = durable_flag || entry.meta.durable_default;
+        let resp = if durable && !stored.is_empty() {
+            let _gate = entry.durable_gate.lock().unwrap_or_else(|e| e.into_inner());
+            if let Err(err) = self.ensure_object_logged(&entry) {
+                return (Err(err), recycled);
+            }
+            let first_seq = queue.reserve_seq_range(stored.len() as u64);
+            let mut w = BinWriter::with_capacity(72 + stored.len() * 32);
+            w.write_u8(WAL_CMD_QUEUE_PUT);
+            w.write_u64(object_id);
+            w.write_u64(first_seq);
+            w.write_u32(stored.len() as u32);
+            let inline = self.inline_wal_values();
+            for v in &stored {
+                if let Err(err) = self.spiller.encode_wal_value(v, inline, &mut w) {
+                    return (Err(err), recycled);
+                }
+            }
+            if let Err(err) = self.commit_wal_bytes(w.as_slice()) {
+                return (Err(err), recycled);
+            }
+            queue.commit_put_batch(first_seq, stored)
+        } else {
+            queue.put_batch(stored)
+        };
+
         out.write_u64(resp.first_seq);
         out.write_u64(resp.last_seq);
         out.write_u64(resp.backlog);
-        Ok(())
+        (Ok(()), recycled)
     }
 
     fn handle_queue_get(
         &self,
+        conn_id: u64,
         flags: u16,
         durable_flag: bool,
         stream_id: u64,
@@ -1254,7 +1726,7 @@ impl DataService {
         }
 
         let guard = if wait_ms > 0 {
-            self.register_stream_cancel(stream_id)
+            self.register_stream_cancel(conn_id, stream_id)
         } else {
             None
         };
@@ -1263,7 +1735,62 @@ impl DataService {
         let PrimitiveBody::Queue(ref queue) = entry.body else {
             unreachable!();
         };
-        let delivered_seqs = queue.get_into_writer(
+
+        let fast_acked = (entry.create_params.obj_flags & OBJ_FLAG_SINGLE_READER) != 0 || auto_ack;
+        let durable = durable_flag || entry.meta.durable_default;
+
+        // Durable fast-path / auto-ack: peek & resolve blobs -> commit WAL_CMD_QUEUE_ACK_SEQS ->
+        // pop from `ready` ONLY AFTER WAL commit succeeds! Drop `durable_gate` before waiting!
+        if fast_acked && durable {
+            let clamped_wait = wait_ms.min(MAX_LONG_POLL_WAIT_MS);
+            let deadline = if clamped_wait == 0 {
+                None
+            } else {
+                Instant::now().checked_add(Duration::from_millis(u64::from(clamped_wait)))
+            };
+            loop {
+                {
+                    let _gate = entry.durable_gate.lock().unwrap_or_else(|e| e.into_inner());
+                    out.clear();
+                    let peeked_seqs = queue.peek_fast_path_into_writer(
+                        max_items,
+                        self.clock.as_ref(),
+                        &self.spiller,
+                        out,
+                    )?;
+                    if !peeked_seqs.is_empty() {
+                        self.ensure_object_logged(&entry)?;
+                        let mut w = BinWriter::with_capacity(16 + peeked_seqs.len() * 8);
+                        w.write_u8(WAL_CMD_QUEUE_ACK_SEQS);
+                        w.write_u64(object_id);
+                        w.write_u32(peeked_seqs.len() as u32);
+                        for &s in &peeked_seqs {
+                            w.write_u64(s);
+                        }
+                        self.commit_wal_bytes(w.as_slice())?;
+                        queue.commit_fast_path_pop(&peeked_seqs);
+                        return Ok(());
+                    }
+                }
+                let Some(dl) = deadline else {
+                    out.clear();
+                    out.write_u32(0);
+                    return Ok(());
+                };
+                if queue.is_closed() || self.shutdown.load(Ordering::Relaxed) {
+                    out.clear();
+                    out.write_u32(0);
+                    return Ok(());
+                }
+                if !queue.wait_for_ready(dl, self.clock.as_ref(), &self.shutdown, cancel_ref)? {
+                    out.clear();
+                    out.write_u32(0);
+                    return Ok(());
+                }
+            }
+        }
+
+        let _delivered_seqs = queue.get_into_writer(
             consumer_id,
             max_items,
             wait_ms,
@@ -1275,20 +1802,6 @@ impl DataService {
             cancel_ref,
             out,
         )?;
-
-        let fast_acked = (entry.create_params.obj_flags & OBJ_FLAG_SINGLE_READER) != 0 || auto_ack;
-        if fast_acked && !delivered_seqs.is_empty() && (durable_flag || entry.meta.durable_default)
-        {
-            self.ensure_object_logged(&entry)?;
-            let mut w = BinWriter::with_capacity(16 + delivered_seqs.len() * 8);
-            w.write_u8(WAL_CMD_QUEUE_ACK_SEQS);
-            w.write_u64(object_id);
-            w.write_u32(delivered_seqs.len() as u32);
-            for s in delivered_seqs {
-                w.write_u64(s);
-            }
-            self.commit_wal_bytes(w.as_slice())?;
-        }
         Ok(())
     }
 
@@ -1317,18 +1830,27 @@ impl DataService {
         let PrimitiveBody::Queue(ref queue) = entry.body else {
             unreachable!();
         };
-        let (acked, acked_seqs) = queue.ack(&dids);
-        if !acked_seqs.is_empty() && (durable_flag || entry.meta.durable_default) {
-            self.ensure_object_logged(&entry)?;
-            let mut w = BinWriter::with_capacity(16 + acked_seqs.len() * 8);
-            w.write_u8(WAL_CMD_QUEUE_ACK_SEQS);
-            w.write_u64(object_id);
-            w.write_u32(acked_seqs.len() as u32);
-            for s in acked_seqs {
-                w.write_u64(s);
+        let durable = durable_flag || entry.meta.durable_default;
+        let acked = if durable {
+            let _gate = entry.durable_gate.lock().unwrap_or_else(|e| e.into_inner());
+            let acked_seqs = queue.peek_ack_seqs(&dids);
+            if !acked_seqs.is_empty() {
+                self.ensure_object_logged(&entry)?;
+                let mut w = BinWriter::with_capacity(16 + acked_seqs.len() * 8);
+                w.write_u8(WAL_CMD_QUEUE_ACK_SEQS);
+                w.write_u64(object_id);
+                w.write_u32(acked_seqs.len() as u32);
+                for &s in &acked_seqs {
+                    w.write_u64(s);
+                }
+                self.commit_wal_bytes(w.as_slice())?;
+                queue.commit_ack_dids_and_seqs(&dids, &acked_seqs)
+            } else {
+                0
             }
-            self.commit_wal_bytes(w.as_slice())?;
-        }
+        } else {
+            queue.ack(&dids).0
+        };
         out.write_u32(acked);
         Ok(())
     }
@@ -1453,12 +1975,18 @@ impl DataService {
         let mut r = BinReader::new(payload);
         let object_id = r.read_u64()?;
         let count = r.read_checked_count(8)?;
-        let mut pairs = Vec::with_capacity(count);
+        let mut raw_pairs = Vec::with_capacity(count);
         for _ in 0..count {
-            let k = r.read_bytes_vec()?;
+            let k = r.read_bytes_slice()?;
             let v = r.read_bytes_slice()?;
-            pairs.push((k, self.spiller.store_slice(v)?));
+            if k.len() > MAX_SINGLE_ITEM_PAYLOAD_LEN || v.len() > MAX_SINGLE_ITEM_PAYLOAD_LEN {
+                return Err(DataError::InvalidArgument(format!(
+                    "DictPut entry exceeds max single-item size {MAX_SINGLE_ITEM_PAYLOAD_LEN}"
+                )));
+            }
+            raw_pairs.push((k, v));
         }
+        // Validate trailing bytes AND object kind BEFORE spilling anything to BlobStore!
         r.finish()?;
 
         let entry = self.lookup_object_kind(object_id, ObjectKind::Dict)?;
@@ -1470,18 +1998,24 @@ impl DataService {
             let resp = self.forward_object_op(&entry, Opcode::DictPut, flags, payload)?;
             let mut rr = BinReader::new(&resp);
             if let Ok(ver) = rr.read_u64() {
-                for (k, v) in pairs {
-                    dict.apply_cache_put(k, v, ver);
+                for (k, v) in raw_pairs {
+                    if let Ok(sv) = self.spiller.store_slice(v) {
+                        dict.apply_cache_put(k.to_vec(), sv, ver);
+                    }
                 }
             }
             out.write_raw(&resp);
             return Ok(());
         }
 
+        let mut pairs = Vec::with_capacity(raw_pairs.len());
+        for (k, v) in raw_pairs {
+            pairs.push((k.to_vec(), self.spiller.store_slice(v)?));
+        }
+
         let now_ms = self.clock.now_ms();
         let durable = durable_flag || entry.meta.durable_default;
-        if durable && !pairs.is_empty() {
-            self.ensure_object_logged(&entry)?;
+        let (version, written) = if durable && !pairs.is_empty() {
             let mut w = BinWriter::with_capacity(64 + pairs.len() * 32);
             w.write_u8(WAL_CMD_DICT_PUT);
             w.write_u64(object_id);
@@ -1492,10 +2026,16 @@ impl DataService {
                 w.write_bytes(k);
                 self.spiller.encode_wal_value(v, inline, &mut w)?;
             }
-            self.commit_wal_bytes(w.as_slice())?;
-        }
-
-        let (version, written) = dict.put_batch(pairs, now_ms);
+            let entry_clone = Arc::clone(&entry);
+            self.commit_ordered_durable(&entry, w.as_slice(), move || {
+                let PrimitiveBody::Dict(ref d) = entry_clone.body else {
+                    unreachable!();
+                };
+                d.put_batch(pairs, now_ms)
+            })?
+        } else {
+            dict.put_batch(pairs, now_ms)
+        };
         out.write_u64(version);
         out.write_u32(written);
         Ok(())
@@ -1533,8 +2073,7 @@ impl DataService {
 
         let now_ms = self.clock.now_ms();
         let durable = durable_flag || entry.meta.durable_default;
-        if durable && !keys.is_empty() {
-            self.ensure_object_logged(&entry)?;
+        let (deleted, version) = if durable && !keys.is_empty() {
             let mut w = BinWriter::with_capacity(32 + keys.len() * 16);
             w.write_u8(WAL_CMD_DICT_DELETE);
             w.write_u64(object_id);
@@ -1543,10 +2082,16 @@ impl DataService {
             for k in &keys {
                 w.write_bytes(k);
             }
-            self.commit_wal_bytes(w.as_slice())?;
-        }
-
-        let (deleted, version) = dict.delete_batch(&keys, now_ms);
+            let entry_clone = Arc::clone(&entry);
+            self.commit_ordered_durable(&entry, w.as_slice(), move || {
+                let PrimitiveBody::Dict(ref d) = entry_clone.body else {
+                    unreachable!();
+                };
+                d.delete_batch(&keys, now_ms)
+            })?
+        } else {
+            dict.delete_batch(&keys, now_ms)
+        };
         out.write_u32(deleted);
         out.write_u64(version);
         Ok(())
@@ -1565,6 +2110,16 @@ impl DataService {
         let expected = r.read_opt_bytes()?;
         let new_value = r.read_opt_bytes()?;
         r.finish()?;
+
+        if key.len() > MAX_SINGLE_ITEM_PAYLOAD_LEN
+            || new_value
+                .as_ref()
+                .is_some_and(|v| v.len() > MAX_SINGLE_ITEM_PAYLOAD_LEN)
+        {
+            return Err(DataError::InvalidArgument(format!(
+                "DictCas key/value exceeds max single-item size {MAX_SINGLE_ITEM_PAYLOAD_LEN}"
+            )));
+        }
 
         let entry = self.lookup_object_kind(object_id, ObjectKind::Dict)?;
         let PrimitiveBody::Dict(ref dict) = entry.body else {
@@ -1590,39 +2145,63 @@ impl DataService {
             return Ok(());
         }
 
-        let now_ms = self.clock.now_ms();
-        let resp = dict.cas(
-            key.clone(),
-            expected.as_deref(),
-            new_value.clone(),
-            now_ms,
-            &self.spiller,
-        )?;
+        // Pre-spill candidate value ONCE (avoids double spilling on durable CAS!).
+        let stored_new = match &new_value {
+            Some(bytes) => Some(self.spiller.store_slice(bytes)?),
+            None => None,
+        };
 
-        if resp.swapped && (durable_flag || entry.meta.durable_default) {
-            self.ensure_object_logged(&entry)?;
-            let mut w = BinWriter::with_capacity(64);
-            match &new_value {
-                Some(bytes) => {
-                    let sv = self.spiller.store_slice(bytes)?;
-                    w.write_u8(WAL_CMD_DICT_PUT);
-                    w.write_u64(object_id);
-                    w.write_u64(now_ms);
-                    w.write_u32(1);
-                    w.write_bytes(&key);
-                    self.spiller
-                        .encode_wal_value(&sv, self.inline_wal_values(), &mut w)?;
-                }
-                None => {
-                    w.write_u8(WAL_CMD_DICT_DELETE);
-                    w.write_u64(object_id);
-                    w.write_u64(now_ms);
-                    w.write_u32(1);
-                    w.write_bytes(&key);
+        let now_ms = self.clock.now_ms();
+        let durable = durable_flag || entry.meta.durable_default;
+        let resp = if durable {
+            let _gate = entry.durable_gate.lock().unwrap_or_else(|e| e.into_inner());
+            entry.pending_applies.wait_empty();
+            match dict.preview_cas(&key, expected.as_deref(), &self.spiller)? {
+                DictCasPreview::Mismatch { version, current } => crate::proto::DictCasResp {
+                    swapped: false,
+                    version,
+                    current,
+                },
+                DictCasPreview::Match => {
+                    self.ensure_object_logged(&entry)?;
+                    let mut w = BinWriter::with_capacity(64);
+                    match &stored_new {
+                        Some(sv) => {
+                            w.write_u8(WAL_CMD_DICT_PUT);
+                            w.write_u64(object_id);
+                            w.write_u64(now_ms);
+                            w.write_u32(1);
+                            w.write_bytes(&key);
+                            self.spiller
+                                .encode_wal_value(sv, self.inline_wal_values(), &mut w)?;
+                        }
+                        None => {
+                            w.write_u8(WAL_CMD_DICT_DELETE);
+                            w.write_u64(object_id);
+                            w.write_u64(now_ms);
+                            w.write_u32(1);
+                            w.write_bytes(&key);
+                        }
+                    }
+                    self.commit_wal_bytes(w.as_slice())?;
+                    let version = dict.apply_cas_swap(key, stored_new, now_ms);
+                    crate::proto::DictCasResp {
+                        swapped: true,
+                        version,
+                        current: new_value,
+                    }
                 }
             }
-            self.commit_wal_bytes(w.as_slice())?;
-        }
+        } else {
+            dict.cas_with_stored(
+                key,
+                expected.as_deref(),
+                stored_new,
+                new_value,
+                now_ms,
+                &self.spiller,
+            )?
+        };
 
         out.write_u8(u8::from(resp.swapped));
         out.write_u64(resp.version);
@@ -1681,17 +2260,27 @@ impl DataService {
             read_checks.push((k, expected_ver));
         }
         let wc = r.read_checked_count(5)?;
-        let mut writes = Vec::with_capacity(wc);
+        let mut raw_writes: Vec<(&[u8], Option<&[u8]>)> = Vec::with_capacity(wc);
         for _ in 0..wc {
             let op = r.read_u8()?;
-            let key = r.read_bytes_vec()?;
+            let key = r.read_bytes_slice()?;
+            if key.len() > MAX_SINGLE_ITEM_PAYLOAD_LEN {
+                return Err(DataError::InvalidArgument(format!(
+                    "DictTx key exceeds max single-item size {MAX_SINGLE_ITEM_PAYLOAD_LEN}"
+                )));
+            }
             match op {
                 1 => {
-                    let value = r.read_bytes_vec()?;
-                    writes.push(DictTxWrite::Put { key, value });
+                    let value = r.read_bytes_slice()?;
+                    if value.len() > MAX_SINGLE_ITEM_PAYLOAD_LEN {
+                        return Err(DataError::InvalidArgument(format!(
+                            "DictTx value exceeds max single-item size {MAX_SINGLE_ITEM_PAYLOAD_LEN}"
+                        )));
+                    }
+                    raw_writes.push((key, Some(value)));
                 }
                 2 => {
-                    writes.push(DictTxWrite::Delete { key });
+                    raw_writes.push((key, None));
                 }
                 other => {
                     return Err(DataError::InvalidFrame(format!(
@@ -1713,14 +2302,14 @@ impl DataService {
             if let (Ok(committed), Ok(ver)) = (rr.read_u8(), rr.read_u64())
                 && committed == 1
             {
-                for w in writes {
-                    match w {
-                        DictTxWrite::Put { key, value } => {
-                            if let Ok(sv) = self.spiller.store_owned(value) {
-                                dict.apply_cache_put(key, sv, ver);
+                for (key, maybe_val) in raw_writes {
+                    match maybe_val {
+                        Some(val) => {
+                            if let Ok(sv) = self.spiller.store_slice(val) {
+                                dict.apply_cache_put(key.to_vec(), sv, ver);
                             }
                         }
-                        DictTxWrite::Delete { key } => dict.apply_cache_delete(&key),
+                        None => dict.apply_cache_delete(key),
                     }
                 }
             }
@@ -1728,35 +2317,51 @@ impl DataService {
             return Ok(());
         }
 
+        // Pre-spill all Put values ONCE (avoids double spilling for WAL + memory!).
+        let mut prepared = Vec::with_capacity(raw_writes.len());
+        for (key, maybe_val) in raw_writes {
+            match maybe_val {
+                Some(val) => {
+                    prepared.push(PreparedDictTxWrite::Put(
+                        key.to_vec(),
+                        self.spiller.store_slice(val)?,
+                    ));
+                }
+                None => prepared.push(PreparedDictTxWrite::Delete(key.to_vec())),
+            }
+        }
+
         let now_ms = self.clock.now_ms();
         let durable = durable_flag || entry.meta.durable_default;
-        let writes_for_wal = if durable { Some(writes.clone()) } else { None };
-        let new_version = dict.tx(&read_checks, writes, now_ms, &self.spiller)?;
-
-        if let Some(wal_writes) = writes_for_wal {
+        let new_version = if durable {
+            let _gate = entry.durable_gate.lock().unwrap_or_else(|e| e.into_inner());
+            entry.pending_applies.wait_empty();
+            dict.validate_tx(&read_checks)?;
             self.ensure_object_logged(&entry)?;
-            let mut w = BinWriter::with_capacity(64 + wal_writes.len() * 32);
+            let mut w = BinWriter::with_capacity(64 + prepared.len() * 32);
             w.write_u8(WAL_CMD_DICT_TX);
             w.write_u64(object_id);
             w.write_u64(now_ms);
-            w.write_u32(wal_writes.len() as u32);
+            w.write_u32(prepared.len() as u32);
             let inline = self.inline_wal_values();
-            for item in wal_writes {
+            for item in &prepared {
                 match item {
-                    DictTxWrite::Put { key, value } => {
+                    PreparedDictTxWrite::Put(key, sv) => {
                         w.write_u8(1);
-                        w.write_bytes(&key);
-                        let sv = self.spiller.store_owned(value)?;
-                        self.spiller.encode_wal_value(&sv, inline, &mut w)?;
+                        w.write_bytes(key);
+                        self.spiller.encode_wal_value(sv, inline, &mut w)?;
                     }
-                    DictTxWrite::Delete { key } => {
+                    PreparedDictTxWrite::Delete(key) => {
                         w.write_u8(2);
-                        w.write_bytes(&key);
+                        w.write_bytes(key);
                     }
                 }
             }
             self.commit_wal_bytes(w.as_slice())?;
-        }
+            dict.apply_prepared_tx(prepared, now_ms)
+        } else {
+            dict.tx_prepared(&read_checks, prepared, now_ms)?
+        };
 
         out.write_u8(1);
         out.write_u64(new_version);
@@ -1810,15 +2415,24 @@ impl DataService {
         }
 
         let now_ms = self.clock.now_ms();
-        let (cleared, version) = dict.clear(now_ms);
-        if cleared > 0 && (durable_flag || entry.meta.durable_default) {
-            self.ensure_object_logged(&entry)?;
-            let mut w = BinWriter::with_capacity(24);
-            w.write_u8(WAL_CMD_DICT_CLEAR);
-            w.write_u64(object_id);
-            w.write_u64(now_ms);
-            self.commit_wal_bytes(w.as_slice())?;
-        }
+        let durable = durable_flag || entry.meta.durable_default;
+        let (cleared, version) = if durable {
+            let _gate = entry.durable_gate.lock().unwrap_or_else(|e| e.into_inner());
+            entry.pending_applies.wait_empty();
+            if dict.is_empty() {
+                (0, dict.version())
+            } else {
+                self.ensure_object_logged(&entry)?;
+                let mut w = BinWriter::with_capacity(24);
+                w.write_u8(WAL_CMD_DICT_CLEAR);
+                w.write_u64(object_id);
+                w.write_u64(now_ms);
+                self.commit_wal_bytes(w.as_slice())?;
+                dict.clear(now_ms)
+            }
+        } else {
+            dict.clear(now_ms)
+        };
         out.write_u64(cleared);
         out.write_u64(version);
         Ok(())
@@ -1855,15 +2469,31 @@ impl DataService {
             return Ok(());
         }
 
-        let val = counter.add(delta)?;
-        if durable_flag || entry.meta.durable_default {
-            self.ensure_object_logged(&entry)?;
+        let durable = durable_flag || entry.meta.durable_default;
+        let val = if durable {
             let mut w = BinWriter::with_capacity(24);
             w.write_u8(WAL_CMD_COUNTER_ADD);
             w.write_u64(object_id);
             w.write_i64(delta);
-            self.commit_wal_bytes(w.as_slice())?;
-        }
+            if self.replicator.is_none() && counter.is_safe_to_pipeline_add(delta) {
+                let entry_clone = Arc::clone(&entry);
+                self.commit_ordered_durable(&entry, w.as_slice(), move || {
+                    let PrimitiveBody::Counter(ref c) = entry_clone.body else {
+                        unreachable!();
+                    };
+                    c.add(delta)
+                })??
+            } else {
+                let _gate = entry.durable_gate.lock().unwrap_or_else(|e| e.into_inner());
+                entry.pending_applies.wait_empty();
+                counter.validate_add(delta)?;
+                self.ensure_object_logged(&entry)?;
+                self.commit_wal_bytes(w.as_slice())?;
+                counter.add(delta)?
+            }
+        } else {
+            counter.add(delta)?
+        };
         out.write_i64(val);
         Ok(())
     }
@@ -1924,15 +2554,21 @@ impl DataService {
             return Ok(());
         }
 
-        let (prev, val) = counter.set(value)?;
-        if durable_flag || entry.meta.durable_default {
+        let durable = durable_flag || entry.meta.durable_default;
+        let (prev, val) = if durable {
+            let _gate = entry.durable_gate.lock().unwrap_or_else(|e| e.into_inner());
+            entry.pending_applies.wait_empty();
+            counter.validate_set(value)?;
             self.ensure_object_logged(&entry)?;
             let mut w = BinWriter::with_capacity(24);
             w.write_u8(WAL_CMD_COUNTER_SET);
             w.write_u64(object_id);
-            w.write_i64(val);
+            w.write_i64(value);
             self.commit_wal_bytes(w.as_slice())?;
-        }
+            counter.set(value)?
+        } else {
+            counter.set(value)?
+        };
         out.write_i64(prev);
         out.write_i64(val);
         Ok(())
@@ -1966,15 +2602,32 @@ impl DataService {
             return Ok(());
         }
 
-        let resp = counter.cas(expected, new_value)?;
-        if resp.swapped && (durable_flag || entry.meta.durable_default) {
-            self.ensure_object_logged(&entry)?;
-            let mut w = BinWriter::with_capacity(24);
-            w.write_u8(WAL_CMD_COUNTER_SET);
-            w.write_u64(object_id);
-            w.write_i64(resp.current_value);
-            self.commit_wal_bytes(w.as_slice())?;
-        }
+        let durable = durable_flag || entry.meta.durable_default;
+        let resp = if durable {
+            let _gate = entry.durable_gate.lock().unwrap_or_else(|e| e.into_inner());
+            entry.pending_applies.wait_empty();
+            match counter.preview_cas(expected, new_value)? {
+                CounterCasPreview::Mismatch(cur) => crate::proto::CounterCasResp {
+                    swapped: false,
+                    current_value: cur,
+                },
+                CounterCasPreview::Match(checked) => {
+                    self.ensure_object_logged(&entry)?;
+                    let mut w = BinWriter::with_capacity(24);
+                    w.write_u8(WAL_CMD_COUNTER_SET);
+                    w.write_u64(object_id);
+                    w.write_i64(checked);
+                    self.commit_wal_bytes(w.as_slice())?;
+                    let (_, val) = counter.set(checked)?;
+                    crate::proto::CounterCasResp {
+                        swapped: true,
+                        current_value: val,
+                    }
+                }
+            }
+        } else {
+            counter.cas(expected, new_value)?
+        };
         out.write_u8(u8::from(resp.swapped));
         out.write_i64(resp.current_value);
         Ok(())
@@ -1986,6 +2639,7 @@ impl DataService {
 
     fn handle_lock_acquire(
         &self,
+        conn_id: u64,
         flags: u16,
         stream_id: u64,
         payload: &[u8],
@@ -2009,7 +2663,7 @@ impl DataService {
         }
 
         let guard = if wait_ms > 0 {
-            self.register_stream_cancel(stream_id)
+            self.register_stream_cancel(conn_id, stream_id)
         } else {
             None
         };
@@ -2018,27 +2672,56 @@ impl DataService {
         let PrimitiveBody::Lock(ref lock) = entry.body else {
             unreachable!();
         };
-        let resp = lock.acquire(
-            holder_id,
-            mode,
-            ttl_ms,
-            wait_ms,
-            self.clock.as_ref(),
-            &self.shutdown,
-            cancel_ref,
-        )?;
 
-        // Locks ALWAYS commit durably through the WAL + regional quorum.
-        self.ensure_object_logged(&entry)?;
-        let mut w = BinWriter::with_capacity(64 + holder_id.len());
-        w.write_u8(WAL_CMD_LOCK_GRANT);
-        w.write_u64(object_id);
-        w.write_str(holder_id);
-        w.write_u8(mode as u8);
-        w.write_u64(resp.fencing_token);
-        w.write_u64(resp.expires_at_ms);
-        w.write_u32(resp.reentrant_depth);
-        self.commit_wal_bytes(w.as_slice())?;
+        let clamped_wait = wait_ms.min(MAX_LONG_POLL_WAIT_MS);
+        let deadline = if clamped_wait == 0 {
+            None
+        } else {
+            Instant::now().checked_add(Duration::from_millis(u64::from(clamped_wait)))
+        };
+
+        // WAL-before-mutate lock acquisition: hold `durable_gate` ONLY during preview + WAL commit
+        // + commit_acquire, NEVER while parked waiting for contention to clear!
+        let resp = loop {
+            let _gate = entry.durable_gate.lock().unwrap_or_else(|e| e.into_inner());
+            match lock.preview_acquire(
+                holder_id,
+                mode,
+                ttl_ms,
+                self.clock.now_ms(),
+                &self.shutdown,
+                cancel_ref,
+            ) {
+                Ok(plan) => {
+                    // Locks ALWAYS commit durably through the WAL + regional quorum BEFORE
+                    // mutating in-memory grants or advancing `next_token`!
+                    self.ensure_object_logged(&entry)?;
+                    let mut w = BinWriter::with_capacity(64 + holder_id.len());
+                    w.write_u8(WAL_CMD_LOCK_GRANT);
+                    w.write_u64(object_id);
+                    w.write_str(holder_id);
+                    w.write_u8(plan.mode as u8);
+                    w.write_u64(plan.fencing_token);
+                    w.write_u64(plan.expires_at_ms);
+                    w.write_u32(plan.reentrant_depth);
+                    self.commit_wal_bytes(w.as_slice())?;
+                    break lock.commit_acquire(holder_id, plan);
+                }
+                Err(DataError::LockContended { .. }) if deadline.is_some() => {
+                    drop(_gate);
+                    lock.wait_until_retryable(
+                        holder_id,
+                        mode,
+                        deadline.unwrap(),
+                        clamped_wait,
+                        self.clock.as_ref(),
+                        &self.shutdown,
+                        cancel_ref,
+                    )?;
+                }
+                Err(err) => return Err(err),
+            }
+        };
 
         out.write_u64(resp.fencing_token);
         out.write_u64(resp.expires_at_ms);
@@ -2068,7 +2751,9 @@ impl DataService {
         let PrimitiveBody::Lock(ref lock) = entry.body else {
             unreachable!();
         };
-        let remaining_depth = lock.release(holder_id, fencing_token, self.clock.now_ms())?;
+        let _gate = entry.durable_gate.lock().unwrap_or_else(|e| e.into_inner());
+        let remaining_depth =
+            lock.preview_release(holder_id, fencing_token, self.clock.now_ms())?;
 
         self.ensure_object_logged(&entry)?;
         let mut w = BinWriter::with_capacity(48 + holder_id.len());
@@ -2078,6 +2763,7 @@ impl DataService {
         w.write_u64(fencing_token);
         w.write_u32(remaining_depth);
         self.commit_wal_bytes(w.as_slice())?;
+        lock.commit_release(holder_id, fencing_token, remaining_depth);
 
         out.write_u32(remaining_depth);
         Ok(())
@@ -2106,16 +2792,18 @@ impl DataService {
         let PrimitiveBody::Lock(ref lock) = entry.body else {
             unreachable!();
         };
-        let resp = lock.renew(holder_id, fencing_token, ttl_ms, self.clock.now_ms())?;
+        let _gate = entry.durable_gate.lock().unwrap_or_else(|e| e.into_inner());
+        let plan = lock.preview_renew(holder_id, fencing_token, ttl_ms, self.clock.now_ms())?;
 
         self.ensure_object_logged(&entry)?;
         let mut w = BinWriter::with_capacity(48 + holder_id.len());
         w.write_u8(WAL_CMD_LOCK_RENEW);
         w.write_u64(object_id);
         w.write_str(holder_id);
-        w.write_u64(resp.fencing_token);
-        w.write_u64(resp.expires_at_ms);
+        w.write_u64(plan.fencing_token);
+        w.write_u64(plan.expires_at_ms);
         self.commit_wal_bytes(w.as_slice())?;
+        let resp = lock.commit_renew(holder_id, plan);
 
         out.write_u64(resp.fencing_token);
         out.write_u64(resp.expires_at_ms);
@@ -2170,6 +2858,13 @@ impl DataService {
         let val_slice = r.read_bytes_slice()?;
         r.finish()?;
 
+        if val_slice.len() > MAX_SINGLE_ITEM_PAYLOAD_LEN {
+            return Err(DataError::InvalidArgument(format!(
+                "FutureResolve payload {} exceeds max single-item size {MAX_SINGLE_ITEM_PAYLOAD_LEN}",
+                val_slice.len()
+            )));
+        }
+
         let entry = self.lookup_object_kind(object_id, ObjectKind::Future)?;
         if entry.is_remote_global(&self.cfg.region_name) {
             let resp = self.forward_object_op(&entry, Opcode::FutureResolve, flags, payload)?;
@@ -2177,15 +2872,17 @@ impl DataService {
             return Ok(());
         }
 
-        let stored = self.spiller.store_slice(val_slice)?;
-        let now_ms = self.clock.now_ms();
         let PrimitiveBody::Future(ref fut) = entry.body else {
             unreachable!();
         };
-        let resolved_at_ms =
-            fut.resolve(write_token, is_error, error_code, stored.clone(), now_ms)?;
+        let _gate = entry.durable_gate.lock().unwrap_or_else(|e| e.into_inner());
+        // Validate token & unresolved state BEFORE spilling blob or mutating/waking waiters!
+        fut.validate_resolve(write_token)?;
+        let stored = self.spiller.store_slice(val_slice)?;
+        let resolved_at_ms = self.clock.now_ms();
 
-        // Futures ALWAYS commit durably through the WAL + regional quorum.
+        // Futures ALWAYS commit durably through WAL + quorum BEFORE mutating state or waking
+        // `await` / `subscribe` waiters!
         self.ensure_object_logged(&entry)?;
         let mut w = BinWriter::with_capacity(64 + stored.byte_len().min(4096));
         w.write_u8(WAL_CMD_FUTURE_RESOLVE);
@@ -2196,6 +2893,7 @@ impl DataService {
         self.spiller
             .encode_wal_value(&stored, self.inline_wal_values(), &mut w)?;
         self.commit_wal_bytes(w.as_slice())?;
+        fut.commit_resolve(resolved_at_ms, is_error, error_code, stored);
 
         out.write_u64(resolved_at_ms);
         Ok(())
@@ -2203,6 +2901,7 @@ impl DataService {
 
     fn handle_future_await(
         &self,
+        conn_id: u64,
         flags: u16,
         stream_id: u64,
         payload: &[u8],
@@ -2222,7 +2921,7 @@ impl DataService {
         }
 
         let guard = if wait_ms > 0 {
-            self.register_stream_cancel(stream_id)
+            self.register_stream_cancel(conn_id, stream_id)
         } else {
             None
         };
@@ -2247,6 +2946,7 @@ impl DataService {
 
     fn handle_future_subscribe(
         &self,
+        conn_id: u64,
         flags: u16,
         stream_id: u64,
         payload: &[u8],
@@ -2269,18 +2969,25 @@ impl DataService {
         let PrimitiveBody::Future(ref fut) = entry.body else {
             unreachable!();
         };
-        let (newly_registered, delivery_id, already_acked) =
-            fut.register_subscriber(read_token, subscriber_id)?;
-
-        if newly_registered {
-            self.ensure_object_logged(&entry)?;
-            let mut w = BinWriter::with_capacity(32 + subscriber_id.len());
-            w.write_u8(WAL_CMD_FUTURE_SUBSCRIBE);
-            w.write_u64(object_id);
-            w.write_str(subscriber_id);
-            w.write_u64(delivery_id);
-            self.commit_wal_bytes(w.as_slice())?;
-        }
+        // Persist new subscriber registrations BEFORE mutating `subscribers`, then release
+        // `durable_gate` BEFORE blocking in `wait_delivery` so `FutureResolve` never deadlocks!
+        let (delivery_id, already_acked) = {
+            let _gate = entry.durable_gate.lock().unwrap_or_else(|e| e.into_inner());
+            match fut.plan_subscriber(read_token, subscriber_id)? {
+                FutureSubscribePlan::Existing { delivery_id, acked } => (delivery_id, acked),
+                FutureSubscribePlan::New { delivery_id } => {
+                    self.ensure_object_logged(&entry)?;
+                    let mut w = BinWriter::with_capacity(32 + subscriber_id.len());
+                    w.write_u8(WAL_CMD_FUTURE_SUBSCRIBE);
+                    w.write_u64(object_id);
+                    w.write_str(subscriber_id);
+                    w.write_u64(delivery_id);
+                    self.commit_wal_bytes(w.as_slice())?;
+                    fut.commit_subscriber(subscriber_id.to_owned(), delivery_id);
+                    (delivery_id, false)
+                }
+            }
+        };
 
         if already_acked {
             out.write_u8(0);
@@ -2292,7 +2999,7 @@ impl DataService {
         }
 
         let guard = if wait_ms > 0 {
-            self.register_stream_cancel(stream_id)
+            self.register_stream_cancel(conn_id, stream_id)
         } else {
             None
         };
@@ -2336,15 +3043,18 @@ impl DataService {
         let PrimitiveBody::Future(ref fut) = entry.body else {
             unreachable!();
         };
-        let acked = fut.ack_notification(delivery_id);
-        if acked {
+        let _gate = entry.durable_gate.lock().unwrap_or_else(|e| e.into_inner());
+        let acked = if fut.can_ack_notification(delivery_id) {
             self.ensure_object_logged(&entry)?;
             let mut w = BinWriter::with_capacity(24);
             w.write_u8(WAL_CMD_FUTURE_ACK);
             w.write_u64(object_id);
             w.write_u64(delivery_id);
             self.commit_wal_bytes(w.as_slice())?;
-        }
+            fut.ack_notification(delivery_id)
+        } else {
+            false
+        };
         out.write_u8(u8::from(acked));
         Ok(())
     }
@@ -2367,6 +3077,12 @@ impl DataService {
             let logical = r.read_u32()?;
             let region_id = r.read_u32()?;
             let value = r.read_bytes_vec()?;
+            if key.len() > MAX_SINGLE_ITEM_PAYLOAD_LEN || value.len() > MAX_SINGLE_ITEM_PAYLOAD_LEN
+            {
+                return Err(DataError::InvalidArgument(format!(
+                    "SyncDictDelta entry exceeds max single-item size {MAX_SINGLE_ITEM_PAYLOAD_LEN}"
+                )));
+            }
             deltas.push(DictDeltaEntry {
                 key,
                 deleted,
@@ -2390,27 +3106,40 @@ impl DataService {
             name,
         ))?;
         let entry = self.lookup_object_kind(opened.object_id, ObjectKind::Dict)?;
+        if entry.meta.consistency == Consistency::Global {
+            return Err(DataError::InvalidArgument(
+                "SyncDictDelta cannot target a Consistency::Global Dict".into(),
+            ));
+        }
         let PrimitiveBody::Dict(ref dict) = entry.body else {
             unreachable!();
         };
 
-        let merged = dict.merge_delta(deltas.clone(), &self.spiller)?;
-        if merged > 0 && entry.meta.durable_default {
-            self.ensure_object_logged(&entry)?;
-            let mut w = BinWriter::with_capacity(64 + deltas.len() * 32);
-            w.write_u8(WAL_CMD_DICT_MERGE_DELTA);
-            w.write_u64(opened.object_id);
-            w.write_u32(deltas.len() as u32);
-            for d in &deltas {
-                w.write_bytes(&d.key);
-                w.write_u8(u8::from(d.deleted));
-                w.write_u64(d.hlc_ms);
-                w.write_u32(d.logical);
-                w.write_u32(d.region_id);
-                w.write_bytes(&d.value);
+        let merged = if entry.meta.durable_default {
+            let _gate = entry.durable_gate.lock().unwrap_or_else(|e| e.into_inner());
+            entry.pending_applies.wait_empty();
+            if dict.would_merge_any(&deltas) {
+                self.ensure_object_logged(&entry)?;
+                let mut w = BinWriter::with_capacity(64 + deltas.len() * 32);
+                w.write_u8(WAL_CMD_DICT_MERGE_DELTA);
+                w.write_u64(opened.object_id);
+                w.write_u32(deltas.len() as u32);
+                for d in &deltas {
+                    w.write_bytes(&d.key);
+                    w.write_u8(u8::from(d.deleted));
+                    w.write_u64(d.hlc_ms);
+                    w.write_u32(d.logical);
+                    w.write_u32(d.region_id);
+                    w.write_bytes(&d.value);
+                }
+                self.commit_wal_bytes(w.as_slice())?;
+                dict.merge_delta(deltas, &self.spiller)?
+            } else {
+                0
             }
-            self.commit_wal_bytes(w.as_slice())?;
-        }
+        } else {
+            dict.merge_delta(deltas, &self.spiller)?
+        };
         out.write_u32(merged);
         Ok(())
     }
@@ -2450,12 +3179,18 @@ impl DataService {
             name,
         ))?;
         let entry = self.lookup_object_kind(opened.object_id, ObjectKind::Counter)?;
+        if entry.meta.consistency == Consistency::Global {
+            return Err(DataError::InvalidArgument(
+                "SyncCounterDelta cannot target a Consistency::Global Counter".into(),
+            ));
+        }
         let PrimitiveBody::Counter(ref counter) = entry.body else {
             unreachable!();
         };
 
-        let merged_value = counter.merge_delta(&slots);
-        if entry.meta.durable_default && !slots.is_empty() {
+        let merged_value = if entry.meta.durable_default && !slots.is_empty() {
+            let _gate = entry.durable_gate.lock().unwrap_or_else(|e| e.into_inner());
+            entry.pending_applies.wait_empty();
             self.ensure_object_logged(&entry)?;
             let mut w = BinWriter::with_capacity(24 + slots.len() * 20);
             w.write_u8(WAL_CMD_COUNTER_MERGE_DELTA);
@@ -2467,7 +3202,10 @@ impl DataService {
                 w.write_u64(s.neg);
             }
             self.commit_wal_bytes(w.as_slice())?;
-        }
+            counter.merge_delta(&slots)
+        } else {
+            counter.merge_delta(&slots)
+        };
         out.write_i64(merged_value);
         Ok(())
     }
@@ -2490,6 +3228,24 @@ impl DataService {
             entries.push((index, term, data));
         }
         r.finish()?;
+
+        // Validate contiguous entry indices: entries[0].index == prev_log_index + 1 and each
+        // subsequent entry has index == prev + 1.
+        if !entries.is_empty() {
+            let mut expected = prev_log_index.checked_add(1).ok_or_else(|| {
+                DataError::InvalidArgument("prev_log_index overflow in ReplicateLogBatch".into())
+            })?;
+            for &(idx, _, _) in &entries {
+                if idx != expected {
+                    return Err(DataError::InvalidArgument(format!(
+                        "non-contiguous ReplicateLogBatch entry index {idx}, expected {expected}"
+                    )));
+                }
+                expected = expected.checked_add(1).ok_or_else(|| {
+                    DataError::InvalidArgument("entry index overflow in ReplicateLogBatch".into())
+                })?;
+            }
+        }
 
         let local_term = self.log.leader_term().0;
         let local_last = self.log.last_index();
@@ -2564,6 +3320,10 @@ impl DataService {
                 if cat.by_id.contains_key(&object_id) {
                     return Ok(());
                 }
+                let durable_default = req.durable_default || req.kind.always_durable();
+                if durable_default {
+                    self.any_durable_default.store(true, Ordering::Relaxed);
+                }
                 let meta = ObjectMeta {
                     object_id,
                     kind: req.kind,
@@ -2573,7 +3333,7 @@ impl DataService {
                     session_id: 0,
                     standalone_expires_at_ms: None,
                     consistency: req.consistency,
-                    durable_default: req.durable_default || req.kind.always_durable(),
+                    durable_default,
                     home_region: if req.home_region.is_empty() {
                         self.cfg.region_name.clone()
                     } else {
@@ -2581,12 +3341,7 @@ impl DataService {
                     },
                     remote_object_id: None,
                 };
-                let entry = Arc::new(ObjectEntry {
-                    meta,
-                    create_params: req.clone(),
-                    logged_in_wal: AtomicBool::new(true),
-                    body,
-                });
+                let entry = Arc::new(ObjectEntry::new(meta, req.clone(), true, body));
                 cat.by_id.insert(object_id, entry);
                 if !ephemeral {
                     cat.by_name.insert((req.namespace, req.name), object_id);
@@ -2619,6 +3374,7 @@ impl DataService {
             }
             WAL_CMD_QUEUE_PUT => {
                 let object_id = r.read_u64()?;
+                let first_seq = r.read_u64()?;
                 let count = r.read_checked_count(5)?;
                 let mut items = Vec::with_capacity(count);
                 for _ in 0..count {
@@ -2628,7 +3384,7 @@ impl DataService {
                 if let Ok(entry) = self.lookup_object_kind(object_id, ObjectKind::Queue)
                     && let PrimitiveBody::Queue(ref q) = entry.body
                 {
-                    q.put_batch(items);
+                    q.commit_put_batch(first_seq, items);
                 }
             }
             WAL_CMD_QUEUE_ACK_SEQS => {
@@ -2718,10 +3474,6 @@ impl DataService {
                 let object_id = r.read_u64()?;
                 let now_ms = r.read_u64()?;
                 let count = r.read_checked_count(5)?;
-                enum TxReplayOp {
-                    Put(Vec<u8>, StoredValue),
-                    Delete(Vec<u8>),
-                }
                 let mut ops = Vec::with_capacity(count);
                 for _ in 0..count {
                     let op = r.read_u8()?;
@@ -2729,9 +3481,9 @@ impl DataService {
                     match op {
                         1 => {
                             let v = self.spiller.decode_wal_value(&mut r)?;
-                            ops.push(TxReplayOp::Put(k, v));
+                            ops.push(PreparedDictTxWrite::Put(k, v));
                         }
-                        2 => ops.push(TxReplayOp::Delete(k)),
+                        2 => ops.push(PreparedDictTxWrite::Delete(k)),
                         other => {
                             return Err(DataError::InvalidFrame(format!(
                                 "invalid WAL_CMD_DICT_TX op {other}"
@@ -2740,19 +3492,11 @@ impl DataService {
                     }
                 }
                 r.finish()?;
+                // Apply atomically with a SINGLE version bump!
                 if let Ok(entry) = self.lookup_object_kind(object_id, ObjectKind::Dict)
                     && let PrimitiveBody::Dict(ref d) = entry.body
                 {
-                    for op in ops {
-                        match op {
-                            TxReplayOp::Put(k, v) => {
-                                d.put_batch(vec![(k, v)], now_ms);
-                            }
-                            TxReplayOp::Delete(k) => {
-                                d.delete_batch(&[k], now_ms);
-                            }
-                        }
-                    }
+                    d.apply_prepared_tx(ops, now_ms);
                 }
             }
             WAL_CMD_COUNTER_SET => {
@@ -2889,6 +3633,7 @@ impl DataService {
 
 struct StreamCancelGuard<'a> {
     svc: &'a DataService,
+    conn_id: u64,
     stream_id: u64,
     flag: Arc<AtomicBool>,
 }
@@ -2900,7 +3645,7 @@ impl Drop for StreamCancelGuard<'_> {
             .inflight_streams
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        map.remove(&self.stream_id);
+        map.remove(&(self.conn_id, self.stream_id));
     }
 }
 

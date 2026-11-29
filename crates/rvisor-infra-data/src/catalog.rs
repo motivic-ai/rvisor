@@ -51,6 +51,14 @@ impl StoredValue {
     }
 
     #[inline]
+    pub fn blob_id(&self) -> Option<BlobId> {
+        match self {
+            Self::Spilled { blob_id, .. } => Some(*blob_id),
+            Self::Inline(_) | Self::SharedSlice { .. } => None,
+        }
+    }
+
+    #[inline]
     pub fn as_inline_slice(&self) -> Option<&[u8]> {
         match self {
             Self::Inline(v) => Some(v.as_slice()),

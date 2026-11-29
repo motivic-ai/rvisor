@@ -1,10 +1,12 @@
 //! High-throughput `Queue` primitive built on the Ring model with a shared consumer cursor,
 //! zero-overhead single-reader fast path, and competing multi-reader visibility leases + ack/nack.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
+
+use rvisor_blob::BlobId;
 
 use crate::catalog::{BlobSpiller, StoredValue};
 use crate::error::DataError;
@@ -134,6 +136,10 @@ impl QueueObject {
         self.cv.notify_all();
     }
 
+    pub fn is_closed(&self) -> bool {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).closed
+    }
+
     pub fn wake_waiters(&self) {
         let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if g.waiters > 0 {
@@ -141,7 +147,67 @@ impl QueueObject {
         }
     }
 
-    /// Enqueue a batch of payloads under one mutex acquisition.
+    /// Collect all live spilled [`BlobId`]s in both ready and in-flight entries (GC roots).
+    pub fn collect_live_blobs(&self, out: &mut HashSet<BlobId>) {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        for entry in &g.ready {
+            if let Some(id) = entry.payload.blob_id() {
+                out.insert(id);
+            }
+        }
+        for inf in g.in_flight.values() {
+            if let Some(id) = inf.entry.payload.blob_id() {
+                out.insert(id);
+            }
+        }
+    }
+
+    /// Reserve a contiguous range of `count` sequence numbers without exposing entries in `ready`
+    /// yet (used by durable `QueuePut` so `WAL_CMD_QUEUE_PUT` records the exact `first_seq`).
+    pub fn reserve_seq_range(&self, count: u64) -> u64 {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let first_seq = g.next_seq;
+        g.next_seq += count;
+        first_seq
+    }
+
+    /// Commit a batch of items at an explicit `first_seq` (used after durable WAL commit and
+    /// during deterministic WAL replay so sequence numbers stay identical across restarts).
+    pub fn commit_put_batch(&self, first_seq: u64, items: Vec<StoredValue>) -> QueuePutResp {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if items.is_empty() {
+            return QueuePutResp {
+                first_seq,
+                last_seq: first_seq,
+                backlog: g.ready.len() as u64,
+            };
+        }
+        let end_seq = first_seq + items.len() as u64;
+        if end_seq > g.next_seq {
+            g.next_seq = end_seq;
+        }
+        for (i, payload) in items.into_iter().enumerate() {
+            let seq = first_seq + i as u64;
+            g.total_enqueued += 1;
+            g.ready.push_back(QueueEntry {
+                seq,
+                attempts: 0,
+                payload,
+            });
+        }
+        let last_seq = end_seq - 1;
+        let backlog = g.ready.len() as u64;
+        if g.waiters > 0 {
+            self.cv.notify_all();
+        }
+        QueuePutResp {
+            first_seq,
+            last_seq,
+            backlog,
+        }
+    }
+
+    /// Enqueue a batch of payloads under one mutex acquisition (non-durable hot path).
     pub fn put_batch(&self, items: Vec<StoredValue>) -> QueuePutResp {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if items.is_empty() {
@@ -174,8 +240,176 @@ impl QueueObject {
         }
     }
 
+    /// Block until at least one item is ready (or closed / shutdown / deadline / cancelled).
+    pub fn wait_for_ready(
+        &self,
+        deadline: Instant,
+        clock: &dyn Clock,
+        shutdown: &AtomicBool,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<bool, DataError> {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if !g.expirations.is_empty() {
+                g.reap_expired_locked(clock.now_ms());
+            }
+            if !g.ready.is_empty() {
+                return Ok(true);
+            }
+            if g.closed || shutdown.load(Ordering::Relaxed) {
+                return Ok(false);
+            }
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                return Err(DataError::Cancelled("queue get cancelled".into()));
+            }
+            let now_inst = Instant::now();
+            if now_inst >= deadline {
+                return Ok(false);
+            }
+            let mut wait_dur = deadline.saturating_duration_since(now_inst);
+            if let Some(next_exp) = g.next_expiry_ms() {
+                let now_ms = clock.now_ms();
+                let until_exp = Duration::from_millis(next_exp.saturating_sub(now_ms).max(1));
+                if until_exp < wait_dur {
+                    wait_dur = until_exp;
+                }
+            }
+            g.waiters += 1;
+            let (next_g, _) = self
+                .cv
+                .wait_timeout(g, wait_dur)
+                .unwrap_or_else(|e| e.into_inner());
+            g = next_g;
+            g.waiters -= 1;
+        }
+    }
+
+    /// Peek fast-path (`single_reader` / `auto_ack`) items and encode them into `out` WITHOUT
+    /// popping them from `ready` (caller commits `WAL_CMD_QUEUE_ACK_SEQS` first, then calls
+    /// [`Self::commit_fast_path_pop`]).
+    pub fn peek_fast_path_into_writer(
+        &self,
+        max_items: u32,
+        clock: &dyn Clock,
+        spiller: &BlobSpiller,
+        out: &mut BinWriter,
+    ) -> Result<Vec<u64>, DataError> {
+        let limit = if max_items == 0 {
+            1
+        } else {
+            max_items as usize
+        };
+        let frame_budget = MAX_DATA_FRAME_LEN as usize;
+
+        let deferred_spilled: Option<Vec<(u64, u32, StoredValue)>>;
+        let mut peeked_seqs = Vec::new();
+        {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if !g.expirations.is_empty() {
+                g.reap_expired_locked(clock.now_ms());
+            }
+            if g.ready.is_empty() {
+                return Ok(peeked_seqs);
+            }
+            let mut wire_bytes = 4usize;
+            let mut count = 0usize;
+            let mut any_spilled = false;
+            while count < limit && count < g.ready.len() {
+                let item = &g.ready[count];
+                let item_wire = 24usize.saturating_add(item.payload.byte_len());
+                if count > 0 && wire_bytes.saturating_add(item_wire) > frame_budget {
+                    break;
+                }
+                if wire_bytes.saturating_add(item_wire) > frame_budget {
+                    return Err(DataError::InvalidFrame(format!(
+                        "queue entry {} ({} bytes) exceeds max frame size",
+                        item.seq,
+                        item.payload.byte_len()
+                    )));
+                }
+                if item.payload.is_spilled() {
+                    any_spilled = true;
+                }
+                wire_bytes += item_wire;
+                count += 1;
+            }
+            if !any_spilled {
+                out.reserve(wire_bytes);
+                out.write_u32(count as u32);
+                for item in g.ready.iter().take(count) {
+                    peeked_seqs.push(item.seq);
+                    out.write_u64(0);
+                    out.write_u64(item.seq);
+                    out.write_u32(item.attempts + 1);
+                    if let Some(slice) = item.payload.as_inline_slice() {
+                        out.write_bytes(slice);
+                    }
+                }
+                return Ok(peeked_seqs);
+            }
+            let mut items = Vec::with_capacity(count);
+            for item in g.ready.iter().take(count) {
+                peeked_seqs.push(item.seq);
+                items.push((item.seq, item.attempts + 1, item.payload.clone()));
+            }
+            deferred_spilled = Some(items);
+        }
+
+        if let Some(items) = deferred_spilled {
+            let mut resolved = Vec::with_capacity(items.len());
+            let mut actual_wire = 4usize;
+            for (seq, attempts, val) in items {
+                let bytes = spiller.resolve_to_vec(&val)?;
+                actual_wire = actual_wire.saturating_add(24).saturating_add(bytes.len());
+                if actual_wire > frame_budget {
+                    return Err(DataError::InvalidFrame(format!(
+                        "queue entry {seq} resolved payload exceeds max frame size"
+                    )));
+                }
+                resolved.push((seq, attempts, bytes));
+            }
+            out.reserve(actual_wire);
+            out.write_u32(resolved.len() as u32);
+            for (seq, attempts, bytes) in resolved {
+                out.write_u64(0);
+                out.write_u64(seq);
+                out.write_u32(attempts);
+                out.write_bytes(&bytes);
+            }
+        }
+        Ok(peeked_seqs)
+    }
+
+    /// Pop previously peeked and WAL-committed fast-path sequences from `ready`.
+    pub fn commit_fast_path_pop(&self, seqs: &[u64]) {
+        if seqs.is_empty() {
+            return;
+        }
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut remaining_fallback: Option<HashSet<u64, FastBuildHasher>> = None;
+        for &seq in seqs {
+            if g.ready.front().is_some_and(|e| e.seq == seq) {
+                g.ready.pop_front();
+                g.total_acked += 1;
+            } else {
+                remaining_fallback
+                    .get_or_insert_with(|| HashSet::with_hasher(FastBuildHasher::new()))
+                    .insert(seq);
+            }
+        }
+        if let Some(set) = remaining_fallback {
+            let before = g.ready.len();
+            g.ready.retain(|e| !set.contains(&e.seq));
+            let removed = before.saturating_sub(g.ready.len()) as u64;
+            g.total_acked += removed;
+        }
+    }
+
     /// Dequeue up to `max_items` messages, using the zero-claim single-reader fast path whenever
     /// `single_reader == true || auto_ack == true`, and encode directly into `out`.
+    ///
+    /// Resolves any spilled blobs BEFORE popping or claiming entries so a blob read error never
+    /// loses messages.
     #[allow(clippy::too_many_arguments)]
     pub fn get_into_writer(
         &self,
@@ -195,7 +429,7 @@ impl QueueObject {
         } else {
             max_items as usize
         };
-        let frame_budget = (MAX_DATA_FRAME_LEN as usize).saturating_sub(64);
+        let frame_budget = MAX_DATA_FRAME_LEN as usize;
         let clamped_wait = wait_ms.min(MAX_LONG_POLL_WAIT_MS);
         let deadline = if clamped_wait == 0 {
             None
@@ -203,117 +437,72 @@ impl QueueObject {
             Instant::now().checked_add(Duration::from_millis(u64::from(clamped_wait)))
         };
 
-        let mut delivered_seqs = Vec::new();
-        let deferred_spilled: Option<Vec<(u64, u64, u32, StoredValue)>>;
+        loop {
+            let mut delivered_seqs = Vec::new();
+            let peeked_spilled: Option<(bool, Vec<(u64, StoredValue)>)>;
 
-        {
-            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let fast_path = g.single_reader || auto_ack;
+            {
+                let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                let fast_path = g.single_reader || auto_ack;
 
-            loop {
-                if !g.expirations.is_empty() {
-                    g.reap_expired_locked(clock.now_ms());
-                }
-                if !g.ready.is_empty() {
-                    break;
-                }
-                if g.closed || shutdown.load(Ordering::Relaxed) {
-                    break;
-                }
-                if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-                    return Err(DataError::Cancelled("queue get cancelled".into()));
-                }
-                let Some(dl) = deadline else {
-                    break;
-                };
-                let now_inst = Instant::now();
-                if now_inst >= dl {
-                    break;
-                }
-                let mut wait_dur = dl.saturating_duration_since(now_inst);
-                if let Some(next_exp) = g.next_expiry_ms() {
-                    let now_ms = clock.now_ms();
-                    let until_exp = Duration::from_millis(next_exp.saturating_sub(now_ms).max(1));
-                    if until_exp < wait_dur {
-                        wait_dur = until_exp;
+                loop {
+                    if !g.expirations.is_empty() {
+                        g.reap_expired_locked(clock.now_ms());
                     }
-                }
-                g.waiters += 1;
-                let (next_g, _) = self
-                    .cv
-                    .wait_timeout(g, wait_dur)
-                    .unwrap_or_else(|e| e.into_inner());
-                g = next_g;
-                g.waiters -= 1;
-            }
-
-            if g.ready.is_empty() {
-                out.write_u32(0);
-                return Ok(delivered_seqs);
-            }
-
-            if fast_path {
-                // Single-reader / auto-ack fast path: drain directly from `ready` with ZERO
-                // in-flight map or timer allocations!
-                let mut wire_bytes = 4usize;
-                let mut count = 0usize;
-                let mut any_spilled = false;
-                while count < limit && count < g.ready.len() {
-                    let item = &g.ready[count];
-                    let item_wire = 24 + item.payload.byte_len(); // delivery_id(8)+seq(8)+attempts(4)+len(4)+bytes
-                    if count > 0 && wire_bytes + item_wire > frame_budget {
+                    if !g.ready.is_empty() {
                         break;
                     }
-                    if item.payload.is_spilled() {
-                        any_spilled = true;
+                    if g.closed || shutdown.load(Ordering::Relaxed) {
+                        break;
                     }
-                    wire_bytes += item_wire;
-                    count += 1;
-                }
-
-                if !any_spilled {
-                    out.reserve(wire_bytes);
-                    out.write_u32(count as u32);
-                    for _ in 0..count {
-                        let item = g.ready.pop_front().unwrap();
-                        g.total_acked += 1;
-                        delivered_seqs.push(item.seq);
-                        out.write_u64(0);
-                        out.write_u64(item.seq);
-                        out.write_u32(item.attempts + 1);
-                        if let Some(slice) = item.payload.as_inline_slice() {
-                            out.write_bytes(slice);
+                    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                        return Err(DataError::Cancelled("queue get cancelled".into()));
+                    }
+                    let Some(dl) = deadline else {
+                        break;
+                    };
+                    let now_inst = Instant::now();
+                    if now_inst >= dl {
+                        break;
+                    }
+                    let mut wait_dur = dl.saturating_duration_since(now_inst);
+                    if let Some(next_exp) = g.next_expiry_ms() {
+                        let now_ms = clock.now_ms();
+                        let until_exp =
+                            Duration::from_millis(next_exp.saturating_sub(now_ms).max(1));
+                        if until_exp < wait_dur {
+                            wait_dur = until_exp;
                         }
                     }
+                    g.waiters += 1;
+                    let (next_g, _) = self
+                        .cv
+                        .wait_timeout(g, wait_dur)
+                        .unwrap_or_else(|e| e.into_inner());
+                    g = next_g;
+                    g.waiters -= 1;
+                }
+
+                if g.ready.is_empty() {
+                    out.write_u32(0);
                     return Ok(delivered_seqs);
                 }
 
-                let mut items = Vec::with_capacity(count);
-                for _ in 0..count {
-                    let item = g.ready.pop_front().unwrap();
-                    g.total_acked += 1;
-                    delivered_seqs.push(item.seq);
-                    items.push((0u64, item.seq, item.attempts + 1, item.payload));
-                }
-                deferred_spilled = Some(items);
-            } else {
-                // Competing multi-reader path with visibility timeout & explicit ack/nack.
-                let now_ms = clock.now_ms();
-                let vis_ms = if visibility_timeout_ms == 0 {
-                    g.default_visibility_ms
-                } else {
-                    visibility_timeout_ms
-                };
-                let expires_at_ms = now_ms.saturating_add(vis_ms);
-
                 let mut wire_bytes = 4usize;
                 let mut count = 0usize;
                 let mut any_spilled = false;
                 while count < limit && count < g.ready.len() {
                     let item = &g.ready[count];
-                    let item_wire = 24 + item.payload.byte_len();
-                    if count > 0 && wire_bytes + item_wire > frame_budget {
+                    let item_wire = 24usize.saturating_add(item.payload.byte_len());
+                    if count > 0 && wire_bytes.saturating_add(item_wire) > frame_budget {
                         break;
+                    }
+                    if wire_bytes.saturating_add(item_wire) > frame_budget {
+                        return Err(DataError::InvalidFrame(format!(
+                            "queue entry {} ({} bytes) exceeds max frame size",
+                            item.seq,
+                            item.payload.byte_len()
+                        )));
                     }
                     if item.payload.is_spilled() {
                         any_spilled = true;
@@ -323,6 +512,30 @@ impl QueueObject {
                 }
 
                 if !any_spilled {
+                    if fast_path {
+                        out.reserve(wire_bytes);
+                        out.write_u32(count as u32);
+                        for _ in 0..count {
+                            let item = g.ready.pop_front().unwrap();
+                            g.total_acked += 1;
+                            delivered_seqs.push(item.seq);
+                            out.write_u64(0);
+                            out.write_u64(item.seq);
+                            out.write_u32(item.attempts + 1);
+                            if let Some(slice) = item.payload.as_inline_slice() {
+                                out.write_bytes(slice);
+                            }
+                        }
+                        return Ok(delivered_seqs);
+                    }
+
+                    let now_ms = clock.now_ms();
+                    let vis_ms = if visibility_timeout_ms == 0 {
+                        g.default_visibility_ms
+                    } else {
+                        visibility_timeout_ms
+                    };
+                    let expires_at_ms = now_ms.saturating_add(vis_ms);
                     out.reserve(wire_bytes);
                     out.write_u32(count as u32);
                     for _ in 0..count {
@@ -353,42 +566,138 @@ impl QueueObject {
                     return Ok(delivered_seqs);
                 }
 
-                let mut items = Vec::with_capacity(count);
-                for _ in 0..count {
-                    let mut item = g.ready.pop_front().unwrap();
-                    item.attempts += 1;
-                    let did = g.next_delivery_id;
-                    g.next_delivery_id += 1;
-                    let seq = item.seq;
-                    let attempts = item.attempts;
-                    let payload_clone = item.payload.clone();
-                    delivered_seqs.push(seq);
-                    g.expirations.insert((expires_at_ms, did), ());
-                    g.in_flight.insert(
-                        did,
-                        InFlightEntry {
-                            delivery_id: did,
-                            consumer_id: consumer_id.to_owned(),
-                            expires_at_ms,
-                            entry: item,
-                        },
-                    );
-                    items.push((did, seq, attempts, payload_clone));
+                // Spilled path: peek without popping or claiming so a blob read error never loses
+                // messages!
+                let mut peeked = Vec::with_capacity(count);
+                for item in g.ready.iter().take(count) {
+                    peeked.push((item.seq, item.payload.clone()));
                 }
-                deferred_spilled = Some(items);
+                peeked_spilled = Some((fast_path, peeked));
             }
-        }
 
-        if let Some(items) = deferred_spilled {
-            out.write_u32(items.len() as u32);
-            for (did, seq, attempts, val) in items {
-                out.write_u64(did);
-                out.write_u64(seq);
-                out.write_u32(attempts);
-                spiller.write_resolved_bytes(&val, out)?;
+            if let Some((fast_path, peeked)) = peeked_spilled {
+                let mut resolved_map: HashMap<u64, Vec<u8>, FastBuildHasher> =
+                    HashMap::with_capacity_and_hasher(peeked.len(), FastBuildHasher::new());
+                let mut resolved_order = Vec::with_capacity(peeked.len());
+                let mut actual_wire = 4usize;
+                for (seq, val) in peeked {
+                    let bytes = spiller.resolve_to_vec(&val)?;
+                    actual_wire = actual_wire.saturating_add(24).saturating_add(bytes.len());
+                    if actual_wire > frame_budget {
+                        return Err(DataError::InvalidFrame(format!(
+                            "queue entry {seq} resolved payload exceeds max frame size"
+                        )));
+                    }
+                    resolved_order.push(seq);
+                    resolved_map.insert(seq, bytes);
+                }
+
+                // Re-acquire lock and pop/claim only the entries we resolved that are still at the
+                // front of `ready`.
+                let mut claimed: Vec<(u64, u64, u32, Vec<u8>)> =
+                    Vec::with_capacity(resolved_order.len());
+                {
+                    let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    let now_ms = clock.now_ms();
+                    let vis_ms = if visibility_timeout_ms == 0 {
+                        g.default_visibility_ms
+                    } else {
+                        visibility_timeout_ms
+                    };
+                    let expires_at_ms = now_ms.saturating_add(vis_ms);
+
+                    for seq in resolved_order {
+                        let Some(pos) = g.ready.iter().position(|e| e.seq == seq) else {
+                            continue;
+                        };
+                        let mut item = g.ready.remove(pos).unwrap();
+                        let bytes = resolved_map.remove(&seq).unwrap();
+                        if fast_path {
+                            g.total_acked += 1;
+                            delivered_seqs.push(seq);
+                            claimed.push((0, seq, item.attempts + 1, bytes));
+                        } else {
+                            item.attempts += 1;
+                            let did = g.next_delivery_id;
+                            g.next_delivery_id += 1;
+                            let attempts = item.attempts;
+                            delivered_seqs.push(seq);
+                            g.expirations.insert((expires_at_ms, did), ());
+                            g.in_flight.insert(
+                                did,
+                                InFlightEntry {
+                                    delivery_id: did,
+                                    consumer_id: consumer_id.to_owned(),
+                                    expires_at_ms,
+                                    entry: item,
+                                },
+                            );
+                            claimed.push((did, seq, attempts, bytes));
+                        }
+                    }
+                    if claimed.is_empty() && !g.ready.is_empty() {
+                        // Concurrent consumer claimed all peeked items while we resolved blobs;
+                        // retry on the next ready items!
+                        continue;
+                    }
+                }
+
+                out.write_u32(claimed.len() as u32);
+                for (did, seq, attempts, bytes) in claimed {
+                    out.write_u64(did);
+                    out.write_u64(seq);
+                    out.write_u32(attempts);
+                    out.write_bytes(&bytes);
+                }
+                return Ok(delivered_seqs);
             }
         }
-        Ok(delivered_seqs)
+    }
+
+    /// Inspect sequence numbers of currently in-flight `delivery_ids` WITHOUT removing them
+    /// (used by durable `QueueAck` so WAL commit precedes in-memory mutation).
+    pub fn peek_ack_seqs(&self, delivery_ids: &[u64]) -> Vec<u64> {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut seen = HashSet::with_hasher(FastBuildHasher::new());
+        let mut seqs = Vec::with_capacity(delivery_ids.len());
+        for &did in delivery_ids {
+            if let Some(inf) = g.in_flight.get(&did)
+                && seen.insert(inf.entry.seq)
+            {
+                seqs.push(inf.entry.seq);
+            }
+        }
+        seqs
+    }
+
+    /// Commit a WAL-persisted `QueueAck` for `delivery_ids` / `seqs`, also removing any seq that
+    /// expired back to `ready` during the WAL fsync so memory strictly matches WAL replay.
+    pub fn commit_ack_dids_and_seqs(&self, delivery_ids: &[u64], seqs: &[u64]) -> u32 {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut acked = 0u32;
+        let mut acked_set = HashSet::with_hasher(FastBuildHasher::new());
+        for &did in delivery_ids {
+            if let Some(inf) = g.in_flight.remove(&did) {
+                g.expirations.remove(&(inf.expires_at_ms, inf.delivery_id));
+                g.total_acked += 1;
+                acked += 1;
+                acked_set.insert(inf.entry.seq);
+            }
+        }
+        let mut missing_seqs = HashSet::with_hasher(FastBuildHasher::new());
+        for &s in seqs {
+            if !acked_set.contains(&s) {
+                missing_seqs.insert(s);
+            }
+        }
+        if !missing_seqs.is_empty() {
+            let before = g.ready.len();
+            g.ready.retain(|e| !missing_seqs.contains(&e.seq));
+            let removed = before.saturating_sub(g.ready.len()) as u32;
+            g.total_acked += u64::from(removed);
+            acked += removed;
+        }
+        acked
     }
 
     /// Acknowledge in-flight deliveries, permanently removing them.

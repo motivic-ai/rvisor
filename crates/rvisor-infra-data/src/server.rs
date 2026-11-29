@@ -9,22 +9,26 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use crate::error::{DataError, StatusCode};
 use crate::proto::{
-    BinWriter, FLAG_CANCEL, FRAME_HEADER_LEN, FrameHeader, Opcode, RawFrameHeader, write_frame,
-    write_raw_error_frame,
+    BinWriter, FLAG_CANCEL, FRAME_HEADER_LEN, FrameHeader, MAX_DATA_FRAME_LEN, Opcode,
+    RawFrameHeader, write_frame, write_raw_error_frame,
 };
 use crate::service::DataService;
+
+/// Default upper bound on concurrent accepted client connections.
+pub const DEFAULT_MAX_CONNECTIONS: usize = 1024;
 
 const ACCEPT_POLL_SLEEP: Duration = Duration::from_millis(5);
 const IDLE_READ_TIMEOUT: Duration = Duration::from_millis(100);
 const ACTIVE_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const REAPER_INTERVAL: Duration = Duration::from_millis(25);
 const IO_BUF_CAPACITY: usize = 256 * 1024;
+const MAX_RETAINED_REQ_BUF_CAP: usize = 1024 * 1024;
 
 /// Requested listen endpoint parsed from `--listen`.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -87,6 +91,7 @@ pub struct DataServer {
     listener: Listener,
     bound: BoundAddress,
     service: Arc<DataService>,
+    max_connections: usize,
 }
 
 impl DataServer {
@@ -101,6 +106,7 @@ impl DataServer {
                     listener: Listener::Tcp(listener),
                     bound: BoundAddress::Tcp(local),
                     service,
+                    max_connections: DEFAULT_MAX_CONNECTIONS,
                 })
             }
             #[cfg(unix)]
@@ -119,9 +125,21 @@ impl DataServer {
                     listener: Listener::Unix(listener, path.clone()),
                     bound: BoundAddress::Unix(path),
                     service,
+                    max_connections: DEFAULT_MAX_CONNECTIONS,
                 })
             }
         }
+    }
+
+    /// Configure the maximum number of concurrent accepted client connections (default: `1024`).
+    pub fn with_max_connections(mut self, max_connections: usize) -> Self {
+        self.max_connections = max_connections.max(1);
+        self
+    }
+
+    /// Return the configured maximum number of concurrent client connections.
+    pub fn max_connections(&self) -> usize {
+        self.max_connections
     }
 
     /// Return the actual bound address (resolving ephemeral TCP port `0`).
@@ -129,7 +147,8 @@ impl DataServer {
         &self.bound
     }
 
-    /// Atomically write [`Self::bound_addr`] to `path` via temp file + `sync_all` + `rename`.
+    /// Atomically write [`Self::bound_addr`] to `path` via temp file + `sync_all` + `rename`,
+    /// cleaning up the temp file on any write, sync, or rename error.
     pub fn write_addr_file(&self, path: &Path) -> Result<(), DataError> {
         static SEQ: AtomicU64 = AtomicU64::new(0);
         if let Some(parent) = path.parent()
@@ -148,15 +167,21 @@ impl DataServer {
                 .open(&candidate)
             {
                 Ok(mut f) => {
-                    writeln!(f, "{}", self.bound)?;
-                    f.sync_all()?;
+                    if let Err(e) = writeln!(f, "{}", self.bound).and_then(|()| f.sync_all()) {
+                        drop(f);
+                        let _ = fs::remove_file(&candidate);
+                        return Err(DataError::Io(e.to_string()));
+                    }
                     break candidate;
                 }
                 Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(DataError::Io(e.to_string())),
             }
         };
-        fs::rename(&tmp, path)?;
+        if let Err(e) = fs::rename(&tmp, path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(DataError::Io(e.to_string()));
+        }
         Ok(())
     }
 
@@ -165,7 +190,12 @@ impl DataServer {
         let reaper_svc = Arc::clone(&self.service);
         let reaper_stop = Arc::clone(&stop);
         let reaper = spawn_reaper_thread(reaper_svc, reaper_stop);
-        let res = run_accept_loop(self.listener, Arc::clone(&self.service), Arc::clone(&stop));
+        let res = run_accept_loop(
+            self.listener,
+            Arc::clone(&self.service),
+            Arc::clone(&stop),
+            self.max_connections,
+        );
         stop.store(true, Ordering::SeqCst);
         self.service.signal_shutdown();
         let _ = reaper.join();
@@ -253,23 +283,66 @@ fn spawn_reaper_thread(service: Arc<DataService>, stop: Arc<AtomicBool>) -> Join
         .expect("spawn data reaper thread")
 }
 
+struct ConnSlotGuard {
+    active: Arc<AtomicUsize>,
+}
+
+impl ConnSlotGuard {
+    fn try_acquire(active: &Arc<AtomicUsize>, max: usize) -> Option<Self> {
+        let mut cur = active.load(Ordering::Acquire);
+        loop {
+            if cur >= max {
+                return None;
+            }
+            match active.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => {
+                    return Some(Self {
+                        active: Arc::clone(active),
+                    });
+                }
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
+
+impl Drop for ConnSlotGuard {
+    fn drop(&mut self) {
+        self.active.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 fn run_accept_loop(
     listener: Listener,
     service: Arc<DataService>,
     stop: Arc<AtomicBool>,
+    max_connections: usize,
 ) -> Result<(), DataError> {
+    static NEXT_CONN_ID: AtomicU64 = AtomicU64::new(1);
+    let active_conns = Arc::new(AtomicUsize::new(0));
     let mut workers: Vec<JoinHandle<()>> = Vec::new();
     while !stop.load(Ordering::Relaxed) {
         match &listener {
             Listener::Tcp(tcp) => match tcp.accept() {
                 Ok((stream, _peer)) => {
+                    let Some(slot) = ConnSlotGuard::try_acquire(&active_conns, max_connections)
+                    else {
+                        // Shed excess connection cleanly without spawning an OS thread.
+                        drop(stream);
+                        workers.retain(|h| !h.is_finished());
+                        continue;
+                    };
                     let _ = stream.set_nonblocking(false);
                     let _ = stream.set_nodelay(true);
+                    let conn_id = NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed);
                     let svc = Arc::clone(&service);
                     let stop_conn = Arc::clone(&stop);
                     if let Ok(h) = thread::Builder::new()
                         .name("rvisor-data-conn".into())
-                        .spawn(move || handle_connection(ConnStream::Tcp(stream), svc, stop_conn))
+                        .spawn(move || {
+                            let _slot = slot;
+                            handle_connection(conn_id, ConnStream::Tcp(stream), svc, stop_conn);
+                        })
                     {
                         workers.push(h);
                     }
@@ -283,12 +356,22 @@ fn run_accept_loop(
             #[cfg(unix)]
             Listener::Unix(unix, _) => match unix.accept() {
                 Ok((stream, _peer)) => {
+                    let Some(slot) = ConnSlotGuard::try_acquire(&active_conns, max_connections)
+                    else {
+                        drop(stream);
+                        workers.retain(|h| !h.is_finished());
+                        continue;
+                    };
                     let _ = stream.set_nonblocking(false);
+                    let conn_id = NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed);
                     let svc = Arc::clone(&service);
                     let stop_conn = Arc::clone(&stop);
                     if let Ok(h) = thread::Builder::new()
                         .name("rvisor-data-conn".into())
-                        .spawn(move || handle_connection(ConnStream::Unix(stream), svc, stop_conn))
+                        .spawn(move || {
+                            let _slot = slot;
+                            handle_connection(conn_id, ConnStream::Unix(stream), svc, stop_conn);
+                        })
                     {
                         workers.push(h);
                     }
@@ -448,18 +531,26 @@ fn read_payload_interruptible(
     Ok(())
 }
 
-fn may_block(opcode: Opcode) -> bool {
-    matches!(
-        opcode,
-        Opcode::RingFetch
-            | Opcode::QueueGet
-            | Opcode::LockAcquire
-            | Opcode::FutureAwait
-            | Opcode::FutureSubscribe
-    )
+/// Returns `true` ONLY when a COMPLETE next `RVDT` frame (24-byte header + full payload) is
+/// already sitting in `reader.buffer()`, so reading the next frame cannot block on the socket!
+#[inline]
+fn has_complete_buffered_frame(buf: &[u8]) -> bool {
+    if buf.len() < FRAME_HEADER_LEN {
+        return false;
+    }
+    let payload_len = u32::from_le_bytes([buf[20], buf[21], buf[22], buf[23]]) as usize;
+    if payload_len > MAX_DATA_FRAME_LEN as usize {
+        return false;
+    }
+    buf.len() >= FRAME_HEADER_LEN.saturating_add(payload_len)
 }
 
-fn handle_connection(stream: ConnStream, service: Arc<DataService>, stop: Arc<AtomicBool>) {
+fn handle_connection(
+    conn_id: u64,
+    stream: ConnStream,
+    service: Arc<DataService>,
+    stop: Arc<AtomicBool>,
+) {
     let _ = stream.set_read_timeout(Some(IDLE_READ_TIMEOUT));
     let _ = stream.set_write_timeout(Some(ACTIVE_WRITE_TIMEOUT));
     let Ok(write_stream) = stream.try_clone() else {
@@ -473,6 +564,14 @@ fn handle_connection(stream: ConnStream, service: Arc<DataService>, stop: Arc<At
     let mut err_writer = BinWriter::with_capacity(512);
 
     while !stop.load(Ordering::Relaxed) {
+        // NEVER block on socket reads while buffered responses are waiting in `writer`!
+        if !writer.buffer().is_empty()
+            && !has_complete_buffered_frame(reader.buffer())
+            && writer.flush().is_err()
+        {
+            break;
+        }
+
         let hdr_bytes = match read_header_interruptible(&mut reader, &stop) {
             Ok(Some(b)) => b,
             Ok(None) => break,
@@ -498,6 +597,13 @@ fn handle_connection(stream: ConnStream, service: Arc<DataService>, stop: Arc<At
         }
 
         let payload_len = raw.payload_len as usize;
+        if payload_len > 0
+            && reader.buffer().len() < payload_len
+            && !writer.buffer().is_empty()
+            && writer.flush().is_err()
+        {
+            break;
+        }
         req_payload.clear();
         req_payload.resize(payload_len, 0);
         if payload_len > 0
@@ -529,20 +635,24 @@ fn handle_connection(stream: ConnStream, service: Arc<DataService>, stop: Arc<At
                 {
                     break;
                 }
-                if reader.buffer().is_empty() && writer.flush().is_err() {
+                if !has_complete_buffered_frame(reader.buffer()) && writer.flush().is_err() {
                     break;
                 }
                 continue;
             }
         };
 
-        // Flush any buffered pipelined responses before parking on a blocking long-poll op.
-        if may_block(hdr.opcode) && !writer.buffer().is_empty() && writer.flush().is_err() {
+        // Flush any buffered pipelined responses before parking on a blocking or slow op
+        // (long-poll, FLAG_DURABLE, Lock/Future, durable_default, or Global remote forward!).
+        if !writer.buffer().is_empty()
+            && service.may_block_or_slow_op(hdr.opcode, hdr.flags, &req_payload)
+            && writer.flush().is_err()
+        {
             break;
         }
 
         if (hdr.flags & FLAG_CANCEL) != 0 && hdr.opcode != Opcode::CancelStream {
-            service.cancel_stream(hdr.stream_id);
+            service.cancel_stream_for_conn(conn_id, hdr.stream_id);
             let err = DataError::Cancelled(format!("stream {} cancelled", hdr.stream_id));
             if write_raw_error_frame(
                 &mut writer,
@@ -555,31 +665,52 @@ fn handle_connection(stream: ConnStream, service: Arc<DataService>, stop: Arc<At
             {
                 break;
             }
-            if reader.buffer().is_empty() && writer.flush().is_err() {
+            if !has_complete_buffered_frame(reader.buffer()) && writer.flush().is_err() {
                 break;
             }
             continue;
         }
 
-        let (result, recycled_buf) = service.dispatch_frame(
+        let (result, recycled_buf) = service.dispatch_frame_for_conn(
+            conn_id,
             hdr.opcode,
             hdr.flags,
             hdr.stream_id,
             req_payload,
             &mut resp_writer,
         );
-        req_payload = recycled_buf;
+        req_payload = if recycled_buf.capacity() > MAX_RETAINED_REQ_BUF_CAP {
+            Vec::with_capacity(64 * 1024)
+        } else {
+            recycled_buf
+        };
 
         let write_res = match result {
             Ok(()) => {
                 let payload = resp_writer.as_slice();
-                let resp_hdr = FrameHeader::response(
-                    hdr.opcode,
-                    StatusCode::Ok,
-                    hdr.stream_id,
-                    payload.len() as u32,
-                );
-                write_frame(&mut writer, &resp_hdr, payload)
+                if payload.len() > MAX_DATA_FRAME_LEN as usize {
+                    // Never drop the connection silently on response FrameTooLarge: return a clean
+                    // InvalidFrame error response frame so stream framing stays intact!
+                    let err = DataError::InvalidFrame(format!(
+                        "response payload length {} exceeds max {MAX_DATA_FRAME_LEN}",
+                        payload.len()
+                    ));
+                    write_raw_error_frame(
+                        &mut writer,
+                        hdr.opcode as u16,
+                        hdr.stream_id,
+                        &err,
+                        &mut err_writer,
+                    )
+                } else {
+                    let resp_hdr = FrameHeader::response(
+                        hdr.opcode,
+                        StatusCode::Ok,
+                        hdr.stream_id,
+                        payload.len() as u32,
+                    );
+                    write_frame(&mut writer, &resp_hdr, payload)
+                }
             }
             Err(err) => write_raw_error_frame(
                 &mut writer,
@@ -593,9 +724,9 @@ fn handle_connection(stream: ConnStream, service: Arc<DataService>, stop: Arc<At
             break;
         }
 
-        // Smart pipelined flush: flush immediately when no further request bytes are buffered,
-        // otherwise batch-write multiple pipelined responses in one write syscall!
-        if reader.buffer().is_empty() && writer.flush().is_err() {
+        // Smart pipelined flush: ONLY skip flushing when a COMPLETE next frame is already
+        // buffered in `reader.buffer()`!
+        if !has_complete_buffered_frame(reader.buffer()) && writer.flush().is_err() {
             break;
         }
     }

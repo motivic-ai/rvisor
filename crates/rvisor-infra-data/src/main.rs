@@ -21,8 +21,8 @@ use std::sync::Arc;
 
 use rvisor_blob::{BlobStore, LocalDirStore, MemoryStore};
 use rvisor_infra_data::{
-    DEFAULT_BLOB_SPILL_THRESHOLD, DataServer, DataService, DataServiceConfig, DurabilityMode,
-    ListenEndpoint, LocalWalDataLog, SystemClock,
+    DEFAULT_BLOB_SPILL_THRESHOLD, DEFAULT_MAX_CONNECTIONS, DataServer, DataService,
+    DataServiceConfig, DurabilityMode, ListenEndpoint, LocalWalDataLog, SystemClock,
 };
 
 struct CliArgs {
@@ -36,6 +36,7 @@ struct CliArgs {
     peers: Vec<String>,
     remote_regions: HashMap<String, String>,
     blob_spill_threshold: usize,
+    max_connections: usize,
 }
 
 fn usage() -> &'static str {
@@ -52,6 +53,7 @@ fn usage() -> &'static str {
        --peer <addr>                    Regional replication peer address (repeatable)\n\
        --remote-region <name=addr>      Remote regional leader endpoint (repeatable)\n\
        --blob-spill-threshold <bytes>   Large-value blob spill threshold in bytes (default: 65536)\n\
+       --max-connections <count>        Maximum concurrent client connections (default: 1024)\n\
        -h, --help                       Print this help message and exit\n"
 }
 
@@ -66,6 +68,7 @@ fn parse_args(args: &[String]) -> Result<Option<CliArgs>, String> {
     let mut peers = Vec::new();
     let mut remote_regions = HashMap::new();
     let mut blob_spill_threshold = DEFAULT_BLOB_SPILL_THRESHOLD;
+    let mut max_connections = DEFAULT_MAX_CONNECTIONS;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -135,6 +138,15 @@ fn parse_args(args: &[String]) -> Result<Option<CliArgs>, String> {
                     .parse::<usize>()
                     .map_err(|_| format!("invalid --blob-spill-threshold `{v}`"))?;
             }
+            "--max-connections" => {
+                let v = next_val()?;
+                max_connections = v
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --max-connections `{v}`"))?;
+                if max_connections == 0 {
+                    return Err("--max-connections must be >= 1".into());
+                }
+            }
             other => {
                 return Err(format!(
                     "unknown argument `{other}`\n\n{}",
@@ -173,6 +185,7 @@ fn parse_args(args: &[String]) -> Result<Option<CliArgs>, String> {
         peers,
         remote_regions,
         blob_spill_threshold,
+        max_connections,
     }))
 }
 
@@ -218,8 +231,9 @@ fn run() -> Result<(), String> {
 
     let endpoint = ListenEndpoint::parse(&cli.listen)
         .map_err(|e| format!("invalid --listen endpoint: {e}"))?;
-    let server =
-        DataServer::bind(endpoint, service).map_err(|e| format!("failed to bind listener: {e}"))?;
+    let server = DataServer::bind(endpoint, service)
+        .map_err(|e| format!("failed to bind listener: {e}"))?
+        .with_max_connections(cli.max_connections);
 
     if let Some(ref addr_file) = cli.addr_file {
         server

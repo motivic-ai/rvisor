@@ -4,7 +4,7 @@
 //!
 //! Run in release mode to capture reproducible numbers for `BENCHMARKS.md`:
 //! ```sh
-//! cargo test --release -p rvisor-infra-data --test bench -- --nocapture --test-threads=1
+//! cargo test --release -p rvisor-infra-data --test bench -- --ignored --nocapture --test-threads=1
 //! ```
 
 use std::fs;
@@ -67,7 +67,23 @@ fn spawn_bench_server(
     (handle, client)
 }
 
+/// Fast deterministic smoke test (no timing assertions) run in default `cargo test --workspace`.
 #[test]
+fn bench_harness_smoke() {
+    let (_mem_srv, mut mem_c) = spawn_bench_server(DurabilityMode::InMemory, None);
+    let ring = mem_c
+        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Ring, "smoke", "ring"))
+        .unwrap();
+    let app = mem_c
+        .ring_append_batch(ring.object_id, &[b"a", b"b"], false)
+        .unwrap();
+    assert_eq!(app.tail_seq, 2);
+    let fetched = mem_c.ring_fetch(ring.object_id, "r", 0, 10, 0, 0).unwrap();
+    assert_eq!(fetched.items.len(), 2);
+}
+
+#[test]
+#[ignore = "benchmark: run with cargo test --release -p rvisor-infra-data --test bench -- --ignored --nocapture --test-threads=1"]
 fn bench_tcp_loopback_scoreboard() {
     let tmp = TempDirGuard::new("scoreboard");
     let (_mem_srv, mut mem_c) = spawn_bench_server(DurabilityMode::InMemory, None);
@@ -207,10 +223,12 @@ fn bench_tcp_loopback_scoreboard() {
         mr_mps,
         sr_mps / mr_mps.max(1.0)
     );
-    assert!(
-        sr_mps > mr_mps,
-        "single-reader fast path ({sr_mps:.0}) should beat competing multi-reader ({mr_mps:.0})"
-    );
+    if !cfg!(debug_assertions) {
+        assert!(
+            sr_mps > mr_mps,
+            "single-reader fast path ({sr_mps:.0}) should beat competing multi-reader ({mr_mps:.0})"
+        );
+    }
 
     // 3. Dict batched put/get (durable=false vs durable=true WAL fdatasync)
     let dict_mem = mem_c
