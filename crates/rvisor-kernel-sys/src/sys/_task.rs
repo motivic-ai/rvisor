@@ -34,7 +34,8 @@ pub(crate) fn self_tid(ctx: &SyscallCtx<'_>) -> u32 {
         .map_or(0, |m| m.tid)
 }
 
-/// Resolve `pid` (`0` = caller) to a live thread group.
+/// Resolve `pid` (`0` = caller) to a live thread group. As on Linux, the TID of
+/// a non-leader thread names that thread's process.
 pub(crate) fn target_thread_group(
     ctx: &SyscallCtx<'_>,
     pid: i32,
@@ -45,6 +46,10 @@ pub(crate) fn target_thread_group(
         p => ctx
             .tasks
             .find_thread_group_by_pid(p as u32)
+            .or_else(|| {
+                let task = ctx.tasks.find_task_by_tid(p as u32)?;
+                Some(ctx.tasks.task_meta(ctx.thread, task)?.thread_group)
+            })
             .ok_or(Errno::ESRCH),
     }
 }

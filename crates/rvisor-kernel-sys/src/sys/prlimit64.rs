@@ -1,7 +1,9 @@
 //! `prlimit64(2)` — get and/or set a process's resource limit (`pid` 0 = caller).
 //!
-//! Limits are stored per thread group and inherited by children; only
-//! `RLIMIT_NOFILE` is enforced (through the caller's `FdTable`).
+//! Limits are stored per thread group and inherited by children. Only
+//! `RLIMIT_NOFILE` is enforced, and only for the caller's own process (through
+//! its `FdTable`): setting it on another process records the value without
+//! changing that process's descriptor ceiling.
 use crate::sys::_task::{do_prlimit, read_rlimit, write_rlimit};
 use crate::sys::_task::target_thread_group;
 use rvisor_kernel_arch::arm64::syscall::SYS_PRLIMIT64 as SYS_PRLIMIT64_ARM64;

@@ -1,8 +1,10 @@
 //! `rt_sigtimedwait(2)` — synchronously accept a pending signal from `set`.
 //!
 //! Dequeues the lowest pending signal in `set` (blocked or not). Otherwise the
-//! signals in `set` are unblocked while waiting, as Linux does with
-//! `real_blocked`, and the original mask is restored before returning. Timeout
+//! signals in `set` are unblocked while waiting and recorded as the task's
+//! sigwait set (Linux `real_blocked`), so a default-ignored signal such as
+//! `SIGCHLD` sent meanwhile is queued rather than discarded; the original mask
+//! is restored before returning. Timeout
 //! expiry is `EAGAIN`; any other signal is `-EINTR`. A stop-the-world unwind keeps
 //! the absolute deadline in the `RestartRecord`.
 use rvisor_kernel_abi::errno::Errno;
@@ -59,6 +61,7 @@ pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
     }
 
     let old_mask = ctx.tasks.blocked_mask(ctx.owner);
+    ctx.tasks.set_sigwait_set(ctx.owner, set);
     ctx.tasks
         .set_blocked_mask(ctx.owner, SigSet(old_mask.0 & !set.0));
     let task = ctx.owner.handle();
@@ -73,6 +76,7 @@ pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
         }
     };
     ctx.tasks.set_blocked_mask(ctx.owner, old_mask);
+    ctx.tasks.set_sigwait_set(ctx.owner, SigSet::EMPTY);
 
     if let Some(out) = take_signal(ctx, set, info_ptr) {
         return out;

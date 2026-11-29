@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_abi::mm::{MAP_ANONYMOUS, MAP_PRIVATE, PROT_READ, PROT_WRITE};
 use rvisor_kernel_abi::signal::{
-    KernelSigAction, SA_RESTART, SA_RESTORER, SA_SIGINFO, SI_TKILL, SIGKILL, SIGUSR1, SIGUSR2,
-    SigSet,
+    KernelSigAction, SA_RESTART, SA_RESTORER, SA_SIGINFO, SI_TKILL, SIGCHLD, SIGKILL, SIGUSR1,
+    SIGUSR2, SigSet,
 };
 use rvisor_kernel_abi::time::{CLOCK_MONOTONIC, CLOCK_MONOTONIC_RAW, CLOCK_REALTIME};
 use rvisor_kernel_arch::arm64::{ARM64_LAYOUT, Arm64};
@@ -679,6 +679,18 @@ fn futex_value_mismatch_alignment_and_unsupported_ops() {
             err(Errno::EFAULT),
             "unmapped futex word"
         );
+        let cmp = u64::from(FUTEX_CMP_REQUEUE);
+        assert_eq!(
+            call(&mut env, "futex", a(&[0x10, cmp, 1, 1, word, 0])),
+            err(Errno::EFAULT),
+            "CMP_REQUEUE on an unmapped word"
+        );
+        let fresh = map_rw(&env, PAGE_U64);
+        assert_eq!(
+            call(&mut env, "futex", a(&[fresh, cmp, 1, 1, word, 0])),
+            SyscallOutcome::Return(0),
+            "CMP_REQUEUE faults an untouched page in and compares zero"
+        );
         let ts = word + 64;
         write(&env, ts, &[0u8; 8]);
         write(&env, ts + 8, &2_000_000_000u64.to_le_bytes());
@@ -1015,6 +1027,34 @@ fn kill_tkill_tgkill_argument_and_target_checks() {
             "-1: nobody else"
         );
 
+        // A non-leader TID names its whole process (process-directed queue).
+        let peer = spawn_thread(&env);
+        let ptid = u64::from(peer.tid);
+        set_blocked(&mut env, SigSet::of(SIGUSR2));
+        assert_eq!(
+            call(&mut env, "kill", a(&[ptid, 0])),
+            SyscallOutcome::Return(0)
+        );
+        assert_eq!(
+            call(&mut env, "getpgid", a(&[ptid])),
+            SyscallOutcome::Return(tgid)
+        );
+        assert_eq!(
+            call(&mut env, "kill", a(&[ptid, SIGUSR2 as u64])),
+            SyscallOutcome::Return(0)
+        );
+        assert!(
+            env.tasks
+                .pending_signals(env.owner_ref(), &env.thread)
+                .contains(SIGUSR2)
+        );
+        let owner = env.owner.as_ref().unwrap();
+        let got = env
+            .tasks
+            .dequeue_signal_in_set(owner, &env.thread, SigSet::of(SIGUSR2));
+        assert_eq!(got.map(|i| i.signo), Some(SIGUSR2));
+        retire(&env, peer);
+
         // kill(0, sig) reaches the caller's process group; -pgid names another group.
         set_blocked(&mut env, SigSet::of(SIGUSR1));
         assert_eq!(
@@ -1292,6 +1332,71 @@ fn rt_sigtimedwait_takes_pending_times_out_and_wakes_cross_thread() {
         );
         retire(&env, sender);
         env.teardown();
+    }
+}
+
+/// Review of #290, blocking 1: a default-ignored signal (`SIGCHLD` at `SIG_DFL`)
+/// sent while `rt_sigtimedwait` has it unblocked must be queued, not discarded,
+/// through both the thread-directed and the process-directed send paths.
+#[test]
+fn rt_sigtimedwait_receives_default_ignored_signal_sent_while_waiting() {
+    for arch in ARCHES {
+        for process_directed in [false, true] {
+            let mut env = new_env(arch);
+            let buf = map_rw(&env, PAGE_U64);
+            let (set, ts) = (buf, buf + 64);
+            let (tid, tgid) = (u64::from(env.tid), u64::from(env.tgid));
+            set_blocked(&mut env, SigSet::of(SIGCHLD));
+            write(&env, set, &SigSet::of(SIGCHLD).0.to_le_bytes());
+            write_timespec(&env, ts, 5_000_000_000);
+            let mut sender = spawn_thread(&env);
+            std::thread::scope(|s| {
+                let mm: &dyn GuestMm = &env.mm;
+                let tasks: &TaskTables = &env.tasks;
+                let as_handle = env.as_handle;
+                let quiescence = Arc::clone(&env.quiescence);
+                let sender = &mut sender;
+                let main_task = env.task;
+                s.spawn(move || {
+                    let mut thread = quiescence.register();
+                    wait_until("main waiting", || {
+                        tasks.waiters().is_in_interruptible_wait(main_task)
+                    });
+                    with_peer_ctx(mm, tasks, as_handle, sender, &mut thread, |ctx| {
+                        let out = if process_directed {
+                            dispatch(ctx, "kill", a(&[tgid, SIGCHLD as u64]))
+                        } else {
+                            dispatch(ctx, "tkill", a(&[tid, SIGCHLD as u64]))
+                        };
+                        assert_eq!(out, SyscallOutcome::Return(0));
+                    });
+                });
+                let t0 = Instant::now();
+                assert_eq!(
+                    dispatch(&mut main_ctx!(env), "rt_sigtimedwait", a(&[set, 0, ts, 8])),
+                    SyscallOutcome::Return(SIGCHLD as u64),
+                    "{arch:?} process_directed={process_directed}"
+                );
+                assert!(
+                    t0.elapsed() < Duration::from_secs(4),
+                    "woken, not timed out"
+                );
+            });
+            assert_eq!(blocked(&env), SigSet::of(SIGCHLD));
+            // Once the wait is over an unblocked default-ignored signal is dropped again.
+            set_blocked(&mut env, SigSet::EMPTY);
+            assert_eq!(
+                call(&mut env, "tkill", a(&[tid, SIGCHLD as u64])),
+                SyscallOutcome::Return(0)
+            );
+            assert!(
+                !env.tasks
+                    .pending_signals(env.owner_ref(), &env.thread)
+                    .contains(SIGCHLD)
+            );
+            retire(&env, sender);
+            env.teardown();
+        }
     }
 }
 
@@ -1984,8 +2089,22 @@ fn fixed_root_identity() {
             call(&mut env, "setgroups", a(&[0, 0])),
             SyscallOutcome::Return(0)
         );
-        write(&env, buf, &0u32.to_le_bytes());
-        assert_eq!(call(&mut env, "setgroups", a(&[1, buf])), err(Errno::EPERM));
+        write(&env, buf, &[0u8; 8]);
+        assert_eq!(
+            call(&mut env, "setgroups", a(&[2, buf])),
+            SyscallOutcome::Return(0),
+            "[0, 0]"
+        );
+        write(&env, buf + 4, &5u32.to_le_bytes());
+        assert_eq!(
+            call(&mut env, "setgroups", a(&[2, buf])),
+            err(Errno::EPERM),
+            "[0, 5]"
+        );
+        assert_eq!(
+            call(&mut env, "setgroups", a(&[1, 0x10])),
+            err(Errno::EFAULT)
+        );
         assert_eq!(
             call(&mut env, "setgroups", a(&[70_000, buf])),
             err(Errno::EINVAL)

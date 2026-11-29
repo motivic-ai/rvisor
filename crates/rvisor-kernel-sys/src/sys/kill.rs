@@ -1,6 +1,6 @@
 //! `kill(2)` — send a process-directed signal.
 //!
-//! `pid > 0` targets one process, `0` the caller's process group, `-1` every
+//! `pid > 0` targets one process (a non-leader TID names its process), `0` the caller's process group, `-1` every
 //! process except init and the caller, `< -1` process group `-pid`. Delivery to a
 //! thread that does not block the signal is chosen by `TaskTables::queue_group_signal`.
 use rvisor_kernel_abi::errno::Errno;
@@ -8,7 +8,7 @@ use rvisor_kernel_abi::signal::{SI_USER, SIGNAL_MAX};
 use rvisor_kernel_core::kind::ThreadGroup;
 use rvisor_kernel_table::Handle;
 
-use crate::sys::_task::{signal_sent, user_siginfo};
+use crate::sys::_task::{signal_sent, target_thread_group, user_siginfo};
 use rvisor_kernel_arch::arm64::syscall::SYS_KILL as SYS_KILL_ARM64;
 use rvisor_kernel_arch::x86_64::syscall::SYS_KILL as SYS_KILL_X86_64;
 
@@ -26,7 +26,11 @@ pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
     }
     let info = user_siginfo(ctx, signo, SI_USER);
     match pid {
-        p if p > 0 => signal_sent(ctx.tasks.kill_process(p as u32, signo, info, ctx.thread)),
+        p if p > 0 => match target_thread_group(ctx, p) {
+            Ok(_) if signo == 0 => SyscallOutcome::Return(0),
+            Ok(tg) => signal_sent(ctx.tasks.queue_group_signal(tg, signo, info, ctx.thread)),
+            Err(err) => err.into(),
+        },
         0 => {
             let Some((pgid, _)) = ctx.tasks.thread_group_pgid_sid(ctx.thread_group) else {
                 return Errno::ESRCH.into();

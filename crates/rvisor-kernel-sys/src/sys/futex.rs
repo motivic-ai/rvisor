@@ -13,7 +13,12 @@
 //!   `ERESTART_RESTARTBLOCK` with the absolute deadline kept in the
 //!   `RestartRecord`. `FUTEX_WAIT_BITSET` timeouts are absolute and, like untimed
 //!   waits, restart through `ERESTARTSYS`. Stop-the-world restarts reuse the
-//!   armed deadline.
+//!   armed deadline. A wait made from a signal handler puts the outer syscall's
+//!   `RestartRecord` back when it completes; if it is itself interrupted it
+//!   takes over the single record, as with Linux's one `restart_block`.
+//! - `FUTEX_CMP_REQUEUE` compares the word while the address space's active map
+//!   is held shared (it never blocks), so a concurrent CoW break cannot make it
+//!   compare a stale copy.
 //! - `FUTEX_WAKE_OP` and the PI operations return `ENOSYS`.
 
 use rvisor_kernel_abi::errno::Errno;
@@ -117,6 +122,30 @@ impl GuestFutexMemory for ResolvedFutexWord<'_> {
             self.mm.resolve_guest_word(self.address_space, self.uaddr),
             Ok(Some(w)) if w == self.word
         )
+    }
+}
+
+/// Word read through the active map held shared by `GuestMm::with_resident_u32_reader`.
+struct HeldActiveWord<'a> {
+    load: &'a dyn Fn(u64) -> Option<u32>,
+    uaddr: u64,
+}
+
+impl GuestFutexMemory for HeldActiveWord<'_> {
+    fn load_u32_nonfaulting(&self, uaddr: u64) -> Result<u32, FutexMemError> {
+        if uaddr != self.uaddr {
+            return Err(FutexMemError::WouldFault);
+        }
+        (self.load)(uaddr).ok_or(FutexMemError::WouldFault)
+    }
+
+    fn cmpxchg_u32_nonfaulting(
+        &self,
+        _uaddr: u64,
+        _expected: u32,
+        _desired: u32,
+    ) -> Result<Result<u32, u32>, FutexMemError> {
+        Err(FutexMemError::Fault)
     }
 }
 
@@ -326,22 +355,33 @@ fn requeue(
     };
 
     for _ in 0..MAX_RESOLVE_ROUNDS {
-        let mem = match resolve(ctx, uaddr) {
-            Ok(mem) => mem,
-            Err(err) => return err.into(),
-        };
-        match futex.futex_requeue_detailed(
-            ctx.tasks,
-            key1,
-            uaddr,
-            key2,
-            nr_wake,
-            nr_requeue,
-            Some(expected),
-            Some(&mem),
-        ) {
+        let mut res = None;
+        let held = ctx
+            .mm
+            .with_resident_u32_reader(ctx.address_space, &mut |load| {
+                let mem = HeldActiveWord { load, uaddr };
+                res = Some(futex.futex_requeue_detailed(
+                    ctx.tasks,
+                    key1,
+                    uaddr,
+                    key2,
+                    nr_wake,
+                    nr_requeue,
+                    Some(expected),
+                    Some(&mem),
+                ));
+            });
+        if let Err(err) = held {
+            return err.to_errno().into();
+        }
+        match res.expect("reader ran") {
             Ok(r) => return SyscallOutcome::Return(u64::from(r.total())),
-            Err(FutexError::WouldFault(_)) => continue,
+            Err(FutexError::WouldFault(_)) => {
+                let mut buf = [0u8; 4];
+                if let Err(err) = ctx.copy_in(uaddr, &mut buf) {
+                    return err.into();
+                }
+            }
             Err(err) => return err.to_errno().into(),
         }
     }

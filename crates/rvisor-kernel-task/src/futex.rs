@@ -972,6 +972,9 @@ impl FutexTable {
         if (key1.addr() & 3) != 0 || (key2.addr() & 3) != 0 || (uaddr1 & 3) != 0 {
             return Err(FutexError::Errno(Errno::EINVAL));
         }
+        // The caller may hold a lower lock (`AddressSpaceActive` shared, pinning the
+        // word's backing); `WouldFault` drops only the bucket locks taken here.
+        let entry_locks = held_lock_count();
 
         let idx1 = self.bucket_index(key1);
         let idx2 = self.bucket_index(key2);
@@ -989,7 +992,7 @@ impl FutexTable {
                     }
                     Err(FutexMemError::WouldFault) => {
                         drop(guard);
-                        debug_assert_eq!(held_lock_count(), 0);
+                        debug_assert_eq!(held_lock_count(), entry_locks);
                         return Err(FutexError::WouldFault(uaddr1));
                     }
                     Err(FutexMemError::Fault) => {
@@ -1089,7 +1092,7 @@ impl FutexTable {
                     Err(FutexMemError::WouldFault) => {
                         drop(g_hi);
                         drop(g_lo);
-                        debug_assert_eq!(held_lock_count(), 0);
+                        debug_assert_eq!(held_lock_count(), entry_locks);
                         return Err(FutexError::WouldFault(uaddr1));
                     }
                     Err(FutexMemError::Fault) => {

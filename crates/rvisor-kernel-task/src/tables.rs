@@ -93,6 +93,10 @@ define_atomic_row! {
         pub pending_summary: AtomicU64,
         /// Lock-free mirror of the task's blocked `SigSet` (uncatchables always 0).
         pub blocked_mask: AtomicU64,
+        /// Signals a `rt_sigtimedwait` caller is waiting for (Linux `real_blocked`):
+        /// they count as blocked for the "drop ignored signal" checks while the
+        /// waiter has them unblocked.
+        pub sigwait_mask: AtomicU64,
         /// `TASK_FLAG_*` bitmask.
         pub state_flags: AtomicU32,
         /// Recorded task exit code.
@@ -1082,6 +1086,7 @@ impl TaskTables {
         self.task_atomics.init(draft, |a| {
             a.pending_summary.store(0, Ordering::Relaxed);
             a.blocked_mask.store(blocked.0, Ordering::Relaxed);
+            a.sigwait_mask.store(0, Ordering::Relaxed);
             a.state_flags.store(TASK_FLAG_ALIVE, Ordering::Relaxed);
             a.exit_code.store(0, Ordering::Relaxed);
         });
@@ -1885,6 +1890,15 @@ impl TaskTables {
         }
     }
 
+    /// Record the set a `rt_sigtimedwait` caller is waiting for (empty when done),
+    /// so senders never discard a default-ignored signal from it.
+    #[inline]
+    pub fn set_sigwait_set(&self, owner: &PrivateOwner<Task>, set: SigSet) {
+        if let Some(a) = self.task_atomics.get_guarded(&self.tasks, owner.handle()) {
+            a.sigwait_mask.store(set.0, Ordering::Release);
+        }
+    }
+
     /// Implement Linux `rt_sigprocmask(how, set, oldset)` for the owning task.
     ///
     /// Always strips `SIGKILL` (9) and `SIGSTOP` (19) and returns the previous
@@ -2219,6 +2233,12 @@ impl TaskTables {
             .map_or(SigSet::EMPTY, |a| {
                 SigSet(a.blocked_mask.load(Ordering::Acquire)).without_uncatchable()
             });
+        let sigwait = self
+            .task_atomics
+            .get_guarded(&self.tasks, task)
+            .map_or(SigSet::EMPTY, |a| {
+                SigSet(a.sigwait_mask.load(Ordering::Acquire))
+            });
 
         if force && !is_uncatchable(signo) {
             let sh = tg_guard.read(&self.tg_sig_state).signal_handlers;
@@ -2243,7 +2263,11 @@ impl TaskTables {
                     }
                 }
             }
-        } else if !force && !is_uncatchable(signo) && !blocked.contains(signo) {
+        } else if !force
+            && !is_uncatchable(signo)
+            && !blocked.contains(signo)
+            && !sigwait.contains(signo)
+        {
             let sh = tg_guard.read(&self.tg_sig_state).signal_handlers;
             let bit = SigSet::of(signo).0;
             if self
@@ -2373,7 +2397,11 @@ impl TaskTables {
                         .try_read_from_write(&tg_guard, &self.task_tg_owner, &self.tasks, cur)
                         .map_or(Handle::INVALID, |l| l.next);
                     if let Some(a) = self.task_atomics.get_guarded(&self.tasks, cur)
-                        && SigSet(a.blocked_mask.load(Ordering::Acquire)).contains(signo)
+                        && SigSet(
+                            a.blocked_mask.load(Ordering::Acquire)
+                                | a.sigwait_mask.load(Ordering::Acquire),
+                        )
+                        .contains(signo)
                     {
                         any_blocks = true;
                         break;

@@ -20,6 +20,9 @@ use rvisor_kernel_net::vfs_seam::NetSubsystem;
 use rvisor_kernel_table::{DeferredList, Handle, PrivateOwner, RegisteredThread};
 use rvisor_kernel_task::TaskTables;
 
+/// Non-faulting `u32` reader handed out by [`GuestMm::with_resident_u32_reader`].
+pub type GuestU32Reader<'a> = dyn Fn(u64) -> Option<u32> + 'a;
+
 /// Object-safe interface to guest virtual memory management (`rvisor-kernel-mm`).
 ///
 /// Implemented automatically for [`MmManager<P>`] for every [`Platform`].
@@ -117,6 +120,16 @@ pub trait GuestMm: Send + Sync {
     /// Non-faulting load of a resolved word, safe under `LockLevel::FutexBucket`.
     fn load_resolved_u32(&self, _word: &ResolvedGuestWord) -> Option<u32> {
         None
+    }
+
+    /// Run `f` with a non-faulting `u32` reader while the address space's active
+    /// map is held shared (no remap or CoW break interleaves); `f` must not block.
+    fn with_resident_u32_reader(
+        &self,
+        _as_handle: Handle<AddressSpace>,
+        _f: &mut dyn FnMut(&GuestU32Reader<'_>),
+    ) -> Result<(), MmError> {
+        Err(MmError::Unsupported)
     }
 }
 
@@ -234,6 +247,15 @@ impl<P: Platform> GuestMm for MmManager<P> {
     #[inline]
     fn load_resolved_u32(&self, word: &ResolvedGuestWord) -> Option<u32> {
         MmManager::load_resolved_u32(self, word)
+    }
+
+    #[inline]
+    fn with_resident_u32_reader(
+        &self,
+        as_handle: Handle<AddressSpace>,
+        f: &mut dyn FnMut(&GuestU32Reader<'_>),
+    ) -> Result<(), MmError> {
+        MmManager::with_resident_u32_reader(self, as_handle, |load| f(load))
     }
 }
 

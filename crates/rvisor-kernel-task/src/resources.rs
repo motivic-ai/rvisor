@@ -211,6 +211,12 @@ impl TaskTables {
         }
     }
 
+    /// Set `comm` to the basename of an executed path, as `execve` does.
+    pub fn set_comm_from_exec_path(&self, task: Handle<Task>, path: &[u8]) {
+        let base = path.rsplit(|&b| b == b'/').next().unwrap_or(path);
+        self.set_comm(task, base);
+    }
+
     /// Parent-death signal of `task` (`PR_GET_PDEATHSIG`), `0` if none.
     pub fn pdeathsig(&self, task: Handle<Task>) -> i32 {
         self.task_identity

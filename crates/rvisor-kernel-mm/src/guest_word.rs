@@ -56,3 +56,48 @@ impl<P: Platform> MmManager<P> {
             .ok()
     }
 }
+
+impl<P: Platform> MmManager<P> {
+    /// Run `f` with a non-faulting `u32` reader over the resident, readable pages
+    /// of `as_handle`, holding `AddressSpaceActive` shared for the whole call so no
+    /// remap or CoW break can interleave with what `f` reads.
+    ///
+    /// `f` may take locks above `AddressSpaceActive` (for example `FutexBucket`)
+    /// but must not block. The reader returns `None` for an unaligned, unmapped,
+    /// unreadable or non-resident word; fault it in outside this call and retry.
+    pub fn with_resident_u32_reader<R>(
+        &self,
+        as_handle: Handle<AddressSpace>,
+        f: impl FnOnce(&dyn Fn(u64) -> Option<u32>) -> R,
+    ) -> Result<R, MmError> {
+        let slot = self.get_slot(as_handle)?;
+        let _active_r = self
+            .active_lock
+            .read(&self.as_table, as_handle)
+            .ok_or(MmError::InvalidAddressSpace)?;
+        let active = slot
+            .active
+            .try_read()
+            .expect("active_lock guarantees reader safety");
+        let page_size = self.layout().page_size;
+        let load = |uaddr: u64| -> Option<u32> {
+            if !uaddr.is_multiple_of(4) {
+                return None;
+            }
+            let run = active.find(uaddr)?;
+            if !run.vma_prot.read() {
+                return None;
+            }
+            let page_va = uaddr & !(page_size - 1);
+            let slice = run.slice_for_page(page_va);
+            self.pool
+                .load_u32(
+                    slice.extent,
+                    slice.byte_offset() + (uaddr - page_va),
+                    Ordering::SeqCst,
+                )
+                .ok()
+        };
+        Ok(f(&load))
+    }
+}

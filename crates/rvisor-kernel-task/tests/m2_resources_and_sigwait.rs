@@ -13,8 +13,9 @@ use rvisor_kernel_abi::signal::{SIGKILL, SIGUSR1, SIGUSR2, SigInfo, SigSet};
 use rvisor_kernel_core::kind::AddressSpace;
 use rvisor_kernel_table::{Handle, QuiescenceDomain};
 use rvisor_kernel_task::{
-    FUTEX_BITSET_MATCH_ANY, FutexError, FutexKey, FutexMemError, GroupResources, GuestFutexMemory,
-    RLIM_INFINITY, RLIMIT_NOFILE, RLIMIT_STACK, RLimit, TaskHandleSet, TaskTables,
+    FUTEX_BITSET_MATCH_ANY, ForkOptions, FutexError, FutexKey, FutexMemError, GroupResources,
+    GuestFutexMemory, RLIM_INFINITY, RLIMIT_NOFILE, RLIMIT_STACK, RLimit, TaskHandleSet,
+    TaskTables, ThreadCloneOptions,
 };
 
 fn handles() -> TaskHandleSet {
@@ -203,5 +204,62 @@ fn futex_wait_unqueues_and_retries_when_backing_went_stale() {
         0,
         "waiter unqueued"
     );
+    tasks.exit_task(init.owner, 0, &thread);
+}
+
+#[test]
+fn comm_is_inherited_by_clone_and_fork_and_set_from_exec_path() {
+    let _host = common::test_host();
+    let domain = QuiescenceDomain::new();
+    let thread = domain.register();
+    let tasks = TaskTables::new(Arc::clone(&domain)).unwrap();
+    let init = tasks.spawn_init_process(&thread, handles()).unwrap();
+    tasks.set_comm_from_exec_path(init.task, b"/usr/bin/busybox");
+    assert_eq!(&tasks.comm(init.task)[..8], b"busybox\0");
+    tasks.set_pdeathsig(init.task, SIGUSR1).unwrap();
+
+    let th = tasks
+        .clone_thread_with_options(&init.owner, ThreadCloneOptions::default(), &thread)
+        .unwrap();
+    let child = tasks
+        .fork_process(&init.owner, ForkOptions::default(), &thread)
+        .unwrap();
+    for t in [th.task, child.task] {
+        assert_eq!(tasks.comm(t), tasks.comm(init.task));
+        assert_eq!(tasks.pdeathsig(t), 0, "pdeathsig is never inherited");
+    }
+    tasks.exit_task(th.owner, 0, &thread);
+    tasks.exit_task(child.owner, 0, &thread);
+    tasks.exit_task(init.owner, 0, &thread);
+}
+
+/// Review of #290, non-blocking 6: `setsid` is `EPERM` whenever any process
+/// group already has `pgid == caller pid`, not only the caller's own.
+#[test]
+fn setsid_rejects_a_pid_that_still_names_a_process_group() {
+    let _host = common::test_host();
+    let domain = QuiescenceDomain::new();
+    let thread = domain.register();
+    let tasks = TaskTables::new(Arc::clone(&domain)).unwrap();
+    let init = tasks.spawn_init_process(&thread, handles()).unwrap();
+    let a = tasks
+        .clone_process(init.thread_group, false, SigSet::EMPTY, &thread, handles())
+        .unwrap();
+    tasks.set_pgid(a.thread_group, 0).unwrap();
+    let b = tasks
+        .clone_process(a.thread_group, false, SigSet::EMPTY, &thread, handles())
+        .unwrap();
+    assert_eq!(
+        tasks.thread_group_pgid_sid(b.thread_group).unwrap().0,
+        a.tgid
+    );
+    // A leaves its own group for init's; B keeps group `a.tgid` alive.
+    tasks.set_pgid(a.thread_group, init.tgid).unwrap();
+    assert_eq!(tasks.set_sid(a.thread_group), Err(Errno::EPERM));
+    // Once B leaves too, nothing names group `a.tgid` and A may start a session.
+    tasks.set_pgid(b.thread_group, init.tgid).unwrap();
+    assert_eq!(tasks.set_sid(a.thread_group), Ok(a.tgid));
+    tasks.exit_task(b.owner, 0, &thread);
+    tasks.exit_task(a.owner, 0, &thread);
     tasks.exit_task(init.owner, 0, &thread);
 }
