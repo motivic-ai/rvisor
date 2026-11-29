@@ -526,7 +526,8 @@ impl<P: Platform> MmManager<P> {
             return Err(MmError::from(e));
         }
 
-        let mut extras: Vec<(KernelPage, ExtentSlice)> = Vec::with_capacity(self.kernel_pages.len());
+        let mut extras: Vec<(KernelPage, ExtentSlice)> =
+            Vec::with_capacity(self.kernel_pages.len());
         for page in &self.kernel_pages {
             match self.map_kernel_page(platform_space, page) {
                 Ok(slice) => extras.push((*page, slice)),
@@ -649,16 +650,20 @@ impl<P: Platform> MmManager<P> {
     /// Take a reference on `page`'s shared extent and map it into `space`.
     fn map_kernel_page(&self, space: SpaceId, page: &KernelPage) -> Result<ExtentSlice, MmError> {
         let slice = self.pool.share_range(page.slice)?;
-        let mapped = self.pool.extent_run(slice).map_err(MmError::from).and_then(|run| {
-            self.platform
-                .map_extent(
-                    space,
-                    GuestRange::new(page.va, self.layout.page_size),
-                    run,
-                    page.prot,
-                )
-                .map_err(MmError::from)
-        });
+        let mapped = self
+            .pool
+            .extent_run(slice)
+            .map_err(MmError::from)
+            .and_then(|run| {
+                self.platform
+                    .map_extent(
+                        space,
+                        GuestRange::new(page.va, self.layout.page_size),
+                        run,
+                        page.prot,
+                    )
+                    .map_err(MmError::from)
+            });
         if let Err(e) = mapped {
             let _ = self.pool.release_range(slice);
             return Err(e);

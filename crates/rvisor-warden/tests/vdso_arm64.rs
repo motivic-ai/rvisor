@@ -26,7 +26,11 @@ fn run_to_exit(guard: &ConsoleGuard, elf: &[u8], args: &[&str]) -> (String, RunL
     let mut sb = RunningSandbox::launch_native(boot(elf, args)).expect("launch");
     let comp = sb.recv_completion_timeout(WAIT).expect("guest exits");
     let out = guard.console.text();
-    assert_eq!(comp.result, Ok(TaskExit::GroupExited(0)), "{args:?}: {out:?}");
+    assert_eq!(
+        comp.result,
+        Ok(TaskExit::GroupExited(0)),
+        "{args:?}: {out:?}"
+    );
     assert_eq!(comp.live_frames_after_teardown, 0, "{args:?} leaked frames");
     (out, comp.stats.expect("run loop stats"))
 }
@@ -108,7 +112,10 @@ fn vdso_clock_stays_monotonic_across_snapshot_restore_and_clone() {
     thread::sleep(Duration::from_millis(1500));
     for (opts_name, opts) in [
         ("resume", RestoreOptions::resume(1)),
-        ("clone", RestoreOptions::clone_sandbox(1, JobId::new(7, 2), None)),
+        (
+            "clone",
+            RestoreOptions::clone_sandbox(1, JobId::new(7, 2), None),
+        ),
     ] {
         guard.console.clear();
         let (restored, _) =

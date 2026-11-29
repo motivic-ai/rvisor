@@ -20,8 +20,8 @@ use rvisor_kernel_platform::vdso::arm64::{
     SYM_CLOCK_GETTIME, SYM_GETTIMEOFDAY, SYM_RT_SIGRETURN, build_arm64_vdso_image,
 };
 use rvisor_kernel_platform::vdso::{
-    VDSO_PAGE_SIZE, VvarData, VvarError, VvarPage, VvarUpdater, compute_mult_shift, elf_sysv_hash,
-    lookup_vdso_soname, lookup_vdso_symbol, ticks_to_nanos, ticks_to_nanos_ceil,
+    PooledVvar, VDSO_PAGE_SIZE, VvarData, VvarError, VvarPage, VvarUpdater, compute_mult_shift,
+    elf_sysv_hash, lookup_vdso_soname, lookup_vdso_symbol, ticks_to_nanos, ticks_to_nanos_ceil,
     vdso_page_for_layout, vvar_page_for_layout,
 };
 
@@ -466,9 +466,7 @@ fn k5_vvar_tracking_follows_off_nominal_clock_without_drift_or_backward_steps() 
             let c = c0 + step * nominal;
             let published = c + (step * 104_729) % 48_000;
             let next = updater
-                .recalibrate_tracking(host_at(c, (step * 7919) % 81), 0, c, nominal, || {
-                    published
-                })
+                .recalibrate_tracking(host_at(c, (step * 7919) % 81), 0, c, nominal, || published)
                 .expect("recalibrate");
             assert_eq!(next.cntvct_base, published);
             // Readers that finished on the old line sampled at most `published`.
@@ -485,6 +483,36 @@ fn k5_vvar_tracking_follows_off_nominal_clock_without_drift_or_backward_steps() 
             "ppm={ppm}: vDSO drifted {lead} ns from the tracked clock after 1 h"
         );
     }
+}
+
+#[test]
+fn k5_pooled_vvar_writes_into_its_extent_and_keeps_it_resident() {
+    // Any working host will do if another test in this binary installed one first.
+    let _ = rvisor_kernel_core::init_host(Box::leak(Box::new(
+        rvisor_kernel_platform::PortableHost::new(),
+    )));
+    let pool = Arc::new(rvisor_kernel_frames::ExtentPool::new());
+
+    let two = pool.alloc_extent(2).expect("two pages");
+    assert!(PooledVvar::new(Arc::clone(&pool), two).is_err());
+    pool.release_range(two).expect("release");
+
+    let slice = pool.alloc_extent(1).expect("vvar page");
+    let mut vvar = PooledVvar::new(Arc::clone(&pool), slice).expect("pooled vvar");
+    assert_eq!(pool.page_refcount(slice.extent, 0), 2);
+    let data = vvar
+        .updater_mut()
+        .calibrate(5_000, 6_000, 100, 24_000_000)
+        .expect("calibrate");
+    assert_eq!(pool.read_u32(slice.extent, 0x20).unwrap(), data.mult);
+    assert_eq!(pool.read_u64(slice.extent, 0x10).unwrap(), 5_000);
+
+    // The updater's own reference keeps the page alive after its allocator lets go.
+    pool.release_range(slice).expect("release");
+    vvar.updater_mut().set_clone_generation(7);
+    assert_eq!(pool.read_u64(slice.extent, 0x30).unwrap(), 7);
+    drop(vvar);
+    assert_eq!(pool.live_frames(), 0);
 }
 
 #[test]

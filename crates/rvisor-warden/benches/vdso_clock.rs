@@ -50,29 +50,41 @@ fn main() {
         (ns_per_call(&line), comp.stats.expect("stats").syscalls)
     };
 
-    let cases: [(&str, &dyn Fn() -> (f64, u64)); 4] = [
-        ("native Linux, musl vDSO", &|| native(&["libc", VDSO_CALLS])),
-        ("native Linux, raw syscall", &|| {
-            native(&["syscall", NATIVE_SYSCALLS])
-        }),
-        ("rvisor-warden, musl vDSO", &|| warden(&["libc", VDSO_CALLS])),
-        ("rvisor-warden, raw syscall", &|| {
-            warden(&["syscall", WARDEN_SYSCALLS])
-        }),
+    let cases: [(&str, bool, [&str; 2]); 4] = [
+        ("native Linux, musl vDSO", false, ["libc", VDSO_CALLS]),
+        (
+            "native Linux, raw syscall",
+            false,
+            ["syscall", NATIVE_SYSCALLS],
+        ),
+        ("rvisor-warden, musl vDSO", true, ["libc", VDSO_CALLS]),
+        (
+            "rvisor-warden, raw syscall",
+            true,
+            ["syscall", WARDEN_SYSCALLS],
+        ),
     ];
     let mut samples = vec![Vec::new(); cases.len()];
-    println!("vdso_clock: {TRIALS} trials; vDSO {VDSO_CALLS} calls, syscall {NATIVE_SYSCALLS} native / {WARDEN_SYSCALLS} warden");
+    println!(
+        "vdso_clock: {TRIALS} trials; vDSO {VDSO_CALLS} calls, syscall {NATIVE_SYSCALLS} native / {WARDEN_SYSCALLS} warden"
+    );
     for trial in 1..=TRIALS {
-        for (i, (name, run)) in cases.iter().enumerate() {
-            let (ns, exits) = run();
-            println!("trial {trial}: {name:<28} {ns:>12.2} ns/call  (run-loop syscall exits: {exits})");
+        for (i, (name, in_warden, args)) in cases.iter().enumerate() {
+            let (ns, exits) = if *in_warden {
+                warden(args)
+            } else {
+                native(args)
+            };
+            println!(
+                "trial {trial}: {name:<28} {ns:>12.2} ns/call  (run-loop syscall exits: {exits})"
+            );
             samples[i].push(ns);
         }
     }
     println!();
     println!("| case | median ns/call | min | max |");
     println!("|---|---|---|---|");
-    for ((name, _), s) in cases.iter().zip(samples.iter_mut()) {
+    for ((name, _, _), s) in cases.iter().zip(samples.iter_mut()) {
         s.sort_by(f64::total_cmp);
         println!(
             "| {name} | {:.2} | {:.2} | {:.2} |",

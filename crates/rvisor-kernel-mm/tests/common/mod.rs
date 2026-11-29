@@ -393,13 +393,15 @@ impl MockPlatform {
         });
     }
 
-    fn validate_range(&self, at: GuestRange, allow_trampoline: bool) -> Result<(), PlatformError> {
+    /// `allow_kernel_page` admits one page inside `vdso_reserved` (the trampoline,
+    /// `vvar` and vDSO pages that `MmManager` maps eagerly).
+    fn validate_range(&self, at: GuestRange, allow_kernel_page: bool) -> Result<(), PlatformError> {
         if at.len == 0 || !at.is_page_aligned(self.layout.page_size) || at.end().is_none() {
             return Err(PlatformError::InvalidAddress);
         }
-        if allow_trampoline
-            && at.start == self.layout.sigreturn_trampoline_page
+        if allow_kernel_page
             && at.len == self.layout.page_size
+            && self.layout.vdso_reserved.contains_range(at.start, at.len)
         {
             return Ok(());
         }
@@ -487,7 +489,7 @@ impl Platform for MockPlatform {
     ) -> Result<(), PlatformError> {
         let space = self.get_space(space)?;
         self.validate_range(at, true)?;
-        if at.start == self.layout.sigreturn_trampoline_page && prot.write() {
+        if self.layout.vdso_reserved.contains_range(at.start, at.len) && prot.write() {
             return Err(PlatformError::InvalidArgument);
         }
         let run = match src {

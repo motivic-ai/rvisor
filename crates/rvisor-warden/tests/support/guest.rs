@@ -82,7 +82,10 @@ pub fn vdso_clock_elf() -> Vec<u8> {
         .arg(&src)
         .status()
         .expect("invoke rustc for vdso-clock fixture (or run `cargo xtask fixtures`)");
-    assert!(status.success(), "building vdso-clock fixture failed: {status}");
+    assert!(
+        status.success(),
+        "building vdso-clock fixture failed: {status}"
+    );
     fs::read(&out).expect("read compiled fixture")
 }
 
