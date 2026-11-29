@@ -3526,9 +3526,8 @@ mod tests {
             .unwrap()
             .local_addr()
             .unwrap();
-        let dir = ApiIngressDirectory::new(ApiIngressDirectoryConfig::new(ApiClientConfig::new(
-            dead,
-        )));
+        let dir =
+            ApiIngressDirectory::new(ApiIngressDirectoryConfig::new(ApiClientConfig::new(dead)));
         assert_eq!(
             dir.resolve_hostname("web.example").err(),
             Some(IngressResolveError::Unavailable)

@@ -19,8 +19,8 @@ use rvisor_infra_edge::api_client::{
     ApiClientConfig, MIN_SERVICE_AUTH_POLL, ServiceAuthFeed, ServiceAuthFeedConfig,
 };
 use rvisor_infra_edge::proxy_tier::{
-    BalancingPolicy, ExposureMode, IngressDirectory, IngressResolveError, ReplicaWakeup, ResolvedService,
-    ScaleFromZeroConfig, ScaleFromZeroCoordinator, ServicePool, WakeupError,
+    BalancingPolicy, ExposureMode, IngressDirectory, IngressResolveError, ReplicaWakeup,
+    ResolvedService, ScaleFromZeroConfig, ScaleFromZeroCoordinator, ServicePool, WakeupError,
 };
 use rvisor_infra_edge::service_router::{
     ServiceAuthConfig, ServiceRouter, ServiceRouterConfig, service_token_hash,
@@ -657,9 +657,7 @@ fn concurrent_misses_share_a_failed_lookup() {
     let at = router.local_addr();
     let start = Instant::now();
     let clients: Vec<_> = (0..8)
-        .map(|_| {
-            thread::spawn(move || (get_host(at, "same.example", "/", None), start.elapsed()))
-        })
+        .map(|_| thread::spawn(move || (get_host(at, "same.example", "/", None), start.elapsed())))
         .collect();
     // Waiters that lined up behind each other would take up to 8 lookups.
     for c in clients {
@@ -726,7 +724,11 @@ fn junk_host_flood_does_not_starve_this_services_hosts() {
     });
     let router = router_with_hosts(dir.clone(), 20).expect("start router");
     let at = router.local_addr();
-    assert_eq!(get(at, "/", None), 401, "the real host passes the host check");
+    assert_eq!(
+        get(at, "/", None),
+        401,
+        "the real host passes the host check"
+    );
 
     let stop = Arc::new(AtomicBool::new(false));
     let refused = Arc::new(AtomicUsize::new(0));
@@ -749,9 +751,11 @@ fn junk_host_flood_does_not_starve_this_services_hosts() {
         })
         .collect();
     let flood = || {
-        until(Duration::from_secs(30), "the flood exhausts the budget", || {
-            refused.load(Ordering::Acquire) > 0
-        });
+        until(
+            Duration::from_secs(30),
+            "the flood exhausts the budget",
+            || refused.load(Ordering::Acquire) > 0,
+        );
 
         // The real host's entry expires every `ttl`: each refresh happens during the flood.
         let before = dir.real_lookups.load(Ordering::Acquire);

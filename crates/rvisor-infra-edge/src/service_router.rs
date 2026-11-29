@@ -3558,7 +3558,10 @@ mod tests {
         });
         dir.open();
         for c in clients {
-            assert_eq!(c.join().unwrap().err(), Some(IngressResolveError::Unavailable));
+            assert_eq!(
+                c.join().unwrap().err(),
+                Some(IngressResolveError::Unavailable)
+            );
         }
         assert_eq!(dir.lookups.load(Ordering::Acquire), 1);
         assert_eq!(joined(&gate, "same.example"), 0);
@@ -3635,7 +3638,8 @@ mod tests {
         gate.known.lock().unwrap().insert("ours.example".into());
         while gate.other_budget.take() {}
         assert_eq!(
-            gate.resolve_hostname_cached("junk.example").map(|r| r.err()),
+            gate.resolve_hostname_cached("junk.example")
+                .map(|r| r.err()),
             Some(Some(IngressResolveError::Unavailable))
         );
         assert!(gate.resolve_hostname_cached("ours.example").is_none());
