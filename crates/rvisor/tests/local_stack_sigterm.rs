@@ -417,10 +417,9 @@ while True:
         for &pid in &child_pids {
             guard.track_pid(pid);
         }
-        assert_eq!(
-            child_pids.len(),
-            3,
-            "expected 3 direct children (scheduler, api, null-worker), found {child_pids:?}"
+        assert!(
+            matches!(child_pids.len(), 3 | 4),
+            "expected 3 or 4 direct children (scheduler, api, null-worker[, rvisor-infra-data]), found {child_pids:?}"
         );
 
         send_signal(rvisor_pid, "-TERM");

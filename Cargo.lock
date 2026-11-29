@@ -1070,23 +1070,19 @@ name = "rvisor-warden"
 version = "0.1.0"
 dependencies = [
  "rvisor-blob",
+ "rvisor-image",
  "rvisor-kernel-abi",
  "rvisor-kernel-arch",
  "rvisor-kernel-core",
  "rvisor-kernel-frames",
- "rvisor-kernel-fs",
  "rvisor-kernel-mm",
- "rvisor-kernel-net",
  "rvisor-kernel-platform",
  "rvisor-kernel-sys",
  "rvisor-kernel-table",
  "rvisor-kernel-task",
  "rvisor-protocol",
  "rvisor-warden-control",
- "rvisor-warden-gpu",
- "rvisor-warden-guestfs",
- "rvisor-warden-snapshot",
- "rvisor-warden-volume",
+ "signal-hook",
 ]
 
 [[package]]

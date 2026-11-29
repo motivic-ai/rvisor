@@ -27,7 +27,8 @@ use crate::abi::{
 use crate::sockopt;
 use crate::unix::types::{
     RecvControlLimit, RecvOutput, SendControl, UNIX_MAX_BACKLOG, UNIX_MAX_DGRAM_QLEN, UnixAddr,
-    UnixConnState, UnixEndpoint, UnixMessage, UnixPathHook, UnixRefCounts, UnixSockType,
+    UnixConnState, UnixEndpoint, UnixMessage, UnixPathHook, UnixProcEntry, UnixRefCounts,
+    UnixSockType,
 };
 
 pub use gc::GcStats;
@@ -1600,6 +1601,63 @@ impl UnixTable {
             let ep = guard.live_ref(id)?;
             Ok(compute_connected_readiness(ep, None))
         }
+    }
+
+    /// Return unread bytes queued on a Unix socket (`FIONREAD`/`SIOCINQ`).
+    ///
+    /// Matches Linux `unix_stream_ioctl` / `unix_dgram_ioctl`:
+    /// - Listening sockets return `EINVAL`.
+    /// - `SOCK_STREAM` returns total queued bytes.
+    /// - `SOCK_DGRAM` / `SOCK_SEQPACKET` returns the byte length of the next queued message.
+    pub fn unread_bytes(&self, id: EndpointId) -> Result<usize, Errno> {
+        let _gc = self.gc_lock.read().expect("gc_lock poisoned");
+        let arc = self.slot_arc(id.index)?;
+        let guard = arc.lock().expect("slot lock poisoned");
+        let ep = guard.live_ref(id)?;
+        if ep.is_listening() {
+            return Err(Errno::EINVAL);
+        }
+        if ep.sock_type.preserves_boundaries() {
+            Ok(ep.recv_queue.front().map_or(0, UnixMessage::unread_len))
+        } else {
+            Ok(ep.recv_bytes)
+        }
+    }
+
+    /// Collect `/proc/net/unix` snapshot entries for all currently live Unix sockets.
+    pub fn collect_proc_entries(&self) -> Vec<UnixProcEntry> {
+        let _gc = self.gc_lock.read().expect("gc_lock poisoned");
+        let slot_arcs = self.slots.read().expect("slots poisoned").clone();
+        let mut out = Vec::new();
+        for (idx, slot_arc) in slot_arcs.iter().enumerate() {
+            let guard = slot_arc.lock().expect("slot lock poisoned");
+            let Some(ep) = &guard.endpoint else {
+                continue;
+            };
+            let id = EndpointId::new(idx as u32, guard.generation);
+            let (flags, state) = match &ep.state {
+                UnixConnState::Listening { .. } => (0x0001_0000u32, 1u8),
+                UnixConnState::Connected { .. } => (0u32, 3u8),
+                UnixConnState::Unconnected => (0u32, 1u8),
+            };
+            let inode = ((guard.generation as u64) << 32) | ((idx as u64) + 5000);
+            out.push(UnixProcEntry {
+                id,
+                ref_count: ep.refs.total().max(1) + 1,
+                protocol: 0,
+                flags,
+                sock_type: ep.sock_type.to_raw() as u16,
+                state,
+                inode,
+                local_addr: ep.local_addr.clone(),
+            });
+        }
+        out
+    }
+
+    /// Format `/proc/net/unix` for all live Unix sockets in this table.
+    pub fn proc_net_unix(&self) -> String {
+        crate::procfs::format_proc_net_unix(&self.collect_proc_entries())
     }
 }
 
