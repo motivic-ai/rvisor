@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_abi::signal::{SIGKILL, SigInfo, SigSet};
-use rvisor_kernel_core::kind::{AddressSpace, FsContext, Task, ThreadGroup};
+use rvisor_kernel_core::kind::{AddressSpace, FileContent, FsContext, Task, ThreadGroup};
 use rvisor_kernel_core::{Platform, VcpuId};
 use rvisor_kernel_fs::{FdTable, OpenFlags, Vfs};
 use rvisor_kernel_net::vfs_seam::NetSubsystem;
@@ -22,7 +22,7 @@ use rvisor_kernel_task::{
     TaskTables, ThreadCloneOptions, WaitKind, WaitResult,
 };
 
-use crate::elf::{ElfLoadError, ElfLoadSpec, LoadedElf};
+use crate::elf::{ElfImage, ElfLoadSpec, InterpResolver, load_elf64};
 use crate::runloop::{RunLoopServices, sync_fp_from_platform};
 use crate::{
     GuestMm, NoopHooks, RunLoopError, RunLoopStats, SyscallCtx, SyscallOutcome, TaskExit,
@@ -835,26 +835,6 @@ const ARG_MAX: usize = 2 * 1024 * 1024;
 const MAX_EXEC_IMAGE: usize = 256 * 1024 * 1024;
 const PATH_MAX: usize = 4096;
 
-/// Load an executable into `as_handle`. Static ELF only for now; the dynamic
-/// (`PT_INTERP`) loader replaces this one call.
-fn load_image(
-    mm: &dyn GuestMm,
-    thread: &RegisteredThread,
-    as_handle: Handle<AddressSpace>,
-    image: &[u8],
-    spec: &ElfLoadSpec<'_>,
-) -> Result<LoadedElf, ElfLoadError> {
-    mm.load_exec_image(thread, as_handle, image, spec)
-}
-
-fn elf_errno(e: ElfLoadError) -> Errno {
-    match e {
-        ElfLoadError::Mm(m) => m.to_errno(),
-        ElfLoadError::StackTooSmall | ElfLoadError::Stack(_) => Errno::E2BIG,
-        _ => Errno::ENOEXEC,
-    }
-}
-
 fn read_string_array(
     ctx: &SyscallCtx<'_>,
     ptr: u64,
@@ -881,32 +861,95 @@ fn read_string_array(
     Ok(out)
 }
 
-/// Read the whole regular file at `path` through the VFS.
-fn read_exec_file(
-    vfs: &Vfs,
-    thread: &RegisteredThread,
-    fs_ctx: Handle<FsContext>,
-    path: &[u8],
-) -> Result<Vec<u8>, Errno> {
-    let scratch = FdTable::new(4);
-    let fd = vfs.open(thread, fs_ctx, &scratch, path, OpenFlags::RDONLY, 0)?;
-    let mut out = Vec::new();
-    let res = loop {
-        let mut chunk = vec![0u8; 1 << 20];
-        match vfs.pread(thread, &scratch, fd, out.len() as u64, &mut chunk) {
-            Ok(0) => break Ok(()),
-            Ok(n) => {
-                out.extend_from_slice(&chunk[..n]);
-                if out.len() > MAX_EXEC_IMAGE {
-                    break Err(Errno::ENOMEM);
-                }
+/// An executable (or interpreter) opened for loading: mapped from its
+/// `FileContent` when the filesystem has one, else read whole through the VFS.
+struct ExecFile {
+    scratch: Arc<FdTable>,
+    content: Option<Handle<FileContent>>,
+    bytes: Vec<u8>,
+}
+
+impl ExecFile {
+    fn open(
+        vfs: &Vfs,
+        thread: &RegisteredThread,
+        fs_ctx: Handle<FsContext>,
+        path: &[u8],
+    ) -> Result<Self, Errno> {
+        let scratch = FdTable::new(4);
+        let fd = vfs.open(thread, fs_ctx, &scratch, path, OpenFlags::RDONLY, 0)?;
+        let mut file = Self {
+            scratch,
+            content: None,
+            bytes: Vec::new(),
+        };
+        let res = match vfs.file_content_for_fd(thread, &file.scratch, fd) {
+            Ok(Some(fc)) => {
+                file.content = Some(fc);
+                Ok(())
             }
-            Err(Errno::EISDIR) => break Err(Errno::EACCES),
-            Err(e) => break Err(e),
+            _ => file.read_all(vfs, thread, fd),
+        };
+        match res {
+            Ok(()) => Ok(file),
+            Err(e) => {
+                file.close(vfs, thread);
+                Err(e)
+            }
         }
-    };
-    vfs.close_all_fds(thread, &scratch);
-    res.map(|()| out)
+    }
+
+    fn read_all(&mut self, vfs: &Vfs, thread: &RegisteredThread, fd: u32) -> Result<(), Errno> {
+        let mut chunk = vec![0u8; 1 << 20];
+        loop {
+            match vfs.pread(
+                thread,
+                &self.scratch,
+                fd,
+                self.bytes.len() as u64,
+                &mut chunk,
+            ) {
+                Ok(0) => return Ok(()),
+                Ok(n) => {
+                    self.bytes.extend_from_slice(&chunk[..n]);
+                    if self.bytes.len() > MAX_EXEC_IMAGE {
+                        return Err(Errno::ENOMEM);
+                    }
+                }
+                Err(Errno::EISDIR) => return Err(Errno::EACCES),
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    fn image(&self) -> ElfImage<'_> {
+        match self.content {
+            Some(fc) => ElfImage::Content(fc),
+            None => ElfImage::Bytes(&self.bytes),
+        }
+    }
+
+    fn close(self, vfs: &Vfs, thread: &RegisteredThread) {
+        vfs.close_all_fds(thread, &self.scratch);
+    }
+}
+
+/// Resolves `PT_INTERP` through the exec'ing task's VFS view.
+struct VfsInterp<'a> {
+    vfs: &'a Vfs,
+    thread: &'a RegisteredThread,
+    fs_ctx: Handle<FsContext>,
+    file: Option<ExecFile>,
+}
+
+impl InterpResolver for VfsInterp<'_> {
+    fn open_interp(&mut self, path: &[u8]) -> Result<ElfImage<'_>, Errno> {
+        if let Some(old) = self.file.take() {
+            old.close(self.vfs, self.thread);
+        }
+        let file = ExecFile::open(self.vfs, self.thread, self.fs_ctx, path)?;
+        Ok(self.file.insert(file).image())
+    }
 }
 
 /// `execve(path, argv, envp)` for static executables.
@@ -944,12 +987,18 @@ fn execve_inner(
         (Some(v), Some(f)) => (v, f),
         _ => return Err(Errno::ENOENT),
     };
-    let image = read_exec_file(vfs, ctx.thread, fs_ctx, &path)?;
-
-    let new_as = ctx
-        .mm
-        .create_address_space(ctx.thread)
-        .map_err(|e| e.to_errno())?;
+    let exe = ExecFile::open(vfs, ctx.thread, fs_ctx, &path)?;
+    let Some(elf_mm) = ctx.mm.elf_mm() else {
+        exe.close(vfs, ctx.thread);
+        return Err(Errno::ENOSYS);
+    };
+    let new_as = match ctx.mm.create_address_space(ctx.thread) {
+        Ok(a) => a,
+        Err(e) => {
+            exe.close(vfs, ctx.thread);
+            return Err(e.to_errno());
+        }
+    };
     let argv_refs: Vec<&[u8]> = argv.iter().map(Vec::as_slice).collect();
     let envp_refs: Vec<&[u8]> = envp.iter().map(Vec::as_slice).collect();
     let mut spec = ElfLoadSpec::new(&argv_refs, &envp_refs);
@@ -957,11 +1006,22 @@ fn execve_inner(
     if let Some(h) = rvisor_kernel_core::try_host() {
         let _ = h.fill_random(&mut spec.random);
     }
-    let loaded = match load_image(ctx.mm, ctx.thread, new_as, &image, &spec) {
+    let mut interp = VfsInterp {
+        vfs,
+        thread: ctx.thread,
+        fs_ctx,
+        file: None,
+    };
+    let res = load_elf64(elf_mm, ctx.thread, new_as, exe.image(), &mut interp, &spec);
+    if let Some(f) = interp.file.take() {
+        f.close(vfs, ctx.thread);
+    }
+    exe.close(vfs, ctx.thread);
+    let loaded = match res {
         Ok(l) => l,
         Err(e) => {
             let _ = ctx.mm.put_address_space(ctx.thread, new_as);
-            return Err(elf_errno(e));
+            return Err(e.errno());
         }
     };
 

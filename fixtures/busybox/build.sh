@@ -9,7 +9,12 @@ set -euo pipefail
 
 VERSION=1.36.1
 SHA256=b8cc24c9574d809e7279c3be349795c5d5ceb6fdf19ca709f80cde50e47de314
-URL="https://busybox.net/downloads/busybox-${VERSION}.tar.bz2"
+# Same bytes on every mirror (the SHA-256 is checked); tried in order.
+MIRRORS=(
+    "https://archive.ubuntu.com/ubuntu/pool/main/b/busybox/busybox_${VERSION}.orig.tar.bz2"
+    "https://snapshot.debian.org/archive/debian/20240101T000000Z/pool/main/b/busybox/busybox_${VERSION}.orig.tar.bz2"
+    "https://busybox.net/downloads/busybox-${VERSION}.tar.bz2"
+)
 
 mkdir -p "$1"
 work=$(cd "$1" && pwd)
@@ -20,8 +25,15 @@ cd "$work"
 
 tarball="busybox-${VERSION}.tar.bz2"
 if ! echo "${SHA256}  ${tarball}" | sha256sum -c --status 2>/dev/null; then
-    curl -sSfL --retry 3 --max-time 300 -o "${tarball}.part" "$URL"
-    mv "${tarball}.part" "$tarball"
+    for url in "${MIRRORS[@]}"; do
+        if curl -sSfL --retry 2 --connect-timeout 15 --max-time 120 -o "${tarball}.part" "$url" &&
+            echo "${SHA256}  ${tarball}.part" | sha256sum -c --status; then
+            mv "${tarball}.part" "$tarball"
+            break
+        fi
+        echo "busybox: $url failed, trying the next mirror" >&2
+        rm -f "${tarball}.part"
+    done
     echo "${SHA256}  ${tarball}" | sha256sum -c --status
 fi
 

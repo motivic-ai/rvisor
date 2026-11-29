@@ -581,11 +581,17 @@ fn cmd_busybox(root: &Path) -> Result<(), String> {
         other => return Err(format!("busybox fixture: unsupported host arch `{other}`")),
     };
     let fixtures = root.join("target").join("fixtures");
+    let script = root.join("fixtures/busybox/build.sh");
+    let out = fixtures.join(subdir).join("busybox");
+    if fixture_is_up_to_date(&script, &out) {
+        println!("==> busybox up to date: {}", out.display());
+        return Ok(());
+    }
     let mut cmd = Command::new("bash");
     cmd.current_dir(root)
-        .arg(root.join("fixtures/busybox/build.sh"))
+        .arg(&script)
         .arg(fixtures.join("src"))
-        .arg(fixtures.join(subdir).join("busybox"));
+        .arg(&out);
     run_checked(&mut cmd, "build busybox fixture")
 }
 

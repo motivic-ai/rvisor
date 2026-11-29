@@ -26,8 +26,8 @@ pub use arch_regs::{
 };
 pub use ctx::{GuestMm, SyscallCtx};
 pub use elf::{
-    DEFAULT_STACK_SIZE, ElfLoadError, ElfLoadSpec, LoadedElf, load_static_elf64,
-    load_static_elf64_for_arch,
+    DEFAULT_STACK_SIZE, ElfImage, ElfLoadError, ElfLoadSpec, ElfMm, InterpResolver, LoadedElf,
+    NoInterp, load_elf64, load_elf64_for_arch, load_static_elf64, load_static_elf64_for_arch,
 };
 pub use process::{
     CloneArgs, Kernel, KernelConfig, NewTask, TaskSpawner, VcpuRegistry, do_clone, do_execve,

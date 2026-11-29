@@ -20,7 +20,6 @@ use rvisor_kernel_net::vfs_seam::NetSubsystem;
 use rvisor_kernel_table::{DeferredList, Handle, PrivateOwner, RegisteredThread};
 use rvisor_kernel_task::TaskTables;
 
-use crate::elf::{ElfLoadError, ElfLoadSpec, LoadedElf};
 use crate::process::Kernel;
 
 /// Object-safe interface to guest virtual memory management (`rvisor-kernel-mm`).
@@ -147,16 +146,9 @@ pub trait GuestMm: Send + Sync {
         Err(MmError::Unsupported)
     }
 
-    /// Load an executable image into a fresh `as_handle` (`execve`).
-    fn load_exec_image(
-        &self,
-        thread: &RegisteredThread,
-        as_handle: Handle<AddressSpace>,
-        image: &[u8],
-        spec: &ElfLoadSpec<'_>,
-    ) -> Result<LoadedElf, ElfLoadError> {
-        let _ = (thread, as_handle, image, spec);
-        Err(ElfLoadError::Mm(MmError::Unsupported))
+    /// The ELF loader's view of this memory manager (for `execve`).
+    fn elf_mm(&self) -> Option<&dyn crate::elf::ElfMm> {
+        None
     }
 }
 
@@ -293,14 +285,9 @@ impl<P: Platform> GuestMm for MmManager<P> {
         MmManager::dec_ref(self, thread, as_handle).map(|_| ())
     }
 
-    fn load_exec_image(
-        &self,
-        thread: &RegisteredThread,
-        as_handle: Handle<AddressSpace>,
-        image: &[u8],
-        spec: &ElfLoadSpec<'_>,
-    ) -> Result<LoadedElf, ElfLoadError> {
-        crate::elf::load_static_elf64(self, thread, as_handle, image, spec)
+    #[inline]
+    fn elf_mm(&self) -> Option<&dyn crate::elf::ElfMm> {
+        Some(self)
     }
 }
 
