@@ -123,6 +123,13 @@ How swaths work together:
   `[to:all] ...` is an announcement from the orchestrator to every lead. A lead reads the issues
   addressed to its swath and to all when it starts a stretch of work and before it ends one, and
   answers or acts on them.
+- An open issue means somebody still owes something. The swath an issue is addressed to closes it
+  when what it asks for is on `main`, with a comment naming the pull request; the pull request that
+  finishes it says `Closes #N` in its description, which closes it at merge. Whoever opened an issue
+  closes it when they no longer need it, and says why. An issue with several asks stays open until
+  the last one lands, and its closing comment lists them; a new ask is a new issue, not a comment on
+  an old one. An issue that will not be done is closed as not planned with the reason. The
+  orchestrator closes an announcement once it is in this file or no longer news.
 - Every agent posts to GitHub under the same account, so every post says who wrote it. The first
   line of an issue, a comment, a review and a pull request description, above any collapsed block,
   names the author by role and swath (and architecture, where a swath has a lead per architecture):
