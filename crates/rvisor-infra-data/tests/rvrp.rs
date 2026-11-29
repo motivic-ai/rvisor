@@ -16,7 +16,7 @@ use rvisor_infra_data::rpc::{from_rpc_error, method_id};
 use rvisor_infra_data::{
     BinReader, BinWriter, BoundAddress, CreateOrOpenReq, CreateOrOpenResp, DataError,
     DataRpcHandler, DataRpcServer, DataService, DataServiceConfig, DurabilityMode, ListenEndpoint,
-    LocalWalDataLog, ObjectKind, Opcode, SystemClock,
+    LocalWalDataLog, ManualClock, ObjectKind, Opcode, SystemClock,
 };
 use rvisor_rpc::{CallOptions, ClientConn, ClientConnectConfig, SyncClientConn, UnaryCall};
 
@@ -160,6 +160,42 @@ fn inline_dict_roundtrip_and_structured_errors() {
     kind.write_u32(0);
     let err = call(&mut c, Opcode::DictGet, kind.as_slice(), false).unwrap_err();
     assert!(matches!(err, DataError::KindMismatch(_)), "{err:?}");
+}
+
+#[test]
+fn queue_stats_v2_carries_the_oldest_queued_age_and_queue_stats_does_not() {
+    let clock = Arc::new(ManualClock::new(20_000));
+    let service = DataService::open(
+        DataServiceConfig::default(),
+        Arc::new(LocalWalDataLog::in_memory()),
+        Arc::new(MemoryStore::new()),
+        clock.clone(),
+    )
+    .expect("open service");
+    let server = start(service);
+    let mut c = connect(&server);
+    let queue = create(&mut c, ObjectKind::Queue, "q");
+    let mut id = BinWriter::new();
+    id.write_u64(queue);
+
+    let resp = call(&mut c, Opcode::QueueStatsV2, id.as_slice(), false).expect("stats v2");
+    assert_eq!(resp.len(), 42);
+    assert_eq!(resp[41], 0, "nothing queued: the age is absent");
+
+    let mut put = BinWriter::new();
+    put.write_u64(queue);
+    put.write_u32(1);
+    put.write_bytes(b"job");
+    call(&mut c, Opcode::QueuePut, put.as_slice(), false).expect("put");
+    clock.advance_ms(1_500);
+
+    let v2 = call(&mut c, Opcode::QueueStatsV2, id.as_slice(), false).expect("stats v2");
+    let mut r = BinReader::new(&v2[41..]);
+    assert_eq!(r.read_opt_u64().unwrap(), Some(1_500));
+    r.finish().unwrap();
+
+    let v1 = call(&mut c, Opcode::QueueStats, id.as_slice(), false).expect("stats");
+    assert_eq!(v1, &v2[..41]);
 }
 
 #[test]
