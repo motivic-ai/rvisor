@@ -13,6 +13,8 @@ use std::sync::{Arc, Mutex};
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_abi::fcntl::{AT_EMPTY_PATH, AT_FDCWD, AT_SYMLINK_NOFOLLOW};
 use rvisor_kernel_abi::signal::{SIGKILL, SigInfo, SigSet};
+use rvisor_kernel_arch::ArchKind;
+use rvisor_kernel_arch::x86_64::is_guest_user_addr;
 use rvisor_kernel_core::kind::{AddressSpace, FileContent, FsContext, Task, ThreadGroup};
 use rvisor_kernel_core::{Platform, VcpuId};
 use rvisor_kernel_fs::abi::{FD_CLOEXEC, is_reg, is_symlink};
@@ -685,6 +687,11 @@ fn clone_inner(ctx: &mut SyscallCtx<'_>, a: CloneArgs) -> Result<u32, Errno> {
     }
     if flags & CLONE_SIGHAND != 0 && flags & CLONE_VM == 0 {
         return Err(Errno::EINVAL);
+    }
+    // Linux x86-64 `copy_thread` sets the TLS through `ARCH_SET_FS`, which refuses this.
+    if flags & CLONE_SETTLS != 0 && ctx.mm.arch() == ArchKind::X86_64 && !is_guest_user_addr(a.tls)
+    {
+        return Err(Errno::EPERM);
     }
     let tasks = ctx.tasks;
     let thread: &RegisteredThread = ctx.thread;

@@ -829,6 +829,14 @@ fn clone_rejects_invalid_flags_and_clone3_sizes() {
                 "{arch:?} flags {flags:#x}"
             );
         }
+        if arch == ArchKind::X86_64 {
+            // gVisor `CloneTest.NonCanonicalTLS`: Linux `ARCH_SET_FS` refuses it.
+            assert_eq!(
+                env.clone(&mut init, CLONE_SETTLS | SIGCHLD as u64, 0, 0, 0, 1 << 63),
+                SyscallOutcome::Error(Errno::EPERM)
+            );
+            assert!(env.spawner.spawned.lock().unwrap().is_empty());
+        }
         let args_va = env.mmap(init.address_space, PAGE, MAP_PRIVATE);
         assert_eq!(
             env.sys(&mut init, "clone3", [args_va, 8, 0, 0, 0, 0]),
