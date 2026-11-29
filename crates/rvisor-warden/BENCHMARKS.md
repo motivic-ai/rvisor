@@ -1148,3 +1148,35 @@ signal round trip, ns per signal (10000 signals, 11 runs): median (min-max)
 
 - **systrap:** nothing is decided. In the quietest run (A) the medians are 5.0 µs before and 6.7 µs after, and the minima are 4.3 and 4.1 µs. One wake that falls back from spin to `futex` turns a run into hundreds of µs, so the spread in every run is wider than the gap. By construction the change adds no RPC and no syscall: FP state still moves only at delivery, handler entry and `rt_sigreturn`, as before. Each of those now copies the host image (2432 bytes here) instead of 512 bytes. This needs a quiet host to settle.
 - **ptrace:** the change costs about 10 µs per round trip (roughly 15–25 %). In run C every `after` run (42–55 µs) sits above the `before` median (36 µs) and above 8 of the 11 `before` runs. Runs A and B show the same direction, with more overlap. Probable cause, not measured: `NT_X86_XSTATE` `PTRACE_SETREGSET` stages the caller's buffer in a kernel allocation (`vmalloc` in Linux's `xstateregs_set`, recalled from the kernel source, not checked or traced here), whereas the old `NT_PRFPREG` path did not. There are two such sets per signal. This is accepted: without them the guest's vector state is wrong, and ptrace is not the default backend.
+## Network attach: start-up, memory and idle timer wakeups (`live_net_guest`)
+
+`rvisor-warden --run` (systrap) on a static guest that prints `ready` and sleeps 1.2 s. Each run measures three things:
+- the time from `spawn` to the `ready` line;
+- `VmRSS` 100 ms after it;
+- the voluntary context switches of the `warden-net-timers` thread over the next second.
+
+The bench alternates run by run between this build and a baseline warden named by `RVISOR_WARDEN_BASELINE_BIN`, 20 runs each, in one invocation.
+
+- **Command:** `RVISOR_WARDEN_BASELINE_BIN=<baseline> cargo test --release -p rvisor-warden --test live_net_guest -- --ignored --nocapture bench`
+- **Commit:** `9c180af` (this build). There are two baselines, each a release build of `rvisor-warden`:
+  - `main` `31392da`, a warden with no networking at all;
+  - #265 at `cfaba17`, networking with the 5 ms timer tick.
+- **Toolchain & profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `--release`.
+- **Machine:** x86-64, AMD Ryzen 9 9950X3D 16C/32T, 78 GiB, Ubuntu 24.04 under WSL2, Linux 6.18. Shared host, 1-minute load average 13–18 at the end of the runs.
+
+### Raw output
+
+```text
+baseline = main 31392da (no networking)
+this build: start to ready p50 10.59 ms [9.44-17.10], VmRSS p50 15372 KiB [15288-15408], net timer wakeups per idle second 0 (n=20)
+baseline: start to ready p50 9.13 ms [8.24-19.73], VmRSS p50 13928 KiB [13764-14020], net timer wakeups per idle second none (no timer thread) (n=20)
+baseline = #265 cfaba17 (5 ms timer tick)
+this build: start to ready p50 10.63 ms [9.72-15.23], VmRSS p50 15356 KiB [15248-15412], net timer wakeups per idle second 0 (n=20)
+baseline: start to ready p50 9.83 ms [9.01-17.68], VmRSS p50 15536 KiB [15464-15704], net timer wakeups per idle second 196 (n=20)
+```
+
+### Decision
+
+- **Idle wakeups.** The deadline-driven timer thread wakes **0** times per idle second, against **196** with the 5 ms tick. Over 20 runs the p50 is 0 and the baseline's is 196. `an_idle_sandbox_has_no_network_timer_wakeups` keeps this as a test (at most 1 wakeup in 1 s).
+- **Memory.** The network attach (`NetSubsystem`, `/proc/net`, the timer thread) adds about **1.4 MiB** of `VmRSS` to an idle sandbox: p50 15,372 KiB against 13,928 KiB with no networking, with the spread within each series under 150 KiB. Against the 5 ms build it is flat (15,356 against 15,536 KiB).
+- **Start-up.** Start to ready p50 is 10.59 ms with networking and 9.13 ms without, but the ranges overlap ([9.44–17.10] against [8.24–19.73]). The two networked builds also differ by 0.8 ms, so start-up cost is **not decided** at this resolution: at most about 1.5 ms. A quiet host is needed to settle it.
