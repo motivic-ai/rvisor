@@ -23,9 +23,9 @@ use rvisor_kernel_arch::stack::{
 use rvisor_kernel_arch::x86_64::{
     CANONICAL_USER_MAX, CpuFeatures, FP_SW_FRAME_OFFSET, FP_XSTATE_MAGIC1, FP_XSTATE_MAGIC2,
     FPSTATE_TOTAL_SIZE, FXSAVE_FP_LAYOUT, FpState, FpxSwBytes, Regs, SigContext, UC_FP_XSTATE,
-    UC_SIGCONTEXT_SS, UC_STRICT_RESTORE_SS, UContext, USER_CS, USER_DS, USER32_CS, UserRegs,
-    X86_64, X86_64_LAYOUT, XFEATURE_MASK_FPSSE, XSTATE_HEADER_SIZE, XSTATE_MIN_SIZE, XstateHeader,
-    arch_prctl, build_rt_sigframe, eflags, is_canonical_user_addr, parse_rt_sigframe,
+    UC_SIGCONTEXT_SS, UC_STRICT_RESTORE_SS, UContext, USER_CS, USER_DS, USER32_CS, USERTRAP_TABLE,
+    UserRegs, X86_64, X86_64_LAYOUT, XFEATURE_MASK_FPSSE, XSTATE_HEADER_SIZE, XSTATE_MIN_SIZE,
+    XstateHeader, arch_prctl, build_rt_sigframe, eflags, is_canonical_user_addr, parse_rt_sigframe,
     parse_rt_sigframe_split, regset, syscall, xsave_fp_layout,
 };
 use rvisor_kernel_arch::{ActiveArch, Arch, ArchKind, FpStateLayout, SignalFrameError};
@@ -69,8 +69,12 @@ fn x86_64_rule_h2_layout_and_canonical_user_va_invariants() {
 
     assert_eq!(l.page_size, 4096);
     assert_eq!(l.low_reserved.start, 0x0);
-    assert_eq!(l.low_reserved.end, 0x1_0000);
-    assert_eq!(l.user_mappable.start, 0x1_0000);
+    assert_eq!(l.low_reserved.end, 0x7_0000);
+    assert_eq!(l.user_mappable.start, 0x7_0000);
+    assert!(USERTRAP_TABLE.start >= 0x1_0000);
+    assert!(USERTRAP_TABLE.end <= l.low_reserved.end);
+    assert_eq!(USERTRAP_TABLE.start >> 16, 0x06);
+    assert_eq!((USERTRAP_TABLE.end - 1) >> 16, 0x06);
     assert_eq!(l.user_mappable.end, 0x7eff_ffff_0000);
     assert_eq!(l.vdso_reserved.start, 0x7eff_ffff_0000);
     assert_eq!(l.vdso_reserved.end, 0x7f00_0000_0000);

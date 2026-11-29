@@ -140,21 +140,33 @@ pub mod regset {
     pub const NT_X86_XSTATE: usize = 0x202;
 }
 
+/// Window inside `low_reserved` where stub backends may place the syscall-site
+/// patching (`usertrap`) jump table.
+///
+/// A patched 7-byte `mov $nr, %eax; syscall` site becomes `jmp *abs32`
+/// (`ff 24 25 <disp32>`), so the table must sit below 2 GiB and above the
+/// host's default `vm.mmap_min_addr` (`0x1_0000`). Bits 16..24 of every
+/// address in the window are `0x06`, an invalid opcode in 64-bit mode, so a
+/// guest jump to the old `syscall` offset of a patched site raises `#UD`
+/// instead of running a stray instruction (gVisor's `usertrap` uses the same window).
+pub const USERTRAP_TABLE: AddressRange =
+    AddressRange::new(0x0000_0000_0006_0000, 0x0000_0000_0007_0000);
+
 /// Rule H2 guest address-space layout for x86-64.
 ///
-/// Mirrors the arm64 guest address-space layout up to `0x0000_7f00_0000_0000`
-/// (127 TiB), with `stub_reserved` bounded at the 47-bit canonical user VA
-/// ceiling `0x0000_8000_0000_0000`:
-/// - `[0x0, 0x1_0000)`: 64 KiB low null-guard hole.
-/// - `[0x1_0000, 0x7eff_ffff_0000)`: guest-mappable user region.
+/// Mirrors the arm64 guest address-space layout from `0x7_0000` up to
+/// `0x0000_7f00_0000_0000` (127 TiB), with `stub_reserved` bounded at the
+/// 47-bit canonical user VA ceiling `0x0000_8000_0000_0000`:
+/// - `[0x0, 0x7_0000)`: 448 KiB low hole: null guard plus [`USERTRAP_TABLE`].
+/// - `[0x7_0000, 0x7eff_ffff_0000)`: guest-mappable user region.
 /// - `[0x7eff_ffff_0000, 0x7f00_0000_0000)`: 64 KiB fixed vDSO / signal-return trampoline hole,
 ///   with the read+exec trampoline page fixed at `0x7eff_ffff_0000`.
 /// - `[0x7f00_0000_0000, 0x0000_8000_0000_0000)`: 1 TiB upper stub-reserved hole below the
 ///   47-bit canonical user VA ceiling.
 pub const X86_64_LAYOUT: AddressSpaceLayout = AddressSpaceLayout {
     page_size: PAGE_SIZE,
-    low_reserved: AddressRange::new(0x0000_0000_0000_0000, 0x0000_0000_0001_0000),
-    user_mappable: AddressRange::new(0x0000_0000_0001_0000, 0x0000_7EFF_FFFF_0000),
+    low_reserved: AddressRange::new(0x0000_0000_0000_0000, 0x0000_0000_0007_0000),
+    user_mappable: AddressRange::new(0x0000_0000_0007_0000, 0x0000_7EFF_FFFF_0000),
     vdso_reserved: AddressRange::new(0x0000_7EFF_FFFF_0000, 0x0000_7F00_0000_0000),
     sigreturn_trampoline_page: 0x0000_7EFF_FFFF_0000,
     sigreturn_trampoline_addr: 0x0000_7EFF_FFFF_0000,
