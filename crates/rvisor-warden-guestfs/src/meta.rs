@@ -28,12 +28,13 @@ pub fn format_job_id(job_id: JobId) -> String {
     format!("{}:{}", job_id.shard, job_id.sequence)
 }
 
-/// Format a [`JobTier`] as `"on-demand"` or `"spot"` matching `rvisor_guest::meta::parse_job_tier`.
+/// Format a [`JobTier`] as `"on-demand"`, `"spot"` or `"batch"` matching `rvisor_guest::meta::parse_job_tier`.
 #[inline]
 pub const fn format_job_tier(tier: JobTier) -> &'static str {
     match tier {
         JobTier::OnDemand => "on-demand",
         JobTier::Spot => "spot",
+        JobTier::Batch => "batch",
     }
 }
 
