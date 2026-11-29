@@ -477,3 +477,95 @@ What this decides: nothing yet.
 5. **Brief O(resident) STW pause decoupled from asynchronous commit:**
    - Across `16 MiB` and `64 MiB` workloads (`1–16 MiB` dirty), STW pause medians at `b81f805` range from **`0.40 ms` to `4.07 ms`** (`106–146 us` for the 1024-row table dump + `285–3913 us` for address-space write-protection and O(resident) extent-ref freezing).
    - **79.7%–91.2%** of total snapshot time (`1.62–27.47 ms` of SHA-256 hashing, false-dirt comparison, CoW tree serialization, and blob writes) runs asynchronously after `WorldStoppedGuard` is dropped and the sandbox resumes.
+
+## Live task state and clean private file pages (issues 268 and 347), same session
+
+- **What changed:** the live task record now carries the process's signal state, limits and identity (manifest version 2), and the capture freezes every `FileContent` reached through a file mapping, `MAP_PRIVATE` ones included, so a `pwrite` after the stop copies a clean private page up instead of writing the frozen one.
+- **Machine:** AMD Ryzen 9 9950X3D (16 cores / 32 threads, `x86_64`), `Linux 6.18.58.1-microsoft-standard-WSL2`, shared with other agents' builds (busy throughout).
+- **Toolchain / profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `bench` profile.
+- **Command:** `cargo bench -p rvisor-warden-snapshot --bench snapshot_delta_bench`, built once per side with `--no-run` and the two binaries run alternately, three times each, 2026-11-29 20:55:43Z-20:56:28Z.
+- **Before:** `d979fd4` with this branch's `benches/snapshot_delta_bench.rs` from `310e5674` (Sections 4 and 5 only use APIs present at `d979fd4`). **After:** `310e5674`, with the root `Cargo.toml` duplicate-`rustix` fix of PR #436 applied locally because `main` did not build without it (it does not touch this crate).
+- Sections 1-3 do not exercise the change and are not repeated here. Section 4: one parked task in a one-page address space, 15 trials. Section 5: a `MAP_PRIVATE` file mapping of 16 or 1024 read-faulted pages, a Full snapshot, then one `write_file` over the whole file, 15 trials.
+
+| | before (runs 1 / 2 / 3) | after (runs 1 / 2 / 3) |
+|---|---|---|
+| Manifest bytes, default signal state | 1282 | 1579 (+297) |
+| Manifest bytes, 15 handlers, 3 blocked, 10 pending | 1282 | 3359 (+2077) |
+| STW median, default signal state | 23.3 / 13.6 / 26.6 us | 23.6 / 18.4 / 37.6 us |
+| STW median, 15 handlers, 3 blocked, 10 pending | 17.7 / 10.0 / 30.6 us | 14.2 / 18.9 / 43.0 us |
+| STW median, 4 MiB private file mapping | 74.3 / 66.7 / 80.2 us | 80.3 / 82.7 / 85.7 us |
+| First pwrite over 64 KiB after the snapshot | 1.6 / 1.9 / 1.9 us | 8.0 / 7.5 / 9.6 us |
+| First pwrite over 4 MiB after the snapshot | 352.3 / 220.5 / 421.5 us | 821.8 / 729.6 / 916.1 us |
+
+**Read:** manifest bytes are deterministic: 297 B per task for the always-present fields (16 rlimits, comm, dumpable, pdeathsig, subreaper, next tid, counts) plus 36 B per non-default disposition and 124 B per pending signal (15 x 36 + 10 x 124 = 1780 = 2077 - 297). The STW pause does not move measurably: run-to-run spread (10-43 us) is wider than any gap between the sides, so nothing is claimed about the pause beyond that. The cost of issue 347's fix lands after the snapshot, on the first write to each frozen file page: it is copied up instead of written in place, 2-4x slower for that one write (`4 MiB`: ~0.2-0.4 ms to ~0.7-0.9 ms medians); later writes hit the copy and cost what they did before. Decided: keep both; the record is small and the copy-up is paid once per page per snapshot, as for `MAP_SHARED` file pages already.
+
+Raw output (Sections 4 and 5 of each run):
+
+```text
+##### before run 1 20:55:43Z
+--- Section 4: STW Pause & Manifest Size With One Live Task (4 KiB space, 15 trials) ---
+Task                               | Total STW (med [spread])   | ManifestB
+-----------------------------------+----------------------------+----------
+default signal state               |    23.3 us [9.5..126.8] |      1282
+15 handlers, 3 blocked, 10 pending |    17.7 us [12.3..40.1] |      1282
+--- Section 5: Clean MAP_PRIVATE File Mapping, Then pwrite Over It (15 trials) ---
+Mapped   | Total STW (med [spread])   | First pwrite (med [spread]) 
+---------+----------------------------+-----------------------------
+64 KiB   |     4.9 us [2.3..11.7] |      1.6 us [1.5..3.2]
+4096 KiB |    74.3 us [57.7..97.6] |    352.3 us [193.1..6208.2]
+##### after run 1 20:55:50Z
+--- Section 4: STW Pause & Manifest Size With One Live Task (4 KiB space, 15 trials) ---
+Task                               | Total STW (med [spread])   | ManifestB
+-----------------------------------+----------------------------+----------
+default signal state               |    23.6 us [13.0..43.3] |      1579
+15 handlers, 3 blocked, 10 pending |    14.2 us [11.8..90.4] |      3359
+--- Section 5: Clean MAP_PRIVATE File Mapping, Then pwrite Over It (15 trials) ---
+Mapped   | Total STW (med [spread])   | First pwrite (med [spread]) 
+---------+----------------------------+-----------------------------
+64 KiB   |     5.2 us [2.2..18.5] |      8.0 us [4.7..30.1]
+4096 KiB |    80.3 us [59.9..113.1] |    821.8 us [478.0..1273.8]
+##### before run 2 20:56:01Z
+--- Section 4: STW Pause & Manifest Size With One Live Task (4 KiB space, 15 trials) ---
+Task                               | Total STW (med [spread])   | ManifestB
+-----------------------------------+----------------------------+----------
+default signal state               |    13.6 us [8.6..31.7] |      1282
+15 handlers, 3 blocked, 10 pending |    10.0 us [5.0..14.9] |      1282
+--- Section 5: Clean MAP_PRIVATE File Mapping, Then pwrite Over It (15 trials) ---
+Mapped   | Total STW (med [spread])   | First pwrite (med [spread]) 
+---------+----------------------------+-----------------------------
+64 KiB   |     3.4 us [2.3..12.5] |      1.9 us [1.6..3.9]
+4096 KiB |    66.7 us [56.3..166.1] |    220.5 us [124.5..553.3]
+##### after run 2 20:56:08Z
+--- Section 4: STW Pause & Manifest Size With One Live Task (4 KiB space, 15 trials) ---
+Task                               | Total STW (med [spread])   | ManifestB
+-----------------------------------+----------------------------+----------
+default signal state               |    18.4 us [12.5..35.6] |      1579
+15 handlers, 3 blocked, 10 pending |    18.9 us [13.4..36.1] |      3359
+--- Section 5: Clean MAP_PRIVATE File Mapping, Then pwrite Over It (15 trials) ---
+Mapped   | Total STW (med [spread])   | First pwrite (med [spread]) 
+---------+----------------------------+-----------------------------
+64 KiB   |     4.0 us [2.6..8.2] |      7.5 us [5.7..14.2]
+4096 KiB |    82.7 us [70.7..120.2] |    729.6 us [347.3..13318.3]
+##### before run 3 20:56:15Z
+--- Section 4: STW Pause & Manifest Size With One Live Task (4 KiB space, 15 trials) ---
+Task                               | Total STW (med [spread])   | ManifestB
+-----------------------------------+----------------------------+----------
+default signal state               |    26.6 us [13.6..40.9] |      1282
+15 handlers, 3 blocked, 10 pending |    30.6 us [16.6..188.6] |      1282
+--- Section 5: Clean MAP_PRIVATE File Mapping, Then pwrite Over It (15 trials) ---
+Mapped   | Total STW (med [spread])   | First pwrite (med [spread]) 
+---------+----------------------------+-----------------------------
+64 KiB   |     4.8 us [2.2..10.2] |      1.9 us [1.6..3.2]
+4096 KiB |    80.2 us [57.7..93.1] |    421.5 us [167.0..12493.6]
+##### after run 3 20:56:28Z
+--- Section 4: STW Pause & Manifest Size With One Live Task (4 KiB space, 15 trials) ---
+Task                               | Total STW (med [spread])   | ManifestB
+-----------------------------------+----------------------------+----------
+default signal state               |    37.6 us [12.3..126.2] |      1579
+15 handlers, 3 blocked, 10 pending |    43.0 us [15.8..66.5] |      3359
+--- Section 5: Clean MAP_PRIVATE File Mapping, Then pwrite Over It (15 trials) ---
+Mapped   | Total STW (med [spread])   | First pwrite (med [spread]) 
+---------+----------------------------+-----------------------------
+64 KiB   |     9.5 us [4.1..21.4] |      9.6 us [5.5..31.8]
+4096 KiB |    85.7 us [70.6..108.1] |    916.1 us [609.6..101065.4]
+```
