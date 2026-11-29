@@ -405,6 +405,13 @@ pub trait BrokerTransport: Send + Sync {
     /// Export a broker descriptor token to the warden or stub.
     fn export_fd(&self, fd: BrokerFdId) -> Result<u32, PassthroughError>;
 
+    /// A duplicate of the broker's descriptor `fd` for the platform to map into a guest
+    /// (`MapSource::Device`); brokers that cannot hand one out refuse.
+    #[cfg(unix)]
+    fn export_device_fd(&self, fd: BrokerFdId) -> Result<std::os::fd::OwnedFd, PassthroughError> {
+        Err(PassthroughError::UnknownBrokerFd(fd))
+    }
+
     /// Mirror an extent into the broker's address space for the duration of a pin ioctl.
     fn map_transient(
         &self,
