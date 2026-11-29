@@ -1,6 +1,6 @@
 //! Durable manifest registry, U8 template schema-upgrade mapping, and blob reservations.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -16,6 +16,70 @@ use crate::state::{
 
 const LOCK_STRIPES: usize = 64;
 
+struct RegistryInner {
+    state: RegistryState,
+    current_mark_epoch: u64,
+    active_marks: BTreeSet<u64>,
+    /// Tracks blobs whose reservations were explicitly released while one or more GC marks
+    /// were in flight, mapping `BlobId -> current_mark_epoch` at release time. Any sweep
+    /// whose `mark_epoch <= released_epoch` skips deleting the blob so a manifest committed
+    /// after that mark started can never lose a reused old blob on an unversioned store.
+    released_protection: HashMap<BlobId, u64>,
+}
+
+impl RegistryInner {
+    fn new(state: RegistryState) -> Self {
+        Self {
+            state,
+            current_mark_epoch: 0,
+            active_marks: BTreeSet::new(),
+            released_protection: HashMap::new(),
+        }
+    }
+
+    fn prune_released_protection(&mut self) {
+        match self.active_marks.first().copied() {
+            None => self.released_protection.clear(),
+            Some(min_active) => {
+                self.released_protection
+                    .retain(|_, &mut rel_epoch| rel_epoch >= min_active);
+            }
+        }
+    }
+}
+
+/// RAII lease representing an active GC mark cycle.
+///
+/// While alive, any blob reservation released during this mark remains protected from
+/// deletion by this mark's sweep; on drop, expired protection entries are pruned.
+pub struct MarkLease {
+    inner: Arc<Mutex<RegistryInner>>,
+    epoch: u64,
+}
+
+impl std::fmt::Debug for MarkLease {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MarkLease")
+            .field("epoch", &self.epoch)
+            .finish()
+    }
+}
+
+impl MarkLease {
+    /// Return the monotonic mark epoch assigned to this GC cycle.
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+}
+
+impl Drop for MarkLease {
+    fn drop(&mut self) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.active_marks.remove(&self.epoch);
+        guard.prune_released_protection();
+    }
+}
+
 /// Thread-safe, durably persisted manifest registry.
 ///
 /// Tracks all GC-rooted registry metadata:
@@ -25,13 +89,13 @@ const LOCK_STRIPES: usize = 64;
 /// - Non-rooted manifest metadata cache (`shape_class`, `min_build`, `schema_epoch`)
 /// - Active blob reservations for unversioned stores (`A:F12`)
 ///
-/// Lock ordering: whenever both per-blob stripe locks and `state` are needed, stripe locks
-/// are always acquired first in ascending stripe index order, then `state`.
+/// Lock ordering: whenever both per-blob stripe locks and `inner` are needed, stripe locks
+/// are always acquired first in ascending stripe index order, then `inner`.
 pub struct ManifestRegistry {
     state_dir: Option<PathBuf>,
     clock: Arc<dyn Clock>,
     stripes: Box<[Mutex<()>; LOCK_STRIPES]>,
-    state: Mutex<RegistryState>,
+    inner: Arc<Mutex<RegistryInner>>,
 }
 
 impl std::fmt::Debug for ManifestRegistry {
@@ -60,7 +124,7 @@ impl ManifestRegistry {
             state_dir: Some(dir),
             clock,
             stripes: Box::new(std::array::from_fn(|_| Mutex::new(()))),
-            state: Mutex::new(loaded),
+            inner: Arc::new(Mutex::new(RegistryInner::new(loaded))),
         })
     }
 
@@ -70,7 +134,7 @@ impl ManifestRegistry {
             state_dir: None,
             clock,
             stripes: Box::new(std::array::from_fn(|_| Mutex::new(()))),
-            state: Mutex::new(RegistryState::default()),
+            inner: Arc::new(Mutex::new(RegistryInner::new(RegistryState::default()))),
         }
     }
 
@@ -231,13 +295,15 @@ impl ManifestRegistry {
 
     /// Fetch a template entry by name.
     pub fn get_template(&self, name: &str) -> Option<TemplateEntry> {
-        let state = self.lock_state();
+        let inner = self.lock_inner();
+        let state = &inner.state;
         state.templates.get(name).cloned()
     }
 
     /// Resolve a template's manifest for a specific `schema_epoch` (U8 mapping).
     pub fn resolve_template_for_epoch(&self, name: &str, schema_epoch: u32) -> Option<BlobId> {
-        let state = self.lock_state();
+        let inner = self.lock_inner();
+        let state = &inner.state;
         state
             .templates
             .get(name)
@@ -251,7 +317,8 @@ impl ManifestRegistry {
         template_name: &str,
         build_version: &str,
     ) -> Option<(u32, BlobId)> {
-        let state = self.lock_state();
+        let inner = self.lock_inner();
+        let state = &inner.state;
         let build = state.builds.get(build_version)?;
         let template = state.templates.get(template_name)?;
         template.best_manifest_for_epoch_range(build.min_schema_epoch, build.max_schema_epoch)
@@ -264,7 +331,8 @@ impl ManifestRegistry {
         name: &str,
         schema_epoch: Option<u32>,
     ) -> Option<(BlobId, Option<ManifestMetadata>)> {
-        let state = self.lock_state();
+        let inner = self.lock_inner();
+        let state = &inner.state;
         let entry = state.templates.get(name)?;
         let manifest = match schema_epoch {
             Some(epoch) => entry.manifest_for_epoch(epoch)?,
@@ -276,7 +344,8 @@ impl ManifestRegistry {
 
     /// List all templates in deterministic name order.
     pub fn list_templates(&self) -> Vec<TemplateEntry> {
-        let state = self.lock_state();
+        let inner = self.lock_inner();
+        let state = &inner.state;
         state.templates.values().cloned().collect()
     }
 
@@ -297,7 +366,8 @@ impl ManifestRegistry {
 
     /// Fetch a snapshot entry by ID (including if expired, until pruned or deleted).
     pub fn get_snapshot(&self, snapshot_id: &str) -> Option<SnapshotEntry> {
-        let state = self.lock_state();
+        let inner = self.lock_inner();
+        let state = &inner.state;
         state.snapshots.get(snapshot_id).cloned()
     }
 
@@ -308,7 +378,8 @@ impl ManifestRegistry {
 
     /// List all stored snapshot entries in deterministic ID order.
     pub fn list_snapshots(&self) -> Vec<SnapshotEntry> {
-        let state = self.lock_state();
+        let inner = self.lock_inner();
+        let state = &inner.state;
         state.snapshots.values().cloned().collect()
     }
 
@@ -346,7 +417,8 @@ impl ManifestRegistry {
 
     /// Fetch a warden build entry by version string.
     pub fn get_build(&self, build_version: &str) -> Option<BuildEntry> {
-        let state = self.lock_state();
+        let inner = self.lock_inner();
+        let state = &inner.state;
         state.builds.get(build_version).cloned()
     }
 
@@ -369,7 +441,8 @@ impl ManifestRegistry {
 
     /// List all warden builds in deterministic version order.
     pub fn list_builds(&self) -> Vec<BuildEntry> {
-        let state = self.lock_state();
+        let inner = self.lock_inner();
+        let state = &inner.state;
         state.builds.values().cloned().collect()
     }
 
@@ -393,13 +466,15 @@ impl ManifestRegistry {
 
     /// Look up cached metadata for `manifest`.
     pub fn get_manifest_metadata(&self, manifest: &BlobId) -> Option<ManifestMetadata> {
-        let state = self.lock_state();
+        let inner = self.lock_inner();
+        let state = &inner.state;
         state.manifest_metadata.get(manifest).cloned()
     }
 
     /// Look up cached `shape_class` for `manifest`.
     pub fn shape_class_for_manifest(&self, manifest: &BlobId) -> Option<ShapeClassId> {
-        let state = self.lock_state();
+        let inner = self.lock_inner();
+        let state = &inner.state;
         state.manifest_metadata.get(manifest).map(|m| m.shape_class)
     }
 
@@ -462,15 +537,76 @@ impl ManifestRegistry {
     }
 
     /// Release a previously created reservation. Returns `true` if the reservation existed.
+    ///
+    /// If any GC mark cycle is currently in flight, atomically records release-epoch protection
+    /// for all blobs in the reservation so that in-flight sweep(s) whose mark predated the
+    /// manifest commit will not delete those blobs.
     pub fn release_reservation(&self, res_id: ReservationId) -> Result<bool, RegistryError> {
-        self.mutate_and_persist(|state| Ok(state.reservations.remove(&res_id).is_some()))
+        let mut guard = self.lock_inner();
+        let Some(removed_blobs) = guard
+            .state
+            .reservations
+            .get(&res_id)
+            .map(|r| r.blob_ids.clone())
+        else {
+            return Ok(false);
+        };
+
+        if let Some(dir) = &self.state_dir {
+            let mut next = guard.state.clone();
+            next.reservations.remove(&res_id);
+            next.save_to_dir(dir)?;
+            guard.state = next;
+        } else {
+            guard.state.reservations.remove(&res_id);
+        }
+
+        if !guard.active_marks.is_empty() {
+            let epoch = guard.current_mark_epoch;
+            for id in removed_blobs {
+                guard
+                    .released_protection
+                    .entry(id)
+                    .and_modify(|e| {
+                        if epoch > *e {
+                            *e = epoch;
+                        }
+                    })
+                    .or_insert(epoch);
+            }
+        }
+
+        Ok(true)
+    }
+
+    /// Register the start of a GC mark cycle and return an RAII [`MarkLease`].
+    ///
+    /// Must be called BEFORE enumerating roots so any reservation released after mark starts
+    /// remains protected until this sweep completes.
+    pub fn begin_mark(&self) -> MarkLease {
+        let mut guard = self.lock_inner();
+        guard.current_mark_epoch = guard.current_mark_epoch.saturating_add(1);
+        let epoch = guard.current_mark_epoch;
+        guard.active_marks.insert(epoch);
+        MarkLease {
+            inner: Arc::clone(&self.inner),
+            epoch,
+        }
     }
 
     /// Returns `true` if `id` is currently pinned by any non-expired reservation.
     pub fn is_blob_reserved(&self, id: &BlobId) -> bool {
         let now = self.clock.now_unix_ms();
-        let state = self.lock_state();
-        is_blob_reserved_locked(&state, id, now)
+        let guard = self.lock_inner();
+        is_blob_reserved_locked(&guard.state, id, now)
+    }
+
+    /// Returns `true` if `id` is pinned by an active reservation OR had a reservation
+    /// released during/after `mark_epoch`.
+    pub fn is_blob_protected_for_mark(&self, id: &BlobId, mark_epoch: u64) -> bool {
+        let now = self.clock.now_unix_ms();
+        let guard = self.lock_inner();
+        is_blob_protected_locked(&guard, id, now, mark_epoch)
     }
 
     /// Serialize an unversioned (or versioned) blob deletion against concurrent
@@ -496,11 +632,40 @@ impl ManifestRegistry {
 
         let reserved = {
             let now = self.clock.now_unix_ms();
-            let state = self.lock_state();
-            is_blob_reserved_locked(&state, id, now)
+            let guard = self.lock_inner();
+            is_blob_reserved_locked(&guard.state, id, now)
         };
 
         if reserved {
+            return Ok(None);
+        }
+
+        delete_fn().map(Some)
+    }
+
+    /// Like [`Self::delete_if_unreserved`], but additionally protects blobs whose reservation
+    /// was released at or after `mark_epoch` (preventing an already-started sweep from deleting
+    /// a blob reused by a manifest committed after that mark began).
+    pub fn delete_if_unreserved_for_mark<F, T>(
+        &self,
+        id: &BlobId,
+        mark_epoch: u64,
+        delete_fn: F,
+    ) -> Result<Option<T>, RegistryError>
+    where
+        F: FnOnce() -> Result<T, RegistryError>,
+    {
+        let _stripe_guard = self.stripes[stripe_index(id)]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        let protected = {
+            let now = self.clock.now_unix_ms();
+            let guard = self.lock_inner();
+            is_blob_protected_locked(&guard, id, now, mark_epoch)
+        };
+
+        if protected {
             return Ok(None);
         }
 
@@ -517,7 +682,8 @@ impl ManifestRegistry {
     /// - Every active warden build's `build_index`
     /// - Every blob pinned by a non-expired reservation
     pub fn collect_roots(&self, at_unix_ms: u64) -> Vec<BlobId> {
-        let state = self.lock_state();
+        let inner = self.lock_inner();
+        let state = &inner.state;
         let mut seen = HashSet::new();
         let mut roots = Vec::new();
 
@@ -558,8 +724,8 @@ impl ManifestRegistry {
     // Internal helpers
     // -------------------------------------------------------------------------
 
-    fn lock_state(&self) -> std::sync::MutexGuard<'_, RegistryState> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    fn lock_inner(&self) -> std::sync::MutexGuard<'_, RegistryInner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Apply `mutate` to a staged state update and persist atomically to disk BEFORE
@@ -569,15 +735,15 @@ impl ManifestRegistry {
     where
         F: FnOnce(&mut RegistryState) -> Result<T, RegistryError>,
     {
-        let mut guard = self.lock_state();
+        let mut guard = self.lock_inner();
         if let Some(dir) = &self.state_dir {
-            let mut next = guard.clone();
+            let mut next = guard.state.clone();
             let result = mutate(&mut next)?;
             next.save_to_dir(dir)?;
-            *guard = next;
+            guard.state = next;
             Ok(result)
         } else {
-            mutate(&mut guard)
+            mutate(&mut guard.state)
         }
     }
 }
@@ -609,4 +775,17 @@ fn is_blob_reserved_locked(state: &RegistryState, id: &BlobId, now_unix_ms: u64)
         .reservations
         .values()
         .any(|res| !res.is_expired(now_unix_ms) && res.blob_ids.binary_search(id).is_ok())
+}
+
+fn is_blob_protected_locked(
+    inner: &RegistryInner,
+    id: &BlobId,
+    now_unix_ms: u64,
+    mark_epoch: u64,
+) -> bool {
+    is_blob_reserved_locked(&inner.state, id, now_unix_ms)
+        || inner
+            .released_protection
+            .get(id)
+            .is_some_and(|&rel_epoch| rel_epoch >= mark_epoch)
 }

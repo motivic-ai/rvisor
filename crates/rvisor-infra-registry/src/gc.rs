@@ -7,7 +7,7 @@ use rvisor_blob::{BlobClass, BlobError, BlobId, BlobStore, IndexEnvelope};
 
 use crate::clock::Clock;
 use crate::error::{DanglingReason, DanglingRef, RegistryError};
-use crate::registry::ManifestRegistry;
+use crate::registry::{ManifestRegistry, MarkLease};
 use crate::roots::{LiveRootSource, VolumeRootSource};
 
 /// Timing and safety configuration for [`GarbageCollector`].
@@ -104,10 +104,19 @@ pub struct MarkResult {
     pub marked: HashSet<BlobId>,
     /// Missing or unreadable `BlobClass::Index` blobs observed during mark traversal.
     pub dangling_refs: Vec<DanglingRef>,
+    /// Active mark lease keeping released-reservation protection intact until sweep finishes.
+    mark_lease: Arc<MarkLease>,
     /// Parent pointer for each marked blob (for reporting missing data blobs during sweep).
     parent_of: HashMap<BlobId, Option<BlobId>>,
     /// Set of `BlobId`s already recorded in `dangling_refs` during mark.
     dangling_ids: HashSet<BlobId>,
+}
+
+impl MarkResult {
+    /// Return the monotonic registry mark epoch associated with this mark phase.
+    pub fn mark_epoch(&self) -> u64 {
+        self.mark_lease.epoch()
+    }
 }
 
 /// Summary report returned after a completed mark-and-sweep GC cycle.
@@ -176,6 +185,10 @@ impl GarbageCollector {
     /// 3. Traverses every `BlobClass::Index` blob via [`IndexEnvelope::parse_refs`] without ever
     ///    parsing opaque payloads.
     pub fn mark(&self) -> Result<MarkResult, RegistryError> {
+        // Step 0: register active mark epoch BEFORE reading roots so any reservation
+        // released after mark begins remains protected for this sweep.
+        let mark_lease = Arc::new(self.registry.begin_mark());
+
         // Step 1: record mark_start_ms strictly BEFORE listing roots or store objects.
         let mark_start_ms = self.clock.now_unix_ms();
 
@@ -268,6 +281,7 @@ impl GarbageCollector {
             root_count,
             marked,
             dangling_refs,
+            mark_lease,
             parent_of,
             dangling_ids,
         })
@@ -304,8 +318,9 @@ impl GarbageCollector {
                 continue;
             }
 
-            // Re-check live reservations before checking age or deleting.
-            if self.registry.is_blob_reserved(&id) {
+            // Re-check live reservations (and reservations released after this mark began).
+            let mark_epoch = mark.mark_epoch();
+            if self.registry.is_blob_protected_for_mark(&id, mark_epoch) {
                 skipped_reserved_count += 1;
                 continue;
             }
@@ -319,12 +334,14 @@ impl GarbageCollector {
                 continue;
             }
 
-            // Serialize against concurrent reserve_blobs and versioned rewrites.
-            let delete_outcome = self.registry.delete_if_unreserved(&id, || {
-                self.store
-                    .delete(&id, meta.version_id.as_deref())
-                    .map_err(RegistryError::Blob)
-            });
+            // Serialize against concurrent reserve_blobs, mark-epoch release protection, and versioned rewrites.
+            let delete_outcome =
+                self.registry
+                    .delete_if_unreserved_for_mark(&id, mark_epoch, || {
+                        self.store
+                            .delete(&id, meta.version_id.as_deref())
+                            .map_err(RegistryError::Blob)
+                    });
 
             match delete_outcome {
                 Ok(None) => {
