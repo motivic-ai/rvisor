@@ -23,19 +23,28 @@ Snapshot at `origin/main` `12ef452` (2026-11-29). Swath owns: `crates/rvisor`, `
 
 ---
 
+## Target: `rvisor shell` (issue 356)
+
+The project's target since 2026-11-29: an interactive shell in a stock Ubuntu image, in an ephemeral sandbox, started from a second machine with one command. The devex plan is the devex lead's comment on issue 356 (2026-11-29, "Devex's part of `rvisor shell`"). In short:
+
+- **Path:** client (`rvisor shell`) <-> API over an RVRP bidirectional stream <-> worker <-> warden control socket <-> a kernel pty <-> `bash`. On `main` today only the two ends exist: the edge's `StreamExec` (id 5) is a synthetic echo in the API, and `rvisor-kernel-fs` has a pty that nothing bridges out of the warden.
+- **Devex builds:** the client-to-API contract (`Attach`, method id 6 in `crates/rvisor-rpc/schema/rvisor_edge.toml`: open with job id, tty flag, size, `TERM`, `argv`, `env`, `cwd`; then stdin / resize / stdin-eof one way and stdout / stderr / exit the other); `rvisor shell` in the CLI with `attach` in `rvisor-sdk` and the Python SDK, tested against a stand-in `Attach` server; a pinned Ubuntu root filesystem fixture in `cargo xtask fixtures`; an `e2e --tier shell` and a time-to-first-prompt scoreboard row; the local stack seeding the image and a shell spec.
+- **First-prompt cut proposed to kernel and control:** attach to the console of the sandbox's main process (the spec's `argv` is the shell, the warden puts fds 0/1/2 on a pty) instead of exec into a running sandbox; root filesystem from a host directory (`--rootfs`, PR 299) before the registry and pager path.
+- **Needed from others:** control: the API and worker relays, and a create that names `argv`/`env`/`tty`/image without a client-side blob digest; kernel: console pty with a controlling terminal, window size, attach frames on the warden control socket; storage: the entry point that turns the Ubuntu fixture into a mountable image.
+
 ## In flight
 
-Updated by the second devex lead, 2026-11-29. Each PR below was written by an agent the lead started and is reviewed by a different agent before merge; check state with `gh pr view <n> --json state,headRefOid`.
+Updated by the third devex lead, 2026-11-29. Each PR below is written by an agent the lead started and reviewed by a different agent before merge; check state with `gh pr view <n> --json state,headRefOid`.
 
-- **PR #270 — merged** (Step 5, `--worker real` local stack). It retries a terminate once on exit 143 until #338 gives a guest-driven ready signal.
-- **PR #282 — merged** (Step 2, x86-64 conformance column: 0/263, every binary dies on `futex` -> `ENOSYS`; `triage` ranking on issue #6).
-- **PR #287 `devex-sdk-rvrp` (Step 4, draft):** RVRP v2 in SDK/CLI/local stack/Python/`e2e --tier rpc`. Left: gates after merging main, `ci-plan.py` RUNS entries for its live tests, rerun the HTTP-vs-RVRP benchmarks (numbers predate #231), independent review.
-- **PR #330 (closed, measured):** a `Swatinem/rust-cache` CI build cache saved 0–23 s of a ~400 s job, inside the runner spread; not merged (numbers on the PR and issue 314). The CI concurrency group from #251 removed the stale queued runs instead.
-- **Branch `devex-bench-net` (Step 6, network half):** loopback TCP rows in the runtime scoreboard + `cargo xtask bench net` (runs the network swath's `guest_tcp_3col`). rvisor cells are empty (`socket` -> `ENOSYS`) until the warden gets its NetSubsystem (PR #265). Needs an independent review before merge.
-- **Reviews owed to others:** #275 (control, create-latency scoreboard in `rvisor-bench`): devex reviewer APPROVE with 4 findings to fix before merge (child-leak window, silent missing traces, stale raw output, warmup clamp).
-- **Branch `devex-remote-stack` (issue 356, two-machine create):** started at the stop; brief in the devex lead's comment on issue 356.
-- **CI:** pin `Swatinem/rust-cache@v2` (added by #328) to commit `d1527c8f67ef9af357290475d4af4b0fab8f12e0` (v2.9.3) in the next CI-touching PR.
-- **Waiting on others:** #233 (storage 16 MiB checkpoint bench) for the storage half of Step 6; #265 (warden NetSubsystem) for the TCP rvisor cells; #277 (page faults 6–7x slower than `runsc`); #338 (real-worker create without spec hangs; Ready precedes the guest's SIGTERM handler).
+- **PR #287 `devex-sdk-rvrp` (Step 4):** RVRP v2 in SDK/CLI/local stack/Python/`e2e --tier rpc`. Being finished: gates after merging main, `ci-plan.py` RUNS entries, HTTP-vs-RVRP benchmarks rerun (the recorded numbers predate #231), the `Swatinem/rust-cache` pin, independent review.
+- **PR #380 `devex-remote-stack` (issue 356, step 5a):** `local up --listen <ip> --api-key-file`, `RVISOR_API_KEY_FILE`, `e2e --tier remote`. Being finished; the two-machine run is then asked of the orchestrator.
+- **PR #345 `devex-bench-net` (Step 6, network half):** loopback TCP rows in the runtime scoreboard + `cargo xtask bench net`. rvisor cells empty (`socket` -> `ENOSYS`) until the warden gets its NetSubsystem (PR #265).
+- **Branch `contract-rpc-parked-flush` (issue 321):** `rvisor-rpc` flush hook for parked durable calls, so the data service can move onto RVRP.
+- **Branch `contract-rpc-attach`, then `devex-shell` (issue 356):** the `Attach` contract and `rvisor shell`.
+- **Branch `devex-ubuntu-fixture` (issues 356, 353):** Ubuntu root filesystem fixture, real-workload rows (busybox start-up, fork+exec churn, file tree, dynamic binary, first prompt), a `bash` syscall census for the kernel.
+- **Branch `devex-conform-rootfs` (issue 371):** per-case counting, the x86-64 rvisor column rerun after the process model landed, a staged guest root for the rvisor runner (needs PR 299).
+- **Reviews for others:** #359 (control, `--api-key-file`) and the `rvisor-bench` part of #350 (platform-x86, issue 351) under devex review. #275 merged.
+- **Waiting on others:** #299 (warden `--rootfs`) for the real-workload rvisor cells and the conformance guest root; #265 (warden NetSubsystem) for the TCP rvisor cells; #233 (storage 16 MiB checkpoint bench) for the storage half of Step 6; #277 (page faults 6-7x slower than `runsc`); #338 (real-worker create without spec hangs; Ready precedes the guest's SIGTERM handler).
 
 ## Next steps, in order
 
