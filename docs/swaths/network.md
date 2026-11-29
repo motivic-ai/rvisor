@@ -180,7 +180,8 @@ quarters of the total, a sandbox holding more than a quarter of an even share is
 UDP sockets: 64 per sandbox, one per source port; at that cap the idlest is closed for a new port.
 A 30 s connect timeout covering the host connect and the guest's handshake, a 60 s UDP idle timeout,
 4 MiB of frames queued per sandbox towards the gateway thread. Per flow, one 64 KiB chunk each way
-beyond the stacks' windows (1 MiB), and host sockets with fixed 256 KiB `SO_RCVBUF`/`SO_SNDBUF` (no
+beyond the stacks' buffers (the send buffer towards the sandbox is `HostUplinkConfig::send_buffer`,
+256 KiB; receive up to 1 MiB), and host sockets with fixed 256 KiB `SO_RCVBUF`/`SO_SNDBUF` (no
 kernel autotuning), so a sandbox that stops reading pins a bounded amount of kernel memory. The
 gateway serves sandboxes round-robin, one flow each per turn. `stats().running` is false if the
 gateway thread has stopped (alarm on it). A half-closed flow is closed when the other side resets or
