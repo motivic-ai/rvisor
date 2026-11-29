@@ -1128,6 +1128,16 @@ impl DataService {
         found
     }
 
+    /// Cancellable streams currently registered under `stream_id`, across all connections.
+    pub fn inflight_streams_with_id(&self, stream_id: u64) -> usize {
+        self.inflight_streams
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .keys()
+            .filter(|&&(_, sid)| sid == stream_id)
+            .count()
+    }
+
     /// Cancel an in-flight stream on default connection `0` (for direct `dispatch_frame` callers).
     pub fn cancel_stream(&self, target_stream_id: u64) -> bool {
         self.cancel_stream_for_conn(0, target_stream_id)
@@ -1260,7 +1270,9 @@ impl DataService {
             }
             Opcode::QueueAck => self.handle_queue_ack(flags, durable_flag, &req_payload, out),
             Opcode::QueueNack => self.handle_queue_nack(flags, &req_payload, out),
-            Opcode::QueueStats => self.handle_queue_stats(flags, &req_payload, out),
+            Opcode::QueueStats | Opcode::QueueStatsV2 => {
+                self.handle_queue_stats(opcode, flags, &req_payload, out)
+            }
 
             Opcode::DictGet => self.handle_dict_get(flags, stale_ok, &req_payload, out),
             Opcode::DictPut => self.handle_dict_put(flags, durable_flag, &req_payload, out),
@@ -1866,6 +1878,7 @@ impl DataService {
             return;
         }
 
+        let clock = Arc::clone(&self.clock);
         let run_apply =
             move |entry_ref: &ObjectEntry, tasks: Vec<ApplyTask>, outputs: &BurstOutputSlots| {
                 let mut results = Vec::with_capacity(tasks.len());
@@ -1927,7 +1940,7 @@ impl DataService {
                             let PrimitiveBody::Queue(ref queue) = entry_ref.body else {
                                 unreachable!();
                             };
-                            let resp = queue.commit_put_batch(first_seq, stored);
+                            let resp = queue.commit_put_batch(first_seq, stored, clock.as_ref());
                             enc.write_u64(resp.first_seq);
                             enc.write_u64(resp.last_seq);
                             enc.write_u64(resp.backlog);
@@ -2932,9 +2945,9 @@ impl DataService {
             if let Err(err) = self.commit_wal_bytes(w.as_slice()) {
                 return (Err(err), recycled);
             }
-            queue.commit_put_batch(first_seq, stored)
+            queue.commit_put_batch(first_seq, stored, self.clock.as_ref())
         } else {
-            queue.put_batch(stored)
+            queue.put_batch(stored, self.clock.as_ref())
         };
 
         out.write_u64(resp.first_seq);
@@ -3139,6 +3152,7 @@ impl DataService {
 
     fn handle_queue_stats(
         &self,
+        opcode: Opcode,
         flags: u16,
         payload: &[u8],
         out: &mut BinWriter,
@@ -3149,7 +3163,7 @@ impl DataService {
 
         let entry = self.lookup_object_kind(object_id, ObjectKind::Queue)?;
         if entry.is_remote_global(&self.cfg.region_name) {
-            let resp = self.forward_object_op(&entry, Opcode::QueueStats, flags, payload)?;
+            let resp = self.forward_object_op(&entry, opcode, flags, payload)?;
             out.write_raw(&resp);
             return Ok(());
         }
@@ -3163,6 +3177,9 @@ impl DataService {
         out.write_u64(st.total_acked);
         out.write_u64(st.total_redelivered);
         out.write_u8(u8::from(st.single_reader));
+        if opcode == Opcode::QueueStatsV2 {
+            out.write_opt_u64(st.oldest_queued_age.map(|age| age.as_millis() as u64));
+        }
         Ok(())
     }
 
@@ -4640,7 +4657,7 @@ impl DataService {
                 }
                 PrimitiveBody::Queue(queue) => {
                     let mut br = BinReader::new(body_bytes);
-                    queue.restore_snapshot(&self.spiller, &mut br)?;
+                    queue.restore_snapshot(&self.spiller, &mut br, self.clock.now_ms())?;
                     br.finish()?;
                 }
                 PrimitiveBody::Dict(dict) => {
@@ -4883,7 +4900,7 @@ impl DataService {
                 if let Ok(entry) = self.lookup_object_kind(object_id, ObjectKind::Queue)
                     && let PrimitiveBody::Queue(ref q) = entry.body
                 {
-                    q.commit_put_batch(first_seq, items);
+                    q.commit_put_batch(first_seq, items, self.clock.as_ref());
                 }
             }
             WAL_CMD_QUEUE_ACK_SEQS => {
@@ -5240,6 +5257,7 @@ const fn is_replicated_read_opcode(opcode: Opcode) -> bool {
             | Opcode::RingSeek
             | Opcode::RingStats
             | Opcode::QueueStats
+            | Opcode::QueueStatsV2
             | Opcode::DictGet
             | Opcode::DictKeys
             | Opcode::DictLen

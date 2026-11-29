@@ -464,7 +464,7 @@ fn start_sandbox_from_blob_dir<F>(
 where
     F: FnMut(ResolvedColdBoot, SandboxFsConfig) -> Result<RunningSandbox, WardenError>,
 {
-    let store = LocalDirStore::open(blob_dir)?;
+    let store: Arc<dyn BlobStore> = Arc::new(LocalDirStore::open(blob_dir)?);
     let boot = resolve_cold_boot_from_store(&store, &req.spec_blob)?;
     launcher(boot, SandboxFsConfig::for_job(req.job_id))
 }
