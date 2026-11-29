@@ -45,14 +45,15 @@ const OBJECT_ID_RAW_MASK: u64 = (1u64 << 60) - 1;
 /// Selectable native guest execution [`Platform`] backend.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
 pub enum PlatformBackend {
-    /// Host default backend (`SeccompTrapPlatform` on Linux `x86_64` and `aarch64`), overridable via `RVISOR_PLATFORM=auto|systrap|kvm|ptrace`.
+    /// Host default backend (`SeccompTrapPlatform` on Linux `x86_64` and `aarch64`), overridable via
+    /// `RVISOR_PLATFORM=auto|systrap|ptrace` (plus `kvm` on `x86_64`).
     #[default]
     Auto,
     /// Linux `ptrace`-based userspace interception (`linux/aarch64` and `linux/x86_64`).
     Ptrace,
     /// Linux `/dev/kvm` hardware-virtualized guest execution (`linux/x86_64`).
     Kvm,
-    /// Linux seccomp-BPF SIGSYS trap backend (`linux/x86_64`).
+    /// Linux seccomp-BPF SIGSYS trap backend (`linux/aarch64` and `linux/x86_64`).
     SeccompTrap,
 }
 
