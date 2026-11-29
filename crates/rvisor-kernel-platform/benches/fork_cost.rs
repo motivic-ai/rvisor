@@ -17,7 +17,7 @@
 //!
 //! Environment: `FORK_COST_ITERS` (default 200 address spaces per backend),
 //! `FORK_COST_ROUNDS` (default 5 end-to-end rounds), `FORK_COST_FORKS` (default 300),
-//! `RVISOR_WARDEN` (default: `rvisor-warden` next to the bench's profile directory),
+//! `RVISOR_WARDEN` (default: `rvisor-warden` in the bench's own profile directory),
 //! `RUNSC` (default: `runsc` on `PATH`), `FORK_COST_SHELL`.
 
 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
@@ -321,10 +321,11 @@ mod bench {
         if let Some(p) = std::env::var_os("RVISOR_WARDEN") {
             return Some(PathBuf::from(p));
         }
-        // target/<profile>/deps/fork_cost-<hash> -> target/<profile>/rvisor-warden
+        // The bench executable lives somewhere below `target/<profile>/`.
         let exe = std::env::current_exe().ok()?;
-        let cand = exe.parent()?.parent()?.join("rvisor-warden");
-        cand.is_file().then_some(cand)
+        exe.ancestors()
+            .map(|dir| dir.join("rvisor-warden"))
+            .find(|cand| cand.is_file())
     }
 
     fn find_runsc() -> Option<(PathBuf, String)> {
