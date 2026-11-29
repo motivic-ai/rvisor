@@ -1042,3 +1042,116 @@ fn vdso_pages_map_into_every_address_space_and_fork_and_release_cleanly() {
     drop(mm);
     assert_eq!(pool.live_frames(), 0);
 }
+
+#[test]
+fn demand_zero_fault_around_window_growth_bounds_dirty_and_fork_cow() {
+    let host = mock_host();
+    let _guard = host.shared_guard();
+
+    let pool = Arc::new(ExtentPool::new());
+    let platform = MockPlatform::new_arm64_ptrace(host);
+    let mm = MmManager::new_standalone(Arc::clone(&pool), Arc::clone(&platform)).unwrap();
+    let thread = mm.quiescence().register();
+    let as_h = mm.create_address_space(&thread).unwrap();
+    let rw = Prot::READ.union(Prot::WRITE);
+    let flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED;
+    let base = 0x0000_0000_2000_0000u64;
+    let page = |i: u64| base + i * PAGE_U64;
+    mm.mmap_anonymous(&thread, as_h, base, 4096 * PAGE_U64, rw, flags)
+        .unwrap();
+    let backed = |i: u64| mm.backing_slice_for_page(as_h, page(i)).unwrap().is_some();
+    let _ = platform.take_events();
+
+    // An isolated fault backs and installs the aligned 16-page window in one map.
+    mm.handle_fault(as_h, page(100) + 8, Access::WRITE).unwrap();
+    assert!((96..112).all(backed));
+    assert!(!backed(95) && !backed(112));
+    let events = platform.take_events();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].kind, PlatformOpKind::Map);
+    assert_eq!(
+        (events[0].range.start, events[0].range.len),
+        (page(96), 16 * PAGE_U64)
+    );
+    // Untouched neighbours are installed writable, so they must count as dirty.
+    assert_eq!(mm.installed_prot(as_h, page(111)).unwrap(), Some(rw));
+    let neighbour = mm.backing_slice_for_page(as_h, page(111)).unwrap().unwrap();
+    assert!(pool.is_page_dirty(neighbour.extent, neighbour.start_page));
+
+    // Faults at the edge of contiguous backing extend it by its length.
+    mm.handle_fault(as_h, page(112), Access::WRITE).unwrap();
+    assert!(backed(127) && !backed(128));
+    mm.handle_fault(as_h, page(128), Access::WRITE).unwrap();
+    assert!(backed(159) && !backed(160));
+    mm.handle_fault(as_h, page(95), Access::WRITE).unwrap();
+    assert!(backed(32) && !backed(31));
+    // A non-adjacent fault takes its aligned window, clipped at existing backing.
+    mm.handle_fault(as_h, page(20), Access::READ).unwrap();
+    assert!((16..32).all(backed) && !backed(15));
+    // Growth is capped at `fault_around_max_pages` (512).
+    mm.handle_fault(as_h, page(160), Access::WRITE).unwrap();
+    assert!(backed(303) && !backed(304));
+    mm.handle_fault(as_h, page(304), Access::WRITE).unwrap();
+    mm.handle_fault(as_h, page(592), Access::WRITE).unwrap();
+    assert!(backed(1103) && !backed(1104));
+    assert_eq!(pool.live_frames(), 1 + (1104 - 16) as usize);
+
+    // Windows never cross the VMA.
+    let small = 0x0000_0000_3000_0000u64;
+    mm.mmap_anonymous(&thread, as_h, small, 3 * PAGE_U64, rw, flags)
+        .unwrap();
+    let before = pool.live_frames();
+    mm.handle_fault(as_h, small + PAGE_U64, Access::WRITE)
+        .unwrap();
+    assert_eq!(pool.live_frames(), before + 3);
+
+    // Fork shares fault-around pages copy-on-write like any other backed page.
+    mm.write_guest_u64(as_h, page(100), 0xABCD).unwrap();
+    let child = mm.fork_cow(&thread, as_h).unwrap();
+    mm.write_guest_u64(child, page(101), 0x1234).unwrap();
+    assert_eq!(mm.read_guest_u64(child, page(100)).unwrap(), 0xABCD);
+    assert_eq!(mm.read_guest_u64(as_h, page(101)).unwrap(), 0);
+    mm.destroy_address_space(&thread, child).unwrap();
+
+    // munmap issues one Platform::unmap per contiguous installed span.
+    let _ = platform.take_events();
+    mm.munmap(&thread, as_h, base, 4096 * PAGE_U64).unwrap();
+    let unmaps: Vec<_> = platform
+        .take_events()
+        .into_iter()
+        .filter(|e| e.kind == PlatformOpKind::Unmap)
+        .collect();
+    assert_eq!(unmaps.len(), 1);
+    assert_eq!(
+        (unmaps[0].range.start, unmaps[0].range.len),
+        (page(16), (1104 - 16) * PAGE_U64)
+    );
+
+    // `fault_around_pages = 1` restores strict one-page demand faults.
+    let ts = TableSet::new(QuiescenceDomain::new());
+    let mm1 = MmManager::new(
+        &ts,
+        Arc::clone(&pool),
+        Arc::clone(&platform),
+        MmConfig {
+            fault_around_pages: 1,
+            fault_around_max_pages: 1,
+            ..MmConfig::default()
+        },
+    )
+    .unwrap();
+    let t1 = mm1.quiescence().register();
+    let as1 = mm1.create_address_space(&t1).unwrap();
+    mm1.mmap_anonymous(&t1, as1, base, 64 * PAGE_U64, rw, flags)
+        .unwrap();
+    let before = pool.live_frames();
+    mm1.handle_fault(as1, page(10), Access::WRITE).unwrap();
+    mm1.handle_fault(as1, page(11), Access::WRITE).unwrap();
+    assert_eq!(pool.live_frames(), before + 2);
+    mm1.destroy_address_space(&t1, as1).unwrap();
+    drop(mm1);
+
+    mm.destroy_address_space(&thread, as_h).unwrap();
+    drop(mm);
+    assert_eq!(pool.live_frames(), 0);
+}

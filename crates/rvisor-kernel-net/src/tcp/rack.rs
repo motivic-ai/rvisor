@@ -46,6 +46,9 @@ pub struct SentSegTracker {
     /// DSACK persistence counter (RFC 8985 §6.2).
     pub reo_wnd_persist: u8,
     pub reo_wnd_incr: u8,
+    /// Latest transmit timestamp recorded. Callers on different threads can arrive at the
+    /// shard lock with clocks read out of order; RACK needs send order to match time order.
+    last_xmit_us: u64,
 }
 
 impl SentSegTracker {
@@ -66,6 +69,8 @@ impl SentSegTracker {
         if !seq_lt(seq_start, seq_end) {
             return;
         }
+        let now_us = now_us.max(self.last_xmit_us);
+        self.last_xmit_us = now_us;
         if retransmitted {
             // Update existing overlapping records' timestamp & mark retransmitted.
             let mut updated = false;

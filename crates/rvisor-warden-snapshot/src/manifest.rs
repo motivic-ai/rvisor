@@ -47,6 +47,14 @@ pub const TABLE_IMAGE_INDEX_MAGIC: [u8; 4] = *b"RVTI";
 /// Current wire version for [`TableImageIndex`] payloads.
 pub const TABLE_IMAGE_INDEX_VERSION: u16 = 1;
 
+/// Maximum total byte length allowed when reassembling a table image or delta
+/// chain from [`TableImageIndex`] slices (512 MiB; guards against crafted OOM).
+pub const MAX_TABLE_IMAGE_BYTES: usize = 512 * 1024 * 1024;
+
+/// Maximum number of [`BlobSlice`] entries allowed in a single table image or
+/// across a [`TableImageIndex`] (guards against crafted metadata floods).
+pub const MAX_TABLE_IMAGE_SLICES: usize = 65_536;
+
 const NO_REF: u32 = u32::MAX;
 
 /// Bitflags selecting which logical parts are carried by a snapshot manifest.
@@ -804,6 +812,7 @@ impl TableImageIndex {
         schema_digest: u64,
         full_bytes: &[u8],
     ) -> Result<(Self, BlobId, u64, u64), SnapshotError> {
+        check_table_image_caps(full_bytes.len().div_ceil(blob_cap.max(1)), full_bytes.len())?;
         let base_slices = split_fixed(store, full_bytes, blob_cap)?;
         let data_bytes: u64 = base_slices.iter().map(|s| s.len as u64).sum();
         let idx = Self {
@@ -828,6 +837,11 @@ impl TableImageIndex {
         blob_cap: usize,
         delta_bytes: &[u8],
     ) -> Result<(Self, BlobId, u64, u64), SnapshotError> {
+        let (slices, bytes) = self.image_size();
+        check_table_image_caps(
+            slices.saturating_add(delta_bytes.len().div_ceil(blob_cap.max(1))),
+            bytes.saturating_add(delta_bytes.len()),
+        )?;
         let new_layer = split_fixed(store, delta_bytes, blob_cap)?;
         let data_bytes: u64 = new_layer.iter().map(|s| s.len as u64).sum();
         let mut next = self.clone();
@@ -844,8 +858,27 @@ impl TableImageIndex {
 
     /// Reassemble every `DirtyDelta` layer's bytes in order from `store`.
     pub fn load_delta_layers(&self, store: &dyn BlobStore) -> Result<Vec<Vec<u8>>, SnapshotError> {
+        let mut total_slices = self.base_slices.len();
+        let mut total_bytes = checked_slices_byte_len(&self.base_slices)?;
         let mut out = Vec::with_capacity(self.delta_layers.len());
         for layer in &self.delta_layers {
+            total_slices = total_slices.checked_add(layer.len()).ok_or_else(|| {
+                SnapshotError::InvalidManifest("table delta slice count overflow".into())
+            })?;
+            if total_slices > MAX_TABLE_IMAGE_SLICES {
+                return Err(SnapshotError::InvalidManifest(format!(
+                    "table image total slice count {total_slices} exceeds cap {MAX_TABLE_IMAGE_SLICES}"
+                )));
+            }
+            let layer_bytes = checked_slices_byte_len(layer)?;
+            total_bytes = total_bytes.checked_add(layer_bytes).ok_or_else(|| {
+                SnapshotError::InvalidManifest("table delta total byte length overflow".into())
+            })?;
+            if total_bytes > MAX_TABLE_IMAGE_BYTES {
+                return Err(SnapshotError::InvalidManifest(format!(
+                    "table image cumulative byte length {total_bytes} exceeds cap {MAX_TABLE_IMAGE_BYTES}"
+                )));
+            }
             out.push(read_blob_slices(store, layer)?);
         }
         Ok(out)
@@ -854,6 +887,8 @@ impl TableImageIndex {
     /// Encode this [`TableImageIndex`] into an [`IndexEnvelope`] of kind
     /// [`IndexKind::TableImageIndex`].
     pub fn to_envelope(&self) -> Result<IndexEnvelope, SnapshotError> {
+        let (slices, bytes) = self.image_size();
+        check_table_image_caps(slices, bytes)?;
         let mut refs = RefTable::new();
         let mut p = Vec::new();
         p.extend_from_slice(&TABLE_IMAGE_INDEX_MAGIC);
@@ -913,9 +948,24 @@ impl TableImageIndex {
 
         let base_slices = decode_slice_list(&mut r, &env.refs)?;
         let delta_count = r.read_u32()? as usize;
+        if delta_count > r.remaining() / 4 {
+            return Err(SnapshotError::InvalidManifest(
+                "delta_layer count exceeds remaining payload bytes".into(),
+            ));
+        }
+        let mut total_slices = base_slices.len();
         let mut delta_layers = Vec::with_capacity(delta_count.min(256));
         for _ in 0..delta_count {
-            delta_layers.push(decode_slice_list(&mut r, &env.refs)?);
+            let layer = decode_slice_list(&mut r, &env.refs)?;
+            total_slices = total_slices.checked_add(layer.len()).ok_or_else(|| {
+                SnapshotError::InvalidManifest("TableImageIndex slice count overflow".into())
+            })?;
+            if total_slices > MAX_TABLE_IMAGE_SLICES {
+                return Err(SnapshotError::InvalidManifest(format!(
+                    "TableImageIndex total slice count {total_slices} exceeds cap {MAX_TABLE_IMAGE_SLICES}"
+                )));
+            }
+            delta_layers.push(layer);
         }
 
         if r.remaining() != 0 {
@@ -949,11 +999,83 @@ impl TableImageIndex {
     }
 }
 
-fn read_blob_slices(store: &dyn BlobStore, slices: &[BlobSlice]) -> Result<Vec<u8>, SnapshotError> {
-    let total: usize = slices.iter().map(|s| s.len as usize).sum();
-    let mut out = Vec::with_capacity(total);
+impl TableImageIndex {
+    /// `(slice count, byte length)` summed over the base image and every delta layer.
+    fn image_size(&self) -> (usize, usize) {
+        std::iter::once(&self.base_slices)
+            .chain(&self.delta_layers)
+            .flatten()
+            .fold((0usize, 0usize), |(n, b), s| {
+                (n + 1, b.saturating_add(s.len as usize))
+            })
+    }
+}
+
+/// Reject at write time any table image that restore would refuse to read back.
+fn check_table_image_caps(slices: usize, bytes: usize) -> Result<(), SnapshotError> {
+    if slices > MAX_TABLE_IMAGE_SLICES {
+        return Err(SnapshotError::InvalidManifest(format!(
+            "table image slice count {slices} exceeds cap {MAX_TABLE_IMAGE_SLICES}"
+        )));
+    }
+    if bytes > MAX_TABLE_IMAGE_BYTES {
+        return Err(SnapshotError::InvalidManifest(format!(
+            "table image byte length {bytes} exceeds cap {MAX_TABLE_IMAGE_BYTES}"
+        )));
+    }
+    Ok(())
+}
+
+fn checked_slices_byte_len(slices: &[BlobSlice]) -> Result<usize, SnapshotError> {
+    if slices.len() > MAX_TABLE_IMAGE_SLICES {
+        return Err(SnapshotError::InvalidManifest(format!(
+            "table image slice count {} exceeds cap {MAX_TABLE_IMAGE_SLICES}",
+            slices.len()
+        )));
+    }
+    let mut total: usize = 0;
     for s in slices {
-        let chunk = store.get_range(&s.blob_id, s.offset as u64, s.len as usize)?;
+        if s.offset.checked_add(s.len).is_none() {
+            return Err(SnapshotError::InvalidManifest(
+                "table image slice offset + len overflows u32".into(),
+            ));
+        }
+        let len = usize::try_from(s.len).map_err(|_| {
+            SnapshotError::InvalidManifest("table image slice length exceeds usize".into())
+        })?;
+        total = total.checked_add(len).ok_or_else(|| {
+            SnapshotError::InvalidManifest("table image total byte length overflow".into())
+        })?;
+        if total > MAX_TABLE_IMAGE_BYTES {
+            return Err(SnapshotError::InvalidManifest(format!(
+                "table image byte length {total} exceeds cap {MAX_TABLE_IMAGE_BYTES}"
+            )));
+        }
+    }
+    Ok(total)
+}
+
+fn read_blob_slices(store: &dyn BlobStore, slices: &[BlobSlice]) -> Result<Vec<u8>, SnapshotError> {
+    let total = checked_slices_byte_len(slices)?;
+    let mut out = Vec::with_capacity(total.min(64 * 1024));
+    for s in slices {
+        let expected_len = s.len as usize;
+        let chunk = store.get_range(&s.blob_id, s.offset as u64, expected_len)?;
+        if chunk.len() != expected_len {
+            return Err(SnapshotError::InvalidManifest(format!(
+                "table image slice short read: expected {expected_len} bytes, got {}",
+                chunk.len()
+            )));
+        }
+        if out
+            .len()
+            .checked_add(chunk.len())
+            .is_none_or(|n| n > MAX_TABLE_IMAGE_BYTES)
+        {
+            return Err(SnapshotError::InvalidManifest(format!(
+                "table image assembled byte length exceeds cap {MAX_TABLE_IMAGE_BYTES}"
+            )));
+        }
         out.extend_from_slice(&chunk);
     }
     Ok(out)
@@ -979,6 +1101,11 @@ fn decode_slice_list(
     refs: &[BlobId],
 ) -> Result<Vec<BlobSlice>, SnapshotError> {
     let count = r.read_u32()? as usize;
+    if count > MAX_TABLE_IMAGE_SLICES {
+        return Err(SnapshotError::InvalidManifest(format!(
+            "blob_slice count {count} exceeds cap {MAX_TABLE_IMAGE_SLICES}"
+        )));
+    }
     if count > r.remaining() / 12 {
         return Err(SnapshotError::InvalidManifest(
             "blob_slice count exceeds remaining payload bytes".into(),
@@ -990,6 +1117,11 @@ fn decode_slice_list(
         let blob_id = resolve_ref(refs, ref_idx, "blob_slice.blob_id")?;
         let offset = r.read_u32()?;
         let len = r.read_u32()?;
+        if offset.checked_add(len).is_none() {
+            return Err(SnapshotError::InvalidManifest(
+                "blob_slice offset + len overflows u32".into(),
+            ));
+        }
         slices.push(BlobSlice {
             blob_id,
             offset,

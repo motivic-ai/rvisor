@@ -37,6 +37,7 @@ mod active;
 pub mod error;
 pub mod file_content;
 mod file_mm;
+mod guest_word;
 mod platform_ops;
 pub mod space;
 pub mod trampoline;
@@ -45,9 +46,10 @@ mod vma;
 
 pub use error::{FaultError, FaultResolution, MmError};
 pub use file_content::{FileBacking, FileContentInfo, FileExtentInit, PageInExtent, RmapEntry};
+pub use guest_word::ResolvedGuestWord;
 pub use space::{MmConfig, MmManager, VdsoConfig};
 pub use trampoline::{ARM64_SIGRETURN_TRAMPOLINE, TrampolineConfig, X86_64_SIGRETURN_TRAMPOLINE};
 pub use types::{
-    AddressSpaceActiveMeta, AddressSpaceMappingMeta, FileContentMeta, MappingFlags, MappingKind,
-    MappingRow, VmaInfo, align_down, align_up, prot_from_abi, prot_to_abi,
+    AddressSpaceActiveMeta, AddressSpaceMappingMeta, FileContentMeta, Madvise, MappingFlags,
+    MappingKind, MappingRow, VmaInfo, align_down, align_up, prot_from_abi, prot_to_abi,
 };

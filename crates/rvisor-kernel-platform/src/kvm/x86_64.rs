@@ -132,6 +132,8 @@ const KVM_GET_XSAVE: c_long = 0x9000_aea4;
 const KVM_SET_XSAVE: c_long = 0x5000_aea5;
 const KVM_SET_XCRS: c_long = 0x4188_aea7;
 const KVM_SET_DEVICE_ATTR: c_long = 0x4018_aee1;
+const KVM_GET_VCPU_EVENTS: c_long = 0x8040_ae9f;
+const KVM_SET_VCPU_EVENTS: c_long = 0x4040_aea0;
 
 const KVM_CAP_EXT_CPUID: c_long = 7;
 const KVM_CAP_NR_MEMSLOTS: c_long = 10;
@@ -544,6 +546,20 @@ struct KvmXcrs {
     xcrs: [KvmXcr; 16],
     padding: [u64; 16],
 }
+
+/// `struct kvm_vcpu_events`; only the exception fields are interpreted.
+#[repr(C)]
+#[derive(Copy, Clone, Default)]
+struct KvmVcpuEvents {
+    exception_injected: u8,
+    exception_nr: u8,
+    exception_has_error_code: u8,
+    exception_pending: u8,
+    exception_error_code: u32,
+    rest: [u64; 7],
+}
+
+const _: () = assert!(core::mem::size_of::<KvmVcpuEvents>() == 64);
 
 #[repr(C)]
 #[derive(Copy, Clone, Default)]
@@ -2035,6 +2051,22 @@ impl Vcpu {
         Ok(())
     }
 
+    /// Drop any event KVM still holds queued for re-injection (a signal interrupted its
+    /// delivery) and return the hardware exception among them as `(vector, error_code)`.
+    /// Left queued, it would be delivered after `run` rewrites `regs`/`sregs`.
+    fn take_queued_exception(&self) -> Result<Option<(u8, u64)>, PlatformError> {
+        let mut ev = KvmVcpuEvents::default();
+        let fd = self.fd.as_raw_fd();
+        kvm_ioctl(fd, KVM_GET_VCPU_EVENTS, (&raw mut ev) as c_long)
+            .map_err(errno_to_platform_error)?;
+        let queued = (ev.exception_injected | ev.exception_pending) != 0;
+        ev.exception_injected = 0;
+        ev.exception_pending = 0;
+        kvm_ioctl(fd, KVM_SET_VCPU_EVENTS, (&raw const ev) as c_long)
+            .map_err(errno_to_platform_error)?;
+        Ok(queued.then_some((ev.exception_nr, u64::from(ev.exception_error_code))))
+    }
+
     fn ioctl_get_sregs(&self) -> Result<KvmSregs, PlatformError> {
         let mut sregs = KvmSregs::default();
         kvm_ioctl(
@@ -3026,7 +3058,19 @@ impl KvmPlatform {
         regs.gs_base = exec.loaded_gs_base;
         regs.fs = exec.loaded_fs_sel as u64;
         regs.gs = exec.loaded_gs_sel as u64;
+        self.exception_exit(vcpu, exec, vec, err_code, regs)
+    }
 
+    /// Map exception `vec` raised by the Ring-3 instruction at `regs.rip` to its `Exit`.
+    fn exception_exit(
+        &self,
+        vcpu: &Vcpu,
+        exec: &mut VcpuExecState,
+        vec: u8,
+        err_code: u64,
+        regs: &mut Regs,
+    ) -> Result<Exit, PlatformError> {
+        let user_rip = regs.rip;
         exec.at_sysret_stub = false;
         exec.sregs_ring3_synced = false;
 
@@ -3208,6 +3252,11 @@ impl KvmPlatform {
         // Force a clean `sregs` sync on next entry (rare kick/shootdown path).
         exec.sregs_ring3_synced = false;
 
+        if let Some((vec, err_code)) = vcpu.take_queued_exception()? {
+            return self
+                .exception_exit(vcpu, exec, vec, err_code, regs)
+                .map(Some);
+        }
         if vcpu.notify.kick_pending.swap(false, Ordering::AcqRel) {
             return Ok(Some(Exit::Kicked));
         }
