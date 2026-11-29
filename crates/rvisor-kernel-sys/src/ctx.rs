@@ -11,7 +11,7 @@ use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_abi::signal::{KernelSigAction, SigSet, SignalStack};
 use rvisor_kernel_abi::time::Timespec;
 use rvisor_kernel_arch::{AddressSpaceLayout, ArchKind};
-use rvisor_kernel_core::kind::{AddressSpace, FsContext, Task, ThreadGroup};
+use rvisor_kernel_core::kind::{AddressSpace, FileContent, FsContext, Task, ThreadGroup};
 use rvisor_kernel_core::{Access, Platform};
 use rvisor_kernel_fs::{EpollEvent, FdTable, Vfs};
 use rvisor_kernel_mm::{FaultError, FaultResolution, MmError, MmManager};
@@ -70,6 +70,33 @@ pub trait GuestMm: Send + Sync {
         len: u64,
         prot_bits: u32,
     ) -> Result<(), MmError>;
+
+    /// Linux file-backed `mmap(2)` over an F3 `FileContent` (raw `PROT_*` / `MAP_*` bits).
+    #[allow(clippy::too_many_arguments)]
+    fn mmap_file_abi(
+        &self,
+        _thread: &RegisteredThread,
+        _as_handle: Handle<AddressSpace>,
+        _addr: u64,
+        _len: u64,
+        _prot_bits: u32,
+        _flags: u32,
+        _file_content: Handle<FileContent>,
+        _file_offset: u64,
+    ) -> Result<u64, MmError> {
+        Err(MmError::Unsupported)
+    }
+
+    /// Linux `madvise(MADV_DONTNEED)`: drop resident pages, keeping the mappings.
+    fn madvise_dontneed(
+        &self,
+        _thread: &RegisteredThread,
+        _as_handle: Handle<AddressSpace>,
+        _addr: u64,
+        _len: u64,
+    ) -> Result<(), MmError> {
+        Err(MmError::Unsupported)
+    }
 
     /// Copy bytes from guest virtual memory into `dst`.
     fn copy_in(
@@ -164,6 +191,42 @@ impl<P: Platform> GuestMm for MmManager<P> {
         prot_bits: u32,
     ) -> Result<(), MmError> {
         MmManager::mprotect_abi(self, thread, as_handle, addr, len, prot_bits)
+    }
+
+    #[inline]
+    fn mmap_file_abi(
+        &self,
+        thread: &RegisteredThread,
+        as_handle: Handle<AddressSpace>,
+        addr: u64,
+        len: u64,
+        prot_bits: u32,
+        flags: u32,
+        file_content: Handle<FileContent>,
+        file_offset: u64,
+    ) -> Result<u64, MmError> {
+        MmManager::mmap_file_abi(
+            self,
+            thread,
+            as_handle,
+            addr,
+            len,
+            prot_bits,
+            flags,
+            file_content,
+            file_offset,
+        )
+    }
+
+    #[inline]
+    fn madvise_dontneed(
+        &self,
+        thread: &RegisteredThread,
+        as_handle: Handle<AddressSpace>,
+        addr: u64,
+        len: u64,
+    ) -> Result<(), MmError> {
+        MmManager::madvise_dontneed(self, thread, as_handle, addr, len)
     }
 
     #[inline]

@@ -1147,6 +1147,59 @@ impl<P: Platform> MmManager<P> {
         self.mprotect(thread, as_handle, addr, len, prot)
     }
 
+    /// Linux `madvise(MADV_DONTNEED)`: drop resident pages in `[addr, align_up(addr + len))`
+    /// while keeping VMAs, so the next access demand-zeroes anonymous and private-file pages
+    /// (re-reading the file) and re-faults shared file pages from their `FileContent`.
+    /// Returns `NotMapped` (`ENOMEM`) after processing if the range contains a hole.
+    pub fn madvise_dontneed(
+        &self,
+        _thread: &RegisteredThread,
+        as_handle: Handle<AddressSpace>,
+        addr: u64,
+        len: u64,
+    ) -> Result<(), MmError> {
+        if !addr.is_multiple_of(self.layout.page_size) {
+            return Err(MmError::InvalidArgument);
+        }
+        if len == 0 {
+            return Ok(());
+        }
+        let range = validate_user_range(&self.layout, addr, len)?;
+        let start = range.start;
+        let end = start + range.len;
+
+        let slot = self.get_slot(as_handle)?;
+        let map_w = self
+            .mapping_lock
+            .write(&self.as_table, as_handle)
+            .ok_or(MmError::InvalidAddressSpace)?;
+        let covered = {
+            let idx = slot
+                .vma_index
+                .try_read()
+                .expect("mapping_lock guarantees exclusivity");
+            if idx.overlaps_immutable(start, end) {
+                return Err(MmError::InvalidArgument);
+            }
+            idx.entries()[idx.overlapping_range(start, end)]
+                .iter()
+                .map(|v| v.end.min(end) - v.start.max(start))
+                .sum::<u64>()
+        };
+        let active_w = self
+            .active_lock
+            .write(&self.as_table, as_handle)
+            .ok_or(MmError::InvalidAddressSpace)?;
+        drop(map_w);
+
+        let released = self.unmap_active_range_locked(active_w, &slot, start, end)?;
+        self.release_slices(released);
+        if covered < end - start {
+            return Err(MmError::NotMapped);
+        }
+        Ok(())
+    }
+
     // =========================================================================
     // ELF segment loading, stack mapping, CoW extent mapping, and fork_cow
     // =========================================================================

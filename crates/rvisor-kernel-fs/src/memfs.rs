@@ -176,6 +176,12 @@ impl FileOps for MemFileStore {
         }
         let buf_arc = self.get_buffer(ctx.backend_id).ok_or(Errno::EIO)?;
         let mut data = buf_arc.write().unwrap();
+        // Linux appends on `O_APPEND` regardless of the `pwrite` offset.
+        let offset = if ctx.flags.contains(OpenFlags::APPEND) {
+            data.len() as u64
+        } else {
+            offset
+        };
         let off = usize::try_from(offset).map_err(|_| Errno::EFBIG)?;
         let end = off.checked_add(src.len()).ok_or(Errno::EFBIG)?;
         if end > data.len() {

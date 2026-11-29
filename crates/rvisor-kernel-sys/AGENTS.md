@@ -8,6 +8,11 @@ Empirically observed Linux arm64 `strace` of the G1 fixtures (`cargo xtask fixtu
 
 Keep the crate `#![forbid(unsafe_code)]`.
 
+File and VFS syscalls (M2):
+- Shared helpers live in `src/sys/_fs.rs`: guest paths, `*at` resolution (`with_at` runs a `Vfs` call under a temporary `FsContext` whose `cwd` is `dirfd`; two-path calls use `Vfs::rename_at` / `Vfs::link_at`), byte-exact `struct stat` / `statx` / `statfs` encoders, iovecs, and arm64 syscall numbers missing from `rvisor-kernel-arch`.
+- Legacy x86-64 wrappers (`stat`, `mkdir`, `rename`, ...) call the `pub(crate) fn *_impl` in their `*at` sibling file.
+- Known gaps: `RENAME_EXCHANGE` is `EINVAL` (the VFS has no exchange); writable `MAP_SHARED` of a file without F3 `FileContent` (TmpFs/MemFs) is `ENODEV`, and private/read-only maps of such files are snapshots; `MADV_DONTFORK`/`MADV_DONTDUMP` are accepted no-ops.
+
 ---
 
 ## Package R6 (Sys Half): Signal Delivery, `rt_sigreturn`, and Syscall Restart
