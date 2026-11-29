@@ -782,14 +782,23 @@ struct ProfileRecordingState {
 }
 
 impl ProfileRecordingState {
-    fn insert_reverse_entry(&mut self, blob_id: BlobId, entry: ReverseExtentEntry) {
-        if entry.len == 0 {
-            return;
+    fn insert_reverse_entries(
+        &mut self,
+        entries: impl IntoIterator<Item = (BlobId, ReverseExtentEntry)>,
+    ) {
+        let mut touched = HashSet::new();
+        for (blob_id, entry) in entries {
+            if entry.len > 0 {
+                self.reverse_map.entry(blob_id).or_default().push(entry);
+                touched.insert(blob_id);
+            }
         }
-        let list = self.reverse_map.entry(blob_id).or_default();
-        list.push(entry);
-        list.sort_unstable_by_key(|e| (e.blob_offset, e.logical_offset, e.len));
-        list.dedup();
+        for blob_id in touched {
+            if let Some(list) = self.reverse_map.get_mut(&blob_id) {
+                list.sort_unstable_by_key(|e| (e.blob_offset, e.logical_offset, e.len));
+                list.dedup();
+            }
+        }
     }
 
     fn note_physical_read(&mut self, blob_id: BlobId, offset: u64, len: u64) {
@@ -895,14 +904,14 @@ impl<S> ProfileRecordingBlobStore<S> {
 
     /// Index all `ExtentSource::Blob` runs from `tree` into the reverse physical-to-logical map.
     pub fn register_memory_tree(&self, tree: &ExtentTree) {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        for run in tree.all_runs() {
-            if let ExtentSource::Blob {
-                blob_id,
-                blob_offset,
-            } = run.source
-            {
-                st.insert_reverse_entry(
+        let entries = tree
+            .all_runs()
+            .into_iter()
+            .filter_map(|run| match run.source {
+                ExtentSource::Blob {
+                    blob_id,
+                    blob_offset,
+                } => Some((
                     blob_id,
                     ReverseExtentEntry {
                         blob_offset: u64::from(blob_offset),
@@ -910,9 +919,11 @@ impl<S> ProfileRecordingBlobStore<S> {
                         space: LogicalSpace::Memory,
                         logical_offset: run.guest_offset,
                     },
-                );
-            }
-        }
+                )),
+                _ => None,
+            });
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.insert_reverse_entries(entries);
     }
 
     /// Map reads of `blob_id` (`[0, len)`) to [`LogicalSpace::Filesystem`]`(mount_idx)` starting
@@ -938,7 +949,7 @@ impl<S> ProfileRecordingBlobStore<S> {
         len: u64,
     ) {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.insert_reverse_entry(
+        st.insert_reverse_entries([(
             blob_id,
             ReverseExtentEntry {
                 blob_offset: 0,
@@ -946,7 +957,7 @@ impl<S> ProfileRecordingBlobStore<S> {
                 space: LogicalSpace::Filesystem(mount_idx),
                 logical_offset,
             },
-        );
+        )]);
     }
 
     /// Explicitly record a logical range access while recording is active.
@@ -1061,19 +1072,19 @@ impl<S: BlobStore> ProfileRecordingBlobStore<S> {
             .ranges
             .iter()
             .any(|r| r.space == LogicalSpace::Memory);
-        let (hot_set_hint_blob_id, hot_set_hint) = if max_hot_set_bytes > 0 && has_memory_ranges {
-            let (hid, hint) = HotSetHintIndex::build_and_store(
+        let built = if max_hot_set_bytes > 0 && has_memory_ranges {
+            HotSetHintIndex::build_and_store(
                 &self.inner,
                 hint_store,
                 profile.key.target_blob,
                 tree,
                 &profile,
                 max_hot_set_bytes,
-            )?;
-            (Some(hid), Some(hint))
+            )?
         } else {
-            (None, None)
+            None
         };
+        let (hot_set_hint_blob_id, hot_set_hint) = built.unzip();
 
         Ok(RecordedProfileArtifacts {
             profile_blob_id,

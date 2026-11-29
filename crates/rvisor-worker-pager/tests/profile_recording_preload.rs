@@ -466,3 +466,63 @@ fn profile_recording_blob_store_generic_store_and_repack_coalescing() {
     let unique_blobs: HashSet<BlobId> = prefetch.iter().map(|r| r.blob_id).collect();
     assert_eq!(unique_blobs.len(), 1);
 }
+
+/// Review finding (low): no `HotSetHintIndex` (and no 0-byte hint data blob) is written when no
+/// memory range fits `max_hot_set_bytes`.
+#[test]
+fn hot_set_hint_skipped_when_no_memory_range_fits() {
+    let tmp = TempDir::new("hot-none");
+    let store = LocalDirStore::open(tmp.path().join("blobs")).expect("open local store");
+    let mem = fill_pattern(256 * 1024, 9);
+    let (tree, _) = ExtentTree::write_full(&store, &mem, 256 * 1024, &[]).expect("write_full");
+    let rec = ProfileRecordingBlobStore::for_function_boot(store, tree.root_blob(), "fn:big", 7);
+    assert!(rec.record_memory(0, 64 * 1024));
+    let before = rec.inner().list(None).expect("list").len();
+
+    let artifacts = rec
+        .finish_and_store_with_hot_set(rec.inner(), &tree, 4096)
+        .expect("finish");
+    assert!(artifacts.hot_set_hint_blob_id.is_none());
+    assert!(artifacts.hot_set_hint.is_none());
+    assert_eq!(
+        rec.inner().list(None).expect("list").len(),
+        before + 1,
+        "only the profile blob may be written"
+    );
+}
+
+/// Review finding (medium): `register_memory_tree` batches its reverse-map inserts. Registering a
+/// tree with many runs per blob (twice) must still map a whole-blob read back to every run once,
+/// in blob-offset order.
+#[test]
+fn register_memory_tree_maps_many_runs_per_blob() {
+    let tmp = TempDir::new("many-runs");
+    let store = LocalDirStore::open(tmp.path().join("blobs")).expect("open local store");
+    let pages = 256u64;
+    let mem = fill_pattern((pages * 4096) as usize, 11);
+    let hot: Vec<(u64, u64)> = (0..pages)
+        .rev()
+        .filter(|p| p % 2 == 1)
+        .map(|p| (p * 4096, 4096))
+        .collect();
+    let (tree, _) = ExtentTree::write_full(&store, &mem, 1024 * 1024, &hot).expect("write_full");
+    let hot_blob = match tree.resolve_range(hot[0].0, 4096).expect("resolve")[0].source {
+        rvisor_blob::ExtentSource::Blob { blob_id, .. } => blob_id,
+        other => panic!("unexpected source {other:?}"),
+    };
+
+    let rec = ProfileRecordingBlobStore::for_function_boot(store, tree.root_blob(), "fn:runs", 7)
+        .with_memory_tree(&tree);
+    rec.register_memory_tree(&tree);
+    let _ = rec.get(&hot_blob).expect("read hot blob");
+
+    let ranges = rec.recorded_ranges();
+    let got: Vec<u64> = ranges.iter().map(|r| r.offset).collect();
+    let want: Vec<u64> = hot.iter().map(|&(off, _)| off).collect();
+    assert_eq!(got, want);
+    assert!(
+        ranges
+            .iter()
+            .all(|r| r.len == 4096 && r.space == LogicalSpace::Memory)
+    );
+}

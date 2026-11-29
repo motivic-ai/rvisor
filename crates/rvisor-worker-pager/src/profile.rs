@@ -579,6 +579,8 @@ pub struct HotSetHintIndex {
 impl HotSetHintIndex {
     /// Materialize the working set described by `profile` from `(tree, source_store)` into one
     /// contiguous packed data blob + one [`HotSetHintIndex`] index blob in `hint_store`.
+    ///
+    /// Returns `None` (and writes nothing) when no memory range fits within `max_bytes`.
     pub fn build_and_store<S: BlobStore + ?Sized, H: PagerBlobStore + ?Sized>(
         source_store: &S,
         hint_store: &H,
@@ -586,7 +588,7 @@ impl HotSetHintIndex {
         tree: &ExtentTree,
         profile: &BlobProfile,
         max_bytes: usize,
-    ) -> Result<(BlobId, Self), PagerError> {
+    ) -> Result<Option<(BlobId, Self)>, PagerError> {
         let mut packed = Vec::new();
         let mut mappings = Vec::new();
         // Track covered non-overlapping `[start, end)` guest intervals so overlapping profile
@@ -638,6 +640,9 @@ impl HotSetHintIndex {
             }
         }
 
+        if mappings.is_empty() {
+            return Ok(None);
+        }
         let total_hint_bytes = u32::try_from(packed.len()).map_err(|_| {
             PagerError::InvalidRequest("HotSetHintBlob total size exceeds u32::MAX".into())
         })?;
@@ -659,7 +664,7 @@ impl HotSetHintIndex {
             LeafManifest::compute(BlobClass::Index, &env_bytes, DEFAULT_LEAF_SIZE)?;
         hint_store.put(&idx_id, &env_bytes)?;
         hint_store.put_leaf_manifest_sidecar(&idx_id, &idx_manifest)?;
-        Ok((idx_id, idx))
+        Ok(Some((idx_id, idx)))
     }
 
     /// Encode this hint index into an [`IndexEnvelope`] (`IndexKind::WorkingSetList`) with
