@@ -1833,9 +1833,6 @@ const TX_BACKPRESSURE_WAIT: Duration = Duration::from_millis(5);
 /// Short interruptible condvar wait between backpressure retries when the host switch is stalled.
 const TX_BACKPRESSURE_RETRY: Duration = Duration::from_millis(2);
 
-/// Default busy-poll window after the last RX batch before the RX thread blocks on `eventfd`.
-const DEFAULT_PUMP_RX_SPIN: Duration = Duration::from_micros(50);
-
 /// Stack-allocated batch descriptor capacity avoiding heap allocation on the steady-state RX path.
 const RX_STACK_BATCH: usize = 64;
 
@@ -1889,7 +1886,8 @@ pub struct WardenNicPumpConfig {
     pub default_timer_interval: Option<Duration>,
     /// Busy-poll window after the last RX batch before the RX thread blocks on `eventfd`, so a
     /// reply arriving shortly after traffic skips the kernel wakeup. An idle NIC never spins.
-    /// [`Duration::ZERO`] blocks immediately. Defaults to `50 us`.
+    /// [`Duration::ZERO`] blocks immediately. Defaults to `ZERO`: `l2_wakeup_bench` found no RTT
+    /// win beyond run-to-run spread, at 2-3x the CPU of 100 pumps under trickle traffic.
     pub rx_spin: Duration,
     /// Push queued TX frames into the ring on the thread that queued them (the
     /// [`WardenShmNicPump::tx_waker`] caller, or the RX thread after
@@ -1904,7 +1902,7 @@ impl Default for WardenNicPumpConfig {
             rx_batch_size: DEFAULT_PUMP_RX_BATCH_SIZE,
             rx_poll_timeout: DEFAULT_PUMP_RX_POLL_TIMEOUT,
             default_timer_interval: None,
-            rx_spin: DEFAULT_PUMP_RX_SPIN,
+            rx_spin: Duration::ZERO,
             inline_tx: true,
         }
     }
@@ -1992,6 +1990,10 @@ impl TxWakeState {
 struct PumpShared {
     tx: Mutex<Option<WardenShmTx>>,
     inline_tx: bool,
+    epoch: Instant,
+    /// Timer deadline the parked TX thread will wake at, in nanoseconds since `epoch`;
+    /// `u64::MAX` while it is running or parked without a deadline.
+    tx_deadline_ns: AtomicU64,
     rx_stop: AtomicBool,
     rx_waker: Waker,
     rx_consumer_idx: AtomicU64,
@@ -2007,6 +2009,25 @@ impl PumpShared {
     fn stop_rx(&self) {
         self.rx_stop.store(true, Ordering::Release);
         let _ = self.rx_waker.wake();
+    }
+
+    fn nanos_since_epoch(&self, at: Instant) -> u64 {
+        at.saturating_duration_since(self.epoch).as_nanos() as u64
+    }
+
+    /// `true` when the driver's next timer is due before the parked TX thread would wake.
+    ///
+    /// Race-free with the TX thread publishing its deadline as long as the driver reads and arms
+    /// timers under a lock: a deadline computed before a timer was armed is either observed here
+    /// (and found later than the timer) or not yet published, which reads as `u64::MAX`.
+    fn timer_due_before_tx_wakes(&self, driver: &dyn WardenNicDriver) -> bool {
+        let Some(wait) = driver.next_timer_wait() else {
+            return false;
+        };
+        let due = self
+            .nanos_since_epoch(Instant::now())
+            .saturating_add(wait.as_nanos() as u64);
+        due < self.tx_deadline_ns.load(Ordering::SeqCst)
     }
 }
 
@@ -2074,6 +2095,8 @@ impl WardenShmNicPump {
         let shared = Arc::new(PumpShared {
             tx: Mutex::new(Some(tx)),
             inline_tx: config.inline_tx,
+            epoch: Instant::now(),
+            tx_deadline_ns: AtomicU64::new(u64::MAX),
             rx_stop: AtomicBool::new(false),
             rx_waker,
             rx_consumer_idx: AtomicU64::new(initial_rx_idx),
@@ -2421,9 +2444,10 @@ fn drain_locked(
     }
 }
 
-/// Pushes queued TX frames on the calling thread when `inline_tx` is set and the ring is free,
-/// then wakes the TX/timer thread for timers and any backpressure retry. A contended ring lock
-/// means another thread is draining; the wake makes the TX thread pick up whatever it missed.
+/// Pushes queued TX frames on the calling thread when `inline_tx` is set and the ring is free.
+/// The TX/timer thread is only woken when it has work left: the inline path was off or
+/// contended (another thread is draining and may have missed these frames), the ring hit
+/// backpressure or closed, or a timer is now due before the TX thread's parked deadline.
 fn flush_tx(shared: &PumpShared, driver: &dyn WardenNicDriver) {
     if shared.inline_tx {
         let guard = match shared.tx.try_lock() {
@@ -2434,7 +2458,11 @@ fn flush_tx(shared: &PumpShared, driver: &dyn WardenNicDriver) {
         if let Some(mut guard) = guard
             && let Some(tx) = guard.as_mut()
         {
-            let _ = drain_tx_into_ring(tx, driver, shared, None);
+            let (backpressure, closed) = drain_tx_into_ring(tx, driver, shared, None);
+            drop(guard);
+            if !backpressure && !closed && !shared.timer_due_before_tx_wakes(driver) {
+                return;
+            }
         }
     }
     shared.tx_wake.wake();
@@ -2578,7 +2606,12 @@ fn run_tx_loop(
                 .control
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            loop {
+            if let Some(dl) = next_deadline {
+                shared
+                    .tx_deadline_ns
+                    .store(shared.nanos_since_epoch(dl), Ordering::SeqCst);
+            }
+            let reason = loop {
                 if ctrl.stop {
                     break WakeReason::Stop;
                 }
@@ -2618,7 +2651,9 @@ fn run_tx_loop(
                         }
                     }
                 }
-            }
+            };
+            shared.tx_deadline_ns.store(u64::MAX, Ordering::SeqCst);
+            reason
         };
 
         match reason {

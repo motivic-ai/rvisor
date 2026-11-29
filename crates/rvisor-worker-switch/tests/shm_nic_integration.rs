@@ -1327,7 +1327,7 @@ impl Drop for SwitchPollThreadGuard {
 
 /// Echo driver that swaps IPv6 src/dst addresses on incoming packets and queues them on TX
 /// (preserving `NIC_FLAG_GSO` and `gso_mss`) without manually calling any waker, proving the
-/// RX thread automatically wakes the TX thread after `process_rx_batch`.
+/// pump flushes TX after `process_rx_batch` on its own.
 struct EchoPumpDriver {
     tx_queue: Mutex<VecDeque<(NicFrameMeta, Vec<u8>)>>,
 }
@@ -1676,14 +1676,15 @@ fn shm_nic_pump_bidirectional_low_latency_wakeup_ping_pong_and_64k_gso() {
     assert_eq!(stats_a.tx_frames, expected_frames);
     assert_eq!(stats_a.tx_bytes, expected_bytes);
     assert_eq!(stats_a.timer_polls, 0);
-    assert!(stats_a.tx_wakeups >= expected_frames);
+    // Inline TX: replies leave on the RX / waker thread, so the TX thread is rarely woken.
+    assert!(stats_a.tx_wakeups < expected_frames);
 
     assert_eq!(stats_b.rx_frames, expected_frames);
     assert_eq!(stats_b.rx_bytes, expected_bytes);
     assert_eq!(stats_b.tx_frames, expected_frames);
     assert_eq!(stats_b.tx_bytes, expected_bytes);
     assert_eq!(stats_b.timer_polls, 0);
-    assert!(stats_b.tx_wakeups >= expected_frames);
+    assert!(stats_b.tx_wakeups < expected_frames);
 
     assert_eq!(pump_a.rx_consumer_idx(), port_a.rx_producer_idx());
     assert_eq!(pump_b.rx_consumer_idx(), port_b.rx_producer_idx());
