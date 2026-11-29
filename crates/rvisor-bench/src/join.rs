@@ -3,12 +3,14 @@
 //! interactive job.
 
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::net::TcpListener;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
-use std::thread;
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use rvisor_protocol::{
@@ -17,7 +19,7 @@ use rvisor_protocol::{
     SpawnMode, SpawnSource, WorkerMessage, negotiate_protocol_version,
 };
 
-use crate::drain::{extract_json_f64, write_atomic};
+use crate::drain::{ChildGuard, escape_json, extract_json_f64, extract_json_object, write_atomic};
 
 /// Target budget for shell-to-first-accept excluding bundle download time.
 pub const SHELL_TO_FIRST_ACCEPT_TARGET_MS: u64 = 1_000;
@@ -254,26 +256,36 @@ impl JoinReport {
                 baseline_path.display()
             )
         })?;
+        let metrics_obj = extract_json_object(&raw, "\"metrics\":")
+            .ok_or_else(|| "baseline JSON missing `metrics` object".to_owned())?;
+        let accept_obj = extract_json_object(metrics_obj, "\"shell_to_first_accept\":")
+            .ok_or_else(|| "baseline JSON missing `metrics.shell_to_first_accept`".to_owned())?;
+        if !accept_obj.contains("\"status\":\"measured\"") {
+            return Err(format!(
+                "join baseline `{}` has unmeasured `shell_to_first_accept` (pending/skipped); cannot compare",
+                baseline_path.display()
+            ));
+        }
+
         let mut out = format!(
             "--- Join Comparison vs Baseline ({}) ---\n",
             baseline_path.display()
         );
         if let PhaseStatus::Measured(cur) = self.shell_to_first_accept {
             let cur_ms = cur.as_secs_f64() * 1000.0;
-            if let Some(pos) = raw.find("\"shell_to_first_accept\":")
-                && let Some(base_ms) = extract_json_f64(&raw[pos..], "\"ms\":")
-            {
-                let pct = if base_ms > 0.0 {
-                    ((cur_ms - base_ms) / base_ms) * 100.0
-                } else {
-                    0.0
-                };
-                out.push_str(&format!(
-                    "  shell_to_first_accept : {cur_ms:.3} ms vs {base_ms:.3} ms ({:+.3} ms / {:+.1}%)\n",
-                    cur_ms - base_ms,
-                    pct
-                ));
-            }
+            let base_ms = extract_json_f64(accept_obj, "\"ms\":").ok_or_else(|| {
+                "baseline JSON `shell_to_first_accept` missing numeric `ms`".to_owned()
+            })?;
+            let pct = if base_ms > 0.0 {
+                ((cur_ms - base_ms) / base_ms) * 100.0
+            } else {
+                0.0
+            };
+            out.push_str(&format!(
+                "  shell_to_first_accept : {cur_ms:.3} ms vs {base_ms:.3} ms ({:+.3} ms / {:+.1}%)\n",
+                cur_ms - base_ms,
+                pct
+            ));
         }
         Ok(out)
     }
@@ -289,17 +301,35 @@ impl JoinReport {
             .local_addr()
             .map_err(|e| format!("failed to read mock listener addr: {e}"))?;
 
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_server = Arc::clone(&stop);
         let (tx, rx) = mpsc::channel::<Result<LiveJoinTimings, String>>();
         let server_thread = thread::spawn(move || {
-            let res = run_mock_join_cp(listener);
+            let res = run_mock_join_cp(listener, &stop_server);
             let _ = tx.send(res);
         });
+        struct ServerJoinGuard {
+            stop: Arc<AtomicBool>,
+            handle: Option<JoinHandle<()>>,
+        }
+        impl Drop for ServerJoinGuard {
+            fn drop(&mut self) {
+                self.stop.store(true, Ordering::Release);
+                if let Some(h) = self.handle.take() {
+                    let _ = h.join();
+                }
+            }
+        }
+        let _server_guard = ServerJoinGuard {
+            stop,
+            handle: Some(server_thread),
+        };
 
         let exe = std::env::current_exe()
             .map_err(|e| format!("failed to locate current rvisor-bench executable: {e}"))?;
 
         let t_spawn = Instant::now();
-        let mut child = Command::new(&exe)
+        let child = Command::new(&exe)
             .args([
                 "null-worker",
                 "--control-plane",
@@ -316,15 +346,34 @@ impl JoinReport {
             .stderr(Stdio::null())
             .spawn()
             .map_err(|e| format!("failed to spawn null-worker `{}`: {e}", exe.display()))?;
+        let mut child_guard = ChildGuard::new(child);
 
-        let timings_res = rx
-            .recv_timeout(Duration::from_secs(10))
-            .map_err(|_| "timed out waiting for null-worker join and first spawn admit".to_owned())
-            .and_then(|r| r);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let timings_res = loop {
+            match rx.recv_timeout(Duration::from_millis(20)) {
+                Ok(res) => break res,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if let Ok(Some(status)) = child_guard.inner_mut().try_wait() {
+                        child_guard.mark_reaped();
+                        break Err(format!(
+                            "null-worker exited early with {status} before completing join"
+                        ));
+                    }
+                    if Instant::now() >= deadline {
+                        break Err(
+                            "timed out waiting for null-worker join and first spawn admit"
+                                .to_owned(),
+                        );
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    break Err("mock control-plane thread terminated unexpectedly".to_owned());
+                }
+            }
+        };
 
-        let _ = child.kill();
-        let _ = child.wait();
-        let _ = server_thread.join();
+        child_guard.kill_and_wait();
+        drop(_server_guard);
 
         let timings = timings_res?;
         let start_and_probe = timings.join_received.saturating_duration_since(t_spawn);
@@ -414,10 +463,29 @@ fn read_worker_frame<R: Read>(reader: &mut R) -> Result<(FrameHeader, WorkerMess
     WorkerMessage::decode_frame(&full).map_err(|e| format!("decode worker frame: {e}"))
 }
 
-fn run_mock_join_cp(listener: TcpListener) -> Result<LiveJoinTimings, String> {
-    let (mut stream, _) = listener
-        .accept()
-        .map_err(|e| format!("accept null-worker failed: {e}"))?;
+fn run_mock_join_cp(listener: TcpListener, stop: &AtomicBool) -> Result<LiveJoinTimings, String> {
+    listener
+        .set_nonblocking(true)
+        .map_err(|e| format!("set_nonblocking on mock listener failed: {e}"))?;
+    let accept_deadline = Instant::now() + Duration::from_secs(10);
+    let mut stream = loop {
+        match listener.accept() {
+            Ok((stream, _)) => break stream,
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                if stop.load(Ordering::Acquire) {
+                    return Err("mock control-plane cancelled before accept".to_owned());
+                }
+                if Instant::now() >= accept_deadline {
+                    return Err("timed out waiting for null-worker TCP connection".to_owned());
+                }
+                thread::sleep(Duration::from_millis(2));
+            }
+            Err(e) => return Err(format!("accept null-worker failed: {e}")),
+        }
+    };
+    stream
+        .set_nonblocking(false)
+        .map_err(|e| format!("set_nonblocking(false) on accepted stream failed: {e}"))?;
     let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
@@ -490,19 +558,6 @@ fn run_mock_join_cp(listener: TcpListener) -> Result<LiveJoinTimings, String> {
             });
         }
     }
-}
-
-fn escape_json(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            c => out.push(c),
-        }
-    }
-    out
 }
 
 #[cfg(test)]

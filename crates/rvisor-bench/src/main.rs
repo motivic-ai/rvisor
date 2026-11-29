@@ -162,6 +162,10 @@ fn cmd_join(args: &[String]) {
     }
 
     let report = if live {
+        if !matches!(target, JoinTarget::Local) {
+            eprintln!("error: `join --live` only supports `--local` (cannot combine with `--ssh`)");
+            process::exit(2);
+        }
         match JoinReport::measure_local_null_worker() {
             Ok(r) => r,
             Err(e) => {
@@ -184,13 +188,19 @@ fn cmd_join(args: &[String]) {
         println!("{}", report.format_json());
     } else {
         print!("{}", report.format_table());
-        if let Some(ref path) = compare {
-            match report.compare_baseline_file(path) {
-                Ok(diff) => print!("\n{diff}"),
-                Err(e) => {
-                    eprintln!("error comparing join baseline: {e}");
-                    process::exit(1);
+    }
+    if let Some(ref path) = compare {
+        match report.compare_baseline_file(path) {
+            Ok(diff) => {
+                if json {
+                    eprint!("\n{diff}");
+                } else {
+                    print!("\n{diff}");
                 }
+            }
+            Err(e) => {
+                eprintln!("error comparing join baseline: {e}");
+                process::exit(1);
             }
         }
     }
@@ -248,13 +258,19 @@ fn cmd_drain(args: &[String]) {
         println!("{}", report.format_json());
     } else {
         print!("{}", report.format_table());
-        if let Some(ref path) = compare {
-            match report.compare_baseline_file(path) {
-                Ok(diff) => print!("\n{diff}"),
-                Err(e) => {
-                    eprintln!("error comparing drain baseline: {e}");
-                    process::exit(1);
+    }
+    if let Some(ref path) = compare {
+        match report.compare_baseline_file(path) {
+            Ok(diff) => {
+                if json {
+                    eprint!("\n{diff}");
+                } else {
+                    print!("\n{diff}");
                 }
+            }
+            Err(e) => {
+                eprintln!("error comparing drain baseline: {e}");
+                process::exit(1);
             }
         }
     }
@@ -330,13 +346,19 @@ fn cmd_runtime(args: &[String]) {
         println!("{}", report.format_json());
     } else {
         print!("{}", report.format_table());
-        if let Some(ref path) = compare {
-            match report.compare_baseline_file(path) {
-                Ok(diff) => print!("\n{diff}"),
-                Err(e) => {
-                    eprintln!("error comparing runtime baseline: {e}");
-                    process::exit(1);
+    }
+    if let Some(ref path) = compare {
+        match report.compare_baseline_file(path) {
+            Ok(diff) => {
+                if json {
+                    eprint!("\n{diff}");
+                } else {
+                    print!("\n{diff}");
                 }
+            }
+            Err(e) => {
+                eprintln!("error comparing runtime baseline: {e}");
+                process::exit(1);
             }
         }
     }

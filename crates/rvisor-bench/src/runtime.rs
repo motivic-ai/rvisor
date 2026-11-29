@@ -20,7 +20,9 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use crate::drain::{escape_json, extract_json_f64, percentile, write_atomic};
+use crate::drain::{
+    ChildGuard, escape_json, extract_json_f64, extract_json_object, percentile, write_atomic,
+};
 
 /// Tiny, self-contained C workload compiled statically (`-O2 -static`) so the exact
 /// same static ELF binary runs under native Linux, `runsc`, and `rvisor-warden --run`.
@@ -48,7 +50,11 @@ static long read_vmrss_kib(void) {
     if (!f) {
         struct rusage ru;
         if (getrusage(RUSAGE_SELF, &ru) == 0) {
+#ifdef __APPLE__
+            return ru.ru_maxrss / 1024;
+#else
             return ru.ru_maxrss;
+#endif
         }
         return -1;
     }
@@ -91,8 +97,9 @@ int main(int argc, char **argv) {
             fprintf(stderr, "mmap failed: %d\n", errno);
             return 2;
         }
+        volatile char *vbuf = (volatile char *)buf;
         for (long i = 0; i < pages; i++) {
-            buf[(size_t)i * 4096ULL] = (char)(i & 0xff);
+            vbuf[(size_t)i * 4096ULL] = (char)(i & 0xff);
         }
         uint64_t dt = now_ns() - t0;
         munmap(buf, len);
@@ -400,6 +407,8 @@ impl RuntimeBenchReport {
                 baseline_path.display()
             )
         })?;
+        let columns_obj = extract_json_object(&raw, "\"columns\":")
+            .ok_or_else(|| "baseline JSON missing `columns` object".to_owned())?;
         let mut out = format!(
             "--- Runtime Comparison vs Baseline ({}) ---\n",
             baseline_path.display()
@@ -409,45 +418,34 @@ impl RuntimeBenchReport {
             ("runsc", &self.runsc),
             ("rvisor", &self.rvisor),
         ] {
-            let section_key = format!("\"{col_name}\":{{");
-            let Some(start) = raw.find(&section_key) else {
+            let section_key = format!("\"{col_name}\":");
+            let Some(col_obj) = extract_json_object(columns_obj, &section_key) else {
                 continue;
             };
-            let slice = &raw[start..];
-            for (metric_key, current_cell, unit) in [
-                (
-                    "\"startup_ms\":{\"status\":\"measured\",\"value\":",
-                    &col.startup_ms,
-                    "ms",
-                ),
-                (
-                    "\"syscall_ns\":{\"status\":\"measured\",\"value\":",
-                    &col.syscall_ns,
-                    "ns",
-                ),
-                (
-                    "\"page_fault_us\":{\"status\":\"measured\",\"value\":",
-                    &col.page_fault_us,
-                    "us",
-                ),
-                (
-                    "\"memory_kib\":{\"status\":\"measured\",\"value\":",
-                    &col.memory_kib,
-                    "KiB",
-                ),
+            for (field, current_cell, unit) in [
+                ("startup_ms", &col.startup_ms, "ms"),
+                ("syscall_ns", &col.syscall_ns, "ns"),
+                ("page_fault_us", &col.page_fault_us, "us"),
+                ("memory_kib", &col.memory_kib, "KiB"),
             ] {
+                let field_key = format!("\"{field}\":");
+                let Some(metric_obj) = extract_json_object(col_obj, &field_key) else {
+                    continue;
+                };
+                if !metric_obj.contains("\"status\":\"measured\"") {
+                    continue;
+                }
                 if let (Some(cur), Some(base)) = (
                     current_cell.value_opt(),
-                    extract_json_f64(slice, metric_key),
+                    extract_json_f64(metric_obj, "\"value\":"),
                 ) {
-                    let label = metric_key.split('"').nth(1).unwrap_or("metric");
                     let pct = if base > 0.0 {
                         ((cur - base) / base) * 100.0
                     } else {
                         0.0
                     };
                     out.push_str(&format!(
-                        "  {col_name}.{label:<14}: {cur:.3} {unit} vs {base:.3} {unit} ({:+.3} {unit} / {:+.1}%)\n",
+                        "  {col_name}.{field:<14}: {cur:.3} {unit} vs {base:.3} {unit} ({:+.3} {unit} / {:+.1}%)\n",
                         cur - base,
                         pct
                     ));
@@ -705,9 +703,10 @@ fn run_cmd_capture(mut cmd: Command, timeout: Duration) -> Result<(String, Durat
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let start = Instant::now();
-    let mut child = cmd.spawn().map_err(|e| format!("spawn failed: {e}"))?;
-    let mut stdout_pipe = child.stdout.take();
-    let mut stderr_pipe = child.stderr.take();
+    let child = cmd.spawn().map_err(|e| format!("spawn failed: {e}"))?;
+    let mut child_guard = ChildGuard::new(child);
+    let mut stdout_pipe = child_guard.inner_mut().stdout.take();
+    let mut stderr_pipe = child_guard.inner_mut().stderr.take();
     let out_handle = std::thread::spawn(move || {
         let mut buf = Vec::new();
         if let Some(ref mut r) = stdout_pipe {
@@ -726,14 +725,16 @@ fn run_cmd_capture(mut cmd: Command, timeout: Duration) -> Result<(String, Durat
     let deadline = start + timeout;
     let mut polls = 0u32;
     let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
+        match child_guard.inner_mut().try_wait() {
+            Ok(Some(status)) => {
+                child_guard.mark_reaped();
+                break status;
+            }
             Ok(None) => {
                 if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let _ = out_handle.join();
-                    let _ = err_handle.join();
+                    child_guard.kill_and_wait();
+                    // Detach reader threads on timeout so a lingering grandchild holding
+                    // the inherited pipe write end cannot hang the benchmark harness.
                     return Err(format!("timed out after {:?}", timeout));
                 }
                 polls = polls.saturating_add(1);
@@ -748,10 +749,7 @@ fn run_cmd_capture(mut cmd: Command, timeout: Duration) -> Result<(String, Durat
                 }
             }
             Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = out_handle.join();
-                let _ = err_handle.join();
+                child_guard.kill_and_wait();
                 return Err(format!("try_wait failed: {e}"));
             }
         }
@@ -781,10 +779,11 @@ where
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    let mut child = cmd.spawn().ok()?;
-    let root_pid = child.id();
-    let stdin_pipe = child.stdin.take();
-    let stdout_pipe = child.stdout.take()?;
+    let child = cmd.spawn().ok()?;
+    let mut child_guard = ChildGuard::new(child);
+    let root_pid = child_guard.inner_mut().id();
+    let stdin_pipe = child_guard.inner_mut().stdin.take();
+    let stdout_pipe = child_guard.inner_mut().stdout.take()?;
 
     let (tx, rx) = std::sync::mpsc::channel::<Option<String>>();
     let reader_thread = std::thread::spawn(move || {
@@ -794,7 +793,9 @@ where
         let _ = tx.send(res);
     });
 
-    let ready_line = rx.recv_timeout(Duration::from_secs(10)).ok().flatten();
+    let recv_res = rx.recv_timeout(Duration::from_secs(10));
+    let reader_finished = recv_res.is_ok();
+    let ready_line = recv_res.ok().flatten();
     let result = if let Some(line) = ready_line
         && line.trim_start().starts_with("ready")
     {
@@ -833,19 +834,23 @@ where
     drop(stdin_pipe);
     let wait_deadline = Instant::now() + Duration::from_secs(2);
     loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
+        match child_guard.inner_mut().try_wait() {
+            Ok(Some(_)) => {
+                child_guard.mark_reaped();
+                break;
+            }
             Ok(None) if Instant::now() < wait_deadline => {
                 std::thread::sleep(Duration::from_millis(5));
             }
             _ => {
-                let _ = child.kill();
-                let _ = child.wait();
+                child_guard.kill_and_wait();
                 break;
             }
         }
     }
-    let _ = reader_thread.join();
+    if reader_finished {
+        let _ = reader_thread.join();
+    }
     result
 }
 

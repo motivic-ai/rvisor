@@ -9,16 +9,51 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
+use std::process::Child;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use rvisor_protocol::{
-    Attempt, BlobClass, BlobId, BlobTag, DrainRequest, FrameHeader, HashAlgorithm, JobId,
-    JobLimits, JoinResponse, LeaderTerm, LeaseTerm, PROTOCOL_VERSION, PlacementEpoch,
+    Attempt, BlobClass, BlobId, BlobTag, DrainRequest, ExitReason, FrameHeader, HashAlgorithm,
+    JobId, JobLimits, JoinResponse, LeaderTerm, LeaseTerm, PROTOCOL_VERSION, PlacementEpoch,
     PreemptionOutcome, SpawnBatch, SpawnItem, SpawnMode, SpawnSource, TerminateRequest,
     WorkerMessage,
 };
 
 use crate::null_worker::{NullWorkerConfig, NullWorkerState, OutboundFrame};
+
+/// RAII child process guard that kills and reaps its child on drop so panics
+/// or early returns never leak background processes on shared machines.
+pub(crate) struct ChildGuard {
+    child: Option<Child>,
+}
+
+impl ChildGuard {
+    pub(crate) fn new(child: Child) -> Self {
+        Self { child: Some(child) }
+    }
+
+    pub(crate) fn inner_mut(&mut self) -> &mut Child {
+        self.child.as_mut().expect("child already taken")
+    }
+
+    pub(crate) fn kill_and_wait(&mut self) {
+        if let Some(mut c) = self.child.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+
+    pub(crate) fn mark_reaped(&mut self) {
+        self.child = None;
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        self.kill_and_wait();
+    }
+}
 
 /// Default reclaim notice window (e.g. cloud spot preemption notice).
 pub const DEFAULT_NOTICE_WINDOW_MS: u64 = 30_000;
@@ -209,14 +244,24 @@ impl DrainReport {
                 baseline_path.display()
             )
         })?;
-        let base_p50 = extract_json_f64(&raw, "\"p50\":")
-            .ok_or_else(|| "baseline JSON missing `p50`".to_owned())?;
-        let base_p99 = extract_json_f64(&raw, "\"p99\":")
-            .ok_or_else(|| "baseline JSON missing `p99`".to_owned())?;
-        let base_total = extract_json_f64(&raw, "\"total_drain\":")
-            .ok_or_else(|| "baseline JSON missing `total_drain`".to_owned())?;
-        let base_unacc = extract_json_u64(&raw, "\"unaccounted_jobs\":")
-            .ok_or_else(|| "baseline JSON missing `unaccounted_jobs`".to_owned())?;
+        if !raw.contains("\"status\":\"measured\"") {
+            return Err(format!(
+                "drain baseline `{}` is not measured (status is pending); cannot compare",
+                baseline_path.display()
+            ));
+        }
+        let completeness_obj = extract_json_object(&raw, "\"completeness\":")
+            .ok_or_else(|| "baseline JSON missing `completeness` object".to_owned())?;
+        let latency_obj = extract_json_object(&raw, "\"latency_ms\":")
+            .ok_or_else(|| "baseline JSON missing `latency_ms` object".to_owned())?;
+        let base_p50 = extract_json_f64(latency_obj, "\"p50\":")
+            .ok_or_else(|| "baseline JSON missing `latency_ms.p50`".to_owned())?;
+        let base_p99 = extract_json_f64(latency_obj, "\"p99\":")
+            .ok_or_else(|| "baseline JSON missing `latency_ms.p99`".to_owned())?;
+        let base_total = extract_json_f64(latency_obj, "\"total_drain\":")
+            .ok_or_else(|| "baseline JSON missing `latency_ms.total_drain`".to_owned())?;
+        let base_unacc = extract_json_u64(completeness_obj, "\"unaccounted_jobs\":")
+            .ok_or_else(|| "baseline JSON missing `completeness.unaccounted_jobs`".to_owned())?;
 
         Ok(format!(
             "--- Drain Comparison vs Baseline ({}) ---\n\
@@ -253,8 +298,10 @@ pub fn run_drain_scoreboard(cfg: &DrainConfig) -> Result<DrainReport, String> {
 }
 
 fn run_simulated_drain(cfg: &DrainConfig) -> Result<DrainReport, String> {
+    let jobs_u32 = u32::try_from(cfg.jobs)
+        .map_err(|_| format!("drain --jobs {} exceeds u32::MAX", cfg.jobs))?;
     let worker_cfg = NullWorkerConfig {
-        capacity: (cfg.jobs as u32).max(16),
+        capacity: jobs_u32.max(16),
         reclaimable: true,
         reclaim_notice_ms: cfg.notice_window_ms.min(u32::MAX as u64) as u32,
         ..NullWorkerConfig::default()
@@ -336,6 +383,9 @@ fn run_simulated_drain(cfg: &DrainConfig) -> Result<DrainReport, String> {
         &mut out,
     );
     out.clear();
+    if !state.is_draining() {
+        return Err("NullWorkerState did not enter draining state after DrainRequest".to_owned());
+    }
 
     // Execute termination across all active jobs, verifying every job emits an ExitReport
     // and clears its outbox on ExitAck.
@@ -343,6 +393,7 @@ fn run_simulated_drain(cfg: &DrainConfig) -> Result<DrainReport, String> {
     let mut graceful_moves = 0usize;
     let mut graceful_stops = 0usize;
     let mut graceful_terminates = 0usize;
+    let mut hard_kills = 0usize;
     let mut accounted = 0usize;
 
     for (idx, (&job_id, &outcome)) in outcomes_by_job.iter().enumerate() {
@@ -361,13 +412,13 @@ fn run_simulated_drain(cfg: &DrainConfig) -> Result<DrainReport, String> {
             &mut out,
         );
 
-        let mut saw_exit = false;
+        let mut exit_reason: Option<ExitReason> = None;
         let responses = std::mem::take(&mut out);
         for frame in responses {
             if let WorkerMessage::ExitReport(report) = frame.message
                 && report.record.job_id == job_id
             {
-                saw_exit = true;
+                exit_reason = Some(report.record.reason);
                 let mut ack_out = Vec::new();
                 state.handle_message(
                     dummy_hdr(100_000 + idx as u64),
@@ -383,12 +434,16 @@ fn run_simulated_drain(cfg: &DrainConfig) -> Result<DrainReport, String> {
         }
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
         per_job_ms.push(elapsed_ms);
-        if saw_exit {
+        if let Some(reason) = exit_reason {
             accounted += 1;
-            match outcome {
-                PreemptionOutcome::Move => graceful_moves += 1,
-                PreemptionOutcome::Stop => graceful_stops += 1,
-                PreemptionOutcome::Terminate => graceful_terminates += 1,
+            if matches!(reason, ExitReason::Killed) {
+                hard_kills += 1;
+            } else {
+                match outcome {
+                    PreemptionOutcome::Move => graceful_moves += 1,
+                    PreemptionOutcome::Stop => graceful_stops += 1,
+                    PreemptionOutcome::Terminate => graceful_terminates += 1,
+                }
             }
         }
     }
@@ -410,7 +465,7 @@ fn run_simulated_drain(cfg: &DrainConfig) -> Result<DrainReport, String> {
         graceful_moves,
         graceful_stops,
         graceful_terminates,
-        hard_kills: 0,
+        hard_kills,
         unaccounted_jobs,
         p50_ms: percentile(&per_job_ms, 50.0),
         p95_ms: percentile(&per_job_ms, 95.0),
@@ -430,6 +485,7 @@ pub(crate) fn percentile(sorted: &[f64], pct: f64) -> f64 {
 }
 
 pub(crate) fn write_atomic(path: &Path, content: &str) -> Result<(), String> {
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -437,13 +493,55 @@ pub(crate) fn write_atomic(path: &Path, content: &str) -> Result<(), String> {
             .map_err(|e| format!("failed to create `{}`: {e}", parent.display()))?;
     }
     let file_name = path.file_name().and_then(|s| s.to_str()).unwrap_or("bench");
-    let tmp = path.with_file_name(format!(".{file_name}.tmp.{}", std::process::id()));
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_file_name(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
     fs::write(&tmp, content).map_err(|e| format!("failed to write `{}`: {e}", tmp.display()))?;
     if let Err(e) = fs::rename(&tmp, path) {
         let _ = fs::remove_file(&tmp);
         return Err(format!("failed to rename `{}`: {e}", path.display()));
     }
     Ok(())
+}
+
+/// Extract the brace-balanced JSON object `{...}` immediately following `key`
+/// (e.g. `"\"native\":"`), respecting JSON string literals and backslash escapes.
+/// Ensures baseline comparisons stay strictly scoped within the target object and
+/// never bleed into sibling columns or fields.
+pub(crate) fn extract_json_object<'a>(raw: &'a str, key: &str) -> Option<&'a str> {
+    let idx = raw.find(key)?;
+    let after_key = &raw[idx + key.len()..];
+    let trimmed = after_key.trim_start();
+    if !trimmed.starts_with('{') {
+        return None;
+    }
+    let bytes = trimmed.as_bytes();
+    let mut depth: usize = 0;
+    let mut in_string = false;
+    let mut escape = false;
+    for (pos, &b) in bytes.iter().enumerate() {
+        if in_string {
+            if escape {
+                escape = false;
+            } else if b == b'\\' {
+                escape = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_string = true,
+            b'{' => depth += 1,
+            b'}' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(&trimmed[..=pos]);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 pub(crate) fn extract_json_f64(raw: &str, key: &str) -> Option<f64> {
