@@ -931,13 +931,10 @@ impl OutBuf {
     }
 }
 
-/// Maximum plaintext bytes pulled into a connection read buffer in one event-loop
-/// iteration so a continuously streaming peer cannot trigger unbounded growth before
-/// framing validation runs.
-/// Default per-tick read cap for non-blocking `mio` loops (`256 KiB`).
-/// Connections negotiating a larger `max_message_bytes` adaptively raise their per-tick
-/// read budget up to `min(max_message_bytes, 4 MiB)` (or an explicit config override)
-/// so multi-megabyte frames ingest in a single poll tick.
+/// Default per-tick read cap for non-blocking `mio` loops (`256 KiB`) before framing
+/// validation runs. Connections negotiating a larger `max_message_bytes` adaptively
+/// raise their per-tick read budget up to `min(max_message_bytes, 4 MiB)` (or an
+/// explicit config override) so multi-megabyte frames ingest in a single poll tick.
 pub const MAX_READ_BYTES_PER_TICK: usize = 256 * 1024;
 /// Upper bound for automatic per-tick read budget scaling (`4 MiB`).
 pub const ADAPTIVE_READ_CAP_CEILING: usize = 4 * 1024 * 1024;
@@ -2145,6 +2142,7 @@ pub struct SyncClientConn {
     max_message_bytes: usize,
     next_stream_id: u32,
     goaway_last_stream_id: Option<u32>,
+    poisoned: bool,
     tx_buf: Vec<u8>,
     rx_buf: Vec<u8>,
     frame_buf: Vec<u8>,
@@ -2251,6 +2249,7 @@ impl SyncClientConn {
             max_message_bytes: (cfg.max_message_bytes.min(ack.max_message_bytes)) as usize,
             next_stream_id: 1,
             goaway_last_stream_id: None,
+            poisoned: false,
             tx_buf,
             rx_buf,
             frame_buf: Vec::with_capacity(32768),
@@ -2265,6 +2264,12 @@ impl SyncClientConn {
         self.goaway_last_stream_id.is_some()
     }
 
+    /// Returns `true` if the connection has not been poisoned by a partial I/O error,
+    /// timeout, or framing desynchronization and is not draining (`GOAWAY`).
+    pub fn is_healthy(&self) -> bool {
+        !self.poisoned && self.goaway_last_stream_id.is_none()
+    }
+
     /// Execute one unary RPC over the 16-byte `RVRP` frame header directly on the socket,
     /// returning a borrowed slice into the connection's reusable receive buffer (zero per-call alloc).
     pub fn call_unary_slice(
@@ -2273,6 +2278,12 @@ impl SyncClientConn {
         body: &[u8],
         opts: &CallOptions,
     ) -> Result<&[u8], RpcError> {
+        if self.poisoned {
+            return Err(RpcError::new(
+                StatusCode::Unavailable,
+                "SyncClientConn is poisoned after prior transport/framing error; reconnect",
+            ));
+        }
         let (deadline_at, deadline_ms) = compute_deadline(opts.deadline);
         if deadline_ms == 0 {
             return Err(RpcError::new(
@@ -2289,7 +2300,10 @@ impl SyncClientConn {
                 "connection is draining (GOAWAY received)",
             ));
         }
-        self.next_stream_id = self.next_stream_id.wrapping_add(2);
+        let mut next_sid = self.next_stream_id.wrapping_add(2);
+        if next_sid == 0 {
+            next_sid = 1;
+        }
 
         let meta_buf;
         let (flags, payload): (u8, &[u8]) = if opts.is_meta_empty() {
@@ -2329,56 +2343,74 @@ impl SyncClientConn {
         self.tx_buf.clear();
         self.tx_buf.extend_from_slice(&hdr.encode());
         self.tx_buf.extend_from_slice(payload);
-        self.stream.write_all(&self.tx_buf).map_err(|e| {
-            if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) {
-                RpcError::new(StatusCode::DeadlineExceeded, "write OPEN timed out")
-            } else {
-                RpcError::new(StatusCode::Unavailable, format!("write OPEN: {e}"))
-            }
-        })?;
+        self.next_stream_id = next_sid;
+        if let Err(e) = self.stream.write_all(&self.tx_buf) {
+            self.poisoned = true;
+            return Err(
+                if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) {
+                    RpcError::new(StatusCode::DeadlineExceeded, "write OPEN timed out")
+                } else {
+                    RpcError::new(StatusCode::Unavailable, format!("write OPEN: {e}"))
+                },
+            );
+        }
 
         self.rx_buf.clear();
         let mut rh = [0u8; FRAME_HEADER_LEN];
         loop {
             let rem_r = deadline_at.saturating_duration_since(Instant::now());
             if rem_r.is_zero() {
+                self.poisoned = true;
                 return Err(RpcError::new(
                     StatusCode::DeadlineExceeded,
                     "call deadline exceeded waiting for response",
                 ));
             }
             let _ = self.stream.set_read_timeout(Some(rem_r));
-            self.stream.read_exact(&mut rh).map_err(|e| {
-                if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) {
-                    RpcError::new(StatusCode::DeadlineExceeded, "read frame hdr timed out")
-                } else {
-                    RpcError::new(StatusCode::Unavailable, format!("read frame hdr: {e}"))
-                }
-            })?;
+            if let Err(e) = self.stream.read_exact(&mut rh) {
+                self.poisoned = true;
+                return Err(
+                    if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) {
+                        RpcError::new(StatusCode::DeadlineExceeded, "read frame hdr timed out")
+                    } else {
+                        RpcError::new(StatusCode::Unavailable, format!("read frame hdr: {e}"))
+                    },
+                );
+            }
             let fh = FrameHeader::decode(&rh);
-            fh.validate(self.max_message_bytes.saturating_add(4096))?;
+            if let Err(e) = fh.validate(self.max_message_bytes.saturating_add(4096)) {
+                self.poisoned = true;
+                return Err(e);
+            }
             let plen = fh.payload_len as usize;
             self.frame_buf.resize(plen, 0);
             if plen > 0 {
                 let rem_b = deadline_at.saturating_duration_since(Instant::now());
                 if rem_b.is_zero() {
+                    self.poisoned = true;
                     return Err(RpcError::new(
                         StatusCode::DeadlineExceeded,
                         "call deadline exceeded reading body",
                     ));
                 }
                 let _ = self.stream.set_read_timeout(Some(rem_b));
-                self.stream.read_exact(&mut self.frame_buf).map_err(|e| {
-                    if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) {
-                        RpcError::new(StatusCode::DeadlineExceeded, "read body timed out")
-                    } else {
-                        RpcError::new(StatusCode::Unavailable, format!("read body: {e}"))
-                    }
-                })?;
+                if let Err(e) = self.stream.read_exact(&mut self.frame_buf) {
+                    self.poisoned = true;
+                    return Err(
+                        if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) {
+                            RpcError::new(StatusCode::DeadlineExceeded, "read body timed out")
+                        } else {
+                            RpcError::new(StatusCode::Unavailable, format!("read body: {e}"))
+                        },
+                    );
+                }
             }
             match fh.frame_type {
                 FRAME_DATA if fh.stream_id == stream_id => {
                     if self.rx_buf.len().saturating_add(plen) > self.max_message_bytes {
+                        if (fh.flags & FLAG_END_STREAM) == 0 {
+                            self.poisoned = true;
+                        }
                         return Err(RpcError::new(
                             StatusCode::ResourceExhausted,
                             "accumulated unary response exceeds max_message_bytes",
@@ -2402,7 +2434,14 @@ impl SyncClientConn {
                     if code == StatusCode::Ok {
                         return Ok(&self.rx_buf);
                     }
-                    let (msg, details) = decode_end_stream_payload(fh.flags, &self.frame_buf)?;
+                    let (msg, details) = match decode_end_stream_payload(fh.flags, &self.frame_buf)
+                    {
+                        Ok(v) => v,
+                        Err(e) => {
+                            self.poisoned = true;
+                            return Err(e);
+                        }
+                    };
                     return Err(RpcError::with_details(code, msg, details));
                 }
                 FRAME_PING if (fh.flags & FLAG_ACK) == 0 => {
@@ -2434,17 +2473,30 @@ impl SyncClientConn {
     /// Pipeline `calls` in a single outbound `write_all` syscall and collect all responses
     /// in submission order (tolerating out-of-order server completion, `PING`, and `GOAWAY`).
     ///
+    /// Each call carries its own `deadline_ms` in its `OPEN.aux` frame header for server-side
+    /// enforcement, while the client socket wait uses `max(deadlines)` across the batch.
+    /// Any transport timeout, I/O error, or framing error poisons the connection (`is_healthy() == false`)
+    /// so connection pools discard and reconnect rather than reading desynchronized bytes.
+    ///
     /// Pairs with [`crate::server::RpcHandler::flush_durable_batch`] so pipelined
     /// `FLAG_DURABLE` bursts coalesce into a single server-side group-commit `fdatasync`.
     pub fn call_unary_batch(
         &mut self,
         calls: &[UnaryCall<'_>],
     ) -> Result<Vec<Result<Vec<u8>, RpcError>>, RpcError> {
+        if self.poisoned {
+            return Err(RpcError::new(
+                StatusCode::Unavailable,
+                "SyncClientConn is poisoned after prior transport/framing error; reconnect",
+            ));
+        }
         if calls.is_empty() {
             return Ok(Vec::new());
         }
         let mut overall_deadline = Instant::now();
-        let mut pending: HashMap<u32, (usize, Vec<u8>)> = HashMap::with_capacity(calls.len());
+        // Track `(index, accumulated_bytes, overflowed)` so multi-frame responses that exceed
+        // `max_message_bytes` on a non-final chunk still drain cleanly through `END_STREAM`.
+        let mut pending: HashMap<u32, (usize, Vec<u8>, bool)> = HashMap::with_capacity(calls.len());
         let mut results: Vec<Option<Result<Vec<u8>, RpcError>>> =
             (0..calls.len()).map(|_| None).collect();
 
@@ -2507,9 +2559,8 @@ impl SyncClientConn {
             };
             self.tx_buf.extend_from_slice(&hdr.encode());
             self.tx_buf.extend_from_slice(payload);
-            pending.insert(stream_id, (idx, Vec::new()));
+            pending.insert(stream_id, (idx, Vec::new(), false));
         }
-        self.next_stream_id = next_sid;
 
         let rem_w = overall_deadline.saturating_duration_since(Instant::now());
         if rem_w.is_zero() {
@@ -2518,87 +2569,121 @@ impl SyncClientConn {
                 "batch deadline exceeded before send",
             ));
         }
+        self.next_stream_id = next_sid;
         let _ = self.stream.set_write_timeout(Some(rem_w));
-        self.stream.write_all(&self.tx_buf).map_err(|e| {
-            if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) {
-                RpcError::new(StatusCode::DeadlineExceeded, "write OPEN batch timed out")
-            } else {
-                RpcError::new(StatusCode::Unavailable, format!("write OPEN batch: {e}"))
-            }
-        })?;
+        if let Err(e) = self.stream.write_all(&self.tx_buf) {
+            self.poisoned = true;
+            return Err(
+                if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) {
+                    RpcError::new(StatusCode::DeadlineExceeded, "write OPEN batch timed out")
+                } else {
+                    RpcError::new(StatusCode::Unavailable, format!("write OPEN batch: {e}"))
+                },
+            );
+        }
 
         let mut rh = [0u8; FRAME_HEADER_LEN];
         while !pending.is_empty() {
             let rem_r = overall_deadline.saturating_duration_since(Instant::now());
             if rem_r.is_zero() {
+                self.poisoned = true;
                 return Err(RpcError::new(
                     StatusCode::DeadlineExceeded,
                     "batch deadline exceeded waiting for responses",
                 ));
             }
             let _ = self.stream.set_read_timeout(Some(rem_r));
-            self.stream.read_exact(&mut rh).map_err(|e| {
-                if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) {
-                    RpcError::new(StatusCode::DeadlineExceeded, "read frame hdr timed out")
-                } else {
-                    RpcError::new(StatusCode::Unavailable, format!("read frame hdr: {e}"))
-                }
-            })?;
+            if let Err(e) = self.stream.read_exact(&mut rh) {
+                self.poisoned = true;
+                return Err(
+                    if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) {
+                        RpcError::new(StatusCode::DeadlineExceeded, "read frame hdr timed out")
+                    } else {
+                        RpcError::new(StatusCode::Unavailable, format!("read frame hdr: {e}"))
+                    },
+                );
+            }
             let fh = FrameHeader::decode(&rh);
-            fh.validate(self.max_message_bytes.saturating_add(4096))?;
+            if let Err(e) = fh.validate(self.max_message_bytes.saturating_add(4096)) {
+                self.poisoned = true;
+                return Err(e);
+            }
             let plen = fh.payload_len as usize;
             self.frame_buf.resize(plen, 0);
             if plen > 0 {
                 let rem_b = overall_deadline.saturating_duration_since(Instant::now());
                 if rem_b.is_zero() {
+                    self.poisoned = true;
                     return Err(RpcError::new(
                         StatusCode::DeadlineExceeded,
                         "batch deadline exceeded reading body",
                     ));
                 }
                 let _ = self.stream.set_read_timeout(Some(rem_b));
-                self.stream.read_exact(&mut self.frame_buf).map_err(|e| {
-                    if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) {
-                        RpcError::new(StatusCode::DeadlineExceeded, "read body timed out")
-                    } else {
-                        RpcError::new(StatusCode::Unavailable, format!("read body: {e}"))
-                    }
-                })?;
+                if let Err(e) = self.stream.read_exact(&mut self.frame_buf) {
+                    self.poisoned = true;
+                    return Err(
+                        if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) {
+                            RpcError::new(StatusCode::DeadlineExceeded, "read body timed out")
+                        } else {
+                            RpcError::new(StatusCode::Unavailable, format!("read body: {e}"))
+                        },
+                    );
+                }
             }
             match fh.frame_type {
                 FRAME_DATA => {
-                    if let Some((idx, mut acc)) = pending.remove(&fh.stream_id) {
-                        if acc.len().saturating_add(plen) > self.max_message_bytes {
-                            results[idx] = Some(Err(RpcError::new(
-                                StatusCode::ResourceExhausted,
-                                "accumulated unary response exceeds max_message_bytes",
-                            )));
-                            continue;
-                        }
-                        if plen > 0 {
-                            acc.extend_from_slice(&self.frame_buf);
+                    if let Some((idx, mut acc, mut overflowed)) = pending.remove(&fh.stream_id) {
+                        if !overflowed {
+                            if acc.len().saturating_add(plen) > self.max_message_bytes {
+                                overflowed = true;
+                                acc.clear();
+                            } else if plen > 0 {
+                                acc.extend_from_slice(&self.frame_buf);
+                            }
                         }
                         if (fh.flags & FLAG_END_STREAM) != 0 {
-                            let code = StatusCode::from_u32(fh.aux);
-                            if code == StatusCode::Ok {
-                                results[idx] = Some(Ok(acc));
+                            if overflowed {
+                                results[idx] = Some(Err(RpcError::new(
+                                    StatusCode::ResourceExhausted,
+                                    "accumulated unary response exceeds max_message_bytes",
+                                )));
                             } else {
-                                results[idx] = Some(Err(RpcError::new(code, "rpc failed")));
+                                let code = StatusCode::from_u32(fh.aux);
+                                if code == StatusCode::Ok {
+                                    results[idx] = Some(Ok(acc));
+                                } else {
+                                    results[idx] = Some(Err(RpcError::new(code, "rpc failed")));
+                                }
                             }
                         } else {
-                            pending.insert(fh.stream_id, (idx, acc));
+                            pending.insert(fh.stream_id, (idx, acc, overflowed));
                         }
                     }
                 }
                 FRAME_END_STREAM => {
-                    if let Some((idx, acc)) = pending.remove(&fh.stream_id) {
-                        let code = StatusCode::from_u32(fh.aux);
-                        if code == StatusCode::Ok {
-                            results[idx] = Some(Ok(acc));
+                    if let Some((idx, acc, overflowed)) = pending.remove(&fh.stream_id) {
+                        if overflowed {
+                            results[idx] = Some(Err(RpcError::new(
+                                StatusCode::ResourceExhausted,
+                                "accumulated unary response exceeds max_message_bytes",
+                            )));
                         } else {
-                            let (msg, details) =
-                                decode_end_stream_payload(fh.flags, &self.frame_buf)?;
-                            results[idx] = Some(Err(RpcError::with_details(code, msg, details)));
+                            let code = StatusCode::from_u32(fh.aux);
+                            if code == StatusCode::Ok {
+                                results[idx] = Some(Ok(acc));
+                            } else {
+                                let (msg, details) =
+                                    match decode_end_stream_payload(fh.flags, &self.frame_buf) {
+                                        Ok(v) => v,
+                                        Err(e) => {
+                                            self.poisoned = true;
+                                            return Err(e);
+                                        }
+                                    };
+                                results[idx] =
+                                    Some(Err(RpcError::with_details(code, msg, details)));
+                            }
                         }
                     }
                 }
@@ -2621,7 +2706,7 @@ impl SyncClientConn {
                         .filter(|&sid| sid > fh.aux)
                         .collect();
                     for sid in rejected {
-                        if let Some((idx, _)) = pending.remove(&sid) {
+                        if let Some((idx, _, _)) = pending.remove(&sid) {
                             results[idx] = Some(Err(RpcError::new(
                                 StatusCode::Unavailable,
                                 "server sent GOAWAY before accepting stream",

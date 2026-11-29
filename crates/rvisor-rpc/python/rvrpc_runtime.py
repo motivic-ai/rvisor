@@ -360,7 +360,7 @@ class RvrpClientConn:
         else:
             for prefix in ("rvrp://", "tcp://"):
                 if addr_clean.startswith(prefix):
-                    addr_clean = addr_clean[len(prefix) :]
+                    addr_clean = addr_clean[len(prefix) :].rstrip("/")
                     break
             host, port_s = addr_clean.rsplit(":", 1)
             if host.startswith("[") and host.endswith("]"):

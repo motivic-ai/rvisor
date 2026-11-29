@@ -9,8 +9,13 @@
 //! 4. `RvrpServerConfig::max_connections` admission control and RAII slot reclamation.
 //! 5. Adaptive `max_read_bytes_per_tick` scaling on multi-megabyte (4 MiB) payloads.
 
+#[cfg(unix)]
 use std::fs;
+use std::io::{Read, Write};
+use std::net::TcpStream;
+#[cfg(unix)]
 use std::path::PathBuf;
+#[cfg(unix)]
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -18,18 +23,24 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use rvisor_rpc::{
-    CallOptions, ClientConn, ClientConnectConfig, LazyResponder, MAX_READ_BYTES_PER_TICK,
-    RequestContext, RpcError, RpcHandler, RvrpServer, RvrpServerConfig, StatusCode, SyncClientConn,
-    UnaryAction, UnaryCall, UnaryResponder, data_method_id, effective_read_cap_per_tick,
+    CURRENT_PROTOCOL_VERSION, CallOptions, ClientConn, ClientConnectConfig, DEFAULT_CONN_WINDOW,
+    DEFAULT_STREAM_WINDOW, FLAG_ACK, FLAG_DURABLE, FLAG_HALF_CLOSE, FLAG_NO_META, FRAME_DATA,
+    FRAME_HEADER_LEN, FRAME_HELLO, FRAME_OPEN, FRAME_PING, FrameHeader, HelloPayload,
+    LazyResponder, MAX_READ_BYTES_PER_TICK, MIN_PROTOCOL_VERSION, RecvItem, RequestContext,
+    RpcError, RpcHandler, RvrpServer, RvrpServerConfig, StatusCode, SyncClientConn, UnaryAction,
+    UnaryCall, UnaryResponder, data_method_id, effective_read_cap_per_tick,
 };
 
 const METHOD_ECHO: u16 = data_method_id(0x01);
 const METHOD_PARK: u16 = data_method_id(0x02);
 const METHOD_DROP_RESPONDER: u16 = data_method_id(0x03);
 const METHOD_FORGET_PARK: u16 = data_method_id(0x04);
+const METHOD_OVERSIZED_REPLY: u16 = data_method_id(0x05);
 
+#[cfg(unix)]
 struct TempDir(PathBuf);
 
+#[cfg(unix)]
 impl TempDir {
     fn new(prefix: &str) -> Self {
         static COUNTER: AtomicUsize = AtomicUsize::new(0);
@@ -40,6 +51,7 @@ impl TempDir {
     }
 }
 
+#[cfg(unix)]
 impl Drop for TempDir {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
@@ -47,6 +59,7 @@ impl Drop for TempDir {
 }
 
 struct HooksTestHandler {
+    echo_calls: AtomicUsize,
     flush_calls: AtomicUsize,
     fail_flush: AtomicBool,
     parked: Mutex<Vec<UnaryResponder>>,
@@ -55,6 +68,7 @@ struct HooksTestHandler {
 impl HooksTestHandler {
     fn new() -> Arc<Self> {
         Arc::new(Self {
+            echo_calls: AtomicUsize::new(0),
             flush_calls: AtomicUsize::new(0),
             fail_flush: AtomicBool::new(false),
             parked: Mutex::new(Vec::new()),
@@ -77,6 +91,7 @@ impl RpcHandler for HooksTestHandler {
         req_body: &[u8],
         reply_out: &mut Vec<u8>,
     ) -> Result<(), RpcError> {
+        self.echo_calls.fetch_add(1, Ordering::AcqRel);
         reply_out.extend_from_slice(b"ok:");
         reply_out.extend_from_slice(req_body);
         Ok(())
@@ -108,6 +123,10 @@ impl RpcHandler for HooksTestHandler {
                 Ok(UnaryAction::Pending)
             }
             METHOD_FORGET_PARK => Ok(UnaryAction::Pending),
+            METHOD_OVERSIZED_REPLY => {
+                reply_out.resize(128 * 1024, 0xCC);
+                Ok(UnaryAction::Ready)
+            }
             other => Err(RpcError::new(
                 StatusCode::Unimplemented,
                 format!("unknown method {other}"),
@@ -435,5 +454,200 @@ fn max_connections_enforced_and_adaptive_4mib_frame_round_trip() {
 
     drop(c4);
     drop(c2);
+    server.shutdown();
+}
+
+#[test]
+fn pr231_review_regressions_non_inline_durable_dup_stream_ordering_and_sync_poisoning() {
+    let handler = HooksTestHandler::new();
+    let cfg = RvrpServerConfig {
+        max_message_bytes: 32 * 1024,
+        ..Default::default()
+    };
+    let mut server =
+        RvrpServer::start(cfg, Arc::clone(&handler) as Arc<dyn RpcHandler>).expect("start server");
+
+    // 1. Non-inline unary RPC (`open_stream` without HALF_CLOSE) with FLAG_DURABLE MUST invoke
+    //    `flush_durable_batch()` and surface flush errors cleanly.
+    let mux = ClientConn::connect(
+        server.addr(),
+        ClientConnectConfig {
+            max_message_bytes: 32 * 1024,
+            ..Default::default()
+        },
+    )
+    .expect("connect mux");
+    let dur_opts = CallOptions::default()
+        .with_deadline(Duration::from_secs(5))
+        .with_durable(true);
+    let mut st = mux
+        .open_stream(METHOD_ECHO, &dur_opts)
+        .expect("open_stream");
+    st.send(b"chunked-durable").expect("send");
+    st.close_send().expect("close_send");
+    let mut acc = Vec::new();
+    loop {
+        match st.recv_next().expect("recv_next") {
+            RecvItem::Data(b) => acc.extend_from_slice(&b),
+            RecvItem::DataAndEndOk(b) => {
+                acc.extend_from_slice(&b);
+                break;
+            }
+            RecvItem::EndOk => break,
+        }
+    }
+    assert_eq!(acc, b"ok:chunked-durable");
+    assert_eq!(handler.flush_calls.load(Ordering::Acquire), 1);
+
+    handler.fail_flush.store(true, Ordering::Release);
+    let mut st_fail = mux
+        .open_stream(METHOD_ECHO, &dur_opts)
+        .expect("open_stream fail");
+    st_fail.send(b"will-fail").expect("send");
+    st_fail.close_send().expect("close_send");
+    let err = st_fail.recv_next().unwrap_err();
+    assert_eq!(err.code, StatusCode::DataLoss);
+    handler.fail_flush.store(false, Ordering::Release);
+
+    // 2. Oversized inline reply is rejected immediately with ResourceExhausted.
+    let opts = CallOptions::default().with_deadline(Duration::from_secs(5));
+    let ov_err = mux
+        .call_unary(METHOD_OVERSIZED_REPLY, b"", &opts)
+        .unwrap_err();
+    assert_eq!(ov_err.code, StatusCode::ResourceExhausted);
+
+    // 3. Raw TCP wire check: pipelined [OPEN(sid=1, durable), PING(aux=42)] MUST emit
+    //    DATA(sid=1) BEFORE PING(ACK, aux=42) (no reordering behind PING).
+    {
+        let mut raw = TcpStream::connect(server.addr()).expect("raw connect");
+        raw.set_nodelay(true).unwrap();
+        raw.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let hp = HelloPayload {
+            min_version: MIN_PROTOCOL_VERSION,
+            max_version: CURRENT_PROTOCOL_VERSION,
+            max_message_bytes: 32 * 1024,
+            initial_stream_window: DEFAULT_STREAM_WINDOW,
+            initial_conn_window: DEFAULT_CONN_WINDOW,
+        }
+        .encode();
+        let hello_hdr = FrameHeader {
+            frame_type: FRAME_HELLO,
+            flags: 0,
+            method_id: 0,
+            stream_id: 0,
+            payload_len: hp.len() as u32,
+            aux: 0,
+        };
+        raw.write_all(&hello_hdr.encode()).unwrap();
+        raw.write_all(&hp).unwrap();
+        let mut rh = [0u8; FRAME_HEADER_LEN];
+        raw.read_exact(&mut rh).unwrap();
+        let ack = FrameHeader::decode(&rh);
+        assert_eq!(ack.frame_type, FRAME_HELLO);
+        let mut hbody = vec![0u8; ack.payload_len as usize];
+        raw.read_exact(&mut hbody).unwrap();
+
+        let body = b"order-check";
+        let open_hdr = FrameHeader {
+            frame_type: FRAME_OPEN,
+            flags: FLAG_HALF_CLOSE | FLAG_NO_META | FLAG_DURABLE,
+            method_id: METHOD_ECHO,
+            stream_id: 1,
+            payload_len: body.len() as u32,
+            aux: 5000,
+        };
+        let ping_hdr = FrameHeader {
+            frame_type: FRAME_PING,
+            flags: 0,
+            method_id: 0,
+            stream_id: 0,
+            payload_len: 0,
+            aux: 42,
+        };
+        let mut burst = Vec::new();
+        burst.extend_from_slice(&open_hdr.encode());
+        burst.extend_from_slice(body);
+        burst.extend_from_slice(&ping_hdr.encode());
+        raw.write_all(&burst).unwrap();
+
+        raw.read_exact(&mut rh).unwrap();
+        let f1 = FrameHeader::decode(&rh);
+        let mut b1 = vec![0u8; f1.payload_len as usize];
+        raw.read_exact(&mut b1).unwrap();
+        assert_eq!(
+            f1.frame_type, FRAME_DATA,
+            "DATA(1) must precede PING(ACK) in wire order"
+        );
+        assert_eq!(f1.stream_id, 1);
+        assert_eq!(b1, b"ok:order-check");
+
+        raw.read_exact(&mut rh).unwrap();
+        let f2 = FrameHeader::decode(&rh);
+        assert_eq!(f2.frame_type, FRAME_PING);
+        assert_eq!(f2.flags & FLAG_ACK, FLAG_ACK);
+        assert_eq!(f2.aux, 42);
+
+        // 4. Duplicate active stream_id (inline OPEN reusing a live parked stream_id) MUST NOT
+        //    execute handler side effects and MUST reject via connection protocol violation.
+        let calls_before = handler.echo_calls.load(Ordering::Acquire);
+        let park_open = FrameHeader {
+            frame_type: FRAME_OPEN,
+            flags: FLAG_HALF_CLOSE | FLAG_NO_META,
+            method_id: METHOD_PARK,
+            stream_id: 3,
+            payload_len: 4,
+            aux: 5000,
+        };
+        let dup_echo = FrameHeader {
+            frame_type: FRAME_OPEN,
+            flags: FLAG_HALF_CLOSE | FLAG_NO_META,
+            method_id: METHOD_ECHO,
+            stream_id: 3,
+            payload_len: 3,
+            aux: 5000,
+        };
+        let mut dup_burst = Vec::new();
+        dup_burst.extend_from_slice(&park_open.encode());
+        dup_burst.extend_from_slice(b"wait");
+        dup_burst.extend_from_slice(&dup_echo.encode());
+        dup_burst.extend_from_slice(b"dup");
+        raw.write_all(&dup_burst).unwrap();
+        // Server closes connection on duplicate active stream_id without invoking METHOD_ECHO.
+        let mut eof_buf = [0u8; 16];
+        let n = raw.read(&mut eof_buf).unwrap_or(0);
+        assert_eq!(
+            n, 0,
+            "duplicate active stream_id must close connection cleanly"
+        );
+        assert_eq!(
+            handler.echo_calls.load(Ordering::Acquire),
+            calls_before,
+            "duplicate active stream_id must not invoke handler side effects"
+        );
+        if let Some(t) = handler.take_parked() {
+            t.finish_err(RpcError::new(StatusCode::Cancelled, "cleanup"));
+        }
+    }
+
+    // 5. SyncClientConn poisons itself on timeout (`is_healthy() == false`) and refuses reuse.
+    let mut sync_cli = SyncClientConn::connect(server.addr(), ClientConnectConfig::default())
+        .expect("sync connect");
+    assert!(sync_cli.is_healthy());
+    let short_opts = CallOptions::default().with_deadline(Duration::from_millis(40));
+    let timeout_err = sync_cli
+        .call_unary_slice(METHOD_PARK, b"wait-timeout", &short_opts)
+        .unwrap_err();
+    assert_eq!(timeout_err.code, StatusCode::DeadlineExceeded);
+    assert!(!sync_cli.is_healthy());
+    let reuse_err = sync_cli
+        .call_unary_slice(METHOD_ECHO, b"after-poison", &opts)
+        .unwrap_err();
+    assert_eq!(reuse_err.code, StatusCode::Unavailable);
+    if let Some(t) = handler.take_parked() {
+        t.finish_err(RpcError::new(StatusCode::DeadlineExceeded, "timed out"));
+    }
+
+    drop(sync_cli);
+    drop(mux);
     server.shutdown();
 }

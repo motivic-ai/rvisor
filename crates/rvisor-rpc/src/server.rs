@@ -9,7 +9,7 @@
 //! `max_message_bytes` enforcement.
 
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::ErrorKind;
 use std::net::{SocketAddr, TcpListener};
 #[cfg(unix)]
@@ -138,6 +138,12 @@ impl<'a> LazyResponder<'a> {
         }
         let cancelled = {
             let mut g = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if g.draining && self.stream_id > g.last_accepted_stream_id {
+                return Err(RpcError::new(
+                    StatusCode::Unavailable,
+                    "server is draining (GOAWAY)",
+                ));
+            }
             if g.streams.contains_key(&self.stream_id) {
                 return Err(RpcError::new(
                     StatusCode::InvalidArgument,
@@ -148,6 +154,9 @@ impl<'a> LazyResponder<'a> {
             let cancelled = Arc::clone(&st.cancelled);
             g.streams.insert(self.stream_id, st);
             g.active_handlers += 1;
+            self.shared
+                .active_streams
+                .store(g.streams.len(), Ordering::Release);
             cancelled
         };
         self.parked.set(true);
@@ -219,6 +228,9 @@ impl UnaryResponder {
             let mut g = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
             g.streams.remove(&self.stream_id);
             g.active_handlers = g.active_handlers.saturating_sub(1);
+            self.shared
+                .active_streams
+                .store(g.streams.len(), Ordering::Release);
             if !self.shared.closed.load(Ordering::Acquire) {
                 send_unary_reply_slice(
                     &mut g.outbound,
@@ -318,6 +330,7 @@ struct ServerConnShared {
     force_drop_tcp: AtomicBool,
     draining: AtomicBool,
     last_accepted_stream_id: AtomicU32,
+    active_streams: AtomicUsize,
 }
 
 struct ServerConnInner {
@@ -531,6 +544,9 @@ impl ServerStream {
         enqueue_frame_parts(&mut g.outbound, &hdr, &payload);
         g.streams.remove(&self.stream_id);
         g.active_handlers = g.active_handlers.saturating_sub(1);
+        self.shared
+            .active_streams
+            .store(g.streams.len(), Ordering::Release);
         self.shared.cv.notify_all();
         drop(g);
         let _ = self.shared.waker.wake();
@@ -543,6 +559,9 @@ impl Drop for ServerStream {
             let mut g = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
             g.streams.remove(&self.stream_id);
             g.active_handlers = g.active_handlers.saturating_sub(1);
+            self.shared
+                .active_streams
+                .store(g.streams.len(), Ordering::Release);
             self.shared.cv.notify_all();
         }
     }
@@ -691,6 +710,9 @@ impl RvrpServer {
     }
 
     /// Start an `RVRP` server listening on a local Unix domain socket (`unix://` IPC).
+    ///
+    /// Fails with `AddrInUse` if `path` already exists (callers manage stale socket cleanup
+    /// prior to bind); removes the bound socket file on [`Self::shutdown`] / [`Drop`].
     #[cfg(unix)]
     pub fn start_unix(
         path: impl AsRef<Path>,
@@ -705,9 +727,11 @@ impl RvrpServer {
         let path_buf = path.as_ref().to_path_buf();
         let listener = UnixListener::bind(&path_buf)
             .map_err(|e| format!("bind RVRP unix server `{}`: {e}", path_buf.display()))?;
-        listener
-            .set_nonblocking(true)
-            .map_err(|e| format!("set_nonblocking: {e}"))?;
+        if let Err(e) = listener.set_nonblocking(true) {
+            drop(listener);
+            let _ = std::fs::remove_file(&path_buf);
+            return Err(format!("set_nonblocking: {e}"));
+        }
 
         let stop = Arc::new(AtomicBool::new(false));
         let draining = Arc::new(AtomicBool::new(false));
@@ -765,7 +789,10 @@ impl RvrpServer {
                     let _ = h.join();
                 }
             })
-            .map_err(|e| format!("spawn unix accept thread: {e}"))?;
+            .map_err(|e| {
+                let _ = std::fs::remove_file(&path_buf);
+                format!("spawn unix accept thread: {e}")
+            })?;
 
         Ok(Self {
             addr: None,
@@ -778,6 +805,8 @@ impl RvrpServer {
         })
     }
 
+    /// Return the bound TCP socket address, or `0.0.0.0:0` for Unix-socket servers
+    /// (prefer [`Self::listen_addr`] / [`Self::unix_path`] for transport-agnostic callers).
     pub fn addr(&self) -> SocketAddr {
         self.addr
             .unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], 0)))
@@ -806,10 +835,13 @@ impl RvrpServer {
             let mut g = conn.inner.lock().unwrap_or_else(|e| e.into_inner());
             if !g.draining {
                 g.draining = true;
-                conn.draining.store(true, Ordering::Release);
+                // SeqCst Dekker pair with `handle_open_frame`: publish `draining=true`
+                // BEFORE sampling `last_accepted_stream_id` so no stream > `last_id`
+                // can slip into inline execution.
+                conn.draining.store(true, Ordering::SeqCst);
                 let last_id = conn
                     .last_accepted_stream_id
-                    .load(Ordering::Acquire)
+                    .load(Ordering::SeqCst)
                     .max(g.last_accepted_stream_id);
                 g.last_accepted_stream_id = last_id;
                 let f = RawFrame {
@@ -859,6 +891,7 @@ struct ConnParseState {
     max_message_bytes: usize,
     reply_slab: Vec<u8>,
     staged: Vec<StagedUnaryReply>,
+    staged_stream_ids: HashSet<u32>,
 }
 
 struct StagedUnaryReply {
@@ -913,6 +946,7 @@ fn run_server_conn(
         force_drop_tcp: AtomicBool::new(false),
         draining: AtomicBool::new(false),
         last_accepted_stream_id: AtomicU32::new(0),
+        active_streams: AtomicUsize::new(0),
     });
 
     {
@@ -947,6 +981,7 @@ fn run_server_conn(
         max_message_bytes: cfg.max_message_bytes as usize,
         reply_slab: Vec::with_capacity(16384),
         staged: Vec::with_capacity(64),
+        staged_stream_ids: HashSet::with_capacity(64),
     };
 
     loop {
@@ -1057,20 +1092,26 @@ fn run_server_conn(
     reg.retain(|c| !Arc::ptr_eq(c, &shared));
 }
 
+const REPLY_SLAB_SHRINK_THRESHOLD: usize = 256 * 1024;
+const REPLY_SLAB_RETAINED_CAP: usize = 64 * 1024;
+
 fn flush_staged_unary_replies(
     shared: &Arc<ServerConnShared>,
     handler: &Arc<dyn RpcHandler>,
     state: &mut ConnParseState,
-    saw_durable: bool,
+    saw_durable: &mut bool,
 ) {
     if state.staged.is_empty() {
+        *saw_durable = false;
+        state.staged_stream_ids.clear();
         return;
     }
-    let durable_flush_err = if saw_durable {
+    let durable_flush_err = if *saw_durable {
         handler.flush_durable_batch().err()
     } else {
         None
     };
+    *saw_durable = false;
 
     let mut g = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
     let lim = g.max_message_bytes;
@@ -1100,7 +1141,17 @@ fn flush_staged_unary_replies(
             }
         }
     }
+    state.staged_stream_ids.clear();
     state.reply_slab.clear();
+    if state.reply_slab.capacity() > REPLY_SLAB_SHRINK_THRESHOLD {
+        state.reply_slab.shrink_to(REPLY_SLAB_RETAINED_CAP);
+    }
+}
+
+enum OpenOutcome {
+    Continue,
+    StagedDurable,
+    ProtocolViolation,
 }
 
 fn parse_server_frames(
@@ -1116,13 +1167,14 @@ fn parse_server_frames(
     let mut saw_durable = false;
     state.reply_slab.clear();
     state.staged.clear();
+    state.staged_stream_ids.clear();
 
     while buf.len() - *pos >= FRAME_HEADER_LEN {
         let mut hdr_arr = [0u8; FRAME_HEADER_LEN];
         hdr_arr.copy_from_slice(&buf[*pos..*pos + FRAME_HEADER_LEN]);
         let hdr = FrameHeader::decode(&hdr_arr);
         if hdr.validate(MAX_HARD_FRAME_PAYLOAD as usize).is_err() {
-            flush_staged_unary_replies(shared, handler, state, saw_durable);
+            flush_staged_unary_replies(shared, handler, state, &mut saw_durable);
             return false;
         }
         let plen = hdr.payload_len as usize;
@@ -1139,7 +1191,7 @@ fn parse_server_frames(
                 return false;
             }
         } else if hdr.frame_type == FRAME_HELLO {
-            flush_staged_unary_replies(shared, handler, state, saw_durable);
+            flush_staged_unary_replies(shared, handler, state, &mut saw_durable);
             return false;
         }
 
@@ -1147,6 +1199,7 @@ fn parse_server_frames(
         // the connection so sibling/subsequent RPCs continue cleanly.
         let max_msg = state.max_message_bytes;
         if (hdr.frame_type == FRAME_OPEN || hdr.frame_type == FRAME_DATA) && plen > max_msg {
+            flush_staged_unary_replies(shared, handler, state, &mut saw_durable);
             let mut g = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
             let msg = format!("message size {plen} exceeds max_message_bytes {max_msg}");
             if let Some(st) = g.streams.get_mut(&hdr.stream_id) {
@@ -1232,8 +1285,26 @@ fn parse_server_frames(
                 enqueue_frame(&mut g.outbound, &ack);
             }
             FRAME_OPEN => {
-                if handle_open_frame(shared, handler, hdr, payload, handler_threads, state) {
-                    saw_durable = true;
+                match handle_open_frame(
+                    shared,
+                    handler,
+                    hdr,
+                    payload,
+                    handler_threads,
+                    state,
+                    &mut saw_durable,
+                ) {
+                    OpenOutcome::Continue => {}
+                    OpenOutcome::StagedDurable => saw_durable = true,
+                    OpenOutcome::ProtocolViolation => {
+                        flush_staged_unary_replies(shared, handler, state, &mut saw_durable);
+                        return false;
+                    }
+                }
+                // Cap in-flight `reply_slab` growth mid-chunk to bound memory on dense pipelines.
+                let slab_cap = state.max_message_bytes.max(MAX_READ_BYTES_PER_TICK);
+                if state.reply_slab.len() >= slab_cap {
+                    flush_staged_unary_replies(shared, handler, state, &mut saw_durable);
                 }
             }
             FRAME_DATA => {
@@ -1282,6 +1353,8 @@ fn parse_server_frames(
                 }
             }
             FRAME_PING if (hdr.flags & FLAG_ACK) == 0 => {
+                // Flush staged replies first so PING(ACK) never reorders ahead of prior RPCs.
+                flush_staged_unary_replies(shared, handler, state, &mut saw_durable);
                 let mut g = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
                 let ack = RawFrame {
                     header: FrameHeader {
@@ -1300,7 +1373,7 @@ fn parse_server_frames(
         }
     }
 
-    flush_staged_unary_replies(shared, handler, state, saw_durable);
+    flush_staged_unary_replies(shared, handler, state, &mut saw_durable);
     if need_notify {
         shared.cv.notify_all();
     }
@@ -1364,8 +1437,24 @@ fn send_unary_reply_slice(
     }
 }
 
-/// Dispatch one `FRAME_OPEN`. Returns `true` iff a `FLAG_DURABLE` inline unary `Ok` reply
-/// was staged and requires an end-of-chunk `flush_durable_batch()`.
+/// Check whether `stream_id` collides with an active parked/streaming stream or a
+/// reply already staged in the current read chunk (zero mutex locks when `active_streams == 0`).
+fn is_duplicate_stream_id(
+    shared: &Arc<ServerConnShared>,
+    state: &ConnParseState,
+    stream_id: u32,
+) -> bool {
+    if state.staged_stream_ids.contains(&stream_id) {
+        return true;
+    }
+    if shared.active_streams.load(Ordering::Acquire) > 0 {
+        let g = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+        return g.streams.contains_key(&stream_id);
+    }
+    false
+}
+
+/// Dispatch one `FRAME_OPEN`.
 fn handle_open_frame(
     shared: &Arc<ServerConnShared>,
     handler: &Arc<dyn RpcHandler>,
@@ -1373,34 +1462,49 @@ fn handle_open_frame(
     payload: &[u8],
     handler_threads: &mut Vec<JoinHandle<()>>,
     state: &mut ConnParseState,
-) -> bool {
+    saw_durable: &mut bool,
+) -> OpenOutcome {
     if hdr.stream_id == 0 {
-        return false;
+        return OpenOutcome::Continue;
     }
+    if is_duplicate_stream_id(shared, state, hdr.stream_id) {
+        return OpenOutcome::ProtocolViolation;
+    }
+
     let max_msg = state.max_message_bytes;
-    if shared.draining.load(Ordering::Acquire) {
-        let g = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let refused = g.draining && hdr.stream_id > g.last_accepted_stream_id;
-        drop(g);
-        if refused {
-            state.staged.push(StagedUnaryReply {
-                stream_id: hdr.stream_id,
-                durable: false,
-                result: Err(RpcError::new(
-                    StatusCode::Unavailable,
-                    "server is draining (GOAWAY)",
-                )),
-            });
-            return false;
-        }
-    } else {
+    // SeqCst Dekker pair with `initiate_graceful_drain`: publish `last_accepted_stream_id`
+    // BEFORE reading `draining` so no stream > `GOAWAY.aux` can ever execute.
+    let refused_by_goaway = if !shared.draining.load(Ordering::Acquire) {
         shared
             .last_accepted_stream_id
-            .fetch_max(hdr.stream_id, Ordering::Release);
+            .fetch_max(hdr.stream_id, Ordering::SeqCst);
+        if shared.draining.load(Ordering::SeqCst) {
+            let g = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+            g.draining && hdr.stream_id > g.last_accepted_stream_id
+        } else {
+            false
+        }
+    } else {
+        let g = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.draining && hdr.stream_id > g.last_accepted_stream_id
+    };
+
+    if refused_by_goaway {
+        state.staged_stream_ids.insert(hdr.stream_id);
+        state.staged.push(StagedUnaryReply {
+            stream_id: hdr.stream_id,
+            durable: false,
+            result: Err(RpcError::new(
+                StatusCode::Unavailable,
+                "server is draining (GOAWAY)",
+            )),
+        });
+        return OpenOutcome::Continue;
     }
 
     let deadline_ms = hdr.aux;
     if deadline_ms == 0 {
+        state.staged_stream_ids.insert(hdr.stream_id);
         state.staged.push(StagedUnaryReply {
             stream_id: hdr.stream_id,
             durable: false,
@@ -1409,7 +1513,7 @@ fn handle_open_frame(
                 "call deadline already expired",
             )),
         });
-        return false;
+        return OpenOutcome::Continue;
     }
 
     let deadline_at = Instant::now() + Duration::from_millis(u64::from(deadline_ms));
@@ -1437,18 +1541,23 @@ fn handle_open_frame(
         };
         let start = state.reply_slab.len();
         let res = handler.handle_unary_async(&ctx, payload, &mut state.reply_slab, &responder);
-        return record_inline_unary_outcome(&ctx, res, &responder, start, state);
+        return if record_inline_unary_outcome(&ctx, res, &responder, start, state) {
+            OpenOutcome::StagedDurable
+        } else {
+            OpenOutcome::Continue
+        };
     }
 
     let meta = match decode_open_payload_with_flags(hdr.flags, payload) {
         Ok(m) => m,
         Err(e) => {
+            state.staged_stream_ids.insert(hdr.stream_id);
             state.staged.push(StagedUnaryReply {
                 stream_id: hdr.stream_id,
                 durable: false,
                 result: Err(e),
             });
-            return false;
+            return OpenOutcome::Continue;
         }
     };
 
@@ -1472,8 +1581,16 @@ fn handle_open_frame(
         };
         let start = state.reply_slab.len();
         let res = handler.handle_unary_async(&ctx, body, &mut state.reply_slab, &responder);
-        return record_inline_unary_outcome(&ctx, res, &responder, start, state);
+        return if record_inline_unary_outcome(&ctx, res, &responder, start, state) {
+            OpenOutcome::StagedDurable
+        } else {
+            OpenOutcome::Continue
+        };
     }
+
+    // Flush any prior staged unary/durable replies before spawning a streaming or non-inline
+    // handler so causal ordering and durable group-commit boundaries are preserved.
+    flush_staged_unary_replies(shared, handler, state, saw_durable);
 
     let cancelled = {
         let mut g = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -1488,23 +1605,13 @@ fn handle_open_frame(
                     "server is draining (GOAWAY)",
                 )),
             );
-            return false;
+            return OpenOutcome::Continue;
         }
         if hdr.stream_id > g.last_accepted_stream_id {
             g.last_accepted_stream_id = hdr.stream_id;
         }
         if g.streams.contains_key(&hdr.stream_id) {
-            let lim = g.max_message_bytes;
-            send_unary_reply_slice(
-                &mut g.outbound,
-                hdr.stream_id,
-                lim,
-                Err(RpcError::new(
-                    StatusCode::InvalidArgument,
-                    format!("duplicate active stream_id {}", hdr.stream_id),
-                )),
-            );
-            return false;
+            return OpenOutcome::ProtocolViolation;
         }
         let peer_win = g.peer_stream_window;
         let mut st = StreamState::new(peer_win);
@@ -1518,6 +1625,9 @@ fn handle_open_frame(
         let cancelled = Arc::clone(&st.cancelled);
         g.streams.insert(hdr.stream_id, st);
         g.active_handlers += 1;
+        shared
+            .active_streams
+            .store(g.streams.len(), Ordering::Release);
         cancelled
     };
 
@@ -1565,7 +1675,16 @@ fn handle_open_frame(
                     None => {
                         let mut reply_buf = Vec::new();
                         match handler_c.handle_unary_into(&ctx, &req_buf, &mut reply_buf) {
-                            Ok(()) => stream.send_data(&reply_buf),
+                            Ok(()) => {
+                                if ctx.is_durable() {
+                                    match handler_c.flush_durable_batch() {
+                                        Ok(()) => stream.send_data(&reply_buf),
+                                        Err(e) => Err(e),
+                                    }
+                                } else {
+                                    stream.send_data(&reply_buf)
+                                }
+                            }
                             Err(e) => Err(e),
                         }
                     }
@@ -1576,7 +1695,7 @@ fn handle_open_frame(
     {
         handler_threads.push(h);
     }
-    false
+    OpenOutcome::Continue
 }
 
 fn record_inline_unary_outcome(
@@ -1591,9 +1710,26 @@ fn record_inline_unary_outcome(
         state.reply_slab.truncate(start);
         return false;
     }
+    state.staged_stream_ids.insert(ctx.stream_id);
     match res {
         Ok(UnaryAction::Ready) => {
             let end = state.reply_slab.len();
+            let reply_len = end - start;
+            if reply_len > state.max_message_bytes {
+                state.reply_slab.truncate(start);
+                state.staged.push(StagedUnaryReply {
+                    stream_id: ctx.stream_id,
+                    durable: false,
+                    result: Err(RpcError::new(
+                        StatusCode::ResourceExhausted,
+                        format!(
+                            "response size {reply_len} exceeds max_message_bytes {}",
+                            state.max_message_bytes
+                        ),
+                    )),
+                });
+                return false;
+            }
             let durable = ctx.is_durable();
             state.staged.push(StagedUnaryReply {
                 stream_id: ctx.stream_id,
