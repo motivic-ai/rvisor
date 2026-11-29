@@ -45,8 +45,7 @@ pub fn validate_guest_range(
     if at.end().is_none() || !at.is_page_aligned(layout.page_size) {
         return Err(PlatformError::InvalidAddress);
     }
-    let is_trampoline =
-        at.start == layout.sigreturn_trampoline_page && at.len == layout.page_size;
+    let is_trampoline = at.start == layout.sigreturn_trampoline_page && at.len == layout.page_size;
     if layout.is_user_mappable(at.start, at.len) || is_trampoline {
         Ok(())
     } else {
@@ -156,7 +155,10 @@ mod tests {
         assert_eq!(
             validate_guest_range(
                 &ARM64_LAYOUT,
-                GuestRange::new(ARM64_LAYOUT.sigreturn_trampoline_page, ARM64_LAYOUT.page_size)
+                GuestRange::new(
+                    ARM64_LAYOUT.sigreturn_trampoline_page,
+                    ARM64_LAYOUT.page_size
+                )
             ),
             Ok(())
         );

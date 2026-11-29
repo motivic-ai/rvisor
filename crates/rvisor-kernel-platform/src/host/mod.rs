@@ -159,7 +159,10 @@ impl BackingRegistry {
     /// Look up a backing descriptor and clone its `OwnedFd` guard so the
     /// underlying fd stays open while a `Platform::map` syscall runs.
     #[cfg(target_os = "linux")]
-    pub(crate) fn get_with_guard(&self, id: BackingId) -> Option<(BackingEntry, Option<Arc<OwnedFd>>)> {
+    pub(crate) fn get_with_guard(
+        &self,
+        id: BackingId,
+    ) -> Option<(BackingEntry, Option<Arc<OwnedFd>>)> {
         let guard = self.entries.read().unwrap_or_else(|e| e.into_inner());
         guard
             .get(&id)

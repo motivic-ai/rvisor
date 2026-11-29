@@ -324,9 +324,8 @@ impl Host for PortableHost {
             let byte_off = (page_offset + i) * PORTABLE_PAGE_SIZE;
             // SAFETY: `byte_off + PORTABLE_PAGE_SIZE <= entry.len`, and we hold
             // the `regions` read lock preventing deallocation.
-            let page = unsafe {
-                core::slice::from_raw_parts(entry.ptr.add(byte_off), PORTABLE_PAGE_SIZE)
-            };
+            let page =
+                unsafe { core::slice::from_raw_parts(entry.ptr.add(byte_off), PORTABLE_PAGE_SIZE) };
             let is_dirty = match (&entry.kind, &entry.baseline) {
                 (RegionKind::PrivateFile, Some(base)) => {
                     page != &base[byte_off..byte_off + PORTABLE_PAGE_SIZE]

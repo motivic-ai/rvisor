@@ -38,7 +38,9 @@ mod temp_dir {
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 mod arm64_helpers {
-    use rvisor_kernel_core::{BackingId, ExtentRun, GuestRange, Host, HostRegion, MapSource, Platform, Prot};
+    use rvisor_kernel_core::{
+        BackingId, ExtentRun, GuestRange, Host, HostRegion, MapSource, Platform, Prot,
+    };
     use rvisor_kernel_platform::{LinuxHost, PtraceAddressSpace, PtracePlatform};
 
     // Verified AArch64 instruction encodings (little-endian).
@@ -171,7 +173,10 @@ fn r3_linux_host_alloc_private_map_and_pagemap_dirty_pages() {
     // 3. Monotonic and realtime clocks advance.
     let m1 = host.monotonic_nanos();
     let r1 = host.realtime_nanos();
-    assert!(r1 > 1_500_000_000_000_000_000, "realtime clock should be after 2017");
+    assert!(
+        r1 > 1_500_000_000_000_000_000,
+        "realtime clock should be after 2017"
+    );
     thread::sleep(Duration::from_millis(2));
     let m2 = host.monotonic_nanos();
     let r2 = host.realtime_nanos();
@@ -181,7 +186,10 @@ fn r3_linux_host_alloc_private_map_and_pagemap_dirty_pages() {
     // 4. Release regions cleanly and verify double-release returns NotFound.
     host.release_region(priv_region.id)
         .expect("release private region");
-    assert_eq!(host.release_region(priv_region.id), Err(HostError::NotFound));
+    assert_eq!(
+        host.release_region(priv_region.id),
+        Err(HostError::NotFound)
+    );
     host.release_region(anon.id).expect("release anon region");
     assert_eq!(host.release_region(anon.id), Err(HostError::NotFound));
     host.unregister_source(source_id)
@@ -212,7 +220,10 @@ fn r3_ptrace_runs_arm64_guest_traps_syscall_and_preserves_tpidr_el0() {
         &platform,
         &space,
         code_addr,
-        &[arm64_helpers::INSN_MRS_X9_TPIDR_EL0, arm64_helpers::INSN_SVC0],
+        &[
+            arm64_helpers::INSN_MRS_X9_TPIDR_EL0,
+            arm64_helpers::INSN_SVC0,
+        ],
     );
 
     let tls_val = 0x0000_1234_5678_9AB0u64;
@@ -229,10 +240,15 @@ fn r3_ptrace_runs_arm64_guest_traps_syscall_and_preserves_tpidr_el0() {
     regs.general.pt.x[7] = 0x7777_8888_9999_AAAA;
     regs.general.tpidr_el0 = tls_val;
 
-    let exit = platform.run(&mut vcpu, &space, &mut regs).expect("Platform::run");
+    let exit = platform
+        .run(&mut vcpu, &space, &mut regs)
+        .expect("Platform::run");
     assert_eq!(exit, Exit::Syscall);
     assert_eq!(regs.general.pt.pc, code_addr + 8);
-    assert_eq!(regs.general.pt.x[8], rvisor_kernel_arch::arm64::syscall::SYS_WRITE);
+    assert_eq!(
+        regs.general.pt.x[8],
+        rvisor_kernel_arch::arm64::syscall::SYS_WRITE
+    );
     assert_eq!(regs.general.pt.x[0], 1);
     assert_eq!(regs.general.pt.x[1], 0x1111_2222_3333_4444);
     assert_eq!(regs.general.pt.x[2], 13);
@@ -273,7 +289,10 @@ fn r3_ptrace_preserves_fp_state_across_guest_run() {
         &platform,
         &space,
         code_addr,
-        &[arm64_helpers::INSN_ADD_V2_V0_V1_2D, arm64_helpers::INSN_SVC0],
+        &[
+            arm64_helpers::INSN_ADD_V2_V0_V1_2D,
+            arm64_helpers::INSN_SVC0,
+        ],
     );
 
     let mut regs = Regs::default();
@@ -292,11 +311,17 @@ fn r3_ptrace_preserves_fp_state_across_guest_run() {
     regs.fp.fpcr = 0x01C0_0000;
     let initial_fp = regs.fp;
 
-    let exit = platform.run(&mut vcpu, &space, &mut regs).expect("Platform::run");
+    let exit = platform
+        .run(&mut vcpu, &space, &mut regs)
+        .expect("Platform::run");
     assert_eq!(exit, Exit::Syscall);
     assert_eq!(regs.fp.vregs[0], [10, 20]);
     assert_eq!(regs.fp.vregs[1], [30, 40]);
-    assert_eq!(regs.fp.vregs[2], [40, 60], "hardware NEON add v2.2d, v0.2d, v1.2d result");
+    assert_eq!(
+        regs.fp.vregs[2],
+        [40, 60],
+        "hardware NEON add v2.2d, v0.2d, v1.2d result"
+    );
     for i in 3..32 {
         assert_eq!(
             regs.fp.vregs[i], initial_fp.vregs[i],
@@ -350,7 +375,9 @@ fn r3_ptrace_surfaces_fault_address_and_signal_info() {
     regs.general.pt.pc = code_addr;
     regs.general.pt.x[0] = fault_target;
 
-    let exit = platform.run(&mut vcpu, &space, &mut regs).expect("fault run");
+    let exit = platform
+        .run(&mut vcpu, &space, &mut regs)
+        .expect("fault run");
     assert_eq!(
         exit,
         Exit::Fault {
@@ -366,7 +393,11 @@ fn r3_ptrace_surfaces_fault_address_and_signal_info() {
     match exit {
         Exit::Signal(info) => {
             assert_eq!(info.signo, SIGTRAP);
-            assert!(info.code > 0, "expected kernel-generated TRAP_* code, got {}", info.code);
+            assert!(
+                info.code > 0,
+                "expected kernel-generated TRAP_* code, got {}",
+                info.code
+            );
             assert_eq!(info.addr, code_addr + 4);
         }
         other => panic!("expected Exit::Signal(SIGTRAP), got {other:?}"),
@@ -378,7 +409,11 @@ fn r3_ptrace_surfaces_fault_address_and_signal_info() {
     match exit {
         Exit::Signal(info) => {
             assert_eq!(info.signo, SIGILL);
-            assert!(info.code > 0, "expected kernel-generated ILL_* code, got {}", info.code);
+            assert!(
+                info.code > 0,
+                "expected kernel-generated ILL_* code, got {}",
+                info.code
+            );
             assert_eq!(info.addr, code_addr + 8);
         }
         other => panic!("expected Exit::Signal(SIGILL), got {other:?}"),
@@ -455,7 +490,10 @@ fn r3_ptrace_protect_unmap_kick_and_clean_reap() {
     regs.general.pt.pc = code_addr;
     regs.general.pt.x[0] = data_addr + 0x10;
     regs.general.pt.x[1] = 0xCAFE_F00D_1234_5678;
-    assert_eq!(platform.run(&mut vcpu, &space, &mut regs), Ok(Exit::Syscall));
+    assert_eq!(
+        platform.run(&mut vcpu, &space, &mut regs),
+        Ok(Exit::Syscall)
+    );
     let observed = unsafe { *((data_region.base + 0x10) as *const u64) };
     assert_eq!(observed, 0xCAFE_F00D_1234_5678);
 
@@ -478,7 +516,10 @@ fn r3_ptrace_protect_unmap_kick_and_clean_reap() {
     regs.general.pt.pc = code_addr + 8;
     regs.general.pt.x[0] = data_addr + 0x10;
     regs.general.pt.x[1] = 0;
-    assert_eq!(platform.run(&mut vcpu, &space, &mut regs), Ok(Exit::Syscall));
+    assert_eq!(
+        platform.run(&mut vcpu, &space, &mut regs),
+        Ok(Exit::Syscall)
+    );
     assert_eq!(regs.general.pt.x[1], 0xCAFE_F00D_1234_5678);
 
     // (1c) Unmap data page: even a read must now fault.
@@ -505,7 +546,10 @@ fn r3_ptrace_protect_unmap_kick_and_clean_reap() {
         thread::sleep(Duration::from_millis(10));
         let start = Instant::now();
         platform.kick(vcpu_id).expect("Platform::kick");
-        let exit = runner.join().expect("runner thread joined").expect("run returned");
+        let exit = runner
+            .join()
+            .expect("runner thread joined")
+            .expect("run returned");
         assert_eq!(exit, Exit::Kicked);
         start.elapsed()
     });
@@ -529,8 +573,8 @@ fn r3_ptrace_protect_unmap_kick_and_clean_reap() {
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 #[test]
 fn r3_ptrace_enforces_rule_h2_address_space_layout() {
-    use rvisor_kernel_arch::arm64::ARM64_LAYOUT;
     use rvisor_kernel_arch::ArchKind;
+    use rvisor_kernel_arch::arm64::ARM64_LAYOUT;
     use rvisor_kernel_core::{
         BackingId, ExtentRun, GuestRange, Host, MapSource, Platform, PlatformError, Prot,
     };
@@ -545,9 +589,11 @@ fn r3_ptrace_enforces_rule_h2_address_space_layout() {
     assert!(!platform.caps().cpu_feature_masking);
     assert!(!platform.caps().native_dirty_tracking);
     assert!(!platform.caps().precise_fault_access);
-    assert!(ARM64_LAYOUT
-        .stub_reserved
-        .contains(platform.stub_page_addr()));
+    assert!(
+        ARM64_LAYOUT
+            .stub_reserved
+            .contains(platform.stub_page_addr())
+    );
 
     let region = host.alloc_region(4096 * 2).expect("alloc region");
     let one_page = MapSource::Extents(ExtentRun {

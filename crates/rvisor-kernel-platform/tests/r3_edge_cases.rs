@@ -207,8 +207,8 @@ mod arm64_ptrace_tests {
     use std::time::{Duration, Instant};
 
     use rvisor_kernel_abi::errno::Errno;
-    use rvisor_kernel_arch::arm64::ARM64_LAYOUT;
     use rvisor_kernel_arch::Regs;
+    use rvisor_kernel_arch::arm64::ARM64_LAYOUT;
     use rvisor_kernel_core::{
         Access, BackingId, Exit, ExtentRun, GuestRange, Host, HostRegion, MapSource, Platform,
         Prot, VcpuConfig, VcpuId,
@@ -315,10 +315,10 @@ mod arm64_ptrace_tests {
         );
 
         let restart_values = [
-            (-Errno::ERESTARTSYS.raw() as i64) as u64,          // -512 (sign-extended)
-            ((-Errno::ERESTARTSYS.raw()) as u32) as u64,        // -512 (zero-extended 32-bit!)
-            (-Errno::ERESTARTNOINTR.raw() as i64) as u64,       // -513
-            (-Errno::ERESTARTNOHAND.raw() as i64) as u64,       // -514
+            (-Errno::ERESTARTSYS.raw() as i64) as u64, // -512 (sign-extended)
+            ((-Errno::ERESTARTSYS.raw()) as u32) as u64, // -512 (zero-extended 32-bit!)
+            (-Errno::ERESTARTNOINTR.raw() as i64) as u64, // -513
+            (-Errno::ERESTARTNOHAND.raw() as i64) as u64, // -514
             (-Errno::ERESTART_RESTARTBLOCK.raw() as i64) as u64, // -516
         ];
 
@@ -387,12 +387,7 @@ mod arm64_ptrace_tests {
             &platform,
             &space,
             code_addr,
-            &[
-                INSN_STR_X1_X0,
-                INSN_B_BACK1,
-                INSN_LDR_X1_X0,
-                INSN_B_BACK1,
-            ],
+            &[INSN_STR_X1_X0, INSN_B_BACK1, INSN_LDR_X1_X0, INSN_B_BACK1],
         );
 
         let data = host.alloc_region(4096).expect("alloc data");
@@ -428,7 +423,10 @@ mod arm64_ptrace_tests {
             // Wait until vcpu1 has executed at least one write into shared memory.
             let deadline = Instant::now() + Duration::from_secs(2);
             while unsafe { *(data.base as *const u64) } != 0xBEEF_CAFE {
-                assert!(Instant::now() < deadline, "vcpu1 did not write shared memory");
+                assert!(
+                    Instant::now() < deadline,
+                    "vcpu1 did not write shared memory"
+                );
                 thread::sleep(Duration::from_millis(1));
             }
 
@@ -457,8 +455,8 @@ mod arm64_ptrace_tests {
                     access: Access::UNKNOWN,
                 }
             );
-            assert_eq!(regs2.general.pt.x[1], 0xBEEF_CAFE);
         });
+        assert_eq!(regs2.general.pt.x[1], 0xBEEF_CAFE);
 
         host.release_region(data.id).unwrap();
         host.release_region(code.id).unwrap();
@@ -509,14 +507,20 @@ mod arm64_ptrace_tests {
             let res = worker.join().expect("worker join").expect("worker run");
             assert_eq!(res, Exit::Kicked);
         });
-        assert!(regs.general.pt.x[0] > 0, "guest loop must have made progress before kick");
+        assert!(
+            regs.general.pt.x[0] > 0,
+            "guest loop must have made progress before kick"
+        );
 
         // 3. Reuse the exact same `vcpu` back on the main thread AFTER the scoped
         //    worker OS thread has already exited! (Proves no PTRACE_O_EXITKILL death.)
         regs.general.pt.pc = code_addr + 8;
         regs.general.pt.x[8] = 172;
         regs.general.pt.x[7] = 0x4242_4242;
-        assert_eq!(platform.run(&mut vcpu, &space, &mut regs), Ok(Exit::Syscall));
+        assert_eq!(
+            platform.run(&mut vcpu, &space, &mut regs),
+            Ok(Exit::Syscall)
+        );
         assert_eq!(regs.general.pt.pc, code_addr + 12);
         assert_eq!(regs.general.pt.x[7], 0x4242_4242);
 
@@ -549,7 +553,9 @@ mod arm64_ptrace_tests {
         file_bytes[0..8].copy_from_slice(&0x1122_3344_5566_7788u64.to_le_bytes());
         fs::write(&file_path, &file_bytes).expect("write ro file");
 
-        let source_id = host.register_readonly_path(&file_path).expect("register ro");
+        let source_id = host
+            .register_readonly_path(&file_path)
+            .expect("register ro");
 
         let code_addr = 0x0000_0000_0105_0000u64;
         let ro_addr = 0x0000_0000_0106_0000u64;
@@ -580,13 +586,19 @@ mod arm64_ptrace_tests {
         let mut regs = Regs::default();
         regs.general.pt.pc = code_addr;
         regs.general.pt.x[0] = ro_addr;
-        assert_eq!(platform.run(&mut vcpu, &space, &mut regs), Ok(Exit::Syscall));
+        assert_eq!(
+            platform.run(&mut vcpu, &space, &mut regs),
+            Ok(Exit::Syscall)
+        );
         assert_eq!(regs.general.pt.x[1], 0x1122_3344_5566_7788);
 
         // Overwrite privately with a new value, then verify on-disk file is untouched.
         regs.general.pt.pc = code_addr + 4; // `str x1, [x0]; svc #0`
         regs.general.pt.x[1] = 0x9999_8888_7777_6666;
-        assert_eq!(platform.run(&mut vcpu, &space, &mut regs), Ok(Exit::Syscall));
+        assert_eq!(
+            platform.run(&mut vcpu, &space, &mut regs),
+            Ok(Exit::Syscall)
+        );
 
         let on_disk = fs::read(&file_path).expect("re-read ro file");
         assert_eq!(
@@ -664,7 +676,10 @@ mod arm64_ptrace_tests {
         // Warm up runner thread & stub caches.
         for _ in 0..50 {
             regs.general.pt.pc = code_addr;
-            assert_eq!(platform.run(&mut vcpu, &space, &mut regs), Ok(Exit::Syscall));
+            assert_eq!(
+                platform.run(&mut vcpu, &space, &mut regs),
+                Ok(Exit::Syscall)
+            );
         }
 
         // 1. Syscall round-trip WITH x7 workaround (production path).
@@ -704,7 +719,12 @@ mod arm64_ptrace_tests {
         for _ in 0..map_iters {
             let t0 = Instant::now();
             platform
-                .map(&space, GuestRange::new(data_addr, 4096), extent, Prot::READ.union(Prot::WRITE))
+                .map(
+                    &space,
+                    GuestRange::new(data_addr, 4096),
+                    extent,
+                    Prot::READ.union(Prot::WRITE),
+                )
                 .expect("map");
             map_ns.push(t0.elapsed().as_nanos() as u64);
 
@@ -745,7 +765,9 @@ mod arm64_ptrace_tests {
         let file_path = tmp.path().join("16m.bin");
         let file_size = 16 * 1024 * 1024;
         fs::write(&file_path, vec![0x5Au8; file_size]).expect("write 16 MiB");
-        let src_id = host.register_readonly_path(&file_path).expect("register 16M");
+        let src_id = host
+            .register_readonly_path(&file_path)
+            .expect("register 16M");
         let priv_reg = host
             .map_readonly_private(src_id, 0, file_size)
             .expect("map 16M private");

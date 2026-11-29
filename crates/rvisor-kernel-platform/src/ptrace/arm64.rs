@@ -33,9 +33,7 @@ use rvisor_kernel_abi::mm::{
 use rvisor_kernel_abi::signal::{
     SIGBUS, SIGCHLD, SIGKILL, SIGSEGV, SIGSTOP, SIGTRAP, SIGURG, SigInfo,
 };
-use rvisor_kernel_arch::arm64::{
-    ARM64_LAYOUT, FpState, SYSCALL_INSN_LEN, UserPtRegs, regset,
-};
+use rvisor_kernel_arch::arm64::{ARM64_LAYOUT, FpState, SYSCALL_INSN_LEN, UserPtRegs, regset};
 use rvisor_kernel_arch::{AddressSpaceLayout, ArchKind, Regs};
 use rvisor_kernel_core::{
     Access, DirtyFrames, Exit, GuestRange, MapSource, Platform, PlatformCaps, PlatformError, Prot,
@@ -709,7 +707,10 @@ impl CtrlHandle {
             cv_req: Condvar::new(),
             cv_resp: Condvar::new(),
         });
-        let init_pair = Arc::new((Mutex::new(None::<Result<i32, PlatformError>>), Condvar::new()));
+        let init_pair = Arc::new((
+            Mutex::new(None::<Result<i32, PlatformError>>),
+            Condvar::new(),
+        ));
 
         let chan_bg = Arc::clone(&chan);
         let init_bg = Arc::clone(&init_pair);
@@ -1520,7 +1521,9 @@ struct RunnerCheckout<'a> {
 
 impl RunnerCheckout<'_> {
     fn runner_mut(&mut self) -> &mut ExecRunner {
-        self.runner.as_mut().expect("runner present while checked out")
+        self.runner
+            .as_mut()
+            .expect("runner present while checked out")
     }
 }
 
@@ -1650,7 +1653,9 @@ impl Platform for PtracePlatform {
     fn kick(&self, vcpu: VcpuId) -> Result<(), PlatformError> {
         let state = {
             let map = self.vcpus.read().unwrap_or_else(|e| e.into_inner());
-            map.get(&vcpu).cloned().ok_or(PlatformError::InvalidArgument)?
+            map.get(&vcpu)
+                .cloned()
+                .ok_or(PlatformError::InvalidArgument)?
         };
         state.request_kick();
         Ok(())
