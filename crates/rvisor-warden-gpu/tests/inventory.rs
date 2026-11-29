@@ -8,7 +8,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use rvisor_protocol::{
-    GpuClass, GpuSlotClass, HostArch, HostProbe, JoinRequest, PROTOCOL_VERSION, WorkerMessage,
+    GpuClass, GpuSlotClass, HostArch, HostProbe, JoinRequest, MAX_FRAME_VERSION,
+    MAX_GPU_CLASS_STRING_LEN, MAX_GPU_SLOT_CLASSES, PROTOCOL_VERSION, WorkerMessage,
 };
 use rvisor_warden_gpu::inventory::{
     DeviceNode, GpuSlotDetail, NVIDIA_MAJOR, host_gpu_inventory, parse_char_majors,
@@ -267,47 +268,60 @@ fn join_round_trip(gpu_classes: Vec<GpuSlotClass>) {
             gpu_classes,
         },
     });
-    let frame = msg.encode_frame(1).unwrap();
+    let frame = msg.encode_frame_with_version(MAX_FRAME_VERSION, 1).unwrap();
     assert_eq!(WorkerMessage::decode_frame(&frame).unwrap().1, msg);
+}
+
+fn whole(host_minor: u32, memory_mib: u32) -> GpuSlotDetail {
+    GpuSlotDetail {
+        host_minor,
+        memory_mib,
+        ..Default::default()
+    }
+}
+
+fn pci_ids(fx: &Fixture, bus: &str, device: &str) {
+    fx.file(&format!("sys/bus/pci/devices/{bus}/vendor"), "0x10de\n")
+        .file(&format!("sys/bus/pci/devices/{bus}/device"), device);
+}
+
+fn refusal(fx: &Fixture, slots: &[GpuSlotDetail]) -> String {
+    let inv = host_gpu_inventory(&fx.0).unwrap();
+    inv.slot_classes(slots).unwrap_err().to_string()
 }
 
 #[test]
 fn slot_classes_group_whole_cards_and_mig_slices() {
     let fx = two_gpu_host();
     let nv = "proc/driver/nvidia";
-    // gpu0 (H100) carries GPU instance 1 and gpu1 (A100) has no PCI ids in sysfs yet: with no
-    // profile for the instance, nothing on this host can be classed.
+    pci_ids(&fx, "0000:3b:00.0", "0x20b5\n");
+    pci_ids(&fx, "0000:5e:00.0", "0x20b5\n");
+    fx.file(
+        &format!("{nv}/gpus/0000:5e:00.0/information"),
+        &information("NVIDIA A100 80GB PCIe", UUID0, "0000:5e:00.0", 2, "No"),
+    )
+    .file(&format!("{nv}/capabilities/gpu0/mig/gi2/access"), &cap(21))
+    .file(&format!("{nv}/capabilities/gpu0/mig/gi5/access"), &cap(48));
     let inv = host_gpu_inventory(&fx.0).unwrap();
-    assert_eq!(inv.nvidia.as_ref().unwrap().gpus[0].mig_gi_ids(), [1]);
-    assert!(inv.slot_classes(&[]).is_empty());
+    assert_eq!(inv.nvidia.as_ref().unwrap().gpus[0].mig_gi_ids(), [1, 2, 5]);
 
-    fx.file("sys/bus/pci/devices/0000:3b:00.0/vendor", "0x10de\n")
-        .file("sys/bus/pci/devices/0000:3b:00.0/device", "0x20b5\n")
-        .file(
-            &format!("{nv}/gpus/0000:5e:00.0/information"),
-            &information("NVIDIA A100 80GB PCIe", UUID0, "0000:5e:00.0", 2, "No"),
-        )
-        .file("sys/bus/pci/devices/0000:5e:00.0/vendor", "0x10de\n")
-        .file("sys/bus/pci/devices/0000:5e:00.0/device", "0x20b5\n")
-        .file(&format!("{nv}/capabilities/gpu0/mig/gi2/access"), &cap(21))
-        .file(&format!("{nv}/capabilities/gpu0/mig/gi5/access"), &cap(48));
-    let inv = host_gpu_inventory(&fx.0).unwrap();
-    let details = [
-        gi_detail(0, 1, "1g.10gb", 10_240),
-        gi_detail(0, 2, "1g.10gb", 10_240),
+    // No slot is inferred: procfs shows a MIG-mode card with no GPU instance exactly as it
+    // shows gpu1 and gpu2 here, so a card is a slot only when the caller names it.
+    assert!(inv.slot_classes(&[]).unwrap().is_empty());
+    assert_eq!(inv.slot_classes(&[whole(2, 81_920)]).unwrap().len(), 1);
+
+    let named = [
         gi_detail(0, 5, "3g.40gb", 40_960),
-        gi_detail(0, 9, "7g.80gb", 81_920),
-        GpuSlotDetail {
-            host_minor: 2,
-            memory_mib: 81_920,
-            ..Default::default()
-        },
+        whole(2, 81_920),
+        gi_detail(0, 1, "1g.10gb", 10_240),
+        whole(1, 81_920),
+        gi_detail(0, 2, "1g.10gb", 10_240),
     ];
-    let classes = inv.slot_classes(&details);
-    let a100 = |memory_mib| GpuClass {
+    let classes = inv.slot_classes(&named).unwrap();
+    let a100 = GpuClass {
         pci_vendor_id: 0x10de,
         pci_device_id: 0x20b5,
-        memory_mib,
+        memory_mib: 81_920,
         model: "NVIDIA A100 80GB PCIe".into(),
         driver_version: "580.105.08".into(),
         mig_profile: String::new(),
@@ -324,8 +338,7 @@ fn slot_classes_group_whole_cards_and_mig_slices() {
     assert_eq!(
         classes,
         [
-            slots(a100(0), 1),
-            slots(a100(81_920), 1),
+            slots(a100, 2),
             slots(h100("1g.10gb", 10_240), 2),
             slots(h100("3g.40gb", 40_960), 1),
         ]
@@ -337,41 +350,79 @@ fn slot_classes_group_whole_cards_and_mig_slices() {
         assert!(!wire.contains(private), "{private} in {wire}");
     }
     join_round_trip(classes);
-
-    // Without the details the sliced card offers nothing and the whole cards share a class.
-    assert_eq!(inv.slot_classes(&[]), [slots(a100(0), 2)]);
 }
 
 #[test]
-fn slot_classes_skip_excluded_cards_and_other_hosts() {
+fn slot_classes_refuse_a_slot_the_host_cannot_back() {
+    // gpu0 (H100) has GPU instance 1; gpu1 (A100) has no PCI ids in sysfs.
     let fx = two_gpu_host();
-    fx.file("sys/bus/pci/devices/0000:3b:00.0/vendor", "0x10de\n")
-        .file("sys/bus/pci/devices/0000:3b:00.0/device", "0x20b5\n");
+    let slice = gi_detail(0, 1, "1g.10gb", 10_240);
+    for (slots, why) in [
+        (vec![whole(0, 81_920)], "card has MIG GPU instances"),
+        (
+            vec![gi_detail(0, 9, "1g.10gb", 10_240)],
+            "no such GPU instance",
+        ),
+        (vec![gi_detail(0, 1, "", 10_240)], "no MIG profile"),
+        (vec![whole(1, 81_920)], "PCI ids unknown"),
+        (vec![whole(7, 81_920)], "no such GPU"),
+        (vec![slice.clone(), slice.clone()], "named twice"),
+        (
+            vec![gi_detail(
+                0,
+                1,
+                &"p".repeat(MAX_GPU_CLASS_STRING_LEN + 1),
+                1,
+            )],
+            "string over",
+        ),
+    ] {
+        let got = refusal(&fx, &slots);
+        assert!(got.contains(why), "{got}");
+    }
+
+    pci_ids(&fx, "0000:3b:00.0", "0x20b5\n");
+    let mut profiled = whole(1, 81_920);
+    profiled.mig_profile = "1g.10gb".into();
+    assert!(refusal(&fx, &[profiled]).contains("profile on a whole card"));
     let inv = host_gpu_inventory(&fx.0).unwrap();
-    assert_eq!(inv.slot_classes(&[]).len(), 1);
+    assert_eq!(
+        inv.slot_classes(&[whole(1, 81_920), slice]).unwrap().len(),
+        2
+    );
     fx.file(
         "proc/driver/nvidia/gpus/0000:3b:00.0/information",
         &information("NVIDIA A100 80GB PCIe", UUID1, "0000:3b:00.0", 1, "Yes"),
     );
-    assert!(
-        host_gpu_inventory(&fx.0)
-            .unwrap()
-            .slot_classes(&[])
-            .is_empty()
-    );
+    assert!(refusal(&fx, &[whole(1, 81_920)]).contains("GPU is excluded"));
 
     let dxg_only = Fixture::new();
     dxg_only.file("proc/misc", "258 dxg\n");
+    assert!(refusal(&dxg_only, &[whole(0, 1)]).contains("no NVIDIA driver"));
     let inv = host_gpu_inventory(&dxg_only.0).unwrap();
     assert!(inv.dxg.is_some());
-    assert!(inv.slot_classes(&[]).is_empty());
+    assert!(inv.slot_classes(&[]).unwrap().is_empty());
+}
 
-    // Whatever the live host has must be something a join can carry.
-    join_round_trip(
-        host_gpu_inventory(Path::new("/"))
-            .unwrap()
-            .slot_classes(&[]),
-    );
+#[test]
+fn slot_classes_refuse_more_classes_than_a_join_carries() {
+    let fx = two_gpu_host();
+    let slices: Vec<_> = (0..=MAX_GPU_SLOT_CLASSES as u32)
+        .map(|i| {
+            let gi = 100 + i;
+            fx.file(
+                &format!("proc/driver/nvidia/capabilities/gpu0/mig/gi{gi}/access"),
+                &cap(1000 + i),
+            );
+            gi_detail(0, gi, &format!("profile-{i}"), 1)
+        })
+        .collect();
+    let inv = host_gpu_inventory(&fx.0).unwrap();
+    let most = inv.slot_classes(&slices[..MAX_GPU_SLOT_CLASSES]).unwrap();
+    assert_eq!(most.len(), MAX_GPU_SLOT_CLASSES);
+    join_round_trip(most);
+    let got = inv.slot_classes(&slices).unwrap_err().to_string();
+    assert!(got.contains("65 GPU slot classes"), "{got}");
 }
 
 #[test]

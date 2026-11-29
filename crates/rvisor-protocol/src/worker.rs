@@ -7,7 +7,7 @@ use crate::ids::{
 };
 use crate::records::ExitRecord;
 use crate::{
-    FRAME_MAGIC, MAX_FRAME_PAYLOAD_LEN, PROTOCOL_VERSION, WireError, is_supported_version,
+    FRAME_MAGIC, MAX_FRAME_PAYLOAD_LEN, PROTOCOL_VERSION, WireError, is_supported_frame_version,
 };
 
 /// Fixed 20-byte frame header preceding every binary protocol message.
@@ -44,7 +44,7 @@ impl FrameHeader {
             return Err(WireError::InvalidMagic(magic));
         }
         let version = u16::from_le_bytes(bytes[4..6].try_into().unwrap());
-        if !is_supported_version(version) {
+        if !is_supported_frame_version(version) {
             return Err(WireError::UnsupportedVersion(version));
         }
         let payload_len = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
@@ -78,6 +78,10 @@ pub const MAX_GPU_SLOT_CLASSES: usize = 64;
 pub const MAX_GPU_CLASS_STRING_LEN: usize = 128;
 
 /// What a GPU placement or a GPU restore has to match exactly. Nothing in it identifies a host.
+///
+/// Wire rule: classes compare by `pci_vendor_id`, then `pci_device_id`, `memory_mib`, `model`,
+/// `driver_version`, `mig_profile`, strings by their bytes. `Ord` is derived, so the fields
+/// must stay declared in that order.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Hash, Ord, PartialOrd)]
 pub struct GpuClass {
     pub pci_vendor_id: u16,
@@ -119,8 +123,8 @@ pub struct HostProbe {
     pub user_va_bits: u8,
     pub warden_build_digest: Digest,
     /// Assignable GPU slots by class: strictly ascending by [`GpuClass`], no zero `count`, at
-    /// most [`MAX_GPU_SLOT_CLASSES`]. Carried only by a `JoinRequest` framed at protocol v3 or
-    /// later; an older frame drops it and its reader sees `gpu_count` alone.
+    /// most [`MAX_GPU_SLOT_CLASSES`]. Carried, and checked, only by a `JoinRequest` framed at
+    /// v3; a v1 or v2 frame drops it unread and its reader sees `gpu_count` alone.
     pub gpu_classes: Vec<GpuSlotClass>,
 }
 
@@ -575,13 +579,12 @@ impl WorkerMessage {
         version: u16,
         correlation_id: u64,
     ) -> Result<Vec<u8>, WireError> {
-        if !is_supported_version(version) {
+        if !is_supported_frame_version(version) {
             return Err(WireError::UnsupportedVersion(version));
         }
         let mut payload = Vec::new();
         let msg_type = match self {
             Self::JoinRequest(m) => {
-                validate_gpu_classes(&m.probe.gpu_classes)?;
                 put_u16(&mut payload, m.min_protocol_version);
                 put_u16(&mut payload, m.max_protocol_version);
                 put_str(&mut payload, &m.identity)?;
@@ -600,6 +603,7 @@ impl WorkerMessage {
                 payload.push(m.probe.user_va_bits);
                 payload.extend_from_slice(&m.probe.warden_build_digest);
                 if version >= 3 {
+                    validate_gpu_classes(&m.probe.gpu_classes)?;
                     put_u16(&mut payload, m.probe.gpu_classes.len() as u16);
                     for slot in &m.probe.gpu_classes {
                         put_u16(&mut payload, slot.count);
@@ -855,7 +859,7 @@ impl WorkerMessage {
 
     /// Decode a message body given a parsed [`FrameHeader`]'s wire `version` and `msg_type`.
     pub fn decode_payload(version: u16, msg_type: u16, payload: &[u8]) -> Result<Self, WireError> {
-        if !is_supported_version(version) {
+        if !is_supported_frame_version(version) {
             return Err(WireError::UnsupportedVersion(version));
         }
         let mut cur = Cursor::new(payload);

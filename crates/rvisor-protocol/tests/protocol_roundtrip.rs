@@ -430,8 +430,8 @@ fn versioning_negotiation_frame_cap_and_blob_tag_validation() {
         Err(WireError::UnsupportedVersion(PROTOCOL_VERSION + 1))
     );
     assert_eq!(
-        WorkerMessage::decode_payload(PROTOCOL_VERSION + 1, 1, &[]),
-        Err(WireError::UnsupportedVersion(PROTOCOL_VERSION + 1))
+        WorkerMessage::decode_payload(rvisor_protocol::MAX_FRAME_VERSION + 1, 1, &[]),
+        Err(WireError::UnsupportedVersion(4))
     );
     assert_eq!(
         WardenControlMessage::decode_payload(PROTOCOL_VERSION + 1, 102, &[]),
@@ -469,9 +469,8 @@ fn protocol_v2_messages_round_trip_and_v1_rejects_v2_only_messages() {
         SnapshotRequest, SnapshotResponse, SnapshotStatus, TelemetryBatch,
     };
 
-    assert_eq!(PROTOCOL_VERSION, 3);
+    assert_eq!(PROTOCOL_VERSION, 2);
     assert_eq!(MIN_SUPPORTED_PROTOCOL_VERSION, 1);
-    assert_eq!(negotiate_protocol_version(1, 3), Some(3));
     assert_eq!(negotiate_protocol_version(1, 1), Some(1));
     assert_eq!(negotiate_protocol_version(1, 2), Some(2));
     assert_eq!(negotiate_protocol_version(2, 2), Some(2));

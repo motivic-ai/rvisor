@@ -1,9 +1,9 @@
 #![forbid(unsafe_code)]
 
-//! `HostProbe::gpu_classes` on `JoinRequest`: carried from protocol v3, dropped for older peers.
+//! `HostProbe::gpu_classes` on `JoinRequest`: carried by a v3 frame, dropped by an older one.
 
 use rvisor_protocol::{
-    FrameHeader, GpuClass, GpuSlotClass, HostArch, HostProbe, JoinRequest,
+    FrameHeader, GpuClass, GpuSlotClass, HostArch, HostProbe, JoinRequest, MAX_FRAME_VERSION,
     MAX_GPU_CLASS_STRING_LEN, MAX_GPU_SLOT_CLASSES, MIN_SUPPORTED_PROTOCOL_VERSION,
     PROTOCOL_VERSION, WireError, WorkerMessage,
 };
@@ -98,12 +98,57 @@ fn raw_class(count: u16, model: &[u8], driver_version: &[u8], mig_profile: &[u8]
 
 #[test]
 fn v3_join_round_trips_gpu_classes() {
+    assert_eq!(MAX_FRAME_VERSION, 3);
     for classes in [Vec::new(), mixed_host()] {
         let msg = join(classes);
-        let frame = msg.encode_frame(9).unwrap();
+        let frame = msg.encode_frame_with_version(3, 9).unwrap();
         let (hdr, decoded) = WorkerMessage::decode_frame(&frame).unwrap();
         assert_eq!(hdr.version, 3);
         assert_eq!(decoded, msg);
+    }
+    assert_eq!(
+        join(Vec::new()).encode_frame_with_version(4, 9),
+        Err(WireError::UnsupportedVersion(4))
+    );
+}
+
+/// One step per field, each with every later field moving the other way.
+#[test]
+fn wire_order_is_vendor_device_memory_model_driver_profile() {
+    let class = |vendor, device, memory_mib, model: &str, driver: &str, profile: &str| GpuClass {
+        pci_vendor_id: vendor,
+        pci_device_id: device,
+        memory_mib,
+        model: model.into(),
+        driver_version: driver.into(),
+        mig_profile: profile.into(),
+    };
+    let ascending = [
+        class(1, 9, 9, "z", "z", "z"),
+        class(2, 1, 9, "z", "z", "z"),
+        class(2, 2, 1, "z", "z", "z"),
+        class(2, 2, 2, "a", "z", "z"),
+        class(2, 2, 2, "b", "a", "z"),
+        class(2, 2, 2, "b", "b", "a"),
+        class(2, 2, 2, "b", "b", "b"),
+        // Strings order by their bytes: a prefix first, length does not decide.
+        class(2, 2, 2, "b", "b", "ba"),
+        class(2, 2, 2, "b", "b", "c"),
+        class(2, 2, 2, "b", "b", "é"),
+    ];
+    for pair in ascending.windows(2) {
+        assert!(pair[0] < pair[1], "{pair:?}");
+        let up = vec![slots(pair[0].clone(), 1), slots(pair[1].clone(), 1)];
+        let down = vec![slots(pair[1].clone(), 1), slots(pair[0].clone(), 1)];
+        let bytes = payload(&join(up.clone()), 3);
+        assert_eq!(probe(decode(3, &bytes).unwrap()).gpu_classes, up);
+        assert_eq!(join(down).encode_frame_with_version(3, 1), Err(BAD));
+
+        // The same two classes on the wire in descending order.
+        let v2_len = payload(&join(Vec::new()), 2).len();
+        let first = payload(&join(vec![up[0].clone()]), 3)[v2_len + 2..].to_vec();
+        let second = payload(&join(vec![up[1].clone()]), 3)[v2_len + 2..].to_vec();
+        assert_eq!(decode(3, &raw_join(2, &[second, first].concat())), Err(BAD));
     }
 }
 
@@ -177,7 +222,7 @@ fn limits_are_inclusive() {
 }
 
 #[test]
-fn encode_refuses_a_malformed_class_list_at_every_version() {
+fn encode_refuses_a_malformed_class_list_only_where_it_is_carried() {
     let a100 = class("NVIDIA A100 80GB PCIe", 0x20b5, "", 81_920);
     let h100 = class("NVIDIA H100 80GB HBM3", 0x2330, "", 81_920);
     let long = "m".repeat(MAX_GPU_CLASS_STRING_LEN + 1);
@@ -195,9 +240,11 @@ fn encode_refuses_a_malformed_class_list_at_every_version() {
             .collect(),
     ];
     for classes in malformed {
+        let msg = join(classes);
+        assert_eq!(msg.encode_frame_with_version(3, 1), Err(BAD), "{msg:?}");
+        // A frame that drops the list is the frame of a host that reported none.
         for version in MIN_SUPPORTED_PROTOCOL_VERSION..=PROTOCOL_VERSION {
-            let got = join(classes.clone()).encode_frame_with_version(version, 1);
-            assert_eq!(got, Err(BAD), "v{version} {classes:?}");
+            assert_eq!(payload(&msg, version), payload(&join(Vec::new()), version));
         }
     }
 }

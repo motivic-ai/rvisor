@@ -37,12 +37,19 @@ pub use worker::{GpuClass, GpuSlotClass, MAX_GPU_CLASS_STRING_LEN, MAX_GPU_SLOT_
 /// `Snapshot*`, and `WardenControlMessage::RenewLease*`) while keeping all v1
 /// frame layouts identical and negotiating `[MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION]`.
 ///
-/// Version 3 appends `HostProbe::gpu_classes` to a `JoinRequest` framed at v3; every other
-/// layout, and a `JoinRequest` framed at v1 or v2, is unchanged.
-pub const PROTOCOL_VERSION: u16 = 3;
+/// This is the version a frame is built at by default, the highest a join offers and the
+/// highest a session negotiates. [`MAX_FRAME_VERSION`] is what a decoder accepts.
+pub const PROTOCOL_VERSION: u16 = 2;
 
-/// Oldest wire protocol version accepted by this build (`N - 1` and, for now, `N - 2`).
+/// Oldest wire protocol version accepted by this build (supports `N` and `N - 1`).
 pub const MIN_SUPPORTED_PROTOCOL_VERSION: u16 = 1;
+
+/// Newest frame version this build decodes, and encodes when a caller names it.
+///
+/// A v3 frame has the v2 layout, except that a `JoinRequest` ends with
+/// `HostProbe::gpu_classes`. Nothing is framed at v3 by default and no session negotiates it:
+/// a build limited to [`PROTOCOL_VERSION`] refuses a v3 frame header.
+pub const MAX_FRAME_VERSION: u16 = 3;
 
 /// Current fixed-layout persisted log record version.
 pub const RECORD_VERSION: u16 = 1;
@@ -64,6 +71,12 @@ pub const FRAME_MAGIC: [u8; 4] = *b"RVSP";
 /// `[MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION]`.
 pub const fn is_supported_version(version: u16) -> bool {
     version >= MIN_SUPPORTED_PROTOCOL_VERSION && version <= PROTOCOL_VERSION
+}
+
+/// Returns `true` if a frame of `version` can be decoded, or encoded on request:
+/// `[MIN_SUPPORTED_PROTOCOL_VERSION, MAX_FRAME_VERSION]`.
+pub const fn is_supported_frame_version(version: u16) -> bool {
+    version >= MIN_SUPPORTED_PROTOCOL_VERSION && version <= MAX_FRAME_VERSION
 }
 
 /// Returns `true` if `version` is within the supported persisted log record
