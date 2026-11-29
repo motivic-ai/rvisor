@@ -18,8 +18,8 @@ use rvisor_kernel_frames::ExtentPool;
 use rvisor_kernel_mm::{MmConfig, MmManager};
 use rvisor_kernel_platform::{BackingRegistry, ConsoleSink};
 use rvisor_kernel_sys::{
-    ElfLoadSpec, GuestMm, Kernel, KernelConfig, NewTask, RunLoopError, RunLoopStats, TaskControl,
-    TaskExit, TaskSpawner, load_static_elf64, run_guest_task,
+    ElfLoadSpec, Executable, GuestMm, Kernel, KernelConfig, NewTask, RunLoopError, RunLoopStats,
+    SyscallTrace, TaskControl, TaskExit, TaskSpawner, load_static_elf64, run_guest_task,
 };
 use rvisor_kernel_table::{DeferredList, Handle, PrivateOwner, QuiescenceDomain, RegisteredThread};
 use rvisor_kernel_task::{
@@ -565,13 +565,26 @@ impl RunningSandbox {
             }
         }
 
-        let loaded = match load_static_elf64(
-            mm.as_ref(),
-            &setup_thread,
-            as_handle,
-            &boot.elf_bytes,
-            &elf_spec,
-        ) {
+        let loaded = if boot.elf_bytes.is_empty() {
+            Executable::open(fs.vfs(), &setup_thread, fs.fs_ctx(), &boot.execfn)
+                .and_then(|exe| exe.load(mm.as_ref(), as_handle, &elf_spec))
+                .map_err(|errno| {
+                    WardenError::ImageResolve(format!(
+                        "cannot load `{}` from the sandbox root: {errno:?}",
+                        String::from_utf8_lossy(&boot.execfn)
+                    ))
+                })
+        } else {
+            load_static_elf64(
+                mm.as_ref(),
+                &setup_thread,
+                as_handle,
+                &boot.elf_bytes,
+                &elf_spec,
+            )
+            .map_err(WardenError::Elf)
+        };
+        let loaded = match loaded {
             Ok(loaded) => loaded,
             Err(err) => {
                 teardown_task_and_mm(
@@ -586,7 +599,7 @@ impl RunningSandbox {
                     &setup_thread,
                 );
                 drop(mm);
-                return Err(WardenError::Elf(err));
+                return Err(err);
             }
         };
 
@@ -855,6 +868,9 @@ impl RunningSandbox {
             net: None,
             spawner: Arc::clone(&spawner) as Arc<dyn TaskSpawner>,
         });
+        if let Some(trace) = syscall_trace_from_env() {
+            kernel.set_syscall_trace(trace);
+        }
         let vcpus = Arc::clone(kernel.vcpus());
         let exited = Arc::new(AtomicBool::new(false));
         let teardown_gate = Arc::new(RwLock::new(true));
@@ -1386,4 +1402,36 @@ impl<P: Platform> Drop for VcpuCleanupGuard<P> {
     fn drop(&mut self) {
         let _ = self.platform.destroy_vcpu(self.vcpu);
     }
+}
+
+/// `RVISOR_TRACE_SYSCALLS=all|fail|enosys`: one stderr line per guest syscall, per
+/// failed syscall, or per syscall that returned `ENOSYS` (a debugging aid).
+fn syscall_trace_from_env() -> Option<SyscallTrace> {
+    use rvisor_kernel_abi::errno::Errno;
+    use rvisor_kernel_sys::{SyscallArgs, SyscallOutcome, lookup_syscall};
+
+    let mode = std::env::var("RVISOR_TRACE_SYSCALLS").ok()?;
+    let (all, fail) = match mode.as_str() {
+        "all" => (true, true),
+        "fail" => (false, true),
+        "enosys" => (false, false),
+        _ => return None,
+    };
+    Some(Arc::new(
+        move |tid: u32, nr: u64, args: &SyscallArgs, outcome: SyscallOutcome| {
+            let wanted = match outcome {
+                SyscallOutcome::Error(Errno::ENOSYS) => true,
+                SyscallOutcome::Error(_) => fail,
+                _ => all,
+            };
+            if wanted {
+                let name = lookup_syscall(nr as usize).map_or("?", |e| e.name);
+                let shown = match outcome {
+                    SyscallOutcome::Return(v) => format!("{v:#x}"),
+                    other => format!("{other:?}"),
+                };
+                eprintln!("[{tid}] {name}#{nr}{:x?} = {shown}", args.args);
+            }
+        },
+    ))
 }

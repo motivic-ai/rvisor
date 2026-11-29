@@ -8,9 +8,10 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use rvisor_kernel_abi::errno::Errno;
+use rvisor_kernel_arch::arm64::Regs as Arm64Regs;
 use rvisor_kernel_abi::signal::{SIGKILL, SigInfo, SigSet};
 use rvisor_kernel_core::kind::{AddressSpace, FileContent, FsContext, Task, ThreadGroup};
 use rvisor_kernel_core::{Platform, VcpuId};
@@ -22,11 +23,11 @@ use rvisor_kernel_task::{
     TaskTables, ThreadCloneOptions, WaitKind, WaitResult,
 };
 
-use crate::elf::{ElfImage, ElfLoadSpec, InterpResolver, load_elf64};
+use crate::elf::{ElfImage, ElfLoadSpec, ElfMm, InterpResolver, LoadedElf, load_elf64};
 use crate::runloop::{RunLoopServices, sync_fp_from_platform};
 use crate::{
-    GuestMm, NoopHooks, RunLoopError, RunLoopStats, SyscallCtx, SyscallOutcome, TaskExit,
-    run_task_loop_with_services,
+    GuestMm, RunLoopError, RunLoopHooks, RunLoopStats, SyscallArgs, SyscallCtx, SyscallOutcome,
+    TaskExit, run_task_loop_with_services,
 };
 
 pub const CSIGNAL: u64 = 0x0000_00ff;
@@ -175,6 +176,28 @@ pub struct Kernel {
     exec_count: AtomicUsize,
     init_exit: Mutex<Option<TaskExit>>,
     stats: Mutex<RunLoopStats>,
+    syscall_trace: OnceLock<SyscallTrace>,
+}
+
+/// Debugging observer of every completed guest syscall: `(tid, nr, args, outcome)`.
+pub type SyscallTrace = Arc<dyn Fn(u32, u64, &SyscallArgs, SyscallOutcome) + Send + Sync>;
+
+struct TraceHooks<'a> {
+    trace: Option<&'a SyscallTrace>,
+    tid: u32,
+    args: SyscallArgs,
+}
+
+impl RunLoopHooks for TraceHooks<'_> {
+    fn on_syscall_enter(&mut self, _nr: u64, args: &SyscallArgs, _regs: &Arm64Regs, _bypass: bool) {
+        self.args = *args;
+    }
+
+    fn on_syscall_exit(&mut self, nr: u64, outcome: SyscallOutcome) {
+        if let Some(trace) = self.trace {
+            trace(self.tid, nr, &self.args, outcome);
+        }
+    }
 }
 
 impl Kernel {
@@ -193,7 +216,13 @@ impl Kernel {
             exec_count: AtomicUsize::new(0),
             init_exit: Mutex::new(None),
             stats: Mutex::new(RunLoopStats::default()),
+            syscall_trace: OnceLock::new(),
         })
+    }
+
+    /// Install a debugging observer of every completed syscall (first call wins).
+    pub fn set_syscall_trace(&self, trace: SyscallTrace) {
+        let _ = self.syscall_trace.set(trace);
     }
 
     pub fn platform(&self) -> &Arc<dyn Platform> {
@@ -552,7 +581,11 @@ pub fn run_guest_task(
         thread_group,
         address_space,
         thread,
-        &mut NoopHooks,
+        &mut TraceHooks {
+            trace: kernel.syscall_trace.get(),
+            tid: kernel.tasks.task_meta(thread, handle).map_or(0, |m| m.tid),
+            args: SyscallArgs::default(),
+        },
         services,
     );
     kernel.vcpus.remove(handle);
@@ -970,7 +1003,60 @@ impl InterpResolver for VfsInterp<'_> {
     }
 }
 
-/// `execve(path, argv, envp)` for static executables.
+/// An executable opened through a task's VFS view, ready to load.
+pub struct Executable<'a> {
+    vfs: &'a Vfs,
+    thread: &'a RegisteredThread,
+    fs_ctx: Handle<FsContext>,
+    file: Option<ExecFile>,
+}
+
+impl<'a> Executable<'a> {
+    pub fn open(
+        vfs: &'a Vfs,
+        thread: &'a RegisteredThread,
+        fs_ctx: Handle<FsContext>,
+        path: &[u8],
+    ) -> Result<Self, Errno> {
+        Ok(Self {
+            vfs,
+            thread,
+            fs_ctx,
+            file: Some(ExecFile::open(vfs, thread, fs_ctx, path)?),
+        })
+    }
+
+    /// Load it and its `PT_INTERP` into the empty address space `new_as`.
+    pub fn load(
+        self,
+        elf_mm: &dyn ElfMm,
+        new_as: Handle<AddressSpace>,
+        spec: &ElfLoadSpec<'_>,
+    ) -> Result<LoadedElf, Errno> {
+        let mut interp = VfsInterp {
+            vfs: self.vfs,
+            thread: self.thread,
+            fs_ctx: self.fs_ctx,
+            file: None,
+        };
+        let image = self.file.as_ref().map(ExecFile::image).ok_or(Errno::ENOEXEC)?;
+        let res = load_elf64(elf_mm, self.thread, new_as, image, &mut interp, spec);
+        if let Some(f) = interp.file.take() {
+            f.close(self.vfs, self.thread);
+        }
+        res.map_err(|e| e.errno())
+    }
+}
+
+impl Drop for Executable<'_> {
+    fn drop(&mut self) {
+        if let Some(f) = self.file.take() {
+            f.close(self.vfs, self.thread);
+        }
+    }
+}
+
+/// `execve(path, argv, envp)`.
 pub fn do_execve(
     ctx: &mut SyscallCtx<'_>,
     path_ptr: u64,
@@ -1005,18 +1091,12 @@ fn execve_inner(
         (Some(v), Some(f)) => (v, f),
         _ => return Err(Errno::ENOENT),
     };
-    let exe = ExecFile::open(vfs, ctx.thread, fs_ctx, &path)?;
-    let Some(elf_mm) = ctx.mm.elf_mm() else {
-        exe.close(vfs, ctx.thread);
-        return Err(Errno::ENOSYS);
-    };
-    let new_as = match ctx.mm.create_address_space(ctx.thread) {
-        Ok(a) => a,
-        Err(e) => {
-            exe.close(vfs, ctx.thread);
-            return Err(e.to_errno());
-        }
-    };
+    let exe = Executable::open(vfs, ctx.thread, fs_ctx, &path)?;
+    let elf_mm = ctx.mm.elf_mm().ok_or(Errno::ENOSYS)?;
+    let new_as = ctx
+        .mm
+        .create_address_space(ctx.thread)
+        .map_err(|e| e.to_errno())?;
     let argv_refs: Vec<&[u8]> = argv.iter().map(Vec::as_slice).collect();
     let envp_refs: Vec<&[u8]> = envp.iter().map(Vec::as_slice).collect();
     let mut spec = ElfLoadSpec::new(&argv_refs, &envp_refs);
@@ -1024,22 +1104,11 @@ fn execve_inner(
     if let Some(h) = rvisor_kernel_core::try_host() {
         let _ = h.fill_random(&mut spec.random);
     }
-    let mut interp = VfsInterp {
-        vfs,
-        thread: ctx.thread,
-        fs_ctx,
-        file: None,
-    };
-    let res = load_elf64(elf_mm, ctx.thread, new_as, exe.image(), &mut interp, &spec);
-    if let Some(f) = interp.file.take() {
-        f.close(vfs, ctx.thread);
-    }
-    exe.close(vfs, ctx.thread);
-    let loaded = match res {
+    let loaded = match exe.load(elf_mm, new_as, &spec) {
         Ok(l) => l,
         Err(e) => {
             let _ = ctx.mm.put_address_space(ctx.thread, new_as);
-            return Err(e.errno());
+            return Err(e);
         }
     };
 

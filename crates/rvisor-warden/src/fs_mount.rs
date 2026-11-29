@@ -372,27 +372,9 @@ impl SandboxFs {
         res
     }
 
-    fn read_file(&self, thread: &RegisteredThread, path: &[u8]) -> Result<Vec<u8>, Errno> {
-        let fds = FdTable::new(4);
-        let fd = self
-            .vfs
-            .open(thread, self.fs_ctx, &fds, path, OpenFlags::RDONLY, 0)?;
-        let mut out = Vec::new();
-        let mut chunk = vec![0u8; 256 * 1024];
-        let res = loop {
-            match self.vfs.read(thread, &fds, fd, &mut chunk) {
-                Ok(0) => break Ok(()),
-                Ok(n) => out.extend_from_slice(&chunk[..n]),
-                Err(e) => break Err(e),
-            }
-        };
-        let _ = self.vfs.close(thread, &fds, fd);
-        res.map(|()| out)
-    }
-
     /// Reconcile the boot image with the root: an empty `boot.elf_bytes` means
-    /// "load `execfn` from the root"; otherwise the ELF is copied into the root at
-    /// `execfn` (best effort, so `/proc/self/exe`-style re-reads find it).
+    /// "the launcher loads `execfn` from the root"; otherwise the ELF is copied into
+    /// the root at `execfn` (best effort, so `/proc/self/exe`-style re-reads find it).
     pub fn prepare_boot(
         &self,
         thread: &RegisteredThread,
@@ -400,18 +382,7 @@ impl SandboxFs {
     ) -> Result<(), WardenError> {
         let path = absolute(&boot.execfn);
         if boot.elf_bytes.is_empty() {
-            boot.elf_bytes = self.read_file(thread, &path).map_err(|errno| {
-                WardenError::ImageResolve(format!(
-                    "cannot load `{}` from the sandbox root: {errno:?}",
-                    show(&path)
-                ))
-            })?;
-            if boot.elf_bytes.is_empty() {
-                return Err(WardenError::ImageResolve(format!(
-                    "`{}` in the sandbox root is empty",
-                    show(&path)
-                )));
-            }
+            boot.execfn = path;
             return Ok(());
         }
         if let Some(slash) = path.iter().rposition(|&b| b == b'/')
