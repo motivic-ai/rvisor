@@ -266,3 +266,132 @@ At `eee98554` the second exit-arm trial stopped: the scripted worker's connectio
 **Decided:** renewals are answered on the read thread and every other frame goes to a session thread (`0fc01860`). With exits in the burst, a renewal waited a median of 3.7 s behind the exit appends when handled in line, and 114–267 µs with the split; the gap is far wider than the spread. Without exits, the medians are equal (120–134 µs) and the tails overlap (p99 3–220 ms inline, 3–29 ms split), which decides nothing about that arm on its own. The default lease is 30 s with a 5 s margin and the worker renews halfway through its 25 s window, so a renewal several seconds late still fits by default, but not on a short lease or behind a few thousand exits.
 
 **Not measured:** a real worker (this bench scripts one), more than one worker session, a remote log (`--log`), bare-metal Linux, arm64. The bench does not isolate `WorkerOutbound::enqueue_urgent` (the reply goes ahead of queued spawn batches): it is kept because it costs one branch, not because a number showed it.
+
+---
+
+## Batch backlog: placement throughput with 100,000 waiting `JobTier::Batch` jobs
+
+```sh
+cargo bench -p rvisor-infra-scheduler --bench batch_backlog
+```
+
+Source: [`benches/batch_backlog.rs`](benches/batch_backlog.rs). It runs a real `SchedulerServer` (embedded in-memory log, its log poller and placement loop, the built-in `spread` Wasm plugin) with 64 loopback mock workers of 1,000,000 CPU millis and 1,000,000 MiB each. Every arm starts a fresh scheduler, pre-fills the fleet to 60% with one on-demand job per worker, then times 20,000 on-demand creates (1 milli, 1 MiB each) from the first append to the last `SpawnItem` received by the workers. The arms differ only in what is in the scheduler and log before the timed creates:
+
+- **no backlog**: nothing else.
+- **100k batch waiting**: 100,000 batch creates with a start deadline an hour away, ingested and deferred (the 60% fill leaves no room above the 50% batch headroom, which the arm asserts: no batch job starts, and the backlog is still 100,000 at the end).
+- **100k placed**: 100,000 on-demand creates placed (the same number of live jobs in the log and the scheduler's job table, with no batch job). This is the control.
+- **batch fill**: no pre-fill; 100,000 batch creates on the idle fleet, timed until all are spawned by the fill pass.
+
+- **Commit:** `9619f09` (branch `control-batch-tier`)
+- **Toolchain:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `bench` profile (optimised)
+- **Machine:** x86-64, AMD Ryzen 9 9950X3D 16C/32T, 78 GiB, Ubuntu 24.04 under WSL2, Linux 6.18, shared with other agents: load average 51–108 during the two invocations
+- **Runs:** two back-to-back invocations of the command, 3 trials each
+
+| arm (placements/s) | invocation 1 | invocation 2 | all 6 trials |
+|---|---:|---:|---:|
+| on-demand, no backlog | 48,065–236,195 | 87,892–251,844 | 48,065–251,844 |
+| on-demand, 100k batch waiting | 55,837–79,630 | 73,173–85,334 | 55,837–85,334 |
+| on-demand, 100k placed (control) | 39,795–96,618 | 82,343–107,259 | 39,795–107,259 |
+| batch fill, idle fleet | 72,273–126,134 | 108,387–161,516 | 72,273–161,516 |
+
+Raw output:
+
+```text
+=== rvisor-infra-scheduler batch backlog benchmark (W=64, N=20000, backlog=100000) ===
+trial 1: no backlog     48065/s | 100k batch waiting     55837/s | 100k placed     39795/s | batch fill     72273/s
+trial 2: no backlog    236195/s | 100k batch waiting     79630/s | 100k placed     96618/s | batch fill    126134/s
+trial 3: no backlog    125171/s | 100k batch waiting     62972/s | 100k placed     80987/s | batch fill     72906/s
+on-demand, no backlog            placements/s min      48065 max     236195
+on-demand, 100k batch waiting    placements/s min      55837 max      79630
+on-demand, 100k placed           placements/s min      39795 max      96618
+batch fill, idle fleet           placements/s min      72273 max     126134
+
+=== rvisor-infra-scheduler batch backlog benchmark (W=64, N=20000, backlog=100000) ===
+trial 1: no backlog    150264/s | 100k batch waiting     74658/s | 100k placed     98064/s | batch fill    161516/s
+trial 2: no backlog     87892/s | 100k batch waiting     73173/s | 100k placed     82343/s | batch fill    114218/s
+trial 3: no backlog    251844/s | 100k batch waiting     85334/s | 100k placed    107259/s | batch fill    108387/s
+on-demand, no backlog            placements/s min      87892 max     251844
+on-demand, 100k batch waiting    placements/s min      73173 max      85334
+on-demand, 100k placed           placements/s min      82343 max    107259
+batch fill, idle fleet           placements/s min     108387 max     161516
+```
+
+What it shows, and what it does not:
+
+- A waiting batch job is not in the placement queue. It sits in a deadline-ordered `BatchBacklog`, and a pass touches it only to promote what is due (`O(1)` when nothing is) or, when no other job is left waiting, to offer one window of at most 1,024 entries within the fleet's room (`O(W + window)`). The pass never scans the backlog. In every trial, the 100k-waiting arm sits inside the spread of the 100k-placed control, so with this spread no cost of waiting batch jobs beyond that of the same number of live jobs can be seen.
+- Both 100k arms ran slower than no backlog in 5 of 6 trials, but the no-backlog spread (48k–252k) overlaps both, so nothing is decided about that gap either. One likely contributor, found by reading the code and not measured: the embedded log's `collect_pending_creates` (`rvisor-infra-log/src/server.rs`) iterates every job in the log under the log's lock on each poll, whatever its state. That cost grows with live jobs of any tier, not only with batch jobs.
+- The fill pass drained 100,000 batch jobs onto an idle fleet at 72k–162k placements/s.
+- Decided: nothing beyond "the backlog is not scanned per pass", which comes from the structure of the code and not from these numbers. Settle the gaps on a quiet machine.
+
+
+### Run at `09a1fb2`, after the review of #428
+
+The fill rule changed in `d00b0fb`. A waiting batch job is now offered after the ordinary pass, in a pass that dispatched nothing else, within this scheduler's share of the room. A fill that places nothing pauses fills for 100 ms. The bench gained trickle arms. Each sends one on-demand create at a time (2,000 of them, each waited for) to a fleet pre-filled to 20%, in three setups:
+
+- no backlog;
+- 100,000 batch jobs that fit the room but no worker (a shape class no worker has). This is the worst case for the fill pass: every fill offers a full 1,024-entry window to the plugin and places nothing;
+- the control: 100,000 placed on-demand jobs.
+
+- **Commit:** `09a1fb2`. Toolchain, profile and machine are as above. Load average was 24–31.
+- **Runs:** two back-to-back invocations, 3 trials each.
+
+| arm | invocation 1 | invocation 2 |
+|---|---:|---:|
+| on-demand, no backlog (placements/s) | 173,665–303,016 | 201,415–287,864 |
+| on-demand, 100k batch waiting (placements/s) | 91,198–143,789 | 49,327–96,361 |
+| on-demand, 100k placed, control (placements/s) | 91,536–128,301 | 82,588–139,464 |
+| batch fill, idle fleet (placements/s) | 113,989–173,091 | 154,707–173,132 |
+| trickle p50, no backlog | 90–215 µs | 90–215 µs |
+| trickle p50, 100k unplaceable batch waiting | 793–972 µs | 798–883 µs |
+| trickle p50, 100k placed, control | 538–802 µs | 489–623 µs |
+| trickle p99, 100k unplaceable batch waiting | 3,665–7,658 µs | 1,943–4,313 µs |
+| trickle p99, 100k placed, control | 897–4,107 µs | 741–1,667 µs |
+
+Raw output:
+
+```text
+=== rvisor-infra-scheduler batch backlog benchmark (W=64, N=20000, backlog=100000) ===
+trial 1: no backlog    303016/s | 100k batch waiting     91198/s | 100k placed    128301/s | batch fill    160061/s
+trial 1: trickle, no backlog                      create-to-spawn p50    215 us p99    325 us max   6260 us
+trial 1: trickle, 100k unplaceable batch waiting  create-to-spawn p50    793 us p99   6789 us max  13820 us
+trial 1: trickle, 100k placed                     create-to-spawn p50    635 us p99   3250 us max  33278 us
+trial 2: no backlog    290903/s | 100k batch waiting    111572/s | 100k placed     91536/s | batch fill    173091/s
+trial 2: trickle, no backlog                      create-to-spawn p50     90 us p99   1074 us max  12204 us
+trial 2: trickle, 100k unplaceable batch waiting  create-to-spawn p50    972 us p99   7658 us max  10105 us
+trial 2: trickle, 100k placed                     create-to-spawn p50    802 us p99   4107 us max   9480 us
+trial 3: no backlog    173665/s | 100k batch waiting    143789/s | 100k placed    120155/s | batch fill    113989/s
+trial 3: trickle, no backlog                      create-to-spawn p50     92 us p99   1924 us max  18004 us
+trial 3: trickle, 100k unplaceable batch waiting  create-to-spawn p50    901 us p99   3665 us max   7420 us
+trial 3: trickle, 100k placed                     create-to-spawn p50    538 us p99    897 us max   1601 us
+on-demand, no backlog            placements/s min     173665 max     303016
+on-demand, 100k batch waiting    placements/s min      91198 max     143789
+on-demand, 100k placed           placements/s min      91536 max     128301
+batch fill, idle fleet           placements/s min     113989 max     173091
+
+=== rvisor-infra-scheduler batch backlog benchmark (W=64, N=20000, backlog=100000) ===
+trial 1: no backlog    201415/s | 100k batch waiting     49327/s | 100k placed     89714/s | batch fill    173132/s
+trial 1: trickle, no backlog                      create-to-spawn p50    168 us p99    259 us max    352 us
+trial 1: trickle, 100k unplaceable batch waiting  create-to-spawn p50    798 us p99   1943 us max   3731 us
+trial 1: trickle, 100k placed                     create-to-spawn p50    623 us p99   1603 us max   2685 us
+trial 2: no backlog    287864/s | 100k batch waiting     96361/s | 100k placed    139464/s | batch fill    154707/s
+trial 2: trickle, no backlog                      create-to-spawn p50    215 us p99    408 us max   5102 us
+trial 2: trickle, 100k unplaceable batch waiting  create-to-spawn p50    883 us p99   3200 us max   4376 us
+trial 2: trickle, 100k placed                     create-to-spawn p50    620 us p99   1667 us max   3298 us
+trial 3: no backlog    209012/s | 100k batch waiting     79564/s | 100k placed     82588/s | batch fill    171588/s
+trial 3: trickle, no backlog                      create-to-spawn p50     90 us p99    509 us max  11723 us
+trial 3: trickle, 100k unplaceable batch waiting  create-to-spawn p50    843 us p99   4313 us max   9930 us
+trial 3: trickle, 100k placed                     create-to-spawn p50    489 us p99    741 us max   1504 us
+on-demand, no backlog            placements/s min     201415 max     287864
+on-demand, 100k batch waiting    placements/s min      49327 max      96361
+on-demand, 100k placed           placements/s min      82588 max     139464
+batch fill, idle fleet           placements/s min     154707 max     173132
+```
+
+What it shows:
+
+- **Throughput.** 100k waiting batch jobs and 100k placed jobs overlap, in both invocations. Nothing is decided.
+- **Trickle latency.**
+  - With 100k unplaceable batch jobs waiting, p50 is higher than the control in all 6 trials, by 0.1–0.4 ms: 793–972 µs against 489–802 µs. The ranges touch only at 793–802 µs. The p99 is higher too.
+  - Both arms are far above the no-backlog p50 of 90–215 µs. The common part (100k live jobs, of any tier) is the larger cost.
+  - The cause of the batch-specific part was not identified. `perf` does not run on this WSL2 kernel, so there is no profile. Before the 100 ms pause a full window went through the plugin on every pass; that was not measured.
+- **Decided: nothing.** The fill path's per-pass work is now bounded to one window per 100 ms when it places nothing. The remaining cost of an unplaceable backlog is recorded here, open.

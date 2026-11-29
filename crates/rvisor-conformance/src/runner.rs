@@ -5,8 +5,7 @@
 //!
 //! Shared-machine isolation guarantees:
 //! - Every test execution gets a fresh unique temporary directory (for
-//!   `TEST_TMPDIR`, `TMPDIR`, GoogleTest JSON output, stdout/stderr logs, and
-//!   warden sockets/blobs), cleaned up automatically via RAII [`Drop`].
+//!   `TEST_TMPDIR`, `TMPDIR`, stdout/stderr logs, and warden sockets/blobs), cleaned up automatically via RAII [`Drop`].
 //! - Every spawned child is tracked by explicit `std::process::Child` handle
 //!   inside an RAII drop guard; on timeout or drop, descendants discovered
 //!   exclusively via `/proc/<child_pid>/task/*/children` and the tracked child
@@ -34,7 +33,9 @@ use rvisor_protocol::{
 
 use crate::catalog::{Category, Preset, Tier};
 use crate::elf::verify_static_elf;
-use crate::gtest::{ParsedGtestOutput, SubtestResult, SubtestStatus, parse_gtest_results};
+use crate::gtest::{
+    ParsedGtestOutput, SubtestResult, SubtestStatus, parse_gtest_list, parse_gtest_stdout,
+};
 use crate::json::{self, JsonValue};
 
 /// Execution mode for `--runner rvisor`.
@@ -88,6 +89,8 @@ pub enum RunnerKind {
         /// `RVISOR_PLATFORM` passed to the warden (`systrap`, `kvm`, `ptrace`, `auto`);
         /// `None` inherits the caller's environment.
         platform: Option<String>,
+        /// Static `busybox` staged as `/bin/{sh,true,...}` in the direct-mode guest root.
+        busybox: Option<PathBuf>,
     },
     /// Run static binaries via gVisor's `runsc` runtime if installed.
     Runsc {
@@ -218,6 +221,8 @@ pub struct BinaryRunResult {
     pub failed: usize,
     pub skipped: usize,
     pub crashed: usize,
+    /// Cases in the binary's list that the top-level test process never reported.
+    pub not_run: usize,
     pub subtests: Vec<SubtestResult>,
     pub parser_source: String,
     pub diagnostics: Option<String>,
@@ -259,6 +264,7 @@ impl BinaryRunResult {
         obj.insert("failed".into(), JsonValue::Int(self.failed as i64));
         obj.insert("skipped".into(), JsonValue::Int(self.skipped as i64));
         obj.insert("crashed".into(), JsonValue::Int(self.crashed as i64));
+        obj.insert("not_run".into(), JsonValue::Int(self.not_run as i64));
         obj.insert(
             "parser_source".into(),
             JsonValue::Str(self.parser_source.clone()),
@@ -319,6 +325,7 @@ impl BinaryRunResult {
         let failed = v.get("failed").and_then(JsonValue::as_u64).unwrap_or(0) as usize;
         let skipped = v.get("skipped").and_then(JsonValue::as_u64).unwrap_or(0) as usize;
         let crashed = v.get("crashed").and_then(JsonValue::as_u64).unwrap_or(0) as usize;
+        let not_run = v.get("not_run").and_then(JsonValue::as_u64).unwrap_or(0) as usize;
         let parser_source = v
             .get("parser_source")
             .and_then(JsonValue::as_str)
@@ -351,6 +358,7 @@ impl BinaryRunResult {
             failed,
             skipped,
             crashed,
+            not_run,
             subtests,
             parser_source,
             diagnostics,
@@ -680,13 +688,22 @@ pub fn validate_runner(runner: &RunnerKind) -> Result<(), String> {
         RunnerKind::Rvisor {
             warden_bin,
             platform,
-            ..
+            mode,
+            busybox,
         } => {
             resolve_rvisor_platform(platform.as_deref())?;
             if !warden_bin.is_file() {
                 return Err(format!(
                     "rvisor runner: warden binary not found at {}",
                     warden_bin.display()
+                ));
+            }
+            if *mode == WardenMode::Direct && !busybox.as_deref().is_some_and(Path::is_file) {
+                return Err(format!(
+                    "rvisor runner: no static busybox for the guest's /bin at {} (run `cargo xtask fixtures` or pass `--busybox <path>`)",
+                    busybox
+                        .as_deref()
+                        .map_or("<none>".into(), |p| p.display().to_string())
                 ));
             }
             Ok(())
@@ -752,12 +769,14 @@ pub fn run_suite(cfg: &RunConfig) -> Result<(Vec<BinaryRunResult>, u64), String>
                         || !matches!(res.status, BinaryStatus::Passed | BinaryStatus::Skipped)
                     {
                         eprintln!(
-                            "[run {done}/{total}] {} -> {} (pass={} fail={} skip={} {}ms)",
+                            "[run {done}/{total}] {} -> {} (pass={} fail={} skip={} crash={} not_run={} {}ms)",
                             res.name,
                             res.status.as_str(),
                             res.passed,
                             res.failed,
                             res.skipped,
+                            res.crashed,
+                            res.not_run,
                             res.duration_ms
                         );
                     }
@@ -792,6 +811,7 @@ pub fn run_one_binary(bin: &DiscoveredBinary, cfg: &RunConfig) -> BinaryRunResul
             failed: 0,
             skipped: 0,
             crashed: 0,
+            not_run: 0,
             subtests: Vec::new(),
             parser_source: "elf_verify".into(),
             diagnostics: Some(e),
@@ -809,25 +829,24 @@ pub fn run_one_binary(bin: &DiscoveredBinary, cfg: &RunConfig) -> BinaryRunResul
         return error_result(bin, start, format!("create TEST_TMPDIR failed: {e}"));
     }
 
-    let gtest_json = tmp.path().join("gtest.json");
     let stdout_path = tmp.path().join("stdout.log");
     let stderr_path = tmp.path().join("stderr.log");
 
-    // Only pass `--gtest_output=json:<host_path>` for native execution. Under
-    // `rvisor-warden` (especially Tier 0 with no VFS), GoogleTest aborts with
-    // SIGABRT if it cannot open the output file; under `runsc do`, the host FS
-    // is overlaid so the JSON file is not visible on the host anyway.
-    let use_gtest_json = matches!(cfg.runner, RunnerKind::Native);
     let mut args = Vec::new();
-    if use_gtest_json {
-        args.push(format!("--gtest_output=json:{}", gtest_json.display()));
-    }
     if let Some(gf) = &cfg.gtest_filter {
         args.push(format!("--gtest_filter={gf}"));
     }
     args.extend(cfg.extra_args.iter().cloned());
 
     let abs_binary = fs::canonicalize(&bin.path).unwrap_or_else(|_| bin.path.clone());
+    let listed = list_cases(&abs_binary, &args, tmp.path(), cfg.timeout);
+    if listed.is_none() {
+        eprintln!(
+            "[run] {}: --gtest_list_tests failed; its total is only what the run reported",
+            bin.name
+        );
+    }
+    let cases = listed.as_deref().unwrap_or_default();
     let abs_bins_dir = fs::canonicalize(&cfg.bins_dir).unwrap_or_else(|_| cfg.bins_dir.clone());
 
     let exec_outcome = match &cfg.runner {
@@ -844,24 +863,35 @@ pub fn run_one_binary(bin: &DiscoveredBinary, cfg: &RunConfig) -> BinaryRunResul
             warden_bin,
             mode: WardenMode::Direct,
             platform,
+            busybox,
         } => {
             let abs_warden = fs::canonicalize(warden_bin).unwrap_or_else(|_| warden_bin.clone());
-            run_rvisor_direct(
-                &abs_warden,
-                platform.as_deref(),
-                &abs_binary,
-                &args,
-                &test_tmpdir,
-                &abs_bins_dir,
-                &stdout_path,
-                &stderr_path,
-                cfg.timeout,
+            let root = tmp.path().join("root");
+            let helpers = bin
+                .categories
+                .contains(&Category::NeedsHelpers)
+                .then(|| abs_bins_dir.join("helpers"));
+            stage_guest_root(&root, &abs_binary, helpers.as_deref(), busybox.as_deref()).and_then(
+                |guest_binary| {
+                    run_rvisor_direct(
+                        &abs_warden,
+                        platform.as_deref(),
+                        &root,
+                        &guest_binary,
+                        &args,
+                        &test_tmpdir,
+                        &stdout_path,
+                        &stderr_path,
+                        cfg.timeout,
+                    )
+                },
             )
         }
         RunnerKind::Rvisor {
             warden_bin,
             mode: WardenMode::ControlSocket,
             platform,
+            ..
         } => {
             let abs_warden = fs::canonicalize(warden_bin).unwrap_or_else(|_| warden_bin.clone());
             run_rvisor_control_socket(
@@ -898,18 +928,26 @@ pub fn run_one_binary(bin: &DiscoveredBinary, cfg: &RunConfig) -> BinaryRunResul
     let duration_ms = start.elapsed().as_millis() as u64;
     let exec = match exec_outcome {
         Ok(e) => e,
-        Err(err) => return error_result(bin, start, err),
+        Err(err) => {
+            let parsed = parse_gtest_stdout(cases, "", false, None);
+            return BinaryRunResult {
+                not_run: parsed.not_run,
+                subtests: parsed.subtests,
+                ..error_result(bin, start, err)
+            };
+        }
     };
 
-    let stdout_text = read_capped(&stdout_path, 4 * 1024 * 1024);
+    let stdout_text = read_capped(&stdout_path, STDOUT_CAP);
+    if stdout_text.len() >= STDOUT_CAP {
+        eprintln!(
+            "[run] {}: stdout cut at {STDOUT_CAP} bytes; cases after that count as not run",
+            bin.name
+        );
+    }
     let stderr_text = read_capped(&stderr_path, 512 * 1024);
 
-    let parsed: ParsedGtestOutput = parse_gtest_results(
-        use_gtest_json.then_some(gtest_json.as_path()),
-        &stdout_text,
-        exec.timed_out,
-        exec.signal,
-    );
+    let parsed = parse_gtest_stdout(cases, &stdout_text, exec.timed_out, exec.signal);
 
     let status = classify_binary_status(&exec, &parsed);
     let diagnostics = build_diagnostics(&exec, &parsed, &stdout_text, &stderr_text, status);
@@ -927,9 +965,44 @@ pub fn run_one_binary(bin: &DiscoveredBinary, cfg: &RunConfig) -> BinaryRunResul
         failed: parsed.failed,
         skipped: parsed.skipped,
         crashed: parsed.crashed + parsed.timed_out,
+        not_run: parsed.not_run,
         subtests: parsed.subtests,
-        parser_source: parsed.source.to_string(),
+        parser_source: match listed {
+            Some(_) => parsed.source.to_string(),
+            None => format!("{}_unlisted", parsed.source),
+        },
         diagnostics,
+    }
+}
+
+const STDOUT_CAP: usize = 16 * 1024 * 1024;
+
+/// The binary's case list, from `--gtest_list_tests` run natively with the same
+/// arguments. It is the same for every runner, so the columns share one total per
+/// binary. `None` when the binary cannot list (the total is then what was reported).
+fn list_cases(
+    binary: &Path,
+    args: &[String],
+    work_dir: &Path,
+    timeout: Duration,
+) -> Option<Vec<String>> {
+    let list_path = work_dir.join("cases.list");
+    let list_file = File::create(&list_path).ok()?;
+    let child = Command::new(binary)
+        .arg("--gtest_list_tests")
+        .args(args)
+        .current_dir(work_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(list_file))
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let listed = ChildGuard::new(child).wait_with_timeout(timeout.min(Duration::from_secs(10)));
+    match listed {
+        Ok(Some(status)) if status.success() => {
+            Some(parse_gtest_list(&read_capped(&list_path, STDOUT_CAP)))
+        }
+        _ => None,
     }
 }
 
@@ -1039,8 +1112,57 @@ fn run_runsc(
     }
 }
 
+/// Guest directory holding the staged test binary and `helpers/`.
+const GUEST_BINS: &str = "/conformance";
+const BUSYBOX_APPLETS: [&str; 8] = ["sh", "true", "false", "sleep", "echo", "cat", "env", "ls"];
+
+/// Lays out the direct-mode guest root under `root`: the test binary in
+/// [`GUEST_BINS`], `helpers` (only for binaries that need them: the warden copies the
+/// root into memory at every start) in its `helpers/`, and `busybox` as `/bin/busybox`
+/// with the applets linked to it, and a one-line `/etc/passwd` (`lseek_test` reads
+/// it). `/tmp` needs nothing: the warden mounts a tmpfs there. Returns the test
+/// binary's guest path.
+fn stage_guest_root(
+    root: &Path,
+    binary: &Path,
+    helpers_dir: Option<&Path>,
+    busybox: Option<&Path>,
+) -> Result<PathBuf, String> {
+    let guest_bins = Path::new(GUEST_BINS);
+    let bins = root.join(guest_bins.strip_prefix("/").unwrap_or(guest_bins));
+    let helpers = bins.join("helpers");
+    fs::create_dir_all(&helpers).map_err(|e| format!("create guest root: {e}"))?;
+    let name = binary.file_name().ok_or("test binary has no file name")?;
+    link_or_copy(binary, &bins.join(name))?;
+    if let Some(entries) = helpers_dir.and_then(|dir| fs::read_dir(dir).ok()) {
+        for entry in entries.flatten() {
+            link_or_copy(&entry.path(), &helpers.join(entry.file_name()))?;
+        }
+    }
+    fs::create_dir_all(root.join("etc")).map_err(|e| format!("create guest /etc: {e}"))?;
+    fs::write(root.join("etc/passwd"), "root:x:0:0:root:/root:/bin/sh\n")
+        .map_err(|e| format!("write guest /etc/passwd: {e}"))?;
+    if let Some(busybox) = busybox {
+        let bin = root.join("bin");
+        fs::create_dir_all(&bin).map_err(|e| format!("create guest /bin: {e}"))?;
+        link_or_copy(busybox, &bin.join("busybox"))?;
+        for applet in BUSYBOX_APPLETS {
+            std::os::unix::fs::symlink("busybox", bin.join(applet))
+                .map_err(|e| format!("link guest /bin/{applet}: {e}"))?;
+        }
+    }
+    Ok(guest_bins.join(name))
+}
+
+fn link_or_copy(src: &Path, dst: &Path) -> Result<(), String> {
+    fs::hard_link(src, dst)
+        .or_else(|_| fs::copy(src, dst).map(drop))
+        .map_err(|e| format!("stage {} into guest root: {e}", src.display()))
+}
+
 /// Direct standalone execution mode agreed on Issue #6:
-/// `rvisor-warden --run <elf-path> [-- <guest-args...>]`.
+/// `rvisor-warden --rootfs <root> --run <guest-path> [-- <guest-args...>]`, with
+/// the root from [`stage_guest_root`] and the temporary directory at the guest's `/tmp`.
 ///
 /// The warden exits with the guest exit code, or `128 + signo` if killed by an
 /// uncaught signal.
@@ -1048,10 +1170,10 @@ fn run_runsc(
 fn run_rvisor_direct(
     warden_bin: &Path,
     platform: Option<&str>,
-    binary: &Path,
+    root: &Path,
+    guest_binary: &Path,
     args: &[String],
-    test_tmpdir: &Path,
-    bins_dir: &Path,
+    host_dir: &Path,
     stdout_path: &Path,
     stderr_path: &Path,
     timeout: Duration,
@@ -1063,15 +1185,15 @@ fn run_rvisor_direct(
     if let Some(p) = platform {
         cmd.env("RVISOR_PLATFORM", p);
     }
-    cmd.arg("--run").arg(binary);
+    cmd.arg("--rootfs").arg(root).arg("--run").arg(guest_binary);
     if !args.is_empty() {
         cmd.arg("--").args(args);
     }
-    cmd.current_dir(test_tmpdir)
-        .env("TEST_TMPDIR", test_tmpdir)
-        .env("TMPDIR", test_tmpdir)
-        .env("RVISOR_RUNFILES_DIR", bins_dir)
-        .env("TEST_SRCDIR", bins_dir)
+    cmd.current_dir(host_dir)
+        .env("TEST_TMPDIR", "/tmp")
+        .env("TMPDIR", "/tmp")
+        .env("RVISOR_RUNFILES_DIR", GUEST_BINS)
+        .env("TEST_SRCDIR", GUEST_BINS)
         .stdin(Stdio::null())
         .stdout(Stdio::from(stdout_file))
         .stderr(Stdio::from(stderr_file));
@@ -1435,11 +1557,11 @@ fn classify_binary_status(exec: &ExecOutcome, parsed: &ParsedGtestOutput) -> Bin
     if parsed.crashed > 0 {
         return BinaryStatus::Crashed;
     }
-    if parsed.failed > 0 {
+    if parsed.failed > 0 || parsed.not_run > 0 {
         return BinaryStatus::Failed;
     }
     if exec.exit_code == Some(0) {
-        if parsed.total() > 0 && parsed.passed == 0 && parsed.skipped == parsed.total() {
+        if parsed.passed == 0 && parsed.skipped == parsed.total() {
             BinaryStatus::Skipped
         } else {
             BinaryStatus::Passed
@@ -1516,6 +1638,7 @@ fn error_result(bin: &DiscoveredBinary, start: Instant, msg: String) -> BinaryRu
         failed: 0,
         skipped: 0,
         crashed: 0,
+        not_run: 0,
         subtests: Vec::new(),
         parser_source: "runner_error".into(),
         diagnostics: Some(msg),

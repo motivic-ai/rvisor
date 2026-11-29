@@ -26,3 +26,7 @@ harness = false
 [[bench]]
 name = "lease_renew"
 harness = false
+
+[[bench]]
+name = "batch_backlog"
+harness = false
