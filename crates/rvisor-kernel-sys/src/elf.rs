@@ -12,12 +12,12 @@ use rvisor_kernel_abi::elf::{
     AT_CLKTCK, AT_EGID, AT_ENTRY, AT_EUID, AT_GID, AT_HWCAP, AT_PAGESZ, AT_PHDR, AT_PHENT,
     AT_PHNUM, AT_SECURE, AT_UID, PF_R, PF_W, PF_X, PT_INTERP,
 };
-use rvisor_kernel_arch::arm64::Arm64;
+use rvisor_kernel_arch::Arch;
+use rvisor_kernel_arch::arm64::{Arm64, Regs};
 use rvisor_kernel_arch::stack::{
     AT_RANDOM_SIZE, AuxvEntry, ElfError, InitialStackImage, InitialStackSpec, StackError,
     build_initial_stack, parse_elf64,
 };
-use rvisor_kernel_arch::{Arch, Regs};
 use rvisor_kernel_core::kind::AddressSpace;
 use rvisor_kernel_core::{GuestRange, Platform, Prot};
 use rvisor_kernel_mm::{MappingKind, MmError, MmManager, align_down, align_up};

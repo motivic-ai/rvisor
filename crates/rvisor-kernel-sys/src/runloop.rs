@@ -2,12 +2,15 @@
 //! handle (`TaskControl`) for `rvisor-warden` and tests.
 //!
 //! # Invariants
+//! - Accepts the object-safe [`Platform`] boundary (`&dyn Platform`) and opaque
+//!   [`SpaceId`] / [`VcpuId`] handles alongside [`GuestMm`].
 //! - Marks the host task thread **offline** for quiescence via
 //!   `RegisteredThread::while_offline` around `Platform::run` while **retaining**
 //!   `PrivateOwner<Task>` (`OwnershipState::Running`).
-//! - Synchronizes `TaskGeneralRegs` and separate `TaskFpState` columns with
-//!   `Platform::run` so stop-the-world parks, `rt_sigreturn`, and snapshots
-//!   observe exact live CPU state.
+//! - Transfers only general registers on every `Platform::run` trap and syncs
+//!   floating-point / SIMD state lazily via `Platform::get_fp_state` and
+//!   `Platform::set_fp_state` at startup, signal delivery, `rt_sigreturn`, and
+//!   stop-the-world park/unpark boundaries.
 //! - Dispatches syscalls strictly through the build-time generated table matching
 //!   `platform.caps().arch` (`SYSCALL_TABLE_ARM64` / `SYSCALL_TABLE_X86_64`).
 //! - Drains the task's table-backed `DeferredList` on syscall exit with
@@ -21,11 +24,11 @@ use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_abi::signal::{
     SIG_DFL, SIG_IGN, SIGCONT, SIGKILL, SIGSEGV, SIGSTOP, SIGTERM, SigInfo, SigSet,
 };
-use rvisor_kernel_arch::arm64::{Arm64, SYSCALL_INSN_LEN};
-use rvisor_kernel_arch::{Arch, ArchKind, Regs, SignalFrameLayout};
+use rvisor_kernel_arch::arm64::{Arm64, FpState, Regs as Arm64Regs, SYSCALL_INSN_LEN};
+use rvisor_kernel_arch::{Arch, ArchKind, Regs as PlatformRegs, SignalFrameLayout};
 use rvisor_kernel_core::kind::{AddressSpace, Task, ThreadGroup};
-use rvisor_kernel_core::{Exit, Platform, PlatformError, VcpuId};
-use rvisor_kernel_mm::{FaultError, MmManager};
+use rvisor_kernel_core::{Exit, Platform, PlatformError, SpaceId, VcpuId};
+use rvisor_kernel_mm::FaultError;
 use rvisor_kernel_table::{DeferredList, Handle, PrivateOwner, RegisteredThread, held_lock_count};
 use rvisor_kernel_task::{DeferredAction, SignalDisposition, TaskTables, WaitKind, WaitResult};
 
@@ -34,7 +37,7 @@ use crate::signal::{
     encode_signal_exit_status, restart_record_matches,
 };
 use crate::{
-    RestartKind, SyscallArgs, SyscallCtx, SyscallOutcome, dispatch_syscall_arm64,
+    GuestMm, RestartKind, SyscallArgs, SyscallCtx, SyscallOutcome, dispatch_syscall_arm64,
     dispatch_syscall_x86_64,
 };
 
@@ -130,7 +133,7 @@ pub trait RunLoopHooks {
         &mut self,
         _nr: u64,
         _args: &SyscallArgs,
-        _regs: &Regs,
+        _regs: &Arm64Regs,
         _bypass_seccomp: bool,
     ) {
     }
@@ -144,7 +147,7 @@ pub trait RunLoopHooks {
         &mut self,
         _signo: i32,
         _layout: &SignalFrameLayout,
-        _handler_regs: &Regs,
+        _handler_regs: &Arm64Regs,
     ) {
     }
 
@@ -211,30 +214,19 @@ impl ExitNotify {
 /// Thread-safe control handle allowing a control thread (`rvisor-warden` or a
 /// test harness) to deliver signals, kick the guest vCPU, and perform graceful
 /// `SIGTERM` -> `SIGKILL` termination.
-pub struct TaskControl<P: Platform> {
-    platform: Arc<P>,
+#[derive(Clone)]
+pub struct TaskControl {
+    platform: Arc<dyn Platform>,
     tasks: Arc<TaskTables>,
     thread_group: Handle<ThreadGroup>,
     vcpu_id: VcpuId,
     exited: Arc<ExitNotify>,
 }
 
-impl<P: Platform> Clone for TaskControl<P> {
-    fn clone(&self) -> Self {
-        Self {
-            platform: Arc::clone(&self.platform),
-            tasks: Arc::clone(&self.tasks),
-            thread_group: self.thread_group,
-            vcpu_id: self.vcpu_id,
-            exited: Arc::clone(&self.exited),
-        }
-    }
-}
-
-impl<P: Platform> TaskControl<P> {
+impl TaskControl {
     /// Create a control handle bound to `thread_group` and `vcpu_id`.
     pub fn new(
-        platform: Arc<P>,
+        platform: Arc<dyn Platform>,
         tasks: Arc<TaskTables>,
         thread_group: Handle<ThreadGroup>,
         vcpu_id: VcpuId,
@@ -319,12 +311,12 @@ impl<P: Platform> TaskControl<P> {
 /// Drive a guest task through [`Platform::run`] until it exits via `exit`,
 /// `exit_group`, or an uncaught fatal signal.
 #[allow(clippy::too_many_arguments)]
-pub fn run_task_loop<P: Platform>(
-    platform: &P,
-    mm: &MmManager<P>,
+pub fn run_task_loop(
+    platform: &dyn Platform,
+    mm: &dyn GuestMm,
     tasks: &TaskTables,
-    vcpu: &mut P::Vcpu,
-    pspace: &P::AddressSpace,
+    vcpu: VcpuId,
+    space: SpaceId,
     owner: PrivateOwner<Task>,
     thread_group: Handle<ThreadGroup>,
     address_space: Handle<AddressSpace>,
@@ -336,7 +328,7 @@ pub fn run_task_loop<P: Platform>(
         mm,
         tasks,
         vcpu,
-        pspace,
+        space,
         owner,
         thread_group,
         address_space,
@@ -347,12 +339,12 @@ pub fn run_task_loop<P: Platform>(
 
 /// Drive a guest task through [`Platform::run`] with observability [`RunLoopHooks`].
 #[allow(clippy::too_many_arguments)]
-pub fn run_task_loop_with_hooks<P: Platform, H: RunLoopHooks>(
-    platform: &P,
-    mm: &MmManager<P>,
+pub fn run_task_loop_with_hooks<H: RunLoopHooks>(
+    platform: &dyn Platform,
+    mm: &dyn GuestMm,
     tasks: &TaskTables,
-    vcpu: &mut P::Vcpu,
-    pspace: &P::AddressSpace,
+    vcpu: VcpuId,
+    space: SpaceId,
     mut owner: PrivateOwner<Task>,
     thread_group: Handle<ThreadGroup>,
     address_space: Handle<AddressSpace>,
@@ -362,16 +354,25 @@ pub fn run_task_loop_with_hooks<P: Platform, H: RunLoopHooks>(
     let guest_arch = platform.caps().arch;
     let mut stats = RunLoopStats::default();
 
+    // Load any initial or restored FP/SIMD state from the task's `TaskFpState`
+    // column into the vCPU once before entering the execution loop.
+    sync_fp_to_platform(platform, vcpu, tasks, &owner)?;
+
     loop {
         // 1. Safe point: park for stop-the-world or per-task stop if requested.
+        if thread.domain().is_park_requested() || tasks.is_task_stop_requested(owner.handle()) {
+            sync_fp_from_platform(platform, vcpu, tasks, &mut owner)?;
+        }
         let (returned_owner, parked) = tasks.park_if_stop_requested(owner, thread);
         owner = returned_owner;
         if parked {
             stats.stop_parks += 1;
+            sync_fp_to_platform(platform, vcpu, tasks, &owner)?;
         }
 
         // 2. Check if another thread or fatal signal initiated thread-group exit.
         if tasks.is_group_exiting(thread_group) {
+            let _ = sync_fp_from_platform(platform, vcpu, tasks, &mut owner);
             drain_task_deferred_with_hooks(tasks, &mut owner, thread, hooks, &mut stats);
             let exit = tasks
                 .thread_group_exit_status(thread_group)
@@ -399,6 +400,9 @@ pub fn run_task_loop_with_hooks<P: Platform, H: RunLoopHooks>(
                 && !tasks.pending_signals(&owner, thread).contains(SIGKILL)
         };
         if !defer_signals_for_stw_restart {
+            if tasks.has_deliverable_signal(&owner, thread) {
+                sync_fp_from_platform(platform, vcpu, tasks, &mut owner)?;
+            }
             match deliver_pending_signals(
                 mm,
                 tasks,
@@ -411,7 +415,9 @@ pub fn run_task_loop_with_hooks<P: Platform, H: RunLoopHooks>(
                 SignalDeliveryResult::None => {}
                 SignalDeliveryResult::DeliveredHandler { signo, layout } => {
                     stats.signals_delivered += 1;
-                    let handler_regs = tasks.load_regs(&owner);
+                    // Signal handler enters with clean default FP/SIMD state.
+                    sync_fp_to_platform(platform, vcpu, tasks, &owner)?;
+                    let (handler_regs, _) = tasks.load_regs(&owner);
                     hooks.on_signal_delivered(signo, &layout, &handler_regs);
                 }
                 SignalDeliveryResult::Terminated { signo, core_dump } => {
@@ -423,8 +429,15 @@ pub fn run_task_loop_with_hooks<P: Platform, H: RunLoopHooks>(
                     });
                 }
                 SignalDeliveryResult::Stopped { .. } => {
-                    let (returned_owner, maybe_exit) =
-                        wait_while_stopped(tasks, owner, thread_group, thread, &mut stats);
+                    let (returned_owner, maybe_exit) = wait_while_stopped(
+                        platform,
+                        vcpu,
+                        tasks,
+                        owner,
+                        thread_group,
+                        thread,
+                        &mut stats,
+                    )?;
                     owner = returned_owner;
                     if let Some(exit) = maybe_exit {
                         drain_task_deferred_with_hooks(
@@ -443,14 +456,17 @@ pub fn run_task_loop_with_hooks<P: Platform, H: RunLoopHooks>(
         thread.quiesce();
 
         // 5. Run guest code while marked OFFLINE for quiescence (retaining PrivateOwner!).
-        let mut regs = tasks.load_regs(&owner);
+        //    Only general registers cross `Platform::run`; FP state stays lazy on the vCPU.
+        let mut regs = tasks.general_regs(&owner).to_arch();
+        let mut plat_regs = arm64_to_platform_regs(regs);
         debug_assert_eq!(
             held_lock_count(),
             0,
             "task thread must hold zero kernel locks before entering Platform::run"
         );
-        let exit = thread.while_offline(|| platform.run(vcpu, pspace, &mut regs))?;
-        tasks.store_regs(&mut owner, regs);
+        let exit = thread.while_offline(|| platform.run(vcpu, space, &mut plat_regs))?;
+        apply_platform_to_arm64_regs(&mut regs, &plat_regs);
+        tasks.store_general_regs(&mut owner, regs);
 
         // 6. Handle the platform exit reason.
         match exit {
@@ -462,8 +478,8 @@ pub fn run_task_loop_with_hooks<P: Platform, H: RunLoopHooks>(
                 let args = SyscallArgs {
                     args: Arm64::syscall_args(&regs),
                 };
-                let orig_arg0 = regs.general.pt.x[0];
-                let post_svc_pc = regs.general.pt.pc;
+                let orig_arg0 = regs.pt.x[0];
+                let post_svc_pc = regs.pt.pc;
 
                 let bypass_seccomp = {
                     let rec = tasks.restart_record(&owner);
@@ -518,10 +534,13 @@ pub fn run_task_loop_with_hooks<P: Platform, H: RunLoopHooks>(
                         tasks.general_regs_mut(&mut owner).x[0] = errno.to_syscall_ret();
                     }
                     SyscallOutcome::NoWriteReturn => {
-                        // Intentionally preserve restored `x0` (rt_sigreturn) and keep any
-                        // outer interrupted syscall's `RestartRecord` intact!
+                        // Intentionally preserve restored `x0` (`rt_sigreturn`), keep any
+                        // outer interrupted syscall's `RestartRecord` intact, and push the
+                        // restored FP/SIMD state back onto the live vCPU.
+                        sync_fp_to_platform(platform, vcpu, tasks, &owner)?;
                     }
                     SyscallOutcome::ExitTask(code) => {
+                        let _ = sync_fp_from_platform(platform, vcpu, tasks, &mut owner);
                         thread.quiesce();
                         return Ok(RunLoopOutcome {
                             exit: TaskExit::Exited(code),
@@ -530,6 +549,7 @@ pub fn run_task_loop_with_hooks<P: Platform, H: RunLoopHooks>(
                         });
                     }
                     SyscallOutcome::ExitGroup(code) => {
+                        let _ = sync_fp_from_platform(platform, vcpu, tasks, &mut owner);
                         thread.quiesce();
                         return Ok(RunLoopOutcome {
                             exit: TaskExit::GroupExited(code),
@@ -539,13 +559,18 @@ pub fn run_task_loop_with_hooks<P: Platform, H: RunLoopHooks>(
                     }
                     SyscallOutcome::Restart(RestartKind::StopTheWorld) => {
                         arm_syscall_restart(tasks, &mut owner, RestartKind::StopTheWorld);
+                        sync_fp_from_platform(platform, vcpu, tasks, &mut owner)?;
                         let (returned_owner, parked) = tasks.park_if_stop_requested(owner, thread);
                         owner = returned_owner;
                         if parked {
                             stats.stop_parks += 1;
+                            sync_fp_to_platform(platform, vcpu, tasks, &owner)?;
                         }
                     }
                     SyscallOutcome::Restart(kind) => {
+                        if tasks.has_deliverable_signal(&owner, thread) {
+                            sync_fp_from_platform(platform, vcpu, tasks, &mut owner)?;
+                        }
                         match deliver_pending_signals(
                             mm,
                             tasks,
@@ -558,7 +583,8 @@ pub fn run_task_loop_with_hooks<P: Platform, H: RunLoopHooks>(
                             SignalDeliveryResult::None => {}
                             SignalDeliveryResult::DeliveredHandler { signo, layout } => {
                                 stats.signals_delivered += 1;
-                                let handler_regs = tasks.load_regs(&owner);
+                                sync_fp_to_platform(platform, vcpu, tasks, &owner)?;
+                                let (handler_regs, _) = tasks.load_regs(&owner);
                                 hooks.on_signal_delivered(signo, &layout, &handler_regs);
                             }
                             SignalDeliveryResult::Terminated { signo, core_dump } => {
@@ -571,12 +597,14 @@ pub fn run_task_loop_with_hooks<P: Platform, H: RunLoopHooks>(
                             }
                             SignalDeliveryResult::Stopped { .. } => {
                                 let (returned_owner, maybe_exit) = wait_while_stopped(
+                                    platform,
+                                    vcpu,
                                     tasks,
                                     owner,
                                     thread_group,
                                     thread,
                                     &mut stats,
-                                );
+                                )?;
                                 owner = returned_owner;
                                 if let Some(exit) = maybe_exit {
                                     drain_task_deferred_with_hooks(
@@ -636,6 +664,98 @@ pub fn run_task_loop_with_hooks<P: Platform, H: RunLoopHooks>(
     }
 }
 
+/// Pull live arm64 FP/SIMD state from `vcpu` into `TaskFpState` when the
+/// platform advertises a 528-byte arm64 FPSIMD state buffer.
+#[inline]
+fn sync_fp_from_platform(
+    platform: &dyn Platform,
+    vcpu: VcpuId,
+    tasks: &TaskTables,
+    owner: &mut PrivateOwner<Task>,
+) -> Result<(), PlatformError> {
+    if platform.caps().fp_state.size as usize == FpState::SIZE {
+        let mut buf = [0u8; FpState::SIZE];
+        platform.get_fp_state(vcpu, &mut buf)?;
+        tasks.store_fp_state(owner, FpState::from_le_bytes(&buf));
+    }
+    Ok(())
+}
+
+/// Push `TaskFpState` onto `vcpu` when the platform advertises a 528-byte
+/// arm64 FPSIMD state buffer.
+#[inline]
+fn sync_fp_to_platform(
+    platform: &dyn Platform,
+    vcpu: VcpuId,
+    tasks: &TaskTables,
+    owner: &PrivateOwner<Task>,
+) -> Result<(), PlatformError> {
+    if platform.caps().fp_state.size as usize == FpState::SIZE {
+        let fp = tasks.fp_state(owner).to_arch();
+        platform.set_fp_state(vcpu, &fp.to_le_bytes())?;
+    }
+    Ok(())
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+#[inline]
+fn arm64_to_platform_regs(regs: Arm64Regs) -> PlatformRegs {
+    regs
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+#[inline]
+fn apply_platform_to_arm64_regs(dst: &mut Arm64Regs, src: &PlatformRegs) {
+    *dst = *src;
+}
+
+/// On x86-64 hosts, `Platform::run` exchanges `x86_64::UserRegs` (`ActiveArch::Regs`)
+/// while Gate G1 `rvisor-kernel-task` stores arm64 `TaskGeneralRegs`. Project the
+/// syscall / control registers cleanly across the boundary so portable arm64 mock
+/// platforms run identically on x86-64 hosts until x86-64 guest support lands in
+/// `rvisor-kernel-task`.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn arm64_to_platform_regs(regs: Arm64Regs) -> PlatformRegs {
+    PlatformRegs {
+        rdi: regs.pt.x[0],
+        rsi: regs.pt.x[1],
+        rdx: regs.pt.x[2],
+        r10: regs.pt.x[3],
+        r8: regs.pt.x[4],
+        r9: regs.pt.x[5],
+        rax: regs.pt.x[0],
+        orig_rax: regs.pt.x[8],
+        rbp: regs.pt.x[29],
+        r15: regs.pt.x[30],
+        rip: regs.pt.pc,
+        rsp: regs.pt.sp,
+        eflags: regs.pt.pstate,
+        fs_base: regs.tpidr_el0,
+        gs_base: regs.orig_x0,
+        ..PlatformRegs::default()
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn apply_platform_to_arm64_regs(dst: &mut Arm64Regs, src: &PlatformRegs) {
+    dst.pt.x[0] = src.rdi;
+    dst.pt.x[1] = src.rsi;
+    dst.pt.x[2] = src.rdx;
+    dst.pt.x[3] = src.r10;
+    dst.pt.x[4] = src.r8;
+    dst.pt.x[5] = src.r9;
+    dst.pt.x[8] = src.orig_rax;
+    dst.pt.x[29] = src.rbp;
+    dst.pt.x[30] = src.r15;
+    dst.pt.pc = src.rip;
+    dst.pt.sp = src.rsp;
+    dst.pt.pstate = src.eflags;
+    dst.tpidr_el0 = src.fs_base;
+    dst.orig_x0 = src.gs_base;
+}
+
 fn drain_deferred_list_with_hooks<H: RunLoopHooks>(
     tasks: &TaskTables,
     deferred: &mut DeferredList,
@@ -687,12 +807,14 @@ fn drain_task_deferred_with_hooks<H: RunLoopHooks>(
 /// snapshotting) and then RE-ENTER the stopped wait after unparking. Unrelated
 /// signals remain queued without resuming or busy-spinning the stopped task.
 fn wait_while_stopped(
+    platform: &dyn Platform,
+    vcpu: VcpuId,
     tasks: &TaskTables,
     mut owner: PrivateOwner<Task>,
     thread_group: Handle<ThreadGroup>,
     thread: &mut RegisteredThread,
     stats: &mut RunLoopStats,
-) -> (PrivateOwner<Task>, Option<TaskExit>) {
+) -> Result<(PrivateOwner<Task>, Option<TaskExit>), PlatformError> {
     let saved_blocked = tasks.blocked_mask(&owner);
     // Block all catchable signals EXCEPT `SIGCONT` while waiting in stopped state
     // so unrelated unblocked signals do not wake/spin the waiter, while `SIGKILL`
@@ -703,15 +825,19 @@ fn wait_while_stopped(
         // 1. Restore real blocked mask before parking at STW safe point so
         //    snapshots / claims observe the guest's true signal mask.
         tasks.set_blocked_mask(&mut owner, saved_blocked);
+        if thread.domain().is_park_requested() || tasks.is_task_stop_requested(owner.handle()) {
+            sync_fp_from_platform(platform, vcpu, tasks, &mut owner)?;
+        }
         let (returned_owner, parked) = tasks.park_if_stop_requested(owner, thread);
         owner = returned_owner;
         if parked {
             stats.stop_parks += 1;
+            sync_fp_to_platform(platform, vcpu, tasks, &owner)?;
         }
 
         // 2. Leave stopped state immediately on thread-group exit.
         if tasks.is_group_exiting(thread_group) {
-            return (owner, None);
+            return Ok((owner, None));
         }
 
         // 3. Install `stop_wait_mask` and capture wait ticket BEFORE re-checking
@@ -721,18 +847,18 @@ fn wait_while_stopped(
 
         if tasks.is_group_exiting(thread_group) {
             tasks.set_blocked_mask(&mut owner, saved_blocked);
-            return (owner, None);
+            return Ok((owner, None));
         }
 
         let pending = tasks.pending_signals(&owner, thread);
         if pending.contains(SIGKILL) {
             tasks.set_blocked_mask(&mut owner, saved_blocked);
-            return (owner, None);
+            return Ok((owner, None));
         }
         if pending.contains(SIGCONT) {
             let maybe_exit = consume_uncaught_sigcont(tasks, &owner, thread_group, thread);
             tasks.set_blocked_mask(&mut owner, saved_blocked);
-            return (owner, maybe_exit);
+            return Ok((owner, maybe_exit));
         }
         if pending.contains(SIGSTOP) {
             // Discard redundant `SIGSTOP` while already stopped so `wait_with_ticket`
@@ -744,20 +870,20 @@ fn wait_while_stopped(
                         thread_group,
                         encode_signal_exit_status(SIGKILL, false),
                     );
-                    return (
+                    return Ok((
                         owner,
                         Some(TaskExit::Signaled {
                             signo: SIGKILL,
                             core_dump: false,
                         }),
-                    );
+                    ));
                 }
                 if sig.signo == SIGCONT {
                     if sig.disposition == SignalDisposition::Caught {
                         let _ = tasks.queue_task_signal(owner.handle(), SIGCONT, sig.info, thread);
                     }
                     tasks.set_blocked_mask(&mut owner, saved_blocked);
-                    return (owner, None);
+                    return Ok((owner, None));
                 }
             }
             continue;

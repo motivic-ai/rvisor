@@ -9,7 +9,7 @@
 //!   `init_host` conflicts.
 //! - On all other targets (`x86_64`, macOS, etc.), installs a page-aligned
 //!   `MockHost` with live `AtomicPage` backing, real advancing monotonic/realtime
-//!   clocks, console sink capture, and an arm64 instruction-fetching `MockPlatform`.
+//!   clocks, console sink capture, and an arm64 instruction-fetching `Arm64MockPlatform`.
 
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -21,13 +21,15 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use rvisor_kernel_abi::elf::{
     ELF_MAGIC, ELFCLASS64, ELFDATA2LSB, EM_AARCH64, ET_EXEC, EV_CURRENT, PF_R, PF_X, PT_LOAD,
 };
-use rvisor_kernel_arch::arm64::{ARM64_LAYOUT, SVC_0_INSN};
+use rvisor_kernel_arch::arm64::{
+    ARM64_LAYOUT, Arm64, FpState as Arm64FpState, Regs as Arm64Regs, SVC_0_INSN,
+};
 use rvisor_kernel_arch::stack::{ELF64_EHDR_SIZE, ELF64_PHDR_SIZE, Elf64Ehdr, Elf64Phdr};
-use rvisor_kernel_arch::{AddressSpaceLayout, ArchKind, Regs};
+use rvisor_kernel_arch::{AddressSpaceLayout, Arch, ArchKind, Regs as PlatformRegs};
 use rvisor_kernel_core::kind::{AddressSpace, Task, ThreadGroup};
 use rvisor_kernel_core::{
-    Access, BackingId, DirtyFrames, Exit, GuestRange, Host, HostError, HostRegion, MapSource,
-    Platform, PlatformCaps, PlatformError, Prot, RegionId, VcpuConfig, VcpuId, init_host,
+    Access, DirtyFrames, Exit, GuestRange, Host, HostError, HostRegion, MapSource, Platform,
+    PlatformCaps, PlatformError, Prot, RegionId, SpaceId, VcpuConfig, VcpuId, init_host,
 };
 use rvisor_kernel_frames::{ExtentPool, PAGE_SIZE};
 use rvisor_kernel_mm::{MmConfig, MmManager};
@@ -73,6 +75,63 @@ impl Drop for ConsoleCaptureGuard {
 fn console_capture_mutex() -> &'static Mutex<()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
     LOCK.get_or_init(|| Mutex::new(()))
+}
+
+// ============================================================================
+// Host-arch <-> Arm64Regs projection for portable arm64 mock platforms
+// ============================================================================
+
+#[cfg(not(target_arch = "x86_64"))]
+#[inline]
+fn platform_to_arm64_regs(regs: &PlatformRegs) -> Arm64Regs {
+    *regs
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+#[inline]
+fn apply_arm64_to_platform_regs(dst: &mut PlatformRegs, src: &Arm64Regs) {
+    *dst = *src;
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn platform_to_arm64_regs(regs: &PlatformRegs) -> Arm64Regs {
+    let mut out = Arm64Regs::default();
+    out.pt.x[0] = regs.rdi;
+    out.pt.x[1] = regs.rsi;
+    out.pt.x[2] = regs.rdx;
+    out.pt.x[3] = regs.r10;
+    out.pt.x[4] = regs.r8;
+    out.pt.x[5] = regs.r9;
+    out.pt.x[8] = regs.orig_rax;
+    out.pt.x[29] = regs.rbp;
+    out.pt.x[30] = regs.r15;
+    out.pt.pc = regs.rip;
+    out.pt.sp = regs.rsp;
+    out.pt.pstate = regs.eflags;
+    out.tpidr_el0 = regs.fs_base;
+    out.orig_x0 = regs.gs_base;
+    out
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn apply_arm64_to_platform_regs(dst: &mut PlatformRegs, src: &Arm64Regs) {
+    dst.rdi = src.pt.x[0];
+    dst.rsi = src.pt.x[1];
+    dst.rdx = src.pt.x[2];
+    dst.r10 = src.pt.x[3];
+    dst.r8 = src.pt.x[4];
+    dst.r9 = src.pt.x[5];
+    dst.rax = src.pt.x[0];
+    dst.orig_rax = src.pt.x[8];
+    dst.rbp = src.pt.x[29];
+    dst.r15 = src.pt.x[30];
+    dst.rip = src.pt.pc;
+    dst.rsp = src.pt.sp;
+    dst.eflags = src.pt.pstate;
+    dst.fs_base = src.tpidr_el0;
+    dst.gs_base = src.orig_x0;
 }
 
 // ============================================================================
@@ -159,10 +218,10 @@ mod host_impl {
             *self.console_sink.write().unwrap_or_else(|e| e.into_inner()) = sink;
         }
 
-        pub fn read_backing(&self, backing: BackingId, offset: u64, dst: &mut [u8]) -> Option<()> {
+        pub fn read_backing(&self, region: RegionId, offset: u64, dst: &mut [u8]) -> Option<()> {
             let pages = {
                 let guard = self.regions.lock().unwrap();
-                Arc::clone(guard.get(&RegionId(backing.0))?)
+                Arc::clone(guard.get(&region)?)
             };
             let total_len = pages.len() * PAGE_SIZE;
             let off = usize::try_from(offset).ok()?;
@@ -208,6 +267,10 @@ mod host_impl {
             })
         }
 
+        fn alloc_backing(&self, len: usize) -> Result<HostRegion, HostError> {
+            self.alloc_region(len)
+        }
+
         fn map_readonly_private(
             &self,
             _source_id: u64,
@@ -226,6 +289,15 @@ mod host_impl {
                 .ok_or(HostError::NotFound)
         }
 
+        fn discard_pages(
+            &self,
+            _region: RegionId,
+            _page_offset: usize,
+            _page_count: usize,
+        ) -> Result<(), HostError> {
+            Err(HostError::Unsupported)
+        }
+
         fn dirty_pages(
             &self,
             _region: RegionId,
@@ -237,10 +309,21 @@ mod host_impl {
             Ok(0)
         }
 
+        fn fill_random(&self, buf: &mut [u8]) -> Result<(), HostError> {
+            for (i, b) in buf.iter_mut().enumerate() {
+                *b = 0x5Au8.wrapping_add(i as u8);
+            }
+            Ok(())
+        }
+
         fn monotonic_nanos(&self) -> u64 {
             let elapsed = self.start_instant.elapsed();
             let nanos = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
             self.mono_base_nanos.saturating_add(nanos)
+        }
+
+        fn boottime_nanos(&self) -> u64 {
+            self.monotonic_nanos()
         }
 
         fn realtime_nanos(&self) -> u64 {
@@ -295,12 +378,12 @@ pub use host_impl::ptrace_platform;
 pub use host_impl::mock_host;
 
 // ============================================================================
-// Portable StubPlatform & ScriptedPlatform (works with BOTH LinuxHost & MockHost)
+// Portable StubPlatform (works with BOTH LinuxHost & MockHost)
 // ============================================================================
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct MappedPageMeta {
-    pub backing: BackingId,
+    pub region: RegionId,
     pub offset: u64,
     pub prot: Prot,
 }
@@ -321,28 +404,27 @@ impl StubAddressSpace {
     }
 }
 
-pub type ScriptStep = Box<dyn FnMut(&StubAddressSpace, &mut Regs) -> Exit + Send>;
+pub type ScriptStep = Box<dyn FnMut(&StubAddressSpace, &mut Arm64Regs) -> Exit + Send>;
 
-pub struct StubVcpu {
-    pub id: VcpuId,
+struct StubVcpuState {
     steps: VecDeque<ScriptStep>,
     repeating_step: Option<ScriptStep>,
 }
 
-impl StubVcpu {
-    pub fn push_step<F>(&mut self, f: F)
-    where
-        F: FnMut(&StubAddressSpace, &mut Regs) -> Exit + Send + 'static,
-    {
-        self.steps.push_back(Box::new(f));
-    }
+struct StubVcpuEntry {
+    script: Mutex<StubVcpuState>,
+    fp: Mutex<[u8; Arm64FpState::SIZE]>,
+}
 
-    /// Install a repeating fallback step invoked whenever `steps` is empty.
-    pub fn set_repeating_step<F>(&mut self, f: F)
-    where
-        F: FnMut(&StubAddressSpace, &mut Regs) -> Exit + Send + 'static,
-    {
-        self.repeating_step = Some(Box::new(f));
+impl StubVcpuEntry {
+    fn new() -> Self {
+        Self {
+            script: Mutex::new(StubVcpuState {
+                steps: VecDeque::new(),
+                repeating_step: None,
+            }),
+            fp: Mutex::new([0u8; Arm64FpState::SIZE]),
+        }
     }
 }
 
@@ -387,6 +469,9 @@ impl KickSlot {
 /// (on x86-64 / macOS).
 pub struct StubPlatform {
     layout: AddressSpaceLayout,
+    next_space_id: AtomicU64,
+    spaces: RwLock<HashMap<SpaceId, Arc<StubAddressSpace>>>,
+    vcpus: RwLock<HashMap<VcpuId, Arc<StubVcpuEntry>>>,
     kicks: RwLock<HashMap<VcpuId, Arc<KickSlot>>>,
     wait_on_empty_script: AtomicBool,
 }
@@ -395,6 +480,9 @@ impl StubPlatform {
     pub fn new_arm64() -> Arc<Self> {
         Arc::new(Self {
             layout: ARM64_LAYOUT,
+            next_space_id: AtomicU64::new(1),
+            spaces: RwLock::new(HashMap::new()),
+            vcpus: RwLock::new(HashMap::new()),
             kicks: RwLock::new(HashMap::new()),
             wait_on_empty_script: AtomicBool::new(false),
         })
@@ -409,9 +497,64 @@ impl StubPlatform {
         self.kick_slot(id).wait_kicked();
     }
 
+    /// Enqueue a scripted step for `vcpu`.
+    pub fn push_step<F>(&self, vcpu: VcpuId, f: F)
+    where
+        F: FnMut(&StubAddressSpace, &mut Arm64Regs) -> Exit + Send + 'static,
+    {
+        let entry = self
+            .vcpus
+            .read()
+            .unwrap()
+            .get(&vcpu)
+            .cloned()
+            .expect("valid StubPlatform VcpuId");
+        entry.script.lock().unwrap().steps.push_back(Box::new(f));
+    }
+
+    /// Install a repeating fallback step invoked whenever `vcpu`'s step queue is empty.
+    pub fn set_repeating_step<F>(&self, vcpu: VcpuId, f: F)
+    where
+        F: FnMut(&StubAddressSpace, &mut Arm64Regs) -> Exit + Send + 'static,
+    {
+        let entry = self
+            .vcpus
+            .read()
+            .unwrap()
+            .get(&vcpu)
+            .cloned()
+            .expect("valid StubPlatform VcpuId");
+        entry.script.lock().unwrap().repeating_step = Some(Box::new(f));
+    }
+
+    /// Read the live FP/SIMD state currently held by `vcpu`.
+    pub fn read_fp_state(&self, vcpu: VcpuId) -> Arm64FpState {
+        let mut buf = [0u8; Arm64FpState::SIZE];
+        self.get_fp_state(vcpu, &mut buf).expect("get_fp_state");
+        Arm64FpState::from_le_bytes(&buf)
+    }
+
     fn kick_slot(&self, id: VcpuId) -> Arc<KickSlot> {
         let mut guard = self.kicks.write().unwrap();
         Arc::clone(guard.entry(id).or_insert_with(|| Arc::new(KickSlot::new())))
+    }
+
+    fn get_space(&self, space: SpaceId) -> Result<Arc<StubAddressSpace>, PlatformError> {
+        self.spaces
+            .read()
+            .unwrap()
+            .get(&space)
+            .cloned()
+            .ok_or(PlatformError::InvalidArgument)
+    }
+
+    fn get_vcpu(&self, vcpu: VcpuId) -> Result<Arc<StubVcpuEntry>, PlatformError> {
+        self.vcpus
+            .read()
+            .unwrap()
+            .get(&vcpu)
+            .cloned()
+            .ok_or(PlatformError::InvalidArgument)
     }
 
     fn validate_range(&self, at: GuestRange, allow_trampoline: bool) -> Result<(), PlatformError> {
@@ -433,15 +576,15 @@ impl StubPlatform {
 }
 
 impl Platform for StubPlatform {
-    type AddressSpace = StubAddressSpace;
-    type Vcpu = StubVcpu;
-
     fn caps(&self) -> PlatformCaps {
         PlatformCaps {
             arch: ArchKind::Arm64,
             cpu_feature_masking: false,
             native_dirty_tracking: false,
             precise_fault_access: false,
+            device_mapping: false,
+            vcpu_thread_movable: true,
+            fp_state: Arm64::DEFAULT_FP_LAYOUT,
         }
     }
 
@@ -449,26 +592,51 @@ impl Platform for StubPlatform {
         self.layout
     }
 
-    fn new_address_space(&self) -> Result<Self::AddressSpace, PlatformError> {
-        Ok(StubAddressSpace::new())
+    fn new_address_space(&self) -> Result<SpaceId, PlatformError> {
+        let id = SpaceId(self.next_space_id.fetch_add(1, Ordering::Relaxed));
+        self.spaces
+            .write()
+            .unwrap()
+            .insert(id, Arc::new(StubAddressSpace::new()));
+        Ok(id)
     }
 
-    fn new_vcpu(&self, cfg: &VcpuConfig) -> Result<Self::Vcpu, PlatformError> {
+    fn destroy_address_space(&self, space: SpaceId) -> Result<(), PlatformError> {
+        self.spaces
+            .write()
+            .unwrap()
+            .remove(&space)
+            .map(|_| ())
+            .ok_or(PlatformError::InvalidArgument)
+    }
+
+    fn new_vcpu(&self, cfg: &VcpuConfig) -> Result<VcpuId, PlatformError> {
+        let mut map = self.vcpus.write().unwrap();
+        if map.contains_key(&cfg.id) {
+            return Err(PlatformError::InvalidArgument);
+        }
         let _ = self.kick_slot(cfg.id);
-        Ok(StubVcpu {
-            id: cfg.id,
-            steps: VecDeque::new(),
-            repeating_step: None,
-        })
+        map.insert(cfg.id, Arc::new(StubVcpuEntry::new()));
+        Ok(cfg.id)
+    }
+
+    fn destroy_vcpu(&self, vcpu: VcpuId) -> Result<(), PlatformError> {
+        self.vcpus
+            .write()
+            .unwrap()
+            .remove(&vcpu)
+            .map(|_| ())
+            .ok_or(PlatformError::InvalidArgument)
     }
 
     fn map(
         &self,
-        space: &Self::AddressSpace,
+        space: SpaceId,
         at: GuestRange,
         src: MapSource,
         prot: Prot,
     ) -> Result<(), PlatformError> {
+        let space = self.get_space(space)?;
         self.validate_range(at, true)?;
         let MapSource::Extents(run) = src else {
             return Err(PlatformError::Unsupported);
@@ -480,7 +648,7 @@ impl Platform for StubPlatform {
             pages.insert(
                 va,
                 MappedPageMeta {
-                    backing: run.backing,
+                    region: run.region,
                     offset: run.offset + p * self.layout.page_size,
                     prot,
                 },
@@ -489,12 +657,8 @@ impl Platform for StubPlatform {
         Ok(())
     }
 
-    fn protect(
-        &self,
-        space: &Self::AddressSpace,
-        at: GuestRange,
-        prot: Prot,
-    ) -> Result<(), PlatformError> {
+    fn protect(&self, space: SpaceId, at: GuestRange, prot: Prot) -> Result<(), PlatformError> {
+        let space = self.get_space(space)?;
         self.validate_range(at, false)?;
         let mut pages = space.pages.write().unwrap();
         let page_count = at.len / self.layout.page_size;
@@ -507,7 +671,8 @@ impl Platform for StubPlatform {
         Ok(())
     }
 
-    fn unmap(&self, space: &Self::AddressSpace, at: GuestRange) -> Result<(), PlatformError> {
+    fn unmap(&self, space: SpaceId, at: GuestRange) -> Result<(), PlatformError> {
+        let space = self.get_space(space)?;
         self.validate_range(at, true)?;
         let mut pages = space.pages.write().unwrap();
         let page_count = at.len / self.layout.page_size;
@@ -520,19 +685,30 @@ impl Platform for StubPlatform {
 
     fn run(
         &self,
-        vcpu: &mut Self::Vcpu,
-        space: &Self::AddressSpace,
-        regs: &mut Regs,
+        vcpu: VcpuId,
+        space: SpaceId,
+        regs: &mut PlatformRegs,
     ) -> Result<Exit, PlatformError> {
-        let slot = self.kick_slot(vcpu.id);
+        let space = self.get_space(space)?;
+        let entry = self.get_vcpu(vcpu)?;
+        let slot = self.kick_slot(vcpu);
         if slot.take() {
             return Ok(Exit::Kicked);
         }
-        if let Some(mut step) = vcpu.steps.pop_front() {
-            return Ok(step(space, regs));
+        let mut arm_regs = platform_to_arm64_regs(regs);
+        let popped = entry.script.lock().unwrap().steps.pop_front();
+        if let Some(mut step) = popped {
+            let exit = step(&space, &mut arm_regs);
+            apply_arm64_to_platform_regs(regs, &arm_regs);
+            return Ok(exit);
         }
-        if let Some(step) = vcpu.repeating_step.as_mut() {
-            return Ok(step(space, regs));
+        {
+            let mut guard = entry.script.lock().unwrap();
+            if let Some(step) = guard.repeating_step.as_mut() {
+                let exit = step(&space, &mut arm_regs);
+                apply_arm64_to_platform_regs(regs, &arm_regs);
+                return Ok(exit);
+            }
         }
         if self.wait_on_empty_script.load(Ordering::Acquire) {
             slot.wait_kicked();
@@ -541,9 +717,33 @@ impl Platform for StubPlatform {
         Ok(Exit::Kicked)
     }
 
+    fn get_fp_state(&self, vcpu: VcpuId, out: &mut [u8]) -> Result<(), PlatformError> {
+        if out.len() < Arm64FpState::SIZE {
+            return Err(PlatformError::InvalidArgument);
+        }
+        let entry = self.get_vcpu(vcpu)?;
+        let fp = entry.fp.lock().unwrap();
+        out[..Arm64FpState::SIZE].copy_from_slice(&*fp);
+        Ok(())
+    }
+
+    fn set_fp_state(&self, vcpu: VcpuId, data: &[u8]) -> Result<(), PlatformError> {
+        if data.len() < Arm64FpState::SIZE {
+            return Err(PlatformError::InvalidArgument);
+        }
+        let entry = self.get_vcpu(vcpu)?;
+        let mut fp = entry.fp.lock().unwrap();
+        fp.copy_from_slice(&data[..Arm64FpState::SIZE]);
+        Ok(())
+    }
+
     fn kick(&self, vcpu: VcpuId) -> Result<(), PlatformError> {
         self.kick_slot(vcpu).latch();
         Ok(())
+    }
+
+    fn set_dirty_tracking(&self, _enabled: bool) -> Result<(), PlatformError> {
+        Err(PlatformError::Unsupported)
     }
 
     fn take_dirty(&self) -> Option<DirtyFrames> {
@@ -559,12 +759,10 @@ impl Platform for StubPlatform {
 pub struct Arm64MockPlatform {
     host: &'static host_impl::MockHost,
     layout: AddressSpaceLayout,
+    next_space_id: AtomicU64,
+    spaces: RwLock<HashMap<SpaceId, Arc<StubAddressSpace>>>,
+    vcpus: RwLock<HashMap<VcpuId, Arc<Mutex<[u8; Arm64FpState::SIZE]>>>>,
     kicks: RwLock<HashMap<VcpuId, Arc<KickSlot>>>,
-}
-
-#[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-pub struct Arm64MockVcpu {
-    pub id: VcpuId,
 }
 
 #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
@@ -573,6 +771,9 @@ impl Arm64MockPlatform {
         Arc::new(Self {
             host,
             layout: ARM64_LAYOUT,
+            next_space_id: AtomicU64::new(1),
+            spaces: RwLock::new(HashMap::new()),
+            vcpus: RwLock::new(HashMap::new()),
             kicks: RwLock::new(HashMap::new()),
         })
     }
@@ -582,8 +783,37 @@ impl Arm64MockPlatform {
         Arc::clone(guard.entry(id).or_insert_with(|| Arc::new(KickSlot::new())))
     }
 
+    fn get_space(&self, space: SpaceId) -> Result<Arc<StubAddressSpace>, PlatformError> {
+        self.spaces
+            .read()
+            .unwrap()
+            .get(&space)
+            .cloned()
+            .ok_or(PlatformError::InvalidArgument)
+    }
+
+    fn get_vcpu_fp(
+        &self,
+        vcpu: VcpuId,
+    ) -> Result<Arc<Mutex<[u8; Arm64FpState::SIZE]>>, PlatformError> {
+        self.vcpus
+            .read()
+            .unwrap()
+            .get(&vcpu)
+            .cloned()
+            .ok_or(PlatformError::InvalidArgument)
+    }
+
     /// Read a little-endian 32-bit AArch64 instruction from a mapped `Prot::EXEC` page.
-    pub fn fetch_insn(&self, space: &StubAddressSpace, pc: u64) -> Result<u32, Exit> {
+    pub fn fetch_insn(&self, space: SpaceId, pc: u64) -> Result<u32, Exit> {
+        let space = self.get_space(space).map_err(|_| Exit::Fault {
+            addr: pc,
+            access: Access::EXEC,
+        })?;
+        self.fetch_insn_space(&space, pc)
+    }
+
+    fn fetch_insn_space(&self, space: &StubAddressSpace, pc: u64) -> Result<u32, Exit> {
         let page_va = pc & !(self.layout.page_size - 1);
         let page_off = pc - page_va;
         let Some(meta) = space.lookup_page(page_va) else {
@@ -600,7 +830,7 @@ impl Arm64MockPlatform {
         }
         let mut bytes = [0u8; 4];
         self.host
-            .read_backing(meta.backing, meta.offset + page_off, &mut bytes)
+            .read_backing(meta.region, meta.offset + page_off, &mut bytes)
             .ok_or(Exit::Fault {
                 addr: pc,
                 access: Access::EXEC,
@@ -611,15 +841,15 @@ impl Arm64MockPlatform {
 
 #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
 impl Platform for Arm64MockPlatform {
-    type AddressSpace = StubAddressSpace;
-    type Vcpu = Arm64MockVcpu;
-
     fn caps(&self) -> PlatformCaps {
         PlatformCaps {
             arch: ArchKind::Arm64,
             cpu_feature_masking: false,
             native_dirty_tracking: false,
             precise_fault_access: false,
+            device_mapping: false,
+            vcpu_thread_movable: true,
+            fp_state: Arm64::DEFAULT_FP_LAYOUT,
         }
     }
 
@@ -627,22 +857,51 @@ impl Platform for Arm64MockPlatform {
         self.layout
     }
 
-    fn new_address_space(&self) -> Result<Self::AddressSpace, PlatformError> {
-        Ok(StubAddressSpace::new())
+    fn new_address_space(&self) -> Result<SpaceId, PlatformError> {
+        let id = SpaceId(self.next_space_id.fetch_add(1, Ordering::Relaxed));
+        self.spaces
+            .write()
+            .unwrap()
+            .insert(id, Arc::new(StubAddressSpace::new()));
+        Ok(id)
     }
 
-    fn new_vcpu(&self, cfg: &VcpuConfig) -> Result<Self::Vcpu, PlatformError> {
+    fn destroy_address_space(&self, space: SpaceId) -> Result<(), PlatformError> {
+        self.spaces
+            .write()
+            .unwrap()
+            .remove(&space)
+            .map(|_| ())
+            .ok_or(PlatformError::InvalidArgument)
+    }
+
+    fn new_vcpu(&self, cfg: &VcpuConfig) -> Result<VcpuId, PlatformError> {
+        let mut map = self.vcpus.write().unwrap();
+        if map.contains_key(&cfg.id) {
+            return Err(PlatformError::InvalidArgument);
+        }
         let _ = self.kick_slot(cfg.id);
-        Ok(Arm64MockVcpu { id: cfg.id })
+        map.insert(cfg.id, Arc::new(Mutex::new([0u8; Arm64FpState::SIZE])));
+        Ok(cfg.id)
+    }
+
+    fn destroy_vcpu(&self, vcpu: VcpuId) -> Result<(), PlatformError> {
+        self.vcpus
+            .write()
+            .unwrap()
+            .remove(&vcpu)
+            .map(|_| ())
+            .ok_or(PlatformError::InvalidArgument)
     }
 
     fn map(
         &self,
-        space: &Self::AddressSpace,
+        space: SpaceId,
         at: GuestRange,
         src: MapSource,
         prot: Prot,
     ) -> Result<(), PlatformError> {
+        let space = self.get_space(space)?;
         let MapSource::Extents(run) = src else {
             return Err(PlatformError::Unsupported);
         };
@@ -653,7 +912,7 @@ impl Platform for Arm64MockPlatform {
             pages.insert(
                 va,
                 MappedPageMeta {
-                    backing: run.backing,
+                    region: run.region,
                     offset: run.offset + p * self.layout.page_size,
                     prot,
                 },
@@ -662,12 +921,8 @@ impl Platform for Arm64MockPlatform {
         Ok(())
     }
 
-    fn protect(
-        &self,
-        space: &Self::AddressSpace,
-        at: GuestRange,
-        prot: Prot,
-    ) -> Result<(), PlatformError> {
+    fn protect(&self, space: SpaceId, at: GuestRange, prot: Prot) -> Result<(), PlatformError> {
+        let space = self.get_space(space)?;
         let mut pages = space.pages.write().unwrap();
         let page_count = at.len / self.layout.page_size;
         for p in 0..page_count {
@@ -679,7 +934,8 @@ impl Platform for Arm64MockPlatform {
         Ok(())
     }
 
-    fn unmap(&self, space: &Self::AddressSpace, at: GuestRange) -> Result<(), PlatformError> {
+    fn unmap(&self, space: SpaceId, at: GuestRange) -> Result<(), PlatformError> {
+        let space = self.get_space(space)?;
         let mut pages = space.pages.write().unwrap();
         let page_count = at.len / self.layout.page_size;
         for p in 0..page_count {
@@ -691,31 +947,39 @@ impl Platform for Arm64MockPlatform {
 
     fn run(
         &self,
-        vcpu: &mut Self::Vcpu,
-        space: &Self::AddressSpace,
-        regs: &mut Regs,
+        vcpu: VcpuId,
+        space: SpaceId,
+        regs: &mut PlatformRegs,
     ) -> Result<Exit, PlatformError> {
-        let slot = self.kick_slot(vcpu.id);
+        let space = self.get_space(space)?;
+        let _ = self.get_vcpu_fp(vcpu)?;
+        let slot = self.kick_slot(vcpu);
+        let mut arm_regs = platform_to_arm64_regs(regs);
         loop {
             if slot.take() {
+                apply_arm64_to_platform_regs(regs, &arm_regs);
                 return Ok(Exit::Kicked);
             }
-            let pc = regs.general.pt.pc;
-            let insn = match self.fetch_insn(space, pc) {
+            let pc = arm_regs.pt.pc;
+            let insn = match self.fetch_insn_space(&space, pc) {
                 Ok(w) => w,
-                Err(fault) => return Ok(fault),
+                Err(fault) => {
+                    apply_arm64_to_platform_regs(regs, &arm_regs);
+                    return Ok(fault);
+                }
             };
-            regs.general.pt.pc = pc.wrapping_add(4);
+            arm_regs.pt.pc = pc.wrapping_add(4);
 
             if insn == SVC_0_INSN {
+                apply_arm64_to_platform_regs(regs, &arm_regs);
                 return Ok(Exit::Syscall);
             }
             if insn == AARCH64_MOV_X0_SP {
-                regs.general.pt.x[0] = regs.general.pt.sp;
+                arm_regs.pt.x[0] = arm_regs.pt.sp;
                 continue;
             }
             if insn == AARCH64_RET {
-                regs.general.pt.pc = regs.general.pt.x[30];
+                arm_regs.pt.pc = arm_regs.pt.x[30];
                 continue;
             }
             // Decode `movz Xd, #imm16` (hw=00): top 11 bits == 0b1101_0010_100
@@ -723,17 +987,42 @@ impl Platform for Arm64MockPlatform {
                 let rd = (insn & 0x1F) as usize;
                 let imm16 = ((insn >> 5) & 0xFFFF) as u64;
                 if rd < 31 {
-                    regs.general.pt.x[rd] = imm16;
+                    arm_regs.pt.x[rd] = imm16;
                 }
                 continue;
             }
+            apply_arm64_to_platform_regs(regs, &arm_regs);
             return Err(PlatformError::Unsupported);
         }
+    }
+
+    fn get_fp_state(&self, vcpu: VcpuId, out: &mut [u8]) -> Result<(), PlatformError> {
+        if out.len() < Arm64FpState::SIZE {
+            return Err(PlatformError::InvalidArgument);
+        }
+        let fp = self.get_vcpu_fp(vcpu)?;
+        let guard = fp.lock().unwrap();
+        out[..Arm64FpState::SIZE].copy_from_slice(&*guard);
+        Ok(())
+    }
+
+    fn set_fp_state(&self, vcpu: VcpuId, data: &[u8]) -> Result<(), PlatformError> {
+        if data.len() < Arm64FpState::SIZE {
+            return Err(PlatformError::InvalidArgument);
+        }
+        let fp = self.get_vcpu_fp(vcpu)?;
+        let mut guard = fp.lock().unwrap();
+        guard.copy_from_slice(&data[..Arm64FpState::SIZE]);
+        Ok(())
     }
 
     fn kick(&self, vcpu: VcpuId) -> Result<(), PlatformError> {
         self.kick_slot(vcpu).latch();
         Ok(())
+    }
+
+    fn set_dirty_tracking(&self, _enabled: bool) -> Result<(), PlatformError> {
+        Err(PlatformError::Unsupported)
     }
 
     fn take_dirty(&self) -> Option<DirtyFrames> {

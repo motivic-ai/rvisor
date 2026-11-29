@@ -47,8 +47,8 @@ fn r7a_static_elf_loader_maps_segments_stack_auxv_and_trampoline() {
 
     // (4) Initial pc equals ELF entry point.
     assert_eq!(loaded.entry_point, parsed.ehdr.e_entry + loaded.load_bias);
-    assert_eq!(loaded.initial_regs.general.pt.pc, loaded.entry_point);
-    assert_eq!(loaded.initial_regs.general.pt.sp, loaded.initial_sp);
+    assert_eq!(loaded.initial_regs.pt.pc, loaded.entry_point);
+    assert_eq!(loaded.initial_regs.pt.sp, loaded.initial_sp);
 
     // (1) Every PT_LOAD segment is mapped with matching R/W/X permissions and zero-filled BSS.
     let mut verified_bss = false;
@@ -341,7 +341,7 @@ fn r7a_run_loop_executes_arm64_guest_to_exit_group_on_linux() {
     )
     .expect("load minimal arm64 ELF64");
     env.tasks
-        .store_regs(env.owner.as_mut().unwrap(), loaded.initial_regs);
+        .store_general_regs(env.owner.as_mut().unwrap(), loaded.initial_regs);
 
     // Enqueue a deferred item onto the task's private DeferredList so we verify the
     // run loop drains it with held_lock_count() == 0 on syscall exit!
@@ -389,11 +389,11 @@ fn r7a_run_loop_executes_arm64_guest_to_exit_group_on_linux() {
         .mm
         .platform_space(env.as_handle)
         .expect("platform_space");
-    let mut vcpu = env
+    let vcpu = env
         .platform
         .new_vcpu(&VcpuConfig {
             id: common::next_vcpu_id(),
-            cpu_feature_mask: [0; 4],
+            cpu_features: Default::default(),
         })
         .expect("new_vcpu");
 
@@ -403,8 +403,8 @@ fn r7a_run_loop_executes_arm64_guest_to_exit_group_on_linux() {
         env.platform.as_ref(),
         &env.mm,
         &env.tasks,
-        &mut vcpu,
-        &pspace,
+        vcpu,
+        pspace,
         owner,
         env.thread_group,
         env.as_handle,
@@ -412,6 +412,7 @@ fn r7a_run_loop_executes_arm64_guest_to_exit_group_on_linux() {
         &mut hooks,
     )
     .expect("run_task_loop_with_hooks");
+    let _ = env.platform.destroy_vcpu(vcpu);
     env.owner = Some(outcome.owner);
 
     assert_eq!(outcome.exit, TaskExit::GroupExited(42));

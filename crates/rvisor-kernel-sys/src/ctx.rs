@@ -9,9 +9,9 @@ use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_abi::signal::{KernelSigAction, SigSet};
 use rvisor_kernel_abi::time::Timespec;
 use rvisor_kernel_arch::AddressSpaceLayout;
-use rvisor_kernel_core::Platform;
 use rvisor_kernel_core::kind::{AddressSpace, Task, ThreadGroup};
-use rvisor_kernel_mm::{MmError, MmManager};
+use rvisor_kernel_core::{Access, Platform};
+use rvisor_kernel_mm::{FaultError, FaultResolution, MmError, MmManager};
 use rvisor_kernel_table::{DeferredList, Handle, PrivateOwner, RegisteredThread};
 use rvisor_kernel_task::TaskTables;
 
@@ -86,6 +86,14 @@ pub trait GuestMm: Send + Sync {
         guest_addr: u64,
         len: usize,
     ) -> Result<(), MmError>;
+
+    /// Resolve a guest page fault on `as_handle` (demand-zero allocation or CoW break).
+    fn handle_fault(
+        &self,
+        as_handle: Handle<AddressSpace>,
+        addr: u64,
+        access: Access,
+    ) -> Result<FaultResolution, FaultError>;
 }
 
 impl<P: Platform> GuestMm for MmManager<P> {
@@ -173,6 +181,16 @@ impl<P: Platform> GuestMm for MmManager<P> {
         len: usize,
     ) -> Result<(), MmError> {
         MmManager::zero_user(self, as_handle, guest_addr, len)
+    }
+
+    #[inline]
+    fn handle_fault(
+        &self,
+        as_handle: Handle<AddressSpace>,
+        addr: u64,
+        access: Access,
+    ) -> Result<FaultResolution, FaultError> {
+        MmManager::handle_fault(self, as_handle, addr, access)
     }
 }
 

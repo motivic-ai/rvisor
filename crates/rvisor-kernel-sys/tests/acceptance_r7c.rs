@@ -5,14 +5,15 @@
 
 mod common;
 
+use std::sync::Arc;
+
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_abi::mm::{MAP_ANONYMOUS, MAP_PRIVATE, PROT_READ, PROT_WRITE};
 use rvisor_kernel_abi::signal::{
     KernelSigAction, SA_RESTART, SA_RESTORER, SA_SIGINFO, SIG_BLOCK, SIG_DFL, SIG_SETMASK,
     SIG_UNBLOCK, SIGKILL, SIGSTOP, SIGTERM, SIGUSR1, SIGUSR2, SigInfo, SigSet,
 };
-use rvisor_kernel_arch::Regs;
-use rvisor_kernel_arch::arm64::{ARM64_LAYOUT, syscall};
+use rvisor_kernel_arch::arm64::{ARM64_LAYOUT, FpState, Regs, syscall};
 use rvisor_kernel_core::{Exit, Platform, VcpuConfig};
 use rvisor_kernel_sys::{
     DEFAULT_STACK_SIZE, SyscallArgs, SyscallOutcome, TaskExit, deliver_pending_signals,
@@ -416,16 +417,18 @@ fn r7c_rt_sigreturn_restores_context_without_clobbering_x0() {
 
     let sentinel_x0 = 0x1122_3344_5566_7788u64;
     let mut pre_regs = Regs::default();
-    pre_regs.general.pt.x[0] = sentinel_x0;
-    pre_regs.general.pt.x[1] = 0xAAAA_BBBB_CCCC_DDDD;
-    pre_regs.general.pt.x[29] = 0x0000_7EFF_FEFF_F000;
-    pre_regs.general.pt.sp = ARM64_LAYOUT.default_stack_top - 64;
-    pre_regs.general.pt.pc = 0x0000_0000_0040_1000;
-    pre_regs.general.pt.pstate = 0x6000_0000;
-    pre_regs.fp.vregs[5] = [0x0123_4567_89AB_CDEF, 0xFEDC_BA98_7654_3210];
-    pre_regs.fp.fpsr = 0x0000_0007;
-    pre_regs.fp.fpcr = 0x0100_0000;
-    env.tasks.store_regs(env.owner.as_mut().unwrap(), pre_regs);
+    pre_regs.pt.x[0] = sentinel_x0;
+    pre_regs.pt.x[1] = 0xAAAA_BBBB_CCCC_DDDD;
+    pre_regs.pt.x[29] = 0x0000_7EFF_FEFF_F000;
+    pre_regs.pt.sp = ARM64_LAYOUT.default_stack_top - 64;
+    pre_regs.pt.pc = 0x0000_0000_0040_1000;
+    pre_regs.pt.pstate = 0x6000_0000;
+    let mut pre_fp = FpState::default();
+    pre_fp.vregs[5] = [0x0123_4567_89AB_CDEF, 0xFEDC_BA98_7654_3210];
+    pre_fp.fpsr = 0x0000_0007;
+    pre_fp.fpcr = 0x0100_0000;
+    env.tasks
+        .store_regs(env.owner.as_mut().unwrap(), pre_regs, pre_fp);
 
     // Deliver SIGUSR1 so guest enters handler with a real `rt_sigframe` on stack.
     env.tasks
@@ -449,38 +452,45 @@ fn r7c_rt_sigreturn_restores_context_without_clobbering_x0() {
     ));
 
     // Execute rt_sigreturn through the REAL `run_task_loop` so we prove end-to-end
-    // that the run loop observes `NoWriteReturn` and NEVER overwrites restored `x0` with 0!
+    // that the run loop observes `NoWriteReturn`, NEVER overwrites restored `x0`
+    // with 0, and pushes the restored FP state onto the live vCPU via `set_fp_state`!
     let pspace = env.mm.platform_space(env.as_handle).unwrap();
-    let mut vcpu = env
+    let vcpu = env
         .platform
         .new_vcpu(&VcpuConfig {
             id: common::next_vcpu_id(),
-            cpu_feature_mask: [0; 4],
+            cpu_features: Default::default(),
         })
         .unwrap();
 
     // Step 1: handler executes `rt_sigreturn` (syscall 139).
-    vcpu.push_step(move |_, regs| {
-        assert_eq!(regs.general.pt.pc, handler_va);
-        assert_eq!(regs.general.pt.x[0], SIGUSR1 as u64);
-        regs.general.pt.x[8] = syscall::SYS_RT_SIGRETURN;
+    env.platform.push_step(vcpu, move |_, regs| {
+        assert_eq!(regs.pt.pc, handler_va);
+        assert_eq!(regs.pt.x[0], SIGUSR1 as u64);
+        regs.pt.x[8] = syscall::SYS_RT_SIGRETURN;
         Exit::Syscall
     });
-    // Step 2: back in pre-signal context! Verify exact x0 (NOT 0!), pc, sp, pstate, and FpState!
-    vcpu.push_step(move |_, regs| {
+    // Step 2: back in pre-signal context! Verify exact x0 (NOT 0!), pc, sp, pstate,
+    // and live vCPU FpState pushed via `Platform::set_fp_state`!
+    let plat_check = Arc::clone(&env.platform);
+    env.platform.push_step(vcpu, move |_, regs| {
         assert_eq!(
-            regs.general.pt.x[0], sentinel_x0,
+            regs.pt.x[0], sentinel_x0,
             "run loop MUST NOT overwrite restored x0 with 0 after rt_sigreturn"
         );
-        assert_eq!(regs.general.pt.x[1], pre_regs.general.pt.x[1]);
-        assert_eq!(regs.general.pt.x[29], pre_regs.general.pt.x[29]);
-        assert_eq!(regs.general.pt.sp, pre_regs.general.pt.sp);
-        assert_eq!(regs.general.pt.pc, pre_regs.general.pt.pc);
-        assert_eq!(regs.general.pt.pstate, pre_regs.general.pt.pstate);
-        assert_eq!(regs.fp, pre_regs.fp);
+        assert_eq!(regs.pt.x[1], pre_regs.pt.x[1]);
+        assert_eq!(regs.pt.x[29], pre_regs.pt.x[29]);
+        assert_eq!(regs.pt.sp, pre_regs.pt.sp);
+        assert_eq!(regs.pt.pc, pre_regs.pt.pc);
+        assert_eq!(regs.pt.pstate, pre_regs.pt.pstate);
+        assert_eq!(
+            plat_check.read_fp_state(vcpu),
+            pre_fp,
+            "run loop must push restored FpState via Platform::set_fp_state after rt_sigreturn"
+        );
 
-        regs.general.pt.x[0] = 0;
-        regs.general.pt.x[8] = syscall::SYS_EXIT_GROUP;
+        regs.pt.x[0] = 0;
+        regs.pt.x[8] = syscall::SYS_EXIT_GROUP;
         Exit::Syscall
     });
 
@@ -489,17 +499,19 @@ fn r7c_rt_sigreturn_restores_context_without_clobbering_x0() {
         env.platform.as_ref(),
         &env.mm,
         &env.tasks,
-        &mut vcpu,
-        &pspace,
+        vcpu,
+        pspace,
         owner,
         env.thread_group,
         env.as_handle,
         &mut env.thread,
     )
     .expect("run_task_loop");
+    let _ = env.platform.destroy_vcpu(vcpu);
     env.owner = Some(out.owner);
     assert_eq!(out.exit, TaskExit::GroupExited(0));
     assert_eq!(env.tasks.blocked_mask(env.owner_ref()), pre_mask);
+    assert_eq!(env.tasks.fp_state(env.owner_ref()).to_arch(), pre_fp);
 
     env.teardown();
 }

@@ -8,7 +8,7 @@ use rvisor_kernel_abi::signal::{
 };
 use rvisor_kernel_arch::SignalFrameLayout;
 use rvisor_kernel_arch::arm64::{
-    RT_SIGFRAME_SIZE, SYSCALL_INSN_LEN, build_rt_sigframe_into, parse_rt_sigframe_at,
+    FpState, RT_SIGFRAME_SIZE, SYSCALL_INSN_LEN, build_rt_sigframe_into, parse_rt_sigframe_at,
     validate_frame_addr,
 };
 use rvisor_kernel_core::kind::{AddressSpace, Task, ThreadGroup};
@@ -173,7 +173,7 @@ pub fn deliver_pending_signals(
                 // `interrupted` regs WITHOUT mutating `owner` yet, so a stack-overflow
                 // `copy_out` failure never leaves `owner` half-mutated for a forced
                 // `SA_ONSTACK` `SIGSEGV` handler.
-                let mut interrupted = tasks.load_regs(owner);
+                let (mut interrupted, interrupted_fp) = tasks.load_regs(owner);
                 let restart_commit = if let Some(kind) = restart {
                     let should_restart = match kind {
                         RestartKind::NoIntr | RestartKind::StopTheWorld => true,
@@ -181,18 +181,17 @@ pub fn deliver_pending_signals(
                         RestartKind::NoHand | RestartKind::RestartBlock => false,
                     };
                     if should_restart {
-                        let syscall_nr = interrupted.general.pt.x[8];
-                        let post_svc_pc = interrupted.general.pt.pc;
-                        interrupted.general.pt.pc =
-                            interrupted.general.pt.pc.wrapping_sub(SYSCALL_INSN_LEN);
-                        interrupted.general.pt.x[0] = interrupted.general.orig_x0;
+                        let syscall_nr = interrupted.pt.x[8];
+                        let post_svc_pc = interrupted.pt.pc;
+                        interrupted.pt.pc = interrupted.pt.pc.wrapping_sub(SYSCALL_INSN_LEN);
+                        interrupted.pt.x[0] = interrupted.orig_x0;
                         Some(RestartCommit::Arm {
                             kind,
                             syscall_nr,
                             post_svc_pc,
                         })
                     } else {
-                        interrupted.general.pt.x[0] = Errno::EINTR.to_syscall_ret();
+                        interrupted.pt.x[0] = Errno::EINTR.to_syscall_ret();
                         Some(RestartCommit::Clear)
                     }
                 } else {
@@ -214,7 +213,7 @@ pub fn deliver_pending_signals(
                 // Align `SS_ONSTACK` boundary with `rvisor-kernel-arch` (`select_sigframe_addr`):
                 // inclusive of `altstack.sp + altstack.size` (checked_add).
                 let mut altstack = tasks.private_state(owner).signal_stack();
-                let cur_sp = interrupted.general.pt.sp;
+                let cur_sp = interrupted.pt.sp;
                 let on_sig_stack = (altstack.flags & SS_DISABLE) == 0
                     && altstack.size > 0
                     && altstack
@@ -228,6 +227,7 @@ pub fn deliver_pending_signals(
                 let mut frame_buf = [0u8; RT_SIGFRAME_SIZE];
                 let (layout, handler_regs) = match build_rt_sigframe_into(
                     &interrupted,
+                    &interrupted_fp,
                     &sig.info,
                     &sig.action,
                     old_mask_for_frame,
@@ -285,7 +285,7 @@ pub fn deliver_pending_signals(
                 }
 
                 // `copy_out` succeeded: atomically commit `RestartRecord`, handler entry
-                // registers (including cleared FP state), and updated blocked mask.
+                // registers (with clean default FP state), and updated blocked mask.
                 let _ = restart.take();
                 match restart_commit {
                     Some(RestartCommit::Arm {
@@ -306,7 +306,7 @@ pub fn deliver_pending_signals(
                     None => {}
                 }
 
-                tasks.store_regs(owner, handler_regs);
+                tasks.store_regs(owner, handler_regs, FpState::default());
                 let cur_blocked = tasks.blocked_mask(owner);
                 let mut handler_mask = cur_blocked.union(sig.action.mask);
                 if (sig.action.flags & SA_NODEFER) == 0 {
@@ -407,7 +407,7 @@ pub fn handle_rt_sigreturn(ctx: &mut SyscallCtx<'_>) -> SyscallOutcome {
         }
     };
 
-    ctx.tasks.store_regs(ctx.owner, restored.regs);
+    ctx.tasks.store_regs(ctx.owner, restored.regs, restored.fp);
     ctx.tasks.set_blocked_mask(ctx.owner, restored.sigmask);
 
     // Best-effort altstack restoration (masking runtime-only SS_ONSTACK flag).
@@ -417,7 +417,7 @@ pub fn handle_rt_sigreturn(ctx: &mut SyscallCtx<'_>) -> SyscallOutcome {
     };
     let _ = ctx
         .tasks
-        .sigaltstack(ctx.owner, Some(restored_ss), restored.regs.general.pt.sp);
+        .sigaltstack(ctx.owner, Some(restored_ss), restored.regs.pt.sp);
 
     SyscallOutcome::NoWriteReturn
 }

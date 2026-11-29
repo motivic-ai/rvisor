@@ -27,8 +27,9 @@ use rvisor_kernel_abi::signal::{
     SignalStack,
 };
 use rvisor_kernel_abi::time::{NANOS_PER_SEC, Timespec};
-use rvisor_kernel_arch::Regs;
-use rvisor_kernel_arch::arm64::{ARM64_LAYOUT, RT_SIGFRAME_SIZE, parse_rt_sigframe_at, syscall};
+use rvisor_kernel_arch::arm64::{
+    ARM64_LAYOUT, RT_SIGFRAME_SIZE, Regs, parse_rt_sigframe_at, syscall,
+};
 use rvisor_kernel_arch::stack::{ELF64_EHDR_SIZE, ELF64_PHDR_SIZE, Elf64Ehdr, Elf64Phdr};
 use rvisor_kernel_core::{Access, Exit, Platform, SignalInfo, VcpuConfig};
 use rvisor_kernel_sys::signal::arm_syscall_restart;
@@ -154,14 +155,14 @@ fn run_loop_fault_and_trap_deliver_sigsegv_and_sigill() {
     {
         let mut env = TestKernelEnv::new_stub();
         let pspace = env.mm.platform_space(env.as_handle).unwrap();
-        let mut vcpu = env
+        let vcpu = env
             .platform
             .new_vcpu(&VcpuConfig {
                 id: common::next_vcpu_id(),
-                cpu_feature_mask: [0; 4],
+                cpu_features: Default::default(),
             })
             .unwrap();
-        vcpu.push_step(|_, _| Exit::Fault {
+        env.platform.push_step(vcpu, |_, _| Exit::Fault {
             addr: 0x0000_0000_0000_0040,
             access: Access::READ,
         });
@@ -171,8 +172,8 @@ fn run_loop_fault_and_trap_deliver_sigsegv_and_sigill() {
             env.platform.as_ref(),
             &env.mm,
             &env.tasks,
-            &mut vcpu,
-            &pspace,
+            vcpu,
+            pspace,
             owner,
             env.thread_group,
             env.as_handle,
@@ -218,31 +219,29 @@ fn run_loop_fault_and_trap_deliver_sigsegv_and_sigill() {
             .unwrap();
 
         let mut init_regs = Regs::default();
-        init_regs.general.pt.sp = ARM64_LAYOUT.default_stack_top - 64;
-        init_regs.general.pt.pc = 0x0000_0000_0040_1000;
-        env.tasks.store_regs(env.owner.as_mut().unwrap(), init_regs);
+        init_regs.pt.sp = ARM64_LAYOUT.default_stack_top - 64;
+        init_regs.pt.pc = 0x0000_0000_0040_1000;
+        env.tasks
+            .store_general_regs(env.owner.as_mut().unwrap(), init_regs);
 
         let pspace = env.mm.platform_space(env.as_handle).unwrap();
-        let mut vcpu = env
+        let vcpu = env
             .platform
             .new_vcpu(&VcpuConfig {
                 id: common::next_vcpu_id(),
-                cpu_feature_mask: [0; 4],
+                cpu_features: Default::default(),
             })
             .unwrap();
-        vcpu.push_step(|_, _| Exit::Fault {
+        env.platform.push_step(vcpu, |_, _| Exit::Fault {
             addr: 0x0000_0000_dead_0000,
             access: Access::WRITE,
         });
-        vcpu.push_step(move |_, regs| {
-            assert_eq!(regs.general.pt.pc, handler_va);
-            assert_eq!(regs.general.pt.x[0], SIGSEGV as u64);
-            assert_eq!(
-                regs.general.pt.x[30],
-                ARM64_LAYOUT.sigreturn_trampoline_addr
-            );
-            regs.general.pt.x[0] = 77;
-            regs.general.pt.x[8] = syscall::SYS_EXIT_GROUP;
+        env.platform.push_step(vcpu, move |_, regs| {
+            assert_eq!(regs.pt.pc, handler_va);
+            assert_eq!(regs.pt.x[0], SIGSEGV as u64);
+            assert_eq!(regs.pt.x[30], ARM64_LAYOUT.sigreturn_trampoline_addr);
+            regs.pt.x[0] = 77;
+            regs.pt.x[8] = syscall::SYS_EXIT_GROUP;
             Exit::Syscall
         });
 
@@ -251,8 +250,8 @@ fn run_loop_fault_and_trap_deliver_sigsegv_and_sigill() {
             env.platform.as_ref(),
             &env.mm,
             &env.tasks,
-            &mut vcpu,
-            &pspace,
+            vcpu,
+            pspace,
             owner,
             env.thread_group,
             env.as_handle,
@@ -269,14 +268,14 @@ fn run_loop_fault_and_trap_deliver_sigsegv_and_sigill() {
     {
         let mut env = TestKernelEnv::new_stub();
         let pspace = env.mm.platform_space(env.as_handle).unwrap();
-        let mut vcpu = env
+        let vcpu = env
             .platform
             .new_vcpu(&VcpuConfig {
                 id: common::next_vcpu_id(),
-                cpu_feature_mask: [0; 4],
+                cpu_features: Default::default(),
             })
             .unwrap();
-        vcpu.push_step(|_, _| {
+        env.platform.push_step(vcpu, |_, _| {
             Exit::Signal(SignalInfo {
                 signo: SIGILL,
                 code: 1,
@@ -289,8 +288,8 @@ fn run_loop_fault_and_trap_deliver_sigsegv_and_sigill() {
             env.platform.as_ref(),
             &env.mm,
             &env.tasks,
-            &mut vcpu,
-            &pspace,
+            vcpu,
+            pspace,
             owner,
             env.thread_group,
             env.as_handle,
@@ -339,24 +338,25 @@ fn task_control_terminate_graceful_sigterm_and_sigkill_escalation() {
             )
             .unwrap();
         let mut init_regs = Regs::default();
-        init_regs.general.pt.sp = ARM64_LAYOUT.default_stack_top - 64;
-        init_regs.general.pt.pc = 0x0000_0000_0040_1000;
-        env.tasks.store_regs(env.owner.as_mut().unwrap(), init_regs);
+        init_regs.pt.sp = ARM64_LAYOUT.default_stack_top - 64;
+        init_regs.pt.pc = 0x0000_0000_0040_1000;
+        env.tasks
+            .store_general_regs(env.owner.as_mut().unwrap(), init_regs);
 
         let pspace = env.mm.platform_space(env.as_handle).unwrap();
         let vcpu_id = common::next_vcpu_id();
-        let mut vcpu = env
+        let vcpu = env
             .platform
             .new_vcpu(&VcpuConfig {
                 id: vcpu_id,
-                cpu_feature_mask: [0; 4],
+                cpu_features: Default::default(),
             })
             .unwrap();
 
         // After SIGTERM is delivered and pc == handler_va, guest calls exit_group(0).
         // First step parks waiting for kick; once kicked, handler entry executes on step 2.
         let control = TaskControl::new(
-            Arc::clone(&env.platform),
+            Arc::clone(&env.platform) as Arc<dyn Platform>,
             Arc::clone(&env.tasks),
             env.thread_group,
             vcpu_id,
@@ -372,10 +372,10 @@ fn task_control_terminate_graceful_sigterm_and_sigkill_escalation() {
         // Deterministic wait: keep blocking for a kick while `pc != handler_va`,
         // then immediately call `exit_group(0)` once SIGTERM enters `handler_va`.
         let plat_ref = Arc::clone(&env.platform);
-        vcpu.set_repeating_step(move |_, regs| {
-            if regs.general.pt.pc == handler_va {
-                regs.general.pt.x[0] = 0;
-                regs.general.pt.x[8] = syscall::SYS_EXIT_GROUP;
+        env.platform.set_repeating_step(vcpu, move |_, regs| {
+            if regs.pt.pc == handler_va {
+                regs.pt.x[0] = 0;
+                regs.pt.x[8] = syscall::SYS_EXIT_GROUP;
                 Exit::Syscall
             } else {
                 plat_ref.wait_for_kick(vcpu_id);
@@ -388,8 +388,8 @@ fn task_control_terminate_graceful_sigterm_and_sigkill_escalation() {
             env.platform.as_ref(),
             &env.mm,
             &env.tasks,
-            &mut vcpu,
-            &pspace,
+            vcpu,
+            pspace,
             owner,
             env.thread_group,
             env.as_handle,
@@ -414,16 +414,16 @@ fn task_control_terminate_graceful_sigterm_and_sigkill_escalation() {
 
         let pspace = env.mm.platform_space(env.as_handle).unwrap();
         let vcpu_id = common::next_vcpu_id();
-        let mut vcpu = env
+        let vcpu = env
             .platform
             .new_vcpu(&VcpuConfig {
                 id: vcpu_id,
-                cpu_feature_mask: [0; 4],
+                cpu_features: Default::default(),
             })
             .unwrap();
 
         let control = TaskControl::new(
-            Arc::clone(&env.platform),
+            Arc::clone(&env.platform) as Arc<dyn Platform>,
             Arc::clone(&env.tasks),
             env.thread_group,
             vcpu_id,
@@ -441,8 +441,8 @@ fn task_control_terminate_graceful_sigterm_and_sigkill_escalation() {
             env.platform.as_ref(),
             &env.mm,
             &env.tasks,
-            &mut vcpu,
-            &pspace,
+            vcpu,
+            pspace,
             owner,
             env.thread_group,
             env.as_handle,
@@ -784,12 +784,13 @@ fn arm_syscall_restart_populates_syscall_nr_and_pc_without_prior_arm() {
     // 1. Direct `arm_syscall_restart` on an unarmed RestartRecord populates `syscall_nr`
     //    and `pinned_aux` (post-`svc` PC) automatically from guest regs!
     let mut r0 = Regs::default();
-    r0.general.pt.sp = ARM64_LAYOUT.default_stack_top - 64;
-    r0.general.pt.pc = 0x0000_0000_0040_1004;
-    r0.general.pt.x[0] = 0x1111;
-    r0.general.pt.x[8] = syscall::SYS_GETPID;
-    r0.general.orig_x0 = 0x1111;
-    env.tasks.store_regs(env.owner.as_mut().unwrap(), r0);
+    r0.pt.sp = ARM64_LAYOUT.default_stack_top - 64;
+    r0.pt.pc = 0x0000_0000_0040_1004;
+    r0.pt.x[0] = 0x1111;
+    r0.pt.x[8] = syscall::SYS_GETPID;
+    r0.orig_x0 = 0x1111;
+    env.tasks
+        .store_general_regs(env.owner.as_mut().unwrap(), r0);
     assert!(!env.tasks.restart_record(env.owner_ref()).is_active());
 
     arm_syscall_restart(
@@ -816,12 +817,13 @@ fn arm_syscall_restart_populates_syscall_nr_and_pc_without_prior_arm() {
     //    manual `rec.arm(...)` populates `syscall_nr` and `pinned_aux`, sets
     //    `bypass_seccomp == true` on exact re-entry, and clears on completion!
     let mut r1 = Regs::default();
-    r1.general.pt.sp = ARM64_LAYOUT.default_stack_top - 64;
-    r1.general.pt.pc = 0x0000_0000_0040_2004;
-    r1.general.pt.x[0] = 0x2222;
-    r1.general.pt.x[8] = syscall::SYS_GETPID;
-    r1.general.orig_x0 = 0x2222;
-    env.tasks.store_regs(env.owner.as_mut().unwrap(), r1);
+    r1.pt.sp = ARM64_LAYOUT.default_stack_top - 64;
+    r1.pt.pc = 0x0000_0000_0040_2004;
+    r1.pt.x[0] = 0x2222;
+    r1.pt.x[8] = syscall::SYS_GETPID;
+    r1.orig_x0 = 0x2222;
+    env.tasks
+        .store_general_regs(env.owner.as_mut().unwrap(), r1);
 
     env.tasks
         .queue_task_signal(env.task, SIGUSR1, SigInfo::default(), &env.thread)
@@ -845,38 +847,38 @@ fn arm_syscall_restart_populates_syscall_nr_and_pc_without_prior_arm() {
     }
 
     let pspace = env.mm.platform_space(env.as_handle).unwrap();
-    let mut vcpu = env
+    let vcpu = env
         .platform
         .new_vcpu(&VcpuConfig {
             id: common::next_vcpu_id(),
-            cpu_feature_mask: [0; 4],
+            cpu_features: Default::default(),
         })
         .unwrap();
 
     // Step 1: inside handler -> rt_sigreturn.
-    vcpu.push_step(move |_, regs| {
-        assert_eq!(regs.general.pt.pc, handler_va);
-        regs.general.pt.x[8] = syscall::SYS_RT_SIGRETURN;
+    env.platform.push_step(vcpu, move |_, regs| {
+        assert_eq!(regs.pt.pc, handler_va);
+        regs.pt.x[8] = syscall::SYS_RT_SIGRETURN;
         Exit::Syscall
     });
     // Step 2: restarted SYS_GETPID at rewound PC 0x40_2000 -> post-svc PC 0x40_2004.
-    vcpu.push_step(|_, regs| {
-        assert_eq!(regs.general.pt.pc, 0x0000_0000_0040_2000);
-        assert_eq!(regs.general.pt.x[0], 0x2222);
-        regs.general.pt.pc += 4;
-        regs.general.pt.x[8] = syscall::SYS_GETPID;
+    env.platform.push_step(vcpu, |_, regs| {
+        assert_eq!(regs.pt.pc, 0x0000_0000_0040_2000);
+        assert_eq!(regs.pt.x[0], 0x2222);
+        regs.pt.pc += 4;
+        regs.pt.x[8] = syscall::SYS_GETPID;
         Exit::Syscall
     });
     // Step 3: fresh SYS_GETPID at the same PC after restart cleared -> bypass_seccomp must be false!
-    vcpu.push_step(|_, regs| {
-        regs.general.pt.pc = 0x0000_0000_0040_2004;
-        regs.general.pt.x[8] = syscall::SYS_GETPID;
+    env.platform.push_step(vcpu, |_, regs| {
+        regs.pt.pc = 0x0000_0000_0040_2004;
+        regs.pt.x[8] = syscall::SYS_GETPID;
         Exit::Syscall
     });
     // Step 4: exit_group(0).
-    vcpu.push_step(|_, regs| {
-        regs.general.pt.x[0] = 0;
-        regs.general.pt.x[8] = syscall::SYS_EXIT_GROUP;
+    env.platform.push_step(vcpu, |_, regs| {
+        regs.pt.x[0] = 0;
+        regs.pt.x[8] = syscall::SYS_EXIT_GROUP;
         Exit::Syscall
     });
 
@@ -904,8 +906,8 @@ fn arm_syscall_restart_populates_syscall_nr_and_pc_without_prior_arm() {
         env.platform.as_ref(),
         &env.mm,
         &env.tasks,
-        &mut vcpu,
-        &pspace,
+        vcpu,
+        pspace,
         owner,
         env.thread_group,
         env.as_handle,
@@ -993,13 +995,13 @@ fn restart_record_pc_matching_isolates_handler_and_siglongjmp_syscalls() {
         let outer_deadline = ClockId::Monotonic.deadline_after(60_000_000);
         {
             let mut r = Regs::default();
-            r.general.pt.sp = ARM64_LAYOUT.default_stack_top - 64;
-            r.general.pt.pc = outer_post_pc;
-            r.general.pt.x[0] = outer_req_va;
-            r.general.pt.x[1] = 0;
-            r.general.pt.x[8] = syscall::SYS_NANOSLEEP;
-            r.general.orig_x0 = outer_req_va;
-            env.tasks.store_regs(env.owner.as_mut().unwrap(), r);
+            r.pt.sp = ARM64_LAYOUT.default_stack_top - 64;
+            r.pt.pc = outer_post_pc;
+            r.pt.x[0] = outer_req_va;
+            r.pt.x[1] = 0;
+            r.pt.x[8] = syscall::SYS_NANOSLEEP;
+            r.orig_x0 = outer_req_va;
+            env.tasks.store_general_regs(env.owner.as_mut().unwrap(), r);
 
             let rec = env.tasks.restart_record_mut(env.owner.as_mut().unwrap());
             rec.arm(
@@ -1031,55 +1033,55 @@ fn restart_record_pc_matching_isolates_handler_and_siglongjmp_syscalls() {
         ));
 
         let pspace = env.mm.platform_space(env.as_handle).unwrap();
-        let mut vcpu = env
+        let vcpu = env
             .platform
             .new_vcpu(&VcpuConfig {
                 id: common::next_vcpu_id(),
-                cpu_feature_mask: [0; 4],
+                cpu_features: Default::default(),
             })
             .unwrap();
 
         // Step 1: Signal handler calls `nanosleep(2ms)` from `inner_post_pc != outer_post_pc`.
-        vcpu.push_step(move |_, regs| {
-            assert_eq!(regs.general.pt.pc, handler_va);
-            regs.general.pt.pc = inner_post_pc;
-            regs.general.pt.x[0] = inner_req_va;
-            regs.general.pt.x[1] = 0;
-            regs.general.pt.x[8] = syscall::SYS_NANOSLEEP;
+        env.platform.push_step(vcpu, move |_, regs| {
+            assert_eq!(regs.pt.pc, handler_va);
+            regs.pt.pc = inner_post_pc;
+            regs.pt.x[0] = inner_req_va;
+            regs.pt.x[1] = 0;
+            regs.pt.x[8] = syscall::SYS_NANOSLEEP;
             Exit::Syscall
         });
         // Step 2: Handler's `nanosleep` completed BEFORE `outer_deadline` expired!
         //         Return from handler via `rt_sigreturn`.
-        vcpu.push_step(move |_, regs| {
-            assert_eq!(regs.general.pt.x[0], 0, "handler nanosleep must succeed");
+        env.platform.push_step(vcpu, move |_, regs| {
+            assert_eq!(regs.pt.x[0], 0, "handler nanosleep must succeed");
             assert!(
                 !outer_deadline.is_expired(),
                 "handler nanosleep must NOT have reused the 60ms outer deadline"
             );
-            regs.general.pt.x[8] = syscall::SYS_RT_SIGRETURN;
+            regs.pt.x[8] = syscall::SYS_RT_SIGRETURN;
             Exit::Syscall
         });
         // Step 3: Back at rewound `outer_svc_pc`! Re-execute `nanosleep` at `outer_post_pc`.
-        vcpu.push_step(move |_, regs| {
-            assert_eq!(regs.general.pt.pc, outer_svc_pc);
-            assert_eq!(regs.general.pt.x[0], outer_req_va);
-            regs.general.pt.pc = outer_post_pc;
-            regs.general.pt.x[8] = syscall::SYS_NANOSLEEP;
+        env.platform.push_step(vcpu, move |_, regs| {
+            assert_eq!(regs.pt.pc, outer_svc_pc);
+            assert_eq!(regs.pt.x[0], outer_req_va);
+            regs.pt.pc = outer_post_pc;
+            regs.pt.x[8] = syscall::SYS_NANOSLEEP;
             Exit::Syscall
         });
         // Step 4: Outer `nanosleep` completed reusing preserved `outer_deadline` (without
         //         re-reading corrupted `outer_req_va`) -> exit_group(0).
-        vcpu.push_step(move |_, regs| {
+        env.platform.push_step(vcpu, move |_, regs| {
             assert_eq!(
-                regs.general.pt.x[0], 0,
+                regs.pt.x[0], 0,
                 "outer restarted nanosleep must reuse outer RestartRecord and return 0"
             );
             assert!(
                 outer_deadline.is_expired(),
                 "outer nanosleep must complete only after outer_deadline expires"
             );
-            regs.general.pt.x[0] = 0;
-            regs.general.pt.x[8] = syscall::SYS_EXIT_GROUP;
+            regs.pt.x[0] = 0;
+            regs.pt.x[8] = syscall::SYS_EXIT_GROUP;
             Exit::Syscall
         });
 
@@ -1096,7 +1098,7 @@ fn restart_record_pc_matching_isolates_handler_and_siglongjmp_syscalls() {
                 bypass_seccomp: bool,
             ) {
                 if nr == syscall::SYS_NANOSLEEP {
-                    self.entries.push((regs.general.pt.pc, bypass_seccomp));
+                    self.entries.push((regs.pt.pc, bypass_seccomp));
                 }
             }
         }
@@ -1107,8 +1109,8 @@ fn restart_record_pc_matching_isolates_handler_and_siglongjmp_syscalls() {
             env.platform.as_ref(),
             &env.mm,
             &env.tasks,
-            &mut vcpu,
-            &pspace,
+            vcpu,
+            pspace,
             owner,
             env.thread_group,
             env.as_handle,
@@ -1139,23 +1141,23 @@ fn restart_record_pc_matching_isolates_handler_and_siglongjmp_syscalls() {
         }
 
         let pspace = env.mm.platform_space(env.as_handle).unwrap();
-        let mut vcpu = env
+        let vcpu = env
             .platform
             .new_vcpu(&VcpuConfig {
                 id: common::next_vcpu_id(),
-                cpu_feature_mask: [0; 4],
+                cpu_features: Default::default(),
             })
             .unwrap();
 
         // After siglongjmp, guest executes SYS_GETPID at a DIFFERENT PC (0x40_9004).
-        vcpu.push_step(|_, regs| {
-            regs.general.pt.pc = 0x0000_0000_0040_9004;
-            regs.general.pt.x[8] = syscall::SYS_GETPID;
+        env.platform.push_step(vcpu, |_, regs| {
+            regs.pt.pc = 0x0000_0000_0040_9004;
+            regs.pt.x[8] = syscall::SYS_GETPID;
             Exit::Syscall
         });
-        vcpu.push_step(|_, regs| {
-            regs.general.pt.x[0] = 0;
-            regs.general.pt.x[8] = syscall::SYS_EXIT_GROUP;
+        env.platform.push_step(vcpu, |_, regs| {
+            regs.pt.x[0] = 0;
+            regs.pt.x[8] = syscall::SYS_EXIT_GROUP;
             Exit::Syscall
         });
 
@@ -1183,8 +1185,8 @@ fn restart_record_pc_matching_isolates_handler_and_siglongjmp_syscalls() {
             env.platform.as_ref(),
             &env.mm,
             &env.tasks,
-            &mut vcpu,
-            &pspace,
+            vcpu,
+            pspace,
             owner,
             env.thread_group,
             env.as_handle,
@@ -1251,60 +1253,61 @@ fn stw_parked_nanosleep_with_pending_sigterm_writes_rem_and_returns_eintr() {
     let svc_pc = 0x0000_0000_0040_2000u64;
     let post_svc_pc = svc_pc + 4;
     let mut init_regs = Regs::default();
-    init_regs.general.pt.pc = svc_pc;
-    init_regs.general.pt.sp = ARM64_LAYOUT.default_stack_top - 128;
-    init_regs.general.pt.x[0] = req_va;
-    init_regs.general.pt.x[1] = rem_va;
-    init_regs.general.pt.x[8] = syscall::SYS_NANOSLEEP;
-    env.tasks.store_regs(env.owner.as_mut().unwrap(), init_regs);
+    init_regs.pt.pc = svc_pc;
+    init_regs.pt.sp = ARM64_LAYOUT.default_stack_top - 128;
+    init_regs.pt.x[0] = req_va;
+    init_regs.pt.x[1] = rem_va;
+    init_regs.pt.x[8] = syscall::SYS_NANOSLEEP;
+    env.tasks
+        .store_general_regs(env.owner.as_mut().unwrap(), init_regs);
 
     let pspace = env.mm.platform_space(env.as_handle).unwrap();
     let vcpu_id = common::next_vcpu_id();
-    let mut vcpu = env
+    let vcpu = env
         .platform
         .new_vcpu(&VcpuConfig {
             id: vcpu_id,
-            cpu_feature_mask: [0; 4],
+            cpu_features: Default::default(),
         })
         .unwrap();
 
     // Step 1: Initial nanosleep `svc #0` at `svc_pc` -> advances pc to `post_svc_pc`.
-    vcpu.push_step(move |_, regs| {
-        assert_eq!(regs.general.pt.pc, svc_pc);
-        regs.general.pt.pc = post_svc_pc;
+    env.platform.push_step(vcpu, move |_, regs| {
+        assert_eq!(regs.pt.pc, svc_pc);
+        regs.pt.pc = post_svc_pc;
         Exit::Syscall
     });
     // Step 2: Re-entry after STW unpark (BEFORE delivering SIGTERM!) at rewound `svc_pc`.
-    vcpu.push_step(move |_, regs| {
+    env.platform.push_step(vcpu, move |_, regs| {
         assert_eq!(
-            regs.general.pt.pc, svc_pc,
+            regs.pt.pc, svc_pc,
             "STW unpark must re-enter rewound nanosleep before delivering SIGTERM"
         );
-        assert_eq!(regs.general.pt.x[0], req_va);
-        regs.general.pt.pc = post_svc_pc;
+        assert_eq!(regs.pt.x[0], req_va);
+        regs.pt.pc = post_svc_pc;
         Exit::Syscall
     });
     // Step 3: SIGTERM handler entered after nanosleep observed SIGTERM and wrote `rem`!
-    vcpu.push_step(move |_, regs| {
-        assert_eq!(regs.general.pt.pc, handler_va);
-        assert_eq!(regs.general.pt.x[0], SIGTERM as u64);
-        regs.general.pt.x[8] = syscall::SYS_RT_SIGRETURN;
+    env.platform.push_step(vcpu, move |_, regs| {
+        assert_eq!(regs.pt.pc, handler_va);
+        assert_eq!(regs.pt.x[0], SIGTERM as u64);
+        regs.pt.x[8] = syscall::SYS_RT_SIGRETURN;
         Exit::Syscall
     });
     // Step 4: Returned from SIGTERM handler via rt_sigreturn -> MUST be at `post_svc_pc`
     //         with `x[0] == -EINTR` (NOT rewound to restart nanosleep!).
-    vcpu.push_step(move |_, regs| {
+    env.platform.push_step(vcpu, move |_, regs| {
         assert_eq!(
-            regs.general.pt.pc, post_svc_pc,
+            regs.pt.pc, post_svc_pc,
             "nanosleep interrupted by SIGTERM during STW must NOT rewind pc"
         );
         assert_eq!(
-            regs.general.pt.x[0],
+            regs.pt.x[0],
             Errno::EINTR.to_syscall_ret(),
             "nanosleep interrupted by SIGTERM during STW must return -EINTR"
         );
-        regs.general.pt.x[0] = 0;
-        regs.general.pt.x[8] = syscall::SYS_EXIT_GROUP;
+        regs.pt.x[0] = 0;
+        regs.pt.x[8] = syscall::SYS_EXIT_GROUP;
         Exit::Syscall
     });
 
@@ -1360,8 +1363,8 @@ fn stw_parked_nanosleep_with_pending_sigterm_writes_rem_and_returns_eintr() {
             env.platform.as_ref(),
             &env.mm,
             &env.tasks,
-            &mut vcpu,
-            &pspace,
+            vcpu,
+            pspace,
             owner,
             env.thread_group,
             env.as_handle,
@@ -1437,9 +1440,10 @@ fn sigstop_stays_stopped_across_stw_and_unrelated_signal_until_sigcont() {
             .unwrap();
 
         let mut init_regs = Regs::default();
-        init_regs.general.pt.sp = ARM64_LAYOUT.default_stack_top - 64;
-        init_regs.general.pt.pc = 0x0000_0000_0040_1000;
-        env.tasks.store_regs(env.owner.as_mut().unwrap(), init_regs);
+        init_regs.pt.sp = ARM64_LAYOUT.default_stack_top - 64;
+        init_regs.pt.pc = 0x0000_0000_0040_1000;
+        env.tasks
+            .store_general_regs(env.owner.as_mut().unwrap(), init_regs);
 
         // Queue SIGSTOP before entering the run loop so task immediately stops.
         env.tasks
@@ -1447,11 +1451,11 @@ fn sigstop_stays_stopped_across_stw_and_unrelated_signal_until_sigcont() {
             .unwrap();
 
         let pspace = env.mm.platform_space(env.as_handle).unwrap();
-        let mut vcpu = env
+        let vcpu = env
             .platform
             .new_vcpu(&VcpuConfig {
                 id: common::next_vcpu_id(),
-                cpu_feature_mask: [0; 4],
+                cpu_features: Default::default(),
             })
             .unwrap();
 
@@ -1461,16 +1465,16 @@ fn sigstop_stays_stopped_across_stw_and_unrelated_signal_until_sigcont() {
         let sigcont_sent_vcpu = Arc::clone(&sigcont_sent);
 
         // Once resumed by SIGCONT, SIGUSR1 is delivered first so pc == usr1_handler_va.
-        vcpu.push_step(move |_, regs| {
+        env.platform.push_step(vcpu, move |_, regs| {
             assert!(
                 sigcont_sent_vcpu.load(Ordering::Acquire),
                 "guest MUST NOT resume before SIGCONT (block_sigcont={block_sigcont})"
             );
             guest_resumed_vcpu.store(true, Ordering::Release);
-            assert_eq!(regs.general.pt.pc, usr1_handler_va);
-            assert_eq!(regs.general.pt.x[0], SIGUSR1 as u64);
-            regs.general.pt.x[0] = 7;
-            regs.general.pt.x[8] = syscall::SYS_EXIT_GROUP;
+            assert_eq!(regs.pt.pc, usr1_handler_va);
+            assert_eq!(regs.pt.x[0], SIGUSR1 as u64);
+            regs.pt.x[0] = 7;
+            regs.pt.x[8] = syscall::SYS_EXIT_GROUP;
             Exit::Syscall
         });
 
@@ -1545,8 +1549,8 @@ fn sigstop_stays_stopped_across_stw_and_unrelated_signal_until_sigcont() {
                 env.platform.as_ref(),
                 &env.mm,
                 &env.tasks,
-                &mut vcpu,
-                &pspace,
+                vcpu,
+                pspace,
                 owner,
                 env.thread_group,
                 env.as_handle,
@@ -1638,12 +1642,12 @@ fn audit_medium_and_minor_regressions_atomic_copyout_sigaction_ss_onstack_and_ex
 
         {
             let mut r = Regs::default();
-            r.general.pt.sp = 0x2000; // unmapped main stack -> SIGUSR1 copy_out faults!
-            r.general.pt.pc = 0x0000_0000_0040_1004;
-            r.general.pt.x[0] = 0x5555;
-            r.general.pt.x[8] = syscall::SYS_GETPID;
-            r.general.orig_x0 = 0x5555;
-            env.tasks.store_regs(env.owner.as_mut().unwrap(), r);
+            r.pt.sp = 0x2000; // unmapped main stack -> SIGUSR1 copy_out faults!
+            r.pt.pc = 0x0000_0000_0040_1004;
+            r.pt.x[0] = 0x5555;
+            r.pt.x[8] = syscall::SYS_GETPID;
+            r.orig_x0 = 0x5555;
+            env.tasks.store_general_regs(env.owner.as_mut().unwrap(), r);
         }
         env.tasks
             .queue_task_signal(env.task, SIGUSR1, SigInfo::default(), &env.thread)
@@ -1786,7 +1790,7 @@ fn audit_medium_and_minor_regressions_atomic_copyout_sigaction_ss_onstack_and_ex
         let mut env = TestKernelEnv::new_stub();
         let vcpu_id = common::next_vcpu_id();
         let control = TaskControl::new(
-            Arc::clone(&env.platform),
+            Arc::clone(&env.platform) as Arc<dyn Platform>,
             Arc::clone(&env.tasks),
             env.thread_group,
             vcpu_id,
@@ -1820,11 +1824,11 @@ fn audit_medium_and_minor_regressions_atomic_copyout_sigaction_ss_onstack_and_ex
         );
 
         let pspace = env.mm.platform_space(env.as_handle).unwrap();
-        let mut vcpu = env
+        let vcpu = env
             .platform
             .new_vcpu(&VcpuConfig {
                 id: vcpu_id,
-                cpu_feature_mask: [0; 4],
+                cpu_features: Default::default(),
             })
             .unwrap();
         let owner = env.owner.take().unwrap();
@@ -1832,8 +1836,8 @@ fn audit_medium_and_minor_regressions_atomic_copyout_sigaction_ss_onstack_and_ex
             env.platform.as_ref(),
             &env.mm,
             &env.tasks,
-            &mut vcpu,
-            &pspace,
+            vcpu,
+            pspace,
             owner,
             env.thread_group,
             env.as_handle,
@@ -1855,11 +1859,11 @@ fn audit_medium_and_minor_regressions_atomic_copyout_sigaction_ss_onstack_and_ex
         let mut env2 = TestKernelEnv::new_stub();
         env2.tasks.initiate_group_exit(env2.thread_group, 143);
         let pspace2 = env2.mm.platform_space(env2.as_handle).unwrap();
-        let mut vcpu2 = env2
+        let vcpu2 = env2
             .platform
             .new_vcpu(&VcpuConfig {
                 id: common::next_vcpu_id(),
-                cpu_feature_mask: [0; 4],
+                cpu_features: Default::default(),
             })
             .unwrap();
         let owner2 = env2.owner.take().unwrap();
@@ -1867,8 +1871,8 @@ fn audit_medium_and_minor_regressions_atomic_copyout_sigaction_ss_onstack_and_ex
             env2.platform.as_ref(),
             &env2.mm,
             &env2.tasks,
-            &mut vcpu2,
-            &pspace2,
+            vcpu2,
+            pspace2,
             owner2,
             env2.thread_group,
             env2.as_handle,

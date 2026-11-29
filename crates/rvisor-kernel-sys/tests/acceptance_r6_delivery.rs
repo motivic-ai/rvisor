@@ -16,12 +16,12 @@ use rvisor_kernel_abi::signal::{
     SigInfo, SigSet,
 };
 use rvisor_kernel_abi::time::Timespec;
+use rvisor_kernel_arch::SignalFrameLayout;
 use rvisor_kernel_arch::arm64::signal::SC_PSTATE_OFFSET;
 use rvisor_kernel_arch::arm64::{
-    ARM64_LAYOUT, FpState, RT_SIGFRAME_SIZE, RT_SIGFRAME_UC_OFFSET, UC_MCONTEXT_OFFSET, pstate,
-    syscall,
+    ARM64_LAYOUT, FpState, RT_SIGFRAME_SIZE, RT_SIGFRAME_UC_OFFSET, Regs, UC_MCONTEXT_OFFSET,
+    pstate, syscall,
 };
-use rvisor_kernel_arch::{Regs, SignalFrameLayout};
 use rvisor_kernel_core::{Exit, Platform, VcpuConfig};
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 use rvisor_kernel_sys::TaskControl;
@@ -66,24 +66,26 @@ fn r6_deliver_handler_with_sa_restorer_and_sigreturn_restores_fp() {
 
     // Populate distinct non-zero general registers, real arm64 EL0t pstate, and non-zero FpState.
     let mut pre_regs = Regs::default();
-    for (i, slot) in pre_regs.general.pt.x.iter_mut().enumerate() {
+    for (i, slot) in pre_regs.pt.x.iter_mut().enumerate() {
         *slot = 0x1000_0000_0000_0000 + (i as u64) * 0x0101_0001 + 7;
     }
-    pre_regs.general.pt.x[0] = 0xCAFE_BABE_1234_5678;
+    pre_regs.pt.x[0] = 0xCAFE_BABE_1234_5678;
     // Intentionally 8-byte aligned SP to verify delivery aligns frame SP down to 16 bytes.
-    pre_regs.general.pt.sp = ARM64_LAYOUT.default_stack_top - 8;
-    pre_regs.general.pt.pc = 0x0000_0000_0040_1234;
-    pre_regs.general.pt.pstate = 0x6000_1000; // NZCV + SSBS bit
-    pre_regs.general.tpidr_el0 = 0x0000_7efe_0000_1230;
-    for (i, vreg) in pre_regs.fp.vregs.iter_mut().enumerate() {
+    pre_regs.pt.sp = ARM64_LAYOUT.default_stack_top - 8;
+    pre_regs.pt.pc = 0x0000_0000_0040_1234;
+    pre_regs.pt.pstate = 0x6000_1000; // NZCV + SSBS bit
+    pre_regs.tpidr_el0 = 0x0000_7efe_0000_1230;
+    let mut pre_fp = FpState::default();
+    for (i, vreg) in pre_fp.vregs.iter_mut().enumerate() {
         *vreg = [
             0xA000_0000_0000_0000 | ((i as u64) << 8) | 0x11,
             0xB000_0000_0000_0000 | ((i as u64) << 8) | 0x22,
         ];
     }
-    pre_regs.fp.fpsr = 0x0800_0015;
-    pre_regs.fp.fpcr = 0x0340_0000;
-    env.tasks.store_regs(env.owner.as_mut().unwrap(), pre_regs);
+    pre_fp.fpsr = 0x0800_0015;
+    pre_fp.fpcr = 0x0340_0000;
+    env.tasks
+        .store_regs(env.owner.as_mut().unwrap(), pre_regs, pre_fp);
 
     // Drain prior dirty pages so we can verify signal frame copy-out marks guest stack pages dirty.
     let _ = env.pool.drain_dirty();
@@ -116,17 +118,17 @@ fn r6_deliver_handler_with_sa_restorer_and_sigreturn_restores_fp() {
     };
 
     // Verify handler entry register state.
-    let handler_regs = env.tasks.load_regs(env.owner_ref());
-    assert_eq!(handler_regs.general.pt.x[0], SIGTERM as u64);
-    assert_eq!(handler_regs.general.pt.x[1], layout.info_addr);
-    assert_eq!(handler_regs.general.pt.x[2], layout.ucontext_addr);
-    assert_eq!(handler_regs.general.pt.x[30], restorer_addr);
-    assert_eq!(handler_regs.general.pt.sp, layout.frame_addr);
-    assert_eq!(handler_regs.general.pt.sp % 16, 0);
-    assert_eq!(handler_regs.general.pt.pc, handler_addr);
-    assert_eq!(handler_regs.general.tpidr_el0, pre_regs.general.tpidr_el0);
+    let (handler_regs, handler_fp) = env.tasks.load_regs(env.owner_ref());
+    assert_eq!(handler_regs.pt.x[0], SIGTERM as u64);
+    assert_eq!(handler_regs.pt.x[1], layout.info_addr);
+    assert_eq!(handler_regs.pt.x[2], layout.ucontext_addr);
+    assert_eq!(handler_regs.pt.x[30], restorer_addr);
+    assert_eq!(handler_regs.pt.sp, layout.frame_addr);
+    assert_eq!(handler_regs.pt.sp % 16, 0);
+    assert_eq!(handler_regs.pt.pc, handler_addr);
+    assert_eq!(handler_regs.tpidr_el0, pre_regs.tpidr_el0);
     assert_eq!(
-        handler_regs.fp,
+        handler_fp,
         FpState::default(),
         "live FP state must be reset on handler entry"
     );
@@ -154,11 +156,13 @@ fn r6_deliver_handler_with_sa_restorer_and_sigreturn_restores_fp() {
 
     // Clobber handler registers and FP state (while keeping sp == frame_addr).
     let mut clobbered = handler_regs;
-    clobbered.general.pt.x[0] = 0xDEAD_0000;
-    clobbered.general.pt.x[19] = 0xBAD0_BAD0;
-    clobbered.fp.vregs[0] = [0xFFFF, 0xEEEE];
-    clobbered.fp.fpsr = 0x9999;
-    env.tasks.store_regs(env.owner.as_mut().unwrap(), clobbered);
+    clobbered.pt.x[0] = 0xDEAD_0000;
+    clobbered.pt.x[19] = 0xBAD0_BAD0;
+    let mut clobbered_fp = handler_fp;
+    clobbered_fp.vregs[0] = [0xFFFF, 0xEEEE];
+    clobbered_fp.fpsr = 0x9999;
+    env.tasks
+        .store_regs(env.owner.as_mut().unwrap(), clobbered, clobbered_fp);
 
     // Invoke SYS_RT_SIGRETURN (139) and assert NoWriteReturn + exact context restoration!
     let outcome = {
@@ -171,14 +175,14 @@ fn r6_deliver_handler_with_sa_restorer_and_sigreturn_restores_fp() {
     };
     assert_eq!(outcome, SyscallOutcome::NoWriteReturn);
 
-    let restored = env.tasks.load_regs(env.owner_ref());
-    assert_eq!(restored.general.pt, pre_regs.general.pt);
+    let (restored, restored_fp) = env.tasks.load_regs(env.owner_ref());
+    assert_eq!(restored.pt, pre_regs.pt);
     assert_eq!(
-        restored.general.pt.x[0], pre_regs.general.pt.x[0],
+        restored.pt.x[0], pre_regs.pt.x[0],
         "rt_sigreturn must restore pre-signal x0 untouched"
     );
-    assert_eq!(restored.general.tpidr_el0, pre_regs.general.tpidr_el0);
-    assert_eq!(restored.fp, pre_regs.fp);
+    assert_eq!(restored.tpidr_el0, pre_regs.tpidr_el0);
+    assert_eq!(restored_fp, pre_fp);
     assert_eq!(env.tasks.blocked_mask(env.owner_ref()), initial_mask);
 
     // Negative check: corrupt saved pstate with privileged EL1 mode bit -> forces SIGSEGV!
@@ -230,18 +234,18 @@ fn r6_deliver_handler_without_sa_restorer_uses_rule_h2_trampoline() {
         )
         .expect("load spinloop-raw-sigaction ELF64");
         env.tasks
-            .store_regs(env.owner.as_mut().unwrap(), loaded.initial_regs);
+            .store_general_regs(env.owner.as_mut().unwrap(), loaded.initial_regs);
 
         let pspace = env
             .mm
             .platform_space(env.as_handle)
             .expect("platform_space");
         let vcpu_id = common::next_vcpu_id();
-        let mut vcpu = env
+        let vcpu = env
             .platform
             .new_vcpu(&VcpuConfig {
                 id: vcpu_id,
-                cpu_feature_mask: [0; 4],
+                cpu_features: Default::default(),
             })
             .expect("new_vcpu");
 
@@ -257,10 +261,10 @@ fn r6_deliver_handler_without_sa_restorer_uses_rule_h2_trampoline() {
         }));
 
         let control = TaskControl::new(
-            Arc::clone(&env.platform),
+            Arc::clone(&env.platform) as Arc<dyn Platform>,
             Arc::clone(&env.tasks),
             env.thread_group,
-            vcpu_id,
+            vcpu,
         );
         let ctrl_control = control.clone();
         let ctrl_quiescence = Arc::clone(&env.quiescence);
@@ -313,7 +317,7 @@ fn r6_deliver_handler_without_sa_restorer_uses_rule_h2_trampoline() {
                     self.saw_raw_sigaction = true;
                 }
                 if nr == syscall::SYS_RT_SIGRETURN {
-                    self.sigreturn_pc = Some(regs.general.pt.pc);
+                    self.sigreturn_pc = Some(regs.pt.pc);
                 }
             }
 
@@ -324,7 +328,7 @@ fn r6_deliver_handler_without_sa_restorer_uses_rule_h2_trampoline() {
                 handler_regs: &Regs,
             ) {
                 if signo == SIGTERM {
-                    self.delivered_x30 = Some(handler_regs.general.pt.x[30]);
+                    self.delivered_x30 = Some(handler_regs.pt.x[30]);
                     self.delivered_restorer = Some(layout.restorer_addr);
                 }
             }
@@ -336,8 +340,8 @@ fn r6_deliver_handler_without_sa_restorer_uses_rule_h2_trampoline() {
             env.platform.as_ref(),
             &env.mm,
             &env.tasks,
-            &mut vcpu,
-            &pspace,
+            vcpu,
+            pspace,
             owner,
             env.thread_group,
             env.as_handle,
@@ -345,6 +349,7 @@ fn r6_deliver_handler_without_sa_restorer_uses_rule_h2_trampoline() {
             &mut hooks,
         )
         .expect("run_task_loop_with_hooks on live arm64 PtracePlatform");
+        let _ = env.platform.destroy_vcpu(vcpu);
         control.notify_exited(outcome.exit);
         ready_pair.1.notify_all();
         env.owner = Some(outcome.owner);
@@ -397,11 +402,11 @@ fn r6_deliver_handler_without_sa_restorer_uses_rule_h2_trampoline() {
 
         // Verify the mapped Rule H2 trampoline page decodes to `mov x8, #139; svc #0`.
         assert_eq!(
-            platform.fetch_insn(&pspace, ARM64_LAYOUT.sigreturn_trampoline_addr),
+            platform.fetch_insn(pspace, ARM64_LAYOUT.sigreturn_trampoline_addr),
             Ok(rvisor_kernel_arch::arm64::MOV_X8_RT_SIGRETURN_INSN)
         );
         assert_eq!(
-            platform.fetch_insn(&pspace, ARM64_LAYOUT.sigreturn_trampoline_addr + 4),
+            platform.fetch_insn(pspace, ARM64_LAYOUT.sigreturn_trampoline_addr + 4),
             Ok(rvisor_kernel_arch::arm64::SVC_0_INSN)
         );
 
@@ -466,10 +471,10 @@ fn r6_deliver_handler_without_sa_restorer_uses_rule_h2_trampoline() {
 
         // Start guest at `code_va` with the real loaded stack and a pre-signal x0 sentinel.
         let mut start_regs = loaded.initial_regs;
-        start_regs.general.pt.pc = code_va;
-        start_regs.general.pt.x[0] = 0x1357_2468;
+        start_regs.pt.pc = code_va;
+        start_regs.pt.x[0] = 0x1357_2468;
         env.tasks
-            .store_regs(env.owner.as_mut().unwrap(), start_regs);
+            .store_general_regs(env.owner.as_mut().unwrap(), start_regs);
 
         // Queue SIGTERM before entering the run loop.
         env.tasks
@@ -490,7 +495,7 @@ fn r6_deliver_handler_without_sa_restorer_uses_rule_h2_trampoline() {
                 _bypass_seccomp: bool,
             ) {
                 if nr == syscall::SYS_RT_SIGRETURN {
-                    self.sigreturn_pc = Some(regs.general.pt.pc);
+                    self.sigreturn_pc = Some(regs.pt.pc);
                 }
             }
             fn on_signal_delivered(
@@ -500,16 +505,16 @@ fn r6_deliver_handler_without_sa_restorer_uses_rule_h2_trampoline() {
                 handler_regs: &Regs,
             ) {
                 if signo == SIGTERM {
-                    self.delivered_x30 = Some(handler_regs.general.pt.x[30]);
+                    self.delivered_x30 = Some(handler_regs.pt.x[30]);
                 }
             }
         }
 
-        let mut vcpu = env
+        let vcpu = env
             .platform
             .new_vcpu(&VcpuConfig {
                 id: common::next_vcpu_id(),
-                cpu_feature_mask: [0; 4],
+                cpu_features: Default::default(),
             })
             .expect("new_vcpu");
         let mut hooks = TrampolineHooks::default();
@@ -518,8 +523,8 @@ fn r6_deliver_handler_without_sa_restorer_uses_rule_h2_trampoline() {
             env.platform.as_ref(),
             &env.mm,
             &env.tasks,
-            &mut vcpu,
-            &pspace,
+            vcpu,
+            pspace,
             owner,
             env.thread_group,
             env.as_handle,
@@ -527,6 +532,7 @@ fn r6_deliver_handler_without_sa_restorer_uses_rule_h2_trampoline() {
             &mut hooks,
         )
         .expect("run_task_loop_with_hooks");
+        let _ = env.platform.destroy_vcpu(vcpu);
         env.owner = Some(outcome.owner);
 
         assert_eq!(
@@ -767,48 +773,48 @@ fn r6_syscall_restart_preserves_args_saved_mask_and_reuses_for_stop() {
         .expect("write rem sentinel");
 
     let mut start_regs = Regs::default();
-    start_regs.general.pt.pc = 0x0000_0000_0040_2000;
-    start_regs.general.pt.sp = ARM64_LAYOUT.default_stack_top - 128;
-    start_regs.general.pt.x[0] = req_va;
-    start_regs.general.pt.x[1] = rem_va;
-    start_regs.general.pt.x[8] = syscall::SYS_NANOSLEEP;
+    start_regs.pt.pc = 0x0000_0000_0040_2000;
+    start_regs.pt.sp = ARM64_LAYOUT.default_stack_top - 128;
+    start_regs.pt.x[0] = req_va;
+    start_regs.pt.x[1] = rem_va;
+    start_regs.pt.x[8] = syscall::SYS_NANOSLEEP;
     env.tasks
-        .store_regs(env.owner.as_mut().unwrap(), start_regs);
+        .store_general_regs(env.owner.as_mut().unwrap(), start_regs);
 
     let pspace = env.mm.platform_space(env.as_handle).unwrap();
-    let mut vcpu = env
+    let vcpu = env
         .platform
         .new_vcpu(&VcpuConfig {
             id: common::next_vcpu_id(),
-            cpu_feature_mask: [0; 4],
+            cpu_features: Default::default(),
         })
         .unwrap();
 
     // Step 1: initial nanosleep `svc #0` at pc=0x40_2000 -> advances pc to 0x40_2004.
-    vcpu.push_step(|_, regs| {
-        assert_eq!(regs.general.pt.pc, 0x0000_0000_0040_2000);
-        regs.general.pt.pc += 4;
+    env.platform.push_step(vcpu, |_, regs| {
+        assert_eq!(regs.pt.pc, 0x0000_0000_0040_2000);
+        regs.pt.pc += 4;
         Exit::Syscall
     });
     // Step 2: after stop-the-world rewind, pc MUST be back at 0x40_2000 with x0 == req_va!
-    vcpu.push_step(move |_, regs| {
+    env.platform.push_step(vcpu, move |_, regs| {
         assert_eq!(
-            regs.general.pt.pc, 0x0000_0000_0040_2000,
+            regs.pt.pc, 0x0000_0000_0040_2000,
             "stop-the-world restart must rewind pc by 4"
         );
         assert_eq!(
-            regs.general.pt.x[0], req_va,
+            regs.pt.x[0], req_va,
             "stop-the-world restart must restore orig_x0"
         );
-        regs.general.pt.pc += 4;
+        regs.pt.pc += 4;
         Exit::Syscall
     });
     // Step 3: after nanosleep completes returning 0, invoke exit_group(0).
-    vcpu.push_step(|_, regs| {
-        assert_eq!(regs.general.pt.x[0], 0, "restarted nanosleep must return 0");
-        regs.general.pt.x[0] = 0;
-        regs.general.pt.x[8] = syscall::SYS_EXIT_GROUP;
-        regs.general.pt.pc += 4;
+    env.platform.push_step(vcpu, |_, regs| {
+        assert_eq!(regs.pt.x[0], 0, "restarted nanosleep must return 0");
+        regs.pt.x[0] = 0;
+        regs.pt.x[8] = syscall::SYS_EXIT_GROUP;
+        regs.pt.pc += 4;
         Exit::Syscall
     });
 
@@ -892,8 +898,8 @@ fn r6_syscall_restart_preserves_args_saved_mask_and_reuses_for_stop() {
             env.platform.as_ref(),
             &env.mm,
             &env.tasks,
-            &mut vcpu,
-            &pspace,
+            vcpu,
+            pspace,
             owner,
             env.thread_group,
             env.as_handle,
@@ -906,6 +912,7 @@ fn r6_syscall_restart_preserves_args_saved_mask_and_reuses_for_stop() {
     });
 
     let (run_out, armed_deadline) = outcome;
+    let _ = env.platform.destroy_vcpu(vcpu);
     env.owner = Some(run_out.owner);
     assert_eq!(run_out.exit, TaskExit::GroupExited(0));
     assert_eq!(
