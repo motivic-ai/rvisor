@@ -1,0 +1,498 @@
+//! Chunked `Host`-backed storage arrays (`ChunkedArray<T>` and
+//! `SparseChunkedArray<T>`).
+//!
+//! # Rule H1
+//! Every byte of backing storage (both data chunks and radix overflow directory
+//! pages) is allocated and released strictly through
+//! `rvisor_kernel_core::host()`. No direct OS memory syscalls appear here.
+//!
+//! # Soundness invariants
+//! - Chunk pointers are published into the lock-free spine with
+//!   `Ordering::Release` ONLY after every slot in the chunk has been properly
+//!   initialized (or attached from a valid read-only private mapping).
+//! - Lock-free readers load chunk pointers with `Ordering::Acquire` while
+//!   holding an [`OnlinePin`](crate::OnlinePin).
+//! - Detaching a chunk stores `null` into the spine with `Ordering::Release`
+//!   and returns the [`HostRegion`] to the caller so `Host::release_region` is
+//!   invoked ONLY after quiescence confirms no online reader retains the old
+//!   pointer.
+
+use core::marker::PhantomData;
+use core::ptr;
+use core::sync::atomic::{AtomicPtr, Ordering};
+use std::collections::HashMap;
+use std::sync::Mutex;
+
+use rvisor_kernel_core::{HostError, HostRegion, host};
+
+/// Number of chunks stored inline in the direct fast-path array.
+/// At default `chunk_len = 1024`, 16 direct chunks cover 16,384 rows with a
+/// single atomic load and zero indirection.
+pub const DIRECT_CHUNKS: usize = 16;
+
+/// Fanout of each level in the 2-level overflow radix tree (`256 * 256 = 65,536`
+/// chunks; at `1024` slots/chunk that covers 67,108,864 rows).
+const RADIX_FANOUT: usize = 256;
+const RADIX_SHIFT: u32 = 8;
+const RADIX_MASK: usize = RADIX_FANOUT - 1;
+
+/// Maximum number of chunks addressable by [`ChunkedArray`] and
+/// [`SparseChunkedArray`].
+pub const MAX_CHUNKS: usize = RADIX_FANOUT * RADIX_FANOUT;
+
+#[repr(C)]
+struct L2Node<T> {
+    ptrs: [AtomicPtr<T>; RADIX_FANOUT],
+}
+
+#[repr(C)]
+struct L1Node<T> {
+    l2: [AtomicPtr<L2Node<T>>; RADIX_FANOUT],
+}
+
+struct RegionAccounting {
+    /// Data chunk regions keyed by `chunk_idx`.
+    chunks: HashMap<usize, HostRegion>,
+    /// Overflow radix L1 region (if allocated).
+    l1_region: Option<HostRegion>,
+    /// Overflow radix L2 regions keyed by `l1_idx`.
+    l2_regions: HashMap<usize, HostRegion>,
+}
+
+/// Lock-free readable, `Host`-backed chunked array of `T`.
+///
+/// Chunks `0..DIRECT_CHUNKS` are accessed via a single atomic load; chunks
+/// `DIRECT_CHUNKS..MAX_CHUNKS` are indexed via a lazily allocated 2-level radix
+/// tree whose internal nodes are also backed by [`rvisor_kernel_core::Host`].
+pub(crate) struct ChunkedArray<T> {
+    chunk_shift: u32,
+    chunk_len: usize,
+    chunk_mask: usize,
+    direct: [AtomicPtr<T>; DIRECT_CHUNKS],
+    overflow: AtomicPtr<L1Node<T>>,
+    regions: Mutex<RegionAccounting>,
+    _marker: PhantomData<T>,
+}
+
+// SAFETY: `ChunkedArray<T>` exposes raw pointers only under table/column
+// aliasing rules (sync atomics, locked guarded columns, owned private columns,
+// or immutable frozen columns). All chunk publication/detachment uses atomic
+// Acquire/Release ordering and `regions` is mutex-protected.
+unsafe impl<T: Send> Send for ChunkedArray<T> {}
+unsafe impl<T: Sync> Sync for ChunkedArray<T> {}
+
+impl<T> ChunkedArray<T> {
+    /// Create an empty chunked array with `1 << chunk_shift` slots per chunk.
+    pub(crate) fn new(chunk_shift: u32) -> Self {
+        assert!(
+            chunk_shift <= 20,
+            "chunk_shift ({chunk_shift}) must be <= 20"
+        );
+        let chunk_len = 1usize << chunk_shift;
+        Self {
+            chunk_shift,
+            chunk_len,
+            chunk_mask: chunk_len - 1,
+            direct: core::array::from_fn(|_| AtomicPtr::new(ptr::null_mut())),
+            overflow: AtomicPtr::new(ptr::null_mut()),
+            regions: Mutex::new(RegionAccounting {
+                chunks: HashMap::new(),
+                l1_region: None,
+                l2_regions: HashMap::new(),
+            }),
+            _marker: PhantomData,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn chunk_len(&self) -> usize {
+        self.chunk_len
+    }
+
+    /// Required backing byte length for one chunk, rounded up to the host page
+    /// size.
+    #[inline]
+    pub(crate) fn chunk_byte_len(&self) -> usize {
+        let raw = self
+            .chunk_len
+            .checked_mul(core::mem::size_of::<T>())
+            .expect("chunk byte length overflow");
+        let page = host().page_size().max(1);
+        let min_len = raw.max(page);
+        let rem = min_len % page;
+        if rem == 0 {
+            min_len
+        } else {
+            min_len + (page - rem)
+        }
+    }
+
+    /// Lock-free lookup of the base pointer of `chunk_idx`.
+    ///
+    /// Returns `null` if `chunk_idx` is absent or out of range.
+    #[inline]
+    pub(crate) fn chunk_ptr(&self, chunk_idx: usize) -> *mut T {
+        if chunk_idx < DIRECT_CHUNKS {
+            return self.direct[chunk_idx].load(Ordering::Acquire);
+        }
+        self.chunk_ptr_overflow(chunk_idx)
+    }
+
+    #[cold]
+    fn chunk_ptr_overflow(&self, chunk_idx: usize) -> *mut T {
+        if chunk_idx >= MAX_CHUNKS {
+            return ptr::null_mut();
+        }
+        let l1 = self.overflow.load(Ordering::Acquire);
+        if l1.is_null() {
+            return ptr::null_mut();
+        }
+        let l1_idx = chunk_idx >> RADIX_SHIFT;
+        let l2_idx = chunk_idx & RADIX_MASK;
+        // SAFETY: `l1` was initialized and published with Release ordering and
+        // remains alive until `ChunkedArray::drop`.
+        let l2 = unsafe { (*l1).l2[l1_idx].load(Ordering::Acquire) };
+        if l2.is_null() {
+            return ptr::null_mut();
+        }
+        // SAFETY: `l2` was initialized and published with Release ordering and
+        // remains alive until `ChunkedArray::drop`.
+        unsafe { (*l2).ptrs[l2_idx].load(Ordering::Acquire) }
+    }
+
+    /// Lock-free pointer to element `index` (returns `None` if its chunk is
+    /// absent).
+    #[inline]
+    pub(crate) fn slot_ptr(&self, index: u32) -> Option<*mut T> {
+        let idx = index as usize;
+        let chunk_idx = idx >> self.chunk_shift;
+        let offset = idx & self.chunk_mask;
+        let base = self.chunk_ptr(chunk_idx);
+        if base.is_null() {
+            return None;
+        }
+        // SAFETY: `offset < chunk_len` and the allocated region holds at least
+        // `chunk_len * size_of::<T>()` bytes.
+        Some(unsafe { base.add(offset) })
+    }
+
+    /// Pointer to `(chunk_idx, slot_in_chunk)` when the caller already split
+    /// the index.
+    #[inline]
+    pub(crate) fn slot_ptr_split(&self, chunk_idx: usize, slot_in_chunk: usize) -> Option<*mut T> {
+        debug_assert!(slot_in_chunk < self.chunk_len);
+        let base = self.chunk_ptr(chunk_idx);
+        if base.is_null() {
+            return None;
+        }
+        // SAFETY: `slot_in_chunk < chunk_len` and region size >= chunk_len * size_of::<T>().
+        Some(unsafe { base.add(slot_in_chunk) })
+    }
+
+    /// Allocate a fresh chunk from `rvisor_kernel_core::host()` if absent,
+    /// running `init_slot(slot_ptr, slot_in_chunk)` for every slot BEFORE
+    /// publishing the chunk pointer.
+    ///
+    /// Note: `init_slot` runs unconditionally on all slots so a chunk backed by
+    /// recycled/base-image memory can never expose stale bytes.
+    pub(crate) fn ensure_chunk_with(
+        &self,
+        chunk_idx: usize,
+        mut init_slot: impl FnMut(*mut T, usize),
+    ) -> Result<*mut T, HostError> {
+        assert!(
+            chunk_idx < MAX_CHUNKS,
+            "chunk_idx {chunk_idx} exceeds MAX_CHUNKS ({MAX_CHUNKS})"
+        );
+        let existing = self.chunk_ptr(chunk_idx);
+        if !existing.is_null() {
+            return Ok(existing);
+        }
+
+        let mut acc = self.regions.lock().unwrap();
+        let existing = self.chunk_ptr(chunk_idx);
+        if !existing.is_null() {
+            return Ok(existing);
+        }
+
+        let byte_len = self.chunk_byte_len();
+        let region = host().alloc_region(byte_len)?;
+        assert!(
+            region.len >= self.chunk_len * core::mem::size_of::<T>(),
+            "Host::alloc_region returned undersized region ({} < {})",
+            region.len,
+            self.chunk_len * core::mem::size_of::<T>()
+        );
+        let align = core::mem::align_of::<T>();
+        assert!(
+            region.base % align == 0,
+            "Host::alloc_region base {:#x} not aligned to {align}",
+            region.base
+        );
+
+        let base = region.base as *mut T;
+        for i in 0..self.chunk_len {
+            // SAFETY: `base` points to freshly allocated, exclusively owned
+            // region memory of at least `chunk_len * size_of::<T>()` bytes,
+            // aligned to `align_of::<T>()`, not yet published to any reader.
+            unsafe {
+                init_slot(base.add(i), i);
+            }
+        }
+
+        self.publish_chunk_locked(&mut acc, chunk_idx, region, base)?;
+        Ok(base)
+    }
+
+    /// Attach a read-only private (copy-on-write) base mapping from
+    /// `host().map_readonly_private(source_id, offset, byte_len)` to
+    /// `chunk_idx` WITHOUT touching its pages (preserving CoW sharing).
+    ///
+    /// # Safety
+    /// The mapped bytes in `(source_id, offset, byte_len)` must already form a
+    /// valid initialized `[T; chunk_len]` representation.
+    pub(crate) unsafe fn attach_readonly_private_chunk(
+        &self,
+        chunk_idx: usize,
+        source_id: u64,
+        offset: u64,
+    ) -> Result<HostRegion, HostError> {
+        assert!(chunk_idx < MAX_CHUNKS);
+        let mut acc = self.regions.lock().unwrap();
+        assert!(
+            self.chunk_ptr(chunk_idx).is_null(),
+            "cannot attach private mapping to already-present chunk {chunk_idx}"
+        );
+        let byte_len = self.chunk_byte_len();
+        let region = host().map_readonly_private(source_id, offset, byte_len)?;
+        assert!(region.len >= self.chunk_len * core::mem::size_of::<T>());
+        assert!(region.base % core::mem::align_of::<T>() == 0);
+        let base = region.base as *mut T;
+        self.publish_chunk_locked(&mut acc, chunk_idx, region, base)?;
+        Ok(region)
+    }
+
+    fn publish_chunk_locked(
+        &self,
+        acc: &mut RegionAccounting,
+        chunk_idx: usize,
+        region: HostRegion,
+        base: *mut T,
+    ) -> Result<(), HostError> {
+        if chunk_idx < DIRECT_CHUNKS {
+            acc.chunks.insert(chunk_idx, region);
+            self.direct[chunk_idx].store(base, Ordering::Release);
+            return Ok(());
+        }
+
+        let l1_ptr = self.ensure_l1_locked(acc)?;
+        let l1_idx = chunk_idx >> RADIX_SHIFT;
+        let l2_idx = chunk_idx & RADIX_MASK;
+        let l2_ptr = self.ensure_l2_locked(acc, l1_ptr, l1_idx)?;
+
+        acc.chunks.insert(chunk_idx, region);
+        // SAFETY: `l2_ptr` is initialized and owned by `self` until drop.
+        unsafe {
+            (*l2_ptr).ptrs[l2_idx].store(base, Ordering::Release);
+        }
+        Ok(())
+    }
+
+    fn ensure_l1_locked(&self, acc: &mut RegionAccounting) -> Result<*mut L1Node<T>, HostError> {
+        let cur = self.overflow.load(Ordering::Acquire);
+        if !cur.is_null() {
+            return Ok(cur);
+        }
+        let byte_len = align_up_page(core::mem::size_of::<L1Node<T>>());
+        let region = host().alloc_region(byte_len)?;
+        assert!(region.len >= core::mem::size_of::<L1Node<T>>());
+        assert!(region.base % core::mem::align_of::<L1Node<T>>() == 0);
+        let ptr = region.base as *mut L1Node<T>;
+        // SAFETY: Exclusively owned freshly allocated region; initialize every
+        // `AtomicPtr` slot to null before publishing.
+        unsafe {
+            for i in 0..RADIX_FANOUT {
+                ptr::write(
+                    ptr::addr_of_mut!((*ptr).l2[i]),
+                    AtomicPtr::new(ptr::null_mut()),
+                );
+            }
+        }
+        acc.l1_region = Some(region);
+        self.overflow.store(ptr, Ordering::Release);
+        Ok(ptr)
+    }
+
+    fn ensure_l2_locked(
+        &self,
+        acc: &mut RegionAccounting,
+        l1: *mut L1Node<T>,
+        l1_idx: usize,
+    ) -> Result<*mut L2Node<T>, HostError> {
+        // SAFETY: `l1` is initialized and alive until drop.
+        let cur = unsafe { (*l1).l2[l1_idx].load(Ordering::Acquire) };
+        if !cur.is_null() {
+            return Ok(cur);
+        }
+        let byte_len = align_up_page(core::mem::size_of::<L2Node<T>>());
+        let region = host().alloc_region(byte_len)?;
+        assert!(region.len >= core::mem::size_of::<L2Node<T>>());
+        assert!(region.base % core::mem::align_of::<L2Node<T>>() == 0);
+        let ptr = region.base as *mut L2Node<T>;
+        // SAFETY: Exclusively owned freshly allocated region; initialize every
+        // `AtomicPtr` slot to null before publishing.
+        unsafe {
+            for i in 0..RADIX_FANOUT {
+                ptr::write(
+                    ptr::addr_of_mut!((*ptr).ptrs[i]),
+                    AtomicPtr::new(ptr::null_mut()),
+                );
+            }
+        }
+        acc.l2_regions.insert(l1_idx, region);
+        // SAFETY: `l1` is initialized and alive until drop.
+        unsafe {
+            (*l1).l2[l1_idx].store(ptr, Ordering::Release);
+        }
+        Ok(ptr)
+    }
+
+    /// Detach `chunk_idx` from the lock-free spine and return its [`HostRegion`]
+    /// so the caller can release it to [`Host`] AFTER quiescence.
+    pub(crate) fn detach_chunk(&self, chunk_idx: usize) -> Option<HostRegion> {
+        let mut acc = self.regions.lock().unwrap();
+        let region = acc.chunks.remove(&chunk_idx)?;
+        if chunk_idx < DIRECT_CHUNKS {
+            self.direct[chunk_idx].store(ptr::null_mut(), Ordering::Release);
+        } else {
+            let l1 = self.overflow.load(Ordering::Acquire);
+            if !l1.is_null() {
+                let l1_idx = chunk_idx >> RADIX_SHIFT;
+                let l2_idx = chunk_idx & RADIX_MASK;
+                // SAFETY: `l1` and `l2` stay alive until drop.
+                unsafe {
+                    let l2 = (*l1).l2[l1_idx].load(Ordering::Acquire);
+                    if !l2.is_null() {
+                        (*l2).ptrs[l2_idx].store(ptr::null_mut(), Ordering::Release);
+                    }
+                }
+            }
+        }
+        Some(region)
+    }
+
+    /// Return the [`HostRegion`] backing `chunk_idx`, if currently present.
+    pub(crate) fn chunk_region(&self, chunk_idx: usize) -> Option<HostRegion> {
+        self.regions.lock().unwrap().chunks.get(&chunk_idx).copied()
+    }
+
+    /// Total bytes currently held from [`Host`] (data chunks + radix nodes).
+    pub(crate) fn allocated_bytes(&self) -> usize {
+        let acc = self.regions.lock().unwrap();
+        let data: usize = acc.chunks.values().map(|r| r.len).sum();
+        let l1 = acc.l1_region.map_or(0, |r| r.len);
+        let l2: usize = acc.l2_regions.values().map(|r| r.len).sum();
+        data + l1 + l2
+    }
+
+    /// Number of data chunks currently present.
+    pub(crate) fn present_chunk_count(&self) -> usize {
+        self.regions.lock().unwrap().chunks.len()
+    }
+}
+
+impl<T> Drop for ChunkedArray<T> {
+    fn drop(&mut self) {
+        // Skip host calls only if no Host was ever installed (defensive);
+        // normally every allocated region is cleanly returned to `Host`.
+        let Some(h) = rvisor_kernel_core::try_host() else {
+            return;
+        };
+        let acc = self.regions.get_mut().unwrap();
+        for (_, region) in acc.chunks.drain() {
+            let _ = h.release_region(region.id);
+        }
+        for (_, region) in acc.l2_regions.drain() {
+            let _ = h.release_region(region.id);
+        }
+        if let Some(region) = acc.l1_region.take() {
+            let _ = h.release_region(region.id);
+        }
+    }
+}
+
+#[inline]
+fn align_up_page(len: usize) -> usize {
+    let page = host().page_size().max(1);
+    let min_len = len.max(page);
+    let rem = min_len % page;
+    if rem == 0 {
+        min_len
+    } else {
+        min_len + (page - rem)
+    }
+}
+
+/// Sparse radix-chunked array for sparse index spaces such as file descriptor
+/// tables (so `dup2(fd, 1_000_000)` allocates only the touched leaf chunk and
+/// its single L2 radix page, never the empty range in between).
+///
+/// Built directly on [`ChunkedArray<A>`] where `A: AtomicRow`, giving
+/// lock-free wait-free lookups and strictly `Host`-backed storage.
+pub struct SparseRadixArray<A: crate::plain::AtomicRow> {
+    inner: ChunkedArray<A>,
+}
+
+impl<A: crate::plain::AtomicRow> SparseRadixArray<A> {
+    /// Create a sparse radix array with `1 << chunk_shift` slots per leaf chunk
+    /// (default recommended: `chunk_shift = 9` -> `512` `AtomicHandle`s = 1 exact
+    /// 4 KiB page, covering up to `33,554,432` sparse indices).
+    pub fn new(chunk_shift: u32) -> Self {
+        Self {
+            inner: ChunkedArray::new(chunk_shift),
+        }
+    }
+
+    /// Lock-free read of slot `index`. Returns `None` if the leaf chunk for
+    /// `index` has never been allocated.
+    #[inline]
+    pub fn get(&self, index: u32) -> Option<&A> {
+        let ptr = self.inner.slot_ptr(index)?;
+        // SAFETY: Every slot in a published chunk was initialized via
+        // `A::new_zeroed()` before Release publication, and chunks remain valid
+        // until `SparseRadixArray::drop` (or post-quiescence detach).
+        Some(unsafe { &*ptr })
+    }
+
+    /// Ensure the leaf chunk containing `index` is allocated via [`Host`] and
+    /// return `&A` for atomic updates.
+    pub fn get_or_alloc(&self, index: u32) -> Result<&A, HostError> {
+        let idx = index as usize;
+        let chunk_idx = idx >> self.inner.chunk_shift;
+        let offset = idx & self.inner.chunk_mask;
+        let base = self.inner.ensure_chunk_with(chunk_idx, |slot_ptr, _| {
+            // SAFETY: `slot_ptr` points to freshly allocated, unshared memory.
+            unsafe {
+                ptr::write(slot_ptr, A::new_zeroed());
+            }
+        })?;
+        // SAFETY: `offset < chunk_len` and chunk is initialized and published.
+        Ok(unsafe { &*base.add(offset) })
+    }
+
+    /// Number of leaf chunks currently allocated.
+    pub fn allocated_chunks(&self) -> usize {
+        self.inner.present_chunk_count()
+    }
+
+    /// Total bytes currently held from [`Host`] (leaf chunks + radix nodes).
+    pub fn allocated_bytes(&self) -> usize {
+        self.inner.allocated_bytes()
+    }
+
+    /// Slots per leaf chunk.
+    #[inline]
+    pub fn chunk_len(&self) -> usize {
+        self.inner.chunk_len()
+    }
+}
