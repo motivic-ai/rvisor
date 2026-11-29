@@ -278,6 +278,10 @@ impl ApiIngressDirectoryConfig {
     }
 }
 
+/// Above this many cached hostnames, expired entries are swept on insert, and a new negative
+/// entry is dropped rather than stored if the sweep frees nothing.
+pub const MAX_CACHED_HOSTS: usize = 4096;
+
 enum CachedLookupEntry {
     Positive {
         resolved: ResolvedService,
@@ -290,6 +294,24 @@ enum CachedLookupEntry {
         directory_version: Option<u64>,
         expires_at: Instant,
     },
+}
+
+impl CachedLookupEntry {
+    fn expires_at(&self) -> Instant {
+        match self {
+            Self::Positive { expires_at, .. } | Self::Negative { expires_at, .. } => *expires_at,
+        }
+    }
+}
+
+/// Make room for `key`: sweep expired entries once the map is at [`MAX_CACHED_HOSTS`].
+/// Returns `false` if it is still full and `key` is new.
+fn make_room(by_host: &mut HashMap<String, CachedLookupEntry>, key: &str, now: Instant) -> bool {
+    if by_host.len() < MAX_CACHED_HOSTS || by_host.contains_key(key) {
+        return true;
+    }
+    by_host.retain(|_, e| e.expires_at() > now);
+    by_host.len() < MAX_CACHED_HOSTS
 }
 
 struct DirectoryCacheState {
@@ -687,6 +709,8 @@ impl ApiIngressDirectory {
         };
 
         let expires_at = now + self.config.positive_ttl;
+        // A positive entry is a real route, so it is stored even when the sweep frees nothing.
+        make_room(&mut st.by_host, cache_key, now);
         st.by_host.insert(
             cache_key.to_owned(),
             CachedLookupEntry::Positive {
@@ -728,6 +752,9 @@ impl ApiIngressDirectory {
             && ver > st.directory_version
         {
             st.directory_version = ver;
+        }
+        if !make_room(&mut st.by_host, cache_key, now) {
+            return;
         }
         st.by_host.insert(
             cache_key.to_owned(),
@@ -1046,6 +1073,12 @@ pub const SERVICE_AUTH_SNAPSHOT_PATH: &str = "/v1/internal/ingress/service-auth"
 /// The only `token_hash` scheme this router can check.
 pub const SERVICE_TOKEN_HASH_SCHEME: &str = "rvisor-service-token-v1";
 
+/// A snapshot whose `max_age_ms` is below this is malformed: it could never be fresh for long.
+pub const MIN_SERVICE_AUTH_MAX_AGE: Duration = Duration::from_millis(200);
+
+/// The feed never polls faster than this, whatever its config or the snapshot says.
+pub const MIN_SERVICE_AUTH_POLL: Duration = Duration::from_millis(50);
+
 /// Configuration for [`ServiceAuthFeed`].
 #[derive(Clone, Debug)]
 pub struct ServiceAuthFeedConfig {
@@ -1054,7 +1087,8 @@ pub struct ServiceAuthFeedConfig {
     pub service_id: String,
     /// A snapshot naming another owner is refused: this router serves one tenant.
     pub tenant_id: TenantId,
-    /// Fixed refetch cadence (default 1 s), capped at half the snapshot's `max_age_ms`.
+    /// Fixed refetch cadence (default 1 s), capped at half the snapshot's `max_age_ms` and
+    /// floored at [`MIN_SERVICE_AUTH_POLL`].
     pub poll_interval: Duration,
 }
 
@@ -1119,6 +1153,9 @@ fn parse_service_auth_snapshot(
     }
     let auth_required = required_bool(obj, "auth_required")?;
     let max_age = Duration::from_millis(required_u64(obj, "max_age_ms")?);
+    if max_age < MIN_SERVICE_AUTH_MAX_AGE {
+        return Err(bad("max_age_ms below the router's floor"));
+    }
     let entries = obj
         .get("tokens")
         .and_then(json::JsonValue::as_array)
@@ -1192,7 +1229,9 @@ impl ServiceAuthFeed {
                             config.poll_interval
                         }
                     };
-                    let left = wait.saturating_sub(started.elapsed());
+                    let left = wait
+                        .max(MIN_SERVICE_AUTH_POLL)
+                        .saturating_sub(started.elapsed());
                     match stop_rx.recv_timeout(left) {
                         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
                         _ => return,
@@ -3441,5 +3480,43 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+
+    #[test]
+    fn snapshot_with_max_age_below_the_floor_is_malformed() {
+        let body = |ms: u64| {
+            format!(
+                r#"{{"auth_required":true,"max_age_ms":{ms},"service_id":"web","tenant_id":10,"token_hash":"rvisor-service-token-v1","tokens":[]}}"#
+            )
+        };
+        let floor = MIN_SERVICE_AUTH_MAX_AGE.as_millis() as u64;
+        let t0 = Instant::now();
+        for ms in [0, 1, floor - 1] {
+            assert!(parse_service_auth_snapshot(body(ms).as_bytes(), &feed_cfg(), t0).is_err());
+        }
+        assert!(parse_service_auth_snapshot(body(floor).as_bytes(), &feed_cfg(), t0).is_ok());
+    }
+
+    #[test]
+    fn negative_lookup_cache_stays_bounded() {
+        let dir = ApiIngressDirectory::new(
+            ApiIngressDirectoryConfig::new(ApiClientConfig::new("127.0.0.1:9".parse().unwrap()))
+                .with_ttls(Duration::from_secs(60), Duration::from_secs(60)),
+        );
+        let now = Instant::now();
+        for i in 0..MAX_CACHED_HOSTS + 500 {
+            let key = format!("h{i}.example");
+            dir.store_negative_cache(&key, IngressResolveError::NotFound, None, now);
+        }
+        assert_eq!(
+            dir.cache_len(),
+            MAX_CACHED_HOSTS,
+            "unexpired entries: capped"
+        );
+
+        // Expired entries are swept to make room.
+        let later = now + Duration::from_secs(61);
+        dir.store_negative_cache("fresh.example", IngressResolveError::NotFound, None, later);
+        assert_eq!(dir.cache_len(), 1);
     }
 }

@@ -3,8 +3,9 @@
 //! `ServiceAuthFeed` + `ServiceRouter` against a scripted stand-in for
 //! `GET /v1/internal/ingress/service-auth` (issue 278): revocation within the poll cadence,
 //! any non-200 denies, a snapshot older than `max_age_ms` denies, and refused requests never
-//! reach scale-from-zero. The same flow against the real `rvisor-infra-api` binary is in
-//! `live_api_service_auth.rs`.
+//! reach scale-from-zero. Also: the feed's poll floor, the router's pre-lookup host validation,
+//! and service tokens stripped before the replica. The same flow against the real
+//! `rvisor-infra-api` binary is in `live_api_service_auth.rs`.
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -13,12 +14,17 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use rvisor_infra_edge::api_client::{ApiClientConfig, ServiceAuthFeed, ServiceAuthFeedConfig};
-use rvisor_infra_edge::proxy_tier::{
-    BalancingPolicy, ReplicaWakeup, ScaleFromZeroConfig, ScaleFromZeroCoordinator, ServicePool,
-    WakeupError,
+use rvisor_infra_edge::api_client::{
+    ApiClientConfig, MIN_SERVICE_AUTH_POLL, ServiceAuthFeed, ServiceAuthFeedConfig,
 };
-use rvisor_infra_edge::service_router::{ServiceRouter, ServiceRouterConfig, service_token_hash};
+use rvisor_infra_edge::proxy_tier::{
+    BalancingPolicy, IngressDirectory, IngressResolveError, ReplicaWakeup, ResolvedService,
+    ScaleFromZeroConfig, ScaleFromZeroCoordinator, ServicePool, WakeupError,
+};
+use rvisor_infra_edge::service_router::{
+    ServiceAuthConfig, ServiceRouter, ServiceRouterConfig, service_token_hash,
+};
+use rvisor_protocol::JobId;
 
 const SERVICE: &str = "web";
 const TENANT: u64 = 10;
@@ -154,10 +160,13 @@ impl ReplicaWakeup for CountingWakeup {
 
 /// HTTP/1.1 request to the router; returns the status code.
 fn get(router: SocketAddr, path: &str, authorization: Option<&str>) -> u16 {
+    get_host(router, "web.svc.rvisor.local", path, authorization)
+}
+
+fn get_host(router: SocketAddr, host: &str, path: &str, authorization: Option<&str>) -> u16 {
     let mut s = TcpStream::connect_timeout(&router, Duration::from_secs(2)).expect("connect");
     s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-    let mut req =
-        format!("GET {path} HTTP/1.1\r\nHost: web.svc.rvisor.local\r\nConnection: close\r\n");
+    let mut req = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n");
     if let Some(a) = authorization {
         req.push_str(&format!("Authorization: {a}\r\n"));
     }
@@ -285,15 +294,190 @@ fn feed_admits_issued_tokens_and_denies_after_revoke_non_200_and_staleness() {
         admitted(Some(&good))
     });
     api.shut();
-    let stale = until(
-        Duration::from_millis(MAX_AGE_MS + 500),
+    let shut_at = Instant::now();
+    thread::sleep(Duration::from_millis(MAX_AGE_MS / 2));
+    assert!(
+        admitted(Some(&good)),
+        "a transport error must keep the last snapshot until max_age"
+    );
+    until(
+        Duration::from_millis(MAX_AGE_MS + 500).saturating_sub(shut_at.elapsed()),
         "stale deny",
         || get(at, "/", Some(&good)) == 401,
     );
-    println!("stale snapshot denied {stale:?} after the API went away (max_age {MAX_AGE_MS} ms)");
+    println!(
+        "stale snapshot denied {:?} after the API went away (max_age {MAX_AGE_MS} ms)",
+        shut_at.elapsed()
+    );
 
     assert!(api.hits.load(Ordering::Acquire) > 0);
     assert_eq!(api.bad_requests.load(Ordering::Acquire), 0);
     drop(router);
     drop(feed);
+}
+
+#[test]
+fn feed_never_polls_faster_than_its_floor_and_refuses_a_tiny_max_age() {
+    let api = ScriptedApi::start(200, snapshot_body(true, true));
+    let feed = ServiceAuthFeed::start(ServiceAuthFeedConfig {
+        poll_interval: Duration::ZERO,
+        ..ServiceAuthFeedConfig::new(
+            ApiClientConfig::new(api.addr).with_ingress_signer_token(SIGNER),
+            SERVICE,
+            TENANT,
+        )
+    })
+    .expect("start feed");
+    let admitted = || feed.auth().allows(Some(TOKEN.as_bytes()), Instant::now());
+    until(Duration::from_secs(2), "good snapshot", admitted);
+
+    let tiny = snapshot_body(true, true).replace(
+        &format!(r#""max_age_ms":{MAX_AGE_MS}"#),
+        r#""max_age_ms":0"#,
+    );
+    api.set(200, tiny);
+    until(Duration::from_secs(1), "tiny max_age denies", || {
+        !admitted()
+    });
+
+    let window = Duration::from_millis(500);
+    let before = api.hits.load(Ordering::Acquire);
+    thread::sleep(window);
+    let hits = api.hits.load(Ordering::Acquire) - before;
+    assert!(!admitted());
+    drop(feed);
+    let ceiling = (window.as_millis() / MIN_SERVICE_AUTH_POLL.as_millis()) as usize + 2;
+    println!("{hits} snapshot GETs in {window:?} with max_age_ms 0 and poll_interval 0");
+    assert!(hits >= 1, "the feed must keep polling");
+    assert!(
+        hits <= ceiling,
+        "{hits} GETs in {window:?}: more than {ceiling}"
+    );
+}
+
+/// Counts every lookup; knows no host.
+struct CountingDirectory(AtomicUsize);
+
+impl IngressDirectory for CountingDirectory {
+    fn resolve_hostname(&self, _hostname: &str) -> Result<ResolvedService, IngressResolveError> {
+        self.0.fetch_add(1, Ordering::AcqRel);
+        Err(IngressResolveError::NotFound)
+    }
+
+    fn get_service_pool(&self, _service_id: &str) -> Option<Arc<ServicePool>> {
+        None
+    }
+}
+
+#[test]
+fn host_check_refuses_non_dns_and_oversized_hosts_without_a_lookup() {
+    let dir = Arc::new(CountingDirectory(AtomicUsize::new(0)));
+    let hosts: Arc<dyn IngressDirectory> = dir.clone();
+    let pool = Arc::new(ServicePool::new(
+        SERVICE.into(),
+        TENANT,
+        1,
+        BalancingPolicy::LeastInFlight,
+        false,
+    ));
+    let router = ServiceRouter::start(
+        ServiceRouterConfig {
+            service_id: SERVICE.into(),
+            tenant_id: TENANT,
+            ..ServiceRouterConfig::default()
+        }
+        .with_service_hosts(hosts),
+        pool,
+    )
+    .expect("start router");
+    let at = router.local_addr();
+    let long_label = format!("{}.example", "a".repeat(64));
+    let long_name = format!("{}example", "abcdefghi.".repeat(26));
+    for host in [
+        long_label.as_str(),
+        long_name.as_str(),
+        "bad_host.example",
+        "-dash.example",
+        "single-label",
+        "[::1]",
+    ] {
+        assert_eq!(get_host(at, host, "/", None), 404, "{host}");
+    }
+    assert_eq!(
+        dir.0.load(Ordering::Acquire),
+        0,
+        "no lookup for an invalid host"
+    );
+    assert_eq!(get_host(at, "unknown.example", "/", None), 404);
+    assert_eq!(dir.0.load(Ordering::Acquire), 1);
+}
+
+type Heads = Arc<Mutex<Vec<String>>>;
+
+/// Plain HTTP/1.1 replica recording every request head.
+fn recording_replica() -> (SocketAddr, Heads, Arc<AtomicBool>, JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let heads = Arc::new(Mutex::new(Vec::new()));
+    let stop = Arc::new(AtomicBool::new(false));
+    let (h, st) = (Arc::clone(&heads), Arc::clone(&stop));
+    let t = thread::spawn(move || {
+        while !st.load(Ordering::Acquire) {
+            let Ok((mut c, _)) = listener.accept() else {
+                thread::sleep(Duration::from_millis(2));
+                continue;
+            };
+            c.set_nonblocking(false).unwrap();
+            c.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            h.lock().unwrap().push(read_head(&mut c));
+            let _ =
+                c.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+        }
+    });
+    (addr, heads, stop, t)
+}
+
+#[test]
+fn service_tokens_are_stripped_before_the_replica() {
+    let (replica, heads, stop, t) = recording_replica();
+    let pool = Arc::new(ServicePool::new(
+        SERVICE.into(),
+        TENANT,
+        1,
+        BalancingPolicy::LeastInFlight,
+        false,
+    ));
+    pool.add_replica(JobId::new(0, 1), replica);
+    let router = ServiceRouter::start(
+        ServiceRouterConfig {
+            service_id: SERVICE.into(),
+            tenant_id: TENANT,
+            auth: ServiceAuthConfig::BearerTokens(vec![
+                TOKEN.as_bytes().to_vec(),
+                b"app-own-token".to_vec(),
+            ]),
+            ..ServiceRouterConfig::default()
+        },
+        pool,
+    )
+    .expect("start router");
+    let at = router.local_addr();
+    assert_eq!(get(at, "/", Some(&format!("Bearer {TOKEN}"))), 200);
+    assert_eq!(get(at, "/", Some("Bearer app-own-token")), 200);
+    drop(router);
+    stop.store(true, Ordering::Release);
+    t.join().unwrap();
+    let heads = heads.lock().unwrap();
+    assert_eq!(heads.len(), 2);
+    assert!(
+        !heads[0].to_ascii_lowercase().contains("authorization"),
+        "an rvst_ service token reached the replica: {}",
+        heads[0]
+    );
+    assert!(
+        heads[1].contains("Bearer app-own-token"),
+        "a non-service bearer header is forwarded unchanged: {}",
+        heads[1]
+    );
 }

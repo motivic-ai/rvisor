@@ -1632,7 +1632,7 @@ impl Drop for HeldRequestGuard<'_> {
 impl RouterCore {
     async fn handle_request(
         self: Arc<Self>,
-        req: Request<Incoming>,
+        mut req: Request<Incoming>,
         meta: ConnMeta,
     ) -> Response<RouterBody> {
         self.counters.total_requests.fetch_add(1, Ordering::Relaxed);
@@ -1656,6 +1656,10 @@ impl RouterCore {
         if !self.config.auth.allows(req.headers()) {
             self.counters.rejected_auth.fetch_add(1, Ordering::Relaxed);
             return build_401_response();
+        }
+        // An API service token can open other services of the tenant: never hand it to a replica.
+        if bearer_credential(req.headers()).is_some_and(|c| c.starts_with(SERVICE_TOKEN_PREFIX)) {
+            req.headers_mut().remove(header::AUTHORIZATION);
         }
 
         // 2. Build RequestContext lazily (zero header allocations unless BoundedConsistentHash needs them).
@@ -2214,7 +2218,9 @@ fn check_request_domain(
         })
         .ok_or(IngressResolveError::NotFound)?;
 
-    resolve_service_host(hosts, &config.service_id, config.tenant_id, effective)?;
+    // Only a valid DNS name of at most 253 bytes is worth a directory lookup.
+    let host = normalize_dns_hostname(effective).map_err(|_| IngressResolveError::NotFound)?;
+    resolve_service_host(hosts, &config.service_id, config.tenant_id, &host)?;
     Ok(())
 }
 

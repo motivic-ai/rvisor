@@ -182,6 +182,8 @@ fn json_str(body: &str, key: &str) -> Option<String> {
 struct Replica {
     addr: SocketAddr,
     hits: Arc<AtomicUsize>,
+    /// Requests that arrived carrying an `Authorization` header.
+    saw_authorization: Arc<AtomicUsize>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
@@ -192,8 +194,13 @@ impl Replica {
         listener.set_nonblocking(true).unwrap();
         let addr = listener.local_addr().unwrap();
         let hits = Arc::new(AtomicUsize::new(0));
+        let saw_authorization = Arc::new(AtomicUsize::new(0));
         let stop = Arc::new(AtomicBool::new(false));
-        let (h, st) = (Arc::clone(&hits), Arc::clone(&stop));
+        let (h, a, st) = (
+            Arc::clone(&hits),
+            Arc::clone(&saw_authorization),
+            Arc::clone(&stop),
+        );
         let thread = thread::spawn(move || {
             while !st.load(Ordering::Acquire) {
                 let Ok((mut c, _)) = listener.accept() else {
@@ -208,6 +215,12 @@ impl Replica {
                     buf.push(b[0]);
                 }
                 h.fetch_add(1, Ordering::AcqRel);
+                if String::from_utf8_lossy(&buf)
+                    .to_ascii_lowercase()
+                    .contains("\r\nauthorization:")
+                {
+                    a.fetch_add(1, Ordering::AcqRel);
+                }
                 let _ = c.write_all(
                     b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
                 );
@@ -216,6 +229,7 @@ impl Replica {
         Self {
             addr,
             hits,
+            saw_authorization,
             stop,
             thread: Some(thread),
         }
@@ -422,15 +436,23 @@ fn live_api_tokens_and_domains_drive_the_service_router() {
     until(MAX_AGE, "public service admitted", || {
         open_feed.auth().allows(None, Instant::now())
     });
-    // A feed for a service that does not exist gets `404 service_not_found`: deny all.
-    let ghost = ServiceAuthFeed::start(ServiceAuthFeedConfig::new(
-        ApiClientConfig::new(api).with_ingress_signer_token(SIGNER),
-        "ghost",
-        10,
-    ))
-    .expect("start ghost feed");
-    thread::sleep(POLL);
-    assert!(!ghost.auth().allows(None, Instant::now()));
+    // Deleting the service's only route makes the API answer `404 service_not_found`: the
+    // feed that was admitting now denies everything.
+    let del = http(
+        api,
+        "DELETE",
+        "/v1/ingress/routes?host=open.apps.rvisor.local",
+        &tenant_h,
+        "",
+    );
+    assert_eq!(del.status, 200, "delete open route: {}", del.body);
+    until(MAX_AGE, "deleted service denied", || {
+        !open_feed.auth().allows(None, Instant::now())
+    });
+
+    // Service tokens are stripped before the replica: it never saw an `Authorization` header.
+    assert!(replica.hits.load(Ordering::Acquire) >= 3);
+    assert_eq!(replica.saw_authorization.load(Ordering::Acquire), 0);
 
     // `ecdsa_p384_sha384` through the edge sign client: the API signs with a stored P-384
     // platform wildcard key (tenant 0, as the API keys wildcard certs).
@@ -468,5 +490,5 @@ fn live_api_tokens_and_domains_drive_the_service_router() {
         .expect("P-384 signature from the API must verify");
 
     drop(router);
-    drop((feed, open_feed, ghost));
+    drop((feed, open_feed));
 }

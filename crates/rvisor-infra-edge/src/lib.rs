@@ -494,6 +494,9 @@ fn run_service_router_cli(args: &[String]) -> Result<(), String> {
     if api_addr.is_some() && (public || !tokens.is_empty()) {
         return Err("--api takes auth from the API: drop --public and --bearer-token".to_owned());
     }
+    if public && !tokens.is_empty() {
+        return Err("--public and --bearer-token contradict each other: pick one".to_owned());
+    }
     let auth_feed = match api_addr {
         Some(addr) => {
             let mut client = ApiClientConfig::new(addr);
