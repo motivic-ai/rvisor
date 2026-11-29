@@ -314,12 +314,12 @@ fn acquire_container_slot_guard<'a>(
 struct AtomicStorage<A: AtomicRow> {
     descriptor: ColumnDescriptor,
     chunks: ChunkedArray<A>,
-    snap_ctx: Arc<TableSnapshotCtx>,
+    quiescence: Arc<QuiescenceDomain>,
 }
 
 impl<A: AtomicRow> AtomicStorage<A> {
     fn dirty_pages_all_chunks(&self) -> Result<Vec<DirtyPageSlice>, PersistError> {
-        let _qpin = self.snap_ctx.quiescence.pin_for_snapshot();
+        let _qpin = self.quiescence.pin_for_snapshot();
         let mut out = Vec::new();
         for chunk_idx in self.chunks.present_chunk_indices() {
             let mut pages = self.dirty_pages_in_chunk(chunk_idx)?;
@@ -374,7 +374,7 @@ impl<A: AtomicRow> ColumnChunkOps for AtomicStorage<A> {
         if stride == 0 || plain == 0 {
             return Ok(());
         }
-        let _qpin = self.snap_ctx.quiescence.pin_for_snapshot();
+        let _qpin = self.quiescence.pin_for_snapshot();
         let base = self.chunks.chunk_ptr(chunk_idx);
         if base.is_null() {
             return Ok(());
@@ -404,7 +404,7 @@ impl<A: AtomicRow> ColumnChunkOps for AtomicStorage<A> {
         if stride == 0 || plain == 0 {
             return Ok(());
         }
-        let _qpin = self.snap_ctx.quiescence.pin_for_snapshot();
+        let _qpin = self.quiescence.pin_for_snapshot();
         let base = self.chunks.chunk_ptr(chunk_idx);
         if base.is_null() {
             return Ok(());
@@ -3120,7 +3120,7 @@ impl<K: ObjectKind> Table<K> {
         kind: ColumnKind,
     ) -> Result<AtomicColumn<K, A>, HostError> {
         let shift = self.chunk_shift();
-        let snap_ctx = self.snapshot_ctx();
+        let quiescence = Arc::clone(self.quiescence());
         let (_, storage) = self.register_column_with(
             spec,
             kind,
@@ -3131,7 +3131,7 @@ impl<K: ObjectKind> Table<K> {
                 Arc::new(AtomicStorage {
                     descriptor,
                     chunks: ChunkedArray::new(shift),
-                    snap_ctx,
+                    quiescence,
                 })
             },
         )?;

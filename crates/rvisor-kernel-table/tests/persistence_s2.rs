@@ -778,6 +778,10 @@ impl Host for RouterHost {
         self.mock.alloc_region(len)
     }
 
+    fn alloc_backing(&self, len: usize) -> Result<HostRegion, HostError> {
+        self.alloc_region(len)
+    }
+
     fn map_readonly_private(
         &self,
         source_id: u64,
@@ -799,6 +803,15 @@ impl Host for RouterHost {
         self.mock.release_region(region)
     }
 
+    fn discard_pages(
+        &self,
+        _region: RegionId,
+        _page_offset: usize,
+        _page_count: usize,
+    ) -> Result<(), HostError> {
+        Err(HostError::Unsupported)
+    }
+
     fn dirty_pages(
         &self,
         region: RegionId,
@@ -816,8 +829,17 @@ impl Host for RouterHost {
             .dirty_pages(region, page_offset, page_count, bitmap_out)
     }
 
+    fn fill_random(&self, buf: &mut [u8]) -> Result<(), HostError> {
+        buf.fill(0x5A);
+        Ok(())
+    }
+
     fn monotonic_nanos(&self) -> u64 {
         self.mock.start.elapsed().as_nanos() as u64
+    }
+
+    fn boottime_nanos(&self) -> u64 {
+        self.monotonic_nanos()
     }
 
     fn realtime_nanos(&self) -> u64 {
@@ -3447,197 +3469,211 @@ fn s2_audit_2_4_9_panic_rollback_and_overflow_radix_region_cleanup() {
 #[test]
 fn s2_audit_3_sound_snapshot_locks_and_private_quiescence_checks() {
     let _host = router_host();
-    let domain = QuiescenceDomain::new();
-    let mut thread = domain.register();
-    let set = TableSet::new(Arc::clone(&domain));
-
-    let cfg = TableConfig {
-        chunk_shift: 4,
-        initial_generation: 0,
-        magazine_shards: 1,
-        release_empty_chunks: true,
-    };
-
-    // Container table (`WaitQueue`)
-    let q_tbl: Table<WaitQueue> = set.create_table(cfg);
-    let q_lock = q_tbl
-        .add_named_lock_column("q_lock", LockLevel::WaitQueue)
-        .unwrap();
-    let q_head = q_tbl
-        .add_named_guarded_column::<ListHead<WaitEntry>>("q_head", q_lock.domain())
-        .unwrap();
-    let qh = q_tbl.alloc(&thread).unwrap();
-
-    // GlobalLock + ShardedLock
-    let glob_lock = GlobalLock::new(LockLevel::ProcessTree);
-    let shard_lock = ShardedLock::new(LockLevel::FutexBucket, 16);
-
-    // Table with EVERY guarded / private / frozen kind!
-    let tbl: Table<WaitEntry> = set.create_table(cfg);
-    let row_lock = tbl
-        .add_named_lock_column("row_lock", LockLevel::SignalHandlers)
-        .unwrap();
-    let unguarded_lock = tbl
-        .add_named_lock_column("unguarded_lock", LockLevel::DentryRow)
-        .unwrap();
-    let g_row = tbl
-        .add_named_guarded_column::<u64>("g_row", row_lock.domain())
-        .unwrap();
-    let g_glob = tbl
-        .add_named_guarded_column::<u64>("g_glob", glob_lock.domain())
-        .unwrap();
-    let g_shard = tbl
-        .add_named_guarded_column::<u64>("g_shard", shard_lock.domain())
-        .unwrap();
-    let owner_col = tbl.add_named_owner_column("owner", &q_lock).unwrap();
-    let cg_links = tbl
-        .add_named_container_guarded_column::<WaitQueue, ListLinks<WaitEntry>>("cg_links", &q_lock)
-        .unwrap();
-    let dual_col = tbl
-        .add_named_dual_guarded_column::<u64>("dual", glob_lock.domain(), row_lock.domain())
-        .unwrap();
-    let own_col = tbl.add_named_ownership_column("own").unwrap();
-    let priv_col = tbl.add_named_private_column::<u64>("priv").unwrap();
-    let frozen_col = tbl.add_named_frozen_column::<u64>("frozen").unwrap();
-
-    let mut d = tbl.alloc_draft(&thread).unwrap();
-    g_row.init(&mut d, 11);
-    g_glob.init(&mut d, 22);
-    g_shard.init(&mut d, 33);
-    dual_col.init(&mut d, 44);
-    priv_col.init(&mut d, 55);
-    frozen_col.init(&mut d, 66);
-    let h0 = d.publish();
-
-    // Link `h0` into container `qh`.
+    let regions_before = MockPersistHost::thread_live_region_balance();
     {
-        let mut qg = q_lock.write(&q_tbl, qh).unwrap();
-        let mut head = *qg.read(&q_head);
-        head.push_back_container(&mut qg, &owner_col, &tbl, &cg_links, h0);
-        *qg.write(&q_head) = head;
-    }
-    tbl.flush_for_snapshot(&mut thread);
+        let domain = QuiescenceDomain::new();
+        let mut thread = domain.register();
+        let set = TableSet::new(Arc::clone(&domain));
 
-    // Baseline clean dump succeeds!
-    let baseline = tbl.dump_full().unwrap();
+        let cfg = TableConfig {
+            chunk_shift: 4,
+            initial_generation: 0,
+            magazine_shards: 1,
+            release_empty_chunks: true,
+        };
 
-    // 1. Holding write guard on an UNGUARDED `LockColumn` MUST still succeed!
-    {
-        let _u = unguarded_lock.write(&tbl, h0).unwrap();
-        assert_eq!(tbl.dump_full().unwrap(), baseline);
-    }
-
-    // 2. Holding `RowWriteGuard` on `row_lock` -> `g_row` returns `Busy`;
-    //    holding `RowReadGuard` -> succeeds!
-    {
-        let _w = row_lock.write(&tbl, h0).unwrap();
-        assert!(matches!(tbl.dump_full(), Err(PersistError::Busy(_))));
-        assert!(matches!(tbl.dump_dirty_delta(), Err(PersistError::Busy(_))));
-        assert!(matches!(
-            tbl.dirty_pages_for_snapshot(),
-            Err(PersistError::Busy(_))
-        ));
-    }
-    {
-        let _r = row_lock.read(&tbl, h0).unwrap();
-        assert_eq!(tbl.dump_full().unwrap(), baseline);
-    }
-
-    // 3. Holding `GlobalWriteGuard` on `glob_lock` -> `g_glob` returns `Busy`;
-    //    holding `GlobalReadGuard` -> succeeds!
-    {
-        let _w = glob_lock.write();
-        assert!(matches!(tbl.dump_full(), Err(PersistError::Busy(_))));
-    }
-    {
-        let _r = glob_lock.read();
-        assert_eq!(tbl.dump_full().unwrap(), baseline);
-    }
-
-    // 4. Holding `ShardedWriteGuard` on `shard_lock` covering `h0` -> `Busy`;
-    //    holding `ShardedReadGuard` -> succeeds!
-    {
-        let _w = shard_lock.write(h0.index);
-        assert!(matches!(tbl.dump_full(), Err(PersistError::Busy(_))));
-    }
-    {
-        let _r = shard_lock.read(h0.index);
-        assert_eq!(tbl.dump_full().unwrap(), baseline);
-    }
-
-    // 5. Holding container's `RowWriteGuard` on `q_lock[qh]` -> `cg_links` returns `Busy`;
-    //    holding container's `RowReadGuard` -> succeeds!
-    {
-        let _w = q_lock.write(&q_tbl, qh).unwrap();
-        assert!(matches!(tbl.dump_full(), Err(PersistError::Busy(_))));
-    }
-    {
-        let _r = q_lock.read(&q_tbl, qh).unwrap();
-        assert_eq!(tbl.dump_full().unwrap(), baseline);
-    }
-
-    // 6. DualGuarded-only table: holding ONLY `lock_a` write guard succeeds
-    //    (reads via `lock_b`), while holding BOTH `lock_a` AND `lock_b` write
-    //    guards returns `Busy`!
-    {
-        let dt: Table<Task> = set.create_table(cfg);
-        let dl_a = GlobalLock::new(LockLevel::ProcessTree);
-        let dl_b = dt
-            .add_named_lock_column("dl_b", LockLevel::ThreadGroupSignal)
+        // Container table (`WaitQueue`)
+        let q_tbl: Table<WaitQueue> = set.create_table(cfg);
+        let q_lock = q_tbl
+            .add_named_lock_column("q_lock", LockLevel::WaitQueue)
             .unwrap();
-        let dcol = dt
-            .add_named_dual_guarded_column::<u64>("dcol", dl_a.domain(), dl_b.domain())
+        let q_head = q_tbl
+            .add_named_guarded_column::<ListHead<WaitEntry>>("q_head", q_lock.domain())
             .unwrap();
-        let mut dd = dt.alloc_draft(&thread).unwrap();
-        dcol.init(&mut dd, 999);
-        let dh = dd.publish();
-        dt.flush_for_snapshot(&mut thread);
+        let qh = q_tbl.alloc(&thread).unwrap();
 
-        let d_base = dt.dump_full().unwrap();
+        // GlobalLock + ShardedLock
+        let glob_lock = GlobalLock::new(LockLevel::ProcessTree);
+        let shard_lock = ShardedLock::new(LockLevel::FutexBucket, 16);
+
+        // Table with EVERY guarded / private / frozen kind!
+        let tbl: Table<WaitEntry> = set.create_table(cfg);
+        let row_lock = tbl
+            .add_named_lock_column("row_lock", LockLevel::SignalHandlers)
+            .unwrap();
+        let unguarded_lock = tbl
+            .add_named_lock_column("unguarded_lock", LockLevel::DentryRow)
+            .unwrap();
+        let g_row = tbl
+            .add_named_guarded_column::<u64>("g_row", row_lock.domain())
+            .unwrap();
+        let g_glob = tbl
+            .add_named_guarded_column::<u64>("g_glob", glob_lock.domain())
+            .unwrap();
+        let g_shard = tbl
+            .add_named_guarded_column::<u64>("g_shard", shard_lock.domain())
+            .unwrap();
+        let owner_col = tbl.add_named_owner_column("owner", &q_lock).unwrap();
+        let cg_links = tbl
+            .add_named_container_guarded_column::<WaitQueue, ListLinks<WaitEntry>>(
+                "cg_links", &q_lock,
+            )
+            .unwrap();
+        let dual_col = tbl
+            .add_named_dual_guarded_column::<u64>("dual", glob_lock.domain(), row_lock.domain())
+            .unwrap();
+        let own_col = tbl.add_named_ownership_column("own").unwrap();
+        let priv_col = tbl.add_named_private_column::<u64>("priv").unwrap();
+        let frozen_col = tbl.add_named_frozen_column::<u64>("frozen").unwrap();
+
+        let mut d = tbl.alloc_draft(&thread).unwrap();
+        g_row.init(&mut d, 11);
+        g_glob.init(&mut d, 22);
+        g_shard.init(&mut d, 33);
+        dual_col.init(&mut d, 44);
+        priv_col.init(&mut d, 55);
+        frozen_col.init(&mut d, 66);
+        let h0 = d.publish();
+
+        // Link `h0` into container `qh`.
         {
-            let _wa = dl_a.write();
-            assert_eq!(
-                dt.dump_full().unwrap(),
-                d_base,
-                "holding only lock_a on DualGuardedColumn still permits reading under lock_b"
-            );
-            let _wb = dl_b.write(&dt, dh).unwrap();
-            assert!(
-                matches!(dt.dump_full(), Err(PersistError::Busy(_))),
-                "holding BOTH lock_a and lock_b on DualGuardedColumn MUST return Busy"
-            );
+            let mut qg = q_lock.write(&q_tbl, qh).unwrap();
+            let mut head = *qg.read(&q_head);
+            head.push_back_container(&mut qg, &owner_col, &tbl, &cg_links, h0);
+            *qg.write(&q_head) = head;
+        }
+        tbl.flush_for_snapshot(&mut thread);
+
+        // Baseline clean dump succeeds!
+        let baseline = tbl.dump_full().unwrap();
+
+        // 1. Holding write guard on an UNGUARDED `LockColumn` MUST still succeed!
+        {
+            let _u = unguarded_lock.write(&tbl, h0).unwrap();
+            assert_eq!(tbl.dump_full().unwrap(), baseline);
+        }
+
+        // 2. Holding `RowWriteGuard` on `row_lock` -> `g_row` returns `Busy`;
+        //    holding `RowReadGuard` -> succeeds!
+        {
+            let _w = row_lock.write(&tbl, h0).unwrap();
+            assert!(matches!(tbl.dump_full(), Err(PersistError::Busy(_))));
+            assert!(matches!(tbl.dump_dirty_delta(), Err(PersistError::Busy(_))));
+            assert!(matches!(
+                tbl.dirty_pages_for_snapshot(),
+                Err(PersistError::Busy(_))
+            ));
+        }
+        {
+            let _r = row_lock.read(&tbl, h0).unwrap();
+            assert_eq!(tbl.dump_full().unwrap(), baseline);
+        }
+
+        // 3. Holding `GlobalWriteGuard` on `glob_lock` -> `g_glob` returns `Busy`;
+        //    holding `GlobalReadGuard` -> succeeds!
+        {
+            let _w = glob_lock.write();
+            assert!(matches!(tbl.dump_full(), Err(PersistError::Busy(_))));
+        }
+        {
+            let _r = glob_lock.read();
+            assert_eq!(tbl.dump_full().unwrap(), baseline);
+        }
+
+        // 4. Holding `ShardedWriteGuard` on `shard_lock` covering `h0` -> `Busy`;
+        //    holding `ShardedReadGuard` -> succeeds!
+        {
+            let _w = shard_lock.write(h0.index);
+            assert!(matches!(tbl.dump_full(), Err(PersistError::Busy(_))));
+        }
+        {
+            let _r = shard_lock.read(h0.index);
+            assert_eq!(tbl.dump_full().unwrap(), baseline);
+        }
+
+        // 5. Holding container's `RowWriteGuard` on `q_lock[qh]` -> `cg_links` returns `Busy`;
+        //    holding container's `RowReadGuard` -> succeeds!
+        {
+            let _w = q_lock.write(&q_tbl, qh).unwrap();
+            assert!(matches!(tbl.dump_full(), Err(PersistError::Busy(_))));
+        }
+        {
+            let _r = q_lock.read(&q_tbl, qh).unwrap();
+            assert_eq!(tbl.dump_full().unwrap(), baseline);
+        }
+
+        // 6. DualGuarded-only table: holding ONLY `lock_a` write guard succeeds
+        //    (reads via `lock_b`), while holding BOTH `lock_a` AND `lock_b` write
+        //    guards returns `Busy`!
+        {
+            let dt: Table<Task> = set.create_table(cfg);
+            let dl_a = GlobalLock::new(LockLevel::ProcessTree);
+            let dl_b = dt
+                .add_named_lock_column("dl_b", LockLevel::ThreadGroupSignal)
+                .unwrap();
+            let dcol = dt
+                .add_named_dual_guarded_column::<u64>("dcol", dl_a.domain(), dl_b.domain())
+                .unwrap();
+            let mut dd = dt.alloc_draft(&thread).unwrap();
+            dcol.init(&mut dd, 999);
+            let dh = dd.publish();
+            dt.flush_for_snapshot(&mut thread);
+
+            let d_base = dt.dump_full().unwrap();
+            {
+                let _wa = dl_a.write();
+                assert_eq!(
+                    dt.dump_full().unwrap(),
+                    d_base,
+                    "holding only lock_a on DualGuardedColumn still permits reading under lock_b"
+                );
+                let _wb = dl_b.write(&dt, dh).unwrap();
+                assert!(
+                    matches!(dt.dump_full(), Err(PersistError::Busy(_))),
+                    "holding BOTH lock_a and lock_b on DualGuardedColumn MUST return Busy"
+                );
+            }
+        }
+
+        // 7. `PrivateColumn` + `OwnershipColumn`:
+        //    - `Running` -> `Err(PersistError::NotQuiesced)`
+        //    - `Parked` -> succeeds (temporarily claims `Parked -> Claimed -> Parked`)
+        //    - `Claimed` -> `Err(PersistError::NotQuiesced)`
+        let owner = own_col.bind_owner(&tbl, h0).unwrap();
+        assert_eq!(tbl.dump_full().unwrap_err(), PersistError::NotQuiesced);
+        assert_eq!(
+            tbl.dirty_pages_for_snapshot().unwrap_err(),
+            PersistError::NotQuiesced
+        );
+        let parked = owner.park(&own_col, &tbl);
+        assert!(tbl.dump_full().is_ok());
+        assert_eq!(own_col.state_of(&tbl, h0), Some(OwnershipState::Parked));
+        {
+            let _claim = own_col.try_claim(&tbl, h0).unwrap();
+            assert_eq!(tbl.dump_full().unwrap_err(), PersistError::NotQuiesced);
+        }
+        let resumed = parked.resume(&own_col, &tbl);
+        resumed.unbind(&own_col, &tbl);
+
+        // 8. Active unpublished `DraftSlot` (holding `&mut T` via `FrozenColumn::init_mut`)
+        //    concurrent with `dump_full`: even-generation slot is skipped cleanly -> ZERO UB!
+        {
+            let mut draft = tbl.alloc_draft(&thread).unwrap();
+            let f_mut = frozen_col.init_mut(&mut draft);
+            *f_mut = 0x1234_5678;
+            assert!(tbl.dump_full().is_ok());
+            assert_eq!(*f_mut, 0x1234_5678);
         }
     }
 
-    // 7. `PrivateColumn` + `OwnershipColumn`:
-    //    - `Running` -> `Err(PersistError::NotQuiesced)`
-    //    - `Parked` -> succeeds (temporarily claims `Parked -> Claimed -> Parked`)
-    //    - `Claimed` -> `Err(PersistError::NotQuiesced)`
-    let owner = own_col.bind_owner(&tbl, h0).unwrap();
-    assert_eq!(tbl.dump_full().unwrap_err(), PersistError::NotQuiesced);
+    // Teardown regression check: dropping tables owning OwnerColumn,
+    // OwnershipColumn, LockColumn, Guarded/ContainerGuarded/DualGuarded/Private
+    // columns MUST have zero Arc cycles and release every HostRegion!
     assert_eq!(
-        tbl.dirty_pages_for_snapshot().unwrap_err(),
-        PersistError::NotQuiesced
+        MockPersistHost::thread_live_region_balance(),
+        regions_before,
+        "dropping tables with OwnerColumn/OwnershipColumn/all column kinds must leak zero HostRegions"
     );
-    let parked = owner.park(&own_col, &tbl);
-    assert!(tbl.dump_full().is_ok());
-    assert_eq!(own_col.state_of(&tbl, h0), Some(OwnershipState::Parked));
-    {
-        let _claim = own_col.try_claim(&tbl, h0).unwrap();
-        assert_eq!(tbl.dump_full().unwrap_err(), PersistError::NotQuiesced);
-    }
-    let resumed = parked.resume(&own_col, &tbl);
-    resumed.unbind(&own_col, &tbl);
-
-    // 8. Active unpublished `DraftSlot` (holding `&mut T` via `FrozenColumn::init_mut`)
-    //    concurrent with `dump_full`: even-generation slot is skipped cleanly -> ZERO UB!
-    {
-        let mut draft = tbl.alloc_draft(&thread).unwrap();
-        let f_mut = frozen_col.init_mut(&mut draft);
-        *f_mut = 0x1234_5678;
-        assert!(tbl.dump_full().is_ok());
-        assert_eq!(*f_mut, 0x1234_5678);
-    }
 }
 
 #[test]
