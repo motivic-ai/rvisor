@@ -1,0 +1,15 @@
+[package]
+name = "rvisor-warden-control"
+description = "Warden control listening socket protocol and lifecycle handling"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+
+[dependencies]
+rvisor-protocol = { workspace = true }
+rvisor-kernel-core = { workspace = true }
+
+[lints]
+workspace = true

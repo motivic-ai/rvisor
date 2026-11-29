@@ -1,0 +1,19 @@
+[package]
+name = "rvisor-kernel-net"
+description = "Network stack and sockets for rvisor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+
+[dependencies]
+rvisor-kernel-abi = { workspace = true }
+rvisor-kernel-core = { workspace = true }
+rvisor-kernel-table = { workspace = true }
+rvisor-kernel-task = { workspace = true }
+rvisor-kernel-mm = { workspace = true }
+rvisor-kernel-fs = { workspace = true }
+
+[lints]
+workspace = true

@@ -1,0 +1,840 @@
+//! Fixed-layout, versioned worker API messages (`join`, `spawn` with its two
+//! per-item answers, `cancel`, `terminate`, `drain`, and `exit` reporting).
+
+use crate::ids::{
+    Attempt, BlobId, Digest, LeaderTerm, LeaseTerm, PlacementEpoch, RequestId, SandboxId, WorkerId,
+};
+use crate::records::ExitRecord;
+use crate::{FRAME_MAGIC, PROTOCOL_VERSION, WireError, is_supported_version};
+
+/// Fixed 20-byte frame header preceding every binary protocol message.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct FrameHeader {
+    pub version: u16,
+    pub msg_type: u16,
+    pub payload_len: u32,
+    pub correlation_id: u64,
+}
+
+impl FrameHeader {
+    pub const WIRE_LEN: usize = 20;
+
+    pub fn encode(&self) -> [u8; Self::WIRE_LEN] {
+        let mut out = [0u8; Self::WIRE_LEN];
+        out[0..4].copy_from_slice(&FRAME_MAGIC);
+        out[4..6].copy_from_slice(&self.version.to_le_bytes());
+        out[6..8].copy_from_slice(&self.msg_type.to_le_bytes());
+        out[8..12].copy_from_slice(&self.payload_len.to_le_bytes());
+        out[12..20].copy_from_slice(&self.correlation_id.to_le_bytes());
+        out
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, WireError> {
+        if bytes.len() < Self::WIRE_LEN {
+            return Err(WireError::BufferTooShort {
+                expected: Self::WIRE_LEN,
+                actual: bytes.len(),
+            });
+        }
+        let magic: [u8; 4] = bytes[0..4].try_into().unwrap();
+        if magic != FRAME_MAGIC {
+            return Err(WireError::InvalidMagic(magic));
+        }
+        let version = u16::from_le_bytes(bytes[4..6].try_into().unwrap());
+        if !is_supported_version(version) {
+            return Err(WireError::UnsupportedVersion(version));
+        }
+        Ok(Self {
+            version,
+            msg_type: u16::from_le_bytes(bytes[6..8].try_into().unwrap()),
+            payload_len: u32::from_le_bytes(bytes[8..12].try_into().unwrap()),
+            correlation_id: u64::from_le_bytes(bytes[12..20].try_into().unwrap()),
+        })
+    }
+}
+
+/// Host CPU architecture reported during worker `join`.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+#[repr(u8)]
+pub enum HostArch {
+    Arm64 = 1,
+    X86_64 = 2,
+}
+
+/// Host capability probe sent on `join` in one round trip.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HostProbe {
+    pub arch: HostArch,
+    pub cpu_feature_fingerprint: Digest,
+    pub total_memory_mib: u32,
+    pub total_cpu_millis: u32,
+    pub has_kvm: bool,
+    pub reclaimable: bool,
+    pub reclaim_notice_ms: u32,
+    pub gpu_count: u16,
+    pub kernel_major: u16,
+    pub kernel_minor: u16,
+    pub warden_build_digest: Digest,
+}
+
+/// Worker join request (control plane answers in one round trip with [`JoinResponse`]).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct JoinRequest {
+    pub identity: String,
+    pub listen_addr: String,
+    pub probe: HostProbe,
+}
+
+/// Control-plane answer to [`JoinRequest`] in one round trip.
+///
+/// Leases are monotonic durations, never wall-clock timestamps.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct JoinResponse {
+    pub worker_id: WorkerId,
+    pub lease_term: LeaseTerm,
+    pub lease_duration_ms: u64,
+    pub fence_margin_ms: u64,
+    pub tunnel_key: [u8; 32],
+    pub telemetry_interval_ms: u32,
+}
+
+/// Restore or clone mode for a `spawn` item.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+#[repr(u8)]
+pub enum SpawnMode {
+    Resume = 0,
+    Clone = 1,
+}
+
+/// Source image or snapshot for a `spawn` item.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum SpawnSource {
+    /// Restore or clone from a snapshot manifest index blob.
+    Manifest(BlobId),
+    /// Cold-boot from a spec index blob and image blob (used in G1 and template builds).
+    ColdBoot { spec: BlobId, image: BlobId },
+}
+
+/// Resource limits for a spawned sandbox.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub struct SandboxLimits {
+    pub cpu_millis: u32,
+    pub memory_mib: u32,
+}
+
+/// Single sandbox launch item inside a [`SpawnBatch`].
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct SpawnItem {
+    pub request_id: RequestId,
+    pub sandbox_id: SandboxId,
+    pub attempt: Attempt,
+    pub epoch: PlacementEpoch,
+    pub source: SpawnSource,
+    pub mode: SpawnMode,
+    pub spec_digest: Digest,
+    pub limits: SandboxLimits,
+    pub deadline_unix_ms: u64,
+}
+
+/// Batched spawn push from a shard leader to a worker.
+///
+/// Carries both `leader_term` and `lease_term`; the worker refuses any batch
+/// stale in either counter. Each item produces two independent answers without
+/// waiting for the rest of the batch: [`SpawnAdmitReply`] and [`SpawnReadyEvent`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SpawnBatch {
+    pub leader_term: LeaderTerm,
+    pub lease_term: LeaseTerm,
+    pub items: Vec<SpawnItem>,
+}
+
+/// Reason a worker refused a [`SpawnItem`].
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+#[repr(u8)]
+pub enum RefusalReason {
+    StaleLeaderTerm = 1,
+    StaleLeaseTerm = 2,
+    Tombstoned = 3,
+    Draining = 4,
+    NoCapacity = 5,
+    UnsupportedBuild = 6,
+    InvalidSpec = 7,
+}
+
+/// Immediate per-item admission answer to [`SpawnItem`].
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum AdmitDecision {
+    Admitted,
+    Refused(RefusalReason),
+}
+
+/// First per-item answer to [`SpawnBatch`]: fast admit or refuse.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct SpawnAdmitReply {
+    pub request_id: RequestId,
+    pub sandbox_id: SandboxId,
+    pub attempt: Attempt,
+    pub decision: AdmitDecision,
+}
+
+/// Asynchronous readiness outcome for an admitted [`SpawnItem`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ReadyOutcome {
+    /// Warden control endpoint is live and ready to accept an exec.
+    Ready { control_endpoint: String },
+    /// Sandbox failed to become interactive.
+    Failed { code: i32, message: String },
+}
+
+/// Second per-item answer to [`SpawnBatch`]: ready (interactive) or failed.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SpawnReadyEvent {
+    pub request_id: RequestId,
+    pub sandbox_id: SandboxId,
+    pub attempt: Attempt,
+    pub epoch: PlacementEpoch,
+    pub outcome: ReadyOutcome,
+}
+
+/// Cancel a previously placed `(request_id, attempt)` on a worker.
+///
+/// Leaves a tombstone on the worker until the request deadline so a delayed
+/// `spawn` for the same `(request_id, attempt)` is refused.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct CancelRequest {
+    pub leader_term: LeaderTerm,
+    pub lease_term: LeaseTerm,
+    pub request_id: RequestId,
+    pub attempt: Attempt,
+}
+
+/// Outcome of [`CancelRequest`].
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+#[repr(u8)]
+pub enum CancelStatus {
+    /// Not started (or torn down before running); tombstone recorded.
+    Cancelled = 0,
+    /// Sandbox is already running on this worker.
+    Running = 1,
+    /// Sandbox already exited on this worker.
+    Exited = 2,
+}
+
+/// Worker response to [`CancelRequest`].
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct CancelResponse {
+    pub request_id: RequestId,
+    pub attempt: Attempt,
+    pub status: CancelStatus,
+}
+
+/// Request that a worker deliver termination (SIGTERM, then hard kill after `grace_ms`).
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct TerminateRequest {
+    pub leader_term: LeaderTerm,
+    pub lease_term: LeaseTerm,
+    pub sandbox_id: SandboxId,
+    pub epoch: PlacementEpoch,
+    pub grace_ms: u32,
+}
+
+/// Outcome of [`TerminateRequest`].
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+#[repr(u8)]
+pub enum TerminateStatus {
+    Delivered = 0,
+    AlreadyExited = 1,
+    NotFound = 2,
+    StaleTerm = 3,
+}
+
+/// Worker response to [`TerminateRequest`].
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct TerminateResponse {
+    pub sandbox_id: SandboxId,
+    pub status: TerminateStatus,
+}
+
+/// Request that a worker cordon itself, refuse new spawns, and flush its exit outbox.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct DrainRequest {
+    pub lease_term: LeaseTerm,
+    /// Monotonic drain deadline duration in milliseconds from receipt.
+    pub deadline_ms: u64,
+}
+
+/// Worker response to [`DrainRequest`].
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct DrainResponse {
+    pub worker_id: WorkerId,
+    pub active_sandboxes: u32,
+    pub pending_exits: u32,
+    pub accepted: bool,
+}
+
+/// Exit event pushed from the worker's durable exit outbox to the control plane.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct ExitReport {
+    pub lease_term: LeaseTerm,
+    pub record: ExitRecord,
+}
+
+/// All worker API messages framed with [`FrameHeader`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum WorkerMessage {
+    JoinRequest(JoinRequest),
+    JoinResponse(JoinResponse),
+    SpawnBatch(SpawnBatch),
+    SpawnAdmitReply(SpawnAdmitReply),
+    SpawnReadyEvent(SpawnReadyEvent),
+    CancelRequest(CancelRequest),
+    CancelResponse(CancelResponse),
+    TerminateRequest(TerminateRequest),
+    TerminateResponse(TerminateResponse),
+    DrainRequest(DrainRequest),
+    DrainResponse(DrainResponse),
+    ExitReport(ExitReport),
+    ExitAck { sandbox_id: SandboxId },
+}
+
+impl WorkerMessage {
+    const MSG_JOIN_REQ: u16 = 1;
+    const MSG_JOIN_RESP: u16 = 2;
+    const MSG_SPAWN_BATCH: u16 = 3;
+    const MSG_SPAWN_ADMIT: u16 = 4;
+    const MSG_SPAWN_READY: u16 = 5;
+    const MSG_CANCEL_REQ: u16 = 6;
+    const MSG_CANCEL_RESP: u16 = 7;
+    const MSG_TERMINATE_REQ: u16 = 8;
+    const MSG_TERMINATE_RESP: u16 = 9;
+    const MSG_DRAIN_REQ: u16 = 10;
+    const MSG_DRAIN_RESP: u16 = 11;
+    const MSG_EXIT_REPORT: u16 = 12;
+    const MSG_EXIT_ACK: u16 = 13;
+
+    /// Encode this message with a versioned [`FrameHeader`] into a byte vector.
+    pub fn encode_frame(&self, correlation_id: u64) -> Result<Vec<u8>, WireError> {
+        let mut payload = Vec::new();
+        let msg_type = match self {
+            Self::JoinRequest(m) => {
+                put_str(&mut payload, &m.identity)?;
+                put_str(&mut payload, &m.listen_addr)?;
+                payload.push(m.probe.arch as u8);
+                payload.extend_from_slice(&m.probe.cpu_feature_fingerprint);
+                put_u32(&mut payload, m.probe.total_memory_mib);
+                put_u32(&mut payload, m.probe.total_cpu_millis);
+                payload.push(u8::from(m.probe.has_kvm));
+                payload.push(u8::from(m.probe.reclaimable));
+                put_u32(&mut payload, m.probe.reclaim_notice_ms);
+                put_u16(&mut payload, m.probe.gpu_count);
+                put_u16(&mut payload, m.probe.kernel_major);
+                put_u16(&mut payload, m.probe.kernel_minor);
+                payload.extend_from_slice(&m.probe.warden_build_digest);
+                Self::MSG_JOIN_REQ
+            }
+            Self::JoinResponse(m) => {
+                put_u64(&mut payload, m.worker_id);
+                put_u64(&mut payload, m.lease_term.0);
+                put_u64(&mut payload, m.lease_duration_ms);
+                put_u64(&mut payload, m.fence_margin_ms);
+                payload.extend_from_slice(&m.tunnel_key);
+                put_u32(&mut payload, m.telemetry_interval_ms);
+                Self::MSG_JOIN_RESP
+            }
+            Self::SpawnBatch(m) => {
+                put_u64(&mut payload, m.leader_term.0);
+                put_u64(&mut payload, m.lease_term.0);
+                let count = u32::try_from(m.items.len())
+                    .map_err(|_| WireError::InvalidField("spawn_batch.items.len"))?;
+                put_u32(&mut payload, count);
+                for item in &m.items {
+                    payload.extend_from_slice(&item.request_id);
+                    payload.extend_from_slice(&item.sandbox_id.to_le_bytes());
+                    put_u32(&mut payload, item.attempt.0);
+                    put_u64(&mut payload, item.epoch.0);
+                    match item.source {
+                        SpawnSource::Manifest(id) => {
+                            payload.push(0);
+                            payload.extend_from_slice(&id.to_bytes());
+                        }
+                        SpawnSource::ColdBoot { spec, image } => {
+                            payload.push(1);
+                            payload.extend_from_slice(&spec.to_bytes());
+                            payload.extend_from_slice(&image.to_bytes());
+                        }
+                    }
+                    payload.push(item.mode as u8);
+                    payload.extend_from_slice(&item.spec_digest);
+                    put_u32(&mut payload, item.limits.cpu_millis);
+                    put_u32(&mut payload, item.limits.memory_mib);
+                    put_u64(&mut payload, item.deadline_unix_ms);
+                }
+                Self::MSG_SPAWN_BATCH
+            }
+            Self::SpawnAdmitReply(m) => {
+                payload.extend_from_slice(&m.request_id);
+                payload.extend_from_slice(&m.sandbox_id.to_le_bytes());
+                put_u32(&mut payload, m.attempt.0);
+                match m.decision {
+                    AdmitDecision::Admitted => {
+                        payload.push(0);
+                        payload.push(0);
+                    }
+                    AdmitDecision::Refused(reason) => {
+                        payload.push(1);
+                        payload.push(reason as u8);
+                    }
+                }
+                Self::MSG_SPAWN_ADMIT
+            }
+            Self::SpawnReadyEvent(m) => {
+                payload.extend_from_slice(&m.request_id);
+                payload.extend_from_slice(&m.sandbox_id.to_le_bytes());
+                put_u32(&mut payload, m.attempt.0);
+                put_u64(&mut payload, m.epoch.0);
+                match &m.outcome {
+                    ReadyOutcome::Ready { control_endpoint } => {
+                        payload.push(0);
+                        put_str(&mut payload, control_endpoint)?;
+                    }
+                    ReadyOutcome::Failed { code, message } => {
+                        payload.push(1);
+                        payload.extend_from_slice(&code.to_le_bytes());
+                        put_str(&mut payload, message)?;
+                    }
+                }
+                Self::MSG_SPAWN_READY
+            }
+            Self::CancelRequest(m) => {
+                put_u64(&mut payload, m.leader_term.0);
+                put_u64(&mut payload, m.lease_term.0);
+                payload.extend_from_slice(&m.request_id);
+                put_u32(&mut payload, m.attempt.0);
+                Self::MSG_CANCEL_REQ
+            }
+            Self::CancelResponse(m) => {
+                payload.extend_from_slice(&m.request_id);
+                put_u32(&mut payload, m.attempt.0);
+                payload.push(m.status as u8);
+                Self::MSG_CANCEL_RESP
+            }
+            Self::TerminateRequest(m) => {
+                put_u64(&mut payload, m.leader_term.0);
+                put_u64(&mut payload, m.lease_term.0);
+                payload.extend_from_slice(&m.sandbox_id.to_le_bytes());
+                put_u64(&mut payload, m.epoch.0);
+                put_u32(&mut payload, m.grace_ms);
+                Self::MSG_TERMINATE_REQ
+            }
+            Self::TerminateResponse(m) => {
+                payload.extend_from_slice(&m.sandbox_id.to_le_bytes());
+                payload.push(m.status as u8);
+                Self::MSG_TERMINATE_RESP
+            }
+            Self::DrainRequest(m) => {
+                put_u64(&mut payload, m.lease_term.0);
+                put_u64(&mut payload, m.deadline_ms);
+                Self::MSG_DRAIN_REQ
+            }
+            Self::DrainResponse(m) => {
+                put_u64(&mut payload, m.worker_id);
+                put_u32(&mut payload, m.active_sandboxes);
+                put_u32(&mut payload, m.pending_exits);
+                payload.push(u8::from(m.accepted));
+                Self::MSG_DRAIN_RESP
+            }
+            Self::ExitReport(m) => {
+                put_u64(&mut payload, m.lease_term.0);
+                payload.extend_from_slice(&m.record.encode()?);
+                Self::MSG_EXIT_REPORT
+            }
+            Self::ExitAck { sandbox_id } => {
+                payload.extend_from_slice(&sandbox_id.to_le_bytes());
+                Self::MSG_EXIT_ACK
+            }
+        };
+
+        let payload_len =
+            u32::try_from(payload.len()).map_err(|_| WireError::InvalidField("payload_len"))?;
+        let header = FrameHeader {
+            version: PROTOCOL_VERSION,
+            msg_type,
+            payload_len,
+            correlation_id,
+        };
+        let mut frame = Vec::with_capacity(FrameHeader::WIRE_LEN + payload.len());
+        frame.extend_from_slice(&header.encode());
+        frame.extend_from_slice(&payload);
+        Ok(frame)
+    }
+
+    /// Decode a complete frame (`FrameHeader` + payload) into `(header, message)`.
+    pub fn decode_frame(bytes: &[u8]) -> Result<(FrameHeader, Self), WireError> {
+        let header = FrameHeader::decode(bytes)?;
+        let expected_total = FrameHeader::WIRE_LEN + header.payload_len as usize;
+        if bytes.len() < expected_total {
+            return Err(WireError::BufferTooShort {
+                expected: expected_total,
+                actual: bytes.len(),
+            });
+        }
+        let payload = &bytes[FrameHeader::WIRE_LEN..expected_total];
+        let msg = Self::decode_payload(header.msg_type, payload)?;
+        Ok((header, msg))
+    }
+
+    /// Decode a message body given a parsed [`FrameHeader`]'s `msg_type`.
+    pub fn decode_payload(msg_type: u16, payload: &[u8]) -> Result<Self, WireError> {
+        let mut cur = Cursor::new(payload);
+        let msg = match msg_type {
+            Self::MSG_JOIN_REQ => {
+                let identity = cur.get_str("join_request.identity")?;
+                let listen_addr = cur.get_str("join_request.listen_addr")?;
+                let arch = match cur.get_u8()? {
+                    1 => HostArch::Arm64,
+                    2 => HostArch::X86_64,
+                    v => {
+                        return Err(WireError::InvalidDiscriminant {
+                            field: "host_probe.arch",
+                            value: v as u64,
+                        });
+                    }
+                };
+                let cpu_feature_fingerprint = cur.get_array::<32>()?;
+                let total_memory_mib = cur.get_u32()?;
+                let total_cpu_millis = cur.get_u32()?;
+                let has_kvm = cur.get_bool("host_probe.has_kvm")?;
+                let reclaimable = cur.get_bool("host_probe.reclaimable")?;
+                let reclaim_notice_ms = cur.get_u32()?;
+                let gpu_count = cur.get_u16()?;
+                let kernel_major = cur.get_u16()?;
+                let kernel_minor = cur.get_u16()?;
+                let warden_build_digest = cur.get_array::<32>()?;
+                Self::JoinRequest(JoinRequest {
+                    identity,
+                    listen_addr,
+                    probe: HostProbe {
+                        arch,
+                        cpu_feature_fingerprint,
+                        total_memory_mib,
+                        total_cpu_millis,
+                        has_kvm,
+                        reclaimable,
+                        reclaim_notice_ms,
+                        gpu_count,
+                        kernel_major,
+                        kernel_minor,
+                        warden_build_digest,
+                    },
+                })
+            }
+            Self::MSG_JOIN_RESP => Self::JoinResponse(JoinResponse {
+                worker_id: cur.get_u64()?,
+                lease_term: LeaseTerm(cur.get_u64()?),
+                lease_duration_ms: cur.get_u64()?,
+                fence_margin_ms: cur.get_u64()?,
+                tunnel_key: cur.get_array::<32>()?,
+                telemetry_interval_ms: cur.get_u32()?,
+            }),
+            Self::MSG_SPAWN_BATCH => {
+                let leader_term = LeaderTerm(cur.get_u64()?);
+                let lease_term = LeaseTerm(cur.get_u64()?);
+                let count = cur.get_u32()? as usize;
+                let mut items = Vec::with_capacity(count.min(4096));
+                for _ in 0..count {
+                    let request_id = cur.get_array::<16>()?;
+                    let sandbox_id = SandboxId::from_le_bytes(cur.get_array::<10>()?);
+                    let attempt = Attempt(cur.get_u32()?);
+                    let epoch = PlacementEpoch(cur.get_u64()?);
+                    let source = match cur.get_u8()? {
+                        0 => SpawnSource::Manifest(BlobId::from_bytes(cur.get_array::<33>()?)),
+                        1 => {
+                            let spec = BlobId::from_bytes(cur.get_array::<33>()?);
+                            let image = BlobId::from_bytes(cur.get_array::<33>()?);
+                            SpawnSource::ColdBoot { spec, image }
+                        }
+                        v => {
+                            return Err(WireError::InvalidDiscriminant {
+                                field: "spawn_item.source",
+                                value: v as u64,
+                            });
+                        }
+                    };
+                    let mode = match cur.get_u8()? {
+                        0 => SpawnMode::Resume,
+                        1 => SpawnMode::Clone,
+                        v => {
+                            return Err(WireError::InvalidDiscriminant {
+                                field: "spawn_item.mode",
+                                value: v as u64,
+                            });
+                        }
+                    };
+                    let spec_digest = cur.get_array::<32>()?;
+                    let limits = SandboxLimits {
+                        cpu_millis: cur.get_u32()?,
+                        memory_mib: cur.get_u32()?,
+                    };
+                    let deadline_unix_ms = cur.get_u64()?;
+                    items.push(SpawnItem {
+                        request_id,
+                        sandbox_id,
+                        attempt,
+                        epoch,
+                        source,
+                        mode,
+                        spec_digest,
+                        limits,
+                        deadline_unix_ms,
+                    });
+                }
+                Self::SpawnBatch(SpawnBatch {
+                    leader_term,
+                    lease_term,
+                    items,
+                })
+            }
+            Self::MSG_SPAWN_ADMIT => {
+                let request_id = cur.get_array::<16>()?;
+                let sandbox_id = SandboxId::from_le_bytes(cur.get_array::<10>()?);
+                let attempt = Attempt(cur.get_u32()?);
+                let tag = cur.get_u8()?;
+                let reason_byte = cur.get_u8()?;
+                let decision = match tag {
+                    0 => {
+                        if reason_byte != 0 {
+                            return Err(WireError::NonZeroReserved("spawn_admit.reason"));
+                        }
+                        AdmitDecision::Admitted
+                    }
+                    1 => {
+                        let reason = match reason_byte {
+                            1 => RefusalReason::StaleLeaderTerm,
+                            2 => RefusalReason::StaleLeaseTerm,
+                            3 => RefusalReason::Tombstoned,
+                            4 => RefusalReason::Draining,
+                            5 => RefusalReason::NoCapacity,
+                            6 => RefusalReason::UnsupportedBuild,
+                            7 => RefusalReason::InvalidSpec,
+                            v => {
+                                return Err(WireError::InvalidDiscriminant {
+                                    field: "spawn_admit.refusal_reason",
+                                    value: v as u64,
+                                });
+                            }
+                        };
+                        AdmitDecision::Refused(reason)
+                    }
+                    v => {
+                        return Err(WireError::InvalidDiscriminant {
+                            field: "spawn_admit.decision",
+                            value: v as u64,
+                        });
+                    }
+                };
+                Self::SpawnAdmitReply(SpawnAdmitReply {
+                    request_id,
+                    sandbox_id,
+                    attempt,
+                    decision,
+                })
+            }
+            Self::MSG_SPAWN_READY => {
+                let request_id = cur.get_array::<16>()?;
+                let sandbox_id = SandboxId::from_le_bytes(cur.get_array::<10>()?);
+                let attempt = Attempt(cur.get_u32()?);
+                let epoch = PlacementEpoch(cur.get_u64()?);
+                let outcome = match cur.get_u8()? {
+                    0 => ReadyOutcome::Ready {
+                        control_endpoint: cur.get_str("spawn_ready.control_endpoint")?,
+                    },
+                    1 => ReadyOutcome::Failed {
+                        code: i32::from_le_bytes(cur.get_array::<4>()?),
+                        message: cur.get_str("spawn_ready.message")?,
+                    },
+                    v => {
+                        return Err(WireError::InvalidDiscriminant {
+                            field: "spawn_ready.outcome",
+                            value: v as u64,
+                        });
+                    }
+                };
+                Self::SpawnReadyEvent(SpawnReadyEvent {
+                    request_id,
+                    sandbox_id,
+                    attempt,
+                    epoch,
+                    outcome,
+                })
+            }
+            Self::MSG_CANCEL_REQ => Self::CancelRequest(CancelRequest {
+                leader_term: LeaderTerm(cur.get_u64()?),
+                lease_term: LeaseTerm(cur.get_u64()?),
+                request_id: cur.get_array::<16>()?,
+                attempt: Attempt(cur.get_u32()?),
+            }),
+            Self::MSG_CANCEL_RESP => {
+                let request_id = cur.get_array::<16>()?;
+                let attempt = Attempt(cur.get_u32()?);
+                let status = match cur.get_u8()? {
+                    0 => CancelStatus::Cancelled,
+                    1 => CancelStatus::Running,
+                    2 => CancelStatus::Exited,
+                    v => {
+                        return Err(WireError::InvalidDiscriminant {
+                            field: "cancel_response.status",
+                            value: v as u64,
+                        });
+                    }
+                };
+                Self::CancelResponse(CancelResponse {
+                    request_id,
+                    attempt,
+                    status,
+                })
+            }
+            Self::MSG_TERMINATE_REQ => Self::TerminateRequest(TerminateRequest {
+                leader_term: LeaderTerm(cur.get_u64()?),
+                lease_term: LeaseTerm(cur.get_u64()?),
+                sandbox_id: SandboxId::from_le_bytes(cur.get_array::<10>()?),
+                epoch: PlacementEpoch(cur.get_u64()?),
+                grace_ms: cur.get_u32()?,
+            }),
+            Self::MSG_TERMINATE_RESP => {
+                let sandbox_id = SandboxId::from_le_bytes(cur.get_array::<10>()?);
+                let status = match cur.get_u8()? {
+                    0 => TerminateStatus::Delivered,
+                    1 => TerminateStatus::AlreadyExited,
+                    2 => TerminateStatus::NotFound,
+                    3 => TerminateStatus::StaleTerm,
+                    v => {
+                        return Err(WireError::InvalidDiscriminant {
+                            field: "terminate_response.status",
+                            value: v as u64,
+                        });
+                    }
+                };
+                Self::TerminateResponse(TerminateResponse { sandbox_id, status })
+            }
+            Self::MSG_DRAIN_REQ => Self::DrainRequest(DrainRequest {
+                lease_term: LeaseTerm(cur.get_u64()?),
+                deadline_ms: cur.get_u64()?,
+            }),
+            Self::MSG_DRAIN_RESP => Self::DrainResponse(DrainResponse {
+                worker_id: cur.get_u64()?,
+                active_sandboxes: cur.get_u32()?,
+                pending_exits: cur.get_u32()?,
+                accepted: cur.get_bool("drain_response.accepted")?,
+            }),
+            Self::MSG_EXIT_REPORT => {
+                let lease_term = LeaseTerm(cur.get_u64()?);
+                let rec_bytes = cur.get_array::<{ ExitRecord::WIRE_LEN }>()?;
+                let record = ExitRecord::decode(&rec_bytes)?;
+                Self::ExitReport(ExitReport { lease_term, record })
+            }
+            Self::MSG_EXIT_ACK => Self::ExitAck {
+                sandbox_id: SandboxId::from_le_bytes(cur.get_array::<10>()?),
+            },
+            v => {
+                return Err(WireError::InvalidDiscriminant {
+                    field: "frame_header.msg_type",
+                    value: v as u64,
+                });
+            }
+        };
+        if cur.remaining() != 0 {
+            return Err(WireError::TrailingBytes(cur.remaining()));
+        }
+        Ok(msg)
+    }
+}
+
+pub(crate) fn put_u16(out: &mut Vec<u8>, v: u16) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+pub(crate) fn put_u32(out: &mut Vec<u8>, v: u32) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+pub(crate) fn put_u64(out: &mut Vec<u8>, v: u64) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+pub(crate) fn put_str(out: &mut Vec<u8>, s: &str) -> Result<(), WireError> {
+    let len = u16::try_from(s.len()).map_err(|_| WireError::InvalidField("string_len"))?;
+    put_u16(out, len);
+    out.extend_from_slice(s.as_bytes());
+    Ok(())
+}
+
+pub(crate) struct Cursor<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Cursor<'a> {
+    pub(crate) fn new(buf: &'a [u8]) -> Self {
+        Self { buf, pos: 0 }
+    }
+
+    pub(crate) fn remaining(&self) -> usize {
+        self.buf.len().saturating_sub(self.pos)
+    }
+
+    pub(crate) fn get_slice(&mut self, len: usize) -> Result<&'a [u8], WireError> {
+        let end = self.pos.checked_add(len).ok_or(WireError::BufferTooShort {
+            expected: usize::MAX,
+            actual: self.buf.len(),
+        })?;
+        if end > self.buf.len() {
+            return Err(WireError::BufferTooShort {
+                expected: end,
+                actual: self.buf.len(),
+            });
+        }
+        let s = &self.buf[self.pos..end];
+        self.pos = end;
+        Ok(s)
+    }
+
+    pub(crate) fn get_array<const N: usize>(&mut self) -> Result<[u8; N], WireError> {
+        let s = self.get_slice(N)?;
+        Ok(s.try_into().unwrap())
+    }
+
+    pub(crate) fn get_u8(&mut self) -> Result<u8, WireError> {
+        Ok(self.get_array::<1>()?[0])
+    }
+
+    pub(crate) fn get_bool(&mut self, field: &'static str) -> Result<bool, WireError> {
+        match self.get_u8()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            v => Err(WireError::InvalidDiscriminant {
+                field,
+                value: v as u64,
+            }),
+        }
+    }
+
+    pub(crate) fn get_u16(&mut self) -> Result<u16, WireError> {
+        Ok(u16::from_le_bytes(self.get_array::<2>()?))
+    }
+
+    pub(crate) fn get_u32(&mut self) -> Result<u32, WireError> {
+        Ok(u32::from_le_bytes(self.get_array::<4>()?))
+    }
+
+    pub(crate) fn get_u64(&mut self) -> Result<u64, WireError> {
+        Ok(u64::from_le_bytes(self.get_array::<8>()?))
+    }
+
+    pub(crate) fn get_str(&mut self, field: &'static str) -> Result<String, WireError> {
+        let len = self.get_u16()? as usize;
+        let bytes = self.get_slice(len)?;
+        std::str::from_utf8(bytes)
+            .map(ToOwned::to_owned)
+            .map_err(|_| WireError::InvalidField(field))
+    }
+}

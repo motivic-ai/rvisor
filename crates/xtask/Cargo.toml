@@ -1,0 +1,14 @@
+[package]
+name = "xtask"
+description = "Repository automation commands (check, test, linux-test, conform, bench, fixtures)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+
+[dependencies]
+
+
+[lints]
+workspace = true

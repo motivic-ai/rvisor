@@ -1,0 +1,306 @@
+#![forbid(unsafe_code)]
+
+use rvisor_protocol::{
+    AdmitDecision, AffinityHint, Attempt, BlobClass, BlobId, BlobTag, CancelRequest,
+    CancelResponse, CancelStatus, CreateFlags, CreateMode, DrainRequest, DrainResponse, ExitReason,
+    ExitRecord, ExitReport, HashAlgorithm, HostArch, HostProbe, JobTier, JoinRequest, JoinResponse,
+    LeaderTerm, LeaseTerm, PROTOCOL_VERSION, PlacementEpoch, PlacementKind, PlacementRecord,
+    PreemptionOutcome, RECORD_VERSION, ReadyOutcome, RefusalReason, SandboxCreateRequest,
+    SandboxId, SandboxLimits, SpawnAdmitReply, SpawnBatch, SpawnItem, SpawnMode, SpawnReadyEvent,
+    SpawnSource, TerminateRequest, TerminateResponse, TerminateStatus, WardenControlMessage,
+    WardenStartColdBoot, WardenStatus, WardenTerminate, WireError, WorkerMessage,
+    is_supported_version,
+};
+
+#[test]
+fn create_record_fixed_192_bytes_and_flags() {
+    assert_eq!(SandboxCreateRequest::WIRE_LEN, 192);
+    assert!(is_supported_version(PROTOCOL_VERSION));
+    assert!(!is_supported_version(0));
+    assert!(!is_supported_version(PROTOCOL_VERSION + 1));
+
+    let flags = CreateFlags::new(
+        CreateMode::Create,
+        JobTier::Spot,
+        PreemptionOutcome::Stop,
+        true,
+    );
+    assert_eq!(flags.mode(), CreateMode::Create);
+    assert_eq!(flags.tier().unwrap(), JobTier::Spot);
+    assert_eq!(flags.preemption_outcome().unwrap(), PreemptionOutcome::Stop);
+    assert!(flags.region_pinned());
+
+    let req = SandboxCreateRequest {
+        record_version: RECORD_VERSION,
+        blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
+        shape_class: 7,
+        tenant_id: 42,
+        request_id: [0xAB; 16],
+        manifest_digest: [0x11; 32],
+        spec_digest: [0x22; 32],
+        cpu_millis: 2000,
+        memory_mib: 512,
+        deadline_unix_ms: 1_800_000_000_000,
+        flags,
+        policy_id: 99,
+        affinity_hint: AffinityHint {
+            worker_id: 123,
+            az_id: 4,
+            region_id: 2,
+            flags: 1,
+        },
+        sandbox_id: SandboxId::ZERO,
+    };
+
+    let bytes = req.encode().unwrap();
+    assert_eq!(bytes.len(), 192);
+    assert_eq!(SandboxCreateRequest::decode(&bytes).unwrap(), req);
+
+    // Resume record must carry a non-zero SandboxId; Create must carry zero.
+    let mut bad = req;
+    bad.sandbox_id = SandboxId::new(1, 5);
+    assert!(matches!(bad.encode(), Err(WireError::InvalidField(_))));
+
+    let mut resume = bad;
+    resume.flags = CreateFlags::new(
+        CreateMode::Resume,
+        JobTier::General,
+        PreemptionOutcome::Move,
+        false,
+    );
+    let rbytes = resume.encode().unwrap();
+    assert_eq!(SandboxCreateRequest::decode(&rbytes).unwrap(), resume);
+
+    // Reserved bytes must be zero.
+    let mut dirty = rbytes;
+    dirty[191] = 1;
+    assert_eq!(
+        SandboxCreateRequest::decode(&dirty),
+        Err(WireError::NonZeroReserved("create_record.reserved"))
+    );
+}
+
+#[test]
+fn placement_and_exit_records_fixed_64_bytes() {
+    assert_eq!(PlacementRecord::WIRE_LEN, 64);
+    assert_eq!(ExitRecord::WIRE_LEN, 64);
+
+    let p = PlacementRecord {
+        record_version: RECORD_VERSION,
+        kind: PlacementKind::MoveIntent,
+        sandbox_id: SandboxId::new(3, 987_654_321),
+        worker_id: 55,
+        epoch: PlacementEpoch(9),
+        network_id: 0xDEAD_BEEF,
+        egress_block: 0xCAFE_BABE,
+        attempt: Attempt(2),
+    };
+    let p_bytes = p.encode().unwrap();
+    assert_eq!(PlacementRecord::decode(&p_bytes).unwrap(), p);
+
+    let e = ExitRecord {
+        record_version: RECORD_VERSION,
+        sandbox_id: p.sandbox_id,
+        reason: ExitReason::Exited,
+        worker_id: p.worker_id,
+        epoch: p.epoch,
+        attempt: p.attempt,
+        exit_code: 0,
+        exited_at_unix_ms: 1_800_000_005_000,
+    };
+    let e_bytes = e.encode().unwrap();
+    assert_eq!(ExitRecord::decode(&e_bytes).unwrap(), e);
+}
+
+#[test]
+fn worker_and_warden_messages_roundtrip() {
+    let idx_tag = BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index);
+    let data_tag = BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Data);
+    let sid = SandboxId::new(2, 100);
+
+    let messages = vec![
+        WorkerMessage::JoinRequest(JoinRequest {
+            identity: "worker-a".into(),
+            listen_addr: "127.0.0.1:41234".into(),
+            probe: HostProbe {
+                arch: HostArch::Arm64,
+                cpu_feature_fingerprint: [0x33; 32],
+                total_memory_mib: 16384,
+                total_cpu_millis: 8000,
+                has_kvm: false,
+                reclaimable: true,
+                reclaim_notice_ms: 120_000,
+                gpu_count: 0,
+                kernel_major: 6,
+                kernel_minor: 12,
+                warden_build_digest: [0x44; 32],
+            },
+        }),
+        WorkerMessage::JoinResponse(JoinResponse {
+            worker_id: 77,
+            lease_term: LeaseTerm(5),
+            lease_duration_ms: 15_000,
+            fence_margin_ms: 3_000,
+            tunnel_key: [0x55; 32],
+            telemetry_interval_ms: 500,
+        }),
+        WorkerMessage::SpawnBatch(SpawnBatch {
+            leader_term: LeaderTerm(3),
+            lease_term: LeaseTerm(5),
+            items: vec![
+                SpawnItem {
+                    request_id: [1; 16],
+                    sandbox_id: sid,
+                    attempt: Attempt(1),
+                    epoch: PlacementEpoch(1),
+                    source: SpawnSource::ColdBoot {
+                        spec: BlobId::new(idx_tag, [0xAA; 32]),
+                        image: BlobId::new(data_tag, [0xBB; 32]),
+                    },
+                    mode: SpawnMode::Clone,
+                    spec_digest: [0xAA; 32],
+                    limits: SandboxLimits {
+                        cpu_millis: 1000,
+                        memory_mib: 256,
+                    },
+                    deadline_unix_ms: 1_900_000_000_000,
+                },
+                SpawnItem {
+                    request_id: [2; 16],
+                    sandbox_id: SandboxId::new(2, 101),
+                    attempt: Attempt(2),
+                    epoch: PlacementEpoch(4),
+                    source: SpawnSource::Manifest(BlobId::new(idx_tag, [0xCC; 32])),
+                    mode: SpawnMode::Resume,
+                    spec_digest: [0; 32],
+                    limits: SandboxLimits {
+                        cpu_millis: 2000,
+                        memory_mib: 1024,
+                    },
+                    deadline_unix_ms: 1_900_000_000_000,
+                },
+            ],
+        }),
+        WorkerMessage::SpawnAdmitReply(SpawnAdmitReply {
+            request_id: [1; 16],
+            sandbox_id: sid,
+            attempt: Attempt(1),
+            decision: AdmitDecision::Admitted,
+        }),
+        WorkerMessage::SpawnAdmitReply(SpawnAdmitReply {
+            request_id: [2; 16],
+            sandbox_id: SandboxId::new(2, 101),
+            attempt: Attempt(2),
+            decision: AdmitDecision::Refused(RefusalReason::Tombstoned),
+        }),
+        WorkerMessage::SpawnReadyEvent(SpawnReadyEvent {
+            request_id: [1; 16],
+            sandbox_id: sid,
+            attempt: Attempt(1),
+            epoch: PlacementEpoch(1),
+            outcome: ReadyOutcome::Ready {
+                control_endpoint: "/tmp/s.sock".into(),
+            },
+        }),
+        WorkerMessage::SpawnReadyEvent(SpawnReadyEvent {
+            request_id: [2; 16],
+            sandbox_id: SandboxId::new(2, 101),
+            attempt: Attempt(2),
+            epoch: PlacementEpoch(4),
+            outcome: ReadyOutcome::Failed {
+                code: -2,
+                message: "missing blob".into(),
+            },
+        }),
+        WorkerMessage::CancelRequest(CancelRequest {
+            leader_term: LeaderTerm(3),
+            lease_term: LeaseTerm(5),
+            request_id: [1; 16],
+            attempt: Attempt(1),
+        }),
+        WorkerMessage::CancelResponse(CancelResponse {
+            request_id: [1; 16],
+            attempt: Attempt(1),
+            status: CancelStatus::Cancelled,
+        }),
+        WorkerMessage::TerminateRequest(TerminateRequest {
+            leader_term: LeaderTerm(3),
+            lease_term: LeaseTerm(5),
+            sandbox_id: sid,
+            epoch: PlacementEpoch(1),
+            grace_ms: 5000,
+        }),
+        WorkerMessage::TerminateResponse(TerminateResponse {
+            sandbox_id: sid,
+            status: TerminateStatus::Delivered,
+        }),
+        WorkerMessage::DrainRequest(DrainRequest {
+            lease_term: LeaseTerm(5),
+            deadline_ms: 90_000,
+        }),
+        WorkerMessage::DrainResponse(DrainResponse {
+            worker_id: 77,
+            active_sandboxes: 3,
+            pending_exits: 1,
+            accepted: true,
+        }),
+        WorkerMessage::ExitReport(ExitReport {
+            lease_term: LeaseTerm(5),
+            record: ExitRecord {
+                record_version: RECORD_VERSION,
+                sandbox_id: sid,
+                reason: ExitReason::Exited,
+                worker_id: 77,
+                epoch: PlacementEpoch(1),
+                attempt: Attempt(1),
+                exit_code: 0,
+                exited_at_unix_ms: 1_900_000_010_000,
+            },
+        }),
+        WorkerMessage::ExitAck { sandbox_id: sid },
+    ];
+
+    for (i, msg) in messages.iter().enumerate() {
+        let frame = msg.encode_frame(i as u64).unwrap();
+        let (hdr, decoded) = WorkerMessage::decode_frame(&frame).unwrap();
+        assert_eq!(hdr.version, PROTOCOL_VERSION);
+        assert_eq!(hdr.correlation_id, i as u64);
+        assert_eq!(&decoded, msg);
+    }
+
+    let warden_msgs = [
+        WardenControlMessage::StartColdBoot(WardenStartColdBoot {
+            sandbox_id: sid,
+            worker_id: 77,
+            attempt: Attempt(1),
+            epoch: PlacementEpoch(1),
+            spec_blob: BlobId::new(idx_tag, [0xAA; 32]),
+            image_blob: BlobId::new(data_tag, [0xBB; 32]),
+            lease_deadline_ms: 12_000,
+        }),
+        WardenControlMessage::Ready,
+        WardenControlMessage::Terminate(WardenTerminate { grace_ms: 5_000 }),
+        WardenControlMessage::QueryStatus,
+        WardenControlMessage::Status(WardenStatus::Running),
+        WardenControlMessage::Exited(ExitRecord {
+            record_version: RECORD_VERSION,
+            sandbox_id: sid,
+            reason: ExitReason::Exited,
+            worker_id: 77,
+            epoch: PlacementEpoch(1),
+            attempt: Attempt(1),
+            exit_code: 0,
+            exited_at_unix_ms: 1_900_000_010_000,
+        }),
+        WardenControlMessage::Error {
+            code: -1,
+            message: "failed".into(),
+        },
+    ];
+    for (i, msg) in warden_msgs.iter().enumerate() {
+        let frame = msg.encode_frame(100 + i as u64).unwrap();
+        let (hdr, decoded) = WardenControlMessage::decode_frame(&frame).unwrap();
+        assert_eq!(hdr.correlation_id, 100 + i as u64);
+        assert_eq!(&decoded, msg);
+    }
+}

@@ -9,4 +9,60 @@ license = "Apache-2.0"
 repository = "https://github.com/motivic-ai/rvisor"
 readme = "README.md"
 
+[workspace.lints.rust]
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
 [workspace.dependencies]
+# Kernel tier (strictly ordered; abi..sys never depend on platform)
+rvisor-kernel-abi = { path = "crates/rvisor-kernel-abi" }
+rvisor-kernel-arch = { path = "crates/rvisor-kernel-arch" }
+rvisor-kernel-core = { path = "crates/rvisor-kernel-core" }
+rvisor-kernel-table = { path = "crates/rvisor-kernel-table" }
+rvisor-kernel-frames = { path = "crates/rvisor-kernel-frames" }
+rvisor-kernel-task = { path = "crates/rvisor-kernel-task" }
+rvisor-kernel-mm = { path = "crates/rvisor-kernel-mm" }
+rvisor-kernel-fs = { path = "crates/rvisor-kernel-fs" }
+rvisor-kernel-net = { path = "crates/rvisor-kernel-net" }
+rvisor-kernel-sys = { path = "crates/rvisor-kernel-sys" }
+rvisor-kernel-platform = { path = "crates/rvisor-kernel-platform" }
+
+# Warden tier
+rvisor-warden = { path = "crates/rvisor-warden" }
+rvisor-warden-snapshot = { path = "crates/rvisor-warden-snapshot" }
+rvisor-warden-volume = { path = "crates/rvisor-warden-volume" }
+rvisor-warden-gpu = { path = "crates/rvisor-warden-gpu" }
+rvisor-warden-guestfs = { path = "crates/rvisor-warden-guestfs" }
+rvisor-warden-control = { path = "crates/rvisor-warden-control" }
+rvisor-warden-gpuio = { path = "crates/rvisor-warden-gpuio" }
+
+# Worker tier
+rvisor-worker = { path = "crates/rvisor-worker" }
+rvisor-worker-pager = { path = "crates/rvisor-worker-pager" }
+rvisor-worker-switch = { path = "crates/rvisor-worker-switch" }
+
+# Infra tier
+rvisor-infra-api = { path = "crates/rvisor-infra-api" }
+rvisor-infra-log = { path = "crates/rvisor-infra-log" }
+rvisor-infra-membership = { path = "crates/rvisor-infra-membership" }
+rvisor-infra-scheduler = { path = "crates/rvisor-infra-scheduler" }
+rvisor-infra-autoscaler = { path = "crates/rvisor-infra-autoscaler" }
+rvisor-infra-edge = { path = "crates/rvisor-infra-edge" }
+rvisor-infra-volume = { path = "crates/rvisor-infra-volume" }
+rvisor-infra-registry = { path = "crates/rvisor-infra-registry" }
+
+# Shared tier
+rvisor-protocol = { path = "crates/rvisor-protocol" }
+rvisor-blob = { path = "crates/rvisor-blob" }
+rvisor-ring = { path = "crates/rvisor-ring" }
+
+# Clients and tools
+rvisor = { path = "crates/rvisor" }
+rvisor-sdk = { path = "crates/rvisor-sdk" }
+rvisor-guest = { path = "crates/rvisor-guest" }
+rvisor-image = { path = "crates/rvisor-image" }
+rvisor-conformance = { path = "crates/rvisor-conformance" }
+rvisor-bench = { path = "crates/rvisor-bench" }
+xtask = { path = "crates/xtask" }

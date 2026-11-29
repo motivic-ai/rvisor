@@ -1,0 +1,16 @@
+[package]
+name = "rvisor-warden-volume"
+description = "Warden client side of shared volumes: sessions, leases, and publish"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+
+[dependencies]
+rvisor-protocol = { workspace = true }
+rvisor-ring = { workspace = true }
+rvisor-kernel-core = { workspace = true }
+
+[lints]
+workspace = true

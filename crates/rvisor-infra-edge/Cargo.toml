@@ -1,0 +1,15 @@
+[package]
+name = "rvisor-infra-edge"
+description = "Regional stateless edge router and shared-IPv4 SNI TCP proxy tier"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+
+[dependencies]
+rvisor-protocol = { workspace = true }
+rvisor-infra-log = { workspace = true }
+
+[lints]
+workspace = true

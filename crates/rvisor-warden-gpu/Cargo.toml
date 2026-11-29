@@ -1,0 +1,15 @@
+[package]
+name = "rvisor-warden-gpu"
+description = "GPU device proxying: ABI tables, filtering, and object tree"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+
+[dependencies]
+rvisor-protocol = { workspace = true }
+rvisor-kernel-core = { workspace = true }
+
+[lints]
+workspace = true

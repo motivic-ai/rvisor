@@ -5,3 +5,342 @@ version = 4
 [[package]]
 name = "rvisor"
 version = "0.1.0"
+dependencies = [
+ "rvisor-protocol",
+ "rvisor-sdk",
+]
+
+[[package]]
+name = "rvisor-bench"
+version = "0.1.0"
+dependencies = [
+ "rvisor-protocol",
+]
+
+[[package]]
+name = "rvisor-blob"
+version = "0.1.0"
+dependencies = [
+ "rvisor-protocol",
+]
+
+[[package]]
+name = "rvisor-conformance"
+version = "0.1.0"
+dependencies = [
+ "rvisor-blob",
+ "rvisor-protocol",
+]
+
+[[package]]
+name = "rvisor-guest"
+version = "0.1.0"
+dependencies = [
+ "rvisor-protocol",
+]
+
+[[package]]
+name = "rvisor-image"
+version = "0.1.0"
+dependencies = [
+ "rvisor-blob",
+ "rvisor-protocol",
+]
+
+[[package]]
+name = "rvisor-infra-api"
+version = "0.1.0"
+dependencies = [
+ "rvisor-infra-log",
+ "rvisor-infra-membership",
+ "rvisor-protocol",
+]
+
+[[package]]
+name = "rvisor-infra-autoscaler"
+version = "0.1.0"
+dependencies = [
+ "rvisor-infra-membership",
+ "rvisor-infra-scheduler",
+ "rvisor-protocol",
+]
+
+[[package]]
+name = "rvisor-infra-edge"
+version = "0.1.0"
+dependencies = [
+ "rvisor-infra-log",
+ "rvisor-protocol",
+]
+
+[[package]]
+name = "rvisor-infra-log"
+version = "0.1.0"
+dependencies = [
+ "rvisor-protocol",
+]
+
+[[package]]
+name = "rvisor-infra-membership"
+version = "0.1.0"
+dependencies = [
+ "rvisor-infra-log",
+ "rvisor-protocol",
+]
+
+[[package]]
+name = "rvisor-infra-registry"
+version = "0.1.0"
+dependencies = [
+ "rvisor-blob",
+ "rvisor-infra-log",
+ "rvisor-protocol",
+]
+
+[[package]]
+name = "rvisor-infra-scheduler"
+version = "0.1.0"
+dependencies = [
+ "rvisor-infra-log",
+ "rvisor-infra-membership",
+ "rvisor-protocol",
+]
+
+[[package]]
+name = "rvisor-infra-volume"
+version = "0.1.0"
+dependencies = [
+ "rvisor-blob",
+ "rvisor-infra-log",
+ "rvisor-protocol",
+]
+
+[[package]]
+name = "rvisor-kernel-abi"
+version = "0.1.0"
+
+[[package]]
+name = "rvisor-kernel-arch"
+version = "0.1.0"
+dependencies = [
+ "rvisor-kernel-abi",
+]
+
+[[package]]
+name = "rvisor-kernel-core"
+version = "0.1.0"
+dependencies = [
+ "rvisor-kernel-abi",
+ "rvisor-kernel-arch",
+]
+
+[[package]]
+name = "rvisor-kernel-frames"
+version = "0.1.0"
+dependencies = [
+ "rvisor-kernel-core",
+ "rvisor-kernel-table",
+]
+
+[[package]]
+name = "rvisor-kernel-fs"
+version = "0.1.0"
+dependencies = [
+ "rvisor-kernel-abi",
+ "rvisor-kernel-core",
+ "rvisor-kernel-mm",
+ "rvisor-kernel-table",
+ "rvisor-kernel-task",
+]
+
+[[package]]
+name = "rvisor-kernel-mm"
+version = "0.1.0"
+dependencies = [
+ "rvisor-kernel-abi",
+ "rvisor-kernel-arch",
+ "rvisor-kernel-core",
+ "rvisor-kernel-frames",
+ "rvisor-kernel-table",
+ "rvisor-kernel-task",
+]
+
+[[package]]
+name = "rvisor-kernel-net"
+version = "0.1.0"
+dependencies = [
+ "rvisor-kernel-abi",
+ "rvisor-kernel-core",
+ "rvisor-kernel-fs",
+ "rvisor-kernel-mm",
+ "rvisor-kernel-table",
+ "rvisor-kernel-task",
+]
+
+[[package]]
+name = "rvisor-kernel-platform"
+version = "0.1.0"
+dependencies = [
+ "rvisor-kernel-abi",
+ "rvisor-kernel-arch",
+ "rvisor-kernel-core",
+]
+
+[[package]]
+name = "rvisor-kernel-sys"
+version = "0.1.0"
+dependencies = [
+ "rvisor-kernel-abi",
+ "rvisor-kernel-arch",
+ "rvisor-kernel-core",
+ "rvisor-kernel-frames",
+ "rvisor-kernel-fs",
+ "rvisor-kernel-mm",
+ "rvisor-kernel-net",
+ "rvisor-kernel-table",
+ "rvisor-kernel-task",
+]
+
+[[package]]
+name = "rvisor-kernel-table"
+version = "0.1.0"
+dependencies = [
+ "rvisor-kernel-core",
+]
+
+[[package]]
+name = "rvisor-kernel-task"
+version = "0.1.0"
+dependencies = [
+ "rvisor-kernel-abi",
+ "rvisor-kernel-arch",
+ "rvisor-kernel-core",
+ "rvisor-kernel-table",
+]
+
+[[package]]
+name = "rvisor-protocol"
+version = "0.1.0"
+
+[[package]]
+name = "rvisor-ring"
+version = "0.1.0"
+dependencies = [
+ "rvisor-protocol",
+]
+
+[[package]]
+name = "rvisor-sdk"
+version = "0.1.0"
+dependencies = [
+ "rvisor-protocol",
+]
+
+[[package]]
+name = "rvisor-warden"
+version = "0.1.0"
+dependencies = [
+ "rvisor-blob",
+ "rvisor-kernel-abi",
+ "rvisor-kernel-arch",
+ "rvisor-kernel-core",
+ "rvisor-kernel-frames",
+ "rvisor-kernel-fs",
+ "rvisor-kernel-mm",
+ "rvisor-kernel-net",
+ "rvisor-kernel-platform",
+ "rvisor-kernel-sys",
+ "rvisor-kernel-table",
+ "rvisor-kernel-task",
+ "rvisor-protocol",
+ "rvisor-warden-control",
+ "rvisor-warden-gpu",
+ "rvisor-warden-guestfs",
+ "rvisor-warden-snapshot",
+ "rvisor-warden-volume",
+]
+
+[[package]]
+name = "rvisor-warden-control"
+version = "0.1.0"
+dependencies = [
+ "rvisor-kernel-core",
+ "rvisor-protocol",
+]
+
+[[package]]
+name = "rvisor-warden-gpu"
+version = "0.1.0"
+dependencies = [
+ "rvisor-kernel-core",
+ "rvisor-protocol",
+]
+
+[[package]]
+name = "rvisor-warden-gpuio"
+version = "0.1.0"
+dependencies = [
+ "rvisor-protocol",
+]
+
+[[package]]
+name = "rvisor-warden-guestfs"
+version = "0.1.0"
+dependencies = [
+ "rvisor-kernel-core",
+ "rvisor-kernel-fs",
+]
+
+[[package]]
+name = "rvisor-warden-snapshot"
+version = "0.1.0"
+dependencies = [
+ "rvisor-blob",
+ "rvisor-kernel-core",
+ "rvisor-kernel-frames",
+ "rvisor-kernel-table",
+ "rvisor-protocol",
+]
+
+[[package]]
+name = "rvisor-warden-volume"
+version = "0.1.0"
+dependencies = [
+ "rvisor-kernel-core",
+ "rvisor-protocol",
+ "rvisor-ring",
+]
+
+[[package]]
+name = "rvisor-worker"
+version = "0.1.0"
+dependencies = [
+ "rvisor-blob",
+ "rvisor-protocol",
+ "rvisor-ring",
+ "rvisor-warden-control",
+ "rvisor-warden-gpuio",
+ "rvisor-worker-pager",
+ "rvisor-worker-switch",
+]
+
+[[package]]
+name = "rvisor-worker-pager"
+version = "0.1.0"
+dependencies = [
+ "rvisor-blob",
+ "rvisor-protocol",
+ "rvisor-ring",
+]
+
+[[package]]
+name = "rvisor-worker-switch"
+version = "0.1.0"
+dependencies = [
+ "rvisor-protocol",
+ "rvisor-ring",
+]
+
+[[package]]
+name = "xtask"
+version = "0.1.0"

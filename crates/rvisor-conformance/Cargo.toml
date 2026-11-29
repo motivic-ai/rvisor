@@ -1,0 +1,15 @@
+[package]
+name = "rvisor-conformance"
+description = "Conformance and end-to-end integration test harness"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+
+[dependencies]
+rvisor-protocol = { workspace = true }
+rvisor-blob = { workspace = true }
+
+[lints]
+workspace = true

@@ -1,0 +1,22 @@
+[package]
+name = "rvisor-kernel-sys"
+description = "Syscall tree, run loop, ELF loader, process lifecycle, and signal delivery"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+
+[dependencies]
+rvisor-kernel-abi = { workspace = true }
+rvisor-kernel-arch = { workspace = true }
+rvisor-kernel-core = { workspace = true }
+rvisor-kernel-table = { workspace = true }
+rvisor-kernel-frames = { workspace = true }
+rvisor-kernel-task = { workspace = true }
+rvisor-kernel-mm = { workspace = true }
+rvisor-kernel-fs = { workspace = true }
+rvisor-kernel-net = { workspace = true }
+
+[lints]
+workspace = true
