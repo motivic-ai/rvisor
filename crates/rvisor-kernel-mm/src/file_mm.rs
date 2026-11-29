@@ -1138,6 +1138,36 @@ impl<P: Platform> MmManager<P> {
         file_content: Handle<FileContent>,
         file_offset: u64,
     ) -> Result<u64, MmError> {
+        self.mmap_file_ext(
+            thread,
+            as_handle,
+            addr,
+            len,
+            prot,
+            flags,
+            file_content,
+            file_offset,
+            MappingFlags::default(),
+        )
+    }
+
+    /// [`Self::mmap_file`] recording `extra` VMA flags (e.g. [`MappingFlags::NO_MAYWRITE`]).
+    #[allow(clippy::too_many_arguments)]
+    pub fn mmap_file_ext(
+        &self,
+        thread: &RegisteredThread,
+        as_handle: Handle<AddressSpace>,
+        addr: u64,
+        len: u64,
+        prot: Prot,
+        flags: u32,
+        file_content: Handle<FileContent>,
+        file_offset: u64,
+        extra: MappingFlags,
+    ) -> Result<u64, MmError> {
+        if extra.contains(MappingFlags::NO_MAYWRITE) && prot.write() && flags & MAP_SHARED != 0 {
+            return Err(MmError::PermissionDenied);
+        }
         let aligned_len = validate_and_align_len(&self.layout, len)?;
 
         if !file_offset.is_multiple_of(self.layout.page_size) {
@@ -1166,7 +1196,7 @@ impl<P: Platform> MmManager<P> {
         let is_fixed_noreplace = (flags & MAP_FIXED_NOREPLACE) != 0;
         let is_fixed = (flags & MAP_FIXED) != 0;
 
-        let mut vma_flags = MappingFlags::FILE;
+        let mut vma_flags = MappingFlags::FILE.union(extra);
         if is_private {
             vma_flags = vma_flags.union(MappingFlags::PRIVATE);
         } else {
