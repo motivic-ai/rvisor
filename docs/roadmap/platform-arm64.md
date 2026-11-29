@@ -119,3 +119,44 @@ Host where arm64 verification ran: Apple M3 Pro (arm64, 11 cores, 18 GiB, macOS 
     - **Done when:** K2(a) vs K2(b) arm64 prototype numbers settled in `BENCHMARKS.md` on bare-metal arm64 KVM; `MapSource::Device` passes M10 D2 acceptance tests.
     - **Depends on:** Step 9, PR #226 K2 decision, Issue #229 bare-metal KVM / M10 D2.
     - **Size:** `large`.
+
+---
+
+## Decisions
+
+### Made
+
+1. **`PtracePlatform`: unconditional `PTRACE_SETREGSET(NT_ARM_SYSTEM_CALL, &-1i32)` before the `x7` recovery signal-delivery stop.**
+   - **Settled by:** `crates/rvisor-kernel-platform/BENCHMARKS.md` -> *"rvisor-kernel-platform Benchmarks (Package R3)"* (`74bf2d4`, Linux 6.12 arm64 Docker): unconditional `105.89 us` avg / `108.50 us` p50 vs conditional `110.83 us` avg / `108.67 us` p50 (`-4.94 us` avg, avoids extra 272B `NT_PRSTATUS` read and eliminates restart-errno branching).
+   - **Would reopen:** Only if a Linux arm64 kernel breaks `NT_ARM_SYSTEM_CALL = -1` semantics (not observed on Linux 6.12).
+
+2. **`SeccompTrapPlatform`: spin-then-futex (`SeccompTrapConfig::DEFAULT_SPIN_NS = 50_000`) over pure futex (`spin_ns = 0`).**
+   - **Settled by:** `crates/rvisor-kernel-platform/BENCHMARKS.md` (PR #77 `eb21a8e` -> *"Arm64 SeccompTrapPlatform vs PtracePlatform (`trap_cost`)"*, 5-run median at `8ff9608`): `1.21 us` p50 (`1.17-1.21`) vs `37.58 us` p50 (`31.1x` faster on syscalls) and `4.83 us` p50 vs `80.29 us` p50 (`16.6x` faster on 4 KiB page-fault round trips).
+   - **Would reopen:** High overcommit / multi-tenant CPU density benchmarks showing 50 us busy-spin degrades tail latency when vCPU count >> host cores; `SeccompTrapConfig::with_spin_ns` already exposes tuning.
+
+3. **`SeccompTrapPlatform`: two-thread hardened stub (Thread 0 MM-only with RO `MmReqPage` + `SCM_RIGHTS` + sealed `code_memfd` via `write_all`; Thread 1 vCPU-only with lazy FP via `CMD_GET_FP`/`CMD_SET_FP` and hybrid `SECCOMP_RET_TRAP | tag` + `SECCOMP_RET_USER_NOTIF`).**
+   - **Settled by:** Cross-arch security audit parity with x86-64 PR #180 + PR #201 plus PR #77 `BENCHMARKS.md` (`8ff9608`): removing hot-path 528B NEON copy improved syscall trap p50 from `1.38-1.42 us` (pre-hardening `633d566`) to `1.21 us` (`1.17-1.21 us`) while eliminating `CLONE_FILES`, guest MM RPC forgery, TBI0 tagged-PC bypasses, and silent 64-bit `x0` clobber on `-514`/`-516`.
+   - **Would reopen:** Multi-threaded guest workloads (`F7`) requiring true concurrent multi-vCPU execution within one `SpaceId` (Next Step 7 extends Thread 1 to a vCPU thread pool while keeping all PR #180/#201 invariants).
+
+4. **`LinuxHost::dirty_pages`: `PAGEMAP_SCAN` fast path for `SharedMemfd` and `PrivateAnon`, batched `pread64` for `PrivateFile`, plus `MADV_NOHUGEPAGE` on `alloc_region` and `map_readonly_private`.**
+   - **Settled by:** `crates/rvisor-kernel-platform/BENCHMARKS.md` -> *"Linux Dirty-Page Scanning"* (x86-64 Linux 6.18) and arm64 Linux 6.12 `dirty_pages` run at `65bec7c` (PR #208): `PAGEMAP_SCAN` is `102.3x` faster on clean 64 MiB `PrivateAnon` (`0.6 us` vs `60.0 us`) and `58.2x` faster on clean 64 MiB `SharedMemfd` (`1.0 us` vs `57.2 us`), while `PrivateFile` `100%_dense` is faster on `pread64` (`0.84x` on `PAGEMAP_SCAN`). `MADV_NOHUGEPAGE` fixes 512x THP inflation under `THP=always`.
+   - **Would reopen:** Linux 6.10+ arm64 `UFFD_FEATURE_WP_ASYNC` incremental write-protect benchmarks (once measured on native arm64 Linux with `CONFIG_USERFAULTFD`).
+
+5. **K5 arm64 vDSO: single-cache-line 64B `VvarData`, `udiv`/`msub` conversion, fake address dependency + `dmb ishld` seqlock (zero stack accesses), Rule H2 Page 1 unmapped guard (`vvar` = Page 2, `vdso` = Page 3).**
+   - **Settled by:** `crates/rvisor-kernel-platform/BENCHMARKS_VDSO.md` (`641e09a`, 2 runs, Linux 6.12 arm64 Docker): `22.53-22.60 ns/call` (`+3.6 ns` vs native Linux kernel vDSO `18.96-18.98 ns`, `~4,940x-4,953x` faster than `PtracePlatform` `svc #0`, `10.3x` faster than raw native Linux `svc #0` at `233 ns`), all 4 `__kernel_*` routines fit in 476 bytes inside one 4 KiB page.
+   - **Would reopen:** If `CLOCK_BOOTTIME` or vDSO `getrandom` (Linux 6.11+/glibc 2.41+) shows up as a hotspot in M7 application profiles.
+
+### Open
+
+1. **Arm64 `SeccompTrapPlatform` vs `runsc --platform=systrap` and `rvisor-warden` end-to-end 3-column gap.**
+   - **Settled by:** Running `cargo bench -p rvisor-kernel-platform --bench runsc_scoreboard` and `cargo xtask bench runtime --warden-bin target/release/rvisor-warden` on rented native arm64 Linux with `runsc` installed (Next Step 4).
+2. **Arm64 `UFFD_FEATURE_WP_ASYNC` incremental dirty-page tracking vs non-destructive `PAGEMAP_SCAN`.**
+   - **Settled by:** Running `cargo bench -p rvisor-kernel-platform --bench dirty_pages` on native arm64 Linux >= 6.10 with `CONFIG_USERFAULTFD` enabled (Next Step 4).
+3. **Eager sparse `mmap` installation vs lazy 4 KiB demand faulting in `rvisor-kernel-mm` / `rvisor-warden` on arm64.**
+   - **Settled by:** Comparing `lazy_pf` vs `eager_mmap` in `runsc_scoreboard` on arm64 `SeccompTrapPlatform` (on arm64 `PtracePlatform`, eager already dropped `mmap+pf` from `155.52 us/page` to `1.52 us/page`, `102x`) and measuring `rvisor-warden` RSS + `pagefault` cost with `kernel` swath.
+4. **K3 arm64 `svc #0` syscall-site patching (gVisor-style trampoline rewrite) vs plain `SECCOMP_RET_TRAP`.**
+   - **Settled by:** Same-machine arm64 benchmark of patched vs unpatched `SeccompTrapPlatform` on syscall-heavy workloads (Next Step 8).
+5. **Arm64 KVM host-mode (K1) vs ring-0 K2(a) vs K2(b) and `runsc --platform=kvm`.**
+   - **Settled by:** Bare-metal arm64 Linux `/dev/kvm` trap-cost and 2 MiB block-mapping benchmarks once Issue #229 bare-metal KVM quota is granted (Next Steps 9–10).
+6. **Outer container `SECCOMP_RET_ERRNO` interaction with `USER_NOTIF` slow path.**
+   - **Settled by:** Operational decision on whether production arm64 workers run `rvisor-warden` without an outer `SECCOMP_RET_ERRNO` filter (normal bare-metal/VM workers have `Seccomp_filters == 0`, so `USER_NOTIF` is never preempted; only Docker default seccomp / K8s `RuntimeDefault` preempts `USER_NOTIF` on container-blocked syscall numbers when `args[0]_lo in {-514, -516}` AND `args[0]_hi not in {0, 0xFFFF_FFFF}`).
