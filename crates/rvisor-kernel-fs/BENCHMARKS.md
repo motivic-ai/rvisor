@@ -12,8 +12,10 @@ compared with inline it:
 - added 70 to 106 ns to every `pread`;
 - cut fresh-file append throughput about 16x (`38.9` to `2.4` GB/s).
 
-A mapped file pays these costs: its page cache is the memory the mappings share. The default
-path stays within run-to-run spread of the code before this change. Reopen if small files
+A mapped file pays these costs: its page cache is the memory the mappings share. Whether
+the default (inline) path regressed against the code before this change is not decided: in
+runs 1 and 2 inline medians are 11 to 46% slower on create and unlink and 25 to 51% lower on
+throughput than before, with overlapping spreads, and run 3 is level. Reopen if small files
 need to be snapshot-captured as page-cache extents. Today inline bytes are not captured, as
 before this change.
 
@@ -29,8 +31,8 @@ before this change.
 - **Machine:** AMD Ryzen 9 9950X3D (16C/32T), 78 GiB RAM, x86-64 WSL2 Linux
   `6.18.58.1-microsoft-standard-WSL2`. The host is shared and was heavily loaded: load
   average 52 to 55 during the runs. Runs 1 and 2 are noisy; run 3 is the quietest. The
-  inline-vs-before gap is inside the spread on every row. The inline-vs-`FileContent` gap is
-  far outside it.
+  inline-vs-before spreads overlap on every row. The inline-vs-`FileContent` gap is far
+  outside the spread.
 - **Not measured:** arm64 hosts; a long-lived pool whose freed pages are reused, where
   `FileContent` appends avoid the fresh-memfd first-touch cost that dominates the append row
   here.

@@ -1148,7 +1148,7 @@ impl Vfs {
                             .truncate_with_fs(meta.backend_id, 0, Some(&fs));
                         let now = host().realtime_nanos();
                         let _ = fs.update_inode_meta(target.inode, |m| {
-                            m.size = 0;
+                            m.size = self.mem_store.file_size(meta.backend_id).unwrap_or(0);
                             m.mtime_ns = now;
                             m.ctime_ns = now;
                         });
@@ -1498,7 +1498,7 @@ impl Vfs {
                 .truncate_with_fs(meta.backend_id, new_len, Some(&fs))?;
             let now = host().realtime_nanos();
             fs.update_inode_meta(target.inode, |m| {
-                m.size = new_len;
+                m.size = self.mem_store.file_size(meta.backend_id).unwrap_or(new_len);
                 m.mtime_ns = now;
                 m.ctime_ns = now;
             })
@@ -1536,7 +1536,7 @@ impl Vfs {
                 .truncate_with_fs(ctx.backend_id, new_len, Some(fs))?;
             let now = host().realtime_nanos();
             fs.update_inode_meta(ctx.inode, |m| {
-                m.size = new_len;
+                m.size = self.mem_store.file_size(ctx.backend_id).unwrap_or(new_len);
                 m.mtime_ns = now;
                 m.ctime_ns = now;
             })
