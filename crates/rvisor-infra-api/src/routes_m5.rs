@@ -6,9 +6,10 @@ use rvisor_infra_log::JobState;
 use rvisor_protocol::{JobId, TenantId};
 
 use crate::directory::{
-    BalancingPolicy, CertificateMetadata, CustomDomainRecord, DirectoryError, DomainOwnership,
-    ExposureMode, IngressLookupOutcome, IngressLookupRecord, IngressRouteRecord, IngressTarget,
-    IngressTlsMode, PrivateKeyBytes, ReplicaEndpoint, ReplicaState,
+    BalancingPolicy, CertificateMetadata, CustomDomainRecord, DirectoryError, DomainKind,
+    DomainOwnership, ExposureMode, IngressLookupOutcome, IngressLookupRecord, IngressRouteRecord,
+    IngressTarget, IngressTlsMode, PLATFORM_WILDCARD_TENANT_ID, PrivateKeyBytes, ReplicaEndpoint,
+    ReplicaState,
 };
 use crate::http::{HttpRequest, HttpResponse};
 use crate::json::{JsonObject, JsonValue, parse_json};
@@ -1480,7 +1481,16 @@ fn handle_ingress_lookup(req: &HttpRequest, state: &ApiState) -> HttpResponse {
     };
 
     match state.ingress.lookup(host) {
-        IngressLookupOutcome::Resolved(rec) => {
+        IngressLookupOutcome::Resolved(mut rec) => {
+            if rec.domain_kind == DomainKind::PlatformWildcard
+                && rec.cert_tenant_id == PLATFORM_WILDCARD_TENANT_ID
+                && state.ingress.explicit_wildcard_cert_id().is_none()
+                && let Some(active_cid) = state
+                    .certs
+                    .active_wildcard_cert_id(&state.ingress.apps_domain())
+            {
+                rec.cert_id = active_cid;
+            }
             HttpResponse::json(200, "OK", &ingress_lookup_to_json(&rec))
         }
         IngressLookupOutcome::InvalidHostname { directory_version } => {
@@ -1616,7 +1626,10 @@ fn handle_ingress_store_cert(
             PrivateKeyBytes::new(private_key_str.as_bytes()),
             expires_at,
         ) {
-            Ok(meta) => HttpResponse::json(201, "Created", &cert_metadata_to_json(&meta)),
+            Ok(meta) => {
+                let _ = state.ingress.set_active_wildcard_cert_id(cert_id);
+                HttpResponse::json(201, "Created", &cert_metadata_to_json(&meta))
+            }
             Err(err) => map_directory_error(&err),
         };
     }
@@ -1671,7 +1684,7 @@ fn is_admin_identity(auth: AuthIdentity) -> bool {
     matches!(auth, AuthIdentity::Admin)
 }
 
-fn require_admin(
+pub(crate) fn require_admin(
     auth: AuthIdentity,
     wants_json: bool,
     tenant_msg: &str,
@@ -1737,7 +1750,7 @@ fn parse_tenant_id(raw: &str) -> Result<TenantId, String> {
     Ok(tid)
 }
 
-fn parse_json_body_object(req: &HttpRequest) -> Result<JsonObject, String> {
+pub(crate) fn parse_json_body_object(req: &HttpRequest) -> Result<JsonObject, String> {
     let body_str = std::str::from_utf8(&req.body)
         .map_err(|_| "request body must be valid UTF-8".to_owned())?
         .trim();
