@@ -27,20 +27,11 @@
 
 ## 2. In Flight
 
-- **Branch `data-wave3-lease-raft-hillclimb` (worktree `rvisor-worktrees/data-wave3-lease-raft-hillclimb`, HEAD `edf68df`, pushed to `origin`, no PR opened yet):**
-  - **What it is (strictly `Cargo.lock` + `crates/rvisor-infra-data/**` vs `origin/main`):**
-    1. `632cc57`: Refactors `src/lock.rs` + `src/service.rs` onto `rvisor_lease::LeaseEngine` (-106 net LOC).
-    2. `48b15ac`: Binds `rvisor-infra-data` onto `rvisor_infra_log::raft::{RaftNode, ReplicatedLog, StateMachine}` (`src/raft_log.rs`, `DataRaftStateMachine` with CRC32C-verified `RVDS` snapshots, `on_leader_noop`, `ReadIndex` term sync, `NotLeader` redirect hints, canonical primitive snapshots, and 3 unignored 3-node TCP `WalDurability::Fdatasync` tests in `tests/raft_integration.rs`).
-    3. `222bcdf`: Pipelined `FLAG_DURABLE` burst coalescing (`server.rs`/`service.rs`, folding unbounded contiguous `CounterAdd` deltas with `checked_add` fallback), decoupled `GroupCommitHandle` lock/condvar + atomic fast path (`log.rs`), `DurableApplyQueue` one-shot `drain_synced`, disk-backed `LocalWalDataLog` without duplicate RAM payload clones + zero-copy `writev` `WAL_CMD_RING_APPEND_INLINE`, pure-Rust slice-by-16 CRC32C (`util.rs`), and 3 regression tests (`integration.rs`).
-    4. `3578225`: Imports `tests/comparator_bench.rs` and updates `COMPARATOR_BENCHMARKS.md` + `BENCHMARKS.md` with 3-trial `--release` before-vs-after numbers measured at clean commit `222bcdf` (`CounterAdd 16c P=16 WAL fdatasync`: `3.3–5.5k -> 127.0–158.4k ops/s`, **25.75×** gain, beating Valkey 7.2 `106.9–119.9k` by **1.17×**; `Lock 16c fdatasync`: **1.47×** Valkey; `RingAppend 4 KiB B=256 WAL buf`: **1.46×** NATS JS File).
-    5. `edf68df`: Merges `origin/main` cleanly while preserving PR #138's `replicate_log_batch_applies_earlier_persisted_entries_before_newer_batch` test.
-  - **Builds & passes:** Yes (`edf68df`: `cargo xtask check` exit 0; `cargo test -p rvisor-infra-data` -> `41 passed; 0 failed` [`5` unit + `1` bench smoke + `32` integration + `3` Raft]; live `cargo xtask e2e` verified on `222bcdf` -> `38/38` Python unit + `24/24` E2E; 3-trial `comparator_bench` + `bench` passed on `222bcdf`).
-  - **What is left:** Open `[data]` PR targeting `main`, run independent non-author adversarial critic review (especially on `raft_log.rs`, `GroupCommitHandle`, `DurableApplyQueue`, pipelined durable burst atomicity/error handling, and disk-backed `LocalWalDataLog` compaction/offsets), address findings, verify green `x86_64` + `arm64` CI, merge to `main`, and refresh `docs/swaths/data.md`.
-  - **Review findings not yet answered:** Independent critic review has not yet been run on Wave 3. One non-blocking minor item carried over from PR #138 critic `b9589bd8`: in `handle_replicate_log_batch` (`src/service.rs`), re-read `self.log.last_index()` *after* locking `self.applied_index` so concurrent `ReplicateLogBatch` RPCs cannot observe a stale `local_last`.
-- **Draft PR #174 (`data-bench-comparators`, worktree `rvisor-worktrees/data-bench-comparators`, HEAD `ce2c655`, base `data-infra-core`):**
-  - **What it is:** Baseline pre-hill-climb Valkey 7.2 / NATS 2.10 comparator suite (`5ac67e1`) and 3-trial results (`ce2c655`).
-  - **Builds & passes:** Passed on `data-infra-core`; **superseded** by `data-wave3-lease-raft-hillclimb`.
-  - **What is left:** Close draft PR #174 once Wave 3 PR is opened/merged.
+- **PR #248 (`data-wave3-lease-raft-hillclimb`): Wave 3.** `LeaseEngine` locks, `rvisor_infra_log::raft` binding (`src/raft_log.rs`, in-process tests only), pipelined durable bursts, disk-backed WAL, slice-by-16 CRC32C, Valkey/NATS comparator suite (`tests/comparator_bench.rs`, `COMPARATOR_BENCHMARKS.md`).
+  - Verify: `cargo xtask check` -> exit 0; `cargo test -p rvisor-infra-data` -> 5 unit + 1 bench smoke + 33 integration + 3 raft = 42 passed.
+  - Review (non-author, 2026-11-29): 1 blocking + 2 non-blocking, all fixed in the PR: (1) a burst of mixed-sign `CounterAdd` deltas was logged as one summed record, so a regional counter's per-region positive/negative totals differed after WAL replay (regression test `pipelined_durable_burst_mixed_sign_regional_counter_survives_restart`); (2) after a failed fsync, burst runs whose own token was already durable were reported as errors (a client retry would double-apply); (3) a compaction failing after `rename` resumed the WAL on the unlinked file instead of poisoning it.
+  - Comparator numbers in the PR are the previous lead's at `222bcdf`, not re-run since the fixes.
+- **PR #174:** closed, superseded by #248.
 - **Merged clean worktrees still on disk (safe to prune):** `contract-data-swath` (`edfed53`, #108), `data-lease` (`a84e902`, #132), `data-local-shm` (`467fa22`, #136), `data-python-sdk-e2e` (`0ad7927`, #144), `fix-sigterm-data-child` (`cddc79a`, #168), `data-infra-core` (`a1b8225`, #138), `data-docs-update` (`3e9eb02`, #213), `lead-data` (`485df73`, untouched coordination worktree). No uncommitted changes in any worktree.
 
 ---

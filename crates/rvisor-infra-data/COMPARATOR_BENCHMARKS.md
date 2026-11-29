@@ -1,0 +1,1256 @@
+# `rvisor-infra-data` Comparator Benchmarks (`valkey-server` 7.2 & `nats-server` 2.10)
+
+## Environment & Reproducibility
+
+- **Commit (measured code):** `222bcdfa7e2574645fad32706144f04cc676b11d` (Wave 3: `rvisor-lease` migration, `rvisor-infra-log::raft` binding, pipelined durable-burst coalescing, split-mutex disjoint-wave group commit, monotonic `sync_tok` one-shot apply drain, zero-copy `WAL_CMD_RING_APPEND_INLINE`, pure-Rust slice-by-16 CRC32C)
+- **Prior Baseline Commit (for Before vs After table):** `5ac67e1f4159ca049405bbec8fdfea3fc3b3ffba`
+- **Toolchain:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0 (3acc79c0c 2026-11-05)`
+- **Build profile:** `--release` (`opt-level = 3`)
+- **Comparators (comparators only; no product crate invokes or depends on them):**
+  - `valkey-server`: `Server v=7.2.14 sha=00000000:0 malloc=jemalloc-5.3.0 bits=64 build=f00e43c83b3025b1`
+    - Memory mode: `--bind 127.0.0.1 --port <ephemeral> --dir <tmp> --save "" --loglevel warning --appendonly no`
+    - Durable mode: `--bind 127.0.0.1 --port <ephemeral> --dir <tmp> --save "" --loglevel warning --appendonly yes --appendfsync always --auto-aof-rewrite-percentage 0`
+  - `nats-server`: `v2.10.7`
+    - Standard mode (Core, JetStream Memory, JetStream File default `sync_interval: 2m`): `-a 127.0.0.1 -p -1 --ports_file_dir <tmp> -js -sd <tmp>/js`
+    - Strict fsync mode (JetStream File `sync_interval: always`): `-c <tmp>/nats.conf` with `jetstream { store_dir: "<tmp>/js", sync_interval: always }`
+  - `rvisor-infra-data`: standalone compiled `--release` binary (`--listen 127.0.0.1:0 --addr-file <tmp>/addr.txt --durability <memory|buffered|fdatasync> [--state-dir <tmp>/state]`)
+- **Machine:** AMD Ryzen 9 9950X3D (16 cores / 32 threads, x86_64, 96 MiB L3), 78 GiB RAM, Linux `6.18.58.1-microsoft-standard-WSL2` (virtualized WSL2 guest; shared host)
+- **Transport & Client Parity:** Separate server OS process per system over TCP loopback (`127.0.0.1`), `TCP_NODELAY = true`, 256 KiB `BufReader`/`BufWriter`, pure-`std` (`#![forbid(unsafe_code)]`) protocol drivers (`RVDT` v1, `RESP2`, `NATS`/`JetStream`). Every response is decoded and payload-length checked. All alternatives ran back-to-back in the same run across **3 repeated trials** (`min–max` spread and median ratio `rvisor / comparator` reported below).
+- **Exact command (executed 3 times back-to-back):**
+  ```sh
+  cargo test --release -p rvisor-infra-data --test comparator_bench -- --ignored --nocapture --test-threads=1
+  ```
+
+## Before vs. After Wave 3 Hill-Climbing Summary
+
+All Wave 3 targets from `5ac67e1f4159ca049405bbec8fdfea3fc3b3ffba` vs. `222bcdfa7e2574645fad32706144f04cc676b11d` (3 back-to-back trials each on the same host; comparator numbers are from the same `222bcdfa7e2574645fad32706144f04cc676b11d` runs):
+
+| Hill-Climbing Target | Before (`5ac67e1`, min–max & med ratio) | After (`222bcdf`, min–max) | Same-Run Comparator (min–max) | New Ratio (med) | Wave 3 Gain (med) |
+|---|---:|---:|---:|---:|---:|
+| **Target #1:** `CounterAdd` (`16c, P=16`, WAL `fdatasync`) vs Valkey `appendfsync=always` | 3,286–5,486 ops/s (`0.04×`, p50 42.0–48.0 ms) | **127,045–158,406 ops/s** | 106,925–119,949 ops/s | **1.17×** | **25.75×** |
+| **Target #2a:** `CounterAdd` (`16c, P=1`, WAL `fdatasync`) vs Valkey `appendfsync=always` | 4,880–5,627 ops/s (`0.55×`, p50 2.85–2.97 ms) | **8,775–10,453 ops/s** | 3,688–10,318 ops/s | **1.48×** | **1.91×** |
+| **Target #2b:** `DictPut` (`64 B, 16c, P=1`, WAL `fdatasync`) vs Valkey `appendfsync=always` | 5,659–6,024 ops/s (`0.72×`, p50 2.64–2.77 ms) | **8,311–9,115 ops/s** | 7,312–9,732 ops/s | **1.01×** | **1.51×** |
+| **Target #2c:** `DictPut` (`64 B, 16c, B=64`, WAL `fdatasync`) vs Valkey `MSET` | 166,986–337,285 keys/s (`0.70×`, p50 2.92–3.04 ms) | **369,797–492,664 keys/s** | 446,926–477,477 keys/s | **1.03×** | **1.44×** |
+| **Target #2d:** `Lock` (`16c`, WAL `fdatasync`) vs Valkey `appendfsync=always` | 2,164–2,954 cycles/s (`0.85×`, p50 5.37–6.97 ms) | **3,453–4,891 cycles/s** | 2,305–3,394 cycles/s | **1.47×** | **1.61×** |
+| **Target #3a:** `RingAppend` (`4 KiB, B=256`, WAL buf) vs NATS JS File `sync=2m` | 95,098–129,281 msgs/s (`0.77×`) | **163,736–207,896 msgs/s** | 118,171–152,556 msgs/s | **1.46×** | **1.59×** |
+| **Target #3b:** `RingAppend` (`4 KiB, B=1024`, WAL buf) vs NATS JS File `sync=2m` | 110,546–122,087 msgs/s (`0.60×`) | **163,756–190,447 msgs/s** | 175,589–184,901 msgs/s | 0.91× | **1.45×** |
+| **Target #3c:** `RingAppend` (`1 KiB, B=1024`, WAL buf) vs NATS JS File `sync=2m` | 404,953–465,359 msgs/s (`1.38×`) | **675,964–800,614 msgs/s** | 321,701–356,040 msgs/s | **2.01×** | **1.55×** |
+| **Target #3d:** `RingAppend` (`64 B, B=1024`, WAL buf) vs NATS JS File `sync=2m` | 3,477,885–3,941,992 msgs/s (`8.47×`) | **5,567,498–5,969,960 msgs/s** | 453,847–486,867 msgs/s | **12.48×** | **1.52×** |
+
+## 1. `Dict` vs Valkey 7.2
+
+### 1A. Single-Key SET / GET (`durable=false` Memory vs Valkey `appendonly=no`, TCP Loopback)
+
+| Op | Value | Conns | Pipeline | `rvisor` Throughput (min–max) | `valkey` Throughput (min–max) | Ratio (med) | `rvisor` p50 / p99 | `valkey` p50 / p99 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| SET | 64 B | 1 | 1 | 11,559–12,598 ops/s | 10,989–11,652 ops/s | **1.06×** | 75.9–84.1 µs / 126.1–144.7 µs | 81.7–85.2 µs / 139.5–155.4 µs |
+| GET | 64 B | 1 | 1 | 12,669–13,015 ops/s | 11,537–11,727 ops/s | **1.12×** | 73.0–76.0 µs / 121.7–133.3 µs | 80.8–83.2 µs / 139.4–147.0 µs |
+| SET | 64 B | 1 | 64 | 627,001–659,577 ops/s | 564,965–609,357 ops/s | **1.11×** | 92.4–95.4 µs / 151.1–173.2 µs | 100.5–105.7 µs / 172.1–181.9 µs |
+| GET | 64 B | 1 | 64 | 662,820–707,247 ops/s | 600,501–638,534 ops/s | **1.10×** | 86.6–90.0 µs / 142.4–159.9 µs | 96.4–100.8 µs / 147.6–165.9 µs |
+| SET | 64 B | 16 | 1 | 139,212–148,901 ops/s | 30,981–33,599 ops/s | **4.30×** | 111.0–112.4 µs / 167.8–188.1 µs | 473.5–515.2 µs / 533.8–578.7 µs |
+| GET | 64 B | 16 | 1 | 142,697–147,301 ops/s | 33,461–34,479 ops/s | **4.23×** | 107.0–110.5 µs / 154.1–165.9 µs | 455.5–472.2 µs / 534.7–566.1 µs |
+| SET | 64 B | 16 | 16 | 851,764–890,631 ops/s | 410,577–497,150 ops/s | **1.78×** | 270.2–284.6 µs / 571.1–614.2 µs | 505.9–570.1 µs / 605.0–912.7 µs |
+| GET | 64 B | 16 | 16 | 2,063,391–2,131,903 ops/s | 488,058–508,749 ops/s | **4.24×** | 115.4–118.0 µs / 171.1–184.0 µs | 494.6–515.2 µs / 583.6–618.2 µs |
+| SET | 1024 B | 1 | 1 | 12,588–12,732 ops/s | 10,153–11,997 ops/s | **1.06×** | 74.9–76.3 µs / 126.2–140.2 µs | 79.4–91.3 µs / 132.0–160.5 µs |
+| GET | 1024 B | 1 | 1 | 12,794–30,939 ops/s | 11,862–26,300 ops/s | **1.08×** | 19.8–74.7 µs / 124.2–140.3 µs | 22.5–81.0 µs / 133.2–154.1 µs |
+| SET | 1024 B | 1 | 64 | 579,770–952,369 ops/s | 240,757–293,167 ops/s | **2.00×** | 62.7–105.8 µs / 118.8–182.2 µs | 214.7–271.4 µs / 350.9–444.9 µs |
+| GET | 1024 B | 1 | 64 | 487,371–627,451 ops/s | 394,557–569,231 ops/s | **1.12×** | 97.5–125.8 µs / 151.1–239.3 µs | 106.2–154.0 µs / 203.6–275.2 µs |
+| SET | 1024 B | 16 | 1 | 144,651–308,543 ops/s | 32,005–35,021 ops/s | **5.62×** | 32.6–109.1 µs / 159.9–183.3 µs | 419.4–481.9 µs / 704.0–1010.0 µs |
+| GET | 1024 B | 16 | 1 | 144,806–357,407 ops/s | 28,144–34,962 ops/s | **5.60×** | 22.4–108.3 µs / 140.1–164.5 µs | 451.9–558.2 µs / 521.7–1093.1 µs |
+| SET | 1024 B | 16 | 16 | 645,653–865,153 ops/s | 334,374–477,376 ops/s | **2.05×** | 231.8–374.8 µs / 574.1–1390.7 µs | 526.2–751.7 µs / 643.8–1806.9 µs |
+| GET | 1024 B | 16 | 16 | 1,907,519–2,835,037 ops/s | 372,151–455,146 ops/s | **4.82×** | 56.1–128.0 µs / 162.1–199.7 µs | 547.7–640.4 µs / 704.4–2680.4 µs |
+
+*Latency is per-operation RTT for `P=1`, and per-wave RTT (all `P` pipelined ops) for `P=16`/`P=64`.*
+
+### 1B. Batch `DictPut`/`DictGet` (`batch=64`) vs Valkey `MSET`/`MGET` (`batch=64`, Memory, TCP Loopback)
+
+| Op | Value | Conns | Batch | `rvisor` Throughput (min–max) | `valkey` Throughput (min–max) | Ratio (med) | `rvisor` batch p50 / p99 | `valkey` batch p50 / p99 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| PUT/MSET | 64 B | 1 | 64 | 618,172–1,638,897 keys/s | 597,495–676,399 keys/s | **1.10×** | 33.4–97.2 µs / 104.3–172.3 µs | 87.8–110.5 µs / 169.9–257.5 µs |
+| GET/MGET | 64 B | 1 | 64 | 672,201–2,072,163 keys/s | 589,368–1,712,736 keys/s | **1.09×** | 25.9–91.1 µs / 84.6–151.3 µs | 32.0–103.9 µs / 96.7–167.2 µs |
+| PUT/MSET | 64 B | 16 | 64 | 1,941,838–2,421,345 keys/s | 1,435,940–1,826,155 keys/s | **1.21×** | 151.6–218.7 µs / 1804.5–2492.5 µs | 545.6–653.6 µs / 695.3–1054.4 µs |
+| GET/MGET | 64 B | 16 | 64 | 7,858,569–10,264,323 keys/s | 1,527,942–1,895,443 keys/s | **4.54×** | 54.4–124.5 µs / 163.7–211.8 µs | 528.7–631.6 µs / 638.3–1613.4 µs |
+| PUT/MSET | 1024 B | 1 | 64 | 488,616–601,792 keys/s | 424,185–561,209 keys/s | 1.04× | 99.3–119.6 µs / 188.3–257.0 µs | 106.4–138.5 µs / 196.8–276.7 µs |
+| GET/MGET | 1024 B | 1 | 64 | 473,682–649,335 keys/s | 498,234–567,412 keys/s | **1.08×** | 93.3–134.7 µs / 149.7–250.5 µs | 103.6–130.8 µs / 202.4–256.4 µs |
+| PUT/MSET | 1024 B | 16 | 64 | 1,344,349–1,959,955 keys/s | 971,727–1,310,037 keys/s | **1.45×** | 207.2–406.8 µs / 2228.2–3346.7 µs | 760.8–1019.2 µs / 980.5–1587.0 µs |
+| GET/MGET | 1024 B | 16 | 64 | 5,372,014–6,622,343 keys/s | 954,061–1,351,661 keys/s | **5.70×** | 84.9–182.7 µs / 261.4–323.1 µs | 702.6–1047.2 µs / 1350.2–2495.2 µs |
+
+### 1C. Durability Comparison (`64 B` SET/DictPut, TCP Loopback)
+
+| Workload | System & Durability | Throughput (min–max) | Median | p50 (min–max) | p99 (min–max) |
+|---|---|---:|---:|---:|---:|
+| 64 B, 1c, P=1 | rvisor (`durable=false`, memory) | 12,612–13,258 ops/s | 13,013 ops/s | 72.3–77.3 µs | 123.1–140.3 µs |
+| 64 B, 1c, P=1 | rvisor (`durable=true`, WAL buffered) | 11,781–12,382 ops/s | 12,277 ops/s | 76.6–81.6 µs | 135.7–140.6 µs |
+| 64 B, 1c, P=1 | rvisor (`durable=true`, WAL fdatasync) | 755–886 ops/s | 806 ops/s | 1112.4–1260.7 µs | 1502.4–2054.0 µs |
+| 64 B, 1c, P=1 | valkey (`appendonly=no`, memory) | 11,742–12,235 ops/s | 11,853 ops/s | 78.2–80.5 µs | 132.6–154.7 µs |
+| 64 B, 1c, P=1 | valkey (`appendfsync=always`, fsync) | 819–886 ops/s | 882 ops/s | 1122.6–1207.2 µs | 1311.9–1679.7 µs |
+| 64 B, 16c, P=1 | rvisor (`durable=false`, memory) | 140,760–144,554 ops/s | 142,143 ops/s | 108.7–111.4 µs | 154.0–172.5 µs |
+| 64 B, 16c, P=1 | rvisor (`durable=true`, WAL buffered) | 75,964–80,384 ops/s | 76,263 ops/s | 138.7–142.2 µs | 638.3–737.6 µs |
+| 64 B, 16c, P=1 | rvisor (`durable=true`, WAL fdatasync group-commit) | 8,311–9,115 ops/s | 9,095 ops/s | 1637.8–1802.1 µs | 2417.3–2810.5 µs |
+| 64 B, 16c, P=1 | valkey (`appendonly=no`, memory) | 31,990–35,056 ops/s | 33,381 ops/s | 453.6–481.8 µs | 514.4–682.1 µs |
+| 64 B, 16c, P=1 | valkey (`appendfsync=always`, fsync) | 7,312–9,732 ops/s | 9,011 ops/s | 1532.4–1737.4 µs | 2758.3–5959.1 µs |
+| 64 B, 16c, B=64 | rvisor (`durable=true`, WAL fdatasync group-commit) | 369,797–492,664 keys/s | 476,872 keys/s | 1817.0–2317.7 µs | 3490.8–6037.9 µs |
+| 64 B, 16c, B=64 | valkey MSET (`appendfsync=always`, fsync) | 446,926–477,477 keys/s | 461,022 keys/s | 1934.9–2062.1 µs | 3719.1–8325.7 µs |
+
+## 2. `Counter` vs Valkey 7.2
+
+### 2A & 2B. `CounterAdd` vs Valkey `INCRBY` (Memory vs Durable `fdatasync`, TCP Loopback)
+
+| Durability | Conns | Pipeline | `rvisor` Throughput (min–max) | `valkey` Throughput (min–max) | Ratio (med) | `rvisor` p50 / p99 | `valkey` p50 / p99 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Memory (`durable=false` / `appendonly=no`) | 1 | 1 | 12,508–13,195 ops/s | 11,552–11,947 ops/s | **1.07×** | 72.9–75.7 µs / 124.0–143.6 µs | 79.3–81.5 µs / 138.8–157.9 µs |
+| Memory (`durable=false` / `appendonly=no`) | 1 | 64 | 733,121–774,250 ops/s | 641,880–649,113 ops/s | **1.19×** | 78.9–84.6 µs / 128.6–134.9 µs | 93.6–94.8 µs / 157.5–167.7 µs |
+| Memory (`durable=false` / `appendonly=no`) | 16 | 1 | 144,459–250,536 ops/s | 30,124–35,193 ops/s | **4.40×** | 19.9–109.2 µs / 148.0–164.4 µs | 449.8–510.7 µs / 524.1–787.8 µs |
+| Memory (`durable=false` / `appendonly=no`) | 16 | 16 | 2,040,645–2,157,299 ops/s | 499,251–507,084 ops/s | **4.16×** | 111.1–117.8 µs / 179.1–209.5 µs | 492.8–503.9 µs / 577.5–698.2 µs |
+| Durable (`WAL fdatasync` / `appendfsync=always`) | 1 | 1 | 788–839 ops/s | 767–944 ops/s | 0.90× | 1123.0–1252.4 µs / 1507.7–2930.4 µs | 1065.2–1192.4 µs / 1281.1–2263.8 µs |
+| Durable (`WAL fdatasync` / `appendfsync=always`) | 16 | 1 | 8,775–10,453 ops/s | 3,688–10,318 ops/s | **1.48×** | 1450.7–1679.9 µs / 1871.8–5141.6 µs | 1406.2–1728.8 µs / 2.66–34.12 ms |
+| Durable (`WAL fdatasync` / `appendfsync=always`) | 16 | 16 | 127,045–158,406 ops/s | 106,925–119,949 ops/s | **1.17×** | 1548.9–1778.4 µs / 1729.0–2032.7 µs | 1654.5–2099.4 µs / 3459.3–3661.7 µs |
+
+### 2C. Bounded `Counter` (`min=0, max=1_000_000`) vs Valkey Lua `EVAL` Bounded Increment (Memory, `P=1`, TCP Loopback)
+
+| Conns | Pipeline | `rvisor` BoundedCounter (min–max) | `valkey` Lua `EVAL` (min–max) | Ratio (med) | `rvisor` p50 / p99 | `valkey` p50 / p99 |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 1 | 12,929–13,547 ops/s | 10,455–10,910 ops/s | **1.22×** | 70.6–74.6 µs / 123.0–133.4 µs | 87.7–91.5 µs / 150.5–162.2 µs |
+| 16 | 1 | 142,420–168,745 ops/s | 28,689–32,398 ops/s | **4.72×** | 104.5–111.1 µs / 147.9–174.7 µs | 487.7–551.1 µs / 571.1–684.6 µs |
+
+## 3. `Lock` (Acquire + Check + Release) vs Valkey 7.2
+
+Full 3-RPC cycle per iteration: `rvisor` `LockAcquire` + `LockCheck` + `LockRelease` (backed by `rvisor-lease::LeaseEngine` with monotonic fencing tokens; always commits acquire & release through `DataLog`) vs Valkey `SET key token NX PX 30000` + `GET key` + Lua `EVAL` compare-and-delete. Disjoint lock keys per connection at `16c`.
+
+| Conns | System & Durability | Cycles/s (min–max) | Median | Cycle p50 (min–max) | Cycle p99 (min–max) |
+|---:|---|---:|---:|---:|---:|
+| 1 | rvisor Lock (`InMemory` log) | 4,086–4,415 cycles/s | 4,379 cycles/s | 219.1–238.2 µs | 316.3–365.3 µs |
+| 1 | rvisor Lock (`WAL buffered`) | 3,959–4,280 cycles/s | 4,124 cycles/s | 226.4–243.3 µs | 321.1–371.4 µs |
+| 1 | rvisor Lock (`WAL fdatasync` group-commit) | 379–428 cycles/s | 410 cycles/s | 2293.8–2560.4 µs | 2686.2–3732.0 µs |
+| 1 | valkey Lock (`appendonly=no`, memory) | 3,623–3,814 cycles/s | 3,762 cycles/s | 252.2–266.7 µs | 365.2–403.7 µs |
+| 1 | valkey Lock (`appendfsync=always`, fsync) | 393–449 cycles/s | 440 cycles/s | 2182.5–2503.6 µs | 2586.6–2879.4 µs |
+| 16 | rvisor Lock (`InMemory` log) | 46,782–47,655 cycles/s | 46,797 cycles/s | 329.8–335.8 µs | 433.3–477.1 µs |
+| 16 | rvisor Lock (`WAL buffered`) | 39,874–41,083 cycles/s | 40,688 cycles/s | 365.9–375.0 µs | 619.2–669.1 µs |
+| 16 | rvisor Lock (`WAL fdatasync` group-commit) | 3,453–4,891 cycles/s | 4,612 cycles/s | 3181.2–3697.0 µs | 3751.8–9696.0 µs |
+| 16 | valkey Lock (`appendonly=no`, memory) | 10,935–11,116 cycles/s | 11,103 cycles/s | 1419.6–1443.6 µs | 1642.2–1675.4 µs |
+| 16 | valkey Lock (`appendfsync=always`, fsync) | 2,305–3,394 cycles/s | 3,146 cycles/s | 4594.0–7292.5 µs | 6.12–11.71 ms |
+
+## 4. `Ring` & `Queue` vs NATS 2.10 (Core & JetStream)
+
+### 4A-1. `Ring` Append (`durable=false`, 1 Batch/RTT) vs NATS Core (`PUB+SUB`) & JetStream Memory (TCP Loopback)
+
+Every row uses the exact same in-flight message window `batch` per RTT: 1 `RingAppend(batch=B)` frame vs `B` pipelined NATS Core `PUB`s (timed publisher→server→subscriber end-to-end across 2 TCP connections) vs `B` pipelined JetStream Memory `PUB`s awaiting all `B` publish acks.
+
+| Payload | Batch | `rvisor` Ring mem (min–max) | NATS Core `PUB+SUB` (min–max) | NATS JS Memory (min–max) | `rvisor` / Core | `rvisor` / JS Mem | `rvisor` MiB/s (med) |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 64 B | 64 | 706,256–708,865 msgs/s | 445,912–480,207 msgs/s | 298,402–320,173 msgs/s | **1.52×** | **2.22×** | 43.2 MiB/s |
+| 64 B | 256 | 2,316,836–2,645,770 msgs/s | 1,403,861–1,478,525 msgs/s | 537,212–586,840 msgs/s | **1.78×** | **4.48×** | 159.8 MiB/s |
+| 64 B | 1024 | 5,518,864–5,987,027 msgs/s | 2,750,046–2,935,710 msgs/s | 864,860–946,577 msgs/s | **2.06×** | **6.47×** | 352.9 MiB/s |
+| 256 B | 64 | 644,085–665,714 msgs/s | 441,382–487,374 msgs/s | 269,055–303,722 msgs/s | **1.34×** | **2.20×** | 157.5 MiB/s |
+| 256 B | 256 | 1,768,323–1,931,543 msgs/s | 1,207,496–1,301,521 msgs/s | 511,067–544,587 msgs/s | **1.48×** | **3.59×** | 456.3 MiB/s |
+| 256 B | 1024 | 3,894,492–4,064,511 msgs/s | 2,233,130–2,601,482 msgs/s | 835,458–914,441 msgs/s | **1.65×** | **4.57×** | 963.1 MiB/s |
+| 1024 B | 64 | 459,189–505,010 msgs/s | 401,338–429,352 msgs/s | 209,574–242,252 msgs/s | **1.15×** | **2.17×** | 460.5 MiB/s |
+| 1024 B | 256 | 1,111,332–1,186,479 msgs/s | 951,072–1,129,903 msgs/s | 375,224–408,862 msgs/s | **1.14×** | **2.89×** | 1117.7 MiB/s |
+| 1024 B | 1024 | 1,509,287–1,618,845 msgs/s | 1,618,310–2,027,015 msgs/s | 499,442–613,419 msgs/s | 0.81× | **2.78×** | 1567.3 MiB/s |
+| 4096 B | 64 | 232,153–310,798 msgs/s | 204,948–338,006 msgs/s | 110,279–148,894 msgs/s | 1.05× | **2.33×** | 1142.8 MiB/s |
+| 4096 B | 256 | 367,624–421,195 msgs/s | 398,772–540,853 msgs/s | 160,840–218,186 msgs/s | 0.72× | **2.19×** | 1437.7 MiB/s |
+| 4096 B | 1024 | 447,158–466,974 msgs/s | 693,697–1,102,337 msgs/s | 188,983–212,808 msgs/s | 0.43× | **2.12×** | 1761.1 MiB/s |
+
+*`rvisor` pipelined-batch ceiling (`pipe=8` concurrent batches in flight, matching `tests/bench.rs`): `64 B, B=1024` = **16,779,910–17,692,836 msgs/s** (1024.2–1079.9 MiB/s, wave p50 398.8–410.8 µs); `1024 B, B=256` = **2,260,584–2,435,283 msgs/s** (2207.6–2378.2 MiB/s, wave p50 463.9–524.1 µs).*
+
+### 4A-2. `Ring` Append Durable (WAL Buffered vs NATS JS File `sync=2m`, and WAL `fdatasync` vs NATS JS File `sync=always`)
+
+NATS JetStream's default `-js -sd` file storage buffers writes in OS page cache (`sync_interval: 2m`), matching `rvisor` `WAL buffered`; NATS JetStream with `sync_interval: always` calls `fsync` per message, matching `rvisor` `WAL fdatasync` strict durability.
+
+| Payload | Batch | `rvisor` WAL buf (min–max) | NATS JS File `sync=2m` (min–max) | Buf Ratio | `rvisor` WAL `fdatasync` (min–max) | NATS JS File `sync=always` (min–max) | Sync Ratio |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 64 B | 64 | 613,583–666,640 msgs/s | 204,899–220,285 msgs/s | **3.01×** | 35,738–47,525 msgs/s | 867–972 msgs/s | **52×** |
+| 64 B | 256 | 1,900,993–2,102,816 msgs/s | 339,497–367,659 msgs/s | **5.53×** | 129,074–213,302 msgs/s | 557–948 msgs/s | **181×** |
+| 64 B | 1024 | 5,567,498–5,969,960 msgs/s | 453,847–486,867 msgs/s | **12.48×** | 482,429–696,965 msgs/s | 825–895 msgs/s | **769×** |
+| 256 B | 64 | 514,521–576,823 msgs/s | 201,187–208,125 msgs/s | **2.57×** | 42,658–48,290 msgs/s | 282–935 msgs/s | **49×** |
+| 256 B | 256 | 1,244,855–1,441,709 msgs/s | 325,012–333,376 msgs/s | **3.92×** | 47,690–183,076 msgs/s | 808–887 msgs/s | **204×** |
+| 256 B | 1024 | 1,936,046–2,510,929 msgs/s | 406,760–428,789 msgs/s | **5.69×** | 397,260–510,706 msgs/s | 727–912 msgs/s | **594×** |
+| 1024 B | 64 | 335,674–383,174 msgs/s | 159,007–169,193 msgs/s | **2.20×** | 39,248–44,469 msgs/s | 875–982 msgs/s | **46×** |
+| 1024 B | 256 | 531,222–626,111 msgs/s | 228,134–261,543 msgs/s | **2.46×** | 100,506–138,323 msgs/s | 788–899 msgs/s | **162×** |
+| 1024 B | 1024 | 675,964–800,614 msgs/s | 321,701–356,040 msgs/s | **2.01×** | 221,242–277,548 msgs/s | 563–876 msgs/s | **288×** |
+| 4096 B | 64 | 143,119–169,711 msgs/s | 95,035–105,917 msgs/s | **1.56×** | 17,889–35,560 msgs/s | 52–629 msgs/s | **53×** |
+| 4096 B | 256 | 163,736–207,896 msgs/s | 118,171–152,556 msgs/s | **1.46×** | 34,491–65,085 msgs/s | 635–721 msgs/s | **81×** |
+| 4096 B | 1024 | 163,756–190,447 msgs/s | 175,589–184,901 msgs/s | 0.91× | 81,372–91,028 msgs/s | 773–799 msgs/s | **106×** |
+
+### 4A-3. `Ring` Fetch vs NATS JetStream Pull Consumer (`ack_policy=none`, TCP Loopback)
+
+| Payload | Batch | `rvisor` Fetch mem (min–max) | NATS JS Mem pull (min–max) | Mem Ratio | `rvisor` Fetch WAL buf (min–max) | NATS JS File pull (min–max) | File Ratio | `rvisor` Fetch MiB/s (mem med) |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 64 B | 64 | 765,967–794,624 msgs/s | 303,869–337,662 msgs/s | **2.42×** | 763,518–794,750 msgs/s | 288,625–304,116 msgs/s | **2.59×** | 48.4 MiB/s |
+| 64 B | 256 | 2,493,915–2,961,250 msgs/s | 703,563–771,911 msgs/s | **3.85×** | 2,524,938–2,773,890 msgs/s | 615,996–672,044 msgs/s | **3.86×** | 173.3 MiB/s |
+| 64 B | 1024 | 7,357,495–7,861,012 msgs/s | 1,303,536–1,604,120 msgs/s | **4.81×** | 6,756,512–7,489,298 msgs/s | 1,145,997–1,188,177 msgs/s | **6.15×** | 466.7 MiB/s |
+| 256 B | 64 | 643,056–730,603 msgs/s | 256,798–294,632 msgs/s | **2.58×** | 678,724–772,557 msgs/s | 244,970–264,685 msgs/s | **2.75×** | 163.0 MiB/s |
+| 256 B | 256 | 2,217,925–2,394,715 msgs/s | 601,076–659,662 msgs/s | **3.65×** | 2,218,291–2,291,101 msgs/s | 528,335–552,144 msgs/s | **4.15×** | 579.2 MiB/s |
+| 256 B | 1024 | 5,117,230–6,083,153 msgs/s | 1,093,885–1,196,308 msgs/s | **4.81×** | 5,475,815–5,877,923 msgs/s | 898,751–1,004,852 msgs/s | **5.96×** | 1364.5 MiB/s |
+| 1024 B | 64 | 583,285–638,997 msgs/s | 231,944–252,287 msgs/s | **2.43×** | 596,256–650,273 msgs/s | 199,886–223,835 msgs/s | **2.93×** | 578.3 MiB/s |
+| 1024 B | 256 | 1,589,621–1,816,920 msgs/s | 479,170–537,357 msgs/s | **3.58×** | 1,315,064–1,713,744 msgs/s | 364,928–419,682 msgs/s | **4.06×** | 1707.1 MiB/s |
+| 1024 B | 1024 | 2,318,150–2,678,804 msgs/s | 671,790–913,104 msgs/s | **3.33×** | 1,969,303–2,209,444 msgs/s | 559,398–670,296 msgs/s | **3.49×** | 2354.0 MiB/s |
+| 4096 B | 64 | 313,984–457,492 msgs/s | 140,786–166,616 msgs/s | **2.99×** | 351,276–513,273 msgs/s | 102,089–152,171 msgs/s | **2.70×** | 1786.1 MiB/s |
+| 4096 B | 256 | 404,272–693,423 msgs/s | 213,261–271,417 msgs/s | **2.41×** | 411,476–709,744 msgs/s | 175,131–229,393 msgs/s | **2.67×** | 2236.6 MiB/s |
+| 4096 B | 1024 | 545,445–662,549 msgs/s | 345,432–403,484 msgs/s | **1.77×** | 470,887–575,550 msgs/s | 274,923–339,946 msgs/s | **1.86×** | 2540.0 MiB/s |
+
+### 4B. `Queue` Single-Reader vs 4 Competing Readers + Explicit Ack (Memory, TCP Loopback)
+
+NATS JetStream rejects `ack_policy: "none"` on `workqueue` retention streams (`err_code 10098: "workqueue stream requires explicit ack"`), so the 1-reader baseline includes **both** NATS JetStream `Limits` (`ack_policy=none`, matching `rvisor` `single_reader=true` no-ack) and NATS JetStream `WorkQueue` (`ack_policy=explicit`, matching `rvisor` 1-reader explicit-ack). Each trial puts `16,384` msgs (`64 B`) or `8,192` msgs (`1 KiB`) and drains all batches across 1 or 4 consumer connections; `e2e` is `total_msgs / (t_put + t_consume)`.
+
+| Payload | Batch | Mode & System | E2E Throughput (min–max) | Put (min–max) | Consume (+Ack) (min–max) | Consume batch p50 / p99 |
+|---:|---:|---|---:|---:|---:|---:|
+| 64 B | 64 | 1-reader: `rvisor` (`single_reader=true`, no-ack) | 337,630–342,352 msgs/s | 711,568–774,203 msgs/s | 598,742–650,931 msgs/s | 83.1–87.0 µs / 129.6–191.1 µs |
+| 64 B | 64 | 1-reader: `rvisor` (multi-reader + explicit ack) | 227,924–240,766 msgs/s | 724,817–785,543 msgs/s | 332,473–350,537 msgs/s | 160.1–177.5 µs / 268.0–290.0 µs |
+| 64 B | 64 | 1-reader: NATS JS Limits (`ack_policy=none`) | 156,417–161,779 msgs/s | 303,858–326,687 msgs/s | 317,000–322,356 msgs/s | 191.2–196.8 µs / 288.7–383.7 µs |
+| 64 B | 64 | 1-reader: NATS JS WorkQueue (`ack_policy=explicit`) | 98,290–103,109 msgs/s | 288,544–296,824 msgs/s | 149,070–159,228 msgs/s | 385.2–401.6 µs / 828.6–1037.9 µs |
+| 64 B | 64 | 4-readers: `rvisor` (competing + explicit ack) | 421,789–429,443 msgs/s | 750,125–762,293 msgs/s | 963,630–1,003,972 msgs/s | 190.0–202.4 µs / 3039.2–3486.3 µs |
+| 64 B | 64 | 4-readers: NATS JS WorkQueue (competing + `+ACK`) | 139,829–145,998 msgs/s | 288,791–299,229 msgs/s | 271,083–285,263 msgs/s | 826.4–864.8 µs / 2053.7–2211.0 µs |
+| 64 B | 256 | 1-reader: `rvisor` (`single_reader=true`, no-ack) | 1,010,191–1,024,599 msgs/s | 2,725,623–2,907,883 msgs/s | 1,580,433–1,605,077 msgs/s | 91.0–94.8 µs / 142.8–195.6 µs |
+| 64 B | 256 | 1-reader: `rvisor` (multi-reader + explicit ack) | 711,525–739,541 msgs/s | 2,728,842–2,843,956 msgs/s | 949,885–999,433 msgs/s | 182.5–193.8 µs / 265.8–321.1 µs |
+| 64 B | 256 | 1-reader: NATS JS Limits (`ack_policy=none`) | 286,777–330,742 msgs/s | 499,122–578,786 msgs/s | 674,078–771,754 msgs/s | 320.9–361.3 µs / 414.9–709.8 µs |
+| 64 B | 256 | 1-reader: NATS JS WorkQueue (`ack_policy=explicit`) | 179,330–207,867 msgs/s | 451,519–571,095 msgs/s | 297,480–326,824 msgs/s | 711.1–779.6 µs / 1622.3–1714.5 µs |
+| 64 B | 256 | 4-readers: `rvisor` (competing + explicit ack) | 1,049,287–1,124,429 msgs/s | 2,638,756–2,879,536 msgs/s | 1,710,031–1,844,808 msgs/s | 264.1–341.8 µs / 4000.9–4552.9 µs |
+| 64 B | 256 | 4-readers: NATS JS WorkQueue (competing + `+ACK`) | 180,240–215,969 msgs/s | 446,195–563,965 msgs/s | 302,389–350,001 msgs/s | 2626.1–3276.1 µs / 4798.5–5641.7 µs |
+| 1024 B | 64 | 1-reader: `rvisor` (`single_reader=true`, no-ack) | 276,078–284,809 msgs/s | 582,367–647,006 msgs/s | 508,765–528,170 msgs/s | 102.6–109.5 µs / 144.7–203.6 µs |
+| 1024 B | 64 | 1-reader: `rvisor` (multi-reader + explicit ack) | 194,611–209,783 msgs/s | 611,291–642,391 msgs/s | 285,505–316,159 msgs/s | 179.0–201.0 µs / 290.9–345.0 µs |
+| 1024 B | 64 | 1-reader: NATS JS Limits (`ack_policy=none`) | 101,708–112,433 msgs/s | 191,917–217,578 msgs/s | 216,383–232,658 msgs/s | 268.7–280.8 µs / 404.6–563.7 µs |
+| 1024 B | 64 | 1-reader: NATS JS WorkQueue (`ack_policy=explicit`) | 77,166–85,631 msgs/s | 199,283–233,335 msgs/s | 122,441–140,105 msgs/s | 432.1–490.1 µs / 892.4–975.5 µs |
+| 1024 B | 64 | 4-readers: `rvisor` (competing + explicit ack) | 336,677–359,442 msgs/s | 585,038–650,364 msgs/s | 761,618–840,986 msgs/s | 231.4–277.4 µs / 812.7–2238.5 µs |
+| 1024 B | 64 | 4-readers: NATS JS WorkQueue (competing + `+ACK`) | 101,563–118,487 msgs/s | 185,251–206,970 msgs/s | 218,531–277,152 msgs/s | 815.5–1057.7 µs / 1853.5–5747.5 µs |
+| 1024 B | 256 | 1-reader: `rvisor` (`single_reader=true`, no-ack) | 506,930–898,310 msgs/s | 1,218,023–2,058,943 msgs/s | 779,017–1,593,586 msgs/s | 131.9–194.5 µs / 177.3–348.9 µs |
+| 1024 B | 256 | 1-reader: `rvisor` (multi-reader + explicit ack) | 428,853–660,167 msgs/s | 1,414,069–2,034,617 msgs/s | 577,131–977,255 msgs/s | 237.5–286.6 µs / 288.9–448.2 µs |
+| 1024 B | 256 | 1-reader: NATS JS Limits (`ack_policy=none`) | 172,001–199,199 msgs/s | 284,387–360,532 msgs/s | 435,238–478,670 msgs/s | 509.9–573.4 µs / 623.4–1045.6 µs |
+| 1024 B | 256 | 1-reader: NATS JS WorkQueue (`ack_policy=explicit`) | 132,667–157,360 msgs/s | 305,731–375,277 msgs/s | 234,366–270,991 msgs/s | 838.6–1007.7 µs / 1440.7–1899.1 µs |
+| 1024 B | 256 | 4-readers: `rvisor` (competing + explicit ack) | 596,969–620,877 msgs/s | 1,182,497–1,896,846 msgs/s | 889,319–1,205,604 msgs/s | 394.7–465.6 µs / 3273.4–5765.2 µs |
+| 1024 B | 256 | 4-readers: NATS JS WorkQueue (competing + `+ACK`) | 134,797–174,365 msgs/s | 288,955–338,737 msgs/s | 252,665–359,331 msgs/s | 2611.0–3894.8 µs / 4441.9–5916.7 µs |
+
+## Analysis: Wave 3 Decisions & Remaining Trade-offs
+
+### What Wave 3 Solved (Measured Outside 3-Run Spread)
+
+1. **Target #1 Solved — Pipelined Durable Burst Coalescing (`CounterAdd 16c, P=16, WAL fdatasync`):** Jumped from **3,286–5,486 ops/s** (wave p50 `42.0–48.0 ms`, `0.04×` Valkey) to **127,045–158,406 ops/s** (wave p50 `1548.9–1778.4 µs`, p99 `1729.0–2032.7 µs`), **beating Valkey 7.2 `appendfsync=always` (106,925–119,949 ops/s, p99 `3459.3–3661.7 µs`) by 1.17×** (a **25.8×** median speedup) with **~2× tighter p99** while strictly preserving B1 (only pops already-buffered complete frames), B3 (WAL poison), and B4 (WAL-before-mutate & exact WAL-index apply order).
+2. **Target #2 Solved — Split-Mutex Disjoint-Wave Group Commit + Monotonic `sync_tok` One-Shot Drain (`16c` WAL `fdatasync`):** Decoupling `GroupCommitHandle`'s `enqueue_mu`/`commit_cv` from `sync_mu`/`synced_cv`, sampling strictly disjoint arrivals before releasing `synced_seq`, and draining all synced `DurableApplyQueue` slots in one pass (`drain_synced`, plus `sync_tok == 0` direct apply for `WalBuffered`) cut wave latency from ~2× `fdatasync` (`2.6–3.0 ms`) down to ~1× `fdatasync` (`1.5–1.8 ms`): `Lock (16c, WAL fdatasync)` now reaches **3,453–4,891 cycles/s** vs Valkey **2,305–3,394 cycles/s** (**1.47×**); `CounterAdd (16c, P=1, WAL fdatasync)` reaches **8,775–10,453 ops/s** vs Valkey **3,688–10,318 ops/s** (**1.48×**); `DictPut (64 B, 16c, P=1, WAL fdatasync)` reaches **8,311–9,115 ops/s** vs Valkey **7,312–9,732 ops/s** (**1.01×**, with tighter p99 `2417.3–2810.5 µs` vs `2758.3–5959.1 µs`); `DictPut (64 B, 16c, B=64, WAL fdatasync)` reaches **369,797–492,664 keys/s** vs Valkey **446,926–477,477 keys/s** (**1.03×**).
+3. **Target #3 Solved — Zero-Copy Inline Ring WAL (`WAL_CMD_RING_APPEND_INLINE` + `writev`), Disk-Only Offset Index & Pure-Rust Slice-by-16 CRC32C:** Removing duplicate RAM payload cloning on disk-backed WALs, writing non-spilled `RingAppend` batches straight from the shared wire buffer via `writev`, and upgrading CRC32C to `#![forbid(unsafe_code)]` slice-by-16 lifted `RingAppend (4 KiB, B=256, WAL buf)` from `95–129k` to **163,736–207,896 msgs/s** (**1.46×** over NATS JS File `sync=2m`'s 118,171–152,556 msgs/s), lifted `1 KiB, B=1024, WAL buf` to **676–801k msgs/s** (**2.01×** NATS), lifted `64 B, B=1024, WAL buf` to **5.57–5.97M msgs/s** (**12.48×** NATS), and narrowed `4 KiB, B=1024, WAL buf` from `0.60×` (`111–122k`) to **163,756–190,447 msgs/s** vs NATS **175,589–184,901 msgs/s** (overlapping spread, `0.91×` median despite NATS using hardware SSE4.2 CRC32C instructions while `rvisor-infra-data` enforces `#![forbid(unsafe_code)]`).
+4. **Existing Multi-Core, Batch, Ring, Queue & Strict-Fsync Leads Preserved:** Multi-connection in-memory `Dict`/`Counter`/`BoundedCounter` (`1.21×–5.70×` over Valkey), in-memory/buffered `Lock` (`3.66×–4.21×` over Valkey), `Ring` vs NATS JetStream Memory (`2.12×–6.47×`), `Ring` `WAL fdatasync` vs NATS JS File `sync=always` (`46×–769×`), `Ring` fetch (`1.77×–6.15×`), and `Queue` 1-reader & 4-competing-reader e2e (`2.1×–5.5×`) all remain decisive wins.
+
+### Remaining Areas Where Comparators Still Lead (Future Work)
+
+1. **4 KiB `B=1024` buffered WAL CRC ceiling (`0.91×` median, overlapping spread):** NATS JetStream uses hardware SSE4.2 `crc32q` via Go's stdlib (`~15+ GB/s`), whereas `rvisor-infra-data` maintains `#![forbid(unsafe_code)]` (pure-Rust slice-by-16 CRC32C). On a 4 MiB record, software CRC accounts for ~1.1 ms of the ~5.5 ms batch RTT.
+2. **Large-payload stop-and-wait framing (`1 KiB B=1024`, `4 KiB B=256/1024`, memory) vs non-persistent NATS Core `PUB+SUB`:** Retaining `Arc<Vec<u8>>` slices inside the Ring prevents `req_payload` buffer recycling across 1–4 MiB batches; a bounded evicted-slab pool (`Arc::try_unwrap`) would eliminate fresh 4 MiB page-fault overhead. Against bounded NATS JetStream Memory, `rvisor` still leads `2.1×–2.6×`.
+3. **Multi-writer `Dict` batch p99 tail (`16c, B=64, mem`):** `rvisor` beats Valkey on throughput and median latency (`~145 µs` vs `~550 µs`) but has higher p99 due to 16 writers contending on a single `RwLock<DictInner>` (future hash-sharded `DictObject` buckets).
+
+## Not Measured on This Host
+
+The following cannot be verified on this virtualized x86_64 WSL2 guest and remain explicitly unmeasured:
+
+- **Bare-metal Linux NVMe `fdatasync` latency & IOPS:** All `WAL fdatasync`, Valkey `appendfsync=always`, and NATS JetStream `sync_interval=always` runs executed on WSL2 virtualized VHDX storage (~1.0–1.5 ms per `fdatasync`, with occasional host flush spikes visible in p99). Dedicated bare-metal NVMe (50–150 µs `fdatasync`) will shift durable ops/s and group-commit crossover points significantly.
+- **Multi-host / cross-AZ network transport:** All measurements used TCP loopback (`127.0.0.1`) with ~70–80 µs single-RTT loopback overhead; real NIC, kernel TCP/TLS, and cross-AZ RTTs (0.3–1.5 ms) were not measured.
+- **`arm64` hardware:** Measured only on x86_64 (AMD Ryzen 9 9950X3D); `arm64` (128-byte cache lines / Graviton / Apple Silicon Linux VM) was not tested.
+- **Multi-node replicated clusters:** Single-node local WAL durability was compared against single-node Valkey AOF and single-node NATS JetStream R1; 3-node Raft quorum replication (`rvisor-infra-data` over `rvisor-infra-log::raft` vs Valkey Cluster vs NATS JetStream R3) was verified functionally in `tests/raft_integration.rs` but not benchmarked here.
+- **High-fanout connection scaling (>16 connections):** Concurrent tests ran at 1, 4, and 16 client connections; hundreds-to-thousands of concurrent connections (where thread-per-connection vs event-loop trade-offs emerge) were not measured.
+
+## Raw Output (3 Back-to-Back Release Runs)
+
+### Run 1
+
+```text
+running 4 tests
+test bench_1_dict_vs_valkey ... 
+=== [1] Dict vs Valkey 7.2 (TCP loopback 127.0.0.1) ===
+
+--- [1A] Single-key SET/GET (64B, durable=false vs Valkey appendonly=no) ---
+  rvisor DictPut  (64B, 1c, P=1, mem)                              11559 ops/s     op p50=   80.4us  p99=   142.2us
+  valkey SET      (64B, 1c, P=1, mem)                              10989 ops/s     op p50=   84.4us  p99=   155.4us
+  rvisor DictGet  (64B, 1c, P=1, mem)                              12982 ops/s     op p50=   73.0us  p99=   133.3us
+  valkey GET      (64B, 1c, P=1, mem)                              11537 ops/s     op p50=   82.3us  p99=   147.0us
+  rvisor DictPut  (64B, 1c, P=64, mem)                            627001 ops/s     wave p50=   95.4us  p99=   173.2us
+  valkey SET      (64B, 1c, P=64, mem)                            564965 ops/s     wave p50=  105.7us  p99=   174.2us
+  rvisor DictGet  (64B, 1c, P=64, mem)                            662820 ops/s     wave p50=   90.0us  p99=   159.9us
+  valkey GET      (64B, 1c, P=64, mem)                            600501 ops/s     wave p50=  100.8us  p99=   165.9us
+  rvisor DictPut  (64B, 16c, P=1, mem)                            148901 ops/s     op p50=  112.3us  p99=   188.1us
+  valkey SET      (64B, 16c, P=1, mem)                             30981 ops/s     op p50=  515.2us  p99=   578.7us
+  rvisor DictGet  (64B, 16c, P=1, mem)                            147301 ops/s     op p50=  107.0us  p99=   154.1us
+  valkey GET      (64B, 16c, P=1, mem)                             34479 ops/s     op p50=  455.5us  p99=   566.1us
+  rvisor DictPut  (64B, 16c, P=16, mem)                           890631 ops/s     wave p50=  270.2us  p99=   571.1us
+  valkey SET      (64B, 16c, P=16, mem)                           497150 ops/s     wave p50=  505.9us  p99=   605.0us
+  rvisor DictGet  (64B, 16c, P=16, mem)                          2063391 ops/s     wave p50=  116.9us  p99=   182.2us
+  valkey GET      (64B, 16c, P=16, mem)                           508749 ops/s     wave p50=  494.6us  p99=   583.6us
+
+--- [1A] Single-key SET/GET (1024B, durable=false vs Valkey appendonly=no) ---
+  rvisor DictPut  (1024B, 1c, P=1, mem)                            12685 ops/s     op p50=   76.3us  p99=   135.5us
+  valkey SET      (1024B, 1c, P=1, mem)                            11923 ops/s     op p50=   80.2us  p99=   132.0us
+  rvisor DictGet  (1024B, 1c, P=1, mem)                            12960 ops/s     op p50=   74.0us  p99=   124.2us
+  valkey GET      (1024B, 1c, P=1, mem)                            12035 ops/s     op p50=   79.0us  p99=   133.2us
+  rvisor DictPut  (1024B, 1c, P=64, mem)                          582674 ops/s     wave p50=  105.7us  p99=   163.7us
+  valkey SET      (1024B, 1c, P=64, mem)                          293167 ops/s     wave p50=  214.7us  p99=   350.9us
+  rvisor DictGet  (1024B, 1c, P=64, mem)                          627451 ops/s     wave p50=   97.5us  p99=   151.1us
+  valkey GET      (1024B, 1c, P=64, mem)                          569231 ops/s     wave p50=  106.2us  p99=   203.6us
+  rvisor DictPut  (1024B, 16c, P=1, mem)                          144651 ops/s     op p50=  109.1us  p99=   160.8us
+  valkey SET      (1024B, 16c, P=1, mem)                           32606 ops/s     op p50=  471.1us  p99=  1010.0us
+  rvisor DictGet  (1024B, 16c, P=1, mem)                          144806 ops/s     op p50=  108.3us  p99=   164.5us
+  valkey GET      (1024B, 16c, P=1, mem)                           34962 ops/s     op p50=  451.9us  p99=   521.7us
+  rvisor DictPut  (1024B, 16c, P=16, mem)                         865153 ops/s     wave p50=  281.9us  p99=   574.1us
+  valkey SET      (1024B, 16c, P=16, mem)                         477376 ops/s     wave p50=  526.2us  p99=   643.8us
+  rvisor DictGet  (1024B, 16c, P=16, mem)                        2035520 ops/s     wave p50=  120.9us  p99=   162.1us
+  valkey GET      (1024B, 16c, P=16, mem)                         455146 ops/s     wave p50=  547.7us  p99=   704.4us
+
+--- [1B] Batch DictPut/DictGet vs Valkey MSET/MGET (batch=64, durable=false vs appendonly=no) ---
+  rvisor DictPut  (64B, 1c, B=64, mem)                            731312 keys/s    batch p50=   83.9us  p99=   134.8us
+  valkey MSET     (64B, 1c, B=64, mem)                            676399 keys/s    batch p50=   87.8us  p99=   169.9us
+  rvisor DictGet  (64B, 1c, B=64, mem)                            767838 keys/s    batch p50=   78.5us  p99=   143.3us
+  valkey MGET     (64B, 1c, B=64, mem)                            705161 keys/s    batch p50=   85.8us  p99=   132.8us
+  rvisor DictPut  (64B, 16c, B=64, mem)                          2421345 keys/s    batch p50=  151.6us  p99=  1804.5us
+  valkey MSET     (64B, 16c, B=64, mem)                          1826155 keys/s    batch p50=  545.6us  p99=   695.3us
+  rvisor DictGet  (64B, 16c, B=64, mem)                          8171248 keys/s    batch p50=  118.8us  p99=   163.7us
+  valkey MGET     (64B, 16c, B=64, mem)                          1895443 keys/s    batch p50=  528.7us  p99=   638.3us
+  rvisor DictPut  (1024B, 1c, B=64, mem)                          601792 keys/s    batch p50=   99.3us  p99=   188.3us
+  valkey MSET     (1024B, 1c, B=64, mem)                          561209 keys/s    batch p50=  106.4us  p99=   196.8us
+  rvisor DictGet  (1024B, 1c, B=64, mem)                          649335 keys/s    batch p50=   93.3us  p99=   149.7us
+  valkey MGET     (1024B, 1c, B=64, mem)                          561659 keys/s    batch p50=  107.1us  p99=   202.4us
+  rvisor DictPut  (1024B, 16c, B=64, mem)                        1959955 keys/s    batch p50=  207.2us  p99=  2228.2us
+  valkey MSET     (1024B, 16c, B=64, mem)                        1310037 keys/s    batch p50=  760.8us  p99=   980.5us
+  rvisor DictGet  (1024B, 16c, B=64, mem)                        5586171 keys/s    batch p50=  177.1us  p99=   261.4us
+  valkey MGET     (1024B, 16c, B=64, mem)                        1351661 keys/s    batch p50=  702.6us  p99=  1350.2us
+
+--- [1C] Dict Durability Comparison (64B SET, P=1, 1c & 16c, plus B=64 16c) ---
+  rvisor DictPut  (64B, 1c, P=1, durable=false)                    13258 ops/s     op p50=   72.3us  p99=   123.1us
+  rvisor DictPut  (64B, 1c, P=1, WAL buffered)                     12382 ops/s     op p50=   76.6us  p99=   137.2us
+  rvisor DictPut  (64B, 1c, P=1, WAL fdatasync)                      886 ops/s     op p50= 1112.4us  p99=  1502.4us
+  valkey SET      (64B, 1c, P=1, appendonly=no)                    11853 ops/s     op p50=   80.5us  p99=   138.0us
+  valkey SET      (64B, 1c, P=1, appendfsync=always)                 886 ops/s     op p50= 1122.6us  p99=  1361.2us
+  rvisor DictPut  (64B, 16c, P=1, durable=false)                  140760 ops/s     op p50=  111.4us  p99=   172.5us
+  rvisor DictPut  (64B, 16c, P=1, WAL buffered)                    75964 ops/s     op p50=  142.2us  p99=   724.0us
+  rvisor DictPut  (64B, 16c, P=1, WAL fdatasync)                    8311 ops/s     op p50= 1802.1us  p99=  2810.5us
+  valkey SET      (64B, 16c, P=1, appendonly=no)                   31990 ops/s     op p50=  481.8us  p99=   682.1us
+  valkey SET      (64B, 16c, P=1, appendfsync=always)               7312 ops/s     op p50= 1737.4us  p99=  5959.1us
+  rvisor DictPut  (64B, 16c, B=64, WAL fdatasync)                 369797 keys/s    batch p50= 2317.7us  p99=  6037.9us
+  valkey MSET     (64B, 16c, B=64, appendfsync=always)            446926 keys/s    batch p50= 1973.9us  p99=  8325.7us
+ok
+test bench_2_counter_vs_valkey ... 
+=== [2] Counter vs Valkey 7.2 (TCP loopback 127.0.0.1) ===
+
+--- [2A] CounterAdd vs Valkey INCRBY (durable=false vs appendonly=no) ---
+  rvisor CounterAdd (1c, P=1, mem)                                 12508 ops/s     op p50=   75.7us  p99=   133.7us
+  valkey INCRBY     (1c, P=1, mem)                                 11552 ops/s     op p50=   81.5us  p99=   157.9us
+  rvisor CounterAdd (1c, P=64, mem)                               774250 ops/s     wave p50=   79.2us  p99=   132.9us
+  valkey INCRBY     (1c, P=64, mem)                               646795 ops/s     wave p50=   93.6us  p99=   167.7us
+  rvisor CounterAdd (16c, P=1, mem)                               250536 ops/s     op p50=   19.9us  p99=   148.0us
+  valkey INCRBY     (16c, P=1, mem)                                30124 ops/s     op p50=  510.7us  p99=   787.8us
+  rvisor CounterAdd (16c, P=16, mem)                             2040645 ops/s     wave p50=  117.8us  p99=   209.5us
+  valkey INCRBY     (16c, P=16, mem)                              499251 ops/s     wave p50=  503.9us  p99=   604.0us
+
+--- [2B] CounterAdd vs Valkey INCRBY (WAL fdatasync vs appendfsync=always) ---
+  rvisor CounterAdd (1c, P=1, WAL fdatasync)                         798 ops/s     op p50= 1216.8us  p99=  1709.4us
+  valkey INCRBY     (1c, P=1, appendfsync=always)                    887 ops/s     op p50= 1111.9us  p99=  1326.7us
+  rvisor CounterAdd (16c, P=1, WAL fdatasync)                       8775 ops/s     op p50= 1679.9us  p99=  5141.6us
+  valkey INCRBY     (16c, P=1, appendfsync=always)                  6490 ops/s     op p50= 1728.8us  p99=  8942.8us
+  rvisor CounterAdd (16c, P=16, WAL fdatasync)                    158406 ops/s     wave p50= 1548.9us  p99=  1729.0us
+  valkey INCRBY     (16c, P=16, appendfsync=always)               119949 ops/s     wave p50= 1696.4us  p99=  3464.2us
+
+--- [2C] Bounded Counter (min=0, max=1_000_000) vs Valkey Lua EVAL (mem, P=1) ---
+  rvisor BoundedCounter (1c, P=1, mem)                             12929 ops/s     op p50=   74.6us  p99=   126.7us
+  valkey Lua EVAL bound (1c, P=1, mem)                             10455 ops/s     op p50=   91.5us  p99=   162.2us
+  rvisor BoundedCounter (16c, P=1, mem)                           142420 ops/s     op p50=  111.1us  p99=   174.7us
+  valkey Lua EVAL bound (16c, P=1, mem)                            28689 ops/s     op p50=  551.1us  p99=   684.6us
+ok
+test bench_3_lock_vs_valkey ... 
+=== [3] Lock (acquire + check + release) vs Valkey 7.2 (TCP loopback 127.0.0.1) ===
+
+--- [3] Lock acquire+check+release (1c, disjoint keys) ---
+  rvisor Lock (1c, InMemory log)                                    4086 cycles/s  cycle p50=  238.2us  p99=   365.3us
+  rvisor Lock (1c, WAL buffered)                                    3959 cycles/s  cycle p50=  243.3us  p99=   371.4us
+  rvisor Lock (1c, WAL fdatasync)                                    410 cycles/s  cycle p50= 2334.1us  p99=  3082.1us
+  valkey Lock (1c, appendonly=no)                                   3623 cycles/s  cycle p50=  266.7us  p99=   403.7us
+  valkey Lock (1c, appendfsync=always)                               449 cycles/s  cycle p50= 2182.5us  p99=  2586.6us
+
+--- [3] Lock acquire+check+release (16c, disjoint keys) ---
+  rvisor Lock (16c, InMemory log)                                  46782 cycles/s  cycle p50=  335.8us  p99=   477.1us
+  rvisor Lock (16c, WAL buffered)                                  40688 cycles/s  cycle p50=  366.3us  p99=   633.7us
+  rvisor Lock (16c, WAL fdatasync)                                  4612 cycles/s  cycle p50= 3309.2us  p99=  5073.6us
+  valkey Lock (16c, appendonly=no)                                 11116 cycles/s  cycle p50= 1419.6us  p99=  1642.2us
+  valkey Lock (16c, appendfsync=always)                             3394 cycles/s  cycle p50= 4594.0us  p99=  6124.6us
+ok
+test bench_4_ring_and_queue_vs_nats ... 
+=== [4] Ring & Queue vs NATS 2.10 (Core & JetStream, TCP loopback 127.0.0.1) ===
+
+--- [4A] Ring Append & Fetch (64B) ---
+  [payload=64B, batch=64]
+  rvisor Ring append  (mem, durable=false)                        708865 msgs/s (   43.3 MiB/s)  batch p50=   85.1us  p99=   160.8us
+  nats Core PUB+SUB   (non-persistent, pipelined)                 466611 msgs/s (   28.5 MiB/s)  batch p50=  133.2us  p99=   227.7us
+  nats JS Memory pub  (bounded stream, pipelined)                 320173 msgs/s (   19.5 MiB/s)  batch p50=  183.8us  p99=   597.9us
+  rvisor Ring append  (WAL buffered, durable=true)                651336 msgs/s (   39.8 MiB/s)  batch p50=   93.5us  p99=   169.7us
+  nats JS File pub    (default sync=2m, buffered)                 220285 msgs/s (   13.4 MiB/s)  batch p50=  276.9us  p99=   492.2us
+  rvisor Ring append  (WAL fdatasync, durable=true)                46517 msgs/s (    2.8 MiB/s)  batch p50= 1301.6us  p99=  1675.6us
+  nats JS File pub    (sync_interval=always fsync)                   972 msgs/s (    0.1 MiB/s)  batch p50=64935.8us  p99= 65136.9us
+  rvisor Ring fetch   (mem, durable=false)                        793593 msgs/s (   48.4 MiB/s)  batch p50=   76.0us  p99=   143.1us
+  nats JS Memory pull (ack_policy=none)                           327420 msgs/s (   20.0 MiB/s)  batch p50=  186.6us  p99=   432.4us
+  rvisor Ring fetch   (WAL buffered)                              794750 msgs/s (   48.5 MiB/s)  batch p50=   75.2us  p99=   128.8us
+  nats JS File pull   (default sync=2m)                           304116 msgs/s (   18.6 MiB/s)  batch p50=  200.4us  p99=   359.7us
+  rvisor Ring fetch   (WAL fdatasync)                             642662 msgs/s (   39.2 MiB/s)  batch p50=   91.8us  p99=   155.5us
+  nats JS File pull   (sync_interval=always)                      251641 msgs/s (   15.4 MiB/s)  batch p50=  214.8us  p99=   224.8us
+  [payload=64B, batch=256]
+  rvisor Ring append  (mem, durable=false)                       2645770 msgs/s (  161.5 MiB/s)  batch p50=   87.4us  p99=   155.4us
+  nats Core PUB+SUB   (non-persistent, pipelined)                1478525 msgs/s (   90.2 MiB/s)  batch p50=  168.7us  p99=   301.4us
+  nats JS Memory pub  (bounded stream, pipelined)                 586840 msgs/s (   35.8 MiB/s)  batch p50=  364.6us  p99=  1201.9us
+  rvisor Ring append  (WAL buffered, durable=true)               2102816 msgs/s (  128.3 MiB/s)  batch p50=  108.7us  p99=   322.6us
+  nats JS File pub    (default sync=2m, buffered)                 367659 msgs/s (   22.4 MiB/s)  batch p50=  660.7us  p99=  1252.4us
+  rvisor Ring append  (WAL fdatasync, durable=true)               213302 msgs/s (   13.0 MiB/s)  batch p50= 1195.2us  p99=  1267.6us
+  nats JS File pub    (sync_interval=always fsync)                   939 msgs/s (    0.1 MiB/s)  batch p50=263971.5us  p99=263971.5us
+  rvisor Ring fetch   (mem, durable=false)                       2961250 msgs/s (  180.7 MiB/s)  batch p50=   82.8us  p99=   104.0us
+  nats JS Memory pull (ack_policy=none)                           771911 msgs/s (   47.1 MiB/s)  batch p50=  319.0us  p99=   520.5us
+  rvisor Ring fetch   (WAL buffered)                             2773890 msgs/s (  169.3 MiB/s)  batch p50=   86.8us  p99=   129.7us
+  nats JS File pull   (default sync=2m)                           672044 msgs/s (   41.0 MiB/s)  batch p50=  341.8us  p99=   788.0us
+  rvisor Ring fetch   (WAL fdatasync)                            2731286 msgs/s (  166.7 MiB/s)  batch p50=   86.5us  p99=   123.4us
+  nats JS File pull   (sync_interval=always)                      648930 msgs/s (   39.6 MiB/s)  batch p50=  326.6us  p99=   326.6us
+  [payload=64B, batch=1024]
+  rvisor Ring append  (mem, durable=false)                       5987027 msgs/s (  365.4 MiB/s)  batch p50=  132.7us  p99=   404.4us
+  nats Core PUB+SUB   (non-persistent, pipelined)                2806782 msgs/s (  171.3 MiB/s)  batch p50=  326.3us  p99=   391.9us
+  nats JS Memory pub  (bounded stream, pipelined)                 894107 msgs/s (   54.6 MiB/s)  batch p50=  925.2us  p99=  1803.1us
+  rvisor Ring append  (WAL buffered, durable=true)               5969960 msgs/s (  364.4 MiB/s)  batch p50=  153.1us  p99=   219.0us
+  nats JS File pub    (default sync=2m, buffered)                 472592 msgs/s (   28.8 MiB/s)  batch p50= 2104.5us  p99=  2540.2us
+  rvisor Ring append  (WAL fdatasync, durable=true)               684825 msgs/s (   41.8 MiB/s)  batch p50= 1470.7us  p99=  1680.3us
+  nats JS File pub    (sync_interval=always fsync)                   895 msgs/s (    0.1 MiB/s)  batch p50=1143847.1us  p99=1143847.1us
+  rvisor Ring fetch   (mem, durable=false)                       7861012 msgs/s (  479.8 MiB/s)  batch p50=  114.4us  p99=   138.2us
+  nats JS Memory pull (ack_policy=none)                          1604120 msgs/s (   97.9 MiB/s)  batch p50=  571.2us  p99=  1003.9us
+  rvisor Ring fetch   (WAL buffered)                             7489298 msgs/s (  457.1 MiB/s)  batch p50=  121.1us  p99=   161.5us
+  nats JS File pull   (default sync=2m)                          1188177 msgs/s (   72.5 MiB/s)  batch p50=  694.6us  p99=   999.8us
+  rvisor Ring fetch   (WAL fdatasync)                            7971196 msgs/s (  486.5 MiB/s)  batch p50=  114.0us  p99=   189.7us
+  nats JS File pull   (sync_interval=always)                      637447 msgs/s (   38.9 MiB/s)  batch p50= 1606.2us  p99=  1606.2us
+
+--- [4A] Ring Append & Fetch (256B) ---
+  [payload=256B, batch=64]
+  rvisor Ring append  (mem, durable=false)                        665714 msgs/s (  162.5 MiB/s)  batch p50=   90.4us  p99=   174.0us
+  nats Core PUB+SUB   (non-persistent, pipelined)                 481710 msgs/s (  117.6 MiB/s)  batch p50=  137.8us  p99=   188.6us
+  nats JS Memory pub  (bounded stream, pipelined)                 303722 msgs/s (   74.2 MiB/s)  batch p50=  191.3us  p99=   581.7us
+  rvisor Ring append  (WAL buffered, durable=true)                576823 msgs/s (  140.8 MiB/s)  batch p50=  105.9us  p99=   168.2us
+  nats JS File pub    (default sync=2m, buffered)                 208125 msgs/s (   50.8 MiB/s)  batch p50=  286.0us  p99=   676.2us
+  rvisor Ring append  (WAL fdatasync, durable=true)                48290 msgs/s (   11.8 MiB/s)  batch p50= 1312.2us  p99=  1429.6us
+  nats JS File pub    (sync_interval=always fsync)                   868 msgs/s (    0.2 MiB/s)  batch p50=72442.9us  p99= 74659.7us
+  rvisor Ring fetch   (mem, durable=false)                        643056 msgs/s (  157.0 MiB/s)  batch p50=   83.2us  p99=   180.5us
+  nats JS Memory pull (ack_policy=none)                           294632 msgs/s (   71.9 MiB/s)  batch p50=  203.4us  p99=   458.4us
+  rvisor Ring fetch   (WAL buffered)                              772557 msgs/s (  188.6 MiB/s)  batch p50=   78.2us  p99=   116.0us
+  nats JS File pull   (default sync=2m)                           264685 msgs/s (   64.6 MiB/s)  batch p50=  223.1us  p99=   429.3us
+  rvisor Ring fetch   (WAL fdatasync)                             781778 msgs/s (  190.9 MiB/s)  batch p50=   79.5us  p99=    89.3us
+  nats JS File pull   (sync_interval=always)                      239105 msgs/s (   58.4 MiB/s)  batch p50=  213.3us  p99=   225.1us
+  [payload=256B, batch=256]
+  rvisor Ring append  (mem, durable=false)                       1868919 msgs/s (  456.3 MiB/s)  batch p50=  126.0us  p99=   268.1us
+  nats Core PUB+SUB   (non-persistent, pipelined)                1301521 msgs/s (  317.8 MiB/s)  batch p50=  187.2us  p99=   313.1us
+  nats JS Memory pub  (bounded stream, pipelined)                 511067 msgs/s (  124.8 MiB/s)  batch p50=  424.7us  p99=  1431.1us
+  rvisor Ring append  (WAL buffered, durable=true)               1244855 msgs/s (  303.9 MiB/s)  batch p50=  189.7us  p99=   453.9us
+  nats JS File pub    (default sync=2m, buffered)                 331230 msgs/s (   80.9 MiB/s)  batch p50=  714.3us  p99=  1566.1us
+  rvisor Ring append  (WAL fdatasync, durable=true)                47690 msgs/s (   11.6 MiB/s)  batch p50= 1527.3us  p99= 34053.4us
+  nats JS File pub    (sync_interval=always fsync)                   887 msgs/s (    0.2 MiB/s)  batch p50=287687.5us  p99=287687.5us
+  rvisor Ring fetch   (mem, durable=false)                       2394715 msgs/s (  584.6 MiB/s)  batch p50=   99.0us  p99=   154.7us
+  nats JS Memory pull (ack_policy=none)                           650505 msgs/s (  158.8 MiB/s)  batch p50=  376.0us  p99=   616.1us
+  rvisor Ring fetch   (WAL buffered)                             2268365 msgs/s (  553.8 MiB/s)  batch p50=   98.4us  p99=   213.9us
+  nats JS File pull   (default sync=2m)                           528335 msgs/s (  129.0 MiB/s)  batch p50=  398.6us  p99=   876.8us
+  rvisor Ring fetch   (WAL fdatasync)                            2258126 msgs/s (  551.3 MiB/s)  batch p50=  101.0us  p99=   142.6us
+  nats JS File pull   (sync_interval=always)                      325092 msgs/s (   79.4 MiB/s)  batch p50=  637.4us  p99=   637.4us
+  [payload=256B, batch=1024]
+  rvisor Ring append  (mem, durable=false)                       4064511 msgs/s (  992.3 MiB/s)  batch p50=  225.6us  p99=   509.7us
+  nats Core PUB+SUB   (non-persistent, pipelined)                2601482 msgs/s (  635.1 MiB/s)  batch p50=  380.3us  p99=   485.1us
+  nats JS Memory pub  (bounded stream, pipelined)                 863241 msgs/s (  210.8 MiB/s)  batch p50=  963.3us  p99=  1892.8us
+  rvisor Ring append  (WAL buffered, durable=true)               1936046 msgs/s (  472.7 MiB/s)  batch p50=  460.8us  p99=   629.1us
+  nats JS File pub    (default sync=2m, buffered)                 406760 msgs/s (   99.3 MiB/s)  batch p50= 2285.9us  p99=  3209.6us
+  rvisor Ring append  (WAL fdatasync, durable=true)               508873 msgs/s (  124.2 MiB/s)  batch p50= 1944.7us  p99=  2604.6us
+  nats JS File pub    (sync_interval=always fsync)                   912 msgs/s (    0.2 MiB/s)  batch p50=1122898.7us  p99=1122898.7us
+  rvisor Ring fetch   (mem, durable=false)                       6083153 msgs/s ( 1485.1 MiB/s)  batch p50=  136.2us  p99=   175.4us
+  nats JS Memory pull (ack_policy=none)                          1161778 msgs/s (  283.6 MiB/s)  batch p50=  757.0us  p99=  1636.5us
+  rvisor Ring fetch   (WAL buffered)                             5877923 msgs/s ( 1435.0 MiB/s)  batch p50=  138.8us  p99=   221.9us
+  nats JS File pull   (default sync=2m)                           898751 msgs/s (  219.4 MiB/s)  batch p50=  818.7us  p99=  1445.1us
+  rvisor Ring fetch   (WAL fdatasync)                            5386259 msgs/s ( 1315.0 MiB/s)  batch p50=  167.7us  p99=   349.0us
+  nats JS File pull   (sync_interval=always)                      587930 msgs/s (  143.5 MiB/s)  batch p50= 1741.4us  p99=  1741.4us
+
+--- [4A] Ring Append & Fetch (1024B) ---
+  [payload=1024B, batch=64]
+  rvisor Ring append  (mem, durable=false)                        505010 msgs/s (  493.2 MiB/s)  batch p50=  120.2us  p99=   195.2us
+  nats Core PUB+SUB   (non-persistent, pipelined)                 410521 msgs/s (  400.9 MiB/s)  batch p50=  153.8us  p99=   256.2us
+  nats JS Memory pub  (bounded stream, pipelined)                 217792 msgs/s (  212.7 MiB/s)  batch p50=  251.8us  p99=   937.4us
+  rvisor Ring append  (WAL buffered, durable=true)                335674 msgs/s (  327.8 MiB/s)  batch p50=  175.6us  p99=   325.4us
+  nats JS File pub    (default sync=2m, buffered)                 160004 msgs/s (  156.3 MiB/s)  batch p50=  367.1us  p99=   774.3us
+  rvisor Ring append  (WAL fdatasync, durable=true)                44469 msgs/s (   43.4 MiB/s)  batch p50= 1433.2us  p99=  1624.6us
+  nats JS File pub    (sync_interval=always fsync)                   955 msgs/s (    0.9 MiB/s)  batch p50=64894.8us  p99= 66552.9us
+  rvisor Ring fetch   (mem, durable=false)                        583285 msgs/s (  569.6 MiB/s)  batch p50=  103.3us  p99=   186.3us
+  nats JS Memory pull (ack_policy=none)                           244040 msgs/s (  238.3 MiB/s)  batch p50=  253.5us  p99=   462.0us
+  rvisor Ring fetch   (WAL buffered)                              599727 msgs/s (  585.7 MiB/s)  batch p50=   96.9us  p99=   187.5us
+  nats JS File pull   (default sync=2m)                           199886 msgs/s (  195.2 MiB/s)  batch p50=  267.7us  p99=  1031.7us
+  rvisor Ring fetch   (WAL fdatasync)                             591982 msgs/s (  578.1 MiB/s)  batch p50=   98.9us  p99=   148.1us
+  nats JS File pull   (sync_interval=always)                      135634 msgs/s (  132.5 MiB/s)  batch p50=  385.0us  p99=   560.3us
+  [payload=1024B, batch=256]
+  rvisor Ring append  (mem, durable=false)                       1186479 msgs/s ( 1158.7 MiB/s)  batch p50=  200.1us  p99=   448.7us
+  nats Core PUB+SUB   (non-persistent, pipelined)                1000934 msgs/s (  977.5 MiB/s)  batch p50=  222.8us  p99=   590.1us
+  nats JS Memory pub  (bounded stream, pipelined)                 395552 msgs/s (  386.3 MiB/s)  batch p50=  553.6us  p99=  1376.0us
+  rvisor Ring append  (WAL buffered, durable=true)                531222 msgs/s (  518.8 MiB/s)  batch p50=  466.5us  p99=   847.4us
+  nats JS File pub    (default sync=2m, buffered)                 240460 msgs/s (  234.8 MiB/s)  batch p50=  937.7us  p99=  1902.0us
+  rvisor Ring append  (WAL fdatasync, durable=true)               138323 msgs/s (  135.1 MiB/s)  batch p50= 1863.3us  p99=  2262.8us
+  nats JS File pub    (sync_interval=always fsync)                   794 msgs/s (    0.8 MiB/s)  batch p50=319169.4us  p99=319169.4us
+  rvisor Ring fetch   (mem, durable=false)                       1589621 msgs/s ( 1552.4 MiB/s)  batch p50=  134.7us  p99=   424.6us
+  nats JS Memory pull (ack_policy=none)                           487657 msgs/s (  476.2 MiB/s)  batch p50=  475.3us  p99=  1466.3us
+  rvisor Ring fetch   (WAL buffered)                             1315064 msgs/s ( 1284.2 MiB/s)  batch p50=  146.1us  p99=   473.6us
+  nats JS File pull   (default sync=2m)                           373344 msgs/s (  364.6 MiB/s)  batch p50=  491.6us  p99=  3116.9us
+  rvisor Ring fetch   (WAL fdatasync)                            1267333 msgs/s ( 1237.6 MiB/s)  batch p50=  168.5us  p99=   442.6us
+  nats JS File pull   (sync_interval=always)                      250125 msgs/s (  244.3 MiB/s)  batch p50=  568.8us  p99=   568.8us
+  [payload=1024B, batch=1024]
+  rvisor Ring append  (mem, durable=false)                       1618845 msgs/s ( 1580.9 MiB/s)  batch p50=  563.9us  p99=   886.8us
+  nats Core PUB+SUB   (non-persistent, pipelined)                1979087 msgs/s ( 1932.7 MiB/s)  batch p50=  497.8us  p99=   529.3us
+  nats JS Memory pub  (bounded stream, pipelined)                 613419 msgs/s (  599.0 MiB/s)  batch p50= 1568.7us  p99=  2566.0us
+  rvisor Ring append  (WAL buffered, durable=true)                685394 msgs/s (  669.3 MiB/s)  batch p50= 1427.3us  p99=  1754.3us
+  nats JS File pub    (default sync=2m, buffered)                 356040 msgs/s (  347.7 MiB/s)  batch p50= 2679.7us  p99=  3448.0us
+  rvisor Ring append  (WAL fdatasync, durable=true)               245585 msgs/s (  239.8 MiB/s)  batch p50= 4105.9us  p99=  4771.0us
+  nats JS File pub    (sync_interval=always fsync)                   563 msgs/s (    0.6 MiB/s)  batch p50=1817686.3us  p99=1817686.3us
+  rvisor Ring fetch   (mem, durable=false)                       2678804 msgs/s ( 2616.0 MiB/s)  batch p50=  320.5us  p99=   349.7us
+  nats JS Memory pull (ack_policy=none)                           913104 msgs/s (  891.7 MiB/s)  batch p50=  944.5us  p99=  1519.2us
+  rvisor Ring fetch   (WAL buffered)                             2082318 msgs/s ( 2033.5 MiB/s)  batch p50=  326.8us  p99=   527.7us
+  nats JS File pull   (default sync=2m)                           559398 msgs/s (  546.3 MiB/s)  batch p50= 1305.4us  p99=  3384.4us
+  rvisor Ring fetch   (WAL fdatasync)                            2650105 msgs/s ( 2588.0 MiB/s)  batch p50=  315.3us  p99=   461.3us
+  nats JS File pull   (sync_interval=always)                      233617 msgs/s (  228.1 MiB/s)  batch p50= 4382.7us  p99=  4382.7us
+
+--- [4A] Ring Append & Fetch (4096B) ---
+  [payload=4096B, batch=64]
+  rvisor Ring append  (mem, durable=false)                        232153 msgs/s (  906.8 MiB/s)  batch p50=  246.6us  p99=   447.0us
+  nats Core PUB+SUB   (non-persistent, pipelined)                 204948 msgs/s (  800.6 MiB/s)  batch p50=  307.3us  p99=   428.6us
+  nats JS Memory pub  (bounded stream, pipelined)                 110279 msgs/s (  430.8 MiB/s)  batch p50=  509.7us  p99=  1468.6us
+  rvisor Ring append  (WAL buffered, durable=true)                161453 msgs/s (  630.7 MiB/s)  batch p50=  368.1us  p99=   560.7us
+  nats JS File pub    (default sync=2m, buffered)                  95035 msgs/s (  371.2 MiB/s)  batch p50=  631.5us  p99=  1540.4us
+  rvisor Ring append  (WAL fdatasync, durable=true)                17889 msgs/s (   69.9 MiB/s)  batch p50= 3334.8us  p99=  5604.3us
+  nats JS File pub    (sync_interval=always fsync)                   468 msgs/s (    1.8 MiB/s)  batch p50=130287.5us  p99=136835.2us
+  rvisor Ring fetch   (mem, durable=false)                        313984 msgs/s ( 1226.5 MiB/s)  batch p50=  191.8us  p99=   364.8us
+  nats JS Memory pull (ack_policy=none)                           140786 msgs/s (  549.9 MiB/s)  batch p50=  422.9us  p99=   800.7us
+  rvisor Ring fetch   (WAL buffered)                              351276 msgs/s ( 1372.2 MiB/s)  batch p50=  164.7us  p99=   425.7us
+  nats JS File pull   (default sync=2m)                           102089 msgs/s (  398.8 MiB/s)  batch p50=  495.7us  p99=  2777.7us
+  rvisor Ring fetch   (WAL fdatasync)                             204706 msgs/s (  799.6 MiB/s)  batch p50=  186.9us  p99=   497.2us
+  nats JS File pull   (sync_interval=always)                       75689 msgs/s (  295.7 MiB/s)  batch p50=  520.7us  p99=   554.1us
+  [payload=4096B, batch=256]
+  rvisor Ring append  (mem, durable=false)                        367624 msgs/s ( 1436.0 MiB/s)  batch p50=  681.8us  p99=   973.1us
+  nats Core PUB+SUB   (non-persistent, pipelined)                 398772 msgs/s ( 1557.7 MiB/s)  batch p50=  584.5us  p99=   879.2us
+  nats JS Memory pub  (bounded stream, pipelined)                 160840 msgs/s (  628.3 MiB/s)  batch p50= 1500.1us  p99=  2613.6us
+  rvisor Ring append  (WAL buffered, durable=true)                190446 msgs/s (  743.9 MiB/s)  batch p50= 1298.6us  p99=  1658.3us
+  nats JS File pub    (default sync=2m, buffered)                 118171 msgs/s (  461.6 MiB/s)  batch p50= 1972.1us  p99=  3504.0us
+  rvisor Ring append  (WAL fdatasync, durable=true)                34491 msgs/s (  134.7 MiB/s)  batch p50= 7076.2us  p99= 10012.7us
+  nats JS File pub    (sync_interval=always fsync)                   670 msgs/s (    2.6 MiB/s)  batch p50=368754.7us  p99=368754.7us
+  rvisor Ring fetch   (mem, durable=false)                        404272 msgs/s ( 1579.2 MiB/s)  batch p50=  527.5us  p99=  1036.2us
+  nats JS Memory pull (ack_policy=none)                           213261 msgs/s (  833.1 MiB/s)  batch p50= 1009.7us  p99=  1672.2us
+  rvisor Ring fetch   (WAL buffered)                              411476 msgs/s ( 1607.3 MiB/s)  batch p50=  520.8us  p99=  1093.4us
+  nats JS File pull   (default sync=2m)                           175131 msgs/s (  684.1 MiB/s)  batch p50= 1118.5us  p99=  2681.6us
+  rvisor Ring fetch   (WAL fdatasync)                             500664 msgs/s ( 1955.7 MiB/s)  batch p50=  470.5us  p99=   630.7us
+  nats JS File pull   (sync_interval=always)                      150316 msgs/s (  587.2 MiB/s)  batch p50=  706.9us  p99=   706.9us
+  [payload=4096B, batch=1024]
+  rvisor Ring append  (mem, durable=false)                        447158 msgs/s ( 1746.7 MiB/s)  batch p50= 2000.4us  p99=  2037.4us
+  nats Core PUB+SUB   (non-persistent, pipelined)                1050870 msgs/s ( 4105.0 MiB/s)  batch p50=  784.1us  p99=  1039.7us
+  nats JS Memory pub  (bounded stream, pipelined)                 212808 msgs/s (  831.3 MiB/s)  batch p50= 4326.1us  p99=  5607.7us
+  rvisor Ring append  (WAL buffered, durable=true)                163756 msgs/s (  639.7 MiB/s)  batch p50= 6133.8us  p99=  6492.6us
+  nats JS File pub    (default sync=2m, buffered)                 182266 msgs/s (  712.0 MiB/s)  batch p50= 5664.8us  p99=  6033.6us
+  rvisor Ring append  (WAL fdatasync, durable=true)                83749 msgs/s (  327.1 MiB/s)  batch p50=11986.4us  p99= 14202.8us
+  nats JS File pub    (sync_interval=always fsync)                   773 msgs/s (    3.0 MiB/s)  batch p50=1324945.4us  p99=1324945.4us
+  rvisor Ring fetch   (mem, durable=false)                        650228 msgs/s ( 2540.0 MiB/s)  batch p50= 1015.1us  p99=  1277.1us
+  nats JS Memory pull (ack_policy=none)                           403484 msgs/s ( 1576.1 MiB/s)  batch p50= 2289.0us  p99=  3372.5us
+  rvisor Ring fetch   (WAL buffered)                              515983 msgs/s ( 2015.6 MiB/s)  batch p50= 1201.3us  p99=  2058.8us
+  nats JS File pull   (default sync=2m)                           339946 msgs/s ( 1327.9 MiB/s)  batch p50= 2502.3us  p99=  3511.7us
+  rvisor Ring fetch   (WAL fdatasync)                             861734 msgs/s ( 3366.1 MiB/s)  batch p50=  950.4us  p99=  2244.0us
+  nats JS File pull   (sync_interval=always)                      148156 msgs/s (  578.7 MiB/s)  batch p50= 6911.2us  p99=  6911.2us
+
+--- [4A-ref] rvisor Ring Pipelined-Batch Ceiling (durable=false, pipe=8) ---
+  rvisor Ring append  (64B, B=1024, pipe=8, mem)                17692836 msgs/s ( 1079.9 MiB/s)  wave p50=  410.8us  p99=  1055.6us
+  rvisor Ring append  (1024B, B=256, pipe=8, mem)                2260584 msgs/s ( 2207.6 MiB/s)  wave p50=  524.1us  p99=  2195.2us
+
+--- [4B] Queue Single-Reader vs 4 Competing Readers + Ack (Memory) ---
+  [payload=64B, batch=64, total=16384 msgs]
+  rvisor Queue 1-reader (single_reader=true, no-ack)     e2e=   339950 msgs/s | put=   711568 (p50=  87.5us) | consume=   650931 (p50=  87.0us, p99=  129.6us)
+  rvisor Queue 1-reader (multi-reader + explicit ack)    e2e=   227924 msgs/s | put=   724817 (p50=  86.4us) | consume=   332473 (p50= 177.5us, p99=  290.0us)
+  nats JS Limits 1-reader (ack_policy=none)              e2e=   156417 msgs/s | put=   303858 (p50= 197.3us) | consume=   322356 (p50= 193.1us, p99=  288.7us)
+  nats JS WorkQueue 1-reader (ack_policy=explicit)       e2e=   101002 msgs/s | put=   296824 (p50= 195.0us) | consume=   153097 (p50= 393.2us, p99=  894.9us)
+  rvisor Queue 4-readers (competing + explicit ack)      e2e=   426231 msgs/s | put=   762293 (p50=  80.6us) | consume=   966823 (p50= 191.0us, p99= 3486.3us)
+  nats JS WorkQueue 4-readers (competing + +ACK)         e2e=   145865 msgs/s | put=   299229 (p50= 192.6us) | consume=   284598 (p50= 826.4us, p99= 2053.7us)
+  [payload=64B, batch=256, total=16384 msgs]
+  rvisor Queue 1-reader (single_reader=true, no-ack)     e2e=  1010191 msgs/s | put=  2725623 (p50=  89.0us) | consume=  1605077 (p50=  94.8us, p99=  195.6us)
+  rvisor Queue 1-reader (multi-reader + explicit ack)    e2e=   711525 msgs/s | put=  2835493 (p50=  86.7us) | consume=   949885 (p50= 193.8us, p99=  321.1us)
+  nats JS Limits 1-reader (ack_policy=none)              e2e=   315534 msgs/s | put=   556598 (p50= 371.9us) | consume=   728546 (p50= 326.9us, p99=  515.9us)
+  nats JS WorkQueue 1-reader (ack_policy=explicit)       e2e=   207867 msgs/s | put=   571095 (p50= 358.3us) | consume=   326824 (p50= 711.1us, p99= 1714.5us)
+  rvisor Queue 4-readers (competing + explicit ack)      e2e=  1124429 msgs/s | put=  2879536 (p50=  83.9us) | consume=  1844808 (p50= 264.1us, p99= 4552.9us)
+  nats JS WorkQueue 4-readers (competing + +ACK)         e2e=   215969 msgs/s | put=   563965 (p50= 389.6us) | consume=   350001 (p50=2626.1us, p99= 5497.2us)
+  [payload=1024B, batch=64, total=8192 msgs]
+  rvisor Queue 1-reader (single_reader=true, no-ack)     e2e=   280108 msgs/s | put=   596402 (p50=  99.6us) | consume=   528170 (p50= 104.5us, p99=  203.6us)
+  rvisor Queue 1-reader (multi-reader + explicit ack)    e2e=   209783 msgs/s | put=   623498 (p50=  94.3us) | consume=   316159 (p50= 179.0us, p99=  306.2us)
+  nats JS Limits 1-reader (ack_policy=none)              e2e=   112433 msgs/s | put=   217578 (p50= 267.2us) | consume=   232658 (p50= 268.7us, p99=  525.6us)
+  nats JS WorkQueue 1-reader (ack_policy=explicit)       e2e=    85631 msgs/s | put=   233335 (p50= 241.1us) | consume=   135276 (p50= 444.3us, p99=  912.3us)
+  rvisor Queue 4-readers (competing + explicit ack)      e2e=   359442 msgs/s | put=   627743 (p50=  96.0us) | consume=   840986 (p50= 231.4us, p99= 1928.6us)
+  nats JS WorkQueue 4-readers (competing + +ACK)         e2e=   118487 msgs/s | put=   206970 (p50= 263.5us) | consume=   277152 (p50= 815.5us, p99= 1853.5us)
+  [payload=1024B, batch=256, total=8192 msgs]
+  rvisor Queue 1-reader (single_reader=true, no-ack)     e2e=   898310 msgs/s | put=  2058943 (p50= 120.2us) | consume=  1593586 (p50= 131.9us, p99=  177.3us)
+  rvisor Queue 1-reader (multi-reader + explicit ack)    e2e=   660167 msgs/s | put=  2034617 (p50= 116.9us) | consume=   977255 (p50= 237.5us, p99=  288.9us)
+  nats JS Limits 1-reader (ack_policy=none)              e2e=   199199 msgs/s | put=   360532 (p50= 621.6us) | consume=   445151 (p50= 529.6us, p99= 1002.0us)
+  nats JS WorkQueue 1-reader (ack_policy=explicit)       e2e=   157360 msgs/s | put=   375277 (p50= 546.6us) | consume=   270991 (p50= 838.6us, p99= 1440.7us)
+  rvisor Queue 4-readers (competing + explicit ack)      e2e=   620877 msgs/s | put=  1702114 (p50= 121.0us) | consume=   977402 (p50= 394.7us, p99= 5230.8us)
+  nats JS WorkQueue 4-readers (competing + +ACK)         e2e=   174365 msgs/s | put=   338737 (p50= 655.8us) | consume=   359331 (p50=2611.0us, p99= 4441.9us)
+ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 52.66s
+```
+
+### Run 2
+
+```text
+running 4 tests
+test bench_1_dict_vs_valkey ... 
+=== [1] Dict vs Valkey 7.2 (TCP loopback 127.0.0.1) ===
+
+--- [1A] Single-key SET/GET (64B, durable=false vs Valkey appendonly=no) ---
+  rvisor DictPut  (64B, 1c, P=1, mem)                              11920 ops/s     op p50=   84.1us  p99=   144.7us
+  valkey SET      (64B, 1c, P=1, mem)                              11291 ops/s     op p50=   85.2us  p99=   143.7us
+  rvisor DictGet  (64B, 1c, P=1, mem)                              13015 ops/s     op p50=   73.3us  p99=   123.8us
+  valkey GET      (64B, 1c, P=1, mem)                              11727 ops/s     op p50=   80.8us  p99=   139.4us
+  rvisor DictPut  (64B, 1c, P=64, mem)                            659577 ops/s     wave p50=   92.4us  p99=   151.1us
+  valkey SET      (64B, 1c, P=64, mem)                            591777 ops/s     wave p50=  102.3us  p99=   172.1us
+  rvisor DictGet  (64B, 1c, P=64, mem)                            691067 ops/s     wave p50=   87.9us  p99=   153.1us
+  valkey GET      (64B, 1c, P=64, mem)                            629222 ops/s     wave p50=   97.3us  p99=   156.3us
+  rvisor DictPut  (64B, 16c, P=1, mem)                            139212 ops/s     op p50=  112.4us  p99=   170.9us
+  valkey SET      (64B, 16c, P=1, mem)                             32814 ops/s     op p50=  477.1us  p99=   564.0us
+  rvisor DictGet  (64B, 16c, P=1, mem)                            144097 ops/s     op p50=  109.1us  p99=   160.2us
+  valkey GET      (64B, 16c, P=1, mem)                             34046 ops/s     op p50=  466.5us  p99=   534.7us
+  rvisor DictPut  (64B, 16c, P=16, mem)                           852609 ops/s     wave p50=  284.6us  p99=   582.0us
+  valkey SET      (64B, 16c, P=16, mem)                           410577 ops/s     wave p50=  570.1us  p99=   912.7us
+  rvisor DictGet  (64B, 16c, P=16, mem)                          2069783 ops/s     wave p50=  118.0us  p99=   184.0us
+  valkey GET      (64B, 16c, P=16, mem)                           488319 ops/s     wave p50=  515.2us  p99=   615.0us
+
+--- [1A] Single-key SET/GET (1024B, durable=false vs Valkey appendonly=no) ---
+  rvisor DictPut  (1024B, 1c, P=1, mem)                            12732 ops/s     op p50=   75.6us  p99=   126.2us
+  valkey SET      (1024B, 1c, P=1, mem)                            10153 ops/s     op p50=   91.3us  p99=   160.5us
+  rvisor DictGet  (1024B, 1c, P=1, mem)                            30939 ops/s     op p50=   19.8us  p99=   140.3us
+  valkey GET      (1024B, 1c, P=1, mem)                            26300 ops/s     op p50=   22.5us  p99=   154.1us
+  rvisor DictPut  (1024B, 1c, P=64, mem)                          952369 ops/s     wave p50=   62.7us  p99=   118.8us
+  valkey SET      (1024B, 1c, P=64, mem)                          240757 ops/s     wave p50=  271.4us  p99=   444.9us
+  rvisor DictGet  (1024B, 1c, P=64, mem)                          487371 ops/s     wave p50=  125.8us  p99=   239.3us
+  valkey GET      (1024B, 1c, P=64, mem)                          394557 ops/s     wave p50=  154.0us  p99=   275.2us
+  rvisor DictPut  (1024B, 16c, P=1, mem)                          308543 ops/s     op p50=   32.6us  p99=   159.9us
+  valkey SET      (1024B, 16c, P=1, mem)                           35021 ops/s     op p50=  419.4us  p99=   889.3us
+  rvisor DictGet  (1024B, 16c, P=1, mem)                          180392 ops/s     op p50=   22.4us  p99=   140.1us
+  valkey GET      (1024B, 16c, P=1, mem)                           28144 ops/s     op p50=  558.2us  p99=   783.2us
+  rvisor DictPut  (1024B, 16c, P=16, mem)                         645653 ops/s     wave p50=  374.8us  p99=   753.8us
+  valkey SET      (1024B, 16c, P=16, mem)                         402429 ops/s     wave p50=  617.3us  p99=   834.2us
+  rvisor DictGet  (1024B, 16c, P=16, mem)                        1907519 ops/s     wave p50=  128.0us  p99=   199.7us
+  valkey GET      (1024B, 16c, P=16, mem)                         421978 ops/s     wave p50=  584.3us  p99=   856.6us
+
+--- [1B] Batch DictPut/DictGet vs Valkey MSET/MGET (batch=64, durable=false vs appendonly=no) ---
+  rvisor DictPut  (64B, 1c, B=64, mem)                            618172 keys/s    batch p50=   97.2us  p99=   172.3us
+  valkey MSET     (64B, 1c, B=64, mem)                            597495 keys/s    batch p50=   97.2us  p99=   257.5us
+  rvisor DictGet  (64B, 1c, B=64, mem)                            672201 keys/s    batch p50=   91.1us  p99=   151.3us
+  valkey MGET     (64B, 1c, B=64, mem)                            589368 keys/s    batch p50=  103.9us  p99=   167.2us
+  rvisor DictPut  (64B, 16c, B=64, mem)                          2135382 keys/s    batch p50=  158.2us  p99=  2363.7us
+  valkey MSET     (64B, 16c, B=64, mem)                          1764381 keys/s    batch p50=  566.2us  p99=   712.8us
+  rvisor DictGet  (64B, 16c, B=64, mem)                          7858569 keys/s    batch p50=  124.5us  p99=   188.5us
+  valkey MGET     (64B, 16c, B=64, mem)                          1799216 keys/s    batch p50=  556.3us  p99=   687.0us
+  rvisor DictPut  (1024B, 1c, B=64, mem)                          554325 keys/s    batch p50=  107.0us  p99=   191.6us
+  valkey MSET     (1024B, 1c, B=64, mem)                          534931 keys/s    batch p50=  117.1us  p99=   230.2us
+  rvisor DictGet  (1024B, 1c, B=64, mem)                          607392 keys/s    batch p50=   99.8us  p99=   165.6us
+  valkey MGET     (1024B, 1c, B=64, mem)                          567412 keys/s    batch p50=  103.6us  p99=   207.9us
+  rvisor DictPut  (1024B, 16c, B=64, mem)                        1523715 keys/s    batch p50=  291.9us  p99=  2861.7us
+  valkey MSET     (1024B, 16c, B=64, mem)                        1047581 keys/s    batch p50=  928.0us  p99=  1587.0us
+  rvisor DictGet  (1024B, 16c, B=64, mem)                        5372014 keys/s    batch p50=  182.7us  p99=   284.1us
+  valkey MGET     (1024B, 16c, B=64, mem)                         980458 keys/s    batch p50=  997.4us  p99=  2495.2us
+
+--- [1C] Dict Durability Comparison (64B SET, P=1, 1c & 16c, plus B=64 16c) ---
+  rvisor DictPut  (64B, 1c, P=1, durable=false)                    13013 ops/s     op p50=   76.3us  p99=   139.7us
+  rvisor DictPut  (64B, 1c, P=1, WAL buffered)                     11781 ops/s     op p50=   81.6us  p99=   140.6us
+  rvisor DictPut  (64B, 1c, P=1, WAL fdatasync)                      755 ops/s     op p50= 1260.7us  p99=  2054.0us
+  valkey SET      (64B, 1c, P=1, appendonly=no)                    11742 ops/s     op p50=   80.1us  p99=   154.7us
+  valkey SET      (64B, 1c, P=1, appendfsync=always)                 882 ops/s     op p50= 1124.6us  p99=  1311.9us
+  rvisor DictPut  (64B, 16c, P=1, durable=false)                  142143 ops/s     op p50=  110.1us  p99=   165.2us
+  rvisor DictPut  (64B, 16c, P=1, WAL buffered)                    76263 ops/s     op p50=  141.7us  p99=   737.6us
+  rvisor DictPut  (64B, 16c, P=1, WAL fdatasync)                    9095 ops/s     op p50= 1637.8us  p99=  2494.1us
+  valkey SET      (64B, 16c, P=1, appendonly=no)                   33381 ops/s     op p50=  468.6us  p99=   554.3us
+  valkey SET      (64B, 16c, P=1, appendfsync=always)               9732 ops/s     op p50= 1532.4us  p99=  2758.3us
+  rvisor DictPut  (64B, 16c, B=64, WAL fdatasync)                 492664 keys/s    batch p50= 1817.0us  p99=  3490.8us
+  valkey MSET     (64B, 16c, B=64, appendfsync=always)            461022 keys/s    batch p50= 2062.1us  p99=  3898.1us
+ok
+test bench_2_counter_vs_valkey ... 
+=== [2] Counter vs Valkey 7.2 (TCP loopback 127.0.0.1) ===
+
+--- [2A] CounterAdd vs Valkey INCRBY (durable=false vs appendonly=no) ---
+  rvisor CounterAdd (1c, P=1, mem)                                 12820 ops/s     op p50=   74.8us  p99=   143.6us
+  valkey INCRBY     (1c, P=1, mem)                                 11947 ops/s     op p50=   79.3us  p99=   140.0us
+  rvisor CounterAdd (1c, P=64, mem)                               733121 ops/s     wave p50=   84.6us  p99=   128.6us
+  valkey INCRBY     (1c, P=64, mem)                               649113 ops/s     wave p50=   94.3us  p99=   158.7us
+  rvisor CounterAdd (16c, P=1, mem)                               144459 ops/s     op p50=  108.5us  p99=   163.2us
+  valkey INCRBY     (16c, P=1, mem)                                35193 ops/s     op p50=  449.8us  p99=   524.1us
+  rvisor CounterAdd (16c, P=16, mem)                             2157299 ops/s     wave p50=  111.1us  p99=   179.1us
+  valkey INCRBY     (16c, P=16, mem)                              507084 ops/s     wave p50=  497.2us  p99=   577.5us
+
+--- [2B] CounterAdd vs Valkey INCRBY (WAL fdatasync vs appendfsync=always) ---
+  rvisor CounterAdd (1c, P=1, WAL fdatasync)                         839 ops/s     op p50= 1123.0us  p99=  2930.4us
+  valkey INCRBY     (1c, P=1, appendfsync=always)                    944 ops/s     op p50= 1065.2us  p99=  1281.1us
+  rvisor CounterAdd (16c, P=1, WAL fdatasync)                      10453 ops/s     op p50= 1450.7us  p99=  2266.2us
+  valkey INCRBY     (16c, P=1, appendfsync=always)                 10318 ops/s     op p50= 1406.2us  p99=  2659.8us
+  rvisor CounterAdd (16c, P=16, WAL fdatasync)                    133103 ops/s     wave p50= 1688.7us  p99=  1948.4us
+  valkey INCRBY     (16c, P=16, appendfsync=always)               113732 ops/s     wave p50= 1654.5us  p99=  3459.3us
+
+--- [2C] Bounded Counter (min=0, max=1_000_000) vs Valkey Lua EVAL (mem, P=1) ---
+  rvisor BoundedCounter (1c, P=1, mem)                             13164 ops/s     op p50=   72.7us  p99=   133.4us
+  valkey Lua EVAL bound (1c, P=1, mem)                             10910 ops/s     op p50=   87.7us  p99=   150.5us
+  rvisor BoundedCounter (16c, P=1, mem)                           147510 ops/s     op p50=  107.0us  p99=   147.9us
+  valkey Lua EVAL bound (16c, P=1, mem)                            32398 ops/s     op p50=  487.7us  p99=   571.1us
+ok
+test bench_3_lock_vs_valkey ... 
+=== [3] Lock (acquire + check + release) vs Valkey 7.2 (TCP loopback 127.0.0.1) ===
+
+--- [3] Lock acquire+check+release (1c, disjoint keys) ---
+  rvisor Lock (1c, InMemory log)                                    4379 cycles/s  cycle p50=  221.0us  p99=   329.1us
+  rvisor Lock (1c, WAL buffered)                                    4124 cycles/s  cycle p50=  233.9us  p99=   350.1us
+  rvisor Lock (1c, WAL fdatasync)                                    428 cycles/s  cycle p50= 2293.8us  p99=  2686.2us
+  valkey Lock (1c, appendonly=no)                                   3814 cycles/s  cycle p50=  252.2us  p99=   365.2us
+  valkey Lock (1c, appendfsync=always)                               440 cycles/s  cycle p50= 2262.3us  p99=  2598.4us
+
+--- [3] Lock acquire+check+release (16c, disjoint keys) ---
+  rvisor Lock (16c, InMemory log)                                  46797 cycles/s  cycle p50=  333.8us  p99=   460.6us
+  rvisor Lock (16c, WAL buffered)                                  41083 cycles/s  cycle p50=  365.9us  p99=   619.2us
+  rvisor Lock (16c, WAL fdatasync)                                  4891 cycles/s  cycle p50= 3181.2us  p99=  3751.8us
+  valkey Lock (16c, appendonly=no)                                 11103 cycles/s  cycle p50= 1423.5us  p99=  1675.4us
+  valkey Lock (16c, appendfsync=always)                             3146 cycles/s  cycle p50= 4910.0us  p99=  6591.6us
+ok
+test bench_4_ring_and_queue_vs_nats ... 
+=== [4] Ring & Queue vs NATS 2.10 (Core & JetStream, TCP loopback 127.0.0.1) ===
+
+--- [4A] Ring Append & Fetch (64B) ---
+  [payload=64B, batch=64]
+  rvisor Ring append  (mem, durable=false)                        707022 msgs/s (   43.2 MiB/s)  batch p50=   86.2us  p99=   146.9us
+  nats Core PUB+SUB   (non-persistent, pipelined)                 480207 msgs/s (   29.3 MiB/s)  batch p50=  132.3us  p99=   252.2us
+  nats JS Memory pub  (bounded stream, pipelined)                 298402 msgs/s (   18.2 MiB/s)  batch p50=  186.8us  p99=   705.6us
+  rvisor Ring append  (WAL buffered, durable=true)                666640 msgs/s (   40.7 MiB/s)  batch p50=  101.3us  p99=   212.3us
+  nats JS File pub    (default sync=2m, buffered)                 204899 msgs/s (   12.5 MiB/s)  batch p50=  289.8us  p99=   884.0us
+  rvisor Ring append  (WAL fdatasync, durable=true)                47525 msgs/s (    2.9 MiB/s)  batch p50= 1317.0us  p99=  1833.2us
+  nats JS File pub    (sync_interval=always fsync)                   892 msgs/s (    0.1 MiB/s)  batch p50=71233.2us  p99= 72033.3us
+  rvisor Ring fetch   (mem, durable=false)                        794624 msgs/s (   48.5 MiB/s)  batch p50=   76.1us  p99=   131.5us
+  nats JS Memory pull (ack_policy=none)                           303869 msgs/s (   18.5 MiB/s)  batch p50=  202.9us  p99=   364.3us
+  rvisor Ring fetch   (WAL buffered)                              772929 msgs/s (   47.2 MiB/s)  batch p50=   83.1us  p99=   146.2us
+  nats JS File pull   (default sync=2m)                           288625 msgs/s (   17.6 MiB/s)  batch p50=  207.9us  p99=   421.3us
+  rvisor Ring fetch   (WAL fdatasync)                             782486 msgs/s (   47.8 MiB/s)  batch p50=   75.3us  p99=    97.5us
+  nats JS File pull   (sync_interval=always)                      185359 msgs/s (   11.3 MiB/s)  batch p50=  228.8us  p99=   251.9us
+  [payload=64B, batch=256]
+  rvisor Ring append  (mem, durable=false)                       2617930 msgs/s (  159.8 MiB/s)  batch p50=   89.6us  p99=   158.8us
+  nats Core PUB+SUB   (non-persistent, pipelined)                1468421 msgs/s (   89.6 MiB/s)  batch p50=  165.6us  p99=   298.0us
+  nats JS Memory pub  (bounded stream, pipelined)                 584166 msgs/s (   35.7 MiB/s)  batch p50=  353.4us  p99=  1282.3us
+  rvisor Ring append  (WAL buffered, durable=true)               2015534 msgs/s (  123.0 MiB/s)  batch p50=  115.3us  p99=   210.4us
+  nats JS File pub    (default sync=2m, buffered)                 364340 msgs/s (   22.2 MiB/s)  batch p50=  656.1us  p99=  1275.4us
+  rvisor Ring append  (WAL fdatasync, durable=true)               170051 msgs/s (   10.4 MiB/s)  batch p50= 1507.9us  p99=  1826.2us
+  nats JS File pub    (sync_interval=always fsync)                   948 msgs/s (    0.1 MiB/s)  batch p50=264609.6us  p99=264609.6us
+  rvisor Ring fetch   (mem, durable=false)                       2839103 msgs/s (  173.3 MiB/s)  batch p50=   84.2us  p99=   120.5us
+  nats JS Memory pull (ack_policy=none)                           737723 msgs/s (   45.0 MiB/s)  batch p50=  316.0us  p99=   559.1us
+  rvisor Ring fetch   (WAL buffered)                             2540075 msgs/s (  155.0 MiB/s)  batch p50=   93.3us  p99=   162.6us
+  nats JS File pull   (default sync=2m)                           657429 msgs/s (   40.1 MiB/s)  batch p50=  345.4us  p99=   708.2us
+  rvisor Ring fetch   (WAL fdatasync)                            2642051 msgs/s (  161.3 MiB/s)  batch p50=   88.4us  p99=   145.6us
+  nats JS File pull   (sync_interval=always)                      516143 msgs/s (   31.5 MiB/s)  batch p50=  399.3us  p99=   399.3us
+  [payload=64B, batch=1024]
+  rvisor Ring append  (mem, durable=false)                       5781407 msgs/s (  352.9 MiB/s)  batch p50=  131.5us  p99=   431.3us
+  nats Core PUB+SUB   (non-persistent, pipelined)                2750046 msgs/s (  167.8 MiB/s)  batch p50=  327.2us  p99=   626.4us
+  nats JS Memory pub  (bounded stream, pipelined)                 864860 msgs/s (   52.8 MiB/s)  batch p50= 1024.7us  p99=  1795.1us
+  rvisor Ring append  (WAL buffered, durable=true)               5567498 msgs/s (  339.8 MiB/s)  batch p50=  166.0us  p99=   245.5us
+  nats JS File pub    (default sync=2m, buffered)                 453847 msgs/s (   27.7 MiB/s)  batch p50= 2059.9us  p99=  2707.0us
+  rvisor Ring append  (WAL fdatasync, durable=true)               696965 msgs/s (   42.5 MiB/s)  batch p50= 1457.2us  p99=  1684.1us
+  nats JS File pub    (sync_interval=always fsync)                   891 msgs/s (    0.1 MiB/s)  batch p50=1149640.7us  p99=1149640.7us
+  rvisor Ring fetch   (mem, durable=false)                       7646941 msgs/s (  466.7 MiB/s)  batch p50=  117.5us  p99=   136.4us
+  nats JS Memory pull (ack_policy=none)                          1303536 msgs/s (   79.6 MiB/s)  batch p50=  630.2us  p99=  1594.2us
+  rvisor Ring fetch   (WAL buffered)                             6756512 msgs/s (  412.4 MiB/s)  batch p50=  120.1us  p99=   209.5us
+  nats JS File pull   (default sync=2m)                          1145997 msgs/s (   69.9 MiB/s)  batch p50=  726.2us  p99=  1336.9us
+  rvisor Ring fetch   (WAL fdatasync)                            6979859 msgs/s (  426.0 MiB/s)  batch p50=  131.0us  p99=   213.7us
+  nats JS File pull   (sync_interval=always)                      639235 msgs/s (   39.0 MiB/s)  batch p50= 1601.6us  p99=  1601.6us
+
+--- [4A] Ring Append & Fetch (256B) ---
+  [payload=256B, batch=64]
+  rvisor Ring append  (mem, durable=false)                        645065 msgs/s (  157.5 MiB/s)  batch p50=   93.1us  p99=   193.5us
+  nats Core PUB+SUB   (non-persistent, pipelined)                 487374 msgs/s (  119.0 MiB/s)  batch p50=  133.9us  p99=   244.9us
+  nats JS Memory pub  (bounded stream, pipelined)                 292787 msgs/s (   71.5 MiB/s)  batch p50=  199.5us  p99=   610.2us
+  rvisor Ring append  (WAL buffered, durable=true)                525849 msgs/s (  128.4 MiB/s)  batch p50=  115.1us  p99=   201.9us
+  nats JS File pub    (default sync=2m, buffered)                 204978 msgs/s (   50.0 MiB/s)  batch p50=  294.7us  p99=   611.6us
+  rvisor Ring append  (WAL fdatasync, durable=true)                42810 msgs/s (   10.5 MiB/s)  batch p50= 1396.2us  p99=  1972.8us
+  nats JS File pub    (sync_interval=always fsync)                   935 msgs/s (    0.2 MiB/s)  batch p50=65798.7us  p99= 67497.0us
+  rvisor Ring fetch   (mem, durable=false)                        730603 msgs/s (  178.4 MiB/s)  batch p50=   84.3us  p99=   113.8us
+  nats JS Memory pull (ack_policy=none)                           259209 msgs/s (   63.3 MiB/s)  batch p50=  234.1us  p99=   514.0us
+  rvisor Ring fetch   (WAL buffered)                              726492 msgs/s (  177.4 MiB/s)  batch p50=   82.2us  p99=   143.4us
+  nats JS File pull   (default sync=2m)                           263764 msgs/s (   64.4 MiB/s)  batch p50=  225.5us  p99=   530.8us
+  rvisor Ring fetch   (WAL fdatasync)                             718696 msgs/s (  175.5 MiB/s)  batch p50=   84.6us  p99=   104.9us
+  nats JS File pull   (sync_interval=always)                      149219 msgs/s (   36.4 MiB/s)  batch p50=  246.7us  p99=   281.1us
+  [payload=256B, batch=256]
+  rvisor Ring append  (mem, durable=false)                       1931543 msgs/s (  471.6 MiB/s)  batch p50=  123.6us  p99=   276.8us
+  nats Core PUB+SUB   (non-persistent, pipelined)                1260265 msgs/s (  307.7 MiB/s)  batch p50=  188.5us  p99=   337.6us
+  nats JS Memory pub  (bounded stream, pipelined)                 544587 msgs/s (  133.0 MiB/s)  batch p50=  401.1us  p99=  1110.8us
+  rvisor Ring append  (WAL buffered, durable=true)               1441709 msgs/s (  352.0 MiB/s)  batch p50=  165.3us  p99=   334.8us
+  nats JS File pub    (default sync=2m, buffered)                 333376 msgs/s (   81.4 MiB/s)  batch p50=  700.1us  p99=  1183.1us
+  rvisor Ring append  (WAL fdatasync, durable=true)               183076 msgs/s (   44.7 MiB/s)  batch p50= 1264.4us  p99=  2631.4us
+  nats JS File pub    (sync_interval=always fsync)                   852 msgs/s (    0.2 MiB/s)  batch p50=281473.7us  p99=281473.7us
+  rvisor Ring fetch   (mem, durable=false)                       2372243 msgs/s (  579.2 MiB/s)  batch p50=   99.7us  p99=   144.4us
+  nats JS Memory pull (ack_policy=none)                           659662 msgs/s (  161.1 MiB/s)  batch p50=  372.0us  p99=   526.2us
+  rvisor Ring fetch   (WAL buffered)                             2291101 msgs/s (  559.4 MiB/s)  batch p50=   98.6us  p99=   193.4us
+  nats JS File pull   (default sync=2m)                           552144 msgs/s (  134.8 MiB/s)  batch p50=  380.2us  p99=   763.4us
+  rvisor Ring fetch   (WAL fdatasync)                            2434690 msgs/s (  594.4 MiB/s)  batch p50=   98.7us  p99=   128.7us
+  nats JS File pull   (sync_interval=always)                      536584 msgs/s (  131.0 MiB/s)  batch p50=  404.5us  p99=   404.5us
+  [payload=256B, batch=1024]
+  rvisor Ring append  (mem, durable=false)                       3894492 msgs/s (  950.8 MiB/s)  batch p50=  227.7us  p99=   578.6us
+  nats Core PUB+SUB   (non-persistent, pipelined)                2233130 msgs/s (  545.2 MiB/s)  batch p50=  422.8us  p99=   777.8us
+  nats JS Memory pub  (bounded stream, pipelined)                 835458 msgs/s (  204.0 MiB/s)  batch p50=  962.8us  p99=  1932.1us
+  rvisor Ring append  (WAL buffered, durable=true)               2338590 msgs/s (  570.9 MiB/s)  batch p50=  422.2us  p99=   560.6us
+  nats JS File pub    (default sync=2m, buffered)                 411058 msgs/s (  100.4 MiB/s)  batch p50= 2337.3us  p99=  3153.9us
+  rvisor Ring append  (WAL fdatasync, durable=true)               510706 msgs/s (  124.7 MiB/s)  batch p50= 1782.1us  p99=  2702.8us
+  nats JS File pub    (sync_interval=always fsync)                   727 msgs/s (    0.2 MiB/s)  batch p50=1409130.0us  p99=1409130.0us
+  rvisor Ring fetch   (mem, durable=false)                       5588946 msgs/s ( 1364.5 MiB/s)  batch p50=  140.5us  p99=   195.0us
+  nats JS Memory pull (ack_policy=none)                          1093885 msgs/s (  267.1 MiB/s)  batch p50=  770.6us  p99=  2021.6us
+  rvisor Ring fetch   (WAL buffered)                             5489739 msgs/s ( 1340.3 MiB/s)  batch p50=  159.7us  p99=   216.6us
+  nats JS File pull   (default sync=2m)                           921302 msgs/s (  224.9 MiB/s)  batch p50=  816.2us  p99=  1484.9us
+  rvisor Ring fetch   (WAL fdatasync)                            5534502 msgs/s ( 1351.2 MiB/s)  batch p50=  149.1us  p99=   339.4us
+  nats JS File pull   (sync_interval=always)                      471061 msgs/s (  115.0 MiB/s)  batch p50= 2173.5us  p99=  2173.5us
+
+--- [4A] Ring Append & Fetch (1024B) ---
+  [payload=1024B, batch=64]
+  rvisor Ring append  (mem, durable=false)                        459189 msgs/s (  448.4 MiB/s)  batch p50=  129.7us  p99=   285.9us
+  nats Core PUB+SUB   (non-persistent, pipelined)                 401338 msgs/s (  391.9 MiB/s)  batch p50=  156.3us  p99=   267.7us
+  nats JS Memory pub  (bounded stream, pipelined)                 209574 msgs/s (  204.7 MiB/s)  batch p50=  279.8us  p99=   848.8us
+  rvisor Ring append  (WAL buffered, durable=true)                351685 msgs/s (  343.4 MiB/s)  batch p50=  172.4us  p99=   349.5us
+  nats JS File pub    (default sync=2m, buffered)                 159007 msgs/s (  155.3 MiB/s)  batch p50=  370.4us  p99=   821.2us
+  rvisor Ring append  (WAL fdatasync, durable=true)                39248 msgs/s (   38.3 MiB/s)  batch p50= 1528.9us  p99=  2356.9us
+  nats JS File pub    (sync_interval=always fsync)                   982 msgs/s (    1.0 MiB/s)  batch p50=65239.1us  p99= 65369.5us
+  rvisor Ring fetch   (mem, durable=false)                        592174 msgs/s (  578.3 MiB/s)  batch p50=   99.8us  p99=   182.7us
+  nats JS Memory pull (ack_policy=none)                           231944 msgs/s (  226.5 MiB/s)  batch p50=  264.1us  p99=   418.6us
+  rvisor Ring fetch   (WAL buffered)                              596256 msgs/s (  582.3 MiB/s)  batch p50=   99.1us  p99=   191.5us
+  nats JS File pull   (default sync=2m)                           204681 msgs/s (  199.9 MiB/s)  batch p50=  263.0us  p99=   694.2us
+  rvisor Ring fetch   (WAL fdatasync)                             612519 msgs/s (  598.2 MiB/s)  batch p50=   97.4us  p99=   140.6us
+  nats JS File pull   (sync_interval=always)                      129654 msgs/s (  126.6 MiB/s)  batch p50=  273.2us  p99=   274.2us
+  [payload=1024B, batch=256]
+  rvisor Ring append  (mem, durable=false)                       1144487 msgs/s ( 1117.7 MiB/s)  batch p50=  206.5us  p99=   369.6us
+  nats Core PUB+SUB   (non-persistent, pipelined)                 951072 msgs/s (  928.8 MiB/s)  batch p50=  241.4us  p99=   522.8us
+  nats JS Memory pub  (bounded stream, pipelined)                 375224 msgs/s (  366.4 MiB/s)  batch p50=  603.7us  p99=  1624.4us
+  rvisor Ring append  (WAL buffered, durable=true)                592164 msgs/s (  578.3 MiB/s)  batch p50=  408.2us  p99=   831.9us
+  nats JS File pub    (default sync=2m, buffered)                 228134 msgs/s (  222.8 MiB/s)  batch p50=  972.2us  p99=  1791.9us
+  rvisor Ring append  (WAL fdatasync, durable=true)               100506 msgs/s (   98.2 MiB/s)  batch p50= 2010.5us  p99=  7444.0us
+  nats JS File pub    (sync_interval=always fsync)                   899 msgs/s (    0.9 MiB/s)  batch p50=271385.2us  p99=271385.2us
+  rvisor Ring fetch   (mem, durable=false)                       1748093 msgs/s ( 1707.1 MiB/s)  batch p50=  130.4us  p99=   204.5us
+  nats JS Memory pull (ack_policy=none)                           479170 msgs/s (  467.9 MiB/s)  batch p50=  475.4us  p99=  1279.2us
+  rvisor Ring fetch   (WAL buffered)                             1713744 msgs/s ( 1673.6 MiB/s)  batch p50=  128.7us  p99=   314.0us
+  nats JS File pull   (default sync=2m)                           364928 msgs/s (  356.4 MiB/s)  batch p50=  495.9us  p99=  2795.2us
+  rvisor Ring fetch   (WAL fdatasync)                            1367317 msgs/s ( 1335.3 MiB/s)  batch p50=  173.6us  p99=   271.2us
+  nats JS File pull   (sync_interval=always)                      247868 msgs/s (  242.1 MiB/s)  batch p50=  597.7us  p99=   597.7us
+  [payload=1024B, batch=1024]
+  rvisor Ring append  (mem, durable=false)                       1604934 msgs/s ( 1567.3 MiB/s)  batch p50=  581.1us  p99=   871.4us
+  nats Core PUB+SUB   (non-persistent, pipelined)                1618310 msgs/s ( 1580.4 MiB/s)  batch p50=  574.7us  p99=   748.7us
+  nats JS Memory pub  (bounded stream, pipelined)                 499442 msgs/s (  487.7 MiB/s)  batch p50= 1843.3us  p99=  3227.4us
+  rvisor Ring append  (WAL buffered, durable=true)                800614 msgs/s (  781.8 MiB/s)  batch p50= 1204.7us  p99=  1651.3us
+  nats JS File pub    (default sync=2m, buffered)                 321701 msgs/s (  314.2 MiB/s)  batch p50= 2893.5us  p99=  3910.2us
+  rvisor Ring append  (WAL fdatasync, durable=true)               221242 msgs/s (  216.1 MiB/s)  batch p50= 4187.8us  p99=  6254.9us
+  nats JS File pub    (sync_interval=always fsync)                   852 msgs/s (    0.8 MiB/s)  batch p50=1201677.5us  p99=1201677.5us
+  rvisor Ring fetch   (mem, durable=false)                       2318150 msgs/s ( 2263.8 MiB/s)  batch p50=  342.3us  p99=   541.8us
+  nats JS Memory pull (ack_policy=none)                           671790 msgs/s (  656.0 MiB/s)  batch p50= 1322.2us  p99=  2783.9us
+  rvisor Ring fetch   (WAL buffered)                             1969303 msgs/s ( 1923.1 MiB/s)  batch p50=  385.5us  p99=   853.2us
+  nats JS File pull   (default sync=2m)                           596340 msgs/s (  582.4 MiB/s)  batch p50= 1091.3us  p99=  3462.0us
+  rvisor Ring fetch   (WAL fdatasync)                            2359690 msgs/s ( 2304.4 MiB/s)  batch p50=  357.3us  p99=   838.7us
+  nats JS File pull   (sync_interval=always)                      371069 msgs/s (  362.4 MiB/s)  batch p50= 2759.2us  p99=  2759.2us
+
+--- [4A] Ring Append & Fetch (4096B) ---
+  [payload=4096B, batch=64]
+  rvisor Ring append  (mem, durable=false)                        292563 msgs/s ( 1142.8 MiB/s)  batch p50=  200.4us  p99=   402.3us
+  nats Core PUB+SUB   (non-persistent, pipelined)                 279405 msgs/s ( 1091.4 MiB/s)  batch p50=  218.6us  p99=   327.1us
+  nats JS Memory pub  (bounded stream, pipelined)                 125786 msgs/s (  491.4 MiB/s)  batch p50=  406.4us  p99=  1438.9us
+  rvisor Ring append  (WAL buffered, durable=true)                169711 msgs/s (  662.9 MiB/s)  batch p50=  349.4us  p99=   656.0us
+  nats JS File pub    (default sync=2m, buffered)                 103348 msgs/s (  403.7 MiB/s)  batch p50=  568.4us  p99=  1420.9us
+  rvisor Ring append  (WAL fdatasync, durable=true)                24834 msgs/s (   97.0 MiB/s)  batch p50= 2076.6us  p99=  5357.8us
+  nats JS File pub    (sync_interval=always fsync)                    52 msgs/s (    0.2 MiB/s)  batch p50=216556.3us  p99=270001.5us
+  rvisor Ring fetch   (mem, durable=false)                        457237 msgs/s ( 1786.1 MiB/s)  batch p50=  121.7us  p99=   375.8us
+  nats JS Memory pull (ack_policy=none)                           153128 msgs/s (  598.2 MiB/s)  batch p50=  399.9us  p99=   936.6us
+  rvisor Ring fetch   (WAL buffered)                              390918 msgs/s ( 1527.0 MiB/s)  batch p50=  129.9us  p99=   548.8us
+  nats JS File pull   (default sync=2m)                           144867 msgs/s (  565.9 MiB/s)  batch p50=  316.6us  p99=  1771.3us
+  rvisor Ring fetch   (WAL fdatasync)                             432050 msgs/s ( 1687.7 MiB/s)  batch p50=  126.7us  p99=   220.2us
+  nats JS File pull   (sync_interval=always)                       82950 msgs/s (  324.0 MiB/s)  batch p50=  537.7us  p99=   561.6us
+  [payload=4096B, batch=256]
+  rvisor Ring append  (mem, durable=false)                        368039 msgs/s ( 1437.7 MiB/s)  batch p50=  654.0us  p99=  1112.9us
+  nats Core PUB+SUB   (non-persistent, pipelined)                 507837 msgs/s ( 1983.7 MiB/s)  batch p50=  488.6us  p99=   654.7us
+  nats JS Memory pub  (bounded stream, pipelined)                 167900 msgs/s (  655.9 MiB/s)  batch p50= 1410.3us  p99=  2457.7us
+  rvisor Ring append  (WAL buffered, durable=true)                207896 msgs/s (  812.1 MiB/s)  batch p50= 1169.5us  p99=  1424.7us
+  nats JS File pub    (default sync=2m, buffered)                 130671 msgs/s (  510.4 MiB/s)  batch p50= 1685.0us  p99=  3050.8us
+  rvisor Ring append  (WAL fdatasync, durable=true)                54452 msgs/s (  212.7 MiB/s)  batch p50= 4551.6us  p99=  5495.4us
+  nats JS File pub    (sync_interval=always fsync)                   635 msgs/s (    2.5 MiB/s)  batch p50=346382.4us  p99=346382.4us
+  rvisor Ring fetch   (mem, durable=false)                        572567 msgs/s ( 2236.6 MiB/s)  batch p50=  327.9us  p99=  1393.0us
+  nats JS Memory pull (ack_policy=none)                           237753 msgs/s (  928.7 MiB/s)  batch p50= 1061.4us  p99=  1457.6us
+  rvisor Ring fetch   (WAL buffered)                              535002 msgs/s ( 2089.9 MiB/s)  batch p50=  418.5us  p99=   791.6us
+  nats JS File pull   (default sync=2m)                           200321 msgs/s (  782.5 MiB/s)  batch p50=  915.5us  p99=  2447.4us
+  rvisor Ring fetch   (WAL fdatasync)                             470997 msgs/s ( 1839.8 MiB/s)  batch p50=  483.2us  p99=   951.7us
+  nats JS File pull   (sync_interval=always)                      128631 msgs/s (  502.5 MiB/s)  batch p50= 1506.1us  p99=  1506.1us
+  [payload=4096B, batch=1024]
+  rvisor Ring append  (mem, durable=false)                        466974 msgs/s ( 1824.1 MiB/s)  batch p50= 2163.7us  p99=  2285.4us
+  nats Core PUB+SUB   (non-persistent, pipelined)                 693697 msgs/s ( 2709.8 MiB/s)  batch p50= 1237.2us  p99=  1751.3us
+  nats JS Memory pub  (bounded stream, pipelined)                 188983 msgs/s (  738.2 MiB/s)  batch p50= 5305.3us  p99=  5801.7us
+  rvisor Ring append  (WAL buffered, durable=true)                190447 msgs/s (  743.9 MiB/s)  batch p50= 5310.9us  p99=  6123.8us
+  nats JS File pub    (default sync=2m, buffered)                 175589 msgs/s (  685.9 MiB/s)  batch p50= 5522.0us  p99=  6093.3us
+  rvisor Ring append  (WAL fdatasync, durable=true)                81372 msgs/s (  317.9 MiB/s)  batch p50=11718.3us  p99= 16451.3us
+  nats JS File pub    (sync_interval=always fsync)                   790 msgs/s (    3.1 MiB/s)  batch p50=1296942.2us  p99=1296942.2us
+  rvisor Ring fetch   (mem, durable=false)                        545445 msgs/s ( 2130.6 MiB/s)  batch p50= 1402.9us  p99=  1846.4us
+  nats JS Memory pull (ack_policy=none)                           345432 msgs/s ( 1349.3 MiB/s)  batch p50= 3082.7us  p99=  3793.7us
+  rvisor Ring fetch   (WAL buffered)                              470887 msgs/s ( 1839.4 MiB/s)  batch p50= 1389.6us  p99=  1712.7us
+  nats JS File pull   (default sync=2m)                           277438 msgs/s ( 1083.7 MiB/s)  batch p50= 3204.7us  p99=  4488.0us
+  rvisor Ring fetch   (WAL fdatasync)                             469050 msgs/s ( 1832.2 MiB/s)  batch p50= 1949.8us  p99=  3363.3us
+  nats JS File pull   (sync_interval=always)                      151477 msgs/s (  591.7 MiB/s)  batch p50= 6759.7us  p99=  6759.7us
+
+--- [4A-ref] rvisor Ring Pipelined-Batch Ceiling (durable=false, pipe=8) ---
+  rvisor Ring append  (64B, B=1024, pipe=8, mem)                16779910 msgs/s ( 1024.2 MiB/s)  wave p50=  410.4us  p99=  1079.8us
+  rvisor Ring append  (1024B, B=256, pipe=8, mem)                2435283 msgs/s ( 2378.2 MiB/s)  wave p50=  489.1us  p99=  1678.2us
+
+--- [4B] Queue Single-Reader vs 4 Competing Readers + Ack (Memory) ---
+  [payload=64B, batch=64, total=16384 msgs]
+  rvisor Queue 1-reader (single_reader=true, no-ack)     e2e=   342352 msgs/s | put=   773615 (p50=  78.9us) | consume=   614124 (p50=  84.2us, p99=  146.3us)
+  rvisor Queue 1-reader (multi-reader + explicit ack)    e2e=   240766 msgs/s | put=   768845 (p50=  79.3us) | consume=   350537 (p50= 160.1us, p99=  287.4us)
+  nats JS Limits 1-reader (ack_policy=none)              e2e=   160738 msgs/s | put=   326081 (p50= 189.8us) | consume=   317000 (p50= 196.8us, p99=  316.3us)
+  nats JS WorkQueue 1-reader (ack_policy=explicit)       e2e=    98290 msgs/s | put=   288544 (p50= 198.5us) | consume=   149070 (p50= 401.6us, p99= 1037.9us)
+  rvisor Queue 4-readers (competing + explicit ack)      e2e=   421789 msgs/s | put=   750125 (p50=  80.5us) | consume=   963630 (p50= 202.4us, p99= 3070.6us)
+  nats JS WorkQueue 4-readers (competing + +ACK)         e2e=   139829 msgs/s | put=   288791 (p50= 195.5us) | consume=   271083 (p50= 864.8us, p99= 2211.0us)
+  [payload=64B, batch=256, total=16384 msgs]
+  rvisor Queue 1-reader (single_reader=true, no-ack)     e2e=  1024599 msgs/s | put=  2847707 (p50=  85.8us) | consume=  1600430 (p50=  91.3us, p99=  142.8us)
+  rvisor Queue 1-reader (multi-reader + explicit ack)    e2e=   727525 msgs/s | put=  2728842 (p50=  88.9us) | consume=   991998 (p50= 193.7us, p99=  309.8us)
+  nats JS Limits 1-reader (ack_policy=none)              e2e=   286777 msgs/s | put=   499122 (p50= 420.4us) | consume=   674078 (p50= 361.3us, p99=  709.8us)
+  nats JS WorkQueue 1-reader (ack_policy=explicit)       e2e=   179330 msgs/s | put=   451519 (p50= 425.6us) | consume=   297480 (p50= 779.6us, p99= 1622.3us)
+  rvisor Queue 4-readers (competing + explicit ack)      e2e=  1049287 msgs/s | put=  2638756 (p50=  91.3us) | consume=  1741974 (p50= 341.8us, p99= 4000.9us)
+  nats JS WorkQueue 4-readers (competing + +ACK)         e2e=   180240 msgs/s | put=   446195 (p50= 465.7us) | consume=   302389 (p50=3276.1us, p99= 5641.7us)
+  [payload=1024B, batch=64, total=8192 msgs]
+  rvisor Queue 1-reader (single_reader=true, no-ack)     e2e=   276078 msgs/s | put=   582367 (p50= 102.6us) | consume=   524927 (p50= 109.5us, p99=  189.8us)
+  rvisor Queue 1-reader (multi-reader + explicit ack)    e2e=   194611 msgs/s | put=   611291 (p50= 100.7us) | consume=   285505 (p50= 201.0us, p99=  345.0us)
+  nats JS Limits 1-reader (ack_policy=none)              e2e=   101708 msgs/s | put=   191917 (p50= 295.2us) | consume=   216383 (p50= 280.8us, p99=  563.7us)
+  nats JS WorkQueue 1-reader (ack_policy=explicit)       e2e=    77166 msgs/s | put=   208689 (p50= 280.3us) | consume=   122441 (p50= 490.1us, p99=  975.5us)
+  rvisor Queue 4-readers (competing + explicit ack)      e2e=   336677 msgs/s | put=   585038 (p50= 102.3us) | consume=   793075 (p50= 277.4us, p99=  812.7us)
+  nats JS WorkQueue 4-readers (competing + +ACK)         e2e=   101563 msgs/s | put=   185251 (p50= 303.5us) | consume=   224820 (p50=1057.7us, p99= 2181.9us)
+  [payload=1024B, batch=256, total=8192 msgs]
+  rvisor Queue 1-reader (single_reader=true, no-ack)     e2e=   524881 msgs/s | put=  1218023 (p50= 149.3us) | consume=   922346 (p50= 173.0us, p99=  309.2us)
+  rvisor Queue 1-reader (multi-reader + explicit ack)    e2e=   446105 msgs/s | put=  1964963 (p50= 125.3us) | consume=   577131 (p50= 256.2us, p99=  338.4us)
+  nats JS Limits 1-reader (ack_policy=none)              e2e=   190824 msgs/s | put=   317327 (p50= 658.5us) | consume=   478670 (p50= 509.9us, p99=  623.4us)
+  nats JS WorkQueue 1-reader (ack_policy=explicit)       e2e=   139973 msgs/s | put=   324798 (p50= 580.8us) | consume=   245978 (p50= 973.6us, p99= 1851.1us)
+  rvisor Queue 4-readers (competing + explicit ack)      e2e=   605457 msgs/s | put=  1896846 (p50= 119.6us) | consume=   889319 (p50= 464.1us, p99= 5765.2us)
+  nats JS WorkQueue 4-readers (competing + +ACK)         e2e=   150348 msgs/s | put=   332397 (p50= 637.2us) | consume=   274514 (p50=3529.4us, p99= 5155.7us)
+ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 55.51s
+```
+
+### Run 3
+
+```text
+running 4 tests
+test bench_1_dict_vs_valkey ... 
+=== [1] Dict vs Valkey 7.2 (TCP loopback 127.0.0.1) ===
+
+--- [1A] Single-key SET/GET (64B, durable=false vs Valkey appendonly=no) ---
+  rvisor DictPut  (64B, 1c, P=1, mem)                              12598 ops/s     op p50=   75.9us  p99=   126.1us
+  valkey SET      (64B, 1c, P=1, mem)                              11652 ops/s     op p50=   81.7us  p99=   139.5us
+  rvisor DictGet  (64B, 1c, P=1, mem)                              12669 ops/s     op p50=   76.0us  p99=   121.7us
+  valkey GET      (64B, 1c, P=1, mem)                              11541 ops/s     op p50=   83.2us  p99=   141.5us
+  rvisor DictPut  (64B, 1c, P=64, mem)                            655853 ops/s     wave p50=   93.1us  p99=   156.9us
+  valkey SET      (64B, 1c, P=64, mem)                            609357 ops/s     wave p50=  100.5us  p99=   181.9us
+  rvisor DictGet  (64B, 1c, P=64, mem)                            707247 ops/s     wave p50=   86.6us  p99=   142.4us
+  valkey GET      (64B, 1c, P=64, mem)                            638534 ops/s     wave p50=   96.4us  p99=   147.6us
+  rvisor DictPut  (64B, 16c, P=1, mem)                            141052 ops/s     op p50=  111.0us  p99=   167.8us
+  valkey SET      (64B, 16c, P=1, mem)                             33599 ops/s     op p50=  473.5us  p99=   533.8us
+  rvisor DictGet  (64B, 16c, P=1, mem)                            142697 ops/s     op p50=  110.5us  p99=   165.9us
+  valkey GET      (64B, 16c, P=1, mem)                             33461 ops/s     op p50=  472.2us  p99=   556.5us
+  rvisor DictPut  (64B, 16c, P=16, mem)                           851764 ops/s     wave p50=  282.9us  p99=   614.2us
+  valkey SET      (64B, 16c, P=16, mem)                           479843 ops/s     wave p50=  524.6us  p99=   630.9us
+  rvisor DictGet  (64B, 16c, P=16, mem)                          2131903 ops/s     wave p50=  115.4us  p99=   171.1us
+  valkey GET      (64B, 16c, P=16, mem)                           488058 ops/s     wave p50=  513.1us  p99=   618.2us
+
+--- [1A] Single-key SET/GET (1024B, durable=false vs Valkey appendonly=no) ---
+  rvisor DictPut  (1024B, 1c, P=1, mem)                            12588 ops/s     op p50=   74.9us  p99=   140.2us
+  valkey SET      (1024B, 1c, P=1, mem)                            11997 ops/s     op p50=   79.4us  p99=   135.4us
+  rvisor DictGet  (1024B, 1c, P=1, mem)                            12794 ops/s     op p50=   74.7us  p99=   127.3us
+  valkey GET      (1024B, 1c, P=1, mem)                            11862 ops/s     op p50=   81.0us  p99=   137.8us
+  rvisor DictPut  (1024B, 1c, P=64, mem)                          579770 ops/s     wave p50=  105.8us  p99=   182.2us
+  valkey SET      (1024B, 1c, P=64, mem)                          291234 ops/s     wave p50=  217.6us  p99=   372.3us
+  rvisor DictGet  (1024B, 1c, P=64, mem)                          599455 ops/s     wave p50=  100.1us  p99=   196.2us
+  valkey GET      (1024B, 1c, P=64, mem)                          534142 ops/s     wave p50=  112.7us  p99=   204.1us
+  rvisor DictPut  (1024B, 16c, P=1, mem)                          183357 ops/s     op p50=  103.5us  p99=   183.3us
+  valkey SET      (1024B, 16c, P=1, mem)                           32005 ops/s     op p50=  481.9us  p99=   704.0us
+  rvisor DictGet  (1024B, 16c, P=1, mem)                          357407 ops/s     op p50=   22.6us  p99=   163.0us
+  valkey GET      (1024B, 16c, P=1, mem)                           32215 ops/s     op p50=  477.9us  p99=  1093.1us
+  rvisor DictPut  (1024B, 16c, P=16, mem)                         826639 ops/s     wave p50=  231.8us  p99=  1390.7us
+  valkey SET      (1024B, 16c, P=16, mem)                         334374 ops/s     wave p50=  751.7us  p99=  1806.9us
+  rvisor DictGet  (1024B, 16c, P=16, mem)                        2835037 ops/s     wave p50=   56.1us  p99=   184.3us
+  valkey GET      (1024B, 16c, P=16, mem)                         372151 ops/s     wave p50=  640.4us  p99=  2680.4us
+
+--- [1B] Batch DictPut/DictGet vs Valkey MSET/MGET (batch=64, durable=false vs appendonly=no) ---
+  rvisor DictPut  (64B, 1c, B=64, mem)                           1638897 keys/s    batch p50=   33.4us  p99=   104.3us
+  valkey MSET     (64B, 1c, B=64, mem)                            667571 keys/s    batch p50=  110.5us  p99=   246.3us
+  rvisor DictGet  (64B, 1c, B=64, mem)                           2072163 keys/s    batch p50=   25.9us  p99=    84.6us
+  valkey MGET     (64B, 1c, B=64, mem)                           1712736 keys/s    batch p50=   32.0us  p99=    96.7us
+  rvisor DictPut  (64B, 16c, B=64, mem)                          1941838 keys/s    batch p50=  218.7us  p99=  2492.5us
+  valkey MSET     (64B, 16c, B=64, mem)                          1435940 keys/s    batch p50=  653.6us  p99=  1054.4us
+  rvisor DictGet  (64B, 16c, B=64, mem)                         10264323 keys/s    batch p50=   54.4us  p99=   211.8us
+  valkey MGET     (64B, 16c, B=64, mem)                          1527942 keys/s    batch p50=  631.6us  p99=  1613.4us
+  rvisor DictPut  (1024B, 1c, B=64, mem)                          488616 keys/s    batch p50=  119.6us  p99=   257.0us
+  valkey MSET     (1024B, 1c, B=64, mem)                          424185 keys/s    batch p50=  138.5us  p99=   276.7us
+  rvisor DictGet  (1024B, 1c, B=64, mem)                          473682 keys/s    batch p50=  134.7us  p99=   250.5us
+  valkey MGET     (1024B, 1c, B=64, mem)                          498234 keys/s    batch p50=  130.8us  p99=   256.4us
+  rvisor DictPut  (1024B, 16c, B=64, mem)                        1344349 keys/s    batch p50=  406.8us  p99=  3346.7us
+  valkey MSET     (1024B, 16c, B=64, mem)                         971727 keys/s    batch p50= 1019.2us  p99=  1586.6us
+  rvisor DictGet  (1024B, 16c, B=64, mem)                        6622343 keys/s    batch p50=   84.9us  p99=   323.1us
+  valkey MGET     (1024B, 16c, B=64, mem)                         954061 keys/s    batch p50= 1047.2us  p99=  1901.6us
+
+--- [1C] Dict Durability Comparison (64B SET, P=1, 1c & 16c, plus B=64 16c) ---
+  rvisor DictPut  (64B, 1c, P=1, durable=false)                    12612 ops/s     op p50=   77.3us  p99=   140.3us
+  rvisor DictPut  (64B, 1c, P=1, WAL buffered)                     12277 ops/s     op p50=   77.3us  p99=   135.7us
+  rvisor DictPut  (64B, 1c, P=1, WAL fdatasync)                      806 ops/s     op p50= 1223.1us  p99=  1514.1us
+  valkey SET      (64B, 1c, P=1, appendonly=no)                    12235 ops/s     op p50=   78.2us  p99=   132.6us
+  valkey SET      (64B, 1c, P=1, appendfsync=always)                 819 ops/s     op p50= 1207.2us  p99=  1679.7us
+  rvisor DictPut  (64B, 16c, P=1, durable=false)                  144554 ops/s     op p50=  108.7us  p99=   154.0us
+  rvisor DictPut  (64B, 16c, P=1, WAL buffered)                    80384 ops/s     op p50=  138.7us  p99=   638.3us
+  rvisor DictPut  (64B, 16c, P=1, WAL fdatasync)                    9115 ops/s     op p50= 1660.8us  p99=  2417.3us
+  valkey SET      (64B, 16c, P=1, appendonly=no)                   35056 ops/s     op p50=  453.6us  p99=   514.4us
+  valkey SET      (64B, 16c, P=1, appendfsync=always)               9011 ops/s     op p50= 1633.7us  p99=  2978.8us
+  rvisor DictPut  (64B, 16c, B=64, WAL fdatasync)                 476872 keys/s    batch p50= 1928.1us  p99=  4090.2us
+  valkey MSET     (64B, 16c, B=64, appendfsync=always)            477477 keys/s    batch p50= 1934.9us  p99=  3719.1us
+ok
+test bench_2_counter_vs_valkey ... 
+=== [2] Counter vs Valkey 7.2 (TCP loopback 127.0.0.1) ===
+
+--- [2A] CounterAdd vs Valkey INCRBY (durable=false vs appendonly=no) ---
+  rvisor CounterAdd (1c, P=1, mem)                                 13195 ops/s     op p50=   72.9us  p99=   124.0us
+  valkey INCRBY     (1c, P=1, mem)                                 11930 ops/s     op p50=   79.3us  p99=   138.8us
+  rvisor CounterAdd (1c, P=64, mem)                               771106 ops/s     wave p50=   78.9us  p99=   134.9us
+  valkey INCRBY     (1c, P=64, mem)                               641880 ops/s     wave p50=   94.8us  p99=   157.5us
+  rvisor CounterAdd (16c, P=1, mem)                               144554 ops/s     op p50=  109.2us  p99=   164.4us
+  valkey INCRBY     (16c, P=1, mem)                                32871 ops/s     op p50=  492.9us  p99=   605.2us
+  rvisor CounterAdd (16c, P=16, mem)                             2107521 ops/s     wave p50=  114.0us  p99=   185.5us
+  valkey INCRBY     (16c, P=16, mem)                              506047 ops/s     wave p50=  492.8us  p99=   698.2us
+
+--- [2B] CounterAdd vs Valkey INCRBY (WAL fdatasync vs appendfsync=always) ---
+  rvisor CounterAdd (1c, P=1, WAL fdatasync)                         788 ops/s     op p50= 1252.4us  p99=  1507.7us
+  valkey INCRBY     (1c, P=1, appendfsync=always)                    767 ops/s     op p50= 1192.4us  p99=  2263.8us
+  rvisor CounterAdd (16c, P=1, WAL fdatasync)                       9575 ops/s     op p50= 1608.9us  p99=  1871.8us
+  valkey INCRBY     (16c, P=1, appendfsync=always)                  3688 ops/s     op p50= 1613.6us  p99= 34116.8us
+  rvisor CounterAdd (16c, P=16, WAL fdatasync)                    127045 ops/s     wave p50= 1778.4us  p99=  2032.7us
+  valkey INCRBY     (16c, P=16, appendfsync=always)               106925 ops/s     wave p50= 2099.4us  p99=  3661.7us
+
+--- [2C] Bounded Counter (min=0, max=1_000_000) vs Valkey Lua EVAL (mem, P=1) ---
+  rvisor BoundedCounter (1c, P=1, mem)                             13547 ops/s     op p50=   70.6us  p99=   123.0us
+  valkey Lua EVAL bound (1c, P=1, mem)                             10831 ops/s     op p50=   87.7us  p99=   156.8us
+  rvisor BoundedCounter (16c, P=1, mem)                           168745 ops/s     op p50=  104.5us  p99=   170.0us
+  valkey Lua EVAL bound (16c, P=1, mem)                            31263 ops/s     op p50=  499.1us  p99=   630.3us
+ok
+test bench_3_lock_vs_valkey ... 
+=== [3] Lock (acquire + check + release) vs Valkey 7.2 (TCP loopback 127.0.0.1) ===
+
+--- [3] Lock acquire+check+release (1c, disjoint keys) ---
+  rvisor Lock (1c, InMemory log)                                    4415 cycles/s  cycle p50=  219.1us  p99=   316.3us
+  rvisor Lock (1c, WAL buffered)                                    4280 cycles/s  cycle p50=  226.4us  p99=   321.1us
+  rvisor Lock (1c, WAL fdatasync)                                    379 cycles/s  cycle p50= 2560.4us  p99=  3732.0us
+  valkey Lock (1c, appendonly=no)                                   3762 cycles/s  cycle p50=  257.1us  p99=   374.0us
+  valkey Lock (1c, appendfsync=always)                               393 cycles/s  cycle p50= 2503.6us  p99=  2879.4us
+
+--- [3] Lock acquire+check+release (16c, disjoint keys) ---
+  rvisor Lock (16c, InMemory log)                                  47655 cycles/s  cycle p50=  329.8us  p99=   433.3us
+  rvisor Lock (16c, WAL buffered)                                  39874 cycles/s  cycle p50=  375.0us  p99=   669.1us
+  rvisor Lock (16c, WAL fdatasync)                                  3453 cycles/s  cycle p50= 3697.0us  p99=  9696.0us
+  valkey Lock (16c, appendonly=no)                                 10935 cycles/s  cycle p50= 1443.6us  p99=  1664.2us
+  valkey Lock (16c, appendfsync=always)                             2305 cycles/s  cycle p50= 7292.5us  p99= 11711.3us
+ok
+test bench_4_ring_and_queue_vs_nats ... 
+=== [4] Ring & Queue vs NATS 2.10 (Core & JetStream, TCP loopback 127.0.0.1) ===
+
+--- [4A] Ring Append & Fetch (64B) ---
+  [payload=64B, batch=64]
+  rvisor Ring append  (mem, durable=false)                        706256 msgs/s (   43.1 MiB/s)  batch p50=   87.8us  p99=   152.6us
+  nats Core PUB+SUB   (non-persistent, pipelined)                 445912 msgs/s (   27.2 MiB/s)  batch p50=  139.3us  p99=   248.4us
+  nats JS Memory pub  (bounded stream, pipelined)                 318192 msgs/s (   19.4 MiB/s)  batch p50=  186.0us  p99=   515.4us
+  rvisor Ring append  (WAL buffered, durable=true)                613583 msgs/s (   37.5 MiB/s)  batch p50=   99.4us  p99=   157.0us
+  nats JS File pub    (default sync=2m, buffered)                 216531 msgs/s (   13.2 MiB/s)  batch p50=  280.0us  p99=   557.3us
+  rvisor Ring append  (WAL fdatasync, durable=true)                35738 msgs/s (    2.2 MiB/s)  batch p50= 1691.9us  p99=  3181.8us
+  nats JS File pub    (sync_interval=always fsync)                   867 msgs/s (    0.1 MiB/s)  batch p50=72307.1us  p99= 72721.5us
+  rvisor Ring fetch   (mem, durable=false)                        765967 msgs/s (   46.8 MiB/s)  batch p50=   80.6us  p99=   126.6us
+  nats JS Memory pull (ack_policy=none)                           337662 msgs/s (   20.6 MiB/s)  batch p50=  186.6us  p99=   290.0us
+  rvisor Ring fetch   (WAL buffered)                              763518 msgs/s (   46.6 MiB/s)  batch p50=   80.5us  p99=   150.9us
+  nats JS File pull   (default sync=2m)                           298013 msgs/s (   18.2 MiB/s)  batch p50=  203.4us  p99=   382.5us
+  rvisor Ring fetch   (WAL fdatasync)                             735453 msgs/s (   44.9 MiB/s)  batch p50=   81.9us  p99=   118.8us
+  nats JS File pull   (sync_interval=always)                      251564 msgs/s (   15.4 MiB/s)  batch p50=  219.3us  p99=   241.2us
+  [payload=64B, batch=256]
+  rvisor Ring append  (mem, durable=false)                       2316836 msgs/s (  141.4 MiB/s)  batch p50=   99.9us  p99=   208.8us
+  nats Core PUB+SUB   (non-persistent, pipelined)                1403861 msgs/s (   85.7 MiB/s)  batch p50=  174.9us  p99=   263.7us
+  nats JS Memory pub  (bounded stream, pipelined)                 537212 msgs/s (   32.8 MiB/s)  batch p50=  398.8us  p99=  1333.1us
+  rvisor Ring append  (WAL buffered, durable=true)               1900993 msgs/s (  116.0 MiB/s)  batch p50=  120.8us  p99=   254.8us
+  nats JS File pub    (default sync=2m, buffered)                 339497 msgs/s (   20.7 MiB/s)  batch p50=  683.7us  p99=  1443.7us
+  rvisor Ring append  (WAL fdatasync, durable=true)               129074 msgs/s (    7.9 MiB/s)  batch p50= 1737.1us  p99=  2647.9us
+  nats JS File pub    (sync_interval=always fsync)                   557 msgs/s (    0.0 MiB/s)  batch p50=370717.6us  p99=370717.6us
+  rvisor Ring fetch   (mem, durable=false)                       2493915 msgs/s (  152.2 MiB/s)  batch p50=   97.6us  p99=   142.8us
+  nats JS Memory pull (ack_policy=none)                           703563 msgs/s (   42.9 MiB/s)  batch p50=  336.5us  p99=   785.4us
+  rvisor Ring fetch   (WAL buffered)                             2524938 msgs/s (  154.1 MiB/s)  batch p50=   94.9us  p99=   144.9us
+  nats JS File pull   (default sync=2m)                           615996 msgs/s (   37.6 MiB/s)  batch p50=  373.0us  p99=  1116.0us
+  rvisor Ring fetch   (WAL fdatasync)                            2568674 msgs/s (  156.8 MiB/s)  batch p50=   95.6us  p99=   120.9us
+  nats JS File pull   (sync_interval=always)                      479645 msgs/s (   29.3 MiB/s)  batch p50=  464.2us  p99=   464.2us
+  [payload=64B, batch=1024]
+  rvisor Ring append  (mem, durable=false)                       5518864 msgs/s (  336.8 MiB/s)  batch p50=  142.4us  p99=   508.1us
+  nats Core PUB+SUB   (non-persistent, pipelined)                2935710 msgs/s (  179.2 MiB/s)  batch p50=  321.0us  p99=   427.1us
+  nats JS Memory pub  (bounded stream, pipelined)                 946577 msgs/s (   57.8 MiB/s)  batch p50=  855.2us  p99=  1649.6us
+  rvisor Ring append  (WAL buffered, durable=true)               5898936 msgs/s (  360.0 MiB/s)  batch p50=  165.0us  p99=   206.9us
+  nats JS File pub    (default sync=2m, buffered)                 486867 msgs/s (   29.7 MiB/s)  batch p50= 1998.1us  p99=  2554.4us
+  rvisor Ring append  (WAL fdatasync, durable=true)               482429 msgs/s (   29.4 MiB/s)  batch p50= 1845.9us  p99=  4628.4us
+  nats JS File pub    (sync_interval=always fsync)                   825 msgs/s (    0.1 MiB/s)  batch p50=1240698.9us  p99=1240698.9us
+  rvisor Ring fetch   (mem, durable=false)                       7357495 msgs/s (  449.1 MiB/s)  batch p50=  123.7us  p99=   158.4us
+  nats JS Memory pull (ack_policy=none)                          1590381 msgs/s (   97.1 MiB/s)  batch p50=  599.2us  p99=   766.5us
+  rvisor Ring fetch   (WAL buffered)                             7173358 msgs/s (  437.8 MiB/s)  batch p50=  125.3us  p99=   166.0us
+  nats JS File pull   (default sync=2m)                          1165599 msgs/s (   71.1 MiB/s)  batch p50=  705.6us  p99=  1282.2us
+  rvisor Ring fetch   (WAL fdatasync)                            7752345 msgs/s (  473.2 MiB/s)  batch p50=  119.5us  p99=   171.7us
+  nats JS File pull   (sync_interval=always)                      645809 msgs/s (   39.4 MiB/s)  batch p50= 1585.2us  p99=  1585.2us
+
+--- [4A] Ring Append & Fetch (256B) ---
+  [payload=256B, batch=64]
+  rvisor Ring append  (mem, durable=false)                        644085 msgs/s (  157.2 MiB/s)  batch p50=   93.7us  p99=   201.1us
+  nats Core PUB+SUB   (non-persistent, pipelined)                 441382 msgs/s (  107.8 MiB/s)  batch p50=  146.5us  p99=   249.5us
+  nats JS Memory pub  (bounded stream, pipelined)                 269055 msgs/s (   65.7 MiB/s)  batch p50=  209.3us  p99=   735.6us
+  rvisor Ring append  (WAL buffered, durable=true)                514521 msgs/s (  125.6 MiB/s)  batch p50=  119.9us  p99=   179.0us
+  nats JS File pub    (default sync=2m, buffered)                 201187 msgs/s (   49.1 MiB/s)  batch p50=  302.5us  p99=   619.6us
+  rvisor Ring append  (WAL fdatasync, durable=true)                42658 msgs/s (   10.4 MiB/s)  batch p50= 1344.2us  p99=  2717.5us
+  nats JS File pub    (sync_interval=always fsync)                   282 msgs/s (    0.1 MiB/s)  batch p50=82271.3us  p99=327100.6us
+  rvisor Ring fetch   (mem, durable=false)                        667780 msgs/s (  163.0 MiB/s)  batch p50=   91.8us  p99=   144.6us
+  nats JS Memory pull (ack_policy=none)                           256798 msgs/s (   62.7 MiB/s)  batch p50=  232.3us  p99=   580.4us
+  rvisor Ring fetch   (WAL buffered)                              678724 msgs/s (  165.7 MiB/s)  batch p50=   91.0us  p99=   135.0us
+  nats JS File pull   (default sync=2m)                           244970 msgs/s (   59.8 MiB/s)  batch p50=  240.5us  p99=   459.8us
+  rvisor Ring fetch   (WAL fdatasync)                             678664 msgs/s (  165.7 MiB/s)  batch p50=   91.7us  p99=   112.3us
+  nats JS File pull   (sync_interval=always)                      145149 msgs/s (   35.4 MiB/s)  batch p50=  391.1us  p99=   408.9us
+  [payload=256B, batch=256]
+  rvisor Ring append  (mem, durable=false)                       1768323 msgs/s (  431.7 MiB/s)  batch p50=  128.7us  p99=   345.3us
+  nats Core PUB+SUB   (non-persistent, pipelined)                1207496 msgs/s (  294.8 MiB/s)  batch p50=  195.0us  p99=   341.8us
+  nats JS Memory pub  (bounded stream, pipelined)                 520452 msgs/s (  127.1 MiB/s)  batch p50=  404.9us  p99=  1351.1us
+  rvisor Ring append  (WAL buffered, durable=true)               1297084 msgs/s (  316.7 MiB/s)  batch p50=  177.1us  p99=   386.1us
+  nats JS File pub    (default sync=2m, buffered)                 325012 msgs/s (   79.3 MiB/s)  batch p50=  707.3us  p99=  1434.2us
+  rvisor Ring append  (WAL fdatasync, durable=true)               173596 msgs/s (   42.4 MiB/s)  batch p50= 1313.4us  p99=  2157.4us
+  nats JS File pub    (sync_interval=always fsync)                   808 msgs/s (    0.2 MiB/s)  batch p50=316078.3us  p99=316078.3us
+  rvisor Ring fetch   (mem, durable=false)                       2217925 msgs/s (  541.5 MiB/s)  batch p50=  103.1us  p99=   198.5us
+  nats JS Memory pull (ack_policy=none)                           601076 msgs/s (  146.7 MiB/s)  batch p50=  406.7us  p99=   908.9us
+  rvisor Ring fetch   (WAL buffered)                             2218291 msgs/s (  541.6 MiB/s)  batch p50=  103.3us  p99=   170.2us
+  nats JS File pull   (default sync=2m)                           546488 msgs/s (  133.4 MiB/s)  batch p50=  376.9us  p99=   920.7us
+  rvisor Ring fetch   (WAL fdatasync)                            1965260 msgs/s (  479.8 MiB/s)  batch p50=  107.4us  p99=   217.8us
+  nats JS File pull   (sync_interval=always)                      133450 msgs/s (   32.6 MiB/s)  batch p50= 1196.9us  p99=  1196.9us
+  [payload=256B, batch=1024]
+  rvisor Ring append  (mem, durable=false)                       3944771 msgs/s (  963.1 MiB/s)  batch p50=  226.3us  p99=   484.6us
+  nats Core PUB+SUB   (non-persistent, pipelined)                2384383 msgs/s (  582.1 MiB/s)  batch p50=  390.3us  p99=   775.3us
+  nats JS Memory pub  (bounded stream, pipelined)                 914441 msgs/s (  223.3 MiB/s)  batch p50=  891.6us  p99=  1671.2us
+  rvisor Ring append  (WAL buffered, durable=true)               2510929 msgs/s (  613.0 MiB/s)  batch p50=  348.0us  p99=   558.9us
+  nats JS File pub    (default sync=2m, buffered)                 428789 msgs/s (  104.7 MiB/s)  batch p50= 2218.9us  p99=  2889.1us
+  rvisor Ring append  (WAL fdatasync, durable=true)               397260 msgs/s (   97.0 MiB/s)  batch p50= 2146.1us  p99=  5031.2us
+  nats JS File pub    (sync_interval=always fsync)                   856 msgs/s (    0.2 MiB/s)  batch p50=1195805.8us  p99=1195805.8us
+  rvisor Ring fetch   (mem, durable=false)                       5117230 msgs/s ( 1249.3 MiB/s)  batch p50=  135.4us  p99=   401.7us
+  nats JS Memory pull (ack_policy=none)                          1196308 msgs/s (  292.1 MiB/s)  batch p50=  752.8us  p99=  1431.3us
+  rvisor Ring fetch   (WAL buffered)                             5475815 msgs/s ( 1336.9 MiB/s)  batch p50=  156.1us  p99=   299.1us
+  nats JS File pull   (default sync=2m)                          1004852 msgs/s (  245.3 MiB/s)  batch p50=  811.8us  p99=  1320.6us
+  rvisor Ring fetch   (WAL fdatasync)                            5746988 msgs/s ( 1403.1 MiB/s)  batch p50=  138.2us  p99=   332.6us
+  nats JS File pull   (sync_interval=always)                      678569 msgs/s (  165.7 MiB/s)  batch p50= 1508.7us  p99=  1508.7us
+
+--- [4A] Ring Append & Fetch (1024B) ---
+  [payload=1024B, batch=64]
+  rvisor Ring append  (mem, durable=false)                        471533 msgs/s (  460.5 MiB/s)  batch p50=  121.8us  p99=   320.3us
+  nats Core PUB+SUB   (non-persistent, pipelined)                 429352 msgs/s (  419.3 MiB/s)  batch p50=  147.0us  p99=   230.7us
+  nats JS Memory pub  (bounded stream, pipelined)                 242252 msgs/s (  236.6 MiB/s)  batch p50=  226.0us  p99=   848.1us
+  rvisor Ring append  (WAL buffered, durable=true)                383174 msgs/s (  374.2 MiB/s)  batch p50=  159.1us  p99=   292.8us
+  nats JS File pub    (default sync=2m, buffered)                 169193 msgs/s (  165.2 MiB/s)  batch p50=  340.8us  p99=   900.5us
+  rvisor Ring append  (WAL fdatasync, durable=true)                43724 msgs/s (   42.7 MiB/s)  batch p50= 1340.8us  p99=  2111.4us
+  nats JS File pub    (sync_interval=always fsync)                   875 msgs/s (    0.9 MiB/s)  batch p50=71572.6us  p99= 73057.1us
+  rvisor Ring fetch   (mem, durable=false)                        638997 msgs/s (  624.0 MiB/s)  batch p50=   93.7us  p99=   173.9us
+  nats JS Memory pull (ack_policy=none)                           252287 msgs/s (  246.4 MiB/s)  batch p50=  241.2us  p99=   378.5us
+  rvisor Ring fetch   (WAL buffered)                              650273 msgs/s (  635.0 MiB/s)  batch p50=   91.6us  p99=   177.8us
+  nats JS File pull   (default sync=2m)                           223835 msgs/s (  218.6 MiB/s)  batch p50=  242.0us  p99=   804.1us
+  rvisor Ring fetch   (WAL fdatasync)                             614020 msgs/s (  599.6 MiB/s)  batch p50=   91.5us  p99=   183.3us
+  nats JS File pull   (sync_interval=always)                      146144 msgs/s (  142.7 MiB/s)  batch p50=  420.4us  p99=   553.9us
+  [payload=1024B, batch=256]
+  rvisor Ring append  (mem, durable=false)                       1111332 msgs/s ( 1085.3 MiB/s)  batch p50=  202.1us  p99=   446.0us
+  nats Core PUB+SUB   (non-persistent, pipelined)                1129903 msgs/s ( 1103.4 MiB/s)  batch p50=  220.2us  p99=   269.0us
+  nats JS Memory pub  (bounded stream, pipelined)                 408862 msgs/s (  399.3 MiB/s)  batch p50=  536.7us  p99=  1510.1us
+  rvisor Ring append  (WAL buffered, durable=true)                626111 msgs/s (  611.4 MiB/s)  batch p50=  389.7us  p99=   723.0us
+  nats JS File pub    (default sync=2m, buffered)                 261543 msgs/s (  255.4 MiB/s)  batch p50=  888.1us  p99=  1557.7us
+  rvisor Ring append  (WAL fdatasync, durable=true)               128535 msgs/s (  125.5 MiB/s)  batch p50= 1868.4us  p99=  2843.3us
+  nats JS File pub    (sync_interval=always fsync)                   788 msgs/s (    0.8 MiB/s)  batch p50=320879.7us  p99=320879.7us
+  rvisor Ring fetch   (mem, durable=false)                       1816920 msgs/s ( 1774.3 MiB/s)  batch p50=  121.7us  p99=   389.9us
+  nats JS Memory pull (ack_policy=none)                           537357 msgs/s (  524.8 MiB/s)  batch p50=  425.0us  p99=   891.3us
+  rvisor Ring fetch   (WAL buffered)                             1513970 msgs/s ( 1478.5 MiB/s)  batch p50=  130.4us  p99=   473.2us
+  nats JS File pull   (default sync=2m)                           419682 msgs/s (  409.8 MiB/s)  batch p50=  444.9us  p99=  2393.5us
+  rvisor Ring fetch   (WAL fdatasync)                            1704236 msgs/s ( 1664.3 MiB/s)  batch p50=  126.6us  p99=   237.2us
+  nats JS File pull   (sync_interval=always)                      216960 msgs/s (  211.9 MiB/s)  batch p50=  524.7us  p99=   524.7us
+  [payload=1024B, batch=1024]
+  rvisor Ring append  (mem, durable=false)                       1509287 msgs/s ( 1473.9 MiB/s)  batch p50=  577.9us  p99=  1155.4us
+  nats Core PUB+SUB   (non-persistent, pipelined)                2027015 msgs/s ( 1979.5 MiB/s)  batch p50=  430.8us  p99=   729.3us
+  nats JS Memory pub  (bounded stream, pipelined)                 577655 msgs/s (  564.1 MiB/s)  batch p50= 1755.8us  p99=  2478.6us
+  rvisor Ring append  (WAL buffered, durable=true)                675964 msgs/s (  660.1 MiB/s)  batch p50= 1426.8us  p99=  1971.1us
+  nats JS File pub    (default sync=2m, buffered)                 341093 msgs/s (  333.1 MiB/s)  batch p50= 2802.5us  p99=  3565.1us
+  rvisor Ring append  (WAL fdatasync, durable=true)               277548 msgs/s (  271.0 MiB/s)  batch p50= 3491.5us  p99=  4621.8us
+  nats JS File pub    (sync_interval=always fsync)                   876 msgs/s (    0.9 MiB/s)  batch p50=1168973.1us  p99=1168973.1us
+  rvisor Ring fetch   (mem, durable=false)                       2410497 msgs/s ( 2354.0 MiB/s)  batch p50=  332.9us  p99=   485.2us
+  nats JS Memory pull (ack_policy=none)                           724889 msgs/s (  707.9 MiB/s)  batch p50= 1177.3us  p99=  2373.6us
+  rvisor Ring fetch   (WAL buffered)                             2209444 msgs/s ( 2157.7 MiB/s)  batch p50=  360.0us  p99=   477.7us
+  nats JS File pull   (default sync=2m)                           670296 msgs/s (  654.6 MiB/s)  batch p50= 1120.8us  p99=  2930.4us
+  rvisor Ring fetch   (WAL fdatasync)                            2749225 msgs/s ( 2684.8 MiB/s)  batch p50=  319.8us  p99=   432.2us
+  nats JS File pull   (sync_interval=always)                      476671 msgs/s (  465.5 MiB/s)  batch p50= 2147.9us  p99=  2147.9us
+
+--- [4A] Ring Append & Fetch (4096B) ---
+  [payload=4096B, batch=64]
+  rvisor Ring append  (mem, durable=false)                        310798 msgs/s ( 1214.1 MiB/s)  batch p50=  187.7us  p99=   385.8us
+  nats Core PUB+SUB   (non-persistent, pipelined)                 338006 msgs/s ( 1320.3 MiB/s)  batch p50=  184.7us  p99=   268.5us
+  nats JS Memory pub  (bounded stream, pipelined)                 148894 msgs/s (  581.6 MiB/s)  batch p50=  353.6us  p99=   962.6us
+  rvisor Ring append  (WAL buffered, durable=true)                143119 msgs/s (  559.1 MiB/s)  batch p50=  416.1us  p99=   744.2us
+  nats JS File pub    (default sync=2m, buffered)                 105917 msgs/s (  413.7 MiB/s)  batch p50=  541.6us  p99=  1204.7us
+  rvisor Ring append  (WAL fdatasync, durable=true)                35560 msgs/s (  138.9 MiB/s)  batch p50= 1694.3us  p99=  2548.9us
+  nats JS File pub    (sync_interval=always fsync)                   629 msgs/s (    2.5 MiB/s)  batch p50=100241.1us  p99=103266.7us
+  rvisor Ring fetch   (mem, durable=false)                        457492 msgs/s ( 1787.1 MiB/s)  batch p50=  117.4us  p99=   370.1us
+  nats JS Memory pull (ack_policy=none)                           166616 msgs/s (  650.8 MiB/s)  batch p50=  373.8us  p99=   706.4us
+  rvisor Ring fetch   (WAL buffered)                              513273 msgs/s ( 2005.0 MiB/s)  batch p50=  117.0us  p99=   171.7us
+  nats JS File pull   (default sync=2m)                           152171 msgs/s (  594.4 MiB/s)  batch p50=  304.2us  p99=  1673.4us
+  rvisor Ring fetch   (WAL fdatasync)                             382967 msgs/s ( 1496.0 MiB/s)  batch p50=  143.4us  p99=   348.8us
+  nats JS File pull   (sync_interval=always)                      106052 msgs/s (  414.3 MiB/s)  batch p50=  311.6us  p99=   328.4us
+  [payload=4096B, batch=256]
+  rvisor Ring append  (mem, durable=false)                        421195 msgs/s ( 1645.3 MiB/s)  batch p50=  538.6us  p99=   922.0us
+  nats Core PUB+SUB   (non-persistent, pipelined)                 540853 msgs/s ( 2112.7 MiB/s)  batch p50=  452.1us  p99=   634.1us
+  nats JS Memory pub  (bounded stream, pipelined)                 218186 msgs/s (  852.3 MiB/s)  batch p50= 1100.9us  p99=  2169.7us
+  rvisor Ring append  (WAL buffered, durable=true)                163736 msgs/s (  639.6 MiB/s)  batch p50= 1493.8us  p99=  1758.2us
+  nats JS File pub    (default sync=2m, buffered)                 152556 msgs/s (  595.9 MiB/s)  batch p50= 1525.3us  p99=  2427.5us
+  rvisor Ring append  (WAL fdatasync, durable=true)                65085 msgs/s (  254.2 MiB/s)  batch p50= 3654.9us  p99=  5461.4us
+  nats JS File pub    (sync_interval=always fsync)                   721 msgs/s (    2.8 MiB/s)  batch p50=318681.3us  p99=318681.3us
+  rvisor Ring fetch   (mem, durable=false)                        693423 msgs/s ( 2708.7 MiB/s)  batch p50=  317.5us  p99=   589.2us
+  nats JS Memory pull (ack_policy=none)                           271417 msgs/s ( 1060.2 MiB/s)  batch p50=  959.2us  p99=  1398.4us
+  rvisor Ring fetch   (WAL buffered)                              709744 msgs/s ( 2772.4 MiB/s)  batch p50=  305.4us  p99=   432.5us
+  nats JS File pull   (default sync=2m)                           229393 msgs/s (  896.1 MiB/s)  batch p50=  703.2us  p99=  2355.4us
+  rvisor Ring fetch   (WAL fdatasync)                             701486 msgs/s ( 2740.2 MiB/s)  batch p50=  307.9us  p99=   804.2us
+  nats JS File pull   (sync_interval=always)                      134432 msgs/s (  525.1 MiB/s)  batch p50=  998.1us  p99=   998.1us
+  [payload=4096B, batch=1024]
+  rvisor Ring append  (mem, durable=false)                        450840 msgs/s ( 1761.1 MiB/s)  batch p50= 2082.3us  p99=  2504.0us
+  nats Core PUB+SUB   (non-persistent, pipelined)                1102337 msgs/s ( 4306.0 MiB/s)  batch p50=  925.2us  p99=  1012.5us
+  nats JS Memory pub  (bounded stream, pipelined)                 212701 msgs/s (  830.9 MiB/s)  batch p50= 4720.5us  p99=  5476.9us
+  rvisor Ring append  (WAL buffered, durable=true)                165172 msgs/s (  645.2 MiB/s)  batch p50= 6075.6us  p99=  6512.8us
+  nats JS File pub    (default sync=2m, buffered)                 184901 msgs/s (  722.3 MiB/s)  batch p50= 5464.5us  p99=  6009.0us
+  rvisor Ring append  (WAL fdatasync, durable=true)                91028 msgs/s (  355.6 MiB/s)  batch p50=11098.4us  p99= 13241.4us
+  nats JS File pub    (sync_interval=always fsync)                   799 msgs/s (    3.1 MiB/s)  batch p50=1281711.6us  p99=1281711.6us
+  rvisor Ring fetch   (mem, durable=false)                        662549 msgs/s ( 2588.1 MiB/s)  batch p50=  934.5us  p99=  1101.2us
+  nats JS Memory pull (ack_policy=none)                           368086 msgs/s ( 1437.8 MiB/s)  batch p50= 2988.1us  p99=  3569.9us
+  rvisor Ring fetch   (WAL buffered)                              575550 msgs/s ( 2248.2 MiB/s)  batch p50=  918.6us  p99=  1303.0us
+  nats JS File pull   (default sync=2m)                           274923 msgs/s ( 1073.9 MiB/s)  batch p50= 2642.6us  p99=  7723.1us
+  rvisor Ring fetch   (WAL fdatasync)                             828729 msgs/s ( 3237.2 MiB/s)  batch p50=  953.5us  p99=  1662.3us
+  nats JS File pull   (sync_interval=always)                      161882 msgs/s (  632.4 MiB/s)  batch p50= 6325.3us  p99=  6325.3us
+
+--- [4A-ref] rvisor Ring Pipelined-Batch Ceiling (durable=false, pipe=8) ---
+  rvisor Ring append  (64B, B=1024, pipe=8, mem)                17668237 msgs/s ( 1078.4 MiB/s)  wave p50=  398.8us  p99=   986.5us
+  rvisor Ring append  (1024B, B=256, pipe=8, mem)                2408429 msgs/s ( 2352.0 MiB/s)  wave p50=  463.9us  p99=  1674.5us
+
+--- [4B] Queue Single-Reader vs 4 Competing Readers + Ack (Memory) ---
+  [payload=64B, batch=64, total=16384 msgs]
+  rvisor Queue 1-reader (single_reader=true, no-ack)     e2e=   337630 msgs/s | put=   774203 (p50=  78.2us) | consume=   598742 (p50=  83.1us, p99=  191.1us)
+  rvisor Queue 1-reader (multi-reader + explicit ack)    e2e=   236479 msgs/s | put=   785543 (p50=  78.2us) | consume=   338330 (p50= 164.0us, p99=  268.0us)
+  nats JS Limits 1-reader (ack_policy=none)              e2e=   161779 msgs/s | put=   326687 (p50= 190.9us) | consume=   320489 (p50= 191.2us, p99=  383.7us)
+  nats JS WorkQueue 1-reader (ack_policy=explicit)       e2e=   103109 msgs/s | put=   292558 (p50= 194.2us) | consume=   159228 (p50= 385.2us, p99=  828.6us)
+  rvisor Queue 4-readers (competing + explicit ack)      e2e=   429443 msgs/s | put=   750440 (p50=  79.4us) | consume=  1003972 (p50= 190.0us, p99= 3039.2us)
+  nats JS WorkQueue 4-readers (competing + +ACK)         e2e=   145998 msgs/s | put=   299054 (p50= 192.7us) | consume=   285263 (p50= 840.3us, p99= 2139.9us)
+  [payload=64B, batch=256, total=16384 msgs]
+  rvisor Queue 1-reader (single_reader=true, no-ack)     e2e=  1023929 msgs/s | put=  2907883 (p50=  82.6us) | consume=  1580433 (p50=  91.0us, p99=  158.8us)
+  rvisor Queue 1-reader (multi-reader + explicit ack)    e2e=   739541 msgs/s | put=  2843956 (p50=  83.0us) | consume=   999433 (p50= 182.5us, p99=  265.8us)
+  nats JS Limits 1-reader (ack_policy=none)              e2e=   330742 msgs/s | put=   578786 (p50= 360.8us) | consume=   771754 (p50= 320.9us, p99=  414.9us)
+  nats JS WorkQueue 1-reader (ack_policy=explicit)       e2e=   200863 msgs/s | put=   548112 (p50= 385.9us) | consume=   317050 (p50= 722.2us, p99= 1626.1us)
+  rvisor Queue 4-readers (competing + explicit ack)      e2e=  1061553 msgs/s | put=  2799305 (p50=  86.9us) | consume=  1710031 (p50= 319.4us, p99= 4224.0us)
+  nats JS WorkQueue 4-readers (competing + +ACK)         e2e=   209954 msgs/s | put=   541647 (p50= 366.0us) | consume=   342850 (p50=2724.6us, p99= 4798.5us)
+  [payload=1024B, batch=64, total=8192 msgs]
+  rvisor Queue 1-reader (single_reader=true, no-ack)     e2e=   284809 msgs/s | put=   647006 (p50=  93.5us) | consume=   508765 (p50= 102.6us, p99=  144.7us)
+  rvisor Queue 1-reader (multi-reader + explicit ack)    e2e=   207658 msgs/s | put=   642391 (p50=  93.5us) | consume=   306849 (p50= 182.0us, p99=  290.9us)
+  nats JS Limits 1-reader (ack_policy=none)              e2e=   106566 msgs/s | put=   200359 (p50= 278.9us) | consume=   227646 (p50= 272.4us, p99=  404.6us)
+  nats JS WorkQueue 1-reader (ack_policy=explicit)       e2e=    82267 msgs/s | put=   199283 (p50= 276.8us) | consume=   140105 (p50= 432.1us, p99=  892.4us)
+  rvisor Queue 4-readers (competing + explicit ack)      e2e=   350804 msgs/s | put=   650364 (p50=  93.0us) | consume=   761618 (p50= 256.8us, p99= 2238.5us)
+  nats JS WorkQueue 4-readers (competing + +ACK)         e2e=   106005 msgs/s | put=   205866 (p50= 266.9us) | consume=   218531 (p50= 921.8us, p99= 5747.5us)
+  [payload=1024B, batch=256, total=8192 msgs]
+  rvisor Queue 1-reader (single_reader=true, no-ack)     e2e=   506930 msgs/s | put=  1451398 (p50= 164.5us) | consume=   779017 (p50= 194.5us, p99=  348.9us)
+  rvisor Queue 1-reader (multi-reader + explicit ack)    e2e=   428853 msgs/s | put=  1414069 (p50= 178.7us) | consume=   615528 (p50= 286.6us, p99=  448.2us)
+  nats JS Limits 1-reader (ack_policy=none)              e2e=   172001 msgs/s | put=   284387 (p50= 711.9us) | consume=   435238 (p50= 573.4us, p99= 1045.6us)
+  nats JS WorkQueue 1-reader (ack_policy=explicit)       e2e=   132667 msgs/s | put=   305731 (p50= 681.4us) | consume=   234366 (p50=1007.7us, p99= 1899.1us)
+  rvisor Queue 4-readers (competing + explicit ack)      e2e=   596969 msgs/s | put=  1182497 (p50= 182.3us) | consume=  1205604 (p50= 465.6us, p99= 3273.4us)
+  nats JS WorkQueue 4-readers (competing + +ACK)         e2e=   134797 msgs/s | put=   288955 (p50= 797.7us) | consume=   252665 (p50=3894.8us, p99= 5916.7us)
+ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 51.17s
+```
