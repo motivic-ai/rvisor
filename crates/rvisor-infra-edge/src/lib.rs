@@ -8,6 +8,7 @@ pub mod control_stream;
 pub mod crypto;
 pub mod packet;
 pub mod port_blocks;
+pub mod proxy_tier;
 pub mod router;
 pub mod sni_proxy;
 pub mod tunnel;

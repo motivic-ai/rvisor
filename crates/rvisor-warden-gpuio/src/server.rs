@@ -17,59 +17,23 @@ use std::net::Shutdown;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, Path};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 
-use rvisor_protocol::JobId;
-
 use crate::arena::SharedArena;
+pub use crate::cli::BrokerConfig;
 use crate::error::{BrokerError, Result};
 use crate::poll::PollMonitor;
 use crate::protocol::{
-    AttachReply, AttachRole, BrokerFd, BrokerFdInfo, BrokerStateSnapshot, CommitReply,
-    DEFAULT_ARENA_BASE, DEFAULT_ARENA_SIZE, DEFAULT_MAX_IOCTL_PARAM_LEN, DEFAULT_WORKER_COUNT,
-    FdKind, IoctlResult, Request, Response, TransientMapInfo, TransientMappingId, WardenRole,
+    AttachReply, AttachRole, BrokerFd, BrokerFdInfo, BrokerStateSnapshot, CommitReply, FdKind,
+    IoctlResult, Request, Response, TransientMapInfo, TransientMappingId, WardenRole,
     negotiate_version,
 };
 use crate::ring::{IoctlJobRequest, IoctlRing};
 use crate::sys;
 use crate::uds::{UdsFrameReader, send_frame};
-
-/// Configuration for [`BrokerServer`].
-#[derive(Clone, Debug)]
-pub struct BrokerConfig {
-    /// Listening Unix domain socket path.
-    pub socket_path: PathBuf,
-    /// Owning sandbox/job identifier reported by `GetState` (defaults to [`JobId::ZERO`]).
-    pub job_id: JobId,
-    /// Fixed virtual address at which both broker and wardens map the shared arena.
-    pub arena_base: u64,
-    /// Size of the shared parameter arena in bytes (page-aligned, `>= 64 KiB`).
-    pub arena_size: usize,
-    /// Number of threads in the bounded blocking-ioctl worker pool.
-    pub workers: usize,
-    /// Maximum allowed ioctl parameter block length in bytes (default 1 MiB).
-    pub max_ioctl_param_len: u32,
-    /// Allowed absolute directory prefixes for `OpenDevice` (default `["/dev"]`).
-    pub allowed_prefixes: Vec<PathBuf>,
-}
-
-impl BrokerConfig {
-    /// Creates a [`BrokerConfig`] with sensible production defaults for `socket_path`.
-    pub fn new(socket_path: impl Into<PathBuf>) -> Self {
-        Self {
-            socket_path: socket_path.into(),
-            job_id: JobId::ZERO,
-            arena_base: DEFAULT_ARENA_BASE,
-            arena_size: DEFAULT_ARENA_SIZE,
-            workers: DEFAULT_WORKER_COUNT,
-            max_ioctl_param_len: DEFAULT_MAX_IOCTL_PARAM_LEN,
-            allowed_prefixes: vec![PathBuf::from("/dev")],
-        }
-    }
-}
 
 /// Pluggable host `ioctl` execution backend.
 ///

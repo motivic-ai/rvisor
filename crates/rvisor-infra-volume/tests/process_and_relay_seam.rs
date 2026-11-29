@@ -1,0 +1,367 @@
+#![forbid(unsafe_code)]
+
+//! End-to-end cross-crate and real-process seam tests connecting:
+//! - Real `rvisor-infra-volume` binary (`Stdio::null()` stdin, default `--listen`, `listening=`)
+//! - `rvisor-worker-pager::PagerDaemon` + `SocketVolumeRelayBackend` + `PagerClient`
+//! - `rvisor-warden-volume::SharedVolumeMount` + `RelayVolumeTransport`
+//! - Minimal `VolumeLog` adapter without `advance_term_for_test` + `VolumeError::NotLeader` wire code.
+
+use std::fs;
+use std::io::{BufRead, BufReader};
+use std::net::SocketAddr;
+use std::os::unix::fs::FileExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use rvisor_blob::{BlobClass, BlobId, LocalDirStore};
+use rvisor_infra_volume::{
+    LocalWalVolumeLog, LogEntry, ROOT_INODE, VolumeClient, VolumeConfig, VolumeError, VolumeLog,
+    VolumeRequest, VolumeRequestEnvelope, VolumeResponse, VolumeService, VolumeServiceConfig,
+};
+use rvisor_protocol::{JobId, LeaderTerm, PlacementEpoch};
+use rvisor_ring::MemfdRegion;
+use rvisor_warden_volume::{
+    BlobReader, BlobUploader, LockKind, LockResult, MountConfig, OpenFlags, RelayVolumeTransport,
+    SharedVolumeMount, VolumeClientError, wire_code,
+};
+use rvisor_worker_pager::{
+    PagerClient, PagerConfig, PagerDaemon, SandboxRegistration, SocketVolumeRelayBackend,
+};
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "rvisor-vol-relay-seam-{label}-{}-{n}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&path).expect("create temp dir");
+        Self(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+struct ChildGuard(Child);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Bridges `rvisor-warden-volume` extent blob reads/writes onto `rvisor-worker-pager::PagerClient`.
+struct PagerBlobBridge {
+    client: Arc<Mutex<PagerClient>>,
+}
+
+impl BlobUploader for PagerBlobBridge {
+    fn upload_extent_data(&self, bytes: &[u8]) -> Result<(BlobId, u32, u32), VolumeClientError> {
+        let memfd = MemfdRegion::create("vol-ext", bytes.len().max(4096))
+            .map_err(|e| VolumeClientError::BlobIo(e.to_string()))?;
+        memfd
+            .write_at(0, bytes)
+            .map_err(|e| VolumeClientError::BlobIo(e.to_string()))?;
+        let mut client = self.client.lock().unwrap_or_else(|e| e.into_inner());
+        let (blob_id, _meta) = client
+            .put_memfd(BlobClass::Data, &memfd, 0, bytes.len() as u64)
+            .map_err(|e| VolumeClientError::BlobIo(e.to_string()))?;
+        Ok((blob_id, 0, bytes.len() as u32))
+    }
+}
+
+impl BlobReader for PagerBlobBridge {
+    fn read_extent(
+        &self,
+        blob: &BlobId,
+        offset: u32,
+        len: u32,
+    ) -> Result<Vec<u8>, VolumeClientError> {
+        let mut client = self.client.lock().unwrap_or_else(|e| e.into_inner());
+        let resolved = client
+            .resolve_blob(*blob, u64::from(offset), u64::from(len))
+            .map_err(|e| VolumeClientError::BlobIo(e.to_string()))?;
+        let mut buf = vec![0u8; len as usize];
+        resolved
+            .file
+            .read_exact_at(&mut buf, u64::from(offset))
+            .map_err(|e| VolumeClientError::BlobIo(e.to_string()))?;
+        Ok(buf)
+    }
+}
+
+#[test]
+fn warden_volume_mount_through_pager_relay_to_real_volume_process() {
+    let tmp = TempDir::new("e2e");
+    let blob_dir = tmp.path().join("blobs");
+    let state_dir = tmp.path().join("vol-state");
+    let cache_dir = tmp.path().join("pager-cache");
+    let addr_file = tmp.path().join("volume.addr");
+    let pager_sock = tmp.path().join("pager.sock");
+    fs::create_dir_all(&blob_dir).unwrap();
+
+    // 1. Spawn the REAL `rvisor-infra-volume` binary with default `--listen` and `Stdio::null()`.
+    let bin = env!("CARGO_BIN_EXE_rvisor-infra-volume");
+    let mut child = Command::new(bin)
+        .args([
+            "--blob-dir",
+            blob_dir.to_str().unwrap(),
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "--addr-file",
+            addr_file.to_str().unwrap(),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("spawn rvisor-infra-volume");
+
+    let stdout = child.stdout.take().expect("piped stdout");
+    let mut guard = ChildGuard(child);
+
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    reader.read_line(&mut line).expect("read listening line");
+    let announced = line
+        .trim()
+        .strip_prefix("listening=")
+        .expect("stdout must start with listening=");
+    let vol_addr: SocketAddr = announced.parse().expect("valid SocketAddr");
+    assert_eq!(
+        fs::read_to_string(&addr_file).unwrap().trim(),
+        vol_addr.to_string()
+    );
+    assert!(guard.0.try_wait().unwrap().is_none());
+
+    // Create volume 42 using direct VolumeClient against the running process.
+    let volume_id = 42u64;
+    let mut admin_vol = VolumeClient::connect_tcp(vol_addr).unwrap();
+    let create_resp = admin_vol
+        .call(
+            0,
+            1,
+            VolumeRequest::CreateVolume {
+                volume_id,
+                config: VolumeConfig::default(),
+            },
+        )
+        .unwrap();
+    assert!(matches!(create_resp, VolumeResponse::VolumeCreated { .. }));
+
+    // 2. Start PagerDaemon wired with SocketVolumeRelayBackend pointing at the real volume process!
+    let store = Arc::new(LocalDirStore::open(&blob_dir).unwrap());
+    let pager = PagerDaemon::new(PagerConfig::new(&cache_dir), store)
+        .unwrap()
+        .with_volume_relay(Arc::new(
+            SocketVolumeRelayBackend::parse(&vol_addr.to_string()).unwrap(),
+        ));
+    let job1 = JobId::new(1, 101);
+    let job2 = JobId::new(1, 102);
+    pager
+        .register_sandbox(
+            SandboxRegistration::new(job1, 5, PlacementEpoch(1))
+                .with_volume_allowlist(vec![volume_id]),
+        )
+        .unwrap();
+    pager
+        .register_sandbox(
+            SandboxRegistration::new(job2, 5, PlacementEpoch(1))
+                .with_volume_allowlist(vec![volume_id]),
+        )
+        .unwrap();
+    pager.bind_unix(&pager_sock).unwrap();
+
+    // 3. Mount volume 42 in Sandbox 1 through SharedVolumeMount -> RelayVolumeTransport ->
+    //    PagerClient -> PagerDaemon -> SocketVolumeRelayBackend -> real rvisor-infra-volume!
+    let client1 = Arc::new(Mutex::new(
+        PagerClient::connect_unix(job1, &pager_sock).unwrap(),
+    ));
+    let c1_tx = Arc::clone(&client1);
+    let transport1 = RelayVolumeTransport::new(volume_id, move |vid, seq, frame| {
+        let mut c = c1_tx.lock().unwrap_or_else(|e| e.into_inner());
+        c.volume_relay_call(vid, seq, frame)
+            .map_err(|e| VolumeClientError::Disconnected(e.to_string()))
+    });
+    assert_eq!(transport1.handshake().unwrap(), 1);
+    let blobs1 = Arc::new(PagerBlobBridge {
+        client: Arc::clone(&client1),
+    });
+
+    let mount1 = SharedVolumeMount::mount(
+        MountConfig::new(volume_id, job1, PlacementEpoch(1)),
+        transport1,
+        Arc::clone(&blobs1),
+        blobs1,
+    )
+    .unwrap();
+
+    // Create, lock, write 8 KiB, unlock, and close (publishing data blobs via pager!).
+    let attr = mount1.create(ROOT_INODE, "hello.txt", 0o644, 0, 0).unwrap();
+    let handle1 = mount1.open(attr.inode, OpenFlags::READ_WRITE).unwrap();
+    assert_eq!(
+        mount1
+            .lock(attr.inode, 1, LockKind::Exclusive, 0, 8192)
+            .unwrap(),
+        LockResult::Acquired
+    );
+    let data: Vec<u8> = (0..8192u32).map(|i| ((i * 17) & 0xff) as u8).collect();
+    assert_eq!(mount1.write(handle1, 0, &data).unwrap(), data.len());
+    mount1.unlock(attr.inode, 1, 0, 8192).unwrap();
+    mount1.close(handle1).unwrap();
+
+    // 4. Mount volume 42 in Sandbox 2 and read back the exact bytes published by Sandbox 1!
+    let client2 = Arc::new(Mutex::new(
+        PagerClient::connect_unix(job2, &pager_sock).unwrap(),
+    ));
+    let c2_tx = Arc::clone(&client2);
+    let transport2 = RelayVolumeTransport::new(volume_id, move |vid, seq, frame| {
+        let mut c = c2_tx.lock().unwrap_or_else(|e| e.into_inner());
+        c.volume_relay_call(vid, seq, frame)
+            .map_err(|e| VolumeClientError::Disconnected(e.to_string()))
+    });
+    let blobs2 = Arc::new(PagerBlobBridge {
+        client: Arc::clone(&client2),
+    });
+    let mount2 = SharedVolumeMount::mount(
+        MountConfig::new(volume_id, job2, PlacementEpoch(1)),
+        transport2,
+        Arc::clone(&blobs2),
+        blobs2,
+    )
+    .unwrap();
+
+    let looked = mount2.lookup(ROOT_INODE, "hello.txt").unwrap();
+    assert_eq!(looked.size, data.len() as u64);
+    let handle2 = mount2.open(looked.inode, OpenFlags::READ_ONLY).unwrap();
+    let read_back = mount2.read(handle2, 0, data.len()).unwrap();
+    assert_eq!(read_back, data);
+    mount2.close(handle2).unwrap();
+
+    // 5. Security regression: Sandbox 2 attempting to use Sandbox 1's live `session_id` or call
+    //    admin `CreateVolume` through the pager relay MUST be rejected with Unauthorized!
+    let sid1 = mount1.session_info().session_id;
+    let hijack_frame =
+        rvisor_warden_volume::VolumeMessage::Request(rvisor_warden_volume::VolumeRequestEnvelope {
+            session_id: sid1,
+            seq: 999,
+            request: rvisor_warden_volume::VolumeRequest::Unlink {
+                parent: ROOT_INODE,
+                name: "hello.txt".into(),
+                is_dir: false,
+            },
+        })
+        .encode_frame(777)
+        .unwrap();
+    let mut c2 = client2.lock().unwrap_or_else(|e| e.into_inner());
+    assert!(matches!(
+        c2.volume_relay_call(volume_id, 999, &hijack_frame),
+        Err(rvisor_worker_pager::PagerError::Unauthorized(_))
+    ));
+    let admin_create_frame = rvisor_infra_volume::VolumeMessage::Request(VolumeRequestEnvelope {
+        session_id: 0,
+        seq: 1000,
+        request: VolumeRequest::CreateVolume {
+            volume_id: 9999,
+            config: VolumeConfig::default(),
+        },
+    })
+    .encode_frame(778)
+    .unwrap();
+    assert!(matches!(
+        c2.volume_relay_call(volume_id, 1000, &admin_create_frame),
+        Err(rvisor_worker_pager::PagerError::Unauthorized(_))
+    ));
+    drop(c2);
+
+    pager.shutdown();
+}
+
+/// Minimal production-like `VolumeLog` adapter proving `advance_term_for_test` is NOT required
+/// (seam with `rvisor-infra-log::raft::ReplicatedLog`) and `VolumeError::NotLeader` surfaces cleanly.
+struct FollowerOrLeaderLog {
+    is_leader: bool,
+    inner: LocalWalVolumeLog,
+}
+
+impl VolumeLog for FollowerOrLeaderLog {
+    fn append(&self, payload: &[u8]) -> Result<u64, VolumeError> {
+        if !self.is_leader {
+            return Err(VolumeError::NotLeader {
+                leader_hint: Some("127.0.0.1:9001".into()),
+                term: self.inner.leader_term(),
+            });
+        }
+        self.inner.append(payload)
+    }
+
+    fn replay_from(&self, from_index: u64) -> Result<Vec<LogEntry>, VolumeError> {
+        self.inner.replay_from(from_index)
+    }
+
+    fn leader_term(&self) -> LeaderTerm {
+        self.inner.leader_term()
+    }
+
+    fn compact_up_to(&self, up_to_index: u64) -> Result<(), VolumeError> {
+        self.inner.compact_up_to(up_to_index)
+    }
+
+    fn last_index(&self) -> u64 {
+        self.inner.last_index()
+    }
+}
+
+#[test]
+fn volume_log_default_advance_term_and_not_leader_wire_mapping() {
+    let tmp = TempDir::new("raft-seam");
+    let store = Arc::new(LocalDirStore::open(tmp.path().join("blobs")).unwrap());
+    let follower_log = Arc::new(FollowerOrLeaderLog {
+        is_leader: false,
+        inner: LocalWalVolumeLog::in_memory(),
+    });
+    assert_eq!(follower_log.advance_term_for_test(), LeaderTerm(1));
+
+    let svc = VolumeService::open(
+        store,
+        follower_log,
+        Arc::new(rvisor_infra_volume::SystemClock),
+        None,
+        VolumeServiceConfig::default(),
+    )
+    .unwrap();
+
+    let err = svc
+        .execute(VolumeRequestEnvelope {
+            session_id: 0,
+            seq: 1,
+            request: VolumeRequest::CreateVolume {
+                volume_id: 7,
+                config: VolumeConfig::default(),
+            },
+        })
+        .unwrap_err();
+    assert!(matches!(err, VolumeError::NotLeader { .. }));
+    assert_eq!(err.wire_code(), wire_code::NOT_LEADER);
+
+    let client_err = VolumeClientError::from_wire_error(rvisor_warden_volume::WireVolumeError {
+        code: err.wire_code(),
+        message: err.to_string(),
+    });
+    assert!(client_err.is_not_leader());
+    assert_eq!(client_err.to_wire_error().code, wire_code::NOT_LEADER);
+}

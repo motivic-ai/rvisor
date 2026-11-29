@@ -7,7 +7,13 @@
 pub mod arm64;
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-pub use arm64::{PtraceAddressSpace, PtracePlatform, PtraceVcpu};
+pub use arm64::PtracePlatform;
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub mod x86_64;
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub use x86_64::PtracePlatform;
 
 use rvisor_kernel_abi::mm::{PROT_EXEC, PROT_NONE, PROT_READ, PROT_WRITE};
 use rvisor_kernel_arch::AddressSpaceLayout;
@@ -110,7 +116,7 @@ pub(crate) fn resolve_map_source(
     }
 
     let (entry, fd_guard) = registry
-        .get_with_guard(run.backing)
+        .get_with_guard(run.region)
         .ok_or(PlatformError::InvalidArgument)?;
 
     if entry.fd < 0 || entry.len == 0 {
