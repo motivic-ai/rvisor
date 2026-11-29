@@ -7,10 +7,12 @@ use rvisor_protocol::{
     JobId, JobKind, JobLimits, JobRuntime, JobTier, JoinRequest, JoinResponse, LeaderTerm,
     LeaseTerm, MAX_FRAME_PAYLOAD_LEN, MIN_SUPPORTED_PROTOCOL_VERSION, MIN_SUPPORTED_RECORD_VERSION,
     PROTOCOL_VERSION, PlacementEpoch, PlacementKind, PlacementRecord, PreemptionOutcome,
-    RECORD_VERSION, ReadyOutcome, RefusalReason, SpawnAdmitReply, SpawnBatch, SpawnItem, SpawnMode,
-    SpawnReadyEvent, SpawnSource, TerminateRequest, TerminateResponse, TerminateStatus,
-    WardenControlMessage, WardenStartColdBoot, WardenStatus, WardenTerminate, WireError,
-    WorkerMessage, is_supported_record_version, is_supported_version, negotiate_protocol_version,
+    RECORD_VERSION, ReadyOutcome, RefusalReason, SnapshotMode, SnapshotParts, SpawnAdmitReply,
+    SpawnBatch, SpawnItem, SpawnMode, SpawnReadyEvent, SpawnSource, TerminateRequest,
+    TerminateResponse, TerminateStatus, WardenControlMessage, WardenSnapshot,
+    WardenSnapshotCommitted, WardenStartColdBoot, WardenStartFromManifest, WardenStatus,
+    WardenTerminate, WireError, WorkerMessage, is_supported_record_version, is_supported_version,
+    negotiate_protocol_version,
 };
 
 #[test]
@@ -465,8 +467,8 @@ fn versioning_negotiation_frame_cap_and_blob_tag_validation() {
 #[test]
 fn protocol_v2_messages_round_trip_and_v1_rejects_v2_only_messages() {
     use rvisor_protocol::{
-        LeaseRenewRequest, LeaseRenewResponse, ShardWatermark, SnapshotMode, SnapshotParts,
-        SnapshotRequest, SnapshotResponse, SnapshotStatus, TelemetryBatch,
+        LeaseRenewRequest, LeaseRenewResponse, ShardWatermark, SnapshotRequest, SnapshotResponse,
+        SnapshotStatus, TelemetryBatch,
     };
 
     assert_eq!(PROTOCOL_VERSION, 2);
@@ -566,12 +568,36 @@ fn protocol_v2_messages_round_trip_and_v1_rejects_v2_only_messages() {
         );
     }
 
-    // WardenControlMessage v2 RenewLease / RenewLeaseAck round-trip and v1 rejection.
+    // WardenControlMessage v2-only messages round-trip and are rejected at v1.
+    let manifest = BlobId::new(
+        BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
+        [0x6D; 32],
+    );
     for (i, msg) in [
         WardenControlMessage::RenewLease {
             lease_deadline_ms: 45_000,
         },
         WardenControlMessage::RenewLeaseAck,
+        WardenControlMessage::StartFromManifest(WardenStartFromManifest {
+            job_id: JobId::new(4, 9),
+            worker_id: 77,
+            attempt: Attempt(2),
+            epoch: PlacementEpoch(5),
+            manifest,
+            spec_blob: BlobId::ZERO,
+            mode: SpawnMode::Clone,
+            lease_deadline_ms: 12_000,
+        }),
+        WardenControlMessage::Snapshot(WardenSnapshot {
+            epoch: PlacementEpoch(5),
+            mode: SnapshotMode::Stop,
+            parts: SnapshotParts::FS_AND_MEMORY,
+        }),
+        WardenControlMessage::SnapshotCommitted(WardenSnapshotCommitted {
+            manifest,
+            captured_parts: SnapshotParts::FS_AND_MEMORY,
+            bytes_written: 1 << 20,
+        }),
     ]
     .iter()
     .enumerate()
@@ -593,6 +619,39 @@ fn protocol_v2_messages_round_trip_and_v1_rejects_v2_only_messages() {
         );
     }
 
+    assert_eq!(
+        WardenControlMessage::SnapshotCommitted(WardenSnapshotCommitted {
+            manifest,
+            captured_parts: SnapshotParts::NONE,
+            bytes_written: 0,
+        })
+        .encode_frame(1),
+        Err(WireError::InvalidField(
+            "warden_snapshot_committed.captured_parts"
+        ))
+    );
+    let start = WardenControlMessage::StartFromManifest(WardenStartFromManifest {
+        job_id: JobId::new(4, 9),
+        worker_id: 77,
+        attempt: Attempt(2),
+        epoch: PlacementEpoch(5),
+        manifest,
+        spec_blob: BlobId::ZERO,
+        mode: SpawnMode::Resume,
+        lease_deadline_ms: 12_000,
+    })
+    .encode_frame(3)
+    .unwrap();
+    let mut bad_mode = start.clone();
+    bad_mode[FrameHeader::WIRE_LEN + 10 + 8 + 4 + 8 + 33 + 33] = 7;
+    assert_eq!(
+        WardenControlMessage::decode_frame(&bad_mode),
+        Err(WireError::InvalidDiscriminant {
+            field: "warden_start_from_manifest.mode",
+            value: 7,
+        })
+    );
+
     // Wire v1 messages continue to round-trip identically under version 1 (N - 1).
     let v1_ready = WardenControlMessage::Ready
         .encode_frame_with_version(1, 77)
@@ -604,9 +663,7 @@ fn protocol_v2_messages_round_trip_and_v1_rejects_v2_only_messages() {
 
 #[test]
 fn snapshot_parts_validation_enforced_on_encode_and_decode() {
-    use rvisor_protocol::{
-        SnapshotMode, SnapshotParts, SnapshotRequest, SnapshotResponse, SnapshotStatus,
-    };
+    use rvisor_protocol::{SnapshotRequest, SnapshotResponse, SnapshotStatus};
 
     assert_eq!(SnapshotParts::FILESYSTEM.0, 0x01);
     assert_eq!(SnapshotParts::MEMORY.0, 0x02);
