@@ -22,7 +22,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use rvisor_kernel_abi::errno::Errno;
-use rvisor_kernel_abi::signal::{SIGKILL, SIGSEGV, SIGSTOP, SIGTERM, SigInfo, SigSet};
+use rvisor_kernel_abi::signal::{SIGCONT, SIGKILL, SIGSEGV, SIGSTOP, SIGTERM, SigInfo, SigSet};
 use rvisor_kernel_arch::arm64::{Arm64, FpState as Arm64FpState, Regs as Arm64Regs};
 use rvisor_kernel_arch::x86_64::{FpState as X86_64FpState, Regs as X86_64Regs, X86_64};
 use rvisor_kernel_arch::{Arch, ArchKind, Regs as PlatformRegs, SignalFrameLayout};
@@ -1160,9 +1160,12 @@ fn wait_while_stopped(
         }
     }
     let saved_blocked = tasks.blocked_mask(&owner);
-    // Only `SIGKILL` and `SIGSTOP` stay deliverable while stopped; the continue
-    // wakes the task explicitly.
-    let stop_wait_mask = SigSet(!0).without_uncatchable();
+    // Unrelated signals stay queued while stopped. `SIGCONT` keeps the guest's own
+    // mask, so a generated `SIGCONT` stays pending exactly when the guest blocks
+    // it; the continue itself wakes the task explicitly.
+    let stop_wait_mask = SigSet(!SigSet::of(SIGCONT).0)
+        .union(saved_blocked)
+        .without_uncatchable();
 
     loop {
         // 1. Restore real blocked mask before parking at STW safe point so

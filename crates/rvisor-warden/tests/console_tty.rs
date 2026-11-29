@@ -788,7 +788,7 @@ fn nonblocking_stdout_loses_no_output() {
 fn tty_teardown_does_not_wait_for_a_stalled_stdout() {
     let Some(elf) = busybox() else { return };
     let dir = TempDir::with_busybox(&elf);
-    let (_reader, writer) = std::io::pipe().unwrap();
+    let (reader, writer) = std::io::pipe().unwrap();
     let mut warden = Warden::spawn(
         &dir,
         &[
@@ -802,7 +802,12 @@ fn tty_teardown_does_not_wait_for_a_stalled_stdout() {
         Stdio::null(),
         Stdio::from(writer),
     );
-    thread::sleep(Duration::from_millis(1000));
+    let deadline = Instant::now() + WAIT;
+    while rustix::io::ioctl_fionread(&reader).unwrap() < 60_000 {
+        assert!(Instant::now() < deadline, "stdout never filled");
+        thread::sleep(Duration::from_millis(20));
+    }
+    thread::sleep(Duration::from_millis(300));
     for _ in 0..2 {
         kill_process(warden.pid(), Signal::TERM).unwrap();
         thread::sleep(Duration::from_millis(200));
