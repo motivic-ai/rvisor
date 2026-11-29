@@ -35,16 +35,18 @@
 use std::fmt;
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use rvisor_ring::{
     DEFAULT_SPIN_ITERS, FRAME_ALIGN, MIN_NIC_FRAME_META_VERSION, NIC_DEFAULT_CAPACITY,
     NIC_FLAG_CONTROL_ENDPOINT, NIC_FLAG_DEDICATED_INGRESS, NIC_FLAG_EGRESS, NIC_FLAG_GSO,
-    NIC_FLAG_RX_CSUM, NIC_FLAG_TX_CSUM, NIC_FRAME_META_LEN, NIC_FRAME_META_VERSION, NicFrameMeta,
-    PeerCred, RingConfig, RingConsumer, RingEndpoint, RingError, RingPair, RingPairConfig,
-    RingProducer, StandbyRingConsumer, StandbyRingProducer, peer_cred, recv_all_fds, send_all_fds,
+    NIC_FLAG_RX_CSUM, NIC_FLAG_TX_CSUM, NIC_FRAME_META_LEN, NIC_FRAME_META_VERSION,
+    NIC_MAX_GSO_PAYLOAD_LEN, NicFrameMeta, PeerCred, RingConfig, RingConsumer, RingEndpoint,
+    RingError, RingPair, RingPairConfig, RingProducer, StandbyRingConsumer, StandbyRingProducer,
+    peer_cred, recv_all_fds, send_all_fds,
 };
 
 use crate::nic::{
@@ -1061,6 +1063,91 @@ impl WardenShmTx {
         Ok(())
     }
 
+    /// Blocking send of a raw packet framed with [`rvisor_ring::NicFrameMeta`] using adaptive
+    /// spin + `eventfd` wakeup up to `timeout`.
+    pub fn send_meta_blocking(
+        &mut self,
+        meta: NicFrameMeta,
+        packet: &[u8],
+        timeout: Option<Duration>,
+    ) -> Result<(), ShmNicError> {
+        if packet.len() != meta.payload_len as usize {
+            return Err(ShmNicError::Ring(RingError::Protocol(
+                "NicFrameMeta payload_len does not match packet length",
+            )));
+        }
+        let hdr = meta.encode()?;
+        self.scratch.clear();
+        self.scratch.reserve(NIC_FRAME_META_LEN + packet.len());
+        self.scratch.extend_from_slice(&hdr);
+        self.scratch.extend_from_slice(packet);
+        self.tx.push_blocking(&self.scratch, timeout)?;
+        Ok(())
+    }
+
+    /// Internal pump TX helper: sends `<= NIC_MAX_GSO_PAYLOAD_LEN` frames using 16-byte
+    /// `NicFrameMeta` framing and `65_537..=MAX_NIC_PAYLOAD_LEN` GSO super-packets using 32-byte
+    /// `VirtNicFrameHeader` framing (zero steady-state heap allocation), backing off cleanly via
+    /// `push_blocking` when `RingError::Full` is encountered and `backpressure_timeout` is `Some`.
+    fn send_meta_or_wait(
+        &mut self,
+        meta: NicFrameMeta,
+        packet: &[u8],
+        backpressure_timeout: Option<Duration>,
+    ) -> Result<(), ShmNicError> {
+        if packet.len() != meta.payload_len as usize {
+            return Err(ShmNicError::Ring(RingError::Protocol(
+                "NicFrameMeta payload_len does not match packet length",
+            )));
+        }
+
+        let used_virt_header = if packet.len() <= NIC_MAX_GSO_PAYLOAD_LEN as usize {
+            let hdr = meta.encode()?;
+            self.scratch.clear();
+            self.scratch.reserve(NIC_FRAME_META_LEN + packet.len());
+            self.scratch.extend_from_slice(&hdr);
+            self.scratch.extend_from_slice(packet);
+            false
+        } else if packet.len() <= MAX_NIC_PAYLOAD_LEN {
+            // Validate version, known flags, and GSO invariants via `NicFrameMeta::validate`.
+            NicFrameMeta {
+                payload_len: 0,
+                ..meta
+            }
+            .validate()?;
+            let mut hdr = virt_header_from_meta(meta, packet);
+            hdr.seq = self.next_seq;
+            let hdr_bytes = hdr.encode()?;
+            self.scratch.clear();
+            self.scratch
+                .reserve(VirtNicFrameHeader::WIRE_LEN + packet.len());
+            self.scratch.extend_from_slice(&hdr_bytes);
+            self.scratch.extend_from_slice(packet);
+            true
+        } else {
+            return Err(ShmNicError::InvalidFrame(NicError::PayloadTooLarge(
+                packet.len(),
+            )));
+        };
+
+        let push_res = match self.tx.try_push(&self.scratch) {
+            Ok(()) => Ok(()),
+            Err(RingError::Full) => {
+                if let Some(timeout) = backpressure_timeout {
+                    self.tx.push_blocking(&self.scratch, Some(timeout))
+                } else {
+                    Err(RingError::Full)
+                }
+            }
+            Err(err) => Err(err),
+        };
+        push_res?;
+        if used_virt_header {
+            self.next_seq = self.next_seq.wrapping_add(1);
+        }
+        Ok(())
+    }
+
     /// Non-blocking batch send from the warden to the switch.
     ///
     /// Returns `Ok(n)` (`n >= 1`) when at least one frame was pushed, `Ok(0)` for an empty slice,
@@ -1417,6 +1504,17 @@ impl WardenShmNicHandle {
         self.tx.tx_send_meta(meta, packet)
     }
 
+    /// Blocking send of a packet framed with [`rvisor_ring::NicFrameMeta`] using adaptive spin +
+    /// `eventfd` wakeup.
+    pub fn send_meta_blocking(
+        &mut self,
+        meta: NicFrameMeta,
+        packet: &[u8],
+        timeout: Option<Duration>,
+    ) -> Result<(), ShmNicError> {
+        self.tx.send_meta_blocking(meta, packet, timeout)
+    }
+
     /// Non-blocking batch send of frames to the switch.
     pub fn tx_send_batch(&mut self, frames: &[NicFrame]) -> Result<usize, ShmNicError> {
         self.tx.tx_send_batch(frames)
@@ -1710,4 +1808,706 @@ impl StandbyWardenShmNic {
     pub fn peer_cred(&self) -> Result<PeerCred, ShmNicError> {
         Ok(peer_cred(self.fd_sock.as_fd())?)
     }
+}
+
+// ============================================================================
+// Warden-Side Event-Driven Shared-Memory NIC Pump (`WardenShmNicPump`)
+// ============================================================================
+
+/// Default RX batch size drained per wakeup in [`WardenShmNicPump`].
+const DEFAULT_PUMP_RX_BATCH_SIZE: usize = 64;
+
+/// Default fallback timeout for [`WardenShmRx::recv_blocking_into`] so shutdown/snapshot checks
+/// remain bounded even when the host switch keeps the RX ring open and idle.
+const DEFAULT_PUMP_RX_POLL_TIMEOUT: Duration = Duration::from_millis(25);
+
+/// Maximum per-frame blocking wait on TX `RingError::Full` backpressure before yielding back to
+/// the pump loop to re-check shutdown state.
+const TX_BACKPRESSURE_WAIT: Duration = Duration::from_millis(5);
+
+/// Short interruptible condvar wait between backpressure retries when the host switch is stalled.
+const TX_BACKPRESSURE_RETRY: Duration = Duration::from_millis(2);
+
+/// Stack-allocated batch descriptor capacity avoiding heap allocation on the steady-state RX path.
+const RX_STACK_BATCH: usize = 64;
+
+const EMPTY_NIC_META: NicFrameMeta = NicFrameMeta::new(0, 0, 0);
+const EMPTY_SLICE: &[u8] = &[];
+
+/// Object-safe warden-side network stack driver bridged by [`WardenShmNicPump`].
+///
+/// Decouples [`WardenShmNicPump`] from `rvisor-kernel-net` so `rvisor-worker-switch` stays free
+/// of kernel-tier dependencies while `rvisor-warden` can wire `rvisor-kernel-net::NetSubsystem`
+/// directly onto shared-memory `rvisor-ring` virtual NICs.
+pub trait WardenNicDriver: Send + Sync {
+    /// Deliver a batch of decoded RX frames from the host switch into the guest network stack.
+    fn process_rx_batch(&self, frames: &[(NicFrameMeta, &[u8])]);
+
+    /// Drain outbound TX frames from the guest network stack, invoking `emit` for each frame.
+    ///
+    /// Returns the number of frames accepted by `emit`. When `emit` returns `Err(err)` (for
+    /// example [`ShmNicError::is_would_block`] on ring backpressure or [`ShmNicError::is_closed`]),
+    /// the driver should stop draining and retain unsent frames for the next wakeup.
+    #[allow(clippy::type_complexity)]
+    fn drain_tx_batch(
+        &self,
+        emit: &mut dyn FnMut(NicFrameMeta, &[u8]) -> Result<(), ShmNicError>,
+    ) -> usize;
+
+    /// Advance network stack timers (TCP RTO, delayed ACK, keepalive, TIME_WAIT, reassembly).
+    fn poll_timers(&self);
+
+    /// Return the remaining duration until the next armed timer expires, or `None` when no timers
+    /// are pending so the TX/timer thread parks indefinitely with zero idle CPU burn.
+    fn next_timer_wait(&self) -> Option<Duration>;
+}
+
+/// Configuration for [`WardenShmNicPump`].
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct WardenNicPumpConfig {
+    /// Maximum number of RX frames batched into a single [`WardenNicDriver::process_rx_batch`]
+    /// call. Values of `0` are clamped to `1`. Defaults to `64`.
+    pub rx_batch_size: usize,
+    /// Fallback timeout passed to [`WardenShmRx::recv_blocking_into`] so shutdown and snapshot
+    /// pause remain bounded while the switch ring is open and idle. Normal RX frames wake
+    /// immediately in microseconds via `rvisor-ring`'s `eventfd`.
+    ///
+    /// Values of [`Duration::ZERO`] fall back to `25 ms`. Defaults to `25 ms`.
+    pub rx_poll_timeout: Duration,
+    /// Optional fallback timer poll interval used only when [`WardenNicDriver::next_timer_wait`]
+    /// returns `None`.
+    ///
+    /// Defaults to `None` (zero idle CPU wakeups when no timers are armed).
+    pub default_timer_interval: Option<Duration>,
+}
+
+impl Default for WardenNicPumpConfig {
+    fn default() -> Self {
+        Self {
+            rx_batch_size: DEFAULT_PUMP_RX_BATCH_SIZE,
+            rx_poll_timeout: DEFAULT_PUMP_RX_POLL_TIMEOUT,
+            default_timer_interval: None,
+        }
+    }
+}
+
+/// Runtime counter snapshot maintained by [`WardenShmNicPump`].
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub struct WardenNicPumpStats {
+    /// Total valid RX frames delivered to [`WardenNicDriver::process_rx_batch`].
+    pub rx_frames: u64,
+    /// Total RX packet payload bytes delivered to [`WardenNicDriver::process_rx_batch`].
+    pub rx_bytes: u64,
+    /// Total TX frames successfully pushed into the shared-memory TX ring.
+    pub tx_frames: u64,
+    /// Total TX packet payload bytes successfully pushed into the shared-memory TX ring.
+    pub tx_bytes: u64,
+    /// Total [`WardenNicDriver::poll_timers`] invocations performed by the TX/timer thread.
+    pub timer_polls: u64,
+    /// Total TX wakeup notifications triggered via [`WardenShmNicPump::wake_tx`],
+    /// [`WardenShmNicPump::tx_waker`], or post-RX wakeups.
+    pub tx_wakeups: u64,
+}
+
+#[derive(Copy, Clone, Debug)]
+struct TxLoopControl {
+    tx_pending: bool,
+    stop: bool,
+}
+
+struct TxWakeState {
+    control: Mutex<TxLoopControl>,
+    cvar: Condvar,
+    tx_wakeups: AtomicU64,
+}
+
+impl TxWakeState {
+    fn new() -> Self {
+        Self {
+            control: Mutex::new(TxLoopControl {
+                tx_pending: false,
+                stop: false,
+            }),
+            cvar: Condvar::new(),
+            tx_wakeups: AtomicU64::new(0),
+        }
+    }
+
+    fn wake(&self) {
+        self.tx_wakeups.fetch_add(1, Ordering::Relaxed);
+        let mut ctrl = self.control.lock().unwrap_or_else(|e| e.into_inner());
+        ctrl.tx_pending = true;
+        self.cvar.notify_one();
+    }
+
+    fn stop(&self) {
+        let mut ctrl = self.control.lock().unwrap_or_else(|e| e.into_inner());
+        ctrl.stop = true;
+        self.cvar.notify_all();
+    }
+
+    fn is_stopping(&self) -> bool {
+        self.control.lock().unwrap_or_else(|e| e.into_inner()).stop
+    }
+
+    /// Waits up to `timeout` for either stop or a TX wakeup, returning `true` if stopping.
+    fn wait_for_retry(&self, timeout: Duration) -> bool {
+        let mut ctrl = self.control.lock().unwrap_or_else(|e| e.into_inner());
+        if ctrl.stop {
+            return true;
+        }
+        if !timeout.is_zero() {
+            let (new_ctrl, _) = self
+                .cvar
+                .wait_timeout(ctrl, timeout)
+                .unwrap_or_else(|e| e.into_inner());
+            ctrl = new_ctrl;
+        }
+        if ctrl.tx_pending {
+            ctrl.tx_pending = false;
+        }
+        ctrl.stop
+    }
+}
+
+struct PumpShared {
+    rx_stop: AtomicBool,
+    rx_consumer_idx: AtomicU64,
+    rx_frames: AtomicU64,
+    rx_bytes: AtomicU64,
+    tx_frames: AtomicU64,
+    tx_bytes: AtomicU64,
+    timer_polls: AtomicU64,
+    tx_wake: Arc<TxWakeState>,
+}
+
+/// Reusable warden-side event-driven shared-memory NIC pump bridging [`WardenShmNicHandle`] to
+/// any [`WardenNicDriver`] with zero busy-spin polling, microsecond `eventfd` RX wakeup,
+/// condvar-parked TX + timer wheel, and exact live-migration cursor handoff.
+pub struct WardenShmNicPump {
+    driver: Arc<dyn WardenNicDriver>,
+    shared: Arc<PumpShared>,
+    rx_thread: Option<JoinHandle<WardenShmRx>>,
+    tx_thread: Option<JoinHandle<WardenShmTx>>,
+    /// Retained after [`Self::pause_for_snapshot`] so the switch's [`SharedMemNicPort`] stays open
+    /// (without `STATE_CLOSED`) while the switch flushes GRO buckets and drains unconsumed RX
+    /// frames via [`SharedMemNicPort::drain_rx_from_checked`]. Dropped on [`Self::shutdown`] or
+    /// [`Drop`].
+    paused_halves: Option<(WardenShmTx, WardenShmRx)>,
+    /// Companion Unix domain socket retained for the pump's lifetime (`SO_PEERCRED` / peer state).
+    fd_sock: OwnedFd,
+}
+
+impl fmt::Debug for WardenShmNicPump {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WardenShmNicPump")
+            .field("running", &self.is_running())
+            .field("rx_consumer_idx", &self.rx_consumer_idx())
+            .field("stats", &self.stats())
+            .finish()
+    }
+}
+
+impl WardenShmNicPump {
+    /// Split `handle` into independent TX and RX rings and spawn the event-driven
+    /// `rvisor-warden-nic-rx` and `rvisor-warden-nic-tx` pump threads.
+    pub fn spawn(
+        handle: WardenShmNicHandle,
+        driver: Arc<dyn WardenNicDriver>,
+        config: WardenNicPumpConfig,
+    ) -> Result<Self, ShmNicError> {
+        let rx_batch_size = config.rx_batch_size.max(1);
+        let rx_poll_timeout = if config.rx_poll_timeout.is_zero() {
+            DEFAULT_PUMP_RX_POLL_TIMEOUT
+        } else {
+            config.rx_poll_timeout
+        };
+        let default_timer_interval = config.default_timer_interval.map(|d| {
+            if d.is_zero() {
+                Duration::from_millis(1)
+            } else {
+                d
+            }
+        });
+
+        let (tx, rx, fd_sock) = handle.split();
+        let initial_rx_idx = rx.rx_consumer_idx();
+
+        let shared = Arc::new(PumpShared {
+            rx_stop: AtomicBool::new(false),
+            rx_consumer_idx: AtomicU64::new(initial_rx_idx),
+            rx_frames: AtomicU64::new(0),
+            rx_bytes: AtomicU64::new(0),
+            tx_frames: AtomicU64::new(0),
+            tx_bytes: AtomicU64::new(0),
+            timer_polls: AtomicU64::new(0),
+            tx_wake: Arc::new(TxWakeState::new()),
+        });
+
+        let rx_driver = Arc::clone(&driver);
+        let rx_shared = Arc::clone(&shared);
+        let rx_thread = thread::Builder::new()
+            .name("rvisor-warden-nic-rx".to_owned())
+            .spawn(move || run_rx_loop(rx, rx_driver, rx_shared, rx_batch_size, rx_poll_timeout))?;
+
+        let tx_driver = Arc::clone(&driver);
+        let tx_shared = Arc::clone(&shared);
+        let tx_thread = match thread::Builder::new()
+            .name("rvisor-warden-nic-tx".to_owned())
+            .spawn(move || run_tx_loop(tx, tx_driver, tx_shared, default_timer_interval))
+        {
+            Ok(handle) => handle,
+            Err(err) => {
+                shared.rx_stop.store(true, Ordering::Release);
+                let _ = rx_thread.join();
+                return Err(ShmNicError::from(err));
+            }
+        };
+
+        Ok(Self {
+            driver,
+            shared,
+            rx_thread: Some(rx_thread),
+            tx_thread: Some(tx_thread),
+            paused_halves: None,
+            fd_sock,
+        })
+    }
+
+    /// Convenience constructor using [`WardenNicPumpConfig::default`].
+    pub fn spawn_default(
+        handle: WardenShmNicHandle,
+        driver: Arc<dyn WardenNicDriver>,
+    ) -> Result<Self, ShmNicError> {
+        Self::spawn(handle, driver, WardenNicPumpConfig::default())
+    }
+
+    /// Return a cloneable TX wakeup closure suitable for passing straight into
+    /// `rvisor-kernel-net::NetSubsystem::set_tx_waker(...)`.
+    pub fn tx_waker(&self) -> Arc<dyn Fn() + Send + Sync> {
+        let wake_state = Arc::clone(&self.shared.tx_wake);
+        Arc::new(move || wake_state.wake())
+    }
+
+    /// Immediately wake the TX/timer thread to drain outbound frames or re-evaluate timers.
+    pub fn wake_tx(&self) {
+        self.shared.tx_wake.wake();
+    }
+
+    /// Return the latest published exact monotonic RX ring byte cursor (`WardenShmRx::rx_consumer_idx`).
+    pub fn rx_consumer_idx(&self) -> u64 {
+        self.shared.rx_consumer_idx.load(Ordering::Acquire)
+    }
+
+    /// Return a snapshot of runtime RX/TX/timer/wakeup counters.
+    pub fn stats(&self) -> WardenNicPumpStats {
+        WardenNicPumpStats {
+            rx_frames: self.shared.rx_frames.load(Ordering::Relaxed),
+            rx_bytes: self.shared.rx_bytes.load(Ordering::Relaxed),
+            tx_frames: self.shared.tx_frames.load(Ordering::Relaxed),
+            tx_bytes: self.shared.tx_bytes.load(Ordering::Relaxed),
+            timer_polls: self.shared.timer_polls.load(Ordering::Relaxed),
+            tx_wakeups: self.shared.tx_wake.tx_wakeups.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Returns `true` while either pump thread is still running.
+    pub fn is_running(&self) -> bool {
+        self.rx_thread.is_some() || self.tx_thread.is_some()
+    }
+
+    /// Query kernel-authenticated peer credentials (`SO_PEERCRED` on Linux) on the retained
+    /// companion Unix domain socket.
+    pub fn peer_cred(&self) -> Result<PeerCred, ShmNicError> {
+        Ok(peer_cred(self.fd_sock.as_fd())?)
+    }
+
+    /// Cleanly pause both pump threads for snapshot or M3/L4 live-migration cutover without
+    /// setting `STATE_CLOSED` on the shared rings, drain any remaining outbound TX frames, and
+    /// return the exact frozen `rx_consumer_idx` byte cursor suitable for
+    /// [`SharedMemNicPort::drain_rx_from_checked`].
+    ///
+    /// Stopping the RX thread first guarantees every frame popped from the RX ring has already
+    /// been delivered to [`WardenNicDriver::process_rx_batch`] (and any generated reply frames
+    /// flushed on TX before the TX thread exits), leaving all subsequent in-flight RX frames
+    /// untouched in the shared ring at offsets `>= cursor`.
+    ///
+    /// Idempotent: calling again returns the same frozen cursor.
+    pub fn pause_for_snapshot(&mut self) -> u64 {
+        if self.rx_thread.is_some() || self.tx_thread.is_some() {
+            // Stop RX first so no further RX frames can be popped or produce new TX replies.
+            self.shared.rx_stop.store(true, Ordering::Release);
+            let rx = self.rx_thread.take().and_then(|h| h.join().ok());
+            if let Some(ref rx_half) = rx {
+                self.shared
+                    .rx_consumer_idx
+                    .store(rx_half.rx_consumer_idx(), Ordering::Release);
+            }
+
+            // Now wake and stop TX; `run_tx_loop` runs a final non-blocking TX drain before exit.
+            self.shared.tx_wake.stop();
+            let tx = self.tx_thread.take().and_then(|h| h.join().ok());
+
+            if let (Some(tx_half), Some(rx_half)) = (tx, rx) {
+                self.paused_halves = Some((tx_half, rx_half));
+            }
+        } else if let Some((tx_half, _)) = self.paused_halves.as_mut() {
+            // Drain any additional outbound TX frames queued after an earlier pause.
+            let _ = drain_tx_into_ring(tx_half, self.driver.as_ref(), &self.shared, None);
+        }
+
+        self.shared.rx_consumer_idx.load(Ordering::Acquire)
+    }
+
+    /// Cleanly stop both pump threads, drop the underlying shared-memory ring halves (closing
+    /// both rings and waking the switch), and wait for both threads to exit.
+    ///
+    /// Idempotent and automatically invoked on [`Drop`].
+    pub fn shutdown(&mut self) {
+        self.shared.rx_stop.store(true, Ordering::Release);
+        let rx = self.rx_thread.take().and_then(|h| h.join().ok());
+        if let Some(ref rx_half) = rx {
+            self.shared
+                .rx_consumer_idx
+                .store(rx_half.rx_consumer_idx(), Ordering::Release);
+        }
+
+        self.shared.tx_wake.stop();
+        let tx = self.tx_thread.take().and_then(|h| h.join().ok());
+
+        // Dropping both ring halves sets `STATE_CLOSED` and wakes the switch cleanly.
+        drop(rx);
+        drop(tx);
+        self.paused_halves = None;
+    }
+}
+
+impl Drop for WardenShmNicPump {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+#[inline]
+fn rx_meta_from_header(header: &VirtNicFrameHeader, payload_len: usize) -> NicFrameMeta {
+    let mut flags: u16 = 0;
+    if header.flags.contains(NicFrameFlags::CSUM_TX_PARTIAL) {
+        flags |= NIC_FLAG_TX_CSUM;
+    }
+    if header.flags.contains(NicFrameFlags::CSUM_RX_VERIFIED) {
+        flags |= NIC_FLAG_RX_CSUM;
+    }
+    let gso_mss = if (header.flags.is_gso() || header.gso_mss > 0) && header.gso_mss > 0 {
+        flags |= NIC_FLAG_GSO;
+        header.gso_mss
+    } else {
+        0
+    };
+    if header.flags.contains(NicFrameFlags::DEDICATED_INGRESS) {
+        flags |= NIC_FLAG_DEDICATED_INGRESS;
+    }
+    if header.flags.contains(NicFrameFlags::CONTROL_ENDPOINT) {
+        flags |= NIC_FLAG_CONTROL_ENDPOINT;
+    }
+    NicFrameMeta::new(flags, gso_mss, payload_len as u32)
+}
+
+fn run_rx_loop(
+    mut rx: WardenShmRx,
+    driver: Arc<dyn WardenNicDriver>,
+    shared: Arc<PumpShared>,
+    batch_cap: usize,
+    rx_poll_timeout: Duration,
+) -> WardenShmRx {
+    let mut scratch_bufs: Vec<Vec<u8>> = (0..batch_cap).map(|_| Vec::new()).collect();
+    let mut metas: Vec<NicFrameMeta> = Vec::with_capacity(batch_cap);
+
+    while !shared.rx_stop.load(Ordering::Acquire) {
+        metas.clear();
+        let mut batch_bytes = 0u64;
+        let mut exit_after_batch = false;
+
+        let mut count = match rx.recv_blocking_into(&mut scratch_bufs[0], Some(rx_poll_timeout)) {
+            Ok(header) => {
+                let len = scratch_bufs[0].len();
+                metas.push(rx_meta_from_header(&header, len));
+                batch_bytes += len as u64;
+                1
+            }
+            Err(err) if err.is_timed_out() || err.is_would_block() => {
+                continue;
+            }
+            Err(err) if err.is_closed() || err.is_corrupted() => {
+                break;
+            }
+            Err(_) => {
+                // Single malformed frame already popped from ring; publish updated cursor.
+                shared
+                    .rx_consumer_idx
+                    .store(rx.rx_consumer_idx(), Ordering::Release);
+                continue;
+            }
+        };
+
+        // Opportunistically drain additional immediately-available frames without blocking.
+        while count < batch_cap && !shared.rx_stop.load(Ordering::Acquire) {
+            match rx.try_recv_into(&mut scratch_bufs[count]) {
+                Ok(header) => {
+                    let len = scratch_bufs[count].len();
+                    metas.push(rx_meta_from_header(&header, len));
+                    batch_bytes += len as u64;
+                    count += 1;
+                }
+                Err(err) if err.is_would_block() => break,
+                Err(err) if err.is_closed() || err.is_corrupted() => {
+                    exit_after_batch = true;
+                    break;
+                }
+                Err(_) => {
+                    // Malformed frame skipped without aborting the valid batch.
+                }
+            }
+        }
+
+        if count <= RX_STACK_BATCH {
+            let mut stack_batch = [(EMPTY_NIC_META, EMPTY_SLICE); RX_STACK_BATCH];
+            for ((dst, &meta), buf) in stack_batch
+                .iter_mut()
+                .zip(metas.iter())
+                .zip(scratch_bufs.iter())
+                .take(count)
+            {
+                *dst = (meta, buf.as_slice());
+            }
+            driver.process_rx_batch(&stack_batch[..count]);
+        } else {
+            let heap_batch: Vec<(NicFrameMeta, &[u8])> = metas
+                .iter()
+                .copied()
+                .zip(scratch_bufs.iter().map(Vec::as_slice))
+                .take(count)
+                .collect();
+            driver.process_rx_batch(&heap_batch);
+        }
+
+        shared.rx_frames.fetch_add(count as u64, Ordering::Relaxed);
+        shared.rx_bytes.fetch_add(batch_bytes, Ordering::Relaxed);
+        shared
+            .rx_consumer_idx
+            .store(rx.rx_consumer_idx(), Ordering::Release);
+
+        // Notify TX/timer thread in case `process_rx_batch` generated ACKs/SYN-ACKs/RSTs or
+        // armed new delayed-ACK/retransmit timers.
+        shared.tx_wake.wake();
+
+        if exit_after_batch {
+            break;
+        }
+    }
+
+    shared
+        .rx_consumer_idx
+        .store(rx.rx_consumer_idx(), Ordering::Release);
+    rx
+}
+
+fn drain_tx_into_ring(
+    tx: &mut WardenShmTx,
+    driver: &dyn WardenNicDriver,
+    shared: &PumpShared,
+    backpressure_timeout: Option<Duration>,
+) -> (bool, bool) {
+    let mut hit_backpressure = false;
+    let mut ring_closed = false;
+
+    let _ = driver.drain_tx_batch(&mut |meta, packet| match tx.send_meta_or_wait(
+        meta,
+        packet,
+        backpressure_timeout,
+    ) {
+        Ok(()) => {
+            shared.tx_frames.fetch_add(1, Ordering::Relaxed);
+            shared
+                .tx_bytes
+                .fetch_add(packet.len() as u64, Ordering::Relaxed);
+            Ok(())
+        }
+        Err(err) if err.is_timed_out() || err.is_would_block() => {
+            hit_backpressure = true;
+            Err(ShmNicError::Ring(RingError::Full))
+        }
+        Err(err) if err.is_closed() => {
+            ring_closed = true;
+            Err(err)
+        }
+        Err(err) => Err(err),
+    });
+
+    (hit_backpressure, ring_closed)
+}
+
+fn run_tx_loop(
+    mut tx: WardenShmTx,
+    driver: Arc<dyn WardenNicDriver>,
+    shared: Arc<PumpShared>,
+    default_timer_interval: Option<Duration>,
+) -> WardenShmTx {
+    enum WakeReason {
+        Stop,
+        TxPending,
+        TimerElapsed,
+    }
+
+    let mut next_deadline: Option<Instant> = None;
+
+    loop {
+        let (hit_backpressure, ring_closed) = drain_tx_into_ring(
+            &mut tx,
+            driver.as_ref(),
+            &shared,
+            Some(TX_BACKPRESSURE_WAIT),
+        );
+        if ring_closed || shared.tx_wake.is_stopping() {
+            break;
+        }
+
+        let mut timer_due_now = false;
+        let desired_deadline = match driver.next_timer_wait() {
+            Some(wait) if wait.is_zero() => {
+                timer_due_now = true;
+                None
+            }
+            Some(wait) => {
+                let now = Instant::now();
+                let target = now + wait;
+                let dl = match next_deadline {
+                    Some(prev) => prev.min(target),
+                    None => target,
+                };
+                if now >= dl {
+                    timer_due_now = true;
+                    None
+                } else {
+                    Some(dl)
+                }
+            }
+            None => match default_timer_interval {
+                Some(interval) => {
+                    let now = Instant::now();
+                    let dl = next_deadline.unwrap_or(now + interval);
+                    if now >= dl {
+                        timer_due_now = true;
+                        None
+                    } else {
+                        Some(dl)
+                    }
+                }
+                None => None,
+            },
+        };
+
+        if timer_due_now {
+            next_deadline = None;
+            driver.poll_timers();
+            shared.timer_polls.fetch_add(1, Ordering::Relaxed);
+            let (bp, closed) = drain_tx_into_ring(
+                &mut tx,
+                driver.as_ref(),
+                &shared,
+                Some(TX_BACKPRESSURE_WAIT),
+            );
+            if closed || shared.tx_wake.is_stopping() {
+                break;
+            }
+            if bp {
+                if shared.tx_wake.wait_for_retry(TX_BACKPRESSURE_RETRY) {
+                    break;
+                }
+                continue;
+            }
+            if driver.next_timer_wait() == Some(Duration::ZERO) {
+                thread::yield_now();
+            }
+            continue;
+        }
+
+        next_deadline = desired_deadline;
+
+        if hit_backpressure {
+            let now = Instant::now();
+            let wait_until = match next_deadline {
+                Some(dl) => dl.min(now + TX_BACKPRESSURE_RETRY),
+                None => now + TX_BACKPRESSURE_RETRY,
+            };
+            let wait_dur = wait_until.saturating_duration_since(now);
+            if shared.tx_wake.wait_for_retry(wait_dur) {
+                break;
+            }
+            continue;
+        }
+
+        let reason = {
+            let mut ctrl = shared
+                .tx_wake
+                .control
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            loop {
+                if ctrl.stop {
+                    break WakeReason::Stop;
+                }
+                if ctrl.tx_pending {
+                    ctrl.tx_pending = false;
+                    break WakeReason::TxPending;
+                }
+                match next_deadline {
+                    None => {
+                        ctrl = shared
+                            .tx_wake
+                            .cvar
+                            .wait(ctrl)
+                            .unwrap_or_else(|e| e.into_inner());
+                    }
+                    Some(dl) => {
+                        let now = Instant::now();
+                        if now >= dl {
+                            break WakeReason::TimerElapsed;
+                        }
+                        let rem = dl.duration_since(now);
+                        let (new_ctrl, wait_res) = shared
+                            .tx_wake
+                            .cvar
+                            .wait_timeout(ctrl, rem)
+                            .unwrap_or_else(|e| e.into_inner());
+                        ctrl = new_ctrl;
+                        if ctrl.stop {
+                            break WakeReason::Stop;
+                        }
+                        if ctrl.tx_pending {
+                            ctrl.tx_pending = false;
+                            break WakeReason::TxPending;
+                        }
+                        if wait_res.timed_out() || Instant::now() >= dl {
+                            break WakeReason::TimerElapsed;
+                        }
+                    }
+                }
+            }
+        };
+
+        match reason {
+            WakeReason::Stop => break,
+            WakeReason::TxPending => {}
+            WakeReason::TimerElapsed => {
+                next_deadline = None;
+                driver.poll_timers();
+                shared.timer_polls.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    // Final non-blocking TX flush so any replies generated before pause/shutdown are delivered
+    // without ever blocking shutdown on a stalled switch.
+    let _ = drain_tx_into_ring(&mut tx, driver.as_ref(), &shared, None);
+    tx
 }

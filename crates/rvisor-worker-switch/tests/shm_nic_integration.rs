@@ -3,11 +3,12 @@
 //! Permanent acceptance and stress tests for Wave 3A (`SharedMemNicPort`,
 //! `WardenShmNicHandle`, `StandbyWardenShmNic`) backed by `rvisor-ring`.
 
+use std::collections::VecDeque;
 use std::net::{Ipv6Addr, SocketAddr};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -23,9 +24,10 @@ use rvisor_worker_switch::{
     MockUpstreamResolver, NIC_PROTOCOL_VERSION, NicError, NicFrame, NicFrameFlags, NicPort,
     RateLimits, SHM_NIC_DEFAULT_CAPACITY, SHM_NIC_MAX_MSG_LEN, SandboxRegistration,
     SharedMemNicPort, ShmNicError, Switch, SwitchConfig, TransportMeta, UdpTunnelTransport,
-    VirtNicFrameHeader, WardenShmNicHandle, build_ipv4_tcp_packet, build_ipv6_tcp_packet,
-    build_ipv6_udp_packet, decode_shm_frame, default_shm_nic_ring_config, encode_shm_frame,
-    nic_frame_from_meta, nic_frame_meta_from_header, nic_frame_to_meta, parse_ip_packet, tcp_flags,
+    VirtNicFrameHeader, WardenNicDriver, WardenNicPumpConfig, WardenShmNicHandle, WardenShmNicPump,
+    build_ipv4_tcp_packet, build_ipv6_tcp_packet, build_ipv6_udp_packet, decode_shm_frame,
+    default_shm_nic_ring_config, encode_shm_frame, nic_frame_from_meta, nic_frame_meta_from_header,
+    nic_frame_to_meta, parse_ip_packet, tcp_flags,
 };
 
 static TEMP_CTR: AtomicUsize = AtomicUsize::new(0);
@@ -1285,4 +1287,841 @@ fn shm_nic_cross_process_scm_rights_and_peercred() {
     assert_eq!(echoed.payload, pkt);
 
     child_guard.wait_success();
+}
+
+// ============================================================================
+// 7. Event-Driven `WardenShmNicPump` Integration Tests
+// ============================================================================
+
+struct SwitchPollThreadGuard {
+    stop: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl SwitchPollThreadGuard {
+    fn spawn(sw: Arc<Switch>) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let handle = thread::spawn(move || {
+            while !stop_bg.load(Ordering::Acquire) {
+                if sw.poll_once() == 0 {
+                    thread::sleep(Duration::from_micros(50));
+                }
+            }
+        });
+        Self {
+            stop,
+            handle: Some(handle),
+        }
+    }
+}
+
+impl Drop for SwitchPollThreadGuard {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+/// Echo driver that swaps IPv6 src/dst addresses on incoming packets and queues them on TX
+/// (preserving `NIC_FLAG_GSO` and `gso_mss`) without manually calling any waker, proving the
+/// RX thread automatically wakes the TX thread after `process_rx_batch`.
+struct EchoPumpDriver {
+    tx_queue: Mutex<VecDeque<(NicFrameMeta, Vec<u8>)>>,
+}
+
+impl EchoPumpDriver {
+    fn new() -> Self {
+        Self {
+            tx_queue: Mutex::new(VecDeque::new()),
+        }
+    }
+}
+
+impl WardenNicDriver for EchoPumpDriver {
+    fn process_rx_batch(&self, frames: &[(NicFrameMeta, &[u8])]) {
+        let mut q = self.tx_queue.lock().unwrap();
+        for &(meta, pkt) in frames {
+            // Swap IPv6 source (bytes 8..24) and destination (bytes 24..40) addresses.
+            assert!(pkt.len() >= 40, "expected IPv6 packet");
+            let mut reply = pkt.to_vec();
+            let mut src = [0u8; 16];
+            let mut dst = [0u8; 16];
+            src.copy_from_slice(&reply[8..24]);
+            dst.copy_from_slice(&reply[24..40]);
+            reply[8..24].copy_from_slice(&dst);
+            reply[24..40].copy_from_slice(&src);
+
+            let mut reply_flags = NIC_FLAG_TX_CSUM;
+            if (meta.flags & NIC_FLAG_GSO) != 0 {
+                reply_flags |= NIC_FLAG_GSO;
+            }
+            let reply_meta = NicFrameMeta::new(reply_flags, meta.gso_mss, reply.len() as u32);
+            q.push_back((reply_meta, reply));
+        }
+    }
+
+    fn drain_tx_batch(
+        &self,
+        emit: &mut dyn FnMut(NicFrameMeta, &[u8]) -> Result<(), ShmNicError>,
+    ) -> usize {
+        let mut q = self.tx_queue.lock().unwrap();
+        let mut sent = 0usize;
+        while let Some((meta, pkt)) = q.pop_front() {
+            match emit(meta, &pkt) {
+                Ok(()) => sent += 1,
+                Err(_) => {
+                    q.push_front((meta, pkt));
+                    break;
+                }
+            }
+        }
+        sent
+    }
+
+    fn poll_timers(&self) {}
+
+    fn next_timer_wait(&self) -> Option<Duration> {
+        None
+    }
+}
+
+/// Client driver whose `enqueue_tx` invokes the installed `tx_waker` (mirroring `NetSubsystem`).
+struct ClientPumpDriver {
+    tx_queue: Mutex<VecDeque<(NicFrameMeta, Vec<u8>)>>,
+    rx_tx: Mutex<mpsc::Sender<(NicFrameMeta, Vec<u8>)>>,
+    waker: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+}
+
+impl ClientPumpDriver {
+    fn new() -> (Self, mpsc::Receiver<(NicFrameMeta, Vec<u8>)>) {
+        let (rx_tx, rx_rx) = mpsc::channel();
+        (
+            Self {
+                tx_queue: Mutex::new(VecDeque::new()),
+                rx_tx: Mutex::new(rx_tx),
+                waker: Mutex::new(None),
+            },
+            rx_rx,
+        )
+    }
+
+    fn set_tx_waker(&self, waker: Arc<dyn Fn() + Send + Sync>) {
+        *self.waker.lock().unwrap() = Some(waker);
+    }
+
+    fn enqueue_tx(&self, meta: NicFrameMeta, pkt: Vec<u8>) {
+        self.tx_queue.lock().unwrap().push_back((meta, pkt));
+        if let Some(waker) = self.waker.lock().unwrap().as_ref() {
+            waker();
+        }
+    }
+}
+
+impl WardenNicDriver for ClientPumpDriver {
+    fn process_rx_batch(&self, frames: &[(NicFrameMeta, &[u8])]) {
+        let sender = self.rx_tx.lock().unwrap();
+        for &(meta, pkt) in frames {
+            let _ = sender.send((meta, pkt.to_vec()));
+        }
+    }
+
+    fn drain_tx_batch(
+        &self,
+        emit: &mut dyn FnMut(NicFrameMeta, &[u8]) -> Result<(), ShmNicError>,
+    ) -> usize {
+        let mut q = self.tx_queue.lock().unwrap();
+        let mut sent = 0usize;
+        while let Some((meta, pkt)) = q.pop_front() {
+            match emit(meta, &pkt) {
+                Ok(()) => sent += 1,
+                Err(_) => {
+                    q.push_front((meta, pkt));
+                    break;
+                }
+            }
+        }
+        sent
+    }
+
+    fn poll_timers(&self) {}
+
+    fn next_timer_wait(&self) -> Option<Duration> {
+        None
+    }
+}
+
+#[test]
+fn shm_nic_pump_bidirectional_low_latency_wakeup_ping_pong_and_64k_gso() {
+    let cluster = ShmCluster::new();
+    let sw = Arc::new(cluster.spawn_switch(1, 1));
+
+    let zero_spin_cfg = default_shm_nic_ring_config().with_spin_iters(0);
+    let (port_a, warden_a) =
+        SharedMemNicPort::pair_with_ring_config(zero_spin_cfg).expect("create port A");
+    let (port_b, warden_b) =
+        SharedMemNicPort::pair_with_ring_config(zero_spin_cfg).expect("create port B");
+    let port_a = Arc::new(port_a);
+    let port_b = Arc::new(port_b);
+
+    let job_a = JobId::new(9, 1);
+    let job_b = JobId::new(9, 2);
+    let net_id = 42u64;
+
+    let ip_a = sw
+        .register_sandbox(SandboxRegistration {
+            job_id: job_a,
+            tenant_id: 1,
+            network_id: net_id,
+            epoch: PlacementEpoch(1),
+            lease_deadline_ms: u64::MAX,
+            egress_blocks: vec![],
+            dedicated_ingress_ips: vec![],
+            egress_policy: EgressPolicy::deny_all(),
+            rate_limits: RateLimits::UNLIMITED,
+            nic: Arc::clone(&port_a) as Arc<dyn NicPort>,
+            imported_state: None,
+        })
+        .expect("register sandbox A");
+    let ip_b = sw
+        .register_sandbox(SandboxRegistration {
+            job_id: job_b,
+            tenant_id: 1,
+            network_id: net_id,
+            epoch: PlacementEpoch(1),
+            lease_deadline_ms: u64::MAX,
+            egress_blocks: vec![],
+            dedicated_ingress_ips: vec![],
+            egress_policy: EgressPolicy::deny_all(),
+            rate_limits: RateLimits::UNLIMITED,
+            nic: Arc::clone(&port_b) as Arc<dyn NicPort>,
+            imported_state: None,
+        })
+        .expect("register sandbox B");
+
+    for (job_id, ep) in [(job_a, PlacementEpoch(1)), (job_b, PlacementEpoch(1))] {
+        cluster.locations.upsert(LocationEntry {
+            job_id,
+            worker_id: sw.worker_id(),
+            worker_addr: sw.local_tunnel_addr(),
+            region_id: sw.region_id(),
+            epoch: ep,
+            network_id: net_id,
+        });
+    }
+
+    let _sw_guard = SwitchPollThreadGuard::spawn(Arc::clone(&sw));
+
+    let driver_a = Arc::new(EchoPumpDriver::new());
+    let (driver_b_raw, rx_b_chan) = ClientPumpDriver::new();
+    let driver_b = Arc::new(driver_b_raw);
+
+    // Long 120 ms `rx_poll_timeout` with `spin_iters = 0`: fast ping-pong proves real kernel
+    // `eventfd` RX wakeup and condvar `tx_waker` wakeup rather than polling fallback!
+    let pump_cfg = WardenNicPumpConfig {
+        rx_batch_size: 32,
+        rx_poll_timeout: Duration::from_millis(120),
+        default_timer_interval: None,
+    };
+
+    let mut pump_a = WardenShmNicPump::spawn(
+        warden_a,
+        Arc::clone(&driver_a) as Arc<dyn WardenNicDriver>,
+        pump_cfg,
+    )
+    .expect("spawn pump A");
+    let mut pump_b = WardenShmNicPump::spawn(
+        warden_b,
+        Arc::clone(&driver_b) as Arc<dyn WardenNicDriver>,
+        pump_cfg,
+    )
+    .expect("spawn pump B");
+    driver_b.set_tx_waker(pump_b.tx_waker());
+
+    // Let both pumps park cleanly in kernel poll(2) + Condvar::wait.
+    thread::sleep(Duration::from_millis(20));
+
+    // --- Part A: 20 consecutive 64-byte IPv6 UDP ping-pong round-trips ---
+    // 40 B IPv6 header + 8 B UDP header + 16 B body = exact 64 B frame!
+    const PING_ROUNDS: u32 = 20;
+    let ping_start = Instant::now();
+    for seq in 0..PING_ROUNDS {
+        let mut body = [0u8; 16];
+        body[0..4].copy_from_slice(b"PING");
+        body[4..8].copy_from_slice(&seq.to_be_bytes());
+        body[8..16].copy_from_slice(&0xDEAD_BEEF_CAFE_BABEu64.to_be_bytes());
+        let pkt = build_ipv6_udp_packet(ip_b, ip_a, 40000, 50000, &body);
+        assert_eq!(pkt.len(), 64);
+
+        let meta = NicFrameMeta::new(NIC_FLAG_TX_CSUM, 0, pkt.len() as u32);
+        driver_b.enqueue_tx(meta, pkt.clone());
+
+        let (reply_meta, reply_pkt) = rx_b_chan
+            .recv_timeout(Duration::from_secs(5))
+            .expect("receive 64 B pong");
+        assert_eq!(reply_pkt.len(), 64);
+        assert_eq!(reply_meta.payload_len, 64);
+        assert_eq!(&reply_pkt[48..64], &body);
+    }
+    let ping_elapsed = ping_start.elapsed();
+    // 20 rounds * 2 hops at 120 ms polling would take ~4.8 s; eventfd + tx_waker takes a few ms!
+    assert!(
+        ping_elapsed < Duration::from_millis(1_000),
+        "20 ping-pong rounds unexpectedly slow (eventfd/tx_waker wakeup stalled?): {ping_elapsed:?}"
+    );
+
+    // --- Part B: Full 64 KiB GSO frames (both 65,536 B NicFrameMeta & 65,596 B TCP GSO) ---
+    thread::sleep(Duration::from_millis(15));
+
+    // B1: Exact 65,536 B (`NIC_MAX_GSO_PAYLOAD_LEN`) GSO frame over `NicFrameMeta` wire format.
+    let body_64k_meta: Vec<u8> = (0..(NIC_MAX_GSO_PAYLOAD_LEN as usize - 60))
+        .map(|i| (i.wrapping_mul(29) ^ 0x5A) as u8)
+        .collect();
+    let gso_65536 = build_ipv6_tcp_packet(
+        ip_b,
+        ip_a,
+        42000,
+        8080,
+        100,
+        200,
+        tcp_flags::ACK | tcp_flags::PSH,
+        65535,
+        &body_64k_meta,
+    );
+    assert_eq!(gso_65536.len(), NIC_MAX_GSO_PAYLOAD_LEN as usize);
+    let gso_meta_1 = NicFrameMeta::new(
+        NIC_FLAG_TX_CSUM | NIC_FLAG_GSO,
+        1440,
+        gso_65536.len() as u32,
+    );
+    let gso_t0 = Instant::now();
+    driver_b.enqueue_tx(gso_meta_1, gso_65536.clone());
+    let (got_meta_1, got_pkt_1) = rx_b_chan
+        .recv_timeout(Duration::from_secs(5))
+        .expect("receive 65,536 B GSO echo");
+    assert!(
+        gso_t0.elapsed() < Duration::from_millis(100),
+        "64 KiB GSO wakeup latency unexpectedly high: {:?}",
+        gso_t0.elapsed()
+    );
+    assert_eq!(got_pkt_1.len(), gso_65536.len());
+    assert_eq!(&got_pkt_1[40..], &gso_65536[40..]);
+    assert_ne!(got_meta_1.flags & NIC_FLAG_GSO, 0);
+    assert_eq!(got_meta_1.gso_mss, 1440);
+
+    // B2: Full 65,536 B TCP payload + 60 B IPv6/TCP header = 65,596 B GSO super-packet!
+    let body_64k_full: Vec<u8> = (0..65_536usize)
+        .map(|i| (i.wrapping_mul(41) ^ (i >> 6)) as u8)
+        .collect();
+    let gso_65596 = build_ipv6_tcp_packet(
+        ip_b,
+        ip_a,
+        42001,
+        8081,
+        300,
+        400,
+        tcp_flags::ACK | tcp_flags::PSH,
+        65535,
+        &body_64k_full,
+    );
+    assert_eq!(gso_65596.len(), 65_596);
+    let gso_meta_2 = NicFrameMeta::new(
+        NIC_FLAG_TX_CSUM | NIC_FLAG_GSO,
+        1440,
+        gso_65596.len() as u32,
+    );
+    driver_b.enqueue_tx(gso_meta_2, gso_65596.clone());
+    let (got_meta_2, got_pkt_2) = rx_b_chan
+        .recv_timeout(Duration::from_secs(5))
+        .expect("receive 65,596 B GSO echo");
+    assert_eq!(got_pkt_2.len(), 65_596);
+    assert_eq!(&got_pkt_2[40..], &gso_65596[40..]);
+    assert_ne!(got_meta_2.flags & NIC_FLAG_GSO, 0);
+    assert_eq!(got_meta_2.gso_mss, 1440);
+    assert_eq!(sw.stats().gso_segments_emitted, 0);
+
+    // Verify exact stats and RX cursors on both pumps.
+    let expected_frames = u64::from(PING_ROUNDS) + 2;
+    let expected_bytes = u64::from(PING_ROUNDS) * 64 + 65_536 + 65_596;
+    let stats_a = pump_a.stats();
+    let stats_b = pump_b.stats();
+    assert_eq!(stats_a.rx_frames, expected_frames);
+    assert_eq!(stats_a.rx_bytes, expected_bytes);
+    assert_eq!(stats_a.tx_frames, expected_frames);
+    assert_eq!(stats_a.tx_bytes, expected_bytes);
+    assert_eq!(stats_a.timer_polls, 0);
+    assert!(stats_a.tx_wakeups >= expected_frames);
+
+    assert_eq!(stats_b.rx_frames, expected_frames);
+    assert_eq!(stats_b.rx_bytes, expected_bytes);
+    assert_eq!(stats_b.tx_frames, expected_frames);
+    assert_eq!(stats_b.tx_bytes, expected_bytes);
+    assert_eq!(stats_b.timer_polls, 0);
+    assert!(stats_b.tx_wakeups >= expected_frames);
+
+    assert_eq!(pump_a.rx_consumer_idx(), port_a.rx_producer_idx());
+    assert_eq!(pump_b.rx_consumer_idx(), port_b.rx_producer_idx());
+
+    // Close switch ports so RX threads wake immediately via eventfd, then shut down cleanly.
+    port_a.close();
+    port_b.close();
+    pump_a.shutdown();
+    pump_a.shutdown(); // idempotent
+    pump_b.shutdown();
+    assert!(!pump_a.is_running());
+    assert!(!pump_b.is_running());
+
+    // --- Part C: TX RingFull backpressure recovery on a tight 4 KiB ring ---
+    let tight_cfg = RingConfig::new(4096, 1024).unwrap().with_spin_iters(0);
+    let (bp_port, bp_warden) =
+        SharedMemNicPort::pair_with_ring_config(tight_cfg).expect("create tight ring pair");
+    let (bp_driver_raw, _bp_rx) = ClientPumpDriver::new();
+    let bp_driver = Arc::new(bp_driver_raw);
+    let mut bp_pump = WardenShmNicPump::spawn(
+        bp_warden,
+        Arc::clone(&bp_driver) as Arc<dyn WardenNicDriver>,
+        WardenNicPumpConfig {
+            rx_batch_size: 8,
+            rx_poll_timeout: Duration::from_millis(20),
+            default_timer_interval: None,
+        },
+    )
+    .expect("spawn backpressure pump");
+    bp_driver.set_tx_waker(bp_pump.tx_waker());
+
+    // Queue 12 x 900 B frames (> 2.5x the 4 KiB ring capacity), pause briefly so the TX ring
+    // saturates and exercises backpressure retry, then drain all 12 frames cleanly in order.
+    const BP_FRAMES: u32 = 12;
+    for seq in 0..BP_FRAMES {
+        let mut payload = vec![0xABu8; 900];
+        payload[0..4].copy_from_slice(&seq.to_be_bytes());
+        let meta = NicFrameMeta::new(0, 0, payload.len() as u32);
+        bp_driver.enqueue_tx(meta, payload);
+    }
+    thread::sleep(Duration::from_millis(12));
+    for expected_seq in 0..BP_FRAMES {
+        let got = bp_port
+            .recv_blocking(Some(Duration::from_secs(2)))
+            .expect("recv backpressured TX frame");
+        assert_eq!(got.payload.len(), 900);
+        assert_eq!(
+            u32::from_be_bytes(got.payload[0..4].try_into().unwrap()),
+            expected_seq
+        );
+    }
+    assert_eq!(bp_pump.stats().tx_frames, u64::from(BP_FRAMES));
+    assert_eq!(bp_pump.stats().tx_bytes, u64::from(BP_FRAMES) * 900);
+    bp_port.close();
+    bp_pump.shutdown();
+}
+
+/// Timer-wheel mock driver emitting a TX packet whenever a scheduled deadline expires.
+struct TimerWheelPumpDriver {
+    deadlines: Mutex<VecDeque<(Instant, Vec<u8>)>>,
+    tx_queue: Mutex<VecDeque<(NicFrameMeta, Vec<u8>)>>,
+    fired: AtomicUsize,
+}
+
+impl TimerWheelPumpDriver {
+    fn new() -> Self {
+        Self {
+            deadlines: Mutex::new(VecDeque::new()),
+            tx_queue: Mutex::new(VecDeque::new()),
+            fired: AtomicUsize::new(0),
+        }
+    }
+
+    fn schedule(&self, at: Instant, payload: Vec<u8>) {
+        let mut d = self.deadlines.lock().unwrap();
+        d.push_back((at, payload));
+        d.make_contiguous().sort_by_key(|(t, _)| *t);
+    }
+
+    fn fired_count(&self) -> usize {
+        self.fired.load(Ordering::Acquire)
+    }
+}
+
+impl WardenNicDriver for TimerWheelPumpDriver {
+    fn process_rx_batch(&self, _frames: &[(NicFrameMeta, &[u8])]) {}
+
+    fn drain_tx_batch(
+        &self,
+        emit: &mut dyn FnMut(NicFrameMeta, &[u8]) -> Result<(), ShmNicError>,
+    ) -> usize {
+        let mut q = self.tx_queue.lock().unwrap();
+        let mut sent = 0usize;
+        while let Some((meta, pkt)) = q.pop_front() {
+            match emit(meta, &pkt) {
+                Ok(()) => sent += 1,
+                Err(_) => {
+                    q.push_front((meta, pkt));
+                    break;
+                }
+            }
+        }
+        sent
+    }
+
+    fn poll_timers(&self) {
+        let now = Instant::now();
+        let mut d = self.deadlines.lock().unwrap();
+        let mut tx = self.tx_queue.lock().unwrap();
+        while let Some((deadline, _)) = d.front() {
+            if *deadline <= now {
+                let (_, payload) = d.pop_front().unwrap();
+                let meta = NicFrameMeta::new(0, 0, payload.len() as u32);
+                tx.push_back((meta, payload));
+                self.fired.fetch_add(1, Ordering::Release);
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn next_timer_wait(&self) -> Option<Duration> {
+        let d = self.deadlines.lock().unwrap();
+        let (earliest, _) = d.front()?;
+        Some(earliest.saturating_duration_since(Instant::now()))
+    }
+}
+
+#[test]
+fn shm_nic_pump_timer_wheel_wakeup_and_immediate_shutdown() {
+    let cfg = default_shm_nic_ring_config().with_spin_iters(0);
+    let (port, warden) = SharedMemNicPort::pair_with_ring_config(cfg).expect("create shm pair");
+    let driver = Arc::new(TimerWheelPumpDriver::new());
+
+    let pump_cfg = WardenNicPumpConfig {
+        rx_batch_size: 16,
+        rx_poll_timeout: Duration::from_millis(25),
+        default_timer_interval: None,
+    };
+    let mut pump = WardenShmNicPump::spawn(
+        warden,
+        Arc::clone(&driver) as Arc<dyn WardenNicDriver>,
+        pump_cfg,
+    )
+    .expect("spawn timer pump");
+
+    // Part A: With `next_timer_wait() == None` and `default_timer_interval == None`, the TX/timer
+    // thread parks indefinitely with ZERO spurious timer polls.
+    thread::sleep(Duration::from_millis(40));
+    assert_eq!(pump.stats().timer_polls, 0);
+    assert_eq!(driver.fired_count(), 0);
+
+    // Part B: Arm 3 staggered timers (+15 ms, +30 ms, +45 ms) and wake TX once; each expiration
+    // must fire `poll_timers` cleanly while idle and flush the generated TX frame immediately.
+    let base = Instant::now();
+    driver.schedule(base + Duration::from_millis(15), b"rto-0".to_vec());
+    driver.schedule(base + Duration::from_millis(30), b"rto-1".to_vec());
+    driver.schedule(base + Duration::from_millis(45), b"rto-2".to_vec());
+    pump.wake_tx();
+
+    for expected in [
+        b"rto-0".as_slice(),
+        b"rto-1".as_slice(),
+        b"rto-2".as_slice(),
+    ] {
+        let frame = port
+            .recv_blocking(Some(Duration::from_secs(2)))
+            .expect("receive timer-triggered TX frame");
+        assert_eq!(frame.payload.as_slice(), expected);
+    }
+
+    assert_eq!(driver.fired_count(), 3);
+    let stats_after_timers = pump.stats();
+    assert!(stats_after_timers.timer_polls >= 3);
+    assert_eq!(stats_after_timers.tx_frames, 3);
+    assert_eq!(stats_after_timers.tx_bytes, 15);
+
+    // Once all timers finish (`next_timer_wait() == None`), no further idle timer polls occur.
+    let polls_when_idle = pump.stats().timer_polls;
+    thread::sleep(Duration::from_millis(40));
+    assert_eq!(pump.stats().timer_polls, polls_when_idle);
+
+    // Part C: Arm a 60-second timer so TX thread parks in `wait_timeout(60s)`, then verify
+    // `shutdown()` wakes and joins both threads immediately (far below 60 seconds).
+    driver.schedule(
+        Instant::now() + Duration::from_secs(60),
+        b"never-fires".to_vec(),
+    );
+    pump.wake_tx();
+    thread::sleep(Duration::from_millis(10));
+
+    port.close();
+    let shut_start = Instant::now();
+    pump.shutdown();
+    let shut_elapsed = shut_start.elapsed();
+    assert!(
+        shut_elapsed < Duration::from_millis(500),
+        "shutdown took unexpectedly long with a 60 s timer armed: {shut_elapsed:?}"
+    );
+    assert!(!pump.is_running());
+    assert_eq!(driver.fired_count(), 3);
+
+    // Idempotent second shutdown is instant.
+    pump.shutdown();
+}
+
+/// Snapshot test driver that records delivered frame IDs, pauses deterministically at a target
+/// count so in-flight RX frames remain queued in shared memory, and supports outbound TX flushing.
+struct SnapshotPumpDriver {
+    received_ids: Mutex<Vec<u32>>,
+    warmup_received: AtomicUsize,
+    warmup_done_tx: Mutex<Option<mpsc::Sender<()>>>,
+    warmup_target: usize,
+    pause_at_stream_count: usize,
+    pause_hit_tx: Mutex<Option<mpsc::Sender<()>>>,
+    resume_gate: (Mutex<bool>, Condvar),
+    tx_queue: Mutex<VecDeque<(NicFrameMeta, Vec<u8>)>>,
+}
+
+impl SnapshotPumpDriver {
+    fn new(
+        warmup_target: usize,
+        pause_at_stream_count: usize,
+    ) -> (Self, mpsc::Receiver<()>, mpsc::Receiver<()>) {
+        let (warmup_tx, warmup_rx) = mpsc::channel();
+        let (pause_tx, pause_rx) = mpsc::channel();
+        (
+            Self {
+                received_ids: Mutex::new(Vec::new()),
+                warmup_received: AtomicUsize::new(0),
+                warmup_done_tx: Mutex::new(Some(warmup_tx)),
+                warmup_target,
+                pause_at_stream_count,
+                pause_hit_tx: Mutex::new(Some(pause_tx)),
+                resume_gate: (Mutex::new(false), Condvar::new()),
+                tx_queue: Mutex::new(VecDeque::new()),
+            },
+            warmup_rx,
+            pause_rx,
+        )
+    }
+
+    fn release_gate(&self) {
+        let mut released = self.resume_gate.0.lock().unwrap();
+        *released = true;
+        self.resume_gate.1.notify_all();
+    }
+
+    fn enqueue_tx(&self, payload: Vec<u8>) {
+        let meta = NicFrameMeta::new(0, 0, payload.len() as u32);
+        self.tx_queue.lock().unwrap().push_back((meta, payload));
+    }
+}
+
+impl WardenNicDriver for SnapshotPumpDriver {
+    fn process_rx_batch(&self, frames: &[(NicFrameMeta, &[u8])]) {
+        let mut hit_pause = false;
+        let mut throttle = false;
+        for &(_meta, payload) in frames {
+            if payload.starts_with(b"WARM") {
+                let n = self.warmup_received.fetch_add(1, Ordering::AcqRel) + 1;
+                if n >= self.warmup_target
+                    && let Some(tx) = self.warmup_done_tx.lock().unwrap().take()
+                {
+                    let _ = tx.send(());
+                }
+            } else if payload.starts_with(b"SNAP") {
+                let id = u32::from_be_bytes(payload[4..8].try_into().unwrap());
+                let mut ids = self.received_ids.lock().unwrap();
+                ids.push(id);
+                if ids.len() >= self.pause_at_stream_count {
+                    if let Some(tx) = self.pause_hit_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                        hit_pause = true;
+                    } else {
+                        throttle = true;
+                    }
+                }
+            }
+        }
+
+        if hit_pause {
+            let mut released = self.resume_gate.0.lock().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !*released {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    break;
+                }
+                let (guard, _) = self.resume_gate.1.wait_timeout(released, rem).unwrap();
+                released = guard;
+            }
+        } else if throttle {
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn drain_tx_batch(
+        &self,
+        emit: &mut dyn FnMut(NicFrameMeta, &[u8]) -> Result<(), ShmNicError>,
+    ) -> usize {
+        let mut q = self.tx_queue.lock().unwrap();
+        let mut sent = 0usize;
+        while let Some((meta, pkt)) = q.pop_front() {
+            match emit(meta, &pkt) {
+                Ok(()) => sent += 1,
+                Err(_) => {
+                    q.push_front((meta, pkt));
+                    break;
+                }
+            }
+        }
+        sent
+    }
+
+    fn poll_timers(&self) {}
+
+    fn next_timer_wait(&self) -> Option<Duration> {
+        None
+    }
+}
+
+#[test]
+fn shm_nic_pump_pause_for_snapshot_exact_cursor_drain_zero_loss_zero_dup() {
+    let cfg = default_shm_nic_ring_config().with_spin_iters(0);
+    let (port, warden) = SharedMemNicPort::pair_with_ring_config(cfg).expect("create shm pair");
+
+    const WARMUP_FRAMES: usize = 20;
+    const INITIAL_STREAM: u32 = 10;
+    const TOTAL_STREAM: u32 = 40;
+
+    let (driver_raw, warmup_rx, pause_hit_rx) =
+        SnapshotPumpDriver::new(WARMUP_FRAMES, INITIAL_STREAM as usize);
+    let driver = Arc::new(driver_raw);
+
+    let pump_cfg = WardenNicPumpConfig {
+        rx_batch_size: 4,
+        rx_poll_timeout: Duration::from_millis(20),
+        default_timer_interval: None,
+    };
+    let mut pump = WardenShmNicPump::spawn(
+        warden,
+        Arc::clone(&driver) as Arc<dyn WardenNicDriver>,
+        pump_cfg,
+    )
+    .expect("spawn snapshot pump");
+
+    // Step 1: Warmup burst (> 80 KiB) so ring byte cursors are far past zero before migration.
+    let mut warm_payload = vec![0x3Cu8; 4_096];
+    warm_payload[0..4].copy_from_slice(b"WARM");
+    for _ in 0..WARMUP_FRAMES {
+        port.try_send(&NicFrame::new_ip(warm_payload.clone()))
+            .expect("send warmup frame");
+    }
+    warmup_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("driver received all warmup frames");
+    // Wait briefly until RX thread publishes the updated consumer cursor after `process_rx_batch`.
+    let cursor_wait_start = Instant::now();
+    while pump.rx_consumer_idx() < port.rx_producer_idx() {
+        assert!(
+            cursor_wait_start.elapsed() < Duration::from_secs(2),
+            "timed out waiting for warmup rx_consumer_idx sync"
+        );
+        thread::yield_now();
+    }
+    assert_eq!(pump.rx_consumer_idx(), port.rx_producer_idx());
+    assert!(pump.rx_consumer_idx() > 80_000);
+
+    let make_snap_frame = |id: u32| -> NicFrame {
+        let mut p = Vec::with_capacity(64);
+        p.extend_from_slice(b"SNAP");
+        p.extend_from_slice(&id.to_be_bytes());
+        p.extend_from_slice(&[0x77u8; 56]);
+        NicFrame::new_ip(p)
+    };
+    let parse_snap_id = |payload: &[u8]| -> u32 {
+        assert_eq!(&payload[0..4], b"SNAP");
+        u32::from_be_bytes(payload[4..8].try_into().unwrap())
+    };
+
+    // Step 2: Push initial frames [0..10] and wait until driver holds at the end of batch #3.
+    for id in 0..INITIAL_STREAM {
+        port.try_send(&make_snap_frame(id))
+            .expect("send initial stream frame");
+    }
+    pause_hit_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("driver reached pause point");
+
+    // Step 3: While RX thread is paused inside `process_rx_batch`, queue 30 MORE in-flight RX
+    // frames [10..40] into `port` AND 3 outbound TX frames into `driver` (without manually calling
+    // `wake_tx`, verifying `pause_for_snapshot` flushes pending TX frames before returning).
+    for id in INITIAL_STREAM..TOTAL_STREAM {
+        port.try_send(&make_snap_frame(id))
+            .expect("send in-flight stream frame");
+    }
+    driver.enqueue_tx(b"final-tx-0".to_vec());
+    driver.enqueue_tx(b"final-tx-1".to_vec());
+    driver.enqueue_tx(b"final-tx-2".to_vec());
+
+    // Release the driver gate shortly after `pause_for_snapshot()` sets `rx_stop = true`, so RX
+    // thread exits cleanly right after finishing batch #3 without touching in-flight frames!
+    let driver_release = Arc::clone(&driver);
+    let release_thread = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(20));
+        driver_release.release_gate();
+    });
+
+    let frozen_cursor = pump.pause_for_snapshot();
+    release_thread.join().unwrap();
+
+    // `pause_for_snapshot()` must keep the switch-side ring OPEN (not `STATE_CLOSED`) so
+    // `Switch::begin_move_out` GRO flush and `drain_rx_from_checked` succeed cleanly!
+    assert!(!pump.is_running());
+    assert!(
+        !port.is_closed(),
+        "pause_for_snapshot must not close switch-side SharedMemNicPort"
+    );
+    assert_eq!(frozen_cursor % 8, 0);
+    assert!(
+        frozen_cursor < port.rx_producer_idx(),
+        "expected unconsumed in-flight RX frames past frozen cursor ({frozen_cursor} vs {})",
+        port.rx_producer_idx()
+    );
+
+    // Step 4: Verify all 3 pending TX frames were flushed to the switch during `pause_for_snapshot`.
+    let mut tx_drained = Vec::new();
+    assert_eq!(port.tx_dequeue_batch(&mut tx_drained, 16), 3);
+    assert_eq!(tx_drained[0].payload, b"final-tx-0");
+    assert_eq!(tx_drained[1].payload, b"final-tx-1");
+    assert_eq!(tx_drained[2].payload, b"final-tx-2");
+
+    // Step 5: Drain unconsumed in-flight RX frames directly from `SharedMemNicPort` using the
+    // exact frozen cursor returned by `pause_for_snapshot()`.
+    let drained_rx = port
+        .drain_rx_from_checked(frozen_cursor)
+        .expect("drain_rx_from_checked must succeed with exact frozen cursor");
+    assert!(
+        !drained_rx.is_empty(),
+        "expected unconsumed in-flight RX frames to be drained"
+    );
+
+    let mut combined_ids = driver.received_ids.lock().unwrap().clone();
+    let drained_ids: Vec<u32> = drained_rx
+        .iter()
+        .map(|f| parse_snap_id(&f.payload))
+        .collect();
+    combined_ids.extend(drained_ids);
+
+    // Exact 0..40 in strict order: ZERO lost frames, ZERO duplicate frames!
+    assert_eq!(combined_ids, (0..TOTAL_STREAM).collect::<Vec<_>>());
+
+    // Repeated drain_rx_from_checked and repeated pause_for_snapshot are idempotent.
+    assert!(
+        port.drain_rx_from_checked(frozen_cursor)
+            .expect("second drain")
+            .is_empty()
+    );
+    assert_eq!(pump.pause_for_snapshot(), frozen_cursor);
+
+    // Step 6: Explicit shutdown closes the underlying rings cleanly.
+    pump.shutdown();
+    assert!(port.is_closed());
 }
