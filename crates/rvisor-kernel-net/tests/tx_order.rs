@@ -20,8 +20,9 @@ const FLOW_BYTES: usize = 4 << 20;
 const CHUNK: usize = 16 << 10;
 
 /// Fresh flows exercise slow start, where ACK-clocked segments from the RX path and
-/// segments from `tcp_send` are both emitted; on the pre-fix stack a violation shows up
-/// within the first few flows.
+/// segments from `tcp_send` are both emitted. Probabilistic: it needs the two threads to
+/// interleave inside one shard-lock window, so it can pass on the pre-fix stack on a 1-2 CPU
+/// machine. On 32 threads the pre-fix stack failed every run, anywhere from flow 0 to flow 94.
 #[test]
 fn concurrent_send_and_ack_processing_keep_tx_queue_in_sequence_order() {
     for flow in 0..FLOWS {

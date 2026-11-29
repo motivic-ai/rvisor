@@ -1529,8 +1529,8 @@ impl TcpShard {
                         self.aux[idx].high_rxt = hot.snd_una;
                     } else {
                         // Partial ACK during recovery. After an RTO everything outstanding is
-                        // presumed lost (go-back-N); in SACK fast recovery only the next lost
-                        // hole not yet retransmitted goes out (RFC 6675 NextSeg rule 1).
+                        // presumed lost (go-back-N); in SACK fast recovery the next lost hole
+                        // above HighRxt goes out (RFC 6675 NextSeg rule 1), else snd_una once.
                         if (tuple.flags & TUPLE_FLAG_SACK_PERM) != 0 {
                             let sb = &self.aux[idx].scoreboard;
                             need_fast_retransmit = if hot.ca_state == CaState::Loss as u8 {
@@ -1539,8 +1539,19 @@ impl TcpShard {
                                         sb.first_unsacked(hot.snd_una, hot.snd_nxt, eff_mss)
                                     })
                             } else {
-                                let from = self.aux[idx].high_rxt.max_seq(hot.snd_una);
-                                sb.next_lost_hole(from, hot.snd_nxt, eff_mss)
+                                let high_rxt = self.aux[idx].high_rxt;
+                                sb.next_lost_hole(
+                                    high_rxt.max_seq(hot.snd_una),
+                                    hot.snd_nxt,
+                                    eff_mss,
+                                )
+                                .or_else(|| {
+                                    if seq_ge(hot.snd_una, high_rxt) {
+                                        sb.first_unsacked(hot.snd_una, hot.snd_nxt, eff_mss)
+                                    } else {
+                                        None
+                                    }
+                                })
                             };
                         } else {
                             let end = hot.snd_una.wrapping_add(eff_mss).min_seq(hot.snd_nxt);
@@ -2861,6 +2872,7 @@ impl TcpShard {
                         }
                         let new_eff_mss = self.effective_mss(&tuple, &warm, &opts);
                         self.aux[idx].scoreboard.reset();
+                        self.aux[idx].high_rxt = hot.snd_una;
                         warm.snd_scoreboard = [(0, 0); 4];
                         warm.snd_scoreboard_count = 0;
                         hot.ca_state = CaState::Loss as u8;
@@ -2899,6 +2911,7 @@ impl TcpShard {
                                 true,
                                 sink,
                             );
+                            self.aux[idx].high_rxt = rxt_seq.wrapping_add(len as u32);
                         } else if (hot.flags & HOT_FLAG_FIN_SENT) != 0
                             && seq_lt(hot.snd_una, hot.snd_nxt)
                         {
