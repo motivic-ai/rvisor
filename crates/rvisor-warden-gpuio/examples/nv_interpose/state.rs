@@ -355,6 +355,8 @@ fn host_config(gpu: &NvidiaGpu, version: &str, ids: &[(u32, u32)]) -> HostGpuCon
         uuid: gpu.uuid.unwrap_or(GpuUuid([0; 16])),
         total_vram_bytes: 0,
         mig_slice: None,
+        guest_uuid: None,
+        guest_pci: None,
     }
 }
 
