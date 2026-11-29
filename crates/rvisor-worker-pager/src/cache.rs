@@ -1104,8 +1104,9 @@ impl PagerCache {
             if head.size >= 8 {
                 let probe_len = head.size.min(8192) as usize;
                 let prefix = self.store.get_range(&blob_id, 0, probe_len)?;
-                if prefix.starts_with(&FRAMED_MAGIC) {
-                    let header = self.read_framed_header(&blob_id, prefix)?;
+                if prefix.starts_with(&FRAMED_MAGIC)
+                    && let Ok(header) = self.read_framed_header(&blob_id, prefix)
+                {
                     return Ok(BlobMetadata {
                         total_len: header.manifest.raw_len,
                         manifest: Some(Arc::new(header.manifest.clone())),
@@ -1145,6 +1146,8 @@ impl PagerCache {
         }
 
         // 2. No sidecar: check head and probe for an `RVFB` framed header via ranged read.
+        //    If a raw blob merely starts with the ASCII bytes `b"RVFB"` without a valid RVFB
+        //    header, fall through cleanly to Step 3 (raw verification).
         let head = self
             .store
             .head(&blob_id)?
@@ -1152,8 +1155,9 @@ impl PagerCache {
         if head.size >= 8 {
             let probe_len = head.size.min(8192) as usize;
             let prefix = self.store.get_range(&blob_id, 0, probe_len)?;
-            if prefix.starts_with(&FRAMED_MAGIC) {
-                let header = self.read_framed_header(&blob_id, prefix)?;
+            if prefix.starts_with(&FRAMED_MAGIC)
+                && let Ok(header) = self.read_framed_header(&blob_id, prefix)
+            {
                 if let Err(err) = header.manifest.verify_id(&blob_id) {
                     self.verify_failures.fetch_add(1, Ordering::Relaxed);
                     return Err(PagerError::VerificationFailed(err.to_string()));
@@ -1402,14 +1406,39 @@ impl PagerCache {
                     .get_range(&blob_id, first_frame.offset, span_len)?;
                 self.upstream_bytes_fetched
                     .fetch_add(stored_span.len() as u64, Ordering::Relaxed);
+                if stored_span.len() != span_len {
+                    self.verify_failures.fetch_add(1, Ordering::Relaxed);
+                    return Err(PagerError::VerificationFailed(format!(
+                        "upstream framed range length mismatch: expected {span_len}, got {}",
+                        stored_span.len()
+                    )));
+                }
 
                 let mut raw_unit = Vec::with_capacity(unit_len);
                 let mut unverified_raw_leaves: Vec<(usize, usize, usize)> = Vec::new();
                 for leaf_idx in start_leaf..end_leaf {
                     let entry = header.frame(leaf_idx)?;
-                    let rel_start = (entry.offset - first_frame.offset) as usize;
-                    let rel_end = rel_start + entry.stored_len as usize;
-                    let frame_slice = &stored_span[rel_start..rel_end];
+                    let rel_start = entry
+                        .offset
+                        .checked_sub(first_frame.offset)
+                        .and_then(|v| usize::try_from(v).ok())
+                        .ok_or_else(|| {
+                            self.verify_failures.fetch_add(1, Ordering::Relaxed);
+                            PagerError::VerificationFailed("framed leaf offset out of range".into())
+                        })?;
+                    let rel_end = rel_start
+                        .checked_add(entry.stored_len as usize)
+                        .ok_or_else(|| {
+                            self.verify_failures.fetch_add(1, Ordering::Relaxed);
+                            PagerError::VerificationFailed("framed leaf length overflow".into())
+                        })?;
+                    let frame_slice = stored_span.get(rel_start..rel_end).ok_or_else(|| {
+                        self.verify_failures.fetch_add(1, Ordering::Relaxed);
+                        PagerError::VerificationFailed(format!(
+                            "framed leaf slice {rel_start}..{rel_end} exceeds fetched span {}",
+                            stored_span.len()
+                        ))
+                    })?;
                     let is_raw = header.codec == Codec::None || entry.is_raw();
                     if is_raw {
                         let dst_start = raw_unit.len();

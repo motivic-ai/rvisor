@@ -730,6 +730,7 @@ fn serve_session(
             }
         };
         if should_release {
+            shared.peers.release_for_job(job_id);
             shared.cache.release_all_pins(job_id);
         }
     }

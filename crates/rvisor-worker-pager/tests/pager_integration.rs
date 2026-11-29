@@ -1513,3 +1513,126 @@ fn reverse_connect_s3_store_and_run_pager_main_cli() {
         .unwrap();
     assert!(!marker.trim().is_empty());
 }
+
+// ---------------------------------------------------------------------------
+// 12. Lead-review regression tests: raw blob starting with "RVFB", truncated
+//     framed range read, and peer transfer cleanup on session disconnect
+// ---------------------------------------------------------------------------
+
+struct TruncatingRangeStore {
+    inner: MemoryStore,
+    truncate_after_header: AtomicBool,
+}
+
+impl BlobStore for TruncatingRangeStore {
+    fn put(&self, id: &BlobId, data: &[u8]) -> Result<BlobMeta, BlobError> {
+        self.inner.put(id, data)
+    }
+    fn get(&self, id: &BlobId) -> Result<Vec<u8>, BlobError> {
+        self.inner.get(id)
+    }
+    fn get_range(&self, id: &BlobId, offset: u64, len: usize) -> Result<Vec<u8>, BlobError> {
+        let mut bytes = self.inner.get_range(id, offset, len)?;
+        if offset > 0 && self.truncate_after_header.load(Ordering::Relaxed) && bytes.len() > 8 {
+            bytes.truncate(bytes.len() / 2);
+        }
+        Ok(bytes)
+    }
+    fn head(&self, id: &BlobId) -> Result<Option<BlobMeta>, BlobError> {
+        self.inner.head(id)
+    }
+    fn delete(&self, id: &BlobId, expected_version: Option<&str>) -> Result<bool, BlobError> {
+        self.inner.delete(id, expected_version)
+    }
+    fn list(&self, class: Option<BlobClass>) -> Result<Vec<(BlobId, BlobMeta)>, BlobError> {
+        self.inner.list(class)
+    }
+}
+
+impl PagerBlobStore for TruncatingRangeStore {}
+
+#[test]
+fn review_fixes_rvfb_magic_raw_blob_truncated_framed_and_peer_disconnect() {
+    let tmp = TempDir::new("review-fixes");
+    let store = Arc::new(TruncatingRangeStore {
+        inner: MemoryStore::new(),
+        truncate_after_header: AtomicBool::new(false),
+    });
+
+    // 1. Raw (unframed) blob whose content happens to begin with b"RVFB" (no sidecar).
+    let mut raw_rvfb = b"RVFB-not-actually-a-framed-header!".to_vec();
+    raw_rvfb.extend_from_slice(&deterministic_bytes(8192, 0x33));
+    let raw_rvfb_id = hash_data(&raw_rvfb);
+    store.put(&raw_rvfb_id, &raw_rvfb).unwrap();
+
+    // 2. Genuine RVFB framed blob for truncated-range testing.
+    let framed_plain = deterministic_bytes(256 * 1024, 0x44);
+    let (framed_id, _, framed_bytes) = encode_framed(
+        BlobClass::Data,
+        &framed_plain,
+        DEFAULT_LEAF_SIZE,
+        Codec::Lz4,
+    )
+    .unwrap();
+    store.put(&framed_id, &framed_bytes).unwrap();
+
+    let daemon = PagerDaemon::new(
+        PagerConfig::new(tmp.path().join("cache-eager")),
+        Arc::clone(&store) as Arc<dyn PagerBlobStore>,
+    )
+    .unwrap();
+    let job = JobId::new(13, 1);
+    daemon
+        .register_sandbox(SandboxRegistration::new(job, 1, PlacementEpoch(1)))
+        .unwrap();
+    let (c_ep, s_ep) = RingPair::create(default_pager_ring_config()).unwrap();
+    daemon.attach_session(job, s_ep).unwrap();
+    let mut client = PagerClient::connect_endpoint(job, c_ep).unwrap();
+
+    // Raw blob starting with "RVFB" resolves cleanly in Eager mode!
+    let res = client.resolve_blob(raw_rvfb_id, 0, 1024).unwrap();
+    assert_eq!(res.total_len, raw_rvfb.len() as u64);
+    assert_eq!(read_at_exact(&res.file, 0, raw_rvfb.len()), raw_rvfb);
+
+    // Truncated upstream framed range returns VerificationFailed (never panics).
+    store.truncate_after_header.store(true, Ordering::Relaxed);
+    let err = client.resolve_blob(framed_id, 0, 4096).unwrap_err();
+    assert!(
+        matches!(err, PagerError::VerificationFailed(_)),
+        "truncated framed range must fail cleanly with VerificationFailed, got {err:?}"
+    );
+    store.truncate_after_header.store(false, Ordering::Relaxed);
+
+    // PeerServe transfer is automatically released when the serving session disconnects!
+    let peer_fd = MemfdRegion::create("peer-disconnect", 4096).unwrap();
+    peer_fd.write_at(0, &[0xAB; 4096]).unwrap();
+    client
+        .peer_serve("disconnect-leak-check", &peer_fd, 4096)
+        .unwrap();
+    assert_eq!(daemon.peers().len(), 1);
+    drop(client);
+    for _ in 0..50 {
+        if daemon.peers().is_empty() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        daemon.peers().is_empty(),
+        "peer transfers owned by a disconnected session must be released automatically"
+    );
+
+    // Raw blob starting with "RVFB" also resolves cleanly in SkipTrusted mode!
+    let mut skip_cfg = PagerConfig::new(tmp.path().join("cache-skip"));
+    skip_cfg.verify_mode = VerifyMode::SkipTrusted;
+    let daemon_skip = PagerDaemon::new(skip_cfg, store as Arc<dyn PagerBlobStore>).unwrap();
+    daemon_skip
+        .register_sandbox(SandboxRegistration::new(job, 1, PlacementEpoch(1)))
+        .unwrap();
+    let (c2, s2) = RingPair::create(default_pager_ring_config()).unwrap();
+    daemon_skip.attach_session(job, s2).unwrap();
+    let mut client2 = PagerClient::connect_endpoint(job, c2).unwrap();
+    let res2 = client2.resolve_blob(raw_rvfb_id, 0, 1024).unwrap();
+    assert_eq!(res2.total_len, raw_rvfb.len() as u64);
+    assert_eq!(read_at_exact(&res2.file, 0, raw_rvfb.len()), raw_rvfb);
+}
