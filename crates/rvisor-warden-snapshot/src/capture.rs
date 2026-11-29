@@ -481,8 +481,8 @@ impl Drop for FrozenMemoryGuard {
 /// Self-contained frozen snapshot state produced by [`SnapshotEngine::prepare_snapshot_stw`].
 ///
 /// The guest sandbox is **already resumed** when [`SnapshotEngine::prepare_snapshot_stw`]
-/// returns this struct, and still stopped when
-/// [`SnapshotEngine::prepare_snapshot_stopped`] does. Calling [`Self::commit_to_store`] or [`Self::commit_in_background`] performs
+/// returns this struct, and still stopped when [`SnapshotEngine::prepare_snapshot_stopped`]
+/// does. Calling [`Self::commit_to_store`] or [`Self::commit_in_background`] performs
 /// all hashing, false-dirt checks, CoW extent-tree updates, and blob writes
 /// concurrently with live guest execution, and releases [`FrozenExtentHold`]
 /// automatically on completion, error, or drop. Dropping an uncommitted
@@ -490,7 +490,8 @@ impl Drop for FrozenMemoryGuard {
 /// drained dirty-page state into `ExtentPool` before releasing frozen holds.
 pub struct FrozenSnapshot {
     options: CaptureOptions,
-    /// The requested parts the capture was given state for.
+    /// The requested parts, without FILESYSTEM when no filesystem state was given
+    /// next to MEMORY.
     captured_parts: SnapshotParts,
     lineage: SnapshotLineage,
     saved_clocks: SavedClocks,
@@ -832,12 +833,13 @@ impl SnapshotEngine {
             )));
         }
 
-        let supplied_filesystem = !input.tables.is_empty() || !options.fs_roots.is_empty();
         let mut captured_parts = options.parts;
-        if !supplied_filesystem {
+        if input.tables.is_empty()
+            && options.fs_roots.is_empty()
+            && options.parts.contains(SnapshotParts::MEMORY)
+        {
             captured_parts.0 &= !SnapshotParts::FILESYSTEM.0;
         }
-        captured_parts.validate()?;
 
         // Durable snapshots MUST NEVER capture or embed TLS/transient secrets!
         let transient_secrets = if options.durable {

@@ -1,11 +1,19 @@
 //! Process state a snapshot of a single-task sandbox carries next to the task's
 //! registers, [`RestartRecord`](crate::RestartRecord) and
-//! [`TaskPrivateState`](crate::TaskPrivateState).
+//! [`TaskPrivateState`](crate::TaskPrivateState) (which hold `clear_child_tid`,
+//! the robust list, `sigaltstack` and the blocked and saved masks).
+//!
+//! An explicit record rather than `RVTB0001` table images: restoring the task
+//! tables as images needs a `TaskTables` built from restored tables, rewritten
+//! handles into the mm tables and rebuilt runtime state (pid index, waiters,
+//! futexes), which is the multi-process work. Refused instead of carried: child
+//! processes, a changed process group or session, job-control stop, an exiting
+//! or killed process, and more than one thread.
 
 use core::sync::atomic::Ordering;
 
 use rvisor_kernel_abi::errno::Errno;
-use rvisor_kernel_abi::signal::SigSet;
+use rvisor_kernel_abi::signal::{SIGKILL, SigSet};
 use rvisor_kernel_core::kind::{Task, ThreadGroup};
 use rvisor_kernel_table::{Handle, PrivateOwner, RegisteredThread, RowWriteGuard};
 
@@ -70,6 +78,9 @@ impl TaskTables {
             .write(&self.thread_groups, tg)
             .ok_or(GONE)?;
         let sig = *tg_guard.read(&self.tg_sig_state);
+        if sig.exiting != 0 {
+            return Err("the process is exiting");
+        }
         if sig.stopped != 0 {
             return Err("the process is stopped by a job-control signal");
         }
@@ -80,6 +91,10 @@ impl TaskTables {
             .task_pending
             .try_read_from_write(&tg_guard, &self.task_tg_owner, &self.tasks, task)
             .map_err(|_| GONE)?;
+        if (task_queue.pending_mask().0 | sig.pending.pending_mask().0) & SigSet::of(SIGKILL).0 != 0
+        {
+            return Err("the process is being killed");
+        }
         let resources = *tg_guard.read(&self.tg_resources);
         let actions = {
             let sh_guard = self

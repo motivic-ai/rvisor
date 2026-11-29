@@ -437,15 +437,17 @@ fn rw_prot() -> Prot {
 fn snapshot_parts_validation_and_manifest_roundtrip() {
     let _h = test_host();
 
-    // Missing FILESYSTEM -> rejected.
+    // Neither FILESYSTEM nor MEMORY -> rejected; MEMORY alone is a memory snapshot
+    // that carries no filesystem state.
     assert!(matches!(
         SnapshotParts(0).validate(),
         Err(SnapshotError::InvalidParts(_))
     ));
     assert!(matches!(
-        SnapshotParts::MEMORY.validate(),
+        SnapshotParts::GPU.validate(),
         Err(SnapshotError::InvalidParts(_))
     ));
+    assert!(SnapshotParts::MEMORY.validate().is_ok());
 
     // GPU without MEMORY -> MUST fail validation (Issue #100 owner decision!).
     assert!(matches!(
@@ -5070,4 +5072,180 @@ fn pwrite_after_the_stop_does_not_reach_a_clean_private_file_page_in_the_snapsho
         page, [0u8; PAGE_SIZE],
         "the snapshot holds the page as it was at the stop"
     );
+}
+
+// ===========================================================================
+// Issue #268: the live task's signal state reaches the manifest
+// ===========================================================================
+
+#[test]
+fn live_task_signal_state_is_captured_and_refused_when_it_cannot_be() {
+    use rvisor_kernel_abi::signal::{
+        KernelSigAction, SA_ONSTACK, SA_RESTORER, SIG_BLOCK, SIGKILL, SIGTERM, SIGUSR1, SigInfo,
+        SigSet,
+    };
+
+    let _h = test_host();
+    let store: Arc<dyn BlobStore> = Arc::new(MemoryStore::new());
+    let q = QuiescenceDomain::new();
+    let ts = TableSet::new(Arc::clone(&q));
+    let tasks = Arc::new(TaskTables::new(Arc::clone(&q)).unwrap());
+    let stw = StopTheWorldCoordinator::new();
+    let mm = MmManager::new(
+        &ts,
+        Arc::new(ExtentPool::new()),
+        MockPlatform::new(),
+        MmConfig::default(),
+    )
+    .unwrap();
+    let reg = q.register();
+    let va = 0x4000_0000u64;
+    let as_h = mm.create_address_space(&reg).unwrap();
+    mm.mmap_anonymous(
+        &reg,
+        as_h,
+        va,
+        PAGE_SIZE_U64,
+        rw_prot(),
+        MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED,
+    )
+    .unwrap();
+    mm.copy_out(as_h, va, &[7u8; PAGE_SIZE]).unwrap();
+
+    let init = tasks
+        .spawn_init_process(
+            &reg,
+            TaskHandleSet {
+                address_space: as_h,
+                ..TaskHandleSet::default()
+            },
+        )
+        .unwrap();
+    let tg = init.thread_group;
+    let mut owner = init.owner;
+    let term = KernelSigAction {
+        handler: 0x40_1000,
+        flags: SA_RESTORER | SA_ONSTACK,
+        restorer: 0x40_2000,
+        mask: SigSet::of(SIGUSR1),
+    };
+    tasks.sigaction(tg, SIGTERM, Some(term), &reg).unwrap();
+    tasks
+        .sigprocmask(&mut owner, SIG_BLOCK, Some(SigSet::of(SIGUSR1)))
+        .unwrap();
+    tasks
+        .queue_task_signal(init.task, SIGUSR1, SigInfo::default(), &reg)
+        .unwrap();
+    let rt_info = SigInfo {
+        code: -1,
+        fields: [0x5A; 112],
+        ..SigInfo::default()
+    };
+    tasks
+        .sigprocmask(&mut owner, SIG_BLOCK, Some(SigSet::of(40)))
+        .unwrap();
+    tasks.queue_group_signal(tg, 40, rt_info, &reg).unwrap();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let runner = {
+        let (tasks, q, stop) = (Arc::clone(&tasks), Arc::clone(&q), Arc::clone(&stop));
+        thread::spawn(move || {
+            let mut reg = q.register();
+            while !stop.load(Ordering::Acquire) {
+                let (o, _) = tasks.park_if_stop_requested(owner, &mut reg);
+                owner = o;
+                thread::sleep(Duration::from_micros(200));
+            }
+            tasks.exit_task(owner, 0, &reg);
+        })
+    };
+
+    let input = CaptureInput {
+        tasks: &tasks,
+        stw: &stw,
+        quiescence: &q,
+        clock_rebase: None,
+        mm: Some(&mm),
+        address_spaces: &[(1, as_h)],
+        file_contents: &[],
+        tables: &[],
+        secrets_provider: None,
+    };
+    let job = JobId::new(1, 268);
+    let committed = SnapshotEngine::capture_snapshot(
+        &input,
+        &store,
+        CaptureOptions::durable_full(job, HostArch::Arm64),
+        &mut SnapshotLineage::new(),
+        |_| {},
+    )
+    .unwrap();
+    let manifest = SnapshotManifest::load(store.as_ref(), &committed.manifest_id).unwrap();
+    assert_eq!(manifest, committed.manifest);
+    assert_eq!(
+        manifest.parts,
+        SnapshotParts::MEMORY,
+        "no table images or filesystem roots were given, so FILESYSTEM is not claimed"
+    );
+    let [task] = manifest.live_tasks.as_slice() else {
+        panic!("one live task, got {:?}", manifest.live_tasks.len());
+    };
+    assert_eq!(
+        task.private_state.blocked_mask,
+        SigSet::of(SIGUSR1).0 | SigSet::of(40).0
+    );
+    let process = &task.process;
+    assert_eq!(process.actions.len(), 1);
+    assert_eq!(process.actions[0].0, SIGTERM);
+    assert_eq!(process.actions[0].1.to_abi(), term);
+    assert_eq!(
+        process
+            .task_pending
+            .iter()
+            .map(|i| i.signo)
+            .collect::<Vec<_>>(),
+        [SIGUSR1]
+    );
+    let [group] = process.group_pending.as_slice() else {
+        panic!("one group signal, got {:?}", process.group_pending);
+    };
+    assert_eq!(
+        (group.signo, group.code, group.fields),
+        (40, -1, [0x5A; 112])
+    );
+
+    let mut v1 = manifest.clone();
+    v1.format_version = 1;
+    assert!(
+        matches!(v1.validate(), Err(SnapshotError::InvalidManifest(ref m)) if m.contains("version 1")),
+        "{:?}",
+        v1.validate()
+    );
+    let mut env = manifest.to_envelope().unwrap();
+    env.payload[4..6].copy_from_slice(&1u16.to_le_bytes());
+    assert!(matches!(
+        SnapshotManifest::from_envelope(&env),
+        Err(SnapshotError::InvalidManifest(ref m)) if m.contains("version 1")
+    ));
+
+    tasks
+        .queue_group_signal(tg, SIGKILL, SigInfo::default(), &reg)
+        .unwrap();
+    let refused = SnapshotEngine::capture_snapshot(
+        &input,
+        &store,
+        CaptureOptions::durable_full(job, HostArch::Arm64),
+        &mut SnapshotLineage::new(),
+        |_| {},
+    );
+    assert!(
+        matches!(refused, Err(SnapshotError::UnsupportedTaskState(_))),
+        "{:?}",
+        refused.map(|c| c.manifest_id)
+    );
+    assert!(!stw.is_world_stopped());
+
+    stop.store(true, Ordering::Release);
+    runner.join().unwrap();
+    mm.destroy_address_space(&reg, as_h).unwrap();
 }

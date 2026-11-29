@@ -32,10 +32,12 @@ pub const SNAPSHOT_MANIFEST_MAGIC: [u8; 4] = *b"RVSM";
 /// [`CapturedTaskState::process`] to every live task record.
 pub const SNAPSHOT_MANIFEST_VERSION: u16 = 2;
 
-/// Minimum supported wire version for [`SnapshotManifest`] payloads. Version 1
-/// carried no signal state, so restoring it would silently drop handlers and
-/// pending signals; it is refused instead.
-pub const MIN_SNAPSHOT_MANIFEST_VERSION: u16 = 2;
+/// Minimum supported wire version for [`SnapshotManifest`] payloads. A version 1
+/// manifest without live tasks still loads; one with live tasks is refused, since
+/// restoring it would silently drop their signal state.
+pub const MIN_SNAPSHOT_MANIFEST_VERSION: u16 = 1;
+
+const FIRST_VERSION_WITH_PROCESS_STATE: u16 = 2;
 
 /// Manifest header flag: `parent_manifest` is stored strictly inline as raw provenance bytes
 /// (`1 + 33` bytes) rather than interned in `IndexEnvelope::refs` (Issue #100 GC independence).
@@ -61,8 +63,9 @@ pub const MAX_TABLE_IMAGE_SLICES: usize = 65_536;
 
 const NO_REF: u32 = u32::MAX;
 
-/// Bitflags naming the logical parts a snapshot manifest carries. A capture is
-/// asked for a set of parts and records the ones it was given state for.
+/// Bitflags naming the logical parts a snapshot manifest carries. A capture
+/// records the parts it was asked for, except [`Self::FILESYSTEM`] next to
+/// [`Self::MEMORY`] when it was given no table images or filesystem roots.
 ///
 /// - At least one of [`Self::FILESYSTEM`] and [`Self::MEMORY`] is set.
 /// - [`Self::FILESYSTEM`] without [`Self::MEMORY`] is a filesystem-only image
@@ -342,6 +345,9 @@ impl SnapshotManifest {
                 "unsupported manifest format_version {}",
                 self.format_version
             )));
+        }
+        if self.format_version < FIRST_VERSION_WITH_PROCESS_STATE && !self.live_tasks.is_empty() {
+            return Err(v1_live_tasks_refused());
         }
         self.parts.validate()?;
 
@@ -706,6 +712,9 @@ impl SnapshotManifest {
         };
 
         let live_tasks = if (flags & MANIFEST_FLAG_HAS_LIVE_TASKS) != 0 {
+            if format_version < FIRST_VERSION_WITH_PROCESS_STATE {
+                return Err(v1_live_tasks_refused());
+            }
             let count = r.read_u32()? as usize;
             let mut tasks = Vec::with_capacity(count.min(1024));
             for _ in 0..count {
@@ -1374,6 +1383,14 @@ fn encode_captured_task_state(out: &mut Vec<u8>, task: &CapturedTaskState) {
     out.extend_from_slice(&ps.pdeathsig.to_le_bytes());
     out.push(u8::from(ps.child_subreaper));
     out.extend_from_slice(&ps.next_tid.to_le_bytes());
+}
+
+fn v1_live_tasks_refused() -> SnapshotError {
+    SnapshotError::InvalidManifest(
+        "SnapshotManifest version 1 does not carry the signal state of its live tasks; \
+         take a new snapshot"
+            .into(),
+    )
 }
 
 fn read_i32(r: &mut PayloadReader<'_>) -> Result<i32, SnapshotError> {

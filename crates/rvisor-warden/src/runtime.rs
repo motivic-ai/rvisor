@@ -723,6 +723,25 @@ impl RunningSandbox {
             &mut owner,
             rvisor_kernel_abi::signal::SigSet(task_state.private_state.blocked_mask),
         );
+        if let Err(errno) =
+            tasks.restore_process_snapshot_state(&owner, &setup_thread, &task_state.process)
+        {
+            teardown_task_and_mm(
+                &tasks,
+                mm.as_ref(),
+                Some(owner),
+                0,
+                thread_group,
+                as_handle,
+                &restored.lazy_backing_files,
+                &restored.restored_files,
+                &setup_thread,
+            );
+            drop(mm);
+            return Err(WardenError::Snapshot(SnapshotError::InvalidManifest(
+                format!("restoring the live task's signal state failed: {errno:?}"),
+            )));
+        }
 
         let info = LiveRestoreInfo {
             manifest_id: restored.manifest_id,
