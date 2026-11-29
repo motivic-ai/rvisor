@@ -126,3 +126,56 @@ Ordered to get real guest workloads running and measured against `runsc` soonest
     - **Done when:** M11 Demos 1 (continuous move loop, 0 resets/duplicates), 5 (cross-AZ live TLS move), 8 (cross-region hairpin relay + new egress block), and 9 (region evacuation pool drain/retirement) pass end-to-end.
     - **Depends on:** Step 7, Step 9, `kernel` `L1`, `control` `L7`/`L11`.
     - **Size:** large.
+
+---
+
+## 4. Decisions
+
+### Made
+
+1. **Custom columnar TCP/IP stack over `smoltcp 0.14.0` and `netstack3-core 0.1.0` (T1):**
+   - **Choice:** Custom `420 B/conn` V1 columnar plain-data TCP/IPv4/IPv6/UDP/ICMP stack with 4 KiB CoW extent buffers and 32 flow shards (`rvisor-kernel-net`, `#![forbid(unsafe_code)]`, zero external deps in TCP/IP).
+   - **Settled by:** `crates/rvisor-kernel-net/BENCHMARKS.md` (`## Package T1 Stack Evaluation`, `## Headline Summary Across All Four Packages`) — `116.05 Mpps` @ 32T (`10.8×` `smoltcp`, `12.3×` `netstack3-core`), `67.60 MiB` RSS @ 50k conns (`51×` smaller than `netstack3-core`, `6.4×` smaller than `smoltcp`), `0.221–1.193 ms` snapshot pause, `83.34–119.83 Gbps` single-flow GSO.
+   - **What would reopen it:** A protocol-conformance gap in `rvisor-conformance` (gVisor TCP suite) that proves prohibitively expensive to maintain vs an upstream stack acquiring plain-data table storage and CoW extent buffers.
+
+2. **T9 TLS 1.3 warden/worker split — Option A2 custom server-only RFC 8446 handshake + `ring = "0.17"`:**
+   - **Choice:** Option A2 (`rvisor-kernel-net::tls`, `120 B`/`216 B` serializable state, lazy AEAD restore, `KeyUpdate`, `WorkerRemoteSigner`) over `rustls 0.23.46` (`dangerous_extract_secrets()` omits `application_traffic_secret_N`, breaking post-migration `KeyUpdate`).
+   - **Settled by:** `crates/rvisor-kernel-net/BENCHMARKS.md` (`## Headline Summary Across All Four Packages`) and `crates/rvisor-kernel-net/docs/t9-production-benchmarks.md` (`99.15/102.58 Gbps` AES-128-GCM; `0.431 ms` serialize / `0.928 ms` lazy restore @ 10k conns; live `OpenSSL 3.0.13` interop).
+   - **What would reopen it:** Upstream `rustls` adding full serializable traffic-secret + post-migration `KeyUpdate` export without breaking `#![forbid(unsafe_code)]` or pause latency, or a requirement for TLS 1.2 / client-cert auth on warden-terminated ingress.
+
+3. **Shared-address port-443 proxy tier & replica-pool L7 router — composed `(a) + (c)` (Issue `#101`, adopted in `design-notes/primitives.md` & `contracts.md` §10):**
+   - **Choice:** Shared multi-tenant edge passes TLS through untouched with PROXY v2 (`(a)`); replica pools needing per-request L7 balancing run a dedicated first-party `ServiceRouter` inside the tenant boundary (`(c)`), with zero tenant code.
+   - **Settled by:** `crates/rvisor-infra-edge/BENCHMARKS.md` (`## 4. Issue #101 Shared-Address Port-443 Proxy Tier Comparator Evaluation` and `## 7. Production ServiceRouter Benchmark`) — `(a)` hits `311,483 req/s/core` (`5.1×` shared L7) matching `HAProxy 2.8`; production `ServiceRouter` beats `HAProxy 2.8 nbthread 1` on warm H2 p50 (`341.6 us` vs `358.2 us`) and TLS 1.3 CPS (`4,524.3` vs `2,454.0` conns/s/core) while collapsing 1-conn 8-replica skew from `8.00× / 21.30 ms p99` to `1.08× / 7.01 ms p99`.
+   - **What would reopen it:** A requirement to terminate TLS for many small low-RPS tenants without per-service router overhead where hardware/memory cost of per-service routers dominates multi-tenant blast-radius isolation.
+
+4. **T10 egress port-block allocation — `Leased-Chunk+Detach` at scale (M6 Decision 7):**
+   - **Choice:** `Placement-Time` for bring-up (`<= 10k creates/s`), `Leased-Chunk+Detach` in production (strictly dominates `First-Flow`).
+   - **Settled by:** `crates/rvisor-infra-edge/BENCHMARKS.md` (`## 3. T10 Egress Port-Block Strategy Sweep (Decision 7)`) — at `50k creates/s`, `679` IPv4s (vs `3,274`), `0.39 MB` edge table (vs `48.0 MB`), `112.9` writes/s (vs `5,000`), `0 ms` wait.
+   - **What would reopen it:** Workload profiles with `> 80%` egressing sandboxes and `< 10 s` lifetimes where per-worker chunk over-reservation exceeds `Placement-Time` IPv4 usage.
+
+5. **Virtual NIC transport — `SharedMemNicPort` over `rvisor-ring` + `4 MiB` `SO_RCVBUF`/`SO_SNDBUF` UDP tunnel buffers:**
+   - **Choice:** `rvisor-ring` `memfd`+`eventfd` rings (`SharedMemNicPort` + `WardenShmNicPump`) over UDS/mutex rings; `4 MiB` `SO_RCVBUF`/`SO_SNDBUF` via `socket2` on `UdpTunnelTransport` and `EdgeUdpNode`.
+   - **Settled by:** `crates/rvisor-worker-switch/BENCHMARKS.md` (`## Wave 3A: Virtual NIC Transport Comparison`: `103.73–219.12 Gbps`, `0.21 us p50` RTT, `11.5×` UDS) and `crates/rvisor-infra-edge/BENCHMARKS.md` (`## Pass 2 Follow-up: 4 MiB SO_RCVBUF / SO_SNDBUF`: eliminates `+8,166` `Udp: RcvbufErrors` to `0` / `0` retransmits under 4 MiB full-duplex TCP burst).
+   - **What would reopen it:** Hardware NIC `AF_XDP` / `io_uring` zero-copy benchmarks on bare-metal Linux outperforming UDP sockets + `socket2` on multi-host 25–100 Gbps links.
+
+6. **Per-service auth default switch (`DEFAULT_SERVICE_AUTH_REQUIRED`, PR `#235`):**
+   - **Choice (interim pending owner answer on Issue `#210`):** Implemented as one constant `pub const DEFAULT_SERVICE_AUTH_REQUIRED: bool = true;` in `crates/rvisor-infra-edge/src/service_router.rs` (fail-closed `BearerTokens(vec![])` -> `401` before pool/scale-from-zero), so flipping to public-by-default is a one-line change.
+   - **What would reopen it:** Owner decision on Issue `#210`.
+
+### Open
+
+1. **Cross-worker `RVTN` v2 tunnel transport & MAC algorithm at 10–25 Gbps (HMAC-SHA256 `ring::hmac` + `UDP_SEGMENT`/`UDP_GRO` vs `io_uring` vs `AF_XDP`):**
+   - **Question:** How much of the `-954.1 Mbps` Layer 3 -> Layer 4 drop (`guest_tcp_3col`) is recovered by `ring::hmac` + GSO vs needing `UDP_SEGMENT`/`UDP_GRO` or `io_uring`?
+   - **Measurement that settles it:** Same-run 3-trial `cargo bench -p rvisor-infra-edge --bench guest_tcp_3col` (Layer 4) and 2-host real-NIC UDP tunnel benchmark (Issue `#229`) comparing pure-Rust HMAC vs `ring::hmac` vs `ring::hmac` + GSO/`UDP_SEGMENT`.
+2. **`WardenShmNicPump` wakeup strategy (pure blocking `eventfd` vs adaptive short busy-poll spin before `eventfd`):**
+   - **Question:** Can adaptive spin cut `+131.91 us` Layer 2 RTT (`guest_tcp_3col`) without burning idle host CPU across 100+ idle sandboxes per worker?
+   - **Measurement that settles it:** Same-run `guest_tcp_3col` Layer 2 p50/p99 RTT paired with idle CPU% measurement across 100 idle sandboxes on one worker.
+3. **Sandbox-to-sandbox IPv4 reachability (M6 Decision 1, open for owner):**
+   - **Question:** Keep IPv6-only + DNS names between sandboxes (current implementation, like Fly) or allocate per-tenant private IPv4s for IPv4-only peer programs?
+   - **Measurement/evidence that settles it:** Compatibility audit of target user workloads (distributed PyTorch/Ray/vLLM/Postgres) + owner decision.
+4. **Remote TLS 1.3 signer latency & throughput under real WAN / cross-process RPC (`AsyncRemoteSignerPool` vs `rvisor-infra-api`):**
+   - **Question:** What is the real new-connection CPS and p99 handshake latency over a real network hop (not loopback)?
+   - **Measurement that settles it:** 2-host `service_router_bench` run with `TlsKeySource::RemoteSigner` pointing across a real network hop to `rvisor-infra-api` (`--ingress-signer-key`, once `control` exposes it).
+5. **Real-hardware arm64 & bare-metal KVM numbers (not verified on WSL2 x86-64):**
+   - **Question:** Does `rvisor` (`KvmPlatform` non-nested and arm64 Graviton) beat `runsc` on real bare-metal KVM and 16 KiB-page / 128 B-cache-line arm64?
+   - **Measurement that settles it:** Same-run `guest_tcp_3col` + `t2_tcp_bench` + `tls_split` on rented bare-metal x86-64/arm64 hosts (Issue `#229`).
