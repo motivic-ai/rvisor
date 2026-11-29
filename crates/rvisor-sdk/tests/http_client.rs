@@ -295,7 +295,7 @@ fn full_api_v1_contract_and_keep_alive_reuse() {
                 ),
                 ("POST", "/v1/sandboxes/0:42/fork") => http_json(
                     "201 Created",
-                    r#"{"job_id":"0:43","state":"running","worker_id":1,"attempt":1,"epoch":1,"tier":"general","preemption_outcome":"move"}"#,
+                    r#"{"job_id":"0:43","state":"running","worker_id":1,"attempt":1,"epoch":1,"tier":"on-demand","preemption_outcome":"move"}"#,
                     true,
                 ),
                 ("GET", "/v1/sandboxes/0:999") => http_json(

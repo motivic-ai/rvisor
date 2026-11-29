@@ -100,7 +100,6 @@ fn http_request(addr: SocketAddr, method: &str, path: &str, body: &str) -> (u16,
 }
 
 #[test]
-#[ignore = "acceptance: G1 N2"]
 fn n2_create_idempotent_retry_and_terminate_routing() {
     let tmp = TempDir::new("rvisor-n2");
     let state_dir = tmp.0.join("state");
