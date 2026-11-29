@@ -91,6 +91,15 @@ global_asm!(
     "svc #0",
     "cmn x0, #4095",
     "b.hs 2f",
+    // 1b. prctl(PR_PAC_SET_ENABLED_KEYS = 60, APIA|APIB|APDA|APDB, 0, 0, 0): guest pointer
+    //     signatures must not depend on this process's keys (ignore error: no PAC on host).
+    "mov x0, #60",
+    "mov x1, #15",
+    "mov x2, #0",
+    "mov x3, #0",
+    "mov x4, #0",
+    "mov x8, #167",
+    "svc #0",
     // 2. Verify parent did not exit before PR_SET_PDEATHSIG took effect.
     "mov x8, #173", // SYS_GETPPID
     "svc #0",
