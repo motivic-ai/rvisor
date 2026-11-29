@@ -3590,6 +3590,40 @@ fn systrap_x86_64_ut_patched_registers_equal_trapped_registers() {
     assert_eq!(FpState::from_le_bytes(&fps[0]).xmm_space, fp.xmm_space);
 }
 
+/// The patched path's `CMD_SET_FP` clamps MXCSR in the stub with the hardware mask from the
+/// read-only page, as the frame path does with the frame's mask: FP bytes in shared memory
+/// are not trusted to be loadable.
+#[test]
+fn systrap_x86_64_ut_patched_set_fp_clamps_mxcsr_in_the_stub() {
+    if !ut::has_fsgsbase() {
+        return;
+    }
+    let env = ut::Env::new();
+    let vcpu = env.vcpu();
+    let mut fp = FpState::default_user();
+    fp.mxcsr = 0x1f80 | 0x6000;
+    let mxcsr_after_call = || {
+        env.plat
+            .set_fp_state(vcpu, &fp.to_le_bytes())
+            .expect("set_fp_state");
+        let mut r = env.regs(ut::SITE);
+        assert_eq!(env.plat.run(vcpu, env.space, &mut r), Ok(Exit::Syscall));
+        let mut out = [0u8; FpState::FXSAVE_SIZE];
+        env.plat.get_fp_state(vcpu, &mut out).expect("get_fp_state");
+        FpState::from_le_bytes(&out).mxcsr
+    };
+    // The first patched exit still loaded its FP state through a signal frame; the one
+    // after it loads from the thread parked on the patched path.
+    for _ in 0..(ut::THRESHOLD + 2) {
+        assert_eq!(mxcsr_after_call(), 0x7f80);
+    }
+    env.plat.debug_set_stub_mxcsr_mask(env.space, 0x1f80);
+    assert_eq!(mxcsr_after_call(), 0x1f80, "stub-side clamp");
+    let st = env.stats();
+    assert_eq!(st.sigsys_exits, ut::THRESHOLD as u64);
+    assert_eq!(st.patched_exits, 3);
+}
+
 /// Two vCPUs hammer one site concurrently, across the moment it is patched.
 #[test]
 fn systrap_x86_64_ut_two_vcpus_hammer_one_site_while_it_is_patched() {

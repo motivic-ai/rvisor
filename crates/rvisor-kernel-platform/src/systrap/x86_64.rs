@@ -91,8 +91,14 @@
 //!     hold the guest's CoW writes, which a copy made from the file would undo.
 //!   - Limitation (as in gVisor): a patched page behaves as if the guest's page had been
 //!     CoW'd at patch time. Writes the warden makes into the backing in place, not through
-//!     a mapping (kernel `write(2)` into a mapped page-cache frame, a future
-//!     `PTRACE_POKETEXT`), are not seen by the copy until the page's mapping changes.
+//!     a mapping, are not seen by the copy until the page's mapping changes. Known cases:
+//!     kernel `write(2)` into a mapped page-cache frame; a future `PTRACE_POKETEXT`; and a
+//!     private page that is writable and executable in its VMA, write-protected by fork
+//!     and later unshared, so it is mapped `R|X` here: once a hot site in it is patched,
+//!     a syscall out-buffer the kernel writes into the same page (kernel-mm `copy_out`
+//!     writes an unshared frame in place) does not reach the guest. The guest's own writes
+//!     to such a page fault and drop the patch. The platform cannot see VMA protections;
+//!     the fix is in kernel-mm (issue 360).
 //!   - Identity: 64-bit Linux has no per-thread descriptor (`set_thread_area` is
 //!     compat-only, the LDT is per mm), so a guest `gs_base` of 0 is virtualised as
 //!     "hardware `%gs` = this thread's [`VcpuShm`]". `__rvisor_stub_ut_entry` checks
@@ -108,6 +114,11 @@
 //!     `XSTATE_BV = 3`). Resume restores everything with a short stack at the top of the
 //!     thread's own page and `jmp gs:[ut_ret]`; a non-virtual `gs_base` or `TF` resumes
 //!     through `ud2` -> signal handler -> `rt_sigreturn` instead.
+//!   - Patched-mode `CMD_SET_FP` first clamps MXCSR in `fp_buf` with the hardware mask
+//!     from the RO page, as the frame path clamps with the frame's mask; a thread racing
+//!     that buffer can still `#GP` its own stub on either path. `XSTATE_BV = 3` puts every
+//!     other enabled XSAVE component, PKRU included, in its init state on both paths;
+//!     `FpState` carries none of them.
 //!   - Signals are unblocked on the patched path. `KICK_SIG` landing in stub code is
 //!     latched in `VcpuShm::ut_kick` and reported as `Exit::Kicked` at the next resume (or
 //!     cleared by `CMD_DRAIN_KICK`); from the command loop's return to the guest (the latch
@@ -617,7 +628,8 @@ struct MmReqPage {
     ut_shm_base: u64,
     /// `XRSTOR` is available (patched-mode `CMD_SET_FP` resets extended state with it).
     has_xsave: u32,
-    _pad2: u32,
+    /// Hardware `MXCSR_MASK`: patched-mode `CMD_SET_FP` clamps `fp_buf`'s MXCSR with it.
+    mxcsr_mask: u32,
 }
 
 /// Linux `stack_t`.
@@ -1743,6 +1755,8 @@ global_asm!(
     // Patched mode: load x87/SSE from fp_buf and reset every other XSAVE component
     // (XSTATE_BV = FP | SSE), as the frame path's `xstate_bv = 3` does.
     ".Lst_cmd_set_fp_hw:",
+    "mov eax, dword ptr [rbx + {MM_REQ_MXCSR_MASK}]",
+    "and dword ptr [r12 + {OFF_FP_BUF} + 24], eax",  // clamp mxcsr to hw mxcsr_mask
     "cmp dword ptr [rbx + {MM_REQ_HAS_XSAVE}], 0",
     "je 1f",
     "lea rdi, [r12 + {OFF_FP_XHDR}]",
@@ -2452,6 +2466,7 @@ global_asm!(
     MM_REQ_UT_ON = const (MM_REQ_OFFSET as usize + offset_of!(MmReqPage, ut_on)),
     MM_REQ_UT_SHM_BASE = const (MM_REQ_OFFSET as usize + offset_of!(MmReqPage, ut_shm_base)),
     MM_REQ_HAS_XSAVE = const (MM_REQ_OFFSET as usize + offset_of!(MmReqPage, has_xsave)),
+    MM_REQ_MXCSR_MASK = const (MM_REQ_OFFSET as usize + offset_of!(MmReqPage, mxcsr_mask)),
 
     OFF_REGS_R15 = const (offset_of!(VcpuShm, regs) + offset_of!(UserRegs, r15)),
     OFF_REGS_R14 = const (offset_of!(VcpuShm, regs) + offset_of!(UserRegs, r14)),
@@ -3749,6 +3764,7 @@ impl StubProcess {
                 &raw mut (*mm_req_ptr).has_xsave,
                 u32::from(std::is_x86_feature_detected!("xsave")),
             );
+            core::ptr::write_volatile(&raw mut (*mm_req_ptr).mxcsr_mask, host_mxcsr_mask());
             core::ptr::write_volatile(&raw mut (*mm_req_ptr).spin_tsc, spin_tsc);
             core::ptr::write_volatile(&raw mut (*mm_req_ptr).boot_sigmask, ONLY_BOOT_UNMASKED);
             raw_atomic(&raw const (*proc_shm_ptr).proc_state)
@@ -5186,6 +5202,15 @@ impl SeccompTrapPlatform {
     #[doc(hidden)]
     pub fn debug_usertrap_stats(&self, space: SpaceId) -> Option<UsertrapStats> {
         self.get_space(space).ok().map(|s| s.ut_stats())
+    }
+
+    /// Replace the `MXCSR_MASK` `space`'s stub clamps with (tests of the stub-side clamp).
+    #[doc(hidden)]
+    pub fn debug_set_stub_mxcsr_mask(&self, space: SpaceId, mask: u32) {
+        if let Ok(stub) = self.get_space(space) {
+            // SAFETY: `mm_req_ptr` stays mapped for the lifetime of `StubProcess`.
+            unsafe { core::ptr::write_volatile(&raw mut (*stub.mm_req_ptr).mxcsr_mask, mask) };
+        }
     }
 
     /// Return `(slot, tid)` of every vCPU thread of `space`'s stub.
