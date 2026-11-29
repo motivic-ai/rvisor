@@ -318,6 +318,8 @@ Settled by the three runs (no overlap between the ranges):
 
 Not settled: anything about `rvisor` (the warden on `main` cannot run the rows; the #265 run is a single interim run).
 
+Check at `71c6aad` (this branch merged with `main` `e243abb`, which has the process model, #312, and the file syscalls, #281; #265 is still open): one run of the same command exited 0, and all six `rvisor` TCP cells still read `tcp_error=socket errno=38`. The host was at load average 100 on 32 threads at the start of that run, so its numbers (raw output below) say nothing about speed and are not part of the ranges above. The probe at `71c6aad` differs from `2274b13` only in set-up, outside both timed regions: the client socket is no longer polled for writability once it is connected.
+
 Comparison with the network swath's numbers for the same workload. In the same session, at this commit, `cargo xtask bench net` (one invocation of 3 interleaved trials, load average 16.8 at its start) reported for its loopback workload, as median `[min–max]` (its raw output was not kept; the network swath's own record of this bench is `crates/rvisor-infra-edge/BENCHMARKS.md`):
 
 | Workload 1, in-sandbox loopback (`guest_tcp_3col`, in-process harness, 4 MiB bulk) | 64 B RTT p50 | Bulk |
@@ -525,6 +527,24 @@ host: linux/x86_64 (32 CPUs) | workload: freestanding-static-elf (zero-libc: noo
 | Restore | (no meaning for native host process) | 43.90 ms (min=40.12, max=50.68, background=true, unshare -Urm) | 3.20 ms (min=3.05, max=3.77, lazy) | 5.15 ms (min=3.70, max=8.96, lazy) | 3.60 ms (min=2.60, max=5.57, lazy) |
 | Loopback TCP 64 B RTT (p50, in-sandbox; runsc --network=none keeps netstack loopback) | 11.32 us (p99=33.18 us, n=1000) | 114.60 us (p99=568.58 us, n=1000) | 16.68 us (p99=46.04 us, n=1000) | 67.50 us (p99=116.53 us, n=1000) | 232.80 us (p99=334.85 us, n=1000) |
 | Loopback TCP bulk (16 MiB one way, in-sandbox) | 26975.74 Mbps (4.98 ms) | 1665.00 Mbps (80.61 ms) | 6235.90 Mbps (21.52 ms) | 2989.71 Mbps (44.89 ms) | 1532.99 Mbps (87.55 ms) |
+exit=0
+```
+
+One check run at `71c6aad` (merged with `main` `e243abb`), same command, on a host at load average 100. Not part of the ranges in §0b.
+
+```text
+### check run loadavg: 100.25 90.33 61.65 151/1456 3349170
+=== rvisor 3-column runtime scoreboard (native | runsc | rvisor) ===
+host: linux/x86_64 (32 CPUs) | workload: freestanding-static-elf (zero-libc: noop, getpid, mmap-fault, VmRSS, loopback TCP) | startup_iters=10 | syscall_iters=200000 | pagefault_pages=1024
+| Metric | native (host) | runsc (runsc version release-20261123.2, --platform=systrap) | rvisor (RVISOR_PLATFORM=systrap) | rvisor (RVISOR_PLATFORM=kvm) | rvisor (RVISOR_PLATFORM=ptrace) |
+| Start-up (p50) | 0.33 ms (min=0.30, max=0.50) | 77.48 ms (min=59.88, max=256.91) | 27.58 ms (min=13.97, max=34.95) | 70.46 ms (min=51.36, max=102.59) | 13.12 ms (min=7.97, max=18.09) |
+| Syscall (`getpid`) | 111.33 ns/call | 14605.28 ns/call | 6887.98 ns/call | 21329.52 ns/call | 25391.96 ns/call |
+| Page fault (4 KiB anon) | 1.38 us/4KiB (mmap+fault=1.38 us/4KiB) | 8.97 us/4KiB (mmap+fault=9.01 us/4KiB) | 5.09 us/4KiB (mmap+fault=5.10 us/4KiB) | 27.73 us/4KiB (mmap+fault=27.78 us/4KiB) | 3.65 us/4KiB (mmap+fault=3.69 us/4KiB) |
+| Memory per sandbox (host PSS) | 24.00 KiB (procs=1, anon=12 KiB, rss=24 KiB, guest_rss=20 KiB) | 31965.00 KiB (procs=8, anon=13944 KiB, rss=67436 KiB, guest_rss=1520 KiB) | 5123.00 KiB (procs=2, anon=1776 KiB, rss=6884 KiB) | 5132.00 KiB (procs=1, anon=1792 KiB, rss=6936 KiB) | 5043.00 KiB (procs=2, anon=1744 KiB, rss=6844 KiB) |
+| Snapshot | (no meaning for native host process) | 88.19 ms (min=63.82, max=320.80, pages=1024, ckpt=4158 KiB, unshare -Urm) | 67.09 ms (min=28.07, max=207.26, pages=1024, stw=1.08 ms, data=4120 KiB) | 105.36 ms (min=40.55, max=3209.04, pages=1024, stw=0.11 ms, data=4120 KiB) | 36.59 ms (min=27.56, max=83.89, pages=1024, stw=0.55 ms, data=4120 KiB) |
+| Restore | (no meaning for native host process) | 163.95 ms (min=135.05, max=188.50, background=true, unshare -Urm) | 17.98 ms (min=4.11, max=43.36, lazy) | 238.60 ms (min=2.26, max=857.49, lazy) | 8.95 ms (min=2.94, max=10.04, lazy) |
+| Loopback TCP 64 B RTT (p50, in-sandbox; runsc --network=none keeps netstack loopback) | 12.74 us (p99=42.00 us, n=1000) | 367.27 us (p99=1148.95 us, n=1000) | (exited with exit status: 4: tcp_error=socket errno=38) | (exited with exit status: 4: tcp_error=socket errno=38) | (exited with exit status: 4: tcp_error=socket errno=38) |
+| Loopback TCP bulk (16 MiB one way, in-sandbox) | 20710.99 Mbps (6.48 ms) | 1069.36 Mbps (125.51 ms) | (exited with exit status: 4: tcp_error=socket errno=38) | (exited with exit status: 4: tcp_error=socket errno=38) | (exited with exit status: 4: tcp_error=socket errno=38) |
 exit=0
 ```
 
