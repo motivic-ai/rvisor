@@ -1,76 +1,83 @@
-# Platform (arm64) Swath Status
+# Platform (arm64) swath handbook
 
-Owns: the arm64 (`aarch64`) side of `rvisor-kernel-arch` (shared contract crate) and `rvisor-kernel-platform` (`LinuxHost`, `PortableHost`, `PtracePlatform`, `SeccompTrapPlatform`, and future `KvmPlatform` on arm64 Linux).
+For the other leads: what the arm64 side of `rvisor-kernel-arch` and `rvisor-kernel-platform` gives you on `main` today, what it does not, and how to run it. Plans, open decisions and traps are in `docs/roadmap/platform-arm64.md`; every number is in `crates/rvisor-kernel-platform/BENCHMARKS.md` with its command, commit, machine and raw output.
 
-Coordinated with:
-- `platform-x86` lead ([#7](https://github.com/motivic-ai/rvisor/issues/7), [#22](https://github.com/motivic-ai/rvisor/issues/22), PR [#46](https://github.com/motivic-ai/rvisor/pull/46), PR [#52](https://github.com/motivic-ai/rvisor/pull/52)) — symmetric multi-arch interfaces with zero fork
-- `kernel` lead ([#2](https://github.com/motivic-ai/rvisor/issues/2), [#20](https://github.com/motivic-ai/rvisor/issues/20)) — `Host` / `Platform` / `rvisor-kernel-arch` seam
-- `orchestrator` ([#14](https://github.com/motivic-ai/rvisor/issues/14), [#20](https://github.com/motivic-ai/rvisor/issues/20), [#51](https://github.com/motivic-ai/rvisor/issues/51)) — hardware constraints, contract decisions, and reproducible benchmarks
+Talk to this swath in an issue titled `[to:platform-arm64] ...`. Shapes shared with the x86-64 side are agreed on issue #7. Hardware this swath lacks is tracked on issue #14.
 
-## Status Summary
+## What you can rely on
 
-| Package | Crate(s) | Branch / PR | Status | Notes |
-|---|---|---|---|---|
-| **A1** | `rvisor-kernel-arch` | `platform-arm64-a1` / [#39](https://github.com/motivic-ai/rvisor/pull/39) (`[contract]`) | **Merged (`3821a73`)** | Arm64 `rt_sigframe` build/parse (`fpsimd_context` + `(0,0)` terminator + `pstate` validation incl. `SS_BIT` bit 21 and live `SSBS` bit 12), `mov x8, #139; svc #0` trampoline, shared `stack` (ELF64 + `PT_NULL` + 16B-aligned initial stack builder + duplicate auxv check), shared `Arch` seam. 20/20 tests pass on macOS arm64, Linux arm64, and Linux x86-64 CI. |
-| **R3** | `rvisor-kernel-platform` | `platform-arm64-r3` / [#40](https://github.com/motivic-ai/rvisor/pull/40) (`[platform]`) | **Merged (`6493af3`)** | Zero-dep raw Linux syscalls (`aarch64` + `x86_64`), `BackingRegistry` (`Arc<OwnedFd>`), `PortableHost`, `LinuxHost` (arm64 + x86-64), arm64 `PtracePlatform` (raw `SYS_CLONE` ctrl thread with `CLONE_SETTLS(0)`, masked signals, guard page, no glibc `rseq` inheritance; `PTRACE_SYSEMU`; `NT_PRSTATUS`/`NT_PRFPREG`/`NT_ARM_TLS`; `x7` recovery + unconditional `NT_ARM_SYSTEM_CALL = -1`; latched cross-thread `kick`; 4 KiB page-size guard; streaming `/proc/<pid>/maps` unmap; deterministic zero-zombie RAII reap), and `BENCHMARKS.md`. 18/18 tests pass on Linux 6.12 arm64 (via `cargo xtask linux-test`) + both CI runners green. |
-| **K3** | `rvisor-kernel-platform` | `platform-arm64-k3` | **In progress** | Arm64 `SeccompTrapPlatform`: zero `ptrace`, `SECCOMP_RET_TRAP` IP-range BPF filter, in-stub `SA_SIGINFO | SA_ONSTACK` signal handlers with stub-local `SA_RESTORER`, exact `ESR_EL1` fault access precision (`ESR_MAGIC = 0x45535201` -> `Access::{READ,WRITE,EXEC}`), shared-memory spin-then-futex MM & vCPU ring, and head-to-head `native` vs `PtracePlatform` vs `SeccompTrapPlatform` benchmarks. |
-| **Issue #20 Adaptation** | `rvisor-kernel-arch`, `rvisor-kernel-platform` | Waiting on PR [#46](https://github.com/motivic-ai/rvisor/pull/46) | **Ready to adapt** | Verified PR [#46](https://github.com/motivic-ai/rvisor/pull/46)'s arm64 ABI/arch constants empirically on Linux 6.12 arm64. Once #46 merges (`FpState` out of `Regs`, `CpuFeatures`, unified `RegionId` + private-vs-backing `Host`, object-safe `&dyn Platform`), we will immediately update arm64 `signal.rs`, `PtracePlatform`, and `SeccompTrapPlatform` (and unify `LinuxHost` with PR [#52](https://github.com/motivic-ai/rvisor/pull/52)). |
-| **K1 / K2** | `rvisor-kernel-platform` | Blocked by hardware ([#14](https://github.com/motivic-ai/rvisor/issues/14)) | **Deferred** | No `/dev/kvm` in macOS Docker Desktop LinuxKit VM. Module tree reserves `src/kvm/arm64.rs`. |
-| **G1 Gate** | `rvisor-warden` + fixtures | Waiting on kernel R8 | **Fixtures verified** | Both `spinloop` and `spinloop-raw-sigaction` (with deterministic `ready\n` from #34) compile cleanly for `aarch64-unknown-linux-musl`. Will run full G1 on arm64 as soon as R8 lands. |
+### Backends (`rvisor_kernel_platform`, Linux arm64, 4 KiB host pages only)
 
-## What Other Swaths Can Rely On Now (Merged on `main`)
+| | `SeccompTrapPlatform` | `PtracePlatform` |
+|---|---|---|
+| Role | the arm64 warden's default | fallback, `RVISOR_PLATFORM=ptrace` |
+| How a guest syscall is caught | `SECCOMP_RET_TRAP` in a stub process, hand-off over shared memory | `PTRACE_SYSEMU` |
+| `caps().precise_fault_access` | `true` (read, write or execute from `ESR_EL1`) | `false` (`Access::UNKNOWN`; the memory manager infers) |
+| `caps().device_mapping` | `false` | `true` (the gpu swath's #364) |
+| `caps().cpu_feature_masking`, `native_dirty_tracking` | `false`, `false` | `false`, `false` |
+| `caps().vcpu_thread_movable` | `true` | `true` |
+| FP state carried | FPSIMD, 528 bytes (`DEFAULT_FP_LAYOUT`) | the same |
+| Several vCPUs of one address space at once | **no, until #322**: they share one stub thread, so a guest thread that spins without trapping starves its siblings (issue #298) | yes |
+| Needs | `seccomp`, `pidfd_open`, memfd sealing; works under Docker's default seccomp filter, with one caveat: under an outer `SECCOMP_RET_ERRNO` profile (Docker default, Kubernetes `RuntimeDefault`) a narrow set of calls (container-blocked syscall numbers with `x0`'s low half at -514 or -516 and a non-trivial high half) gets the outer errno instead of rvisor's handling. Workers with no outer filter are unaffected | `ptrace` of its own children; works under Docker's default filter |
 
-### 1. `rvisor-kernel-arch` (PR [#39](https://github.com/motivic-ai/rvisor/pull/39))
-- **`#![forbid(unsafe_code)]`**, zero external dependencies (`rvisor-kernel-abi` only).
-- **Shared `Arch` trait items:** `PLATFORM_NAME` (`"aarch64"`), `SIGRETURN_TRAMPOLINE`, `RED_ZONE_SIZE` (`0`), `init_user_regs`, `save_syscall_restart_state`, `prepare_syscall_restart`, `prepare_restart_syscall_block`, `fp_state`, `fp_state_mut`.
-- **Uniform signal-frame types:** `SignalFrameError`, `SignalFrameLayout`, `BuiltSignalFrame<R>`, `RestoredSignalState<R>`.
-- **Arm64 signal frames (`rvisor_kernel_arch::arm64::signal`):**
-  - Exact Linux 6.12 arm64 `rt_sigframe` (4688 bytes total, 16-byte aligned): `siginfo_t` at `+0` (128B), `ucontext_t` at `+128` (4560B), `uc_mcontext` at `uc + 176` (4384B), `__reserved` at `sc + 288` (4096B), `fpsimd_context` (`FPSIMD_MAGIC = 0x46508001`, 528B, field order `(head, fpsr, fpcr, vregs)`) at `__reserved + 0`, `(0, 0)` end marker at `__reserved + 528`.
-  - Functions: `build_rt_sigframe`, `build_rt_sigframe_into` (zero-allocation), `parse_rt_sigframe`, `parse_rt_sigframe_at`, `restore_rt_sigframe`, `parse_ucontext`, `validate_user_pstate`, `sanitize_user_pstate`.
-  - Preserves `tpidr_el0`; loads `ARM64_LAYOUT.sigreturn_trampoline_addr` into `x30` when `SA_RESTORER` is unset; gates `fault_address` on `(SIGSEGV | SIGBUS) && si_code > 0`; enforces altstack underflow checks even for nested non-`SA_ONSTACK` signals already on an enabled altstack; rejects `PSTATE.SS` (bit 21), non-EL0t modes, `MODE32`, `DAIF`, and `RES0_MASK` while accepting real ARMv8.6-A EL0t `0x6000_1000` (`SSBS`).
-- **Arm64 trampoline (`rvisor_kernel_arch::arm64::trampoline`):**
-  - `SIGRETURN_TRAMPOLINE_BYTES` = `[0x68, 0x11, 0x80, 0xd2, 0x01, 0x00, 0x00, 0xd4]` (`mov x8, #139; svc #0`), plus `sigreturn_trampoline_page() -> [u8; 4096]` (remaining bytes zero = `UDF #0`).
-- **Shared ELF64 & initial stack builder (`rvisor_kernel_arch::stack`):**
-  - `parse_elf64::<A: Arch>` validating `Elf64Ehdr` (64B) and `Elf64Phdr` (56B), ignoring `PT_NULL` slots per gABI.
-  - `build_initial_stack::<A: Arch>` building 16-byte-aligned `argc`/`argv`/`envp`/`auxv`/`AT_RANDOM`/`AT_PLATFORM`/`AT_EXECFN` guest stack images and rejecting duplicate non-`AT_NULL` auxv keys.
+Both enforce `ARM64_LAYOUT` from `rvisor-kernel-arch` (Rule H2): guest mappings only inside `user_mappable`, the stub entirely inside `stub_reserved`, the signal-return trampoline at its fixed page. Both are built with `new()` or `with_registry(Arc<BackingRegistry>)`; the seccomp-trap one also takes a `SeccompTrapConfig` (`with_config`, `with_registry_and_config`), whose one knob is how long both sides spin before sleeping on a futex (default 50 µs; `SeccompTrapConfig::pure_futex()` for none).
 
-### 2. `rvisor-kernel-platform` (PR [#40](https://github.com/motivic-ai/rvisor/pull/40))
-- **Module tree (aligned with `platform-x86`):**
-  - `src/sys/{mod,aarch64,x86_64}.rs` — zero-dep raw Linux syscalls via `core::arch::asm!` (async-signal-safe across `clone`, runs natively on both arm64 and x86-64 Linux).
-  - `src/host/{mod,portable,linux}.rs` — `BackingRegistry`, `RegionKind`, `PortableHost`, `LinuxHost`.
-  - `src/ptrace/{mod,arm64}.rs` — arm64 `PtracePlatform` (shaped for `x86_64.rs` to slot in beside `arm64.rs`).
-  - `src/systrap/{mod,arm64}.rs` — in progress (Package K3).
-- **Host/Platform backing contract:** `LinuxHost::alloc_region` backs regions with `memfd_create` + `MAP_SHARED` registered in `BackingRegistry` (`BackingId(region.id.0)`), with `Arc<OwnedFd>` pinning across concurrent `Platform::map` and `release_region`. `PtracePlatform` enforces 4 KiB host page size and Rule H2 (`ARM64_LAYOUT`).
+There is no arm64 `KvmPlatform`. It cannot be developed on the hardware the project has (roadmap, step 7).
 
-## Empirical Linux 6.12 arm64 Findings & Engineering Decisions
+Three limits a caller will meet:
 
-Environment: Apple M3 Pro (11 cores, 18 GiB, macOS `25.1.0`), Docker Desktop `rvisor-dev:arm64` (`Linux 6.12.54-linuxkit #1 SMP aarch64`, 11 vCPUs, 7.7 GiB RAM, 4 KiB pages, default Docker seccomp, `rustc 1.100.0`).
+- **A guest is told nothing about the CPU.** `AT_HWCAP` and `AT_HWCAP2` are 0 on arm64 (`ElfLoadSpec` in `rvisor-kernel-sys` defaults to 0 and the warden does not set them). glibc and libgcc then take baseline code: no LSE atomics, no AES or SHA instructions. Correct, slower, and a cost any benchmark of a real workload carries. The policy is being defined (roadmap, step 5; issue #407).
+- **SVE state is not carried.** Only the FPSIMD image is saved and restored. What happens to `z`, `p` and `FFR` state on a host that has SVE is not verified; a guest that obeys its auxv does not use SVE today because of the point above.
+- **The host needs a 48-bit user address space.** `ARM64_LAYOUT` puts the stub at `0x7f00_0000_0000` and above. The constructors check only the page size, so a 39-bit host fails later, when the first address space is created. Read from the layout; not run on such a host.
 
-1. **glibc 2.35+ `rseq` inheritance crash in stub processes:** `std::thread::spawn` registers a per-thread glibc `rseq` struct in TLS (`0xffff_...`). Forking a stub via `clone(CLONE_FILES | SIGCHLD)` from a `std::thread` inherits `current->rseq`; once the stub unmaps inherited warden VMAs, the next return to EL0 runs `rseq_handle_notify_resume()` and faults (`SIGSEGV`, `SI_KERNEL`). Spawning the control thread via raw `SYS_CLONE` with `CLONE_SETTLS(0)`, masked signals, and a `PROT_NONE` stack guard page eliminates `rseq` inheritance cleanly.
-2. **Unconditional `NT_ARM_SYSTEM_CALL = -1` clearing (settled by benchmark):** On arm64 Linux, `PTRACE_SYSEMU` clobbers `x7` to `0`, requiring a follow-up signal-delivery stop to recover `x7`. That stop runs Linux `do_signal()`, which falsely rewinds `pc -= 4` when `in_syscall(regs)` (`w8 != -1`) and `int32(x0) ∈ {-512, -513, -514, -516}` AND overwrites `x8 = 128` on subsequent guest syscall restart when `int32(x0) == -516`. Clearing `regs->syscallno = -1` unconditionally via `PTRACE_SETREGSET(NT_ARM_SYSTEM_CALL = 0x404, &-1i32)` before the signal-delivery stop fixes both bugs and beat conditional clearing in the same run (`105.89 µs` vs `110.83 µs` avg) because conditional required an extra 272-byte `NT_PRSTATUS` read.
-3. **Live `pstate` includes `SSBS` (`0x1000`):** Measured `0x6000_1000` in live EL0 signal handlers on Apple M3 Pro ARMv8.6-A. `pstate::FORBIDDEN_MASK` (`0xFFFF_FFFF_0CFF_E3FF`) permits `SSBS`, `DIT`, `TCO`, `BTYPE`, and `NZCV` while rejecting `SS` (bit 21), non-EL0t modes, `MODE32`, `DAIF`, and `RES0_MASK`.
-4. **`/proc/self/pagemap` dirty-page semantics:** `MAP_PRIVATE` read-only files report dirty iff `(PRESENT && !FILE_OR_SHMEM) || SWAPPED`; `MAP_SHARED` `memfd` sets `PM_FILE` on present pages, so `LinuxHost` tracks `RegionKind` per region. Batched 1,024-entry `pread64` scans 16 MiB in `17.12 µs` (~913 GiB/s).
-5. **`SECCOMP_RET_TRAP` & `ESR_MAGIC` verified in default Docker:** Confirmed a 4-instruction IP-range BPF filter traps guest `svc #0` below `0x7f00_0000_0000` while allowing stub syscalls above it, and `SIGSEGV` `ucontext_t.__reserved` carries `ESR_MAGIC = 0x45535201` giving exact `Access::{READ,WRITE,EXEC}` precision (`precise_fault_access = true`) for Package K3.
+### Host (`LinuxHost`, `PortableHost`, `BackingRegistry`)
 
-## Benchmark Summary
+- `LinuxHost` implements `rvisor_kernel_core::Host` with raw syscalls and no external crate, the same code on arm64 and x86-64. `alloc_region` returns a fresh private anonymous mapping every time (zero-filled, advised `MADV_NOHUGEPAGE`); backings a guest maps are memfds registered in the `BackingRegistry`, which keeps each descriptor open for as long as a platform may still map it.
+- `dirty_pages` uses `PAGEMAP_SCAN` where the kernel has it (6.7 and later) and falls back to batched `pread64` of `/proc/self/pagemap`; private file mappings always use the fallback.
+- `register_readonly_file` and `register_readonly_path` give a source id for `map_readonly_private`; a descriptor not opened `O_RDONLY` is refused.
+- `PortableHost` keeps non-Linux builds (macOS) compiling and unit-testable. It runs no guest.
 
-Full reproducible commands, machine specs, raw output, and decisions live in [`crates/rvisor-kernel-platform/BENCHMARKS.md`](../../crates/rvisor-kernel-platform/BENCHMARKS.md) (measured on Linux `6.12.54-linuxkit` aarch64 Docker on Apple M3 Pro, `rustc 1.100.0`, `--release`, commit `74bf2d4`):
+### Arch module (`rvisor_kernel_arch::arm64`, a shared contract crate)
 
-| Operation | Sample Size | Avg | p50 | p95 |
+`Regs`, `FpState`, `CpuFeatures`, `ARM64_LAYOUT`, the `Arch` trait items, the arm64 `rt_sigframe` (4,688 bytes, `fpsimd_context` only) with `build_rt_sigframe`, `parse_rt_sigframe` and `restore_rt_sigframe`, the trampoline bytes, the arm64 syscall numbers, and the shared ELF64 parser and initial-stack builder. `#![forbid(unsafe_code)]`, no dependency but `rvisor-kernel-abi`. Changes go through `[contract]` pull requests.
+
+### vDSO
+
+`build_arm64_vdso_image`, `install_arm64_vdso`, `VvarUpdater` and friends exist and are tested at platform level: `__kernel_clock_gettime`, `__kernel_gettimeofday`, `__kernel_clock_getres`, `__kernel_rt_sigreturn`, one `vvar` page read under a seqlock. **The warden does not map them into guests on `main`**, so every guest `clock_gettime` traps. #297 wires them through `guest_vdso_for_host` and `PooledVvar` (with it, `install_arm64_vdso` has only test callers, and the `vvar` page is rebuilt on restore rather than carried in the snapshot); a guest `clock_gettime` then costs 22.5 ns in the development VM instead of a trap.
+
+## What it costs
+
+Native arm64 machine (4 vCPUs Neoverse-V1, Linux 7.0, a rented VM), medians of 5 runs; the rvisor column is the backend under a 6-syscall runner:
+
+| | native | `runsc --platform=systrap` | `SeccompTrapPlatform` | `PtracePlatform` |
 |---|---:|---:|---:|---:|
-| `PtracePlatform` `svc #0` (production: `x7` + uncond `NT_ARM_SYSTEM_CALL=-1`) | 2,000 | 105.89 µs | 108.50 µs | 120.71 µs |
-| `PtracePlatform` `svc #0` (comparison: `x7` + cond `NT_ARM_SYSTEM_CALL=-1`) | 2,000 | 110.83 µs | 108.67 µs | 123.46 µs |
-| `PtracePlatform` `svc #0` (baseline without `x7` workaround) | 2,000 | 75.33 µs | 74.29 µs | 82.71 µs |
-| `PtracePlatform::map` (4 KiB) | 500 | 84.30 µs | 80.42 µs | 111.38 µs |
-| `PtracePlatform::protect` (4 KiB) | 500 | 81.46 µs | 77.88 µs | 102.08 µs |
-| `PtracePlatform::unmap` (4 KiB) | 500 | 82.65 µs | 78.88 µs | 103.58 µs |
-| `PtracePlatform::kick` (cross-thread) | 50 | 78.17 µs | 72.46 µs | 112.08 µs |
-| `LinuxHost::dirty_pages` (16 MiB / 4,096 pages, 256 dirty) | 100 | 17.12 µs/scan | — | — |
+| `getpid` | 0.22 µs | 3.83 µs | 2.35 µs | 30.2 µs |
+| `mmap` + touch, per 4 KiB page (rvisor: one platform fault per page; native and `runsc`: their kernel's choice) | 1.36 µs | 2.29 µs | 10.5 µs | 48.1 µs |
+| the same, range installed up front | | | 1.85 µs | 1.91 µs |
 
-*K3 (`SeccompTrapPlatform` vs `PtracePlatform` vs native Linux) head-to-head numbers will be added as soon as `platform-arm64-k3` completes.*
+Per-operation costs on the same machine shape, another session: seccomp-trap `map` 5.1 µs, `protect` 1.0 µs, `unmap` 1.4 µs for a 4 KiB range; ptrace about 18 µs each.
 
-## Hardware & Environment Constraints (Issue [#14](https://github.com/motivic-ai/rvisor/issues/14))
+What that means for callers:
 
-- **No `/dev/kvm`** in macOS Docker Desktop's LinuxKit VM -> arm64 KVM (K1/K2) cannot be run or benchmarked here.
-- **No `CONFIG_USERFAULTFD` / no arm64 soft-dirty** -> M3 async write-protect dirty-page benchmarks cannot be run here.
-- **Virtualized 11 vCPU / 7.7 GiB VM / 128B Apple Silicon cache lines** -> 64-thread, 64 GiB, and bare-metal Linux numbers cannot be verified here and will not be extrapolated.
+- A fault costs a trap plus a `map`; installing the whole range at `mmap` cost 1.85 µs per page against 10.5 µs faulting each page (seccomp-trap, native). Install ranges, not pages, wherever the policy allows. How one `map` call's cost grows with its length was not measured on arm64.
+- A trap on the default backend is cheaper than `runsc`'s on arm64. On ptrace a trap costs about 13 times as much, a lazy fault about 5 times and an MM operation 4 to 18 times; an installed range costs the same. Use ptrace to debug, not to measure.
+- The seccomp-trap hand-off spins for up to 50 µs on both sides. On a host with fewer cores than running vCPUs that has not been measured.
+
+## How to run the arm64 side
+
+On an arm64 Linux host, plain `cargo`. On an arm64 Mac, in the development container:
+
+```sh
+cargo xtask linux-test rvisor-kernel-platform            # the crate's tests
+docker run --rm --init --platform linux/arm64 -v "$(pwd):/work" -w /work \
+  -e CARGO_TARGET_DIR=/work/target/linux-arm64 rvisor-dev:arm64 \
+  timeout 900 cargo bench -p rvisor-kernel-platform --bench runsc_scoreboard
+```
+
+Other benches: `trap_cost`, `dirty_pages`. `runsc_scoreboard` leaves the `runsc` cells empty, with the reason, where `runsc` is not installed.
+
+The container has no `curl`, and `cargo xtask fixtures` needs it once for busybox (issue #388): fetch the package on the host and save it as `target/fixtures/downloads/aarch64-busybox-static-1.37.0-r14.apk` first (the name must match exactly; its checksum is verified).
+
+## What cannot be checked on this swath's machine
+
+The development machine is an Apple M3 Pro; Linux arm64 runs in Docker's VM (Linux 6.12, 11 vCPUs, 7.7 GiB, Docker's seccomp filter). It has no `/dev/kvm`, no userfaultfd, no `runsc`, no SVE, a 24 MHz counter and THP `always`. So arm64 KVM, write-protect dirty tracking, any `runsc` column, anything about SVE state, and anything about many cores or much memory are measured on a rented native arm64 machine through the orchestrator (issue #14) or not at all, and are reported as such. Bare-metal arm64 has not been available.
