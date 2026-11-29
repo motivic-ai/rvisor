@@ -64,7 +64,8 @@
 //!   (`CMD_MMAP_INSTALL` / `CMD_MMAP_FD`); the stub always receives `SCM_RIGHTS` on
 //!   fd 0 and never trusts the fd number in its guest-writable cmsg buffer. A device
 //!   descriptor (`MapSource::Device`) is never cached: it goes with each `CMD_MMAP`,
-//!   which maps fd 0 and closes it, so a stub never holds one after its `map` returns.
+//!   which maps fd 0 and closes it, so a stub never holds one after its `map` returns
+//!   (a `recvmsg` that fails or returns 0 kills the stub).
 //! - Asynchronous kicks use `KICK_SIG = 64` (`SIGRTMAX`), strictly above every
 //!   synchronous trap signal (`SIGILL=4 .. SIGSYS=31`), sent with `tgkill` to the
 //!   kicked vCPU's own thread (tid read from `/proc/<pid>/task`, never from shared
@@ -1253,10 +1254,7 @@ global_asm!(
     // queued (the next request would get it) and an empty one may install it on fd 0.
     // Either way the socket is out of step with the requests, so die.
     ".Lst_mm_mmap_recv_err:",
-    "mov eax, 231",                                 // SYS_EXIT_GROUP
-    "mov edi, 123",
-    "syscall",
-    "ud2",
+    "jmp .Lst_mm_fatal",
 
     ".Lst_mm_mmap_bad_cmsg:",
     "add rsp, 128",
