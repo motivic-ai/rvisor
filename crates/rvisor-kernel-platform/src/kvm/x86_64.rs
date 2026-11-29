@@ -276,12 +276,16 @@ const USER_RFLAGS_MASK: u64 = eflags::CF
     | eflags::AC
     | eflags::ID;
 
-// 4-level x86-64 PTE flags.
+// 4-level x86-64 PTE / 2 MiB huge PDE flags.
+const HUGE_PAGE_SIZE: u64 = 2 * 1024 * 1024;
+const HUGE_PAGE_PAGES: u64 = HUGE_PAGE_SIZE / PAGE_SIZE;
 const PTE_PRESENT: u64 = 1 << 0;
 const PTE_WRITABLE: u64 = 1 << 1;
 const PTE_USER: u64 = 1 << 2;
 const PTE_ACCESSED: u64 = 1 << 5;
 const PTE_DIRTY: u64 = 1 << 6;
+/// Hardware Page Size bit in a PDE: maps a 2 MiB leaf page directly without a PT level.
+const PDE_PS: u64 = 1 << 7;
 /// Software-available bit 9: page has a backing GPA installed even when `PTE_PRESENT == 0`
 /// (e.g. `Prot::NONE`), so subsequent `Platform::protect` can restore access permissions.
 const PTE_SW_MAPPED: u64 = 1 << 9;
@@ -289,6 +293,18 @@ const PTE_SW_MAPPED: u64 = 1 << 9;
 const PTE_SW_BACKING_WRITABLE: u64 = 1 << 10;
 const PTE_NX: u64 = 1 << 63;
 const PTE_ADDR_MASK: u64 = 0x000f_ffff_ffff_f000;
+/// Physical-address bits `[51:21]` of a 2 MiB leaf PDE (bits `[20:13]` are reserved 0;
+/// bit 12 is PAT = 0).
+const PDE_HUGE_ADDR_MASK: u64 = 0x000f_ffff_ffe0_0000;
+/// Hardware and software leaf attributes preserved when splitting a 2 MiB PDE into 512 4 KiB PTEs.
+const LEAF_PRESERVE_MASK: u64 = PTE_PRESENT
+    | PTE_WRITABLE
+    | PTE_USER
+    | PTE_ACCESSED
+    | PTE_DIRTY
+    | PTE_SW_MAPPED
+    | PTE_SW_BACKING_WRITABLE
+    | PTE_NX;
 
 // CPUID feature bits.
 const CPUID_LEAF1_ECX_FMA: u32 = 1 << 12;
@@ -1428,6 +1444,17 @@ const fn build_leaf_pte(gpa: u64, prot: Prot, backing_writable: bool) -> u64 {
     entry
 }
 
+#[inline]
+const fn build_huge_pde(gpa: u64, prot: Prot, backing_writable: bool) -> u64 {
+    debug_assert!(gpa & (HUGE_PAGE_SIZE - 1) == 0);
+    build_leaf_pte(gpa & PDE_HUGE_ADDR_MASK, prot, backing_writable) | PDE_PS
+}
+
+#[inline]
+const fn is_huge_pde(pde: u64) -> bool {
+    (pde & PDE_PS) != 0
+}
+
 /// Shared lock-free metadata for a guest address space used on `Platform::run`.
 struct SpaceHandle {
     id: SpaceId,
@@ -1504,23 +1531,44 @@ impl MemSlots {
     }
 
     fn alloc_gpa(&mut self, len: u64) -> Result<u64, PlatformError> {
+        // Align backings of 2 MiB or larger to a 2 MiB GPA boundary so aligned
+        // guest mappings can install 2 MiB leaf PDEs (`PDE_PS`) even after
+        // smaller 4 KiB backings have already been registered.
+        let align = if len >= HUGE_PAGE_SIZE {
+            HUGE_PAGE_SIZE
+        } else {
+            PAGE_SIZE
+        };
         for i in 0..self.free_gpa_ranges.len() {
             let (start, rlen) = self.free_gpa_ranges[i];
-            if rlen >= len {
-                if rlen == len {
-                    self.free_gpa_ranges.remove(i);
-                } else {
-                    self.free_gpa_ranges[i] = (start + len, rlen - len);
+            let Some(aligned) = start.checked_next_multiple_of(align) else {
+                continue;
+            };
+            let lead = aligned - start;
+            if rlen >= lead && rlen - lead >= len {
+                let trail_start = aligned + len;
+                let trail_len = rlen - lead - len;
+                self.free_gpa_ranges.remove(i);
+                if lead > 0 {
+                    self.free_gpa(start, lead);
                 }
-                return Ok(start);
+                if trail_len > 0 {
+                    self.free_gpa(trail_start, trail_len);
+                }
+                return Ok(aligned);
             }
         }
-        let gpa_base = self.next_backing_gpa;
-        let next_gpa = gpa_base
-            .checked_add(len)
+        let aligned = self
+            .next_backing_gpa
+            .checked_next_multiple_of(align)
             .ok_or(PlatformError::OutOfMemory)?;
+        let next_gpa = aligned.checked_add(len).ok_or(PlatformError::OutOfMemory)?;
+        let lead = aligned - self.next_backing_gpa;
         self.next_backing_gpa = next_gpa;
-        Ok(gpa_base)
+        if lead > 0 {
+            self.free_gpa(aligned - lead, lead);
+        }
+        Ok(aligned)
     }
 
     fn free_gpa(&mut self, start: u64, len: u64) {
@@ -1748,11 +1796,15 @@ impl<'a> SlotCountAcc<'a> {
     }
 
     fn record_gpa(&mut self, gpa: u64) {
+        self.record_gpa_pages(gpa, 1);
+    }
+
+    fn record_gpa_pages(&mut self, gpa: u64, pages: u64) {
         if let Some((start, end, sid)) = self.cached
             && gpa >= start
             && gpa < end
         {
-            *self.counts.entry(sid).or_insert(0) += 1;
+            *self.counts.entry(sid).or_insert(0) += pages;
             return;
         }
         let ms = self
@@ -1765,7 +1817,7 @@ impl<'a> SlotCountAcc<'a> {
             .find(|s| gpa >= s.gpa_base && gpa < s.gpa_base + s.len as u64)
         {
             self.cached = Some((slot.gpa_base, slot.gpa_base + slot.len as u64, slot.slot_id));
-            *self.counts.entry(slot.slot_id).or_insert(0) += 1;
+            *self.counts.entry(slot.slot_id).or_insert(0) += pages;
         }
     }
 }
@@ -2350,8 +2402,8 @@ fn append_coalesced_dirty_ranges(
     }
 }
 
-/// Walk `PML4 -> PDPT -> PD -> PT` allocating missing intermediate tables.
-fn ensure_pt_for_va<F>(
+/// Walk `PML4 -> PDPT -> PD` allocating missing intermediate tables.
+fn ensure_pd_for_va<F>(
     arena: &mut PageTableArena,
     vm_fd: RawFd,
     pml4_host: usize,
@@ -2361,11 +2413,7 @@ fn ensure_pt_for_va<F>(
 where
     F: FnMut() -> Result<u32, PlatformError>,
 {
-    let indices = [
-        ((va >> 39) & 0x1ff) as usize,
-        ((va >> 30) & 0x1ff) as usize,
-        ((va >> 21) & 0x1ff) as usize,
-    ];
+    let indices = [((va >> 39) & 0x1ff) as usize, ((va >> 30) & 0x1ff) as usize];
     let mut table_host = pml4_host;
     for idx in indices {
         let entry = arena.pte_load(table_host, idx, Ordering::Acquire);
@@ -2384,13 +2432,9 @@ where
     Ok(table_host)
 }
 
-/// Walk `PML4 -> PDPT -> PD -> PT` without allocating missing intermediate tables.
-fn find_pt_for_va(arena: &PageTableArena, pml4_host: usize, va: u64) -> Option<usize> {
-    let indices = [
-        ((va >> 39) & 0x1ff) as usize,
-        ((va >> 30) & 0x1ff) as usize,
-        ((va >> 21) & 0x1ff) as usize,
-    ];
+/// Walk `PML4 -> PDPT -> PD` without allocating missing intermediate tables.
+fn find_pd_for_va(arena: &PageTableArena, pml4_host: usize, va: u64) -> Option<usize> {
+    let indices = [((va >> 39) & 0x1ff) as usize, ((va >> 30) & 0x1ff) as usize];
     let mut table_host = pml4_host;
     for idx in indices {
         let entry = arena.pte_load(table_host, idx, Ordering::Acquire);
@@ -2402,10 +2446,51 @@ fn find_pt_for_va(arena: &PageTableArena, pml4_host: usize, va: u64) -> Option<u
     Some(table_host)
 }
 
+/// Split a 2 MiB leaf PDE (`PDE_PS`) at `(pd_host, pd_idx)` into a newly allocated
+/// 4 KiB PT page populated with 512 equivalent 4 KiB leaf PTEs.
+///
+/// The new PT page is fully initialized before the non-PS PDE is published with
+/// `Ordering::Release`. Callers splitting a present 2 MiB PDE MUST trigger a TLB
+/// shootdown so running vCPUs cannot retain stale 2 MiB TLB entries.
+fn split_huge_pde<F>(
+    arena: &mut PageTableArena,
+    vm_fd: RawFd,
+    pd_host: usize,
+    pd_idx: usize,
+    pde: u64,
+    alloc_slot: &mut F,
+) -> Result<usize, PlatformError>
+where
+    F: FnMut() -> Result<u32, PlatformError>,
+{
+    debug_assert!(is_huge_pde(pde));
+    let pt = arena.alloc_page(vm_fd, &mut *alloc_slot)?;
+    let base_gpa = pde & PDE_HUGE_ADDR_MASK;
+    let leaf_flags = pde & LEAF_PRESERVE_MASK;
+    for i in 0..512usize {
+        let page_gpa = base_gpa + (i as u64) * PAGE_SIZE;
+        arena.pte_store(pt.host_base, i, page_gpa | leaf_flags, Ordering::Relaxed);
+    }
+    let pd_entry = pt.gpa | PTE_PRESENT | PTE_WRITABLE | PTE_USER;
+    arena.pte_store(pd_host, pd_idx, pd_entry, Ordering::Release);
+    Ok(pt.host_base)
+}
+
+/// Record every mapped leaf PTE GPA inside a displaced 4 KiB PT page into `slot_acc`.
+fn retire_pt_entries(arena: &PageTableArena, pt_host: usize, slot_acc: &mut SlotCountAcc<'_>) {
+    for pt_i in 0..512usize {
+        let pte = arena.pte_load(pt_host, pt_i, Ordering::Relaxed);
+        if (pte & (PTE_PRESENT | PTE_SW_MAPPED)) != 0 {
+            slot_acc.record_gpa(pte & PTE_ADDR_MASK);
+        }
+    }
+}
+
 /// Recycle all user page-table pages under `PML4[0..256]` plus the PML4 itself,
-/// recording every mapped leaf PTE GPA into `slot_acc` so backing memslots can
-/// drop their page refcounts and be reclaimed once released from [`BackingRegistry`].
-/// Leaves the shared supervisor kernel subtree at `PML4[256]` untouched.
+/// recording every mapped leaf PTE / 2 MiB leaf PDE GPA into `slot_acc` so backing
+/// memslots can drop their page refcounts and be reclaimed once released from
+/// [`BackingRegistry`]. Leaves the shared supervisor kernel subtree at `PML4[256]`
+/// untouched.
 fn free_user_page_tables(
     arena: &mut PageTableArena,
     pml4: PtPage,
@@ -2431,17 +2516,18 @@ fn free_user_page_tables(
             };
             for pd_i in 0..512 {
                 let pde = arena.pte_load(pd_host, pd_i, Ordering::Relaxed);
+                if is_huge_pde(pde) {
+                    if (pde & (PTE_PRESENT | PTE_SW_MAPPED)) != 0 {
+                        slot_acc.record_gpa_pages(pde & PDE_HUGE_ADDR_MASK, HUGE_PAGE_PAGES);
+                    }
+                    continue;
+                }
                 if (pde & PTE_PRESENT) == 0 {
                     continue;
                 }
                 let pt_gpa = pde & PTE_ADDR_MASK;
                 if let Some(pt_host) = arena.gpa_to_host(pt_gpa) {
-                    for pt_i in 0..512 {
-                        let pte = arena.pte_load(pt_host, pt_i, Ordering::Relaxed);
-                        if (pte & (PTE_PRESENT | PTE_SW_MAPPED)) != 0 {
-                            slot_acc.record_gpa(pte & PTE_ADDR_MASK);
-                        }
-                    }
+                    retire_pt_entries(arena, pt_host, slot_acc);
                     arena.free_page(PtPage {
                         gpa: pt_gpa,
                         host_base: pt_host,
@@ -2459,6 +2545,67 @@ fn free_user_page_tables(
         });
     }
     arena.free_page(pml4);
+}
+
+/// Snapshot of user guest page-table structure for a single [`SpaceId`].
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub struct KvmPageTableStats {
+    /// Number of installed 2 MiB leaf PDEs (`PDE_PS`, present or `Prot::NONE`).
+    pub huge_pdes: usize,
+    /// Number of installed 4 KiB leaf PTEs (present or `Prot::NONE`).
+    pub small_ptes: usize,
+    /// Total 4 KiB guest page-table pages owned by this space (`PML4` + `PDPT` + `PD` + `PT`).
+    pub pt_pages: usize,
+}
+
+fn collect_user_pt_stats(arena: &PageTableArena, pml4: PtPage) -> KvmPageTableStats {
+    let mut stats = KvmPageTableStats {
+        huge_pdes: 0,
+        small_ptes: 0,
+        pt_pages: 1, // PML4
+    };
+    for pml4_i in 0..KERNEL_PML4_INDEX {
+        let pml4e = arena.pte_load(pml4.host_base, pml4_i, Ordering::Acquire);
+        if (pml4e & PTE_PRESENT) == 0 {
+            continue;
+        }
+        let Some(pdpt_host) = arena.gpa_to_host(pml4e & PTE_ADDR_MASK) else {
+            continue;
+        };
+        stats.pt_pages += 1;
+        for pdpt_i in 0..512 {
+            let pdpte = arena.pte_load(pdpt_host, pdpt_i, Ordering::Acquire);
+            if (pdpte & PTE_PRESENT) == 0 {
+                continue;
+            }
+            let Some(pd_host) = arena.gpa_to_host(pdpte & PTE_ADDR_MASK) else {
+                continue;
+            };
+            stats.pt_pages += 1;
+            for pd_i in 0..512 {
+                let pde = arena.pte_load(pd_host, pd_i, Ordering::Acquire);
+                if is_huge_pde(pde) {
+                    if (pde & (PTE_PRESENT | PTE_SW_MAPPED)) != 0 {
+                        stats.huge_pdes += 1;
+                    }
+                    continue;
+                }
+                if (pde & PTE_PRESENT) == 0 {
+                    continue;
+                }
+                if let Some(pt_host) = arena.gpa_to_host(pde & PTE_ADDR_MASK) {
+                    stats.pt_pages += 1;
+                    for pt_i in 0..512 {
+                        let pte = arena.pte_load(pt_host, pt_i, Ordering::Acquire);
+                        if (pte & (PTE_PRESENT | PTE_SW_MAPPED)) != 0 {
+                            stats.small_ptes += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    stats
 }
 
 // ---------------------------------------------------------------------------
@@ -2660,6 +2807,20 @@ impl KvmPlatform {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .slots
             .len()
+    }
+
+    /// Inspect user page-table structure (`huge_pdes`, `small_ptes`, `pt_pages`)
+    /// for a live [`SpaceId`].
+    pub fn page_table_stats(&self, space: SpaceId) -> Result<KvmPageTableStats, PlatformError> {
+        let st = self
+            .space_table
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let aspace = st
+            .spaces
+            .get(&space)
+            .ok_or(PlatformError::InvalidArgument)?;
+        Ok(collect_user_pt_stats(&st.arena, aspace.pml4))
     }
 
     fn lookup_vcpu(&self, vcpu: VcpuId) -> Result<Arc<Vcpu>, PlatformError> {
@@ -3435,7 +3596,7 @@ impl Platform for KvmPlatform {
         };
 
         let vm_raw = self.vm_fd.as_raw_fd();
-        let (map_res, installed_pages, shootdown_gen, mut release_counts) = {
+        let (map_res, installed_pages, shootdown_gen, mut release_counts, retired_pts) = {
             let mut st = self
                 .space_table
                 .lock()
@@ -3453,6 +3614,7 @@ impl Platform for KvmPlatform {
                 };
 
                 let mut slot_acc = SlotCountAcc::new(&self.memslots);
+                let mut retired_pts = Vec::new();
                 let mut overwrote_present = false;
                 let mut installed = 0u64;
                 let mut off = 0u64;
@@ -3460,22 +3622,99 @@ impl Platform for KvmPlatform {
 
                 while off < at.len {
                     let va = at.start + off;
-                    let pt_host =
-                        match ensure_pt_for_va(arena, vm_raw, pml4_host, va, &mut alloc_slot) {
+                    let pd_host =
+                        match ensure_pd_for_va(arena, vm_raw, pml4_host, va, &mut alloc_slot) {
                             Ok(h) => h,
                             Err(e) => {
                                 res = Err(e);
                                 break;
                             }
                         };
+                    let pd_idx = ((va >> 21) & 0x1ff) as usize;
+                    let remaining = at.len - off;
+                    let gpa = slot_gpa_base + run.offset + off;
+
+                    // Fast path: install a 2 MiB leaf PDE (`PDE_PS`) directly when VA, GPA,
+                    // and remaining length are 2 MiB aligned.
+                    if va.is_multiple_of(HUGE_PAGE_SIZE)
+                        && remaining >= HUGE_PAGE_SIZE
+                        && gpa.is_multiple_of(HUGE_PAGE_SIZE)
+                    {
+                        let new_pde = build_huge_pde(gpa, prot, backing_writable);
+                        let prev = arena.pte_swap(pd_host, pd_idx, new_pde, Ordering::AcqRel);
+                        if is_huge_pde(prev) {
+                            if (prev & (PTE_PRESENT | PTE_SW_MAPPED)) != 0 {
+                                slot_acc
+                                    .record_gpa_pages(prev & PDE_HUGE_ADDR_MASK, HUGE_PAGE_PAGES);
+                            }
+                            if (prev & PTE_PRESENT) != 0 {
+                                overwrote_present = true;
+                            }
+                        } else if (prev & PTE_PRESENT) != 0 {
+                            // Replacing an existing 4 KiB PT page: force TLB shootdown before
+                            // returning `old_pt` to the arena free list so no vCPU keeps a
+                            // stale paging-structure cache entry pointing at it.
+                            overwrote_present = true;
+                            let old_pt_gpa = prev & PTE_ADDR_MASK;
+                            if let Some(old_pt_host) = arena.gpa_to_host(old_pt_gpa) {
+                                retire_pt_entries(arena, old_pt_host, &mut slot_acc);
+                                retired_pts.push(PtPage {
+                                    gpa: old_pt_gpa,
+                                    host_base: old_pt_host,
+                                });
+                            }
+                        }
+                        installed += HUGE_PAGE_PAGES;
+                        off += HUGE_PAGE_SIZE;
+                        continue;
+                    }
+
+                    // 4 KiB leaf path: ensure a PT page exists at `(pd_host, pd_idx)`,
+                    // splitting an existing 2 MiB leaf PDE first when needed.
+                    let pde = arena.pte_load(pd_host, pd_idx, Ordering::Acquire);
+                    let pt_host = if is_huge_pde(pde) {
+                        match split_huge_pde(arena, vm_raw, pd_host, pd_idx, pde, &mut alloc_slot) {
+                            Ok(h) => {
+                                if (pde & PTE_PRESENT) != 0 {
+                                    overwrote_present = true;
+                                }
+                                h
+                            }
+                            Err(e) => {
+                                res = Err(e);
+                                break;
+                            }
+                        }
+                    } else if (pde & PTE_PRESENT) != 0 {
+                        match arena.gpa_to_host(pde & PTE_ADDR_MASK) {
+                            Some(h) => h,
+                            None => {
+                                res = Err(PlatformError::Backend(EFAULT));
+                                break;
+                            }
+                        }
+                    } else {
+                        match arena.alloc_page(vm_raw, alloc_slot) {
+                            Ok(child) => {
+                                let new_entry = child.gpa | PTE_PRESENT | PTE_WRITABLE | PTE_USER;
+                                arena.pte_store(pd_host, pd_idx, new_entry, Ordering::Release);
+                                child.host_base
+                            }
+                            Err(e) => {
+                                res = Err(e);
+                                break;
+                            }
+                        }
+                    };
+
                     let pt_start_idx = ((va >> 12) & 0x1ff) as usize;
-                    let remaining_pages = ((at.len - off) / PAGE_SIZE) as usize;
+                    let remaining_pages = (remaining / PAGE_SIZE) as usize;
                     let batch = remaining_pages.min(512 - pt_start_idx);
 
                     for i in 0..batch {
                         let page_off = off + (i as u64) * PAGE_SIZE;
-                        let gpa = slot_gpa_base + run.offset + page_off;
-                        let new_pte = build_leaf_pte(gpa, prot, backing_writable);
+                        let page_gpa = slot_gpa_base + run.offset + page_off;
+                        let new_pte = build_leaf_pte(page_gpa, prot, backing_writable);
                         let prev =
                             arena.pte_swap(pt_host, pt_start_idx + i, new_pte, Ordering::AcqRel);
                         if (prev & (PTE_PRESENT | PTE_SW_MAPPED)) != 0 {
@@ -3489,15 +3728,16 @@ impl Platform for KvmPlatform {
                     off += (batch as u64) * PAGE_SIZE;
                 }
 
-                // Always bump `tlb_gen` when any present PTE was overwritten — even if a
-                // later iteration failed with `OutOfMemory` — so no vCPU keeps stale TLBs.
+                // Always bump `tlb_gen` when any present PTE/PDE was overwritten or any PT page
+                // was replaced — even if a later iteration failed with `OutOfMemory` — so no
+                // vCPU keeps stale TLBs or paging-structure caches.
                 let shootdown_gen = if overwrote_present {
                     Some(handle.tlb_gen.fetch_add(1, Ordering::SeqCst) + 1)
                 } else {
                     None
                 };
 
-                (res, installed, shootdown_gen, slot_acc.counts)
+                (res, installed, shootdown_gen, slot_acc.counts, retired_pts)
             } else {
                 // `uninstalled = total_pages.saturating_sub(0)` below releases the
                 // `total_pages` pinned by `ensure_backing_and_pin`; return an empty
@@ -3507,12 +3747,23 @@ impl Platform for KvmPlatform {
                     0u64,
                     None,
                     HashMap::new(),
+                    Vec::new(),
                 )
             }
         };
 
         if let Some(new_gen) = shootdown_gen {
             self.shootdown_space(space, new_gen);
+        }
+
+        if !retired_pts.is_empty() {
+            let mut st = self
+                .space_table
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for pt in retired_pts {
+                st.arena.free_page(pt);
+            }
         }
 
         let uninstalled = total_pages.saturating_sub(installed_pages);
@@ -3533,114 +3784,256 @@ impl Platform for KvmPlatform {
     fn protect(&self, space: SpaceId, at: GuestRange, prot: Prot) -> Result<(), PlatformError> {
         validate_guest_range(at)?;
 
-        let new_gen = {
-            let st = self
+        let vm_raw = self.vm_fd.as_raw_fd();
+        let (res, new_gen) = {
+            let mut st = self
                 .space_table
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let aspace = st
-                .spaces
-                .get(&space)
-                .ok_or(PlatformError::InvalidArgument)?;
+            let SpaceTable { spaces, arena, .. } = &mut *st;
+            let aspace = spaces.get(&space).ok_or(PlatformError::InvalidArgument)?;
             let pml4_host = aspace.pml4.host_base;
+            let handle = Arc::clone(&aspace.handle);
 
-            // Validate read-only backing invariants before modifying any PTE.
+            // Pass 1: validate read-only backing invariants before modifying any entry.
             if prot.write() {
                 let mut off = 0u64;
                 while off < at.len {
                     let va = at.start + off;
-                    let pt_start_idx = ((va >> 12) & 0x1ff) as usize;
-                    let remaining_pages = ((at.len - off) / PAGE_SIZE) as usize;
-                    let batch = remaining_pages.min(512 - pt_start_idx);
-                    if let Some(pt_host) = find_pt_for_va(&st.arena, pml4_host, va) {
-                        for i in 0..batch {
-                            let cur =
-                                st.arena
-                                    .pte_load(pt_host, pt_start_idx + i, Ordering::Acquire);
-                            if (cur & (PTE_PRESENT | PTE_SW_MAPPED)) != 0
-                                && (cur & PTE_SW_BACKING_WRITABLE) == 0
+                    let remaining = at.len - off;
+                    let step_to_2m = remaining.min(HUGE_PAGE_SIZE - (va & (HUGE_PAGE_SIZE - 1)));
+                    if let Some(pd_host) = find_pd_for_va(arena, pml4_host, va) {
+                        let pd_idx = ((va >> 21) & 0x1ff) as usize;
+                        let pde = arena.pte_load(pd_host, pd_idx, Ordering::Acquire);
+                        if is_huge_pde(pde) {
+                            if (pde & (PTE_PRESENT | PTE_SW_MAPPED)) != 0
+                                && (pde & PTE_SW_BACKING_WRITABLE) == 0
                             {
                                 return Err(PlatformError::InvalidArgument);
                             }
+                        } else if (pde & PTE_PRESENT) != 0
+                            && let Some(pt_host) = arena.gpa_to_host(pde & PTE_ADDR_MASK)
+                        {
+                            let pt_start_idx = ((va >> 12) & 0x1ff) as usize;
+                            let batch = (step_to_2m / PAGE_SIZE) as usize;
+                            for i in 0..batch {
+                                let cur =
+                                    arena.pte_load(pt_host, pt_start_idx + i, Ordering::Acquire);
+                                if (cur & (PTE_PRESENT | PTE_SW_MAPPED)) != 0
+                                    && (cur & PTE_SW_BACKING_WRITABLE) == 0
+                                {
+                                    return Err(PlatformError::InvalidArgument);
+                                }
+                            }
                         }
                     }
-                    off += (batch as u64) * PAGE_SIZE;
+                    off += step_to_2m;
                 }
             }
+
+            let mut alloc_slot = || {
+                self.memslots
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .alloc_slot_id()
+            };
 
             let mut off = 0u64;
+            let mut res = Ok(());
             while off < at.len {
                 let va = at.start + off;
-                let pt_start_idx = ((va >> 12) & 0x1ff) as usize;
-                let remaining_pages = ((at.len - off) / PAGE_SIZE) as usize;
-                let batch = remaining_pages.min(512 - pt_start_idx);
-                if let Some(pt_host) = find_pt_for_va(&st.arena, pml4_host, va) {
-                    for i in 0..batch {
-                        let cur = st
-                            .arena
-                            .pte_load(pt_host, pt_start_idx + i, Ordering::Acquire);
-                        if (cur & (PTE_PRESENT | PTE_SW_MAPPED)) != 0 {
-                            let gpa = cur & PTE_ADDR_MASK;
-                            let backing_writable = (cur & PTE_SW_BACKING_WRITABLE) != 0;
-                            let updated = build_leaf_pte(gpa, prot, backing_writable);
-                            st.arena.pte_store(
-                                pt_host,
-                                pt_start_idx + i,
-                                updated,
-                                Ordering::Release,
-                            );
+                let remaining = at.len - off;
+                let step_to_2m = remaining.min(HUGE_PAGE_SIZE - (va & (HUGE_PAGE_SIZE - 1)));
+                if let Some(pd_host) = find_pd_for_va(arena, pml4_host, va) {
+                    let pd_idx = ((va >> 21) & 0x1ff) as usize;
+                    let pde = arena.pte_load(pd_host, pd_idx, Ordering::Acquire);
+                    if is_huge_pde(pde) {
+                        if (pde & (PTE_PRESENT | PTE_SW_MAPPED)) != 0 {
+                            if va.is_multiple_of(HUGE_PAGE_SIZE) && remaining >= HUGE_PAGE_SIZE {
+                                // Full 2 MiB update: modify the single leaf PDE in place.
+                                let gpa = pde & PDE_HUGE_ADDR_MASK;
+                                let backing_writable = (pde & PTE_SW_BACKING_WRITABLE) != 0;
+                                let updated = build_huge_pde(gpa, prot, backing_writable);
+                                arena.pte_store(pd_host, pd_idx, updated, Ordering::Release);
+                            } else {
+                                // Partial sub-2 MiB protect: split the 2 MiB PDE first.
+                                let pt_host = match split_huge_pde(
+                                    arena,
+                                    vm_raw,
+                                    pd_host,
+                                    pd_idx,
+                                    pde,
+                                    &mut alloc_slot,
+                                ) {
+                                    Ok(h) => h,
+                                    Err(e) => {
+                                        res = Err(e);
+                                        break;
+                                    }
+                                };
+                                let pt_start_idx = ((va >> 12) & 0x1ff) as usize;
+                                let batch = (step_to_2m / PAGE_SIZE) as usize;
+                                for i in 0..batch {
+                                    let cur = arena.pte_load(
+                                        pt_host,
+                                        pt_start_idx + i,
+                                        Ordering::Acquire,
+                                    );
+                                    if (cur & (PTE_PRESENT | PTE_SW_MAPPED)) != 0 {
+                                        let gpa = cur & PTE_ADDR_MASK;
+                                        let backing_writable = (cur & PTE_SW_BACKING_WRITABLE) != 0;
+                                        let updated = build_leaf_pte(gpa, prot, backing_writable);
+                                        arena.pte_store(
+                                            pt_host,
+                                            pt_start_idx + i,
+                                            updated,
+                                            Ordering::Release,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    } else if (pde & PTE_PRESENT) != 0
+                        && let Some(pt_host) = arena.gpa_to_host(pde & PTE_ADDR_MASK)
+                    {
+                        let pt_start_idx = ((va >> 12) & 0x1ff) as usize;
+                        let batch = (step_to_2m / PAGE_SIZE) as usize;
+                        for i in 0..batch {
+                            let cur = arena.pte_load(pt_host, pt_start_idx + i, Ordering::Acquire);
+                            if (cur & (PTE_PRESENT | PTE_SW_MAPPED)) != 0 {
+                                let gpa = cur & PTE_ADDR_MASK;
+                                let backing_writable = (cur & PTE_SW_BACKING_WRITABLE) != 0;
+                                let updated = build_leaf_pte(gpa, prot, backing_writable);
+                                arena.pte_store(
+                                    pt_host,
+                                    pt_start_idx + i,
+                                    updated,
+                                    Ordering::Release,
+                                );
+                            }
                         }
                     }
                 }
-                off += (batch as u64) * PAGE_SIZE;
+                off += step_to_2m;
             }
 
-            aspace.handle.tlb_gen.fetch_add(1, Ordering::SeqCst) + 1
+            let new_gen = handle.tlb_gen.fetch_add(1, Ordering::SeqCst) + 1;
+            (res, new_gen)
         };
 
         self.shootdown_space(space, new_gen);
-        Ok(())
+        res
     }
 
     fn unmap(&self, space: SpaceId, at: GuestRange) -> Result<(), PlatformError> {
         validate_guest_range(at)?;
 
-        let (new_gen, counts) = {
-            let st = self
+        let vm_raw = self.vm_fd.as_raw_fd();
+        let (res, new_gen, counts, retired_pts) = {
+            let mut st = self
                 .space_table
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let aspace = st
-                .spaces
-                .get(&space)
-                .ok_or(PlatformError::InvalidArgument)?;
+            let SpaceTable { spaces, arena, .. } = &mut *st;
+            let aspace = spaces.get(&space).ok_or(PlatformError::InvalidArgument)?;
             let pml4_host = aspace.pml4.host_base;
-            let mut slot_acc = SlotCountAcc::new(&self.memslots);
+            let handle = Arc::clone(&aspace.handle);
 
+            let mut alloc_slot = || {
+                self.memslots
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .alloc_slot_id()
+            };
+
+            let mut slot_acc = SlotCountAcc::new(&self.memslots);
+            let mut retired_pts = Vec::new();
             let mut off = 0u64;
+            let mut res = Ok(());
+
             while off < at.len {
                 let va = at.start + off;
-                let pt_start_idx = ((va >> 12) & 0x1ff) as usize;
-                let remaining_pages = ((at.len - off) / PAGE_SIZE) as usize;
-                let batch = remaining_pages.min(512 - pt_start_idx);
-                if let Some(pt_host) = find_pt_for_va(&st.arena, pml4_host, va) {
-                    for i in 0..batch {
-                        let prev =
-                            st.arena
-                                .pte_swap(pt_host, pt_start_idx + i, 0, Ordering::AcqRel);
-                        if (prev & (PTE_PRESENT | PTE_SW_MAPPED)) != 0 {
-                            slot_acc.record_gpa(prev & PTE_ADDR_MASK);
+                let remaining = at.len - off;
+                let step_to_2m = remaining.min(HUGE_PAGE_SIZE - (va & (HUGE_PAGE_SIZE - 1)));
+                if let Some(pd_host) = find_pd_for_va(arena, pml4_host, va) {
+                    let pd_idx = ((va >> 21) & 0x1ff) as usize;
+                    let pde = arena.pte_load(pd_host, pd_idx, Ordering::Acquire);
+                    if is_huge_pde(pde) {
+                        if va.is_multiple_of(HUGE_PAGE_SIZE) && remaining >= HUGE_PAGE_SIZE {
+                            let prev = arena.pte_swap(pd_host, pd_idx, 0, Ordering::AcqRel);
+                            if (prev & (PTE_PRESENT | PTE_SW_MAPPED)) != 0 {
+                                slot_acc
+                                    .record_gpa_pages(prev & PDE_HUGE_ADDR_MASK, HUGE_PAGE_PAGES);
+                            }
+                        } else {
+                            let pt_host = match split_huge_pde(
+                                arena,
+                                vm_raw,
+                                pd_host,
+                                pd_idx,
+                                pde,
+                                &mut alloc_slot,
+                            ) {
+                                Ok(h) => h,
+                                Err(e) => {
+                                    res = Err(e);
+                                    break;
+                                }
+                            };
+                            let pt_start_idx = ((va >> 12) & 0x1ff) as usize;
+                            let batch = (step_to_2m / PAGE_SIZE) as usize;
+                            for i in 0..batch {
+                                let prev =
+                                    arena.pte_swap(pt_host, pt_start_idx + i, 0, Ordering::AcqRel);
+                                if (prev & (PTE_PRESENT | PTE_SW_MAPPED)) != 0 {
+                                    slot_acc.record_gpa(prev & PTE_ADDR_MASK);
+                                }
+                            }
+                        }
+                    } else if (pde & PTE_PRESENT) != 0 {
+                        if va.is_multiple_of(HUGE_PAGE_SIZE) && remaining >= HUGE_PAGE_SIZE {
+                            // Full 2 MiB unmap of a 4 KiB PT page: clear the PDE, account
+                            // all mapped leaf PTEs, and retire the PT page after shootdown.
+                            let prev = arena.pte_swap(pd_host, pd_idx, 0, Ordering::AcqRel);
+                            let old_pt_gpa = prev & PTE_ADDR_MASK;
+                            if let Some(old_pt_host) = arena.gpa_to_host(old_pt_gpa) {
+                                retire_pt_entries(arena, old_pt_host, &mut slot_acc);
+                                retired_pts.push(PtPage {
+                                    gpa: old_pt_gpa,
+                                    host_base: old_pt_host,
+                                });
+                            }
+                        } else if let Some(pt_host) = arena.gpa_to_host(pde & PTE_ADDR_MASK) {
+                            let pt_start_idx = ((va >> 12) & 0x1ff) as usize;
+                            let batch = (step_to_2m / PAGE_SIZE) as usize;
+                            for i in 0..batch {
+                                let prev =
+                                    arena.pte_swap(pt_host, pt_start_idx + i, 0, Ordering::AcqRel);
+                                if (prev & (PTE_PRESENT | PTE_SW_MAPPED)) != 0 {
+                                    slot_acc.record_gpa(prev & PTE_ADDR_MASK);
+                                }
+                            }
                         }
                     }
                 }
-                off += (batch as u64) * PAGE_SIZE;
+                off += step_to_2m;
             }
 
-            let new_gen = aspace.handle.tlb_gen.fetch_add(1, Ordering::SeqCst) + 1;
-            (new_gen, slot_acc.counts)
+            let new_gen = handle.tlb_gen.fetch_add(1, Ordering::SeqCst) + 1;
+            (res, new_gen, slot_acc.counts, retired_pts)
         };
 
         self.shootdown_space(space, new_gen);
+
+        if !retired_pts.is_empty() {
+            let mut st = self
+                .space_table
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for pt in retired_pts {
+                st.arena.free_page(pt);
+            }
+        }
 
         if !counts.is_empty() {
             let mut ms = self
@@ -3649,7 +4042,7 @@ impl Platform for KvmPlatform {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             ms.release_page_counts(self.vm_fd.as_raw_fd(), &self.registry, &counts);
         }
-        Ok(())
+        res
     }
 
     fn run(&self, vcpu_id: VcpuId, space: SpaceId, regs: &mut Regs) -> Result<Exit, PlatformError> {

@@ -41,6 +41,8 @@ mod x86_64_bench {
 
     const PAGE: usize = 4096;
     const PAGE_U64: u64 = 4096;
+    const HUGE_2M: usize = 2 * 1024 * 1024;
+    const HUGE_2M_U64: u64 = HUGE_2M as u64;
     const SYS_GETPID: u64 = 39;
 
     const NATIVE_ITERS: usize = 100_000;
@@ -48,6 +50,8 @@ mod x86_64_bench {
     const TRAP_ITERS: usize = 10_000;
     const MM_WARMUP: usize = 50;
     const MM_ITERS: usize = 500;
+    const BULK_WARMUP: usize = 3;
+    const BULK_ITERS: usize = 15;
 
     /// Guest x86-64 machine code loop:
     /// ```asm
@@ -304,8 +308,111 @@ mod x86_64_bench {
         if let Some(ref kvm) = kvm_opt {
             let (km, kp, ku) = bench_platform_mm(&host, kvm);
             print_mm_row("KvmPlatform", &km, &kp, &ku);
+
+            println!();
+            println!(
+                "=== x86-64 KvmPlatform Bulk MM: 4 KiB PTE vs 2 MiB Huge PDE (warmup={BULK_WARMUP}, n={BULK_ITERS}) ==="
+            );
+            for (label, size_bytes) in [
+                ("256 MiB", 256usize * 1024 * 1024),
+                ("4 GiB", 4usize * 1024 * 1024 * 1024),
+            ] {
+                bench_kvm_bulk_mm(&host, kvm, label, size_bytes);
+            }
         } else {
             println!("{:<36} | skipped (/dev/kvm unavailable)", "KvmPlatform");
         }
+    }
+
+    fn bench_kvm_bulk_mm(host: &LinuxHost, kvm: &KvmPlatform, label: &str, size_bytes: usize) {
+        let len_u64 = size_bytes as u64;
+        // Single sparse `memfd` backing (zero pages touched -> negligible host RSS).
+        let backing = match host.alloc_backing(size_bytes) {
+            Ok(b) => b,
+            Err(e) => {
+                println!("{label:<22} | skipped (alloc_backing failed: {e:?})");
+                return;
+            }
+        };
+        let src = MapSource::Extents(ExtentRun {
+            region: backing.id,
+            offset: 0,
+            len: len_u64,
+        });
+
+        // Unaligned (+4 KiB) VA forces the 4 KiB PTE path; 2 MiB-aligned VA uses 2 MiB leaf PDEs.
+        let va_4k = 0x0000_0001_0000_1000u64;
+        let va_2m = 0x0000_0002_0000_0000u64;
+
+        for (mode, va, expected_huge) in [("4 KiB PTEs", va_4k, false), ("2 MiB PDEs", va_2m, true)]
+        {
+            // Dedicated address space per mode so `pt_pages` reflects exact isolated PT usage.
+            let space = kvm.new_address_space().expect("new_address_space");
+            let range = GuestRange::new(va, len_u64);
+            let mut pt_pages_after_map = 0usize;
+            let mut huge_pdes_after_map = 0usize;
+            let mut small_ptes_after_map = 0usize;
+
+            for _ in 0..BULK_WARMUP {
+                kvm.map(space, range, src, Prot::READ.union(Prot::WRITE))
+                    .expect("warmup bulk map");
+                kvm.protect(space, range, Prot::READ)
+                    .expect("warmup bulk protect");
+                kvm.unmap(space, range).expect("warmup bulk unmap");
+            }
+
+            let mut map_samples = Vec::with_capacity(BULK_ITERS);
+            let mut prot_samples = Vec::with_capacity(BULK_ITERS);
+            let mut unmap_samples = Vec::with_capacity(BULK_ITERS);
+
+            for iter in 0..BULK_ITERS {
+                let t0 = Instant::now();
+                kvm.map(space, range, src, Prot::READ.union(Prot::WRITE))
+                    .expect("bulk map");
+                map_samples.push(t0.elapsed().as_nanos() as u64);
+
+                if iter == 0 {
+                    let st = kvm.page_table_stats(space).expect("page_table_stats");
+                    pt_pages_after_map = st.pt_pages;
+                    huge_pdes_after_map = st.huge_pdes;
+                    small_ptes_after_map = st.small_ptes;
+                    if expected_huge {
+                        assert_eq!(st.huge_pdes, (len_u64 / HUGE_2M_U64) as usize);
+                        assert_eq!(st.small_ptes, 0);
+                    } else {
+                        assert_eq!(st.huge_pdes, 0);
+                        assert_eq!(st.small_ptes, (len_u64 / PAGE_U64) as usize);
+                    }
+                }
+
+                let t1 = Instant::now();
+                kvm.protect(space, range, Prot::READ).expect("bulk protect");
+                prot_samples.push(t1.elapsed().as_nanos() as u64);
+
+                let t2 = Instant::now();
+                kvm.unmap(space, range).expect("bulk unmap");
+                unmap_samples.push(t2.elapsed().as_nanos() as u64);
+            }
+
+            let sm = summarize(&mut map_samples);
+            let sp = summarize(&mut prot_samples);
+            let su = summarize(&mut unmap_samples);
+            println!(
+                "{:<22} | map p50={:8.2} us | wp-protect p50={:8.2} us | unmap p50={:8.2} us | pt_pages={:<5} ({} KiB, huge={}, small={})",
+                format!("{label} ({mode})"),
+                sm.p50_ns / 1_000.0,
+                sp.p50_ns / 1_000.0,
+                su.p50_ns / 1_000.0,
+                pt_pages_after_map,
+                pt_pages_after_map * 4,
+                huge_pdes_after_map,
+                small_ptes_after_map,
+            );
+            kvm.destroy_address_space(space)
+                .expect("destroy_address_space");
+        }
+
+        host.release_region(backing.id)
+            .expect("release sparse backing");
     }
 }
