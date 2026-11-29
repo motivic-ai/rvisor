@@ -799,6 +799,125 @@ test m6_regression_4mib_full_duplex_tcp_burst_zero_udp_drops_and_retransmits ...
 
 ---
 
+## Native arm64 Run of `m6_e2e_bench` (Issue `#373`)
+
+The first arm64 numbers for this crate: one invocation, run by the orchestrator on a rented
+machine and posted on issue `#373`. The x86-64 column repeats the latest `m6_e2e_bench` record
+above (`## Pass 2 Follow-up`, its three runs) so both can be read in one place. It is a
+different host and kernel, and a commit from before `ring::hmac` replaced the pure-Rust tunnel
+MAC, so the two HMAC rows do not even run the same code. It is not a comparison, and a gap
+between the columns decides nothing.
+
+- **Command**: `cargo bench -q -p rvisor-infra-edge --bench m6_e2e_bench` under `timeout 1500`,
+  from a clean clone of `main`, after `sysctl -w net.core.rmem_max=4194304
+  net.core.wmem_max=4194304`. Exit `0`.
+- **Commit**: `3cd2f55`
+- **Toolchain / profile**: `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `bench` profile (optimised).
+- **Machine**: rented native arm64, Neoverse-V1 (Graviton3), 8 vCPUs, 30 GiB, 4 KiB pages, Linux
+  `7.0.0-1018-aws`, Ubuntu 24.04.5. CPU flags include `aes pmull sha1 sha2 sha3 sha512`. Nothing
+  else ran on it. Loopback only.
+- **Repetitions**: one, so there is no spread.
+
+| Case | arm64, this run | x86-64 runs 1 / 2 / 3 above (`61b8e8a`; different host, not a comparison) |
+|---|---:|---:|
+| Same-worker 64 KiB GSO, offloaded csum, Gbps | 16.14 | 36.92 / 39.55 / 38.81 |
+| Same-worker 64 KiB GSO, software csum, Gbps | 14.57 | 35.00 / 35.13 / 34.60 |
+| Cross-worker UDP `RVTN` v2 plain, Gbps | 2.46 | 2.45 / 2.44 / 2.50 |
+| Cross-worker UDP `RVTN` v2 HMAC-SHA256, Gbps | 1.65 (`ring::hmac`) | 0.91 / 0.91 / 0.92 (pure-Rust HMAC) |
+| In-proc 3-crate 64 B RTT p50, us | 6.18 | 2.58 / 2.58 / 2.58 |
+| Live UDP `RVTN` v2 HMAC (`EdgeUdpNode` loopback) 64 B RTT p50, us | 38.12 | 102.47 / 104.01 / 97.92 |
+| Cutover pause, 1 TCP + 1 TLS conn, 16 queued RX, p50 us | 16.60 | 6.39 / 6.26 / 6.41 |
+| Cutover pause, 64 TCP + 64 TLS conns, 64 queued RX, p50 us | 80.74 | 34.89 / 33.85 / 34.30 |
+
+### What It Decides
+
+Each statement compares rows of the same invocation on the arm64 machine.
+
+1. **It chooses nothing between alternatives.** This is a baseline for the end-to-end dataplane
+   on arm64.
+2. **The cutover pause stays in microseconds.** 80.74 us p50 / 144.71 us p99 at 64 TCP + 64 TLS
+   connections (snapshot 16.61, drain 16.25, restore 47.73 us), so Wave 3B's decision 3 holds in
+   substance. Its "under 40 us" figure does not hold on this machine.
+3. **With `ring::hmac` the tunnel MAC costs a third of cross-worker bulk throughput in this
+   bench**: 1.65 Gbps against 2.46 Gbps plain. One run, no spread.
+4. **The live path costs about 32 us more per 64 B round trip than in-process**: 38.12 us p50
+   through `EdgeUdpNode` on loopback against 6.18 us in-process. The live row adds loopback UDP
+   sockets, the `EdgeUdpNode` threads and the RVTN HMAC (the in-process row has no tunnel key), so
+   the gap is not the sockets' alone.
+
+### What Was Not Run
+
+- A second invocation.
+- Any other edge benchmark on arm64: `multihost_tunnel`, `guest_tcp_3col`, `edge_tunnel_rx`,
+  `auth_wake_bench`, the `ServiceRouter` and proxy-tier benchmarks.
+- A real NIC or two machines. Everything here is loopback on one machine.
+- 64 KiB pages (the machine has 4 KiB pages).
+- An x86-64 run beside it. The x86-64 column is from another day and another commit.
+
+### Raw Output
+
+<details>
+<summary>Machine facts printed by the setup step (verbatim from issue 373)</summary>
+
+```text
+net.core.rmem_max = 4194304
+net.core.wmem_max = 4194304
+step=sysctl exit=0
+7.0.0-1018-aws
+4096
+CPU(s):                                  8
+Model name:                              Neoverse-V1
+Flags:                                   fp asimd evtstrm aes pmull sha1 sha2 crc32 atomics fphp asimdhp cpuid asimdrdm jscvt fcma lrcpc dcpop sha3 sm3 sm4 asimddp sha512 sve asimdfhm dit uscat ilrcpc flagm paca pacg dcpodp svei8mm svebf16 i8mm bf16 dgh rng
+               total        used        free      shared  buff/cache   available
+Mem:              30           1          26           0           3          29
+PRETTY_NAME="Ubuntu 24.04.5 LTS"
+rustc 1.100.0 (0ef1bc386 2026-11-09)
+```
+
+</details>
+
+<details>
+<summary><code>m6_e2e_bench</code> on native arm64 at <code>3cd2f55</code> (verbatim from issue 373)</summary>
+
+```text
+=== rvisor-infra-edge m6_e2e_bench ===
+warning: unused workspace dependency `rvisor-infra-data`
+  --> Cargo.toml:49:1
+   |
+49 | rvisor-infra-data = { path = "crates/rvisor-infra-data" }
+   | ^^^^^^^^^^^^^^^^^
+   |
+   = note: `cargo::unused_workspace_dependencies` is set to `warn` by default
+help: consider removing the workspace dependency `rvisor-infra-data`
+warning: unused workspace dependency `rvisor-warden-guestfs`
+  --> Cargo.toml:36:1
+   |
+36 | rvisor-warden-guestfs = { path = "crates/rvisor-warden-guestfs" }
+   | ^^^^^^^^^^^^^^^^^^^^^
+   |
+help: consider removing the workspace dependency `rvisor-warden-guestfs`
+=== Wave 3B: Full 3-Crate M6 End-to-End Dataplane Benchmark ===
+
+=== 1. End-to-End Sandbox-to-Sandbox TCP Bulk (NetStack <-> SharedMemNicPort <-> Switch) ===
+  Same-worker 64 KiB GSO (Offloaded csum, 32 MiB) |   16.14 Gbps |   16.63 ms | gso=  780 segs=     0 gro=    0
+  Same-worker 64 KiB GSO (Software csum,  32 MiB) |   14.57 Gbps |   18.42 ms | gso=  780 segs=     0 gro=    0
+  Cross-worker UDP RVTN v2 plain          (8 MiB) |    2.46 Gbps |   27.24 ms | gso=  205 segs=  5915 gro=  195
+  Cross-worker UDP RVTN v2 HMAC-SHA256    (8 MiB) |    1.65 Gbps |   40.70 ms | gso=  205 segs=  5915 gro=  195
+
+=== 2. End-to-End 64 B TCP + Egress NAT + Switch + EdgeRouter RTT Latency ===
+  In-proc 3-crate (NAT + ShmNic + Switch + Edge) | n=2000 | p50=   6.18 us | p99=  10.21 us | mean=   6.46 us
+  Live UDP RVTN v2 HMAC (EdgeUdpNode loopback) | n= 500 | p50=  38.12 us | p99=  47.20 us | mean=  38.77 us
+
+=== 3. End-to-End Live Migration Cutover Pause (NetStack + TLS 1.3 + ShmNic Drain + Restore) ===
+  1 TCP + 1 TLS conn, 16 queued x 1,500 B RX   | total p50= 16.60 us p99= 24.81 us | snap= 2.81 drain= 4.04 restore= 9.76 us
+  64 TCP + 64 TLS conns, 64 queued x 1,500 B RX | total p50= 80.74 us p99=144.71 us | snap=16.61 drain=16.25 restore=47.73 us
+step=m6_e2e_bench exit=0
+```
+
+</details>
+
+---
+
 ## 6. End-to-End 3-Column Live Guest TCP Comparison (`native Linux` | `gVisor runsc` | `rvisor`) — Like-for-Like `veth` + Layer-by-Layer Attribution
 
 Same-run, 3-trial interleaved end-to-end execution of one compiled `#![no_main]` musl-static x86-64 guest ELF binary (`guest_tcp_bench`) measuring real guest `socket` / `setsockopt(TCP_NODELAY)` / `connect` / `accept4` / `epoll_pwait` / `write` / `read` / `getsockopt(TCP_INFO)` / `clock_gettime(CLOCK_MONOTONIC)` across **native Linux**, **gVisor `runsc`**, and **rvisor** (`SeccompTrapPlatform`, `KvmPlatform`, and `PtracePlatform`), including a **like-for-like 2-netns `veth mtu 1500`** comparison (`native Linux` vs `runsc --network=sandbox` over gVisor's real Go userspace netstack `AF_PACKET`) and a **4-layer rvisor cost attribution ladder** under unmodified `TcpConfig::default()` (`mtu = 1500`, `256 KiB -> 4 MiB` receive autotuning) and PR #218's `4 MiB` `SO_RCVBUF`/`SO_SNDBUF` UDP socket buffers.
