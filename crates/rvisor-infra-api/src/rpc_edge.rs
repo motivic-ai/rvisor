@@ -1310,6 +1310,7 @@ mod tests {
             aliases: TenantAliasDirectory::new(),
             ingress: IngressDirectory::default(),
             certs: CertificateKeySource::new(),
+            service_tokens: crate::service_auth::ServiceTokenStore::new(),
             ingress_wakeup_handler: None,
             ingress_remote_signer: None,
             ingress_sign_limiter: SignRateLimiter::new(IngressSignRateLimit::default()),

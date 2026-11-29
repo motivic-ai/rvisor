@@ -376,7 +376,17 @@ fn build_local_stack_bins(root: &Path, include_warden: bool) -> Result<(), Strin
         build.args(["--bin", "rvisor-worker", "--bin", "rvisor-warden"]);
     }
     println!("==> Building fresh local-stack binaries");
-    run_checked(&mut build, "build local-stack binaries")
+    run_checked(&mut build, "build local-stack binaries")?;
+    if include_warden {
+        // `rvisor local up --worker real` seeds these guests into the worker blob dir.
+        let dir = if cfg!(target_arch = "aarch64") {
+            build_arm64_fixtures(root)?
+        } else {
+            build_x86_64_fixtures(root)?
+        };
+        println!("==> Built real-worker guest fixtures in {}", dir.display());
+    }
+    Ok(())
 }
 
 fn cmd_local_stack(root: &Path, args: &[String]) -> Result<(), String> {
@@ -444,8 +454,8 @@ fn cmd_e2e(root: &Path, args: &[String]) -> Result<(), String> {
     if !no_build && !is_help && forwarded.iter().any(|a| a == "--local-stack") {
         let is_sim =
             flag_value(&forwarded, "--local-mode").is_some_and(|m| m.eq_ignore_ascii_case("sim"));
-        let include_warden =
-            flag_value(&forwarded, "--worker").is_some_and(|w| w.eq_ignore_ascii_case("warden"));
+        let include_warden = flag_value(&forwarded, "--worker")
+            .is_some_and(|w| w.eq_ignore_ascii_case("real") || w.eq_ignore_ascii_case("warden"));
         if !is_sim {
             build_local_stack_bins(root, include_warden)?;
         } else {
@@ -672,6 +682,7 @@ fn build_arm64_fixtures_with_targets(root: &Path, installed: &[String]) -> Resul
             "fixtures/spinloop_raw_sigaction.rs",
             "spinloop-raw-sigaction",
         ),
+        ("fixtures/proc_model.rs", "proc-model"),
     ];
 
     if installed.iter().any(|t| t == MUSL_ARM64_TARGET) {
@@ -738,6 +749,7 @@ fn build_x86_64_fixtures_with_targets(
             "fixtures/spinloop_raw_sigaction.rs",
             "spinloop-raw-sigaction",
         ),
+        ("fixtures/proc_model.rs", "proc-model"),
     ];
 
     if installed.iter().any(|t| t == MUSL_X86_64_TARGET) {

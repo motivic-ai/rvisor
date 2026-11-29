@@ -36,7 +36,7 @@ Each item names its branch; every branch is pushed.
 - **PR #296 (`data-raft-cli`): Raft mode in the binary; hand-rolled `ReplicateLogBatch` replication removed.** `--node-id`, `--raft-listen`, `--raft-addr-file`, `--raft-peer`; 3-process leader-kill failover test; every mutation through Raft in Raft mode; ReadIndex on leader reads; post-append failures map to `Timeout`. Same-run bench at `7aab07c` (`refs/pull/296/head`): Raft 1.5k–2.4k vs hand-rolled 149–256 Counter ops/s at 16 clients. Non-author review: APPROVE at `97d0dc2`; caveat docs added at `5b286d0`, `main` merged at `66b3e14`. Waiting on CI.
 - **PR #329 (`data-raft-reads`, base #296): sessions through Raft, stale rejections behind ReadIndex.** Review: REQUEST_CHANGES (blocking: a new leader reaps sessions from its stale local table; WAL version not bumped for new records); fixed in `250ec40`, second pass APPROVE at `7c4b18b`. Merges after #296. A coalesced ReadIndex (added in `7eed393`, reachable as `refs/pull/329/head`) was measured slower and removed in `76d414f`.
 - **PR #315 (`data-rvrp`): RVRP v2 experiment, decision not to migrate yet.** Experimental `src/rpc.rs` (not used by the binary) and `tests/rvrp_bench.rs`; long-poll wakes lose 12/12 trials and durable P=16 is not shown level, because parked calls pay cross-thread hops and `flush_durable_batch` never runs for them (issue 321 to devex). Non-author review: APPROVE at `7b8fddd`. Contract PR #231 merged (`7e57eda`); #315 merges once its CI is green.
-- **This PR (`data-nvme-results`):** the rented NVMe run and this roadmap update.
+- **PR #337:** merged (`f071bbc`): rented NVMe run, roadmap update.
 
 ---
 
@@ -53,7 +53,7 @@ Each item names its branch; every branch is pushed.
 
 3. **Re-measure `RVDT` v1 vs `RVRP` v2 for `rvisor-infra-data` once `rvisor-rpc` has the hook in issue #321; move only if level.**
    - **State:** `DataRpcHandler` / `DataRpcServer` (`src/rpc.rs`) serve `DataService` over `RvrpServer`, tested by `tests/rvrp.rs`. The same-run bench (`tests/rvrp_bench.rs`, decision 4) did not show them level, so `main.rs` serves `RVDT`.
-   - **Next:** issue #321 asks devex to call `flush_durable_batch` (or a new end-of-chunk hook) whenever a read chunk contained a `FLAG_DURABLE` call, parked or not. With it, commit parked durable writes as one burst inside the hook on the connection thread and re-run `rvrp_bench`; the long-poll hop needs its own answer. If every row is level, the move also covers `DataClient`, the `replication.rs` peer calls, `python/src/rvisor/data_client.py`, `WIRE_PROTOCOL.md`, the raw-frame tests in `tests/integration.rs`, and the per-connection gaps listed in `WIRE_PROTOCOL.md` section 6.
+   - **Next:** issue #321 asks devex to call `flush_durable_batch` (or a new end-of-chunk hook) whenever a read chunk contained a `FLAG_DURABLE` call, parked or not. With it, commit parked durable writes as one burst inside the hook on the connection thread and re-run `rvrp_bench`; the long-poll hop needs its own answer. If every row is level, the move also covers `DataClient`, the `replication.rs` peer calls, `python/src/rvisor/data_client.py`, `WIRE_PROTOCOL.md`, the raw-frame tests in `tests/integration.rs`, and the per-connection gaps listed in `WIRE_PROTOCOL.md` section 7.
    - **Done when:** `rvrp_bench` shows every row level; then `cargo test -p rvisor-rpc -p rvisor-infra-data` exits 0, `cargo xtask e2e` passes `0 failed, 0 skipped`, and 3-trial `comparator_bench` matches the `RVDT` numbers within spread.
    - **Depends on:** PR #231 (contract) and issue #321 (devex).
    - **Size:** Medium.
@@ -64,6 +64,7 @@ Each item names its branch; every branch is pushed.
    - **Done when:** `cargo test -p rvisor-infra-data --test raft_integration` passes a multi-process 3-node CLI cluster failover test and a blob-GC pinning test showing a 128 KiB spilled value survives registry sweep.
    - **Depends on:** Step 1; `storage` PR #234 (`CompositeLiveRootSource`).
    - **Size:** Small.
+   - **Status:** the CLI half and its failover test are in PR #296. The blob-GC pinning half is not started.
 
 5. **Benchmark real NVMe `fdatasync` and multi-host 3-node Raft on rented Linux machines (Issue #229).**
    - **Goal:** Obtain non-WSL2 NVMe `fdatasync` numbers and real cross-host NIC numbers (single-node vs Valkey 7.2 / NATS 2.10, and 3-node Raft vs Valkey / NATS JetStream R3).
@@ -127,6 +128,14 @@ Each item names its branch; every branch is pushed.
    - **Settled by:** `crates/rvisor-infra-data/BENCHMARKS.md` (`f387bf0`) and `COMPARATOR_BENCHMARKS.md` (`5ac67e1`/`222bcdf`): `DictGet 16c B=64` `8.05–8.37 M keys/s` (4.38× Valkey 7.2), `CounterAdd 16c P=16` mem `2.16–2.95 M ops/s` (4.94× Valkey), `BoundedCounter 16c P=1` `6.51×` Valkey Lua `EVAL`.
    - **Reopen if:** >1,024 concurrent connections per node show thread-per-connection stack/scheduler bottlenecks vs `mio` event loops.
 
+7. **Regional replication is `rvisor_infra_log::raft` only; the hand-rolled `ReplicateLogBatch` path is removed (PR #296).**
+   - **Settled by:** `crates/rvisor-infra-data/BENCHMARKS.md` ("Regional Replication", same run at `7aab07c`). With 16 clients Raft wins outside the spread: durable `CounterAdd` 1485-2425 vs 149-256 ops/s, `RingAppend` 360-2120 vs 61-244 ops/s. With 1 client the spreads overlap. Raft also gives election and failover.
+   - **Reopen if:** Real NVMe (step 5) shows the hand-rolled path ahead outside the spread.
+
+8. **Linearizable Raft reads pay one `ReadIndex` round per read; `FLAG_STALE_OK` keeps the leader-local read (PRs #296, #329).**
+   - **Settled by:** `crates/rvisor-infra-data/BENCHMARKS.md` ("Raft Leader Reads", `41c1f36` and `7eed393`). The leader-local read is unsound, because a deposed leader keeps serving until `check_quorum`. A coalescer that shares one round among concurrent reads lost outside the spread at 16 clients: 11006-16590 vs 24650-25839 ops/s.
+   - **Reopen if:** `rvisor-infra-log` offers a sound leader lease (ack dated from heartbeat send time, step-down before `election_timeout_min`) or cheaper rounds.
+
 ### Open
 
 1. **Single-client and batched durable writes behind Valkey on real NVMe.** The rented NVMe run (issue 255, `fbdce1a`, `COMPARATOR_BENCHMARKS.md` "Rented NVMe run") settled the single-node question: with 16 clients or pipelining the group-commit path beats Valkey `appendfsync=always` (CounterAdd 16c P=16 1.24–1.50x, Lock 16c 1.35–1.49x); at 1 client with 1 op in flight Valkey is ahead by 3–16%, and on 64-key `DictPut` batches by 5–10%.
@@ -153,7 +162,7 @@ Each item names its branch; every branch is pushed.
    - `valkey-server 7.2.14` and `nats-server 2.10.7` are installed on the host (system services stopped/disabled); `comparator_bench` spawns ephemeral instances on port `0`.
    - WSL2 virtualized VHDX `fdatasync` adds ~1.0–1.5 ms baseline with occasional host-flush p99 spikes; dual-CCD AMD Ryzen 9 9950X3D scheduling can also cause multi-10% swings on cross-process shared-memory benchmarks (`rvisor-worker-data/BENCHMARKS.md` Run 2 1 KiB). Always run ≥ 3 back-to-back trials with `--test-threads=1` and report min–max spread.
    - NATS JetStream rejects `ack_policy: "none"` on `workqueue` retention streams (`err_code 10098`), so 1-reader `Queue` benchmarks compare against both NATS JS `Limits` (`ack_policy=none`) and `WorkQueue` (`ack_policy=explicit`).
-4. **Replication out-of-order apply race (caught by CI on PR #138, fixed in `a1b8225`):** In `handle_replicate_log_batch`, applying incoming entries inside the `append_replicated` loop could apply entry `N` before an earlier persisted-but-uncommitted entry `N-1`, jumping `applied_index` to `N` and skipping `N-1` forever (`three_node_regional_quorum_replication` failed intermittently). Always persist all entries first, then apply strictly contiguously via `replay_from(applied_index + 1)` up to `commit_index.min(new_last)`.
+4. **Replication out-of-order apply race (caught by CI on PR #138, fixed in `a1b8225`):** In `handle_replicate_log_batch`, applying incoming entries inside the `append_replicated` loop could apply entry `N` before an earlier persisted-but-uncommitted entry `N-1`, jumping `applied_index` to `N` and skipping `N-1` forever (`three_node_regional_quorum_replication` failed intermittently). Always persist all entries first, then apply strictly contiguously via `replay_from(applied_index + 1)` up to `commit_index.min(new_last)`. (The hand-rolled `ReplicateLogBatch` path was later removed in favour of Raft; the rule still holds for any follower apply loop.)
 5. **Recurring critic findings across `data` PRs (check these first when reviewing Wave 3 or future changes):**
    - **Pipelined flush deadlock (B1):** Only skip `writer.flush()` when a *complete* next frame (header + full payload) is already in `BufReader::buffer()` (`has_complete_buffered_frame`). Flush buffered replies before any blocking/long-poll/durable wait.
    - **Pre-allocation frame bounds (B2):** Check `magic`, `payload_len <= MAX_DATA_FRAME_LEN`, and `count * min_elem_bytes <= remaining` *before* allocating buffers or resizing `Vec`s.

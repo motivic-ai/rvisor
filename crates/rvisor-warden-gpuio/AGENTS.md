@@ -44,6 +44,8 @@ To keep `cargo xtask check` (`cargo check --workspace --all-targets` and `cargo 
     non-Linux stub exits `1`).
   - `examples/dxg_bench` — live `/dev/dxg` direct vs. broker benchmark (`examples/dxg_bench/linux.rs`;
     non-Linux stub exits `1`).
+  - `examples/patch_bench` — real `BrokerServer` child + `BrokerClient` ioctl latency with and without
+    struct-embedded descriptor patches (`examples/patch_bench/linux.rs`; non-Linux stub exits `1`).
   - `examples/native_gpu_probe` — native NVIDIA confirmation probe (broker hop on a real RM control,
     cross-process device-fd `mmap`, UVM process binding; `--self-test` runs without a GPU). It
     reads NVIDIA struct layouts from `rvisor-warden-gpu::abi` through a Linux-only
@@ -89,7 +91,21 @@ cargo xtask test rvisor-warden-gpuio
 # Cross-process IPC transport benchmark (Linux, see BENCHMARKS.md):
 cargo run --release -p rvisor-warden-gpuio --example ipc_bench
 
+# Real-broker ioctl latency with/without descriptor patches (Linux, see BENCHMARKS.md):
+cargo run --release -p rvisor-warden-gpuio --example patch_bench -- --rounds 3
 # Native NVIDIA probe self-test (no GPU needed) and the full probe report:
 cargo run --release -p rvisor-warden-gpuio --example native_gpu_probe -- --self-test
 crates/rvisor-warden-gpu/tools/native_gpu_probe.sh --self-test
 ```
+
+## Struct-embedded descriptors (`IoctlPatch`)
+
+The broker stays ABI-agnostic. A warden that needs a broker descriptor or a pointer to a nested
+struct inside an ioctl block sends up to `MAX_IOCTL_PATCHES` (2) `IoctlPatch`es with the ioctl
+(`IOCTL_FLAG_PATCHED`, protocol `>= 3`, carried in the ring slot's former padding and in the UDS
+`Ioctl` frame). The broker validates them (descriptor in its table, aligned in-block offsets, no
+overlap, relocated pointer inside the block), copies the block into a per-worker scratch buffer
+that ends at a `PROT_NONE` guard page, applies the patches there, runs the ioctl on the copy,
+restores the patched bytes and copies the block back. Patched fields are input-only. Every pointer
+into a patched block must itself be patched; nested buffers that are not must live in another
+lease.
