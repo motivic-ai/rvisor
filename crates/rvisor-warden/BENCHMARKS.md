@@ -32,45 +32,56 @@ Select **object-safe `&dyn Platform` with opaque `SpaceId`/`VcpuId` handles** (a
 
 ## 3-Column Cold-Start & Live 16 MiB Guest Snapshot / Lazy Pager Restore (`snapshot_runsc_bench`)
 
-Head-to-head comparison of the exact same static x86-64 guest ELF64 binary across native Linux, gVisor `runsc`, and live `rvisor-warden` (`PtracePlatform` and `KvmPlatform`), plus live 16 MiB guest STW `Full`/`Delta` snapshots and lazy / `BlobProfile`-preloaded / `Clone` restores over `PagerClientBlobStore` (`rvisor-ring` shared-memory IPC).
+Head-to-head comparison of the exact same static x86-64 guest ELF64 binaries across native Linux, gVisor `runsc`, and live `rvisor-warden` (`PtracePlatform` and `KvmPlatform`), including:
+- 4 MiB cold start-up across native Linux, `runsc --platform=systrap --rootless do`, and `rvisor-warden` (`Ptrace` CLI/in-process and `KVM` in-process).
+- Real unprivileged 16 MiB `runsc` OCI `checkpoint` / `restore` (`--background=true --detach`, `--background=false --detach`, and foreground exit-0 verification) inside a single Linux user+mount namespace (`unshare -Urm`) running the **exact same 16 MiB guest ELF64 binary** as `rvisor-warden`.
+- Live 16 MiB `rvisor-warden` STW `Full` / `Delta` (64 KiB dirty) snapshots and cold lazy / `BlobProfile`-preloaded / `RestoreMode::Clone` restores over `PagerClientBlobStore` (`rvisor-ring` shared-memory IPC).
 
 - **Command:** `cargo test --release -p rvisor-warden --test snapshot_runsc_bench -- --ignored --nocapture --test-threads=1`
-- **Commit:** `7896fd3` (measured with zero code diff; before/after `WarmPageCache` batching comparison measured at `0097767` vs `7896fd3` on the same machine in back-to-back invocations)
+- **Commit:** `a3c0cf7aa6962efe7f82432b74311fa1510e39c5` (measured with zero code diff; prior `WarmPageCache` batching comparison measured at `0097767` vs `7896fd3` on the same machine)
 - **Toolchain & build profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0 (3acc79c0c 2026-11-05)`, `--release` (`opt-level = 3`)
-- **Comparator:** gVisor `runsc version release-20261123.2` (`--platform=systrap --rootless --ignore-cgroups --network=none do -quiet`)
+- **Comparator:** gVisor `runsc version release-20261123.2` (`--platform=systrap --ignore-cgroups --network=none`: `--rootless do -quiet` for cold-start; standard OCI `create`/`start`/`checkpoint`/`restore` inside unprivileged `unshare -Urm` for 16 MiB checkpoint/restore)
 - **Machine:** AMD Ryzen 9 9950X3D (16 physical cores / 32 hardware threads, `x86_64`, 64-byte cache lines, 4 KiB pages), 78 GiB RAM, Ubuntu 24.04 under WSL 3.0.5, **Linux `6.18.58.1-microsoft-standard-WSL2`**, nested `/dev/kvm` enabled
 - **Exit status:** `0` (`1 passed; 0 failed`)
 
-### Raw Output (Commit `7896fd3`, 3 Trials)
+### Raw Output (Commit `a3c0cf7`, 3 Trials)
 
 ```text
 === rvisor-warden 3-Column Cold-Start & Live 16 MiB Snapshot/Restore Scoreboard ===
 trials=3  coldstart_working_set=4 MiB  snapshot_working_set=16 MiB (4096 pages)  delta_dirty=64 KiB (16 pages)
-runsc_version=runsc version release-20261123.2  runsc_platform=systrap  kvm_available=true
+runsc_version=runsc version release-20261123.2  runsc_platform=systrap  runsc_ckpt_mode=unshare -Urm (OCI create/start/checkpoint/restore)  kvm_available=true
 
 | Metric (3 trials: median (min..max)) | native Linux | runsc (systrap) | rvisor (Ptrace) | rvisor (KVM) |
 |---|---|---|---|---|
-| Cold start + 4 MiB init (subprocess) | 1.59 ms (1.58..1.70) | 35.38 ms (34.66..35.56) | 183.92 ms (183.39..184.02) | — |
-| Cold start + 4 MiB init (in-process warden) | — | — | 179.49 ms (178.95..185.54) | 24.73 ms (24.32..25.62) |
-| Live 16 MiB Full snapshot STW pause | — (native Linux has no built-in snapshot) | — (unprivileged: runsc create/checkpoint rejects --rootless) | 269.24 ms (264.82..292.33) | 0.97 ms (0.76..1.02) |
-| Live 16 MiB Full snapshot total (STW+commit) | — (native Linux has no built-in snapshot) | — (unprivileged: runsc create/checkpoint rejects --rootless) | 301.55 ms (293.59..315.50) | 11.02 ms (10.35..18.56) |
-| Live 16 MiB Delta (64 KiB dirty) STW pause | — (native Linux has no built-in snapshot) | — (unprivileged: runsc create/checkpoint rejects --rootless) | 1.62 ms (1.59..1.78) | 0.84 ms (0.67..1.03) |
-| Live 16 MiB Delta (64 KiB dirty) total | — (native Linux has no built-in snapshot) | — (unprivileged: runsc create/checkpoint rejects --rootless) | 2.73 ms (2.64..2.83) | 2.27 ms (1.71..2.28) |
-| Lazy restore via PagerClient (time to RESUMED) | — (native Linux has no built-in snapshot) | — (unprivileged: runsc create/checkpoint rejects --rootless) | 5.05 ms (4.20..5.63) | 3.02 ms (2.88..3.91) |
-| Lazy restore via PagerClient (full 16 MiB verify) | — (native Linux has no built-in snapshot) | — (unprivileged: runsc create/checkpoint rejects --rootless) | 505.57 ms (500.26..521.14) | 120.63 ms (117.29..122.84) |
-| Warm BlobProfile restore (preload step) | — (native Linux has no built-in snapshot) | — (unprivileged: runsc create/checkpoint rejects --rootless) | 11.79 ms (11.06..12.69) | 6.11 ms (5.07..6.27) |
-| Warm BlobProfile restore (time to RESUMED) | — (native Linux has no built-in snapshot) | — (unprivileged: runsc create/checkpoint rejects --rootless) | 12.26 ms (11.59..13.12) | 6.42 ms (5.39..6.58) |
-| Warm BlobProfile restore (full 16 MiB verify) | — (native Linux has no built-in snapshot) | — (unprivileged: runsc create/checkpoint rejects --rootless) | 472.90 ms (468.23..494.14) | 90.34 ms (89.57..91.53) |
-| RestoreMode::Clone via PagerClient (to RESUMED) | — (native Linux has no built-in snapshot) | — (unprivileged: runsc create/checkpoint rejects --rootless) | 5.23 ms (4.49..5.28) | 3.19 ms (2.24..3.41) |
-| RestoreMode::Clone via PagerClient (16 MiB verify) | — (native Linux has no built-in snapshot) | — (unprivileged: runsc create/checkpoint rejects --rootless) | 475.42 ms (470.82..484.47) | 93.03 ms (92.23..94.99) |
+| Cold start + 4 MiB init (subprocess) | 1.71 ms (1.71..1.78) | 36.33 ms (35.64..37.21) | 189.67 ms (189.13..191.14) | — |
+| Cold start + 4 MiB init (in-process warden) | — | — | 188.62 ms (184.36..193.45) | 27.02 ms (25.89..27.56) |
+| Live 16 MiB Full snapshot STW pause | — (native Linux has no built-in snapshot) | — (runsc checkpoint is synchronous STW; see total) | 265.69 ms (257.08..298.27) | 0.89 ms (0.76..1.00) |
+| Live 16 MiB Full snapshot total (STW+commit) | — (native Linux has no built-in snapshot) | 15.55 ms (14.97..16.81) | 288.88 ms (275.59..336.09) | 10.50 ms (10.33..16.83) |
+| Live 16 MiB Delta (64 KiB dirty) STW pause | — (native Linux has no built-in snapshot) | — (runsc has no incremental delta checkpoint) | 1.66 ms (1.60..1.82) | 0.80 ms (0.74..0.81) |
+| Live 16 MiB Delta (64 KiB dirty) total | — (native Linux has no built-in snapshot) | — (runsc has no incremental delta checkpoint) | 2.66 ms (2.64..2.77) | 1.90 ms (1.83..2.06) |
+| Lazy/bg restore (`--background=true --detach` cmd return) | — (native Linux has no built-in snapshot) | 36.23 ms (33.65..38.23) | — | — |
+| Lazy/bg restore (time to RESUMED) | — (native Linux has no built-in snapshot) | 35.96 ms (33.21..36.65) | 5.66 ms (4.52..6.21) | 4.51 ms (4.36..4.70) |
+| Lazy/bg restore (full 16 MiB verify) | — (native Linux has no built-in snapshot) | 37.82 ms (35.46..38.27) | 502.61 ms (487.60..530.62) | 117.47 ms (115.71..122.08) |
+| Warm/eager restore (preload / `--background=false --detach` cmd) | — (native Linux has no built-in snapshot) | 35.66 ms (33.60..36.03) | 12.04 ms (10.59..12.85) | 5.93 ms (5.70..6.15) |
+| Warm/eager restore (time to RESUMED) | — (native Linux has no built-in snapshot) | 35.33 ms (32.86..35.49) | 12.87 ms (11.14..13.37) | 6.39 ms (6.28..6.51) |
+| Warm/eager restore (full 16 MiB verify) | — (native Linux has no built-in snapshot) | 37.12 ms (34.96..37.26) | 473.67 ms (464.16..474.41) | 90.84 ms (88.77..91.03) |
+| RestoreMode::Clone via PagerClient (to RESUMED) | — (native Linux has no built-in snapshot) | — (runsc restore has no Clone epoch/RNG reseed) | 5.18 ms (4.57..5.78) | 3.30 ms (3.26..3.69) |
+| RestoreMode::Clone via PagerClient (16 MiB verify) | — (native Linux has no built-in snapshot) | — (runsc restore has no Clone epoch/RNG reseed) | 468.11 ms (458.37..489.27) | 95.64 ms (92.08..100.74) |
 
-ptrace_details: full_data=16789504 B full_idx=1652 B delta_data=65536 B delta_idx=1718 B delta_dirty_pages=16 delta_clean_reused=4082 cold_pages_faulted=4097 cold_blob_reads=66 cold_pager_resolves=67 cold_local_span_hits=1 warm_cache_hits=4097 warm_blob_reads=0
-kvm_details:    full_data=16789504 B full_idx=1652 B delta_data=69632 B delta_idx=1685 B delta_dirty_pages=17 delta_clean_reused=4082 cold_pages_faulted=4097 cold_blob_reads=66 cold_pager_resolves=67 cold_local_span_hits=1 warm_cache_hits=4097 warm_blob_reads=0
+runsc_details:  ckpt_total=16840437 B (checkpoint.img=46473 B, pages.img=16793600 B, pages_meta.img=364 B) fg_restore_exit0=40.16 ms (38.62..40.60)
+ptrace_details: full_data=16789504 B full_idx=1652 B delta_data=69632 B delta_idx=1685 B delta_dirty_pages=17 delta_clean_reused=4082 cold_pages_faulted=4098 cold_blob_reads=67 cold_pager_resolves=67 cold_local_span_hits=2 warm_cache_hits=4098 warm_blob_reads=0
+kvm_details:    full_data=16789504 B full_idx=1652 B delta_data=69632 B delta_idx=1685 B delta_dirty_pages=17 delta_clean_reused=4082 cold_pages_faulted=4098 cold_blob_reads=67 cold_pager_resolves=67 cold_local_span_hits=2 warm_cache_hits=4098 warm_blob_reads=0
 ```
 
 ### Benchmark-Driven Decisions & Findings
 
 1. **`ExtentPool::with_min_slab_pages(512)` (2 MiB slabs) in `rvisor-warden`:** Without slab pooling, 4 MiB+ demand-zero guests allocated one `memfd` per 4 KiB page and immediately failed with `EMFILE` (`errno 24`) under `ulimit -n = 1024` (and would exceed Linux KVM's memslot limit). 2 MiB slabs reduce a 16 MiB guest from 4,096 `memfd` FDs to 8 FDs with `live_frames_after_teardown == 0`.
-2. **Contiguous `WarmPageCache` batching (`0097767` -> `7896fd3`):** Initial measurement at `0097767` showed single-page `WarmPageCache` hits (`alloc_extent(1)`) regressing against 64-page cold fetch-unit batches (`Ptrace` `772.39 ms` vs `507.73 ms`; `KVM` `104.30 ms` vs `115.81 ms`). Coalescing consecutive warm-cached pages up to `fetch_unit_pages` (64 pages = 256 KiB) cut warm 16 MiB restore verify time to **`472.90 ms`** on `Ptrace` (**`1.63x` speedup**) and **`90.34 ms`** on `KVM` (**`1.34x` faster than cold lazy `120.63 ms`**, with **`4,097` warm cache hits and `0` cold demand reads**).
-3. **Live KVM snapshot/restore latency:** Sub-millisecond STW pause (`0.97 ms` Full, `0.84 ms` Delta), `11.02 ms` total 16 MiB Full snapshot, `2.27 ms` total 64 KiB Delta snapshot (`4,082` clean pages reused), `3.02 ms` lazy restore to guest `RESUMED`, `3.19 ms` live `Clone` to `RESUMED`, and `24.73 ms` in-process KVM cold start vs `35.38 ms` `runsc` (`systrap`).
-4. **Not verified on this host:** Root-privileged `runsc checkpoint` / `runsc restore` (blocked unprivileged because `runsc release-20261123.2` rejects `--rootless` with `create`), bare-metal non-nested KVM (WSL2 KVM is nested), and bare-metal `arm64`.
+2. **Contiguous `WarmPageCache` batching (`0097767` -> `7896fd3`):** Single-page `WarmPageCache` hits (`alloc_extent(1)`) regressed against 64-page cold fetch-unit batches (`Ptrace` `772.39 ms` vs `507.73 ms`; `KVM` `104.30 ms` vs `115.81 ms`). Coalescing consecutive warm-cached pages up to `fetch_unit_pages` (64 pages = 256 KiB) cut warm 16 MiB restore verify time to **`473.67 ms`** on `Ptrace` and **`90.84 ms`** on `KVM` (**`1.29x` faster than cold lazy `117.47 ms`**, with **`4,098` warm cache hits and `0` cold demand reads**).
+3. **Head-to-head `rvisor (KVM)` vs `runsc (systrap)` 16 MiB snapshot & restore (`a3c0cf7`):**
+   - **Full 16 MiB snapshot:** `rvisor (KVM)` completes in **`10.50 ms` total** with only **`0.89 ms` STW pause** (`16,789,504 B` data + `1,652 B` index), vs `runsc`'s synchronous STW `checkpoint` at **`15.55 ms`** (`16,840,437 B`: `46,473 B` `checkpoint.img` + `16,793,600 B` `pages.img` + `364 B` `pages_meta.img`) — **`17.5x` shorter STW pause** and **`1.48x` faster total**.
+   - **Incremental 64 KiB Delta snapshot:** `rvisor (KVM)` captures only the `17` dirty pages (`69,632 B` data + `1,685 B` index, reusing `4,082` clean pages) in **`0.80 ms` STW / `1.90 ms` total** — **`8.2x` faster** and **`236x` smaller** than `runsc`, which has no incremental dirty-page delta checkpoint.
+   - **Time to `RESUMED` (first resumed guest syscall):** `rvisor (KVM)` cold lazy restore resumes in **`4.51 ms`** (**`8.0x` faster** than `runsc --background=true` at **`35.96 ms`**), `RestoreMode::Clone` resumes in **`3.30 ms`** (**`10.9x` faster**), and warm `BlobProfile` restore resumes in **`6.39 ms`** (**`5.5x` faster** than `runsc --background=false` at **`35.33 ms`**). Even `rvisor (Ptrace)` resumes in **`5.18–5.66 ms`** (**`6.3x–6.9x` faster** than `runsc`).
+   - **Full 16 MiB sequential verify (where `runsc` currently leads):** Once resumed, `runsc` finishes touching and verifying all 4,096 pages in only **`~1.8 ms`** (`37.82 ms` total `--background=true`, `37.12 ms` total `--background=false`, `40.16 ms` foreground exit-0) because gVisor bulk-maps `pages.img` into its sentry memory file in host page cache without per-page VMEXIT faults. `rvisor (KVM)` takes **`90.84 ms`** (warm) / **`117.47 ms`** (cold lazy) because preloaded `WarmPageCache` pages are still demand-faulted on guest touch (64-page fetch units) rather than eagerly mapped into guest EPT/memslots during preload — identifying eager preload mapping into `Platform` as the highest-leverage next optimization for full-working-set restore throughput.
+   - **`runsc` background vs eager restore on 16 MiB:** Because 16 MiB `pages.img` sits warm in the host Linux page cache right after `checkpoint`, `--background=true --detach` (`36.23 ms` cmd / `35.96 ms` `RESUMED` / `37.82 ms` verify) and `--background=false --detach` (`35.66 ms` cmd / `35.33 ms` `RESUMED` / `37.12 ms` verify) are within ~1 ms of each other; larger working sets or cold disk/network backing would separate them further.
+4. **Methodology note on `CLOCK_REALTIME` wait loop:** gVisor `runsc` pauses `CLOCK_MONOTONIC` across `checkpoint`/`restore`, so a single `nanosleep(500ms)` would sleep the remaining duration after restore even after waiting on the host. The shared 16 MiB benchmark guest therefore waits against `CLOCK_REALTIME` in 250 us `nanosleep` steps during Phase 1, allowing both `rvisor` and `runsc` to run the **exact same ELF binary** and resume immediately (`<= 0.25 ms` residual) once the host waits past the Phase 1 deadline.
+5. **Not verified on this host:** Cold-storage / remote-S3-backed `runsc` vs `rvisor` restore (both read from host Linux page cache here), bare-metal non-nested KVM (WSL2 KVM is nested), and bare-metal `arm64`.
