@@ -41,8 +41,10 @@ pub use worker::{
 /// frame layouts identical and negotiating `[MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION]`.
 ///
 /// Version 3 adds [`SpawnSource::Bare`] (source tag 2 of a spawn item) and `SpawnItem::tenant_id`,
-/// and changes no other layout. A new tag, message or field is a new version: it is encoded and decoded only at that
-/// version or above, and its sender uses it only on a session that negotiated it.
+/// and changes no other layout. A new tag, message or field is a new version: it is encoded and
+/// decoded only at that version or above, and its sender uses it only on a session that
+/// negotiated it. `tenant_id` joined version 3 before any release; a build from between #327 and
+/// the `tenant_id` change does not interoperate at version 3 with a build that has it.
 pub const PROTOCOL_VERSION: u16 = 3;
 
 /// Version of a frame built without naming one (`encode_frame`): one below

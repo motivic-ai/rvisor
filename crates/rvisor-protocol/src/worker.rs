@@ -158,7 +158,8 @@ pub struct SpawnItem {
     pub deadline_unix_ms: u64,
     /// Tenant that owns the job (`JobCreateRequest::tenant_id`), so the worker can
     /// place the sandbox on its tenant's network without trusting the spec. On the
-    /// wire from [`SPAWN_TENANT_PROTOCOL_VERSION`]; an older frame decodes it as `0`.
+    /// wire from [`SPAWN_TENANT_PROTOCOL_VERSION`]; an older frame decodes it as `0`, which
+    /// therefore means "not named" there (it is also the operator tenant of bare jobs).
     pub tenant_id: TenantId,
 }
 
