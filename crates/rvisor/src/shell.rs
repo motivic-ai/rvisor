@@ -23,6 +23,22 @@ const EXIT_SIGNALS: [i32; 4] = [SIGHUP, SIGINT, SIGQUIT, SIGTERM];
 
 static SAVED_TERMIOS: Mutex<Option<Termios>> = Mutex::new(None);
 
+/// Taken for good by whichever leaves first, the signal thread or the session, so the
+/// other cannot exit the process with a different status meanwhile.
+static EXITING: Mutex<()> = Mutex::new(());
+
+fn claim_exit() {
+    std::mem::forget(EXITING.lock().unwrap_or_else(|e| e.into_inner()));
+}
+
+struct ClaimExitOnDrop;
+
+impl Drop for ClaimExitOnDrop {
+    fn drop(&mut self) {
+        claim_exit();
+    }
+}
+
 /// Put the terminal back as [`RawMode::enter`] found it. Safe to call from any thread, twice.
 fn restore_terminal() {
     let saved = SAVED_TERMIOS
@@ -133,6 +149,7 @@ impl Signals {
         thread::spawn(move || {
             loop {
                 if let Some(signal) = self.exit_signal() {
+                    claim_exit();
                     restore_terminal();
                     writer.shutdown();
                     if let Some(ephemeral) = &ephemeral {
@@ -206,6 +223,7 @@ pub(crate) fn interact(
     let raw_mode = if raw { Some(RawMode::enter()?) } else { None };
     signals.watch(writer.clone(), ephemeral);
     pump_stdin(writer.clone());
+    let _claim = ClaimExitOnDrop;
 
     let mut stdout = io::stdout().lock();
     let mut started = false;
