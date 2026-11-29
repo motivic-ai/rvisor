@@ -508,19 +508,26 @@ fn recovers_transparently_when_server_closes_idle_keep_alive_socket() {
 }
 
 #[test]
-fn non_idempotent_request_is_not_replayed_when_a_reused_socket_drops() {
+fn post_is_retried_after_a_reused_socket_drops_only_with_an_idempotency_key() {
     let execs = Arc::new(AtomicUsize::new(0));
-    let seen = Arc::clone(&execs);
+    let creates = Arc::new(AtomicUsize::new(0));
+    let (seen_execs, seen_creates) = (Arc::clone(&execs), Arc::clone(&creates));
     let server = MockServer::start(
         true,
         Arc::new(move |req, _| {
-            if !req.target.ends_with("/exec") {
-                return http_json("200 OK", r#"{"status":"ok"}"#, true);
+            if req.target.ends_with("/exec") {
+                if seen_execs.fetch_add(1, Ordering::SeqCst) == 1 {
+                    return Vec::new();
+                }
+                return http_json("200 OK", r#"{"exit_code":0,"stdout":"","stderr":""}"#, true);
             }
-            if seen.fetch_add(1, Ordering::SeqCst) == 1 {
-                return Vec::new();
+            if req.target == "/v1/sandboxes?wait=false" {
+                if seen_creates.fetch_add(1, Ordering::SeqCst) == 0 {
+                    return Vec::new();
+                }
+                return http_json("201 Created", r#"{"job_id":"0:1","state":"running"}"#, true);
             }
-            http_json("200 OK", r#"{"exit_code":0,"stdout":"","stderr":""}"#, true)
+            http_json("200 OK", r#"{"status":"ok"}"#, true)
         }),
     );
 
@@ -531,6 +538,15 @@ fn non_idempotent_request_is_not_replayed_when_a_reused_socket_drops() {
     assert!(exec().unwrap_err().is_transport());
     assert_eq!(execs.load(Ordering::SeqCst), 2);
     assert_eq!(server.accepted_connections(), 1);
+
+    assert!(client.health().unwrap().is_ok());
+    let create = CreateSandboxRequest::new().with_wait_ready(false);
+    assert_eq!(
+        client.create_sandbox(&create).unwrap().job_id,
+        JobId::new(0, 1)
+    );
+    assert_eq!(creates.load(Ordering::SeqCst), 2);
+    assert_eq!(server.accepted_connections(), 3);
 }
 
 #[test]

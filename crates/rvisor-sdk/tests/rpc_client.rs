@@ -236,14 +236,23 @@ fn lifecycle_over_rvrp_with_http_fallback_and_error_mapping() {
     }
 }
 
-#[test]
-fn reconnects_after_the_api_restarts_on_the_same_port() {
-    // A bound, non-listening socket keeps the port out of the ephemeral pool across the restart.
+/// On Linux a bound, non-listening `SO_REUSEADDR` socket keeps the port out of the ephemeral pool
+/// while the API rebinds it; elsewhere that needs `SO_REUSEPORT`, which the API does not set.
+fn hold_port() -> (Option<socket2::Socket>, String) {
+    if !cfg!(target_os = "linux") {
+        return (None, "127.0.0.1:0".into());
+    }
     let hold = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
     hold.set_reuse_address(true).unwrap();
     hold.bind(&std::net::SocketAddr::from(([127, 0, 0, 1], 0)).into())
         .unwrap();
-    let rpc_listen = hold.local_addr().unwrap().as_socket().unwrap().to_string();
+    let addr = hold.local_addr().unwrap().as_socket().unwrap().to_string();
+    (Some(hold), addr)
+}
+
+#[test]
+fn reconnects_after_the_api_restarts_on_the_same_port() {
+    let (_hold, rpc_listen) = hold_port();
     let Some(api) = start_api(None, &rpc_listen) else {
         return;
     };
@@ -265,6 +274,7 @@ fn reconnects_after_the_api_restarts_on_the_same_port() {
     client.ping().unwrap();
     assert_eq!(exec(first.job_id).unwrap(), 1);
 
+    let rpc_listen = api.rpc.clone();
     drop(api);
     let Some(_api) = start_api(None, &rpc_listen) else {
         return;
