@@ -24,6 +24,10 @@ name = "trap_cost"
 harness = false
 
 [[bench]]
+name = "device_map"
+harness = false
+
+[[bench]]
 name = "runsc_scoreboard"
 harness = false
 

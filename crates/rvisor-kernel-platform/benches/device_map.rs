@@ -1,0 +1,435 @@
+//! Cost of `MapSource::Device` on the x86-64 `PtracePlatform`, and of the two
+//! ways a device descriptor can reach the process that maps it.
+//!
+//! One optimized invocation on one host measures:
+//! 1. `Platform::map` + `Platform::unmap` of a registered device descriptor
+//!    against an extent run of the same size (both untouched shared `memfd`s).
+//! 2. `BackingRegistry::register_device` / `unregister_device`.
+//! 3. A model of the descriptor hand-off, in a helper process that serves
+//!    `mmap` / `munmap` requests over a `SOCK_SEQPACKET` pair as a stub does:
+//!    the descriptor passed with every map request (`SCM_RIGHTS`, closed after
+//!    `mmap`: what the x86-64 `ptrace` stub does) against the descriptor
+//!    installed once and held by the mapping process.
+//!
+//! Run in an optimized build with:
+//! `cargo bench -p rvisor-kernel-platform --bench device_map`
+
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+fn main() {
+    eprintln!("device_map benchmark requires Linux x86_64");
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn main() {
+    if std::env::var_os(bench::MODEL_STUB_ENV).is_some() {
+        bench::model_stub();
+    }
+    bench::run();
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod bench {
+    use core::arch::asm;
+    use std::fs::File;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+    use std::process::{Child, Command, Stdio};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use rvisor_kernel_core::{
+        CacheMode, DeviceRange, ExtentRun, GuestRange, Host, MapSource, Platform, Prot,
+    };
+    use rvisor_kernel_platform::{BackingRegistry, LinuxHost, PtracePlatform};
+
+    pub const MODEL_STUB_ENV: &str = "RVISOR_DEVICE_MAP_MODEL_STUB";
+
+    const WARMUP: usize = 200;
+    const ITERS: usize = 2_000;
+    const REGISTER_BATCH: usize = 256;
+    const REGISTER_BATCHES: usize = 40;
+
+    /// Guest address of every mapping, and the device file offset.
+    const ADDR: u64 = 0x1000_0000;
+    const SIZES: [(&str, u64); 3] = [
+        ("4 KiB", 4 << 10),
+        ("2 MiB", 2 << 20),
+        ("256 MiB", 256 << 20),
+    ];
+    const RW: Prot = Prot::READ.union(Prot::WRITE);
+
+    const SYS_CLOSE: usize = 3;
+    const SYS_MMAP: usize = 9;
+    const SYS_MUNMAP: usize = 11;
+    const SYS_SENDMSG: usize = 46;
+    const SYS_RECVMSG: usize = 47;
+    const SYS_SOCKETPAIR: usize = 53;
+    const SYS_MEMFD_CREATE: usize = 319;
+
+    const OP_MAP_PASSED: u64 = 1;
+    const OP_MAP_HELD: u64 = 2;
+    const OP_UNMAP: u64 = 3;
+    const OP_INSTALL: u64 = 4;
+
+    fn syscall(nr: usize, a: [usize; 6]) -> isize {
+        let ret: isize;
+        // SAFETY: every caller passes pointers that are valid for the call.
+        unsafe {
+            asm!(
+                "syscall",
+                inlateout("rax") nr as isize => ret,
+                in("rdi") a[0],
+                in("rsi") a[1],
+                in("rdx") a[2],
+                in("r10") a[3],
+                in("r8") a[4],
+                in("r9") a[5],
+                lateout("rcx") _,
+                lateout("r11") _,
+                options(nostack),
+            );
+        }
+        ret
+    }
+
+    fn owned(fd: isize, what: &str) -> OwnedFd {
+        assert!(fd >= 0, "{what} failed: {fd}");
+        // SAFETY: the kernel just returned this descriptor and nothing else owns it.
+        unsafe { OwnedFd::from_raw_fd(fd as RawFd) }
+    }
+
+    fn memfd(len: u64) -> File {
+        let fd = syscall(
+            SYS_MEMFD_CREATE,
+            [c"rvisor-device-map-bench".as_ptr() as usize, 1, 0, 0, 0, 0],
+        );
+        let file = File::from(owned(fd, "memfd_create"));
+        file.set_len(len).expect("size memfd");
+        file
+    }
+
+    #[repr(C)]
+    struct IoVec {
+        base: *mut u8,
+        len: usize,
+    }
+
+    #[repr(C)]
+    struct MsgHdr {
+        name: *mut u8,
+        namelen: u32,
+        iov: *mut IoVec,
+        iovlen: usize,
+        control: *mut CmsgFd,
+        controllen: usize,
+        flags: i32,
+    }
+
+    /// `cmsghdr` carrying one `SCM_RIGHTS` descriptor.
+    #[repr(C)]
+    struct CmsgFd {
+        len: usize,
+        level: i32,
+        ty: i32,
+        fd: i32,
+        _pad: i32,
+    }
+
+    const CMSG_LEN_FD: usize = 20;
+
+    fn send(sock: RawFd, words: [u64; 4], fd: Option<RawFd>) {
+        let mut iov = IoVec {
+            base: words.as_ptr() as *mut u8,
+            len: 32,
+        };
+        let mut cmsg = CmsgFd {
+            len: CMSG_LEN_FD,
+            level: 1,
+            ty: 1,
+            fd: fd.unwrap_or(-1),
+            _pad: 0,
+        };
+        let msg = MsgHdr {
+            name: core::ptr::null_mut(),
+            namelen: 0,
+            iov: &raw mut iov,
+            iovlen: 1,
+            control: if fd.is_some() {
+                &raw mut cmsg
+            } else {
+                core::ptr::null_mut()
+            },
+            controllen: if fd.is_some() { size_of::<CmsgFd>() } else { 0 },
+            flags: 0,
+        };
+        let sent = syscall(
+            SYS_SENDMSG,
+            [sock as usize, &raw const msg as usize, 0, 0, 0, 0],
+        );
+        assert_eq!(sent, 32, "sendmsg");
+    }
+
+    /// Receive one message and the descriptor attached to it, if any.
+    fn recv(sock: RawFd) -> Option<([u64; 4], Option<RawFd>)> {
+        let mut words = [0u64; 4];
+        let mut iov = IoVec {
+            base: words.as_mut_ptr().cast(),
+            len: 32,
+        };
+        let mut cmsg = CmsgFd {
+            len: 0,
+            level: 0,
+            ty: 0,
+            fd: -1,
+            _pad: 0,
+        };
+        let mut msg = MsgHdr {
+            name: core::ptr::null_mut(),
+            namelen: 0,
+            iov: &raw mut iov,
+            iovlen: 1,
+            control: &raw mut cmsg,
+            controllen: size_of::<CmsgFd>(),
+            flags: 0,
+        };
+        // MSG_CMSG_CLOEXEC, as the stub passes.
+        let got = syscall(
+            SYS_RECVMSG,
+            [sock as usize, &raw mut msg as usize, 0x4000_0000, 0, 0, 0],
+        );
+        if got <= 0 {
+            return None;
+        }
+        assert_eq!(got, 32, "recvmsg");
+        let fd = (cmsg.len == CMSG_LEN_FD && cmsg.level == 1 && cmsg.ty == 1).then_some(cmsg.fd);
+        Some((words, fd))
+    }
+
+    /// The helper process: fd 0 is its request socket, as in a stub.
+    pub fn model_stub() -> ! {
+        let mmap = |addr: u64, len: u64, fd: RawFd, offset: u64| {
+            // PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED.
+            syscall(
+                SYS_MMAP,
+                [
+                    addr as usize,
+                    len as usize,
+                    0x3,
+                    0x11,
+                    fd as usize,
+                    offset as usize,
+                ],
+            )
+        };
+        let close = |fd: RawFd| syscall(SYS_CLOSE, [fd as usize, 0, 0, 0, 0, 0]);
+        let mut held: RawFd = -1;
+        while let Some(([op, addr, len, offset], fd)) = recv(0) {
+            let ret = match (op, fd) {
+                (OP_MAP_PASSED, Some(fd)) => {
+                    let ret = mmap(addr, len, fd, offset);
+                    close(fd);
+                    ret
+                }
+                (OP_MAP_HELD, None) => mmap(addr, len, held, offset),
+                (OP_UNMAP, None) => syscall(SYS_MUNMAP, [addr as usize, len as usize, 0, 0, 0, 0]),
+                (OP_INSTALL, Some(fd)) => {
+                    if held >= 0 {
+                        close(held);
+                    }
+                    held = fd;
+                    0
+                }
+                _ => -22,
+            };
+            send(0, [ret as u64, 0, 0, 0], None);
+        }
+        std::process::exit(0);
+    }
+
+    /// Kills and reaps the helper process on drop.
+    struct ModelStub {
+        child: Child,
+        sock: OwnedFd,
+    }
+
+    impl ModelStub {
+        fn spawn() -> Self {
+            let mut fds = [-1i32; 2];
+            // AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC.
+            let rc = syscall(
+                SYS_SOCKETPAIR,
+                [1, 5 | 0x8_0000, 0, fds.as_mut_ptr() as usize, 0, 0],
+            );
+            assert_eq!(rc, 0, "socketpair");
+            let sock = owned(fds[0] as isize, "socketpair");
+            let theirs = owned(fds[1] as isize, "socketpair");
+            let child = Command::new(std::env::current_exe().expect("current_exe"))
+                .env(MODEL_STUB_ENV, "1")
+                .stdin(Stdio::from(theirs))
+                .spawn()
+                .expect("spawn model stub");
+            Self { child, sock }
+        }
+
+        fn call(&self, op: u64, len: u64, fd: Option<RawFd>) -> u64 {
+            send(self.sock.as_raw_fd(), [op, ADDR, len, ADDR], fd);
+            recv(self.sock.as_raw_fd()).expect("model stub reply").0[0]
+        }
+    }
+
+    impl Drop for ModelStub {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    #[derive(Default)]
+    struct Samples(Vec<Duration>);
+
+    impl Samples {
+        fn time<T>(&mut self, f: impl FnOnce() -> T) -> T {
+            let start = Instant::now();
+            let out = f();
+            self.0.push(start.elapsed());
+            out
+        }
+
+        /// p50 and p99 in microseconds, after dropping the warm-up samples.
+        fn p50_p99(&mut self) -> (f64, f64) {
+            let measured = &mut self.0[WARMUP..];
+            measured.sort_unstable();
+            let at = |q: usize| measured[(measured.len() - 1) * q / 100].as_secs_f64() * 1e6;
+            (at(50), at(99))
+        }
+    }
+
+    fn row(size: &str, what: &str, map: &mut Samples, unmap: &mut Samples) {
+        let (map_p50, map_p99) = map.p50_p99();
+        let (unmap_p50, unmap_p99) = unmap.p50_p99();
+        println!(
+            "{size:<8} | {what:<30} | {map_p50:>10.2} | {map_p99:>10.2} | {unmap_p50:>12.2} | {unmap_p99:>12.2}"
+        );
+    }
+
+    fn header(title: &str) {
+        println!();
+        println!("=== {title} (warmup={WARMUP}, n={ITERS}) ===");
+        println!(
+            "{:<8} | {:<30} | {:>10} | {:>10} | {:>12} | {:>12}",
+            "size", "source", "map p50 us", "map p99 us", "unmap p50 us", "unmap p99 us"
+        );
+    }
+
+    fn bench_platform() {
+        let registry = Arc::new(BackingRegistry::new());
+        let host = LinuxHost::with_registry(Arc::clone(&registry));
+        let plat = PtracePlatform::with_registry(Arc::clone(&registry)).expect("PtracePlatform");
+        let space = plat.new_address_space().expect("new_address_space");
+
+        header("PtracePlatform map + unmap, untouched shared memfd");
+        for (name, len) in SIZES {
+            let at = GuestRange::new(ADDR, len);
+            let region = host.alloc_backing(len as usize).expect("alloc_backing");
+            let extents = MapSource::Extents(ExtentRun {
+                region: region.id,
+                offset: 0,
+                len,
+            });
+            let device_id = registry.register_device(memfd(ADDR + len).into());
+            let device = MapSource::Device(DeviceRange {
+                device_id,
+                offset: ADDR,
+                len,
+                cache_mode: CacheMode::Uncached,
+            });
+
+            let mut samples: [Samples; 4] = Default::default();
+            for _ in 0..WARMUP + ITERS {
+                for (i, src) in [extents, device].into_iter().enumerate() {
+                    samples[2 * i]
+                        .time(|| plat.map(space, at, src, RW))
+                        .expect("map");
+                    samples[2 * i + 1]
+                        .time(|| plat.unmap(space, at))
+                        .expect("unmap");
+                }
+            }
+            let [extent_map, extent_unmap, device_map, device_unmap] = &mut samples;
+            row(name, "extents", extent_map, extent_unmap);
+            row(name, "device", device_map, device_unmap);
+
+            assert!(registry.unregister_device(device_id));
+            host.release_region(region.id).expect("release_region");
+        }
+        plat.destroy_address_space(space)
+            .expect("destroy_address_space");
+    }
+
+    fn bench_registry() {
+        let registry = BackingRegistry::new();
+        let dev = memfd(4096);
+        let mut register = Duration::ZERO;
+        let mut unregister = Duration::ZERO;
+        for _ in 0..REGISTER_BATCHES {
+            let fds: Vec<OwnedFd> = (0..REGISTER_BATCH)
+                .map(|_| dev.try_clone().expect("dup").into())
+                .collect();
+            let start = Instant::now();
+            let ids: Vec<u32> = fds
+                .into_iter()
+                .map(|fd| registry.register_device(fd))
+                .collect();
+            register += start.elapsed();
+            let start = Instant::now();
+            for id in ids {
+                assert!(registry.unregister_device(id));
+            }
+            unregister += start.elapsed();
+        }
+        let n = (REGISTER_BATCH * REGISTER_BATCHES) as f64;
+        println!();
+        println!("=== BackingRegistry device registration (n={n}) ===");
+        println!(
+            "register_device: {:.1} ns/op | unregister_device (closes the descriptor): {:.1} ns/op",
+            register.as_secs_f64() * 1e9 / n,
+            unregister.as_secs_f64() * 1e9 / n,
+        );
+    }
+
+    fn bench_model() {
+        let stub = ModelStub::spawn();
+        header("Descriptor hand-off model: one seqpacket round trip to a helper process");
+        let mut install = Samples::default();
+        for (name, len) in SIZES {
+            let dev = memfd(ADDR + len);
+            let fd = dev.as_raw_fd();
+            let mut samples: [Samples; 4] = Default::default();
+            for _ in 0..WARMUP + ITERS {
+                assert_eq!(install.time(|| stub.call(OP_INSTALL, 0, Some(fd))), 0);
+                for (i, (op, fd)) in [(OP_MAP_PASSED, Some(fd)), (OP_MAP_HELD, None)]
+                    .into_iter()
+                    .enumerate()
+                {
+                    assert_eq!(samples[2 * i].time(|| stub.call(op, len, fd)), ADDR);
+                    assert_eq!(
+                        samples[2 * i + 1].time(|| stub.call(OP_UNMAP, len, None)),
+                        0
+                    );
+                }
+            }
+            let [passed_map, passed_unmap, held_map, held_unmap] = &mut samples;
+            row(name, "passed with each map", passed_map, passed_unmap);
+            row(name, "held by the mapping process", held_map, held_unmap);
+        }
+        let (p50, p99) = install.p50_p99();
+        println!(
+            "install one held descriptor in one process (replacing the last): p50 {p50:.2} us | p99 {p99:.2} us"
+        );
+    }
+
+    pub fn run() {
+        bench_platform();
+        bench_registry();
+        bench_model();
+    }
+}
