@@ -840,8 +840,10 @@ Each statement compares rows of the same invocation on the arm64 machine.
    substance. Its "under 40 us" figure does not hold on this machine.
 3. **With `ring::hmac` the tunnel MAC costs a third of cross-worker bulk throughput in this
    bench**: 1.65 Gbps against 2.46 Gbps plain. One run, no spread.
-4. **Live sockets add about 32 us to the 64 B round trip**: 38.12 us p50 through `EdgeUdpNode`
-   on loopback against 6.18 us in-process.
+4. **The live path costs about 32 us more per 64 B round trip than in-process**: 38.12 us p50
+   through `EdgeUdpNode` on loopback against 6.18 us in-process. The live row adds loopback UDP
+   sockets, the `EdgeUdpNode` threads and the RVTN HMAC (the in-process row has no tunnel key), so
+   the gap is not the sockets' alone.
 
 ### What Was Not Run
 

@@ -452,7 +452,8 @@ the columns decides nothing.
   machine of the same shape. There this one exited `101`: the session's soft open-file limit was
   1024 and the idle window panicked with "Too many open files" (output below). It ran again alone
   on a second machine after `main` had moved. No commit between `3cd2f55` and `c41fb73` touches
-  `crates/rvisor-worker-switch` or `crates/rvisor-ring`.
+  `crates/rvisor-worker-switch` or `crates/rvisor-ring`; `c41fb73` changes `rvisor-protocol`, but
+  only by adding warden control messages the switch does not use.
 - **Toolchain / profile**: `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `bench` profile (optimised).
 - **Machine**: rented native arm64, Neoverse-V1, 8 vCPUs, 30 GiB, 4 KiB pages, Linux
   `7.0.0-1018-aws`, Ubuntu 24.04.5. Nothing else ran on it.
@@ -482,8 +483,9 @@ What it decides, comparing rows of this one invocation (spreads are over its 5 t
    15.56 against 21.84 us, pump CPU per round trip 8.95 against 18.13 us, 100 idle pumps 0.061%
    against 1.167% of a core, trickle 3.93% against 8.52%. No spread overlaps in any column. The
    RTT gain is beyond spread here, which the loaded x86-64 host could not show.
-2. **Decision 3 (RX spin off) meets the condition it set for being reopened**, except that this
-   is a rented 8-vCPU machine that was not said to be bare metal. A 25 us spin window halves RTT p50, 7.07
+2. **Decision 3 (RX spin off) does not meet the condition it set for being reopened** (a quiet
+   bare-metal host; this rented 8-vCPU machine is not known to be bare metal), but on a quiet host
+   a 25 us spin window halves RTT p50, 7.07
    `[7.00–7.10]` against 15.56 `[15.48–15.73]` us. The price in the same run is 14.83 against
    8.95 us of pump CPU per round trip and 29.05% against 3.93% of a core for 100 trickling pumps
    (7.4x). A 50 us window gives the same RTT for 54.06% of a core, so it has no case. The default
@@ -741,7 +743,7 @@ What it decides, comparing rows of this one invocation against the numbered deci
    cached key is 4.5% faster at 1,500 B (2,376.1 against 2,489.1 ns) and 4.6% at 44 segments,
    and the round spreads do not overlap, where on x86-64 they did. One invocation on one
    machine; what shipped is unchanged.
-3. **Decision 4 holds more strongly.** AES-128-GCM over AAD only costs 34% more than `ring::hmac`
+3. **Decision 4 holds.** AES-128-GCM over AAD only costs 34% more than `ring::hmac`
    here (3,339.8 against 2,489.1 ns). ChaCha20-Poly1305 MAC-only is 1.27x faster than `ring::hmac`.
 4. **Decision 5 is unchanged.** AES-128-GCM encrypt is still the fastest row, 2.3x faster than
    `ring::hmac` (1,067.2 ns). The reasons it is not adopted are about nonces, not speed.
