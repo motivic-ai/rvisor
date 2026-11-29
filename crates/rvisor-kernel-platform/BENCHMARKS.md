@@ -3626,3 +3626,973 @@ K4 Security Trade-Off (B:F7.1, B:F7.3):
 ```
 
 </details>
+
+
+# x86-64 `SeccompTrapPlatform` hand-off wait policy (`systrap_wait`): adaptive spin
+
+Every guest trap and MM RPC is a hand-off between a stub thread and a warden thread, and each side waits for the other. Before this change each side spun for a fixed `spin_ns` = 50 µs, then called `FUTEX_WAIT`. When the two cannot run at once (one CPU, a CPU quota, an oversubscribed host), the spinner holds the CPU the other one needs, so a fixed spin costs the whole window per hand-off: about 2 × 50 µs per syscall on one CPU. It also has two stable states on a busy host with several CPUs. Either both sides spin on their own CPUs and a trap costs well under 1 µs (patched site) or about 2 µs (`SIGSYS`), or every spin times out and the woken side queues behind the spinner. Repeated runs land in either state.
+
+The adopted policy is `SeccompTrapConfig::adaptive`, now the default, with the same 50 µs window:
+
+- Each warden waiter keeps, in warden memory, a count `n` of its consecutive timed-out spins. It then sleeps without spinning for its next `2^n - 1` waits (`n` capped at 10), and spins again after a spin that succeeds.
+- The warden tells the stub, with each request, whether to spin on its next wait (`spin_hint` / `mm_spin_hint` in stub-RW memory). The answer is yes only while the warden itself is spinning and its last turnaround (end of its wait to the next request) fitted in the window. The stub's spin is still bounded by the stub-read-only `spin_tsc`. A guest that rewrites a hint changes only whether its own stub thread spins.
+
+A first version kept a separate back-off in the stub, with no hint. It never got back to spinning on a busy host with several CPUs: once both sides slept, the futex wake-ups put them on one CPU, where every probe misses. That version was measured with uncommitted code and is not reproduced here.
+
+## Environment
+
+- **Host hardware:** AMD Ryzen 9 9950X3D (16 cores / 32 threads, two CCDs), 80 GiB RAM
+- **Host environment:** Ubuntu 24.04 (`x86_64`) under WSL2 (Hyper-V guest VM), `Linux 6.18.58.1-microsoft-standard-WSL2`, `FSGSBASE` on
+- **Load:** shared with other agents' builds; 1-minute load average 44–73 during the `systrap_wait` runs, 79–137 during the end-to-end runs (printed in the raw output). The host was never idle. That is why the benchmark makes its own contention, and why the `split` cells stand in for an idle host.
+- **Toolchain & profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `bench` profile (`--release`)
+- **Commits:** `systrap_wait` at `d3721ea` (branch `platform-x86-spin` with `origin/main` merged, syscall-site patching #350 included). The end-to-end table is at `52b94aa` (before that merge, no patching).
+- **`runsc`:** `release-20261123.2`, `--rootless --network=none --platform=systrap do`
+
+## Reproducible Command
+
+```sh
+cargo bench -p rvisor-kernel-platform --bench systrap_wait               # patched syscall sites (default)
+cargo bench -p rvisor-kernel-platform --bench systrap_wait -- --sigsys   # patching off: every syscall a SIGSYS
+# end-to-end, per CPU set and warden binary:
+cargo build --release --bin rvisor-warden && cargo build --release -p rvisor-bench
+taskset -c <0|0-1|0-31> target/release/rvisor-bench runtime --warden-bin <warden> --rvisor-platforms systrap --startup-iters 3
+```
+
+The bench pins itself to the first k allowed CPUs (k = 1, 2, 4, all) and, for each k, runs every policy in one process. The cells are:
+
+- `idle`: one sandbox.
+- `split`: one sandbox, with the warden thread pinned to the first CPU and the stub process to the last, so each always has a CPU (at k = 2 the two CPUs are SMT siblings).
+- `burn`: one sandbox beside 2 busy threads per CPU.
+- `pack`: 2 sandboxes per CPU at once.
+
+Workloads (`tight`, `compute`, `burst`, `wblock`, `fault`, `mm`) are described at the top of `benches/systrap_wait.rs`. `mean` is per event (trap, fault + `map`, or MM RPC). `CPU/event` is warden thread plus stub process CPU time. Each row also prints the share of syscall exits that came through a patched site: 100 % for `tight` by default, 0 % with `--sigsys`.
+
+The `runsc` column runs `benches/guests/scoreboard_guest.c`'s `syscall` loop under the same pinning and load, and reports the mean only. Its `pack` rows start N `runsc do` processes at once. Their loops overlap only partly (start-up is about 100 ms each), so `runsc` `pack` rows understate its contention. Patched and `--sigsys` runs alternated: patched, sigsys, patched, and so on, three of each.
+
+## Three-run summary, patched syscall sites (`d3721ea`; mean µs per event: median (min–max); CPU µs per event: median)
+
+| CPUs | load | workload | `spin 50us` mean | `spin 5us` mean | `futex` mean | `adapt 50us` mean | `adapt 20us` mean | `adapt 10us` mean | `runsc` mean | CPU/event `spin 50us` / `futex` / `adapt 50us` |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 1 | idle | tight | 110.5 (107.1–110.7) | 17.7 (16.4–17.7) | 6.7 (5.1–7.7) | 6.5 (5.7–8.6) | 6.5 (6.1–7.8) | 6.7 (6.6–7.8) | 10.7 (10.2–13.2) | 109.0 / 6.6 / 6.5 |
+| 1 | idle | compute | 303.5 (281.8–382.6) | 238.7 (225.5–395.1) | 280.1 (218.7–432.9) | 298.1 (214.6–356.5) | 336.6 (216.8–349.3) | 306.3 (212.3–327.6) |  | 301.8 / 273.7 / 277.2 |
+| 1 | idle | burst | 136.1 (124.9–144.1) | 51.3 (44.7–51.6) | 43.5 (37.9–44.9) | 39.7 (38.5–42.2) | 45.4 (42.4–50.3) | 40.3 (39.5–49.7) |  | 136.0 / 43.5 / 39.7 |
+| 1 | idle | wblock | 107.2 (104.7–119.7) | 19.7 (15.5–24.8) | 8.9 (5.7–14.4) | 7.8 (6.5–10.2) | 10.0 (5.5–16.0) | 7.5 (6.0–12.0) |  | 105.8 / 7.8 / 7.5 |
+| 1 | idle | fault | 248.1 (238.1–262.7) | 51.1 (39.2–55.0) | 35.2 (33.7–39.2) | 35.0 (27.5–35.1) | 27.5 (23.9–35.5) | 25.1 (24.1–36.0) |  | 247.4 / 35.1 / 34.9 |
+| 1 | idle | mm | 115.2 (110.3–118.3) | 22.2 (18.2–23.3) | 9.3 (9.0–13.6) | 11.5 (8.6–13.9) | 11.7 (10.2–15.3) | 11.8 (9.7–17.3) |  | 114.7 / 9.3 / 11.4 |
+| 1 | burn | tight | 292.5 (290.5–316.2) | 64.5 (63.3–74.6) | 35.5 (34.2–36.0) | 37.0 (35.8–39.8) | 34.6 (34.4–35.9) | 36.5 (33.9–40.0) | 57.5 (57.0–91.6) | 113.9 / 12.2 / 12.6 |
+| 1 | pack | tight | 235.6 (231.9–248.1) | 43.3 (38.6–44.9) | 17.5 (17.5–23.1) | 17.1 (15.5–22.5) | 17.9 (17.6–21.8) | 18.5 (18.4–20.5) | 29.1 (25.3–30.8) | 116.1 / 8.8 / 8.6 |
+| 2 | idle | tight | 0.6 (0.5–1.0) | 5.5 (2.9–6.4) | 14.9 (7.9–68.0) | 5.2 (0.5–7.5) | 2.8 (0.4–24.7) | 25.2 (15.3–51.2) | 3.8 (3.2–5.8) | 1.1 / 12.9 / 5.2 |
+| 2 | idle | compute | 278.5 (271.8–390.5) | 299.6 (252.8–368.9) | 302.0 (288.7–324.7) | 318.1 (282.8–331.3) | 326.5 (279.3–355.0) | 293.3 (287.4–332.2) |  | 329.8 / 276.9 / 290.9 |
+| 2 | idle | burst | 38.2 (36.3–91.7) | 62.1 (47.4–72.5) | 70.7 (57.8–94.5) | 48.7 (33.6–66.9) | 55.2 (43.4–63.9) | 62.8 (56.1–86.7) |  | 39.4 / 64.1 / 48.3 |
+| 2 | idle | wblock | 68.2 (13.7–104.4) | 23.0 (10.3–31.4) | 30.0 (11.6–38.6) | 8.9 (2.8–21.1) | 8.3 (8.3–11.2) | 10.9 (8.8–32.4) |  | 68.8 / 25.1 / 8.5 |
+| 2 | idle | fault | 130.8 (127.4–237.2) | 146.2 (53.0–163.7) | 143.0 (39.5–183.1) | 27.1 (16.5–35.9) | 88.0 (58.8–173.4) | 47.9 (41.8–133.1) |  | 211.4 / 124.2 / 35.5 |
+| 2 | idle | mm | 62.9 (2.8–106.9) | 23.2 (21.8–24.4) | 13.7 (11.7–14.6) | 6.0 (3.0–11.8) | 14.6 (13.2–24.4) | 18.2 (15.6–28.7) |  | 61.2 / 13.4 / 8.3 |
+| 2 | split | tight | 0.5 (0.4–1.4) | 1.8 (1.0–2.7) | 102.3 (32.8–184.4) | 0.7 (0.6–1.6) | 1.6 (1.4–1.7) | 4.8 (1.0–6.4) |  | 1.1 / 44.4 / 1.3 |
+| 2 | split | burst | 44.0 (35.3–59.4) | 66.8 (56.4–77.2) | 124.9 (111.2–235.9) | 42.3 (40.1–50.6) | 51.4 (34.6–56.9) | 108.9 (94.1–117.3) |  | 40.5 / 96.2 / 43.2 |
+| 2 | split | mm | 2.5 (2.4–4.1) | 24.9 (9.2–36.7) | 88.6 (83.5–115.9) | 4.6 (2.5–4.7) | 16.2 (9.9–28.0) | 73.0 (7.3–80.3) |  | 5.0 / 65.7 / 6.2 |
+| 2 | burn | tight | 9.1 (7.8–32.7) | 27.7 (23.9–30.3) | 37.9 (17.4–60.3) | 35.4 (23.8–36.0) | 42.1 (31.2–61.6) | 21.4 (12.8–50.3) | 47.8 (45.8–50.9) | 4.4 / 11.3 / 11.6 |
+| 2 | pack | tight | 7.9 (6.5–19.4) | 21.0 (19.2–40.0) | 19.2 (17.6–22.9) | 18.9 (16.7–20.0) | 16.5 (16.4–20.4) | 17.4 (9.8–20.1) | 35.6 (27.6–50.5) | 4.0 / 8.9 / 9.3 |
+| 4 | idle | tight | 0.5 (0.5–0.7) | 6.9 (2.7–13.6) | 35.4 (11.4–70.3) | 0.6 (0.4–1.0) | 0.7 (0.6–0.9) | 14.0 (11.5–57.4) | 4.3 (2.8–14.1) | 1.1 / 30.1 / 1.3 |
+| 4 | idle | compute | 268.9 (242.9–388.7) | 314.6 (278.0–337.2) | 319.4 (276.8–395.3) | 330.3 (276.2–388.6) | 311.5 (280.1–370.8) | 314.4 (287.9–386.0) |  | 323.9 / 299.3 / 298.3 |
+| 4 | idle | burst | 39.9 (32.3–60.4) | 43.9 (43.1–88.4) | 94.9 (91.6–103.6) | 38.0 (33.5–72.6) | 37.4 (34.1–65.2) | 100.7 (68.7–100.8) |  | 41.7 / 84.7 / 39.6 |
+| 4 | idle | wblock | 4.6 (2.5–42.7) | 15.4 (9.6–26.8) | 45.2 (16.2–62.4) | 6.1 (2.4–9.7) | 14.7 (3.1–17.7) | 49.9 (14.2–62.9) |  | 6.3 / 37.5 / 6.3 |
+| 4 | idle | fault | 25.7 (8.6–144.1) | 145.9 (58.4–171.0) | 72.4 (42.7–150.9) | 40.9 (7.8–52.2) | 117.7 (53.1–163.9) | 167.5 (102.0–167.9) |  | 49.6 / 57.1 / 47.8 |
+| 4 | idle | mm | 3.4 (2.3–3.9) | 30.9 (28.9–50.8) | 66.7 (12.6–77.9) | 3.1 (2.3–15.9) | 12.3 (2.4–71.7) | 49.1 (14.4–73.6) |  | 6.8 / 56.6 / 6.2 |
+| 4 | split | tight | 0.5 (0.3–1.1) | 1.3 (1.1–2.5) | 75.4 (60.6–81.7) | 0.6 (0.6–0.9) | 0.6 (0.4–0.6) | 2.8 (1.9–75.8) |  | 1.1 / 55.3 / 1.2 |
+| 4 | split | burst | 39.4 (38.6–51.2) | 48.0 (41.6–57.4) | 111.8 (89.1–114.6) | 38.7 (36.2–52.5) | 44.2 (43.9–64.5) | 115.0 (84.3–140.2) |  | 39.5 / 89.5 / 39.3 |
+| 4 | split | mm | 3.5 (3.4–5.1) | 23.9 (15.6–53.0) | 94.5 (78.5–132.6) | 3.2 (2.6–5.9) | 6.3 (4.6–52.4) | 78.0 (73.6–95.2) |  | 6.9 / 67.6 / 6.0 |
+| 4 | burn | tight | 10.4 (10.2–248.7) | 25.4 (21.5–35.6) | 11.5 (10.2–37.5) | 11.2 (3.0–44.6) | 17.3 (8.6–21.3) | 27.9 (20.3–55.5) | 44.1 (32.1–57.7) | 5.5 / 7.0 / 5.4 |
+| 4 | pack | tight | 5.1 (5.0–11.5) | 19.8 (16.4–38.0) | 16.9 (12.8–28.6) | 12.4 (6.8–19.7) | 9.8 (9.7–21.9) | 15.9 (15.1–21.6) | 27.9 (23.5–81.5) | 2.6 / 8.5 / 6.2 |
+| 32 | idle | tight | 0.4 (0.3–10.5) | 1.2 (0.6–22.9) | 55.5 (7.7–59.0) | 0.8 (0.3–2.2) | 0.5 (0.3–9.0) | 8.3 (0.6–13.0) | 3.3 (2.5–13.9) | 0.9 / 48.3 / 1.7 |
+| 32 | idle | compute | 260.2 (227.3–386.1) | 283.4 (253.7–356.1) | 300.1 (288.6–341.9) | 294.4 (286.6–353.8) | 298.8 (282.9–350.8) | 291.8 (279.7–366.9) |  | 323.3 / 287.7 / 282.9 |
+| 32 | idle | burst | 34.6 (32.3–90.2) | 41.4 (36.3–68.3) | 97.0 (80.1–99.8) | 36.4 (32.0–63.5) | 41.2 (33.2–61.9) | 68.3 (49.3–109.6) |  | 36.3 / 86.9 / 38.2 |
+| 32 | idle | wblock | 1.2 (0.9–54.0) | 8.1 (8.0–21.8) | 68.5 (14.0–75.6) | 1.3 (1.0–10.8) | 2.0 (1.4–12.5) | 14.8 (9.7–75.1) |  | 3.1 / 54.6 / 3.1 |
+| 32 | idle | fault | 9.2 (6.8–204.8) | 151.3 (88.1–189.6) | 66.4 (37.9–141.5) | 38.6 (6.2–71.3) | 92.4 (44.7–103.3) | 82.5 (37.5–142.8) |  | 26.7 / 55.9 / 35.2 |
+| 32 | idle | mm | 4.5 (2.6–33.5) | 30.3 (27.0–37.2) | 81.9 (14.3–87.2) | 4.1 (2.6–9.6) | 16.1 (16.0–26.7) | 17.4 (16.2–19.3) |  | 7.8 / 69.3 / 7.2 |
+| 32 | split | tight | 1.5 (0.9–2.8) | 1.9 (1.0–3.6) | 134.0 (81.2–196.9) | 0.6 (0.6–0.8) | 0.7 (0.5–1.4) | 2.8 (1.6–40.6) |  | 1.4 / 58.4 / 1.3 |
+| 32 | split | burst | 60.6 (42.3–81.9) | 63.9 (63.4–72.7) | 113.7 (98.3–161.0) | 60.1 (57.8–62.5) | 59.8 (54.8–100.0) | 117.6 (76.4–145.8) |  | 52.7 / 85.3 / 51.8 |
+| 32 | split | mm | 3.7 (2.9–4.1) | 35.4 (19.5–39.8) | 84.7 (70.3–98.7) | 4.1 (3.5–5.7) | 28.6 (22.6–109.1) | 24.7 (13.7–115.2) |  | 7.1 / 54.8 / 7.0 |
+| 32 | burn | tight | 911.1 (747.5–1295.2) | 60.4 (18.5–79.2) | 44.4 (6.6–44.7) | 22.8 (21.4–40.0) | 11.5 (10.5–14.4) | 80.6 (8.1–83.9) | 49.7 (40.3–125.2) | 118.7 / 10.4 / 9.2 |
+| 32 | pack | tight | 58.4 (24.9–80.8) | 81.0 (36.2–88.0) | 57.2 (20.7–61.6) | 46.3 (21.9–73.5) | 51.1 (27.8–58.1) | 53.5 (22.3–54.1) | 74.5 (68.9–80.4) | 12.1 / 9.9 / 9.8 |
+
+## Three-run summary, `--sigsys` (same runs, interleaved)
+
+| CPUs | load | workload | `spin 50us` mean | `spin 5us` mean | `futex` mean | `adapt 50us` mean | `adapt 20us` mean | `adapt 10us` mean | `runsc` mean | CPU/event `spin 50us` / `futex` / `adapt 50us` |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 1 | idle | tight | 114.7 (111.9–198.1) | 20.1 (19.6–42.1) | 11.2 (9.8–24.2) | 12.1 (10.4–39.6) | 11.2 (10.0–22.6) | 14.4 (11.7–24.6) | 13.5 (13.5–32.4) | 110.5 / 11.0 / 11.1 |
+| 1 | idle | compute | 408.1 (391.5–602.1) | 349.7 (315.4–546.1) | 319.6 (294.3–331.4) | 330.2 (234.2–346.6) | 338.7 (225.2–361.6) | 338.6 (251.2–357.2) |  | 372.8 / 319.5 / 329.5 |
+| 1 | idle | burst | 143.8 (133.8–234.4) | 84.5 (72.0–101.5) | 66.9 (44.6–77.0) | 72.4 (66.2–75.5) | 61.5 (59.9–77.2) | 65.6 (65.4–69.0) |  | 140.5 / 58.3 / 60.8 |
+| 1 | idle | wblock | 116.4 (110.7–141.3) | 23.5 (19.0–25.0) | 14.8 (10.2–15.4) | 14.6 (8.9–21.9) | 17.7 (12.5–21.7) | 13.8 (10.5–23.6) |  | 111.8 / 12.1 / 12.5 |
+| 1 | idle | fault | 266.3 (252.3–319.2) | 53.1 (49.2–58.8) | 35.4 (31.1–42.2) | 34.9 (33.9–39.1) | 33.7 (31.5–35.7) | 34.0 (30.2–34.2) |  | 235.0 / 33.7 / 33.4 |
+| 1 | idle | mm | 116.2 (115.2–127.8) | 21.7 (20.8–22.6) | 12.3 (12.2–13.0) | 12.8 (12.4–22.0) | 12.7 (12.3–16.9) | 12.3 (11.7–12.5) |  | 113.3 / 12.3 / 12.4 |
+| 1 | burn | tight | 300.2 (299.2–308.4) | 71.7 (61.9–72.1) | 40.0 (40.0–54.4) | 40.3 (37.8–47.2) | 35.9 (35.9–45.0) | 35.8 (32.0–43.6) | 76.8 (48.2–80.9) | 116.7 / 14.4 / 14.6 |
+| 1 | pack | tight | 237.0 (231.2–254.2) | 45.5 (41.0–52.4) | 26.1 (19.3–28.7) | 25.0 (20.0–28.2) | 25.6 (20.0–27.8) | 25.9 (20.1–26.9) | 26.0 (22.1–29.9) | 117.5 / 12.0 / 12.1 |
+| 2 | idle | tight | 2.5 (2.1–2.7) | 21.8 (20.2–39.5) | 71.5 (14.9–74.4) | 2.4 (2.2–2.8) | 3.4 (2.2–16.7) | 27.9 (12.4–62.2) | 15.2 (3.0–28.6) | 5.0 / 61.8 / 4.7 |
+| 2 | idle | compute | 392.3 (256.4–397.1) | 298.8 (279.2–374.7) | 364.3 (285.4–385.1) | 299.8 (289.1–351.8) | 292.7 (272.6–376.6) | 305.6 (275.7–361.3) |  | 347.1 / 304.7 / 286.2 |
+| 2 | idle | burst | 79.3 (78.4–79.4) | 73.5 (73.0–78.2) | 79.2 (78.5–96.3) | 64.1 (48.9–64.6) | 65.9 (52.1–67.5) | 66.6 (53.9–104.6) |  | 80.7 / 73.1 / 54.3 |
+| 2 | idle | wblock | 25.1 (17.4–78.7) | 26.9 (23.4–55.4) | 22.0 (20.3–24.5) | 18.3 (17.8–22.1) | 12.6 (8.8–25.6) | 18.4 (16.7–20.2) |  | 27.5 / 15.7 / 15.4 |
+| 2 | idle | fault | 211.8 (132.4–240.7) | 59.3 (47.4–155.6) | 52.4 (48.4–161.0) | 20.4 (19.8–51.0) | 88.9 (40.9–153.1) | 150.8 (33.8–166.4) |  | 230.4 / 47.2 / 35.4 |
+| 2 | idle | mm | 3.9 (3.6–4.3) | 23.6 (22.1–44.3) | 13.5 (12.5–80.5) | 14.8 (3.7–14.9) | 19.0 (13.4–59.2) | 16.9 (12.2–21.5) |  | 7.1 / 12.4 / 12.9 |
+| 2 | split | tight | 3.3 (3.2–4.3) | 12.9 (10.4–21.6) | 74.4 (72.5–82.0) | 2.3 (2.1–2.8) | 3.0 (1.9–65.5) | 70.8 (27.9–85.7) |  | 5.4 / 59.9 / 4.5 |
+| 2 | split | burst | 40.7 (38.9–62.1) | 66.6 (66.0–77.1) | 111.0 (104.5–149.7) | 41.5 (37.0–73.5) | 57.4 (41.5–109.2) | 122.7 (109.8–162.3) |  | 44.3 / 96.5 / 43.9 |
+| 2 | split | mm | 4.0 (2.4–7.0) | 14.6 (5.2–17.5) | 85.6 (53.0–116.2) | 4.0 (4.0–6.7) | 15.3 (7.3–18.9) | 21.7 (5.5–34.1) |  | 6.4 / 43.9 / 6.3 |
+| 2 | burn | tight | 180.7 (148.5–468.5) | 60.9 (31.2–67.1) | 25.1 (20.6–40.5) | 27.9 (25.3–38.2) | 32.7 (31.1–42.7) | 38.4 (28.0–38.7) | 55.7 (34.9–74.0) | 93.0 / 12.5 / 13.5 |
+| 2 | pack | tight | 31.6 (24.4–120.0) | 38.8 (34.5–40.9) | 24.7 (20.2–26.3) | 23.8 (22.6–28.8) | 24.4 (20.0–30.6) | 24.3 (18.4–26.2) | 38.5 (29.8–38.6) | 16.0 / 11.7 / 11.9 |
+| 4 | idle | tight | 5.2 (1.7–25.1) | 20.1 (15.8–20.4) | 18.8 (11.5–63.1) | 2.4 (1.7–11.9) | 10.4 (1.7–47.0) | 18.4 (13.8–63.7) | 14.8 (3.9–15.1) | 6.8 / 15.0 / 4.8 |
+| 4 | idle | compute | 382.6 (244.9–449.3) | 343.0 (295.7–347.8) | 326.2 (295.9–485.1) | 315.1 (300.9–354.3) | 337.0 (309.0–389.0) | 317.9 (285.5–451.9) |  | 363.1 / 296.0 / 292.0 |
+| 4 | idle | burst | 98.2 (47.4–156.7) | 76.9 (70.1–77.5) | 74.0 (68.2–98.1) | 59.5 (43.8–71.8) | 77.4 (67.1–80.2) | 95.2 (63.4–112.9) |  | 97.7 / 62.7 / 57.9 |
+| 4 | idle | wblock | 23.6 (22.3–48.4) | 26.8 (21.5–36.8) | 27.5 (15.2–64.0) | 15.3 (3.1–41.7) | 14.5 (13.3–23.7) | 21.0 (13.2–71.0) |  | 25.5 / 17.7 / 12.5 |
+| 4 | idle | fault | 10.9 (8.3–230.6) | 148.4 (88.0–169.7) | 59.7 (44.9–83.4) | 15.9 (9.9–57.5) | 109.2 (47.7–154.9) | 120.4 (39.1–180.9) |  | 28.5 / 50.0 / 29.8 |
+| 4 | idle | mm | 3.2 (2.2–45.9) | 27.1 (23.9–27.1) | 20.3 (16.1–70.3) | 3.0 (2.4–12.8) | 14.2 (12.7–15.3) | 36.4 (14.8–52.5) |  | 6.2 / 18.2 / 6.0 |
+| 4 | split | tight | 3.9 (1.7–5.4) | 10.1 (7.0–10.3) | 80.0 (56.6–81.4) | 2.5 (2.1–4.7) | 4.3 (2.8–6.3) | 31.0 (16.0–38.1) |  | 5.4 / 46.6 / 5.0 |
+| 4 | split | burst | 41.6 (33.6–57.9) | 64.1 (55.3–66.6) | 120.0 (92.1–138.0) | 63.2 (43.4–69.8) | 58.1 (42.3–74.8) | 114.3 (94.8–116.7) |  | 43.9 / 91.4 / 50.3 |
+| 4 | split | mm | 2.4 (2.0–4.0) | 10.9 (7.1–12.3) | 82.3 (62.5–90.5) | 2.5 (2.2–7.6) | 2.5 (2.3–38.4) | 69.3 (66.1–112.9) |  | 4.9 / 56.8 / 4.9 |
+| 4 | burn | tight | 45.4 (9.4–79.2) | 21.2 (15.8–41.2) | 28.0 (17.5–29.8) | 23.7 (4.2–26.2) | 23.3 (5.8–23.7) | 7.8 (6.1–27.1) | 50.3 (28.9–60.1) | 28.9 / 12.2 / 11.9 |
+| 4 | pack | tight | 14.6 (14.3–212.5) | 30.3 (22.3–45.6) | 21.5 (18.4–36.9) | 21.3 (15.4–33.2) | 19.0 (14.1–42.9) | 18.7 (17.4–28.1) | 30.9 (27.7–49.6) | 7.4 / 10.8 / 10.7 |
+| 32 | idle | tight | 1.8 (1.6–3.1) | 17.0 (11.4–20.4) | 64.1 (12.5–66.4) | 1.7 (1.6–4.1) | 2.0 (1.7–11.5) | 62.0 (12.0–72.1) | 3.3 (2.5–15.3) | 3.7 / 55.3 / 3.4 |
+| 32 | idle | compute | 251.8 (241.0–393.9) | 281.5 (275.2–341.6) | 283.0 (278.8–385.8) | 280.6 (279.0–388.8) | 298.9 (279.8–408.2) | 296.8 (280.4–646.8) |  | 315.2 / 270.8 / 269.2 |
+| 32 | idle | burst | 34.2 (34.0–191.1) | 75.5 (69.7–80.4) | 96.3 (69.3–106.6) | 34.8 (33.9–83.8) | 42.1 (34.3–76.0) | 92.8 (92.0–97.5) |  | 37.0 / 87.5 / 37.7 |
+| 32 | idle | wblock | 2.8 (2.4–118.0) | 27.8 (19.1–29.5) | 62.3 (17.6–67.0) | 2.6 (2.5–29.1) | 3.4 (3.3–17.8) | 58.4 (19.6–63.0) |  | 6.2 / 54.6 / 5.7 |
+| 32 | idle | fault | 5.7 (5.6–231.7) | 106.9 (57.5–133.1) | 54.6 (29.3–134.3) | 22.1 (5.8–36.7) | 51.1 (33.7–146.1) | 143.7 (38.0–146.1) |  | 17.3 / 40.5 / 33.8 |
+| 32 | idle | mm | 2.2 (2.0–31.6) | 23.6 (22.0–24.7) | 16.4 (13.5–63.1) | 4.7 (2.1–7.2) | 13.4 (6.8–15.0) | 14.7 (13.7–36.8) |  | 4.4 / 15.0 / 7.1 |
+| 32 | split | tight | 3.0 (2.1–6.6) | 6.9 (6.2–12.5) | 50.9 (50.8–73.8) | 2.8 (1.7–3.9) | 3.9 (1.9–8.8) | 11.4 (6.8–72.6) |  | 5.0 / 45.6 / 5.0 |
+| 32 | split | burst | 41.9 (34.9–57.6) | 63.0 (61.5–70.6) | 102.6 (97.9–111.0) | 44.6 (36.1–59.7) | 67.3 (42.6–80.5) | 120.8 (101.4–123.8) |  | 44.2 / 92.6 / 43.1 |
+| 32 | split | mm | 2.7 (2.6–5.9) | 15.5 (6.4–16.8) | 69.2 (27.3–117.5) | 4.6 (2.1–5.3) | 4.4 (2.3–9.4) | 12.1 (6.9–68.4) |  | 5.3 / 60.0 / 6.4 |
+| 32 | burn | tight | 312.0 (44.6–598.5) | 25.2 (19.6–43.3) | 14.5 (8.8–23.1) | 22.1 (14.7–166.9) | 29.9 (11.7–82.1) | 39.0 (11.0–123.0) | 32.5 (18.2–34.5) | 45.5 / 10.6 / 10.0 |
+| 32 | pack | tight | 170.2 (27.7–278.7) | 86.8 (49.0–91.8) | 35.5 (26.1–101.7) | 32.1 (27.1–72.3) | 35.3 (32.5–65.0) | 34.4 (30.5–51.2) | 82.1 (52.3–92.9) | 30.8 / 11.1 / 11.7 |
+
+`split` p50, µs, median of 3 (the idle-host fast path), `spin 50us` against `adapt 50us`, at k = 2 / 4 / 32:
+
+| Path | Workload | `spin 50us` | `adapt 50us` |
+|---|---|---|---|
+| patched | tight | 0.3 / 0.3 / 0.4 | 0.4 / 0.3 / 0.4 |
+| patched | mm | 2.3 / 2.9 / 3.2 | 2.8 / 2.4 / 3.1 |
+| `SIGSYS` | tight | 2.3 / 2.1 / 2.1 | 1.9 / 2.1 / 2.1 |
+| `SIGSYS` | mm | 2.8 / 2.3 / 2.4 | 2.7 / 2.2 / 2.8 |
+
+Pure futex in the same cells: medians 28–78 µs.
+
+## End-to-end through `rvisor-warden` (`rvisor-bench runtime`, `getpid` loop of the devex probe; `52b94aa`, before the patching merge; one run per cell, back-to-back)
+
+The two warden binaries are `52b94aa` (new default) and the same tree with `crates/rvisor-kernel-platform/src/systrap/` taken from `c468eec` (old fixed 50 µs). They cannot share a binary, because the old default has no switch. Each `rvisor-bench` invocation ran its own `runsc` column.
+
+| CPUs (`taskset -c`) | old warden `getpid` | its `runsc` | new warden `getpid` | its `runsc` | page fault old / new / `runsc` (new run) |
+|---|---|---|---|---|---|
+| 0 | 121,227 ns | 15,431 ns | **14,577 ns** | 17,903 ns | 5.44 / 4.14 / 5.68 µs |
+| 0-1 | 50,497 ns | 17,733 ns | **14,355 ns** | 19,620 ns | 5.35 / 3.81 / 3.26 µs |
+| 0-31 (host load ≈ 100–137) | 16,843 ns | 17,729 ns | **10,714 ns** | 16,889 ns | 4.36 / 4.32 / 3.52 µs |
+
+An 8 s `nanosleep` guest under the new warden (`/usr/bin/time rvisor-warden --run`): 8.01 s wall, 0.00 s user, 0.01 s sys.
+
+## Decisions Driven by These Measurements
+
+1. **Adopt `adapt 50us` as the x86-64 default (`SeccompTrapConfig::default()`), on both syscall paths.**
+   - With one CPU it behaves like pure futex. `tight` costs 6.5 against 110.5 µs (patched) and 12.1 against 114.7 µs (`SIGSYS`), `fault` costs 35 against 248–266 µs, and `mm` 11.5–12.8 against 115–116 µs.
+   - It is ahead of `runsc` in every `idle` / `burn` / `pack` `tight` cell on both paths but one: patched k = 2 `idle`, 5.2 (0.5–7.5) against 3.8 (3.2–5.8), ranges overlapping. The closest of the others is `SIGSYS` k = 1 `pack`, 25.0 against 26.0, within the spread.
+   - Where each side has a CPU (`split`), it keeps the fixed spin's fast path: p50 within 0.5 µs of `spin 50us`, with CPU per event the same.
+   - End to end through the warden it beats `runsc` at 1, 2 and all 32 CPUs. The old default was 7.9× and 2.8× slower than `runsc` at 1 and 2 CPUs.
+2. **Reject pure futex.** It ties `adapt 50us` whenever CPUs are scarce, but gives up the fast path. A cross-CPU wake-up per hand-off makes it more than 100× slower than spinning in `split` (patched `tight` p50 47–78 µs against 0.3–0.4 µs).
+3. **Reject a fixed spin, whether 50 µs or shorter.** A fixed spin that times out costs about twice its window per syscall on one CPU. With patching, `spin 50us` does better than `adapt 50us` in the k = 2 `burn` / `pack` cells (9.1 / 7.9 against 35.4 / 18.9 µs). It is far worse wherever its peer cannot run: k = 1, and 911 µs in k = 32 `burn`. On the 2-µs `SIGSYS` round trip, the same k = 2 cells are 180.7 / 31.6 µs for `spin 50us` against 27.9 / 23.8 µs for `adapt 50us`.
+4. **Keep the 50 µs window rather than 20 or 10 µs.** On scarce CPUs the adaptive windows are within each other's spread. `adapt 10us` loses the fast path in `split` and `idle` (patched k = 2 `split mm` 73.0 µs, `SIGSYS` k = 2 `split tight` 70.8 µs).
+5. **Not settled:**
+   - Patched k = 2 `idle tight` (two SMT siblings on a busy host): `adapt 50us` found the fast path in one run of three (0.5 µs) and stayed near 5–7.5 µs in the others, against `runsc` 3.8 µs.
+   - A variant that lowers `n` by one after a success, instead of resetting it, was compared back-to-back with an uncommitted switch (2 runs each, before the patching merge). Every cell's ranges overlap, so the simpler reset stays.
+   - arm64 still uses the fixed spin, because `systrap/arm64.rs` ignores `adaptive`.
+
+<details><summary>Raw output, patched run 1 of 3 (<code>d3721ea</code>)</summary>
+
+```text
+allowed CPUs: 32 | loadavg 49.12 59.86 89.89 | window 400 ms after 50 ms warm-up | burn = 2 busy threads per CPU | pack = 2 sandboxes per CPU
+runsc: runsc version release-20261123.2; spec: 1.2.1
+rvisor syscall path: patched after 16 traps when the host has FSGSBASE
+--- 1 CPU(s); SMT siblings of the first: cpu0:[0-1] ---
+cpus=1  idle  tight   | spin 50us    | p50=   109.89 us | p99=   130.99 us | mean=   107.08 us | cpu/trap=  107.10 us (warden   53.55 + stub   53.55) | traps/s=     9332 | patched 100%
+cpus=1  idle  tight   | spin 10us    | p50=    26.67 us | p99=    43.46 us | mean=    25.66 us | cpu/trap=   25.69 us (warden   12.86 + stub   12.83) | traps/s=    38902 | patched 100%
+cpus=1  idle  tight   | spin 5us     | p50=    16.77 us | p99=    31.99 us | mean=    16.43 us | cpu/trap=   16.48 us (warden    8.28 + stub    8.20) | traps/s=    60685 | patched 100%
+cpus=1  idle  tight   | spin 2us     | p50=     9.73 us | p99=    21.02 us | mean=     9.58 us | cpu/trap=    9.60 us (warden    4.82 + stub    4.78) | traps/s=   103992 | patched 100%
+cpus=1  idle  tight   | futex        | p50=     4.53 us | p99=    11.21 us | mean=     5.12 us | cpu/trap=    5.14 us (warden    2.59 + stub    2.55) | traps/s=   193705 | patched 100%
+cpus=1  idle  tight   | adapt 50us   | p50=     5.29 us | p99=    12.24 us | mean=     5.65 us | cpu/trap=    5.69 us (warden    2.87 + stub    2.83) | traps/s=   175605 | patched 100%
+cpus=1  idle  tight   | adapt 20us   | p50=     5.74 us | p99=    15.71 us | mean=     6.13 us | cpu/trap=    6.16 us (warden    3.12 + stub    3.04) | traps/s=   161905 | patched 100%
+cpus=1  idle  tight   | adapt 10us   | p50=     6.05 us | p99=    15.23 us | mean=     6.66 us | cpu/trap=    6.66 us (warden    3.38 + stub    3.28) | traps/s=   149125 | patched 100%
+cpus=1  idle  tight   | adapt 5us    | p50=     5.60 us | p99=    13.84 us | mean=     5.91 us | cpu/trap=    5.95 us (warden    3.01 + stub    2.94) | traps/s=   168048 | patched 100%
+cpus=1  idle  tight   | runsc        | p50=        - us | p99=        - us | mean=    10.66 us | cpu/trap=    4.71 us (children rusage minus a noop run)
+cpus=1  idle  compute | spin 50us    | p50=   270.85 us | p99=   417.02 us | mean=   281.76 us | cpu/trap=  281.50 us (warden   57.87 + stub  223.63) | traps/s=     3550 | patched  99%
+cpus=1  idle  compute | spin 10us    | p50=   231.35 us | p99=   301.51 us | mean=   235.08 us | cpu/trap=  235.05 us (warden   17.42 + stub  217.63) | traps/s=     4252 | patched  99%
+cpus=1  idle  compute | spin 5us     | p50=   219.91 us | p99=   323.97 us | mean=   225.48 us | cpu/trap=  225.09 us (warden   10.84 + stub  214.25) | traps/s=     4435 | patched  99%
+cpus=1  idle  compute | spin 2us     | p50=   207.52 us | p99=   261.37 us | mean=   214.12 us | cpu/trap=  214.15 us (warden    7.15 + stub  206.99) | traps/s=     4670 | patched  99%
+cpus=1  idle  compute | futex        | p50=   215.81 us | p99=   282.05 us | mean=   218.71 us | cpu/trap=  218.50 us (warden    6.12 + stub  212.38) | traps/s=     4572 | patched  99%
+cpus=1  idle  compute | adapt 50us   | p50=   205.29 us | p99=   278.62 us | mean=   214.63 us | cpu/trap=  213.95 us (warden    5.82 + stub  208.13) | traps/s=     4660 | patched  99%
+cpus=1  idle  compute | adapt 20us   | p50=   205.75 us | p99=   285.40 us | mean=   216.80 us | cpu/trap=  216.52 us (warden    5.93 + stub  210.59) | traps/s=     4612 | patched  99%
+cpus=1  idle  compute | adapt 10us   | p50=   204.85 us | p99=   272.71 us | mean=   212.34 us | cpu/trap=  211.73 us (warden    5.27 + stub  206.45) | traps/s=     4710 | patched  99%
+cpus=1  idle  compute | adapt 5us    | p50=   205.03 us | p99=   290.44 us | mean=   214.49 us | cpu/trap=  213.52 us (warden    5.53 + stub  207.98) | traps/s=     4662 | patched  99%
+cpus=1  idle  burst   | spin 50us    | p50=   106.61 us | p99=  2082.46 us | mean=   124.89 us | cpu/trap=  124.86 us (warden   53.23 + stub   71.63) | traps/s=     8005 | patched 100%
+cpus=1  idle  burst   | spin 10us    | p50=    15.93 us | p99=  2027.64 us | mean=    52.49 us | cpu/trap=   52.34 us (warden   13.80 + stub   38.54) | traps/s=    19040 | patched 100%
+cpus=1  idle  burst   | spin 5us     | p50=    11.00 us | p99=  2029.84 us | mean=    44.70 us | cpu/trap=   44.74 us (warden    8.74 + stub   36.00) | traps/s=    22360 | patched 100%
+cpus=1  idle  burst   | spin 2us     | p50=     7.95 us | p99=  2034.27 us | mean=    43.17 us | cpu/trap=   43.09 us (warden    5.90 + stub   37.19) | traps/s=    23200 | patched 100%
+cpus=1  idle  burst   | futex        | p50=     5.65 us | p99=  2027.80 us | mean=    37.94 us | cpu/trap=   37.83 us (warden    3.45 + stub   34.38) | traps/s=    26400 | patched 100%
+cpus=1  idle  burst   | adapt 50us   | p50=     5.67 us | p99=  2058.68 us | mean=    39.70 us | cpu/trap=   39.70 us (warden    3.84 + stub   35.86) | traps/s=    25280 | patched 100%
+cpus=1  idle  burst   | adapt 20us   | p50=     6.84 us | p99=  2248.24 us | mean=    45.39 us | cpu/trap=   45.36 us (warden    4.54 + stub   40.82) | traps/s=    22080 | patched 100%
+cpus=1  idle  burst   | adapt 10us   | p50=     5.70 us | p99=  2044.55 us | mean=    39.46 us | cpu/trap=   39.46 us (warden    3.74 + stub   35.73) | traps/s=    25318 | patched 100%
+cpus=1  idle  burst   | adapt 5us    | p50=     6.38 us | p99=  2157.64 us | mean=    42.72 us | cpu/trap=   42.50 us (warden    4.11 + stub   38.39) | traps/s=    23388 | patched 100%
+cpus=1  idle  wblock  | spin 50us    | p50=   107.71 us | p99=   155.50 us | mean=   107.20 us | cpu/trap=  105.79 us (warden   52.80 + stub   52.99) | traps/s=     7118 | patched 100%
+cpus=1  idle  wblock  | spin 10us    | p50=    26.76 us | p99=    53.99 us | mean=    26.27 us | cpu/trap=   25.65 us (warden   12.70 + stub   12.94) | traps/s=    16795 | patched 100%
+cpus=1  idle  wblock  | spin 5us     | p50=    16.37 us | p99=    41.09 us | mean=    15.53 us | cpu/trap=   15.61 us (warden    7.92 + stub    7.69) | traps/s=    20638 | patched 100%
+cpus=1  idle  wblock  | spin 2us     | p50=     9.74 us | p99=    37.34 us | mean=    10.13 us | cpu/trap=   10.01 us (warden    5.13 + stub    4.88) | traps/s=    23245 | patched 100%
+cpus=1  idle  wblock  | futex        | p50=     4.58 us | p99=    23.15 us | mean=     5.67 us | cpu/trap=    5.63 us (warden    2.99 + stub    2.64) | traps/s=    25825 | patched 100%
+cpus=1  idle  wblock  | adapt 50us   | p50=     4.79 us | p99=    23.53 us | mean=     6.48 us | cpu/trap=    6.02 us (warden    3.20 + stub    2.82) | traps/s=    25092 | patched 100%
+cpus=1  idle  wblock  | adapt 20us   | p50=     4.38 us | p99=    22.83 us | mean=     5.55 us | cpu/trap=    5.60 us (warden    2.97 + stub    2.63) | traps/s=    25922 | patched 100%
+cpus=1  idle  wblock  | adapt 10us   | p50=     5.62 us | p99=    47.64 us | mean=     7.46 us | cpu/trap=    7.04 us (warden    3.75 + stub    3.29) | traps/s=    24652 | patched 100%
+cpus=1  idle  wblock  | adapt 5us    | p50=     5.44 us | p99=    39.58 us | mean=     7.27 us | cpu/trap=    6.58 us (warden    3.49 + stub    3.09) | traps/s=    24000 | patched 100%
+cpus=1  idle  fault   | spin 50us    | p50=   247.55 us | p99=   322.28 us | mean=   248.07 us | cpu/trap=  247.40 us (warden  117.44 + stub  129.96) | traps/s=     4030 | patched  41%
+cpus=1  idle  fault   | spin 10us    | p50=    64.65 us | p99=   119.43 us | mean=    69.83 us | cpu/trap=   69.57 us (warden   30.98 + stub   38.59) | traps/s=    14310 | patched  84%
+cpus=1  idle  fault   | spin 5us     | p50=    52.63 us | p99=    95.55 us | mean=    54.96 us | cpu/trap=   55.02 us (warden   21.83 + stub   33.19) | traps/s=    18162 | patched  87%
+cpus=1  idle  fault   | spin 2us     | p50=    45.23 us | p99=    83.28 us | mean=    46.16 us | cpu/trap=   46.20 us (warden   18.33 + stub   27.87) | traps/s=    21618 | patched  89%
+cpus=1  idle  fault   | futex        | p50=    34.44 us | p99=    73.11 us | mean=    35.21 us | cpu/trap=   35.13 us (warden   13.58 + stub   21.55) | traps/s=    28332 | patched  92%
+cpus=1  idle  fault   | adapt 50us   | p50=    33.50 us | p99=    72.32 us | mean=    34.99 us | cpu/trap=   35.04 us (warden   13.58 + stub   21.47) | traps/s=    28508 | patched  92%
+cpus=1  idle  fault   | adapt 20us   | p50=    24.12 us | p99=    61.40 us | mean=    27.51 us | cpu/trap=   27.57 us (warden   10.81 + stub   16.77) | traps/s=    36275 | patched  93%
+cpus=1  idle  fault   | adapt 10us   | p50=    23.02 us | p99=    57.74 us | mean=    24.06 us | cpu/trap=   24.10 us (warden    9.49 + stub   14.61) | traps/s=    41492 | patched  94%
+cpus=1  idle  fault   | adapt 5us    | p50=    23.70 us | p99=    61.93 us | mean=    26.43 us | cpu/trap=   26.48 us (warden   10.46 + stub   16.02) | traps/s=    37770 | patched  94%
+cpus=1  idle  mm      | spin 50us    | p50=   125.48 us | p99=   157.38 us | mean=   118.30 us | cpu/trap=  117.80 us (warden   58.76 + stub   59.04) | traps/s=     8445 | patched   0%
+cpus=1  idle  mm      | spin 10us    | p50=    32.21 us | p99=    58.42 us | mean=    32.73 us | cpu/trap=   32.79 us (warden   16.08 + stub   16.71) | traps/s=    30485 | patched   0%
+cpus=1  idle  mm      | spin 5us     | p50=    22.27 us | p99=    55.69 us | mean=    23.26 us | cpu/trap=   23.27 us (warden   11.19 + stub   12.08) | traps/s=    42855 | patched   0%
+cpus=1  idle  mm      | spin 2us     | p50=    12.17 us | p99=    29.04 us | mean=    13.04 us | cpu/trap=   13.07 us (warden    6.20 + stub    6.87) | traps/s=    76448 | patched   0%
+cpus=1  idle  mm      | futex        | p50=     8.64 us | p99=    25.60 us | mean=     9.35 us | cpu/trap=    9.32 us (warden    4.07 + stub    5.25) | traps/s=   106538 | patched   0%
+cpus=1  idle  mm      | adapt 50us   | p50=     7.97 us | p99=    23.80 us | mean=     8.61 us | cpu/trap=    8.62 us (warden    3.78 + stub    4.84) | traps/s=   115660 | patched   0%
+cpus=1  idle  mm      | adapt 20us   | p50=     9.63 us | p99=    34.02 us | mean=    11.73 us | cpu/trap=   11.67 us (warden    5.06 + stub    6.61) | traps/s=    84842 | patched   0%
+cpus=1  idle  mm      | adapt 10us   | p50=     8.42 us | p99=    29.48 us | mean=     9.66 us | cpu/trap=    9.67 us (warden    4.19 + stub    5.47) | traps/s=   103068 | patched   0%
+cpus=1  idle  mm      | adapt 5us    | p50=     8.74 us | p99=    23.61 us | mean=     9.93 us | cpu/trap=    9.95 us (warden    4.35 + stub    5.60) | traps/s=   100308 | patched   0%
+cpus=1  burn  tight   | spin 50us    | p50=   111.51 us | p99=  5253.72 us | mean=   290.48 us | cpu/trap=  113.86 us (warden   57.28 + stub   56.58) | traps/s=     3442 | patched  99%
+cpus=1  burn  tight   | spin 10us    | p50=    31.53 us | p99=  2853.70 us | mean=    89.06 us | cpu/trap=   33.12 us (warden   17.48 + stub   15.64) | traps/s=    11270 | patched 100%
+cpus=1  burn  tight   | spin 5us     | p50=    21.23 us | p99=  1558.87 us | mean=    74.61 us | cpu/trap=   22.51 us (warden   11.98 + stub   10.53) | traps/s=    13658 | patched 100%
+cpus=1  burn  tight   | spin 2us     | p50=    14.78 us | p99=    43.86 us | mean=    42.39 us | cpu/trap=   15.23 us (warden    8.41 + stub    6.82) | traps/s=    23788 | patched 100%
+cpus=1  burn  tight   | futex        | p50=    11.10 us | p99=    47.71 us | mean=    34.25 us | cpu/trap=   12.19 us (warden    6.49 + stub    5.70) | traps/s=    29432 | patched 100%
+cpus=1  burn  tight   | adapt 50us   | p50=    11.48 us | p99=   141.24 us | mean=    39.80 us | cpu/trap=   12.64 us (warden    6.72 + stub    5.93) | traps/s=    25090 | patched 100%
+cpus=1  burn  tight   | adapt 20us   | p50=    10.81 us | p99=    39.31 us | mean=    34.42 us | cpu/trap=   11.64 us (warden    6.18 + stub    5.46) | traps/s=    29005 | patched 100%
+cpus=1  burn  tight   | adapt 10us   | p50=    11.24 us | p99=    36.75 us | mean=    33.93 us | cpu/trap=   12.02 us (warden    6.39 + stub    5.63) | traps/s=    29430 | patched 100%
+cpus=1  burn  tight   | adapt 5us    | p50=    11.19 us | p99=    36.05 us | mean=    33.67 us | cpu/trap=   11.97 us (warden    6.32 + stub    5.65) | traps/s=    29678 | patched 100%
+cpus=1  burn  tight   | runsc        | p50=        - us | p99=        - us | mean=    91.63 us | cpu/trap=   19.82 us (children rusage minus a noop run)
+cpus=1  pack  tight   | spin 50us    | p50=   227.50 us | p99=   466.34 us | mean=   235.64 us | cpu/trap=  116.13 us (warden   58.80 + stub   57.33) | traps/s=     8488 | patched  99%
+cpus=1  pack  tight   | spin 10us    | p50=    61.30 us | p99=   123.02 us | mean=    63.77 us | cpu/trap=   31.92 us (warden   16.14 + stub   15.78) | traps/s=    31338 | patched 100%
+cpus=1  pack  tight   | spin 5us     | p50=    40.53 us | p99=    95.57 us | mean=    43.32 us | cpu/trap=   21.23 us (warden   10.84 + stub   10.39) | traps/s=    46115 | patched 100%
+cpus=1  pack  tight   | spin 2us     | p50=    28.22 us | p99=    70.80 us | mean=    29.73 us | cpu/trap=   14.84 us (warden    7.71 + stub    7.13) | traps/s=    67140 | patched 100%
+cpus=1  pack  tight   | futex        | p50=    16.12 us | p99=    47.64 us | mean=    17.53 us | cpu/trap=    8.78 us (warden    4.63 + stub    4.15) | traps/s=   113808 | patched 100%
+cpus=1  pack  tight   | adapt 50us   | p50=    15.67 us | p99=    46.99 us | mean=    17.06 us | cpu/trap=    8.55 us (warden    4.50 + stub    4.05) | traps/s=   116948 | patched 100%
+cpus=1  pack  tight   | adapt 20us   | p50=    16.29 us | p99=    50.48 us | mean=    17.94 us | cpu/trap=    8.99 us (warden    4.79 + stub    4.20) | traps/s=   111238 | patched 100%
+cpus=1  pack  tight   | adapt 10us   | p50=    16.49 us | p99=    55.47 us | mean=    18.53 us | cpu/trap=    9.19 us (warden    4.87 + stub    4.32) | traps/s=   107668 | patched 100%
+cpus=1  pack  tight   | adapt 5us    | p50=    15.61 us | p99=    52.78 us | mean=    16.98 us | cpu/trap=    8.45 us (warden    4.49 + stub    3.96) | traps/s=   117488 | patched 100%
+cpus=1  pack  tight   | runsc        | p50=        - us | p99=        - us | mean=    29.15 us | cpu/trap=   10.11 us (children rusage minus a noop run)
+cpus=1  done | loadavg 40.19 56.45 87.64
+--- 2 CPU(s); SMT siblings of the first: cpu0:[0-1] cpu1:[0-1] ---
+cpus=2  idle  tight   | spin 50us    | p50=     0.35 us | p99=     1.37 us | mean=     0.56 us | cpu/trap=    1.15 us (warden    0.57 + stub    0.57) | traps/s=  1680095 | patched 100%
+cpus=2  idle  tight   | spin 10us    | p50=     0.30 us | p99=     1.24 us | mean=     0.48 us | cpu/trap=    0.95 us (warden    0.48 + stub    0.47) | traps/s=  1951438 | patched 100%
+cpus=2  idle  tight   | spin 5us     | p50=     0.32 us | p99=    78.57 us | mean=     2.91 us | cpu/trap=    3.24 us (warden    1.65 + stub    1.59) | traps/s=   339748 | patched 100%
+cpus=2  idle  tight   | spin 2us     | p50=     0.69 us | p99=    86.70 us | mean=    13.27 us | cpu/trap=   12.29 us (warden    6.36 + stub    5.93) | traps/s=    75090 | patched 100%
+cpus=2  idle  tight   | futex        | p50=    70.95 us | p99=   101.91 us | mean=    67.98 us | cpu/trap=   55.94 us (warden   28.95 + stub   26.99) | traps/s=    14682 | patched 100%
+cpus=2  idle  tight   | adapt 50us   | p50=     0.33 us | p99=     1.30 us | mean=     0.51 us | cpu/trap=    1.08 us (warden    0.54 + stub    0.54) | traps/s=  1848125 | patched 100%
+cpus=2  idle  tight   | adapt 20us   | p50=     0.30 us | p99=     1.17 us | mean=     0.40 us | cpu/trap=    0.84 us (warden    0.42 + stub    0.42) | traps/s=  2351490 | patched 100%
+cpus=2  idle  tight   | adapt 10us   | p50=    67.06 us | p99=   118.50 us | mean=    51.22 us | cpu/trap=   42.12 us (warden   22.04 + stub   20.07) | traps/s=    19485 | patched 100%
+cpus=2  idle  tight   | adapt 5us    | p50=    68.81 us | p99=   107.13 us | mean=    55.11 us | cpu/trap=   45.44 us (warden   23.74 + stub   21.70) | traps/s=    18108 | patched 100%
+cpus=2  idle  tight   | runsc        | p50=        - us | p99=        - us | mean=     3.20 us | cpu/trap=    5.87 us (children rusage minus a noop run)
+cpus=2  idle  compute | spin 50us    | p50=   255.42 us | p99=   401.05 us | mean=   271.77 us | cpu/trap=  323.30 us (warden   64.95 + stub  258.35) | traps/s=     3678 | patched  99%
+cpus=2  idle  compute | spin 10us    | p50=   269.78 us | p99=   391.50 us | mean=   273.13 us | cpu/trap=  274.60 us (warden   27.04 + stub  247.56) | traps/s=     3660 | patched  99%
+cpus=2  idle  compute | spin 5us     | p50=   244.70 us | p99=   399.72 us | mean=   252.78 us | cpu/trap=  251.56 us (warden   13.20 + stub  238.36) | traps/s=     3955 | patched  99%
+cpus=2  idle  compute | spin 2us     | p50=   263.76 us | p99=   412.19 us | mean=   272.05 us | cpu/trap=  267.36 us (warden   11.31 + stub  256.05) | traps/s=     3675 | patched  99%
+cpus=2  idle  compute | futex        | p50=   258.04 us | p99=  1040.83 us | mean=   302.04 us | cpu/trap=  264.25 us (warden    9.34 + stub  254.91) | traps/s=     3310 | patched  99%
+cpus=2  idle  compute | adapt 50us   | p50=   278.27 us | p99=   768.10 us | mean=   318.15 us | cpu/trap=  290.95 us (warden   13.57 + stub  277.37) | traps/s=     3142 | patched  99%
+cpus=2  idle  compute | adapt 20us   | p50=   301.50 us | p99=   613.55 us | mean=   326.52 us | cpu/trap=  312.58 us (warden   18.22 + stub  294.36) | traps/s=     3062 | patched  99%
+cpus=2  idle  compute | adapt 10us   | p50=   273.82 us | p99=   507.83 us | mean=   287.39 us | cpu/trap=  278.60 us (warden   19.03 + stub  259.57) | traps/s=     3480 | patched  99%
+cpus=2  idle  compute | adapt 5us    | p50=   277.86 us | p99=   468.47 us | mean=   288.29 us | cpu/trap=  273.26 us (warden   31.88 + stub  241.38) | traps/s=     3468 | patched  99%
+cpus=2  idle  burst   | spin 50us    | p50=     0.42 us | p99=  2078.10 us | mean=    36.34 us | cpu/trap=   37.92 us (warden    2.02 + stub   35.90) | traps/s=    27520 | patched 100%
+cpus=2  idle  burst   | spin 10us    | p50=     0.75 us | p99=  2341.08 us | mean=    49.49 us | cpu/trap=   48.70 us (warden    6.40 + stub   42.30) | traps/s=    20325 | patched 100%
+cpus=2  idle  burst   | spin 5us     | p50=    12.29 us | p99=  2683.51 us | mean=    62.08 us | cpu/trap=   59.89 us (warden    9.45 + stub   50.44) | traps/s=    16160 | patched 100%
+cpus=2  idle  burst   | spin 2us     | p50=    10.90 us | p99=  2508.25 us | mean=    70.57 us | cpu/trap=   66.33 us (warden   14.52 + stub   51.82) | traps/s=    14240 | patched 100%
+cpus=2  idle  burst   | futex        | p50=     7.81 us | p99=  2540.33 us | mean=    57.76 us | cpu/trap=   54.59 us (warden    7.77 + stub   46.82) | traps/s=    17295 | patched 100%
+cpus=2  idle  burst   | adapt 50us   | p50=     1.19 us | p99=  2414.62 us | mean=    48.71 us | cpu/trap=   48.29 us (warden    5.29 + stub   43.01) | traps/s=    20548 | patched 100%
+cpus=2  idle  burst   | adapt 20us   | p50=     5.19 us | p99=  2389.13 us | mean=    55.23 us | cpu/trap=   52.71 us (warden    7.96 + stub   44.75) | traps/s=    18085 | patched 100%
+cpus=2  idle  burst   | adapt 10us   | p50=     7.83 us | p99=  2585.49 us | mean=    56.08 us | cpu/trap=   54.56 us (warden    7.28 + stub   47.28) | traps/s=    17812 | patched 100%
+cpus=2  idle  burst   | adapt 5us    | p50=     6.73 us | p99=  2434.65 us | mean=    61.12 us | cpu/trap=   56.65 us (warden    9.58 + stub   47.07) | traps/s=    16438 | patched 100%
+cpus=2  idle  wblock  | spin 50us    | p50=   107.62 us | p99=   147.70 us | mean=    68.23 us | cpu/trap=   68.76 us (warden   34.35 + stub   34.42) | traps/s=     9920 | patched 100%
+cpus=2  idle  wblock  | spin 10us    | p50=    28.11 us | p99=   144.75 us | mean=    30.03 us | cpu/trap=   22.10 us (warden   11.21 + stub   10.90) | traps/s=    15785 | patched 100%
+cpus=2  idle  wblock  | spin 5us     | p50=    18.01 us | p99=    56.14 us | mean=    23.03 us | cpu/trap=   17.86 us (warden    9.16 + stub    8.69) | traps/s=    17328 | patched 100%
+cpus=2  idle  wblock  | spin 2us     | p50=    14.98 us | p99=    98.22 us | mean=    39.45 us | cpu/trap=   35.55 us (warden   18.39 + stub   17.16) | traps/s=    13890 | patched 100%
+cpus=2  idle  wblock  | futex        | p50=     5.67 us | p99=   100.28 us | mean=    29.98 us | cpu/trap=   25.06 us (warden   12.98 + stub   12.09) | traps/s=    15948 | patched 100%
+cpus=2  idle  wblock  | adapt 50us   | p50=     5.63 us | p99=   110.27 us | mean=    21.06 us | cpu/trap=   17.93 us (warden    9.38 + stub    8.54) | traps/s=    18505 | patched 100%
+cpus=2  idle  wblock  | adapt 20us   | p50=     5.89 us | p99=    88.13 us | mean=    11.16 us | cpu/trap=    9.81 us (warden    5.21 + stub    4.60) | traps/s=    22560 | patched 100%
+cpus=2  idle  wblock  | adapt 10us   | p50=     6.03 us | p99=    84.61 us | mean=    10.91 us | cpu/trap=    9.94 us (warden    5.25 + stub    4.68) | traps/s=    22760 | patched 100%
+cpus=2  idle  wblock  | adapt 5us    | p50=     6.04 us | p99=    94.26 us | mean=    13.50 us | cpu/trap=   11.59 us (warden    6.13 + stub    5.45) | traps/s=    20988 | patched 100%
+cpus=2  idle  fault   | spin 50us    | p50=   122.00 us | p99=   243.09 us | mean=   130.75 us | cpu/trap=  211.44 us (warden   80.14 + stub  131.30) | traps/s=     7642 | patched  69%
+cpus=2  idle  fault   | spin 10us    | p50=   161.68 us | p99=   224.68 us | mean=   154.08 us | cpu/trap=  171.09 us (warden   78.52 + stub   92.58) | traps/s=     6485 | patched  64%
+cpus=2  idle  fault   | spin 5us     | p50=   163.45 us | p99=   226.04 us | mean=   163.67 us | cpu/trap=  159.73 us (warden   74.05 + stub   85.68) | traps/s=     6105 | patched  62%
+cpus=2  idle  fault   | spin 2us     | p50=   162.37 us | p99=   240.62 us | mean=   142.52 us | cpu/trap=  129.12 us (warden   58.84 + stub   70.27) | traps/s=     7010 | patched  66%
+cpus=2  idle  fault   | futex        | p50=   184.40 us | p99=   284.63 us | mean=   183.09 us | cpu/trap=  158.77 us (warden   66.63 + stub   92.14) | traps/s=     5458 | patched  64%
+cpus=2  idle  fault   | adapt 50us   | p50=    13.69 us | p99=   194.58 us | mean=    27.15 us | cpu/trap=   46.54 us (warden   16.96 + stub   29.58) | traps/s=    36790 | patched  93%
+cpus=2  idle  fault   | adapt 20us   | p50=   174.96 us | p99=   249.34 us | mean=   173.41 us | cpu/trap=  151.13 us (warden   68.33 + stub   82.80) | traps/s=     5762 | patched  59%
+cpus=2  idle  fault   | adapt 10us   | p50=    28.06 us | p99=   212.33 us | mean=    41.79 us | cpu/trap=   38.97 us (warden   16.32 + stub   22.65) | traps/s=    23898 | patched  89%
+cpus=2  idle  fault   | adapt 5us    | p50=    27.10 us | p99=   127.34 us | mean=    36.18 us | cpu/trap=   30.95 us (warden   11.87 + stub   19.07) | traps/s=    27602 | patched  91%
+cpus=2  idle  mm      | spin 50us    | p50=    64.05 us | p99=   144.45 us | mean=    62.94 us | cpu/trap=   61.25 us (warden   30.46 + stub   30.79) | traps/s=    15902 | patched   0%
+cpus=2  idle  mm      | spin 10us    | p50=    31.24 us | p99=   179.62 us | mean=    32.79 us | cpu/trap=   27.98 us (warden   13.65 + stub   14.33) | traps/s=    30425 | patched   0%
+cpus=2  idle  mm      | spin 5us     | p50=    20.19 us | p99=    53.07 us | mean=    23.17 us | cpu/trap=   20.60 us (warden   10.02 + stub   10.59) | traps/s=    43060 | patched   0%
+cpus=2  idle  mm      | spin 2us     | p50=    13.61 us | p99=   102.27 us | mean=    20.18 us | cpu/trap=   17.55 us (warden    8.27 + stub    9.27) | traps/s=    49415 | patched   0%
+cpus=2  idle  mm      | futex        | p50=    10.22 us | p99=    38.11 us | mean=    11.74 us | cpu/trap=   11.65 us (warden    5.06 + stub    6.60) | traps/s=    84800 | patched   0%
+cpus=2  idle  mm      | adapt 50us   | p50=    10.20 us | p99=    37.98 us | mean=    11.81 us | cpu/trap=   11.65 us (warden    5.06 + stub    6.59) | traps/s=    84252 | patched   0%
+cpus=2  idle  mm      | adapt 20us   | p50=    10.18 us | p99=   122.35 us | mean=    24.43 us | cpu/trap=   21.70 us (warden    9.89 + stub   11.81) | traps/s=    40810 | patched   0%
+cpus=2  idle  mm      | adapt 10us   | p50=    10.74 us | p99=   115.65 us | mean=    28.71 us | cpu/trap=   25.30 us (warden   11.55 + stub   13.75) | traps/s=    34742 | patched   0%
+cpus=2  idle  mm      | adapt 5us    | p50=    80.14 us | p99=   138.63 us | mean=    62.06 us | cpu/trap=   53.18 us (warden   24.85 + stub   28.33) | traps/s=    16085 | patched   0%
+cpus=2  split tight   | spin 50us    | p50=     0.33 us | p99=     1.46 us | mean=     0.52 us | cpu/trap=    1.08 us (warden    0.54 + stub    0.54) | traps/s=  1834348 | patched 100%
+cpus=2  split tight   | spin 10us    | p50=     0.31 us | p99=     1.25 us | mean=     0.47 us | cpu/trap=    0.93 us (warden    0.47 + stub    0.47) | traps/s=  2009690 | patched 100%
+cpus=2  split tight   | spin 5us     | p50=     0.32 us | p99=    79.55 us | mean=     2.66 us | cpu/trap=    3.02 us (warden    1.55 + stub    1.47) | traps/s=   371278 | patched 100%
+cpus=2  split tight   | spin 2us     | p50=     0.62 us | p99=   101.01 us | mean=    21.99 us | cpu/trap=   18.65 us (warden    9.65 + stub    8.99) | traps/s=    45345 | patched 100%
+cpus=2  split tight   | futex        | p50=    81.14 us | p99=   370.18 us | mean=   102.29 us | cpu/trap=   62.28 us (warden   31.07 + stub   31.21) | traps/s=     9812 | patched 100%
+cpus=2  split tight   | adapt 50us   | p50=     0.37 us | p99=     1.51 us | mean=     0.59 us | cpu/trap=    1.23 us (warden    0.62 + stub    0.62) | traps/s=  1618560 | patched 100%
+cpus=2  split tight   | adapt 20us   | p50=     0.35 us | p99=     1.82 us | mean=     1.69 us | cpu/trap=    1.21 us (warden    0.61 + stub    0.60) | traps/s=   579902 | patched 100%
+cpus=2  split tight   | adapt 10us   | p50=     0.41 us | p99=    93.28 us | mean=     6.40 us | cpu/trap=    4.20 us (warden    2.18 + stub    2.02) | traps/s=   155460 | patched 100%
+cpus=2  split tight   | adapt 5us    | p50=    71.16 us | p99=   166.54 us | mean=    68.03 us | cpu/trap=   54.60 us (warden   28.33 + stub   26.27) | traps/s=    14672 | patched 100%
+cpus=2  split burst   | spin 50us    | p50=     0.61 us | p99=  2311.06 us | mean=    43.99 us | cpu/trap=   40.46 us (warden    1.84 + stub   38.62) | traps/s=    22720 | patched 100%
+cpus=2  split burst   | spin 10us    | p50=     0.36 us | p99=  2483.36 us | mean=    55.38 us | cpu/trap=   42.30 us (warden    2.12 + stub   40.18) | traps/s=    18242 | patched 100%
+cpus=2  split burst   | spin 5us     | p50=     0.35 us | p99=  2564.76 us | mean=    56.40 us | cpu/trap=   45.89 us (warden    3.41 + stub   42.48) | traps/s=    17758 | patched 100%
+cpus=2  split burst   | spin 2us     | p50=    58.98 us | p99=  2482.84 us | mean=    95.83 us | cpu/trap=   80.39 us (warden   22.26 + stub   58.12) | traps/s=    10425 | patched 100%
+cpus=2  split burst   | futex        | p50=    75.79 us | p99=  2189.01 us | mean=   111.19 us | cpu/trap=   95.57 us (warden   31.77 + stub   63.80) | traps/s=     8982 | patched 100%
+cpus=2  split burst   | adapt 50us   | p50=     0.41 us | p99=  2550.22 us | mean=    42.27 us | cpu/trap=   43.25 us (warden    2.33 + stub   40.92) | traps/s=    23680 | patched 100%
+cpus=2  split burst   | adapt 20us   | p50=     0.69 us | p99=  2528.88 us | mean=    56.88 us | cpu/trap=   53.34 us (warden    7.34 + stub   45.99) | traps/s=    17600 | patched 100%
+cpus=2  split burst   | adapt 10us   | p50=    62.50 us | p99=  2663.25 us | mean=   108.91 us | cpu/trap=   86.41 us (warden   24.06 + stub   62.35) | traps/s=     9190 | patched 100%
+cpus=2  split burst   | adapt 5us    | p50=    68.73 us | p99=  2230.27 us | mean=   109.35 us | cpu/trap=   94.85 us (warden   29.90 + stub   64.95) | traps/s=     9135 | patched 100%
+cpus=2  split mm      | spin 50us    | p50=     2.31 us | p99=     6.16 us | mean=     2.48 us | cpu/trap=    4.98 us (warden    2.49 + stub    2.49) | traps/s=   398172 | patched   0%
+cpus=2  split mm      | spin 10us    | p50=     2.20 us | p99=    58.67 us | mean=     3.28 us | cpu/trap=    5.73 us (warden    2.81 + stub    2.92) | traps/s=   302268 | patched   0%
+cpus=2  split mm      | spin 5us     | p50=     3.03 us | p99=   143.58 us | mean=    36.73 us | cpu/trap=   35.90 us (warden   17.07 + stub   18.83) | traps/s=    27170 | patched   0%
+cpus=2  split mm      | spin 2us     | p50=    62.66 us | p99=   130.90 us | mean=    62.59 us | cpu/trap=   57.00 us (warden   26.67 + stub   30.32) | traps/s=    15952 | patched   0%
+cpus=2  split mm      | futex        | p50=    86.44 us | p99=   163.88 us | mean=    88.61 us | cpu/trap=   72.45 us (warden   34.41 + stub   38.04) | traps/s=    11268 | patched   0%
+cpus=2  split mm      | adapt 50us   | p50=     2.75 us | p99=     9.39 us | mean=     4.64 us | cpu/trap=    6.21 us (warden    3.11 + stub    3.10) | traps/s=   213628 | patched   0%
+cpus=2  split mm      | adapt 20us   | p50=     2.98 us | p99=   109.51 us | mean=    16.16 us | cpu/trap=   10.31 us (warden    5.00 + stub    5.31) | traps/s=    61710 | patched   0%
+cpus=2  split mm      | adapt 10us   | p50=     3.18 us | p99=  1458.38 us | mean=    72.97 us | cpu/trap=   23.81 us (warden   11.01 + stub   12.80) | traps/s=    13720 | patched   0%
+cpus=2  split mm      | adapt 5us    | p50=    29.96 us | p99=  2008.48 us | mean=   116.22 us | cpu/trap=   42.22 us (warden   19.51 + stub   22.71) | traps/s=     8600 | patched   0%
+cpus=2  burn  tight   | spin 50us    | p50=     0.39 us | p99=   114.36 us | mean=     9.11 us | cpu/trap=    3.17 us (warden    1.62 + stub    1.55) | traps/s=   109822 | patched 100%
+cpus=2  burn  tight   | spin 10us    | p50=    27.76 us | p99=    67.61 us | mean=    59.44 us | cpu/trap=   26.31 us (warden   12.54 + stub   13.77) | traps/s=    16808 | patched 100%
+cpus=2  burn  tight   | spin 5us     | p50=    18.80 us | p99=    42.89 us | mean=    30.27 us | cpu/trap=   18.71 us (warden    9.56 + stub    9.15) | traps/s=    33100 | patched 100%
+cpus=2  burn  tight   | spin 2us     | p50=    14.62 us | p99=    41.82 us | mean=    40.41 us | cpu/trap=   14.67 us (warden    7.75 + stub    6.92) | traps/s=    24955 | patched 100%
+cpus=2  burn  tight   | futex        | p50=    11.26 us | p99=    35.19 us | mean=    37.86 us | cpu/trap=   11.34 us (warden    5.95 + stub    5.39) | traps/s=    26380 | patched 100%
+cpus=2  burn  tight   | adapt 50us   | p50=    11.47 us | p99=    39.02 us | mean=    35.97 us | cpu/trap=   11.60 us (warden    6.18 + stub    5.42) | traps/s=    27765 | patched 100%
+cpus=2  burn  tight   | adapt 20us   | p50=    11.68 us | p99=    71.28 us | mean=    42.12 us | cpu/trap=   12.76 us (warden    6.80 + stub    5.96) | traps/s=    23832 | patched 100%
+cpus=2  burn  tight   | adapt 10us   | p50=     7.32 us | p99=    23.45 us | mean=    12.77 us | cpu/trap=    8.12 us (warden    4.26 + stub    3.85) | traps/s=    77995 | patched 100%
+cpus=2  burn  tight   | adapt 5us    | p50=     6.38 us | p99=    20.98 us | mean=    18.17 us | cpu/trap=    8.20 us (warden    4.25 + stub    3.95) | traps/s=    56258 | patched 100%
+cpus=2  burn  tight   | runsc        | p50=        - us | p99=        - us | mean=    45.78 us | cpu/trap=   19.87 us (children rusage minus a noop run)
+cpus=2  pack  tight   | spin 50us    | p50=     0.33 us | p99=   221.24 us | mean=     6.45 us | cpu/trap=    3.26 us (warden    1.62 + stub    1.64) | traps/s=   610448 | patched  99%
+cpus=2  pack  tight   | spin 10us    | p50=    29.67 us | p99=   170.27 us | mean=    38.99 us | cpu/trap=   19.46 us (warden    9.84 + stub    9.61) | traps/s=   102498 | patched 100%
+cpus=2  pack  tight   | spin 5us     | p50=    20.38 us | p99=   152.05 us | mean=    40.05 us | cpu/trap=   18.85 us (warden    9.55 + stub    9.30) | traps/s=    99780 | patched 100%
+cpus=2  pack  tight   | spin 2us     | p50=    15.87 us | p99=   129.47 us | mean=    29.74 us | cpu/trap=   13.65 us (warden    6.96 + stub    6.70) | traps/s=   134268 | patched 100%
+cpus=2  pack  tight   | futex        | p50=    14.38 us | p99=    74.24 us | mean=    19.21 us | cpu/trap=    8.91 us (warden    4.63 + stub    4.27) | traps/s=   208290 | patched  99%
+cpus=2  pack  tight   | adapt 50us   | p50=    17.64 us | p99=    53.12 us | mean=    18.91 us | cpu/trap=    9.46 us (warden    5.01 + stub    4.45) | traps/s=   211065 | patched 100%
+cpus=2  pack  tight   | adapt 20us   | p50=    14.68 us | p99=    56.85 us | mean=    16.49 us | cpu/trap=    8.26 us (warden    4.37 + stub    3.90) | traps/s=   241885 | patched 100%
+cpus=2  pack  tight   | adapt 10us   | p50=    15.82 us | p99=    52.97 us | mean=    17.38 us | cpu/trap=    8.71 us (warden    4.66 + stub    4.05) | traps/s=   229512 | patched 100%
+cpus=2  pack  tight   | adapt 5us    | p50=    15.30 us | p99=    50.68 us | mean=    16.84 us | cpu/trap=    8.41 us (warden    4.47 + stub    3.94) | traps/s=   236965 | patched 100%
+cpus=2  pack  tight   | runsc        | p50=        - us | p99=        - us | mean=    35.59 us | cpu/trap=   20.18 us (children rusage minus a noop run)
+cpus=2  done | loadavg 44.22 54.67 85.38
+--- 4 CPU(s); SMT siblings of the first: cpu0:[0-1] cpu1:[0-1] cpu2:[2-3] cpu3:[2-3] ---
+cpus=4  idle  tight   | spin 50us    | p50=     0.32 us | p99=     1.37 us | mean=     0.48 us | cpu/trap=    1.02 us (warden    0.51 + stub    0.51) | traps/s=  1958920 | patched 100%
+cpus=4  idle  tight   | spin 10us    | p50=     0.30 us | p99=     1.28 us | mean=     0.47 us | cpu/trap=    0.92 us (warden    0.46 + stub    0.46) | traps/s=  2006015 | patched 100%
+cpus=4  idle  tight   | spin 5us     | p50=     0.33 us | p99=    75.31 us | mean=     2.72 us | cpu/trap=    3.18 us (warden    1.63 + stub    1.55) | traps/s=   362688 | patched 100%
+cpus=4  idle  tight   | spin 2us     | p50=     0.63 us | p99=    90.63 us | mean=    19.72 us | cpu/trap=   17.95 us (warden    9.25 + stub    8.70) | traps/s=    50562 | patched 100%
+cpus=4  idle  tight   | futex        | p50=    70.37 us | p99=   104.44 us | mean=    70.31 us | cpu/trap=   57.50 us (warden   29.89 + stub   27.62) | traps/s=    14198 | patched 100%
+cpus=4  idle  tight   | adapt 50us   | p50=     0.31 us | p99=     1.16 us | mean=     0.41 us | cpu/trap=    0.86 us (warden    0.43 + stub    0.43) | traps/s=  2311400 | patched 100%
+cpus=4  idle  tight   | adapt 20us   | p50=     0.56 us | p99=     1.54 us | mean=     0.60 us | cpu/trap=    1.25 us (warden    0.62 + stub    0.62) | traps/s=  1596542 | patched 100%
+cpus=4  idle  tight   | adapt 10us   | p50=    71.28 us | p99=   105.66 us | mean=    57.35 us | cpu/trap=   47.42 us (warden   24.86 + stub   22.57) | traps/s=    17400 | patched 100%
+cpus=4  idle  tight   | adapt 5us    | p50=    71.61 us | p99=   106.31 us | mean=    70.62 us | cpu/trap=   58.36 us (warden   30.39 + stub   27.96) | traps/s=    14135 | patched 100%
+cpus=4  idle  tight   | runsc        | p50=        - us | p99=        - us | mean=     2.76 us | cpu/trap=    5.90 us (children rusage minus a noop run)
+cpus=4  idle  compute | spin 50us    | p50=   236.35 us | p99=   315.39 us | mean=   242.93 us | cpu/trap=  305.43 us (warden   63.32 + stub  242.11) | traps/s=     4115 | patched  99%
+cpus=4  idle  compute | spin 10us    | p50=   269.50 us | p99=   336.38 us | mean=   272.59 us | cpu/trap=  279.81 us (warden   40.67 + stub  239.14) | traps/s=     3668 | patched  99%
+cpus=4  idle  compute | spin 5us     | p50=   272.29 us | p99=   354.43 us | mean=   277.99 us | cpu/trap=  273.87 us (warden   37.07 + stub  236.80) | traps/s=     3598 | patched  99%
+cpus=4  idle  compute | spin 2us     | p50=   273.41 us | p99=   409.36 us | mean=   280.27 us | cpu/trap=  270.67 us (warden   33.99 + stub  236.68) | traps/s=     3568 | patched  99%
+cpus=4  idle  compute | futex        | p50=   270.71 us | p99=   421.71 us | mean=   276.83 us | cpu/trap=  262.83 us (warden   31.56 + stub  231.27) | traps/s=     3612 | patched  99%
+cpus=4  idle  compute | adapt 50us   | p50=   271.19 us | p99=   362.65 us | mean=   276.23 us | cpu/trap=  263.40 us (warden   31.75 + stub  231.65) | traps/s=     3620 | patched  99%
+cpus=4  idle  compute | adapt 20us   | p50=   275.14 us | p99=   352.02 us | mean=   280.05 us | cpu/trap=  265.87 us (warden   32.25 + stub  233.63) | traps/s=     3570 | patched  99%
+cpus=4  idle  compute | adapt 10us   | p50=   278.66 us | p99=   372.00 us | mean=   287.93 us | cpu/trap=  273.85 us (warden   32.92 + stub  240.94) | traps/s=     3472 | patched  99%
+cpus=4  idle  compute | adapt 5us    | p50=   272.48 us | p99=   352.12 us | mean=   278.47 us | cpu/trap=  265.06 us (warden   31.10 + stub  233.96) | traps/s=     3590 | patched  99%
+cpus=4  idle  burst   | spin 50us    | p50=     0.33 us | p99=  2023.47 us | mean=    32.34 us | cpu/trap=   33.89 us (warden    1.52 + stub   32.36) | traps/s=    31040 | patched 100%
+cpus=4  idle  burst   | spin 10us    | p50=     0.31 us | p99=  2057.11 us | mean=    34.25 us | cpu/trap=   35.14 us (warden    1.57 + stub   33.57) | traps/s=    29280 | patched 100%
+cpus=4  idle  burst   | spin 5us     | p50=     0.30 us | p99=  2052.76 us | mean=    43.09 us | cpu/trap=   43.58 us (warden    6.02 + stub   37.56) | traps/s=    23200 | patched 100%
+cpus=4  idle  burst   | spin 2us     | p50=    72.89 us | p99=  2197.63 us | mean=    94.85 us | cpu/trap=   87.64 us (warden   26.69 + stub   60.95) | traps/s=    10568 | patched 100%
+cpus=4  idle  burst   | futex        | p50=    69.61 us | p99=  2195.49 us | mean=    91.61 us | cpu/trap=   81.30 us (warden   23.97 + stub   57.33) | traps/s=    10902 | patched 100%
+cpus=4  idle  burst   | adapt 50us   | p50=     0.59 us | p99=  2227.53 us | mean=    37.98 us | cpu/trap=   39.56 us (warden    2.09 + stub   37.48) | traps/s=    26400 | patched 100%
+cpus=4  idle  burst   | adapt 20us   | p50=     0.55 us | p99=  2137.72 us | mean=    37.40 us | cpu/trap=   38.48 us (warden    1.91 + stub   36.56) | traps/s=    26720 | patched 100%
+cpus=4  idle  burst   | adapt 10us   | p50=    71.22 us | p99=  2089.70 us | mean=   100.84 us | cpu/trap=   89.24 us (warden   29.64 + stub   59.60) | traps/s=     9905 | patched 100%
+cpus=4  idle  burst   | adapt 5us    | p50=    76.30 us | p99=  2139.72 us | mean=   102.21 us | cpu/trap=   90.12 us (warden   28.75 + stub   61.38) | traps/s=     9772 | patched 100%
+cpus=4  idle  wblock  | spin 50us    | p50=     0.63 us | p99=   118.04 us | mean=     4.61 us | cpu/trap=    6.32 us (warden    3.08 + stub    3.24) | traps/s=    26718 | patched 100%
+cpus=4  idle  wblock  | spin 10us    | p50=     0.56 us | p99=    81.64 us | mean=     4.95 us | cpu/trap=    6.07 us (warden    3.17 + stub    2.89) | traps/s=    26560 | patched 100%
+cpus=4  idle  wblock  | spin 5us     | p50=     0.33 us | p99=    87.51 us | mean=    15.41 us | cpu/trap=   15.88 us (warden    8.35 + stub    7.53) | traps/s=    20640 | patched 100%
+cpus=4  idle  wblock  | spin 2us     | p50=    18.04 us | p99=   104.53 us | mean=    43.83 us | cpu/trap=   36.26 us (warden   18.69 + stub   17.56) | traps/s=    12800 | patched 100%
+cpus=4  idle  wblock  | futex        | p50=    59.32 us | p99=   113.47 us | mean=    45.18 us | cpu/trap=   37.48 us (warden   19.61 + stub   17.87) | traps/s=    12778 | patched 100%
+cpus=4  idle  wblock  | adapt 50us   | p50=     0.98 us | p99=   108.95 us | mean=     9.72 us | cpu/trap=    9.86 us (warden    5.13 + stub    4.73) | traps/s=    23040 | patched 100%
+cpus=4  idle  wblock  | adapt 20us   | p50=     5.67 us | p99=   103.01 us | mean=    17.69 us | cpu/trap=   14.23 us (warden    7.54 + stub    6.69) | traps/s=    19515 | patched 100%
+cpus=4  idle  wblock  | adapt 10us   | p50=    67.05 us | p99=   119.17 us | mean=    49.91 us | cpu/trap=   40.10 us (warden   20.91 + stub   19.19) | traps/s=    12055 | patched 100%
+cpus=4  idle  wblock  | adapt 5us    | p50=     6.46 us | p99=   112.38 us | mean=    24.89 us | cpu/trap=   17.61 us (warden    9.19 + stub    8.42) | traps/s=    17120 | patched 100%
+cpus=4  idle  fault   | spin 50us    | p50=     7.65 us | p99=   246.04 us | mean=    25.69 us | cpu/trap=   49.63 us (warden   18.05 + stub   31.58) | traps/s=    38845 | patched  93%
+cpus=4  idle  fault   | spin 10us    | p50=   133.60 us | p99=  2098.93 us | mean=   185.78 us | cpu/trap=  144.26 us (warden   63.48 + stub   80.78) | traps/s=     5388 | patched  57%
+cpus=4  idle  fault   | spin 5us     | p50=    48.47 us | p99=   200.69 us | mean=    58.35 us | cpu/trap=   54.42 us (warden   21.76 + stub   32.66) | traps/s=    17120 | patched  87%
+cpus=4  idle  fault   | spin 2us     | p50=    37.79 us | p99=   219.20 us | mean=    49.65 us | cpu/trap=   46.34 us (warden   18.89 + stub   27.44) | traps/s=    20145 | patched  88%
+cpus=4  idle  fault   | futex        | p50=    32.19 us | p99=   281.89 us | mean=    72.38 us | cpu/trap=   57.13 us (warden   23.90 + stub   33.23) | traps/s=    13802 | patched  85%
+cpus=4  idle  fault   | adapt 50us   | p50=    24.36 us | p99=   274.91 us | mean=    40.86 us | cpu/trap=   47.80 us (warden   18.48 + stub   29.31) | traps/s=    24432 | patched  91%
+cpus=4  idle  fault   | adapt 20us   | p50=    29.78 us | p99=   358.14 us | mean=    53.08 us | cpu/trap=   41.10 us (warden   16.65 + stub   24.45) | traps/s=    18820 | patched  88%
+cpus=4  idle  fault   | adapt 10us   | p50=   177.68 us | p99=   555.98 us | mean=   167.50 us | cpu/trap=  136.95 us (warden   61.98 + stub   74.97) | traps/s=     5968 | patched  63%
+cpus=4  idle  fault   | adapt 5us    | p50=   181.70 us | p99=   356.21 us | mean=   184.81 us | cpu/trap=  155.65 us (warden   71.46 + stub   84.19) | traps/s=     5408 | patched  57%
+cpus=4  idle  mm      | spin 50us    | p50=     2.84 us | p99=    35.05 us | mean=     3.88 us | cpu/trap=    7.50 us (warden    3.75 + stub    3.75) | traps/s=   255268 | patched   0%
+cpus=4  idle  mm      | spin 10us    | p50=     2.38 us | p99=   101.27 us | mean=     7.32 us | cpu/trap=   10.28 us (warden    5.00 + stub    5.28) | traps/s=   135900 | patched   0%
+cpus=4  idle  mm      | spin 5us     | p50=    72.55 us | p99=   129.23 us | mean=    50.75 us | cpu/trap=   50.69 us (warden   24.16 + stub   26.53) | traps/s=    19668 | patched   0%
+cpus=4  idle  mm      | spin 2us     | p50=    14.75 us | p99=   158.56 us | mean=    29.22 us | cpu/trap=   25.78 us (warden   12.18 + stub   13.60) | traps/s=    34145 | patched   0%
+cpus=4  idle  mm      | futex        | p50=    82.02 us | p99=   195.96 us | mean=    66.67 us | cpu/trap=   56.62 us (warden   26.85 + stub   29.77) | traps/s=    14970 | patched   0%
+cpus=4  idle  mm      | adapt 50us   | p50=     2.71 us | p99=     9.01 us | mean=     3.09 us | cpu/trap=    6.19 us (warden    3.09 + stub    3.10) | traps/s=   319828 | patched   0%
+cpus=4  idle  mm      | adapt 20us   | p50=    85.53 us | p99=   143.22 us | mean=    71.65 us | cpu/trap=   61.56 us (warden   29.16 + stub   32.39) | traps/s=    13932 | patched   0%
+cpus=4  idle  mm      | adapt 10us   | p50=    47.55 us | p99=   123.66 us | mean=    49.09 us | cpu/trap=   42.33 us (warden   19.76 + stub   22.57) | traps/s=    20332 | patched   0%
+cpus=4  idle  mm      | adapt 5us    | p50=    10.26 us | p99=   128.71 us | mean=    35.52 us | cpu/trap=   30.57 us (warden   14.16 + stub   16.41) | traps/s=    28100 | patched   0%
+cpus=4  split tight   | spin 50us    | p50=     0.34 us | p99=     1.51 us | mean=     0.54 us | cpu/trap=    1.14 us (warden    0.57 + stub    0.57) | traps/s=  1754388 | patched 100%
+cpus=4  split tight   | spin 10us    | p50=     0.30 us | p99=     1.39 us | mean=     0.47 us | cpu/trap=    0.91 us (warden    0.46 + stub    0.45) | traps/s=  1994260 | patched 100%
+cpus=4  split tight   | spin 5us     | p50=     0.30 us | p99=    73.58 us | mean=     2.47 us | cpu/trap=    2.77 us (warden    1.42 + stub    1.35) | traps/s=   399745 | patched 100%
+cpus=4  split tight   | spin 2us     | p50=     0.81 us | p99=   104.45 us | mean=    25.61 us | cpu/trap=   22.45 us (warden   11.64 + stub   10.81) | traps/s=    38948 | patched 100%
+cpus=4  split tight   | futex        | p50=    73.27 us | p99=   159.14 us | mean=    75.38 us | cpu/trap=   58.29 us (warden   30.68 + stub   27.61) | traps/s=    13242 | patched 100%
+cpus=4  split tight   | adapt 50us   | p50=     0.35 us | p99=     1.36 us | mean=     0.55 us | cpu/trap=    1.16 us (warden    0.58 + stub    0.58) | traps/s=  1715878 | patched 100%
+cpus=4  split tight   | adapt 20us   | p50=     0.31 us | p99=     1.23 us | mean=     0.43 us | cpu/trap=    0.91 us (warden    0.46 + stub    0.46) | traps/s=  2172032 | patched 100%
+cpus=4  split tight   | adapt 10us   | p50=     0.33 us | p99=    67.72 us | mean=     1.89 us | cpu/trap=    2.08 us (warden    1.06 + stub    1.02) | traps/s=   519782 | patched 100%
+cpus=4  split tight   | adapt 5us    | p50=    73.82 us | p99=   425.03 us | mean=    91.22 us | cpu/trap=   56.13 us (warden   31.34 + stub   24.79) | traps/s=    10945 | patched 100%
+cpus=4  split burst   | spin 50us    | p50=     0.42 us | p99=  2134.03 us | mean=    38.56 us | cpu/trap=   38.78 us (warden    2.09 + stub   36.69) | traps/s=    25920 | patched 100%
+cpus=4  split burst   | spin 10us    | p50=     0.40 us | p99=  2411.23 us | mean=    42.66 us | cpu/trap=   41.80 us (warden    2.35 + stub   39.46) | traps/s=    23520 | patched 100%
+cpus=4  split burst   | spin 5us     | p50=     0.37 us | p99=  2467.45 us | mean=    47.95 us | cpu/trap=   45.71 us (warden    4.15 + stub   41.57) | traps/s=    20960 | patched 100%
+cpus=4  split burst   | spin 2us     | p50=    49.36 us | p99=  2520.29 us | mean=    85.29 us | cpu/trap=   77.21 us (warden   21.23 + stub   55.98) | traps/s=    11712 | patched 100%
+cpus=4  split burst   | futex        | p50=    62.48 us | p99=  2545.74 us | mean=   111.79 us | cpu/trap=   92.61 us (warden   28.93 + stub   63.69) | traps/s=     8960 | patched 100%
+cpus=4  split burst   | adapt 50us   | p50=     0.36 us | p99=  2092.97 us | mean=    36.20 us | cpu/trap=   36.74 us (warden    2.07 + stub   34.68) | traps/s=    27680 | patched 100%
+cpus=4  split burst   | adapt 20us   | p50=     0.65 us | p99=  2531.49 us | mean=    44.22 us | cpu/trap=   44.22 us (warden    2.76 + stub   41.45) | traps/s=    22720 | patched 100%
+cpus=4  split burst   | adapt 10us   | p50=    68.85 us | p99=  2598.65 us | mean=   114.97 us | cpu/trap=   91.80 us (warden   27.27 + stub   64.53) | traps/s=     8688 | patched 100%
+cpus=4  split burst   | adapt 5us    | p50=    68.58 us | p99=  2569.17 us | mean=   118.79 us | cpu/trap=   92.26 us (warden   27.93 + stub   64.34) | traps/s=     8412 | patched 100%
+cpus=4  split mm      | spin 50us    | p50=     2.80 us | p99=    10.60 us | mean=     3.42 us | cpu/trap=    6.82 us (warden    3.40 + stub    3.42) | traps/s=   289475 | patched   0%
+cpus=4  split mm      | spin 10us    | p50=     2.05 us | p99=    10.10 us | mean=     2.78 us | cpu/trap=    4.90 us (warden    2.41 + stub    2.49) | traps/s=   372755 | patched   0%
+cpus=4  split mm      | spin 5us     | p50=     2.42 us | p99=   128.59 us | mean=    23.92 us | cpu/trap=   24.07 us (warden   12.64 + stub   11.43) | traps/s=    41680 | patched   0%
+cpus=4  split mm      | spin 2us     | p50=    75.76 us | p99=   145.08 us | mean=    76.43 us | cpu/trap=   68.29 us (warden   37.02 + stub   31.27) | traps/s=    13062 | patched   0%
+cpus=4  split mm      | futex        | p50=    75.28 us | p99=   145.02 us | mean=    78.53 us | cpu/trap=   67.60 us (warden   32.09 + stub   35.51) | traps/s=    12715 | patched   0%
+cpus=4  split mm      | adapt 50us   | p50=     2.38 us | p99=    23.48 us | mean=     3.18 us | cpu/trap=    6.02 us (warden    3.00 + stub    3.02) | traps/s=   311360 | patched   0%
+cpus=4  split mm      | adapt 20us   | p50=     2.09 us | p99=    79.22 us | mean=     4.64 us | cpu/trap=    6.82 us (warden    3.49 + stub    3.33) | traps/s=   213688 | patched   0%
+cpus=4  split mm      | adapt 10us   | p50=    73.91 us | p99=   126.82 us | mean=    73.58 us | cpu/trap=   62.92 us (warden   30.47 + stub   32.45) | traps/s=    13570 | patched   0%
+cpus=4  split mm      | adapt 5us    | p50=    77.96 us | p99=   335.53 us | mean=    90.58 us | cpu/trap=   68.28 us (warden   36.03 + stub   32.25) | traps/s=    11025 | patched   0%
+cpus=4  burn  tight   | spin 50us    | p50=     0.74 us | p99=   123.94 us | mean=    10.40 us | cpu/trap=    4.93 us (warden    2.48 + stub    2.45) | traps/s=    94860 | patched 100%
+cpus=4  burn  tight   | spin 10us    | p50=     0.29 us | p99=    28.62 us | mean=     2.19 us | cpu/trap=    2.30 us (warden    1.16 + stub    1.15) | traps/s=   450510 | patched 100%
+cpus=4  burn  tight   | spin 5us     | p50=    16.37 us | p99=    31.11 us | mean=    21.47 us | cpu/trap=   15.23 us (warden    7.89 + stub    7.34) | traps/s=    46502 | patched 100%
+cpus=4  burn  tight   | spin 2us     | p50=     9.64 us | p99=    20.85 us | mean=    12.13 us | cpu/trap=    9.78 us (warden    5.00 + stub    4.78) | traps/s=    82182 | patched 100%
+cpus=4  burn  tight   | futex        | p50=     5.92 us | p99=    17.02 us | mean=    10.21 us | cpu/trap=    6.57 us (warden    3.40 + stub    3.17) | traps/s=    97618 | patched 100%
+cpus=4  burn  tight   | adapt 50us   | p50=     5.22 us | p99=    18.75 us | mean=    11.18 us | cpu/trap=    5.37 us (warden    2.80 + stub    2.57) | traps/s=    89135 | patched 100%
+cpus=4  burn  tight   | adapt 20us   | p50=     6.76 us | p99=    20.39 us | mean=    17.28 us | cpu/trap=    7.99 us (warden    4.21 + stub    3.78) | traps/s=    57730 | patched 100%
+cpus=4  burn  tight   | adapt 10us   | p50=     8.96 us | p99=    26.25 us | mean=    27.88 us | cpu/trap=    9.84 us (warden    5.22 + stub    4.61) | traps/s=    35818 | patched 100%
+cpus=4  burn  tight   | adapt 5us    | p50=     5.98 us | p99=    17.07 us | mean=    10.02 us | cpu/trap=    6.64 us (warden    3.44 + stub    3.20) | traps/s=    99868 | patched 100%
+cpus=4  burn  tight   | runsc        | p50=        - us | p99=        - us | mean=    32.11 us | cpu/trap=   16.06 us (children rusage minus a noop run)
+cpus=4  pack  tight   | spin 50us    | p50=     0.30 us | p99=   111.26 us | mean=     5.12 us | cpu/trap=    2.64 us (warden    1.33 + stub    1.30) | traps/s=  1534465 | patched  99%
+cpus=4  pack  tight   | spin 10us    | p50=     0.31 us | p99=    87.38 us | mean=    11.82 us | cpu/trap=    5.93 us (warden    3.01 + stub    2.91) | traps/s=   675020 | patched 100%
+cpus=4  pack  tight   | spin 5us     | p50=     0.91 us | p99=    99.85 us | mean=    16.45 us | cpu/trap=    8.24 us (warden    4.20 + stub    4.04) | traps/s=   485475 | patched  99%
+cpus=4  pack  tight   | spin 2us     | p50=    21.74 us | p99=    70.58 us | mean=    22.02 us | cpu/trap=   10.98 us (warden    5.66 + stub    5.32) | traps/s=   362708 | patched 100%
+cpus=4  pack  tight   | futex        | p50=    12.62 us | p99=    40.78 us | mean=    12.77 us | cpu/trap=    6.40 us (warden    3.41 + stub    2.99) | traps/s=   624822 | patched 100%
+cpus=4  pack  tight   | adapt 50us   | p50=     0.77 us | p99=    39.05 us | mean=     6.76 us | cpu/trap=    3.42 us (warden    1.78 + stub    1.64) | traps/s=  1175968 | patched 100%
+cpus=4  pack  tight   | adapt 20us   | p50=     9.56 us | p99=    33.98 us | mean=     9.67 us | cpu/trap=    4.87 us (warden    2.62 + stub    2.25) | traps/s=   824398 | patched  99%
+cpus=4  pack  tight   | adapt 10us   | p50=    13.33 us | p99=    49.74 us | mean=    15.05 us | cpu/trap=    7.48 us (warden    3.99 + stub    3.49) | traps/s=   530330 | patched 100%
+cpus=4  pack  tight   | adapt 5us    | p50=    12.73 us | p99=    44.94 us | mean=    13.47 us | cpu/trap=    6.75 us (warden    3.59 + stub    3.16) | traps/s=   592605 | patched 100%
+cpus=4  pack  tight   | runsc        | p50=        - us | p99=        - us | mean=    27.93 us | cpu/trap=   14.83 us (children rusage minus a noop run)
+cpus=4  done | loadavg 34.64 50.60 82.54
+--- 32 CPU(s); SMT siblings of the first: cpu0:[0-1] cpu1:[0-1] cpu2:[2-3] cpu3:[2-3] ---
+cpus=32 idle  tight   | spin 50us    | p50=     0.30 us | p99=     1.46 us | mean=     0.44 us | cpu/trap=    0.94 us (warden    0.47 + stub    0.47) | traps/s=  2126825 | patched 100%
+cpus=32 idle  tight   | spin 10us    | p50=     0.28 us | p99=     1.04 us | mean=     0.36 us | cpu/trap=    0.75 us (warden    0.38 + stub    0.37) | traps/s=  2598122 | patched 100%
+cpus=32 idle  tight   | spin 5us     | p50=     0.28 us | p99=    53.56 us | mean=     1.17 us | cpu/trap=    1.59 us (warden    0.81 + stub    0.78) | traps/s=   837325 | patched 100%
+cpus=32 idle  tight   | spin 2us     | p50=     0.30 us | p99=    72.71 us | mean=     6.45 us | cpu/trap=    6.33 us (warden    3.25 + stub    3.08) | traps/s=   154202 | patched 100%
+cpus=32 idle  tight   | futex        | p50=    57.09 us | p99=    96.80 us | mean=    59.04 us | cpu/trap=   50.66 us (warden   26.40 + stub   24.27) | traps/s=    16902 | patched 100%
+cpus=32 idle  tight   | adapt 50us   | p50=     0.77 us | p99=     1.60 us | mean=     0.84 us | cpu/trap=    1.72 us (warden    0.86 + stub    0.85) | traps/s=  1160402 | patched 100%
+cpus=32 idle  tight   | adapt 20us   | p50=     0.31 us | p99=     1.20 us | mean=     0.49 us | cpu/trap=    1.02 us (warden    0.51 + stub    0.51) | traps/s=  1946438 | patched 100%
+cpus=32 idle  tight   | adapt 10us   | p50=     0.33 us | p99=    95.25 us | mean=    13.03 us | cpu/trap=   11.03 us (warden    5.69 + stub    5.34) | traps/s=    76472 | patched 100%
+cpus=32 idle  tight   | adapt 5us    | p50=    68.94 us | p99=   110.72 us | mean=    69.64 us | cpu/trap=   58.10 us (warden   30.42 + stub   27.67) | traps/s=    14332 | patched 100%
+cpus=32 idle  tight   | runsc        | p50=        - us | p99=        - us | mean=     3.29 us | cpu/trap=    6.78 us (children rusage minus a noop run)
+cpus=32 idle  compute | spin 50us    | p50=   256.05 us | p99=   351.85 us | mean=   260.16 us | cpu/trap=  323.31 us (warden   64.34 + stub  258.97) | traps/s=     3842 | patched  99%
+cpus=32 idle  compute | spin 10us    | p50=   266.27 us | p99=   395.27 us | mean=   270.28 us | cpu/trap=  280.58 us (warden   38.25 + stub  242.32) | traps/s=     3698 | patched  99%
+cpus=32 idle  compute | spin 5us     | p50=   274.43 us | p99=   417.34 us | mean=   283.37 us | cpu/trap=  281.76 us (warden   37.34 + stub  244.42) | traps/s=     3528 | patched  99%
+cpus=32 idle  compute | spin 2us     | p50=   295.73 us | p99=   525.94 us | mean=   310.01 us | cpu/trap=  299.79 us (warden   39.09 + stub  260.70) | traps/s=     3225 | patched  99%
+cpus=32 idle  compute | futex        | p50=   280.75 us | p99=   386.66 us | mean=   288.57 us | cpu/trap=  275.27 us (warden   35.36 + stub  239.91) | traps/s=     3465 | patched  99%
+cpus=32 idle  compute | adapt 50us   | p50=   277.70 us | p99=   392.46 us | mean=   286.58 us | cpu/trap=  273.31 us (warden   34.41 + stub  238.91) | traps/s=     3490 | patched  99%
+cpus=32 idle  compute | adapt 20us   | p50=   275.57 us | p99=   374.25 us | mean=   282.94 us | cpu/trap=  269.97 us (warden   33.52 + stub  236.45) | traps/s=     3535 | patched  99%
+cpus=32 idle  compute | adapt 10us   | p50=   283.69 us | p99=   414.62 us | mean=   291.83 us | cpu/trap=  276.92 us (warden   34.58 + stub  242.34) | traps/s=     3425 | patched  99%
+cpus=32 idle  compute | adapt 5us    | p50=   281.08 us | p99=   405.76 us | mean=   289.63 us | cpu/trap=  276.13 us (warden   34.14 + stub  241.98) | traps/s=     3452 | patched  99%
+cpus=32 idle  burst   | spin 50us    | p50=     0.31 us | p99=  2026.12 us | mean=    32.33 us | cpu/trap=   33.74 us (warden    1.38 + stub   32.36) | traps/s=    31040 | patched 100%
+cpus=32 idle  burst   | spin 10us    | p50=     0.29 us | p99=  2015.36 us | mean=    33.00 us | cpu/trap=   33.80 us (warden    1.40 + stub   32.40) | traps/s=    30400 | patched 100%
+cpus=32 idle  burst   | spin 5us     | p50=     0.30 us | p99=  2055.59 us | mean=    41.36 us | cpu/trap=   41.87 us (warden    5.22 + stub   36.65) | traps/s=    24160 | patched 100%
+cpus=32 idle  burst   | spin 2us     | p50=    60.14 us | p99=  2049.00 us | mean=    80.70 us | cpu/trap=   75.76 us (warden   23.16 + stub   52.60) | traps/s=    12378 | patched 100%
+cpus=32 idle  burst   | futex        | p50=    68.44 us | p99=  2090.24 us | mean=    99.78 us | cpu/trap=   88.55 us (warden   29.08 + stub   59.47) | traps/s=    10010 | patched 100%
+cpus=32 idle  burst   | adapt 50us   | p50=     0.60 us | p99=  2153.00 us | mean=    36.41 us | cpu/trap=   38.19 us (warden    1.93 + stub   36.26) | traps/s=    27520 | patched 100%
+cpus=32 idle  burst   | adapt 20us   | p50=     0.58 us | p99=  2147.78 us | mean=    41.16 us | cpu/trap=   40.46 us (warden    3.09 + stub   37.37) | traps/s=    24320 | patched 100%
+cpus=32 idle  burst   | adapt 10us   | p50=    74.25 us | p99=  2213.39 us | mean=   109.59 us | cpu/trap=   92.32 us (warden   29.82 + stub   62.50) | traps/s=     9120 | patched 100%
+cpus=32 idle  burst   | adapt 5us    | p50=    72.44 us | p99=  2130.54 us | mean=   102.47 us | cpu/trap=   88.61 us (warden   29.05 + stub   59.57) | traps/s=     9748 | patched 100%
+cpus=32 idle  wblock  | spin 50us    | p50=     0.41 us | p99=    38.78 us | mean=     1.25 us | cpu/trap=    3.12 us (warden    1.50 + stub    1.62) | traps/s=    29440 | patched 100%
+cpus=32 idle  wblock  | spin 10us    | p50=     0.54 us | p99=    72.68 us | mean=     2.18 us | cpu/trap=    3.39 us (warden    1.85 + stub    1.55) | traps/s=    28645 | patched 100%
+cpus=32 idle  wblock  | spin 5us     | p50=     0.30 us | p99=    83.28 us | mean=     8.12 us | cpu/trap=    8.66 us (warden    4.58 + stub    4.07) | traps/s=    24488 | patched 100%
+cpus=32 idle  wblock  | spin 2us     | p50=    67.80 us | p99=   116.02 us | mean=    52.93 us | cpu/trap=   47.33 us (warden   24.57 + stub   22.76) | traps/s=    11680 | patched 100%
+cpus=32 idle  wblock  | futex        | p50=    74.17 us | p99=   130.79 us | mean=    75.58 us | cpu/trap=   62.42 us (warden   32.74 + stub   29.68) | traps/s=     9190 | patched 100%
+cpus=32 idle  wblock  | adapt 50us   | p50=     0.37 us | p99=    40.60 us | mean=     1.30 us | cpu/trap=    3.15 us (warden    1.56 + stub    1.59) | traps/s=    29440 | patched 100%
+cpus=32 idle  wblock  | adapt 20us   | p50=     0.38 us | p99=    47.84 us | mean=     2.00 us | cpu/trap=    3.35 us (warden    1.92 + stub    1.44) | traps/s=    28800 | patched 100%
+cpus=32 idle  wblock  | adapt 10us   | p50=    73.18 us | p99=   131.90 us | mean=    75.09 us | cpu/trap=   61.55 us (warden   32.05 + stub   29.50) | traps/s=     9255 | patched 100%
+cpus=32 idle  wblock  | adapt 5us    | p50=    74.78 us | p99=   126.10 us | mean=    75.48 us | cpu/trap=   62.72 us (warden   32.90 + stub   29.81) | traps/s=     9212 | patched 100%
+cpus=32 idle  fault   | spin 50us    | p50=     7.23 us | p99=    43.99 us | mean=     9.22 us | cpu/trap=   26.70 us (warden    8.97 + stub   17.73) | traps/s=   107968 | patched  98%
+cpus=32 idle  fault   | spin 10us    | p50=   174.29 us | p99=   293.57 us | mean=   182.97 us | cpu/trap=  194.93 us (warden   89.79 + stub  105.13) | traps/s=     5462 | patched  57%
+cpus=32 idle  fault   | spin 5us     | p50=   181.96 us | p99=   373.47 us | mean=   189.62 us | cpu/trap=  173.88 us (warden   79.61 + stub   94.27) | traps/s=     5270 | patched  56%
+cpus=32 idle  fault   | spin 2us     | p50=   179.57 us | p99=   344.43 us | mean=   176.47 us | cpu/trap=  153.93 us (warden   70.46 + stub   83.46) | traps/s=     5662 | patched  59%
+cpus=32 idle  fault   | futex        | p50=    29.40 us | p99=   294.85 us | mean=    66.41 us | cpu/trap=   55.90 us (warden   24.00 + stub   31.90) | traps/s=    15042 | patched  87%
+cpus=32 idle  fault   | adapt 50us   | p50=    26.20 us | p99=   210.97 us | mean=    38.62 us | cpu/trap=   35.17 us (warden   14.09 + stub   21.08) | traps/s=    25862 | patched  92%
+cpus=32 idle  fault   | adapt 20us   | p50=    35.06 us | p99=   847.45 us | mean=   103.29 us | cpu/trap=   62.79 us (warden   25.52 + stub   37.27) | traps/s=     9672 | patched  78%
+cpus=32 idle  fault   | adapt 10us   | p50=    29.89 us | p99=  1966.01 us | mean=    82.53 us | cpu/trap=   42.26 us (warden   17.21 + stub   25.05) | traps/s=    12220 | patched  82%
+cpus=32 idle  fault   | adapt 5us    | p50=    28.90 us | p99=   210.63 us | mean=    39.22 us | cpu/trap=   36.45 us (warden   14.61 + stub   21.84) | traps/s=    25458 | patched  90%
+cpus=32 idle  mm      | spin 50us    | p50=     2.88 us | p99=    64.07 us | mean=     4.53 us | cpu/trap=    7.80 us (warden    3.88 + stub    3.92) | traps/s=   218708 | patched   0%
+cpus=32 idle  mm      | spin 10us    | p50=     2.65 us | p99=    90.78 us | mean=     5.74 us | cpu/trap=    8.68 us (warden    4.22 + stub    4.46) | traps/s=   173050 | patched   0%
+cpus=32 idle  mm      | spin 5us     | p50=     3.09 us | p99=   121.15 us | mean=    37.21 us | cpu/trap=   38.06 us (warden   18.02 + stub   20.04) | traps/s=    26818 | patched   0%
+cpus=32 idle  mm      | spin 2us     | p50=    80.79 us | p99=   129.21 us | mean=    74.65 us | cpu/trap=   67.88 us (warden   32.01 + stub   35.86) | traps/s=    13372 | patched   0%
+cpus=32 idle  mm      | futex        | p50=    85.76 us | p99=   145.59 us | mean=    87.19 us | cpu/trap=   74.80 us (warden   35.52 + stub   39.28) | traps/s=    11452 | patched   0%
+cpus=32 idle  mm      | adapt 50us   | p50=     2.41 us | p99=     7.39 us | mean=     2.65 us | cpu/trap=    5.34 us (warden    2.67 + stub    2.67) | traps/s=   372322 | patched   0%
+cpus=32 idle  mm      | adapt 20us   | p50=     7.62 us | p99=   107.97 us | mean=    16.01 us | cpu/trap=   15.08 us (warden    7.04 + stub    8.05) | traps/s=    62628 | patched   0%
+cpus=32 idle  mm      | adapt 10us   | p50=     9.98 us | p99=   110.66 us | mean=    19.33 us | cpu/trap=   17.95 us (warden    8.10 + stub    9.85) | traps/s=    51585 | patched   0%
+cpus=32 idle  mm      | adapt 5us    | p50=    10.18 us | p99=   112.70 us | mean=    16.24 us | cpu/trap=   13.91 us (warden    6.10 + stub    7.82) | traps/s=    61380 | patched   0%
+cpus=32 split tight   | spin 50us    | p50=     0.36 us | p99=     2.48 us | mean=     2.78 us | cpu/trap=    1.35 us (warden    0.69 + stub    0.66) | traps/s=   351202 | patched 100%
+cpus=32 split tight   | spin 10us    | p50=     0.43 us | p99=     2.30 us | mean=     2.36 us | cpu/trap=    1.54 us (warden    0.77 + stub    0.77) | traps/s=   415752 | patched 100%
+cpus=32 split tight   | spin 5us     | p50=     0.35 us | p99=     5.87 us | mean=     3.63 us | cpu/trap=    1.73 us (warden    0.88 + stub    0.85) | traps/s=   306862 | patched 100%
+cpus=32 split tight   | spin 2us     | p50=     0.35 us | p99=   283.42 us | mean=    21.84 us | cpu/trap=    6.14 us (warden    3.14 + stub    3.00) | traps/s=    45448 | patched 100%
+cpus=32 split tight   | futex        | p50=    77.87 us | p99=  3829.02 us | mean=   196.90 us | cpu/trap=   58.44 us (warden   29.72 + stub   28.72) | traps/s=     5068 | patched  99%
+cpus=32 split tight   | adapt 50us   | p50=     0.37 us | p99=     1.68 us | mean=     0.61 us | cpu/trap=    1.27 us (warden    0.63 + stub    0.63) | traps/s=  1562008 | patched 100%
+cpus=32 split tight   | adapt 20us   | p50=     0.32 us | p99=     1.34 us | mean=     0.53 us | cpu/trap=    1.08 us (warden    0.55 + stub    0.53) | traps/s=  1799455 | patched 100%
+cpus=32 split tight   | adapt 10us   | p50=     0.77 us | p99=   141.10 us | mean=    40.64 us | cpu/trap=   30.27 us (warden   15.67 + stub   14.59) | traps/s=    24555 | patched 100%
+cpus=32 split tight   | adapt 5us    | p50=    72.80 us | p99=   134.16 us | mean=    75.86 us | cpu/trap=   60.18 us (warden   31.61 + stub   28.58) | traps/s=    13160 | patched 100%
+cpus=32 split burst   | spin 50us    | p50=     0.39 us | p99=  2374.53 us | mean=    42.32 us | cpu/trap=   41.82 us (warden    1.87 + stub   39.95) | traps/s=    23680 | patched 100%
+cpus=32 split burst   | spin 10us    | p50=     0.74 us | p99=  2481.12 us | mean=    43.94 us | cpu/trap=   43.41 us (warden    2.15 + stub   41.26) | traps/s=    22880 | patched 100%
+cpus=32 split burst   | spin 5us     | p50=     0.57 us | p99=  2635.48 us | mean=    63.44 us | cpu/trap=   46.95 us (warden    3.56 + stub   43.39) | traps/s=    15840 | patched 100%
+cpus=32 split burst   | spin 2us     | p50=     0.39 us | p99=  3208.57 us | mean=   113.05 us | cpu/trap=   62.06 us (warden   11.21 + stub   50.85) | traps/s=     8842 | patched 100%
+cpus=32 split burst   | futex        | p50=    28.03 us | p99=  3644.63 us | mean=   160.99 us | cpu/trap=   85.29 us (warden   25.05 + stub   60.24) | traps/s=     6215 | patched  99%
+cpus=32 split burst   | adapt 50us   | p50=     0.36 us | p99=  2471.81 us | mean=    62.54 us | cpu/trap=   43.21 us (warden    2.59 + stub   40.61) | traps/s=    16160 | patched 100%
+cpus=32 split burst   | adapt 20us   | p50=     0.74 us | p99=  2741.60 us | mean=    99.96 us | cpu/trap=   45.70 us (warden    2.92 + stub   42.78) | traps/s=    10088 | patched 100%
+cpus=32 split burst   | adapt 10us   | p50=     1.10 us | p99=  3913.24 us | mean=   145.79 us | cpu/trap=   63.13 us (warden   13.25 + stub   49.87) | traps/s=     6880 | patched  99%
+cpus=32 split burst   | adapt 5us    | p50=    79.79 us | p99=  2806.83 us | mean=   160.89 us | cpu/trap=  100.94 us (warden   34.10 + stub   66.84) | traps/s=     6240 | patched  99%
+cpus=32 split mm      | spin 50us    | p50=     2.43 us | p99=     8.82 us | mean=     2.85 us | cpu/trap=    5.65 us (warden    2.82 + stub    2.84) | traps/s=   346830 | patched   0%
+cpus=32 split mm      | spin 10us    | p50=     2.28 us | p99=    16.69 us | mean=     3.07 us | cpu/trap=    5.53 us (warden    2.73 + stub    2.80) | traps/s=   322170 | patched   0%
+cpus=32 split mm      | spin 5us     | p50=     3.07 us | p99=   168.35 us | mean=    35.40 us | cpu/trap=   29.75 us (warden   14.44 + stub   15.32) | traps/s=    28195 | patched   0%
+cpus=32 split mm      | spin 2us     | p50=    80.64 us | p99=   291.66 us | mean=    93.38 us | cpu/trap=   73.04 us (warden   35.58 + stub   37.46) | traps/s=    10695 | patched   0%
+cpus=32 split mm      | futex        | p50=    74.81 us | p99=   361.61 us | mean=    98.71 us | cpu/trap=   66.02 us (warden   33.53 + stub   32.49) | traps/s=    10118 | patched   0%
+cpus=32 split mm      | adapt 50us   | p50=     2.98 us | p99=    18.77 us | mean=     5.74 us | cpu/trap=    7.06 us (warden    3.54 + stub    3.52) | traps/s=   172872 | patched   0%
+cpus=32 split mm      | adapt 20us   | p50=     3.12 us | p99=   445.17 us | mean=    28.56 us | cpu/trap=   14.37 us (warden    7.17 + stub    7.19) | traps/s=    34962 | patched   0%
+cpus=32 split mm      | adapt 10us   | p50=     2.96 us | p99=    83.30 us | mean=    13.68 us | cpu/trap=    9.66 us (warden    4.87 + stub    4.79) | traps/s=    72550 | patched   0%
+cpus=32 split mm      | adapt 5us    | p50=    48.35 us | p99=  1032.46 us | mean=   103.98 us | cpu/trap=   53.89 us (warden   27.86 + stub   26.03) | traps/s=     9608 | patched   0%
+cpus=32 burn  tight   | spin 50us    | p50=   116.64 us | p99= 16067.69 us | mean=  1295.25 us | cpu/trap=  118.72 us (warden   60.33 + stub   58.39) | traps/s=      795 | patched  97%
+cpus=32 burn  tight   | spin 10us    | p50=    27.71 us | p99=    61.60 us | mean=    39.32 us | cpu/trap=   24.34 us (warden   12.27 + stub   12.07) | traps/s=    25505 | patched 100%
+cpus=32 burn  tight   | spin 5us     | p50=    19.12 us | p99=   278.27 us | mean=    79.18 us | cpu/trap=   19.08 us (warden    9.98 + stub    9.10) | traps/s=    12742 | patched 100%
+cpus=32 burn  tight   | spin 2us     | p50=    14.34 us | p99=  2110.98 us | mean=    73.73 us | cpu/trap=   15.50 us (warden    8.16 + stub    7.34) | traps/s=    13872 | patched 100%
+cpus=32 burn  tight   | futex        | p50=     9.82 us | p99=    38.90 us | mean=    44.40 us | cpu/trap=   10.40 us (warden    5.54 + stub    4.86) | traps/s=    22498 | patched 100%
+cpus=32 burn  tight   | adapt 50us   | p50=     9.64 us | p99=   405.53 us | mean=    39.96 us | cpu/trap=   10.55 us (warden    5.64 + stub    4.91) | traps/s=    25028 | patched 100%
+cpus=32 burn  tight   | adapt 20us   | p50=     5.67 us | p99=    21.62 us | mean=    10.51 us | cpu/trap=    6.63 us (warden    3.41 + stub    3.22) | traps/s=    95590 | patched 100%
+cpus=32 burn  tight   | adapt 10us   | p50=     9.69 us | p99=  2895.13 us | mean=    80.62 us | cpu/trap=   11.44 us (warden    6.23 + stub    5.21) | traps/s=    12398 | patched 100%
+cpus=32 burn  tight   | adapt 5us    | p50=     6.83 us | p99=    65.96 us | mean=    19.78 us | cpu/trap=    8.04 us (warden    4.28 + stub    3.77) | traps/s=    50512 | patched 100%
+cpus=32 burn  tight   | runsc        | p50=        - us | p99=        - us | mean=    49.68 us | cpu/trap=   19.84 us (children rusage minus a noop run)
+cpus=32 pack  tight   | spin 50us    | p50=     0.65 us | p99=   700.58 us | mean=    24.95 us | cpu/trap=    7.62 us (warden    3.83 + stub    3.79) | traps/s=  2567210 | patched  96%
+cpus=32 pack  tight   | spin 10us    | p50=     0.47 us | p99=   351.23 us | mean=    24.46 us | cpu/trap=    8.75 us (warden    4.41 + stub    4.34) | traps/s=  2613340 | patched  98%
+cpus=32 pack  tight   | spin 5us     | p50=    18.89 us | p99=   184.60 us | mean=    36.17 us | cpu/trap=   15.43 us (warden    7.85 + stub    7.57) | traps/s=  1767400 | patched  98%
+cpus=32 pack  tight   | spin 2us     | p50=    12.15 us | p99=   166.87 us | mean=    29.50 us | cpu/trap=   12.27 us (warden    6.33 + stub    5.94) | traps/s=  2166628 | patched  98%
+cpus=32 pack  tight   | futex        | p50=     8.74 us | p99=   103.46 us | mean=    20.70 us | cpu/trap=    8.83 us (warden    4.75 + stub    4.08) | traps/s=  3085910 | patched  99%
+cpus=32 pack  tight   | adapt 50us   | p50=    12.12 us | p99=   115.48 us | mean=    21.86 us | cpu/trap=    9.44 us (warden    5.09 + stub    4.36) | traps/s=  2921548 | patched  95%
+cpus=32 pack  tight   | adapt 20us   | p50=    12.45 us | p99=   155.13 us | mean=    27.81 us | cpu/trap=    9.52 us (warden    5.08 + stub    4.45) | traps/s=  2297255 | patched  98%
+cpus=32 pack  tight   | adapt 10us   | p50=    12.13 us | p99=   126.30 us | mean=    22.26 us | cpu/trap=    9.45 us (warden    5.10 + stub    4.35) | traps/s=  2870918 | patched  98%
+cpus=32 pack  tight   | adapt 5us    | p50=    17.43 us | p99=   117.15 us | mean=    24.22 us | cpu/trap=   10.11 us (warden    5.45 + stub    4.65) | traps/s=  2641488 | patched  98%
+cpus=32 pack  tight   | runsc        | p50=        - us | p99=        - us | mean=    68.91 us | cpu/trap=   24.02 us (children rusage minus a noop run)
+cpus=32 done | loadavg 57.90 52.89 81.40
+```
+
+</details>
+
+<details><summary>Raw output, <code>--sigsys</code> run 1 of 3 (<code>d3721ea</code>)</summary>
+
+```text
+allowed CPUs: 32 | loadavg 57.90 52.89 81.40 | window 400 ms after 50 ms warm-up | burn = 2 busy threads per CPU | pack = 2 sandboxes per CPU
+runsc: runsc version release-20261123.2; spec: 1.2.1
+rvisor syscall path: SIGSYS trap only (--sigsys)
+--- 1 CPU(s); SMT siblings of the first: cpu0:[0-1] ---
+cpus=1  idle  tight   | spin 50us    | p50=   120.89 us | p99=   841.41 us | mean=   198.08 us | cpu/trap=   86.64 us (warden   42.76 + stub   43.88) | traps/s=     5032 | patched   0%
+cpus=1  idle  tight   | spin 10us    | p50=    31.93 us | p99=   480.27 us | mean=    56.70 us | cpu/trap=   34.35 us (warden   16.74 + stub   17.61) | traps/s=    17550 | patched   0%
+cpus=1  idle  tight   | spin 5us     | p50=    19.56 us | p99=   444.21 us | mean=    42.09 us | cpu/trap=   20.49 us (warden    9.87 + stub   10.63) | traps/s=    23650 | patched   0%
+cpus=1  idle  tight   | spin 2us     | p50=    12.54 us | p99=   357.81 us | mean=    28.85 us | cpu/trap=   14.87 us (warden    7.02 + stub    7.85) | traps/s=    34458 | patched   0%
+cpus=1  idle  tight   | futex        | p50=     8.99 us | p99=   386.94 us | mean=    24.23 us | cpu/trap=   11.48 us (warden    4.99 + stub    6.49) | traps/s=    40998 | patched   0%
+cpus=1  idle  tight   | adapt 50us   | p50=    10.11 us | p99=   366.31 us | mean=    39.58 us | cpu/trap=   21.18 us (warden    9.77 + stub   11.41) | traps/s=    25185 | patched   0%
+cpus=1  idle  tight   | adapt 20us   | p50=     8.79 us | p99=   366.35 us | mean=    22.64 us | cpu/trap=   10.99 us (warden    4.83 + stub    6.16) | traps/s=    43908 | patched   0%
+cpus=1  idle  tight   | adapt 10us   | p50=     8.42 us | p99=   432.43 us | mean=    24.55 us | cpu/trap=   10.53 us (warden    4.58 + stub    5.96) | traps/s=    40355 | patched   0%
+cpus=1  idle  tight   | adapt 5us    | p50=     8.07 us | p99=   316.71 us | mean=    20.04 us | cpu/trap=    9.98 us (warden    4.36 + stub    5.62) | traps/s=    49625 | patched   0%
+cpus=1  idle  tight   | runsc        | p50=        - us | p99=        - us | mean=    32.39 us | cpu/trap=    6.42 us (children rusage minus a noop run)
+cpus=1  idle  compute | spin 50us    | p50=   392.42 us | p99=  2584.22 us | mean=   602.07 us | cpu/trap=  307.75 us (warden   50.97 + stub  256.79) | traps/s=     1660 | patched   0%
+cpus=1  idle  compute | spin 10us    | p50=   327.74 us | p99=  3498.86 us | mean=   677.11 us | cpu/trap=  277.79 us (warden   18.13 + stub  259.66) | traps/s=     1478 | patched   0%
+cpus=1  idle  compute | spin 5us     | p50=   282.87 us | p99=  2601.14 us | mean=   546.09 us | cpu/trap=  242.50 us (warden   12.02 + stub  230.48) | traps/s=     1830 | patched   0%
+cpus=1  idle  compute | spin 2us     | p50=   360.35 us | p99=  3695.63 us | mean=   676.64 us | cpu/trap=  260.77 us (warden   10.82 + stub  249.95) | traps/s=     1478 | patched   0%
+cpus=1  idle  compute | futex        | p50=   238.15 us | p99=  1869.50 us | mean=   294.31 us | cpu/trap=  240.15 us (warden    7.08 + stub  233.07) | traps/s=     3398 | patched   0%
+cpus=1  idle  compute | adapt 50us   | p50=   229.34 us | p99=   318.07 us | mean=   234.20 us | cpu/trap=  233.86 us (warden    7.32 + stub  226.54) | traps/s=     4270 | patched   0%
+cpus=1  idle  compute | adapt 20us   | p50=   218.59 us | p99=   319.30 us | mean=   225.17 us | cpu/trap=  224.69 us (warden    6.39 + stub  218.30) | traps/s=     4440 | patched   0%
+cpus=1  idle  compute | adapt 10us   | p50=   244.66 us | p99=   377.02 us | mean=   251.25 us | cpu/trap=  250.05 us (warden    8.08 + stub  241.97) | traps/s=     3980 | patched   0%
+cpus=1  idle  compute | adapt 5us    | p50=   259.84 us | p99=  3739.67 us | mean=   344.34 us | cpu/trap=  275.24 us (warden    9.54 + stub  265.70) | traps/s=     2905 | patched   0%
+cpus=1  idle  burst   | spin 50us    | p50=   113.67 us | p99=  4061.54 us | mean=   234.36 us | cpu/trap=  144.42 us (warden   55.35 + stub   89.07) | traps/s=     4308 | patched   0%
+cpus=1  idle  burst   | spin 10us    | p50=    23.61 us | p99=  3061.51 us | mean=   116.96 us | cpu/trap=   73.05 us (warden   15.79 + stub   57.26) | traps/s=     8640 | patched   0%
+cpus=1  idle  burst   | spin 5us     | p50=    15.31 us | p99=  2816.61 us | mean=    84.53 us | cpu/trap=   62.63 us (warden   10.79 + stub   51.83) | traps/s=    11840 | patched   0%
+cpus=1  idle  burst   | spin 2us     | p50=    12.32 us | p99=  2825.37 us | mean=   102.80 us | cpu/trap=   58.50 us (warden    8.08 + stub   50.43) | traps/s=     9760 | patched   0%
+cpus=1  idle  burst   | futex        | p50=     7.96 us | p99=  2124.38 us | mean=    44.56 us | cpu/trap=   44.55 us (warden    4.30 + stub   40.26) | traps/s=    22560 | patched   0%
+cpus=1  idle  burst   | adapt 50us   | p50=     9.33 us | p99=  2473.58 us | mean=    75.52 us | cpu/trap=   51.01 us (warden    5.29 + stub   45.72) | traps/s=    13280 | patched   0%
+cpus=1  idle  burst   | adapt 20us   | p50=     9.49 us | p99=  2676.21 us | mean=    77.23 us | cpu/trap=   52.80 us (warden    5.33 + stub   47.47) | traps/s=    12960 | patched   0%
+cpus=1  idle  burst   | adapt 10us   | p50=     9.53 us | p99=  2628.15 us | mean=    65.36 us | cpu/trap=   52.21 us (warden    4.93 + stub   47.29) | traps/s=    15288 | patched   0%
+cpus=1  idle  burst   | adapt 5us    | p50=     9.38 us | p99=  2561.43 us | mean=    62.20 us | cpu/trap=   51.36 us (warden    5.05 + stub   46.31) | traps/s=    16142 | patched   0%
+cpus=1  idle  wblock  | spin 50us    | p50=   109.65 us | p99=   149.67 us | mean=   110.66 us | cpu/trap=  109.89 us (warden   54.83 + stub   55.05) | traps/s=     6818 | patched   0%
+cpus=1  idle  wblock  | spin 10us    | p50=    28.38 us | p99=    52.72 us | mean=    26.60 us | cpu/trap=   26.77 us (warden   13.30 + stub   13.47) | traps/s=    16958 | patched   0%
+cpus=1  idle  wblock  | spin 5us     | p50=    17.38 us | p99=    63.32 us | mean=    19.04 us | cpu/trap=   17.31 us (warden    8.42 + stub    8.89) | traps/s=    18968 | patched   0%
+cpus=1  idle  wblock  | spin 2us     | p50=    10.65 us | p99=    36.27 us | mean=    14.14 us | cpu/trap=   11.71 us (warden    5.70 + stub    6.01) | traps/s=    20800 | patched   0%
+cpus=1  idle  wblock  | futex        | p50=     7.55 us | p99=    37.74 us | mean=    10.24 us | cpu/trap=    8.94 us (warden    4.09 + stub    4.85) | traps/s=    23040 | patched   0%
+cpus=1  idle  wblock  | adapt 50us   | p50=     6.94 us | p99=    47.77 us | mean=     8.91 us | cpu/trap=    8.61 us (warden    3.96 + stub    4.65) | traps/s=    23200 | patched   0%
+cpus=1  idle  wblock  | adapt 20us   | p50=     7.72 us | p99=    47.62 us | mean=    12.50 us | cpu/trap=    9.38 us (warden    4.27 + stub    5.11) | traps/s=    20640 | patched   0%
+cpus=1  idle  wblock  | adapt 10us   | p50=     7.14 us | p99=    39.20 us | mean=    10.52 us | cpu/trap=    8.89 us (warden    4.08 + stub    4.81) | traps/s=    22240 | patched   0%
+cpus=1  idle  wblock  | adapt 5us    | p50=     9.21 us | p99=    90.34 us | mean=    16.68 us | cpu/trap=   11.18 us (warden    5.17 + stub    6.01) | traps/s=    19680 | patched   0%
+cpus=1  idle  fault   | spin 50us    | p50=   244.46 us | p99=   706.12 us | mean=   266.33 us | cpu/trap=  234.99 us (warden  109.48 + stub  125.52) | traps/s=     3755 | patched   0%
+cpus=1  idle  fault   | spin 10us    | p50=    76.88 us | p99=   320.65 us | mean=    95.22 us | cpu/trap=   88.99 us (warden   37.52 + stub   51.48) | traps/s=    10490 | patched   0%
+cpus=1  idle  fault   | spin 5us     | p50=    47.52 us | p99=   215.71 us | mean=    58.75 us | cpu/trap=   54.85 us (warden   21.50 + stub   33.35) | traps/s=    16990 | patched   0%
+cpus=1  idle  fault   | spin 2us     | p50=    34.51 us | p99=   131.64 us | mean=    42.02 us | cpu/trap=   38.09 us (warden   14.92 + stub   23.17) | traps/s=    23762 | patched   0%
+cpus=1  idle  fault   | futex        | p50=    27.60 us | p99=    83.69 us | mean=    31.10 us | cpu/trap=   29.57 us (warden   11.26 + stub   18.32) | traps/s=    32098 | patched   0%
+cpus=1  idle  fault   | adapt 50us   | p50=    25.84 us | p99=    78.60 us | mean=    39.15 us | cpu/trap=   28.24 us (warden   10.51 + stub   17.73) | traps/s=    25508 | patched   0%
+cpus=1  idle  fault   | adapt 20us   | p50=    27.25 us | p99=    72.81 us | mean=    31.46 us | cpu/trap=   29.29 us (warden   11.14 + stub   18.15) | traps/s=    31738 | patched   0%
+cpus=1  idle  fault   | adapt 10us   | p50=    25.72 us | p99=    73.21 us | mean=    30.24 us | cpu/trap=   28.75 us (warden   10.70 + stub   18.05) | traps/s=    32998 | patched   0%
+cpus=1  idle  fault   | adapt 5us    | p50=    27.10 us | p99=    91.23 us | mean=    30.87 us | cpu/trap=   29.81 us (warden   11.34 + stub   18.48) | traps/s=    32332 | patched   0%
+cpus=1  idle  mm      | spin 50us    | p50=   116.24 us | p99=   367.66 us | mean=   127.81 us | cpu/trap=  113.30 us (warden   56.39 + stub   56.91) | traps/s=     7820 | patched   0%
+cpus=1  idle  mm      | spin 10us    | p50=    31.39 us | p99=    68.17 us | mean=    34.05 us | cpu/trap=   30.39 us (warden   14.96 + stub   15.43) | traps/s=    29320 | patched   0%
+cpus=1  idle  mm      | spin 5us     | p50=    20.32 us | p99=    53.08 us | mean=    20.78 us | cpu/trap=   20.72 us (warden    9.99 + stub   10.73) | traps/s=    47998 | patched   0%
+cpus=1  idle  mm      | spin 2us     | p50=    13.21 us | p99=    54.45 us | mean=    15.70 us | cpu/trap=   14.84 us (warden    6.99 + stub    7.85) | traps/s=    63458 | patched   0%
+cpus=1  idle  mm      | futex        | p50=    10.28 us | p99=    33.28 us | mean=    12.25 us | cpu/trap=   11.40 us (warden    4.92 + stub    6.48) | traps/s=    81272 | patched   0%
+cpus=1  idle  mm      | adapt 50us   | p50=     9.97 us | p99=   172.43 us | mean=    21.97 us | cpu/trap=   12.00 us (warden    5.09 + stub    6.91) | traps/s=    45932 | patched   0%
+cpus=1  idle  mm      | adapt 20us   | p50=     9.89 us | p99=    41.37 us | mean=    16.92 us | cpu/trap=   11.03 us (warden    4.72 + stub    6.31) | traps/s=    58912 | patched   0%
+cpus=1  idle  mm      | adapt 10us   | p50=    10.01 us | p99=    36.19 us | mean=    11.67 us | cpu/trap=   11.18 us (warden    4.79 + stub    6.39) | traps/s=    85352 | patched   0%
+cpus=1  idle  mm      | adapt 5us    | p50=     9.93 us | p99=    46.37 us | mean=    12.30 us | cpu/trap=   11.11 us (warden    4.73 + stub    6.38) | traps/s=    81005 | patched   0%
+cpus=1  burn  tight   | spin 50us    | p50=   116.52 us | p99=  6066.98 us | mean=   299.17 us | cpu/trap=  114.03 us (warden   56.16 + stub   57.87) | traps/s=     3372 | patched   0%
+cpus=1  burn  tight   | spin 10us    | p50=    33.90 us | p99=  3451.10 us | mean=    92.77 us | cpu/trap=   34.92 us (warden   16.81 + stub   18.11) | traps/s=    10918 | patched   0%
+cpus=1  burn  tight   | spin 5us     | p50=    22.43 us | p99=    57.94 us | mean=    61.90 us | cpu/trap=   22.48 us (warden   10.72 + stub   11.77) | traps/s=    16622 | patched   0%
+cpus=1  burn  tight   | spin 2us     | p50=    16.18 us | p99=    57.87 us | mean=    44.92 us | cpu/trap=   16.58 us (warden    7.43 + stub    9.15) | traps/s=    22440 | patched   0%
+cpus=1  burn  tight   | futex        | p50=    13.14 us | p99=    53.29 us | mean=    39.99 us | cpu/trap=   13.78 us (warden    6.18 + stub    7.60) | traps/s=    24950 | patched   0%
+cpus=1  burn  tight   | adapt 50us   | p50=    13.24 us | p99=    47.08 us | mean=    40.33 us | cpu/trap=   14.55 us (warden    6.47 + stub    8.08) | traps/s=    24760 | patched   0%
+cpus=1  burn  tight   | adapt 20us   | p50=    12.67 us | p99=    38.83 us | mean=    35.85 us | cpu/trap=   12.82 us (warden    5.72 + stub    7.10) | traps/s=    28128 | patched   0%
+cpus=1  burn  tight   | adapt 10us   | p50=    11.33 us | p99=    37.44 us | mean=    35.84 us | cpu/trap=   12.75 us (warden    5.72 + stub    7.03) | traps/s=    28142 | patched   0%
+cpus=1  burn  tight   | adapt 5us    | p50=    13.51 us | p99=    57.77 us | mean=    39.65 us | cpu/trap=   13.66 us (warden    6.09 + stub    7.58) | traps/s=    25300 | patched   0%
+cpus=1  burn  tight   | runsc        | p50=        - us | p99=        - us | mean=    48.18 us | cpu/trap=   15.74 us (children rusage minus a noop run)
+cpus=1  pack  tight   | spin 50us    | p50=   231.29 us | p99=   413.78 us | mean=   237.02 us | cpu/trap=  117.50 us (warden   57.93 + stub   59.57) | traps/s=     8440 | patched   0%
+cpus=1  pack  tight   | spin 10us    | p50=    64.51 us | p99=   152.27 us | mean=    71.63 us | cpu/trap=   33.82 us (warden   16.30 + stub   17.51) | traps/s=    27905 | patched   0%
+cpus=1  pack  tight   | spin 5us     | p50=    42.99 us | p99=    93.73 us | mean=    45.47 us | cpu/trap=   22.63 us (warden   10.58 + stub   12.05) | traps/s=    43942 | patched   0%
+cpus=1  pack  tight   | spin 2us     | p50=    31.66 us | p99=    87.89 us | mean=    39.59 us | cpu/trap=   16.99 us (warden    7.64 + stub    9.35) | traps/s=    50452 | patched   0%
+cpus=1  pack  tight   | futex        | p50=    22.18 us | p99=    67.88 us | mean=    26.09 us | cpu/trap=   12.04 us (warden    5.02 + stub    7.02) | traps/s=    76890 | patched   0%
+cpus=1  pack  tight   | adapt 50us   | p50=    22.21 us | p99=    75.09 us | mean=    24.98 us | cpu/trap=   12.07 us (warden    5.00 + stub    7.07) | traps/s=    79930 | patched   0%
+cpus=1  pack  tight   | adapt 20us   | p50=    23.18 us | p99=    65.77 us | mean=    25.64 us | cpu/trap=   12.42 us (warden    5.12 + stub    7.30) | traps/s=    77850 | patched   0%
+cpus=1  pack  tight   | adapt 10us   | p50=    23.08 us | p99=    67.64 us | mean=    25.91 us | cpu/trap=   12.70 us (warden    5.29 + stub    7.41) | traps/s=    77045 | patched   0%
+cpus=1  pack  tight   | adapt 5us    | p50=    23.56 us | p99=    60.59 us | mean=    25.31 us | cpu/trap=   12.65 us (warden    5.26 + stub    7.39) | traps/s=    78872 | patched   0%
+cpus=1  pack  tight   | runsc        | p50=        - us | p99=        - us | mean=    26.01 us | cpu/trap=    5.66 us (children rusage minus a noop run)
+cpus=1  done | loadavg 56.11 52.82 80.31
+--- 2 CPU(s); SMT siblings of the first: cpu0:[0-1] cpu1:[0-1] ---
+cpus=2  idle  tight   | spin 50us    | p50=     2.20 us | p99=     5.80 us | mean=     2.55 us | cpu/trap=    5.04 us (warden    2.52 + stub    2.52) | traps/s=   386108 | patched   0%
+cpus=2  idle  tight   | spin 10us    | p50=     2.22 us | p99=    86.41 us | mean=     6.25 us | cpu/trap=    8.14 us (warden    4.00 + stub    4.14) | traps/s=   159735 | patched   0%
+cpus=2  idle  tight   | spin 5us     | p50=    17.15 us | p99=    94.94 us | mean=    20.22 us | cpu/trap=   19.26 us (warden    9.57 + stub    9.70) | traps/s=    49332 | patched   0%
+cpus=2  idle  tight   | spin 2us     | p50=    12.31 us | p99=    84.05 us | mean=    15.14 us | cpu/trap=   14.31 us (warden    6.89 + stub    7.42) | traps/s=    65805 | patched   0%
+cpus=2  idle  tight   | futex        | p50=     9.24 us | p99=   101.39 us | mean=    14.95 us | cpu/trap=   13.55 us (warden    6.21 + stub    7.34) | traps/s=    66632 | patched   0%
+cpus=2  idle  tight   | adapt 50us   | p50=     2.07 us | p99=     5.35 us | mean=     2.36 us | cpu/trap=    4.74 us (warden    2.38 + stub    2.37) | traps/s=   416075 | patched   0%
+cpus=2  idle  tight   | adapt 20us   | p50=     1.67 us | p99=    79.87 us | mean=     3.38 us | cpu/trap=    5.15 us (warden    2.55 + stub    2.60) | traps/s=   292825 | patched   0%
+cpus=2  idle  tight   | adapt 10us   | p50=     8.93 us | p99=   112.82 us | mean=    27.94 us | cpu/trap=   24.34 us (warden   11.55 + stub   12.79) | traps/s=    35708 | patched   0%
+cpus=2  idle  tight   | adapt 5us    | p50=     8.95 us | p99=    90.05 us | mean=    11.88 us | cpu/trap=   11.46 us (warden    5.26 + stub    6.19) | traps/s=    83765 | patched   0%
+cpus=2  idle  tight   | runsc        | p50=        - us | p99=        - us | mean=    28.63 us | cpu/trap=   11.86 us (children rusage minus a noop run)
+cpus=2  idle  compute | spin 50us    | p50=   336.40 us | p99=   967.09 us | mean=   397.11 us | cpu/trap=  347.15 us (warden   61.08 + stub  286.07) | traps/s=     2520 | patched   0%
+cpus=2  idle  compute | spin 10us    | p50=   294.83 us | p99=  3664.29 us | mean=   375.29 us | cpu/trap=  314.25 us (warden   21.46 + stub  292.79) | traps/s=     2665 | patched   0%
+cpus=2  idle  compute | spin 5us     | p50=   285.91 us | p99=   454.69 us | mean=   298.82 us | cpu/trap=  297.20 us (warden   15.36 + stub  281.84) | traps/s=     3348 | patched   0%
+cpus=2  idle  compute | spin 2us     | p50=   296.99 us | p99=  5353.75 us | mean=   441.61 us | cpu/trap=  304.68 us (warden   15.98 + stub  288.70) | traps/s=     2265 | patched   0%
+cpus=2  idle  compute | futex        | p50=   296.31 us | p99=  3357.19 us | mean=   364.32 us | cpu/trap=  304.69 us (warden   27.10 + stub  277.60) | traps/s=     2745 | patched   0%
+cpus=2  idle  compute | adapt 50us   | p50=   289.55 us | p99=   529.51 us | mean=   299.81 us | cpu/trap=  286.23 us (warden   31.40 + stub  254.83) | traps/s=     3335 | patched   0%
+cpus=2  idle  compute | adapt 20us   | p50=   258.27 us | p99=   418.34 us | mean=   272.62 us | cpu/trap=  272.16 us (warden    9.13 + stub  263.04) | traps/s=     3668 | patched   0%
+cpus=2  idle  compute | adapt 10us   | p50=   296.46 us | p99=   476.04 us | mean=   305.62 us | cpu/trap=  290.79 us (warden   29.45 + stub  261.35) | traps/s=     3272 | patched   0%
+cpus=2  idle  compute | adapt 5us    | p50=   287.65 us | p99=   421.87 us | mean=   293.61 us | cpu/trap=  282.87 us (warden   26.75 + stub  256.12) | traps/s=     3405 | patched   0%
+cpus=2  idle  burst   | spin 50us    | p50=     3.11 us | p99=  2645.20 us | mean=    79.29 us | cpu/trap=   80.91 us (warden   24.41 + stub   56.50) | traps/s=    12640 | patched   0%
+cpus=2  idle  burst   | spin 10us    | p50=    23.68 us | p99=  2884.28 us | mean=    78.93 us | cpu/trap=   72.89 us (warden   15.12 + stub   57.76) | traps/s=    12675 | patched   0%
+cpus=2  idle  burst   | spin 5us     | p50=    15.98 us | p99=  2760.36 us | mean=    72.99 us | cpu/trap=   65.07 us (warden   11.91 + stub   53.16) | traps/s=    13688 | patched   0%
+cpus=2  idle  burst   | spin 2us     | p50=    69.59 us | p99=  2231.57 us | mean=   104.12 us | cpu/trap=   97.78 us (warden   30.27 + stub   67.50) | traps/s=     9618 | patched   0%
+cpus=2  idle  burst   | futex        | p50=    10.52 us | p99=  2589.16 us | mean=    79.22 us | cpu/trap=   73.09 us (warden   15.42 + stub   57.67) | traps/s=    12640 | patched   0%
+cpus=2  idle  burst   | adapt 50us   | p50=     9.81 us | p99=  2361.94 us | mean=    64.63 us | cpu/trap=   54.30 us (warden    6.82 + stub   47.48) | traps/s=    15520 | patched   0%
+cpus=2  idle  burst   | adapt 20us   | p50=     2.77 us | p99=  2349.64 us | mean=    52.14 us | cpu/trap=   52.51 us (warden    6.84 + stub   45.67) | traps/s=    19200 | patched   0%
+cpus=2  idle  burst   | adapt 10us   | p50=    75.91 us | p99=  2282.24 us | mean=   104.62 us | cpu/trap=   93.94 us (warden   27.76 + stub   66.17) | traps/s=     9548 | patched   0%
+cpus=2  idle  burst   | adapt 5us    | p50=    70.19 us | p99=  2134.58 us | mean=    99.38 us | cpu/trap=   89.08 us (warden   27.29 + stub   61.79) | traps/s=    10050 | patched   0%
+cpus=2  idle  wblock  | spin 50us    | p50=     1.83 us | p99=   121.49 us | mean=    17.44 us | cpu/trap=   19.66 us (warden    9.70 + stub    9.96) | traps/s=    20000 | patched   0%
+cpus=2  idle  wblock  | spin 10us    | p50=     2.08 us | p99=    81.31 us | mean=    11.75 us | cpu/trap=   13.77 us (warden    6.87 + stub    6.90) | traps/s=    22518 | patched   0%
+cpus=2  idle  wblock  | spin 5us     | p50=    18.09 us | p99=    92.98 us | mean=    23.39 us | cpu/trap=   21.17 us (warden   10.41 + stub   10.76) | traps/s=    17452 | patched   0%
+cpus=2  idle  wblock  | spin 2us     | p50=    14.37 us | p99=   125.28 us | mean=    34.82 us | cpu/trap=   32.01 us (warden   15.56 + stub   16.45) | traps/s=    14578 | patched   0%
+cpus=2  idle  wblock  | futex        | p50=     9.20 us | p99=   105.55 us | mean=    22.00 us | cpu/trap=   18.55 us (warden    8.79 + stub    9.76) | traps/s=    16422 | patched   0%
+cpus=2  idle  wblock  | adapt 50us   | p50=     9.05 us | p99=    96.26 us | mean=    17.77 us | cpu/trap=   15.44 us (warden    7.32 + stub    8.12) | traps/s=    19585 | patched   0%
+cpus=2  idle  wblock  | adapt 20us   | p50=     7.56 us | p99=    30.45 us | mean=     8.85 us | cpu/trap=    9.09 us (warden    4.21 + stub    4.88) | traps/s=    24000 | patched   0%
+cpus=2  idle  wblock  | adapt 10us   | p50=     9.26 us | p99=    98.17 us | mean=    16.69 us | cpu/trap=   14.68 us (warden    6.89 + stub    7.78) | traps/s=    19840 | patched   0%
+cpus=2  idle  wblock  | adapt 5us    | p50=    63.37 us | p99=   121.35 us | mean=    51.32 us | cpu/trap=   43.53 us (warden   20.77 + stub   22.76) | traps/s=    11812 | patched   0%
+cpus=2  idle  fault   | spin 50us    | p50=   121.52 us | p99=   245.48 us | mean=   132.37 us | cpu/trap=  209.15 us (warden   76.47 + stub  132.68) | traps/s=     7548 | patched   0%
+cpus=2  idle  fault   | spin 10us    | p50=    74.36 us | p99=   208.60 us | mean=    89.65 us | cpu/trap=   88.03 us (warden   37.93 + stub   50.10) | traps/s=    11145 | patched   0%
+cpus=2  idle  fault   | spin 5us     | p50=    46.84 us | p99=    93.09 us | mean=    47.37 us | cpu/trap=   47.35 us (warden   18.46 + stub   28.90) | traps/s=    21082 | patched   0%
+cpus=2  idle  fault   | spin 2us     | p50=    39.38 us | p99=   246.24 us | mean=    67.12 us | cpu/trap=   62.52 us (warden   26.37 + stub   36.15) | traps/s=    14885 | patched   0%
+cpus=2  idle  fault   | futex        | p50=   169.24 us | p99=   293.37 us | mean=   161.03 us | cpu/trap=  138.95 us (warden   62.61 + stub   76.34) | traps/s=     6205 | patched   0%
+cpus=2  idle  fault   | adapt 50us   | p50=    11.71 us | p99=   136.41 us | mean=    20.43 us | cpu/trap=   34.42 us (warden   11.35 + stub   23.07) | traps/s=    48850 | patched   0%
+cpus=2  idle  fault   | adapt 20us   | p50=   154.51 us | p99=   220.94 us | mean=   153.13 us | cpu/trap=  135.29 us (warden   61.85 + stub   73.44) | traps/s=     6525 | patched   0%
+cpus=2  idle  fault   | adapt 10us   | p50=   145.99 us | p99=   236.01 us | mean=   150.83 us | cpu/trap=  131.86 us (warden   59.07 + stub   72.79) | traps/s=     6625 | patched   0%
+cpus=2  idle  fault   | adapt 5us    | p50=   141.48 us | p99=   228.42 us | mean=   112.47 us | cpu/trap=   96.61 us (warden   42.64 + stub   53.97) | traps/s=     8882 | patched   0%
+cpus=2  idle  mm      | spin 50us    | p50=     2.73 us | p99=    14.46 us | mean=     3.64 us | cpu/trap=    6.53 us (warden    3.26 + stub    3.28) | traps/s=   272088 | patched   0%
+cpus=2  idle  mm      | spin 10us    | p50=     2.52 us | p99=    79.46 us | mean=     5.24 us | cpu/trap=    7.90 us (warden    3.84 + stub    4.06) | traps/s=   189412 | patched   0%
+cpus=2  idle  mm      | spin 5us     | p50=    23.19 us | p99=   125.03 us | mean=    44.30 us | cpu/trap=   42.85 us (warden   20.06 + stub   22.79) | traps/s=    22528 | patched   0%
+cpus=2  idle  mm      | spin 2us     | p50=    70.58 us | p99=   124.31 us | mean=    71.06 us | cpu/trap=   66.28 us (warden   30.69 + stub   35.59) | traps/s=    14050 | patched   0%
+cpus=2  idle  mm      | futex        | p50=    82.44 us | p99=   138.63 us | mean=    80.53 us | cpu/trap=   70.34 us (warden   31.99 + stub   38.35) | traps/s=    12395 | patched   0%
+cpus=2  idle  mm      | adapt 50us   | p50=     2.77 us | p99=    18.45 us | mean=     3.74 us | cpu/trap=    7.00 us (warden    3.48 + stub    3.52) | traps/s=   264505 | patched   0%
+cpus=2  idle  mm      | adapt 20us   | p50=    76.24 us | p99=   146.87 us | mean=    59.25 us | cpu/trap=   51.15 us (warden   23.53 + stub   27.62) | traps/s=    16848 | patched   0%
+cpus=2  idle  mm      | adapt 10us   | p50=     9.71 us | p99=   110.67 us | mean=    21.53 us | cpu/trap=   19.80 us (warden    8.81 + stub   10.99) | traps/s=    46315 | patched   0%
+cpus=2  idle  mm      | adapt 5us    | p50=     9.96 us | p99=    99.78 us | mean=    14.35 us | cpu/trap=   13.67 us (warden    5.98 + stub    7.69) | traps/s=    69422 | patched   0%
+cpus=2  split tight   | spin 50us    | p50=     2.21 us | p99=     5.45 us | mean=     4.31 us | cpu/trap=    5.16 us (warden    2.58 + stub    2.58) | traps/s=   232765 | patched   0%
+cpus=2  split tight   | spin 10us    | p50=     2.14 us | p99=    21.12 us | mean=     4.96 us | cpu/trap=    5.47 us (warden    2.71 + stub    2.76) | traps/s=   200070 | patched   0%
+cpus=2  split tight   | spin 5us     | p50=     2.10 us | p99=    94.01 us | mean=    10.40 us | cpu/trap=   10.25 us (warden    5.02 + stub    5.22) | traps/s=    95818 | patched   0%
+cpus=2  split tight   | spin 2us     | p50=    71.10 us | p99=   127.60 us | mean=    57.85 us | cpu/trap=   51.46 us (warden   25.05 + stub   26.41) | traps/s=    17255 | patched   0%
+cpus=2  split tight   | futex        | p50=    69.98 us | p99=   111.17 us | mean=    72.52 us | cpu/trap=   59.89 us (warden   28.73 + stub   31.16) | traps/s=    13768 | patched   0%
+cpus=2  split tight   | adapt 50us   | p50=     1.94 us | p99=     4.30 us | mean=     2.09 us | cpu/trap=    4.27 us (warden    2.12 + stub    2.14) | traps/s=   470852 | patched   0%
+cpus=2  split tight   | adapt 20us   | p50=     1.54 us | p99=     7.92 us | mean=     1.87 us | cpu/trap=    3.69 us (warden    1.85 + stub    1.85) | traps/s=   524970 | patched   0%
+cpus=2  split tight   | adapt 10us   | p50=    74.58 us | p99=   118.42 us | mean=    70.75 us | cpu/trap=   59.15 us (warden   28.77 + stub   30.38) | traps/s=    14110 | patched   0%
+cpus=2  split tight   | adapt 5us    | p50=    73.10 us | p99=   120.23 us | mean=    76.39 us | cpu/trap=   62.14 us (warden   30.35 + stub   31.79) | traps/s=    13120 | patched   0%
+cpus=2  split burst   | spin 50us    | p50=     1.98 us | p99=  2098.04 us | mean=    38.91 us | cpu/trap=   41.24 us (warden    3.33 + stub   37.92) | traps/s=    25760 | patched   0%
+cpus=2  split burst   | spin 10us    | p50=     1.67 us | p99=  2086.44 us | mean=    40.90 us | cpu/trap=   40.56 us (warden    3.60 + stub   36.97) | traps/s=    24480 | patched   0%
+cpus=2  split burst   | spin 5us     | p50=     2.19 us | p99=  2536.17 us | mean=    65.95 us | cpu/trap=   53.99 us (warden    7.96 + stub   46.03) | traps/s=    15198 | patched   0%
+cpus=2  split burst   | spin 2us     | p50=    76.34 us | p99=  2121.03 us | mean=   102.78 us | cpu/trap=   95.61 us (warden   30.16 + stub   65.45) | traps/s=     9715 | patched   0%
+cpus=2  split burst   | futex        | p50=    72.51 us | p99=  2093.88 us | mean=   104.46 us | cpu/trap=   93.16 us (warden   29.52 + stub   63.63) | traps/s=     9600 | patched   0%
+cpus=2  split burst   | adapt 50us   | p50=     1.74 us | p99=  2075.66 us | mean=    37.05 us | cpu/trap=   40.06 us (warden    3.74 + stub   36.32) | traps/s=    27040 | patched   0%
+cpus=2  split burst   | adapt 20us   | p50=     1.56 us | p99=  2064.87 us | mean=    41.45 us | cpu/trap=   41.72 us (warden    4.33 + stub   37.40) | traps/s=    24160 | patched   0%
+cpus=2  split burst   | adapt 10us   | p50=    75.75 us | p99=  2273.49 us | mean=   122.73 us | cpu/trap=  100.69 us (warden   31.37 + stub   69.31) | traps/s=     8190 | patched   0%
+cpus=2  split burst   | adapt 5us    | p50=    67.97 us | p99=  3084.76 us | mean=   152.95 us | cpu/trap=   99.93 us (warden   28.17 + stub   71.76) | traps/s=     6560 | patched   0%
+cpus=2  split mm      | spin 50us    | p50=     2.83 us | p99=    10.05 us | mean=     3.98 us | cpu/trap=    6.42 us (warden    3.21 + stub    3.21) | traps/s=   248995 | patched   0%
+cpus=2  split mm      | spin 10us    | p50=     2.81 us | p99=    17.81 us | mean=     5.23 us | cpu/trap=    6.53 us (warden    3.27 + stub    3.27) | traps/s=   189788 | patched   0%
+cpus=2  split mm      | spin 5us     | p50=     2.73 us | p99=    34.71 us | mean=     5.25 us | cpu/trap=    7.25 us (warden    3.55 + stub    3.69) | traps/s=   189285 | patched   0%
+cpus=2  split mm      | spin 2us     | p50=    18.48 us | p99=   433.41 us | mean=    58.71 us | cpu/trap=   39.88 us (warden   20.92 + stub   18.96) | traps/s=    17012 | patched   0%
+cpus=2  split mm      | futex        | p50=    22.71 us | p99=   161.09 us | mean=    52.95 us | cpu/trap=   41.20 us (warden   18.86 + stub   22.35) | traps/s=    18860 | patched   0%
+cpus=2  split mm      | adapt 50us   | p50=     2.69 us | p99=     9.69 us | mean=     3.97 us | cpu/trap=    6.00 us (warden    3.00 + stub    3.00) | traps/s=   251338 | patched   0%
+cpus=2  split mm      | adapt 20us   | p50=     3.00 us | p99=    20.37 us | mean=     7.34 us | cpu/trap=    7.02 us (warden    3.53 + stub    3.49) | traps/s=   137238 | patched   0%
+cpus=2  split mm      | adapt 10us   | p50=     2.79 us | p99=    25.52 us | mean=     5.54 us | cpu/trap=    6.79 us (warden    3.39 + stub    3.40) | traps/s=   179372 | patched   0%
+cpus=2  split mm      | adapt 5us    | p50=    20.42 us | p99=   208.37 us | mean=    49.94 us | cpu/trap=   38.67 us (warden   18.03 + stub   20.63) | traps/s=    20010 | patched   0%
+cpus=2  burn  tight   | spin 50us    | p50=   109.00 us | p99=  3353.28 us | mean=   148.54 us | cpu/trap=   93.02 us (warden   47.86 + stub   45.16) | traps/s=     6730 | patched   0%
+cpus=2  burn  tight   | spin 10us    | p50=    22.65 us | p99=    54.15 us | mean=    44.65 us | cpu/trap=   25.96 us (warden   12.17 + stub   13.79) | traps/s=    22585 | patched   0%
+cpus=2  burn  tight   | spin 5us     | p50=    14.04 us | p99=    51.92 us | mean=    31.21 us | cpu/trap=   17.32 us (warden    8.64 + stub    8.68) | traps/s=    31998 | patched   0%
+cpus=2  burn  tight   | spin 2us     | p50=    14.24 us | p99=    60.56 us | mean=    34.33 us | cpu/trap=   19.94 us (warden    8.92 + stub   11.02) | traps/s=    29055 | patched   0%
+cpus=2  burn  tight   | futex        | p50=    10.52 us | p99=    46.67 us | mean=    25.15 us | cpu/trap=   11.92 us (warden    5.19 + stub    6.73) | traps/s=    39692 | patched   0%
+cpus=2  burn  tight   | adapt 50us   | p50=    10.77 us | p99=    34.94 us | mean=    25.34 us | cpu/trap=   12.02 us (warden    5.25 + stub    6.76) | traps/s=    39400 | patched   0%
+cpus=2  burn  tight   | adapt 20us   | p50=    10.90 us | p99=    35.55 us | mean=    32.70 us | cpu/trap=   11.97 us (warden    5.24 + stub    6.73) | traps/s=    30540 | patched   0%
+cpus=2  burn  tight   | adapt 10us   | p50=    10.71 us | p99=    26.48 us | mean=    27.96 us | cpu/trap=   10.56 us (warden    4.64 + stub    5.92) | traps/s=    36072 | patched   0%
+cpus=2  burn  tight   | adapt 5us    | p50=     7.50 us | p99=    25.35 us | mean=    15.58 us | cpu/trap=    8.52 us (warden    3.53 + stub    4.99) | traps/s=    64015 | patched   0%
+cpus=2  burn  tight   | runsc        | p50=        - us | p99=        - us | mean=    34.87 us | cpu/trap=    7.13 us (children rusage minus a noop run)
+cpus=2  pack  tight   | spin 50us    | p50=     1.61 us | p99=   328.83 us | mean=    31.58 us | cpu/trap=   15.97 us (warden    7.92 + stub    8.05) | traps/s=   125880 | patched   0%
+cpus=2  pack  tight   | spin 10us    | p50=    57.40 us | p99=   107.87 us | mean=    59.46 us | cpu/trap=   29.74 us (warden   14.33 + stub   15.41) | traps/s=    67248 | patched   0%
+cpus=2  pack  tight   | spin 5us     | p50=    36.95 us | p99=   111.63 us | mean=    34.45 us | cpu/trap=   17.24 us (warden    8.16 + stub    9.09) | traps/s=   116010 | patched   0%
+cpus=2  pack  tight   | spin 2us     | p50=    25.43 us | p99=    63.49 us | mean=    27.51 us | cpu/trap=   13.78 us (warden    6.27 + stub    7.51) | traps/s=   145175 | patched   0%
+cpus=2  pack  tight   | futex        | p50=    18.82 us | p99=    47.30 us | mean=    20.19 us | cpu/trap=   10.11 us (warden    4.17 + stub    5.94) | traps/s=   197800 | patched   0%
+cpus=2  pack  tight   | adapt 50us   | p50=    20.72 us | p99=    55.44 us | mean=    22.59 us | cpu/trap=   11.29 us (warden    4.67 + stub    6.63) | traps/s=   176798 | patched   0%
+cpus=2  pack  tight   | adapt 20us   | p50=    18.39 us | p99=    62.26 us | mean=    20.00 us | cpu/trap=    9.99 us (warden    4.27 + stub    5.72) | traps/s=   199620 | patched   0%
+cpus=2  pack  tight   | adapt 10us   | p50=    17.93 us | p99=    41.04 us | mean=    18.37 us | cpu/trap=    9.20 us (warden    3.72 + stub    5.48) | traps/s=   217418 | patched   0%
+cpus=2  pack  tight   | adapt 5us    | p50=    16.84 us | p99=    40.12 us | mean=    17.24 us | cpu/trap=    8.64 us (warden    3.54 + stub    5.10) | traps/s=   231540 | patched   0%
+cpus=2  pack  tight   | runsc        | p50=        - us | p99=        - us | mean=    29.83 us | cpu/trap=   13.40 us (children rusage minus a noop run)
+cpus=2  done | loadavg 43.37 49.91 77.88
+--- 4 CPU(s); SMT siblings of the first: cpu0:[0-1] cpu1:[0-1] cpu2:[2-3] cpu3:[2-3] ---
+cpus=4  idle  tight   | spin 50us    | p50=     1.54 us | p99=     4.69 us | mean=     1.70 us | cpu/trap=    3.46 us (warden    1.73 + stub    1.73) | traps/s=   576980 | patched   0%
+cpus=4  idle  tight   | spin 10us    | p50=     1.56 us | p99=     8.61 us | mean=     2.04 us | cpu/trap=    3.88 us (warden    1.93 + stub    1.95) | traps/s=   482608 | patched   0%
+cpus=4  idle  tight   | spin 5us     | p50=     1.74 us | p99=    93.70 us | mean=    15.81 us | cpu/trap=   16.96 us (warden    8.22 + stub    8.75) | traps/s=    63045 | patched   0%
+cpus=4  idle  tight   | spin 2us     | p50=    66.83 us | p99=   125.55 us | mean=    63.65 us | cpu/trap=   58.49 us (warden   28.59 + stub   29.90) | traps/s=    15685 | patched   0%
+cpus=4  idle  tight   | futex        | p50=    60.34 us | p99=   128.88 us | mean=    63.10 us | cpu/trap=   53.67 us (warden   25.98 + stub   27.69) | traps/s=    15818 | patched   0%
+cpus=4  idle  tight   | adapt 50us   | p50=     1.53 us | p99=     7.50 us | mean=     1.74 us | cpu/trap=    3.53 us (warden    1.77 + stub    1.76) | traps/s=   564805 | patched   0%
+cpus=4  idle  tight   | adapt 20us   | p50=     1.54 us | p99=     7.91 us | mean=     1.72 us | cpu/trap=    3.47 us (warden    1.73 + stub    1.73) | traps/s=   571912 | patched   0%
+cpus=4  idle  tight   | adapt 10us   | p50=    62.21 us | p99=   107.66 us | mean=    63.73 us | cpu/trap=   55.33 us (warden   25.97 + stub   29.36) | traps/s=    15665 | patched   0%
+cpus=4  idle  tight   | adapt 5us    | p50=    63.34 us | p99=   112.78 us | mean=    65.78 us | cpu/trap=   56.64 us (warden   27.02 + stub   29.62) | traps/s=    15175 | patched   0%
+cpus=4  idle  tight   | runsc        | p50=        - us | p99=        - us | mean=     3.94 us | cpu/trap=    7.86 us (children rusage minus a noop run)
+cpus=4  idle  compute | spin 50us    | p50=   235.85 us | p99=   347.91 us | mean=   244.89 us | cpu/trap=  306.40 us (warden   62.42 + stub  243.98) | traps/s=     4082 | patched   0%
+cpus=4  idle  compute | spin 10us    | p50=   262.71 us | p99=   425.32 us | mean=   272.16 us | cpu/trap=  278.95 us (warden   36.22 + stub  242.73) | traps/s=     3672 | patched   0%
+cpus=4  idle  compute | spin 5us     | p50=   266.82 us | p99=   835.77 us | mean=   295.74 us | cpu/trap=  273.22 us (warden   19.51 + stub  253.70) | traps/s=     3382 | patched   0%
+cpus=4  idle  compute | spin 2us     | p50=   268.57 us | p99=   460.61 us | mean=   285.21 us | cpu/trap=  279.59 us (warden   11.87 + stub  267.72) | traps/s=     3505 | patched   0%
+cpus=4  idle  compute | futex        | p50=   274.73 us | p99=   484.09 us | mean=   295.86 us | cpu/trap=  284.63 us (warden    9.79 + stub  274.84) | traps/s=     3380 | patched   0%
+cpus=4  idle  compute | adapt 50us   | p50=   277.77 us | p99=   714.18 us | mean=   300.90 us | cpu/trap=  278.01 us (warden   18.53 + stub  259.48) | traps/s=     3322 | patched   0%
+cpus=4  idle  compute | adapt 20us   | p50=   292.45 us | p99=   598.56 us | mean=   309.04 us | cpu/trap=  288.15 us (warden   33.86 + stub  254.29) | traps/s=     3235 | patched   0%
+cpus=4  idle  compute | adapt 10us   | p50=   271.34 us | p99=   509.12 us | mean=   285.54 us | cpu/trap=  271.77 us (warden   31.63 + stub  240.14) | traps/s=     3502 | patched   0%
+cpus=4  idle  compute | adapt 5us    | p50=   279.35 us | p99=   432.34 us | mean=   288.54 us | cpu/trap=  275.06 us (warden   32.57 + stub  242.49) | traps/s=     3465 | patched   0%
+cpus=4  idle  burst   | spin 50us    | p50=     2.07 us | p99=  2146.23 us | mean=    47.37 us | cpu/trap=   50.17 us (warden    7.86 + stub   42.31) | traps/s=    21120 | patched   0%
+cpus=4  idle  burst   | spin 10us    | p50=     1.97 us | p99=  2132.33 us | mean=    43.37 us | cpu/trap=   45.40 us (warden    5.51 + stub   39.90) | traps/s=    23040 | patched   0%
+cpus=4  idle  burst   | spin 5us     | p50=    15.79 us | p99=  2545.61 us | mean=    70.07 us | cpu/trap=   68.06 us (warden   14.44 + stub   53.62) | traps/s=    14322 | patched   0%
+cpus=4  idle  burst   | spin 2us     | p50=    12.11 us | p99=  2389.24 us | mean=    60.51 us | cpu/trap=   57.95 us (warden   10.24 + stub   47.72) | traps/s=    16510 | patched   0%
+cpus=4  idle  burst   | futex        | p50=    74.67 us | p99=  2389.36 us | mean=    98.07 us | cpu/trap=   88.46 us (warden   24.32 + stub   64.14) | traps/s=    10240 | patched   0%
+cpus=4  idle  burst   | adapt 50us   | p50=     2.77 us | p99=  2218.71 us | mean=    43.77 us | cpu/trap=   45.36 us (warden    4.59 + stub   40.77) | traps/s=    22880 | patched   0%
+cpus=4  idle  burst   | adapt 20us   | p50=     9.95 us | p99=  2383.15 us | mean=    67.12 us | cpu/trap=   60.81 us (warden   10.69 + stub   50.13) | traps/s=    14885 | patched   0%
+cpus=4  idle  burst   | adapt 10us   | p50=    74.54 us | p99=  2298.91 us | mean=    95.19 us | cpu/trap=   86.07 us (warden   24.27 + stub   61.80) | traps/s=    10492 | patched   0%
+cpus=4  idle  burst   | adapt 5us    | p50=    75.64 us | p99=  2314.56 us | mean=    97.05 us | cpu/trap=   87.50 us (warden   24.33 + stub   63.17) | traps/s=    10340 | patched   0%
+cpus=4  idle  wblock  | spin 50us    | p50=     2.12 us | p99=   129.08 us | mean=    22.34 us | cpu/trap=   25.35 us (warden   12.66 + stub   12.69) | traps/s=    18182 | patched   0%
+cpus=4  idle  wblock  | spin 10us    | p50=     1.96 us | p99=    92.45 us | mean=     9.25 us | cpu/trap=   11.17 us (warden    5.61 + stub    5.57) | traps/s=    23468 | patched   0%
+cpus=4  idle  wblock  | spin 5us     | p50=    18.52 us | p99=   115.53 us | mean=    26.78 us | cpu/trap=   24.81 us (warden   12.28 + stub   12.53) | traps/s=    16175 | patched   0%
+cpus=4  idle  wblock  | spin 2us     | p50=    13.49 us | p99=   147.66 us | mean=    36.52 us | cpu/trap=   30.95 us (warden   15.11 + stub   15.84) | traps/s=    13995 | patched   0%
+cpus=4  idle  wblock  | futex        | p50=    73.19 us | p99=   142.44 us | mean=    64.04 us | cpu/trap=   53.68 us (warden   25.95 + stub   27.73) | traps/s=    10240 | patched   0%
+cpus=4  idle  wblock  | adapt 50us   | p50=     1.57 us | p99=    45.40 us | mean=     3.10 us | cpu/trap=    6.15 us (warden    3.04 + stub    3.11) | traps/s=    28000 | patched   0%
+cpus=4  idle  wblock  | adapt 20us   | p50=     1.73 us | p99=    95.86 us | mean=    14.54 us | cpu/trap=   15.12 us (warden    7.63 + stub    7.49) | traps/s=    21188 | patched   0%
+cpus=4  idle  wblock  | adapt 10us   | p50=    69.23 us | p99=   132.78 us | mean=    70.99 us | cpu/trap=   60.53 us (warden   29.16 + stub   31.37) | traps/s=     9650 | patched   0%
+cpus=4  idle  wblock  | adapt 5us    | p50=    15.08 us | p99=   125.35 us | mean=    43.91 us | cpu/trap=   36.68 us (warden   17.52 + stub   19.16) | traps/s=    12892 | patched   0%
+cpus=4  idle  fault   | spin 50us    | p50=     6.99 us | p99=   122.29 us | mean=    10.86 us | cpu/trap=   28.46 us (warden    9.55 + stub   18.90) | traps/s=    91775 | patched   0%
+cpus=4  idle  fault   | spin 10us    | p50=   158.84 us | p99=   251.02 us | mean=   156.43 us | cpu/trap=  173.83 us (warden   78.85 + stub   94.99) | traps/s=     6388 | patched   0%
+cpus=4  idle  fault   | spin 5us     | p50=   163.74 us | p99=   270.84 us | mean=   148.39 us | cpu/trap=  143.92 us (warden   64.45 + stub   79.48) | traps/s=     6735 | patched   0%
+cpus=4  idle  fault   | spin 2us     | p50=    37.47 us | p99=   239.82 us | mean=    72.75 us | cpu/trap=   67.52 us (warden   28.88 + stub   38.64) | traps/s=    13732 | patched   0%
+cpus=4  idle  fault   | futex        | p50=    26.98 us | p99=   258.81 us | mean=    59.74 us | cpu/trap=   50.05 us (warden   21.44 + stub   28.61) | traps/s=    16722 | patched   0%
+cpus=4  idle  fault   | adapt 50us   | p50=     6.85 us | p99=    99.87 us | mean=     9.95 us | cpu/trap=   26.40 us (warden    9.32 + stub   17.08) | traps/s=   100172 | patched   0%
+cpus=4  idle  fault   | adapt 20us   | p50=   153.61 us | p99=   234.43 us | mean=   154.93 us | cpu/trap=  134.79 us (warden   62.17 + stub   72.62) | traps/s=     6450 | patched   0%
+cpus=4  idle  fault   | adapt 10us   | p50=   177.97 us | p99=   346.26 us | mean=   180.87 us | cpu/trap=  148.02 us (warden   67.03 + stub   80.99) | traps/s=     5525 | patched   0%
+cpus=4  idle  fault   | adapt 5us    | p50=   179.56 us | p99=   323.62 us | mean=   165.81 us | cpu/trap=  136.82 us (warden   61.69 + stub   75.14) | traps/s=     6028 | patched   0%
+cpus=4  idle  mm      | spin 50us    | p50=     2.62 us | p99=    12.13 us | mean=     3.23 us | cpu/trap=    6.20 us (warden    3.11 + stub    3.09) | traps/s=   306218 | patched   0%
+cpus=4  idle  mm      | spin 10us    | p50=     2.54 us | p99=    71.05 us | mean=     4.01 us | cpu/trap=    6.95 us (warden    3.39 + stub    3.56) | traps/s=   247115 | patched   0%
+cpus=4  idle  mm      | spin 5us     | p50=     3.41 us | p99=   118.76 us | mean=    23.91 us | cpu/trap=   24.70 us (warden   11.61 + stub   13.09) | traps/s=    41715 | patched   0%
+cpus=4  idle  mm      | spin 2us     | p50=    77.22 us | p99=   135.63 us | mean=    60.72 us | cpu/trap=   55.55 us (warden   26.17 + stub   29.38) | traps/s=    16440 | patched   0%
+cpus=4  idle  mm      | futex        | p50=     9.53 us | p99=   111.40 us | mean=    20.26 us | cpu/trap=   18.25 us (warden    8.17 + stub   10.08) | traps/s=    49218 | patched   0%
+cpus=4  idle  mm      | adapt 50us   | p50=     2.67 us | p99=     8.96 us | mean=     3.02 us | cpu/trap=    6.03 us (warden    3.01 + stub    3.02) | traps/s=   326948 | patched   0%
+cpus=4  idle  mm      | adapt 20us   | p50=     3.97 us | p99=   108.62 us | mean=    14.18 us | cpu/trap=   13.88 us (warden    6.48 + stub    7.40) | traps/s=    70302 | patched   0%
+cpus=4  idle  mm      | adapt 10us   | p50=    11.45 us | p99=   132.93 us | mean=    36.39 us | cpu/trap=   30.81 us (warden   14.03 + stub   16.77) | traps/s=    27422 | patched   0%
+cpus=4  idle  mm      | adapt 5us    | p50=     9.90 us | p99=    51.60 us | mean=    11.99 us | cpu/trap=   11.19 us (warden    4.76 + stub    6.43) | traps/s=    83072 | patched   0%
+cpus=4  split tight   | spin 50us    | p50=     2.10 us | p99=     9.03 us | mean=     5.38 us | cpu/trap=    5.40 us (warden    2.70 + stub    2.70) | traps/s=   180422 | patched   0%
+cpus=4  split tight   | spin 10us    | p50=     2.31 us | p99=    18.64 us | mean=     9.24 us | cpu/trap=    5.69 us (warden    2.85 + stub    2.85) | traps/s=   107762 | patched   0%
+cpus=4  split tight   | spin 5us     | p50=     2.09 us | p99=    32.69 us | mean=    10.33 us | cpu/trap=    5.52 us (warden    2.75 + stub    2.77) | traps/s=    97240 | patched   0%
+cpus=4  split tight   | spin 2us     | p50=    54.95 us | p99=   392.89 us | mean=    53.80 us | cpu/trap=   40.84 us (warden   20.46 + stub   20.38) | traps/s=    18555 | patched   0%
+cpus=4  split tight   | futex        | p50=    74.29 us | p99=   225.65 us | mean=    81.39 us | cpu/trap=   61.44 us (warden   30.94 + stub   30.50) | traps/s=    12265 | patched   0%
+cpus=4  split tight   | adapt 50us   | p50=     1.84 us | p99=     5.08 us | mean=     2.12 us | cpu/trap=    4.29 us (warden    2.15 + stub    2.15) | traps/s=   463408 | patched   0%
+cpus=4  split tight   | adapt 20us   | p50=     1.67 us | p99=    79.64 us | mean=     4.29 us | cpu/trap=    5.51 us (warden    2.75 + stub    2.76) | traps/s=   231052 | patched   0%
+cpus=4  split tight   | adapt 10us   | p50=     2.00 us | p99=   144.60 us | mean=    30.96 us | cpu/trap=   24.91 us (warden   12.16 + stub   12.75) | traps/s=    32220 | patched   0%
+cpus=4  split tight   | adapt 5us    | p50=    15.99 us | p99=   803.29 us | mean=    59.82 us | cpu/trap=   29.38 us (warden   15.29 + stub   14.09) | traps/s=    16822 | patched   0%
+cpus=4  split burst   | spin 50us    | p50=     2.02 us | p99=  2379.91 us | mean=    41.57 us | cpu/trap=   43.91 us (warden    3.51 + stub   40.40) | traps/s=    24160 | patched   0%
+cpus=4  split burst   | spin 10us    | p50=     1.57 us | p99=  2096.38 us | mean=    38.32 us | cpu/trap=   39.35 us (warden    3.24 + stub   36.11) | traps/s=    26080 | patched   0%
+cpus=4  split burst   | spin 5us     | p50=     1.57 us | p99=  2041.27 us | mean=    55.30 us | cpu/trap=   56.13 us (warden   12.01 + stub   44.12) | traps/s=    18062 | patched   0%
+cpus=4  split burst   | spin 2us     | p50=    60.24 us | p99=  2049.19 us | mean=    86.02 us | cpu/trap=   81.92 us (warden   24.74 + stub   57.18) | traps/s=    11610 | patched   0%
+cpus=4  split burst   | futex        | p50=    64.32 us | p99=  2275.07 us | mean=   119.96 us | cpu/trap=   91.36 us (warden   30.58 + stub   60.77) | traps/s=     8328 | patched   0%
+cpus=4  split burst   | adapt 50us   | p50=     2.13 us | p99=  2677.40 us | mean=    63.20 us | cpu/trap=   50.27 us (warden    4.93 + stub   45.34) | traps/s=    15840 | patched   0%
+cpus=4  split burst   | adapt 20us   | p50=     2.02 us | p99=  2520.04 us | mean=    58.06 us | cpu/trap=   47.78 us (warden    4.82 + stub   42.97) | traps/s=    17295 | patched   0%
+cpus=4  split burst   | adapt 10us   | p50=    16.85 us | p99=  2969.65 us | mean=   114.31 us | cpu/trap=   73.41 us (warden   17.90 + stub   55.51) | traps/s=     8742 | patched   0%
+cpus=4  split burst   | adapt 5us    | p50=    73.38 us | p99=  2212.92 us | mean=   114.21 us | cpu/trap=   99.26 us (warden   30.75 + stub   68.50) | traps/s=     8745 | patched   0%
+cpus=4  split mm      | spin 50us    | p50=     2.26 us | p99=     7.02 us | mean=     2.44 us | cpu/trap=    4.88 us (warden    2.43 + stub    2.45) | traps/s=   404845 | patched   0%
+cpus=4  split mm      | spin 10us    | p50=     2.08 us | p99=     8.06 us | mean=     2.70 us | cpu/trap=    5.02 us (warden    2.47 + stub    2.55) | traps/s=   366845 | patched   0%
+cpus=4  split mm      | spin 5us     | p50=     2.06 us | p99=    82.16 us | mean=    12.28 us | cpu/trap=   14.05 us (warden    6.62 + stub    7.44) | traps/s=    81745 | patched   0%
+cpus=4  split mm      | spin 2us     | p50=    22.81 us | p99=   470.15 us | mean=    59.48 us | cpu/trap=   39.24 us (warden   18.50 + stub   20.74) | traps/s=    16792 | patched   0%
+cpus=4  split mm      | futex        | p50=    75.09 us | p99=   192.86 us | mean=    90.54 us | cpu/trap=   65.61 us (warden   30.82 + stub   34.79) | traps/s=    11030 | patched   0%
+cpus=4  split mm      | adapt 50us   | p50=     1.99 us | p99=     5.59 us | mean=     2.17 us | cpu/trap=    4.34 us (warden    2.16 + stub    2.18) | traps/s=   455115 | patched   0%
+cpus=4  split mm      | adapt 20us   | p50=     2.08 us | p99=     6.66 us | mean=     2.49 us | cpu/trap=    4.67 us (warden    2.31 + stub    2.35) | traps/s=   396902 | patched   0%
+cpus=4  split mm      | adapt 10us   | p50=    65.56 us | p99=   161.86 us | mean=    66.12 us | cpu/trap=   54.35 us (warden   25.53 + stub   28.82) | traps/s=    15100 | patched   0%
+cpus=4  split mm      | adapt 5us    | p50=    67.26 us | p99=   161.49 us | mean=    85.54 us | cpu/trap=   60.56 us (warden   27.14 + stub   33.42) | traps/s=    11675 | patched   0%
+cpus=4  burn  tight   | spin 50us    | p50=     2.05 us | p99=   145.48 us | mean=    79.20 us | cpu/trap=   32.34 us (warden   16.02 + stub   16.32) | traps/s=    12620 | patched   0%
+cpus=4  burn  tight   | spin 10us    | p50=    31.00 us | p99=    63.54 us | mean=    64.35 us | cpu/trap=   28.38 us (warden   14.40 + stub   13.98) | traps/s=    15530 | patched   0%
+cpus=4  burn  tight   | spin 5us     | p50=    20.85 us | p99=    42.74 us | mean=    41.23 us | cpu/trap=   15.34 us (warden    7.39 + stub    7.95) | traps/s=    24710 | patched   0%
+cpus=4  burn  tight   | spin 2us     | p50=    17.76 us | p99=    46.21 us | mean=    47.03 us | cpu/trap=   17.00 us (warden    7.65 + stub    9.35) | traps/s=    21448 | patched   0%
+cpus=4  burn  tight   | futex        | p50=    12.60 us | p99=    34.66 us | mean=    29.84 us | cpu/trap=   12.20 us (warden    5.35 + stub    6.85) | traps/s=    33462 | patched   0%
+cpus=4  burn  tight   | adapt 50us   | p50=    10.31 us | p99=    34.22 us | mean=    23.70 us | cpu/trap=   11.86 us (warden    5.12 + stub    6.74) | traps/s=    42100 | patched   0%
+cpus=4  burn  tight   | adapt 20us   | p50=    10.25 us | p99=    37.95 us | mean=    23.27 us | cpu/trap=   11.40 us (warden    4.93 + stub    6.47) | traps/s=    42895 | patched   0%
+cpus=4  burn  tight   | adapt 10us   | p50=     6.95 us | p99=    20.31 us | mean=     7.81 us | cpu/trap=    7.81 us (warden    3.48 + stub    4.33) | traps/s=   127422 | patched   0%
+cpus=4  burn  tight   | adapt 5us    | p50=     7.30 us | p99=    21.46 us | mean=    11.79 us | cpu/trap=    7.89 us (warden    3.43 + stub    4.46) | traps/s=    84592 | patched   0%
+cpus=4  burn  tight   | runsc        | p50=        - us | p99=        - us | mean=    50.29 us | cpu/trap=   18.64 us (children rusage minus a noop run)
+cpus=4  pack  tight   | spin 50us    | p50=     2.09 us | p99=   117.41 us | mean=    14.56 us | cpu/trap=    7.33 us (warden    3.68 + stub    3.65) | traps/s=   545002 | patched   0%
+cpus=4  pack  tight   | spin 10us    | p50=     2.40 us | p99=   182.25 us | mean=    32.12 us | cpu/trap=   16.09 us (warden    7.75 + stub    8.33) | traps/s=   248925 | patched   0%
+cpus=4  pack  tight   | spin 5us     | p50=    24.12 us | p99=   115.28 us | mean=    30.26 us | cpu/trap=   15.07 us (warden    7.12 + stub    7.94) | traps/s=   264155 | patched   0%
+cpus=4  pack  tight   | spin 2us     | p50=    26.10 us | p99=    73.70 us | mean=    26.76 us | cpu/trap=   13.40 us (warden    6.10 + stub    7.30) | traps/s=   298608 | patched   0%
+cpus=4  pack  tight   | futex        | p50=    18.70 us | p99=    66.32 us | mean=    21.49 us | cpu/trap=   10.76 us (warden    4.59 + stub    6.16) | traps/s=   371548 | patched   0%
+cpus=4  pack  tight   | adapt 50us   | p50=    19.92 us | p99=    55.64 us | mean=    21.29 us | cpu/trap=   10.73 us (warden    4.46 + stub    6.27) | traps/s=   374958 | patched   0%
+cpus=4  pack  tight   | adapt 20us   | p50=    17.51 us | p99=    61.14 us | mean=    19.00 us | cpu/trap=    9.58 us (warden    4.08 + stub    5.49) | traps/s=   420262 | patched   0%
+cpus=4  pack  tight   | adapt 10us   | p50=     7.74 us | p99=    60.62 us | mean=    17.38 us | cpu/trap=    8.70 us (warden    3.76 + stub    4.94) | traps/s=   459340 | patched   0%
+cpus=4  pack  tight   | adapt 5us    | p50=    19.68 us | p99=    46.97 us | mean=    20.58 us | cpu/trap=   10.31 us (warden    4.24 + stub    6.07) | traps/s=   387970 | patched   0%
+cpus=4  pack  tight   | runsc        | p50=        - us | p99=        - us | mean=    30.90 us | cpu/trap=   14.07 us (children rusage minus a noop run)
+cpus=4  done | loadavg 32.35 45.74 74.98
+--- 32 CPU(s); SMT siblings of the first: cpu0:[0-1] cpu1:[0-1] cpu2:[2-3] cpu3:[2-3] ---
+cpus=32 idle  tight   | spin 50us    | p50=     1.57 us | p99=     7.00 us | mean=     1.83 us | cpu/trap=    3.72 us (warden    1.86 + stub    1.86) | traps/s=   537540 | patched   0%
+cpus=32 idle  tight   | spin 10us    | p50=     1.56 us | p99=     8.27 us | mean=     2.05 us | cpu/trap=    3.93 us (warden    1.95 + stub    1.97) | traps/s=   480202 | patched   0%
+cpus=32 idle  tight   | spin 5us     | p50=     1.58 us | p99=    85.29 us | mean=    11.36 us | cpu/trap=   12.94 us (warden    6.36 + stub    6.59) | traps/s=    87655 | patched   0%
+cpus=32 idle  tight   | spin 2us     | p50=    58.81 us | p99=   115.36 us | mean=    44.43 us | cpu/trap=   41.72 us (warden   20.04 + stub   21.67) | traps/s=    22465 | patched   0%
+cpus=32 idle  tight   | futex        | p50=    61.30 us | p99=   105.67 us | mean=    64.11 us | cpu/trap=   55.27 us (warden   26.60 + stub   28.67) | traps/s=    15570 | patched   0%
+cpus=32 idle  tight   | adapt 50us   | p50=     1.54 us | p99=     7.56 us | mean=     1.69 us | cpu/trap=    3.42 us (warden    1.72 + stub    1.70) | traps/s=   582020 | patched   0%
+cpus=32 idle  tight   | adapt 20us   | p50=     1.55 us | p99=     8.03 us | mean=     2.01 us | cpu/trap=    3.83 us (warden    1.91 + stub    1.92) | traps/s=   491618 | patched   0%
+cpus=32 idle  tight   | adapt 10us   | p50=    71.95 us | p99=   119.31 us | mean=    72.09 us | cpu/trap=   61.34 us (warden   29.57 + stub   31.77) | traps/s=    13848 | patched   0%
+cpus=32 idle  tight   | adapt 5us    | p50=    81.15 us | p99=   141.01 us | mean=    78.32 us | cpu/trap=   66.34 us (warden   32.29 + stub   34.05) | traps/s=    12745 | patched   0%
+cpus=32 idle  tight   | runsc        | p50=        - us | p99=        - us | mean=     3.26 us | cpu/trap=    7.08 us (children rusage minus a noop run)
+cpus=32 idle  compute | spin 50us    | p50=   243.96 us | p99=   346.66 us | mean=   251.75 us | cpu/trap=  315.20 us (warden   64.35 + stub  250.85) | traps/s=     3970 | patched   0%
+cpus=32 idle  compute | spin 10us    | p50=   271.25 us | p99=   446.50 us | mean=   276.03 us | cpu/trap=  286.44 us (warden   37.23 + stub  249.21) | traps/s=     3622 | patched   0%
+cpus=32 idle  compute | spin 5us     | p50=   275.41 us | p99=   400.02 us | mean=   281.48 us | cpu/trap=  280.45 us (warden   37.84 + stub  242.60) | traps/s=     3552 | patched   0%
+cpus=32 idle  compute | spin 2us     | p50=   278.29 us | p99=   414.19 us | mean=   284.76 us | cpu/trap=  277.29 us (warden   35.26 + stub  242.02) | traps/s=     3510 | patched   0%
+cpus=32 idle  compute | futex        | p50=   276.97 us | p99=   373.48 us | mean=   283.03 us | cpu/trap=  270.82 us (warden   32.19 + stub  238.63) | traps/s=     3532 | patched   0%
+cpus=32 idle  compute | adapt 50us   | p50=   272.80 us | p99=   485.05 us | mean=   280.62 us | cpu/trap=  269.20 us (warden   31.09 + stub  238.11) | traps/s=     3562 | patched   0%
+cpus=32 idle  compute | adapt 20us   | p50=   272.65 us | p99=   436.40 us | mean=   279.81 us | cpu/trap=  268.74 us (warden   31.25 + stub  237.49) | traps/s=     3572 | patched   0%
+cpus=32 idle  compute | adapt 10us   | p50=   273.92 us | p99=   379.95 us | mean=   280.44 us | cpu/trap=  269.42 us (warden   31.29 + stub  238.12) | traps/s=     3565 | patched   0%
+cpus=32 idle  compute | adapt 5us    | p50=   275.52 us | p99=   518.56 us | mean=   284.91 us | cpu/trap=  273.26 us (warden   32.03 + stub  241.23) | traps/s=     3510 | patched   0%
+cpus=32 idle  burst   | spin 50us    | p50=     1.53 us | p99=  2057.64 us | mean=    34.25 us | cpu/trap=   37.04 us (warden    2.77 + stub   34.27) | traps/s=    29280 | patched   0%
+cpus=32 idle  burst   | spin 10us    | p50=     1.57 us | p99=  2066.27 us | mean=    37.05 us | cpu/trap=   39.36 us (warden    3.16 + stub   36.21) | traps/s=    27040 | patched   0%
+cpus=32 idle  burst   | spin 5us     | p50=    56.76 us | p99=  2082.53 us | mean=    69.67 us | cpu/trap=   71.29 us (warden   18.65 + stub   52.63) | traps/s=    14400 | patched   0%
+cpus=32 idle  burst   | spin 2us     | p50=    61.26 us | p99=  2045.59 us | mean=    90.61 us | cpu/trap=   86.29 us (warden   26.56 + stub   59.73) | traps/s=    11038 | patched   0%
+cpus=32 idle  burst   | futex        | p50=    61.76 us | p99=  2069.86 us | mean=    96.29 us | cpu/trap=   87.45 us (warden   27.20 + stub   60.25) | traps/s=    10372 | patched   0%
+cpus=32 idle  burst   | adapt 50us   | p50=     1.51 us | p99=  1992.68 us | mean=    33.90 us | cpu/trap=   36.64 us (warden    3.09 + stub   33.55) | traps/s=    29600 | patched   0%
+cpus=32 idle  burst   | adapt 20us   | p50=     1.51 us | p99=  1993.35 us | mean=    34.30 us | cpu/trap=   36.58 us (warden    2.87 + stub   33.71) | traps/s=    29128 | patched   0%
+cpus=32 idle  burst   | adapt 10us   | p50=    60.06 us | p99=  2012.90 us | mean=    92.75 us | cpu/trap=   84.66 us (warden   25.84 + stub   58.81) | traps/s=    10770 | patched   0%
+cpus=32 idle  burst   | adapt 5us    | p50=    58.08 us | p99=  1997.51 us | mean=    89.50 us | cpu/trap=   82.27 us (warden   24.58 + stub   57.69) | traps/s=    11160 | patched   0%
+cpus=32 idle  wblock  | spin 50us    | p50=     1.48 us | p99=    36.60 us | mean=     2.44 us | cpu/trap=    5.48 us (warden    2.63 + stub    2.85) | traps/s=    28480 | patched   0%
+cpus=32 idle  wblock  | spin 10us    | p50=     1.48 us | p99=    66.40 us | mean=     3.59 us | cpu/trap=    5.98 us (warden    3.05 + stub    2.93) | traps/s=    27680 | patched   0%
+cpus=32 idle  wblock  | spin 5us     | p50=     2.00 us | p99=    89.96 us | mean=    27.78 us | cpu/trap=   30.24 us (warden   14.29 + stub   15.95) | traps/s=    16602 | patched   0%
+cpus=32 idle  wblock  | spin 2us     | p50=    55.05 us | p99=    97.64 us | mean=    51.20 us | cpu/trap=   50.44 us (warden   23.95 + stub   26.48) | traps/s=    11968 | patched   0%
+cpus=32 idle  wblock  | futex        | p50=    59.24 us | p99=   112.62 us | mean=    62.26 us | cpu/trap=   54.63 us (warden   26.28 + stub   28.34) | traps/s=    10498 | patched   0%
+cpus=32 idle  wblock  | adapt 50us   | p50=     1.54 us | p99=    37.11 us | mean=     2.61 us | cpu/trap=    5.73 us (warden    2.78 + stub    2.96) | traps/s=    28480 | patched   0%
+cpus=32 idle  wblock  | adapt 20us   | p50=     1.53 us | p99=    57.38 us | mean=     3.34 us | cpu/trap=    5.74 us (warden    3.01 + stub    2.73) | traps/s=    27840 | patched   0%
+cpus=32 idle  wblock  | adapt 10us   | p50=    56.09 us | p99=    96.38 us | mean=    58.37 us | cpu/trap=   53.26 us (warden   24.70 + stub   28.56) | traps/s=    10965 | patched   0%
+cpus=32 idle  wblock  | adapt 5us    | p50=    57.91 us | p99=   115.26 us | mean=    61.20 us | cpu/trap=   54.43 us (warden   26.21 + stub   28.22) | traps/s=    10655 | patched   0%
+cpus=32 idle  fault   | spin 50us    | p50=     4.98 us | p99=    21.02 us | mean=     5.73 us | cpu/trap=   17.27 us (warden    5.76 + stub   11.51) | traps/s=   173500 | patched   0%
+cpus=32 idle  fault   | spin 10us    | p50=   121.64 us | p99=   210.23 us | mean=   126.43 us | cpu/trap=  154.78 us (warden   71.43 + stub   83.35) | traps/s=     7905 | patched   0%
+cpus=32 idle  fault   | spin 5us     | p50=   117.66 us | p99=   221.58 us | mean=   106.88 us | cpu/trap=  110.90 us (warden   48.67 + stub   62.23) | traps/s=     9348 | patched   0%
+cpus=32 idle  fault   | spin 2us     | p50=    40.86 us | p99=   191.86 us | mean=    60.48 us | cpu/trap=   65.67 us (warden   25.40 + stub   40.27) | traps/s=    16520 | patched   0%
+cpus=32 idle  fault   | futex        | p50=    25.41 us | p99=    75.49 us | mean=    29.34 us | cpu/trap=   29.52 us (warden   10.96 + stub   18.56) | traps/s=    34022 | patched   0%
+cpus=32 idle  fault   | adapt 50us   | p50=    14.33 us | p99=   128.68 us | mean=    22.13 us | cpu/trap=   36.03 us (warden   10.16 + stub   25.87) | traps/s=    45090 | patched   0%
+cpus=32 idle  fault   | adapt 20us   | p50=    22.63 us | p99=   366.53 us | mean=    51.06 us | cpu/trap=   46.97 us (warden   17.81 + stub   29.16) | traps/s=    19612 | patched   0%
+cpus=32 idle  fault   | adapt 10us   | p50=   144.32 us | p99=   321.97 us | mean=   146.09 us | cpu/trap=  120.13 us (warden   52.90 + stub   67.23) | traps/s=     6840 | patched   0%
+cpus=32 idle  fault   | adapt 5us    | p50=   128.52 us | p99=   210.90 us | mean=   135.09 us | cpu/trap=  118.21 us (warden   52.36 + stub   65.85) | traps/s=     7398 | patched   0%
+cpus=32 idle  mm      | spin 50us    | p50=     1.95 us | p99=     4.05 us | mean=     2.05 us | cpu/trap=    4.13 us (warden    2.06 + stub    2.07) | traps/s=   481188 | patched   0%
+cpus=32 idle  mm      | spin 10us    | p50=     1.96 us | p99=     5.20 us | mean=     2.25 us | cpu/trap=    4.37 us (warden    2.14 + stub    2.22) | traps/s=   439615 | patched   0%
+cpus=32 idle  mm      | spin 5us     | p50=     2.54 us | p99=   103.42 us | mean=    23.65 us | cpu/trap=   25.45 us (warden   11.84 + stub   13.61) | traps/s=    42172 | patched   0%
+cpus=32 idle  mm      | spin 2us     | p50=    71.26 us | p99=   119.72 us | mean=    71.36 us | cpu/trap=   67.21 us (warden   31.04 + stub   36.17) | traps/s=    13992 | patched   0%
+cpus=32 idle  mm      | futex        | p50=     9.77 us | p99=    88.74 us | mean=    16.41 us | cpu/trap=   15.00 us (warden    6.53 + stub    8.47) | traps/s=    60758 | patched   0%
+cpus=32 idle  mm      | adapt 50us   | p50=     2.79 us | p99=    20.27 us | mean=     4.69 us | cpu/trap=    7.13 us (warden    3.50 + stub    3.64) | traps/s=   211670 | patched   0%
+cpus=32 idle  mm      | adapt 20us   | p50=     9.27 us | p99=    96.54 us | mean=    15.01 us | cpu/trap=   14.38 us (warden    6.70 + stub    7.68) | traps/s=    66405 | patched   0%
+cpus=32 idle  mm      | adapt 10us   | p50=     9.78 us | p99=    87.77 us | mean=    13.68 us | cpu/trap=   12.69 us (warden    5.49 + stub    7.21) | traps/s=    72848 | patched   0%
+cpus=32 idle  mm      | adapt 5us    | p50=     9.75 us | p99=    90.14 us | mean=    15.16 us | cpu/trap=   13.55 us (warden    6.14 + stub    7.42) | traps/s=    65718 | patched   0%
+cpus=32 split tight   | spin 50us    | p50=     2.10 us | p99=     5.48 us | mean=     3.01 us | cpu/trap=    5.03 us (warden    2.52 + stub    2.52) | traps/s=   328790 | patched   0%
+cpus=32 split tight   | spin 10us    | p50=     1.99 us | p99=    28.93 us | mean=     3.83 us | cpu/trap=    5.48 us (warden    2.73 + stub    2.75) | traps/s=   263398 | patched   0%
+cpus=32 split tight   | spin 5us     | p50=     2.09 us | p99=    75.05 us | mean=     6.21 us | cpu/trap=    6.59 us (warden    3.28 + stub    3.32) | traps/s=   160098 | patched   0%
+cpus=32 split tight   | spin 2us     | p50=    43.16 us | p99=   149.93 us | mean=    47.79 us | cpu/trap=   43.34 us (warden   21.05 + stub   22.28) | traps/s=    20885 | patched   0%
+cpus=32 split tight   | futex        | p50=    28.79 us | p99=   155.30 us | mean=    50.77 us | cpu/trap=   45.56 us (warden   22.87 + stub   22.69) | traps/s=    19665 | patched   0%
+cpus=32 split tight   | adapt 50us   | p50=     2.08 us | p99=     5.71 us | mean=     2.81 us | cpu/trap=    4.96 us (warden    2.48 + stub    2.47) | traps/s=   352052 | patched   0%
+cpus=32 split tight   | adapt 20us   | p50=     2.05 us | p99=    21.09 us | mean=     3.87 us | cpu/trap=    5.30 us (warden    2.67 + stub    2.63) | traps/s=   255822 | patched   0%
+cpus=32 split tight   | adapt 10us   | p50=     2.34 us | p99=    95.54 us | mean=    11.36 us | cpu/trap=   11.31 us (warden    5.37 + stub    5.95) | traps/s=    87690 | patched   0%
+cpus=32 split tight   | adapt 5us    | p50=    56.91 us | p99=   171.71 us | mean=    67.09 us | cpu/trap=   54.44 us (warden   32.90 + stub   21.54) | traps/s=    14880 | patched   0%
+cpus=32 split burst   | spin 50us    | p50=     2.09 us | p99=  2305.27 us | mean=    41.90 us | cpu/trap=   44.19 us (warden    3.50 + stub   40.69) | traps/s=    23845 | patched   0%
+cpus=32 split burst   | spin 10us    | p50=     1.88 us | p99=  2188.36 us | mean=    42.77 us | cpu/trap=   42.47 us (warden    3.62 + stub   38.86) | traps/s=    23360 | patched   0%
+cpus=32 split burst   | spin 5us     | p50=     2.67 us | p99=  2166.00 us | mean=    70.57 us | cpu/trap=   67.53 us (warden   16.15 + stub   51.38) | traps/s=    14158 | patched   0%
+cpus=32 split burst   | spin 2us     | p50=    61.47 us | p99=  2096.39 us | mean=    93.93 us | cpu/trap=   86.59 us (warden   26.68 + stub   59.91) | traps/s=    10672 | patched   0%
+cpus=32 split burst   | futex        | p50=    55.13 us | p99=  2216.80 us | mean=   102.60 us | cpu/trap=   92.63 us (warden   34.25 + stub   58.37) | traps/s=     9735 | patched   0%
+cpus=32 split burst   | adapt 50us   | p50=     1.99 us | p99=  2274.53 us | mean=    44.59 us | cpu/trap=   43.11 us (warden    3.90 + stub   39.21) | traps/s=    22720 | patched   0%
+cpus=32 split burst   | adapt 20us   | p50=     1.78 us | p99=  2082.38 us | mean=    42.65 us | cpu/trap=   42.64 us (warden    4.72 + stub   37.92) | traps/s=    23422 | patched   0%
+cpus=32 split burst   | adapt 10us   | p50=    62.63 us | p99=  2133.11 us | mean=   101.41 us | cpu/trap=   91.45 us (warden   28.51 + stub   62.93) | traps/s=     9850 | patched   0%
+cpus=32 split burst   | adapt 5us    | p50=    51.41 us | p99=  2538.12 us | mean=   111.56 us | cpu/trap=   92.27 us (warden   32.47 + stub   59.80) | traps/s=     8955 | patched   0%
+cpus=32 split mm      | spin 50us    | p50=     2.35 us | p99=     7.26 us | mean=     2.60 us | cpu/trap=    5.18 us (warden    2.60 + stub    2.58) | traps/s=   380022 | patched   0%
+cpus=32 split mm      | spin 10us    | p50=     2.33 us | p99=    12.93 us | mean=     3.15 us | cpu/trap=    5.57 us (warden    2.75 + stub    2.82) | traps/s=   314418 | patched   0%
+cpus=32 split mm      | spin 5us     | p50=     2.71 us | p99=    31.36 us | mean=     6.36 us | cpu/trap=    6.81 us (warden    3.33 + stub    3.48) | traps/s=   157405 | patched   0%
+cpus=32 split mm      | spin 2us     | p50=    41.85 us | p99=   149.60 us | mean=    53.90 us | cpu/trap=   48.92 us (warden   24.68 + stub   24.24) | traps/s=    18522 | patched   0%
+cpus=32 split mm      | futex        | p50=    17.11 us | p99=    68.63 us | mean=    27.27 us | cpu/trap=   30.21 us (warden   13.86 + stub   16.36) | traps/s=    36708 | patched   0%
+cpus=32 split mm      | adapt 50us   | p50=     2.83 us | p99=    10.83 us | mean=     4.60 us | cpu/trap=    6.39 us (warden    3.20 + stub    3.19) | traps/s=   215845 | patched   0%
+cpus=32 split mm      | adapt 20us   | p50=     2.65 us | p99=    18.80 us | mean=     4.37 us | cpu/trap=    6.34 us (warden    3.13 + stub    3.21) | traps/s=   227982 | patched   0%
+cpus=32 split mm      | adapt 10us   | p50=     2.88 us | p99=    66.40 us | mean=     6.94 us | cpu/trap=    9.26 us (warden    4.78 + stub    4.48) | traps/s=   143322 | patched   0%
+cpus=32 split mm      | adapt 5us    | p50=    27.31 us | p99=   116.32 us | mean=    40.61 us | cpu/trap=   44.70 us (warden   24.81 + stub   19.89) | traps/s=    24570 | patched   0%
+cpus=32 burn  tight   | spin 50us    | p50=   111.87 us | p99= 16099.78 us | mean=   598.45 us | cpu/trap=   79.56 us (warden   41.05 + stub   38.51) | traps/s=     1738 | patched   0%
+cpus=32 burn  tight   | spin 10us    | p50=    24.17 us | p99=  3087.37 us | mean=   117.68 us | cpu/trap=   28.08 us (warden   13.62 + stub   14.45) | traps/s=     8910 | patched   0%
+cpus=32 burn  tight   | spin 5us     | p50=    15.39 us | p99=   102.75 us | mean=    43.33 us | cpu/trap=   18.95 us (warden    9.19 + stub    9.76) | traps/s=    23045 | patched   0%
+cpus=32 burn  tight   | spin 2us     | p50=    13.84 us | p99=   442.22 us | mean=    56.02 us | cpu/trap=   15.40 us (warden    7.07 + stub    8.33) | traps/s=    17870 | patched   0%
+cpus=32 burn  tight   | futex        | p50=     9.14 us | p99=    32.02 us | mean=    23.07 us | cpu/trap=   10.57 us (warden    4.42 + stub    6.14) | traps/s=    43672 | patched   0%
+cpus=32 burn  tight   | adapt 50us   | p50=     8.52 us | p99=    27.48 us | mean=    14.70 us | cpu/trap=    9.38 us (warden    4.21 + stub    5.17) | traps/s=    80852 | patched   0%
+cpus=32 burn  tight   | adapt 20us   | p50=     8.23 us | p99=    30.57 us | mean=    11.73 us | cpu/trap=    9.21 us (warden    4.13 + stub    5.08) | traps/s=    85035 | patched   0%
+cpus=32 burn  tight   | adapt 10us   | p50=     9.98 us | p99=    45.74 us | mean=    38.98 us | cpu/trap=   12.43 us (warden    5.83 + stub    6.60) | traps/s=    25620 | patched   0%
+cpus=32 burn  tight   | adapt 5us    | p50=     9.06 us | p99=    31.45 us | mean=    20.77 us | cpu/trap=   10.61 us (warden    4.39 + stub    6.22) | traps/s=    47962 | patched   0%
+cpus=32 burn  tight   | runsc        | p50=        - us | p99=        - us | mean=    18.24 us | cpu/trap=    6.23 us (children rusage minus a noop run)
+cpus=32 pack  tight   | spin 50us    | p50=     2.56 us | p99=  3093.89 us | mean=   170.22 us | cpu/trap=   30.75 us (warden   15.25 + stub   15.50) | traps/s=   378540 | patched   0%
+cpus=32 pack  tight   | spin 10us    | p50=    20.34 us | p99=   612.44 us | mean=    77.12 us | cpu/trap=   20.13 us (warden    9.76 + stub   10.36) | traps/s=   830112 | patched   0%
+cpus=32 pack  tight   | spin 5us     | p50=    46.13 us | p99=   566.91 us | mean=    86.76 us | cpu/trap=   21.91 us (warden   10.31 + stub   11.61) | traps/s=   738018 | patched   0%
+cpus=32 pack  tight   | spin 2us     | p50=    24.46 us | p99=   400.88 us | mean=    70.60 us | cpu/trap=   15.91 us (warden    7.39 + stub    8.52) | traps/s=   906788 | patched   0%
+cpus=32 pack  tight   | futex        | p50=     9.60 us | p99=   206.90 us | mean=    35.53 us | cpu/trap=   11.05 us (warden    4.90 + stub    6.15) | traps/s=  1799832 | patched   0%
+cpus=32 pack  tight   | adapt 50us   | p50=    11.00 us | p99=   208.55 us | mean=    32.06 us | cpu/trap=   11.68 us (warden    5.13 + stub    6.55) | traps/s=  1994345 | patched   0%
+cpus=32 pack  tight   | adapt 20us   | p50=    17.81 us | p99=   169.21 us | mean=    35.28 us | cpu/trap=   11.79 us (warden    5.16 + stub    6.64) | traps/s=  1812410 | patched   0%
+cpus=32 pack  tight   | adapt 10us   | p50=    15.87 us | p99=   167.24 us | mean=    34.39 us | cpu/trap=   11.65 us (warden    5.08 + stub    6.56) | traps/s=  1858778 | patched   0%
+cpus=32 pack  tight   | adapt 5us    | p50=    16.84 us | p99=   187.33 us | mean=    36.77 us | cpu/trap=   11.64 us (warden    5.07 + stub    6.56) | traps/s=  1738508 | patched   0%
+cpus=32 pack  tight   | runsc        | p50=        - us | p99=        - us | mean=    52.32 us | cpu/trap=   21.67 us (children rusage minus a noop run)
+cpus=32 done | loadavg 50.79 47.48 73.97
+```
+
+</details>

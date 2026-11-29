@@ -72,6 +72,10 @@
 //!   demand only, never on the hot `run` path), and memory-mapping RPCs over
 //!   raw-pointer-accessed shared memory using a Dekker-ordered spin-before-
 //!   futex handshake (`FUTEX_WAIT` / `FUTEX_WAKE`, zero `ptrace` on hot path).
+//!   With `SeccompTrapConfig::adaptive` the warden decides every spin from warden
+//!   memory ([`SpinBackoff`]) and tells the stub per request whether to spin on its
+//!   next wait (`spin_hint` / `mm_spin_hint`); a guest that rewrites a hint changes only
+//!   whether its own stub thread spins, never past `spin_tsc`.
 //! - Syscall-site patching (`usertrap`, needs `FSGSBASE`, `SeccompTrapConfig::patch_threshold`):
 //!   a `mov $nr, %eax; syscall` (`b8 imm32 0f 05`, both in one page, page mapped exactly
 //!   `R|X` from a backing with no writable alias) that traps `patch_threshold` times
@@ -392,6 +396,10 @@ const FUTEX_POLL_NS: i64 = 50_000_000;
 /// indicates a compromised or wedged stub, which warden kills and reaps fail-closed.
 const INTERNAL_RPC_TIMEOUT_NS: u64 = 500_000_000;
 
+/// Adaptive spin: after `n` consecutive timed-out spins a waiter skips spinning for
+/// its next `2^min(n, SPIN_MAX_LEVEL) - 1` waits.
+const SPIN_MAX_LEVEL: u32 = 10;
+
 const RLIMIT_NOFILE: usize = 7;
 const FALLBACK_MAX_FD_CAP: u64 = 65_536;
 
@@ -663,7 +671,10 @@ struct ProcShm {
     mm_ack_seq: AtomicU32,
     mm_sleeping: AtomicU32,
     mm_warden_sleeping: AtomicU32,
-    _pad_mm0: u32,
+    /// Non-zero: Thread 0 spins (up to `spin_tsc`) before sleeping for the next request.
+    /// Written by the warden with each request; a guest that rewrites it changes only
+    /// whether Thread 0 spins.
+    mm_spin_hint: AtomicU32,
     mm_ret: i64,
     mm_err: i64,
     _pad_mm1: [u64; 4],
@@ -683,7 +694,9 @@ struct VcpuShm {
     stub_sleeping: AtomicU32,
     warden_sleeping: AtomicU32,
     cmd: u32,
-    _reserved: u64,
+    /// Like `ProcShm::mm_spin_hint`, for this thread's wait after its next exit.
+    spin_hint: AtomicU32,
+    _reserved: u32,
     cached_fs_base: u64,
     cached_gs_base: u64,
     rpc_ret: i64,
@@ -755,9 +768,11 @@ const _: () = {
     assert!(core::mem::size_of::<ProcShm>() == PROC_SHM_SIZE);
     assert!(offset_of!(ProcShm, proc_state) == 0x000);
     assert!(offset_of!(ProcShm, mm_ack_seq) == 0x040);
+    assert!(offset_of!(ProcShm, mm_spin_hint) == 0x04c);
     assert!(offset_of!(ProcShm, mm_bpf_fprog) == 0x080);
     assert!(core::mem::size_of::<VcpuShm>() == VCPU_SHM_STRIDE as usize);
     assert!(offset_of!(VcpuShm, state) == 0x000);
+    assert!(offset_of!(VcpuShm, spin_hint) == 0x010);
     assert!(offset_of!(VcpuShm, rpc_ret) == 0x028);
     assert!(offset_of!(VcpuShm, stub_err) == 0x030);
     assert!(offset_of!(VcpuShm, sig_exit_kind) == 0x080);
@@ -1012,10 +1027,13 @@ global_asm!(
     "cmp eax, r14d",
     "jne .Lst_mm_dispatch",
 
-    // Spin phase (reads immutable spin_tsc from stub-RO MmReqPage).
+    // Spin phase (reads immutable spin_tsc from stub-RO MmReqPage), only when the
+    // warden's `mm_spin_hint` for this wait is set.
     "mov r8, qword ptr [r15 + {OFF_MM_SPIN_TSC}]",
     "test r8, r8",
     "jz .Lst_mm_futex_loop",
+    "cmp dword ptr [r12 + {OFF_MM_SPIN_HINT}], 0",
+    "je .Lst_mm_futex_loop",
     "rdtsc",
     "shl rdx, 32",
     "or rax, rdx",
@@ -1591,10 +1609,13 @@ global_asm!(
     "cmp dword ptr [r12 + {OFF_STATE}], {STATE_WARDEN_CMD}",
     "je .Lst_cmd_dispatch",
 
-    // Spin phase (reads immutable spin_tsc from RO MmReqPage).
+    // Spin phase (reads immutable spin_tsc from RO MmReqPage), only when the
+    // warden's `spin_hint` for this wait is set.
     "mov r8, qword ptr [rbx + {MM_REQ_SPIN_TSC}]",
     "test r8, r8",
     "jz .Lst_cmd_futex_loop",
+    "cmp dword ptr [r12 + {OFF_SPIN_HINT}], 0",
+    "je .Lst_cmd_futex_loop",
     "rdtsc",
     "shl rdx, 32",
     "or rax, rdx",
@@ -2432,6 +2453,7 @@ global_asm!(
     OFF_MM_WARDEN_SLEEPING = const offset_of!(ProcShm, mm_warden_sleeping),
     OFF_MM_RET = const offset_of!(ProcShm, mm_ret),
     OFF_MM_ERR = const offset_of!(ProcShm, mm_err),
+    OFF_MM_SPIN_HINT = const offset_of!(ProcShm, mm_spin_hint),
     OFF_MM_BPF_FPROG = const offset_of!(ProcShm, mm_bpf_fprog),
     OFF_MM_BPF_FPROG_FILTER = const (offset_of!(ProcShm, mm_bpf_fprog) + offset_of!(SockFprog, filter)),
     OFF_MM_BPF_FILTERS = const offset_of!(ProcShm, mm_bpf_filters),
@@ -2445,6 +2467,7 @@ global_asm!(
     OFF_STUB_SLEEPING = const offset_of!(VcpuShm, stub_sleeping),
     OFF_WARDEN_SLEEPING = const offset_of!(VcpuShm, warden_sleeping),
     OFF_CMD = const offset_of!(VcpuShm, cmd),
+    OFF_SPIN_HINT = const offset_of!(VcpuShm, spin_hint),
     OFF_CACHED_FS_BASE = const offset_of!(VcpuShm, cached_fs_base),
     OFF_CACHED_GS_BASE = const offset_of!(VcpuShm, cached_gs_base),
     OFF_RPC_RET = const offset_of!(VcpuShm, rpc_ret),
@@ -3414,6 +3437,55 @@ struct StubThread {
     sigsys_exits: AtomicU64,
     patched_exits: AtomicU64,
     ud_exits: AtomicU64,
+    backoff: SpinBackoff,
+}
+
+/// Adaptive-spin state of one warden waiter, in warden memory (`SeccompTrapConfig::adaptive`).
+///
+/// After `n` consecutive timed-out spins the next `2^min(n, SPIN_MAX_LEVEL) - 1` waits
+/// sleep without spinning. The warden also decides the stub side's spin for the wait
+/// that mirrors this one (`spin_hint`): the stub spins only while the warden does and
+/// the warden's last turnaround (wait end to next request) fit in the spin window.
+#[derive(Default)]
+struct SpinBackoff {
+    skip: AtomicU32,
+    level: AtomicU32,
+    done_tsc: AtomicU64,
+}
+
+impl SpinBackoff {
+    /// Record the end of a wait (the start of the warden's turnaround).
+    fn done(&self) {
+        self.done_tsc.store(rdtsc(), Ordering::Relaxed);
+    }
+
+    /// Whether the stub should spin for the request that follows this one.
+    fn peer_spins(&self, spin_tsc: u64) -> bool {
+        self.skip.load(Ordering::Relaxed) == 0
+            && rdtsc().wrapping_sub(self.done_tsc.load(Ordering::Relaxed)) < spin_tsc
+    }
+
+    /// Whether this wait spins; a wait that does not counts down `skip`.
+    fn try_spin(&self) -> bool {
+        let skip = self.skip.load(Ordering::Relaxed);
+        if skip == 0 {
+            return true;
+        }
+        self.skip.store(skip - 1, Ordering::Relaxed);
+        false
+    }
+
+    fn hit(&self) {
+        if self.level.load(Ordering::Relaxed) != 0 {
+            self.level.store(0, Ordering::Relaxed);
+        }
+    }
+
+    fn miss(&self) {
+        let level = (self.level.load(Ordering::Relaxed) + 1).min(SPIN_MAX_LEVEL);
+        self.level.store(level, Ordering::Relaxed);
+        self.skip.store((1 << level) - 1, Ordering::Relaxed);
+    }
 }
 
 // SAFETY: `shm` stays mapped while the owning `StubProcess` lives (every `StubThread`
@@ -3439,6 +3511,12 @@ impl StubThread {
     fn warden_sleeping(&self) -> &AtomicU32 {
         // SAFETY: As in `state`.
         unsafe { raw_atomic(&raw const (*self.shm).warden_sleeping) }
+    }
+
+    #[inline]
+    fn spin_hint(&self) -> &AtomicU32 {
+        // SAFETY: As in `state`.
+        unsafe { raw_atomic(&raw const (*self.shm).spin_hint) }
     }
 
     #[inline]
@@ -3677,6 +3755,8 @@ struct StubProcess {
     /// `pid` is unreaped because the zombie leader keeps the thread group id alive.
     reap_lock: Mutex<bool>,
     spin_tsc: u64,
+    spin_adaptive: bool,
+    mm_backoff: SpinBackoff,
     parent_sock: OwnedFd,
     mm_req_ptr: *mut MmReqPage,
     proc_shm_ptr: *mut ProcShm,
@@ -3804,6 +3884,8 @@ impl StubProcess {
             pidfd,
             reap_lock: Mutex::new(false),
             spin_tsc,
+            spin_adaptive: config.adaptive,
+            mm_backoff: SpinBackoff::default(),
             parent_sock,
             mm_req_ptr,
             proc_shm_ptr,
@@ -3908,6 +3990,7 @@ impl StubProcess {
             sigsys_exits: AtomicU64::new(0),
             patched_exits: AtomicU64::new(0),
             ud_exits: AtomicU64::new(0),
+            backoff: SpinBackoff::default(),
         };
         thread.state().store(STATE_BOOTING, Ordering::Relaxed);
         thread.stub_sleeping().store(0, Ordering::Relaxed);
@@ -4204,6 +4287,11 @@ impl StubProcess {
         unsafe { raw_atomic(&raw const (*self.proc_shm_ptr).mm_sleeping) }
     }
 
+    fn shm_mm_spin_hint(&self) -> &AtomicU32 {
+        // SAFETY: As in `mm_req_seq`, for `proc_shm_ptr`.
+        unsafe { raw_atomic(&raw const (*self.proc_shm_ptr).mm_spin_hint) }
+    }
+
     fn proc_dead(&self) -> bool {
         self.proc_state().load(Ordering::Acquire) == STATE_STUB_DEAD
     }
@@ -4212,6 +4300,8 @@ impl StubProcess {
     #[inline]
     fn signal_cmd(&self, t: &StubThread) {
         let state = t.state();
+        t.spin_hint()
+            .store(self.peer_spins(&t.backoff), Ordering::Relaxed);
         state.store(STATE_WARDEN_CMD, Ordering::SeqCst);
         if t.stub_sleeping().load(Ordering::SeqCst) != 0 {
             futex_wake_shared(state, 1);
@@ -4222,20 +4312,55 @@ impl StubProcess {
     #[inline]
     fn signal_mm_to_stub(&self, next_seq: u32) {
         let seq = self.mm_req_seq();
+        self.shm_mm_spin_hint()
+            .store(self.peer_spins(&self.mm_backoff), Ordering::Relaxed);
         seq.store(next_seq, Ordering::SeqCst);
         if self.shm_mm_sleeping().load(Ordering::SeqCst) != 0 {
             futex_wake_shared(seq, 1);
         }
     }
 
+    /// `spin_hint` value for the stub wait that mirrors the warden waiter `backoff`.
+    fn peer_spins(&self, backoff: &SpinBackoff) -> u32 {
+        u32::from(!self.spin_adaptive || backoff.peer_spins(self.spin_tsc))
+    }
+
+    /// Spin for up to `spin_tsc` until `done()`, unless `backoff` skips this wait.
+    /// Only warden memory decides whether and how long the warden spins.
+    fn spin_until(&self, backoff: &SpinBackoff, mut done: impl FnMut() -> bool) {
+        if self.spin_tsc == 0 || !backoff.try_spin() {
+            return;
+        }
+        let deadline = rdtsc().wrapping_add(self.spin_tsc);
+        loop {
+            for _ in 0..16 {
+                core::hint::spin_loop();
+                if done() {
+                    backoff.hit();
+                    return;
+                }
+            }
+            if rdtsc().wrapping_sub(deadline) < (1u64 << 63) {
+                break;
+            }
+        }
+        if self.spin_adaptive {
+            backoff.miss();
+        }
+    }
+
     /// Wait (unbounded, until guest traps/kicks or stub dies) for `t` to publish `STATE_STUB_EXIT`.
     fn wait_for_guest_exit(&self, t: &StubThread) -> Result<(), PlatformError> {
-        self.wait_for_thread_state(t, STATE_STUB_EXIT, None)
+        let r = self.wait_for_thread_state(t, STATE_STUB_EXIT, None);
+        t.backoff.done();
+        r
     }
 
     /// Bounded internal RPC wait for `t` to publish `STATE_STUB_READY`.
     fn wait_for_stub_ready(&self, t: &StubThread) -> Result<(), PlatformError> {
-        self.wait_for_thread_state(t, STATE_STUB_READY, Some(INTERNAL_RPC_TIMEOUT_NS))
+        let r = self.wait_for_thread_state(t, STATE_STUB_READY, Some(INTERNAL_RPC_TIMEOUT_NS));
+        t.backoff.done();
+        r
     }
 
     /// Wait for vCPU thread `t` to set its `state` to `expected` (spin-before-futex).
@@ -4261,24 +4386,10 @@ impl StubProcess {
             return Err(self.fail_dead(t));
         }
 
-        if self.spin_tsc != 0 {
-            let deadline = rdtsc().wrapping_add(self.spin_tsc);
-            loop {
-                for _ in 0..16 {
-                    core::hint::spin_loop();
-                    let s = state.load(Ordering::Acquire);
-                    if s == expected {
-                        return Ok(());
-                    }
-                    if s == STATE_STUB_DEAD {
-                        return Err(self.fail_dead(t));
-                    }
-                }
-                if rdtsc().wrapping_sub(deadline) < (1u64 << 63) {
-                    break;
-                }
-            }
-        }
+        self.spin_until(&t.backoff, || {
+            let s = state.load(Ordering::Acquire);
+            s == expected || s == STATE_STUB_DEAD
+        });
 
         let wait_start_ns = max_wait_ns.map(|_| monotonic_nanos());
         loop {
@@ -4352,20 +4463,7 @@ impl StubProcess {
             return Err(self.fail_proc_dead());
         }
 
-        if self.spin_tsc != 0 {
-            let deadline = rdtsc().wrapping_add(self.spin_tsc);
-            loop {
-                for _ in 0..16 {
-                    core::hint::spin_loop();
-                    if let Some(status) = done() {
-                        return Ok(status);
-                    }
-                }
-                if rdtsc().wrapping_sub(deadline) < (1u64 << 63) {
-                    break;
-                }
-            }
-        }
+        self.spin_until(&self.mm_backoff, || done().is_some());
 
         let ack = self.shm_mm_ack_seq();
         let warden_sleeping = self.shm_mm_warden_sleeping();
@@ -4521,7 +4619,9 @@ impl StubProcess {
         guard.mm_seq = next_seq;
         self.mm_reply().store(0, Ordering::SeqCst);
         self.signal_mm_to_stub(next_seq);
-        match self.wait_mm_reply()? {
+        let reply = self.wait_mm_reply();
+        self.mm_backoff.done();
+        match reply? {
             0 => Ok(()),
             254 if matches!(cmd, CMD_MMAP | CMD_MMAP_INSTALL | CMD_MMAP_FD) => {
                 Err(PlatformError::InvalidAddress)
@@ -5113,7 +5213,7 @@ pub struct SeccompTrapPlatform {
 
 impl SeccompTrapPlatform {
     /// Create a new x86-64 [`SeccompTrapPlatform`] with the global
-    /// [`BackingRegistry`] and default [`SeccompTrapConfig`] (`spin_ns = 50_000`).
+    /// [`BackingRegistry`] and default [`SeccompTrapConfig`] (adaptive, `spin_ns = 50_000`).
     pub fn new() -> Result<Self, PlatformError> {
         Self::with_registry_and_config(BackingRegistry::global(), SeccompTrapConfig::default())
     }
