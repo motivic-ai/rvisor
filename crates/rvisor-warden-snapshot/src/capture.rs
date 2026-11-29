@@ -441,6 +441,12 @@ impl FrozenSnapshot {
         (self.table_dump_ns, self.write_protect_ns)
     }
 
+    /// Number of parked live tasks captured during STW.
+    #[inline]
+    pub fn live_tasks_count(&self) -> usize {
+        self.live_tasks.len()
+    }
+
     /// Hash frozen extents, filter false dirt, pack dirty data blobs, update
     /// the persistent CoW extent tree, commit table/manifest blobs into `store`,
     /// and release every frozen extent hold (even on error or panic).

@@ -1,0 +1,1022 @@
+#![forbid(unsafe_code)]
+#![cfg(all(target_os = "linux", target_arch = "x86_64"))]
+
+//! End-to-end live Linux x86-64 guest snapshot & lazy restore tests for `rvisor-warden`.
+//!
+//! Exercises the full storage + warden + snapshot + pager seam on real live x86-64
+//! guest ELF64 binaries with ZERO `#[ignore]`:
+//! 1. Live x86-64 guest (`mmap` 64 pages = 256 KiB, callee-saved GPRs, hardware XMM
+//!    `xmm0`/`xmm7`/`xmm15` FXSAVE state, `nanosleep`) -> live STW `Full` snapshot ->
+//!    kill original (`live_frames_after_teardown == 0`) -> lazy restore over a real
+//!    `PagerDaemon` + `PagerClientBlobStore` (`rvisor-ring` shared-memory IPC) while
+//!    recording a `BlobProfile` -> guest verifies every single byte + GPR + XMM and
+//!    exits 0 -> third sandbox restored with `BlobProfile` warm preload achieving
+//!    zero cold demand reads on the entire hot set.
+//! 2. Multi-depth `Full -> Delta 1 -> Delta 2` live chain into `FamilyArenaStore`,
+//!    proving Issue #100 parent-independent GC (`parent_manifest` absent from
+//!    `IndexEnvelope::refs`), low delta write amplification, deleting ancestor
+//!    manifests, and cleanly restoring `Delta 2` to verified exit 0.
+//! 3. `RestoreMode::Clone` launching two independent diverging live clones with
+//!    strictly bumped `sandbox_epoch` and distinct 32-byte `reseeded_rng_seed`s,
+//!    plus live `KvmPlatform` snapshot & restore whenever `/dev/kvm` is accessible.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant};
+
+use rvisor_blob::{
+    BlobStore, FamilyArenaStore, FamilyId, IndexEnvelope, LocalDirStore,
+};
+use rvisor_kernel_abi::elf::{
+    ELF_MAGIC, ELFCLASS64, ELFDATA2LSB, EM_X86_64, ET_EXEC, EV_CURRENT, PF_R, PF_X, PT_LOAD,
+};
+use rvisor_kernel_arch::stack::{ELF64_EHDR_SIZE, ELF64_PHDR_SIZE, Elf64Ehdr, Elf64Phdr};
+use rvisor_kernel_sys::TaskExit;
+use rvisor_protocol::{HostArch, JobId, PlacementEpoch};
+use rvisor_warden::image::ResolvedColdBoot;
+use rvisor_warden::runtime::{PlatformBackend, RunningSandbox, set_console_sink};
+use rvisor_warden::snapshot::connect_pager_blob_store;
+use rvisor_warden_snapshot::{CaptureOptions, RestoreOptions, SnapshotMode};
+use rvisor_worker_pager::{PagerBlobStore, PagerConfig, PagerDaemon, SandboxRegistration};
+
+const PAGE_SIZE: usize = 4096;
+
+// Distinct 64-bit GPR and 128-bit XMM canaries verified by the guest after restore.
+const CANARY_RBX: u64 = 0x1122_3344_5566_7788;
+const CANARY_R14: u64 = 0xCAFE_BABE_DEAD_BEEF;
+const CANARY_R15: u64 = 0x0123_4567_89AB_CDEF;
+
+const CANARY_XMM0_LO: u64 = 0x1011_1213_1415_1617;
+const CANARY_XMM0_HI: u64 = 0x1819_1A1B_1C1D_1E1F;
+const CANARY_XMM7_LO: u64 = 0x7071_7273_7475_7677;
+const CANARY_XMM7_HI: u64 = 0x7879_7A7B_7C7D_7E7F;
+const CANARY_XMM15_LO: u64 = 0xF0F1_F2F3_F4F5_F6F7;
+const CANARY_XMM15_HI: u64 = 0xF8F9_FAFB_FCFD_FEFF;
+
+// Page pattern salts for Full (V0), Delta 1 (V1), and Delta 2 (V2).
+const SALT_V0: u64 = 0xA55A_0000_0000_0000;
+const SALT_V1: u64 = 0x5AA5_1111_0000_0000;
+const SALT_V2: u64 = 0xC33C_2222_0000_0000;
+
+struct TempDirGuard(PathBuf);
+
+impl TempDirGuard {
+    fn new(prefix: &str) -> Self {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("{prefix}-{}-{n}", std::process::id()));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        Self(dir)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+struct ConsoleCapture {
+    buf: Mutex<Vec<u8>>,
+    cv: Condvar,
+}
+
+impl ConsoleCapture {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            buf: Mutex::new(Vec::new()),
+            cv: Condvar::new(),
+        })
+    }
+
+    fn push(&self, bytes: &[u8]) {
+        let mut g = self.buf.lock().unwrap_or_else(|e| e.into_inner());
+        g.extend_from_slice(bytes);
+        self.cv.notify_all();
+    }
+
+    fn clear(&self) {
+        let mut g = self.buf.lock().unwrap_or_else(|e| e.into_inner());
+        g.clear();
+    }
+
+    fn text(&self) -> String {
+        let g = self.buf.lock().unwrap_or_else(|e| e.into_inner());
+        String::from_utf8_lossy(&g).into_owned()
+    }
+
+    fn wait_for(&self, needle: &str, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut g = self.buf.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if String::from_utf8_lossy(&g).contains(needle) {
+                return true;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let (next, _) = self
+                .cv
+                .wait_timeout(g, deadline - now)
+                .unwrap_or_else(|e| e.into_inner());
+            g = next;
+        }
+    }
+
+    fn wait_for_occurrences(&self, needle: &str, count: usize, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut g = self.buf.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if String::from_utf8_lossy(&g).matches(needle).count() >= count {
+                return true;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let (next, _) = self
+                .cv
+                .wait_timeout(g, deadline - now)
+                .unwrap_or_else(|e| e.into_inner());
+            g = next;
+        }
+    }
+}
+
+/// Serializes tests sharing the process-wide `LinuxHost` console sink and restores
+/// the default sink on drop.
+struct ConsoleTestGuard {
+    capture: Arc<ConsoleCapture>,
+    _lock: MutexGuard<'static, ()>,
+}
+
+impl ConsoleTestGuard {
+    fn install() -> Self {
+        static TEST_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        let lock = TEST_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let capture = ConsoleCapture::new();
+        let sink_cap = Arc::clone(&capture);
+        set_console_sink(Some(Arc::new(move |bytes| sink_cap.push(bytes))));
+        Self {
+            capture,
+            _lock: lock,
+        }
+    }
+}
+
+impl Drop for ConsoleTestGuard {
+    fn drop(&mut self) {
+        set_console_sink(None);
+    }
+}
+
+// ============================================================================
+// Pure-Rust x86-64 Static ELF64 Builder (zero external assembler / unsafe)
+// ============================================================================
+
+struct X86Asm {
+    code: Vec<u8>,
+    rodata: Vec<u8>,
+    /// Patch points `(code_offset_of_disp32, rodata_offset)` resolved once layout is final.
+    rodata_patches: Vec<(usize, usize)>,
+    /// Patch points `(code_offset_of_disp32, target_label_idx)` for branches.
+    branch_patches: Vec<(usize, usize)>,
+    labels: Vec<Option<usize>>,
+}
+
+impl X86Asm {
+    fn new() -> Self {
+        Self {
+            code: Vec::new(),
+            rodata: Vec::new(),
+            rodata_patches: Vec::new(),
+            branch_patches: Vec::new(),
+            labels: Vec::new(),
+        }
+    }
+
+    fn new_label(&mut self) -> usize {
+        let id = self.labels.len();
+        self.labels.push(None);
+        id
+    }
+
+    fn bind_label(&mut self, id: usize) {
+        self.labels[id] = Some(self.code.len());
+    }
+
+    fn add_rodata_bytes(&mut self, bytes: &[u8]) -> usize {
+        // Align to 16 bytes so XMM loads are naturally aligned.
+        while !self.rodata.len().is_multiple_of(16) {
+            self.rodata.push(0);
+        }
+        let off = self.rodata.len();
+        self.rodata.extend_from_slice(bytes);
+        off
+    }
+
+    fn add_rodata_u128(&mut self, lo: u64, hi: u64) -> usize {
+        let mut buf = [0u8; 16];
+        buf[0..8].copy_from_slice(&lo.to_le_bytes());
+        buf[8..16].copy_from_slice(&hi.to_le_bytes());
+        self.add_rodata_bytes(&buf)
+    }
+
+    fn emit(&mut self, bytes: &[u8]) {
+        self.code.extend_from_slice(bytes);
+    }
+
+    fn mov_r64_imm64(&mut self, reg: u8, imm: u64) {
+        let rex = if reg >= 8 { 0x49 } else { 0x48 };
+        self.emit(&[rex, 0xB8 + (reg & 7)]);
+        self.emit(&imm.to_le_bytes());
+    }
+
+    fn syscall(&mut self) {
+        self.emit(&[0x0F, 0x05]);
+    }
+
+    fn lea_rsi_rodata(&mut self, rodata_off: usize) {
+        self.emit(&[0x48, 0x8D, 0x35]);
+        let patch_at = self.code.len();
+        self.emit(&[0, 0, 0, 0]);
+        self.rodata_patches.push((patch_at, rodata_off));
+    }
+
+    fn movdqu_xmm_from_rodata(&mut self, xmm: u8, rodata_off: usize) {
+        if xmm >= 8 {
+            self.emit(&[0xF3, 0x44, 0x0F, 0x6F, ((xmm & 7) << 3) | 0x05]);
+        } else {
+            self.emit(&[0xF3, 0x0F, 0x6F, (xmm << 3) | 0x05]);
+        }
+        let patch_at = self.code.len();
+        self.emit(&[0, 0, 0, 0]);
+        self.rodata_patches.push((patch_at, rodata_off));
+    }
+
+    fn movdqu_rsp_disp8_from_xmm(&mut self, disp8: u8, xmm: u8) {
+        if xmm >= 8 {
+            self.emit(&[0xF3, 0x44, 0x0F, 0x7F, 0x44 | ((xmm & 7) << 3), 0x24, disp8]);
+        } else {
+            self.emit(&[0xF3, 0x0F, 0x7F, 0x44 | (xmm << 3), 0x24, disp8]);
+        }
+    }
+
+    fn jcc_rel32(&mut self, opcode2: u8, label: usize) {
+        self.emit(&[0x0F, opcode2]);
+        let patch_at = self.code.len();
+        self.emit(&[0, 0, 0, 0]);
+        self.branch_patches.push((patch_at, label));
+    }
+
+    fn jmp_rel32(&mut self, label: usize) {
+        self.emit(&[0xE9]);
+        let patch_at = self.code.len();
+        self.emit(&[0, 0, 0, 0]);
+        self.branch_patches.push((patch_at, label));
+    }
+
+    /// Emit `write(1, msg, msg.len())` (preserves rbx, rbp, r12..r15, xmm0..xmm15).
+    fn emit_write_stdout(&mut self, msg: &[u8]) {
+        let off = self.add_rodata_bytes(msg);
+        self.mov_r64_imm64(0, 1); // rax = SYS_write
+        self.mov_r64_imm64(7, 1); // rdi = fd 1
+        self.lea_rsi_rodata(off); // rsi = msg
+        self.mov_r64_imm64(2, msg.len() as u64); // rdx = len
+        self.syscall();
+    }
+
+    /// Emit `nanosleep(Timespec { tv_sec, tv_nsec }, NULL)` (preserves rbx, rbp, r12..r15, xmm*).
+    fn emit_nanosleep_ms(&mut self, ms: u64) {
+        let tv_sec = ms / 1000;
+        let tv_nsec = (ms % 1000) * 1_000_000;
+        self.mov_r64_imm64(0, tv_nsec);
+        self.emit(&[0x50]); // push rax (tv_nsec)
+        self.mov_r64_imm64(0, tv_sec);
+        self.emit(&[0x50]); // push rax (tv_sec)
+        self.emit(&[0x48, 0x89, 0xE7]); // mov rdi, rsp
+        self.emit(&[0x31, 0xF6]); // xor esi, esi
+        self.mov_r64_imm64(0, 35); // rax = SYS_nanosleep
+        self.syscall();
+        self.emit(&[0x48, 0x83, 0xC4, 0x10]); // add rsp, 16
+    }
+
+    /// Emit `exit_group(code)` followed by `ud2`.
+    fn emit_exit_group(&mut self, code: u64) {
+        self.mov_r64_imm64(0, 231); // rax = SYS_exit_group
+        self.mov_r64_imm64(7, code); // rdi = code
+        self.syscall();
+        self.emit(&[0x0F, 0x0B]); // ud2
+    }
+
+    /// Fill pages `[start_page .. end_page)` of the mmap buffer at `r12` with deterministic
+    /// 64-bit word pattern `salt ^ (byte_offset_in_buf)`.
+    /// Clobbers `rax`, `rcx`, `rdx`, `rsi`. Preserves `rbx`, `r12`, `r13`, `r14`, `r15`, `xmm*`.
+    fn emit_fill_pages(&mut self, start_page: u64, end_page: u64, salt: u64) {
+        let start_byte = start_page * (PAGE_SIZE as u64);
+        let end_byte = end_page * (PAGE_SIZE as u64);
+        self.mov_r64_imm64(1, start_byte); // rcx = byte_offset
+        self.mov_r64_imm64(2, end_byte); // rdx = end_byte
+        self.mov_r64_imm64(6, salt); // rsi = salt
+        let loop_lbl = self.new_label();
+        let done_lbl = self.new_label();
+        self.bind_label(loop_lbl);
+        self.emit(&[0x48, 0x39, 0xD1]); // cmp rcx, rdx
+        self.jcc_rel32(0x83, done_lbl); // jae done
+        self.emit(&[0x48, 0x89, 0xF0]); // mov rax, rsi
+        self.emit(&[0x48, 0x31, 0xC8]); // xor rax, rcx
+        self.emit(&[0x49, 0x89, 0x04, 0x0C]); // mov [r12 + rcx], rax
+        self.emit(&[0x48, 0x83, 0xC1, 0x08]); // add rcx, 8
+        self.jmp_rel32(loop_lbl);
+        self.bind_label(done_lbl);
+    }
+
+    /// Verify every 8-byte word in pages `[start_page .. end_page)` at `r12` matches
+    /// `salt ^ byte_offset`; jumps to `fail_lbl` on any mismatch.
+    fn emit_verify_pages(&mut self, start_page: u64, end_page: u64, salt: u64, fail_lbl: usize) {
+        let start_byte = start_page * (PAGE_SIZE as u64);
+        let end_byte = end_page * (PAGE_SIZE as u64);
+        self.mov_r64_imm64(1, start_byte); // rcx = byte_offset
+        self.mov_r64_imm64(2, end_byte); // rdx = end_byte
+        self.mov_r64_imm64(6, salt); // rsi = salt
+        let loop_lbl = self.new_label();
+        let done_lbl = self.new_label();
+        self.bind_label(loop_lbl);
+        self.emit(&[0x48, 0x39, 0xD1]); // cmp rcx, rdx
+        self.jcc_rel32(0x83, done_lbl); // jae done
+        self.emit(&[0x48, 0x89, 0xF0]); // mov rax, rsi
+        self.emit(&[0x48, 0x31, 0xC8]); // xor rax, rcx
+        self.emit(&[0x49, 0x39, 0x04, 0x0C]); // cmp [r12 + rcx], rax
+        self.jcc_rel32(0x85, fail_lbl); // jne fail
+        self.emit(&[0x48, 0x83, 0xC1, 0x08]); // add rcx, 8
+        self.jmp_rel32(loop_lbl);
+        self.bind_label(done_lbl);
+    }
+
+    /// Load distinct canaries into `rbx`, `r14`, `r15` and `xmm0`, `xmm7`, `xmm15`.
+    fn emit_load_canaries(&mut self) {
+        self.mov_r64_imm64(3, CANARY_RBX); // rbx
+        self.mov_r64_imm64(14, CANARY_R14); // r14
+        self.mov_r64_imm64(15, CANARY_R15); // r15
+        let x0 = self.add_rodata_u128(CANARY_XMM0_LO, CANARY_XMM0_HI);
+        let x7 = self.add_rodata_u128(CANARY_XMM7_LO, CANARY_XMM7_HI);
+        let x15 = self.add_rodata_u128(CANARY_XMM15_LO, CANARY_XMM15_HI);
+        self.movdqu_xmm_from_rodata(0, x0);
+        self.movdqu_xmm_from_rodata(7, x7);
+        self.movdqu_xmm_from_rodata(15, x15);
+    }
+
+    /// Verify `rbx`, `r14`, `r15`, `xmm0`, `xmm7`, `xmm15` against expected canaries.
+    fn emit_verify_canaries(&mut self, fail_gpr: usize, fail_xmm: usize) {
+        self.mov_r64_imm64(0, CANARY_RBX);
+        self.emit(&[0x48, 0x39, 0xC3]); // cmp rbx, rax
+        self.jcc_rel32(0x85, fail_gpr);
+        self.mov_r64_imm64(0, CANARY_R14);
+        self.emit(&[0x49, 0x39, 0xC6]); // cmp r14, rax
+        self.jcc_rel32(0x85, fail_gpr);
+        self.mov_r64_imm64(0, CANARY_R15);
+        self.emit(&[0x49, 0x39, 0xC7]); // cmp r15, rax
+        self.jcc_rel32(0x85, fail_gpr);
+
+        // Spill xmm0, xmm7, xmm15 to stack (48 bytes) and compare all 6 qwords.
+        self.emit(&[0x48, 0x83, 0xEC, 0x30]); // sub rsp, 48
+        self.movdqu_rsp_disp8_from_xmm(0, 0);
+        self.movdqu_rsp_disp8_from_xmm(16, 7);
+        self.movdqu_rsp_disp8_from_xmm(32, 15);
+        for (disp, expected) in [
+            (0u8, CANARY_XMM0_LO),
+            (8u8, CANARY_XMM0_HI),
+            (16u8, CANARY_XMM7_LO),
+            (24u8, CANARY_XMM7_HI),
+            (32u8, CANARY_XMM15_LO),
+            (40u8, CANARY_XMM15_HI),
+        ] {
+            self.emit(&[0x48, 0x8B, 0x44, 0x24, disp]); // mov rax, [rsp + disp]
+            self.mov_r64_imm64(2, expected); // mov rdx, expected
+            self.emit(&[0x48, 0x39, 0xD0]); // cmp rax, rdx
+            self.jcc_rel32(0x85, fail_xmm);
+        }
+        self.emit(&[0x48, 0x83, 0xC4, 0x30]); // add rsp, 48
+    }
+
+    /// Emit `mmap(NULL, num_pages * 4096, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0)`
+    /// storing the resulting base pointer into `r12` and jumping to `fail_lbl` on error.
+    fn emit_mmap_anon_to_r12(&mut self, num_pages: u64, fail_lbl: usize) {
+        self.mov_r64_imm64(0, 9); // rax = SYS_mmap
+        self.mov_r64_imm64(7, 0); // rdi = addr = NULL
+        self.mov_r64_imm64(6, num_pages * (PAGE_SIZE as u64)); // rsi = len
+        self.mov_r64_imm64(2, 3); // rdx = PROT_READ | PROT_WRITE
+        self.mov_r64_imm64(10, 0x22); // r10 = MAP_PRIVATE | MAP_ANONYMOUS
+        self.mov_r64_imm64(8, u64::MAX); // r8 = -1
+        self.mov_r64_imm64(9, 0); // r9 = 0
+        self.syscall();
+        self.emit(&[0x48, 0x85, 0xC0]); // test rax, rax
+        self.jcc_rel32(0x88, fail_lbl); // js fail (negative errno)
+        self.emit(&[0x49, 0x89, 0xC4]); // mov r12, rax
+    }
+
+    /// Finalize into a minimal valid static `ET_EXEC` x86-64 ELF64 binary mapped at `0x400000`.
+    fn build_elf64(mut self) -> Vec<u8> {
+        const BASE_VADDR: u64 = 0x0040_0000;
+        const CODE_OFFSET: usize = 0x1000;
+
+        // Place rodata right after code, 16-byte aligned.
+        let mut rodata_start = self.code.len();
+        while !rodata_start.is_multiple_of(16) {
+            self.code.push(0x90);
+            rodata_start += 1;
+        }
+
+        // Resolve RIP-relative rodata patches (`target = rodata_start + rodata_off`, `next_rip = patch_at + 4`).
+        for &(patch_at, rodata_off) in &self.rodata_patches {
+            let target = (rodata_start + rodata_off) as i64;
+            let next_rip = (patch_at + 4) as i64;
+            let disp = i32::try_from(target - next_rip).expect("rodata disp32 fits");
+            self.code[patch_at..patch_at + 4].copy_from_slice(&disp.to_le_bytes());
+        }
+
+        // Resolve branch patches.
+        for &(patch_at, label_id) in &self.branch_patches {
+            let target = self.labels[label_id].expect("label must be bound") as i64;
+            let next_rip = (patch_at + 4) as i64;
+            let disp = i32::try_from(target - next_rip).expect("branch disp32 fits");
+            self.code[patch_at..patch_at + 4].copy_from_slice(&disp.to_le_bytes());
+        }
+
+        let payload_len = self.code.len() + self.rodata.len();
+        let total_size = CODE_OFFSET + payload_len;
+        let mut elf = vec![0u8; total_size];
+
+        let mut e_ident = [0u8; 16];
+        e_ident[0..4].copy_from_slice(&ELF_MAGIC);
+        e_ident[4] = ELFCLASS64;
+        e_ident[5] = ELFDATA2LSB;
+        e_ident[6] = EV_CURRENT;
+
+        let ehdr = Elf64Ehdr {
+            e_ident,
+            e_type: ET_EXEC,
+            e_machine: EM_X86_64,
+            e_version: 1,
+            e_entry: BASE_VADDR + (CODE_OFFSET as u64),
+            e_phoff: ELF64_EHDR_SIZE as u64,
+            e_shoff: 0,
+            e_flags: 0,
+            e_ehsize: ELF64_EHDR_SIZE as u16,
+            e_phentsize: ELF64_PHDR_SIZE as u16,
+            e_phnum: 1,
+            e_shentsize: 0,
+            e_shnum: 0,
+            e_shstrndx: 0,
+        };
+        let phdr = Elf64Phdr {
+            p_type: PT_LOAD,
+            p_flags: PF_R | PF_X,
+            p_offset: 0,
+            p_vaddr: BASE_VADDR,
+            p_paddr: BASE_VADDR,
+            p_filesz: total_size as u64,
+            p_memsz: total_size as u64,
+            p_align: PAGE_SIZE as u64,
+        };
+
+        elf[0..ELF64_EHDR_SIZE].copy_from_slice(&ehdr.to_bytes());
+        elf[ELF64_EHDR_SIZE..ELF64_EHDR_SIZE + ELF64_PHDR_SIZE].copy_from_slice(&phdr.to_bytes());
+        elf[CODE_OFFSET..CODE_OFFSET + self.code.len()].copy_from_slice(&self.code);
+        elf[CODE_OFFSET + self.code.len()..total_size].copy_from_slice(&self.rodata);
+        elf
+    }
+}
+
+/// Build a live stateful x86-64 guest:
+/// 1. `mmap`s `num_pages` anonymous pages, fills every 8-byte word with `SALT_V0 ^ byte_off`.
+/// 2. Loads `rbx`, `r14`, `r15` and `xmm0`, `xmm7`, `xmm15` with canaries.
+/// 3. Writes `"READY\n"` to stdout, sleeps `sleep_ms` via `nanosleep`.
+/// 4. Verifies all `num_pages` pages + all GPRs + all XMMs (distinct non-zero exit on mismatch).
+/// 5. Writes `"VERIFIED_OK\n"` and exits `0`.
+fn build_single_phase_guest_elf(num_pages: u64, sleep_ms: u64) -> Vec<u8> {
+    let mut a = X86Asm::new();
+    let fail_mmap = a.new_label();
+    let fail_mem = a.new_label();
+    let fail_gpr = a.new_label();
+    let fail_xmm = a.new_label();
+
+    a.emit_mmap_anon_to_r12(num_pages, fail_mmap);
+    a.emit_fill_pages(0, num_pages, SALT_V0);
+    a.emit_load_canaries();
+    a.emit_write_stdout(b"READY\n");
+    a.emit_nanosleep_ms(sleep_ms);
+
+    a.emit_verify_canaries(fail_gpr, fail_xmm);
+    a.emit_verify_pages(0, num_pages, SALT_V0, fail_mem);
+    a.emit_write_stdout(b"VERIFIED_OK\n");
+    a.emit_exit_group(0);
+
+    a.bind_label(fail_mmap);
+    a.emit_exit_group(10);
+    a.bind_label(fail_mem);
+    a.emit_exit_group(20);
+    a.bind_label(fail_gpr);
+    a.emit_exit_group(30);
+    a.bind_label(fail_xmm);
+    a.emit_exit_group(40);
+
+    a.build_elf64()
+}
+
+/// Build a 3-phase guest exercising `Full -> Delta 1 -> Delta 2` live snapshots:
+/// - Phase 0: `mmap` 64 pages, fill `0..64` with `SALT_V0`, load canaries, `"P0\n"`, `nanosleep`.
+/// - Phase 1: mutate pages `0..8` to `SALT_V1`, `"P1\n"`, `nanosleep`.
+/// - Phase 2: mutate pages `8..16` to `SALT_V2`, `"P2\n"`, `nanosleep`.
+/// - Final: verify `0..8 == V1`, `8..16 == V2`, `16..64 == V0` + GPRs + XMMs -> `"DELTA_OK\n"`, exit `0`.
+fn build_delta_chain_guest_elf(sleep_ms: u64) -> Vec<u8> {
+    let mut a = X86Asm::new();
+    let fail_mmap = a.new_label();
+    let fail_v1 = a.new_label();
+    let fail_v2 = a.new_label();
+    let fail_v0 = a.new_label();
+    let fail_gpr = a.new_label();
+    let fail_xmm = a.new_label();
+
+    a.emit_mmap_anon_to_r12(64, fail_mmap);
+    a.emit_fill_pages(0, 64, SALT_V0);
+    a.emit_load_canaries();
+    a.emit_write_stdout(b"P0\n");
+    a.emit_nanosleep_ms(sleep_ms);
+
+    a.emit_fill_pages(0, 8, SALT_V1);
+    a.emit_write_stdout(b"P1\n");
+    a.emit_nanosleep_ms(sleep_ms);
+
+    a.emit_fill_pages(8, 16, SALT_V2);
+    a.emit_write_stdout(b"P2\n");
+    a.emit_nanosleep_ms(sleep_ms);
+
+    a.emit_verify_canaries(fail_gpr, fail_xmm);
+    a.emit_verify_pages(0, 8, SALT_V1, fail_v1);
+    a.emit_verify_pages(8, 16, SALT_V2, fail_v2);
+    a.emit_verify_pages(16, 64, SALT_V0, fail_v0);
+    a.emit_write_stdout(b"DELTA_OK\n");
+    a.emit_exit_group(0);
+
+    a.bind_label(fail_mmap);
+    a.emit_exit_group(10);
+    a.bind_label(fail_v1);
+    a.emit_exit_group(21);
+    a.bind_label(fail_v2);
+    a.emit_exit_group(22);
+    a.bind_label(fail_v0);
+    a.emit_exit_group(23);
+    a.bind_label(fail_gpr);
+    a.emit_exit_group(30);
+    a.bind_label(fail_xmm);
+    a.emit_exit_group(40);
+
+    a.build_elf64()
+}
+
+fn boot_from_elf(elf_bytes: Vec<u8>) -> ResolvedColdBoot {
+    ResolvedColdBoot {
+        elf_bytes,
+        argv: vec![b"/guest".to_vec()],
+        envp: Vec::new(),
+        execfn: b"/guest".to_vec(),
+    }
+}
+
+// ============================================================================
+// Test 1: Live Full Snapshot -> Kill -> Lazy Restore via PagerClientBlobStore
+//         (`rvisor-ring`) -> Record BlobProfile -> Warm Preload Restore
+// ============================================================================
+
+#[test]
+fn live_x86_64_full_snapshot_pager_lazy_restore_and_blob_profile_warm_preload() {
+    let console = ConsoleTestGuard::install();
+    let dir = TempDirGuard::new("rvisor-live-snap-pager");
+    let blob_dir = dir.path().join("blobs");
+    let cache_dir = dir.path().join("pager-cache");
+    let sock_path = dir.path().join("pager.sock");
+    let backing = Arc::new(LocalDirStore::open(&blob_dir).expect("open LocalDirStore"));
+    let local_store: Arc<dyn BlobStore> = Arc::clone(&backing) as Arc<dyn BlobStore>;
+
+    const NUM_PAGES: u64 = 64; // 256 KiB working set
+    let elf = build_single_phase_guest_elf(NUM_PAGES, 400);
+    let mut orig = RunningSandbox::launch_native(boot_from_elf(elf)).expect("launch live x86-64");
+
+    if !console.capture.wait_for("READY\n", Duration::from_secs(2)) {
+        let comp = orig.recv_completion_timeout(Duration::from_millis(500));
+        panic!(
+            "guest never emitted READY; console={:?}; comp={comp:?}",
+            console.capture.text()
+        );
+    }
+
+    // 1. Take a live STW Full snapshot of the running guest.
+    let job1 = JobId::new(1, 100);
+    let snap = orig
+        .snapshot_live(
+            &local_store,
+            CaptureOptions::durable_full(job1, HostArch::X86_64),
+        )
+        .expect("live Full snapshot");
+    assert_eq!(snap.manifest.live_tasks.len(), 1);
+    assert!(
+        snap.stats.dirty_pages_committed >= NUM_PAGES,
+        "expected >= {NUM_PAGES} dirty pages committed, got {}",
+        snap.stats.dirty_pages_committed
+    );
+
+    // 2. Kill original sandbox completely and confirm zero leaked frames before restoring.
+    let _ = orig.send_sigkill();
+    let orig_comp = orig
+        .recv_completion_timeout(Duration::from_secs(5))
+        .expect("original sandbox terminates after SIGKILL");
+    assert_eq!(
+        orig_comp.live_frames_after_teardown, 0,
+        "original sandbox leaked ExtentPool frames"
+    );
+    drop(orig);
+    console.capture.clear();
+
+    // 3. Start a real worker PagerDaemon backed by the LocalDirStore and connect via rvisor-ring!
+    let daemon = PagerDaemon::new(
+        PagerConfig::new(&cache_dir),
+        Arc::clone(&backing) as Arc<dyn PagerBlobStore>,
+    )
+    .expect("start PagerDaemon");
+    daemon.bind_unix(&sock_path).expect("bind PagerDaemon unix socket");
+
+    let job2 = JobId::new(1, 200);
+    daemon
+        .register_sandbox(SandboxRegistration::new(job2, 1, PlacementEpoch(1)))
+        .expect("register job2");
+    let pager_store_2 = connect_pager_blob_store(job2, &sock_path).expect("connect job2 pager");
+    let pager_dyn_2: Arc<dyn BlobStore> = Arc::clone(&pager_store_2) as Arc<dyn BlobStore>;
+
+    // 4. Lazily restore sandbox #2 through PagerClientBlobStore while recording a BlobProfile.
+    let mut restore_opts = RestoreOptions::resume(1);
+    restore_opts.record_profile_key = Some("live-x86-64-stateful".into());
+    let (mut restored_2, info_2) =
+        RunningSandbox::restore_native(&pager_dyn_2, &snap.manifest_id, restore_opts)
+            .expect("lazy restore via PagerClientBlobStore");
+    assert_eq!(info_2.manifest_id, snap.manifest_id);
+    assert_eq!(info_2.effective_job_id, job1);
+
+    let comp_2 = restored_2
+        .recv_completion_timeout(Duration::from_secs(5))
+        .expect("restored sandbox #2 should finish cleanly");
+    assert_eq!(
+        comp_2.result,
+        Ok(TaskExit::GroupExited(0)),
+        "restored guest verification failed! console={:?}",
+        console.capture.text()
+    );
+    assert!(
+        console.capture.text().contains("VERIFIED_OK\n"),
+        "expected VERIFIED_OK marker, got {:?}",
+        console.capture.text()
+    );
+    assert_eq!(
+        comp_2.live_frames_after_teardown, 0,
+        "restored sandbox #2 leaked ExtentPool frames"
+    );
+
+    let stats_2 = restored_2.backing_stats();
+    assert!(
+        stats_2.pages_faulted >= NUM_PAGES,
+        "expected >= {NUM_PAGES} lazily faulted pages, got {stats_2:?}"
+    );
+    assert!(
+        stats_2.blob_reads > 0,
+        "cold lazy restore should issue pager reads, got {stats_2:?}"
+    );
+    let pstats_2 = pager_store_2.stats();
+    assert!(
+        pstats_2.pager_resolves > 0,
+        "expected PagerDaemon ring IPC resolves, got {pstats_2:?}"
+    );
+
+    // 5. Finalize the recorded BlobProfile and restore sandbox #3 with warm preload!
+    let profile = restored_2
+        .finish_blob_profile()
+        .expect("BlobProfile recorded");
+    assert!(
+        profile.total_bytes() >= NUM_PAGES * (PAGE_SIZE as u64),
+        "expected BlobProfile covering >= 64 pages, got {} bytes",
+        profile.total_bytes()
+    );
+    drop(restored_2);
+    console.capture.clear();
+
+    let job3 = JobId::new(1, 300);
+    daemon
+        .register_sandbox(SandboxRegistration::new(job3, 1, PlacementEpoch(1)))
+        .expect("register job3");
+    let pager_store_3 = connect_pager_blob_store(job3, &sock_path).expect("connect job3 pager");
+    let pager_dyn_3: Arc<dyn BlobStore> = Arc::clone(&pager_store_3) as Arc<dyn BlobStore>;
+
+    let mut warm_opts = RestoreOptions::resume(1);
+    warm_opts.preload_profile = Some(profile);
+    let (mut restored_3, info_3) =
+        RunningSandbox::restore_native(&pager_dyn_3, &snap.manifest_id, warm_opts)
+            .expect("warm-preloaded restore via PagerClientBlobStore");
+    assert!(
+        info_3.preload_report.pages_preloaded >= NUM_PAGES,
+        "expected warm preload >= {NUM_PAGES} pages, got {:?}",
+        info_3.preload_report
+    );
+
+    let comp_3 = restored_3
+        .recv_completion_timeout(Duration::from_secs(5))
+        .expect("warm-preloaded sandbox #3 should finish cleanly");
+    assert_eq!(
+        comp_3.result,
+        Ok(TaskExit::GroupExited(0)),
+        "warm-preloaded guest failed! console={:?}",
+        console.capture.text()
+    );
+    assert!(console.capture.text().contains("VERIFIED_OK\n"));
+    assert_eq!(comp_3.live_frames_after_teardown, 0);
+
+    let stats_3 = restored_3.backing_stats();
+    assert!(
+        stats_3.warm_cache_hits >= NUM_PAGES,
+        "expected >= {NUM_PAGES} warm cache hits, got {stats_3:?}"
+    );
+    assert_eq!(
+        stats_3.blob_reads, 0,
+        "warm-preloaded restore should incur ZERO cold demand blob reads on hot set, got {stats_3:?}"
+    );
+
+    drop(restored_3);
+    drop(pager_dyn_3);
+    drop(pager_store_3);
+    drop(pager_dyn_2);
+    drop(pager_store_2);
+    daemon.shutdown();
+}
+
+// ============================================================================
+// Test 2: Live Full -> Delta 1 -> Delta 2 into FamilyArenaStore,
+//         Parent-Independent GC (Delete Ancestor Manifests!), Restore Delta 2
+// ============================================================================
+
+#[test]
+fn live_x86_64_delta_chain_family_arena_and_parent_independent_gc() {
+    let console = ConsoleTestGuard::install();
+    let dir = TempDirGuard::new("rvisor-live-delta-chain");
+    let arenas = Arc::new(
+        FamilyArenaStore::open(dir.path().join("arenas")).expect("open FamilyArenaStore"),
+    );
+    let family = FamilyId::new(42);
+    let family_dir_store = arenas.family_store(family).expect("open family dir store");
+    let overlay: Arc<dyn BlobStore> =
+        arenas.overlay_store(family).expect("open FamilyOverlayStore") as Arc<dyn BlobStore>;
+
+    let elf = build_delta_chain_guest_elf(350);
+    let mut orig = RunningSandbox::launch_native(boot_from_elf(elf)).expect("launch delta guest");
+    let job_id = JobId::new(2, 1);
+
+    // Phase 0 -> Full snapshot
+    assert!(
+        console.capture.wait_for("P0\n", Duration::from_secs(5)),
+        "missing P0: {:?}",
+        console.capture.text()
+    );
+    let full = orig
+        .snapshot_live(&overlay, CaptureOptions::durable_full(job_id, HostArch::X86_64))
+        .expect("Full snapshot at P0");
+    assert_eq!(full.manifest.mode, SnapshotMode::Full);
+
+    // Phase 1 -> Delta 1 snapshot (only 8 pages mutated!)
+    assert!(
+        console.capture.wait_for("P1\n", Duration::from_secs(5)),
+        "missing P1: {:?}",
+        console.capture.text()
+    );
+    let delta1 = orig
+        .snapshot_live(
+            &overlay,
+            CaptureOptions::durable_delta(job_id, HostArch::X86_64),
+        )
+        .expect("Delta 1 snapshot at P1");
+    assert_eq!(delta1.manifest.mode, SnapshotMode::Delta);
+    assert_eq!(delta1.manifest.parent_manifest, Some(full.manifest_id));
+    assert!(
+        delta1.stats.memory_data_bytes_written < full.stats.memory_data_bytes_written / 2,
+        "Delta 1 should write far fewer memory bytes than Full: delta1={} full={}",
+        delta1.stats.memory_data_bytes_written,
+        full.stats.memory_data_bytes_written
+    );
+
+    // Phase 2 -> Delta 2 snapshot (another 8 pages mutated!)
+    assert!(
+        console.capture.wait_for("P2\n", Duration::from_secs(5)),
+        "missing P2: {:?}",
+        console.capture.text()
+    );
+    let delta2 = orig
+        .snapshot_live(
+            &overlay,
+            CaptureOptions::durable_delta(job_id, HostArch::X86_64),
+        )
+        .expect("Delta 2 snapshot at P2");
+    assert_eq!(delta2.manifest.mode, SnapshotMode::Delta);
+    assert_eq!(delta2.manifest.parent_manifest, Some(delta1.manifest_id));
+    assert!(
+        delta2.stats.memory_data_bytes_written < full.stats.memory_data_bytes_written / 2,
+        "Delta 2 should write far fewer memory bytes than Full: delta2={} full={}",
+        delta2.stats.memory_data_bytes_written,
+        full.stats.memory_data_bytes_written
+    );
+
+    // Verify Issue #100 GC contract: ancestor manifest BlobIds are NOT in IndexEnvelope::refs!
+    for (label, id, parent_id) in [
+        ("delta1", delta1.manifest_id, full.manifest_id),
+        ("delta2", delta2.manifest_id, delta1.manifest_id),
+    ] {
+        let raw = overlay.get(&id).expect("read manifest blob");
+        let env = IndexEnvelope::decode(&raw).expect("decode manifest envelope");
+        assert!(
+            !env.refs.contains(&parent_id),
+            "{label} IndexEnvelope::refs must NOT contain parent_manifest {parent_id:?} (Issue #100)"
+        );
+    }
+
+    // Kill original sandbox cleanly.
+    let _ = orig.send_sigkill();
+    let orig_comp = orig
+        .recv_completion_timeout(Duration::from_secs(5))
+        .expect("orig terminated");
+    assert_eq!(orig_comp.live_frames_after_teardown, 0);
+    drop(orig);
+    console.capture.clear();
+
+    // Delete BOTH ancestor manifests (`full` and `delta1`) from the family store to prove
+    // Delta 2 restores 100% independently of ancestor manifests!
+    for ancestor in [full.manifest_id, delta1.manifest_id] {
+        let deleted = family_dir_store
+            .delete(&ancestor, None)
+            .expect("delete ancestor manifest");
+        assert!(deleted, "ancestor manifest {ancestor:?} should be deleted");
+        assert!(
+            family_dir_store
+                .head(&ancestor)
+                .expect("head after delete")
+                .is_none(),
+            "ancestor manifest {ancestor:?} should be absent after delete"
+        );
+    }
+
+    // Restore Delta 2 and verify all 64 pages (`0..8==V1`, `8..16==V2`, `16..64==V0`) + GPRs + XMMs!
+    let (mut restored, _) = RunningSandbox::restore_native(
+        &overlay,
+        &delta2.manifest_id,
+        RestoreOptions::resume(1),
+    )
+    .expect("restore Delta 2 after ancestor manifest deletion");
+
+    let comp = restored
+        .recv_completion_timeout(Duration::from_secs(5))
+        .expect("Delta 2 restored guest finishes");
+    assert_eq!(
+        comp.result,
+        Ok(TaskExit::GroupExited(0)),
+        "Delta 2 verification failed! console={:?}",
+        console.capture.text()
+    );
+    assert!(
+        console.capture.text().contains("DELTA_OK\n"),
+        "expected DELTA_OK, got {:?}",
+        console.capture.text()
+    );
+    assert_eq!(comp.live_frames_after_teardown, 0);
+}
+
+// ============================================================================
+// Test 3: Simultaneous Diverging Live Clones (S5b) + Live KVM Backend Check
+// ============================================================================
+
+#[test]
+fn live_x86_64_clone_isolation_and_optional_kvm_snapshot_restore() {
+    let console = ConsoleTestGuard::install();
+    let dir = TempDirGuard::new("rvisor-live-clone-kvm");
+    let store: Arc<dyn BlobStore> =
+        Arc::new(LocalDirStore::open(dir.path().join("blobs")).expect("open LocalDirStore"));
+
+    let elf = build_single_phase_guest_elf(32, 300);
+    let mut orig = RunningSandbox::launch_native(boot_from_elf(elf.clone())).expect("launch orig");
+    assert!(console.capture.wait_for("READY\n", Duration::from_secs(5)));
+
+    let snap = orig
+        .snapshot_live(
+            &store,
+            CaptureOptions::durable_full(JobId::new(3, 1), HostArch::X86_64),
+        )
+        .expect("snapshot orig");
+    let _ = orig.send_sigkill();
+    let orig_comp = orig
+        .recv_completion_timeout(Duration::from_secs(5))
+        .expect("orig terminated");
+    assert_eq!(orig_comp.live_frames_after_teardown, 0);
+    drop(orig);
+    console.capture.clear();
+
+    // Restore TWO simultaneous independent clones from the same manifest!
+    let (mut clone_a, info_a) = RunningSandbox::restore_native(
+        &store,
+        &snap.manifest_id,
+        RestoreOptions::clone_sandbox(1, JobId::new(3, 10), Some("10.0.0.10/32".into())),
+    )
+    .expect("restore clone A");
+    let (mut clone_b, info_b) = RunningSandbox::restore_native(
+        &store,
+        &snap.manifest_id,
+        RestoreOptions::clone_sandbox(1, JobId::new(3, 11), Some("10.0.0.11/32".into())),
+    )
+    .expect("restore clone B");
+
+    assert_eq!(info_a.effective_job_id, JobId::new(3, 10));
+    assert_eq!(info_b.effective_job_id, JobId::new(3, 11));
+    assert!(info_a.sandbox_epoch > snap.manifest.sandbox_epoch);
+    assert!(info_b.sandbox_epoch > snap.manifest.sandbox_epoch);
+    assert_ne!(
+        info_a.reseeded_rng_seed.expect("clone A RNG seed"),
+        info_b.reseeded_rng_seed.expect("clone B RNG seed")
+    );
+
+    let comp_a = clone_a
+        .recv_completion_timeout(Duration::from_secs(5))
+        .expect("clone A completes");
+    let comp_b = clone_b
+        .recv_completion_timeout(Duration::from_secs(5))
+        .expect("clone B completes");
+    assert_eq!(comp_a.result, Ok(TaskExit::GroupExited(0)));
+    assert_eq!(comp_b.result, Ok(TaskExit::GroupExited(0)));
+    assert_eq!(comp_a.live_frames_after_teardown, 0);
+    assert_eq!(comp_b.live_frames_after_teardown, 0);
+    assert!(
+        console
+            .capture
+            .wait_for_occurrences("VERIFIED_OK\n", 2, Duration::from_secs(1)),
+        "expected 2 VERIFIED_OK markers from parallel clones, got {:?}",
+        console.capture.text()
+    );
+
+    // Optional live KvmPlatform verification whenever `/dev/kvm` is accessible on this host.
+    if fs::OpenOptions::new().read(true).write(true).open("/dev/kvm").is_ok() {
+        console.capture.clear();
+        let mut kvm_orig = RunningSandbox::launch_on_backend(
+            PlatformBackend::Kvm,
+            boot_from_elf(elf),
+        )
+        .expect("launch live KVM guest");
+        assert!(
+            console.capture.wait_for("READY\n", Duration::from_secs(5)),
+            "KVM guest never emitted READY; console={:?}",
+            console.capture.text()
+        );
+        let kvm_snap = kvm_orig
+            .snapshot_live(
+                &store,
+                CaptureOptions::durable_full(JobId::new(3, 99), HostArch::X86_64),
+            )
+            .expect("live KVM Full snapshot");
+        let _ = kvm_orig.send_sigkill();
+        let kvm_orig_comp = kvm_orig
+            .recv_completion_timeout(Duration::from_secs(5))
+            .expect("KVM orig terminated");
+        assert_eq!(kvm_orig_comp.live_frames_after_teardown, 0);
+        drop(kvm_orig);
+        console.capture.clear();
+
+        let (mut kvm_restored, _) = RunningSandbox::restore_on_backend(
+            PlatformBackend::Kvm,
+            &store,
+            &kvm_snap.manifest_id,
+            RestoreOptions::resume(1),
+        )
+        .expect("restore live KVM guest");
+        let kvm_comp = kvm_restored
+            .recv_completion_timeout(Duration::from_secs(5))
+            .expect("restored KVM guest finishes");
+        assert_eq!(
+            kvm_comp.result,
+            Ok(TaskExit::GroupExited(0)),
+            "KVM restored guest failed! console={:?}",
+            console.capture.text()
+        );
+        assert!(console.capture.text().contains("VERIFIED_OK\n"));
+        assert_eq!(kvm_comp.live_frames_after_teardown, 0);
+    }
+}

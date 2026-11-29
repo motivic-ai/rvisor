@@ -1925,6 +1925,9 @@ impl<P: Platform> MmManager<P> {
                     }
                 };
                 let map_prot = vma.prot;
+                if map_prot.write() {
+                    let _ = self.pool.mark_slice_dirty(new_slice);
+                }
                 if let Err(e) =
                     self.platform
                         .map_extent(slot.platform_space, page_range, extent_run, map_prot)
@@ -2011,6 +2014,9 @@ impl<P: Platform> MmManager<P> {
                 } else {
                     // Unshared, non-writable, or MAP_SHARED: map directly with full VMA prot.
                     let extent_run = self.pool.extent_run(page_slice)?;
+                    if vma.prot.write() {
+                        let _ = self.pool.mark_slice_dirty(page_slice);
+                    }
                     self.platform.map_extent(
                         slot.platform_space,
                         page_range,
@@ -2068,6 +2074,10 @@ impl<P: Platform> MmManager<P> {
                         }
                     } else {
                         // Already unshared (refcount == 1) or MAP_SHARED: upgrade in place!
+                        // Mark dirty BEFORE granting WRITE so snapshot delta passes on
+                        // platforms without hardware dirty logs (e.g. PtracePlatform)
+                        // never miss in-place guest writes after write-protection!
+                        let _ = self.pool.mark_slice_dirty(page_slice);
                         self.platform
                             .protect(slot.platform_space, page_range, vma.prot)?;
                         let (backed, installed) = {

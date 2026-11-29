@@ -746,6 +746,38 @@ impl ExtentPool {
         ))
     }
 
+    /// Explicitly marks every 4 KiB page covered by `slice` dirty in the software
+    /// dirty bitmap.
+    ///
+    /// Used by `rvisor-kernel-mm` whenever a guest fault installs or upgrades a
+    /// writable mapping in-place on an existing extent (e.g., breaking snapshot
+    /// write-protection after `FrozenExtentHold` drops on platforms without
+    /// hardware dirty tracking such as `PtracePlatform` / `SeccompTrapPlatform`).
+    pub fn mark_slice_dirty(&self, slice: ExtentSlice) -> Result<(), FrameError> {
+        if slice.page_count == 0 {
+            return Ok(());
+        }
+        let state = self.state.read().expect("ExtentPool lock poisoned");
+        let entry = state
+            .extents
+            .get(&slice.extent)
+            .ok_or(FrameError::NotResident)?;
+        if !entry
+            .refs
+            .is_range_resident(slice.start_page, slice.page_count)
+        {
+            return Err(FrameError::NotResident);
+        }
+        let region = state
+            .regions
+            .get(&entry.region_id)
+            .ok_or(FrameError::NotResident)?;
+        let abs_start = entry.region_base_page + slice.start_page;
+        let abs_end = abs_start + slice.page_count;
+        region.mark_pages_dirty(abs_start, abs_end);
+        Ok(())
+    }
+
     /// Non-destructive check of whether `(extent, rel_page)` is currently marked dirty
     /// in the software dirty set.
     pub fn is_page_dirty(&self, extent: ExtentId, rel_page: u32) -> bool {

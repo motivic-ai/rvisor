@@ -1525,6 +1525,9 @@ impl<P: Platform> MmManager<P> {
                             return Err(FaultError::from(e));
                         }
                     };
+                    if vma.prot.write() {
+                        let _ = self.pool.mark_slice_dirty(new_slice);
+                    }
                     if let Err(e) = self.platform.map_extent(
                         slot.platform_space,
                         page_range,
@@ -1747,6 +1750,9 @@ impl<P: Platform> MmManager<P> {
                 && cur_slice == fc_slice
             {
                 if !cur_prot.contains(target_prot) {
+                    if target_prot.write() {
+                        let _ = self.pool.mark_slice_dirty(fc_slice);
+                    }
                     self.platform
                         .protect(slot.platform_space, page_range, target_prot)?;
                     let (backed, installed) = {
@@ -1787,6 +1793,9 @@ impl<P: Platform> MmManager<P> {
                     return Err(FaultError::from(e));
                 }
             };
+            if target_prot.write() {
+                let _ = self.pool.mark_slice_dirty(mapped_slice);
+            }
             if let Err(e) =
                 self.platform
                     .map_extent(slot.platform_space, page_range, extent_run, target_prot)
@@ -1898,6 +1907,9 @@ impl<P: Platform> MmManager<P> {
                     }
                 } else {
                     let extent_run = self.pool.extent_run(page_slice)?;
+                    if vma.prot.write() {
+                        let _ = self.pool.mark_slice_dirty(page_slice);
+                    }
                     self.platform.map_extent(
                         slot.platform_space,
                         page_range,
@@ -1953,6 +1965,7 @@ impl<P: Platform> MmManager<P> {
                             installed_prot: vma.prot,
                         })
                     } else {
+                        let _ = self.pool.mark_slice_dirty(page_slice);
                         self.platform
                             .protect(slot.platform_space, page_range, vma.prot)?;
                         let (backed, installed) = {

@@ -385,14 +385,13 @@ impl FileBacking for SnapshotExtentBacking {
             .checked_add(file_page)
             .ok_or(MmError::BackingIo)?;
 
-        if let Some(ref rec) = self.recorder {
-            rec.record(self.object_id, logical_page, 1);
-        }
-
         // Fast path: check BlobProfile warm preload cache (0 BlobStore reads!).
         if let Some(ref cache) = self.warm_cache
             && let Some(page_slice) = cache.get(self.object_id, logical_page)
         {
+            if let Some(ref rec) = self.recorder {
+                rec.record(self.object_id, logical_page, 1);
+            }
             self.stats.warm_cache_hits.fetch_add(1, Ordering::Relaxed);
             self.stats.pages_faulted.fetch_add(1, Ordering::Relaxed);
             let slice = pool.alloc_extent(1)?;
@@ -434,6 +433,9 @@ impl FileBacking for SnapshotExtentBacking {
                 blob_offset,
                 len,
             } => {
+                if let Some(ref rec) = self.recorder {
+                    rec.record(self.object_id, logical_page, avail_pages);
+                }
                 let raw = self
                     .store
                     .get_range(&blob_id, blob_offset as u64, len as usize)
