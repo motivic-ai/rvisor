@@ -7,7 +7,7 @@
 //! in-flight time without a lock; while stopped it holds the accumulated value.
 //! Exited threads fold into their thread group, reaped children into the parent.
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use rvisor_kernel_core::host;
 use rvisor_kernel_core::kind::{Task, ThreadGroup};
@@ -16,6 +16,14 @@ use rvisor_kernel_table::{Handle, define_atomic_row};
 use crate::tables::TaskTables;
 
 const VALUE_MASK: u64 = u64::MAX >> 1;
+
+static USER_TIME_ACCOUNTING: AtomicBool = AtomicBool::new(true);
+
+/// Turn the per-syscall user-time accounting of [`TaskTables::in_user_mode`] off
+/// or on, process-wide. Only the `cputime_accounting` benchmark turns it off.
+pub fn set_user_time_accounting(on: bool) {
+    USER_TIME_ACCOUNTING.store(on, Ordering::Relaxed);
+}
 
 define_atomic_row! {
     /// CPU-time words of one task (16 bytes).
@@ -116,6 +124,9 @@ impl TaskTables {
     /// Account `f` (`Platform::run`) as user time of `task`.
     #[inline]
     pub fn in_user_mode<R>(&self, task: Handle<Task>, f: impl FnOnce() -> R) -> R {
+        if !USER_TIME_ACCOUNTING.load(Ordering::Relaxed) {
+            return f();
+        }
         let Some(c) = self.task_cpu.get_guarded(&self.tasks, task) else {
             return f();
         };
