@@ -623,81 +623,213 @@ NOTE: All KVM rows (runsc --platform=kvm, K1, K2a, K2b) reflect this host's KVM 
 
 # x86-64 `SeccompTrapPlatform` multi-vCPU (`systrap_mt`): one stub thread per vCPU
 
-Before: every space had one vCPU stub thread; `run` held the stub's `rpc_lock` while guest code ran, so vCPUs of one space took turns and `map`/`protect`/`unmap` waited until the running vCPU trapped. After: one stub thread per running vCPU (cloned by the MM thread), MM RPCs behind their own lock, and `map` sending each backing fd to the stub once.
+Before: every space had one vCPU stub thread; `run` held the stub's `rpc_lock` while guest code ran, so vCPUs of one space took turns and `map`/`protect`/`unmap` waited until the running vCPU trapped. After: one stub thread per running vCPU (cloned by the MM thread), MM RPCs behind their own lock and completed by a reply byte only Thread 0 can write (`pwrite64` into a memfd the stub never maps), and `map` sending each backing fd to the stub once.
 
 ## Environment
 
 - **Host hardware:** AMD Ryzen 9 9950X3D (16 cores / 32 threads), 80 GiB RAM
 - **Host environment:** Ubuntu 24.04 (`x86_64`) under WSL2 (Hyper-V guest VM), `Linux 6.18.58.1-microsoft-standard-WSL2`, `FSGSBASE` on
-- **Load:** shared with other agents' builds; 1-minute load average 13–19 for the unpinned set and 22–28 for the pinned set (recorded per run below)
+- **Load:** shared with other agents' builds; 1-minute load average 14.8–18.5 during these runs (first line of each raw output)
 - **Toolchain & profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `bench` profile (`--release`)
-- **Commits:** before = `c0b4717` (branch `platform-x86-systrap-mt-baseline`: `origin/main` `1479fa0` plus this exact `benches/systrap_mt.rs`); after = `2627570` (branch `platform-x86-systrap-mt`). The two binaries cannot be shared, so they were built once each and run as 5 interleaved pairs (before, after, before, after, ...), then 5 more pairs under `taskset -c 0-15`.
+- **Commits:** before = `c0b4717` (branch `platform-x86-systrap-mt-baseline`: `origin/main` `1479fa0` plus this exact `benches/systrap_mt.rs`); after = `b97a151` (branch `platform-x86-systrap-mt`). The two binaries cannot be shared, so each was built once and they ran as 5 interleaved pairs (before, after, before, after, ...), unpinned.
 
 ## Reproducible Command
 
 ```sh
-cargo bench -p rvisor-kernel-platform --bench systrap_mt          # at c0b4717, then at 2627570
-taskset -c 0-15 cargo bench -p rvisor-kernel-platform --bench systrap_mt
+cargo bench -p rvisor-kernel-platform --bench systrap_mt          # at c0b4717, then at b97a151
 ```
 
 ## Five-Pair Summary (median, min–max across 5 runs)
 
-Unpinned (`spin_ns = 50 µs`, latencies in µs, throughput in M traps/s):
-
-| Row | Before (`c0b4717`) | After (`2627570`) |
+| Row | Before (`c0b4717`) | After (`b97a151`) |
 |---|---|---|
-| single-vCPU `getpid` trap p50 | 1.91 (1.51–2.36) | 1.55 (1.49–1.59) |
-| 4 KiB `map` p50, idle space | 5.85 (4.80–7.86) | **1.62** (1.60–1.70) |
-| 4 KiB `protect` p50, idle space | 1.11 (0.81–1.27) | 0.82 (0.80–0.85) |
-| 4 KiB `unmap` p50, idle space | 1.61 (1.27–1.97) | 1.26 (1.23–1.30) |
-| 4 KiB `map` p50, another vCPU spinning | 7.11 (6.06–26.44), p99 up to 288 ms | **1.64** (1.59–1.94), p99 ≤ 8 µs |
-| 4 KiB `protect` p50, another vCPU spinning | 1.25 (0.98–1.75) | 0.81 (0.80–1.11) |
-| 4 KiB `unmap` p50, another vCPU spinning | 1.90 (1.70–2.58) | 1.26 (1.23–1.54) |
-| 1 vCPU, one space | 0.47 (0.15–0.55) | 0.52 (0.37–0.60) |
-| 2 vCPUs, one space | 0.28 (0.19–0.34) | **0.82** (0.53–1.00) |
-| 4 vCPUs, one space | 0.26 (0.23–0.28) | **0.72** (0.21–0.84) |
-| 8 vCPUs, one space | 0.27 (0.18–0.33) | **0.48** (0.07–0.67) |
-| 2 / 4 / 8 vCPUs, one space each (host ceiling) | 0.91 / 1.91 / 3.41 | 0.85 / 1.70 / 1.90 (min 0.14: one run hit a load spike) |
-
-Pinned (`taskset -c 0-15`, load 22–28), single-vCPU `getpid` trap p50: before 1.94 (1.54–2.46), after 2.37 (1.52–2.40); per pair 2.46/2.40, 1.57/2.37, 1.54/1.52, 1.94/2.37, 2.15/1.87. Both versions land on either ~1.5 µs or ~1.9–2.4 µs per run (CCD placement and load), so the medians follow the mode, not the code.
-
-An earlier 5+5-pair set at `698e5b4` (before the `sync_fp` hot-path trim in `2627570`) gave single-vCPU p50 before 1.53 (1.48–1.92) / after 1.87 (1.51–1.99) unpinned and 1.51 (1.43–1.54) / 1.56 (1.53–1.84) pinned (after slower in every pinned pair by 0.01–0.30 µs). Its other rows matched the table above within spread.
-
-## Representative Raw Output (Pair 1 of 5, unpinned)
-
-```text
-load: 14.00 14.85 23.05                                         # before, c0b4717
-single-vCPU getpid trap                      | p50=    1.51 us | p99=    7.37 us | mean=    1.61 us | n=10000
-4 KiB mm ops, no vCPU running                | map p50=    4.80 us p99=   16.00 | protect p50=    0.81 us p99=    1.85 | unmap p50=    1.27 us p99=    2.83 | n=500
-4 KiB mm ops, another vCPU spinning          | map p50=    6.14 us p99=287769.94 | protect p50=    0.99 us p99=  142.58 | unmap p50=    1.74 us p99=   89.41 | n=200
-                                             | spinner traps during window = 5088
-1-vCPU getpid throughput (one space)         | aggregate=   0.465 Mtraps/s | per-vCPU=   0.465 Mtraps/s | traps=232679
-2-vCPU getpid throughput (one space)         | aggregate=   0.276 Mtraps/s | per-vCPU=   0.138 Mtraps/s | traps=138012
-4-vCPU getpid throughput (one space)         | aggregate=   0.282 Mtraps/s | per-vCPU=   0.071 Mtraps/s | traps=141146
-8-vCPU getpid throughput (one space)         | aggregate=   0.303 Mtraps/s | per-vCPU=   0.038 Mtraps/s | traps=151567
-1-vCPU getpid throughput (one space each)    | aggregate=   0.583 Mtraps/s | per-vCPU=   0.583 Mtraps/s | traps=291448
-2-vCPU getpid throughput (one space each)    | aggregate=   1.109 Mtraps/s | per-vCPU=   0.554 Mtraps/s | traps=554333
-4-vCPU getpid throughput (one space each)    | aggregate=   1.910 Mtraps/s | per-vCPU=   0.478 Mtraps/s | traps=955098
-8-vCPU getpid throughput (one space each)    | aggregate=   3.617 Mtraps/s | per-vCPU=   0.452 Mtraps/s | traps=1808352
-
-load: 13.12 14.65 22.95                                         # after, 2627570
-single-vCPU getpid trap                      | p50=    1.49 us | p99=    7.36 us | mean=    1.61 us | n=10000
-4 KiB mm ops, no vCPU running                | map p50=    1.60 us p99=   11.25 | protect p50=    0.80 us p99=    7.17 | unmap p50=    1.23 us p99=    3.94 | n=500
-4 KiB mm ops, another vCPU spinning          | map p50=    1.61 us p99=    8.04 | protect p50=    0.80 us p99=    1.13 | unmap p50=    1.25 us p99=    1.69 | n=200
-                                             | spinner traps during window = 14
-1-vCPU getpid throughput (one space)         | aggregate=   0.600 Mtraps/s | per-vCPU=   0.600 Mtraps/s | traps=299905
-2-vCPU getpid throughput (one space)         | aggregate=   0.999 Mtraps/s | per-vCPU=   0.499 Mtraps/s | traps=499378
-4-vCPU getpid throughput (one space)         | aggregate=   0.773 Mtraps/s | per-vCPU=   0.193 Mtraps/s | traps=386382
-8-vCPU getpid throughput (one space)         | aggregate=   0.674 Mtraps/s | per-vCPU=   0.084 Mtraps/s | traps=337105
-1-vCPU getpid throughput (one space each)    | aggregate=   0.537 Mtraps/s | per-vCPU=   0.537 Mtraps/s | traps=268382
-2-vCPU getpid throughput (one space each)    | aggregate=   1.020 Mtraps/s | per-vCPU=   0.510 Mtraps/s | traps=510137
-4-vCPU getpid throughput (one space each)    | aggregate=   1.989 Mtraps/s | per-vCPU=   0.497 Mtraps/s | traps=994729
-8-vCPU getpid throughput (one space each)    | aggregate=   3.633 Mtraps/s | per-vCPU=   0.454 Mtraps/s | traps=1816387
-```
+| single-vCPU `getpid` trap p50 (µs) | 1.53 (1.51–1.87) | 1.52 (1.47–1.89) |
+| 4 KiB `map` p50, idle space (µs) | 4.83 (4.77–6.39) | 2.19 (2.13–2.69) |
+| 4 KiB `protect` p50, idle space (µs) | 0.81 (0.80–1.10) | 1.33 (1.29–1.61) |
+| 4 KiB `unmap` p50, idle space (µs) | 1.26 (1.25–1.58) | 1.86 (1.82–2.29) |
+| 4 KiB `map` p50, another vCPU spinning (µs) | 12.31 (8.84–25.61) | 2.19 (2.09–2.60) |
+| 4 KiB `protect` p50, another vCPU spinning (µs) | 1.19 (1.12–1.99) | 1.29 (1.25–1.59) |
+| 4 KiB `unmap` p50, another vCPU spinning (µs) | 1.94 (1.77–2.77) | 1.87 (1.80–2.19) |
+| 1 vCPU, one space (M traps/s) | 0.55 (0.45–0.62) | 0.54 (0.46–0.61) |
+| 2 vCPUs, one space (M traps/s) | 0.28 (0.23–0.35) | 0.91 (0.70–0.99) |
+| 4 vCPUs, one space (M traps/s) | 0.27 (0.25–0.30) | 0.82 (0.74–0.97) |
+| 8 vCPUs, one space (M traps/s) | 0.27 (0.24–0.28) | 0.67 (0.65–0.74) |
+| 1 vCPU, one space each (M traps/s) | 0.52 (0.44–0.63) | 0.53 (0.46–0.56) |
+| 2 vCPUs, one space each (M traps/s) | 1.02 (0.68–1.10) | 0.98 (0.94–1.19) |
+| 4 vCPUs, one space each (M traps/s) | 1.97 (1.59–2.04) | 2.00 (1.78–2.16) |
+| 8 vCPUs, one space each (M traps/s) | 3.68 (2.36–3.79) | 3.52 (3.37–3.79) |
 
 ## Decisions Driven by These Measurements
 
-1. **Adopt the per-vCPU-thread model.** `map`/`protect`/`unmap` beside a spinning vCPU drop from waiting on the spinner (before: p50 6–26 µs, p99 up to 288 ms; the spinner traps every ~2M loop iterations, so a spinner that never trapped would block them forever) to the idle-space cost (1.6 / 0.8 / 1.3 µs). 2 / 4 / 8 vCPUs in one space run 2.9× / 2.8× / 1.8× more traps per second than before (medians; ranges overlap except at 2 vCPUs, because single after-runs collapsed when the host got busy).
-2. **Adopt the stub-side backing-fd cache for `map`.** `map` p50 drops 5.85 → 1.62 µs with ranges far apart: the old cost was `sendmsg` + `recvmsg` + `close` per map, not the MM-thread wakeup (`protect`, which never sends an fd, was already 0.8 µs).
-3. **Single-vCPU trap latency: no difference this host can resolve.** Pairs that ran in the same mode agree within 0.03 µs; the bimodal spread (~1.5 vs ~1.9–2.4 µs) swamps the cost of the extra seccomp filter on vCPU threads and one extra uncontended lock per `run`. Settle on a quiet bare-metal host if it matters.
-4. **One space does not scale like N spaces (not settled).** With N vCPUs in one space, aggregate throughput peaks at 2 vCPUs (~0.8–1.0 M traps/s) while N spaces scale to ~3.6 M at 8. Making the warden's thread leases lock-free changed nothing measurable, so the limit is most likely kernel state shared by threads of one process (every trap takes `sighand->siglock` for SIGSYS delivery and `rt_sigreturn`). Not profiled here. Syscall-site patching, which avoids the signal per syscall, is the expected fix.
+1. **Adopt the per-vCPU-thread model.** `map` beside a spinning vCPU drops from waiting on the spinner (before: median 12.3 µs, 8.8–25.6 µs, and unbounded if the spinner never traps; this spinner traps every ~2M loop iterations) to the idle-space cost (2.2 µs). 2 / 4 / 8 vCPUs in one space run 3.3× / 3.0× / 2.5× more traps per second, with ranges far apart.
+2. **Adopt the stub-side backing-fd cache.** Idle `map` drops 4.83 → 2.19 µs (ranges far apart): the old cost was `sendmsg` + `recvmsg` + `close` per map.
+3. **Accept +0.5 µs on idle `protect` / `unmap` (0.81 → 1.33 µs, 1.26 → 1.86 µs) for a completion guest code cannot forge.** That cost is Thread 0's `pwrite64` of the reply byte. A first fix that replied over the stub socket instead cost about +2 µs per MM op (Thread 0's `write` plus the warden's `recvfrom`, measured in a 5-pair set at `f10c969` whose raw output is not reproduced here). The pre-review design (`2627570`: protect 0.82 µs) read its completion from guest-writable memory and was unsound (PR #323 review), so it is not a valid comparison point.
+4. **Single-vCPU trap latency: unchanged within this host's spread** (1.53 vs 1.52 µs median; both versions land on ~1.5 µs or ~1.85 µs per run).
+5. **One space does not scale like N spaces (not settled).** N spaces scale to 3.5–3.7 M traps/s at 8 vCPUs in both versions; the after column is not slower there (ranges overlap; an earlier, busier set showed after 1.90 against before 3.41 at the median, which this quieter set does not reproduce). Within one space, after peaks at 2 vCPUs. Lock-free warden leases did not change that, so the limit is most likely kernel state shared by one process's threads (`sighand->siglock` on every SIGSYS delivery and `rt_sigreturn`). Not profiled here; syscall-site patching (no signal per syscall) is the expected fix.
+
+<details><summary>Raw output, all 10 runs</summary>
+
+```text
+# pair 1, before (c0b4717)
+load: 16.15 19.19 19.72
+=== SeccompTrapPlatform (spin_ns=50us) multi-vCPU benchmark ===
+single-vCPU getpid trap                      | p50=    1.87 us | p99=    3.22 us | mean=    1.98 us | n=10000
+4 KiB mm ops, no vCPU running                | map p50=    6.39 us p99=   17.24 | protect p50=    1.10 us p99=    2.44 | unmap p50=    1.58 us p99=    3.47 | n=500
+4 KiB mm ops, another vCPU spinning          | map p50=    9.88 us p99=203927.83 | protect p50=    1.12 us p99=144934.09 | unmap p50=    1.78 us p99=364710.09 | n=200
+                                             | spinner traps during window = 7643
+1-vCPU getpid throughput (one space)         | aggregate=   0.551 Mtraps/s | per-vCPU=   0.551 Mtraps/s | traps=275276
+2-vCPU getpid throughput (one space)         | aggregate=   0.330 Mtraps/s | per-vCPU=   0.165 Mtraps/s | traps=164814
+4-vCPU getpid throughput (one space)         | aggregate=   0.294 Mtraps/s | per-vCPU=   0.074 Mtraps/s | traps=147223
+8-vCPU getpid throughput (one space)         | aggregate=   0.273 Mtraps/s | per-vCPU=   0.034 Mtraps/s | traps=136711
+1-vCPU getpid throughput (one space each)    | aggregate=   0.516 Mtraps/s | per-vCPU=   0.516 Mtraps/s | traps=258249
+2-vCPU getpid throughput (one space each)    | aggregate=   1.087 Mtraps/s | per-vCPU=   0.544 Mtraps/s | traps=543745
+4-vCPU getpid throughput (one space each)    | aggregate=   2.028 Mtraps/s | per-vCPU=   0.507 Mtraps/s | traps=1014033
+8-vCPU getpid throughput (one space each)    | aggregate=   3.792 Mtraps/s | per-vCPU=   0.474 Mtraps/s | traps=1895981
+
+# pair 1, after (b97a151)
+load: 15.13 18.88 19.61
+=== SeccompTrapPlatform (spin_ns=50us) multi-vCPU benchmark ===
+single-vCPU getpid trap                      | p50=    1.47 us | p99=    7.75 us | mean=    1.60 us | n=10000
+4 KiB mm ops, no vCPU running                | map p50=    2.13 us p99=    8.29 | protect p50=    1.29 us p99=    3.16 | unmap p50=    1.82 us p99=   11.34 | n=500
+4 KiB mm ops, another vCPU spinning          | map p50=    2.09 us p99=    8.60 | protect p50=    1.25 us p99=    7.25 | unmap p50=    1.80 us p99=    7.32 | n=200
+                                             | spinner traps during window = 14
+1-vCPU getpid throughput (one space)         | aggregate=   0.592 Mtraps/s | per-vCPU=   0.592 Mtraps/s | traps=295953
+2-vCPU getpid throughput (one space)         | aggregate=   0.909 Mtraps/s | per-vCPU=   0.454 Mtraps/s | traps=454432
+4-vCPU getpid throughput (one space)         | aggregate=   0.969 Mtraps/s | per-vCPU=   0.242 Mtraps/s | traps=484496
+8-vCPU getpid throughput (one space)         | aggregate=   0.740 Mtraps/s | per-vCPU=   0.093 Mtraps/s | traps=370022
+1-vCPU getpid throughput (one space each)    | aggregate=   0.527 Mtraps/s | per-vCPU=   0.527 Mtraps/s | traps=263394
+2-vCPU getpid throughput (one space each)    | aggregate=   1.188 Mtraps/s | per-vCPU=   0.594 Mtraps/s | traps=594145
+4-vCPU getpid throughput (one space each)    | aggregate=   2.079 Mtraps/s | per-vCPU=   0.520 Mtraps/s | traps=1039332
+8-vCPU getpid throughput (one space each)    | aggregate=   3.787 Mtraps/s | per-vCPU=   0.473 Mtraps/s | traps=1893338
+
+# pair 2, before (c0b4717)
+load: 15.36 18.86 19.60
+=== SeccompTrapPlatform (spin_ns=50us) multi-vCPU benchmark ===
+single-vCPU getpid trap                      | p50=    1.51 us | p99=    5.66 us | mean=    1.65 us | n=10000
+4 KiB mm ops, no vCPU running                | map p50=    4.77 us p99=   20.60 | protect p50=    0.80 us p99=    1.92 | unmap p50=    1.25 us p99=    2.98 | n=500
+4 KiB mm ops, another vCPU spinning          | map p50=    8.84 us p99=14187.86 | protect p50=    1.17 us p99=210558.55 | unmap p50=    1.77 us p99=68561.44 | n=200
+                                             | spinner traps during window = 4807
+1-vCPU getpid throughput (one space)         | aggregate=   0.619 Mtraps/s | per-vCPU=   0.619 Mtraps/s | traps=309622
+2-vCPU getpid throughput (one space)         | aggregate=   0.348 Mtraps/s | per-vCPU=   0.174 Mtraps/s | traps=174159
+4-vCPU getpid throughput (one space)         | aggregate=   0.296 Mtraps/s | per-vCPU=   0.074 Mtraps/s | traps=147934
+8-vCPU getpid throughput (one space)         | aggregate=   0.279 Mtraps/s | per-vCPU=   0.035 Mtraps/s | traps=139615
+1-vCPU getpid throughput (one space each)    | aggregate=   0.626 Mtraps/s | per-vCPU=   0.626 Mtraps/s | traps=313218
+2-vCPU getpid throughput (one space each)    | aggregate=   1.099 Mtraps/s | per-vCPU=   0.549 Mtraps/s | traps=549332
+4-vCPU getpid throughput (one space each)    | aggregate=   2.044 Mtraps/s | per-vCPU=   0.511 Mtraps/s | traps=1021948
+8-vCPU getpid throughput (one space each)    | aggregate=   3.683 Mtraps/s | per-vCPU=   0.460 Mtraps/s | traps=1841486
+
+# pair 2, after (b97a151)
+load: 14.77 18.68 19.54
+=== SeccompTrapPlatform (spin_ns=50us) multi-vCPU benchmark ===
+single-vCPU getpid trap                      | p50=    1.82 us | p99=    3.62 us | mean=    1.96 us | n=10000
+4 KiB mm ops, no vCPU running                | map p50=    2.67 us p99=    8.14 | protect p50=    1.61 us p99=    2.81 | unmap p50=    2.25 us p99=    4.54 | n=500
+4 KiB mm ops, another vCPU spinning          | map p50=    2.33 us p99=    7.12 | protect p50=    1.33 us p99=    7.84 | unmap p50=    1.99 us p99=    8.91 | n=200
+                                             | spinner traps during window = 14
+1-vCPU getpid throughput (one space)         | aggregate=   0.607 Mtraps/s | per-vCPU=   0.607 Mtraps/s | traps=303414
+2-vCPU getpid throughput (one space)         | aggregate=   0.987 Mtraps/s | per-vCPU=   0.493 Mtraps/s | traps=493264
+4-vCPU getpid throughput (one space)         | aggregate=   0.819 Mtraps/s | per-vCPU=   0.205 Mtraps/s | traps=409737
+8-vCPU getpid throughput (one space)         | aggregate=   0.667 Mtraps/s | per-vCPU=   0.083 Mtraps/s | traps=334282
+1-vCPU getpid throughput (one space each)    | aggregate=   0.472 Mtraps/s | per-vCPU=   0.472 Mtraps/s | traps=235966
+2-vCPU getpid throughput (one space each)    | aggregate=   1.080 Mtraps/s | per-vCPU=   0.540 Mtraps/s | traps=539904
+4-vCPU getpid throughput (one space each)    | aggregate=   1.814 Mtraps/s | per-vCPU=   0.454 Mtraps/s | traps=907049
+8-vCPU getpid throughput (one space each)    | aggregate=   3.465 Mtraps/s | per-vCPU=   0.433 Mtraps/s | traps=1732606
+
+# pair 3, before (c0b4717)
+load: 16.07 18.88 19.60
+=== SeccompTrapPlatform (spin_ns=50us) multi-vCPU benchmark ===
+single-vCPU getpid trap                      | p50=    1.56 us | p99=    4.84 us | mean=    1.82 us | n=10000
+4 KiB mm ops, no vCPU running                | map p50=    5.72 us p99=   10.77 | protect p50=    1.09 us p99=    1.41 | unmap p50=    1.56 us p99=    2.10 | n=500
+4 KiB mm ops, another vCPU spinning          | map p50=   25.61 us p99=111479.96 | protect p50=    1.36 us p99=114190.33 | unmap p50=    2.17 us p99=96600.98 | n=200
+                                             | spinner traps during window = 2986
+1-vCPU getpid throughput (one space)         | aggregate=   0.452 Mtraps/s | per-vCPU=   0.452 Mtraps/s | traps=226180
+2-vCPU getpid throughput (one space)         | aggregate=   0.233 Mtraps/s | per-vCPU=   0.116 Mtraps/s | traps=116261
+4-vCPU getpid throughput (one space)         | aggregate=   0.259 Mtraps/s | per-vCPU=   0.065 Mtraps/s | traps=129502
+8-vCPU getpid throughput (one space)         | aggregate=   0.266 Mtraps/s | per-vCPU=   0.033 Mtraps/s | traps=133092
+1-vCPU getpid throughput (one space each)    | aggregate=   0.478 Mtraps/s | per-vCPU=   0.478 Mtraps/s | traps=238961
+2-vCPU getpid throughput (one space each)    | aggregate=   0.681 Mtraps/s | per-vCPU=   0.340 Mtraps/s | traps=340401
+4-vCPU getpid throughput (one space each)    | aggregate=   1.588 Mtraps/s | per-vCPU=   0.397 Mtraps/s | traps=794065
+8-vCPU getpid throughput (one space each)    | aggregate=   3.714 Mtraps/s | per-vCPU=   0.464 Mtraps/s | traps=1857248
+
+# pair 3, after (b97a151)
+load: 18.15 19.27 19.72
+=== SeccompTrapPlatform (spin_ns=50us) multi-vCPU benchmark ===
+single-vCPU getpid trap                      | p50=    1.52 us | p99=    7.82 us | mean=    1.66 us | n=10000
+4 KiB mm ops, no vCPU running                | map p50=    2.15 us p99=    8.42 | protect p50=    1.30 us p99=    7.92 | unmap p50=    1.84 us p99=    7.31 | n=500
+4 KiB mm ops, another vCPU spinning          | map p50=    2.15 us p99=    7.75 | protect p50=    1.29 us p99=    7.63 | unmap p50=    1.84 us p99=    8.60 | n=200
+                                             | spinner traps during window = 14
+1-vCPU getpid throughput (one space)         | aggregate=   0.526 Mtraps/s | per-vCPU=   0.526 Mtraps/s | traps=263111
+2-vCPU getpid throughput (one space)         | aggregate=   0.855 Mtraps/s | per-vCPU=   0.428 Mtraps/s | traps=427740
+4-vCPU getpid throughput (one space)         | aggregate=   0.772 Mtraps/s | per-vCPU=   0.193 Mtraps/s | traps=386104
+8-vCPU getpid throughput (one space)         | aggregate=   0.649 Mtraps/s | per-vCPU=   0.081 Mtraps/s | traps=324729
+1-vCPU getpid throughput (one space each)    | aggregate=   0.459 Mtraps/s | per-vCPU=   0.459 Mtraps/s | traps=229736
+2-vCPU getpid throughput (one space each)    | aggregate=   0.972 Mtraps/s | per-vCPU=   0.486 Mtraps/s | traps=486185
+4-vCPU getpid throughput (one space each)    | aggregate=   2.160 Mtraps/s | per-vCPU=   0.540 Mtraps/s | traps=1080052
+8-vCPU getpid throughput (one space each)    | aggregate=   3.369 Mtraps/s | per-vCPU=   0.421 Mtraps/s | traps=1684326
+
+# pair 4, before (c0b4717)
+load: 18.54 19.33 19.74
+=== SeccompTrapPlatform (spin_ns=50us) multi-vCPU benchmark ===
+single-vCPU getpid trap                      | p50=    1.53 us | p99=    7.77 us | mean=    1.66 us | n=10000
+4 KiB mm ops, no vCPU running                | map p50=    4.81 us p99=   17.26 | protect p50=    0.80 us p99=    1.77 | unmap p50=    1.25 us p99=    1.96 | n=500
+4 KiB mm ops, another vCPU spinning          | map p50=   25.40 us p99=172118.67 | protect p50=    1.99 us p99=336715.68 | unmap p50=    2.77 us p99=171385.21 | n=200
+                                             | spinner traps during window = 12308
+1-vCPU getpid throughput (one space)         | aggregate=   0.470 Mtraps/s | per-vCPU=   0.470 Mtraps/s | traps=235246
+2-vCPU getpid throughput (one space)         | aggregate=   0.276 Mtraps/s | per-vCPU=   0.138 Mtraps/s | traps=138071
+4-vCPU getpid throughput (one space)         | aggregate=   0.271 Mtraps/s | per-vCPU=   0.068 Mtraps/s | traps=135673
+8-vCPU getpid throughput (one space)         | aggregate=   0.245 Mtraps/s | per-vCPU=   0.031 Mtraps/s | traps=122785
+1-vCPU getpid throughput (one space each)    | aggregate=   0.439 Mtraps/s | per-vCPU=   0.439 Mtraps/s | traps=219497
+2-vCPU getpid throughput (one space each)    | aggregate=   0.681 Mtraps/s | per-vCPU=   0.340 Mtraps/s | traps=340538
+4-vCPU getpid throughput (one space each)    | aggregate=   1.640 Mtraps/s | per-vCPU=   0.410 Mtraps/s | traps=820042
+8-vCPU getpid throughput (one space each)    | aggregate=   2.363 Mtraps/s | per-vCPU=   0.295 Mtraps/s | traps=1181967
+
+# pair 4, after (b97a151)
+load: 17.77 19.16 19.68
+=== SeccompTrapPlatform (spin_ns=50us) multi-vCPU benchmark ===
+single-vCPU getpid trap                      | p50=    1.89 us | p99=    3.51 us | mean=    2.15 us | n=10000
+4 KiB mm ops, no vCPU running                | map p50=    2.69 us p99=    7.54 | protect p50=    1.58 us p99=    3.43 | unmap p50=    2.29 us p99=    6.18 | n=500
+4 KiB mm ops, another vCPU spinning          | map p50=    2.60 us p99=    6.63 | protect p50=    1.59 us p99=    2.11 | unmap p50=    2.19 us p99=    2.92 | n=200
+                                             | spinner traps during window = 14
+1-vCPU getpid throughput (one space)         | aggregate=   0.456 Mtraps/s | per-vCPU=   0.456 Mtraps/s | traps=228139
+2-vCPU getpid throughput (one space)         | aggregate=   0.703 Mtraps/s | per-vCPU=   0.351 Mtraps/s | traps=351390
+4-vCPU getpid throughput (one space)         | aggregate=   0.744 Mtraps/s | per-vCPU=   0.186 Mtraps/s | traps=372158
+8-vCPU getpid throughput (one space)         | aggregate=   0.659 Mtraps/s | per-vCPU=   0.082 Mtraps/s | traps=329693
+1-vCPU getpid throughput (one space each)    | aggregate=   0.533 Mtraps/s | per-vCPU=   0.533 Mtraps/s | traps=266587
+2-vCPU getpid throughput (one space each)    | aggregate=   0.939 Mtraps/s | per-vCPU=   0.469 Mtraps/s | traps=469326
+4-vCPU getpid throughput (one space each)    | aggregate=   2.001 Mtraps/s | per-vCPU=   0.500 Mtraps/s | traps=1000419
+8-vCPU getpid throughput (one space each)    | aggregate=   3.643 Mtraps/s | per-vCPU=   0.455 Mtraps/s | traps=1821464
+
+# pair 5, before (c0b4717)
+load: 17.87 19.16 19.68
+=== SeccompTrapPlatform (spin_ns=50us) multi-vCPU benchmark ===
+single-vCPU getpid trap                      | p50=    1.53 us | p99=    7.61 us | mean=    1.65 us | n=10000
+4 KiB mm ops, no vCPU running                | map p50=    4.83 us p99=   11.57 | protect p50=    0.81 us p99=    1.85 | unmap p50=    1.26 us p99=    3.38 | n=500
+4 KiB mm ops, another vCPU spinning          | map p50=   12.31 us p99=128143.95 | protect p50=    1.19 us p99=159475.31 | unmap p50=    1.94 us p99=238018.67 | n=200
+                                             | spinner traps during window = 8735
+1-vCPU getpid throughput (one space)         | aggregate=   0.578 Mtraps/s | per-vCPU=   0.578 Mtraps/s | traps=288984
+2-vCPU getpid throughput (one space)         | aggregate=   0.273 Mtraps/s | per-vCPU=   0.136 Mtraps/s | traps=136482
+4-vCPU getpid throughput (one space)         | aggregate=   0.250 Mtraps/s | per-vCPU=   0.062 Mtraps/s | traps=124959
+8-vCPU getpid throughput (one space)         | aggregate=   0.239 Mtraps/s | per-vCPU=   0.030 Mtraps/s | traps=119290
+1-vCPU getpid throughput (one space each)    | aggregate=   0.529 Mtraps/s | per-vCPU=   0.529 Mtraps/s | traps=264332
+2-vCPU getpid throughput (one space each)    | aggregate=   1.021 Mtraps/s | per-vCPU=   0.511 Mtraps/s | traps=510703
+4-vCPU getpid throughput (one space each)    | aggregate=   1.973 Mtraps/s | per-vCPU=   0.493 Mtraps/s | traps=986595
+8-vCPU getpid throughput (one space each)    | aggregate=   3.522 Mtraps/s | per-vCPU=   0.440 Mtraps/s | traps=1760830
+
+# pair 5, after (b97a151)
+load: 16.55 18.82 19.56
+=== SeccompTrapPlatform (spin_ns=50us) multi-vCPU benchmark ===
+single-vCPU getpid trap                      | p50=    1.51 us | p99=    8.04 us | mean=    1.70 us | n=10000
+4 KiB mm ops, no vCPU running                | map p50=    2.19 us p99=    8.37 | protect p50=    1.33 us p99=    3.88 | unmap p50=    1.86 us p99=    7.79 | n=500
+4 KiB mm ops, another vCPU spinning          | map p50=    2.19 us p99=    8.87 | protect p50=    1.29 us p99=    7.15 | unmap p50=    1.87 us p99=   21.54 | n=200
+                                             | spinner traps during window = 14
+1-vCPU getpid throughput (one space)         | aggregate=   0.540 Mtraps/s | per-vCPU=   0.540 Mtraps/s | traps=269921
+2-vCPU getpid throughput (one space)         | aggregate=   0.906 Mtraps/s | per-vCPU=   0.453 Mtraps/s | traps=453086
+4-vCPU getpid throughput (one space)         | aggregate=   0.829 Mtraps/s | per-vCPU=   0.207 Mtraps/s | traps=414445
+8-vCPU getpid throughput (one space)         | aggregate=   0.679 Mtraps/s | per-vCPU=   0.085 Mtraps/s | traps=339357
+1-vCPU getpid throughput (one space each)    | aggregate=   0.560 Mtraps/s | per-vCPU=   0.560 Mtraps/s | traps=279902
+2-vCPU getpid throughput (one space each)    | aggregate=   0.978 Mtraps/s | per-vCPU=   0.489 Mtraps/s | traps=489218
+4-vCPU getpid throughput (one space each)    | aggregate=   1.781 Mtraps/s | per-vCPU=   0.445 Mtraps/s | traps=890688
+8-vCPU getpid throughput (one space each)    | aggregate=   3.522 Mtraps/s | per-vCPU=   0.440 Mtraps/s | traps=1760949
+
+```
+
+</details>
