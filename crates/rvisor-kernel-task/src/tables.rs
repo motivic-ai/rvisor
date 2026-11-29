@@ -2089,6 +2089,12 @@ impl TaskTables {
                 .store(pending.pending_mask().0, Ordering::Release);
         }
 
+        // Dekker fence pairing with `TaskWaiter::block_on_waiter`'s
+        // `in_interruptible_wait.store(true, Release); fence(SeqCst); load(pending_summary)`:
+        // ensures our scan of `is_in_interruptible_wait(cur)` below cannot miss a
+        // task entering an interruptible wait concurrently with `pending_summary.store`.
+        core::sync::atomic::fence(Ordering::SeqCst);
+
         // Wake eligible task(s) in the thread group.
         let wake_all = is_uncatchable(signo);
         let mut fallback_target = Handle::INVALID;
