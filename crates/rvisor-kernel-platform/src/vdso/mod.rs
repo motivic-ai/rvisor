@@ -652,14 +652,38 @@ impl VvarUpdater {
     /// `__kernel_gettimeofday` automatically trap to `SYS_clock_gettime` / `SYS_gettimeofday`
     /// until [`Self::calibrate`] re-enables the zero-trap fast path.
     pub fn set_fallback_required(&mut self) -> VvarData {
+        self.fall_back_with(|| 0, |_| {})
+    }
+
+    /// [`Self::set_fallback_required`] for a page guests are reading, without letting
+    /// the clock they fall back to be behind the page.
+    ///
+    /// With readers held off (`seq` odd), a calibrated page reads `counter` and passes
+    /// `raise_syscall_clock` the highest `CLOCK_MONOTONIC` value a fast-path read can
+    /// have returned. The callback must make the caller's syscall clock at least that
+    /// before it returns. The value also becomes `mono_clamp_ns`.
+    pub fn fall_back_with(
+        &mut self,
+        counter: impl FnOnce() -> u64,
+        raise_syscall_clock: impl FnOnce(u64),
+    ) -> VvarData {
         let slot = self.slot();
         let old_seq = slot.seq.load(Ordering::Relaxed);
         debug_assert_eq!(old_seq & 1, 0, "seqlock must be even before write");
         let new_seq = old_seq.wrapping_add(2);
 
+        // The full fence orders the odd store before the `counter` read, as in
+        // `calibrate_inner`.
         slot.seq.store(old_seq.wrapping_add(1), Ordering::Relaxed);
-        fence(Ordering::Release);
+        fence(Ordering::SeqCst);
 
+        if self.calibrated {
+            let floor = self.last_mono_clamp_ns.max(self.extrapolate(counter()));
+            raise_syscall_clock(floor);
+            self.last_mono_clamp_ns = floor;
+        }
+
+        let slot = self.slot();
         slot.mult.store(0, Ordering::Relaxed);
         slot.shift.store(0, Ordering::Relaxed);
         slot.mono_clamp_ns
@@ -798,7 +822,8 @@ impl VvarUpdater {
     /// NTP-disciplined `CLOCK_MONOTONIC`) without accumulating drift even when the nominal
     /// frequency is itself an estimate. A whole-run rate more than
     /// `TRACKING_MAX_NOMINAL_ERROR_PPM` from nominal switches the page to syscall fallback
-    /// and returns `Err(VvarError::InvalidFrequency)`. `CLOCK_REALTIME` keeps the same
+    /// through [`Self::fall_back_with`] (which is what `raise_syscall_clock` is for) and
+    /// returns `Err(VvarError::InvalidFrequency)`. `CLOCK_REALTIME` keeps the same
     /// lead over `host_real_ns` as monotonic, so draining a lead never steps it backward.
     ///
     /// `publish_counter` is read after the seqlock goes odd and becomes the new line's
@@ -811,9 +836,10 @@ impl VvarUpdater {
         sample_counter: u64,
         nominal_freq_hz: u64,
         publish_counter: impl FnOnce() -> u64,
+        raise_syscall_clock: impl FnOnce(u64),
     ) -> Result<VvarData, VvarError> {
         let Some(freq) = self.tracking_freq(host_mono_ns, sample_counter, nominal_freq_hz) else {
-            self.set_fallback_required();
+            self.fall_back_with(publish_counter, raise_syscall_clock);
             return Err(VvarError::InvalidFrequency);
         };
         let data = self.calibrate_inner(
@@ -895,7 +921,15 @@ impl VvarUpdater {
         fence(Ordering::SeqCst);
 
         let raw_counter = publish_counter().max(sample_counter);
-        let since_sample = ticks_to_nanos(raw_counter - sample_counter, mult, shift);
+        let since_sample = if same_domain && !self.calibrated {
+            // Guests in fallback read the tracked clock itself until now. Start the line
+            // at the most that clock can have advanced since the sample: 1/64 is more
+            // than any rate error tracking tolerates before it falls back.
+            let ns = ticks_to_nanos_ceil(raw_counter - sample_counter, mult, shift);
+            ns.saturating_add(ns.div_ceil(64))
+        } else {
+            ticks_to_nanos(raw_counter - sample_counter, mult, shift)
+        };
         let host_mono_ns = host_mono_ns.saturating_add(since_sample);
         let host_real_ns = host_real_ns.saturating_add(since_sample);
 
@@ -982,22 +1016,27 @@ impl VvarUpdater {
     pub fn calibrate_with_clocks(
         &mut self,
         clocks: impl FnOnce() -> (u64, u64),
+        raise_syscall_clock: impl FnOnce(u64),
     ) -> Result<VvarData, VvarError> {
         let freq_hz = arm64::read_cntfrq_el0();
         let c0 = arm64::read_cntvct_el0();
         let (mono_ns, real_ns) = clocks();
         let c1 = arm64::read_cntvct_el0();
         let counter = c0.wrapping_add(c1.wrapping_sub(c0) / 2);
-        self.recalibrate_tracking(mono_ns, real_ns, counter, freq_hz, arm64::read_cntvct_el0)
+        self.recalibrate_tracking(
+            mono_ns,
+            real_ns,
+            counter,
+            freq_hz,
+            arm64::read_cntvct_el0,
+            raise_syscall_clock,
+        )
     }
 
-    /// `CLOCK_MONOTONIC` nanoseconds a guest vDSO read would return right now
-    /// (`None` while in syscall-fallback mode).
+    /// [`Self::fall_back_with`] on `CNTVCT_EL0`.
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    pub fn monotonic_now(&self) -> Option<u64> {
-        let snap = self.snapshot();
-        snap.is_calibrated()
-            .then(|| snap.monotonic_at(arm64::read_cntvct_el0()))
+    pub fn fall_back_from_host(&mut self, raise_syscall_clock: impl FnOnce(u64)) -> VvarData {
+        self.fall_back_with(arm64::read_cntvct_el0, raise_syscall_clock)
     }
 
     /// Track caller-supplied `(monotonic_ns, realtime_ns)` clocks via
@@ -1007,26 +1046,31 @@ impl VvarUpdater {
     pub fn calibrate_with_clocks(
         &mut self,
         clocks: impl FnOnce() -> (u64, u64),
+        raise_syscall_clock: impl FnOnce(u64),
     ) -> Result<VvarData, VvarError> {
         let Some(freq_hz) = rvisor_kernel_core::try_host().and_then(x86_64::calibrate_tsc_freq_hz)
         else {
-            self.set_fallback_required();
+            self.fall_back_from_host(raise_syscall_clock);
             return Err(VvarError::InvalidFrequency);
         };
         let c0 = x86_64::read_tsc();
         let (mono_ns, real_ns) = clocks();
         let c1 = x86_64::read_tsc();
         let counter = c0.wrapping_add(c1.wrapping_sub(c0) / 2);
-        self.recalibrate_tracking(mono_ns, real_ns, counter, freq_hz, x86_64::read_tsc)
+        self.recalibrate_tracking(
+            mono_ns,
+            real_ns,
+            counter,
+            freq_hz,
+            x86_64::read_tsc,
+            raise_syscall_clock,
+        )
     }
 
-    /// `CLOCK_MONOTONIC` nanoseconds a guest vDSO read would return right now
-    /// (`None` while in syscall-fallback mode).
+    /// [`Self::fall_back_with`] on `RDTSC`.
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    pub fn monotonic_now(&self) -> Option<u64> {
-        let snap = self.snapshot();
-        (snap.is_calibrated() && x86_64::has_invariant_tsc())
-            .then(|| snap.monotonic_at(x86_64::read_tsc()))
+    pub fn fall_back_from_host(&mut self, raise_syscall_clock: impl FnOnce(u64)) -> VvarData {
+        self.fall_back_with(x86_64::read_tsc, raise_syscall_clock)
     }
 
     /// Hosts without a wired vDSO counter are always in syscall-fallback mode.
@@ -1034,8 +1078,8 @@ impl VvarUpdater {
         target_os = "linux",
         any(target_arch = "aarch64", target_arch = "x86_64")
     )))]
-    pub fn monotonic_now(&self) -> Option<u64> {
-        None
+    pub fn fall_back_from_host(&mut self, _raise_syscall_clock: impl FnOnce(u64)) -> VvarData {
+        self.set_fallback_required()
     }
 
     /// Hosts without a wired vDSO counter keep the page in syscall-fallback mode.
@@ -1046,6 +1090,7 @@ impl VvarUpdater {
     pub fn calibrate_with_clocks(
         &mut self,
         _clocks: impl FnOnce() -> (u64, u64),
+        _raise_syscall_clock: impl FnOnce(u64),
     ) -> Result<VvarData, VvarError> {
         self.set_fallback_required();
         Err(VvarError::InvalidFrequency)

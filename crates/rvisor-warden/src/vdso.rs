@@ -14,7 +14,7 @@ use std::time::Duration;
 use rvisor_kernel_core::Platform;
 use rvisor_kernel_mm::{MmConfig, MmManager, VdsoConfig};
 use rvisor_kernel_platform::{PooledVvar, guest_vdso_for_host};
-use rvisor_kernel_task::{ClockId, TaskTables};
+use rvisor_kernel_task::{ClockId, ClockRebase, TaskTables};
 
 use crate::error::WardenError;
 
@@ -37,14 +37,32 @@ pub(crate) fn mm_config() -> MmConfig {
 pub(crate) struct GuestVdso {
     tasks: Arc<TaskTables>,
     fast_path: bool,
-    vvar: Mutex<Option<PooledVvar>>,
+    vvar: Mutex<Option<Page>>,
     stopped: Mutex<bool>,
     wake: Condvar,
     thread: Mutex<Option<JoinHandle<()>>>,
 }
 
+struct Page {
+    vvar: PooledVvar,
+    /// Between [`GuestVdso::freeze_for_snapshot`] and [`GuestVdso::thaw`].
+    frozen: bool,
+}
+
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Advance the sandbox's syscall `CLOCK_MONOTONIC` (and boottime) to at least `floor_ns`.
+fn raise_monotonic(rebase: &ClockRebase, floor_ns: u64) {
+    let lead = floor_ns.saturating_sub(rebase.now_nanos(ClockId::Monotonic));
+    if lead > 0 {
+        let lead = i64::try_from(lead).unwrap_or(i64::MAX);
+        let mut offsets = rebase.offsets();
+        offsets.monotonic_offset_ns = offsets.monotonic_offset_ns.saturating_add(lead);
+        offsets.boottime_offset_ns = offsets.boottime_offset_ns.saturating_add(lead);
+        rebase.set_offsets(offsets);
+    }
 }
 
 impl GuestVdso {
@@ -66,7 +84,10 @@ impl GuestVdso {
         let this = Arc::new(Self {
             tasks,
             fast_path,
-            vvar: Mutex::new(Some(vvar)),
+            vvar: Mutex::new(Some(Page {
+                vvar,
+                frozen: false,
+            })),
             stopped: Mutex::new(false),
             wake: Condvar::new(),
             thread: Mutex::new(None),
@@ -95,45 +116,47 @@ impl GuestVdso {
         }
     }
 
-    /// Publish the sandbox's current clocks to the guest (fast path on).
+    /// Publish the sandbox's current clocks to the guest (fast path on, not frozen).
+    /// If the page has to leave the fast path instead, the syscall clock is first
+    /// advanced to anything the page can have returned.
     pub(crate) fn calibrate(&self) {
         if !self.fast_path {
             return;
         }
         let rebase = self.tasks.clock_rebase();
-        if let Some(vvar) = lock(&self.vvar).as_mut() {
-            let _ = vvar.updater_mut().calibrate_with_clocks(|| {
-                (
-                    rebase.now_nanos(ClockId::Monotonic),
-                    rebase.now_nanos(ClockId::Realtime),
-                )
-            });
+        if let Some(page) = lock(&self.vvar).as_mut().filter(|p| !p.frozen) {
+            let _ = page.vvar.updater_mut().calibrate_with_clocks(
+                || {
+                    (
+                        rebase.now_nanos(ClockId::Monotonic),
+                        rebase.now_nanos(ClockId::Realtime),
+                    )
+                },
+                |floor| raise_monotonic(rebase, floor),
+            );
         }
     }
 
     /// Before a snapshot: advance the syscall clock to at least anything the vDSO
-    /// can have returned, then send guest clock reads to the syscall path until the
-    /// next [`Self::calibrate`], so the clocks the snapshot saves are never behind a
-    /// value the guest already read.
+    /// can have returned, then send guest clock reads to the syscall path until
+    /// [`Self::thaw`], so the clocks the snapshot saves are never behind a value the
+    /// guest already read.
     pub(crate) fn freeze_for_snapshot(&self) {
-        let mut guard = lock(&self.vvar);
-        let Some(vvar) = guard.as_mut() else {
-            return;
-        };
-        let updater = vvar.updater_mut();
-        let rebase = self.tasks.clock_rebase();
-        let syscall_now = rebase.now_nanos(ClockId::Monotonic);
-        if let Some(vdso_now) = updater.monotonic_now() {
-            let lead = vdso_now.saturating_add(1).saturating_sub(syscall_now);
-            if lead > 0 {
-                let lead = i64::try_from(lead).unwrap_or(i64::MAX);
-                let mut offsets = rebase.offsets();
-                offsets.monotonic_offset_ns = offsets.monotonic_offset_ns.saturating_add(lead);
-                offsets.boottime_offset_ns = offsets.boottime_offset_ns.saturating_add(lead);
-                rebase.set_offsets(offsets);
-            }
+        if let Some(page) = lock(&self.vvar).as_mut() {
+            let rebase = self.tasks.clock_rebase();
+            page.vvar
+                .updater_mut()
+                .fall_back_from_host(|floor| raise_monotonic(rebase, floor));
+            page.frozen = true;
         }
-        updater.set_fallback_required();
+    }
+
+    /// After the snapshot's stop-the-world phase: back to the fast path.
+    pub(crate) fn thaw(&self) {
+        if let Some(page) = lock(&self.vvar).as_mut() {
+            page.frozen = false;
+        }
+        self.calibrate();
     }
 
     /// Stop recalibrating and release the `vvar` page reference.
@@ -144,5 +167,73 @@ impl GuestVdso {
             let _ = handle.join();
         }
         lock(&self.vvar).take();
+    }
+}
+
+#[cfg(all(
+    test,
+    target_os = "linux",
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
+mod tests {
+    use rvisor_kernel_frames::ExtentPool;
+    use rvisor_kernel_table::QuiescenceDomain;
+
+    use super::*;
+
+    #[test]
+    fn raise_monotonic_moves_the_syscall_clock_up_and_never_down() {
+        let _ = crate::runtime::ensure_host_initialized();
+        let rebase = ClockRebase::new();
+        let floor = rebase.now_nanos(ClockId::Monotonic) + 30_000_000_000;
+        raise_monotonic(&rebase, floor);
+        assert!(rebase.now_nanos(ClockId::Monotonic) >= floor);
+        assert!(rebase.now_nanos(ClockId::Boottime) >= floor);
+        let raised = rebase.offsets();
+        raise_monotonic(&rebase, floor - 1_000_000_000);
+        assert_eq!(rebase.offsets(), raised);
+    }
+
+    #[test]
+    fn a_frozen_page_stays_on_the_syscall_path_until_thawed() {
+        let _ = crate::runtime::ensure_host_initialized();
+        let tasks = Arc::new(TaskTables::new(QuiescenceDomain::new()).unwrap());
+        let pool = Arc::new(ExtentPool::new());
+        let slice = pool.alloc_extent(1).unwrap();
+        let vvar = PooledVvar::new(Arc::clone(&pool), slice).unwrap();
+        // No recalibration thread: the test makes its calls itself.
+        let vdso = GuestVdso {
+            tasks: Arc::clone(&tasks),
+            fast_path: true,
+            vvar: Mutex::new(Some(Page {
+                vvar,
+                frozen: false,
+            })),
+            stopped: Mutex::new(false),
+            wake: Condvar::new(),
+            thread: Mutex::new(None),
+        };
+        let page = |v: &GuestVdso| {
+            let mut guard = lock(&v.vvar);
+            guard.as_mut().unwrap().vvar.updater_mut().snapshot()
+        };
+        vdso.calibrate();
+        if !page(&vdso).is_calibrated() {
+            eprintln!("skipped: this host has no counter for the vDSO fast path");
+        } else {
+            vdso.freeze_for_snapshot();
+            assert!(!page(&vdso).is_calibrated());
+            assert!(
+                tasks.clock_rebase().now_nanos(ClockId::Monotonic) >= page(&vdso).mono_clamp_ns
+            );
+            // The recalibration thread's tick, landing while the snapshot is being taken.
+            vdso.calibrate();
+            assert!(!page(&vdso).is_calibrated(), "recalibrated while frozen");
+            vdso.thaw();
+            assert!(page(&vdso).is_calibrated());
+        }
+        vdso.shutdown();
+        pool.release_range(slice).unwrap();
+        assert_eq!(pool.live_frames(), 0);
     }
 }

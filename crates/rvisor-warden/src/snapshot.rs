@@ -160,7 +160,7 @@ impl<P: Platform + 'static> LiveSnapshotOps for LiveSnapshotState<P> {
                     vcpus.kick_task(task)
                 });
             if let Some(vdso) = &self.vdso {
-                vdso.calibrate();
+                vdso.thaw();
             }
             let frozen = frozen?;
             if frozen.live_tasks_count() == 0 {
