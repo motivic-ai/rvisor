@@ -41,7 +41,7 @@ const ROUND_TRIPS: usize = 50;
 const RUN_TIMEOUT: Duration = Duration::from_secs(120);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(20);
 const O_NOCTTY: i32 = 0o400;
-const NATIVE_SH: &str = r#"mount --bind "$0" "$0" && mount -o remount,bind,ro "$0" && mount --rbind /dev "$0/dev" && mount --rbind /proc "$0/proc" && exec chroot "$0" "$@""#;
+const NATIVE_SH: &str = r#"unset PWD; mount --bind "$0" "$0" && mount -o remount,bind,ro "$0" && mount --rbind /dev "$0/dev" && mount --rbind /proc "$0/proc" && exec chroot "$0" "$@""#;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 enum Col {
@@ -60,6 +60,8 @@ enum Row {
     Exit,
     Pss,
     RoundTrip,
+    NativeWrapper,
+    PssBashOnly,
     CopyRoot,
     EmptyRoot,
 }
@@ -73,13 +75,19 @@ impl Row {
             Row::Exit => "`bash -i`, `exit` sent to process exit",
             Row::Pss => "PSS at the prompt, whole process tree (one sample)",
             Row::RoundTrip => "`echo` round trip at the prompt (50 in one session)",
+            Row::NativeWrapper => "native wrapper to `/bin/true` (inside every native cell)",
+            Row::PssBashOnly => "PSS at the prompt, root of `bash` and its libraries only",
             Row::CopyRoot => "warden `--rootfs <ubuntu>` to exec failure (host init + root copy)",
             Row::EmptyRoot => "warden `--rootfs <empty dir>` to exec failure (host init)",
         }
     }
 
     fn unit(self) -> &'static str {
-        if self == Row::Pss { "MiB" } else { "ms" }
+        if matches!(self, Row::Pss | Row::PssBashOnly) {
+            "MiB"
+        } else {
+            "ms"
+        }
     }
 }
 
@@ -205,8 +213,9 @@ struct Ctx {
     root: PathBuf,
     warden: PathBuf,
     runsc: Option<PathBuf>,
-    runsc_state: TempDir,
+    tmp: TempDir,
     empty_root: TempDir,
+    bash_root: Option<TempDir>,
     out: TempDir,
     skip: BTreeMap<Col, String>,
     tty_skip: BTreeMap<Col, String>,
@@ -214,6 +223,10 @@ struct Ctx {
 
 impl Ctx {
     fn bash(&self, col: Col, args: &[&str], tty: bool) -> Command {
+        self.command(col, &self.root, "/bin/bash", args, tty)
+    }
+
+    fn command(&self, col: Col, root: &Path, prog: &str, args: &[&str], tty: bool) -> Command {
         let mut argv: Vec<String> = match col {
             Col::Native => vec![
                 "unshare".into(),
@@ -221,12 +234,11 @@ impl Ctx {
                 "sh".into(),
                 "-c".into(),
                 NATIVE_SH.into(),
-                self.root.display().to_string(),
-                "/bin/bash".into(),
+                root.display().to_string(),
+                prog.into(),
             ],
             Col::Runsc => vec![
                 self.runsc.as_ref().expect("runsc").display().to_string(),
-                format!("--root={}", self.runsc_state.0.display()),
                 "--platform=systrap".into(),
                 "--rootless".into(),
                 "--ignore-cgroups".into(),
@@ -234,10 +246,10 @@ impl Ctx {
                 "do".into(),
                 "-quiet".into(),
                 "-root".into(),
-                self.root.display().to_string(),
+                root.display().to_string(),
                 "-cwd".into(),
                 "/".into(),
-                "/bin/bash".into(),
+                prog.into(),
             ],
             Col::Rvisor => {
                 let mut v = vec![
@@ -250,9 +262,9 @@ impl Ctx {
                 }
                 v.extend([
                     "--rootfs".into(),
-                    self.root.display().to_string(),
+                    root.display().to_string(),
                     "--run".into(),
-                    "/bin/bash".into(),
+                    prog.into(),
                     "--".into(),
                 ]);
                 v
@@ -269,6 +281,7 @@ impl Ctx {
             .env("HOME", "/root")
             .env("TERM", "vt100")
             .env("HISTFILE", "")
+            .env("TMPDIR", &self.tmp.0)
             .env("debian_chroot", MARKER);
         cmd
     }
@@ -435,10 +448,9 @@ struct Session {
 }
 
 impl Session {
-    fn start(ctx: &Ctx, col: Col, name: &str) -> Result<Self, String> {
+    fn start(ctx: &Ctx, col: Col, mut cmd: Command, name: &str) -> Result<Self, String> {
         let (master, slave) = host_pty()?;
         let (_, err) = ctx.files(name);
-        let mut cmd = ctx.bash(col, &["-i"], true);
         let clone = |f: &File| f.try_clone().map_err(|e| e.to_string());
         cmd.stdin(clone(&slave)?).stdout(clone(&slave)?);
         if col == Col::Rvisor {
@@ -486,7 +498,7 @@ impl Session {
 
 /// Spawn to prompt, then `exit` to process exit; ms each.
 fn timed_prompt(ctx: &Ctx, col: Col, name: &str) -> Result<(f64, f64), String> {
-    let mut s = Session::start(ctx, col, name)?;
+    let mut s = Session::start(ctx, col, ctx.bash(col, &["-i"], true), name)?;
     let at = s.prompt()?;
     let prompt_ms = at.duration_since(s.t0).as_secs_f64() * 1e3;
     Ok((prompt_ms, s.exit()?))
@@ -494,7 +506,8 @@ fn timed_prompt(ctx: &Ctx, col: Col, name: &str) -> Result<(f64, f64), String> {
 
 /// PSS of the tree at the prompt (KiB, with a per-name breakdown) and the round trips (ms).
 fn prompt_session(ctx: &Ctx, col: Col) -> Result<(u64, String, Vec<f64>), String> {
-    let mut s = Session::start(ctx, col, &format!("session-{col:?}"))?;
+    let cmd = ctx.bash(col, &["-i"], true);
+    let mut s = Session::start(ctx, col, cmd, &format!("session-{col:?}"))?;
     s.prompt()?;
     let (pss, detail) = tree_pss(s.proc.pid())?;
     let mut rts = Vec::with_capacity(ROUND_TRIPS);
@@ -509,6 +522,38 @@ fn prompt_session(ctx: &Ctx, col: Col) -> Result<(u64, String, Vec<f64>), String
     }
     s.exit()?;
     Ok((pss, detail, rts))
+}
+
+/// PSS of the warden at the prompt of `bash -i` in a root of `bash` and its libraries only.
+fn bash_only_pss(ctx: &Ctx, root: &Path) -> Result<(u64, String), String> {
+    let mut cmd = ctx.command(Col::Rvisor, root, "/bin/bash", &["-i"], true);
+    cmd.env("PS1", format!("({MARKER})$ "));
+    let mut s = Session::start(ctx, Col::Rvisor, cmd, "session-bash-only")?;
+    s.prompt()?;
+    let pss = tree_pss(s.proc.pid())?;
+    s.exit()?;
+    Ok(pss)
+}
+
+/// `/bin/bash` with the libraries it loads, copied out of `root`.
+fn bash_only_root(root: &Path) -> Result<TempDir, String> {
+    let dir = TempDir::new("bash-root");
+    let lib = "usr/lib/x86_64-linux-gnu";
+    for d in ["usr/bin", lib, "lib64", "root"] {
+        fs::create_dir_all(dir.0.join(d)).map_err(|e| e.to_string())?;
+    }
+    for f in [
+        "usr/bin/bash".to_owned(),
+        format!("{lib}/libtinfo.so.6"),
+        format!("{lib}/libc.so.6"),
+        "lib64/ld-linux-x86-64.so.2".to_owned(),
+    ] {
+        fs::copy(root.join(&f), dir.0.join(&f)).map_err(|e| format!("copy {f}: {e}"))?;
+    }
+    for (link, to) in [("bin", "usr/bin"), ("lib", "usr/lib")] {
+        std::os::unix::fs::symlink(to, dir.0.join(link)).map_err(|e| e.to_string())?;
+    }
+    Ok(dir)
 }
 
 fn tree_pss(root: i32) -> Result<(u64, String), String> {
@@ -722,29 +767,44 @@ fn bench_bash_startup_native_runsc_rvisor() {
         root,
         warden,
         runsc,
-        runsc_state: TempDir::new("runsc-state"),
+        tmp: TempDir::new("tmp"),
         empty_root: TempDir::new("empty-root"),
+        bash_root: None,
         out: TempDir::new("out"),
         skip,
         tty_skip,
     };
+    let mut ctx = ctx;
+    if !ctx.skip.contains_key(&Col::Rvisor) && !ctx.tty_skip.contains_key(&Col::Rvisor) {
+        match bash_only_root(&ctx.root) {
+            Ok(dir) => ctx.bash_root = Some(dir),
+            Err(e) => println!("SKIP: Rvisor bash-only root: {e}"),
+        }
+    }
     let load_start = loadavg();
     let mut cells: BTreeMap<(Row, Col), Cell> = BTreeMap::new();
+    let mut warm_up: BTreeMap<(Row, Col), Cell> = BTreeMap::new();
 
-    for i in 0..n {
+    for i in 0..=n {
+        let cells = if i == 0 { &mut warm_up } else { &mut cells };
         let mut order = COLS;
         order.rotate_left(i % 3);
         for col in order {
             if ctx.skip.contains_key(&col) {
                 continue;
             }
+            if col == Col::Native && !failed(cells, Row::NativeWrapper, col) {
+                let cmd = ctx.command(col, &ctx.root, "/bin/true", &[], false);
+                let r = timed_batch(&ctx, cmd, true, "wrapper");
+                cells.entry((Row::NativeWrapper, col)).or_default().push(r);
+            }
             for (row, args) in [(Row::BashC, "-c"), (Row::BashLc, "-lc")] {
-                if !failed(&cells, row, col) {
+                if !failed(cells, row, col) {
                     let r = timed_batch(&ctx, ctx.bash(col, &[args, "true"], false), true, "batch");
                     cells.entry((row, col)).or_default().push(r);
                 }
             }
-            if !ctx.tty_skip.contains_key(&col) && !failed(&cells, Row::Prompt, col) {
+            if !ctx.tty_skip.contains_key(&col) && !failed(cells, Row::Prompt, col) {
                 match timed_prompt(&ctx, col, "prompt") {
                     Ok((p, e)) => {
                         cells.entry((Row::Prompt, col)).or_default().push(Ok(p));
@@ -762,18 +822,21 @@ fn bench_bash_startup_native_runsc_rvisor() {
                     split.reverse();
                 }
                 for (row, dir) in split {
-                    if failed(&cells, row, col) {
+                    if failed(cells, row, col) {
                         continue;
                     }
                     let mut cmd = Command::new(&ctx.warden);
-                    cmd.env_clear().env("PATH", PATH_ENV).args([
-                        "--platform".as_ref(),
-                        "systrap".as_ref(),
-                        "--rootfs".as_ref(),
-                        dir.as_os_str(),
-                        "--run".as_ref(),
-                        "/rvsb-missing".as_ref(),
-                    ]);
+                    cmd.env_clear()
+                        .env("PATH", PATH_ENV)
+                        .env("TMPDIR", &ctx.tmp.0)
+                        .args([
+                            "--platform".as_ref(),
+                            "systrap".as_ref(),
+                            "--rootfs".as_ref(),
+                            dir.as_os_str(),
+                            "--run".as_ref(),
+                            "/rvsb-missing".as_ref(),
+                        ]);
                     let r = timed_batch(&ctx, cmd, false, "split");
                     let (_, err) = ctx.files("split");
                     let r = r.and_then(|ms| {
@@ -814,12 +877,33 @@ fn bench_bash_startup_native_runsc_rvisor() {
             Err(e) => cells.entry((Row::Pss, col)).or_default().push(Err(e)),
         }
     }
+    if let Some(dir) = &ctx.bash_root {
+        match bash_only_pss(&ctx, &dir.0) {
+            Ok((pss, detail)) => {
+                cells
+                    .entry((Row::PssBashOnly, Col::Rvisor))
+                    .or_default()
+                    .push(Ok(pss as f64 / 1024.0));
+                pss_detail.insert(
+                    Col::Rvisor,
+                    format!(
+                        "{}; bash-only root: {detail}",
+                        pss_detail.get(&Col::Rvisor).cloned().unwrap_or_default()
+                    ),
+                );
+            }
+            Err(e) => cells
+                .entry((Row::PssBashOnly, Col::Rvisor))
+                .or_default()
+                .push(Err(e)),
+        }
+    }
     let load_end = loadavg();
 
     println!();
     println!("=== bash in the stock Ubuntu root: native | runsc | rvisor ===");
     println!(
-        "cold_runs={n} round_trips={ROUND_TRIPS} loadavg_start={load_start} loadavg_end={load_end} cpus={}",
+        "cold_runs={n} (after 1 discarded warm-up) round_trips={ROUND_TRIPS} loadavg_start={load_start} loadavg_end={load_end} cpus={}",
         thread::available_parallelism().map_or(0, |p| p.get())
     );
     println!(
@@ -840,19 +924,28 @@ fn bench_bash_startup_native_runsc_rvisor() {
         Row::Exit,
         Row::Pss,
         Row::RoundTrip,
+        Row::NativeWrapper,
         Row::CopyRoot,
         Row::EmptyRoot,
+        Row::PssBashOnly,
     ];
     for row in rows {
         let mut line = format!("| {} |", row.label());
         for col in COLS {
-            let interactive = matches!(row, Row::Prompt | Row::Exit | Row::Pss | Row::RoundTrip);
+            let interactive = matches!(
+                row,
+                Row::Prompt | Row::Exit | Row::Pss | Row::RoundTrip | Row::PssBashOnly
+            );
             let text = if let Some(why) = ctx.skip.get(&col) {
                 format!("— (SKIP: {why})")
             } else if let Some(why) = ctx.tty_skip.get(&col).filter(|_| interactive) {
                 format!("— (SKIP: {why})")
-            } else if matches!(row, Row::CopyRoot | Row::EmptyRoot) && col != Col::Rvisor {
+            } else if matches!(row, Row::CopyRoot | Row::EmptyRoot | Row::PssBashOnly)
+                && col != Col::Rvisor
+            {
                 "— (rvisor only)".to_owned()
+            } else if row == Row::NativeWrapper && col != Col::Native {
+                "— (native only)".to_owned()
             } else if row == Row::Exit && failed(&cells, Row::Prompt, col) {
                 "— (no prompt)".to_owned()
             } else if row == Row::RoundTrip && failed(&cells, Row::Pss, col) {
@@ -867,6 +960,21 @@ fn bench_bash_startup_native_runsc_rvisor() {
     println!();
     for (col, d) in &pss_detail {
         println!("pss_detail {col:?} (MiB): {d}");
+    }
+    let med = |row: Row| {
+        cells
+            .get(&(row, Col::Rvisor))
+            .filter(|c| c.error.is_none() && !c.samples.is_empty())
+            .map(|c| stats(&c.samples).1)
+    };
+    for row in [Row::BashC, Row::BashLc, Row::Prompt] {
+        if let (Some(copy), Some(total)) = (med(Row::CopyRoot), med(row)) {
+            println!(
+                "rvisor copy row median / {} median: {:.0} %",
+                row.label(),
+                100.0 * copy / total
+            );
+        }
     }
     for ((row, col), cell) in &cells {
         if let Some(e) = &cell.error {
