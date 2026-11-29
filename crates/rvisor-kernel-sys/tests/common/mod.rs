@@ -4,8 +4,8 @@
 //! Shared `#![forbid(unsafe_code)]` test harness for `rvisor-kernel-sys` acceptance tests.
 //!
 //! - On `Linux (aarch64)`, installs a single process-wide [`LinuxHost`] sharing
-//!   one [`BackingRegistry`] with [`PtracePlatform`] so both live arm64 `ptrace`
-//!   tests and unit/syscall tests coexist in the same test binary with zero
+//!   one [`BackingRegistry`] with [`PtracePlatform`] and `SeccompTrapPlatform` so
+//!   live arm64 platform tests and unit/syscall tests coexist in the same test binary with zero
 //!   `init_host` conflicts.
 //! - On all other targets (`x86_64`, macOS, etc.), installs a page-aligned
 //!   `MockHost` with live `AtomicPage` backing, real advancing monotonic/realtime
@@ -141,11 +141,12 @@ fn apply_arm64_to_platform_regs(dst: &mut PlatformRegs, src: &Arm64Regs) {
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 mod host_impl {
     use super::*;
-    use rvisor_kernel_platform::{BackingRegistry, LinuxHost, PtracePlatform};
+    use rvisor_kernel_platform::{BackingRegistry, LinuxHost, PtracePlatform, SeccompTrapPlatform};
 
     struct Arm64HostState {
         host: &'static LinuxHost,
         platform: Arc<PtracePlatform>,
+        registry: Arc<BackingRegistry>,
     }
 
     fn state() -> &'static Arm64HostState {
@@ -156,9 +157,14 @@ mod host_impl {
                 Box::leak(Box::new(LinuxHost::with_registry(Arc::clone(&registry))));
             let _ = init_host(host);
             let platform = Arc::new(
-                PtracePlatform::with_registry(registry).expect("PtracePlatform::with_registry"),
+                PtracePlatform::with_registry(Arc::clone(&registry))
+                    .expect("PtracePlatform::with_registry"),
             );
-            Arm64HostState { host, platform }
+            Arm64HostState {
+                host,
+                platform,
+                registry,
+            }
         })
     }
 
@@ -168,6 +174,20 @@ mod host_impl {
 
     pub fn ptrace_platform() -> Arc<PtracePlatform> {
         Arc::clone(&state().platform)
+    }
+
+    /// `None` when the host cannot run `SeccompTrapPlatform` (non-4 KiB host pages).
+    pub fn systrap_platform() -> Option<Arc<SeccompTrapPlatform>> {
+        static SYSTRAP: OnceLock<Option<Arc<SeccompTrapPlatform>>> = OnceLock::new();
+        SYSTRAP
+            .get_or_init(
+                || match SeccompTrapPlatform::with_registry(Arc::clone(&state().registry)) {
+                    Ok(p) => Some(Arc::new(p)),
+                    Err(PlatformError::Unsupported) => None,
+                    Err(err) => panic!("SeccompTrapPlatform::with_registry failed: {err}"),
+                },
+            )
+            .clone()
     }
 
     pub fn install_console_sink(sink: TestConsoleSink) -> ConsoleCaptureGuard {
@@ -372,7 +392,7 @@ mod host_impl {
 pub use host_impl::{ensure_test_host, install_console_sink};
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-pub use host_impl::ptrace_platform;
+pub use host_impl::{ptrace_platform, systrap_platform};
 
 #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
 pub use host_impl::mock_host;

@@ -217,162 +217,175 @@ fn r6_deliver_handler_with_sa_restorer_and_sigreturn_restores_fp() {
     env.teardown();
 }
 
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn run_live_raw_sigaction_trampoline<P: Platform + 'static>(platform: Arc<P>) {
+    use std::sync::{Condvar, Mutex};
+
+    let fixture = common::load_arm64_fixture("spinloop-raw-sigaction");
+    let mut env = TestKernelEnv::with_platform(platform);
+    let loaded = load_static_elf64(
+        &env.mm,
+        &env.thread,
+        env.as_handle,
+        &fixture,
+        &ElfLoadSpec::new(&[b"/bin/spinloop-raw-sigaction"], &[]),
+    )
+    .expect("load spinloop-raw-sigaction ELF64");
+    env.tasks
+        .store_general_regs(env.owner.as_mut().unwrap(), loaded.initial_regs);
+
+    let pspace = env
+        .mm
+        .platform_space(env.as_handle)
+        .expect("platform_space");
+    let vcpu_id = common::next_vcpu_id();
+    let vcpu = env
+        .platform
+        .new_vcpu(&VcpuConfig {
+            id: vcpu_id,
+            cpu_features: Default::default(),
+        })
+        .expect("new_vcpu");
+
+    let ready_pair = Arc::new((Mutex::new(Vec::<u8>::new()), Condvar::new()));
+    let ready_sink = Arc::clone(&ready_pair);
+    let _console_guard = common::install_console_sink(Arc::new(move |bytes| {
+        let (lock, cv) = &*ready_sink;
+        let mut buf = lock.lock().unwrap_or_else(|e| e.into_inner());
+        buf.extend_from_slice(bytes);
+        if buf.windows(6).any(|w| w == b"ready\n") {
+            cv.notify_all();
+        }
+    }));
+
+    let control = TaskControl::new(
+        Arc::clone(&env.platform) as Arc<dyn Platform>,
+        Arc::clone(&env.tasks),
+        env.thread_group,
+        vcpu,
+    );
+    let ctrl_control = control.clone();
+    let ctrl_quiescence = Arc::clone(&env.quiescence);
+    let ctrl_ready = Arc::clone(&ready_pair);
+
+    let sender = thread::spawn(move || {
+        let ctrl_thread = ctrl_quiescence.register();
+        let (lock, cv) = &*ctrl_ready;
+        let mut buf = lock.lock().unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !buf.windows(6).any(|w| w == b"ready\n") {
+            if let Some(exit) = ctrl_control.exit_status() {
+                panic!(
+                    "spinloop-raw-sigaction exited early with {exit:?} before printing `ready\\n`"
+                );
+            }
+            let rem = deadline.saturating_duration_since(std::time::Instant::now());
+            assert!(
+                !rem.is_zero(),
+                "timed out waiting for `ready\\n` from spinloop-raw-sigaction"
+            );
+            let (g, _) = cv
+                .wait_timeout(buf, rem.min(Duration::from_millis(50)))
+                .unwrap();
+            buf = g;
+        }
+        drop(buf);
+        ctrl_control
+            .send_sigterm(&ctrl_thread)
+            .expect("send SIGTERM to spinloop-raw-sigaction");
+    });
+
+    #[derive(Default)]
+    struct TrampolineHooks {
+        delivered_x30: Option<u64>,
+        delivered_restorer: Option<u64>,
+        sigreturn_pc: Option<u64>,
+        saw_raw_sigaction: bool,
+    }
+
+    impl RunLoopHooks for TrampolineHooks {
+        fn on_syscall_enter(
+            &mut self,
+            nr: u64,
+            _args: &SyscallArgs,
+            regs: &Regs,
+            _bypass_seccomp: bool,
+        ) {
+            if nr == syscall::SYS_RT_SIGACTION {
+                self.saw_raw_sigaction = true;
+            }
+            if nr == syscall::SYS_RT_SIGRETURN {
+                self.sigreturn_pc = Some(regs.pt.pc);
+            }
+        }
+
+        fn on_signal_delivered(
+            &mut self,
+            signo: i32,
+            layout: &SignalFrameLayout,
+            handler_regs: &Regs,
+        ) {
+            if signo == SIGTERM {
+                self.delivered_x30 = Some(handler_regs.pt.x[30]);
+                self.delivered_restorer = Some(layout.restorer_addr);
+            }
+        }
+    }
+
+    let mut hooks = TrampolineHooks::default();
+    let owner = env.owner.take().unwrap();
+    let outcome = run_task_loop_with_hooks(
+        env.platform.as_ref(),
+        &env.mm,
+        &env.tasks,
+        vcpu,
+        pspace,
+        owner,
+        env.thread_group,
+        env.as_handle,
+        &mut env.thread,
+        &mut hooks,
+    )
+    .expect("run_task_loop_with_hooks on live arm64 platform");
+    let _ = env.platform.destroy_vcpu(vcpu);
+    control.notify_exited(outcome.exit);
+    ready_pair.1.notify_all();
+    env.owner = Some(outcome.owner);
+    sender.join().expect("controller thread join");
+
+    assert!(hooks.saw_raw_sigaction);
+    assert_eq!(
+        hooks.delivered_x30,
+        Some(ARM64_LAYOUT.sigreturn_trampoline_addr),
+        "x30 must point to ARM64_LAYOUT.sigreturn_trampoline_addr when SA_RESTORER is unset"
+    );
+    assert_eq!(
+        hooks.delivered_restorer,
+        Some(ARM64_LAYOUT.sigreturn_trampoline_addr)
+    );
+    assert_eq!(
+        hooks.sigreturn_pc,
+        Some(ARM64_LAYOUT.sigreturn_trampoline_addr + 8),
+        "handler return must execute `mov x8, #139; svc #0` on the mapped Rule H2 trampoline page"
+    );
+    assert_eq!(outcome.exit, TaskExit::GroupExited(0));
+    env.teardown();
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[test]
+fn r6_deliver_handler_without_sa_restorer_uses_rule_h2_trampoline_on_seccomp_trap() {
+    let Some(platform) = common::systrap_platform() else {
+        eprintln!("skipping: SeccompTrapPlatform unsupported on this host");
+        return;
+    };
+    run_live_raw_sigaction_trampoline(platform);
+}
+
 #[test]
 fn r6_deliver_handler_without_sa_restorer_uses_rule_h2_trampoline() {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    {
-        use std::sync::{Condvar, Mutex};
-
-        let fixture = common::load_arm64_fixture("spinloop-raw-sigaction");
-        let mut env = TestKernelEnv::with_platform(common::ptrace_platform());
-        let loaded = load_static_elf64(
-            &env.mm,
-            &env.thread,
-            env.as_handle,
-            &fixture,
-            &ElfLoadSpec::new(&[b"/bin/spinloop-raw-sigaction"], &[]),
-        )
-        .expect("load spinloop-raw-sigaction ELF64");
-        env.tasks
-            .store_general_regs(env.owner.as_mut().unwrap(), loaded.initial_regs);
-
-        let pspace = env
-            .mm
-            .platform_space(env.as_handle)
-            .expect("platform_space");
-        let vcpu_id = common::next_vcpu_id();
-        let vcpu = env
-            .platform
-            .new_vcpu(&VcpuConfig {
-                id: vcpu_id,
-                cpu_features: Default::default(),
-            })
-            .expect("new_vcpu");
-
-        let ready_pair = Arc::new((Mutex::new(Vec::<u8>::new()), Condvar::new()));
-        let ready_sink = Arc::clone(&ready_pair);
-        let _console_guard = common::install_console_sink(Arc::new(move |bytes| {
-            let (lock, cv) = &*ready_sink;
-            let mut buf = lock.lock().unwrap_or_else(|e| e.into_inner());
-            buf.extend_from_slice(bytes);
-            if buf.windows(6).any(|w| w == b"ready\n") {
-                cv.notify_all();
-            }
-        }));
-
-        let control = TaskControl::new(
-            Arc::clone(&env.platform) as Arc<dyn Platform>,
-            Arc::clone(&env.tasks),
-            env.thread_group,
-            vcpu,
-        );
-        let ctrl_control = control.clone();
-        let ctrl_quiescence = Arc::clone(&env.quiescence);
-        let ctrl_ready = Arc::clone(&ready_pair);
-
-        let sender = thread::spawn(move || {
-            let ctrl_thread = ctrl_quiescence.register();
-            let (lock, cv) = &*ctrl_ready;
-            let mut buf = lock.lock().unwrap();
-            let deadline = std::time::Instant::now() + Duration::from_secs(10);
-            while !buf.windows(6).any(|w| w == b"ready\n") {
-                if let Some(exit) = ctrl_control.exit_status() {
-                    panic!(
-                        "spinloop-raw-sigaction exited early with {exit:?} before printing `ready\\n`"
-                    );
-                }
-                let rem = deadline.saturating_duration_since(std::time::Instant::now());
-                assert!(
-                    !rem.is_zero(),
-                    "timed out waiting for `ready\\n` from spinloop-raw-sigaction"
-                );
-                let (g, _) = cv
-                    .wait_timeout(buf, rem.min(Duration::from_millis(50)))
-                    .unwrap();
-                buf = g;
-            }
-            drop(buf);
-            ctrl_control
-                .send_sigterm(&ctrl_thread)
-                .expect("send SIGTERM to spinloop-raw-sigaction");
-        });
-
-        #[derive(Default)]
-        struct TrampolineHooks {
-            delivered_x30: Option<u64>,
-            delivered_restorer: Option<u64>,
-            sigreturn_pc: Option<u64>,
-            saw_raw_sigaction: bool,
-        }
-
-        impl RunLoopHooks for TrampolineHooks {
-            fn on_syscall_enter(
-                &mut self,
-                nr: u64,
-                _args: &SyscallArgs,
-                regs: &Regs,
-                _bypass_seccomp: bool,
-            ) {
-                if nr == syscall::SYS_RT_SIGACTION {
-                    self.saw_raw_sigaction = true;
-                }
-                if nr == syscall::SYS_RT_SIGRETURN {
-                    self.sigreturn_pc = Some(regs.pt.pc);
-                }
-            }
-
-            fn on_signal_delivered(
-                &mut self,
-                signo: i32,
-                layout: &SignalFrameLayout,
-                handler_regs: &Regs,
-            ) {
-                if signo == SIGTERM {
-                    self.delivered_x30 = Some(handler_regs.pt.x[30]);
-                    self.delivered_restorer = Some(layout.restorer_addr);
-                }
-            }
-        }
-
-        let mut hooks = TrampolineHooks::default();
-        let owner = env.owner.take().unwrap();
-        let outcome = run_task_loop_with_hooks(
-            env.platform.as_ref(),
-            &env.mm,
-            &env.tasks,
-            vcpu,
-            pspace,
-            owner,
-            env.thread_group,
-            env.as_handle,
-            &mut env.thread,
-            &mut hooks,
-        )
-        .expect("run_task_loop_with_hooks on live arm64 PtracePlatform");
-        let _ = env.platform.destroy_vcpu(vcpu);
-        control.notify_exited(outcome.exit);
-        ready_pair.1.notify_all();
-        env.owner = Some(outcome.owner);
-        sender.join().expect("controller thread join");
-
-        assert!(hooks.saw_raw_sigaction);
-        assert_eq!(
-            hooks.delivered_x30,
-            Some(ARM64_LAYOUT.sigreturn_trampoline_addr),
-            "x30 must point to ARM64_LAYOUT.sigreturn_trampoline_addr when SA_RESTORER is unset"
-        );
-        assert_eq!(
-            hooks.delivered_restorer,
-            Some(ARM64_LAYOUT.sigreturn_trampoline_addr)
-        );
-        assert_eq!(
-            hooks.sigreturn_pc,
-            Some(ARM64_LAYOUT.sigreturn_trampoline_addr + 8),
-            "handler return must execute `mov x8, #139; svc #0` on the mapped Rule H2 trampoline page"
-        );
-        assert_eq!(outcome.exit, TaskExit::GroupExited(0));
-        env.teardown();
-    }
+    run_live_raw_sigaction_trampoline(common::ptrace_platform());
 
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     {
