@@ -80,7 +80,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, UNIX_EPOCH};
 
 use rvisor_blob::{
-    BlobClass, BlobError, BlobId, BlobMeta, BlobStore, IndexEnvelope, LocalDirStore, hex_encode,
+    BlobClass, BlobError, BlobId, BlobMeta, BlobStore, IndexEnvelope, LocalDirStore, S3Store,
+    hex_encode,
 };
 
 use crate::clock::{Clock, SystemClock};
@@ -696,6 +697,260 @@ impl<M: BlobStore, S: BlobStore> StagingTier for StoreStagingTier<M, S> {
     fn cleans_staging_on_resurrect(&self) -> bool {
         self.delete_staging_on_resurrect
     }
+}
+
+// -----------------------------------------------------------------------------
+// S3StagingTier (server-side S3 CopyObject — zero client payload transfer)
+// -----------------------------------------------------------------------------
+
+/// S3-native [`StagingTier`] backed by two [`S3Store`] handles (for example two prefixes
+/// `main/` and `staging/` in one bucket, or two separate buckets) using server-side S3
+/// `CopyObject` (`PUT` + `x-amz-copy-source`) so **zero blob payload bytes traverse the client**
+/// during `condemn` or `resurrect`.
+///
+/// Enforces the same durability and safety invariants as [`StoreStagingTier`]:
+/// - `condemn`: server-side `staging.copy_blob_from(&self.main, id)` completes durably strictly
+///   **before** `main.delete(id, expected_main_version)`. On [`BlobError::VersionMismatch`],
+///   cleans up the redundant copy just created in `staging` and returns
+///   [`CondemnOutcome::VersionRace`].
+/// - `resurrect`: server-side `main.copy_blob_from(&self.staging, id)` completes durably
+///   strictly **before** returning (and before optional version-checked `staging.delete`).
+/// - `resurrect_and_get_range`: promotes via server-side `CopyObject` and fetches ONLY the
+///   requested byte range from `main` (avoiding full-blob client downloads on range reads).
+/// - Defaults to lazy staging cleanup (`delete_staging_on_resurrect = false`).
+pub struct S3StagingTier {
+    main: Arc<S3Store>,
+    staging: Arc<S3Store>,
+    delete_staging_on_resurrect: bool,
+    migration_epoch: AtomicU64,
+}
+
+impl std::fmt::Debug for S3StagingTier {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("S3StagingTier")
+            .field("main_bucket", &self.main.config().bucket)
+            .field("main_prefix", &self.main.prefix())
+            .field("staging_bucket", &self.staging.config().bucket)
+            .field("staging_prefix", &self.staging.prefix())
+            .field(
+                "delete_staging_on_resurrect",
+                &self.delete_staging_on_resurrect,
+            )
+            .finish()
+    }
+}
+
+impl S3StagingTier {
+    /// Construct an [`S3StagingTier`] using the safe default of lazy staging cleanup
+    /// (`delete_staging_on_resurrect = false`).
+    pub fn new(main: Arc<S3Store>, staging: Arc<S3Store>) -> Self {
+        Self::with_eager_staging_delete(main, staging, false)
+    }
+
+    /// Construct an [`S3StagingTier`] with explicit control over eager vs lazy staging cleanup.
+    pub fn with_eager_staging_delete(
+        main: Arc<S3Store>,
+        staging: Arc<S3Store>,
+        delete_staging_on_resurrect: bool,
+    ) -> Self {
+        Self {
+            main,
+            staging,
+            delete_staging_on_resurrect,
+            migration_epoch: AtomicU64::new(0),
+        }
+    }
+
+    /// Returns whether `resurrect` eagerly removes the stale copy in `staging`.
+    pub fn delete_staging_on_resurrect(&self) -> bool {
+        self.delete_staging_on_resurrect
+    }
+
+    /// Return the underlying main [`S3Store`].
+    pub fn main_s3(&self) -> &Arc<S3Store> {
+        &self.main
+    }
+
+    /// Return the underlying staging [`S3Store`].
+    pub fn staging_s3(&self) -> &Arc<S3Store> {
+        &self.staging
+    }
+
+    /// Build an S3 Bucket Lifecycle XML document expiring objects under `prefix` after `days`
+    /// (and optionally expiring noncurrent versions after `noncurrent_days`).
+    pub fn staging_expiration_lifecycle_xml(
+        rule_id: &str,
+        prefix: &str,
+        days: u32,
+        noncurrent_days: Option<u32>,
+    ) -> String {
+        let escaped_id = escape_xml_text(rule_id);
+        let escaped_prefix = escape_xml_text(prefix);
+        let noncurrent = match noncurrent_days {
+            Some(n) if n > 0 => format!(
+                "<NoncurrentVersionExpiration><NoncurrentDays>{n}</NoncurrentDays></NoncurrentVersionExpiration>"
+            ),
+            _ => String::new(),
+        };
+        format!(
+            "<LifecycleConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">\
+<Rule>\
+<ID>{escaped_id}</ID>\
+<Filter><Prefix>{escaped_prefix}</Prefix></Filter>\
+<Status>Enabled</Status>\
+<Expiration><Days>{days}</Days></Expiration>\
+{noncurrent}\
+</Rule>\
+</LifecycleConfiguration>"
+        )
+    }
+
+    /// Install an S3 Bucket Lifecycle expiration rule targeting `self.staging.prefix()` on the
+    /// staging bucket via `PUT /<bucket>?lifecycle`, returning the installed XML.
+    pub fn install_staging_expiration_lifecycle(
+        &self,
+        rule_id: &str,
+        days: u32,
+        noncurrent_days: Option<u32>,
+    ) -> Result<String, BlobError> {
+        if days == 0 {
+            return Err(BlobError::InvalidConfig(
+                "S3 lifecycle Expiration Days must be >= 1".into(),
+            ));
+        }
+        let xml = Self::staging_expiration_lifecycle_xml(
+            rule_id,
+            self.staging.prefix(),
+            days,
+            noncurrent_days,
+        );
+        self.staging.put_bucket_lifecycle(&xml)?;
+        Ok(xml)
+    }
+}
+
+impl StagingTier for S3StagingTier {
+    fn main_store(&self) -> &dyn BlobStore {
+        &*self.main
+    }
+
+    fn staging_store(&self) -> &dyn BlobStore {
+        &*self.staging
+    }
+
+    fn condemn(
+        &self,
+        id: &BlobId,
+        expected_main_version: Option<&str>,
+    ) -> Result<CondemnOutcome, BlobError> {
+        let staged_meta = match self.staging.copy_blob_from(&self.main, id) {
+            Ok(meta) => meta,
+            Err(BlobError::NotFound(_)) => return Ok(CondemnOutcome::AlreadyAbsent),
+            Err(err) => return Err(err),
+        };
+
+        match self.main.delete(id, expected_main_version) {
+            Ok(true) => Ok(CondemnOutcome::Condemned {
+                bytes: staged_meta.size,
+            }),
+            Ok(false) => Ok(CondemnOutcome::AlreadyAbsent),
+            Err(BlobError::VersionMismatch { .. }) => {
+                let _ = self.staging.delete(id, staged_meta.version_id.as_deref());
+                Ok(CondemnOutcome::VersionRace)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn resurrect(&self, id: &BlobId) -> Result<ResurrectOutcome, BlobError> {
+        let staging_ver = if self.delete_staging_on_resurrect {
+            let Some(meta) = self.staging.head(id)? else {
+                return Ok(ResurrectOutcome::NotInStaging);
+            };
+            meta.version_id
+        } else {
+            None
+        };
+
+        let main_meta = match self.main.copy_blob_from(&self.staging, id) {
+            Ok(meta) => meta,
+            Err(BlobError::NotFound(_)) => return Ok(ResurrectOutcome::NotInStaging),
+            Err(err) => return Err(err),
+        };
+
+        if self.delete_staging_on_resurrect {
+            self.migration_epoch.fetch_add(1, Ordering::SeqCst);
+            let _ = self.staging.delete(id, staging_ver.as_deref());
+        }
+
+        Ok(ResurrectOutcome::Resurrected { main_meta })
+    }
+
+    fn resurrect_and_get(&self, id: &BlobId) -> Result<Option<Vec<u8>>, BlobError> {
+        match self.resurrect(id)? {
+            ResurrectOutcome::NotInStaging => Ok(None),
+            ResurrectOutcome::Resurrected { .. } | ResurrectOutcome::AlreadyInMain { .. } => {
+                match self.main.get(id) {
+                    Ok(bytes) => Ok(Some(bytes)),
+                    Err(BlobError::NotFound(_)) => match self.staging.get(id) {
+                        Ok(bytes) => Ok(Some(bytes)),
+                        Err(BlobError::NotFound(_)) => Ok(None),
+                        Err(err) => Err(err),
+                    },
+                    Err(err) => Err(err),
+                }
+            }
+        }
+    }
+
+    fn resurrect_and_get_range(
+        &self,
+        id: &BlobId,
+        offset: u64,
+        len: usize,
+    ) -> Result<Option<Vec<u8>>, BlobError> {
+        match self.resurrect(id)? {
+            ResurrectOutcome::NotInStaging => Ok(None),
+            ResurrectOutcome::Resurrected { .. } | ResurrectOutcome::AlreadyInMain { .. } => {
+                match self.main.get_range(id, offset, len) {
+                    Ok(bytes) => Ok(Some(bytes)),
+                    Err(BlobError::NotFound(_)) => match self.staging.get_range(id, offset, len) {
+                        Ok(bytes) => Ok(Some(bytes)),
+                        Err(BlobError::NotFound(_)) => Ok(None),
+                        Err(err) => Err(err),
+                    },
+                    Err(err) => Err(err),
+                }
+            }
+        }
+    }
+
+    fn migration_epoch(&self) -> u64 {
+        self.migration_epoch.load(Ordering::SeqCst)
+    }
+
+    fn notify_staging_removed(&self) {
+        self.migration_epoch.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn cleans_staging_on_resurrect(&self) -> bool {
+        self.delete_staging_on_resurrect
+    }
+}
+
+fn escape_xml_text(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 // -----------------------------------------------------------------------------
@@ -1343,7 +1598,8 @@ impl StagingGarbageCollector {
             match self.tier.condemn(&id, meta.version_id.as_deref())? {
                 CondemnOutcome::Condemned { bytes } => {
                     condemned_count += 1;
-                    condemned_bytes = condemned_bytes.saturating_add(bytes);
+                    let effective_bytes = if bytes > 0 { bytes } else { meta.size };
+                    condemned_bytes = condemned_bytes.saturating_add(effective_bytes);
                     just_condemned.insert(id);
                 }
                 CondemnOutcome::VersionRace => {
