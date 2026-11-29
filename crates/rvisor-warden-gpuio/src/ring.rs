@@ -312,7 +312,7 @@ impl IoctlRing {
     }
 
     /// [`Self::submit_and_wait`] that fails with [`BrokerError::Closed`] once `peer_alive`
-    /// returns `false`. It is asked only after [`PEER_CHECK_INTERVAL`] asleep on the slot.
+    /// returns `false`. It is asked only after 100 ms asleep on the slot.
     pub fn submit_and_wait_while(
         &self,
         req: IoctlJobRequest,
