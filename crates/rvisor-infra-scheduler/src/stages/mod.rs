@@ -8,7 +8,7 @@
 //! Built-in stages ALWAYS run before any WebAssembly plugin and again during
 //! authoritative host post-validation; no plugin can bypass or swap them.
 
-use rvisor_protocol::{HostArch, HostProbe, JobCreateRequest, JobTier};
+use rvisor_protocol::{HostArch, HostProbe, JobCreateRequest, JobKind, JobTier};
 
 use crate::table::WorkerRow;
 
@@ -35,6 +35,7 @@ pub enum FilterReject {
     OnDemandTierExcludesReclaimable,
     RegionPinnedMismatch,
     InsufficientCapacity,
+    UnsupportedJobKind,
 }
 
 impl FilterReject {
@@ -52,6 +53,7 @@ impl FilterReject {
             Self::OnDemandTierExcludesReclaimable => 9,
             Self::RegionPinnedMismatch => 10,
             Self::InsufficientCapacity => 11,
+            Self::UnsupportedJobKind => 12,
         }
     }
 
@@ -69,6 +71,7 @@ impl FilterReject {
             9 => Some(Self::OnDemandTierExcludesReclaimable),
             10 => Some(Self::RegionPinnedMismatch),
             11 => Some(Self::InsufficientCapacity),
+            12 => Some(Self::UnsupportedJobKind),
             _ => None,
         }
     }
@@ -87,6 +90,7 @@ impl FilterReject {
             Self::OnDemandTierExcludesReclaimable => "on_demand_excludes_reclaimable",
             Self::RegionPinnedMismatch => "region_pinned_mismatch",
             Self::InsufficientCapacity => "insufficient_capacity",
+            Self::UnsupportedJobKind => "unsupported_job_kind",
         }
     }
 }
@@ -149,6 +153,12 @@ include!(concat!(env!("OUT_DIR"), "/stages_generated.rs"));
 pub fn run_builtin_stages(ctx: &StageContext<'_>) -> Result<(), FilterReject> {
     if ctx.excluded {
         return Err(FilterReject::ExcludedWorker);
+    }
+    // Exhaustive match on `JobKind` (no wildcard) so future variants fail to compile
+    // until explicitly handled by placement guardrails.
+    match ctx.request.kind {
+        JobKind::Sandbox => {}
+        JobKind::ImageBuild => return Err(FilterReject::UnsupportedJobKind),
     }
     for stage in &BUILTIN_STAGES {
         (stage.check)(ctx)?;

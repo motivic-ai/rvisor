@@ -18,7 +18,7 @@ use rvisor_kernel_table::{Handle, QuiescenceDomain, RegisteredThread};
 use crate::abi::{Dirent, OpenFlags, PollEvents, SeekFrom, Stat};
 use crate::fs::{CreateInodeSpec, Filesystem, FilesystemConfig, FsBacking};
 use crate::name::host_to_errno;
-use crate::ops::{FileOpContext, FileOps};
+use crate::ops::{FileKind, FileOpContext, FileOps};
 
 /// Shared in-memory regular-file data store backing [`MemFs`] regular files across all
 /// mounted [`MemFs`] instances in a [`crate::Vfs`].
@@ -339,8 +339,18 @@ impl FsBacking for MemFsBacking {
         false
     }
 
-    fn on_inode_free(&self, _ino: u64, backend_id: u64) {
-        self.store.remove_buffer(backend_id);
+    fn on_inode_free_with_thread(
+        &self,
+        _thread: &RegisteredThread,
+        _ino: u64,
+        _inode: Handle<Inode>,
+        file_kind: FileKind,
+        backend_id: u64,
+        _nlink: u32,
+    ) {
+        if file_kind == FileKind::REGULAR && backend_id != 0 {
+            self.store.remove_buffer(backend_id);
+        }
     }
 }
 

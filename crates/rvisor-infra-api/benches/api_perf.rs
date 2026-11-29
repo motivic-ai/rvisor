@@ -11,7 +11,7 @@
 //! cleaned on drop, RAII shutdown guards (zero leaked threads or servers), explicit warmup
 //! exclusion, and `std::hint::black_box`.
 //!
-//! Covers all four core API hot paths in a single run:
+//! Covers all five core API hot paths in a single run:
 //! 1. Multi-shard HTTP/1.1 keep-alive `POST /v1/sandboxes` ingest (1 shard vs 4 shards,
 //!    real `LogServer` shards with buffered WAL, `MultiShardBackend`, `SplitAcrossShards`,
 //!    salted SHA-256 structured tenant bearer auth, atomic dual token-bucket rate limiter,
@@ -27,6 +27,11 @@
 //!    `POST /v1/internal/ingress/sign` (`c=1` and `c=8`, `N=4,000` signs/config) with
 //!    constant-time `ingress_signer_token` auth, `SignRateLimiter`, and fast mock
 //!    `IngressRemoteSigner`.
+//! 5. Same-run HTTP/1.1 keep-alive JSON `POST /v1/sandboxes` vs `RVRP` binary
+//!    `EdgeServiceClient::create_sandbox` against the exact same live `ApiServer` +
+//!    4-shard `MultiShardBackend` + `TenantRegistry` (`c=1`, `c=8` multi-conn, and
+//!    `c=8` single-connection multiplexed, `N=2,000` creates/config, verifying
+//!    `duplicates == 0` and `losses == 0`).
 
 use std::collections::HashSet;
 use std::fmt::Write as _;
@@ -51,9 +56,17 @@ use rvisor_infra_api::{
 };
 use rvisor_infra_log::{LogServer, ShardLog, ShardLogConfig, SharedShardLog, SyncMode};
 use rvisor_protocol::{JobId, JobTier, LeaderTerm};
+use rvisor_rpc::edge::{
+    CreateSandboxRequest, CreateSandboxResponse, EdgeServiceClient, JobTier as RpcJobTier,
+    METHOD_CREATE_SANDBOX, PreemptionOutcome as RpcPreemptionOutcome,
+};
+use rvisor_rpc::{CallOptions, ClientConn, ClientConnectConfig, SyncClientConn};
 
 const INGEST_WARMUP: usize = 200;
 const INGEST_CREATES: usize = 4_000;
+
+const EDGE_CMP_WARMUP: usize = 200;
+const EDGE_CMP_CREATES: usize = 2_000;
 
 const INGRESS_WARMUP: usize = 5_000;
 const INGRESS_THROUGHPUT_OPS: usize = 100_000;
@@ -123,11 +136,25 @@ struct BenchIngestCluster {
     shard_servers: Vec<LogServer>,
     shard_logs: Vec<SharedShardLog>,
     _temp_dir: TempDirGuard,
+    raw_key: String,
     bearer_header: String,
 }
 
 impl BenchIngestCluster {
     fn start(label: &str, shard_count: u16, batch_window: Duration) -> Self {
+        Self::start_inner(label, shard_count, batch_window, false)
+    }
+
+    fn start_with_rpc(label: &str, shard_count: u16, batch_window: Duration) -> Self {
+        Self::start_inner(label, shard_count, batch_window, true)
+    }
+
+    fn start_inner(
+        label: &str,
+        shard_count: u16,
+        batch_window: Duration,
+        enable_rpc: bool,
+    ) -> Self {
         let temp_dir = TempDirGuard::new(label);
         let mut shard_logs = Vec::with_capacity(usize::from(shard_count));
         let mut shard_servers = Vec::with_capacity(usize::from(shard_count));
@@ -165,11 +192,14 @@ impl BenchIngestCluster {
             .issue_api_key(BENCH_TENANT_ID, "bench-ingest")
             .expect("issue structured tenant API key");
 
-        let api_cfg = ApiConfig::new(
+        let mut api_cfg = ApiConfig::new(
             "127.0.0.1:0".parse().expect("parse loopback addr"),
             ApiBackend::MultiShard(ms_cfg),
         )
         .with_tenants(tenants);
+        if enable_rpc {
+            api_cfg = api_cfg.with_rpc_listen("127.0.0.1:0".parse().expect("parse rpc addr"));
+        }
         let api = ApiServer::start(api_cfg).expect("start ApiServer");
 
         Self {
@@ -178,11 +208,23 @@ impl BenchIngestCluster {
             shard_logs,
             _temp_dir: temp_dir,
             bearer_header: format!("Bearer {}", issued.plaintext_key),
+            raw_key: issued.plaintext_key,
         }
     }
 
     fn addr(&self) -> SocketAddr {
         self.api.local_addr()
+    }
+
+    fn rpc_addr(&self) -> Option<SocketAddr> {
+        self.api.rpc_addr()
+    }
+
+    fn committed_counts(&self) -> Vec<usize> {
+        self.shard_logs
+            .iter()
+            .map(|s| s.list_jobs().len())
+            .collect()
     }
 }
 
@@ -370,6 +412,15 @@ fn base64_encode(input: &[u8]) -> String {
             out.push('=');
         }
     }
+    out
+}
+
+fn make_request_id_bytes(phase_tag: u64, client_idx: u64, seq: u64) -> [u8; 16] {
+    let hi = (phase_tag << 48) ^ (client_idx << 32) ^ seq.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    let lo = seq.wrapping_add(1).wrapping_mul(0xbf58_476d_1ce4_e5b9) ^ (client_idx << 16);
+    let mut out = [0u8; 16];
+    out[0..8].copy_from_slice(&hi.to_be_bytes());
+    out[8..16].copy_from_slice(&lo.to_be_bytes());
     out
 }
 
@@ -1204,14 +1255,476 @@ fn run_arm4_internal_signer() {
     bench_live_http_sign(8);
 }
 
+// ============================================================================
+// Arm 5: Same-Run HTTP/1.1 Keep-Alive JSON vs RVRP Binary Edge Comparator
+// ============================================================================
+
+fn bench_edge_http_on_cluster(
+    cluster: &BenchIngestCluster,
+    label: &str,
+    phase_base: u64,
+    clients: usize,
+    warmup: usize,
+    total_creates: usize,
+) {
+    assert_eq!(total_creates % clients, 0);
+    assert_eq!(warmup % clients, 0);
+
+    let prev_counts = cluster.committed_counts();
+    let prev_total: usize = prev_counts.iter().sum();
+
+    let addr = cluster.addr();
+    let auth = Arc::new(cluster.bearer_header.clone());
+    let warmup_per_client = warmup / clients;
+    let creates_per_client = total_creates / clients;
+    let start_barrier = Arc::new(Barrier::new(clients + 1));
+
+    let mut handles = Vec::with_capacity(clients);
+    for cid in 0..clients {
+        let auth_c = Arc::clone(&auth);
+        let barrier_c = Arc::clone(&start_barrier);
+        handles.push(thread::spawn(move || {
+            let mut client = KeepAliveHttpClient::connect(addr);
+            let mut req_hex = String::with_capacity(32);
+            let mut body = String::with_capacity(128);
+
+            let mut warmup_ids = Vec::with_capacity(warmup_per_client);
+            for i in 0..warmup_per_client {
+                format_request_id_hex(phase_base, cid as u64, i as u64, &mut req_hex);
+                body.clear();
+                let _ = write!(
+                    &mut body,
+                    r#"{{"request_id":"{req_hex}","tier":"on-demand","memory_mib":256}}"#
+                );
+                let (status, resp_body) = client.post_json("/v1/sandboxes", &auth_c, &body);
+                assert_eq!(
+                    status, 201,
+                    "HTTP warmup create failed ({status}): {resp_body}"
+                );
+                let jid =
+                    parse_job_id(extract_json_str(resp_body, "job_id").expect("warmup job_id"));
+                warmup_ids.push(jid);
+            }
+
+            barrier_c.wait();
+
+            let mut lats = Vec::with_capacity(creates_per_client);
+            let mut timed_ids = Vec::with_capacity(creates_per_client);
+            for i in 0..creates_per_client {
+                format_request_id_hex(phase_base + 1, cid as u64, i as u64, &mut req_hex);
+                body.clear();
+                let _ = write!(
+                    &mut body,
+                    r#"{{"request_id":"{req_hex}","tier":"on-demand","memory_mib":256}}"#
+                );
+                let t0 = Instant::now();
+                let (status, resp_body) = client.post_json("/v1/sandboxes", &auth_c, &body);
+                let ns = t0.elapsed().as_nanos() as u64;
+                assert_eq!(
+                    status, 201,
+                    "HTTP timed create failed ({status}): {resp_body}"
+                );
+                let jid =
+                    parse_job_id(extract_json_str(resp_body, "job_id").expect("timed job_id"));
+                black_box(jid);
+                lats.push(ns);
+                timed_ids.push(jid);
+            }
+
+            drop(client);
+            (warmup_ids, timed_ids, lats)
+        }));
+    }
+
+    start_barrier.wait();
+    let wall_start = Instant::now();
+
+    let mut all_lats = Vec::with_capacity(total_creates);
+    let mut seen_ids = HashSet::with_capacity(warmup + total_creates);
+    let mut total_returned = 0usize;
+    for h in handles {
+        let (w_ids, t_ids, lats) = h.join().expect("join HTTP edge comparator thread");
+        total_returned += w_ids.len() + t_ids.len();
+        for id in w_ids {
+            seen_ids.insert(id);
+        }
+        for id in t_ids {
+            seen_ids.insert(id);
+        }
+        all_lats.extend_from_slice(&lats);
+    }
+    let wall_secs = wall_start.elapsed().as_secs_f64();
+
+    let post_counts = cluster.committed_counts();
+    let post_total: usize = post_counts.iter().sum();
+    let delta_counts: Vec<usize> = post_counts
+        .iter()
+        .zip(prev_counts.iter())
+        .map(|(&a, &b)| a - b)
+        .collect();
+    let expected = warmup + total_creates;
+    let duplicates = total_returned.saturating_sub(seen_ids.len());
+    let losses = expected.saturating_sub(post_total.saturating_sub(prev_total));
+    assert_eq!(duplicates, 0, "HTTP duplicates: {duplicates}");
+    assert_eq!(losses, 0, "HTTP losses: {losses}");
+    assert_eq!(post_total - prev_total, expected);
+
+    let stats = summarize_ns(&mut all_lats);
+    let creates_per_s = (total_creates as f64) / wall_secs;
+    println!(
+        "  {label:<32} (N={total_creates}): {:>9.1} creates/s | p50={:>7.2} us | p95={:>7.2} us | p99={:>7.2} us | mean={:>7.2} us | dups={duplicates} losses={losses} | dist={delta_counts:?}",
+        creates_per_s,
+        stats.p50 / 1_000.0,
+        stats.p95 / 1_000.0,
+        stats.p99 / 1_000.0,
+        stats.mean / 1_000.0,
+    );
+}
+
+fn bench_edge_rvrp_on_cluster(
+    cluster: &BenchIngestCluster,
+    label: &str,
+    phase_base: u64,
+    clients: usize,
+    shared_single_conn: bool,
+    warmup: usize,
+    total_creates: usize,
+) {
+    assert_eq!(total_creates % clients, 0);
+    assert_eq!(warmup % clients, 0);
+
+    let prev_counts = cluster.committed_counts();
+    let prev_total: usize = prev_counts.iter().sum();
+
+    let rpc_addr = cluster.rpc_addr().expect("RVRP listener enabled");
+    let raw_key = Arc::new(cluster.raw_key.clone());
+    let warmup_per_client = warmup / clients;
+    let creates_per_client = total_creates / clients;
+    let start_barrier = Arc::new(Barrier::new(clients + 1));
+
+    let shared_client = if shared_single_conn {
+        let conn = ClientConn::connect(rpc_addr, ClientConnectConfig::default())
+            .expect("connect shared RVRP conn");
+        Some(Arc::new(EdgeServiceClient::new(conn)))
+    } else {
+        None
+    };
+
+    let mut handles = Vec::with_capacity(clients);
+    for cid in 0..clients {
+        let key_c = Arc::clone(&raw_key);
+        let barrier_c = Arc::clone(&start_barrier);
+        let shared_c = shared_client.clone();
+        handles.push(thread::spawn(move || {
+            let client = match shared_c {
+                Some(sc) => sc,
+                None => {
+                    let conn = ClientConn::connect(rpc_addr, ClientConnectConfig::default())
+                        .expect("connect RVRP conn");
+                    Arc::new(EdgeServiceClient::new(conn))
+                }
+            };
+            let opts =
+                CallOptions::with_auth(key_c.as_str()).with_deadline(Duration::from_secs(10));
+            let mut req = CreateSandboxRequest {
+                request_id: [0u8; 16],
+                spec_digest: [0u8; 32],
+                image_digest: [0u8; 32],
+                tier: RpcJobTier::OnDemand,
+                preemption: RpcPreemptionOutcome::Move,
+                wait_ready: false,
+                cpu_millis: 1000,
+                memory_mib: 256,
+                name: String::new(),
+            };
+
+            let mut warmup_ids = Vec::with_capacity(warmup_per_client);
+            for i in 0..warmup_per_client {
+                req.request_id = make_request_id_bytes(phase_base, cid as u64, i as u64);
+                let resp = client
+                    .create_sandbox(&req, &opts)
+                    .expect("RVRP warmup create");
+                assert!(!resp.deduplicated, "unexpected warmup dedup");
+                warmup_ids.push(JobId::new(resp.job_shard, resp.job_seq));
+            }
+
+            barrier_c.wait();
+
+            let mut lats = Vec::with_capacity(creates_per_client);
+            let mut timed_ids = Vec::with_capacity(creates_per_client);
+            for i in 0..creates_per_client {
+                req.request_id = make_request_id_bytes(phase_base + 1, cid as u64, i as u64);
+                let t0 = Instant::now();
+                let resp = client
+                    .create_sandbox(&req, &opts)
+                    .expect("RVRP timed create");
+                let ns = t0.elapsed().as_nanos() as u64;
+                assert!(!resp.deduplicated, "unexpected timed dedup");
+                let jid = JobId::new(resp.job_shard, resp.job_seq);
+                black_box(jid);
+                lats.push(ns);
+                timed_ids.push(jid);
+            }
+
+            drop(client);
+            (warmup_ids, timed_ids, lats)
+        }));
+    }
+
+    start_barrier.wait();
+    let wall_start = Instant::now();
+
+    let mut all_lats = Vec::with_capacity(total_creates);
+    let mut seen_ids = HashSet::with_capacity(warmup + total_creates);
+    let mut total_returned = 0usize;
+    for h in handles {
+        let (w_ids, t_ids, lats) = h.join().expect("join RVRP edge comparator thread");
+        total_returned += w_ids.len() + t_ids.len();
+        for id in w_ids {
+            seen_ids.insert(id);
+        }
+        for id in t_ids {
+            seen_ids.insert(id);
+        }
+        all_lats.extend_from_slice(&lats);
+    }
+    let wall_secs = wall_start.elapsed().as_secs_f64();
+    drop(shared_client);
+
+    let post_counts = cluster.committed_counts();
+    let post_total: usize = post_counts.iter().sum();
+    let delta_counts: Vec<usize> = post_counts
+        .iter()
+        .zip(prev_counts.iter())
+        .map(|(&a, &b)| a - b)
+        .collect();
+    let expected = warmup + total_creates;
+    let duplicates = total_returned.saturating_sub(seen_ids.len());
+    let losses = expected.saturating_sub(post_total.saturating_sub(prev_total));
+    assert_eq!(duplicates, 0, "RVRP duplicates: {duplicates}");
+    assert_eq!(losses, 0, "RVRP losses: {losses}");
+    assert_eq!(post_total - prev_total, expected);
+
+    let stats = summarize_ns(&mut all_lats);
+    let creates_per_s = (total_creates as f64) / wall_secs;
+    println!(
+        "  {label:<32} (N={total_creates}): {:>9.1} creates/s | p50={:>7.2} us | p95={:>7.2} us | p99={:>7.2} us | mean={:>7.2} us | dups={duplicates} losses={losses} | dist={delta_counts:?}",
+        creates_per_s,
+        stats.p50 / 1_000.0,
+        stats.p95 / 1_000.0,
+        stats.p99 / 1_000.0,
+        stats.mean / 1_000.0,
+    );
+}
+
+fn bench_edge_rvrp_sync_on_cluster(
+    cluster: &BenchIngestCluster,
+    label: &str,
+    phase_base: u64,
+    clients: usize,
+    warmup: usize,
+    total_creates: usize,
+) {
+    assert_eq!(total_creates % clients, 0);
+    assert_eq!(warmup % clients, 0);
+
+    let prev_counts = cluster.committed_counts();
+    let prev_total: usize = prev_counts.iter().sum();
+
+    let rpc_addr = cluster.rpc_addr().expect("RVRP listener enabled");
+    let raw_key = Arc::new(cluster.raw_key.clone());
+    let warmup_per_client = warmup / clients;
+    let creates_per_client = total_creates / clients;
+    let start_barrier = Arc::new(Barrier::new(clients + 1));
+
+    let mut handles = Vec::with_capacity(clients);
+    for cid in 0..clients {
+        let key_c = Arc::clone(&raw_key);
+        let barrier_c = Arc::clone(&start_barrier);
+        handles.push(thread::spawn(move || {
+            let mut conn = SyncClientConn::connect(rpc_addr, ClientConnectConfig::default())
+                .expect("connect SyncClientConn");
+            let opts =
+                CallOptions::with_auth(key_c.as_str()).with_deadline(Duration::from_secs(10));
+            let mut req = CreateSandboxRequest {
+                request_id: [0u8; 16],
+                spec_digest: [0u8; 32],
+                image_digest: [0u8; 32],
+                tier: RpcJobTier::OnDemand,
+                preemption: RpcPreemptionOutcome::Move,
+                wait_ready: false,
+                cpu_millis: 1000,
+                memory_mib: 256,
+                name: String::new(),
+            };
+            let mut req_buf = Vec::with_capacity(128);
+
+            let mut warmup_ids = Vec::with_capacity(warmup_per_client);
+            for i in 0..warmup_per_client {
+                req.request_id = make_request_id_bytes(phase_base, cid as u64, i as u64);
+                req_buf.clear();
+                req.encode_into(&mut req_buf);
+                let raw = conn
+                    .call_unary_slice(METHOD_CREATE_SANDBOX, &req_buf, &opts)
+                    .expect("RVRP sync warmup create");
+                let resp = CreateSandboxResponse::decode(raw).expect("decode warmup resp");
+                assert!(!resp.deduplicated, "unexpected warmup dedup");
+                warmup_ids.push(JobId::new(resp.job_shard, resp.job_seq));
+            }
+
+            barrier_c.wait();
+
+            let mut lats = Vec::with_capacity(creates_per_client);
+            let mut timed_ids = Vec::with_capacity(creates_per_client);
+            for i in 0..creates_per_client {
+                req.request_id = make_request_id_bytes(phase_base + 1, cid as u64, i as u64);
+                let t0 = Instant::now();
+                req_buf.clear();
+                req.encode_into(&mut req_buf);
+                let raw = conn
+                    .call_unary_slice(METHOD_CREATE_SANDBOX, &req_buf, &opts)
+                    .expect("RVRP sync timed create");
+                let resp = CreateSandboxResponse::decode(raw).expect("decode timed resp");
+                let ns = t0.elapsed().as_nanos() as u64;
+                assert!(!resp.deduplicated, "unexpected timed dedup");
+                let jid = JobId::new(resp.job_shard, resp.job_seq);
+                black_box(jid);
+                lats.push(ns);
+                timed_ids.push(jid);
+            }
+
+            drop(conn);
+            (warmup_ids, timed_ids, lats)
+        }));
+    }
+
+    start_barrier.wait();
+    let wall_start = Instant::now();
+
+    let mut all_lats = Vec::with_capacity(total_creates);
+    let mut seen_ids = HashSet::with_capacity(warmup + total_creates);
+    let mut total_returned = 0usize;
+    for h in handles {
+        let (w_ids, t_ids, lats) = h.join().expect("join RVRP sync comparator thread");
+        total_returned += w_ids.len() + t_ids.len();
+        for id in w_ids {
+            seen_ids.insert(id);
+        }
+        for id in t_ids {
+            seen_ids.insert(id);
+        }
+        all_lats.extend_from_slice(&lats);
+    }
+    let wall_secs = wall_start.elapsed().as_secs_f64();
+
+    let post_counts = cluster.committed_counts();
+    let post_total: usize = post_counts.iter().sum();
+    let delta_counts: Vec<usize> = post_counts
+        .iter()
+        .zip(prev_counts.iter())
+        .map(|(&a, &b)| a - b)
+        .collect();
+    let expected = warmup + total_creates;
+    let duplicates = total_returned.saturating_sub(seen_ids.len());
+    let losses = expected.saturating_sub(post_total.saturating_sub(prev_total));
+    assert_eq!(duplicates, 0, "RVRP sync duplicates: {duplicates}");
+    assert_eq!(losses, 0, "RVRP sync losses: {losses}");
+    assert_eq!(post_total - prev_total, expected);
+
+    let stats = summarize_ns(&mut all_lats);
+    let creates_per_s = (total_creates as f64) / wall_secs;
+    println!(
+        "  {label:<32} (N={total_creates}): {:>9.1} creates/s | p50={:>7.2} us | p95={:>7.2} us | p99={:>7.2} us | mean={:>7.2} us | dups={duplicates} losses={losses} | dist={delta_counts:?}",
+        creates_per_s,
+        stats.p50 / 1_000.0,
+        stats.p95 / 1_000.0,
+        stats.p99 / 1_000.0,
+        stats.mean / 1_000.0,
+    );
+}
+
+fn run_arm5_http_vs_rvrp() {
+    println!(
+        "\n[5] Same-Run HTTP/1.1 Keep-Alive JSON vs RVRP Binary Edge (same live ApiServer + 4-shard MultiShardBackend + TenantRegistry, bw=0us, N={EDGE_CMP_CREATES}, warmup={EDGE_CMP_WARMUP})"
+    );
+
+    // c=1 group on one live ApiServer (exact same server/auth/rate-limiter/shards).
+    let cluster_c1 = BenchIngestCluster::start_with_rpc("edge-cmp-c1", 4, Duration::ZERO);
+    bench_edge_http_on_cluster(
+        &cluster_c1,
+        "HTTP/1.1 JSON  c=1 (1 conn)",
+        10,
+        1,
+        EDGE_CMP_WARMUP,
+        EDGE_CMP_CREATES,
+    );
+    bench_edge_rvrp_sync_on_cluster(
+        &cluster_c1,
+        "RVRP sync      c=1 (1 conn)",
+        12,
+        1,
+        EDGE_CMP_WARMUP,
+        EDGE_CMP_CREATES,
+    );
+    bench_edge_rvrp_on_cluster(
+        &cluster_c1,
+        "RVRP mux       c=1 (1 conn)",
+        14,
+        1,
+        false,
+        EDGE_CMP_WARMUP,
+        EDGE_CMP_CREATES,
+    );
+    drop(cluster_c1);
+
+    // c=8 group on one live ApiServer (HTTP 8 conns, RVRP sync 8 conns, RVRP mux 8 conns, RVRP 1 mux conn).
+    let cluster_c8 = BenchIngestCluster::start_with_rpc("edge-cmp-c8", 4, Duration::ZERO);
+    bench_edge_http_on_cluster(
+        &cluster_c8,
+        "HTTP/1.1 JSON  c=8 (8 conns)",
+        20,
+        8,
+        EDGE_CMP_WARMUP,
+        EDGE_CMP_CREATES,
+    );
+    bench_edge_rvrp_sync_on_cluster(
+        &cluster_c8,
+        "RVRP sync      c=8 (8 conns)",
+        22,
+        8,
+        EDGE_CMP_WARMUP,
+        EDGE_CMP_CREATES,
+    );
+    bench_edge_rvrp_on_cluster(
+        &cluster_c8,
+        "RVRP mux       c=8 (8 conns)",
+        24,
+        8,
+        false,
+        EDGE_CMP_WARMUP,
+        EDGE_CMP_CREATES,
+    );
+    bench_edge_rvrp_on_cluster(
+        &cluster_c8,
+        "RVRP mux       c=8 (1 mux conn)",
+        26,
+        8,
+        true,
+        EDGE_CMP_WARMUP,
+        EDGE_CMP_CREATES,
+    );
+    drop(cluster_c8);
+}
+
 fn main() {
     println!("=== rvisor-infra-api release performance benchmark ===");
     println!(
-        "Topology: loopback TCP HTTP/1.1 keep-alive ApiServer + remote LogServer shards (ephemeral 127.0.0.1:0)"
+        "Topology: loopback TCP HTTP/1.1 keep-alive + RVRP binary ApiServer + remote LogServer shards (ephemeral 127.0.0.1:0)"
     );
 
     run_arm1_ingest();
     run_arm2_ingress_directory();
     run_arm3_alias_directory();
     run_arm4_internal_signer();
+    run_arm5_http_vs_rvrp();
 }
