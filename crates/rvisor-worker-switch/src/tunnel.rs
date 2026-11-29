@@ -13,6 +13,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use rvisor_protocol::{JobId, PlacementEpoch, WorkerId};
+use socket2::SockRef;
 
 use crate::crypto::{
     AEAD_KEY_LEN, AEAD_NONCE_LEN, AEAD_TAG_LEN, SHA256_LEN, aead_open_in_place, aead_seal_in_place,
@@ -40,6 +41,13 @@ pub const AEAD_ENVELOPE_OVERHEAD: usize = AEAD_ENVELOPE_PREFIX_LEN + AEAD_TAG_LE
 
 /// Wire size of the intra-region HMAC-SHA256 authentication trailer.
 pub const HMAC_TRAILER_LEN: usize = SHA256_LEN;
+
+/// Default `SO_RCVBUF` / `SO_SNDBUF` size requested on UDP tunnel sockets (`4 MiB`).
+///
+/// Linux's default `net.core.rmem_default` (`~212 KiB`) overflows under multi-megabyte
+/// autotuned TCP bursts (`TcpConfig::default()` scales up to `4 MiB`), causing silent
+/// kernel UDP datagram drops (`Udp: RcvbufErrors`) and TCP retransmission storms.
+pub const DEFAULT_UDP_SOCKET_BUF_BYTES: usize = 4 * 1024 * 1024;
 
 /// Discriminant for canonical UDP tunnel frames (`TunnelHeader` byte 5).
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
@@ -786,19 +794,97 @@ pub trait TunnelTransport: Send + Sync {
     fn try_recv_from(&self, buf: &mut [u8]) -> Result<Option<(usize, SocketAddr)>, TunnelError>;
 }
 
+/// Best-effort configuration of `SO_RCVBUF` and `SO_SNDBUF` on a standard [`UdpSocket`].
+///
+/// Requests `recv_bytes` and `send_bytes` (when non-zero) via [`socket2::SockRef`].
+/// Never fails socket creation if the kernel clamps or rejects large buffer sizes
+/// (for example inside restricted containers). On platforms that return `ENOBUFS`
+/// instead of clamping, steps down by halves down to `256 KiB` so the socket still
+/// claims the largest buffer the kernel permits.
+///
+/// Returns the kernel-reported `(effective_recv_bytes, effective_send_bytes)`
+/// (or `0` if querying an option fails).
+pub fn configure_udp_socket_buffers(
+    sock: &UdpSocket,
+    recv_bytes: usize,
+    send_bytes: usize,
+) -> (usize, usize) {
+    let sock_ref = SockRef::from(sock);
+    apply_udp_buf_best_effort(recv_bytes, |sz| sock_ref.set_recv_buffer_size(sz));
+    apply_udp_buf_best_effort(send_bytes, |sz| sock_ref.set_send_buffer_size(sz));
+    let effective_recv = sock_ref.recv_buffer_size().unwrap_or(0);
+    let effective_send = sock_ref.send_buffer_size().unwrap_or(0);
+    (effective_recv, effective_send)
+}
+
+fn apply_udp_buf_best_effort(target: usize, mut apply: impl FnMut(usize) -> io::Result<()>) {
+    let mut size = target.min(i32::MAX as usize);
+    while size > 0 {
+        if apply(size).is_ok() {
+            return;
+        }
+        let next = size / 2;
+        if next < 256 * 1024 {
+            break;
+        }
+        size = next;
+    }
+}
+
 /// Real non-blocking UDP socket implementation of [`TunnelTransport`].
 pub struct UdpTunnelTransport {
     socket: UdpSocket,
     local_addr: SocketAddr,
+    effective_recv_buf: usize,
+    effective_send_buf: usize,
 }
 
 impl UdpTunnelTransport {
-    /// Bind a new non-blocking UDP socket (use `127.0.0.1:0` in tests for automatic port allocation).
+    /// Bind a new non-blocking UDP socket configured with [`DEFAULT_UDP_SOCKET_BUF_BYTES`]
+    /// (`4 MiB`) receive and send socket buffers (use `127.0.0.1:0` in tests for automatic
+    /// port allocation).
     pub fn bind(addr: SocketAddr) -> Result<Self, TunnelError> {
+        Self::bind_with_buffer_sizes(
+            addr,
+            DEFAULT_UDP_SOCKET_BUF_BYTES,
+            DEFAULT_UDP_SOCKET_BUF_BYTES,
+        )
+    }
+
+    /// Bind a new non-blocking UDP socket requesting explicit `(recv_bytes, send_bytes)`
+    /// `SO_RCVBUF` / `SO_SNDBUF` sizes (best-effort; `0` preserves the OS default).
+    pub fn bind_with_buffer_sizes(
+        addr: SocketAddr,
+        recv_bytes: usize,
+        send_bytes: usize,
+    ) -> Result<Self, TunnelError> {
         let socket = UdpSocket::bind(addr)?;
         socket.set_nonblocking(true)?;
+        let (effective_recv_buf, effective_send_buf) =
+            configure_udp_socket_buffers(&socket, recv_bytes, send_bytes);
         let local_addr = socket.local_addr()?;
-        Ok(Self { socket, local_addr })
+        Ok(Self {
+            socket,
+            local_addr,
+            effective_recv_buf,
+            effective_send_buf,
+        })
+    }
+
+    /// Reconfigure `SO_RCVBUF` and `SO_SNDBUF` (best-effort) on this transport and return `self`.
+    pub fn with_socket_buffer_sizes(mut self, recv_bytes: usize, send_bytes: usize) -> Self {
+        let (effective_recv_buf, effective_send_buf) =
+            configure_udp_socket_buffers(&self.socket, recv_bytes, send_bytes);
+        self.effective_recv_buf = effective_recv_buf;
+        self.effective_send_buf = effective_send_buf;
+        self
+    }
+
+    /// Return the kernel-reported `(effective_recv_bytes, effective_send_bytes)` socket
+    /// buffer sizes (`SO_RCVBUF`, `SO_SNDBUF`).
+    #[inline]
+    pub fn effective_socket_buffer_sizes(&self) -> (usize, usize) {
+        (self.effective_recv_buf, self.effective_send_buf)
     }
 }
 
@@ -934,5 +1020,82 @@ mod tests {
         let dec_unk = TunnelHeader::decode(&unk).unwrap();
         assert_eq!(dec_unk.msg_type, TunnelMessageType::UnknownSandbox);
         assert_eq!(dec_unk.payload_len, 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn read_linux_sysctl_usize(path: &str) -> Option<usize> {
+        std::fs::read_to_string(path).ok()?.trim().parse().ok()
+    }
+
+    #[test]
+    fn udp_tunnel_transport_scales_socket_buffers_to_4mib_default() {
+        let transport = UdpTunnelTransport::bind("127.0.0.1:0".parse().unwrap())
+            .expect("bind UdpTunnelTransport");
+        let (eff_recv, eff_send) = transport.effective_socket_buffer_sizes();
+        assert!(eff_recv > 0, "expected non-zero effective SO_RCVBUF");
+        assert!(eff_send > 0, "expected non-zero effective SO_SNDBUF");
+
+        #[cfg(target_os = "linux")]
+        {
+            const DEFAULT_212K: usize = 212 * 1024;
+            if let Some(rmem_max) = read_linux_sysctl_usize("/proc/sys/net/core/rmem_max") {
+                let expected_min = DEFAULT_UDP_SOCKET_BUF_BYTES.min(rmem_max);
+                assert!(
+                    eff_recv >= expected_min,
+                    "expected effective SO_RCVBUF ({eff_recv}) >= min(4 MiB, rmem_max={rmem_max}) = {expected_min}"
+                );
+                if rmem_max > DEFAULT_212K {
+                    assert!(
+                        eff_recv > DEFAULT_212K,
+                        "expected effective SO_RCVBUF ({eff_recv}) to exceed default 212 KiB"
+                    );
+                }
+            }
+            if let Some(wmem_max) = read_linux_sysctl_usize("/proc/sys/net/core/wmem_max") {
+                let expected_min = DEFAULT_UDP_SOCKET_BUF_BYTES.min(wmem_max);
+                assert!(
+                    eff_send >= expected_min,
+                    "expected effective SO_SNDBUF ({eff_send}) >= min(4 MiB, wmem_max={wmem_max}) = {expected_min}"
+                );
+                if wmem_max > DEFAULT_212K {
+                    assert!(
+                        eff_send > DEFAULT_212K,
+                        "expected effective SO_SNDBUF ({eff_send}) to exceed default 212 KiB"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn udp_tunnel_transport_custom_and_clamped_buffer_sizes_never_fail() {
+        let transport =
+            UdpTunnelTransport::bind_with_buffer_sizes("127.0.0.1:0".parse().unwrap(), 0, 0)
+                .expect("bind with OS default buffers")
+                .with_socket_buffer_sizes(1024 * 1024, 512 * 1024);
+        let (eff_recv, eff_send) = transport.effective_socket_buffer_sizes();
+        assert!(eff_recv > 0);
+        assert!(eff_send > 0);
+
+        #[cfg(target_os = "linux")]
+        {
+            if let Some(rmem_max) = read_linux_sysctl_usize("/proc/sys/net/core/rmem_max") {
+                assert!(eff_recv >= (1024 * 1024).min(rmem_max));
+            }
+            if let Some(wmem_max) = read_linux_sysctl_usize("/proc/sys/net/core/wmem_max") {
+                assert!(eff_send >= (512 * 1024).min(wmem_max));
+            }
+        }
+
+        // Requesting an oversized buffer must be best-effort and never fail bind.
+        let huge = UdpTunnelTransport::bind_with_buffer_sizes(
+            "127.0.0.1:0".parse().unwrap(),
+            512 * 1024 * 1024,
+            512 * 1024 * 1024,
+        )
+        .expect("oversized SO_RCVBUF/SO_SNDBUF request must degrade gracefully");
+        let (huge_recv, huge_send) = huge.effective_socket_buffer_sizes();
+        assert!(huge_recv > 0);
+        assert!(huge_send > 0);
     }
 }

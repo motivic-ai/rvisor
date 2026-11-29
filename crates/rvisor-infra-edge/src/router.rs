@@ -25,6 +25,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use rvisor_protocol::{JobId, PlacementEpoch, WorkerId};
+use socket2::SockRef;
 
 use crate::control_stream::{DEFAULT_CONTROL_PREFIX_48, extract_sandbox_from_control_ipv6};
 use crate::crypto::ReplayWindow;
@@ -84,6 +85,50 @@ pub struct RemoteRegionPeer {
     pub rx_key: [u8; 32],
 }
 
+/// Default `SO_RCVBUF` / `SO_SNDBUF` size requested on [`EdgeUdpNode`] UDP sockets (`4 MiB`).
+///
+/// Linux's default `net.core.rmem_default` (`~212 KiB`) overflows under multi-megabyte
+/// autotuned TCP bursts (`TcpConfig::default()` scales up to `4 MiB`), causing silent
+/// kernel UDP datagram drops (`Udp: RcvbufErrors`) and TCP retransmission storms.
+pub const DEFAULT_UDP_SOCKET_BUF_BYTES: usize = 4 * 1024 * 1024;
+
+/// Best-effort configuration of `SO_RCVBUF` and `SO_SNDBUF` on a standard [`UdpSocket`].
+///
+/// Requests `recv_bytes` and `send_bytes` (when non-zero) via [`socket2::SockRef`].
+/// Never fails socket creation if the kernel clamps or rejects large buffer sizes
+/// (for example inside restricted containers). On platforms that return `ENOBUFS`
+/// instead of clamping, steps down by halves down to `256 KiB` so the socket still
+/// claims the largest buffer the kernel permits.
+///
+/// Returns the kernel-reported `(effective_recv_bytes, effective_send_bytes)`
+/// (or `0` if querying an option fails).
+pub fn configure_udp_socket_buffers(
+    sock: &UdpSocket,
+    recv_bytes: usize,
+    send_bytes: usize,
+) -> (usize, usize) {
+    let sock_ref = SockRef::from(sock);
+    apply_udp_buf_best_effort(recv_bytes, |sz| sock_ref.set_recv_buffer_size(sz));
+    apply_udp_buf_best_effort(send_bytes, |sz| sock_ref.set_send_buffer_size(sz));
+    let effective_recv = sock_ref.recv_buffer_size().unwrap_or(0);
+    let effective_send = sock_ref.send_buffer_size().unwrap_or(0);
+    (effective_recv, effective_send)
+}
+
+fn apply_udp_buf_best_effort(target: usize, mut apply: impl FnMut(usize) -> io::Result<()>) {
+    let mut size = target.min(i32::MAX as usize);
+    while size > 0 {
+        if apply(size).is_ok() {
+            return;
+        }
+        let next = size / 2;
+        if next < 256 * 1024 {
+            break;
+        }
+        size = next;
+    }
+}
+
 /// Configuration knobs for [`EdgeRouter`].
 #[derive(Clone, Debug)]
 pub struct EdgeRouterConfig {
@@ -112,6 +157,12 @@ pub struct EdgeRouterConfig {
     /// Optional 32-byte HMAC-SHA256 key (`JoinResponse.tunnel_key`) for intra-region
     /// edge <-> worker switch authentication.
     pub intra_region_key: Option<[u8; 32]>,
+    /// Requested `SO_RCVBUF` size in bytes for [`EdgeUdpNode`] UDP sockets
+    /// (default [`DEFAULT_UDP_SOCKET_BUF_BYTES`], `4 MiB`; `0` preserves the OS default).
+    pub udp_recv_buf_bytes: usize,
+    /// Requested `SO_SNDBUF` size in bytes for [`EdgeUdpNode`] UDP sockets
+    /// (default [`DEFAULT_UDP_SOCKET_BUF_BYTES`], `4 MiB`; `0` preserves the OS default).
+    pub udp_send_buf_bytes: usize,
 }
 
 impl Default for EdgeRouterConfig {
@@ -129,6 +180,8 @@ impl Default for EdgeRouterConfig {
             hold_ttl: Duration::from_millis(50),
             control_prefix_48: DEFAULT_CONTROL_PREFIX_48,
             intra_region_key: None,
+            udp_recv_buf_bytes: DEFAULT_UDP_SOCKET_BUF_BYTES,
+            udp_send_buf_bytes: DEFAULT_UDP_SOCKET_BUF_BYTES,
         }
     }
 }
@@ -380,6 +433,14 @@ impl EdgeRouter {
     /// Return the local region ID.
     pub fn local_region_id(&self) -> u16 {
         self.config.local_region_id
+    }
+
+    /// Return the configured `(udp_recv_buf_bytes, udp_send_buf_bytes)` for [`EdgeUdpNode`] sockets.
+    pub fn udp_socket_buffer_sizes(&self) -> (usize, usize) {
+        (
+            self.config.udp_recv_buf_bytes,
+            self.config.udp_send_buf_bytes,
+        )
     }
 
     /// Return the number of currently held packets waiting for cold lookups.
@@ -1390,13 +1451,16 @@ pub struct EdgeUdpNode {
     internet_sock: Arc<UdpSocket>,
     tunnel_sock: Arc<UdpSocket>,
     inter_region_sock: Arc<UdpSocket>,
+    effective_socket_bufs: [(usize, usize); 3],
     stop: Arc<AtomicBool>,
     hold_signal: Arc<(Mutex<bool>, Condvar)>,
     handles: Vec<JoinHandle<()>>,
 }
 
 impl EdgeUdpNode {
-    /// Bind UDP sockets (pass `127.0.0.1:0` in tests) and spawn the blocking edge reactor threads.
+    /// Bind UDP sockets (pass `127.0.0.1:0` in tests), configure `SO_RCVBUF`/`SO_SNDBUF`
+    /// on all three sockets (`internet`, `tunnel`, `inter_region`) from `router`'s
+    /// [`EdgeRouterConfig`], and spawn the blocking edge reactor threads.
     pub fn spawn(
         router: EdgeRouter,
         internet_bind: SocketAddr,
@@ -1404,9 +1468,15 @@ impl EdgeUdpNode {
         inter_region_bind: SocketAddr,
         internet_egress_peer: Option<SocketAddr>,
     ) -> io::Result<Self> {
+        let (req_recv_buf, req_send_buf) = router.udp_socket_buffer_sizes();
+
         let internet_sock = UdpSocket::bind(internet_bind)?;
         let tunnel_sock = UdpSocket::bind(tunnel_bind)?;
         let inter_region_sock = UdpSocket::bind(inter_region_bind)?;
+
+        let inet_buf = configure_udp_socket_buffers(&internet_sock, req_recv_buf, req_send_buf);
+        let tun_buf = configure_udp_socket_buffers(&tunnel_sock, req_recv_buf, req_send_buf);
+        let ir_buf = configure_udp_socket_buffers(&inter_region_sock, req_recv_buf, req_send_buf);
 
         // Blocking recv_from with a bounded fallback read timeout; shutdown() sends a
         // 0-byte self-wakeup datagram to each bound address for immediate teardown.
@@ -1435,6 +1505,7 @@ impl EdgeUdpNode {
             internet_sock,
             tunnel_sock,
             inter_region_sock,
+            effective_socket_bufs: [inet_buf, tun_buf, ir_buf],
             stop,
             hold_signal,
             handles: Vec::with_capacity(4),
@@ -1657,6 +1728,32 @@ impl EdgeUdpNode {
 
     pub fn inter_region_addr(&self) -> SocketAddr {
         self.inter_region_addr
+    }
+
+    /// Return the minimum kernel-reported `(effective_recv_bytes, effective_send_bytes)`
+    /// across all three bound UDP sockets (`internet`, `tunnel`, `inter_region`).
+    #[inline]
+    pub fn effective_socket_buffer_sizes(&self) -> (usize, usize) {
+        let min_recv = self
+            .effective_socket_bufs
+            .iter()
+            .map(|&(r, _)| r)
+            .min()
+            .unwrap_or(0);
+        let min_send = self
+            .effective_socket_bufs
+            .iter()
+            .map(|&(_, s)| s)
+            .min()
+            .unwrap_or(0);
+        (min_recv, min_send)
+    }
+
+    /// Return the kernel-reported `(effective_recv_bytes, effective_send_bytes)` for each
+    /// of the three bound UDP sockets in order: `[internet, tunnel, inter_region]`.
+    #[inline]
+    pub fn effective_socket_buffer_sizes_by_socket(&self) -> [(usize, usize); 3] {
+        self.effective_socket_bufs
     }
 
     /// Return the currently cached [`SandboxLocation`] for `job_id`, if valid and unexpired.
@@ -1943,5 +2040,98 @@ mod tests {
             "EdgeUdpNode::shutdown took too long: {:?}",
             t0.elapsed()
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    fn read_linux_sysctl_usize(path: &str) -> Option<usize> {
+        std::fs::read_to_string(path).ok()?.trim().parse().ok()
+    }
+
+    #[test]
+    fn edge_udp_node_scales_all_three_socket_buffers_to_4mib_default() {
+        let dir = Arc::new(InMemoryDirectory::new(1024, 64));
+        let router = EdgeRouter::new(EdgeRouterConfig::default(), dir.clone(), dir.clone(), dir);
+        let mut node = EdgeUdpNode::spawn(
+            router,
+            "127.0.0.1:0".parse().unwrap(),
+            "127.0.0.1:0".parse().unwrap(),
+            "127.0.0.1:0".parse().unwrap(),
+            None,
+        )
+        .expect("spawn EdgeUdpNode");
+
+        let (eff_recv, eff_send) = node.effective_socket_buffer_sizes();
+        assert!(eff_recv > 0, "expected non-zero effective SO_RCVBUF");
+        assert!(eff_send > 0, "expected non-zero effective SO_SNDBUF");
+
+        let per_sock = node.effective_socket_buffer_sizes_by_socket();
+        for (idx, &(r, s)) in per_sock.iter().enumerate() {
+            assert!(r >= eff_recv, "socket {idx} recv {r} < min {eff_recv}");
+            assert!(s >= eff_send, "socket {idx} send {s} < min {eff_send}");
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            const DEFAULT_212K: usize = 212 * 1024;
+            if let Some(rmem_max) = read_linux_sysctl_usize("/proc/sys/net/core/rmem_max") {
+                let expected_min = DEFAULT_UDP_SOCKET_BUF_BYTES.min(rmem_max);
+                for (idx, &(r, _)) in per_sock.iter().enumerate() {
+                    assert!(
+                        r >= expected_min,
+                        "socket {idx} effective SO_RCVBUF ({r}) < min(4 MiB, rmem_max={rmem_max}) = {expected_min}"
+                    );
+                    if rmem_max > DEFAULT_212K {
+                        assert!(
+                            r > DEFAULT_212K,
+                            "socket {idx} effective SO_RCVBUF ({r}) did not exceed 212 KiB default"
+                        );
+                    }
+                }
+            }
+            if let Some(wmem_max) = read_linux_sysctl_usize("/proc/sys/net/core/wmem_max") {
+                let expected_min = DEFAULT_UDP_SOCKET_BUF_BYTES.min(wmem_max);
+                for (idx, &(_, s)) in per_sock.iter().enumerate() {
+                    assert!(
+                        s >= expected_min,
+                        "socket {idx} effective SO_SNDBUF ({s}) < min(4 MiB, wmem_max={wmem_max}) = {expected_min}"
+                    );
+                    if wmem_max > DEFAULT_212K {
+                        assert!(
+                            s > DEFAULT_212K,
+                            "socket {idx} effective SO_SNDBUF ({s}) did not exceed 212 KiB default"
+                        );
+                    }
+                }
+            }
+        }
+
+        node.shutdown();
+    }
+
+    #[test]
+    fn edge_udp_node_custom_and_oversized_socket_buffers_never_fail() {
+        let dir = Arc::new(InMemoryDirectory::new(1024, 64));
+        let router = EdgeRouter::new(
+            EdgeRouterConfig {
+                udp_recv_buf_bytes: 512 * 1024 * 1024,
+                udp_send_buf_bytes: 512 * 1024 * 1024,
+                ..EdgeRouterConfig::default()
+            },
+            dir.clone(),
+            dir.clone(),
+            dir,
+        );
+        let mut node = EdgeUdpNode::spawn(
+            router,
+            "127.0.0.1:0".parse().unwrap(),
+            "127.0.0.1:0".parse().unwrap(),
+            "127.0.0.1:0".parse().unwrap(),
+            None,
+        )
+        .expect("oversized SO_RCVBUF/SO_SNDBUF request must degrade gracefully");
+        let (eff_recv, eff_send) = node.effective_socket_buffer_sizes();
+        assert!(eff_recv > 0);
+        assert!(eff_send > 0);
+        node.shutdown();
     }
 }
