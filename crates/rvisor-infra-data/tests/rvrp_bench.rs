@@ -15,6 +15,7 @@ use std::env;
 use std::fs;
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::net::{SocketAddr, TcpStream};
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Barrier, mpsc};
@@ -325,17 +326,27 @@ where
                 let mut c = server.connect();
                 let (start, end, body) = (&start, &end, &body);
                 s.spawn(move || {
-                    for i in 0..warmup {
-                        body(c.as_mut(), i);
-                    }
+                    // Always reach both barriers so one failed client cannot hang the run.
+                    let warm = catch_unwind(AssertUnwindSafe(|| {
+                        for i in 0..warmup {
+                            body(c.as_mut(), i);
+                        }
+                    }));
                     let mut lats = Vec::with_capacity(samples);
                     start.wait();
-                    for i in 0..samples {
-                        let t = Instant::now();
-                        body(c.as_mut(), i);
-                        lats.push(t.elapsed().as_nanos() as u64);
-                    }
+                    let run = warm.and_then(|()| {
+                        catch_unwind(AssertUnwindSafe(|| {
+                            for i in 0..samples {
+                                let t = Instant::now();
+                                body(c.as_mut(), i);
+                                lats.push(t.elapsed().as_nanos() as u64);
+                            }
+                        }))
+                    });
                     end.wait();
+                    if let Err(e) = run {
+                        resume_unwind(e);
+                    }
                     lats
                 })
             })
