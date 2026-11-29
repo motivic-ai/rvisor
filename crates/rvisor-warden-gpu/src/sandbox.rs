@@ -375,6 +375,7 @@ mod install {
                         probe(what, proxy.open_gpu(gpu.virtual_index, O_RDWR))?;
                     }
                     install_nvidia_devices(vfs, thread, dev, Arc::new(proxy))
+                        .map(|_| ())
                         .map_err(|e| format!("cannot create NVIDIA device files: {e:?}"))
                 }
                 SandboxDevices::Dxg { adapters } => {
