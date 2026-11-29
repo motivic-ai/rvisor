@@ -20,7 +20,24 @@ pub const DEFAULT_QUEUE_VISIBILITY_TTL_MS: u64 = 30_000;
 struct QueueEntry {
     seq: u64,
     attempts: u32,
+    put_stamp: u32,
     payload: StoredValue,
+}
+
+/// The low 32 bits of `Clock::now_ms` when a put reached this node: they fit in padding
+/// `QueueEntry` already had and measure a wait of up to 2^31 ms.
+fn put_stamp(now_ms: u64) -> u32 {
+    now_ms as u32
+}
+
+/// Never more than the true wait: 0 if the clock stepped back or the wait passed 2^31 ms.
+fn waited_ms(now_ms: u64, put_stamp: u32) -> u64 {
+    let waited = (now_ms as u32).wrapping_sub(put_stamp);
+    if waited > i32::MAX as u32 {
+        0
+    } else {
+        u64::from(waited)
+    }
 }
 
 struct InFlightEntry {
@@ -79,6 +96,19 @@ impl QueueInner {
 
     fn next_expiry_ms(&self) -> Option<u64> {
         self.expirations.first_key_value().map(|(&(exp, _), _)| exp)
+    }
+
+    /// Redelivered entries sit at the head in the order they came back, so the longest wait is
+    /// among them and the first never-delivered entry; everything behind that was put later.
+    fn oldest_queued_age_ms(&self, now_ms: u64) -> Option<u64> {
+        let mut oldest = None;
+        for entry in &self.ready {
+            oldest = oldest.max(Some(waited_ms(now_ms, entry.put_stamp)));
+            if entry.attempts == 0 {
+                break;
+            }
+        }
+        oldest
     }
 }
 
@@ -173,7 +203,12 @@ impl QueueObject {
 
     /// Commit a batch of items at an explicit `first_seq` (used after durable WAL commit and
     /// during deterministic WAL replay so sequence numbers stay identical across restarts).
-    pub fn commit_put_batch(&self, first_seq: u64, items: Vec<StoredValue>) -> QueuePutResp {
+    pub fn commit_put_batch(
+        &self,
+        first_seq: u64,
+        items: Vec<StoredValue>,
+        now_ms: u64,
+    ) -> QueuePutResp {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if items.is_empty() {
             return QueuePutResp {
@@ -192,6 +227,7 @@ impl QueueObject {
             g.ready.push_back(QueueEntry {
                 seq,
                 attempts: 0,
+                put_stamp: put_stamp(now_ms),
                 payload,
             });
         }
@@ -208,7 +244,7 @@ impl QueueObject {
     }
 
     /// Enqueue a batch of payloads under one mutex acquisition (non-durable hot path).
-    pub fn put_batch(&self, items: Vec<StoredValue>) -> QueuePutResp {
+    pub fn put_batch(&self, items: Vec<StoredValue>, now_ms: u64) -> QueuePutResp {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if items.is_empty() {
             return QueuePutResp {
@@ -225,6 +261,7 @@ impl QueueObject {
             g.ready.push_back(QueueEntry {
                 seq,
                 attempts: 0,
+                put_stamp: put_stamp(now_ms),
                 payload,
             });
         }
@@ -771,6 +808,7 @@ impl QueueObject {
             total_acked: g.total_acked,
             total_redelivered: g.total_redelivered,
             single_reader: g.single_reader,
+            oldest_queued_age: g.oldest_queued_age_ms(now_ms).map(Duration::from_millis),
         }
     }
 
@@ -808,6 +846,7 @@ impl QueueObject {
         &self,
         spiller: &BlobSpiller,
         r: &mut BinReader<'_>,
+        now_ms: u64,
     ) -> Result<(), DataError> {
         let next_seq = r.read_u64()?;
         let total_enqueued = r.read_u64()?;
@@ -822,6 +861,7 @@ impl QueueObject {
             ready.push_back(QueueEntry {
                 seq,
                 attempts,
+                put_stamp: put_stamp(now_ms),
                 payload,
             });
         }
@@ -839,5 +879,219 @@ impl QueueObject {
             self.cv.notify_all();
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use rvisor_blob::MemoryStore;
+
+    use super::*;
+    use crate::util::ManualClock;
+
+    struct Fixture {
+        queue: QueueObject,
+        clock: ManualClock,
+        spiller: BlobSpiller,
+    }
+
+    impl Fixture {
+        fn new(single_reader: bool, start_ms: u64) -> Self {
+            Self {
+                queue: QueueObject::new(single_reader, 500, 0),
+                clock: ManualClock::new(start_ms),
+                spiller: BlobSpiller::new(Arc::new(MemoryStore::new()), 1 << 20),
+            }
+        }
+
+        fn put(&self, payload: &[u8]) {
+            self.queue.put_batch(
+                vec![StoredValue::Inline(payload.to_vec())],
+                self.clock.now_ms(),
+            );
+        }
+
+        fn get(&self, max_items: u32) -> Vec<u64> {
+            let mut out = BinWriter::new();
+            self.queue
+                .get_into_writer(
+                    "c",
+                    max_items,
+                    0,
+                    0,
+                    false,
+                    &self.clock,
+                    &self.spiller,
+                    &AtomicBool::new(false),
+                    None,
+                    &mut out,
+                )
+                .unwrap()
+        }
+
+        fn age_ms(&self) -> Option<u64> {
+            self.queue
+                .stats(self.clock.now_ms())
+                .oldest_queued_age
+                .map(|age| age.as_millis() as u64)
+        }
+    }
+
+    #[test]
+    fn put_stamp_fits_in_the_padding_queue_entry_already_had() {
+        assert_eq!(
+            size_of::<QueueEntry>(),
+            size_of::<u64>() + size_of::<u64>() + size_of::<StoredValue>()
+        );
+    }
+
+    #[test]
+    fn age_is_absent_unless_a_message_is_queued() {
+        let f = Fixture::new(false, 10_000);
+        assert_eq!(f.age_ms(), None);
+
+        f.put(b"a");
+        assert_eq!(f.age_ms(), Some(0));
+        f.clock.advance_ms(250);
+        assert_eq!(f.age_ms(), Some(250));
+
+        let dids = f.get(1);
+        let st = f.queue.stats(f.clock.now_ms());
+        assert_eq!((st.queued, st.in_flight), (0, 1));
+        assert_eq!(st.oldest_queued_age, None);
+
+        f.queue.ack(&dids);
+        assert_eq!(f.age_ms(), None);
+    }
+
+    #[test]
+    fn age_follows_the_head_as_never_delivered_messages_leave() {
+        let f = Fixture::new(true, 10_000);
+        f.put(b"a");
+        f.clock.advance_ms(400);
+        f.put(b"b");
+        f.clock.advance_ms(600);
+        assert_eq!(f.age_ms(), Some(1_000));
+
+        assert!(
+            f.get(1).is_empty(),
+            "single-reader fast path leaves nothing in flight"
+        );
+        assert_eq!(f.age_ms(), Some(600));
+
+        f.get(1);
+        assert_eq!(f.age_ms(), None);
+    }
+
+    #[test]
+    fn redelivered_message_has_waited_since_it_was_first_put() {
+        let f = Fixture::new(false, 10_000);
+        f.put(b"a");
+        f.clock.advance_ms(400);
+        f.put(b"b");
+        f.clock.advance_ms(100);
+
+        let a = f.get(1);
+        f.clock.advance_ms(100);
+        assert_eq!(
+            f.age_ms(),
+            Some(200),
+            "a is in flight, b is the oldest queued"
+        );
+
+        assert_eq!(f.queue.nack(&a), 1);
+        assert_eq!(f.age_ms(), Some(600), "a is back with its first put time");
+
+        f.get(1);
+        f.clock.advance_ms(499);
+        assert_eq!(f.age_ms(), Some(699), "a is in flight again");
+        f.clock.advance_ms(1);
+        assert_eq!(
+            f.age_ms(),
+            Some(1_100),
+            "a's visibility timeout returned it"
+        );
+    }
+
+    #[test]
+    fn oldest_is_found_among_redelivered_messages_that_came_back_out_of_put_order() {
+        let f = Fixture::new(false, 10_000);
+        f.put(b"a");
+        f.clock.advance_ms(100);
+        f.put(b"b");
+        f.clock.advance_ms(100);
+        let a = f.get(1);
+        let b = f.get(1);
+        f.queue.nack(&a);
+        f.queue.nack(&b);
+        f.put(b"c");
+        f.clock.advance_ms(800);
+
+        // ready = [b, a, c]: the head is b, the oldest is a.
+        assert_eq!(f.age_ms(), Some(1_000));
+        f.get(1);
+        assert_eq!(f.age_ms(), Some(1_000));
+        f.get(1);
+        assert_eq!(f.age_ms(), Some(800));
+    }
+
+    #[test]
+    fn age_never_exceeds_the_true_wait_when_the_clock_misbehaves() {
+        let f = Fixture::new(false, u64::from(u32::MAX) - 99);
+        f.put(b"a");
+        f.clock.advance_ms(500);
+        assert_eq!(
+            f.age_ms(),
+            Some(500),
+            "stamp and now on either side of 2^32 ms"
+        );
+
+        f.clock.set_ms(u64::from(u32::MAX) - 5_000);
+        assert_eq!(f.age_ms(), Some(0), "clock stepped back");
+
+        let put_ms = u64::from(u32::MAX) - 99;
+        f.clock.set_ms(put_ms + (1 << 31) - 1);
+        assert_eq!(f.age_ms(), Some((1 << 31) - 1));
+        f.clock.set_ms(put_ms + (1 << 31));
+        assert_eq!(f.age_ms(), Some(0), "past the 2^31 ms horizon");
+    }
+
+    #[test]
+    fn replayed_and_restored_messages_are_measured_from_replay_and_restore() {
+        let f = Fixture::new(false, 10_000);
+        f.put(b"a");
+        f.clock.advance_ms(100);
+        f.put(b"b");
+        f.get(1);
+        f.clock.advance_ms(5_000);
+        let mut snap = BinWriter::new();
+        f.queue.encode_snapshot(&f.spiller, &mut snap).unwrap();
+
+        let restored = Fixture::new(false, 90_000);
+        restored
+            .queue
+            .restore_snapshot(
+                &restored.spiller,
+                &mut BinReader::new(snap.as_slice()),
+                restored.clock.now_ms(),
+            )
+            .unwrap();
+        let st = restored.queue.stats(restored.clock.now_ms());
+        assert_eq!((st.queued, st.in_flight), (2, 0));
+        assert_eq!(restored.age_ms(), Some(0));
+        restored.clock.advance_ms(300);
+        assert_eq!(restored.age_ms(), Some(300));
+
+        let replayed = Fixture::new(false, 70_000);
+        replayed.queue.commit_put_batch(
+            0,
+            vec![StoredValue::Inline(b"a".to_vec())],
+            replayed.clock.now_ms(),
+        );
+        assert_eq!(replayed.age_ms(), Some(0));
+        replayed.clock.advance_ms(40);
+        assert_eq!(replayed.age_ms(), Some(40));
     }
 }
