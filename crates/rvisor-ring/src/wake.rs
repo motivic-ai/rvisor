@@ -435,9 +435,10 @@ fn poll_wake(
         if ((pfds[0].revents | pfds[1].revents) & libc::POLLNVAL) != 0 {
             return Err(RingError::Io(io::Error::from_raw_os_error(libc::EBADF)));
         }
-        if pfds[0].revents != 0 {
-            return Ok(true);
+        // Hangup first: a non-Linux pipe wake fd whose last writer died reports POLLHUP forever.
+        if pfds[1].revents != 0 {
+            return Err(RingError::Closed);
         }
-        return Err(RingError::Closed);
+        return Ok(true);
     }
 }

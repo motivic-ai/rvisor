@@ -264,6 +264,9 @@ pub struct CacheStats {
     pub lazy_verify_failures: u64,
     pub evictions: u64,
     pub evicted_bytes: u64,
+    /// Unpinned blobs the last eviction pass skipped because a descriptor still holds them.
+    pub held_blobs: usize,
+    pub held_bytes: u64,
     pub recovered_blobs: usize,
     pub recovered_units: u64,
     pub boot_cache_discarded: bool,
@@ -298,6 +301,7 @@ struct CacheState {
     pins: HashMap<BlobId, HashSet<JobId>>,
     job_pins: HashMap<JobId, HashSet<BlobId>>,
     active_fetches: HashMap<BlobId, usize>,
+    held: HashSet<BlobId>,
     accounted_bytes: u64,
     lru_clock: u64,
     evictions: u64,
@@ -312,6 +316,7 @@ impl CacheState {
             pins: HashMap::new(),
             job_pins: HashMap::new(),
             active_fetches: HashMap::new(),
+            held: HashSet::new(),
             accounted_bytes: 0,
             lru_clock: 0,
             evictions: 0,
@@ -627,6 +632,7 @@ pub struct PagerCache {
     recovered_units: u64,
     boot_cache_discarded: bool,
     shutting_down: AtomicBool,
+    _dir_lock: File,
 }
 
 impl fmt::Debug for PagerCache {
@@ -651,6 +657,8 @@ impl PagerCache {
     /// Open or recover a [`PagerCache`] at `config.cache_dir` backed by `store`.
     pub fn open(config: CacheConfig, store: Arc<dyn PagerBlobStore>) -> Result<Self, PagerError> {
         config.validate()?;
+        fs::create_dir_all(&config.cache_dir)?;
+        let dir_lock = lock_cache_dir(&config.cache_dir)?;
         let boot_cache_discarded =
             check_or_reset_boot_marker(&config.cache_dir, config.boot_id_override.as_deref())?;
 
@@ -712,6 +720,7 @@ impl PagerCache {
             recovered_units,
             boot_cache_discarded,
             shutting_down: AtomicBool::new(false),
+            _dir_lock: dir_lock,
         };
         cache.evict_to_budget();
         Ok(cache)
@@ -906,7 +915,7 @@ impl PagerCache {
     pub fn unpin_blob(&self, job_id: JobId, blob_id: BlobId) {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         guard.unpin_blob(job_id, blob_id);
-        let evicted = self.select_evictions_locked(&mut guard);
+        let evicted = self.select_evictions_locked(&mut guard, true);
         drop(guard);
         drop(evicted);
     }
@@ -916,7 +925,7 @@ impl PagerCache {
     pub fn release_all_pins(&self, job_id: JobId) {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         guard.release_all_pins(job_id);
-        let evicted = self.select_evictions_locked(&mut guard);
+        let evicted = self.select_evictions_locked(&mut guard, true);
         drop(guard);
         drop(evicted);
     }
@@ -925,7 +934,7 @@ impl PagerCache {
     pub fn redeclare_pins(&self, job_id: JobId, blobs: &[BlobId]) {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         guard.redeclare_pins(job_id, blobs);
-        let evicted = self.select_evictions_locked(&mut guard);
+        let evicted = self.select_evictions_locked(&mut guard, true);
         drop(guard);
         drop(evicted);
     }
@@ -934,7 +943,7 @@ impl PagerCache {
     /// blobs remain).
     pub fn evict_to_budget(&self) {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let evicted = self.select_evictions_locked(&mut guard);
+        let evicted = self.select_evictions_locked(&mut guard, true);
         drop(guard);
         drop(evicted);
     }
@@ -976,6 +985,11 @@ impl PagerCache {
     /// Return a snapshot of cache counters and budget usage.
     pub fn stats(&self) -> CacheStats {
         let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let held: Vec<&CachedBlobEntry> = guard
+            .held
+            .iter()
+            .filter_map(|id| guard.entries.get(id))
+            .collect();
         CacheStats {
             cached_blobs: guard.entries.len(),
             pinned_blobs: guard.pins.len(),
@@ -990,6 +1004,8 @@ impl PagerCache {
             lazy_verify_failures: self.lazy_verify_failures.load(Ordering::Relaxed),
             evictions: guard.evictions,
             evicted_bytes: guard.evicted_bytes,
+            held_blobs: held.len(),
+            held_bytes: held.iter().map(|e| e.committed_bytes).sum(),
             recovered_blobs: self.recovered_blobs,
             recovered_units: self.recovered_units,
             boot_cache_discarded: self.boot_cache_discarded,
@@ -1542,7 +1558,7 @@ impl PagerCache {
                 (pl, (enc, delta))
             };
             guard.accounted_bytes = guard.accounted_bytes.saturating_add(encoded_pres.1);
-            let evicted = self.select_evictions_locked(&mut guard);
+            let evicted = self.select_evictions_locked(&mut guard, false);
             (persist_lock, encoded_pres.0, evicted)
         };
 
@@ -1588,24 +1604,34 @@ impl PagerCache {
     /// unlinking those frees nothing and the next resolve would store a second copy. The returned
     /// handles keep the last reference to each evicted inode, so the blocks are freed when the
     /// caller drops them after releasing the lock.
-    fn select_evictions_locked(&self, state: &mut CacheState) -> Vec<Option<File>> {
-        let mut evicted = Vec::new();
-        let mut in_use = HashSet::new();
-        while state.accounted_bytes > self.config.max_cache_bytes {
-            let victim = state
-                .entries
-                .iter()
-                .filter(|(id, _)| {
-                    !state.is_fetching(id) && !state.is_pinned(id) && !in_use.contains(*id)
-                })
-                .min_by_key(|(_, entry)| entry.last_access)
-                .map(|(id, entry)| (*id, lock_unheld(&entry.path)));
+    ///
+    /// Blobs found held are remembered in `state.held` and only probed again when `recheck_held`
+    /// is set (an unpin, release, re-declare or explicit pass), so a pass run on every committed
+    /// unit while holders keep the cache over budget costs no syscalls for them.
+    fn select_evictions_locked(&self, state: &mut CacheState, recheck_held: bool) -> Vec<File> {
+        if recheck_held {
+            state.held.clear();
+        }
+        if state.accounted_bytes <= self.config.max_cache_bytes {
+            return Vec::new();
+        }
+        let mut candidates: Vec<(u64, BlobId)> = state
+            .entries
+            .iter()
+            .filter(|(id, _)| {
+                !state.is_fetching(id) && !state.is_pinned(id) && !state.held.contains(*id)
+            })
+            .map(|(id, entry)| (entry.last_access, *id))
+            .collect();
+        candidates.sort_unstable_by_key(|&(tick, _)| tick);
 
-            let Some((victim_id, lock)) = victim else {
+        let mut evicted = Vec::new();
+        for (_, victim_id) in candidates {
+            if state.accounted_bytes <= self.config.max_cache_bytes {
                 break;
-            };
-            let Ok(lock) = lock else {
-                in_use.insert(victim_id);
+            }
+            let Ok(lock) = lock_unheld(&state.entries[&victim_id].path) else {
+                state.held.insert(victim_id);
                 continue;
             };
 
@@ -1624,7 +1650,7 @@ impl PagerCache {
                 }
             }
             state.metadata.remove(&victim_id);
-            evicted.push(lock);
+            evicted.extend(lock);
         }
         evicted
     }
@@ -1845,39 +1871,53 @@ fn recover_from_disk(
 
 /// Bytes `meta`'s file occupies on disk.
 fn disk_bytes(meta: &fs::Metadata) -> u64 {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        meta.blocks() * 512
-    }
-    #[cfg(not(unix))]
-    {
-        meta.len()
-    }
+    use std::os::unix::fs::MetadataExt;
+    meta.blocks() * 512
 }
 
-/// A blob file some descriptor from [`open_shared`] still holds open or mapped.
+/// A blob file some descriptor from [`open_shared`] still holds open or mapped, or one whose use
+/// could not be ruled out.
 struct InUse;
 
 /// Open `path` and take an exclusive `flock` on it, which succeeds only if no descriptor handed
 /// out by [`open_shared`] (in any process, including sandboxes that outlived a pager restart) is
-/// still open or mapped. A missing file is not in use.
+/// still open or mapped. Only a missing file counts as not in use: any other open or lock error
+/// (EMFILE, ENOLCK, ...) proves nothing, so the blob stays.
 fn lock_unheld(path: &Path) -> Result<Option<File>, InUse> {
-    let Ok(file) = File::open(path) else {
-        return Ok(None);
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(InUse),
     };
-    match file.try_lock() {
-        Err(std::fs::TryLockError::WouldBlock) => Err(InUse),
-        _ => Ok(Some(file)),
-    }
+    file.try_lock().map_err(|_| InUse)?;
+    Ok(Some(file))
 }
 
 /// Open a blob file for a resolver, taking a shared `flock` that lives as long as the descriptor
-/// or any mapping of it, so eviction can tell the blob is still in use.
+/// or any mapping of it, so eviction can tell the blob is still in use. Only the pager's own
+/// short eviction probes take the exclusive lock, so the wait is brief.
 fn open_shared(path: &Path) -> std::io::Result<File> {
     let file = File::open(path)?;
-    let _ = file.try_lock_shared();
+    file.lock_shared()?;
     Ok(file)
+}
+
+/// Take an exclusive `flock` on `<cache_dir>/.lock` for the cache's lifetime, so a second pager
+/// on the same directory fails instead of deleting the first one's in-flight files in recovery.
+fn lock_cache_dir(cache_dir: &Path) -> Result<File, PagerError> {
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(cache_dir.join(".lock"))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => Err(PagerError::InvalidConfig(format!(
+            "cache dir {} is in use by another pager",
+            cache_dir.display()
+        ))),
+        Err(std::fs::TryLockError::Error(e)) => Err(PagerError::Io(e)),
+    }
 }
 
 #[cfg(unix)]

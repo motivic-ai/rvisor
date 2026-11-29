@@ -1374,32 +1374,7 @@ fn dispatch_admin_line(line: &str, shared: &DaemonShared) -> String {
     let parts: Vec<&str> = line.split_whitespace().collect();
     match parts.as_slice() {
         ["PING"] => "PONG".to_owned(),
-        ["STATS"] => {
-            let s = shared.cache.stats();
-            format!(
-                "OK cached_blobs={} pinned_blobs={} accounted_bytes={} max_cache_bytes={} \
-                 cache_hits={} cache_misses={} inflight_coalesced={} upstream_fetches={} \
-                 upstream_bytes_fetched={} verify_failures={} lazy_verify_failures={} \
-                 evictions={} evicted_bytes={} recovered_blobs={} recovered_units={} \
-                 boot_cache_discarded={}",
-                s.cached_blobs,
-                s.pinned_blobs,
-                s.accounted_bytes,
-                s.max_cache_bytes,
-                s.cache_hits,
-                s.cache_misses,
-                s.inflight_coalesced,
-                s.upstream_fetches,
-                s.upstream_bytes_fetched,
-                s.verify_failures,
-                s.lazy_verify_failures,
-                s.evictions,
-                s.evicted_bytes,
-                s.recovered_blobs,
-                s.recovered_units,
-                u8::from(s.boot_cache_discarded),
-            )
-        }
+        ["STATS"] => format!("OK {}", encode_stats(&shared.cache.stats())),
         ["REGISTER", shard_s, seq_s, tenant_s, epoch_s, vols_s] => {
             let (Ok(shard), Ok(seq), Ok(tenant), Ok(epoch)) = (
                 shard_s.parse::<u16>(),
@@ -1501,35 +1476,7 @@ impl PagerAdminClient {
         let body = resp.strip_prefix("OK ").ok_or_else(|| {
             PagerError::Protocol(format!("unexpected admin STATS reply: {resp:?}"))
         })?;
-        let mut s = CacheStats::default();
-        for kv in body.split_whitespace() {
-            let (k, v) = kv
-                .split_once('=')
-                .ok_or_else(|| PagerError::Protocol(format!("malformed STATS field {kv:?}")))?;
-            let n: u64 = v
-                .parse()
-                .map_err(|_| PagerError::Protocol(format!("malformed STATS value {kv:?}")))?;
-            match k {
-                "cached_blobs" => s.cached_blobs = n as usize,
-                "pinned_blobs" => s.pinned_blobs = n as usize,
-                "accounted_bytes" => s.accounted_bytes = n,
-                "max_cache_bytes" => s.max_cache_bytes = n,
-                "cache_hits" => s.cache_hits = n,
-                "cache_misses" => s.cache_misses = n,
-                "inflight_coalesced" => s.inflight_coalesced = n,
-                "upstream_fetches" => s.upstream_fetches = n,
-                "upstream_bytes_fetched" => s.upstream_bytes_fetched = n,
-                "verify_failures" => s.verify_failures = n,
-                "lazy_verify_failures" => s.lazy_verify_failures = n,
-                "evictions" => s.evictions = n,
-                "evicted_bytes" => s.evicted_bytes = n,
-                "recovered_blobs" => s.recovered_blobs = n as usize,
-                "recovered_units" => s.recovered_units = n,
-                "boot_cache_discarded" => s.boot_cache_discarded = n != 0,
-                _ => {}
-            }
-        }
-        Ok(s)
+        decode_stats(body)
     }
 
     /// Register `job_id` with its authoritative `(tenant_id, placement_epoch, volume_allowlist)`.
@@ -1577,6 +1524,68 @@ impl PagerAdminClient {
     }
 }
 
+fn encode_stats(s: &CacheStats) -> String {
+    let fields = [
+        ("cached_blobs", s.cached_blobs as u64),
+        ("pinned_blobs", s.pinned_blobs as u64),
+        ("accounted_bytes", s.accounted_bytes),
+        ("max_cache_bytes", s.max_cache_bytes),
+        ("cache_hits", s.cache_hits),
+        ("cache_misses", s.cache_misses),
+        ("inflight_coalesced", s.inflight_coalesced),
+        ("upstream_fetches", s.upstream_fetches),
+        ("upstream_bytes_fetched", s.upstream_bytes_fetched),
+        ("verify_failures", s.verify_failures),
+        ("lazy_verify_failures", s.lazy_verify_failures),
+        ("evictions", s.evictions),
+        ("evicted_bytes", s.evicted_bytes),
+        ("held_blobs", s.held_blobs as u64),
+        ("held_bytes", s.held_bytes),
+        ("recovered_blobs", s.recovered_blobs as u64),
+        ("recovered_units", s.recovered_units),
+        ("boot_cache_discarded", u64::from(s.boot_cache_discarded)),
+    ];
+    fields
+        .iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn decode_stats(body: &str) -> Result<CacheStats, PagerError> {
+    let mut s = CacheStats::default();
+    for kv in body.split_whitespace() {
+        let (k, v) = kv
+            .split_once('=')
+            .ok_or_else(|| PagerError::Protocol(format!("malformed STATS field {kv:?}")))?;
+        let n: u64 = v
+            .parse()
+            .map_err(|_| PagerError::Protocol(format!("malformed STATS value {kv:?}")))?;
+        match k {
+            "cached_blobs" => s.cached_blobs = n as usize,
+            "pinned_blobs" => s.pinned_blobs = n as usize,
+            "accounted_bytes" => s.accounted_bytes = n,
+            "max_cache_bytes" => s.max_cache_bytes = n,
+            "cache_hits" => s.cache_hits = n,
+            "cache_misses" => s.cache_misses = n,
+            "inflight_coalesced" => s.inflight_coalesced = n,
+            "upstream_fetches" => s.upstream_fetches = n,
+            "upstream_bytes_fetched" => s.upstream_bytes_fetched = n,
+            "verify_failures" => s.verify_failures = n,
+            "lazy_verify_failures" => s.lazy_verify_failures = n,
+            "evictions" => s.evictions = n,
+            "evicted_bytes" => s.evicted_bytes = n,
+            "held_blobs" => s.held_blobs = n as usize,
+            "held_bytes" => s.held_bytes = n,
+            "recovered_blobs" => s.recovered_blobs = n as usize,
+            "recovered_units" => s.recovered_units = n,
+            "boot_cache_discarded" => s.boot_cache_discarded = n != 0,
+            _ => {}
+        }
+    }
+    Ok(s)
+}
+
 fn next_arg(args: &[String], idx: &mut usize, flag: &str) -> Result<String, PagerError> {
     *idx += 1;
     args.get(*idx)
@@ -1587,3 +1596,33 @@ fn next_arg(args: &[String], idx: &mut usize, flag: &str) -> Result<String, Page
 // Keep ErrorCode imported for clean exhaustiveness and future extension.
 #[allow(dead_code)]
 const _ERROR_CODE_CHECK: ErrorCode = ErrorCode::Internal;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stats_round_trip_every_field() {
+        let s = CacheStats {
+            cached_blobs: 1,
+            pinned_blobs: 2,
+            accounted_bytes: 3,
+            max_cache_bytes: 4,
+            cache_hits: 5,
+            cache_misses: 6,
+            inflight_coalesced: 7,
+            upstream_fetches: 8,
+            upstream_bytes_fetched: 9,
+            verify_failures: 10,
+            lazy_verify_failures: 11,
+            evictions: 12,
+            evicted_bytes: 13,
+            held_blobs: 14,
+            held_bytes: 15,
+            recovered_blobs: 16,
+            recovered_units: 17,
+            boot_cache_discarded: true,
+        };
+        assert_eq!(decode_stats(&encode_stats(&s)).unwrap(), s);
+    }
+}

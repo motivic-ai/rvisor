@@ -640,6 +640,103 @@ fn demo_4_restart_presence_recovery_pin_redeclare_and_budget_eviction() {
     assert_eq!(reboot_stats.accounted_bytes, 0);
 }
 
+fn budget_cfg(cache_dir: &Path, max_cache_bytes: u64) -> PagerConfig {
+    let mut cfg = PagerConfig::new(cache_dir);
+    cfg.max_cache_bytes = max_cache_bytes;
+    cfg.fetch_unit_bytes = 256 * 1024;
+    cfg.boot_id_override = Some("boot-held".to_owned());
+    cfg
+}
+
+#[test]
+fn held_blobs_may_exceed_budget_until_their_descriptors_close() {
+    let tmp = TempDir::new("held-over-budget");
+    let store: Arc<dyn PagerBlobStore> = Arc::new(MemoryStore::new());
+    let blobs: Vec<BlobId> = (0..3)
+        .map(|i| seed_blob_with_sidecar(store.as_ref(), &deterministic_bytes(512 * 1024, 0xC0 + i)))
+        .collect();
+    let budget = 512 * 1024;
+    let daemon = PagerDaemon::new(budget_cfg(&tmp.path().join("cache"), budget), store).unwrap();
+    let cache = daemon.cache();
+    let job = JobId::new(5, 1);
+
+    let mut held: Vec<File> = blobs
+        .iter()
+        .map(|b| cache.resolve(job, *b, 0, 512 * 1024).unwrap().file)
+        .collect();
+    for b in &blobs {
+        cache.unpin_blob(job, *b);
+    }
+
+    let s = cache.stats();
+    assert_eq!(s.accounted_bytes, 3 * 512 * 1024);
+    assert!(s.accounted_bytes > s.max_cache_bytes);
+    assert_eq!((s.held_blobs, s.held_bytes), (3, 3 * 512 * 1024));
+    assert_eq!(s.evictions, 0);
+    for (b, f) in blobs.iter().zip(&held) {
+        assert!(f.metadata().unwrap().nlink() > 0, "held blob unlinked");
+        let again = cache.resolve(job, *b, 0, 4096).unwrap();
+        assert_eq!(
+            again.file.metadata().unwrap().ino(),
+            f.metadata().unwrap().ino()
+        );
+        cache.unpin_blob(job, *b);
+    }
+
+    let last = held.pop().unwrap();
+    drop(held);
+    cache.evict_to_budget();
+    let s = cache.stats();
+    assert_eq!(s.accounted_bytes, budget);
+    assert_eq!((s.held_blobs, s.held_bytes), (0, 0));
+    assert!(cache.contains_blob(&blobs[2]));
+
+    drop(last);
+    cache.evict_to_budget();
+    assert!(cache.stats().accounted_bytes <= budget);
+}
+
+#[test]
+fn eviction_and_recovery_keep_a_blob_whose_file_cannot_be_probed() {
+    let tmp = TempDir::new("probe-error");
+    let cache_dir = tmp.path().join("cache");
+    let store: Arc<dyn PagerBlobStore> = Arc::new(MemoryStore::new());
+    let blob = seed_blob_with_sidecar(store.as_ref(), &deterministic_bytes(512 * 1024, 0xD1));
+    let job = JobId::new(5, 2);
+
+    let daemon = PagerDaemon::new(budget_cfg(&cache_dir, 256 * 1024), Arc::clone(&store)).unwrap();
+    let cache = daemon.cache();
+    drop(cache.resolve(job, blob, 0, 512 * 1024).unwrap());
+    // A self-referential symlink makes open fail with ELOOP: not NotFound, so it proves nothing.
+    let path = cache.blob_file_path(&blob).unwrap();
+    fs::remove_file(&path).unwrap();
+    std::os::unix::fs::symlink(&path, &path).unwrap();
+
+    cache.unpin_blob(job, blob);
+    assert!(cache.contains_blob(&blob));
+    assert_eq!(cache.stats().held_blobs, 1);
+    drop(daemon);
+
+    let daemon = PagerDaemon::new(budget_cfg(&cache_dir, 256 * 1024), store).unwrap();
+    assert!(!daemon.cache().contains_blob(&blob));
+    assert!(
+        fs::symlink_metadata(&path).is_ok(),
+        "recovery removed an unprobed blob file"
+    );
+}
+
+#[test]
+fn second_pager_on_one_cache_dir_is_refused() {
+    let tmp = TempDir::new("dir-lock");
+    let cache_dir = tmp.path().join("cache");
+    let store: Arc<dyn PagerBlobStore> = Arc::new(MemoryStore::new());
+    let first = PagerDaemon::new(budget_cfg(&cache_dir, 1 << 20), Arc::clone(&store)).unwrap();
+    let second = PagerDaemon::new(budget_cfg(&cache_dir, 1 << 20), Arc::clone(&store));
+    assert!(matches!(second, Err(PagerError::InvalidConfig(_))));
+    drop(first);
+    PagerDaemon::new(budget_cfg(&cache_dir, 1 << 20), store).unwrap();
+}
+
 // ---------------------------------------------------------------------------
 // 4. In-flight deduplication: 8 concurrent resolvers -> exactly 1 upstream fetch
 // ---------------------------------------------------------------------------
