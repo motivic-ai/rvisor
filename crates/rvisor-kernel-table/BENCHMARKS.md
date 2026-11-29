@@ -310,3 +310,212 @@ Preserved as originally recorded prior to upgrading the x86-64 host from Linux `
   - `/proc/self/pagemap` `pread` (5% dirty): 4 MiB `1.6 us`, 16 MiB `6.0 us`, 64 MiB `22.8 us`.
   - `MAP_PRIVATE` first-write `1,392.2 ns`, steady `0.22 ns`; 16 MiB upgrade pause (1%/5%/25% dirty): `46.8 us` / `199.9 us` / `1,131.6 us`.
   - `MADV_DONTNEED` on `MAP_PRIVATE` file mapping verified to restore base bytes (`0xAA`, not `0x00`).
+
+
+## Native arm64 run (issue 252, commit `7e57eda`)
+
+Machine: Rented arm64 virtual machine, 4 vCPUs (Arm Neoverse-V1, one thread per core), 16 GiB, network block storage, Ubuntu 24.04, kernel 7.0 (cloud-vendor build), not in a container, `vm.unprivileged_userfaultfd=1`, THP `madvise`. Unprivileged user, clean checkout of `main` at `7e57eda`, `rustc 1.100.0`, nothing else running. Run by the orchestrator on request (issue 252).
+
+Commands:
+
+```sh
+timeout 900 cargo test --release -p rvisor-kernel-table --test persistence_s2 -- --nocapture
+timeout 1200 cargo bench -p rvisor-kernel-table --bench spike1
+```
+
+What it settles:
+
+- `UFFD_FEATURE_WP_ASYNC` + `PAGEMAP_SCAN` incremental dirty tracking works on native arm64 Linux (features `0xa000`; multi-pass tracking verified on `MAP_PRIVATE` file and anonymous mappings). The arm64 caveat on the dirty-tracking decision is closed. `persistence_s2`: 16 passed, 0 failed (printed panics are from tests that expect one).
+- Columnar tables beat `Arc<RwLock>` on arm64 as on x86-64 (fork of a process tree 59x-380x; shared-FD lookup 10x-12x at 8+ threads). Padded hot pin columns win under contention (BENCH 5A: 6.7x at 8 threads) and cost 4x-16x more pages dirtied on a read-mostly clone (BENCH 5B), the same trade as on x86-64; the decision stands.
+- Not settled: 128-byte cache lines (this core reports 64-byte lines) and scaling past 4 cores; rows above 4 threads are oversubscribed on 4 vCPUs.
+
+Raw output as posted on issue 252, which starts in the middle of BENCH 3 (BENCH 1, 2A, 2B and the disjoint-FD rows are not in the post). Hostname and checkout path replaced with `<host>` and `<checkout>`; cargo manifest warnings removed except the last two lines:
+
+```text
+commit 7e57eda44bc23081de9fb93505517a44a8771140
+Linux <host> 7.0.0-1018-aws #19~24.04.1-Ubuntu SMP PREEMPT Thu Nov 12 17:51:09 UTC 2026 aarch64 aarch64 aarch64 GNU/Linux
+4
+1
+Architecture:                            aarch64
+CPU op-mode(s):                          32-bit, 64-bit
+Byte Order:                              Little Endian
+CPU(s):                                  4
+On-line CPU(s) list:                     0-3
+Vendor ID:                               ARM
+Model name:                              Neoverse-V1
+Model:                                   1
+Thread(s) per core:                      1
+Core(s) per socket:                      4
+Socket(s):                               1
+Stepping:                                r1p1
+BogoMIPS:                                2100.00
+Flags:                                   fp asimd evtstrm aes pmull sha1 sha2 crc32 atomics fphp asimdhp cpuid asimdrdm jscvt fcma lrcpc dcpop sha3 sm3 sm4 asimddp sha512 sve asimdfhm dit uscat ilrcpc flagm paca pacg dcpodp svei8mm svebf16 i8mm bf16 dgh rng
+L1d cache:                               256 KiB (4 instances)
+L1i cache:                               256 KiB (4 instances)
+L2 cache:                                4 MiB (4 instances)
+L3 cache:                                32 MiB (1 instance)
+NUMA node(s):                            1
+NUMA node0 CPU(s):                       0-3
+ Downloading crates ...
+  Downloaded libc v0.2.191
+   Compiling libc v0.2.191
+   Compiling rvisor-kernel-table v0.1.0 (<checkout>/crates/rvisor-kernel-table)
+    Finished `release` profile [optimized] target(s) in 8.71s
+     Running tests/persistence_s2.rs (target/release/build/rvisor-kernel-table/7d1c72f7954bd8e3/out/persistence_s2-7d1c72f7954bd8e3)
+
+running 16 tests
+test s2_audit_5_strictly_linear_delta_parent_digest_lineage ... ok
+test s2_audit_6_lazy_header_chunk_free_state_reconstruction_and_corruption_rejection ... ok
+
+thread 's2_audit_2_4_9_panic_rollback_and_overflow_radix_region_cleanup' (3232) panicked at crates/rvisor-kernel-table/tests/persistence_s2.rs:3353:17:
+intentional panic inside transform_row on overflow chunk 18
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test s2_audit_1_and_8_sealed_direct_map_custom_bool_seqlock_and_ownership_validation ... ok
+test s2_audit_3_sound_snapshot_locks_and_private_quiescence_checks ... ok
+test s2_audit_7_and_8_oom_bomb_initial_gen_dup_schema_placement_and_pre_transform_checks ... ok
+test s2_burst_create_delete_restore_prevents_aba_and_recycles_partial_chunks ... ok
+test s2_hardening_2_dump_rejects_noslot_and_unregistered_owner_or_ownership ... ok
+
+thread 's2_audit_2_4_9_panic_rollback_and_overflow_radix_region_cleanup' (3232) panicked at crates/rvisor-kernel-table/tests/persistence_s2.rs:3353:17:
+intentional panic inside transform_row on overflow chunk 18
+test s2_hardening_3_reject_spoofed_delta_free_state_on_untouched_mapped_base ... ok
+test s2_full_roundtrip_all_column_kinds_retired_gen_floor_and_unlocked_locks ... ok
+
+thread 's2_hardening_1_private_staged_restore_no_premature_publish_and_zero_leak' (3239) panicked at crates/rvisor-kernel-table/tests/persistence_s2.rs:4211:17:
+simulated panic in chunk 19 during staged restore
+
+thread 's2_audit_2_4_9_panic_rollback_and_overflow_radix_region_cleanup' (3232) panicked at crates/rvisor-kernel-table/tests/persistence_s2.rs:3426:17:
+intentional panic inside Plain::read_plain
+test s2_audit_2_4_9_panic_rollback_and_overflow_radix_region_cleanup ... ok
+test s2_hardening_1_private_staged_restore_no_premature_publish_and_zero_leak ... ok
+test s2_multi_generation_delta_chain_create_release_reallocate_and_lineage ... ok
+test s2_mapped_base_clone_zero_dirty_single_page_delta_and_zeroing_mutation ... ok
+test s2_schema_mismatch_rejection_and_schema_upgrade_hooks ... ok
+test s2_overflow_chunks_empty_table_upgrade_with_deltas_and_rollback ... ok
+test s2_linux_real_map_private_and_pagemap_scan_end_to_end ... ok
+
+test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+
+16       |          94.28      10.61 |          19.45      51.42 |           2.83     352.93 |   33.27x
+32       |          90.22      11.08 |           8.87     112.79 |           2.43     411.10 |   37.09x
+
+--- Shared FD (fd = 0) ---
+Threads  |  ArcRw (ns/op)    M ops/s |  TblDense (ns)    M ops/s |    TblPad (ns)    M ops/s |  Pad/Arc
+1        |          27.00      37.03 |          15.45      64.71 |          15.57      64.21 |    1.73x
+8        |         196.86       5.08 |          19.40      51.53 |          19.29      51.83 |   10.20x
+16       |         195.84       5.11 |          19.37      51.62 |          19.24      51.96 |   10.18x
+32       |         194.28       5.15 |          16.89      59.21 |          16.72      59.81 |   11.62x
+
+========================================================================
+BENCH 4: Fork of a Process Tree (N tasks, M mappings)
+========================================================================
+
+--- N=1 tasks, M=256 mappings ---
+Threads  |  ArcRw (us/fk)     forks/s |  Table (us/fk)     forks/s |  Speedup
+1        |         21.795       45881 |          0.289     3456383 |   75.33x
+8        |          8.777      113938 |          0.038    26542514 |  232.96x
+16       |          8.738      114448 |          0.034    29402766 |  256.91x
+32       |          8.605      116212 |          0.037    27349463 |  235.34x
+
+--- N=64 tasks, M=256 mappings ---
+Threads  |  ArcRw (us/fk)     forks/s |  Table (us/fk)     forks/s |  Speedup
+1        |         27.664       36148 |          0.468     2138159 |   59.15x
+8        |         10.982       91057 |          0.059    16995801 |  186.65x
+16       |         10.813       92481 |          0.030    33622381 |  363.56x
+32       |         10.547       94816 |          0.029    34885540 |  367.93x
+
+--- N=64 tasks, M=1024 mappings ---
+Threads  |  ArcRw (us/fk)     forks/s |  Table (us/fk)     forks/s |  Speedup
+1        |         93.837       10657 |          0.898     1113606 |  104.50x
+8        |         35.018       28557 |          0.136     7371811 |  258.15x
+16       |         34.744       28782 |          0.126     7923091 |  275.28x
+32       |         35.992       27784 |          0.095    10569355 |  380.41x
+
+========================================================================
+BENCH 5A: Dense (4B) vs Cache-Line-Padded (64B) Hot Atomic Pin Throughput
+========================================================================
+Threads  |  Dense (ns/op)    M ops/s | Padded (ns/op)    M ops/s |  Speedup
+1        |          11.13      89.83 |          11.16      89.58 |    1.00x
+8        |          17.72      56.44 |           2.65     377.98 |    6.70x
+16       |          17.63      56.71 |           2.07     482.51 |    8.51x
+32       |           7.69     130.12 |           1.47     678.47 |    5.21x
+
+========================================================================
+BENCH 5B: Read-Mostly Clone Private Pages Dirtied (Linux MAP_PRIVATE + pagemap)
+========================================================================
+Template: 16,384 dentries (Header=64 KiB, Cold=384 KiB, DensePin=64 KiB vs PaddedPin=1,024 KiB)
+Touched rows |    Hdr dirty   Cold dirty | Dense dirty(p)  Dense KiB |   Pad dirty(p)    Pad KiB |  Pad/Dns
+64           |            0            0 |             16         64 |             64        256 |    4.00x
+256          |            0            0 |             16         64 |            137        548 |    8.56x
+1024         |            0            0 |             16         64 |            256       1024 |   16.00x
+4096         |            0            0 |             16         64 |            256       1024 |   16.00x
+16384        |            0            0 |             16         64 |            256       1024 |   16.00x
+
+========================================================================
+BENCH 6: Linux Table Backing — MAP_PRIVATE + pagemap vs Chunk CoW memfd
+========================================================================
+[VERIFIED] MADV_DONTNEED on MAP_PRIVATE file mapping restored base bytes (0xAA, NOT 0x00) and reset pagemap dirty=0, file_backed=1.
+
+--- /proc/self/pagemap Dirty-Page Query Latency ---
+Table Size   |      Pages |     Query (us) |      ns / page
+4 MiB        |       1024 |            7.6 |           7.38
+16 MiB       |       4096 |           28.8 |           7.04
+64 MiB       |      16384 |          115.5 |           7.05
+
+--- First-Write & Steady-State Write Cost (16 MiB base table) ---
+Backing Mechanism              | First-Write (ns) |  Steady Write (ns)
+MAP_PRIVATE (4 KiB OS CoW)     |           3252.8 |               0.67
+Table Chunk CoW memfd (4 KiB)  |           1737.4 |               0.18
+Table Chunk CoW memfd (64 KiB) |          30073.5 |               0.20
+
+--- Private Bytes per Clone & Upgrade Pause (16 MiB table, 262,144 x 64B rows) ---
+Dirty %    | MAP_PRIV KiB   Upgrade (us) |    CoW4K KiB   Upgrade (us) |   CoW64K KiB   Upgrade (us)
+1%         |          160           94.0 |          160            1.6 |         2560            0.8
+5%         |          816          404.3 |          816            1.9 |        11328            1.6
+25%        |         4096         1923.7 |         4096            5.0 |        14656            1.6
+
+========================================================================
+BENCH 6B: Linux 6.7+ PAGEMAP_SCAN & Async UFFD-WP Incremental Dirty Tracking
+========================================================================
+[SUPPORTED] PAGEMAP_SCAN ioctl available on /proc/self/pagemap.
+
+--- Initial Dirty-Page Scan: /proc/self/pagemap pread vs PAGEMAP_SCAN (MAP_PRIVATE file, 5% dirty) ---
+Table Size |    Pages |     pread (us) |   PM_SCAN (us) |    Speedup
+4 MiB      |     1024 |            7.8 |            3.0 |      2.57x
+16 MiB     |     4096 |           28.7 |            9.2 |      3.11x
+64 MiB     |    16384 |          114.1 |           35.2 |      3.24x
+
+[SUPPORTED] userfaultfd(UFFD_USER_MODE_ONLY) + UFFD_FEATURE_WP_ASYNC enabled (features=0xa000).
+[VERIFIED] Async UFFD-WP + PAGEMAP_SCAN incremental tracking works on MAP_PRIVATE file mappings (Pass1=2, Pass2=1, Pass3=0).
+[VERIFIED] Async UFFD-WP multi-pass incremental tracking on 16 MiB anon (Pass0=0, Pass1=205, Pass2=41, Pass3=0).
+Async UFFD-WP in-kernel first-write fault cost (16 MiB anon, 1024 pages): 1285.6 ns/page
+
+--- Atomic Incremental Scan + Re-Arm (16 MiB anon, 4096 pages, PAGEMAP_SCAN + WP_MATCHING) ---
+Dirty %    |  Dirty Pages |    Scan+ReArm (us) |  ns / total pg
+0%         |            0 |                6.0 |           1.46
+1%         |           41 |              661.7 |         161.54
+5%         |          205 |              622.0 |         151.86
+25%        |         1024 |               40.5 |           9.88
+
+========================================================================
+BENCH 7: Memory Footprint & Post-Burst Header Residual
+========================================================================
+
+--- Bytes per Dentry ---
+  Table (dense hot cols + per-FS ChainedHashTable):   120 B/row (Header=4B, Cold=24B, Pin=4B, Seq=4B, Lock=4B, Meta=24B, Name=48B, HashNext=8B)
+  Table (padded pin+lock + per-FS ChainedHashTable):  240 B/row (Pin=64B, Lock=64B)
+  Table (dense + per-dir AtomicCellMap @ 60% load):   ~139 B/row (+~27B amortized bucket slot)
+  Arc<RwLock<DentryNode>> baseline:                   112 B struct+Arc + ~64 B String/parent-HashMap = ~176 B/row (+ empty child HashMap alloc on dirs)
+
+--- Bytes per Task ---
+  Table (dense lock):   92 B/row (Header=4B, Meta=32B, Ownership=4B, RestartRec=48B, Lock=4B)
+  Table (padded lock):  152 B/row (Lock=64B)
+  Arc<RwLock<Task>>:    56 B/row (without restart record or signal/fs sub-locks)
+
+--- Header Bytes After 100,000-Row Create-and-Delete Burst ---
+  100% freed (100,000 -> 0 live): peak header=409600 B (98 chunks) -> after flush header=8192 B (0 chunks), ChunkDir residual=1568 B (98 entries * 16 B)
+  99% freed, 1,000 clustered survivors: peak header=409600 B (98 chunks) -> after flush header=12288 B (1 chunks), ChunkDir=1568 B
+  99% freed, 1,000 scattered survivors (1/100): peak header=409600 B (98 chunks) -> after flush header=409600 B (98 chunks), ChunkDir=1568 B
+   = note: `cargo::unused_workspace_dependencies` is set to `warn` by default
+help: consider removing the workspace dependency `rvisor-infra-data`
+```

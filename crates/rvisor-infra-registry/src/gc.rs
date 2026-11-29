@@ -251,9 +251,10 @@ impl GarbageCollector {
             dangling_ids,
         } = trace_roots(
             self.store.as_ref(),
-            self.families.as_ref(),
+            self.families.as_ref().map(FamilyArenas::view),
             self.config.verify_index_blobs,
             root_ids,
+            None,
         )?;
 
         // Step 4: pin pre-upload reservations in `marked` (and transitively mark any already-
@@ -433,6 +434,12 @@ pub(crate) struct FamilyArenas {
     pub(crate) arena: Arc<FamilyArenaStore>,
 }
 
+impl FamilyArenas {
+    pub(crate) fn view(&self) -> (&FamilyRegistry, &FamilyArenaStore) {
+        (&self.registry, &self.arena)
+    }
+}
+
 pub(crate) struct Traced {
     pub(crate) root_count: usize,
     pub(crate) marked: HashSet<BlobId>,
@@ -454,17 +461,19 @@ fn fetch<S: BlobStore + ?Sized>(
 }
 
 /// Envelope-only BFS from committed `roots`. An index blob missing from `store` is read from the
-/// parent's family arena first (for a root, the family its snapshot lease names), then from every
+/// parent's family arena first (for a root, `root_family` or else the family its snapshot lease
+/// names), then from every
 /// active family arena; one missing from all of them is dangling. Blobs found in a family (and
 /// their children) stay out of `parent_of`, since they are not expected in the `store` listing.
 pub(crate) fn trace_roots<S: BlobStore + ?Sized>(
     store: &S,
-    families: Option<&FamilyArenas>,
+    families: Option<(&FamilyRegistry, &FamilyArenaStore)>,
     verify: bool,
     roots: Vec<BlobId>,
+    root_family: Option<FamilyId>,
 ) -> Result<Traced, RegistryError> {
     let family_ids = families
-        .map(|f| f.registry.family_ids())
+        .map(|(registry, _)| registry.family_ids())
         .unwrap_or_default();
     let mut family_of: HashMap<BlobId, FamilyId> = HashMap::new();
     let mut marked = HashSet::new();
@@ -490,19 +499,17 @@ pub(crate) fn trace_roots<S: BlobStore + ?Sized>(
 
         let mut bytes = fetch(store, &id, verify);
         let mut home = None;
-        if let (Err(BlobError::NotFound(_)), Some(fa)) = (&bytes, families) {
+        if let (Err(BlobError::NotFound(_)), Some((registry, arena))) = (&bytes, families) {
             let hint = match parent {
                 Some(p) => family_of.get(&p).copied(),
-                None => fa
-                    .registry
-                    .get_snapshot_lease(&id)
-                    .and_then(|l| l.family_id),
+                None => root_family
+                    .or_else(|| registry.get_snapshot_lease(&id).and_then(|l| l.family_id)),
             };
             for fid in hint.into_iter().chain(family_ids.iter().copied()) {
-                if !fa.arena.family_dir(fid).exists() {
+                if !arena.family_dir(fid).try_exists()? {
                     continue;
                 }
-                match fetch(fa.arena.family_store(fid)?.as_ref(), &id, verify) {
+                match fetch(arena.family_store(fid)?.as_ref(), &id, verify) {
                     Err(BlobError::NotFound(_)) => {}
                     other => {
                         bytes = other;
