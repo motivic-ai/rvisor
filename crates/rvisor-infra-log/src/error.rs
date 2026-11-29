@@ -3,7 +3,7 @@
 use std::fmt;
 
 use rvisor_protocol::{
-    Attempt, LeaderTerm, PlacementEpoch, RequestId, SandboxId, ShardId, WireError, WorkerId,
+    Attempt, JobId, JobKind, LeaderTerm, PlacementEpoch, RequestId, ShardId, WireError, WorkerId,
 };
 
 /// Errors returned by [`crate::ShardLog`] mutations, recovery, and compaction.
@@ -28,36 +28,42 @@ pub enum LogError {
         deadline_unix_ms: u64,
         now_unix_ms: u64,
     },
-    /// A retried `RequestId` conflicted with the original mapped `SandboxId`.
+    /// A retried `RequestId` conflicted with the original mapped `JobId`.
     RequestIdConflict {
         request_id: RequestId,
-        existing_sandbox_id: SandboxId,
-        requested_sandbox_id: SandboxId,
+        existing_job_id: JobId,
+        requested_job_id: JobId,
     },
-    /// `CreateMode::Resume` targeted a `SandboxId` that is already live in this shard.
-    SandboxAlreadyLive(SandboxId),
-    /// Referenced `SandboxId` is invalid (for example, sequence 0).
-    InvalidSandboxId(SandboxId),
-    /// Referenced `SandboxId` does not exist in this shard.
-    SandboxNotFound(SandboxId),
+    /// `CreateMode::Resume` targeted a `JobId` that is already live in this shard.
+    JobAlreadyLive(JobId),
+    /// `CreateMode::Resume` carried a different [`JobKind`] than the job was created with.
+    JobKindMismatch {
+        job_id: JobId,
+        expected: JobKind,
+        got: JobKind,
+    },
+    /// Referenced `JobId` is invalid (for example, sequence 0).
+    InvalidJobId(JobId),
+    /// Referenced `JobId` does not exist in this shard.
+    JobNotFound(JobId),
     /// Placement or move attempted on a sandbox that is not live (already exited).
-    SandboxNotLive(SandboxId),
+    JobNotLive(JobId),
     /// Move intent attempted on a sandbox that does not yet have a current placement.
-    SandboxNotPlaced(SandboxId),
+    JobNotPlaced(JobId),
     /// Placement or move epoch was lower than the sandbox's `next_epoch` counter.
     StalePlacementEpoch {
-        sandbox_id: SandboxId,
+        job_id: JobId,
         expected_min: PlacementEpoch,
         got: PlacementEpoch,
     },
     /// Attempted to open a second `MoveIntent` or bypass an open `MoveIntent`.
     MoveIntentAlreadyOpen {
-        sandbox_id: SandboxId,
+        job_id: JobId,
         open_epoch: PlacementEpoch,
     },
     /// Attempted to commit a `MoveIntent` whose worker/attempt/epoch did not match.
     MoveIntentMismatch {
-        sandbox_id: SandboxId,
+        job_id: JobId,
         expected_worker: WorkerId,
         expected_attempt: Attempt,
         expected_epoch: PlacementEpoch,
@@ -66,10 +72,10 @@ pub enum LogError {
         got_epoch: PlacementEpoch,
     },
     /// `MoveAborted` submitted when no move intent is open for the sandbox.
-    NoOpenMoveIntent(SandboxId),
+    NoOpenMoveIntent(JobId),
     /// `ExitRecord` did not match the sandbox's current `(worker_id, attempt, epoch)`.
     StaleExit {
-        sandbox_id: SandboxId,
+        job_id: JobId,
         expected: Option<(WorkerId, Attempt, PlacementEpoch)>,
         got: (WorkerId, Attempt, PlacementEpoch),
     },
@@ -108,30 +114,39 @@ impl fmt::Display for LogError {
                 "request expired: now={now_unix_ms} > deadline={deadline_unix_ms}"
             ),
             Self::RequestIdConflict {
-                existing_sandbox_id,
-                requested_sandbox_id,
+                existing_job_id,
+                requested_job_id,
                 ..
             } => write!(
                 f,
                 "request_id conflict: existing={}:{}, requested={}:{}",
-                existing_sandbox_id.shard,
-                existing_sandbox_id.sequence,
-                requested_sandbox_id.shard,
-                requested_sandbox_id.sequence
+                existing_job_id.shard,
+                existing_job_id.sequence,
+                requested_job_id.shard,
+                requested_job_id.sequence
             ),
-            Self::SandboxAlreadyLive(id) => {
-                write!(f, "sandbox {}:{} is already live", id.shard, id.sequence)
+            Self::JobAlreadyLive(id) => {
+                write!(f, "job {}:{} is already live", id.shard, id.sequence)
             }
-            Self::InvalidSandboxId(id) => {
-                write!(f, "invalid sandbox_id {}:{}", id.shard, id.sequence)
+            Self::JobKindMismatch {
+                job_id,
+                expected,
+                got,
+            } => write!(
+                f,
+                "job kind mismatch for {}:{}: expected={expected:?}, got={got:?}",
+                job_id.shard, job_id.sequence
+            ),
+            Self::InvalidJobId(id) => {
+                write!(f, "invalid job_id {}:{}", id.shard, id.sequence)
             }
-            Self::SandboxNotFound(id) => {
+            Self::JobNotFound(id) => {
                 write!(f, "sandbox {}:{} not found", id.shard, id.sequence)
             }
-            Self::SandboxNotLive(id) => {
+            Self::JobNotLive(id) => {
                 write!(f, "sandbox {}:{} is not live", id.shard, id.sequence)
             }
-            Self::SandboxNotPlaced(id) => {
+            Self::JobNotPlaced(id) => {
                 write!(
                     f,
                     "sandbox {}:{} has no active placement",
@@ -139,24 +154,21 @@ impl fmt::Display for LogError {
                 )
             }
             Self::StalePlacementEpoch {
-                sandbox_id,
+                job_id,
                 expected_min,
                 got,
             } => write!(
                 f,
                 "stale placement epoch for {}:{}: expected >= {}, got {}",
-                sandbox_id.shard, sandbox_id.sequence, expected_min.0, got.0
+                job_id.shard, job_id.sequence, expected_min.0, got.0
             ),
-            Self::MoveIntentAlreadyOpen {
-                sandbox_id,
-                open_epoch,
-            } => write!(
+            Self::MoveIntentAlreadyOpen { job_id, open_epoch } => write!(
                 f,
                 "move intent already open for {}:{} at epoch {}",
-                sandbox_id.shard, sandbox_id.sequence, open_epoch.0
+                job_id.shard, job_id.sequence, open_epoch.0
             ),
             Self::MoveIntentMismatch {
-                sandbox_id,
+                job_id,
                 expected_worker,
                 expected_attempt,
                 expected_epoch,
@@ -166,8 +178,8 @@ impl fmt::Display for LogError {
             } => write!(
                 f,
                 "move intent mismatch for {}:{}: expected (worker={}, attempt={}, epoch={}), got (worker={}, attempt={}, epoch={})",
-                sandbox_id.shard,
-                sandbox_id.sequence,
+                job_id.shard,
+                job_id.sequence,
                 expected_worker,
                 expected_attempt.0,
                 expected_epoch.0,
@@ -179,13 +191,13 @@ impl fmt::Display for LogError {
                 write!(f, "no open move intent for {}:{}", id.shard, id.sequence)
             }
             Self::StaleExit {
-                sandbox_id,
+                job_id,
                 expected,
                 got,
             } => write!(
                 f,
                 "stale exit for {}:{}: expected={expected:?}, got=(worker={}, attempt={}, epoch={})",
-                sandbox_id.shard, sandbox_id.sequence, got.0, got.1.0, got.2.0
+                job_id.shard, job_id.sequence, got.0, got.1.0, got.2.0
             ),
             Self::CounterOverflow(name) => write!(f, "counter overflow: {name}"),
             Self::Wire(e) => write!(f, "wire error: {e}"),

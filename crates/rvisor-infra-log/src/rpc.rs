@@ -9,11 +9,11 @@ use std::fmt;
 use std::io::{Read, Write};
 
 use rvisor_protocol::{
-    Attempt, Digest, ExitReason, ExitRecord, HostArch, LeaderTerm, LeaseTerm, PlacementEpoch,
-    PlacementRecord, SandboxCreateRequest, SandboxId, ShardId, TenantId, WireError, WorkerId,
+    Attempt, Digest, ExitReason, ExitRecord, HostArch, JobCreateRequest, JobId, LeaderTerm,
+    LeaseTerm, PlacementEpoch, PlacementRecord, ShardId, TenantId, WireError, WorkerId,
 };
 
-use crate::log::SandboxState;
+use crate::log::JobState;
 
 /// 4-byte magic framing internal control-plane RPC messages (`"RVSC"`).
 pub const CONTROL_FRAME_MAGIC: [u8; 4] = *b"RVSC";
@@ -139,7 +139,7 @@ impl ControlFrameHeader {
     }
 }
 
-/// Outcome of a [`ControlMessage::TerminateSandbox`] RPC call.
+/// Outcome of a [`ControlMessage::TerminateJob`] RPC call.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum TerminateRpcStatus {
     /// Termination request was delivered to the hosting worker.
@@ -152,12 +152,12 @@ pub enum TerminateRpcStatus {
     Error(String),
 }
 
-/// Summary row returned in [`ControlMessage::ListSandboxesReply`].
+/// Summary row returned in [`ControlMessage::ListJobsReply`].
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct SandboxSummary {
-    pub sandbox_id: SandboxId,
+pub struct JobSummary {
+    pub job_id: JobId,
     pub tenant_id: TenantId,
-    pub state: SandboxState,
+    pub state: JobState,
     pub worker_id: WorkerId,
     pub attempt: Attempt,
     pub epoch: PlacementEpoch,
@@ -180,7 +180,7 @@ pub struct WorkerSummary {
     pub free_memory_mib: u32,
     pub reclaimable: bool,
     pub draining: bool,
-    pub active_sandboxes: u32,
+    pub active_jobs: u32,
 }
 
 /// All internal control-plane RPC messages framed with [`ControlFrameHeader`] (`"RVSC"`).
@@ -192,42 +192,42 @@ pub enum ControlMessage {
         leader_term: LeaderTerm,
     },
     SubmitCreate {
-        request: SandboxCreateRequest,
+        request: JobCreateRequest,
         image_digest: Digest,
         wait_ready_ms: u64,
     },
     SubmitCreateReply {
-        sandbox_id: SandboxId,
+        job_id: JobId,
         deduplicated: bool,
-        state: SandboxState,
+        state: JobState,
         worker_id: WorkerId,
         attempt: Attempt,
         epoch: PlacementEpoch,
         control_endpoint: String,
         error: Option<String>,
     },
-    TerminateSandbox {
-        sandbox_id: SandboxId,
+    TerminateJob {
+        job_id: JobId,
         grace_ms: u32,
     },
-    TerminateSandboxReply {
+    TerminateJobReply {
         status: TerminateRpcStatus,
     },
-    QuerySandbox {
-        sandbox_id: SandboxId,
+    QueryJob {
+        job_id: JobId,
     },
-    QuerySandboxReply {
+    QueryJobReply {
         found: bool,
-        sandbox_id: SandboxId,
-        state: SandboxState,
+        job_id: JobId,
+        state: JobState,
         placement: Option<PlacementRecord>,
         control_endpoint: String,
         exit: Option<ExitRecord>,
         exit_count: u64,
     },
-    ListSandboxes,
-    ListSandboxesReply {
-        sandboxes: Vec<SandboxSummary>,
+    ListJobs,
+    ListJobsReply {
+        jobs: Vec<JobSummary>,
     },
     ListWorkers,
     ListWorkersReply {
@@ -240,12 +240,12 @@ impl ControlMessage {
     const MSG_PONG: u16 = 2;
     const MSG_SUBMIT_CREATE: u16 = 3;
     const MSG_SUBMIT_CREATE_REPLY: u16 = 4;
-    const MSG_TERMINATE_SANDBOX: u16 = 5;
-    const MSG_TERMINATE_SANDBOX_REPLY: u16 = 6;
-    const MSG_QUERY_SANDBOX: u16 = 7;
-    const MSG_QUERY_SANDBOX_REPLY: u16 = 8;
-    const MSG_LIST_SANDBOXES: u16 = 9;
-    const MSG_LIST_SANDBOXES_REPLY: u16 = 10;
+    const MSG_TERMINATE_JOB: u16 = 5;
+    const MSG_TERMINATE_JOB_REPLY: u16 = 6;
+    const MSG_QUERY_JOB: u16 = 7;
+    const MSG_QUERY_JOB_REPLY: u16 = 8;
+    const MSG_LIST_JOBS: u16 = 9;
+    const MSG_LIST_JOBS_REPLY: u16 = 10;
     const MSG_LIST_WORKERS: u16 = 11;
     const MSG_LIST_WORKERS_REPLY: u16 = 12;
 
@@ -273,7 +273,7 @@ impl ControlMessage {
                 Self::MSG_SUBMIT_CREATE
             }
             Self::SubmitCreateReply {
-                sandbox_id,
+                job_id,
                 deduplicated,
                 state,
                 worker_id,
@@ -282,7 +282,7 @@ impl ControlMessage {
                 control_endpoint,
                 error,
             } => {
-                payload.extend_from_slice(&sandbox_id.to_le_bytes());
+                payload.extend_from_slice(&job_id.to_le_bytes());
                 payload.push(u8::from(*deduplicated));
                 payload.push(*state as u8);
                 put_u64(&mut payload, *worker_id);
@@ -298,15 +298,12 @@ impl ControlMessage {
                 }
                 Self::MSG_SUBMIT_CREATE_REPLY
             }
-            Self::TerminateSandbox {
-                sandbox_id,
-                grace_ms,
-            } => {
-                payload.extend_from_slice(&sandbox_id.to_le_bytes());
+            Self::TerminateJob { job_id, grace_ms } => {
+                payload.extend_from_slice(&job_id.to_le_bytes());
                 put_u32(&mut payload, *grace_ms);
-                Self::MSG_TERMINATE_SANDBOX
+                Self::MSG_TERMINATE_JOB
             }
-            Self::TerminateSandboxReply { status } => {
+            Self::TerminateJobReply { status } => {
                 match status {
                     TerminateRpcStatus::Delivered => payload.push(0),
                     TerminateRpcStatus::AlreadyExited => payload.push(1),
@@ -316,15 +313,15 @@ impl ControlMessage {
                         put_str(&mut payload, msg)?;
                     }
                 }
-                Self::MSG_TERMINATE_SANDBOX_REPLY
+                Self::MSG_TERMINATE_JOB_REPLY
             }
-            Self::QuerySandbox { sandbox_id } => {
-                payload.extend_from_slice(&sandbox_id.to_le_bytes());
-                Self::MSG_QUERY_SANDBOX
+            Self::QueryJob { job_id } => {
+                payload.extend_from_slice(&job_id.to_le_bytes());
+                Self::MSG_QUERY_JOB
             }
-            Self::QuerySandboxReply {
+            Self::QueryJobReply {
                 found,
-                sandbox_id,
+                job_id,
                 state,
                 placement,
                 control_endpoint,
@@ -332,7 +329,7 @@ impl ControlMessage {
                 exit_count,
             } => {
                 payload.push(u8::from(*found));
-                payload.extend_from_slice(&sandbox_id.to_le_bytes());
+                payload.extend_from_slice(&job_id.to_le_bytes());
                 payload.push(*state as u8);
                 match placement {
                     None => payload.push(0),
@@ -350,15 +347,15 @@ impl ControlMessage {
                     }
                 }
                 put_u64(&mut payload, *exit_count);
-                Self::MSG_QUERY_SANDBOX_REPLY
+                Self::MSG_QUERY_JOB_REPLY
             }
-            Self::ListSandboxes => Self::MSG_LIST_SANDBOXES,
-            Self::ListSandboxesReply { sandboxes } => {
-                let count = u32::try_from(sandboxes.len())
-                    .map_err(|_| WireError::InvalidField("list_sandboxes.len"))?;
+            Self::ListJobs => Self::MSG_LIST_JOBS,
+            Self::ListJobsReply { jobs } => {
+                let count = u32::try_from(jobs.len())
+                    .map_err(|_| WireError::InvalidField("list_jobs.len"))?;
                 put_u32(&mut payload, count);
-                for s in sandboxes {
-                    payload.extend_from_slice(&s.sandbox_id.to_le_bytes());
+                for s in jobs {
+                    payload.extend_from_slice(&s.job_id.to_le_bytes());
                     put_u64(&mut payload, s.tenant_id);
                     payload.push(s.state as u8);
                     put_u64(&mut payload, s.worker_id);
@@ -380,7 +377,7 @@ impl ControlMessage {
                         }
                     }
                 }
-                Self::MSG_LIST_SANDBOXES_REPLY
+                Self::MSG_LIST_JOBS_REPLY
             }
             Self::ListWorkers => Self::MSG_LIST_WORKERS,
             Self::ListWorkersReply { workers } => {
@@ -399,7 +396,7 @@ impl ControlMessage {
                     put_u32(&mut payload, w.free_memory_mib);
                     payload.push(u8::from(w.reclaimable));
                     payload.push(u8::from(w.draining));
-                    put_u32(&mut payload, w.active_sandboxes);
+                    put_u32(&mut payload, w.active_jobs);
                 }
                 Self::MSG_LIST_WORKERS_REPLY
             }
@@ -446,8 +443,8 @@ impl ControlMessage {
                 leader_term: LeaderTerm(cur.get_u64()?),
             },
             Self::MSG_SUBMIT_CREATE => {
-                let req_bytes = cur.get_array::<{ SandboxCreateRequest::WIRE_LEN }>()?;
-                let request = SandboxCreateRequest::decode(&req_bytes)?;
+                let req_bytes = cur.get_array::<{ JobCreateRequest::WIRE_LEN }>()?;
+                let request = JobCreateRequest::decode(&req_bytes)?;
                 let image_digest = cur.get_array::<32>()?;
                 let wait_ready_ms = cur.get_u64()?;
                 Self::SubmitCreate {
@@ -457,10 +454,9 @@ impl ControlMessage {
                 }
             }
             Self::MSG_SUBMIT_CREATE_REPLY => {
-                let sandbox_id =
-                    SandboxId::from_le_bytes(cur.get_array::<{ SandboxId::WIRE_LEN }>()?);
+                let job_id = JobId::from_le_bytes(cur.get_array::<{ JobId::WIRE_LEN }>()?);
                 let deduplicated = cur.get_bool("submit_create_reply.deduplicated")?;
-                let state = SandboxState::from_u8(cur.get_u8()?)?;
+                let state = JobState::from_u8(cur.get_u8()?)?;
                 let worker_id = cur.get_u64()?;
                 let attempt = Attempt(cur.get_u32()?);
                 let epoch = PlacementEpoch(cur.get_u64()?);
@@ -476,7 +472,7 @@ impl ControlMessage {
                     }
                 };
                 Self::SubmitCreateReply {
-                    sandbox_id,
+                    job_id,
                     deduplicated,
                     state,
                     worker_id,
@@ -486,11 +482,11 @@ impl ControlMessage {
                     error,
                 }
             }
-            Self::MSG_TERMINATE_SANDBOX => Self::TerminateSandbox {
-                sandbox_id: SandboxId::from_le_bytes(cur.get_array::<{ SandboxId::WIRE_LEN }>()?),
+            Self::MSG_TERMINATE_JOB => Self::TerminateJob {
+                job_id: JobId::from_le_bytes(cur.get_array::<{ JobId::WIRE_LEN }>()?),
                 grace_ms: cur.get_u32()?,
             },
-            Self::MSG_TERMINATE_SANDBOX_REPLY => {
+            Self::MSG_TERMINATE_JOB_REPLY => {
                 let status = match cur.get_u8()? {
                     0 => TerminateRpcStatus::Delivered,
                     1 => TerminateRpcStatus::AlreadyExited,
@@ -503,16 +499,15 @@ impl ControlMessage {
                         });
                     }
                 };
-                Self::TerminateSandboxReply { status }
+                Self::TerminateJobReply { status }
             }
-            Self::MSG_QUERY_SANDBOX => Self::QuerySandbox {
-                sandbox_id: SandboxId::from_le_bytes(cur.get_array::<{ SandboxId::WIRE_LEN }>()?),
+            Self::MSG_QUERY_JOB => Self::QueryJob {
+                job_id: JobId::from_le_bytes(cur.get_array::<{ JobId::WIRE_LEN }>()?),
             },
-            Self::MSG_QUERY_SANDBOX_REPLY => {
+            Self::MSG_QUERY_JOB_REPLY => {
                 let found = cur.get_bool("query_sandbox_reply.found")?;
-                let sandbox_id =
-                    SandboxId::from_le_bytes(cur.get_array::<{ SandboxId::WIRE_LEN }>()?);
-                let state = SandboxState::from_u8(cur.get_u8()?)?;
+                let job_id = JobId::from_le_bytes(cur.get_array::<{ JobId::WIRE_LEN }>()?);
+                let state = JobState::from_u8(cur.get_u8()?)?;
                 let placement = match cur.get_u8()? {
                     0 => None,
                     1 => {
@@ -541,9 +536,9 @@ impl ControlMessage {
                     }
                 };
                 let exit_count = cur.get_u64()?;
-                Self::QuerySandboxReply {
+                Self::QueryJobReply {
                     found,
-                    sandbox_id,
+                    job_id,
                     state,
                     placement,
                     control_endpoint,
@@ -551,15 +546,14 @@ impl ControlMessage {
                     exit_count,
                 }
             }
-            Self::MSG_LIST_SANDBOXES => Self::ListSandboxes,
-            Self::MSG_LIST_SANDBOXES_REPLY => {
+            Self::MSG_LIST_JOBS => Self::ListJobs,
+            Self::MSG_LIST_JOBS_REPLY => {
                 let count = cur.get_u32()? as usize;
-                let mut sandboxes = Vec::with_capacity(count.min(4096));
+                let mut jobs = Vec::with_capacity(count.min(4096));
                 for _ in 0..count {
-                    let sandbox_id =
-                        SandboxId::from_le_bytes(cur.get_array::<{ SandboxId::WIRE_LEN }>()?);
+                    let job_id = JobId::from_le_bytes(cur.get_array::<{ JobId::WIRE_LEN }>()?);
                     let tenant_id = cur.get_u64()?;
-                    let state = SandboxState::from_u8(cur.get_u8()?)?;
+                    let state = JobState::from_u8(cur.get_u8()?)?;
                     let worker_id = cur.get_u64()?;
                     let attempt = Attempt(cur.get_u32()?);
                     let epoch = PlacementEpoch(cur.get_u64()?);
@@ -584,8 +578,8 @@ impl ControlMessage {
                             });
                         }
                     };
-                    sandboxes.push(SandboxSummary {
-                        sandbox_id,
+                    jobs.push(JobSummary {
+                        job_id,
                         tenant_id,
                         state,
                         worker_id,
@@ -596,7 +590,7 @@ impl ControlMessage {
                         exit_reason,
                     });
                 }
-                Self::ListSandboxesReply { sandboxes }
+                Self::ListJobsReply { jobs }
             }
             Self::MSG_LIST_WORKERS => Self::ListWorkers,
             Self::MSG_LIST_WORKERS_REPLY => {
@@ -623,7 +617,7 @@ impl ControlMessage {
                     let free_memory_mib = cur.get_u32()?;
                     let reclaimable = cur.get_bool("worker_summary.reclaimable")?;
                     let draining = cur.get_bool("worker_summary.draining")?;
-                    let active_sandboxes = cur.get_u32()?;
+                    let active_jobs = cur.get_u32()?;
                     workers.push(WorkerSummary {
                         worker_id,
                         identity,
@@ -636,7 +630,7 @@ impl ControlMessage {
                         free_memory_mib,
                         reclaimable,
                         draining,
-                        active_sandboxes,
+                        active_jobs,
                     });
                 }
                 Self::ListWorkersReply { workers }

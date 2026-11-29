@@ -5,7 +5,7 @@
 //! - Buffered WAL append ops/sec
 //! - Group-committed fsync WAL ops/sec across batch sizes (1, 16, 64, 256, 1024, 4096)
 //! - O(1) placement lookup latency (comparing `FastBuildHasher` compact map vs `RandomState`
-//!   and fat entry map across 1k, 10k, 100k live sandboxes)
+//!   and fat entry map across 1k, 10k, 100k live jobs)
 //! - Control-plane RPC frame encode/decode latency
 //!
 //! Run with: `cargo run --release -p rvisor-infra-log --example bench_log`
@@ -19,13 +19,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use rvisor_infra_log::rpc::ControlMessage;
-use rvisor_infra_log::{
-    FastBuildHasher, SandboxEntry, SandboxState, ShardLog, ShardLogConfig, SyncMode,
-};
+use rvisor_infra_log::{FastBuildHasher, JobEntry, JobState, ShardLog, ShardLogConfig, SyncMode};
 use rvisor_protocol::{
     AffinityHint, Attempt, BlobClass, BlobTag, CreateFlags, CreateMode, ExitReason, ExitRecord,
-    HashAlgorithm, JobTier, LeaderTerm, PlacementEpoch, PlacementRecord, PreemptionOutcome,
-    RECORD_VERSION, RequestId, SandboxCreateRequest, SandboxId,
+    HashAlgorithm, JobCreateRequest, JobId, JobKind, JobTier, LeaderTerm, PlacementEpoch,
+    PlacementRecord, PreemptionOutcome, RECORD_VERSION, RequestId,
 };
 
 struct TempDir(PathBuf);
@@ -55,10 +53,11 @@ fn req_id_from_u64(i: u64) -> RequestId {
 }
 
 #[inline]
-fn make_create(i: u64) -> SandboxCreateRequest {
-    SandboxCreateRequest {
+fn make_create(i: u64) -> JobCreateRequest {
+    JobCreateRequest {
         record_version: RECORD_VERSION,
         blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
+        kind: JobKind::Sandbox,
         shape_class: 1,
         tenant_id: (i & 0xFF) + 1,
         request_id: req_id_from_u64(i),
@@ -75,7 +74,7 @@ fn make_create(i: u64) -> SandboxCreateRequest {
         ),
         policy_id: 1,
         affinity_hint: AffinityHint::default(),
-        sandbox_id: SandboxId::ZERO,
+        job_id: JobId::ZERO,
     }
 }
 
@@ -121,7 +120,7 @@ fn bench_in_memory() {
         let sid = log2
             .append_create(term, make_create(i), 1_000)
             .unwrap()
-            .sandbox_id;
+            .job_id;
         log2.append_placement(
             term,
             PlacementRecord::assigned(sid, (i & 63) + 1, Attempt(1), PlacementEpoch(1), 1, i),
@@ -131,7 +130,7 @@ fn bench_in_memory() {
             term,
             ExitRecord {
                 record_version: RECORD_VERSION,
-                sandbox_id: sid,
+                job_id: sid,
                 reason: ExitReason::Exited,
                 worker_id: (i & 63) + 1,
                 epoch: PlacementEpoch(1),
@@ -145,7 +144,7 @@ fn bench_in_memory() {
     let dt = t0.elapsed();
     let total_records = cycles * 3;
     println!(
-        "in-memory full lifecycle (3x): {:>10.0} rec/s  ({:>6.1} ns/rec, {:>10.0} sandboxes/s, N={cycles})",
+        "in-memory full lifecycle (3x): {:>10.0} rec/s  ({:>6.1} ns/rec, {:>10.0} jobs/s, N={cycles})",
         total_records as f64 / dt.as_secs_f64(),
         dt.as_nanos() as f64 / total_records as f64,
         cycles as f64 / dt.as_secs_f64(),
@@ -229,17 +228,17 @@ fn bench_placement_lookups() {
         let mut log = ShardLog::in_memory(0, term);
         let mut sip_map: HashMap<u64, PlacementRecord, RandomState> =
             HashMap::with_capacity_and_hasher(n as usize, RandomState::new());
-        let mut fat_map: HashMap<u64, SandboxEntry, FastBuildHasher> =
+        let mut fat_map: HashMap<u64, JobEntry, FastBuildHasher> =
             HashMap::with_capacity_and_hasher(n as usize, FastBuildHasher::new());
 
         for i in 0..n {
             let req = make_create(i);
-            let sid = log.append_create(term, req, 1_000).unwrap().sandbox_id;
+            let sid = log.append_create(term, req, 1_000).unwrap().job_id;
             let p =
                 PlacementRecord::assigned(sid, (i & 127) + 1, Attempt(1), PlacementEpoch(1), 1, i);
             log.append_placement(term, p).unwrap();
             sip_map.insert(sid.sequence, p);
-            fat_map.insert(sid.sequence, log.sandbox(sid).unwrap().clone());
+            fat_map.insert(sid.sequence, log.job(sid).unwrap().clone());
         }
 
         // Precompute shuffled probe sequence using SplitMix64.
@@ -258,7 +257,7 @@ fn bench_placement_lookups() {
         let t0 = Instant::now();
         let mut acc = 0u64;
         for &seq in &probe_ids {
-            if let Some(p) = log.placement(SandboxId::new(0, seq)) {
+            if let Some(p) = log.placement(JobId::new(0, seq)) {
                 acc = acc.wrapping_add(p.worker_id);
             }
         }
@@ -276,7 +275,7 @@ fn bench_placement_lookups() {
         let dt_sip = t0.elapsed();
         black_box(acc);
 
-        // C: Fat HashMap<u64, SandboxEntry, FastBuildHasher> (without dedicated placement map).
+        // C: Fat HashMap<u64, JobEntry, FastBuildHasher> (without dedicated placement map).
         let t0 = Instant::now();
         let mut acc = 0u64;
         for &seq in &probe_ids {
@@ -320,9 +319,9 @@ fn bench_rpc() {
     );
 
     let reply = ControlMessage::SubmitCreateReply {
-        sandbox_id: SandboxId::new(0, 42),
+        job_id: JobId::new(0, 42),
         deduplicated: false,
-        state: SandboxState::Running,
+        state: JobState::Running,
         worker_id: 7,
         attempt: Attempt(1),
         epoch: PlacementEpoch(1),

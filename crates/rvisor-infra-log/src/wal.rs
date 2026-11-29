@@ -13,9 +13,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-use rvisor_protocol::{
-    ExitRecord, LeaderTerm, PlacementRecord, SandboxCreateRequest, SandboxId, ShardId,
-};
+use rvisor_protocol::{ExitRecord, JobCreateRequest, JobId, LeaderTerm, PlacementRecord, ShardId};
 
 use crate::error::LogError;
 use crate::util::crc32;
@@ -55,8 +53,8 @@ pub enum SyncMode {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum WalPayload {
     Create {
-        assigned_sandbox_id: SandboxId,
-        request: SandboxCreateRequest,
+        assigned_job_id: JobId,
+        request: JobCreateRequest,
     },
     Placement(PlacementRecord),
     Exit(ExitRecord),
@@ -354,17 +352,17 @@ fn encode_wal_frame(
     let payload_start = body_start + WAL_BODY_HEADER_LEN;
     let payload_len = match &record.payload {
         WalPayload::Create {
-            assigned_sandbox_id,
+            assigned_job_id,
             request,
         } => {
             out[body_start + 8] = WAL_KIND_CREATE;
             let req_bytes = request.encode()?;
-            out[payload_start..payload_start + SandboxId::WIRE_LEN]
-                .copy_from_slice(&assigned_sandbox_id.to_le_bytes());
-            out[payload_start + SandboxId::WIRE_LEN
-                ..payload_start + SandboxId::WIRE_LEN + SandboxCreateRequest::WIRE_LEN]
+            out[payload_start..payload_start + JobId::WIRE_LEN]
+                .copy_from_slice(&assigned_job_id.to_le_bytes());
+            out[payload_start + JobId::WIRE_LEN
+                ..payload_start + JobId::WIRE_LEN + JobCreateRequest::WIRE_LEN]
                 .copy_from_slice(&req_bytes);
-            SandboxId::WIRE_LEN + SandboxCreateRequest::WIRE_LEN
+            JobId::WIRE_LEN + JobCreateRequest::WIRE_LEN
         }
         WalPayload::Placement(p) => {
             out[body_start + 8] = WAL_KIND_PLACEMENT;
@@ -406,18 +404,18 @@ fn decode_wal_body(body: &[u8]) -> Result<WalRecord, LogError> {
     let payload_bytes = &body[WAL_BODY_HEADER_LEN..];
     let payload = match kind {
         WAL_KIND_CREATE => {
-            let expected = SandboxId::WIRE_LEN + SandboxCreateRequest::WIRE_LEN;
+            let expected = JobId::WIRE_LEN + JobCreateRequest::WIRE_LEN;
             if payload_bytes.len() != expected {
                 return Err(LogError::Corruption(format!(
                     "WAL create payload length mismatch: expected {expected}, got {}",
                     payload_bytes.len()
                 )));
             }
-            let assigned_sandbox_id =
-                SandboxId::from_le_bytes(payload_bytes[0..SandboxId::WIRE_LEN].try_into().unwrap());
-            let request = SandboxCreateRequest::decode(&payload_bytes[SandboxId::WIRE_LEN..])?;
+            let assigned_job_id =
+                JobId::from_le_bytes(payload_bytes[0..JobId::WIRE_LEN].try_into().unwrap());
+            let request = JobCreateRequest::decode(&payload_bytes[JobId::WIRE_LEN..])?;
             WalPayload::Create {
-                assigned_sandbox_id,
+                assigned_job_id,
                 request,
             }
         }

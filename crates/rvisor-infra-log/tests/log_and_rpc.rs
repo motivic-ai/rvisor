@@ -11,18 +11,18 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 
 use rvisor_infra_log::rpc::{
-    CONTROL_FRAME_MAGIC, ControlFrameHeader, ControlMessage, MAX_CONTROL_FRAME_PAYLOAD, RpcError,
-    SandboxSummary, TerminateRpcStatus, WorkerSummary, read_control_frame, read_frame_after_magic,
+    CONTROL_FRAME_MAGIC, ControlFrameHeader, ControlMessage, JobSummary, MAX_CONTROL_FRAME_PAYLOAD,
+    RpcError, TerminateRpcStatus, WorkerSummary, read_control_frame, read_frame_after_magic,
     write_control_frame,
 };
 use rvisor_infra_log::{
-    ExitOutcome, LogError, SandboxState, ShardLog, ShardLogConfig, SyncMode, route_shard,
+    ExitOutcome, JobState, LogError, ShardLog, ShardLogConfig, SyncMode, route_shard,
 };
 use rvisor_protocol::{
     AffinityHint, Attempt, BlobClass, BlobTag, CreateFlags, CreateMode, ExitReason, ExitRecord,
-    FRAME_MAGIC, FrameHeader, HashAlgorithm, HostArch, HostProbe, JobTier, JoinRequest, LeaderTerm,
-    LeaseTerm, PlacementEpoch, PlacementKind, PlacementRecord, PreemptionOutcome, RECORD_VERSION,
-    RequestId, SandboxCreateRequest, SandboxId, WireError, WorkerMessage,
+    FRAME_MAGIC, FrameHeader, HashAlgorithm, HostArch, HostProbe, JobCreateRequest, JobId, JobKind,
+    JobTier, JoinRequest, LeaderTerm, LeaseTerm, PlacementEpoch, PlacementKind, PlacementRecord,
+    PreemptionOutcome, RECORD_VERSION, RequestId, WireError, WorkerMessage,
 };
 
 struct TempDir(PathBuf);
@@ -43,10 +43,11 @@ impl Drop for TempDir {
     }
 }
 
-fn make_create(req_id: RequestId, deadline_unix_ms: u64) -> SandboxCreateRequest {
-    SandboxCreateRequest {
+fn make_create(req_id: RequestId, deadline_unix_ms: u64) -> JobCreateRequest {
+    JobCreateRequest {
         record_version: RECORD_VERSION,
         blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
+        kind: JobKind::Sandbox,
         shape_class: 3,
         tenant_id: 99,
         request_id: req_id,
@@ -68,19 +69,19 @@ fn make_create(req_id: RequestId, deadline_unix_ms: u64) -> SandboxCreateRequest
             region_id: 1,
             flags: 0,
         },
-        sandbox_id: SandboxId::ZERO,
+        job_id: JobId::ZERO,
     }
 }
 
-fn make_resume(req_id: RequestId, sid: SandboxId, deadline_unix_ms: u64) -> SandboxCreateRequest {
-    SandboxCreateRequest {
+fn make_resume(req_id: RequestId, sid: JobId, deadline_unix_ms: u64) -> JobCreateRequest {
+    JobCreateRequest {
         flags: CreateFlags::new(
             CreateMode::Resume,
             JobTier::General,
             PreemptionOutcome::Stop,
             false,
         ),
-        sandbox_id: sid,
+        job_id: sid,
         ..make_create(req_id, deadline_unix_ms)
     }
 }
@@ -93,27 +94,27 @@ fn sequence_counter_is_independent_of_log_index() {
     let c1 = log
         .append_create(term, make_create([1; 16], 10_000), 1_000)
         .unwrap();
-    assert_eq!(c1.sandbox_id, SandboxId::new(7, 1));
+    assert_eq!(c1.job_id, JobId::new(7, 1));
     assert_eq!(c1.log_index, 1);
 
     // Interleave placement, move intent, move abort, exit, and leader term advance.
     let p1 = log
         .append_placement(
             term,
-            PlacementRecord::assigned(c1.sandbox_id, 10, Attempt(1), PlacementEpoch(1), 1, 2),
+            PlacementRecord::assigned(c1.job_id, 10, Attempt(1), PlacementEpoch(1), 1, 2),
         )
         .unwrap();
     assert_eq!(p1.log_index, 2);
 
-    log.begin_move(term, c1.sandbox_id, 20, Attempt(1), 1, 3)
+    log.begin_move(term, c1.job_id, 20, Attempt(1), 1, 3)
         .unwrap();
-    log.abort_move(term, c1.sandbox_id).unwrap();
+    log.abort_move(term, c1.job_id).unwrap();
 
     log.append_exit(
         term,
         ExitRecord {
             record_version: RECORD_VERSION,
-            sandbox_id: c1.sandbox_id,
+            job_id: c1.job_id,
             reason: ExitReason::Exited,
             worker_id: 10,
             epoch: PlacementEpoch(1),
@@ -129,7 +130,7 @@ fn sequence_counter_is_independent_of_log_index() {
     let c2 = log
         .append_create(LeaderTerm(2), make_create([2; 16], 10_000), 2_500)
         .unwrap();
-    assert_eq!(c2.sandbox_id, SandboxId::new(7, 2));
+    assert_eq!(c2.job_id, JobId::new(7, 2));
     assert_eq!(c2.log_index, 7);
 }
 
@@ -141,15 +142,15 @@ fn move_intent_commit_abort_and_leader_takeover_fencing() {
     let s1 = log
         .append_create(term1, make_create([0xA1; 16], 50_000), 1_000)
         .unwrap()
-        .sandbox_id;
+        .job_id;
     let s2 = log
         .append_create(term1, make_create([0xA2; 16], 50_000), 1_000)
         .unwrap()
-        .sandbox_id;
+        .job_id;
     let s3 = log
         .append_create(term1, make_create([0xA3; 16], 50_000), 1_000)
         .unwrap()
-        .sandbox_id;
+        .job_id;
 
     let src1 = PlacementRecord::assigned(s1, 10, Attempt(1), PlacementEpoch(1), 100, 1);
     let src2 = PlacementRecord::assigned(s2, 10, Attempt(1), PlacementEpoch(1), 100, 2);
@@ -199,7 +200,7 @@ fn move_intent_commit_abort_and_leader_takeover_fencing() {
     // Source exit queued at original epoch 1 remains valid after move abort.
     let exit_s1 = ExitRecord {
         record_version: RECORD_VERSION,
-        sandbox_id: s1,
+        job_id: s1,
         reason: ExitReason::Exited,
         worker_id: 10,
         epoch: PlacementEpoch(1),
@@ -219,7 +220,7 @@ fn move_intent_commit_abort_and_leader_takeover_fencing() {
     // Non-terminal ExitReason::Moved matching current source placement does NOT mark exited.
     let moved_exit = ExitRecord {
         record_version: RECORD_VERSION,
-        sandbox_id: s2,
+        job_id: s2,
         reason: ExitReason::Moved,
         worker_id: 10,
         epoch: PlacementEpoch(1),
@@ -231,8 +232,8 @@ fn move_intent_commit_abort_and_leader_takeover_fencing() {
         log.append_exit(term1, moved_exit).unwrap(),
         ExitOutcome::NonTerminalMoved { .. }
     ));
-    assert_eq!(log.sandbox(s2).unwrap().state, SandboxState::Placed);
-    assert_eq!(log.sandbox(s2).unwrap().exit_count, 0);
+    assert_eq!(log.job(s2).unwrap().state, JobState::Placed);
+    assert_eq!(log.job(s2).unwrap().exit_count, 0);
 
     // Mismatched Assigned while MoveIntent is open must fail.
     assert!(matches!(
@@ -259,7 +260,7 @@ fn move_intent_commit_abort_and_leader_takeover_fencing() {
             term1,
             ExitRecord {
                 record_version: RECORD_VERSION,
-                sandbox_id: s2,
+                job_id: s2,
                 reason: ExitReason::Exited,
                 worker_id: 10,
                 epoch: PlacementEpoch(1),
@@ -280,7 +281,7 @@ fn move_intent_commit_abort_and_leader_takeover_fencing() {
     let term2 = LeaderTerm(2);
     let aborted = log.advance_leader_term(term2).unwrap();
     assert_eq!(aborted.len(), 1);
-    assert_eq!(aborted[0].sandbox_id, s3);
+    assert_eq!(aborted[0].job_id, s3);
     assert_eq!(aborted[0].kind, PlacementKind::MoveAborted);
     assert_eq!(aborted[0].epoch, PlacementEpoch(2));
 
@@ -306,7 +307,7 @@ fn move_intent_commit_abort_and_leader_takeover_fencing() {
     // Source exit at epoch 1 is still accepted under term2!
     let exit_s3 = ExitRecord {
         record_version: RECORD_VERSION,
-        sandbox_id: s3,
+        job_id: s3,
         reason: ExitReason::Signaled,
         worker_id: 10,
         epoch: PlacementEpoch(1),
@@ -327,7 +328,7 @@ fn source_exit_while_move_intent_open_clears_intent() {
     let sid = log
         .append_create(term, make_create([0xB1; 16], 10_000), 1_000)
         .unwrap()
-        .sandbox_id;
+        .job_id;
     log.append_placement(
         term,
         PlacementRecord::assigned(sid, 1, Attempt(1), PlacementEpoch(1), 1, 1),
@@ -338,7 +339,7 @@ fn source_exit_while_move_intent_open_clears_intent() {
     // Source exits before freeze/commit.
     let exit = ExitRecord {
         record_version: RECORD_VERSION,
-        sandbox_id: sid,
+        job_id: sid,
         reason: ExitReason::Exited,
         worker_id: 1,
         epoch: PlacementEpoch(1),
@@ -364,7 +365,7 @@ fn resume_wrong_shard_and_idempotent_resume_retry() {
     let mut log = ShardLog::in_memory(4, term);
 
     // Wrong shard rejected.
-    let wrong_shard = make_resume([0xC1; 16], SandboxId::new(9, 1), 10_000);
+    let wrong_shard = make_resume([0xC1; 16], JobId::new(9, 1), 10_000);
     assert!(matches!(
         log.append_create(term, wrong_shard, 1_000).unwrap_err(),
         LogError::WrongShard {
@@ -374,17 +375,17 @@ fn resume_wrong_shard_and_idempotent_resume_retry() {
     ));
 
     // Sequence 0 rejected.
-    let zero_seq = make_resume([0xC2; 16], SandboxId::new(4, 0), 10_000);
+    let zero_seq = make_resume([0xC2; 16], JobId::new(4, 0), 10_000);
     assert!(matches!(
         log.append_create(term, zero_seq, 1_000).unwrap_err(),
-        LogError::InvalidSandboxId(_)
+        LogError::InvalidJobId(_)
     ));
 
     // Create, place, exit, resume, and retry the exact same resume RequestId while live.
     let sid = log
         .append_create(term, make_create([0xC3; 16], 10_000), 1_000)
         .unwrap()
-        .sandbox_id;
+        .job_id;
     log.append_placement(
         term,
         PlacementRecord::assigned(sid, 1, Attempt(1), PlacementEpoch(1), 1, 1),
@@ -394,7 +395,7 @@ fn resume_wrong_shard_and_idempotent_resume_retry() {
         term,
         ExitRecord {
             record_version: RECORD_VERSION,
-            sandbox_id: sid,
+            job_id: sid,
             reason: ExitReason::Exited,
             worker_id: 1,
             epoch: PlacementEpoch(1),
@@ -408,17 +409,17 @@ fn resume_wrong_shard_and_idempotent_resume_retry() {
     let resume_req = make_resume([0xC4; 16], sid, 10_000);
     let r1 = log.append_create(term, resume_req, 3_000).unwrap();
     assert!(!r1.deduplicated);
-    assert_eq!(r1.sandbox_id, sid);
+    assert_eq!(r1.job_id, sid);
 
-    // Retrying the exact same resume RequestId returns deduplicated hit (not SandboxAlreadyLive).
+    // Retrying the exact same resume RequestId returns deduplicated hit (not JobAlreadyLive).
     let r2 = log.append_create(term, resume_req, 3_500).unwrap();
     assert!(r2.deduplicated);
-    assert_eq!(r2.sandbox_id, sid);
+    assert_eq!(r2.job_id, sid);
 
     // Stale exit from incarnation 1 must be rejected while incarnation 2 is live.
     let stale_inc1_exit = ExitRecord {
         record_version: RECORD_VERSION,
-        sandbox_id: sid,
+        job_id: sid,
         reason: ExitReason::Exited,
         worker_id: 1,
         epoch: PlacementEpoch(1),
@@ -439,7 +440,7 @@ fn resume_wrong_shard_and_idempotent_resume_retry() {
     .unwrap();
     let inc2_exit = ExitRecord {
         record_version: RECORD_VERSION,
-        sandbox_id: sid,
+        job_id: sid,
         reason: ExitReason::Killed,
         worker_id: 2,
         epoch: PlacementEpoch(2),
@@ -451,7 +452,7 @@ fn resume_wrong_shard_and_idempotent_resume_retry() {
         log.append_exit(term, inc2_exit).unwrap(),
         ExitOutcome::Recorded { exit_count: 1, .. }
     ));
-    let entry = log.sandbox(sid).unwrap();
+    let entry = log.job(sid).unwrap();
     assert_eq!(entry.incarnation, 2);
     assert_eq!(entry.exit_count, 1);
     assert_eq!(entry.total_exits, 2);
@@ -469,18 +470,9 @@ fn wal_crash_recovery_reopen_and_compaction_dedup_retention() {
 
     let (s1, s2, s3) = {
         let mut log = ShardLog::open(&tmp.0, shard, term1).unwrap();
-        let s1 = log
-            .append_create(term1, req_short, 1_000)
-            .unwrap()
-            .sandbox_id;
-        let s2 = log
-            .append_create(term1, req_exact, 1_000)
-            .unwrap()
-            .sandbox_id;
-        let s3 = log
-            .append_create(term1, req_long, 1_000)
-            .unwrap()
-            .sandbox_id;
+        let s1 = log.append_create(term1, req_short, 1_000).unwrap().job_id;
+        let s2 = log.append_create(term1, req_exact, 1_000).unwrap().job_id;
+        let s3 = log.append_create(term1, req_long, 1_000).unwrap().job_id;
 
         log.append_placement(
             term1,
@@ -499,7 +491,7 @@ fn wal_crash_recovery_reopen_and_compaction_dedup_retention() {
             term1,
             ExitRecord {
                 record_version: RECORD_VERSION,
-                sandbox_id: s1,
+                job_id: s1,
                 reason: ExitReason::Exited,
                 worker_id: 10,
                 epoch: PlacementEpoch(1),
@@ -518,13 +510,13 @@ fn wal_crash_recovery_reopen_and_compaction_dedup_retention() {
         // Persisted leader term wins over initial_leader_term on recovery.
         assert_eq!(log.leader_term(), term1);
         assert_eq!(log.next_sequence(), 4);
-        assert_eq!(log.sandbox(s1).unwrap().state, SandboxState::Exited);
-        assert_eq!(log.sandbox(s1).unwrap().exit_count, 1);
+        assert_eq!(log.job(s1).unwrap().state, JobState::Exited);
+        assert_eq!(log.job(s1).unwrap().exit_count, 1);
         assert_eq!(log.placement(s1), None);
         assert_eq!(log.placement(s2).unwrap().worker_id, 20);
         assert_eq!(log.open_move_intent(s2).unwrap().worker_id, 30);
         assert_eq!(log.next_placement_epoch(s2), Some(PlacementEpoch(3)));
-        assert_eq!(log.sandbox(s3).unwrap().state, SandboxState::Pending);
+        assert_eq!(log.job(s3).unwrap().state, JobState::Pending);
 
         // Compact at t = 6_000:
         // - req_short (deadline 5_000 < 6_000) -> pruned
@@ -533,40 +525,40 @@ fn wal_crash_recovery_reopen_and_compaction_dedup_retention() {
         let stats = log.compact(6_000).unwrap();
         assert_eq!(stats.pruned_dedup_entries, 1);
         assert_eq!(stats.retained_dedup_entries, 2);
-        assert_eq!(stats.sandbox_count, 3);
+        assert_eq!(stats.job_count, 3);
         assert_eq!(log.dedup_len(), 2);
 
         // Append more mutations AFTER compaction so reopen must replay snapshot + WAL tail.
         let term2 = LeaderTerm(2);
         let aborted = log.advance_leader_term(term2).unwrap();
         assert_eq!(aborted.len(), 1);
-        assert_eq!(aborted[0].sandbox_id, s2);
+        assert_eq!(aborted[0].job_id, s2);
 
         let s4 = log
             .append_create(term2, make_create([0xD4; 16], 30_000), 6_000)
             .unwrap()
-            .sandbox_id;
-        assert_eq!(s4, SandboxId::new(shard, 4));
+            .job_id;
+        assert_eq!(s4, JobId::new(shard, 4));
     }
 
     // Reopen after snapshot + post-compaction WAL tail.
     {
         let mut log = ShardLog::open(&tmp.0, shard, LeaderTerm(1)).unwrap();
         assert_eq!(log.leader_term(), LeaderTerm(2));
-        assert_eq!(log.sandbox_count(), 4);
+        assert_eq!(log.job_count(), 4);
         assert_eq!(log.open_move_intent(s2), None);
         assert_eq!(log.placement(s2).unwrap().worker_id, 20);
         assert_eq!(log.next_placement_epoch(s2), Some(PlacementEpoch(3)));
 
-        // Unexpired dedup entry req_long survived compaction + reopen -> exact original SandboxId.
+        // Unexpired dedup entry req_long survived compaction + reopen -> exact original JobId.
         let retry_long = log.append_create(LeaderTerm(2), req_long, 15_000).unwrap();
         assert!(retry_long.deduplicated);
-        assert_eq!(retry_long.sandbox_id, s3);
+        assert_eq!(retry_long.job_id, s3);
 
         // Exact-boundary entry req_exact survived compaction at t=6_000 -> works at 6_000, refused at 6_001.
         let retry_exact = log.append_create(LeaderTerm(2), req_exact, 6_000).unwrap();
         assert!(retry_exact.deduplicated);
-        assert_eq!(retry_exact.sandbox_id, s2);
+        assert_eq!(retry_exact.job_id, s2);
         assert!(matches!(
             log.append_create(LeaderTerm(2), req_exact, 6_001)
                 .unwrap_err(),
@@ -579,7 +571,7 @@ fn wal_crash_recovery_reopen_and_compaction_dedup_retention() {
                 .unwrap_err(),
             LogError::RequestExpired { .. }
         ));
-        assert_eq!(log.sandbox_count(), 4);
+        assert_eq!(log.job_count(), 4);
     }
 }
 
@@ -613,13 +605,13 @@ fn wal_recovers_from_torn_tail_and_detects_crc_corruption() {
     // Reopen truncates torn tail and recovers both committed records intact.
     {
         let mut log = ShardLog::open(&tmp.0, 0, term).unwrap();
-        assert_eq!(log.sandbox_count(), 2);
+        assert_eq!(log.job_count(), 2);
         assert_eq!(fs::metadata(&wal_path).unwrap().len(), valid_len);
         // Subsequent appends continue seamlessly.
         let c3 = log
             .append_create(term, make_create([0xE3; 16], 10_000), 2_000)
             .unwrap();
-        assert_eq!(c3.sandbox_id, SandboxId::new(0, 3));
+        assert_eq!(c3.job_id, JobId::new(0, 3));
     }
 
     // Flip a byte inside a complete WAL record -> CRC mismatch detected as Corruption.
@@ -655,7 +647,7 @@ fn wal_reopen_skips_entries_already_in_snapshot_if_wal_not_rotated() {
 
     let recovered = ShardLog::open(&tmp.0, 0, term).unwrap();
     assert_eq!(recovered.log_index(), 2);
-    assert_eq!(recovered.sandbox_count(), 2);
+    assert_eq!(recovered.job_count(), 2);
     assert_eq!(recovered.next_sequence(), 3);
 }
 
@@ -667,14 +659,14 @@ fn route_shard_is_deterministic_and_pins_resumes() {
     assert_eq!(s_a, s_b);
     assert!(s_a < 16);
 
-    let resume = make_resume([0x88; 16], SandboxId::new(11, 42), 10_000);
+    let resume = make_resume([0x88; 16], JobId::new(11, 42), 10_000);
     assert_eq!(route_shard(&resume, 16), 11);
 }
 
 #[test]
 fn rpc_round_trips_all_control_messages_and_rejects_malformed_frames() {
     let placement = PlacementRecord::assigned(
-        SandboxId::new(2, 9),
+        JobId::new(2, 9),
         100,
         Attempt(3),
         PlacementEpoch(4),
@@ -683,7 +675,7 @@ fn rpc_round_trips_all_control_messages_and_rejects_malformed_frames() {
     );
     let exit = ExitRecord {
         record_version: RECORD_VERSION,
-        sandbox_id: SandboxId::new(2, 9),
+        job_id: JobId::new(2, 9),
         reason: ExitReason::Signaled,
         worker_id: 100,
         epoch: PlacementEpoch(4),
@@ -704,9 +696,9 @@ fn rpc_round_trips_all_control_messages_and_rejects_malformed_frames() {
             wait_ready_ms: 5_000,
         },
         ControlMessage::SubmitCreateReply {
-            sandbox_id: SandboxId::new(2, 9),
+            job_id: JobId::new(2, 9),
             deduplicated: true,
-            state: SandboxState::Running,
+            state: JobState::Running,
             worker_id: 100,
             attempt: Attempt(1),
             epoch: PlacementEpoch(1),
@@ -714,59 +706,59 @@ fn rpc_round_trips_all_control_messages_and_rejects_malformed_frames() {
             error: None,
         },
         ControlMessage::SubmitCreateReply {
-            sandbox_id: SandboxId::ZERO,
+            job_id: JobId::ZERO,
             deduplicated: false,
-            state: SandboxState::Pending,
+            state: JobState::Pending,
             worker_id: 0,
             attempt: Attempt(0),
             epoch: PlacementEpoch(0),
             control_endpoint: String::new(),
             error: Some("no eligible workers".into()),
         },
-        ControlMessage::TerminateSandbox {
-            sandbox_id: SandboxId::new(2, 9),
+        ControlMessage::TerminateJob {
+            job_id: JobId::new(2, 9),
             grace_ms: 2_500,
         },
-        ControlMessage::TerminateSandboxReply {
+        ControlMessage::TerminateJobReply {
             status: TerminateRpcStatus::Delivered,
         },
-        ControlMessage::TerminateSandboxReply {
+        ControlMessage::TerminateJobReply {
             status: TerminateRpcStatus::AlreadyExited,
         },
-        ControlMessage::TerminateSandboxReply {
+        ControlMessage::TerminateJobReply {
             status: TerminateRpcStatus::NotFound,
         },
-        ControlMessage::TerminateSandboxReply {
+        ControlMessage::TerminateJobReply {
             status: TerminateRpcStatus::Error("worker unreachable".into()),
         },
-        ControlMessage::QuerySandbox {
-            sandbox_id: SandboxId::new(2, 9),
+        ControlMessage::QueryJob {
+            job_id: JobId::new(2, 9),
         },
-        ControlMessage::QuerySandboxReply {
+        ControlMessage::QueryJobReply {
             found: true,
-            sandbox_id: SandboxId::new(2, 9),
-            state: SandboxState::Exited,
+            job_id: JobId::new(2, 9),
+            state: JobState::Exited,
             placement: Some(placement),
             control_endpoint: "/run/warden-9.sock".into(),
             exit: Some(exit),
             exit_count: 1,
         },
-        ControlMessage::QuerySandboxReply {
+        ControlMessage::QueryJobReply {
             found: false,
-            sandbox_id: SandboxId::new(2, 404),
-            state: SandboxState::Pending,
+            job_id: JobId::new(2, 404),
+            state: JobState::Pending,
             placement: None,
             control_endpoint: String::new(),
             exit: None,
             exit_count: 0,
         },
-        ControlMessage::ListSandboxes,
-        ControlMessage::ListSandboxesReply {
-            sandboxes: vec![
-                SandboxSummary {
-                    sandbox_id: SandboxId::new(2, 9),
+        ControlMessage::ListJobs,
+        ControlMessage::ListJobsReply {
+            jobs: vec![
+                JobSummary {
+                    job_id: JobId::new(2, 9),
                     tenant_id: 99,
-                    state: SandboxState::Exited,
+                    state: JobState::Exited,
                     worker_id: 100,
                     attempt: Attempt(3),
                     epoch: PlacementEpoch(4),
@@ -774,10 +766,10 @@ fn rpc_round_trips_all_control_messages_and_rejects_malformed_frames() {
                     exit_code: Some(0),
                     exit_reason: Some(ExitReason::Exited),
                 },
-                SandboxSummary {
-                    sandbox_id: SandboxId::new(2, 10),
+                JobSummary {
+                    job_id: JobId::new(2, 10),
                     tenant_id: 100,
-                    state: SandboxState::Running,
+                    state: JobState::Running,
                     worker_id: 101,
                     attempt: Attempt(1),
                     epoch: PlacementEpoch(1),
@@ -801,7 +793,7 @@ fn rpc_round_trips_all_control_messages_and_rejects_malformed_frames() {
                 free_memory_mib: 12_288,
                 reclaimable: false,
                 draining: false,
-                active_sandboxes: 4,
+                active_jobs: 4,
             }],
         },
     ];
@@ -919,7 +911,7 @@ fn rpc_multiplexes_rvsc_and_rvsp_on_same_ephemeral_tcp_listener() {
                 let msg = WorkerMessage::decode_payload(hdr.msg_type, &payload).unwrap();
                 assert!(matches!(msg, WorkerMessage::JoinRequest(_)));
                 let ack = WorkerMessage::ExitAck {
-                    sandbox_id: SandboxId::new(3, 1),
+                    job_id: JobId::new(3, 1),
                 };
                 stream
                     .write_all(&ack.encode_frame(hdr.correlation_id).unwrap())
@@ -977,7 +969,7 @@ fn rpc_multiplexes_rvsc_and_rvsp_on_same_ephemeral_tcp_listener() {
         assert_eq!(
             resp,
             WorkerMessage::ExitAck {
-                sandbox_id: SandboxId::new(3, 1),
+                job_id: JobId::new(3, 1),
             }
         );
     }
@@ -1014,7 +1006,7 @@ fn leader_term_future_and_non_monotonic_advance_rejected() {
             got: LeaderTerm(6)
         }
     ));
-    assert_eq!(log.sandbox_count(), 0);
+    assert_eq!(log.job_count(), 0);
 }
 
 #[test]
@@ -1044,7 +1036,7 @@ fn snapshot_corruption_wrong_shard_and_buffered_drop_flush() {
 
     // Correct shard recovers the dropped buffered record.
     let log = ShardLog::open(&tmp.0, 3, term).unwrap();
-    assert_eq!(log.sandbox_count(), 1);
+    assert_eq!(log.job_count(), 1);
     let snap = log.encode_snapshot().unwrap();
     drop(log);
 

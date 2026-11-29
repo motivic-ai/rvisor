@@ -11,8 +11,8 @@ mod wal;
 
 pub use error::LogError;
 pub use log::{
-    CompactionStats, CreateOutcome, DedupEntry, ExitOutcome, PlacementOutcome, SandboxEntry,
-    SandboxState, ShardLog, ShardLogConfig, route_shard,
+    CompactionStats, CreateOutcome, DedupEntry, ExitOutcome, JobEntry, JobState, LiveJobRoot,
+    PlacementOutcome, ShardLog, ShardLogConfig, route_shard,
 };
 pub use util::{FastBuildHasher, FastHasher};
 pub use wal::SyncMode;

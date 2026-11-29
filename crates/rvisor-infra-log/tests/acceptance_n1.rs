@@ -2,17 +2,18 @@
 
 //! Acceptance tests for Package N1 (`rvisor-infra-log` single-node v0).
 
-use rvisor_infra_log::{ExitOutcome, LogError, SandboxState, ShardLog};
+use rvisor_infra_log::{ExitOutcome, JobState, LogError, ShardLog};
 use rvisor_protocol::{
     AffinityHint, Attempt, BlobClass, BlobTag, CreateFlags, CreateMode, ExitReason, ExitRecord,
-    HashAlgorithm, JobTier, LeaderTerm, PlacementEpoch, PlacementRecord, PreemptionOutcome,
-    RECORD_VERSION, RequestId, SandboxCreateRequest, SandboxId,
+    HashAlgorithm, JobCreateRequest, JobId, JobKind, JobTier, LeaderTerm, PlacementEpoch,
+    PlacementRecord, PreemptionOutcome, RECORD_VERSION, RequestId,
 };
 
-fn make_create_request(req_id: RequestId, deadline_unix_ms: u64) -> SandboxCreateRequest {
-    SandboxCreateRequest {
+fn make_create_request(req_id: RequestId, deadline_unix_ms: u64) -> JobCreateRequest {
+    JobCreateRequest {
         record_version: RECORD_VERSION,
         blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
+        kind: JobKind::Sandbox,
         shape_class: 1,
         tenant_id: 42,
         request_id: req_id,
@@ -29,18 +30,19 @@ fn make_create_request(req_id: RequestId, deadline_unix_ms: u64) -> SandboxCreat
         ),
         policy_id: 7,
         affinity_hint: AffinityHint::default(),
-        sandbox_id: SandboxId::ZERO,
+        job_id: JobId::ZERO,
     }
 }
 
 fn make_resume_request(
     req_id: RequestId,
-    sandbox_id: SandboxId,
+    job_id: JobId,
     deadline_unix_ms: u64,
-) -> SandboxCreateRequest {
-    SandboxCreateRequest {
+) -> JobCreateRequest {
+    JobCreateRequest {
         record_version: RECORD_VERSION,
         blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
+        kind: JobKind::Sandbox,
         shape_class: 1,
         tenant_id: 42,
         request_id: req_id,
@@ -57,12 +59,12 @@ fn make_resume_request(
         ),
         policy_id: 7,
         affinity_hint: AffinityHint::default(),
-        sandbox_id,
+        job_id,
     }
 }
 
 #[test]
-fn n1_create_assigns_monotonic_sandbox_id_and_deduplicates_retries() {
+fn n1_create_assigns_monotonic_job_id_and_deduplicates_retries() {
     let shard = 3;
     let term = LeaderTerm(1);
     let mut log = ShardLog::in_memory(shard, term);
@@ -78,24 +80,24 @@ fn n1_create_assigns_monotonic_sandbox_id_and_deduplicates_retries() {
     assert!(!out1.deduplicated);
     assert!(!out2.deduplicated);
     assert!(!out3.deduplicated);
-    assert_eq!(out1.sandbox_id, SandboxId::new(shard, 1));
-    assert_eq!(out2.sandbox_id, SandboxId::new(shard, 2));
-    assert_eq!(out3.sandbox_id, SandboxId::new(shard, 3));
-    assert!(out1.sandbox_id.sequence < out2.sandbox_id.sequence);
-    assert!(out2.sandbox_id.sequence < out3.sandbox_id.sequence);
+    assert_eq!(out1.job_id, JobId::new(shard, 1));
+    assert_eq!(out2.job_id, JobId::new(shard, 2));
+    assert_eq!(out3.job_id, JobId::new(shard, 3));
+    assert!(out1.job_id.sequence < out2.job_id.sequence);
+    assert!(out2.job_id.sequence < out3.job_id.sequence);
 
-    // Retry req1 strictly before deadline and right at deadline -> exact same SandboxId,
+    // Retry req1 strictly before deadline and right at deadline -> exact same JobId,
     // without allocating a new sandbox.
     let retry_before = log.append_create(term, req1, 4_999).unwrap();
     assert!(retry_before.deduplicated);
-    assert_eq!(retry_before.sandbox_id, out1.sandbox_id);
-    assert_eq!(log.sandbox_count(), 3);
+    assert_eq!(retry_before.job_id, out1.job_id);
+    assert_eq!(log.job_count(), 3);
     assert_eq!(log.next_sequence(), 4);
 
     let retry_at_deadline = log.append_create(term, req1, 5_000).unwrap();
     assert!(retry_at_deadline.deduplicated);
-    assert_eq!(retry_at_deadline.sandbox_id, out1.sandbox_id);
-    assert_eq!(log.sandbox_count(), 3);
+    assert_eq!(retry_at_deadline.job_id, out1.job_id);
+    assert_eq!(log.job_count(), 3);
 
     // Retry req1 after its deadline -> refused cleanly, no new sandbox allocated.
     let err = log.append_create(term, req1, 5_001).unwrap_err();
@@ -103,12 +105,12 @@ fn n1_create_assigns_monotonic_sandbox_id_and_deduplicates_retries() {
         matches!(err, LogError::RequestExpired { .. }),
         "got: {err:?}"
     );
-    assert_eq!(log.sandbox_count(), 3);
+    assert_eq!(log.job_count(), 3);
     assert_eq!(log.next_sequence(), 4);
 }
 
 #[test]
-fn n1_resume_prevents_concurrent_duplicate_live_sandbox() {
+fn n1_resume_prevents_concurrent_duplicate_live_job() {
     let shard = 5;
     let term = LeaderTerm(1);
     let mut log = ShardLog::in_memory(shard, term);
@@ -117,7 +119,7 @@ fn n1_resume_prevents_concurrent_duplicate_live_sandbox() {
     let created = log
         .append_create(term, make_create_request([0x10; 16], 10_000), 1_000)
         .unwrap();
-    let sid = created.sandbox_id;
+    let sid = created.job_id;
     let placement =
         PlacementRecord::assigned(sid, 101, Attempt(1), PlacementEpoch(1), 0x1111, 0x2222);
     log.append_placement(term, placement).unwrap();
@@ -126,15 +128,15 @@ fn n1_resume_prevents_concurrent_duplicate_live_sandbox() {
     let live_resume = make_resume_request([0x11; 16], sid, 10_000);
     let err = log.append_create(term, live_resume, 2_000).unwrap_err();
     assert!(
-        matches!(err, LogError::SandboxAlreadyLive(id) if id == sid),
-        "expected SandboxAlreadyLive, got: {err:?}"
+        matches!(err, LogError::JobAlreadyLive(id) if id == sid),
+        "expected JobAlreadyLive, got: {err:?}"
     );
-    assert_eq!(log.sandbox(sid).unwrap().state, SandboxState::Placed);
+    assert_eq!(log.job(sid).unwrap().state, JobState::Placed);
 
     // Record a valid terminal exit for the current placement.
     let exit = ExitRecord {
         record_version: RECORD_VERSION,
-        sandbox_id: sid,
+        job_id: sid,
         reason: ExitReason::Exited,
         worker_id: 101,
         epoch: PlacementEpoch(1),
@@ -147,16 +149,16 @@ fn n1_resume_prevents_concurrent_duplicate_live_sandbox() {
         exit_out,
         ExitOutcome::Recorded { exit_count: 1, .. }
     ));
-    assert_eq!(log.sandbox(sid).unwrap().state, SandboxState::Exited);
+    assert_eq!(log.job(sid).unwrap().state, JobState::Exited);
     assert_eq!(log.placement(sid), None);
 
-    // Now resume succeeds and preserves the exact same SandboxId.
+    // Now resume succeeds and preserves the exact same JobId.
     let resumed = log
         .append_create(term, make_resume_request([0x12; 16], sid, 10_000), 4_000)
         .unwrap();
     assert!(!resumed.deduplicated);
-    assert_eq!(resumed.sandbox_id, sid);
-    assert_eq!(log.sandbox(sid).unwrap().state, SandboxState::Pending);
+    assert_eq!(resumed.job_id, sid);
+    assert_eq!(log.job(sid).unwrap().state, JobState::Pending);
     assert_eq!(log.next_placement_epoch(sid), Some(PlacementEpoch(2)));
 
     // Re-placing the resumed sandbox advances epoch cleanly.
@@ -168,7 +170,7 @@ fn n1_resume_prevents_concurrent_duplicate_live_sandbox() {
     // Concurrent second resume while resumed sandbox is live again -> rejected.
     let dup_resume = make_resume_request([0x13; 16], sid, 10_000);
     let err2 = log.append_create(term, dup_resume, 4_500).unwrap_err();
-    assert!(matches!(err2, LogError::SandboxAlreadyLive(id) if id == sid));
+    assert!(matches!(err2, LogError::JobAlreadyLive(id) if id == sid));
 }
 
 #[test]
@@ -180,7 +182,7 @@ fn n1_placement_lookup_and_stale_leader_term_fencing() {
     let created = log
         .append_create(term1, make_create_request([0x20; 16], 10_000), 1_000)
         .unwrap();
-    let sid = created.sandbox_id;
+    let sid = created.job_id;
     assert_eq!(log.placement(sid), None);
 
     let placement = PlacementRecord::assigned(
@@ -239,7 +241,7 @@ fn n1_placement_lookup_and_stale_leader_term_fencing() {
             term1,
             ExitRecord {
                 record_version: RECORD_VERSION,
-                sandbox_id: sid,
+                job_id: sid,
                 reason: ExitReason::Exited,
                 worker_id: 77,
                 epoch: PlacementEpoch(1),
@@ -261,7 +263,7 @@ fn n1_placement_lookup_and_stale_leader_term_fencing() {
     let ok_create = log
         .append_create(term2, make_create_request([0x21; 16], 10_000), 2_000)
         .unwrap();
-    assert_eq!(ok_create.sandbox_id, SandboxId::new(shard, 2));
+    assert_eq!(ok_create.job_id, JobId::new(shard, 2));
 }
 
 #[test]
@@ -273,7 +275,7 @@ fn n1_exit_accepted_only_for_current_placement_and_recorded_once() {
     let sid = log
         .append_create(term, make_create_request([0x30; 16], 10_000), 1_000)
         .unwrap()
-        .sandbox_id;
+        .job_id;
 
     // Initial placement on worker 10 at epoch 1, then re-placed on worker 20 at epoch 2.
     log.append_placement(
@@ -290,7 +292,7 @@ fn n1_exit_accepted_only_for_current_placement_and_recorded_once() {
     // (1) Wrong worker_id, stale PlacementEpoch, or wrong Attempt -> rejected; sandbox stays live.
     let wrong_worker = ExitRecord {
         record_version: RECORD_VERSION,
-        sandbox_id: sid,
+        job_id: sid,
         reason: ExitReason::Exited,
         worker_id: 99,
         epoch: PlacementEpoch(2),
@@ -305,7 +307,7 @@ fn n1_exit_accepted_only_for_current_placement_and_recorded_once() {
 
     let stale_epoch = ExitRecord {
         record_version: RECORD_VERSION,
-        sandbox_id: sid,
+        job_id: sid,
         reason: ExitReason::Exited,
         worker_id: 10,
         epoch: PlacementEpoch(1),
@@ -320,7 +322,7 @@ fn n1_exit_accepted_only_for_current_placement_and_recorded_once() {
 
     let wrong_attempt = ExitRecord {
         record_version: RECORD_VERSION,
-        sandbox_id: sid,
+        job_id: sid,
         reason: ExitReason::Exited,
         worker_id: 20,
         epoch: PlacementEpoch(2),
@@ -334,14 +336,14 @@ fn n1_exit_accepted_only_for_current_placement_and_recorded_once() {
     ));
 
     // Sandbox must still be live on current placement.
-    assert_eq!(log.sandbox(sid).unwrap().state, SandboxState::Placed);
-    assert_eq!(log.sandbox(sid).unwrap().exit_count, 0);
+    assert_eq!(log.job(sid).unwrap().state, JobState::Placed);
+    assert_eq!(log.job(sid).unwrap().exit_count, 0);
     assert_eq!(log.placement(sid).unwrap().worker_id, 20);
 
     // (2) Exit matching current (worker_id, attempt, epoch) -> accepted and persisted.
     let valid_exit = ExitRecord {
         record_version: RECORD_VERSION,
-        sandbox_id: sid,
+        job_id: sid,
         reason: ExitReason::Exited,
         worker_id: 20,
         epoch: PlacementEpoch(2),
@@ -358,8 +360,8 @@ fn n1_exit_accepted_only_for_current_placement_and_recorded_once() {
             ..
         } if record == valid_exit
     ));
-    let entry = log.sandbox(sid).unwrap();
-    assert_eq!(entry.state, SandboxState::Exited);
+    let entry = log.job(sid).unwrap();
+    assert_eq!(entry.state, JobState::Exited);
     assert_eq!(entry.last_exit, Some(valid_exit));
     assert_eq!(entry.exit_count, 1);
     assert_eq!(log.placement(sid), None);
@@ -383,6 +385,6 @@ fn n1_exit_accepted_only_for_current_placement_and_recorded_once() {
             exit_count: 1,
         }
     );
-    assert_eq!(log.sandbox(sid).unwrap().exit_count, 1);
+    assert_eq!(log.job(sid).unwrap().exit_count, 1);
     assert_eq!(log.log_index(), log_idx_before_retry);
 }
