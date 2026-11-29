@@ -26,22 +26,18 @@
 - **Wave 3 (PR #248, merged `1a7dca9`):** `rvisor-infra-data` locks on `rvisor_lease::LeaseEngine`, `rvisor_infra_log::raft` binding (`src/raft_log.rs`; in-process 3-node tests), pipelined durable bursts sharing one `fdatasync`, disk-backed WAL, slice-by-16 CRC32C, Valkey 7.2 / NATS 2.10 comparator suite (`tests/comparator_bench.rs`, `COMPARATOR_BENCHMARKS.md`). A non-author review found 1 blocking + 2 non-blocking bugs, fixed before merge (mixed-sign `CounterAdd` bursts broke regional PN totals after replay; errors reported for already-durable burst runs after a failed fsync; compaction failing after `rename` resumed on the unlinked file).
   - Verify: `cargo test -p rvisor-infra-data` -> 5 unit + 1 bench smoke + 33 integration + 3 raft = 42 passed, 0 failed; `cargo xtask e2e` at `fbdce1a` -> 49/49 Python unit, 27 passed / 0 skipped / 0 failed live (run by the data lead on the WSL2 host; recorded on PR #248).
   - Real NVMe (issue 255, rented 4-vCPU machine, `fbdce1a`): `COMPARATOR_BENCHMARKS.md` "Rented NVMe run".
----
-
-## 2. In Flight
-
-State at the third data lead's start (2026-11-29). Every branch named is pushed.
-
-Merged since the last version of this file, now part of "State on `main`":
-
 - **PR #296 (`2d59ff1`): Raft mode in the binary; hand-rolled `ReplicateLogBatch` replication removed.** `--node-id`, `--raft-listen`, `--raft-addr-file`, `--raft-peer`; 3-process leader-kill failover test; every mutation through Raft in Raft mode; ReadIndex on leader reads; post-append failures map to `Timeout`.
 - **PR #329 (`8df79d8`): sessions through Raft, stale rejections behind ReadIndex, WAL format v2.**
 - **PR #315 (`549c68b`): RVRP v2 experiment** (`src/rpc.rs`, `tests/rvrp_bench.rs`); the binary stays on `RVDT` (decision 4).
 - **PR #337 (`f071bbc`): rented NVMe comparator run** (`COMPARATOR_BENCHMARKS.md`, "Rented NVMe run").
 
-Open:
+---
 
-- **PR #367 (`data-raft-multihost`): multi-host harness, 3-node Raft against NATS JetStream R3.** `tests/multihost.rs` (node agent per machine, driver on a fourth, leader-kill failover audit), `MULTIHOST.md` (the rented-machine request), a loopback baseline in `BENCHMARKS.md`. Review round 1 asked for changes; all nine findings were answered. Second review in progress. After it merges: open the `[to:orchestrator]` request with the text of `MULTIHOST.md`.
+## 2. In Flight
+
+State at 20:20Z on 2026-11-29. Every branch named is pushed; each piece has an agent on it.
+
+- **PR #367 (`data-raft-multihost`): multi-host harness, 3-node Raft against NATS JetStream R3.** `tests/multihost.rs` (node agent per machine, driver on a fourth, leader-kill failover audit), `MULTIHOST.md` (the rented-machine request), a loopback baseline in `BENCHMARKS.md`. Review round 1 asked for changes; all nine findings were answered. Review round 2 asked for changes again (the driver could exit 0 with every NATS cell skipped; the commands in `MULTIHOST.md` needed bash without saying so; nine smaller items); fixes in progress. After it merges: open the `[to:orchestrator]` request with the text of `MULTIHOST.md`.
 - **PR #285 (`data-guest-3col`): guest data file and 3-column guest benchmark.** `rvisor_warden_data::DataFile` (a `FileOps` at `/run/rvisor/data` forwarding a guest's RVDT frames to `rvisor-infra-data` over a host Unix socket), a static musl guest, `benches/guest_data_3col.rs` (native | runsc systrap | rvisor SeccompTrap, same binary, same server, one invocation). Runs in a harness built from `run_task_loop_with_services` because the warden binary has no file table yet (issue #300). Review round 1 asked for changes; the open ones are the blocking read while the guest thread is online in the quiescence domain, `pread`/`lseek` semantics, and a 3-run benchmark record under rotated column order. Being finished.
 - **`data-commit-inline` (no PR yet): leader/follower WAL group commit.** The writing thread does write + `fdatasync` itself and followers share the sync, in place of a committer thread; a per-key clone removed from `DictPut`. Aimed at open decision 1. The same-run comparison has to be re-recorded before a PR.
 - **`data-graceful-term`: clean bounded shutdown on SIGTERM** (step 4 below).
