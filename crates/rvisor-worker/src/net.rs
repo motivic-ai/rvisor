@@ -139,7 +139,7 @@ impl WorkerNet {
         let block = self.take_block()?;
         let tenant_id = self.tenant_of(job_id);
         let registered = (|| {
-            let sock = UnixStream::connect(nic_socket)
+            let sock = connect_by(nic_socket, Instant::now() + NIC_HANDOVER_TIMEOUT)
                 .map_err(|e| format!("connect warden NIC socket: {e}"))?;
             let peer = rvisor_ring::peer_cred(&sock)
                 .map_err(|e| format!("warden NIC socket peer credentials: {e}"))?;
@@ -230,6 +230,28 @@ impl WorkerNet {
     }
 }
 
+/// Connect to `path` without blocking past `deadline`, even when the listener's accept
+/// queue is full (a blocking `connect` would wait there with no bound).
+fn connect_by(path: &Path, deadline: Instant) -> io::Result<UnixStream> {
+    use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
+    let addr = SocketAddrUnix::new(path)?;
+    loop {
+        let flags = SocketFlags::NONBLOCK | SocketFlags::CLOEXEC;
+        let fd = rustix::net::socket_with(AddressFamily::UNIX, SocketType::STREAM, flags, None)?;
+        match rustix::net::connect(&fd, &addr) {
+            Ok(()) => {
+                let sock = UnixStream::from(fd);
+                sock.set_nonblocking(false)?;
+                return Ok(sock);
+            }
+            Err(rustix::io::Errno::AGAIN) if Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
 /// The switch's clock, anchored where lease `Instant`s can be converted onto it.
 struct WorkerClock(Instant);
 
@@ -311,6 +333,53 @@ mod tests {
         let (warden, _) = listener.accept().unwrap();
         WardenShmNicHandle::attach_from_peer_default(&warden).expect("NIC for the warden");
         net.detach(JobId::new(1, 2));
+        net.stop();
+    }
+
+    #[test]
+    fn a_full_accept_queue_fails_the_attach_by_the_deadline() {
+        use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
+
+        let tmp = temp_dir("queue");
+        let net = WorkerNet::start(&NetConfig::default(), 1, 0, [7; 32]).unwrap();
+        let path = tmp.0.join("w.nic");
+        let listener = rustix::net::socket_with(
+            AddressFamily::UNIX,
+            SocketType::STREAM,
+            SocketFlags::CLOEXEC,
+            None,
+        )
+        .unwrap();
+        rustix::net::bind(&listener, &SocketAddrUnix::new(&path).unwrap()).unwrap();
+        rustix::net::listen(&listener, 1).unwrap();
+        let mut queued = Vec::new();
+        loop {
+            match connect_by(&path, Instant::now()) {
+                Ok(s) => {
+                    queued.push(s);
+                    assert!(queued.len() < 100, "the accept queue never filled");
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) => panic!("unexpected connect error while filling accept queue: {e}"),
+            }
+        }
+
+        let start = Instant::now();
+        let lease = start + Duration::from_secs(60);
+        let job = JobId::new(1, 3);
+        let err = net
+            .attach(job, PlacementEpoch(1), lease, &path, std::process::id())
+            .unwrap_err();
+        let took = start.elapsed();
+        assert!(err.contains("connect warden NIC socket"), "{err}");
+        assert!(
+            took >= NIC_HANDOVER_TIMEOUT && took < NIC_HANDOVER_TIMEOUT + Duration::from_secs(5),
+            "attach took {took:?}"
+        );
+        assert!(net.lock_attached().is_empty());
+        assert_eq!(net.switch.registered_sandbox_count(), 0);
+        drop(queued);
+        drop(listener);
         net.stop();
     }
 }
