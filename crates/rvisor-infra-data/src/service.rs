@@ -3265,25 +3265,27 @@ impl DataService {
             return Ok(());
         }
 
-        // Persist replicated entries into local WAL, then apply committed entries in index order.
+        // Persist ALL replicated entries into local WAL FIRST, then apply newly committed
+        // entries strictly in contiguous index order (`*applied_guard + 1..=apply_target`).
+        // Never apply inside the append loop: if earlier entries in `[applied_index + 1, entries[0].index)`
+        // were persisted in a prior batch with a lower `commit_index`, applying `entries` first
+        // would execute out of order and skip the earlier entries forever!
         let mut applied_guard = self.applied_index.lock().unwrap_or_else(|e| e.into_inner());
         let mut new_last = local_last;
         for (idx, term, data) in entries {
             if idx > new_last {
                 new_last = self.log.append_replicated(idx, LeaderTerm(term), &data)?;
             }
-            if idx <= commit_index && idx > *applied_guard {
-                self.apply_wal_command(&data)?;
-                *applied_guard = idx;
-            }
         }
-        // Apply any previously-persisted entries newly covered by `commit_index`.
         let apply_target = commit_index.min(new_last);
         if apply_target > *applied_guard {
             let pending = self.log.replay_from(*applied_guard + 1)?;
             for e in pending {
                 if e.index > apply_target {
                     break;
+                }
+                if e.index <= *applied_guard {
+                    continue;
                 }
                 self.apply_wal_command(&e.payload)?;
                 *applied_guard = e.index;
