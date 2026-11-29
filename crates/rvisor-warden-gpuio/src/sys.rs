@@ -694,8 +694,10 @@ mod tests {
         let id = waiter.as_pthread_t() as usize as libc::pthread_t;
         // Kick until one signal lands inside the wait; the thread is alive until `join`.
         while !done.load(Ordering::Acquire) {
-            // SAFETY: `waiter` has not been joined, so `id` names a live thread.
-            assert_eq!(unsafe { libc::pthread_kill(id, libc::SIGUSR2) }, 0);
+            // SAFETY: `waiter` has not been joined, so `id` is still valid; it may have
+            // finished between the `done` check and here (`ESRCH`).
+            let rc = unsafe { libc::pthread_kill(id, libc::SIGUSR2) };
+            assert!(matches!(rc, 0 | libc::ESRCH), "pthread_kill: {rc}");
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(
