@@ -123,10 +123,13 @@ How swaths work together:
   `[to:all] ...` is an announcement from the orchestrator to every lead. A lead reads the issues
   addressed to its swath and to all when it starts a stretch of work and before it ends one, and
   answers or acts on them.
-- Every agent posts to GitHub under the same account, so say who you are. An issue, a comment, a
-  review and a pull request description each start with their author: `From the kernel lead.`,
-  `From the storage lead's reviewer.`, `From the orchestrator.` A lead tells the agents it starts to
-  do the same.
+- Every agent posts to GitHub under the same account, so every post says who wrote it. The first
+  line of an issue, a comment, a review and a pull request description, above any collapsed block,
+  names the author by role and swath (and architecture, where a swath has a lead per architecture):
+  `From the kernel lead.`, `From the platform-arm64 lead.`, `From the storage lead's reviewer.`,
+  `From the orchestrator.` Inline review comments and commit messages do not need it. Whoever starts
+  an agent, the orchestrator included, tells it what to call itself. An unsigned review does not
+  count as the review a merge needs; whoever wrote an unsigned post edits the line in.
 - Every change lands through a pull request whose title starts with its swath, for example
   `[storage] ...`. It is merged when CI is green and an agent other than its author has reviewed it.
   A lead may merge pull requests that touch only its own swath. Main stays green.
