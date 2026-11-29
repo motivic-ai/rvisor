@@ -79,7 +79,7 @@ fn make_resume(req_id: RequestId, sid: JobId, deadline_unix_ms: u64) -> JobCreat
     JobCreateRequest {
         flags: CreateFlags::new(
             CreateMode::Resume,
-            JobTier::General,
+            JobTier::OnDemand,
             PreemptionOutcome::Stop,
             false,
         ),

@@ -111,7 +111,7 @@ impl CliFixture {
         fs::write(guest_dir.join("meta/job_id"), "1:99\n").unwrap();
         fs::write(guest_dir.join("meta/template"), "python-3.12\n").unwrap();
         fs::write(guest_dir.join("meta/region"), "eu-west-1\n").unwrap();
-        fs::write(guest_dir.join("meta/tier"), "general\n").unwrap();
+        fs::write(guest_dir.join("meta/tier"), "on-demand\n").unwrap();
 
         fs::write(cgroup_dir.join("memory.max"), "1073741824\n").unwrap();
         fs::write(cgroup_dir.join("memory.current"), "4096\n").unwrap();
@@ -198,7 +198,7 @@ fn cli_info_and_meta_text_and_json_and_env_override() {
     assert!(out.contains("\"job_id\": \"1:99\""));
     assert!(out.contains("\"template\": \"python-3.12\""));
     assert!(out.contains("\"region\": \"eu-west-1\""));
-    assert!(out.contains("\"tier\": \"general\""));
+    assert!(out.contains("\"tier\": \"on-demand\""));
     assert!(out.contains("\"cloned\": 1"));
     assert!(out.contains("\"id\": \"m-10\""));
 

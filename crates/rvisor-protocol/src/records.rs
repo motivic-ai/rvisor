@@ -9,9 +9,9 @@ use crate::{RECORD_VERSION, WireError, is_supported_record_version};
 /// What a job is.
 ///
 /// A job is the unit the control plane creates, places, moves, snapshots, resumes and terminates.
-/// Every kind runs as one sandbox under one warden, so the worker and the log treat all kinds alike;
-/// the kind says what the control plane does around that sandbox. Anything specific to a kind lives
-/// in the spec blob, not in the fixed records.
+/// The kind says what the control plane does with a job; its [`JobRuntime`] says what isolates it.
+/// The worker and the log treat all kinds alike. Anything specific to a kind lives in the spec blob,
+/// not in the fixed records.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
 #[repr(u8)]
 pub enum JobKind {
@@ -21,11 +21,40 @@ pub enum JobKind {
 }
 
 impl JobKind {
+    /// Reserved for a job that builds an image from a multi-step recipe. Nothing produces or
+    /// accepts it yet: [`JobKind::from_u8`] refuses it like any unknown kind.
+    pub const RESERVED_IMAGE_BUILD: u8 = 1;
+
     pub const fn from_u8(value: u8) -> Result<Self, WireError> {
         match value {
             0 => Ok(Self::Sandbox),
             _ => Err(WireError::InvalidDiscriminant {
                 field: "create_record.kind",
+                value: value as u64,
+            }),
+        }
+    }
+}
+
+/// What isolates a job on its worker. One byte of the create record.
+///
+/// Only `Rvisor` exists: one sandbox under one warden. The byte is reserved so that other runtimes
+/// (a virtual machine, a plain supervised process) can be added without changing the record's
+/// layout. Until one exists the struct has no field for it: encoding writes `0` and decoding
+/// refuses anything else.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
+#[repr(u8)]
+pub enum JobRuntime {
+    #[default]
+    Rvisor = 0,
+}
+
+impl JobRuntime {
+    pub const fn from_u8(value: u8) -> Result<Self, WireError> {
+        match value {
+            0 => Ok(Self::Rvisor),
+            _ => Err(WireError::InvalidDiscriminant {
+                field: "create_record.runtime",
                 value: value as u64,
             }),
         }
@@ -51,7 +80,7 @@ pub enum CreateMode {
 pub enum JobTier {
     /// Runs only on non-reclaimable workers. Never rolled back or preempted for capacity.
     #[default]
-    General = 0,
+    OnDemand = 0,
     /// May run on any worker (reclaimable preferred) with the chosen [`PreemptionOutcome`].
     Spot = 1,
 }
@@ -133,7 +162,7 @@ impl CreateFlags {
     /// Decode the [`JobTier`].
     pub const fn tier(self) -> Result<JobTier, WireError> {
         match ((self.0 & Self::TIER_MASK) >> Self::TIER_SHIFT) as u8 {
-            0 => Ok(JobTier::General),
+            0 => Ok(JobTier::OnDemand),
             1 => Ok(JobTier::Spot),
             v => Err(WireError::InvalidDiscriminant {
                 field: "create_flags.tier",
@@ -219,7 +248,8 @@ impl AffinityHint {
 /// - `116..120`: `policy_id: u32`
 /// - `120..136`: `affinity_hint: [u8; 16]` ([`AffinityHint`])
 /// - `136..146`: `job_id: [u8; 10]` (zero for Create; existing target ID for Resume)
-/// - `146..192`: `reserved: [u8; 46]` (must be zero)
+/// - `146..147`: `runtime: u8` ([`JobRuntime`]; only `0` today, so the struct has no field for it)
+/// - `147..192`: `reserved: [u8; 45]` (must be zero)
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct JobCreateRequest {
     pub record_version: u16,
@@ -280,7 +310,8 @@ impl JobCreateRequest {
         buf[116..120].copy_from_slice(&self.policy_id.to_le_bytes());
         buf[120..136].copy_from_slice(&self.affinity_hint.to_le_bytes());
         buf[136..146].copy_from_slice(&self.job_id.to_le_bytes());
-        // buf[146..192] stays zeroed.
+        buf[146] = JobRuntime::Rvisor as u8;
+        // buf[147..192] stays zeroed.
         Ok(buf)
     }
 
@@ -298,7 +329,9 @@ impl JobCreateRequest {
         }
         let blob_tag = BlobTag(bytes[2]);
         let kind = JobKind::from_u8(bytes[3])?;
-        if bytes[146..192].iter().any(|&b| b != 0) {
+        // Stops compiling when a second runtime exists, which is when the struct needs the field.
+        let JobRuntime::Rvisor = JobRuntime::from_u8(bytes[146])?;
+        if bytes[147..192].iter().any(|&b| b != 0) {
             return Err(WireError::NonZeroReserved("create_record.reserved"));
         }
 
