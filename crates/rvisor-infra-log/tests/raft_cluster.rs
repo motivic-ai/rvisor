@@ -646,31 +646,38 @@ fn cluster_compaction_and_install_snapshot_to_new_learner() {
 
     // Compact at `base_ms + 5_000`: prunes the 128 short-deadline entries, retains 2,432 unexpired entries!
     let compact_ts = base_ms + 5_000;
-    let stats = cluster.with_leader(|l| l.compact(compact_ts));
+    let (stats, compact_idx) = cluster.with_leader(|l| {
+        let stats = l.compact(compact_ts)?;
+        Ok((stats, l.commit_index()))
+    });
     assert_eq!(stats.pruned_dedup_entries, 128);
     assert_eq!(stats.retained_dedup_entries, 2_560 - 128);
     assert_eq!(stats.job_count, 2_560);
 
+    // Compact local Raft snapshots on ALL 3 voters so every potential leader has
+    // truncated log entries `<= compact_idx` — guaranteeing blank learner 4 MUST
+    // catch up via `InstallSnapshot` even if leadership changes on a busy CI runner.
+    cluster.wait_all_applied(&[1, 2, 3], compact_idx, Duration::from_secs(5));
+    for &id in &[1, 2, 3] {
+        cluster.nodes[&id]
+            .node()
+            .compact_up_to(compact_idx)
+            .expect("voter local compact_up_to");
+        assert!(
+            cluster.nodes[&id].snapshot_index() >= compact_idx,
+            "voter {id} snapshot_index must advance to >= {compact_idx}"
+        );
+    }
+
     // Commit one more batch AFTER compaction (to test snapshot + suffix together).
-    // Redirect on NotLeader in case slow CI disk fsync during snapshot rotation triggered an election.
     let post_reqs: Vec<JobCreateRequest> = (2_561..=2_576u64)
         .map(|i| make_request(3, i, long_deadline, 0))
         .collect();
-    let post_out = cluster.with_leader(|l| l.append_creates(compact_ts, post_reqs.clone()));
-    assert_eq!(post_out.created_count + post_out.deduplicated_count, 16);
-
-    // Ensure the active leader has a compacted local snapshot before adding blank learner 4,
-    // so learner 4 MUST catch up via InstallSnapshot + suffix even if leadership changed during compact.
-    let target_idx = cluster.with_leader(|l| {
-        if l.snapshot_index() == 0 {
-            l.compact(compact_ts)?;
-        }
-        assert!(
-            l.snapshot_index() > 0,
-            "leader snapshot_index must advance after compact"
-        );
-        Ok(l.commit_index())
+    let (post_out, target_idx) = cluster.with_leader(|l| {
+        let out = l.append_creates(compact_ts, post_reqs.clone())?;
+        Ok((out, l.commit_index()))
     });
+    assert_eq!(post_out.created_count + post_out.deduplicated_count, 16);
 
     // Add brand-new blank node 4 as a learner -> MUST catch up via InstallSnapshot + suffix!
     let addr4 = cluster.spawn_blank_learner(4);
