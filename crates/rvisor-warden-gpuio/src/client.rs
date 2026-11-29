@@ -14,8 +14,9 @@ use crate::arena::{ArenaLease, SharedArena};
 use crate::error::{BrokerError, Result};
 use crate::protocol::{
     AttachRole, BrokerFd, BrokerStateSnapshot, IOCTL_FLAG_PATCHED, IoctlPatch, IoctlResult,
-    MAX_IOCTL_PATCHES, MIN_SUPPORTED_PROTOCOL_VERSION, PATCHES_PROTOCOL_VERSION, PROTOCOL_VERSION,
-    PollLatchResult, Request, Response, TransientMapInfo, TransientMappingId, WardenRole,
+    MAX_IOCTL_PATCHES, MIN_SUPPORTED_PROTOCOL_VERSION, PATCHES_PROTOCOL_VERSION,
+    POLL_NOTIFIER_MIN_VERSION, PROTOCOL_VERSION, PollLatchResult, Request, Response,
+    TransientMapInfo, TransientMappingId, WardenRole,
 };
 use crate::ring::{IoctlJobRequest, IoctlRing};
 use crate::sys;
@@ -440,6 +441,25 @@ impl BrokerClient {
             Response::PollLatched(latch) => Ok(latch),
             other => Err(BrokerError::Protocol(format!(
                 "unexpected response to TakePollLatch: {other:?}"
+            ))),
+        }
+    }
+
+    /// Read end of a pipe that gets a byte whenever the broker latches poll readiness while
+    /// this connection is `Active` (once more on promotion), and reaches EOF when the
+    /// connection ends. `None` from an `N - 1` broker, which never notifies. A second call
+    /// on one connection fails with [`BrokerError::InvalidArgument`].
+    pub fn poll_notifier(&self) -> Result<Option<OwnedFd>> {
+        if self.protocol_version < POLL_NOTIFIER_MIN_VERSION {
+            return Ok(None);
+        }
+        let (resp, mut rfds) = self.call_uds(&Request::PollNotifier, &[])?;
+        match resp {
+            Response::PollNotifier => rfds.pop().map(Some).ok_or_else(|| {
+                BrokerError::Protocol("PollNotifier reply missing SCM_RIGHTS fd".into())
+            }),
+            other => Err(BrokerError::Protocol(format!(
+                "unexpected response to PollNotifier: {other:?}"
             ))),
         }
     }

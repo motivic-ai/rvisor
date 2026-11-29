@@ -81,10 +81,10 @@ Ordered to get a real x86-64 guest workload running and measured 3-column (`nati
 
 6. **Unify 3-column storage (#140) and network (#192) guest benchmarks into `rvisor-bench`** — **Size: medium**
    - **Network half: rows and command in PR #345; not done until the `rvisor` TCP cells are measured.** `cargo xtask bench runtime` has in-sandbox loopback TCP rows (64 B RTT, 16 MiB bulk) from the same probe binary under every column, and `cargo xtask bench net` runs `guest_tcp_3col`. The `rvisor` TCP cells stay empty (`socket` returns `ENOSYS`) until PR #265 gives `rvisor-warden --run` a `NetSubsystem`. Once it merges: rerun the 3 runs in `crates/rvisor-bench/BENCHMARKS.md` §0b, then add `tcp_rtt_us`/`tcp_bulk_mbps` to the CI scoreboard check if both arches measure them.
-   - **Storage half, goal:** Add `rvisor-bench storage` (rootfs/volume VFS & 16 MiB checkpoint/lazy-restore from PR #233/#236) emitting the standard 3-column `native | runsc | rvisor` table and `--save`/`--compare` JSON.
-   - **Touches:** `crates/rvisor-bench/{src/{main,runtime,storage}.rs,tests/scoreboards.rs,BENCHMARKS.md}`.
-   - **Depends on:** PR #265 (warden networking, for the `rvisor` TCP cells). The storage prerequisites (#233, #236, #215) are merged.
-   - **Done when:** `cargo xtask bench storage` exits 0, and the `rvisor` TCP cells are measured, with 3-run spreads recorded in `crates/rvisor-bench/BENCHMARKS.md`.
+   - **Storage half: done in PR #465.** `cargo xtask bench storage` runs the storage swath's `storage_runsc_bench` (rvisor-image) and `snapshot_runsc_bench` (rvisor-warden) unchanged, with their documented release commands, each under a timeout. The 3-run check is in `crates/rvisor-bench/BENCHMARKS.md` §0c (all exit 0). The `rvisor` column of `storage_runsc_bench` is storage's to wire (warden rootfs/volume flags). Not done: `--save`/`--compare` JSON for these rows. The harnesses print Markdown tables only, and JSON output would be a change to storage's and kernel's test files.
+   - **Touches:** `crates/xtask/src/main.rs`, `crates/rvisor-bench/{src/runtime.rs,tests/scoreboards.rs,BENCHMARKS.md}`.
+   - **Depends on:** PR #265 (warden networking, for the `rvisor` TCP cells).
+   - **Done when:** `cargo xtask bench storage` exits 0 (7 of 8 invocations on the shared host; the one failure is issue #483, kernel), and the `rvisor` TCP cells are measured, with 3-run spreads recorded in `crates/rvisor-bench/BENCHMARKS.md`.
 
 7. **`rvisor shell` end to end (issue 356; replaces the old "M2 exec + PTY attach" step)** — **Size: medium, most of it other swaths'**
    - **Goal:** `rvisor shell` on a second machine gives a prompt in a stock Ubuntu 24.04 image in an ephemeral sandbox. See "Target" above for the path, the transport and who builds what.
