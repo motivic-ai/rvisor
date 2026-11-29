@@ -874,7 +874,7 @@ Workload per column, at `RVISOR_S3_BENCH_OBJECTS = N` (default 1000):
 ### Command
 
 ```sh
-cd /path/to/rvisor && git checkout 897ab0a
+cd /path/to/rvisor && git checkout bdac41e
 timeout 3600 cargo test --release -p rvisor-infra-registry --test real_s3_gc_bench -- --ignored --nocapture --test-threads=1
 # exit 0: test result: ok. 6 passed; 0 failed; finished in 2071.67s
 ```
@@ -883,7 +883,7 @@ The prescribed `timeout 1800` was too short on this host while it was shared: an
 
 ### Environment & Provenance
 
-- **Commit:** `897ab0a` (branch `storage-s3-session-counters`)
+- **Commit:** measured at `897ab0a`, which was later rebased onto `main` as `bdac41e`; the sources of `rvisor-blob`, `rvisor-infra-registry`, `rvisor-protocol` and `rvisor-infra-log` are identical between the two (only `Cargo.lock` entries of other crates differ), so reproduce at `bdac41e`
 - **Toolchain / Profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0 (3acc79c0c 2026-11-05)`, `--release`
 - **Machine:** x86-64, AMD Ryzen 9 9950X3D (16 cores / 32 threads), 78 GiB RAM, WSL2 Linux 6.18. The host was shared with other builds: load average 15–20 during the run.
 - **rustfs:** `rustfs/rustfs@sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c` in local Docker over plain HTTP. AWS env unset, so the AWS column is empty.
