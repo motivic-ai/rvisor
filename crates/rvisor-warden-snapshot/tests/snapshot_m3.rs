@@ -156,10 +156,19 @@ impl Host for SnapshotTestHost {
 
     fn discard_pages(
         &self,
-        _region: RegionId,
-        _page_offset: usize,
-        _page_count: usize,
+        region: RegionId,
+        page_offset: usize,
+        page_count: usize,
     ) -> Result<(), HostError> {
+        let regions = self.regions.lock().unwrap();
+        let state = regions.get(&region).ok_or(HostError::NotFound)?;
+        let pages = state
+            .pages
+            .get(page_offset..page_offset + page_count)
+            .ok_or(HostError::InvalidArgument)?;
+        for byte in pages.iter().flat_map(|p| &p.0) {
+            byte.store(0, Ordering::Release);
+        }
         Ok(())
     }
 
@@ -2706,4 +2715,95 @@ fn restore_handles_high_and_max_sandbox_epoch_resume_sync_and_arch_mismatch() {
         Ok(_) => panic!("cross-arch restore must fail"),
     };
     assert!(matches!(arch_err, SnapshotError::InvalidManifest(_)));
+}
+
+#[test]
+fn discarding_zero_folded_pages_keeps_neighbouring_content() {
+    let _h = test_host();
+    let store: Arc<dyn BlobStore> = Arc::new(MemoryStore::new());
+    let q = QuiescenceDomain::new();
+    let ts = TableSet::new(Arc::clone(&q));
+    let tasks = TaskTables::new(Arc::clone(&q)).unwrap();
+    let stw = StopTheWorldCoordinator::new();
+    let pool = Arc::new(ExtentPool::new());
+    let mm = MmManager::new(
+        &ts,
+        Arc::clone(&pool),
+        MockPlatform::new(),
+        MmConfig::default(),
+    )
+    .unwrap();
+    let reg = q.register();
+    let as_h = mm.create_address_space(&reg).unwrap();
+    let va = 0x7100_0000u64;
+    let pages = 32u64;
+    mm.mmap_anonymous(
+        &reg,
+        as_h,
+        va,
+        pages * PAGE_SIZE_U64,
+        rw_prot(),
+        MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED,
+    )
+    .unwrap();
+
+    // Fault-around backs every page; only these hold data, page 5 is written zero.
+    let mut expected = vec![[0u8; PAGE_SIZE]; pages as usize];
+    let write = |p: u64, bytes: [u8; PAGE_SIZE], expected: &mut Vec<[u8; PAGE_SIZE]>| {
+        mm.copy_out(as_h, va + p * PAGE_SIZE_U64, &bytes).unwrap();
+        expected[p as usize] = bytes;
+    };
+    for p in [0, 3, 4, 15, 16, 31] {
+        write(p, page_pattern(7, p), &mut expected);
+    }
+    write(5, [0u8; PAGE_SIZE], &mut expected);
+
+    let input = CaptureInput {
+        tasks: &tasks,
+        stw: &stw,
+        quiescence: &q,
+        clock_rebase: None,
+        mm: Some(&mm),
+        address_spaces: &[(1, as_h)],
+        file_contents: &[],
+        tables: &[],
+        secrets_provider: None,
+    };
+    let check = |expected: &[[u8; PAGE_SIZE]]| {
+        let mut buf = [0u8; PAGE_SIZE];
+        for (p, want) in expected.iter().enumerate() {
+            mm.copy_in(as_h, va + (p as u64) * PAGE_SIZE_U64, &mut buf)
+                .unwrap();
+            assert!(buf == *want, "page {p} changed by capture");
+        }
+    };
+
+    let mut lineage = SnapshotLineage::new();
+    let full = SnapshotEngine::capture_snapshot(
+        &input,
+        &store,
+        CaptureOptions::durable_full(JobId::new(1, 40), HostArch::Arm64),
+        &mut lineage,
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(full.stats.zero_pages_folded, pages - 6);
+    check(&expected);
+
+    // Delta path: write into a discarded page and zero a data page next to one.
+    write(1, page_pattern(8, 1), &mut expected);
+    write(3, [0u8; PAGE_SIZE], &mut expected);
+    write(4, page_pattern(8, 4), &mut expected);
+    let delta = SnapshotEngine::capture_snapshot(
+        &input,
+        &store,
+        CaptureOptions::durable_delta(JobId::new(1, 40), HostArch::Arm64),
+        &mut lineage,
+        |_| {},
+    )
+    .unwrap();
+    assert!(delta.stats.zero_pages_folded >= 1);
+    check(&expected);
+
+    mm.destroy_address_space(&reg, as_h).unwrap();
 }

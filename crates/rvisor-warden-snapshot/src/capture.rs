@@ -261,6 +261,9 @@ pub struct CaptureOptions {
     pub filter_false_dirty: bool,
     /// Fold all-zero dirty pages into [`ExtentBacking::Zero`] instead of packing 4 KiB zeros.
     pub fold_zero_pages: bool,
+    /// Return folded all-zero extent pages to the host after reading them, so capture
+    /// does not leave never-written (fault-around) pages committed.
+    pub discard_zero_pages: bool,
     /// Compact a table's delta chain into a fresh full table image once its
     /// delta layer count reaches this threshold (`0` disables automatic compaction).
     pub max_table_delta_layers: usize,
@@ -288,6 +291,7 @@ impl CaptureOptions {
             tree_config: ExtentTreeConfig::default(),
             filter_false_dirty: true,
             fold_zero_pages: true,
+            discard_zero_pages: true,
             max_table_delta_layers: 16,
             fs_roots: Vec::new(),
             gpu_meta: None,
@@ -1273,6 +1277,7 @@ fn commit_memory_delta(
     let mut zero_updates: Vec<(u64, u64, Option<ExtentId>, u32)> = Vec::new();
     let mut visited_pages: HashMap<u64, HashSet<u64>> = HashMap::new();
     let mut page_buf = [0u8; PAGE_SIZE];
+    let mut discard = ZeroDiscard::new(pool, options);
 
     for run in frozen_runs {
         let obj_clean = lineage.clean_pages.entry(run.object_id).or_default();
@@ -1317,6 +1322,9 @@ fn commit_memory_delta(
                 && page_matches_backing(store.as_ref(), &page_buf, prev.backing)?
             {
                 stats.false_dirty_pages += 1;
+                if matches!(prev.backing, ExtentBacking::Zero { .. }) {
+                    discard.push(cur_ext_id, cur_ext_page);
+                }
                 // Update clean tracking to current (ExtentId, extent_page) keeping old blob pointer!
                 obj_clean.insert(
                     logical_page,
@@ -1333,6 +1341,7 @@ fn commit_memory_delta(
             if options.fold_zero_pages && is_all_zero(&page_buf) {
                 stats.dirty_pages_committed += 1;
                 stats.zero_pages_folded += 1;
+                discard.push(cur_ext_id, cur_ext_page);
                 zero_updates.push((run.object_id, logical_page, cur_ext_id, cur_ext_page));
                 continue;
             }
@@ -1357,6 +1366,7 @@ fn commit_memory_delta(
             }
         }
     }
+    drop(discard);
 
     // Pack all true-dirty runs into ExtentPacker.
     let mut packer = ExtentPacker::new(store.as_ref(), options.blob_cap)?;
@@ -1546,6 +1556,7 @@ fn commit_memory_full(
     let mut new_clean: HashMap<u64, HashMap<u64, CleanPageRecord>> = HashMap::new();
     let mut written_blobs: HashSet<BlobId> = HashSet::new();
     let mut placed: HashSet<(u64, u64)> = HashSet::new();
+    let mut discard = ZeroDiscard::new(pool, options);
 
     // Step 1 (optional BlobProfile hot-first layout): pack hot profile ranges
     // contiguously at the front of fresh data blobs in exact first-touch order!
@@ -1568,6 +1579,7 @@ fn commit_memory_full(
                 placed.insert(key);
                 if options.fold_zero_pages && is_all_zero(&page_data.bytes) {
                     stats.zero_pages_folded += 1;
+                    discard.push(page_data.extent_id, page_data.extent_page);
                     let backing = ExtentBacking::Zero {
                         len: PAGE_SIZE as u32,
                     };
@@ -1627,6 +1639,7 @@ fn commit_memory_full(
         }
         if options.fold_zero_pages && is_all_zero(&page_data.bytes) {
             stats.zero_pages_folded += 1;
+            discard.push(page_data.extent_id, page_data.extent_page);
             let backing = ExtentBacking::Zero {
                 len: PAGE_SIZE as u32,
             };
@@ -1735,6 +1748,52 @@ fn read_frozen_page(
             dst.copy_from_slice(&bytes[start..start + PAGE_SIZE]);
             Ok(())
         }
+    }
+}
+
+/// Returns zero-folded frozen extent pages to the host, coalesced into runs. Reading a
+/// never-written page through the warden mapping commits it; the frozen hold keeps the
+/// page immutable until commit ends, so punching it back keeps its (zero) content.
+struct ZeroDiscard<'a> {
+    pool: &'a ExtentPool,
+    enabled: bool,
+    run: Option<ExtentSlice>,
+}
+
+impl<'a> ZeroDiscard<'a> {
+    fn new(pool: &'a ExtentPool, options: &CaptureOptions) -> Self {
+        Self {
+            pool,
+            enabled: options.discard_zero_pages,
+            run: None,
+        }
+    }
+
+    fn push(&mut self, extent: Option<ExtentId>, page: u32) {
+        let Some(extent) = extent.filter(|_| self.enabled) else {
+            return;
+        };
+        if let Some(run) = &mut self.run
+            && run.extent == extent
+            && run.start_page + run.page_count == page
+        {
+            run.page_count += 1;
+            return;
+        }
+        self.flush();
+        self.run = Some(ExtentSlice::new(extent, page, 1));
+    }
+
+    fn flush(&mut self) {
+        if let Some(run) = self.run.take() {
+            let _ = self.pool.discard_zero_pages(run);
+        }
+    }
+}
+
+impl Drop for ZeroDiscard<'_> {
+    fn drop(&mut self) {
+        self.flush();
     }
 }
 

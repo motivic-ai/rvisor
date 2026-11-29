@@ -640,6 +640,28 @@ impl ExtentPool {
         })
     }
 
+    /// Returns the host memory behind `slice` (`Host::discard_pages`); the pages read as
+    /// zero afterwards, so only call it on pages already known to be zero that nobody can
+    /// write meanwhile (e.g. under a snapshot's frozen hold). The caller holds a reference.
+    pub fn discard_zero_pages(&self, slice: ExtentSlice) -> Result<(), FrameError> {
+        let (region, page) = {
+            let state = self.state.read().expect("ExtentPool lock poisoned");
+            let entry = state
+                .extents
+                .get(&slice.extent)
+                .ok_or(FrameError::NotResident)?;
+            if !entry
+                .refs
+                .is_range_resident(slice.start_page, slice.page_count)
+            {
+                return Err(FrameError::NotResident);
+            }
+            (entry.region_id, entry.region_base_page + slice.start_page)
+        };
+        host().discard_pages(region, page as usize, slice.page_count as usize)?;
+        Ok(())
+    }
+
     /// Increments the reference count by 1 for every page in `slice`, allowing a
     /// second holder (e.g., after `fork` or shared mapping) to reference the range.
     pub fn share_range(&self, slice: ExtentSlice) -> Result<ExtentSlice, FrameError> {

@@ -2727,7 +2727,6 @@ impl<P: Platform> MmManager<P> {
         }
     }
 
-    #[inline]
     /// Unbacked run `(start_va, pages)` to back for a demand-zero fault at unbacked
     /// `page_va`, clipped to the VMA and to neighbouring backed runs. A fault right at
     /// the edge of contiguous backing extends it by that backing's length (sequential
@@ -2757,6 +2756,7 @@ impl<P: Platform> MmManager<P> {
         (start, ((end - start) / page) as u32)
     }
 
+    #[inline]
     pub(crate) fn bump_active_meta(
         &self,
         active_w: &mut RowWriteGuard<'_, AddressSpace>,
