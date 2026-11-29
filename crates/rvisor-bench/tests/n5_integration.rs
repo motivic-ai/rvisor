@@ -700,3 +700,139 @@ fn list_subcommand_reports_implemented_n5_commands() {
         "list still says unimplemented: {stdout}"
     );
 }
+
+#[test]
+fn loadgen_tier_parse_is_case_insensitive_and_rejects_general() {
+    use rvisor_bench::LoadgenTier;
+
+    assert_eq!(LoadgenTier::parse("on-demand"), Ok(LoadgenTier::OnDemand));
+    assert_eq!(LoadgenTier::parse("ON-DEMAND"), Ok(LoadgenTier::OnDemand));
+    assert_eq!(
+        LoadgenTier::parse("  On-Demand "),
+        Ok(LoadgenTier::OnDemand)
+    );
+    assert_eq!(LoadgenTier::parse("spot"), Ok(LoadgenTier::Spot));
+    assert_eq!(LoadgenTier::parse("SPOT"), Ok(LoadgenTier::Spot));
+    assert_eq!(LoadgenTier::parse(" Spot "), Ok(LoadgenTier::Spot));
+    assert!(LoadgenTier::parse("general").is_err());
+    assert!(LoadgenTier::parse("GENERAL").is_err());
+}
+
+#[test]
+fn null_worker_handles_direct_terminate_on_listen_port() {
+    let cp_listener = TcpListener::bind("127.0.0.1:0").expect("bind mock cp");
+    let cp_addr = cp_listener.local_addr().unwrap();
+
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_rvisor-bench"));
+    cmd.args([
+        "null-worker",
+        "--control-plane",
+        &cp_addr.to_string(),
+        "--listen",
+        "127.0.0.1:0",
+        "--capacity",
+        "8",
+        "--identity",
+        "direct-term-worker",
+    ]);
+    let _guard = ChildGuard::spawn(&mut cmd);
+
+    let mut cp_stream = accept_with_timeout(&cp_listener, Duration::from_secs(5));
+
+    // 1. Handshake and extract advertised direct `--listen` address.
+    let (hdr, msg) = read_frame(&mut cp_stream);
+    let listen_addr = match msg {
+        WorkerMessage::JoinRequest(req) => req.listen_addr,
+        other => panic!("expected JoinRequest, got {other:?}"),
+    };
+    let join_resp = WorkerMessage::JoinResponse(JoinResponse {
+        negotiated_protocol_version: rvisor_protocol::PROTOCOL_VERSION,
+        worker_id: 77,
+        lease_term: LeaseTerm(1),
+        lease_duration_ms: 30_000,
+        fence_margin_ms: 5_000,
+        tunnel_key: [0x22; 32],
+        telemetry_interval_ms: 1_000,
+    });
+    cp_stream
+        .write_all(&join_resp.encode_frame(hdr.correlation_id).unwrap())
+        .unwrap();
+
+    // 2. Spawn one sandbox over the control-plane stream and wait for admit + ready.
+    let job_id = JobId::new(0, 42);
+    let spawn_msg = WorkerMessage::SpawnBatch(SpawnBatch {
+        leader_term: LeaderTerm(1),
+        lease_term: LeaseTerm(1),
+        items: vec![SpawnItem {
+            request_id: [0x33; 16],
+            job_id,
+            attempt: Attempt(1),
+            epoch: PlacementEpoch(1),
+            source: SpawnSource::ColdBoot {
+                spec: BlobId::from_bytes([0x44; 33]),
+            },
+            mode: SpawnMode::Resume,
+            limits: JobLimits {
+                cpu_millis: 100,
+                memory_mib: 64,
+            },
+            deadline_unix_ms: 0,
+        }],
+    });
+    cp_stream
+        .write_all(&spawn_msg.encode_frame(10).unwrap())
+        .unwrap();
+    let (_, admit) = read_frame(&mut cp_stream);
+    assert!(matches!(admit, WorkerMessage::SpawnAdmitReply(_)));
+    let (_, ready) = read_frame(&mut cp_stream);
+    assert!(matches!(ready, WorkerMessage::SpawnReadyEvent(_)));
+
+    // 3. Connect DIRECTLY to the worker's advertised `--listen` address (simulating
+    //    `rvisor-infra-api` direct terminate routing) and send `TerminateRequest`.
+    let mut direct = TcpStream::connect(&listen_addr).expect("connect worker --listen");
+    direct.set_nodelay(true).unwrap();
+    direct
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    direct
+        .set_write_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let term_req = WorkerMessage::TerminateRequest(TerminateRequest {
+        leader_term: LeaderTerm(1),
+        lease_term: LeaseTerm(1),
+        job_id,
+        epoch: PlacementEpoch(1),
+        grace_ms: 5_000,
+    });
+    direct
+        .write_all(&term_req.encode_frame(999).unwrap())
+        .unwrap();
+    let (resp_hdr, resp_msg) = read_frame(&mut direct);
+    assert_eq!(resp_hdr.correlation_id, 999);
+    assert!(
+        matches!(
+            resp_msg,
+            WorkerMessage::TerminateResponse(r)
+                if r.job_id == job_id && r.status == TerminateStatus::Delivered
+        ),
+        "expected TerminateResponse::Delivered on direct socket, got {resp_msg:?}"
+    );
+    drop(direct);
+
+    // 4. Verify the resulting `ExitReport` arrives on the control-plane stream.
+    let (_, exit_msg) = read_frame(&mut cp_stream);
+    match exit_msg {
+        WorkerMessage::ExitReport(report) => {
+            assert_eq!(report.record.job_id, job_id);
+            let ack = WorkerMessage::ExitAck {
+                job_id,
+                attempt: report.record.attempt,
+                epoch: report.record.epoch,
+            };
+            cp_stream
+                .write_all(&ack.encode_frame(1000).unwrap())
+                .unwrap();
+        }
+        other => panic!("expected ExitReport on control-plane stream, got {other:?}"),
+    }
+}

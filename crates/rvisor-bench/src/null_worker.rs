@@ -11,7 +11,9 @@
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BinaryHeap, HashMap, VecDeque};
 use std::io::{self, ErrorKind, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{Shutdown, TcpListener, TcpStream};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -945,23 +947,50 @@ impl NullWorkerState {
     }
 }
 
+/// Maximum concurrent direct inbound peer connections accepted on `--listen`.
+const MAX_DIRECT_PEERS: usize = 64;
+/// Read/write timeout applied to direct inbound `--listen` peer connections.
+const DIRECT_PEER_TIMEOUT: Duration = Duration::from_secs(5);
+/// Poll interval for the non-blocking `--listen` accept loop.
+const DIRECT_ACCEPT_POLL: Duration = Duration::from_millis(10);
+
 enum InboundEvent {
     Frame(FrameHeader, WorkerMessage),
+    DirectRpc {
+        hdr: FrameHeader,
+        msg: WorkerMessage,
+        reply_tx: mpsc::SyncSender<Vec<OutboundFrame>>,
+    },
     Disconnected,
     Error(io::Error),
 }
 
+fn is_direct_rpc_reply(msg: &WorkerMessage) -> bool {
+    matches!(
+        msg,
+        WorkerMessage::TerminateResponse(_)
+            | WorkerMessage::CancelResponse(_)
+            | WorkerMessage::DrainResponse(_)
+            | WorkerMessage::SpawnAdmitReply(_)
+    )
+}
+
 /// Connect to the control plane, complete one-round-trip `join`, and run the
-/// null-worker protocol loop until EOF/disconnect.
+/// null-worker protocol loop until EOF/disconnect. Also serves direct inbound
+/// framed RPCs (such as `TerminateRequest` routed directly from `rvisor-infra-api`)
+/// on `--listen`.
 pub fn run_null_worker(config: NullWorkerConfig) -> Result<(), String> {
     // Bind our advertised listen socket first so `--listen 127.0.0.1:0` resolves
-    // to a real ephemeral address and remains reserved while the worker runs.
-    let _listener = TcpListener::bind(&config.listen_addr)
+    // to a real ephemeral address and serves direct worker RPCs while running.
+    let listener = TcpListener::bind(&config.listen_addr)
         .map_err(|e| format!("bind listen address `{}`: {e}", config.listen_addr))?;
-    let bound_listen = _listener
+    let bound_listen = listener
         .local_addr()
         .map_err(|e| format!("read bound listen address: {e}"))?
         .to_string();
+    listener
+        .set_nonblocking(true)
+        .map_err(|e| format!("set nonblocking on listen socket: {e}"))?;
 
     let mut stream = TcpStream::connect(&config.control_plane)
         .map_err(|e| format!("connect control plane `{}`: {e}", config.control_plane))?;
@@ -993,33 +1022,42 @@ pub fn run_null_worker(config: NullWorkerConfig) -> Result<(), String> {
     let mut state = NullWorkerState::new(config, bound_listen, &join_resp)?;
     let negotiated_protocol_version = state.negotiated_protocol_version();
 
-    // 2. Spawn dedicated reader thread so reads and writes never block each other.
+    // 2. Spawn dedicated control-plane reader thread and direct `--listen` accept thread.
     let mut read_stream = stream
         .try_clone()
         .map_err(|e| format!("clone control-plane socket: {e}"))?;
     let (tx, rx) = mpsc::channel::<InboundEvent>();
+    let cp_tx = tx.clone();
     let reader = thread::spawn(move || {
         loop {
             match read_frame_or_eof(&mut read_stream) {
                 Ok(Some((hdr, msg))) => {
-                    if tx.send(InboundEvent::Frame(hdr, msg)).is_err() {
+                    if cp_tx.send(InboundEvent::Frame(hdr, msg)).is_err() {
                         break;
                     }
                 }
                 Ok(None) => {
-                    let _ = tx.send(InboundEvent::Disconnected);
+                    let _ = cp_tx.send(InboundEvent::Disconnected);
                     break;
                 }
                 Err(e) => {
-                    let _ = tx.send(InboundEvent::Error(e));
+                    let _ = cp_tx.send(InboundEvent::Error(e));
                     break;
                 }
             }
         }
     });
 
+    let stop_listener = Arc::new(AtomicBool::new(false));
+    let stop_listener_clone = Arc::clone(&stop_listener);
+    let direct_tx = tx;
+    let accept_thread = thread::spawn(move || {
+        run_direct_listener(listener, direct_tx, stop_listener_clone);
+    });
+
     // 3. Main actor / timer loop.
     let mut out = Vec::with_capacity(16);
+    let mut direct_scratch = Vec::with_capacity(8);
     let mut write_buf = Vec::with_capacity(512);
     let result: Result<(), String> = loop {
         let now = Instant::now();
@@ -1067,15 +1105,96 @@ pub fn run_null_worker(config: NullWorkerConfig) -> Result<(), String> {
                         break Err(format!("write control-plane frame: {e}"));
                     }
                 }
+                InboundEvent::DirectRpc { hdr, msg, reply_tx } => {
+                    direct_scratch.clear();
+                    state.handle_message(hdr, msg, Instant::now(), &mut direct_scratch);
+                    let mut direct_replies = Vec::with_capacity(direct_scratch.len());
+                    for frame in direct_scratch.drain(..) {
+                        if is_direct_rpc_reply(&frame.message) {
+                            direct_replies.push(frame);
+                        } else {
+                            out.push(frame);
+                        }
+                    }
+                    let _ = reply_tx.send(direct_replies);
+                    if let Err(e) = flush_outbound(
+                        &mut stream,
+                        negotiated_protocol_version,
+                        &mut out,
+                        &mut write_buf,
+                    ) {
+                        if is_disconnect_err(&e) {
+                            break Ok(());
+                        }
+                        break Err(format!("write control-plane frame: {e}"));
+                    }
+                }
                 InboundEvent::Disconnected => break Ok(()),
                 InboundEvent::Error(e) => break Err(format!("read control-plane frame: {e}")),
             }
         }
     };
 
-    let _ = stream.shutdown(std::net::Shutdown::Both);
+    stop_listener.store(true, AtomicOrdering::Release);
+    let _ = stream.shutdown(Shutdown::Both);
     let _ = reader.join();
+    let _ = accept_thread.join();
     result
+}
+
+fn run_direct_listener(
+    listener: TcpListener,
+    tx: mpsc::Sender<InboundEvent>,
+    stop: Arc<AtomicBool>,
+) {
+    let active_peers = Arc::new(AtomicUsize::new(0));
+    while !stop.load(AtomicOrdering::Acquire) {
+        match listener.accept() {
+            Ok((peer, _)) => {
+                let prev = active_peers.fetch_add(1, AtomicOrdering::AcqRel);
+                if prev >= MAX_DIRECT_PEERS {
+                    active_peers.fetch_sub(1, AtomicOrdering::AcqRel);
+                    let _ = peer.shutdown(Shutdown::Both);
+                    continue;
+                }
+                let peer_tx = tx.clone();
+                let peer_count = Arc::clone(&active_peers);
+                let _ = thread::spawn(move || {
+                    handle_direct_peer(peer, peer_tx);
+                    peer_count.fetch_sub(1, AtomicOrdering::AcqRel);
+                });
+            }
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                thread::sleep(DIRECT_ACCEPT_POLL);
+            }
+            Err(_) => break,
+        }
+    }
+}
+
+fn handle_direct_peer(mut peer: TcpStream, tx: mpsc::Sender<InboundEvent>) {
+    let _ = peer.set_nonblocking(false);
+    let _ = peer.set_nodelay(true);
+    let _ = peer.set_read_timeout(Some(DIRECT_PEER_TIMEOUT));
+    let _ = peer.set_write_timeout(Some(DIRECT_PEER_TIMEOUT));
+
+    let mut write_buf = Vec::with_capacity(128);
+    while let Ok(Some((hdr, msg))) = read_frame_or_eof(&mut peer) {
+        let (reply_tx, reply_rx) = mpsc::sync_channel::<Vec<OutboundFrame>>(1);
+        if tx
+            .send(InboundEvent::DirectRpc { hdr, msg, reply_tx })
+            .is_err()
+        {
+            break;
+        }
+        let mut replies = match reply_rx.recv_timeout(DIRECT_PEER_TIMEOUT) {
+            Ok(r) => r,
+            Err(_) => break,
+        };
+        if flush_outbound(&mut peer, hdr.version, &mut replies, &mut write_buf).is_err() {
+            break;
+        }
+    }
 }
 
 fn flush_outbound(
