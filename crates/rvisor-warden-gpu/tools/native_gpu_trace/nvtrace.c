@@ -21,6 +21,8 @@
 // mapping per record, user memory is read through process_vm_readv (a bad pointer is a
 // short read, not a fault), and every internal call is a raw syscall so no hook adds a
 // cancellation point. Any internal failure passes the call through unrecorded.
+// A vfork or CLONE_VM child (posix_spawn) shares our memory and is passed through
+// unrecorded until it execs; so is a child made by a raw fork syscall, which skips atfork.
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <errno.h>
@@ -85,7 +87,7 @@ static int (*real_ppoll)(struct pollfd *, nfds_t, const struct timespec *, const
 static int (*real_epoll_ctl)(int, int, int, struct epoll_event *);
 static long (*real_syscall)(long, ...);
 
-static atomic_int inited, on, out_fd = -1, cur_pid, no_pvm, map_full;
+static atomic_int inited, on, out_fd = -1, cur_pid, self_pid, no_pvm, map_full;
 static atomic_ulong seq;
 static char out_path[1024], paths_buf[1024];
 static const char *prefixes[16];
@@ -189,6 +191,11 @@ static char *head(char *p, char type, int pid) {
     return p;
 }
 
+// A fork() child runs the atfork handler and gets its own copy of our state; a vfork or
+// CLONE_VM child (posix_spawn) does not and shares the parent's memory, so it must not
+// touch that state: every hook passes it straight through until it execs.
+static int foreign(void) { return rsys(SYS_getpid) != self_pid; }
+
 // Current pid; a change since the last record means this is a forked child.
 static int me(void) {
     int pid = rsys(SYS_getpid), old = cur_pid;
@@ -205,13 +212,14 @@ static size_t safe_copy(void *dst, uintptr_t src, size_t len) {
     if (!src || !len) return 0;
     if (!no_pvm) {
         struct iovec l = {dst, len}, r = {(void *)src, len};
-        long n = rsys(SYS_process_vm_readv, (long)cur_pid, &l, 1L, &r, 1L, 0L);
+        long pid = rsys(SYS_getpid);
+        long n = rsys(SYS_process_vm_readv, pid, &l, 1L, &r, 1L, 0L);
         if (n >= 0) return n;
         if (errno == EFAULT) {
             size_t to_page = 4096 - (src & 4095);
             if (to_page >= len) return 0;
             l.iov_len = r.iov_len = to_page;
-            n = rsys(SYS_process_vm_readv, (long)cur_pid, &l, 1L, &r, 1L, 0L);
+            n = rsys(SYS_process_vm_readv, pid, &l, 1L, &r, 1L, 0L);
             return n > 0 ? n : 0;
         }
         no_pvm = 1;
@@ -257,6 +265,7 @@ static void stats_reset(void) {
 }
 
 static void forked_child(void) {
+    self_pid = rsys(SYS_getpid);
     if (!stats) return;
     stats_reset();
     if (!on) cur_pid = stats_pid;
@@ -381,15 +390,15 @@ static void init(void) {
         if (*s) prefixes[n++] = s;
         s = c ? c + 1 : 0;
     }
-    cur_pid = rsys(SYS_getpid);
+    cur_pid = self_pid = rsys(SYS_getpid);
+    pthread_atfork(0, 0, forked_child);
     if (st && *st && strlen(st) < sizeof(stats_path) - 16) {
-        sample_cap = cap && atol(cap) > 0 ? (size_t)atol(cap) : 1u << 20;
+        sample_cap = cap && atol(cap) > 0 && atol(cap) <= 1L << 27 ? (size_t)atol(cap) : 1u << 20;
         void *m = real_mmap(0, sample_cap * 8, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
         if (m != MAP_FAILED) {
             samples = m;
             strcpy(stats_path, st);
             stats_reset();
-            pthread_atfork(0, 0, forked_child);
             stats = 1;
         }
     }
@@ -412,7 +421,7 @@ __attribute__((constructor)) static void ctor(void) { init(); }
 // Is `fd` one of the recorded device nodes? Unknown descriptors are resolved through
 // /proc and announced with an `A` record.
 static int tracked(int fd) {
-    if (!(on | stats) || fd < 0) return 0;
+    if (!(on | stats) || fd < 0 || foreign()) return 0;
     unsigned char s = fd < NFD ? fdstate[fd] : 0;
     if (s) return s > 1 ? s : 0;
     char link[40], path[512], *p = put_str(link, "/proc/self/fd/");
@@ -435,7 +444,7 @@ static int tracked(int fd) {
 }
 
 static void forget(int fd) {
-    if (fd >= 0 && fd < NFD) fdstate[fd] = 0;
+    if (fd >= 0 && fd < NFD && !foreign()) fdstate[fd] = 0;
 }
 
 struct region {
@@ -477,6 +486,7 @@ static int plan(uint32_t nr, uintptr_t addr, uint32_t size, struct region *r, in
 // the command or class asked for.
 static uint64_t stats_key(unsigned node, unsigned long req, void *arg) {
     uint32_t nr = req & 0xff, sub = 0;
+    (void)arg;
     if (!((req >> 30) & 3) || ((req >> 8) & 0xff) != NVT_MAGIC) return (uint64_t)node << 60 | (uint32_t)req;
 #ifdef NVT_CONTROL_CMD_OFF
     if (nr == NVT_ESC_RM_CONTROL) peek32((uintptr_t)arg, NVT_CONTROL_CMD_OFF, &sub);
@@ -577,7 +587,7 @@ int ioctl(int fd, unsigned long req, ...) {
 }
 
 static int traced_close(int fd, int raw) {
-    int e0 = errno, was = on && fd >= 0 && fd < NFD && fdstate[fd] > 1;
+    int e0 = errno, was = on && fd >= 0 && fd < NFD && fdstate[fd] > 1 && !foreign();
     forget(fd);
     errno = e0;
     int ret = raw ? rsys(SYS_close, fd) : real_close(fd);
@@ -615,7 +625,7 @@ static int traced_open(int dirfd, const char *path, int flags, mode_t mode) {
     int fd = real_openat(dirfd, path, flags, mode);
     int e1 = errno;
     forget(fd);
-    unsigned char node = (on | stats) && path && path[0] == '/' && strlen(path) < 512 ? node_of(path) : 1;
+    unsigned char node = (on | stats) && path && path[0] == '/' && strlen(path) < 512 && !foreign() ? node_of(path) : 1;
     if (node > 1 && fd >= 0 && fd < NFD) fdstate[fd] = node;
     if (node > 1 && on) {
         char b[700], *p = head(b, 'O', me());
@@ -635,7 +645,7 @@ static int traced_open(int dirfd, const char *path, int flags, mode_t mode) {
 
 #define OPEN_MODE(last)                           \
     mode_t mode = 0;                              \
-    if (flags & (O_CREAT | __O_TMPFILE)) {        \
+    if ((flags & O_CREAT) || (flags & __O_TMPFILE) == __O_TMPFILE) { \
         va_list ap;                               \
         va_start(ap, last);                       \
         mode = va_arg(ap, mode_t);                \
@@ -758,13 +768,13 @@ int munmap(void *addr, size_t len) {
     init();
     int hit = 0;
     uintptr_t a = (uintptr_t)addr;
-    if (on)
+    if (on && !foreign())
         for (int i = 0; i < NMAP; i++) {
             uintptr_t m = map_addr[i];
             if (m && m >= a && m - a < len && atomic_compare_exchange_strong(&map_addr[i], &m, 0)) hit = 1;
         }
     int ret = real_munmap(addr, len);
-    if (hit || (on && map_full)) {
+    if (hit || (on && map_full && !foreign())) {
         int e1 = errno;
         char b[200], *p = head(b, 'U', me());
         p = put_hex(p, a);
@@ -780,30 +790,42 @@ int munmap(void *addr, size_t len) {
     return ret;
 }
 
-static int any_tracked(struct pollfd *fds, nfds_t n) {
+#define MAX_POLLED 256
+
+// The caller's poll set, read soft: a bad pointer is the kernel's EFAULT to report, not ours.
+static nfds_t copy_fds(struct pollfd *dst, const struct pollfd *fds, nfds_t n) {
+    if (n > MAX_POLLED) n = MAX_POLLED;
+    return safe_copy(dst, (uintptr_t)fds, n * sizeof(*dst)) / sizeof(*dst);
+}
+
+static int any_tracked(const struct pollfd *fds, nfds_t n) {
+    struct pollfd c[MAX_POLLED];
     int e0 = errno, hit = 0;
-    for (nfds_t i = 0; on && fds && i < n && i < 256; i++) hit |= tracked(fds[i].fd);
+    nfds_t k = on ? copy_fds(c, fds, n) : 0;
+    for (nfds_t i = 0; i < k; i++) hit |= tracked(c[i].fd);
     errno = e0;
     return hit;
 }
 
 // `type` is P for poll, Q for ppoll.
-static int polled(char type, struct pollfd *fds, nfds_t n, long timeout_ms, int ret) {
+static int polled(char type, const struct pollfd *fds, nfds_t n, long timeout_ms, int ret) {
+    struct pollfd c[MAX_POLLED];
     int e1 = errno;
+    nfds_t k = copy_fds(c, fds, n);
     char b[1024], *p = head(b, type, me());
     p = put_dec(p, timeout_ms);
     *p++ = ' ';
     p = put_dec(p, ret);
     *p++ = ' ';
     p = put_dec(p, n);
-    for (nfds_t i = 0; i < n && i < 256 && p < b + sizeof(b) - 64; i++) {
-        if (!tracked(fds[i].fd)) continue;
+    for (nfds_t i = 0; i < k && p < b + sizeof(b) - 64; i++) {
+        if (!tracked(c[i].fd)) continue;
         *p++ = ' ';
-        p = put_dec(p, fds[i].fd);
+        p = put_dec(p, c[i].fd);
         *p++ = ':';
-        p = put_hex(p, (unsigned short)fds[i].events);
+        p = put_hex(p, (unsigned short)c[i].events);
         *p++ = ':';
-        p = put_hex(p, ret < 0 ? 0 : (unsigned short)fds[i].revents);
+        p = put_hex(p, ret < 0 ? 0 : (unsigned short)c[i].revents);
     }
     *p++ = '\n';
     emit(b, p - b);
@@ -823,14 +845,16 @@ int __poll_chk(struct pollfd *fds, nfds_t n, int timeout, size_t fdslen) {
 int ppoll(struct pollfd *fds, nfds_t n, const struct timespec *ts, const sigset_t *mask) {
     init();
     if (!any_tracked(fds, n)) return real_ppoll(fds, n, ts, mask);
-    long ms = ts ? ts->tv_sec * 1000L + ts->tv_nsec / 1000000L : -1;
+    struct timespec t;
+    long ms = !ts ? -1 : safe_copy(&t, (uintptr_t)ts, sizeof(t)) == sizeof(t) ? t.tv_sec * 1000L + t.tv_nsec / 1000000L : -1;
     return polled('Q', fds, n, ms, real_ppoll(fds, n, ts, mask));
 }
 
 int epoll_ctl(int epfd, int op, int fd, struct epoll_event *ev) {
     init();
     int e0 = errno, was = on && tracked(fd);
-    uint32_t events = was && ev ? ev->events : 0;
+    struct epoll_event e = {0};
+    uint32_t events = was && safe_copy(&e, (uintptr_t)ev, sizeof(e)) == sizeof(e) ? e.events : 0;
     errno = e0;
     int ret = real_epoll_ctl(epfd, op, fd, ev);
     if (!was) return ret;

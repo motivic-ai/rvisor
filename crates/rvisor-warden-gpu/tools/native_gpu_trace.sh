@@ -9,24 +9,54 @@
 #
 # Needs: Rust toolchain (rust-toolchain.toml), a C compiler, and on the GPU host the
 # NVIDIA kernel module, nvidia-smi and the CUDA toolkit (nvcc); strace if present.
-# Env: CUDA_HOME; TRACE_BUDGET_S (default 900), a hard ceiling on the whole run;
-# TRACE_DIR, where the raw traces stay (default target/native_gpu_trace/<utc>);
+# Env: CUDA_HOME; TRACE_BUDGET_S (default 900): no step's timeout reaches past it, though a
+# step's 10 s kill grace and the cleanup can, and the summary prints the time used;
+# TRACE_DIR, where the raw traces stay, private to the invoking user (default a fresh
+# target/native_gpu_trace/<utc>.XXXXXX);
 # NVIDIA_USERSPACE_ROOT, a directory of <version>/ trees unpacked from NVIDIA's .run
 # installer (--extract-only), used when the installed userspace does not match the
-# loaded module.
+# loaded module; TORCH_PYTHON, a python with a CUDA-enabled torch (a venv's bin/python),
+# to also record tools/native_gpu_probe/torch_work.py. Nothing is installed.
 set -u
 
 ROOT=$(cd "$(dirname "$0")/../../.." && pwd)
 cd "$ROOT" || exit 1
 TOOLS="$ROOT/crates/rvisor-warden-gpu/tools"
-WORK=$(mktemp -d "${TMPDIR:-/tmp}/rvisor-native-gpu-trace.XXXXXX")
-trap 'rm -rf "$WORK"' EXIT
-BUDGET_END=$(($(date +%s) + ${TRACE_BUDGET_S:-900}))
+# Raw traces carry device identities: everything this script writes is private.
+umask 077
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/rvisor-native-gpu-trace.XXXXXX") || exit 1
+SUDO=""
+[ "$(id -u)" != 0 ] && SUDO="sudo -n"
+RUNSC=${RUNSC:-$(command -v runsc || true)}
+RUNSC_ID=""
+# Also on Ctrl-C or a kill: the sandbox, runsc's netns mount and its root-owned files.
+cleanup() {
+    if [ -d "$WORK/runsc" ]; then
+        # shellcheck disable=SC2086 # $SUDO is empty or "sudo -n"
+        [ -n "$RUNSC_ID" ] && $SUDO timeout 30 "$RUNSC" --root "$WORK/runsc/root" delete -force "$RUNSC_ID" >/dev/null 2>&1
+        # shellcheck disable=SC2086
+        $SUDO timeout 30 umount "$WORK/runsc/root/null-netns" 2>/dev/null
+        # shellcheck disable=SC2086
+        $SUDO timeout 60 rm -rf "$WORK/runsc"
+    fi
+    rm -rf "$WORK"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+START=$(date +%s)
+BUDGET_END=$((START + ${TRACE_BUDGET_S:-900}))
 SELF_TEST=0
 [ "${1:-}" = "--self-test" ] && SELF_TEST=1
-TRACE_DIR=${TRACE_DIR:-$ROOT/target/native_gpu_trace/$(date -u +%Y%m%dT%H%M%SZ)-$$}
-[ "$SELF_TEST" = 1 ] && TRACE_DIR="$WORK/traces"
-mkdir -p "$TRACE_DIR" || exit 1
+if [ "$SELF_TEST" = 1 ]; then
+    TRACE_DIR="$WORK/traces"
+    mkdir "$TRACE_DIR" || exit 1
+elif [ -n "${TRACE_DIR:-}" ]; then
+    mkdir -p "$TRACE_DIR" && chmod 700 "$TRACE_DIR" || exit 1
+else
+    mkdir -p "$ROOT/target/native_gpu_trace" || exit 1
+    TRACE_DIR=$(mktemp -d "$ROOT/target/native_gpu_trace/$(date -u +%Y%m%dT%H%M%SZ).XXXXXX") || exit 1
+fi
 BIN="${CARGO_TARGET_DIR:-$ROOT/target}/release/examples"
 SUMMARY=()
 STATUS=0
@@ -50,6 +80,8 @@ run() {
     shown=${shown//"$BIN"/\$BIN}
     shown=${shown//"$ROOT"/.}
     [ -n "${NVIDIA_USERSPACE_ROOT:-}" ] && shown=${shown//"$NVIDIA_USERSPACE_ROOT"/\$NVIDIA_USERSPACE_ROOT}
+    [ -n "${TORCH_PYTHON:-}" ] && shown=${shown//"$TORCH_PYTHON"/\$TORCH_PYTHON}
+    [ -n "${HOME:-}" ] && [ "$HOME" != / ] && shown=${shown//"$HOME"/\$HOME}
     printf -- '--- %s\n$ %s\n' "$label" "$shown"
     t0=$(date +%s%N)
     timeout -k 10 "$secs" "$@" 2>&1
@@ -140,6 +172,19 @@ if [ "$HAVE_NV" = 1 ]; then
             echo "nvcc not found: $p not recorded"
         fi
     done
+    TORCH=0
+    if [ -z "${TORCH_PYTHON:-}" ]; then
+        echo "TORCH_PYTHON not set: torch_work not recorded"
+    elif run "torch check" 120 env "${NVENV[@]}" "$TORCH_PYTHON" -W ignore -c \
+        'import torch, sys; print("torch", torch.__version__, "cuda runtime", torch.version.cuda); sys.exit(not torch.cuda.is_available())'; then
+        TORCH=1
+        # The runsc sandbox cannot read the checkout or the venv in place: copy the
+        # program and bind-mount the venv root.
+        cp "$TOOLS/native_gpu_probe/torch_work.py" "$WORK/"
+        TORCH_VENV=$(cd "$(dirname "$TORCH_PYTHON")/.." && pwd)
+    else
+        echo "TORCH_PYTHON has no CUDA-enabled torch: torch_work not recorded"
+    fi
 fi
 
 LABELS=()
@@ -154,7 +199,7 @@ record() {
     rm -f "$trace"
     run "record $name" "$secs" sh -c 'out=$0; exec "$@" > "$out" 2>&1' "$TRACE_DIR/$name.out" "${cmd[@]}"
     echo "program output: $(wc -l < "$TRACE_DIR/$name.out") lines (kept in \$TRACE_DIR/$name.out)"
-    grep -m1 -E '^(cuda_[a-z]+|nv_trace_selftest): ' "$TRACE_DIR/$name.out"
+    grep -m1 -E '^(cuda_[a-z]+|torch_work|nv_trace_selftest): ' "$TRACE_DIR/$name.out"
     [ -s "$trace" ] || { echo "record $name: no trace written"; return 1; }
     n=$(grep -c '^I ' "$trace")
     if [ -f "$TRACE_DIR/$name.strace" ]; then
@@ -177,6 +222,13 @@ if [ "$SELF_TEST" = 1 ]; then
     ALIASES=(--alias /dev/null=/dev/nvidiactl --alias /dev/zero=/dev/nvidia0 --alias /dev/full=/dev/nvidia-uvm)
     record selftest 60 "$BIN/nv_trace_selftest" /dev/null /dev/zero /dev/full || STATUS=1
     unset NVTRACE_PATHS
+    # The program's vfork child closes a recorded descriptor: nothing of it may be recorded,
+    # and the parent's next ioctl must be on a descriptor the recorder still knows.
+    # (Rust's runtime polls fds 0-2 at start, which are /dev/null here: those adoptions are fine.)
+    if grep -q -E '^F |^A ([0-9]+ ){4}([3-9]|[1-9][0-9]+) ' "$TRACE_DIR/selftest.trace" 2>/dev/null; then
+        echo "self-test: the vfork child changed the recorder's state"
+        STATUS=1
+    fi
 fi
 if [ "$HAVE_NV" = 1 ]; then
     record nvidia-smi 60 "$SMI"
@@ -185,6 +237,7 @@ if [ "$HAVE_NV" = 1 ]; then
     for p in cuda_plain cuda_uvm; do
         [ -x "$WORK/$p" ] && record "$p" 120 "$WORK/$p"
     done
+    [ "${TORCH:-0}" = 1 ] && record torch_work 300 "$TORCH_PYTHON" "$WORK/torch_work.py"
 fi
 
 # record_runsc NAME TIMEOUT_S CMD...: CMD under the recorder inside runsc --nvproxy
@@ -199,6 +252,7 @@ record_runsc() {
         devs+="${devs:+,}{\"path\":\"$d\",\"type\":\"c\",\"major\":$((16#$(stat -c %t "$d"))),\"minor\":$((16#$(stat -c %T "$d"))),\"fileMode\":438,\"uid\":0,\"gid\":0}"
     done
     [ -n "$LIBDIR" ] && mounts=", {\"destination\": \"/nvu\", \"type\": \"bind\", \"source\": \"$TREE\", \"options\": [\"rbind\", \"ro\"]}"
+    [ "${TORCH:-0}" = 1 ] && mounts+=", {\"destination\": \"/torchenv\", \"type\": \"bind\", \"source\": \"$TORCH_VENV\", \"options\": [\"rbind\", \"ro\"]}"
     cat > "$rw/bundle/config.json" <<EOF
 {
   "ociVersion": "1.0.0",
@@ -224,15 +278,20 @@ record_runsc() {
 }
 EOF
     id="rvisor-trace-$$-${name//[^a-z0-9]/-}"
+    RUNSC_ID=$id
     # shellcheck disable=SC2086 # $SUDO is empty or "sudo -n"
     run "record $name" "$secs" sh -c 'out=$0; exec "$@" > "$out" 2>&1' "$TRACE_DIR/$name.out" \
         $SUDO "$RUNSC" --root "$rw/root" --platform=systrap --network=none --ignore-cgroups \
         "${RUNSC_FLAGS[@]}" run --bundle "$rw/bundle" "$id"
     rc=$?
-    $SUDO "$RUNSC" --root "$rw/root" delete -force "$id" >/dev/null 2>&1
+    # shellcheck disable=SC2086
+    $SUDO timeout 30 "$RUNSC" --root "$rw/root" delete -force "$id" >/dev/null 2>&1
+    RUNSC_ID=""
     echo "program output: $(wc -l < "$TRACE_DIR/$name.out") lines (kept in \$TRACE_DIR/$name.out); exit=$rc"
-    grep -m1 -E '^cuda_[a-z]+: ' "$TRACE_DIR/$name.out"
-    $SUDO cat "$rw/out/$name.trace" > "$TRACE_DIR/$name.trace" 2>/dev/null
+    grep -m1 -E '^(cuda_[a-z]+|torch_work): ' "$TRACE_DIR/$name.out"
+    # The out directory is root's and private; still, never follow a link out of it.
+    # shellcheck disable=SC2086
+    $SUDO timeout 60 dd if="$rw/out/$name.trace" iflag=nofollow status=none > "$TRACE_DIR/$name.trace" 2>/dev/null
     [ -s "$TRACE_DIR/$name.trace" ] || { echo "record $name: no trace written"; return 1; }
     echo "recorder ioctls: $(grep -c '^I ' "$TRACE_DIR/$name.trace")"
     echo "raw trace: $(stat -c %s "$TRACE_DIR/$name.trace") bytes, sha256 $(sha256sum "$TRACE_DIR/$name.trace" | cut -d' ' -f1)"
@@ -240,26 +299,28 @@ EOF
 }
 
 section "record under runsc --nvproxy"
-RUNSC=${RUNSC:-$(command -v runsc || true)}
-SUDO=""
-[ "$(id -u)" != 0 ] && SUDO="sudo -n"
 if [ "$HAVE_NV" = 0 ]; then
     echo "runsc --nvproxy traces skipped: no NVIDIA device"
 elif [ -z "$RUNSC" ]; then
     echo "runsc --nvproxy traces skipped: runsc not found"
-elif [ -n "$SUDO" ] && ! sudo -n true 2>/dev/null; then
+elif [ -n "$SUDO" ] && ! timeout 10 sudo -n true 2>/dev/null; then
     echo "runsc --nvproxy traces skipped: needs root or passwordless sudo"
 else
-    "$RUNSC" --version 2>&1 | head -n 1
+    timeout 30 "$RUNSC" --version 2>&1 | head -n 1
     RUNSC_FLAGS=(--nvproxy)
-    "$RUNSC" nvproxy list-supported-drivers 2>/dev/null | grep -qx "$LOADED" \
+    timeout 30 "$RUNSC" nvproxy list-supported-drivers 2>/dev/null | grep -qx "$LOADED" \
         || RUNSC_FLAGS+=(--nvproxy-allow-unsupported-driver)
     echo "runsc flags: --platform=systrap ${RUNSC_FLAGS[*]}"
-    # The sandbox's root has no CAP_DAC_OVERRIDE: what it runs must be world-readable, and
-    # an unpacked userspace is bind-mounted at /nvu with its own SONAME links.
-    chmod 755 "$WORK"
-    mkdir -p "$WORK/runsc/bundle" "$WORK/runsc/root" "$WORK/runsc/out" "$WORK/runsc/nvlib"
-    chmod 777 "$WORK/runsc/out"
+    # Run as root, the sandbox reads and writes these private directories as their owner.
+    # Through sudo it is not their owner: what it runs is made readable, nothing writable.
+    # An unpacked userspace is bind-mounted at /nvu with its own SONAME links.
+    mkdir -p "$WORK/runsc/bundle" "$WORK/runsc/root" "$WORK/runsc/nvlib"
+    # shellcheck disable=SC2086
+    $SUDO mkdir -m 700 "$WORK/runsc/out"
+    if [ -n "$SUDO" ]; then
+        chmod 711 "$WORK" "$WORK/runsc" "$WORK/runsc/nvlib"
+        chmod 755 "$WORK"/libnvtrace.so "$WORK"/cuda_plain "$WORK"/cuda_uvm "$WORK"/torch_work.py 2>/dev/null
+    fi
     RUNSC_LIBS=${CUDA_HOME:+$CUDA_HOME/lib64}
     RSMI=$SMI
     if [ -n "$LIBDIR" ]; then
@@ -273,15 +334,18 @@ else
     for p in cuda_plain cuda_uvm; do
         [ -x "$WORK/$p" ] && record_runsc "$p" 120 "$WORK/$p"
     done
-    $SUDO umount "$WORK/runsc/root/null-netns" 2>/dev/null
-    $SUDO rm -rf "$WORK/runsc"
+    [ "${TORCH:-0}" = 1 ] && record_runsc torch_work 300 "/torchenv/bin/$(basename "$TORCH_PYTHON")" "$WORK/torch_work.py"
+    # shellcheck disable=SC2086
+    $SUDO timeout 30 umount "$WORK/runsc/root/null-netns" 2>/dev/null
+    # shellcheck disable=SC2086
+    $SUDO timeout 60 rm -rf "$WORK/runsc"
 fi
 
 # overhead LABEL CMD...: CMD without the recorder, with statistics only and with the full
 # trace, five interleaved rounds. The value is the program's own ns_per_ioctl when it
 # prints one, else its wall time in microseconds.
 overhead() {
-    local label=$1 i mode t0 t1 out v pre
+    local label=$1 i mode t0 t1 out v pre left
     shift
     local none=() stats=() trace=()
     for i in 1 2 3 4 5; do
@@ -295,7 +359,8 @@ overhead() {
             [ "$mode" = trace ] && pre+=("NVTRACE_OUT=$WORK/ov.trace" "LD_PRELOAD=$WORK/libnvtrace.so")
             rm -f "$WORK"/ov.trace "$WORK"/ov.stats.*
             t0=$(date +%s%N)
-            out=$(timeout -k 5 120 env "${pre[@]}" "$@" 2>&1) || { echo "overhead $label: $mode run failed"; break 2; }
+            left=$((BUDGET_END - $(date +%s) - 5))
+            out=$(timeout -k 5 $((left < 120 ? left : 120)) env "${pre[@]}" "$@" 2>&1) || { echo "overhead $label: $mode run failed"; break 2; }
             t1=$(date +%s%N)
             v=$(sed -n 's/.*ns_per_ioctl=\([0-9]*\).*/\1/p' <<< "$out")
             [ -z "$v" ] && v=$(((t1 - t0) / 1000))
@@ -329,7 +394,7 @@ if [ "$SELF_TEST" = 1 ]; then
         "NVTRACE_STATS=$WORK/stats" "LD_PRELOAD=$WORK/libnvtrace.so" \
         "$BIN/nv_trace_selftest" /dev/null /dev/zero /dev/full || STATUS=1
     cat "$WORK"/stats.* 2>/dev/null | sed -E 's/pid=[0-9]+/pid=N/'
-    for want in '^nvstat 1 pid=[0-9]+ mode=native ioctls=9 ' '^K other 0x2a 0x1f0 count=1 ' \
+    for want in '^nvstat 1 pid=[0-9]+ mode=native ioctls=10 ' '^K other 0x2a 0x1f0 count=2 ' \
         '^K other 0x2b 0xdead00 count=1 ' '^K other 0x30000001 0x0 count=2 total_ns=[0-9]+ p50_ns=[0-9]+ p99_ns=[0-9]+ max_ns=[0-9]+$'; do
         grep -q -E "$want" "$WORK"/stats.* 2>/dev/null || { echo "self-test: statistics lack: $want"; STATUS=1; }
     done
@@ -364,6 +429,7 @@ section "summary"
 echo "raw traces are not posted: they stay in \$TRACE_DIR on the host that recorded them"
 printf '%s\n' ${SUMMARY[@]+"${SUMMARY[@]}"}
 grep -E '^denied' "$WORK/audit.txt" 2>/dev/null
+echo "wall time: $(($(date +%s) - START)) s of TRACE_BUDGET_S=${TRACE_BUDGET_S:-900}"
 if [ "$SELF_TEST" = 1 ]; then
     [ "$STATUS" = 0 ] && echo "native_gpu_trace.sh --self-test: PASS" || echo "native_gpu_trace.sh --self-test: FAIL"
 fi

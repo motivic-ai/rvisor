@@ -6,16 +6,20 @@
 //! `/dev/null`-like nodes with the real recorder and audits the trace, without a GPU.
 
 use std::io::Read;
+use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 const SCRIPT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tools/native_gpu_trace.sh");
 
+/// The script in its own process group; dropping it kills the group, so the script's
+/// cargo, strace and timeout children go with it.
 struct Reaped(Child);
 
 impl Drop for Reaped {
     fn drop(&mut self) {
-        let _ = self.0.kill();
+        let group = format!("-{}", self.0.id());
+        let _ = Command::new("kill").args(["-s", "KILL", "--", &group]).status();
         let _ = self.0.wait();
     }
 }
@@ -30,7 +34,8 @@ fn native_gpu_trace_self_test_passes() {
     cmd.args([SCRIPT, "--self-test"])
         .env("TRACE_BUDGET_S", "600")
         .stdin(Stdio::null())
-        .stdout(Stdio::piped());
+        .stdout(Stdio::piped())
+        .process_group(0);
     let mut child = Reaped(cmd.spawn().expect("spawn native_gpu_trace.sh"));
     let mut stdout = child.0.stdout.take().expect("piped stdout");
     let reader = std::thread::spawn(move || {
