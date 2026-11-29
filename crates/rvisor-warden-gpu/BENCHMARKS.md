@@ -1095,7 +1095,7 @@ did not capture (a pointer inside the control's parameters) is counted apart as 
   | control-shaped ioctl on `/dev/null`, ns per call (100000 calls) | 37 (37–38) | 294 (293–296) | 3455 (3424–3483) |
   | `cuda_plain` wall time, us | 1377622 (1376946–1387978) | 1377616 (1375986–1383839) | 1385629 (1380814–1388824) |
 
-  Medians, with min–max in brackets. Per call, statistics mode adds about 257 ns, mostly the `process_vm_readv` that reads the control command or allocation class, and the full trace adds about 3.4 us. On the whole CUDA program the spread of each mode is wider than the gap between modes, so **no whole-program overhead was resolved**, neither for statistics nor for the full trace.
+  Medians, with min–max in brackets. Per call, statistics mode adds about 257 ns and the full trace about 3.4 us. Which part of the hook costs that was not measured. On the whole CUDA program the spread of each mode is wider than the gap between modes, so **no whole-program overhead was resolved**, neither for statistics nor for the full trace.
 - **Worklist,** the same 10 traces audited against two proxies:
 
   | proxy | denied of 180 distinct calls | denied where gVisor allows | gVisor denies too | in neither table | not judged | handled here where gVisor denies |
@@ -1103,12 +1103,15 @@ did not capture (a pointer inside the control's parameters) is counted apart as 
   | `origin/main` as merged into `472777c` | 115 | 91 | 16 | 8 | 0 | 1 |
   | `472777c` merged with `gpu-rm-alloc` `a18f022` | 34 | 11 | 15 | 8 | 5 | 2 |
 
-  The second row's table is below. It was recorded with that merge's own layout tables.
+  The second row's table is below. It comes from the same command run on `472777c` merged with `gpu-rm-alloc` `a18f022`. That merge is clean and was not committed anywhere, so only the `472777c` run has raw output here. It was recorded with that merge's own layout tables.
+
+  These counts predate the review of #472. The `origin/main` row's 91 includes one row the replay could not judge, an `NV_ESC_RM_FREE` of an object the trace never shows created. The next section's run counts such rows as not judged.
 
 ### What it decides
 
 - Roadmap step 5 has a measured worklist. Against `gpu-rm-alloc` `a18f022`, the calls CUDA needs that gVisor allows and the proxy still denies are UVM `0x17`, `0x49`, `0x21`, `0x1b`, `0x44` and `0x41` (`0x1f` and `0x2f` with unified memory only) and `RM_ALLOC_MEMORY` class `0x71`. `NV_ESC_NUMA_INFO` and `NV2080_CTRL_CMD_GPU_GET_PIDS` are refused on purpose: gVisor refuses NUMA_INFO in practice while CUDA passes, and GET_PIDS reports host PIDs.
 - The 15 "gVisor denies too" rows and the 8 "in neither table" rows are refused by gVisor as well while `nvidia-smi` and CUDA pass under runsc. They need nothing beyond the same refusal by status.
+- Two `nvidia-smi -q` calls are handled here that gVisor allows only with the graphics capability: `GF100_SUBDEVICE_INFOROM` and `NV2080_CTRL_CMD_GPU_GET_RECOVERY_ACTION`. The proxy is looser than gVisor there. Whether that is intended is for the proxy's owners to decide; this record does not decide it.
 - The recorder's statistics mode costs about 0.3 us per call and nothing resolvable on a whole CUDA program, so it serves as the common measuring stick for the native, `runsc` and interposed columns.
 
 ### Not verified
@@ -2722,48 +2725,62 @@ denied: 115 of 180 distinct calls; not judged (not captured): 0
 denied where gVisor allows: 91 of 115; gVisor denies too: 16; in neither table: 8; handled here where gVisor denies: 1
 ```
 
-## Native NVIDIA ioctl trace with PyTorch added (2026-11-29, driver 580.95.05)
+## Native NVIDIA ioctl trace with PyTorch added, after the review of #472 (2026-11-29, driver 580.95.05)
 
-The same command, with `TORCH_PYTHON` set, also records
-`tools/native_gpu_probe/torch_work.py`, natively and under `runsc --nvproxy`. The program runs
-300 matmuls, a small conv net forward pass, and the same matmuls issued from a 4-thread pool on
-per-thread streams. Every result is compared with the CPU's within a relative tolerance of
-1e-3, with TF32 off. The script runs it only when that interpreter imports a CUDA-enabled
-torch, and never installs anything. PyTorch's wheels bring their own CUDA runtime but load
-the system's `libcuda.so.1` and `libnvidia-ml.so.1`, which come from the 580.95.05 userspace
-here, as for the other programs. Under runsc, the venv root is bind-mounted read-only at
-`/torchenv`.
+### What changed in the tool
+
+- **PyTorch workload.** With `TORCH_PYTHON` set, the same command also records `tools/native_gpu_probe/torch_work.py`, natively and under `runsc --nvproxy`.
+  - It runs 300 matmuls, a small conv net forward pass, and the same matmuls issued from a 4-thread pool on per-thread streams.
+  - Every result is compared with the CPU's within a relative tolerance of 1e-3, with TF32 off.
+  - It runs only when that interpreter imports a CUDA-enabled torch, and the script never installs anything.
+  - PyTorch's wheels bring their own CUDA runtime but load the system's `libcuda.so.1` and `libnvidia-ml.so.1`. Here those come from the 580.95.05 userspace, as for the other programs.
+  - Under runsc, the venv root is bind-mounted read-only at `/torchenv`.
+- **The audit separates what the replay cannot answer from what the proxy refuses.**
+  - These are "not judged", never denied: a pointer inside parameters that the one-level recorder did not capture; what the replay broker cannot do (pass descriptors, map guest memory); guest memory with no region backing; and a free of an object the trace never shows created.
+  - A row counts as denied only when the proxy refused some call in it.
+- **vfork-style children are passed through.** A `vfork` or `CLONE_VM` child shares the traced process's memory, so the recorder no longer lets it touch the recorder's state. A `fork()` child is told apart by the atfork handler.
+- **Safer reads and limits in the recorder.** The poll set and the epoll event are read without faulting. The sample count is clamped.
+- **Script hygiene.**
+  - Output is private: `umask 077`, a fresh `TRACE_DIR` from `mktemp -d`, and runsc's output directory is root's, private, and read without following links.
+  - runsc cleanup is in the `EXIT` trap (also on INT and TERM).
+  - Every runsc and sudo call has a timeout, and no step's timeout reaches past the budget.
+  - The summary prints the time used.
 
 ### The run
 
-- **Command:** `NVIDIA_USERSPACE_ROOT=<dir> TORCH_PYTHON=<venv>/bin/python crates/rvisor-warden-gpu/tools/native_gpu_trace.sh`. Exit 0.
-- **Commit:** `a38b07d`. Same machine and toolchain as above. torch 2.11.0+cu128 (CUDA runtime 12.8) from the PyTorch cu128 wheel index, in a private venv with Python 3.10.12; numpy is not installed.
-- **Proxy audited in the raw output:** `origin/main`'s, as merged into `a38b07d`.
+- **Command:** `NVIDIA_USERSPACE_ROOT=<dir> TORCH_PYTHON=<venv>/bin/python crates/rvisor-warden-gpu/tools/native_gpu_trace.sh`. Exit 0, wall time 47 s against `TRACE_BUDGET_S=900`.
+- **Commit:** `c8e1811`. The machine and toolchain are as above, with torch 2.11.0+cu128 (CUDA runtime 12.8) from the PyTorch cu128 wheel index, in a private venv with Python 3.10.12.
+- **Proxies audited:** the raw output below audits `origin/main`'s proxy as merged into `c8e1811`. The second worklist row comes from the same command, run the same hour on the same machine, on `gpu-rm-alloc` `9207fc6` with `c8e1811` merged into it. That merge is clean; it is pushed as the scratch branch `gpu-nv-trace-x-rm-alloc` at `87f2422`. It ran with its own layout tables.
 
 ### Results
 
-- **`torch_work` passes natively and under `runsc --nvproxy`** with the same numbers: matmul maxrel 1.21e-06, conv 1.18e-07, thread pool 4.70e-07.
-- **Nothing missed:** the recorder saw 905 ioctls on `/dev/nvidia*`, and strace saw 905 of the process's 1824 ioctls on those nodes. Under runsc the recorder saw 899.
-- **What PyTorch adds beyond the five workloads:** 3 distinct calls, `NV2080_CTRL_CMD_RC_GET_WATCHDOG_INFO` (x9) and the legacy GSS controls `0x20809001` and `0x2080a026` (x22 each). All three are allowed by gVisor. Main's proxy denies the two GSS controls, and `gpu-rm-alloc` `1ee98d1` handles all three. PyTorch also issues the NVML calls `nvidia-smi` makes (`0xc639`/`0xc640` allocations, `0x20809009`, `0x20809064`, `0x2080a084`). Under runsc it skips `0xc639`, `0xc640` and `UVM_PAGEABLE_MEM_ACCESS_ON_GPU`.
-- **mmap and poll shapes** are those of the CUDA programs. The device fds are polled with finite timeouts alongside other descriptors.
-- **Recorder overhead** in this run, medians with min–max:
+- **All twelve recordings exit 0.** `torch_work` passes natively and under `runsc --nvproxy`, with the same numbers: matmul maxrel 1.21e-06, conv 1.18e-07, thread pool 4.70e-07. The CUDA programs report `mismatches=0` in both.
+- **Nothing missed.** Recorder ioctl count against strace on `/dev/nvidia*`: 95, 178, 55, 414, 416, and 905 for `torch_work` (out of the process's 1824 ioctls). Under runsc the recorder saw 83, 168, 52, 411, 413 and 899.
+- **What PyTorch adds beyond the five workloads:** 3 distinct calls, all allowed by gVisor.
+  - `NV2080_CTRL_CMD_RC_GET_WATCHDOG_INFO` (x9), and the legacy GSS controls `0x20809001` and `0x2080a026` (x22 each).
+  - Main's proxy denies the two GSS controls; `gpu-rm-alloc` handles all three.
+  - PyTorch also makes the NVML calls `nvidia-smi` makes. Under runsc it skips `0xc639`, `0xc640` and `UVM_PAGEABLE_MEM_ACCESS_ON_GPU`.
+- **Recorder overhead,** 5 interleaved rounds, medians with min–max:
 
   | workload | no shim | statistics only | full trace |
   |---|---|---|---|
-  | ns per ioctl on `/dev/null` | 37 (36–37) | 293 (292–299) | 3452 (3441–3486) |
-  | `cuda_plain` us | 1381701 (1378782–1393005) | 1383453 (1378380–1388712) | 1385811 (1384890–1387447) |
+  | ns per ioctl on `/dev/null` | 37 (37–37) | 331 (329–336) | 3476 (3454–3543) |
+  | `cuda_plain` us | 1379747 (1377675–1390374) | 1380325 (1377357–1383432) | 1386448 (1385879–1389209) |
 
-  As before, the per-call numbers are resolved and the whole-program ones are not.
-- **Worklist** over 183 distinct calls (12 traces):
+  The vfork guard costs a `getpid` per hook call, which is part of the statistics-mode figure. This run's 331 ns and the 294 ns of the run above come from different runs and are not compared here. On the whole program the spreads overlap, so, as before, no whole-program overhead is resolved.
+- **Worklist** over 183 distinct calls from 12 traces:
 
   | proxy | denied | denied where gVisor allows | gVisor denies too | in neither table | not judged | handled here where gVisor denies |
   |---|---|---|---|---|---|---|
-  | `origin/main` as merged into `a38b07d` | 117 | 93 | 16 | 8 | 0 | 1 |
-  | `gpu-rm-alloc` `1ee98d1` (integration branch `gpu-nv-trace-x-rm-alloc` at `05c7b77`) | 26 | 3 | 15 | 8 | 5 | 2 |
+  | `origin/main` as merged into `c8e1811` | 116 | 92 | 16 | 8 | 1 | 1 |
+  | `gpu-rm-alloc` `9207fc6` with `c8e1811` merged | 25 | 2 | 15 | 8 | 6 | 2 |
 
-  Against `1ee98d1`, the three "gVisor allows" rows are `NV_ESC_NUMA_INFO` and `NV2080_CTRL_CMD_GPU_GET_PIDS` (both refused on purpose) and `RM_ALLOC_MEMORY` class `0x71`. The `0x71` row is the replay broker's limit, not a proxy denial: the audit's broker has no transient mapping, and the OS-descriptor path needs one.
+  - Against `gpu-rm-alloc`, the two rows that are denied here but allowed by gVisor are both refused on purpose: `NV_ESC_NUMA_INFO` (gVisor refuses it in practice too, and every workload passes) and `NV2080_CTRL_CMD_GPU_GET_PIDS` (it reports host PIDs).
+  - The 6 rows not judged are `RM_ALLOC_MEMORY` class `0x71` (its handler pins guest memory, and the replay memory has no region backing) and the five pointer-bearing controls above.
+  - On `origin/main` the one row not judged is the `NV_ESC_RM_FREE` row.
+- **Copy-out differences:** card-info bytes, the OS-event fd field and the GPU id bytes of the NV0000 controls, all expected translations. The ATTACH_IDS `failedId` difference of the earlier run is gone.
 
-### Worklist against `gpu-rm-alloc` `1ee98d1` (integration branch `gpu-nv-trace-x-rm-alloc` at `05c7b77`, same machine)
+### Worklist against `gpu-rm-alloc` `9207fc6` with `c8e1811` merged (same machine, same hour)
 
 ```text
 ==== worklist over 12 trace(s): 183 distinct calls, first-seen order ====
@@ -2936,7 +2953,7 @@ gVisor column: gvisor_nvproxy_580.95.05.tsv; (a) denied here, gVisor allows; (b)
 | 164 | RM_ALLOC class 0x0079 NV01_EVENT_OS_EVENT [custom RmAllocEventOsEvent] | - / - / - / 7 / 7 / 7 / - / - / - / 7 / 7 / 7 | - / - / - / 0 / 0 / 0 / - / - / - / 0 / 0 / 0 | 48 | 0 | handled | allows NV01_EVENT_OS_EVENT |
 | 165 | UVM 0x44 UVM_ALLOC_SEMAPHORE_POOL [simple, 9248 B] | - / - / - / 1 / 1 / 1 / - / - / - / 1 / 1 / 1 | - / - / - / 0 / 0 / 0 / - / - / - / 0 / 0 / 0 | 9248 |  | handled | allows UVM_ALLOC_SEMAPHORE_POOL |
 | 166 | UVM 0x48 UVM_VALIDATE_VA_RANGE [simple, 24 B] | - / - / - / 1 / 2 / 1 / - / - / - / 1 / 2 / 1 | - / - / - / 0 / 0 / 0 / - / - / - / 0 / 0 / 0 | 24 |  | handled | allows UVM_VALIDATE_VA_RANGE |
-| 167 | RM_ALLOC_MEMORY class 0x0071 | - / - / - / 4 / 4 / 7 / - / - / - / 4 / 4 / 7 | - / - / - / 0 / 0 / 0 / - / - / - / 0 / 0 / 0 | 56 |  | REJECTED before the driver: InvalidArgument | (a) allows NV01_MEMORY_SYSTEM_OS_DESCRIPTOR |
+| 167 | RM_ALLOC_MEMORY class 0x0071 | - / - / - / 4 / 4 / 7 / - / - / - / 4 / 4 / 7 | - / - / - / 0 / 0 / 0 / - / - / - / 0 / 0 / 0 | 56 |  | NOT JUDGED (guest memory has no region backing, before the driver) | (not judged) allows NV01_MEMORY_SYSTEM_OS_DESCRIPTOR |
 | 168 | UVM 0x41 UVM_MAP_DYNAMIC_PARALLELISM_REGION [simple, 40 B] | - / - / - / 1 / 1 / 1 / - / - / - / 1 / 1 / 1 | - / - / - / 0 / 0 / 0 / - / - / - / 0 / 0 / 0 | 40 |  | handled | allows UVM_MAP_DYNAMIC_PARALLELISM_REGION |
 | 169 | RM_ALLOC class 0x83de GT200_DEBUGGER [simple, 12 B] | - / - / - / 1 / 1 / 1 / - / - / - / 1 / 1 / 1 | - / - / - / 0 / 0 / 0 / - / - / - / 0 / 0 / 0 | 48 | 0 | handled | allows GT200_DEBUGGER |
 | 170 | RM_CONTROL 0x83de0309 NV83DE_CTRL_CMD_DEBUG_SET_EXCEPTION_MASK [simple, 4 B] | - / - / - / 1 / 1 / 1 / - / - / - / 1 / 1 / 1 | - / - / - / 0 / 0 / 0 / - / - / - / 0 / 0 / 0 | 32 | 4 | handled | allows NV83DE_CTRL_CMD_DEBUG_SET_EXCEPTION_MASK |
@@ -2953,17 +2970,17 @@ gVisor column: gvisor_nvproxy_580.95.05.tsv; (a) denied here, gVisor allows; (b)
 | 181 | RM_CONTROL 0x2080a026 [not in ABI table] | - / - / - / - / - / 22 / - / - / - / - / - / 22 | - / - / - / - / - / 0 / - / - / - / - / - / 0 | 32 | 532 | handled | allows legacy GSS control (any cmd & 0x8000) |
 | 182 | RM_CONTROL 0x20810110 [not in ABI table] | - / - / - / - / - / - / 2 / 1 / - / - / - / - | - / - / - / - / - / - / 2 / 1 / - / - / - / - | 32 | 1 | handled | allows NV2081_BINAPI control (any cmd of class 0x2081) |
 | 183 | RM_CONTROL 0x20810111 [not in ABI table] | - / - / - / - / - / - / - / 1 / - / - / - / - | - / - / - / - / - / - / - / 1 / - / - / - / - | 32 | 4 | handled | allows NV2081_BINAPI control (any cmd of class 0x2081) |
-denied: 26 of 183 distinct calls; not judged (not captured): 5
-denied where gVisor allows: 3 of 26; gVisor denies too: 15; in neither table: 8; handled here where gVisor denies: 2
+denied: 25 of 183 distinct calls; not judged (not captured): 6
+denied where gVisor allows: 2 of 25; gVisor denies too: 15; in neither table: 8; handled here where gVisor denies: 2
 ```
 
-### Raw output of the run at `a38b07d`
+### Raw output of the run at `c8e1811`
 
 ```text
 
 ######## native_gpu_trace.sh ########
-date_utc: 2026-11-29T21:29:30Z
-commit: a38b07d6bf654fdcff8634e4814dc99e310072ed
+date_utc: 2026-11-29T22:10:22Z
+commit: c8e181185946d7b10b897b7204248893bc49bcfb
 mode: trace
 kernel: Linux 6.8.0-59-generic x86_64
 PRETTY_NAME="Ubuntu 22.04.5 LTS"
@@ -2997,132 +3014,135 @@ help: consider removing the workspace dependency `rvisor-infra-data`
 driver version for layouts: 580.95.05
 --- layout tables
 $ sh -c "$0" --driver "$1" --shim-tables > "$2" $BIN/nv_trace_audit 580.95.05 $WORK/nvtrace_tables.h
---- layout tables: exit=0 wall_ms=1
+--- layout tables: exit=0 wall_ms=2
 --- cc nvtrace.c
 $ cc -O2 -Wall -Wextra -fPIC -shared -pthread -DNVT_TABLES="nvtrace_tables.h" -I$WORK -o $WORK/libnvtrace.so ./crates/rvisor-warden-gpu/tools/native_gpu_trace/nvtrace.c -ldl
---- cc nvtrace.c: exit=0 wall_ms=202
+--- cc nvtrace.c: exit=0 wall_ms=206
 --- nvcc cuda_plain.cu
 $ /usr/local/cuda/bin/nvcc -O2 -o $WORK/cuda_plain ./crates/rvisor-warden-gpu/tools/native_gpu_probe/cuda_plain.cu
---- nvcc cuda_plain.cu: exit=0 wall_ms=420
+--- nvcc cuda_plain.cu: exit=0 wall_ms=425
 --- nvcc cuda_uvm.cu
 $ /usr/local/cuda/bin/nvcc -O2 -o $WORK/cuda_uvm ./crates/rvisor-warden-gpu/tools/native_gpu_probe/cuda_uvm.cu
---- nvcc cuda_uvm.cu: exit=0 wall_ms=361
+--- nvcc cuda_uvm.cu: exit=0 wall_ms=370
+--- torch check
+$ env LD_LIBRARY_PATH=$WORK/nvlib:/usr/local/cuda/lib64: $TORCH_PYTHON -W ignore -c import torch, sys; print("torch", torch.__version__, "cuda runtime", torch.version.cuda); sys.exit(not torch.cuda.is_available())
 torch 2.11.0+cu128 cuda runtime 12.8
+--- torch check: exit=0 wall_ms=1885
 
 ######## record ########
 --- record nvidia-smi
 $ sh -c out=$0; exec "$@" > "$out" 2>&1 $TRACE_DIR/nvidia-smi.out strace -f -y -qq -e trace=ioctl -o $TRACE_DIR/nvidia-smi.strace env LD_LIBRARY_PATH=$WORK/nvlib:/usr/local/cuda/lib64: NVTRACE_OUT=$TRACE_DIR/nvidia-smi.trace LD_PRELOAD=$WORK/libnvtrace.so $NVIDIA_USERSPACE_ROOT/580.95.05/nvidia-smi
---- record nvidia-smi: exit=0 wall_ms=1248
+--- record nvidia-smi: exit=0 wall_ms=1249
 program output: 20 lines (kept in $TRACE_DIR/nvidia-smi.out)
 cross-check nvidia-smi: recorder ioctls=95; strace ioctls on the recorded nodes=95 (all ioctls=95); missed by the recorder=0
-raw trace: 209548 bytes, sha256 faeccea7404945e5ddd53793ffc9aa2a9dcde008aea47216ec7cdf0882c8dfd5
+raw trace: 209664 bytes, sha256 29e7f8b09adbddabc16a08cb5fdf2895d4914ffbb3ebb2c9a51d2a65278a551b
 --- record nvidia-smi-q
 $ sh -c out=$0; exec "$@" > "$out" 2>&1 $TRACE_DIR/nvidia-smi-q.out strace -f -y -qq -e trace=ioctl -o $TRACE_DIR/nvidia-smi-q.strace env LD_LIBRARY_PATH=$WORK/nvlib:/usr/local/cuda/lib64: NVTRACE_OUT=$TRACE_DIR/nvidia-smi-q.trace LD_PRELOAD=$WORK/libnvtrace.so $NVIDIA_USERSPACE_ROOT/580.95.05/nvidia-smi -q
---- record nvidia-smi-q: exit=0 wall_ms=1361
+--- record nvidia-smi-q: exit=0 wall_ms=1369
 program output: 243 lines (kept in $TRACE_DIR/nvidia-smi-q.out)
 cross-check nvidia-smi-q: recorder ioctls=178; strace ioctls on the recorded nodes=178 (all ioctls=178); missed by the recorder=0
-raw trace: 1043586 bytes, sha256 4c661d1cde3ded8e0983db63bddd0e2af6efaa7cb56706cc59b3999f96e62161
+raw trace: 1043785 bytes, sha256 b486d39334f90247d07d4195dcec287be1193ad0ca0decfca4cc956bc5c9ca3b
 --- record nvidia-smi-csv
 $ sh -c out=$0; exec "$@" > "$out" 2>&1 $TRACE_DIR/nvidia-smi-csv.out strace -f -y -qq -e trace=ioctl -o $TRACE_DIR/nvidia-smi-csv.strace env LD_LIBRARY_PATH=$WORK/nvlib:/usr/local/cuda/lib64: NVTRACE_OUT=$TRACE_DIR/nvidia-smi-csv.trace LD_PRELOAD=$WORK/libnvtrace.so $NVIDIA_USERSPACE_ROOT/580.95.05/nvidia-smi --query-gpu=name,driver_version,memory.total,memory.used,utilization.gpu --format=csv
---- record nvidia-smi-csv: exit=0 wall_ms=1227
+--- record nvidia-smi-csv: exit=0 wall_ms=1233
 program output: 2 lines (kept in $TRACE_DIR/nvidia-smi-csv.out)
 cross-check nvidia-smi-csv: recorder ioctls=55; strace ioctls on the recorded nodes=55 (all ioctls=55); missed by the recorder=0
-raw trace: 56617 bytes, sha256 b05e1f25953f850e05b56bada179abdf50ef2ab17d74b90e7430db0ed5363246
+raw trace: 56693 bytes, sha256 bee4c1ac33b3eae62fc573c6d482584893a98eaa85e5ee78b2cccac447a0da06
 --- record cuda_plain
 $ sh -c out=$0; exec "$@" > "$out" 2>&1 $TRACE_DIR/cuda_plain.out strace -f -y -qq -e trace=ioctl -o $TRACE_DIR/cuda_plain.strace env LD_LIBRARY_PATH=$WORK/nvlib:/usr/local/cuda/lib64: NVTRACE_OUT=$TRACE_DIR/cuda_plain.trace LD_PRELOAD=$WORK/libnvtrace.so $WORK/cuda_plain
---- record cuda_plain: exit=0 wall_ms=1435
+--- record cuda_plain: exit=0 wall_ms=1453
 program output: 1 lines (kept in $TRACE_DIR/cuda_plain.out)
 cuda_plain: OK n=4194304 mismatches=0
 cross-check cuda_plain: recorder ioctls=414; strace ioctls on the recorded nodes=414 (all ioctls=414); missed by the recorder=0
-raw trace: 1421433 bytes, sha256 bad3eaf8e27f0ce5951fffb7c69c64bb1dace103d7253e0a7c9f890d5ae0f072
+raw trace: 1421958 bytes, sha256 b63ddd38afceb070929cce1f427523a4a6f2ccd2e666d313394dafcea2043eee
 --- record cuda_uvm
 $ sh -c out=$0; exec "$@" > "$out" 2>&1 $TRACE_DIR/cuda_uvm.out strace -f -y -qq -e trace=ioctl -o $TRACE_DIR/cuda_uvm.strace env LD_LIBRARY_PATH=$WORK/nvlib:/usr/local/cuda/lib64: NVTRACE_OUT=$TRACE_DIR/cuda_uvm.trace LD_PRELOAD=$WORK/libnvtrace.so $WORK/cuda_uvm
---- record cuda_uvm: exit=0 wall_ms=1434
+--- record cuda_uvm: exit=0 wall_ms=1446
 program output: 1 lines (kept in $TRACE_DIR/cuda_uvm.out)
 cuda_uvm: OK n=4194304 mismatches=0 device="NVIDIA GeForce RTX 5090" sm_120
 cross-check cuda_uvm: recorder ioctls=416; strace ioctls on the recorded nodes=416 (all ioctls=416); missed by the recorder=0
-raw trace: 1384490 bytes, sha256 97435c302a9743316b2e8200edad5ffb72e3292bad004fb064a32812ccce6e68
+raw trace: 1385014 bytes, sha256 df261ebe42b681dd1ccbf27e507e88fa3f600badb18839a658df7cddcf5e7d0d
 --- record torch_work
 $ sh -c out=$0; exec "$@" > "$out" 2>&1 $TRACE_DIR/torch_work.out strace -f -y -qq -e trace=ioctl -o $TRACE_DIR/torch_work.strace env LD_LIBRARY_PATH=$WORK/nvlib:/usr/local/cuda/lib64: NVTRACE_OUT=$TRACE_DIR/torch_work.trace LD_PRELOAD=$WORK/libnvtrace.so $TORCH_PYTHON $WORK/torch_work.py
---- record torch_work: exit=0 wall_ms=2757
+--- record torch_work: exit=0 wall_ms=2813
 program output: 3 lines (kept in $TRACE_DIR/torch_work.out)
 torch_work: OK matmuls=300 threads=4 matmul_maxrel=1.21e-06 conv_maxrel=1.18e-07 threads_maxrel=4.70e-07 torch=2.11.0+cu128 cuda_runtime=12.8 device="NVIDIA GeForce RTX 5090"
 cross-check torch_work: recorder ioctls=905; strace ioctls on the recorded nodes=905 (all ioctls=1824); missed by the recorder=0
-raw trace: 4026134 bytes, sha256 340dc379a3bb2d4d8e305ee557fd811badcca0ea2816c2fcc45ce73afc4da079
+raw trace: 4027258 bytes, sha256 278ba0f04aa2b34f5b667c821909dc5f7a2d2b90439bbc8f9ae43f7bf7e575ea
 
 ######## record under runsc --nvproxy ########
 runsc version release-20261123.2
 runsc flags: --platform=systrap --nvproxy
 --- record nvidia-smi-runsc
-$ sh -c out=$0; exec "$@" > "$out" 2>&1 $TRACE_DIR/nvidia-smi-runsc.out /usr/bin/runsc --root $WORK/runsc/root --platform=systrap --network=none --ignore-cgroups --nvproxy run --bundle $WORK/runsc/bundle rvisor-trace-304462-nvidia-smi-runsc
---- record nvidia-smi-runsc: exit=0 wall_ms=1268
+$ sh -c out=$0; exec "$@" > "$out" 2>&1 $TRACE_DIR/nvidia-smi-runsc.out /usr/bin/runsc --root $WORK/runsc$HOME --platform=systrap --network=none --ignore-cgroups --nvproxy run --bundle $WORK/runsc/bundle rvisor-trace-325477-nvidia-smi-runsc
+--- record nvidia-smi-runsc: exit=0 wall_ms=1266
 program output: 20 lines (kept in $TRACE_DIR/nvidia-smi-runsc.out); exit=0
 recorder ioctls: 83
-raw trace: 204923 bytes, sha256 35bca58ad2533124f6586eb9eacefc477b55bd096c27350df2dbae432bbf1f9c
+raw trace: 204923 bytes, sha256 62560b3ccea1a5c4a3b2b2f6b256590c5dc95d3bcfb984a3c4e16db4411bd038
 --- record nvidia-smi-q-runsc
-$ sh -c out=$0; exec "$@" > "$out" 2>&1 $TRACE_DIR/nvidia-smi-q-runsc.out /usr/bin/runsc --root $WORK/runsc/root --platform=systrap --network=none --ignore-cgroups --nvproxy run --bundle $WORK/runsc/bundle rvisor-trace-304462-nvidia-smi-q-runsc
---- record nvidia-smi-q-runsc: exit=0 wall_ms=1305
+$ sh -c out=$0; exec "$@" > "$out" 2>&1 $TRACE_DIR/nvidia-smi-q-runsc.out /usr/bin/runsc --root $WORK/runsc$HOME --platform=systrap --network=none --ignore-cgroups --nvproxy run --bundle $WORK/runsc/bundle rvisor-trace-325477-nvidia-smi-q-runsc
+--- record nvidia-smi-q-runsc: exit=0 wall_ms=1290
 program output: 243 lines (kept in $TRACE_DIR/nvidia-smi-q-runsc.out); exit=0
 recorder ioctls: 168
-raw trace: 1038150 bytes, sha256 547049c86a784385d61e1cc238e3e64dd803f84b0db6b69d1c818d1d25668243
+raw trace: 1038150 bytes, sha256 c326614d5b43a9f0b60a276f5aeb72c47544aa782285d68fc86c64051fa84531
 --- record nvidia-smi-csv-runsc
-$ sh -c out=$0; exec "$@" > "$out" 2>&1 $TRACE_DIR/nvidia-smi-csv-runsc.out /usr/bin/runsc --root $WORK/runsc/root --platform=systrap --network=none --ignore-cgroups --nvproxy run --bundle $WORK/runsc/bundle rvisor-trace-304462-nvidia-smi-csv-runsc
---- record nvidia-smi-csv-runsc: exit=0 wall_ms=1255
+$ sh -c out=$0; exec "$@" > "$out" 2>&1 $TRACE_DIR/nvidia-smi-csv-runsc.out /usr/bin/runsc --root $WORK/runsc$HOME --platform=systrap --network=none --ignore-cgroups --nvproxy run --bundle $WORK/runsc/bundle rvisor-trace-325477-nvidia-smi-csv-runsc
+--- record nvidia-smi-csv-runsc: exit=0 wall_ms=1253
 program output: 2 lines (kept in $TRACE_DIR/nvidia-smi-csv-runsc.out); exit=0
 recorder ioctls: 52
-raw trace: 54857 bytes, sha256 77f92606150bef674c1f40dee1d4c89e0cf661a75f64e3ee33149b4feb0533c7
+raw trace: 54857 bytes, sha256 64f5c611e5196806c37b4ea3ad45b1ecc6ddeb44547ccac65f24868c53f34786
 --- record cuda_plain-runsc
-$ sh -c out=$0; exec "$@" > "$out" 2>&1 $TRACE_DIR/cuda_plain-runsc.out /usr/bin/runsc --root $WORK/runsc/root --platform=systrap --network=none --ignore-cgroups --nvproxy run --bundle $WORK/runsc/bundle rvisor-trace-304462-cuda-plain-runsc
+$ sh -c out=$0; exec "$@" > "$out" 2>&1 $TRACE_DIR/cuda_plain-runsc.out /usr/bin/runsc --root $WORK/runsc$HOME --platform=systrap --network=none --ignore-cgroups --nvproxy run --bundle $WORK/runsc/bundle rvisor-trace-325477-cuda-plain-runsc
 --- record cuda_plain-runsc: exit=0 wall_ms=1454
 program output: 1 lines (kept in $TRACE_DIR/cuda_plain-runsc.out); exit=0
 cuda_plain: OK n=4194304 mismatches=0
 recorder ioctls: 411
-raw trace: 1414229 bytes, sha256 e41bca1a4c47c7f86942c252844e7f669c20554eec7fc6364c8495deb3074847
+raw trace: 1414229 bytes, sha256 b83d9388b1ad23b2b1812cf1839a57e6ea7f983e338f21337be6f416fe1c5de1
 --- record cuda_uvm-runsc
-$ sh -c out=$0; exec "$@" > "$out" 2>&1 $TRACE_DIR/cuda_uvm-runsc.out /usr/bin/runsc --root $WORK/runsc/root --platform=systrap --network=none --ignore-cgroups --nvproxy run --bundle $WORK/runsc/bundle rvisor-trace-304462-cuda-uvm-runsc
---- record cuda_uvm-runsc: exit=0 wall_ms=1447
+$ sh -c out=$0; exec "$@" > "$out" 2>&1 $TRACE_DIR/cuda_uvm-runsc.out /usr/bin/runsc --root $WORK/runsc$HOME --platform=systrap --network=none --ignore-cgroups --nvproxy run --bundle $WORK/runsc/bundle rvisor-trace-325477-cuda-uvm-runsc
+--- record cuda_uvm-runsc: exit=0 wall_ms=1444
 program output: 1 lines (kept in $TRACE_DIR/cuda_uvm-runsc.out); exit=0
 cuda_uvm: OK n=4194304 mismatches=0 device="NVIDIA GeForce RTX 5090" sm_120
 recorder ioctls: 413
-raw trace: 1377235 bytes, sha256 2ed424ffb779888a9356bdc21473cd760fd55b6988e7b9c7d8cd7e92c8cbf78a
+raw trace: 1377235 bytes, sha256 3c33ebc00d8ae930b323446714bb3add81f0f2d53a5d49ece8f83481eea6c3c6
 --- record torch_work-runsc
-$ sh -c out=$0; exec "$@" > "$out" 2>&1 $TRACE_DIR/torch_work-runsc.out /usr/bin/runsc --root $WORK/runsc/root --platform=systrap --network=none --ignore-cgroups --nvproxy run --bundle $WORK/runsc/bundle rvisor-trace-304462-torch-work-runsc
---- record torch_work-runsc: exit=0 wall_ms=2797
+$ sh -c out=$0; exec "$@" > "$out" 2>&1 $TRACE_DIR/torch_work-runsc.out /usr/bin/runsc --root $WORK/runsc$HOME --platform=systrap --network=none --ignore-cgroups --nvproxy run --bundle $WORK/runsc/bundle rvisor-trace-325477-torch-work-runsc
+--- record torch_work-runsc: exit=0 wall_ms=2802
 program output: 3 lines (kept in $TRACE_DIR/torch_work-runsc.out); exit=0
 torch_work: OK matmuls=300 threads=4 matmul_maxrel=1.21e-06 conv_maxrel=1.18e-07 threads_maxrel=4.70e-07 torch=2.11.0+cu128 cuda_runtime=12.8 device="NVIDIA GeForce RTX 5090"
 recorder ioctls: 899
-raw trace: 4011981 bytes, sha256 1ac34573521ac68749e2c7b9302cec248ebec44af173546cb6390c0b491d9997
+raw trace: 4011982 bytes, sha256 15a07542a8862987bd4fa630066fd4aa541d90ca399d06cfa8488c3fb57124b6
 
 ######## recorder overhead ########
 per-call cost: ns per control-shaped ioctl on /dev/null (fails in the kernel at once), 100000 calls
-overhead loop (ns per ioctl) round 1: none=37 stats=293 trace=3447
-overhead loop (ns per ioctl) round 2: none=37 stats=299 trace=3486
-overhead loop (ns per ioctl) round 3: none=36 stats=293 trace=3441
-overhead loop (ns per ioctl) round 4: none=36 stats=292 trace=3477
-overhead loop (ns per ioctl) round 5: none=37 stats=294 trace=3452
-overhead loop (ns per ioctl) none: median=37 min=36 max=37 n=5
-overhead loop (ns per ioctl) stats: median=293 min=292 max=299 n=5
-overhead loop (ns per ioctl) trace: median=3452 min=3441 max=3486 n=5
+overhead loop (ns per ioctl) round 1: none=37 stats=331 trace=3543
+overhead loop (ns per ioctl) round 2: none=37 stats=329 trace=3504
+overhead loop (ns per ioctl) round 3: none=37 stats=331 trace=3466
+overhead loop (ns per ioctl) round 4: none=37 stats=330 trace=3454
+overhead loop (ns per ioctl) round 5: none=37 stats=336 trace=3476
+overhead loop (ns per ioctl) none: median=37 min=37 max=37 n=5
+overhead loop (ns per ioctl) stats: median=331 min=329 max=336 n=5
+overhead loop (ns per ioctl) trace: median=3476 min=3454 max=3543 n=5
 whole program: wall time of cuda_plain in microseconds
-overhead cuda_plain (wall us) round 1: none=1378782 stats=1378380 trace=1384890
-overhead cuda_plain (wall us) round 2: none=1386720 stats=1378919 trace=1385811
-overhead cuda_plain (wall us) round 3: none=1393005 stats=1388712 trace=1387447
-overhead cuda_plain (wall us) round 4: none=1381701 stats=1383453 trace=1385826
-overhead cuda_plain (wall us) round 5: none=1380814 stats=1386943 trace=1385490
-overhead cuda_plain (wall us) none: median=1381701 min=1378782 max=1393005 n=5
-overhead cuda_plain (wall us) stats: median=1383453 min=1378380 max=1388712 n=5
-overhead cuda_plain (wall us) trace: median=1385811 min=1384890 max=1387447 n=5
+overhead cuda_plain (wall us) round 1: none=1379747 stats=1377357 trace=1386448
+overhead cuda_plain (wall us) round 2: none=1390374 stats=1378986 trace=1389209
+overhead cuda_plain (wall us) round 3: none=1377675 stats=1383432 trace=1386178
+overhead cuda_plain (wall us) round 4: none=1385831 stats=1380325 trace=1385879
+overhead cuda_plain (wall us) round 5: none=1379020 stats=1382389 trace=1386881
+overhead cuda_plain (wall us) none: median=1379747 min=1377675 max=1390374 n=5
+overhead cuda_plain (wall us) stats: median=1380325 min=1377357 max=1383432 n=5
+overhead cuda_plain (wall us) trace: median=1386448 min=1385879 max=1389209 n=5
 --- statistics of one cuda_plain run
 $ env LD_LIBRARY_PATH=$WORK/nvlib:/usr/local/cuda/lib64: NVTRACE_STATS=$WORK/stats LD_PRELOAD=$WORK/libnvtrace.so $WORK/cuda_plain
 cuda_plain: OK n=4194304 mismatches=0
---- statistics of one cuda_plain run: exit=0 wall_ms=1385
+--- statistics of one cuda_plain run: exit=0 wall_ms=1377
 busiest five by total time (of 102 kinds):
-nvstat 1 pid=N mode=native ioctls=414 ioctl_ns=102331639 samples=414 dropped=0
-K uvm 0x25 0x0 count=1 total_ns=48374176 p50_ns=48374176 p99_ns=48374176 max_ns=48374176
-K uvm 0x1b 0x0 count=16 total_ns=14283527 p50_ns=943061 p99_ns=1525856 max_ns=1525856
-K ctl 0x2b 0xc96f count=16 total_ns=9955841 p50_ns=583556 p99_ns=858060 max_ns=858060
-K ctl 0x2b 0x3e count=22 total_ns=5750202 p50_ns=6370 p99_ns=4586091 max_ns=4586091
-K ctl 0x2b 0xcec0 count=8 total_ns=2858450 p50_ns=291873 p99_ns=850839 max_ns=850839
+nvstat 1 pid=N mode=native ioctls=414 ioctl_ns=101794300 samples=414 dropped=0
+K uvm 0x25 0x0 count=1 total_ns=48415573 p50_ns=48415573 p99_ns=48415573 max_ns=48415573
+K uvm 0x1b 0x0 count=16 total_ns=14068721 p50_ns=944938 p99_ns=1509578 max_ns=1509578
+K ctl 0x2b 0xc96f count=16 total_ns=10128427 p50_ns=592249 p99_ns=885319 max_ns=885319
+K ctl 0x2b 0x3e count=22 total_ns=5479193 p50_ns=6340 p99_ns=4387864 max_ns=4387864
+K ctl 0x2b 0xcec0 count=8 total_ns=2760735 p50_ns=284220 p99_ns=719689 max_ns=719689
 
 ######## audit ########
 --- nv_trace_audit
@@ -3133,7 +3153,7 @@ recorder layout tables: 580.196.11
 records=116 unparsed_lines=0 processes=1 ioctls_on_unknown_fd=0
 proxy: capabilities COMPUTE|UTILITY, 1 assigned GPU(s), object tree seeded from 9 native results
 device nodes:
-  nvidia-caps/*: native open ok=2 failed=0 adopted=0; proxy open: REJECTED before the driver: DeviceNotAssigned (a native trace carries host ids) x2
+  nvidia-caps/*: native open ok=2 failed=0 adopted=0; proxy open: REJECTED: no MIG slice assigned x2
   nvidia-uvm: native open ok=2 failed=0 adopted=0; proxy open: ok x2
   nvidia0: native open ok=3 failed=0 adopted=0; proxy open: ok x3
   nvidiactl: native open ok=2 failed=0 adopted=0; proxy open: ok x2
@@ -3201,7 +3221,7 @@ worklist (59 distinct requests, first-seen order):
    58. NV_ESC_RM_FREE (0x29) [custom RmFree] n=5 size=16 => handled x5
    59. RM_CONTROL 0x00000216 NV0000_CTRL_CMD_GPU_DETACH_IDS [simple, 128 B] n=1 size=32 params=128 => DENIED (no handler, id 0x216) x1
 copy-out differences (proxy output vs driver output, handled calls):
-  NV_ESC_CARD_INFO (0xc8) [custom FrontendBytes]: block [14..17)[18..19)[20..21)[35..36)[45..46)[52..53) of 2304 B x1
+  NV_ESC_CARD_INFO (0xc8) [custom FrontendBytes]: block [16..17)[18..19)[20..21) of 2304 B x1
 mmap on device nodes:
   nvidiactl len=4096 prot=R flags=MAP_SHARED no address hint, offset 0; after RM_MAP_MEMORY on this fd (length differs); ok x1
 poll on device nodes:
@@ -3212,7 +3232,7 @@ recorder layout tables: 580.196.11
 records=199 unparsed_lines=0 processes=1 ioctls_on_unknown_fd=0
 proxy: capabilities COMPUTE|UTILITY, 1 assigned GPU(s), object tree seeded from 9 native results
 device nodes:
-  nvidia-caps/*: native open ok=2 failed=0 adopted=0; proxy open: REJECTED before the driver: DeviceNotAssigned (a native trace carries host ids) x2
+  nvidia-caps/*: native open ok=2 failed=0 adopted=0; proxy open: REJECTED: no MIG slice assigned x2
   nvidia-uvm: native open ok=2 failed=0 adopted=0; proxy open: ok x2
   nvidia0: native open ok=3 failed=0 adopted=0; proxy open: ok x3
   nvidiactl: native open ok=2 failed=0 adopted=0; proxy open: ok x2
@@ -3326,7 +3346,7 @@ worklist (105 distinct requests, first-seen order):
   104. NV_ESC_RM_FREE (0x29) [custom RmFree] n=4 size=16 => handled x4
   105. RM_CONTROL 0x00000216 NV0000_CTRL_CMD_GPU_DETACH_IDS [simple, 128 B] n=1 size=32 params=128 => DENIED (no handler, id 0x216) x1
 copy-out differences (proxy output vs driver output, handled calls):
-  NV_ESC_CARD_INFO (0xc8) [custom FrontendBytes]: block [14..17)[18..19)[20..21)[35..36)[45..46)[52..53) of 2304 B x1
+  NV_ESC_CARD_INFO (0xc8) [custom FrontendBytes]: block [16..17)[18..19)[20..21) of 2304 B x1
 mmap on device nodes:
   nvidiactl len=4096 prot=R flags=MAP_SHARED no address hint, offset 0; after RM_MAP_MEMORY on this fd (length differs); ok x1
 poll on device nodes:
@@ -3337,7 +3357,7 @@ recorder layout tables: 580.196.11
 records=76 unparsed_lines=0 processes=1 ioctls_on_unknown_fd=0
 proxy: capabilities COMPUTE|UTILITY, 1 assigned GPU(s), object tree seeded from 7 native results
 device nodes:
-  nvidia-caps/*: native open ok=2 failed=0 adopted=0; proxy open: REJECTED before the driver: DeviceNotAssigned (a native trace carries host ids) x2
+  nvidia-caps/*: native open ok=2 failed=0 adopted=0; proxy open: REJECTED: no MIG slice assigned x2
   nvidia-uvm: native open ok=2 failed=0 adopted=0; proxy open: ok x2
   nvidia0: native open ok=3 failed=0 adopted=0; proxy open: ok x3
   nvidiactl: native open ok=2 failed=0 adopted=0; proxy open: ok x2
@@ -3388,7 +3408,7 @@ worklist (42 distinct requests, first-seen order):
    41. NV_ESC_RM_FREE (0x29) [custom RmFree] n=3 size=16 => handled x3
    42. RM_CONTROL 0x00000216 NV0000_CTRL_CMD_GPU_DETACH_IDS [simple, 128 B] n=1 size=32 params=128 => DENIED (no handler, id 0x216) x1
 copy-out differences (proxy output vs driver output, handled calls):
-  NV_ESC_CARD_INFO (0xc8) [custom FrontendBytes]: block [14..17)[18..19)[20..21)[35..36)[45..46)[52..53) of 2304 B x1
+  NV_ESC_CARD_INFO (0xc8) [custom FrontendBytes]: block [16..17)[18..19)[20..21) of 2304 B x1
 mmap on device nodes:
   nvidiactl len=4096 prot=R flags=MAP_SHARED no address hint, offset 0; after RM_MAP_MEMORY on this fd (length differs); ok x1
 poll on device nodes:
@@ -3404,13 +3424,13 @@ device nodes:
   nvidiactl: native open ok=25 failed=0 adopted=0; proxy open: ok x25
 ioctls: 414 (nvidia-uvm=90 nvidia0=30 nvidiactl=294)
 ioctl size source: _IOC_SIZE=324 layout_table=90; through the syscall(2) wrapper: 0; return value differs from native: 0
-verdicts: DENIED=249 REJECTED=1 handled=164
+verdicts: DENIED=249 NOT=1 handled=164
 worklist (102 distinct requests, first-seen order):
     1. NV_ESC_SYS_PARAMS (0xd6) [simple, 8 B] n=2 size=8 => handled x2
     2. NV_ESC_CARD_INFO (0xc8) [custom FrontendBytes] n=2 size=2304 => handled x2
     3. RM_ALLOC class 0x0000 NV01_ROOT [custom RmAllocRootClient] n=2 size=48 params=0 => DENIED (no handler, id 0x0) x2
     4. RM_CONTROL 0x00000101 NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION [custom RmControlGetBuildVersion] n=1 size=32 params=40 => DENIED (no handler, id 0x101) x1
-    5. NV_ESC_RM_FREE (0x29) [custom RmFree] n=3 size=16 => REJECTED after the driver: ValidationFailed: unknown RM object (N, N) [object the trace never shows created] x1; handled x2
+    5. NV_ESC_RM_FREE (0x29) [custom RmFree] n=3 size=16 => NOT JUDGED (frees an object the trace never shows created) x1; handled x2
     6. RM_CONTROL 0x00000d04 NV0000_CTRL_CMD_CLIENT_SET_INHERITED_SHARE_POLICY [simple, 12 B] n=2 size=32 params=12 => DENIED (no handler, id 0xd04) x2
     7. RM_ALLOC class 0xcb33 NV_CONFIDENTIAL_COMPUTE [simple, 4 B] n=1 size=48 params=0 => DENIED (no handler, id 0xcb33) x1
     8. RM_CONTROL 0x000001f0 NV0000_CTRL_CMD_SYSTEM_GET_FEATURES [simple, 4 B] n=1 size=32 params=4 => handled x1
@@ -3509,7 +3529,7 @@ worklist (102 distinct requests, first-seen order):
   101. RM_CONTROL 0x00801909 NV0080_CTRL_CMD_PERF_CUDA_LIMIT_SET_CONTROL [simple, 1 B] n=1 size=32 params=1 => handled x1
   102. UVM 0x22 UVM_FREE [simple, 24 B] n=1 size=24 => handled x1
 copy-out differences (proxy output vs driver output, handled calls):
-  NV_ESC_CARD_INFO (0xc8) [custom FrontendBytes]: block [14..17)[18..19)[20..21)[35..36)[45..46)[52..53) of 2304 B x2
+  NV_ESC_CARD_INFO (0xc8) [custom FrontendBytes]: block [16..17)[18..19)[20..21) of 2304 B x2
   RM_ALLOC class 0x0079 NV01_EVENT_OS_EVENT [custom RmAllocEventOsEvent]: nested [16..20) of 24 B x7
 mmap on device nodes:
   nvidia-uvm len=2097152 prot=RW flags=MAP_SHARED|MAP_FIXED offset == address; no RM_MAP_MEMORY pending on this fd; ok x1
@@ -3521,9 +3541,9 @@ mmap on device nodes:
   nvidiactl len=41943040 prot=RW flags=MAP_SHARED|MAP_FIXED address hint, offset != address; after RM_MAP_MEMORY on this fd (same length); ok x1
   nvidiactl len=6209536 prot=RW flags=MAP_SHARED|MAP_FIXED address hint, offset != address; after RM_MAP_MEMORY on this fd (length differs); ok x1
 poll on device nodes:
-  poll nvidia0 with other descriptors events=0x1 blocking (timeout 1..10 ms): other descriptor ready x2
+  poll nvidia0 with other descriptors events=0x1 blocking (timeout 1..10 ms): other descriptor ready x3
   poll nvidia0 with other descriptors events=0x1 blocking (timeout 1..10 ms): timed out x1
-  poll nvidia0 with other descriptors events=0x1 blocking (timeout 11..100 ms): other descriptor ready x6
+  poll nvidia0 with other descriptors events=0x1 blocking (timeout 11..100 ms): other descriptor ready x5
 ==== nv_trace_audit: cuda_uvm ====
 driver 580.95.05 -> ABI profile R580 (same-branch fallback to 580.196.11 (unqualified))
 recorder layout tables: 580.196.11
@@ -3535,13 +3555,13 @@ device nodes:
   nvidiactl: native open ok=25 failed=0 adopted=0; proxy open: ok x25
 ioctls: 416 (nvidia-uvm=94 nvidia0=30 nvidiactl=292)
 ioctl size source: _IOC_SIZE=322 layout_table=94; through the syscall(2) wrapper: 0; return value differs from native: 0
-verdicts: DENIED=249 REJECTED=1 handled=166
+verdicts: DENIED=249 NOT=1 handled=166
 worklist (105 distinct requests, first-seen order):
     1. NV_ESC_SYS_PARAMS (0xd6) [simple, 8 B] n=2 size=8 => handled x2
     2. NV_ESC_CARD_INFO (0xc8) [custom FrontendBytes] n=2 size=2304 => handled x2
     3. RM_ALLOC class 0x0000 NV01_ROOT [custom RmAllocRootClient] n=2 size=48 params=0 => DENIED (no handler, id 0x0) x2
     4. RM_CONTROL 0x00000101 NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION [custom RmControlGetBuildVersion] n=1 size=32 params=40 => DENIED (no handler, id 0x101) x1
-    5. NV_ESC_RM_FREE (0x29) [custom RmFree] n=2 size=16 => REJECTED after the driver: ValidationFailed: unknown RM object (N, N) [object the trace never shows created] x1; handled x1
+    5. NV_ESC_RM_FREE (0x29) [custom RmFree] n=2 size=16 => NOT JUDGED (frees an object the trace never shows created) x1; handled x1
     6. RM_CONTROL 0x00000d04 NV0000_CTRL_CMD_CLIENT_SET_INHERITED_SHARE_POLICY [simple, 12 B] n=2 size=32 params=12 => DENIED (no handler, id 0xd04) x2
     7. RM_ALLOC class 0xcb33 NV_CONFIDENTIAL_COMPUTE [simple, 4 B] n=1 size=48 params=0 => DENIED (no handler, id 0xcb33) x1
     8. RM_CONTROL 0x000001f0 NV0000_CTRL_CMD_SYSTEM_GET_FEATURES [simple, 4 B] n=1 size=32 params=4 => handled x1
@@ -3643,7 +3663,7 @@ worklist (105 distinct requests, first-seen order):
   104. UVM 0x2f UVM_UNSET_ACCESSED_BY [simple, 40 B] n=2 size=40 => DENIED (no handler, id 0x2f) x2
   105. UVM 0x2b UVM_UNSET_PREFERRED_LOCATION [simple, 24 B] n=1 size=24 => handled x1
 copy-out differences (proxy output vs driver output, handled calls):
-  NV_ESC_CARD_INFO (0xc8) [custom FrontendBytes]: block [14..17)[18..19)[20..21)[35..36)[45..46)[52..53) of 2304 B x2
+  NV_ESC_CARD_INFO (0xc8) [custom FrontendBytes]: block [16..17)[18..19)[20..21) of 2304 B x2
   RM_ALLOC class 0x0079 NV01_EVENT_OS_EVENT [custom RmAllocEventOsEvent]: nested [16..20) of 24 B x7
 mmap on device nodes:
   nvidia-uvm len=16777216 prot=RW flags=MAP_SHARED|MAP_FIXED offset == address; no RM_MAP_MEMORY pending on this fd; ok x1
@@ -3656,28 +3676,28 @@ mmap on device nodes:
   nvidiactl len=41943040 prot=RW flags=MAP_SHARED|MAP_FIXED address hint, offset != address; after RM_MAP_MEMORY on this fd (same length); ok x1
   nvidiactl len=6209536 prot=RW flags=MAP_SHARED|MAP_FIXED address hint, offset != address; after RM_MAP_MEMORY on this fd (length differs); ok x1
 poll on device nodes:
-  poll nvidia0 with other descriptors events=0x1 blocking (timeout 1..10 ms): other descriptor ready x4
-  poll nvidia0 with other descriptors events=0x1 blocking (timeout 1..10 ms): timed out x1
-  poll nvidia0 with other descriptors events=0x1 blocking (timeout 11..100 ms): other descriptor ready x4
+  poll nvidia0 with other descriptors events=0x1 blocking (timeout 1..10 ms): other descriptor ready x2
+  poll nvidia0 with other descriptors events=0x1 blocking (timeout 11..100 ms): other descriptor ready x6
+  poll nvidia0 with other descriptors events=0x1 non-blocking (timeout 0): timed out x1
 ==== nv_trace_audit: torch_work ====
 driver 580.95.05 -> ABI profile R580 (same-branch fallback to 580.196.11 (unqualified))
 recorder layout tables: 580.196.11
-records=1032 unparsed_lines=0 processes=1 ioctls_on_unknown_fd=0
+records=1033 unparsed_lines=0 processes=1 ioctls_on_unknown_fd=0
 proxy: capabilities COMPUTE|UTILITY, 1 assigned GPU(s), object tree seeded from 166 native results
 device nodes:
-  nvidia-caps/*: native open ok=2 failed=0 adopted=0; proxy open: REJECTED before the driver: DeviceNotAssigned (a native trace carries host ids) x2
+  nvidia-caps/*: native open ok=2 failed=0 adopted=0; proxy open: REJECTED: no MIG slice assigned x2
   nvidia-uvm: native open ok=4 failed=0 adopted=0; proxy open: ok x4
   nvidia0: native open ok=17 failed=0 adopted=0; proxy open: ok x17
   nvidiactl: native open ok=26 failed=0 adopted=0; proxy open: ok x26
 ioctls: 905 (nvidia-uvm=364 nvidia0=37 nvidiactl=504)
 ioctl size source: _IOC_SIZE=541 layout_table=364; through the syscall(2) wrapper: 0; return value differs from native: 0
-verdicts: DENIED=714 REJECTED=1 handled=190
+verdicts: DENIED=714 NOT=1 handled=190
 worklist (116 distinct requests, first-seen order):
     1. NV_ESC_SYS_PARAMS (0xd6) [simple, 8 B] n=3 size=8 => handled x3
     2. NV_ESC_CARD_INFO (0xc8) [custom FrontendBytes] n=3 size=2304 => handled x3
     3. RM_ALLOC class 0x0000 NV01_ROOT [custom RmAllocRootClient] n=3 size=48 params=0 => DENIED (no handler, id 0x0) x3
     4. RM_CONTROL 0x00000101 NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION [custom RmControlGetBuildVersion] n=1 size=32 params=40 => DENIED (no handler, id 0x101) x1
-    5. NV_ESC_RM_FREE (0x29) [custom RmFree] n=3 size=16 => REJECTED after the driver: ValidationFailed: unknown RM object (N, N) [object the trace never shows created] x1; handled x2
+    5. NV_ESC_RM_FREE (0x29) [custom RmFree] n=3 size=16 => NOT JUDGED (frees an object the trace never shows created) x1; handled x2
     6. RM_CONTROL 0x00000d04 NV0000_CTRL_CMD_CLIENT_SET_INHERITED_SHARE_POLICY [simple, 12 B] n=2 size=32 params=12 => DENIED (no handler, id 0xd04) x2
     7. RM_ALLOC class 0xcb33 NV_CONFIDENTIAL_COMPUTE [simple, 4 B] n=1 size=48 params=0 => DENIED (no handler, id 0xcb33) x1
     8. RM_CONTROL 0x000001f0 NV0000_CTRL_CMD_SYSTEM_GET_FEATURES [simple, 4 B] n=1 size=32 params=4 => handled x1
@@ -3790,7 +3810,7 @@ worklist (116 distinct requests, first-seen order):
   115. RM_CONTROL 0x00801909 NV0080_CTRL_CMD_PERF_CUDA_LIMIT_SET_CONTROL [simple, 1 B] n=1 size=32 params=1 => handled x1
   116. UVM 0x22 UVM_FREE [simple, 24 B] n=1 size=24 => handled x1
 copy-out differences (proxy output vs driver output, handled calls):
-  NV_ESC_CARD_INFO (0xc8) [custom FrontendBytes]: block [14..17)[18..19)[20..21)[35..36)[45..46)[52..53) of 2304 B x3
+  NV_ESC_CARD_INFO (0xc8) [custom FrontendBytes]: block [16..17)[18..19)[20..21) of 2304 B x3
   RM_ALLOC class 0x0079 NV01_EVENT_OS_EVENT [custom RmAllocEventOsEvent]: nested [16..20) of 24 B x7
 mmap on device nodes:
   nvidia-uvm len=2097152 prot=RW flags=MAP_SHARED|MAP_FIXED offset == address; no RM_MAP_MEMORY pending on this fd; ok x1
@@ -3802,10 +3822,10 @@ mmap on device nodes:
   nvidiactl len=41943040 prot=RW flags=MAP_SHARED|MAP_FIXED address hint, offset != address; after RM_MAP_MEMORY on this fd (same length); ok x1
   nvidiactl len=6209536 prot=RW flags=MAP_SHARED|MAP_FIXED address hint, offset != address; after RM_MAP_MEMORY on this fd (length differs); ok x1
 poll on device nodes:
-  poll nvidia0 with other descriptors events=0x1 blocking (timeout 1..10 ms): other descriptor ready x4
+  poll nvidia0 with other descriptors events=0x1 blocking (timeout 1..10 ms): other descriptor ready x3
   poll nvidia0 with other descriptors events=0x1 blocking (timeout 1..10 ms): timed out x1
-  poll nvidia0 with other descriptors events=0x1 blocking (timeout 11..100 ms): other descriptor ready x5
-  poll nvidia0 with other descriptors events=0x1 blocking (timeout 11..100 ms): timed out x4
+  poll nvidia0 with other descriptors events=0x1 blocking (timeout 11..100 ms): other descriptor ready x6
+  poll nvidia0 with other descriptors events=0x1 blocking (timeout 11..100 ms): timed out x5
 ==== nv_trace_audit: nvidia-smi-runsc ====
 driver 580.95.05 -> ABI profile R580 (same-branch fallback to 580.196.11 (unqualified))
 recorder layout tables: 580.196.11
@@ -3875,7 +3895,7 @@ worklist (55 distinct requests, first-seen order):
    54. NV_ESC_RM_FREE (0x29) [custom RmFree] n=4 size=16 => handled x4
    55. RM_CONTROL 0x00000216 NV0000_CTRL_CMD_GPU_DETACH_IDS [simple, 128 B] n=1 size=32 params=128 => DENIED (no handler, id 0x216) x1
 copy-out differences (proxy output vs driver output, handled calls):
-  NV_ESC_CARD_INFO (0xc8) [custom FrontendBytes]: block [14..17)[18..19)[20..21)[35..36)[45..46)[52..53) of 2304 B x1
+  NV_ESC_CARD_INFO (0xc8) [custom FrontendBytes]: block [16..17)[18..19)[20..21) of 2304 B x1
 mmap on device nodes:
   nvidiactl len=4096 prot=R flags=MAP_SHARED no address hint, offset 0; after RM_MAP_MEMORY on this fd (length differs); ok x1
 poll on device nodes:
@@ -3994,7 +4014,7 @@ worklist (100 distinct requests, first-seen order):
    99. NV_ESC_RM_FREE (0x29) [custom RmFree] n=4 size=16 => handled x4
   100. RM_CONTROL 0x00000216 NV0000_CTRL_CMD_GPU_DETACH_IDS [simple, 128 B] n=1 size=32 params=128 => DENIED (no handler, id 0x216) x1
 copy-out differences (proxy output vs driver output, handled calls):
-  NV_ESC_CARD_INFO (0xc8) [custom FrontendBytes]: block [14..17)[18..19)[20..21)[35..36)[45..46)[52..53) of 2304 B x1
+  NV_ESC_CARD_INFO (0xc8) [custom FrontendBytes]: block [16..17)[18..19)[20..21) of 2304 B x1
 mmap on device nodes:
   nvidiactl len=4096 prot=R flags=MAP_SHARED no address hint, offset 0; after RM_MAP_MEMORY on this fd (length differs); ok x1
 poll on device nodes:
@@ -4052,7 +4072,7 @@ worklist (39 distinct requests, first-seen order):
    38. NV_ESC_RM_FREE (0x29) [custom RmFree] n=3 size=16 => handled x3
    39. RM_CONTROL 0x00000216 NV0000_CTRL_CMD_GPU_DETACH_IDS [simple, 128 B] n=1 size=32 params=128 => DENIED (no handler, id 0x216) x1
 copy-out differences (proxy output vs driver output, handled calls):
-  NV_ESC_CARD_INFO (0xc8) [custom FrontendBytes]: block [14..17)[18..19)[20..21)[35..36)[45..46)[52..53) of 2304 B x1
+  NV_ESC_CARD_INFO (0xc8) [custom FrontendBytes]: block [16..17)[18..19)[20..21) of 2304 B x1
 mmap on device nodes:
   nvidiactl len=4096 prot=R flags=MAP_SHARED no address hint, offset 0; after RM_MAP_MEMORY on this fd (length differs); ok x1
 poll on device nodes:
@@ -4068,12 +4088,12 @@ device nodes:
   nvidiactl: native open ok=25 failed=0 adopted=0; proxy open: ok x25
 ioctls: 411 (nvidia-uvm=89 nvidia0=30 nvidiactl=292)
 ioctl size source: _IOC_SIZE=322 layout_table=89; through the syscall(2) wrapper: 0; return value differs from native: 0
-verdicts: DENIED=248 REJECTED=1 handled=162
+verdicts: DENIED=248 NOT=1 handled=162
 worklist (100 distinct requests, first-seen order):
     1. NV_ESC_CARD_INFO (0xc8) [custom FrontendBytes] n=2 size=2304 => handled x2
     2. RM_ALLOC class 0x0000 NV01_ROOT [custom RmAllocRootClient] n=2 size=48 params=0 => DENIED (no handler, id 0x0) x2
     3. RM_CONTROL 0x00000101 NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION [custom RmControlGetBuildVersion] n=1 size=32 params=40 => DENIED (no handler, id 0x101) x1
-    4. NV_ESC_RM_FREE (0x29) [custom RmFree] n=3 size=16 => REJECTED after the driver: ValidationFailed: unknown RM object (N, N) [object the trace never shows created] x1; handled x2
+    4. NV_ESC_RM_FREE (0x29) [custom RmFree] n=3 size=16 => NOT JUDGED (frees an object the trace never shows created) x1; handled x2
     5. RM_CONTROL 0x00000d04 NV0000_CTRL_CMD_CLIENT_SET_INHERITED_SHARE_POLICY [simple, 12 B] n=2 size=32 params=12 => DENIED (no handler, id 0xd04) x2
     6. RM_ALLOC class 0xcb33 NV_CONFIDENTIAL_COMPUTE [simple, 4 B] n=1 size=48 params=0 => DENIED (no handler, id 0xcb33) x1
     7. RM_CONTROL 0x000001f0 NV0000_CTRL_CMD_SYSTEM_GET_FEATURES [simple, 4 B] n=1 size=32 params=4 => handled x1
@@ -4171,7 +4191,7 @@ worklist (100 distinct requests, first-seen order):
    99. RM_CONTROL 0x00801909 NV0080_CTRL_CMD_PERF_CUDA_LIMIT_SET_CONTROL [simple, 1 B] n=1 size=32 params=1 => handled x1
   100. UVM 0x22 UVM_FREE [simple, 24 B] n=1 size=24 => handled x1
 copy-out differences (proxy output vs driver output, handled calls):
-  NV_ESC_CARD_INFO (0xc8) [custom FrontendBytes]: block [14..17)[18..19)[20..21)[35..36)[45..46)[52..53) of 2304 B x2
+  NV_ESC_CARD_INFO (0xc8) [custom FrontendBytes]: block [16..17)[18..19)[20..21) of 2304 B x2
 mmap on device nodes:
   nvidia-uvm len=2097152 prot=RW flags=MAP_SHARED|MAP_FIXED offset == address; no RM_MAP_MEMORY pending on this fd; ok x1
   nvidia0 len=2097152 prot=RW flags=MAP_SHARED|MAP_FIXED address hint, offset != address; after RM_MAP_MEMORY on this fd (same length); ok x1
@@ -4195,12 +4215,12 @@ device nodes:
   nvidiactl: native open ok=25 failed=0 adopted=0; proxy open: ok x25
 ioctls: 413 (nvidia-uvm=93 nvidia0=30 nvidiactl=290)
 ioctl size source: _IOC_SIZE=320 layout_table=93; through the syscall(2) wrapper: 0; return value differs from native: 0
-verdicts: DENIED=248 REJECTED=1 handled=164
+verdicts: DENIED=248 NOT=1 handled=164
 worklist (103 distinct requests, first-seen order):
     1. NV_ESC_CARD_INFO (0xc8) [custom FrontendBytes] n=2 size=2304 => handled x2
     2. RM_ALLOC class 0x0000 NV01_ROOT [custom RmAllocRootClient] n=2 size=48 params=0 => DENIED (no handler, id 0x0) x2
     3. RM_CONTROL 0x00000101 NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION [custom RmControlGetBuildVersion] n=1 size=32 params=40 => DENIED (no handler, id 0x101) x1
-    4. NV_ESC_RM_FREE (0x29) [custom RmFree] n=2 size=16 => REJECTED after the driver: ValidationFailed: unknown RM object (N, N) [object the trace never shows created] x1; handled x1
+    4. NV_ESC_RM_FREE (0x29) [custom RmFree] n=2 size=16 => NOT JUDGED (frees an object the trace never shows created) x1; handled x1
     5. RM_CONTROL 0x00000d04 NV0000_CTRL_CMD_CLIENT_SET_INHERITED_SHARE_POLICY [simple, 12 B] n=2 size=32 params=12 => DENIED (no handler, id 0xd04) x2
     6. RM_ALLOC class 0xcb33 NV_CONFIDENTIAL_COMPUTE [simple, 4 B] n=1 size=48 params=0 => DENIED (no handler, id 0xcb33) x1
     7. RM_CONTROL 0x000001f0 NV0000_CTRL_CMD_SYSTEM_GET_FEATURES [simple, 4 B] n=1 size=32 params=4 => handled x1
@@ -4301,7 +4321,7 @@ worklist (103 distinct requests, first-seen order):
   102. UVM 0x2f UVM_UNSET_ACCESSED_BY [simple, 40 B] n=2 size=40 => DENIED (no handler, id 0x2f) x2
   103. UVM 0x2b UVM_UNSET_PREFERRED_LOCATION [simple, 24 B] n=1 size=24 => handled x1
 copy-out differences (proxy output vs driver output, handled calls):
-  NV_ESC_CARD_INFO (0xc8) [custom FrontendBytes]: block [14..17)[18..19)[20..21)[35..36)[45..46)[52..53) of 2304 B x2
+  NV_ESC_CARD_INFO (0xc8) [custom FrontendBytes]: block [16..17)[18..19)[20..21) of 2304 B x2
 mmap on device nodes:
   nvidia-uvm len=16777216 prot=RW flags=MAP_SHARED|MAP_FIXED offset == address; no RM_MAP_MEMORY pending on this fd; ok x1
   nvidia-uvm len=2097152 prot=RW flags=MAP_SHARED|MAP_FIXED offset == address; no RM_MAP_MEMORY pending on this fd; ok x1
@@ -4326,12 +4346,12 @@ device nodes:
   nvidiactl: native open ok=26 failed=0 adopted=0; proxy open: ok x26
 ioctls: 899 (nvidia-uvm=363 nvidia0=37 nvidiactl=499)
 ioctl size source: _IOC_SIZE=536 layout_table=363; through the syscall(2) wrapper: 0; return value differs from native: 0
-verdicts: DENIED=711 REJECTED=1 handled=187
+verdicts: DENIED=711 NOT=1 handled=187
 worklist (112 distinct requests, first-seen order):
     1. NV_ESC_CARD_INFO (0xc8) [custom FrontendBytes] n=3 size=2304 => handled x3
     2. RM_ALLOC class 0x0000 NV01_ROOT [custom RmAllocRootClient] n=3 size=48 params=0 => DENIED (no handler, id 0x0) x3
     3. RM_CONTROL 0x00000101 NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION [custom RmControlGetBuildVersion] n=1 size=32 params=40 => DENIED (no handler, id 0x101) x1
-    4. NV_ESC_RM_FREE (0x29) [custom RmFree] n=3 size=16 => REJECTED after the driver: ValidationFailed: unknown RM object (N, N) [object the trace never shows created] x1; handled x2
+    4. NV_ESC_RM_FREE (0x29) [custom RmFree] n=3 size=16 => NOT JUDGED (frees an object the trace never shows created) x1; handled x2
     5. RM_CONTROL 0x00000d04 NV0000_CTRL_CMD_CLIENT_SET_INHERITED_SHARE_POLICY [simple, 12 B] n=2 size=32 params=12 => DENIED (no handler, id 0xd04) x2
     6. RM_ALLOC class 0xcb33 NV_CONFIDENTIAL_COMPUTE [simple, 4 B] n=1 size=48 params=0 => DENIED (no handler, id 0xcb33) x1
     7. RM_CONTROL 0x000001f0 NV0000_CTRL_CMD_SYSTEM_GET_FEATURES [simple, 4 B] n=1 size=32 params=4 => handled x1
@@ -4441,7 +4461,7 @@ worklist (112 distinct requests, first-seen order):
   111. RM_CONTROL 0x00801909 NV0080_CTRL_CMD_PERF_CUDA_LIMIT_SET_CONTROL [simple, 1 B] n=1 size=32 params=1 => handled x1
   112. UVM 0x22 UVM_FREE [simple, 24 B] n=1 size=24 => handled x1
 copy-out differences (proxy output vs driver output, handled calls):
-  NV_ESC_CARD_INFO (0xc8) [custom FrontendBytes]: block [14..17)[18..19)[20..21)[35..36)[45..46)[52..53) of 2304 B x3
+  NV_ESC_CARD_INFO (0xc8) [custom FrontendBytes]: block [16..17)[18..19)[20..21) of 2304 B x3
 mmap on device nodes:
   nvidia-uvm len=2097152 prot=RW flags=MAP_SHARED|MAP_FIXED offset == address; no RM_MAP_MEMORY pending on this fd; ok x1
   nvidia0 len=2097152 prot=RW flags=MAP_SHARED|MAP_FIXED address hint, offset != address; after RM_MAP_MEMORY on this fd (same length); ok x1
@@ -4452,9 +4472,8 @@ mmap on device nodes:
   nvidiactl len=41943040 prot=RW flags=MAP_SHARED|MAP_FIXED address hint, offset != address; after RM_MAP_MEMORY on this fd (same length); ok x1
   nvidiactl len=6209536 prot=RW flags=MAP_SHARED|MAP_FIXED address hint, offset != address; after RM_MAP_MEMORY on this fd (length differs); ok x1
 poll on device nodes:
-  poll nvidia0 with other descriptors events=0x1 blocking (timeout 1..10 ms): timed out x1
   poll nvidia0 with other descriptors events=0x1 blocking (timeout 11..100 ms): other descriptor ready x9
-  poll nvidia0 with other descriptors events=0x1 blocking (timeout 11..100 ms): timed out x5
+  poll nvidia0 with other descriptors events=0x1 blocking (timeout 11..100 ms): timed out x6
 ==== worklist over 12 trace(s): 183 distinct calls, first-seen order ====
 gVisor column: gvisor_nvproxy_580.95.05.tsv; (a) denied here, gVisor allows; (b) denied by both; (c) denied by both and in neither table
 | # | call | n: nvidia-smi / nvidia-smi-q / nvidia-smi-csv / cuda_plain / cuda_uvm / torch_work / nvidia-smi-runsc / nvidia-smi-q-runsc / nvidia-smi-csv-runsc / cuda_plain-runsc / cuda_uvm-runsc / torch_work-runsc | refused natively: nvidia-smi / nvidia-smi-q / nvidia-smi-csv / cuda_plain / cuda_uvm / torch_work / nvidia-smi-runsc / nvidia-smi-q-runsc / nvidia-smi-csv-runsc / cuda_plain-runsc / cuda_uvm-runsc / torch_work-runsc | block B | params B | proxy | gVisor |
@@ -4516,7 +4535,7 @@ gVisor column: gvisor_nvproxy_580.95.05.tsv; (a) denied here, gVisor allows; (b)
 | 55 | RM_ALLOC class 0x208f [not in ABI table] | 1 / - / - / - / - / - / 1 / 1 / - / - / - / - | 0 / - / - / - / - / - / 0 / 0 / - / - / - / - | 48 | 0 | DENIED (no handler, id 0x208f) | (a) allows NV20_SUBDEVICE_DIAG |
 | 56 | RM_CONTROL 0x208f1105 [not in ABI table] | 1 / - / - / - / - / - / 1 / 1 / - / - / - / - | 0 / - / - / - / - / - / 0 / 0 / - / - / - / - | 32 | 8 | DENIED (no handler, id 0x208f1105) | (a) allows NV208F_CTRL_CMD_GPU_VERIFY_INFOROM |
 | 57 | UVM 0x30000002 UVM_DEINITIALIZE [custom UvmNoParams] | 1 / 1 / 1 / - / - / - / 1 / 1 / 1 / - / - / - | 0 / 0 / 0 / - / - / - / 0 / 0 / 0 / - / - / - | 1024 |  | handled | allows UVM_DEINITIALIZE |
-| 58 | NV_ESC_RM_FREE (0x29) [custom RmFree] | 5 / 4 / 3 / 3 / 2 / 3 / 4 / 4 / 3 / 3 / 2 / 3 | 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 | 16 |  | handled; REJECTED after the driver: ValidationFailed: unknown RM object (N, N) [object the trace never shows created] | (a) allows NV_ESC_RM_FREE |
+| 58 | NV_ESC_RM_FREE (0x29) [custom RmFree] | 5 / 4 / 3 / 3 / 2 / 3 / 4 / 4 / 3 / 3 / 2 / 3 | 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 | 16 |  | handled; NOT JUDGED (frees an object the trace never shows created) | (not judged) allows NV_ESC_RM_FREE |
 | 59 | RM_CONTROL 0x00000216 NV0000_CTRL_CMD_GPU_DETACH_IDS [simple, 128 B] | 1 / 1 / 1 / - / - / - / 1 / 1 / 1 / - / - / - | 0 / 0 / 0 / - / - / - / 0 / 0 / 0 / - / - / - | 32 | 128 | DENIED (no handler, id 0x216) | (a) allows NV0000_CTRL_CMD_GPU_DETACH_IDS |
 | 60 | RM_CONTROL 0x00730107 [not in ABI table] | - / 1 / - / - / - / - / - / - / - / - / - / - | - / 0 / - / - / - / - / - / - / - / - / - / - | 32 | 12 | DENIED (no handler, id 0x730107) | (c) denies (not in table): status NV_ERR_NOT_SUPPORTED |
 | 61 | RM_CONTROL 0x00730108 [not in ABI table] | - / 1 / - / - / - / - / - / - / - / - / - / - | - / 0 / - / - / - / - / - / - / - / - / - / - | 32 | 16 | DENIED (no handler, id 0x730108) | (c) denies (not in table): status NV_ERR_NOT_SUPPORTED |
@@ -4642,8 +4661,8 @@ gVisor column: gvisor_nvproxy_580.95.05.tsv; (a) denied here, gVisor allows; (b)
 | 181 | RM_CONTROL 0x2080a026 [not in ABI table] | - / - / - / - / - / 22 / - / - / - / - / - / 22 | - / - / - / - / - / 0 / - / - / - / - / - / 0 | 32 | 532 | DENIED (no handler, id 0x2080a026) | (a) allows legacy GSS control (any cmd & 0x8000) |
 | 182 | RM_CONTROL 0x20810110 [not in ABI table] | - / - / - / - / - / - / 2 / 1 / - / - / - / - | - / - / - / - / - / - / 2 / 1 / - / - / - / - | 32 | 1 | DENIED (no handler, id 0x20810110) | (a) allows NV2081_BINAPI control (any cmd of class 0x2081) |
 | 183 | RM_CONTROL 0x20810111 [not in ABI table] | - / - / - / - / - / - / - / 1 / - / - / - / - | - / - / - / - / - / - / - / 1 / - / - / - / - | 32 | 4 | DENIED (no handler, id 0x20810111) | (a) allows NV2081_BINAPI control (any cmd of class 0x2081) |
-denied: 117 of 183 distinct calls; not judged (not captured): 0
-denied where gVisor allows: 93 of 117; gVisor denies too: 16; in neither table: 8; handled here where gVisor denies: 1
+denied: 116 of 183 distinct calls; not judged (not captured): 1
+denied where gVisor allows: 92 of 116; gVisor denies too: 16; in neither table: 8; handled here where gVisor denies: 1
 --- nv_trace_audit: exit=0 wall_ms=33
 
 ######## summary ########
@@ -4653,6 +4672,7 @@ layout tables: exit=0
 cc nvtrace.c: exit=0
 nvcc cuda_plain.cu: exit=0
 nvcc cuda_uvm.cu: exit=0
+torch check: exit=0
 record nvidia-smi: exit=0
 record nvidia-smi-q: exit=0
 record nvidia-smi-csv: exit=0
@@ -4666,6 +4686,7 @@ record cuda_plain-runsc: exit=0
 record cuda_uvm-runsc: exit=0
 record torch_work-runsc: exit=0
 statistics of one cuda_plain run: exit=0
-denied: 117 of 183 distinct calls; not judged (not captured): 0
-denied where gVisor allows: 93 of 117; gVisor denies too: 16; in neither table: 8; handled here where gVisor denies: 1
+denied: 116 of 183 distinct calls; not judged (not captured): 1
+denied where gVisor allows: 92 of 116; gVisor denies too: 16; in neither table: 8; handled here where gVisor denies: 1
+wall time: 47 s of TRACE_BUDGET_S=900
 ```
