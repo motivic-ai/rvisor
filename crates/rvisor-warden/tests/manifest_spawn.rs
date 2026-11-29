@@ -727,6 +727,7 @@ fn worker_config(
         imds_endpoint: None,
         imds_poll_interval_ms: rvisor_worker::DEFAULT_IMDS_POLL_INTERVAL_MS,
         warden_pool_size: 0,
+        inherit_warden_stdout: false,
         exposure_reserve_ms: None,
         initial_drain_rate_bps: None,
         pass_interval_ms: 0,

@@ -53,6 +53,9 @@ use crate::routes::{
 };
 use crate::tenancy::{AuthIdentity, QuotaDenial, scope_request_id_for_tenant};
 
+type UnaryHandler =
+    fn(&ApiRpcHandler, &RequestContext, AuthIdentity, &[u8]) -> Result<Vec<u8>, RpcError>;
+
 /// One create or restore, decoded from either edge method.
 struct EdgeCreate {
     request_id: [u8; 16],
@@ -671,7 +674,7 @@ impl ApiRpcHandler {
         ctx: &RequestContext,
         auth: AuthIdentity,
         stream: &mut ServerStream,
-        handler: fn(&Self, &RequestContext, AuthIdentity, &[u8]) -> Result<Vec<u8>, RpcError>,
+        handler: UnaryHandler,
     ) -> Result<(), RpcError> {
         check_deadline(ctx.deadline_at)?;
         let mut req_buf = Vec::with_capacity(64);

@@ -345,6 +345,9 @@ fn run_snapshot_rows(
     snap
 }
 
+/// Clone creates, stop round trips (ms), resume round trips (ms).
+type PlaneSnapshot = (Vec<CreateSample>, Vec<f64>, Vec<f64>);
+
 /// Fork-snapshot a parked template once and clone it `creates` times (each clone terminated
 /// once ready); then stop-snapshot and resume one job `creates` times. Returns the clone
 /// creates, the stop round trips and the resume round trips.
@@ -353,7 +356,7 @@ fn run_plane_snapshot(
     bins: &BinDir,
     probe: &Path,
     dir: &Path,
-) -> Result<(Vec<CreateSample>, Vec<f64>, Vec<f64>), String> {
+) -> Result<PlaneSnapshot, String> {
     let mut plane = Plane::start(bins, dir, 0, &cfg.platform)?;
     let store = LocalDirStore::open(dir.join("blobs")).map_err(|e| e.to_string())?;
     let elf = fs::read(probe).map_err(|e| e.to_string())?;
