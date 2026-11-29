@@ -6,13 +6,13 @@
 //! `LeaderTerm` fencing, tracks two-phase move epochs, and provides O(1) live placement
 //! lookups.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 
 use rvisor_protocol::{
-    Attempt, CreateMode, ExitReason, ExitRecord, JobCreateRequest, JobId, LeaderTerm,
-    PlacementEpoch, PlacementKind, PlacementRecord, RECORD_VERSION, RequestId, ShardId, WireError,
-    WorkerId, is_supported_record_version,
+    Attempt, CreateMode, Digest, ExitReason, ExitRecord, JobCreateRequest, JobId, LeaderTerm,
+    PlacementEpoch, PlacementKind, PlacementRecord, RECORD_VERSION, RequestId, ShardId, TenantId,
+    WireError, WorkerId, is_supported_record_version,
 };
 
 use crate::error::LogError;
@@ -25,6 +25,7 @@ const DEFAULT_WAL_BUFFER_BYTES: usize = 64 * 1024;
 const SNAPSHOT_HEADER_LEN: usize = 24;
 const MIN_DEDUP_ENTRY_LEN: usize = 16 + JobId::WIRE_LEN + 8;
 const MIN_JOB_ENTRY_LEN: usize = JobId::WIRE_LEN + 1 + 1 + 6 * 8 + JobCreateRequest::WIRE_LEN;
+const MANIFEST_OWNER_LEN: usize = 8 + 32;
 const JOB_SLAB_SHIFT: usize = 12;
 const JOB_SLAB_CHUNK_LEN: usize = 1 << JOB_SLAB_SHIFT; // 4,096 entries per chunk
 const JOB_SLAB_MASK: usize = JOB_SLAB_CHUNK_LEN - 1;
@@ -331,6 +332,8 @@ pub struct ShardLog {
     /// Sequences with an open `MoveIntent` so `advance_leader_term` runs in O(open moves).
     open_move_sequences: Vec<u64>,
     jobs: JobTable,
+    /// `(tenant, manifest)` for every snapshot manifest committed for one of the tenant's jobs.
+    manifest_owners: BTreeSet<(TenantId, Digest)>,
     wal: Option<WalStorage>,
 }
 
@@ -346,6 +349,7 @@ impl ShardLog {
             placements: HashMap::with_hasher(FastBuildHasher::new()),
             open_move_sequences: Vec::new(),
             jobs: JobTable::new(),
+            manifest_owners: BTreeSet::new(),
             wal: None,
         }
     }
@@ -557,6 +561,59 @@ impl ShardLog {
             });
         }
         roots
+    }
+
+    /// Whether `manifest` is recorded as a snapshot of one of `tenant_id`'s jobs.
+    pub fn manifest_owned(&self, tenant_id: TenantId, manifest: &Digest) -> bool {
+        self.manifest_owners.contains(&(tenant_id, *manifest))
+    }
+
+    /// Record that `manifest` is a snapshot of `job_id`: the job's tenant owns it from now on.
+    /// The tenant is read from the job's create record, never taken from the caller.
+    /// Returns `false` (and writes nothing) when the pair is already recorded.
+    pub fn record_manifest_owner(
+        &mut self,
+        leader_term: LeaderTerm,
+        job_id: JobId,
+        manifest: Digest,
+    ) -> Result<bool, LogError> {
+        self.check_leader_term(leader_term)?;
+        if job_id.shard != self.shard_id {
+            return Err(LogError::WrongShard {
+                expected: self.shard_id,
+                got: job_id.shard,
+            });
+        }
+        if manifest == [0u8; 32] {
+            return Err(LogError::Wire(WireError::InvalidField(
+                "manifest_owner.manifest must be non-zero",
+            )));
+        }
+        let tenant_id = self
+            .jobs
+            .get(&job_id.sequence)
+            .ok_or(LogError::JobNotFound(job_id))?
+            .create_request
+            .tenant_id;
+        if self.manifest_owners.contains(&(tenant_id, manifest)) {
+            return Ok(false);
+        }
+        let next_index = self
+            .log_index
+            .checked_add(1)
+            .ok_or(LogError::CounterOverflow("log_index"))?;
+        if let Some(wal) = &mut self.wal {
+            wal.append(&WalRecord {
+                log_index: next_index,
+                payload: WalPayload::ManifestOwner {
+                    tenant_id,
+                    manifest,
+                },
+            })?;
+        }
+        self.log_index = next_index;
+        self.manifest_owners.insert((tenant_id, manifest));
+        Ok(true)
     }
 
     /// Advance the shard's [`LeaderTerm`] to a strictly higher term.
@@ -1433,6 +1490,26 @@ impl ShardLog {
             );
         }
 
+        // Trailing section, written only when non-empty so older snapshots stay readable.
+        let mut manifest_owners = BTreeSet::new();
+        if cur.remaining() != 0 {
+            let count = cur.get_u64()?;
+            if count == 0 || count != (cur.remaining() / MANIFEST_OWNER_LEN) as u64 {
+                return Err(LogError::Corruption(format!(
+                    "snapshot manifest owner count {count} does not match remaining {} bytes",
+                    cur.remaining()
+                )));
+            }
+            for _ in 0..count {
+                let owner = (cur.get_u64()?, cur.get_array::<32>()?);
+                if manifest_owners.last().is_some_and(|last| *last >= owner) {
+                    return Err(LogError::Corruption(
+                        "snapshot manifest owners are not strictly ascending".into(),
+                    ));
+                }
+                manifest_owners.insert(owner);
+            }
+        }
         if cur.remaining() != 0 {
             return Err(LogError::Corruption(format!(
                 "snapshot has {} trailing bytes",
@@ -1449,6 +1526,7 @@ impl ShardLog {
             placements,
             open_move_sequences,
             jobs,
+            manifest_owners,
             wal: None,
         })
     }
@@ -1804,6 +1882,13 @@ impl ShardLog {
                 }
                 let _ = self.apply_term_advance_committed(idx, term);
             }
+            WalPayload::ManifestOwner {
+                tenant_id,
+                manifest,
+            } => {
+                self.log_index = idx;
+                self.manifest_owners.insert((tenant_id, manifest));
+            }
         }
         Ok(())
     }
@@ -1870,6 +1955,14 @@ impl ShardLog {
             }
             if let Some(e) = &entry.last_exit {
                 out.extend_from_slice(&e.encode()?);
+            }
+        }
+
+        if !self.manifest_owners.is_empty() {
+            out.extend_from_slice(&(self.manifest_owners.len() as u64).to_le_bytes());
+            for (tenant_id, manifest) in &self.manifest_owners {
+                out.extend_from_slice(&tenant_id.to_le_bytes());
+                out.extend_from_slice(manifest);
             }
         }
 

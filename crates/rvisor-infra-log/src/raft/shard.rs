@@ -14,8 +14,8 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use rvisor_protocol::{
-    Attempt, ExitRecord, JobCreateRequest, JobId, LeaderTerm, PlacementEpoch, PlacementKind,
-    PlacementRecord, RECORD_VERSION, ShardId, WorkerId,
+    Attempt, Digest, ExitRecord, JobCreateRequest, JobId, LeaderTerm, PlacementEpoch,
+    PlacementKind, PlacementRecord, RECORD_VERSION, ShardId, TenantId, WorkerId,
 };
 
 use crate::error::LogError;
@@ -36,6 +36,7 @@ const CMD_MOVE_BEGIN: u8 = 4;
 const CMD_MOVE_COMMIT: u8 = 5;
 const CMD_MOVE_ABORT: u8 = 6;
 const CMD_COMPACT: u8 = 7;
+const CMD_MANIFEST_OWNER: u8 = 8;
 
 const REPLY_OK: u8 = 0;
 const REPLY_ERR: u8 = 1;
@@ -82,6 +83,8 @@ pub enum ShardCommand {
     },
     /// Deterministically prune expired `RequestId` dedup entries at `now_unix_ms`.
     Compact { now_unix_ms: u64 },
+    /// `manifest` is a committed snapshot of `job_id`; the job's tenant owns it.
+    ManifestOwner { job_id: JobId, manifest: Digest },
 }
 
 impl ShardCommand {
@@ -199,6 +202,13 @@ impl ShardCommand {
                 out.extend_from_slice(&now_unix_ms.to_le_bytes());
                 Ok(out)
             }
+            Self::ManifestOwner { job_id, manifest } => {
+                let mut out = Vec::with_capacity(1 + JobId::WIRE_LEN + 32);
+                out.push(CMD_MANIFEST_OWNER);
+                out.extend_from_slice(&job_id.to_le_bytes());
+                out.extend_from_slice(manifest);
+                Ok(out)
+            }
         }
     }
 }
@@ -277,6 +287,7 @@ impl StateMachine for ShardStateMachine {
             CMD_MOVE_COMMIT => self.apply_move_commit(active_term, &payload[1..]),
             CMD_MOVE_ABORT => self.apply_move_abort(active_term, &payload[1..]),
             CMD_COMPACT => self.apply_compact(&payload[1..]),
+            CMD_MANIFEST_OWNER => self.apply_manifest_owner(active_term, &payload[1..]),
             other => encode_err_reply(&format!("unknown shard command tag: {other}")),
         }
     }
@@ -522,6 +533,22 @@ impl ShardStateMachine {
         }
     }
 
+    fn apply_manifest_owner(&mut self, active_term: LeaderTerm, body: &[u8]) -> Vec<u8> {
+        let Some((job, manifest)) = body.split_at_checked(JobId::WIRE_LEN) else {
+            return encode_err_reply("invalid manifest owner command length");
+        };
+        let (Ok(job), Ok(manifest)) = (job.try_into(), manifest.try_into()) else {
+            return encode_err_reply("invalid manifest owner command length");
+        };
+        match self
+            .log
+            .record_manifest_owner(active_term, JobId::from_le_bytes(job), manifest)
+        {
+            Ok(_) => vec![REPLY_OK],
+            Err(e) => encode_err_reply(&e.to_string()),
+        }
+    }
+
     fn apply_move_begin(&mut self, active_term: LeaderTerm, body: &[u8]) -> Vec<u8> {
         if body.len() != 38 {
             return encode_err_reply("invalid move_begin command length");
@@ -755,6 +782,19 @@ impl ReplicatedShardLog {
         let payload = ShardCommand::Exit(record).encode()?;
         let receipt = self.node.propose(payload)?;
         decode_exit_reply(&receipt.response)
+    }
+
+    /// Replicate that `manifest` is a snapshot of `job_id`, owned by the job's tenant.
+    pub fn record_manifest_owner(&self, job_id: JobId, manifest: Digest) -> Result<(), RaftError> {
+        let payload = ShardCommand::ManifestOwner { job_id, manifest }.encode()?;
+        let receipt = self.node.propose(payload)?;
+        check_ok_reply(&receipt.response).map(|_| ())
+    }
+
+    /// Linearizable check that `manifest` is a recorded snapshot of one of `tenant_id`'s jobs.
+    pub fn manifest_owned(&self, tenant_id: TenantId, manifest: Digest) -> Result<bool, RaftError> {
+        self.node
+            .linearizable_query(move |sm| sm.log.manifest_owned(tenant_id, &manifest))
     }
 
     /// Replicate and apply a two-phase [`ShardCommand::MoveBegin`].
@@ -1239,5 +1279,38 @@ mod tests {
         bad_create.extend_from_slice(&u32::MAX.to_le_bytes());
         let resp = sm.apply(7, LeaderTerm(2), &bad_create);
         assert!(decode_create_batch_reply(7, LeaderTerm(2), &resp).is_err());
+    }
+
+    #[test]
+    fn shard_sm_replicates_manifest_owners_through_apply_and_snapshot() {
+        let mut sm = ShardStateMachine::new(7);
+        let create = ShardCommand::CreateBatch {
+            now_unix_ms: 1000,
+            requests: vec![make_req(7, 1)],
+        }
+        .encode()
+        .unwrap();
+        sm.apply(1, LeaderTerm(1), &create);
+
+        let owner = |seq| {
+            ShardCommand::ManifestOwner {
+                job_id: JobId::new(7, seq),
+                manifest: [0xA1; 32],
+            }
+            .encode()
+            .unwrap()
+        };
+        check_ok_reply(&sm.apply(2, LeaderTerm(1), &owner(1))).unwrap();
+        assert!(check_ok_reply(&sm.apply(3, LeaderTerm(1), &owner(2))).is_err());
+        assert!(check_ok_reply(&sm.apply(4, LeaderTerm(1), &owner(1)[..20])).is_err());
+        assert!(sm.shard_log().manifest_owned(1, &[0xA1; 32]));
+        assert!(!sm.shard_log().manifest_owned(2, &[0xA1; 32]));
+
+        let mut follower = ShardStateMachine::new(7);
+        follower
+            .restore_snapshot(&sm.encode_snapshot().unwrap())
+            .unwrap();
+        assert!(follower.shard_log().manifest_owned(1, &[0xA1; 32]));
+        assert!(!follower.shard_log().manifest_owned(2, &[0xA1; 32]));
     }
 }

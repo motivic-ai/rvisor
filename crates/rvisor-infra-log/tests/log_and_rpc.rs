@@ -921,6 +921,20 @@ fn rpc_round_trips_all_control_messages_and_rejects_malformed_frames() {
                 },
             ],
         },
+        ControlMessage::RecordManifestOwner {
+            job_id: JobId::new(2, 9),
+            manifest: [0xCC; 32],
+        },
+        ControlMessage::RecordManifestOwnerReply { error: None },
+        ControlMessage::RecordManifestOwnerReply {
+            error: Some("job not found".into()),
+        },
+        ControlMessage::ManifestOwned {
+            tenant_id: 99,
+            manifest: [0xCC; 32],
+        },
+        ControlMessage::ManifestOwnedReply { owned: true },
+        ControlMessage::ManifestOwnedReply { owned: false },
     ];
 
     for (i, msg) in messages.iter().enumerate() {
@@ -2319,4 +2333,115 @@ fn stop_leaves_job_stopped_resumable_once_and_cancellable_across_wal_and_snapsho
     let e2 = log.job(job2).unwrap();
     assert_eq!(e2.state, JobState::Exited);
     assert_eq!(e2.last_exit.map(|x| x.reason), Some(ExitReason::Moved));
+}
+
+#[test]
+fn manifest_owner_is_the_snapshotted_jobs_tenant_across_wal_snapshot_and_rpc() {
+    let tmp = TempDir::new("rvisor-log-manifest-owner");
+    let shard = 3u16;
+    let term = LeaderTerm(1);
+    let (m1, m2) = ([0xA1; 32], [0xA2; 32]);
+
+    let mut log = ShardLog::open(&tmp.0, shard, term).unwrap();
+    let job_a = log
+        .append_create(term, make_create([0x61; 16], 10_000), 1_000)
+        .unwrap()
+        .job_id;
+    let job_b = log
+        .append_create(
+            term,
+            JobCreateRequest {
+                tenant_id: 7,
+                ..make_create([0x62; 16], 10_000)
+            },
+            1_000,
+        )
+        .unwrap()
+        .job_id;
+
+    // The owner is the job's tenant; nothing is owned before a snapshot is recorded.
+    assert!(!log.manifest_owned(99, &m1));
+    let before = log.log_index();
+    assert!(log.record_manifest_owner(term, job_a, m1).unwrap());
+    assert!(!log.record_manifest_owner(term, job_a, m1).unwrap());
+    assert_eq!(log.log_index(), before + 1);
+    assert!(log.manifest_owned(99, &m1));
+    assert!(!log.manifest_owned(7, &m1));
+    assert!(!log.manifest_owned(99, &m2));
+
+    // The same content snapshotted by another tenant's job is owned by both, separately.
+    assert!(log.record_manifest_owner(term, job_b, m1).unwrap());
+    assert!(log.record_manifest_owner(term, job_b, m2).unwrap());
+    assert!(log.manifest_owned(7, &m1) && log.manifest_owned(7, &m2));
+    assert!(!log.manifest_owned(99, &m2));
+
+    assert!(matches!(
+        log.record_manifest_owner(term, JobId::new(shard, 99), m1),
+        Err(LogError::JobNotFound(_))
+    ));
+    assert!(matches!(
+        log.record_manifest_owner(term, JobId::new(shard + 1, 1), m1),
+        Err(LogError::WrongShard { .. })
+    ));
+    assert!(log.record_manifest_owner(term, job_a, [0u8; 32]).is_err());
+    assert!(matches!(
+        log.record_manifest_owner(LeaderTerm(0), job_a, m2),
+        Err(LogError::StaleLeaderTerm { .. })
+    ));
+
+    // WAL replay, then a compaction snapshot, keep exactly these owners.
+    let owners = |log: &ShardLog| {
+        [(99, m1), (99, m2), (7, m1), (7, m2), (1, m1)].map(|(t, m)| log.manifest_owned(t, &m))
+    };
+    let expected = [true, false, true, true, false];
+    log.sync().unwrap();
+    drop(log);
+    let mut log = ShardLog::open(&tmp.0, shard, term).unwrap();
+    assert_eq!(owners(&log), expected);
+    log.compact(1_100).unwrap();
+    drop(log);
+    let log = ShardLog::open(&tmp.0, shard, term).unwrap();
+    assert_eq!(owners(&log), expected);
+    let snap = log.encode_snapshot().unwrap();
+    assert_eq!(owners(&ShardLog::from_snapshot(&snap).unwrap()), expected);
+
+    // A log with no owners writes the snapshot format older binaries read.
+    let mut plain = ShardLog::in_memory(shard, term);
+    plain
+        .append_create(term, make_create([0x63; 16], 10_000), 1_000)
+        .unwrap();
+    let plain_snap = plain.encode_snapshot().unwrap();
+    plain
+        .record_manifest_owner(term, JobId::new(shard, 1), m1)
+        .unwrap();
+    assert_eq!(plain.encode_snapshot().unwrap().len(), plain_snap.len() + 8 + 40);
+
+    // Over the RPC surface the tenant still comes from the job, not from the caller.
+    let shared = SharedShardLog::new(log);
+    let reply = shared
+        .handle_control_message(ControlMessage::RecordManifestOwner {
+            job_id: job_b,
+            manifest: [0xA3; 32],
+        })
+        .unwrap();
+    assert_eq!(reply, ControlMessage::RecordManifestOwnerReply { error: None });
+    let owned = |tenant_id| {
+        shared
+            .handle_control_message(ControlMessage::ManifestOwned {
+                tenant_id,
+                manifest: [0xA3; 32],
+            })
+            .unwrap()
+    };
+    assert_eq!(owned(7), ControlMessage::ManifestOwnedReply { owned: true });
+    assert_eq!(owned(99), ControlMessage::ManifestOwnedReply { owned: false });
+    assert!(matches!(
+        shared
+            .handle_control_message(ControlMessage::RecordManifestOwner {
+                job_id: JobId::new(shard, 99),
+                manifest: m1,
+            })
+            .unwrap(),
+        ControlMessage::RecordManifestOwnerReply { error: Some(_) }
+    ));
 }

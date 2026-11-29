@@ -13,7 +13,9 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-use rvisor_protocol::{ExitRecord, JobCreateRequest, JobId, LeaderTerm, PlacementRecord, ShardId};
+use rvisor_protocol::{
+    Digest, ExitRecord, JobCreateRequest, JobId, LeaderTerm, PlacementRecord, ShardId, TenantId,
+};
 
 use crate::error::LogError;
 use crate::util::crc32;
@@ -34,6 +36,7 @@ const WAL_KIND_CREATE: u8 = 1;
 const WAL_KIND_PLACEMENT: u8 = 2;
 const WAL_KIND_EXIT: u8 = 3;
 const WAL_KIND_TERM_ADVANCE: u8 = 4;
+const WAL_KIND_MANIFEST_OWNER: u8 = 5;
 
 const WAL_FRAME_PREFIX_LEN: usize = 8; // body_len (u32) + crc32 (u32)
 const WAL_BODY_HEADER_LEN: usize = 12; // log_index (u64) + kind (u8) + reserved ([u8; 3])
@@ -59,6 +62,10 @@ pub(crate) enum WalPayload {
     Placement(PlacementRecord),
     Exit(ExitRecord),
     TermAdvance(LeaderTerm),
+    ManifestOwner {
+        tenant_id: TenantId,
+        manifest: Digest,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -455,6 +462,15 @@ fn encode_wal_frame(
             out[payload_start..payload_start + 8].copy_from_slice(&term.0.to_le_bytes());
             8
         }
+        WalPayload::ManifestOwner {
+            tenant_id,
+            manifest,
+        } => {
+            out[body_start + 8] = WAL_KIND_MANIFEST_OWNER;
+            out[payload_start..payload_start + 8].copy_from_slice(&tenant_id.to_le_bytes());
+            out[payload_start + 8..payload_start + 40].copy_from_slice(manifest);
+            40
+        }
     };
 
     let body_len = WAL_BODY_HEADER_LEN + payload_len;
@@ -525,6 +541,18 @@ fn decode_wal_body(body: &[u8]) -> Result<WalRecord, LogError> {
             }
             let term = LeaderTerm(u64::from_le_bytes(payload_bytes[0..8].try_into().unwrap()));
             WalPayload::TermAdvance(term)
+        }
+        WAL_KIND_MANIFEST_OWNER => {
+            if payload_bytes.len() != 40 {
+                return Err(LogError::Corruption(format!(
+                    "WAL manifest owner payload length mismatch: got {}",
+                    payload_bytes.len()
+                )));
+            }
+            WalPayload::ManifestOwner {
+                tenant_id: u64::from_le_bytes(payload_bytes[0..8].try_into().unwrap()),
+                manifest: payload_bytes[8..40].try_into().unwrap(),
+            }
         }
         other => {
             return Err(LogError::Corruption(format!(
