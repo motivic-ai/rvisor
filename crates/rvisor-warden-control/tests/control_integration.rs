@@ -895,3 +895,82 @@ fn shutdown_unblocks_recv_command_and_handle_works_across_threads() {
         Err(ControlError::Shutdown)
     ));
 }
+
+#[test]
+fn renew_lease_extends_monotonic_fence_without_shortening_and_rejects_idle() {
+    let tmp = TempDir::new("rvisor-wc-renew-lease");
+    let sock_path = tmp.0.join("warden.sock");
+    let server = WardenControlServer::bind(&sock_path).unwrap();
+    let handle = server.handle();
+
+    let mut conn = connect_client(&sock_path);
+
+    // RenewLease while Idle is rejected cleanly.
+    write_frame(
+        &mut conn,
+        1,
+        &WardenControlMessage::RenewLease {
+            lease_deadline_ms: 30_000,
+        },
+    )
+    .unwrap();
+    let (corr, msg) = recv_msg(&mut conn);
+    assert_eq!(corr, 1);
+    assert!(matches!(
+        msg,
+        WardenControlMessage::Error {
+            code: error_codes::INVALID_STATE,
+            ..
+        }
+    ));
+
+    // Start with a 10s lease, mark Ready, then extend to 60s.
+    write_frame(
+        &mut conn,
+        2,
+        &WardenControlMessage::StartColdBoot(sample_start(10_000)),
+    )
+    .unwrap();
+    let _ = server
+        .recv_command_timeout(Duration::from_secs(2))
+        .unwrap()
+        .unwrap();
+    server.notify_ready().unwrap();
+    assert_eq!(recv_msg(&mut conn), (2, WardenControlMessage::Ready));
+
+    let initial_fence = handle.lease_fence().expect("lease fence present");
+
+    write_frame(
+        &mut conn,
+        3,
+        &WardenControlMessage::RenewLease {
+            lease_deadline_ms: 60_000,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        recv_msg(&mut conn),
+        (3, WardenControlMessage::RenewLeaseAck)
+    );
+    let extended_fence = handle.lease_fence().expect("extended lease fence");
+    assert!(
+        extended_fence.deadline() > initial_fence.deadline(),
+        "expected deadline to advance"
+    );
+
+    // Delayed shorter renewal (5s) must never shorten the existing 60s fence.
+    write_frame(
+        &mut conn,
+        4,
+        &WardenControlMessage::RenewLease {
+            lease_deadline_ms: 5_000,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        recv_msg(&mut conn),
+        (4, WardenControlMessage::RenewLeaseAck)
+    );
+    let after_shorter = handle.lease_fence().expect("monotonic lease fence");
+    assert_eq!(after_shorter.deadline(), extended_fence.deadline());
+}

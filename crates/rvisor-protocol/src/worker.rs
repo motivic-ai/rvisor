@@ -2,7 +2,8 @@
 //! per-item answers, `cancel`, `terminate`, `drain`, and `exit` reporting).
 
 use crate::ids::{
-    Attempt, BlobId, Digest, JobId, LeaderTerm, LeaseTerm, PlacementEpoch, RequestId, WorkerId,
+    Attempt, BlobId, Digest, JobId, LeaderTerm, LeaseTerm, PlacementEpoch, RequestId, ShardId,
+    WorkerId,
 };
 use crate::records::ExitRecord;
 use crate::{
@@ -297,6 +298,96 @@ pub struct ExitReport {
     pub record: ExitRecord,
 }
 
+/// Per-shard placement watermark included in [`TelemetryBatch`] so a scheduler
+/// shard only drops pending reservations already reflected in worker capacity.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct ShardWatermark {
+    pub shard_id: ShardId,
+    pub last_applied_sequence: u64,
+}
+
+/// Periodic batched worker capacity, locality, spot exposure, and watermark telemetry.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TelemetryBatch {
+    pub worker_id: WorkerId,
+    pub lease_term: LeaseTerm,
+    pub region_id: u16,
+    pub az_id: u16,
+    pub vpc_id: u32,
+    pub free_cpu_millis: u32,
+    pub free_memory_mib: u32,
+    pub active_jobs: u32,
+    pub pending_exits: u32,
+    pub draining: bool,
+    pub drain_deadline_ms: u64,
+    pub reclaim_notice_received: bool,
+    pub reclaim_deadline_ms: u64,
+    pub exposure_bytes: u64,
+    pub drain_rate_bps: u64,
+    pub watermarks: Vec<ShardWatermark>,
+}
+
+/// Request from a worker to renew its monotonic lease (and optionally report draining).
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct LeaseRenewRequest {
+    pub worker_id: WorkerId,
+    pub current_lease_term: LeaseTerm,
+    pub draining: bool,
+    pub drain_until_ms: u64,
+}
+
+/// Membership answer to [`LeaseRenewRequest`].
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct LeaseRenewResponse {
+    pub worker_id: WorkerId,
+    pub lease_term: LeaseTerm,
+    pub lease_duration_ms: u64,
+    pub fence_margin_ms: u64,
+    pub accepted: bool,
+}
+
+/// Mode for [`SnapshotRequest`].
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+#[repr(u8)]
+pub enum SnapshotMode {
+    Fork = 0,
+    Stop = 1,
+    Pass = 2,
+    Move = 3,
+}
+
+/// Request from the control plane or autoscaler for a worker to snapshot a running job.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct SnapshotRequest {
+    pub leader_term: LeaderTerm,
+    pub lease_term: LeaseTerm,
+    pub job_id: JobId,
+    pub epoch: PlacementEpoch,
+    pub mode: SnapshotMode,
+}
+
+/// Outcome of [`SnapshotRequest`].
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+#[repr(u8)]
+pub enum SnapshotStatus {
+    Committed = 0,
+    NotFound = 1,
+    AlreadyExited = 2,
+    StaleTerm = 3,
+    Failed = 4,
+}
+
+/// Worker response to [`SnapshotRequest`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SnapshotResponse {
+    pub job_id: JobId,
+    pub epoch: PlacementEpoch,
+    pub status: SnapshotStatus,
+    pub manifest: BlobId,
+    pub dirty_bytes: u64,
+    pub message: String,
+}
+
 /// All worker API messages framed with [`FrameHeader`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum WorkerMessage {
@@ -317,6 +408,16 @@ pub enum WorkerMessage {
         attempt: Attempt,
         epoch: PlacementEpoch,
     },
+    /// Added in wire protocol v2.
+    TelemetryBatch(TelemetryBatch),
+    /// Added in wire protocol v2.
+    LeaseRenewRequest(LeaseRenewRequest),
+    /// Added in wire protocol v2.
+    LeaseRenewResponse(LeaseRenewResponse),
+    /// Added in wire protocol v2.
+    SnapshotRequest(SnapshotRequest),
+    /// Added in wire protocol v2.
+    SnapshotResponse(SnapshotResponse),
 }
 
 impl WorkerMessage {
@@ -333,6 +434,11 @@ impl WorkerMessage {
     const MSG_DRAIN_RESP: u16 = 11;
     const MSG_EXIT_REPORT: u16 = 12;
     const MSG_EXIT_ACK: u16 = 13;
+    const MSG_TELEMETRY_BATCH: u16 = 14;
+    const MSG_LEASE_RENEW_REQ: u16 = 15;
+    const MSG_LEASE_RENEW_RESP: u16 = 16;
+    const MSG_SNAPSHOT_REQ: u16 = 17;
+    const MSG_SNAPSHOT_RESP: u16 = 18;
 
     /// Encode this message with a versioned [`FrameHeader`] at [`PROTOCOL_VERSION`].
     pub fn encode_frame(&self, correlation_id: u64) -> Result<Vec<u8>, WireError> {
@@ -496,6 +602,78 @@ impl WorkerMessage {
                 put_u32(&mut payload, attempt.0);
                 put_u64(&mut payload, epoch.0);
                 Self::MSG_EXIT_ACK
+            }
+            Self::TelemetryBatch(m) => {
+                if version < 2 {
+                    return Err(WireError::UnsupportedVersion(version));
+                }
+                put_u64(&mut payload, m.worker_id);
+                put_u64(&mut payload, m.lease_term.0);
+                put_u16(&mut payload, m.region_id);
+                put_u16(&mut payload, m.az_id);
+                put_u32(&mut payload, m.vpc_id);
+                put_u32(&mut payload, m.free_cpu_millis);
+                put_u32(&mut payload, m.free_memory_mib);
+                put_u32(&mut payload, m.active_jobs);
+                put_u32(&mut payload, m.pending_exits);
+                payload.push(u8::from(m.draining));
+                put_u64(&mut payload, m.drain_deadline_ms);
+                payload.push(u8::from(m.reclaim_notice_received));
+                put_u64(&mut payload, m.reclaim_deadline_ms);
+                put_u64(&mut payload, m.exposure_bytes);
+                put_u64(&mut payload, m.drain_rate_bps);
+                let count = u32::try_from(m.watermarks.len())
+                    .map_err(|_| WireError::InvalidField("telemetry_batch.watermarks.len"))?;
+                put_u32(&mut payload, count);
+                for wm in &m.watermarks {
+                    put_u16(&mut payload, wm.shard_id);
+                    put_u64(&mut payload, wm.last_applied_sequence);
+                }
+                Self::MSG_TELEMETRY_BATCH
+            }
+            Self::LeaseRenewRequest(m) => {
+                if version < 2 {
+                    return Err(WireError::UnsupportedVersion(version));
+                }
+                put_u64(&mut payload, m.worker_id);
+                put_u64(&mut payload, m.current_lease_term.0);
+                payload.push(u8::from(m.draining));
+                put_u64(&mut payload, m.drain_until_ms);
+                Self::MSG_LEASE_RENEW_REQ
+            }
+            Self::LeaseRenewResponse(m) => {
+                if version < 2 {
+                    return Err(WireError::UnsupportedVersion(version));
+                }
+                put_u64(&mut payload, m.worker_id);
+                put_u64(&mut payload, m.lease_term.0);
+                put_u64(&mut payload, m.lease_duration_ms);
+                put_u64(&mut payload, m.fence_margin_ms);
+                payload.push(u8::from(m.accepted));
+                Self::MSG_LEASE_RENEW_RESP
+            }
+            Self::SnapshotRequest(m) => {
+                if version < 2 {
+                    return Err(WireError::UnsupportedVersion(version));
+                }
+                put_u64(&mut payload, m.leader_term.0);
+                put_u64(&mut payload, m.lease_term.0);
+                payload.extend_from_slice(&m.job_id.to_le_bytes());
+                put_u64(&mut payload, m.epoch.0);
+                payload.push(m.mode as u8);
+                Self::MSG_SNAPSHOT_REQ
+            }
+            Self::SnapshotResponse(m) => {
+                if version < 2 {
+                    return Err(WireError::UnsupportedVersion(version));
+                }
+                payload.extend_from_slice(&m.job_id.to_le_bytes());
+                put_u64(&mut payload, m.epoch.0);
+                payload.push(m.status as u8);
+                payload.extend_from_slice(&m.manifest.to_bytes());
+                put_u64(&mut payload, m.dirty_bytes);
+                put_str(&mut payload, &m.message)?;
+                Self::MSG_SNAPSHOT_RESP
             }
         };
 
@@ -802,6 +980,137 @@ impl WorkerMessage {
                 attempt: Attempt(cur.get_u32()?),
                 epoch: PlacementEpoch(cur.get_u64()?),
             },
+            Self::MSG_TELEMETRY_BATCH => {
+                if version < 2 {
+                    return Err(WireError::UnsupportedVersion(version));
+                }
+                let worker_id = cur.get_u64()?;
+                let lease_term = LeaseTerm(cur.get_u64()?);
+                let region_id = cur.get_u16()?;
+                let az_id = cur.get_u16()?;
+                let vpc_id = cur.get_u32()?;
+                let free_cpu_millis = cur.get_u32()?;
+                let free_memory_mib = cur.get_u32()?;
+                let active_jobs = cur.get_u32()?;
+                let pending_exits = cur.get_u32()?;
+                let draining = cur.get_bool("telemetry_batch.draining")?;
+                let drain_deadline_ms = cur.get_u64()?;
+                let reclaim_notice_received =
+                    cur.get_bool("telemetry_batch.reclaim_notice_received")?;
+                let reclaim_deadline_ms = cur.get_u64()?;
+                let exposure_bytes = cur.get_u64()?;
+                let drain_rate_bps = cur.get_u64()?;
+                let count = cur.get_u32()? as usize;
+                let mut watermarks = Vec::with_capacity(count.min(4096));
+                for _ in 0..count {
+                    let shard_id = cur.get_u16()?;
+                    let last_applied_sequence = cur.get_u64()?;
+                    watermarks.push(ShardWatermark {
+                        shard_id,
+                        last_applied_sequence,
+                    });
+                }
+                Self::TelemetryBatch(TelemetryBatch {
+                    worker_id,
+                    lease_term,
+                    region_id,
+                    az_id,
+                    vpc_id,
+                    free_cpu_millis,
+                    free_memory_mib,
+                    active_jobs,
+                    pending_exits,
+                    draining,
+                    drain_deadline_ms,
+                    reclaim_notice_received,
+                    reclaim_deadline_ms,
+                    exposure_bytes,
+                    drain_rate_bps,
+                    watermarks,
+                })
+            }
+            Self::MSG_LEASE_RENEW_REQ => {
+                if version < 2 {
+                    return Err(WireError::UnsupportedVersion(version));
+                }
+                Self::LeaseRenewRequest(LeaseRenewRequest {
+                    worker_id: cur.get_u64()?,
+                    current_lease_term: LeaseTerm(cur.get_u64()?),
+                    draining: cur.get_bool("lease_renew_request.draining")?,
+                    drain_until_ms: cur.get_u64()?,
+                })
+            }
+            Self::MSG_LEASE_RENEW_RESP => {
+                if version < 2 {
+                    return Err(WireError::UnsupportedVersion(version));
+                }
+                Self::LeaseRenewResponse(LeaseRenewResponse {
+                    worker_id: cur.get_u64()?,
+                    lease_term: LeaseTerm(cur.get_u64()?),
+                    lease_duration_ms: cur.get_u64()?,
+                    fence_margin_ms: cur.get_u64()?,
+                    accepted: cur.get_bool("lease_renew_response.accepted")?,
+                })
+            }
+            Self::MSG_SNAPSHOT_REQ => {
+                if version < 2 {
+                    return Err(WireError::UnsupportedVersion(version));
+                }
+                let leader_term = LeaderTerm(cur.get_u64()?);
+                let lease_term = LeaseTerm(cur.get_u64()?);
+                let job_id = JobId::from_le_bytes(cur.get_array::<10>()?);
+                let epoch = PlacementEpoch(cur.get_u64()?);
+                let mode = match cur.get_u8()? {
+                    0 => SnapshotMode::Fork,
+                    1 => SnapshotMode::Stop,
+                    2 => SnapshotMode::Pass,
+                    3 => SnapshotMode::Move,
+                    v => {
+                        return Err(WireError::InvalidDiscriminant {
+                            field: "snapshot_request.mode",
+                            value: v as u64,
+                        });
+                    }
+                };
+                Self::SnapshotRequest(SnapshotRequest {
+                    leader_term,
+                    lease_term,
+                    job_id,
+                    epoch,
+                    mode,
+                })
+            }
+            Self::MSG_SNAPSHOT_RESP => {
+                if version < 2 {
+                    return Err(WireError::UnsupportedVersion(version));
+                }
+                let job_id = JobId::from_le_bytes(cur.get_array::<10>()?);
+                let epoch = PlacementEpoch(cur.get_u64()?);
+                let status = match cur.get_u8()? {
+                    0 => SnapshotStatus::Committed,
+                    1 => SnapshotStatus::NotFound,
+                    2 => SnapshotStatus::AlreadyExited,
+                    3 => SnapshotStatus::StaleTerm,
+                    4 => SnapshotStatus::Failed,
+                    v => {
+                        return Err(WireError::InvalidDiscriminant {
+                            field: "snapshot_response.status",
+                            value: v as u64,
+                        });
+                    }
+                };
+                let manifest = BlobId::from_bytes(cur.get_array::<33>()?);
+                let dirty_bytes = cur.get_u64()?;
+                let message = cur.get_str("snapshot_response.message")?;
+                Self::SnapshotResponse(SnapshotResponse {
+                    job_id,
+                    epoch,
+                    status,
+                    manifest,
+                    dirty_bytes,
+                    message,
+                })
+            }
             v => {
                 return Err(WireError::InvalidDiscriminant {
                     field: "frame_header.msg_type",
