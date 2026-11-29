@@ -16,16 +16,21 @@
 //!    `LocalDirStore` and `MemoryStore`.
 //! 3. **STW pause latency breakdown** (`table_dump` + `write_protect/freeze`) vs
 //!    asynchronous background hash & commit time across 16 MiB and 64 MiB sandboxes.
+//! 4. **STW pause and manifest size with one live task** (one-page address space, so the
+//!    task record dominates), with default and with populated signal state.
 
 use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
-use std::time::Instant;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use rvisor_blob::{BlobStore, LocalDirStore, MemoryStore};
 use rvisor_kernel_abi::mm::{MAP_ANONYMOUS, MAP_FIXED, MAP_PRIVATE};
+use rvisor_kernel_abi::signal::{KernelSigAction, SIG_BLOCK, SIGUSR1, SIGUSR2, SigInfo, SigSet};
 use rvisor_kernel_arch::arm64::{ARM64_LAYOUT, Arm64};
 use rvisor_kernel_arch::{AddressSpaceLayout, Arch, ArchKind, Regs};
 use rvisor_kernel_core::kind::Task;
@@ -36,7 +41,7 @@ use rvisor_kernel_core::{
 use rvisor_kernel_frames::{ExtentPool, PAGE_SIZE};
 use rvisor_kernel_mm::{MmConfig, MmManager};
 use rvisor_kernel_table::{ColumnSpec, QuiescenceDomain, TableConfig, TableSet, define_plain};
-use rvisor_kernel_task::{ClockRebase, StopTheWorldCoordinator, TaskTables};
+use rvisor_kernel_task::{ClockRebase, StopTheWorldCoordinator, TaskHandleSet, TaskTables};
 use rvisor_protocol::{HostArch, JobId};
 use rvisor_warden_snapshot::{
     BlobProfile, CaptureInput, CaptureOptions, LogicalPageRange, RestoreInput, RestoreOptions,
@@ -897,6 +902,130 @@ fn run_pause_breakdown_bench(size_mib: usize, dirty_mib: usize) {
     );
 }
 
+// ===========================================================================
+// Bench 4: STW pause and manifest size with one live task
+// ===========================================================================
+
+const TASK_TRIALS: usize = 15;
+
+fn run_live_task_bench(label: &str, signal_state: bool) {
+    let mut stw_us_list = Vec::with_capacity(TASK_TRIALS);
+    let mut manifest_bytes = 0usize;
+    let va = 0x4000_0000u64;
+
+    for _ in 0..TASK_TRIALS {
+        let store: Arc<dyn BlobStore> = Arc::new(MemoryStore::new());
+        let q = QuiescenceDomain::new();
+        let ts = TableSet::new(Arc::clone(&q));
+        let tasks = Arc::new(TaskTables::new(Arc::clone(&q)).unwrap());
+        let stw = StopTheWorldCoordinator::new();
+        let mm = MmManager::new(
+            &ts,
+            Arc::new(ExtentPool::new()),
+            BenchPlatform::new(),
+            MmConfig::default(),
+        )
+        .unwrap();
+        let reg = q.register();
+
+        let as_h = mm.create_address_space(&reg).unwrap();
+        mm.mmap_anonymous(
+            &reg,
+            as_h,
+            va,
+            PAGE_SIZE_U64,
+            rw_prot(),
+            MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED,
+        )
+        .unwrap();
+        mm.copy_out(as_h, va, &[7u8; PAGE_SIZE]).unwrap();
+
+        let spawned = tasks
+            .spawn_init_process(
+                &reg,
+                TaskHandleSet {
+                    address_space: as_h,
+                    ..TaskHandleSet::default()
+                },
+            )
+            .unwrap();
+        let mut owner = spawned.owner;
+        if signal_state {
+            let tg = spawned.thread_group;
+            for signo in 1..=16 {
+                if signo == 9 {
+                    continue;
+                }
+                let act = KernelSigAction {
+                    handler: 0x40_1000 + signo as u64,
+                    flags: 0x0400_0000,
+                    restorer: 0x40_2000,
+                    mask: SigSet::of(SIGUSR1),
+                };
+                tasks.sigaction(tg, signo, Some(act), &reg).unwrap();
+            }
+            let blocked = SigSet(SigSet::of(SIGUSR1).0 | SigSet::of(SIGUSR2).0 | SigSet::of(40).0);
+            tasks
+                .sigprocmask(&mut owner, SIG_BLOCK, Some(blocked))
+                .unwrap();
+            tasks
+                .queue_task_signal(spawned.task, SIGUSR1, SigInfo::default(), &reg)
+                .unwrap();
+            let mut info = SigInfo::default();
+            info.code = -1;
+            tasks.queue_group_signal(tg, SIGUSR2, info, &reg).unwrap();
+            for _ in 0..8 {
+                tasks.queue_group_signal(tg, 40, info, &reg).unwrap();
+            }
+        }
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let t_tasks = Arc::clone(&tasks);
+        let t_q = Arc::clone(&q);
+        let t_stop = Arc::clone(&stop);
+        let runner = thread::spawn(move || {
+            let mut reg = t_q.register();
+            while !t_stop.load(Ordering::Acquire) {
+                let (o, _) = t_tasks.park_if_stop_requested(owner, &mut reg);
+                owner = o;
+                thread::sleep(Duration::from_micros(200));
+            }
+            let _ = t_tasks.exit_task(owner, 0, &reg);
+        });
+
+        let input = CaptureInput {
+            tasks: &tasks,
+            stw: &stw,
+            quiescence: &q,
+            clock_rebase: None,
+            mm: Some(&mm),
+            address_spaces: &[(1, as_h)],
+            file_contents: &[],
+            tables: &[],
+            secrets_provider: None,
+        };
+        let mut lineage = SnapshotLineage::new();
+        let committed = SnapshotEngine::capture_snapshot(
+            &input,
+            &store,
+            CaptureOptions::durable_full(JobId::new(1, 1), HostArch::Arm64),
+            &mut lineage,
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(committed.manifest.live_tasks.len(), 1);
+        stw_us_list.push((committed.stats.stw_pause_ns as f64) / 1_000.0);
+        manifest_bytes = committed.manifest.encode().unwrap().len();
+
+        stop.store(true, Ordering::Release);
+        runner.join().unwrap();
+        mm.destroy_address_space(&reg, as_h).unwrap();
+    }
+
+    let (med, min, max) = median_f64(&mut stw_us_list);
+    println!("{label:<34} | {med:>7.1} us [{min:.1}..{max:.1}] | {manifest_bytes:>9}");
+}
+
 fn main() {
     static HOST: OnceLock<BenchHost> = OnceLock::new();
     let h = HOST.get_or_init(BenchHost::new);
@@ -960,4 +1089,15 @@ fn main() {
     run_pause_breakdown_bench(16, 4);
     run_pause_breakdown_bench(64, 4);
     run_pause_breakdown_bench(64, 16);
+
+    println!(
+        "\n--- Section 4: STW Pause & Manifest Size With One Live Task (4 KiB space, {TASK_TRIALS} trials) ---"
+    );
+    println!(
+        "{:<34} | {:<26} | {:>9}",
+        "Task", "Total STW (med [spread])", "ManifestB"
+    );
+    println!("{:-<34}-+-{:-<26}-+-{:-<9}", "", "", "");
+    run_live_task_bench("default signal state", false);
+    run_live_task_bench("15 handlers, 3 blocked, 10 pending", true);
 }
