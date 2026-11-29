@@ -14,7 +14,7 @@ use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_abi::signal::{SIGKILL, SigInfo, SigSet};
 use rvisor_kernel_core::kind::{AddressSpace, FileContent, FsContext, Task, ThreadGroup};
 use rvisor_kernel_core::{Platform, VcpuId};
-use rvisor_kernel_fs::{FdTable, OpenFlags, Vfs};
+use rvisor_kernel_fs::{FdTable, OpenFlags, ProcProcessProvider, Vfs};
 use rvisor_kernel_net::vfs_seam::NetSubsystem;
 use rvisor_kernel_table::{Handle, PrivateOwner, RegisteredThread};
 use rvisor_kernel_task::{
@@ -25,8 +25,8 @@ use rvisor_kernel_task::{
 use crate::elf::{ElfImage, ElfLoadSpec, InterpResolver, load_elf64};
 use crate::runloop::{RunLoopServices, sync_fp_from_platform};
 use crate::{
-    GuestMm, NoopHooks, RunLoopError, RunLoopStats, SyscallCtx, SyscallOutcome, TaskExit,
-    run_task_loop_with_services,
+    GuestMm, GuestMmProcView, NoopHooks, RunLoopError, RunLoopStats, SyscallCtx, SyscallOutcome,
+    TaskExit, run_task_loop_with_services,
 };
 
 pub const CSIGNAL: u64 = 0x0000_00ff;
@@ -180,6 +180,9 @@ pub struct Kernel {
 impl Kernel {
     pub fn new(cfg: KernelConfig) -> Arc<Self> {
         let vcpus = VcpuRegistry::new(Arc::clone(&cfg.platform));
+        if let Some(vfs) = &cfg.vfs {
+            vfs.set_proc_memory(Arc::new(GuestMmProcView(Arc::clone(&cfg.mm))));
+        }
         Arc::new(Self {
             platform: cfg.platform,
             mm: cfg.mm,
@@ -432,6 +435,9 @@ impl Kernel {
         let is_init = thread_group == tasks.init_thread_group();
         let res = tasks.exit_task_with_status(owner, status, thread);
         if res.was_last_in_group {
+            if let Some(vfs) = &self.vfs {
+                vfs.unregister_proc_process(res.tgid);
+            }
             if parent.is_valid() {
                 self.vcpus.kick_thread_group(tasks, parent);
             }
@@ -514,6 +520,12 @@ pub fn run_guest_task(
         return Ok(killed);
     }
     kernel.vcpus.insert(handle, vcpu);
+    if let (Some(vfs), Some(ft)) = (&kernel.vfs, &files)
+        && let Some(meta) = kernel.tasks.task_meta(thread, handle)
+        && meta.tid == meta.tgid
+    {
+        vfs.register_proc_files(meta.tgid, ft);
+    }
 
     let space = match kernel.mm.platform_space(address_space) {
         Ok(s) => s,
@@ -809,6 +821,14 @@ fn clone_inner(ctx: &mut SyscallCtx<'_>, a: CloneArgs) -> Result<u32, Errno> {
         }
     };
     let tid = spawned.tid;
+    if flags & CLONE_THREAD == 0
+        && let Some(vfs) = &kernel.vfs
+        && let Some(parent) = tasks.task_meta(thread, parent_task)
+        && let Some(mut info) = vfs.proc_processes().process_info(parent.tgid)
+    {
+        info.fd_table = None;
+        vfs.proc_processes().upsert(spawned.tgid, info);
+    }
 
     if flags & CLONE_PARENT_SETTID != 0 {
         let _ = ctx.write_u32(a.parent_tid, tid);
@@ -940,6 +960,17 @@ impl ExecFile {
         }
     }
 
+    /// Absolute path of the opened file, as `/proc/<pid>/exe` shows it.
+    fn path(&self, vfs: &Vfs, thread: &RegisteredThread) -> Option<String> {
+        let (_, file) = *self.scratch.list_open_fds().first()?;
+        let meta = {
+            let pin = thread.pin();
+            vfs.file_table().meta_lockfree(&pin, file)?
+        };
+        vfs.mounts()
+            .resolve_dentry_path(thread, meta.mount, meta.dentry)
+    }
+
     fn image(&self) -> ElfImage<'_> {
         match self.content {
             Some(fc) => ElfImage::Content(fc),
@@ -1006,6 +1037,7 @@ fn execve_inner(
         _ => return Err(Errno::ENOENT),
     };
     let exe = ExecFile::open(vfs, ctx.thread, fs_ctx, &path)?;
+    let exe_path = exe.path(vfs, ctx.thread);
     let Some(elf_mm) = ctx.mm.elf_mm() else {
         exe.close(vfs, ctx.thread);
         return Err(Errno::ENOSYS);
@@ -1089,6 +1121,19 @@ fn execve_inner(
         vfs.close_on_exec(ctx.thread, ft);
     }
     tasks.set_comm_from_exec_path(me, &path);
+    tasks.exec_caps(me);
+    if let Some(meta) = tasks.task_meta(ctx.thread, me) {
+        let cmdline = argv
+            .iter()
+            .map(|a| String::from_utf8_lossy(a).into_owned())
+            .collect();
+        vfs.proc_processes().update(meta.tgid, |e| {
+            e.cmdline = cmdline;
+            if let Some(p) = exe_path {
+                e.exe = Some(p);
+            }
+        });
+    }
     tasks.restart_record_mut(ctx.owner).clear();
     loaded.install_into_task(tasks, ctx.owner);
     Ok(())

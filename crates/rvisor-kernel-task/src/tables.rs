@@ -29,6 +29,7 @@ use crate::caps::{CapSets, TaskCaps};
 use crate::clock::{ClockId, ClockOffsets, ClockRebase, Deadline, SnapshotClocks};
 use crate::cputime::{GroupCpuTime, TaskCpuTime};
 use crate::futex::FutexTable;
+use crate::itimer::GroupItimers;
 use crate::process::{ExitStatus, PROC_STATE_ALIVE, ProcessLifecycleState};
 use crate::regs::{TaskFpState, TaskGeneralRegs, combine_regs, split_regs};
 use crate::resources::{GroupResources, TaskIdentity};
@@ -284,6 +285,7 @@ pub struct TaskTables {
     pub(crate) tg_atomics: AtomicColumn<ThreadGroup, CachePadded<ThreadGroupAtomics>>,
     pub(crate) tg_resources: GuardedColumn<ThreadGroup, GroupResources>,
     pub(crate) tg_cpu: AtomicColumn<ThreadGroup, GroupCpuTime>,
+    pub(crate) tg_itimers: AtomicColumn<ThreadGroup, GroupItimers>,
 
     // Shareable SignalHandlers table (`CLONE_SIGHAND`, counted)
     signal_handlers: Table<SignalHandlers>,
@@ -349,6 +351,7 @@ impl TaskTables {
         let tg_resources =
             thread_groups.add_guarded_column::<GroupResources>(tg_signal_lock.domain())?;
         let tg_cpu = thread_groups.add_atomic_column::<GroupCpuTime>()?;
+        let tg_itimers = thread_groups.add_atomic_column::<GroupItimers>()?;
 
         // Task table
         let tasks = table_set.create_table::<Task>(config);
@@ -424,6 +427,7 @@ impl TaskTables {
             tg_atomics,
             tg_resources,
             tg_cpu,
+            tg_itimers,
             signal_handlers,
             sh_lock,
             sh_refcount,
@@ -988,6 +992,18 @@ impl TaskTables {
             c.dead_user.store(0, Ordering::Relaxed);
             c.children_total.store(0, Ordering::Relaxed);
             c.children_user.store(0, Ordering::Relaxed);
+        });
+        self.tg_itimers.init(&tg_draft, |t| {
+            for w in [
+                &t.real_expiry,
+                &t.real_interval,
+                &t.virt_expiry,
+                &t.virt_interval,
+                &t.prof_expiry,
+                &t.prof_interval,
+            ] {
+                w.store(0, Ordering::Relaxed);
+            }
         });
 
         self.init_task_draft(&mut task_draft, tg_preview, tid, tgid, handles, eff_blocked);

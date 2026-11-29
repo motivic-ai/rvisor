@@ -3,7 +3,8 @@
 //! [`FsContextTable`], [`FileOpsRegistry`], [`AttrFileStore`], and [`MemFileStore`].
 
 use core::sync::atomic::Ordering;
-use std::sync::{Arc, RwLock};
+use std::collections::HashMap;
+use std::sync::{Arc, RwLock, Weak};
 
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_core::kind::{FileContent, FileDescription, FsContext, Mount, Task};
@@ -35,7 +36,7 @@ use crate::memfs::{DirectoryFileOps, MemFileStore, SymlinkFileOps};
 use crate::mount::{MountTable, PathHandle, PinnedPath};
 use crate::ops::{FileKind, FileOpContext, FileOps, FileOpsRegistry, ReadinessListener};
 use crate::pipe::{PIPE_END_READ, PIPE_END_WRITE, PipeStore};
-use crate::procfs::{ProcFs, ProcFsConfig, ProcMemory, VfsMountsProvider};
+use crate::procfs::{ProcFs, ProcFsConfig, ProcMemory, ProcProcessRegistry, VfsMountsProvider};
 use crate::pty::{
     DevPtsFs, PtyIoctl, PtyIoctlResult, PtyMasterFileOps, PtyRegistry, PtySlaveFileOps,
 };
@@ -62,6 +63,8 @@ pub struct Vfs {
     ptys: Arc<PtyRegistry>,
     walk_stats: WalkStats,
     proc_memory: RwLock<Option<Arc<dyn ProcMemory>>>,
+    proc_processes: Arc<ProcProcessRegistry>,
+    proc_files: RwLock<HashMap<u32, Weak<FdTable>>>,
 }
 
 impl Vfs {
@@ -131,6 +134,8 @@ impl Vfs {
             ptys,
             walk_stats: WalkStats::default(),
             proc_memory: RwLock::new(None),
+            proc_processes: ProcProcessRegistry::new(),
+            proc_files: RwLock::new(HashMap::new()),
         }))
     }
 
@@ -481,6 +486,31 @@ impl Vfs {
         self.proc_memory.read().unwrap().clone()
     }
 
+    /// Per-process `/proc` metadata (`exe`, `cmdline`), updated by `execve` and `fork`;
+    /// the default provider of [`Self::mount_procfs`].
+    pub fn proc_processes(&self) -> &Arc<ProcProcessRegistry> {
+        &self.proc_processes
+    }
+
+    /// Publish process `tgid`'s file table for `/proc/<tgid>/{fd,fdinfo}` (held weakly).
+    pub fn register_proc_files(&self, tgid: u32, files: &Arc<FdTable>) {
+        self.proc_files
+            .write()
+            .unwrap()
+            .insert(tgid, Arc::downgrade(files));
+    }
+
+    /// Forget process `tgid`'s `/proc` state once its last thread has exited.
+    pub fn unregister_proc_process(&self, tgid: u32) {
+        self.proc_files.write().unwrap().remove(&tgid);
+        self.proc_processes.remove(tgid);
+    }
+
+    /// File table published for `tgid`, if it is still alive.
+    pub fn proc_files(&self, tgid: u32) -> Option<Arc<FdTable>> {
+        self.proc_files.read().unwrap().get(&tgid)?.upgrade()
+    }
+
     /// Construct and mount a [`ProcFs`] (`/proc`) wired to this `Vfs`'s `TaskTables`,
     /// `MountTable`, `TableMemoryTracker`, and `AttrFileStore`.
     pub fn mount_procfs(
@@ -498,6 +528,9 @@ impl Vfs {
         }
         if config.vfs.is_none() {
             config.vfs = Some(Arc::downgrade(self));
+        }
+        if config.process_registry.is_none() {
+            config.process_registry = Some(Arc::clone(&self.proc_processes));
         }
         let procfs = ProcFs::new(
             Arc::clone(&self.quiescence),

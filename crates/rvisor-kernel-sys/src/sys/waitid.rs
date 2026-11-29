@@ -12,6 +12,7 @@ use rvisor_kernel_task::{
 };
 
 use crate::process::wait_child;
+use crate::sys::getrusage::rusage_bytes;
 use crate::{SyscallArgs, SyscallCtx, SyscallOutcome};
 
 pub const SYSCALL_NAME: &str = "waitid";
@@ -22,7 +23,6 @@ const P_ALL: u64 = 0;
 const P_PID: u64 = 1;
 const P_PGID: u64 = 2;
 const SIGINFO_SIZE: usize = 128;
-const RUSAGE_SIZE: usize = 144;
 const WAITID_FLAGS: u32 = 0xe000_0000;
 
 pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
@@ -44,6 +44,7 @@ pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
         Err(outcome) => return outcome,
     };
     let mut info = [0u8; SIGINFO_SIZE];
+    let cpu = found.map(|c| c.cpu).unwrap_or_default();
     if let Some(child) = found {
         let ws = child.wstatus;
         let (code, status) = if wifcontinued(ws) {
@@ -64,7 +65,7 @@ pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
         return e.into();
     }
     if rusage_ptr != 0
-        && let Err(e) = ctx.copy_out(rusage_ptr, &[0u8; RUSAGE_SIZE])
+        && let Err(e) = ctx.copy_out(rusage_ptr, &rusage_bytes(cpu))
     {
         return e.into();
     }

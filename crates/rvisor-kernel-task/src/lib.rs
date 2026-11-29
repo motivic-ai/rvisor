@@ -48,6 +48,7 @@ pub mod caps;
 pub mod clock;
 pub mod cputime;
 pub mod futex;
+pub mod itimer;
 pub mod process;
 pub mod regs;
 pub mod resources;
@@ -72,6 +73,7 @@ pub use futex::{
     FutexWaiterKind, GuestFutexMemory, ROBUST_LIST_HEAD_SIZE, ROBUST_LIST_LIMIT,
     RobustListExitReport, RobustListState,
 };
+pub use itimer::{GroupItimers, ITIMER_PROF, ITIMER_REAL, ITIMER_VIRTUAL, ItimerValue};
 pub use process::{
     CLD_CONTINUED, CLD_DUMPED, CLD_EXITED, CLD_KILLED, CLD_STOPPED, ExitStatus, ExitTaskResult,
     ForkOptions, PROC_STATE_ALIVE, PROC_STATE_REAPED, PROC_STATE_ZOMBIE, ProcessLifecycleState,

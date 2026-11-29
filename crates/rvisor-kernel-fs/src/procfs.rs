@@ -714,6 +714,9 @@ pub struct ProcFsConfig {
     pub mounts_provider: Option<Arc<dyn ProcMountsProvider>>,
     /// Optional [`ProcProcessProvider`] supplying per-PID `cmdline`, `exe`, `maps`, `fd`, `limits`.
     pub process_provider: Option<Arc<dyn ProcProcessProvider>>,
+    /// Registry to use (and return from [`ProcFs::process_registry`]) when
+    /// `process_provider` is `None`; a fresh one if this is `None` too.
+    pub process_registry: Option<Arc<ProcProcessRegistry>>,
     /// Optional weak handle to [`Vfs`] for resolving mounted file paths in `/proc/<pid>/fd/<n>`.
     pub vfs: Option<Weak<Vfs>>,
     /// Optional callback overriding thread-local [`current_proc_tgid`] for `/proc/self`.
@@ -734,6 +737,7 @@ impl Default for ProcFsConfig {
             memory_tracker: None,
             mounts_provider: None,
             process_provider: None,
+            process_registry: None,
             vfs: None,
             current_tgid_fn: None,
         }
@@ -846,9 +850,16 @@ impl ProcContext {
         }
     }
 
+    /// File table of process `pid`: the provider's, else the one its leader runs with.
+    fn fd_table(&self, pid: u32) -> Option<Arc<FdTable>> {
+        self.proc_info(pid)
+            .fd_table
+            .or_else(|| self.vfs.as_ref()?.upgrade()?.proc_files(pid))
+    }
+
     /// Open file description behind `fd` of process `pid`.
     fn fd_file(&self, pid: u32, fd: u32) -> Option<Handle<FileDescription>> {
-        let fd_table = self.proc_info(pid).fd_table?;
+        let fd_table = self.fd_table(pid)?;
         fd_table
             .list_open_fds()
             .into_iter()
@@ -885,8 +896,7 @@ impl ProcContext {
             .and_then(Weak::upgrade)
             .ok_or(Errno::ENOENT)?;
         let cloexec = self
-            .proc_info(pid)
-            .fd_table
+            .fd_table(pid)
             .and_then(|t| t.get_fd_flags(fd).ok())
             .is_some_and(|f| f & crate::abi::FD_CLOEXEC != 0);
         let (pos, flags, mount) = {
@@ -911,7 +921,7 @@ impl ProcContext {
     fn list_open_fds(&self, thread: &RegisteredThread, pid: u32) -> Vec<(u32, String)> {
         let info = self.proc_info(pid);
         let mut map: BTreeMap<u32, String> = BTreeMap::new();
-        if let Some(fd_table) = &info.fd_table {
+        if let Some(fd_table) = self.fd_table(pid) {
             let vfs_opt = self.vfs.as_ref().and_then(Weak::upgrade);
             for (fd, file_h) in fd_table.list_open_fds() {
                 if fd > MAX_PROC_FD {
@@ -941,7 +951,7 @@ impl ProcContext {
         if let Some(custom) = info.custom_fds.get(&fd) {
             return Some(custom.clone());
         }
-        if let Some(fd_table) = &info.fd_table {
+        if let Some(fd_table) = self.fd_table(pid) {
             for (open_fd, file_h) in fd_table.list_open_fds() {
                 if open_fd == fd {
                     let vfs_opt = self.vfs.as_ref().and_then(Weak::upgrade);
@@ -1955,8 +1965,7 @@ impl FsBacking for ProcFsBacking {
                 }
                 let entries = self
                     .ctx
-                    .proc_info(pid)
-                    .fd_table
+                    .fd_table(pid)
                     .map(|t| t.list_open_fds())
                     .unwrap_or_default()
                     .into_iter()
@@ -2021,7 +2030,9 @@ impl ProcFs {
         ) = match config.process_provider {
             Some(custom) => (custom, None),
             None => {
-                let reg = ProcProcessRegistry::new();
+                let reg = config
+                    .process_registry
+                    .unwrap_or_else(ProcProcessRegistry::new);
                 (Arc::clone(&reg) as Arc<dyn ProcProcessProvider>, Some(reg))
             }
         };
