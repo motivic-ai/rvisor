@@ -3032,3 +3032,96 @@ fn f3_audit8_create_file_content_from_extents_rejects_past_eof() {
     pool.release_range(s2).unwrap();
     assert_eq!(pool.live_frames(), 1);
 }
+
+// Regression for ActiveState::insert (false, true) right-coalescing updating `right.file_page`.
+#[test]
+fn f3_descending_fault_coalesce_preserves_file_page_for_rmap_and_truncate() {
+    let host = mock_host();
+    let _guard = host.shared_guard();
+
+    let pool = Arc::new(ExtentPool::new());
+    let platform = MockPlatform::new_arm64_ptrace(host);
+    let mm = MmManager::new_standalone(Arc::clone(&pool), Arc::clone(&platform)).unwrap();
+    let thread = mm.quiescence().register();
+
+    let as1 = mm.create_address_space(&thread).unwrap();
+    let as2 = mm.create_address_space(&thread).unwrap();
+
+    // Contiguous 2-page extent (`file_page 0..2`) shared between as1 and as2.
+    let mut initial = vec![0xAAu8; 2 * PAGE_SIZE];
+    initial[PAGE_SIZE..].fill(0xBBu8);
+    let fc = mm
+        .create_file_content_from_bytes(&thread, &initial)
+        .unwrap();
+
+    let va1 = mm
+        .mmap_file(
+            &thread,
+            as1,
+            0,
+            2 * PAGE_U64,
+            Prot::READ.union(Prot::WRITE),
+            MAP_SHARED,
+            fc,
+            0,
+        )
+        .unwrap();
+    let va2 = mm
+        .mmap_file(
+            &thread,
+            as2,
+            0,
+            2 * PAGE_U64,
+            Prot::READ.union(Prot::WRITE),
+            MAP_SHARED,
+            fc,
+            0,
+        )
+        .unwrap();
+
+    // Fault page 1 FIRST, then page 0 SECOND (descending order -> triggers `(false, true)` right-coalesce!).
+    mm.handle_fault(as1, va1 + PAGE_U64, Access::READ).unwrap();
+    mm.handle_fault(as1, va1, Access::READ).unwrap();
+    mm.handle_fault(as2, va2 + PAGE_U64, Access::READ).unwrap();
+    mm.handle_fault(as2, va2, Access::READ).unwrap();
+
+    // 1. write_protect_file_content must write-protect BOTH coalesced pages!
+    mm.write_protect_file_content(fc).unwrap();
+    // Write through as1 page 0 (triggers copy-up + synchronous peer invalidation on as2!).
+    mm.handle_fault(as1, va1, Access::WRITE).unwrap();
+    mm.copy_out(as1, va1, &[0xCCu8; 16]).unwrap();
+
+    // as2 MUST have been invalidated and observe the updated bytes (Hazard A:F6!).
+    let mut seen = [0u8; 16];
+    mm.copy_in(as2, va2, &mut seen).unwrap();
+    assert_eq!(seen, [0xCCu8; 16]);
+
+    // 2. Truncate to 1 page -> page 1 MUST be unmapped and fault with SIGBUS!
+    mm.truncate_file(fc, PAGE_U64).unwrap();
+    assert_eq!(
+        mm.backing_slice_for_page(as1, va1 + PAGE_U64).unwrap(),
+        None
+    );
+    assert_eq!(
+        mm.backing_slice_for_page(as2, va2 + PAGE_U64).unwrap(),
+        None
+    );
+    assert_eq!(
+        mm.handle_fault(as2, va2 + PAGE_U64, Access::READ),
+        Err(FaultError::bus_error(va2 + PAGE_U64))
+    );
+
+    // 3. Truncate to 0 -> page 0 MUST also be unmapped and fault with SIGBUS!
+    mm.truncate_file(fc, 0).unwrap();
+    assert_eq!(mm.backing_slice_for_page(as1, va1).unwrap(), None);
+    assert_eq!(mm.backing_slice_for_page(as2, va2).unwrap(), None);
+    assert_eq!(
+        mm.handle_fault(as1, va1, Access::READ),
+        Err(FaultError::bus_error(va1))
+    );
+
+    mm.destroy_address_space(&thread, as1).unwrap();
+    mm.destroy_address_space(&thread, as2).unwrap();
+    mm.destroy_file_content(&thread, fc).unwrap();
+    assert_eq!(pool.live_frames(), 1);
+}

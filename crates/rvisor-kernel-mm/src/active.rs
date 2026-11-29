@@ -279,6 +279,7 @@ impl ActiveState {
                 let right = &mut self.runs[pos];
                 right.start_va = run.start_va;
                 right.slice.start_page = run.slice.start_page;
+                right.file_page = run.file_page;
                 right.page_count += run.page_count;
                 right.slice.page_count = right.page_count;
             }
