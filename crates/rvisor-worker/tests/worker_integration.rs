@@ -2373,3 +2373,172 @@ fn delayed_stale_exit_ack_does_not_clear_newer_incarnation_outbox() {
     drop(conn);
     worker.kill_and_reap();
 }
+
+#[test]
+fn expired_deadline_spawn_is_refused_after_cancel_and_after_completion() {
+    let tmp = TempDir::new("rvisor-n4-expired-deadline");
+    let blob_dir = tmp.0.join("blobs");
+    let journal_dir = tmp.0.join("journal");
+    fs::create_dir_all(&blob_dir).unwrap();
+    fs::create_dir_all(&journal_dir).unwrap();
+    let fake_warden = write_fake_warden_launcher(&tmp.0, "standard");
+
+    let cp = TcpListener::bind("127.0.0.1:0").unwrap();
+    let cp_addr = cp.local_addr().unwrap();
+    let mut worker = spawn_worker(cp_addr, &blob_dir, &journal_dir, &fake_warden, None);
+    let (mut conn, _) = accept_and_join(&cp, 77, 1);
+
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+
+    // Case 1: CancelRequest with an already-expired deadline returns Cancelled without
+    // storing a tombstone; a delayed SpawnBatch with that expired deadline MUST be
+    // refused (Tombstoned) and never launch a warden.
+    let cancel_req_id = [0xD1; 16];
+    let expired_deadline = now_ms.saturating_sub(1_000);
+    write_worker_msg(
+        &mut conn,
+        &WorkerMessage::CancelRequest(CancelRequest {
+            leader_term: LeaderTerm(1),
+            lease_term: LeaseTerm(1),
+            request_id: cancel_req_id,
+            attempt: Attempt(1),
+            deadline_unix_ms: expired_deadline,
+        }),
+        960,
+    );
+    let (_, cancel_resp) = read_worker_frame(&mut conn);
+    assert!(matches!(
+        cancel_resp,
+        WorkerMessage::CancelResponse(r) if r.status == CancelStatus::Cancelled
+    ));
+
+    let mut delayed_cancelled_item = make_spawn_item(cancel_req_id, 1, 1, 200, 64);
+    delayed_cancelled_item.deadline_unix_ms = expired_deadline;
+    write_worker_msg(
+        &mut conn,
+        &WorkerMessage::SpawnBatch(SpawnBatch {
+            leader_term: LeaderTerm(1),
+            lease_term: LeaseTerm(1),
+            items: vec![delayed_cancelled_item],
+        }),
+        961,
+    );
+    let (_, admit_cancelled) = read_worker_frame(&mut conn);
+    assert!(
+        matches!(
+            admit_cancelled,
+            WorkerMessage::SpawnAdmitReply(r)
+                if r.request_id == cancel_req_id
+                    && r.decision == AdmitDecision::Refused(RefusalReason::Tombstoned)
+        ),
+        "expected Refused(Tombstoned) for delayed spawn after expired cancel, got: {admit_cancelled:?}"
+    );
+    assert_eq!(launch_count(&blob_dir, 1), 0);
+
+    // Case 2: A request completes before a short deadline, then its completed_requests
+    // entry expires and is pruned; a delayed SpawnBatch with that same expired deadline
+    // MUST be refused (Tombstoned) rather than re-launching the warden.
+    let short_req_id = [0xD2; 16];
+    let short_deadline = now_ms + 800;
+    let mut short_item = make_spawn_item(short_req_id, 2, 1, 200, 64);
+    short_item.deadline_unix_ms = short_deadline;
+    write_worker_msg(
+        &mut conn,
+        &WorkerMessage::SpawnBatch(SpawnBatch {
+            leader_term: LeaderTerm(1),
+            lease_term: LeaseTerm(1),
+            items: vec![short_item],
+        }),
+        962,
+    );
+    let (_, admit_short) = read_worker_frame(&mut conn);
+    assert!(matches!(
+        admit_short,
+        WorkerMessage::SpawnAdmitReply(r) if r.decision == AdmitDecision::Admitted
+    ));
+    let (_, ready_short) = read_worker_frame(&mut conn);
+    assert!(matches!(
+        ready_short,
+        WorkerMessage::SpawnReadyEvent(ev) if matches!(ev.outcome, ReadyOutcome::Ready { .. })
+    ));
+    assert_eq!(launch_count(&blob_dir, 2), 1);
+
+    // Terminate and ack exit before the deadline passes.
+    write_worker_msg(
+        &mut conn,
+        &WorkerMessage::TerminateRequest(TerminateRequest {
+            leader_term: LeaderTerm(1),
+            lease_term: LeaseTerm(1),
+            job_id: JobId::new(1, 2),
+            epoch: PlacementEpoch(1),
+            grace_ms: 1_000,
+        }),
+        963,
+    );
+    let (_, term_resp) = read_worker_frame(&mut conn);
+    assert!(matches!(
+        term_resp,
+        WorkerMessage::TerminateResponse(r) if r.status == TerminateStatus::Delivered
+    ));
+    let (_, exit_rep) = read_worker_frame(&mut conn);
+    assert!(matches!(exit_rep, WorkerMessage::ExitReport(_)));
+    write_worker_msg(
+        &mut conn,
+        &WorkerMessage::ExitAck {
+            job_id: JobId::new(1, 2),
+            attempt: Attempt(1),
+            epoch: PlacementEpoch(1),
+        },
+        964,
+    );
+
+    // Wait until wall clock is strictly past short_deadline so prune_expired_entries
+    // evicts the completed_requests entry.
+    loop {
+        let cur_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        if cur_ms > short_deadline {
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+
+    write_worker_msg(
+        &mut conn,
+        &WorkerMessage::SpawnBatch(SpawnBatch {
+            leader_term: LeaderTerm(1),
+            lease_term: LeaseTerm(1),
+            items: vec![short_item],
+        }),
+        965,
+    );
+    loop {
+        let (_, msg) = read_worker_frame(&mut conn);
+        match msg {
+            WorkerMessage::ExitReport(_) => continue,
+            WorkerMessage::SpawnAdmitReply(r) => {
+                assert_eq!(r.request_id, short_req_id);
+                assert_eq!(
+                    r.decision,
+                    AdmitDecision::Refused(RefusalReason::Tombstoned),
+                    "delayed spawn past completed-request deadline must be refused"
+                );
+                break;
+            }
+            other => panic!("unexpected frame waiting for expired SpawnAdmitReply: {other:?}"),
+        }
+    }
+    assert_eq!(
+        launch_count(&blob_dir, 2),
+        1,
+        "expired delayed spawn must never re-launch an already-exited job"
+    );
+
+    drop(conn);
+    worker.kill_and_reap();
+}

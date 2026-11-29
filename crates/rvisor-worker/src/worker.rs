@@ -440,8 +440,16 @@ impl WorkerShared {
         self.next_corr_id.fetch_add(1, Ordering::Relaxed)
     }
 
-    fn sandbox_paths(&self, job_id: JobId, epoch: PlacementEpoch) -> (PathBuf, PathBuf) {
-        let tag = format!("{:x}-{:x}-{:x}", job_id.shard, job_id.sequence, epoch.0);
+    fn sandbox_paths(
+        &self,
+        job_id: JobId,
+        attempt: Attempt,
+        epoch: PlacementEpoch,
+    ) -> (PathBuf, PathBuf) {
+        let tag = format!(
+            "{:x}-{:x}-{:x}-{:x}",
+            job_id.shard, job_id.sequence, attempt.0, epoch.0
+        );
         let dir = self.journal.dir();
         (
             dir.join(format!("s-{tag}.sock")),
@@ -1082,6 +1090,7 @@ fn process_single_spawn_item(
                     writer,
                     correlation_id,
                     leader_term,
+                    now_ms,
                     item,
                 )?
             }
@@ -1132,12 +1141,20 @@ fn admit_fresh_item(
     writer: &Arc<FrameWriter>,
     correlation_id: u64,
     leader_term: LeaderTerm,
+    now_ms: u64,
     item: SpawnItem,
 ) -> io::Result<ItemAdmission> {
     let prev_leader_term = state.highest_leader_term;
     let leader_term_advanced = leader_term > prev_leader_term;
 
-    let refusal = if state.draining {
+    // Enforce the exact same `<= now_ms` cutoff used by `prune_expired_entries`
+    // and `handle_cancel_request`: once a request's deadline has passed, its
+    // tombstone or completed-request record may have been evicted, so a delayed
+    // fresh SpawnBatch MUST be refused rather than bypassing cancellation or
+    // re-executing a finished attempt.
+    let refusal = if item.deadline_unix_ms <= now_ms {
+        Some(RefusalReason::Tombstoned)
+    } else if state.draining {
         Some(RefusalReason::Draining)
     } else if !matches!(item.source, SpawnSource::ColdBoot { .. }) {
         Some(RefusalReason::UnsupportedBuild)
@@ -1164,7 +1181,8 @@ fn admit_fresh_item(
         unreachable!("checked above");
     };
 
-    let (socket_path, exit_journal_path) = shared.sandbox_paths(item.job_id, item.epoch);
+    let (socket_path, exit_journal_path) =
+        shared.sandbox_paths(item.job_id, item.attempt, item.epoch);
     let lease_deadline_ms = state.remaining_fenced_lease_ms(Instant::now());
     let control = Arc::new(SandboxControl::new());
     let key = (item.request_id, item.attempt);
