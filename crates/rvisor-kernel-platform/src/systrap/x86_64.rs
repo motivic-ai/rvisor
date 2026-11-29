@@ -3332,7 +3332,7 @@ impl StubProcess {
         }
 
         // Create slot 0 eagerly so a single-vCPU space pays no thread creation in `run`.
-        match stub.create_thread(0) {
+        match stub.create_thread(0, false) {
             Ok(thread) => stub.publish_thread(thread),
             Err(e) => {
                 stub.terminate_and_reap();
@@ -3356,7 +3356,17 @@ impl StubProcess {
     /// Clone the vCPU thread for `slot` and wait until it parks in its command loop.
     ///
     /// Callers guarantee exclusivity (`ThreadPool::creating` or `spawn`).
-    fn create_thread(&self, slot: u32) -> Result<StubThread, PlatformError> {
+    ///
+    /// Once guest code may have run in the stub (`guest_may_have_run`), nothing in its RW
+    /// memory proves anything, so the thread id and the thread's vCPU filter are read from
+    /// `/proc`. Before that, only sealed stub code has written that memory: Thread 0's
+    /// `clone` result in `mm_ret` is the thread id, and `STATE_STUB_READY` is published
+    /// only after the thread installed its vCPU filter.
+    fn create_thread(
+        &self,
+        slot: u32,
+        guest_may_have_run: bool,
+    ) -> Result<StubThread, PlatformError> {
         let shm = self.vcpu_shm(slot);
         let thread = StubThread {
             slot,
@@ -3371,9 +3381,13 @@ impl StubProcess {
         // SAFETY: Slot `slot` has no thread yet; raw volatile write into our mapping.
         unsafe { core::ptr::write_volatile(&raw mut (*shm).stub_err, 0) };
 
-        let before = list_tids(self.pid)?;
+        let before = if guest_may_have_run {
+            list_tids(self.pid)?
+        } else {
+            Vec::new()
+        };
         let slot_base = self.stub_base + ALTSTACK_OFFSET + u64::from(slot) * ALTSTACK_STRIDE;
-        {
+        let cloned_tid = {
             let mut mm = self
                 .mm_lock
                 .lock()
@@ -3405,11 +3419,21 @@ impl StubProcess {
                 [slot_base + ALTSTACK_STRIDE, 0, 0, 0, 0, 0],
                 None,
             )?;
-        }
-        let mut fresh = list_tids(self.pid)?
-            .into_iter()
-            .filter(|t| !before.contains(t));
-        let (Some(tid), None) = (fresh.next(), fresh.next()) else {
+            // SAFETY: Raw volatile read from our mapping, still under `mm_lock`.
+            unsafe { core::ptr::read_volatile(&raw const (*self.proc_shm_ptr).mm_ret) }
+        };
+        let tid = if guest_may_have_run {
+            let mut fresh = list_tids(self.pid)?
+                .into_iter()
+                .filter(|t| !before.contains(t));
+            match (fresh.next(), fresh.next()) {
+                (Some(tid), None) => Some(tid),
+                _ => None,
+            }
+        } else {
+            i32::try_from(cloned_tid).ok().filter(|&t| t > 0)
+        };
+        let Some(tid) = tid else {
             self.terminate_and_reap();
             return Err(PlatformError::Backend(Errno::EIO.raw()));
         };
@@ -3420,7 +3444,7 @@ impl StubProcess {
         // The slot page is guest-writable, so `STATE_STUB_READY` alone proves nothing: wait
         // until the kernel reports the thread's second filter, which it installs only after
         // `sigaltstack` consumed `clone_ss`.
-        if let Err(e) = self.wait_for_vcpu_filter(tid) {
+        if guest_may_have_run && let Err(e) = self.wait_for_vcpu_filter(tid) {
             self.terminate_and_reap();
             return Err(e);
         }
@@ -3530,7 +3554,7 @@ impl StubProcess {
                 PoolStep::Create(slot) => {
                     self.waiters.fetch_sub(1, Ordering::SeqCst);
                     drop(pool);
-                    let created = self.create_thread(slot);
+                    let created = self.create_thread(slot, true);
                     let lease = created.map(|t| {
                         t.busy.store(true, Ordering::SeqCst);
                         self.publish_thread(t);
@@ -4136,6 +4160,19 @@ impl StubProcess {
         self.wait_for_stub_ready(t)
     }
 
+    /// Unmap everything below the stub window (every guest mapping) on Thread 0, then send
+    /// `SIGKILL` without waiting for the stub to die. `munmap` returns only after every CPU
+    /// running the stub's mm has flushed its TLB, so no stub thread, parked or not, can
+    /// touch a guest frame afterwards. Returns false if either step failed.
+    fn revoke_guest_memory_and_kill(&self) -> bool {
+        let revoked = {
+            let mut mm = self.lock_mm();
+            self.mm_rpc_locked(&mut mm, CMD_MUNMAP, [0, self.stub_base, 0, 0, 0, 0], None)
+                .is_ok()
+        };
+        revoked && self.send_signal(SIGKILL).is_ok()
+    }
+
     /// Kill (`SIGKILL`) and synchronously reap (`wait4`) the stub child under `reap_lock`,
     /// then mark every vCPU slot dead so concurrent waiters return promptly. Idempotent (B5).
     fn terminate_and_reap(&self) {
@@ -4172,6 +4209,152 @@ impl StubProcess {
 impl Drop for StubProcess {
     fn drop(&mut self) {
         self.terminate_and_reap();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Stub keeper: a background thread per platform, started on demand, that takes stub
+// creation and reaping off the path of a guest `fork` and `exit`
+// ---------------------------------------------------------------------------
+
+/// How long the keeper holds an unused spare stub before it reaps it and exits.
+const KEEPER_IDLE: std::time::Duration = std::time::Duration::from_secs(2);
+
+#[derive(Default)]
+struct KeeperState {
+    /// Destroyed stubs: guest memory already unmapped and `SIGKILL` sent, not yet reaped.
+    dead: Vec<StubProcess>,
+    /// A booted stub in which no guest code has ever run.
+    spare: Option<StubProcess>,
+    /// A spare is on order and not yet delivered.
+    filling: bool,
+    running: bool,
+    shutdown: bool,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+struct StubKeeper {
+    config: SeccompTrapConfig,
+    state: Mutex<KeeperState>,
+    cv: Condvar,
+}
+
+impl StubKeeper {
+    fn lock(&self) -> std::sync::MutexGuard<'_, KeeperState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Make sure a keeper thread will look at `st`. Returns false if none could be started.
+    fn wake(self: &Arc<Self>, st: &mut KeeperState) -> bool {
+        if !st.running {
+            if st.shutdown {
+                return false;
+            }
+            // A previous keeper cleared `running` on its way out; it no longer takes the lock.
+            if let Some(old) = st.thread.take() {
+                let _ = old.join();
+            }
+            let keeper = Arc::clone(self);
+            match std::thread::Builder::new()
+                .name("systrap-keeper".into())
+                .spawn(move || keeper.run())
+            {
+                Ok(handle) => st.thread = Some(handle),
+                Err(_) => return false,
+            }
+            st.running = true;
+        }
+        self.cv.notify_all();
+        true
+    }
+
+    /// Take the spare stub, waiting for one that is on order, and order the next.
+    fn take_spare(self: &Arc<Self>) -> Option<StubProcess> {
+        let mut st = self.lock();
+        loop {
+            if let Some(stub) = st.spare.take() {
+                st.filling = self.wake(&mut st);
+                return Some(stub);
+            }
+            if !st.filling {
+                return None;
+            }
+            st = self
+                .cv
+                .wait(st)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+
+    fn order_spare(self: &Arc<Self>) {
+        let mut st = self.lock();
+        if st.spare.is_none() && !st.filling {
+            st.filling = self.wake(&mut st);
+        }
+    }
+
+    /// Reap `stub` in the background (synchronously if no keeper thread can run).
+    fn bury(self: &Arc<Self>, stub: StubProcess) {
+        let mut st = self.lock();
+        st.dead.push(stub);
+        let unburied = if self.wake(&mut st) {
+            None
+        } else {
+            st.dead.pop()
+        };
+        drop(st);
+        drop(unburied);
+    }
+
+    fn run(&self) {
+        let mut st = self.lock();
+        while !st.shutdown {
+            if st.filling {
+                drop(st);
+                let made = StubProcess::spawn(self.config);
+                st = self.lock();
+                st.filling = false;
+                st.spare = made.ok();
+                self.cv.notify_all();
+            } else if let Some(stub) = st.dead.pop() {
+                drop(st);
+                drop(stub);
+                st = self.lock();
+            } else {
+                let (guard, timeout) = self
+                    .cv
+                    .wait_timeout(st, KEEPER_IDLE)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                st = guard;
+                if timeout.timed_out() && !st.filling && st.dead.is_empty() {
+                    break;
+                }
+            }
+        }
+        let spare = st.spare.take();
+        st.running = false;
+        drop(st);
+        drop(spare);
+    }
+
+    /// Stop the keeper thread and reap every stub it still holds.
+    fn shutdown(&self) {
+        let thread = {
+            let mut st = self.lock();
+            st.shutdown = true;
+            self.cv.notify_all();
+            st.thread.take()
+        };
+        if let Some(thread) = thread {
+            let _ = thread.join();
+        }
+        let (dead, spare) = {
+            let mut st = self.lock();
+            (std::mem::take(&mut st.dead), st.spare.take())
+        };
+        drop((dead, spare));
     }
 }
 
@@ -4274,6 +4457,7 @@ pub struct SeccompTrapPlatform {
     next_vcpu_id: AtomicU32,
     spaces: RwLock<HashMap<SpaceId, Arc<StubProcess>>>,
     vcpus: RwLock<HashMap<VcpuId, Arc<VcpuState>>>,
+    keeper: Arc<StubKeeper>,
 }
 
 impl SeccompTrapPlatform {
@@ -4320,6 +4504,11 @@ impl SeccompTrapPlatform {
             next_vcpu_id: AtomicU32::new(1),
             spaces: RwLock::new(HashMap::new()),
             vcpus: RwLock::new(HashMap::new()),
+            keeper: Arc::new(StubKeeper {
+                config,
+                state: Mutex::default(),
+                cv: Condvar::new(),
+            }),
         })
     }
 
@@ -4425,6 +4614,7 @@ impl Drop for SeccompTrapPlatform {
         for stub in remaining {
             stub.terminate_and_reap();
         }
+        self.keeper.shutdown();
     }
 }
 
@@ -4446,8 +4636,19 @@ impl Platform for SeccompTrapPlatform {
     }
 
     fn new_address_space(&self) -> Result<SpaceId, PlatformError> {
-        let stub = Arc::new(StubProcess::spawn(self.config)?);
         let id = SpaceId(self.next_space_id.fetch_add(1, Ordering::Relaxed));
+        let stub = match self.keeper.take_spare() {
+            Some(stub) => stub,
+            None => {
+                let stub = StubProcess::spawn(self.config)?;
+                // A platform asked for a second address space forks: keep a spare from now on.
+                if id.0 > 1 {
+                    self.keeper.order_spare();
+                }
+                stub
+            }
+        };
+        let stub = Arc::new(stub);
         let mut spaces = self
             .spaces
             .write()
@@ -4484,7 +4685,14 @@ impl Platform for SeccompTrapPlatform {
             self.store_pulled_fp(owner, space, slot, fp);
         }
 
-        stub.terminate_and_reap();
+        // The caller may reuse the guest's frames as soon as this returns, so the stub must
+        // have lost them by then. Its death is then waited for in the background, unless a
+        // concurrent `run` still holds the stub and needs to see it dead.
+        match Arc::try_unwrap(stub) {
+            Ok(stub) if stub.revoke_guest_memory_and_kill() => self.keeper.bury(stub),
+            Ok(stub) => drop(stub),
+            Err(stub) => stub.terminate_and_reap(),
+        }
         Ok(())
     }
 
