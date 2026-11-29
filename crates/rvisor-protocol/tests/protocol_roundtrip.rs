@@ -905,3 +905,99 @@ fn snapshot_parts_validation_enforced_on_encode_and_decode() {
         );
     }
 }
+
+#[test]
+fn console_messages_and_frames_roundtrip() {
+    use rvisor_protocol::console::{
+        CONSOLE_EXIT, CONSOLE_FRAME_HEADER_LEN, CONSOLE_MAX_PAYLOAD, CONSOLE_OUTPUT,
+        console_exit_payload, console_frame_header, parse_console_exit, parse_console_frame_header,
+        put_console_frame,
+    };
+    use rvisor_protocol::{
+        ConsoleAttachRequest, ConsoleAttachResponse, ConsoleReadRequest, ConsoleReadResponse,
+        ConsoleStatus,
+    };
+
+    let job_id = JobId::new(3, 77);
+    let messages = [
+        WorkerMessage::ConsoleAttachRequest(ConsoleAttachRequest {
+            leader_term: LeaderTerm(4),
+            lease_term: LeaseTerm(9),
+            job_id,
+            epoch: PlacementEpoch(2),
+            offset: u64::MAX - 1,
+        }),
+        WorkerMessage::ConsoleAttachResponse(ConsoleAttachResponse {
+            job_id,
+            status: ConsoleStatus::NoConsole,
+        }),
+        WorkerMessage::ConsoleReadRequest(ConsoleReadRequest {
+            leader_term: LeaderTerm(4),
+            lease_term: LeaseTerm(9),
+            job_id,
+            epoch: PlacementEpoch(2),
+            offset: 5,
+            max_len: 1 << 20,
+        }),
+        WorkerMessage::ConsoleReadResponse(ConsoleReadResponse {
+            job_id,
+            status: ConsoleStatus::Ok,
+            offset: 5,
+            data: vec![0, 1, 2, 255],
+        }),
+        WorkerMessage::ConsoleReadResponse(ConsoleReadResponse {
+            job_id,
+            status: ConsoleStatus::NotFound,
+            offset: 0,
+            data: Vec::new(),
+        }),
+    ];
+    for (i, msg) in messages.iter().enumerate() {
+        let frame = msg.encode_frame(i as u64).unwrap();
+        let (hdr, decoded) = WorkerMessage::decode_frame(&frame).unwrap();
+        assert_eq!(hdr.correlation_id, i as u64);
+        assert_eq!(&decoded, msg);
+    }
+    let tags: Vec<u16> = messages[..4]
+        .iter()
+        .map(|m| {
+            FrameHeader::decode(&m.encode_frame(0).unwrap())
+                .unwrap()
+                .msg_type
+        })
+        .collect();
+    assert_eq!(tags, [19, 20, 21, 22]);
+
+    let mut bad = messages[1].encode_frame(0).unwrap();
+    *bad.last_mut().unwrap() = 9;
+    assert_eq!(
+        WorkerMessage::decode_frame(&bad),
+        Err(WireError::InvalidDiscriminant {
+            field: "console.status",
+            value: 9
+        })
+    );
+
+    let mut out = Vec::new();
+    put_console_frame(&mut out, CONSOLE_OUTPUT, b"hi");
+    assert_eq!(out, [17, 2, 0, 0, 0, b'h', b'i']);
+    let header: [u8; CONSOLE_FRAME_HEADER_LEN] = out[..5].try_into().unwrap();
+    assert_eq!(parse_console_frame_header(&header), Ok((CONSOLE_OUTPUT, 2)));
+    assert_eq!(
+        parse_console_frame_header(&console_frame_header(200, CONSOLE_MAX_PAYLOAD)),
+        Ok((200, CONSOLE_MAX_PAYLOAD))
+    );
+    let mut over = console_frame_header(CONSOLE_OUTPUT, 0);
+    over[1..].copy_from_slice(&(CONSOLE_MAX_PAYLOAD as u32 + 1).to_le_bytes());
+    assert!(matches!(
+        parse_console_frame_header(&over),
+        Err(WireError::FrameTooLarge { .. })
+    ));
+
+    let exit = console_exit_payload(ExitReason::Killed, -9);
+    assert_eq!(exit, [3, 0xF7, 0xFF, 0xFF, 0xFF]);
+    assert_eq!(parse_console_exit(&exit), Ok((ExitReason::Killed, -9)));
+    assert!(parse_console_exit(&exit[..4]).is_err());
+    assert!(parse_console_exit(&[5, 0, 0, 0, 0]).is_err());
+    assert_eq!(CONSOLE_EXIT, 18);
+}

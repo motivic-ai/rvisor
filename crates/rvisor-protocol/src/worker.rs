@@ -479,6 +479,71 @@ pub struct SnapshotResponse {
     pub message: String,
 }
 
+/// Outcome of [`ConsoleAttachRequest`] and [`ConsoleReadRequest`].
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+#[repr(u8)]
+pub enum ConsoleStatus {
+    Ok = 0,
+    /// The worker does not host that job under that epoch, or a term did not match.
+    /// One answer for all of them, so the reply tells an unauthenticated peer nothing.
+    NotFound = 1,
+    /// The job is known but its console is not held: the worker restarted since it
+    /// was spawned, runs with inherited warden stdout, or has dropped the output.
+    NoConsole = 2,
+    /// Too many attached streams.
+    Busy = 3,
+}
+
+/// Ask a worker for a job's console stream, on the worker's inbound listener.
+///
+/// Fenced like [`TerminateRequest`], except that it never advances a term. After a
+/// [`ConsoleAttachResponse`] with [`ConsoleStatus::Ok`] the connection carries
+/// [`crate::console`] frames in both directions and no further worker messages.
+///
+/// Rollout: these four console messages are new tags after wire version 2 and belong
+/// to the next version. A worker that predates them fails to decode the tag and closes
+/// that inbound connection (its control-plane session is a different connection and is
+/// untouched), so the sender must treat end of stream before any reply as "worker too
+/// old" (`501` at the API). Workers therefore upgrade before any API sends these.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct ConsoleAttachRequest {
+    pub leader_term: LeaderTerm,
+    pub lease_term: LeaseTerm,
+    pub job_id: JobId,
+    pub epoch: PlacementEpoch,
+    /// First output byte wanted; the stream starts later if the worker dropped it.
+    pub offset: u64,
+}
+
+/// Worker response to [`ConsoleAttachRequest`].
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct ConsoleAttachResponse {
+    pub job_id: JobId,
+    pub status: ConsoleStatus,
+}
+
+/// Ask a worker for the output it holds for a job, running or exited.
+/// Fenced and rolled out like [`ConsoleAttachRequest`].
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct ConsoleReadRequest {
+    pub leader_term: LeaderTerm,
+    pub lease_term: LeaseTerm,
+    pub job_id: JobId,
+    pub epoch: PlacementEpoch,
+    pub offset: u64,
+    pub max_len: u32,
+}
+
+/// Worker response to [`ConsoleReadRequest`]: `data` starts at `offset`, which is
+/// later than asked if the worker dropped the bytes before it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ConsoleReadResponse {
+    pub job_id: JobId,
+    pub status: ConsoleStatus,
+    pub offset: u64,
+    pub data: Vec<u8>,
+}
+
 /// All worker API messages framed with [`FrameHeader`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum WorkerMessage {
@@ -509,6 +574,11 @@ pub enum WorkerMessage {
     SnapshotRequest(SnapshotRequest),
     /// Added in wire protocol v2.
     SnapshotResponse(SnapshotResponse),
+    /// Added after wire protocol v2 (see [`ConsoleAttachRequest`] for the rollout rule).
+    ConsoleAttachRequest(ConsoleAttachRequest),
+    ConsoleAttachResponse(ConsoleAttachResponse),
+    ConsoleReadRequest(ConsoleReadRequest),
+    ConsoleReadResponse(ConsoleReadResponse),
 }
 
 impl WorkerMessage {
@@ -530,6 +600,10 @@ impl WorkerMessage {
     const MSG_LEASE_RENEW_RESP: u16 = 16;
     const MSG_SNAPSHOT_REQ: u16 = 17;
     const MSG_SNAPSHOT_RESP: u16 = 18;
+    const MSG_CONSOLE_ATTACH_REQ: u16 = 19;
+    const MSG_CONSOLE_ATTACH_RESP: u16 = 20;
+    const MSG_CONSOLE_READ_REQ: u16 = 21;
+    const MSG_CONSOLE_READ_RESP: u16 = 22;
 
     /// Encode this message with a versioned [`FrameHeader`] at [`PROTOCOL_VERSION`].
     pub fn encode_frame(&self, correlation_id: u64) -> Result<Vec<u8>, WireError> {
@@ -769,6 +843,35 @@ impl WorkerMessage {
                 put_u64(&mut payload, m.dirty_bytes);
                 put_str(&mut payload, &m.message)?;
                 Self::MSG_SNAPSHOT_RESP
+            }
+            Self::ConsoleAttachRequest(m) => {
+                put_u64(&mut payload, m.leader_term.0);
+                put_u64(&mut payload, m.lease_term.0);
+                payload.extend_from_slice(&m.job_id.to_le_bytes());
+                put_u64(&mut payload, m.epoch.0);
+                put_u64(&mut payload, m.offset);
+                Self::MSG_CONSOLE_ATTACH_REQ
+            }
+            Self::ConsoleAttachResponse(m) => {
+                payload.extend_from_slice(&m.job_id.to_le_bytes());
+                payload.push(m.status as u8);
+                Self::MSG_CONSOLE_ATTACH_RESP
+            }
+            Self::ConsoleReadRequest(m) => {
+                put_u64(&mut payload, m.leader_term.0);
+                put_u64(&mut payload, m.lease_term.0);
+                payload.extend_from_slice(&m.job_id.to_le_bytes());
+                put_u64(&mut payload, m.epoch.0);
+                put_u64(&mut payload, m.offset);
+                put_u32(&mut payload, m.max_len);
+                Self::MSG_CONSOLE_READ_REQ
+            }
+            Self::ConsoleReadResponse(m) => {
+                payload.extend_from_slice(&m.job_id.to_le_bytes());
+                payload.push(m.status as u8);
+                put_u64(&mut payload, m.offset);
+                payload.extend_from_slice(&m.data);
+                Self::MSG_CONSOLE_READ_RESP
             }
         };
 
@@ -1212,6 +1315,31 @@ impl WorkerMessage {
                     message,
                 })
             }
+            Self::MSG_CONSOLE_ATTACH_REQ => Self::ConsoleAttachRequest(ConsoleAttachRequest {
+                leader_term: LeaderTerm(cur.get_u64()?),
+                lease_term: LeaseTerm(cur.get_u64()?),
+                job_id: JobId::from_le_bytes(cur.get_array::<10>()?),
+                epoch: PlacementEpoch(cur.get_u64()?),
+                offset: cur.get_u64()?,
+            }),
+            Self::MSG_CONSOLE_ATTACH_RESP => Self::ConsoleAttachResponse(ConsoleAttachResponse {
+                job_id: JobId::from_le_bytes(cur.get_array::<10>()?),
+                status: get_console_status(&mut cur)?,
+            }),
+            Self::MSG_CONSOLE_READ_REQ => Self::ConsoleReadRequest(ConsoleReadRequest {
+                leader_term: LeaderTerm(cur.get_u64()?),
+                lease_term: LeaseTerm(cur.get_u64()?),
+                job_id: JobId::from_le_bytes(cur.get_array::<10>()?),
+                epoch: PlacementEpoch(cur.get_u64()?),
+                offset: cur.get_u64()?,
+                max_len: cur.get_u32()?,
+            }),
+            Self::MSG_CONSOLE_READ_RESP => Self::ConsoleReadResponse(ConsoleReadResponse {
+                job_id: JobId::from_le_bytes(cur.get_array::<10>()?),
+                status: get_console_status(&mut cur)?,
+                offset: cur.get_u64()?,
+                data: cur.get_slice(cur.remaining())?.to_vec(),
+            }),
             v => {
                 return Err(WireError::InvalidDiscriminant {
                     field: "frame_header.msg_type",
@@ -1223,6 +1351,19 @@ impl WorkerMessage {
             return Err(WireError::TrailingBytes(cur.remaining()));
         }
         Ok(msg)
+    }
+}
+
+fn get_console_status(cur: &mut Cursor<'_>) -> Result<ConsoleStatus, WireError> {
+    match cur.get_u8()? {
+        0 => Ok(ConsoleStatus::Ok),
+        1 => Ok(ConsoleStatus::NotFound),
+        2 => Ok(ConsoleStatus::NoConsole),
+        3 => Ok(ConsoleStatus::Busy),
+        v => Err(WireError::InvalidDiscriminant {
+            field: "console.status",
+            value: u64::from(v),
+        }),
     }
 }
 

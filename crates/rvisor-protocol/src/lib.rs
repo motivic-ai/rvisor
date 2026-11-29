@@ -7,6 +7,7 @@
 //! negotiates a version and supports versions `N` and `N - 1` as the protocol
 //! evolves.
 
+pub mod console;
 pub mod ids;
 pub mod records;
 pub mod warden;
@@ -25,10 +26,11 @@ pub use warden::{
     WardenStartFromManifest, WardenStatus, WardenTerminate,
 };
 pub use worker::{
-    AdmitDecision, CancelRequest, CancelResponse, CancelStatus, DrainRequest, DrainResponse,
-    ExitReport, FrameHeader, HostArch, HostProbe, JobLimits, JoinRequest, JoinResponse,
-    LeaseRenewRequest, LeaseRenewResponse, ReadyOutcome, RefusalReason, ShardWatermark,
-    SnapshotMode, SnapshotParts, SnapshotRequest, SnapshotResponse, SnapshotStatus,
+    AdmitDecision, CancelRequest, CancelResponse, CancelStatus, ConsoleAttachRequest,
+    ConsoleAttachResponse, ConsoleReadRequest, ConsoleReadResponse, ConsoleStatus, DrainRequest,
+    DrainResponse, ExitReport, FrameHeader, HostArch, HostProbe, JobLimits, JoinRequest,
+    JoinResponse, LeaseRenewRequest, LeaseRenewResponse, ReadyOutcome, RefusalReason,
+    ShardWatermark, SnapshotMode, SnapshotParts, SnapshotRequest, SnapshotResponse, SnapshotStatus,
     SpawnAdmitReply, SpawnBatch, SpawnItem, SpawnMode, SpawnReadyEvent, SpawnSource,
     TelemetryBatch, TerminateRequest, TerminateResponse, TerminateStatus, WorkerMessage,
 };
