@@ -4,6 +4,8 @@
 //! function of [`FleetSignals`], enabling live swap, shadow evaluation, replay, and Wasm embedding
 //! by C4 without changing autoscaler core.
 
+use std::collections::BTreeMap;
+
 use rvisor_protocol::{HostArch, ShapeClassId};
 
 use crate::error::AutoscalerError;
@@ -14,6 +16,21 @@ pub const SCALE_PLUGIN_ABI_VERSION: u32 = 1;
 
 /// Magic header for binary-encoded [`FleetSignals`] / [`ScaleDecision`] plugin frames.
 const PLUGIN_CODEC_MAGIC: [u8; 4] = *b"RVAS";
+
+/// Hard upper bound on plugin binary frame size (4 MiB) guarding decoders against hostile plugins.
+pub const MAX_PLUGIN_FRAME_BYTES: usize = 4 * 1024 * 1024;
+
+/// Hard upper bound on shape classes per encoded plugin frame.
+pub const MAX_PLUGIN_CLASSES: usize = 4_096;
+
+/// Hard upper bound on actions per plugin [`ScaleDecision`].
+pub const MAX_PLUGIN_ACTIONS: usize = 4_096;
+
+/// Hard upper bound on trace entries per plugin [`ScaleDecision`].
+pub const MAX_PLUGIN_TRACE_ENTRIES: usize = 4_096;
+
+/// Hard upper bound on individual string length inside plugin frames (4 KiB).
+pub const MAX_PLUGIN_STRING_LEN: usize = 4_096;
 
 /// Reason explaining why a [`ScaleAction`] was emitted.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -106,6 +123,11 @@ pub trait ScalePolicy: Send + Sync {
         1
     }
 
+    /// Low-utilization threshold used by host-side hysteresis tracking (default `0.30`).
+    fn low_utilization_threshold(&self) -> f64 {
+        0.30
+    }
+
     /// Evaluate `signals` and return scaling actions plus a full decision trace.
     fn scale(&self, signals: &FleetSignals) -> ScaleDecision;
 }
@@ -119,9 +141,9 @@ pub struct TargetBandConfig {
     pub target_util_high: f64,
     /// Target steady-state utilization when scaling up or down.
     pub target_util_ideal: f64,
-    /// Refusal rate (refusals/sec) triggering refusal-driven fast scale-up.
+    /// Refusal rate (refusals/sec) triggering refusal-driven fast scale-up (must be finite and `> 0.0`).
     pub refusal_rate_threshold: f64,
-    /// Refusal count in the current window triggering refusal-driven fast scale-up.
+    /// Refusal count in the current window triggering refusal-driven fast scale-up (must be `>= 1`).
     pub refusal_count_threshold: u64,
     /// Fallback queued jobs per worker when `pending_cpu_millis` / `pending_memory_mib` are zero.
     pub queue_jobs_per_worker: u32,
@@ -161,13 +183,26 @@ impl Default for TargetBandConfig {
 impl TargetBandConfig {
     /// Validate configuration invariants.
     pub fn validate(&self) -> Result<(), AutoscalerError> {
-        if !(0.0 < self.target_util_low
+        if !(self.target_util_low.is_finite()
+            && self.target_util_ideal.is_finite()
+            && self.target_util_high.is_finite()
+            && 0.0 < self.target_util_low
             && self.target_util_low < self.target_util_ideal
             && self.target_util_ideal < self.target_util_high
             && self.target_util_high <= 1.0)
         {
             return Err(AutoscalerError::InvalidConfig(
                 "utilization band must satisfy 0 < low < ideal < high <= 1.0",
+            ));
+        }
+        if !self.refusal_rate_threshold.is_finite() || self.refusal_rate_threshold <= 0.0 {
+            return Err(AutoscalerError::InvalidConfig(
+                "refusal_rate_threshold must be finite and > 0.0",
+            ));
+        }
+        if self.refusal_count_threshold == 0 {
+            return Err(AutoscalerError::InvalidConfig(
+                "refusal_count_threshold must be >= 1",
             ));
         }
         if self.queue_jobs_per_worker == 0 {
@@ -321,8 +356,8 @@ impl TargetBandScalePolicy {
                 ClassTraceEntry {
                     shape_class: spec.id,
                     effective_workers: effective,
-                    desired_workers: effective + step,
-                    delta: step as i32,
+                    desired_workers: effective.saturating_add(step),
+                    delta: u32_to_pos_delta(step),
                     max_utilization: max_util,
                     queue_depth: sig.queue_depth,
                     refusal_rate_per_sec: sig.refusal_rate_per_sec,
@@ -333,27 +368,46 @@ impl TargetBandScalePolicy {
             );
         }
 
-        // 5. Hard cap enforcement (e.g., max_workers lowered dynamically).
+        // 5. Hard cap enforcement (e.g., max_workers lowered dynamically), clamped to active_workers.
         if effective > spec.max_workers {
-            let excess = (effective - spec.max_workers).min(self.config.max_scale_down_step);
+            let excess = (effective - spec.max_workers)
+                .min(self.config.max_scale_down_step)
+                .min(sig.active_workers);
+            if excess > 0 {
+                return (
+                    Some(ScaleAction::Terminate {
+                        shape_class: spec.id,
+                        count: excess,
+                        pool: spec.pool,
+                        reason: ScaleReason::MaxWorkersCap,
+                    }),
+                    ClassTraceEntry {
+                        shape_class: spec.id,
+                        effective_workers: effective,
+                        desired_workers: effective.saturating_sub(excess),
+                        delta: u32_to_neg_delta(excess),
+                        max_utilization: max_util,
+                        queue_depth: sig.queue_depth,
+                        refusal_rate_per_sec: sig.refusal_rate_per_sec,
+                        suppressed_by_cooldown: false,
+                        suppressed_by_hysteresis: false,
+                        reason: format!("scale-down -{excess}: MaxWorkersCap"),
+                    },
+                );
+            }
             return (
-                Some(ScaleAction::Terminate {
-                    shape_class: spec.id,
-                    count: excess,
-                    pool: spec.pool,
-                    reason: ScaleReason::MaxWorkersCap,
-                }),
+                None,
                 ClassTraceEntry {
                     shape_class: spec.id,
                     effective_workers: effective,
-                    desired_workers: effective - excess,
-                    delta: -(excess as i32),
+                    desired_workers: spec.max_workers,
+                    delta: 0,
                     max_utilization: max_util,
                     queue_depth: sig.queue_depth,
                     refusal_rate_per_sec: sig.refusal_rate_per_sec,
                     suppressed_by_cooldown: false,
                     suppressed_by_hysteresis: false,
-                    reason: format!("scale-down -{excess}: MaxWorkersCap"),
+                    reason: "above max_workers with zero active workers to terminate".to_owned(),
                 },
             );
         }
@@ -361,6 +415,7 @@ impl TargetBandScalePolicy {
         // 6. Low-utilization scale-down (only when queue is empty, no refusals, above min_workers,
         //    and hysteresis + cooldown windows are both satisfied).
         let can_consider_shrink = effective > spec.min_workers
+            && sig.active_workers > 0
             && sig.queue_depth == 0
             && sig.refusal_count == 0
             && sig.refusal_rate_per_sec == 0.0
@@ -438,8 +493,8 @@ impl TargetBandScalePolicy {
                         ClassTraceEntry {
                             shape_class: spec.id,
                             effective_workers: effective,
-                            desired_workers: effective - step,
-                            delta: -(step as i32),
+                            desired_workers: effective.saturating_sub(step),
+                            delta: u32_to_neg_delta(step),
                             max_utilization: max_util,
                             queue_depth: sig.queue_depth,
                             refusal_rate_per_sec: sig.refusal_rate_per_sec,
@@ -476,6 +531,10 @@ impl ScalePolicy for TargetBandScalePolicy {
         "builtin-target-band"
     }
 
+    fn low_utilization_threshold(&self) -> f64 {
+        self.config.target_util_low
+    }
+
     fn scale(&self, signals: &FleetSignals) -> ScaleDecision {
         let mut actions = Vec::new();
         let mut entries = Vec::with_capacity(signals.specs.len());
@@ -502,6 +561,14 @@ impl ScalePolicy for TargetBandScalePolicy {
     }
 }
 
+fn u32_to_pos_delta(n: u32) -> i32 {
+    i32::try_from(n).unwrap_or(i32::MAX)
+}
+
+fn u32_to_neg_delta(n: u32) -> i32 {
+    i32::try_from(n).map_or(i32::MIN, |v| -v)
+}
+
 /// Low-level runtime hook for C4's WebAssembly plugin host (`scale(signals_bytes) -> decision_bytes`).
 ///
 /// Implementing this trait lets a Wasm engine (e.g. Wasmtime with fuel & memory limits in C4)
@@ -523,10 +590,13 @@ pub trait ScalePluginRuntime: Send + Sync {
 ///
 /// Guardrails enforced on every plugin output:
 /// - Unknown shape classes are dropped.
-/// - Pool mismatches against [`ShapeClassSpec::pool`] are rejected/corrected.
-/// - Actions are clamped so resulting effective workers stay within `[min_workers, max_workers]`.
-/// - On plugin error or ABI mismatch, falls back to the configured fallback [`ScalePolicy`] (if any)
-///   so an autoscaler plugin fault never stalls fleet recovery.
+/// - Pool mismatches against [`ShapeClassSpec::pool`] are rejected.
+/// - Duplicate same-direction actions for the same [`ShapeClassId`] are coalesced and cumulatively
+///   clamped so resulting effective workers strictly stay within `[min_workers, max_workers]` and
+///   terminations never exceed `active_workers`.
+/// - Conflicting `Launch` + `Terminate` actions for the same [`ShapeClassId`] in one decision are
+///   disallowed (neutralized to no-op for that class).
+/// - On plugin error or ABI mismatch, falls back to the configured fallback [`ScalePolicy`] (if any).
 pub struct ScalePluginAdapter<R, F = TargetBandScalePolicy> {
     runtime: R,
     fallback: Option<F>,
@@ -574,6 +644,12 @@ impl<R: ScalePluginRuntime, F: ScalePolicy> ScalePolicy for ScalePluginAdapter<R
         self.runtime.plugin_name()
     }
 
+    fn low_utilization_threshold(&self) -> f64 {
+        self.fallback
+            .as_ref()
+            .map_or(0.30, ScalePolicy::low_utilization_threshold)
+    }
+
     fn scale(&self, signals: &FleetSignals) -> ScaleDecision {
         match self.try_scale(signals) {
             Ok(decision) => decision,
@@ -602,66 +678,105 @@ impl<R: ScalePluginRuntime, F: ScalePolicy> ScalePolicy for ScalePluginAdapter<R
     }
 }
 
+enum ClassActionAccumulator {
+    Launch { count: u32, reason: ScaleReason },
+    Terminate { count: u32, reason: ScaleReason },
+    Conflicting,
+}
+
 /// Enforce non-bypassable host guardrails over actions emitted by an external plugin.
+///
+/// Tracks per-[`ShapeClassId`] cumulative launch headroom and termination budget across the
+/// entire decision, coalescing duplicate same-direction actions and rejecting conflicting
+/// `Launch` + `Terminate` pairs for the same class.
 fn enforce_decision_guardrails(
     mut decision: ScaleDecision,
     signals: &FleetSignals,
     plugin_name: &str,
 ) -> ScaleDecision {
-    let mut safe_actions = Vec::with_capacity(decision.actions.len());
+    let mut per_class: BTreeMap<ShapeClassId, ClassActionAccumulator> = BTreeMap::new();
+
     for action in decision.actions {
-        let Some(spec) = signals.specs.get(&action.shape_class()) else {
+        let class_id = action.shape_class();
+        let Some(spec) = signals.specs.get(&class_id) else {
+            continue;
+        };
+        if action.pool() != spec.pool || action.count() == 0 {
+            continue;
+        }
+        match action {
+            ScaleAction::Launch { count, reason, .. } => match per_class.get_mut(&class_id) {
+                None => {
+                    per_class.insert(class_id, ClassActionAccumulator::Launch { count, reason });
+                }
+                Some(ClassActionAccumulator::Launch { count: acc, .. }) => {
+                    *acc = acc.saturating_add(count);
+                }
+                Some(slot @ ClassActionAccumulator::Terminate { .. }) => {
+                    *slot = ClassActionAccumulator::Conflicting;
+                }
+                Some(ClassActionAccumulator::Conflicting) => {}
+            },
+            ScaleAction::Terminate { count, reason, .. } => match per_class.get_mut(&class_id) {
+                None => {
+                    per_class.insert(
+                        class_id,
+                        ClassActionAccumulator::Terminate { count, reason },
+                    );
+                }
+                Some(ClassActionAccumulator::Terminate { count: acc, .. }) => {
+                    *acc = acc.saturating_add(count);
+                }
+                Some(slot @ ClassActionAccumulator::Launch { .. }) => {
+                    *slot = ClassActionAccumulator::Conflicting;
+                }
+                Some(ClassActionAccumulator::Conflicting) => {}
+            },
+        }
+    }
+
+    let mut safe_actions = Vec::with_capacity(per_class.len());
+    for (class_id, acc) in per_class {
+        let Some(spec) = signals.specs.get(&class_id) else {
             continue;
         };
         let empty = ClassSignals::empty(spec.id);
         let sig = signals.classes.get(&spec.id).unwrap_or(&empty);
         let effective = sig.effective_workers();
 
-        match action {
-            ScaleAction::Launch {
-                shape_class,
-                count,
-                pool,
-                reason,
-            } => {
-                if pool != spec.pool || count == 0 {
-                    continue;
-                }
+        match acc {
+            ClassActionAccumulator::Launch { count, reason } => {
                 let headroom = spec.max_workers.saturating_sub(effective);
                 let clamped = count.min(headroom);
                 if clamped > 0 {
                     safe_actions.push(ScaleAction::Launch {
-                        shape_class,
+                        shape_class: class_id,
                         count: clamped,
                         pool: spec.pool,
                         reason,
                     });
                 }
             }
-            ScaleAction::Terminate {
-                shape_class,
-                count,
-                pool,
-                reason,
-            } => {
-                if pool != spec.pool || count == 0 {
-                    continue;
-                }
+            ClassActionAccumulator::Terminate { count, reason } => {
                 let removable = effective
                     .saturating_sub(spec.min_workers)
                     .min(sig.active_workers);
                 let clamped = count.min(removable);
                 if clamped > 0 {
                     safe_actions.push(ScaleAction::Terminate {
-                        shape_class,
+                        shape_class: class_id,
                         count: clamped,
                         pool: spec.pool,
                         reason,
                     });
                 }
             }
+            ClassActionAccumulator::Conflicting => {
+                // Conflicting Launch + Terminate for the same ShapeClassId is neutralized.
+            }
         }
     }
+
     decision.actions = safe_actions;
     if decision.trace.policy_name.is_empty() {
         decision.trace.policy_name = plugin_name.to_owned();
@@ -703,6 +818,13 @@ impl<P: ScalePolicy, C: ScalePolicy> ShadowPolicyRunner<P, C> {
 
 /// Encode [`FleetSignals`] into a deterministic little-endian binary frame for [`ScalePluginRuntime`].
 pub fn encode_fleet_signals(signals: &FleetSignals) -> Result<Vec<u8>, AutoscalerError> {
+    if signals.specs.len() > MAX_PLUGIN_CLASSES {
+        return Err(AutoscalerError::Plugin(format!(
+            "shape class count {} exceeds max {}",
+            signals.specs.len(),
+            MAX_PLUGIN_CLASSES
+        )));
+    }
     let mut buf = Vec::with_capacity(256);
     buf.extend_from_slice(&PLUGIN_CODEC_MAGIC);
     put_u32(&mut buf, SCALE_PLUGIN_ABI_VERSION);
@@ -751,11 +873,25 @@ pub fn encode_fleet_signals(signals: &FleetSignals) -> Result<Vec<u8>, Autoscale
         put_opt_u64(&mut buf, sig.last_scale_down_ms);
         put_u32(&mut buf, sig.consecutive_low_util_samples);
     }
+    if buf.len() > MAX_PLUGIN_FRAME_BYTES {
+        return Err(AutoscalerError::Plugin(format!(
+            "encoded FleetSignals frame {} bytes exceeds max {}",
+            buf.len(),
+            MAX_PLUGIN_FRAME_BYTES
+        )));
+    }
     Ok(buf)
 }
 
 /// Decode a binary-encoded [`FleetSignals`] frame produced by [`encode_fleet_signals`].
 pub fn decode_fleet_signals(bytes: &[u8]) -> Result<FleetSignals, AutoscalerError> {
+    if bytes.len() > MAX_PLUGIN_FRAME_BYTES {
+        return Err(AutoscalerError::Parse(format!(
+            "FleetSignals frame {} bytes exceeds max {}",
+            bytes.len(),
+            MAX_PLUGIN_FRAME_BYTES
+        )));
+    }
     let mut cur = BinCursor::new(bytes);
     if cur.get_array::<4>()? != PLUGIN_CODEC_MAGIC {
         return Err(AutoscalerError::Parse(
@@ -770,6 +906,11 @@ pub fn decode_fleet_signals(bytes: &[u8]) -> Result<FleetSignals, AutoscalerErro
     }
     let timestamp_ms = cur.get_u64()?;
     let count = cur.get_u32()? as usize;
+    if count > MAX_PLUGIN_CLASSES {
+        return Err(AutoscalerError::Parse(format!(
+            "FleetSignals class count {count} exceeds max {MAX_PLUGIN_CLASSES}"
+        )));
+    }
     let mut signals = FleetSignals::new(timestamp_ms);
 
     for _ in 0..count {
@@ -854,6 +995,20 @@ pub fn decode_fleet_signals(bytes: &[u8]) -> Result<FleetSignals, AutoscalerErro
 
 /// Encode [`ScaleDecision`] into a deterministic little-endian binary frame for [`ScalePluginRuntime`].
 pub fn encode_scale_decision(decision: &ScaleDecision) -> Result<Vec<u8>, AutoscalerError> {
+    if decision.actions.len() > MAX_PLUGIN_ACTIONS {
+        return Err(AutoscalerError::Plugin(format!(
+            "scale action count {} exceeds max {}",
+            decision.actions.len(),
+            MAX_PLUGIN_ACTIONS
+        )));
+    }
+    if decision.trace.entries.len() > MAX_PLUGIN_TRACE_ENTRIES {
+        return Err(AutoscalerError::Plugin(format!(
+            "trace entry count {} exceeds max {}",
+            decision.trace.entries.len(),
+            MAX_PLUGIN_TRACE_ENTRIES
+        )));
+    }
     let mut buf = Vec::with_capacity(256);
     buf.extend_from_slice(&PLUGIN_CODEC_MAGIC);
     put_u32(&mut buf, SCALE_PLUGIN_ABI_VERSION);
@@ -909,11 +1064,25 @@ pub fn encode_scale_decision(decision: &ScaleDecision) -> Result<Vec<u8>, Autosc
         put_str(&mut buf, &entry.reason)?;
     }
 
+    if buf.len() > MAX_PLUGIN_FRAME_BYTES {
+        return Err(AutoscalerError::Plugin(format!(
+            "encoded ScaleDecision frame {} bytes exceeds max {}",
+            buf.len(),
+            MAX_PLUGIN_FRAME_BYTES
+        )));
+    }
     Ok(buf)
 }
 
 /// Decode a binary-encoded [`ScaleDecision`] frame produced by [`encode_scale_decision`].
 pub fn decode_scale_decision(bytes: &[u8]) -> Result<ScaleDecision, AutoscalerError> {
+    if bytes.len() > MAX_PLUGIN_FRAME_BYTES {
+        return Err(AutoscalerError::Parse(format!(
+            "ScaleDecision frame {} bytes exceeds max {}",
+            bytes.len(),
+            MAX_PLUGIN_FRAME_BYTES
+        )));
+    }
     let mut cur = BinCursor::new(bytes);
     if cur.get_array::<4>()? != PLUGIN_CODEC_MAGIC {
         return Err(AutoscalerError::Parse(
@@ -931,7 +1100,12 @@ pub fn decode_scale_decision(bytes: &[u8]) -> Result<ScaleDecision, AutoscalerEr
     let timestamp_ms = cur.get_u64()?;
 
     let action_count = cur.get_u32()? as usize;
-    let mut actions = Vec::with_capacity(action_count.min(1024));
+    if action_count > MAX_PLUGIN_ACTIONS {
+        return Err(AutoscalerError::Parse(format!(
+            "ScaleDecision action count {action_count} exceeds max {MAX_PLUGIN_ACTIONS}"
+        )));
+    }
+    let mut actions = Vec::with_capacity(action_count.min(256));
     for _ in 0..action_count {
         let kind = cur.get_u8()?;
         let shape_class = cur.get_u32()?;
@@ -963,7 +1137,12 @@ pub fn decode_scale_decision(bytes: &[u8]) -> Result<ScaleDecision, AutoscalerEr
     }
 
     let entry_count = cur.get_u32()? as usize;
-    let mut entries = Vec::with_capacity(entry_count.min(1024));
+    if entry_count > MAX_PLUGIN_TRACE_ENTRIES {
+        return Err(AutoscalerError::Parse(format!(
+            "ScaleDecision trace entry count {entry_count} exceeds max {MAX_PLUGIN_TRACE_ENTRIES}"
+        )));
+    }
+    let mut entries = Vec::with_capacity(entry_count.min(256));
     for _ in 0..entry_count {
         entries.push(ClassTraceEntry {
             shape_class: cur.get_u32()?,
@@ -1057,6 +1236,13 @@ fn put_opt_u64(buf: &mut Vec<u8>, v: Option<u64>) {
 }
 
 fn put_str(buf: &mut Vec<u8>, s: &str) -> Result<(), AutoscalerError> {
+    if s.len() > MAX_PLUGIN_STRING_LEN {
+        return Err(AutoscalerError::Plugin(format!(
+            "string field length {} exceeds max {}",
+            s.len(),
+            MAX_PLUGIN_STRING_LEN
+        )));
+    }
     let len = u32::try_from(s.len())
         .map_err(|_| AutoscalerError::Plugin("string field exceeds u32::MAX".to_owned()))?;
     put_u32(buf, len);
@@ -1133,6 +1319,11 @@ impl<'a> BinCursor<'a> {
 
     fn get_str(&mut self) -> Result<String, AutoscalerError> {
         let len = self.get_u32()? as usize;
+        if len > MAX_PLUGIN_STRING_LEN {
+            return Err(AutoscalerError::Parse(format!(
+                "string field length {len} exceeds max {MAX_PLUGIN_STRING_LEN}"
+            )));
+        }
         let slice = self.take(len)?;
         std::str::from_utf8(slice)
             .map(str::to_owned)
@@ -1180,6 +1371,56 @@ mod tests {
         let enc_dec = encode_scale_decision(&decision).unwrap();
         let dec_dec = decode_scale_decision(&enc_dec).unwrap();
         assert_eq!(decision, dec_dec);
+    }
+
+    #[test]
+    fn config_rejects_nonpositive_or_nan_refusal_thresholds() {
+        assert!(
+            TargetBandConfig {
+                refusal_rate_threshold: 0.0,
+                ..TargetBandConfig::default()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            TargetBandConfig {
+                refusal_rate_threshold: f64::NAN,
+                ..TargetBandConfig::default()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            TargetBandConfig {
+                refusal_count_threshold: 0,
+                ..TargetBandConfig::default()
+            }
+            .validate()
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn max_workers_cap_clamps_to_active_workers() {
+        let policy = TargetBandScalePolicy::default();
+        let mut signals = FleetSignals::new(100_000);
+        let mut spec = sample_spec(1, CapacityPool::Spot);
+        spec.max_workers = 2;
+        let mut sig = ClassSignals::empty(1);
+        sig.active_workers = 1;
+        sig.pending_launches = 5; // effective = 6 > max 2, but only 1 active worker can be terminated
+        signals.insert_class(spec, sig);
+        let d = policy.scale(&signals);
+        assert_eq!(
+            d.actions,
+            vec![ScaleAction::Terminate {
+                shape_class: 1,
+                count: 1,
+                pool: CapacityPool::Spot,
+                reason: ScaleReason::MaxWorkersCap,
+            }]
+        );
     }
 
     #[test]

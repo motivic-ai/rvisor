@@ -1,4 +1,5 @@
-//! Fleet shape-class specifications, locality ranking, and autoscaler signal snapshots.
+//! Fleet shape-class specifications, hardware compatibility profiles, locality ranking,
+//! and autoscaler signal snapshots.
 
 use std::collections::BTreeMap;
 
@@ -59,17 +60,27 @@ impl Locality {
     /// Compute the relative locality tier between `self` (source) and `target`.
     ///
     /// Follows `spot.md` / `contracts.md` preference ranking:
-    /// same VPC -> same AZ -> same region -> remote region.
+    /// same VPC (even across AZs within the same region) -> same AZ -> same region -> remote region.
     pub fn tier_relative_to(&self, target: &Self) -> LocalityTier {
-        if self.region == target.region && self.az == target.az && self.vpc == target.vpc {
-            LocalityTier::SameVpc
-        } else if self.region == target.region && self.az == target.az {
-            LocalityTier::SameAz
-        } else if self.region == target.region {
-            LocalityTier::SameRegion
+        if !self.region.is_empty() && self.region == target.region {
+            if !self.vpc.is_empty() && self.vpc == target.vpc {
+                LocalityTier::SameVpc
+            } else if !self.az.is_empty() && self.az == target.az {
+                LocalityTier::SameAz
+            } else {
+                LocalityTier::SameRegion
+            }
         } else {
             LocalityTier::RemoteRegion
         }
+    }
+
+    /// Returns `true` when both localities are in the same non-empty region and availability zone.
+    pub fn same_az_as(&self, target: &Self) -> bool {
+        !self.region.is_empty()
+            && !self.az.is_empty()
+            && self.region == target.region
+            && self.az == target.az
     }
 }
 
@@ -83,7 +94,7 @@ pub enum LocalityTier {
     RemoteRegion = 3,
 }
 
-/// GPU class specification attached to a [`ShapeClassSpec`].
+/// GPU class specification attached to a [`ShapeClassSpec`] or [`HardwareProfile`].
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub struct GpuClassSpec {
     /// Exact GPU model/profile identifier (e.g. `"H100-80GB"`, `"L4"`).
@@ -101,6 +112,44 @@ impl GpuClassSpec {
             count,
             checkpoint_supported,
         }
+    }
+}
+
+/// Pool-independent hardware compatibility profile (architecture, KVM, and GPU class).
+///
+/// Decoupled from [`CapacityPool`] so [`JobTier::Spot`] workloads can spill over from
+/// reclaimable spot capacity onto hardware-compatible on-demand workers when spot capacity
+/// is exhausted, while still enforcing strict arch/KVM/GPU compatibility.
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+pub struct HardwareProfile {
+    pub arch: HostArch,
+    pub requires_kvm: bool,
+    pub gpu: Option<GpuClassSpec>,
+}
+
+impl HardwareProfile {
+    pub fn new(arch: HostArch, requires_kvm: bool, gpu: Option<GpuClassSpec>) -> Self {
+        Self {
+            arch,
+            requires_kvm,
+            gpu,
+        }
+    }
+
+    pub fn gpu_count(&self) -> u16 {
+        self.gpu.as_ref().map_or(0, |g| g.count)
+    }
+
+    /// Returns `true` when `probe` satisfies built-in host guardrails and matches this
+    /// hardware profile's architecture, KVM capability, and GPU count.
+    ///
+    /// Note: [`HostProbe`] currently reports `gpu_count` without a GPU model string; exact
+    /// GPU model/profile compatibility is enforced by comparing [`HardwareProfile`] directly.
+    pub fn matches_probe(&self, probe: &HostProbe) -> bool {
+        check_host_guardrails(probe).is_ok()
+            && probe.arch == self.arch
+            && probe.has_kvm == self.requires_kvm
+            && probe.gpu_count == self.gpu_count()
     }
 }
 
@@ -132,16 +181,25 @@ impl ShapeClassSpec {
         self.gpu.as_ref().map_or(0, |g| g.count)
     }
 
+    /// Extract the pool-independent [`HardwareProfile`] for cross-pool compatibility checks.
+    pub fn hardware_profile(&self) -> HardwareProfile {
+        HardwareProfile {
+            arch: self.arch,
+            requires_kvm: self.requires_kvm,
+            gpu: self.gpu.clone(),
+        }
+    }
+
     /// Returns `true` if `probe` strictly matches this shape class and passes built-in host guardrails.
     ///
     /// Strict equality on `arch`, `has_kvm`, `reclaimable`, and `gpu_count` prevents asymmetric
     /// classes (e.g. `arm64+KVM` vs `x86_64+no-KVM`, GPU vs CPU, spot vs on-demand) from cross-matching.
+    ///
+    /// Limitation: [`HostProbe`] currently reports `gpu_count` without a GPU model string; exact
+    /// GPU model and checkpointability matching must also compare [`GpuClassSpec`] / [`HardwareProfile`].
     pub fn matches_probe(&self, probe: &HostProbe) -> bool {
-        check_host_guardrails(probe).is_ok()
-            && probe.arch == self.arch
-            && probe.has_kvm == self.requires_kvm
+        self.hardware_profile().matches_probe(probe)
             && probe.reclaimable == self.pool.is_reclaimable()
-            && probe.gpu_count == self.gpu_count()
             && probe.total_cpu_millis >= self.worker_cpu_millis
             && probe.total_memory_mib >= self.worker_memory_mib
     }
@@ -261,13 +319,26 @@ mod tests {
     #[test]
     fn locality_tier_ordering_matches_vpc_az_region() {
         let src = Locality::new("us-east-1", "us-east-1a", "vpc-1");
-        let same_vpc = Locality::new("us-east-1", "us-east-1a", "vpc-1");
-        let same_az = Locality::new("us-east-1", "us-east-1a", "vpc-2");
+        let same_vpc_same_az = Locality::new("us-east-1", "us-east-1a", "vpc-1");
+        let same_vpc_diff_az = Locality::new("us-east-1", "us-east-1b", "vpc-1");
+        let diff_vpc_same_az = Locality::new("us-east-1", "us-east-1a", "vpc-2");
         let same_region = Locality::new("us-east-1", "us-east-1b", "vpc-2");
         let remote = Locality::new("us-west-2", "us-west-2a", "vpc-9");
 
-        assert_eq!(src.tier_relative_to(&same_vpc), LocalityTier::SameVpc);
-        assert_eq!(src.tier_relative_to(&same_az), LocalityTier::SameAz);
+        assert_eq!(
+            src.tier_relative_to(&same_vpc_same_az),
+            LocalityTier::SameVpc
+        );
+        assert_eq!(
+            src.tier_relative_to(&same_vpc_diff_az),
+            LocalityTier::SameVpc
+        );
+        assert!(src.same_az_as(&same_vpc_same_az));
+        assert!(!src.same_az_as(&same_vpc_diff_az));
+        assert_eq!(
+            src.tier_relative_to(&diff_vpc_same_az),
+            LocalityTier::SameAz
+        );
         assert_eq!(src.tier_relative_to(&same_region), LocalityTier::SameRegion);
         assert_eq!(src.tier_relative_to(&remote), LocalityTier::RemoteRegion);
         assert!(LocalityTier::SameVpc < LocalityTier::SameAz);

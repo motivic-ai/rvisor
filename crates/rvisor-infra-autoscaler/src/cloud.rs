@@ -1,11 +1,11 @@
 //! Cloud provider drivers (`CloudDriver`), `StaticDriver`, and `AwsDriver` with IMDSv2,
-//! EventBridge parsing, injectable `AwsTransport`, and real HTTP/1.1 transport.
+//! EventBridge parsing, injectable `AwsTransport`, and hardened HTTP/1.1 transport.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rvisor_protocol::{ShapeClassId, WorkerId};
 
@@ -19,6 +19,18 @@ pub const AWS_SPOT_DEFAULT_NOTICE_MS: u64 = 120_000;
 
 /// Maximum HTTP response payload accepted by [`HttpAwsTransport`] (4 MiB).
 const MAX_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
+
+/// Maximum single HTTP line length (status line, header line, chunk size line) (8 KiB).
+const MAX_HTTP_LINE_BYTES: usize = 8 * 1024;
+
+/// Maximum number of HTTP response headers accepted per response.
+const MAX_HTTP_HEADERS: usize = 128;
+
+/// Maximum cumulative HTTP header bytes accepted per response (64 KiB).
+const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
+
+/// Maximum trailer lines accepted after a `0`-length HTTP chunk.
+const MAX_HTTP_TRAILER_LINES: usize = 64;
 
 /// Opaque cloud instance identifier (for example AWS EC2 `"i-0123456789abcdef0"`).
 #[derive(Clone, Debug, Default, Eq, PartialEq, Hash, Ord, PartialOrd)]
@@ -326,12 +338,15 @@ pub trait AwsTransport: Send + Sync {
 
 /// Real zero-dependency HTTP/1.1 transport over `std::net::TcpStream`.
 ///
-/// Supports `http://host[:port]/path` endpoints (such as EC2 IMDSv2 at `169.254.169.254`,
-/// local signing/TLS sidecar proxies, or loopback mock servers in tests).
+/// Supports `http://host[:port][/path[?query]]` endpoints (such as EC2 IMDSv2 at `169.254.169.254`,
+/// local signing/TLS sidecar proxies, or loopback mock servers in tests), with strict request
+/// header/URL validation, bounded line/header readers, and an overall wall-clock deadline.
 #[derive(Clone, Debug)]
 pub struct HttpAwsTransport {
     pub connect_timeout: Duration,
     pub io_timeout: Duration,
+    /// Hard overall deadline for completing the entire HTTP request/response exchange (guards against slowloris).
+    pub total_timeout: Duration,
 }
 
 impl Default for HttpAwsTransport {
@@ -339,6 +354,7 @@ impl Default for HttpAwsTransport {
         Self {
             connect_timeout: Duration::from_secs(2),
             io_timeout: Duration::from_secs(5),
+            total_timeout: Duration::from_secs(10),
         }
     }
 }
@@ -348,13 +364,27 @@ impl HttpAwsTransport {
         Self {
             connect_timeout,
             io_timeout,
+            total_timeout: io_timeout.saturating_mul(2).max(Duration::from_millis(100)),
         }
+    }
+
+    pub fn with_total_timeout(mut self, total_timeout: Duration) -> Self {
+        self.total_timeout = total_timeout;
+        self
     }
 }
 
 impl AwsTransport for HttpAwsTransport {
     fn send(&self, request: &HttpRequest) -> Result<HttpResponse, AutoscalerError> {
         let parsed = parse_http_url(&request.url)?;
+        validate_request_target(&parsed.path_and_query)?;
+        validate_host_header(&parsed.host_header)?;
+        for (k, v) in &request.headers {
+            validate_http_header_name(k)?;
+            validate_http_header_value(v)?;
+        }
+
+        let deadline = Instant::now() + self.total_timeout;
         let addr_str = format!("{}:{}", parsed.host, parsed.port);
         let addr = addr_str
             .to_socket_addrs()
@@ -362,10 +392,13 @@ impl AwsTransport for HttpAwsTransport {
             .next()
             .ok_or_else(|| AutoscalerError::Transport(format!("no addresses for `{addr_str}`")))?;
 
-        let mut stream = TcpStream::connect_timeout(&addr, self.connect_timeout)
+        let remaining = remaining_before(deadline)?;
+        let connect_to = self.connect_timeout.min(remaining);
+        let mut stream = TcpStream::connect_timeout(&addr, connect_to)
             .map_err(|e| AutoscalerError::Transport(format!("connect `{addr_str}`: {e}")))?;
-        stream.set_read_timeout(Some(self.io_timeout))?;
-        stream.set_write_timeout(Some(self.io_timeout))?;
+
+        let write_to = self.io_timeout.min(remaining_before(deadline)?);
+        stream.set_write_timeout(Some(write_to))?;
 
         let mut raw = String::new();
         raw.push_str(&format!(
@@ -389,11 +422,6 @@ impl AwsTransport for HttpAwsTransport {
             raw.push_str(&format!("Content-Length: {}\r\n", request.body.len()));
         }
         for (k, v) in &request.headers {
-            if k.contains('\r') || k.contains('\n') || v.contains('\r') || v.contains('\n') {
-                return Err(AutoscalerError::InvalidInput(
-                    "HTTP header contains CR/LF".to_owned(),
-                ));
-            }
             raw.push_str(&format!("{k}: {v}\r\n"));
         }
         raw.push_str("\r\n");
@@ -404,7 +432,7 @@ impl AwsTransport for HttpAwsTransport {
         }
         stream.flush()?;
 
-        read_http_response(stream)
+        read_http_response(stream, self.io_timeout, deadline)
     }
 }
 
@@ -421,10 +449,20 @@ fn parse_http_url(url: &str) -> Result<ParsedHttpUrl, AutoscalerError> {
             "HttpAwsTransport supports `http://` URLs only (inject a TLS-capable AwsTransport for `{url}`)"
         )));
     };
-    let (authority, path_and_query) = match rest.find('/') {
-        Some(idx) => (&rest[..idx], &rest[idx..]),
-        None => (rest, "/"),
+    if rest.bytes().any(|b| b <= 0x20 || b == 0x7F) {
+        return Err(AutoscalerError::InvalidInput(
+            "HTTP URL contains whitespace or control characters".to_owned(),
+        ));
+    }
+
+    // Split authority from path/query on earliest `/` or `?` (supporting `http://host:port?q=1`).
+    let split_idx = rest.bytes().position(|b| b == b'/' || b == b'?');
+    let (authority, path_and_query) = match split_idx {
+        Some(idx) if rest.as_bytes()[idx] == b'/' => (&rest[..idx], rest[idx..].to_owned()),
+        Some(idx) => (&rest[..idx], format!("/{}", &rest[idx..])),
+        None => (rest, "/".to_owned()),
     };
+
     if authority.is_empty() {
         return Err(AutoscalerError::Transport(format!(
             "missing host in URL `{url}`"
@@ -458,30 +496,218 @@ fn parse_http_url(url: &str) -> Result<ParsedHttpUrl, AutoscalerError> {
         (authority.to_owned(), 80)
     };
 
+    if host.is_empty() {
+        return Err(AutoscalerError::Transport(format!(
+            "empty host in URL `{url}`"
+        )));
+    }
+
     Ok(ParsedHttpUrl {
         host,
         port,
         host_header: authority.to_owned(),
-        path_and_query: path_and_query.to_owned(),
+        path_and_query,
     })
 }
 
-fn read_http_response(stream: TcpStream) -> Result<HttpResponse, AutoscalerError> {
-    let mut reader = BufReader::new(stream);
-    let mut status_line = String::new();
-    let n = reader.read_line(&mut status_line)?;
-    if n == 0 {
+fn validate_request_target(target: &str) -> Result<(), AutoscalerError> {
+    if !target.starts_with('/') || target.bytes().any(|b| b <= 0x20 || b == 0x7F) {
+        return Err(AutoscalerError::InvalidInput(
+            "invalid HTTP request target (contains whitespace or control bytes)".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_host_header(host: &str) -> Result<(), AutoscalerError> {
+    if host.is_empty() || host.bytes().any(|b| b <= 0x20 || b == 0x7F) {
+        return Err(AutoscalerError::InvalidInput(
+            "invalid HTTP Host header".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// RFC 9110 `token` characters allowed in HTTP header names (rejects empty names, `:`, spaces, CRLF, CTLs).
+fn validate_http_header_name(name: &str) -> Result<(), AutoscalerError> {
+    if name.is_empty()
+        || !name.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
+    {
+        return Err(AutoscalerError::InvalidInput(format!(
+            "invalid HTTP header name `{name}`"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_http_header_value(val: &str) -> Result<(), AutoscalerError> {
+    if val.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7F) {
+        return Err(AutoscalerError::InvalidInput(
+            "HTTP header value contains CR, LF, or control bytes".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn remaining_before(deadline: Instant) -> Result<Duration, AutoscalerError> {
+    deadline
+        .checked_duration_since(Instant::now())
+        .filter(|d| !d.is_zero())
+        .ok_or_else(|| {
+            AutoscalerError::Transport("HTTP exchange exceeded total timeout".to_owned())
+        })
+}
+
+struct BoundedHttpReader {
+    reader: BufReader<TcpStream>,
+    io_timeout: Duration,
+    deadline: Instant,
+}
+
+impl BoundedHttpReader {
+    fn new(stream: TcpStream, io_timeout: Duration, deadline: Instant) -> Self {
+        Self {
+            reader: BufReader::new(stream),
+            io_timeout,
+            deadline,
+        }
+    }
+
+    fn arm_read_timeout(&mut self) -> Result<(), AutoscalerError> {
+        let rem = remaining_before(self.deadline)?;
+        let timeout = self.io_timeout.min(rem);
+        self.reader.get_ref().set_read_timeout(Some(timeout))?;
+        Ok(())
+    }
+
+    /// Read a single LF-terminated line bounded strictly by `max_bytes` and `self.deadline`.
+    fn read_line_bounded(&mut self, max_bytes: usize) -> Result<Option<String>, AutoscalerError> {
+        let mut buf = Vec::new();
+        loop {
+            self.arm_read_timeout()?;
+            let avail = self
+                .reader
+                .fill_buf()
+                .map_err(|e| AutoscalerError::Transport(format!("HTTP read error: {e}")))?;
+            if avail.is_empty() {
+                if buf.is_empty() {
+                    return Ok(None);
+                }
+                break;
+            }
+            if let Some(nl_idx) = avail.iter().position(|&b| b == b'\n') {
+                let take = nl_idx + 1;
+                if buf.len().saturating_add(take) > max_bytes {
+                    return Err(AutoscalerError::Transport(format!(
+                        "HTTP line exceeded max length {max_bytes} bytes"
+                    )));
+                }
+                buf.extend_from_slice(&avail[..take]);
+                self.reader.consume(take);
+                break;
+            }
+            let take = avail.len();
+            if buf.len().saturating_add(take) > max_bytes {
+                return Err(AutoscalerError::Transport(format!(
+                    "HTTP line exceeded max length {max_bytes} bytes"
+                )));
+            }
+            buf.extend_from_slice(avail);
+            self.reader.consume(take);
+        }
+        let s = String::from_utf8(buf).map_err(|_| {
+            AutoscalerError::Transport("non-UTF-8 HTTP header/status line".to_owned())
+        })?;
+        Ok(Some(s))
+    }
+
+    fn read_exact_bounded(&mut self, mut dst: &mut [u8]) -> Result<(), AutoscalerError> {
+        while !dst.is_empty() {
+            self.arm_read_timeout()?;
+            let n = self
+                .reader
+                .read(dst)
+                .map_err(|e| AutoscalerError::Transport(format!("HTTP body read error: {e}")))?;
+            if n == 0 {
+                return Err(AutoscalerError::Transport(
+                    "unexpected EOF reading HTTP response body".to_owned(),
+                ));
+            }
+            dst = &mut dst[n..];
+        }
+        Ok(())
+    }
+
+    fn read_to_end_bounded(&mut self, max_bytes: usize) -> Result<Vec<u8>, AutoscalerError> {
+        let mut out = Vec::new();
+        let mut chunk = [0u8; 8192];
+        loop {
+            self.arm_read_timeout()?;
+            let n = self.reader.read(&mut chunk).map_err(|e| {
+                AutoscalerError::Transport(format!("HTTP EOF-body read error: {e}"))
+            })?;
+            if n == 0 {
+                break;
+            }
+            if out.len().saturating_add(n) > max_bytes {
+                return Err(AutoscalerError::Transport(format!(
+                    "HTTP response body exceeded max {max_bytes} bytes"
+                )));
+            }
+            out.extend_from_slice(&chunk[..n]);
+        }
+        Ok(out)
+    }
+}
+
+fn read_http_response(
+    stream: TcpStream,
+    io_timeout: Duration,
+    deadline: Instant,
+) -> Result<HttpResponse, AutoscalerError> {
+    let mut reader = BoundedHttpReader::new(stream, io_timeout, deadline);
+    let Some(status_line) = reader.read_line_bounded(MAX_HTTP_LINE_BYTES)? else {
         return Err(AutoscalerError::Transport(
             "empty HTTP response (connection closed)".to_owned(),
         ));
-    }
-    let mut parts = status_line.split_whitespace();
-    let _http_ver = parts
+    };
+    let status_trimmed = status_line.trim_end_matches(['\r', '\n']);
+    let mut parts = status_trimmed.split_whitespace();
+    let http_ver = parts
         .next()
         .ok_or_else(|| AutoscalerError::Transport("missing HTTP version".to_owned()))?;
+    if http_ver != "HTTP/1.1" && http_ver != "HTTP/1.0" {
+        return Err(AutoscalerError::Transport(format!(
+            "invalid HTTP version `{http_ver}`"
+        )));
+    }
     let status_str = parts
         .next()
         .ok_or_else(|| AutoscalerError::Transport("missing HTTP status code".to_owned()))?;
+    if status_str.len() != 3 || !status_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(AutoscalerError::Transport(format!(
+            "invalid HTTP status `{status_str}`"
+        )));
+    }
     let status: u16 = status_str
         .parse()
         .map_err(|_| AutoscalerError::Transport(format!("invalid HTTP status `{status_str}`")))?;
@@ -489,28 +715,69 @@ fn read_http_response(stream: TcpStream) -> Result<HttpResponse, AutoscalerError
     let mut headers = Vec::new();
     let mut content_length: Option<usize> = None;
     let mut chunked = false;
+    let mut total_header_bytes = 0usize;
 
-    loop {
-        let mut line = String::new();
-        let read = reader.read_line(&mut line)?;
-        if read == 0 || line == "\r\n" || line == "\n" {
+    while let Some(line) = reader.read_line_bounded(MAX_HTTP_LINE_BYTES)? {
+        if line == "\r\n" || line == "\n" {
             break;
         }
-        let trimmed = line.trim_end_matches(['\r', '\n']);
-        if let Some((k, v)) = trimmed.split_once(':') {
-            let key = k.trim().to_owned();
-            let val = v.trim().to_owned();
-            if key.eq_ignore_ascii_case("content-length") {
-                content_length = Some(val.parse::<usize>().map_err(|_| {
-                    AutoscalerError::Transport(format!("invalid Content-Length `{val}`"))
-                })?);
-            } else if key.eq_ignore_ascii_case("transfer-encoding")
-                && val.to_ascii_lowercase().contains("chunked")
-            {
-                chunked = true;
-            }
-            headers.push((key, val));
+        total_header_bytes = total_header_bytes.saturating_add(line.len());
+        if total_header_bytes > MAX_HTTP_HEADER_BYTES {
+            return Err(AutoscalerError::Transport(format!(
+                "HTTP response headers exceeded {MAX_HTTP_HEADER_BYTES} bytes"
+            )));
         }
+        if headers.len() >= MAX_HTTP_HEADERS {
+            return Err(AutoscalerError::Transport(format!(
+                "HTTP response exceeded max {MAX_HTTP_HEADERS} headers"
+            )));
+        }
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        let Some((k, v)) = trimmed.split_once(':') else {
+            return Err(AutoscalerError::Transport(
+                "malformed HTTP response header line (missing ':')".to_owned(),
+            ));
+        };
+        let key = k.trim().to_owned();
+        let val = v.trim().to_owned();
+        if key.eq_ignore_ascii_case("content-length") {
+            if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(AutoscalerError::Transport(format!(
+                    "invalid Content-Length `{val}`"
+                )));
+            }
+            let parsed_len = val.parse::<usize>().map_err(|_| {
+                AutoscalerError::Transport(format!("invalid Content-Length `{val}`"))
+            })?;
+            if let Some(prev) = content_length
+                && prev != parsed_len
+            {
+                return Err(AutoscalerError::Transport(format!(
+                    "conflicting duplicate Content-Length headers ({prev} vs {parsed_len})"
+                )));
+            }
+            content_length = Some(parsed_len);
+        } else if key.eq_ignore_ascii_case("transfer-encoding")
+            && val.to_ascii_lowercase().contains("chunked")
+        {
+            chunked = true;
+        }
+        headers.push((key, val));
+    }
+
+    // RFC 9112: 1xx, 204 (No Content), and 304 (Not Modified) responses never carry a message body.
+    if (100..=199).contains(&status) || status == 204 || status == 304 {
+        return Ok(HttpResponse {
+            status,
+            headers,
+            body: Vec::new(),
+        });
+    }
+
+    if chunked && content_length.is_some() {
+        return Err(AutoscalerError::Transport(
+            "HTTP response contains both Transfer-Encoding: chunked and Content-Length".to_owned(),
+        ));
     }
 
     let body = if chunked {
@@ -522,19 +789,10 @@ fn read_http_response(stream: TcpStream) -> Result<HttpResponse, AutoscalerError
             )));
         }
         let mut buf = vec![0u8; len];
-        reader.read_exact(&mut buf)?;
+        reader.read_exact_bounded(&mut buf)?;
         buf
     } else {
-        let mut buf = Vec::new();
-        reader
-            .take((MAX_HTTP_BODY_BYTES + 1) as u64)
-            .read_to_end(&mut buf)?;
-        if buf.len() > MAX_HTTP_BODY_BYTES {
-            return Err(AutoscalerError::Transport(format!(
-                "HTTP response body exceeded max {MAX_HTTP_BODY_BYTES} bytes"
-            )));
-        }
-        buf
+        reader.read_to_end_bounded(MAX_HTTP_BODY_BYTES)?
     };
 
     Ok(HttpResponse {
@@ -544,21 +802,46 @@ fn read_http_response(stream: TcpStream) -> Result<HttpResponse, AutoscalerError
     })
 }
 
-fn read_chunked_body<R: BufRead>(reader: &mut R) -> Result<Vec<u8>, AutoscalerError> {
+fn read_chunked_body(reader: &mut BoundedHttpReader) -> Result<Vec<u8>, AutoscalerError> {
     let mut out = Vec::new();
     loop {
-        let mut size_line = String::new();
-        let n = reader.read_line(&mut size_line)?;
-        if n == 0 {
+        let Some(size_line) = reader.read_line_bounded(MAX_HTTP_LINE_BYTES)? else {
             return Err(AutoscalerError::Transport(
                 "unexpected EOF reading chunked HTTP body".to_owned(),
             ));
+        };
+        let trimmed = size_line.trim_end_matches(['\r', '\n']);
+        let size_hex = trimmed
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim_matches([' ', '\t']);
+        if size_hex.is_empty() || !size_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(AutoscalerError::Transport(format!(
+                "invalid HTTP chunk size `{size_hex}`"
+            )));
         }
-        let size_hex = size_line.trim().split(';').next().unwrap_or("").trim();
         let chunk_len = usize::from_str_radix(size_hex, 16).map_err(|_| {
-            AutoscalerError::Transport(format!("invalid HTTP chunk size `{size_hex}`"))
+            AutoscalerError::Transport(format!("overflow in HTTP chunk size `{size_hex}`"))
         })?;
         if chunk_len == 0 {
+            // Drain bounded optional trailer headers until the terminating blank line.
+            let mut terminated = false;
+            for _ in 0..=MAX_HTTP_TRAILER_LINES {
+                let Some(trailer) = reader.read_line_bounded(MAX_HTTP_LINE_BYTES)? else {
+                    terminated = true;
+                    break;
+                };
+                if trailer == "\r\n" || trailer == "\n" {
+                    terminated = true;
+                    break;
+                }
+            }
+            if !terminated {
+                return Err(AutoscalerError::Transport(format!(
+                    "chunked HTTP response exceeded max {MAX_HTTP_TRAILER_LINES} trailer lines"
+                )));
+            }
             break;
         }
         if out.len().saturating_add(chunk_len) > MAX_HTTP_BODY_BYTES {
@@ -568,9 +851,14 @@ fn read_chunked_body<R: BufRead>(reader: &mut R) -> Result<Vec<u8>, AutoscalerEr
         }
         let start = out.len();
         out.resize(start + chunk_len, 0);
-        reader.read_exact(&mut out[start..])?;
+        reader.read_exact_bounded(&mut out[start..])?;
         let mut crlf = [0u8; 2];
-        reader.read_exact(&mut crlf)?;
+        reader.read_exact_bounded(&mut crlf)?;
+        if crlf != *b"\r\n" {
+            return Err(AutoscalerError::Transport(
+                "missing CRLF terminator after HTTP chunk payload".to_owned(),
+            ));
+        }
     }
     Ok(out)
 }
@@ -623,12 +911,20 @@ pub fn parse_imds_rebalance(
 }
 
 /// Parse an AWS EventBridge EC2 Spot interruption, rebalance recommendation, or instance
-/// state-change event JSON envelope into a [`CloudEvent`].
+/// state-change event JSON string into a [`CloudEvent`].
 pub fn parse_eventbridge_event(
     body: &str,
     detected_at_unix_ms: u64,
 ) -> Result<CloudEvent, AutoscalerError> {
     let val = parse_json(body)?;
+    parse_eventbridge_value(&val, detected_at_unix_ms)
+}
+
+/// Parse a pre-parsed [`JsonValue`] EventBridge event object into a [`CloudEvent`].
+pub fn parse_eventbridge_value(
+    val: &JsonValue,
+    detected_at_unix_ms: u64,
+) -> Result<CloudEvent, AutoscalerError> {
     let source = val
         .get_str("source")
         .ok_or_else(|| AutoscalerError::Parse("EventBridge event missing `source`".to_owned()))?;
@@ -670,8 +966,6 @@ pub fn parse_eventbridge_event(
                     )
                 })?;
             let action = SpotAction::parse_aws(action_str)?;
-            // If an explicit action timestamp is provided in detail, use it; otherwise AWS emits
-            // EventBridge interruption warnings 2 minutes before interruption.
             let deadline_unix_ms = if let Some(explicit) = detail
                 .get("action-time")
                 .or_else(|| detail.get("time"))
@@ -778,7 +1072,7 @@ impl AwsDriverConfig {
 
 struct CachedImdsToken {
     token: String,
-    expires_at_ms: u64,
+    refresh_after_ms: u64,
 }
 
 struct AwsDriverState {
@@ -786,6 +1080,10 @@ struct AwsDriverState {
     worker_map: BTreeMap<CloudInstanceId, WorkerId>,
     pending_events: VecDeque<CloudEvent>,
     imds_token: Option<CachedImdsToken>,
+    /// Deduplication state for sticky IMDSv2 spot interruption notices `(action, deadline_unix_ms)`.
+    seen_imds_spot_actions: BTreeMap<CloudInstanceId, (SpotAction, u64)>,
+    /// Deduplication state for sticky IMDSv2 rebalance recommendations `notice_time_unix_ms`.
+    seen_imds_rebalances: BTreeMap<CloudInstanceId, u64>,
 }
 
 /// Clock source returning Unix epoch milliseconds (injectable for deterministic tests).
@@ -794,8 +1092,8 @@ pub type ClockFn = Arc<dyn Fn() -> u64 + Send + Sync>;
 /// Production-shaped AWS EC2 Spot / On-Demand [`CloudDriver`].
 ///
 /// Supports launching and terminating instances by shape class and capacity pool, polling
-/// IMDSv2 spot interruption notices and rebalance recommendations, consuming EventBridge
-/// events, and verifying cloud-confirmed termination via EC2 `DescribeInstances`.
+/// IMDSv2 spot interruption notices and rebalance recommendations (with sticky deduplication),
+/// consuming EventBridge events, and verifying cloud-confirmed termination via EC2 `DescribeInstances`.
 pub struct AwsDriver<T: AwsTransport = HttpAwsTransport> {
     config: AwsDriverConfig,
     transport: T,
@@ -827,8 +1125,16 @@ impl<T: AwsTransport> AwsDriver<T> {
                 worker_map: BTreeMap::new(),
                 pending_events: VecDeque::new(),
                 imds_token: None,
+                seen_imds_spot_actions: BTreeMap::new(),
+                seen_imds_rebalances: BTreeMap::new(),
             }),
         }
+    }
+
+    fn lock_state(&self) -> Result<MutexGuard<'_, AwsDriverState>, AutoscalerError> {
+        self.state
+            .lock()
+            .map_err(|_| AutoscalerError::CloudDriver("AwsDriver state lock poisoned".to_owned()))
     }
 
     pub fn config(&self) -> &AwsDriverConfig {
@@ -840,26 +1146,28 @@ impl<T: AwsTransport> AwsDriver<T> {
     }
 
     /// Associate a joined `worker_id` with its cloud `instance_id` so polled events carry `worker_id`.
-    pub fn register_worker_instance(&self, instance_id: CloudInstanceId, worker_id: WorkerId) {
-        if let Ok(mut st) = self.state.lock() {
-            st.worker_map.insert(instance_id, worker_id);
-        }
+    pub fn register_worker_instance(
+        &self,
+        instance_id: CloudInstanceId,
+        worker_id: WorkerId,
+    ) -> Result<(), AutoscalerError> {
+        let mut st = self.lock_state()?;
+        st.worker_map.insert(instance_id, worker_id);
+        Ok(())
     }
 
     /// Seed an already-running instance into the local tracking table (e.g. on controller restart).
-    pub fn track_existing_instance(&self, instance: CloudInstance) {
-        if let Ok(mut st) = self.state.lock() {
-            st.instances.insert(instance.instance_id.clone(), instance);
-        }
+    pub fn track_existing_instance(&self, instance: CloudInstance) -> Result<(), AutoscalerError> {
+        let mut st = self.lock_state()?;
+        st.instances.insert(instance.instance_id.clone(), instance);
+        Ok(())
     }
 
     /// Parse and enqueue a raw AWS EventBridge JSON payload into this driver's event stream.
     pub fn ingest_eventbridge_payload(&self, payload: &str) -> Result<CloudEvent, AutoscalerError> {
         let now = (self.clock)();
         let mut event = parse_eventbridge_event(payload, now)?;
-        let mut st = self.state.lock().map_err(|_| {
-            AutoscalerError::CloudDriver("AwsDriver state lock poisoned".to_owned())
-        })?;
+        let mut st = self.lock_state()?;
         enrich_event_worker_id(&mut event, &st.worker_map);
         if let CloudEvent::InstanceTerminated {
             ref instance_id, ..
@@ -879,11 +1187,7 @@ impl<T: AwsTransport> AwsDriver<T> {
         let Some(ref imds_base) = self.config.imds_endpoint else {
             return Ok(None);
         };
-        let instance_id = self
-            .config
-            .local_instance_id
-            .clone()
-            .unwrap_or_else(|| CloudInstanceId::new("i-local"));
+        let instance_id = self.local_instance_id();
         let resp = self.imds_get(imds_base, "/latest/meta-data/spot/instance-action")?;
         if resp.status == 404 {
             return Ok(None);
@@ -896,9 +1200,8 @@ impl<T: AwsTransport> AwsDriver<T> {
         }
         let now = (self.clock)();
         let mut notice = parse_imds_spot_action(instance_id, resp.body_str()?, now)?;
-        if let Ok(st) = self.state.lock() {
-            notice.worker_id = st.worker_map.get(&notice.instance_id).copied();
-        }
+        let st = self.lock_state()?;
+        notice.worker_id = st.worker_map.get(&notice.instance_id).copied();
         Ok(Some(notice))
     }
 
@@ -909,11 +1212,7 @@ impl<T: AwsTransport> AwsDriver<T> {
         let Some(ref imds_base) = self.config.imds_endpoint else {
             return Ok(None);
         };
-        let instance_id = self
-            .config
-            .local_instance_id
-            .clone()
-            .unwrap_or_else(|| CloudInstanceId::new("i-local"));
+        let instance_id = self.local_instance_id();
         let resp = self.imds_get(
             imds_base,
             "/latest/meta-data/events/recommendations/rebalance",
@@ -928,10 +1227,16 @@ impl<T: AwsTransport> AwsDriver<T> {
             )));
         }
         let mut rec = parse_imds_rebalance(instance_id, resp.body_str()?)?;
-        if let Ok(st) = self.state.lock() {
-            rec.worker_id = st.worker_map.get(&rec.instance_id).copied();
-        }
+        let st = self.lock_state()?;
+        rec.worker_id = st.worker_map.get(&rec.instance_id).copied();
         Ok(Some(rec))
+    }
+
+    fn local_instance_id(&self) -> CloudInstanceId {
+        self.config
+            .local_instance_id
+            .clone()
+            .unwrap_or_else(|| CloudInstanceId::new("i-local"))
     }
 
     fn imds_get(&self, base: &str, path: &str) -> Result<HttpResponse, AutoscalerError> {
@@ -944,7 +1249,8 @@ impl<T: AwsTransport> AwsDriver<T> {
             body: Vec::new(),
         })?;
         if resp.status == 401 {
-            // Token expired or rejected: refresh once and retry.
+            // Invalidate cached token immediately before attempting refresh (M8).
+            self.lock_state()?.imds_token = None;
             let fresh_token = self.get_or_refresh_imds_token(base, true)?;
             return self.transport.send(&HttpRequest {
                 method: HttpMethod::Get,
@@ -962,12 +1268,13 @@ impl<T: AwsTransport> AwsDriver<T> {
         force_refresh: bool,
     ) -> Result<String, AutoscalerError> {
         let now = (self.clock)();
-        if !force_refresh
-            && let Ok(st) = self.state.lock()
-            && let Some(ref cached) = st.imds_token
-            && now.saturating_add(5_000) < cached.expires_at_ms
-        {
-            return Ok(cached.token.clone());
+        if !force_refresh {
+            let st = self.lock_state()?;
+            if let Some(ref cached) = st.imds_token
+                && now < cached.refresh_after_ms
+            {
+                return Ok(cached.token.clone());
+            }
         }
 
         let ttl_secs = self.config.imds_token_ttl_secs.clamp(1, 21_600);
@@ -988,17 +1295,22 @@ impl<T: AwsTransport> AwsDriver<T> {
             )));
         }
         let token = resp.body_str()?.trim().to_owned();
-        if token.is_empty() {
+        if token.is_empty() || token.bytes().any(|b| b < 0x20 || b == 0x7F) {
             return Err(AutoscalerError::Parse(
-                "IMDSv2 returned empty session token".to_owned(),
+                "IMDSv2 returned empty or invalid session token".to_owned(),
             ));
         }
-        if let Ok(mut st) = self.state.lock() {
-            st.imds_token = Some(CachedImdsToken {
-                token: token.clone(),
-                expires_at_ms: now.saturating_add(u64::from(ttl_secs) * 1000),
-            });
-        }
+
+        // Proportional refresh margin so short TTLs (1..=5s) still cache effectively (M8).
+        let ttl_ms = u64::from(ttl_secs) * 1000;
+        let margin_ms = 5_000u64.min(ttl_ms / 2);
+        let refresh_after_ms = now.saturating_add(ttl_ms.saturating_sub(margin_ms));
+
+        let mut st = self.lock_state()?;
+        st.imds_token = Some(CachedImdsToken {
+            token: token.clone(),
+            refresh_after_ms,
+        });
         Ok(token)
     }
 
@@ -1034,15 +1346,16 @@ impl<T: AwsTransport> AwsDriver<T> {
         let now = (self.clock)();
         let mut out = Vec::with_capacity(raw_events.len());
         for ev in raw_events {
-            let ev_str = match ev {
-                JsonValue::String(s) => s.clone(),
+            match ev {
+                JsonValue::String(s) => out.push(parse_eventbridge_event(s, now)?),
+                JsonValue::Object(_) => out.push(parse_eventbridge_value(ev, now)?),
                 _ => {
                     return Err(AutoscalerError::Parse(
-                        "EventBridge `events` entries must be JSON event strings".to_owned(),
+                        "EventBridge `events` entries must be JSON event objects or JSON strings"
+                            .to_owned(),
                     ));
                 }
-            };
-            out.push(parse_eventbridge_event(&ev_str, now)?);
+            }
         }
         Ok(out)
     }
@@ -1136,10 +1449,9 @@ impl<T: AwsTransport> CloudDriver for AwsDriver<T> {
             });
         }
 
-        if let Ok(mut st) = self.state.lock() {
-            for inst in &launched {
-                st.instances.insert(inst.instance_id.clone(), inst.clone());
-            }
+        let mut st = self.lock_state()?;
+        for inst in &launched {
+            st.instances.insert(inst.instance_id.clone(), inst.clone());
         }
         Ok(launched)
     }
@@ -1195,20 +1507,17 @@ impl<T: AwsTransport> CloudDriver for AwsDriver<T> {
             terminated.push(CloudInstanceId::new(id));
         }
 
-        if let Ok(mut st) = self.state.lock() {
-            for id in &terminated {
-                if let Some(inst) = st.instances.get_mut(id) {
-                    inst.state = InstanceState::Terminated;
-                }
+        let mut st = self.lock_state()?;
+        for id in &terminated {
+            if let Some(inst) = st.instances.get_mut(id) {
+                inst.state = InstanceState::Terminated;
             }
         }
         Ok(terminated)
     }
 
     fn list_instances(&self) -> Result<Vec<CloudInstance>, AutoscalerError> {
-        let st = self.state.lock().map_err(|_| {
-            AutoscalerError::CloudDriver("AwsDriver state lock poisoned".to_owned())
-        })?;
+        let st = self.lock_state()?;
         Ok(st
             .instances
             .values()
@@ -1219,16 +1528,45 @@ impl<T: AwsTransport> CloudDriver for AwsDriver<T> {
 
     fn poll_events(&self) -> Result<Vec<CloudEvent>, AutoscalerError> {
         let mut events = Vec::new();
-        if let Some(notice) = self.poll_imds_spot_action()? {
-            events.push(CloudEvent::ReclaimNotice(notice));
-        }
-        if let Some(rec) = self.poll_imds_rebalance()? {
-            events.push(CloudEvent::RebalanceRecommendation(rec));
-        }
+        let local_id = self.local_instance_id();
+
+        let imds_notice = self.poll_imds_spot_action()?;
+        let imds_rebalance = self.poll_imds_rebalance()?;
         let mut eb_http = self.poll_eventbridge_http()?;
-        let mut st = self.state.lock().map_err(|_| {
-            AutoscalerError::CloudDriver("AwsDriver state lock poisoned".to_owned())
-        })?;
+
+        let mut st = self.lock_state()?;
+
+        // Deduplicate sticky IMDSv2 spot interruption notices per `(instance_id, action, deadline)` (B2).
+        match imds_notice {
+            Some(notice) => {
+                let sig = (notice.action, notice.deadline_unix_ms);
+                if st.seen_imds_spot_actions.get(&notice.instance_id) != Some(&sig) {
+                    st.seen_imds_spot_actions
+                        .insert(notice.instance_id.clone(), sig);
+                    events.push(CloudEvent::ReclaimNotice(notice));
+                }
+            }
+            None if self.config.imds_endpoint.is_some() => {
+                st.seen_imds_spot_actions.remove(&local_id);
+            }
+            None => {}
+        }
+
+        // Deduplicate sticky IMDSv2 rebalance recommendations per `(instance_id, notice_time)` (B2).
+        match imds_rebalance {
+            Some(rec) => {
+                if st.seen_imds_rebalances.get(&rec.instance_id) != Some(&rec.notice_time_unix_ms) {
+                    st.seen_imds_rebalances
+                        .insert(rec.instance_id.clone(), rec.notice_time_unix_ms);
+                    events.push(CloudEvent::RebalanceRecommendation(rec));
+                }
+            }
+            None if self.config.imds_endpoint.is_some() => {
+                st.seen_imds_rebalances.remove(&local_id);
+            }
+            None => {}
+        }
+
         for ev in &mut eb_http {
             enrich_event_worker_id(ev, &st.worker_map);
             if let CloudEvent::InstanceTerminated {
@@ -1266,84 +1604,79 @@ impl<T: AwsTransport> CloudDriver for AwsDriver<T> {
         })?;
         let now = (self.clock)();
 
-        if resp.status == 404 {
-            // EC2 returns InvalidInstanceID.NotFound once a terminated instance ages out of DescribeInstances.
-            if let Ok(mut st) = self.state.lock()
-                && let Some(inst) = st.instances.get_mut(instance_id)
+        // Only treat EC2 `InvalidInstanceID.NotFound` in a parsed JSON body as confirmed
+        // terminated (never blindly trust bare HTTP 404 from an unknown endpoint/proxy; B3).
+        if matches!(resp.status, 200 | 400 | 404) {
+            if let Ok(body_str) = resp.body_str()
+                && let Ok(parsed) = parse_json(body_str)
             {
-                inst.state = InstanceState::Terminated;
+                if parsed.get_str("errorCode") == Some("InvalidInstanceID.NotFound") {
+                    let mut st = self.lock_state()?;
+                    if let Some(inst) = st.instances.get_mut(instance_id) {
+                        inst.state = InstanceState::Terminated;
+                    }
+                    return Ok(TerminationConfirmation {
+                        instance_id: instance_id.clone(),
+                        confirmed_terminated: true,
+                        state: InstanceState::Terminated,
+                        checked_at_unix_ms: now,
+                        reason: Some("InvalidInstanceID.NotFound".to_owned()),
+                    });
+                }
+                if resp.status == 200 {
+                    let items = parsed
+                        .get("instances")
+                        .and_then(JsonValue::as_array)
+                        .ok_or_else(|| {
+                            AutoscalerError::Parse(
+                                "EC2 DescribeInstances response missing `instances`".to_owned(),
+                            )
+                        })?;
+                    let Some(entry) = items
+                        .iter()
+                        .find(|item| item.get_str("instanceId") == Some(instance_id.as_str()))
+                    else {
+                        return Err(AutoscalerError::CloudDriver(format!(
+                            "EC2 DescribeInstances response omitted instance `{}`",
+                            instance_id.as_str()
+                        )));
+                    };
+
+                    let state_str = entry.get_str("state").ok_or_else(|| {
+                        AutoscalerError::Parse(
+                            "EC2 DescribeInstances entry missing `state`".to_owned(),
+                        )
+                    })?;
+                    let state = InstanceState::parse_ec2(state_str)?;
+                    let reason = entry.get_str("reason").map(str::to_owned);
+                    let confirmed_terminated = state == InstanceState::Terminated;
+
+                    let mut st = self.lock_state()?;
+                    if let Some(inst) = st.instances.get_mut(instance_id) {
+                        inst.state = state;
+                    }
+
+                    return Ok(TerminationConfirmation {
+                        instance_id: instance_id.clone(),
+                        confirmed_terminated,
+                        state,
+                        checked_at_unix_ms: now,
+                        reason,
+                    });
+                }
+            } else if resp.status == 200 {
+                return Err(AutoscalerError::Parse(
+                    "EC2 DescribeInstances HTTP 200 response was not valid JSON".to_owned(),
+                ));
             }
-            return Ok(TerminationConfirmation {
-                instance_id: instance_id.clone(),
-                confirmed_terminated: true,
-                state: InstanceState::Terminated,
-                checked_at_unix_ms: now,
-                reason: Some("InvalidInstanceID.NotFound".to_owned()),
-            });
-        }
-        if resp.status != 200 {
-            // Never claim confirmed_terminated on 5xx / throttling / transient errors!
-            return Err(AutoscalerError::Transport(format!(
-                "EC2 DescribeInstances failed with HTTP {}: {}",
-                resp.status,
-                String::from_utf8_lossy(&resp.body)
-            )));
         }
 
-        let parsed = parse_json(resp.body_str()?)?;
-        if parsed.get_str("errorCode") == Some("InvalidInstanceID.NotFound") {
-            if let Ok(mut st) = self.state.lock()
-                && let Some(inst) = st.instances.get_mut(instance_id)
-            {
-                inst.state = InstanceState::Terminated;
-            }
-            return Ok(TerminationConfirmation {
-                instance_id: instance_id.clone(),
-                confirmed_terminated: true,
-                state: InstanceState::Terminated,
-                checked_at_unix_ms: now,
-                reason: Some("InvalidInstanceID.NotFound".to_owned()),
-            });
-        }
-
-        let items = parsed
-            .get("instances")
-            .and_then(JsonValue::as_array)
-            .ok_or_else(|| {
-                AutoscalerError::Parse(
-                    "EC2 DescribeInstances response missing `instances`".to_owned(),
-                )
-            })?;
-        let Some(entry) = items
-            .iter()
-            .find(|item| item.get_str("instanceId") == Some(instance_id.as_str()))
-        else {
-            return Err(AutoscalerError::CloudDriver(format!(
-                "EC2 DescribeInstances response omitted instance `{}`",
-                instance_id.as_str()
-            )));
-        };
-
-        let state_str = entry.get_str("state").ok_or_else(|| {
-            AutoscalerError::Parse("EC2 DescribeInstances entry missing `state`".to_owned())
-        })?;
-        let state = InstanceState::parse_ec2(state_str)?;
-        let reason = entry.get_str("reason").map(str::to_owned);
-        let confirmed_terminated = state == InstanceState::Terminated;
-
-        if let Ok(mut st) = self.state.lock()
-            && let Some(inst) = st.instances.get_mut(instance_id)
-        {
-            inst.state = state;
-        }
-
-        Ok(TerminationConfirmation {
-            instance_id: instance_id.clone(),
-            confirmed_terminated,
-            state,
-            checked_at_unix_ms: now,
-            reason,
-        })
+        // Bare 404, non-NotFound 400, 5xx, throttling, or proxy errors NEVER claim terminated.
+        Err(AutoscalerError::Transport(format!(
+            "EC2 DescribeInstances failed with HTTP {}: {}",
+            resp.status,
+            String::from_utf8_lossy(&resp.body)
+        )))
     }
 }
 
@@ -1435,6 +1768,20 @@ mod tests {
             }
             other => panic!("unexpected event: {other:?}"),
         }
+    }
+
+    #[test]
+    fn parse_http_url_supports_query_without_slash_and_rejects_crlf() {
+        let parsed = parse_http_url("http://127.0.0.1:8080?a=1&b=2").unwrap();
+        assert_eq!(parsed.host, "127.0.0.1");
+        assert_eq!(parsed.port, 8080);
+        assert_eq!(parsed.path_and_query, "/?a=1&b=2");
+
+        assert!(parse_http_url("http://127.0.0.1:8080/foo HTTP/1.1\r\nX-Injected: 1").is_err());
+        assert!(validate_http_header_name("").is_err());
+        assert!(validate_http_header_name("Bad:Name").is_err());
+        assert!(validate_http_header_name("Bad Name").is_err());
+        assert!(validate_http_header_value("ok\r\nInjected: 1").is_err());
     }
 
     #[test]

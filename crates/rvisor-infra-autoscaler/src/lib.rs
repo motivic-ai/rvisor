@@ -17,29 +17,31 @@ pub use cloud::{
     AWS_SPOT_DEFAULT_NOTICE_MS, AwsDriver, AwsDriverConfig, AwsTransport, ClockFn, CloudDriver,
     CloudEvent, CloudInstance, CloudInstanceId, HttpAwsTransport, HttpMethod, HttpRequest,
     HttpResponse, InstanceState, NoticeSource, RebalanceRecommendation, ReclaimNotice, SpotAction,
-    StaticDriver, TerminationConfirmation, parse_eventbridge_event, parse_imds_rebalance,
-    parse_imds_spot_action,
+    StaticDriver, TerminationConfirmation, parse_eventbridge_event, parse_eventbridge_value,
+    parse_imds_rebalance, parse_imds_spot_action,
 };
 pub use drain::{
     CommittedPass, CordonAck, DEFAULT_DRAIN_RESERVE_MS, DEFAULT_MIN_REBALANCE_PASS_INTERVAL_MS,
     DrainBackend, DrainConfig, DrainOrchestrator, DrainReport, DrainTrigger, DrainTriggerKind,
     ExposureBudget, HardLossTrigger, HostedJob, JobDrainDisposition, JobDrainOutcome,
     MaintenanceKind, MaintenanceNotice, PreemptionDemand, RebalanceOutcome, SnapshotUploadOutcome,
-    SourceWorkerState, WorkerDrainTarget,
+    SourceWorkerState, WorkerDrainLifecycle, WorkerDrainTarget,
 };
 pub use error::AutoscalerError;
 pub use host::{AutoscalerHost, CloudEventOutcome, ReconcileOutcome};
 pub use json::{JsonValue, format_rfc3339_unix_ms, json_quote, parse_json, parse_rfc3339_unix_ms};
 pub use policy::{
-    ClassTraceEntry, SCALE_PLUGIN_ABI_VERSION, ScaleAction, ScaleDecision, ScalePluginAdapter,
-    ScalePluginRuntime, ScalePolicy, ScaleReason, ScaleTrace, ShadowComparison, ShadowPolicyRunner,
-    TargetBandConfig, TargetBandScalePolicy, decode_fleet_signals, decode_scale_decision,
-    encode_fleet_signals, encode_scale_decision,
+    ClassTraceEntry, MAX_PLUGIN_ACTIONS, MAX_PLUGIN_CLASSES, MAX_PLUGIN_FRAME_BYTES,
+    MAX_PLUGIN_STRING_LEN, MAX_PLUGIN_TRACE_ENTRIES, SCALE_PLUGIN_ABI_VERSION, ScaleAction,
+    ScaleDecision, ScalePluginAdapter, ScalePluginRuntime, ScalePolicy, ScaleReason, ScaleTrace,
+    ShadowComparison, ShadowPolicyRunner, TargetBandConfig, TargetBandScalePolicy,
+    decode_fleet_signals, decode_scale_decision, encode_fleet_signals, encode_scale_decision,
 };
 pub use rollout::{
     EventClassification, RolloutAction, RolloutConfig, RolloutController, RolloutPhase,
     RolloutStatus, RolloutSummary, WorkerEvent, WorkerRolloutState,
 };
 pub use signals::{
-    CapacityPool, ClassSignals, FleetSignals, GpuClassSpec, Locality, LocalityTier, ShapeClassSpec,
+    CapacityPool, ClassSignals, FleetSignals, GpuClassSpec, HardwareProfile, Locality,
+    LocalityTier, ShapeClassSpec,
 };

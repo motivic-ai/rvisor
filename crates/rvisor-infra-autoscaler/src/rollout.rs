@@ -7,6 +7,8 @@
 //! - Real worker-build health failures or crashes DO halt and roll back the rollout.
 //! - In-place upgrades NEVER start on a worker that already has an active reclaim notice,
 //!   rebalance cordon, or drain in progress.
+//! - Rollouts never falsely complete while the eligible in-place cohort is empty or while
+//!   temporarily draining/cordoned on-demand workers remain on `previous_build` (M6).
 //! - Supports upgrade-by-turnover on reclaimable pools (`spot.md`: "on reclaimable pools the
 //!   cheapest worker upgrade is none"), with an opt-in urgent in-place override.
 
@@ -207,6 +209,7 @@ pub struct RolloutSummary {
     pub target_build: Digest,
     pub previous_build: Digest,
     pub upgraded_workers: usize,
+    pub failed_workers: usize,
     pub real_failures: u32,
     pub ignored_spot_churn_events: u32,
     pub active_notice_workers: usize,
@@ -220,8 +223,11 @@ pub struct RolloutController {
     target_build: Digest,
     status: RolloutStatus,
     upgraded_workers: BTreeSet<WorkerId>,
+    /// Workers that failed health checks or crashed on `target_build` (kept distinct from `upgraded_workers`; Minor 5).
+    failed_workers: BTreeSet<WorkerId>,
+    /// Deduplicated set of workers for which an upgrade was attempted (prevents failure-rate dilution; M6).
+    attempted_workers: BTreeSet<WorkerId>,
     healthy_target_observations: u32,
-    attempted_upgrades: u32,
     real_failures: u32,
     ignored_spot_churn_events: u32,
     notice_blocked_workers: BTreeSet<WorkerId>,
@@ -248,8 +254,9 @@ impl RolloutController {
             target_build,
             status: RolloutStatus::InProgress { phase_index: 0 },
             upgraded_workers: BTreeSet::new(),
+            failed_workers: BTreeSet::new(),
+            attempted_workers: BTreeSet::new(),
             healthy_target_observations: 0,
-            attempted_upgrades: 0,
             real_failures: 0,
             ignored_spot_churn_events: 0,
             notice_blocked_workers: BTreeSet::new(),
@@ -268,6 +275,7 @@ impl RolloutController {
             target_build: self.target_build,
             previous_build: self.previous_build,
             upgraded_workers: self.upgraded_workers.len(),
+            failed_workers: self.failed_workers.len(),
             real_failures: self.real_failures,
             ignored_spot_churn_events: self.ignored_spot_churn_events,
             active_notice_workers: self.notice_blocked_workers.len(),
@@ -301,7 +309,9 @@ impl RolloutController {
                 if build != self.target_build {
                     return EventClassification::UnrelatedBuild;
                 }
+                self.failed_workers.remove(&worker_id);
                 self.upgraded_workers.insert(worker_id);
+                self.attempted_workers.insert(worker_id);
                 self.healthy_target_observations =
                     self.healthy_target_observations.saturating_add(1);
                 EventClassification::Success
@@ -314,7 +324,9 @@ impl RolloutController {
                 if build != self.target_build {
                     return EventClassification::UnrelatedBuild;
                 }
-                self.upgraded_workers.insert(worker_id);
+                self.upgraded_workers.remove(&worker_id);
+                self.failed_workers.insert(worker_id);
+                self.attempted_workers.insert(worker_id);
                 self.record_real_failure(format!(
                     "worker {worker_id} health check failed on target build: {reason}"
                 ));
@@ -328,7 +340,9 @@ impl RolloutController {
                 if build != self.target_build {
                     return EventClassification::UnrelatedBuild;
                 }
-                self.upgraded_workers.insert(worker_id);
+                self.upgraded_workers.remove(&worker_id);
+                self.failed_workers.insert(worker_id);
+                self.attempted_workers.insert(worker_id);
                 self.record_real_failure(format!(
                     "worker {worker_id} crashed on target build with exit code {exit_code}"
                 ));
@@ -348,8 +362,7 @@ impl RolloutController {
                 self.real_failures > self.config.max_canary_failures
             }
             Some(RolloutPhase::Percentage { .. }) => {
-                let denom = self
-                    .attempted_upgrades
+                let denom = (self.attempted_workers.len() as u32)
                     .max(self.upgraded_workers.len() as u32)
                     .max(self.real_failures)
                     .max(1);
@@ -376,12 +389,15 @@ impl RolloutController {
     pub fn plan_step(&mut self, fleet: &[WorkerRolloutState]) -> Vec<RolloutAction> {
         let mut actions = Vec::new();
 
-        // Sync live workers on target_build into upgraded_workers (e.g. newly booted spot turnover
-        // instances that already started on the new bundle!).
+        // Sync live workers on target_build into upgraded_workers (excluding failed or in-flight workers).
         let live_ids: BTreeSet<WorkerId> = fleet.iter().map(|w| w.worker_id).collect();
         self.upgraded_workers.retain(|id| live_ids.contains(id));
         for w in fleet {
-            if w.current_build == self.target_build && w.healthy && !w.in_flight_upgrade {
+            if w.current_build == self.target_build
+                && w.healthy
+                && !w.in_flight_upgrade
+                && !self.failed_workers.contains(&w.worker_id)
+            {
                 self.upgraded_workers.insert(w.worker_id);
             }
         }
@@ -389,13 +405,12 @@ impl RolloutController {
         match self.status {
             RolloutStatus::Completed | RolloutStatus::Halted { .. } => return actions,
             RolloutStatus::RolledBack { rollback_build, .. } => {
-                // Issue rollback for every live worker running target_build that does not have an active notice.
                 let mut sorted: Vec<&WorkerRolloutState> = fleet.iter().collect();
                 sorted.sort_by_key(|w| w.worker_id);
                 for w in sorted {
-                    if w.current_build != self.target_build
-                        || self.rollback_dispatched.contains(&w.worker_id)
-                    {
+                    let needs_rollback = w.current_build == self.target_build
+                        || self.failed_workers.contains(&w.worker_id);
+                    if !needs_rollback || self.rollback_dispatched.contains(&w.worker_id) {
                         continue;
                     }
                     if self.is_worker_notice_blocked(w) {
@@ -421,79 +436,93 @@ impl RolloutController {
 
         let mut in_place_eligible: Vec<&WorkerRolloutState> = Vec::new();
         let mut in_flight_count = 0u32;
+        let mut already_on_target_in_place = 0u32;
+        let mut pending_blocked_in_place = 0u32;
 
         for w in &sorted {
+            let defer_turnover = w.reclaimable
+                && self.config.upgrade_reclaimable_by_turnover
+                && !self.config.urgent_in_place_on_spot;
+
+            // Count in-flight upgrades strictly once (never double-counted in already_on_target; M6).
             if w.in_flight_upgrade {
-                in_flight_count = in_flight_count.saturating_add(1);
-            }
-            if w.current_build == self.target_build {
+                if !defer_turnover {
+                    in_flight_count = in_flight_count.saturating_add(1);
+                }
                 continue;
             }
+
+            if w.current_build == self.target_build {
+                if !defer_turnover && w.healthy && !self.failed_workers.contains(&w.worker_id) {
+                    already_on_target_in_place = already_on_target_in_place.saturating_add(1);
+                }
+                continue;
+            }
+
+            // Worker is still on previous_build (or older).
             // Rule from `spot.md`: NEVER start an in-place upgrade on a worker with an active notice or cordon.
             if self.is_worker_notice_blocked(w) {
                 actions.push(RolloutAction::SkipActiveNotice {
                     worker_id: w.worker_id,
                 });
+                if !defer_turnover {
+                    pending_blocked_in_place = pending_blocked_in_place.saturating_add(1);
+                }
                 continue;
             }
+
             // Reclaimable spot workers upgrade by turnover unless urgent in-place override is set.
-            if w.reclaimable
-                && self.config.upgrade_reclaimable_by_turnover
-                && !self.config.urgent_in_place_on_spot
-            {
+            if defer_turnover {
                 actions.push(RolloutAction::DeferToTurnover {
                     worker_id: w.worker_id,
                 });
                 continue;
             }
-            if w.healthy && !w.in_flight_upgrade {
+
+            if w.healthy {
                 in_place_eligible.push(w);
+            } else {
+                pending_blocked_in_place = pending_blocked_in_place.saturating_add(1);
             }
         }
 
-        // Count total in-place cohort size (already upgraded non-turnover + remaining eligible + in-flight).
-        let already_on_target_in_place = sorted
-            .iter()
-            .filter(|w| {
-                w.current_build == self.target_build
-                    && w.healthy
-                    && (!w.reclaimable
-                        || !self.config.upgrade_reclaimable_by_turnover
-                        || self.config.urgent_in_place_on_spot)
-            })
-            .count() as u32;
         let total_in_place_cohort = already_on_target_in_place
             .saturating_add(in_place_eligible.len() as u32)
             .saturating_add(in_flight_count);
 
-        // Advance phases if current phase quota is satisfied and healthy.
-        while let RolloutStatus::InProgress { phase_index } = self.status {
-            let Some(phase) = self.config.phases.get(phase_index) else {
-                self.status = RolloutStatus::Completed;
-                break;
-            };
-            let phase_target = phase_target_count(phase, total_in_place_cohort);
-            let canary_obs_ok = match phase {
-                RolloutPhase::Canary {
-                    min_healthy_observations,
-                    ..
-                } => {
-                    total_in_place_cohort == 0
-                        || self.healthy_target_observations >= *min_healthy_observations
-                }
-                RolloutPhase::Percentage { .. } => true,
-            };
+        // Advance phases only when the eligible in-place cohort is non-empty.
+        // Never declare `Completed` when `total_in_place_cohort == 0` OR while temporarily
+        // draining/cordoned/unhealthy on-demand workers remain on `previous_build` (M6).
+        if total_in_place_cohort > 0 {
+            while let RolloutStatus::InProgress { phase_index } = self.status {
+                let Some(phase) = self.config.phases.get(phase_index) else {
+                    break;
+                };
+                let phase_target = phase_target_count(phase, total_in_place_cohort);
+                let canary_obs_ok = match phase {
+                    RolloutPhase::Canary {
+                        min_healthy_observations,
+                        ..
+                    } => self.healthy_target_observations >= *min_healthy_observations,
+                    RolloutPhase::Percentage { .. } => true,
+                };
 
-            if already_on_target_in_place >= phase_target && in_flight_count == 0 && canary_obs_ok {
-                if phase_index + 1 >= self.config.phases.len() {
-                    self.status = RolloutStatus::Completed;
+                if already_on_target_in_place >= phase_target
+                    && in_flight_count == 0
+                    && canary_obs_ok
+                {
+                    if phase_index + 1 >= self.config.phases.len() {
+                        if pending_blocked_in_place == 0 {
+                            self.status = RolloutStatus::Completed;
+                        }
+                        break;
+                    }
+                    self.status = RolloutStatus::InProgress {
+                        phase_index: phase_index + 1,
+                    };
+                } else {
                     break;
                 }
-                self.status = RolloutStatus::InProgress {
-                    phase_index: phase_index + 1,
-                };
-            } else {
-                break;
             }
         }
 
@@ -512,7 +541,7 @@ impl RolloutController {
         let to_start = remaining_for_phase.min(concurrency_room) as usize;
 
         for w in in_place_eligible.into_iter().take(to_start) {
-            self.attempted_upgrades = self.attempted_upgrades.saturating_add(1);
+            self.attempted_workers.insert(w.worker_id);
             actions.push(RolloutAction::StartInPlaceUpgrade {
                 worker_id: w.worker_id,
                 target_build: self.target_build,

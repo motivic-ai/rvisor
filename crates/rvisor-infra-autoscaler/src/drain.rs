@@ -5,12 +5,17 @@
 //! - Rebalance recommendation: cordon new spawns + tighten pass interval without forced drain.
 //! - Reclaim notice with deadline `T`:
 //!   1. Cordon immediately (`drain_until_ms = T`) and flush exit outbox.
-//!   2. Batch-place all non-`Terminate` jobs preferring `VPC -> AZ -> region`.
+//!   2. Batch-place all non-`Terminate` jobs preferring `VPC -> AZ -> region` (with cross-pool
+//!      hardware-compatible spillover for `JobTier::Spot` onto `OnDemand` workers when spot
+//!      capacity is exhausted, while `JobTier::OnDemand` never sees reclaimable workers).
 //!   3. Drain smallest residue first (`dirty_bytes` ascending) via stop-snapshot + resume.
 //!   4. Zero spare capacity falls back to `stopped_with_snapshot` (never a loss).
-//!   5. Hitting `deadline - reserve` falls back to the job's last committed pass.
+//!   5. Hitting `deadline - reserve` falls back to the job's last committed pass (`Spot` only;
+//!      `OnDemand` jobs are never silently rolled back).
 //! - No-notice reclaim / hard kill: cloud-confirmed termination or lease expiration recovers
-//!   every `Move` or `Stop` job from its last committed pass (`lost == 0`, rollback <= 1 pass).
+//!   every `Spot` `Move`/`Stop` job from its last committed pass (`lost == 0`, rollback <= 1 pass).
+//! - Per-`(worker_id, lease_term)` lifecycle idempotency prevents duplicate IMDS/EventBridge
+//!   notices or late termination notifications from double-draining or rolling back migrated jobs.
 //! - On-demand preemption of spot: drives preempted spot jobs through the exact same drain engine.
 
 use std::collections::BTreeMap;
@@ -23,7 +28,7 @@ use rvisor_protocol::{
 
 use crate::cloud::{CloudDriver, CloudInstanceId, NoticeSource};
 use crate::error::AutoscalerError;
-use crate::signals::{Locality, LocalityTier};
+use crate::signals::{HardwareProfile, Locality, LocalityTier};
 
 /// Default safety reserve before reclaim deadline `T` (10 seconds).
 pub const DEFAULT_DRAIN_RESERVE_MS: u64 = 10_000;
@@ -122,6 +127,9 @@ pub struct HostedJob {
     pub job_id: JobId,
     pub tenant_id: TenantId,
     pub shape_class: ShapeClassId,
+    /// Optional pool-independent hardware compatibility profile enabling `JobTier::Spot`
+    /// spillover onto compatible `OnDemand` workers when spot capacity is exhausted (M4).
+    pub hardware: Option<HardwareProfile>,
     pub tier: JobTier,
     pub preemption_outcome: PreemptionOutcome,
     pub epoch: PlacementEpoch,
@@ -129,7 +137,7 @@ pub struct HostedJob {
     pub memory_mib: u32,
     /// Unshipped dirty residue bytes (memory + table pages + file deltas + GPU state).
     pub dirty_bytes: u64,
-    /// Whether this job's GPU/runtime state supports checkpointing (`false` -> must terminate).
+    /// Whether this job's GPU/runtime state supports checkpointing (`false` -> must terminate on Spot).
     pub checkpointable: bool,
     /// Warden build digest currently hosting the job (`spot.md` compatibility check).
     pub warden_build_digest: Digest,
@@ -142,9 +150,14 @@ pub struct HostedJob {
 }
 
 impl HostedJob {
-    /// Effective preemption outcome taking checkpointability into account (`spot.md` GPU rule).
+    /// Effective preemption outcome enforcing `spot.md` tier and checkpointability rules.
+    ///
+    /// [`JobTier::OnDemand`] jobs are never ended by preemption policy and always take `Move`
+    /// during planned drains. Non-checkpointable [`JobTier::Spot`] jobs can only take `Terminate`.
     pub fn effective_outcome(&self) -> PreemptionOutcome {
-        if !self.checkpointable {
+        if self.tier == JobTier::OnDemand {
+            PreemptionOutcome::Move
+        } else if !self.checkpointable {
             PreemptionOutcome::Terminate
         } else {
             self.preemption_outcome
@@ -172,6 +185,8 @@ pub struct SourceWorkerState {
 pub struct WorkerDrainTarget {
     pub worker_id: WorkerId,
     pub shape_class: ShapeClassId,
+    /// Optional pool-independent hardware compatibility profile (arch, KVM, GPU model/count).
+    pub hardware: Option<HardwareProfile>,
     pub locality: Locality,
     pub probe: HostProbe,
     pub draining: bool,
@@ -187,6 +202,17 @@ impl WorkerDrainTarget {
     pub fn has_warden_build(&self, build: &Digest) -> bool {
         self.probe.warden_build_digest == *build || self.available_warden_builds.contains(build)
     }
+}
+
+/// Per-`(worker_id, lease_term)` lifecycle state tracked by [`DrainOrchestrator`] for idempotency (B2).
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub enum WorkerDrainLifecycle {
+    /// Early rebalance recommendation processed (cordoned + tightened pass interval).
+    RebalanceCordoned { tightened_pass_interval_ms: u64 },
+    /// Planned or notice-driven drain completed for this worker session.
+    Drained,
+    /// No-notice hard-kill recovery completed for this worker session.
+    Recovered,
 }
 
 /// Trigger initiating a planned or notice-driven drain.
@@ -274,6 +300,8 @@ pub struct RebalanceOutcome {
     pub tightened_pass_interval_ms: u64,
     /// Rebalance recommendations never force-drain active jobs (`spot.md`).
     pub drained_jobs: usize,
+    /// `true` when this worker session was already cordoned/drained/recovered (idempotent no-op).
+    pub duplicate_suppressed: bool,
 }
 
 /// Outcome of attempting to stop-snapshot and upload a job's dirty residue before the cutoff.
@@ -326,6 +354,8 @@ pub struct DrainReport {
     pub worker_id: WorkerId,
     pub trigger: DrainTriggerKind,
     pub cordoned: bool,
+    /// `true` when this worker session was already drained or recovered (idempotent no-op; B2).
+    pub duplicate_suppressed: bool,
     pub flushed_exits: u32,
     /// Total dirty residue across non-`Terminate` jobs (excluding `Terminate` per `spot.md`).
     pub exposure_bytes_excluding_terminate: u64,
@@ -335,7 +365,10 @@ pub struct DrainReport {
     pub continued_without_rollback: usize,
     pub continued_after_rollback: usize,
     pub max_rollback_age_ms: u64,
+    /// Total jobs stopped with a durable snapshot (both clean zero-rollback and rollback stops).
     pub stopped_with_snapshot: usize,
+    /// Subset of `stopped_with_snapshot` that fell back to an earlier committed pass.
+    pub stopped_with_rollback_snapshot: usize,
     pub terminated_by_policy: usize,
     pub lost: usize,
     pub total_bytes_uploaded: u64,
@@ -358,9 +391,35 @@ impl DrainReport {
         self.lost == 0 && self.total_jobs() == self.outcomes.len()
     }
 
-    /// Strict notice-drain target (`spot.md` M5 Demo 6): zero rollbacks and zero losses.
+    /// Strict notice-drain target (`spot.md` M5 Demo 6): zero rollbacks (resumed or stopped) and zero losses.
     pub fn zero_rollback_and_loss(&self) -> bool {
-        self.continued_after_rollback == 0 && self.lost == 0 && self.max_rollback_age_ms == 0
+        self.continued_after_rollback == 0
+            && self.stopped_with_rollback_snapshot == 0
+            && self.lost == 0
+            && self.max_rollback_age_ms == 0
+    }
+
+    fn suppressed_duplicate(worker_id: WorkerId, trigger: DrainTriggerKind) -> Self {
+        Self {
+            worker_id,
+            trigger,
+            cordoned: true,
+            duplicate_suppressed: true,
+            flushed_exits: 0,
+            exposure_bytes_excluding_terminate: 0,
+            exposure_within_invariant: true,
+            drain_order: Vec::new(),
+            continued_without_rollback: 0,
+            continued_after_rollback: 0,
+            max_rollback_age_ms: 0,
+            stopped_with_snapshot: 0,
+            stopped_with_rollback_snapshot: 0,
+            terminated_by_policy: 0,
+            lost: 0,
+            total_bytes_uploaded: 0,
+            elapsed_ms: 0,
+            outcomes: Vec::new(),
+        }
     }
 }
 
@@ -459,11 +518,12 @@ impl Default for DrainConfig {
 }
 
 /// Orchestrates rebalance cordons, notice-driven spot drains, on-demand preemptions,
-/// and no-notice hard-kill recoveries.
+/// and no-notice hard-kill recoveries with per-`(worker_id, lease_term)` idempotency.
 #[derive(Clone, Debug)]
 pub struct DrainOrchestrator {
     config: DrainConfig,
     next_event_id: u64,
+    worker_states: BTreeMap<(WorkerId, LeaseTerm), WorkerDrainLifecycle>,
 }
 
 impl Default for DrainOrchestrator {
@@ -477,6 +537,7 @@ impl DrainOrchestrator {
         Self {
             config,
             next_event_id: 1,
+            worker_states: BTreeMap::new(),
         }
     }
 
@@ -484,13 +545,58 @@ impl DrainOrchestrator {
         &self.config
     }
 
+    /// Return the tracked lifecycle state for `(worker_id, lease_term)`, if any.
+    pub fn worker_lifecycle(
+        &self,
+        worker_id: WorkerId,
+        lease_term: LeaseTerm,
+    ) -> Option<WorkerDrainLifecycle> {
+        self.worker_states.get(&(worker_id, lease_term)).copied()
+    }
+
+    fn is_terminal_session(&self, worker_id: WorkerId, lease_term: LeaseTerm) -> bool {
+        matches!(
+            self.worker_states.get(&(worker_id, lease_term)),
+            Some(WorkerDrainLifecycle::Drained | WorkerDrainLifecycle::Recovered)
+        )
+    }
+
     /// Handle an AWS early rebalance recommendation (`spot.md`):
     /// cordons new spawns and tightens the pass interval without killing or draining active jobs.
+    ///
+    /// Strictly idempotent per `(worker_id, lease_term)` (B2).
     pub fn handle_rebalance<B: DrainBackend>(
         &mut self,
         source: &SourceWorkerState,
         backend: &mut B,
     ) -> Result<RebalanceOutcome, AutoscalerError> {
+        let key = (source.worker_id, source.lease_term);
+        match self.worker_states.get(&key).copied() {
+            Some(WorkerDrainLifecycle::RebalanceCordoned {
+                tightened_pass_interval_ms,
+            }) => {
+                return Ok(RebalanceOutcome {
+                    worker_id: source.worker_id,
+                    cordoned: true,
+                    previous_pass_interval_ms: source.pass_interval_ms,
+                    tightened_pass_interval_ms,
+                    drained_jobs: 0,
+                    duplicate_suppressed: true,
+                });
+            }
+            Some(WorkerDrainLifecycle::Drained | WorkerDrainLifecycle::Recovered) => {
+                return Ok(RebalanceOutcome {
+                    worker_id: source.worker_id,
+                    cordoned: true,
+                    previous_pass_interval_ms: source.pass_interval_ms,
+                    tightened_pass_interval_ms: source.pass_interval_ms,
+                    drained_jobs: 0,
+                    duplicate_suppressed: true,
+                });
+            }
+            None => {}
+        }
+
         let den = self.config.rebalance_tighten_den.max(1);
         let scaled = source
             .pass_interval_ms
@@ -500,12 +606,19 @@ impl DrainOrchestrator {
             .max(self.config.min_rebalance_pass_interval_ms)
             .min(source.pass_interval_ms);
         backend.apply_rebalance_cordon(source.worker_id, tightened)?;
+        self.worker_states.insert(
+            key,
+            WorkerDrainLifecycle::RebalanceCordoned {
+                tightened_pass_interval_ms: tightened,
+            },
+        );
         Ok(RebalanceOutcome {
             worker_id: source.worker_id,
             cordoned: true,
             previous_pass_interval_ms: source.pass_interval_ms,
             tightened_pass_interval_ms: tightened,
             drained_jobs: 0,
+            duplicate_suppressed: false,
         })
     }
 
@@ -518,6 +631,37 @@ impl DrainOrchestrator {
         now_unix_ms: u64,
         backend: &mut B,
     ) -> Result<DrainReport, AutoscalerError> {
+        let mut working_targets = targets.to_vec();
+        self.drain_with_notice_mut(source, &mut working_targets, trigger, now_unix_ms, backend)
+    }
+
+    /// Like [`Self::drain_with_notice`], mutating `targets` in place so capacity deductions and
+    /// draining flags persist across concurrent multi-worker drains (M2).
+    ///
+    /// Strictly idempotent per `(worker_id, lease_term)` (B2).
+    pub fn drain_with_notice_mut<B: DrainBackend>(
+        &mut self,
+        source: &SourceWorkerState,
+        targets: &mut [WorkerDrainTarget],
+        trigger: DrainTrigger,
+        now_unix_ms: u64,
+        backend: &mut B,
+    ) -> Result<DrainReport, AutoscalerError> {
+        let key = (source.worker_id, source.lease_term);
+        if self.is_terminal_session(source.worker_id, source.lease_term) {
+            return Ok(DrainReport::suppressed_duplicate(
+                source.worker_id,
+                trigger.kind(),
+            ));
+        }
+
+        // Mark source draining in the shared target table immediately.
+        for t in targets.iter_mut() {
+            if t.worker_id == source.worker_id {
+                t.draining = true;
+            }
+        }
+
         let deadline_unix_ms = trigger.deadline_unix_ms();
         let ack =
             backend.cordon_and_flush(source.worker_id, source.lease_term, deadline_unix_ms)?;
@@ -528,7 +672,7 @@ impl DrainOrchestrator {
             )));
         }
 
-        self.execute_drain_batch(
+        let report = self.execute_drain_batch(
             source,
             &source.jobs,
             targets,
@@ -538,14 +682,18 @@ impl DrainOrchestrator {
             true,
             ack.flushed_exits,
             backend,
-        )
+        )?;
+        self.worker_states
+            .insert(key, WorkerDrainLifecycle::Drained);
+        Ok(report)
     }
 
-    /// Preempt the minimum set of [`JobTier::Spot`] jobs on `source` needed to satisfy
-    /// `demand` for incoming [`JobTier::OnDemand`] work.
+    /// Preempt the minimum set of [`JobTier::Spot`] jobs on a non-reclaimable `source` needed
+    /// to satisfy `demand` for incoming [`JobTier::OnDemand`] work.
     ///
-    /// Uses the exact same drain mechanism as a cloud spot reclaim (`spot.md`: "One mechanism, two triggers")
-    /// and never preempts [`JobTier::OnDemand`] jobs.
+    /// Uses the exact same drain mechanism as a cloud spot reclaim (`spot.md`: "One mechanism, two triggers"),
+    /// rejects reclaimable source workers, verifies total spot capacity satisfies `demand` BEFORE
+    /// evicting any jobs (M5), and never preempts [`JobTier::OnDemand`] jobs.
     pub fn preempt_spot_for_on_demand<B: DrainBackend>(
         &mut self,
         source: &SourceWorkerState,
@@ -553,6 +701,13 @@ impl DrainOrchestrator {
         demand: PreemptionDemand,
         backend: &mut B,
     ) -> Result<DrainReport, AutoscalerError> {
+        if source.reclaimable {
+            return Err(AutoscalerError::Drain(format!(
+                "worker {} is reclaimable and cannot host JobTier::OnDemand workloads",
+                source.worker_id
+            )));
+        }
+
         // Select ONLY Spot jobs: Terminate first, then Stop, then smallest-residue Move.
         let mut spot_jobs: Vec<HostedJob> = source
             .jobs
@@ -583,17 +738,21 @@ impl DrainOrchestrator {
             selected.push(job);
         }
 
-        if selected.is_empty() && (demand.needed_cpu_millis > 0 || demand.needed_memory_mib > 0) {
+        // Verify selected spot jobs actually satisfy BOTH CPU and memory demand BEFORE evicting (M5).
+        if freed_cpu < u64::from(demand.needed_cpu_millis)
+            || freed_mem < u64::from(demand.needed_memory_mib)
+        {
             return Err(AutoscalerError::Drain(format!(
-                "worker {} has no spot-tier jobs eligible for on-demand preemption",
-                source.worker_id
+                "worker {} lacks sufficient preemptible spot capacity: available ({freed_cpu} mCPU, {freed_mem} MiB) < needed ({} mCPU, {} MiB)",
+                source.worker_id, demand.needed_cpu_millis, demand.needed_memory_mib
             )));
         }
 
+        let mut working_targets = targets.to_vec();
         self.execute_drain_batch(
             source,
             &selected,
-            targets,
+            &mut working_targets,
             DrainTriggerKind::OnDemandPreemption,
             demand.deadline_unix_ms,
             demand.now_unix_ms,
@@ -607,7 +766,8 @@ impl DrainOrchestrator {
     /// for membership lease expiration (`spot.md`).
     ///
     /// Refuses recovery if the cloud provider has NOT affirmatively confirmed termination,
-    /// protecting the "at most one instance" invariant.
+    /// protecting the "at most one instance" invariant, and suppresses duplicates for sessions
+    /// already drained or recovered (B2).
     pub fn recover_on_cloud_confirmation<D: CloudDriver, B: DrainBackend>(
         &mut self,
         driver: &D,
@@ -615,6 +775,13 @@ impl DrainOrchestrator {
         targets: &[WorkerDrainTarget],
         backend: &mut B,
     ) -> Result<DrainReport, AutoscalerError> {
+        if self.is_terminal_session(source.worker_id, source.lease_term) {
+            return Ok(DrainReport::suppressed_duplicate(
+                source.worker_id,
+                DrainTriggerKind::NoNoticeCloudConfirmed,
+            ));
+        }
+
         let Some(ref instance_id) = source.instance_id else {
             return Err(AutoscalerError::Drain(format!(
                 "worker {} has no cloud instance_id for termination confirmation",
@@ -641,12 +808,27 @@ impl DrainOrchestrator {
         )
     }
 
-    /// Recover all `Move` and `Stop` jobs from their last committed pass after a no-notice hard kill
-    /// (confirmed by the cloud provider or by worker lease expiration).
+    /// Recover all `Spot` `Move` and `Stop` jobs from their last committed pass after a no-notice
+    /// hard kill (confirmed by the cloud provider or by worker lease expiration).
     pub fn recover_without_notice<B: DrainBackend>(
         &mut self,
         source: &SourceWorkerState,
         targets: &[WorkerDrainTarget],
+        trigger: HardLossTrigger,
+        backend: &mut B,
+    ) -> Result<DrainReport, AutoscalerError> {
+        let mut working_targets = targets.to_vec();
+        self.recover_without_notice_mut(source, &mut working_targets, trigger, backend)
+    }
+
+    /// Like [`Self::recover_without_notice`], mutating `targets` in place so capacity deductions
+    /// persist across concurrent multi-worker recoveries (M2).
+    ///
+    /// Strictly idempotent per `(worker_id, lease_term)` (B2).
+    pub fn recover_without_notice_mut<B: DrainBackend>(
+        &mut self,
+        source: &SourceWorkerState,
+        targets: &mut [WorkerDrainTarget],
         trigger: HardLossTrigger,
         backend: &mut B,
     ) -> Result<DrainReport, AutoscalerError> {
@@ -663,7 +845,21 @@ impl DrainOrchestrator {
             }
         };
 
-        let mut working_targets = targets.to_vec();
+        let key = (source.worker_id, source.lease_term);
+        if self.is_terminal_session(source.worker_id, source.lease_term) {
+            return Ok(DrainReport::suppressed_duplicate(
+                source.worker_id,
+                trigger_kind,
+            ));
+        }
+
+        // Mark vanished worker unavailable in shared target table.
+        for t in targets.iter_mut() {
+            if t.worker_id == source.worker_id {
+                t.draining = true;
+            }
+        }
+
         let mut non_terminate: Vec<&HostedJob> = Vec::new();
         let mut terminate_jobs: Vec<&HostedJob> = Vec::new();
         for job in &source.jobs {
@@ -679,11 +875,16 @@ impl DrainOrchestrator {
             .iter()
             .fold(0u64, |acc, j| acc.saturating_add(j.dirty_bytes));
 
-        // Batch-place Move jobs preferring nearest locality (`VPC -> AZ -> region`).
+        // Batch-place recoverable Move jobs preferring nearest locality (`VPC -> AZ -> region`).
+        let recoverable_moves: Vec<&HostedJob> = non_terminate
+            .iter()
+            .copied()
+            .filter(|j| j.tier == JobTier::Spot && j.last_committed_pass.is_some())
+            .collect();
         let placements = batch_place_moves(
             source,
-            &non_terminate,
-            &mut working_targets,
+            &recoverable_moves,
+            targets,
             self.config.allow_newer_build_during_notice,
         );
 
@@ -691,14 +892,16 @@ impl DrainOrchestrator {
             worker_id: source.worker_id,
             trigger: trigger_kind,
             cordoned: true,
+            duplicate_suppressed: false,
             flushed_exits: 0,
             exposure_bytes_excluding_terminate: exposure_bytes,
-            exposure_within_invariant: true,
+            exposure_within_invariant: false,
             drain_order: non_terminate.iter().map(|j| j.job_id).collect(),
             continued_without_rollback: 0,
             continued_after_rollback: 0,
             max_rollback_age_ms: 0,
             stopped_with_snapshot: 0,
+            stopped_with_rollback_snapshot: 0,
             terminated_by_policy: 0,
             lost: 0,
             total_bytes_uploaded: 0,
@@ -707,6 +910,21 @@ impl DrainOrchestrator {
         };
 
         for job in non_terminate {
+            // `JobTier::OnDemand` never accepts silent rollback to a spot pass (Minor 3).
+            if job.tier == JobTier::OnDemand {
+                report.lost += 1;
+                report.outcomes.push(JobDrainOutcome {
+                    job_id: job.job_id,
+                    disposition: JobDrainDisposition::Lost,
+                    dirty_bytes: job.dirty_bytes,
+                    target_worker: None,
+                    locality_tier: None,
+                    manifest: None,
+                    rollback_age_ms: 0,
+                });
+                continue;
+            }
+
             match job.last_committed_pass {
                 Some(pass) => {
                     let rollback_age_ms = recovery_ms.saturating_sub(pass.committed_at_unix_ms);
@@ -734,6 +952,7 @@ impl DrainOrchestrator {
                             } else {
                                 backend.record_stopped_with_snapshot(job, pass.manifest)?;
                                 report.stopped_with_snapshot += 1;
+                                report.stopped_with_rollback_snapshot += 1;
                                 report.outcomes.push(JobDrainOutcome {
                                     job_id: job.job_id,
                                     disposition: JobDrainDisposition::StoppedWithRollbackSnapshot,
@@ -748,6 +967,7 @@ impl DrainOrchestrator {
                         PreemptionOutcome::Stop => {
                             backend.record_stopped_with_snapshot(job, pass.manifest)?;
                             report.stopped_with_snapshot += 1;
+                            report.stopped_with_rollback_snapshot += 1;
                             report.outcomes.push(JobDrainOutcome {
                                 job_id: job.job_id,
                                 disposition: JobDrainDisposition::StoppedWithRollbackSnapshot,
@@ -789,6 +1009,11 @@ impl DrainOrchestrator {
             });
         }
 
+        // On a no-notice hard kill, notice_ms == 0; exposure is within the 0ms invariant only when
+        // nothing was lost and zero unshipped residue bytes were discarded (Minor 2).
+        report.exposure_within_invariant = report.lost == 0 && exposure_bytes == 0;
+        self.worker_states
+            .insert(key, WorkerDrainLifecycle::Recovered);
         Ok(report)
     }
 
@@ -797,7 +1022,7 @@ impl DrainOrchestrator {
         &mut self,
         source: &SourceWorkerState,
         jobs: &[HostedJob],
-        targets: &[WorkerDrainTarget],
+        targets: &mut [WorkerDrainTarget],
         trigger_kind: DrainTriggerKind,
         deadline_unix_ms: u64,
         now_unix_ms: u64,
@@ -847,12 +1072,11 @@ impl DrainOrchestrator {
             backend.notify_maintenance(source.worker_id, job.job_id, &notice)?;
         }
 
-        // Batch-place all `Move` jobs as one move batch, preferring `VPC -> AZ -> region`.
-        let mut working_targets = targets.to_vec();
+        // Batch-place all `Move` jobs as one move batch, mutating shared target capacity (M2).
         let placements = batch_place_moves(
             source,
             &non_terminate,
-            &mut working_targets,
+            targets,
             self.config.allow_newer_build_during_notice,
         );
 
@@ -864,6 +1088,7 @@ impl DrainOrchestrator {
             worker_id: source.worker_id,
             trigger: trigger_kind,
             cordoned,
+            duplicate_suppressed: false,
             flushed_exits,
             exposure_bytes_excluding_terminate: exposure_bytes,
             exposure_within_invariant: budget.within_invariant(),
@@ -872,6 +1097,7 @@ impl DrainOrchestrator {
             continued_after_rollback: 0,
             max_rollback_age_ms: 0,
             stopped_with_snapshot: 0,
+            stopped_with_rollback_snapshot: 0,
             terminated_by_policy: 0,
             lost: 0,
             total_bytes_uploaded: 0,
@@ -992,6 +1218,14 @@ fn apply_pass_fallback<B: DrainBackend>(
     backend: &mut B,
     report: &mut DrainReport,
 ) -> Result<(), AutoscalerError> {
+    // `spot.md`: On-demand jobs NEVER roll back through spot pass fallback (Minor 3).
+    if job.tier == JobTier::OnDemand {
+        return Err(AutoscalerError::Drain(format!(
+            "planned drain could not ship JobTier::OnDemand job {:?} before cutoff; refusing rollback",
+            job.job_id
+        )));
+    }
+
     match job.last_committed_pass {
         Some(pass) => {
             let rollback_age_ms = current_time_ms.saturating_sub(pass.committed_at_unix_ms);
@@ -1014,6 +1248,7 @@ fn apply_pass_fallback<B: DrainBackend>(
                     } else {
                         backend.record_stopped_with_snapshot(job, pass.manifest)?;
                         report.stopped_with_snapshot += 1;
+                        report.stopped_with_rollback_snapshot += 1;
                         report.outcomes.push(JobDrainOutcome {
                             job_id: job.job_id,
                             disposition: JobDrainDisposition::StoppedWithRollbackSnapshot,
@@ -1028,6 +1263,7 @@ fn apply_pass_fallback<B: DrainBackend>(
                 PreemptionOutcome::Stop => {
                     backend.record_stopped_with_snapshot(job, pass.manifest)?;
                     report.stopped_with_snapshot += 1;
+                    report.stopped_with_rollback_snapshot += 1;
                     report.outcomes.push(JobDrainOutcome {
                         job_id: job.job_id,
                         disposition: JobDrainDisposition::StoppedWithRollbackSnapshot,
@@ -1062,7 +1298,9 @@ fn apply_pass_fallback<B: DrainBackend>(
 struct MoveTargetScore {
     /// Nearest locality first: SameVpc (3) > SameAz (2) > SameRegion (1) > RemoteRegion (0).
     locality_closeness: u8,
-    /// For `Spot` jobs, prefer reclaimable targets within the same locality tier.
+    /// Secondary tie-break inside `SameVpc`: prefer same AZ (1) over cross-AZ (0) (M3).
+    same_az: u8,
+    /// For `Spot` jobs, prefer reclaimable targets (1) over on-demand spillover (0) within same locality (M4).
     tier_preference: u8,
     /// Spread across workers with fewer active jobs.
     inverse_active_jobs: u32,
@@ -1072,6 +1310,19 @@ struct MoveTargetScore {
     free_cpu_millis: u32,
     /// Deterministic tie-breaker favoring lowest `worker_id`.
     inverse_worker_id: u64,
+}
+
+fn is_hardware_compatible(job: &HostedJob, target: &WorkerDrainTarget) -> bool {
+    if target.shape_class == job.shape_class {
+        return true;
+    }
+    let Some(ref job_hw) = job.hardware else {
+        return false;
+    };
+    match &target.hardware {
+        Some(target_hw) => target_hw == job_hw && target_hw.matches_probe(&target.probe),
+        None => job_hw.gpu.is_none() && job_hw.matches_probe(&target.probe),
+    }
 }
 
 /// Place all `Move` jobs from `non_terminate` as a single batch, preferring `VPC -> AZ -> region`.
@@ -1089,10 +1340,7 @@ fn batch_place_moves(
         }
         let mut best: Option<(MoveTargetScore, usize, LocalityTier)> = None;
         for (idx, target) in targets.iter().enumerate() {
-            if target.worker_id == source.worker_id
-                || target.draining
-                || target.rebalance_cordoned
-                || target.shape_class != job.shape_class
+            if target.worker_id == source.worker_id || target.draining || target.rebalance_cordoned
             {
                 continue;
             }
@@ -1101,6 +1349,10 @@ fn batch_place_moves(
             }
             // Non-bypassable job-tier filter: OnDemand jobs never land on reclaimable workers.
             if job.tier == JobTier::OnDemand && target.probe.reclaimable {
+                continue;
+            }
+            // Hardware compatibility (supports cross-pool Spot -> OnDemand spillover; M4).
+            if !is_hardware_compatible(job, target) {
                 continue;
             }
             if job.region_pinned && target.locality.region != source.locality.region {
@@ -1122,12 +1374,14 @@ fn batch_place_moves(
                 LocalityTier::SameRegion => 1,
                 LocalityTier::RemoteRegion => 0,
             };
+            let same_az = u8::from(source.locality.same_az_as(&target.locality));
             let tier_preference = match job.tier {
                 JobTier::Spot => u8::from(target.probe.reclaimable),
                 JobTier::OnDemand => 0,
             };
             let score = MoveTargetScore {
                 locality_closeness,
+                same_az,
                 tier_preference,
                 inverse_active_jobs: u32::MAX - target.active_jobs,
                 free_memory_mib: target.free_memory_mib,

@@ -49,7 +49,8 @@ pub struct AutoscalerHost<P, D> {
     drain: DrainOrchestrator,
     rollout: Option<RolloutController>,
     history: BTreeMap<ShapeClassId, ClassHistory>,
-    low_util_threshold: f64,
+    /// Optional explicit low-util threshold override; when `None`, derives from `policy.low_utilization_threshold()`.
+    low_util_threshold_override: Option<f64>,
 }
 
 impl<P: ScalePolicy, D: CloudDriver> AutoscalerHost<P, D> {
@@ -60,7 +61,7 @@ impl<P: ScalePolicy, D: CloudDriver> AutoscalerHost<P, D> {
             drain: DrainOrchestrator::default(),
             rollout: None,
             history: BTreeMap::new(),
-            low_util_threshold: 0.30,
+            low_util_threshold_override: None,
         }
     }
 
@@ -70,8 +71,13 @@ impl<P: ScalePolicy, D: CloudDriver> AutoscalerHost<P, D> {
     }
 
     pub fn with_low_util_threshold(mut self, threshold: f64) -> Self {
-        self.low_util_threshold = threshold;
+        self.low_util_threshold_override = Some(threshold);
         self
+    }
+
+    pub fn low_util_threshold(&self) -> f64 {
+        self.low_util_threshold_override
+            .unwrap_or_else(|| self.policy.low_utilization_threshold())
     }
 
     pub fn attach_rollout(&mut self, rollout: RolloutController) {
@@ -106,7 +112,7 @@ impl<P: ScalePolicy, D: CloudDriver> AutoscalerHost<P, D> {
             drain: self.drain,
             rollout: self.rollout,
             history: self.history,
-            low_util_threshold: self.low_util_threshold,
+            low_util_threshold_override: self.low_util_threshold_override,
         }
     }
 
@@ -118,13 +124,16 @@ impl<P: ScalePolicy, D: CloudDriver> AutoscalerHost<P, D> {
         locality_hints: &BTreeMap<ShapeClassId, Locality>,
         termination_candidates: &BTreeMap<ShapeClassId, Vec<CloudInstanceId>>,
     ) -> Result<ReconcileOutcome, AutoscalerError> {
+        let low_threshold = self.low_util_threshold();
         // Hydrate tracked cooldowns and consecutive low-utilization counters into signals.
+        // Never increment low-utilization hysteresis while `active_workers == 0` (M7).
         for (&class_id, sig) in &mut signals.classes {
             let entry = self.history.entry(class_id).or_default();
-            let is_low = sig.queue_depth == 0
+            let is_low = sig.active_workers > 0
+                && sig.queue_depth == 0
                 && sig.refusal_count == 0
                 && sig.refusal_rate_per_sec == 0.0
-                && sig.max_utilization() < self.low_util_threshold;
+                && sig.max_utilization() < low_threshold;
             if is_low {
                 entry.consecutive_low_util_samples =
                     entry.consecutive_low_util_samples.saturating_add(1);
@@ -201,6 +210,10 @@ impl<P: ScalePolicy, D: CloudDriver> AutoscalerHost<P, D> {
 
     /// Poll `self.driver.poll_events()` and dispatch rebalance cordons, reclaim drains,
     /// cloud-confirmed hard-kill recoveries, and rollout controller non-failure notifications.
+    ///
+    /// Maintains a single mutable working target table across the entire batch and pre-marks
+    /// every noticed/cordoned/terminated worker before running any drains so concurrent multi-worker
+    /// reclaims never overcommit destination capacity or place onto a peer being reclaimed (M2).
     pub fn process_cloud_events<B: DrainBackend>(
         &mut self,
         now_unix_ms: u64,
@@ -209,6 +222,48 @@ impl<P: ScalePolicy, D: CloudDriver> AutoscalerHost<P, D> {
         backend: &mut B,
     ) -> Result<Vec<CloudEventOutcome>, AutoscalerError> {
         let events = self.driver.poll_events()?;
+        let mut working_targets = targets.to_vec();
+
+        // Pre-mark all affected workers in this batch before placing any moves (M2).
+        for event in &events {
+            match event {
+                CloudEvent::RebalanceRecommendation(rec) => {
+                    if let Some(wid) = resolve_worker_id(rec.worker_id, &rec.instance_id, sources) {
+                        for t in &mut working_targets {
+                            if t.worker_id == wid {
+                                t.rebalance_cordoned = true;
+                            }
+                        }
+                    }
+                }
+                CloudEvent::ReclaimNotice(notice) => {
+                    if let Some(wid) =
+                        resolve_worker_id(notice.worker_id, &notice.instance_id, sources)
+                    {
+                        for t in &mut working_targets {
+                            if t.worker_id == wid {
+                                t.draining = true;
+                            }
+                        }
+                    }
+                }
+                CloudEvent::InstanceTerminated {
+                    instance_id,
+                    worker_id,
+                    ..
+                } => {
+                    if let Some(wid) = resolve_worker_id(*worker_id, instance_id, sources) {
+                        for t in &mut working_targets {
+                            if t.worker_id == wid {
+                                t.draining = true;
+                            }
+                        }
+                    }
+                }
+                CloudEvent::InstanceStateChanged { .. } => {}
+            }
+        }
+
         let mut outcomes = Vec::with_capacity(events.len());
 
         for event in events {
@@ -228,10 +283,17 @@ impl<P: ScalePolicy, D: CloudDriver> AutoscalerHost<P, D> {
                     if let Some(ref mut rollout) = self.rollout {
                         rollout.observe_event(WorkerEvent::RebalanceRecommendation { worker_id });
                     }
-                    if let Some(source) = sources.get(&worker_id) {
-                        let res = self.drain.handle_rebalance(source, backend)?;
-                        outcomes.push(CloudEventOutcome::Rebalance(res));
-                    }
+                    let Some(source) = sources.get(&worker_id) else {
+                        outcomes.push(CloudEventOutcome::Ignored {
+                            description: format!(
+                                "rebalance for worker {worker_id} ({}) absent from sources",
+                                rec.instance_id.as_str()
+                            ),
+                        });
+                        continue;
+                    };
+                    let res = self.drain.handle_rebalance(source, backend)?;
+                    outcomes.push(CloudEventOutcome::Rebalance(res));
                 }
                 CloudEvent::ReclaimNotice(notice) => {
                     let Some(worker_id) =
@@ -251,19 +313,26 @@ impl<P: ScalePolicy, D: CloudDriver> AutoscalerHost<P, D> {
                             deadline_unix_ms: notice.deadline_unix_ms,
                         });
                     }
-                    if let Some(source) = sources.get(&worker_id) {
-                        let report = self.drain.drain_with_notice(
-                            source,
-                            targets,
-                            DrainTrigger::SpotReclaimNotice {
-                                deadline_unix_ms: notice.deadline_unix_ms,
-                                source: notice.source,
-                            },
-                            now_unix_ms,
-                            backend,
-                        )?;
-                        outcomes.push(CloudEventOutcome::ReclaimDrained(report));
-                    }
+                    let Some(source) = sources.get(&worker_id) else {
+                        outcomes.push(CloudEventOutcome::Ignored {
+                            description: format!(
+                                "reclaim notice for worker {worker_id} ({}) absent from sources",
+                                notice.instance_id.as_str()
+                            ),
+                        });
+                        continue;
+                    };
+                    let report = self.drain.drain_with_notice_mut(
+                        source,
+                        &mut working_targets,
+                        DrainTrigger::SpotReclaimNotice {
+                            deadline_unix_ms: notice.deadline_unix_ms,
+                            source: notice.source,
+                        },
+                        now_unix_ms,
+                        backend,
+                    )?;
+                    outcomes.push(CloudEventOutcome::ReclaimDrained(report));
                 }
                 CloudEvent::InstanceTerminated {
                     instance_id,
@@ -286,18 +355,25 @@ impl<P: ScalePolicy, D: CloudDriver> AutoscalerHost<P, D> {
                             instance_id: instance_id.clone(),
                         });
                     }
-                    if let Some(source) = sources.get(&wid) {
-                        let report = self.drain.recover_without_notice(
-                            source,
-                            targets,
-                            HardLossTrigger::CloudConfirmedTermination {
-                                instance_id,
-                                confirmed_at_unix_ms: terminated_at_unix_ms,
-                            },
-                            backend,
-                        )?;
-                        outcomes.push(CloudEventOutcome::HardKillRecovered(report));
-                    }
+                    let Some(source) = sources.get(&wid) else {
+                        outcomes.push(CloudEventOutcome::Ignored {
+                            description: format!(
+                                "termination for worker {wid} ({}) absent from sources",
+                                instance_id.as_str()
+                            ),
+                        });
+                        continue;
+                    };
+                    let report = self.drain.recover_without_notice_mut(
+                        source,
+                        &mut working_targets,
+                        HardLossTrigger::CloudConfirmedTermination {
+                            instance_id,
+                            confirmed_at_unix_ms: terminated_at_unix_ms,
+                        },
+                        backend,
+                    )?;
+                    outcomes.push(CloudEventOutcome::HardKillRecovered(report));
                 }
                 CloudEvent::InstanceStateChanged {
                     instance_id, state, ..

@@ -9,6 +9,9 @@ use crate::error::AutoscalerError;
 
 const MAX_JSON_DEPTH: usize = 64;
 
+/// Exact IEEE-754 value `2^64` (`18446744073709551616.0`); any `f64 >=` this value overflows `u64`.
+const U64_UPPER_BOUND_EXCLUSIVE: f64 = 18_446_744_073_709_551_616.0;
+
 /// Parsed RFC 8259 JSON value.
 #[derive(Clone, Debug, PartialEq)]
 pub enum JsonValue {
@@ -53,10 +56,17 @@ impl JsonValue {
         }
     }
 
-    /// Return this value as a `u64` if it is a non-negative finite integer.
+    /// Return this value as a `u64` if it is a non-negative finite integer strictly below `2^64`.
     pub fn as_u64(&self) -> Option<u64> {
         match self {
-            Self::Number(n) if n.is_finite() && *n >= 0.0 && n.fract() == 0.0 => Some(*n as u64),
+            Self::Number(n)
+                if n.is_finite()
+                    && *n >= 0.0
+                    && *n < U64_UPPER_BOUND_EXCLUSIVE
+                    && n.fract() == 0.0 =>
+            {
+                Some(*n as u64)
+            }
             _ => None,
         }
     }
@@ -75,6 +85,7 @@ impl JsonValue {
 /// Parse a complete RFC 8259 JSON document.
 pub fn parse_json(input: &str) -> Result<JsonValue, AutoscalerError> {
     let mut parser = JsonParser {
+        src: input,
         bytes: input.as_bytes(),
         pos: 0,
     };
@@ -112,6 +123,7 @@ pub fn json_quote(s: &str) -> String {
 }
 
 struct JsonParser<'a> {
+    src: &'a str,
     bytes: &'a [u8],
     pos: usize,
 }
@@ -179,7 +191,27 @@ impl<'a> JsonParser<'a> {
         }
         self.pos += 1;
         let mut out = String::new();
-        while let Some(b) = self.peek() {
+        loop {
+            // Bulk-copy contiguous unescaped UTF-8 runs in O(N) total time.
+            // Because `self.src` is already valid UTF-8 and `"`, `\`, and `0x00..=0x1F`
+            // are single-byte ASCII delimiters, both `run_start` and `self.pos` are
+            // guaranteed UTF-8 character boundaries.
+            let run_start = self.pos;
+            while let Some(&b) = self.bytes.get(self.pos) {
+                if b == b'"' || b == b'\\' || b < 0x20 {
+                    break;
+                }
+                self.pos += 1;
+            }
+            if self.pos > run_start {
+                out.push_str(&self.src[run_start..self.pos]);
+            }
+
+            let Some(b) = self.peek() else {
+                return Err(AutoscalerError::Parse(
+                    "unterminated JSON string".to_owned(),
+                ));
+            };
             match b {
                 b'"' => {
                     self.pos += 1;
@@ -252,22 +284,9 @@ impl<'a> JsonParser<'a> {
                         self.pos
                     )));
                 }
-                _ => {
-                    // Advance one valid UTF-8 character from the original `&str` slice.
-                    let rest = std::str::from_utf8(&self.bytes[self.pos..]).map_err(|_| {
-                        AutoscalerError::Parse("invalid UTF-8 in JSON string".to_owned())
-                    })?;
-                    let ch = rest.chars().next().ok_or_else(|| {
-                        AutoscalerError::Parse("unexpected EOF in JSON string".to_owned())
-                    })?;
-                    out.push(ch);
-                    self.pos += ch.len_utf8();
-                }
+                _ => unreachable!("bulk run stops only on '\"', '\\\\', or 0x00..=0x1F"),
             }
         }
-        Err(AutoscalerError::Parse(
-            "unterminated JSON string".to_owned(),
-        ))
     }
 
     fn parse_hex4(&mut self) -> Result<u16, AutoscalerError> {
@@ -275,10 +294,22 @@ impl<'a> JsonParser<'a> {
             AutoscalerError::Parse("truncated \\uXXXX escape in JSON string".to_owned())
         })?;
         self.pos += 4;
-        let hex_str = std::str::from_utf8(slice)
-            .map_err(|_| AutoscalerError::Parse("invalid hex digits in \\u escape".to_owned()))?;
-        u16::from_str_radix(hex_str, 16)
-            .map_err(|_| AutoscalerError::Parse(format!("invalid \\u escape `{hex_str}`")))
+        if !slice.iter().all(u8::is_ascii_hexdigit) {
+            return Err(AutoscalerError::Parse(
+                "invalid hex digits in \\uXXXX escape".to_owned(),
+            ));
+        }
+        let mut val = 0u16;
+        for &b in slice {
+            let nibble = match b {
+                b'0'..=b'9' => u16::from(b - b'0'),
+                b'a'..=b'f' => u16::from(b - b'a') + 10,
+                b'A'..=b'F' => u16::from(b - b'A') + 10,
+                _ => unreachable!("verified ascii hexdigit"),
+            };
+            val = (val << 4) | nibble;
+        }
+        Ok(val)
     }
 
     fn parse_number(&mut self) -> Result<JsonValue, AutoscalerError> {
@@ -327,8 +358,7 @@ impl<'a> JsonParser<'a> {
                 self.pos += 1;
             }
         }
-        let s = std::str::from_utf8(&self.bytes[start..self.pos])
-            .map_err(|_| AutoscalerError::Parse("invalid UTF-8 in JSON number".to_owned()))?;
+        let s = &self.src[start..self.pos];
         let num: f64 = s
             .parse()
             .map_err(|_| AutoscalerError::Parse(format!("invalid JSON number `{s}`")))?;
@@ -413,6 +443,8 @@ impl<'a> JsonParser<'a> {
 
 /// Parse an RFC 3339 timestamp (e.g. `"2026-11-29T03:05:00Z"` or `"2026-11-29T03:05:00.250+00:00"`)
 /// into Unix epoch milliseconds.
+///
+/// Operates exclusively on `&[u8]` slices so arbitrary multi-byte UTF-8 input can never panic.
 pub fn parse_rfc3339_unix_ms(input: &str) -> Result<u64, AutoscalerError> {
     let bytes = input.as_bytes();
     if bytes.len() < 20 {
@@ -431,12 +463,12 @@ pub fn parse_rfc3339_unix_ms(input: &str) -> Result<u64, AutoscalerError> {
         )));
     }
 
-    let year = parse_digits(&input[0..4], "year")? as i64;
-    let month = parse_digits(&input[5..7], "month")?;
-    let day = parse_digits(&input[8..10], "day")?;
-    let hour = parse_digits(&input[11..13], "hour")? as i64;
-    let minute = parse_digits(&input[14..16], "minute")? as i64;
-    let second = parse_digits(&input[17..19], "second")? as i64;
+    let year = parse_ascii_digits(&bytes[0..4], "year")? as i64;
+    let month = parse_ascii_digits(&bytes[5..7], "month")?;
+    let day = parse_ascii_digits(&bytes[8..10], "day")?;
+    let hour = parse_ascii_digits(&bytes[11..13], "hour")? as i64;
+    let minute = parse_ascii_digits(&bytes[14..16], "minute")? as i64;
+    let second = parse_ascii_digits(&bytes[17..19], "second")? as i64;
 
     if !(1..=12).contains(&month) {
         return Err(AutoscalerError::Parse(format!(
@@ -494,8 +526,8 @@ pub fn parse_rfc3339_unix_ms(input: &str) -> Result<u64, AutoscalerError> {
                     "malformed timezone offset in RFC 3339 timestamp `{input}`"
                 )));
             }
-            let tz_h = parse_digits(&input[idx + 1..idx + 3], "tz_hour")? as i64;
-            let tz_m = parse_digits(&input[idx + 4..idx + 6], "tz_minute")? as i64;
+            let tz_h = parse_ascii_digits(&bytes[idx + 1..idx + 3], "tz_hour")? as i64;
+            let tz_m = parse_ascii_digits(&bytes[idx + 4..idx + 6], "tz_minute")? as i64;
             if tz_h > 23 || tz_m > 59 {
                 return Err(AutoscalerError::Parse(format!(
                     "out-of-range timezone offset in RFC 3339 timestamp `{input}`"
@@ -542,14 +574,20 @@ pub fn format_rfc3339_unix_ms(unix_ms: u64) -> String {
     }
 }
 
-fn parse_digits(s: &str, field: &'static str) -> Result<u32, AutoscalerError> {
-    if !s.bytes().all(|b| b.is_ascii_digit()) {
+fn parse_ascii_digits(slice: &[u8], field: &'static str) -> Result<u32, AutoscalerError> {
+    if slice.is_empty() || !slice.iter().all(u8::is_ascii_digit) {
         return Err(AutoscalerError::Parse(format!(
-            "non-digit character in RFC 3339 {field}: `{s}`"
+            "non-digit byte in RFC 3339 {field}"
         )));
     }
-    s.parse::<u32>()
-        .map_err(|_| AutoscalerError::Parse(format!("invalid RFC 3339 {field}: `{s}`")))
+    let mut acc = 0u32;
+    for &b in slice {
+        acc = acc
+            .checked_mul(10)
+            .and_then(|v| v.checked_add(u32::from(b - b'0')))
+            .ok_or_else(|| AutoscalerError::Parse(format!("overflow in RFC 3339 {field}")))?;
+    }
+    Ok(acc)
 }
 
 fn is_leap_year(year: i64) -> bool {
@@ -597,21 +635,32 @@ mod tests {
     #[test]
     fn parses_imds_and_eventbridge_json() {
         let doc = parse_json(
-            r#"{"action": "terminate", "time": "2026-11-29T03:05:00Z", "nested": [1, true, null, "a\nb"]}"#,
+            r#"{"action": "terminate", "time": "2026-11-29T03:05:00Z", "nested": [1, true, null, "a\nb", "café"]}"#,
         )
         .expect("parse valid json");
         assert_eq!(doc.get_str("action"), Some("terminate"));
         assert_eq!(doc.get_str("time"), Some("2026-11-29T03:05:00Z"));
         let arr = doc.get("nested").and_then(JsonValue::as_array).unwrap();
-        assert_eq!(arr.len(), 4);
+        assert_eq!(arr.len(), 5);
         assert_eq!(arr[0].as_u64(), Some(1));
         assert_eq!(arr[1].as_bool(), Some(true));
         assert_eq!(arr[2], JsonValue::Null);
         assert_eq!(arr[3].as_str(), Some("a\nb"));
+        assert_eq!(arr[4].as_str(), Some("café"));
     }
 
     #[test]
-    fn rfc3339_roundtrip_and_offsets() {
+    fn rejects_plus_in_unicode_escape_and_overflowing_u64() {
+        assert!(parse_json(r#""\u+041""#).is_err());
+        assert!(parse_json(r#""\u-041""#).is_err());
+        let huge = parse_json("1e30").unwrap();
+        assert_eq!(huge.as_u64(), None);
+        let two_64 = parse_json("18446744073709551616").unwrap();
+        assert_eq!(two_64.as_u64(), None);
+    }
+
+    #[test]
+    fn rfc3339_roundtrip_offsets_and_utf8_safety() {
         assert_eq!(parse_rfc3339_unix_ms("1970-01-01T00:00:00Z").unwrap(), 0);
         assert_eq!(
             parse_rfc3339_unix_ms("2024-02-29T12:30:45.500Z").unwrap(),
@@ -628,5 +677,8 @@ mod tests {
         );
         // Invalid leap day in non-leap year rejected
         assert!(parse_rfc3339_unix_ms("2025-02-29T00:00:00Z").is_err());
+        // Multi-byte UTF-8 inside digit slices must return Err without panicking (B4).
+        assert!(parse_rfc3339_unix_ms("2026-11-29T03:05:0\u{00e9}Z").is_err());
+        assert!(parse_rfc3339_unix_ms("2026-11-29T03:05:00+0\u{00e9}:00").is_err());
     }
 }
