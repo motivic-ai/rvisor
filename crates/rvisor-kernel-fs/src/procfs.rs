@@ -30,7 +30,9 @@ use rvisor_kernel_mm::VmaInfo;
 use rvisor_kernel_table::{Handle, QuiescenceDomain, RegisteredThread};
 use rvisor_kernel_task::TaskTables;
 
-use crate::abi::{DT_DIR, DT_LNK, DT_REG, Dirent, MountFlags, S_IFDIR, S_IFLNK, S_IFREG};
+use crate::abi::{
+    DT_DIR, DT_LNK, DT_REG, Dirent, MountFlags, S_IFDIR, S_IFLNK, S_IFREG, major, minor,
+};
 use crate::attr::{AttrContext, AttrFileStore, AttrOps, AttrReadMode, ReadOnlyAttr};
 use crate::fd_table::FdTable;
 use crate::fs::{
@@ -75,7 +77,8 @@ const PID_FILE_MOUNTS: u16 = 9;
 const PID_FILE_CGROUP: u16 = 10;
 const PID_FILE_OOM_SCORE_ADJ: u16 = 11;
 const PID_FILE_AUXV: u16 = 12;
-const PID_FILE_KIND_COUNT: usize = 13;
+const PID_FILE_MOUNTINFO: u16 = 13;
+const PID_FILE_KIND_COUNT: usize = 14;
 
 #[inline]
 const fn encode_pid_dir(pid: u32) -> u64 {
@@ -842,10 +845,18 @@ impl ProcContext {
     }
 
     fn format_mounts(&self, thread: &RegisteredThread, out: &mut Vec<u8>) {
+        self.format_mount_table(thread, out, false);
+    }
+
+    /// `/proc/<pid>/mounts` lines, or `/proc/<pid>/mountinfo` lines when `info`
+    /// (mount ids are table indices; every mount is private and has its fs root at `/`).
+    fn format_mount_table(&self, thread: &RegisteredThread, out: &mut Vec<u8>, info: bool) {
         let Some(provider) = &self.mounts else {
             return;
         };
-        for m in provider.list_mounts(thread) {
+        let mounts = provider.list_mounts(thread);
+        let root_id = mounts.first().map_or(0, |m| m.mount.index);
+        for m in mounts {
             let source = match m.fs_type {
                 "proc" => "proc",
                 "sysfs" => "sysfs",
@@ -871,6 +882,31 @@ impl ProcContext {
                 opts.push("noexec");
             }
             opts.push("relatime");
+            if info {
+                let parent = if m.parent.is_valid() {
+                    m.parent.index
+                } else {
+                    root_id
+                };
+                let _ = writeln!(
+                    out,
+                    "{} {} {}:{} / {} {} - {} {} {}",
+                    m.mount.index,
+                    parent,
+                    major(m.dev),
+                    minor(m.dev),
+                    m.mountpoint,
+                    opts.join(","),
+                    m.fs_type,
+                    source,
+                    if m.flags.contains(MountFlags::RDONLY) {
+                        "ro"
+                    } else {
+                        "rw"
+                    }
+                );
+                continue;
+            }
             let _ = writeln!(
                 out,
                 "{} {} {} {} 0 0",
@@ -1346,6 +1382,10 @@ impl AttrOps for PidAttrNode {
                 self.ctx.format_mounts(thread, out);
                 Ok(())
             }
+            PID_FILE_MOUNTINFO => {
+                self.ctx.format_mount_table(thread, out, true);
+                Ok(())
+            }
             PID_FILE_CGROUP => {
                 out.extend_from_slice(b"0::/\n");
                 Ok(())
@@ -1433,6 +1473,7 @@ const PID_ATTR_KINDS: &[u16] = &[
     PID_FILE_CGROUP,
     PID_FILE_OOM_SCORE_ADJ,
     PID_FILE_AUXV,
+    PID_FILE_MOUNTINFO,
 ];
 
 const PID_DIR_ENTRIES: &[(&[u8], u16, u8)] = &[
@@ -1448,6 +1489,7 @@ const PID_DIR_ENTRIES: &[(&[u8], u16, u8)] = &[
     (b"cgroup", PID_FILE_CGROUP, DT_REG),
     (b"oom_score_adj", PID_FILE_OOM_SCORE_ADJ, DT_REG),
     (b"auxv", PID_FILE_AUXV, DT_REG),
+    (b"mountinfo", PID_FILE_MOUNTINFO, DT_REG),
 ];
 
 impl FsBacking for ProcFsBacking {
