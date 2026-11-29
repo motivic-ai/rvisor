@@ -1110,8 +1110,9 @@ const BUSYBOX_APPLETS: [&str; 8] = ["sh", "true", "false", "sleep", "echo", "cat
 /// Lays out the direct-mode guest root under `root`: the test binary in
 /// [`GUEST_BINS`], `helpers` (only for binaries that need them: the warden copies the
 /// root into memory at every start) in its `helpers/`, and `busybox` as `/bin/busybox`
-/// with the applets linked to it. `/tmp` needs nothing: the warden mounts a tmpfs
-/// there. Returns the test binary's guest path.
+/// with the applets linked to it, and a one-line `/etc/passwd` (`lseek_test` reads
+/// it). `/tmp` needs nothing: the warden mounts a tmpfs there. Returns the test
+/// binary's guest path.
 fn stage_guest_root(
     root: &Path,
     binary: &Path,
@@ -1129,6 +1130,9 @@ fn stage_guest_root(
             link_or_copy(&entry.path(), &helpers.join(entry.file_name()))?;
         }
     }
+    fs::create_dir_all(root.join("etc")).map_err(|e| format!("create guest /etc: {e}"))?;
+    fs::write(root.join("etc/passwd"), "root:x:0:0:root:/root:/bin/sh\n")
+        .map_err(|e| format!("write guest /etc/passwd: {e}"))?;
     if let Some(busybox) = busybox {
         let bin = root.join("bin");
         fs::create_dir_all(&bin).map_err(|e| format!("create guest /bin: {e}"))?;

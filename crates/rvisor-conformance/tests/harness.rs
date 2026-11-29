@@ -932,6 +932,7 @@ else
   test ! -e "$ROOT/conformance/helpers/exec_basic_workload"
 fi
 test -f "$ROOT/bin/busybox"
+test -s "$ROOT/etc/passwd"
 test "$(readlink "$ROOT/bin/sh")" = busybox
 test "$(readlink "$ROOT/bin/true")" = busybox
 test "$TEST_TMPDIR" = /tmp
