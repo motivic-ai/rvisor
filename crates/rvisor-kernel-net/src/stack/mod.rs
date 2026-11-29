@@ -338,6 +338,18 @@ impl NetStack {
         self.tcp.poll_readiness(sock)
     }
 
+    pub fn tcp_getsockname(&self, sock: TcpSocketId) -> Result<SocketAddr, Errno> {
+        self.tcp.getsockname(sock)
+    }
+
+    pub fn tcp_getpeername(&self, sock: TcpSocketId) -> Result<SocketAddr, Errno> {
+        self.tcp.getpeername(sock)
+    }
+
+    pub fn tcp_unread_bytes(&self, sock: TcpSocketId) -> Result<usize, Errno> {
+        self.tcp.unread_bytes(sock)
+    }
+
     // ========================================================================
     // UDP & ICMP Socket API
     // ========================================================================
@@ -406,6 +418,18 @@ impl NetStack {
         self.udp.lock().unwrap().poll_readiness(id)
     }
 
+    pub fn udp_getsockname(&self, id: UdpSocketId) -> Result<SocketAddr, Errno> {
+        self.udp.lock().unwrap().getsockname(id)
+    }
+
+    pub fn udp_getpeername(&self, id: UdpSocketId) -> Result<SocketAddr, Errno> {
+        self.udp.lock().unwrap().getpeername(id)
+    }
+
+    pub fn udp_unread_bytes(&self, id: UdpSocketId) -> Result<usize, Errno> {
+        self.udp.lock().unwrap().unread_bytes(id)
+    }
+
     pub fn udp_pmtu(&self, id: UdpSocketId) -> Option<u16> {
         self.udp.lock().unwrap().pmtu(id)
     }
@@ -450,8 +474,25 @@ impl NetStack {
         self.icmp.lock().unwrap().recv_echo(id)
     }
 
+    pub fn icmp_getsockname(&self, id: IcmpSocketId) -> Result<SocketAddr, Errno> {
+        self.icmp.lock().unwrap().getsockname(id)
+    }
+
+    pub fn icmp_poll_readiness(&self, id: IcmpSocketId) -> Readiness {
+        self.icmp.lock().unwrap().poll_readiness(id)
+    }
+
+    pub fn icmp_unread_bytes(&self, id: IcmpSocketId) -> Result<usize, Errno> {
+        self.icmp.lock().unwrap().unread_bytes(id)
+    }
+
     pub fn icmp_close(&self, id: IcmpSocketId) -> Result<(), Errno> {
         self.icmp.lock().unwrap().close(id)
+    }
+
+    /// Returns `true` if external outbound frames are currently queued for virtual NIC TX drain.
+    pub fn has_pending_tx(&self) -> bool {
+        !self.tx_queue.lock().unwrap().is_empty()
     }
 
     // ========================================================================
