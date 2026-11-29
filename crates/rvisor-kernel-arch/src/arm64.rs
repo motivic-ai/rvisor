@@ -132,6 +132,112 @@ impl CpuFeatures {
             && (baseline.dczid_el0 == 0 || self.dczid_el0 == baseline.dczid_el0)
             && (baseline.ctr_el0 == 0 || self.ctr_el0 == baseline.ctr_el0)
     }
+
+    /// What a guest on a host described by `self` is shown, and what a snapshot of it needs:
+    /// the [`hwcap::GUEST`] / [`hwcap2::GUEST`] subset of the host's bits, and the
+    /// `DCZID_EL0` / `CTR_EL0` values the guest reads directly and caches. ID registers stay 0
+    /// (no constraint): the guest is not told it may read them (`HWCAP_CPUID` is hidden).
+    pub const fn guest_view(&self) -> Self {
+        Self {
+            hwcap: self.hwcap & hwcap::GUEST,
+            hwcap2: self.hwcap2 & hwcap2::GUEST,
+            id_aa64isar0: 0,
+            id_aa64isar1: 0,
+            id_aa64pfr0: 0,
+            id_aa64pfr1: 0,
+            id_aa64mmfr0: 0,
+            id_aa64mmfr1: 0,
+            dczid_el0: self.dczid_el0,
+            ctr_el0: self.ctr_el0,
+        }
+    }
+}
+
+/// Linux arm64 `AT_HWCAP` bits (`uapi/asm/hwcap.h`) and the subset a guest is shown.
+pub mod hwcap {
+    pub const FP: u64 = 1 << 0;
+    pub const ASIMD: u64 = 1 << 1;
+    pub const EVTSTRM: u64 = 1 << 2;
+    pub const AES: u64 = 1 << 3;
+    pub const PMULL: u64 = 1 << 4;
+    pub const SHA1: u64 = 1 << 5;
+    pub const SHA2: u64 = 1 << 6;
+    pub const CRC32: u64 = 1 << 7;
+    pub const ATOMICS: u64 = 1 << 8;
+    pub const FPHP: u64 = 1 << 9;
+    pub const ASIMDHP: u64 = 1 << 10;
+    pub const CPUID: u64 = 1 << 11;
+    pub const ASIMDRDM: u64 = 1 << 12;
+    pub const JSCVT: u64 = 1 << 13;
+    pub const FCMA: u64 = 1 << 14;
+    pub const LRCPC: u64 = 1 << 15;
+    pub const DCPOP: u64 = 1 << 16;
+    pub const SHA3: u64 = 1 << 17;
+    pub const SM3: u64 = 1 << 18;
+    pub const SM4: u64 = 1 << 19;
+    pub const ASIMDDP: u64 = 1 << 20;
+    pub const SHA512: u64 = 1 << 21;
+    pub const SVE: u64 = 1 << 22;
+    pub const ASIMDFHM: u64 = 1 << 23;
+    pub const DIT: u64 = 1 << 24;
+    pub const USCAT: u64 = 1 << 25;
+    pub const ILRCPC: u64 = 1 << 26;
+    pub const FLAGM: u64 = 1 << 27;
+    pub const SSBS: u64 = 1 << 28;
+    pub const SB: u64 = 1 << 29;
+    pub const PACA: u64 = 1 << 30;
+    pub const PACG: u64 = 1 << 31;
+
+    /// Bits a guest may be shown: instructions whose only state is the general registers,
+    /// NZCV/`PSTATE` and FPSIMD, which every backend and the signal frame carry. Not shown:
+    /// `SVE` (Z/P/FFR and the vector length are not carried), `PACA`/`PACG` (the keys belong to
+    /// the host process), `CPUID` (ID registers read from EL0 are the host's), `SSBS`, `SB`.
+    pub const GUEST: u64 = FP
+        | ASIMD
+        | EVTSTRM
+        | AES
+        | PMULL
+        | SHA1
+        | SHA2
+        | CRC32
+        | ATOMICS
+        | FPHP
+        | ASIMDHP
+        | ASIMDRDM
+        | JSCVT
+        | FCMA
+        | LRCPC
+        | DCPOP
+        | SHA3
+        | SM3
+        | SM4
+        | ASIMDDP
+        | SHA512
+        | ASIMDFHM
+        | DIT
+        | USCAT
+        | ILRCPC
+        | FLAGM;
+}
+
+/// Linux arm64 `AT_HWCAP2` bits (`uapi/asm/hwcap.h`) and the subset a guest is shown.
+pub mod hwcap2 {
+    pub const DCPODP: u64 = 1 << 0;
+    pub const SVE2: u64 = 1 << 1;
+    pub const FLAGM2: u64 = 1 << 7;
+    pub const FRINT: u64 = 1 << 8;
+    pub const I8MM: u64 = 1 << 13;
+    pub const BF16: u64 = 1 << 14;
+    pub const DGH: u64 = 1 << 15;
+    pub const RNG: u64 = 1 << 16;
+    pub const BTI: u64 = 1 << 17;
+    pub const MTE: u64 = 1 << 18;
+    pub const SME: u64 = 1 << 23;
+    pub const MOPS: u64 = 1 << 43;
+
+    /// Bits a guest may be shown. Not shown: every SVE and SME bit, `BTI` (guest `PROT_BTI` is
+    /// refused), `MTE` (tags are not carried and `PROT_MTE` is refused), `MOPS`, `RNG`.
+    pub const GUEST: u64 = DCPODP | FLAGM2 | FRINT | I8MM | BF16 | DGH;
 }
 
 /// AArch64 `PSTATE` / `SPSR_EL1` mode and interrupt mask bits.
@@ -485,6 +591,55 @@ pub mod syscall {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn arm64_guest_view_keeps_stateless_bits_and_cache_geometry_only() {
+        // AT_HWCAP / AT_HWCAP2 of an Apple M3 Pro under Linux 6.12 and of a Neoverse-V1-like host.
+        let m3 = CpuFeatures {
+            hwcap: 0xefb3_ffff,
+            hwcap2: 0x0012_4181,
+            id_aa64isar0: 0x0021_1001_1021_2120,
+            id_aa64pfr0: 0x0001_0000_0011_0011,
+            dczid_el0: 4,
+            ctr_el0: 0x9444_c004,
+            ..CpuFeatures::default()
+        };
+        let g = m3.guest_view();
+        assert_eq!(
+            g.hwcap & (hwcap::CPUID | hwcap::PACA | hwcap::PACG | hwcap::SSBS),
+            0
+        );
+        assert_eq!(g.hwcap2 & (hwcap2::BTI | hwcap2::MTE), 0);
+        assert_eq!(g.hwcap & hwcap::ATOMICS, hwcap::ATOMICS);
+        assert_eq!(g.hwcap & hwcap::AES, hwcap::AES);
+        assert_eq!(
+            g.hwcap2,
+            hwcap2::DCPODP | hwcap2::FLAGM2 | hwcap2::FRINT | hwcap2::BF16
+        );
+        assert_eq!((g.dczid_el0, g.ctr_el0), (4, 0x9444_c004));
+        assert_eq!((g.id_aa64isar0, g.id_aa64pfr0), (0, 0));
+        assert!(m3.is_superset_of(&g));
+
+        let sve_host = CpuFeatures {
+            hwcap: hwcap::FP | hwcap::ASIMD | hwcap::SVE | hwcap::ATOMICS,
+            hwcap2: hwcap2::SVE2 | hwcap2::SME | hwcap2::MOPS,
+            ..CpuFeatures::default()
+        };
+        let g = sve_host.guest_view();
+        assert_eq!(g.hwcap, hwcap::FP | hwcap::ASIMD | hwcap::ATOMICS);
+        assert_eq!(g.hwcap2, 0);
+
+        // A restore needs the same cache geometry and every bit the guest was shown.
+        let mut other = m3;
+        other.dczid_el0 = 5;
+        assert!(!other.is_superset_of(&m3.guest_view()));
+        let mut other = m3;
+        other.hwcap &= !hwcap::SHA512;
+        assert!(!other.is_superset_of(&m3.guest_view()));
+        let mut other = m3;
+        other.hwcap &= !(hwcap::PACA | hwcap::CPUID);
+        assert!(other.is_superset_of(&m3.guest_view()));
+    }
 
     #[test]
     fn arm64_cpu_features_is_superset_checks_id_regs_and_signed_pfr0() {
