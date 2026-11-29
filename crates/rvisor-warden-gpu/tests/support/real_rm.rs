@@ -276,6 +276,29 @@ impl FakeRm {
                     buf[dst..dst + n].copy_from_slice(&s[..n]);
                 }
             }
+            // Lists: every element's second word becomes its first plus 0x100.
+            c::NV2080_CTRL_CMD_GR_GET_INFO | c::NV0080_CTRL_CMD_FIFO_GET_CHANNELLIST => {
+                let count = u32_at(buf, at) as usize;
+                let (elem, ptrs): (usize, &[usize]) = if p.cmd == c::NV2080_CTRL_CMD_GR_GET_INFO {
+                    (8, &[8])
+                } else {
+                    (4, &[8, 16])
+                };
+                for &field in ptrs {
+                    let ptr = u64_at(buf, at + field);
+                    if ptr == 0 {
+                        continue;
+                    }
+                    let Some(list) = self.deref(buf, ptr, count * elem) else {
+                        return NV_ERR_INVALID_POINTER;
+                    };
+                    for i in 0..count {
+                        let e = list + i * elem;
+                        let v = u32_at(buf, e) + 0x100;
+                        put_u32(buf, e + elem - 4, v);
+                    }
+                }
+            }
             _ => {}
         }
         0

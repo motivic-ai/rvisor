@@ -11,12 +11,18 @@ use core::mem::offset_of;
 use crate::abi::RmControlSpec;
 use crate::abi::constants as c;
 use crate::abi::structs::{
-    Nv0000CtrlGpuAsyncAttachIdParams, Nv0000CtrlGpuAttachIdsParams, Nv0000CtrlGpuDetachIdsParams,
+    Nv0000CtrlGpuActiveDevice, Nv0000CtrlGpuAsyncAttachIdParams, Nv0000CtrlGpuAttachIdsParams,
+    Nv0000CtrlGpuDetachIdsParams, Nv0000CtrlGpuGetActiveDeviceIdsParams,
     Nv0000CtrlGpuGetAttachedIdsParams, Nv0000CtrlGpuGetIdInfoParams,
     Nv0000CtrlGpuGetIdInfoV2Params, Nv0000CtrlGpuGetPciInfoParams, Nv0000CtrlGpuGetProbedIdsParams,
     Nv0000CtrlGpuGetProbedIdsParamsV580, Nv0000CtrlGpuGetUuidFromGpuIdParams,
     Nv0000CtrlGpuGetUuidInfoParams, Nv0000CtrlGpuQueryDrainStateParams,
-    Nv0000CtrlGpuWaitAttachIdParams, Nv0000CtrlSystemGetBuildVersionParams, Nvos54Parameters,
+    Nv0000CtrlGpuWaitAttachIdParams, Nv0000CtrlSystemGetBuildVersionParams,
+    Nv0000CtrlSystemGetP2pCapsMatrixParams, Nv0000SyncGpuBoostGroupConfig,
+    Nv0000SyncGpuBoostGroupInfoParams, Nv0041CtrlGetSurfaceInfoParams,
+    Nv0080CtrlFifoGetChannellistParams, Nv0080CtrlGpuGetClasslistParams,
+    Nv2080CtrlBiosGetInfoParams, Nv2080CtrlBusGetInfoParams, Nv2080CtrlGrGetInfoParams,
+    Nvos54Parameters, NvxxxxCtrlXxxInfo,
 };
 use crate::passthrough::{BrokerTransport, GuestMemory, PassthroughFd, StagedBlock};
 
@@ -28,6 +34,8 @@ const STATUS_OFF: usize = offset_of!(Nvos54Parameters, status);
 const INVALID_ID: u32 = c::NV0000_CTRL_GPU_INVALID_ID;
 /// What the driver answers for a GPU id it does not know.
 const UNKNOWN_GPU: u32 = c::NV_ERR_INVALID_ARGUMENT;
+/// `NVXXXX_CTRL_XXX_INFO`, the element of the info-list controls.
+const INFO: usize = NvxxxxCtrlXxxInfo::SIZE;
 
 fn u32_at(buf: &[u8], off: usize) -> u32 {
     read_u64(buf, off) as u32
@@ -133,6 +141,66 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
                 c::NV0000_CTRL_GPU_DETACH_ALL_ATTACHED_IDS,
             ),
             c::NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION => self.build_version(&call, mem),
+            c::NV0000_CTRL_CMD_SYNC_GPU_BOOST_GROUP_INFO => self.boost_groups(&call, mem),
+            c::NV0000_CTRL_CMD_GPU_GET_ACTIVE_DEVICE_IDS => self.active_devices(&call, mem),
+            c::NV0000_CTRL_CMD_SYSTEM_GET_P2P_CAPS_MATRIX => self.p2p_matrix(&call, mem),
+            c::NV2080_CTRL_CMD_GR_GET_INFO => {
+                type P = Nv2080CtrlGrGetInfoParams;
+                self.list_control(
+                    &call,
+                    mem,
+                    P::C_NAME,
+                    P::SIZE,
+                    INFO,
+                    &[offset_of!(P, gr_info_list)],
+                )
+            }
+            c::NV2080_CTRL_CMD_BUS_GET_INFO => {
+                type P = Nv2080CtrlBusGetInfoParams;
+                self.list_control(
+                    &call,
+                    mem,
+                    P::C_NAME,
+                    P::SIZE,
+                    INFO,
+                    &[offset_of!(P, bus_info_list)],
+                )
+            }
+            c::NV2080_CTRL_CMD_BIOS_GET_INFO => {
+                type P = Nv2080CtrlBiosGetInfoParams;
+                self.list_control(
+                    &call,
+                    mem,
+                    P::C_NAME,
+                    P::SIZE,
+                    INFO,
+                    &[offset_of!(P, bios_info_list)],
+                )
+            }
+            c::NV0041_CTRL_CMD_GET_SURFACE_INFO => {
+                type P = Nv0041CtrlGetSurfaceInfoParams;
+                let list = offset_of!(P, surface_info_list);
+                self.list_control(&call, mem, P::C_NAME, P::SIZE, INFO, &[list])
+            }
+            c::NV0080_CTRL_CMD_GPU_GET_CLASSLIST => {
+                type P = Nv0080CtrlGpuGetClasslistParams;
+                self.list_control(
+                    &call,
+                    mem,
+                    P::C_NAME,
+                    P::SIZE,
+                    4,
+                    &[offset_of!(P, class_list)],
+                )
+            }
+            c::NV0080_CTRL_CMD_FIFO_GET_CHANNELLIST => {
+                type P = Nv0080CtrlFifoGetChannellistParams;
+                let lists = [
+                    offset_of!(P, p_channel_handle_list),
+                    offset_of!(P, p_channel_list),
+                ];
+                self.list_control(&call, mem, P::C_NAME, P::SIZE, 4, &lists)
+            }
             _ => return None,
         };
         Some(r)
@@ -428,6 +496,155 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
             }
             Ok(0)
         })
+    }
+
+    /// `NV0000_CTRL_CMD_SYNC_GPU_BOOST_GROUP_INFO`: only groups made of assigned GPUs are
+    /// shown, under virtual ids.
+    fn boost_groups<M: GuestMemory>(&self, call: &Call<'_>, mem: &M) -> Result<i32> {
+        type P = Nv0000SyncGpuBoostGroupInfoParams;
+        type G = Nv0000SyncGpuBoostGroupConfig;
+        let guest = self.control_params(call, mem, P::C_NAME, P::SIZE)?;
+        self.run_nested(call, mem, Ok(guest), |out| {
+            let base = offset_of!(P, p_boost_groups);
+            let (count_off, ids_off) = (offset_of!(G, gpu_count), offset_of!(G, gpu_ids));
+            let max = (P::SIZE - base) / G::SIZE;
+            let count = (u32_at(out, offset_of!(P, group_count)) as usize).min(max);
+            let mut kept = Vec::new();
+            for i in 0..count {
+                let mut g = out[base + i * G::SIZE..base + (i + 1) * G::SIZE].to_vec();
+                let n = (u32_at(&g, count_off) as usize).min(32);
+                let host = ids(&g[ids_off..ids_off + 4 * n]);
+                let virt: Vec<u32> = host
+                    .iter()
+                    .filter_map(|&id| self.find_by_host_gpu_id(id).map(|g| g.virtual_gpu_id))
+                    .collect();
+                if virt.len() == host.len() {
+                    put_ids(&mut g[ids_off..ids_off + 4 * 32], &virt);
+                    kept.push(g);
+                }
+            }
+            out[base..].fill(0);
+            for (i, g) in kept.iter().enumerate() {
+                out[base + i * G::SIZE..base + (i + 1) * G::SIZE].copy_from_slice(g);
+            }
+            put_u32(out, offset_of!(P, group_count), kept.len() as u32);
+            Ok(0)
+        })
+    }
+
+    /// `NV0000_CTRL_CMD_GPU_GET_ACTIVE_DEVICE_IDS`: the assigned GPUs' entries only, under
+    /// virtual ids; refused while a MIG slice is assigned (the entries name instances).
+    fn active_devices<M: GuestMemory>(&self, call: &Call<'_>, mem: &M) -> Result<i32> {
+        type P = Nv0000CtrlGpuGetActiveDeviceIdsParams;
+        type D = Nv0000CtrlGpuActiveDevice;
+        if self.has_mig_assignment() {
+            return self.control_status(call.addr, mem, call.primary, c::NV_ERR_NOT_SUPPORTED);
+        }
+        let guest = self.control_params(call, mem, P::C_NAME, P::SIZE)?;
+        self.run_nested(call, mem, Ok(guest), |out| {
+            let base = offset_of!(P, devices);
+            let max = (P::SIZE - base) / D::SIZE;
+            let count = (u32_at(out, offset_of!(P, num_devices)) as usize).min(max);
+            let mut kept = Vec::new();
+            for i in 0..count {
+                let mut d = out[base + i * D::SIZE..base + (i + 1) * D::SIZE].to_vec();
+                if let Some(g) = self.find_by_host_gpu_id(u32_at(&d, offset_of!(D, gpu_id))) {
+                    put_u32(&mut d, offset_of!(D, gpu_id), g.virtual_gpu_id);
+                    kept.push(d);
+                }
+            }
+            out[base..].fill(0);
+            for (i, d) in kept.iter().enumerate() {
+                out[base + i * D::SIZE..base + (i + 1) * D::SIZE].copy_from_slice(d);
+            }
+            put_u32(out, offset_of!(P, num_devices), kept.len() as u32);
+            Ok(0)
+        })
+    }
+
+    /// `NV0000_CTRL_CMD_SYSTEM_GET_P2P_CAPS_MATRIX`: both GPU groups name assigned GPUs.
+    fn p2p_matrix<M: GuestMemory>(&self, call: &Call<'_>, mem: &M) -> Result<i32> {
+        type P = Nv0000CtrlSystemGetP2pCapsMatrixParams;
+        let guest = self.control_params(call, mem, P::C_NAME, P::SIZE)?;
+        let groups = [
+            (offset_of!(P, grp_a_count), offset_of!(P, gpu_id_grp_a)),
+            (offset_of!(P, grp_b_count), offset_of!(P, gpu_id_grp_b)),
+        ];
+        let max = (offset_of!(P, gpu_id_grp_b) - offset_of!(P, gpu_id_grp_a)) / 4;
+        let mut nested = guest.clone();
+        let mut ok = Ok(());
+        for &(count, list) in &groups {
+            let n = u32_at(&guest, count) as usize;
+            if n > max {
+                ok = Err(c::NV_ERR_INVALID_ARGUMENT);
+                break;
+            }
+            for i in 0..n {
+                let off = list + 4 * i;
+                match self.by_virtual_id(u32_at(&guest, off)) {
+                    Ok(g) => put_u32(&mut nested, off, g.host_gpu_id),
+                    Err(status) => ok = Err(status),
+                }
+            }
+        }
+        self.run_nested(call, mem, ok.map(|()| nested), |out| {
+            for &(_, list) in &groups {
+                out[list..list + 4 * max].copy_from_slice(&guest[list..list + 4 * max]);
+            }
+            Ok(0)
+        })
+    }
+
+    /// Controls whose parameters start with an element count followed by pointers to
+    /// arrays of that many `elem`-byte elements (gVisor `ctrlIoctlHasInfoList`,
+    /// `ctrlGetNvU32List`, `ctrlDevFIFOGetChannelList`). Each array is staged with the
+    /// guest's contents; a null pointer or a zero count reaches the driver as null.
+    #[allow(clippy::too_many_arguments)]
+    fn list_control<M: GuestMemory>(
+        &self,
+        call: &Call<'_>,
+        mem: &M,
+        c_name: &str,
+        size: usize,
+        elem: usize,
+        ptrs: &[usize],
+    ) -> Result<i32> {
+        let guest = self.control_params(call, mem, c_name, size)?;
+        let count = u32_at(&guest, 0) as usize;
+        let bytes = count * elem;
+        if bytes > crate::abi::MAX_IOCTL_PAYLOAD_SIZE as usize {
+            return self.control_status(call.addr, mem, call.primary, c::NV_ERR_INVALID_ARGUMENT);
+        }
+        let mut block = StagedBlock::new(call.primary.to_vec());
+        let at = block.push(PARAMS_OFF, &guest);
+        let mut lists = Vec::new();
+        for &field in ptrs {
+            let ptr = read_u64(&guest, field);
+            if ptr == 0 || bytes == 0 {
+                block.bytes[at + field..at + field + 8].fill(0);
+                continue;
+            }
+            let buf = read_guest(mem, ptr, bytes)?;
+            lists.push((ptr, block.push(at + field, &buf)));
+        }
+        let ret = self
+            .passthrough
+            .dispatch_block(call.fd, call.request, &mut block)?;
+        if ret < 0 {
+            return Ok(ret);
+        }
+        if u32_at(&block.bytes, STATUS_OFF) == 0 {
+            for &(ptr, off) in &lists {
+                mem.write_bytes(ptr, &block.bytes[off..off + bytes])?;
+            }
+            let mut out = block.bytes[at..at + size].to_vec();
+            for &field in ptrs {
+                out[field..field + 8].copy_from_slice(&guest[field..field + 8]);
+            }
+            mem.write_bytes(call.p.params.0, &out)?;
+        }
+        mem.write_bytes(call.addr, &block.bytes[..call.primary.len()])?;
+        Ok(ret)
     }
 
     /// `NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION`: three string buffers staged at
