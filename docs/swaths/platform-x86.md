@@ -35,7 +35,7 @@ All local x86-64 verification and benchmarks below were run on:
 | **Unified trap-cost, page-fault round-trip & 3-column `runsc` guest scoreboard** | `rvisor-kernel-platform` | [#137](https://github.com/motivic-ai/rvisor/pull/137), [#195](https://github.com/motivic-ai/rvisor/pull/195) | **Merged (`9b4a00d`, `580ffaf`)** | Committed `benches/trap_cost.rs` (syscall trap, pure 4 KiB `#PF -> map -> resume -> next #PF` round trip, 4 KiB MM ops, KVM 2 MiB bulk MM), freestanding 6-syscall `benches/guests/scoreboard_guest.c` (`noop`/`syscall`/`pagefault`, 9,728 B), and 3-column `benches/runsc_scoreboard.rs` (`native Linux \| runsc \| rvisor`) with 5-run baselines in `BENCHMARKS.md`. Handed off to `devex` in [#200](https://github.com/motivic-ai/rvisor/issues/200). |
 | **x86-64 ELF64 vDSO + seqlock `vvar` (Package K5)** | `rvisor-kernel-platform` | [#141](https://github.com/motivic-ai/rvisor/pull/141) | **Merged (`321cb31`)** | Single 4 KiB ELF64 vDSO (`LINUX_2.6` symbols `__vdso_clock_gettime`, `__vdso_gettimeofday`, `__vdso_time`, `__vdso_clock_getres` plus weak aliases; 521B PIC stack-free `.text`), 1:1 shared `VvarData`/`VvarUpdater` with arm64 K5 (#82), `lfence; rdtsc` seqlock + syscall fallback, clone generation counter, live host glibc `dlopen`/`dlvsym` verified, cross-backend (`ptrace`, `systrap`, `kvm`) acceptance tests + `BENCHMARKS_VDSO.md`. |
 | **Fallback-path injection coverage** | `rvisor-kernel-platform` | [#188](https://github.com/motivic-ai/rvisor/pull/188) | **Merged (`d07905c`)** | Zero-overhead injection tests covering (a) no-`PAGEMAP_SCAN` (`ENOTTY` caching + 1,091-host-page multi-batch + `PrivateFile` CoW ground-truth parity), (b) live `/dev/kvm` `!has_sync_regs` full lifecycle (`use_sysret_fast_path`, `#PF(READ/WRITE/EXEC)`, TLS, CR3 switch, FP, live 2 MiB split/promote + kick), and (c) `CPUID` leaf `0x15` non-zero `ecx` + `!has_invariant_tsc()` fallback. |
-| **Swath handbook updates** | `docs/swaths/platform-x86.md` | [#154](https://github.com/motivic-ai/rvisor/pull/154), current | **Current** | Updated through Pass 2 (`884ed38`). |
+| **Swath handbook updates** | `docs/swaths/platform-x86.md` | [#154](https://github.com/motivic-ai/rvisor/pull/154), [#205](https://github.com/motivic-ai/rvisor/pull/205) | **Merged (`6f9db43`); current** | Updated through Pass 2 (`884ed38`). |
 
 ## Shared Contracts & Architecture Notes
 
@@ -53,13 +53,13 @@ All local x86-64 verification and benchmarks below were run on:
    - `Host::alloc_backing(len)` allocates swappable guest backing memory (`memfd_create` + `MAP_SHARED`, never `hugetlbfs` or `mlock`; accepted by `Platform::map`).
    - `BackingRegistry` maps `RegionId` -> `Arc<OwnedFd>` pinned across concurrent `Platform::map` and `release_region`.
 3. **Rule H2 & K3 Syscall-Site Patching Trade-off:**
-   - Pure `SECCOMP_RET_TRAP` + shared-memory spin (`SeccompTrapConfig { spin_ns: 50_000 }`) achieves `1.40 µs` p50 (post-PR #180 hardening) — beating `runsc --platform=systrap` (`2.108 µs`) by `1.39×` — while strictly enforcing `X86_64_LAYOUT` and keeping `SeccompTrapConfig { spin_ns }` 1:1 with `platform-arm64`.
+   - Pure `SECCOMP_RET_TRAP` + shared-memory spin (`SeccompTrapConfig { spin_ns: 50_000 }`) achieves `1.40 µs` p50 in `trap_cost` (post-PR #180 hardening) and `1.512 µs` in `runsc_scoreboard` — beating `runsc --platform=systrap` (`2.108 µs`) by `1.39×` in the same-run 3-column comparison — while strictly enforcing `X86_64_LAYOUT` and keeping `SeccompTrapConfig { spin_ns }` 1:1 with `platform-arm64`.
    - Binary-rewriting syscall-site patching (gVisor `usertrap` style) requires a fixed `< 2 GiB` trap-table hole in `X86_64_LAYOUT` (`[contract]`) and stub-private (`MAP_PRIVATE`) text pages; deferred unless end-to-end M7 workloads show syscall-site patching is worth the complexity.
 4. **Empirical Pitfalls Resolved:**
    - **LA57 CI runners ([#129](https://github.com/motivic-ai/rvisor/issues/129) / [#146](https://github.com/motivic-ai/rvisor/pull/146)):** `1 << 48` is canonical user space on 5-level paging (LA57) hosts; hardware `#GP` non-canonical tests use `1 << 60`.
    - **Single-CGU `global_asm!` label uniqueness ([#122](https://github.com/motivic-ai/rvisor/pull/122)):** Local assembly labels are disjoint across backends (`.Lspawner_*`/`.Lstub_*` vs `.Lsystrap_spawner_*`/`.Lst_*`).
    - **`F_SEAL_WRITE` `EBUSY` under concurrent `fork()`/`clone()` ([#201](https://github.com/motivic-ai/rvisor/pull/201)):** Never populate a `MFD_ALLOW_SEALING` memfd via temporary `MAP_SHARED | PROT_WRITE` before calling `F_ADD_SEALS(F_SEAL_WRITE)` — another thread's `fork()`/`clone()` can inherit that VMA (`i_mmap_writable > 0`) and trigger `EBUSY` (`errno 16`). Serialize init with `INIT_LOCK` and populate via `sys::write_all` from a private buffer.
-   - **Single-core spin vs futex trade-off ([#137](https://github.com/motivic-ai/rvisor/pull/137)):** On multi-core hosts, `spin_ns = 50_000` is `1.40 µs` vs `49.54 µs` for pure futex; pinned to 1 CPU (`taskset -c 0`), spinning degrades to `107.94 µs` (`~2 × 50 µs`) while `SeccompTrapConfig::pure_futex()` drops to `5.91 µs`.
+   - **Single-core spin vs futex trade-off ([#137](https://github.com/motivic-ai/rvisor/pull/137), commit `30ab38f`):** On multi-core hosts, `spin_ns = 50_000` is `1.44 µs` vs `56.42 µs` for pure futex; pinned to 1 CPU (`taskset -c 0`), spinning degrades to `107.94 µs` (`~2 × 50 µs`) while `SeccompTrapConfig::pure_futex()` drops to `5.91 µs`.
    - **Linux 6.18.58 `PAGEMAP_SCAN` `vec_len <= 512` ([#52](https://github.com/motivic-ai/rvisor/pull/52)):** `LinuxHost` caps `PAGEMAP_SCAN_VEC_LEN = 256` to avoid the Linux 6.18 `PAGEMAP_WALK_SIZE` tail double-counting bug.
    - **Eager sparse anonymous `mmap` on non-KVM platforms ([#195](https://github.com/motivic-ai/rvisor/pull/195)):** Installing a sparse `memfd` backing eagerly at `SYS_mmap` time drops 4 MiB anonymous `mmap`+touch from `8.751` to `1.979 µs/page` (`4.4×`) on `SeccompTrapPlatform` and from `106.542` to `1.950 µs/page` (`55×`) on `PtracePlatform` while leaving untouched pages uncommitted.
 
@@ -103,8 +103,10 @@ Exact same 9,728-byte freestanding static ELF64 (`scoreboard_guest.c`), compared
 | **Column 2 — `runsc --platform=ptrace`** | **60,855.62** (59,322.09–61,295.67) | **2.523** (2.283–2.794) | **2.696** (2.440–2.921) |
 | **Column 3 — `rvisor SeccompTrap` (`50us`, eager anon `mmap`)** | **1,511.81** (1,473.73–1,656.63) | **1.925** (1.849–2.199) | **1.979** (1.901–2.291) |
 | **Column 3 — `rvisor SeccompTrap` (`50us`, lazy 4 KiB `#PF`)** | *(same)* | **8.735** (8.528–9.440) | **8.751** (8.544–9.469) |
-| **Column 3 — `rvisor KvmPlatform` (nested, host warden, eager / lazy)** | **7,965.16** (7,664.44–8,134.74) | **9.210** / **19.825** | **9.318** / **19.855** |
-| **Column 3 — `rvisor PtracePlatform` (eager / lazy)** | **17,734.81** (17,573.94–17,931.29) | **1.817** / **106.406** | **1.950** / **106.542** |
+| **Column 3 — `rvisor KvmPlatform` (nested, host warden, eager 2 MiB)** | **7,965.16** (7,664.44–8,134.74) | **9.210** (8.835–10.279) | **9.318** (8.932–10.387) |
+| **Column 3 — `rvisor KvmPlatform` (nested, host warden, lazy 4 KiB `#PF`)** | *(same)* | **19.825** (18.693–20.225) | **19.855** (18.718–20.271) |
+| **Column 3 — `rvisor PtracePlatform` (eager anon `mmap`)** | **17,734.81** (17,573.94–17,931.29) | **1.817** (1.704–1.911) | **1.950** (1.847–2.046) |
+| **Column 3 — `rvisor PtracePlatform` (lazy 4 KiB `#PF`)** | *(same)* | **106.406** (102.422–107.611) | **106.542** (102.488–107.685) |
 
 ### 4. x86-64 ELF64 vDSO `clock_gettime(CLOCK_MONOTONIC)` (`acceptance_k5_vdso_x86_64`, commit `fff6bb6`, 2 runs, Linux 6.18.58 WSL2)
 
@@ -123,6 +125,8 @@ Exact same 9,728-byte freestanding static ELF64 (`scoreboard_guest.c`), compared
 | **256 MiB (2 MiB PDEs)** | **0.80 µs** (0.79–0.80, **316×**) | **0.35 µs** (0.34–0.35, **117×**) | **1.19 µs** (1.19–1.20, **357×**) | **12 KiB** (3, **44×**) |
 | 4 GiB (4 KiB PTEs) | 4,120.31 µs (4,091.57–4,233.44) | 672.14 µs (663.93–679.74) | 6,942.13 µs (6,868.91–7,088.61) | 8,224 KiB (2,056) |
 | **4 GiB (2 MiB PDEs)** | **11.80 µs** (11.75–12.09, **349×**) | **4.90 µs** (4.87–5.02, **137×**) | **18.05 µs** (17.90–18.48, **385×**) | **24 KiB** (6, **343×**) |
+
+*Bulk MM operations measure pure in-process host-RAM page-table updates and `tlb_gen` increments on an idle address space (zero VM entries); when a vCPU is concurrently active, `protect`/`unmap` adds one cross-thread `shootdown_space` kick.*
 
 ## Explicitly Unverified on Local Host
 
