@@ -3406,12 +3406,14 @@ fn kvm_x86_64_huge_2m_concurrent_vcpu_live_split_and_promote_stress() {
     //     mov rax, [rdi]             ; 48 8b 07       (page 0)
     //     mov rbx, [rdi + 0x1ff000]  ; 48 8b 9f 00 f0 1f 00 (page 511)
     //     add r12, 1                 ; 49 83 c4 01
-    //     jmp .loop                  ; eb f0          (rel8 = -16)
+    //     mov [rdi + 8], r12         ; 4c 89 67 08    (host-visible progress)
+    //     jmp .loop                  ; eb ec          (rel8 = -20)
     let spin_code: &[u8] = &[
         0x48, 0x8b, 0x07, // mov rax, [rdi]
         0x48, 0x8b, 0x9f, 0x00, 0xf0, 0x1f, 0x00, // mov rbx, [rdi+0x1ff000]
         0x49, 0x83, 0xc4, 0x01, // add r12, 1
-        0xeb, 0xf0, // jmp -16 (back to offset 0)
+        0x4c, 0x89, 0x67, 0x08, // mov [rdi+8], r12
+        0xeb, 0xec, // jmp -20 (back to offset 0)
     ];
     write_bytes(code_reg.base, 0, spin_code);
     write_u64(huge_reg.base, 0, 0x1234_5678_0000_0001);
@@ -3462,7 +3464,11 @@ fn kvm_x86_64_huge_2m_concurrent_vcpu_live_split_and_promote_stress() {
     while !running.load(Ordering::Acquire) {
         std::thread::yield_now();
     }
-    std::thread::sleep(Duration::from_millis(2));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while read_u64(huge_reg.base, 8) == 0 {
+        assert!(Instant::now() < deadline, "vCPU never ran the guest loop");
+        std::thread::yield_now();
+    }
 
     // Repeatedly split (2M -> 4K via sub-2M protect & unmap on page 100) and promote
     // (4K -> 2M via full-2M map) while the vCPU actively reads pages 0 and 511!
