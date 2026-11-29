@@ -125,6 +125,11 @@ mod arm64 {
     const D_LOCK: usize = 0x060;
     const D_NREC: usize = 0x068;
     const D_SIG: usize = 0x080;
+    const D_SR_BATCH: usize = 0x0A0;
+    const D_SR_LEFT: usize = 0x0A8;
+    const D_SR_T0: usize = 0x0B0;
+    const FRAME_SIZE: usize = 4688;
+    const FRAME_PC: usize = 128 + UC_REGS + 256;
     const D_REGS: usize = 0x100;
     const D_REGS_TPIDR: usize = D_REGS + 272;
     const D_REGS_ORIG_X0: usize = D_REGS + 280;
@@ -198,6 +203,15 @@ mod arm64 {
         "subs x21, x21, #1",
         "b.ne .Lts_k_batch",
         "b __rvisor_ts_exit",
+
+        // Guest part: one trapping svc whose frame the handler captures, then the
+        // rt_sigreturn-only loop.
+        ".globl __rvisor_ts_sr_capture",
+        ".hidden __rvisor_ts_sr_capture",
+        "__rvisor_ts_sr_capture:",
+        "mov x8, #{SYS_GETPID}",
+        "svc #0",
+        "b __rvisor_ts_sr_main",
 
         // Guest part: patched-site prototype. The site was `svc #0`; it is now `b` to the trampoline.
         ".globl __rvisor_ts_pg_loop",
@@ -347,6 +361,8 @@ mod arm64 {
         ".Lts_h_mode:",
         "ldr x10, [x9, #{D_HMODE}]",
         "cbz x10, .Lts_h_ret",
+        "cmp x10, #2",
+        "b.eq .Lts_h_capture",
         "add x10, x2, #{UC_REGS}",
         "add x11, x9, #{D_REGS}",
         "mov x12, #17",
@@ -387,6 +403,65 @@ mod arm64 {
         "str x13, [x2, #{UC_SIGMASK}]",
         ".Lts_h_ret:",
         "ret",
+        // Mode 2: copy this rt_sigframe (siginfo at x1) to the bottom of the sigaltstack and
+        // point its saved pc at the rt_sigreturn-only loop.
+        ".Lts_h_capture:",
+        "adr x11, __rvisor_ts_blob_start",
+        "add x11, x11, #{ALT_PAGES}, lsl #12",
+        "mov x10, x1",
+        "mov x12, #{FRAME_PAIRS}",
+        ".Lts_h_cap:",
+        "ldp x13, x14, [x10], #16",
+        "stp x13, x14, [x11], #16",
+        "subs x12, x12, #1",
+        "b.ne .Lts_h_cap",
+        "adr x11, __rvisor_ts_blob_start",
+        "add x11, x11, #{ALT_PAGES}, lsl #12",
+        "adr x13, .Lts_sr_iter",
+        "str x13, [x11, #{FRAME_PC}]",
+        "ret",
+
+        // rt_sigreturn alone: point sp at the captured frame and return into it; its pc brings
+        // execution back here. Counters live in memory since every register comes from the frame.
+        ".globl __rvisor_ts_sr_main",
+        ".hidden __rvisor_ts_sr_main",
+        "__rvisor_ts_sr_main:",
+        "adr x19, __rvisor_ts_blob_start",
+        "add x19, x19, #{DATA_PAGES}, lsl #12",
+        ".Lts_sr_batch:",
+        "ldr x20, [x19, #{D_SR_BATCH}]",
+        "ldr x21, [x19, #{D_BATCHES}]",
+        "cmp x20, x21",
+        "b.hs __rvisor_ts_exit",
+        "ldr x21, [x19, #{D_ITERS}]",
+        "str x21, [x19, #{D_SR_LEFT}]",
+        "isb",
+        "mrs x22, cntvct_el0",
+        "str x22, [x19, #{D_SR_T0}]",
+        ".Lts_sr_iter:",
+        "adr x19, __rvisor_ts_blob_start",
+        "add x19, x19, #{DATA_PAGES}, lsl #12",
+        "ldr x20, [x19, #{D_SR_LEFT}]",
+        "cbz x20, .Lts_sr_batch_end",
+        "sub x20, x20, #1",
+        "str x20, [x19, #{D_SR_LEFT}]",
+        "adr x9, __rvisor_ts_blob_start",
+        "add x9, x9, #{ALT_PAGES}, lsl #12",
+        "mov sp, x9",
+        "mov x8, #{SYS_RT_SIGRETURN}",
+        "svc #0",
+        "udf #0",
+        ".Lts_sr_batch_end:",
+        "isb",
+        "mrs x22, cntvct_el0",
+        "ldr x23, [x19, #{D_SR_T0}]",
+        "sub x22, x22, x23",
+        "ldr x20, [x19, #{D_SR_BATCH}]",
+        "add x24, x19, #{D_TICKS}",
+        "str x22, [x24, x20, lsl #3]",
+        "add x20, x20, #1",
+        "str x20, [x19, #{D_SR_BATCH}]",
+        "b .Lts_sr_batch",
 
         // Hand-off (x20 = data; clobbers x0..x5, x8..x13; returns w9 = command). Same protocol as
         // the real stub: publish STUB_EXIT, wake the warden if it sleeps, spin `spin_ticks` with
@@ -500,6 +575,12 @@ mod arm64 {
         "__rvisor_ts_blob_end:",
         ".popsection",
         DATA_PAGES = const DATA_OFF >> 12,
+        ALT_PAGES = const ALT_OFF >> 12,
+        FRAME_PAIRS = const FRAME_SIZE / 16,
+        FRAME_PC = const FRAME_PC,
+        D_SR_BATCH = const D_SR_BATCH,
+        D_SR_LEFT = const D_SR_LEFT,
+        D_SR_T0 = const D_SR_T0,
         D_ITERS = const D_ITERS,
         D_BATCHES = const D_BATCHES,
         D_FPMODE = const D_FPMODE,
@@ -551,6 +632,7 @@ mod arm64 {
         static __rvisor_ts_restorer: u8;
         static __rvisor_ts_handler: u8;
         static __rvisor_ts_hs_loop: u8;
+        static __rvisor_ts_sr_capture: u8;
     }
 
     fn sym(p: &u8) -> u64 {
@@ -907,8 +989,15 @@ mod arm64 {
             u64::MAX,
         ];
         let mask = GUEST_BLOCKED_SIGMASK;
-        // SAFETY: linker symbol.
-        let kloop = region.entry(unsafe { &__rvisor_ts_kloop });
+        let sigreturn_only = row.handler_mode == 2;
+        // SAFETY: linker symbols.
+        let entry = region.entry(unsafe {
+            if sigreturn_only {
+                &__rvisor_ts_sr_capture
+            } else {
+                &__rvisor_ts_kloop
+            }
+        });
 
         let mut child = fork_child(|| {
             if sys(SYS_SIGALTSTACK, [alt.as_ptr() as u64, 0, 0, 0, 0, 0]) != 0 {
@@ -941,7 +1030,7 @@ mod arm64 {
                     }
                 }
             }
-            jump(kloop)
+            jump(entry)
         });
         let status = child.wait();
         assert_eq!(status, 0, "{}: child exit status {status:#x}", row.label);
@@ -953,7 +1042,11 @@ mod arm64 {
         );
         let traps = region.u64(D_TRAPS).load(Ordering::Relaxed);
         let expect_traps = matches!(row.filters, Filters::Shaped(SECCOMP_RET_TRAP, _));
-        let all = KERNEL_ITERS * (BATCHES as u64 + 1);
+        let all = if sigreturn_only {
+            1
+        } else {
+            KERNEL_ITERS * (BATCHES as u64 + 1)
+        };
         assert_eq!(
             traps,
             if expect_traps { all } else { 0 },
@@ -1165,7 +1258,9 @@ mod arm64 {
     fn auxv(key: u64) -> u64 {
         let bytes = std::fs::read("/proc/self/auxv").unwrap_or_default();
         bytes
-            .chunks_exact(16)
+            .as_chunks::<16>()
+            .0
+            .iter()
             .map(|c| {
                 (
                     u64::from_le_bytes(c[..8].try_into().unwrap()),
@@ -1290,6 +1385,12 @@ mod arm64 {
                 fp_mode: 0,
             },
             KernelRow {
+                label: "K5 rt_sigreturn alone (captured SIGSYS frame, same filter)",
+                filters: Filters::Shaped(SECCOMP_RET_TRAP, 1),
+                handler_mode: 2,
+                fp_mode: 0,
+            },
+            KernelRow {
                 label: "K0n native svc, guest writes v0-v31",
                 filters: Filters::None,
                 handler_mode: 0,
@@ -1407,6 +1508,14 @@ mod arm64 {
         println!(
             "  beyond a filtered native svc (K3 - K2)                  {:9.1}",
             m("K3") - m("K2")
+        );
+        println!(
+            "  rt_sigreturn half (K5)                                  {:9.1}",
+            m("K5")
+        );
+        println!(
+            "  trap + SIGSYS delivery half (K3 - K5)                   {:9.1}",
+            m("K3") - m("K5")
         );
         println!(
             "  live NEON state effect ((K3n - K0n) - (K3 - K0))        {:9.1}",
