@@ -76,7 +76,6 @@ SPARSE_PATHS = [
     "src/common/shared/inc/",
     "src/nvidia/arch/nvalloc/unix/include/",
     "src/nvidia/generated/g_allclasses.h",
-    "src/nvidia/inc/kernel/rmapi/param_copy.h",
 ]
 
 # Explicitly denied unbounded debug controls (capable of requesting up to 1 GiB+ guest transfers).
@@ -240,7 +239,7 @@ RM_CONTROL_COMMANDS: List[CommandDef] = [
     CommandDef("NV0000_CTRL_CMD_GPU_ASYNC_ATTACH_ID", "NV0000_CTRL_GPU_ASYNC_ATTACH_ID_PARAMS", "Simple", COMP_UTIL),
     CommandDef("NV0000_CTRL_CMD_GPU_WAIT_ATTACH_ID", "NV0000_CTRL_GPU_WAIT_ATTACH_ID_PARAMS", "Simple", COMP_UTIL),
     CommandDef("NV0000_CTRL_CMD_GSYNC_GET_ATTACHED_IDS", "NV0000_CTRL_GSYNC_GET_ATTACHED_IDS_PARAMS", "Simple", "GRAPHICS"),
-    CommandDef("NV0000_CTRL_CMD_SYNC_GPU_BOOST_GROUP_INFO", "NV0000_CTRL_SYNC_GPU_BOOST_GROUP_INFO_PARAMS", "Simple", COMP_UTIL),
+    CommandDef("NV0000_CTRL_CMD_SYNC_GPU_BOOST_GROUP_INFO", "NV0000_SYNC_GPU_BOOST_GROUP_INFO_PARAMS", "Simple", COMP_UTIL),
     CommandDef("NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION", "NV0000_CTRL_SYSTEM_GET_BUILD_VERSION_PARAMS", "RmControlGetBuildVersion", COMP_UTIL),
     CommandDef("NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION_V2", "NV0000_CTRL_SYSTEM_GET_BUILD_VERSION_V2_PARAMS", "Simple", COMP_UTIL),
     CommandDef("NV0000_CTRL_CMD_SYSTEM_GET_CPU_INFO", "NV0000_CTRL_SYSTEM_GET_CPU_INFO_PARAMS", "Simple", "COMPUTE | UTILITY | GRAPHICS"),
@@ -349,7 +348,7 @@ RM_CONTROL_COMMANDS: List[CommandDef] = [
     CommandDef("NV2080_CTRL_CMD_PERF_BOOST", "NV2080_CTRL_PERF_BOOST_PARAMS", "Simple", COMP_UTIL),
     CommandDef("NV2080_CTRL_CMD_PERF_GET_CURRENT_PSTATE", "NV2080_CTRL_PERF_GET_CURRENT_PSTATE_PARAMS", "Simple", COMP_UTIL),
     CommandDef("NV2080_CTRL_CMD_RC_GET_WATCHDOG_INFO", "NV2080_CTRL_RC_GET_WATCHDOG_INFO_PARAMS", "Simple", COMP_UTIL),
-    CommandDef("NV2080_CTRL_CMD_TIMER_GET_TIME", "NV2080_CTRL_TMR_GET_TIME_PARAMS", "Simple", COMP_UTIL),
+    CommandDef("NV2080_CTRL_CMD_TIMER_GET_TIME", "NV2080_CTRL_TIMER_GET_TIME_PARAMS", "Simple", COMP_UTIL),
     CommandDef("NV2080_CTRL_CMD_TIMER_GET_GPU_CPU_TIME_CORRELATION_INFO", "NV2080_CTRL_TIMER_GET_GPU_CPU_TIME_CORRELATION_INFO_PARAMS", "Simple", COMP_UTIL),
     CommandDef("NV2080_CTRL_CMD_OS_UNIX_VIDMEM_PERSISTENCE_STATUS", "NV2080_CTRL_OS_UNIX_VIDMEM_PERSISTENCE_STATUS_PARAMS", "Simple", COMP_UTIL),
     # Channel / TSG / Fabric / MIG / ConfCompute / Profiler controls
@@ -425,7 +424,6 @@ EXTRA_NON_UVM_MACRO_CONSTS: List[str] = [
     "NVOS32_FUNCTION_ALLOC_SIZE",
     "NVOS32_FUNCTION_ALLOC_OS_DESCRIPTOR",
     "NV_MEMORY_VIRTUAL_SYSMEM_DYNAMIC_HVASPACE",
-    "RMAPI_PARAM_COPY_MAX_PARAMS_SIZE",
 ]
 
 # Extra UVM scalar/enum constants to extract from real headers
@@ -643,7 +641,6 @@ def collect_non_uvm_headers(checkout: Path) -> List[str]:
         "src/nvidia/arch/nvalloc/unix/include/nv-unix-nvos-params-wrappers.h",
         "kernel-open/common/inc/nv-ioctl-numa.h",
         "src/nvidia/generated/g_allclasses.h",
-        "src/nvidia/inc/kernel/rmapi/param_copy.h",
     ]
     hdrs = [h for h in base if (checkout / h).is_file()]
     for pat in [
@@ -782,6 +779,22 @@ class AstIndex:
                 return res
         return None
 
+    def resolve_typedef_canonical(self, base_name: str) -> str:
+        """Walks typedef chains to recover the underlying canonical C type name (e.g. NvU64 -> unsigned long long)."""
+        seen: Set[str] = set()
+        cur = strip_qualifiers_and_arrays(base_name)
+        while cur and cur not in seen:
+            seen.add(cur)
+            td = self.typedefs_by_name.get(cur)
+            if td is None:
+                return cur
+            t = td.get("type", {})
+            nxt = strip_qualifiers_and_arrays(t.get("desugaredQualType") or t.get("qualType", ""))
+            if not nxt or nxt == cur:
+                return cur
+            cur = nxt
+        return cur
+
     def resolve_record_by_name(self, name: str) -> Optional[Dict[str, Any]]:
         """Resolves a C typedef name or struct/union tag name to its complete RecordDecl."""
         seen: Set[str] = set()
@@ -916,17 +929,17 @@ class AstIndex:
             # 1. Check NvP64
             if self.is_nvp64_type(type_obj):
                 has_nvp64 = True
-                flagged.append({"field": fpath, "reason": "nvp64", "c_type": qt})
+                flagged.append({"field": fpath, "reason": "nvp64", "c_type": sanitize_clang_type(qt)})
 
             # 2. Check raw C pointer (`*` in sugared or desugared type)
             if "*" in qt or "*" in dqt:
                 has_pointer = True
-                flagged.append({"field": fpath, "reason": "pointer", "c_type": qt})
+                flagged.append({"field": fpath, "reason": "pointer", "c_type": sanitize_clang_type(qt)})
 
             # 3. Check field name ending in "fd" (case-insensitive, matching gVisor checkSimpleRecord)
             if fname.lower().endswith("fd"):
                 has_fd_field = True
-                flagged.append({"field": fpath, "reason": "fd_name", "c_type": qt})
+                flagged.append({"field": fpath, "reason": "fd_name", "c_type": sanitize_clang_type(qt)})
 
             # 4. Recurse into nested structs AND unions (skipping NvProcessorUuid / opaque leaf scalars)
             base_qt = strip_qualifiers_and_arrays(qt)
@@ -946,6 +959,17 @@ class AstIndex:
             "flagged_fields": flagged,
             "is_simple_safe": not (has_nvp64 or has_pointer or has_fd_field),
         }
+
+
+def sanitize_clang_type(qual_type: str) -> str:
+    """Strips ephemeral file paths and line numbers from Clang unnamed struct/union type strings."""
+    s = re.sub(r"\(unnamed union at [^)]+\)", "(unnamed union)", qual_type)
+    s = re.sub(r"\(unnamed struct at [^)]+\)", "(unnamed struct)", s)
+    s = re.sub(r"\(unnamed at [^)]+\)", "(unnamed)", s)
+    s = re.sub(r"\(anonymous union at [^)]+\)", "(anonymous union)", s)
+    s = re.sub(r"\(anonymous struct at [^)]+\)", "(anonymous struct)", s)
+    s = re.sub(r"\(anonymous at [^)]+\)", "(anonymous)", s)
+    return s
 
 
 def strip_qualifiers_and_arrays(qual_type: str) -> str:
@@ -1284,7 +1308,7 @@ def extract_domain(
                 dqt = type_obj.get("desugaredQualType", qt)
                 dims = parse_array_dims(qt)
                 base_qt = strip_qualifiers_and_arrays(qt)
-                base_dqt = strip_qualifiers_and_arrays(dqt)
+                base_dqt = idx.resolve_typedef_canonical(strip_qualifiers_and_arrays(dqt))
                 foff = base_eval[f"__OFF_{fk}"]
                 fsz = base_eval[f"__FSZ_{fk}"]
                 fal = base_eval[f"__FAL_{fk}"]
@@ -1298,11 +1322,11 @@ def extract_domain(
                     "offset": foff,
                     "size": fsz,
                     "align": fal,
-                    "c_type": qt,
-                    "canonical_type": dqt,
+                    "c_type": sanitize_clang_type(qt),
+                    "canonical_type": sanitize_clang_type(dqt),
                     "array_dims": dims,
-                    "base_c_type": base_qt,
-                    "base_canonical_type": base_dqt,
+                    "base_c_type": sanitize_clang_type(base_qt),
+                    "base_canonical_type": sanitize_clang_type(base_dqt),
                 }
                 if sub_rec is not None:
                     is_u = sub_rec.get("tagUsed") == "union"
@@ -1321,17 +1345,21 @@ def extract_domain(
                                 stobj = sch.get("type", {})
                                 sqt = stobj.get("qualType", "")
                                 sdqt = stobj.get("desugaredQualType", sqt)
+                                sbase_qt = strip_qualifiers_and_arrays(sqt)
+                                sbase_dqt = idx.resolve_typedef_canonical(
+                                    strip_qualifiers_and_arrays(sdqt)
+                                )
                                 subfields.append(
                                     {
                                         "name": sfname,
                                         "offset": base_eval[f"__OFF_{sfk}"] - foff,
                                         "size": base_eval[f"__FSZ_{sfk}"],
                                         "align": base_eval[f"__FAL_{sfk}"],
-                                        "c_type": sqt,
-                                        "canonical_type": sdqt,
+                                        "c_type": sanitize_clang_type(sqt),
+                                        "canonical_type": sanitize_clang_type(sdqt),
                                         "array_dims": parse_array_dims(sqt),
-                                        "base_c_type": strip_qualifiers_and_arrays(sqt),
-                                        "base_canonical_type": strip_qualifiers_and_arrays(sdqt),
+                                        "base_c_type": sanitize_clang_type(sbase_qt),
+                                        "base_canonical_type": sanitize_clang_type(sbase_dqt),
                                     }
                                 )
                                 sfi += 1
@@ -1732,8 +1760,8 @@ class StructEmitter:
 
     def _rust_type_for_field(
         self, parent_rname: str, first_tag: str, f: Dict[str, Any]
-    ) -> Tuple[str, str, int]:
-        """Returns `(rust_type, elem_kind, elem_size)` for a field.
+    ) -> Tuple[str, str, int, List[int]]:
+        """Returns `(rust_type, elem_kind, elem_size, eff_dims)` for a field.
         `elem_kind` is one of: 'prim:<T>', 'handle', 'p64', 'uuid', 'struct:<T>', 'raw_bytes'.
         """
         dims: List[int] = f.get("array_dims", [])
@@ -1746,10 +1774,10 @@ class StructEmitter:
         if f.get("is_union"):
             if f["align"] == 1:
                 rust_ty = f"[u8; {f['size']}]"
-                return (rust_ty, "raw_bytes", f["size"])
+                return (rust_ty, "raw_bytes", f["size"], [])
             aux_name = f"{parent_rname}{c_struct_to_rust_pascal(f['name'])}Union"
             self._emit_opaque_aligned_struct(aux_name, f["size"], f["align"])
-            return (aux_name, f"struct:{aux_name}", f["size"])
+            return (aux_name, f"struct:{aux_name}", f["size"], [])
 
         # Unnamed inline struct (non-union, non-array)
         if f.get("is_unnamed_record") and f.get("inline_fields") is not None:
@@ -1765,14 +1793,14 @@ class StructEmitter:
                 self.aux_structs.append(
                     self._render_struct(aux_name, f"{parent_rname}::{f['name']}", first_tag, inline_sdef)
                 )
-            return (aux_name, f"struct:{aux_name}", f["size"])
+            return (aux_name, f"struct:{aux_name}", f["size"], [])
 
         # Named nested struct
         ref = f.get("record_ref")
         if ref and (ref, first_tag) in self.tag_variant_map:
             ref_rname = self.tag_variant_map[(ref, first_tag)]
             rust_ty = self._wrap_array(ref_rname, dims)
-            return (rust_ty, f"struct:{ref_rname}", elem_size)
+            return (rust_ty, f"struct:{ref_rname}", elem_size, dims)
 
         # Scalar / typedef
         scalar = c_scalar_to_rust(f["base_c_type"], f["base_canonical_type"], elem_size)
@@ -1786,14 +1814,14 @@ class StructEmitter:
                 kind = "uuid"
             else:
                 kind = f"prim:{scalar}"
-            return (rust_ty, kind, elem_size)
+            return (rust_ty, kind, elem_size, dims)
 
         # Fallback: opaque aligned wrapper preserving exact size and align
         if f["align"] == 1:
-            return (f"[u8; {f['size']}]", "raw_bytes", f["size"])
+            return (f"[u8; {f['size']}]", "raw_bytes", f["size"], [])
         aux_name = f"{parent_rname}{c_struct_to_rust_pascal(f['name'])}Opaque"
         self._emit_opaque_aligned_struct(aux_name, f["size"], f["align"])
-        return (aux_name, f"struct:{aux_name}", f["size"])
+        return (aux_name, f"struct:{aux_name}", f["size"], [])
 
     @staticmethod
     def _wrap_array(elem_ty: str, dims: List[int]) -> str:
@@ -2004,18 +2032,17 @@ class StructEmitter:
                 rust_fname = f"{rust_fname}_{suffix}"
             used_names.add(rust_fname)
 
-            rust_ty, elem_kind, elem_size = self._rust_type_for_field(rname, first_tag, f)
-            dims = f.get("array_dims", [])
+            rust_ty, elem_kind, elem_size, eff_dims = self._rust_type_for_field(rname, first_tag, f)
 
             struct_fields.append(f"    pub {rust_fname}: {rust_ty},")
             default_inits.append(
-                f"            {rust_fname}: {self._default_expr(elem_kind, dims, elem_size)},"
+                f"            {rust_fname}: {self._default_expr(elem_kind, eff_dims, elem_size)},"
             )
             read_stmts.extend(
-                self._render_read_expr(elem_kind, dims, elem_size, str(foff), f"out.{rust_fname}", "        ")
+                self._render_read_expr(elem_kind, eff_dims, elem_size, str(foff), f"out.{rust_fname}", "        ")
             )
             write_stmts.extend(
-                self._render_write_expr(elem_kind, dims, elem_size, str(foff), f"self.{rust_fname}", "        ")
+                self._render_write_expr(elem_kind, eff_dims, elem_size, str(foff), f"self.{rust_fname}", "        ")
             )
             offset_asserts.append(f"    assert!(core::mem::offset_of!({rname}, {rust_fname}) == {foff});")
             cursor = foff + fsz
@@ -2154,7 +2181,7 @@ class StructEmitter:
             "// @generated by `crates/rvisor-warden-gpu/tools/extract_nvidia_abi.py` — DO NOT EDIT.",
             "// Version-aware #[repr(C)] NVIDIA ABI parameter structs with safe little-endian codecs.",
             "",
-            "#![allow(dead_code, clippy::large_stack_arrays)]",
+            "#![allow(dead_code, unused_imports, clippy::large_stack_arrays, clippy::derivable_impls, clippy::field_reassign_with_default, clippy::needless_range_loop, clippy::identity_op)]",
             "",
             "use super::types::{",
             "    AbiError, NvHandle, NvP64, NvUuid, read_i16, read_i32, read_i64, read_i8, read_u16,",
@@ -2459,7 +2486,7 @@ def main() -> int:
     print(f"Extracting NVIDIA ABI for tags: {', '.join(tags)} (targets: {', '.join(TARGET_TRIPLES)})")
     snapshot, extracted = run_extraction(tags, args.headers_dir)
 
-    snapshot_json = json.dumps(snapshot, indent=2, sort_keys=True) + "\n"
+    snapshot_json = json.dumps(snapshot, indent=1, sort_keys=True) + "\n"
 
     # Full codegen requires all 6 release tags
     full_run = tags == RELEASE_TAGS
