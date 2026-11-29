@@ -13,6 +13,7 @@ pub mod format;
 pub mod ingest;
 pub mod json;
 pub mod reader;
+pub mod registry;
 
 pub use dockerfile::{
     AddInstruction, ArgDecl, CommandForm, CopyInstruction, CopySource, DockerIgnore, Dockerfile,
@@ -30,6 +31,11 @@ pub use ingest::{
     ingest_docker_save, ingest_oci_dir, ingest_oci_tar, ingest_single_binary,
 };
 pub use reader::{DirEntryRef, ImageReader, MAX_SYMLINK_DEPTH, ResolvedExtent};
+pub use registry::{
+    HttpRegistryTransport, ImageRef, ImageReference, OciRegistryClient, PullOptions, PullResult,
+    PullStats, RegistryAuth, RegistryHttpTransport, RegistryRequest, RegistryResponse,
+    TargetPlatform, pull_oci_image,
+};
 
 #[cfg(test)]
 mod format_reader_tests {

@@ -2,7 +2,7 @@
 //! directories), host directories, and single binaries into content-addressed `RVIM`
 //! [`ImageIndex`] blobs plus deduplicated data blobs in a [`BlobStore`].
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -10,11 +10,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use flate2::read::GzDecoder;
 use rvisor_blob::{
-    BlobError, BlobId, BlobSlice, BlobStore, DEFAULT_BLOB_CAP, DEFAULT_LEAF_SIZE, ExtentPacker,
-    split_fixed,
+    BlobClass, BlobError, BlobId, BlobMeta, BlobSlice, BlobStore, DEFAULT_BLOB_CAP,
+    DEFAULT_LEAF_SIZE, ExtentPacker, split_fixed,
 };
 use tar::{Archive, EntryType};
 
+use crate::dockerfile::DockerIgnore;
 use crate::error::ImageError;
 use crate::format::{
     ImageConfig, ImageDirent, ImageExtent, ImageIndex, ImageInode, ImageInodeId, InodeKind,
@@ -96,11 +97,41 @@ impl IngestOptions {
         self
     }
 
-    fn validate(&self) -> Result<(), ImageError> {
+    pub(crate) fn validate(&self) -> Result<(), ImageError> {
         if self.blob_cap == 0 || self.blob_cap > u32::MAX as usize {
             return Err(ImageError::Blob(BlobError::InvalidBlobCap(self.blob_cap)));
         }
         Ok(())
+    }
+}
+
+/// Sized adapter forwarding [`BlobStore`] calls to an arbitrary `S: BlobStore + ?Sized`
+/// (allowing `split_fixed` and `ExtentPacker` to work over `&dyn BlobStore`).
+pub(crate) struct StoreRef<'a, S: BlobStore + ?Sized>(pub &'a S);
+
+impl<S: BlobStore + ?Sized> BlobStore for StoreRef<'_, S> {
+    fn put(&self, id: &BlobId, data: &[u8]) -> Result<BlobMeta, BlobError> {
+        self.0.put(id, data)
+    }
+
+    fn get(&self, id: &BlobId) -> Result<Vec<u8>, BlobError> {
+        self.0.get(id)
+    }
+
+    fn get_range(&self, id: &BlobId, offset: u64, len: usize) -> Result<Vec<u8>, BlobError> {
+        self.0.get_range(id, offset, len)
+    }
+
+    fn head(&self, id: &BlobId) -> Result<Option<BlobMeta>, BlobError> {
+        self.0.head(id)
+    }
+
+    fn delete(&self, id: &BlobId, expected_version: Option<&str>) -> Result<bool, BlobError> {
+        self.0.delete(id, expected_version)
+    }
+
+    fn list(&self, class: Option<BlobClass>) -> Result<Vec<(BlobId, BlobMeta)>, BlobError> {
+        self.0.list(class)
     }
 }
 
@@ -242,6 +273,19 @@ pub fn ingest_dir<S: BlobStore + ?Sized>(
     config: ImageConfig,
     opts: &IngestOptions,
 ) -> Result<IngestResult, ImageError> {
+    let (res, _) = ingest_dir_filtered(store, root, config, None, opts)?;
+    Ok(res)
+}
+
+/// Ingest a local host directory tree applying optional `.dockerignore` rules, returning
+/// `(IngestResult, ignored_entries)`.
+pub(crate) fn ingest_dir_filtered<S: BlobStore + ?Sized>(
+    store: &S,
+    root: &Path,
+    config: ImageConfig,
+    ignore: Option<&DockerIgnore>,
+    opts: &IngestOptions,
+) -> Result<(IngestResult, u64), ImageError> {
     opts.validate()?;
     let root_meta = fs::symlink_metadata(root)?;
     if !root_meta.is_dir() {
@@ -251,13 +295,26 @@ pub fn ingest_dir<S: BlobStore + ?Sized>(
         )));
     }
 
+    let store_ref = StoreRef(store);
     let mut tree = TreeState::new();
     apply_host_meta(&mut tree.nodes[ROOT_NODE_IDX], &root_meta);
 
     let mut hardlinks: HashMap<(u64, u64), usize> = HashMap::new();
-    walk_host_dir(store, root, ROOT_NODE_IDX, &mut tree, &mut hardlinks, opts)?;
+    let mut ignored_entries = 0u64;
+    walk_host_dir(
+        &store_ref,
+        root,
+        "",
+        ROOT_NODE_IDX,
+        &mut tree,
+        &mut hardlinks,
+        ignore,
+        &mut ignored_entries,
+        opts,
+    )?;
 
-    tree.finalize(store, config, 1, opts)
+    let res = tree.finalize(&store_ref, config, 1, opts)?;
+    Ok((res, ignored_entries))
 }
 
 /// Build a minimal rootfs image containing a single executable binary at `bin_path_in_guest`
@@ -485,7 +542,7 @@ fn oci_digest_to_blob_path(digest: &str) -> Result<String, ImageError> {
     Ok(format!("blobs/{alg}/{hex}"))
 }
 
-fn parse_image_config_json(bytes: &[u8]) -> Result<ImageConfig, ImageError> {
+pub(crate) fn parse_image_config_json(bytes: &[u8]) -> Result<ImageConfig, ImageError> {
     let doc = JsonValue::parse_bytes(bytes)?;
     let cfg_val = doc.get("config").or_else(|| doc.get("Config"));
     let Some(cfg_val) = cfg_val else {
@@ -806,12 +863,12 @@ struct Node {
     body: NodeBody,
 }
 
-struct TreeState {
+pub(crate) struct TreeState {
     nodes: Vec<Node>,
 }
 
 impl TreeState {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let root = Node {
             kind: InodeKind::Directory,
             mode: 0o755,
@@ -1296,7 +1353,7 @@ impl TreeState {
 
     /// Assign canonical image-local inode IDs, persist deduplicated/packed file data blobs,
     /// encode the `RVIM` [`ImageIndex`] inside an [`IndexEnvelope`], and store it in `store`.
-    fn finalize<S: BlobStore + ?Sized>(
+    pub(crate) fn finalize<S: BlobStore + ?Sized>(
         &self,
         store: &S,
         config: ImageConfig,
@@ -1596,12 +1653,453 @@ fn intern_bytes<'a>(
 // Tar Metadata & Streaming Helpers
 // ---------------------------------------------------------------------------
 
-struct TarMeta {
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct TarMeta {
     mode: u32,
     uid: u32,
     gid: u32,
     mtime_sec: i64,
     mtime_nsec: u32,
+}
+
+/// One filesystem mutation extracted from an OCI/Docker tar layer with its file payloads already
+/// persisted into a [`BlobStore`].
+#[derive(Clone, Debug)]
+pub(crate) enum LayerOp {
+    RootMeta(TarMeta),
+    OpaqueWhiteout {
+        parents: Vec<Vec<u8>>,
+    },
+    SingleWhiteout {
+        parents: Vec<Vec<u8>>,
+        target_name: Vec<u8>,
+    },
+    Directory {
+        parents: Vec<Vec<u8>>,
+        name: Vec<u8>,
+        meta: TarMeta,
+    },
+    Regular {
+        parents: Vec<Vec<u8>>,
+        name: Vec<u8>,
+        meta: TarMeta,
+        size: u64,
+        slices: Vec<BlobSlice>,
+    },
+    Symlink {
+        parents: Vec<Vec<u8>>,
+        name: Vec<u8>,
+        meta: TarMeta,
+        target: Vec<u8>,
+    },
+    Hardlink {
+        parents: Vec<Vec<u8>>,
+        name: Vec<u8>,
+        target_components: Vec<Vec<u8>>,
+    },
+    Special {
+        parents: Vec<Vec<u8>>,
+        name: Vec<u8>,
+        kind: InodeKind,
+        meta: TarMeta,
+        rdev_major: u32,
+        rdev_minor: u32,
+    },
+}
+
+/// Pre-extracted, content-addressed OCI tar layer ready to be replayed onto any [`TreeState`]
+/// (and cached across pulls sharing base layers).
+#[derive(Clone, Debug)]
+pub(crate) struct LayerDelta {
+    pub ops: Vec<LayerOp>,
+    /// Sorted unique data [`BlobId`]s backing all regular files in this layer.
+    pub blob_ids: Vec<BlobId>,
+}
+
+/// Parse a raw or gzip-compressed tar layer and persist all regular-file payloads into `store`
+/// scoped to this single layer (so identical layers always yield identical packed `BlobId`s
+/// regardless of upper layers).
+pub(crate) fn extract_layer_delta<S: BlobStore>(
+    store: &S,
+    layer_reader: impl Read,
+    opts: &IngestOptions,
+) -> Result<LayerDelta, ImageError> {
+    opts.validate()?;
+    let stream = MaybeGzipReader::new(layer_reader)?;
+    if stream.is_empty() {
+        return Ok(LayerDelta {
+            ops: Vec::new(),
+            blob_ids: Vec::new(),
+        });
+    }
+
+    let mut ops = Vec::new();
+    let mut small_dedupe: HashMap<Vec<u8>, usize> = HashMap::new();
+    let mut split_dedupe: HashMap<Vec<u8>, Vec<BlobSlice>> = HashMap::new();
+    let mut pending_packed: Vec<(usize, usize)> = Vec::new();
+    let mut packer = ExtentPacker::new(store, opts.blob_cap)?;
+    let effective_pack_limit = opts
+        .small_file_threshold
+        .min(opts.blob_cap.saturating_sub(1));
+
+    let mut archive = Archive::new(stream);
+    for entry_res in archive.entries()? {
+        let mut entry = entry_res?;
+        let entry_type = entry.header().entry_type();
+
+        if matches!(
+            entry_type,
+            EntryType::XHeader
+                | EntryType::XGlobalHeader
+                | EntryType::GNULongName
+                | EntryType::GNULongLink
+        ) {
+            continue;
+        }
+
+        let raw_path = entry.path_bytes().into_owned();
+        let components = normalize_path_components(&raw_path)?;
+        let meta = extract_tar_meta(&mut entry)?;
+
+        let Some((name, parents_slice)) = components.split_last() else {
+            if entry_type == EntryType::Directory {
+                ops.push(LayerOp::RootMeta(meta));
+                continue;
+            }
+            return Err(ImageError::InvalidArchive(
+                "tar layer has non-directory entry at root path".into(),
+            ));
+        };
+        let parents = parents_slice.to_vec();
+
+        if name == b".wh..wh..opq" {
+            ops.push(LayerOp::OpaqueWhiteout { parents });
+            continue;
+        }
+        if let Some(target_name) = name.strip_prefix(b".wh.") {
+            if target_name.is_empty() || target_name.starts_with(b".wh.") {
+                continue;
+            }
+            ops.push(LayerOp::SingleWhiteout {
+                parents,
+                target_name: target_name.to_vec(),
+            });
+            continue;
+        }
+
+        match entry_type {
+            EntryType::Directory => {
+                ops.push(LayerOp::Directory {
+                    parents,
+                    name: name.clone(),
+                    meta,
+                });
+            }
+            EntryType::Regular | EntryType::Continuous => {
+                let content = read_tar_file_content(store, &mut entry, opts.blob_cap)?;
+                match content {
+                    FileContent::InMemory(bytes) => {
+                        let size = bytes.len() as u64;
+                        if bytes.is_empty() {
+                            ops.push(LayerOp::Regular {
+                                parents,
+                                name: name.clone(),
+                                meta,
+                                size: 0,
+                                slices: Vec::new(),
+                            });
+                        } else if opts.pack_small_files && bytes.len() <= effective_pack_limit {
+                            let run_idx = match small_dedupe.get(&bytes) {
+                                Some(&existing) => existing,
+                                None => {
+                                    let run = packer.push(&bytes)?;
+                                    small_dedupe.insert(bytes, run);
+                                    run
+                                }
+                            };
+                            let op_idx = ops.len();
+                            ops.push(LayerOp::Regular {
+                                parents,
+                                name: name.clone(),
+                                meta,
+                                size,
+                                slices: Vec::new(),
+                            });
+                            pending_packed.push((op_idx, run_idx));
+                        } else if let Some(existing_slices) = split_dedupe.get(&bytes) {
+                            ops.push(LayerOp::Regular {
+                                parents,
+                                name: name.clone(),
+                                meta,
+                                size,
+                                slices: existing_slices.clone(),
+                            });
+                        } else {
+                            let slices = split_fixed(store, &bytes, opts.blob_cap)?;
+                            split_dedupe.insert(bytes, slices.clone());
+                            ops.push(LayerOp::Regular {
+                                parents,
+                                name: name.clone(),
+                                meta,
+                                size,
+                                slices,
+                            });
+                        }
+                    }
+                    FileContent::Stored { size, slices } => {
+                        ops.push(LayerOp::Regular {
+                            parents,
+                            name: name.clone(),
+                            meta,
+                            size,
+                            slices,
+                        });
+                    }
+                }
+            }
+            EntryType::Symlink => {
+                let target = entry
+                    .link_name_bytes()
+                    .ok_or_else(|| {
+                        ImageError::InvalidArchive("symlink tar entry missing target".into())
+                    })?
+                    .into_owned();
+                ops.push(LayerOp::Symlink {
+                    parents,
+                    name: name.clone(),
+                    meta,
+                    target,
+                });
+            }
+            EntryType::Link => {
+                let link_raw = entry
+                    .link_name_bytes()
+                    .ok_or_else(|| {
+                        ImageError::InvalidArchive("hardlink tar entry missing target".into())
+                    })?
+                    .into_owned();
+                let target_components = normalize_path_components(&link_raw)?;
+                ops.push(LayerOp::Hardlink {
+                    parents,
+                    name: name.clone(),
+                    target_components,
+                });
+            }
+            EntryType::Char | EntryType::Block => {
+                let kind = if entry_type == EntryType::Char {
+                    InodeKind::CharDevice
+                } else {
+                    InodeKind::BlockDevice
+                };
+                let major = entry.header().device_major()?.unwrap_or(0);
+                let minor = entry.header().device_minor()?.unwrap_or(0);
+                ops.push(LayerOp::Special {
+                    parents,
+                    name: name.clone(),
+                    kind,
+                    meta,
+                    rdev_major: major,
+                    rdev_minor: minor,
+                });
+            }
+            EntryType::Fifo => {
+                ops.push(LayerOp::Special {
+                    parents,
+                    name: name.clone(),
+                    kind: InodeKind::Fifo,
+                    meta,
+                    rdev_major: 0,
+                    rdev_minor: 0,
+                });
+            }
+            other => {
+                return Err(ImageError::InvalidArchive(format!(
+                    "unsupported tar entry type {other:?}"
+                )));
+            }
+        }
+    }
+
+    let packed_runs = packer.finish()?;
+    for (op_idx, run_idx) in pending_packed {
+        if let LayerOp::Regular { slices, .. } = &mut ops[op_idx] {
+            *slices = packed_runs[run_idx].clone();
+        }
+    }
+
+    let mut unique_blobs = BTreeSet::new();
+    for op in &ops {
+        if let LayerOp::Regular { slices, .. } = op {
+            for s in slices {
+                unique_blobs.insert(s.blob_id);
+            }
+        }
+    }
+
+    Ok(LayerDelta {
+        ops,
+        blob_ids: unique_blobs.into_iter().collect(),
+    })
+}
+
+impl TreeState {
+    /// Replay a pre-extracted [`LayerDelta`] onto this mutable filesystem tree at 1-based
+    /// `layer_idx`.
+    pub(crate) fn apply_layer_delta(
+        &mut self,
+        delta: &LayerDelta,
+        layer_idx: u32,
+    ) -> Result<(), ImageError> {
+        for op in &delta.ops {
+            match op {
+                LayerOp::RootMeta(meta) => {
+                    let root = &mut self.nodes[ROOT_NODE_IDX];
+                    root.mode = meta.mode;
+                    root.uid = meta.uid;
+                    root.gid = meta.gid;
+                    root.mtime_sec = meta.mtime_sec;
+                    root.mtime_nsec = meta.mtime_nsec;
+                }
+                LayerOp::OpaqueWhiteout { parents } => {
+                    let parent_dir = self.ensure_parent_dir(parents, layer_idx)?;
+                    self.apply_opaque_whiteout(parent_dir, layer_idx);
+                }
+                LayerOp::SingleWhiteout {
+                    parents,
+                    target_name,
+                } => {
+                    if let Some(parent_dir) = self.lookup_existing_dir(parents)? {
+                        self.apply_single_whiteout(parent_dir, target_name, layer_idx);
+                    }
+                }
+                LayerOp::Directory {
+                    parents,
+                    name,
+                    meta,
+                } => {
+                    let parent_dir = self.ensure_parent_dir(parents, layer_idx)?;
+                    let existing_dir = match &self.nodes[parent_dir].body {
+                        NodeBody::Directory(children) => children
+                            .get(name)
+                            .filter(|s| self.nodes[s.node].kind.is_dir())
+                            .map(|s| s.node),
+                        _ => None,
+                    };
+                    if let Some(dir_node) = existing_dir {
+                        let node = &mut self.nodes[dir_node];
+                        node.mode = meta.mode;
+                        node.uid = meta.uid;
+                        node.gid = meta.gid;
+                        node.mtime_sec = meta.mtime_sec;
+                        node.mtime_nsec = meta.mtime_nsec;
+                        if let NodeBody::Directory(children) = &mut self.nodes[parent_dir].body
+                            && let Some(slot) = children.get_mut(name)
+                        {
+                            slot.touched_layer = layer_idx;
+                        }
+                    } else {
+                        let dir_node = self.alloc_node(Node {
+                            kind: InodeKind::Directory,
+                            mode: meta.mode,
+                            uid: meta.uid,
+                            gid: meta.gid,
+                            mtime_sec: meta.mtime_sec,
+                            mtime_nsec: meta.mtime_nsec,
+                            rdev_major: 0,
+                            rdev_minor: 0,
+                            body: NodeBody::Directory(BTreeMap::new()),
+                        });
+                        self.insert_entry(parent_dir, name.clone(), dir_node, layer_idx);
+                    }
+                }
+                LayerOp::Regular {
+                    parents,
+                    name,
+                    meta,
+                    size,
+                    slices,
+                } => {
+                    let parent_dir = self.ensure_parent_dir(parents, layer_idx)?;
+                    let node_id = self.alloc_node(Node {
+                        kind: InodeKind::Regular,
+                        mode: meta.mode,
+                        uid: meta.uid,
+                        gid: meta.gid,
+                        mtime_sec: meta.mtime_sec,
+                        mtime_nsec: meta.mtime_nsec,
+                        rdev_major: 0,
+                        rdev_minor: 0,
+                        body: NodeBody::Regular(FileContent::Stored {
+                            size: *size,
+                            slices: slices.clone(),
+                        }),
+                    });
+                    self.insert_entry(parent_dir, name.clone(), node_id, layer_idx);
+                }
+                LayerOp::Symlink {
+                    parents,
+                    name,
+                    meta,
+                    target,
+                } => {
+                    let parent_dir = self.ensure_parent_dir(parents, layer_idx)?;
+                    let node_id = self.alloc_node(Node {
+                        kind: InodeKind::Symlink,
+                        mode: meta.mode,
+                        uid: meta.uid,
+                        gid: meta.gid,
+                        mtime_sec: meta.mtime_sec,
+                        mtime_nsec: meta.mtime_nsec,
+                        rdev_major: 0,
+                        rdev_minor: 0,
+                        body: NodeBody::Symlink(target.clone()),
+                    });
+                    self.insert_entry(parent_dir, name.clone(), node_id, layer_idx);
+                }
+                LayerOp::Hardlink {
+                    parents,
+                    name,
+                    target_components,
+                } => {
+                    let parent_dir = self.ensure_parent_dir(parents, layer_idx)?;
+                    let Some(target_node) = self.lookup_node_nofollow(target_components)? else {
+                        return Err(ImageError::InvalidArchive(
+                            "hardlink target does not exist in image tree".into(),
+                        ));
+                    };
+                    if self.nodes[target_node].kind.is_dir() {
+                        return Err(ImageError::InvalidArchive(
+                            "hardlink target cannot be a directory".into(),
+                        ));
+                    }
+                    self.insert_entry(parent_dir, name.clone(), target_node, layer_idx);
+                }
+                LayerOp::Special {
+                    parents,
+                    name,
+                    kind,
+                    meta,
+                    rdev_major,
+                    rdev_minor,
+                } => {
+                    let parent_dir = self.ensure_parent_dir(parents, layer_idx)?;
+                    let node_id = self.alloc_node(Node {
+                        kind: *kind,
+                        mode: meta.mode,
+                        uid: meta.uid,
+                        gid: meta.gid,
+                        mtime_sec: meta.mtime_sec,
+                        mtime_nsec: meta.mtime_nsec,
+                        rdev_major: *rdev_major,
+                        rdev_minor: *rdev_minor,
+                        body: NodeBody::Special,
+                    });
+                    self.insert_entry(parent_dir, name.clone(), node_id, layer_idx);
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 fn extract_tar_meta<R: Read>(entry: &mut tar::Entry<'_, R>) -> Result<TarMeta, ImageError> {
@@ -1777,12 +2275,16 @@ fn normalize_path_components(raw: &[u8]) -> Result<Vec<Vec<u8>>, ImageError> {
 // Host Directory Walk (`ingest_dir`)
 // ---------------------------------------------------------------------------
 
+#[allow(clippy::too_many_arguments)]
 fn walk_host_dir<S: BlobStore + ?Sized>(
     store: &S,
     host_dir: &Path,
+    rel_prefix: &str,
     dir_node_idx: usize,
     tree: &mut TreeState,
     hardlinks: &mut HashMap<(u64, u64), usize>,
+    ignore: Option<&DockerIgnore>,
+    ignored_entries: &mut u64,
     opts: &IngestOptions,
 ) -> Result<(), ImageError> {
     let mut entries: Vec<(Vec<u8>, PathBuf)> = Vec::new();
@@ -1799,10 +2301,23 @@ fn walk_host_dir<S: BlobStore + ?Sized>(
     entries.sort_by(|a, b| a.0.cmp(&b.0));
 
     for (name_bytes, path) in entries {
+        let name_lossy = String::from_utf8_lossy(&name_bytes);
+        let child_rel = if rel_prefix.is_empty() {
+            name_lossy.into_owned()
+        } else {
+            format!("{rel_prefix}/{name_lossy}")
+        };
+
         let meta = fs::symlink_metadata(&path)?;
         let file_type = meta.file_type();
 
         if file_type.is_dir() {
+            if let Some(ig) = ignore
+                && ig.can_prune_dir(&child_rel)
+            {
+                *ignored_entries += 1;
+                continue;
+            }
             let mut node = Node {
                 kind: InodeKind::Directory,
                 mode: 0o755,
@@ -1816,8 +2331,34 @@ fn walk_host_dir<S: BlobStore + ?Sized>(
             };
             apply_host_meta(&mut node, &meta);
             let child_idx = tree.alloc_node(node);
+            walk_host_dir(
+                store,
+                &path,
+                &child_rel,
+                child_idx,
+                tree,
+                hardlinks,
+                ignore,
+                ignored_entries,
+                opts,
+            )?;
+            let dir_is_ignored = ignore.is_some_and(|ig| ig.is_ignored(&child_rel));
+            let has_kept_children = match &tree.nodes[child_idx].body {
+                NodeBody::Directory(children) => !children.is_empty(),
+                _ => false,
+            };
+            if dir_is_ignored && !has_kept_children {
+                *ignored_entries += 1;
+                continue;
+            }
             tree.insert_entry(dir_node_idx, name_bytes, child_idx, 1);
-            walk_host_dir(store, &path, child_idx, tree, hardlinks, opts)?;
+            continue;
+        }
+
+        if let Some(ig) = ignore
+            && ig.is_ignored(&child_rel)
+        {
+            *ignored_entries += 1;
             continue;
         }
 
