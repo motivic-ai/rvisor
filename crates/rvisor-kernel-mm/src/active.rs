@@ -44,6 +44,8 @@ pub(crate) struct ActiveRun {
     pub flags: MappingFlags,
     /// Owning `FileContent` handle (`Handle::INVALID` for non-file mappings).
     pub file_content: Handle<FileContent>,
+    /// Starting 4 KiB file page index backing `start_va` (`0` for non-file mappings).
+    pub file_page: u64,
     /// `true` if this run belongs to a `MAP_PRIVATE` file VMA that has already broken
     /// copy-on-write into a private anonymous extent (immune to file-cache `replace_extent`
     /// invalidation, still invalidated by `truncate` past EOF).
@@ -66,11 +68,13 @@ impl ActiveRun {
             installed_prot,
             flags,
             Handle::INVALID,
+            0,
             false,
         )
     }
 
     #[inline]
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new_file(
         start_va: u64,
         slice: ExtentSlice,
@@ -78,6 +82,7 @@ impl ActiveRun {
         installed_prot: Option<Prot>,
         flags: MappingFlags,
         file_content: Handle<FileContent>,
+        file_page: u64,
         is_cow_private: bool,
     ) -> Self {
         debug_assert!(start_va.is_multiple_of(PAGE_SIZE_U64));
@@ -90,6 +95,7 @@ impl ActiveRun {
             installed_prot,
             flags,
             file_content,
+            file_page,
             is_cow_private,
         }
     }
@@ -129,6 +135,11 @@ impl ActiveRun {
             .split_at(rel_page)
             .expect("ActiveRun split_at_page in bounds");
         let mid_va = self.start_va + (rel_page as u64) * PAGE_SIZE_U64;
+        let right_file_page = if self.file_content.is_valid() {
+            self.file_page + (rel_page as u64)
+        } else {
+            0
+        };
         let left = Self {
             start_va: self.start_va,
             page_count: rel_page,
@@ -137,6 +148,7 @@ impl ActiveRun {
             installed_prot: self.installed_prot,
             flags: self.flags,
             file_content: self.file_content,
+            file_page: self.file_page,
             is_cow_private: self.is_cow_private,
         };
         let right = Self {
@@ -147,6 +159,7 @@ impl ActiveRun {
             installed_prot: self.installed_prot,
             flags: self.flags,
             file_content: self.file_content,
+            file_page: right_file_page,
             is_cow_private: self.is_cow_private,
         };
         (left, right)
@@ -165,6 +178,8 @@ impl ActiveRun {
             && self.flags == next.flags
             && self.file_content == next.file_content
             && self.is_cow_private == next.is_cow_private
+            && (!self.file_content.is_valid()
+                || self.file_page.checked_add(self.page_count as u64) == Some(next.file_page))
     }
 }
 

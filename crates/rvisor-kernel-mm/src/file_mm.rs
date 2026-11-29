@@ -20,8 +20,8 @@ use rvisor_kernel_table::{Handle, RegisteredThread, RowReadGuard, held_lock_coun
 use crate::active::ActiveRun;
 use crate::error::{FaultError, FaultResolution, MmError};
 use crate::file_content::{
-    FileBacking, FileContentInfo, FileContentSlot, FileExtent, FileExtentInit, RmapEntry,
-    valid_file_pages,
+    FileBacking, FileContentInfo, FileContentSlot, FileExtent, FileExtentInit, PendingRmapUnpin,
+    RmapEntry, valid_file_pages,
 };
 use crate::space::{
     MAX_COW_BATCH_PAGES, MmManager, PAGE_SIZE_U64, SpaceSlot, ZERO_PAGE, prot_satisfies_access,
@@ -89,6 +89,7 @@ impl<P: Platform> MmManager<P> {
         let mut sorted_inits: Vec<FileExtentInit> = extents.to_vec();
         sorted_inits.sort_by_key(|e| e.file_page);
 
+        let max_pages = valid_file_pages(size);
         let mut prev_end = 0u64;
         for (i, init) in sorted_inits.iter().enumerate() {
             if init.slice.page_count == 0 {
@@ -103,6 +104,12 @@ impl<P: Platform> MmManager<P> {
                 }
                 return Err(MmError::InvalidArgument);
             };
+            if end_page > max_pages {
+                for s in owned_slices {
+                    let _ = self.pool.release_range(s);
+                }
+                return Err(MmError::InvalidArgument);
+            }
             if i > 0 && init.file_page < prev_end {
                 for s in owned_slices {
                     let _ = self.pool.release_range(s);
@@ -185,6 +192,9 @@ impl<P: Platform> MmManager<P> {
                     .state
                     .try_write()
                     .expect("fc_lock guarantees exclusivity");
+                if st.destroyed {
+                    return Err(MmError::InvalidFileContent);
+                }
                 st.extents.mark_all_cow();
                 (
                     st.size,
@@ -255,11 +265,16 @@ impl<P: Platform> MmManager<P> {
                 .state
                 .try_write()
                 .expect("fc_lock guarantees exclusivity");
+            if st.destroyed {
+                return Err(MmError::InvalidFileContent);
+            }
             if !st.rmap.is_empty() {
                 return Err(MmError::Busy);
             }
+            st.destroyed = true;
             let slices = st.extents.drain_all();
             st.size = 0;
+            st.backing_valid_bytes = 0;
             drop(st);
             if let Some(cell) = self.fc_size.get_guarded(&self.fc_table, fc) {
                 cell.store(0, Ordering::Release);
@@ -269,10 +284,12 @@ impl<P: Platform> MmManager<P> {
             meta.cached_pages = 0;
             meta.rmap_count = 0;
             meta.content_seq = meta.content_seq.wrapping_add(1);
+            // Detach slot from `fc_slots` BEFORE releasing `fc_w` so no concurrent caller
+            // can clone `Arc<FileContentSlot>` after destruction commits.
+            self.remove_fc_slot(fc);
             slices
         };
 
-        self.remove_fc_slot(fc);
         self.fc_table.free(thread, fc);
         self.release_slices(slices_to_release);
         Ok(())
@@ -300,6 +317,8 @@ impl<P: Platform> MmManager<P> {
 
         self.fc_size
             .init(&draft, |c| c.store(size, Ordering::Relaxed));
+        self.fc_trunc_seq
+            .init(&draft, |c| c.store(0, Ordering::Relaxed));
         self.fc_meta.init(
             &mut draft,
             FileContentMeta {
@@ -340,6 +359,9 @@ impl<P: Platform> MmManager<P> {
             .state
             .try_read()
             .expect("fc_lock guarantees reader safety");
+        if st.destroyed {
+            return Err(MmError::InvalidFileContent);
+        }
         Ok(FileContentInfo {
             size: st.size,
             cached_pages: st.extents.cached_pages(),
@@ -363,6 +385,9 @@ impl<P: Platform> MmManager<P> {
             .state
             .try_read()
             .expect("fc_lock guarantees reader safety");
+        if st.destroyed {
+            return Err(MmError::InvalidFileContent);
+        }
         Ok(st.rmap.overlapping(0, u64::MAX))
     }
 
@@ -382,6 +407,9 @@ impl<P: Platform> MmManager<P> {
             .state
             .try_read()
             .expect("fc_lock guarantees reader safety");
+        if st.destroyed {
+            return Err(MmError::InvalidFileContent);
+        }
         Ok(st.extents.find_page_slice(file_page))
     }
 
@@ -402,6 +430,18 @@ impl<P: Platform> MmManager<P> {
     ) -> Result<usize, MmError> {
         let fc_slot = self.get_fc_slot(fc)?;
         if dst.is_empty() {
+            let _fc_r = self
+                .fc_lock
+                .read(&self.fc_table, fc)
+                .ok_or(MmError::InvalidFileContent)?;
+            if fc_slot
+                .state
+                .try_read()
+                .expect("fc_lock guarantees reader safety")
+                .destroyed
+            {
+                return Err(MmError::InvalidFileContent);
+            }
             return Ok(0);
         }
 
@@ -426,6 +466,9 @@ impl<P: Platform> MmManager<P> {
                     .state
                     .try_read()
                     .expect("fc_lock guarantees reader safety");
+                if st.destroyed {
+                    return Err(MmError::InvalidFileContent);
+                }
 
                 if cur_off >= st.size {
                     ReadAction::Done
@@ -484,6 +527,9 @@ impl<P: Platform> MmManager<P> {
                             .state
                             .try_read()
                             .expect("fc_lock guarantees reader safety");
+                        if st.destroyed {
+                            return Err(MmError::InvalidFileContent);
+                        }
                         if cur_off >= st.size {
                             break;
                         }
@@ -523,6 +569,18 @@ impl<P: Platform> MmManager<P> {
     ) -> Result<usize, MmError> {
         let fc_slot = self.get_fc_slot(fc)?;
         if src.is_empty() {
+            let _fc_r = self
+                .fc_lock
+                .read(&self.fc_table, fc)
+                .ok_or(MmError::InvalidFileContent)?;
+            if fc_slot
+                .state
+                .try_read()
+                .expect("fc_lock guarantees reader safety")
+                .destroyed
+            {
+                return Err(MmError::InvalidFileContent);
+            }
             return Ok(0);
         }
         offset
@@ -543,6 +601,7 @@ impl<P: Platform> MmManager<P> {
             enum WriteStep {
                 Advanced(usize, Vec<ExtentSlice>),
                 NeedPageIn(u64),
+                Failed(MmError, Vec<ExtentSlice>),
             }
 
             let step = {
@@ -556,6 +615,9 @@ impl<P: Platform> MmManager<P> {
                         .state
                         .try_read()
                         .expect("fc_lock guarantees exclusivity");
+                    if st.destroyed {
+                        return Err(MmError::InvalidFileContent);
+                    }
                     (
                         st.extents.find(file_page),
                         st.backing_valid_bytes,
@@ -642,15 +704,19 @@ impl<P: Platform> MmManager<P> {
 
                             // Synchronously invalidate all clean/shared mappers in `rmap`
                             // (`FileContent (50)` -> `AddressSpaceActive (100)`) BEFORE returning!
-                            let as_displaced = self.invalidate_rmap_entries_locked(
+                            let (as_displaced, inv_err) = self.invalidate_rmap_entries_locked(
                                 fc,
                                 &overlapping_rmap,
                                 file_page,
                                 page_end,
                                 false,
-                            )?;
+                            );
                             displaced.extend(as_displaced);
-                            WriteStep::Advanced(n, displaced)
+                            if let Some(err) = inv_err {
+                                WriteStep::Failed(err, displaced)
+                            } else {
+                                WriteStep::Advanced(n, displaced)
+                            }
                         }
                     }
                     None => {
@@ -726,31 +792,42 @@ impl<P: Platform> MmManager<P> {
                     self.release_slices(displaced);
                     written += n;
                 }
+                WriteStep::Failed(err, displaced) => {
+                    self.release_slices(displaced);
+                    return Err(err);
+                }
                 WriteStep::NeedPageIn(page) => {
                     let loaded = self.populate_backing_page_unlocked(fc, &fc_slot, page)?;
                     if !loaded {
                         // Backing reported sparse hole: allocate a zero page directly so next
                         // iteration hits the resident writable branch without looping!
                         let zero_slice = self.pool.alloc_extent(1)?;
-                        let discard = {
-                            let mut fc_w = self
-                                .fc_lock
-                                .write(&self.fc_table, fc)
-                                .ok_or(MmError::InvalidFileContent)?;
-                            let (disc, sz, cp) = {
+                        let (res, discard) = {
+                            let Some(mut fc_w) = self.fc_lock.write(&self.fc_table, fc) else {
+                                let _ = self.pool.release_range(zero_slice);
+                                return Err(MmError::InvalidFileContent);
+                            };
+                            let (res, disc, sz, cp) = {
                                 let mut st = fc_slot
                                     .state
                                     .try_write()
                                     .expect("fc_lock guarantees exclusivity");
-                                let d = st
-                                    .extents
-                                    .insert_missing_only(FileExtent::new(page, zero_slice, false));
-                                (d, st.size, st.extents.cached_pages())
+                                if st.destroyed {
+                                    (Err(MmError::InvalidFileContent), vec![zero_slice], 0, 0)
+                                } else {
+                                    let d = st.extents.insert_missing_only(FileExtent::new(
+                                        page, zero_slice, false,
+                                    ));
+                                    (Ok(()), d, st.size, st.extents.cached_pages())
+                                }
                             };
-                            self.commit_fc_meta(&mut fc_w, fc, sz, cp);
-                            disc
+                            if res.is_ok() {
+                                self.commit_fc_meta(&mut fc_w, fc, sz, cp);
+                            }
+                            (res, disc)
                         };
                         self.release_slices(discard);
+                        res?;
                     }
                 }
             }
@@ -777,49 +854,65 @@ impl<P: Platform> MmManager<P> {
     pub fn truncate_file(&self, fc: Handle<FileContent>, new_size: u64) -> Result<(), MmError> {
         let fc_slot = self.get_fc_slot(fc)?;
 
-        let slices_to_release = {
+        let (slices_to_release, op_err) = {
             let mut fc_w = self
                 .fc_lock
                 .write(&self.fc_table, fc)
                 .ok_or(MmError::InvalidFileContent)?;
 
-            let old_size = fc_slot
-                .state
-                .try_read()
-                .expect("fc_lock guarantees exclusivity")
-                .size;
+            let (destroyed, old_size) = {
+                let st = fc_slot
+                    .state
+                    .try_read()
+                    .expect("fc_lock guarantees exclusivity");
+                (st.destroyed, st.size)
+            };
+            if destroyed {
+                return Err(MmError::InvalidFileContent);
+            }
 
             if new_size == old_size {
                 return Ok(());
             }
 
             let mut to_release: Vec<ExtentSlice> = Vec::new();
+            let mut first_err: Option<MmError> = None;
 
             if new_size > old_size {
                 // Growing: if old_size ended mid-page, zero the old EOF tail bytes.
                 if !old_size.is_multiple_of(PAGE_SIZE_U64) {
                     let tail_page = old_size / PAGE_SIZE_U64;
                     let tail_off = (old_size % PAGE_SIZE_U64) as usize;
-                    let extra = self.zero_page_tail_locked(fc, &fc_slot, tail_page, tail_off)?;
+                    let (extra, err) =
+                        self.zero_page_tail_locked(fc, &fc_slot, tail_page, tail_off);
                     to_release.extend(extra);
+                    if first_err.is_none() {
+                        first_err = err;
+                    }
                 }
-                let cached_pages = {
+                let (commit_size, cached_pages) = {
                     let mut st = fc_slot
                         .state
                         .try_write()
                         .expect("fc_lock guarantees exclusivity");
-                    st.size = new_size;
-                    st.extents.cached_pages()
+                    if first_err.is_none() {
+                        st.size = new_size;
+                    }
+                    (st.size, st.extents.cached_pages())
                 };
-                self.commit_fc_meta(&mut fc_w, fc, new_size, cached_pages);
+                self.commit_fc_meta(&mut fc_w, fc, commit_size, cached_pages);
             } else {
                 // Shrinking:
                 // 1. If new_size lands mid-page, zero bytes `(new_size % 4096)..4096` in that page.
                 if !new_size.is_multiple_of(PAGE_SIZE_U64) {
                     let tail_page = new_size / PAGE_SIZE_U64;
                     let tail_off = (new_size % PAGE_SIZE_U64) as usize;
-                    let extra = self.zero_page_tail_locked(fc, &fc_slot, tail_page, tail_off)?;
+                    let (extra, err) =
+                        self.zero_page_tail_locked(fc, &fc_slot, tail_page, tail_off);
                     to_release.extend(extra);
+                    if first_err.is_none() {
+                        first_err = err;
+                    }
                 }
 
                 // 2. Synchronously invalidate ALL mappings (MAP_SHARED + MAP_PRIVATE, including
@@ -832,17 +925,21 @@ impl<P: Platform> MmManager<P> {
                         .expect("fc_lock guarantees exclusivity");
                     st.rmap.overlapping(keep_pages, u64::MAX)
                 };
-                let as_displaced = self.invalidate_rmap_entries_locked(
+                let (as_displaced, inv_err) = self.invalidate_rmap_entries_locked(
                     fc,
                     &overlapping_rmap,
                     keep_pages,
                     u64::MAX,
                     true,
-                )?;
+                );
                 to_release.extend(as_displaced);
+                if first_err.is_none() {
+                    first_err = inv_err;
+                }
 
-                // 3. Drop truncated extents from page cache and update file size + backing bound.
-                let (dropped_cache, cached_pages) = {
+                // 3. Drop truncated extents from page cache, record shrink epoch for fork_cow
+                //    ABA detection, and update file size + backing bound.
+                let (dropped_cache, cached_pages, new_shrink_seq) = {
                     let mut st = fc_slot
                         .state
                         .try_write()
@@ -850,16 +947,23 @@ impl<P: Platform> MmManager<P> {
                     let dropped = st.extents.truncate_from(keep_pages);
                     st.size = new_size;
                     st.backing_valid_bytes = st.backing_valid_bytes.min(new_size);
-                    (dropped, st.extents.cached_pages())
+                    let seq = st.record_shrink(keep_pages);
+                    (dropped, st.extents.cached_pages(), seq)
                 };
                 to_release.extend(dropped_cache);
+                if let Some(cell) = self.fc_trunc_seq.get_guarded(&self.fc_table, fc) {
+                    cell.store(new_shrink_seq, Ordering::Release);
+                }
                 self.commit_fc_meta(&mut fc_w, fc, new_size, cached_pages);
             }
 
-            to_release
+            (to_release, first_err)
         };
 
         self.release_slices(slices_to_release);
+        if let Some(err) = op_err {
+            return Err(err);
+        }
         Ok(())
     }
 
@@ -886,6 +990,9 @@ impl<P: Platform> MmManager<P> {
                 .state
                 .try_write()
                 .expect("fc_lock guarantees exclusivity");
+            if st.destroyed {
+                return Err(MmError::InvalidFileContent);
+            }
             st.extents.mark_all_cow();
             st.rmap.shared_entries()
         };
@@ -962,7 +1069,7 @@ impl<P: Platform> MmManager<P> {
 
         for &(_, guest_range, ro_prot) in &protect_ops {
             self.platform
-                .protect(&slot.platform_space, guest_range, ro_prot)?;
+                .protect(slot.platform_space, guest_range, ro_prot)?;
         }
 
         if !protect_ops.is_empty() {
@@ -1084,8 +1191,7 @@ impl<P: Platform> MmManager<P> {
                     &fc_slot,
                     RmapEntry::new(as_handle, vma_h, start, end - start, file_offset, is_shared),
                 ) {
-                    let _ =
-                        self.unmap_vmas_locked(thread, as_handle, &mut map_w, &slot, start, end);
+                    self.remove_single_vma_locked(thread, &mut map_w, &slot, vma_h);
                     return Err(e);
                 }
                 map_w.write(&self.mapping_meta).mapping_seq =
@@ -1094,7 +1200,7 @@ impl<P: Platform> MmManager<P> {
             }
 
             // MAP_FIXED: check immutable overlaps and verify FileContent is still live before unmapping.
-            let had_overlap = {
+            let has_overlap = {
                 let idx = slot
                     .vma_index
                     .try_read()
@@ -1107,10 +1213,12 @@ impl<P: Platform> MmManager<P> {
             if !self.fc_table.is_live(file_content) {
                 return Err(MmError::InvalidFileContent);
             }
-            if had_overlap {
-                self.unmap_vmas_locked(thread, as_handle, &mut map_w, &slot, start, end)?;
-            }
-            let vma_h = self.insert_file_vma_locked(
+            let (had_overlap, pending_unpins) = if has_overlap {
+                self.unmap_vmas_locked(thread, as_handle, &mut map_w, &slot, start, end)?
+            } else {
+                (false, Vec::new())
+            };
+            let vma_h = match self.insert_file_vma_locked(
                 thread,
                 &mut map_w,
                 &slot,
@@ -1120,25 +1228,53 @@ impl<P: Platform> MmManager<P> {
                 vma_flags,
                 file_content,
                 file_offset,
-            )?;
+            ) {
+                Ok(h) => h,
+                Err(e) => {
+                    if had_overlap {
+                        self.finish_fixed_unmap_on_error(
+                            as_handle,
+                            &slot,
+                            map_w,
+                            start,
+                            end,
+                            pending_unpins,
+                        );
+                    }
+                    return Err(e);
+                }
+            };
             if let Err(e) = self.rmap_insert_under_mapping_lock(
                 file_content,
                 &fc_slot,
                 RmapEntry::new(as_handle, vma_h, start, end - start, file_offset, is_shared),
             ) {
-                let _ = self.unmap_vmas_locked(thread, as_handle, &mut map_w, &slot, start, end);
+                self.remove_single_vma_locked(thread, &mut map_w, &slot, vma_h);
+                if had_overlap {
+                    self.finish_fixed_unmap_on_error(
+                        as_handle,
+                        &slot,
+                        map_w,
+                        start,
+                        end,
+                        pending_unpins,
+                    );
+                }
                 return Err(e);
             }
             map_w.write(&self.mapping_meta).mapping_seq =
                 map_w.read(&self.mapping_meta).mapping_seq.wrapping_add(1);
 
             if had_overlap {
-                let active_w = self
-                    .active_lock
-                    .write(&self.as_table, as_handle)
-                    .ok_or(MmError::InvalidAddressSpace)?;
+                let Some(active_w) = self.active_lock.write(&self.as_table, as_handle) else {
+                    drop(map_w);
+                    self.release_pending_rmap_unpins(&pending_unpins);
+                    return Err(MmError::InvalidAddressSpace);
+                };
                 drop(map_w);
-                let released = self.unmap_active_range_locked(active_w, &slot, start, end)?;
+                let unmap_res = self.unmap_active_range_locked(active_w, &slot, start, end);
+                self.release_pending_rmap_unpins(&pending_unpins);
+                let released = unmap_res?;
                 self.release_slices(released);
             }
             return Ok(start);
@@ -1203,14 +1339,7 @@ impl<P: Platform> MmManager<P> {
                 is_shared,
             ),
         ) {
-            let _ = self.unmap_vmas_locked(
-                thread,
-                as_handle,
-                &mut map_w,
-                &slot,
-                chosen_start,
-                chosen_end,
-            );
+            self.remove_single_vma_locked(thread, &mut map_w, &slot, vma_h);
             return Err(e);
         }
 
@@ -1256,7 +1385,7 @@ impl<P: Platform> MmManager<P> {
     pub(crate) fn handle_file_fault(
         &self,
         as_handle: Handle<AddressSpace>,
-        slot: &SpaceSlot<P>,
+        slot: &SpaceSlot,
         addr: u64,
         page_va: u64,
         access: Access,
@@ -1315,6 +1444,9 @@ impl<P: Platform> MmManager<P> {
                     .state
                     .try_read()
                     .expect("fc_lock guarantees reader safety");
+                if st.destroyed {
+                    return Err(FaultError::bus_error(addr));
+                }
                 (
                     st.size,
                     st.backing_valid_bytes,
@@ -1394,7 +1526,7 @@ impl<P: Platform> MmManager<P> {
                         }
                     };
                     if let Err(e) = self.platform.map_extent(
-                        &slot.platform_space,
+                        slot.platform_space,
                         page_range,
                         extent_run,
                         vma.prot,
@@ -1410,6 +1542,7 @@ impl<P: Platform> MmManager<P> {
                         Some(vma.prot),
                         vma.flags,
                         fc,
+                        file_page,
                         true,
                     );
                     self.bump_active_meta(&mut active_w, backed, installed);
@@ -1479,12 +1612,10 @@ impl<P: Platform> MmManager<P> {
                             &ZERO_PAGE[..PAGE_SIZE - eof_off],
                         );
                     }
-                    if let Err(e) = self.platform.map_extent(
-                        &slot.platform_space,
-                        page_range,
-                        new_run,
-                        vma.prot,
-                    ) {
+                    if let Err(e) =
+                        self.platform
+                            .map_extent(slot.platform_space, page_range, new_run, vma.prot)
+                    {
                         let _ = self.pool.release_range(new_slice);
                         return Err(FaultError::from(e));
                     }
@@ -1496,6 +1627,7 @@ impl<P: Platform> MmManager<P> {
                         Some(vma.prot),
                         vma.flags,
                         fc,
+                        file_page,
                         true,
                     );
                     self.bump_active_meta(&mut active_w, backed, installed);
@@ -1516,7 +1648,7 @@ impl<P: Platform> MmManager<P> {
                 {
                     if !cur_prot.contains(ro_prot) {
                         self.platform
-                            .protect(&slot.platform_space, page_range, ro_prot)?;
+                            .protect(slot.platform_space, page_range, ro_prot)?;
                         let (backed, installed) = {
                             let mut active = slot
                                 .active
@@ -1550,7 +1682,7 @@ impl<P: Platform> MmManager<P> {
                 };
                 if let Err(e) =
                     self.platform
-                        .map_extent(&slot.platform_space, page_range, extent_run, ro_prot)
+                        .map_extent(slot.platform_space, page_range, extent_run, ro_prot)
                 {
                     let _ = self.pool.release_range(mapped_slice);
                     return Err(FaultError::from(e));
@@ -1563,6 +1695,7 @@ impl<P: Platform> MmManager<P> {
                     Some(ro_prot),
                     vma.flags,
                     fc,
+                    file_page,
                     false,
                 );
                 self.bump_active_meta(&mut active_w, backed, installed);
@@ -1615,7 +1748,7 @@ impl<P: Platform> MmManager<P> {
             {
                 if !cur_prot.contains(target_prot) {
                     self.platform
-                        .protect(&slot.platform_space, page_range, target_prot)?;
+                        .protect(slot.platform_space, page_range, target_prot)?;
                     let (backed, installed) = {
                         let mut active = slot
                             .active
@@ -1656,7 +1789,7 @@ impl<P: Platform> MmManager<P> {
             };
             if let Err(e) =
                 self.platform
-                    .map_extent(&slot.platform_space, page_range, extent_run, target_prot)
+                    .map_extent(slot.platform_space, page_range, extent_run, target_prot)
             {
                 let _ = self.pool.release_range(mapped_slice);
                 return Err(FaultError::from(e));
@@ -1669,6 +1802,7 @@ impl<P: Platform> MmManager<P> {
                 Some(target_prot),
                 vma.flags,
                 fc,
+                file_page,
                 false,
             );
             self.bump_active_meta(&mut active_w, backed, installed);
@@ -1694,7 +1828,7 @@ impl<P: Platform> MmManager<P> {
     #[allow(clippy::too_many_arguments)]
     fn resolve_cow_private_file_page(
         &self,
-        slot: &SpaceSlot<P>,
+        slot: &SpaceSlot,
         active_w: &mut rvisor_kernel_table::RowWriteGuard<'_, AddressSpace>,
         vma: VmaEntry,
         addr: u64,
@@ -1706,6 +1840,7 @@ impl<P: Platform> MmManager<P> {
         slice_to_release: &mut Option<ExtentSlice>,
     ) -> Result<FaultResolution, FaultError> {
         let fc = vma.file_content;
+        let file_page = vma.file_offset_at(page_va) / PAGE_SIZE_U64;
         match installed_opt {
             None => {
                 let shared = self.pool.is_shared(page_slice);
@@ -1714,7 +1849,7 @@ impl<P: Platform> MmManager<P> {
                     if access == Access::WRITE || ro_prot == Prot::NONE {
                         let (new_slice, new_run) = self.alloc_cow_copy(page_slice)?;
                         if let Err(e) = self.platform.map_extent(
-                            &slot.platform_space,
+                            slot.platform_space,
                             page_range,
                             new_run,
                             vma.prot,
@@ -1730,6 +1865,7 @@ impl<P: Platform> MmManager<P> {
                             Some(vma.prot),
                             vma.flags,
                             fc,
+                            file_page,
                             true,
                         );
                         self.bump_active_meta(active_w, backed, installed);
@@ -1741,7 +1877,7 @@ impl<P: Platform> MmManager<P> {
                     } else {
                         let extent_run = self.pool.extent_run(page_slice)?;
                         self.platform.map_extent(
-                            &slot.platform_space,
+                            slot.platform_space,
                             page_range,
                             extent_run,
                             ro_prot,
@@ -1763,7 +1899,7 @@ impl<P: Platform> MmManager<P> {
                 } else {
                     let extent_run = self.pool.extent_run(page_slice)?;
                     self.platform.map_extent(
-                        &slot.platform_space,
+                        slot.platform_space,
                         page_range,
                         extent_run,
                         vma.prot,
@@ -1791,7 +1927,7 @@ impl<P: Platform> MmManager<P> {
                     if self.pool.is_shared(page_slice) {
                         let (new_slice, new_run) = self.alloc_cow_copy(page_slice)?;
                         if let Err(e) = self.platform.map_extent(
-                            &slot.platform_space,
+                            slot.platform_space,
                             page_range,
                             new_run,
                             vma.prot,
@@ -1807,6 +1943,7 @@ impl<P: Platform> MmManager<P> {
                             Some(vma.prot),
                             vma.flags,
                             fc,
+                            file_page,
                             true,
                         );
                         self.bump_active_meta(active_w, backed, installed);
@@ -1817,7 +1954,7 @@ impl<P: Platform> MmManager<P> {
                         })
                     } else {
                         self.platform
-                            .protect(&slot.platform_space, page_range, vma.prot)?;
+                            .protect(slot.platform_space, page_range, vma.prot)?;
                         let (backed, installed) = {
                             let mut active = slot
                                 .active
@@ -1836,7 +1973,7 @@ impl<P: Platform> MmManager<P> {
                     let safe_prot = self.safe_installed_prot(vma.prot, vma.flags, page_slice);
                     if !cur_prot.contains(safe_prot) {
                         self.platform
-                            .protect(&slot.platform_space, page_range, safe_prot)?;
+                            .protect(slot.platform_space, page_range, safe_prot)?;
                         let (backed, installed) = {
                             let mut active = slot
                                 .active
@@ -1926,13 +2063,14 @@ impl<P: Platform> MmManager<P> {
     #[allow(clippy::too_many_arguments)]
     fn commit_file_active_page(
         &self,
-        slot: &SpaceSlot<P>,
+        slot: &SpaceSlot,
         page_va: u64,
         new_slice: ExtentSlice,
         vma_prot: Prot,
         installed_prot: Option<Prot>,
         flags: MappingFlags,
         file_content: Handle<FileContent>,
+        file_page: u64,
         is_cow_private: bool,
     ) -> (u64, u64, Option<ExtentSlice>) {
         let mut active = slot
@@ -1946,6 +2084,7 @@ impl<P: Platform> MmManager<P> {
             installed_prot,
             flags,
             file_content,
+            file_page,
             is_cow_private,
         ));
         debug_assert!(displaced.len() <= 1);
@@ -1975,134 +2114,165 @@ impl<P: Platform> MmManager<P> {
         let Some(loaded) = backing.page_in(file_page, &self.pool)? else {
             return Ok(false);
         };
+        let Some(loaded_end) = loaded
+            .file_page_start
+            .checked_add(loaded.slice.page_count as u64)
+        else {
+            let _ = self.pool.release_range(loaded.slice);
+            return Err(MmError::BackingIo);
+        };
         if loaded.slice.page_count == 0
             || file_page < loaded.file_page_start
-            || file_page
-                >= loaded
-                    .file_page_start
-                    .saturating_add(loaded.slice.page_count as u64)
+            || file_page >= loaded_end
         {
             let _ = self.pool.release_range(loaded.slice);
             return Err(MmError::BackingIo);
         }
 
-        let (covered_requested, discarded) = {
+        let (result, discarded) = {
             let Some(mut fc_w) = self.fc_lock.write(&self.fc_table, fc) else {
                 let _ = self.pool.release_range(loaded.slice);
                 return Err(MmError::InvalidFileContent);
             };
-            let (covered, disc, size, cached_pages) = {
+            let (res, disc, size, cached_pages, commit) = {
                 let mut st = fc_slot
                     .state
                     .try_write()
                     .expect("fc_lock guarantees exclusivity");
-                let max_backing_pages = valid_file_pages(st.backing_valid_bytes);
-                let max_pages = max_backing_pages.min(valid_file_pages(st.size));
-                let loaded_end = loaded.file_page_start + (loaded.slice.page_count as u64);
-                let mut disc = Vec::new();
-                if loaded.file_page_start >= max_pages {
-                    // File was truncated below this page while page_in ran!
-                    disc.push(loaded.slice);
-                    (false, disc, st.size, st.extents.cached_pages())
+                if st.destroyed {
+                    (
+                        Err(MmError::InvalidFileContent),
+                        vec![loaded.slice],
+                        0,
+                        0,
+                        false,
+                    )
                 } else {
-                    let clipped_slice = if loaded_end > max_pages {
-                        let keep = (max_pages - loaded.file_page_start) as u32;
-                        let (l, r) = loaded
-                            .slice
-                            .split_at(keep)
-                            .expect("clipped split in bounds");
-                        disc.push(r);
-                        l
+                    let max_backing_pages = valid_file_pages(st.backing_valid_bytes);
+                    let max_pages = max_backing_pages.min(valid_file_pages(st.size));
+                    let mut disc = Vec::new();
+                    if loaded.file_page_start >= max_pages {
+                        // File was truncated below this page while page_in ran!
+                        disc.push(loaded.slice);
+                        (Ok(false), disc, st.size, st.extents.cached_pages(), true)
                     } else {
-                        loaded.slice
-                    };
-                    let clipped_end = loaded.file_page_start + (clipped_slice.page_count as u64);
-                    let cow = loaded.cow_on_write || self.pool.is_shared(clipped_slice);
-
-                    // If `backing_valid_bytes` ends mid-page inside `clipped_slice`, zero
-                    // the tail of that partial page (copying up just that single page if `cow`)
-                    // so truncated pre-shrink backing bytes can never resurface.
-                    let partial_off = (st.backing_valid_bytes % PAGE_SIZE_U64) as usize;
-                    let partial_page = st.backing_valid_bytes / PAGE_SIZE_U64;
-                    if partial_off != 0
-                        && partial_page >= loaded.file_page_start
-                        && partial_page < clipped_end
-                    {
-                        let prefix_pages = (partial_page - loaded.file_page_start) as u32;
-                        let (prefix_opt, tail_slice) = if prefix_pages > 0 {
-                            let (l, r) = clipped_slice
-                                .split_at(prefix_pages)
-                                .expect("partial split in bounds");
-                            (Some(l), r)
+                        let clipped_slice = if loaded_end > max_pages {
+                            let keep = (max_pages - loaded.file_page_start) as u32;
+                            let (l, r) = loaded
+                                .slice
+                                .split_at(keep)
+                                .expect("clipped split in bounds");
+                            disc.push(r);
+                            l
                         } else {
-                            (None, clipped_slice)
+                            loaded.slice
                         };
-                        if let Some(prefix) = prefix_opt {
+                        let clipped_end =
+                            loaded.file_page_start + (clipped_slice.page_count as u64);
+                        let cow = loaded.cow_on_write || self.pool.is_shared(clipped_slice);
+                        let mut partial_err: Option<MmError> = None;
+
+                        // If `backing_valid_bytes` ends mid-page inside `clipped_slice`, zero
+                        // the tail of that partial page (copying up just that single page if `cow`)
+                        // so truncated pre-shrink backing bytes can never resurface.
+                        let partial_off = (st.backing_valid_bytes % PAGE_SIZE_U64) as usize;
+                        let partial_page = st.backing_valid_bytes / PAGE_SIZE_U64;
+                        if partial_off != 0
+                            && partial_page >= loaded.file_page_start
+                            && partial_page < clipped_end
+                        {
+                            let prefix_pages = (partial_page - loaded.file_page_start) as u32;
+                            let (prefix_opt, tail_slice) = if prefix_pages > 0 {
+                                let (l, r) = clipped_slice
+                                    .split_at(prefix_pages)
+                                    .expect("partial split in bounds");
+                                (Some(l), r)
+                            } else {
+                                (None, clipped_slice)
+                            };
+                            if let Some(prefix) = prefix_opt {
+                                disc.extend(st.extents.insert_missing_only(FileExtent::new(
+                                    loaded.file_page_start,
+                                    prefix,
+                                    cow,
+                                )));
+                            }
+                            // `tail_slice` is exactly 1 page (`partial_page == max_backing_pages - 1`).
+                            if st.extents.find(partial_page).is_none() {
+                                if cow {
+                                    match self.pool.alloc_extent(1) {
+                                        Ok(fresh) => {
+                                            if self
+                                                .pool
+                                                .copy_extent(
+                                                    tail_slice.extent,
+                                                    tail_slice.byte_offset(),
+                                                    fresh.extent,
+                                                    0,
+                                                    partial_off,
+                                                )
+                                                .is_ok()
+                                            {
+                                                st.extents.insert(FileExtent::new(
+                                                    partial_page,
+                                                    fresh,
+                                                    false,
+                                                ));
+                                            } else {
+                                                disc.push(fresh);
+                                                partial_err = Some(MmError::BackingIo);
+                                            }
+                                            disc.push(tail_slice);
+                                        }
+                                        Err(e) => {
+                                            disc.push(tail_slice);
+                                            partial_err = Some(MmError::from(e));
+                                        }
+                                    }
+                                } else if self
+                                    .pool
+                                    .copy_to_guest(
+                                        tail_slice.extent,
+                                        tail_slice.byte_offset() + (partial_off as u64),
+                                        &ZERO_PAGE[..PAGE_SIZE - partial_off],
+                                    )
+                                    .is_ok()
+                                {
+                                    st.extents.insert(FileExtent::new(
+                                        partial_page,
+                                        tail_slice,
+                                        false,
+                                    ));
+                                } else {
+                                    disc.push(tail_slice);
+                                    partial_err = Some(MmError::BackingIo);
+                                }
+                            } else {
+                                disc.push(tail_slice);
+                            }
+                        } else {
                             disc.extend(st.extents.insert_missing_only(FileExtent::new(
                                 loaded.file_page_start,
-                                prefix,
+                                clipped_slice,
                                 cow,
                             )));
                         }
-                        // `tail_slice` is exactly 1 page (`partial_page == max_backing_pages - 1`).
-                        if st.extents.find(partial_page).is_none() {
-                            if cow {
-                                match self.pool.alloc_extent(1) {
-                                    Ok(fresh) => {
-                                        if self
-                                            .pool
-                                            .copy_extent(
-                                                tail_slice.extent,
-                                                tail_slice.byte_offset(),
-                                                fresh.extent,
-                                                0,
-                                                partial_off,
-                                            )
-                                            .is_ok()
-                                        {
-                                            st.extents.insert(FileExtent::new(
-                                                partial_page,
-                                                fresh,
-                                                false,
-                                            ));
-                                        } else {
-                                            disc.push(fresh);
-                                        }
-                                        disc.push(tail_slice);
-                                    }
-                                    Err(_) => {
-                                        disc.push(tail_slice);
-                                    }
-                                }
-                            } else {
-                                let _ = self.pool.copy_to_guest(
-                                    tail_slice.extent,
-                                    tail_slice.byte_offset() + (partial_off as u64),
-                                    &ZERO_PAGE[..PAGE_SIZE - partial_off],
-                                );
-                                st.extents
-                                    .insert(FileExtent::new(partial_page, tail_slice, false));
-                            }
-                        } else {
-                            disc.push(tail_slice);
-                        }
-                    } else {
-                        disc.extend(st.extents.insert_missing_only(FileExtent::new(
-                            loaded.file_page_start,
-                            clipped_slice,
-                            cow,
-                        )));
+                        let res = match partial_err {
+                            Some(err) => Err(err),
+                            None => Ok(file_page < clipped_end),
+                        };
+                        (res, disc, st.size, st.extents.cached_pages(), true)
                     }
-                    let covered = file_page < clipped_end;
-                    (covered, disc, st.size, st.extents.cached_pages())
                 }
             };
-            self.commit_fc_meta(&mut fc_w, fc, size, cached_pages);
-            (covered, disc)
+            if commit {
+                self.commit_fc_meta(&mut fc_w, fc, size, cached_pages);
+            }
+            (res, disc)
         };
 
         self.release_slices(discarded);
-        Ok(covered_requested)
+        result
     }
 
     /// Allocate a 1-page zeroed extent with zero locks held and install it at `file_page`
@@ -2123,26 +2293,37 @@ impl<P: Platform> MmManager<P> {
                 let _ = self.pool.release_range(zero_slice);
                 return Err(FaultError::bus_error(fault_addr));
             };
-            let (res, disc, size, cached_pages) = {
+            let (res, disc, size, cached_pages, commit) = {
                 let mut st = fc_slot
                     .state
                     .try_write()
                     .expect("fc_lock guarantees exclusivity");
-                if file_page >= valid_file_pages(st.size) {
+                if st.destroyed {
+                    (
+                        Err(FaultError::bus_error(fault_addr)),
+                        vec![zero_slice],
+                        0,
+                        0,
+                        false,
+                    )
+                } else if file_page >= valid_file_pages(st.size) {
                     (
                         Err(FaultError::bus_error(fault_addr)),
                         vec![zero_slice],
                         st.size,
                         st.extents.cached_pages(),
+                        true,
                     )
                 } else {
                     let disc = st
                         .extents
                         .insert_missing_only(FileExtent::new(file_page, zero_slice, false));
-                    (Ok(()), disc, st.size, st.extents.cached_pages())
+                    (Ok(()), disc, st.size, st.extents.cached_pages(), true)
                 }
             };
-            self.commit_fc_meta(&mut fc_w, fc, size, cached_pages);
+            if commit {
+                self.commit_fc_meta(&mut fc_w, fc, size, cached_pages);
+            }
             (res, disc)
         };
 
@@ -2166,7 +2347,7 @@ impl<P: Platform> MmManager<P> {
     ) -> Result<bool, FaultError> {
         debug_assert_eq!(held_lock_count(), 0);
 
-        let (performed, slices_to_release) = {
+        let (res, slices_to_release) = {
             let mut fc_w = self
                 .fc_lock
                 .write(&self.fc_table, fc)
@@ -2177,6 +2358,9 @@ impl<P: Platform> MmManager<P> {
                     .state
                     .try_read()
                     .expect("fc_lock guarantees exclusivity");
+                if st.destroyed {
+                    return Err(FaultError::bus_error(fault_addr));
+                }
                 (st.size, st.extents.find_page_slice(file_page))
             };
 
@@ -2201,37 +2385,42 @@ impl<P: Platform> MmManager<P> {
             };
             self.commit_fc_meta(&mut fc_w, fc, file_size, cached_pages);
 
-            let as_displaced = self
-                .invalidate_rmap_entries_locked(
-                    fc,
-                    &overlapping_rmap,
-                    file_page,
-                    file_page + 1,
-                    false,
-                )
-                .map_err(|e| match e {
+            let (as_displaced, inv_err) = self.invalidate_rmap_entries_locked(
+                fc,
+                &overlapping_rmap,
+                file_page,
+                file_page + 1,
+                false,
+            );
+            displaced.extend(as_displaced);
+            let res = match inv_err {
+                None => Ok(true),
+                Some(e) => Err(match e {
                     MmError::Platform(pe) => FaultError::Platform(pe),
                     MmError::OutOfMemory => FaultError::OutOfMemory,
                     MmError::Frame(fe) => FaultError::Frame(fe),
                     _ => FaultError::bus_error(fault_addr),
-                })?;
-            displaced.extend(as_displaced);
-            (true, displaced)
+                }),
+            };
+            (res, displaced)
         };
 
         self.release_slices(slices_to_release);
-        Ok(performed)
+        res
     }
 
     /// Zero bytes `tail_off..PAGE_SIZE` on `tail_page` while holding `fc_lock (50)` write,
     /// copying up + invalidating clean/shared mappers if the cached extent is `cow_on_write`.
+    ///
+    /// Always returns ALL displaced [`ExtentSlice`]s alongside any error so callers release
+    /// every refcount cleanly with zero locks held.
     fn zero_page_tail_locked(
         &self,
         fc: Handle<FileContent>,
         fc_slot: &FileContentSlot,
         tail_page: u64,
         tail_off: usize,
-    ) -> Result<Vec<ExtentSlice>, MmError> {
+    ) -> (Vec<ExtentSlice>, Option<MmError>) {
         debug_assert!(tail_off > 0 && tail_off < PAGE_SIZE);
         let (page_opt, rmap_empty) = {
             let st = fc_slot
@@ -2241,33 +2430,43 @@ impl<P: Platform> MmManager<P> {
             (st.extents.find_page_slice(tail_page), st.rmap.is_empty())
         };
         let Some((page_slice, cow)) = page_opt else {
-            return Ok(Vec::new());
+            return (Vec::new(), None);
         };
 
         let zero_len = PAGE_SIZE - tail_off;
         let needs_cow = cow || (rmap_empty && self.pool.is_shared(page_slice));
         if !needs_cow {
-            self.pool
+            if self
+                .pool
                 .copy_to_guest(
                     page_slice.extent,
                     page_slice.byte_offset() + (tail_off as u64),
                     &ZERO_PAGE[..zero_len],
                 )
-                .map_err(|_| MmError::BackingIo)?;
-            return Ok(Vec::new());
+                .is_err()
+            {
+                return (Vec::new(), Some(MmError::BackingIo));
+            }
+            return (Vec::new(), None);
         }
 
         // Copy up the partial tail page: allocate fresh zeroed page and copy ONLY `0..tail_off`!
-        let new_slice = self.pool.alloc_extent(1)?;
-        if let Err(_e) = self.pool.copy_extent(
-            page_slice.extent,
-            page_slice.byte_offset(),
-            new_slice.extent,
-            0,
-            tail_off,
-        ) {
-            let _ = self.pool.release_range(new_slice);
-            return Err(MmError::BackingIo);
+        let new_slice = match self.pool.alloc_extent(1) {
+            Ok(s) => s,
+            Err(e) => return (Vec::new(), Some(MmError::from(e))),
+        };
+        if self
+            .pool
+            .copy_extent(
+                page_slice.extent,
+                page_slice.byte_offset(),
+                new_slice.extent,
+                0,
+                tail_off,
+            )
+            .is_err()
+        {
+            return (vec![new_slice], Some(MmError::BackingIo));
         }
         // Mark the newly allocated page dirty even if `tail_off == 0` (already guarded > 0 above).
         let (mut displaced, overlapping_rmap) = {
@@ -2281,15 +2480,15 @@ impl<P: Platform> MmManager<P> {
             let ov = st.rmap.overlapping(tail_page, tail_page + 1);
             (disp, ov)
         };
-        let as_displaced = self.invalidate_rmap_entries_locked(
+        let (as_displaced, inv_err) = self.invalidate_rmap_entries_locked(
             fc,
             &overlapping_rmap,
             tail_page,
             tail_page + 1,
             false,
-        )?;
+        );
         displaced.extend(as_displaced);
-        Ok(displaced)
+        (displaced, inv_err)
     }
 
     /// If `write_offset` starts strictly beyond an existing partial-page EOF, zero the old
@@ -2304,22 +2503,27 @@ impl<P: Platform> MmManager<P> {
         if write_offset <= fast_size || fast_size.is_multiple_of(PAGE_SIZE_U64) {
             return Ok(());
         }
-        let displaced = {
+        let (displaced, tail_err) = {
             let mut fc_w = self
                 .fc_lock
                 .write(&self.fc_table, fc)
                 .ok_or(MmError::InvalidFileContent)?;
-            let old_size = fc_slot
-                .state
-                .try_read()
-                .expect("fc_lock guarantees exclusivity")
-                .size;
+            let (destroyed, old_size) = {
+                let st = fc_slot
+                    .state
+                    .try_read()
+                    .expect("fc_lock guarantees exclusivity");
+                (st.destroyed, st.size)
+            };
+            if destroyed {
+                return Err(MmError::InvalidFileContent);
+            }
             if write_offset <= old_size || old_size.is_multiple_of(PAGE_SIZE_U64) {
                 return Ok(());
             }
             let tail_page = old_size / PAGE_SIZE_U64;
             let tail_off = (old_size % PAGE_SIZE_U64) as usize;
-            let disp = self.zero_page_tail_locked(fc, fc_slot, tail_page, tail_off)?;
+            let (disp, err) = self.zero_page_tail_locked(fc, fc_slot, tail_page, tail_off);
             let cached_pages = fc_slot
                 .state
                 .try_read()
@@ -2327,9 +2531,12 @@ impl<P: Platform> MmManager<P> {
                 .extents
                 .cached_pages();
             self.commit_fc_meta(&mut fc_w, fc, old_size, cached_pages);
-            disp
+            (disp, err)
         };
         self.release_slices(displaced);
+        if let Some(err) = tail_err {
+            return Err(err);
+        }
         Ok(())
     }
 
@@ -2341,6 +2548,9 @@ impl<P: Platform> MmManager<P> {
     /// - When `include_cow_private == false` (`replace_extent` / copy-up): removes ONLY
     ///   clean/shared runs (`!run.is_cow_private`), preserving private CoW copies untouched.
     ///
+    /// Always processes all remaining runs/entries and returns every extracted [`ExtentSlice`]
+    /// alongside the first `Platform::unmap` error so callers NEVER leak extent refcounts.
+    ///
     /// Strictly obeys `FileContent (50)` -> `AddressSpaceActive (100)` with zero
     /// `AddressSpaceMapping (40)` held!
     fn invalidate_rmap_entries_locked(
@@ -2350,8 +2560,9 @@ impl<P: Platform> MmManager<P> {
         file_page_start: u64,
         file_page_end: u64,
         include_cow_private: bool,
-    ) -> Result<Vec<ExtentSlice>, MmError> {
+    ) -> (Vec<ExtentSlice>, Option<MmError>) {
         let mut slices_to_release = Vec::new();
+        let mut first_err: Option<MmError> = None;
         for entry in entries {
             let Some((va_start, va_end)) =
                 entry.overlap_guest_range(file_page_start, file_page_end)
@@ -2371,7 +2582,11 @@ impl<P: Platform> MmManager<P> {
                     .try_write()
                     .expect("active_lock guarantees exclusivity");
                 let extracted = active.extract_range_matching(va_start, va_end, |run| {
-                    run.file_content == fc && (include_cow_private || !run.is_cow_private)
+                    let expected_file_page =
+                        entry.file_page_start + (run.start_va - entry.guest_start) / PAGE_SIZE_U64;
+                    run.file_content == fc
+                        && run.file_page == expected_file_page
+                        && (include_cow_private || !run.is_cow_private)
                 });
                 if !extracted.is_empty() {
                     let backed = active.backed_pages();
@@ -2383,15 +2598,19 @@ impl<P: Platform> MmManager<P> {
             };
 
             for run in removed {
-                if run.installed_prot.is_some() {
-                    self.platform
-                        .unmap(&as_slot.platform_space, run.guest_range())?;
+                if run.installed_prot.is_some()
+                    && let Err(e) = self
+                        .platform
+                        .unmap(as_slot.platform_space, run.guest_range())
+                    && first_err.is_none()
+                {
+                    first_err = Some(MmError::from(e));
                 }
                 slices_to_release.push(run.slice);
             }
             drop(active_w);
         }
-        Ok(slices_to_release)
+        (slices_to_release, first_err)
     }
 
     /// Synchronously downgrade `installed_prot` (stripping `Prot::WRITE`) on every writable
@@ -2427,7 +2646,10 @@ impl<P: Platform> MmManager<P> {
                 let mut ops = Vec::new();
                 for i in range.clone() {
                     let run = active.runs()[i];
+                    let expected_file_page =
+                        entry.file_page_start + (run.start_va - entry.guest_start) / PAGE_SIZE_U64;
                     if run.file_content == fc
+                        && run.file_page == expected_file_page
                         && !run.is_cow_private
                         && run.flags.is_shared()
                         && let Some(cur) = run.installed_prot
@@ -2441,7 +2663,7 @@ impl<P: Platform> MmManager<P> {
 
             for &(_, guest_range, ro_prot) in &protect_ops {
                 self.platform
-                    .protect(&as_slot.platform_space, guest_range, ro_prot)?;
+                    .protect(as_slot.platform_space, guest_range, ro_prot)?;
             }
 
             if !protect_ops.is_empty() {
@@ -2464,7 +2686,8 @@ impl<P: Platform> MmManager<P> {
     }
 
     // -------------------------------------------------------------------------
-    // Reverse-map update helpers (called strictly under AddressSpaceMapping 40 -> 50)
+    // Reverse-map update helpers (called strictly under AddressSpaceMapping 40 -> 50,
+    // except `release_pending_rmap_unpins` which runs with ZERO locks held)
     // -------------------------------------------------------------------------
 
     fn rmap_insert_under_mapping_lock(
@@ -2482,6 +2705,9 @@ impl<P: Platform> MmManager<P> {
                 .state
                 .try_write()
                 .expect("fc_lock guarantees exclusivity");
+            if st.destroyed {
+                return Err(MmError::InvalidFileContent);
+            }
             st.rmap.insert(entry);
             st.rmap.len()
         };
@@ -2489,48 +2715,86 @@ impl<P: Platform> MmManager<P> {
         Ok(())
     }
 
-    pub(crate) fn rmap_remove_under_mapping_lock(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn rmap_replace_with_unpin_under_mapping_lock(
         &self,
         fc: Handle<FileContent>,
         old_file_page_start: u64,
         as_handle: Handle<AddressSpace>,
         vma_handle: Handle<Mapping>,
-    ) {
+        unmapped_va_start: u64,
+        unmapped_len: u64,
+        unmapped_file_offset: u64,
+        is_shared: bool,
+    ) -> Option<PendingRmapUnpin> {
         let Ok(fc_slot) = self.get_fc_slot(fc) else {
-            return;
+            return None;
         };
-        let Some(mut fc_w) = self.fc_lock.write(&self.fc_table, fc) else {
-            return;
-        };
+        let mut fc_w = self.fc_lock.write(&self.fc_table, fc)?;
+        let token_handle = self.alloc_unmap_token_handle();
+        let unpin_entry = RmapEntry::new(
+            as_handle,
+            token_handle,
+            unmapped_va_start,
+            unmapped_len,
+            unmapped_file_offset,
+            is_shared,
+        );
+        let unpin_page_start = unpin_entry.file_page_start;
         let rmap_len = {
             let mut st = fc_slot
                 .state
                 .try_write()
                 .expect("fc_lock guarantees exclusivity");
+            if st.destroyed {
+                return None;
+            }
             st.rmap.remove(old_file_page_start, as_handle, vma_handle);
+            st.rmap.insert(unpin_entry);
             st.rmap.len()
         };
         fc_w.write(&self.fc_meta).rmap_count = rmap_len as u32;
+        Some(PendingRmapUnpin {
+            file_content: fc,
+            file_page_start: unpin_page_start,
+            as_handle,
+            token_handle,
+        })
     }
 
-    pub(crate) fn rmap_update_under_mapping_lock(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn rmap_update_with_unpin_under_mapping_lock(
         &self,
         fc: Handle<FileContent>,
         old_file_page_start: u64,
         as_handle: Handle<AddressSpace>,
         updated_vma: VmaEntry,
-    ) {
+        unmapped_va_start: u64,
+        unmapped_len: u64,
+        unmapped_file_offset: u64,
+    ) -> Option<PendingRmapUnpin> {
         let Ok(fc_slot) = self.get_fc_slot(fc) else {
-            return;
+            return None;
         };
-        let Some(mut fc_w) = self.fc_lock.write(&self.fc_table, fc) else {
-            return;
-        };
+        let mut fc_w = self.fc_lock.write(&self.fc_table, fc)?;
+        let token_handle = self.alloc_unmap_token_handle();
+        let unpin_entry = RmapEntry::new(
+            as_handle,
+            token_handle,
+            unmapped_va_start,
+            unmapped_len,
+            unmapped_file_offset,
+            updated_vma.flags.is_shared(),
+        );
+        let unpin_page_start = unpin_entry.file_page_start;
         let rmap_len = {
             let mut st = fc_slot
                 .state
                 .try_write()
                 .expect("fc_lock guarantees exclusivity");
+            if st.destroyed {
+                return None;
+            }
             st.rmap.update(
                 old_file_page_start,
                 RmapEntry::new(
@@ -2542,9 +2806,115 @@ impl<P: Platform> MmManager<P> {
                     updated_vma.flags.is_shared(),
                 ),
             );
+            st.rmap.insert(unpin_entry);
             st.rmap.len()
         };
         fc_w.write(&self.fc_meta).rmap_count = rmap_len as u32;
+        Some(PendingRmapUnpin {
+            file_content: fc,
+            file_page_start: unpin_page_start,
+            as_handle,
+            token_handle,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn rmap_split_with_unpin_under_mapping_lock(
+        &self,
+        fc: Handle<FileContent>,
+        old_file_page_start: u64,
+        as_handle: Handle<AddressSpace>,
+        left_vma: VmaEntry,
+        right_vma: VmaEntry,
+        unmapped_va_start: u64,
+        unmapped_len: u64,
+        unmapped_file_offset: u64,
+    ) -> Option<PendingRmapUnpin> {
+        let Ok(fc_slot) = self.get_fc_slot(fc) else {
+            return None;
+        };
+        let mut fc_w = self.fc_lock.write(&self.fc_table, fc)?;
+        let token_handle = self.alloc_unmap_token_handle();
+        let unpin_entry = RmapEntry::new(
+            as_handle,
+            token_handle,
+            unmapped_va_start,
+            unmapped_len,
+            unmapped_file_offset,
+            left_vma.flags.is_shared(),
+        );
+        let unpin_page_start = unpin_entry.file_page_start;
+        let rmap_len = {
+            let mut st = fc_slot
+                .state
+                .try_write()
+                .expect("fc_lock guarantees exclusivity");
+            if st.destroyed {
+                return None;
+            }
+            st.rmap.update(
+                old_file_page_start,
+                RmapEntry::new(
+                    as_handle,
+                    left_vma.handle,
+                    left_vma.start,
+                    left_vma.len(),
+                    left_vma.file_offset,
+                    left_vma.flags.is_shared(),
+                ),
+            );
+            st.rmap.insert(RmapEntry::new(
+                as_handle,
+                right_vma.handle,
+                right_vma.start,
+                right_vma.len(),
+                right_vma.file_offset,
+                right_vma.flags.is_shared(),
+            ));
+            st.rmap.insert(unpin_entry);
+            st.rmap.len()
+        };
+        fc_w.write(&self.fc_meta).rmap_count = rmap_len as u32;
+        Some(PendingRmapUnpin {
+            file_content: fc,
+            file_page_start: unpin_page_start,
+            as_handle,
+            token_handle,
+        })
+    }
+
+    /// Remove temporary `PendingRmapUnpin` entries after `Platform::unmap` completes,
+    /// acquiring `fc_lock (50)` with ZERO other locks held.
+    pub(crate) fn release_pending_rmap_unpins(&self, unpins: &[PendingRmapUnpin]) {
+        if unpins.is_empty() {
+            return;
+        }
+        debug_assert_eq!(
+            held_lock_count(),
+            0,
+            "release_pending_rmap_unpins must be invoked with zero kernel locks held"
+        );
+        for unpin in unpins {
+            let Ok(fc_slot) = self.get_fc_slot(unpin.file_content) else {
+                continue;
+            };
+            let Some(mut fc_w) = self.fc_lock.write(&self.fc_table, unpin.file_content) else {
+                continue;
+            };
+            let rmap_len = {
+                let mut st = fc_slot
+                    .state
+                    .try_write()
+                    .expect("fc_lock guarantees exclusivity");
+                if st.destroyed {
+                    continue;
+                }
+                st.rmap
+                    .remove(unpin.file_page_start, unpin.as_handle, unpin.token_handle);
+                st.rmap.len()
+            };
+            fc_w.write(&self.fc_meta).rmap_count = rmap_len as u32;
+        }
     }
 
     pub(crate) fn rmap_split_under_mapping_lock(
@@ -2566,6 +2936,9 @@ impl<P: Platform> MmManager<P> {
                 .state
                 .try_write()
                 .expect("fc_lock guarantees exclusivity");
+            if st.destroyed {
+                return;
+            }
             st.rmap.update(
                 old_file_page_start,
                 RmapEntry::new(

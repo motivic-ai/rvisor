@@ -19,15 +19,17 @@
 //! `--release` benchmarks in `benches/rmap_lookup.rs` (see `BENCHMARKS.md`).
 
 use core::ops::Range;
+use std::collections::VecDeque;
 use std::sync::{Arc, RwLock};
 
-use rvisor_kernel_core::kind::{AddressSpace, Mapping};
+use rvisor_kernel_core::kind::{AddressSpace, FileContent, Mapping};
 use rvisor_kernel_frames::{ExtentPool, ExtentSlice, PAGE_SIZE};
 use rvisor_kernel_table::Handle;
 
 use crate::error::MmError;
 
 const PAGE_SIZE_U64: u64 = PAGE_SIZE as u64;
+const MAX_SHRINK_HISTORY: usize = 64;
 
 /// Number of 4 KiB pages accessible before EOF (`SIGBUS` threshold) for a file of `size` bytes.
 ///
@@ -630,6 +632,18 @@ impl ReverseMap {
     }
 }
 
+/// Temporary reverse-map pin held across `Platform::unmap` during `munmap`, `MAP_FIXED`,
+/// `brk` shrink, and `destroy_address_space` so concurrent `truncate_file`, copy-up,
+/// `write_protect_file_content`, `clone_file_content`, and `destroy_file_content` never
+/// observe an unmapped window while hardware PTEs or resident copies are still live.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(crate) struct PendingRmapUnpin {
+    pub file_content: Handle<FileContent>,
+    pub file_page_start: u64,
+    pub as_handle: Handle<AddressSpace>,
+    pub token_handle: Handle<Mapping>,
+}
+
 /// Mutable state of one `FileContent` guarded by `LockLevel::FileContent` (Level 50).
 pub(crate) struct FileContentState {
     pub size: u64,
@@ -637,6 +651,15 @@ pub(crate) struct FileContentState {
     /// `truncate_file` shrink (`min` over all historical sizes). Bytes at or beyond this
     /// offset must read as zero even if the file is later extended back past them.
     pub backing_valid_bytes: u64,
+    /// Monotonic counter incremented on every `truncate_file` shrink (`new_size < old_size`).
+    /// Mirrored atomically in `MmManager::fc_trunc_seq` so `fork_cow` can detect
+    /// `truncate(shrink)` + `truncate(regrow)` ABA windows cleanly.
+    pub truncate_shrink_seq: u64,
+    /// Bounded history of `(truncate_shrink_seq, keep_pages)` pairs for exact ABA filtering.
+    pub shrink_history: VecDeque<(u64, u64)>,
+    /// Tombstone set under `fc_lock` write by `destroy_file_content` before releasing `fc_lock`
+    /// so concurrent callers that already cloned `Arc<FileContentSlot>` never mutate a dead file.
+    pub destroyed: bool,
     pub extents: FileExtentMap,
     pub rmap: ReverseMap,
 }
@@ -646,9 +669,50 @@ impl FileContentState {
         Self {
             size,
             backing_valid_bytes,
+            truncate_shrink_seq: 0,
+            shrink_history: VecDeque::new(),
+            destroyed: false,
             extents: FileExtentMap::new(),
             rmap: ReverseMap::new(),
         }
+    }
+
+    /// Record a shrink to `keep_pages` and return the new `truncate_shrink_seq`.
+    pub(crate) fn record_shrink(&mut self, keep_pages: u64) -> u64 {
+        self.truncate_shrink_seq = self.truncate_shrink_seq.wrapping_add(1);
+        if self.shrink_history.len() == MAX_SHRINK_HISTORY {
+            self.shrink_history.pop_front();
+        }
+        self.shrink_history
+            .push_back((self.truncate_shrink_seq, keep_pages));
+        self.truncate_shrink_seq
+    }
+
+    /// Compute the minimum `valid_file_pages` boundary observed across the half-open interval
+    /// `(sampled_seq, self.truncate_shrink_seq]` (and current `self.size`).
+    ///
+    /// Any CoW-broken `MAP_PRIVATE` page `>= result` may have been truncated away since
+    /// `sampled_seq` (even if the file later grew back) and must NOT be installed into a
+    /// forked child.
+    pub(crate) fn min_valid_pages_since(&self, sampled_seq: u64) -> u64 {
+        let cur_valid = valid_file_pages(self.size);
+        if sampled_seq == self.truncate_shrink_seq {
+            return cur_valid;
+        }
+        let Some(&(oldest_seq, _)) = self.shrink_history.front() else {
+            return 0;
+        };
+        // If any shrink after `sampled_seq` was evicted from the bounded history, fall back to 0.
+        if oldest_seq > sampled_seq.wrapping_add(1) {
+            return 0;
+        }
+        let mut min_pages = cur_valid;
+        for &(seq, keep_pages) in &self.shrink_history {
+            if seq > sampled_seq {
+                min_pages = min_pages.min(keep_pages);
+            }
+        }
+        min_pages
     }
 }
 
@@ -809,5 +873,36 @@ mod tests {
         assert!(rmap.remove(4, as2, v2));
         assert!(rmap.remove(10, as1, v3));
         assert!(rmap.is_empty());
+    }
+
+    #[test]
+    fn shrink_history_detects_truncate_regrow_aba_and_eviction() {
+        let mut st = FileContentState::new(8 * PAGE_SIZE_U64, 0);
+        assert_eq!(st.min_valid_pages_since(0), 8);
+
+        // Shrink to 2 pages, then regrow to 8 pages: sampled_seq 0 must see min=2!
+        let s1 = st.record_shrink(2);
+        assert_eq!(s1, 1);
+        st.size = 8 * PAGE_SIZE_U64;
+        assert_eq!(st.min_valid_pages_since(0), 2);
+        assert_eq!(st.min_valid_pages_since(1), 8);
+
+        // Second shrink to 0, then regrow to 6 pages: sampled_seq 0 and 1 both see min=0!
+        let s2 = st.record_shrink(0);
+        assert_eq!(s2, 2);
+        st.size = 6 * PAGE_SIZE_U64;
+        assert_eq!(st.min_valid_pages_since(0), 0);
+        assert_eq!(st.min_valid_pages_since(1), 0);
+        assert_eq!(st.min_valid_pages_since(2), 6);
+
+        // Evict history past MAX_SHRINK_HISTORY (64): sampled_seq 2 must fall back to 0!
+        for _ in 0..(MAX_SHRINK_HISTORY + 2) {
+            st.record_shrink(5);
+        }
+        assert_eq!(st.min_valid_pages_since(2), 0);
+        // Recent sampled_seq still returns exact minimum (5).
+        let latest = st.truncate_shrink_seq;
+        assert_eq!(st.min_valid_pages_since(latest - 1), 5);
+        assert_eq!(st.min_valid_pages_since(latest), 6);
     }
 }

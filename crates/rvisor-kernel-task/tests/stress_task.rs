@@ -15,7 +15,7 @@ use rvisor_kernel_abi::signal::{
     SIGCHLD, SIGKILL, SIGSEGV, SIGTERM, SIGUSR1, SIGUSR2, SS_DISABLE, SS_ONSTACK, SigInfo, SigSet,
     SignalStack,
 };
-use rvisor_kernel_arch::arm64::{FpState, GeneralRegs, Regs, UserPtRegs};
+use rvisor_kernel_arch::arm64::{FpState, Regs, UserPtRegs};
 use rvisor_kernel_core::LockLevel;
 use rvisor_kernel_core::kind::{AddressSpace, Credentials, FdTable, FsContext, Namespace};
 use rvisor_kernel_table::{
@@ -803,27 +803,25 @@ fn unit_regs_fp_handles_fork_copy_and_forced_fault() {
     assert_eq!(TaskFpState::PLAIN_SIZE, 528);
 
     let mut regs = Regs {
-        general: GeneralRegs {
-            pt: UserPtRegs {
-                x: [0; 31],
-                sp: 0x7eff_fe00,
-                pc: 0x40_0004,
-                pstate: 0x6000_0000,
-            },
-            tpidr_el0: 0x5555_0000,
-            orig_x0: 0,
+        pt: UserPtRegs {
+            x: [0; 31],
+            sp: 0x7eff_fe00,
+            pc: 0x40_0004,
+            pstate: 0x6000_0000,
         },
-        fp: FpState {
-            vregs: [[0; 2]; 32],
-            fpsr: 0x11,
-            fpcr: 0x22,
-            _reserved: [0, 0],
-        },
+        tpidr_el0: 0x5555_0000,
+        orig_x0: 0,
     };
-    regs.general.pt.x[0] = 0x99;
-    regs.fp.vregs[31] = [0x1234_5678, 0x9ABC_DEF0];
-    tasks.store_regs(&mut owner, regs);
-    assert_eq!(tasks.load_regs(&owner), regs);
+    let mut fp = FpState {
+        vregs: [[0; 2]; 32],
+        fpsr: 0x11,
+        fpcr: 0x22,
+        _reserved: [0, 0],
+    };
+    regs.pt.x[0] = 0x99;
+    fp.vregs[31] = [0x1234_5678, 0x9ABC_DEF0];
+    tasks.store_regs(&mut owner, regs, fp);
+    assert_eq!(tasks.load_regs(&owner), (regs, fp));
 
     tasks.general_regs_mut(&mut owner).save_orig_x0();
     tasks.general_regs_mut(&mut owner).x[0] = 0xDEAD;

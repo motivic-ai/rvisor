@@ -8,19 +8,23 @@
 mod common;
 
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Barrier};
+use std::sync::{Arc, Barrier, Mutex};
 use std::thread;
+use std::time::Duration;
 
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_abi::mm::{
     MAP_ANONYMOUS, MAP_FIXED, MAP_FIXED_NOREPLACE, MAP_PRIVATE, MAP_SHARED, PROT_READ, PROT_WRITE,
 };
 use rvisor_kernel_abi::signal::{BUS_ADRERR, SEGV_ACCERR, SIGBUS};
-use rvisor_kernel_arch::Regs;
 use rvisor_kernel_arch::arm64::ARM64_LAYOUT;
+use rvisor_kernel_arch::{ActiveArch, AddressSpaceLayout, Arch, Regs};
 use rvisor_kernel_core::kind::FileContent;
-use rvisor_kernel_core::{Access, Exit, Platform, Prot, VcpuConfig, VcpuId};
-use rvisor_kernel_frames::{ExtentPool, PAGE_SIZE};
+use rvisor_kernel_core::{
+    Access, DirtyFrames, Exit, GuestRange, MapSource, Platform, PlatformCaps, PlatformError, Prot,
+    SpaceId, VcpuConfig, VcpuId,
+};
+use rvisor_kernel_frames::{ExtentId, ExtentPool, ExtentSlice, PAGE_SIZE};
 use rvisor_kernel_mm::{
     FaultError, FaultResolution, FileBacking, FileExtentInit, MappingKind, MmError, MmManager,
     PageInExtent,
@@ -34,23 +38,23 @@ const PAGE_U64: u64 = PAGE_SIZE as u64;
 fn vcpu_cfg(id: u32) -> VcpuConfig {
     VcpuConfig {
         id: VcpuId(id),
-        cpu_feature_mask: [0; 4],
+        cpu_features: Default::default(),
     }
 }
 
-/// Helper: run a `MockVcpu` program to completion, resolving any page faults via `mm.handle_fault`
+/// Helper: run a `MockPlatform` vCPU program to completion, resolving any page faults via `mm.handle_fault`
 /// and returning all `FaultResolution`s (or the first `FaultError`).
 fn run_vcpu_resolving_faults(
     mm: &MmManager<MockPlatform>,
     platform: &MockPlatform,
     as_h: Handle<rvisor_kernel_core::kind::AddressSpace>,
-    vcpu: &mut common::MockVcpu,
+    vcpu: VcpuId,
     regs: &mut Regs,
 ) -> Result<Vec<FaultResolution>, FaultError> {
     let pspace = mm.platform_space(as_h).expect("platform_space");
     let mut resolutions = Vec::new();
     loop {
-        match platform.run(vcpu, &pspace, regs).expect("platform.run") {
+        match platform.run(vcpu, pspace, regs).expect("platform.run") {
             Exit::Syscall => return Ok(resolutions),
             Exit::Fault { addr, access } => {
                 let res = mm.handle_fault(as_h, addr, access)?;
@@ -196,13 +200,13 @@ fn f3_map_shared_coherency_between_address_spaces_and_read_write_file() {
     );
 
     // Guest store through AS A on page 1 is immediately visible in AS B (at va_b) and read_file!
-    let mut vcpu_a = platform.new_vcpu(&vcpu_cfg(1)).unwrap();
+    let vcpu_a = platform.new_vcpu(&vcpu_cfg(1)).unwrap();
     let mut regs_a = Regs::default();
-    vcpu_a.push_op(GuestOp::WriteU64(
-        va_a + PAGE_U64 + 16,
-        0xDEAD_BEEF_CAFE_BABE,
-    ));
-    run_vcpu_resolving_faults(&mm, &platform, as_a, &mut vcpu_a, &mut regs_a).unwrap();
+    platform.push_op(
+        vcpu_a,
+        GuestOp::WriteU64(va_a + PAGE_U64 + 16, 0xDEAD_BEEF_CAFE_BABE),
+    );
+    run_vcpu_resolving_faults(&mm, &platform, as_a, vcpu_a, &mut regs_a).unwrap();
 
     assert_eq!(
         mm.read_guest_u64(as_b, va_b + 16).unwrap(),
@@ -329,7 +333,10 @@ fn f3_hazard_a_f6_shared_write_protect_copy_up_and_truncate_sigbus() {
     let pspace_a = mm.platform_space(as_a).unwrap();
     let pspace_b = mm.platform_space(as_b).unwrap();
     assert_eq!(
-        pspace_b.lookup_page(va_b + PAGE_U64).unwrap().prot,
+        platform
+            .lookup_page(pspace_b, va_b + PAGE_U64)
+            .unwrap()
+            .prot,
         Prot::READ.union(Prot::WRITE)
     );
 
@@ -349,17 +356,20 @@ fn f3_hazard_a_f6_shared_write_protect_copy_up_and_truncate_sigbus() {
             Some(Prot::READ)
         );
         assert_eq!(
-            pspace_b.lookup_page(va_b + p * PAGE_U64).unwrap().prot,
+            platform
+                .lookup_page(pspace_b, va_b + p * PAGE_U64)
+                .unwrap()
+                .prot,
             Prot::READ
         );
     }
 
     // Phase 2: Guest A writes to page 1 (via ptrace Access::UNKNOWN fault!) -> triggers copy-up!
-    let mut vcpu_a = platform.new_vcpu(&vcpu_cfg(10)).unwrap();
+    let vcpu_a = platform.new_vcpu(&vcpu_cfg(10)).unwrap();
     let mut regs_a = Regs::default();
     let new_val_p1 = 0xBBBB_1111_2222_3333u64;
-    vcpu_a.push_op(GuestOp::WriteU64(va_a + PAGE_U64, new_val_p1));
-    let res = run_vcpu_resolving_faults(&mm, &platform, as_a, &mut vcpu_a, &mut regs_a).unwrap();
+    platform.push_op(vcpu_a, GuestOp::WriteU64(va_a + PAGE_U64, new_val_p1));
+    let res = run_vcpu_resolving_faults(&mm, &platform, as_a, vcpu_a, &mut regs_a).unwrap();
     assert_eq!(res.len(), 1);
     assert!(
         res[0].cow_broken(),
@@ -369,18 +379,22 @@ fn f3_hazard_a_f6_shared_write_protect_copy_up_and_truncate_sigbus() {
     // CRITICAL Hazard A:F6 check:
     // 1. B's stale hardware PTE AND A's self-alias PTE for page 1 MUST ALREADY be unmapped synchronously!
     assert_eq!(
-        pspace_b.lookup_page(va_b + PAGE_U64),
+        platform.lookup_page(pspace_b, va_b + PAGE_U64),
         None,
         "B's stale page-1 PTE MUST be synchronously unmapped before writer continues!"
     );
     assert_eq!(
-        pspace_a.lookup_page(va_a_alias + PAGE_U64),
+        platform.lookup_page(pspace_a, va_a_alias + PAGE_U64),
         None,
         "A's self-alias stale page-1 PTE MUST be synchronously unmapped!"
     );
     // 2. Untouched pages (0, 2, 3) in B were NOT invalidated and remain on original extent!
-    assert!(pspace_b.lookup_page(va_b).is_some());
-    assert!(pspace_b.lookup_page(va_b + 2 * PAGE_U64).is_some());
+    assert!(platform.lookup_page(pspace_b, va_b).is_some());
+    assert!(
+        platform
+            .lookup_page(pspace_b, va_b + 2 * PAGE_U64)
+            .is_some()
+    );
     let (new_p1_slice, new_p1_cow) = mm.file_content_extent_for_page(fc, 1).unwrap().unwrap();
     assert_ne!(new_p1_slice.extent, orig_p1_slice.extent);
     assert!(!new_p1_cow);
@@ -396,12 +410,13 @@ fn f3_hazard_a_f6_shared_write_protect_copy_up_and_truncate_sigbus() {
     );
 
     // 4. Guest B reads page 1 -> faults in NEW extent and immediately sees A's new bytes!
-    let mut vcpu_b = platform.new_vcpu(&vcpu_cfg(11)).unwrap();
+    let vcpu_b = platform.new_vcpu(&vcpu_cfg(11)).unwrap();
     let mut regs_b = Regs::default();
-    vcpu_b.push_op(GuestOp::ReadU64(va_b + PAGE_U64));
-    run_vcpu_resolving_faults(&mm, &platform, as_b, &mut vcpu_b, &mut regs_b).unwrap();
+    platform.push_op(vcpu_b, GuestOp::ReadU64(va_b + PAGE_U64));
+    run_vcpu_resolving_faults(&mm, &platform, as_b, vcpu_b, &mut regs_b).unwrap();
     assert_eq!(
-        regs_b.general.pt.x[0], new_val_p1,
+        ActiveArch::syscall_ret(&regs_b),
+        new_val_p1,
         "B MUST observe A's new bytes after copy-up, NEVER stale bytes!"
     );
     // A's self-alias also sees the new bytes!
@@ -419,7 +434,7 @@ fn f3_hazard_a_f6_shared_write_protect_copy_up_and_truncate_sigbus() {
     let new_val_p2 = 0xCCCC_4444_5555_6666u64;
     mm.write_guest_u64(as_a, va_a + 2 * PAGE_U64, new_val_p2)
         .unwrap();
-    assert_eq!(pspace_b.lookup_page(va_b + 2 * PAGE_U64), None);
+    assert_eq!(platform.lookup_page(pspace_b, va_b + 2 * PAGE_U64), None);
     assert_eq!(
         mm.read_guest_u64(as_b, va_b + 2 * PAGE_U64).unwrap(),
         new_val_p2
@@ -435,10 +450,10 @@ fn f3_hazard_a_f6_shared_write_protect_copy_up_and_truncate_sigbus() {
     assert_eq!(mm.file_content_size(fc).unwrap(), 2 * PAGE_U64);
 
     // Synchronously unmapped from hardware page tables of BOTH A and B!
-    assert_eq!(pspace_a.lookup_page(va_a + 2 * PAGE_U64), None);
-    assert_eq!(pspace_a.lookup_page(va_a + 3 * PAGE_U64), None);
-    assert_eq!(pspace_b.lookup_page(va_b + 2 * PAGE_U64), None);
-    assert_eq!(pspace_b.lookup_page(va_b + 3 * PAGE_U64), None);
+    assert_eq!(platform.lookup_page(pspace_a, va_a + 2 * PAGE_U64), None);
+    assert_eq!(platform.lookup_page(pspace_a, va_a + 3 * PAGE_U64), None);
+    assert_eq!(platform.lookup_page(pspace_b, va_b + 2 * PAGE_U64), None);
+    assert_eq!(platform.lookup_page(pspace_b, va_b + 3 * PAGE_U64), None);
     // Pages 0 and 1 remain intact!
     assert_eq!(
         mm.read_guest_u64(as_b, va_b + PAGE_U64).unwrap(),
@@ -446,8 +461,8 @@ fn f3_hazard_a_f6_shared_write_protect_copy_up_and_truncate_sigbus() {
     );
 
     // Guest B reads truncated page 2 -> MUST fail with FaultError::SigBus (BUS_ADRERR)!
-    vcpu_b.push_op(GuestOp::ReadU64(va_b + 2 * PAGE_U64 + 32));
-    let bus_err = run_vcpu_resolving_faults(&mm, &platform, as_b, &mut vcpu_b, &mut regs_b)
+    platform.push_op(vcpu_b, GuestOp::ReadU64(va_b + 2 * PAGE_U64 + 32));
+    let bus_err = run_vcpu_resolving_faults(&mm, &platform, as_b, vcpu_b, &mut regs_b)
         .expect_err("truncated page MUST fault with SIGBUS");
     assert_eq!(
         bus_err,
@@ -667,29 +682,29 @@ fn f3_imprecise_ptrace_access_unknown_shared_and_private_fault_sequences() {
         .unwrap();
 
     // Peer reads page 0 first -> mapped RO sharing `base_slice`.
-    let mut vcpu_peer = platform.new_vcpu(&vcpu_cfg(20)).unwrap();
+    let vcpu_peer = platform.new_vcpu(&vcpu_cfg(20)).unwrap();
     let mut regs_peer = Regs::default();
-    vcpu_peer.push_op(GuestOp::ReadU64(va_peer));
+    platform.push_op(vcpu_peer, GuestOp::ReadU64(va_peer));
     let peer_res =
-        run_vcpu_resolving_faults(&mm, &platform, as_peer, &mut vcpu_peer, &mut regs_peer).unwrap();
+        run_vcpu_resolving_faults(&mm, &platform, as_peer, vcpu_peer, &mut regs_peer).unwrap();
     assert_eq!(peer_res.len(), 1);
     assert_eq!(peer_res[0].installed_prot(), Prot::READ);
     assert!(!peer_res[0].cow_broken());
-    assert_eq!(regs_peer.general.pt.x[0], 0xAAAA_1111);
+    assert_eq!(ActiveArch::syscall_ret(&regs_peer), 0xAAAA_1111);
 
     // 1. MAP_SHARED on cow_on_write extent: ReadU64 -> 1st UNKNOWN maps RO (NO copy-up!),
     //    then WriteU64 -> 2nd UNKNOWN triggers copy-up + invalidates peer!
-    let mut vcpu = platform.new_vcpu(&vcpu_cfg(21)).unwrap();
+    let vcpu = platform.new_vcpu(&vcpu_cfg(21)).unwrap();
     let mut regs = Regs::default();
-    vcpu.push_op(GuestOp::ReadU64(va_shared));
-    let r1 = run_vcpu_resolving_faults(&mm, &platform, as_h, &mut vcpu, &mut regs).unwrap();
+    platform.push_op(vcpu, GuestOp::ReadU64(va_shared));
+    let r1 = run_vcpu_resolving_faults(&mm, &platform, as_h, vcpu, &mut regs).unwrap();
     assert_eq!(r1.len(), 1);
     assert_eq!(r1[0].installed_prot(), Prot::READ);
     assert!(!r1[0].cow_broken());
-    assert_eq!(regs.general.pt.x[0], 0xAAAA_1111);
+    assert_eq!(ActiveArch::syscall_ret(&regs), 0xAAAA_1111);
 
-    vcpu.push_op(GuestOp::WriteU64(va_shared, 0xCCCC_3333));
-    let r2 = run_vcpu_resolving_faults(&mm, &platform, as_h, &mut vcpu, &mut regs).unwrap();
+    platform.push_op(vcpu, GuestOp::WriteU64(va_shared, 0xCCCC_3333));
+    let r2 = run_vcpu_resolving_faults(&mm, &platform, as_h, vcpu, &mut regs).unwrap();
     assert_eq!(r2.len(), 1);
     assert!(r2[0].cow_broken());
     assert_eq!(r2[0].installed_prot(), Prot::READ.union(Prot::WRITE));
@@ -698,15 +713,15 @@ fn f3_imprecise_ptrace_access_unknown_shared_and_private_fault_sequences() {
     assert_eq!(mm.read_guest_u64(as_peer, va_peer).unwrap(), 0xCCCC_3333);
 
     // 2. MAP_PRIVATE: ReadU64 -> 1st UNKNOWN maps RO (no CoW), WriteU64 -> 2nd UNKNOWN breaks CoW!
-    vcpu.push_op(GuestOp::ReadU64(va_priv + PAGE_U64));
-    let p1 = run_vcpu_resolving_faults(&mm, &platform, as_h, &mut vcpu, &mut regs).unwrap();
+    platform.push_op(vcpu, GuestOp::ReadU64(va_priv + PAGE_U64));
+    let p1 = run_vcpu_resolving_faults(&mm, &platform, as_h, vcpu, &mut regs).unwrap();
     assert_eq!(p1.len(), 1);
     assert_eq!(p1[0].installed_prot(), Prot::READ);
     assert!(!p1[0].cow_broken());
-    assert_eq!(regs.general.pt.x[0], 0xBBBB_2222);
+    assert_eq!(ActiveArch::syscall_ret(&regs), 0xBBBB_2222);
 
-    vcpu.push_op(GuestOp::WriteU64(va_priv + PAGE_U64, 0xDDDD_4444));
-    let p2 = run_vcpu_resolving_faults(&mm, &platform, as_h, &mut vcpu, &mut regs).unwrap();
+    platform.push_op(vcpu, GuestOp::WriteU64(va_priv + PAGE_U64, 0xDDDD_4444));
+    let p2 = run_vcpu_resolving_faults(&mm, &platform, as_h, vcpu, &mut regs).unwrap();
     assert_eq!(p2.len(), 1);
     assert!(p2[0].cow_broken());
     assert_eq!(p2[0].installed_prot(), Prot::READ.union(Prot::WRITE));
@@ -721,10 +736,10 @@ fn f3_imprecise_ptrace_access_unknown_shared_and_private_fault_sequences() {
     );
 
     // 3. Write to PROT_READ-only file VMA arrives as Access::UNKNOWN -> SEGV_ACCERR!
-    vcpu.push_op(GuestOp::ReadU64(va_ro));
-    run_vcpu_resolving_faults(&mm, &platform, as_h, &mut vcpu, &mut regs).unwrap();
-    vcpu.push_op(GuestOp::WriteU64(va_ro, 1));
-    let err = run_vcpu_resolving_faults(&mm, &platform, as_h, &mut vcpu, &mut regs).unwrap_err();
+    platform.push_op(vcpu, GuestOp::ReadU64(va_ro));
+    run_vcpu_resolving_faults(&mm, &platform, as_h, vcpu, &mut regs).unwrap();
+    platform.push_op(vcpu, GuestOp::WriteU64(va_ro, 1));
+    let err = run_vcpu_resolving_faults(&mm, &platform, as_h, vcpu, &mut regs).unwrap_err();
     assert_eq!(
         err,
         FaultError::SigSegv {
@@ -1736,4 +1751,1284 @@ fn f3_concurrent_lazy_backing_page_in_vs_truncate_and_write() {
     drop(mm);
     drop(pool);
     assert_eq!(host.live_region_count(), 0);
+}
+
+// =============================================================================
+// Audit regression tests (#1-#8)
+// =============================================================================
+
+type PlatformHookFn = Box<dyn Fn(SpaceId, GuestRange) -> bool + Send + Sync>;
+
+/// Delegating [`Platform`] wrapper around [`MockPlatform`] supporting deterministic
+/// `unmap` / `protect` hooks and injected `Platform::unmap` failures for audit tests.
+struct HookPlatform {
+    inner: Arc<MockPlatform>,
+    fail_next_unmaps: AtomicUsize,
+    on_unmap: Mutex<Option<PlatformHookFn>>,
+    on_protect: Mutex<Option<PlatformHookFn>>,
+}
+
+impl HookPlatform {
+    fn new(inner: Arc<MockPlatform>) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            fail_next_unmaps: AtomicUsize::new(0),
+            on_unmap: Mutex::new(None),
+            on_protect: Mutex::new(None),
+        })
+    }
+
+    fn set_fail_next_unmaps(&self, count: usize) {
+        self.fail_next_unmaps.store(count, Ordering::SeqCst);
+    }
+
+    fn set_on_unmap<F>(&self, f: Option<F>)
+    where
+        F: Fn(SpaceId, GuestRange) -> bool + Send + Sync + 'static,
+    {
+        *self.on_unmap.lock().unwrap() = f.map(|cb| Box::new(cb) as PlatformHookFn);
+    }
+
+    fn set_on_protect<F>(&self, f: Option<F>)
+    where
+        F: Fn(SpaceId, GuestRange) -> bool + Send + Sync + 'static,
+    {
+        *self.on_protect.lock().unwrap() = f.map(|cb| Box::new(cb) as PlatformHookFn);
+    }
+}
+
+impl Platform for HookPlatform {
+    fn caps(&self) -> PlatformCaps {
+        self.inner.caps()
+    }
+    fn layout(&self) -> AddressSpaceLayout {
+        self.inner.layout()
+    }
+    fn new_address_space(&self) -> Result<SpaceId, PlatformError> {
+        self.inner.new_address_space()
+    }
+    fn destroy_address_space(&self, space: SpaceId) -> Result<(), PlatformError> {
+        self.inner.destroy_address_space(space)
+    }
+    fn new_vcpu(&self, cfg: &VcpuConfig) -> Result<VcpuId, PlatformError> {
+        self.inner.new_vcpu(cfg)
+    }
+    fn destroy_vcpu(&self, vcpu: VcpuId) -> Result<(), PlatformError> {
+        self.inner.destroy_vcpu(vcpu)
+    }
+    fn map(
+        &self,
+        space: SpaceId,
+        at: GuestRange,
+        src: MapSource,
+        prot: Prot,
+    ) -> Result<(), PlatformError> {
+        self.inner.map(space, at, src, prot)
+    }
+    fn protect(&self, space: SpaceId, at: GuestRange, prot: Prot) -> Result<(), PlatformError> {
+        let cb = self.on_protect.lock().unwrap().take();
+        if let Some(f) = cb
+            && !f(space, at)
+        {
+            *self.on_protect.lock().unwrap() = Some(f);
+        }
+        self.inner.protect(space, at, prot)
+    }
+    fn unmap(&self, space: SpaceId, at: GuestRange) -> Result<(), PlatformError> {
+        let cb = self.on_unmap.lock().unwrap().take();
+        if let Some(f) = cb
+            && !f(space, at)
+        {
+            *self.on_unmap.lock().unwrap() = Some(f);
+        }
+        let prev = self.fail_next_unmaps.load(Ordering::SeqCst);
+        if prev > 0
+            && self
+                .fail_next_unmaps
+                .compare_exchange(prev, prev - 1, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+        {
+            return Err(PlatformError::InvalidArgument);
+        }
+        self.inner.unmap(space, at)
+    }
+    fn run(&self, vcpu: VcpuId, space: SpaceId, regs: &mut Regs) -> Result<Exit, PlatformError> {
+        self.inner.run(vcpu, space, regs)
+    }
+    fn get_fp_state(&self, vcpu: VcpuId, out: &mut [u8]) -> Result<(), PlatformError> {
+        self.inner.get_fp_state(vcpu, out)
+    }
+    fn set_fp_state(&self, vcpu: VcpuId, data: &[u8]) -> Result<(), PlatformError> {
+        self.inner.set_fp_state(vcpu, data)
+    }
+    fn kick(&self, vcpu: VcpuId) -> Result<(), PlatformError> {
+        self.inner.kick(vcpu)
+    }
+    fn set_dirty_tracking(&self, enabled: bool) -> Result<(), PlatformError> {
+        self.inner.set_dirty_tracking(enabled)
+    }
+    fn take_dirty(&self) -> Option<DirtyFrames> {
+        self.inner.take_dirty()
+    }
+}
+
+// Audit #1 [CRITICAL]: fork_cow must preserve coalesced CoW-broken MAP_PRIVATE file runs
+// across mprotect-split VMAs (splitting straddling ActiveRuns instead of dropping them).
+#[test]
+fn f3_audit1_fork_cow_preserves_coalesced_cow_private_across_mprotect_split_vmas() {
+    let host = mock_host();
+    let _guard = host.shared_guard();
+
+    let pool = Arc::new(ExtentPool::new());
+    let platform = MockPlatform::new_arm64_ptrace(host);
+    let mm = MmManager::new_standalone(Arc::clone(&pool), Arc::clone(&platform)).unwrap();
+    let thread = mm.quiescence().register();
+
+    let parent = mm.create_address_space(&thread).unwrap();
+
+    // 3-page file with distinct original page bytes (0x11, 0x22, 0x33).
+    let mut orig = vec![0u8; 3 * PAGE_SIZE];
+    orig[..PAGE_SIZE].fill(0x11);
+    orig[PAGE_SIZE..2 * PAGE_SIZE].fill(0x22);
+    orig[2 * PAGE_SIZE..3 * PAGE_SIZE].fill(0x33);
+    let fc = mm.create_file_content_from_bytes(&thread, &orig).unwrap();
+
+    // Map 2-page MAP_PRIVATE file VMA (exact reproducer from audit brief) plus a 3-page one.
+    let va2 = mm
+        .mmap_file(
+            &thread,
+            parent,
+            0,
+            2 * PAGE_U64,
+            Prot::READ.union(Prot::WRITE),
+            MAP_PRIVATE,
+            fc,
+            0,
+        )
+        .unwrap();
+    let va3 = mm
+        .mmap_file(
+            &thread,
+            parent,
+            0,
+            3 * PAGE_U64,
+            Prot::READ.union(Prot::WRITE),
+            MAP_PRIVATE,
+            fc,
+            0,
+        )
+        .unwrap();
+
+    // Fault both pages read-only first, then CoW-break BOTH pages in a single copy_out
+    // so ActiveState holds one contiguous coalesced 2-page is_cow_private ActiveRun!
+    let mut tmp2 = [0u8; 2 * PAGE_SIZE];
+    mm.copy_in(parent, va2, &mut tmp2).unwrap();
+    let mut mod2 = vec![0u8; 2 * PAGE_SIZE];
+    mod2[..PAGE_SIZE].fill(0xAA);
+    mod2[PAGE_SIZE..].fill(0xBB);
+    mm.copy_out(parent, va2, &mod2).unwrap();
+
+    // Split the 2-page VMA via mprotect(page1, PROT_READ) then mprotect(page1, PROT_READ|PROT_WRITE):
+    // VmaIndex now holds 2 separate 1-page VMAs while ActiveState re-coalesces into 1 2-page ActiveRun!
+    mm.mprotect(&thread, parent, va2 + PAGE_U64, PAGE_U64, Prot::READ)
+        .unwrap();
+    mm.mprotect(
+        &thread,
+        parent,
+        va2 + PAGE_U64,
+        PAGE_U64,
+        Prot::READ.union(Prot::WRITE),
+    )
+    .unwrap();
+
+    // Also test a 3-page coalesced CoW-broken run split into 3 VMAs via middle-page mprotect.
+    let mut tmp3 = [0u8; 3 * PAGE_SIZE];
+    mm.copy_in(parent, va3, &mut tmp3).unwrap();
+    let mut mod3 = vec![0u8; 3 * PAGE_SIZE];
+    mod3[..PAGE_SIZE].fill(0xC1);
+    mod3[PAGE_SIZE..2 * PAGE_SIZE].fill(0xC2);
+    mod3[2 * PAGE_SIZE..].fill(0xC3);
+    mm.copy_out(parent, va3, &mod3).unwrap();
+    mm.mprotect(&thread, parent, va3 + PAGE_U64, PAGE_U64, Prot::READ)
+        .unwrap();
+    mm.mprotect(
+        &thread,
+        parent,
+        va3 + PAGE_U64,
+        PAGE_U64,
+        Prot::READ.union(Prot::WRITE),
+    )
+    .unwrap();
+
+    // Confirm VMA splits exist before fork_cow.
+    let file_vma_count = mm
+        .list_vmas(parent)
+        .unwrap()
+        .iter()
+        .filter(|v| v.kind == MappingKind::File)
+        .count();
+    assert_eq!(file_vma_count, 5, "expected 2 + 3 split file VMAs");
+
+    let child = mm.fork_cow(&thread, parent).unwrap();
+
+    // Child MUST read BOTH CoW-broken pages of va2 and ALL THREE CoW-broken pages of va3!
+    let mut child_buf2 = vec![0u8; 2 * PAGE_SIZE];
+    mm.copy_in(child, va2, &mut child_buf2).unwrap();
+    assert!(child_buf2[..PAGE_SIZE].iter().all(|&b| b == 0xAA));
+    assert!(child_buf2[PAGE_SIZE..].iter().all(|&b| b == 0xBB));
+
+    let mut child_buf3 = vec![0u8; 3 * PAGE_SIZE];
+    mm.copy_in(child, va3, &mut child_buf3).unwrap();
+    assert!(child_buf3[..PAGE_SIZE].iter().all(|&b| b == 0xC1));
+    assert!(
+        child_buf3[PAGE_SIZE..2 * PAGE_SIZE]
+            .iter()
+            .all(|&b| b == 0xC2)
+    );
+    assert!(child_buf3[2 * PAGE_SIZE..].iter().all(|&b| b == 0xC3));
+
+    // Further writes in child stay isolated from parent and FileContent.
+    mm.copy_out(child, va2 + PAGE_U64, &[0xDD; 16]).unwrap();
+    let mut parent_check = [0u8; 16];
+    mm.copy_in(parent, va2 + PAGE_U64, &mut parent_check)
+        .unwrap();
+    assert_eq!(parent_check, [0xBB; 16]);
+    let mut file_check = [0u8; 16];
+    mm.read_file(fc, PAGE_U64, &mut file_check).unwrap();
+    assert_eq!(file_check, [0x22; 16]);
+
+    mm.destroy_address_space(&thread, child).unwrap();
+    mm.destroy_address_space(&thread, parent).unwrap();
+    mm.destroy_file_content(&thread, fc).unwrap();
+    assert_eq!(pool.live_frames(), 1);
+}
+
+// Audit #2 [CRITICAL]: rmap must remain covered across Platform::unmap during munmap,
+// MAP_FIXED, and destroy_address_space so concurrent destroy_file_content / truncate /
+// write_protect never miss live hardware PTEs.
+#[test]
+fn f3_audit2_rmap_stays_covered_across_platform_unmap() {
+    let host = mock_host();
+    let _guard = host.shared_guard();
+
+    let pool = Arc::new(ExtentPool::new());
+    let base_platform = MockPlatform::new_arm64_ptrace(host);
+    let platform = HookPlatform::new(Arc::clone(&base_platform));
+    let mm = Arc::new(MmManager::new_standalone(Arc::clone(&pool), Arc::clone(&platform)).unwrap());
+    let thread = mm.quiescence().register();
+
+    // Case A: munmap holds a temporary PendingRmapUnpin during Platform::unmap.
+    let fc1 = mm
+        .create_file_content_from_bytes(&thread, &[0x41u8; 2 * PAGE_SIZE])
+        .unwrap();
+    let as1 = mm.create_address_space(&thread).unwrap();
+    let va1 = mm
+        .mmap_file(
+            &thread,
+            as1,
+            0,
+            2 * PAGE_U64,
+            Prot::READ.union(Prot::WRITE),
+            MAP_SHARED,
+            fc1,
+            0,
+        )
+        .unwrap();
+    // Fault both pages so Platform::unmap is invoked.
+    let mut probe = [0u8; 8];
+    mm.copy_in(as1, va1, &mut probe).unwrap();
+    mm.copy_in(as1, va1 + PAGE_U64, &mut probe).unwrap();
+
+    let enter_unmap = Arc::new(Barrier::new(2));
+    let resume_unmap = Arc::new(Barrier::new(2));
+    {
+        let enter = Arc::clone(&enter_unmap);
+        let resume = Arc::clone(&resume_unmap);
+        platform.set_on_unmap(Some(move |_space: SpaceId, _range: GuestRange| {
+            enter.wait();
+            resume.wait();
+            true
+        }));
+    }
+
+    let mm_obs = Arc::clone(&mm);
+    let enter_obs = Arc::clone(&enter_unmap);
+    let resume_obs = Arc::clone(&resume_unmap);
+    let observer = thread::spawn(move || {
+        let t_obs = mm_obs.quiescence().register();
+        enter_obs.wait();
+        // While Platform::unmap is in flight, rmap MUST still cover the unmapped range
+        // and destroy_file_content MUST return Busy!
+        let rmap = mm_obs.file_content_rmap_entries(fc1).unwrap();
+        assert!(
+            !rmap.is_empty(),
+            "rmap must stay non-empty while Platform::unmap is in flight"
+        );
+        assert_eq!(
+            mm_obs.destroy_file_content(&t_obs, fc1),
+            Err(MmError::Busy),
+            "destroy_file_content must see PendingRmapUnpin and return Busy during Platform::unmap"
+        );
+        resume_obs.wait();
+    });
+
+    mm.munmap(&thread, as1, va1, 2 * PAGE_U64).unwrap();
+    observer.join().unwrap();
+
+    // After munmap returns, the temporary unpin MUST be cleaned up so rmap is empty!
+    assert!(mm.file_content_rmap_entries(fc1).unwrap().is_empty());
+    mm.destroy_file_content(&thread, fc1).unwrap();
+
+    // Case B: destroy_address_space keeps PendingRmapUnpin alive across Platform::unmap.
+    let fc2 = mm
+        .create_file_content_from_bytes(&thread, &[0x42u8; PAGE_SIZE])
+        .unwrap();
+    let va2 = mm
+        .mmap_file(
+            &thread,
+            as1,
+            0,
+            PAGE_U64,
+            Prot::READ.union(Prot::WRITE),
+            MAP_SHARED,
+            fc2,
+            0,
+        )
+        .unwrap();
+    mm.copy_in(as1, va2, &mut probe).unwrap();
+
+    let enter2 = Arc::new(Barrier::new(2));
+    let resume2 = Arc::new(Barrier::new(2));
+    {
+        let enter = Arc::clone(&enter2);
+        let resume = Arc::clone(&resume2);
+        platform.set_on_unmap(Some(move |_space: SpaceId, range: GuestRange| {
+            if range.start == va2 {
+                enter.wait();
+                resume.wait();
+                true
+            } else {
+                false
+            }
+        }));
+    }
+    let mm_obs2 = Arc::clone(&mm);
+    let enter_obs2 = Arc::clone(&enter2);
+    let resume_obs2 = Arc::clone(&resume2);
+    let observer2 = thread::spawn(move || {
+        let t_obs = mm_obs2.quiescence().register();
+        enter_obs2.wait();
+        assert_eq!(
+            mm_obs2.destroy_file_content(&t_obs, fc2),
+            Err(MmError::Busy)
+        );
+        resume_obs2.wait();
+    });
+
+    mm.destroy_address_space(&thread, as1).unwrap();
+    observer2.join().unwrap();
+    assert!(mm.file_content_rmap_entries(fc2).unwrap().is_empty());
+    mm.destroy_file_content(&thread, fc2).unwrap();
+    assert_eq!(pool.live_frames(), 1);
+}
+
+// Audit #3 [HIGH]: destroy_file_content sets tombstone & removes fc_slot under fc_w so
+// concurrent writers / readers / mappers / cloners / double-destroys never leak extents.
+#[test]
+fn f3_audit3_concurrent_destroy_file_content_tombstone_no_extent_leak() {
+    let host = mock_host();
+    let _guard = host.exclusive_guard();
+
+    let pool = Arc::new(ExtentPool::new());
+    let platform = MockPlatform::new_arm64_ptrace(host);
+    let mm = Arc::new(MmManager::new_standalone(Arc::clone(&pool), Arc::clone(&platform)).unwrap());
+    let main_thread = mm.quiescence().register();
+    let as_h = mm.create_address_space(&main_thread).unwrap();
+
+    for iter in 0..40u64 {
+        let fc = if iter.is_multiple_of(2) {
+            mm.create_file_content_from_bytes(&main_thread, &[0x55u8; 2 * PAGE_SIZE])
+                .unwrap()
+        } else {
+            let backing = Arc::new(TestLazyBacking {
+                data: vec![0x66u8; 2 * PAGE_SIZE],
+                readahead_pages: 1,
+                io_error_page: None,
+                hole_page: Some(1),
+                cow_on_write: true,
+                page_in_calls: AtomicUsize::new(0),
+            });
+            mm.create_file_content_with_backing(
+                &main_thread,
+                2 * PAGE_U64,
+                backing as Arc<dyn FileBacking>,
+            )
+            .unwrap()
+        };
+
+        let barrier = Arc::new(Barrier::new(5));
+        let mut workers = Vec::new();
+
+        // Worker 0: destroy_file_content (racing with everything else).
+        {
+            let mm = Arc::clone(&mm);
+            let b = Arc::clone(&barrier);
+            workers.push(thread::spawn(move || {
+                let t = mm.quiescence().register();
+                b.wait();
+                let _ = mm.destroy_file_content(&t, fc);
+            }));
+        }
+        // Worker 1: duplicate destroy_file_content.
+        {
+            let mm = Arc::clone(&mm);
+            let b = Arc::clone(&barrier);
+            workers.push(thread::spawn(move || {
+                let t = mm.quiescence().register();
+                b.wait();
+                let _ = mm.destroy_file_content(&t, fc);
+            }));
+        }
+        // Worker 2: write_file + truncate_file.
+        {
+            let mm = Arc::clone(&mm);
+            let b = Arc::clone(&barrier);
+            workers.push(thread::spawn(move || {
+                let _t = mm.quiescence().register();
+                b.wait();
+                let _ = mm.write_file(fc, 0, &[0x99u8; PAGE_SIZE]);
+                let _ = mm.write_file(fc, PAGE_U64 + 8, &[0x77u8; 32]);
+                let _ = mm.truncate_file(fc, PAGE_U64);
+            }));
+        }
+        // Worker 3: read_file + clone_file_content (cleanly destroying clone if it succeeded).
+        {
+            let mm = Arc::clone(&mm);
+            let b = Arc::clone(&barrier);
+            workers.push(thread::spawn(move || {
+                let t = mm.quiescence().register();
+                b.wait();
+                let mut buf = [0u8; 64];
+                let _ = mm.read_file(fc, 0, &mut buf);
+                if let Ok(cloned) = mm.clone_file_content(&t, fc) {
+                    mm.destroy_file_content(&t, cloned).unwrap();
+                }
+            }));
+        }
+        // Worker 4: mmap_file + munmap (cleanly unmapping if mmap succeeded).
+        {
+            let mm = Arc::clone(&mm);
+            let b = Arc::clone(&barrier);
+            workers.push(thread::spawn(move || {
+                let t = mm.quiescence().register();
+                b.wait();
+                if let Ok(va) = mm.mmap_file(
+                    &t,
+                    as_h,
+                    0,
+                    PAGE_U64,
+                    Prot::READ.union(Prot::WRITE),
+                    MAP_SHARED,
+                    fc,
+                    0,
+                ) {
+                    let _ = mm.munmap(&t, as_h, va, PAGE_U64);
+                }
+            }));
+        }
+
+        for w in workers {
+            w.join().expect("destroy race worker panicked");
+        }
+
+        // If destroy lost to mmap (returned Busy), destroy fc now so every iteration reaches 0.
+        match mm.destroy_file_content(&main_thread, fc) {
+            Ok(()) | Err(MmError::InvalidFileContent) => {}
+            Err(other) => panic!("unexpected cleanup error on iter {iter}: {other:?}"),
+        }
+        assert_eq!(
+            mm.file_content_info(fc),
+            Err(MmError::InvalidFileContent),
+            "destroyed fc must reject file_content_info"
+        );
+        assert_eq!(
+            mm.write_file(fc, 0, &[1u8; 8]),
+            Err(MmError::InvalidFileContent),
+            "destroyed fc must reject write_file"
+        );
+        assert_eq!(
+            mm.read_file(fc, 0, &mut [0u8; 8]),
+            Err(MmError::InvalidFileContent),
+            "destroyed fc must reject read_file"
+        );
+    }
+
+    mm.destroy_address_space(&main_thread, as_h).unwrap();
+    assert_eq!(
+        pool.live_frames(),
+        1,
+        "zero leaked frames after concurrent destroy_file_content stress"
+    );
+    drop(main_thread);
+    drop(mm);
+    drop(pool);
+    assert_eq!(
+        host.live_region_count(),
+        0,
+        "zero leaked MockHost regions after teardown"
+    );
+}
+
+// Audit #4 [HIGH]: MAP_FIXED error path after unmap_vmas_locked MUST still unmap active runs,
+// unmap hardware PTEs, release extent slices, bump mapping_seq, and clear PendingRmapUnpins.
+#[test]
+fn f3_audit4_map_fixed_error_after_unmap_leaves_no_orphan_active_or_ptes() {
+    let host = mock_host();
+    let _guard = host.shared_guard();
+
+    let pool = Arc::new(ExtentPool::new());
+    let platform = MockPlatform::new_arm64_ptrace(host);
+    let mm = Arc::new(MmManager::new_standalone(Arc::clone(&pool), Arc::clone(&platform)).unwrap());
+    let main_thread = mm.quiescence().register();
+
+    let as_h = mm.create_address_space(&main_thread).unwrap();
+    let pspace = mm.platform_space(as_h).unwrap();
+    let old_fc = mm
+        .create_file_content_from_bytes(&main_thread, &[0x33u8; PAGE_SIZE])
+        .unwrap();
+    let fixed_va = 0x2400_0000u64;
+
+    let mut hit_post_unmap_rollback = false;
+    for _attempt in 0..20 {
+        // Map and fault `old_fc` at `fixed_va` so ActiveRun + hardware PTE are resident.
+        let va = mm
+            .mmap_file(
+                &main_thread,
+                as_h,
+                fixed_va,
+                PAGE_U64,
+                Prot::READ.union(Prot::WRITE),
+                MAP_SHARED | MAP_FIXED,
+                old_fc,
+                0,
+            )
+            .unwrap();
+        assert_eq!(va, fixed_va);
+        let mut probe = [0u8; 8];
+        mm.copy_in(as_h, fixed_va, &mut probe).unwrap();
+        assert!(platform.lookup_page(pspace, fixed_va).is_some());
+
+        let new_fc = mm
+            .create_file_content_from_bytes(&main_thread, &[0x77u8; PAGE_SIZE])
+            .unwrap();
+
+        // Hold `old_fc` write lock on main thread so worker's MAP_FIXED passes `get_fc_slot(new_fc)`
+        // and `fc_table.is_live(new_fc)`, enters `unmap_vmas_locked(old_fc)`, and blocks waiting for
+        // `old_fc`'s lock. Meanwhile destroyer destroys `new_fc`, then main releases `old_fc` lock!
+        let old_fc_w = mm
+            .file_content_lock()
+            .write(mm.file_content_table(), old_fc)
+            .unwrap();
+
+        let started = Arc::new(Barrier::new(2));
+        let mm_map = Arc::clone(&mm);
+        let started_map = Arc::clone(&started);
+        let mapper = thread::spawn(move || {
+            let t = mm_map.quiescence().register();
+            started_map.wait();
+            mm_map.mmap_file(
+                &t,
+                as_h,
+                fixed_va,
+                PAGE_U64,
+                Prot::READ.union(Prot::WRITE),
+                MAP_SHARED | MAP_FIXED,
+                new_fc,
+                0,
+            )
+        });
+
+        started.wait();
+        // Give mapper time to pass `fc_table.is_live(new_fc)` and park on `old_fc` lock.
+        thread::sleep(Duration::from_millis(5));
+
+        // Destroy `new_fc` on a separate lock-free thread (strictly obeys LockLevel!).
+        let mm_dest = Arc::clone(&mm);
+        let destroyer = thread::spawn(move || {
+            let t = mm_dest.quiescence().register();
+            mm_dest.destroy_file_content(&t, new_fc).unwrap();
+        });
+        destroyer.join().unwrap();
+
+        // Unblock mapper -> finishes `unmap_vmas_locked(old_fc)` then fails `rmap_insert(new_fc)`!
+        drop(old_fc_w);
+        let res = mapper.join().unwrap();
+        assert_eq!(res, Err(MmError::InvalidFileContent));
+
+        if mm.lookup_vma(as_h, fixed_va).unwrap().is_none() {
+            hit_post_unmap_rollback = true;
+            // Verify ZERO orphan ActiveRun, ZERO orphan hardware PTE, ZERO leaked PendingRmapUnpin!
+            assert_eq!(
+                mm.installed_prot(as_h, fixed_va).unwrap(),
+                None,
+                "MAP_FIXED error path must not leave an orphan ActiveRun!"
+            );
+            assert_eq!(
+                mm.backing_slice_for_page(as_h, fixed_va).unwrap(),
+                None,
+                "MAP_FIXED error path must release displaced ExtentSlice!"
+            );
+            assert_eq!(
+                platform.lookup_page(pspace, fixed_va),
+                None,
+                "MAP_FIXED error path must unmap live hardware PTE!"
+            );
+            assert!(
+                mm.file_content_rmap_entries(old_fc).unwrap().is_empty(),
+                "MAP_FIXED error path must clean up PendingRmapUnpin!"
+            );
+            assert!(
+                matches!(
+                    mm.copy_in(as_h, fixed_va, &mut probe),
+                    Err(MmError::Fault { .. })
+                ),
+                "unmapped VA must fault cleanly after failed MAP_FIXED"
+            );
+            break;
+        }
+    }
+
+    assert!(
+        hit_post_unmap_rollback,
+        "test must deterministically exercise post-unmap_vmas_locked rollback path"
+    );
+
+    mm.destroy_address_space(&main_thread, as_h).unwrap();
+    mm.destroy_file_content(&main_thread, old_fc).unwrap();
+    assert_eq!(pool.live_frames(), 1);
+}
+
+// Audit #5 [HIGH]: populate_backing_page_unlocked must reject file_page_start overflow via
+// checked_add and propagate partial-EOF BackingIo/OOM without livelock or slice leaks.
+#[test]
+fn f3_audit5_populate_backing_overflow_and_partial_eof_error_no_livelock() {
+    struct OverflowBacking;
+    impl FileBacking for OverflowBacking {
+        fn page_in(
+            &self,
+            _file_page: u64,
+            pool: &ExtentPool,
+        ) -> Result<Option<PageInExtent>, MmError> {
+            let slice = pool.alloc_extent(2)?;
+            Ok(Some(PageInExtent {
+                file_page_start: u64::MAX - 1,
+                slice,
+                cow_on_write: false,
+            }))
+        }
+    }
+
+    struct BogusExtentBacking {
+        cow_on_write: bool,
+        calls: AtomicUsize,
+    }
+    impl FileBacking for BogusExtentBacking {
+        fn page_in(
+            &self,
+            file_page: u64,
+            _pool: &ExtentPool,
+        ) -> Result<Option<PageInExtent>, MmError> {
+            let n = self.calls.fetch_add(1, Ordering::Relaxed);
+            assert!(
+                n < 4,
+                "livelock detected in populate_backing_page_unlocked (calls={n})!"
+            );
+            Ok(Some(PageInExtent {
+                file_page_start: file_page,
+                slice: ExtentSlice::new(ExtentId(999_999), 0, 1),
+                cow_on_write: self.cow_on_write,
+            }))
+        }
+    }
+
+    let host = mock_host();
+    let _guard = host.shared_guard();
+
+    let pool = Arc::new(ExtentPool::new());
+    let platform = MockPlatform::new_arm64_ptrace(host);
+    let mm = MmManager::new_standalone(Arc::clone(&pool), Arc::clone(&platform)).unwrap();
+    let thread = mm.quiescence().register();
+    let as_h = mm.create_address_space(&thread).unwrap();
+
+    // Part A: checked_add rejects overflowing `file_page_start + page_count` and releases slice!
+    let fc_ov = mm
+        .create_file_content_with_backing(
+            &thread,
+            2 * PAGE_U64,
+            Arc::new(OverflowBacking) as Arc<dyn FileBacking>,
+        )
+        .unwrap();
+    let mut buf = [0u8; 8];
+    assert_eq!(mm.read_file(fc_ov, 0, &mut buf), Err(MmError::BackingIo));
+    let va_ov = mm
+        .mmap_file(&thread, as_h, 0, PAGE_U64, Prot::READ, MAP_SHARED, fc_ov, 0)
+        .unwrap();
+    assert_eq!(
+        mm.handle_fault(as_h, va_ov, Access::READ),
+        Err(FaultError::bus_error(va_ov))
+    );
+    mm.munmap(&thread, as_h, va_ov, PAGE_U64).unwrap();
+    mm.destroy_file_content(&thread, fc_ov).unwrap();
+    assert_eq!(pool.live_frames(), 1, "overflowing slice must be released");
+
+    // Part B: Partial-EOF page where copy_extent (cow=true) or copy_to_guest (cow=false) fails
+    // MUST propagate BackingIo / SIGBUS immediately (zero livelock, zero leaked `fresh` page!).
+    for cow in [true, false] {
+        let backing = Arc::new(BogusExtentBacking {
+            cow_on_write: cow,
+            calls: AtomicUsize::new(0),
+        });
+        let fc_bad = mm
+            .create_file_content_with_backing(
+                &thread,
+                2 * PAGE_U64,
+                Arc::clone(&backing) as Arc<dyn FileBacking>,
+            )
+            .unwrap();
+        // Set partial backing_valid_bytes = 5000 (mid-page 1), then regrow to 2 pages.
+        mm.truncate_file(fc_bad, 5000).unwrap();
+        mm.truncate_file(fc_bad, 2 * PAGE_U64).unwrap();
+
+        assert_eq!(
+            mm.read_file(fc_bad, PAGE_U64, &mut buf),
+            Err(MmError::BackingIo),
+            "partial-EOF error must propagate BackingIo without livelock (cow={cow})"
+        );
+        let va_bad = mm
+            .mmap_file(
+                &thread,
+                as_h,
+                0,
+                2 * PAGE_U64,
+                Prot::READ,
+                MAP_SHARED,
+                fc_bad,
+                0,
+            )
+            .unwrap();
+        assert_eq!(
+            mm.handle_fault(as_h, va_bad + PAGE_U64, Access::READ),
+            Err(FaultError::bus_error(va_bad + PAGE_U64)),
+            "handle_fault on partial-EOF backing failure must return SIGBUS without livelock (cow={cow})"
+        );
+        assert_eq!(mm.file_content_extent_for_page(fc_bad, 1).unwrap(), None);
+        mm.munmap(&thread, as_h, va_bad, 2 * PAGE_U64).unwrap();
+        mm.destroy_file_content(&thread, fc_bad).unwrap();
+        assert_eq!(
+            pool.live_frames(),
+            1,
+            "fresh partial-EOF page must be released on failure (cow={cow})"
+        );
+    }
+
+    mm.destroy_address_space(&thread, as_h).unwrap();
+    assert_eq!(pool.live_frames(), 1);
+}
+
+// Audit #6 [MEDIUM]: invalidate_rmap_entries_locked must finish processing remaining entries
+// and release ALL displaced extent slices even when Platform::unmap returns an error.
+#[test]
+fn f3_audit6_invalidate_rmap_platform_unmap_error_releases_all_slices() {
+    let host = mock_host();
+    let _guard = host.shared_guard();
+
+    let pool = Arc::new(ExtentPool::new());
+    let base_platform = MockPlatform::new_arm64_ptrace(host);
+    let platform = HookPlatform::new(Arc::clone(&base_platform));
+    let mm = MmManager::new_standalone(Arc::clone(&pool), Arc::clone(&platform)).unwrap();
+    let thread = mm.quiescence().register();
+
+    let as1 = mm.create_address_space(&thread).unwrap();
+    let as2 = mm.create_address_space(&thread).unwrap();
+
+    // Case A: truncate_file with Platform::unmap failing on first mapper -> error propagates,
+    // second mapper is STILL invalidated, and ZERO extent refcounts leak!
+    let fc_trunc = mm
+        .create_file_content_from_bytes(&thread, &[0x11u8; 2 * PAGE_SIZE])
+        .unwrap();
+    let va1 = mm
+        .mmap_file(
+            &thread,
+            as1,
+            0,
+            2 * PAGE_U64,
+            Prot::READ.union(Prot::WRITE),
+            MAP_SHARED,
+            fc_trunc,
+            0,
+        )
+        .unwrap();
+    let va2 = mm
+        .mmap_file(
+            &thread,
+            as2,
+            0,
+            2 * PAGE_U64,
+            Prot::READ.union(Prot::WRITE),
+            MAP_SHARED,
+            fc_trunc,
+            0,
+        )
+        .unwrap();
+    let mut probe = [0u8; 8];
+    mm.copy_in(as1, va1, &mut probe).unwrap();
+    mm.copy_in(as1, va1 + PAGE_U64, &mut probe).unwrap();
+    mm.copy_in(as2, va2, &mut probe).unwrap();
+    mm.copy_in(as2, va2 + PAGE_U64, &mut probe).unwrap();
+
+    platform.set_fail_next_unmaps(1);
+    assert_eq!(
+        mm.truncate_file(fc_trunc, 0),
+        Err(MmError::Platform(PlatformError::InvalidArgument))
+    );
+    // BOTH address spaces had their ActiveState invalidated!
+    assert_eq!(mm.backing_slice_for_page(as1, va1).unwrap(), None);
+    assert_eq!(mm.backing_slice_for_page(as2, va2).unwrap(), None);
+    mm.munmap(&thread, as1, va1, 2 * PAGE_U64).unwrap();
+    mm.munmap(&thread, as2, va2, 2 * PAGE_U64).unwrap();
+    mm.destroy_file_content(&thread, fc_trunc).unwrap();
+    assert_eq!(
+        pool.live_frames(),
+        1,
+        "truncate_file Platform::unmap error must leak zero extent refcounts!"
+    );
+
+    // Case B: write_file copy-up with Platform::unmap failing -> error propagates, zero leaks!
+    let fc_wf = mm
+        .create_file_content_from_bytes(&thread, &[0x22u8; PAGE_SIZE])
+        .unwrap();
+    let va_wf1 = mm
+        .mmap_file(
+            &thread,
+            as1,
+            0,
+            PAGE_U64,
+            Prot::READ.union(Prot::WRITE),
+            MAP_SHARED,
+            fc_wf,
+            0,
+        )
+        .unwrap();
+    let va_wf2 = mm
+        .mmap_file(
+            &thread,
+            as2,
+            0,
+            PAGE_U64,
+            Prot::READ.union(Prot::WRITE),
+            MAP_SHARED,
+            fc_wf,
+            0,
+        )
+        .unwrap();
+    mm.copy_in(as1, va_wf1, &mut probe).unwrap();
+    mm.copy_in(as2, va_wf2, &mut probe).unwrap();
+    mm.write_protect_file_content(fc_wf).unwrap();
+
+    platform.set_fail_next_unmaps(1);
+    assert_eq!(
+        mm.write_file(fc_wf, 0, &[0x88u8; 16]),
+        Err(MmError::Platform(PlatformError::InvalidArgument))
+    );
+    assert_eq!(mm.backing_slice_for_page(as1, va_wf1).unwrap(), None);
+    assert_eq!(mm.backing_slice_for_page(as2, va_wf2).unwrap(), None);
+    mm.munmap(&thread, as1, va_wf1, PAGE_U64).unwrap();
+    mm.munmap(&thread, as2, va_wf2, PAGE_U64).unwrap();
+    mm.destroy_file_content(&thread, fc_wf).unwrap();
+    assert_eq!(
+        pool.live_frames(),
+        1,
+        "write_file copy-up Platform::unmap error must leak zero extent refcounts!"
+    );
+
+    // Case C: handle_fault MAP_SHARED copy-up with Platform::unmap failing -> error propagates, zero leaks!
+    let fc_flt = mm
+        .create_file_content_from_bytes(&thread, &[0x33u8; PAGE_SIZE])
+        .unwrap();
+    let va_f1 = mm
+        .mmap_file(
+            &thread,
+            as1,
+            0,
+            PAGE_U64,
+            Prot::READ.union(Prot::WRITE),
+            MAP_SHARED,
+            fc_flt,
+            0,
+        )
+        .unwrap();
+    let va_f2 = mm
+        .mmap_file(
+            &thread,
+            as2,
+            0,
+            PAGE_U64,
+            Prot::READ.union(Prot::WRITE),
+            MAP_SHARED,
+            fc_flt,
+            0,
+        )
+        .unwrap();
+    mm.copy_in(as1, va_f1, &mut probe).unwrap();
+    mm.copy_in(as2, va_f2, &mut probe).unwrap();
+    mm.write_protect_file_content(fc_flt).unwrap();
+
+    platform.set_fail_next_unmaps(1);
+    assert_eq!(
+        mm.handle_fault(as1, va_f1, Access::WRITE),
+        Err(FaultError::Platform(PlatformError::InvalidArgument))
+    );
+    mm.munmap(&thread, as1, va_f1, PAGE_U64).unwrap();
+    mm.munmap(&thread, as2, va_f2, PAGE_U64).unwrap();
+    mm.destroy_file_content(&thread, fc_flt).unwrap();
+
+    mm.destroy_address_space(&thread, as1).unwrap();
+    mm.destroy_address_space(&thread, as2).unwrap();
+    assert_eq!(
+        pool.live_frames(),
+        1,
+        "handle_fault copy-up Platform::unmap error must leak zero extent refcounts!"
+    );
+}
+
+// Audit #7 [MEDIUM]: fork_cow races with (a) truncate(shrink)+truncate(regrow) ABA and
+// (b) munmap+destroy_file_content must never install stale CoW-private pages or dangling VMAs.
+#[test]
+fn f3_audit7_fork_cow_races_with_truncate_regrow_aba_and_munmap_destroy() {
+    let host = mock_host();
+    let _guard = host.shared_guard();
+
+    let pool = Arc::new(ExtentPool::new());
+    let base_platform = MockPlatform::new_arm64_ptrace(host);
+    let platform = HookPlatform::new(Arc::clone(&base_platform));
+    let mm = Arc::new(MmManager::new_standalone(Arc::clone(&pool), Arc::clone(&platform)).unwrap());
+    let main_thread = mm.quiescence().register();
+
+    let va_gate = 0x2000_0000u64;
+    let va_file = 0x2100_0000u64;
+
+    // Part A: 100% deterministic truncate(PAGE_SIZE) + truncate(2 * PAGE_SIZE) ABA during fork_cow!
+    // `fc_gate` sits at a lower VA than `fc`, so holding `fc_gate`'s write lock pauses fork_cow
+    // in Step 3 AFTER it sampled `sampled_seq = 0` and dropped `parent_active_w`, allowing the
+    // racer thread to complete BOTH truncate(PAGE_SIZE) and truncate(2 * PAGE_SIZE) BEFORE
+    // fork_cow visits `fc` in Step 3!
+    {
+        let parent = mm.create_address_space(&main_thread).unwrap();
+        let fc_gate = mm
+            .create_file_content_from_bytes(&main_thread, &[0x01u8; PAGE_SIZE])
+            .unwrap();
+        let fc = mm
+            .create_file_content_from_bytes(&main_thread, &[0x11u8; 2 * PAGE_SIZE])
+            .unwrap();
+        mm.mmap_file(
+            &main_thread,
+            parent,
+            va_gate,
+            PAGE_U64,
+            Prot::READ,
+            MAP_PRIVATE | MAP_FIXED,
+            fc_gate,
+            0,
+        )
+        .unwrap();
+        mm.mmap_file(
+            &main_thread,
+            parent,
+            va_file,
+            2 * PAGE_U64,
+            Prot::READ.union(Prot::WRITE),
+            MAP_PRIVATE | MAP_FIXED,
+            fc,
+            0,
+        )
+        .unwrap();
+
+        // Fault and CoW-break BOTH pages (0xAA on page 0, 0xBB on page 1) with writable PTEs
+        // so fork_cow Step 2c calls Platform::protect while holding parent_active_w.
+        mm.handle_fault(parent, va_file, Access::WRITE).unwrap();
+        mm.handle_fault(parent, va_file + PAGE_U64, Access::WRITE)
+            .unwrap();
+        mm.copy_out(parent, va_file, &[0xAAu8; PAGE_SIZE]).unwrap();
+        mm.copy_out(parent, va_file + PAGE_U64, &[0xBBu8; PAGE_SIZE])
+            .unwrap();
+
+        let hook_triggered = Arc::new(Barrier::new(2));
+        let release_gate = Arc::new(Barrier::new(2));
+        {
+            let triggered = Arc::clone(&hook_triggered);
+            platform.set_on_protect(Some(move |_space: SpaceId, _range: GuestRange| {
+                triggered.wait();
+                true
+            }));
+        }
+
+        let gate_locked = Arc::new(Barrier::new(2));
+        let gate_holder = {
+            let mm_g = Arc::clone(&mm);
+            let locked = Arc::clone(&gate_locked);
+            let rel = Arc::clone(&release_gate);
+            thread::spawn(move || {
+                let _t = mm_g.quiescence().register();
+                let _guard = mm_g
+                    .file_content_lock()
+                    .write(mm_g.file_content_table(), fc_gate)
+                    .unwrap();
+                locked.wait();
+                rel.wait();
+            })
+        };
+        gate_locked.wait();
+
+        let racer = {
+            let mm_r = Arc::clone(&mm);
+            let trig = Arc::clone(&hook_triggered);
+            let rel = Arc::clone(&release_gate);
+            thread::spawn(move || {
+                let _t = mm_r.quiescence().register();
+                trig.wait();
+                // Runs strictly after fork_cow sampled `sampled_seq` under parent_active_w
+                // and strictly BEFORE fork_cow reaches `fc` in Step 3 (paused on `fc_gate`)!
+                mm_r.truncate_file(fc, PAGE_U64).unwrap();
+                mm_r.truncate_file(fc, 2 * PAGE_U64).unwrap();
+                assert_eq!(mm_r.file_content_size(fc).unwrap(), 2 * PAGE_U64);
+                rel.wait();
+            })
+        };
+
+        let child = mm.fork_cow(&main_thread, parent).unwrap();
+        racer.join().unwrap();
+        gate_holder.join().unwrap();
+
+        // Page 0 survived the partial shrink to 1 page -> child sees 0xAA!
+        let mut p0 = [0u8; 16];
+        mm.copy_in(child, va_file, &mut p0).unwrap();
+        assert_eq!(
+            p0, [0xAA; 16],
+            "untouched page 0 must survive partial shrink"
+        );
+
+        // Page 1 was truncated away (even though file regrew back to 2 pages before Step 3!)
+        // -> child MUST NOT see stale pre-truncate 0xBB; it faults zero bytes from regrown file!
+        let mut p1 = [0xFFu8; 16];
+        mm.copy_in(child, va_file + PAGE_U64, &mut p1).unwrap();
+        assert_eq!(
+            p1, [0x00; 16],
+            "truncate(shrink)+truncate(regrow) ABA must never leak stale CoW-private page 1 into child"
+        );
+
+        mm.destroy_address_space(&main_thread, child).unwrap();
+        mm.destroy_address_space(&main_thread, parent).unwrap();
+        mm.destroy_file_content(&main_thread, fc_gate).unwrap();
+        mm.destroy_file_content(&main_thread, fc).unwrap();
+        assert_eq!(pool.live_frames(), 1);
+    }
+
+    // Part B: 100% deterministic munmap + destroy_file_content beating fork_cow Step 3!
+    // Holding `fc_gate` pauses fork_cow in Step 3 after dropping `parent_active_w`, so the
+    // racer unmaps `va_file` from `parent` AND destroys `fc` BEFORE fork_cow visits `fc`!
+    {
+        let parent = mm.create_address_space(&main_thread).unwrap();
+        let fc_gate = mm
+            .create_file_content_from_bytes(&main_thread, &[0x02u8; PAGE_SIZE])
+            .unwrap();
+        let fc = mm
+            .create_file_content_from_bytes(&main_thread, &[0x99u8; PAGE_SIZE])
+            .unwrap();
+        mm.mmap_file(
+            &main_thread,
+            parent,
+            va_gate,
+            PAGE_U64,
+            Prot::READ,
+            MAP_PRIVATE | MAP_FIXED,
+            fc_gate,
+            0,
+        )
+        .unwrap();
+        mm.mmap_file(
+            &main_thread,
+            parent,
+            va_file,
+            PAGE_U64,
+            Prot::READ.union(Prot::WRITE),
+            MAP_PRIVATE | MAP_FIXED,
+            fc,
+            0,
+        )
+        .unwrap();
+        // Fault & CoW-break `va_file` so fork_cow Step 2c triggers `on_protect` AND carries a
+        // CoW-broken slice that MUST be discarded cleanly when `fc` is found destroyed in Step 3!
+        mm.handle_fault(parent, va_file, Access::WRITE).unwrap();
+        mm.copy_out(parent, va_file, &[0xEEu8; PAGE_SIZE]).unwrap();
+
+        let hook_hit = Arc::new(Barrier::new(2));
+        let release_gate = Arc::new(Barrier::new(2));
+        {
+            let hit = Arc::clone(&hook_hit);
+            platform.set_on_protect(Some(move |_space: SpaceId, _range: GuestRange| {
+                hit.wait();
+                true
+            }));
+        }
+
+        let gate_locked = Arc::new(Barrier::new(2));
+        let gate_holder = {
+            let mm_g = Arc::clone(&mm);
+            let locked = Arc::clone(&gate_locked);
+            let rel = Arc::clone(&release_gate);
+            thread::spawn(move || {
+                let _t = mm_g.quiescence().register();
+                let _guard = mm_g
+                    .file_content_lock()
+                    .write(mm_g.file_content_table(), fc_gate)
+                    .unwrap();
+                locked.wait();
+                rel.wait();
+            })
+        };
+        gate_locked.wait();
+
+        let racer = {
+            let mm_r = Arc::clone(&mm);
+            let hit = Arc::clone(&hook_hit);
+            let rel = Arc::clone(&release_gate);
+            thread::spawn(move || {
+                let t = mm_r.quiescence().register();
+                hit.wait();
+                mm_r.munmap(&t, parent, va_file, PAGE_U64).unwrap();
+                mm_r.destroy_file_content(&t, fc).unwrap();
+                rel.wait();
+            })
+        };
+
+        let child = mm.fork_cow(&main_thread, parent).unwrap();
+        racer.join().unwrap();
+        gate_holder.join().unwrap();
+
+        // Because `fc` was destroyed BEFORE Step 3 visited `va_file`, fork_cow MUST have removed
+        // the dangling VMA from `child` and released the cloned CoW-broken slice!
+        assert_eq!(
+            mm.lookup_vma(child, va_file).unwrap(),
+            None,
+            "fork_cow must remove dangling file VMA when FileContent was destroyed mid-fork!"
+        );
+        assert_eq!(mm.backing_slice_for_page(child, va_file).unwrap(), None);
+        // `va_gate` is still validly mapped in `child`.
+        assert!(mm.lookup_vma(child, va_gate).unwrap().is_some());
+
+        mm.destroy_address_space(&main_thread, child).unwrap();
+        mm.destroy_address_space(&main_thread, parent).unwrap();
+        mm.destroy_file_content(&main_thread, fc_gate).unwrap();
+        assert_eq!(pool.live_frames(), 1);
+    }
+}
+
+// Audit #8 [LOW]: create_file_content_from_extents must reject extents extending past
+// valid_file_pages(size) and cleanly release any share_ref slices acquired earlier in the call.
+#[test]
+fn f3_audit8_create_file_content_from_extents_rejects_past_eof() {
+    let host = mock_host();
+    let _guard = host.shared_guard();
+
+    let pool = Arc::new(ExtentPool::new());
+    let platform = MockPlatform::new_arm64_ptrace(host);
+    let mm = MmManager::new_standalone(Arc::clone(&pool), Arc::clone(&platform)).unwrap();
+    let thread = mm.quiescence().register();
+
+    let s1 = pool.alloc_extent(1).unwrap();
+    let s2 = pool.alloc_extent(2).unwrap();
+    let frames_with_caller_slices = pool.live_frames();
+
+    // 1. 1-page extent on 0-byte file -> rejected!
+    assert_eq!(
+        mm.create_file_content_from_extents(
+            &thread,
+            0,
+            &[FileExtentInit {
+                file_page: 0,
+                slice: s1,
+                share_ref: true,
+                cow_on_write: true,
+            }],
+        ),
+        Err(MmError::InvalidArgument)
+    );
+    assert!(
+        !pool.is_shared(s1),
+        "rejected share_ref must not leak refcount on s1"
+    );
+
+    // 2. 2-page extent on 1-page file -> rejected!
+    assert_eq!(
+        mm.create_file_content_from_extents(
+            &thread,
+            PAGE_U64,
+            &[FileExtentInit {
+                file_page: 0,
+                slice: s2,
+                share_ref: true,
+                cow_on_write: true,
+            }],
+        ),
+        Err(MmError::InvalidArgument)
+    );
+    assert!(!pool.is_shared(s2));
+
+    // 3. Valid page 0 (share_ref=true) + past-EOF page 1 on 1-page file -> rejected AND page 0
+    //    share_ref cleanly released!
+    assert_eq!(
+        mm.create_file_content_from_extents(
+            &thread,
+            PAGE_U64,
+            &[
+                FileExtentInit {
+                    file_page: 0,
+                    slice: s1,
+                    share_ref: true,
+                    cow_on_write: true,
+                },
+                FileExtentInit {
+                    file_page: 1,
+                    slice: s2,
+                    share_ref: true,
+                    cow_on_write: true,
+                },
+            ],
+        ),
+        Err(MmError::InvalidArgument)
+    );
+    assert!(!pool.is_shared(s1));
+    assert!(!pool.is_shared(s2));
+    assert_eq!(pool.live_frames(), frames_with_caller_slices);
+
+    // 4. 2-page extent on (PAGE_SIZE + 1)-byte file (valid_file_pages == 2) -> accepted!
+    let fc_ok = mm
+        .create_file_content_from_extents(
+            &thread,
+            PAGE_U64 + 1,
+            &[FileExtentInit {
+                file_page: 0,
+                slice: s2,
+                share_ref: true,
+                cow_on_write: true,
+            }],
+        )
+        .unwrap();
+    assert!(pool.is_shared(s2));
+    mm.destroy_file_content(&thread, fc_ok).unwrap();
+    assert!(!pool.is_shared(s2));
+
+    pool.release_range(s1).unwrap();
+    pool.release_range(s2).unwrap();
+    assert_eq!(pool.live_frames(), 1);
 }

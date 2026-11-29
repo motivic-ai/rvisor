@@ -18,13 +18,12 @@ use crate::error::MmError;
 pub const ARM64_SIGRETURN_TRAMPOLINE: [u8; 8] =
     rvisor_kernel_arch::arm64::trampoline::SIGRETURN_TRAMPOLINE_BYTES;
 
-/// Default x86-64 signal-return trampoline machine code (`9` bytes):
+/// Default x86-64 signal-return trampoline machine code (`9` bytes),
+/// sourced directly from `rvisor-kernel-arch`:
 /// - `mov $15, %rax` (`__NR_rt_sigreturn` = `15` = `0x0F`): `48 c7 c0 0f 00 00 00`
 /// - `syscall`: `0f 05`
-pub const X86_64_SIGRETURN_TRAMPOLINE: [u8; 9] = [
-    0x48, 0xC7, 0xC0, 0x0F, 0x00, 0x00, 0x00, // mov rax, 15
-    0x0F, 0x05, // syscall
-];
+pub const X86_64_SIGRETURN_TRAMPOLINE: [u8; 9] =
+    rvisor_kernel_arch::x86_64::SIGRETURN_TRAMPOLINE_BYTES;
 
 /// Configuration for the fixed signal-return trampoline page bytes.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]

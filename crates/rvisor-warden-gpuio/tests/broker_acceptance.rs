@@ -14,6 +14,8 @@
 //! Test isolation: every test creates a unique temp directory keyed by PID + atomic counter,
 //! allocates a unique fixed arena base VA slot, and tracks every child process in an RAII guard.
 
+#![cfg(target_os = "linux")]
+
 use std::ffi::CString;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Write};
