@@ -18,8 +18,10 @@ use std::time::{Duration, Instant};
 
 use rvisor_blob::MemoryStore;
 use rvisor_infra_data::{
-    CreateOrOpenReq, DataClient, DataError, DataRaftStateMachine, DataServer, DataServerHandle,
-    DataService, DataServiceConfig, ListenEndpoint, LockMode, ManualClock, ObjectKind, RaftDataLog,
+    BinReader, CreateOrOpenReq, DATA_FRAME_MAGIC, DATA_PROTO_VERSION, DataClient, DataError,
+    DataRaftStateMachine, DataServer, DataServerHandle, DataService, DataServiceConfig,
+    FLAG_STALE_OK, ListenEndpoint, LockMode, ManualClock, ObjectKind, Opcode, RaftDataLog,
+    RawFrameHeader,
 };
 use rvisor_infra_log::raft::{
     BoundRaftNode, ClusterConfig, NodeId, RaftConfig, RaftNode, ReplicatedLog, WalDurability,
@@ -747,6 +749,87 @@ fn raft_3node_leader_kill_failover_and_fencing_monotonicity() {
         .unwrap();
     assert_eq!(chk2.fencing_token, grant2.fencing_token);
     fresh_srv.shutdown();
+}
+
+fn stale_oldest_queued_age_ms(c: &mut DataClient, object_id: u64) -> Option<u64> {
+    let hdr = RawFrameHeader {
+        magic: DATA_FRAME_MAGIC,
+        version: DATA_PROTO_VERSION,
+        flags: FLAG_STALE_OK,
+        opcode: Opcode::QueueStatsV2 as u16,
+        status: 0,
+        stream_id: 9,
+        payload_len: 8,
+    };
+    let mut raw = hdr.encode().to_vec();
+    raw.extend_from_slice(&object_id.to_le_bytes());
+    c.write_raw_bytes(&raw).expect("write stale QueueStatsV2");
+    let (resp_hdr, body) = c
+        .read_raw_unvalidated()
+        .expect("read stale QueueStatsV2")
+        .expect("non-eof");
+    assert_eq!(resp_hdr.status, 0, "stale QueueStatsV2 on a follower");
+    BinReader::new(&body[41..]).read_opt_u64().unwrap()
+}
+
+#[test]
+fn raft_3node_queue_oldest_age_restarts_when_a_follower_takes_over() {
+    let mut cluster = RaftDataCluster::start_3node("queue-age", WalDurability::Fdatasync, 50_000);
+    let old_leader_id = cluster
+        .wait_for_leader(Duration::from_secs(5), None)
+        .expect("initial leader");
+    let mut cli = cluster.replicas[&old_leader_id].client();
+    let queue = cli
+        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Queue, "app", "inputs"))
+        .unwrap()
+        .object_id;
+    cli.queue_put_batch(queue, &[b"i1".as_slice()], true)
+        .unwrap();
+    cluster.clock.advance_ms(7_000);
+    assert_eq!(
+        cli.queue_stats(queue).unwrap().oldest_queued_age,
+        Some(Duration::from_millis(7_000))
+    );
+
+    // A follower answering under FLAG_STALE_OK rebuilds its queues whenever it finds newly
+    // committed entries, and the age starts again at each rebuild.
+    let follower_id = *cluster
+        .replicas
+        .keys()
+        .find(|&&id| id != old_leader_id)
+        .unwrap();
+    let mut follower = cluster.replicas[&follower_id].client();
+    let committed = cluster.replicas[&old_leader_id].raft.commit_index();
+    cluster.wait_all_applied(committed, Duration::from_secs(5));
+    assert_eq!(stale_oldest_queued_age_ms(&mut follower, queue), Some(0));
+    cluster.clock.advance_ms(300);
+    cli.queue_put_batch(queue, &[b"i2".as_slice()], true)
+        .unwrap();
+    let committed = cluster.replicas[&old_leader_id].raft.commit_index();
+    cluster.wait_all_applied(committed, Duration::from_secs(5));
+    assert_eq!(stale_oldest_queued_age_ms(&mut follower, queue), Some(0));
+    assert_eq!(
+        cli.queue_stats(queue).unwrap().oldest_queued_age,
+        Some(Duration::from_millis(7_300))
+    );
+
+    drop(follower);
+    drop(cli);
+    cluster.kill_node(old_leader_id);
+    let new_leader_id = cluster
+        .wait_for_leader(Duration::from_secs(5), Some(old_leader_id))
+        .expect("new leader elected after kill");
+
+    // The new leader builds its queue from the committed log when it takes over, so the age
+    // starts again there: it under-reports the 7.3 s the message has really waited.
+    let mut cli = cluster.replicas[&new_leader_id].client();
+    let st = cli.queue_stats(queue).expect("QueueStats on new leader");
+    assert_eq!((st.queued, st.oldest_queued_age), (2, Some(Duration::ZERO)));
+    cluster.clock.advance_ms(400);
+    assert_eq!(
+        cli.queue_stats(queue).unwrap().oldest_queued_age,
+        Some(Duration::from_millis(400))
+    );
 }
 
 #[test]
