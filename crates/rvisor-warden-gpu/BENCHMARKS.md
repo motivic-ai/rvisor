@@ -364,10 +364,10 @@ p50 spread across rounds: mock 98.98..123.58 us, gpuio broker 215.66..218.63 us
 
 ---
 
-## Pending: native NVIDIA confirmation probe
+## Native NVIDIA confirmation probe: what it is and how to run it
 
-Nothing in this section has run on an NVIDIA Linux host yet; no number below comes from one.
-The probe is committed so one short rental answers the questions the GPU design rests on.
+This section describes the probe and holds no numbers. Its first run on an NVIDIA Linux host is
+recorded at the end of this file ("Native NVIDIA confirmation probe: first run").
 
 ### What it answers
 
@@ -440,3 +440,691 @@ a copy of `true` placed in the script's work directory on `systrap`, `ptrace` an
 without `--nvproxy` (this fails with `permission denied` if the work directory is not
 world-readable, which is how the q1 runs would fail). None of that exercises
 `/dev/nvidia*`, so the RM, UVM, `runsc --nvproxy` and checkpoint rows remain unverified.
+
+---
+
+## Native NVIDIA confirmation probe: first run (2026-11-29, driver 580.95.05)
+
+- **Command:** `crates/rvisor-warden-gpu/tools/native_gpu_probe.sh 2>&1 | tee native_gpu_probe.txt`, from a clean clone of `main` at `cd82f28`, with `PATH=/usr/local/cuda/bin:$PATH CUDA_HOME=/usr/local/cuda`. One run (the rounds and repeats are the script's own), exit status 0, every step `exit=0`; 55 s between the start and finish times reported on issue #134. Run by the orchestrator; the output was posted on issue #134.
+- **Machine:** a rented KVM virtual machine with the GPU passed through: 15 vCPUs (AMD Ryzen 7 9700X underneath), 47 GiB RAM, one NVIDIA GeForce RTX 5090 (32 GiB), Ubuntu 22.04.5, Linux 6.8.0-59-generic, NVIDIA open kernel module 580.95.05, `/dev/kvm` present, root. Toolchain: rustc 1.100.0, release profile; CUDA toolkit 13.0 (`nvcc` 13.0.88); `cuda-checkpoint` 580.95.05; `runsc release-20261123.2`.
+- **ABI profile:** 580.95.05 has no profile of its own; the probe used the R580 profile (`580.196.11`) as a same-branch fallback, labelled unqualified. Every RM and UVM call the probe makes returned `NV_OK` with it.
+- **A virtual machine, not bare metal:** the microsecond numbers below are from a KVM guest. The same-run deltas are the result; the absolute values would move on bare metal.
+
+### What it measured
+
+| question | result |
+|---|---|
+| `q1` unified memory + kernel launch, wall time, 3 runs each | native 1377–1462 ms; `runsc --nvproxy` systrap 1414–1421 ms, ptrace 1419–1426 ms, kvm 1732–1759 ms; every run `exit=0`; the three native runs print `mismatches=0`, and the program exits 1 on a mismatch, which is what the `runsc` runs' `exit=0` rests on |
+| `q2` broker hop on a real RM control (`NV0000_CTRL_CMD_SYSTEM_GET_FEATURES`, 4 B), p50, 3 rounds x 2,000 calls | direct 1.09 us (1.09–1.10); broker SHM ring 1.32 us (1.32–1.33), +0.23 us; broker UDS 10.86 us (10.63–11.13), +9.77 us |
+| `q2` same, `GET_BUILD_VERSION_V2` (1032 B) | direct 0.44 us; ring 0.68 us, +0.24 us; UDS 9.66 us (5.17–9.67) |
+| `q3` `RM_MAP_MEMORY` then `mmap` in a second process that got the descriptor over `SCM_RIGHTS` | works for system memory (`NV01_MEMORY_SYSTEM`, mapping fd `/dev/nvidiactl`) and video memory (`NV01_MEMORY_LOCAL_USER`, mapping fd `/dev/nvidia0`), with the map ioctl issued in-process and through the broker; bytes cross between the issuer and the mapper in the in-process case, and between two mappers in the broker case (the broker's own mapping is not readable from the probe); a third process can map the same descriptor again |
+| `q4` UVM, `UVM_INITIALIZE` flags `0` in the issuer | the second process's `mmap(addr == offset)` fails with `EOPNOTSUPP` (95); the issuer's `UVM_VALIDATE_VA_RANGE` on that range is `NV_ERR_INVALID_ADDRESS` |
+| `q4` UVM, flags `UVM_INIT_FLAGS_MULTI_PROCESS_SHARING_MODE` (`0x2`) | the second process's `mmap(addr == offset)` succeeds and is writable; the issuer validates the range (`NV_OK`); `UVM_MM_INITIALIZE` returns `NV_WARN_NOTHING_TO_DO` from both; the issuer cannot map the same range (`EADDRINUSE`, shown in the direct rows only); after the mapper exits the range is invalid again. The broker rows show the same except the issuer's own `mmap`, which they do not attempt |
+| `q5` checkpoint driver API, child holding 256 MiB / 2048 MiB | lock 0.13 / 0.12 ms, checkpoint 170 / 452 ms, restore 97 / 197 ms, unlock 0.8 / 1.0 ms; lock-to-unlock pause 268 / 651 ms; the child verifies its memory afterwards |
+| `q5` `cuda-checkpoint` CLI, child holding 1024 MiB | `--toggle` suspend 520 ms, resume 1199 ms; `--action checkpoint` 513 ms, `restore` 1190 ms |
+| `q5` child with managed (UVM) memory | `cuCheckpointProcessCheckpoint` returns `CUDA_ERROR_NOT_SUPPORTED` (801); unlock succeeds and the child is healthy |
+| `q5` Custom Storage | not measured: not compiled (toolkit 13.0; needs 13.4 headers) and `cuCheckpointOperationComplete` is absent from this driver's `libcuda.so.1` |
+| `ipc_bench` on this machine, 64 B, C=1 | `shm_futex_spin` 0.28 us p50; `uds_arena_direct` 4.02 us; `shm_futex_pure` 6.81 us |
+
+### What it decides
+
+- **A broker in its own process can carry the device ioctls.** The ring adds a fixed 0.23–0.24 us to a real RM control in the same run, with no overlap between the direct and ring spreads: 21% on the 1.09 us control and 55% on the 0.44 us one. The hybrid transport (ring for ioctls, UDS for control) stands; the UDS fallback costs 5–10 us per call and stays a fallback. What that hop is as a share of a real CUDA workload's ioctl time is not measured here.
+- **The stub maps, the broker issues.** A descriptor on which another process issued `RM_MAP_MEMORY` can be passed and mapped, so `MapSource::Device` with the broker exporting the descriptor is the mechanism for device memory, for system and video memory alike.
+- **UVM needs the multi-process sharing flag,** set by whoever issues `UVM_INITIALIZE` (the broker). Without it a second process cannot map the UVM descriptor at all. With it the mapping process's range is valid in the issuer's va_space. The proxy already forces the flag and hides it from the guest. Inferred, not exercised by the probe: that this is enough for `UVM_REGISTER_CHANNEL` and `UVM_MAP_EXTERNAL_ALLOCATION` issued by the broker.
+- **The default checkpoint works on R580 and its pause grows with device memory in use** (268 ms at 256 MiB, 651 ms at 2048 MiB on this card); unified memory is refused cleanly before any state is lost, as the snapshot gate assumes.
+- **`runsc --nvproxy` runs the unified-memory program correctly on all three of its platforms.** Its cost on systrap and ptrace is not resolved by this run: the six sandboxed runs (1414–1426 ms) sit inside native's spread (1377–1462 ms) only because of one slow first native run, and are 36–49 ms above the two warm native runs (1377, 1378 ms). On its KVM platform it is about 360 ms slower by medians (1737 ms against 1378 ms); the machine is itself a KVM guest, so that is nested virtualisation. The workload is dominated by CUDA start-up: an existence proof, not a throughput comparison.
+
+### Not answered by this run
+
+- Custom Storage (the run shows the symbol absent on 580.95.05 and the toolkit headers too old; that R615 with a 13.4 toolkit has it is from NVIDIA's documentation, not from this output): whether the target's threads can be frozen during the copy, and peak host memory.
+- Bare-metal absolute latencies; a second GPU (UUID-remap restore); MIG.
+- Anything about rvisor's own proxy path: the probe does not exercise `NvidiaProxy`.
+
+### Raw output
+
+Cargo's `Updating`, `Downloading`, `Downloaded` and per-crate `Compiling` lines and its two unused-workspace-dependency warnings are removed; the two lines the setup script printed before the probe's own output are removed; the `GPU ...` heading line of `nvidia-smi -q` is redacted. The `gpu_id=0x7` lines are left as printed: the driver builds that id from the virtual machine's PCI bus and device numbers, so it is the guest's virtual slot, which is also on issue #134. Nothing else is changed. The complete output is on issue #134.
+
+The command no longer reproduces on that machine as it stood: after this run the image's own upgrade replaced the system NVIDIA userspace (`580.178.04`) under the loaded `580.95.05` module and removed that module's GSP firmware. See `docs/roadmap/gpu.md`, "Traps".
+
+```
+mode: probe
+
+######## q6 environment ########
+kernel: Linux 6.8.0-59-generic x86_64
+PRETTY_NAME="Ubuntu 22.04.5 LTS"
+CPU(s):                               15
+Model name:                           AMD Ryzen 7 9700X 8-Core Processor
+Thread(s) per core:                   1
+Core(s) per socket:                   1
+Socket(s):                            15
+NUMA node(s):                         1
+MemTotal:       49524080 kB
+/proc/driver/nvidia/version:
+NVRM version: NVIDIA UNIX Open Kernel Module for x86_64  580.95.05  Release Build  (dvs-builder@U22-I3-B17-02-5)  Tue Sep 23 09:55:41 UTC 2025
+GCC version:  gcc version 12.3.0 (Ubuntu 12.3.0-1ubuntu1~22.04) 
+crw-rw-rw- 1 root root 195, 254 Nov 29 19:08 /dev/nvidia-modeset
+crw-rw-rw- 1 root root 236,   0 Nov 29 19:08 /dev/nvidia-uvm
+crw-rw-rw- 1 root root 236,   1 Nov 29 19:08 /dev/nvidia-uvm-tools
+crw-rw-rw- 1 root root 195,   0 Nov 29 19:08 /dev/nvidia0
+crw-rw-rw- 1 root root 195, 255 Nov 29 19:08 /dev/nvidiactl
+
+/dev/nvidia-caps:
+total 0
+cr-------- 1 root root 239, 1 Nov 29 19:09 nvidia-cap1
+cr--r--r-- 1 root root 239, 2 Nov 29 19:09 nvidia-cap2
+
+/dev/nvidia-caps:
+total 0
+cr-------- 1 root root 239, 1 Nov 29 19:09 nvidia-cap1
+cr--r--r-- 1 root root 239, 2 Nov 29 19:09 nvidia-cap2
+nvidia_uvm           2158592  0
+nvidia_drm            139264  0
+nvidia_modeset       1814528  1 nvidia_drm
+nvidia              14376960  2 nvidia_uvm,nvidia_modeset
+name, driver_version, memory.total [MiB], mig.mode.current, persistence_mode, compute_mode, pci.device_id
+NVIDIA GeForce RTX 5090, 580.95.05, 32607 MiB, [N/A], Disabled, Default, 0x2B8510DE
+
+==============NVSMI LOG==============
+
+Timestamp                                 : Sun Nov 29 19:21:32 2026
+Driver Version                            : 580.95.05
+CUDA Version                              : 13.0
+
+Attached GPUs                             : 1
+GPU <redacted>
+    Product Name                          : NVIDIA GeForce RTX 5090
+    Product Brand                         : GeForce
+    Product Architecture                  : Blackwell
+    Display Mode                          : Requested functionality has been deprecated
+    Display Attached                      : No
+    Display Active                        : Disabled
+    Persistence Mode                      : Disabled
+    Addressing Mode                       : HMM
+    MIG Mode
+        Current                           : N/A
+        Pending                           : N/A
+    Accounting Mode                       : Disabled
+    Accounting Mode Buffer Size           : 4000
+    Driver Model
+        Current                           : N/A
+        Pending                           : N/A
+    Serial Number                         : <redacted>
+    GPU UUID                              : <redacted>
+    GPU PDI                               : <redacted>
+    Minor Number                          : 0
+    VBIOS Version                         : 98.02.2E.40.E1
+    MultiGPU Board                        : No
+    Board ID                              : <redacted>
+    Board Part Number                     : <redacted>
+    GPU Part Number                       : <redacted>
+    FRU Part Number                       : N/A
+    Platform Info
+        Chassis Serial Number             : <redacted>
+        Slot Number                       : 0
+        Tray Index                        : 0
+        Host ID                           : 1
+        Peer Type                         : Direct Connected
+        Module Id                         : <redacted>
+        GPU Fabric GUID                   : <redacted>
+    Inforom Version
+        Image Version                     : G005.0000.98.01
+        OEM Object                        : 2.1
+        ECC Object                        : N/A
+        Power Management Object           : N/A
+    Inforom BBX Object Flush
+        Latest Timestamp                  : N/A
+        Latest Duration                   : N/A
+    GPU Operation Mode
+        Current                           : N/A
+        Pending                           : N/A
+    GPU C2C Mode                          : Disabled
+    GPU Virtualization Mode
+        Virtualization Mode               : Pass-Through
+        Host VGPU Mode                    : N/A
+        vGPU Heterogeneous Mode           : N/A
+    GPU Recovery Action                   : None
+CUDA_HOME: /usr/local/cuda
+Cuda compilation tools, release 13.0, V13.0.88
+Build cuda_13.0.r13.0/compiler.36424714_0
+cuda-checkpoint: /usr/local/bin/cuda-checkpoint
+CUDA checkpoint and restore utility.
+Version 580.95.05. Copyright (C) 2025 NVIDIA Corporation. All rights reserved.
+
+Operations:
+--get-state --pid <pid>
+runsc version release-20261123.2
+spec: 1.2.1
+runsc nvproxy supported drivers: 535.129.03 535.183.06 535.247.01 535.261.03 535.274.02 535.288.01 535.309.01 550.90.12 570.124.06 570.133.20 570.172.08 570.195.03 580.65.06 580.95.05 580.105.08 580.126.09 580.126.20 580.159.03 580.159.04 580.167.08 580.173.02 580.173.10 580.178.04 580.196.07 590.48.01 595.112.07 610.57.04 615.15.00 615.62.00 615.71.09 615.71.10 615.78.08 620.06.00 620.30.00 620.32.00 620.47.00 620.51.00 620.51.03 620.70.06 
+/dev/kvm: present
+rustc 1.100.0 (0ef1bc386 2026-11-09)
+
+######## build ########
+--- cargo build native_gpu_probe + ipc_bench
+$ cargo build --release --manifest-path ./Cargo.toml -p rvisor-warden-gpuio --example native_gpu_probe --example ipc_bench
+    Finished `release` profile [optimized] target(s) in 9.06s
+--- cargo build native_gpu_probe + ipc_bench: exit=0 wall_ms=9105
+--- nvcc cuda_uvm.cu
+$ /usr/local/cuda/bin/nvcc -O2 -o $WORK/cuda_uvm ./crates/rvisor-warden-gpu/tools/native_gpu_probe/cuda_uvm.cu
+--- nvcc cuda_uvm.cu: exit=0 wall_ms=401
+--- cc ckpt.c
+$ cc -O2 -I/usr/local/cuda/include -L/usr/local/cuda/lib64/stubs -o $WORK/ckpt ./crates/rvisor-warden-gpu/tools/native_gpu_probe/ckpt.c -lcuda -ldl -lpthread
+--- cc ckpt.c: exit=0 wall_ms=82
+
+######## q2-q4 + probe environment: native_gpu_probe ########
+--- native_gpu_probe --only env
+$ ./target/release/examples/native_gpu_probe --only env
+== native_gpu_probe (rvisor-warden-gpuio example) ==
+
+== env (probe view) ==
+  kernel: 6.8.0-59-generic
+  /proc/driver/nvidia/version: NVRM version: NVIDIA UNIX Open Kernel Module for x86_64  580.95.05  Release Build  (dvs-builder@U22-I3-B17-02-5)  Tue Sep 23 09:55:41 UTC 2025
+  /dev/nvidia-caps 0:0
+  /dev/nvidia-modeset 195:254
+  /dev/nvidia-uvm 236:0
+  /dev/nvidia-uvm-tools 236:1
+  /dev/nvidia0 195:0
+  /dev/nvidiactl 195:255
+  abi: driver 580.95.05 -> profile R580 (same-branch fallback to 580.196.11 (unqualified))
+  RM build version: 580.95.05
+  card minor=0 gpu_id=0x7 vendor=0x10de device=0x2b85 fb_size=32768 MiB
+
+native_gpu_probe: done, 0 probe(s) reported errors
+--- native_gpu_probe --only env: exit=0 wall_ms=1
+--- native_gpu_probe --only q2
+$ ./target/release/examples/native_gpu_probe --only q2
+== native_gpu_probe (rvisor-warden-gpuio example) ==
+
+== env (probe view) ==
+  kernel: 6.8.0-59-generic
+  /proc/driver/nvidia/version: NVRM version: NVIDIA UNIX Open Kernel Module for x86_64  580.95.05  Release Build  (dvs-builder@U22-I3-B17-02-5)  Tue Sep 23 09:55:41 UTC 2025
+  /dev/nvidia-caps 0:0
+  /dev/nvidia-modeset 195:254
+  /dev/nvidia-uvm 236:0
+  /dev/nvidia-uvm-tools 236:1
+  /dev/nvidia0 195:0
+  /dev/nvidiactl 195:255
+  abi: driver 580.95.05 -> profile R580 (same-branch fallback to 580.196.11 (unqualified))
+
+== q2 broker hop: direct vs rvisor-warden-gpuio broker ==
+  -- q2 rm hop
+  hop FIONREAD(pipe) round=1/3 n=2000 direct           p50=0.07us p95=0.08us p99=0.09us mean=0.07us
+  hop FIONREAD(pipe) round=1/3 n=2000 broker_shm_ring  p50=0.30us p95=0.36us p99=0.39us mean=0.30us
+  hop FIONREAD(pipe) round=1/3 n=2000 broker_uds       p50=9.09us p95=10.42us p99=13.79us mean=8.27us
+  hop FIONREAD(pipe) round=2/3 n=2000 direct           p50=0.07us p95=0.07us p99=0.07us mean=0.07us
+  hop FIONREAD(pipe) round=2/3 n=2000 broker_shm_ring  p50=0.32us p95=0.39us p99=0.42us mean=0.32us
+  hop FIONREAD(pipe) round=2/3 n=2000 broker_uds       p50=5.26us p95=9.87us p99=11.19us mean=6.68us
+  hop FIONREAD(pipe) round=3/3 n=2000 direct           p50=0.07us p95=0.07us p99=0.07us mean=0.07us
+  hop FIONREAD(pipe) round=3/3 n=2000 broker_shm_ring  p50=0.30us p95=0.37us p99=0.40us mean=0.30us
+  hop FIONREAD(pipe) round=3/3 n=2000 broker_uds       p50=5.17us p95=6.40us p99=9.80us mean=5.33us
+  hop FIONREAD(pipe) summary direct           median_p50=0.07us p50_spread=0.07..0.07us median_p95=0.07us median_p99=0.07us delta_vs_direct=+0.00us
+  hop FIONREAD(pipe) summary broker_shm_ring  median_p50=0.30us p50_spread=0.30..0.32us median_p95=0.37us median_p99=0.40us delta_vs_direct=+0.23us
+  hop FIONREAD(pipe) summary broker_uds       median_p50=5.26us p50_spread=5.17..9.09us median_p95=9.87us median_p99=11.19us delta_vs_direct=+5.19us
+    root clients: direct=0xc1d00093 broker=0xc1d00094
+  hop RM_CONTROL(NV0000_CTRL_CMD_SYSTEM_GET_FEATURES,4B) round=1/3 n=2000 direct           p50=1.09us p95=1.11us p99=1.12us mean=1.11us
+  hop RM_CONTROL(NV0000_CTRL_CMD_SYSTEM_GET_FEATURES,4B) round=1/3 n=2000 broker_shm_ring  p50=1.32us p95=1.53us p99=1.59us mean=1.36us
+  hop RM_CONTROL(NV0000_CTRL_CMD_SYSTEM_GET_FEATURES,4B) round=1/3 n=2000 broker_uds       p50=10.63us p95=11.10us p99=12.28us mean=10.74us
+  hop RM_CONTROL(NV0000_CTRL_CMD_SYSTEM_GET_FEATURES,4B) round=2/3 n=2000 direct           p50=1.10us p95=1.11us p99=1.13us mean=1.10us
+  hop RM_CONTROL(NV0000_CTRL_CMD_SYSTEM_GET_FEATURES,4B) round=2/3 n=2000 broker_shm_ring  p50=1.33us p95=1.55us p99=1.65us mean=1.38us
+  hop RM_CONTROL(NV0000_CTRL_CMD_SYSTEM_GET_FEATURES,4B) round=2/3 n=2000 broker_uds       p50=10.86us p95=11.08us p99=12.16us mean=10.76us
+  hop RM_CONTROL(NV0000_CTRL_CMD_SYSTEM_GET_FEATURES,4B) round=3/3 n=2000 direct           p50=1.09us p95=1.10us p99=1.11us mean=1.09us
+  hop RM_CONTROL(NV0000_CTRL_CMD_SYSTEM_GET_FEATURES,4B) round=3/3 n=2000 broker_shm_ring  p50=1.32us p95=1.54us p99=1.59us mean=1.35us
+  hop RM_CONTROL(NV0000_CTRL_CMD_SYSTEM_GET_FEATURES,4B) round=3/3 n=2000 broker_uds       p50=11.13us p95=12.23us p99=14.00us mean=11.35us
+  hop RM_CONTROL(NV0000_CTRL_CMD_SYSTEM_GET_FEATURES,4B) summary direct           median_p50=1.09us p50_spread=1.09..1.10us median_p95=1.11us median_p99=1.12us delta_vs_direct=+0.00us
+  hop RM_CONTROL(NV0000_CTRL_CMD_SYSTEM_GET_FEATURES,4B) summary broker_shm_ring  median_p50=1.32us p50_spread=1.32..1.33us median_p95=1.54us median_p99=1.59us delta_vs_direct=+0.23us
+  hop RM_CONTROL(NV0000_CTRL_CMD_SYSTEM_GET_FEATURES,4B) summary broker_uds       median_p50=10.86us p50_spread=10.63..11.13us median_p95=11.10us median_p99=12.28us delta_vs_direct=+9.77us
+  hop RM_CONTROL(NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION_V2,1032B) round=1/3 n=2000 direct           p50=0.44us p95=0.44us p99=0.45us mean=0.44us
+  hop RM_CONTROL(NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION_V2,1032B) round=1/3 n=2000 broker_shm_ring  p50=0.67us p95=0.78us p99=0.82us mean=0.67us
+  hop RM_CONTROL(NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION_V2,1032B) round=1/3 n=2000 broker_uds       p50=5.17us p95=9.98us p99=11.13us mean=5.95us
+  hop RM_CONTROL(NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION_V2,1032B) round=2/3 n=2000 direct           p50=0.43us p95=0.44us p99=0.45us mean=0.44us
+  hop RM_CONTROL(NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION_V2,1032B) round=2/3 n=2000 broker_shm_ring  p50=0.68us p95=0.79us p99=0.82us mean=0.69us
+  hop RM_CONTROL(NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION_V2,1032B) round=2/3 n=2000 broker_uds       p50=9.66us p95=10.24us p99=12.07us mean=9.28us
+  hop RM_CONTROL(NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION_V2,1032B) round=3/3 n=2000 direct           p50=0.44us p95=0.44us p99=0.45us mean=0.44us
+  hop RM_CONTROL(NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION_V2,1032B) round=3/3 n=2000 broker_shm_ring  p50=0.68us p95=0.78us p99=0.81us mean=0.69us
+  hop RM_CONTROL(NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION_V2,1032B) round=3/3 n=2000 broker_uds       p50=9.67us p95=10.25us p99=11.80us mean=9.35us
+  hop RM_CONTROL(NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION_V2,1032B) summary direct           median_p50=0.44us p50_spread=0.43..0.44us median_p95=0.44us median_p99=0.45us delta_vs_direct=+0.00us
+  hop RM_CONTROL(NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION_V2,1032B) summary broker_shm_ring  median_p50=0.68us p50_spread=0.67..0.68us median_p95=0.78us median_p99=0.82us delta_vs_direct=+0.24us
+  hop RM_CONTROL(NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION_V2,1032B) summary broker_uds       median_p50=9.66us p50_spread=5.17..9.67us median_p95=10.24us median_p99=11.80us delta_vs_direct=+9.22us
+  RESULT q2 rm hop: ok
+
+native_gpu_probe: done, 0 probe(s) reported errors
+--- native_gpu_probe --only q2: exit=0 wall_ms=204
+--- native_gpu_probe --only q3-sysmem
+$ ./target/release/examples/native_gpu_probe --only q3-sysmem
+== native_gpu_probe (rvisor-warden-gpuio example) ==
+
+== env (probe view) ==
+  kernel: 6.8.0-59-generic
+  /proc/driver/nvidia/version: NVRM version: NVIDIA UNIX Open Kernel Module for x86_64  580.95.05  Release Build  (dvs-builder@U22-I3-B17-02-5)  Tue Sep 23 09:55:41 UTC 2025
+  /dev/nvidia-caps 0:0
+  /dev/nvidia-modeset 195:254
+  /dev/nvidia-uvm 236:0
+  /dev/nvidia-uvm-tools 236:1
+  /dev/nvidia0 195:0
+  /dev/nvidiactl 195:255
+  abi: driver 580.95.05 -> profile R580 (same-branch fallback to 580.196.11 (unqualified))
+
+== q3-sysmem: device-descriptor mmap across processes ==
+  -- q3-sysmem sysmem NV01_MEMORY_SYSTEM via /dev/nvidiactl direct
+    session: minor=0 gpu_id=0x7 device_instance=0 vendor=0x10de device=0x2b85
+    RM_MAP_MEMORY: ok len=2097152 pLinearAddress=0x2b385f000 mapfd=5
+    direct issuer mmap: ok
+    second process (got fd via SCM_RIGHTS): mmap=ok addr=0x7d738ea00000 read@0=727669736f722d70726f62652d412121 sees_issuer_write=yes own_write_readback=yes
+    issuer sees second-process write: yes (read@16=727669736f722d70726f62652d422121)
+    second process exit: exit status: 0
+  RESULT q3-sysmem sysmem NV01_MEMORY_SYSTEM via /dev/nvidiactl direct: ok
+  -- q3-sysmem sysmem NV01_MEMORY_SYSTEM via /dev/nvidiactl broker
+    session: minor=0 gpu_id=0x7 device_instance=0 vendor=0x10de device=0x2b85
+    RM_MAP_MEMORY: ok len=2097152 pLinearAddress=0x279082000 mapfd=13
+    second process (got fd via SCM_RIGHTS): mmap=ok addr=0x72d8db200000 read@0=00000000000000000000000000000000 own_write_readback=yes
+    broker map_transient ok: broker_va=0x7b6e3f1fc000 len=2097152
+    broker issuer mmap: ok
+    third process (same fd, second still mapped): mmap=ok addr=0x771502400000 read@0=00000000000000000000000000000000 sees_first_mapper_write=yes own_write_readback=yes
+    third process exit: exit status: 0
+    second process exit: exit status: 0
+  RESULT q3-sysmem sysmem NV01_MEMORY_SYSTEM via /dev/nvidiactl broker: ok
+
+native_gpu_probe: done, 0 probe(s) reported errors
+--- native_gpu_probe --only q3-sysmem: exit=0 wall_ms=2456
+--- native_gpu_probe --only q3-vidmem
+$ ./target/release/examples/native_gpu_probe --only q3-vidmem
+== native_gpu_probe (rvisor-warden-gpuio example) ==
+
+== env (probe view) ==
+  kernel: 6.8.0-59-generic
+  /proc/driver/nvidia/version: NVRM version: NVIDIA UNIX Open Kernel Module for x86_64  580.95.05  Release Build  (dvs-builder@U22-I3-B17-02-5)  Tue Sep 23 09:55:41 UTC 2025
+  /dev/nvidia-caps 0:0
+  /dev/nvidia-modeset 195:254
+  /dev/nvidia-uvm 236:0
+  /dev/nvidia-uvm-tools 236:1
+  /dev/nvidia0 195:0
+  /dev/nvidiactl 195:255
+  abi: driver 580.95.05 -> profile R580 (same-branch fallback to 580.196.11 (unqualified))
+
+== q3-vidmem: device-descriptor mmap across processes ==
+  -- q3-vidmem vidmem NV01_MEMORY_LOCAL_USER via /dev/nvidia# direct
+    session: minor=0 gpu_id=0x7 device_instance=0 vendor=0x10de device=0x2b85
+    RM_MAP_MEMORY: ok len=2097152 pLinearAddress=0x380000200000 mapfd=5
+    direct issuer mmap: ok
+    second process (got fd via SCM_RIGHTS): mmap=ok addr=0x753406c00000 read@0=727669736f722d70726f62652d412121 sees_issuer_write=yes own_write_readback=yes
+    issuer sees second-process write: yes (read@16=727669736f722d70726f62652d422121)
+    second process exit: exit status: 0
+  RESULT q3-vidmem vidmem NV01_MEMORY_LOCAL_USER via /dev/nvidia# direct: ok
+  -- q3-vidmem vidmem NV01_MEMORY_LOCAL_USER via /dev/nvidia# broker
+    session: minor=0 gpu_id=0x7 device_instance=0 vendor=0x10de device=0x2b85
+    RM_MAP_MEMORY: ok len=2097152 pLinearAddress=0x380000200000 mapfd=13
+    second process (got fd via SCM_RIGHTS): mmap=ok addr=0x77ec83800000 read@0=00000000000000000000000000000000 own_write_readback=yes
+    broker map_transient ok: broker_va=0x7d8c1e7fc000 len=2097152
+    broker issuer mmap: ok
+    third process (same fd, second still mapped): mmap=ok addr=0x70f268c00000 read@0=00000000000000000000000000000000 sees_first_mapper_write=yes own_write_readback=yes
+    third process exit: exit status: 0
+    second process exit: exit status: 0
+  RESULT q3-vidmem vidmem NV01_MEMORY_LOCAL_USER via /dev/nvidia# broker: ok
+
+native_gpu_probe: done, 0 probe(s) reported errors
+--- native_gpu_probe --only q3-vidmem: exit=0 wall_ms=2435
+--- native_gpu_probe --only q4-flags0
+$ ./target/release/examples/native_gpu_probe --only q4-flags0
+== native_gpu_probe (rvisor-warden-gpuio example) ==
+
+== env (probe view) ==
+  kernel: 6.8.0-59-generic
+  /proc/driver/nvidia/version: NVRM version: NVIDIA UNIX Open Kernel Module for x86_64  580.95.05  Release Build  (dvs-builder@U22-I3-B17-02-5)  Tue Sep 23 09:55:41 UTC 2025
+  /dev/nvidia-caps 0:0
+  /dev/nvidia-modeset 195:254
+  /dev/nvidia-uvm 236:0
+  /dev/nvidia-uvm-tools 236:1
+  /dev/nvidia0 195:0
+  /dev/nvidiactl 195:255
+  abi: driver 580.95.05 -> profile R580 (same-branch fallback to 580.196.11 (unqualified))
+
+== q4-flags0: UVM, issuer initializes, second process maps ==
+  -- q4-flags0 direct flags=0x0
+    issuer UVM_INITIALIZE flags=0x0: 0x0(NV_OK)
+    issuer UVM_MM_INITIALIZE(uvmFd=issuer fd): 0x0(NV_OK)
+    second process mmap(addr=offset=0x3b0000000000): mmap=err errno=95 (Operation not supported (os error 95))
+    issuer UVM_VALIDATE_VA_RANGE(second-process range): 0x1e(NV_ERR_INVALID_ADDRESS)
+    issuer mmap of the same range: ok
+    second process exit: exit status: 0
+    issuer UVM_VALIDATE_VA_RANGE after second process exit: 0x1e(NV_ERR_INVALID_ADDRESS)
+  RESULT q4-flags0 direct flags=0x0: ok
+  -- q4-flags0 broker flags=0x0
+    issuer UVM_INITIALIZE flags=0x0: 0x0(NV_OK)
+    issuer UVM_MM_INITIALIZE(uvmFd=issuer fd): 0x0(NV_OK)
+    second process mmap(addr=offset=0x3b0000000000): mmap=err errno=95 (Operation not supported (os error 95))
+    issuer UVM_VALIDATE_VA_RANGE(second-process range): 0x1e(NV_ERR_INVALID_ADDRESS)
+    second process exit: exit status: 0
+    issuer UVM_VALIDATE_VA_RANGE after second process exit: 0x1e(NV_ERR_INVALID_ADDRESS)
+  RESULT q4-flags0 broker flags=0x0: ok
+
+native_gpu_probe: done, 0 probe(s) reported errors
+--- native_gpu_probe --only q4-flags0: exit=0 wall_ms=23
+--- native_gpu_probe --only q4-mps
+$ ./target/release/examples/native_gpu_probe --only q4-mps
+== native_gpu_probe (rvisor-warden-gpuio example) ==
+
+== env (probe view) ==
+  kernel: 6.8.0-59-generic
+  /proc/driver/nvidia/version: NVRM version: NVIDIA UNIX Open Kernel Module for x86_64  580.95.05  Release Build  (dvs-builder@U22-I3-B17-02-5)  Tue Sep 23 09:55:41 UTC 2025
+  /dev/nvidia-caps 0:0
+  /dev/nvidia-modeset 195:254
+  /dev/nvidia-uvm 236:0
+  /dev/nvidia-uvm-tools 236:1
+  /dev/nvidia0 195:0
+  /dev/nvidiactl 195:255
+  abi: driver 580.95.05 -> profile R580 (same-branch fallback to 580.196.11 (unqualified))
+
+== q4-mps: UVM, issuer initializes, second process maps ==
+  -- q4-mps direct flags=0x2
+    issuer UVM_INITIALIZE flags=0x2: 0x0(NV_OK)
+    issuer UVM_MM_INITIALIZE(uvmFd=issuer fd): 0x10006(NV_WARN_NOTHING_TO_DO)
+    second process mmap(addr=offset=0x3b0000000000): mmap=ok addr=0x3b0000000000 read@0=00000000000000000000000000000000 own_write_readback=yes uvm_validate_from_mapper=0x0(NV_OK) uvm_mm_initialize_from_mapper=0x10006(NV_WARN_NOTHING_TO_DO)
+    issuer UVM_VALIDATE_VA_RANGE(second-process range): 0x0(NV_OK)
+    issuer mmap of the same range: err errno=98 (Address already in use (os error 98))
+    second process exit: exit status: 0
+    issuer UVM_VALIDATE_VA_RANGE after second process exit: 0x1e(NV_ERR_INVALID_ADDRESS)
+  RESULT q4-mps direct flags=0x2: ok
+  -- q4-mps broker flags=0x2
+    issuer UVM_INITIALIZE flags=0x2: 0x0(NV_OK)
+    issuer UVM_MM_INITIALIZE(uvmFd=issuer fd): 0x10006(NV_WARN_NOTHING_TO_DO)
+    second process mmap(addr=offset=0x3b0000000000): mmap=ok addr=0x3b0000000000 read@0=00000000000000000000000000000000 own_write_readback=yes uvm_validate_from_mapper=0x0(NV_OK) uvm_mm_initialize_from_mapper=0x10006(NV_WARN_NOTHING_TO_DO)
+    issuer UVM_VALIDATE_VA_RANGE(second-process range): 0x0(NV_OK)
+    second process exit: exit status: 0
+    issuer UVM_VALIDATE_VA_RANGE after second process exit: 0x1e(NV_ERR_INVALID_ADDRESS)
+  RESULT q4-mps broker flags=0x2: ok
+
+native_gpu_probe: done, 0 probe(s) reported errors
+--- native_gpu_probe --only q4-mps: exit=0 wall_ms=23
+
+######## q1 unified memory + kernel: native vs runsc --nvproxy ########
+--- q1 native run 1
+$ $WORK/cuda_uvm
+cuda_uvm: OK n=4194304 mismatches=0 device="NVIDIA GeForce RTX 5090" sm_120
+--- q1 native run 1: exit=0 wall_ms=1462
+--- q1 native run 2
+$ $WORK/cuda_uvm
+cuda_uvm: OK n=4194304 mismatches=0 device="NVIDIA GeForce RTX 5090" sm_120
+--- q1 native run 2: exit=0 wall_ms=1377
+--- q1 native run 3
+$ $WORK/cuda_uvm
+cuda_uvm: OK n=4194304 mismatches=0 device="NVIDIA GeForce RTX 5090" sm_120
+--- q1 native run 3: exit=0 wall_ms=1378
+--- q1 runsc --nvproxy --platform=systrap run 1
+$ /usr/bin/runsc --root $WORK/runsc-root-systrap --platform=systrap --network=none --ignore-cgroups --nvproxy run --bundle $WORK/bundle rvisor-probe-systrap-12794-1
+--- q1 runsc --nvproxy --platform=systrap run 1: exit=0 wall_ms=1414
+--- q1 runsc --nvproxy --platform=systrap run 2
+$ /usr/bin/runsc --root $WORK/runsc-root-systrap --platform=systrap --network=none --ignore-cgroups --nvproxy run --bundle $WORK/bundle rvisor-probe-systrap-12794-2
+--- q1 runsc --nvproxy --platform=systrap run 2: exit=0 wall_ms=1421
+--- q1 runsc --nvproxy --platform=systrap run 3
+$ /usr/bin/runsc --root $WORK/runsc-root-systrap --platform=systrap --network=none --ignore-cgroups --nvproxy run --bundle $WORK/bundle rvisor-probe-systrap-12794-3
+--- q1 runsc --nvproxy --platform=systrap run 3: exit=0 wall_ms=1416
+--- q1 runsc --nvproxy --platform=ptrace run 1
+$ /usr/bin/runsc --root $WORK/runsc-root-ptrace --platform=ptrace --network=none --ignore-cgroups --nvproxy run --bundle $WORK/bundle rvisor-probe-ptrace-12794-1
+--- q1 runsc --nvproxy --platform=ptrace run 1: exit=0 wall_ms=1426
+--- q1 runsc --nvproxy --platform=ptrace run 2
+$ /usr/bin/runsc --root $WORK/runsc-root-ptrace --platform=ptrace --network=none --ignore-cgroups --nvproxy run --bundle $WORK/bundle rvisor-probe-ptrace-12794-2
+--- q1 runsc --nvproxy --platform=ptrace run 2: exit=0 wall_ms=1422
+--- q1 runsc --nvproxy --platform=ptrace run 3
+$ /usr/bin/runsc --root $WORK/runsc-root-ptrace --platform=ptrace --network=none --ignore-cgroups --nvproxy run --bundle $WORK/bundle rvisor-probe-ptrace-12794-3
+--- q1 runsc --nvproxy --platform=ptrace run 3: exit=0 wall_ms=1419
+--- q1 runsc --nvproxy --platform=kvm run 1
+$ /usr/bin/runsc --root $WORK/runsc-root-kvm --platform=kvm --network=none --ignore-cgroups --nvproxy run --bundle $WORK/bundle rvisor-probe-kvm-12794-1
+--- q1 runsc --nvproxy --platform=kvm run 1: exit=0 wall_ms=1759
+--- q1 runsc --nvproxy --platform=kvm run 2
+$ /usr/bin/runsc --root $WORK/runsc-root-kvm --platform=kvm --network=none --ignore-cgroups --nvproxy run --bundle $WORK/bundle rvisor-probe-kvm-12794-2
+--- q1 runsc --nvproxy --platform=kvm run 2: exit=0 wall_ms=1732
+--- q1 runsc --nvproxy --platform=kvm run 3
+$ /usr/bin/runsc --root $WORK/runsc-root-kvm --platform=kvm --network=none --ignore-cgroups --nvproxy run --bundle $WORK/bundle rvisor-probe-kvm-12794-3
+--- q1 runsc --nvproxy --platform=kvm run 3: exit=0 wall_ms=1737
+
+######## q5 checkpoint ########
+--- ckpt symbols
+$ $WORK/ckpt symbols
+  cuInit                             CUDA_SUCCESS (0) 1049.37 ms
+  cuDriverGetVersion: CUDA_SUCCESS -> 0
+  compiled against CUDA_VERSION 13000
+  dlsym cuCheckpointProcessGetState            present
+  dlsym cuCheckpointProcessLock                present
+  dlsym cuCheckpointProcessCheckpoint          present
+  dlsym cuCheckpointProcessRestore             present
+  dlsym cuCheckpointProcessUnlock              present
+  dlsym cuCheckpointProcessGetRestoreThreadId  present
+  dlsym cuCheckpointOperationComplete          absent
+--- ckpt symbols: exit=0 wall_ms=1265
+--- cuda-checkpoint CLI on a child holding 1024 MiB
+READY pid=14087 mib=1024
+--- cuda-checkpoint --get-state
+$ cuda-checkpoint --get-state --pid 14087
+running
+--- cuda-checkpoint --get-state: exit=0 wall_ms=10
+--- cuda-checkpoint --toggle (suspend)
+$ cuda-checkpoint --toggle --pid 14087
+--- cuda-checkpoint --toggle (suspend): exit=0 wall_ms=520
+--- cuda-checkpoint --get-state
+$ cuda-checkpoint --get-state --pid 14087
+checkpointed
+--- cuda-checkpoint --get-state: exit=0 wall_ms=1265
+--- cuda-checkpoint --toggle (resume)
+$ cuda-checkpoint --toggle --pid 14087
+--- cuda-checkpoint --toggle (resume): exit=0 wall_ms=1199
+--- cuda-checkpoint --get-state
+$ cuda-checkpoint --get-state --pid 14087
+running
+--- cuda-checkpoint --get-state: exit=0 wall_ms=10
+--- cuda-checkpoint --action lock
+$ cuda-checkpoint --action lock --pid 14087
+--- cuda-checkpoint --action lock: exit=0 wall_ms=10
+--- cuda-checkpoint --action checkpoint
+$ cuda-checkpoint --action checkpoint --pid 14087
+--- cuda-checkpoint --action checkpoint: exit=0 wall_ms=513
+--- cuda-checkpoint --action restore
+$ cuda-checkpoint --action restore --pid 14087
+--- cuda-checkpoint --action restore: exit=0 wall_ms=1190
+--- cuda-checkpoint --action unlock
+$ cuda-checkpoint --action unlock --pid 14087
+--- cuda-checkpoint --action unlock: exit=0 wall_ms=12
+hold child output:
+READY pid=14087 mib=1024
+VERIFY ok
+--- ckpt api 256 MiB
+$ $WORK/ckpt api 256
+  child pid=14276 holds 256 MiB device memory
+  parent cuInit                      CUDA_SUCCESS (0) 7.17 ms
+  state before: 0(RUNNING)
+  cuCheckpointProcessLock            CUDA_SUCCESS (0) 0.13 ms
+  state: 1(LOCKED)
+  cuCheckpointProcessGetRestoreThreadId CUDA_SUCCESS (0) 0.00 ms
+  restore thread tid=14277
+  cuCheckpointProcessCheckpoint      CUDA_SUCCESS (0) 169.98 ms
+  state: 2(CHECKPOINTED)
+  cuCheckpointProcessRestore         CUDA_SUCCESS (0) 96.86 ms
+  state: 1(LOCKED)
+  cuCheckpointProcessUnlock          CUDA_SUCCESS (0) 0.82 ms
+  state: 0(RUNNING)
+  lock->unlock pause: 268.12 ms
+  child verify after the sequence: ok
+--- ckpt api 256 MiB: exit=0 wall_ms=1779
+--- ckpt api 2048 MiB
+$ $WORK/ckpt api 2048
+  child pid=14300 holds 2048 MiB device memory
+  parent cuInit                      CUDA_SUCCESS (0) 7.93 ms
+  state before: 0(RUNNING)
+  cuCheckpointProcessLock            CUDA_SUCCESS (0) 0.12 ms
+  state: 1(LOCKED)
+  cuCheckpointProcessGetRestoreThreadId CUDA_SUCCESS (0) 0.01 ms
+  restore thread tid=14301
+  cuCheckpointProcessCheckpoint      CUDA_SUCCESS (0) 452.11 ms
+  state: 2(CHECKPOINTED)
+  cuCheckpointProcessRestore         CUDA_SUCCESS (0) 197.00 ms
+  state: 1(LOCKED)
+  cuCheckpointProcessUnlock          CUDA_SUCCESS (0) 1.04 ms
+  state: 0(RUNNING)
+  lock->unlock pause: 650.69 ms
+  child verify after the sequence: ok
+--- ckpt api 2048 MiB: exit=0 wall_ms=2595
+--- ckpt uvm (expect refusal)
+$ $WORK/ckpt uvm
+  child pid=14324 holds 64 MiB device memory + 64 MiB managed (UVM)
+  parent cuInit                      CUDA_SUCCESS (0) 7.37 ms
+  state before: 0(RUNNING)
+  cuCheckpointProcessLock            CUDA_SUCCESS (0) 0.17 ms
+  state: 1(LOCKED)
+  cuCheckpointProcessGetRestoreThreadId CUDA_SUCCESS (0) 0.00 ms
+  restore thread tid=14325
+  cuCheckpointProcessCheckpoint      CUDA_ERROR_NOT_SUPPORTED (801) 76.65 ms
+  state: 1(LOCKED)
+  cuCheckpointProcessUnlock          CUDA_SUCCESS (0) 0.07 ms
+  state: 0(RUNNING)
+  lock->unlock pause: 77.04 ms
+  child verify after the sequence: ok
+--- ckpt uvm (expect refusal): exit=0 wall_ms=1564
+--- ckpt custom 256 MiB
+$ $WORK/ckpt custom 256
+  Custom Storage test not compiled (CUDA_VERSION 13000, needs 13040+ headers); cuCheckpointOperationComplete in libcuda.so.1: absent
+--- ckpt custom 256 MiB: exit=0 wall_ms=2
+--- ckpt custom 256 MiB, target frozen during copies
+$ $WORK/ckpt custom 256 freeze
+  Custom Storage test not compiled (CUDA_VERSION 13000, needs 13040+ headers); cuCheckpointOperationComplete in libcuda.so.1: absent
+--- ckpt custom 256 MiB, target frozen during copies: exit=0 wall_ms=1
+
+######## broker transport baseline: ipc_bench ########
+--- ipc_bench
+$ ./target/release/examples/ipc_bench
+transport           payload  conc     p50_us     p95_us     p99_us        ops/s        MiB/s
+---------------------------------------------------------------------------------------------
+uds_arena_direct       64 B     1       4.02       5.97       6.87       241112         29.4
+uds_arena_pool         64 B     1      12.21      14.06      15.82        81263          9.9
+shm_futex_pure         64 B     1       6.81       7.08       7.77       157515         19.2
+shm_futex_spin         64 B     1       0.28       0.39       0.44      3004965        366.8
+uds_copy_baseline      64 B     1       5.02       6.17       7.83       191161         23.3
+
+uds_arena_direct       64 B     4       8.28      12.82      14.52       470896         57.5
+uds_arena_pool         64 B     4      15.47      23.19      27.32       250217         30.5
+shm_futex_pure         64 B     4       1.68       2.87       3.66      2189290        267.2
+shm_futex_spin         64 B     4       0.43       0.58       0.67      7981344        974.3
+uds_copy_baseline      64 B     4       9.22      16.27      18.50       409804         50.0
+
+uds_arena_direct       64 B     8      15.68      34.11      44.34       446042         54.4
+uds_arena_pool         64 B     8      21.40      44.07      56.87       328582         40.1
+shm_futex_pure         64 B     8       2.03       4.13       5.41      2255820        275.4
+shm_futex_spin         64 B     8       0.90       1.59       2.23    101818737      12429.0
+uds_copy_baseline      64 B     8      23.15      46.71      60.51       312124         38.1
+
+uds_arena_direct       64 B    16      45.02      91.53     121.49       325438         39.7
+uds_arena_pool         64 B    16      45.95      99.76     132.39       307410         37.5
+shm_futex_pure         64 B    16       2.20       3.79      65.45      2624588        320.4
+shm_futex_spin         64 B    16       0.52       0.88       1.10     15599133       1904.2
+uds_copy_baseline      64 B    16      56.95     112.50     146.62       257120         31.4
+
+uds_arena_direct      4 KiB     1       4.76       5.42       6.65       206223       1611.1
+uds_arena_pool        4 KiB     1      11.09      12.01      13.07        90637        708.1
+shm_futex_pure        4 KiB     1       6.79       7.62       8.37       151493       1183.5
+shm_futex_spin        4 KiB     1       0.33       0.44       0.49      5543197      43306.2
+uds_copy_baseline     4 KiB     1       6.72       7.54       8.38       149740       1169.8
+
+uds_arena_direct      4 KiB     4       8.23      13.60      15.20       471251       3681.7
+uds_arena_pool        4 KiB     4      14.74      22.25      25.97       259959       2030.9
+shm_futex_pure        4 KiB     4       1.66       3.40       5.88      1611152      12587.1
+shm_futex_spin        4 KiB     4       0.56       0.76       0.88      6333591      49481.2
+uds_copy_baseline     4 KiB     4       7.97      17.21      18.53       432979       3382.7
+
+uds_arena_direct      4 KiB     8      15.20      32.19      41.89       467872       3655.3
+uds_arena_pool        4 KiB     8      21.14      43.39      56.90       329946       2577.7
+shm_futex_pure        4 KiB     8       2.08       3.83       8.35      2027622      15840.8
+shm_futex_spin        4 KiB     8       0.92       1.57       2.14     85304671     666442.7
+uds_copy_baseline     4 KiB     8      20.72      45.58      57.23       332301       2596.1
+
+uds_arena_direct      4 KiB    16      43.70      91.04     121.36       333952       2609.0
+uds_arena_pool        4 KiB    16      46.48     101.29     135.02       306926       2397.9
+shm_futex_pure        4 KiB    16       2.21       3.88      78.41      2388603      18661.0
+shm_futex_spin        4 KiB    16       0.52       0.96       1.23      6722997      52523.4
+uds_copy_baseline     4 KiB    16      59.25     113.53     149.67       244883       1913.1
+
+uds_arena_direct     64 KiB     1       4.16       5.58       7.44       241332      30166.6
+uds_arena_pool       64 KiB     1      11.10      12.24      13.18        91572      11446.5
+shm_futex_pure       64 KiB     1       6.67       7.77       8.01       161386      20173.2
+shm_futex_spin       64 KiB     1       0.31       0.42       0.46      2847169     355896.1
+uds_copy_baseline    64 KiB     1       7.34      10.14      11.99       121346      15168.2
+
+uds_arena_direct     64 KiB     4       8.11      12.61      14.52       480989      60123.7
+uds_arena_pool       64 KiB     4      14.36      22.65      27.04       264587      33073.3
+shm_futex_pure       64 KiB     4       1.70       2.95       4.17      2105182     263147.8
+shm_futex_spin       64 KiB     4       0.40       0.57       0.68      5146657     643332.2
+uds_copy_baseline    64 KiB     4      17.98      21.78      26.62       222514      27814.3
+
+uds_arena_direct     64 KiB     8      15.46      34.98      45.86       444288      55536.0
+uds_arena_pool       64 KiB     8      21.49      44.42      58.47       318531      39816.3
+shm_futex_pure       64 KiB     8       2.11       5.80       7.16      1706684     213335.5
+shm_futex_spin       64 KiB     8       0.83       1.51       2.25      5575437     696929.7
+uds_copy_baseline    64 KiB     8      65.66      94.98     126.00       117490      14686.2
+
+uds_arena_direct     64 KiB    16      44.66      92.47     121.13       324523      40565.4
+uds_arena_pool       64 KiB    16      45.43      98.41     128.59       314471      39308.9
+shm_futex_pure       64 KiB    16       2.12       5.07      41.42      2532491     316561.4
+shm_futex_spin       64 KiB    16       0.77       1.23       1.76      5547404     693425.5
+uds_copy_baseline    64 KiB    16     127.23     310.69     443.23       116137      14517.1
+
+uds_arena_direct      1 MiB     1       5.60       6.05       7.57       173965     347930.1
+uds_arena_pool        1 MiB     1       8.07      10.88      12.13       119829     239657.8
+shm_futex_pure        1 MiB     1       4.32       6.18       7.57       220183     440365.2
+shm_futex_spin        1 MiB     1       0.27       0.37       0.44      3316076    6632151.8
+uds_copy_baseline     1 MiB     1      74.84      85.01      88.46        13086      26171.9
+
+uds_arena_direct      1 MiB     4       9.29      17.38      25.47       377347     754693.3
+uds_arena_pool        1 MiB     4      12.76      21.27      27.71       288893     577785.7
+shm_futex_pure        1 MiB     4       1.32       4.73       7.22      1164929    2329858.4
+shm_futex_spin        1 MiB     4       0.32       0.45       0.61      8916977   17833954.7
+uds_copy_baseline     1 MiB     4     318.71     377.42     398.60        12247      24494.6
+
+uds_arena_direct      1 MiB     8      23.91      41.69      51.38       317894     635788.9
+uds_arena_pool        1 MiB     8      23.53      45.93      60.87       300552     601103.4
+shm_futex_pure        1 MiB     8       1.54       2.94      12.95      2352070    4704139.1
+shm_futex_spin        1 MiB     8       0.46       1.10       1.97      6123113   12246225.7
+uds_copy_baseline     1 MiB     8     682.85     738.25     859.83        11662      23323.8
+
+uds_arena_direct      1 MiB    16      56.93     104.67     137.92       262733     525466.5
+uds_arena_pool        1 MiB    16      63.54     120.38     148.22       234888     469775.8
+shm_futex_pure        1 MiB    16       2.26       5.77      42.63      2183069    4366139.0
+shm_futex_spin        1 MiB    16       0.70       1.02       2.70      4098077    8196154.5
+uds_copy_baseline     1 MiB    16    1499.17    1736.98    2810.72        10537      21073.1
+
+--- ipc_bench: exit=0 wall_ms=3400
+
+######## summary ########
+cargo build native_gpu_probe + ipc_bench: exit=0
+nvcc cuda_uvm.cu: exit=0
+cc ckpt.c: exit=0
+native_gpu_probe --only env: exit=0
+native_gpu_probe --only q2: exit=0
+native_gpu_probe --only q3-sysmem: exit=0
+native_gpu_probe --only q3-vidmem: exit=0
+native_gpu_probe --only q4-flags0: exit=0
+native_gpu_probe --only q4-mps: exit=0
+q1 native run 1: exit=0
+q1 native run 2: exit=0
+q1 native run 3: exit=0
+q1 runsc --nvproxy --platform=systrap run 1: exit=0
+q1 runsc --nvproxy --platform=systrap run 2: exit=0
+q1 runsc --nvproxy --platform=systrap run 3: exit=0
+q1 runsc --nvproxy --platform=ptrace run 1: exit=0
+q1 runsc --nvproxy --platform=ptrace run 2: exit=0
+q1 runsc --nvproxy --platform=ptrace run 3: exit=0
+q1 runsc --nvproxy --platform=kvm run 1: exit=0
+q1 runsc --nvproxy --platform=kvm run 2: exit=0
+q1 runsc --nvproxy --platform=kvm run 3: exit=0
+ckpt symbols: exit=0
+cuda-checkpoint --get-state: exit=0
+cuda-checkpoint --toggle (suspend): exit=0
+cuda-checkpoint --get-state: exit=0
+cuda-checkpoint --toggle (resume): exit=0
+cuda-checkpoint --get-state: exit=0
+cuda-checkpoint --action lock: exit=0
+cuda-checkpoint --action checkpoint: exit=0
+cuda-checkpoint --action restore: exit=0
+cuda-checkpoint --action unlock: exit=0
+ckpt api 256 MiB: exit=0
+ckpt api 2048 MiB: exit=0
+ckpt uvm (expect refusal): exit=0
+ckpt custom 256 MiB: exit=0
+ckpt custom 256 MiB, target frozen during copies: exit=0
+ipc_bench: exit=0
+```
