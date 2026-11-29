@@ -10,6 +10,7 @@ use std::mem::{self, MaybeUninit};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::ptr;
 use std::sync::atomic::AtomicU32;
+use std::time::Duration;
 
 use crate::error::{BrokerError, Result};
 
@@ -249,6 +250,33 @@ pub fn futex_wait(word: &AtomicU32, expected: u32) {
     }
 }
 
+/// [`futex_wait`] bounded by `timeout`; returns `false` when the wait timed out or a signal
+/// handler without `SA_RESTART` interrupted it (the warden's vCPU kick is one).
+#[inline]
+pub fn futex_wait_timeout(word: &AtomicU32, expected: u32, timeout: Duration) -> bool {
+    let ts = libc::timespec {
+        tv_sec: timeout.as_secs() as _,
+        tv_nsec: timeout.subsec_nanos() as _,
+    };
+    // SAFETY: as in `futex_wait`; `ts` is a valid relative timeout that outlives the call.
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_futex,
+            word as *const AtomicU32 as *const u32,
+            libc::FUTEX_WAIT as libc::c_long,
+            expected as libc::c_long,
+            &ts as *const libc::timespec,
+            ptr::null::<u32>(),
+            0 as libc::c_long,
+        )
+    };
+    !(rc < 0
+        && matches!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ETIMEDOUT | libc::EINTR)
+        ))
+}
+
 /// Cross-process Linux `FUTEX_WAKE` (shared futex; no `FUTEX_PRIVATE_FLAG`).
 #[inline]
 pub fn futex_wake(word: &AtomicU32, count: i32) {
@@ -284,6 +312,31 @@ pub fn signal_eventfd(fd: RawFd) {
     // SAFETY: `val` is an 8-byte aligned stack variable; writing 8 bytes to an eventfd is valid.
     unsafe {
         let _ = libc::write(fd, (&val as *const u64).cast(), mem::size_of::<u64>());
+    }
+}
+
+/// Creates a close-on-exec pipe `(read, write)` whose write end alone is non-blocking.
+pub fn create_notify_pipe() -> Result<(OwnedFd, OwnedFd)> {
+    let mut fds = [0 as libc::c_int; 2];
+    // SAFETY: `fds` is a valid 2-element `c_int` array for `pipe2` to fill.
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } < 0 {
+        return Err(BrokerError::last_os_error("pipe2"));
+    }
+    // SAFETY: `pipe2` succeeded, so both entries are newly created descriptors.
+    let (read, write) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+    // SAFETY: `F_SETFL` on an open descriptor has no pointer arguments.
+    if unsafe { libc::fcntl(write.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) } < 0 {
+        return Err(BrokerError::last_os_error("fcntl(F_SETFL, O_NONBLOCK)"));
+    }
+    Ok((read, write))
+}
+
+/// Writes one byte to a non-blocking pipe, ignoring `EAGAIN` (unread bytes already wake the reader).
+pub fn signal_pipe(fd: RawFd) {
+    let byte = 1u8;
+    // SAFETY: `byte` is a valid 1-byte stack buffer.
+    unsafe {
+        let _ = libc::write(fd, (&byte as *const u8).cast(), 1);
     }
 }
 
@@ -633,4 +686,48 @@ pub fn write_all_raw(fd: RawFd, mut data: &[u8]) -> Result<()> {
         data = &data[n as usize..];
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::thread::JoinHandleExt;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    extern "C" fn ignore_signal(_: libc::c_int) {}
+
+    #[test]
+    fn futex_wait_timeout_reports_a_signal_without_sa_restart_like_a_timeout() {
+        let handler: extern "C" fn(libc::c_int) = ignore_signal;
+        // SAFETY: a zeroed `sigaction` with a no-op handler and no `SA_RESTART`.
+        let rc = unsafe {
+            let mut sa: libc::sigaction = mem::zeroed();
+            sa.sa_sigaction = handler as libc::sighandler_t;
+            libc::sigaction(libc::SIGUSR2, &sa, ptr::null_mut())
+        };
+        assert_eq!(rc, 0);
+        let word = Arc::new(AtomicU32::new(0));
+        let done = Arc::new(AtomicBool::new(false));
+        let (w, d) = (Arc::clone(&word), Arc::clone(&done));
+        let waiter = std::thread::spawn(move || {
+            let woke = futex_wait_timeout(&w, 0, Duration::from_secs(60));
+            d.store(true, Ordering::Release);
+            woke
+        });
+        // std's id is a `u64`; musl's `pthread_t` is a pointer.
+        let id = waiter.as_pthread_t() as usize as libc::pthread_t;
+        // Kick until one signal lands inside the wait; the thread is alive until `join`.
+        while !done.load(Ordering::Acquire) {
+            // SAFETY: `waiter` has not been joined, so `id` is still valid; it may have
+            // finished between the `done` check and here (`ESRCH`).
+            let rc = unsafe { libc::pthread_kill(id, libc::SIGUSR2) };
+            assert!(matches!(rc, 0 | libc::ESRCH), "pthread_kill: {rc}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            !waiter.join().unwrap(),
+            "an interrupted wait must count as not woken"
+        );
+    }
 }

@@ -8,6 +8,7 @@ pub mod join;
 pub mod loadgen;
 pub mod null_worker;
 pub mod runtime;
+pub mod workloads;
 
 pub use create::{CreateBenchConfig, run_create_scoreboard};
 pub use drain::{DrainConfig, DrainReport, run_drain_scoreboard};

@@ -12,6 +12,9 @@ import threading
 from typing import Any, Callable, Iterator, Mapping, Sequence, TypeVar
 
 from .client import Client, generate_request_id, resolve_api_key, resolve_api_url
+from .console import ConsoleSession, SandboxOutput
+from .console import interact as console_interact
+from .rpc import is_rpc_url, resolve_rpc_url
 from .compute import (
     AuthMode,
     BalancingPolicy,
@@ -301,15 +304,17 @@ def _get_default_client(client: Client | None = None, app: App | None = None) ->
     if frame is not None and (app is None or frame.app is app):
         return frame.client
 
-    url = resolve_api_url(app._url if app is not None else None)
+    explicit_url = app._url if app is not None else None
+    url = resolve_api_url(explicit_url)
     key = resolve_api_key(app._api_key if app is not None else None)
-    cache_key = (url, key)
+    rpc_url = None if explicit_url or is_rpc_url(url) else resolve_rpc_url()
+    cache_key = (url, key, rpc_url)
     with _DEFAULT_CLIENT_LOCK:
         if _DEFAULT_CLIENT is not None and _DEFAULT_CLIENT_KEY == cache_key:
             return _DEFAULT_CLIENT
         # Construct the new client BEFORE closing the old one so invalid config
         # never poisons the cached default client.
-        new_client = Client(url=url, api_key=key)
+        new_client = Client(url=url, api_key=key, rpc_url=rpc_url)
         old_client = _DEFAULT_CLIENT
         _DEFAULT_CLIENT = new_client
         _DEFAULT_CLIENT_KEY = cache_key
@@ -768,6 +773,31 @@ class Sandbox:
             timeout_ms=timeout_ms,
             snapshot=snapshot,
         )
+
+    def attach(self, *, offset: int = 0, kill_on_close: bool = False) -> ConsoleSession:
+        """Attach to this sandbox's console (`rvisor-console/1`); see `ConsoleSession`."""
+        return self._client.attach_console(self._info.job_id, offset=offset, kill_on_close=kill_on_close)
+
+    def interact(
+        self,
+        *,
+        kill_on_close: bool = False,
+        raw: bool | None = None,
+        stdin_fd: int = 0,
+        stdout_fd: int = 1,
+    ) -> int:
+        """Attach the local terminal to this sandbox's console until its main process exits,
+        and return the status to exit with (see `rvisor.console.interact`).
+
+        `with rvisor.Sandbox(spec_digest=..., wait_ready=True) as sb: sys.exit(sb.interact(kill_on_close=True))`
+        is `rvisor shell`: the sandbox is terminated on the way out.
+        """
+        with self.attach(kill_on_close=kill_on_close) as session:
+            return console_interact(session, raw=raw, stdin_fd=stdin_fd, stdout_fd=stdout_fd)
+
+    def output(self, *, offset: int = 0) -> SandboxOutput:
+        """What this sandbox has written to its console from byte `offset`."""
+        return self._client.sandbox_output(self._info.job_id, offset=offset)
 
     def snapshot(self, *, mode: str | SnapshotMode = SnapshotMode.STOP) -> Snapshot:
         """Capture a snapshot of this sandbox (M2+/M3+)."""
