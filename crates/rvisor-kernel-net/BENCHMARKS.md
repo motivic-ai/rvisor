@@ -1330,6 +1330,152 @@ Plain-data table bytes/conn (V1): 420 B (Header 4 + Tuple 64 + Hot 64 + Warm 128
 
 </details>
 
+## Loopback Delivery Drains Past 64 Frames
+
+`NetStack::deliver_loopback` delivered at most 64 frames per call, and nothing else drains the
+loopback queue. The frames left behind waited for the next call that looped a frame of its own,
+so a writer and a reader waiting on each other could wait for ever. `tests/loopback.rs` stalls on
+`main` at 399,632 of 32 MiB, with writer and reader in one thread and no timers. With a send
+buffer larger than 256 KiB (branch `net-sndbuf-autotune`), a guest hung in `guest_tcp_3col`
+(`KvmPlatform` loopback, 5 of 5 invocations). It now drains until the queue is empty, with a
+65,536-frame bound against a frame storm.
+
+- **Command**: `cargo bench -p rvisor-infra-edge --bench guest_tcp_3col` (Workload 1, in-sandbox
+  loopback, rvisor rows), each invocation under `timeout 1200`. Binaries built back to back on
+  base `6ca42fa`: "before" has `crates/rvisor-kernel-net/src` from `origin/main` `6ca42fa`,
+  "after" is `137b05f`. 5 interleaved pairs, 15 trials per row each, all 10 invocations exit 0.
+- **Toolchain / machine**: `rustc 1.100.0`, `bench` profile, x86-64 AMD Ryzen 9 9950X3D (16
+  cores / 32 threads), Ubuntu 24.04 under WSL2, Linux 6.18.58, nested `/dev/kvm`. Load average
+  51-64.
+
+| W1 loopback row (median [min-max]) | before: 64 B RTT p50 (us) | after | before: 4 MiB bulk (Mbps) | after |
+|---|---:|---:|---:|---:|
+| rvisor `SeccompTrapPlatform` | 27.56 [16.74-31.76] | 28.29 [25.26-798.18] | 2499.4 [630.2-8565.3] | 3947.2 [510.3-5368.4] |
+| rvisor `KvmPlatform` | 102.41 [68.54-124.96] | 106.93 [97.88-115.38] | 1686.3 [372.9-2592.2] | 2568.4 [2214.2-2754.6] |
+| rvisor `PtracePlatform` | 118.21 [92.28-293.98] | 111.93 [101.37-298.97] | 1094.2 [818.3-1424.6] | 2196.7 [1168.2-2491.2] |
+
+**What this decides**: no regression on the loopback path. The round-trip medians do not move.
+Bulk medians are higher after in all three rows, but the spreads overlap in every row, so no
+gain is claimed. Kept for the stall it removes.
+
+<details>
+<summary>Raw output: Workload 1 rvisor trial lines of the 10 invocations</summary>
+
+```text
+# pair 1 before load 62.42 50.15 65.14
+  trial 1 | rvisor (SeccompTrapPlatform)     | rtt p50=   17.55 us p99=   66.17 us avg=   20.95 us | bulk=  6339.1 Mbps ( 755.7 MiB/s,    5.29 ms)
+  trial 1 | rvisor (KvmPlatform)             | rtt p50=   69.51 us p99=  135.84 us avg=   77.09 us | bulk=  1579.9 Mbps ( 188.3 MiB/s,   21.24 ms)
+  trial 1 | rvisor (PtracePlatform)          | rtt p50=  214.44 us p99=  340.56 us avg=  224.75 us | bulk=   973.0 Mbps ( 116.0 MiB/s,   34.49 ms)
+  trial 2 | rvisor (SeccompTrapPlatform)     | rtt p50=   16.74 us p99=   48.72 us avg=   17.95 us | bulk=  8565.3 Mbps (1021.1 MiB/s,    3.92 ms)
+  trial 2 | rvisor (KvmPlatform)             | rtt p50=   68.54 us p99=  132.90 us avg=   73.13 us | bulk=  1686.3 Mbps ( 201.0 MiB/s,   19.90 ms)
+  trial 2 | rvisor (PtracePlatform)          | rtt p50=  223.61 us p99=  333.92 us avg=  225.80 us | bulk=  1003.5 Mbps ( 119.6 MiB/s,   33.44 ms)
+  trial 3 | rvisor (SeccompTrapPlatform)     | rtt p50=   23.77 us p99=   70.76 us avg=   27.08 us | bulk=  1723.5 Mbps ( 205.5 MiB/s,   19.47 ms)
+  trial 3 | rvisor (KvmPlatform)             | rtt p50=   73.77 us p99=  165.96 us avg=   85.31 us | bulk=  1071.7 Mbps ( 127.8 MiB/s,   31.31 ms)
+  trial 3 | rvisor (PtracePlatform)          | rtt p50=   92.28 us p99=  351.45 us avg=  106.17 us | bulk=  1424.6 Mbps ( 169.8 MiB/s,   23.55 ms)
+exit=0
+# pair 1 after load 62.38 50.35 65.12
+  trial 1 | rvisor (SeccompTrapPlatform)     | rtt p50=  561.05 us p99= 1104.59 us avg=  425.13 us | bulk=  2056.0 Mbps ( 245.1 MiB/s,   16.32 ms)
+  trial 1 | rvisor (KvmPlatform)             | rtt p50=  102.15 us p99=  209.13 us avg=  111.35 us | bulk=  2214.2 Mbps ( 264.0 MiB/s,   15.15 ms)
+  trial 1 | rvisor (PtracePlatform)          | rtt p50=  110.71 us p99=  193.95 us avg=  118.70 us | bulk=  2108.8 Mbps ( 251.4 MiB/s,   15.91 ms)
+  trial 2 | rvisor (SeccompTrapPlatform)     | rtt p50=   28.21 us p99=  115.75 us avg=   39.42 us | bulk=  4637.7 Mbps ( 552.9 MiB/s,    7.24 ms)
+  trial 2 | rvisor (KvmPlatform)             | rtt p50=  110.61 us p99= 2156.92 us avg=  181.08 us | bulk=  2361.8 Mbps ( 281.5 MiB/s,   14.21 ms)
+  trial 2 | rvisor (PtracePlatform)          | rtt p50=  101.37 us p99=  199.23 us avg=  109.21 us | bulk=  2196.7 Mbps ( 261.9 MiB/s,   15.28 ms)
+  trial 3 | rvisor (SeccompTrapPlatform)     | rtt p50=   32.19 us p99=  958.07 us avg=  250.47 us | bulk=   510.3 Mbps (  60.8 MiB/s,   65.76 ms)
+  trial 3 | rvisor (KvmPlatform)             | rtt p50=  108.22 us p99=  320.28 us avg=  119.74 us | bulk=  2612.8 Mbps ( 311.5 MiB/s,   12.84 ms)
+  trial 3 | rvisor (PtracePlatform)          | rtt p50=  114.02 us p99=  398.63 us avg=  147.32 us | bulk=  2210.4 Mbps ( 263.5 MiB/s,   15.18 ms)
+exit=0
+# pair 2 before load 63.65 50.99 65.17
+  trial 1 | rvisor (SeccompTrapPlatform)     | rtt p50=   26.11 us p99=  177.13 us avg=   32.31 us | bulk=  5229.3 Mbps ( 623.4 MiB/s,    6.42 ms)
+  trial 1 | rvisor (KvmPlatform)             | rtt p50=  102.41 us p99=  192.11 us avg=  116.85 us | bulk=  2401.1 Mbps ( 286.2 MiB/s,   13.97 ms)
+  trial 1 | rvisor (PtracePlatform)          | rtt p50=  110.23 us p99=  239.93 us avg=  121.24 us | bulk=  1058.4 Mbps ( 126.2 MiB/s,   31.70 ms)
+  trial 2 | rvisor (SeccompTrapPlatform)     | rtt p50=   30.54 us p99=  120.21 us avg=   50.36 us | bulk=  2499.4 Mbps ( 298.0 MiB/s,   13.43 ms)
+  trial 2 | rvisor (KvmPlatform)             | rtt p50=  111.60 us p99=  245.25 us avg=  126.52 us | bulk=  1179.1 Mbps ( 140.6 MiB/s,   28.46 ms)
+  trial 2 | rvisor (PtracePlatform)          | rtt p50=  119.69 us p99= 3092.27 us avg=  193.15 us | bulk=  1248.3 Mbps ( 148.8 MiB/s,   26.88 ms)
+  trial 3 | rvisor (SeccompTrapPlatform)     | rtt p50=   27.56 us p99=  915.63 us avg=  199.29 us | bulk=  1622.5 Mbps ( 193.4 MiB/s,   20.68 ms)
+  trial 3 | rvisor (KvmPlatform)             | rtt p50=  113.00 us p99=  230.53 us avg=  123.74 us | bulk=  2317.0 Mbps ( 276.2 MiB/s,   14.48 ms)
+  trial 3 | rvisor (PtracePlatform)          | rtt p50=  125.97 us p99=  267.20 us avg=  136.83 us | bulk=  1206.4 Mbps ( 143.8 MiB/s,   27.81 ms)
+exit=0
+# pair 2 after load 59.47 50.51 64.86
+  trial 1 | rvisor (SeccompTrapPlatform)     | rtt p50=   27.97 us p99=  838.61 us avg=   59.37 us | bulk=  4129.9 Mbps ( 492.3 MiB/s,    8.12 ms)
+  trial 1 | rvisor (KvmPlatform)             | rtt p50=  107.29 us p99=  214.13 us avg=  119.26 us | bulk=  2303.8 Mbps ( 274.6 MiB/s,   14.57 ms)
+  trial 1 | rvisor (PtracePlatform)          | rtt p50=  176.99 us p99=  387.27 us avg=  199.83 us | bulk=  2055.1 Mbps ( 245.0 MiB/s,   16.33 ms)
+  trial 2 | rvisor (SeccompTrapPlatform)     | rtt p50=   28.29 us p99=  164.92 us avg=   34.91 us | bulk=  4791.8 Mbps ( 571.2 MiB/s,    7.00 ms)
+  trial 2 | rvisor (KvmPlatform)             | rtt p50=   98.27 us p99=  219.89 us avg=  112.26 us | bulk=  2357.6 Mbps ( 281.0 MiB/s,   14.23 ms)
+  trial 2 | rvisor (PtracePlatform)          | rtt p50=  111.69 us p99=  213.05 us avg=  123.21 us | bulk=  1949.0 Mbps ( 232.3 MiB/s,   17.22 ms)
+  trial 3 | rvisor (SeccompTrapPlatform)     | rtt p50=   29.23 us p99=  103.36 us avg=   32.77 us | bulk=  5368.4 Mbps ( 640.0 MiB/s,    6.25 ms)
+  trial 3 | rvisor (KvmPlatform)             | rtt p50=  106.93 us p99=  237.21 us avg=  128.25 us | bulk=  2754.6 Mbps ( 328.4 MiB/s,   12.18 ms)
+  trial 3 | rvisor (PtracePlatform)          | rtt p50=  135.50 us p99=  426.23 us avg=  185.16 us | bulk=  1212.8 Mbps ( 144.6 MiB/s,   27.67 ms)
+exit=0
+# pair 3 before load 57.03 50.15 64.67
+  trial 1 | rvisor (SeccompTrapPlatform)     | rtt p50=   27.06 us p99=  146.45 us avg=   33.23 us | bulk=  5041.8 Mbps ( 601.0 MiB/s,    6.66 ms)
+  trial 1 | rvisor (KvmPlatform)             | rtt p50=   84.45 us p99=  209.51 us avg=   97.75 us | bulk=   372.9 Mbps (  44.4 MiB/s,   89.99 ms)
+  trial 1 | rvisor (PtracePlatform)          | rtt p50=  105.63 us p99=  360.01 us avg=  136.30 us | bulk=  1060.8 Mbps ( 126.5 MiB/s,   31.63 ms)
+  trial 2 | rvisor (SeccompTrapPlatform)     | rtt p50=   27.75 us p99=  164.62 us avg=   37.18 us | bulk=  1716.0 Mbps ( 204.6 MiB/s,   19.55 ms)
+  trial 2 | rvisor (KvmPlatform)             | rtt p50=  104.37 us p99=  170.86 us avg=  106.35 us | bulk=  1349.2 Mbps ( 160.8 MiB/s,   24.87 ms)
+  trial 2 | rvisor (PtracePlatform)          | rtt p50=  293.98 us p99=  403.97 us avg=  293.58 us | bulk=   872.9 Mbps ( 104.1 MiB/s,   38.44 ms)
+  trial 3 | rvisor (SeccompTrapPlatform)     | rtt p50=   22.77 us p99=   62.30 us avg=   25.91 us | bulk=  1871.0 Mbps ( 223.0 MiB/s,   17.93 ms)
+  trial 3 | rvisor (KvmPlatform)             | rtt p50=  124.96 us p99=  208.96 us avg=  126.18 us | bulk=  2270.7 Mbps ( 270.7 MiB/s,   14.78 ms)
+  trial 3 | rvisor (PtracePlatform)          | rtt p50=  104.77 us p99=  384.09 us avg=  141.87 us | bulk=  1094.2 Mbps ( 130.4 MiB/s,   30.67 ms)
+exit=0
+# pair 3 after load 55.57 50.04 64.48
+  trial 1 | rvisor (SeccompTrapPlatform)     | rtt p50=   25.74 us p99=  782.05 us avg=   46.15 us | bulk=  3947.2 Mbps ( 470.5 MiB/s,    8.50 ms)
+  trial 1 | rvisor (KvmPlatform)             | rtt p50=   97.88 us p99=  194.46 us avg=  106.31 us | bulk=  2612.6 Mbps ( 311.4 MiB/s,   12.84 ms)
+  trial 1 | rvisor (PtracePlatform)          | rtt p50=  109.43 us p99=  209.72 us avg=  115.46 us | bulk=  2491.2 Mbps ( 297.0 MiB/s,   13.47 ms)
+  trial 2 | rvisor (SeccompTrapPlatform)     | rtt p50=  798.18 us p99= 5118.20 us avg=  827.66 us | bulk=   541.4 Mbps (  64.5 MiB/s,   61.98 ms)
+  trial 2 | rvisor (KvmPlatform)             | rtt p50=  110.65 us p99=  321.25 us avg=  124.35 us | bulk=  2444.7 Mbps ( 291.4 MiB/s,   13.73 ms)
+  trial 2 | rvisor (PtracePlatform)          | rtt p50=  111.93 us p99=  184.69 us avg=  118.70 us | bulk=  2413.5 Mbps ( 287.7 MiB/s,   13.90 ms)
+  trial 3 | rvisor (SeccompTrapPlatform)     | rtt p50=   28.80 us p99=  183.34 us avg=   39.93 us | bulk=  1732.6 Mbps ( 206.5 MiB/s,   19.37 ms)
+  trial 3 | rvisor (KvmPlatform)             | rtt p50=  111.34 us p99=  234.54 us avg=  120.83 us | bulk=  2688.1 Mbps ( 320.4 MiB/s,   12.48 ms)
+  trial 3 | rvisor (PtracePlatform)          | rtt p50=  113.88 us p99=  190.31 us avg=  119.27 us | bulk=  2194.5 Mbps ( 261.6 MiB/s,   15.29 ms)
+exit=0
+# pair 4 before load 53.73 49.89 64.20
+  trial 1 | rvisor (SeccompTrapPlatform)     | rtt p50=   26.53 us p99=   76.61 us avg=   30.00 us | bulk=  1806.8 Mbps ( 215.4 MiB/s,   18.57 ms)
+  trial 1 | rvisor (KvmPlatform)             | rtt p50=   95.87 us p99=  191.24 us avg=  102.60 us | bulk=  2592.2 Mbps ( 309.0 MiB/s,   12.94 ms)
+  trial 1 | rvisor (PtracePlatform)          | rtt p50=  150.93 us p99=  386.81 us avg=  193.05 us | bulk=  1248.8 Mbps ( 148.9 MiB/s,   26.87 ms)
+  trial 2 | rvisor (SeccompTrapPlatform)     | rtt p50=   28.89 us p99=  366.17 us avg=   41.32 us | bulk=  3812.6 Mbps ( 454.5 MiB/s,    8.80 ms)
+  trial 2 | rvisor (KvmPlatform)             | rtt p50=   98.45 us p99=  216.47 us avg=  104.80 us | bulk=  1345.5 Mbps ( 160.4 MiB/s,   24.94 ms)
+  trial 2 | rvisor (PtracePlatform)          | rtt p50=  119.39 us p99=  325.54 us avg=  138.41 us | bulk=  1062.5 Mbps ( 126.7 MiB/s,   31.58 ms)
+  trial 3 | rvisor (SeccompTrapPlatform)     | rtt p50=   31.76 us p99=  917.47 us avg=  122.65 us | bulk=  1668.3 Mbps ( 198.9 MiB/s,   20.11 ms)
+  trial 3 | rvisor (KvmPlatform)             | rtt p50=  105.63 us p99=  195.67 us avg=  114.46 us | bulk=  1382.4 Mbps ( 164.8 MiB/s,   24.27 ms)
+  trial 3 | rvisor (PtracePlatform)          | rtt p50=  115.23 us p99=  243.90 us avg=  127.44 us | bulk=  1219.0 Mbps ( 145.3 MiB/s,   27.53 ms)
+exit=0
+# pair 4 after load 51.91 49.58 64.02
+  trial 1 | rvisor (SeccompTrapPlatform)     | rtt p50=   25.26 us p99=   81.17 us avg=   29.24 us | bulk=  3573.7 Mbps ( 426.0 MiB/s,    9.39 ms)
+  trial 1 | rvisor (KvmPlatform)             | rtt p50=  115.38 us p99=  236.47 us avg=  131.58 us | bulk=  2568.4 Mbps ( 306.2 MiB/s,   13.06 ms)
+  trial 1 | rvisor (PtracePlatform)          | rtt p50=  106.40 us p99=  234.41 us avg=  119.44 us | bulk=  2319.7 Mbps ( 276.5 MiB/s,   14.46 ms)
+  trial 2 | rvisor (SeccompTrapPlatform)     | rtt p50=   38.83 us p99= 4336.69 us avg=  406.86 us | bulk=  1529.8 Mbps ( 182.4 MiB/s,   21.93 ms)
+  trial 2 | rvisor (KvmPlatform)             | rtt p50=   98.94 us p99= 2003.10 us avg=  157.79 us | bulk=  2660.3 Mbps ( 317.1 MiB/s,   12.61 ms)
+  trial 2 | rvisor (PtracePlatform)          | rtt p50=  110.29 us p99=  212.42 us avg=  118.56 us | bulk=  2270.7 Mbps ( 270.7 MiB/s,   14.78 ms)
+  trial 3 | rvisor (SeccompTrapPlatform)     | rtt p50=  703.55 us p99= 6344.74 us avg=  654.74 us | bulk=   919.6 Mbps ( 109.6 MiB/s,   36.49 ms)
+  trial 3 | rvisor (KvmPlatform)             | rtt p50=  114.76 us p99=  271.14 us avg=  157.74 us | bulk=  2452.0 Mbps ( 292.3 MiB/s,   13.68 ms)
+  trial 3 | rvisor (PtracePlatform)          | rtt p50=  112.61 us p99=  258.06 us avg=  124.46 us | bulk=  2211.6 Mbps ( 263.6 MiB/s,   15.17 ms)
+exit=0
+# pair 5 before load 52.40 49.76 63.92
+  trial 1 | rvisor (SeccompTrapPlatform)     | rtt p50=   30.64 us p99=  989.19 us avg=  200.02 us | bulk=   630.2 Mbps (  75.1 MiB/s,   53.25 ms)
+  trial 1 | rvisor (KvmPlatform)             | rtt p50=  102.89 us p99=  266.31 us avg=  114.52 us | bulk=  2321.8 Mbps ( 276.8 MiB/s,   14.45 ms)
+  trial 1 | rvisor (PtracePlatform)          | rtt p50=  118.21 us p99=  722.95 us avg=  176.67 us | bulk=   818.3 Mbps (  97.6 MiB/s,   41.00 ms)
+  trial 2 | rvisor (SeccompTrapPlatform)     | rtt p50=   27.74 us p99=  140.67 us avg=   33.33 us | bulk=  4527.1 Mbps ( 539.7 MiB/s,    7.41 ms)
+  trial 2 | rvisor (KvmPlatform)             | rtt p50=  100.84 us p99=  283.64 us avg=  118.82 us | bulk=  2139.5 Mbps ( 255.0 MiB/s,   15.68 ms)
+  trial 2 | rvisor (PtracePlatform)          | rtt p50=  116.05 us p99=  264.58 us avg=  125.57 us | bulk=  1107.8 Mbps ( 132.1 MiB/s,   30.29 ms)
+  trial 3 | rvisor (SeccompTrapPlatform)     | rtt p50=   31.30 us p99=  157.94 us avg=   42.52 us | bulk=  3370.5 Mbps ( 401.8 MiB/s,    9.96 ms)
+  trial 3 | rvisor (KvmPlatform)             | rtt p50=  114.23 us p99=  260.20 us avg=  128.53 us | bulk=  2092.5 Mbps ( 249.4 MiB/s,   16.04 ms)
+  trial 3 | rvisor (PtracePlatform)          | rtt p50=  114.01 us p99=  398.17 us avg=  145.93 us | bulk=  1125.8 Mbps ( 134.2 MiB/s,   29.81 ms)
+exit=0
+# pair 5 after load 51.09 49.53 63.77
+  trial 1 | rvisor (SeccompTrapPlatform)     | rtt p50=   27.75 us p99=   92.25 us avg=   32.37 us | bulk=  5271.3 Mbps ( 628.4 MiB/s,    6.37 ms)
+  trial 1 | rvisor (KvmPlatform)             | rtt p50=  103.59 us p99=  180.19 us avg=  107.81 us | bulk=  2363.6 Mbps ( 281.8 MiB/s,   14.20 ms)
+  trial 1 | rvisor (PtracePlatform)          | rtt p50=  110.30 us p99=  211.60 us avg=  121.17 us | bulk=  2358.4 Mbps ( 281.1 MiB/s,   14.23 ms)
+  trial 2 | rvisor (SeccompTrapPlatform)     | rtt p50=   28.28 us p99=   97.16 us avg=   33.82 us | bulk=  5022.1 Mbps ( 598.7 MiB/s,    6.68 ms)
+  trial 2 | rvisor (KvmPlatform)             | rtt p50=  105.64 us p99=  156.00 us avg=  111.11 us | bulk=  2571.5 Mbps ( 306.5 MiB/s,   13.05 ms)
+  trial 2 | rvisor (PtracePlatform)          | rtt p50=  298.97 us p99=  399.24 us avg=  297.74 us | bulk=  1195.3 Mbps ( 142.5 MiB/s,   28.07 ms)
+  trial 3 | rvisor (SeccompTrapPlatform)     | rtt p50=   27.54 us p99=   74.04 us avg=   31.20 us | bulk=  5176.6 Mbps ( 617.1 MiB/s,    6.48 ms)
+  trial 3 | rvisor (KvmPlatform)             | rtt p50=  104.18 us p99=  163.71 us avg=  108.42 us | bulk=  2712.7 Mbps ( 323.4 MiB/s,   12.37 ms)
+  trial 3 | rvisor (PtracePlatform)          | rtt p50=  298.74 us p99=  418.63 us avg=  300.75 us | bulk=  1168.2 Mbps ( 139.3 MiB/s,   28.72 ms)
+exit=0
+```
+
+</details>
+
 ## Receive Window Scale and RACK on Every ACK
 
 Two TCP changes, both in `src/tcp/` (`shard.rs`, `rack.rs`, one line in `engine.rs`):
